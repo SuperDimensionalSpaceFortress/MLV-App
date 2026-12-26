@@ -34,6 +34,10 @@
 #include "../../src/batch/RawLevelsValidator.h"   // rawlevels::Policy (RAW-LEVELS-AUTO-DETECT-1)
 #include "LookAssistAnalysisPump.h"
 #include "LookAssistLifecyclePolicy.h"
+#include "ModalPromptHold.h"
+#include "PromptGates.h"
+#include "Updater/StartupUpdateCheck.h"
+#include "Updater/Updater.h"
 #include "DynamicLookAssistSampler.h"
 #include "SessionThumbnailLookAssistWorker.h"
 #include "ExportReceiptClone.h"
@@ -1221,6 +1225,12 @@ private:
     int m_lookAssistApplyTimingDepth = 0;
     // A session is open while a first-frame analysis runs with the GUI thread pumping.
     look_assist_pump::AnalysisPump m_lookAssistPump;
+    // Open while the Transcode and Import dialog runs: prompts that arrive by themselves wait for its import.
+    ModalPromptHold m_modalPromptHold;
+    // Those prompts go through here: they wait for that import and for an analysis.
+    PromptGates<look_assist_pump::AnalysisPump> m_promptGates{ m_modalPromptHold, m_lookAssistPump };
+    Updater *m_pUpdateChecker = nullptr;
+    StartupUpdateCheck m_startupCheck;
     bool m_lookAssistResizeHeld = false;
     bool m_lastLookAssistFrameReadyAborted = false;
     bool m_lastLookAssistSyncGradeApplied = false;
@@ -2875,6 +2885,9 @@ private:
     bool isExportSequence( void );
     void setMarkColor(int clipNr , uint8_t mark);
     void focusPixelCheckAndInstallation( void );
+    // An empty changelog lets the dialog make its own request.
+    void showUpdateDialog( const Updater::ChangeLog &found, const QString &downloadUrl );
+    void armStartupUpdateCheck( void );
     void checkFocusPixelUpdate( void );
     QModelIndexList selectedClipsList( void );
     //IN-APP-BATCH-QUEUE-1: the Batch Queue dock (created on first use).

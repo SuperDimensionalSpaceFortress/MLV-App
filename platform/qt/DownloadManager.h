@@ -69,14 +69,20 @@ class DownloadManager : public QObject
     // later request finishing successfully must not flip the aggregate
     // result back to success.
     bool m_operationFailed;
+    const bool m_keepInMemory;
+    QByteArray m_body;
 
 public:
     // externalManager: optional, not owned by DownloadManager -- purely for
     // deterministic tests with a fake QNetworkAccessManager subclass.
     // Passing nullptr (the default, matching the historic no-arg
     // constructor's behaviour) creates and owns one internally.
-    explicit DownloadManager(QNetworkAccessManager *externalManager = nullptr, QObject *parent = nullptr);
+    // keepInMemory (the Updater): no file is written, and body() holds what
+    // the last successful request received. Otherwise the download is the file
+    // saveFileName(url) in CWD, and body() stays empty.
+    explicit DownloadManager(QNetworkAccessManager *externalManager = nullptr, QObject *parent = nullptr, bool keepInMemory = false);
     void doDownload(const QUrl &url);
+    QByteArray body() const { return m_body; }
     QString saveFileName(const QUrl &url);
     bool saveToDisk(const QString &filename, QIODevice *data);
     bool isDownloadReady();
