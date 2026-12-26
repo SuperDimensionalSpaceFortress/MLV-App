@@ -1090,6 +1090,191 @@ TEST(ExportClipHold, OnlyAFileThatTheWriterMadeIsTheJobs)
     ASSERT_FALSE( export_clip_hold::createsFile( path, write ) );         // it was there before, so it is not deleted
 }
 
+// r21 (sol key, point 5): the post-export script runs, and the notice says ready, only when no job failed and nothing was aborted.
+TEST(ExportClipHold, ABatchWithAFailedJobNeverSaysReady)
+{
+    struct Row
+    {
+        bool aborted;
+        bool failed;
+        bool script;
+        const char *notice;
+    };
+    const Row rows[] = {
+        { false, false, true, "Export is ready." },
+        { false, true, false, "Export finished, but not every clip was exported." },
+        { true, false, false, "Export aborted." },
+        { true, true, false, "Export aborted." },
+    };
+    for( const Row &row : rows )
+    {
+        const export_clip_hold::BatchEnding ending = export_clip_hold::batchEnding( row.aborted, row.failed );
+        ASSERT_EQ( row.script, ending.runPostExportScript );
+        ASSERT_TRUE( QString::fromLatin1( ending.notice ) == QString::fromLatin1( row.notice ) );
+    }
+}
+
+#if QT_VERSION >= QT_VERSION_CHECK( 6, 0, 0 )   // only Qt 6 can copy an event (look_assist_pump::heldCopy)
+namespace
+{
+
+// A request to open something, as the system posts it. It carries a number and nothing else.
+class OpenRequest : public QEvent
+{
+public:
+    static QEvent::Type kind()
+    {
+        static const QEvent::Type type = static_cast<QEvent::Type>( QEvent::registerEventType() );
+        return type;
+    }
+    explicit OpenRequest( int theNumber ) : QEvent( kind() ), number( theNumber ) {}
+    OpenRequest *clone() const override { return new OpenRequest( *this ); }
+    const int number;
+};
+
+enum class OnArrival
+{
+    Waits,        // MainWindow::event: a copy waits in the pump and is posted again
+    IsDropped,    // control: what an export did to it up to e59b8a90
+    IsReposted    // control: posted again at once, so it comes back while the export is still open
+};
+
+// MainWindow::event for an open request, with the real pump, copy and event loop. It is a model: the real one needs the window.
+// EveryPathToTheClipWaitsForTheExport reads the same guard and hold from the source.
+class OpenRequestModel : public QObject
+{
+public:
+    static constexpr int kLoopStopsAt = 50;   // bounds the control that loops
+
+    OpenRequestModel( AnalysisPump &pump, const bool &exportInProgress, OnArrival onArrival )
+        : m_pump( pump ), m_exportInProgress( exportInProgress ), m_onArrival( onArrival ) {}
+
+    int arrivals = 0;
+    std::vector<int> opened;
+
+    void request( int number ) { QCoreApplication::postEvent( this, new OpenRequest( number ) ); }
+    // Delivers until that many requests have arrived, and then whatever is still posted.
+    bool deliver( int expectedArrivals )
+    {
+        const bool arrived = pumpEventsUntil( [&]() { return arrivals >= expectedArrivals; }, 5000 );
+        QCoreApplication::processEvents();
+        QCoreApplication::processEvents();
+        return arrived;
+    }
+
+protected:
+    bool event( QEvent *event ) override
+    {
+        if( event->type() != OpenRequest::kind() ) return QObject::event( event );
+        ++arrivals;
+        if( m_exportInProgress || m_pump.clipIsHeld() )
+        {
+            if( m_onArrival == OnArrival::IsDropped || arrivals >= kLoopStopsAt ) return true;
+            QEvent *const heldOpen = look_assist_pump::heldCopy( event );
+            if( heldOpen && m_onArrival == OnArrival::IsReposted ) QCoreApplication::postEvent( this, heldOpen );
+            else if( heldOpen ) m_pump.hold( [this, heldOpen]() { QCoreApplication::postEvent( this, heldOpen ); } );
+            return true;
+        }
+        opened.push_back( static_cast<OpenRequest *>( event )->number );
+        return true;
+    }
+
+private:
+    AnalysisPump &m_pump;
+    const bool &m_exportInProgress;
+    const OnArrival m_onArrival;
+};
+
+// One export of either kind. A dialog sets the flag and the pump's hold, a batch only the flag.
+class OpenExport
+{
+public:
+    OpenExport( AnalysisPump &pump, bool &exportInProgress, ExportKind kind ) : m_pump( pump ), m_exportInProgress( exportInProgress )
+    {
+        if( kind == ExportKind::Dialog ) m_dialog = std::make_unique<export_clip_hold::DialogHold>( pump, exportInProgress );
+        else m_exportInProgress = true;
+    }
+    void end()
+    {
+        if( !m_dialog ) m_exportInProgress = false;
+        export_clip_hold::runHeld( m_dialog ? m_dialog->release() : m_pump.releaseExternalHold() );
+    }
+
+private:
+    AnalysisPump &m_pump;
+    bool &m_exportInProgress;
+    std::unique_ptr<export_clip_hold::DialogHold> m_dialog;
+};
+
+// Three requests arrive during one export. Whether nothing opened during it, none came back during it, and each one opened once
+// after it, in order.
+bool openRequestsWaitForTheExport( ExportKind kind, OnArrival onArrival )
+{
+    AnalysisPump pump;
+    bool exportInProgress = false;
+    OpenRequestModel window( pump, exportInProgress, onArrival );
+    OpenExport openExport( pump, exportInProgress, kind );
+    window.request( 1 );
+    window.request( 2 );
+    window.deliver( 2 );
+    window.request( 3 );
+    window.deliver( 3 );
+    const int openedDuring = static_cast<int>( window.opened.size() );
+    const int arrivedDuring = window.arrivals;
+    openExport.end();
+    window.deliver( onArrival == OnArrival::Waits ? 6 : 0 );
+    std::printf( "[open-request] export=%s arrival=%d opened_during=%d arrived_during=%d arrived=%d opened=%d\n",
+                 kind == ExportKind::Dialog ? "single-frame" : "batch", static_cast<int>( onArrival ), openedDuring, arrivedDuring,
+                 window.arrivals, static_cast<int>( window.opened.size() ) );
+    return openedDuring == 0 && arrivedDuring == 3 && window.arrivals == 6 && window.opened == std::vector<int>{ 1, 2, 3 }
+           && pump.releaseExternalHold().isEmpty();
+}
+
+} // namespace
+
+// r21 (sol key, point 6): an open request that arrives during an export is kept and opens once after it.
+TEST(ExportClipHold, AnOpenRequestWaitsForTheExportAndOpensOnce)
+{
+    for( const ExportKind kind : { ExportKind::Dialog, ExportKind::Batch } )
+    {
+        ASSERT_TRUE( openRequestsWaitForTheExport( kind, OnArrival::Waits ) );
+        ASSERT_FALSE( openRequestsWaitForTheExport( kind, OnArrival::IsDropped ) );
+        ASSERT_FALSE( openRequestsWaitForTheExport( kind, OnArrival::IsReposted ) );
+    }
+}
+
+// r21: the request asks again each time it comes back. An analysis hands it back into an export, and that export into the next.
+TEST(ExportClipHold, AnOpenRequestThatComesBackIntoAnotherExportOpensOnce)
+{
+    for( const ExportKind first : { ExportKind::Dialog, ExportKind::Batch } )
+        for( const ExportKind second : { ExportKind::Dialog, ExportKind::Batch } )
+        {
+            AnalysisWorker worker;
+            AnalysisPump pump;
+            bool exportInProgress = false;
+            OpenRequestModel window( pump, exportInProgress, OnArrival::Waits );
+            pump.beginSession( &worker );
+            window.request( 1 );
+            ASSERT_TRUE( window.deliver( 1 ) );
+            export_clip_hold::runHeld( pump.endSession() );   // posted again, and an export opens before it is delivered
+            OpenExport firstExport( pump, exportInProgress, first );
+            ASSERT_TRUE( window.deliver( 2 ) );
+            firstExport.end();
+            OpenExport secondExport( pump, exportInProgress, second );
+            ASSERT_TRUE( window.deliver( 3 ) );
+            window.request( 2 );
+            ASSERT_TRUE( window.deliver( 4 ) );
+            ASSERT_TRUE( window.opened.empty() );
+            ASSERT_EQ( 4, window.arrivals );
+            secondExport.end();
+            ASSERT_TRUE( window.deliver( 6 ) );
+            ASSERT_EQ( 6, window.arrivals );
+            ASSERT_TRUE( ( window.opened == std::vector<int>{ 1, 2 } ) );
+            ASSERT_TRUE( pump.releaseExternalHold().isEmpty() );
+        }
+}
+#endif
+
 // ---- From here on the tests read source text only: they show that MainWindow and the dialog use the code tested above. ----
 
 TEST(ExportClipHoldWiring, TheExportHoldsBeforeTheDialogAndReleasesAfterTheWorker)
@@ -1188,6 +1373,9 @@ TEST(ExportClipHoldWiring, EveryPathToTheClipWaitsForTheExport)
         { "void MainWindow::postPlaybackReconWarm(", "if( m_exportInProgress || m_lookAssistPump.pumping() )\n    {\n"
           "        m_lookAssistPump.hold( [this, clipGeneration]() { postPlaybackReconWarm( clipGeneration ); } );", 1 },
         { "void MainWindow::scheduleClipReopenRetry(", "const bool clipHeld = m_exportInProgress", 1 },
+        // r21 (sol key, point 6): the copy of an open request goes to the pump and is posted again from there, nowhere else.
+        { "bool MainWindow::event(",
+          "if( heldOpen ) m_lookAssistPump.hold( [this, heldOpen]() { QCoreApplication::postEvent( this, heldOpen ); } );", 1 },
     };
     for( const Site &site : sites )
     {
@@ -1196,7 +1384,7 @@ TEST(ExportClipHoldWiring, EveryPathToTheClipWaitsForTheExport)
         ASSERT_TRUE( !body.isEmpty() );
         ASSERT_EQ( site.count, static_cast<int>( body.count( QString::fromLatin1( site.guard ) ) ) );
     }
-    // Nothing before that guard returns or opens anything.
+    // Nothing before the guard of an open request returns or opens anything.
     const QString open = codeOnly( functionBody( source, "bool MainWindow::event(" ) );
     ASSERT_TRUE( open.startsWith( QStringLiteral( "bool MainWindow::event(QEvent *event) { if (event->type() == QEvent::FileOpen) { "
         "QFileOpenEvent *openEvent = static_cast<QFileOpenEvent *>(event); QString fileName = openEvent->file(); "
