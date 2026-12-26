@@ -2412,7 +2412,8 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         """The ticket batch 2 took for its cooldown, which it replaces every second for its heartbeat. One taken anew after a loss is a failure, never read as this one."""
         name = self.taken_ticket_name(p)
         def read(f: Path) -> str:
-            self.assertEqual(f.name, name, f"not the ticket the batch took for its cooldown\n{self.batch_log(p)}")
+            if f.name != name:   # not assertEqual: its message would read the log before every open, inside the read's limit
+                raise AssertionError(f"found {f.name}, expected {name}: not the ticket the batch took for its cooldown\n{self.batch_log(p)}")
             return f.read_text(encoding="utf-8")
         return read_one_ticket(self.ticket_dir, context=lambda: self.batch_log(p), read=read)
 
