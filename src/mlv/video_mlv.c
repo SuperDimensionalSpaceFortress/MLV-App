@@ -132,11 +132,26 @@ int mlvLastFrameRenderFailed(void)
 {
     return g_mlv_last_frame_render_failed;
 }
+/* Test seam (video_mlv.h): runs on the rendering thread after each failure is noted. NULL in the product. */
+static void (*g_mlv_frame_render_failed_hook)(void *) = NULL;
+static void * g_mlv_frame_render_failed_hook_context = NULL;
+void mlvSetFrameRenderFailedHookForTest(void (*hook)(void *), void * context)
+{
+    g_mlv_frame_render_failed_hook = hook;
+    g_mlv_frame_render_failed_hook_context = context;
+}
 /* A frame known to be unreadable, this render's own decode included, never sets the flag: its export and its caching stay
  * as they were. */
 static void mlv_note_frame_render_failed(mlvObject_t * video, uint64_t frameIndex)
 {
     if (!mlvFrameIsKnownBad(video, frameIndex)) g_mlv_last_frame_render_failed = 1;
+    if (g_mlv_frame_render_failed_hook) g_mlv_frame_render_failed_hook(g_mlv_frame_render_failed_hook_context);
+}
+/* Adversary 8ce50938 A1: a cache worker may find the frame unreadable after the note above, so every render entry asks
+ * the registry once more as it returns. */
+static void mlv_settle_frame_render_failed(mlvObject_t * video, uint64_t frameIndex)
+{
+    if (g_mlv_last_frame_render_failed && mlvFrameIsKnownBad(video, frameIndex)) g_mlv_last_frame_render_failed = 0;
 }
 /* Test seam (video_mlv.h): runs on the writing thread after each write a group makes to the stream. NULL in the product. */
 static void (*g_mlv_llrawproc_stage_group_write_hook)(void *) = NULL;
@@ -9531,6 +9546,7 @@ static void getMlvProcessedFrame16_with_scale(mlvObject_t * video,
     }
     getMlvProcessedFrame16_with_scale_impl(video, frameIndex, outputFrame, threads, scaleFactor,
                                            store_processed16_cache, precomputed_signature);
+    mlv_settle_frame_render_failed(video, frameIndex);
     if (dng_override)
     {
         mlvSetThreadLocalProcessingOverride(prev_override);
@@ -9936,6 +9952,7 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
     g_mlv_last_processed8_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
     mlv_stage_timing_note_elapsed("processed8_total", frameIndex, g_mlv_last_processed8_total_ms);
 cleanup:
+    mlv_settle_frame_render_failed(video, frameIndex);
     processingSetPlaybackPreviewScaleFactor(previous_preview_scale_factor);
     processingSetPlaybackAggressivePreviewMode(previous_aggressive_preview_mode);
     processingSetPlaybackPreviewMode(previous_preview_mode);

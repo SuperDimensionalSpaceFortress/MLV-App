@@ -3184,6 +3184,43 @@ TEST(BatchRunnerCli, AFrameFoundUnreadableIsNotARenderFailure)
                 sha1Of(first.data(), first.size() * sizeof(uint16_t)).c_str());
 }
 
+/* adversary 8ce50938 A1: another thread finds the frame unreadable after the failure was noted and before the call returns.
+ * The registry then reports the frame, so the status is 0 on every entry. The hook stands in for that thread. */
+TEST(BatchRunnerCli, AFrameFoundUnreadableDuringAFailedRenderIsNotARenderFailure)
+{
+    struct Marking { mlvObject_t *video; int calls; };
+    struct HookOff { ~HookOff() { mlvSetFrameRenderFailedHookForTest(nullptr, nullptr); } } hookOff;
+    FullPlaybackResolutionScope fullResolution;
+    for( const bool direct8 : { true, false } )
+    {
+        for( const RenderEntry entry : { RenderEntry::Frame16, RenderEntry::Frame8, RenderEntry::Frame8Scaled1 } )
+        {
+            QTemporaryDir dir;
+            ASSERT_TRUE(dir.isValid());
+            MlvPipelineFixture fixture;
+            openPlainFixture(fixture, dir, direct8);
+            Marking marking{ fixture.video(), 0 };
+            mlvSetFrameRenderFailedHookForTest([](void *context) {
+                Marking *m = static_cast<Marking *>(context);
+                ++m->calls;
+                mlvMarkFrameBad(m->video, 1);
+            }, &marking);
+            RenderFailureScope failure;
+            debayerAmazeSetAllocationFailureForTesting(1);
+            const std::vector<uint16_t> frame = renderBy(fixture, entry, 1);
+            const int flag = mlvLastFrameRenderFailed();
+            mlvSetFrameRenderFailedHookForTest(nullptr, nullptr);
+            std::printf("[RENDER-FAILURE] found unreadable meanwhile: direct8=%d entry=%d noted=%d flag=%d knownBad=%d flat=%d\n",
+                        direct8 ? 1 : 0, static_cast<int>(entry), marking.calls, flag, mlvFrameIsKnownBad(fixture.video(), 1),
+                        isFlat(frame) ? 1 : 0);
+            ASSERT_TRUE(marking.calls > 0);
+            ASSERT_EQ(1, mlvFrameIsKnownBad(fixture.video(), 1));
+            ASSERT_TRUE(isFlat(frame));
+            ASSERT_EQ(0, flag);
+        }
+    }
+}
+
 /* R2 */
 TEST(BatchRunnerCli, RenderFailureIsNotCached16Bit)
 {

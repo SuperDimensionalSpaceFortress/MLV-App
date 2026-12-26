@@ -9726,6 +9726,8 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     const int cores = std::max( 1, QThread::idealThreadCount() );
     std::vector<uint16_t> guiFrame( (size_t)width * (size_t)height * 3u );
     getMlvProcessedFrame16( m_pMlvObject, frameIndex, guiFrame.data(), cores );
+    /* RENDER-DEBAYER-FAILURE-BLACK-FRAME-1 (adversary 8ce50938 A4): two failed renders are equal black frames, not parity. */
+    bool renderFailed = mlvLastFrameRenderFailed() != 0;
     const QString guiGrade = ReceiptGradeApplier::gradeFingerprint( m_pProcessingObject ).trimmed();
 
     /* ---- Headless path: exactly what a --batch rendered export does ---- */
@@ -9752,6 +9754,7 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     std::vector<uint16_t> headlessFrame( (size_t)width * (size_t)height * 3u );
     const bool sameGeometry = (int)getMlvWidth( video ) == width && (int)getMlvHeight( video ) == height;
     if( sameGeometry ) getMlvProcessedFrame16( video, frameIndex, headlessFrame.data(), cores );
+    if( sameGeometry && mlvLastFrameRenderFailed() ) renderFailed = true;
     const QString headlessGrade = ReceiptGradeApplier::gradeFingerprint( processing ).trimmed();
     freeMlvObject( video );
     freeProcessingObject( processing );
@@ -9773,7 +9776,8 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     }
     /* sol r3 A6 sibling: a receipt the rendered export refuses (an unreproducible stage) is never a parity
      * pass, even when both paths happened to render the same frame without that stage. */
-    const bool pass = sameGeometry && mismatched == 0 && grade.unsupported.isEmpty();
+    const bool pass = sameGeometry && mismatched == 0 && grade.unsupported.isEmpty() && !renderFailed;
+    if( renderFailed ) err << "[PARITY] ERROR: frame " << frameIndex << " could not be rendered (out of memory?)\n";
 
     QJsonObject report;
     report.insert( QStringLiteral("schema"), QStringLiteral("mlvapp.receipt-parity/1") );
@@ -9784,6 +9788,7 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     report.insert( QStringLiteral("height"), height );
     report.insert( QStringLiteral("samples"), (double)guiFrame.size() );
     report.insert( QStringLiteral("sameGeometry"), sameGeometry );
+    report.insert( QStringLiteral("renderFailed"), renderFailed );
     report.insert( QStringLiteral("mismatchedSamples"), (double)mismatched );
     report.insert( QStringLiteral("maxAbsDiff"), maxAbsDiff );
     report.insert( QStringLiteral("guiGrade"), guiGrade );

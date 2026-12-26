@@ -961,6 +961,22 @@ TEST(ExportRenderFailureWiring, ABatchStartsWithoutTheLastBatchsTiffMarker)
     ASSERT_EQ(0, countOccurrences(handler, QStringLiteral("->setNextScriptInputTiff(")));
 }
 
+// adversary 8ce50938 A4: --receipt-parity compared two failed renders, both black, and reported a pass.
+TEST(ExportRenderFailureWiring, ReceiptParityIsNotAPassAfterAFailedRender)
+{
+    const QString body = mainWindowBody(QStringLiteral("int MainWindow::runReceiptParity("),
+                                        QStringLiteral("int MainWindow::runHeadlessPlaybackProfile("));
+    ASSERT_EQ(2, countOccurrences(body, QStringLiteral("getMlvProcessedFrame16(")));
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral(
+        "getMlvProcessedFrame16(m_pMlvObject,frameIndex,guiFrame.data(),cores);boolrenderFailed=mlvLastFrameRenderFailed()!=0;")));
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral(
+        "getMlvProcessedFrame16(video,frameIndex,headlessFrame.data(),cores);"
+        "if(sameGeometry&&mlvLastFrameRenderFailed())renderFailed=true;")));
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral(
+        "constboolpass=sameGeometry&&mismatched==0&&grade.unsupported.isEmpty()&&!renderFailed;")));
+    ASSERT_EQ(0, countOccurrences(body, QStringLiteral("renderFailed=false")));
+}
+
 // (5)
 TEST(ExportRenderedLookAssistWiring, CdngExportLookAssistIsUnchanged)
 {
