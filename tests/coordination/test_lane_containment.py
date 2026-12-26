@@ -4603,8 +4603,18 @@ def test_codex_pin_version_is_the_one_the_workstation_setup_installs_and_promote
     assert f"codex lane pin {version} |" in readme
     setup_calls = [l for l in setup.splitlines() if "Promote-CodexPin.ps1" in l]
     readme_calls = [l for l in readme.splitlines() if "Promote-CodexPin.ps1" in l]
-    assert setup_calls and all("-Version ' + $CodexPinVersion" in l for l in setup_calls), setup_calls
+    # A literal, not $CodexPinVersion: an override there must not make the owner promote another version.
+    assert setup_calls and all(f"-Version {version} " in l for l in setup_calls), setup_calls
     assert readme_calls and all(f"-Version {version}`" in l for l in readme_calls), readme_calls
+
+
+def test_lane_containment_egress_table_says_what_was_measured_on_the_pinned_codex():
+    # CoS #998 G3: pinned lanes run the pin's build, so each egress row says whether it was measured on it.
+    version = json.loads((ROOT / "tools" / "coordination" / "codex-pin.json").read_text(encoding="utf-8"))["version"]
+    doc = (ROOT / "docs" / "lane-containment.md").read_text(encoding="utf-8")
+    table = doc[doc.index("| Probe | Unsandboxed control |"):].split("\n\n", 1)[0].splitlines()
+    assert table[0].endswith(f"| Measured on the pinned {version} |"), table[0]
+    assert len(table) == 7 and all(re.match(r"(yes|no)\b", l.split("|")[-2].strip()) for l in table[2:]), table
 
 
 # PR #339 r2: Promote-CodexPin.ps1 against a fake private codex (no npm, no tokens). The fake
