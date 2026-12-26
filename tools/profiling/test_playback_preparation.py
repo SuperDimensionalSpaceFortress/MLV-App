@@ -18,11 +18,12 @@ def trace():
     return [prefix + "interaction_trace event=" + row for row in rows] + [
         prefix + "playback_smoke.start session=1 position=0 cut_in=1 cut_out=937 scale_request=1",
         prefix + "playback_smoke.measured_session id=1",
-        prefix + 'playback_smoke.summary session=1 reason=play-stop presented_frames=599 start_position=0 gui_fps_status_text="Playback: 23 fps"']
+        prefix + 'playback_smoke.summary session=1 reason=play-stop presented_frames=599 start_position=0 gui_fps_status_text="Playback: 23 fps"'
+        " run_nonce=" + "7" * 32]
 
 
 def check(rows, **kwargs):
-    raw = "\r\n".join(rows).encode()
+    raw = ("\r\n".join(rows) + "\r\n").encode()
     return verify(raw, hashlib.sha256(raw).hexdigest(), **kwargs)
 
 
@@ -309,16 +310,19 @@ class ThePlayWentOnAndEnded(unittest.TestCase):
                 check(rows[:at + 1], **options)
 
     def test_no_cut_off_log_gives_a_result(self):
-        # Every length in bytes, up to the last field the reader asks of the summary.
+        # Every length in bytes. Nothing short of the summary's own line end gives a result; from there on each length does.
         for options in self.MODES:
-            raw = "\r\n".join(self.rows(options)).encode()
+            raw = ("\r\n".join(self.rows(options)) + "\r\n").encode()
             expected = check(self.rows(options), **options)
-            whole = raw.index(b"start_position=0 gui") + len(b"start_position=0")
+            whole = raw.index(b"\n", raw.index(b"playback_smoke.summary")) + 1
             for size in range(1, whole):
                 part = raw[:size]
                 with self.subTest(size=size, options=options), self.assertRaises(ValueError):
                     verify(part, hashlib.sha256(part).hexdigest(), **options)
-            self.assertEqual(verify(raw[:whole], hashlib.sha256(raw[:whole]).hexdigest(), **options), expected)
+            for size in range(whole, len(raw) + 1):
+                part = raw[:size]
+                with self.subTest(size=size, options=options):
+                    self.assertEqual(verify(part, hashlib.sha256(part).hexdigest(), **options), expected)
 
     def test_only_the_end_of_this_play_counts(self):
         for options in self.MODES:

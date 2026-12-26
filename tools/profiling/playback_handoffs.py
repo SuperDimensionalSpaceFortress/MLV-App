@@ -57,6 +57,8 @@ of new frames when the time of any new frame is not one, and those of all swaps 
 then null, and unknown_swap_times gives the reason. The figures up to Play stop are also null when a new frame is dated in the
 microsecond of the stop, as the log does not say which came first. An older log does not say it for any swap, so there all of them are null.
 A null figure is unknown; take it from no other field.
+A record is read only from a line that ends. What follows the last line end is not looked at, so a record that was still
+being written counts as missing.
 These contradictions are refused: a scale clamp that is off but names a requested scale, a frame record
 (HEAVY arm) that differs from its row, a run identity with another native rate or another render size, a summary of
 reduced reconstruction, a window-capture close with an earlier stop, swap summary times that are not its events' times.
@@ -139,7 +141,8 @@ def number(text, maximum=2**64 - 1):
 def physical_lines(raw):
     # Only LF and CRLF terminate a record. Other separators must stay
     # attached to the fields they would otherwise hide from the validator.
-    return re.split(r"\r?\n", raw.decode("utf-8-sig"))
+    # What follows the last line end is not a whole line, so no record is read from it.
+    return re.split(r"\r?\n", raw.decode("utf-8-sig"))[:-1]
 
 
 def record_fields(line, offset):
