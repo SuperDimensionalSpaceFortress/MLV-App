@@ -853,17 +853,17 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
             p = run_ps(
                 "$vc = Get-Module VenueChain; "
                 f"$a = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec 20 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(60)); Write-Output ('A=' + $a.state + '/' + $a.provisional); "   # the control's end is far: a slow read is no failure
-                "& $vc { $script:VenueTestPostReadDelayMs = 3000 }; "
-                f"$b = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec 20 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(2.5)); Write-Output ('B=' + $b.state + '/' + $b.provisional); Write-Output ('BWHY=' + $b.reason); "
+                "& $vc { $script:VenueTestPostReadDelayMs = 6000 }; "
+                f"$b = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec 20 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(5));Write-Output ('B=' + $b.state + '/' + $b.provisional); Write-Output ('BWHY=' + $b.reason); "
                 "& $vc { $script:VenueTestPostReadDelayMs = 0 }")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
         self.assertEqual(got["A"], "quiet/False", p.stdout)
         self.assertEqual(got["B"], "unknown/True", "an answer seen after the absolute deadline is not acted on: " + p.stdout)
-        self.assertIn("absolute end", got["BWHY"], p.stdout)
+        self.assertIn("an answer seen after the caller's absolute end", got["BWHY"], "a read that only timed out proves nothing here: " + p.stdout)
 
     def test_r2res_a2_bytes_that_reach_classification_after_the_absolute_end_are_never_quiet_or_exempt(self) -> None:
-        # adversary-3be19c39.json A2, its input: a valid PASS receipt and matching quiet result.json, -CallDeadlineUtc 2.5 s away, and the caller suspended 3 s AFTER the read's own end check and
+        # adversary-3be19c39.json A2, its input: a valid PASS receipt and matching quiet result.json, -CallDeadlineUtc 5 s away (the input's 2.5), and the caller suspended 6 s (the input's 3) AFTER the read's own end check and
         # BEFORE the bytes are classified (the seams VenueTestPostBytesDelayMs / VenueTestPostReceiptBytesDelayMs). RED on 3be19c39: Get-VenueLegHostLoad returned quiet / not-applicable after the end,
         # so the caller could count the leg. The absolute end is checked again before a quiet or export-exempt answer is returned: unknown and provisional, never counted.
         import hashlib
@@ -877,19 +877,19 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
                 "$vc = Get-Module VenueChain; "
                 f"$a = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec 20 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(60)); Write-Output ('A=' + $a.state + '/' + $a.provisional); "   # the controls' end is far
                 f"$x = Get-VenueLegHostLoad -ReceiptPath '{exp}' -PlannedLegType 'export' -ReadTimeoutSec 20 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(60)); Write-Output ('X=' + $x.state + '/' + $x.applies); "
-                "& $vc { $script:VenueTestPostBytesDelayMs = 3000 }; "
-                f"$b = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec 20 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(2.5)); Write-Output ('B=' + $b.state + '/' + $b.provisional); Write-Output ('BWHY=' + $b.reason); "
-                "& $vc { $script:VenueTestPostBytesDelayMs = 0; $script:VenueTestPostReceiptBytesDelayMs = 3000 }; "
-                f"$y = Get-VenueLegHostLoad -ReceiptPath '{exp}' -PlannedLegType 'export' -ReadTimeoutSec 20 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(2.5)); Write-Output ('Y=' + $y.state + '/' + $y.applies); Write-Output ('YWHY=' + $y.reason); "
+                "& $vc { $script:VenueTestPostBytesDelayMs = 6000 }; "
+                f"$b = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec 20 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(5)); Write-Output ('B=' + $b.state + '/' + $b.provisional); Write-Output ('BWHY=' + $b.reason); "
+                "& $vc { $script:VenueTestPostBytesDelayMs = 0; $script:VenueTestPostReceiptBytesDelayMs = 6000 }; "
+                f"$y = Get-VenueLegHostLoad -ReceiptPath '{exp}' -PlannedLegType 'export' -ReadTimeoutSec 20 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(5));Write-Output ('Y=' + $y.state + '/' + $y.applies); Write-Output ('YWHY=' + $y.reason); "
                 "& $vc { $script:VenueTestPostReceiptBytesDelayMs = 0 }")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
         self.assertEqual(got["A"], "quiet/False", "no stall: the read inside the deadline reads quiet: " + p.stdout)
         self.assertEqual(got["X"], "not-applicable/False", "no stall: a planned export is exempt: " + p.stdout)
         self.assertEqual(got["B"], "unknown/True", "bytes classified after the absolute end are never quiet: " + p.stdout)
-        self.assertIn("absolute end", got["BWHY"], p.stdout)
+        self.assertIn("classified after the caller's absolute end", got["BWHY"], "a read that only timed out proves nothing here: " + p.stdout)
         self.assertEqual(got["Y"], "unknown/True", "a receipt answer seen after the absolute end grants no export exemption: " + p.stdout)
-        self.assertIn("absolute end", got["YWHY"], p.stdout)
+        self.assertIn("classified after the caller's absolute end", got["YWHY"], p.stdout)
 
     def test_r2res2_a2_a_call_with_no_deadline_never_returns_quiet_or_exempt_past_its_own_read_budget(self) -> None:
         # adversary-f1221390.json A2, its input: Get-VenueLegHostLoad with a read budget and NO -CallDeadlineUtc over a valid receipt and result.json; the caller is suspended past it after the reads (the seams
