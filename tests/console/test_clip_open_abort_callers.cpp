@@ -871,6 +871,7 @@ TEST(ClipOpenAbortR5Wiring, EveryDirectActiveReceiptWriteConsultsTheOwnershipPre
     struct Site { const char *function; const char *guard; };
     const Site guarded[] = {
         {"drawFrameReady", "receiptOwnedByLoadedClip( \"draw-frame-dual-iso\" )"},
+        {"on_spinBoxCutIn_valueChanged", "receiptOwnedByLoadedClip( \"look-assist-cut-in\" )"},
         {"normalizePlaybackCutRangeForLoadedClip", "receiptOwnedByLoadedClip( \"play-cut-range-repair\" )"},
         {"applyLookAssistToReceipt", "receiptOwnedByLoadedClip( \"look-assist-async-apply\" )"},
         {"on_actionResetReceipt_triggered", "receiptOwnedByLoadedClip( \"reset-receipt\" )"},

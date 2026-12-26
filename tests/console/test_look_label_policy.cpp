@@ -1411,7 +1411,14 @@ TEST(LookLabelWiring, A1r18bEveryOutcomeChangeIsFollowedByARelabel)
         }
     }
     printf("[A1r18bW] sites=%d\n", sites);
-    ASSERT_EQ(12, sites);
+    ASSERT_EQ(13, sites);
+
+    // A manual Dual ISO trim discards the old outcome before re-entering the
+    // same baseline restore and relabel path used by a flavor change.
+    const QString cut = functionBody(mw, QStringLiteral("void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)"));
+    const int reset = cut.indexOf(QStringLiteral("m_lookAssistFlavorOutcome.clear();"));
+    ASSERT_TRUE(reset > 0);
+    ASSERT_TRUE(cut.indexOf(QStringLiteral("on_checkBoxLookAssistEnable_clicked( true );"), reset) > reset);
     // The switch-off branch relabels after its clear.
     const QString toggle = functionBody(mw, QStringLiteral("void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )"));
     const int cleared = toggle.indexOf(QStringLiteral("m_lookAssistFlavorOutcome.clear();   // the baseline is back"));
