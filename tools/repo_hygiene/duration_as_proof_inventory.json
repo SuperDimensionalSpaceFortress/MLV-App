@@ -4735,6 +4735,26 @@
       ]
     },
     {
+      "path": "platform/qt/LookAssistLifecyclePolicy.h",
+      "anchor": "return boundMs <= 0 || waitedMs >= boundMs ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-DYNAMIC-1 r40: dualIsoAutoCalibrationWaitExpired ends the Dual ISO auto-calibration wait once its monotonic bound (5000 ms or the preparation time left, whichever is less) is reached; deadline bound check, never proof that calibration ran.",
+      "lines": [
+        119
+      ]
+    },
+    {
+      "path": "platform/qt/MainWindow.cpp",
+      "anchor": "if ( leftMs <= 0 )",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-DYNAMIC-1 r43: refuses to start the timer and the render of the Dual ISO auto-calibration wait when no whole millisecond of its monotonic bound is left; deadline control, never proof that a stage ran.",
+      "lines": [
+        27866
+      ]
+    },
+    {
       "path": "platform/qt/MainWindow.cpp",
       "anchor": "if ( automatedWait && remainingAutomatedMs ( ) <= 0 ) { finish ( ) ; return ; }",
       "class": "not_run_proof_structural",
@@ -4794,6 +4814,36 @@
       "justification": "LOOK-ASSIST-READY-GATE-1 r17 unit test: asserts deferredBaselineRetryDelayMs returns 0 past deadline expiry (remainingBudgetMs < 0); pure arithmetic check, no stage runs.",
       "lines": [
         6986
+      ]
+    },
+    {
+      "path": "tests/console/test_look_assist_scene.cpp",
+      "anchor": "ASSERT_EQ ( 0 , calibrationWaitBoundMs ( bound , start + std :: chrono :: microseconds ( 900 ) , start ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-DYNAMIC-1 r40 unit test: asserts that calibrationWaitBoundMs rounds 900 us of remaining preparation time down to 0 ms. The time points are literals; pure arithmetic check, no stage runs.",
+      "lines": [
+        6430
+      ]
+    },
+    {
+      "path": "tests/console/test_look_assist_scene.cpp",
+      "anchor": "\"if( leftMs <= 0 ) { *finished = true; clearDynamicAutoCalibrationWait(); logInteractionEvent( \"",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-DYNAMIC-1 r43 source pin: the text of the player's check that a calibration wait with no time left starts nothing. A string literal, no value is measured.",
+      "lines": [
+        6451
+      ]
+    },
+    {
+      "path": "tests/console/test_look_assist_scene.cpp",
+      "anchor": "if ( waiting && t % previewMs == 0 && t >= settleMs && takeCalibrationPreview ( finished , t , boundMs ) )",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-READY-GATE-1 r30 timing sweep, r39 with the player's own limit check: fake-clock model of a preview tick that sees the Dual ISO calibration settle. The numbers are loop inputs, no stage runs, and the assertions read the resulting play, refusal and end time.",
+      "lines": [
+        6277
       ]
     },
     {

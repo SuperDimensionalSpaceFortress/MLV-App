@@ -845,23 +845,23 @@ class PipelinePartBudgetTests(unittest.TestCase):
         self.assertIn(group, solo_pattern)
         self.assertGreater(worst_seconds(solo_pattern.replace(group, "", 1)), SHARD_BOUND_SECONDS)
 
-    def test_the_four_heavy_sampler_process_tests_each_run_alone(self) -> None:
+    def test_the_heavy_sampler_process_tests_each_run_alone(self) -> None:
         # CI-FLAKE-PIPELINE-SHARD-SAMPLER-BUDGET-1: job 159790962487 killed shard exact-82 (12 LookAssistSamplerProcess tests) at 240 s
-        # (exit 124). These four are about 130 s of its 138 s on a median runner.
+        # (exit 124). Four of these (all but ChildOutcome) are about 130 s of its 138 s on a median runner.
         for name in SAMPLER_PROCESS_SOLOS:
             with self.subTest(test=name):
                 self.assertIn(name, self.test_names)
                 owners = [shard for shard in self.shards if name in shard.tests]
                 self.assertEqual([shard.tests for shard in owners], [(name,)])
                 self.assertIn("-solo", owners[0].name)
-        # Only those four leave their windows; the class's other tests stay in shared shards, each in exactly one.
+        # Only those leave their windows; the class's other tests stay in shared shards, each in exactly one.
         alone = {shard.tests[0] for shard in self.shards if "-solo" in shard.name}
         self.assertEqual({name for name in alone if name.startswith("LookAssistSamplerProcess.")}, set(SAMPLER_PROCESS_SOLOS))
         self.assertEqual(sorted(name for shard in self.shards for name in shard.tests), sorted(self.test_names))
 
     def test_a_later_sampler_process_test_that_starts_with_a_solo_name_stays_shared(self) -> None:
         # Whatever follows a solo name makes another test, so the names the pattern spells for this class are read whole: exactly the
-        # four, each between ^ and $, and no open prefix that a later name of the class could start with.
+        # solo ones, each between ^ and $, and no open prefix that a later name of the class could start with.
         solo_pattern = _solo_pattern(self.part_job)
         suite = "lookassistsamplerprocess."
 
@@ -873,11 +873,11 @@ class PipelinePartBudgetTests(unittest.TestCase):
                     found.add(spelling)
             return found
 
-        four = {"^" + name + "$" for name in SAMPLER_PROCESS_SOLOS}
-        self.assertEqual(spelled(solo_pattern), four)
+        solos = {"^" + name + "$" for name in SAMPLER_PROCESS_SOLOS}
+        self.assertEqual(spelled(solo_pattern), solos)
         for added in ("^LookAssistSamplerProcess\\.EachFailed", "^LookAssistS", "ExactlyOnce$", "^LookAssistSamplerProcess\\.AHeldClipKeepsItsName$"):
             with self.subTest(added=added):
-                self.assertNotEqual(spelled(solo_pattern + "|" + added), four)
+                self.assertNotEqual(spelled(solo_pattern + "|" + added), solos)
         # The same in the plan: every test, the later ones included, is in exactly one shard, and only an open end makes one solo.
         group = "^LookAssistSamplerProcess\\.(" + "|".join(name.split(".", 1)[1] for name in SAMPLER_PROCESS_SOLOS) + ")$"
         self.assertIn(group, solo_pattern)
@@ -912,7 +912,7 @@ class PipelinePartBudgetTests(unittest.TestCase):
 
         solo_pattern = _solo_pattern(self.part_job)
         self.assertLess(worst_seconds(solo_pattern), SHARD_BOUND_SECONDS)
-        # The same weights with the four tests back in their windows are over it, so the check above can fail.
+        # The same weights with the solo tests back in their windows are over it, so the check above can fail.
         group = "|^LookAssistSamplerProcess\\.(" + "|".join(name.split(".", 1)[1] for name in SAMPLER_PROCESS_SOLOS) + ")$"
         self.assertIn(group, solo_pattern)
         self.assertGreater(worst_seconds(solo_pattern.replace(group, "", 1)), SHARD_BOUND_SECONDS)
@@ -1136,10 +1136,12 @@ THREAD_IDENTITY_SOLOS = (
 SHARD_BOUND_SECONDS = 240
 SLOWEST_MEASURED_JOB = 1.91
 
-# The four heavy LookAssistSamplerProcess tests that run alone, in the order $soloPattern names them
-# (CI-FLAKE-PIPELINE-SHARD-SAMPLER-BUDGET-1).
+# The heavy LookAssistSamplerProcess tests that run alone, in the order $soloPattern names them
+# (CI-FLAKE-PIPELINE-SHARD-SAMPLER-BUDGET-1; ChildOutcomeRequiresVerifiedMeasurementCounts is LOOK-ASSIST-DYNAMIC-1's: two full
+# sampling passes that passed 240 s together with ChildCurve in exact-82, MQ job 159732773777).
 SAMPLER_PROCESS_SOLOS = (
     "LookAssistSamplerProcess.ChildCurveEqualsTheInProcessCurve",
+    "LookAssistSamplerProcess.ChildOutcomeRequiresVerifiedMeasurementCounts",
     "LookAssistSamplerProcess.ChildNeverWritesPlayerCaptureOrTimingOutputs",
     "LookAssistSamplerProcess.EachFailedChildFallsBackExactlyOnce",
     "LookAssistSamplerProcess.EveryWorkerCountGivesTheSameCurve",

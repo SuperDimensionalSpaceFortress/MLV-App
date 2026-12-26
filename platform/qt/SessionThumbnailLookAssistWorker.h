@@ -528,7 +528,7 @@ private:
                         stats,
                         useProcessedColorStats ? &processedColorStats : nullptr,
                         displayStatsValid ? &displayStats : nullptr,
-                        flavor);
+                        flavor, result.gradedReceipt.lookAssistDynamic());
 
                     const int baseTemp = (result.gradedReceipt.temperature() == -1)
                         ? 6000

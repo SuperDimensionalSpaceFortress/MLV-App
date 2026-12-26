@@ -3,6 +3,7 @@
 
 #include "../../platform/qt/ExportReceiptClone.h"
 #include "../../platform/qt/ReceiptSettings.h"
+#include "../../platform/qt/LookAssistLifecyclePolicy.h"
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/ReceiptApplier.h"
 #include "../../src/batch/ReceiptGradeMapping.h"
@@ -13,11 +14,654 @@
 #include <QTemporaryDir>
 #include <QXmlStreamWriter>
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
+#include <tuple>
 #include <vector>
 
 using namespace lookassist;
+
+TEST(LookAssistDynamic, SparseNeutralFallbackCannotSetWhiteBalance)
+{
+    std::vector<unsigned char> rgb(100 * 100 * 3, 45);
+    const auto neutral = analyzeLookAssistThumbnail(rgb.data(), 100, 100);
+    const LookAssistKeyframe anchor{0, 0, 6000, 0};
+    for (int count : {32, 99})
+    {
+        for (int i = 0; i < 10000; ++i)
+        {
+            rgb[3 * i] = rgb[3 * i + 1] = i < count ? 45 : 60;
+            rgb[3 * i + 2] = i < count ? 45 : 200;
+        }
+        const auto sparse = analyzeLookAssistThumbnail(rgb.data(), 100, 100);
+        ASSERT_EQ(count, sparse.balanceSamples);
+        for (bool sparseAnchor : {true, false})
+        {
+            int temperature = 0, tint = 0;
+            lookAssistResolveDynamicSampleWhiteBalance(sparseAnchor ? neutral : sparse, {}, false, 0, 0,
+                anchor, {}, &temperature, &tint, sparseAnchor ? sparse : neutral);
+            ASSERT_EQ(anchor.temperature, temperature);
+            ASSERT_EQ(anchor.tint, tint);
+        }
+    }
+}
+
+TEST(LookAssistDynamic, BrightnessAlonePreservesNeutralChromaticity)
+{
+    const LookAssistKeyframe anchor{0, 0, 6000, 0};
+    const auto uniform = [](int r, int g, int b) {
+        std::vector<unsigned char> rgb;
+        for (int i = 0; i < 256; ++i)
+        {
+            rgb.push_back(r);
+            rgb.push_back(g);
+            rgb.push_back(b);
+        }
+        return analyzeLookAssistThumbnail(rgb.data(), 16, 16);
+    };
+    for (int green : {77, 80, 83})
+    {
+        const auto dim = uniform(84, green, 76);
+        const auto bright = uniform(168, green * 2, 152);
+        ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(dim, 256));
+        ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(bright, 256));
+        for (bool rising : {true, false})
+        {
+            int temperature = 0, tint = 0;
+            lookAssistResolveDynamicSampleWhiteBalance(rising ? bright : dim, {}, false, 0, 0,
+                anchor, {}, &temperature, &tint, rising ? dim : bright);
+            ASSERT_EQ(anchor.temperature, temperature);
+            ASSERT_EQ(anchor.tint, tint);
+        }
+    }
+}
+
+TEST(LookAssistDynamic, ExchangingBrightnessOnTwoSurfacesKeepsTheirWhiteBalance)
+{
+    std::vector<unsigned char> ref, sample;
+    for (int i = 0; i < 256; ++i)
+    {
+        ref.insert(ref.end(), {88, 80, 74, 146, 160, 174});
+        sample.insert(sample.end(), {176, 160, 148, 73, 80, 87});
+    }
+    const LookAssistKeyframe anchor{0, 0, 6000, 0};
+    for (bool reverse : {false, true})
+    {
+        const auto pair = lookAssistDynamicNeutralPair(reverse ? sample.data() : ref.data(),
+            reverse ? ref.data() : sample.data(), 512, 80, 80);
+        ASSERT_EQ(512, pair.anchor.neutralMidtoneSamples);
+        ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(pair.sample, 512));
+        int temp = 0, tint = 0;
+        lookAssistResolveDynamicSampleWhiteBalance(pair.sample, {}, false, 0, 0,
+            anchor, {}, &temp, &tint, pair.anchor);
+        ASSERT_EQ(anchor.temperature, temp);
+        ASSERT_EQ(anchor.tint, tint);
+    }
+}
+
+TEST(LookAssistDynamic, DimSharedNeutralsCanCorrectARejectedPatchWithoutSkippingTheSolve)
+{
+    std::vector<unsigned char> ref(512 * 3, 80), sample;
+    for (int i = 0; i < 512; ++i) sample.insert(sample.end(), {27, 32, 37});
+    const auto pair = lookAssistDynamicNeutralPair(ref.data(), sample.data(), 512, 80, 31);
+    ASSERT_EQ(512, pair.sample.balanceSamples);
+    ASSERT_EQ(0, pair.sample.neutralMidtoneSamples);
+    ASSERT_FALSE(lookAssistPreferDynamicNeutralBalance(pair.anchor, 512));
+    ASSERT_FALSE(lookAssistPreferDynamicNeutralBalance(pair.sample, 512));
+    const LookAssistKeyframe anchor{0, 0, 6000, 0};
+    int temp = 0, tint = 0;
+    lookAssistResolveDynamicSampleWhiteBalance(pair.sample, {}, false, 0, 0,
+        anchor, {}, &temp, &tint, pair.anchor);
+    ASSERT_TRUE(temp > anchor.temperature);
+    ASSERT_EQ(anchor.tint, tint);
+}
+
+TEST(LookAssistDynamic, ManualRecutKeepsOnlyOrderedSourceKeys)
+{
+    LookAssistKeyframeCurve curve;
+    ASSERT_FALSE(look_assist_lifecycle::curveFitsSource(curve, 600));
+    curve.keyframes.push_back({0, 120, 6000, 0});
+    ASSERT_TRUE(look_assist_lifecycle::curveFitsSource(curve, 600));
+    curve.keyframes.push_back({599, 40, 6000, 0});
+    ASSERT_TRUE(look_assist_lifecycle::curveFitsSource(curve, 600));
+    ASSERT_FALSE(look_assist_lifecycle::curveFitsSource(curve, 599));
+    curve.keyframes.back().frameIndex = 0;
+    ASSERT_FALSE(look_assist_lifecycle::curveFitsSource(curve, 600));
+    curve.keyframes.front().frameIndex = -1;
+    ASSERT_FALSE(look_assist_lifecycle::curveFitsSource(curve, 600));
+}
+
+TEST(LookAssistDynamic, PublishingProcessingLevelsDoesNotChangeTheSamplingGrade)
+{
+    // At clip open the sanitizer has cleared both derived levels. A baseline
+    // refresh can save the decoder's processing levels before sampling ends.
+    const auto grade = [](ReceiptSettings live) {
+        look_assist_lifecycle::clearDerivedDualIsoLevels(live);
+        return std::make_tuple(live.dualIsoWhite(), live.dualIsoBlack(), live.rawWhite(),
+                               live.rawBlack(), live.dualIsoEvCorrection(), live.dualIsoBlackDelta());
+    };
+    for (bool dualIso : {false, true})
+    {
+        ReceiptSettings receipt;
+        ASSERT_TRUE(receipt.wasNeverLoaded());
+        ASSERT_EQ(0u, receipt.dualIsoWhite());
+        ASSERT_EQ(0u, receipt.dualIsoBlack());
+        receipt.setDualIsoForced(dualIso ? 2 : 0);
+        receipt.setDualIso(dualIso ? 1 : 0);
+        receipt.setRawWhite(15000);
+        receipt.setRawBlack(20480);
+        const auto launch = grade(receipt);
+        // setReceipt saves processing levels on *both* kinds of first open.
+        const unsigned white = dualIso ? 59580u : 15000u;
+        const unsigned black = dualIso ? 8192u : 2048u;
+        receipt.setDualIsoWhite(white);
+        receipt.setDualIsoBlack(black);
+        ASSERT_TRUE(grade(receipt) == launch);
+        ASSERT_EQ(white, receipt.dualIsoWhite());
+        ASSERT_EQ(black, receipt.dualIsoBlack());
+        auto edited = receipt;
+        edited.setRawWhite(14999);
+        ASSERT_FALSE(grade(edited) == launch);
+        edited = receipt;
+        edited.setRawBlack(20481);
+        ASSERT_FALSE(grade(edited) == launch);
+        edited = receipt;
+        edited.setDualIsoEvCorrection(-800);
+        ASSERT_FALSE(grade(edited) == launch);
+        edited = receipt;
+        edited.setDualIsoBlackDelta(23);
+        ASSERT_FALSE(grade(edited) == launch);
+    }
+}
+
+TEST(LookAssistDynamic, PendingAutoCalibrationWaitsUntilResolvedBeforeSampling)
+{
+    using namespace look_assist_lifecycle;
+
+    // Pending Match Exposures seeds (-1/1/-1, -2/1/-1, partial EV or delta reset)
+    // must wait instead of locking launchGrade before the preview resolves.
+    ASSERT_TRUE(dualIsoAutoCalibrationPending(true, 1, -1, 1.0, -1));
+    ASSERT_TRUE(dualIsoAutoCalibrationPending(true, 1, -2, 1.0, -1));
+    ASSERT_TRUE(dualIsoAutoCalibrationPending(true, 1, -1, 1.0, 15));
+    ASSERT_TRUE(dualIsoAutoCalibrationPending(true, 1, -1, -4.0, -1));
+    ASSERT_FALSE(dualIsoAutoCalibrationPending(true, 1, -1, -4.0, 15));
+    ASSERT_FALSE(dualIsoAutoCalibrationPending(true, 1, 1, -4.0, 15));
+    ASSERT_FALSE(dualIsoAutoCalibrationPending(true, 2, -1, 1.0, -1));
+    ASSERT_FALSE(dualIsoAutoCalibrationPending(false, 1, -1, 1.0, -1));
+
+    const int evSliderResolved = dualIsoEvSliderValueFromCore(-4.0, -1200, 0);
+    ASSERT_EQ(-800, evSliderResolved);
+    ASSERT_EQ(-1200, dualIsoEvSliderValueFromCore(-7.0, -1200, 0));
+    ASSERT_EQ(0, dualIsoEvSliderValueFromCore(1.0, -1200, 0));
+
+    // Pending seed waits even when receipt and sliders already look populated.
+    ASSERT_FALSE(dualIsoAutoCalibrationSettledForSampling(
+        true, 1, 1, -1, 1.0, -1, true, 1, -1, 1, -800, 0, 15, 0));
+    // Resolved decoder state waits while drawFrameReady() has not yet mirrored
+    // dualIsoAutoCorrected, auto-detected pattern, EV slider, or black delta.
+    ASSERT_FALSE(dualIsoAutoCalibrationSettledForSampling(
+        true, 1, -2, -1, -4.0, 15, false, 1, 1, 1, -800, evSliderResolved, 15, 15));
+    ASSERT_FALSE(dualIsoAutoCalibrationSettledForSampling(
+        true, 1, -2, -1, -4.0, 15, true, 0, 1, 1, -800, evSliderResolved, 15, 15));
+    ASSERT_FALSE(dualIsoAutoCalibrationSettledForSampling(
+        true, 1, -2, -1, -4.0, 15, true, 1, 1, 0, -800, evSliderResolved, 15, 15));
+    ASSERT_FALSE(dualIsoAutoCalibrationSettledForSampling(
+        true, 1, -2, -1, -4.0, 15, true, 1, 1, 1, -600, evSliderResolved, 15, 15));
+    ASSERT_FALSE(dualIsoAutoCalibrationSettledForSampling(
+        true, 1, -2, -1, -4.0, 15, true, 1, 1, 1, -800, evSliderResolved, 0, 15));
+
+    // Once drawFrameReady() mirrors the resolved calibration, launch proceeds
+    // (including dark-frame black delta == 0).
+    ASSERT_TRUE(dualIsoAutoCalibrationSettledForSampling(
+        true, 1, -2, -1, -4.0, 15, true, 1, 1, 1, -800, evSliderResolved, 15, 15));
+    ASSERT_TRUE(dualIsoAutoCalibrationSettledForSampling(
+        true, 1, 1, -1, -4.0, 0, true, 0, -1, 0, -800, evSliderResolved, 0, 0));
+    // Non-HQ and manual calibration paths are never deferred.
+    ASSERT_TRUE(dualIsoAutoCalibrationSettledForSampling(
+        false, 1, 1, -1, 1.0, -1, false, 0, -1, 0, 0, 0, 0, 0));
+    ASSERT_TRUE(dualIsoAutoCalibrationSettledForSampling(
+        true, 2, 1, -1, 1.0, -1, false, 0, -1, 0, 0, 0, 0, 0));
+    ASSERT_TRUE(dualIsoAutoCalibrationSettledForSampling(
+        true, 1, 1, 1, -4.0, 15, false, 0, -1, 0, 0, -800, 0, 15));
+
+    ASSERT_EQ(std::string("no_preview"), std::string(dualIsoAutoCalibrationTimeoutReason(0, true)));
+    ASSERT_EQ(std::string("still_pending"), std::string(dualIsoAutoCalibrationTimeoutReason(2, true)));
+    ASSERT_EQ(std::string("ui_unsynced"), std::string(dualIsoAutoCalibrationTimeoutReason(1, false)));
+    ASSERT_FALSE(dualIsoAutoCalibrationWaitExpired(4999, 5000));
+    ASSERT_TRUE(dualIsoAutoCalibrationWaitExpired(5000, 5000));
+    ASSERT_TRUE(dualIsoAutoCalibrationWaitExpired(5001, 5000));
+    ASSERT_TRUE(dualIsoAutoCalibrationWaitExpired(0, 0));
+
+    QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString src = QString::fromUtf8(file.readAll());
+    const int start = src.indexOf(QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt("));
+    const int lock = src.indexOf(QStringLiteral("const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );"), start);
+    ASSERT_TRUE(start > 0 && lock > start);
+    const QString preLaunch = src.mid(start, lock - start);
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("dualIsoAutoCalibrationSettledForSampling(")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("kAutoCalibrationWaitBoundMs = 5000")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("look_assist.dynamic.auto_calibration_wait_timeout")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("dualIsoAutoCalibrationTimeoutReason(")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("dualIsoAutoCalibrationWaitExpired(")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("setTimerType( Qt::PreciseTimer )")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("waitTimeoutTimer->start( qMax( 1, remainingMs ) )")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("requestFrameRefresh( calibrationPending, \"look-assist-dynamic-auto-calibration\", ")));
+    ASSERT_EQ(3, src.count(QStringLiteral("if( !dynamicSamplingStartedAsync && !isDynamicAutoCalibrationWaitActive() )")));
+}
+
+TEST(LookAssistDynamic, GenuineManualEditDuringOrAfterAutoCalibrationStillCancelsPublication)
+{
+    QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString src = QString::fromUtf8(file.readAll());
+    const int start = src.indexOf(QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt("));
+    const int lock = src.indexOf(QStringLiteral("const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );"), start);
+    const int worker = src.indexOf(QStringLiteral("m_dynamicLookAssistSampler.start("), lock);
+    const int install = src.indexOf(QStringLiteral("ACTIVE_RECEIPT->setLookAssistKeyframes("), worker);
+    ASSERT_TRUE(start > 0 && lock > start && worker > lock && install > worker);
+
+    const QString preLaunch = src.mid(start, lock - start);
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("m_lookAssistManualEditSerial != manualEditSerialAtDefer")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("cancelWait( \"manual_edit\" );")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("cal.diso_auto_correction != expectedAutoCorrection")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("cancelWait( \"calibration_mode_changed\" );")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("m_dynamicAutoCalibrationWaitGeneration != waitGen")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("m_dynamicLookAssistSampler.generation() != expectedSamplerGen")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("m_clipOpenGeneration != expectedClipOpenGen")));
+
+    // Landing check remains strict after auto-calibration resolves and launches.
+    const QString landing = src.mid(worker, install - worker);
+    ASSERT_TRUE(landing.contains(QStringLiteral("if( launchGrade.isEmpty() || launchGrade != dynamicSamplingGrade()")));
+    ASSERT_TRUE(landing.contains(QStringLiteral("QStringLiteral(\"reason=grade_changed\")")));
+    ASSERT_FALSE(landing.contains(QStringLiteral("dualIsoAutoCalibration")));
+}
+
+TEST(LookAssistDynamic, CancellingPendingAutoCalibrationWaitReleasesOrphanedProgress)
+{
+    using look_assist_lifecycle::activeAsyncLookAssistWorkersForProgress;
+    using look_assist_lifecycle::shouldClearDynamicWaitProgressOnCancel;
+    using look_assist_lifecycle::shouldClearLookAssistProgressWhenIdle;
+    using look_assist_lifecycle::shouldClearLookAssistStatusMessage;
+    ASSERT_TRUE(shouldClearDynamicWaitProgressOnCancel(true, false, false, 0));
+    ASSERT_FALSE(shouldClearDynamicWaitProgressOnCancel(false, false, false, 0));
+    ASSERT_FALSE(shouldClearDynamicWaitProgressOnCancel(true, true, false, 0));
+    ASSERT_FALSE(shouldClearDynamicWaitProgressOnCancel(true, false, true, 0));
+    ASSERT_FALSE(shouldClearDynamicWaitProgressOnCancel(true, false, false, 1));
+    // Invalidated async worker remains counted until thread exit, but no longer
+    // owns progress once m_lookAssistAsyncTarget is cleared.
+    ASSERT_EQ(0, activeAsyncLookAssistWorkersForProgress(1, false));
+    ASSERT_TRUE(shouldClearDynamicWaitProgressOnCancel(
+        true, false, false, activeAsyncLookAssistWorkersForProgress(1, false)));
+    // A current non-invalidated worker still owns progress until landing.
+    ASSERT_EQ(1, activeAsyncLookAssistWorkersForProgress(1, true));
+    ASSERT_FALSE(shouldClearDynamicWaitProgressOnCancel(
+        true, false, false, activeAsyncLookAssistWorkersForProgress(1, true)));
+    // Clearing the last owner releases orphaned progress even when hadWait is false
+    // (e.g., Dynamic Off followed by Look Assist Off, flavor regrade, or clip close).
+    ASSERT_TRUE(shouldClearLookAssistProgressWhenIdle(false, false, false, 0));
+    ASSERT_FALSE(shouldClearLookAssistProgressWhenIdle(true, false, false, 0));
+    ASSERT_FALSE(shouldClearLookAssistProgressWhenIdle(false, true, false, 0));
+    ASSERT_FALSE(shouldClearLookAssistProgressWhenIdle(false, false, true, 0));
+    ASSERT_FALSE(shouldClearLookAssistProgressWhenIdle(false, false, false, 1));
+    // Idle progress cleanup may clear only a status bar message owned by Look Assist.
+    ASSERT_TRUE(shouldClearLookAssistStatusMessage(
+        QStringLiteral("Analyzing Look Assist..."), QStringLiteral("Analyzing Look Assist...")));
+    ASSERT_FALSE(shouldClearLookAssistStatusMessage(
+        QStringLiteral("GPU safe-start notice"), QStringLiteral("Analyzing Look Assist...")));
+    ASSERT_FALSE(shouldClearLookAssistStatusMessage(
+        QStringLiteral("Playback backend set to CUDA; takes effect at next start"), QString()));
+    ASSERT_FALSE(shouldClearLookAssistStatusMessage(QString(), QString()));
+
+    QFile header(repo_file_path(QStringLiteral("platform/qt/MainWindow.h")));
+    ASSERT_TRUE(header.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString hsrc = QString::fromUtf8(header.readAll());
+    const int clearHelper = hsrc.indexOf(QStringLiteral("void clearLookAssistProgressIfUnowned()"));
+    const int helper = hsrc.indexOf(QStringLiteral("void releaseDynamicAutoCalibrationWaitProgress()"));
+    ASSERT_TRUE(clearHelper > 0 && helper > clearHelper);
+    const QString clearBody = hsrc.mid(clearHelper, helper - clearHelper);
+    ASSERT_TRUE(clearBody.contains(QStringLiteral("activeAsyncLookAssistWorkersForProgress(")));
+    ASSERT_TRUE(clearBody.contains(QStringLiteral("shouldClearLookAssistProgressWhenIdle(")));
+    ASSERT_TRUE(clearBody.contains(QStringLiteral("m_lookAssistAsyncTarget != nullptr")));
+    ASSERT_TRUE(hsrc.mid(helper, 200).contains(QStringLiteral("clearLookAssistProgressIfUnowned();")));
+
+    QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString src = QString::fromUtf8(file.readAll());
+    const int start = src.indexOf(QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt("));
+    const int lock = src.indexOf(QStringLiteral("const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );"), start);
+    ASSERT_TRUE(start > 0 && lock > start);
+    const QString preLaunch = src.mid(start, lock - start);
+    ASSERT_EQ(2, preLaunch.count(QStringLiteral("releaseDynamicAutoCalibrationWaitProgress();")));
+    const int toggleDynamic = src.indexOf(QStringLiteral("void MainWindow::on_checkBoxLookAssistDynamic_clicked("));
+    ASSERT_TRUE(toggleDynamic > 0);
+    ASSERT_TRUE(src.mid(toggleDynamic, src.indexOf(QStringLiteral("void MainWindow::on_checkBoxLutEnable_clicked("), toggleDynamic) - toggleDynamic).contains(QStringLiteral("releaseDynamicAutoCalibrationWaitProgress();")));
+    const int toggleLook = src.indexOf(QStringLiteral("void MainWindow::on_checkBoxLookAssistEnable_clicked("));
+    ASSERT_TRUE(toggleLook > 0);
+    const QString toggleLookBody = src.mid(toggleLook, 3000);
+    const int targetReset = toggleLookBody.indexOf(QStringLiteral("m_lookAssistAsyncTarget = nullptr;"));
+    const int releaseCall = toggleLookBody.indexOf(QStringLiteral("releaseDynamicAutoCalibrationWaitProgress();"));
+    ASSERT_TRUE(targetReset > 0 && releaseCall > targetReset);
+    const int drain = src.indexOf(QStringLiteral("void MainWindow::drainLookAssistWorkers("));
+    ASSERT_TRUE(drain > 0 && src.mid(drain, 600).contains(QStringLiteral("clearLookAssistProgressIfUnowned();")));
+    const int disable = src.indexOf(QStringLiteral("void MainWindow::invalidateLookAssistAsyncOnDisable("));
+    ASSERT_TRUE(disable > 0 && src.mid(disable, 700).contains(QStringLiteral("clearLookAssistProgressIfUnowned();")));
+    const int manualEdit = src.indexOf(QStringLiteral("void MainWindow::invalidateLookAssistAsyncOnManualEdit("));
+    ASSERT_TRUE(manualEdit > 0 && src.mid(manualEdit, 1200).contains(QStringLiteral("clearLookAssistProgressIfUnowned();")));
+    const int updateProgress = src.indexOf(QStringLiteral("void MainWindow::updateLookAssistProgress("));
+    // PR 1168 and PR 1089 each kept their own owned message. One owner is left:
+    // two could each clear or keep a text that the other one had shown.
+    ASSERT_FALSE((src + hsrc).contains(QStringLiteral("StatusBarMessage")));
+    ASSERT_EQ(1, hsrc.count(QStringLiteral("look_assist_lifecycle::ProgressMessage ")));
+    const int clearProgress = src.indexOf(QStringLiteral("void MainWindow::clearLookAssistProgress("));
+    ASSERT_TRUE(updateProgress > 0 && clearProgress > updateProgress);
+    ASSERT_TRUE(src.mid(updateProgress, clearProgress - updateProgress).contains(QStringLiteral("m_lookAssistProgressMessage.show( statusBar(), message );")));
+    ASSERT_TRUE(src.mid(clearProgress, 300).contains(QStringLiteral("m_lookAssistProgressMessage.clear( statusBar() );")));
+    const int resumeAutoPlay = src.indexOf(QStringLiteral("void MainWindow::maybeResumeAutoPlayNextAfterLookAssist("));
+    ASSERT_TRUE(resumeAutoPlay > 0 && src.mid(resumeAutoPlay, 1200).contains(QStringLiteral("m_lookAssistProgressMessage.clear( statusBar() );")));
+    const int scheduleAutoPlay = src.indexOf(QStringLiteral("void MainWindow::scheduleAutoPlayNextClip("));
+    ASSERT_TRUE(scheduleAutoPlay > 0 && src.mid(scheduleAutoPlay, 1800).contains(QStringLiteral("m_lookAssistProgressMessage.show( statusBar(), msg );")));
+    ASSERT_FALSE(src.mid(updateProgress, scheduleAutoPlay - updateProgress).contains(QStringLiteral("statusBar()->clearMessage()")));
+    QFile policyFile(repo_file_path(QStringLiteral("platform/qt/LookAssistLifecyclePolicy.h")));
+    ASSERT_TRUE(policyFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    ASSERT_TRUE(QString::fromUtf8(policyFile.readAll()).contains(QStringLiteral("shouldClearLookAssistStatusMessage( bar->currentMessage(), previous )")));
+
+    // The owner itself: it takes back only its own text, and only once.
+    struct Bar
+    {
+        QString text;
+        QString currentMessage() const { return text; }
+        void showMessage(const QString &t, int) { text = t; }
+        void clearMessage() { text.clear(); }
+    } bar;
+    look_assist_lifecycle::ProgressMessage owner;
+    owner.show(&bar, QStringLiteral("Waiting for Dual ISO calibration..."));
+    owner.show(&bar, QStringLiteral("Keyframing Look..."));
+    owner.clear(&bar);
+    ASSERT_TRUE(bar.text.isEmpty());
+    owner.show(&bar, QStringLiteral("Keyframing Look..."));
+    bar.text = QStringLiteral("GPU safe-start notice");
+    owner.clear(&bar);
+    ASSERT_TRUE(bar.text == QStringLiteral("GPU safe-start notice"));
+    bar.text = QStringLiteral("Keyframing Look...");   // the same words, shown by somebody else after it let go
+    owner.clear(&bar);
+    ASSERT_FALSE(bar.text.isEmpty());
+}
+
+// PR 1168 + PR 1089: a Dual ISO calibration wait, a refused request and a refused landing all reach the ready gate.
+TEST(LookAssistDynamic, EveryRefusedSampleReachesTheAutomatedPlayGate)
+{
+    QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString src = QString::fromUtf8(file.readAll()).simplified();
+    const auto between = [&](const char *from, const char *to) {
+        const int begin = src.indexOf(QString::fromLatin1(from));
+        const int end = src.indexOf(QString::fromLatin1(to), begin);
+        ASSERT_TRUE(begin > 0 && end > begin);
+        return src.mid(begin, end - begin);
+    };
+    const QString state = between("AutomatedLook MainWindow::automatedLookState()", "bool MainWindow::automatedLookBudgetAvailable(");
+    ASSERT_TRUE(state.contains(QStringLiteral(
+        "look.setDynamicWork( m_dynamicLookAssistSampler.isSamplingInFlight(), isDynamicAutoCalibrationWaitActive(), "
+        "m_failedAutomatedLookGeneration, m_dynamicLookAssistSampler.generation() ); return look;")));
+    ASSERT_TRUE(state.indexOf(QStringLiteral("look.needsCurve =")) < state.indexOf(QStringLiteral("look.setDynamicWork(")));
+    ASSERT_TRUE(state.indexOf(QStringLiteral("look.safetyFallback =")) < state.indexOf(QStringLiteral("look.setDynamicWork(")));
+
+    const QString launch = between("void MainWindow::startDynamicLookAssistSamplingForReceipt(", "m_dynamicLookAssistSampler.start(");
+    for (const char *refusal : {
+             "if( job.liveLinearisation.isEmpty() ) { noteDynamicLookSampleRefused(); return; }",
+             "captureCalibration( m_pMlvObject, job.receipt, liveCalibration ) ) { noteDynamicLookSampleRefused(); return; }",
+             "if( launchGrade.isEmpty() ) { noteDynamicLookSampleRefused(); return; }",
+             "noteDynamicLookSampleRefused(); clearLookAssistProgress(); maybeResumeAutoPlayNextAfterLookAssist( receipt ); } };",   // cancelled
+             "noteDynamicLookSampleRefused(); clearLookAssistProgress(); maybeResumeAutoPlayNextAfterLookAssist( receipt ); } );",   // timed out
+             "if( !m_dynamicLookAssistSampler.isSamplingInFlight() && !isDynamicAutoCalibrationWaitActive() ) "
+             "{ clearLookAssistProgress(); maybeResumeAutoPlayNextAfterLookAssist( receipt ); } };"})   // restarted, no sample
+        ASSERT_EQ(1, launch.count(QString::fromLatin1(refusal)));
+
+    // The landing: every guard of both sides stands before the curve is stored, and each refusal answers the wait.
+    const QString landing = between("result.recordFields() );", "ACTIVE_RECEIPT->setLookAssistKeyframes(");
+    for (const char *guard : {
+             "result.cancelled || !result.success || sourceMismatch",
+             "std::chrono::steady_clock::now() >= sampledDeadline",
+             "!result.allSamplesMeasured && ( preparing || !result.curve.isDynamic() )",
+             "!sampledTarget.matches( automatedLookTarget() )",
+             "receiptOwnedByLoadedClip( \"look-assist-dynamic-apply\" )",
+             "m_nextClipAdmission.current( sampledTicket )",
+             "if( launchGrade.isEmpty() || launchGrade != dynamicSamplingGrade() "
+             "|| !look_assist_lifecycle::curveFitsSource( result.curve, totalFrames ) )",
+             "QStringLiteral(\"reason=grade_changed\") ); noteDynamicLookSampleRefused(); "
+             "resumeIfWaiting( result.receiptIdentity ); return; }"})
+        ASSERT_EQ(1, landing.count(QString::fromLatin1(guard)));
+}
+
+TEST(LookAssistDynamic, ReplayChecksWorkerInputsBeforeLandingAndReadsTheAppliedPlaybackPolicy)
+{
+    QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString src = QString::fromUtf8(file.readAll());
+    const int snapshot = src.indexOf(QStringLiteral("QByteArray MainWindow::dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot )"));
+    const int replay = src.indexOf(QStringLiteral("QString MainWindow::dynamicReplayBinding( const llrawproc_runtime_state_t *sampled )"), snapshot);
+    const int start = src.indexOf(QStringLiteral("const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );"), replay);
+    const int worker = src.indexOf(QStringLiteral("m_dynamicLookAssistSampler.start("), start);
+    const int check = src.indexOf(QStringLiteral("launchGrade != dynamicSamplingGrade()"), worker);
+    const int install = src.indexOf(QStringLiteral("ACTIVE_RECEIPT->setLookAssistKeyframes("), worker);
+    ASSERT_TRUE(snapshot > 0 && snapshot < replay && replay < start && start < worker && worker < check && check < install);
+    const auto inputs = src.mid(snapshot, replay - snapshot);
+    ASSERT_TRUE(inputs.contains(QStringLiteral("captureReceiptControls( &live );")));
+    ASSERT_TRUE(inputs.contains(QStringLiteral("live.setExposure( 0 );")));
+    ASSERT_TRUE(inputs.contains(QStringLiteral("live.setTemperature( 6000 );")));
+    ASSERT_TRUE(inputs.contains(QStringLiteral("live.setTint( 0 );")));
+    ASSERT_FALSE(inputs.contains(QStringLiteral("live.setRawBlack(")));
+    ASSERT_FALSE(inputs.contains(QStringLiteral("live.setRawWhite(")));
+    const auto clear = QStringLiteral("look_assist_lifecycle::clearDerivedDualIsoLevels( live );");
+    const int normalized = inputs.indexOf(clear);
+    ASSERT_TRUE(normalized > inputs.indexOf(QStringLiteral("captureReceiptControls( &live );")));
+    ASSERT_TRUE(normalized < inputs.indexOf(QStringLiteral("writeXmlElementsToFile( &writer, &live );")));
+    ASSERT_FALSE(src.mid(replay, start - replay).contains(clear));
+    ASSERT_TRUE(src.mid(replay, start - replay).contains(QStringLiteral("writeXmlElementsToFile( &writer, &live );")));
+    ASSERT_TRUE(src.contains(QStringLiteral("job.receipt.rawBlack() == ui->horizontalSliderRawBlack->value()")));
+    const int copy = src.indexOf(QStringLiteral("job.receipt = *receipt;"), replay);
+    ASSERT_TRUE(copy > replay && copy < start);
+    ASSERT_TRUE(src.mid(copy, start - copy).contains(QStringLiteral("captureReceiptControls( &job.receipt );")));
+    ASSERT_TRUE(inputs.contains(QStringLiteral("captureCalibration( m_pMlvObject, live, calibration )")));
+    ASSERT_TRUE(inputs.contains(QStringLiteral("if( snapshot ) *snapshot = calibration;")));
+    ASSERT_TRUE(inputs.contains(QStringLiteral("calibrationId( calibration )")));
+    ASSERT_TRUE(src.mid(replay, copy - replay).contains(QStringLiteral("calibrationId( calibration )")));
+    ASSERT_TRUE(src.mid(start, worker - start).contains(QStringLiteral("calibrationId( job.calibration )")));
+    for (const auto &input : {"chromaSmooth", "dualIso", "dualIsoInterpolation", "dualIsoAliasMap", "dualIsoFrBlending"})
+        ASSERT_TRUE(src.mid(start, worker - start).contains(QStringLiteral("job.receipt.%1() ==").arg(input)));
+    for (const auto &input : {"effectivePlaybackScaleFactorForRequest()", "m_playbackQualityMode"})
+    {
+        ASSERT_FALSE(inputs.contains(input));
+        ASSERT_TRUE(src.mid(replay, copy - replay).contains(input));
+    }
+    // The RAW match is part of the one measured fact, which the sampler computes and the gate and this log both read.
+    ASSERT_TRUE(src.mid(start, worker - start).contains(QStringLiteral("job.rawStateMatches = rawMatches;")));
+    ASSERT_FALSE(src.mid(worker, install - worker).contains(QStringLiteral("rawMatches")));
+    ASSERT_EQ(1, src.count(QStringLiteral(".arg( bool01( result.allSamplesMeasured ) )")));
+    QFile samplerFile(repo_file_path(QStringLiteral("platform/qt/DynamicLookAssistSampler.h")));
+    ASSERT_TRUE(samplerFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    ASSERT_TRUE(QString::fromUtf8(samplerFile.readAll()).simplified().contains(QStringLiteral(
+        "result.allSamplesMeasured = result.success && result.allSamplesMeasured "
+        "&& result.workersSampled > 0 && task.job.rawStateMatches;")));
+    // Trimming the saved keys while they are sampled again is no other grade; the replay proof still names the keys.
+    ASSERT_TRUE(inputs.indexOf(QStringLiteral("live.setLookAssistKeyframes( QString() );"))
+                > inputs.indexOf(QStringLiteral("captureReceiptControls( &live );")));
+    ASSERT_FALSE(src.mid(replay, start - replay).contains(QStringLiteral("setLookAssistKeyframes(")));
+    ASSERT_TRUE(src.mid(replay, copy - replay).contains(QStringLiteral("if( sampled ) calibration = *sampled;")));
+    ASSERT_TRUE(src.mid(start, worker - start).contains(QStringLiteral("const auto launchCalibration = job.calibration;")));
+    ASSERT_TRUE(src.indexOf(QStringLiteral(".arg( dynamicReplayBinding( &launchCalibration ) )"), install) > install);
+    ASSERT_EQ(1, src.count(QStringLiteral(".arg( dynamicReplayBinding() )")));
+    ASSERT_EQ(3, src.count(QStringLiteral("dynamicSamplingStartedAsync = m_dynamicLookAssistSampler.isSamplingInFlight();")));
+    const int applied = src.indexOf(QStringLiteral("const auto replayEvidence = "));
+    ASSERT_TRUE(applied > 0);
+    ASSERT_TRUE(src.mid(applied, 1600).contains(QStringLiteral("llrpGetDualIsoAliasMapMode( m_pMlvObject )")));
+    ASSERT_TRUE(src.mid(applied, 1600).contains(QStringLiteral("llrpGetDualIsoPlaybackForceDisableAliasMap( m_pMlvObject )")));
+    ASSERT_EQ(2, src.count(QStringLiteral("replayEvidence()")));
+    ASSERT_EQ(2, src.count(QStringLiteral("dualIsoMethodForReset( m_pMlvObject->llrawproc->diso_auto_correction,")));
+    ASSERT_EQ(1, src.count(QStringLiteral("dualIsoResetForDarkFrame( *m_pMlvObject->llrawproc,")));
+    ASSERT_EQ(1, src.count(QStringLiteral("dualIsoResetForPattern( *m_pMlvObject->llrawproc,")));
+}
+
+TEST(LookAssistDynamic, StrictMeasurementRequiresTheActualTargetAndConsistentCorrection)
+{
+    ASSERT_FALSE(lookAssistDynamicMeasurementComplete(1, false, true));
+    ASSERT_FALSE(lookAssistDynamicMeasurementComplete(7, false, true));
+    ASSERT_TRUE(lookAssistDynamicMeasurementComplete(8, false, true));
+    ASSERT_FALSE(lookAssistDynamicMeasurementComplete(96, false, false));
+    ASSERT_FALSE(lookAssistDynamicMeasurementComplete(96, true, true));
+
+    // Regression (sol r39 B1): cut 0..1, anchor 0, medians 96, 1 (exposureFallback on frame 1)
+    // must never be overwritten to allSamplesMeasured=true.
+    {
+        const std::vector<int> frames = {0, 1};
+        std::vector<LookAssistDynamicSample> readings(2);
+        readings[0].frameIndex = 0;
+        readings[0].valid = true;
+        readings[0].exposureFallback = !usableLookAssistExposure(96.0);
+        readings[1].frameIndex = 1;
+        readings[1].valid = true;
+        readings[1].exposureFallback = !usableLookAssistExposure(1.0);
+        bool measured = true;
+        ASSERT_TRUE(finalizeDynamicLookAssistMeasurement(96.0, false, 0, frames, readings, 2, &measured));
+        ASSERT_FALSE(measured);
+
+        readings[1].exposureFallback = !usableLookAssistExposure(96.0);
+        ASSERT_TRUE(finalizeDynamicLookAssistMeasurement(96.0, false, 0, frames, readings, 2, &measured));
+        ASSERT_TRUE(measured);
+    }
+
+    // Regression (sol r40 #4): manual varying fallback curve (allSamplesMeasured=false)
+    // remains publishable as an editable estimate without certifying Play; singleton fallback drops.
+    {
+        QFile samplerFile(repo_file_path(QStringLiteral("platform/qt/DynamicLookAssistSampler.h")));
+        ASSERT_TRUE(samplerFile.open(QIODevice::ReadOnly | QIODevice::Text));
+        const QString samplerSrc = QString::fromUtf8(samplerFile.readAll());
+        ASSERT_TRUE(samplerSrc.contains(QStringLiteral("return ok && !curve.isEmpty() && ( allSamplesMeasured || curve.isDynamic() );")));
+        ASSERT_TRUE(samplerSrc.contains(QStringLiteral("else if( shouldPublishSampledCurve( ok, result.allSamplesMeasured, curve ) )")));
+    }
+}
+
+TEST(LookAssistDynamic, BrightnessCannotSwitchTheReferenceSurface)
+{
+    auto scene = [](int gain) {
+        std::vector<unsigned char> rgb;
+        for (int i = 0; i < 512; ++i)
+        {
+            rgb.push_back((i < 320 ? 125 : 76) * gain);
+            rgb.push_back((i < 320 ? 121 : 80) * gain);
+            rgb.push_back((i < 320 ? 109 : 84) * gain);
+        }
+        return rgb;
+    };
+    const auto low = scene(1), high = scene(2);
+    const auto dim = analyzeLookAssistThumbnail(low.data(), 32, 16);
+    const auto bright = analyzeLookAssistThumbnail(high.data(), 32, 16);
+    const auto pair = lookAssistDynamicNeutralPair(low.data(), high.data(), 512, dim.median, bright.median);
+    ASSERT_EQ(192, pair.anchor.balanceSamples);
+    ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(pair.anchor, 512));
+    ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(pair.sample, 512));
+    const LookAssistKeyframe anchor{0, 0, 6000, 0};
+    for (bool rising : {true, false})
+    {
+        int temperature = 0, tint = 0;
+        lookAssistResolveDynamicSampleWhiteBalance(rising ? bright : dim, {}, false, 0, 0,
+            anchor, {}, &temperature, &tint, rising ? dim : bright);
+        ASSERT_EQ(anchor.temperature, temperature);
+        ASSERT_EQ(anchor.tint, tint);
+        lookAssistResolveDynamicSampleWhiteBalance(rising ? pair.sample : pair.anchor, {}, false, 0, 0,
+            anchor, {}, &temperature, &tint, rising ? pair.anchor : pair.sample);
+        ASSERT_EQ(anchor.temperature, temperature);
+        ASSERT_EQ(anchor.tint, tint);
+    }
+}
+
+TEST(LookAssistDynamic, HighlightMajorityCannotSteerSharedMidtones)
+{
+    std::vector<unsigned char> ref(512 * 3, 120), sample(ref);
+    for (int i = 128; i < 512; ++i)
+    {
+        for (int c = 0; c < 3; ++c)
+        {
+            ref[3*i+c] = 220;
+            sample[3*i+c] = 212 + 8*c;
+        }
+    }
+    const auto scene = analyzeDynamicLookAssistThumbnail(sample.data(), 32, 16);
+    ASSERT_EQ(120, scene.balanceR);
+    ASSERT_EQ(120, scene.balanceB);
+    ASSERT_EQ(212, analyzeLookAssistThumbnail(sample.data(), 32, 16).balanceR);
+    const auto pair = lookAssistDynamicNeutralPair(ref.data(), sample.data(), 512, 220, 218);
+    ASSERT_EQ(128, pair.sample.balanceSamples);
+    ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(pair.sample, 512));
+    const LookAssistKeyframe anchor{0, 0, 6000, 0};
+    int temp = 0, tint = 0;
+    lookAssistResolveDynamicSampleWhiteBalance(pair.sample, {}, false, 0, 0,
+        anchor, {}, &temp, &tint, pair.anchor);
+    ASSERT_EQ(anchor.temperature, temp);
+    ASSERT_EQ(anchor.tint, tint);
+}
+
+TEST(LookAssistDynamic, SharedMidtonesRetainRealColorChangesAndRejectDisjointSupport)
+{
+    const LookAssistKeyframe anchor{0, 0, 6000, 0};
+    std::vector<unsigned char> ref, sample;
+    for (int i = 0; i < 512; ++i)
+    {
+        if (i < 320) ref.insert(ref.end(), {125, 121, 109});
+        else ref.insert(ref.end(), {0, 0, 0});
+        if (i < 128) sample.insert(sample.end(), {250, 242, 218});
+        else sample.insert(sample.end(), {125, 121, 109});
+    }
+    for (bool changeCast : {false, true})
+    {
+        if (changeCast)
+            for (int i = 128; i < 320; ++i) std::swap(sample[3*i], sample[3*i+2]);
+        const auto pair = lookAssistDynamicNeutralPair(ref.data(), sample.data(), 512, 120, 120);
+        ASSERT_EQ(192, pair.anchor.balanceSamples);
+        ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(pair.anchor, 512));
+        ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(pair.sample, 512));
+        int temperature = 0, tint = 0;
+        lookAssistResolveDynamicSampleWhiteBalance(pair.sample, {}, false, 0, 0,
+            anchor, {}, &temperature, &tint, pair.anchor);
+        if (changeCast) ASSERT_TRUE(temperature > anchor.temperature);
+        else ASSERT_EQ(anchor.temperature, temperature);
+        ASSERT_EQ(anchor.tint, tint);
+    }
+    std::fill(sample.begin(), sample.begin() + 320 * 3, 0);
+    const auto disjoint = lookAssistDynamicNeutralPair(ref.data(), sample.data(), 512, 120, 120);
+    ASSERT_FALSE(lookAssistPreferDynamicNeutralBalance(disjoint.sample, 512));
+    ASSERT_EQ(0, disjoint.anchor.balanceSamples);
+}
+
+TEST(LookAssistDynamic, ShadowNeutralsDoNotCountAsBroadMidtones)
+{
+    std::vector<unsigned char> rgb;
+    for (int i = 0; i < 512; ++i)
+    {
+        rgb.push_back(i < 128 ? 23 : i < 192 ? 120 : 210);
+        rgb.push_back(i < 128 ? 23 : i < 192 ? 120 : 80);
+        rgb.push_back(i < 128 ? 23 : i < 192 ? 120 : 20);
+    }
+    const auto scene = analyzeLookAssistThumbnail(rgb.data(), 32, 16);
+    ASSERT_TRUE(scene.median >= 64);
+    ASSERT_EQ(64, scene.neutralMidtoneSamples);
+    ASSERT_FALSE(lookAssistPreferDynamicNeutralBalance(scene, 512));
+}
+
+TEST(LookAssistDynamic, VeryLargeSampleSpacingPreservesOnlyEndpoints)
+{
+    LookAssistDynamicConfig cfg;
+    cfg.sampleIntervalSeconds = 134217728.0;
+    for (double fps : {32.0, 1.0e308})
+    {
+        const auto frames = lookAssistDynamicSampleFrames(0, 10, fps, cfg);
+        ASSERT_EQ(size_t(2), frames.size());
+        ASSERT_EQ(0, frames.front());
+        ASSERT_EQ(10, frames.back());
+    }
+}
 
 TEST(LookAssistDynamic, SampleScheduleRespectsIntervalEndpointsAndCap)
 {
@@ -735,10 +1379,167 @@ TEST(LookAssistDynamic, R7SafetyFallbackToggleResetKeyframesAndBatchNoLookAssist
     ASSERT_TRUE(mwSource.contains(QStringLiteral("export_receipt::applyDynamicLookaheadPreviewConfig(")));
 }
 
+TEST(LookAssistDynamic, WarmGradeSurvivesPatchFallbackAtMidtoneBoundary)
+{
+    const LookAssistKeyframe anchor{0, 0, 5600, 3};
+    const LookAssistWhiteBalanceBounds bounds{2000, 10000, -100, 100};
+    LookAssistStats reference;
+    reference.neutralMidtoneSamples = reference.balanceSamples = 30000;
+    reference.balanceR = 128.5;
+    reference.balanceG = 123.3;
+    reference.balanceB = 116.3;
+    for (int anchorMedian : {122, 60})
+    {
+        reference.median = anchorMedian;
+        for (int sampleMedian : {63, 64})
+        {
+            auto sample = reference;
+            sample.median = sampleMedian;
+            const bool broad = lookAssistPreferDynamicNeutralBalance(reference, 64000)
+                            && lookAssistPreferDynamicNeutralBalance(sample, 64000);
+            ASSERT_EQ(anchorMedian >= 64 && sampleMedian >= 64, broad);
+            int temp = 0, tint = 0;
+            lookAssistResolveDynamicSampleWhiteBalance(sample, {}, false, 0, 0, anchor, bounds,
+                                                       &temp, &tint, reference);
+            ASSERT_EQ(anchor.temperature, temp);
+            ASSERT_EQ(anchor.tint, tint);
+
+            // A missing reference must not turn the grade into an absolute cast.
+            lookAssistResolveDynamicSampleWhiteBalance(sample, {}, false, 0, 0, anchor, bounds,
+                                                       &temp, &tint, {});
+            ASSERT_EQ(anchor.temperature, temp);
+            ASSERT_EQ(anchor.tint, tint);
+        }
+    }
+}
+
+TEST(LookAssistDynamic, ConstantWarmGradeKeepsAnchorButActualLightingChangeMoves)
+{
+    const LookAssistKeyframe anchor{0, 0, 5600, 3};
+    const LookAssistWhiteBalanceBounds bounds{2000, 10000, -100, 100};
+    LookAssistStats reference;
+    reference.median = 122;
+    reference.neutralMidtoneSamples = reference.balanceSamples = 30000;
+    reference.balanceR = 128.5;
+    reference.balanceG = 123.3;
+    reference.balanceB = 116.3;
+    ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(reference, 64000));
+    for (bool changeLight : {false, true})
+    {
+        std::vector<LookAssistDynamicSample> samples;
+        for (int i = 0; i < 11; ++i)
+        {
+            LookAssistStats stats = reference;
+            if (changeLight && i >= 4)
+            {
+                stats.balanceR = 116;
+                stats.balanceB = 128;
+                stats.balanceG = 132;
+            }
+            ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(stats, 64000));
+            LookAssistDynamicSample sample;
+            sample.frameIndex = i * 30;
+            sample.exposure = anchor.exposure;
+            sample.temperature = anchor.temperature;
+            sample.tint = anchor.tint;
+            sample.valid = true;
+            if (i != 0)
+                lookAssistResolveDynamicSampleWhiteBalance(stats, {}, false, 0, 0, anchor, bounds,
+                                                          &sample.temperature, &sample.tint, reference);
+            samples.push_back(sample);
+        }
+        const auto curve = buildLookAssistKeyframeCurve(samples, anchor, bounds);
+        ASSERT_FALSE(curve.isEmpty());
+        if (!changeLight)
+        {
+            ASSERT_EQ(anchor.temperature, curve.keyframes.front().temperature);
+            ASSERT_EQ(anchor.tint, curve.keyframes.front().tint);
+            ASSERT_FALSE(curve.isDynamic());
+        }
+        else
+        {
+            ASSERT_TRUE(curve.isDynamic());
+            ASSERT_TRUE(curve.keyframes.back().temperature > anchor.temperature);
+            ASSERT_TRUE(curve.keyframes.back().tint > anchor.tint);
+        }
+    }
+}
+
+TEST(LookAssistDynamic, BroadMidtoneNeutralsResistChangingPatchColors)
+{
+    const LookAssistKeyframe anchor{0, 380, 6330, -12};
+    const LookAssistWhiteBalanceBounds bounds{4800, 10000, -22, 10};
+    LookAssistAutoWhiteBalancePatch patch;
+    patch.valid = true;
+    patch.luma = 165;
+    patch.chroma = 9;
+    std::vector<LookAssistDynamicSample> samples;
+    for (int i = 0; i < 12; ++i)
+    {
+        // The same lighting, with changing foreground patches in the frame.
+        LookAssistStats stats;
+        stats.median = 119;
+        stats.neutralMidtoneSamples = stats.balanceSamples = 30000;
+        stats.balanceR = 113;
+        stats.balanceG = 129;
+        stats.balanceB = 123;
+        const bool broad = lookAssistPreferDynamicNeutralBalance(stats, 64000);
+        ASSERT_TRUE(broad);
+        LookAssistDynamicSample s;
+        s.frameIndex = i * 30;
+        s.valid = true;
+        s.exposure = anchor.exposure;
+        auto reference = stats;
+        reference.balanceR = reference.balanceG = reference.balanceB = 120;
+        lookAssistResolveDynamicSampleWhiteBalance(stats, patch, !broad,
+            i % 2 ? 7550 : 8400, 24, anchor, bounds, &s.temperature, &s.tint, reference);
+        ASSERT_TRUE(s.temperature >= anchor.temperature && s.temperature < 7100);
+        ASSERT_TRUE(s.tint > anchor.tint && s.tint <= bounds.maxTint);
+        samples.push_back(s);
+    }
+    const auto curve = buildLookAssistKeyframeCurve(samples, anchor, bounds);
+    ASSERT_FALSE(curve.isEmpty());
+    for (const auto &key : curve.keyframes)
+    {
+        ASSERT_EQ(anchor.exposure, key.exposure);
+        ASSERT_TRUE(key.temperature >= anchor.temperature && key.temperature < 7100);
+    }
+}
+
+TEST(LookAssistDynamic, LowConfidenceAndStrongCastsKeepThePatchSolve)
+{
+    LookAssistStats stats;
+    stats.neutralMidtoneSamples = stats.balanceSamples = 250;
+    stats.median = 128;
+    stats.balanceR = stats.balanceG = stats.balanceB = 128;
+    ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(stats, 1000));
+    ASSERT_FALSE(lookAssistPreferDynamicNeutralBalance(stats, 1001));
+    ASSERT_FALSE(lookAssistPreferDynamicNeutralBalance(stats, 0));
+    stats.median = 12;
+    ASSERT_FALSE(lookAssistPreferDynamicNeutralBalance(stats, 1000));
+    stats.median = 128;
+    stats.balanceG = 146;
+    ASSERT_FALSE(lookAssistPreferDynamicNeutralBalance(stats, 1000));
+    stats.balanceG = 128;
+    for (const int direction : {-1, 1})
+    {
+        stats.balanceB = 128 + direction * 22;
+        ASSERT_FALSE(lookAssistPreferDynamicNeutralBalance(stats, 1000));
+        LookAssistAutoWhiteBalancePatch patch;
+        patch.valid = true;
+        patch.luma = 160;
+        patch.chroma = 3;
+        int temperature = 0, tint = 0;
+        lookAssistResolveDynamicSampleWhiteBalance(stats, patch, true, 6000 + direction * 1400,
+            4, LookAssistKeyframe{0, 200, 6000, 0}, LookAssistWhiteBalanceBounds{}, &temperature, &tint, {});
+        ASSERT_EQ(6000 + direction * 1400, temperature);
+    }
+}
+
 TEST(LookAssistDynamic, RejectedPatchSolveFallsBackToNeutralBalanceWhiteBalance)
 {
     LookAssistStats stats;
-    stats.balanceSamples = 250;
+    stats.neutralMidtoneSamples = stats.balanceSamples = 250;
     stats.balanceR = 148.0;
     stats.balanceG = 132.0;
     stats.balanceB = 112.0; // warm cast: B - R = -36
@@ -760,12 +1561,14 @@ TEST(LookAssistDynamic, RejectedPatchSolveFallsBackToNeutralBalanceWhiteBalance)
     bounds.minTint = -50;
     bounds.maxTint = 50;
 
+    auto reference = stats;
+    reference.balanceR = reference.balanceG = reference.balanceB = 128;
     int rejectedTemp = 0;
     int rejectedTint = 0;
     lookAssistResolveDynamicSampleWhiteBalance(
         stats, patch, /*hasPatchSolve=*/false,
         anchor.temperature, anchor.tint,
-        anchor, bounds, &rejectedTemp, &rejectedTint );
+        anchor, bounds, &rejectedTemp, &rejectedTint, reference );
     ASSERT_TRUE( rejectedTemp < anchor.temperature - 500 );
 
     int acceptedTemp = 0;
@@ -773,7 +1576,7 @@ TEST(LookAssistDynamic, RejectedPatchSolveFallsBackToNeutralBalanceWhiteBalance)
     lookAssistResolveDynamicSampleWhiteBalance(
         stats, patch, /*hasPatchSolve=*/true,
         anchor.temperature, anchor.tint,
-        anchor, bounds, &acceptedTemp, &acceptedTint );
+        anchor, bounds, &acceptedTemp, &acceptedTint, reference );
     ASSERT_EQ( anchor.temperature, acceptedTemp );
     ASSERT_EQ( anchor.tint, acceptedTint );
 

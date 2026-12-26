@@ -88,6 +88,7 @@
 #include "ReceiptCopyMaskDialog.h"
 #include "QRecentFilesMenu.h"
 #include "PlaybackQualityPolicy.h"
+#include "PlaybackQualityStatusLabel.h"
 #include "PlaybackConformPolicy.h"
 #include "PlaybackSourceAdvanceTracker.h"
 #include "batch/BatchTypes.h"
@@ -1001,7 +1002,7 @@ private:
     bool m_doubleClickViewerFullscreen = true; // PLAYER-DOUBLECLICK-FULLSCREEN-1: the persisted "Double-Click Viewer Toggles Fullscreen" setting
     viewer_dblclick::Gate m_viewerDoubleClickGate; // first-press tool record for the viewer double-click
     viewer_dblclick::ViewerState viewerDoubleClickState( const QObject *target, const QPointF &pos ) const;
-    QLabel *m_pPlaybackQualityIndicator = nullptr; // Phase 4E
+    PlaybackQualityStatusLabel *m_pPlaybackQualityIndicator = nullptr; // Phase 4E
     // Phase 4F-toolbar: Playback Quality dropdown on the main toolbar. The
     // button is a second view onto the same Playback Quality QActions used
     // by the Playback -> Playback Quality menu and the Q shortcut.
@@ -1043,6 +1044,8 @@ private:
     double m_newPosDropMode;
     bool m_dontDraw;
     bool m_frameStillDrawing;
+    int m_pendingDualIsoPattern = -1;   // the Dual ISO pattern picked while a frame was drawing; -1: none
+    void applyPendingDualIsoPattern();
     bool m_fileLoaded = false;
     // PLAYER-CURSOR-AUTOHIDE-1: fullscreen cursor auto-hide (one idle clock, shared later by
     // PLAYER-FULLSCREEN-CONTROL-BAR-1; no second timer).
@@ -1128,6 +1131,7 @@ private:
     bool m_zoomModeChanged;
     bool m_playbackStopped;
     bool m_dualIsoPlaybackPreviewActive;
+    int m_dualIsoPlaybackPolicyScale = 0;
     /* Phase 4E: Playback Quality state. m_playbackQualityMode reflects the
      * persisted user choice; m_playbackQualityActiveScale and
      * m_playbackQualityActiveHq reflect the *effective* state for the next
@@ -1330,6 +1334,7 @@ private:
     // LOOK-ASSIST-DYNAMIC-1: active keyframe curve & background sampler for Dynamic Look Assist.
     lookassist::LookAssistKeyframeCurve m_activeDynamicLookCurve;
     const void *m_activeDynamicLookReceipt = nullptr;
+    QByteArray m_sampledDarkFrame;   // the external dark frame the landed curve was measured with; empty when it used none
     DynamicLookAssistSampler m_dynamicLookAssistSampler;
     uint64_t m_failedAutomatedLookGeneration = 0;
     look_assist_lifecycle::CompletedLookSample m_completedLookSample;
@@ -1339,12 +1344,59 @@ private:
     QElapsedTimer m_startupLookWaitTimer;
     look_assist_lifecycle::LookTarget m_startupLookTarget;
     QElapsedTimer currentLookTimer() const;
-    bool hasMeasuredLookCurve( const lookassist::LookAssistKeyframeCurve &curve ) const;
-    bool canReuseLookCurve( const lookassist::LookAssistKeyframeCurve &curve ) const;
+    bool hasMeasuredLookCurve( const lookassist::LookAssistKeyframeCurve &curve );
+    look_assist_lifecycle::SampledGrade measuredLookCurveGrade( const lookassist::LookAssistKeyframeCurve &curve );
+    bool canReuseLookCurve( const lookassist::LookAssistKeyframeCurve &curve );
     look_assist_lifecycle::AutomatedLook automatedLookState();
     bool curveMatchesPlaybackCut( const lookassist::LookAssistKeyframeCurve &curve,
                                   int sampledFirst = -1, int sampledLast = -1, int sampledAnchor = -1 ) const;
     bool waitForAutomatedLookAssist( const char *site, int *waitMs = nullptr, bool refreshDiagnostics = false );
+    bool m_dynamicAutoCalibrationWaitActive = false;
+    uint64_t m_dynamicAutoCalibrationWaitGeneration = 0;
+    uint64_t m_dynamicAutoCalibrationWaitSamplerGeneration = 0;
+    QMetaObject::Connection m_dynamicAutoCalibrationReadyConnection;
+    QPointer<QTimer> m_dynamicAutoCalibrationTimeoutTimer;
+    bool isDynamicAutoCalibrationWaitActive() const
+    {
+        return m_dynamicAutoCalibrationWaitActive
+            && m_dynamicAutoCalibrationWaitSamplerGeneration == m_dynamicLookAssistSampler.generation();
+    }
+    void clearDynamicAutoCalibrationWait()
+    {
+        m_dynamicAutoCalibrationWaitActive = false;
+        m_dynamicAutoCalibrationWaitSamplerGeneration = 0;
+        ++m_dynamicAutoCalibrationWaitGeneration;
+        if( m_dynamicAutoCalibrationReadyConnection )
+        {
+            QObject::disconnect( m_dynamicAutoCalibrationReadyConnection );
+            m_dynamicAutoCalibrationReadyConnection = QMetaObject::Connection();
+        }
+        if( QTimer *timer = m_dynamicAutoCalibrationTimeoutTimer )
+        {
+            m_dynamicAutoCalibrationTimeoutTimer = nullptr;
+            timer->stop();
+            timer->deleteLater();
+        }
+    }
+    void clearLookAssistProgressIfUnowned()
+    {
+        const int activeWorkers = look_assist_lifecycle::activeAsyncLookAssistWorkersForProgress(
+            m_lookAssistWorkersInFlight.load( std::memory_order_acquire ),
+            m_lookAssistAsyncTarget != nullptr );
+        if( look_assist_lifecycle::shouldClearLookAssistProgressWhenIdle(
+                isDynamicAutoCalibrationWaitActive(),
+                m_dynamicLookAssistSampler.isSamplingInFlight(),
+                m_lookAssistPump.sessionOpen(),
+                activeWorkers ) )
+        {
+            clearLookAssistProgress();
+        }
+    }
+    void releaseDynamicAutoCalibrationWaitProgress()
+    {
+        clearDynamicAutoCalibrationWait();
+        clearLookAssistProgressIfUnowned();
+    }
     SessionThumbnailLookAssistWorker m_sessionThumbnailLookAssistWorker;
     bool m_sessionThumbnailLookAssistCallbackWired = false;
     QSet<quintptr> m_preGradedThumbnailClips;
@@ -1356,6 +1408,12 @@ private:
     int m_dynamicPendingTrimLaunchTint = 0;
     QHash<const ReceiptSettings *, export_receipt::DynamicPendingTrimDelta> m_exportPendingDynamicTrims;
     QSet<const void *> m_lookAssistSafetyFallbackReceipts;
+    // Landed grades that the other Dynamic mode would make differently, each with the sliders it left (LookAssistPreset::dependsOnDynamic).
+    QHash<const void *, QString> m_lookAssistDependsOnDynamic;
+    bool m_lastLookAssistDependsOnDynamic = false;
+    bool m_lookToggleRenderIdle = false;   // only during the regrade of a click on Dynamic, which has waited for the render already
+    bool activeLookIsDynamic() const;
+    QString lookAssistSliderState() const;
     QSet<const void *> m_lookAssistFallbackRetryAttemptedReceipts;
     QHash<const void *, QVector<int>> m_lookAssistFallbackRetryQueues;
     bool m_lookAssistFallbackRetryInProgress = false;
@@ -1391,6 +1449,7 @@ private:
     void resetDynamicLookAssistStateForReceipt( ReceiptSettings *receipt )
     {
         m_dynamicLookAssistSampler.cancel();
+        releaseDynamicAutoCalibrationWaitProgress();
         clearDynamicPendingTrim();
         if( receipt ) receipt->setLookAssistKeyframes( QString() );
         m_activeDynamicLookCurve.keyframes.clear();
@@ -1405,6 +1464,7 @@ private:
     int m_lastSliderTemperatureValue = 6000;
     int m_lastSliderTintValue = 0;
     void refreshActiveDynamicLookCurveFromReceipt( ReceiptSettings *receipt );
+    void noteDynamicLookSampleRefused();
     void startDynamicLookAssistSamplingForReceipt( ReceiptSettings *receipt,
                                                    int anchorFrame,
                                                    const lookassist::LookAssistWhiteBalanceBounds &wbBounds );
@@ -2671,9 +2731,12 @@ private:
     GpuPreviewProcessingConfig gpuPreviewProcessingConfigForCurrentSettings(
         QString *reason );
     void clearPresentationForClipOpen( const char *reason );
-    void requestFrameRefresh( bool resetCurrentFrameCache, const char *reason = nullptr );
+    // mayStart: asked until the draw starts; once it says no, this refresh is dropped. Without it a refresh has no last moment.
+    void requestFrameRefresh( bool resetCurrentFrameCache, const char *reason = nullptr, const std::function<bool()> &mayStart = {} );
     void readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings *receipt , int version);
     static void writeXmlElementsToFile( QXmlStreamWriter *xmlWriter, ReceiptSettings *receipt );
+    QString dynamicReplayBinding( const llrawproc_runtime_state_t *sampled = nullptr );
+    QByteArray dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot = nullptr );
     void deleteSession( void );
     bool isFileInSession( QString fileName );
     void pasteReceiptFromClipboardTo( int row );

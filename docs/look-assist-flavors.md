@@ -19,7 +19,111 @@ assist active; it should have an aesthetic cinematic color grade.*
 The code is one table, `kCinematicFlavorDeltas` in `src/batch/LookAssistAnalysis.cpp`, read through
 `lookAssistCinematicDeltasForScene()`. `presetForLookAssistScene()` takes a trailing `flavor` argument that
 defaults to Classic; Classic returns before any flavor code runs. The flavor is laid over a preset by
-`lookAssistApplyFlavorDeltas()`, which `presetForLookAssistScene()` itself ends in.
+`lookAssistApplyFlavorDeltas()`, which `presetForLookAssistScene()` itself ends in. A last argument, off by
+default, says that Dynamic is on.
+
+## Dynamic exposure and white balance
+
+With Dynamic off, a grade has the values and the number of renders it had before Dynamic existed, in the GUI and in
+batch. Three steps of the initial look run only with Dynamic on: the night shadow protection of Cinematic (below), the
+warmer second try after a tungsten solve that came out slightly too blue, and the check of the original white balance
+(see Reporting). A click on Dynamic makes the grade again when one of these steps matters for it and the sliders are as
+the grade left them. That click waits up to two seconds for a running render first. If the render is still busy then, the
+check box goes back and nothing has changed: mode, keyframes and sliders always change together. An edited grade, or one
+that came with a session file, keeps its sliders.
+
+Two repairs count for both modes. With Fast Dual ISO and rows picked by hand, the analysis reads the picture with those
+rows, as shown. A row pattern that is picked while a frame is drawing reaches the decoder when that render ends. The
+resets of the HQ Dual ISO calibration (another dark frame, another row pattern, the two sliders) do with Dynamic off what
+they always did.
+
+The initial look is a preview. During the last 30% of analysis, private workers sample
+the clip with the same RAW corrections, Dual ISO settings and exposure anchor. The
+sampler keeps thumbnail color at neutral vibrance so colored objects can be distinguished
+from neutral surfaces. When both frames have enough near-neutral midtones, temperature
+and tint follow the difference between the sample and the graded reference frame.
+This preserves intentional warmth or coolness under constant light and avoids a second
+decode for a single patch. Dark frames, strong casts and sparse neutral evidence retain the
+isolated RAW patch solve and its stability checks. If the patch is missing or rejected,
+the fallback measures color relative to the graded anchor even below the midtone
+threshold. Both neutral colors are scaled to the dimmer one's intensity before
+comparison. A change in brightness alone therefore preserves the anchor balance.
+If either thumbnail used whole-image medians because its neutral histogram was
+too small, the fallback keeps the anchor balance.
+
+Sampling with an external dark frame uses one private clip. A second open could
+validate a different file or silently lose the correction. For parallel sampling
+with other settings, check how many workers returned valid non-anchor samples
+as well as how many threads started.
+
+For regression checks, compare the same frame, clip, receipt, anchor, flavor and display
+scale before and after sampling. Strict log comparisons require matching RAW levels,
+chroma smoothing, Dual ISO mode, interpolation, alias map, full-resolution setting,
+requested scale, quality mode and receipt presence. The sampler logs RAW correction
+status and SHA-256 digests of the job inputs and the landed keyframes. The input
+digest includes the saved receipt fields, clip GUID, frame count, downscale and
+white-balance bounds. Verify source and external file contents separately. Strict
+comparison requires new logs containing both digests. The first Play after
+completion must start on the frame requested by the refresh. Record both luma and
+RGB on neutral surfaces. Include a
+lighting change as a control and compare complete curves across worker counts. Run
+`tools/profiling/compare_look_assist_apply.py CONTROL TREATMENT --require-dynamic --json`
+for matching smoke runs. The report separates initial analysis from `dynamic_ms` and
+matches logged sampling inputs, keyframe summaries, refresh and Play positions.
+The dynamic interval includes result delivery and GPU configuration prewarming.
+Use separate instrumentation to isolate sampling compute time. It rejects
+Play before completion and the corresponding frame refresh request. The request alone
+does not prove presentation. Disabling Dynamic clears the earlier refresh.
+Strict replay requires an unambiguous Play on the loaded clip with matching
+cut bounds. A backward clock step invalidates the affected timing intervals
+while event order still follows the log. A stable clip may legitimately have one keyframe.
+The log check establishes ordering. Check rendered images separately for color and clipping.
+
+### Preventing a repeat
+
+Run the following checks when changing metering, receipts, keyframing or presentation.
+Keep camera footage, captures and identifying paths on the authorized machines.
+
+1. **Before review**, run the console LookAssist suites, the pipeline
+   LookAssistDynamicPipeline suite with the Dual ISO fixture present and the Qt
+   playbackQualityYieldsToStatusMessages test. Record a missing fixture as a coverage
+   gap. Exercise both sides of each WB threshold, including unverifiable, saturated,
+   sparse, neon and low-light controls. A colored test patch must survive thumbnail
+   processing. Compare the whole serialized curve from one configured handle with
+   the parallel sampler. Repeat after changing worker setup or cancellation.
+2. **On a rendered replay**, hold clip, frame index, sampling anchor, receipt, manual
+   trims and presentation geometry fixed. Capture before completion and after the
+   frame refresh. Compare each of the five flavors with its own reference. Include
+   two adjacent shots under constant light and a genuine lighting transition. Inspect
+   shadow texture, skin, neutral patches and highlights. Similar Kelvin values alone
+   cannot establish accuracy. Use a calibrated gray target when one is available.
+3. **On hardware**, record build hash, active unlocked display, keepalive result,
+   requested and observed processing route, first Play and completion events. Exercise
+   CPU and OpenGL on all four test hosts and CUDA where supported. Inspect progress at
+   narrow and wide widths and after clearing the message. An unavailable backend,
+   fallback or failed wake leaves that route unverified. Keep visual checks separate
+   from timing runs. Repeat matched trials and report startup, sampling and first
+   presentation separately. Discard invalid timings including clock reversals.
+
+Run the synthetic negative controls with
+`python -m unittest discover -s tools/repo_hygiene -p "test_*look_assist*.py"`.
+When adding a test class run
+`python -m unittest tools.repo_hygiene.test_ci_unittest_shard` to verify measured
+runtime rows in both profiles and the resulting shard budgets.
+For local PNG checks install Pillow and run
+`python tools/profiling/check_look_assist_frames.py preview.png final.png`.
+Use `--reference-content` and `--candidate-content` to exclude letterboxing.
+Supply both `--reference-neutral` and `--candidate-neutral` to check a known
+neutral area. Each box uses original PNG pixel coordinates, left and top inclusive,
+right and bottom exclusive. Omit the neutral boxes only for exposure-only checks.
+
+The initial backlit replay flags mean luma shifts over 20%, increases over five
+percentage points below code 10 or one point above 245, and changes over six codes
+in any neutral channel difference. These are investigation thresholds for this
+stable scene. Confirm matching content and inspect the image even on a pass.
+A shifted crop, different moment, intentional grade change or legitimate lighting
+transition needs its own matched reference. Preserve failing references and the
+reason for any new baseline. Never refresh a golden automatically.
 
 ## The Cinematic table
 
@@ -44,7 +148,10 @@ Intent, column by column:
 * **Pivot -**: gives back a little of the mid-tone brightness the contrast takes (measured on the fixtures: a
   lower pivot brightens, a higher one darkens).
 * **Shadows -**: lifted-but-not-milky blacks. Classic lifts the shadows (that is what makes a dark clip visible);
-  Cinematic lifts them less. Night keeps most of its rescue lift.
+  Cinematic lifts them less. With Dynamic on, and only then, on a Night frame with a flat RAW floor and a display
+  median of 1–4, Cinematic keeps half of the recovered shadows and adds 30 contrast points. This requires visible
+  highlight detail (p99 above 16 and at most 210), no neon spike and at most 0.2% above video white.
+  Exposure, white balance, highlight roll-off and color follow the usual rules.
 * **Highlights -**: highlights rolled off harder than Classic: controlled, not clipped-looking.
 * **Vibrance +**: modest. Richer colour, never a saturation push.
 * **Exposure 0**: deliberately held at Classic's. The white-balance refinement renders the picture at the preset's
@@ -410,7 +517,43 @@ An unknown value is **Classic**, never a fall through to a lower layer, and is l
 rule `lookAssistSelectorValueForReceipt()` / `lookAssistSelectFlavor()`; an unknown receipt value shows Classic in
 the selector and is corrected on the receipt).
 
+## Dynamic white balance
+
+For each sampled frame, the sampler compares the same pixel positions in the graded anchor
+and sample. Bypassing the isolated RAW solve requires at least 128 shared low-chroma
+midtones (luma 40–215) covering a quarter of the image and a mild cast in both frames.
+When the patch is missing or rejected, the paired fallback can use dimmer neutral pixels.
+With too little common evidence, the anchor white balance remains in effect.
+Exposure continues to use the whole image.
+
+Private sampling checks the live RAW linearisation table against every private
+decoder and keeps the selected Dual ISO mode, including Off. A decoder that
+could not apply all four grade curves cannot contribute samples. An internal dark
+frame must actually be subtracted on each metered decode and successful RAW patch
+solve. A failed subtraction invalidates the curve, even when RGB decoding succeeds.
+
+For HQ Dual ISO, the private decoder keeps the signed calibration method
+and the exact exposure and black delta captured at launch. This matters
+when resetting exposure or black level. Either reset enables the selected
+matching method even if the other reset is still pending. Sampling refuses
+an inconsistent manual method with a missing value. A refused launch
+leaves no new task to wait for. The completion record identifies the calibration used for sampling.
+Play reads the live calibration again so a later change is detectable.
+
+Strict dynamic replay requires a measured anchor, every scheduled sample, and at least one
+measured non-anchor frame. A stable curve may have one key. An interrupted or partial pass
+cannot certify stability. Completion and the end of the Play action must agree on the loaded
+clip generation, active receipt, curve, grade, cut and refreshed position. Reopening the clip
+or replacing the receipt requires fresh evidence. A replay check does not prove presentation.
+
 ## Reporting
+
+With Dynamic on, when an automatic white balance shift triggers a green cast or a floor-lifted AWB risk, Look Assist
+first checks the original temperature and tint at the selected exposure. It renders one fresh
+thumbnail with the same grade. A verified neutral result keeps the exposure, contrast, vibrance,
+flavor and curve. The batch log records `safety_wb_retreat` and the decision
+`retreated-to-baseline-wb`. A failed render, inadequate samples or a remaining cast leaves the
+existing exposure retreat and safety fallback in force. Saved keyframes keep their original values.
 
 The flavor applied is always reported, appended to the end of the existing lines (never inserted):
 

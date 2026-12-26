@@ -1,6 +1,7 @@
 #ifndef LOOKASSISTLIFECYCLEPOLICY_H
 #define LOOKASSISTLIFECYCLEPOLICY_H
 
+#include <QByteArray>
 #include <QString>
 #include <chrono>
 #include <functional>
@@ -8,6 +9,130 @@
 
 namespace look_assist_lifecycle
 {
+
+inline bool shouldClearLookAssistStatusMessage( const QString &currentMessage,
+                                                const QString &ownedMessage )
+{
+    return !ownedMessage.isEmpty() && currentMessage == ownedMessage;
+}
+
+// setReceipt publishes derived processing levels while the worker is away.
+// Clear them only on the landing comparison's copy. The RAW controls and
+// calibration remain part of the grade and the saved receipt stays intact.
+template<class Receipt>
+inline void clearDerivedDualIsoLevels( Receipt &snapshot )
+{
+    snapshot.setDualIsoWhite( 0 );
+    snapshot.setDualIsoBlack( 0 );
+}
+
+// Match drawFrameReady()'s integer conversion for horizontalSliderDualIsoEvCorrection.
+inline int dualIsoEvSliderValueFromCore( double evCorrection, int minValue, int maxValue )
+{
+    const int raw = static_cast<int>( ( evCorrection * 200.0 ) - 0.5 );
+    if( raw < minValue ) return minValue;
+    if( raw > maxValue ) return maxValue;
+    return raw;
+}
+
+// Negative matching method with sentinel EV (1.0) or black delta (-1) means
+// llrawproc has not yet resolved and published automatic HQ Dual ISO matching.
+inline bool dualIsoAutoCalibrationPending( bool rawFixesEnabled,
+                                           int dualIsoMode,
+                                           int autoCorrection,
+                                           double evCorrection,
+                                           int blackDelta )
+{
+    return rawFixesEnabled
+        && dualIsoMode == 1
+        && autoCorrection < 0
+        && ( evCorrection == 1.0 || blackDelta == -1 );
+}
+
+// True when Dynamic Look Assist can lock launchGrade without racing either an
+// unresolved automatic match or a resolved decoder write that drawFrameReady()
+// has not yet mirrored onto the receipt and Dual ISO controls.
+inline bool dualIsoAutoCalibrationSettledForSampling( bool rawFixesEnabled,
+                                                      int dualIsoMode,
+                                                      int corePattern,
+                                                      int autoCorrection,
+                                                      double evCorrection,
+                                                      int blackDelta,
+                                                      bool receiptAutoCorrected,
+                                                      int receiptPatternUi,
+                                                      int expectedPatternUi,
+                                                      int patternComboIndex,
+                                                      int evSliderValue,
+                                                      int expectedEvSliderValue,
+                                                      int blackDeltaSliderValue,
+                                                      int expectedBlackDeltaSliderValue )
+{
+    if( !rawFixesEnabled || dualIsoMode != 1 || autoCorrection >= 0 ) return true;
+    if( evCorrection == 1.0 || blackDelta == -1 ) return false;
+    if( !receiptAutoCorrected ) return false;
+    if( corePattern < 0 && ( receiptPatternUi != expectedPatternUi || patternComboIndex != expectedPatternUi ) )
+        return false;
+    if( evSliderValue != expectedEvSliderValue ) return false;
+    if( blackDeltaSliderValue != expectedBlackDeltaSliderValue ) return false;
+    return true;
+}
+
+// m_lookAssistWorkersInFlight tracks thread lifetime for safe teardown, so an
+// invalidated worker remains counted until its thread exits without owning progress.
+inline int activeAsyncLookAssistWorkersForProgress( int workersInFlight,
+                                                    bool hasActiveAsyncTarget )
+{
+    return hasActiveAsyncTarget ? workersInFlight : 0;
+}
+
+inline bool shouldClearDynamicWaitProgressOnCancel( bool hadWait,
+                                                    bool samplerInFlight,
+                                                    bool lookAssistPumpOpen,
+                                                    int lookAssistWorkersInFlight )
+{
+    return hadWait
+        && !samplerInFlight
+        && !lookAssistPumpOpen
+        && lookAssistWorkersInFlight == 0;
+}
+
+inline bool shouldClearLookAssistProgressWhenIdle( bool waitActive,
+                                                   bool samplerInFlight,
+                                                   bool lookAssistPumpOpen,
+                                                   int activeAsyncWorkers )
+{
+    return !waitActive
+        && !samplerInFlight
+        && !lookAssistPumpOpen
+        && activeAsyncWorkers == 0;
+}
+
+inline const char *dualIsoAutoCalibrationTimeoutReason( int previewsSeen,
+                                                        bool calibrationPending )
+{
+    if( previewsSeen <= 0 ) return "no_preview";
+    return calibrationPending ? "still_pending" : "ui_unsynced";
+}
+
+inline bool dualIsoAutoCalibrationWaitExpired( qint64 waitedMs, qint64 boundMs )
+{
+    return boundMs <= 0 || waitedMs >= boundMs;
+}
+
+// Manual sampling stays useful after a trim. Keep the source bounds and
+// ordering strict, including a singleton produced by a constant scene.
+template<class Curve>
+inline bool curveFitsSource( const Curve &curve, int frames )
+{
+    if( curve.keyframes.empty() ) return false;
+    int previous = -1;
+    for( const auto &key : curve.keyframes )
+    {
+        if( key.frameIndex <= previous || key.frameIndex >= frames ) return false;
+        previous = key.frameIndex;
+    }
+    return true;
+}
 
 inline constexpr int automatedLookTimeoutMs = 180000;
 
@@ -61,7 +186,7 @@ public:
         QString previous;
         previous.swap( m_text );
         if( !bar ) return;
-        if( !previous.isEmpty() && bar->currentMessage() == previous )
+        if( shouldClearLookAssistStatusMessage( bar->currentMessage(), previous ) )
             bar->clearMessage();
         const QString persistent = persistentNotice();
         if( !persistent.isEmpty() && bar->currentMessage().isEmpty() )
@@ -195,6 +320,17 @@ inline bool constantSampleForCut( const Curve &curve, qint64 frames, qint64 firs
         && curve.keyframes.size() == 1 && curve.keyframes.front().frameIndex == anchor;
 }
 
+// What a fully measured cut gives: its anchor alone, or keys that reach from the first to the last frame of the cut. Both ends
+// are always sampled, and the curve builder keeps them.
+template<class Curve>
+inline bool measuredCurveFitsCut( const Curve &curve, qint64 first, qint64 last, int anchor )
+{
+    if( first < 0 || first >= last || curve.keyframes.empty() ) return false;
+    if( curve.keyframes.size() == 1 )
+        return first <= anchor && anchor <= last && curve.keyframes.front().frameIndex == anchor;
+    return curve.keyframes.front().frameIndex == first && curve.keyframes.back().frameIndex == last;
+}
+
 // A return to the same session row can reuse the receipt address. The clip
 // generation and the effective Look Assist mode belong to the request too.
 struct LookTarget
@@ -277,6 +413,107 @@ inline int deferredBaselineRetryDelayMs( bool automatedWaitActive, int remaining
     return qMin( 3000, remainingBudgetMs );
 }
 
+// One clock reading decides a settled preview against the limit of the Dual ISO calibration wait. True once, when it came
+// in time: the wait is finished and sampling restarts. At the limit or later the wait stays open for its timeout.
+inline bool takeCalibrationPreview( bool &finished, qint64 waitedMs, qint64 boundMs )
+{
+    if( finished || dualIsoAutoCalibrationWaitExpired( waitedMs, boundMs ) ) return false;
+    finished = true;
+    return true;
+}
+
+// The limit of that wait: never past the deadline of the preparation that asked for the sample. Its owner is refused there and
+// gone, and a restart after it would have no deadline at all.
+inline int calibrationWaitBoundMs( int boundMs, std::chrono::steady_clock::time_point deadline,
+                                   std::chrono::steady_clock::time_point now )
+{
+    const qint64 left = std::chrono::duration_cast<std::chrono::milliseconds>( deadline - now ).count();
+    return static_cast<int>( qBound( qint64( 0 ), left, qint64( boundMs ) ) );
+}
+
+// How long that wait has lasted, from the same reading its limit was made from. Both round down, so a wait that is not over by
+// this number has not reached the deadline either, however long the thread was held up in between.
+inline qint64 calibrationWaitedMs( std::chrono::steady_clock::time_point start, std::chrono::steady_clock::time_point now )
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>( now - start ).count();
+}
+
+// The whole milliseconds left of that wait. Nothing is started for it when there are none: never one millisecond more.
+inline int calibrationWaitLeftMs( qint64 waitedMs, int boundMs )
+{
+    return static_cast<int>( qBound( qint64( 0 ), boundMs - waitedMs, qint64( boundMs ) ) );
+}
+
+// A refresh that may only start for so long, looked at in its callback and in each retry. Until it draws it has marked nothing, so
+// one that is dropped takes nothing away from a refresh that someone else asked for.
+enum class RefreshStep { Drop, Wait, Draw };
+
+inline RefreshStep boundedRefreshStep( bool fileLoaded, bool mayStart, bool busy )
+{
+    if( !fileLoaded || !mayStart ) return RefreshStep::Drop;
+    return busy ? RefreshStep::Wait : RefreshStep::Draw;
+}
+
+// The question that such a refresh asks for the calibration wait: whether that wait is still the current one, with time left.
+inline bool calibrationRefreshMayStart( quint64 waitGeneration, quint64 currentGeneration, qint64 waitedMs, int boundMs )
+{
+    return waitGeneration == currentGeneration && calibrationWaitLeftMs( waitedMs, boundMs ) > 0;
+}
+
+// A click on Dynamic changes the mode and the grade together, or neither. A grade that depends on the mode is made again, which can
+// start only when no render is running. So that render is waited for first, and a click that cannot have it is taken back.
+template<class RenderIdle, class TakeBack, class Change, class Regrade>
+inline bool applyDynamicClick( bool regradeNeeded, RenderIdle renderIdle, TakeBack takeBack, Change change, Regrade regrade )
+{
+    if( regradeNeeded && !renderIdle() )
+    {
+        takeBack();
+        return false;
+    }
+    change();
+    if( regradeNeeded ) regrade();
+    return true;
+}
+
+// The measurement of the picture after the look. Refused: the preparation had no time left for the render, or for its answer.
+enum class PostRender { Refused, Failed, Done };
+
+// What such a render leaves as the measurement. With Dynamic off a refused one leaves the earlier measurement as it was.
+template<class Stats>
+inline bool takePostMeasurement( PostRender render, bool dynamicLook, const Stats &fresh, Stats *stats, bool *rendered )
+{
+    if( render == PostRender::Refused && !dynamicLook ) return false;
+    *rendered = render == PostRender::Done;
+    *stats = *rendered ? fresh : Stats();
+    return *rendered;
+}
+
+// The preparation that asked for the sample has ended while the wait went on: it had a deadline, and now there is none.
+inline bool calibrationWaitOrphaned( std::chrono::steady_clock::time_point asked, std::chrono::steady_clock::time_point current )
+{
+    constexpr auto none = std::chrono::steady_clock::time_point::max();
+    return asked != none && current == none;
+}
+
+// The grade a sample was measured on, against the grade on screen now. Unknown: the live grade cannot be read, or its
+// Dual ISO calibration is still pending.
+enum class SampledGrade { Same, Unknown, Changed };
+
+inline SampledGrade compareSampledGrade( const QByteArray &sampled, const QByteArray &live, bool calibrationPending )
+{
+    if( sampled.isEmpty() || live.isEmpty() || calibrationPending ) return SampledGrade::Unknown;
+    return sampled == live ? SampledGrade::Same : SampledGrade::Changed;
+}
+
+// A curve of several keys carries its own exposure and white balance. A constant look is on the sliders, so its proof
+// has to hold them.
+inline QByteArray sampledGrade( const QByteArray &grade, size_t keys, int exposure, int temperature, int tint )
+{
+    if( grade.isEmpty() || keys != 1 ) return grade;
+    return grade + '/' + QByteArray::number( exposure ) + '/' + QByteArray::number( temperature )
+        + '/' + QByteArray::number( tint );
+}
+
 // Transient evidence only. Never restore this from a saved or cached receipt.
 // `keys` always holds the raw unedited measurement from this visit.
 // `deliveredKeys` is set only for the current Auto Play Next ticket when every
@@ -289,6 +526,7 @@ struct CompletedLookSample
     int first = -1, last = -1, anchor = -1;
     QString keys;
     QString deliveredKeys;
+    QByteArray grade;   // sampledGrade() at delivery. matches() does not read it: compareSampledGrade() does.
 
     template<class Curve>
     bool matches( const LookTarget &current, quint64 sampler, const Curve &curve,
@@ -398,6 +636,18 @@ struct AutomatedLook
     bool curveApplied = false;
     bool safetyFallback = false;
     bool failed = false;
+    bool gradeChanged = false;   // the delivered curve was measured on another grade
+
+    // Sampling and the Dual ISO calibration wait ahead of it both hold the
+    // gate. A request refused at the current sampler generation closes it.
+    // Set every other field first.
+    void setDynamicWork( bool sampling, bool calibrating, quint64 refused, quint64 generation )
+    {
+        busy = busy || sampling || calibrating;
+        // Waiting cannot make a curve of another grade ready: only a new sample can.
+        failed = needsCurve && !safetyFallback
+            && ( ( refused != 0 && refused == generation ) || ( gradeChanged && gradeLanded && !busy ) );
+    }
 
     bool ready() const
     {

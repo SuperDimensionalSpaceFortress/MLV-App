@@ -429,10 +429,20 @@ void ReceiptApplier::clampToGuiRanges(ReceiptSettings *r)
  * ORDERING matches setSliders() exactly.
  * ----------------------------------------------------------------------- */
 
+bool ReceiptApplier::hasLiveDualIsoCalibration(ReceiptSettings &receipt)
+{
+    // Fast previews set autoCorrected without populating the HQ sliders.
+    // Neither that flag nor a selected pattern proves a usable exposure.
+    // The matcher accepts automatic EV (1) or a separation of at least 0.5 EV.
+    return receipt.rawFixesEnabled() && ( receipt.dualIso() == 1 || receipt.dualIso() == 2 )
+        && ( receipt.dualIsoEvCorrection() == 1 || receipt.dualIsoEvCorrection() <= -100 );
+}
+
 void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
                                  mlvObject_t *mlvObject,
                                  processingObject_t *processingObject,
-                                 const rawlevels::Policy *rawLevels)
+                                 const rawlevels::Policy *rawLevels,
+                                 DualIsoSelection selection)
 {
     /* sol r3 A7: values outside a GUI slider's range grade as the slider's end, as in the GUI. */
     clampToGuiRanges( receipt );
@@ -494,7 +504,24 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
 
     /* ==== Dual ISO — complex logic faithfully extracted from setSliders() ==== */
 
+    // Imports cannot inherit another clip's calibration. Only the private
+    // decoder for this open clip can reuse an explicit live calibration.
+    const int liveDualIsoMode = receipt->dualIso();
+    const bool liveCalibration = selection == DualIsoSelection::LiveControls
+        && hasLiveDualIsoCalibration( *receipt )
+        && ( llrpGetDualIsoValidity( mlvObject ) == DISO_VALID || receipt->dualIsoForced() == DISO_FORCED );
+    const int livePattern = receipt->dualIsoPattern();
+    const int liveEv = receipt->dualIsoEvCorrection();
+    const int liveBlack = receipt->dualIsoBlackDelta();
+    mlvObject->llrawproc->analysis_calibration = {};
     receiptSanitizeClipLocalDualIsoState( receipt, mlvObject );
+    if( liveCalibration )
+    {
+        receipt->setDualIsoAutoCorrected( 1 );
+        receipt->setDualIsoPattern( livePattern );
+        receipt->setDualIsoEvCorrection( liveEv );
+        receipt->setDualIsoBlackDelta( liveBlack );
+    }
 
     /* RAW-LEVELS-AUTO-DETECT-1: validate-and-fix the RAW levels into the receipt (the same resolver setSliders calls,
      * right after the same sanitizer). nullptr = no validation (tests, perf and other callers are unchanged). */
@@ -631,7 +658,26 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
     }
 
     /* Step 5: Set dual ISO mode and reset levels */
+    if( selection == DualIsoSelection::LiveControls && liveDualIsoMode >= 0 && liveDualIsoMode <= 2 )
+        receipt->setDualIso( liveDualIsoMode );
     llrpSetDualIsoMode( mlvObject, receipt->dualIso() );
+    if( selection == DualIsoSelection::LiveControls && liveDualIsoMode == 2 )
+    {
+        // The disabled HQ controls do not describe the Fast row pattern.
+        receipt->setDualIsoPattern( livePattern );
+        mlvObject->llrawproc->diso_pattern = dualIsoCorePatternFromUiIndex( livePattern );
+    }
+    if( liveCalibration )
+    {
+        auto *raw = mlvObject->llrawproc;
+        // Sentinel values ask the worker to calculate the missing component.
+        // Do not reuse calibration it happened to compute on an earlier frame.
+        raw->diso_ev_correction = liveEv == 1 ? 1.0 : liveEv / 200.0;
+        raw->diso_black_delta = liveBlack;
+        raw->diso_auto_correction = receipt->dualIsoForced() == DISO_FORCED ? -2 : -1;
+        raw->analysis_calibration = { raw->diso_pattern, raw->diso_auto_correction,
+                                      raw->diso_ev_correction, raw->diso_black_delta, 0, 0, 0 };
+    }
     processingSetBlackAndWhiteLevel( mlvObject->processing,
                                      getMlvBlackLevel( mlvObject ),
                                      getMlvWhiteLevel( mlvObject ),
@@ -1394,7 +1440,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         stats,
         useProcessedColorStats ? &processedColorStats : nullptr,
         displayStatsValid ? &displayStats : nullptr,
-        flavor );
+        flavor, receipt->lookAssistDynamic() );
     const int baseTemperature = receipt->temperature() == -1
                               ? 6000
                               : qBound( 2000, receipt->temperature(), 10000 );
@@ -1628,9 +1674,9 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             .arg( windowLit.displayRoomCastBefore, 0, 'f', 1 )
             .arg( windowLit.displayRoomCastAfter, 0, 'f', 1 ) );
     }
-    const bool autoWhiteBalanceValid = wb.autoValid;
+    bool autoWhiteBalanceValid = wb.autoValid;
     const QString autoWhiteBalanceSource = wb.source;
-    const QString autoWhiteBalanceDecision = wb.decision;
+    QString autoWhiteBalanceDecision = wb.decision;
     const double autoWhiteBalanceDamping = wb.damping;
     const int autoWhiteBalanceCandidateTemperature = wb.candidateTemperature;
     const int autoWhiteBalanceCandidateTint = wb.candidateTint;
@@ -1639,6 +1685,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     const int tint = windowLitApplied ? windowLit.appliedTint : wb.tint;
     int finalTemperature = temperature;
     int finalTint = tint;
+    bool manualDaylightApplied = false;
     if( !windowLitApplied && !masterScenePass )
     {
         LookAssistStats manualDaylightStats = stats;
@@ -1657,6 +1704,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             scene = manualDaylightScene;
             preset = manualDaylightPreset;
             lookAssistApplyFlavorDeltas( &preset, scene, flavor );
+            manualDaylightApplied = true;
             finalTemperature = manualDaylight.appliedTemperature;
             finalTint = manualDaylight.appliedTint;
         }
@@ -1696,7 +1744,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                                    ? receipt->rawWhite()
                                    : static_cast<int>( getMlvWhiteLevel( mlvObject ) );
         const int headlessOriginalRawWhite = static_cast<int>( getMlvOriginalWhiteLevel( mlvObject ) );
-        auto renderHeadlessPost = [&]( int testExposure, LookAssistStats *outStats ) -> bool
+        auto renderHeadlessPost = [&]( int testExposure, int testTemperature, int testTint, LookAssistStats *outStats ) -> bool
         {
             if( colorWidth <= 0 || colorHeight <= 0 )
             {
@@ -1708,7 +1756,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             ReceiptSettings probeReceipt = *receipt;
             probeReceipt.setExposure( qBound( -400, testExposure, 400 ) );
             applyLookAssistGradeToProcessing( &probeReceipt, clone );
-            processingSetWhiteBalance( clone, finalTemperature, finalTint / 10.0 );
+            processingSetWhiteBalance( clone, testTemperature, testTint / 10.0 );
             QByteArray postThumb;
             postThumb.resize( colorWidth * colorHeight * 3 );
             mlv_processed_thumbnail_settings_t postSettings;
@@ -1730,7 +1778,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         };
 
         LookAssistStats postStats;
-        const bool postRendered = renderHeadlessPost( preset.exposure, &postStats );
+        const bool postRendered = renderHeadlessPost( preset.exposure, finalTemperature, finalTint, &postStats );
         const bool postStatsValid =
             postRendered && postStats.median > 0.0 && postStats.balanceSamples >= minColorBalanceSamples;
         LookAssistPostSafetyInput safetyInput;
@@ -1762,6 +1810,24 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                   finalTint );
         safetyInput.flavor = flavor;
 
+        if( !windowLitApplied && !manualDaylightApplied && !masterScenePass
+         && lookAssistTryBaselineWhiteBalance(
+                preset, safetyInput, preset.exposure, baselineExposure, minColorBalanceSamples,
+                [&]( int temp, int tintValue, LookAssistStats *out ) {
+                    return renderHeadlessPost( preset.exposure, temp, tintValue, out );
+                } ) )
+        {
+            autoWhiteBalanceValid = false;
+            autoWhiteBalanceDecision = safetyInput.autoWhiteBalanceDecision;
+            finalTemperature = safetyInput.finalTemperature;
+            finalTint = safetyInput.finalTint;
+            receipt->setTemperature( finalTemperature );
+            receipt->setTint( finalTint );
+            BatchLogger::out( QStringLiteral(
+                "[BATCH] LOOK_ASSIST safety_wb_retreat frame=%1 exposure=%2 decision=%3\n" )
+                .arg( frameIndex ).arg( preset.exposure ).arg( safetyInput.autoWhiteBalanceDecision ) );
+        }
+
         int currentProbeExposure = preset.exposure;
         const LookAssistPostSafetyOutcome safetyOutcome = lookAssistResolvePostSafety(
             safetyInput,
@@ -1776,7 +1842,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             {
                 LookAssistRetreatMeasurement m;
                 LookAssistStats rungStats;
-                const bool rungRendered = renderHeadlessPost( currentProbeExposure, &rungStats );
+                const bool rungRendered = renderHeadlessPost( currentProbeExposure, finalTemperature, finalTint, &rungStats );
                 const bool hasBalance =
                     rungRendered && rungStats.median > 0.0 && rungStats.balanceSamples >= minColorBalanceSamples;
                 const bool hasVisible =
@@ -1893,6 +1959,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             anchorKeyframe.tint = finalTint;
             const LookAssistWhiteBalanceBounds wbBounds = lookAssistWhiteBalanceBounds( stats, scene );
             LookAssistKeyframeCurve dynamicCurve;
+            // No question for the time: an export has no deadline, and it needs the whole analysis.
             if( sampleDynamicLookAssistCurve( mlvObject,
                                               processingObject,
                                               cutIn0,
@@ -1902,7 +1969,8 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                                               colorDownscaleFactor,
                                               1,
                                               LookAssistDynamicConfig(),
-                                              &dynamicCurve )
+                                              &dynamicCurve, nullptr, nullptr, {},
+                                              nullptr, nullptr, nullptr, receipt )
                 && !dynamicCurve.isEmpty() )
             {
                 receipt->setLookAssistKeyframes( dynamicCurve.serialize() );
@@ -1963,6 +2031,28 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     return true;
 }
 
+mlv_processed_thumbnail_settings_t ReceiptApplier::dynamicLookAssistMeterSettings(
+    const lookassist::LookAssistKeyframe &anchorKeyframe )
+{
+    mlv_processed_thumbnail_settings_t settings;
+    memset( &settings, 0, sizeof( settings ) );
+    settings.flags = MLV_PROCESSED_THUMBNAIL_APPLY_EXPOSURE
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_WHITE_BALANCE
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_SIMPLE_CONTRAST
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_SHADOWS
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_HIGHLIGHTS
+                   | MLV_PROCESSED_THUMBNAIL_APPLY_VIBRANCE
+                   | MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
+    // The dynamic meter needs ungraded color for neutral-patch selection.
+    // Zero is monochrome in processing space. Centered slider vibrance is unity.
+    settings.vibrance = receipt_grade::vibrance( 0 );
+    settings.exposure_stops = receipt_grade::exposureStops( anchorKeyframe.exposure );
+    settings.white_balance_kelvin = anchorKeyframe.temperature;
+    settings.white_balance_tint = receipt_grade::tint( anchorKeyframe.tint );
+
+    return settings;
+}
+
 bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                   const processingObject_t *baseProcessing,
                                                   int cutIn0,
@@ -1976,9 +2066,14 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                   const std::function<bool()> &isCancelled,
                                                   const std::function<void(int completed, int total)> &progressCallback,
                                                   const std::vector<mlvObject_t *> &parallelMlvObjects,
-                                                  bool *allSamplesMeasured)
+                                                  int *workersStarted,
+                                                  int *workersSampled,
+                                                  bool *allSamplesMeasured,
+                                                  ReceiptSettings *requestedReceipt)
 {
     if( allSamplesMeasured ) *allSamplesMeasured = false;
+    if( workersStarted ) *workersStarted = 0;
+    if( workersSampled ) *workersSampled = 0;
     if( !mlvObject || !baseProcessing || !outCurve ) return false;
     outCurve->keyframes.clear();
 
@@ -2005,53 +2100,91 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
 
     const std::vector<int> sampleFrames =
         lookAssistDynamicSampleFrames( clampedCutIn, clampedCutOut, getMlvFramerate( mlvObject ), cfg );
-    if( sampleFrames.empty() ) return false;
-    if( sampleFrames.size() == 1 )
+    // A copied anchor alone is not a newly measured curve.
+    if( sampleFrames.size() < 2 ) return false;
+
+    const bool rawEnabled = llrpGetFixRawMode( mlvObject );
+    const int darkMode = rawEnabled ? llrpGetDarkFrameMode( mlvObject ) : 0;
+    const int isoMode = rawEnabled && llrpGetDualIsoValidity( mlvObject ) ? llrpGetDualIsoMode( mlvObject ) : 0;
+    QByteArray externalFile;
+    if( requestedReceipt && requestedReceipt->rawFixesEnabled() )
     {
-        std::vector<LookAssistDynamicSample> single( 1 );
-        single[0].frameIndex = anchorKeyframe.frameIndex;
-        single[0].valid = true;
-        single[0].exposure = anchorKeyframe.exposure;
-        single[0].temperature = anchorKeyframe.temperature;
-        single[0].tint = anchorKeyframe.tint;
-        *outCurve = buildLookAssistKeyframeCurve( single, anchorKeyframe, wbBounds, cfg );
-        return !outCurve->isEmpty();
+        const int requestedDark = requestedReceipt->darkFrameEnabled();
+        if( requestedDark > 0 && requestedDark != darkMode ) return false;
+        if( requestedReceipt->dualIso() == 2 && isoMode != 2 ) return false;
+        if( isoMode == 2 && requestedReceipt->dualIsoPattern() > 0
+            && requestedReceipt->dualIsoPattern() != llrawproc_analysis_seed( mlvObject->llrawproc ).diso_pattern )
+            return false;
+        if( requestedDark == 1 )
+        {
+            const QString filename = requestedReceipt->darkFrameFileName();
+#ifdef Q_OS_UNIX
+            externalFile = filename.toUtf8();
+#else
+            externalFile = filename.toLatin1();
+            if( QString::fromLatin1( externalFile ) != filename ) return false;
+#endif
+        }
     }
+    // Do not combine external corrections from separately opened files.
+    if( darkMode == 1 && ( externalFile.isEmpty() || !parallelMlvObjects.empty() ) ) return false;
 
     processingObject_t *clone = processingCloneForAnalysis( baseProcessing );
     if( !clone ) return false;
 
-    mlv_processed_thumbnail_settings_t settings;
-    memset( &settings, 0, sizeof( settings ) );
-    settings.flags = MLV_PROCESSED_THUMBNAIL_APPLY_EXPOSURE
-                   | MLV_PROCESSED_THUMBNAIL_APPLY_WHITE_BALANCE
-                   | MLV_PROCESSED_THUMBNAIL_APPLY_SIMPLE_CONTRAST
-                   | MLV_PROCESSED_THUMBNAIL_APPLY_SHADOWS
-                   | MLV_PROCESSED_THUMBNAIL_APPLY_HIGHLIGHTS
-                   | MLV_PROCESSED_THUMBNAIL_APPLY_VIBRANCE
-                   | MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
-    settings.exposure_stops = receipt_grade::exposureStops( anchorKeyframe.exposure );
-    settings.white_balance_kelvin = anchorKeyframe.temperature;
-    settings.white_balance_tint = receipt_grade::tint( anchorKeyframe.tint );
+    const auto settings = dynamicLookAssistMeterSettings( anchorKeyframe );
 
     std::vector<unsigned char> thumb( static_cast<size_t>( width ) * static_cast<size_t>( height ) * 3u, 0 );
     const int cores = qMax( 1, cpuCores );
     const bool rotated180 = ( baseProcessing->transformation == TR_ROT180 );
     const int prevReadOnly = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
 
+    // RGB can be returned after a correction failed. Verify the mode and
+    // outcome on each decoder thread, including Fast and the patch solve.
+    std::atomic<bool> missingCorrection{ false };
+    uint32_t externalVersion = 0; // external calibration is serial above
+    const auto checkCorrections = [&]( mlvObject_t *clip ) {
+        bool ok = !darkMode || ( llrpGetDarkFrameMode( clip ) == darkMode && llrpDarkFrameAppliedForCurrentThread( clip ) );
+        if( ok && darkMode == 1 )
+        {
+            pthread_mutex_lock( &clip->llrawproc_mutex );
+            const auto *raw = clip->llrawproc;
+            ok = raw->dark_frame_loaded_mode == 1 && raw->dark_frame_loaded_filename
+                && externalFile == raw->dark_frame_loaded_filename && raw->dark_frame_version
+                && ( !externalVersion || externalVersion == raw->dark_frame_version );
+            externalVersion = raw->dark_frame_version;
+            pthread_mutex_unlock( &clip->llrawproc_mutex );
+        }
+        if( ok && ( !isoMode || ( llrpGetDualIsoMode( clip ) == isoMode
+                                && llrpGetLastDualIsoOutcome() == LLRP_DUAL_ISO_OUTCOME_APPLIED ) ) ) return true;
+        missingCorrection.store( true, std::memory_order_relaxed );
+        return false;
+    };
+
+    // Asked directly before each decode: none starts once the caller has cancelled or its deadline has passed.
+    std::atomic<bool> cancelled{ false };
+    const auto stopped = [&]() {
+        if( isCancelled && isCancelled() ) cancelled.store( true, std::memory_order_release );
+        return cancelled.load( std::memory_order_acquire );
+    };
+
     // Render anchor frame once to establish the target midtone luminance.
     const int anchorFrame = qBound( 0, anchorKeyframe.frameIndex, totalFrames - 1 );
     double anchorTargetMedian = 96.0;
-    double measuredAnchorMedian = 0.0;
-    if( get_area_average_downscale_thumnail_with_processing_cachefree(
+    LookAssistStats anchorStats;
+    if( !stopped() && get_area_average_downscale_thumnail_with_processing_cachefree(
             mlvObject, anchorFrame, ds, cores, clone, &settings, thumb.data() ) )
     {
-        const LookAssistStats anchorStats = analyzeLookAssistThumbnail( thumb.data(), width, height );
-        measuredAnchorMedian = anchorStats.median;
+        checkCorrections( mlvObject );
+        anchorStats = analyzeDynamicLookAssistThumbnail( thumb.data(), width, height );
         if( anchorStats.median >= 8.0 )
             anchorTargetMedian = anchorStats.median;
     }
 
+    // Never compare a partially rendered anchor or reuse it as serial worker scratch.
+    const unsigned char *const anchorRgb = anchorStats.balanceFromWholeImage
+        || !lookAssistHasNeutralBalanceSamples( anchorStats ) ? nullptr : thumb.data();
+    const bool broadAnchor = lookAssistPreferDynamicNeutralBalance( anchorStats, width * height );
     const int totalSamples = static_cast<int>( sampleFrames.size() );
     std::vector<LookAssistDynamicSample> orderedSamples( sampleFrames.size() );
 
@@ -2079,7 +2212,8 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             return sample;
         }
 
-        const LookAssistStats sStats = analyzeLookAssistThumbnail( workerThumb.data(), width, height );
+        if( !checkCorrections( workerMlv ) ) return sample;
+        const LookAssistStats sStats = analyzeDynamicLookAssistThumbnail( workerThumb.data(), width, height );
         if( sStats.median <= 0.0 )
         {
             return sample;
@@ -2106,8 +2240,17 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         }
         sample.exposure = qBound( kLookAssistExposureMin, anchorKeyframe.exposure + dExp, kLookAssistExposureMax );
 
-        const LookAssistAutoWhiteBalancePatch patch =
-            findLookAssistAutoWhiteBalancePatch( workerThumb.data(), width, height, ds, rawW, rawH );
+        // The isolated patch solve decodes and reconstructs this frame again.
+        // Only skip the patch when both frames have broad neutral midtones.
+        // A rejected patch still needs the graded reference for the residual.
+        const auto pair = lookAssistDynamicNeutralPair(
+            anchorRgb, workerThumb.data(), width * height, anchorStats.median, sStats.median );
+        const bool skipPatch = broadAnchor && lookAssistPreferDynamicNeutralBalance( sStats, width * height )
+            && lookAssistPreferDynamicNeutralBalance( pair.anchor, width * height )
+            && lookAssistPreferDynamicNeutralBalance( pair.sample, width * height );
+        LookAssistAutoWhiteBalancePatch patch;
+        if( !skipPatch )
+            patch = findLookAssistAutoWhiteBalancePatch( workerThumb.data(), width, height, ds, rawW, rawH );
         bool hasPatchSolve = false;
         int solvedTemp = anchorKeyframe.temperature;
         int solvedTint = anchorKeyframe.tint;
@@ -2116,6 +2259,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             int solveX = patch.rawX;
             int solveY = patch.rawY;
             lookAssistMapPatchToRawSolveCoords( patch.rawX, patch.rawY, rawW, rawH, rotated180, &solveX, &solveY, ds );
+            if( stopped() ) return sample;
             hasPatchSolve = ( findMlvWhiteBalanceIsolated( workerMlv,
                                                            static_cast<uint64_t>( frame ),
                                                            solveX,
@@ -2124,8 +2268,9 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                            &solvedTint,
                                                            0 ) != 0 );
         }
+        if( hasPatchSolve && !checkCorrections( workerMlv ) ) return sample;
         lookAssistResolveDynamicSampleWhiteBalance(
-            sStats,
+            pair.sample,
             patch,
             hasPatchSolve,
             solvedTemp,
@@ -2133,13 +2278,13 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             anchorKeyframe,
             wbBounds,
             &sample.temperature,
-            &sample.tint );
+            &sample.tint,
+            pair.anchor );
 
         sample.valid = true;
         return sample;
     };
 
-    std::atomic<bool> cancelled{ false };
     std::vector<mlvObject_t *> workerMlvs;
     workerMlvs.push_back( mlvObject );
     if( sampleFrames.size() >= 4 )
@@ -2152,14 +2297,14 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
 
     if( workerMlvs.size() <= 1 )
     {
+        std::vector<unsigned char> serialThumb( thumb.size() );
+        if( workersStarted ) *workersStarted = 1;
         for( size_t idx = 0; idx < sampleFrames.size(); ++idx )
         {
-            if( isCancelled && isCancelled() )
-            {
-                cancelled.store( true, std::memory_order_release );
-                break;
-            }
-            orderedSamples[idx] = sampleSingleFrame( mlvObject, clone, thumb, cores, sampleFrames[idx] );
+            if( stopped() ) break;
+            orderedSamples[idx] = sampleSingleFrame( mlvObject, clone, serialThumb, cores, sampleFrames[idx] );
+            if( workersSampled && sampleFrames[idx] != anchorFrame && orderedSamples[idx].valid )
+                *workersSampled = 1;
             if( progressCallback )   // after the sample, as the parallel workers report theirs
             {
                 progressCallback( static_cast<int>( idx + 1 ), totalSamples );
@@ -2169,7 +2314,6 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     else
     {
         const int perWorkerCores = qMax( 1, cores / static_cast<int>( workerMlvs.size() ) );
-        std::atomic<size_t> nextIdx{ 0 };
         std::atomic<int> completedCount{ 0 };
         std::vector<processingObject_t *> extraClones( workerMlvs.size(), nullptr );
         extraClones[0] = clone;
@@ -2177,26 +2321,39 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         {
             extraClones[w] = processingCloneForAnalysis( baseProcessing );
         }
+        // Assign one real frame to each live clone before the shared queue.
+        // Hold the copy-only anchor until last and retain original output order.
+        std::vector<size_t> order;
+        for( size_t idx = 0; idx < sampleFrames.size(); ++idx )
+            if( sampleFrames[idx] != anchorFrame ) order.push_back( idx );
+        for( size_t idx = 0; idx < sampleFrames.size(); ++idx )
+            if( sampleFrames[idx] == anchorFrame ) order.push_back( idx );
+        const size_t liveCount = std::count_if( extraClones.begin(), extraClones.end(),
+                                               []( const auto *p ) { return p != nullptr; } );
+        std::atomic<size_t> nextIdx{ liveCount };
+        std::vector<unsigned char> metered( workerMlvs.size(), 0 );
         std::vector<std::thread> threads;
         threads.reserve( workerMlvs.size() );
         for( size_t w = 0; w < workerMlvs.size(); ++w )
         {
             mlvObject_t *wMlv = workerMlvs[w];
-            processingObject_t *wProc = extraClones[w] ? extraClones[w] : clone;
-            threads.emplace_back( [&, wMlv, wProc]()
+            // Never let an allocation failure share mutable processing state.
+            // The remaining workers drain the same atomic queue.
+            processingObject_t *wProc = extraClones[w];
+            if( !wProc ) continue;
+            const size_t first = threads.size();
+            threads.emplace_back( [&, wMlv, wProc, w, first]()
             {
                 const int wPrevRo = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
                 std::vector<unsigned char> wThumb( static_cast<size_t>( width ) * static_cast<size_t>( height ) * 3u, 0 );
-                while( !cancelled.load( std::memory_order_acquire ) )
+                size_t cursor = first;
+                while( cursor < order.size() && !cancelled.load( std::memory_order_acquire ) )
                 {
-                    if( isCancelled && isCancelled() )
-                    {
-                        cancelled.store( true, std::memory_order_release );
-                        break;
-                    }
-                    const size_t idx = nextIdx.fetch_add( 1, std::memory_order_relaxed );
-                    if( idx >= sampleFrames.size() ) break;
+                    if( stopped() ) break;
+                    const size_t idx = order[cursor];
                     orderedSamples[idx] = sampleSingleFrame( wMlv, wProc, wThumb, perWorkerCores, sampleFrames[idx] );
+                    if( sampleFrames[idx] != anchorFrame && orderedSamples[idx].valid ) metered[w] = 1;
+                    cursor = nextIdx.fetch_add( 1, std::memory_order_relaxed );
                     const int done = completedCount.fetch_add( 1, std::memory_order_relaxed ) + 1;
                     if( progressCallback )
                     {
@@ -2210,6 +2367,8 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         {
             if( t.joinable() ) t.join();
         }
+        if( workersStarted ) *workersStarted = static_cast<int>( threads.size() );
+        if( workersSampled ) *workersSampled = static_cast<int>( std::count( metered.begin(), metered.end(), 1 ) );
         for( size_t w = 1; w < workerMlvs.size(); ++w )
         {
             if( extraClones[w] ) processingFreeClone( extraClones[w] );
@@ -2219,19 +2378,33 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( prevReadOnly );
     processingFreeClone( clone );
 
-    if( cancelled.load( std::memory_order_acquire ) ) return false;
+    // Asked once more after the last decode: a sample that ended too late gives no curve.
+    if( stopped() || missingCorrection.load( std::memory_order_relaxed ) ) return false;
 
     std::vector<LookAssistDynamicSample> samples;
     samples.reserve( orderedSamples.size() );
-    if( allSamplesMeasured )
-        *allSamplesMeasured = measuredLookAssistCut( measuredAnchorMedian, anchorFrame, sampleFrames, orderedSamples );
     for( const LookAssistDynamicSample &s : orderedSamples )
     {
         if( s.valid ) samples.push_back( s );
     }
 
+    // All callers, including exports without an optional status pointer,
+    // must reject a partial run before they can persist a curve.
+    // A complete run can still hold a reading too dark to meter. Its curve
+    // stays editable, but it is not a measurement.
+    if( !finalizeDynamicLookAssistMeasurement( anchorStats.median, darkMode == 1 && !externalVersion,
+                                               anchorFrame, sampleFrames, orderedSamples,
+                                               samples.size(), allSamplesMeasured ) )
+        return false;
     *outCurve = buildLookAssistKeyframeCurve( samples, anchorKeyframe, wbBounds, cfg );
-    return !outCurve->isEmpty();
+    // Asked a last time directly before the curve is handed over: one that was not ready in time is dropped.
+    if( outCurve->isEmpty() || stopped() )
+    {
+        outCurve->keyframes.clear();
+        if( allSamplesMeasured ) *allSamplesMeasured = false;
+        return false;
+    }
+    return true;
 }
 
 bool ReceiptApplier::applyDynamicLookAssistForFrame(const lookassist::LookAssistKeyframeCurve &curve,

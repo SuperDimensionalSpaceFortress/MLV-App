@@ -146,6 +146,60 @@ TEST(LookAssistFlavors, ClassicIsMastersPresetOnTheWholeGrid)
     ASSERT_TRUE( byDefault == byExplicit );
 }
 
+TEST(LookAssistFlavors, CinematicKeepsRecoveredNightShadowsOnDarkBacklitFrames)
+{
+    LookAssistStats raw;
+    raw.p05 = raw.median = 32;
+    raw.p95 = 45;
+    raw.p99 = 54;
+    raw.dynamicRange = 13;
+    raw.sceneRecoveryStops = 3;
+    LookAssistStats display;
+    display.median = 1;
+    display.p95 = 44;
+    display.p99 = 96;
+    const auto scene = LookAssistScene::Night;
+    const auto base = presetForLookAssistScene( scene, raw, nullptr, &display );
+    const auto graded = presetForLookAssistScene( scene, raw, nullptr, &display, LookAssistFlavor::Cinematic, true );
+    // With Dynamic off the authored table is laid in full, as before Dynamic; both presets know that the modes differ here.
+    const auto off = presetForLookAssistScene( scene, raw, nullptr, &display, LookAssistFlavor::Cinematic );
+    ASSERT_EQ( base.contrast + 60, off.contrast );
+    ASSERT_EQ( base.shadows - 50, off.shadows );
+    ASSERT_EQ( graded.highlights, off.highlights );
+    ASSERT_TRUE( off.dependsOnDynamic && graded.dependsOnDynamic && !base.dependsOnDynamic );
+    ASSERT_TRUE( base.shadows >= 32 );
+    ASSERT_TRUE( graded.shadows >= base.shadows / 2 );
+    ASSERT_TRUE( graded.shadows < base.shadows );
+    ASSERT_TRUE( graded.contrast > base.contrast && graded.contrast < base.contrast + 60 );
+    ASSERT_EQ( base.exposure, graded.exposure );
+    ASSERT_EQ( base.temperatureDelta, graded.temperatureDelta );
+    ASSERT_EQ( base.tintDelta, graded.tintDelta );
+    ASSERT_EQ( base.highlights - 15, graded.highlights );
+    // The GUI lays the flavor over a Classic preset, which carries the mode.
+    for( bool dynamic : { false, true } )
+    {
+        auto overlay = presetForLookAssistScene( scene, raw, nullptr, &display, LookAssistFlavor::Classic, dynamic );
+        ASSERT_EQ( base.shadows, overlay.shadows );
+        ASSERT_EQ( base.contrast, overlay.contrast );
+        lookAssistApplyFlavorDeltas( &overlay, scene, LookAssistFlavor::Cinematic );
+        ASSERT_EQ( ( dynamic ? graded : off ).shadows, overlay.shadows );
+        ASSERT_EQ( ( dynamic ? graded : off ).contrast, overlay.contrast );
+        ASSERT_TRUE( overlay.dependsOnDynamic );
+    }
+
+    // Bright midtones and genuinely clipped lights keep the authored table.
+    for( bool clipped : { false, true } )
+    {
+        display.median = clipped ? 1 : 42;
+        display.aboveVideoWhite = clipped ? 0.04 : 0.0;
+        const auto plain = presetForLookAssistScene( scene, raw, nullptr, &display );
+        const auto cine = presetForLookAssistScene( scene, raw, nullptr, &display, LookAssistFlavor::Cinematic, true );
+        ASSERT_EQ( plain.shadows - 50, cine.shadows );
+        ASSERT_EQ( plain.contrast + 60, cine.contrast );
+        ASSERT_FALSE( cine.dependsOnDynamic );
+    }
+}
+
 TEST(LookAssistFlavors, CinematicTableIsPinned)
 {
     struct Row { LookAssistScene scene; int exposure, contrast, pivot, shadows, highlights, vibrance; };
