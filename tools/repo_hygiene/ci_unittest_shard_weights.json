@@ -827,7 +827,7 @@
    "tools.repo_hygiene.test_vendored_native_payloads.VendoredNativePayloadTests": 51.5,
    "tools.repo_hygiene.test_venue_baseline.VenueBaselineTests": 363.0,
    "tools.repo_hygiene.test_venue_build_check_ssh.VenueBuildCheckBatchTests": 257.7,
-   "tools.repo_hygiene.test_venue_build_check_ssh.VenueBuildCheckModuleTests": 172.6,
+   "tools.repo_hygiene.test_venue_build_check_ssh.VenueBuildCheckModuleTests": 221.4,
    "tools.repo_hygiene.test_venue_chain_runner.PwshGuardCoverageTests": 0.1,
    "tools.repo_hygiene.test_venue_chain_runner.VenueChainRunnerTests": 329.9,
    "tools.repo_hygiene.test_venue_chain_runner.VenueChainSupplementaryTests": 337.0,

@@ -52,7 +52,7 @@ $testBusy = {
                 } catch [IO.FileNotFoundException] { continue   # the lease ended between the listing and this read
                 } catch { $unknown = "lease record $leaf could not be read: $(& $oneLine $_.Exception.Message)"; continue }
                 $rec = $null
-                try { $rec = $text | ConvertFrom-Json -ErrorAction Stop } catch { $rec = $null }
+                try { $rec = $text | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { $rec = $null }
                 if ($rec -isnot [Management.Automation.PSCustomObject]) { $unknown = "lease record $leaf is not one JSON object"; continue }
                 # the caller's own lease: the agent names the file by the id it writes inside, so both must say so (a record of another name is never exempt for what it claims to be)
                 if ($allowLeaseId -and $rec.id -is [string] -and [string]::Equals($rec.id, $allowLeaseId, [StringComparison]::Ordinal) -and [string]::Equals($leaf, "$allowLeaseId.lease.json", [StringComparison]::OrdinalIgnoreCase)) { continue }
@@ -124,7 +124,7 @@ $readFile = {
 
 try {
     $rq = $null
-    try { $rq = [Text.UTF8Encoding]::new($false, $true).GetString([Convert]::FromBase64String($Request)) | ConvertFrom-Json -ErrorAction Stop } catch { & $stop 'ERROR' 'the request is not base64 JSON' '' }
+    try { $rq = [Text.UTF8Encoding]::new($false, $true).GetString([Convert]::FromBase64String($Request)) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { & $stop 'ERROR' 'the request is not base64 JSON' '' }
     if ($rq -isnot [Management.Automation.PSCustomObject]) { & $stop 'ERROR' 'the request is not one object' '' }
     if ([string]$rq.nonce -cnotmatch '^[0-9a-f]{32}\z') { & $stop 'ERROR' 'the request carries no 32-hex nonce' '' }
     $out.nonce = [string]$rq.nonce

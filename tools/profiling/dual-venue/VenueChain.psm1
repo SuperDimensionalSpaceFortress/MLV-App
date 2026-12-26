@@ -974,9 +974,9 @@ function Resolve-VenueBuildCheckRoute {
         minSec = $script:VenueBuildCheckMinSec; busyRetrySec = 60.0; openBusyRetrySec = 10.0 }
     $file = $(if ($SeamPath) { $SeamPath } elseif ($TablePath) { $TablePath } else { Join-Path $PSScriptRoot 'venues.json' })
     $doc = $null
-    try { $doc = [IO.File]::ReadAllText($file) | ConvertFrom-Json -ErrorAction Stop } catch { & $bad "'$file' could not be read as JSON: $($_.Exception.Message -replace '\s+', ' ')" }
+    try { $doc = [IO.File]::ReadAllText($file) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { & $bad "'$file' could not be read as JSON: $($_.Exception.Message -replace '\s+', ' ')" }
+    if ($doc -isnot [System.Management.Automation.PSCustomObject]) { & $bad "'$file' is not one JSON object" }
     if ($SeamPath) {
-        if ($doc -isnot [System.Management.Automation.PSCustomObject]) { & $bad 'the seam file is not one JSON object' }
         $entry = $doc; $setting = $doc; $out.reason = 'seam'
     } else {
         $entry = $doc.venues.$Venue
@@ -997,7 +997,11 @@ function Resolve-VenueBuildCheckRoute {
             $out.sshExe = [string]$setting.sshExe; $out.sshArgs = [string[]]@($setting.sshArgs | Where-Object { $null -ne $_ })
             $out.busyProcessNames = [string[]]@($setting.busyProcessNames | Where-Object { $_ })
             if ($out.busyProcessNames.Count -eq 0) { & $bad 'the seam names no busyProcessNames' }
-            if ($setting.PSObject.Properties['busyRetrySec']) { $out.busyRetrySec = [double]$setting.busyRetrySec }
+            if ($setting.PSObject.Properties['busyRetrySec']) {
+                $retry = $setting.busyRetrySec
+                if (-not ($retry -is [long] -or $retry -is [int] -or $retry -is [double]) -or -not ($retry -ge 0.1 -and $retry -le 600)) { & $bad "the seam's busyRetrySec '$retry' is not a number of 0.1 to 600" }
+                $out.busyRetrySec = [double]$retry
+            }
         } else {
             # the host is an argument of ssh: a plain name only, so it can never be read as an option
             if ($setting.sshHost -isnot [string] -or $setting.sshHost -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}\z') { & $bad 'the ssh route needs a plain sshHost' }
@@ -1122,6 +1126,8 @@ function Invoke-VenueBuildCheckSsh {
     $a = $null
     try { $a = $tagged[0].Substring($tag.Length) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { $a = $null }
     if ($a -isnot [System.Management.Automation.PSCustomObject] -or $a.schema -isnot [string] -or $a.schema -cne 'mlv-app/venue-staged-build-remote/v1') { return (& $no 'unparsable' 'the VENUE_STAGED_BUILD_REMOTE line is not the answer object') }
+    # (only files and busyChecks are lists: a cast would read any other field that is a one-element list as its element)
+    foreach ($o in @($a; $a.manifest; $a.manifestLast; $a.files; $a.busyChecks)) { foreach ($f in $(if ($null -ne $o) { $o.PSObject.Properties })) { if ($f.Value -is [array] -and $f.Name -cnotin @('files', 'busyChecks')) { return (& $no 'unparsable' "the answer's $($f.Name) is a list") } } }
     if (-not [string]::Equals([string]$a.nonce, $nonce, [StringComparison]::Ordinal)) { return (& $no 'wrong-nonce' 'the answer is not the answer to this request') }
     if (-not [string]::Equals([string]$a.host, [string]$Check.expectedHost, [StringComparison]::OrdinalIgnoreCase)) { return (& $no 'wrong-host' "host '$($a.host)' answered, not '$($Check.expectedHost)'") }
     switch -CaseSensitive ([string]$a.state) {
@@ -1318,14 +1324,14 @@ function Get-VenueStagedBuildManifest {
         $capLeft = $CallCapSec - $readStartSec
         # r14 fix iteration 1 (adversary A1 on f7408e9f, sibling :723): the floor is $script:VenueMinReadSec (0.5 s), never 1: -TimeoutSec / -CallCapSec 1 (the least
         # they accept) less ANY preparation time was under 1 s, so the minimum bound could never read at all
-        if ($capLeft -lt $script:VenueMinReadSec) { return [pscustomobject]@{ state = $silentState; sha256 = $null; path = $path; error = "the staged manifest could not be read: no time is left of -CallCapSec $([Math]::Round($CallCapSec, 2))$(if ($null -ne $CallDeadlineUtc) { ' (-CallDeadlineUtc ' + ([DateTime]$CallDeadlineUtc).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture) + ')' })$(if ($null -ne $CallBudgetClock) { ' (-CallBudgetEndSec ' + [Math]::Round($CallBudgetEndSec, 2).ToString([Globalization.CultureInfo]::InvariantCulture) + ' on the caller''s clock)' }) ($([Math]::Floor([Math]::Max(0.0, $capLeft) * 100.0) / 100.0) s left, under $script:VenueMinReadSec)"; contentProblem = $null } }
+        if ($capLeft -lt $script:VenueMinReadSec) { return [pscustomobject]@{ state = $silentState; sha256 = $null; path = $path; error = "$(if ($null -ne $ssh) { 'kind=timeout ' })the staged manifest could not be read: no time is left of -CallCapSec $([Math]::Round($CallCapSec, 2))$(if ($null -ne $CallDeadlineUtc) { ' (-CallDeadlineUtc ' + ([DateTime]$CallDeadlineUtc).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture) + ')' })$(if ($null -ne $CallBudgetClock) { ' (-CallBudgetEndSec ' + [Math]::Round($CallBudgetEndSec, 2).ToString([Globalization.CultureInfo]::InvariantCulture) + ' on the caller''s clock)' }) ($([Math]::Floor([Math]::Max(0.0, $capLeft) * 100.0) / 100.0) s left, under $script:VenueMinReadSec)"; contentProblem = $null; kind = $(if ($null -ne $ssh) { 'timeout' }) } }
     }
     # r13 (adversary A1 on 5fe750fa, siblings Invoke-VenueChain.ps1:354 / Invoke-VenueLeaseBatch.ps1:1250): the read ends at the BOUND's end on the call clock
     # ($boundEndSec: -TimeoutSec, or -CallCapSec when sooner), the end the hash below is measured against. r12 ended it at $readStartSec + -TimeoutSec, so time
     # spent before the read (preparing it, a descheduled caller) ran the call past -TimeoutSec: -TimeoutSec 1 after 1.5 s answered NOT_STAGED at ~2.2 s.
     # Under 1 s of it left (the least a read can be given) there is no read: UNREACHABLE.
     $readSec = $boundEndSec - $readStartSec
-    if ($readSec -lt $script:VenueMinReadSec) { return [pscustomobject]@{ state = $silentState; sha256 = $null; path = $path; error = "the staged manifest could not be read: no time is left of -TimeoutSec $([Math]::Round($TimeoutSec, 2)) ($([Math]::Floor([Math]::Max(0.0, $readSec) * 100.0) / 100.0) s left, under $script:VenueMinReadSec)"; contentProblem = $null } }
+    if ($readSec -lt $script:VenueMinReadSec) { return [pscustomobject]@{ state = $silentState; sha256 = $null; path = $path; error = "$(if ($null -ne $ssh) { 'kind=timeout ' })the staged manifest could not be read: no time is left of -TimeoutSec $([Math]::Round($TimeoutSec, 2)) ($([Math]::Floor([Math]::Max(0.0, $readSec) * 100.0) / 100.0) s left, under $script:VenueMinReadSec)"; contentProblem = $null; kind = $(if ($null -ne $ssh) { 'timeout' }) } }
     # r14 (Grok G21 on #814): the read is handed the caller's REAL bound (-TimeoutSec) and -EndSec does the clamping, so a cut-short wait names the bound the
     # operator set ("cut the 2 s bound short"), never the remainder $readSec, which the wait's own later sample is always a little under (the clause fired on every timeout)
     # r16 (Grok G22 on #814): the read's end is the bound's OWN end unless -CallCapSec lowered it under -TimeoutSec; only then did something cut the bound short
