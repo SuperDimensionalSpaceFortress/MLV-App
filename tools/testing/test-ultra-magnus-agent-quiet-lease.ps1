@@ -5878,8 +5878,8 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
                 # ULTRA-MAGNUS-AGENT-WALK-CREATION-ORDER-1 takes no parent start and also reads 4 identities: 9).
                 $walkArgs = @{ ParentProcessId = 4000 }
                 $opsPerWalk = 9.0
-                if ((Get-Command Get-DescendantProcessIdentities).Parameters.ContainsKey('ParentStartEpochMs')) {
-                    $walkArgs.ParentStartEpochMs = [DateTimeOffset]::new($t0).ToUnixTimeMilliseconds()
+                if ((Get-Command Get-DescendantProcessIdentities).Parameters.ContainsKey('ParentStartUtc')) {
+                    $walkArgs.ParentStartUtc = $t0
                     $opsPerWalk = 5.0
                 }
                 if ($hasOnEach) { $walkArgs.OnEach = { Invoke-QuietLeaseRenewTick } }

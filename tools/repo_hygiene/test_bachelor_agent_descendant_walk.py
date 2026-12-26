@@ -46,7 +46,7 @@ class BachelorAgentDescendantWalk(unittest.TestCase):
             sorted(out["cases"]),
             sorted([
                 "reused-pid", "ring", "equal-stamp", "missing-stamp", "parent-gone", "row-identity",
-                "ticks", "owner-pid", "callers", "property", "live",
+                "ticks", "sub-ms", "passed-pid", "odd-input", "owner-pid", "callers", "property", "live",
             ]),
         )
 

@@ -20,7 +20,11 @@ param(
 #   parent-gone    - a root that has ended is walked with its known start; with none nothing is taken
 #   row-identity   - the identity used for the kill is the listed row's, not a later read of the pid
 #   ticks          - the -OnEach tick runs before every query, one query per walked process, no identity read
-#   owner-pid      - the quiet lease's owner check refuses a stranger and accepts the wrapper's child
+#   owner-pid      - the quiet lease's owner check refuses a stranger and a child that has gone, and accepts the wrapper's child
+#   sub-ms         - creation order holds below a millisecond
+#   passed-pid     - what is listed under a pid that passed to another process during the walk is not taken
+#   odd-input      - a blank parent start refuses; a caller's empty visited set still excludes the root
+# equal-stamp and live also pass on the base: they guard the side where real children must still be stopped.
 #   callers        - every walk call in the agent passes the parent's start
 #   property       - generated process tables (fixed seed) against the true tree each was made from
 #   live           - real processes: child and grandchild are found and stopped, also after their parent ended
@@ -42,10 +46,10 @@ foreach ($name in @('Get-ProcessIdentity', 'Test-EpochMillisClose', 'Test-Proces
 $script:Log = [System.Collections.Generic.List[string]]::new()
 function Add-AgentLogLine([string]$Message) { $script:Log.Add($Message) }
 # A base agent's walk takes no parent start; it is then called without one, so each case fails on behaviour there.
-$script:HasParentStart = (Get-Command Get-DescendantProcessIdentities).Parameters.ContainsKey('ParentStartEpochMs')
-function Invoke-Walk([int]$ParentPid, $StartMs, [scriptblock]$OnEach = $null) {
+$script:HasParentStart = (Get-Command Get-DescendantProcessIdentities).Parameters.ContainsKey('ParentStartUtc')
+function Invoke-Walk([int]$ParentPid, $StartUtc, [scriptblock]$OnEach = $null) {
     $a = @{ ParentProcessId = $ParentPid }
-    if ($script:HasParentStart) { $a.ParentStartEpochMs = $StartMs }
+    if ($script:HasParentStart) { $a.ParentStartUtc = $StartUtc }
     if ($null -ne $OnEach) { $a.OnEach = $OnEach }
     Get-DescendantProcessIdentities @a
 }
@@ -70,6 +74,7 @@ function Set-Table([object[]]$Rows, [object[]]$Later = @()) {
     foreach ($r in $Later) { $script:ById[[int]$r.ProcessId] = $r }
     $script:Queries = [System.Collections.Generic.List[string]]::new()
     $script:Stopped = [System.Collections.Generic.List[int]]::new()
+    $script:GonePids = @()
     $script:QueryBudget = 4 * $Rows.Count + 8
     $script:QueryClock = [Diagnostics.Stopwatch]::StartNew()
     $script:Log.Clear()
@@ -82,7 +87,7 @@ $script:FakeCim = {
     if ($script:Queries.Count -gt $script:QueryBudget) { throw "walk did not end: more than $($script:QueryBudget) queries" }
     if ($script:QueryClock.Elapsed.TotalSeconds -gt 20) { throw 'walk did not end: over 20 s' }
     if ($Filter -cmatch '^ParentProcessId=(\d+)$') { $k = [int]$Matches[1]; if ($script:ByParent.ContainsKey($k)) { return $script:ByParent[$k].ToArray() } return }
-    if ($Filter -cmatch '^ProcessId=(\d+)$') { $k = [int]$Matches[1]; if ($script:ById.ContainsKey($k)) { return $script:ById[$k] } return }
+    if ($Filter -cmatch '^ProcessId=(\d+)$') { $k = [int]$Matches[1]; if ($script:ById.ContainsKey($k) -and $script:GonePids -notcontains $k) { return $script:ById[$k] } return }
     throw "unexpected filter [$Filter]"
 }
 $script:FakeStop = {
@@ -103,7 +108,7 @@ $cases['reused-pid'] = {
     Assert-True (@($script:Log | Where-Object { $_ -match 'pid=200 name=stranger\.exe .*reason=created-before-parent' }).Count -eq 1) "the refused stranger is logged by name once: $($script:Log -join ' | ')"
     Assert-True (@($script:Log | Where-Object { $_ -match 'pid=300 name=older\.exe ' }).Count -eq 1) "the refused process under a child is logged by name: $($script:Log -join ' | ')"
     # The same refusal on the next walk (the job monitor walks every slice) is not logged again.
-    $null = @(Invoke-Walk 100 (Get-Ms (Get-Stamp 10)))
+    $null = @(Invoke-Walk 100 (Get-Stamp 10))
     Assert-True (@($script:Log | Where-Object { $_ -match 'pid=200 ' }).Count -eq 1) "a refusal is logged once, not once per walk"
 }
 
@@ -111,14 +116,14 @@ $cases['ring'] = {
     Set-Item function:Get-CimInstance $script:FakeCim; Set-Item function:Stop-Process $script:FakeStop
     # A stale link back to the root: the root's dead parent had pid 102, which the grandchild holds now.
     Set-Table @((New-Row 100 102 10), (New-Row 101 100 11), (New-Row 102 101 12))
-    $got = @(Invoke-Walk 100 (Get-Ms (Get-Stamp 10)) | ForEach-Object { $_.processId } | Sort-Object)
+    $got = @(Invoke-Walk 100 (Get-Stamp 10) | ForEach-Object { $_.processId } | Sort-Object)
     Assert-True (($got -join ',') -ceq '101,102') "a stale ring ends with the two real descendants (got $($got -join ','))"
     # Equal stamps: the creation rule admits every link, only the visited set ends the walk.
     Set-Table @((New-Row 100 102 10), (New-Row 101 100 10), (New-Row 102 101 10))
     $null = Stop-ProcessTree -RootProcessId 100 -RootStartEpochMs (Get-Ms (Get-Stamp 10))
     Assert-True ((Get-StoppedText) -ceq '100,101,102') "an equal-stamp ring ends, each pid once (got $(Get-StoppedText))"
     Set-Table @((New-Row 100 100 10), (New-Row 101 100 10))
-    $self = @(Invoke-Walk 100 (Get-Ms (Get-Stamp 10)) | ForEach-Object { $_.processId })
+    $self = @(Invoke-Walk 100 (Get-Stamp 10) | ForEach-Object { $_.processId })
     Assert-True (($self -join ',') -ceq '101') "a row that names itself as parent is not walked again (got $($self -join ','))"
 }
 
@@ -145,7 +150,7 @@ $cases['parent-gone'] = {
     Set-Item function:Get-CimInstance $script:FakeCim; Set-Item function:Stop-Process $script:FakeStop
     # pid 100 has no row (the root ended).
     Set-Table @((New-Row 101 100 11), (New-Row 102 101 12), (New-Row 200 100 5 'stranger.exe'))
-    $got = @(Invoke-Walk 100 (Get-Ms (Get-Stamp 10)) | ForEach-Object { $_.processId } | Sort-Object)
+    $got = @(Invoke-Walk 100 (Get-Stamp 10) | ForEach-Object { $_.processId } | Sort-Object)
     Assert-True (($got -join ',') -ceq '101,102') "an ended root's children are found by its known start, an older process is not (got $($got -join ','))"
     Set-Table @((New-Row 101 100 11 'kid.exe'))
     $none = @(Invoke-Walk 100 $null)
@@ -157,7 +162,7 @@ $cases['row-identity'] = {
     Set-Item function:Get-CimInstance $script:FakeCim; Set-Item function:Stop-Process $script:FakeStop
     # The listing shows the root's child at pid 101; by any later read pid 101 belongs to a newer process.
     Set-Table @((New-Row 100 4 10), (New-Row 101 100 11 'child.exe')) -Later @((New-Row 101 4 900 'newcomer.exe'))
-    $walked = @(Invoke-Walk 100 (Get-Ms (Get-Stamp 10)))
+    $walked = @(Invoke-Walk 100 (Get-Stamp 10))
     Assert-True ($walked.Count -eq 1 -and $walked[0].startEpochMs -eq (Get-Ms (Get-Stamp 11)) -and $walked[0].imagePath -ceq 'C:\fake\child.exe') "the identity is the listed row's: $($walked | ConvertTo-Json -Compress)"
     $null = Stop-ProcessTree -RootProcessId 100 -RootStartEpochMs (Get-Ms (Get-Stamp 10))
     Assert-True ((Get-StoppedText) -ceq '100') "the newer holder of the pid is not stopped (got $(Get-StoppedText))"
@@ -167,21 +172,58 @@ $cases['ticks'] = {
     Set-Item function:Get-CimInstance $script:FakeCim; Set-Item function:Stop-Process $script:FakeStop
     Set-Table @((New-Row 100 4 10), (New-Row 101 100 11), (New-Row 102 101 12), (New-Row 103 100 13), (New-Row 200 100 5))
     $seen = [System.Collections.Generic.List[int]]::new()
-    $got = @(Invoke-Walk 100 (Get-Ms (Get-Stamp 10)) { $seen.Add($script:Queries.Count) })
+    $got = @(Invoke-Walk 100 (Get-Stamp 10) { $seen.Add($script:Queries.Count) })
     Assert-True ($got.Count -eq 3) "three descendants (got $($got.Count))"
-    Assert-True (($script:Queries -join ';') -cmatch '^(ParentProcessId=\d+;?)+$') "no identity read in the walk: $($script:Queries -join ';')"
-    Assert-True ($script:Queries.Count -eq 4 -and @($script:Queries | Sort-Object -Unique).Count -eq 4) "one query per walked process: $($script:Queries -join ';')"
-    Assert-True (($seen -join ',') -ceq '0,1,2,3') "the tick runs before each query (queries already made at each tick: $($seen -join ','))"
+    # One listing per walked pid, and one more read only of a descendant that had something listed under it (pid 101): never more than
+    # the two queries per descendant the walk made before.
+    Assert-True (($script:Queries -join ';') -ceq 'ParentProcessId=100;ParentProcessId=101;ParentProcessId=102;ProcessId=101;ParentProcessId=103') "the walk's queries: $($script:Queries -join ';')"
+    Assert-True (($seen -join ',') -ceq '0,1,2,3,4') "the tick runs before each query (queries already made at each tick: $($seen -join ','))"
+}
+
+$cases['sub-ms'] = {
+    Set-Item function:Get-CimInstance $script:FakeCim; Set-Item function:Stop-Process $script:FakeStop
+    # Root at .000900, an older row under its pid at .000100 and a child at .000950: one millisecond holds all three.
+    $rows = @((New-Row 100 4 10 'root.exe'), (New-Row 101 100 10 'child.exe'), (New-Row 200 100 10 'stranger.exe'))
+    $rows[0].CreationDate = (Get-Stamp 10).AddTicks(9000); $rows[1].CreationDate = (Get-Stamp 10).AddTicks(9500); $rows[2].CreationDate = (Get-Stamp 10).AddTicks(1000)
+    Set-Table $rows
+    $null = Stop-ProcessTree -RootProcessId 100 -RootStartEpochMs (Get-Ms (Get-Stamp 10))
+    Assert-True ((Get-StoppedText) -ceq '100,101') "a row older than its parent by microseconds is not stopped (got $(Get-StoppedText))"
+}
+
+$cases['passed-pid'] = {
+    Set-Item function:Get-CimInstance $script:FakeCim; Set-Item function:Stop-Process $script:FakeStop
+    # 101 was the root's child when listed; by the time its own children are listed the pid is a newer process, and 200 is that one's child.
+    $rows = @((New-Row 100 4 10), (New-Row 101 100 11), (New-Row 200 101 13 'foreign.exe'))
+    Set-Table $rows -Later @((New-Row 101 4 12 'newcomer.exe'))
+    $null = Stop-ProcessTree -RootProcessId 100 -RootStartEpochMs (Get-Ms (Get-Stamp 10))
+    Assert-True ((Get-StoppedText) -ceq '100') "nothing listed under the passed pid is stopped (got $(Get-StoppedText))"
+    # A pid that is merely gone at that read keeps what was listed under it.
+    Set-Table $rows
+    $script:GonePids = @(101)
+    $got = @(Invoke-Walk 100 (Get-Stamp 10) | ForEach-Object { $_.processId } | Sort-Object)
+    Assert-True (($got -join ',') -ceq '101,200') "an exited child's own child is still taken (got $($got -join ','))"
+}
+
+$cases['odd-input'] = {
+    Set-Item function:Get-CimInstance $script:FakeCim
+    Set-Table @((New-Row 101 100 5 'stranger.exe'))
+    Assert-True (@(Invoke-Walk 100 ' ').Count -eq 0) "a blank parent start is unknown, not zero"
+    Set-Table @((New-Row 100 100 10), (New-Row 101 100 10))
+    $got = @(Get-DescendantProcessIdentities -ParentProcessId 100 -ParentStartUtc (Get-Stamp 10).ToString('o') -Visited ([System.Collections.Generic.HashSet[int]]::new()) | ForEach-Object { $_.processId })
+    Assert-True (($got -join ',') -ceq '101') "the root is not its own descendant with a caller's empty visited set; a start given as text is read (got $($got -join ','))"
 }
 
 $cases['owner-pid'] = {
     Set-Item function:Get-CimInstance $script:FakeCim
     Set-Table @((New-Row 100 4 10), (New-Row 101 100 11), (New-Row 200 100 5 'stranger.exe'))
-    $lease = [pscustomobject]@{ pid = 100; identity = [pscustomobject]@{ startEpochMs = (Get-Ms (Get-Stamp 10)) }; proc = $null }
+    $lease = [pscustomobject]@{ pid = 100; identity = [pscustomobject]@{ startUtc = (Get-Stamp 10).ToString('o'); startEpochMs = (Get-Ms (Get-Stamp 10)) }; proc = $null }
     Assert-True ((Test-QuietLeaseOwnerPid -Lease $lease -OwnerPid 101).ok) "the wrapper's child is the lease owner"
     Assert-True (-not (Test-QuietLeaseOwnerPid -Lease $lease -OwnerPid 200).ok) "an older process that names the wrapper's pid is not"
+    $script:GonePids = @(101)
+    Assert-True (-not (Test-QuietLeaseOwnerPid -Lease $lease -OwnerPid 101).ok) "a child that was listed and has gone is not a live owner"
+    $script:GonePids = @()
     # The identity read failed at launch: the held Process object still knows the start.
-    $held = [pscustomobject]@{ pid = 100; identity = [pscustomobject]@{ startEpochMs = $null }; proc = [pscustomobject]@{ StartTime = (Get-Stamp 10) } }
+    $held = [pscustomobject]@{ pid = 100; identity = [pscustomobject]@{ startUtc = $null; startEpochMs = $null }; proc = [pscustomobject]@{ StartTime = (Get-Stamp 10) } }
     Assert-True ((Test-QuietLeaseOwnerPid -Lease $held -OwnerPid 101).ok) "the wrapper's child is accepted by the held Process's start"
     Assert-True (-not (Test-QuietLeaseOwnerPid -Lease $held -OwnerPid 200).ok) "and the stranger is still refused"
 }
@@ -189,8 +231,8 @@ $cases['owner-pid'] = {
 $cases['callers'] = {
     $calls = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Get-DescendantProcessIdentities' }, $true))
     Assert-True ($calls.Count -ge 5) "the walk's call sites are found (got $($calls.Count))"
-    $bare = @($calls | Where-Object { @($_.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'ParentStartEpochMs' }).Count -ne 1 })
-    Assert-True ($bare.Count -eq 0) "every walk call passes -ParentStartEpochMs; without: $(@($bare | ForEach-Object { "line $($_.Extent.StartLineNumber)" }) -join ', ')"
+    $bare = @($calls | Where-Object { @($_.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq 'ParentStartUtc' }).Count -ne 1 })
+    Assert-True ($bare.Count -eq 0) "every walk call passes -ParentStartUtc; without: $(@($bare | ForEach-Object { "line $($_.Extent.StartLineNumber)" }) -join ', ')"
 }
 
 $cases['property'] = {
@@ -247,7 +289,7 @@ $cases['property'] = {
         $rootMs = Get-Ms (Get-Stamp $root.Tick)
         $listing = "table $t seed $Seed root $rootId gone=$gone rows " + (@($rows | ForEach-Object { "$($_.ProcessId)<$($_.ParentProcessId)@$(if ($null -eq $_.CreationDate) { 'none' } else { Get-Ms $_.CreationDate })" }) -join ' ')
         if ($gone) {
-            $got = @(Invoke-Walk $rootId $rootMs | ForEach-Object { [int]$_.processId })
+            $got = @(Invoke-Walk $rootId (Get-Stamp $root.Tick) | ForEach-Object { [int]$_.processId })
         }
         else {
             $null = Stop-ProcessTree -RootProcessId $rootId -RootStartEpochMs $rootMs
@@ -271,7 +313,7 @@ $cases['live'] = {
     # Each level writes its pid, starts the next and sleeps a bounded time, so nothing outlives the test by much.
     $node = @'
 param([string]$Dir, [string]$Level)
-[IO.File]::WriteAllText((Join-Path $Dir "$Level.tmp"), "$PID")
+[IO.File]::WriteAllText((Join-Path $Dir "$Level.tmp"), "$PID $([Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().Ticks)")
 Move-Item -LiteralPath (Join-Path $Dir "$Level.tmp") -Destination (Join-Path $Dir "$Level.pid")
 $next = @{ parent = 'child'; child = 'grandchild' }[$Level]
 if ($next) {
@@ -309,8 +351,11 @@ Start-Sleep -Seconds 90
         foreach ($level in @('child', 'grandchild')) {
             $file = Join-Path $d "$level.pid"
             while (-not (Test-Path -LiteralPath $file)) { Assert-True ($sw.Elapsed.TotalSeconds -lt 60) "the $level process started within 60 s"; Start-Sleep -Milliseconds 100 }
-            $ids[$level] = [int][IO.File]::ReadAllText($file)
+            $written = [IO.File]::ReadAllText($file) -split ' '
+            $ids[$level] = [int]$written[0]
             $q = [Diagnostics.Process]::GetProcessById($ids[$level]); $null = $q.SafeHandle
+            # The pid is claimed only when the handle's process is the one that wrote the file.
+            Assert-True ($q.StartTime.ToUniversalTime().Ticks -eq [long]$written[1]) "pid $($q.Id) is still the $level process"
             $held.Add($q); [void]$own.Add($q.Id)
         }
         return [pscustomobject]@{ root = $p; child = $held[$held.Count - 2]; grandchild = $held[$held.Count - 1]; ids = $ids }
@@ -323,7 +368,7 @@ Start-Sleep -Seconds 90
         # 1. A live parent: the whole tree is found and stopped, as a cancel or a timeout does it.
         $a = Start-Trio 'a'
         $identity = Get-ProcessIdentity -ProcessId $a.root.Id
-        $walked = @(Invoke-Walk $a.root.Id $identity.startEpochMs)
+        $walked = @(Invoke-Walk $a.root.Id $identity.startUtc)
         $pids = @($walked | ForEach-Object { $_.processId })
         Assert-True ($pids -contains $a.ids.child -and $pids -contains $a.ids.grandchild) "child $($a.ids.child) and grandchild $($a.ids.grandchild) are found (got $($pids -join ',')); log: $($script:Log -join ' | ')"
         Assert-True (@(Get-Unexpected $walked $a).Count -eq 0) "nothing else is taken: $(@(Get-Unexpected $walked $a) -join ', ')"
@@ -331,9 +376,8 @@ Start-Sleep -Seconds 90
         foreach ($p in @($a.root, $a.child, $a.grandchild)) { Assert-True ($p.WaitForExit(15000)) "pid $($p.Id) of the live tree is stopped" }
         # 2. A parent that has ended: its start comes from the held Process object, as the job monitor reads it.
         $b = Start-Trio 'b'
-        $startMs = [DateTimeOffset]::new($b.root.StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()
         $b.root.Kill(); Assert-True ($b.root.WaitForExit(15000)) "the second parent ended"
-        $left = @(Invoke-Walk $b.root.Id $startMs)
+        $left = @(Invoke-Walk $b.root.Id $b.root.StartTime.ToUniversalTime())
         $leftIds = @($left | ForEach-Object { $_.processId })
         Assert-True ($leftIds -contains $b.ids.child -and $leftIds -contains $b.ids.grandchild) "an ended parent's child and grandchild are found (got $($leftIds -join ',')); log: $($script:Log -join ' | ')"
         Assert-True (@(Get-Unexpected $left $b).Count -eq 0) "nothing else is taken: $(@(Get-Unexpected $left $b) -join ', ')"
