@@ -581,12 +581,20 @@ int getMlvLastProcessed8DirectPathActive(void);
 int getMlvLastProcessed8CacheHit(void);
 int getMlvLastProcessed8CacheHitScaleFactor(void);
 int getMlvLastProcessed8PrefetchHit(void);
+/* How often the receipt's four raw-fix flags have changed; takes no lock. A picture whose render saw it change is not kept. */
+uint64_t mlv_receipt_fix_flag_changes(const mlvObject_t * video);
 int getMlvProcessed8PrefetchEnabledForTesting(const mlvObject_t * video);
 int mlvWaitForProcessed8PrefetchIdleForTesting(mlvObject_t * video, uint32_t timeout_ms);
 void mlvSetProcessed8PrefetchPrepareFailuresForTesting(mlvObject_t * video, int count);
 void mlvSetProcessed8PrefetchPauseBeforeStoreForTesting(mlvObject_t * video, int enabled);
 int mlvWaitForProcessed8PrefetchPausedBeforeStoreForTesting(mlvObject_t * video,
                                                             uint32_t timeout_ms);
+/* One reduced RGB16 render on the calling thread, with no cache around it
+ * (tests/pipeline/test_processed8_render_overlap.cpp). scaleFactor is 2, 4 or 8;
+ * any other value, or one the clip's width and height do not allow, renders
+ * nothing and returns 0. Returns 1 on success. */
+int mlvRenderScaledRgb16ForTesting(mlvObject_t * video, uint64_t frameIndex,
+                                   uint16_t * outputFrame, int scaleFactor, int threads);
 
 /* Phase 4B-v2/v3/v4 telemetry — for parity tests and diagnostics. Returns the
  * path taken on the most recent v2 entry on the calling thread:

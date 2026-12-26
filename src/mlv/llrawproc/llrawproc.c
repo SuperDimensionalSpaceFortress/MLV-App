@@ -8350,11 +8350,12 @@ int applyLLRawProcObject_with_dims(mlvObject_t * video,
                                    int override_h)
 {
     /* LOOK-LABEL-PLAYBACK-INFO-1 r16 (adversary pass 17 A2 on 06faad35): every
-     * caller (the x1 half/quarter proxy cores and the scaled pre-recon routes in
-     * video_mlv.c) runs THIS frame's recon on the CPU here, so the thread's "last
-     * recon used CUDA" state describes this recon, as the recon worker's entry
-     * below already does. Without it a Half proxy frame after a GPU-reconstructed
-     * Full frame kept used=1 and the info label refused the proxy's route tag. */
+     * caller (now tests only; the x1 half/quarter proxy cores and the scaled
+     * pre-recon routes in video_mlv.c use the entry below, which does the same)
+     * runs THIS frame's recon on the CPU here, so the thread's "last recon used
+     * CUDA" state describes this recon. Without it a Half proxy frame after a
+     * GPU-reconstructed Full frame kept used=1 and the info label refused the
+     * proxy's route tag. */
     llrawproc_gpu_playback_reset_last_run_state();
     return llrawproc_apply_with_dims_internal(video, raw_image_buff, raw_image_size,
                                               override_w, override_h, NULL, 0);
@@ -9337,9 +9338,32 @@ int llrpGetVerticalStripeMode(mlvObject_t * video)
     return video->llrawproc->vertical_stripes;
 }
 
+#ifdef MLV_RENDER_OVERLAP_TEST_SEAM
+extern void (*g_mlv_render_overlap_test_seam)(mlvObject_t * video, const char * where);   /* video_mlv.c */
+#endif
+
+/* Writes one of the four flags fix_flag_changes counts. Write and count are one step under both locks, so a render that
+ * read the new value under either of them finds the count raised when it asks for it. mlv_receipt_fix_flag_changes in
+ * video_mlv.c asks without a lock, so the count is raised last. */
+static void llrawproc_set_fix_flag(mlvObject_t * video, int * flag, int value)
+{
+    pthread_mutex_lock(&video->llrawproc_mutex);
+    pthread_mutex_lock(&video->fix_flags_mutex);
+#ifdef MLV_RENDER_OVERLAP_TEST_SEAM
+    if (g_mlv_render_overlap_test_seam) g_mlv_render_overlap_test_seam(video, "flag-write");
+#endif
+    if (*flag != value)
+    {
+        *flag = value;
+        __atomic_fetch_add(&video->llrawproc->fix_flag_changes, 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&video->fix_flags_mutex);
+    pthread_mutex_unlock(&video->llrawproc_mutex);
+}
+
 void llrpSetVerticalStripeMode(mlvObject_t * video, int value)
 {
-    video->llrawproc->vertical_stripes = value;
+    llrawproc_set_fix_flag(video, &video->llrawproc->vertical_stripes, value);
 }
 
 void llrpComputeStripesOn(mlvObject_t * video)
@@ -9356,7 +9380,7 @@ int llrpGetFocusPixelMode(mlvObject_t * video)
 
 void llrpSetFocusPixelMode(mlvObject_t * video, int value)
 {
-    video->llrawproc->focus_pixels = value;
+    llrawproc_set_fix_flag(video, &video->llrawproc->focus_pixels, value);
 }
 
 int llrpGetFocusPixelInterpolationMethod(mlvObject_t * video)
@@ -9376,7 +9400,7 @@ int llrpGetBadPixelMode(mlvObject_t * video)
 
 void llrpSetBadPixelMode(mlvObject_t * video, int value)
 {
-    video->llrawproc->bad_pixels = value;
+    llrawproc_set_fix_flag(video, &video->llrawproc->bad_pixels, value);
 }
 
 int llrpGetBadPixelSearchMethod(mlvObject_t *video)
@@ -9416,7 +9440,7 @@ int llrpGetPatternNoiseMode(mlvObject_t * video)
 
 void llrpSetPatternNoiseMode(mlvObject_t * video, int value)
 {
-    video->llrawproc->pattern_noise = value;
+    llrawproc_set_fix_flag(video, &video->llrawproc->pattern_noise, value);
 }
 
 int llrpGetDeflickerTarget(mlvObject_t * video)

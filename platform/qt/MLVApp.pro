@@ -438,6 +438,7 @@ HEADERS += MainWindow.h \
            PlaybackRgb16ToRgb8.h \
            PlaybackPrepInFlightGate.h \
            PlaybackPrepOwnership.h \
+           DisplayPreviewCachePolicy.h \
            ClipOpenAbortPolicy.h \
            PlaybackPresentTrace.h \
            PlaybackSlotRelease.h \
