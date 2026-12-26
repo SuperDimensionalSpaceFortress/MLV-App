@@ -37,6 +37,7 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <thread>
 #include <vector>
 
 extern "C" int __real_pthread_create(pthread_t *, const pthread_attr_t *, void * (*)(void *), void *);
@@ -56,14 +57,18 @@ const char kControlRow[] = "CacheThreadDetach.ControlAPlainThreadDetachedAfterIt
 const char kFailedStartRow[] = "CacheThreadDetach.AFailedThreadStartLowersTheCountAndDisableReturns";
 const char kAttributeRow[] = "CacheThreadDetach.AThreadThatCannotBeCreatedDetachedIsNotStarted";
 
-// What a child reports, and its exit code.
-enum Verdict { Shared = 40, Separate, SeamFailed, Kept, NotKept };
+using Clock = std::chrono::steady_clock;   // reads the performance counter, which all processes of the machine share
+
+// What a child reports, and its exit code. After the last two it has run no body, and its row reads them as SeamFailed.
+enum Verdict { Shared = 40, Separate, SeamFailed, Kept, NotKept, LateStart, NoEndTime };
 
 // What a test of ChildRow itself makes go wrong. The rows about the cache thread use NoFault.
 enum Fault
 {
     NoFault, NoChannel,
     HoldBeforeStart, HoldInStart, HoldBeforeResume,   // the launcher stops: right before the creation, before it says that this returned, before the resume
+    HoldInCreation, HoldInResume,                     // the launcher stops between its check and the call that this permits
+    EndTimeMissing, EndTimeDamaged,                   // what the child finds in the channel
     NoMemoryInSetup, NoMemoryInLauncher,              // an allocation fails there
     StallInSetup, LifecyclePauseLeftOn,               // the body of a failed-start row stops there
     NoResult, CutOffResult, ForeignResult, TwoResults
@@ -81,6 +86,7 @@ struct Channel
     Token token;              // random; the setting of the child carries it too
     DWORD process;            // the child, known before it runs
     char row[128];
+    long long ends, ends_check;   // when the limit of the row passes, in nanoseconds of Clock; the second is mixed with the token
     int fault;
     volatile LONG at_fault;   // the fault has been reached
     volatile LONG entered;    // the child runs the body of the row
@@ -119,11 +125,24 @@ Channel * openChannel(const char * row)
     return nullptr;
 }
 
+[[noreturn]] void endProcess(Verdict verdict, const std::string & text);
+
+// Why a child that reads the clock at now may not run its body; 0 when it may.
+int refusalOf(const Channel & channel, long long now)
+{
+    if (channel.ends_check != (channel.ends ^ static_cast<long long>(channel.token.a))) return NoEndTime;
+    return now < channel.ends ? 0 : LateStart;
+}
+
+// The launcher can be held between its check and the call that this permits, so a child checks the end time itself, before any body.
 bool isChildOf(const char * row)
 {
     g_channel = openChannel(row);
-    if (g_channel) InterlockedExchange(&g_channel->entered, 1);
-    return g_channel != nullptr;
+    if (!g_channel) return false;
+    const int refusal = refusalOf(*g_channel, Clock::now().time_since_epoch().count());
+    if (refusal) endProcess(static_cast<Verdict>(refusal), refusal == LateStart ? "late start" : "no readable end time");
+    InterlockedExchange(&g_channel->entered, 1);
+    return true;
 }
 
 void writeResult(int verdict, const std::string & text)
@@ -191,9 +210,9 @@ struct Unmap { void operator()(Channel * view) const { UnmapViewOfFile(view); } 
 // Windows gives the start of a process no limit, so a launcher thread does it. The child is created suspended and already inside a
 // job that ends it when the last handle of the job closes, at the latest with this process. It is created, and then resumed, only
 // while the row still waits and the limit has not passed: the launcher reads the clock and the state right before each of the two.
+// A launcher that is held after such a check can still make a late child. That child runs no body (isChildOf) and is ended.
 struct ChildRow : std::enable_shared_from_this<ChildRow>
 {
-    using Clock = std::chrono::steady_clock;
     enum State { Waiting, Starting, Running, GivenUp };
 
     const Clock::time_point begin = Clock::now();   // the one begin of the limit
@@ -256,6 +275,8 @@ struct ChildRow : std::enable_shared_from_this<ChildRow>
         gone = true;
         text = "the channel or the job of the child was not created";
         if (!channel || !job) return SeamFailed;
+        if (fault != EndTimeMissing) channel->ends_check = (channel->ends = (begin + limit).time_since_epoch().count()) ^ static_cast<long long>(token.a);
+        if (fault == EndTimeDamaged) channel->ends += kRowLimit.count();
         std::unique_ptr<std::shared_ptr<ChildRow>> argument(new std::shared_ptr<ChildRow>(shared_from_this()));
         launcher = CreateThread(nullptr, 0, launcherBody, argument.get(), 0, nullptr);
         if (launcher) argument.release();   // the launcher owns it, and keeps this object alive when the row gives up first
@@ -302,6 +323,7 @@ private:
     void allocate(Fault here) const { if (fault == here) throw std::bad_alloc(); }   // the next allocation fails
     // Whether the call that follows may be made: the limit has not passed and the row has not given up.
     bool may(int from, int to) { return elapsed() < limit && state.compare_exchange_strong(from, to); }
+    bool held(Fault here) { hold(here); return true; }
 
     void launch()
     {
@@ -316,7 +338,7 @@ private:
         SetEvent(created);
         if (!process) return;
         hold(HoldBeforeResume);
-        if (may(Starting, Running) && ++resumes && ResumeThread(thread) != static_cast<DWORD>(-1)) return;
+        if (may(Starting, Running) && held(HoldInResume) && ++resumes && ResumeThread(thread) != static_cast<DWORD>(-1)) return;
         TerminateProcess(process, SeamFailed);
         WaitForSingleObject(process, kWaitMs);
     }
@@ -344,7 +366,7 @@ private:
         {
             started = UpdateProcThreadAttribute(with.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, sizeof handles, nullptr, nullptr)
                       && UpdateProcThreadAttribute(with.lpAttributeList, 0, kInsideJobs, &job.raw, sizeof job.raw, nullptr, nullptr)
-                      && may(Waiting, Starting) && ++creations
+                      && may(Waiting, Starting) && held(HoldInCreation) && ++creations
                       && CreateProcessW(nullptr, &command[0], nullptr, nullptr, TRUE,
                                         CREATE_SUSPENDED | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
                                         &environment[0], nullptr, &with.StartupInfo, child);
@@ -679,6 +701,43 @@ TEST(CacheThreadDetach, NothingIsCreatedOrResumedPastTheLimitWhoeverRunsFirst)
     for (const int gives_up_at : { 1, 2 }) checkLauncherFirst(kRowLimit, nanoseconds(0), nanoseconds(0), gives_up_at);
 }
 
+// The launcher is held after its first or second yes until the limit has really passed. The clock of the row's own thread stands still,
+// so only the child can notice. A creation that is late is caught by the second check of the launcher.
+TEST(CacheThreadDetach, ALateChildRunsNoBodyWhereverItsLauncherWasHeld)
+{
+    using std::chrono::nanoseconds;
+    for (const int yes : { 1, 2 })
+        for (const int limit_ms : { 1, 20, 200 })
+            for (const int past_ms : { 0, 1, 50 })
+            {
+                const auto child = std::make_shared<ChildRow>(kFailedStartRow, yes == 1 ? HoldInCreation : HoldInResume);
+                child->limit = std::chrono::milliseconds(limit_ms);
+                child->clock = [=, row = child.get(), row_thread = GetCurrentThreadId(), readings = 0]() mutable -> nanoseconds {
+                    if (GetCurrentThreadId() != row_thread) return readings++ < yes ? nanoseconds(0) : Clock::now() - row->begin;
+                    std::this_thread::sleep_until(row->begin + std::chrono::milliseconds(limit_ms + past_ms));
+                    return leavesNothing(*row) ? nanoseconds(0) : row->limit;
+                };
+                ASSERT_EQ(static_cast<int>(SeamFailed), child->run());
+                ASSERT_TRUE(child->channel->at_fault == 1 && child->creations == 1 && child->resumes == yes - 1);
+                ASSERT_EQ(0, child->channel->entered);
+                ASSERT_EQ(static_cast<DWORD>(yes == 1 ? SeamFailed : LateStart), child->exit_code);
+            }
+}
+
+TEST(CacheThreadDetach, AChildNeedsAReadableEndTimeThatIsStillAhead)
+{
+    const long long ends = 3600000000000;
+    const Channel channel = { { 1, 2 }, 0, "", ends, ends ^ 1, NoFault, 0, 0, 0, 0, "", {} };
+    for (long long ms = -1000; ms <= 1000; ms += 25)
+        for (const int ns : { -1, 0, 1 }) ASSERT_EQ(ms * 1000000 + ns < 0 ? 0 : static_cast<int>(LateStart), refusalOf(channel, ends + ms * 1000000 + ns));
+    for (const Fault fault : { EndTimeMissing, EndTimeDamaged })
+    {
+        const auto child = std::make_shared<ChildRow>(kFailedStartRow, fault);
+        ASSERT_EQ(static_cast<int>(SeamFailed), child->run());
+        ASSERT_TRUE(child->gone && child->channel->entered == 0 && child->exit_code == NoEndTime);
+    }
+}
+
 // A leak shows in every try. A try in which another thread of this process opens or closes a handle is repeated.
 TEST(CacheThreadDetach, AFailedAllocationLeaksNoHandleAndEndsNothing)
 {
@@ -744,9 +803,9 @@ TEST(CacheThreadDetach, OnlyOneWholeResultOfTheChildCounts)
 TEST(CacheThreadDetach, AWholeResultCountsOnlyWithItsOwnExitCode)
 {
     const Token token = { 1, 2 };
-    for (const int verdict : { Shared - 1, static_cast<int>(Shared), static_cast<int>(Separate), NotKept + 1 })
+    for (const int verdict : { Shared - 1, static_cast<int>(Shared), static_cast<int>(Separate), static_cast<int>(LateStart), static_cast<int>(NoEndTime) })
     {
-        const Channel channel = { token, 0, "", NoFault, 0, 1, 1, verdict, "", token };   // one whole result
+        const Channel channel = { token, 0, "", 0, 0, NoFault, 0, 1, 1, verdict, "", token };   // one whole result
         const bool known = verdict == Shared || verdict == Separate;                       // control: these two count
         ASSERT_EQ(known ? verdict : static_cast<int>(SeamFailed), verdictOf(static_cast<DWORD>(verdict), channel, token));
         ASSERT_EQ(static_cast<int>(SeamFailed), verdictOf(verdict == Separate ? Shared : Separate, channel, token));
@@ -762,6 +821,7 @@ TEST(CacheThreadDetach, AChildWritesNoCrashForensicsFile)
     const auto child = std::make_shared<ChildRow>(kControlRow);
     ASSERT_EQ(static_cast<int>(Shared), child->run());
     ASSERT_TRUE(QDir(folder.path()).isEmpty());
+    ASSERT_TRUE(child->environment.find(std::wstring(L"MLVAPP_CRASH_FORENSICS_AUTOINSTALL=0") + L'\0') != std::wstring::npos);   // else into the standard folder
 }
 
 #else
@@ -773,6 +833,8 @@ TEST(CacheThreadDetach, AThreadThatCannotBeCreatedDetachedIsNotStarted) { SKIP_T
 TEST(CacheThreadDetach, ARowKeepsItsLimitForEveryEndAndEveryPause) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, AChildThatStartsLateOrStallsNeverOutlivesItsRow) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, NothingIsCreatedOrResumedPastTheLimitWhoeverRunsFirst) { SKIP_TEST("winpthreads only"); }
+TEST(CacheThreadDetach, ALateChildRunsNoBodyWhereverItsLauncherWasHeld) { SKIP_TEST("winpthreads only"); }
+TEST(CacheThreadDetach, AChildNeedsAReadableEndTimeThatIsStillAhead) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, AFailedAllocationLeaksNoHandleAndEndsNothing) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, OnlyTheChildOfARowEntersChildMode) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, OnlyOneWholeResultOfTheChildCounts) { SKIP_TEST("winpthreads only"); }
