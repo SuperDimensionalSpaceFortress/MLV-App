@@ -43,6 +43,9 @@
 #include "AtomicFileReplace.h"
 #include "FpmNameValidator.h"
 
+static constexpr int kInMemoryTimeoutMs = 30000;
+static constexpr qint64 kInMemoryMaxBytes = 8 * 1024 * 1024;
+
 DownloadManager::DownloadManager(QNetworkAccessManager *externalManager, QObject *parent, bool keepInMemory)
     : QObject(parent), m_keepInMemory(keepInMemory)
 {
@@ -67,10 +70,20 @@ void DownloadManager::doDownload(const QUrl &url)
     }
     m_downloadSucess = false;
     QNetworkRequest request(url);
+    if (m_keepInMemory) {
+        request.setTransferTimeout(kInMemoryTimeoutMs);
+    }
 
     QNetworkReply *reply = manager->get(request);
 
     currentDownloads.append(reply);
+    if (m_keepInMemory) {
+        // What has arrived is counted, so the length need not be named. The
+        // abort ends in downloadFinished() as a failed request.
+        connect(reply, &QIODevice::readyRead, this, [reply]() {
+            if (reply->bytesAvailable() > kInMemoryMaxBytes) reply->abort();
+        });
+    }
 
     if (reply->isFinished()) {
         // Edge case: the fake/real reply was already finished at the moment
@@ -177,8 +190,16 @@ void DownloadManager::downloadFinished(QNetworkReply *reply)
                 qPrintable(reply->errorString()));
         m_downloadSucess = false;
     } else if (m_keepInMemory) {
-        m_body = reply->readAll();
-        m_downloadSucess = true;
+        // Qt reports no error for a final answer such as 300.
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        m_downloadSucess = status >= 200 && status < 300 && reply->bytesAvailable() <= kInMemoryMaxBytes;
+        if (m_downloadSucess) {
+            m_body = reply->readAll();
+        } else {
+            fprintf(stderr, "Refused the answer from %s: status %d, %lld bytes\n",
+                    url.toEncoded().constData(), status,
+                    static_cast<long long>(reply->bytesAvailable()));
+        }
     } else {
         QString filename = saveFileName(url);
         if (filename.isEmpty()) {

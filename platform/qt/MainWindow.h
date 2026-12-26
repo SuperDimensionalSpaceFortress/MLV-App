@@ -1227,8 +1227,10 @@ private:
     look_assist_pump::AnalysisPump m_lookAssistPump;
     // Open while the Transcode and Import dialog runs: prompts that arrive by themselves wait for its import.
     ModalPromptHold m_modalPromptHold;
-    // Those prompts go through here: they wait for that import and for an analysis.
-    PromptGates<look_assist_pump::AnalysisPump> m_promptGates{ m_modalPromptHold, m_lookAssistPump };
+    // Those prompts go through here: they wait for that import, for an analysis and for any other running work.
+    PromptGates<look_assist_pump::AnalysisPump> m_promptGates{ m_modalPromptHold, m_lookAssistPump,
+        [this]() { return automaticPromptWouldInterrupt(); },
+        [this]( int ms, std::function<void()> wake ) { QTimer::singleShot( ms, this, std::move( wake ) ); } };
     Updater *m_pUpdateChecker = nullptr;
     StartupUpdateCheck m_startupCheck;
     bool m_lookAssistResizeHeld = false;
@@ -2888,6 +2890,7 @@ private:
     // An empty changelog lets the dialog make its own request.
     void showUpdateDialog( const Updater::ChangeLog &found, const QString &downloadUrl );
     void armStartupUpdateCheck( void );
+    bool automaticPromptWouldInterrupt( void ) const;
     void checkFocusPixelUpdate( void );
     QModelIndexList selectedClipsList( void );
     //IN-APP-BATCH-QUEUE-1: the Batch Queue dock (created on first use).

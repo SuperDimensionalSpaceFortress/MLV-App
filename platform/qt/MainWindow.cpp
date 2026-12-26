@@ -46788,7 +46788,11 @@ void MainWindow::showUpdateDialog( const Updater::ChangeLog &found, const QStrin
     dialog.exec();
     if( m_startupCheck.dialogClosed( dialog.checkSucceeded() ) ) recordUpdateCheck( dialog.answeredOn() );
 
-    checkFocusPixelUpdate();
+    // After a result that came by itself this check starts by itself too, so it waits like that result, and a manual check
+    // made meanwhile drops it.
+    const quint64 ticket = m_startupCheck.ticket();
+    if( found.empty() ) checkFocusPixelUpdate();
+    else m_promptGates.run( [this, ticket]() { if( ticket == m_startupCheck.ticket() ) checkFocusPixelUpdate(); } );
 
     // The dialog superseded a startup check and did not answer in its place. After the focus-pixel prompt, so the two
     // cannot come up over each other.
@@ -46801,6 +46805,16 @@ void MainWindow::armStartupUpdateCheck( void )
     QTimer::singleShot( 1000, this, [this, ticket]() {
         if( m_startupCheck.mayRun( ticket ) ) updateCheck();
     } );
+}
+
+// Whether a prompt that opens by itself would stop work that is running now: an export with its preparation and its final
+// reopen, an import or a session being opened, the MAPP run (it disables the window), any dialog, menu or native file
+// dialog, and any wait in an event loop of its own.
+bool MainWindow::automaticPromptWouldInterrupt( void ) const
+{
+    return m_exportInProgress || m_inOpeningProcess || !isEnabled()
+        || QApplication::activeModalWidget() || QApplication::activePopupWidget()
+        || QThread::currentThread()->loopLevel() > 1;
 }
 
 //Autocheck for updates told there is an update
@@ -46828,8 +46842,8 @@ void MainWindow::updateCheck(void)
 
     m_pUpdateChecker = new Updater(this, mlvAppUpdateReleasesUrl(), GITVERSION);
     connect(m_pUpdateChecker, &Updater::checkFinished, this, [this, ticket](bool available, bool success) {
-        // All of it waits while the Transcode and Import dialog is open, or its prompts would keep that dialog from
-        // importing, and while an analysis is open.
+        // The answer comes on whatever event loop is running, also one inside an export or a dialog. All of it waits until
+        // that work is done, or its prompts would stop the work until the user closes them.
         m_promptGates.run( [this, ticket, available, success]() {
             // Before the checker is taken: a dialog opened since has cancelled this one, and a newer check may be running.
             if( !m_startupCheck.mayRun( ticket ) ) return;

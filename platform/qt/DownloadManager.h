@@ -78,8 +78,10 @@ public:
     // Passing nullptr (the default, matching the historic no-arg
     // constructor's behaviour) creates and owns one internally.
     // keepInMemory (the Updater): no file is written, and body() holds what
-    // the last successful request received. Otherwise the download is the file
-    // saveFileName(url) in CWD, and body() stays empty.
+    // the last successful request received. Such a request fails after 30 s
+    // without a byte, over 8 MiB, and with any final HTTP status but 2xx.
+    // Otherwise the download is the file saveFileName(url) in CWD, with none of
+    // these limits, and body() stays empty.
     explicit DownloadManager(QNetworkAccessManager *externalManager = nullptr, QObject *parent = nullptr, bool keepInMemory = false);
     void doDownload(const QUrl &url);
     QByteArray body() const { return m_body; }

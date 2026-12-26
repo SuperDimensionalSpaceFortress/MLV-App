@@ -1,5 +1,6 @@
 #include "../common/minitest.h"
 #include "../../platform/qt/ModalPromptHold.h"
+#include "../../platform/qt/PromptGates.h"
 #include "../../platform/qt/Updater/StartupUpdateCheck.h"
 #include "../../platform/qt/Updater/Updater.h"
 
@@ -16,6 +17,8 @@
 #include <QTimer>
 #include <QUrl>
 #include <QVector>
+
+#include <functional>
 
 namespace {
 
@@ -54,24 +57,44 @@ public:
         finishNow(false, QByteArray());
     }
 
-    void finishNow(bool ok, const QByteArray &payload)
+    // A part of the answer comes in. The length is named only when it is given.
+    void receive(const QByteArray &part, qint64 namedLength = -1)
+    {
+        if (m_finished) {
+            return;
+        }
+        if (namedLength >= 0) {
+            setHeader(QNetworkRequest::ContentLengthHeader, namedLength);
+        }
+        m_payload += part;
+        emit readyRead();
+    }
+
+    // Ends the answer with what is still missing of it. Qt gives no error for some statuses that are no success.
+    void finishNow(bool ok, const QByteArray &rest, int status = 200)
     {
         if (m_finished) {
             return;
         }
         m_finished = true;
-        m_payload = payload;
-        m_offset = 0;
+        m_payload += rest;
         if (ok) {
+            setAttribute(QNetworkRequest::HttpStatusCodeAttribute, status);
             setError(QNetworkReply::NoError, QString());
         } else {
-            setError(QNetworkReply::OperationCanceledError, QStringLiteral("failed"));
+            setError(m_failure, QStringLiteral("failed"));
         }
         setFinished(true);
         if (!ok) {
             emit errorOccurred(error());
         }
         emit finished();
+    }
+
+    void failWith(QNetworkReply::NetworkError error)
+    {
+        m_failure = error;
+        finishNow(false, QByteArray());
     }
 
     bool isAborted() const { return m_aborted; }
@@ -98,6 +121,7 @@ private:
     int m_offset = 0;
     bool m_finished = false;
     bool m_aborted = false;
+    QNetworkReply::NetworkError m_failure = QNetworkReply::OperationCanceledError;
 };
 
 class UpdaterFakeNetworkManager : public QNetworkAccessManager
@@ -452,8 +476,8 @@ struct CheckedAnswer {
     QString downloadUrl;
 };
 
-// One check by QTv1.16 against the real address, answered by the injected network manager with HTTP 200 and this body.
-CheckedAnswer answerOf(const QByteArray &payload)
+// One check by QTv1.16 against the real address, answered as the function says by the injected network manager.
+CheckedAnswer answerFrom(const std::function<void(UpdaterFakeReply &)> &reply)
 {
     UpdaterFakeNetworkManager nam;
     Updater updater(nullptr,
@@ -467,11 +491,17 @@ CheckedAnswer answerOf(const QByteArray &payload)
         answer.signal.lastSuccess = success;
     });
     updater.checkForUpdatesAsync();
-    nam.replies.last()->finishNow(true, payload);
+    reply(*nam.replies.last());
     answer.succeeded = updater.checkSucceeded();
     answer.answeredOn = updater.answeredOn();
     answer.downloadUrl = updater.getDownloadUrl();
     return answer;
+}
+
+// Answered with this body and this HTTP status.
+CheckedAnswer answerOf(const QByteArray &payload, int status = 200)
+{
+    return answerFrom([&](UpdaterFakeReply &reply) { reply.finishNow(true, payload, status); });
 }
 
 QByteArray releaseList(const QString &tag, const QString &link = QStringLiteral("https://example.invalid/r"))
@@ -543,21 +573,21 @@ TEST(UpdaterAsync, AnEmptyListOrOneUsableTagStaysASuccessfulCheck)
     }
 }
 
-// A list that an older version left beside the app says the opposite of each reply. It is neither read nor replaced, and
-// without one none is written, beside the app or in the working folder.
+// A list that an older version left in the working folder says the opposite of each reply. It is neither read nor
+// replaced, and without one none is written, there or beside the app.
 TEST(UpdaterAsync, ACheckDecidesFromItsReplyAndWritesNoFile)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
     ScopedUpdaterCurrentDir cwd(dir.path());
     const QString besideTheApp = QCoreApplication::applicationDirPath() + QStringLiteral("/releases");
+    const bool besideTheAppBefore = QFile::exists(besideTheApp);
     const QByteArray newer = releaseList(QStringLiteral("QTv1.17"));
 
     for (const bool leftOver : {true, false}) {
         for (const bool replyHasTheUpdate : {true, false}) {
             const QByteArray old = replyHasTheUpdate ? QByteArray("[]") : newer;
-            QFile::remove(besideTheApp);
-            QFile file(besideTheApp);
+            QFile file(dir.filePath(QStringLiteral("releases")));
             if (leftOver) {
                 ASSERT_TRUE(file.open(QIODevice::WriteOnly));
                 ASSERT_EQ(file.write(old), static_cast<qint64>(old.size()));
@@ -569,14 +599,189 @@ TEST(UpdaterAsync, ACheckDecidesFromItsReplyAndWritesNoFile)
             QByteArray now;
             if (present && file.open(QIODevice::ReadOnly)) now = file.readAll();
             file.close();
-            QFile::remove(besideTheApp);
+            file.remove();
 
             ASSERT_TRUE(answer.signal.lastSuccess);
             ASSERT_EQ(answer.signal.lastAvailable, replyHasTheUpdate);
             ASSERT_EQ(present, leftOver);
             ASSERT_TRUE(now == (leftOver ? old : QByteArray()));
             ASSERT_TRUE(QDir(dir.path()).isEmpty());
+            ASSERT_EQ(QFile::exists(besideTheApp), besideTheAppBefore);
         }
+    }
+}
+
+// Qt gives no error for a final 300 or 304. Only a 2xx answer says anything about releases.
+TEST(UpdaterAsync, OnlyA2xxAnswerIsASuccessfulCheck)
+{
+    for (int status = 200; status <= 599; ++status) {
+        const CheckedAnswer answer = answerOf("[]", status);
+        const bool success = status < 300;
+        ASSERT_EQ(answer.signal.count, 1);
+        ASSERT_EQ(answer.signal.lastSuccess, success);
+        ASSERT_FALSE(answer.signal.lastAvailable);
+        ASSERT_EQ(answer.succeeded, success);
+        ASSERT_EQ(answer.answeredOn.isValid(), success);
+    }
+}
+
+namespace {
+
+QStringList *s_updaterTrace = nullptr;
+QtMessageHandler s_updaterPreviousHandler = nullptr;
+
+// Notes each time the release list is refused by its parser, which says so with qDebug().
+class ParserTrace
+{
+public:
+    ParserTrace()
+    {
+        s_updaterTrace = &events;
+        s_updaterPreviousHandler = qInstallMessageHandler([](QtMsgType type, const QMessageLogContext &context, const QString &text) {
+            if (text.contains(QStringLiteral("release list"))) s_updaterTrace->append(QStringLiteral("parsed"));
+            else if (s_updaterPreviousHandler) s_updaterPreviousHandler(type, context, text);
+        });
+    }
+    ~ParserTrace()
+    {
+        qInstallMessageHandler(s_updaterPreviousHandler);
+        s_updaterTrace = nullptr;
+    }
+    QStringList events;
+};
+
+} // namespace
+
+// The body is a list with blanks after it, or no list at all. It comes in one piece with the end of the answer, in one
+// piece before it, or in many.
+TEST(UpdaterAsync, AnAnswerOver8MiBIsRefusedBeforeItIsParsedWhetherOrNotItNamesItsLength)
+{
+    const qint64 limit = 8 * 1024 * 1024;
+    for (const qint64 size : {limit - 1, limit, limit + 1}) {
+        for (const bool isAList : {true, false}) {
+            const QByteArray body = QByteArray(isAList ? "[]" : "xx") + QByteArray(size - 2, ' ');
+            for (const bool named : {false, true}) {
+                for (const qint64 part : {qint64(0), size, qint64(1024 * 1024)}) {
+                    ParserTrace trace;
+                    bool stopped = false;
+                    const CheckedAnswer answer = answerFrom([&](UpdaterFakeReply &reply) {
+                        for (qint64 at = 0; part > 0 && at < size; at += part) reply.receive(body.mid(at, part), named ? size : -1);
+                        stopped = reply.isAborted();
+                        reply.finishNow(true, part > 0 ? QByteArray() : body);
+                    });
+                    const bool fits = size <= limit;
+                    ASSERT_EQ(answer.signal.count, 1);
+                    ASSERT_EQ(answer.signal.lastSuccess, fits && isAList);
+                    ASSERT_EQ(answer.answeredOn.isValid(), fits && isAList);
+                    ASSERT_EQ(stopped, !fits && part > 0);
+                    ASSERT_EQ(trace.events.size(), fits && !isAList ? 1 : 0);
+                }
+            }
+        }
+    }
+}
+
+// Qt ends a request that ran into its time limit with one of these errors; the limit itself is Qt's own work.
+TEST(UpdaterAsync, TheReleaseRequestHasATimeLimitOf30SecondsAndRunningIntoItIsAFailedCheck)
+{
+    for (const QNetworkReply::NetworkError error : {QNetworkReply::OperationCanceledError, QNetworkReply::TimeoutError}) {
+        int timeLimit = 0;
+        const CheckedAnswer answer = answerFrom([&](UpdaterFakeReply &reply) {
+            timeLimit = reply.request().transferTimeout();
+            reply.receive("[]");
+            reply.failWith(error);
+        });
+        ASSERT_EQ(timeLimit, 30000);
+        ASSERT_EQ(answer.signal.count, 1);
+        ASSERT_FALSE(answer.signal.lastSuccess);
+        ASSERT_FALSE(answer.succeeded);
+        ASSERT_FALSE(answer.answeredOn.isValid());
+    }
+}
+
+// The pixel maps and their list have none of the three limits, as before.
+TEST(UpdaterAsync, AFileDownloadHasNoneOfTheLimitsOfTheReleaseRequest)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ScopedUpdaterCurrentDir cwd(dir.path());
+    UpdaterFakeNetworkManager nam;
+    DownloadManager manager(&nam);
+    manager.doDownload(QUrl(QStringLiteral("https://example.invalid/pixel_maps")));
+    ASSERT_EQ(nam.replies.last()->request().transferTimeout(), 0);
+    const QByteArray big(8 * 1024 * 1024 + 1, 'x');
+    nam.replies.last()->receive(big);
+    ASSERT_FALSE(nam.replies.last()->isAborted());
+    nam.replies.last()->finishNow(true, QByteArray(), 300);
+    ASSERT_TRUE(manager.downloadSuccess());
+    ASSERT_EQ(QFileInfo(dir.filePath(QStringLiteral("pixel_maps"))).size(), static_cast<qint64>(big.size()));
+}
+
+// The day is the one on which the answer came, not the one on which its parsing ended.
+TEST(StartupUpdateCheck, TheDayIsReadOnceBeforeTheAnswerIsParsed)
+{
+    for (const QByteArray &body : {QByteArray("[null]"), QByteArray("{}"), QByteArray("[]"), releaseList(QStringLiteral("QTv1.17"))}) {
+        UpdaterFakeNetworkManager nam;
+        Updater updater(nullptr, QUrl(QStringLiteral("https://example.invalid/releases")), QStringLiteral("QTv1.16"), &nam);
+        const QDate arrival(2026, 12, 26);
+        ParserTrace trace;
+        // Every further look at the clock is a day later.
+        updater.setToday([&]() {
+            trace.events.append(QStringLiteral("day read"));
+            return arrival.addDays(trace.events.size() - 1);
+        });
+        updater.checkForUpdatesAsync();
+        nam.replies.last()->finishNow(true, body);
+        const bool refused = body == "[null]" || body == "{}";
+        ASSERT_TRUE(trace.events == (refused ? QStringList({"day read", "parsed"}) : QStringList({"day read"})));
+        ASSERT_TRUE(updater.answeredOn() == (refused ? QDate() : arrival));
+    }
+}
+
+namespace {
+
+struct NoAnalysis {
+    bool sessionOpen() const { return false; }
+    void hold(std::function<void()>) {}
+};
+
+} // namespace
+
+// The request is under way, the user starts an export, and the answer comes in the event pump of its frame loop. The
+// window would open there and no further frame would be written until it is closed.
+TEST(UpdaterAsync, AnAnswerThatComesInTheFrameLoopOfAnExportIsShownAfterTheExport)
+{
+    for (const bool aborted : {false, true}) {
+        UpdaterFakeNetworkManager nam;
+        Updater updater(nullptr, QUrl(QStringLiteral("https://example.invalid/releases")), QStringLiteral("QTv1.16"), &nam);
+        bool exporting = false;
+        int looksInTheExport = 0;
+        int frames = 0;
+        QList<int> shownAtFrame;
+        ModalPromptHold dialogs;
+        NoAnalysis analysis;
+        // The real timer, without the wait.
+        PromptGates<NoAnalysis> prompts(dialogs, analysis,
+                                        [&]() { if (exporting) ++looksInTheExport; return exporting; },
+                                        [&](int, std::function<void()> wake) { QTimer::singleShot(0, &updater, std::move(wake)); });
+        QObject::connect(&updater, &Updater::checkFinished, &updater, [&](bool available, bool) {
+            prompts.run([&, available]() { if (available) shownAtFrame.append(frames); });
+        });
+        updater.checkForUpdatesAsync();
+
+        exporting = true;
+        const int last = aborted ? 12 : 20;
+        while (frames < last) {
+            if (frames == 5) QTimer::singleShot(0, &updater, [&]() { nam.replies.last()->finishNow(true, releaseList(QStringLiteral("QTv1.17"))); });
+            QCoreApplication::processEvents();
+            ++frames;
+        }
+        exporting = false;
+        ASSERT_TRUE(looksInTheExport > 1);
+        ASSERT_TRUE(shownAtFrame.isEmpty());
+        pumpUntil(500, [&]() { return !shownAtFrame.isEmpty(); });
+        pumpUntil(20, []() { return false; });
+        ASSERT_TRUE(shownAtFrame == QList<int>({last}));
     }
 }
 
@@ -598,6 +803,37 @@ TEST(UpdaterAsync, OnlyAWebAddressWithAHostIsUsedAsTheReleaseLink)
         ASSERT_TRUE(answer.signal.lastAvailable);
         ASSERT_TRUE(answer.downloadUrl == (link.used ? link.text : QStringLiteral("https://github.com/ilia3101/MLV-App/releases")));
     }
+}
+
+// Every host with every port and path. Qt keeps the scheme and the host of an address whose port it refuses, and opens
+// nothing for it. The port rule here is worked out from the text, not asked of Qt.
+TEST(UpdaterAsync, AnAddressThatQtRefusesLeadsToTheReleasesPage)
+{
+    struct Host { QString text; bool good; };
+    const QList<Host> hosts = {{"github.com", true}, {"127.0.0.1", true}, {"[::1]", true}, {"", false}, {"exa mple.com", false}, {"[::g]", false}};
+    int refused = 0;
+    for (const QString &scheme : {QStringLiteral("http://"), QStringLiteral("https://")}) {
+        for (const Host &host : hosts) {
+            for (const QString &port : {"", ":", ":0", ":443", ":8080", ":65535", ":65536", ":65537", ":99999", ":131152", ":-1", ":x", ":80a", ": 80"}) {
+                bool number = true;
+                int value = 0;
+                for (const QChar digit : port.mid(1)) {
+                    number = number && digit >= QLatin1Char('0') && digit <= QLatin1Char('9');
+                    if (number) value = value * 10 + digit.digitValue();
+                }
+                const bool used = host.good && number && value <= 65535;
+                for (const QString &path : {"", "/", "/r/1.17", "/r/1.17?a=b#c"}) {
+                    const QString link = scheme + host.text + port + path;
+                    const CheckedAnswer answer = answerOf(releaseList(QStringLiteral("QTv1.17"), link));
+                    ASSERT_TRUE(answer.signal.lastAvailable);
+                    ASSERT_TRUE(answer.downloadUrl == (used ? link : QStringLiteral("https://github.com/ilia3101/MLV-App/releases")));
+                    ASSERT_TRUE(QUrl(answer.downloadUrl).isValid());
+                    if (!used) ++refused;
+                }
+            }
+        }
+    }
+    ASSERT_TRUE(refused > 100);
 }
 
 // Two copies of the app share one recorded day, and either can hand its own back late. Whatever the order, the newest day

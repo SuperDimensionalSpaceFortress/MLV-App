@@ -7,15 +7,22 @@
 #include <functional>
 #include <utility>
 
-// ASYNC-UPDATER-1138-1: work that opens a prompt by itself waits here until no dialog holds prompts and no Look Assist
-// analysis is open, both at the moment it runs. The work stays in one queue and never moves into a gate: a closed gate
-// gets one wake-up, which looks at both gates again. So the arrival order is kept, each piece runs once, and a wake-up
-// comes only from a gate that opened. GUI thread only.
+// ASYNC-UPDATER-1138-1: work that opens a prompt by itself waits here until no dialog holds prompts, no Look Assist
+// analysis is open and nothing else is running that the prompt would stop, all at the moment it runs. The work stays in
+// one queue and never moves into a gate: a closed gate gets one wake-up, which looks at all of them again. So the arrival
+// order is kept and each piece runs once. GUI thread only.
 template <typename AnalysisGate>
 class PromptGates
 {
 public:
-    PromptGates( ModalPromptHold &dialogs, AnalysisGate &analysis ) : m_dialogs( dialogs ), m_analysis( analysis ) {}
+    // Other running work (an export, an import, any open dialog) has no one signal for its end, also when it fails or is
+    // aborted. So while work waits for it, and only then, one timer at a time looks again after this long.
+    static constexpr int kRecheckMs = 250;
+
+    // busy: such work is running. later: runs the wake-up on the event loop after that many milliseconds.
+    PromptGates( ModalPromptHold &dialogs, AnalysisGate &analysis, std::function<bool()> busy,
+                 std::function<void( int, std::function<void()> )> later )
+        : m_dialogs( dialogs ), m_analysis( analysis ), m_busy( std::move( busy ) ), m_later( std::move( later ) ) {}
 
     void run( std::function<void()> work )
     {
@@ -30,7 +37,7 @@ private:
         // A prompt keeps an event loop of its own. What arrives meanwhile is run by the loop below, after that prompt.
         if( m_draining ) return;
         m_draining = true;
-        while( !m_queue.empty() && !m_dialogs.held() && !m_analysis.sessionOpen() )
+        while( !m_queue.empty() && !m_dialogs.held() && !m_analysis.sessionOpen() && !m_busy() )
         {
             const std::function<void()> work = std::move( m_queue.front() );
             m_queue.pop_front();
@@ -45,11 +52,14 @@ private:
             drain();
         };
         if( m_dialogs.held() ) m_dialogs.runOrHold( wake );
-        else m_analysis.hold( wake );
+        else if( m_analysis.sessionOpen() ) m_analysis.hold( wake );
+        else m_later( kRecheckMs, wake );
     }
 
     ModalPromptHold &m_dialogs;
     AnalysisGate &m_analysis;
+    std::function<bool()> m_busy;
+    std::function<void( int, std::function<void()> )> m_later;
     std::deque<std::function<void()>> m_queue;
     bool m_draining = false;
     bool m_wakePending = false;

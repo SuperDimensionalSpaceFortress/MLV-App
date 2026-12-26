@@ -7,11 +7,13 @@
 #include "../../platform/qt/LookAssistAnalysisPump.h"
 #include "../../platform/qt/ModalPromptHold.h"
 #include "../../platform/qt/PromptGates.h"
+#include "../../platform/qt/Updater/StartupUpdateCheck.h"
 
 #include <QFile>
 #include <QString>
 #include <QTextStream>
 
+#include <algorithm>
 #include <deque>
 #include <functional>
 #include <iostream>
@@ -46,8 +48,9 @@ void runAll( const std::vector<std::function<void()>> &held )
     for( const auto &work : held ) work();
 }
 
-// The two gates as MainWindow uses them, with the real analysis pump. The test opens and closes them; work that the
-// analysis held comes back on a later turn, as MainWindow posts it.
+// The gates as MainWindow uses them, with the real analysis pump and stand-ins for a running export and an open modal
+// dialog. The test opens and closes them; work that the analysis held comes back on a later turn, as MainWindow posts it,
+// and a timer fires when the test says so.
 struct TwoGates
 {
     explicit TwoGates( look_assist_pump::AnalysisWorker *analysisWorker ) : worker( analysisWorker ) {}
@@ -68,7 +71,38 @@ struct TwoGates
         ++turns;
         work();
     }
-    bool bothOpen() const { return openDialogs == 0 && !analysis.sessionOpen(); }
+    void fireTimer()
+    {
+        if( timers.empty() ) return;
+        const std::function<void()> wake = timers.front();
+        timers.pop_front();
+        wake();
+    }
+    // E: an export, M: a modal dialog, D: the Transcode dialog's hold, S: an analysis.
+    void begin( char kind )
+    {
+        if( kind == 'E' ) ++exports;
+        else if( kind == 'M' ) ++modals;
+        else if( kind == 'D' ) openDialog();
+        else openAnalysis();
+    }
+    void end( char kind )
+    {
+        if( kind == 'E' ) --exports;
+        else if( kind == 'M' ) --modals;
+        else if( kind == 'D' ) closeDialog();
+        else closeAnalysis();
+    }
+    // The work gives up and says so in a message box, whose event loop runs what is waiting there.
+    void abort( char kind )
+    {
+        ++modals;
+        fireTimer(); turn();
+        end( kind );
+        fireTimer(); turn();
+        --modals;
+    }
+    bool bothOpen() const { return openDialogs == 0 && !analysis.sessionOpen() && exports == 0 && modals == 0; }
     void arrive( const std::string &name )
     {
         prompts.run( [this, name]() {
@@ -86,8 +120,13 @@ struct TwoGates
     look_assist_pump::AnalysisWorker *worker;
     ModalPromptHold dialogs;
     look_assist_pump::AnalysisPump analysis;
-    PromptGates<look_assist_pump::AnalysisPump> prompts{ dialogs, analysis };
+    PromptGates<look_assist_pump::AnalysisPump> prompts{ dialogs, analysis,
+        [this]() { return exports > 0 || modals > 0; },
+        [this]( int, std::function<void()> wake ) { timers.push_back( std::move( wake ) ); } };
     std::deque<std::function<void()>> posted;
+    std::deque<std::function<void()>> timers;
+    int exports = 0;
+    int modals = 0;
     Order ran;
     int openDialogs = 0;
     int analysisCloses = 0;
@@ -134,6 +173,65 @@ void collectOrders( const std::string &steps, size_t length, int dialogs, bool a
     collectOrders( steps + ( analysis ? 's' : 'S' ), length, dialogs, !analysis, works, out );
     if( !steps.empty() ) collectOrders( steps + 'T', length, dialogs, analysis, works, out );
     if( works < 2 ) collectOrders( steps + ( works == 0 ? '1' : '2' ), length, dialogs, analysis, works + 1, out );
+}
+
+// Two pieces of running work, each begun (A, B) and then ended (a, b) or aborted (x, y); two results (1, 2) and one manual
+// check that drops what waits (C). Every order of all of it.
+void collectOverlaps( const std::string &steps, char first, char second, int results, bool checked, std::vector<std::string> &out )
+{
+    if( first == 'x' && second == 'y' && results == 2 && checked ) { out.push_back( steps ); return; }
+    if( first == 0 ) collectOverlaps( steps + 'A', 'A', second, results, checked, out );
+    if( first == 'A' ) for( const char over : { 'a', 'x' } ) collectOverlaps( steps + over, 'x', second, results, checked, out );
+    if( second == 0 ) collectOverlaps( steps + 'B', first, 'B', results, checked, out );
+    if( second == 'B' ) for( const char over : { 'b', 'y' } ) collectOverlaps( steps + over, first, 'y', results, checked, out );
+    if( results < 2 ) collectOverlaps( steps + ( results == 0 ? '1' : '2' ), first, second, results + 1, checked, out );
+    if( !checked ) collectOverlaps( steps + 'C', first, second, results, true, out );
+}
+
+// The event loop turns after the steps that turnAfter names, one bit each. Returns what went wrong, or nothing.
+std::string overlapFaultOf( const std::string &steps, unsigned turnAfter, char kindA, char kindB, look_assist_pump::AnalysisWorker *worker )
+{
+    TwoGates gates( worker );
+    StartupUpdateCheck startup;
+    startup.schedule();
+    Order live;   // arrived and not dropped
+    const auto settled = [&gates]() { return gates.posted.empty() && gates.timers.empty(); };
+    for( size_t i = 0; i < steps.size(); ++i )
+    {
+        switch( steps[i] )
+        {
+        case 'A': gates.begin( kindA ); break;
+        case 'a': gates.end( kindA ); break;
+        case 'x': gates.abort( kindA ); break;
+        case 'B': gates.begin( kindB ); break;
+        case 'b': gates.end( kindB ); break;
+        case 'y': gates.abort( kindB ); break;
+        case 'C':
+            live = gates.ran;
+            startup.dialogOpened();
+            startup.dialogClosed( false );
+            break;
+        default:
+        {
+            const std::string name( 1, steps[i] );
+            const quint64 ticket = startup.ticket();
+            live.push_back( name );
+            gates.prompts.run( [&gates, &startup, name, ticket]() {
+                if( !startup.mayRun( ticket ) ) return;
+                if( !gates.bothOpen() ) gates.ranBehindAGate = true;
+                gates.ran.push_back( name );
+            } );
+        }
+        }
+        if( turnAfter & ( 1u << i ) ) { gates.fireTimer(); gates.turn(); }
+        if( gates.ranBehindAGate ) return "a result was delivered into running work";
+        if( gates.timers.size() > 1 ) return "more than one timer";
+        if( gates.bothOpen() && settled() && gates.ran != live ) return "a result was lost";
+    }
+    for( int i = 0; i < 8 && !settled(); ++i ) { gates.fireTimer(); gates.turn(); }
+    if( !settled() ) return "a timer went on with nothing running";
+    if( gates.ran != live ) return "not delivered exactly once, or after a cancel";
+    return std::string();
 }
 
 } // namespace
@@ -278,6 +376,77 @@ TEST(PromptGates, WorkRunsOnceInArrivalOrderAndOnlyWithBothGatesOpenInEveryOrder
     ASSERT_TRUE( first.empty() );
 }
 
+TEST(PromptGates, AResultIsDeliveredOnceAndNeverIntoRunningWorkInEveryOrderOfTwoPiecesOfWork)
+{
+    look_assist_pump::AnalysisWorker worker;
+    std::vector<std::string> orders;
+    collectOverlaps( std::string(), 0, 0, 0, false, orders );
+    size_t runs = 0, faults = 0;
+    std::string first;
+    for( const char kindA : { 'E', 'M', 'D', 'S' } )
+    {
+        for( const char kindB : { 'E', 'M', 'D', 'S' } )
+        {
+            if( kindA == 'S' && kindB == 'S' ) continue;   // one analysis at a time
+            for( const std::string &steps : orders )
+            {
+                // The event loop turns after no step, after every step, or after one of them.
+                std::vector<unsigned> turns{ 0u, ~0u };
+                for( size_t i = 0; i < steps.size(); ++i ) turns.push_back( 1u << i );
+                for( const unsigned turnAfter : turns )
+                {
+                    ++runs;
+                    const std::string fault = overlapFaultOf( steps, turnAfter, kindA, kindB, &worker );
+                    if( fault.empty() ) continue;
+                    if( ++faults == 1 ) first = std::string{ kindA, kindB, ' ' } + steps + " turns " + std::to_string( turnAfter ) + ": " + fault;
+                }
+            }
+        }
+    }
+    std::cout << "[prompt-gates] overlaps=" << orders.size() << " runs=" << runs << " faults=" << faults << " first=" << first << "\n";
+    ASSERT_TRUE( orders.size() > 2000 );
+    ASSERT_TRUE( first.empty() );
+}
+
+// A virtual clock. The result arrives and the work ends at every distance from each other, on both sides of the interval.
+TEST(PromptGates, AResultComesWithinOneIntervalAfterTheEndOfTheWork)
+{
+    using Gates = PromptGates<look_assist_pump::AnalysisPump>;
+    const int interval = Gates::kRecheckMs;
+    int points = 0;
+    for( const int arrival : { 0, 1, 100, interval - 1, interval, interval + 1, 3 * interval } )
+    {
+        for( int end = 0; end <= 6 * interval; ++end )
+        {
+            int now = arrival;
+            int looks = 0;
+            std::vector<int> delivered;
+            std::deque<std::pair<int, std::function<void()>>> timers;
+            ModalPromptHold dialogs;
+            look_assist_pump::AnalysisPump analysis;
+            Gates prompts( dialogs, analysis,
+                           [&]() { ++looks; return now < end; },
+                           [&]( int ms, std::function<void()> wake ) { timers.emplace_back( now + ms, std::move( wake ) ); } );
+            prompts.run( [&]() { delivered.push_back( now ); } );
+            while( !timers.empty() && looks < 100 )
+            {
+                const auto timer = timers.front();
+                timers.pop_front();
+                now = timer.first;
+                timer.second();
+            }
+            ++points;
+            const int earliest = std::max( arrival, end );
+            ASSERT_EQ( delivered.size(), static_cast<size_t>( 1 ) );
+            ASSERT_TRUE( delivered.front() >= earliest );
+            ASSERT_TRUE( delivered.front() == arrival || delivered.front() < end + interval );
+            // One look for each interval that the work goes on: the cost grows with the wait and no faster.
+            ASSERT_TRUE( looks <= 1 + ( earliest - arrival + interval - 1 ) / interval );
+        }
+    }
+    std::cout << "[prompt-gates] interval points=" << points << "\n";
+}
+
 // A prompt keeps an event loop of its own. What arrives meanwhile waits for it, or the two would be stacked.
 TEST(PromptGates, WorkThatArrivesWhileAPromptIsUpRunsAfterIt)
 {
@@ -328,6 +497,23 @@ TEST(ModalPromptHoldWiring, TheWholeUpdateCompletionGoesThroughBothGates)
     const int taken = body.indexOf( QStringLiteral( "m_pUpdateChecker = nullptr;" ), completion );
     const int focusPixels = body.indexOf( QStringLiteral( "checkFocusPixelUpdate();" ), completion );
     ASSERT_TRUE( gates > completion && conditions > gates && taken > conditions && focusPixels > taken );
+}
+
+TEST(ModalPromptHoldWiring, TheGatesAskAboutAllRunningWorkAndTheFocusPixelCheckWaitsToo)
+{
+    const QString source = sourceText( QStringLiteral( "platform/qt/MainWindow.cpp" ) );
+    const QString rule = functionText( source, QStringLiteral( "bool MainWindow::automaticPromptWouldInterrupt(" ) );
+    for( const char *work : { "m_exportInProgress", "m_inOpeningProcess", "!isEnabled()", "QApplication::activeModalWidget()",
+                              "QApplication::activePopupWidget()", "QThread::currentThread()->loopLevel() > 1" } )
+        ASSERT_TRUE( rule.contains( QString::fromLatin1( work ) ) );
+    ASSERT_FALSE( rule.contains( QStringLiteral( "&& " ) ) );
+    const QString header = sourceText( QStringLiteral( "platform/qt/MainWindow.h" ) );
+    ASSERT_TRUE( header.contains( QStringLiteral( "[this]() { return automaticPromptWouldInterrupt(); }," ) ) );
+    ASSERT_TRUE( header.contains( QStringLiteral( "{ QTimer::singleShot( ms, this, std::move( wake ) ); }" ) ) );
+    // After an automatic result the check waits and a manual check drops it; after a manual check it runs at once.
+    const QString shared = functionText( source, QStringLiteral( "void MainWindow::showUpdateDialog(" ) );
+    ASSERT_TRUE( shared.contains( QStringLiteral( "if( found.empty() ) checkFocusPixelUpdate();" ) ) );
+    ASSERT_TRUE( shared.contains( QStringLiteral( "else m_promptGates.run( [this, ticket]() { if( ticket == m_startupCheck.ticket() ) checkFocusPixelUpdate(); } );" ) ) );
 }
 
 TEST(ModalPromptHoldWiring, OnlyACheckThatSucceededRecordsTheDayAndAFailedOneLeavesTheStartupCheckArmed)

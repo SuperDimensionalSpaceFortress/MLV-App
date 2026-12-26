@@ -15,7 +15,7 @@ static const auto naturalSortQstringComparator = [](const QString& l, const QStr
     static QCollator collator;
     collator.setNumericMode(true);
     collator.setCaseSensitivity(Qt::CaseInsensitive);
-    return collator.compare(l, r) == -1;
+    return collator.compare(l, r) < 0;
 };
 
 Updater::Updater(QObject *parent,
@@ -94,6 +94,8 @@ void Updater::onDownloadsFinished( bool success )
         return;
     }
 
+    // Read before the parsing, which can run past midnight.
+    const QDate arrivedOn = m_today();
     bool parsedOk = false;
     const QJsonArray releases = parseReleaseList( m_manager->body(), &parsedOk );
     if( !parsedOk )
@@ -124,7 +126,7 @@ void Updater::onDownloadsFinished( bool success )
             // Without a web address of its own the release is on the page that belongs to the address asked.
             m_downloadUrl = obj.value( "html_url" ).toString();
             const QUrl link( m_downloadUrl );
-            if( link.host().isEmpty() || ( link.scheme() != "https" && link.scheme() != "http" ) ) m_downloadUrl = m_url.toString().replace( "api.github.com/repos/", "github.com/" );
+            if( !link.isValid() || link.host().isEmpty() || ( link.scheme() != "https" && link.scheme() != "http" ) ) m_downloadUrl = m_url.toString().replace( "api.github.com/repos/", "github.com/" );
         }
         available = true;
         m_changelog.push_back({ releaseTag,
@@ -133,7 +135,7 @@ void Updater::onDownloadsFinished( bool success )
     }
 
     m_checkSucceeded = usable;
-    if( usable ) m_answeredOn = m_today();
+    if( usable ) m_answeredOn = arrivedOn;
     emit checkFinished( available, usable );
 }
 
