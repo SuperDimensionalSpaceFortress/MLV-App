@@ -17297,6 +17297,17 @@ void MainWindow::startExportPipe(QString fileName)
     else
         colorTag = SPACETAG_UNKNOWN;
 
+    // ASYNC-SINGLEFRAME-1141-1 r18: a job that fails before its encoder starts ends as the end of this function does. Without
+    // exportReady the batch stops here for good: the window stays disabled and what waits for the batch never runs.
+    const auto endFailedJob = [&]()
+    {
+        if( !ffmpegAudioCommand.isEmpty() ) QFile::remove( wavFileName );   // only the temporary WAV this job wrote
+        QFile::remove( QString( vidstabFile ).remove( QLatin1Char( '"' ) ) );
+        if( !ui->actionAlwaysUseAMaZE->isChecked() ) { setMlvDontAlwaysUseAmaze( m_pMlvObject ); }
+        m_dontDraw = false;
+        emit exportReady();
+    };
+
     //Dimension & scaling
     int width = getMlvWidth(m_pMlvObject);
     int height = getMlvHeight(m_pMlvObject);
@@ -17332,6 +17343,7 @@ void MainWindow::startExportPipe(QString fileName)
             QMessageBox::critical( this,
                                    tr( "File export failed" ),
                                    tr( "Rendered stretch dimensions are invalid or too large." ) );
+            endFailedJob();
             return;
         }
         width = dimensions.width;
@@ -17362,6 +17374,7 @@ void MainWindow::startExportPipe(QString fileName)
             QMessageBox::critical( this,
                                    tr( "File export failed" ),
                                    tr( "CineForm export dimensions are invalid or too large to align safely." ) );
+            endFailedJob();
             return;
         }
         scaled = scaled || alignedWidth != width || alignedHeight != height;
@@ -17375,6 +17388,7 @@ void MainWindow::startExportPipe(QString fileName)
         QMessageBox::critical( this,
                                tr( "File export failed" ),
                                tr( "Rendered output dimensions are invalid or too large." ) );
+        endFailedJob();
         return;
     }
 
@@ -18043,6 +18057,7 @@ void MainWindow::startExportPipe(QString fileName)
             {
                 QMessageBox::critical( this, tr( "File export failed" ),
                                        tr( "Could not construct the final ffmpeg pipeline stage." ) );
+                endFailedJob();
                 return;
             }
             finalInvocation.arguments = finalInvocation.arguments.mid( 0, rawRateIndex )
@@ -18401,6 +18416,15 @@ void MainWindow::startExportMlv(QString fileName)
 #endif
     if (!mlvOut)
     {
+        // As for a frame that cannot be saved below: say so, offer to stop the batch, and end this job.
+        if( QMessageBox::critical( this,
+                                   tr( "MLV App - Export file error" ),
+                                   tr( "Could not open the output file %1." ).arg( pathName ),
+                                   tr( "Abort current export" ),
+                                   tr( "Abort batch export" ),
+                                   0, 1 ) ) exportAbort();
+        m_dontDraw = false;
+        emit exportReady();
         return;
     }
 
@@ -18592,6 +18616,9 @@ void MainWindow::startExportAVFoundation(QString fileName)
             QMessageBox::critical( this,
                                    tr( "File export failed" ),
                                    tr( "Rendered stretch dimensions are invalid or too large." ) );
+            if( !ui->actionAlwaysUseAMaZE->isChecked() ) { setMlvDontAlwaysUseAmaze( m_pMlvObject ); }
+            m_dontDraw = false;
+            emit exportReady();
             return;
         }
         width = dimensions.width;
@@ -18621,6 +18648,9 @@ void MainWindow::startExportAVFoundation(QString fileName)
         QMessageBox::critical( this,
                                tr( "File export failed" ),
                                tr( "Rendered output dimensions are invalid or too large." ) );
+        if( !ui->actionAlwaysUseAMaZE->isChecked() ) { setMlvDontAlwaysUseAmaze( m_pMlvObject ); }
+        m_dontDraw = false;
+        emit exportReady();
         return;
     }
 

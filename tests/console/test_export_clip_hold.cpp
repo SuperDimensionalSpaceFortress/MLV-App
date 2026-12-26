@@ -449,6 +449,96 @@ TEST(ExportClipHold, WorkThatMeetsABatchExportRunsOnceAfterTheBatch)
     ASSERT_TRUE( pump.releaseExternalHold().isEmpty() );
 }
 
+namespace
+{
+
+enum class ModelJob
+{
+    Works,
+    FailsAndEnds,      // the job shows its error and sends exportReady
+    FailsAndReturns    // the job returns without it, as seven returns of MainWindow did up to 60f520cc
+};
+
+// exportHandler's order of steps with the real pump and hold: drop the job that ended, start the next one, or end the batch,
+// put the flag down and hand back what was held. It is a model: the real handler and jobs need the window. That the real jobs
+// all end is read from the source in EveryReturnOfABatchExportEndsItsJob.
+struct BatchModel
+{
+    AnalysisPump &pump;
+    std::vector<ModelJob> queue;
+    std::function<void()> duringJob;
+    bool exportInProgress = false;
+    bool running = false;
+    int started = 0;
+    int batchesEnded = 0;
+
+    void exportReady()
+    {
+        if( running ) queue.erase( queue.begin() );
+        running = true;
+        exportInProgress = true;
+        if( !queue.empty() )
+        {
+            ++started;
+            duringJob();
+            if( queue.front() != ModelJob::FailsAndReturns ) exportReady();
+            return;
+        }
+        running = false;
+        exportInProgress = false;
+        ++batchesEnded;
+        export_clip_hold::runHeld( pump.releaseExternalHold() );
+    }
+};
+
+} // namespace
+
+// r17: a timed exit that a batch holds runs once, after the batch, also when a job fails early. The last row is the defect: a job
+// that returns without exportReady strands the batch, the jobs after it and the exit.
+TEST(ExportClipHold, ATimedExitHeldByABatchWhoseJobFailsEarlyRunsOnceAfterTheBatch)
+{
+    struct Row
+    {
+        std::vector<ModelJob> jobs;
+        int started;
+        int exits;
+    };
+    const Row rows[] = {
+        { { ModelJob::Works, ModelJob::Works }, 2, 1 },
+        { { ModelJob::FailsAndEnds }, 1, 1 },
+        { { ModelJob::FailsAndEnds, ModelJob::Works }, 2, 1 },
+        { { ModelJob::Works, ModelJob::FailsAndEnds }, 2, 1 },
+        { { ModelJob::FailsAndEnds, ModelJob::FailsAndEnds, ModelJob::Works }, 3, 1 },
+        { { ModelJob::FailsAndReturns, ModelJob::Works }, 1, 0 },
+    };
+    for( const Row &row : rows )
+    {
+        AnalysisPump pump;
+        QObject context;
+        bool timerFired = false;
+        int exits = 0;
+        int exitsBeforeTheEnd = 0;
+        BatchModel batch{ pump, row.jobs, {} };
+        batch.duringJob = [&]() { pumpEventsUntil( [&]() { return timerFired; }, kJobWaitMs ); };
+        QTimer::singleShot( 0, &context, [&]()
+        {
+            timerFired = true;
+            export_clip_hold::runOrHoldForExport( pump, batch.exportInProgress, [&]()
+            {
+                ++exits;
+                if( batch.batchesEnded != 1 ) ++exitsBeforeTheEnd;
+            } );
+        } );
+        batch.exportReady();
+        ASSERT_TRUE( timerFired );
+        ASSERT_EQ( row.started, batch.started );
+        ASSERT_EQ( row.exits, exits );
+        ASSERT_EQ( 0, exitsBeforeTheEnd );
+        ASSERT_EQ( row.exits, batch.batchesEnded );
+        ASSERT_EQ( row.exits == 0, batch.exportInProgress );
+    }
+}
+
 // Adversary 78fd1e8f A4: a timer that ends the app falls due while an export is busy. qApp->exit ends every running event
 // loop, the dialog's too (here a stand-in ends that loop), so it waits until the export has reported how its job ended.
 TEST(ExportClipHold, AnExitThatFallsDueDuringABusyExportWaitsForItsResult)
@@ -1013,4 +1103,190 @@ TEST(ExportClipHoldWiring, TheBatchExportReleasesWhatItHeld)
     const int release = body.indexOf( QStringLiteral( "export_clip_hold::runHeld( m_lookAssistPump.releaseExternalHold() );" ) );
     ASSERT_TRUE( down > 0 );
     ASSERT_TRUE( release > down );
+}
+
+namespace
+{
+
+// Comments gone, literals emptied, every run of white space one space.
+QString codeOnly( const QString &source )
+{
+    static const QRegularExpression token( QStringLiteral(
+        "//[^\\n]*|/\\*.*?\\*/|\"(?:\\\\.|[^\"\\\\\\n])*\"|'(?:\\\\.|[^'\\\\\\n])+'" ),
+        QRegularExpression::DotMatchesEverythingOption );
+    QString out;
+    qsizetype from = 0;
+    for( auto it = token.globalMatch( source ); it.hasNext(); )
+    {
+        const QRegularExpressionMatch match = it.next();
+        out += source.mid( from, match.capturedStart() - from );
+        out += match.captured().startsWith( QLatin1Char( '/' ) ) ? QStringLiteral( " " ) : QStringLiteral( "\"\"" );
+        from = match.capturedEnd();
+    }
+    return ( out + source.mid( from ) ).simplified();
+}
+
+const QString kJobEnd = QStringLiteral( "emit exportReady();" );
+const QString kFailedJobEnd = QStringLiteral( "endFailedJob();" );
+
+// What is wrong with the ends of one batch export function, one line each. exportHandler goes on only when a job sends
+// exportReady, so every way out of the function sends it exactly once, as its last step and under no condition of its own. A
+// return inside a lambda leaves only the lambda. The helper endFailedJob counts when its own last step is exportReady.
+QStringList jobEndProblems( const QString &function )
+{
+    QString code = codeOnly( function );
+    QStringList problems;
+    static const QRegularExpression lambda( QStringLiteral( "\\[[^\\[\\]]*\\] ?\\([^()]*\\) ?(?:mutable ?)?(?:-> ?[\\w:]+ ?)?\\{" ) );
+    bool helperEnds = false;
+    for( QRegularExpressionMatch match = lambda.match( code ); match.hasMatch(); match = lambda.match( code ) )
+    {
+        qsizetype end = match.capturedEnd();
+        for( int depth = 1; end < code.size() && depth > 0; ++end )
+        {
+            if( code.at( end ) == QLatin1Char( '{' ) ) ++depth;
+            else if( code.at( end ) == QLatin1Char( '}' ) ) --depth;
+        }
+        const QString body = code.mid( match.capturedEnd(), end - 1 - match.capturedEnd() ).trimmed();
+        if( code.left( match.capturedStart() ).endsWith( QStringLiteral( "const auto endFailedJob = " ) ) )
+            helperEnds = body.endsWith( QStringLiteral( "; " ) + kJobEnd ) && body.count( kJobEnd ) == 1
+                         && !body.contains( QStringLiteral( "return" ) );
+        else if( body.contains( QStringLiteral( "exportReady" ) ) ) problems << QStringLiteral( "exportReady in a lambda" );
+        code.replace( match.capturedStart(), end - match.capturedStart(), QStringLiteral( "LAMBDA" ) );
+    }
+    if( helperEnds ) code.replace( kFailedJobEnd, kJobEnd );
+    code = code.trimmed();
+
+    const auto context = [&code]( qsizetype at ) { return code.mid( qMax<qsizetype>( 0, at - 70 ), 90 ); };
+    static const QRegularExpression endBefore( QStringLiteral( "[;{}] ?emit exportReady\\(\\);$" ) );
+    static const QRegularExpression leaves( QStringLiteral( "\\b(?:return|throw|goto)\\b" ) );
+    for( auto it = leaves.globalMatch( code ); it.hasNext(); )
+    {
+        const qsizetype at = it.next().capturedStart();
+        if( !code.mid( at ).startsWith( QStringLiteral( "return;" ) ) || !endBefore.match( code.left( at ).trimmed() ).hasMatch() )
+            problems << QStringLiteral( "leaves without ending the job: " ) + context( at );
+    }
+    if( !endBefore.match( code ).hasMatch() ) problems << QStringLiteral( "runs to its end without ending the job" );
+    for( qsizetype at = code.indexOf( kJobEnd ); at >= 0; at = code.indexOf( kJobEnd, at + 1 ) )
+    {
+        const QString after = code.mid( at + kJobEnd.size() ).trimmed();
+        if( !after.isEmpty() && !after.startsWith( QStringLiteral( "return;" ) ) )
+            problems << QStringLiteral( "goes on after ending the job: " ) + context( at );
+    }
+    return problems;
+}
+
+// The functions exportHandler starts for a job, read from its text, so a new one is checked too.
+QStringList batchExportFunctions( const QString &source )
+{
+    static const QRegularExpression start( QStringLiteral( "\\b(startExport\\w*)\\(" ) );
+    QStringList names;
+    for( auto it = start.globalMatch( codeOnly( functionBody( source, "void MainWindow::exportHandler( void )" ) ) ); it.hasNext(); )
+        names << it.next().captured( 1 );
+    names.removeDuplicates();
+    return names;
+}
+
+} // namespace
+
+// r17: a batch job that returned without exportReady left the window disabled and kept everything held for the batch, a timed exit
+// too. Reads the text of every function that runs a job, the macOS one included. On 60f520cc seven returns are reported.
+TEST(ExportClipHoldWiring, EveryReturnOfABatchExportEndsItsJob)
+{
+    const QString source = readSource( "platform/qt/MainWindow.cpp" );
+    ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral( "connect( this, SIGNAL(exportReady()), this, SLOT(exportHandler()) );" ) ) ) );
+    const QStringList functions = batchExportFunctions( source );
+    for( const char *name : { "startExportPipe", "startExportCdng", "startExportMlv", "startExportAVFoundation" } )
+        ASSERT_TRUE( functions.contains( QString::fromLatin1( name ) ) );
+    int problems = 0;
+    for( const QString &name : functions )
+    {
+        const QString body = functionBody( source, QStringLiteral( "void MainWindow::%1(" ).arg( name ).toLatin1().constData() );
+        ASSERT_TRUE( !body.isEmpty() );
+        for( const QString &problem : jobEndProblems( body ) )
+        {
+            ++problems;
+            std::printf( "[batch-job-end] %s %s\n", qPrintable( name ), qPrintable( problem ) );
+        }
+    }
+    std::printf( "[batch-job-end] functions=%d problems=%d\n", static_cast<int>( functions.size() ), problems );
+    ASSERT_EQ( 0, problems );
+}
+
+// The check above sees a return that a later change adds or breaks: each real end with its exportReady taken out, a bare return
+// put in after each error message, and one row for each way a text can look right.
+TEST(ExportClipHoldWiring, TheJobEndCheckReportsAReturnThatALaterChangeAdds)
+{
+    const QString source = readSource( "platform/qt/MainWindow.cpp" );
+    int broken = 0;
+    for( const QString &name : batchExportFunctions( source ) )
+    {
+        const QString body = codeOnly( functionBody( source, QStringLiteral( "void MainWindow::%1(" ).arg( name ).toLatin1().constData() ) );
+        const int before = static_cast<int>( jobEndProblems( body ).size() );
+        for( const QString &end : { kJobEnd, kFailedJobEnd } )
+            for( qsizetype at = body.indexOf( end ); at >= 0; at = body.indexOf( end, at + 1 ) )
+            {
+                ++broken;
+                ASSERT_TRUE( jobEndProblems( QString( body ).remove( at, end.size() ) ).size() > before );
+            }
+        const QString drawingOff = QStringLiteral( "m_dontDraw = true;" );
+        const qsizetype early = body.indexOf( drawingOff );
+        ASSERT_TRUE( early > 0 );
+        ASSERT_TRUE( jobEndProblems( QString( body ).insert( early + drawingOff.size(), QStringLiteral( " if( late ) return;" ) ) ).size() > before );
+    }
+    std::printf( "[batch-job-end] real ends broken one at a time=%d\n", broken );
+    ASSERT_TRUE( broken >= 16 );
+
+    const QString end = QStringLiteral( " work(); emit exportReady();" );
+    const QString helper = QStringLiteral( "void f() { const auto endFailedJob = [&]() { m_dontDraw = false; emit exportReady(); };" );
+    const QString good[] = {
+        QStringLiteral( "void f() {" ) + end,
+        QStringLiteral( "void f() { if( bad ) { show(); emit exportReady(); return; }" ) + end,
+        QStringLiteral( "void f() { const auto g = [this]( int a, int /*b*/ ) -> bool { if( a ) return false; return true; };" ) + end,
+        helper + QStringLiteral( " if( bad ) { endFailedJob(); return; }" ) + end,
+    };
+    for( const QString &text : good ) ASSERT_TRUE( jobEndProblems( text ).isEmpty() );
+    const QString bad[] = {
+        QStringLiteral( "void f() { if( bad ) return;" ) + end,
+        QStringLiteral( "void f() { if( bad ) { show(); return; }" ) + end,
+        QStringLiteral( "void f() { if( bad ) { /* emit exportReady(); */ return; }" ) + end,
+        QStringLiteral( "void f() { if( bad ) { // emit exportReady();\n return; }" ) + end,
+        QStringLiteral( "void f() { if( bad ) { show( \"; emit exportReady();\" ); return; }" ) + end,
+        QStringLiteral( "void f() { if( bad ) { if( worse ) emit exportReady(); return; }" ) + end,
+        QStringLiteral( "void f() { if( bad ) { if( worse ) { emit exportReady(); } return; }" ) + end,
+        QStringLiteral( "void f() { if( bad ) {\n#ifdef X\n emit exportReady();\n#endif\n return; }" ) + end,
+        QStringLiteral( "void f() { if( bad ) { emit exportReady(); show(); return; }" ) + end,
+        QStringLiteral( "void f() { if( bad ) { emit exportReady(); }" ) + end,
+        QStringLiteral( "void f() { if( bad ) return leave();" ) + end,
+        QStringLiteral( "void f() { if( bad ) throw 1;" ) + end,
+        QStringLiteral( "void f() { work();" ),
+        QStringLiteral( "void f() { work(); if( good ) emit exportReady();" ),
+        QStringLiteral( "void f() { const auto g = [this]() { emit exportReady(); }; if( bad ) { g(); return; }" ) + end,
+        QStringLiteral( "void f() { if( bad ) { endFailedJob(); return; }" ) + end,
+        QStringLiteral( "void f() { const auto endFailedJob = [&]() { m_dontDraw = false; }; if( bad ) { endFailedJob(); return; }" ) + end,
+        QStringLiteral( "void f() { const auto endFailedJob = [&]() { a(); if( x ) emit exportReady(); }; if( bad ) { endFailedJob(); return; }" ) + end,
+        helper + QStringLiteral( " if( bad ) { endFailedJob(); }" ) + end,
+    };
+    for( const QString &text : bad )
+    {
+        if( jobEndProblems( text ).isEmpty() ) std::printf( "[batch-job-end] not reported: %s\n", qPrintable( text ) );
+        ASSERT_FALSE( jobEndProblems( text ).isEmpty() );
+    }
+}
+
+// A failed job also turns drawing on again and leaves no file of its own, and an MLV export that cannot open its file says so.
+TEST(ExportClipHoldWiring, AFailedBatchJobCleansUpAsAFinishedOneDoes)
+{
+    const QString source = readSource( "platform/qt/MainWindow.cpp" );
+    const QString pipe = codeOnly( functionBody( source, "void MainWindow::startExportPipe(" ) );
+    ASSERT_TRUE( pipe.contains( QStringLiteral(
+        "const auto endFailedJob = [&]() { if( !ffmpegAudioCommand.isEmpty() ) QFile::remove( wavFileName ); " ) ) );
+    ASSERT_TRUE( pipe.contains( QStringLiteral( "{ setMlvDontAlwaysUseAmaze( m_pMlvObject ); } m_dontDraw = false; emit exportReady(); };" ) ) );
+    ASSERT_EQ( 4, static_cast<int>( pipe.count( QStringLiteral( "); endFailedJob(); return; }" ) ) ) );
+    const QString mlv = codeOnly( functionBody( source, "void MainWindow::startExportMlv(" ) );
+    const int unopened = mlv.indexOf( QStringLiteral( "if (!mlvOut) { if( QMessageBox::critical( this," ) );
+    ASSERT_TRUE( unopened > 0 );
+    ASSERT_TRUE( mlv.indexOf( QStringLiteral( "exportAbort(); m_dontDraw = false; emit exportReady(); return; }" ), unopened ) > unopened );
+    const QString mac = codeOnly( functionBody( source, "void MainWindow::startExportAVFoundation(" ) );
+    ASSERT_EQ( 2, static_cast<int>( mac.count( QStringLiteral(
+        "{ setMlvDontAlwaysUseAmaze( m_pMlvObject ); } m_dontDraw = false; emit exportReady(); return; }" ) ) ) );
 }
