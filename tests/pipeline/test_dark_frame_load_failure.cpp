@@ -37,6 +37,12 @@ extern "C" {
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace {
 
 const int kWidth = 64;
@@ -389,6 +395,48 @@ QString readText(const QString & path)
     return QString::fromUtf8(file.readAll());
 }
 
+/* One llrawproc run on this thread; returns whether it lacked its dark frame. */
+int runFixes(mlvObject_t * video)
+{
+    Samples frame = clipSamples(0);
+    applyLLRawProcObject(video, frame.data(), frame.size() * sizeof(uint16_t));
+    return llrpDarkFrameLoadFailedForCurrentThread();
+}
+
+/* Sends this process's stderr to a file while it lives. */
+struct StderrCapture
+{
+#ifdef _WIN32
+    static int dupFd(int fd) { return _dup(fd); }
+    static int dup2Fd(int from, int to) { return _dup2(from, to); }
+    static int closeFd(int fd) { return _close(fd); }
+    static int fdOf(FILE * file) { return _fileno(file); }
+#else
+    static int dupFd(int fd) { return dup(fd); }
+    static int dup2Fd(int from, int to) { return dup2(from, to); }
+    static int closeFd(int fd) { return close(fd); }
+    static int fdOf(FILE * file) { return fileno(file); }
+#endif
+    int saved = -1;
+
+    explicit StderrCapture(const QByteArray & path)
+    {
+        FILE * const file = std::fopen(path.constData(), "wb");
+        if (!file) return;
+        std::fflush(stderr);
+        saved = dupFd(fdOf(stderr));
+        dup2Fd(fdOf(file), fdOf(stderr));
+        std::fclose(file);
+    }
+    ~StderrCapture()
+    {
+        if (saved < 0) return;
+        std::fflush(stderr);
+        dup2Fd(saved, fdOf(stderr));
+        closeFd(saved);
+    }
+};
+
 } // namespace
 
 /* Row 1: the file was validated, so its loaded copy is what the first render uses. */
@@ -531,6 +579,116 @@ TEST(DarkFrameLoadFailure, SaveMlvHeadersRefusesADarkFrameThatDoesNotLoad)
     ASSERT_EQ(1, ret);
     ASSERT_TRUE(std::string(message).find("dark frame") != std::string::npos);
     ASSERT_EQ(static_cast<qint64>(0), QFile(rig.path("headers.out")).size());
+}
+
+/* The flag of the calling thread: one run's result, cleared, saved and restored with the last-run records. */
+TEST(DarkFrameLoadFailure, TheThreadFlagTellsWhetherTheLastRunLackedItsDarkFrame)
+{
+    Rig rig;
+    rig.open();
+    rig.hide(kDarkA);
+    rig.setName(kDarkA);
+    ASSERT_EQ(0, runFixes(rig.video())); /* off */
+    llrpSetDarkFrameMode(rig.video(), 1);
+    ASSERT_EQ(1, runFixes(rig.video()));
+    llrpSaveLastRunTimingForCurrentThread();
+    llrpResetLastRunTimingForCurrentThread();
+    ASSERT_EQ(0, llrpDarkFrameLoadFailedForCurrentThread());
+    llrpRestoreLastRunTimingForCurrentThread();
+    ASSERT_EQ(1, llrpDarkFrameLoadFailedForCurrentThread());
+    llrpSetFixRawMode(rig.video(), 0);
+    ASSERT_EQ(0, runFixes(rig.video()));
+    llrpSetFixRawMode(rig.video(), 1);
+    ASSERT_EQ(1, runFixes(rig.video()));
+    rig.putBack(kDarkA);
+    ASSERT_EQ(0, runFixes(rig.video()));
+}
+
+/* One line for a failure however many frames meet it, and another one after the user changed the dark frame. */
+TEST(DarkFrameLoadFailure, AFailureIsLoggedOnceUntilTheDarkFrameChanges)
+{
+    Rig rig;
+    rig.open(darkBlock(nullptr));
+    rig.hide(kDarkA);
+    rig.hide(kDarkB);
+    const QString log = rig.path("stderr.txt");
+    {
+        StderrCapture capture(Rig::native(log));
+        rig.setName(kDarkA);
+        llrpSetDarkFrameMode(rig.video(), 1);
+        for (int i = 0; i < 3; ++i) (void)runFixes(rig.video());
+        rig.setName(kDarkB);
+        for (int i = 0; i < 3; ++i) (void)runFixes(rig.video());
+        llrpSetDarkFrameMode(rig.video(), 2);
+        for (int i = 0; i < 3; ++i) (void)runFixes(rig.video());
+    }
+    QStringList lines;
+    for (const QString & line : readText(log).split(QLatin1Char('\n')))
+        if (line.contains(QStringLiteral("dark frame could not be loaded"))) lines << line;
+    ASSERT_EQ(3, static_cast<int>(lines.size()));
+    ASSERT_TRUE(lines[0].contains(QString::fromLatin1(kDarkA)));
+    ASSERT_TRUE(lines[1].contains(QString::fromLatin1(kDarkB)));
+    ASSERT_TRUE(lines[2].contains(QStringLiteral("internal dark frame of the clip")));
+}
+
+/* The export check: failed, loads now after a failure (the measurements of the uncorrected frame go), nothing to say. */
+TEST(DarkFrameLoadFailure, TheExportCheckReportsAFailureAndTheRecoveryFromIt)
+{
+    Rig rig;
+    rig.open();
+    mlvObject_t * const video = rig.video();
+    ASSERT_EQ(0, llrpPrepareDarkFrameForExport(video)); /* off */
+    llrpSetDarkFrameMode(video, 1);
+    ASSERT_EQ(0, llrpPrepareDarkFrameForExport(video)); /* no file chosen */
+    rig.hide(kDarkA);
+    rig.setName(kDarkA);
+    llrpSetFixRawMode(video, 0);
+    ASSERT_EQ(0, llrpPrepareDarkFrameForExport(video)); /* raw fixes off: no dark frame is used */
+    llrpSetFixRawMode(video, 1);
+    ASSERT_EQ(-1, llrpPrepareDarkFrameForExport(video));
+    ASSERT_EQ(-1, llrpPrepareDarkFrameForExport(video));
+    rig.putBack(kDarkA);
+    video->llrawproc->compute_stripes = 0;
+    video->llrawproc->bpm_status = 3;
+    ASSERT_EQ(1, llrpPrepareDarkFrameForExport(video));
+    ASSERT_EQ(1, video->llrawproc->compute_stripes);
+    ASSERT_EQ(0, video->llrawproc->bpm_status);
+    /* without a failure nothing is measured again */
+    video->llrawproc->compute_stripes = 0;
+    video->llrawproc->bpm_status = 3;
+    ASSERT_EQ(0, llrpPrepareDarkFrameForExport(video));
+    rig.choose(kDarkB);
+    ASSERT_EQ(0, llrpPrepareDarkFrameForExport(video));
+    ASSERT_EQ(0, video->llrawproc->compute_stripes);
+    ASSERT_EQ(3, video->llrawproc->bpm_status);
+}
+
+/* A refused file leaves no dark frame behind, as before; a chosen one is held once, in use or in standby. */
+TEST(DarkFrameLoadFailure, TheLoadedCopyIsHeldOnceAndARefusedFileClearsIt)
+{
+    Rig rig;
+    rig.open();
+    const llrawprocObject_t * const state = rig.video()->llrawproc;
+    rig.choose(kDarkA);
+    ASSERT_TRUE(state->dark_frame_standby.data != nullptr);
+    ASSERT_TRUE(state->dark_frame_data == nullptr);
+    llrpSetDarkFrameMode(rig.video(), 1);
+    ASSERT_EQ(0, runFixes(rig.video()));
+    ASSERT_TRUE(state->dark_frame_standby.data == nullptr);
+    ASSERT_TRUE(state->dark_frame_data != nullptr);
+    llrpSetDarkFrameMode(rig.video(), 0);
+    ASSERT_TRUE(state->dark_frame_standby.data != nullptr);
+    ASSERT_TRUE(state->dark_frame_data == nullptr);
+    llrpSetDarkFrameMode(rig.video(), 1);
+    ASSERT_EQ(0, runFixes(rig.video()));
+    rig.hide(kDarkB);
+    ASSERT_TRUE(rig.validate(kDarkB) != 0);
+    ASSERT_EQ(0, llrpGetDarkFrameExtStatus(rig.video()));
+    ASSERT_TRUE(state->dark_frame_data == nullptr);
+    ASSERT_TRUE(state->dark_frame_standby.data == nullptr);
+    rig.choose(kDarkA);
+    llrpFreeDarkFrameExtFileName(rig.video());
+    ASSERT_TRUE(state->dark_frame_standby.data == nullptr);
 }
 
 /* Guards: the behaviour that must not change. */

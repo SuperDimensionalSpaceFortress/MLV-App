@@ -89,6 +89,8 @@ static MLV_THREAD_LOCAL dualiso_full20bit_timing_t g_llrawproc_last_dual_iso_ful
  * the count across one frame knows whether the records describe that frame.
  * Never saved, restored or reset (llrpGetRunGenerationForCurrentThread). */
 static MLV_THREAD_LOCAL uint64_t g_llrawproc_run_generation = 0;
+/* 1 = this thread's last run could not load the configured dark frame, so its frame is not corrected */
+static MLV_THREAD_LOCAL int g_llrawproc_last_dark_frame_load_failed = 0;
 static MLV_THREAD_LOCAL llrpResidualSubstageTiming_t g_llrawproc_last_residual = {0};
 /* CUDA-RECON-DUALISO-TIMER-SPLIT-1: inside the dual_iso timer (llrawproc.h). */
 static MLV_THREAD_LOCAL llrpDualIsoGpuSplitTiming_t g_llrawproc_last_dual_iso_gpu_split = {0};
@@ -6144,6 +6146,31 @@ static void llrawproc_bump_bad_map_version(llrawprocObject_t * shared)
     shared->bad_pixel_map_version = llrawproc_next_version(shared->bad_pixel_map_version);
 }
 
+/* A frame rendered without its dark frame may have left a bad-pixel map and stripe factors: measure both again. */
+static void llrawproc_remeasure_frame_corrections(llrawprocObject_t * shared)
+{
+    reset_bpm_status(&shared->bad_pixel_map, &shared->bpm_status);
+    llrawproc_bump_bad_map_version(shared);
+    shared->compute_stripes = 1;
+}
+
+/* The failed dark frame loads now, or the user changed the dark frame. Does nothing without an earlier failure. */
+static void llrawproc_end_dark_frame_failure(llrawprocObject_t * shared)
+{
+    if (!shared->dark_frame_load_failed) return;
+    shared->dark_frame_load_failed = 0;
+    llrawproc_remeasure_frame_corrections(shared);
+}
+
+/* df_init() for a render or an export; llrawproc_mutex is held. Returns its DF_INIT_* value. */
+static int llrawproc_prepare_dark_frame(mlvObject_t * video)
+{
+    const int result = df_init(video);
+    g_llrawproc_last_dark_frame_load_failed = (result == DF_INIT_FAILED);
+    if (result == DF_INIT_LOADED) llrawproc_end_dark_frame_failure(video->llrawproc);
+    return result;
+}
+
 static const pixel_map * llrawproc_worker_get_focus_map_copy(llrawprocWorkerState_t * worker,
                                                              const llrawprocObject_t * shared)
 {
@@ -6821,6 +6848,7 @@ void freeLLRawProcObject(mlvObject_t * video)
 {
     df_free_filename(video);
     df_free(video);
+    df_free_standby(video);
 
     if (video->llrawproc_workers)
     {
@@ -6887,6 +6915,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
     memset(&g_llrawproc_last_dual_iso_gpu_split, 0, sizeof(g_llrawproc_last_dual_iso_gpu_split));
     llrawproc_reset_dual_iso_full20bit_timing();
     g_llrawproc_run_generation++;
+    g_llrawproc_last_dark_frame_load_failed = 0;
     g_llrawproc_last_preview_histogram_ms = 0.0;
     g_llrawproc_last_preview_regression_ms = 0.0;
     g_llrawproc_last_preview_rowscale_ms = 0.0;
@@ -7009,7 +7038,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         worker->bad_pixel_map_version = 0;
     }
 
-    if (!df_init(video))
+    if (llrawproc_prepare_dark_frame(video) == DF_INIT_LOADED)
     {
         const double dark_frame_start = mlv_stage_timing_now();
         if (llrawproc_worker_sync_dark_frame_copy(worker, shared)
@@ -7217,6 +7246,11 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         else bad_interpolate_outside_lock = 0;
         bad_pixels_ms += (mlv_stage_timing_now() - bad_pixels_start) * 1000.0;
     }
+
+    /* This frame has no dark frame, and while the lock was released above another thread loaded it (or the user changed
+     * it) and reset the measurements: do not leave this frame's in their place. A read-only shadow keeps its flag. */
+    if (g_llrawproc_last_dark_frame_load_failed && !shared->dark_frame_load_failed)
+        llrawproc_remeasure_frame_corrections(shared);
 
     pthread_mutex_unlock(&video->llrawproc_mutex);
     g_llrawproc_last_shared_lock_ms += (mlv_stage_timing_now() - shared_lock_start) * 1000.0;
@@ -8591,6 +8625,7 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
     memset(&g_llrawproc_last_dual_iso_gpu_split, 0, sizeof(g_llrawproc_last_dual_iso_gpu_split));
     llrawproc_reset_dual_iso_full20bit_timing();
     g_llrawproc_run_generation++;
+    g_llrawproc_last_dark_frame_load_failed = 0;
     g_llrawproc_last_preview_histogram_ms = 0.0;
     g_llrawproc_last_preview_regression_ms = 0.0;
     g_llrawproc_last_preview_rowscale_ms = 0.0;
@@ -8706,7 +8741,7 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
     }
 
     /* Dark frame: only safe if its dimensions match the override. */
-    if (!df_init(video))
+    if (llrawproc_prepare_dark_frame(video) == DF_INIT_LOADED)
     {
         if (llrawproc_worker_sync_dark_frame_copy(worker, shared)
          && worker->dark_frame_data_copy
@@ -9139,6 +9174,7 @@ void llrpResetLastRunTimingForCurrentThread(void)
     memset(&g_llrawproc_last_residual, 0, sizeof(g_llrawproc_last_residual));
     memset(&g_llrawproc_last_dual_iso_gpu_split, 0, sizeof(g_llrawproc_last_dual_iso_gpu_split));
     llrawproc_reset_dual_iso_full20bit_timing();
+    g_llrawproc_last_dark_frame_load_failed = 0;
     llrpResetLastPreDualIsoFixTelemetry();
 }
 
@@ -9162,6 +9198,7 @@ void llrpResetLastRunTimingForCurrentThread(void)
     X(llrpResidualSubstageTiming_t, g_llrawproc_last_residual) \
     X(llrpDualIsoGpuSplitTiming_t, g_llrawproc_last_dual_iso_gpu_split) \
     X(dualiso_full20bit_timing_t, g_llrawproc_last_dual_iso_full20bit_timing) \
+    X(int, g_llrawproc_last_dark_frame_load_failed) \
     X(double, g_llrawproc_last_pre_dualiso_fix_ms) \
     X(int, g_llrawproc_last_pre_dualiso_fix_completed)
 
@@ -9653,9 +9690,13 @@ void llrpInitDarkFrameExtFileName(mlvObject_t * video, char * df_filename)
     pthread_mutex_lock(&video->llrawproc_mutex);
     const int changed = !video->llrawproc->dark_frame_filename
                      || strcmp(video->llrawproc->dark_frame_filename, df_filename) != 0;
+    /* a copy validated under this name is newer than the data in use; a copy of another file is not wanted any more */
+    const int validated = df_standby_matches(video, df_filename);
     df_free_filename(video);
     df_init_filename(video, df_filename);
-    if (changed) df_free(video);
+    if (changed || validated) df_free(video);
+    if (!validated) df_free_standby(video);
+    llrawproc_end_dark_frame_failure(video->llrawproc);
     pthread_mutex_unlock(&video->llrawproc_mutex);
 }
 
@@ -9665,6 +9706,8 @@ void llrpFreeDarkFrameExtFileName(mlvObject_t * video)
     const int changed = video->llrawproc->dark_frame_filename != NULL;
     df_free_filename(video);
     if (changed) df_free(video);
+    df_free_standby(video);
+    llrawproc_end_dark_frame_failure(video->llrawproc);
     pthread_mutex_unlock(&video->llrawproc_mutex);
 }
 
@@ -9679,12 +9722,13 @@ void llrpSetDarkFrameMode(mlvObject_t * video, int value)
     if (video->llrawproc->dark_frame != value)
     {
         video->llrawproc->dark_frame = value;
-        df_free(video);
+        df_park(video);
     }
     else
     {
         video->llrawproc->dark_frame = value;
     }
+    llrawproc_end_dark_frame_failure(video->llrawproc);
     pthread_mutex_unlock(&video->llrawproc_mutex);
 }
 
@@ -9703,4 +9747,24 @@ int llrpGetDarkFrameIntStatus(mlvObject_t * video)
 int llrpValidateExtDarkFrame(mlvObject_t * video, char * df_filename, char * error_message)
 {
     return df_validate(video, df_filename, error_message);
+}
+
+int llrpDarkFrameLoadFailedForCurrentThread(void)
+{
+    return g_llrawproc_last_dark_frame_load_failed;
+}
+
+int llrpPrepareDarkFrameForExport(mlvObject_t * video)
+{
+    int prepared = 0;
+    pthread_mutex_lock(&video->llrawproc_mutex);
+    if (video->llrawproc->fix_raw)
+    {
+        const int failed_before = video->llrawproc->dark_frame_load_failed;
+        const int result = llrawproc_prepare_dark_frame(video);
+        if (result == DF_INIT_FAILED) prepared = -1;
+        else if (result == DF_INIT_LOADED && failed_before) prepared = 1;
+    }
+    pthread_mutex_unlock(&video->llrawproc_mutex);
+    return prepared;
 }

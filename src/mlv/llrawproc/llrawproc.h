@@ -916,6 +916,13 @@ int llrpGetDarkFrameIntStatus(mlvObject_t * video);
 
 int llrpValidateExtDarkFrame(mlvObject_t * video, char * df_filename, char * error_message);
 
+/* 1 when this thread's last llrawproc run could not load the configured dark frame, so its frame is not corrected.
+ * Reset and saved with the last-run timings above. */
+int llrpDarkFrameLoadFailedForCurrentThread(void);
+/* Loads the configured dark frame before an export: -1 it could not be loaded, 1 it loads now after an earlier failure
+ * (frames already cached are not corrected), 0 otherwise, also with raw fixes off. Takes llrawproc_mutex. */
+int llrpPrepareDarkFrameForExport(mlvObject_t * video);
+
 #ifdef __cplusplus
 }
 #endif

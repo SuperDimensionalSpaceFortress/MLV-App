@@ -331,6 +331,7 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
         QByteArray propertiesBytes = properties_fn.toLatin1();
 #endif
         int saveErr = 0;
+        llrpResetLastRunTimingForCurrentThread(); /* a pass-through frame runs no llrawproc: no reason of an earlier frame */
         if( useAsyncWriter )
         {
             saveErr = saveDngFrameViaAsyncPayloadWriter( payloadWriter,
@@ -354,8 +355,11 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
         }
         if( saveErr )
         {
+            const QString reason = llrpDarkFrameLoadFailedForCurrentThread()
+                ? QStringLiteral(": the dark frame could not be loaded; switch it off to export without it")
+                : QString();
             /* Frame save failed — BatchPrompts decides skip-or-abort */
-            if( BatchPrompts::shouldSkipFrame( clipBaseName, frame, filePathNr ) )
+            if( BatchPrompts::shouldSkipFrame( clipBaseName, frame, filePathNr + reason ) )
             {
                 result.framesSkipped++;
                 continue;
@@ -364,7 +368,7 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
             {
                 result.success = false;
                 result.errorMessage = QStringLiteral("saveDngFrame failed for frame %1 (%2)")
-                    .arg( frame ).arg( filePathNr );
+                    .arg( frame ).arg( filePathNr ) + reason;
                 aborted = true;
                 break;
             }

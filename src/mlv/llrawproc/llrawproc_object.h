@@ -82,6 +82,16 @@ typedef struct
     llrawproc_runtime_state_t seeded_runtime_state;
 } llrawprocWorkerState_t;
 
+/* A loaded dark frame outside the active fields; data == NULL means empty */
+typedef struct
+{
+    uint16_t * data;
+    uint32_t size;
+    int mode;
+    char * filename; // NULL for the internal dark frame
+    mlv_dark_hdr_t hdr;
+} dark_frame_copy_t;
+
 /* Low level raw processing object */
 typedef struct
 {
@@ -168,6 +178,9 @@ typedef struct
     uint16_t * dark_frame_data;
     uint32_t dark_frame_size;
     uint32_t dark_frame_version;
+    /* external dark frame that is loaded but not in use: just validated, or switched off. Not part of any cache key */
+    dark_frame_copy_t dark_frame_standby;
+    int dark_frame_load_failed; // 1 = the configured dark frame could not be loaded (logged once), frames are not corrected
 
     /* LUTs */
     int * raw2ev;

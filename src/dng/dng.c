@@ -96,11 +96,13 @@ static uint64_t file_set_pos(FILE *stream, uint64_t offset, int whence)
 
 enum { IMG_SIZE_UNPACKED, IMG_SIZE_PACKED, IMG_SIZE_LOSLESS };
 
-static void apply_llrawproc_locked(mlvObject_t * mlv_data, uint16_t * image_buf_unpacked, uint64_t image_size_unpacked)
+/* non-zero: the configured dark frame could not be loaded, so the frame must not be saved */
+static int apply_llrawproc_locked(mlvObject_t * mlv_data, uint16_t * image_buf_unpacked, uint64_t image_size_unpacked)
 {
     const int previous = llrpSetDngExportForCurrentThread(1); /* only a DNG export frame may use GPU AMaZE */
     applyLLRawProcObject(mlv_data, image_buf_unpacked, image_size_unpacked);
     (void)llrpSetDngExportForCurrentThread(previous);
+    return llrpDarkFrameLoadFailedForCurrentThread();
 }
 
 typedef enum
@@ -2762,12 +2764,13 @@ static int dng_get_frame(mlvObject_t * mlv_data,
                                  profile_stage_start);
 
         profile_stage_start = export_profile_stage_begin(profile_frame);
-        apply_llrawproc_locked(mlv_data, dng_data->image_buf_unpacked,
-                               dng_data->image_size_unpacked);
+        const int dark_frame_failed = apply_llrawproc_locked(mlv_data, dng_data->image_buf_unpacked,
+                                                             dng_data->image_size_unpacked);
         export_profile_stage_end(profile_frame, EXPORT_PROFILE_LLRAWPROC,
                                  profile_stage_start);
         export_profile_note_llrawproc_breakdown(profile_frame);
         export_profile_note_gpu_export_telemetry(profile_frame);
+        if(dark_frame_failed) return 1;
 
         if(dng_data->raw_output_state == COMPRESSED_RAW
            || dng_data->raw_output_state == COMPRESSED_ORIG)
@@ -2862,10 +2865,11 @@ static int dng_get_frame(mlvObject_t * mlv_data,
 
         /* apply low level raw processing to the unpacked_frame */
         profile_stage_start = export_profile_stage_begin(profile_frame);
-        apply_llrawproc_locked(mlv_data, dng_data->image_buf_unpacked, dng_data->image_size_unpacked);
+        const int dark_frame_failed = apply_llrawproc_locked(mlv_data, dng_data->image_buf_unpacked, dng_data->image_size_unpacked);
         export_profile_stage_end(profile_frame, EXPORT_PROFILE_LLRAWPROC, profile_stage_start);
         export_profile_note_llrawproc_breakdown(profile_frame);
         export_profile_note_gpu_export_telemetry(profile_frame);
+        if (dark_frame_failed) return 1;
 
         if (dng_data->raw_output_state == COMPRESSED_RAW || dng_data->raw_output_state == COMPRESSED_ORIG)
         {
@@ -2943,10 +2947,11 @@ static int dng_get_frame(mlvObject_t * mlv_data,
 
                 /* apply low level raw processing to the unpacked_frame */
                 profile_stage_start = export_profile_stage_begin(profile_frame);
-                apply_llrawproc_locked(mlv_data, dng_data->image_buf_unpacked, dng_data->image_size_unpacked);
+                const int dark_frame_failed = apply_llrawproc_locked(mlv_data, dng_data->image_buf_unpacked, dng_data->image_size_unpacked);
                 export_profile_stage_end(profile_frame, EXPORT_PROFILE_LLRAWPROC, profile_stage_start);
                 export_profile_note_llrawproc_breakdown(profile_frame);
                 export_profile_note_gpu_export_telemetry(profile_frame);
+                if(dark_frame_failed) return 1;
 
                 if(dng_data->raw_output_state == COMPRESSED_RAW)
                 {
@@ -3021,10 +3026,11 @@ static int dng_get_frame(mlvObject_t * mlv_data,
 
                 /* apply low level raw processing to the unpacked_frame */
                 profile_stage_start = export_profile_stage_begin(profile_frame);
-                apply_llrawproc_locked(mlv_data, dng_data->image_buf_unpacked, dng_data->image_size_unpacked);
+                const int dark_frame_failed = apply_llrawproc_locked(mlv_data, dng_data->image_buf_unpacked, dng_data->image_size_unpacked);
                 export_profile_stage_end(profile_frame, EXPORT_PROFILE_LLRAWPROC, profile_stage_start);
                 export_profile_note_llrawproc_breakdown(profile_frame);
                 export_profile_note_gpu_export_telemetry(profile_frame);
+                if(dark_frame_failed) return 1;
 
                 if(dng_data->raw_output_state == COMPRESSED_RAW)
                 {
