@@ -848,9 +848,16 @@ struct HeldThreadPool
     {
         static_cast<HeldThreadPool *>(self)->probeRan = true;
     }
-    /* Whether the pool is full: no thread was added for a while, items are left over, and the probe got no thread either. */
+    /* Whether the pool is full: no thread was added for a while, items are left over, and the probe got no thread either.
+     * r24 (review of c20fb4b2, A2): false too when an object is missing or the probe's event was not signaled, since a probe
+     * that was never armed proves nothing. */
     bool fill()
     {
+        if (!release || !probeEvent || !work || !probe)
+        {
+            std::printf("[ERROR] held thread pool: an event or a pool object was not created\n");
+            return false;
+        }
         for (int i = 0; i < items; ++i) SubmitThreadpoolWork(work);
         for (int before = -1; before != entered.load();)
         {
@@ -858,22 +865,36 @@ struct HeldThreadPool
             Sleep(500);
         }
         SetThreadpoolWait(probe, probeEvent, nullptr);
-        SetEvent(probeEvent);
+        const bool signaled = SetEvent(probeEvent) != FALSE;
         Sleep(500);
-        std::printf("[INFO] held thread pool: threads=%d items=%d probe_ran=%d\n", entered.load(), items, probeRan.load());
+        std::printf("[INFO] held thread pool: threads=%d items=%d signaled=%d probe_ran=%d\n", entered.load(), items, signaled,
+                    probeRan.load());
         std::fflush(stdout);
-        return entered.load() < items && !probeRan;
+        return signaled && entered.load() < items && !probeRan;
+    }
+    /* r24 (A2): ends the hold. Whether the probe's callback then runs: it was armed and signaled, and only the hold kept it. */
+    bool letGo()
+    {
+        if (!SetEvent(release)) return false;
+        for (int i = 0; i < 1000 && !probeRan; ++i) Sleep(10);
+        return probeRan;
     }
     ~HeldThreadPool()
     {
-        SetEvent(release);
-        WaitForThreadpoolWorkCallbacks(work, FALSE);
-        CloseThreadpoolWork(work);
-        SetThreadpoolWait(probe, nullptr, nullptr);
-        WaitForThreadpoolWaitCallbacks(probe, TRUE);
-        CloseThreadpoolWait(probe);
-        CloseHandle(probeEvent);
-        CloseHandle(release);
+        if (release) SetEvent(release);
+        if (work)
+        {
+            WaitForThreadpoolWorkCallbacks(work, FALSE);
+            CloseThreadpoolWork(work);
+        }
+        if (probe)
+        {
+            SetThreadpoolWait(probe, nullptr, nullptr);
+            WaitForThreadpoolWaitCallbacks(probe, TRUE);
+            CloseThreadpoolWait(probe);
+        }
+        if (probeEvent) CloseHandle(probeEvent);
+        if (release) CloseHandle(release);
     }
 };
 
@@ -902,6 +923,10 @@ TEST(BatchWorkerPool, TheShutdownWaitEndsWhileThePipeCallbacksAreHeldBack)
     int workers = 0;
     int startFailures = 0;
     qputenv("MLVAPP_TEST_BATCH_SLEEPER", "env_hold"); /* says one line, then sleeps with its pipes open */
+    /* r24 (review of c20fb4b2, A3): the line names this variable, so the workers do not get the shell's */
+    const bool hadCuda = qEnvironmentVariableIsSet("CUDA_VISIBLE_DEVICES");
+    const QByteArray cuda = qgetenv("CUDA_VISIBLE_DEVICES");
+    qunsetenv("CUDA_VISIBLE_DEVICES");
     for (int r = 0; r < rowCount; ++r)
     {
         QObject::connect(&pools[r], &BatchWorkerPool::jobEvent, [&](const QString &, const QJsonObject &) { ++lines; });
@@ -912,6 +937,7 @@ TEST(BatchWorkerPool, TheShutdownWaitEndsWhileThePipeCallbacksAreHeldBack)
         }
     }
     qunsetenv("MLVAPP_TEST_BATCH_SLEEPER");
+    if (hadCuda) qputenv("CUDA_VISIBLE_DEVICES", cuda);
     ASSERT_EQ(0, startFailures);
     QElapsedTimer timer;
     timer.start();
@@ -941,6 +967,7 @@ TEST(BatchWorkerPool, TheShutdownWaitEndsWhileThePipeCallbacksAreHeldBack)
             ASSERT_TRUE(!hold || !hold->expired); /* it returned while the callbacks were held back */
             ASSERT_TRUE(!hold || !hold->probeRan); /* and they were: the hold was real */
         }
+        ASSERT_TRUE(hold->letGo()); /* r24 (A2): and the probe was armed: its callback runs once nothing holds it back */
     }
     ASSERT_TRUE(gone[0]);
     ASSERT_TRUE(gone[3]);
@@ -1039,6 +1066,47 @@ TEST(BatchWorkerPool, TheTreeWaitSharesOneDeadlineWithTheProcessWait)
     ASSERT_EQ(100, BatchWorkerPool::treeWaitBudgetMs(3000, 2900));
     ASSERT_EQ(0, BatchWorkerPool::treeWaitBudgetMs(3000, 3300));
     ASSERT_EQ(3000, BatchWorkerPool::treeWaitBudgetMs(3000, 0));
+}
+
+/* r24, review of c20fb4b2, A1 (its input is the row "no handle, confirmed with the worker"): the shutdown could not open a
+ * handle of its own for worker 8000, and the tree check then confirmed 8000 through the handle an earlier census held. The
+ * worker's end is proven, so the shutdown answers true. Generated table over (own wait: ended, timed out, no handle) x (tree:
+ * confirmed with the worker held, confirmed without it, not confirmed) x every ordered list of up to three of the pids 8000,
+ * 9000, 7000. A confirmed tree that never held the worker proves nothing about it. (Timed out and confirmed cannot meet in
+ * one stopAndWaitAll, whose tree wait has only what the process wait left; the rule is defined there all the same.) */
+TEST(BatchWorkerPool, AConfirmedTreeProvesTheWorkersEndOnlyIfItHeldTheWorker)
+{
+    const char *const waitNames[] = { "ended", "timed out", "no handle" };
+    const char *const treeNames[] = { "confirmed with the worker", "confirmed without the worker", "not confirmed" };
+    const bool expected[3][3] = { { true, true, false }, { true, false, false }, { true, false, false } };
+    const quint32 pids[] = { 8000u, 9000u, 7000u };
+    int points = 0;
+    int wrong[3][3] = {};
+    for (int code = 0; code < 64; ++code) /* three base-4 digits: a pid, or 3 for none */
+    {
+        QVector<quint32> held;
+        bool wellFormed = true;
+        for (int k = 0, c = code; k < 3; ++k, c /= 4)
+        {
+            if (c % 4 == 3) continue;
+            if (held.size() != k || held.contains(pids[c % 4])) wellFormed = false; /* a gap, or a pid twice */
+            held << pids[c % 4];
+        }
+        if (!wellFormed) continue;
+        for (int own = 0; own < 3; ++own)
+            for (bool confirmed : { true, false })
+            {
+                const int tree = !confirmed ? 2 : held.contains(8000u) ? 0 : 1;
+                if (BatchWorkerPool::childEnded(own == 0, confirmed, held, 8000u) != expected[own][tree]) ++wrong[own][tree];
+                ++points;
+            }
+    }
+    std::string wrongRows;
+    for (int own = 0; own < 3; ++own)
+        for (int tree = 0; tree < 3; ++tree)
+            if (wrong[own][tree]) wrongRows += std::string("[") + waitNames[own] + ", " + treeNames[tree] + "]";
+    ASSERT_EQ(std::string(), wrongRows);
+    ASSERT_EQ((1 + 3 + 6 + 6) * 3 * 2, points);
 }
 
 /* r7, adversary 1159b71c A2 (the json's input): the job answers ERROR_MORE_DATA to every read, each time holding one more
@@ -1212,8 +1280,9 @@ TEST(BatchWorkerPool, AnUndecidedOrCutShortPidCheckLeavesTheCensusNotWhole)
 /* r8, adversary f75cc0e5 A2 (the json's input): concurrency 1, a paused worker with one encoder is stopped. stop()'s kill
  * census is whole (both handles held), the kill lands and both handles signal; only finish()'s redundant kill census
  * fails, once (ERROR_NOT_ENOUGH_MEMORY). That later census re-lists a tree already held and killed, so the tree is not
- * lost and its slot is given back. Property over every sequence of 1 to 5 kill census outcomes (whole or not), folded
- * as killTree folds them: the tree is lost exactly when its first kill census did not end whole (the oracle), so a
+ * lost. It is incomplete, so its slot is held, and given back once a later census ends whole (r24, review of c20fb4b2, A4:
+ * the state this input leaves, no longer a closed one). Property over every sequence of 1 to 5 kill census outcomes (whole
+ * or not), folded as killTree folds them: the tree is lost exactly when its first kill census did not end whole (the oracle), so a
  * census that was not whole before any whole one still loses it (r7, adversary 1159b71c A2). */
 TEST(BatchWorkerPool, ALaterKillCensusThatFailsDoesNotLoseATreeAWholeOneHeld)
 {
@@ -1221,7 +1290,12 @@ TEST(BatchWorkerPool, ALaterKillCensusThatFailsDoesNotLoseATreeAWholeOneHeld)
     bool lost = BatchWorkerPool::killCensusLatch(false, false, true); /* stop(): whole */
     lost = BatchWorkerPool::killCensusLatch(lost, true, false);      /* finish(): out of memory */
     ASSERT_TRUE(!lost);
-    ASSERT_TRUE(BatchWorkerPool::treeGone(lost, false, false, QVector<void*>(), never));
+    BatchWorkerPool::CensusState tree;
+    tree.lost = lost;
+    tree.incomplete = true; /* finish()'s census */
+    ASSERT_TRUE(!BatchWorkerPool::treeGone(tree.lost, tree.open(), false, QVector<void*>(), never));
+    tree.incomplete = false; /* a tick's census, whole */
+    ASSERT_TRUE(BatchWorkerPool::treeGone(tree.lost, tree.open(), false, QVector<void*>(), never));
 
     int sequences = 0;
     for (int length = 1; length <= 5; ++length)
@@ -1515,7 +1589,8 @@ TEST(BatchWorkerPool, APidACensusCouldNotDecideIsOwedUntilACheckDecidesIt)
 /* r9, adversary 9ca82620 A1 (the json's input): owed = [9000], the held root 8000 is signaled and the job counts no active
  * process, every process-id list read fails (ERROR_NOT_ENOUGH_MEMORY, 8) and OpenProcess(9000) would answer
  * ERROR_INVALID_PARAMETER (87, Gone). A failed read lists nothing, but the owed pid is still checked on that attempt, so
- * 9000 is decided and the slot is given back. Sibling: a read that throws checks it too. Property, against an oracle, over
+ * 9000 is decided. The census is incomplete all the same, so the slot is given back only after one that ends whole (r24,
+ * review of c20fb4b2, A4). Sibling: a read that throws checks it too. Property, against an oracle, over
  * every sequence of censusReads attempts, each a Failed read, a throwing read, a Short read or a Whole read (both listing
  * the decided 8000), with the owed 7000 decided at its k-th check (k = 1 .. censusReads + 1): every attempt checks 7000
  * while it is owed (min(k, censusReads) checks), it is owed at the end exactly when k > censusReads, and the census is
@@ -1529,13 +1604,20 @@ TEST(BatchWorkerPool, AnOwedPidIsCheckedAgainOnAnAttemptWhoseReadFailed)
     owed << 9000u;
     int reads = 0;
     int checks = 0;
-    ASSERT_TRUE(!BatchWorkerPool::takeCensus(
+    BatchWorkerPool::CensusState tree;
+    tree.incomplete = !BatchWorkerPool::takeCensus(
         [&](quint32, QVector<quint32> &, quint32 &) { ++reads; return R::Failed; },
-        [&](quint32 pid) { ++checks; return pid == 9000u; /* 87: Gone */ }, never, owed));
+        [&](quint32 pid) { ++checks; return pid == 9000u; /* 87: Gone */ }, never, owed);
+    ASSERT_TRUE(tree.incomplete);
     ASSERT_EQ((int)BatchWorkerPool::censusReads, reads);
     ASSERT_EQ(1, checks);
     ASSERT_TRUE(owed.isEmpty());
-    ASSERT_TRUE(BatchWorkerPool::treeGone(false, !owed.isEmpty(), false, QVector<void*>(), never));
+    tree.owed = owed;
+    ASSERT_TRUE(!BatchWorkerPool::treeGone(tree.lost, tree.open(), false, QVector<void*>(), never));
+    tree.incomplete = !BatchWorkerPool::takeCensus(
+        [](quint32, QVector<quint32> &, quint32 &assigned) { assigned = 0; return R::Whole; }, [](quint32) { return true; }, never,
+        tree.owed);
+    ASSERT_TRUE(BatchWorkerPool::treeGone(tree.lost, tree.open(), false, QVector<void*>(), never));
 
     owed.clear();
     owed << 9000u;

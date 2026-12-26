@@ -146,7 +146,7 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
         /* r12 (adversary a3864a6e A1): the process wait in slices of at most waitSliceMs, each sampled right before it */
 #ifdef Q_OS_WIN
         const auto waitFor = [ended]( int ms ) { return WaitForSingleObject( ended, static_cast<DWORD>( ms ) ) == WAIT_OBJECT_0; };
-        const bool canWait = ended != nullptr; /* else fail closed: its end is not confirmed */
+        const bool canWait = ended != nullptr; /* else only the confirmed tree can prove its end (childEnded) */
 #else
         const auto waitFor = [process]( int ms ) {
             return process->waitForFinished( ms ) || process->state() == QProcess::NotRunning;
@@ -161,11 +161,12 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
             return lookAgain( child.census, treeAlive( child ), [&]() { trackMembers( child, spent ); }, child.members, spent );
         };
         const bool treeConfirmed = waitForTree( waitMs, std::cref( elapsedMs ), std::cref( probe ), &sleepForMs );
+        /* r24: before closeTree. QProcess kept the pid this child's while each census took its handles (r21 above) */
+        if( !childEnded( procFinished, treeConfirmed, child.memberPids, static_cast<quint32>( child.pid ) ) ) allExited = false;
         closeTree( child );
 #ifdef Q_OS_WIN
         if( ended ) CloseHandle( ended );
 #endif
-        if( !procFinished || !treeConfirmed ) allExited = false;
         if( process->state() != QProcess::NotRunning )
         {
             /* ~QProcess() calls kill() and waitForFinished(), which would hold the shutdown past its wait on a wedged
@@ -586,6 +587,11 @@ bool BatchWorkerPool::waitProcess( int waitMs, const std::function<qint64()> &el
         if( left <= 0 ) return false;
         if( waitFor( qMin( int( waitSliceMs ), left ) ) ) return true;
     }
+}
+
+bool BatchWorkerPool::childEnded( bool waitSawEnd, bool treeConfirmed, const QVector<quint32> &heldPids, quint32 workerPid )
+{
+    return treeConfirmed && ( waitSawEnd || heldPids.contains( workerPid ) );
 }
 
 bool BatchWorkerPool::settleTickSpent( qint64 tickElapsedMs )

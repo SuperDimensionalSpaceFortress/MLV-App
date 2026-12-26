@@ -192,6 +192,9 @@ public:
      * elsewhere it is QProcess::waitForFinished, which has no untimed pipe wait there (Qt 6.10.2). Returns whether a wait
      * saw the process end (public for tests). */
     static bool waitProcess( int waitMs, const std::function<qint64()> &elapsedMs, const std::function<bool( int ms )> &waitFor );
+    /* r24 (review of c20fb4b2, A1): stopAndWaitAll's answer for one child. The tree must be confirmed, and the worker's end
+     * seen by its own wait or by that tree, which says so only if it held the worker (heldPids) (public for tests). */
+    static bool childEnded( bool waitSawEnd, bool treeConfirmed, const QVector<quint32> &heldPids, quint32 workerPid );
     /* r12 (adversary a3864a6e A2): settle() runs on the UI thread, once per timer tick. Its census and its member waits
      * are handed this as spent(), tickElapsedMs being the tick's own clock (whole ms, rounded up). r17 (sol key r16), the
      * bound: they end by settleTickMs (the deadline), plus the one step that started before it (a native call, or a lookup
