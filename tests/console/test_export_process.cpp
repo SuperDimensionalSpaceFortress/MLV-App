@@ -1078,8 +1078,9 @@ TEST( ExportProcess, QueueLimitStallLimitGrowsWithTheQueuedFrame )
     ASSERT_EQ( 0, wrong );
 }
 
-// Only writes that are still queued count, and of a write that was taken in part only the rest (Unix reports parts). Checked
-// after every report against the sizes themselves, at 1000 bytes a second: one byte is one ms.
+// Only writes that are still queued count, each with its full size until all of it is taken (Unix reports parts, and those do
+// not start the stall time again, so the time of the whole write is what the encoder gets). Checked after every report against
+// the sizes themselves, at 1000 bytes a second: one byte is one ms.
 TEST( ExportProcess, QueueLimitStallLimitForgetsWhatTheEncoderTook )
 {
     using export_process::StreamingPipelineTestAccess;
@@ -1108,7 +1109,7 @@ TEST( ExportProcess, QueueLimitStallLimitForgetsWhatTheEncoderTook )
             for( const qint64 size : sizes )
             {
                 end += size;
-                largest = qMax( largest, qMin( size, end - taken ) );
+                if( end > taken ) largest = qMax( largest, size );
             }
             for( const bool atLimit : { false, true } )
             {

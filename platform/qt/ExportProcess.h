@@ -181,8 +181,9 @@ public:
     // counts as stuck, whatever it prints. 0, the default, sets no limit. The limit is on the bytes queued in this process:
     // the caller's buffer holds the frame that waits, and the system's pipe (1 MiB on Windows) holds more.
     // On Windows Qt reports a write only when all of it is taken (QWindowsPipeWriter), so a frame that a slow encoder is still
-    // reading looks like no progress. The stall limit is therefore stallTimeoutMs plus the time that the largest write still
-    // queued takes at lowestBytesPerSecond: 380 s for 3840x2160 RGB48, 8 s for 1 MiB. A speed of 0 adds nothing.
+    // reading looks like no progress. On Unix it reports parts, and a part counts as no progress either. The stall limit is
+    // therefore stallTimeoutMs plus the time that the largest write still queued takes at lowestBytesPerSecond: 380 s for
+    // 3840x2160 RGB48, 8 s for 1 MiB. A speed of 0 adds nothing.
     static constexpr qint64 kLowestBytesPerSecond = 128 * 1024;
     void setQueueLimit( qint64 maxQueuedBytes, std::function<bool()> shouldStop = {}, int stallTimeoutMs = 120000,
                         qint64 lowestBytesPerSecond = kLowestBytesPerSecond )
@@ -213,19 +214,24 @@ public:
             m_processes[i]->setStandardOutputProcess( m_processes[i + 1].get() );
         m_unsentBytes = 0;
         m_writes.clear();
+        m_takenOfOldest = 0;
         m_inputLost = false;
         m_stallNote.clear();
         m_clock.start();
         QProcess *front = m_processes.front().get();
         QObject::connect( front, &QProcess::bytesWritten, [this]( qint64 bytes ) {
             m_unsentBytes -= bytes;
-            for( qint64 left = bytes; left > 0 && !m_writes.empty(); )
+            m_takenOfOldest += bytes;
+            bool onlyAPart = true;
+            while( !m_writes.empty() && m_takenOfOldest >= m_writes.front() )
             {
-                const qint64 part = qMin( left, m_writes.front() );
-                left -= part;
-                m_writes.front() -= part;
-                if( m_writes.front() == 0 ) m_writes.pop_front();
+                m_takenOfOldest -= m_writes.front();
+                m_writes.pop_front();
+                onlyAPart = false;
             }
+            if( m_writes.empty() ) m_takenOfOldest = 0;
+            if( onlyAPart && m_takenOfOldest > 0 ) return; // Unix reports parts; the stall time runs on until a write is complete
+            m_writeTaken = true;
             m_stalledMs = 0;
             m_sliceStartMs = nowMs(); // the slice is measured, so the time before this data must not count either
         } );
@@ -341,7 +347,8 @@ private:
         m_waitRefused = false;
         m_stalledMs = 0;
         m_outputsPastLimit = 0;
-        m_sliceStartMs = nowMs();
+        const double startMs = exactNowMs();
+        m_sliceStartMs = static_cast<qint64>( startMs );
         m_waiting = true;
         qint64 queued = queuedBytes();
         const auto full = [&]() { return queued > 0 && queued + size > m_counters.limitBytes; };
@@ -350,14 +357,17 @@ private:
         QElapsedTimer waited;
         waited.start();
         front.waitForBytesWritten( 0 ); // until a completed write is noted here, bytesToWrite() still counts it
-        const double lookMs = m_firstLookClock ? m_firstLookClock( waited ) : elapsedMs( waited );
+        const double testLookMs = m_firstLookClock ? m_firstLookClock( waited ) : 0.0;
+        // One reading ends the look and starts the loop, so a pause of this process cannot fall between the two. It comes
+        // before the queue is read: a pause after the wait of Qt has ended with room is not the encoder's.
+        const double lookEndMs = exactNowMs();
+        const double lookMs = m_firstLookClock ? testLookMs : lookEndMs - startMs;
         queued = queuedBytes();
         if( queued == 0 && m_counters.frames > 0 ) ++m_counters.pipeEmptyFrames;
 
         // The look goes on for as long as the encoder has output to read, so it can be a wait of a frame that fits too.
         if( fullAtFirst || lookMs >= QueueCounters::kRealWaitMs )
         {
-            const double loopStartMs = exactNowMs();
             double waitedMs = lookMs;
             const bool stillFull = full();
             // The question comes first, so it is asked after every look that made room: a cancel wins over room.
@@ -365,14 +375,15 @@ private:
             {
                 const int sliceMs = static_cast<int>( qMin<qint64>( stallLimitMs() - m_stalledMs, kSliceMs ) );
                 m_sliceStartMs = nowMs();
+                m_writeTaken = false;
+                const bool noted = front.waitForBytesWritten( sliceMs ); // a part of a write is noted too
                 // It can answer false at once (a broken pipe, a poll error); the sleep keeps that from spinning.
-                if( !front.waitForBytesWritten( sliceMs ) && nowMs() - m_sliceStartMs < sliceMs )
+                if( !noted && nowMs() - m_sliceStartMs < sliceMs )
                     QThread::msleep( static_cast<unsigned long>( qMin( sliceMs, 10 ) ) );
-                const qint64 before = queued;
+                waitedMs = lookMs + exactNowMs() - lookEndMs; // read before the next question: with room, that is not a wait
                 queued = queuedBytes();
-                waitedMs = lookMs + exactNowMs() - loopStartMs; // read before the next question: with room, that is not a wait
                 // Counted in slices, never by the clock alone: a host that slept is not an encoder that stalled.
-                m_stalledMs = queued < before ? 0 : m_stalledMs + qBound( qint64( 1 ), nowMs() - m_sliceStartMs, kMaxSliceMs );
+                m_stalledMs = m_writeTaken ? 0 : m_stalledMs + qBound( qint64( noted ? 0 : 1 ), nowMs() - m_sliceStartMs, kMaxSliceMs );
             }
             // With nothing queued the encoder held nothing up, however long the look took.
             if( encoderHadData ) m_counters.noteWait( waitedMs, stillFull );
@@ -445,11 +456,13 @@ private:
     int m_stallTimeoutMs = 120000;
     qint64 m_lowestBytesPerSecond = kLowestBytesPerSecond;
     qint64 m_unsentBytes = 0; // accepted by QProcess::write and not yet reported by bytesWritten
-    std::deque<qint64> m_writes; // the same bytes, write by write, oldest first
+    std::deque<qint64> m_writes; // the full sizes of the writes that are not taken completely, oldest first
+    qint64 m_takenOfOldest = 0;  // the part of the first of them that is taken
     bool m_inputLost = false;
     // of the wait in waitForQueueRoom
     bool m_waiting = false;
     bool m_waitRefused = false;
+    bool m_writeTaken = false; // completely, in this slice
     qint64 m_stalledMs = 0;
     int m_outputsPastLimit = 0;
     QElapsedTimer m_clock; // runs from start() on
