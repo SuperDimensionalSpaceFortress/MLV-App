@@ -3,7 +3,7 @@ import hashlib
 from pathlib import Path
 import unittest
 
-from tools.profiling.playback_handoffs import COLUMNS, CPU_COLUMNS, PIPELINES, audit
+from tools.profiling.playback_handoffs import COLUMNS, CPU_COLUMNS, PIPELINES, TIMED_COLUMNS, audit
 
 
 NONCE = "abc3" * 8
@@ -35,6 +35,20 @@ def log(n=9, pipeline=TEXTURE):
         data = ";".join(rows[first:first+8])
         tags.append(f"handoff_batch session=1 first={first} data={data}")
     return "".join(f"[2026-12-23T00:44:57.705Z] [INFO] [0x28288] playback_smoke.{t}\r\n" for t in tags)
+
+
+def dated(text, handed=None, stop=427, closed=427):
+    """The log with what the app adds to it: the Play clock from 86 ms, cut-in at the close, and when each frame was handed
+    over, in microseconds. log() counts frame i at 99 + 41 i ms; by default it was handed over 2 ms before that."""
+    times = iter(handed or [97_000 + 41_000 * i for i in range(9)])
+    out = []
+    for line in text.replace(COLUMNS, TIMED_COLUMNS).splitlines(keepends=True):
+        if "handoff_batch" in line:
+            head, data = line.rstrip("\r\n").split(" data=")
+            line = head + " data=" + ";".join(f"{row},0,{next(times)}" for row in data.split(";")) + "\r\n"
+        out.append(line.replace("handoffs session=1 ", f"handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms={stop}.000 "
+                                                       f"closed_qpc_ms={closed}.000 closed_cut_in=1 "))
+    return "".join(out)
 
 
 def retime(text, elapsed, frames=2):
@@ -174,22 +188,23 @@ class PlaybackHandoffTests(unittest.TestCase):
                     inspect(stopped(stop, closed), **options)
 
     def test_both_windows_end_where_play_was_switched_off(self):
-        # Every stop from 101 to the session end at 261. The first present is at 99, new frames are painted at 100 and 150.
+        # Every stop from 101 to the session end at 261. The frames are handed over at 98 and 139, the first is counted at 99,
+        # and they are painted at 100 and 150.
         base = (retime(verbose(log(2)), 175).replace("tail_gap_ms=60.000", "tail_gap_ms=160.000")
                 .replace("gap_ms=66.000", "gap_ms=166.000").replace("new_frame_swap_fps=17.241", "new_frame_swap_fps=9.259"))
         for stop in range(101, 262):
-            text = base.replace("handoffs session=1 ", f"handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms={stop}.000 closed_qpc_ms=261.000 ")
+            text = dated(base, [98_000, 139_000], stop, 261)
             with self.subTest(stop=stop):
                 result = inspect(text, require_swap_trace=True, require_stop_clock=True)
-                app, span = result["presentation_window"], stop - 99
+                app, span = result["presentation_window"], stop - 98
                 self.assertEqual(app["window_end"], "play_stop")
                 self.assertEqual(app["first_present_to_stop_ms"], span)
-                # This paced log has no timing trace. Until both frames are painted nothing says when the second was
-                # handed over, so the rate up to the stop is unknown; the travel does not depend on that.
-                both = stop >= 150
-                self.assertEqual(app["presented_fps_after_first_present"], round(1000 / span, 3) if both else None)
-                self.assertEqual(app["submitted_after_play_stop"], 0 if both else None)
-                self.assertEqual(app["timeline_fps_after_first_present"], round(1000 / span, 3))
+                # The rows date both frames, painted by the stop or not. A frame handed over after the stop moved the slider
+                # after it too, so the travel up to the stop is then unknown.
+                both = stop >= 139
+                self.assertEqual(app["presented_fps_after_first_present"], round(1000 / span, 3) if both else 0)
+                self.assertEqual(app["submitted_after_play_stop"], 0 if both else 1)
+                self.assertEqual(app["timeline_fps_after_first_present"], round(1000 / (stop - 99), 3) if both else None)
                 window = result["window_swap_trace"]["playback_window"]
                 painted = [t for t in (100, 150) if t <= stop]
                 gaps = [b - a for a, b in zip(painted, painted[1:])] + [stop - painted[-1]]
@@ -197,7 +212,14 @@ class PlaybackHandoffTests(unittest.TestCase):
                 self.assertEqual(window["last_new_frame_to_play_stop_ms"], gaps[-1])
                 self.assertEqual(window["max_gap_ms"], max(gaps))
                 self.assertEqual(window["frames_per_second"], round(len(painted) * 1000 / (stop - 100), 3))
-        self.assertEqual(inspect(log())["presentation_window"]["window_end"], "session_end")
+        # Without a hand-over time in the rows nothing dates the window, with or without the Play clock.
+        clock = base.replace("handoffs session=1 ", "handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms=200.000 closed_qpc_ms=261.000 ")
+        for undated, options in ((log(), {}), (clock, dict(require_swap_trace=True, require_stop_clock=True))):
+            app = inspect(undated, **options)["presentation_window"]
+            for figure in ("play_to_first_present_ms", "first_present_to_stop_ms", "window_end", "submitted_after_play_stop",
+                           "presented_fps_after_first_present", "timeline_fps_after_first_present"):
+                with self.subTest(figure=figure, clock=bool(options)):
+                    self.assertIsNone(app[figure])
 
     def test_a_long_heavy_log_is_read_in_full(self):
         # A HEAVY arm writes about 12 to 16 KB of other records for each frame. A 25 s leg at 59.94 fps has 1500 frames.
@@ -456,13 +478,14 @@ class PlaybackHandoffTests(unittest.TestCase):
             return (text.replace(f"timeline_delta={was} timeline_delta_abs={was}", f"timeline_delta={now} timeline_delta_abs={now}")
                     .replace(f"timeline_fps={1000*was/341:.3f}", f"timeline_fps={1000*now/341:.3f}")
                     .replace(f"unpresented_frames={max(0, was-9)}", f"unpresented_frames={max(0, now-9)}"))
-        sample = moved(log(9), 9, 10).replace(
+        sample = dated(moved(log(9), 9, 10)).replace(
             "timeline_fps_after_first_present=24.390", "timeline_fps_after_first_present=27.439")
         result = inspect(sample)["presentation_window"]
-        self.assertEqual(result["play_to_first_present_ms"], 13)
-        self.assertEqual(result["first_present_to_stop_ms"], 328)
+        # Handed over at 97 and counted at 99: the wait, the window and the presented rate run on the first, the travel on the second.
+        self.assertEqual(result["play_to_first_present_ms"], 11)
+        self.assertEqual(result["first_present_to_stop_ms"], 330)
         self.assertEqual(result["native_fps"], 23.976)
-        self.assertEqual(result["presented_fps_after_first_present"], 24.390)
+        self.assertEqual(result["presented_fps_after_first_present"], 24.242)
         self.assertEqual(result["timeline_fps_after_first_present"], 27.439)
         stationary = moved(sample, 10, 1).replace("27.439", "0.000")
         self.assertEqual(inspect(stationary)["presentation_window"]["timeline_fps_after_first_present"], 0)
@@ -544,7 +567,7 @@ class PlaybackHandoffTests(unittest.TestCase):
         self.assertIn("task.gpuPresentationOptions.presentationSerial = task.requestSerial;", main)
         self.assertIn("playback_smoke.gpu_window_swaps session=%1", main)
         header = (root / "PlaybackFrameHandoff.h").read_text(encoding="utf-8")
-        self.assertIn('return "' + CPU_COLUMNS + '";', header)
+        self.assertIn('return "' + TIMED_COLUMNS + '";', header)
         self.assertIn("None = 0, CudaDirect, CudaRetained, CudaBridge, GlCompute, Bilinear, Unknown, AmazeTexture }", header)
         self.assertIn("batchSize = 8;", header)
         self.assertIn("limit = 4096;", header)
@@ -561,7 +584,8 @@ class LogsOfTheRealApp(unittest.TestCase):
             inspect(text, **options)
 
     def test_a_leg_with_window_captures_closes_its_measured_play_under_another_name(self):
-        self.assertEqual(inspect(log().replace("reason=play-stop", "reason=visual-capture")), inspect(log()))
+        for text in (log(), dated(log())):
+            self.assertEqual(inspect(text.replace("reason=play-stop", "reason=visual-capture")), inspect(text))
         for reason in ("play-restart", "unknown", "visual-capture2", ""):
             with self.subTest(reason=reason):
                 self.refused(log().replace("reason=play-stop", "reason=" + reason), "abnormal stop")
@@ -595,8 +619,9 @@ class LogsOfTheRealApp(unittest.TestCase):
                 self.refused(log().replace("cut_out=937", "cut_out=937" + bad, 1), "invalid or duplicate field")
 
     def test_the_whole_run_rates_and_the_signed_travel_agree(self):
-        back = log().replace("timeline_delta=9 ", "timeline_delta=-9 ")
-        self.assertEqual(inspect(back)["presentation_window"], inspect(log())["presentation_window"])
+        back = dated(log()).replace("timeline_delta=9 ", "timeline_delta=-9 ")
+        self.assertEqual(inspect(back)["presentation_window"], inspect(dated(log()))["presentation_window"])
+        self.assertEqual(inspect(back)["presentation_window"]["timeline_fps_after_first_present"], 24.390)
         for old, new in (("timeline_delta=9 ", "timeline_delta=-123 "), ("timeline_delta=9 ", ""), ("timeline_delta=9 ", "timeline_delta=+9 "),
                          ("presented_fps=26.393", "presented_fps=999.000"), ("timeline_fps=26.393", "timeline_fps=24.390"),
                          ("timeline_fps=26.393", "timeline_fps=0.000"), ("unpresented_frames=0", "unpresented_frames=4")):

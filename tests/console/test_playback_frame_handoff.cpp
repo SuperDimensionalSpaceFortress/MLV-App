@@ -19,10 +19,86 @@ TEST(PlaybackFrameHandoff, RetainsRequestedAndSelectedInputsAndBothSizes)
     Recorder trace;
     trace.begin( true );
     trace.note( held );
-    trace.note( { 18, 52, 53, -1, 0, 0, 0, 0, 0, 0, -1, Presenter::None, 3 } );
+    trace.note( { 18, 52, 53, -1, 0, 0, 0, 0, 0, 0, -1, Presenter::None, 3, 1234567890123 } );
     ASSERT_EQ( 2u, trace.seen() );
-    ASSERT_EQ( std::string("17,51,51,48,1808,2268,904,1134,2,4,-1,1,0;18,52,53,-1,0,0,0,0,0,0,-1,0,3"), trace.batch( 0 ) );
+    ASSERT_EQ( std::string("17,51,51,48,1808,2268,904,1134,2,4,-1,1,0,0;18,52,53,-1,0,0,0,0,0,0,-1,0,3,1234567890123"), trace.batch( 0 ) );
     ASSERT_TRUE( trace.batch( 2 ).empty() );
+    // One value for each column that the header line names.
+    const std::string columns = Recorder::columns(), first = trace.batch( 1 );
+    ASSERT_EQ( std::count( columns.begin(), columns.end(), ',' ), std::count( first.begin(), first.end(), ',' ) );
+}
+
+// The stage clock counts seconds since the machine started. Up to 30 days a time keeps its microsecond.
+TEST(PlaybackFrameHandoff, AStageTimeIsRoundedToItsNearestMicrosecond)
+{
+    using playback_frame_handoff::microseconds;
+    ASSERT_TRUE( microseconds( 0.0 ) == 0 );
+    for( std::int64_t us = 1; us < 2592000000000; us = us * 3 + 1 )
+    {
+        ASSERT_TRUE( microseconds( double( us ) / 1e6 ) == us );
+        ASSERT_TRUE( microseconds( ( double( us ) + 0.4 ) / 1e6 ) == us );
+        ASSERT_TRUE( microseconds( ( double( us ) - 0.4 ) / 1e6 ) == us );
+    }
+}
+
+// The order of the calls is MainWindow's: hold, tick, drop, then the frame's normal row, which a closed session refuses.
+TEST(PlaybackFrameHandoff, AFrameWhoseOwnTickStopsPlayGetsExactlyOneRow)
+{
+    struct Frame { std::uint64_t serial; };
+    struct Context { int request; };
+    for( const bool stops : { false, true } )
+    {
+        playback_frame_handoff::Unrecorded<Frame, Context> unrecorded;
+        std::vector<std::uint64_t> rows, closedWith;
+        bool active = true;
+        const auto write = [&]( std::uint64_t display, const Frame &frame, const Context &context ) {
+            if( !active ) return;
+            rows.push_back( display );
+            rows.push_back( frame.serial );
+            rows.push_back( std::uint64_t( context.request ) );
+        };
+        const auto stop = [&]() {
+            unrecorded.writeTo( write );
+            closedWith = rows;
+            active = false;
+        };
+        {
+            const Frame frame { 17 };
+            const Context context { 51 };
+            unrecorded.hold( 50, frame, context );
+            if( stops ) stop();
+            unrecorded.drop();
+            write( 50, frame, context );
+        }
+        ASSERT_TRUE( rows == ( std::vector<std::uint64_t>{ 50, 17, 51 } ) );
+        // A stop outside a tick finds no frame: this one is gone and has its row.
+        stop();
+        ASSERT_TRUE( rows == ( std::vector<std::uint64_t>{ 50, 17, 51 } ) );
+        ASSERT_TRUE( closedWith == rows );
+    }
+}
+
+TEST(PlaybackFrameHandoff, AHeldFrameIsWrittenOnceAndNeverAfterItIsLetGo)
+{
+    playback_frame_handoff::Unrecorded<int, int> unrecorded;
+    int calls = 0;
+    const auto count = [&]( std::uint64_t, const int &, const int & ) { ++calls; };
+    const int frame = 1, context = 2;
+    unrecorded.writeTo( count );
+    ASSERT_EQ( 0, calls );
+    unrecorded.hold( 5, frame, context );
+    unrecorded.drop();
+    unrecorded.writeTo( count );
+    ASSERT_EQ( 0, calls );
+    // It is let go before the write runs, so a stop inside the write finds nothing.
+    unrecorded.hold( 5, frame, context );
+    unrecorded.writeTo( [&]( std::uint64_t display, const int &f, const int &c ) {
+        ASSERT_TRUE( display == 5 && &f == &frame && &c == &context );
+        ++calls;
+        unrecorded.writeTo( count );
+    } );
+    unrecorded.writeTo( count );
+    ASSERT_EQ( 1, calls );
 }
 
 TEST(PlaybackFrameHandoff, DisabledAndLaterSessionsNeverInheritRecords)
@@ -69,7 +145,7 @@ TEST(PlaybackFrameHandoff, BoundedBatchesKeepLargeSerialsAndExposeOverflow)
     const auto first = trace.batch( 0 );
     ASSERT_TRUE( first.find( "18446744073709551615," ) == 0 );
     ASSERT_EQ( 7, std::count( first.begin(), first.end(), ';' ) );
-    ASSERT_EQ( std::string("17,51,51,48,1808,2268,904,1134,2,4,-1,1,0"), trace.batch( Recorder::limit - 1 ) );
+    ASSERT_EQ( std::string("17,51,51,48,1808,2268,904,1134,2,4,-1,1,0,0"), trace.batch( Recorder::limit - 1 ) );
     ASSERT_TRUE( trace.batch( Recorder::limit ).empty() );
 }
 
