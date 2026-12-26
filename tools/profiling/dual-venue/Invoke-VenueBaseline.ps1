@@ -81,6 +81,11 @@ $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force -DisableNameChecking
+# VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r1 fix iteration (adversary f933a521 A4 sibling): importing the shared preflight removes every git trace and Git for Windows stream
+# redirect target (GIT_TRACE*, GIT_REDIRECT_*) from this process before its git fetch and rev-parse, so no git here (or in the chain it starts) writes into a leg spec
+# r2 (adversary 3be107bf A10): -Force and an explicit scrub, so a session that already loaded the module (where a plain import re-ran nothing) is scrubbed on EVERY run
+Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking
+Set-VenueGitTraceOff $null
 
 $StandardLegs = @('legs\m16-1243-look.json', 'legs\m16-1243-display-fullscreen-s1.json')
 $StandardBackends = @('cuda', 'cpu')
@@ -130,6 +135,7 @@ function Invoke-BoundedChild([string[]]$ArgList, [int]$Sec) {
     $psi = [Diagnostics.ProcessStartInfo]::new($pwshExe)
     foreach ($a in $ArgList) { [void]$psi.ArgumentList.Add($a) }
     $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true; $psi.CreateNoWindow = $true
+    Set-VenueGitTraceOff $psi.Environment   # r5 (adversary 1e878d90 A8): the child's OWN environment block carries no git trace or redirect target
     $p = [Diagnostics.Process]::Start($psi)
     $p.StandardInput.Close()
     $outTask = $p.StandardOutput.ReadToEndAsync(); [void]$p.StandardError.ReadToEndAsync()
@@ -282,6 +288,7 @@ function Invoke-BoundedFetch {
     $psi = [Diagnostics.ProcessStartInfo]::new($GitExe)
     foreach ($a in @('-C', $repo, 'fetch', '--quiet', 'fork', 'master')) { [void]$psi.ArgumentList.Add($a) }
     $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true; $psi.CreateNoWindow = $true
+    Set-VenueGitTraceOff $psi.Environment   # r5 (adversary 1e878d90 A8): the child's OWN environment block carries no git trace or redirect target
     $p = [Diagnostics.Process]::Start($psi)
     $startedAt = try { $p.StartTime } catch { $null }
     $p.StandardInput.Close()
@@ -298,8 +305,10 @@ if (-not $commit) {
         $fetchKill = try { Invoke-BoundedFetch } catch { $null }
         if ($fetchKill) { Stop-Baseline 'FETCH_TIMEOUT' "git fetch fork master was still running at the $MaxTotalSec s cap; $(Format-Termination $fetchKill)" }
     }
-    $ref = (& git -C $repo rev-parse --verify --quiet 'refs/remotes/fork/master^{commit}' 2>$null)
-    if ($LASTEXITCODE -ne 0 -or [string]$ref -cnotmatch '^[0-9a-f]{40}$') { Stop-Baseline 'SOURCE_COMMIT_UNRESOLVED' 'refs/remotes/fork/master does not resolve; pass -SourceCommit <40-hex> or fetch fork' }
+    # r5 (adversary 1e878d90 A8): Get-DvGitFirstLine (DualVenueRunner.psm1): a per-child environment with no GIT_TRACE
+    $refGit = Get-DvGitFirstLine -RepoRoot $repo -GitArgs @('rev-parse', '--verify', '--quiet', 'refs/remotes/fork/master^{commit}')
+    $ref = $refGit.line
+    if ($refGit.exitCode -ne 0 -or [string]$ref -cnotmatch '^[0-9a-f]{40}$') { Stop-Baseline 'SOURCE_COMMIT_UNRESOLVED' 'refs/remotes/fork/master does not resolve; pass -SourceCommit <40-hex> or fetch fork' }
     $commit = [string]$ref
 }
 
@@ -381,6 +390,7 @@ function Invoke-BoundedChain([string]$Backend) {
     $psi = [Diagnostics.ProcessStartInfo]::new($pwshExe)
     foreach ($a in (Get-ChainArgs $Backend $chainRun $manifest)) { [void]$psi.ArgumentList.Add($a) }
     $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true; $psi.CreateNoWindow = $true
+    Set-VenueGitTraceOff $psi.Environment   # r5 (adversary 1e878d90 A8): the child's OWN environment block carries no git trace or redirect target
     $p = [Diagnostics.Process]::Start($psi)
     $startedAt = try { $p.StartTime } catch { $null }
     $p.StandardInput.Close()

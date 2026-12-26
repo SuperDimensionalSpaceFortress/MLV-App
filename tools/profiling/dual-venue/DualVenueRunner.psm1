@@ -285,13 +285,29 @@ function Get-DvJobNative {
                          @('CreateProcessW', [bool], @([IntPtr], [IntPtr], [IntPtr], [IntPtr], [bool], [uint32], [IntPtr], [IntPtr], [IntPtr], [IntPtr])),
                          @('CreatePipe', [bool], @([IntPtr].MakeByRefType(), [IntPtr].MakeByRefType(), [IntPtr], [uint32])),
                          @('SetHandleInformation', [bool], @([IntPtr], [uint32], [uint32])), @('ResumeThread', [uint32], @([IntPtr])),
-                         @('GetExitCodeProcess', [bool], @([IntPtr], [uint32].MakeByRefType())))) {
+                         @('GetExitCodeProcess', [bool], @([IntPtr], [uint32].MakeByRefType())),
+                         @('SetInformationJobObject', [bool], @([IntPtr], [int], [IntPtr], [uint32])))) {
             $m = $tb.DefinePInvokeMethod($s[0], 'kernel32.dll', 'Public, Static, PinvokeImpl', 'Standard', $s[1], [Type[]]$s[2], 'Winapi', 'Unicode')
             $m.SetImplementationFlags('PreserveSig')
         }
         $script:DvJobNative = $tb.CreateType()
     } catch { $script:DvJobNative = $null }
     $script:DvJobNative
+}
+
+function Set-DvJobKillOnClose {
+    # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r5 (adversary e4834b37 A4): JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE on $Job, so every process in it is terminated when its LAST handle
+    # closes, including when this process exits or dies without running any cleanup. JOBOBJECT_EXTENDED_LIMIT_INFORMATION (x64: 144 bytes, LimitFlags at offset 16) through
+    # SetInformationJobObject class 9. $true when set; $false on any failure (64-bit only, as the rest of this native layer).
+    param([Parameter(Mandatory)]$Native, [Parameter(Mandatory)][IntPtr]$Job)
+    if ([IntPtr]::Size -ne 8 -or $null -eq $Native -or $Job -eq [IntPtr]::Zero) { return $false }
+    $m = [Runtime.InteropServices.Marshal]
+    $p = $m::AllocHGlobal(144)
+    try {
+        $m::Copy([byte[]]::new(144), 0, $p, 144)
+        $m::WriteInt32($p, 16, 0x2000)
+        [bool]$Native::SetInformationJobObject($Job, 9, $p, [uint32]144)
+    } finally { $m::FreeHGlobal($p) }
 }
 
 function Stop-DvGitCall {
@@ -399,8 +415,9 @@ function Start-DvGitInJob {
     $created = $false
     $step = 'DV_GIT_START_FAILED'   # the token a throw is reported under once the child exists
     $proc = $null; $outStream = $null; $errStream = $null
+    $lockTaken = $false
     try {
-        $alloc = { param([int]$n) $p = $m::AllocHGlobal($n); $m::Copy([byte[]]::new($n), 0, $p, $n); $mem.Add($p); $p }
+        $alloc ={ param([int]$n) $p = $m::AllocHGlobal($n); $m::Copy([byte[]]::new($n), 0, $p, $n); $mem.Add($p); $p }
         $sa = & $alloc 24
         $m::WriteInt32($sa, 0, 24); $m::WriteInt32($sa, 16, 1)   # SECURITY_ATTRIBUTES { nLength = 24; bInheritHandle = TRUE }
         $pipe = {
@@ -423,14 +440,33 @@ function Start-DvGitInJob {
         $envText = (($keys | ForEach-Object { $_ + '=' + $Psi.Environment[$_] }) -join "`0") + "`0`0"
         $cmdPtr = $m::StringToHGlobalUni($cmd); $mem.Add($cmdPtr)
         $envPtr = $m::StringToHGlobalUni($envText); $mem.Add($envPtr)
+        # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r5 (adversary e4834b37 A3/A4): a caller's creation lock (the discovery kill handle) is held from BEFORE the child is
+        # created until this function returns (the start gate has joined it to the caller's job by then), so the caller cannot answer, and its process cannot leave
+        # by that answer, while a child exists that no job holds yet (measured: an abandoned worker inside CreateProcessW at process exit left a SUSPENDED shim in no
+        # job). A caller that has already answered ('stopped') gets no child at all. Released in the finally below.
+        if ($null -ne $script:DvCreateLock) {
+            [Threading.Monitor]::Enter($script:DvCreateLock); $lockTaken = $true
+            if ($script:DvCreateLock['stopped']) { throw 'the caller answered before this git was created' }
+        }
         # CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, the parent's current directory, handles inherited (as Process.Start does).
         if (-not (Resolve-DvNativeResult 'CreateProcessW' $(if (Test-DvNativeSkipped 'CreateProcessW') { $false } else { $Native::CreateProcessW([IntPtr]::Zero, $cmdPtr, [IntPtr]::Zero, [IntPtr]::Zero, $true, [uint32](0x4 -bor 0x400 -bor 0x08000000), $envPtr, [IntPtr]::Zero, $si, $pi) }))) { throw 'CreateProcessW failed' }
         $suspendedProcess = $m::ReadIntPtr($pi, 0); $suspendedThread = $m::ReadIntPtr($pi, 8); $childPid = $m::ReadInt32($pi, 16)
         $created = $true
+        # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r5 (adversary e4834b37 A4): a caller that requires a contained start (DvRequireSuspendedStart) puts the child in this
+        # call's job (Invoke-DvGit made it KILL_ON_JOB_CLOSE) the moment it exists, BEFORE anything else runs: a worker abandoned between the creation and the
+        # assignment (its process exiting under it) left the child SUSPENDED in no job, outliving every answer and holding every inheritable handle (measured: two
+        # suspended cmd.exe shims after the r4 wall-step row, holding the test's stdout pipe)
+        $assignedEarly = $false
+        if ($script:DvRequireSuspendedStart) {
+            $step = 'DV_GIT_JOB_ASSIGN_FAILED'
+            if (-not (Resolve-DvNativeResult 'AssignProcessToJobObject' $(if (Test-DvNativeSkipped 'AssignProcessToJobObject') { $false } else { $Native::AssignProcessToJobObject($Job, $suspendedProcess) }))) { throw 'AssignProcessToJobObject returned false' }
+            $assignedEarly = $true
+            $step = 'DV_GIT_START_FAILED'
+        }
         $proc = [System.Diagnostics.Process]::GetProcessById($childPid)
         if ($null -ne $script:DvStartGate) { [void](& $script:DvStartGate) }   # r3 (adversary A2 on 2670eaa9): a hook's output never joins the start object this function returns
         $step = 'DV_GIT_JOB_ASSIGN_FAILED'
-        if (-not (Resolve-DvNativeResult 'AssignProcessToJobObject' $(if (Test-DvNativeSkipped 'AssignProcessToJobObject') { $false } else { $Native::AssignProcessToJobObject($Job, $suspendedProcess) }))) { throw 'AssignProcessToJobObject returned false' }
+        if (-not $assignedEarly -and -not (Resolve-DvNativeResult 'AssignProcessToJobObject' $(if (Test-DvNativeSkipped 'AssignProcessToJobObject') { $false } else { $Native::AssignProcessToJobObject($Job, $suspendedProcess) }))) { throw 'AssignProcessToJobObject returned false' }
         if ($null -ne $BeforeResume) {
             $step = 'DV_GIT_RESUME_REFUSED'
             if ($BeforeResume.GetType().FullName -cne 'System.Management.Automation.ScriptBlock') { throw 'the resume check is not a script block' }
@@ -473,6 +509,7 @@ function Start-DvGitInJob {
         if ($suspendedThread -ne [IntPtr]::Zero) { [void]$Native::CloseHandle($suspendedThread) }
         if ($suspendedProcess -ne [IntPtr]::Zero) { [void]$Native::CloseHandle($suspendedProcess) }
         foreach ($p in $mem) { $m::FreeHGlobal($p) }
+        if ($lockTaken) { [Threading.Monitor]::Exit($script:DvCreateLock) }
     }
 }
 
@@ -500,6 +537,13 @@ $script:DvGitNewSink = { [IO.MemoryStream]::new() }
 # nothing it was handed): a test sets it inside the module scope to count the gits a call runs. (r4, CI on c7ec3ab8: dropping the caller's GIT_TRACE left the spawn-count
 # tests of tools/repo_hygiene/test_dual_venue_git_calls.py with no trace, and the "no git ran" ones passing vacuously.)
 $script:DvGitTraceFile = ''
+# VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r5 (adversary e4834b37 A3): $true = a git may ONLY run started suspended inside this call's job (Start-DvGitInJob); the
+# Process.Start fallback (no job, a native start failure before the child exists, or 32-bit) is refused typed (DV_GIT_START_UNCONTAINED, exit -1) instead of running git
+# before any start gate can contain it. Module-private and $false by default; the strip-folder discovery worker sets it in its own module instance while the caller holds a
+# kill job (VenueLegSpecPreflight.psm1 Get-VenueLegDefaultStripDir).
+$script:DvRequireSuspendedStart = $false
+# r5: $null in production; the discovery worker sets it to its caller's kill handle (a hashtable with a 'stopped' key) -- see Start-DvGitInJob
+$script:DvCreateLock = $null
 
 function Invoke-DvGit {
     # Run git in $RepoRoot; returns exit code, stdout BYTES (a blob must not be re-encoded or newline-translated) and stderr.
@@ -543,6 +587,11 @@ function Invoke-DvGit {
             $job = $native::CreateJobObjectW([IntPtr]::Zero, [IntPtr]::Zero)
             if ($job -ne [IntPtr]::Zero) { $script:DvJobsOpened++ }
         }
+        # r5 (adversary e4834b37 A4): a caller that requires containment gets a KILL_ON_JOB_CLOSE job (whatever this process does next, closing or losing the last
+        # handle ends git and everything it started); one that cannot be set is refused typed (fail closed), never a job a crash can leave running
+        if ($script:DvRequireSuspendedStart -and $job -ne [IntPtr]::Zero -and -not (Set-DvJobKillOnClose -Native $native -Job $job)) {
+            return [pscustomobject]@{ exitCode = -1; bytes = [byte[]]@(); stderr = "DV_GIT_START_UNCONTAINED the call's job could not be made kill-on-close: git $($GitArgs -join ' ')" }
+        }
         # CI-FLAKE-DV-GIT-PIPE-STRAGGLER-KILL-1: on Windows git is started suspended and resumed only once it is in the job (Start-DvGitInJob),
         # so everything it starts is in the job. Process.Start and then Assign (the fallback below) left a window in which a child escaped it.
         $started = $(if ($job -ne [IntPtr]::Zero) { Start-DvGitInJob -Native $native -Job $job -Psi $psi })
@@ -557,6 +606,9 @@ function Invoke-DvGit {
             $outStream = $started.Out
             $errTask = $started.Err.ReadToEndAsync()
         } else {
+            # r5 (adversary e4834b37 A3): fail closed for a caller that requires containment: Process.Start runs git BEFORE the start gate could join it to the
+            # caller's kill job, so a caller that answers in that window would leave it running
+            if ($script:DvRequireSuspendedStart) { return [pscustomobject]@{ exitCode = -1; bytes = [byte[]]@(); stderr = "DV_GIT_START_UNCONTAINED git could not be started suspended inside a job and this caller refuses an uncontained start: git $($GitArgs -join ' ')" } }
             try { $proc = [System.Diagnostics.Process]::Start($psi) }
             catch { return [pscustomobject]@{ exitCode = -1; bytes = [byte[]]@(); stderr = "DV_GIT_START_FAILED git could not be started: $($_.Exception.Message)" } }
             if ($null -ne $script:DvStartGate) { [void](& $script:DvStartGate) }
@@ -611,6 +663,25 @@ function Invoke-DvGit {
         # r2 (opus): the counter moves only on CloseHandle's own true return, so a build that drops the call can no longer pass the open = closed pin.
         if ($job -ne [IntPtr]::Zero -and $native::CloseHandle($job)) { $script:DvJobsClosed++ }
     }
+}
+
+function Get-DvGitFirstLine {
+    # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r5 (adversary e4834b37 A1): the ONE reading of a one-line git answer that the leg (Invoke-VenueLeg.ps1) and the strip-folder
+    # discovery worker (VenueLegSpecPreflight.psm1 Get-VenueLegDefaultStripDir) both use: the stdout BYTES Invoke-DvGit read, decoded as UTF-8 (how git writes a path),
+    # first line. A bare `& git` was decoded by PowerShell with [Console]::OutputEncoding (CP437 on a console host: byte 0x82 read as an e-acute where the worker read
+    # U+FFFD), so the two named different folders. -Executable '' = the first application named git on PATH (what a bare `& git` runs).
+    # r5 (adversary 1e878d90 A8): and the git's environment is its OWN block (Invoke-DvGit drops GIT_TRACE* and GIT_REDIRECT_* from the child's copy), so a GIT_TRACE that
+    # another runspace of the process sets after the leg's process-wide scrub never reaches the git.
+    param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][string[]]$GitArgs, [string]$Executable = '')
+    if ([string]::IsNullOrEmpty($Executable)) {
+        $found = @(Get-Command -Name 'git' -CommandType Application -ErrorAction Ignore)
+        if ($found.Count -eq 0) { return [pscustomobject]@{ exitCode = -1; line = ''; stderr = 'DV_GIT_START_FAILED no application named git on PATH' } }
+        $Executable = [string]$found[0].Source
+    }
+    $was = $script:DvGitExecutable
+    $script:DvGitExecutable = $Executable
+    try { $r = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs $GitArgs } finally { $script:DvGitExecutable = $was }
+    [pscustomobject]@{ exitCode = [int]$r.exitCode; line = [string](([Text.Encoding]::UTF8.GetString([byte[]]$r.bytes) -split "`r?`n")[0]); stderr = [string]$r.stderr }
 }
 
 function Get-DvCommittedFile {
@@ -10644,4 +10715,4 @@ Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, 
     Get-DvPlaybackEvidence, ConvertFrom-DvRunLogBytes, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvDefaultPlaybackTeamPartition, Get-DvPlaybackDebayerEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
     New-DvHealthProbeJobText, ConvertFrom-DvProbeStdout,
     Get-DvResultToken, Resolve-DvJobOutcome, Get-DvExportEvidence, Get-DvExportOutcome, Test-DvCriteria, Get-DvPresentMonGapVerdict, Get-DvVerbatimMetrics, Get-DvCriteriaMetrics, Get-DvTailVisualEvidence, ConvertFrom-DvStrictJsonBytes, Get-DvTailCreditDetail, New-DvReceipt, Write-DvReceipt, Get-DvAcceptanceVerdict, Get-DvStoredPlaybackFieldProblems,
-    Read-DvReceiptDisplayPath, New-DvDisplayPathBlock, New-DvDisplayStateProbeText, ConvertTo-DvEscapedText
+    Read-DvReceiptDisplayPath, New-DvDisplayPathBlock, New-DvDisplayStateProbeText, ConvertTo-DvEscapedText, Get-DvGitFirstLine
