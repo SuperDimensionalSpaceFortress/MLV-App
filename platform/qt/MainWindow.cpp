@@ -2908,8 +2908,8 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     QLoggingCategory::setFilterRules(QStringLiteral("qt.network.ssl=false"));
 #endif
 
-    // PLAYBACK-FRAME-HANDOFF-LAND-1 r15: before any thread renders, and only when the record can be written (the condition of
-    // m_playbackHandoffs.begin()). While it is off no thread touches the observation state
+    // PLAYBACK-FRAME-HANDOFF-LAND-1 r15: before any thread renders, and only when the record can be written, so with the frame
+    // telemetry on as well. While it is off no thread touches the observation state
     mlvSetCpuDebayerObservation( playbackSmokeFrameTelemetryEnabled() && playback_frame_handoff::requested() );
 
     //Set Render Thread
