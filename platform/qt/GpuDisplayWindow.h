@@ -217,6 +217,9 @@ public:
      * presentationSerial >= serial that its paintGL() has not drawn yet (a deferred paint still to come). False when no
      * window is active, serial is 0, or this window was never handed that frame. */
     static bool paintPendingForSerialIfActive(quint64 serial);
+    /* EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 fix iteration 1: mlv_stage_timing_now() at which the active window took \a serial
+     * as its pending presentation (0 when no active window holds that serial). GUI-thread only. */
+    static double pendingSerialSubmitStageTimeIfActive(quint64 serial);
     /* Same, after first painting a pending frame synchronously (paintGL() + swap, the grab idiom without its
      * readback) when one is waiting on Qt's deferred update(); a frame already painted is not painted again.
      * GUI-thread only. */
@@ -572,6 +575,9 @@ private:
     std::vector<uint16_t> m_rgb16UploadScratch;
     quint64 m_pendingPresentationSerial;
     bool m_pendingPresentationSerialValid;
+    // EVERY-FRAME-PREP-PENDING-OVERWRITE-1 r2 fix iteration 1 (adversary A2/A8): mlv_stage_timing_now() when the window took
+    // m_pendingPresentationSerial -- the actual hand-off on the deferred route, where the presenter can return much later
+    double m_pendingPresentationSerialStageTime = 0.0;
     quint64 m_presentedSerial;
     bool m_presentedSerialValid;
     // HFR-NATIVE-60FPS-FULLRES-1 r30 (adversary A1 on 71104385): the serial last put ON SCREEN -- a paintGL outside an offscreen scope,

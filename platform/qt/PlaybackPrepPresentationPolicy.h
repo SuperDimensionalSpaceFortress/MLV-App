@@ -4,12 +4,24 @@
 #include <cstddef>
 #include <cstdint>
 
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1: \a everyFrame is the task's own flag (PlaybackPrepTask::everyFrame, set on the GUI thread
+// when Play runs with Drop Frame OFF). An every-frame task is a frame drawFrameReady accepted: it computes even when a newer serial
+// was requested since (it is presented in order, never skipped). A stale presentation generation still drops it. Drop Frame ON
+// (false, the default the 4-argument callers get) keeps latest-serial conflation.
 inline bool playbackPrepTaskShouldCompute( uint64_t taskSerial,
                                            uint64_t latestSerial,
                                            uint64_t taskGeneration,
-                                           uint64_t activeGeneration )
+                                           uint64_t activeGeneration,
+                                           bool everyFrame = false )
 {
-    return taskSerial == latestSerial && taskGeneration == activeGeneration;
+    return ( everyFrame || taskSerial == latestSerial ) && taskGeneration == activeGeneration;
+}
+
+// EVERY-FRAME-PREP-PENDING-OVERWRITE-1: whether a completed result replaces the results the GUI has not consumed yet. A Drop Frame
+// ON result does (latest wins); an every-frame result is queued behind them and they are presented first, in order.
+inline bool playbackPrepResultReplacesUnconsumed( bool everyFrame )
+{
+    return !everyFrame;
 }
 
 inline bool playbackPrepCompletedResultShouldPresent( uint64_t taskGeneration,
