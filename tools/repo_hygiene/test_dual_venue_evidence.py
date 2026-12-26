@@ -26110,8 +26110,65 @@ class TeamPartitionEvidenceTests(unittest.TestCase):
         fields = ("" if workers is None else f" worker_threads_last={workers}") + ("" if openmp is None else f" openmp_threads_last={openmp}") + tail
         return cls.log(*records, start=cls.START).replace("presented_frames=600", "presented_frames=600" + fields)
 
+    # r2 (adversary 79d5ea35 A1): the pin is believed only when the job's summary.json says it applied it to the app
+    APPLIED = {"benchAffinityApplied": True}
+
+    def job_verdicts(self, cases: list) -> list:
+        """(spec, log, the job's summary.json or None) cases through the reader, one pwsh."""
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps([{"spec": spec, "log": log, "summary": summary} for spec, log, summary in cases]), encoding="utf-8")
+            proc, out = run_pwsh_json("$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
+                                      "@($cases | ForEach-Object { Get-DvTeamPartitionEvidence -Spec $_.spec -LogText ([string]$_.log) -Summary $_.summary }) | ConvertTo-Json -Compress -Depth 5 -AsArray",
+                                      DVE_CASES=str(path))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(len(out), len(cases), proc.stdout + proc.stderr)
+        return out
+
     def assert_counts(self, v: dict, observed: str | None) -> None:
         self.assertEqual((v["observed"], v["verdict"], v["blocks"], v["reason"]), (observed, "NOT_REQUESTED", False, None), v)
+
+    def test_a1_a_pin_the_job_does_not_show_applied_excuses_no_smaller_team(self) -> None:
+        # adversary A1 on 79d5ea35, its input: mask 0x80000 names a CPU an eight-CPU host does not have, the job's affinity call fails, the run goes on unpinned
+        # and OMP_NUM_THREADS_ALL=1 cuts every team to one thread; the named mask must not lower the floor to one
+        spec = {"generatorArgs": {"benchAffinityMask": "0x80000", "corePartitionHelperMask": "0x2", "corePartitionTelemetry": True}}
+        record = self.record("off", "0", "0", cores="4", pointwise="2", logical="8")
+        for log, observed in ((self.summary_log(openmp=1, workers=4), None), (self.log(record, workers="8").replace("presented_frames=600", "presented_frames=600 worker_threads_last=4 openmp_threads_last=1"), "off")):
+            with self.subTest(record=observed):
+                v = self.verdict(spec, log)
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), (observed, "NOT_HONOURED", True), v)
+                self.assertIn("openmp_threads_last=1", v["reason"])
+        log = self.summary_log(openmp=12, workers=16)
+        unproven = (None, {}, {"benchAffinityApplied": False}, {"benchAffinityApplied": None}, {"benchAffinityApplied": "true"}, {"benchAffinityApplied": "False"},
+                    {"benchAffinityApplied": 1}, {"benchAffinityApplied": [True]}, {"benchAffinityRequested": "0x00FFF"})
+        for summary, v in zip(unproven, self.job_verdicts([(self.PINNED12, log, summary) for summary in unproven]), strict=True):
+            with self.subTest(summary=summary):
+                self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+                self.assertIn("benchAffinityApplied", v["reason"])
+        self.assert_counts(self.job_verdicts([(self.PINNED12, log, self.APPLIED)])[0], None)
+
+    def test_a3_a_mask_the_reader_refuses_never_passes_the_leg_shape_check(self) -> None:
+        # adversary A3 on 79d5ea35: preflight and generation accepted "", null, [] and ["0x00FFF"], and the collector refused the run after it had used a venue
+        bad = ("", None, [], ["0x00FFF"], "0x0", "FFF", 4095, "0x100000", "0xFFF\n", True)
+        good = ("0x1", "0x00FFF", "0XfF000")
+        specs = [{"generatorArgs": {"benchAffinityMask": mask}} for mask in (*bad, *good)] + [{"generatorArgs": {}}, {}]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "specs.json"
+            path.write_text(json.dumps(specs), encoding="utf-8")
+            proc, out = run_pwsh_json("$specs = Get-Content -Raw -LiteralPath $env:DVE_SPECS -Encoding utf8 | ConvertFrom-Json\n"
+                                      "@($specs | ForEach-Object { [string](Get-DvLegSpecShapeRefusal -Spec $_) }) | ConvertTo-Json -Compress -AsArray", DVE_SPECS=str(path))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for spec, refusal in zip(specs, out, strict=True):
+            with self.subTest(spec=spec):
+                if spec.get("generatorArgs", {}).get("benchAffinityMask", "0x1") in good:
+                    self.assertEqual(refusal, "")
+                else:
+                    self.assertIn("generatorArgs.benchAffinityMask", refusal)
+
+    def test_a5_a_worker_count_below_one_is_no_baseline(self) -> None:
+        for workers in (0, -1):
+            with self.subTest(workers=workers):
+                self.assert_cut(self.verdict({}, self.summary_log(openmp=1, workers=workers)), None, "openmp_threads_last=1", f"worker_threads_last={workers}", pinned=None)
 
     def assert_cut(self, v: dict, observed: str | None, *names: str, pinned: int | None) -> None:
         self.assertEqual((v["observed"], v["verdict"], v["blocks"]), (observed, "NOT_HONOURED", True), v)
@@ -26136,13 +26193,14 @@ class TeamPartitionEvidenceTests(unittest.TestCase):
                 self.assert_counts(self.verdict(spec, self.summary_log(**fields)), None)
 
     def test_no_record_a_leg_pinned_to_12_with_a_team_of_12_and_16_workers_counts(self) -> None:
-        self.assert_counts(self.verdict(self.PINNED12, self.summary_log(openmp=12, workers=16)), None)
-        # the committed pinned leg's own spec, not a copy of its mask
+        # the committed pinned leg's own spec beside the literal, not only a copy of its mask
         leg = json.loads((DV / "legs" / "m16-1243-partition-b1-pcore-unpaced-windowed-s1.json").read_text(encoding="utf-8"))
-        self.assert_counts(self.verdict(leg, self.summary_log(openmp=12, workers=16)), None)
+        log = self.summary_log(openmp=12, workers=16)
+        for v in self.job_verdicts([(self.PINNED12, log, self.APPLIED), (leg, log, self.APPLIED)]):
+            self.assert_counts(v, None)
 
     def test_no_record_a_leg_pinned_to_12_with_a_team_of_1_is_refused(self) -> None:
-        v = self.verdict(self.PINNED12, self.summary_log(openmp=1, workers=16))
+        v = self.job_verdicts([(self.PINNED12, self.summary_log(openmp=1, workers=16), self.APPLIED)])[0]
         self.assert_cut(v, None, "openmp_threads_last=1", "worker_threads_last=16", pinned=12)
 
     def test_a_named_but_unreadable_mask_is_refused_and_never_read_as_no_pin(self) -> None:
@@ -26159,11 +26217,11 @@ class TeamPartitionEvidenceTests(unittest.TestCase):
 
     def test_record_a_leg_pinned_to_12_with_a_team_of_12_and_a_recon_count_of_16_counts(self) -> None:
         record = self.record("off", "0", "0", cores="16", pointwise="16", logical="32")
-        self.assert_counts(self.verdict(self.PINNED12, self.summary_log(record, openmp=12, workers=16)), "off")
+        self.assert_counts(self.job_verdicts([(self.PINNED12, self.summary_log(record, openmp=12, workers=16), self.APPLIED)])[0], "off")
 
     def test_record_a_leg_pinned_to_12_with_a_team_of_1_is_refused(self) -> None:
         record = self.record("off", "0", "0", cores="16", pointwise="16", logical="32")
-        v = self.verdict(self.PINNED12, self.summary_log(record, openmp=1, workers=16))
+        v = self.job_verdicts([(self.PINNED12, self.summary_log(record, openmp=1, workers=16), self.APPLIED)])[0]
         self.assert_cut(v, "off", "openmp_threads_last=1", "recon_cpu_cores 16", pinned=12)
 
     def test_record_a_lower_team_without_a_pin_is_refused(self) -> None:
@@ -26201,18 +26259,17 @@ class TeamPartitionEvidenceTests(unittest.TestCase):
             pinned = None if mask is None else bin(int(mask[2:], 16)).count("1")
             for _ in range(12):
                 expected = rng.choice((1, 2, 6, 12, 16, 20))
-                floor = expected if pinned is None else min(expected, pinned)
+                applied = rng.choice((True, True, True, False, None))
+                floor = min(expected, pinned) if pinned is not None and applied is True else expected
                 team = rng.choice((max(0, floor - 1), floor, floor + 1, rng.randrange(0, 25)))
                 record = self.record("off", "0", "0", cores=str(expected), pointwise=str(expected), logical="32")
                 for log in (self.summary_log(openmp=team, workers=expected), self.summary_log(record, openmp=team, workers=expected)):
-                    cases.append((spec, log))
-                    wants.append((team < floor, mask, expected, team))
+                    cases.append((spec, log, None if applied is None else {"benchAffinityApplied": applied}))
+                    wants.append((team < floor, mask, applied, expected, team))
         self.assertGreater(sum(w[0] for w in wants), 100)
         self.assertGreater(sum(not w[0] for w in wants), 200)
-        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", cases)
-        self.assertIsNotNone(out, proc.stdout + proc.stderr)
-        for (blocks, mask, expected, team), v in zip(wants, out, strict=True):
-            with self.subTest(mask=mask, expected=expected, team=team):
+        for (blocks, mask, applied, expected, team), v in zip(wants, self.job_verdicts(cases), strict=True):
+            with self.subTest(mask=mask, applied=applied, expected=expected, team=team):
                 self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED" if blocks else "NOT_REQUESTED", blocks), v)
 
 
