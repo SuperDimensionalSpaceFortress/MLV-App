@@ -78,13 +78,15 @@ void BatchLogger::err(const QString &line)
     e.flush();
 
     /* --progress-json: typed problems are events too (the help text and other stderr prose are not). r8 (adversary
-     * 1b65e7a6 A4): so is a rendered clip's cancellation record, which is written to stderr.
+     * 1b65e7a6 A4): so is a rendered clip's cancellation record, which is written to stderr, and the record of a forced
+     * dual ISO render that stopped because a frame did not merge.
      * r9 (adversary 646e6838 A2, card BATCHLOG-CONTROL-CHAR-1): one err() call is ONE record, and it reaches the record
      * sink whole. A line break inside it (a POSIX clip name or path) is the record's own text: it is never cut there, so
      * the record keeps its fields, and never split there, so text after it can never become an event of its own. */
     if( s_recordSink
      && ( line.startsWith( QStringLiteral("[BATCH] ERROR") ) || line.startsWith( QStringLiteral("[BATCH] WARNING") )
-       || line.startsWith( QStringLiteral("[BATCH] RENDER_CANCELLED ") ) ) )
+       || line.startsWith( QStringLiteral("[BATCH] RENDER_CANCELLED ") )
+       || line.startsWith( QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED ") ) ) )
     {
         s_recordSink(line);
     }

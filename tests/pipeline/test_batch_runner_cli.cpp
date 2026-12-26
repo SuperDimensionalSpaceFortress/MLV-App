@@ -10,6 +10,7 @@
 #include "../../src/batch/RawLevelsValidator.h"
 #include "../../src/batch/ReceiptApplier.h"
 #include "../../src/batch/ReceiptLoader.h"
+#include "../../src/batch/ReceiptSafety.h"
 #include "../../src/batch/WorkerThreadCount.h"
 #include "../../platform/qt/ReceiptSettings.h"
 #include "../../src/dng/dng.h"
@@ -18,6 +19,7 @@ extern "C" {
 }
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
+#include "live_display_meter.h"
 
 #include <QByteArray>
 #include <QCommandLineParser>
@@ -31,9 +33,12 @@ extern "C" {
 #include <QList>
 #include <QLockFile>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QStringList>
 #include <QTemporaryDir>
 
+#include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -930,10 +935,13 @@ TEST(BatchRunnerCli, ACancellationRecordAndALogWarningReachTheProgressSink)
     s_sinkLines.clear();
     BatchLogger::setProgressSink(&captureSinkLine, &captureSinkLine);
     BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED A frames=1/2 partial_removed=none\n"));
+    /* BATCH-FORCED-DUAL-ISO-METER-CALIBRATION-1: and the record of a render stopped by a frame that did not merge */
+    BatchLogger::err(QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED A frames=1/2 partial_removed=none\n"));
     BatchLogger::err(QStringLiteral("usage prose on stderr\n"));
     BatchLogger::setProgressSink(nullptr, nullptr);
-    ASSERT_EQ(1, (int)s_sinkLines.size());
+    ASSERT_EQ(2, (int)s_sinkLines.size());
     ASSERT_TRUE(s_sinkLines.first().startsWith(QStringLiteral("[BATCH] RENDER_CANCELLED A frames=1/2 ")));
+    ASSERT_TRUE(s_sinkLines.last().startsWith(QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED A frames=1/2 ")));
 
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
@@ -947,14 +955,20 @@ TEST(BatchRunnerCli, ACancellationRecordAndALogWarningReachTheProgressSink)
 }
 
 namespace {
-/* r9: one RENDER_CANCELLED record through err() and the progress sink; the oracle is the values it was printed from. */
-QJsonObject cancellationEventOf(const QString &clip, bool knownClip, int frame, int total, const QString &partial)
+/* The two records of a rendered clip that stopped before its end, and the stage each event carries
+ * (BATCH-FORCED-DUAL-ISO-METER-CALIBRATION-1 added the second; both have the same fields and are read the same way). */
+struct StoppedRender { QString tag; std::string stage; };
+const StoppedRender kStoppedRenders[] = { { QStringLiteral("RENDER_CANCELLED"), "cancelled" },
+                                          { QStringLiteral("RENDER_DUAL_ISO_ABORTED"), "dual_iso_aborted" } };
+
+/* r9: one such record through err() and the progress sink; the oracle is the values it was printed from. */
+QJsonObject stoppedEventOf(const QString &tag, const QString &clip, bool knownClip, int frame, int total, const QString &partial)
 {
     BatchCliScope scope{QString()};
     BatchLogger::setProgressSink(&captureEvents, &captureRecord);
     if( knownClip ) BatchProgressJson::setCurrentClip(clip);
-    BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=%2/%3 partial_removed=%4\n")
-        .arg(clip, QString::number(frame), QString::number(total), partial));
+    BatchLogger::err(QStringLiteral("[BATCH] %1 %2 frames=%3/%4 partial_removed=%5\n")
+        .arg(tag, clip, QString::number(frame), QString::number(total), partial));
     if( s_events.size() != 1 ) return QJsonObject{ { QStringLiteral("eventCount"), (double)s_events.size() } };
     return s_events.first();
 }
@@ -974,13 +988,14 @@ TEST(BatchRunnerCli, ACancellationRecordWithALineBreakInTheClipReachesTheSinkWho
         /* r10 (adversary 30130349 A2): a clip that is, or ends with, a line break, so the record ends with the clip's
          * own text plus the logger's terminator; only the terminator goes */
         QStringLiteral("\n"), QStringLiteral("none\n") };
-    for( const QString &clip : clips )
+    for( const StoppedRender &stopped : kStoppedRenders )
+      for( const QString &clip : clips )
         for( const bool known : { true, false } )
             for( const QString &partial : { QStringLiteral("none"), QStringLiteral("/out/%1.mlvapp-partial.mp4").arg(clip) } )
             {
-                const QJsonObject o = cancellationEventOf(clip, known, 1, 2, partial);
+                const QJsonObject o = stoppedEventOf(stopped.tag, clip, known, 1, 2, partial);
                 ASSERT_EQ(std::string("render"), o.value(QStringLiteral("event")).toString().toStdString());
-                ASSERT_EQ(std::string("cancelled"), o.value(QStringLiteral("stage")).toString().toStdString());
+                ASSERT_EQ(stopped.stage, o.value(QStringLiteral("stage")).toString().toStdString());
                 ASSERT_EQ(clip.toStdString(), o.value(QStringLiteral("clip")).toString().toStdString());
                 ASSERT_EQ(1, o.value(QStringLiteral("frame")).toInt(-1));
                 ASSERT_EQ(2, o.value(QStringLiteral("total")).toInt(-1));
@@ -1000,7 +1015,9 @@ TEST(BatchRunnerCli, AGeneratedCancellationRecordMatchesItsOracle)
         QStringLiteral("\r\n"), QStringLiteral(" frames=1/2"), QStringLiteral(" partial_removed="), QStringLiteral("[BATCH] "),
         QStringLiteral("%1"), QStringLiteral("="), QStringLiteral("/"), QString::fromUtf8("\xc3\xa9"),
         QStringLiteral("none") /* r10 (adversary 30130349 A2): the partial_removed sentinel inside the clip */ };
-    std::mt19937 rng(965009u);
+    for( const StoppedRender &stopped : kStoppedRenders )
+    {
+    std::mt19937 rng(965009u); /* the same names and counts for both records */
     for( int round = 0; round < 400; ++round )
     {
         QString clip;
@@ -1010,15 +1027,16 @@ TEST(BatchRunnerCli, AGeneratedCancellationRecordMatchesItsOracle)
         const int frame = total == 0 ? 0 : (int)(rng() % (unsigned)(total + 1));
         const QString partial = rng() % 2u ? QStringLiteral("none") : QStringLiteral("/out/%1.mlvapp-partial.mov").arg(clip);
         const bool known = rng() % 2u;
-        const QJsonObject o = cancellationEventOf(clip, known, frame, total, partial);
+        const QJsonObject o = stoppedEventOf(stopped.tag, clip, known, frame, total, partial);
         ASSERT_EQ(std::string("render"), o.value(QStringLiteral("event")).toString().toStdString());
-        ASSERT_EQ(std::string("cancelled"), o.value(QStringLiteral("stage")).toString().toStdString());
+        ASSERT_EQ(stopped.stage, o.value(QStringLiteral("stage")).toString().toStdString());
         ASSERT_EQ(frame, o.value(QStringLiteral("frame")).toInt(-1));
         ASSERT_EQ(total, o.value(QStringLiteral("total")).toInt(-1));
         const bool exact = o.value(QStringLiteral("clip")).toString() == clip
                         && o.value(QStringLiteral("partial_removed")).toString() == partial;
         if( known ) ASSERT_TRUE(exact && !o.contains(QStringLiteral("clipAmbiguous")));
         else ASSERT_TRUE(exact || o.value(QStringLiteral("clipAmbiguous")).toBool());
+    }
     }
 }
 
@@ -2687,4 +2705,342 @@ TEST(BatchRunnerCli, R19_LookAssistExportAndResumePreserveFrozenLevels)
                                                     QStringLiteral("levels"), mlvObj, 1, 2, true, oracleBlack, oracleWhite, 2));
     ASSERT_TRUE(BatchRunner::postExportDngLevelsOk(out, QStringLiteral("levels"), mlvObj, 1, 2, true, oracleBlack, oracleWhite));
     freeMlvObject(mlvObj);
+}
+
+/* ---- BATCH-FORCED-DUAL-ISO-METER-CALIBRATION-1: forced HQ dual ISO through the rendered runner ---------------------- */
+
+namespace {
+bool writeBytes(const QString &path, const QByteArray &bytes)
+{
+    QFile f(path);
+    return f.open(QIODevice::WriteOnly | QIODevice::Truncate) && f.write(bytes) == bytes.size();
+}
+
+/* A stand-in for ffmpeg. The encode call starts with "-r <fps>": it reads the frames on stdin to the end and then has a
+ * number above 0 in encoder_read.txt beside it (bytes; lines on Windows). Any other call is a probe and ends at once with
+ * an error, so a render that is encoded whole ends in the runner's verification failure. Empty when the script cannot be
+ * written. */
+QString standInEncoder(const QTemporaryDir &dir)
+{
+#ifdef Q_OS_WIN
+    const QString path = QDir(dir.path()).filePath(QStringLiteral("encoder.cmd"));
+    const QByteArray script =
+        "@echo off\r\n"
+        "if not \"%~1\"==\"-r\" exit /b 1\r\n"
+        "\"%SystemRoot%\\System32\\find.exe\" /c /v \"\" >\"%~dp0encoder_read.txt\"\r\n"
+        "exit /b 0\r\n";
+#else
+    const QString path = QDir(dir.path()).filePath(QStringLiteral("encoder.sh"));
+    const QByteArray script = "#!/bin/sh\n[ \"$1\" = \"-r\" ] || exit 1\nexec wc -c >\"${0%/*}/encoder_read.txt\"\n";
+#endif
+    if( !writeBytes(path, script) ) return QString();
+    return QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner) ? path : QString();
+}
+
+/* The tracked HQ receipt with some of its elements changed. Empty when an element is not there exactly once. */
+QString forcedHqReceipt(const QTemporaryDir &dir, const QString &name, int ev, int black, int rawBlack, int rawWhite,
+                        bool lookAssist)
+{
+    QString xml = readText(repo_file_path(QStringLiteral("tests/fixtures/receipts/tiny_dual_iso_hq.marxml")));
+    const QList<QPair<QString, int>> values = {
+        { QStringLiteral("dualIsoForced"), 1 }, { QStringLiteral("dualIso"), 1 },
+        { QStringLiteral("dualIsoEvCorrection"), ev }, { QStringLiteral("dualIsoBlackDelta"), black },
+        { QStringLiteral("rawBlack"), rawBlack * 10 }, { QStringLiteral("rawWhite"), rawWhite },
+        { QStringLiteral("focusPixels"), 0 } };
+    for( const QPair<QString, int> &value : values )
+    {
+        const QRegularExpression element(QStringLiteral("<%1>[^<]*</%1>").arg(value.first));
+        if( xml.count(element) != 1 ) return QString();
+        xml.replace(element, QStringLiteral("<%1>%2</%1>").arg(value.first, QString::number(value.second)));
+    }
+    /* the tracked receipt has no such element, and Look Assist is on without one */
+    xml.replace(QStringLiteral("</receipt>"),
+                QStringLiteral("    <lookAssistEnabled>%1</lookAssistEnabled>\n</receipt>").arg(lookAssist ? 1 : 0));
+    const QString path = QDir(dir.path()).filePath(name);
+    return writeBytes(path, xml.toUtf8()) ? path : QString();
+}
+
+/* The tiny dual ISO clip with its DISO block naming the ISO of its EXPO block: a dual ISO picture whose clip does not say
+ * so, which only a forced receipt merges. Empty when the clip has no such blocks. */
+QString equalIsoClip(const QTemporaryDir &dir)
+{
+    QFile source(tinyClip());
+    if( !source.open(QIODevice::ReadOnly) ) return QString();
+    QByteArray bytes = source.readAll();
+    uint32_t iso = 0;
+    int patched = 0;
+    for( const bool patch : { false, true } )
+    {
+        for( qsizetype at = 0; at + 8 <= bytes.size(); )
+        {
+            uint32_t size = 0;
+            std::memcpy(&size, bytes.constData() + at + 4, sizeof size);
+            if( size < 8 || at + static_cast<qsizetype>(size) > bytes.size() ) return QString();
+            const char *type = bytes.constData() + at;
+            if( !patch && std::memcmp(type, "EXPO", 4) == 0 )
+            {
+                if( size < sizeof(mlv_expo_hdr_t) ) return QString();
+                std::memcpy(&iso, bytes.constData() + at + offsetof(mlv_expo_hdr_t, isoValue), sizeof iso);
+            }
+            if( patch && std::memcmp(type, "DISO", 4) == 0 )
+            {
+                if( size < sizeof(mlv_diso_hdr_t) ) return QString();
+                std::memcpy(bytes.data() + at + offsetof(mlv_diso_hdr_t, isoValue), &iso, sizeof iso);
+                ++patched;
+            }
+            at += size;
+        }
+    }
+    const QString path = QDir(dir.path()).filePath(QStringLiteral("equal_iso.mlv"));
+    return iso > 0 && patched > 0 && writeBytes(path, bytes) ? path : QString();
+}
+
+/* One uncompressed 14-bit frame of one value, without a DISO block: no row pair is brighter than the next, so no dual ISO
+ * reconstruction can match it. */
+QString flatClip(const QTemporaryDir &dir)
+{
+    const uint16_t w = 256;
+    const uint16_t h = 192;
+    const int bpp = 14;
+    const uint32_t value = 4000;
+    const int packedBytes = w * h * bpp / 8;
+
+    mlv_file_hdr_t mlvi;
+    std::memset(&mlvi, 0, sizeof mlvi);
+    std::memcpy(mlvi.fileMagic, "MLVI", 4);
+    mlvi.blockSize = static_cast<uint32_t>(sizeof mlvi);
+    std::memcpy(mlvi.versionString, "v2.0", 4);
+    mlvi.fileCount = 1;
+    mlvi.videoClass = MLV_VIDEO_CLASS_RAW;
+    mlvi.videoFrameCount = 1;
+    mlvi.sourceFpsNom = 25000;
+    mlvi.sourceFpsDenom = 1000;
+
+    mlv_rawi_hdr_t rawi;
+    std::memset(&rawi, 0, sizeof rawi);
+    std::memcpy(rawi.blockType, "RAWI", 4);
+    rawi.blockSize = static_cast<uint32_t>(sizeof rawi);
+    rawi.timestamp = 1000;
+    rawi.xRes = w;
+    rawi.yRes = h;
+    rawi.raw_info.api_version = 1;
+    rawi.raw_info.width = w;
+    rawi.raw_info.height = h;
+    rawi.raw_info.pitch = w * bpp / 8;
+    rawi.raw_info.frame_size = packedBytes;
+    rawi.raw_info.bits_per_pixel = bpp;
+    rawi.raw_info.black_level = 2048;
+    rawi.raw_info.white_level = 15000;
+    rawi.raw_info.active_area.y2 = h;
+    rawi.raw_info.active_area.x2 = w;
+    rawi.raw_info.cfa_pattern = 0x02010100;
+    rawi.raw_info.calibration_illuminant1 = 21;
+
+    mlv_vidf_hdr_t vidf;
+    std::memset(&vidf, 0, sizeof vidf);
+    std::memcpy(vidf.blockType, "VIDF", 4);
+    vidf.blockSize = static_cast<uint32_t>(sizeof vidf + packedBytes);
+    vidf.timestamp = 2000;
+
+    /* the raw packing: the samples as one bit stream, high bit first, in little-endian 16-bit words */
+    QByteArray packed;
+    uint32_t held = 0;
+    int bits = 0;
+    for( int i = 0; i < w * h; ++i )
+    {
+        held = (held << bpp) | value;
+        bits += bpp;
+        while( bits >= 16 )
+        {
+            const uint32_t word = (held >> (bits - 16)) & 0xffffu;
+            packed.append(static_cast<char>(word & 0xffu));
+            packed.append(static_cast<char>(word >> 8));
+            bits -= 16;
+            held &= (1u << bits) - 1u;
+        }
+    }
+    if( packed.size() != packedBytes ) return QString();
+
+    QByteArray bytes;
+    bytes.append(reinterpret_cast<const char *>(&mlvi), sizeof mlvi);
+    bytes.append(reinterpret_cast<const char *>(&rawi), sizeof rawi);
+    bytes.append(reinterpret_cast<const char *>(&vidf), sizeof vidf);
+    bytes.append(packed);
+    const QString path = QDir(dir.path()).filePath(QStringLiteral("flat.mlv"));
+    return writeBytes(path, bytes) ? path : QString();
+}
+
+/* encoderRead: what the stand-in encoder wrote about its input; 0 when it wrote nothing. */
+struct ForcedRun { int exitCode = -1; QString text; QList<QJsonObject> events; int filesLeft = -1; qlonglong encoderRead = 0; };
+
+/* One frame of `clip` through the rendered H.264 runner. filesLeft counts every file under the output folder after it. */
+ForcedRun runForcedRender(const QTemporaryDir &dir, const QString &name, const QString &clip, const QString &receipt)
+{
+    const QString out = QDir(dir.path()).filePath(name);
+    const QString logPath = QDir(dir.path()).filePath(name + QStringLiteral(".log"));
+    const QString readPath = QDir(dir.path()).filePath(QStringLiteral("encoder_read.txt"));
+    ASSERT_TRUE(QDir().mkpath(out));
+    ASSERT_TRUE(!QFileInfo::exists(readPath) || QFile::remove(readPath));
+    ForcedRun run;
+    {
+        BatchCliScope scope(logPath);
+        BatchLogger::setProgressSink(&captureEvents, &captureRecord);
+        useRenderedH264(standInEncoder(dir));
+        /* a small output: find.exe holds a line whole, and a frame of 73 MB with no line break in it takes it minutes */
+        BatchContext::setRenderedVideoRenderSettings(
+            batchRenderedVideoRenderSettingsFromExplicitResize(true, 320, 240, false));
+        BatchContext::setMaxFrames(1);
+        BatchContext::setReceiptPath(receipt);
+        run.exitCode = BatchRunner::run(clip, out);
+    }
+    run.text = readText(logPath);
+    run.events = s_events;
+    run.encoderRead = readText(readPath).trimmed().toLongLong();
+    run.filesLeft = 0;
+    for( QDirIterator it(out, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories); it.hasNext(); it.next() ) ++run.filesLeft;
+    return run;
+}
+
+/* The number after `key` in the one line that starts with `prefix`; -1 when there is not exactly one such line. */
+double loggedNumber(const QString &text, const QString &prefix, const QString &key)
+{
+    const QStringList lines = linesStartingWith(text, prefix);
+    if( lines.size() != 1 ) return -1.0;
+    const QRegularExpressionMatch m = QRegularExpression(key + QStringLiteral("(-?[0-9.]+)")).match(lines.first());
+    return m.hasMatch() ? m.captured(1).toDouble() : -1.0;
+}
+
+/* The display meter's median of `clip`, opened and prepared as the runner does it, from live renders. */
+bool liveMedianOf(const QString &clip, const QString &receiptPath, bool forced, double *median)
+{
+    int err = MLV_ERR_NONE;
+    char message[256] = { 0 };
+    QByteArray path = clip.toLocal8Bit();
+    mlvObject_t *video = initMlvObjectWithClip(path.data(), MLV_OPEN_FULL, &err, message);
+    if( !video || err != MLV_ERR_NONE ) { if( video ) freeMlvObject(video); return false; }
+    processingObject_t *processing = initProcessingObject();
+    setMlvProcessing(video, processing);
+    disableMlvCaching(video);
+    setMlvCpuCores(video, mlvappEffectiveWorkerThreadCount());
+    ReceiptSettings receipt;
+    QString loadError;
+    bool ok = ReceiptLoader::loadFromFile(receiptPath, &receipt, &loadError);
+    if( ok )
+    {
+        const rawlevels::Policy policy = rawlevels::importPolicy(BatchContext::rawLevelsValidate());
+        if( forced ) llrpSetDualIsoValidity(video, 1);
+        ReceiptApplier::applyToMlv(&receipt, video, processing, &policy);
+        if( forced ) ok = receiptPrepareForcedHqRender(&receipt, video);
+        lookassist::LookAssistStats live;
+        ok = ok && liveDisplayMeter(video, 8, true, &live); /* 8: what Look Assist takes for this 1808x2268 clip */
+        *median = live.median;
+    }
+    freeMlvObject(video);
+    freeProcessingObject(processing);
+    return ok;
+}
+}
+
+/* The Look Assist meter of a forced clip read an unmerged picture (llrawproc_analysis_seed), so the exposure it gave was
+ * for a picture the export never shows. The runner's own meter line is checked against live renders of the same clip. The
+ * original clip, which the runner merges from its own ISOs, sets how far the two may differ. */
+TEST(BatchRunnerCli, LookAssistMeterOfAForcedHqRenderReadsTheMergedPicture)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = equalIsoClip(dir);
+    const QString receipt = forcedHqReceipt(dir, QStringLiteral("forced.marxml"), -800, 0, 2047, 6000, true);
+    ASSERT_TRUE(!clip.isEmpty() && !receipt.isEmpty());
+
+    const ForcedRun original = runForcedRender(dir, QStringLiteral("original"), tinyClip(), receipt);
+    const ForcedRun forced = runForcedRender(dir, QStringLiteral("forced"), clip, receipt);
+    double originalLive = -1.0;
+    double forcedLive = -1.0;
+    ASSERT_TRUE(liveMedianOf(tinyClip(), receipt, false, &originalLive));
+    ASSERT_TRUE(liveMedianOf(clip, receipt, true, &forcedLive));
+
+    const QString meter = QStringLiteral("[BATCH] LOOK_ASSIST display_meter ");
+    const QString look = QStringLiteral("[BATCH] RENDER_LOOK ");
+    const double originalMedian = loggedNumber(original.text, meter, QStringLiteral(" robust_median="));
+    const double forcedMedian = loggedNumber(forced.text, meter, QStringLiteral(" robust_median="));
+    std::printf("[FORCED-RUN] original meter=%.1f live=%.3f exposure=%.0f\n", originalMedian, originalLive,
+                loggedNumber(original.text, look, QStringLiteral(" exposure=")));
+    std::printf("[FORCED-RUN] forced meter=%.1f live=%.3f exposure=%.0f\n", forcedMedian, forcedLive,
+                loggedNumber(forced.text, look, QStringLiteral(" exposure=")));
+    ASSERT_TRUE(originalMedian > 0.0 && forcedMedian > 0.0);
+    ASSERT_TRUE(std::fabs(forcedMedian - forcedLive) <= std::fabs(originalMedian - originalLive) + 0.05); /* one printed decimal */
+}
+
+/* A forced render stops at the first frame that did not merge: nothing is encoded or published, and the progress stream
+ * says why. The stop itself had only a test of the source text, which a stop that never runs still passes. */
+TEST(BatchRunnerCli, AForcedHqRenderStopsAtAFrameThatDoesNotMerge)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = flatClip(dir);
+    const QString receipt = forcedHqReceipt(dir, QStringLiteral("flat.marxml"), 1, -1, 2048, 15000, false);
+    ASSERT_TRUE(!clip.isEmpty() && !receipt.isEmpty());
+    {
+        int err = MLV_ERR_NONE;
+        char message[256] = { 0 };
+        QByteArray path = clip.toLocal8Bit();
+        mlvObject_t *video = initMlvObjectWithClip(path.data(), MLV_OPEN_FULL, &err, message);
+        ASSERT_TRUE(video != nullptr && err == MLV_ERR_NONE);
+        std::vector<uint16_t> raw(static_cast<size_t>(getMlvWidth(video)) * static_cast<size_t>(getMlvHeight(video)));
+        ASSERT_EQ(0, getMlvRawFrameUint16(video, 0, raw.data()));
+        int other = 0;
+        for( const uint16_t v : raw ) other += v != 4000 ? 1 : 0;
+        ASSERT_EQ(0, other);
+        ASSERT_EQ(0, llrpGetDualIsoValidity(video));
+        freeMlvObject(video);
+    }
+
+    const ForcedRun run = runForcedRender(dir, QStringLiteral("flat"), clip, receipt);
+    const QStringList aborted = linesStartingWith(run.text, QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED "));
+    QList<QJsonObject> stops;
+    for( const QJsonObject &o : run.events )
+        if( o.value(QStringLiteral("stage")).toString() == QStringLiteral("dual_iso_aborted") ) stops << o;
+    std::printf("[FORCED-STOP] exit=%d files=%d events=%d %s\n", run.exitCode, run.filesLeft, (int)stops.size(),
+                aborted.join(QLatin1Char('|')).trimmed().toLocal8Bit().constData());
+    ASSERT_EQ(4, run.exitCode);
+    ASSERT_EQ(1, (int)linesStartingWith(run.text, QStringLiteral("[BATCH] RENDER_START flat ")).size());
+    ASSERT_EQ(1, (int)linesStartingWith(run.text, QStringLiteral("[BATCH] ERROR: RENDER_DUAL_ISO_NOT_APPLIED clip=flat frame=0")).size());
+    ASSERT_EQ(1, (int)aborted.size());
+    ASSERT_TRUE(aborted.first().startsWith(QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED flat frames=0/1 partial_removed=")));
+    ASSERT_EQ(0, (int)linesStartingWith(run.text, QStringLiteral("[BATCH] RENDER_PROGRESS ")).size());
+    ASSERT_EQ(0, run.filesLeft);
+    ASSERT_TRUE(run.encoderRead == 0);
+
+    ASSERT_EQ(1, (int)stops.size());
+    const QJsonObject stop = stops.first();
+    ASSERT_EQ(std::string("render"), stop.value(QStringLiteral("event")).toString().toStdString());
+    ASSERT_EQ(std::string("flat"), stop.value(QStringLiteral("clip")).toString().toStdString());
+    ASSERT_EQ(0, stop.value(QStringLiteral("frame")).toInt(-1));
+    ASSERT_EQ(1, stop.value(QStringLiteral("total")).toInt(-1));
+    ASSERT_TRUE(aborted.first().trimmed().endsWith(
+        QStringLiteral(" partial_removed=") + stop.value(QStringLiteral("partial_removed")).toString()));
+}
+
+/* The control of the test above: with the same encoder, a forced clip that merges is encoded. */
+TEST(BatchRunnerCli, AForcedHqRenderThatMergesReachesTheEncoder)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = equalIsoClip(dir);
+    const QString receipt = forcedHqReceipt(dir, QStringLiteral("forced.marxml"), -800, 0, 2047, 6000, false);
+    ASSERT_TRUE(!clip.isEmpty() && !receipt.isEmpty());
+    const ForcedRun run = runForcedRender(dir, QStringLiteral("merged"), clip, receipt);
+    const QStringList progress = linesStartingWith(run.text, QStringLiteral("[BATCH] RENDER_PROGRESS "));
+    /* the progress line alone proves no encoder: the pipe takes a frame for an encoder that has already ended */
+    std::printf("[FORCED-CONTROL] exit=%d encoder_read=%lld %s\n", run.exitCode, run.encoderRead,
+                progress.join(QLatin1Char('|')).trimmed().toLocal8Bit().constData());
+#ifdef Q_OS_WIN
+    ASSERT_TRUE(run.encoderRead > 0); /* lines */
+#else
+    ASSERT_TRUE(run.encoderRead == 320 * 240 * 6); /* one whole rgb48 frame */
+#endif
+    ASSERT_EQ(1, (int)progress.size());
+    ASSERT_TRUE(progress.first().startsWith(QStringLiteral("[BATCH] RENDER_PROGRESS equal_iso frames=1/1 ")));
+    ASSERT_EQ(0, (int)linesStartingWith(run.text, QStringLiteral("[BATCH] ERROR: RENDER_DUAL_ISO_NOT_APPLIED ")).size());
+    ASSERT_EQ(0, (int)linesStartingWith(run.text, QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED ")).size());
 }

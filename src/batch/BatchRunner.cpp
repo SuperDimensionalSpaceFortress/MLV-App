@@ -1538,7 +1538,7 @@ int BatchRunner::exportRenderedVideoFile(
     if( reconstructionFailed )
     {
         const QString removed = removeRenderedPartial( partialPath );
-        BatchLogger::err(QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED clip=%1 frames=%2/%3 partial_removed=%4\n")
+        BatchLogger::err(QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED %1 frames=%2/%3 partial_removed=%4\n")
             .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
                  removed.isEmpty() ? QStringLiteral("none") : removed));
         return 4;

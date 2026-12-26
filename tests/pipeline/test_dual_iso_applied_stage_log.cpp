@@ -31,11 +31,16 @@ static void runStageTimingHookOnce(void (*&hook)())
 
 #include "mlv_pipeline_fixture.h"
 
+#include "live_display_meter.h"
+
+#include "../../src/batch/ReceiptApplier.h"
+#include "../../src/batch/ReceiptSafety.h"
 #include "../../src/debug/StageTiming.h"
 #include "../../src/mlv/llrawproc/llrawproc.h"
 
 #include <QByteArray>
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -49,6 +54,7 @@ static void runStageTimingHookOnce(void (*&hook)())
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -392,6 +398,186 @@ TEST(DualIsoAppliedOutcome, ResetIsUnknownAndSaveRestoreRoundTripsTheOutcome)
     ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_NOT_ATTEMPTED), run_dual_iso_outcome(fixture, false, source, out));
     llrpRestoreLastRunTimingForCurrentThread();
     ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED), llrpGetLastDualIsoOutcome());
+}
+
+// BATCH-FORCED-DUAL-ISO-METER-CALIBRATION-1: an isolated analysis render (the Look Assist display meter) of a forced HQ
+// clip starts from the calibration the live render uses. A forced clip has equal ISOs, so the match by ISO every other
+// clip starts from gives 0 EV and the reconstruction refuses to merge: the meter read an unmerged picture.
+struct ForcedHqCalibration
+{
+    const char * name;
+    int ev;      // the receipt's slider value: 1 is automatic, else EV * 200
+    int black;   // -1 is automatic
+};
+
+static const ForcedHqCalibration kForcedHqCalibrations[] = { { "manual", -800, 0 }, { "automatic", 1, -1 } };
+
+// The fixture above as a forced HQ clip, prepared as the batch runner prepares one. The receipt's own raw levels are
+// another clip's; a detected clip is given the clip's levels by the receipt sanitizer, so a forced one gets them here.
+static void open_forced_hq_fixture(MlvPipelineFixture & fixture, const ForcedHqCalibration & calibration)
+{
+    open_dual_iso_outcome_fixture(fixture);
+    mlvObject_t * video = fixture.video();
+    llrpSetDualIsoValidity(video, 1);
+    fixture.receipt().setDualIsoForced(1);
+    fixture.receipt().setDualIso(1);
+    fixture.receipt().setDualIsoEvCorrection(calibration.ev);
+    fixture.receipt().setDualIsoBlackDelta(calibration.black);
+    fixture.receipt().setRawBlack(getMlvOriginalBlackLevel(video) * 10);
+    fixture.receipt().setRawWhite(getMlvOriginalWhiteLevel(video));
+    QString error_message;
+    ASSERT_TRUE(fixture.applyReceipt(&error_message));
+    ASSERT_TRUE(receiptPrepareForcedHqRender(&fixture.receipt(), video));
+    ASSERT_EQ(1, llrpGetDualIsoValidity(video));
+    ASSERT_EQ(1, llrpGetDualIsoMode(video));
+    ASSERT_EQ(video->llrawproc->diso1, video->llrawproc->diso2);
+}
+
+// Frame 0 through llrawproc: the isolated analysis entry or the live one. `outcome` is that run's dual-ISO outcome.
+static std::vector<uint16_t> processed_raw_frame(MlvPipelineFixture & fixture, bool isolated, int * outcome)
+{
+    std::vector<uint16_t> raw(static_cast<std::size_t>(fixture.width()) * static_cast<std::size_t>(fixture.height()));
+    int bit_shift = -1;
+    llrpResetLastRunTimingForCurrentThread();
+    ASSERT_EQ(0, isolated ? getMlvRawFrameProcessedUint16Direct(fixture.video(), 0, raw.data(), &bit_shift)
+                          : getMlvRawFrameProcessedUint16(fixture.video(), 0, raw.data(), &bit_shift));
+    *outcome = llrpGetLastDualIsoOutcome();
+    return raw;
+}
+
+static std::size_t differing_pixels(const std::vector<uint16_t> & a, const std::vector<uint16_t> & b)
+{
+    ASSERT_EQ(a.size(), b.size());
+    std::size_t differing = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) differing += a[i] != b[i] ? 1 : 0;
+    return differing;
+}
+
+TEST(DualIsoAppliedOutcome, IsolatedRunOfAForcedHqClipMergesAsTheLiveRunDoes)
+{
+    // The detected clip sets the standard: its isolated run equals its live run byte for byte.
+    {
+        MlvPipelineFixture isolated_fixture;
+        MlvPipelineFixture live_fixture;
+        open_dual_iso_outcome_fixture(isolated_fixture);
+        open_dual_iso_outcome_fixture(live_fixture);
+        int isolated_outcome = -1;
+        int live_outcome = -1;
+        const std::vector<uint16_t> isolated = processed_raw_frame(isolated_fixture, true, &isolated_outcome);
+        const std::vector<uint16_t> live = processed_raw_frame(live_fixture, false, &live_outcome);
+        std::printf("[FORCED-SEED] detected isolated=%d live=%d differing=%zu\n", isolated_outcome, live_outcome,
+                    differing_pixels(isolated, live));
+        ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), live_outcome);
+        ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), isolated_outcome);
+        ASSERT_TRUE(isolated == live);
+    }
+    bool as_live = true;
+    for (const ForcedHqCalibration & calibration : kForcedHqCalibrations)
+    {
+        MlvPipelineFixture isolated_fixture;
+        MlvPipelineFixture live_fixture;
+        open_forced_hq_fixture(isolated_fixture, calibration);
+        open_forced_hq_fixture(live_fixture, calibration);
+        // First with no live render before it, then after one (which has published what it measured).
+        for (const bool after_live : { false, true })
+        {
+            int outcome = -1;
+            if (after_live)
+            {
+                processed_raw_frame(isolated_fixture, false, &outcome);
+                ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), outcome);
+            }
+            int isolated_outcome = -1;
+            int live_outcome = -1;
+            const std::vector<uint16_t> isolated = processed_raw_frame(isolated_fixture, true, &isolated_outcome);
+            const std::vector<uint16_t> live = processed_raw_frame(live_fixture, false, &live_outcome);
+            const std::size_t differing = differing_pixels(isolated, live);
+            std::printf("[FORCED-SEED] forced %s after_live=%d isolated=%d live=%d differing=%zu\n", calibration.name,
+                        after_live ? 1 : 0, isolated_outcome, live_outcome, differing);
+            ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), live_outcome);
+            as_live = as_live && isolated_outcome == LLRP_DUAL_ISO_OUTCOME_APPLIED && differing == 0;
+        }
+    }
+    ASSERT_TRUE(as_live);
+}
+
+TEST(DualIsoAppliedOutcome, DisplayMeterOfAForcedHqClipReadsTheMergedPicture)
+{
+    const int downscale = 8;   // what Look Assist takes for this 1808x2268 clip
+    // The meter averages a reduced picture and the live render a debayered one, so their medians may differ a little.
+    // The detected clip sets how much.
+    double tolerance = -1.0;
+    {
+        MlvPipelineFixture meter_fixture;
+        MlvPipelineFixture live_fixture;
+        open_dual_iso_outcome_fixture(meter_fixture);
+        open_dual_iso_outcome_fixture(live_fixture);
+        lookassist::LookAssistStats meter;
+        ASSERT_TRUE(ReceiptApplier::lookAssistDisplayMeter(meter_fixture.video(), 0, downscale, 1, &meter));
+        lookassist::LookAssistStats live;
+        ASSERT_TRUE(liveDisplayMeter(live_fixture.video(), downscale, true, &live));
+        tolerance = std::abs(meter.median - live.median);
+        std::printf("[FORCED-METER] detected meter=%.3f live=%.3f\n", meter.median, live.median);
+        ASSERT_TRUE(live.median > 0.0);
+    }
+    bool as_live = true;
+    for (const ForcedHqCalibration & calibration : kForcedHqCalibrations)
+    {
+        MlvPipelineFixture meter_fixture;
+        MlvPipelineFixture live_fixture;
+        open_forced_hq_fixture(meter_fixture, calibration);
+        open_forced_hq_fixture(live_fixture, calibration);
+        lookassist::LookAssistStats meter;
+        ASSERT_TRUE(ReceiptApplier::lookAssistDisplayMeter(meter_fixture.video(), 0, downscale, 1, &meter));
+        lookassist::LookAssistStats live;
+        ASSERT_TRUE(liveDisplayMeter(live_fixture.video(), downscale, true, &live));
+        std::printf("[FORCED-METER] forced %s meter=%.3f live=%.3f tolerance=%.3f\n", calibration.name, meter.median,
+                    live.median, tolerance);
+        ASSERT_TRUE(live.median > 0.0);
+        as_live = as_live && std::abs(meter.median - live.median) <= tolerance;
+    }
+    ASSERT_TRUE(as_live);
+}
+
+// Only a forced clip in HQ mode starts from the shared calibration. Every other isolated run is the same bytes whatever a
+// live render left in the shared fields (the values below merge a detected clip visibly wrong when they are used).
+TEST(DualIsoAppliedOutcome, IsolatedRunOfEveryOtherClipIgnoresTheSharedCalibration)
+{
+    struct Case { const char * name; bool forced; int mode; };
+    const Case cases[] = { { "detected_hq", false, 1 }, { "detected_fast", false, 2 }, { "detected_off", false, 0 },
+                           { "forced_fast", true, 2 }, { "forced_off", true, 0 } };
+    bool same = true;
+    for (const Case & c : cases)
+    {
+        std::vector<uint16_t> outputs[2];
+        int outcomes[2] = { -1, -1 };
+        for (const int odd : { 0, 1 })
+        {
+            MlvPipelineFixture fixture;
+            if (c.forced) open_forced_hq_fixture(fixture, kForcedHqCalibrations[1]);
+            else open_dual_iso_outcome_fixture(fixture);
+            llrpSetDualIsoMode(fixture.video(), c.mode);
+            llrawprocObject_t * shared = fixture.video()->llrawproc;
+            shared->diso_auto_correction = -1;
+            shared->diso_pattern = odd ? 3 : 0;
+            shared->diso_ev_correction = odd ? -2.0 : 1.0;
+            shared->diso_black_delta = odd ? 40 : -1;
+            outputs[odd] = processed_raw_frame(fixture, true, &outcomes[odd]);
+            ASSERT_EQ(odd ? 3 : 0, shared->diso_pattern);   // an isolated run publishes nothing
+            ASSERT_EQ(odd ? 40 : -1, shared->diso_black_delta);
+        }
+        for (const int odd : { 0, 1 })
+        {
+            const QByteArray digest = QCryptographicHash::hash(
+                QByteArray::fromRawData(reinterpret_cast<const char *>(outputs[odd].data()),
+                                        static_cast<int>(outputs[odd].size() * sizeof(uint16_t))),
+                QCryptographicHash::Sha256).toHex();
+            std::printf("[SEED-UNCHANGED] %s fields=%s outcome=%d sha256=%s\n", c.name, odd ? "odd" : "default",
+                        outcomes[odd], digest.constData());
+        }
+        same = same && outputs[0] == outputs[1] && outcomes[0] == outcomes[1];
+    }
+    ASSERT_TRUE(same);
 }
 
 namespace

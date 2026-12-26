@@ -187,4 +187,20 @@ typedef struct
 
 } llrawprocObject_t;
 
+/* The dual ISO calibration an isolated analysis run starts from. A forced clip in HQ mode (diso_validity 1, dual_iso 1)
+ * has equal ISOs, so matching by ISO cannot merge it: it starts from the calibration the live render uses. Every other
+ * clip starts from pattern 0 and a match by ISO, whatever the live render left in the shared fields. */
+static inline llrawproc_runtime_state_t llrawproc_analysis_seed(const llrawprocObject_t *shared)
+{
+    llrawproc_runtime_state_t seed = { 0, -1, 1.0, -1, 0, 0, 0 };
+    if (shared->diso_validity == 1 && shared->dual_iso == 1)
+    {
+        seed.diso_pattern = shared->diso_pattern;
+        seed.diso_auto_correction = shared->diso_auto_correction;
+        seed.diso_ev_correction = shared->diso_ev_correction;
+        seed.diso_black_delta = shared->diso_black_delta;
+    }
+    return seed;
+}
+
 #endif

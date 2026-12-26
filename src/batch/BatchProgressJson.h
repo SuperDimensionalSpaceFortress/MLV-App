@@ -25,7 +25,8 @@
  *
  * r3 (adversary r2b A1): a clip-bearing event whose clip had to be cut from free text without the runner's current
  * clip (FAIL error=, RENDER_START codec=, RENDER_AUDIO_DROPPED reason=, where that key occurs more than once) also
- * carries "clipAmbiguous": true. A free-text field in the MIDDLE of a record (RENDER_VERIFIED's container_probe path;
+ * carries "clipAmbiguous": true. So does a stopped render (RENDER_CANCELLED, RENDER_DUAL_ISO_ABORTED) whose output path
+ * holds the record's fixed fields again; its clip is empty where the text cannot tell it. A free-text field in the MIDDLE of a record (RENDER_VERIFIED's container_probe path;
  * START's input and output when no start paths are known) is read by the record's grammar, so " key=" text inside it is
  * never a field; a START whose path repeats " output=" carries "pathsAmbiguous": true (adversary 07b6b322 A1, A2).
  *
@@ -82,9 +83,9 @@ public:
      * name takes it whole as the clip, so a name holding " event=done" or " frames=1/2" is never read as
      * keys. Keys parsed from a line also never replace the event's own fields (event, clip, state, stage,
      * kind). Empty (the default): r3 (adversary r2b A1) a record with a fixed tail (FILE, DONE, FRAME,
-     * RENDER_PROGRESS, RENDER_CANCELLED, RENDER_VERIFIED, RESUME) takes everything before that tail as the clip,
-     * whole; a record whose clip is followed by free text cuts at its first field and marks a guess clipAmbiguous;
-     * any other line falls back to "the text before the first key". */
+     * RENDER_PROGRESS, RENDER_CANCELLED, RENDER_DUAL_ISO_ABORTED, RENDER_VERIFIED, RESUME) takes everything before that
+     * tail as the clip, whole; a record whose clip is followed by free text cuts at its first field and marks a guess
+     * clipAmbiguous; any other line falls back to "the text before the first key". */
     static void setCurrentClip( const QString &clipName );
 
     /* sol r4b A9: the input, output and ffmpeg paths of the START line the runner prints next. A START line
