@@ -2374,7 +2374,7 @@ def test_invoke_lane_judges_codex_completion_on_the_harvested_answer_not_on_stdo
     )
     # The evidence answer is taken BEFORE the stderr narration fallback, never after it, and before the refusal call.
     assert body.index("$codexAnswerEvidence = Get-CodexLaneAnswer") < body.index("$final = $stderrText")
-    assert body.index("$codexAnswerEvidence = Get-CodexLaneAnswer") < body.index("$providerRefusal = Get-ProviderRefusal")
+    assert body.index("$codexAnswerEvidence = Get-CodexLaneAnswer") < body.index("Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer")
 
 
 def test_codex_unrelated_nonblank_answers_under_the_floor_are_not_complete(tmp_path):
@@ -2504,6 +2504,8 @@ def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_c
     script = (
         "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'\n"
         f". '{REFUSAL_HELPER}'\n"
+        # K4-ANSWER also calls Get-AgyRemainingMs (agy route), which lives in Invoke-Lane.ps1, not in the refusal helper
+        + re.search(r"(?m)^function Get-AgyRemainingMs \{.*\}$", body.replace("\r\n", "\n")).group(0) + "\n"
         f"$cfg = @{{ engine = '{engine}' }}\n"
         f"$lastPath = '{lf}'\n"
         f"$stdout = [IO.File]::ReadAllText('{tmp_path / 'w.stdout.txt'}')\n"
@@ -2902,7 +2904,9 @@ def _codex_bom_answer_rows(tmp_path, cases):
     k4 = _sentinel_block(body, "K4-ANSWER")
     m = re.search(r"\n(    \$final = \$codexAnswerEvidence\n.*?)\n    # LANE-MODEL-CURRENCY-1 round 2 \(sol blocker 2\)", body, re.S)
     assert m, "Invoke-Lane.ps1's codex answer branch lost its anchors"
-    helpers = "\n".join(re.search(rf"(?ms)^function {n}\b.*?^\}}", body).group(0) for n in ("Write-Utf8NoBom", "Get-Sha256"))
+    helpers = "\n".join(re.search(rf"(?ms)^function {n}\b.*?^\}}", body).group(0) for n in ("Write-Utf8NoBom", "Get-Sha256", "Clear-FailedLastPath", "Write-Utf8NoBomAtomic"))
+    # Write-Utf8NoBomAtomic calls Get-AgyRemainingMs, which Invoke-Lane.ps1 writes on one line
+    helpers += "\n" + re.search(r"(?m)^function Get-AgyRemainingMs \{.*\}$", body).group(0)
     d = tmp_path / "a3"
     d.mkdir()
     manifest = []
@@ -3700,8 +3704,14 @@ def test_r4_adv2_a4_a_stderr_fallback_answer_is_written_to_the_output_file_the_r
     # adversary r4 pass 2 A4: with a ZWSP-only last-message file the selected answer is empty, $final falls back to
     # stderr and outputSha256 hashes the narration while outputPath still holds the ZWSP. The file must be rewritten.
     body = LANE_RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
-    needle = "if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) { Write-Utf8NoBom $lastPath $final }"
-    assert needle in body, "the stderr fallback must be written to the receipt output file"
+    needle = (
+        "if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) {\n"
+        "        try {\n"
+        "            Write-Utf8NoBomAtomic $lastPath $final\n"
+        "        } catch {\n"
+        "            $lastPath = Clear-FailedLastPath $lastPath"
+    )
+    assert needle in body, "the stderr fallback must be written atomically to the receipt output file"
     assert body.index(needle) < body.index("outputSha256 = Get-Sha256 $final")
 
 
@@ -3818,9 +3828,15 @@ def test_r3c_a4_an_array_typed_result_line_is_not_the_envelope_and_hides_no_refu
 def test_invoke_lane_writes_the_selected_answer_to_the_output_file_when_the_last_message_has_no_substance():
     # adversary A4 (2nd pass): outputSha256 hashes $final while outputPath is the last-message file.
     body = LANE_RUNNER.read_text(encoding="utf-8")
-    needle = ("if (-not $timedOut -and (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) "
-              "-and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {\n        Write-Utf8NoBom $lastPath $codexAnswerEvidence")
-    assert needle.replace("\n", "\r\n") in body or needle in body, "selected answer must be written to the receipt output file"
+    needle = (
+        "if (-not $timedOut -and (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) "
+        "-and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {\n"
+        "        try {\n"
+        "            Write-Utf8NoBomAtomic $lastPath $codexAnswerEvidence\n"
+        "        } catch {\n"
+        "            $lastPath = Clear-FailedLastPath $lastPath"
+    )
+    assert needle.replace("\n", "\r\n") in body or needle in body, "selected answer must be written atomically to the receipt output file"
     assert body.index(needle.split("\n")[0]) < body.index("outputSha256 = Get-Sha256 $final")
 
 
@@ -3830,7 +3846,7 @@ def test_invoke_lane_assigns_the_codex_answer_evidence_exactly_once():
     assert sorted(a.strip() for a in assigns) == sorted(["''", "Get-CodexLaneAnswer -LastMessage $lastMessage -Stdout $stdout"]), assigns
     # both consumers read that one variable; the refusal call no longer reads stdout alone for codex
     assert "Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt" in body
-    assert "$refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }" in body
+    assert "$refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } elseif ($cfg.engine -eq 'agy') { $agyRefusalAnswer } else { $stdout }" in body
     assert "Get-ProviderRefusal -Text $stderrText -Answer $stdout" not in body
 
 
@@ -3972,7 +3988,7 @@ def test_astra_lane_row_is_a_read_only_high_effort_codex_judgement_lane():
     # current highest-version slug at launch by Resolve-CodexModelTier, never a pinned slug.
     body = LANE_RUNNER.read_text(encoding="utf-8")
     assert "astra  = @{ engine = 'codex';  tier = 'astra';   effort = 'high'; role = 'tie-breaker-design-arbiter' }" in body
-    assert "ValidateSet('opus', 'sonnet', 'fable', 'sol', 'luna', 'astra', 'terra')" in body
+    assert "ValidateSet('opus', 'sonnet', 'fable', 'sol', 'luna', 'astra', 'terra', 'helium', 'neon', 'carbon')" in body
 
 
 def test_lanes_table_pins_no_model_id_and_every_effort_is_high():
@@ -3983,7 +3999,7 @@ def test_lanes_table_pins_no_model_id_and_every_effort_is_high():
     body = LANE_RUNNER.read_text(encoding="utf-8")
     lanes_block = body[body.index("$LANES = @{"):body.index("# Absolute launcher paths")]
     lane_lines = [ln for ln in lanes_block.splitlines() if "engine = " in ln]
-    assert len(lane_lines) == 7, "expected seven lane rows (opus, sonnet, fable, sol, luna, astra, terra)"
+    assert len(lane_lines) == 10, "expected ten lane rows (opus, sonnet, fable, sol, luna, astra, terra, helium, neon, carbon)"
     for line in lane_lines:
         assert not re.search(r"model = 'claude-[a-z0-9.-]+'", line), (
             "a claude-engine row pins a versioned model id instead of a floating alias: %s" % line
@@ -3992,7 +4008,7 @@ def test_lanes_table_pins_no_model_id_and_every_effort_is_high():
             "a codex-engine row pins a versioned model slug instead of a tier: %s" % line
         )
         assert "effort = 'high'" in line, "every lane row must resolve to 'high' effort: %s" % line
-        if "engine = 'claude'" in line:
+        if "engine = 'claude'" in line or "engine = 'agy'" in line:
             assert "model = '" in line and "tier = " not in line
         else:
             assert "tier = '" in line and "model = " not in line
@@ -6699,7 +6715,7 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $ReservationsPath=$Ledger
 $tokens=$null;$errors=$null
-foreach($pair in @(@($Lane,'Add-DispatchLedgerRow'),@($Workstream,'Write-DispatchReservation'))) {
+foreach($pair in @(@($Lane,'Get-AgyRemainingMs'),@($Lane,'Add-DispatchLedgerRow'),@($Workstream,'Write-DispatchReservation'))) {
     $ast=[Management.Automation.Language.Parser]::ParseFile($pair[0],[ref]$tokens,[ref]$errors)
     if($errors.Count){throw 'source parse failed'}
     $found=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $pair[1]},$true))
@@ -7185,7 +7201,7 @@ def test_fsmonitor_end_stop_pin_catches_the_r1_order():
     lane = (ROOT / "tools" / "coordination" / "Invoke-Lane.ps1").read_text(encoding="utf-8")
     stop_block = lane[lane.index("$fsmonitorStop = $null"):lane.index("# LANE-NO-BACKGROUND-END-TURN-1 round 7 (sol major 3)")]
     moved = lane.replace(stop_block, "")
-    moved = moved.replace("$processEnded = ($exitCode -ne -999)", "try { $null = Stop-LaneWorktreeFsmonitor -WorkDir $WorkDir } catch { }\n$processEnded = ($exitCode -ne -999)", 1)
+    moved = moved.replace("$processEnded = ($exitCode -ne -999", "try { $null = Stop-LaneWorktreeFsmonitor -WorkDir $WorkDir } catch { }\n$processEnded = ($exitCode -ne -999", 1)
     assert "try { $null = Stop-LaneWorktreeFsmonitor" in moved
     assert fsmon_end_stop_violation(moved), "the pin accepts the r1 order: stop first, then the post-exit status restarts the daemon"
 

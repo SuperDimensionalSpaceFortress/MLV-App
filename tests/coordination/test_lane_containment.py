@@ -3068,7 +3068,7 @@ def test_r14_b3_control_an_ordinary_no_image_lane_has_no_stop_to_report(fixture_
 
 
 _DIRECT_STOP_ENTRY = "function Stop-CodexDirectChildTree {\n    param([Parameter(Mandatory = $true)][System.Diagnostics.Process]$Proc, [Parameter(Mandatory = $true)][double]$LimitMs)\n"
-_TIMEOUT_KILL = "try { $proc.Kill($true) } catch { }\n        try { [void]$proc.WaitForExit(15000) } catch { }\n"
+_TIMEOUT_KILL = "try { $proc.Kill($true) } catch { }\n            try { [void]$proc.WaitForExit(15000) } catch { }\n"
 _AFTER_STOPWATCH = "$sw.Stop()\n$exitCode = if ($timedOut) { -1 } else { $proc.ExitCode }\n"
 
 
@@ -5103,7 +5103,7 @@ def _deadline_after_descendants_ready(text):
     # Anchored on the bounded-wait budget line that feeds `$proc.WaitForExit([int][math]::Min(2147483647.0, $remainingMs))`
     # (VISUAL-JUDGE-TERRA-LANE-1 r5 made it Max(0.0, ...) so the budget is a double). It must be found exactly once:
     # a drift here fails the fixture build loudly instead of silently running the real wall-clock budget.
-    old='$remainingMs = [math]::Max(0.0, [math]::Floor(($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds))'
+    old="$remainingMs = if ($cfg.engine -eq 'agy') { [math]::Max(0.0, [math]::Floor((Get-AgyRemainingMs $deadlineQpc))) } else { [math]::Max(0.0, [math]::Floor(($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds)) }"
     assert text.count(old)==1, "bounded-wait budget anchor not found exactly once in Invoke-Lane.ps1"
     ready=("$readyWatch = [Diagnostics.Stopwatch]::StartNew(); "
            "while (-not (Test-Path -LiteralPath $env:MLV_FIXTURE_GRAND) -and $readyWatch.Elapsed.TotalSeconds -lt 15) { Start-Sleep -Milliseconds 20 }\n"
