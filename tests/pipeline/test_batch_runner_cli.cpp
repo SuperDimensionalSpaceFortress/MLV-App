@@ -3171,6 +3171,7 @@ TEST(BatchRunnerCli, AFrameFoundUnreadableIsNotARenderFailure)
     QString error;
     ASSERT_TRUE(fixture.openClipFile(QString::fromStdString(clip), &error));
     ASSERT_TRUE(fixture.loadReceipt(QStringLiteral("tests/fixtures/receipts/tiny_dual_iso_preview.marxml"), &error));
+    fixture.receipt().setLookAssistEnabled(false); /* it samples the middle frame, 7, before the render does */
     ASSERT_TRUE(fixture.applyReceipt(&error));
     setMlvAlwaysUseAmaze(fixture.video());
     ASSERT_EQ(0, mlvFrameIsKnownBad(fixture.video(), 7));

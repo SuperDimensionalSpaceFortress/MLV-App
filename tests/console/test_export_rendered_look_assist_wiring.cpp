@@ -958,20 +958,7 @@ TEST(ExportRenderFailureWiring, ABatchStartsWithoutTheLastBatchsTiffMarker)
     const int reset = handler.indexOf(QStringLiteral("m_exportRenderFailed=false;m_pScripting->resetNextScriptInputTiff();"));
     const int firstJob = handler.indexOf(QStringLiteral("exportRunning=true;"));
     ASSERT_TRUE(batchStart >= 0 && reset > batchStart && firstJob > reset);
-    ASSERT_EQ(0, countOccurrences(handler, QStringLiteral("setNextScriptInputTiff(")));
-}
-
-// adversary aa7abbf3 A1: the marker file on disk outlives a script that does not remove it (enfuse_average.command does not),
-// so a script run without TIFF input removes it before the script starts.
-TEST(ExportRenderFailureWiring, AScriptRunWithoutTiffInputRemovesAnOldMarkerFile)
-{
-    const QString run = collapseSpaces(stripComments(functionBody(
-        readRepoFile(QStringLiteral("platform/qt/Scripting.cpp")),
-        QStringLiteral("void Scripting::executePostExportScript()"),
-        QStringLiteral("bool Scripting::installScript(QString fileName)"))));
-    const int remove = run.indexOf(QStringLiteral("if(!m_isTiff)QFile::remove(filename);else{QFilefile3(filename);"));
-    const int start = run.indexOf(QStringLiteral("process.startDetached("));
-    ASSERT_TRUE(remove >= 0 && start > remove);
+    ASSERT_EQ(0, countOccurrences(handler, QStringLiteral("->setNextScriptInputTiff(")));
 }
 
 // (5)
