@@ -7,7 +7,10 @@ extern "C" {
 #include "../../src/mlv/audio_mlv.h"
 }
 
+#include "../../platform/qt/ExportClipHold.h"
+
 #include <QFile>
+#include <QTemporaryDir>
 #include <QTemporaryFile>
 
 #include <cstdio>
@@ -301,4 +304,42 @@ TEST(PlaybackAudioMlvLoader, R5_TinyFpsWaveCutAndCorruptWaviBlockSizeAreSafe)
     ASSERT_TRUE(src.contains(QStringLiteral("if(has_exportable_audio) mlv_headers_size += sizeof(mlv_wavi_hdr_t);")));
     ASSERT_TRUE(src.contains(QStringLiteral("wavi.blockSize = (uint32_t)sizeof(mlv_wavi_hdr_t);")));
     ASSERT_FALSE(src.contains(QStringLiteral("ptr += video->WAVI.blockSize;")));
+}
+
+// ASYNC-SINGLEFRAME-1141-1 r20: the writer returns nothing, also when it leaves before it opens the file. A failed batch job asks
+// export_clip_hold::createsFile whether the file is its own before it deletes it.
+TEST(PlaybackAudioMlvLoader, R20_OnlyAWriterThatOpenedANewFileCreatedIt)
+{
+    std::vector<uint8_t> pcm(4096, 0x33);
+    mlvObject_t obj;
+    std::memset(&obj, 0, sizeof(obj));
+    obj.MLVI.audioClass = 1;
+    obj.MLVI.sourceFpsNom = 1;
+    obj.MLVI.sourceFpsDenom = 1;
+    obj.frame_rate = 1.0;
+    obj.frames = 10;
+    obj.audios = 1;
+    obj.WAVI.format = 1;
+    obj.WAVI.channels = 2;
+    obj.WAVI.samplingRate = 48000;
+    obj.WAVI.bitsPerSample = 16;
+    obj.audio_data = pcm.data();
+    obj.audio_size = pcm.size();
+    ASSERT_TRUE(doesMlvHaveAudio(&obj));
+
+    QTemporaryDir folder;
+    ASSERT_TRUE(folder.isValid());
+    const QString path = folder.filePath(QStringLiteral("clip.wav"));
+    QByteArray name = path.toLocal8Bit();
+    const auto cut = [&](uint32_t from, uint32_t to)
+    {
+        return export_clip_hold::createsFile(path, [&]() { writeMlvAudioToWaveCut(&obj, name.data(), from, to); });
+    };
+    ASSERT_FALSE(cut(2, 3));   // the cut starts after the end of the sound: it returned without opening the file
+    ASSERT_FALSE(QFile::exists(path));
+    ASSERT_TRUE(cut(1, 2));
+    const qint64 size = QFile(path).size();
+    ASSERT_TRUE(size > static_cast<qint64>(pcm.size()));
+    ASSERT_FALSE(cut(2, 3));   // the file is there, but this call did not make it
+    ASSERT_EQ(size, QFile(path).size());
 }

@@ -8,6 +8,8 @@
 #include "ClipLifecycleBarrier.h"
 #include "LookAssistAnalysisPump.h"
 
+#include <QCoreApplication>
+#include <QFile>
 #include <QObject>
 #include <QTimer>
 #include <QVector>
@@ -16,8 +18,11 @@
 #include <functional>
 #include <memory>
 #include <utility>
+#include <vector>
 
 namespace export_clip_hold {
+
+inline void runHeld( const QVector<std::function<void()>> &held );
 
 // The export dialog's hold on the pump. An export opened inside another one leaves the outer hold as it is.
 class DialogHold
@@ -35,9 +40,23 @@ public:
     DialogHold( const DialogHold & ) = delete;
     DialogHold &operator=( const DialogHold & ) = delete;
 
-    // Call once, after the worker is done. Returns the work to run now, in the order it was held.
+    // An exception left before release(). What was held runs from the event loop, not inside the unwinding.
+    ~DialogHold()
+    {
+        try
+        {
+            const auto held = release();
+            if( !held.isEmpty() )
+                QMetaObject::invokeMethod( QCoreApplication::instance(), [held]() { runHeld( held ); }, Qt::QueuedConnection );
+        }
+        catch( ... ) {}
+    }
+
+    // Call after the worker is done; only the first call releases. Returns the work to run now, in the order it was held.
     QVector<std::function<void()>> release()
     {
+        if( m_released ) return {};
+        m_released = true;
         m_exportInProgress = m_nested;
         return m_nested ? QVector<std::function<void()>>() : m_pump.releaseExternalHold();
     }
@@ -46,6 +65,7 @@ private:
     look_assist_pump::AnalysisPump &m_pump;
     bool &m_exportInProgress;
     const bool m_nested;
+    bool m_released = false;
 };
 
 inline void runHeld( const QVector<std::function<void()>> &held )
@@ -64,6 +84,38 @@ inline void runOrHoldForExport( look_assist_pump::AnalysisPump &pump, const bool
         return;
     }
     pump.hold( [&pump, &exportInProgress, work]() { runOrHoldForExport( pump, exportInProgress, work ); } );
+}
+
+// The same for a site that must not meet an open analysis session either, such as a redraw.
+inline void runWhenClipIsFree( look_assist_pump::AnalysisPump &pump, const bool &exportInProgress, std::function<void()> work )
+{
+    if( !exportInProgress && !pump.clipIsHeld() ) work();
+    else pump.hold( [&pump, &exportInProgress, work]() { runWhenClipIsFree( pump, exportInProgress, work ); } );
+}
+
+// The jobs of an aborted batch. The queue owned them, but the job that runs may still read its own, so the abort only takes
+// them out and the next step of the batch destroys them.
+template <typename Job>
+class AbandonedJobs
+{
+public:
+    void take( QVector<Job *> &queue )
+    {
+        for( Job *job : std::as_const( queue ) ) m_jobs.emplace_back( job );
+        queue.clear();
+    }
+    void destroy() { m_jobs.clear(); }
+
+private:
+    std::vector<std::unique_ptr<Job>> m_jobs;
+};
+
+// Whether `write` made this file: it was not there before and is there now. For a writer that does not say if it opened it.
+inline bool createsFile( const QString &path, const std::function<void()> &write )
+{
+    const bool wasThere = QFile::exists( path );
+    write();
+    return !wasThere && QFile::exists( path );
 }
 
 // Auto Play Next waits for the next clip's Look Assist grade, then `resume` settles its ticket, and never while an export has

@@ -4331,8 +4331,8 @@ void MainWindow::closeEvent(QCloseEvent *event)
 {
     // Close frees the clip, and that waits on the analysis's barrier borrower. A window-system close stays queued through
     // the pump, but qApp->quit() sends this event directly (Qt 6), so the event is held here on either path.
-    // A single-frame export holds it too: closing stops Play, which writes the clip's settings.
-    if( m_lookAssistPump.clipIsHeld() )
+    // An export, single frame or batch, holds it too: closing stops Play, which writes the clip's settings, and then quits.
+    if( m_exportInProgress || m_lookAssistPump.clipIsHeld() )
     {
         event->ignore();
         m_lookAssistPump.hold( [this]() { close(); } );
@@ -16362,10 +16362,11 @@ void MainWindow::initGui( void )
             connect( glWin, &GpuDisplayWindow::cpuViewRestored, this, [this]( const QString &reason ) {
                 playback_backend::noteOpenGlDisplayFallbackToCpu( reason );
                 updatePlaybackInfoLabel();
-                if ( m_fileLoaded && !ui->actionPlay->isChecked() )
+                // Held during an export or an analysis, as the timer tick and the resize are, and drawn after it.
+                export_clip_hold::runWhenClipIsFree( m_lookAssistPump, m_exportInProgress, [this]()
                 {
-                    drawFrame();
-                }
+                    if ( m_fileLoaded && !ui->actionPlay->isChecked() ) drawFrame();
+                } );
             } );
         }
     }
@@ -17123,13 +17124,18 @@ void MainWindow::startExportPipe(QString fileName)
     QString wavFileName = QString( "%1.wav" ).arg( fileName.left( fileName.lastIndexOf( "." ) ) );
     QString ffmpegAudioCommand;
     ffmpegAudioCommand.clear();
+    bool wavFileIsThisJobs = false;
+    bool stabPassStarted = false;
     if( m_audioExportEnabled && doesMlvHaveAudio( m_pMlvObject ) )
     {
+        wavFileIsThisJobs = export_clip_hold::createsFile( wavFileName, [&]()
+        {
 #ifdef Q_OS_UNIX
         writeMlvAudioToWaveCut( m_pMlvObject, wavFileName.toUtf8().data(), m_exportQueue.first()->cutIn(), m_exportQueue.first()->cutOut() );
 #else
         writeMlvAudioToWaveCut( m_pMlvObject, wavFileName.toLatin1().data(), m_exportQueue.first()->cutIn(), m_exportQueue.first()->cutOut() );
 #endif
+        } );
         if( m_codecProfile == CODEC_H264 || m_codecProfile == CODEC_H265_8 || m_codecProfile == CODEC_H265_10 || m_codecProfile == CODEC_H265_12 )
             ffmpegAudioCommand = QStringLiteral( "-i __MLVAPP_AUDIO__ -c:a aac " );
         else if( m_codecProfile == CODEC_VP9 ) ffmpegAudioCommand = QStringLiteral( "-i __MLVAPP_AUDIO__ -c:a libopus " );
@@ -17299,10 +17305,11 @@ void MainWindow::startExportPipe(QString fileName)
 
     // ASYNC-SINGLEFRAME-1141-1 r18: a job that fails before its encoder starts ends as the end of this function does. Without
     // exportReady the batch stops here for good: the window stays disabled and what waits for the batch never runs.
+    // It deletes only files that this job made.
     const auto endFailedJob = [&]()
     {
-        if( !ffmpegAudioCommand.isEmpty() ) QFile::remove( wavFileName );   // only the temporary WAV this job wrote
-        QFile::remove( QString( vidstabFile ).remove( QLatin1Char( '"' ) ) );
+        if( wavFileIsThisJobs ) QFile::remove( wavFileName );
+        if( stabPassStarted ) QFile::remove( QString( vidstabFile ).remove( QLatin1Char( '"' ) ) );
         if( !ui->actionAlwaysUseAMaZE->isChecked() ) { setMlvDontAlwaysUseAmaze( m_pMlvObject ); }
         m_dontDraw = false;
         emit exportReady();
@@ -17447,6 +17454,7 @@ void MainWindow::startExportPipe(QString fileName)
         }
         else
         {
+            stabPassStarted = true;
             //Buffer
             uint32_t frameSize = getMlvWidth( m_pMlvObject ) * getMlvHeight( m_pMlvObject ) * 3;
             uint16_t * imgBuffer;
@@ -29715,6 +29723,9 @@ void MainWindow::on_actionExportCurrentFrame_triggered()
         return;
     }
     settleClipAfterPlayStop();
+    // r4 (adversary 0e65f0cc A1): the dialog holds m_pMlvObject across its event loop; no deferred reopen or
+    // FileOpen may free it meanwhile. Declared before the dialog, so it also ends after it when an exception leaves.
+    export_clip_hold::DialogHold clipHold( m_lookAssistPump, m_exportInProgress );
     SingleFrameExportDialog *exportDialog = new SingleFrameExportDialog( this,
                                                                          m_pMlvObject,
                                                                          m_clipLifecycleBarrier,
@@ -29722,9 +29733,7 @@ void MainWindow::on_actionExportCurrentFrame_triggered()
                                                                          ui->horizontalSliderPosition->value(),
                                                                          getHorizontalStretchFactor(true),
                                                                          getVerticalStretchFactor(true) );
-    // r4 (adversary 0e65f0cc A1): the dialog holds m_pMlvObject across its event loop; no deferred reopen or
-    // FileOpen may free it meanwhile.
-    export_clip_hold::DialogHold clipHold( m_lookAssistPump, m_exportInProgress );
+    std::unique_ptr<SingleFrameExportDialog> dialogOwner( exportDialog );
     // Ensure any in-flight preview render completes before the modal dialog runs async decode.
     if( m_pRenderThread )
     {
@@ -29736,7 +29745,7 @@ void MainWindow::on_actionExportCurrentFrame_triggered()
         if( droppedWarms > 0 ) postPlaybackReconWarm( m_playbackRoutePrewarmClipGeneration );
     }
     exportDialog->exec();
-    delete exportDialog;   // waits for the worker
+    dialogOwner.reset();   // waits for the worker
     const auto held = clipHold.release();
     if( !m_exportInProgress && m_fileLoaded ) m_frameChanged = true;
     export_clip_hold::runHeld( held );
@@ -34610,6 +34619,7 @@ void MainWindow::exportHandler( void )
         m_lookAssistPump.hold( [this]() { exportHandler(); } );
         return;
     }
+    m_exportAbandonedJobs.destroy();   // an aborted job has ended by now
 
     static bool exportRunning = false;
     static int numberOfJobs = 1;
@@ -43791,7 +43801,8 @@ void MainWindow::resetExportOpenAbortRetries( void )
 void MainWindow::exportAbort( void )
 {
     m_exportAbortPressed = true;
-    m_exportQueue.clear();
+    m_exportAbandonedJobs.take( m_exportQueue );
+    if( !m_exportInProgress ) m_exportAbandonedJobs.destroy();   // no batch runs yet, so no exportHandler follows
     m_exportPendingDynamicTrims.clear();
     resetExportOpenAbortRetries();
 }

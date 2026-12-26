@@ -19,14 +19,17 @@
 #include <QRegularExpression>
 #include <QSemaphore>
 #include <QString>
+#include <QTemporaryDir>
 #include <QTextStream>
 #include <QTimer>
+#include <QVector>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <functional>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <vector>
 
@@ -936,6 +939,157 @@ TEST(ExportClipHold, WithoutAnExportTheBaselineWaitIsUnchanged)
     ASSERT_EQ( 4, automated.resets );
 }
 
+// r20 (sol key, point 5): an exception between taking the hold and exec() releases it once, after the dialog is gone. What was
+// held is not lost and does not run inside the unwinding. A normal way out releases once too.
+TEST(ExportClipHold, AnExceptionBeforeTheDialogReleasesTheHoldOnce)
+{
+    struct FakeDialog
+    {
+        const bool &exportInProgress;
+        bool &endedInsideTheHold;
+        ~FakeDialog() { endedInsideTheHold = exportInProgress; }
+    };
+    AnalysisPump pump;
+    bool exportInProgress = false;
+    bool endedInsideTheHold = false;
+    int landed = 0;
+    try
+    {
+        export_clip_hold::DialogHold hold( pump, exportInProgress );
+        const std::unique_ptr<FakeDialog> dialog( new FakeDialog{ exportInProgress, endedInsideTheHold } );
+        pump.runOrHold( [&landed]() { ++landed; } );
+        throw std::bad_alloc();   // as the held queue does when it cannot grow
+    }
+    catch( const std::bad_alloc & ) {}
+    ASSERT_TRUE( endedInsideTheHold );
+    ASSERT_FALSE( exportInProgress );
+    ASSERT_FALSE( pump.externalHold() );
+    ASSERT_EQ( 1, static_cast<int>( pump.externalHoldsEnded() ) );
+    ASSERT_EQ( 0, landed );
+    ASSERT_TRUE( pumpEventsUntil( [&landed]() { return landed > 0; }, 5000 ) );
+    ASSERT_EQ( 1, landed );
+
+    {
+        export_clip_hold::DialogHold hold( pump, exportInProgress );
+        pump.runOrHold( [&landed]() { ++landed; } );
+        export_clip_hold::runHeld( hold.release() );
+        ASSERT_EQ( 2, landed );
+        exportInProgress = true;   // an export that a held call started: the old hold has no more say over it
+        ASSERT_TRUE( hold.release().isEmpty() );
+    }
+    ASSERT_TRUE( exportInProgress );
+    ASSERT_EQ( 2, static_cast<int>( pump.externalHoldsEnded() ) );
+
+    // An exception inside a nested hold leaves the outer one as it is.
+    try
+    {
+        export_clip_hold::DialogHold nested( pump, exportInProgress );
+        throw std::bad_alloc();
+    }
+    catch( const std::bad_alloc & ) {}
+    ASSERT_TRUE( exportInProgress );
+    ASSERT_EQ( 2, static_cast<int>( pump.externalHoldsEnded() ) );
+}
+
+// r20 (sol key, point 3): the redraw after the GL fallback comes once, after whatever has the clip: a single-frame export, a
+// batch, an analysis session, or one after another.
+TEST(ExportClipHold, ARedrawWaitsForWhateverHasTheClipAndComesOnce)
+{
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    bool exportInProgress = false;
+    int draws = 0;
+    const auto redraw = [&]() { export_clip_hold::runWhenClipIsFree( pump, exportInProgress, [&draws]() { ++draws; } ); };
+    redraw();
+    ASSERT_EQ( 1, draws );
+    {
+        export_clip_hold::DialogHold hold( pump, exportInProgress );
+        redraw();
+        ASSERT_EQ( 1, draws );
+        export_clip_hold::runHeld( hold.release() );
+        ASSERT_EQ( 2, draws );
+    }
+    exportInProgress = true;
+    redraw();
+    ASSERT_EQ( 2, draws );
+    exportInProgress = false;
+    export_clip_hold::runHeld( pump.releaseExternalHold() );
+    ASSERT_EQ( 3, draws );
+    pump.beginSession( &worker );
+    redraw();
+    ASSERT_EQ( 3, draws );
+    exportInProgress = true;   // the session hands it back during a batch
+    export_clip_hold::runHeld( pump.endSession() );
+    ASSERT_EQ( 3, draws );
+    exportInProgress = false;
+    export_clip_hold::runHeld( pump.releaseExternalHold() );
+    ASSERT_EQ( 4, draws );
+    ASSERT_TRUE( pump.releaseExternalHold().isEmpty() );
+}
+
+// r20 (sol key, point 4): every receipt of a batch is destroyed once, whichever job the abort meets and however often it is
+// pressed, and never while its own job still runs. The loop has exportHandler's order of steps.
+TEST(ExportClipHold, AnAbortedBatchDestroysEveryReceiptOnceAndNoneUnderItsJob)
+{
+    struct Receipt
+    {
+        int &destroyed;
+        ~Receipt() { ++destroyed; }
+    };
+    for( const int jobs : { 1, 2, 3 } )
+        for( int abortedJob = -1; abortedJob < jobs; ++abortedJob )   // -1: no abort
+            for( const int presses : { 1, 2 } )
+            {
+                std::vector<int> destroyed( static_cast<size_t>( jobs ), 0 );
+                QVector<Receipt *> queue;
+                for( int &count : destroyed ) queue.append( new Receipt{ count } );
+                export_clip_hold::AbandonedJobs<Receipt> abandoned;
+                int started = 0;
+                while( true )
+                {
+                    abandoned.destroy();
+                    if( started > 0 && !queue.empty() ) delete queue.takeFirst();
+                    if( queue.empty() ) break;
+                    if( started == abortedJob )
+                        for( int press = 0; press < presses; ++press ) abandoned.take( queue );
+                    ASSERT_EQ( 0, destroyed[static_cast<size_t>( started )] );
+                    ++started;
+                }
+                ASSERT_EQ( abortedJob < 0 ? jobs : abortedJob + 1, started );
+                for( const int count : destroyed ) ASSERT_EQ( 1, count );
+            }
+
+    // The window goes away before the next step.
+    int destroyed = 0;
+    {
+        export_clip_hold::AbandonedJobs<Receipt> abandoned;
+        QVector<Receipt *> queue{ new Receipt{ destroyed }, new Receipt{ destroyed } };
+        abandoned.take( queue );
+        ASSERT_TRUE( queue.isEmpty() );
+        ASSERT_EQ( 0, destroyed );
+    }
+    ASSERT_EQ( 2, destroyed );
+}
+
+// r20 (sol key, point 1): a failed job deletes a WAV file only when its own writer made it. The real writer is asked in
+// PlaybackAudioMlvLoader.R20_OnlyAWriterThatOpenedANewFileCreatedIt.
+TEST(ExportClipHold, OnlyAFileThatTheWriterMadeIsTheJobs)
+{
+    QTemporaryDir folder;
+    ASSERT_TRUE( folder.isValid() );
+    const QString path = folder.filePath( QStringLiteral( "clip.wav" ) );
+    const auto write = [&path]()
+    {
+        QFile file( path );
+        if( file.open( QIODevice::WriteOnly ) ) file.write( "sound" );
+    };
+    const auto returnEarly = []() {};
+    ASSERT_FALSE( export_clip_hold::createsFile( path, returnEarly ) );
+    ASSERT_TRUE( export_clip_hold::createsFile( path, write ) );
+    ASSERT_FALSE( export_clip_hold::createsFile( path, returnEarly ) );   // someone else's file, and the writer did nothing
+    ASSERT_FALSE( export_clip_hold::createsFile( path, write ) );         // it was there before, so it is not deleted
+}
+
 // ---- From here on the tests read source text only: they show that MainWindow and the dialog use the code tested above. ----
 
 TEST(ExportClipHoldWiring, TheExportHoldsBeforeTheDialogAndReleasesAfterTheWorker)
@@ -944,9 +1098,12 @@ TEST(ExportClipHoldWiring, TheExportHoldsBeforeTheDialogAndReleasesAfterTheWorke
                                        "void MainWindow::on_actionExportCurrentFrame_triggered(" );
     ASSERT_TRUE( !body.isEmpty() );
     int last = -1;
-    for( const char *step : { "ui->actionPlay->setChecked( false );", "settleClipAfterPlayStop();", "m_clipLifecycleBarrier,",
-                              "export_clip_hold::DialogHold clipHold(", "exportDialog->exec();", "delete exportDialog;",
-                              "clipHold.release();", "export_clip_hold::runHeld( held );" } )
+    // r20: the hold comes before the dialog and the dialog has an owner, so an exception ends the dialog first and then the hold.
+    for( const char *step : { "ui->actionPlay->setChecked( false );", "settleClipAfterPlayStop();",
+                              "export_clip_hold::DialogHold clipHold(", "m_clipLifecycleBarrier,",
+                              "std::unique_ptr<SingleFrameExportDialog> dialogOwner( exportDialog );", "m_pRenderThread->lock();",
+                              "exportDialog->exec();", "dialogOwner.reset();", "clipHold.release();",
+                              "export_clip_hold::runHeld( held );" } )
     {
         const int at = body.indexOf( QString::fromLatin1( step ) );
         std::printf( "[export-hold-wiring] %s at %d\n", step, at );
@@ -991,6 +1148,11 @@ TEST(ExportClipHoldWiring, PlayDoesNotAdvanceDuringTheExport)
     ASSERT_TRUE( body.indexOf( QStringLiteral( "playbackHandling( timeDiff );" ) ) > guard );
 }
 
+namespace
+{
+QString codeOnly( const QString &source );
+}
+
 // Every other path of the PR's table: the function and the guard it carries.
 TEST(ExportClipHoldWiring, EveryPathToTheClipWaitsForTheExport)
 {
@@ -1020,7 +1182,9 @@ TEST(ExportClipHoldWiring, EveryPathToTheClipWaitsForTheExport)
         { "void MainWindow::scheduleAutoPlayNextClip(",
           "export_clip_hold::runOrHoldForExport( m_lookAssistPump, m_exportInProgress, playNextClip );", 1 },
         { "void MainWindow::requestFrameRefresh(", "if( m_lookAssistPump.arrivedWhileClipIsHeld() )", 1 },
-        { "void MainWindow::closeEvent(", "if( m_lookAssistPump.clipIsHeld() )", 1 },
+        // r20 (sol key, point 2): a batch sets only the flag, so the close asks for both. First in the function: nothing runs before it.
+        { "void MainWindow::closeEvent(", "if( m_exportInProgress || m_lookAssistPump.clipIsHeld() )\n    {\n        event->ignore();\n"
+          "        m_lookAssistPump.hold( [this]() { close(); } );\n        return;\n    }", 1 },
         { "void MainWindow::postPlaybackReconWarm(", "if( m_exportInProgress || m_lookAssistPump.pumping() )\n    {\n"
           "        m_lookAssistPump.hold( [this, clipGeneration]() { postPlaybackReconWarm( clipGeneration ); } );", 1 },
         { "void MainWindow::scheduleClipReopenRetry(", "const bool clipHeld = m_exportInProgress", 1 },
@@ -1032,6 +1196,17 @@ TEST(ExportClipHoldWiring, EveryPathToTheClipWaitsForTheExport)
         ASSERT_TRUE( !body.isEmpty() );
         ASSERT_EQ( site.count, static_cast<int>( body.count( QString::fromLatin1( site.guard ) ) ) );
     }
+    const QString close = codeOnly( functionBody( source, "void MainWindow::closeEvent(" ) );
+    ASSERT_TRUE( close.startsWith( QStringLiteral( "void MainWindow::closeEvent(QCloseEvent *event) { if( m_exportInProgress ||" ) ) );
+    // r20 (sol key, point 3): the redraw after the GL fallback has no way round the hold.
+    const int fallback = source.indexOf( QStringLiteral( "&GpuDisplayWindow::cpuViewRestored" ) );
+    const int fallbackEnd = source.indexOf( QStringLiteral( "\n            } );" ), fallback );
+    ASSERT_TRUE( fallback > 0 && fallbackEnd > fallback );
+    const QString restored = codeOnly( source.mid( fallback, fallbackEnd - fallback ) );
+    ASSERT_TRUE( restored.endsWith( QStringLiteral(
+        "export_clip_hold::runWhenClipIsFree( m_lookAssistPump, m_exportInProgress, [this]() "
+        "{ if ( m_fileLoaded && !ui->actionPlay->isChecked() ) drawFrame(); } );" ) ) );
+    ASSERT_EQ( 1, static_cast<int>( restored.count( QStringLiteral( "drawFrame" ) ) ) );
     // The automation autoplay start and stop wait too. No other code drives the pump's external hold.
     const int autoplay = source.indexOf( QStringLiteral( "const bool waiting = m_lookAssistPump.clipIsHeld();" ) );
     const int autoplayWait = source.indexOf( QStringLiteral( "                    if( waiting )\n" ), autoplay );
@@ -1279,14 +1454,35 @@ TEST(ExportClipHoldWiring, AFailedBatchJobCleansUpAsAFinishedOneDoes)
 {
     const QString source = readSource( "platform/qt/MainWindow.cpp" );
     const QString pipe = codeOnly( functionBody( source, "void MainWindow::startExportPipe(" ) );
+    // r20 (sol key, point 1): only files this job made. Each flag starts false and is set in one place: from the writer's file, and
+    // once the stabilisation pass runs.
     ASSERT_TRUE( pipe.contains( QStringLiteral(
-        "const auto endFailedJob = [&]() { if( !ffmpegAudioCommand.isEmpty() ) QFile::remove( wavFileName ); " ) ) );
+        "const auto endFailedJob = [&]() { if( wavFileIsThisJobs ) QFile::remove( wavFileName ); "
+        "if( stabPassStarted ) QFile::remove( QString( vidstabFile ).remove( QLatin1Char( \"\" ) ) ); if( !ui->" ) ) );
+    ASSERT_TRUE( pipe.contains( QStringLiteral( "bool wavFileIsThisJobs = false; bool stabPassStarted = false;" ) ) );
+    ASSERT_TRUE( pipe.contains( QStringLiteral( "wavFileIsThisJobs = export_clip_hold::createsFile( wavFileName, [&]() {" ) ) );
+    const int stabStart = pipe.indexOf( QStringLiteral( "if( !stabPipeline.start( stabStages ) )" ) );
+    ASSERT_TRUE( stabStart > 0 );
+    ASSERT_TRUE( pipe.indexOf( QStringLiteral( "} else { stabPassStarted = true;" ), stabStart ) > stabStart );
+    ASSERT_EQ( 2, static_cast<int>( pipe.count( QStringLiteral( "wavFileIsThisJobs = " ) ) ) );
+    ASSERT_EQ( 2, static_cast<int>( pipe.count( QStringLiteral( "stabPassStarted = " ) ) ) );
     ASSERT_TRUE( pipe.contains( QStringLiteral( "{ setMlvDontAlwaysUseAmaze( m_pMlvObject ); } m_dontDraw = false; emit exportReady(); };" ) ) );
     ASSERT_EQ( 4, static_cast<int>( pipe.count( QStringLiteral( "); endFailedJob(); return; }" ) ) ) );
     const QString mlv = codeOnly( functionBody( source, "void MainWindow::startExportMlv(" ) );
     const int unopened = mlv.indexOf( QStringLiteral( "if (!mlvOut) { if( QMessageBox::critical( this," ) );
     ASSERT_TRUE( unopened > 0 );
     ASSERT_TRUE( mlv.indexOf( QStringLiteral( "exportAbort(); m_dontDraw = false; emit exportReady(); return; }" ), unopened ) > unopened );
+    // r20 (sol key, point 4): every abort goes through exportAbort, which hands the receipts over, and the batch's next step
+    // destroys them before it looks at the queue. The other clear() is the constructor's, of a queue that is still empty.
+    const QString abort = codeOnly( functionBody( source, "void MainWindow::exportAbort( void )" ) );
+    ASSERT_TRUE( abort.contains( QStringLiteral(
+        "m_exportAbandonedJobs.take( m_exportQueue ); if( !m_exportInProgress ) m_exportAbandonedJobs.destroy();" ) ) );
+    ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral( "m_exportQueue.clear();" ) ) ) );
+    const QString handler = codeOnly( functionBody( source, "void MainWindow::exportHandler( void )" ) );
+    const int held = handler.indexOf( QStringLiteral( "m_lookAssistPump.hold( [this]() { exportHandler(); } ); return; }" ) );
+    const int destroyed = handler.indexOf( QStringLiteral( "m_exportAbandonedJobs.destroy();" ) );
+    ASSERT_TRUE( held > 0 && destroyed > held );
+    ASSERT_TRUE( handler.indexOf( QStringLiteral( "m_exportQueue.takeFirst();" ) ) > destroyed );
     const QString mac = codeOnly( functionBody( source, "void MainWindow::startExportAVFoundation(" ) );
     ASSERT_EQ( 2, static_cast<int>( mac.count( QStringLiteral(
         "{ setMlvDontAlwaysUseAmaze( m_pMlvObject ); } m_dontDraw = false; emit exportReady(); return; }" ) ) ) );

@@ -2416,6 +2416,7 @@ private:
     QString m_defaultReceiptFileName;
     ReceiptSettings *m_pReceiptClipboard;
     QVector<ReceiptSettings*> m_exportQueue;
+    export_clip_hold::AbandonedJobs<ReceiptSettings> m_exportAbandonedJobs;
     SessionModel* m_pModel;
     QSortFilterProxyModel* m_pProxyModel;
     QItemSelectionModel* m_pSelectionModel;
