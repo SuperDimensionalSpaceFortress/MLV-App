@@ -17,6 +17,7 @@
 #include "PlaybackEnvFlags.h"
 #include <QString>
 #include <QtGlobal>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -67,6 +68,38 @@ struct Row
     int engineMode;
     Presenter texturePresenter;
     int cpuObservation = 0; // MLV_CPU_* for this render attempt only
+    std::int64_t handoffUs = 0; // when the presenter returned, on the clock of the Play start and stop
+};
+
+inline std::int64_t microseconds( double stageSeconds )
+{
+    return static_cast<std::int64_t>( std::llround( stageSeconds * 1e6 ) );
+}
+
+// The frame whose finish is still running. That finish ticks Play on before it writes the frame's row, and the tick can
+// stop Play, which closes the session. The stop writes the row first, so the frame gets one row, in its own session.
+// Only addresses are held: drop() must follow the tick.
+template<class Frame, class Context> class Unrecorded
+{
+public:
+    void hold( std::uint64_t display, const Frame &frame, const Context &context )
+    {
+        m_display = display;
+        m_frame = &frame;
+        m_context = &context;
+    }
+    void drop() { m_frame = nullptr; }
+    template<class Write> void writeTo( Write write )
+    {
+        const Frame *frame = m_frame;
+        drop();
+        if( frame ) write( m_display, *frame, *m_context );
+    }
+
+private:
+    std::uint64_t m_display = 0;
+    const Frame *m_frame = nullptr;
+    const Context *m_context = nullptr;
 };
 
 // Only record numeric fields. The smoke runner formats bounded batches after
@@ -110,7 +143,7 @@ public:
     // sequence of batch offsets and independently matched run/session binding.
     static const char *columns()
     {
-        return "serial,display,request,render_input,image_w,image_h,recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter,cpu_observation";
+        return "serial,display,request,render_input,image_w,image_h,recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter,cpu_observation,handoff_us";
     }
 
     std::string batch( std::size_t first ) const
@@ -127,7 +160,7 @@ public:
                   + ',' + std::to_string( r.scale ) + ',' + std::to_string( r.pipeline )
                   + ',' + std::to_string( r.engineMode )
                   + ',' + std::to_string( static_cast<int>( r.texturePresenter ) )
-                  + ',' + std::to_string( r.cpuObservation );
+                  + ',' + std::to_string( r.cpuObservation ) + ',' + std::to_string( r.handoffUs );
         }
         return data;
     }

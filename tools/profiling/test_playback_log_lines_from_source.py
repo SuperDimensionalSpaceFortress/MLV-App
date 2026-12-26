@@ -56,8 +56,10 @@ def event(name, which=0, **values):
     return PREFIX + "interaction_trace event=" + name + " " + fill(events(name)[which], values)
 
 
-def run(rows=9, pipeline="cpu", observations=None, unpaced=True):
-    """A whole measured session, in the order finishPlaybackSmokeTelemetry() and the swap summary write it."""
+def run(rows=9, pipeline="cpu", observations=None, unpaced=True, handed=None):
+    """A whole measured session, in the order finishPlaybackSmokeTelemetry() and the swap summary write it. Frame i is counted
+    at 100 + 41 i ms on the Play clock and handed over then too, unless handed holds the hand-over times in microseconds."""
+    handed = handed or [100_000 + 41_000 * i for i in range(rows)]
     tag = {p: 0 for p in handoffs.PIPELINES}
     tag[pipeline] = rows
     span = 41 * (rows - 1)
@@ -78,11 +80,11 @@ def run(rows=9, pipeline="cpu", observations=None, unpaced=True):
                   timeline_fps_after_first_present=fps, presented_fps_after_first_present=fps, first_present_catchup_frames=1),
             smoke("gpu_summary", **{p + "_frames": n for p, n in tag.items()})]
     columns = re.search(r'columns\(\)\s*\{\s*return "([^"]+)"', source("PlaybackFrameHandoff.h"))[1]
-    out.append(smoke("handoffs", seen=rows, rows=rows, cols=columns, start_qpc_ms="87.000", stop_qpc_ms=f"{100 + span}.000", closed_qpc_ms=f"{100 + span}.000"))
+    out.append(smoke("handoffs", seen=rows, rows=rows, cols=columns, start_qpc_ms="87.000", stop_qpc_ms=f"{100 + span}.000", closed_qpc_ms=f"{100 + span}.000", closed_cut_in=1))
     texture = pipeline == handoffs.PIPELINES[4]
     observations = observations or [2] * rows
     data = [f"{14 + i},{i},{i},{i},1808,2268,{'1808,2268' if texture else '0,0'},1,{handoffs.PIPELINES.index(pipeline)},1,"
-            f"{int(texture)},{0 if texture else observations[i]}" for i in range(rows)]
+            f"{int(texture)},{0 if texture else observations[i]},{handed[i]}" for i in range(rows)]
     out += [smoke("handoff_batch", first=i, data=";".join(data[i:i + 8])) for i in range(0, rows, 8)]
     if unpaced:
         header = joined(re.search(r'\*header\(\)\s*\{\s*return ((?:"[^"]*"\s*)+);', source("PlaybackPresentTrace.h"))[1])
@@ -178,7 +180,7 @@ class HandoffLinesOfTheCurrentSource(unittest.TestCase):
                                   "finishPlaybackSmokeTelemetry(") if name == "toggle" else ())
                 for call in later:
                     self.assertLess(stamp, body.index(call), call)
-        self.assertIn(".arg( m_playbackHandoffs.stopMs( now * 1000.0 ), 0, 'f', 3 ).arg( now * 1000.0, 0, 'f', 3 );", MAIN)
+        self.assertIn(".arg( m_playbackHandoffs.stopMs( now * 1000.0 ), 0, 'f', 3 ).arg( now * 1000.0, 0, 'f', 3 )\n", MAIN)
 
     def test_no_wait_while_stopping_turns_a_short_pause_into_a_long_gap(self):
         # The order of the calls comes from the source; the clock is made up. The last frame is 78 to 88 ms old when the stop
@@ -218,10 +220,10 @@ class HandoffLinesOfTheCurrentSource(unittest.TestCase):
 class RecordsOfOnePlayAgree(unittest.TestCase):
     """PLAYBACK-FRAME-HANDOFF-LAND-1 r7: the fields of other records about a Play that are compared with the frame record."""
 
-    def stopped(self, rows, stop, position=None):
+    def stopped(self, rows, stop, position=None, handed=None):
         """A run whose Play stop is at `stop` (ms on the clock of the record); the session starts at 87 and closes later."""
         closed = f"stop_qpc_ms={100 + 41 * (rows - 1)}.000 closed"
-        lines = [line.replace(closed, f"stop_qpc_ms={stop} closed") for line in run(rows=rows)]
+        lines = [line.replace(closed, f"stop_qpc_ms={stop} closed") for line in run(rows=rows, handed=handed)]
         if position is not None:
             lines = [line.replace(f"current_position={rows - 1} ", f"current_position={position} ") for line in lines]
         return lines
@@ -250,21 +252,95 @@ class RecordsOfOnePlayAgree(unittest.TestCase):
                 self.assertEqual(app["submitted_after_play_stop"], rows - handed)
 
     def test_a_figure_the_log_cannot_date_is_not_reported(self):
-        # A paced run has no timing trace, and without a swap trace nothing says when a frame was handed over.
+        # The rows date a paced run too, without a timing trace. A log whose rows carry no hand-over time dates nothing, even
+        # with a timing trace: its times are count times.
         lines = [line.replace("stop_qpc_ms=428.000 closed", "stop_qpc_ms=300.000 closed") for line in run(unpaced=False)]
         app = audit(lines, pace="paced", require_stop_clock=True)["presentation_window"]
-        self.assertIsNone(app["presented_fps_after_first_present"])
-        self.assertIsNone(app["submitted_after_play_stop"])
-        self.assertEqual(app["first_present_to_stop_ms"], 200)
-        whole = audit(run(unpaced=False), pace="paced")["presentation_window"]
-        self.assertEqual(whole["presented_fps_after_first_present"], round(8000 / 328, 3))
+        self.assertEqual([app[k] for k in self.DATED], [13, 200, "play_stop", 4, 20, None])
+        for unpaced in (False, True):
+            older = [re.sub(r",\d{6}(?=;|$)", "", line).replace(",handoff_us", "") if "handoff" in line else line
+                     for line in run(unpaced=unpaced)]
+            app = audit(older, pace="unpaced" if unpaced else "paced", require_stop_clock=True)["presentation_window"]
+            with self.subTest(unpaced=unpaced):
+                self.assertEqual([app[k] for k in self.DATED], [None] * 6)
         # The toolbar Stop seeks back to cut-in before the summary reads the position, so the travel up to the stop is gone.
+        handed = [100_000 + 41_000 * i for i in range(8)] + [427_000]
         for position, known in ((8, True), (9, True), (7, False), (0, False)):
-            lines = [line.replace(",341.000,", ",340.000,") for line in self.stopped(9, "427.900", position)]
-            app = audit(lines, require_stop_clock=True)["presentation_window"]
+            app = audit(self.stopped(9, "427.900", position, handed), require_stop_clock=True)["presentation_window"]
             with self.subTest(position=position):
                 self.assertEqual(app["submitted_after_play_stop"], 0)
                 self.assertEqual(app["timeline_fps_after_first_present"] is not None, known)
+
+    DATED = ("play_to_first_present_ms", "first_present_to_stop_ms", "window_end", "submitted_after_play_stop",
+             "presented_fps_after_first_present", "timeline_fps_after_first_present")
+
+    def test_the_window_and_its_rate_run_on_hand_over_times(self):
+        # Review finding A2, generated: each frame is counted up to 40 ms after its hand-over, and the last count can lie after
+        # the stop although the hand-over does not (A1). The oracle is exact and knows only the hand-overs and the stop.
+        from fractions import Fraction
+        import random
+        rng = random.Random(1185)
+        for _ in range(300):
+            rows = rng.randint(2, 20)
+            handed = [100_000 + 41_000 * i - rng.randint(0, 40_000 if i else 12_000) for i in range(rows)]
+            stop = rng.randint(handed[-1], 100_000 + 41_000 * (rows - 1) - 1) if rng.random() < .5 else handed[-1] + 1
+            stop = min(max(stop, handed[-1]), 100_000 + 41_000 * (rows - 1))
+            text = f"{stop // 1000}.{stop % 1000:03d}"
+            with self.subTest(handed=handed, stop=stop):
+                app = audit(self.stopped(rows, text, handed=handed), require_stop_clock=True)["presentation_window"]
+                window = stop - handed[0]
+                self.assertEqual(app["first_present_to_stop_ms"], window / 1000)
+                self.assertEqual(app["play_to_first_present_ms"], (handed[0] - 87_000) / 1000)
+                self.assertEqual(app["submitted_after_play_stop"], 0)
+                self.assertEqual(app["presented_fps_after_first_present"], round(float(Fraction((rows - 1) * 10**6, window)), 3))
+
+    def test_impossible_hand_over_times_are_refused(self):
+        good = [100_000, 141_000, 182_000]
+        audit(run(rows=3, handed=good))
+        for at, time in ((0, 86_998), (1, 99_999), (1, 141_002), (2, 140_999), (2, 182_002), (0, -1), (0, "")):
+            bad = [time if i == at else t for i, t in enumerate(good)]
+            with self.subTest(handed=bad), self.assertRaises(ValueError):
+                audit(run(rows=3, handed=bad))
+
+    def test_a_cut_in_that_moved_during_play_leaves_no_travel_rate(self):
+        # Review finding A3: cut-in moves from 1 to 101 and the toolbar Stop seeks there before the next frame. Frames 0 to 8
+        # were shown, the slider stands on 100, and the travel of 101 frames holds the seek.
+        def log(closed_cut_in, position=100, moved=101):
+            old, whole = f"{1000 * 9 / 341:.3f}", f"{1000 * moved / 341:.3f}"
+            return [line.replace("closed_cut_in=1", closed_cut_in).replace("timeline_delta=9 ", f"timeline_delta={moved} ")
+                    .replace("timeline_delta_abs=9 ", f"timeline_delta_abs={moved} ").replace("timeline_fps=" + old, "timeline_fps=" + whole)
+                    .replace("skipped_or_unpresented_frames=0", f"skipped_or_unpresented_frames={max(0, moved - 9)}")
+                    .replace("timeline_fps_after_first_present=24.390", f"timeline_fps_after_first_present={1000 * (moved - 1) / 328:.3f}")
+                    for line in self.stopped(9, "427.900", position, [100_000 + 41_000 * i for i in range(8)] + [427_000])]
+        def travel(lines):
+            return audit(lines, require_stop_clock=True)["presentation_window"]["timeline_fps_after_first_present"]
+        self.assertIsNone(travel(log("closed_cut_in=101")))
+        self.assertIsNone(travel(log("closed_cut_in=7", 8, 9)))     # moved, and the slider stands elsewhere
+        self.assertIsNone(travel([line.replace(" closed_cut_in=1", "") for line in log("closed_cut_in=1", 8, 9)]))
+        self.assertEqual(travel(log("closed_cut_in=1", 8, 9)), round(8_000_000 / 327_900, 3))
+        # The app prints the live box, which is where the toolbar Stop seeks to.
+        self.assertIn(".arg( ui->spinBoxCutIn->value() );", MAIN[MAIN.index("closed_cut_in=%8"):][:900])
+
+    def test_the_frame_whose_own_finish_stops_play_gets_its_row(self):
+        # Review finding A1. The tail tick of finishPresentedFrame() can stop Play, and the stop closes the session, so the
+        # frame is held across the tick and the stop writes its row before the close.
+        finish = MAIN[MAIN.index("void MainWindow::finishPresentedFrame("):]
+        finish = finish[:finish.index("\n}\n")]
+        steps = [finish.index(text) for text in (
+            "if( m_playbackHandoffs.enabled() ) m_playbackHandoffUnrecorded.hold( displayFrame, readyFrame, requestContext );",
+            "            timerFrameEvent();\n", "m_playbackHandoffUnrecorded.drop();",
+            "notePlaybackSmokePresentedFrame( displayFrame, readyFrame, requestContext );")]
+        self.assertEqual(steps, sorted(steps))
+        self.assertEqual(finish.count("timerFrameEvent();"), 1)
+        toggle = MAIN[MAIN.index("void MainWindow::on_actionPlay_toggled(bool checked)"):]
+        toggle = toggle[:toggle.index("\n}\n")]
+        write = toggle.index("m_playbackHandoffUnrecorded.writeTo(")
+        self.assertLess(toggle.index(self.stop_stamp), write)
+        self.assertRegex(toggle[write:], r"\{ notePlaybackSmokePresentedFrame\( frame, ready, context \); \} \);\s+finishPlaybackSmokeTelemetry\(")
+        # The row takes the stamp of the hand-over itself. No clock is read for it.
+        self.assertRegex(MAIN, r"playback_frame_handoff::microseconds\( m_lastPlaybackPresentEndStageTime \)[^\n]*\n\s*\} \);")
+
+    stop_stamp = HandoffLinesOfTheCurrentSource.STAMP
 
     def test_the_travel_read_at_the_close_is_not_given_as_travel_up_to_the_stop(self):
         # The input of review finding A1: six frames are handed over after the stop, so the slider moved on after it too.
@@ -280,8 +356,8 @@ class RecordsOfOnePlayAgree(unittest.TestCase):
         for name, cut_in, shown, moved in (("both frames are source 0", 1, 0, 0), ("Play began before cut-in", 100, 1, 99)):
             rate = f"{1000 * max(0, moved - 1) / 41:.3f}"
             lines = []
-            for line in self.stopped(2, "140.500", cut_in - 1):
-                line = (line.replace(",54.000,", ",40.000,").replace("cut_in=1 ", f"cut_in={cut_in} ")
+            for line in self.stopped(2, "140.500", cut_in - 1, [100_000, 127_000]):
+                line = (line.replace(" cut_in=1 ", f" cut_in={cut_in} ").replace("closed_cut_in=1", f"closed_cut_in={cut_in}")
                         .replace("last_presented_frame=1 ", f"last_presented_frame={shown} ")
                         .replace("15,1,1,1,", f"15,{shown},{shown},{shown},").replace("row=1,1,", f"row=1,{shown},")
                         .replace("timeline_delta=2 ", f"timeline_delta={moved} ").replace("timeline_delta_abs=2 ", f"timeline_delta_abs={moved} ")

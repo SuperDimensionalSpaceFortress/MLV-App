@@ -28,13 +28,18 @@ terminal pause. The original gate-based metrics also include summary overhead.
 Play stop is the moment Play was switched off, or the moment the session closed when Play went on
 for window captures. Work the app does between the two is in the gate time, not in the pause.
 A frame first painted after Play stop is outside playback_window; painted_after_play_stop counts such frames.
-presentation_window ends at Play stop too when the log has the Play clock; its window_end field says which.
-There, submitted_after_play_stop counts frames handed over after the stop, which the rate up to the stop leaves out.
-It and presented_fps_after_first_present are null when the log does not date the hand-overs: no timing trace and no swap
-trace with every frame painted by the stop. The times in the frame records of a HEAVY arm are not used for it.
-timeline_fps_after_first_present is slider travel, which the app reads when the session closes. It is null where that
-need not be the travel up to the stop: a frame was handed over after the stop, or the slider stands before the last
-frame shown or on cut-in, where the toolbar Stop puts it. A null figure is unknown; take it from no other field.
+A tick of the last frame's own finish can stop Play. The app then still writes that frame's row, so its count time lies after
+the stop and its hand-over before it. The finish-part timings of that one frame are missing from the app's averages.
+presentation_window runs from the first hand-over to Play stop, and its presented rate counts the hand-overs in it. Both use
+handoff_us, the time in each row at which the presenter returned. The app's own first_present_ms, paced_elapsed_ms and rates
+run from the time a frame was counted, which is later; they are checked, not reported.
+submitted_after_play_stop counts frames handed over after the stop, which the rate leaves out.
+A log without handoff_us gives null for all of these, whatever other times it holds.
+timeline_fps_after_first_present is slider travel from the first count to the stop, because the app measures the travel of
+the first wait at that count. It is null where the travel, read when the session closes, need not be the travel up to the
+stop: a frame was handed over after the stop, the slider stands before the last frame shown or on cut-in, where the toolbar
+Stop puts it, or cut-in moved during Play. A log that does not say where cut-in stood at the close gives null too.
+A null figure is unknown; take it from no other field.
 These contradictions are refused: a scale clamp that is off but names a requested scale, a frame record
 (HEAVY arm) that differs from its row, a run identity with another native rate or another render size, a summary of
 reduced reconstruction, a window-capture close with an earlier stop, swap summary times that are not its events' times.
@@ -72,6 +77,7 @@ from pathlib import Path
 COLUMNS = ("serial,display,request,render_input,image_w,image_h,"
            "recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter")
 CPU_COLUMNS = COLUMNS + ",cpu_observation"
+TIMED_COLUMNS = CPU_COLUMNS + ",handoff_us"
 CPU_OBSERVATIONS = ("unobserved", "bilinear", "amaze", "cache", "ambiguous")
 PRESENTERS = ("none", "cuda_direct", "cuda_retained", "cuda_bridge", "gl_compute", "bilinear", "unknown", "amaze_texture")
 EXPECTED = {"none": {0}, "cuda_amaze": {1, 2, 3}, "gl_amaze": {4}, "bilinear": {5}, "amaze_texture": {7}}
@@ -186,13 +192,13 @@ def travel_fps(value, frames, span_us):
     return 0.0
 
 
-def presentation_window(summary, timing, n, clock, submitted, cut_in):
+def presentation_window(summary, timing, n, clock, handed, cut_in):
     """Audit the application's first-present clock separately from GPU swaps.
 
-    The app's own paced span and rates run to the close of the session, after the work that stopping does. With the
-    Play clock they are reported to Play stop instead; without it, window_end says where they end. submitted is how
-    many of the n frames were handed over by that stop, or None when the log does not say. cut_in is the first source
-    frame of the cut, from 0. A figure the log cannot date is None, never a guess."""
+    The app's own paced span and rates start where the first frame was counted and run to the close of the session, after
+    the work that stopping does. They are only checked. What is reported runs from the first hand-over to Play stop. handed
+    holds the hand-over times on the Play clock, and is empty for a log without them. cut_in is the first source frame of the
+    cut, from 0, or None when it moved or the log does not say. A figure the log cannot date is None, never a guess."""
     elapsed = thousandths(summary.get("elapsed_ms", ""))
     first = thousandths(timing.get("first_present_ms", ""))
     span = thousandths(timing.get("paced_elapsed_ms", ""))
@@ -202,32 +208,31 @@ def presentation_window(summary, timing, n, clock, submitted, cut_in):
     target = thousandths(timing.get("pace_fps", ""))
     require(native > 0 and target > 0 and summary.get("pace_fps") == timing["pace_fps"]
             and summary.get("fps_override") in ("0", "1"), "inconsistent pace settings")
-    presented = checked_fps(timing.get("presented_fps_after_first_present", ""), n - 1, span, 1)
+    checked_fps(timing.get("presented_fps_after_first_present", ""), n - 1, span, 1)
     catchup = number(timing.get("first_present_catchup_frames", ""))
     moved = number(summary.get("timeline_delta_abs", ""))
     require(summary.get("timeline_delta") in ((str(moved), f"-{moved}") if moved else ("0",))
             and summary.get("skipped_or_unpresented_frames") == str(max(0, moved - n)), "inconsistent timeline travel")
     checked_fps(summary.get("presented_fps", ""), n, elapsed, 1)
     travel_fps(summary.get("timeline_fps", ""), moved, elapsed)
-    timeline = travel_fps(timing.get("timeline_fps_after_first_present", ""), max(0, moved - catchup), span)
-    after = None
-    if clock is not None and clock[1] < clock[2]:
-        # Play was switched off before the session closed. The app's figures are checked above, then cut back to the stop.
-        span = clock[1] - clock[0] - first
-        require(span > 1, "Play stopped before the first present")
-        presented = None
-        if submitted is not None:
-            after = n - submitted
-            presented = round((submitted - 1) * 1_000_000 / span, 3)
+    travel_fps(timing.get("timeline_fps_after_first_present", ""), max(0, moved - catchup), span)
+    lead = window = after = presented = timeline = None
+    if handed:
+        start, stop, _ = clock
+        lead, window = handed[0] - start, stop - handed[0]
+        require(window > 1, "Play stopped before the first present")
+        # One microsecond is what two separately rounded clock reads can be apart.
+        after = sum(t > stop + 1 for t in handed)
+        presented = round((n - after - 1) * 1_000_000 / window, 3)
         # The travel is read when the session closes, after the stop. In the app one unbroken call leads from the stop to
         # that read, and only the toolbar Stop moves the slider in it, to cut-in. A slider that stands there says nothing.
+        counted = stop - start - first
         position, last = summary.get("current_position"), summary.get("last_presented_frame", "")
-        kept = position is not None and cut_in != number(position) >= number(last) and not after
-        timeline = round(max(0, moved - catchup) * 1_000_000 / span, 3) if kept else None
-    elif clock is not None:
-        after = 0
-    return dict(play_to_first_present_ms=first / 1000, first_present_to_stop_ms=span / 1000,
-                window_end="session_end" if clock is None else "play_stop", submitted_after_play_stop=after,
+        if (not after and counted > 1 and cut_in is not None and position is not None
+                and cut_in != number(position) >= number(last)):
+            timeline = round(max(0, moved - catchup) * 1_000_000 / counted, 3)
+    return dict(play_to_first_present_ms=lead / 1000 if handed else None, first_present_to_stop_ms=window / 1000 if handed else None,
+                window_end="play_stop" if handed else None, submitted_after_play_stop=after,
                 presented_fps_after_first_present=presented, timeline_fps_after_first_present=timeline,
                 first_present_catchup_frames=catchup, native_fps=native / 1000,
                 configured_pace_fps=target / 1000, fps_override=summary["fps_override"] == "1")
@@ -476,21 +481,23 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
     require(0 <= low <= high < number(summary.get("total_frames", "")), "invalid cut")
     n = number(summary.get("presented_frames", ""), 4096)
     require(n >= 2 and str(n) == header.get("rows") == header.get("seen"), "missing or capped rows")
-    require(header.get("cols") in (COLUMNS, CPU_COLUMNS), "unknown columns")
-    observed = header["cols"] == CPU_COLUMNS
+    require(header.get("cols") in (COLUMNS, CPU_COLUMNS, TIMED_COLUMNS), "unknown columns")
+    observed, timed = header["cols"] != COLUMNS, header["cols"] == TIMED_COLUMNS
     cpu = collections.Counter()
     expected_cpu = {0: "bilinear", 1: "amaze"}.get(engine_mode)
     if require_cpu_observations:
         require(observed and pipeline == "cpu" and expected_cpu, "missing CPU evidence or wrong route")
     required = {"session", "rows", "seen", "cols"}
-    clock = None
-    if set(header) == required | {"start_qpc_ms", "stop_qpc_ms", "closed_qpc_ms"}:
+    clock, handed = None, []
+    # Where the toolbar Stop seeks to is the cut-in of that moment. The start line holds the one of the Play start.
+    cut_in = low if number(header.get("closed_cut_in", "0")) == low + 1 else None
+    if set(header) - {"closed_cut_in"} == required | {"start_qpc_ms", "stop_qpc_ms", "closed_qpc_ms"}:
         clock = tuple(thousandths(header[key]) for key in ("start_qpc_ms", "stop_qpc_ms", "closed_qpc_ms"))
         require(clock[0] < clock[1] <= clock[2] and
                 abs(clock[2] - clock[0] - thousandths(summary.get("elapsed_ms", ""))) <= 1,
                 "inconsistent Play clock")
     else:
-        require(set(header) == required and not require_stop_clock, "missing clock or unexpected header")
+        require(set(header) == required and not timed and not require_stop_clock, "missing clock or unexpected header")
     # Window captures close the session while Play goes on, so such a record has no stop before its close.
     require(clock is None or summary["reason"] != "visual-capture" or clock[1] == clock[2],
             "a session that closed for window captures has no Play stop")
@@ -514,7 +521,9 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
         require(len(rows) == min(8, n - index), "missing or extra rows")
         for row in rows:
             parts = row.split(",")
-            require(len(parts) == (13 if observed else 12), "row shape")
+            require(len(parts) == header["cols"].count(",") + 1, "row shape")
+            if timed:
+                handed.append(number(parts.pop()))
             if observed:
                 observation = CPU_OBSERVATIONS[number(parts.pop(), len(CPU_OBSERVATIONS) - 1)]
                 cpu[observation] += 1
@@ -564,6 +573,8 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
             last_serial = max(last_serial, serial)
             index += 1
     require(index == n, "incomplete trace")
+    require(not timed or clock[0] <= handed[0] + 1 and handed[-1] <= clock[2] + 1
+            and all(a <= b for a, b in zip(handed, handed[1:])), "impossible hand-over times")
     if require_cpu_observations:
         require(cpu[expected_cpu] > 0, "no matching fresh CPU debayer")
     if observed:
@@ -586,6 +597,8 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
         require(abs(times[0] - thousandths(summary.get("first_present_ms", ""))) <= 1
                 and all(a < b for a, b in zip(times, times[1:]))
                 and times[-1] <= thousandths(summary.get("elapsed_ms", "")) + 1, "impossible times in the timing trace")
+        # A frame is counted after its hand-over.
+        require(all(t - clock[0] <= counted + 1 for t, counted in zip(handed, times)), "a frame counted before its hand-over")
         tag, trace = next(stream, (None, None))
     extra = {}
     if expect_play is not None:
@@ -603,16 +616,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
         tag, trace = next(stream, (None, None))
     require(tag is None, "extra evidence")
     check_side_records(side, shown, summary)
-    # How many frames were handed over by the stop. The timing trace dates each one; one microsecond is what its separately
-    # rounded clock reads can be apart. Without it, only a swap trace with every frame painted by the stop still says.
-    submitted = n
-    if clock is not None and clock[1] < clock[2]:
-        if times:
-            submitted = sum(t <= clock[1] - clock[0] + 1 for t in times)
-        else:
-            window = extra.get("window_swap_trace", {}).get("playback_window")
-            submitted = n if window and not window["painted_after_play_stop"] else None
-    extra["presentation_window"] = presentation_window(summary, timing_summary, n, clock, submitted, low)
+    extra["presentation_window"] = presentation_window(summary, timing_summary, n, clock, handed, cut_in)
     for label in PIPELINES:
         require(counts[label] == number(gpu.get(label + "_frames", ""), n), "pipeline totals disagree")
     # One name only when every row carries it. A cached, ambiguous or unobserved row among fresh kernels makes it mixed.

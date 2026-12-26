@@ -37294,7 +37294,8 @@ void MainWindow::notePlaybackSmokePresentedFrame(
                     && telemetryBoolValue( timing, "gpu_playback_recon_amaze_texture_present_active" ),
                 readyFrame.usedGpuBilinearDebayer,
                 timing.value( QStringLiteral("gpu_playback_recon_texture_present_handoff_mode") ).toString() ),
-            readyFrame.cpuDebayerObservation
+            readyFrame.cpuDebayerObservation,
+            playback_frame_handoff::microseconds( m_lastPlaybackPresentEndStageTime )   // this frame's own hand-over, stamped before its finish
         } );
     }
     m_playbackSmokeGpuPreviewPaints.noteHandOff(
@@ -40051,11 +40052,12 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
         const auto session = static_cast<qulonglong>( m_playbackSmokeSessionId );
         // Share the original Play interval with the swap audit. Closed is the
         // summary's own end. The swap summary gate comes later still.
-        qInfo().noquote() << QStringLiteral( "playback_smoke.handoffs session=%1 seen=%2 rows=%3 cols=%4 start_qpc_ms=%5 stop_qpc_ms=%6 closed_qpc_ms=%7" )
+        qInfo().noquote() << QStringLiteral( "playback_smoke.handoffs session=%1 seen=%2 rows=%3 cols=%4 start_qpc_ms=%5 stop_qpc_ms=%6 closed_qpc_ms=%7 closed_cut_in=%8" )
             .arg( session ).arg( static_cast<qulonglong>( m_playbackHandoffs.seen() ) )
             .arg( static_cast<qulonglong>( m_playbackHandoffs.size() ) ).arg( QLatin1String( Handoffs::columns() ) )
             .arg( m_playbackSmokeStartTime * 1000.0, 0, 'f', 3 )
-            .arg( m_playbackHandoffs.stopMs( now * 1000.0 ), 0, 'f', 3 ).arg( now * 1000.0, 0, 'f', 3 );
+            .arg( m_playbackHandoffs.stopMs( now * 1000.0 ), 0, 'f', 3 ).arg( now * 1000.0, 0, 'f', 3 )
+            .arg( ui->spinBoxCutIn->value() );   // the toolbar Stop seeks here, not to the cut-in of the start line
         for( size_t first = 0; first < m_playbackHandoffs.size(); first += Handoffs::batchSize )
             qInfo().noquote() << QStringLiteral( "playback_smoke.handoff_batch session=%1 first=%2 data=%3" )
                 .arg( session ).arg( static_cast<qulonglong>( first ) )
@@ -41481,6 +41483,10 @@ void MainWindow::on_actionPlay_toggled(bool checked)
         // line) BEFORE the smoke end's barrier waits out a committed sync: a late-open retry it waits for is stale and opens no new PCM
         // after Play was unchecked (Stop and the clip end both reach here first; on_actionPlay_triggered's stop() queues the silence)
         if( m_pRenderThread ) m_pRenderThread->drainPendingRetainedBayerReleases();
+        // PLAYBACK-FRAME-HANDOFF-LAND-1 r11: a frame on the screen whose own finish ticked Play into this stop still has no row
+        m_playbackHandoffUnrecorded.writeTo( [this]( uint64_t frame, const RenderFrameThread::ReadyFrame &ready,
+                                                    const PresentationRequestContext &context )
+            { notePlaybackSmokePresentedFrame( frame, ready, context ); } );
         finishPlaybackSmokeTelemetry( "play-stop" );
         m_conformDropDebtFrames = 0.0;   // r30 (Dot D1): a stop clears it only after the conform line printed it (carried_debt)
         // CPU-SCOPE-LIVE-HEAP-CORRUPTION-1 F2: selectDebayerAlgorithm and applyEffectiveDualIsoPlaybackSettings
@@ -44621,8 +44627,10 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                 m_playbackTimelineSourceDrawBeginStageTime = displayStart;
             }
             const int tailAdvancePositionBefore = ui->horizontalSliderPosition->value();
+            if( m_playbackHandoffs.enabled() ) m_playbackHandoffUnrecorded.hold( displayFrame, readyFrame, requestContext );
             timerFrameEvent();
             m_playbackTailAdvanceMovedFrame = ui->horizontalSliderPosition->value() != tailAdvancePositionBefore;
+            m_playbackHandoffUnrecorded.drop();   // Play goes on: the call below writes the row
             const double advance_return = mlv_stage_timing_now();
             m_lastDrawFrameReadyAdvanceMs =
                 (advance_return - advance_start) * 1000.0;
