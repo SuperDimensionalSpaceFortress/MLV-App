@@ -758,3 +758,48 @@ and the pipeline replay passed 13. The GUI and batch matched again on
 frames 0, 59 and 119 in each of the three 120-frame exports. All files
 still match the prior verified outputs. The final profile markers
 preceded exit by 541, 227 and 253 ms in clip order.
+
+### Keep ordinary exports and calibration consistent
+
+The daylight retry now receives the original preparation deadline. The
+recovery pass checks it before reading the white balance model and again
+before starting a linear measurement. An ordinary export retains the
+existing policy for unreadable frames. A verification run still rejects
+any placeholder. The forced HQ reconstruction checks remain in force.
+
+When the GUI and an older receipt disagree, private analysis now copies
+the active RAW correction switch, dark subtraction mode and external
+filename. A missing file with subtraction switched off no longer prevents
+dynamic sampling. An external calibration no longer changes which frame
+the manual daytime solver selects. The GUI compares the actual subtraction
+pixels and black level with the private decoder before accepting the grade.
+If it cannot establish agreement, it skips that result. A newly captured
+receipt can carry the SHA-256 of the loaded calibration. Batch checks that
+value before rendering video or exporting CinemaDNG. An old receipt without
+a digest cannot establish which earlier contents a pathname once held.
+The substitution test uses synthetic calibration data. None of the three
+field clips uses an external dark frame.
+
+The verifier checks chroma smoothing, black level in tenths converted to
+the integer sensor field, and white level on every decoded frame. Tests
+cover both an unsampled substitution and one repeated on both sides of
+the comparison. A second shutdown test starts shutdown with both workers
+inside a job and verifies they receive cancellation before join. A blocked
+operating system read can still delay return until the read completes.
+The optional offline trainer writes one new private model at the explicit
+output path. It never replaces an existing model or runs during playback.
+
+The console suite passed 502 tests and the focused Python suite passed
+256. Both CI partitions accounted for 10,325 tests in 946 classes. The
+13 pipeline tests passed against unchanged references. At frames 0, 59
+and 119 on all three clips the GUI and batch controls and decoded pixels
+agreed. The 120-frame outputs were byte-identical to the private review
+copies. The last profile markers preceded exit by 424, 256 and 261 ms
+in clip order.
+
+Visual inspection of the three export strips against the finished first
+frames found the outdoor grass lighter, the climbing net and brick wall
+brighter with less contrast, and the indoor floor and clothing visible in
+the shadows. No sampled frame went blank. The strips show the encoded
+output. Pixel checks tie the GUI export to the encoder input. This does
+not measure monitor presentation or prove an artistic match.

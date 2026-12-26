@@ -428,14 +428,24 @@ TEST(LookAssistScene, PrivateOpenAndRecoveryRecheckOriginalDeadline)
     ASSERT_TRUE( gui.mid( apply, solve - apply ).contains( "expired()" ) );
     ASSERT_TRUE( batch.contains( "&displayStats, &displayMeterSamples, {}, expired" ) );
     ASSERT_TRUE( batch.contains( "&dynamicCurve, expired, nullptr, {}, &measuredCut" ) );
-    ASSERT_TRUE( batch.contains( "if( expired && expired() ) return false;" ) );
+    const int light = batch.indexOf( "static RecoveryIlluminant measureRecoveryLight(" );
+    const int decode = batch.indexOf( "prepare_area_average_downscale_thumnail_source_cachefree(", light );
+    const int balance = batch.indexOf( "tryRecoveryBalance( [&]", decode );
+    const int model = batch.indexOf( "const auto model = readRecoveryModel();", balance );
+    const int probe = batch.indexOf( "measureRecoveryLight( video, processing, frame, scale, width*height, expired )", model );
+    ASSERT_TRUE( light > 0 && decode > light && balance > decode && model > balance && probe > model );
+    ASSERT_TRUE( batch.mid( light, decode - light ).contains( "expired()" ) );
+    ASSERT_TRUE( batch.mid( balance, model - balance ).contains( "expired()" ) );
 }
 
 TEST(LookAssistScene, PrivateSolveAndWorkerRejectUnmatchedDarkCalibration)
 {
     const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
     const auto worker = readRepoFile( QStringLiteral("platform/qt/DynamicLookAssistSampler.h") );
-    ASSERT_TRUE( gui.count( "privateLookNeedsExternalDarkFrame(" ) >= 4 );
+    ASSERT_TRUE( gui.contains( "ReceiptApplier::snapshotLiveDarkFrame( job.receipt," ) );
+    ASSERT_TRUE( gui.contains( "ReceiptApplier::snapshotLiveDarkFrame( grade," ) );
+    ASSERT_TRUE( gui.contains( "expectedDarkFrame != ReceiptApplier::loadedDarkFrameDigest( video.get() )" ) );
+    ASSERT_FALSE( gui.contains( "&& !privateLookNeedsExternalDarkFrame( m_pMlvObject, receipt )" ) );
     ASSERT_TRUE( gui.contains( "job.expectedDarkFrame" ) );
     ASSERT_TRUE( worker.contains( "task.job.expectedDarkFrame" ) );
     ASSERT_TRUE( worker.contains( "parallelWorkerCount = task.job.requireDarkFrame ? 1 :" ) );
@@ -861,13 +871,12 @@ TEST(LookAssistScene, EvidenceRequiresDirectMetadataAndSuccessfulDecode)
     const auto applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
     ASSERT_TRUE( core.contains( QStringLiteral("open_mode != MLV_OPEN_SCAN") ) );
     ASSERT_TRUE( gui.contains( QStringLiteral("guiDecoded && headlessDecoded") ) );
-    // A known-bad forced HQ placeholder is useful for ordinary export, never for evidence.
+    // Ordinary exports keep placeholders, evidence never accepts one.
     const int classify = batch.indexOf( QStringLiteral("warnUnreadableFrame = true;") );
-    const int reject = batch.indexOf( QStringLiteral("if( mlvLastRenderDecodeFailed() || warnUnreadableFrame )"), classify );
-    const int strict = batch.indexOf( QStringLiteral("if( evidenceMode || !warnUnreadableFrame )"), reject );
-    const int stop = batch.indexOf( QStringLiteral("writeFailed = true;"), strict );
+    const int reject = batch.indexOf( QStringLiteral("if( receiptRejectDecodeEvidence( evidenceMode, mlvLastRenderDecodeFailed(), warnUnreadableFrame ) )"), classify );
+    const int stop = batch.indexOf( QStringLiteral("writeFailed = true;"), reject );
     const int record = batch.indexOf( QStringLiteral("decodedRgb.append( frameHash );") );
-    ASSERT_TRUE( classify >= 0 && reject > classify && strict > reject && stop > strict && record > stop );
+    ASSERT_TRUE( classify >= 0 && reject > classify && stop > reject && record > stop );
     ASSERT_TRUE( core.contains( QStringLiteral("if (g_mlv_render_decode_depth && g_mlv_render_failed)") ) );
     ASSERT_TRUE( applier.contains( QStringLiteral("autoWhiteBalanceValid = false;") ) );
     ASSERT_TRUE( applier.contains( QStringLiteral("rejected-safety-fallback") ) );
@@ -3476,7 +3485,7 @@ TEST(LookAssistScene, BothConsumersApplyTheWindowLitCheckOnlyOnTheExposureBound)
     ASSERT_EQ( 1, applier.count( adopt ) );
     ASSERT_EQ( 1, applier.count( QStringLiteral("windowLit.applies") ) );
     const int hWb = applier.indexOf( QStringLiteral("const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(") );
-    const int hMaster = applier.indexOf( QStringLiteral("return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true, result, evidenceId );"), hWb );
+    const int hMaster = applier.indexOf( QStringLiteral("return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true, result, evidenceId, expired );"), hWb );
     const int hCheck = applier.indexOf( QStringLiteral("resolveLookAssistWindowLitInterior("), hWb );
     const int hGate = applier.indexOf( QStringLiteral("const bool windowLitApplied = windowLit.applies && !masterScenePass;"), hCheck );
     const int hAdopt = applier.indexOf( adopt, hGate );

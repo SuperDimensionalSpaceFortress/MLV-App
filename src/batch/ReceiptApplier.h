@@ -139,7 +139,9 @@ public:
                                 const lookassist::LookAssistStats &meter);
     // Probe only private processing clones. The caller supplies a copy of the restored receipt.
     // Empty means no loaded, validated external calibration could be proven.
-    static QByteArray loadedDarkFrameDigest(mlvObject_t *video);
+    static QByteArray loadedDarkFrameDigest(mlvObject_t *video, bool loadIfNeeded = false);
+    static bool snapshotLiveDarkFrame(ReceiptSettings &copy, mlvObject_t *video, const QString &path);
+    static bool matchesDarkFrame(ReceiptSettings &receipt, mlvObject_t *video);
     static bool recoverLookAssistFloor(
         ReceiptSettings &grade, mlvObject_t *video, processingObject_t *processing, int frame,
         int scale, int width, int height, const lookassist::LookAssistStats &raw,

@@ -94,6 +94,16 @@ TEST(ReceiptApplier, DeadlineStopsBeforePrivateReceiptAnalysis)
     ASSERT_EQ(-1, result.measuredAnchor);
 }
 
+TEST(ReceiptApplier, OnlyEvidenceRejectsAnOrdinaryUnreadableFrame)
+{
+    for( bool failed : { false, true } )
+        for( bool placeholder : { false, true } )
+        {
+            ASSERT_FALSE(receiptRejectDecodeEvidence(false, failed, placeholder));
+            ASSERT_EQ(failed || placeholder, receiptRejectDecodeEvidence(true, failed, placeholder));
+        }
+}
+
 TEST(ReceiptApplier, ExternalDarkFrameRequiresActualMatchingCalibration)
 {
     auto video = std::make_unique<mlvObject_t>();
@@ -114,14 +124,35 @@ TEST(ReceiptApplier, ExternalDarkFrameRequiresActualMatchingCalibration)
     raw->dark_frame_data = pixels;
     const auto retained = digest();
     ASSERT_EQ(32, retained.size());
-    ++pixels[0];
+    ReceiptSettings grade;
+    grade.setRawFixesEnabled(false);
+    grade.setDarkFrameEnabled(0);
+    ASSERT_TRUE(ReceiptApplier::snapshotLiveDarkFrame(grade, video.get(), QStringLiteral("dark.MLV")));
+    ASSERT_TRUE(grade.rawFixesEnabled());
+    ASSERT_EQ(1, grade.darkFrameEnabled());
+    ASSERT_TRUE(grade.darkFrameFileName() == QStringLiteral("dark.MLV"));
+    grade.setDarkFrameDigest(QString::fromLatin1(retained.toHex()));
+    ASSERT_TRUE(ReceiptApplier::matchesDarkFrame(grade, video.get()));
+    pixels[0] = 2248;
     ASSERT_TRUE(retained != digest());
-    --pixels[0];
+    ASSERT_FALSE(ReceiptApplier::matchesDarkFrame(grade, video.get()));
+    pixels[0] = 2148;
     ASSERT_TRUE(retained == digest());
     ++raw->dark_frame_hdr.black_level;
     ASSERT_TRUE(retained != digest());
     raw->dark_frame = 0;
     ASSERT_TRUE(digest().isEmpty());
+    ASSERT_FALSE(ReceiptApplier::matchesDarkFrame(grade, video.get()));
+    ASSERT_FALSE(ReceiptApplier::snapshotLiveDarkFrame(grade, video.get(), QStringLiteral("moved.MLV")));
+    ASSERT_EQ(0, grade.darkFrameEnabled());
+    ASSERT_TRUE(grade.darkFrameFileName().isEmpty() && grade.darkFrameDigest().isEmpty());
+    raw->dark_frame = 2;
+    ASSERT_FALSE(ReceiptApplier::snapshotLiveDarkFrame(grade, video.get(), QString()));
+    ASSERT_EQ(2, grade.darkFrameEnabled());
+    raw->fix_raw = 0;
+    raw->dark_frame = 1;
+    ASSERT_FALSE(ReceiptApplier::snapshotLiveDarkFrame(grade, video.get(), QStringLiteral("dark.MLV")));
+    ASSERT_FALSE(grade.rawFixesEnabled());
     pthread_mutex_destroy(&video->llrawproc_mutex);
 }
 
@@ -130,7 +161,10 @@ TEST(ReceiptApplier, FileDigestMatchesParsedBytesAndInMemoryGrade)
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
     QFile file(dir.filePath(QStringLiteral("grade.mrp")));
-    const QByteArray xml("<receipt version=\"4\">\r\n<temperature>4610</temperature></receipt>\r\n");
+    const QByteArray pin(64, 'a');
+    const QByteArray xml = QByteArray("<receipt version=\"4\">\r\n<darkFrameEnabled>1</darkFrameEnabled>"
+                                      "<darkFrameDigest>") + pin +
+                           "</darkFrameDigest><temperature>4610</temperature></receipt>\r\n";
     ASSERT_TRUE(file.open(QIODevice::WriteOnly));
     ASSERT_EQ(xml.size(), file.write(xml));
     file.close();
@@ -140,6 +174,8 @@ TEST(ReceiptApplier, FileDigestMatchesParsedBytesAndInMemoryGrade)
     ASSERT_TRUE(ReceiptLoader::loadFromBytes(xml, &memory, &error));
     ASSERT_EQ(4610, disk.temperature());
     ASSERT_EQ(disk.temperature(), memory.temperature());
+    ASSERT_TRUE(disk.darkFrameDigest() == QString::fromLatin1(pin));
+    ASSERT_TRUE(disk.darkFrameDigest() == memory.darkFrameDigest());
     // QFile::Text normalizes CRLF before parsing, as does the exported receipt verifier.
     const QByteArray parsed = QByteArray(xml).replace("\r\n", "\n");
     ASSERT_TRUE(digest == QString::fromLatin1(QCryptographicHash::hash(parsed, QCryptographicHash::Sha256).toHex()));

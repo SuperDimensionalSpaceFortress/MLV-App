@@ -5,6 +5,9 @@
 #include "RawLevelsValidator.h"
 #include "ReceiptGradeMapping.h"
 #include "ReceiptSafety.h"
+extern "C" {
+#include "../mlv/llrawproc/darkframe.h"
+}
 
 #include "../../platform/qt/ReceiptSettings.h"
 #include "../../platform/qt/DualIsoPatternMapping.h"
@@ -966,14 +969,17 @@ static RecoveryModel readRecoveryModel()
 }
 
 static RecoveryIlluminant measureRecoveryLight( mlvObject_t *video, processingObject_t *processing,
-                                                int frame, int scale, int count )
+                                                int frame, int scale, int count,
+                                                    const std::function<bool()> &expired )
 {
+    if( expired && expired() ) return {};
     std::unique_ptr<processingObject_t, decltype(&processingFreeClone)> clone(
         processingCloneForAnalysis( processing ), processingFreeClone );
     if( !clone ) return {};
     std::vector<uint16_t> rgb( size_t(count)*3 );
     mlv_processed_thumbnail_settings_t settings{};
     settings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
+    if( expired && expired() ) return {};
     const int previous = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
     const bool ok = prepare_area_average_downscale_thumnail_source_cachefree(
         video, frame, scale, 1, clone.get(), &settings, rgb.data() );
@@ -982,7 +988,28 @@ static RecoveryIlluminant measureRecoveryLight( mlvObject_t *video, processingOb
     return recoveryIlluminant( rgb.data(), count, processingGetBlackLevel( clone.get() ) );
 }
 
-QByteArray ReceiptApplier::loadedDarkFrameDigest( mlvObject_t *video )
+// Called on private receipt copies. The GUI can have changed state since
+// the receipt was last saved, including turning a missing calibration off.
+bool ReceiptApplier::snapshotLiveDarkFrame( ReceiptSettings &copy, mlvObject_t *video, const QString &path )
+{
+    const bool fixes = video && video->llrawproc && llrpGetFixRawMode( video );
+    const int mode = fixes ? llrpGetDarkFrameMode( video ) : 0;
+    if( mode != 1 || path != copy.darkFrameFileName() ) copy.setDarkFrameDigest( QString() );
+    copy.setRawFixesEnabled( fixes );
+    copy.setDarkFrameEnabled( mode );
+    copy.setDarkFrameFileName( mode == 1 ? path : QString() );
+    return mode == 1;
+}
+
+bool ReceiptApplier::matchesDarkFrame( ReceiptSettings &receipt, mlvObject_t *video )
+{
+    if( !receipt.rawFixesEnabled() || receipt.darkFrameEnabled() != 1
+        || receipt.darkFrameDigest().isEmpty() ) return true;
+    const auto digest = loadedDarkFrameDigest( video, true );
+    return !digest.isEmpty() && receipt.darkFrameDigest() == QString::fromLatin1( digest.toHex() );
+}
+
+QByteArray ReceiptApplier::loadedDarkFrameDigest( mlvObject_t *video, bool loadIfNeeded )
 {
     // Compare the actual subtraction inputs. A pathname can be renamed or
     // replaced after the active clip has retained a calibration in memory.
@@ -994,7 +1021,10 @@ QByteArray ReceiptApplier::loadedDarkFrameDigest( mlvObject_t *video )
         ~Unlock() { pthread_mutex_unlock( lock ); }
     } unlock{ &video->llrawproc_mutex };
     const auto *raw = video->llrawproc;
-    if( !raw->fix_raw || raw->dark_frame != 1 || raw->dark_frame_loaded_mode != 1
+    if( !raw->fix_raw || raw->dark_frame != 1 || !raw->dark_frame_filename ) return {};
+    // As in llrawproc, load once under its mutex. Never open a file in the GUI delivery check.
+    if( loadIfNeeded && df_init( video ) ) return {};
+    if( raw->dark_frame_loaded_mode != 1
      || !raw->dark_frame_filename || !raw->dark_frame_loaded_filename
      || std::strcmp( raw->dark_frame_filename, raw->dark_frame_loaded_filename ) != 0
      || !raw->dark_frame_data || !raw->dark_frame_size
@@ -1076,10 +1106,12 @@ bool ReceiptApplier::recoverLookAssistFloor(
     {
         tryRecoveryBalance( [&]()
         {
+            if( expired && expired() ) return;
             const auto model = readRecoveryModel();
             if( model.excessiveWarmth( shown ) )
             {
-                const auto light = measureRecoveryLight( video, processing, frame, scale, width*height );
+                const auto light = measureRecoveryLight( video, processing, frame, scale, width*height, expired );
+                if( expired && expired() ) return;
                 ReceiptSettings candidate = grade;
                 const int kelvin = model.candidate( light, originalK );
                 candidate.setTemperature( kelvin );
@@ -1959,7 +1991,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         // it gives back the levels the receipt applied (r3, r2 adversary A6 on 40efaff7). Its own auto-fix reads only the
         // clip's original levels and the baseline it restores, so a pass that does not skip ends on the same levels.
         restoreHeadlessRawLevels( levelsBeforeAutoFix, receipt, mlvObject, processingObject );
-        return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true, result, evidenceId );
+        return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true, result, evidenceId, expired );
     }
     // The window-lit check runs on copies (the GUI does the same; see there): by colour alone it only logs; it APPLIES
     // when the aperture-bounded exposure rules night out and a verified surface backs the balance. Never in master's pass.

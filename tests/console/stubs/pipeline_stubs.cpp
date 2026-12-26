@@ -97,6 +97,12 @@ void llrpFreeDarkFrameExtFileName(mlvObject_t * video)
         video->llrawproc->dark_frame_filename = nullptr;
     }
 }
+// Console fixtures provide the in-memory calibration, never open owner media.
+extern "C" int df_init(mlvObject_t * video)
+{
+    return video->llrawproc->dark_frame_data && video->llrawproc->dark_frame_size ? 0 : 1;
+}
+
 int llrpGetDarkFrameMode(mlvObject_t * video) { return video->llrawproc->dark_frame; }
 void llrpSetDarkFrameMode(mlvObject_t * video, int value) { video->llrawproc->dark_frame = value; }
 int llrpGetDarkFrameExtStatus(mlvObject_t * video) { return video->llrawproc->dark_frame_filename ? 1 : 0; }

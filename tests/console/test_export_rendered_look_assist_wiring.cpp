@@ -365,8 +365,11 @@ bool analysisIsWiredUnconditionally(const QString & body)
     if (exitArguments.contains(QLatin1Char(';')) || exitArguments.contains(QLatin1Char('{')) || exitArguments.contains(QLatin1Char('}')))
         return false;
     return collapseSpaces(body.mid(applyEnd, lookAssist - applyEnd))
-               // Only an invalid forced HQ request may stop here. All admitted clips still take the same analysis path.
-               == QStringLiteral(";if(requireForcedHq&&!receiptPrepareForcedHqRender(receipt,mlvObject)){"
+               // Pin the two input checks. All admitted clips take the same analysis path.
+               == QStringLiteral(";if(!ReceiptApplier::matchesDarkFrame(*receipt,mlvObject)){"
+                                 "freeMlvObject(mlvObject);freeProcessingObject(processingObject);"
+                                 "BatchLogger::err(QStringLiteral(\"[BATCH]ERROR:externaldarkframechangedorunavailable.\\n\"));return4;}"
+                                 "if(requireForcedHq&&!receiptPrepareForcedHqRender(receipt,mlvObject)){"
                                  "BatchLogger::err(QStringLiteral(\"[BATCH]ERROR:RENDER_DUAL_ISO_INVALIDclip=%1"
                                  "forcedHQrequiresrawfixesandvalidorautomaticcalibration.\\n\").arg(baseName));"
                                  "freeMlvObject(mlvObject);freeProcessingObject(processingObject);return4;}"
@@ -788,7 +791,7 @@ QString receiptApplierSource()
 TEST(ExportRenderedLookAssistWiring, MastersPassStartsFromTheEntryLevels)
 {
     const QString source = receiptApplierSource();
-    const QString tail = QStringLiteral("return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true, result, evidenceId );");
+    const QString tail = QStringLiteral("return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true, result, evidenceId, expired );");
     ASSERT_EQ(1, countOccurrences(source, tail));
     const int tailAt = source.indexOf(tail);
     const int state = source.lastIndexOf(QStringLiteral("daylight_fallback_state"), tailAt);

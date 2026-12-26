@@ -171,6 +171,8 @@ public:
     void setDualIsoFrBlending( int on )       {m_dualIsoFrBlending = on;}
     void setDualIsoWhite( uint32_t level )    {m_dualIsoWhite = level;}
     void setDualIsoBlack( uint32_t level )    {m_dualIsoBlack = level;}
+    void setDarkFrameDigest( const QString &digest ) {m_darkFrameDigest = digest;}
+    QString darkFrameDigest() const {return m_darkFrameDigest;}
     void setDarkFrameEnabled( int on )        {m_darkFrameSubtractionMode = on;}
     void setDarkFrameFileName( QString name ) {m_darkFrameSubtractionName = name;}
     void setStretchFactorX( double factor )   {m_stretchFactorX = factor;}
@@ -418,6 +420,7 @@ private:
     uint32_t m_dualIsoWhite;
     uint32_t m_dualIsoBlack;
     int m_darkFrameSubtractionMode; // 0 = off, 1 = External, 2 = Internal
+    QString m_darkFrameDigest; // SHA-256 of the external calibration used for Look Assist
     QString m_darkFrameSubtractionName; // FileName
     double m_stretchFactorX;
     double m_stretchFactorY;

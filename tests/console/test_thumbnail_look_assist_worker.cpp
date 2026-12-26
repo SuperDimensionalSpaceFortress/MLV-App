@@ -1,6 +1,7 @@
 #include "../common/minitest.h"
 #include <QCoreApplication>
 #include <QSemaphore>
+#include <chrono>
 
 #define MLV_THUMBNAIL_JOB_TEST
 #include "../../platform/qt/SessionThumbnailLookAssistWorker.h"
@@ -51,6 +52,31 @@ TEST(ThumbnailLookAssist, StopRestoresPriorityAndCancelsBothWorkersBeforeJoin)
     ASSERT_EQ(0, extraProbes.load());
     ASSERT_EQ(0, wrongPriority.load());
     ASSERT_EQ(0, deliveries);
+}
+
+TEST(ThumbnailLookAssist, ShutdownSignalsAnActiveWorkerBeforeJoining)
+{
+    QSemaphore entered;
+    std::atomic<int> cancelled{0}, started{0};
+    Pool pool;
+    pool.runJob = [&](const Pool::Job &, const std::function<bool()> &stop)
+    {
+        ++started;
+        entered.release();
+        // Deliberately hold both workers inside their jobs until shutdown itself
+        // requests cancellation. Bound a broken join-before-stop implementation.
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!stop() && std::chrono::steady_clock::now() < limit)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (stop()) ++cancelled;
+        return Pool::Result{};
+    };
+    for (int i = 1; i <= 3; ++i) pool.enqueue(job(i));
+    const bool active = entered.tryAcquire(2, 5000);
+    pool.shutdown();
+    ASSERT_TRUE(active);
+    ASSERT_EQ(2, started.load());
+    ASSERT_EQ(2, cancelled.load());
 }
 
 TEST(ThumbnailLookAssist, BriefPauseRequeuesOnceAndShutdownDiscardsWaitingWork)

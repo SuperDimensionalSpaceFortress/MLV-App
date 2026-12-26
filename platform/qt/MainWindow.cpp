@@ -9809,7 +9809,8 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     std::vector<uint16_t> guiFrame( (size_t)width * (size_t)height * 3u );
     const QString guiRawBefore = ReceiptApplier::rawFingerprint( m_pMlvObject );
     getMlvProcessedFrame16( m_pMlvObject, frameIndex, guiFrame.data(), cores );
-    const bool guiDecoded = !mlvLastRenderDecodeFailed();
+    const bool guiDecoded = !mlvLastRenderDecodeFailed()
+        && ReceiptApplier::matchesDarkFrame( guiReceipt, m_pMlvObject );
     const QString guiRaw = ReceiptApplier::rawFingerprint( m_pMlvObject );
     const QString guiGrade = ReceiptGradeApplier::gradeFingerprint( m_pProcessingObject ).trimmed();
     const bool evidenceMode = mlvLookAssistEvidenceEnabled();
@@ -9841,7 +9842,8 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     const bool sameGeometry = (int)getMlvWidth( video ) == width && (int)getMlvHeight( video ) == height;
     const QString headlessRawBefore = ReceiptApplier::rawFingerprint( video );
     if( sameGeometry ) getMlvProcessedFrame16( video, frameIndex, headlessFrame.data(), cores );
-    const bool headlessDecoded = sameGeometry && !mlvLastRenderDecodeFailed();
+    const bool headlessDecoded = sameGeometry && !mlvLastRenderDecodeFailed()
+        && ReceiptApplier::matchesDarkFrame( headlessReceipt, video );
     const QString headlessRaw = ReceiptApplier::rawFingerprint( video );
     const QString headlessGrade = ReceiptGradeApplier::gradeFingerprint( processing ).trimmed();
     const QString headlessSource = evidenceMode ? ReceiptApplier::sourceDigest( video ) : QString();
@@ -19797,6 +19799,11 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
             receipt->setDarkFrameFileName( Rxml->readElementText() );
             Rxml->readNext();
         }
+        else if( Rxml->isStartElement() && Rxml->name() == QString( "darkFrameDigest" ) )
+        {
+            receipt->setDarkFrameDigest( Rxml->readElementText() );
+            Rxml->readNext();
+        }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "darkFrameEnabled" ) )
         {
             receipt->setDarkFrameEnabled( Rxml->readElementText().toInt() );
@@ -20186,6 +20193,8 @@ void MainWindow::writeXmlElementsToFile(QXmlStreamWriter *xmlWriter, ReceiptSett
     xmlWriter->writeTextElement( "dualIsoBlack",            QString( "%1" ).arg( receipt->dualIsoBlack() ) );
     xmlWriter->writeTextElement( "darkFrameFileName",       QString( "%1" ).arg( receipt->darkFrameFileName() ) );
     xmlWriter->writeTextElement( "darkFrameEnabled",        QString( "%1" ).arg( receipt->darkFrameEnabled() ) );
+    if( receipt->darkFrameEnabled() == 1 && !receipt->darkFrameDigest().isEmpty() )
+        xmlWriter->writeTextElement( "darkFrameDigest", receipt->darkFrameDigest() );
     xmlWriter->writeTextElement( "rawBlack",                QString( "%1" ).arg( receipt->rawBlack() ) );
     xmlWriter->writeTextElement( "rawWhite",                QString( "%1" ).arg( receipt->rawWhite() ) );
     rawlevels::writeReceiptXml( xmlWriter, receipt );
@@ -21784,16 +21793,15 @@ static void copyLookAssistControls( lookassist::LookAssistAnalysisCacheEntry &en
     entry.keyframesSerialized = receipt->lookAssistKeyframes();
 }
 
-static bool privateLookNeedsExternalDarkFrame( mlvObject_t *video, ReceiptSettings *receipt )
+static bool privateLookNeedsExternalDarkFrame( mlvObject_t *video )
 {
-    return ( receipt && receipt->rawFixesEnabled() && receipt->darkFrameEnabled() == 1 )
-        || ( video && video->llrawproc && video->llrawproc->fix_raw && llrpGetDarkFrameMode( video ) == 1 );
+    return video && video->llrawproc && llrpGetFixRawMode( video ) && llrpGetDarkFrameMode( video ) == 1;
 }
 
 void MainWindow::storeLookAssistAnalysisCache( ReceiptSettings *receipt, int requestedFrame, int representativeFrame, bool safetyFallback, int baseTemp, int baseTint )
 {
     if( !receipt || m_exportInProgress || s_lookAssistMasterScenePass ) return;
-    if( privateLookNeedsExternalDarkFrame( m_pMlvObject, receipt ) ) return;
+    if( privateLookNeedsExternalDarkFrame( m_pMlvObject ) ) return;
     lookassist::LookAssistAnalysisCacheEntry entry;
     entry.key = buildLookAssistAnalysisCacheKey( receipt, requestedFrame );
     entry.representativeFrame = representativeFrame;
@@ -21819,7 +21827,7 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
     {
         return false;
     }
-    if( privateLookNeedsExternalDarkFrame( m_pMlvObject, receipt ) ) return false;
+    if( privateLookNeedsExternalDarkFrame( m_pMlvObject ) ) return false;
     const lookassist::LookAssistAnalysisCacheKey key = buildLookAssistAnalysisCacheKey( receipt, analysisFrame );
     lookassist::LookAssistAnalysisCacheEntry cached;
     if( !m_lookAssistAnalysisCache.lookup( key, &cached ) )
@@ -22479,7 +22487,6 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     const bool cameraWb = ReceiptApplier::asShotWhiteBalanceControls( m_pMlvObject, &cameraK, &cameraTint );
     lookAssistSetAsShotWhiteBalance( &candidate, cameraWb, cameraK, cameraTint );
     if( !s_lookAssistMasterScenePass && !m_lookAssistFallbackRetryInProgress
-     && !privateLookNeedsExternalDarkFrame( m_pMlvObject, receipt )
      && ReceiptApplier::manualDaytime( m_pMlvObject, candidate ) && m_pMlvObject->path
      && QByteArray( m_pMlvObject->path ).toLower().endsWith( ".mlv" ) )
     {
@@ -22494,6 +22501,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         // The widget may be newer than the persisted receipt after an edit.
         if( ui->labelCurves ) grade.setGradationCurve( ui->labelCurves->configuration() );
         grade.setLookAssistFlavor( lookAssistFlavorName( currentLookAssistFlavor() ) );
+        const bool external = ReceiptApplier::snapshotLiveDarkFrame( grade, m_pMlvObject, ui->lineEditDarkFrameFile->text() );
+        QByteArray expectedDarkFrame;
         ReceiptApplier::AnalysisResult decision;
         const auto solveTarget = automatedLookTarget();
         const auto solveGeneration = m_dynamicLookAssistSampler.generation();
@@ -22511,6 +22520,14 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             std::unique_ptr<processingObject_t, void (*)(processingObject_t *)> processing(
                 initProcessingObject(), freeProcessingObject );
             if( !processing || expired() ) return;
+            if( external )
+            {
+                expectedDarkFrame = ReceiptApplier::loadedDarkFrameDigest( m_pMlvObject, true );
+                if( expired() || expectedDarkFrame.isEmpty()
+                    || ( !grade.darkFrameDigest().isEmpty()
+                         && grade.darkFrameDigest() != QString::fromLatin1( expectedDarkFrame.toHex() ) ) ) return;
+                grade.setDarkFrameDigest( QString::fromLatin1( expectedDarkFrame.toHex() ) );
+            }
             std::unique_ptr<mlvObject_t, void (*)(mlvObject_t *)> video(
                 SessionThumbnailLookAssistWorker::openPrivateClip( path, mlvappEffectiveWorkerThreadCount() ),
                 freeMlvObject );
@@ -22520,16 +22537,26 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             setMlvProcessing( video.get(), processing.get() );
             if( lookAssistOpenIdentity( video.get() ) != sourceIdentity || expired() ) return;
             ReceiptApplier::applyToMlv( &grade, video.get(), processing.get(), &policy );
-            if( expired() ) return;
+            if( expired() || !ReceiptApplier::matchesDarkFrame( grade, video.get() ) || expired() ) return;
             solved = ReceiptApplier::applyHeadlessLookAssist(
                 &grade, video.get(), processing.get(), analysisFrame, false, &decision, QString(), expired );
             if( expired() ) return;
+            if( external && expectedDarkFrame != ReceiptApplier::loadedDarkFrameDigest( video.get() ) )
+                solved = false;
             if( solved && decision.measuredAnchor >= 0 )
                 measuredStamp = visual_capture_source_difference::SourceWriteGuard::openStamp(
                     video->file, video->filenum );
         } ) ) ) return;
-        if( solved && !privateLookNeedsExternalDarkFrame( m_pMlvObject, receipt )
-            && lookAssistOpenIdentity( m_pMlvObject ) == sourceIdentity )
+        // Never substitute a different representative frame when calibration cannot be proved.
+        if( external != privateLookNeedsExternalDarkFrame( m_pMlvObject ) ) return;
+        if( external && ( !solved || expectedDarkFrame.isEmpty()
+                          || expectedDarkFrame != ReceiptApplier::loadedDarkFrameDigest( m_pMlvObject )
+                          || lookAssistOpenIdentity( m_pMlvObject ) != sourceIdentity ) )
+        {
+            logInteractionEvent( QStringLiteral("look_assist.apply.skip"), QStringLiteral("reason=external_dark_frame_unverified") );
+            return;
+        }
+        if( solved && lookAssistOpenIdentity( m_pMlvObject ) == sourceIdentity )
         {
             LookAssistAnalysisCacheEntry entry;
             entry.key = key;
@@ -22576,7 +22603,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             m_lastLookAssistBalanceB = decision.balance.balanceB;
             m_lastLookAssistBalanceSamples = decision.balance.balanceSamples;
             m_lastLookAssistBalanceSource = decision.processed ? QStringLiteral("processed") : QStringLiteral("raw");
-            if( !m_exportInProgress ) m_lookAssistAnalysisCache.insert( entry );
+            if( external ) receipt->setDarkFrameDigest( grade.darkFrameDigest() );
+            if( !m_exportInProgress && !external ) m_lookAssistAnalysisCache.insert( entry );
             applyLookAssistEntry( receipt, requestedFrame, entry );
             return;
         }
@@ -25866,6 +25894,14 @@ void MainWindow::captureReceiptControls( ReceiptSettings *receipt )
     receipt->setDualIsoInterpolation( toolButtonDualIsoInterpolationCurrentIndex() );
     receipt->setDualIsoAliasMap( toolButtonDualIsoAliasMapCurrentIndex() );
     receipt->setDualIsoFrBlending( toolButtonDualIsoFullresBlendingCurrentIndex() );
+    if( privateLookNeedsExternalDarkFrame( m_pMlvObject ) )
+    {
+        const auto digest = ReceiptApplier::loadedDarkFrameDigest( m_pMlvObject );
+        if( !digest.isEmpty() ) receipt->setDarkFrameDigest( QString::fromLatin1( digest.toHex() ) );
+        else if( receipt->darkFrameFileName() != ui->lineEditDarkFrameFile->text() )
+            receipt->setDarkFrameDigest( QString() );
+    }
+    else receipt->setDarkFrameDigest( QString() );
     receipt->setDarkFrameFileName( ui->lineEditDarkFrameFile->text() );
     receipt->setDarkFrameEnabled( toolButtonDarkFrameSubtractionCurrentIndex() );
     receipt->setRawBlack( ui->horizontalSliderRawBlack->value() );
@@ -25985,6 +26021,7 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
     if( paste && cdui->checkBoxRawCorrectEnable->isChecked() ) receiptTarget->setRawFixesEnabled( receiptSource->rawFixesEnabled() );
     if( paste && cdui->checkBoxDarkFrameSubtraction->isChecked() ) receiptTarget->setDarkFrameFileName( receiptSource->darkFrameFileName() );
     if( paste && cdui->checkBoxDarkFrameSubtraction->isChecked() ) receiptTarget->setDarkFrameEnabled( receiptSource->darkFrameEnabled() );
+    if( paste && cdui->checkBoxDarkFrameSubtraction->isChecked() ) receiptTarget->setDarkFrameDigest( receiptSource->darkFrameDigest() );
     if( paste && cdui->checkBoxVerticalStripes->isChecked() )  receiptTarget->setVerticalStripes( receiptSource->verticalStripes() );
     if( paste && cdui->checkBoxFoxusDots->isChecked() )        receiptTarget->setFocusPixels( receiptSource->focusPixels() );
     if( paste && cdui->checkBoxFoxusDots->isChecked() )        receiptTarget->setFpiMethod( receiptSource->fpiMethod() );
@@ -26303,6 +26340,7 @@ bool MainWindow::addClipToExportQueue(int row, QString fileName)
     receipt->setDualIsoBlack( GET_RECEIPT( row )->dualIsoBlack() );
     receipt->setDarkFrameFileName( GET_RECEIPT( row )->darkFrameFileName() );
     receipt->setDarkFrameEnabled( GET_RECEIPT( row )->darkFrameEnabled() );
+    receipt->setDarkFrameDigest( GET_RECEIPT( row )->darkFrameDigest() );
     // RAW-LEVELS-AUTO-DETECT-1 (adversary A14): the export clone carries the levels WITH their provenance
     rawlevels::copyRawLevels( receipt, GET_RECEIPT( row ) );
     {
@@ -27901,9 +27939,14 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     lookassist::LookAssistKeyframeCurve savedCurve;
     if( sampledTicket )
         lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &savedCurve );
-    job.requireDarkFrame = privateLookNeedsExternalDarkFrame( m_pMlvObject, receipt );
+    job.requireDarkFrame = ReceiptApplier::snapshotLiveDarkFrame( job.receipt, m_pMlvObject, ui->lineEditDarkFrameFile->text() );
     if( job.requireDarkFrame )
+    {
         job.expectedDarkFrame = ReceiptApplier::loadedDarkFrameDigest( m_pMlvObject );
+        if( !job.receipt.darkFrameDigest().isEmpty()
+            && job.receipt.darkFrameDigest() != QString::fromLatin1( job.expectedDarkFrame.toHex() ) )
+            job.expectedDarkFrame.clear();
+    }
     const auto sampledDarkFrame = job.expectedDarkFrame;
     const bool requireDarkFrame = job.requireDarkFrame;
     const auto sampledSourceStamp = job.expectedSourceStamp;
@@ -27942,7 +27985,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 && m_clipOpenSourceStampGeneration == static_cast<quint64>( m_clipLifecycleBarrier.generation() );
             const bool sourceMismatch = !sourceVerified
                 || !sampledTarget.sameVisit( automatedLookTarget() )
-                || requireDarkFrame != privateLookNeedsExternalDarkFrame( m_pMlvObject, ACTIVE_RECEIPT )
+                || requireDarkFrame != privateLookNeedsExternalDarkFrame( m_pMlvObject )
                 || ( requireDarkFrame && ( sampledDarkFrame.isEmpty()
                     || sampledDarkFrame != ReceiptApplier::loadedDarkFrameDigest( m_pMlvObject ) ) )
                 || ( !sampledSourceStamp.isEmpty() && currentStampMatchesClip && !m_clipOpenSourceStamp.isEmpty()

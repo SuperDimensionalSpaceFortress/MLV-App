@@ -160,4 +160,11 @@ static inline ForcedHqFrameAction receiptClassifyForcedHqFrameOutcome( int outco
     return FORCED_HQ_FRAME_STOP;
 }
 
+// Keep normal frame submission policy, including known-bad placeholders.
+// Forced HQ reconstruction failures are handled independently above.
+static inline bool receiptRejectDecodeEvidence( bool evidenceMode, bool decodeFailed, bool placeholder )
+{
+    return evidenceMode && ( decodeFailed || placeholder );
+}
+
 #endif // RECEIPTSAFETY_H

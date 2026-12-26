@@ -378,7 +378,9 @@ class LookAssistParityTest(unittest.TestCase):
                          ("iso=1", "iso=3"), ("mean23=0", "mean23=2"),
                          ("disableAlias=0", "disableAlias=-1"), ("avg=0", "avg=1"),
                          ("debayer=1", "debayer=9"), ("valid=2", "valid=-2"),
-                         ("black=2047", "black=6000")):
+                         ("black=2047", "black=6000"),
+                         ("black=2047", "black=2048"), ("white=5525", "white=5526"),
+                         ("chroma=1", "chroma=0")):
             bad = self.raw.replace(old, new)
             export["raw_frames"][1] = bad
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -394,6 +396,12 @@ class LookAssistParityTest(unittest.TestCase):
             export["raw_frames"][1] = bad
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.check_export(self.gui, prefix + "\n[BATCH] LOOK_ASSIST render " + json.dumps(export), [self.report])
+
+    def test_black_tenths_follow_native_integer_truncation(self):
+        from tools.testing.verify_look_assist_parity import valid_calibration
+        controls = dict(raw_black=20479, raw_white=5525, chroma_smooth=1)
+        self.assertTrue(valid_calibration(self.raw, controls))
+        self.assertFalse(valid_calibration(self.raw.replace("black=2047", "black=2048"), controls))
 
     def test_calibration_is_compared_after_the_corresponding_decode(self):
         prefix, end = self.log.split("\n[BATCH] LOOK_ASSIST render ")

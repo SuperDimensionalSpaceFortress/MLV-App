@@ -126,7 +126,7 @@ RAW_FIELDS = ("fix iso valid pattern correction ev delta interp chroma black whi
               "mean23 debayer alias blend avg disableAlias").split()
 
 
-def valid_calibration(state):
+def valid_calibration(state, controls=None):
     # ReceiptApplier::rawFingerprint emits decimal integers except for the
     # floating-point EV adjustment. Validate every entry, even off sample.
     if not isinstance(state, str):
@@ -148,6 +148,13 @@ def valid_calibration(state):
             return False
         else:
             values[key] = int(token)
+    # The slider stores tenths. setMlvBlackLevel assigns to an integer RAWI field.
+    if controls is not None:
+        black = controls.get("raw_black")
+        if (type(black) is not int or black < 0 or values["black"] != black // 10
+                or values["white"] != controls.get("raw_white")
+                or values["chroma"] != controls.get("chroma_smooth")):
+            return False
     # The two labels read the same interpolation member. Flags and modes
     # are constrained by the Qt controls and the native RAW setters.
     flags = ("fix", "interp", "mean23", "alias", "blend", "avg", "disableAlias")
@@ -358,7 +365,7 @@ def verify(metadata, log, reports, rendered_file):
         raise ValueError("Missing full-resolution RGB evidence")
     raw_frames = export.get("raw_frames")
     if (not isinstance(raw_frames, list) or len(raw_frames) != export["decoded_frames"]
-            or any(not valid_calibration(state) for state in raw_frames)):
+            or any(not valid_calibration(state, batch) for state in raw_frames)):
         raise ValueError("Missing per-frame RAW calibration")
     source = metadata.get("look_assist_source_sha256")
     gradation = export.get("gradation_sha256")

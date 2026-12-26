@@ -1140,6 +1140,13 @@ int BatchRunner::exportRenderedVideoFile(
         llrpSetDualIsoValidity( mlvObject, 1 );
     }
     ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject, &rawLevelsPolicy );
+    if( !ReceiptApplier::matchesDarkFrame( *receipt, mlvObject ) )
+    {
+        freeMlvObject( mlvObject );
+        freeProcessingObject( processingObject );
+        BatchLogger::err( QStringLiteral("[BATCH] ERROR: external dark frame changed or unavailable.\n") );
+        return 4;
+    }
     if( requireForcedHq && !receiptPrepareForcedHqRender( receipt, mlvObject ) )
     {
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: RENDER_DUAL_ISO_INVALID clip=%1 forced HQ requires raw fixes and valid or automatic calibration.\n").arg(baseName));
@@ -1468,16 +1475,11 @@ int BatchRunner::exportRenderedVideoFile(
                     break;
                 }
             }
-            if( mlvLastRenderDecodeFailed() || warnUnreadableFrame )
+            if( receiptRejectDecodeEvidence( evidenceMode, mlvLastRenderDecodeFailed(), warnUnreadableFrame ) )
             {
-                // Preserve the forced-HQ placeholder policy only for ordinary exports.
-                // A placeholder cannot establish pixel parity, even if decode returned success.
-                if( evidenceMode || !warnUnreadableFrame )
-                {
-                    BatchLogger::err( QStringLiteral("[BATCH] ERROR: Frame decode failed at %1\n").arg( frameIndex ) );
-                    writeFailed = true;
-                    break;
-                }
+                BatchLogger::err( QStringLiteral("[BATCH] ERROR: Frame decode failed at %1\n").arg( frameIndex ) );
+                writeFailed = true;
+                break;
             }
         }
 
@@ -2859,6 +2861,15 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
     knowReceiptStrings( receipt, mlvPath ); /* F5: the dark-frame warnings ReceiptApplier prints */
     const rawlevels::Policy rawLevelsPolicy = rawlevels::importPolicy( BatchContext::rawLevelsValidate() );
     ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject, &rawLevelsPolicy );
+
+    if( !ReceiptApplier::matchesDarkFrame( *receipt, mlvObject ) )
+    {
+        result.success = false;
+        result.errorMessage = QStringLiteral("External dark frame changed or unavailable.");
+        freeMlvObject( mlvObject );
+        freeProcessingObject( processingObject );
+        return result;
+    }
 
     /* Analyze the ORIGINAL cut-in frame, NOT effectiveCutIn: --resume advances
      * effectiveCutIn past already-exported frames, and Look Assist defaults are
