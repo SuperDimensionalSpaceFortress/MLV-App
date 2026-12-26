@@ -223,16 +223,34 @@ def checkout_bound_problems(workflow_text: str) -> list[str]:
         "" if line.lstrip().startswith("#") else line.rstrip()
         for line in workflow_text.replace("\r\n", "\n").split("\n")
     ]
-    # A quoted key or a flow-style step can spell `uses` or any other key past a line search.
+    # A quoted key, a `?` key, a flow-style step or an escaped key in a flow mapping can spell
+    # `uses` or any other key past a line search.
     problems = [
         f"line {index + 1}: quoted keys and flow-style steps are refused"
         for index, line in enumerate(lines)
-        if re.match(r"^ *(- +)?(\"(\\.|[^\"\\])*\"|'[^']*') *:( |$)", line) or re.match(r"^ *- +\{", line)
+        if re.match(r"^ *(- +)?(\"(\\.|[^\"\\])*\"|'[^']*') *:( |$)", line)
+        or re.match(r"^ *- +\{", line)
+        or re.match(r"^ *(- +)?\?( |$)", line)
+        or re.search(r"[{,] *\"[^\"]*\\[xuU][^\"]*\" *:", line)
     ]
+    # `uses` is a bare key with one plain value. A quoted, escaped or folded value can name the
+    # checkout action without the search below seeing it.
+    problems += [
+        f"line {index + 1}: `uses` must be a bare key with one plain unquoted value"
+        for index, line in enumerate(lines)
+        if re.search(r"(?:^ *(?:- +)?(?:[!&]\S* +)*|[{\[,] *)uses *:", line)
+        and not re.fullmatch(r" *(?:- +)?uses *: +[A-Za-z0-9_.:/@-]+( +#.*)?", line)
+    ]
+    # Job ids are written at two spaces and a job's keys at four, so that a line at four spaces is a
+    # key of its job and never text inside one of its block scalars.
+    after_jobs = next((lines[i + 1 :] for i, line in enumerate(lines) if re.match(r"^jobs:( +#.*)?$", line)), [])
+    if not re.match(r"^  [^ ]", next(filter(None, after_jobs), "")):
+        problems.append("`jobs:` must be followed by job ids at two spaces")
     # Under `jobs:` every line at indent 2 is a job key.
     job_starts = [i for i, line in enumerate(lines) if re.match(r"^  [^ ]", line)]
     for index, line in enumerate(lines):
-        if "actions/checkout@" not in line:
+        # A trailing comment that mentions the action is not a checkout.
+        if "actions/checkout@" not in line.split(" #", 1)[0]:
             continue
         where = f"line {index + 1}"
         key_indent = len(re.match(r"^ *(- +)?", line).group(0))
@@ -259,6 +277,8 @@ def checkout_bound_problems(workflow_text: str) -> list[str]:
 
         job_start = max((i for i in job_starts if i < start), default=0)
         job_end = min((i for i in job_starts if i > start), default=len(lines))
+        if not re.match(r"^    [^ ]", next(filter(None, lines[job_start + 1 : job_end]), "")):
+            problems.append(f"{where}: the job's keys must be written at four spaces")
         job_limit = re.search(
             r"(?m)^    timeout-minutes: *([0-9]{1,4})(\s+#.*)?$", "\n".join(lines[job_start:job_end])
         )
@@ -3036,6 +3056,70 @@ class RepoHygieneTests(unittest.TestCase):
             with self.subTest(label=label):
                 self.assertIn(old, bounded)
                 self.assertNotEqual(checkout_bound_problems(bounded.replace(old, new, 1)), [])
+
+    def test_the_checkout_bound_reader_sees_every_spelling_and_job_indent(self) -> None:
+        # There is no YAML parser here: what each input means is fixed by how it is built.
+        action = "actions/checkout@" + "a" * 40
+        step = (
+            "      - uses: " + action + "\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+            "        timeout-minutes: 20\n"
+            "        env:\n"
+            '          GIT_HTTP_LOW_SPEED_LIMIT: "1000"\n'
+            '          GIT_HTTP_LOW_SPEED_TIME: "120"\n'
+        )
+        bounded = "jobs:\n  one:\n    timeout-minutes: 30\n    steps:\n" + step + "      - run: echo\n"
+        self.assertEqual(checkout_bound_problems(bounded), [])
+        # A second, unbounded checkout in any spelling is never accepted (A1).
+        spellings = {
+            "plain": action,
+            "double-quoted": f'"{action}"',
+            "single-quoted": f"'{action}'",
+            "unicode escape": '"' + action.replace("checkout", "\\u0063heckout") + '"',
+            "hex escape": '"' + action.replace("checkout", "\\x63heckout") + '"',
+            "escaped slash": '"' + action.replace("/", "\\/") + '"',
+            "continued line": '"' + action.replace("checkout", "check\\\n          out") + '"',
+            "folded": ">-\n          " + action,
+            "next line": "\n          " + action,
+        }
+        layouts = {
+            "block": "      - uses: VALUE\n",
+            "dash alone": "      -\n        uses: VALUE\n",
+            "flow": "      - {uses: VALUE}\n",
+            "flow under a lone dash": "      -\n        {uses: VALUE, with: {persist-credentials: false}}\n",
+            "escaped flow key": '      -\n        {"\\u0075ses": VALUE}\n',
+            "question-mark key": "      - ? uses\n        : VALUE\n",
+            "tagged key": "      - !!str uses: VALUE\n",
+            "anchored key": "      - &key uses: VALUE\n",
+        }
+        for spelling, value in spellings.items():
+            for layout, template in layouts.items():
+                with self.subTest(spelling=spelling, layout=layout):
+                    self.assertNotEqual(checkout_bound_problems(bounded + template.replace("VALUE", value)), [])
+        # The real limit is 120 minutes and the checkout has none of its own. In no column may a line
+        # of the job's block-scalar name pose as a short job limit (A3).
+        unlimited = step.replace("        timeout-minutes: 20\n", "")
+        for column in range(3, 9):
+            for posing in (5, 10):
+                pad = " " * column
+                text = " " * max(4, column + 1)
+                workflow = (
+                    f"jobs:\n  one:\n{pad}name: |\n{text}timeout-minutes: {posing}\n"
+                    f"{pad}timeout-minutes: 120\n{pad}steps:\n{unlimited}"
+                )
+                with self.subTest(column=column, posing=posing):
+                    self.assertNotEqual(checkout_bound_problems(workflow), [])
+        shifted_ids = (
+            "jobs:\n   short:\n    timeout-minutes: 10\n    steps:\n      - run: echo\n"
+            "   long:\n    timeout-minutes: 120\n    steps:\n" + unlimited
+        )
+        self.assertNotEqual(checkout_bound_problems(shifted_ids), [])
+        # A trailing comment that mentions the action does not make a step a checkout (A4).
+        mentioned = bounded.replace(
+            "      - run: echo\n", "      - name: Docs # see actions/checkout@v5\n        run: echo\n"
+        )
+        self.assertEqual(checkout_bound_problems(mentioned), [])
 
     def test_linuxdeploy_downloads_are_fixed_and_checksum_verified(self) -> None:
         workflow_dir = ROOT / ".github" / "workflows"
