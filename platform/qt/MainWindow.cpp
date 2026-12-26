@@ -4331,6 +4331,9 @@ void MainWindow::openMlvSet( QStringList list )
 //App shall close -> hammer method, we shot on the main class... for making the app close and killing everything in background
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    // The stop of an audio clip below runs the event loop: no prompt that comes by itself opens over the close.
+    const ClosingHold closing( m_closing, *event );
+
     // Close frees the clip, and that waits on the analysis's barrier borrower. A window-system close stays queued through
     // the pump, but qApp->quit() sends this event directly (Qt 6), so the event is held here on either path.
     if( m_lookAssistPump.sessionOpen() )
@@ -18821,7 +18824,8 @@ ClipInformation *MainWindow::addFileToSession(QString fileName)
 
     //Update App
     listViewSessionUpdate();
-    qApp->processEvents();
+    // Held here and not by the callers: a FileOpen event imports without m_inOpeningProcess, and a nested import clears it.
+    pumpInsideWork( m_workPumping, []() { qApp->processEvents(); } );
     return clipInfo;
 }
 
@@ -27738,9 +27742,8 @@ void MainWindow::clearPresentationForClipOpen( const char *reason )
             m_pScene->setSceneRect( 0, 0, 10, 10 );
         }
         ui->graphicsView->viewport()->update();
-        const QScopedValueRollback<bool> clipIsReplaced( m_clipReplacementPumping, true );
-        qApp->processEvents( QEventLoop::ExcludeUserInputEvents
-                           | QEventLoop::ExcludeSocketNotifiers );
+        pumpInsideWork( m_workPumping, []() { qApp->processEvents( QEventLoop::ExcludeUserInputEvents
+                                                                 | QEventLoop::ExcludeSocketNotifiers ); } );
     }
 }
 
@@ -46809,11 +46812,11 @@ void MainWindow::armStartupUpdateCheck( void )
 }
 
 // Whether a prompt that opens by itself would stop work that is running now: an export with its preparation and its final
-// reopen, an import or a session being opened, one clip being replaced by another, the MAPP run (it disables the window),
-// any dialog, menu or native file dialog, and any wait in an event loop of its own.
+// reopen, an import or a session being opened, one clip being replaced by another, the close of the window, the MAPP run (it
+// disables the window), any dialog, menu or native file dialog, and any wait in an event loop of its own.
 bool MainWindow::automaticPromptWouldInterrupt( void ) const
 {
-    return m_exportInProgress || m_inOpeningProcess || m_clipReplacementPumping || !isEnabled()
+    return m_exportInProgress || m_inOpeningProcess || m_workPumping || m_closing || !isEnabled()
         || QApplication::activeModalWidget() || QApplication::activePopupWidget()
         || QThread::currentThread()->loopLevel() > 1;
 }

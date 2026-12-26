@@ -51,6 +51,8 @@ public:
     QDate answeredOn( void ) const { return m_answeredOn; }
     // For tests: the clock that answeredOn() is taken from. An empty one is refused.
     void setToday( std::function<QDate()> today ) { if( today ) m_today = std::move( today ); }
+    // For tests: the clock and the timer of the request's idle limit.
+    void setIdleClock( std::function<qint64()> now, DownloadManager::Later later ) { m_manager->setIdleClock( std::move( now ), std::move( later ) ); }
     ChangeLog getUpdateChangelog( void ){ return m_changelog; }
     QString getDownloadUrl( void ){ return m_downloadUrl; }
 

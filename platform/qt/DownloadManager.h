@@ -50,9 +50,12 @@
 #include <QNetworkAccessManager>
 #include <QNetworkRequest>
 #include <QNetworkReply>
+#include <QPointer>
 #include <QStringList>
 #include <QTimer>
 #include <QUrl>
+#include <functional>
+#include <memory>
 
 class DownloadManager : public QObject
 {
@@ -71,6 +74,9 @@ class DownloadManager : public QObject
     bool m_operationFailed;
     const bool m_keepInMemory;
     QByteArray m_body;
+    std::function<qint64()> m_now;
+    std::function<void(int, std::function<void()>)> m_later;
+    void endWhenIdle(const QPointer<QNetworkReply> &reply, const std::shared_ptr<qint64> &lastSign);
 
 public:
     // externalManager: optional, not owned by DownloadManager -- purely for
@@ -79,10 +85,15 @@ public:
     // constructor's behaviour) creates and owns one internally.
     // keepInMemory (the Updater): no file is written, and body() holds what
     // the last successful request received. Such a request fails after 30 s
-    // without a byte, over 8 MiB, and with any final HTTP status but 2xx.
-    // Otherwise the download is the file saveFileName(url) in CWD, with none of
-    // these limits, and body() stays empty.
+    // without a byte or a redirect, over 8 MiB, and with any final HTTP status
+    // but 2xx. Otherwise the download is the file saveFileName(url) in CWD,
+    // with none of these limits, and body() stays empty.
     explicit DownloadManager(QNetworkAccessManager *externalManager = nullptr, QObject *parent = nullptr, bool keepInMemory = false);
+    // Runs a callback once on the event loop after that many milliseconds.
+    using Later = std::function<void(int ms, std::function<void()> wake)>;
+    // For tests: the clock (in milliseconds) and the timer of the 30 s limit.
+    // An empty one is refused.
+    void setIdleClock(std::function<qint64()> now, Later later);
     void doDownload(const QUrl &url);
     QByteArray body() const { return m_body; }
     QString saveFileName(const QUrl &url);

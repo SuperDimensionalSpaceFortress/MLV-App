@@ -3,6 +3,9 @@
 
 #include "ModalPromptHold.h"
 
+#include <QEvent>
+#include <QScopedValueRollback>
+
 #include <deque>
 #include <functional>
 #include <utility>
@@ -63,6 +66,31 @@ private:
     std::deque<std::function<void()>> m_queue;
     bool m_draining = false;
     bool m_wakePending = false;
+};
+
+// An event pump in the middle of running work. pumping is part of the gates' busy rule. What the pump runs can start the
+// same work again, so the end of a pump gives back what it found and does not clear it.
+template <typename Pump>
+void pumpInsideWork( bool &pumping, Pump pump )
+{
+    const QScopedValueRollback<bool> inside( pumping, true );
+    pump();
+}
+
+// Lives as long as a window's close event is handled. closing is part of the gates' busy rule. It ends with an event that
+// was ignored (the user goes on working), and stays after any other: the window goes, and what still waits goes with it.
+class ClosingHold
+{
+public:
+    ClosingHold( bool &closing, const QEvent &close ) : m_closing( closing ), m_before( closing ), m_close( close ) { m_closing = true; }
+    ~ClosingHold() { m_closing = m_before || m_close.isAccepted(); }
+    ClosingHold( const ClosingHold & ) = delete;
+    ClosingHold &operator=( const ClosingHold & ) = delete;
+
+private:
+    bool &m_closing;
+    const bool m_before;
+    const QEvent &m_close;
 };
 
 #endif // PROMPTGATES_H

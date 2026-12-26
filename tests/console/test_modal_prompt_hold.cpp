@@ -234,6 +234,102 @@ std::string overlapFaultOf( const std::string &steps, unsigned turnAfter, char k
     return std::string();
 }
 
+// MainWindow's flags as its busy rule reads them, and the two places that set them in the event loop: the pump of an import
+// and the close event. Each moment at which that loop runs is a point. The results arrive at the points that the test
+// names, and the timers that are set fire at the points that it names.
+struct WindowStandIn
+{
+    void point()
+    {
+        const int here = points++;
+        if( timersAt & ( 1u << here ) ) fireTimers();
+        for( size_t i = 0; i < arriveAt.size(); ++i )
+        {
+            if( arriveAt[i] != here ) continue;
+            const std::string name = std::to_string( i );
+            prompts.run( [this, name]() {
+                if( work > 0 ) shownInWork = true;
+                shown.push_back( name );
+            } );
+        }
+    }
+    void fireTimers()
+    {
+        std::deque<std::function<void()>> due;
+        due.swap( timers );
+        for( const auto &wake : due ) wake();
+    }
+
+    // An import of some files. Like openMlvSet() it sets the opening flag and clears it at its end; like the FileOpen event
+    // for one clip it does not touch it. The next import starts from the pump of the first file.
+    void import( const std::vector<bool> &setsFlag, size_t level, int files )
+    {
+        ++work;
+        if( setsFlag[level] ) opening = true;
+        for( int file = 0; file < files; ++file )
+        {
+            pumpInsideWork( pumping, [&]() {
+                point();
+                if( file > 0 || level + 1 == setsFlag.size() ) return;
+                import( setsFlag, level + 1, files );
+                point();
+            } );
+        }
+        if( setsFlag[level] ) opening = false;
+        --work;
+    }
+
+    // closeEvent() with the stop of an audio clip and, where the way out needs it, the question about the session. K: held
+    // back for an analysis, C: cancelled in the question, S: the save was aborted, G: the window goes.
+    void close( char wayOut )
+    {
+        QEvent event( QEvent::Close );
+        ++work;
+        {
+            const ClosingHold hold( closing, event );
+            if( wayOut == 'K' ) event.ignore();
+            else
+            {
+                point();
+                modal = true;
+                point();
+                modal = false;
+                if( wayOut != 'G' ) event.ignore();
+                else point();   // qApp->quit() sends events too
+            }
+        }
+        // The window that goes never comes back to work.
+        if( wayOut != 'G' ) --work;
+    }
+
+    void settle() { for( int i = 0; i < 4; ++i ) fireTimers(); }
+
+    std::vector<int> arriveAt;
+    unsigned timersAt = 0;
+    int points = 0;
+    int work = 0;
+    bool opening = false;
+    bool pumping = false;
+    bool closing = false;
+    bool modal = false;
+    bool shownInWork = false;
+    Order shown;
+    std::deque<std::function<void()>> timers;
+    ModalPromptHold dialogs;
+    look_assist_pump::AnalysisPump analysis;
+    PromptGates<look_assist_pump::AnalysisPump> prompts{ dialogs, analysis,
+        [this]() { return opening || pumping || closing || modal; },
+        [this]( int, std::function<void()> wake ) { timers.push_back( std::move( wake ) ); } };
+};
+
+// The timers fire at no point, at every point, or at one of them.
+std::vector<unsigned> timerChoices( int points )
+{
+    std::vector<unsigned> choices{ 0u, ~0u };
+    for( int i = 0; i < points; ++i ) choices.push_back( 1u << i );
+    return choices;
+}
+
 } // namespace
 
 TEST(ModalPromptHold, APromptThatArrivesDuringTheDialogRunsAfterTheImport)
@@ -470,6 +566,100 @@ TEST(PromptGates, AnEmptyCallbackIsRefusedAndTheNextWorkStillRuns)
     ASSERT_TRUE( gates.ran == ( Order{ "prompt" } ) );
 }
 
+// One to three imports in each other, each with or without the opening flag of its own, one to three files each, and two
+// results at every pair of points: at the start of a pump, inside the import that starts there, after that one has ended,
+// in the next pump, and after everything.
+TEST(PromptGates, AResultThatArrivesInAnyImportIsShownOnceAfterTheOutermostImport)
+{
+    int runs = 0, faults = 0;
+    int faultsWithFlag = 0;   // the outermost import had set the opening flag, and one inside it cleared it
+    std::string first;
+    for( size_t depth = 1; depth <= 3; ++depth )
+    {
+        for( unsigned flags = 0; flags < ( 1u << depth ); ++flags )
+        {
+            std::vector<bool> setsFlag;
+            for( size_t i = 0; i < depth; ++i ) setsFlag.push_back( ( flags >> i ) & 1u );
+            for( int files = 1; files <= 3; ++files )
+            {
+                WindowStandIn dry;
+                dry.import( setsFlag, 0, files );
+                const int points = dry.points;
+                for( int one = 0; one <= points; ++one ) for( int two = one; two <= points; ++two )
+                {
+                    for( const unsigned timersAt : timerChoices( points + 1 ) )
+                    {
+                        WindowStandIn window;
+                        window.arriveAt = { one, two };
+                        window.timersAt = timersAt;
+                        window.import( setsFlag, 0, files );
+                        const bool heldBack = window.shown.empty();
+                        window.point();   // the event loop after the import
+                        window.settle();
+                        ++runs;
+                        const bool good = heldBack && !window.shownInWork && window.shown == ( Order{ "0", "1" } )
+                                       && window.timers.empty() && !window.pumping;
+                        if( good ) continue;
+                        if( setsFlag[0] ) ++faultsWithFlag;
+                        if( ++faults == 1 ) first = "depth " + std::to_string( depth ) + " flags " + std::to_string( flags ) + " files "
+                            + std::to_string( files ) + " arrive " + std::to_string( one ) + "," + std::to_string( two );
+                    }
+                }
+            }
+        }
+    }
+    std::cout << "[prompt-gates] imports runs=" << runs << " faults=" << faults << " with the flag set=" << faultsWithFlag << " first=" << first << "\n";
+    ASSERT_TRUE( runs > 10000 );
+    ASSERT_EQ( faults, 0 );
+}
+
+// One or two closes, with and without a turn of the event loop between them. The result arrives at every point.
+TEST(PromptGates, AResultThatArrivesInACloseIsShownOnceAfterACancelAndNeverWhenTheWindowGoes)
+{
+    int runs = 0, faults = 0;
+    std::string first;
+    for( const std::string &ways : std::vector<std::string>{ "K", "C", "S", "G", "KC", "KG", "CK", "CC", "CS", "CG", "SC", "SG" } )
+    {
+        for( const bool turnBetween : { false, true } )
+        {
+            const auto drive = [&]( WindowStandIn &window ) {
+                for( size_t i = 0; i < ways.size(); ++i )
+                {
+                    if( i > 0 && turnBetween ) window.settle();
+                    window.close( ways[i] );
+                }
+                // The event loop goes on for a moment, also when the window goes.
+                window.point();
+                window.settle();
+            };
+            WindowStandIn dry;
+            drive( dry );
+            for( int arrival = 0; arrival < dry.points; ++arrival )
+            {
+                for( const unsigned timersAt : timerChoices( dry.points ) )
+                {
+                    WindowStandIn window;
+                    window.arriveAt = { arrival };
+                    window.timersAt = timersAt;
+                    drive( window );
+                    ++runs;
+                    // Three points in a close that goes through and one after it; two in a cancelled one.
+                    const bool goes = ways.back() == 'G';
+                    const bool inTheLastClose = arrival >= dry.points - 4;
+                    const bool wanted = !goes || ( turnBetween && !inTheLastClose );
+                    const bool good = !window.shownInWork && window.shown == ( wanted ? Order{ "0" } : Order{} )
+                                   && window.closing == goes && ( goes || window.timers.empty() );
+                    if( good ) continue;
+                    if( ++faults == 1 ) first = ways + ( turnBetween ? " turn" : "" ) + " arrive " + std::to_string( arrival );
+                }
+            }
+        }
+    }
+    std::cout << "[prompt-gates] closes runs=" << runs << " faults=" << faults << " first=" << first << "\n";
+    ASSERT_TRUE( runs > 100 );
+    ASSERT_EQ( faults, 0 );
+}
+
 TEST(ModalPromptHoldWiring, TheTranscodeDialogHoldsPromptsUntilItsFilesAreImported)
 {
     const QString body = functionText( sourceText( QStringLiteral( "platform/qt/MainWindow.cpp" ) ),
@@ -503,13 +693,11 @@ TEST(ModalPromptHoldWiring, TheGatesAskAboutAllRunningWorkAndTheFocusPixelCheckW
 {
     const QString source = sourceText( QStringLiteral( "platform/qt/MainWindow.cpp" ) );
     const QString rule = functionText( source, QStringLiteral( "bool MainWindow::automaticPromptWouldInterrupt(" ) );
-    for( const char *work : { "m_exportInProgress", "m_inOpeningProcess", "m_clipReplacementPumping", "!isEnabled()", "QApplication::activeModalWidget()",
+    for( const char *work : { "m_exportInProgress", "m_inOpeningProcess", "m_workPumping", "m_closing", "!isEnabled()", "QApplication::activeModalWidget()",
                               "QApplication::activePopupWidget()", "QThread::currentThread()->loopLevel() > 1" } )
         ASSERT_TRUE( rule.contains( QString::fromLatin1( work ) ) );
     ASSERT_FALSE( rule.contains( QStringLiteral( "&& " ) ) );
-    const QString replaced = functionText( source, QStringLiteral( "void MainWindow::clearPresentationForClipOpen(" ) );
-    const int flagged = replaced.indexOf( QStringLiteral( "clipIsReplaced( m_clipReplacementPumping, true );" ) );
-    ASSERT_TRUE( flagged >= 0 && replaced.indexOf( QStringLiteral( "qApp->processEvents(" ) ) > flagged );
+    ASSERT_FALSE( rule.contains( QStringLiteral( "//" ) ) );
     const QString header = sourceText( QStringLiteral( "platform/qt/MainWindow.h" ) );
     ASSERT_TRUE( header.contains( QStringLiteral( "[this]() { return automaticPromptWouldInterrupt(); }," ) ) );
     ASSERT_TRUE( header.contains( QStringLiteral( "{ QTimer::singleShot( ms, this, std::move( wake ) ); }" ) ) );
@@ -517,6 +705,37 @@ TEST(ModalPromptHoldWiring, TheGatesAskAboutAllRunningWorkAndTheFocusPixelCheckW
     const QString shared = functionText( source, QStringLiteral( "void MainWindow::showUpdateDialog(" ) );
     ASSERT_TRUE( shared.contains( QStringLiteral( "if( found.empty() ) checkFocusPixelUpdate();" ) ) );
     ASSERT_TRUE( shared.contains( QStringLiteral( "else m_promptGates.run( [this, ticket]() { if( ticket == m_startupCheck.ticket() ) checkFocusPixelUpdate(); } );" ) ) );
+}
+
+// The hold is around the pump itself, so no caller has to remember it: the pump is the argument of the hold, and neither
+// function has a second one.
+TEST(ModalPromptHoldWiring, ThePumpOfAnImportAndOfAReplacedClipRunInsideTheHold)
+{
+    const QString source = sourceText( QStringLiteral( "platform/qt/MainWindow.cpp" ) );
+    const QString held = QStringLiteral( "pumpInsideWork( m_workPumping, []() { qApp->processEvents(" );
+    for( const char *function : { "ClipInformation *MainWindow::addFileToSession(", "void MainWindow::clearPresentationForClipOpen(" } )
+    {
+        const QString body = functionText( source, QString::fromLatin1( function ) );
+        ASSERT_EQ( static_cast<int>( body.count( held ) ), 1 );
+        ASSERT_EQ( static_cast<int>( body.count( QStringLiteral( "processEvents" ) ) ), 1 );
+    }
+    // Two holds and the rule. Nothing else sets or clears it.
+    ASSERT_EQ( static_cast<int>( source.count( QStringLiteral( "m_workPumping" ) ) ), 3 );
+}
+
+TEST(ModalPromptHoldWiring, TheWholeCloseEventIsHeld)
+{
+    const QString source = sourceText( QStringLiteral( "platform/qt/MainWindow.cpp" ) );
+    const QString body = functionText( source, QStringLiteral( "void MainWindow::closeEvent(" ) );
+    const int hold = body.indexOf( QStringLiteral( "\n    const ClosingHold closing( m_closing, *event );\n" ) );
+    ASSERT_TRUE( hold >= 0 );
+    // It is the first statement and stands in the function's own block, so it lives through every way out.
+    const QString before = body.left( hold );
+    ASSERT_EQ( static_cast<int>( before.count( QLatin1Char( '{' ) ) ), 1 );
+    ASSERT_FALSE( before.contains( QLatin1Char( ';' ) ) );
+    ASSERT_TRUE( body.indexOf( QStringLiteral( "on_actionPlay_triggered( false );" ) ) > hold );
+    // The hold and the rule. Nothing else sets or clears it.
+    ASSERT_EQ( static_cast<int>( source.count( QStringLiteral( "m_closing" ) ) ), 2 );
 }
 
 TEST(ModalPromptHoldWiring, OnlyACheckThatSucceededRecordsTheDayAndAFailedOneLeavesTheStartupCheckArmed)

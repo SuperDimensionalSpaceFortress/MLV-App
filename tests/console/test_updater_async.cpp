@@ -18,7 +18,10 @@
 #include <QUrl>
 #include <QVector>
 
+#include <algorithm>
 #include <functional>
+#include <iostream>
+#include <vector>
 
 namespace {
 
@@ -95,6 +98,25 @@ public:
     {
         m_failure = error;
         finishNow(false, QByteArray());
+    }
+
+    void headerArrives() { emit metaDataChanged(); }
+    void followRedirect(const QUrl &target)
+    {
+        setUrl(target);
+        emit redirected(target);
+    }
+
+    // An answer that comes although the request has ended.
+    void answerLate(const QByteArray &body)
+    {
+        m_payload += body;
+        setAttribute(QNetworkRequest::HttpStatusCodeAttribute, 200);
+        setError(QNetworkReply::NoError, QString());
+        emit redirected(url());
+        emit metaDataChanged();
+        emit readyRead();
+        emit finished();
     }
 
     bool isAborted() const { return m_aborted; }
@@ -681,17 +703,235 @@ TEST(UpdaterAsync, AnAnswerOver8MiBIsRefusedBeforeItIsParsedWhetherOrNotItNamesI
     }
 }
 
-// Qt ends a request that ran into its time limit with one of these errors; the limit itself is Qt's own work.
-TEST(UpdaterAsync, TheReleaseRequestHasATimeLimitOf30SecondsAndRunningIntoItIsAFailedCheck)
+namespace {
+
+// A clock that only the test moves, and the timers set on it. Each timer comes this much too early or too late.
+struct VirtualTime {
+    explicit VirtualTime(int offPercent = 0) : off(offPercent) {}
+    void later(int ms, std::function<void()> wake)
+    {
+        timers.push_back({now + ms + ms * off / 100, std::move(wake)});
+        most = qMax(most, static_cast<int>(timers.size()));
+    }
+    // Runs the timers that are due up to then, and stands at that time.
+    void moveTo(qint64 then)
+    {
+        while (!timers.empty()) {
+            const auto next = std::min_element(timers.begin(), timers.end(), [](const Timer &a, const Timer &b) { return a.due < b.due; });
+            if (next->due > then) break;
+            const Timer timer = *next;
+            timers.erase(next);
+            now = timer.due;
+            ++fired;
+            timer.wake();
+        }
+        now = then;
+    }
+    struct Timer { qint64 due; std::function<void()> wake; };
+    const int off;
+    qint64 now = 0;
+    std::vector<Timer> timers;
+    int most = 0;
+    int fired = 0;
+};
+
+enum class Sign { Byte, Header, Redirect };
+struct Step { int gap; Sign sign; };
+struct IdleRun {
+    UpdaterSignalResult signal;
+    qint64 lastSign = 0;    // the last one before the end
+    qint64 endedAt = -1;
+    int signs = 0;
+    int mostTimers = 0;
+    int fired = 0;
+};
+
+// One check whose answer sends these signs of life, each so long after the one before, and then either ends well just
+// inside the limit or stays silent for good.
+IdleRun runIdle(const std::vector<Step> &steps, bool answered, int offPercent = 0)
 {
-    for (const QNetworkReply::NetworkError error : {QNetworkReply::OperationCanceledError, QNetworkReply::TimeoutError}) {
-        int timeLimit = 0;
+    VirtualTime time(offPercent);
+    UpdaterFakeNetworkManager nam;
+    Updater updater(nullptr, QUrl(QStringLiteral("https://example.invalid/releases")), QStringLiteral("QTv1.16"), &nam);
+    updater.setIdleClock([&time]() { return time.now; }, [&time](int ms, std::function<void()> wake) { time.later(ms, std::move(wake)); });
+    IdleRun run;
+    QObject::connect(&updater, &Updater::checkFinished, &updater, [&](bool available, bool success) {
+        ++run.signal.count;
+        run.signal.lastAvailable = available;
+        run.signal.lastSuccess = success;
+        run.endedAt = time.now;
+    });
+    updater.checkForUpdatesAsync();
+    UpdaterFakeReply &reply = *nam.replies.last();
+
+    // Qt's own transfer timeout, for a request that asks for it, as Qt 6.10.2 runs it: a followed redirect stops it, and
+    // only bytes start it again.
+    const int qtLimit = reply.request().transferTimeout();
+    qint64 qtDue = qtLimit > 0 ? qtLimit : -1;
+    const auto moveTo = [&](qint64 then) {
+        if (qtDue >= 0 && qtDue <= then && run.signal.count == 0) {
+            time.moveTo(qtDue);
+            reply.failWith(QNetworkReply::TimeoutError);
+        }
+        time.moveTo(then);
+    };
+
+    for (const Step &step : steps) {
+        moveTo(time.now + step.gap);
+        if (run.signal.count > 0) break;
+        run.lastSign = time.now;
+        ++run.signs;
+        if (step.sign == Sign::Byte) {
+            reply.receive(" ");
+            if (qtLimit > 0) qtDue = time.now + qtLimit;
+        } else if (step.sign == Sign::Header) {
+            reply.headerArrives();
+        } else {
+            reply.followRedirect(QUrl(QStringLiteral("https://example.invalid/moved")));
+            qtDue = -1;
+        }
+    }
+    if (answered) {
+        moveTo(time.now + 28000);
+        reply.finishNow(true, "[]");
+    }
+    moveTo(time.now + 3600000);
+    run.mostTimers = time.most;
+    run.fired = time.fired;
+
+    // What comes after the end changes nothing, and starts no timer.
+    if (run.signal.count > 0) {
+        const UpdaterSignalResult before = run.signal;
+        const bool succeeded = updater.checkSucceeded();
+        reply.answerLate(releaseList(QStringLiteral("QTv1.17")));
+        moveTo(time.now + 3600000);
+        if (run.signal.count != before.count || updater.checkSucceeded() != succeeded || updater.getDownloadUrl() != QString()
+            || updater.isChecking() || !time.timers.empty()) run.signal.count = -1;
+    }
+    return run;
+}
+
+} // namespace
+
+// The limit runs from the request, and from each byte, header and redirect since. Qt's own limit does not come back after
+// a redirect to a server that takes the request and stays silent.
+TEST(UpdaterAsync, TheReleaseRequestEndsAsAFailedCheckAfter30SecondsWithoutAByteOrARedirect)
+{
+    struct Row { std::vector<Step> steps; qint64 end; };
+    const std::vector<Row> rows = {
+        {{}, 30000},
+        {std::vector<Step>(10, {29000, Sign::Byte}), 320000},
+        {{{1000, Sign::Redirect}}, 31000},
+        {{{29000, Sign::Redirect}, {29000, Sign::Byte}}, 88000},
+        {{{1000, Sign::Redirect}, {1000, Sign::Redirect}}, 32000},
+        {{{29000, Sign::Redirect}, {29000, Sign::Redirect}}, 88000},
+        {{{29000, Sign::Header}, {29000, Sign::Byte}}, 88000}
+    };
+    int faults = 0;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const IdleRun silent = runIdle(rows[i].steps, false);
+        const IdleRun answered = runIdle(rows[i].steps, true);
+        const bool good = silent.signal.count == 1 && !silent.signal.lastSuccess && silent.endedAt == rows[i].end
+                       && answered.signal.count == 1 && answered.signal.lastSuccess && !answered.signal.lastAvailable;
+        if (good) continue;
+        ++faults;
+        std::cout << "[idle-limit] row " << i << " silent: count=" << silent.signal.count << " ended=" << silent.endedAt
+                  << " expected=" << rows[i].end << " answered: count=" << answered.signal.count << " success=" << answered.signal.lastSuccess << "\n";
+    }
+    ASSERT_EQ(faults, 0);
+}
+
+// Up to two signs of each kind, at every distance around the limit, with timers that come on time, 5 % early and 5 % late
+// (Qt's coarse timers may be off by that much).
+TEST(UpdaterAsync, TheIdleLimitHoldsOnBothSidesOf30SecondsAndIsNeverEarly)
+{
+    std::vector<Step> single;
+    for (const int gap : {0, 1, 15000, 28500, 29999, 30000, 30001, 31500})
+        for (const Sign sign : {Sign::Byte, Sign::Header, Sign::Redirect}) single.push_back({gap, sign});
+    std::vector<std::vector<Step>> sequences = {{}};
+    for (const Step &first : single) {
+        sequences.push_back({first});
+        for (const Step &second : single) sequences.push_back({first, second});
+    }
+    int points = 0, faults = 0;
+    for (const int off : {-5, 0, 5}) {
+        for (const auto &steps : sequences) {
+            const IdleRun run = runIdle(steps, false, off);
+            ++points;
+            const qint64 idle = run.endedAt - run.lastSign;
+            // On time: exactly 30 s after the last sign. A late timer adds its own lateness and nothing else.
+            const bool good = run.signal.count == 1 && !run.signal.lastSuccess && idle >= 30000 && idle <= 30000 + (off > 0 ? 1500 : 0)
+                           && run.mostTimers <= 1;
+            if (!good) ++faults;
+        }
+    }
+    std::cout << "[idle-limit] points=" << points << " faults=" << faults << "\n";
+    ASSERT_EQ(points, 3 * (1 + 24 + 24 * 24));
+    ASSERT_EQ(faults, 0);
+}
+
+// The timer looks once for each 30 s and not once for each piece: n pieces, 2n and 4n, close together and far apart.
+TEST(UpdaterAsync, TheIdleLimitKeepsOneTimerHoweverManyPiecesArrive)
+{
+    for (const Sign sign : {Sign::Byte, Sign::Header, Sign::Redirect}) {
+        for (const int pieces : {500, 1000, 2000}) {
+            const IdleRun close = runIdle(std::vector<Step>(static_cast<size_t>(pieces), {1, sign}), false);
+            ASSERT_EQ(close.signs, pieces);
+            ASSERT_EQ(close.endedAt, static_cast<qint64>(pieces + 30000));
+            ASSERT_TRUE(close.mostTimers <= 1);
+            ASSERT_TRUE(close.fired <= 2);
+            const IdleRun apart = runIdle(std::vector<Step>(static_cast<size_t>(pieces), {29000, sign}), false);
+            ASSERT_EQ(apart.endedAt, static_cast<qint64>(pieces) * 29000 + 30000);
+            ASSERT_TRUE(apart.mostTimers <= 1);
+            ASSERT_TRUE(apart.fired <= pieces + 1);
+        }
+    }
+}
+
+// A check that is cancelled or replaced leaves its timer behind. It ends nothing that came after it.
+TEST(UpdaterAsync, TheTimerOfAnEndedCheckDoesNotTouchTheNextOne)
+{
+    for (const int restartAt : {0, 1, 15000, 29999}) {
+        VirtualTime time;
+        UpdaterFakeNetworkManager nam;
+        Updater updater(nullptr, QUrl(QStringLiteral("https://example.invalid/releases")), QStringLiteral("QTv1.16"), &nam);
+        updater.setIdleClock([&time]() { return time.now; }, [&time](int ms, std::function<void()> wake) { time.later(ms, std::move(wake)); });
+        std::vector<qint64> ended;
+        QObject::connect(&updater, &Updater::checkFinished, &updater, [&](bool, bool) { ended.push_back(time.now); });
+        updater.checkForUpdatesAsync();
+        time.moveTo(restartAt);
+        updater.checkForUpdatesAsync();
+        time.moveTo(3600000);
+        ASSERT_TRUE(ended == std::vector<qint64>({restartAt + 30000}));
+        ASSERT_TRUE(time.timers.empty());
+    }
+}
+
+// Without a clock or a timer to replace them, the present ones stay.
+TEST(UpdaterAsync, AnEmptyIdleClockOrTimerIsRefused)
+{
+    VirtualTime time;
+    UpdaterFakeNetworkManager nam;
+    DownloadManager manager(&nam, nullptr, true);
+    const auto now = [&time]() { return time.now; };
+    const auto later = [&time](int ms, std::function<void()> wake) { time.later(ms, std::move(wake)); };
+    manager.setIdleClock(now, later);
+    manager.setIdleClock(std::function<qint64()>(), later);
+    manager.setIdleClock(now, DownloadManager::Later());
+    manager.doDownload(QUrl(QStringLiteral("https://example.invalid/releases")));
+    time.moveTo(30000);
+    ASSERT_TRUE(nam.replies.last()->isAborted());
+    ASSERT_FALSE(manager.downloadSuccess());
+}
+
+// A request that Qt itself ends with one of these errors is a failed check, whatever has arrived.
+TEST(UpdaterAsync, ARequestThatQtEndsIsAFailedCheck)
+{
+    for (const QNetworkReply::NetworkError error : {QNetworkReply::OperationCanceledError, QNetworkReply::TimeoutError, QNetworkReply::TooManyRedirectsError}) {
         const CheckedAnswer answer = answerFrom([&](UpdaterFakeReply &reply) {
-            timeLimit = reply.request().transferTimeout();
             reply.receive("[]");
             reply.failWith(error);
         });
-        ASSERT_EQ(timeLimit, 30000);
         ASSERT_EQ(answer.signal.count, 1);
         ASSERT_FALSE(answer.signal.lastSuccess);
         ASSERT_FALSE(answer.succeeded);
@@ -707,8 +947,11 @@ TEST(UpdaterAsync, AFileDownloadHasNoneOfTheLimitsOfTheReleaseRequest)
     ScopedUpdaterCurrentDir cwd(dir.path());
     UpdaterFakeNetworkManager nam;
     DownloadManager manager(&nam);
+    VirtualTime time;
+    manager.setIdleClock([&time]() { return time.now; }, [&time](int ms, std::function<void()> wake) { time.later(ms, std::move(wake)); });
     manager.doDownload(QUrl(QStringLiteral("https://example.invalid/pixel_maps")));
     ASSERT_EQ(nam.replies.last()->request().transferTimeout(), 0);
+    ASSERT_TRUE(time.timers.empty());
     const QByteArray big(8 * 1024 * 1024 + 1, 'x');
     nam.replies.last()->receive(big);
     ASSERT_FALSE(nam.replies.last()->isAborted());

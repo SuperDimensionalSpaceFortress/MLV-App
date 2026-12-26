@@ -43,7 +43,10 @@
 #include "AtomicFileReplace.h"
 #include "FpmNameValidator.h"
 
-static constexpr int kInMemoryTimeoutMs = 30000;
+#include <chrono>
+#include <utility>
+
+static constexpr int kInMemoryIdleMs = 30000;
 static constexpr qint64 kInMemoryMaxBytes = 8 * 1024 * 1024;
 
 DownloadManager::DownloadManager(QNetworkAccessManager *externalManager, QObject *parent, bool keepInMemory)
@@ -58,6 +61,11 @@ DownloadManager::DownloadManager(QNetworkAccessManager *externalManager, QObject
     }
     m_downloadSucess = false;
     m_operationFailed = false;
+    m_now = []() {
+        return static_cast<qint64>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
+    m_later = [this](int ms, std::function<void()> wake) { QTimer::singleShot(ms, this, std::move(wake)); };
     connect(manager, SIGNAL(finished(QNetworkReply*)),
             SLOT(downloadFinished(QNetworkReply*)));
 }
@@ -70,19 +78,24 @@ void DownloadManager::doDownload(const QUrl &url)
     }
     m_downloadSucess = false;
     QNetworkRequest request(url);
-    if (m_keepInMemory) {
-        request.setTransferTimeout(kInMemoryTimeoutMs);
-    }
 
     QNetworkReply *reply = manager->get(request);
 
     currentDownloads.append(reply);
     if (m_keepInMemory) {
+        // Not Qt's transfer timeout: a followed redirect stops that one, and it
+        // starts again only with the first byte of the new answer.
+        const auto lastSign = std::make_shared<qint64>(m_now());
+        const auto sign = [this, lastSign]() { *lastSign = m_now(); };
+        connect(reply, &QNetworkReply::redirected, this, sign);
+        connect(reply, &QNetworkReply::metaDataChanged, this, sign);   // the header of the answer
         // What has arrived is counted, so the length need not be named. The
         // abort ends in downloadFinished() as a failed request.
-        connect(reply, &QIODevice::readyRead, this, [reply]() {
+        connect(reply, &QIODevice::readyRead, this, [reply, sign]() {
+            sign();
             if (reply->bytesAvailable() > kInMemoryMaxBytes) reply->abort();
         });
+        endWhenIdle(reply, lastSign);
     }
 
     if (reply->isFinished()) {
@@ -95,6 +108,27 @@ void DownloadManager::doDownload(const QUrl &url)
         // dispatch.
         downloadFinished(reply);
     }
+}
+
+void DownloadManager::setIdleClock(std::function<qint64()> now, Later later)
+{
+    if (!now || !later) return;
+    m_now = std::move(now);
+    m_later = std::move(later);
+}
+
+// Looks at the request when its limit would be over, and again after what is
+// left when something has arrived since. So there is one timer at a time,
+// however many pieces the answer comes in.
+void DownloadManager::endWhenIdle(const QPointer<QNetworkReply> &reply, const std::shared_ptr<qint64> &lastSign)
+{
+    if (!reply || !currentDownloads.contains(reply.data())) return;
+    const qint64 left = *lastSign + kInMemoryIdleMs - m_now();
+    if (left <= 0) {
+        reply->abort();
+        return;
+    }
+    m_later(static_cast<int>(left), [this, reply, lastSign]() { endWhenIdle(reply, lastSign); });
 }
 
 void DownloadManager::abortDownloads()

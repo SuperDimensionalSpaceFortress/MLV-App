@@ -1082,7 +1082,8 @@ private:
     bool m_fullscreenBarSawMove = false;
     bool m_fullscreenBarSummaryEmitted = false;
     bool m_inOpeningProcess;
-    bool m_clipReplacementPumping = false;   // ASYNC-UPDATER-1138-1: in the event pump between the old clip and the new one
+    bool m_workPumping = false;   // ASYNC-UPDATER-1138-1: in the event pump of an import, or between the old clip and the new one
+    bool m_closing = false;       // ASYNC-UPDATER-1138-1: in closeEvent(), and for good after a close that was not cancelled
     bool m_setSliders;
     int m_timerId;
     int m_timerCacheId;
