@@ -599,14 +599,15 @@ class DynamicCompletionTests(unittest.TestCase):
     def test_anchor_and_trim_must_both_describe_slider_values(self):
         for key, initial, limit in (("exp", "0", 400), ("temp", "6000", 10000), ("tint", "0", 100)):
             start = self.start.replace(f"{key}={initial}", f"{key}={limit}")
+            measured = completion("0:370:6000:0;90:400:5900:0") if key == "exp" else self.done
             for delta in (0, 1):
-                done = self.done.replace(f"trim_{key}=0", f"trim_{key}={delta}")
+                done = measured.replace(f"trim_{key}=0", f"trim_{key}={delta}")
                 trace = self.trace(start, done, self.refresh, self.play)
                 with self.subTest(key=key, delta=delta):
                     failures = compare.run(trace, trace, require_dynamic=True)["failures"]
                     self.assertEqual(bool(delta), bool(failures))
             start = self.start.replace(f"{key}={initial}", f"{key}={limit + 1}")
-            done = self.done.replace(f"trim_{key}=0", f"trim_{key}=-1")
+            done = measured.replace(f"trim_{key}=0", f"trim_{key}=-1")
             trace = self.trace(start, done, self.refresh, self.play)
             self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
 
@@ -820,11 +821,12 @@ class DynamicCompletionTests(unittest.TestCase):
         trace = self.trace(self.start, self.single, self.refresh, self.play)
         self.assertEqual("identical", compare.run(trace, trace, require_dynamic=True)["verdict"])
 
-    def _keyed(self, **changed):
+    def _keyed(self, exp=0, **changed):
         """The player's completion line for a trim of +5 exposure, with some fields changed; None leaves one out."""
+        start = self.start.replace("exp=0", f"exp={exp}")
         values = {"curve_source": "live_trim", "trim_exp": "5", "keys": "0:10:6000:0;90:-20:5800:-3",
                   "measured_keys": "0:5:6000:0;90:-25:5800:-3", **changed}
-        return self.trace(self.start, completion("0:10:6000:0;90:-20:5800:-3", **values), self.refresh, self.play)
+        return self.trace(start, completion("0:10:6000:0;90:-20:5800:-3", **values), self.refresh, self.play)
 
     def _failures(self, *events):
         trace = self.trace(*events)
@@ -914,6 +916,7 @@ class DynamicCompletionTests(unittest.TestCase):
         begun = [self.toggle, self.toggled, self.trigger]
         endings = [line("11.010", "0x1", event, body) for event, body in (
             ("look_assist.dynamic.toggle", "checked=0"), ("look_assist.toggle.begin", "checked=0"),
+            ("look_assist.dynamic.toggle", "checked=1"), ("look_assist.toggle.begin", "checked=1"),
             ("look_assist.toggle.end", "checked=0"), ("look_assist.setSliders.begin", "row=0"),
             ("look_assist.setSliders.end", "row=0"), ("look_assist.setSliders.frame_ready_apply", "analysis_frame=0"),
             ("look_assist.toggle.frame_ready_apply", "analysis_frame=0"),
@@ -937,7 +940,9 @@ class DynamicCompletionTests(unittest.TestCase):
             last = rng.randrange(2, 5000)
             anchor = rng.randrange(0, last + 1)
             frames = [anchor] if rng.random() < 0.3 else sorted({0, last, *(rng.randrange(0, last + 1) for _ in range(3))})
-            keys = [[f, rng.randrange(-300, 300), rng.randrange(3000, 9000), rng.randrange(-50, 50)] for f in frames]
+            launched = rng.randrange(-300, 300)     # the exposure of the first key too; the others are at or near the bound
+            keys = [[f, max(-399, min(399, launched + (rng.choice((-1, 1)) * rng.choice((0, 50, 100, 150, 199, 200, 200, 200, 200, 201)) if at else 0))),
+                     rng.randrange(3000, 9000), rng.randrange(-50, 50)] for at, f in enumerate(frames)]
             told = [list(key) for key in keys]      # what the record says, against what was measured
             claimed = "a" * 64
             damage = rng.randrange(6)
@@ -950,7 +955,8 @@ class DynamicCompletionTests(unittest.TestCase):
             elif damage == 4:
                 claimed = "e" * 64
             legal = [key[0] for key in told] == sorted({key[0] for key in told}) and (
-                told[0][:2] == [anchor, keys[0][1]] if len(told) == 1 else (told[0][0], told[-1][0]) == (0, last))
+                told[0][:2] == [anchor, launched] if len(told) == 1 else (told[0][0], told[-1][0]) == (0, last)
+                and max(abs(key[1] - launched) for key in told) <= 200)
             for sealed in (False, True):            # sealed: the digests were made again for the damaged keys
                 text = ";".join(":".join(map(str, key)) for key in told)
                 real = ";".join(":".join(map(str, key)) for key in keys)
@@ -958,7 +964,7 @@ class DynamicCompletionTests(unittest.TestCase):
                 done = completion(text, curve_sha256=mark, inputs_sha256=claimed).replace(
                     "elapsed_ms=1840 curve_sha256=" + digest(text), "elapsed_ms=1840 curve_sha256=" + mark)
                 start = self.start.replace("cut_out=90", f"cut_out={last}").replace(
-                    "anchor=30 exp=0", f"anchor={anchor} exp={keys[0][1]}")
+                    "anchor=30 exp=0", f"anchor={anchor} exp={launched}")
                 play = self.play.replace("cut_out=91", f"cut_out={last + 1}")
                 expected = legal and claimed == "a" * 64 and (sealed or told == keys)
                 with self.subTest(number=number, damage=damage, sealed=sealed):
@@ -992,17 +998,83 @@ class DynamicCompletionTests(unittest.TestCase):
             with self.subTest(keys=keys):
                 bad = self._keyed(keys=keys, measured_keys=keys, trim_exp="0", curve_source="measured")
                 self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
-        edge = "0:-400:2000:-100;90:400:10000:100"
-        good = self._keyed(keys=edge, measured_keys=edge, trim_exp="0", curve_source="measured")
-        self.assertEqual("identical", compare.run(good, good, require_dynamic=True)["verdict"])
+        for exp, edge in ((-200, "0:-400:2000:-100;90:0:10000:100"), (200, "0:0:2000:-100;90:400:10000:100")):
+            good = self._keyed(exp, keys=edge, measured_keys=edge, trim_exp="0", curve_source="measured")
+            self.assertEqual("identical", compare.run(good, good, require_dynamic=True)["verdict"])
+
+    def test_a_measured_key_keeps_within_the_exposure_bound_of_its_anchor(self):
+        # sol r42 A2. The builder never gives more than 200 around the launch exposure; a trim made meanwhile is not bounded.
+        for launched, off, end in itertools.product((-400, -250, 0, 250, 400), (-201, -200, -199, 199, 200, 201), (0, 1)):
+            value = launched + off
+            if not -400 <= value <= 400:
+                continue
+            with self.subTest(launched=launched, off=off, end=end):
+                keys = f"0:{(value, launched)[end]}:6000:0;90:{(launched, value)[end]}:5900:0"
+                trace = self._keyed(launched, keys=keys, measured_keys=keys, trim_exp="0", curve_source="measured")
+                self.assertEqual(abs(off) <= 200, not compare.run(trace, trace, require_dynamic=True)["failures"])
+        trimmed = self._keyed(keys="0:300:6000:0;90:100:5800:-3", measured_keys="0:200:6000:0;90:0:5800:-3", trim_exp="100")
+        self.assertFalse(compare.run(trimmed, trimmed, require_dynamic=True)["failures"])
+
+    def test_a_name_given_twice_in_any_case_is_ambiguous(self):
+        # sol r42 A5. The checker of the profile states reads names the same way.
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        self.assertFalse(compare.run(good, good, require_dynamic=True)["failures"])
+        for field in ("dual_iso_mode=1", "raw_white=16200", "contrast=34", "exp=0", "elapsed_ms=1840", "measured=1", "trim_tint=0",
+                      "reset_current=1", "play_checked=0", "action_checked=1", "play_scale=1", "final_temp=5808"):
+            name, value = field.split("=")
+            for other in (name.upper(), name.capitalize()):
+                for doubled in (f"{field} {other}={value}", f"{other}=9 {field}"):
+                    with self.subTest(doubled=doubled):
+                        bad = good.replace(" " + field, " " + doubled)
+                        self.assertNotEqual(good, bad)
+                        self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+        selector = good.replace("reason=look-assist-dynamic-ready", "Event=other reason=look-assist-dynamic-ready")
+        self.assertTrue(compare.run(selector, selector, require_dynamic=True)["failures"])
+        # A route field of the visual state is no input of the look.
+        route = good.replace("gpu16_preview_active=1", "gpu16_preview_active=1 GPU16_preview_active=0")
+        self.assertFalse(compare.run(route, route, require_dynamic=True)["failures"])
+
+    def test_a_toggle_in_either_direction_ends_the_readiness(self):
+        # sol r42 A6. The player clears the curve on both, and logs the end of a switch-on after the new sample_start.
+        begin, end = (line("10.952", "0x1", "look_assist.toggle." + part, "checked=1 frame=0") for part in ("begin", "end"))
+        dynamic = line("10.952", "0x1", "look_assist.dynamic.toggle", "checked=1 look_assist_enabled=1 frame=0")
+        stop = [self.toggle.replace("checked=1", "checked=0"), self.toggled.replace("checked=1", "checked=0")]
+        for toggle in (begin, dynamic):
+            with self.subTest(toggle=toggle):
+                self.assertTrue(self._failures(self.start, self.done, self.refresh, toggle, self.play))
+                self.assertTrue(self._failures(self.start, toggle, self.done, self.refresh, self.play))
+                self.assertTrue(self._failures(self.start, self.done, self.refresh, self.play, *stop, toggle, self.play))
+                self.assertFalse(self._failures(self.start, self.done, self.refresh, toggle,
+                                                self.start, self.done, self.refresh, self.play))
+        self.assertFalse(self._failures(begin, self.start, end, self.done, self.refresh, self.play))
+
+    def test_only_a_whole_stop_ends_a_play(self):
+        # sol r42 A6. Only the toggled handler stops: from its begin to its end, with no other Play event between them.
+        begun, done, trigger, triggered = (event.replace("checked=1", "checked=0")
+                                           for event in (self.toggle, self.toggled, self.trigger, self.triggered))
+        good = (self.start, self.done, self.refresh, self.play)
+        for order in itertools.chain.from_iterable(itertools.permutations((begun, done, trigger, triggered), n) for n in range(5)):
+            whole = begun in order and done in order and order.index(done) == order.index(begun) + 1
+            with self.subTest(order=[event.split("event=")[1].split()[0] for event in order]):
+                self.assertEqual(whole, not self._failures(*good, *order, self.play))
+        self.assertFalse(self._failures(*good, trigger, triggered))      # stops nothing, and nothing needs it to
+
+    def test_the_clip_generation_and_the_elapsed_time_are_values_the_player_has(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for before, after, valid in (("open_generation=3", "open_generation=0", False), ("open_generation=3", "open_generation=1", True),
+                                     ("elapsed_ms=1840", f"elapsed_ms={2**63 - 1}", True),
+                                     ("elapsed_ms=1840", f"elapsed_ms={2**63}", False)):
+            with self.subTest(after=after):
+                trace = good.replace(before, after)
+                self.assertEqual(valid, not compare.run(trace, trace, require_dynamic=True)["failures"])
 
     def test_a_trim_past_the_slider_end_stops_there(self):
-        good = self._keyed(keys="0:400:6000:0;90:-20:5800:-3", measured_keys="0:398:6000:0;90:-25:5800:-3")
+        good = self._keyed(300, keys="0:400:6000:0;90:280:5800:-3", measured_keys="0:398:6000:0;90:275:5800:-3")
         self.assertEqual("identical", compare.run(good, good, require_dynamic=True)["verdict"])
-        bad = self._keyed(keys="0:399:6000:0;90:-20:5800:-3", measured_keys="0:398:6000:0;90:-25:5800:-3")
+        bad = self._keyed(300, keys="0:399:6000:0;90:280:5800:-3", measured_keys="0:398:6000:0;90:275:5800:-3")
         self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
         # Two measurements that end at the same slider limit are still two measurements.
-        other = self._keyed(keys="0:400:6000:0;90:-20:5800:-3", measured_keys="0:399:6000:0;90:-25:5800:-3")
+        other = self._keyed(300, keys="0:400:6000:0;90:280:5800:-3", measured_keys="0:399:6000:0;90:275:5800:-3")
         self.assertFalse(compare.run(other, other, require_dynamic=True)["failures"])
         self.assertEqual("differs", compare.run(good, other, require_dynamic=True)["verdict"])
 

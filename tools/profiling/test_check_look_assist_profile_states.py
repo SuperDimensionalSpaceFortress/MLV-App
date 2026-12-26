@@ -118,6 +118,18 @@ class DecisionGate(unittest.TestCase):
             trace = sync_trace().rstrip() + sep + "final_temp=4700\n"
             self.assertTrue(chk.parse_log_text(trace).get("arm_defect"))
 
+    def test_a_file_that_ends_in_a_bare_cr_keeps_it(self):
+        # sol r42 A7: the separator put behind each file made the CR a CRLF, so what it cut off was never seen.
+        for ending, refused in (("", False), ("\n", False), ("\r\n", False), ("\r", True), ("\n\r", True)):
+            for later in (None, "ordinary\n"):
+                with self.subTest(ending=ending, later=later), tempfile.TemporaryDirectory() as root:
+                    os.makedirs(os.path.join(root, "logs"))
+                    for name, text in (("a.log", sync_trace().rstrip("\n") + ending), ("b.log", later)):
+                        if text is not None:
+                            with open(os.path.join(root, "logs", name), "w", encoding="utf-8", newline="") as handle:
+                                handle.write(text)
+                    self.assertEqual(refused, bool(chk.read_run(root).get("arm_defect")))
+
     def test_the_refined_daylight_decision_passes_in_both_modes(self):
         with tempfile.TemporaryDirectory() as root:
             make_full_set(root)

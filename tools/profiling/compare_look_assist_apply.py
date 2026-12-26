@@ -84,7 +84,8 @@ _DYNAMIC_EVENTS = ("look_assist.dynamic.sample_rejected", "look_assist.dynamic.s
                    "look_assist.dynamic.sampler", "look_assist.dynamic.toggle", "look_assist.toggle.begin", "look_assist.toggle.end",
                    "frame_refresh.request") + _PLAY_EVENTS
 _SLIDER_LIMITS = {"exp": (-400, 400), "temp": (2000, 10000), "tint": (-100, 100)}
-_CURVE_KEY_RX = re.compile(r"(0|[1-9][0-9]{0,9})" + r":(0|-?[1-9][0-9]{0,9})" * 3)
+_MAX_EXPOSURE_EXCURSION = 200     # LookAssistDynamicConfig::maxExposureExcursion, which GUI jobs leave at its default
+_CURVE_KEY_RX =re.compile(r"(0|[1-9][0-9]{0,9})" + r":(0|-?[1-9][0-9]{0,9})" * 3)
 
 
 def _curve_keys(text, first, last):
@@ -110,10 +111,13 @@ def _fits_cut(keys, first, last, anchor, anchor_exposure):
     """Mirrors measuredCurveFitsCut: a complete measurement is its anchor alone, or reaches both ends of the cut.
 
     And what buildLookAssistKeyframeCurve gives: the one key is the anchor with its own exposure, and keys that all hold the
-    same values became that one key. The white balance of the anchor stays unchecked: its clip bounds are not in the log.
+    same values became that one key. No key leaves the exposure bound around the anchor (lookAssistCurveWithinExcursion).
+    The white balance of the anchor stays unchecked: its clip bounds are not in the log.
     """
     if len(keys) == 1:
         return keys[0][:2] == (anchor, anchor_exposure)
+    if any(abs(key[1] - anchor_exposure) > _MAX_EXPOSURE_EXCURSION for key in keys):
+        return False
     return keys[0][0] == first and keys[-1][0] == last and len({key[1:] for key in keys}) > 1
 
 
@@ -140,13 +144,16 @@ def parse_log(text, *, strict_inputs=False):
                 rows.append((number, stamp.group(1), "", {}))
             continue
         fields = {}
+        seen = set()
         for key, value in _FIELD_RX.findall(match.group("body")):
-            # A duplicate cannot establish which RAW setting was applied.
-            if strict_inputs and key in fields:
+            # A duplicate, in whatever case it is spelled, cannot establish which RAW setting was applied.
+            name = key.casefold()
+            if strict_inputs and name in seen:
                 event = match.group("event")
                 if (event in _DYNAMIC_EVENTS or event in COMPARED_EVENTS
-                        or (event == VISUAL_STATE_EVENT and key in DYNAMIC_INPUT_FIELDS + LOOK_STATE_FIELDS)):
+                        or (event == VISUAL_STATE_EVENT and name in DYNAMIC_INPUT_FIELDS + LOOK_STATE_FIELDS)):
                     value = None
+            seen.add(name)
             fields[key] = value
         rows.append((number, match.group("stamp"), match.group("event"), fields))
     return rows
@@ -323,10 +330,11 @@ def dynamic_replay(rows, arm):
     launch = {}
     landed = {}
     playing = False     # from the start of a Play to its Stop, whatever happens to the grade meanwhile
+    stopping = False    # inside the toggled handler of a Stop
     state = "idle"
     for number, _stamp, event, fields in rows:
         # Reject ambiguous selectors BEFORE filtering for Play or a ready refresh.
-        if "event" in fields or (event in _DYNAMIC_EVENTS + COMPARED_EVENTS + (VISUAL_STATE_EVENT,)
+        if any(key.casefold() == "event" for key in fields) or (event in _DYNAMIC_EVENTS + COMPARED_EVENTS + (VISUAL_STATE_EVENT,)
                                  and None in fields.values()):
             return events, f"{arm}: ambiguous {event} at line {number}"
         if event in _PLAY_EVENTS:
@@ -337,7 +345,13 @@ def dynamic_replay(rows, arm):
             if fields["checked"] == "0":
                 if state in _PLAY_STARTING:
                     return events, f"{arm}: interrupted Play at line {number}"
-                playing = False
+            # Only the toggled handler stops a Play, and only once it has run to its end. A triggered pair alone stops nothing.
+            if stopping != (event == "play.toggled.end" and fields["checked"] == "0"):
+                return events, f"{arm}: incomplete Stop at line {number}"
+            if fields["checked"] == "0":
+                stopping = event == "play.toggled.begin"
+                if event == "play.toggled.end":
+                    playing = False
                 continue
         if event in ("look_assist.dynamic.toggle", "look_assist.toggle.begin", "look_assist.toggle.end"):
             if fields.get("checked") not in ("0", "1"):
@@ -345,9 +359,10 @@ def dynamic_replay(rows, arm):
         if event == "frame_refresh.request" and not fields.get("reason"):
             return events, f"{arm}: invalid refresh reason at line {number}"
         analysis = event in ANALYSIS_START_EVENTS or event in ("look_assist.setSliders.begin", "look_assist.setSliders.end")
-        ended = (analysis or event in ("look_assist.dynamic.sample_rejected", "look_assist.dynamic.sample_start")
-                 or (event in ("look_assist.dynamic.toggle", "look_assist.toggle.begin", "look_assist.toggle.end")
-                     and fields["checked"] == "0")
+        # Either direction of a toggle clears the curve. The end of a switch-on comes after the new sample_start.
+        ended = (analysis or event in ("look_assist.dynamic.sample_rejected", "look_assist.dynamic.sample_start",
+                                       "look_assist.dynamic.toggle", "look_assist.toggle.begin")
+                 or (event == "look_assist.toggle.end" and fields["checked"] == "0")
                  or (event == "frame_refresh.request"
                      and fields["reason"] in ("look-assist-dynamic-off", "playback-scale-factor-change",
                                               "playback-quality-mode-change")))
@@ -392,6 +407,7 @@ def dynamic_replay(rows, arm):
             mode, fallback = fields.get("mode"), fields.get("fallback")
             if (mode not in ("child", "inprocess") or not fallback or (mode == "child" and fallback != "none")
                     or not re.fullmatch(r"0|[1-9][0-9]{0,18}", fields.get("elapsed_ms") or "")
+                    or int(fields["elapsed_ms"]) >= 2**63
                     or not re.fullmatch(r"none|[a-f0-9]{64}", sampler_digest or "")):
                 return events, f"{arm}: invalid sampler record at line {number}"
             if state == "sampling":
@@ -404,7 +420,8 @@ def dynamic_replay(rows, arm):
             landed = fields
             binding = fields.get("binding_sha256")
             generation = fields.get("open_generation")
-            if (fields.get("measured") != "1" or not re.fullmatch(r"0|[1-9][0-9]{0,19}", generation or "")
+            # The first open of a clip makes the generation 1.
+            if (fields.get("measured") != "1" or not re.fullmatch(r"[1-9][0-9]{0,19}", generation or "")
                     or int(generation) >= 2**64):
                 return events, f"{arm}: incomplete sampling or missing clip generation at line {number}"
             if state != "sampled":

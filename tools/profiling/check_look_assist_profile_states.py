@@ -353,7 +353,9 @@ def read_log_text(directory):
     text = ""
     for path in sorted(glob.glob(os.path.join(directory, "logs", "*.log"))):
         with open(path, "r", encoding="utf-8", errors="replace", newline="") as handle:
-            text += handle.read() + "\n"
+            log = handle.read()
+        # A file that ends in a bare CR keeps it bare: the separator put behind it here must not make it a CRLF.
+        text += log + ("\r\n" if log.endswith("\r") else "\n")
     return text
 
 
