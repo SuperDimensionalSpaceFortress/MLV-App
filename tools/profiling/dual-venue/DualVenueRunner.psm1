@@ -1163,7 +1163,8 @@ function ConvertFrom-DvRecordKeyValues {
     <#
     .SYNOPSIS
     EVERY-FRAME-PLAY-OLDEST-FIRST-UNPINNED-VENUE-LEG-1 r2 (sol r1 B2): the key=value tokens of ONE run-log record (the measured session's playback_smoke.summary
-    or playback_smoke.conform line). Returns @{ fields = each key's value; conflicts = the keys the record carries more than once with DIFFERENT values }.
+    or playback_smoke.conform line). Returns @{ fields = each key's value; conflicts = the keys the record carries more than once with DIFFERENT values; empty =
+    the keys whose only readings are empty (left out of `fields`) }.
     Before r2 both readers kept the LAST occurrence, so `repeats=1 repeats=0`, `last_frame=478 last_frame=479` or `backward=1 backward=0` read clean and
     passed every criterion. A conflicting key is left out of `fields`, so it reads as absent (every proof field and criterion that reads it fails closed,
     CouldNotCheck), and is named in `conflicts`. Keys compare case-insensitively (the @{} table every caller indexes), values ordinally: an identical
@@ -1177,6 +1178,7 @@ function ConvertFrom-DvRecordKeyValues {
     param([AllowNull()][AllowEmptyString()][string]$Record)
     $fields = @{}
     $conflicts = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $empty = [System.Collections.Generic.List[string]]::new()
     if (-not [string]::IsNullOrEmpty($Record)) {
         $Record = [regex]::Replace($Record, $script:DvRecordStart, '')
         foreach ($m in [regex]::Matches($Record, '(?<!\S)(?<k>[A-Za-z0-9_]+)=(?<v>\S*)')) {
@@ -1186,9 +1188,9 @@ function ConvertFrom-DvRecordKeyValues {
             elseif (-not [string]::Equals([string]$fields[$k], $v, [StringComparison]::Ordinal)) { [void]$conflicts.Add($k) }
         }
         foreach ($k in $conflicts) { $fields.Remove($k) }
-        foreach ($k in @($fields.Keys)) { if ([string]::IsNullOrEmpty([string]$fields[$k])) { $fields.Remove($k) } }
+        foreach ($k in @($fields.Keys)) { if ([string]::IsNullOrEmpty([string]$fields[$k])) { $fields.Remove($k); $empty.Add($k) } }
     }
-    @{ fields = $fields; conflicts = @($conflicts | Sort-Object) }
+    @{ fields = $fields; conflicts = @($conflicts | Sort-Object); empty = @($empty | Sort-Object) }
 }
 
 function Get-DvSmokeSummaryFields {
@@ -1203,6 +1205,7 @@ function Get-DvSmokeSummaryFields {
     param([AllowNull()][AllowEmptyString()][string]$LogText)
     $fields = @{}
     $fieldConflicts = @()
+    $fieldEmpty = @()
     $session = $null
     $sessionUnreadable = $false
     $isolated = $false
@@ -1248,6 +1251,7 @@ function Get-DvSmokeSummaryFields {
                 $read = ConvertFrom-DvRecordKeyValues -Record $summaryLine
                 $fields = $read.fields
                 $fieldConflicts = @($read.conflicts)
+                $fieldEmpty = @($read.empty)
             }
             foreach ($line in $lines) { if ([regex]::IsMatch($line, ($rs + 'playback_smoke\.conform session=' + [regex]::Escape($session) + '(\s|$)'), $script:DvCi)) { $conformLine = $line } }
         }
@@ -1271,7 +1275,7 @@ function Get-DvSmokeSummaryFields {
         }
         $isolated = ($iso.Count -gt 0) -and (@($iso | Where-Object { -not (& $runScoped $_) }).Count -eq 0)
     }
-    [pscustomobject]@{ session = $session; sessionUnreadable = $sessionUnreadable; fields = $fields; fieldConflicts = $fieldConflicts; settingsIsolated = $isolated; conformLine = $conformLine }
+    [pscustomobject]@{ session = $session; sessionUnreadable = $sessionUnreadable; fields = $fields; fieldConflicts = $fieldConflicts; fieldEmpty = $fieldEmpty; settingsIsolated = $isolated; conformLine = $conformLine }
 }
 
 function Get-DvConformPaceProof {
@@ -2842,10 +2846,11 @@ function Get-DvTeamPartitionEvidence {
     record, worker_threads_last with no record. A limit that leaves omp_get_max_threads alone (OMP_THREAD_LIMIT, OMP_DYNAMIC) does not show in it, so without
     a team record it is not seen. A leg that names generatorArgs.benchAffinityMask is compared with the lower of the expected count and the number of CPUs in
     the mask: the job pins itself before launch and the app inherits the mask, which libgomp's maximum follows and the worker count does not. The CPU count is
-    read from the spec, never the log, and is believed only when the job's summary.json (-Summary) says benchAffinityApplied true, the job's observation of the
-    app's own mask; otherwise no pin is assumed. A named mask Get-DvBenchMaskCpuCount cannot read blocks as TEAM_PARTITION_SPEC_INVALID (the leg's shape check
-    refuses it before a venue). A summary line without a field the comparison needs is not judged by it; a field written twice with different values, or not as
-    a number, or a worker count below 1, is below. A readable partition=off is recon_omp=0 prep_omp=0 and either
+    read from the spec, never the log, and is believed only when the job's summary.json (-Summary) says benchAffinityApplied true with appAffinityObserved the
+    leg's mask, the job's observation of the app, or is a product-failure terminal, where the job writes neither field; otherwise no pin is assumed. A named
+    mask Get-DvBenchMaskCpuCount cannot read blocks as TEAM_PARTITION_SPEC_INVALID (the leg's shape check refuses it before a venue). A summary line without a
+    field the comparison needs is not judged by it; a field written empty, twice with different values or not as a number, or a worker count below 1, is below.
+    A readable partition=off is recon_omp=0 prep_omp=0 and either
     equal counts, or the product's default split (Wave F4a, Get-DvDefaultPlaybackTeamPartition) for logical_cpus and the start line's worker_threads
     (VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1). The default split is not accepted under that cap switch, so there an unequal record is unreadable rather than
     TEAM_PARTITION_INHERITED, and the reason names the switch and its value (r13-A3). A leg that asks for r+p and gets partition=off still blocks (ROUTE_NOT_ENGAGED). observed is the record's
@@ -3009,20 +3014,29 @@ function Get-DvTeamPartitionEvidence {
     if (-not $requested -and (& $hasKey $ga 'benchAffinityMask')) {
         $rawMask = Get-DvProp $ga 'benchAffinityMask'
         $cpus = Get-DvBenchMaskCpuCount $rawMask
-        $applied = Get-DvProp $Summary 'benchAffinityApplied'
         if ($cpus -eq 0) { $maskRefusal = "TEAM_PARTITION_SPEC_INVALID: the spec's generatorArgs.benchAffinityMask ($(ConvertTo-Json -InputObject $rawMask -Compress)) is not 0x followed by 1 to 5 hex digits with at least one bit set, so the number of CPUs the leg is pinned to is unknown" }
-        elseif ($applied -is [bool] -and $applied) {
-            $pinned = $cpus
-            $pinnedText = " (the leg is pinned to $pinned CPUs)"
+        else {
+            # proof = the job says it applied a mask AND the app was seen holding THIS one, spelled as the job spells it (Format-CorePartitionMask). The job
+            # writes neither field on a product-failure terminal (adversary A3 on e2f3bbd3): there the spec is believed, so a pinned leg's FAIL stays a FAIL
+            $canonical = '0x{0:X5}' -f [Convert]::ToInt64($rawMask.Substring(2), 16)
+            $applied = Get-DvProp $Summary 'benchAffinityApplied'
+            $seen = Get-DvProp $Summary 'appAffinityObserved'
+            $proved = $applied -is [bool] -and $applied -and $seen -is [string] -and $seen -ceq $canonical
+            $terminal = Get-DvProp $Summary 'result'
+            $failureTerminal = $null -eq $applied -and $terminal -is [string] -and $terminal -cin $script:FailureTerminals
+            if ($proved -or $failureTerminal) {
+                $pinned = $cpus
+                $pinnedText = " (the leg is pinned to $pinned CPUs)"
+            }
+            else { $pinnedText = " (the leg names benchAffinityMask for $cpus CPUs, but the job's summary does not show that mask applied, benchAffinityApplied true and appAffinityObserved $canonical, so no pin is assumed)" }
         }
-        else { $pinnedText = " (the leg names benchAffinityMask for $cpus CPUs, but the job's summary does not say benchAffinityApplied true, so no pin is assumed)" }
     }
-    # one summary count as written: $null when the summary does not carry it; a key it carries twice with different values is left out of `fields`, and is
-    # unreadable here, never absent
+    # one summary count as written: $null when the summary does not carry it; a key it carries empty, or twice with different values, is left out of `fields`,
+    # and is unreadable here, never absent
     $summaryCount = {
         param([string]$k)
         if ($null -eq $summaryRead) { return $null }
-        if (@($summaryRead.fieldConflicts) -contains $k) { return '(not one readable value)' }
+        if (@($summaryRead.fieldConflicts) -contains $k -or @($summaryRead.fieldEmpty) -contains $k) { return '(not one readable value)' }
         $summaryRead.fields[$k]
     }
     # is the render thread's OpenMP count below the expected one, or below the pinned CPUs when those are fewer? An unreadable number on either side, or an

@@ -26110,8 +26110,49 @@ class TeamPartitionEvidenceTests(unittest.TestCase):
         fields = ("" if workers is None else f" worker_threads_last={workers}") + ("" if openmp is None else f" openmp_threads_last={openmp}") + tail
         return cls.log(*records, start=cls.START).replace("presented_frames=600", "presented_frames=600" + fields)
 
-    # r2 (adversary 79d5ea35 A1): the pin is believed only when the job's summary.json says it applied it to the app
-    APPLIED = {"benchAffinityApplied": True}
+    # r2 (adversary 79d5ea35 A1, e2f3bbd3 A1): the pin is believed only when the job's summary.json says it applied the leg's mask to the app
+    APPLIED = {"benchAffinityApplied": True, "appAffinityObserved": "0x00FFF"}
+
+    def test_e2f3_a1_proof_of_another_mask_does_not_lower_the_floor(self) -> None:
+        log = self.summary_log(openmp=12, workers=16)
+        others = ("0x0FFFF", "0x00FF0", "0x00fff", "0xFFF", "0x00FFF/0x0FFFF", None, ["0x00FFF"], 4095)
+        summaries = [{"benchAffinityApplied": True, "appAffinityObserved": other} for other in others] + [{"benchAffinityApplied": True}]
+        for summary, v in zip(summaries, self.job_verdicts([(self.PINNED12, log, summary) for summary in summaries]), strict=True):
+            with self.subTest(summary=summary):
+                self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+
+    def test_e2f3_a3_a_pinned_product_failure_keeps_its_verdict(self) -> None:
+        # adversary A3 on e2f3bbd3: the job writes no core-partition field on a product-failure terminal, so a genuinely pinned leg's countable FAIL turned
+        # INVALID. There the spec's mask is believed; a terminal that does say the mask was not applied is not, and neither is any other result without proof
+        log = self.summary_log(openmp=12, workers=16)
+        terminals = ("GPU_RECON_FRAMES_ZERO", "CPU_FALLBACK_DETECTED", "CPU_BACKEND_PATH_MISMATCH", "PRESENTMON_UNAVAILABLE")
+        kept = [{"result": token} for token in terminals]
+        refused = [{"result": "PASS"}, {"result": "SMOKE_RUN_FAILED"}, {"result": "presentmon_unavailable"}, {"result": ["PRESENTMON_UNAVAILABLE"]},
+                   {"result": "PRESENTMON_UNAVAILABLE", "benchAffinityApplied": False}]
+        out = self.job_verdicts([(self.PINNED12, log, summary) for summary in kept + refused])
+        for index, (summary, v) in enumerate(zip(kept + refused, out, strict=True)):
+            with self.subTest(summary=summary):
+                if index < len(kept):
+                    self.assert_counts(v, None)
+                else:
+                    self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+
+    def test_e2f3_a4_an_empty_count_is_unreadable_not_absent(self) -> None:
+        record = self.record("off", "0", "0", cores="16", pointwise="16")
+        cases = (({"openmp": "", "workers": 16}, "openmp_threads_last=(not one readable value)", False),
+                 ({"openmp": 1, "workers": ""}, "worker_threads_last=(not one readable value)", True))
+        table = [({}, self.summary_log(**fields)) for fields, _, _ in cases] + [({}, self.summary_log(record, **{**fields, "openmp": fields["openmp"] if fields["openmp"] == "" else 16})) for fields, _, _ in cases]
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", table)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for index, v in enumerate(out):
+            fields, want, workers_only = cases[index % len(cases)]
+            with_record = index >= len(cases)
+            with self.subTest(fields=fields, record=with_record):
+                if with_record and workers_only:
+                    self.assert_counts(v, "off")
+                else:
+                    self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+                    self.assertIn(want, v["reason"])
 
     def job_verdicts(self, cases: list) -> list:
         """(spec, log, the job's summary.json or None) cases through the reader, one pwsh."""
@@ -26264,7 +26305,8 @@ class TeamPartitionEvidenceTests(unittest.TestCase):
                 team = rng.choice((max(0, floor - 1), floor, floor + 1, rng.randrange(0, 25)))
                 record = self.record("off", "0", "0", cores=str(expected), pointwise=str(expected), logical="32")
                 for log in (self.summary_log(openmp=team, workers=expected), self.summary_log(record, openmp=team, workers=expected)):
-                    cases.append((spec, log, None if applied is None else {"benchAffinityApplied": applied}))
+                    observed = None if pinned is None else f"0x{int(mask[2:], 16):05X}"
+                    cases.append((spec, log, None if applied is None else {"benchAffinityApplied": applied, "appAffinityObserved": observed}))
                     wants.append((team < floor, mask, applied, expected, team))
         self.assertGreater(sum(w[0] for w in wants), 100)
         self.assertGreater(sum(not w[0] for w in wants), 200)
