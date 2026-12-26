@@ -58,7 +58,8 @@ function Get-VenueMainRoot {
 
 function Get-VenueClaimPath {
     param([Parameter(Mandatory)][string]$Venue, [string]$ClaimDir = '')
-    if ($Venue -cnotmatch '^[a-z0-9][a-z0-9-]{0,62}$') { throw "VENUE_CLAIM_USAGE '$Venue' is not a venue name" }
+    # \z, never $ (VENUE-CHAIN-ENUM-CASE-PARITY-1 r1 adversary A5): $ also matches before a final LF, so 'bachelor' + LF passed and named another file than bachelor's claim
+    if ($Venue -cnotmatch '^[a-z0-9][a-z0-9-]{0,62}\z') { throw "VENUE_CLAIM_USAGE '$Venue' is not a venue name" }
     $dir = $(if ($ClaimDir) { $ClaimDir } else { Join-Path (Get-VenueMainRoot) '.claude-state\dual-venue\claims' })
     Join-Path $dir "$Venue.claim.json"
 }
