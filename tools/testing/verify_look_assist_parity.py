@@ -444,12 +444,13 @@ def verify(metadata, log, reports, rendered_file):
         path = path_type(value)
         # Keep the drive or UNC share rooted when parents run past it.
         # Compare the resulting spelling without folding case.
-        paths = posixpath if posix else ntpath
         if not path.is_absolute():
             if not cwd or path.drive or path.root:
                 return False
-            value = paths.join(source_path(cwd), value)
-        return source_path(paths.normpath(value)) == goal
+            base = source_path(cwd)
+            value = posixpath.join(base, value) if posix else ntpath.join(base, value)
+        normalized = posixpath.normpath(value) if posix else ntpath.normpath(value)
+        return source_path(normalized) == goal
 
     def matches_invocation(line):
         codec_name = "h265" if interval[1] == "hevc" else interval[1]
