@@ -8114,7 +8114,11 @@ function Invoke-UtilSampleCpuLoop([string]$CsvPath, [string]$StopFile, [string]$
             if ($br.ContainsKey('a') -and $br.ContainsKey('b')) { $sA = [double]$br['a']; $sB = [double]$br['b'] }
             $sm = $null; if ($sB - $sA -le 50) { $sm = ($sA + $sB) / 2 }
             $hi = Read-UtilSampleClock $ck $w $UtcTicks
-            if ($next -le $nowMs) { $next = $nowMs + $IntervalMs }
+            # A partial stall can leave the next boundary only one poll away. Keep the
+            # normal phase for small delays, but restart a full interval when half
+            # or less remains. Include the clock read that stamped the current row.
+            $rowEndMs = $w.Elapsed.TotalMilliseconds
+            if ($next - $rowEndMs -le $IntervalMs / 2.0) { $next = $rowEndMs + $IntervalMs }
             $sec = 0.0; $both = 0
             foreach ($k in @($cur.Keys)) { if ($prev.ContainsKey($k)) { $sec += [math]::Max(0.0, $cur[$k][1] - $prev[$k][1]); $both++ } }
             $pids = (@($cur.Values | ForEach-Object { [int]$_[0] } | Sort-Object) -join ';')

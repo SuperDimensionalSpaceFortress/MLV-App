@@ -1208,6 +1208,53 @@ Write-Output (J $r)
 
 
 @requires_windows_pwsh
+class UtilSampleCadenceTests(unittest.TestCase):
+    def test_partial_overrun_cannot_squeeze_the_next_sample(self) -> None:
+        # Exercise the actual loop, replacing only the sources of elapsed time.
+        # The existing stalled-read test still covers the live clock and process lookup.
+        driver = r"""
+$body = (Get-Command Invoke-UtilSampleCpuLoop).ScriptBlock
+$loop = [scriptblock]::Create($body.ToString().Replace('[Diagnostics.Stopwatch]::StartNew()', '$sim'))
+function Advance([int]$ms) {
+    $sim.ElapsedMilliseconds += $ms
+    $sim.Elapsed.TotalMilliseconds += $ms
+}
+function Start-Sleep([int]$Milliseconds) {
+    if (++$sim.polls -gt 100) { throw 'sampler did not reach the deadline' }
+    Advance $Milliseconds
+}
+foreach ($stall in 0, 50, 100, 140, 150, 199, 200, 1200, 1250) {
+    $sim = @{ ElapsedMilliseconds = 0; Elapsed = @{ TotalMilliseconds = 0.0 }; polls = 0; reads = 0 }
+    $ticks = { [DateTime]::UnixEpoch.Ticks + 10000L * $sim.ElapsedMilliseconds }
+    $counter = { if (++$sim.reads -eq 2) { Advance $stall }; 5 }
+    $csv = Join-Path $env:US_TMP "$stall.csv"
+    $result = & $loop $csv "$csv.stop" 'unused' 200 2500 $counter 0 0 0 0 $ticks '' { @{} }
+    $rows = @(Import-Csv -LiteralPath $csv)
+    $times = @($rows | ForEach-Object { [DateTimeOffset]::Parse($_.utc).ToUnixTimeMilliseconds() })
+    @{ stall = $stall; times = $times; ended = $result.endedBy } | ConvertTo-Json -Compress
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="util-cadence-") as tmp:
+            script = Path(tmp) / "cadence.ps1"
+            script.write_text(LIFT + driver, encoding="utf-8")
+            proc = run_pwsh(["-File", str(script)], env_extra={"US_GEN": str(GENERATOR), "US_TMP": tmp})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        cases = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertEqual([case["stall"] for case in cases], [0, 50, 100, 140, 150, 199, 200, 1200, 1250])
+        for case in cases:
+            with self.subTest(stall=case["stall"]):
+                times = case["times"]
+                self.assertEqual(case["ended"], "deadline")
+                self.assertGreaterEqual(len(times), 3)
+                self.assertEqual(times[0], 200 + case["stall"])
+                self.assertGreaterEqual(min(b - a for a, b in zip(times, times[1:])), 100, times)
+                if case["stall"] <= 50:
+                    self.assertEqual(times[1], 400)
+                else:
+                    self.assertEqual(times[1] - times[0], 200)
+
+
+@requires_windows_pwsh
 class UtilSamplePureHelperTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
