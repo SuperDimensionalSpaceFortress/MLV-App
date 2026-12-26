@@ -3171,9 +3171,10 @@ TEST(BatchRunnerCli, AFrameFoundUnreadableIsNotARenderFailure)
     QString error;
     ASSERT_TRUE(fixture.openClipFile(QString::fromStdString(clip), &error));
     ASSERT_TRUE(fixture.loadReceipt(QStringLiteral("tests/fixtures/receipts/tiny_dual_iso_preview.marxml"), &error));
-    fixture.receipt().setLookAssistEnabled(false); /* it samples the middle frame, 7, before the render does */
     ASSERT_TRUE(fixture.applyReceipt(&error));
     setMlvAlwaysUseAmaze(fixture.video());
+    /* the open's cache workers may have met frame 7 before the fixture stopped them: forget what they found */
+    ASSERT_EQ(0, mlvFrameHealthInit(fixture.video()));
     ASSERT_EQ(0, mlvFrameIsKnownBad(fixture.video(), 7));
     const std::vector<uint16_t> first = renderBy(fixture, RenderEntry::Frame16, 7);
     ASSERT_EQ(0, mlvLastFrameRenderFailed());
