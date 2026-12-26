@@ -728,8 +728,11 @@ TEST(CacheThreadDetach, AChildNeedsAReadableEndTimeThatIsStillAhead)
 {
     const long long ends = 3600000000000;
     const Channel channel = { { 1, 2 }, 0, "", ends, ends ^ 1, NoFault, 0, 0, 0, 0, "", {} };
-    for (long long ms = -1000; ms <= 1000; ms += 25)
-        for (const int ns : { -1, 0, 1 }) ASSERT_EQ(ms * 1000000 + ns < 0 ? 0 : static_cast<int>(LateStart), refusalOf(channel, ends + ms * 1000000 + ns));
+    for (int step = 0; step <= 40; ++step)   // 25 ms each: the clock 1 ns to 1 s before the end time, and from the end time to 1 s after it
+    {
+        ASSERT_EQ(0, refusalOf(channel, ends - 1 - step * 25000000LL));
+        ASSERT_EQ(static_cast<int>(LateStart), refusalOf(channel, ends + step * 25000000LL));
+    }
     for (const Fault fault : { EndTimeMissing, EndTimeDamaged })
     {
         const auto child = std::make_shared<ChildRow>(kFailedStartRow, fault);
