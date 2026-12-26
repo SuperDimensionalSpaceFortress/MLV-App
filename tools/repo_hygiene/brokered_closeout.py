@@ -385,8 +385,7 @@ DEFAULT_CLOSEOUT_CONFIG: Dict[str, Any] = {
             {
                 "name": "brokered-closeout-smoke-core",
                 "argv": [
-                    "py",
-                    "-3",
+                    "python",
                     "-m",
                     "unittest",
                     "tools.repo_hygiene.test_brokered_closeout.BrokeredCloseoutTests.test_timeout_and_output_cap_settings_are_contract_required",
@@ -405,8 +404,7 @@ DEFAULT_CLOSEOUT_CONFIG: Dict[str, Any] = {
             {
                 "name": "brokered-closeout-smoke-state",
                 "argv": [
-                    "py",
-                    "-3",
+                    "python",
                     "-m",
                     "unittest",
                     "tools.repo_hygiene.test_brokered_closeout.BrokeredCloseoutTests.test_repo_state_snapshot_writes_dashboard_ready_ledger_and_audit",
@@ -422,8 +420,7 @@ DEFAULT_CLOSEOUT_CONFIG: Dict[str, Any] = {
             {
                 "name": "brokered-closeout-smoke-dashboard",
                 "argv": [
-                    "py",
-                    "-3",
+                    "python",
                     "-m",
                     "unittest",
                     "tools.repo_hygiene.test_brokered_closeout.BrokeredCloseoutTests.test_repo_state_dashboard_and_rollback_contract_required",
@@ -444,7 +441,7 @@ DEFAULT_CLOSEOUT_CONFIG: Dict[str, Any] = {
             },
             {
                 "name": "brokered-closeout-full",
-                "argv": ["py", "-3", "-m", "unittest", "tools.repo_hygiene.test_brokered_closeout", "-v"],
+                "argv": ["python", "-m", "unittest", "tools.repo_hygiene.test_brokered_closeout", "-v"],
                 "runMode": "full",
                 "timeoutMs": 600000,
                 "pathPatterns": ["closeout.config.json", "tools/closeout/**", "tools/repo_hygiene/**", "tools/repo-hygiene/**"],
@@ -452,8 +449,7 @@ DEFAULT_CLOSEOUT_CONFIG: Dict[str, Any] = {
             {
                 "name": "agent-bridge-wmi-regression",
                 "argv": [
-                    "py",
-                    "-3",
+                    "python",
                     "-m",
                     "unittest",
                     "tools.agent-bridge.test_agent_bridge.AgentBridgeTests.test_mcp_server_watchdog_throttles_wrapper_identity_checks",
@@ -469,7 +465,7 @@ DEFAULT_CLOSEOUT_CONFIG: Dict[str, Any] = {
             },
             {
                 "name": "repo-hygiene-policy",
-                "argv": ["py", "-3", "tools/repo-hygiene/hygiene.py", "--repo-root", ".", "verify-policy"],
+                "argv": ["python", "tools/repo-hygiene/hygiene.py", "--repo-root", ".", "verify-policy"],
             },
         ]
     },

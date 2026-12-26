@@ -820,6 +820,7 @@ class CorePartitionGeneratorTests(unittest.TestCase):
         off_root = cls.tmp / "seam-off"
         for part in ("profiling", "gates"):
             shutil.copytree(ROOT / "tools" / part, off_root / "tools" / part, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy2(ROOT / "tools" / "Resolve-RepoPython.ps1", off_root / "tools" / "Resolve-RepoPython.ps1")  # how the generator picks its Python
         cls.off_generator = off_root / GENERATOR.relative_to(ROOT)
         source = GENERATOR.read_bytes().decode("utf-8")
         cls.seam_sites = len(SEAM_ON.findall(source))
@@ -5421,6 +5422,7 @@ class PlaybackMaxThreadsGeneratorTests(unittest.TestCase):
         off_root = cls.tmp / "seam-off"
         for part in ("profiling", "gates"):
             shutil.copytree(ROOT / "tools" / part, off_root / "tools" / part, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy2(ROOT / "tools" / "Resolve-RepoPython.ps1", off_root / "tools" / "Resolve-RepoPython.ps1")  # how the generator picks its Python
         off_generator = off_root / GENERATOR.relative_to(ROOT)
         source = GENERATOR.read_bytes().decode("utf-8")
         cls.seam_sites = len(THREADS_SEAM_ON.findall(source))

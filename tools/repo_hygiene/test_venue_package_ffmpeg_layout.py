@@ -349,7 +349,9 @@ class ScriptsInstallUnconditionallyTests(unittest.TestCase):
         items = re.findall(r"'([^']*)'|(\$\w+)", argv.group(1))
         flat = [a or b for a, b in items]
         # PR 862 r16 (sol r15 A3): -S keeps `site` (and so any system sitecustomize) from printing ahead of the JSON report.
-        self.assertEqual(flat[:4], ["-3", "-S", "-m", "tools.repo_hygiene.extract_vendored_native_payload"])
+        # The interpreter's own lead (nothing, or -3 for the py fallback) comes first: tools/Resolve-RepoPython.ps1.
+        self.assertTrue(argv.group(1).startswith("$python.Lead) + @('-S', "), argv.group(1)[:60])
+        self.assertEqual(flat[1:4], ["-S", "-m", "tools.repo_hygiene.extract_vendored_native_payload"])
         self.assertNotIn("-I", flat, "-I drops the working directory from sys.path and with it the tools package")
         # PR 862 r11 re-baseline (adversary fa89f1b3-A1): the extractor is given the HELD output folder's own resolved path.
         for flag, value in (("--repo-root", "$RepoRoot"), ("--payload-id", "$PayloadId"), ("--archive-reference", "$ArchiveReference"), ("--output-dir", "$pinnedOutputDir")):
@@ -473,7 +475,17 @@ class ScriptsInstallUnconditionallyTests(unittest.TestCase):
                         self._assert_one_unconditional_install(mutant, variable)
 
 
-@_requires(os.name == "nt" and bool(PWSH) and bool(shutil.which("py")), "needs Windows, pwsh and py.exe")
+def _runtime_found() -> bool:
+    """Does tools/Resolve-RepoPython.ps1 itself find an installed runtime here?"""
+    script = f". '{ROOT / 'tools' / 'Resolve-RepoPython.ps1'}'; (Resolve-RepoPython).Fallback"
+    proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+    return proc.stdout.strip() == "False"
+
+
+_PYTHON = shutil.which("py") or (os.name == "nt" and bool(PWSH) and _runtime_found())
+
+
+@_requires(os.name == "nt" and bool(PWSH) and bool(_PYTHON), "needs Windows, pwsh and an installed runtime or py.exe")
 class HelperBehaviourTests(unittest.TestCase):
     """The real helper on the real in-repo archive."""
 
@@ -490,6 +502,26 @@ class HelperBehaviourTests(unittest.TestCase):
                               capture_output=True, text=True, timeout=900, env=env)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         return json.loads(proc.stdout)
+
+    def _wrapper_python(self) -> list[str]:
+        """The interpreter argv the wrapper launches here: the installed runtime, or `py -3` (tools/Resolve-RepoPython.ps1)."""
+        script = f". '{ROOT / 'tools' / 'Resolve-RepoPython.ps1'}'; $rp = Resolve-RepoPython; ConvertTo-Json -Compress @(@($rp.Path) + @($rp.Lead))"
+        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def _shim_env(self, shim: Path, **extra: str) -> dict:
+        """Environment for a run whose py.exe is `shim`: no installed runtime is visible, so the wrapper takes its `py -3` fallback."""
+        return {"FFX_SHIM": str(shim), "LOCALAPPDATA": "", **extra}
+
+    def _real_launcher(self) -> bytes:
+        """What a shim runs as the real launcher: this interpreter, through a relay that drops the launcher's leading -3."""
+        relay = self.tmp / "relay.py"
+        relay.write_text(
+            "import subprocess, sys\n"
+            "args = sys.argv[1:]\n"
+            "sys.exit(subprocess.run([sys.executable] + (args[1:] if args[:1] == ['-3'] else args)).returncode)\n", encoding="ascii")
+        return f'"{sys.executable}" -I -S "{relay}"'.encode("mbcs" if os.name == "nt" else "utf-8")
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="ffx-layout-")
@@ -632,13 +664,14 @@ class HelperBehaviourTests(unittest.TestCase):
         userbase = self.tmp / "userbase"
         env = dict(os.environ, PYTHONUSERBASE=str(userbase))
         env.pop("PYTHONNOUSERSITE", None)
-        site = subprocess.run(["py", "-3", "-c", "import site; print(site.getusersitepackages())"], capture_output=True, text=True,
+        python = self._wrapper_python()
+        site = subprocess.run([*python, "-c", "import site; print(site.getusersitepackages())"], capture_output=True, text=True,
                               timeout=60, env=env)
         self.assertEqual(site.returncode, 0, site.stderr)
         site_dir = Path(site.stdout.strip())
         site_dir.mkdir(parents=True)
         (site_dir / "usercustomize.py").write_text("print('Python startup complete')\n", encoding="ascii")
-        probe = subprocess.run(["py", "-3", "-c", "pass"], capture_output=True, text=True, timeout=60, env=env)
+        probe = subprocess.run([*python, "-c", "pass"], capture_output=True, text=True, timeout=60, env=env)
         self.assertIn("Python startup complete", probe.stdout, "precondition: this interpreter runs the inherited user site")
         out = self.tmp / "out"
         out.mkdir()
@@ -654,7 +687,7 @@ class HelperBehaviourTests(unittest.TestCase):
         # The Python install manager's py.exe ignores PYLAUNCHER_DRYRUN while the legacy launcher honours it, so a py.exe shim stands
         # in for the legacy behaviour on any host: with the variable set it prints the command and exits 0 without starting Python.
         shim = self.tmp / "pyshim-dryrun.cmd"
-        shim.write_bytes(b"@echo off\r\nif defined PYLAUNCHER_DRYRUN goto dry\r\npy.exe %*\r\nexit /b %ERRORLEVEL%\r\n:dry\r\necho py.exe %*\r\nexit /b 0\r\n")
+        shim.write_bytes(b"@echo off\r\nif defined PYLAUNCHER_DRYRUN goto dry\r\n" + self._real_launcher() + b" %*\r\nexit /b %ERRORLEVEL%\r\n:dry\r\necho py.exe %*\r\nexit /b 0\r\n")
         dry = subprocess.run([str(shim), "-3", "-c", "print('ran')"], capture_output=True, text=True, timeout=60,
                              env=dict(os.environ, PYLAUNCHER_DRYRUN="1"))
         self.assertTrue(dry.stdout.startswith("py.exe -3 -c"), f"precondition: the shim dry-runs and prints the command, not Python's output: {dry.stdout!r}")
@@ -666,7 +699,7 @@ class HelperBehaviourTests(unittest.TestCase):
         )
         out = self.tmp / "out"
         out.mkdir()
-        result = self._run(str(out), extra_env={"PYLAUNCHER_DRYRUN": "1", "FFX_SHIM": str(shim)}, prelude=prelude)
+        result = self._run(str(out), extra_env=self._shim_env(shim, PYLAUNCHER_DRYRUN="1"), prelude=prelude)
         self.assertTrue(result["ok"], result)
         self.assertTrue((out / "ffmpeg.exe").is_file())
 
@@ -680,7 +713,7 @@ class HelperBehaviourTests(unittest.TestCase):
         hook.mkdir()
         (hook / "sitecustomize.py").write_text("print('site ready')\n", encoding="ascii")
         shim = self.tmp / "pyshim.cmd"
-        shim.write_bytes(b'@echo off\r\nset "PYTHONPATH=%FFX_HOOK%"\r\npy.exe %*\r\n')
+        shim.write_bytes(b'@echo off\r\nset "PYTHONPATH=%FFX_HOOK%"\r\n' + self._real_launcher() + b' %*\r\n')
         env = dict(os.environ, FFX_HOOK=str(hook))
         self.assertIn("site ready", subprocess.run([str(shim), "-3", "-c", "pass"], capture_output=True, text=True, timeout=60, env=env).stdout,
                       "precondition: the shimmed interpreter runs the sitecustomize")
@@ -694,7 +727,7 @@ class HelperBehaviourTests(unittest.TestCase):
         )
         out = self.tmp / "out"
         out.mkdir()
-        result = self._run(str(out), extra_env={"FFX_SHIM": str(shim), "FFX_HOOK": str(hook)}, prelude=prelude)
+        result = self._run(str(out), extra_env=self._shim_env(shim, FFX_HOOK=str(hook)), prelude=prelude)
         self.assertTrue(result["ok"], result)
         self.assertTrue((out / "ffmpeg.exe").is_file())
 
@@ -713,14 +746,15 @@ class HelperBehaviourTests(unittest.TestCase):
         )
         out = self.tmp / f"{name}-out"
         out.mkdir()
-        return self._run(str(out), extra_env={"FFX_SHIM": str(shim), "FFX_BANNER": str(banner)}, prelude=prelude), out
+        return self._run(str(out), extra_env=self._shim_env(shim, FFX_BANNER=str(banner)), prelude=prelude), out
 
     def test_startup_output_ahead_of_the_report_never_refuses_a_finished_install(self) -> None:
         # PR 862 r17 (sol r16 A3 residual): a runtime configured with `import site` in its python314._pth runs a printing sitecustomize
         # even under -S, so startup text precedes the extractor's JSON report after the install committed. The wrapper parsed the whole
         # stdout and refused a finished install (build-release exit 9, assembler exit 28). Only the trailing top-level JSON object is
         # parsed now, for LF and CRLF startup text alike. Controls: stdout with no JSON at all still refuses.
-        run_real = b'@echo off\r\npy.exe -3 -S "%FFX_BANNER%"\r\npy.exe %*\r\nexit /b %ERRORLEVEL%\r\n'
+        real = self._real_launcher()
+        run_real = b'@echo off\r\n' + real + b' -3 -S "%FFX_BANNER%"\r\n' + real + b' %*\r\nexit /b %ERRORLEVEL%\r\n'
         # PR 862 r18 (sol r17 B1 + B2, one class: the slice was not validated as exactly ONE strict JSON object): the report opens at a
         # line that is EXACTLY `{` (column 0) and ends at a final line that is EXACTLY `}`; the slice must pass a strict parser
         # (System.Text.Json: no comments, no trailing commas, root an object). Controls: a banner LINE (LF or CRLF) then the report, the
@@ -739,7 +773,7 @@ class HelperBehaviourTests(unittest.TestCase):
                 self.assertFalse(result["ok"], result)
                 self.assertIn("printed no JSON report", result["reason"])
         with self.subTest(control="no JSON on stdout"):
-            result, _ = self._run_behind_banner_shim("nojson", b'@echo off\r\npy.exe -3 -S "%FFX_BANNER%"\r\nexit /b 0\r\n', b"\n")
+            result, _ = self._run_behind_banner_shim("nojson", b'@echo off\r\n' + real + b' -3 -S "%FFX_BANNER%"\r\nexit /b 0\r\n', b"\n")
             self.assertFalse(result["ok"], result)
             self.assertIn("printed no JSON report", result["reason"])
 
@@ -750,7 +784,8 @@ class HelperBehaviourTests(unittest.TestCase):
         filt = self.tmp / f"{name}-filter.py"
         filt.write_text(
             "import os, subprocess, sys\n"
-            "run = subprocess.run(['py.exe'] + sys.argv[1:], stdout=subprocess.PIPE)\n"
+            "args = sys.argv[1:]\n"
+            "run = subprocess.run([sys.executable] + (args[1:] if args[:1] == ['-3'] else args), stdout=subprocess.PIPE)\n"
             "lines = run.stdout.decode('utf-8').splitlines()\n"
             "mode = os.environ['FFX_MODE']\n"
             "if mode == 'comment-in-body': lines.insert(2, '  // note')\n"
@@ -761,7 +796,7 @@ class HelperBehaviourTests(unittest.TestCase):
             "sys.stdout.write('\\n'.join(['site ready'] + lines + post) + '\\n')\n"
             "sys.exit(run.returncode)\n", encoding="ascii")
         shim = self.tmp / f"{name}-shim.cmd"
-        shim.write_bytes(b'@echo off\r\npy.exe -3 -S "%FFX_FILTER%" %*\r\nexit /b %ERRORLEVEL%\r\n')
+        shim.write_bytes(b'@echo off\r\n' + self._real_launcher() + b' -3 -S "%FFX_FILTER%" %*\r\nexit /b %ERRORLEVEL%\r\n')
         prelude = (
             "function global:Get-Command { param([string]$Name, [string]$CommandType, $ErrorAction)\n"
             "  if ($Name -eq 'py.exe') { return [pscustomobject]@{ Source = $env:FFX_SHIM } }\n"
@@ -770,7 +805,7 @@ class HelperBehaviourTests(unittest.TestCase):
         )
         out = self.tmp / f"{name}-out"
         out.mkdir()
-        return self._run(str(out), extra_env={"FFX_SHIM": str(shim), "FFX_FILTER": str(filt), "FFX_MODE": mode}, prelude=prelude), out
+        return self._run(str(out), extra_env=self._shim_env(shim, FFX_FILTER=str(filt), FFX_MODE=mode), prelude=prelude), out
 
     def test_the_report_slice_must_be_exactly_one_strict_json_object(self) -> None:
         # PR 862 r18 (sol r17 B2): ConvertFrom-Json tolerates JavaScript comments, so the r17 slice admitted a report followed by

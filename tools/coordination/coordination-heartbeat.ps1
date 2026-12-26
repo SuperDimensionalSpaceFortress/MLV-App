@@ -7,28 +7,29 @@ param(
 $ErrorActionPreference = 'Stop'
 $script = Join-Path $PSScriptRoot 'coordination_watchdog.py'
 $arguments = @($script, '--repo-root', $RepoRoot)
-$python3 = Get-Command python3.exe -ErrorAction SilentlyContinue
-$py = Get-Command py -ErrorAction SilentlyContinue
-if ($python3) {
-    $result = & $python3.Source @arguments 2>&1
-} elseif ($py) {
-    $result = & $py.Source -3 @arguments 2>&1
-} else {
-    throw 'Python 3 launcher not found (tried python3.exe and py)'
+. (Join-Path $PSScriptRoot '..\Resolve-RepoPython.ps1')
+# Resolved for every run: the loop outlives a Python upgrade.
+function Invoke-Watchdog {
+    $rp = Resolve-RepoPython
+    $pythonExe = $rp.Path
+    $pythonLead = @($rp.Lead)
+    if ($rp.Fallback) {
+        $python3 = Get-Command python3.exe -ErrorAction SilentlyContinue
+        if ($python3) { $pythonExe = $python3.Source; $pythonLead = @() }
+    }
+    if (-not $pythonExe) {
+        throw 'Python 3 launcher not found (tried the installed runtime, python3.exe and py)'
+    }
+    $result = & $pythonExe @pythonLead @arguments 2>&1
+    $script:exitCode = $LASTEXITCODE
+    $result | Write-Output
 }
-$exitCode = $LASTEXITCODE
-$result | Write-Output
+Invoke-Watchdog
 
 if (-not $Once) {
     while ($true) {
         Start-Sleep -Seconds 600
-        if ($python3) {
-            $result = & $python3.Source @arguments 2>&1
-        } else {
-            $result = & $py.Source -3 @arguments 2>&1
-        }
-        $exitCode = $LASTEXITCODE
-        $result | Write-Output
+        Invoke-Watchdog
     }
 }
 

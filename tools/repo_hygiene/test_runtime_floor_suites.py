@@ -16,6 +16,7 @@ import base64
 import contextlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import re
@@ -480,6 +481,10 @@ class ValidateManifestTests(unittest.TestCase):
             "no rows": {"schema": rfs.SCHEMA, "rows": []},
             "duplicate id": manifest_of(good, dict(good)),
             "bad runtime": manifest_of(row("a", ["x"], ["powershell-7"], [])),
+            "a second spelling of python-3.9": manifest_of(row("a", ["x"], ["python-3.09"], [])),
+            "a digit that is not ASCII": manifest_of(row("a", ["x"], ["python-3.1\u0662"], [])),
+            "one digit that is not ASCII": manifest_of(row("a", ["x"], ["python-3.\u0669"], [])),
+            "a runtime with a line end": manifest_of(row("a", ["x"], ["python-3.13\n"], [])),
             "declared without runtimes": manifest_of({**good, "runtimes": []}),
             "declared without evidence": manifest_of({k: v for k, v in good.items() if k != "evidence"}),
             "undeclared with runtimes": manifest_of({**good, "floor": "undeclared"}),
@@ -535,6 +540,157 @@ class RunnerTests(unittest.TestCase):
                              str(repo.root / "manifest.json")])
         self.assertEqual(2, code, buffer.getvalue())
         self.assertIn("UNKNOWN", buffer.getvalue())
+
+    def test_the_py_launcher_is_the_last_route_to_an_exact_minor(self):
+        probed = []
+        with (mock.patch.object(rfs, "_probe", side_effect=lambda argv, *a: probed.append(argv[0])),
+              mock.patch.object(rfs.shutil, "which", side_effect=lambda name: name),
+              mock.patch.dict(os.environ, {"LOCALAPPDATA": ""})):
+            self.assertIsNone(rfs.detect_runtime("python-3.99")["argv"])
+        self.assertEqual(["python3.99", "py"], probed)
+
+    def test_a_network_profile_is_never_read_for_a_runtime(self):
+        for local in (r"\\server\profiles\u\AppData\Local", "Z:\\Profiles\\u\\AppData\\Local"):
+            with (self.subTest(local), mock.patch.object(rfs, "_probe", return_value=None), mock.patch.object(rfs.shutil, "which", return_value=None),
+                  mock.patch.object(rfs, "_is_fixed_drive", return_value=False, create=True),
+                  mock.patch.object(rfs.Path, "is_file", side_effect=AssertionError("network read")),
+                  mock.patch.object(rfs.os, "lstat", side_effect=AssertionError("network read")),
+                  mock.patch.dict(os.environ, {"LOCALAPPDATA": local})):
+                self.assertIsNone(rfs.detect_runtime("python-3.99")["argv"])
+
+    def test_a_second_colon_makes_no_profile_path(self):
+        for local in ("C:\\Z:\\Profiles\\alice", "C:\\Profiles\\a:b", "C:\\Profiles\\Z:"):
+            with (self.subTest(local), mock.patch.object(rfs, "_probe", return_value=None), mock.patch.object(rfs.shutil, "which", return_value=None),
+                  mock.patch.object(rfs, "_IS_NT", True), mock.patch.object(rfs, "_is_fixed_drive", return_value=True),
+                  mock.patch.object(rfs.os, "lstat", side_effect=AssertionError("the walk left the checked drive")),
+                  mock.patch.dict(os.environ, {"LOCALAPPDATA": local})):
+                self.assertIsNone(rfs.detect_runtime("python-3.99")["argv"])
+
+    def test_a_route_below_the_rows_floor_leaves_the_next_one(self):
+        """python3.99 reports `first`, the launcher `last`; the row needs 3.99.9."""
+        data = manifest_of(row("low", ["tools/a.ps1"], ["python-3.99"], [{"kind": "pytest", "path": "tools/test_a.py"}]),
+                           row("high", ["tools/a.ps1"], ["python-3.99"], [{"kind": "pytest", "path": "tools/test_b.py"}],
+                               min_versions={"python-3.99": "3.99.9"}))
+        for first, last, want, asked in (("3.99.1", "3.99.10", ("RUN", "3.99.10"), 2), ("3.99.9", "3.99.10", ("RUN", "3.99.9"), 1),
+                                         ("3.99.1", "3.99.8", ("SKIP_ABSENT", "have 3.99.8, need >=3.99.9"), 2),
+                                         ("3.99.8", "3.99.1", ("SKIP_ABSENT", "have 3.99.8, need >=3.99.9"), 2),
+                                         ("3.99.1", "", ("SKIP_ABSENT", "have 3.99.1, need >=3.99.9"), 2)):
+            probed = []
+
+            def probe(argv, *rest):
+                probed.append(argv[0])
+                version = first if argv[0] == "python3.99" else last
+                return argv[-1] + version if version else None
+
+            with (self.subTest(first=first, last=last), tempfile.TemporaryDirectory() as tmp,
+                  mock.patch.object(rfs, "_probe", side_effect=probe), mock.patch.object(rfs.shutil, "which", side_effect=lambda name: name),
+                  mock.patch.dict(os.environ, {"LOCALAPPDATA": ""})):
+                (Path(tmp) / "tools").mkdir()
+                for name in ("a.ps1", "test_a.py", "test_b.py"):
+                    (Path(tmp) / "tools" / name).write_text("", encoding="utf-8")
+                low, high = rfs.build_plan(rfs.match_rows(data, ["tools/a.ps1"]), Path(tmp))
+                self.assertEqual(("RUN", first), (low["status"], low["version"]))  # a row without a floor keeps the first answer
+                self.assertEqual(want, (high["status"], high.get("version") or high["note"]))
+                self.assertEqual(asked, len(probed))  # both rows together: no route is asked twice
+
+    def test_a_plan_asks_each_route_once_whatever_the_floors_and_their_order(self):
+        floors = {"3.99.1": "RUN", "3.99.2": "RUN", "3.99.9": "SKIP_ABSENT", "": "RUN"}
+        for order in itertools.permutations(floors):
+            for names in ("python3.99 py", "py"):  # the launcher has 3.99.3; python3.99, when there is one, 3.99.0
+                routes, probed = names.split(), []
+
+                def probe(argv, *rest):
+                    probed.append(argv[0])
+                    return argv[-1] + ("3.99.3" if argv[0] == "py" else "3.99.0")
+
+                data = manifest_of(*(row(f"r{floor}", ["tools/a.ps1"], ["python-3.99"], [{"kind": "pytest", "path": f"tools/test_{i}.py"}],
+                                         min_versions={"python-3.99": floor} if floor else {}) for i, floor in enumerate(order)))
+                with (self.subTest(order=order, routes=routes), tempfile.TemporaryDirectory() as tmp,
+                      mock.patch.object(rfs, "_probe", side_effect=probe), mock.patch.dict(os.environ, {"LOCALAPPDATA": ""}),
+                      mock.patch.object(rfs.shutil, "which", side_effect=lambda name: name if name in routes else None)):
+                    (Path(tmp) / "tools").mkdir()
+                    for i in range(len(order)):
+                        (Path(tmp) / "tools" / f"test_{i}.py").write_text("", encoding="utf-8")
+                    plan = rfs.build_plan(rfs.match_rows(data, ["tools/a.ps1"]), Path(tmp))
+                    self.assertEqual([floors[floor] for floor in order], [task["status"] for task in plan])
+                    self.assertEqual(routes, probed)
+
+    def test_one_interpreter_under_several_routes_is_asked_once(self):
+        """The running interpreter, the installed runtime and python3.<N> on PATH can be one file, in any spelling."""
+        me, major, minor = sys.executable, *sys.version_info[:2]
+        other = str(Path(tempfile.gettempdir()) / "another-python.exe")
+        spelled = str(Path(me).parent / "." / ".." / Path(me).parent.name / Path(me).name)
+        for core, named, want in ((me, me, 1), (spelled, None, 1), (me, other, 2), (other, me, 2), (None, spelled, 1), (other, other, 2)):
+            probed = []
+
+            def probe(argv, *rest):
+                probed.append(argv)
+                return argv[-1] + f"{major}.{minor}.1"
+
+            with (self.subTest(core=core, named=named), mock.patch.object(rfs, "_probe", side_effect=probe),
+                  mock.patch.object(rfs, "_installed_runtime", return_value=core),
+                  mock.patch.object(rfs.shutil, "which", side_effect=lambda name: None if name == "py" else named)):
+                answers = [first := rfs.detect_runtime(THIS_PY), *first["more"]]
+                self.assertEqual((want, want), (len(answers), len(probed)))
+        with tempfile.TemporaryDirectory() as tmp:  # two names of one file
+            core, named, probed = Path(tmp, "core.exe"), Path(tmp, "named.exe"), []
+            core.write_bytes(b"MZ")
+            os.link(core, named)
+            with (mock.patch.object(rfs, "_probe", side_effect=lambda argv, *a: probed.append(argv) or argv[-1] + "3.99.1"),
+                  mock.patch.object(rfs, "_installed_runtime", return_value=str(core)),
+                  mock.patch.object(rfs.shutil, "which", side_effect=lambda name: None if name == "py" else str(named))):
+                self.assertEqual([], list(rfs.detect_runtime("python-3.99")["more"]))
+            self.assertEqual([str(core)], [argv[0] for argv in probed])
+
+    def test_the_version_is_read_whatever_the_output_encoding(self):
+        for encoding in ("utf-16-le", "utf-16", "utf-32", "cp037"):
+            with self.subTest(encoding), mock.patch.dict(os.environ, {"PYTHONIOENCODING": encoding}):
+                self.assertEqual([sys.executable], rfs.detect_runtime(THIS_PY)["argv"])
+
+    def test_output_that_does_not_decode_still_gives_the_version(self):
+        code = "import sys; sys.stdout.buffer.write(b'\\x81\\n' + sys.argv[1].encode() + b'3.99.9\\n')"
+        self.assertEqual("3.99.9", rfs._marked(rfs._probe([sys.executable, "-c", code, "MARK="]), "MARK="))
+
+    def test_an_unreadable_profile_does_not_stop_the_other_routes(self):
+        probed = []
+        with (mock.patch.object(rfs, "_probe", side_effect=lambda argv, *a: probed.append(argv[0])),
+              mock.patch.object(rfs.shutil, "which", side_effect=lambda name: name),
+              mock.patch.object(rfs, "_is_fixed_drive", return_value=True, create=True),
+              mock.patch.object(rfs.Path, "is_file", side_effect=PermissionError("denied")),
+              mock.patch.object(rfs.os, "lstat", side_effect=PermissionError("denied")),
+              mock.patch.dict(os.environ, {"LOCALAPPDATA": "C:\\Profiles\\u\\AppData\\Local"})):
+            self.assertIsNone(rfs.detect_runtime("python-3.99")["argv"])
+        self.assertEqual(["python3.99", "py"], probed)
+
+    def test_the_running_interpreter_is_asked_before_the_profile_is_read(self):
+        with (mock.patch.object(rfs, "_is_fixed_drive", side_effect=AssertionError("profile read"), create=True),
+              mock.patch.object(rfs.Path, "is_file", side_effect=AssertionError("profile read")),
+              mock.patch.dict(os.environ, {"LOCALAPPDATA": "C:\\Profiles\\u\\AppData\\Local"})):
+            self.assertEqual([sys.executable], rfs.detect_runtime(THIS_PY)["argv"])
+
+    @unittest.skipUnless(os.name == "nt", "needs Windows junctions")
+    def test_a_linked_profile_is_never_probed_for_a_runtime(self):
+        import _winapi
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            core = base / "real" / "Local" / "Python" / "pythoncore-3.99-64"
+            core.mkdir(parents=True)
+            (core / "python.exe").write_bytes(b"MZ")
+            _winapi.CreateJunction(str(base / "real"), str(base / "profile"))
+            for name, expected in (("real", [str(core / "python.exe")]), ("profile", [])):
+                probed = []
+                with (self.subTest(name), mock.patch.object(rfs, "_probe", side_effect=lambda argv, *a: probed.append(argv[0])),
+                      mock.patch.object(rfs.shutil, "which", return_value=None),
+                      mock.patch.dict(os.environ, {"LOCALAPPDATA": str(base / name / "Local")})):
+                    self.assertIsNone(rfs.detect_runtime("python-3.99")["argv"])
+                    self.assertEqual(expected, probed)
+
+    def test_startup_output_is_not_taken_for_the_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "sitecustomize.py").write_text("print('3.99.9')\n", encoding="ascii")
+            with (mock.patch.object(rfs.sys, "version_info", (3, 99, 0)), mock.patch.object(rfs.shutil, "which", return_value=None),
+                  mock.patch.dict(os.environ, {"LOCALAPPDATA": "", "PYTHONPATH": tmp})):
+                self.assertIsNone(rfs.detect_runtime("python-3.99")["argv"])
 
     def test_absent_runtime_prints_skip_absent_and_is_not_a_pass(self):
         data = manifest_of(row("r", ["tools/a.py"], ["python-3.99"], [{"kind": "pytest", "path": "tools/test_a.py"}]))

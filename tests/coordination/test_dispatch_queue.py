@@ -3,6 +3,7 @@
 import hashlib
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,7 +16,7 @@ WRITER = ROOT / "tools" / "coordination" / "write-verified-json.ps1"
 
 def run_tool(*arguments):
     return subprocess.run(
-        ["py", "-3", str(TOOL), *map(str, arguments)],
+        [sys.executable, str(TOOL), *map(str, arguments)],
         text=True,
         capture_output=True,
     )

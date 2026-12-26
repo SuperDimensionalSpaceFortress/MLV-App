@@ -56,7 +56,8 @@ function Test-Case([string]$Name) {
 Write-SuiteProgress 'suite-start'
 
 if (-not $Python) {
-    try { $Python = (& py -3 -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1).Trim() } catch { $Python = '' }
+    . (Join-Path $PSScriptRoot '..\Resolve-RepoPython.ps1')
+    $Python = Get-RepoPythonPath
 }
 if (-not $Python) { $Python = (Get-Command python.exe -ErrorAction SilentlyContinue | Where-Object { $_.Source -notmatch 'WindowsApps' } | Select-Object -First 1).Source }
 Assert-True ($Python -and (Test-Path -LiteralPath $Python -PathType Leaf)) "a python interpreter for the fake heavy-slot.py (pass -Python or set MLV_HEAVY_SLOT_PYTHON); got '$Python'"

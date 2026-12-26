@@ -40,9 +40,11 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 try:  # imported as tools.repo_hygiene.runtime_floor_suites (tests, CI) or run as a script from this directory
@@ -55,7 +57,7 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 
 SCHEMA = "mlv-app/runtime-floors/v1"
 DEFAULT_MANIFEST = "tools/coordination/runtime-floors.json"
 PS_RUNTIMES = ("powershell-5.1", "pwsh")
-RUNTIME_RE = re.compile(r"^(powershell-5\.1|pwsh|python-3\.\d{1,2})$")
+RUNTIME_RE = re.compile(r"^(powershell-5\.1|pwsh|python-3\.(?:[0-9]|[1-9][0-9]))\Z")  # one spelling per runtime: no python-3.09
 SUITE_KINDS = ("pytest", "ps-parse", "ps-script")
 FLOORS = ("declared", "undeclared")
 PS_SUFFIXES = (".ps1", ".psm1")
@@ -292,37 +294,99 @@ def snapshot_report(snapshot: list[tuple]) -> list[str]:
 
 def _probe(argv: list[str], timeout: int = 60) -> str | None:
     try:
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, creationflags=_NO_WINDOW)
+        done = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout, creationflags=_NO_WINDOW)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return done.stdout.strip() if done.returncode == 0 else None
 
 
+def _mark() -> str:
+    """A prefix no startup hook can know: the probed runtime prints its version behind it."""
+    return f"RUNTIME_{uuid.uuid4().hex}="
+
+
+def _marked(output: str | None, mark: str) -> str:
+    """The version behind ``mark``, or "" when no line carries it; whatever else the runtime printed is ignored."""
+    return next((line[len(mark):].strip() for line in (output or "").splitlines() if line.startswith(mark)), "")
+
+
+def _is_fixed_drive(root: str) -> bool:
+    import ctypes  # Windows only
+
+    return ctypes.windll.kernel32.GetDriveTypeW(root) == 3  # DRIVE_FIXED; this asks no server about a mapped drive
+
+
+def _installed_runtime(major: int, minor: int) -> str | None:
+    """The profile's own python.exe for this minor, by the path rule of tools/Resolve-RepoPython.ps1: a fixed local drive and no link at any
+    level. Each component is looked at before anything under it is read; what cannot be read is absent."""
+    local = os.environ.get("LOCALAPPDATA") or ""
+    # a second colon is no profile path: joining C:\ with "Z:" would lead to drive Z:
+    if not _IS_NT or not re.fullmatch(r"[A-Za-z]:[\\/][^:]*", local) or not _is_fixed_drive(local[:2] + "\\"):
+        return None
+    at = local[:2] + "\\"
+    info = None
+    for part in [p for p in re.split(r"[\\/]+", local[3:]) if p] + ["Python", f"pythoncore-{major}.{minor}-64", "python.exe"]:
+        if part in (".", ".."):
+            return None
+        at = os.path.join(at, part)
+        try:
+            info = os.lstat(at)
+        except OSError:
+            return None
+        if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return None
+    return at if stat.S_ISREG(info.st_mode) else None
+
+
 def detect_runtime(runtime_id: str) -> dict:
-    """Return {"id", "argv", "version"}; argv is None when the runtime is absent."""
+    """Return {"id", "argv", "version"}; argv is None when the runtime is absent. For a Python the first route that answers is returned, and
+    its "more" yields the answers of the routes after it, each asked only when the caller takes it."""
     absent = {"id": runtime_id, "argv": None, "version": ""}
     if runtime_id in PS_RUNTIMES:
         exe = shutil.which("powershell.exe" if runtime_id == "powershell-5.1" else "pwsh")
         if not exe:
             return absent
-        version = _probe([exe, "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.ToString()"])
+        mark = _mark()
+        version = _marked(_probe([exe, "-NoProfile", "-NonInteractive", "-Command", f"'{mark}' + $PSVersionTable.PSVersion.ToString()"]), mark)
         if not version:
             return absent
         wanted = _version_tuple(version)[:2] == (5, 1) if runtime_id == "powershell-5.1" else _version_tuple(version)[:1] >= (7,)
         return {"id": runtime_id, "argv": [exe], "version": version} if wanted else absent
     major, minor = (int(p) for p in runtime_id.split("-", 1)[1].split("."))
-    candidates: list[list[str]] = []
-    if sys.version_info[:2] == (major, minor):
-        candidates.append([sys.executable])
-    if shutil.which("py"):
-        candidates.append(["py", f"-{major}.{minor}"])
-    if shutil.which(f"python{major}.{minor}"):
-        candidates.append([f"python{major}.{minor}"])
-    for argv in candidates:
-        version = _probe(argv + ["-c", "import sys;print('%d.%d.%d' % sys.version_info[:3])"])
-        if version and _version_tuple(version)[:2] == (major, minor):
-            return {"id": runtime_id, "argv": argv, "version": version}
-    return absent
+
+    def candidates():  # lazy: a route is looked at only when the ones before it did not answer. Yields the program's file and the argv.
+        if sys.version_info[:2] == (major, minor):
+            yield sys.executable, [sys.executable]
+        # The runtime itself first: a launch through the WindowsApps py alias leaks in AppXSvc (tools/Resolve-RepoPython.ps1).
+        core = _installed_runtime(major, minor)
+        if core:
+            yield core, [core]
+        named = shutil.which(f"python{major}.{minor}")
+        if named:
+            yield named, [f"python{major}.{minor}"]
+        launcher = shutil.which("py")
+        if launcher:
+            yield launcher, ["py", f"-{major}.{minor}"]
+
+    def answers():
+        asked = set()
+        for program, argv in candidates():
+            try:
+                info = os.stat(program)
+                file = (info.st_dev, info.st_ino)  # one file, whatever link or spelling leads to it
+            except OSError:
+                file = os.path.normcase(os.path.realpath(program))
+            if file in asked:  # one python.exe under two routes
+                continue
+            asked.add(file)
+            mark = _mark()
+            version = _marked(_probe(argv + ["-c", "import sys;sys.stdout.buffer.write((chr(10)+sys.argv[1]+'%d.%d.%d' % sys.version_info[:3]+chr(10)).encode())", mark]), mark)
+            if _version_tuple(version)[:2] == (major, minor):
+                yield {"id": runtime_id, "argv": argv, "version": version}
+
+    more = answers()
+    first = next(more, None)
+    return {**first, "more": more} if first else absent
 
 
 # --- git ----------------------------------------------------------------------------------------------------
@@ -394,12 +458,21 @@ def match_rows(manifest: dict, changed: list[str]) -> list[tuple[dict, list[str]
 def build_plan(matched: list[tuple[dict, list[str]]], worktree: Path, detect=detect_runtime,
                include_slow: bool = False) -> list[dict]:
     """One task per (suite, runtime). status: RUN | SKIP_ABSENT | SKIP_SLOW | NA. Raises Undecidable on a missing suite file."""
-    cache: dict[str, dict] = {}
+    asked: dict[str, list[dict]] = {}  # runtime -> the answers so far, in route order: no route is asked twice in one plan
 
-    def runtime(rid: str) -> dict:
-        if rid not in cache:
-            cache[rid] = detect(rid)
-        return cache[rid]
+    def runtime(rid: str, need: str) -> dict:
+        """The first answer that is not older than ``need``; when every route is older, the newest one, and the caller reports it."""
+        if rid not in asked:
+            asked[rid] = [detect(rid)]
+        known = asked[rid]
+        for info in known:
+            if _version_tuple(info["version"]) >= _version_tuple(need):
+                return info
+        for info in known[0].get("more", ()):
+            known.append(info)
+            if _version_tuple(info["version"]) >= _version_tuple(need):
+                return info
+        return max(known, key=lambda info: _version_tuple(info["version"]))
 
     tasks: list[dict] = []
     seen: set[tuple] = set()
@@ -443,8 +516,8 @@ def build_plan(matched: list[tuple[dict, list[str]]], worktree: Path, detect=det
                 if rid is None:
                     add({**base, "status": "RUN", "argv_prefix": [sys.executable]})
                     continue
-                info = runtime(rid)
-                need = row.get("min_versions", {}).get(rid)
+                need = str(row.get("min_versions", {}).get(rid) or "")
+                info = runtime(rid, need)
                 if info["argv"] is None:
                     add({**base, "status": "SKIP_ABSENT", "note": "not installed on this box"})
                 elif need and _version_tuple(info["version"]) < _version_tuple(need):

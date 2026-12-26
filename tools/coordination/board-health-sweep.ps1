@@ -340,31 +340,29 @@ try {
             $dispatchIntentAttention = $true
         }
     } else {
-        # Prefer the interpreter named `python` only after proving it is Python 3; this host
-        # still carries C:\Python27\python.exe. Use the Windows launcher as the fallback.
+        # The installed runtime first (Resolve-RepoPython.ps1). Without one, prefer the interpreter
+        # named `python` only after proving it is Python 3; this host still carries
+        # C:\Python27\python.exe. The Windows launcher is the last fallback.
         # The hosted workflow already demonstrated why installing with one interpreter and
         # executing with an assumed `py -3` is not a valid availability check.
-        $python = Get-Command python.exe -ErrorAction SilentlyContinue
-        $pythonIsThree = $false
-        if ($null -ne $python) {
-            $pythonMajor = @(& $python.Source -c 'import sys; print(sys.version_info[0])' 2>$null)
-            $pythonIsThree = ($LASTEXITCODE -eq 0 -and $pythonMajor.Count -eq 1 -and $pythonMajor[0] -eq '3')
+        . (Join-Path $PSScriptRoot '..\Resolve-RepoPython.ps1')
+        $rp = Resolve-RepoPython
+        $pythonExe = $rp.Path
+        $pythonLead = @($rp.Lead)
+        if ($rp.Fallback) {
+            $python = Get-Command python.exe -ErrorAction SilentlyContinue
+            if ($null -ne $python) {
+                $pythonMajor = @(& $python.Source -c 'import sys; print(sys.version_info[0])' 2>$null)
+                if ($LASTEXITCODE -eq 0 -and $pythonMajor.Count -eq 1 -and $pythonMajor[0] -eq '3') { $pythonExe = $python.Source; $pythonLead = @() }
+            }
         }
-        $pyLauncher = if (-not $pythonIsThree) { Get-Command py.exe -ErrorAction SilentlyContinue } else { $null }
-        if (-not $pythonIsThree -and $null -eq $pyLauncher) {
+        if (-not $pythonExe) {
             throw 'no Python interpreter is available for dispatch reconciliation'
         }
-        if ($pythonIsThree) {
-            $dispatchRaw = @(& $python.Source $dispatchTool reconcile `
-                --dual-lane-dir $dualLane `
-                --writer (Join-Path $PSScriptRoot 'write-verified-json.ps1') `
-                --apply --json 2>&1)
-        } else {
-            $dispatchRaw = @(& $pyLauncher.Source -3 $dispatchTool reconcile `
-                --dual-lane-dir $dualLane `
-                --writer (Join-Path $PSScriptRoot 'write-verified-json.ps1') `
-                --apply --json 2>&1)
-        }
+        $dispatchRaw = @(& $pythonExe @pythonLead $dispatchTool reconcile `
+            --dual-lane-dir $dualLane `
+            --writer (Join-Path $PSScriptRoot 'write-verified-json.ps1') `
+            --apply --json 2>&1)
         $dispatchExit = $LASTEXITCODE
         $dispatchReport = $null
         if ($dispatchRaw.Count -gt 0) {
