@@ -558,6 +558,7 @@ HEADERS += MainWindow.h \
     GraphicsPickerScene.h \
     NoScrollSlider.h \
     ColorToolButton.h \
+    DualIsoPreviewMask.h \
     RenderFrameThread.h \
     GraphicsPolygonMoveItem.h \
     GradientElement.h \
