@@ -12939,7 +12939,7 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
             << QStringLiteral( "playback_smoke.measured_session id=%1" )
                    .arg( static_cast<qulonglong>( m_playbackSmokeSessionId ) );
     }
-    // GUI-SMOKE-EARLY-PLAY-SWITCH-1: the state programmaticPlay() sampled right before the trigger, never a fresh one.
+    // GUI-SMOKE-EARLY-PLAY-SWITCH-1: the state the play gate sampled right before the trigger, never a fresh one.
     if( m_smokeEarlyPlay )
     {
         qInfo().noquote()
