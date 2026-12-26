@@ -8277,9 +8277,10 @@ function Test-DvUnreadableNote {
     $opening = '[METRICS_UNREADABLE'
     if ($Detail.IndexOf($opening, [StringComparison]::OrdinalIgnoreCase) -lt 0) { return $true }
     if ($DerivedNote -eq '') { return $false }
-    $at = $Detail.IndexOf($DerivedNote, [StringComparison]::Ordinal)
-    if ($at -lt 0) { return $false }
-    $Detail.Remove($at, $DerivedNote.Length).IndexOf($opening, [StringComparison]::OrdinalIgnoreCase) -lt 0
+    # $noteAt, not $at: the splice scan follows variable names file-wide, and `$at = $Detail...` made this file's extractor calls unproven-binding (test_attr3_spliced_body_scan.py).
+    $noteAt = $Detail.IndexOf($DerivedNote, [StringComparison]::Ordinal)
+    if ($noteAt -lt 0) { return $false }
+    $Detail.Remove($noteAt, $DerivedNote.Length).IndexOf($opening, [StringComparison]::OrdinalIgnoreCase) -lt 0
 }
 
 # PRESENTMON-BACHELOR-CUDA-INTERNAL-GAP-1: the receipt-level PresentMon gap bound. It is the job's own temporal ceiling
