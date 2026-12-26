@@ -698,6 +698,18 @@ def test_codex_lane_resolves_tier_to_the_highest_version_slug_in_the_cache(fixtu
     assert q["codexModelsClientVersion"]==CODEX_MODELS_CACHE_CLIENT_VERSION
 
 
+@pytest.mark.parametrize("fraction", ["", ".5", ".7072559", ".707255900"])
+def test_codex_lane_receipt_keeps_the_catalogue_stamp_text_exactly(fixture_tree, fraction):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1: a short stamp became a date and reached the receipt as '12/04/2026 03:29:38'.
+    stamp=time.strftime("%Y-%m-%dT%H:%M:%S",time.gmtime())+fraction+"Z"
+    cache=fixture_tree["root"]/"models_cache.json"
+    write_codex_models_cache(cache,("gpt-6-sol",),fetched_at=stamp)
+    cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol")
+    r=run_lane(cmd,dict(env,MLV_CODEX_MODELS_CACHE=str(cache)))
+    assert r.returncode==0,(r.stdout,r.stderr)
+    assert json.loads(receipt.read_text(encoding="utf-8"))["codexModelsFetchedAt"]==stamp
+
+
 def _write_png(path, payload):
     # Not a decodable picture: the fixture shim never opens it. Distinct payloads give distinct sha256 values.
     path.write_bytes(b"\x89PNG\r\n\x1a\n" + payload)
@@ -4579,6 +4591,21 @@ def test_codex_pin_rule_is_shared_by_the_promoter_and_the_tracked_pin_is_well_fo
         assert isinstance(probed, list) and all(isinstance(m, str) and m for m in probed), pin
 
 
+def test_codex_pin_version_is_the_one_the_workstation_setup_installs_and_promotes():
+    # Without -Version the promoter takes the GLOBAL codex version, so a checklist that leaves it out
+    # can put another version into the tracked pin after setup installed this one.
+    version = json.loads((ROOT / "tools" / "coordination" / "codex-pin.json").read_text(encoding="utf-8"))["version"]
+    setup = (ROOT / "tools" / "workstation" / "Setup-MlvWorkstation.ps1").read_text(encoding="utf-8")
+    readme = (ROOT / "tools" / "workstation" / "README.md").read_text(encoding="utf-8")
+    assert f"[string]$CodexPinVersion = '{version}'" in setup
+    assert f"(lanes pinned to {version})" in setup
+    assert f"codex lane pin {version} |" in readme
+    setup_calls = [l for l in setup.splitlines() if "Promote-CodexPin.ps1" in l]
+    readme_calls = [l for l in readme.splitlines() if "Promote-CodexPin.ps1" in l]
+    assert setup_calls and all("-Version ' + $CodexPinVersion" in l for l in setup_calls), setup_calls
+    assert readme_calls and all(f"-Version {version}`" in l for l in readme_calls), readme_calls
+
+
 # PR #339 r2: Promote-CodexPin.ps1 against a fake private codex (no npm, no tokens). The fake
 # answers --version, `sandbox ... -- git ...`, `mcp list` and `exec` (an EXEC_OK transcript); the
 # sandboxed write probe's behaviour comes from MLV_FAKE_CODEX_WRITE. The promoter's positive
@@ -4733,6 +4760,18 @@ def test_codex_pin_promoter_probes_every_lane_tier_and_records_each_model(tmp_pa
     assert not any(n.startswith("exec-probe:") and n.split(":", 1)[1] not in written["probedModels"] for n in step)
     for m in written["probedModels"]:
         assert "model=" + m in written["gate"]["execProbe"], written["gate"]
+
+
+@pytest.mark.parametrize("fraction", ["", ".5", ".7072559", ".707255900"])
+def test_codex_pin_promoter_keeps_the_catalogue_stamp_text_exactly(tmp_path, fraction):
+    # LANE-MODEL-CURRENCY-SOL-6-2-1: a real pin once recorded '12/04/2026 03:25:08' as its catalogue stamp.
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + fraction + "Z"
+    cache = tmp_path / "promoter-models-cache.json"
+    write_codex_models_cache(cache, ("gpt-6-sol",), fetched_at=stamp)
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None,
+                                           extra_args=["-ModelsCache", str(cache), "-Tiers", "sol"])
+    assert code == 0, log
+    assert json.loads(pin.read_text(encoding="utf-8"))["modelsFetchedAt"] == stamp
 
 
 def test_codex_pin_promoter_probes_one_model_once_when_two_tiers_resolve_to_it(tmp_path):
