@@ -438,6 +438,12 @@ inline qint64 calibrationWaitedMs( std::chrono::steady_clock::time_point start, 
     return std::chrono::duration_cast<std::chrono::milliseconds>( now - start ).count();
 }
 
+// The whole milliseconds left of that wait. Nothing is started for it when there are none: never one millisecond more.
+inline int calibrationWaitLeftMs( qint64 waitedMs, int boundMs )
+{
+    return static_cast<int>( qBound( qint64( 0 ), boundMs - waitedMs, qint64( boundMs ) ) );
+}
+
 // The preparation that asked for the sample has ended while the wait went on: it had a deadline, and now there is none.
 inline bool calibrationWaitOrphaned( std::chrono::steady_clock::time_point asked, std::chrono::steady_clock::time_point current )
 {

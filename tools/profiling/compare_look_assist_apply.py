@@ -85,7 +85,7 @@ _DYNAMIC_EVENTS = ("look_assist.dynamic.sample_rejected", "look_assist.dynamic.s
                    "frame_refresh.request") + _PLAY_EVENTS
 _SLIDER_LIMITS = {"exp": (-400, 400), "temp": (2000, 10000), "tint": (-100, 100)}
 _MAX_EXPOSURE_EXCURSION = 200     # LookAssistDynamicConfig::maxExposureExcursion, which GUI jobs leave at its default
-_CURVE_KEY_RX =re.compile(r"(0|[1-9][0-9]{0,9})" + r":(0|-?[1-9][0-9]{0,9})" * 3)
+_CURVE_KEY_RX = re.compile(r"(0|[1-9][0-9]{0,9})" + r":(0|-?[1-9][0-9]{0,9})" * 3)
 
 
 def _curve_keys(text, first, last):

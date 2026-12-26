@@ -1523,6 +1523,17 @@ struct LookAssistKeyframeCurve
     static bool parse( const QString &text, LookAssistKeyframeCurve *out );
 };
 
+/* No key of a built curve is further from the anchor's exposure than the bound it was built with
+ * (LookAssistDynamicConfig::maxExposureExcursion). compare_look_assist_apply.py checks the same of a record. */
+inline bool lookAssistCurveWithinExcursion( const LookAssistKeyframeCurve &curve, int anchorExposure, int maxExcursion )
+{
+    const int64_t anchor = qBound( kLookAssistExposureMin, anchorExposure, kLookAssistExposureMax );
+    const int64_t bound = qMax( 0, maxExcursion );
+    for( const LookAssistKeyframe &key : curve.keyframes )
+        if( key.exposure < anchor - bound || key.exposure > anchor + bound ) return false;
+    return true;
+}
+
 /* Computes the strictly increasing 0-based frame schedule in [cutIn0, cutOut0]
  * for dynamic Look Assist sampling, capped to cfg.maxKeyframes. */
 std::vector<int> lookAssistDynamicSampleFrames(

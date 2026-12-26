@@ -19,6 +19,7 @@
 #include "../../src/batch/ReceiptApplier.h"
 #include "../../src/batch/ReceiptGradeMapping.h"
 #include "../../src/mlv_include.h"
+#include "DualIsoPatternMapping.h"
 #include "LookAssistLifecyclePolicy.h"
 #include "ReceiptSettings.h"
 #include "VisualCaptureSourceGuard.h"
@@ -154,8 +155,15 @@ public:
                                     llrawproc_runtime_state_t &out )
     {
         out = {};
-        if( !receipt.rawFixesEnabled() || receipt.dualIso() != 1 ) return true;
+        if( !receipt.rawFixesEnabled() || receipt.dualIso() < 1 ) return true;
         llrawproc_runtime_state_t live{};
+        if( receipt.dualIso() != 1 )
+        {
+            // Fast is sampled with the pattern of the controls. An edit that has not reached the decoder is no grade on screen.
+            return !llrpGetDualIsoValidity( clip )
+                || ( llrpGetSharedRuntimeState( clip, &live )
+                     && dualIsoPatternIsLive( receipt.dualIsoPattern(), live.diso_pattern ) );
+        }
         if( !llrpGetSharedRuntimeState( clip, &live ) || !llrpHQDualIso( clip ) ) return false;
         // Keep the signed pattern (auto-detected vs fixed), matching method,
         // and unrounded manual values. Mutable per-frame DNG levels are unrelated.
@@ -254,10 +262,11 @@ public:
         if( !allSamplesMeasured ) return false;
         const int maxWorkers = maxWorkersForSchedule( job, sampleCount );
         if( workersStarted < 1 || workersStarted > maxWorkers ) return false;
-        const int64_t maxSampled = nonAnchorSamples >= 0
-            ? qMin<int64_t>( workersStarted, nonAnchorSamples )
-            : workersStarted;
-        return workersSampled >= 1 && workersSampled <= maxSampled;
+        // Each worker starts with a frame of its own, the anchor's last, and a complete run metered them all. So every
+        // worker metered one, unless there were fewer such frames. More than one worker needs 4 samples, 3 without the anchor.
+        const int64_t most = nonAnchorSamples >= 0 ? qMin<int64_t>( workersStarted, nonAnchorSamples ) : workersStarted;
+        const int64_t least = nonAnchorSamples >= 0 ? most : qMin( workersStarted, 3 );
+        return workersSampled >= qMax<int64_t>( 1, least ) && workersSampled <= most;
     }
 
     // What an isolated sampler returns: a curve with verified measurement counts, or the reason there is none. Neither: it was cancelled.
@@ -666,7 +675,9 @@ private:
                 if( validMeasurementCounts( task.job,
                                             outcome.workersStarted,
                                             outcome.workersSampled,
-                                            outcome.allSamplesMeasured ) )
+                                            outcome.allSamplesMeasured )
+                    && lookassist::lookAssistCurveWithinExcursion( outcome.curve, task.job.anchorKeyframe.exposure,
+                                                                   task.job.config.maxExposureExcursion ) )
                 {
                     result.success = true;
                     result.sampledInChild = true;
@@ -699,6 +710,11 @@ private:
 
         const int samplerCores = qBound( 1, QThread::idealThreadCount() / 2, 8 );
         bool graded = false;
+        if( isCancelled() )
+        {
+            reportExpiry();
+            return;
+        }
         mlvObject_t *privateMlv = openConfiguredClip( task.job, samplerCores, &graded );
         if( !privateMlv )
         {

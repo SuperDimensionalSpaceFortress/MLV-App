@@ -1044,6 +1044,8 @@ private:
     double m_newPosDropMode;
     bool m_dontDraw;
     bool m_frameStillDrawing;
+    int m_pendingDualIsoPattern = -1;   // the Dual ISO pattern picked while a frame was drawing; -1: none
+    void applyPendingDualIsoPattern();
     bool m_fileLoaded = false;
     // PLAYER-CURSOR-AUTOHIDE-1: fullscreen cursor auto-hide (one idle clock, shared later by
     // PLAYER-FULLSCREEN-CONTROL-BAR-1; no second timer).

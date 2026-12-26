@@ -4746,6 +4746,16 @@
     },
     {
       "path": "platform/qt/MainWindow.cpp",
+      "anchor": "if ( leftMs <= 0 )",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-DYNAMIC-1 r43: refuses to start the timer and the render of the Dual ISO auto-calibration wait when no whole millisecond of its monotonic bound is left; deadline control, never proof that a stage ran.",
+      "lines": [
+        27866
+      ]
+    },
+    {
+      "path": "platform/qt/MainWindow.cpp",
       "anchor": "if ( automatedWait && remainingAutomatedMs ( ) <= 0 ) { finish ( ) ; return ; }",
       "class": "not_run_proof_structural",
       "clock": "other",
@@ -4814,6 +4824,16 @@
       "justification": "LOOK-ASSIST-DYNAMIC-1 r40 unit test: asserts that calibrationWaitBoundMs rounds 900 us of remaining preparation time down to 0 ms. The time points are literals; pure arithmetic check, no stage runs.",
       "lines": [
         6430
+      ]
+    },
+    {
+      "path": "tests/console/test_look_assist_scene.cpp",
+      "anchor": "\"if( leftMs <= 0 ) { *finished = true; clearDynamicAutoCalibrationWait(); logInteractionEvent( \"",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-DYNAMIC-1 r43 source pin: the text of the player's check that a calibration wait with no time left starts nothing. A string literal, no value is measured.",
+      "lines": [
+        6451
       ]
     },
     {

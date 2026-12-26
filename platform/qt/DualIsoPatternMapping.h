@@ -20,6 +20,12 @@ inline int dualIsoCorePatternFromUiIndex( int index )
     return 0;
 }
 
+// Whether the decoder has the pattern that the controls show. A detected pattern (negative) is the fixed one of that number.
+inline bool dualIsoPatternIsLive( int uiIndex, int corePattern )
+{
+    return dualIsoUiPatternIndexFromCorePattern( corePattern ) == uiIndex;
+}
+
 // Both resets request automatic matching. Resetting either control
 // again must leave matching enabled and preserve the selected algorithm.
 inline int dualIsoMethodForReset( int method )

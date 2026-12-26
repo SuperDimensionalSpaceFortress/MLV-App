@@ -2160,11 +2160,18 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         return false;
     };
 
+    // Asked directly before each decode: none starts once the caller has cancelled or its deadline has passed.
+    std::atomic<bool> cancelled{ false };
+    const auto stopped = [&]() {
+        if( isCancelled && isCancelled() ) cancelled.store( true, std::memory_order_release );
+        return cancelled.load( std::memory_order_acquire );
+    };
+
     // Render anchor frame once to establish the target midtone luminance.
     const int anchorFrame = qBound( 0, anchorKeyframe.frameIndex, totalFrames - 1 );
     double anchorTargetMedian = 96.0;
     LookAssistStats anchorStats;
-    if( get_area_average_downscale_thumnail_with_processing_cachefree(
+    if( !stopped() && get_area_average_downscale_thumnail_with_processing_cachefree(
             mlvObject, anchorFrame, ds, cores, clone, &settings, thumb.data() ) )
     {
         checkCorrections( mlvObject );
@@ -2251,6 +2258,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             int solveX = patch.rawX;
             int solveY = patch.rawY;
             lookAssistMapPatchToRawSolveCoords( patch.rawX, patch.rawY, rawW, rawH, rotated180, &solveX, &solveY, ds );
+            if( stopped() ) return sample;
             hasPatchSolve = ( findMlvWhiteBalanceIsolated( workerMlv,
                                                            static_cast<uint64_t>( frame ),
                                                            solveX,
@@ -2276,7 +2284,6 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         return sample;
     };
 
-    std::atomic<bool> cancelled{ false };
     std::vector<mlvObject_t *> workerMlvs;
     workerMlvs.push_back( mlvObject );
     if( sampleFrames.size() >= 4 )
@@ -2293,11 +2300,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         if( workersStarted ) *workersStarted = 1;
         for( size_t idx = 0; idx < sampleFrames.size(); ++idx )
         {
-            if( isCancelled && isCancelled() )
-            {
-                cancelled.store( true, std::memory_order_release );
-                break;
-            }
+            if( stopped() ) break;
             orderedSamples[idx] = sampleSingleFrame( mlvObject, clone, serialThumb, cores, sampleFrames[idx] );
             if( workersSampled && sampleFrames[idx] != anchorFrame && orderedSamples[idx].valid )
                 *workersSampled = 1;
@@ -2345,11 +2348,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                 size_t cursor = first;
                 while( cursor < order.size() && !cancelled.load( std::memory_order_acquire ) )
                 {
-                    if( isCancelled && isCancelled() )
-                    {
-                        cancelled.store( true, std::memory_order_release );
-                        break;
-                    }
+                    if( stopped() ) break;
                     const size_t idx = order[cursor];
                     orderedSamples[idx] = sampleSingleFrame( wMlv, wProc, wThumb, perWorkerCores, sampleFrames[idx] );
                     if( sampleFrames[idx] != anchorFrame && orderedSamples[idx].valid ) metered[w] = 1;

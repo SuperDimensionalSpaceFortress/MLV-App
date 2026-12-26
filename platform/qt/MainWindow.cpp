@@ -3668,6 +3668,7 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
     const bool hadPendingAdvance = m_playbackFrameAdvancePending;
     m_playbackFrameAdvancePending = false;
     if( !m_exportQueue.empty() ) return;
+    applyPendingDualIsoPattern();   // a render that ended with no frame presented
 
     //Time measurement
     QElapsedTimer nowTime = mlvappMonotonicNow();
@@ -20463,6 +20464,7 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
         m_pMlvObject->llrawproc->diso_ev_correction = 1;
         m_pMlvObject->llrawproc->diso_black_delta = -1;
     }
+    m_pendingDualIsoPattern = -1;   // an edit of the receipt shown before is not one of this receipt
 
     if( dualIsoWarmupInstrumentationEnabled() )
     {
@@ -27859,9 +27861,23 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             clearLookAssistProgress();
             maybeResumeAutoPlayNextAfterLookAssist( receipt );
         } );
-        waitTimeoutTimer->start( static_cast<int>( qMax<qint64>( 1, waitBoundMs - waited() ) ) );
-
-        requestFrameRefresh( calibrationPending, "look-assist-dynamic-auto-calibration" );
+        // The deadline can pass while the wait is set up. The caller answers for a request that ends here.
+        const int leftMs = look_assist_lifecycle::calibrationWaitLeftMs( waited(), waitBoundMs );
+        if( leftMs <= 0 )
+        {
+            *finished = true;
+            clearDynamicAutoCalibrationWait();
+            logInteractionEvent(
+                QStringLiteral("look_assist.dynamic.auto_calibration_wait_cancelled"),
+                QStringLiteral("reason=no_time_left") );
+            noteDynamicLookSampleRefused();
+            clearLookAssistProgress();
+            return;
+        }
+        waitTimeoutTimer->start( leftMs );
+        // Read again directly before the render. With nothing left none is asked for, and the timeout refuses the request.
+        if( look_assist_lifecycle::calibrationWaitLeftMs( waited(), waitBoundMs ) > 0 )
+            requestFrameRefresh( calibrationPending, "look-assist-dynamic-auto-calibration" );
         return;
     }
     const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );
@@ -27956,6 +27972,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     job.deadline = automatedLookWorkDeadline();
     const auto sampledDeadline = job.deadline;
     const int sampledAnchor = job.anchorKeyframe.frameIndex;
+    const int sampledExcursion = job.config.maxExposureExcursion;
     const auto sampledTarget = automatedLookTarget();
     // Keep the original key positions to identify edits during sampling.
     const auto sampledTicket = m_nextClipAdmission.pending() ? m_nextClipAdmission.ticket() : 0;
@@ -27979,7 +27996,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     m_dynamicLookAssistSampler.start(
         std::move( job ),
         this,
-        [this, launchExp, launchTemp, launchTint, cutIn0, cutOut0, sampledDeadline, sampledAnchor, sampledTarget,
+        [this, launchExp, launchTemp, launchTint, cutIn0, cutOut0, sampledDeadline, sampledAnchor, sampledExcursion, sampledTarget,
          sampledTicket, savedCurve, totalFrames, sampledSourceStamp, sampledRequireSourceIdentity,
          launchGrade, launchCalibration, launchDarkFrame, inputsDigest]( const DynamicLookAssistSampler::Result &result )
         {
@@ -28006,6 +28023,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 || ( !result.allSamplesMeasured && ( preparing || !result.curve.isDynamic() ) )
                 || ( result.allSamplesMeasured && !look_assist_lifecycle::measuredCurveFitsCut(
                          result.curve, cutIn0, cutOut0, sampledAnchor ) )
+                || !lookassist::lookAssistCurveWithinExcursion( result.curve, launchExp, sampledExcursion )
                 || ( preparing ? !curveMatchesPlaybackCut( result.curve, cutIn0, cutOut0, sampledAnchor )
                                : !look_assist_lifecycle::savedCurveFitsClip( result.curve, totalFrames ) ) )
             {
@@ -42500,6 +42518,8 @@ void MainWindow::toolButtonDualIsoChanged( void )
 
 void MainWindow::on_DualIsoPatternComboBox_currentIndexChanged(int index)
 {
+    // An edit made while a frame is drawing waits for the end of that render: the decoder must not keep another pattern than shown.
+    m_pendingDualIsoPattern = m_fileLoaded && m_frameStillDrawing ? index : -1;
     if( !m_fileLoaded || m_frameStillDrawing ) return;
 
     drainLookAssistWorkers( "dual_iso_pattern_edit" );
@@ -42514,6 +42534,17 @@ void MainWindow::on_DualIsoPatternComboBox_currentIndexChanged(int index)
     resetMlvCache( m_pMlvObject );
     resetMlvCachedFrame( m_pMlvObject );
     m_frameChanged = true;
+}
+
+void MainWindow::applyPendingDualIsoPattern()
+{
+    if( m_pendingDualIsoPattern < 0 || !m_fileLoaded || m_frameStillDrawing ) return;
+    const int index = m_pendingDualIsoPattern;
+    // The frame that was drawing can have put the pattern it detected on the control.
+    ui->DualIsoPatternComboBox->blockSignals( true );
+    ui->DualIsoPatternComboBox->setCurrentIndex( index );
+    ui->DualIsoPatternComboBox->blockSignals( false );
+    on_DualIsoPatternComboBox_currentIndexChanged( index );
 }
 
 void MainWindow::on_toolButtonDualIsoMatchExposures1_clicked()
@@ -45064,6 +45095,7 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
     if( m_pRenderThread && !releasePresentedFrameEarly )
         m_pRenderThread->releasePresentedFrameForRequestSerial( readyFrame.requestSerial );
     m_frameStillDrawing = renderThreadBusyForPlaybackAdvance( currentPlaybackAdvanceTarget() );
+    applyPendingDualIsoPattern();   // before the tail advance below starts another render
     m_playbackTailAdvanceMovedFrame = false;   // HFR-NATIVE-M16-1457-GUI-PRESENT-CADENCE-1: read by armPlaybackDueWake()
     if( ui->actionPlay->isChecked() )
     {
@@ -46063,7 +46095,8 @@ void MainWindow::drawFrameReady()
              && m_dualIsoPlaybackUiCache.autoCorrection == readyFrame.dualIsoAutoCorrection
              && m_dualIsoPlaybackUiCache.evCorrection == readyFrame.dualIsoEvCorrection
              && m_dualIsoPlaybackUiCache.blackDelta == readyFrame.dualIsoBlackDelta;
-            if( !dualIsoWidgetCacheHit )
+            // The cache outlives an edit and a change of the clip, so the control can show another pattern on a hit.
+            if( !dualIsoWidgetCacheHit || !dualIsoPatternIsLive( ui->DualIsoPatternComboBox->currentIndex(), readyFrame.dualIsoPattern ) )
             {
                 ui->DualIsoPatternComboBox->blockSignals( true );
                 ui->DualIsoPatternComboBox->setCurrentIndex( uiPattern );

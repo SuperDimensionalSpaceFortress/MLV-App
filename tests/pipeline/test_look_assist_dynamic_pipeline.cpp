@@ -642,6 +642,150 @@ TEST(LookAssistDynamicPipeline, ProgressIsReportedAfterTheSampleItCounts)
     ASSERT_TRUE(atProgress.front() != beforeFirst);
 }
 
+// A1 of the review of dcf2bd72. The sampler takes the Fast pattern from the controls, the picture on screen has the decoder's. An
+// edit made while a frame was drawing used to stay on the control alone, and the curve measured with it was certified.
+TEST(LookAssistDynamicPipeline, AFastPatternThatHasNotReachedTheDecoderIsNoGradeOnScreen)
+{
+    using Sampler = DynamicLookAssistSampler;
+    auto *clip = Sampler::openPrivateClipForSampling(repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv")));
+    ASSERT_TRUE(clip != nullptr);
+    auto *proc = initProcessingObject();
+    ASSERT_TRUE(proc != nullptr);
+    setMlvProcessing(clip, proc);
+    auto *raw = clip->llrawproc;
+    raw->diso_validity = DISO_VALID;
+    raw->diso1 = 100;
+    raw->diso2 = 800;
+    ReceiptSettings controls;
+    controls.setRawFixesEnabled(true);
+    controls.setDualIsoForced(DISO_VALID);
+    controls.setDualIso(2);
+    controls.setDarkFrameEnabled(0);
+    const auto onScreen = [&] {
+        llrawproc_runtime_state_t out{};
+        out.diso_auto_correction = 1;
+        const bool ok = Sampler::captureCalibration(clip, controls, out);
+        const llrawproc_runtime_state_t none{};
+        ASSERT_TRUE(llrpSharedRuntimeStateEqual(&none, &out));   // Fast has no calibration to hand on, now as before
+        return ok;
+    };
+
+    // The order of the finding: idle with one pattern, another one chosen during a render, the end of that render.
+    controls.setDualIsoPattern(3);
+    auto applied = controls;
+    ReceiptApplier::applyToMlv(&applied, clip, proc, nullptr, ReceiptApplier::DualIsoSelection::LiveControls);
+    ASSERT_TRUE(onScreen());
+    controls.setDualIsoPattern(4);
+    ASSERT_FALSE(onScreen());
+    raw->diso_pattern = dualIsoCorePatternFromUiIndex(4);
+    ASSERT_TRUE(onScreen());
+
+    // Every control against every state of the decoder. A pattern that it detected is negative, and the control shows its number.
+    for (int shown = 0; shown <= 4; ++shown)
+        for (int live = -4; live <= 4; ++live)
+        {
+            controls.setDualIsoPattern(shown);
+            raw->diso_pattern = live;
+            ASSERT_EQ(shown == std::abs(live), onScreen());
+        }
+    // No Dual ISO picture, no pattern to compare.
+    controls.setDualIsoPattern(3);
+    raw->diso_pattern = 4;
+    controls.setRawFixesEnabled(false);
+    ASSERT_TRUE(onScreen());
+    controls.setRawFixesEnabled(true);
+    controls.setDualIso(0);
+    ASSERT_TRUE(onScreen());
+    controls.setDualIso(2);
+    ASSERT_FALSE(onScreen());
+    raw->diso_validity = DISO_INVALID;
+    ASSERT_TRUE(onScreen());
+    freeMlvObject(clip);
+    processingFreeClone(proc);
+}
+
+// A3 of the same review. The oracle runs the sampler's own scheduling by hand: worker number w starts with frame w of the cut, the
+// anchor last, and a complete run metered every frame but the anchor. Those counts are accepted and no others.
+TEST(LookAssistDynamicPipeline, OnlyTheCountsOfACompleteRunAreAccepted)
+{
+    using Sampler = DynamicLookAssistSampler;
+    int legal = 0, refused = 0;
+    for (int samples = 2; samples <= 12; ++samples)
+        for (int asked = 1; asked <= 4; ++asked)
+        {
+            Sampler::Job job;
+            job.workerCount = asked;
+            job.cutOut0 = 99;
+            const int most = samples < 4 ? 1 : asked;
+            for (int started = 0; started <= 5; ++started)
+                for (int sampled = 0; sampled <= 5; ++sampled)
+                {
+                    int metered = 0;
+                    for (int worker = 0; worker < started; ++worker) metered += worker < samples - 1;
+                    const bool real = started >= 1 && started <= most && sampled == metered;
+                    ASSERT_EQ(real, Sampler::validMeasurementCounts(job, started, sampled, true, samples, samples - 1));
+                    ASSERT_FALSE(Sampler::validMeasurementCounts(job, started, sampled, false, samples, samples - 1));
+                    // Without the schedule a real run is still never refused, for a cut of this many frames or of many more.
+                    job.cutOut0 = samples - 1;
+                    if (real) ASSERT_TRUE(Sampler::validMeasurementCounts(job, started, sampled, true));
+                    job.cutOut0 = 99;
+                    if (real) ASSERT_TRUE(Sampler::validMeasurementCounts(job, started, sampled, true));
+                    if (sampled < started && sampled < 3) ASSERT_FALSE(Sampler::validMeasurementCounts(job, started, sampled, true));
+                    ++(real ? legal : refused);
+                }
+        }
+    ASSERT_TRUE(legal > 80 && refused > 1000);
+    // The case of the finding: four workers, one of which metered.
+    Sampler::Job job;
+    job.workerCount = 4;
+    job.cutOut0 = 99;
+    ASSERT_FALSE(Sampler::validMeasurementCounts(job, 4, 1, true));
+    ASSERT_FALSE(Sampler::validMeasurementCounts(job, 4, 1, true, 48, 47));
+}
+
+// A4 of the same review. The sampler asks directly before each frame it reads. From the first yes on it reads nothing, the anchor
+// that sets the target included, which used to be read before the first question.
+TEST(LookAssistDynamicPipeline, NoFrameIsReadOnceTheSamplerIsStopped)
+{
+    const QString clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
+    if (!QFile::exists(clipPath)) SKIP_TEST("tiny_dual_iso.mlv fixture not available");
+    int complete = 0;
+    for (int last = 1; !complete && last < 20; ++last)   // the question that is answered yes
+    {
+        mlvObject_t *mlv = DynamicLookAssistSampler::openPrivateClipForSampling(clipPath);
+        ASSERT_TRUE(mlv != nullptr);
+        processingObject_t *proc = initProcessingObject();
+        ASSERT_TRUE(proc != nullptr);
+        setMlvProcessing(mlv, proc);
+        LookAssistDynamicConfig cfg;
+        cfg.sampleIntervalSeconds = 0.01;
+        LookAssistKeyframeCurve curve;
+        int asked = 0;
+        const long before = std::ftell(mlv->file[0]);
+        long stoppedAt = -1;
+        const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
+            mlv, proc, 0, 1, LookAssistKeyframe{1, 0, 5600, 0}, LookAssistWhiteBalanceBounds{2000, 10000, -100, 100}, 6, 1, cfg, &curve,
+            [&]() {
+                if (++asked != last) return asked > last;
+                stoppedAt = std::ftell(mlv->file[0]);
+                return true;
+            });
+        const long after = std::ftell(mlv->file[0]);
+        freeMlvObject(mlv);
+        freeProcessingObject(proc);
+        ASSERT_EQ(ok, stoppedAt < 0);
+        if (ok)
+        {
+            complete = last - 1;
+            continue;
+        }
+        ASSERT_TRUE(curve.isEmpty());
+        ASSERT_EQ(stoppedAt, after);
+        if (last == 1) ASSERT_EQ(before, after);
+    }
+    ASSERT_TRUE(complete >= 3);   // the anchor and the two samples, at least
+}
+
 TEST(LookAssistDynamicPipeline, ThreadLocalProcessingOverrideIsolatesSharedProcessing)
 {
     const QString clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));

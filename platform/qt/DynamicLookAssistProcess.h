@@ -700,11 +700,13 @@ private:
             return fallback(QStringLiteral("temp_not_local"));
 
         // Declared in this order so the child is gone before its pinned folder is removed.
+        if (cancelled()) return {};
         Leftovers::ofThisThread().tryAgain();
         const QString tempPath = QDir::fromNativeSeparators(QString::fromWCharArray(temp, int(tempLength)));
         QString settingsPath;
         TempFolder::DirId settingsId;
         HANDLE settingsHandle = INVALID_HANDLE_VALUE;
+        if (cancelled()) return {};
         if (!TempFolder::createUnique(tempPath, settingsPath, settingsId, &settingsHandle))
             return fallback(QStringLiteral("no_settings_dir"));
         const QString launch = QStringLiteral("sampler_%1_").arg(QCoreApplication::applicationPid()) + QString::fromLatin1(request.nonce);
@@ -768,12 +770,10 @@ private:
         int64_t nonAnchorCount = 0;
         for (int f : sampleFrames)
             if (f != anchorFrame) ++nonAnchorCount;
-        if (!Sampler::validMeasurementCounts(job,
-                                             measurement.workersStarted,
-                                             measurement.workersSampled,
-                                             measurement.allSamplesMeasured,
-                                             int64_t(sampleFrames.size()),
-                                             nonAnchorCount))
+        // The sampler reports each frame of the schedule once.
+        if (frames.records() != sampleFrames.size()
+            || !Sampler::validMeasurementCounts(job, measurement.workersStarted, measurement.workersSampled,
+                                                measurement.allSamplesMeasured, int64_t(sampleFrames.size()), nonAnchorCount))
             return fallback(QStringLiteral("bad_reply"));
         if (cancelled()) return {};
         outcome.workersStarted = measurement.workersStarted;

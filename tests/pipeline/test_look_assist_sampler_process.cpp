@@ -271,6 +271,22 @@ TEST(LookAssistSamplerProcess, ReplyIsBoundToTheRequestAndUsedOnce)
     ASSERT_TRUE(Delivery::reply(packet, 47, 3, 2, 0, true, index, curve).isEmpty());                // zero workers sampled
     ASSERT_TRUE(Delivery::reply(packet, 47, 3, 2, 3, true, index, curve).isEmpty());                // more sampled than started
     ASSERT_TRUE(Delivery::reply(packet, 47, 3, 2, 2, false, index, curve).isEmpty());               // incomplete measurement
+    // A3 of the review of dcf2bd72: in a complete run of this cut every worker that started metered a frame. No more, no fewer.
+    for (int started = 1; started <= 3; ++started)
+        for (int sampled = 1; sampled <= started; ++sampled)
+        {
+            const auto counted = Delivery::reply(packet, 47, 3, started, sampled, true, index, curve);
+            ASSERT_FALSE(counted.isEmpty());
+            if (sampled < started)
+            {
+                ASSERT_TRUE(rejects(counted));
+                continue;
+            }
+            Delivery whole(packet, 47, index);
+            ASSERT_TRUE(whole.take(counted, request, parts, sampleXml, output, measurement));
+            ASSERT_EQ(started, measurement.workersSampled);
+            output.keyframes.clear();
+        }
     // Legacy curve1| format must fail closed under curve2|.
     ASSERT_TRUE(rejects(QByteArray(64, '0') + "|curve1|47|3|" + index + '|' + QByteArray(64, '1') + '|' + curve.serialize().toLatin1()));
     Delivery noOpenIndex(packet, 47, QByteArray());
@@ -495,6 +511,14 @@ TEST(LookAssistSamplerProcess, AReplyThatDoesNotReachBothEndsOfTheCutIsRefused)
             curve.keyframes.front().frameIndex = first;
             curve.keyframes.back().frameIndex = last;
             ASSERT_EQ(first == 11 && last == 141, taken(curve));
+        }
+    // A2 of the same review: nor is a key further from the exposure at launch than the builder lets one go (190 here, from 380).
+    for (int key : {0, 2})
+        for (int exposure : {-400, 0, 189, 190, 191, 380, 400})
+        {
+            auto curve = sampleCurve();
+            curve.keyframes[size_t(key)].exposure = exposure;
+            ASSERT_EQ(exposure >= 190, taken(curve));
         }
 }
 
@@ -1031,6 +1055,17 @@ TEST(LookAssistSamplerProcess, ChildOutcomeRequiresVerifiedMeasurementCounts)
         ASSERT_FALSE(bad.result.sampledInChild);
         ASSERT_EQ(std::string("incomplete_child_measurement"), bad.result.fallback.toStdString());
         ASSERT_TRUE(bad.result.success && bad.result.allSamplesMeasured && bad.result.workersSampled > 0);
+    }
+
+    // A2 of the review of dcf2bd72: the sampler checks the exposure bound of a child's curve too (200 from the anchor's 0).
+    for (int exposure : {-201, -200, 200, 201})
+    {
+        auto curve = reference.result.curve;
+        curve.keyframes.back().exposure = exposure;
+        const Arm arm = runArm(job, [&](const Sampler::Job &, const std::function<bool()> &, const Sampler::ProgressCallback &) {
+            return Sampler::IsolatedOutcome{curve, QString(), 1, 1, true};
+        });
+        ASSERT_EQ(qAbs(exposure) == 200, arm.result.sampledInChild);
     }
 
     // Valid child outcome within workerCount=1 preserves measurement counts and explicit sourceIdentityMatched.
@@ -1600,7 +1635,7 @@ TEST(LookAssistSamplerProcess, AFolderThatCouldNotBeRemovedIsTriedAgain)
                 {
                     if (launch == until) release();
                     QStringList before;
-                    // The first question comes before the folder is made, the second one after that and before the child starts.
+                    // The first questions come before the folder is made, the next one after that and before the child starts.
                     child(job, [&] {
                         QStringList now = QDir(dir.path()).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
                         if (before.isEmpty())   // the one of stderrOf() is there
@@ -1608,8 +1643,9 @@ TEST(LookAssistSamplerProcess, AFolderThatCouldNotBeRemovedIsTriedAgain)
                             before = now;
                             return false;
                         }
-                        if (launch > 0) return true;
                         for (const QString &old : before) now.removeAll(old);
+                        if (now.isEmpty()) return false;
+                        if (launch > 0) return true;
                         folder = dir.filePath(now.value(0));
                         QDir().mkdir(folder + QStringLiteral("x"));   // another program's, with a name like it
                         held = CreateFileW(reinterpret_cast<LPCWSTR>((folder + QStringLiteral("/held")).utf16()), GENERIC_WRITE, 0,
@@ -1672,6 +1708,7 @@ TEST(LookAssistSamplerProcess, AnotherFolderWithTheNameOfAChildsIsKept)
                         return false;
                     }
                     for (const QString &name : old) now.removeAll(name);
+                    if (now.isEmpty()) return false;
                     folder = dir.filePath(now.value(0));
                     if (before == FirstRemoval) replace();
                     else held = CreateFileW(reinterpret_cast<LPCWSTR>((folder + QStringLiteral("/held")).utf16()), GENERIC_WRITE, 0,
@@ -1681,7 +1718,7 @@ TEST(LookAssistSamplerProcess, AnotherFolderWithTheNameOfAChildsIsKept)
                 if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
                 if (before != FirstRemoval) replace();
                 int asked = 0;
-                if (before == NextLaunch) child(job, [&] { return asked++ > 0; }, [](int, int) {});
+                if (before == NextLaunch) child(job, [&] { return asked++ > 1; }, [](int, int) {});   // past the next try
             });
         });
         if (before == FirstRemoval)
@@ -2082,6 +2119,24 @@ TEST(LookAssistSamplerProcess, CancellingStopsTheChildAndDoesNotFallBack)
         ASSERT_EQ(size_t(1), arm.childPids.size());
         ASSERT_TRUE(arm.childrenGone());
         ASSERT_TRUE(clock.elapsed() - cancelledAt < 20000);  // the stalled child would have slept for a minute
+    }
+
+    /* A4 of the review of dcf2bd72: the deadline can pass while the request is made ready. A run that is over at one of its first
+     * three questions has made no folder for the child, then or later. */
+    const auto child = childFor(path);
+    for (int last = 1; last <= 4; ++last)
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const ScopedEnv temp("TEMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
+        const ScopedEnv tmp("TMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
+        const auto empty = [&dir] { return QDir(dir.path()).entryList(QDir::Dirs | QDir::NoDotAndDotDot).isEmpty(); };
+        std::vector<bool> made;   // at each question
+        const auto outcome = outcomeOf(child, job, [&] { made.push_back(!empty()); return int(made.size()) >= last; });
+        ASSERT_TRUE(outcome.curve.isEmpty() && outcome.fallback.isEmpty());
+        ASSERT_EQ(size_t(last), made.size());
+        for (int question = 1; question <= last; ++question) ASSERT_EQ(question == 4, bool(made[size_t(question - 1)]));
+        ASSERT_TRUE(empty());
     }
 }
 

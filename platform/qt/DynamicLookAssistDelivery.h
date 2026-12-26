@@ -98,7 +98,8 @@ public:
         if (!Curve::parse(QString::fromLatin1(fields.last()), &curve) || curve.isEmpty())
             return false;
         if (curve.keyframes.size() > size_t(job.config.maxKeyframes)
-            || !look_assist_lifecycle::measuredCurveFitsCut(curve, job.cutIn0, job.cutOut0, job.anchorKeyframe.frameIndex))
+            || !look_assist_lifecycle::measuredCurveFitsCut(curve, job.cutIn0, job.cutOut0, job.anchorKeyframe.frameIndex)
+            || !lookassist::lookAssistCurveWithinExcursion(curve, job.anchorKeyframe.exposure, job.config.maxExposureExcursion))
             return false;
         // Constant lighting collapses to the anchor as the curve builder quantizes and bounds it, not the raw slider values.
         if (!curve.isDynamic()
