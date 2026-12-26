@@ -35,6 +35,7 @@ pytestmark = pytest.mark.skipif(os.name != "nt" or not PWSH, reason="the heavy-s
 
 POLL = 0.3
 UTC = timezone.utc
+MS = timedelta(milliseconds=1)    # the resolution of the driver's recorded stamps (Get-IsoUtc cuts them to the millisecond)
 
 
 def _ps(args, timeout=120):
@@ -1133,19 +1134,29 @@ def test_r2_A1_a_receipt_that_closed_after_the_grace_is_dead_even_without_a_ledg
 
 
 def test_r2_A2_the_blocks_log_is_the_state_really_applied_when_the_host_is_slow(tmp_path, me):
+    # CI run 51334939503: a slow runner put 0.465 s between a row's two stamps and a 0.3 s bound turned it red. Judged by ORDER only:
+    # the driver is one thread, so how long any step takes changes no comparison below (stamps are cut to the millisecond, hence MS).
     w = World(tmp_path, "slowhost", me)
     try:
-        proc = w.start(0.004, 0.02, ["-ProbeDelaySeconds", "2.0"])   # 14.4 s window, 1.2 s blocks, every poll stalls 2 s
+        # 14.4 s window, 1.2 s blocks, every poll stalls 2 s; each row is built 0.2 s after its switch write returned
+        proc = w.start(0.004, 0.02, ["-ProbeDelaySeconds", "2.0", "-PostSwitchDelaySeconds", "0.2"])
         assert proc.wait(timeout=120) == 0, w.text()
-        rows = w.blocks()
+        rows, samples = w.blocks(), w.samples()
         assert len(rows) >= 3, rows
-        parse = lambda s: datetime.strptime(s, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
-        start = parse(rows[0]["windowStartUtc"])
+        start = _parse_iso(rows[0]["windowStartUtc"])
+        idx = lambda t: int((t - start).total_seconds() // 1.2)
         for r in rows:
-            assert abs((parse(r["utc"]) - parse(r["startUtc"])).total_seconds()) < 0.3, f"startUtc must be when the state was applied: {r}"
-            idx = int((parse(r["startUtc"]) - start).total_seconds() // 1.2)
-            assert r["block"] in (idx, idx - 1) and r["state"] == "AB"[r["block"] % 2], r
-        assert [r["block"] for r in rows] == sorted(r["block"] for r in rows)
+            applied = _parse_iso(r["startUtc"])
+            assert applied <= _parse_iso(r["switchWrittenUtc"]), f"startUtc was stamped after the switch was written: {r}"
+            assert r["block"] <= idx(applied + MS) and r["state"] == "AB"[r["block"] % 2], r
+        for prev, r in zip(rows, rows[1:]):
+            polled = [_parse_iso(s["utc"]) for s in samples if s["block"] == prev["block"]]
+            assert polled, ("no poll saw the block before this one", prev, samples)
+            # the next state cannot have been applied before the last poll of the one before it, and it is the block due after that poll
+            assert _parse_iso(r["startUtc"]) >= max(polled), f"startUtc predates a poll that still ran under block {prev['block']}: {r}"
+            assert r["block"] > prev["block"] and r["block"] >= idx(max(polled) - MS), r
+        # the 2 s stall outlasts a block, so a block is applied late: a log that copies the schedule equals it in every row
+        assert any(r["startUtc"] != r["scheduledStartUtc"] for r in rows[1:]), ("startUtc is the scheduled start", rows)
     finally:
         w.close()
 
@@ -1446,14 +1457,15 @@ def test_r4_A10_the_blocks_log_takes_the_start_before_the_switch_is_written(tmp_
         def b_written():
             doc = w.switch_doc()
             if doc and doc.get("state") == "B" and "updatedUtc" in doc:
-                seen["updated"] = _parse_iso(doc["updatedUtc"])
+                seen["updated"], seen["block"] = _parse_iso(doc["updatedUtc"]), doc["block"]
                 return True
             return False
 
         assert _wait(b_written, 60), w.text()
-        assert _wait(lambda: any(r["block"] == 1 for r in w.blocks()), 60), w.text()
-        row = next(r for r in w.blocks() if r["block"] == 1)
-        assert _parse_iso(row["startUtc"]) <= seen["updated"] + timedelta(milliseconds=100), f"startUtc {row['startUtc']} is later than the write {seen['updated']}"
+        assert _wait(lambda: any(r["block"] == seen["block"] for r in w.blocks()), 60), w.text()
+        row = next(r for r in w.blocks() if r["block"] == seen["block"])
+        # updatedUtc is stamped inside the write attempt, after startUtc: an order, so no slack (100 ms let a stamp taken after the write pass)
+        assert _parse_iso(row["startUtc"]) <= seen["updated"], f"startUtc {row['startUtc']} is later than the write {seen['updated']}"
         assert "switchWrittenUtc" in row and _parse_iso(row["switchWrittenUtc"]) >= _parse_iso(row["startUtc"])
         proc.wait(timeout=90)
     finally:
@@ -1602,20 +1614,43 @@ def test_r4_B1_a_frozen_future_row_cannot_hide_a_stalled_feed(tmp_path, me):
 # ---------------------------------------------------------------------------------------------------------------------------
 # round r5 (head 5c232129): adversary pass 4 (A1-A7 introduced majors), each fed its own input. Every test fails on 5c232129.
 # ---------------------------------------------------------------------------------------------------------------------------
+def _refused_switch_attempt(w: "World", after=None):
+    """(document, updatedUtc) of a switch rewrite tried while the test holds the switch, stamped later than `after`. Every attempt goes
+    through its own <switch>.<guid>.tmp. While the switch is held no attempt can land and attempts run one after another on one thread,
+    so seeing a LATER attempt proves that the earlier one was refused."""
+    def look():
+        for tmp in w.switch.parent.glob(w.switch.name + ".*.tmp"):
+            try:
+                doc = json.loads(tmp.read_bytes().decode("utf-8"))
+                stamp = _parse_iso(doc["updatedUtc"])
+            except (OSError, ValueError, KeyError):
+                continue    # still being written, or already deleted
+            if after is None or stamp > after:
+                return doc, stamp
+        return None
+
+    got = _wait(look, 60, step=0.001)    # a tmp lives for a few ms
+    assert got, "no refused switch rewrite was seen: " + w.text()
+    return got
+
+
 def test_r4b_A1_a_blocks_start_is_the_attempt_that_landed_not_the_start_of_a_retry_loop(tmp_path, me):
     w = World(tmp_path, "retrystart", me)
     holder = None
     try:
-        proc = w.start(0.01, 0.07)     # 36 s window, 4.2 s blocks
+        # 36 s window, 4.2 s blocks; the retry budget must outlast the handshake below on any host, so it is not the 10 s default
+        proc = w.start(0.01, 0.07, ["-SwitchRetrySeconds", "60"])
         assert _wait(lambda: (w.switch_doc() or {}).get("state") == "A", 60), w.text()
-        holder = open(w.switch, "rb")  # block 1's rewrite (due at 4.2 s) cannot replace the file while this is open
-        time.sleep(7.0)
-        released = datetime.now(UTC)
+        holder = open(w.switch, "rb")  # the next block's rewrite cannot replace the file while this is open
+        held_block = json.loads(holder.read())["block"]
+        _, first = _refused_switch_attempt(w)
+        _, refused = _refused_switch_attempt(w, after=first)     # later than the loop's first attempt
+        _refused_switch_attempt(w, after=refused)                # so `refused` itself ended refused
         holder.close()
         holder = None
         assert proc.wait(timeout=120) == 0, w.text()
-        row = next(r for r in w.blocks() if r["block"] == 1)
-        assert _parse_iso(row["startUtc"]) >= released - timedelta(milliseconds=150), f"startUtc {row['startUtc']} predates the release {released}: tickets run under A would be attributed to B"
+        row = next(r for r in w.blocks() if r["block"] > held_block)
+        assert _parse_iso(row["startUtc"]) >= refused, f"startUtc {row['startUtc']} predates an attempt refused at {refused}: tickets run under A would be attributed to B"
     finally:
         if holder:
             holder.close()
@@ -1897,21 +1932,28 @@ def test_r5_A8_a_retry_that_outlasts_block_edges_lands_the_block_due_now_not_an_
     w = World(tmp_path, "staleblock", me)
     holder = None
     try:
-        proc = w.start(0.001, 0.01)      # 3.6 s window, 0.6 s blocks
+        proc = w.start(0.004, 0.01, ["-SwitchRetrySeconds", "60"])      # 14.4 s window, 0.6 s blocks; see r4b_A1 for the budget
         assert _wait(lambda: (w.switch_doc() or {}).get("state") == "A", 60), w.text()
         holder = open(w.switch, "rb")    # not delete-shared: every rewrite fails until this is closed, across several block edges
-        time.sleep(2.0)
+        held = json.loads(holder.read())
+        ws = _parse_iso(held["windowStartUtc"])
+        idx = lambda t: int((t - ws).total_seconds() // 0.6)
+        # an attempt stamped at least three blocks on, then a later one, which proves the first was refused
+        _, refused = _refused_switch_attempt(w, after=ws + timedelta(seconds=0.6 * (held["block"] + 3)))
+        _refused_switch_attempt(w, after=refused)
         holder.close()
         holder = None
         assert proc.wait(timeout=60) == 0, w.text()
         rows = w.blocks()
         assert len(rows) >= 2, rows
-        ws = _parse_iso(rows[0]["windowStartUtc"])
-        idx = lambda t: int((t - ws).total_seconds() // 0.6)
+        # the landing attempt began after `refused`, so it owes at least the block due then; no row is ahead of its own stamp
+        row = next(r for r in rows if r["block"] > held["block"])
+        assert row["block"] >= idx(refused - MS), f"block {row['block']} was applied after block {idx(refused)} was due: {row}"
         for r in rows:
             start = _parse_iso(r["startUtc"])
-            assert idx(start - timedelta(milliseconds=20)) <= r["block"] <= idx(start), f"block {r['block']} was applied when block {idx(start)} was due: {r}"
+            assert r["block"] <= idx(start + MS), f"block {r['block']} was applied when block {idx(start)} was due: {r}"
             assert r["state"] == "AB"[r["block"] % 2] and r["count"] == 1 + r["block"] % 2, r
+        assert [r["block"] for r in rows] == sorted({r["block"] for r in rows}), rows
     finally:
         if holder:
             holder.close()
