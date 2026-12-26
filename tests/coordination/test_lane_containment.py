@@ -1,4 +1,4 @@
-import hashlib, importlib.util, json, os, re, shutil, subprocess, sys, threading, time
+import hashlib, importlib.util, json, os, random, re, shutil, subprocess, sys, threading, time
 from datetime import datetime
 from pathlib import Path
 
@@ -4617,6 +4617,283 @@ def test_lane_containment_egress_table_says_what_was_measured_on_the_pinned_code
     assert len(table) == 7 and all(re.match(r"(yes|no)\b", l.split("|")[-2].strip()) for l in table[2:]), table
 
 
+# r23: a pwsh below 7.5 has no ConvertFrom-Json -DateKind. This stand-in hides the parameter, so date-shaped strings
+# are converted exactly as they are there.
+PWSH_74_CONVERTFROM_JSON = r'''function ConvertFrom-Json {
+    [CmdletBinding()]
+    param([Parameter(ValueFromPipeline = $true, Position = 0)][AllowEmptyString()][string]$InputObject, [switch]$NoEnumerate, [switch]$AsHashtable)
+    begin { $parts = [System.Collections.Generic.List[string]]::new() }
+    process { $parts.Add($InputObject) }
+    end { Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject ($parts -join "`n") -NoEnumerate:$NoEnumerate -AsHashtable:$AsHashtable }
+}
+'''
+
+
+@pytest.mark.parametrize("fraction", [".5", ".7072559"])
+def test_codex_lane_receipt_keeps_the_stamp_text_on_a_pwsh_without_datekind(fixture_tree, fraction):
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + fraction + "Z"
+    cache = fixture_tree["root"] / "models_cache.json"
+    write_codex_models_cache(cache, ("gpt-6-sol",), fetched_at=stamp)
+
+    def mutation(text):
+        anchor = "$RESOLVE_CODEX_TIER_SCRIPT = Join-Path $PSScriptRoot 'resolve-codex-tier.py'"
+        assert text.count(anchor) == 1
+        return text.replace(anchor, anchor + "\n" + PWSH_74_CONVERTFROM_JSON)
+
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=mutation)
+    r = run_lane(cmd, dict(env, MLV_CODEX_MODELS_CACHE=str(cache)))
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert json.loads(receipt.read_text(encoding="utf-8"))["codexModelsFetchedAt"] == stamp
+
+
+@pytest.mark.parametrize("fraction", [".5", ".7072559"])
+def test_codex_pin_promoter_keeps_the_stamp_text_on_a_pwsh_without_datekind(tmp_path, fraction):
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + fraction + "Z"
+    cache = tmp_path / "promoter-models-cache.json"
+    write_codex_models_cache(cache, ("gpt-6-sol",), fetched_at=stamp)
+    copy_dir = tmp_path / "promoter-74"; copy_dir.mkdir()
+    (copy_dir / "resolve-codex-tier.py").write_bytes((ROOT / "tools" / "coordination" / "resolve-codex-tier.py").read_bytes())
+    text = PROMOTER.read_text(encoding="utf-8")
+    anchor = "$CLEANUP_BUDGET_SEC = 10\n"
+    assert text.count(anchor) == 1
+    (copy_dir / "Promote-CodexPin.ps1").write_text(text.replace(anchor, anchor + PWSH_74_CONVERTFROM_JSON), encoding="utf-8")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, promoter=copy_dir / "Promote-CodexPin.ps1",
+                                           extra_args=["-ModelsCache", str(cache), "-Tiers", "sol"])
+    assert code == 0, log
+    assert json.loads(pin.read_text(encoding="utf-8"))["modelsFetchedAt"] == stamp
+
+
+def _ps_function(path, name):
+    # The source of one top-level function, cut by brace depth at column 0.
+    lines = path.read_text(encoding="utf-8").splitlines()
+    start = lines.index("function %s {" % name)
+    end = next(i for i in range(start + 1, len(lines)) if lines[i] == "}")
+    return "\n".join(lines[start:end + 1]) + "\n"
+
+
+TIER_RESULT_SCRIPTS = (ROOT / "tools" / "coordination" / "Invoke-Lane.ps1",
+                       ROOT / "tools" / "coordination" / "Promote-CodexPin.ps1")
+
+
+def _tier_result_cases():
+    # Generated resolver results. The oracle is Python's json module: every accepted string must come back unchanged.
+    rng = random.Random(998)
+    cases = []
+    for i in range(160):
+        tier = rng.choice(["sol", "luna", "astra", "terra"])
+        fraction = "" if i % 10 == 0 else "." + "".join(rng.choice("0123456789") for _ in range(i % 10))
+        zone = rng.choice(["Z", "+00:00", "-06:00", "+05:30", ""])
+        stamp = "%04d-%02d-%02dT%02d:%02d:%02d%s%s" % (rng.randint(2000, 2099), rng.randint(1, 12), rng.randint(1, 28),
+                                                      rng.randint(0, 23), rng.randint(0, 59), rng.randint(0, 59), fraction, zone)
+        version = ".".join(str(rng.randint(0, 40)) for _ in range(rng.randint(1, 3)))
+        doc = {"ok": True, "tier": tier, "resolvedModel": "gpt-%s-%s" % (version, tier),
+               "fetchedAt": rng.choice([stamp, stamp, stamp, None, "2026-12-04", "/Date(0)/"]),
+               "clientVersion": rng.choice(["0.168.0", None, stamp])}
+        cases.append({"text": json.dumps(doc), "tier": tier, "want": doc})
+    good = {"ok": True, "tier": "luna", "resolvedModel": "gpt-6-luna", "fetchedAt": None, "clientVersion": None}
+    refused = [json.dumps([good]), json.dumps(dict(good, resolvedModel="gpt-6.3-astra")), json.dumps(dict(good, resolvedModel=None)),
+               json.dumps(dict(good, resolvedModel=["gpt-6-luna"])), json.dumps(dict(good, resolvedModel="gpt-6-luna\n")),
+               json.dumps(dict(good, resolvedModel="GPT-6-LUNA")), json.dumps(dict(good, fetchedAt=12)),
+               json.dumps(dict(good, clientVersion={"v": 1})), "{broken", "", "null", '"text"']
+    cases += [{"text": t, "tier": "luna", "want": "throws"} for t in refused]
+    not_ok = [json.dumps(dict(good, ok=v)) for v in ("false", "true", 1, 0, False, None)] + ["{}"]
+    cases += [{"text": t, "tier": "luna", "want": "not-ok"} for t in not_ok]
+    return cases
+
+
+@pytest.mark.parametrize("script", TIER_RESULT_SCRIPTS, ids=lambda p: p.name)
+def test_codex_tier_result_reader_matches_the_json_oracle(tmp_path, script):
+    cases = _tier_result_cases()
+    (tmp_path / "cases.json").write_text(json.dumps(cases), encoding="utf-8")
+    driver = tmp_path / "driver.ps1"
+    driver.write_text(
+        "$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest\n"
+        + _ps_function(script, "ConvertFrom-CodexTierResult")
+        + "$doc=[System.Text.Json.JsonDocument]::Parse([IO.File]::ReadAllText($args[0]))\n"
+        "$out=foreach($c in $doc.RootElement.EnumerateArray()){\n"
+        "  try{ $r=ConvertFrom-CodexTierResult -Text $c.GetProperty('text').GetString() -Tier $c.GetProperty('tier').GetString()\n"
+        "    [ordered]@{ok=$r.Ok; model=$r.Model; fetchedAt=$r.FetchedAt; clientVersion=$r.ClientVersion; threw=$false} }\n"
+        "  catch{ [ordered]@{threw=$true} }\n}\n"
+        "[IO.File]::WriteAllText($args[1], (ConvertTo-Json -InputObject @($out) -Depth 3))\n", encoding="ascii")
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(driver), str(tmp_path / "cases.json"),
+                        str(tmp_path / "out.json")], text=True, capture_output=True, timeout=120)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    got = json.loads((tmp_path / "out.json").read_text(encoding="utf-8-sig"))
+    assert len(got) == len(cases)
+    for case, result in zip(cases, got):
+        want = case["want"]
+        if want == "throws":
+            assert result["threw"], (case["text"], result)
+        elif want == "not-ok":
+            assert not result["threw"] and result["ok"] is False, (case["text"], result)
+        else:
+            assert result == {"ok": True, "model": want["resolvedModel"], "fetchedAt": want["fetchedAt"],
+                              "clientVersion": want["clientVersion"], "threw": False}, (case["text"], result)
+
+
+def test_codex_tier_result_reader_is_the_same_in_the_launcher_and_the_promoter():
+    first, second = (_ps_function(p, "ConvertFrom-CodexTierResult") for p in TIER_RESULT_SCRIPTS)
+    assert first == second
+
+
+def test_codex_lane_refuses_a_resolver_result_for_another_tier_or_with_a_string_ok(fixture_tree):
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol")
+    (fixture_tree["root"] / "resolve-codex-tier.py").write_text(
+        "import json\nprint(json.dumps({'ok': 'false', 'tier': 'astra', 'resolvedModel': 'gpt-6.3-astra'}))\n", encoding="utf-8")
+    r = run_lane(cmd, env)
+    assert r.returncode != 0, (r.stdout, r.stderr)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["state"] == "failed" and "codex-tier-resolution-failed" in (q["failure"] or ""), q
+    assert q["resolvedModel"] == "unknown"
+
+
+# r23 (A2): the pin keeps the entry it replaced as `previous`, so a host that has not installed the new version yet
+# keeps its proven private codex and that codex's sandbox.
+PREVIOUS_VERSION = "8.8.8-fixture"
+
+
+def _previous_entry(**over):
+    entry = {"version": PREVIOUS_VERSION, "windowsSandbox": "elevated", "probedModels": ["gpt-6-sol"]}
+    entry.update(over)
+    return entry
+
+
+def _previous_pin_case(fixture_tree, previous, current_exe=False, current_reports=PIN_VERSION,
+                       previous_exe=True, previous_reports=PREVIOUS_VERSION, current=None):
+    pin = {"schema": "mlv-app/codex-pin/v1", "version": PIN_VERSION, "windowsSandbox": "elevated",
+           "probedModels": ["gpt-6-sol"], "previous": previous}
+    pin.update(current or {})
+    cmd, env, receipt, pinned = _pin_case(fixture_tree, pin=pin, create_exe=current_exe, exe_version=current_reports)
+    root = fixture_tree["root"]
+    old = root / "codex-pin" / PREVIOUS_VERSION / "node_modules" / ".bin" / "codex.cmd"
+    if previous_exe:
+        old.parent.mkdir(parents=True)
+        child = root / "previous-child.ps1"
+        child.write_text(
+            f"if($args.Count -ge 1 -and $args[0] -eq '--version'){{[Console]::Out.Write(\"codex-cli {previous_reports}`n\"); exit 0}}\n"
+            "'previous'|Set-Content -Encoding ascii -LiteralPath $env:MLV_FIXTURE_VIA\n"
+            + fixture_tree["child"].read_text(encoding="ascii"), encoding="ascii")
+        old.write_text(f'@echo off\r\n"{PWSH}" -NoProfile -NonInteractive -File "{child}" %*\r\n', encoding="ascii")
+    env["MLV_FIXTURE_CODEX_VERSION"] = "1.2.3"
+    return cmd, env, receipt, old
+
+
+@pytest.mark.parametrize("case", ["new-exe-missing", "new-exe-wrong-version"])
+def test_codex_pin_keeps_the_previous_private_codex_until_the_new_one_is_installed(fixture_tree, case):
+    kw = {} if case == "new-exe-missing" else {"current_exe": True, "current_reports": "9.9.8-fixture"}
+    cmd, env, receipt, old = _previous_pin_case(fixture_tree, _previous_entry(), **kw)
+    r, q = _run_pin_case(cmd, env, receipt)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert (fixture_tree["root"] / "via.txt").read_text(encoding="ascii").strip() == "previous"
+    stamp = q["codexExe"]
+    assert stamp["pinState"] == "PINNED_PREVIOUS", stamp
+    assert stamp["path"] == str(old) and stamp["version"] == PREVIOUS_VERSION == stamp["pinVersion"], stamp
+    assert q["authority"]["windowsSandbox"] == "elevated" == stamp["pinWindowsSandbox"]
+    lines = [l for l in r.stdout.splitlines() if "[codex-pin]" in l]
+    assert len(lines) == 1 and "PINNED_PREVIOUS" in lines[0], r.stdout
+
+
+@pytest.mark.parametrize("case,state", [
+    ("model-unprobed-by-previous", "PIN_MODEL_UNPROBED"),
+    ("previous-exe-missing", "PIN_EXE_MISSING"),
+    ("previous-wrong-version", "PIN_EXE_MISSING"),
+    ("previous-path-in-version", "PIN_EXE_MISSING"),
+    ("previous-bad-sandbox", "PIN_EXE_MISSING"),
+    ("previous-not-an-object", "PIN_EXE_MISSING"),
+    ("current-invalid", "PIN_INVALID"),
+])
+def test_codex_pin_previous_entry_never_widens_what_was_proven(fixture_tree, case, state):
+    kw = {"model-unprobed-by-previous": dict(previous=_previous_entry(probedModels=["gpt-6-luna"])),
+          "previous-exe-missing": dict(previous=_previous_entry(), previous_exe=False),
+          "previous-wrong-version": dict(previous=_previous_entry(), previous_reports="8.8.7-fixture"),
+          "previous-path-in-version": dict(previous=_previous_entry(version="..\\codex-pin\\" + PREVIOUS_VERSION)),
+          "previous-bad-sandbox": dict(previous=_previous_entry(windowsSandbox="danger-full-access")),
+          "previous-not-an-object": dict(previous=PREVIOUS_VERSION),
+          "current-invalid": dict(previous=_previous_entry(), current={"windowsSandbox": "Elevated"})}[case]
+    cmd, env, receipt, old = _previous_pin_case(fixture_tree, **kw)
+    r, q = _run_pin_case(cmd, env, receipt)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert not (fixture_tree["root"] / "via.txt").exists(), "no private codex may run"
+    assert q["codexExe"]["pinState"] == state, q["codexExe"]
+    assert q["authority"]["windowsSandbox"] == "unelevated"
+
+
+def test_codex_pin_tracked_pin_keeps_the_entry_it_replaced():
+    pin = json.loads((ROOT / "tools" / "coordination" / "codex-pin.json").read_text(encoding="utf-8"))
+    previous = pin["previous"]
+    assert previous == {"version": "0.160.1", "windowsSandbox": "elevated",
+                        "probedModels": ["gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra"]}
+    assert previous["version"] != pin["version"]
+
+
+@pytest.mark.parametrize("case", ["version-moved", "same-version-again", "no-old-pin", "unreadable-old-pin"])
+def test_codex_pin_promoter_keeps_the_replaced_pin_as_previous(tmp_path, case):
+    older = {"version": "7.7.7", "windowsSandbox": "unelevated", "probedModels": ["gpt-6-sol"]}
+    old = {"schema": "mlv-app/codex-pin/v1", "version": "8.8.8", "windowsSandbox": "elevated",
+           "probedModels": ["gpt-6-luna", "gpt-6-astra"], "modelsFetchedAt": "2026-10-12T19:40:32Z", "previous": older}
+    if case == "same-version-again":
+        old["version"] = PIN_VERSION
+    if case != "no-old-pin":
+        (tmp_path / "codex-pin.json").write_text("{broken" if case == "unreadable-old-pin" else json.dumps(old), encoding="utf-8")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny")
+    assert code == 0, log
+    written = json.loads(pin.read_text(encoding="utf-8"))
+    want = {"version-moved": {k: old[k] for k in ("version", "windowsSandbox", "probedModels")},
+            "same-version-again": older}.get(case)
+    assert written.get("previous") == want, written
+
+
+def _workstation_pin_install_lines(setup):
+    return [l for l in setup.splitlines()
+            if re.match(r"""\s*\[void\]\(Invoke-Native -Exe 'npm' -Arguments @\('install', '--prefix', \$pinDir, "@openai/codex@\$CodexPinVersion"\)\)\s*$""", l)]
+
+
+def _egress_verdicts(doc):
+    table = doc[doc.index("| Probe | Unsandboxed control |"):].split("\n\n", 1)[0].splitlines()
+    return [tuple(cell.strip().split()[0].rstrip(",;:") for cell in row.split("|")[2:6]) for row in table[2:]]
+
+
+# control, elevated, unelevated, measured on the pinned version -- DNS, TCP 443, HTTPS, HTTPS no-proxy, HTTP 80.
+EGRESS_VERDICTS = [("OK", "OK", "OK", "yes"), ("OK", "BLOCKED", "OK", "yes"), ("200", "BLOCKED", "fails", "yes"),
+                   ("200", "BLOCKED", "fails", "yes"), ("200", "BLOCKED", "200", "yes")]
+
+
+def test_codex_pin_guards_see_the_installer_call_and_every_measured_cell():
+    version = json.loads((ROOT / "tools" / "coordination" / "codex-pin.json").read_text(encoding="utf-8"))["version"]
+    setup = (ROOT / "tools" / "workstation" / "Setup-MlvWorkstation.ps1").read_text(encoding="utf-8")
+    doc = (ROOT / "docs" / "lane-containment.md").read_text(encoding="utf-8")
+    assert len(_workstation_pin_install_lines(setup)) == 1
+    assert _egress_verdicts(doc) == EGRESS_VERDICTS
+    assert f"(`elevated` for {version})" in doc
+    # Each guard refuses the edit it exists for.
+    call = _workstation_pin_install_lines(setup)[0]
+    assert not _workstation_pin_install_lines(setup.replace(call, "# " + call.strip()))
+    for old, new in (("| BLOCKED (curl exit 7) | 200 |", "| 200 | 200 |"), ("(A records returned) | yes |", "(A records returned) | no |")):
+        assert doc.count(old) == 1, old
+        assert _egress_verdicts(doc.replace(old, new)) != EGRESS_VERDICTS, new
+
+
+@pytest.mark.parametrize("case", ["installed", "only-previous-installed", "unreadable-pin"])
+def test_workstation_verify_reports_the_tracked_lane_pin(tmp_path, case):
+    root = tmp_path / "lane-pins"
+    exe = root / ("2.0.0" if case == "installed" else "1.0.0") / "node_modules" / ".bin" / "codex.cmd"
+    exe.parent.mkdir(parents=True); exe.write_text("@echo off\r\n", encoding="ascii")
+    pin = tmp_path / "codex-pin.json"
+    pin.write_text("{broken" if case == "unreadable-pin" else json.dumps({"version": "2.0.0"}), encoding="utf-8")
+    driver = tmp_path / "driver.ps1"
+    driver.write_text("$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest\n"
+                      + _ps_function(ROOT / "tools" / "workstation" / "Setup-MlvWorkstation.ps1", "Get-CodexLanePinReport")
+                      + "Get-CodexLanePinReport -PinFile $args[0] -LanePinRoot $args[1] | ConvertTo-Json -Compress\n", encoding="ascii")
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(driver), str(pin), str(root)],
+                       text=True, capture_output=True, timeout=60)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    report = json.loads(r.stdout)
+    assert report["Installed"] is (case == "installed"), report
+    assert ("unreadable" if case == "unreadable-pin" else "2.0.0") in report["Line"], report
+    setup = (ROOT / "tools" / "workstation" / "Setup-MlvWorkstation.ps1").read_text(encoding="utf-8")
+    assert "Get-CodexLanePinReport -PinFile (Join-Path $Repo 'tools\\coordination\\codex-pin.json')" in setup
+
+
 # PR #339 r2: Promote-CodexPin.ps1 against a fake private codex (no npm, no tokens). The fake
 # answers --version, `sandbox ... -- git ...`, `mcp list` and `exec` (an EXEC_OK transcript); the
 # sandboxed write probe's behaviour comes from MLV_FAKE_CODEX_WRITE. The promoter's positive
@@ -4659,7 +4936,7 @@ exit 99
 '''
 
 
-def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120, model="fake-model", extra_args=()):
+def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120, model="fake-model", extra_args=(), promoter=None):
     pin_root = tmp_path / "pin-root"; bin_dir = pin_root / PIN_VERSION / "node_modules" / ".bin"
     bin_dir.mkdir(parents=True)
     fake = tmp_path / "fake-codex.ps1"; fake.write_text(FAKE_CODEX_PS1, encoding="ascii")
@@ -4673,7 +4950,7 @@ def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120
     env = dict(os.environ); env.update(extra_env or {})
     env.update(MLV_FAKE_CODEX_VERSION=PIN_VERSION, MLV_FAKE_CODEX_WRITE=write_mode,
                MLV_FAKE_CODEX_ORPHAN_PID=str(tmp_path / "orphan.pid"))
-    cmd = [PWSH, "-NoProfile", "-NonInteractive", "-File", str(PROMOTER), "-Version", PIN_VERSION,
+    cmd = [PWSH, "-NoProfile", "-NonInteractive", "-File", str(promoter or PROMOTER), "-Version", PIN_VERSION,
            "-PinRoot", str(pin_root), "-PinFile", str(pin_file), "-WorkDir", str(work), "-EvidenceDir", str(ev),
            "-WindowsSandbox", "elevated", "-ProbeTimeoutSec", str(probe_timeout)]
     if model:

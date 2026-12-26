@@ -4373,6 +4373,22 @@ function Invoke-MeterInstalls {
 # ---------------------------------------------------------------------------------------------
 # Phase: Verify (read-only report, plus the share preflight and the two meter installs)
 # ---------------------------------------------------------------------------------------------
+# The lanes' own pin: the version the tracked file names, at the folder lanes look in (Invoke-Lane.ps1's
+# -CodexPinRoot default). -CodexPinVersion and -MlvTmp only say what Packages installs.
+function Get-CodexLanePinReport {
+    param(
+        [Parameter(Mandatory = $true)][string]$PinFile,
+        [string]$LanePinRoot = 'C:\mlvtmp\codex-pin'
+    )
+    $version = try { [string](Get-Content -LiteralPath $PinFile -Raw -ErrorAction Stop | ConvertFrom-Json).version } catch { '' }
+    if ($version -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?\z') {
+        return [pscustomobject]@{ Installed = $false; Line = "tracked codex lane pin: unreadable ($PinFile)" }
+    }
+    $exe = [System.IO.Path]::Combine($LanePinRoot, $version, 'node_modules\.bin\codex.cmd')
+    $installed = Test-Path -LiteralPath $exe -PathType Leaf
+    return [pscustomobject]@{ Installed = $installed; Line = "tracked codex lane pin $version (lanes use this) : $installed  [$exe]" }
+}
+
 function Invoke-PhaseVerify {
     Update-SessionPath
     Write-Log '--- toolchain (VIRTUAL-TEN reference in brackets)'
@@ -4387,6 +4403,8 @@ function Invoke-PhaseVerify {
     Write-Log "hook python $hookPy : $(if (Test-Path -LiteralPath $hookPy) { 'present' } else { 'MISSING (user + project hooks call this exact path)' })" $(if (Test-Path -LiteralPath $hookPy) { 'OK' } else { 'WARN' })
     Write-Log "qmake  $(Test-Path (Join-Path $QtRoot "$QtVersion\mingw_64\bin\qmake.exe"))   mingw32-make $(Test-Path (Join-Path $MingwDir 'bin\mingw32-make.exe'))"
     Write-Log "codex lane pin $CodexPinVersion : $(Test-Path (Join-Path $MlvTmp "codex-pin\$CodexPinVersion\node_modules\.bin\codex.cmd"))"
+    $lanePin = Get-CodexLanePinReport -PinFile (Join-Path $Repo 'tools\coordination\codex-pin.json')
+    Write-Log $lanePin.Line $(if ($lanePin.Installed) { 'OK' } else { 'WARN' })
     Write-Log '--- host'
     $sshd = Get-Service sshd -ErrorAction SilentlyContinue
     Write-Log "sshd: $(if ($sshd) { "$($sshd.Status)/$($sshd.StartType)" } else { 'not installed' })  DefaultShell: $((Get-ItemProperty 'HKLM:\SOFTWARE\OpenSSH' -ErrorAction SilentlyContinue).DefaultShell)"

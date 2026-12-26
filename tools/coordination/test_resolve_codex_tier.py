@@ -222,6 +222,18 @@ class ResolveCodexTierUnitTests(unittest.TestCase):
             self.assertIsNone(resolved, bad)
             self.assertTrue(error.startswith("cache-malformed:no-parseable-fetched_at"), (bad, error))
 
+    def test_fails_closed_when_fetched_at_is_not_a_calendar_date_time(self):
+        # datetime.fromisoformat also takes week dates, basic forms and any one-character separator.
+        now = datetime.datetime.now(datetime.timezone.utc)
+        iso = now.isocalendar()
+        for bad in ("%d-W%02d-%dT1959001234569Z" % (iso[0], iso[1], iso[2]), now.strftime("%Y-%m-%d.%H%M%S1Z"),
+                    now.strftime("%Y%m%dT%H%M%S1234569Z"), now.strftime("%Y-%m-%d %H:%M:%SZ")):
+            cache = Path(self._tmp()) / "models_cache.json"
+            _write_cache(cache, ["gpt-6-sol"], fetched_at=bad)
+            resolved, error = resolve_codex_tier.resolve("sol", str(cache))
+            self.assertIsNone(resolved, bad)
+            self.assertTrue(error.startswith("cache-malformed:no-parseable-fetched_at"), (bad, error))
+
     def test_fails_closed_when_fetched_at_is_far_in_the_future(self):
         cache = Path(self._tmp()) / "models_cache.json"
         _write_cache(cache, ["gpt-6-sol"], fetched_at=_now_text(datetime.timedelta(days=3)))

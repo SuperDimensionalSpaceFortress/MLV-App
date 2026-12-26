@@ -106,6 +106,38 @@ $CLEANUP_BUDGET_SEC = 10
 if (-not $PinFile) { $PinFile = Join-Path $PSScriptRoot 'codex-pin.json' }
 if (-not $WorkDir) { $WorkDir = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path }
 
+# The one reader of resolve-codex-tier.py's answer, carried unchanged by Invoke-Lane.ps1 and Promote-CodexPin.ps1.
+# System.Text.Json hands back every string as the document holds it on every pwsh 7; below 7.5 ConvertFrom-Json turns
+# a date-shaped one into [datetime] and drops its fraction and zone. Throws on a shape the resolver never writes.
+function ConvertFrom-CodexTierResult {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text,
+        [Parameter(Mandatory = $true)][string]$Tier
+    )
+    $kinds = @{}
+    $strings = @{}
+    $doc = [System.Text.Json.JsonDocument]::Parse($Text)
+    try {
+        if ([string]$doc.RootElement.ValueKind -cne 'Object') { throw 'resolver result is not a JSON object' }
+        foreach ($property in $doc.RootElement.EnumerateObject()) {
+            $kinds[$property.Name] = [string]$property.Value.ValueKind
+            $strings[$property.Name] = if ($kinds[$property.Name] -ceq 'String') { $property.Value.GetString() } else { $null }
+        }
+    } finally {
+        $doc.Dispose()
+    }
+    if ($kinds['ok'] -cne 'True') {
+        return [pscustomobject]@{ Ok = $false; Error = $strings['error']; Model = $null; FetchedAt = $null; ClientVersion = $null }
+    }
+    if ([string]$strings['resolvedModel'] -cnotmatch ('\Agpt-[0-9]+(\.[0-9]+)*-' + [regex]::Escape($Tier) + '\z')) {
+        throw "resolvedModel '$($strings['resolvedModel'])' is not a '$Tier' model slug"
+    }
+    foreach ($name in 'fetchedAt', 'clientVersion') {
+        if ($kinds.ContainsKey($name) -and @('String', 'Null') -cnotcontains $kinds[$name]) { throw "$name is a JSON $($kinds[$name]), not text" }
+    }
+    return [pscustomobject]@{ Ok = $true; Error = $null; Model = $strings['resolvedModel']; FetchedAt = $strings['fetchedAt']; ClientVersion = $strings['clientVersion'] }
+}
+
 $evidence = [ordered]@{
     schema = 'mlv-app/codex-pin-promotion/v1'; startedUtc = [DateTime]::UtcNow.ToString('o')
     version = $null; pinRoot = $PinRoot; prefix = $null; exe = $null; workDir = $WorkDir
@@ -352,24 +384,18 @@ if ($Model) {
     # `pwsh -File ... -Tiers sol,luna` arrives as ONE string, so each entry is split on commas.
     $tierList = @($Tiers | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
     if ($tierList.Count -eq 0) { Add-Step 'model' 'FAILED: no tiers'; Stop-Promotion 18 '-Tiers is empty and no -Model was given: nothing to probe' }
-    # Keep fetchedAt as the text the catalogue holds (pwsh 7.5+): without -DateKind a short stamp becomes a
-    # [datetime], and a real pin then recorded '12/04/2026 03:25:08' with no zone and no fraction.
-    $stampAsText = if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { @{ DateKind = 'String' } } else { @{} }
     foreach ($tierName in $tierList) {
         $resolverArgs = $pyArgs + @($resolver, '--tier', $tierName)
         if ($ModelsCache) { $resolverArgs += @('--cache', $ModelsCache) }
         $mr = Invoke-Bounded -Step "model-$tierName" -Exe $py -Cwd $WorkDir -TimeoutSec 30 -ArgList $resolverArgs
-        try { $mj = $mr.out | ConvertFrom-Json @stampAsText } catch { $mj = $null }
-        $okProp = if ($null -ne $mj) { $mj.PSObject.Properties['ok'] } else { $null }
-        if ($null -eq $okProp -or -not [bool]$okProp.Value) {
-            $errProp = if ($null -ne $mj) { $mj.PSObject.Properties['error'] } else { $null }
-            $why = if ($null -ne $errProp) { [string]$errProp.Value } else { 'unparseable resolver output' }
+        try { $mj = ConvertFrom-CodexTierResult -Text $mr.out -Tier $tierName } catch { $mj = $null }
+        if ($null -eq $mj -or -not $mj.Ok) {
+            $why = if ($null -eq $mj) { 'unparseable or malformed resolver output' } elseif ($mj.Error) { $mj.Error } else { 'unknown' }
             Add-Step "model-$tierName" "FAILED: $why" $mr
             Stop-Promotion 18 "tier '$tierName' did not resolve: $why"
         }
-        $resolved = [string]$mj.resolvedModel
-        $fetchedProp = $mj.PSObject.Properties['fetchedAt']
-        if ($null -ne $fetchedProp) { $modelsFetchedAt = [string]$fetchedProp.Value }
+        $resolved = $mj.Model
+        if ($null -ne $mj.FetchedAt) { $modelsFetchedAt = $mj.FetchedAt }
         if (-not $probeTiersByModel.Contains($resolved)) { $probeModels.Add($resolved); $probeTiersByModel[$resolved] = @() }
         $probeTiersByModel[$resolved] += $tierName
         Add-Step "model-$tierName" "OK: $resolved"
@@ -453,6 +479,18 @@ $pin = [ordered]@{
         execProbe    = $execProbeText
     }
 }
+# The pin being replaced stays as `previous`, so a host that has not installed $Version yet keeps its proven private
+# codex (Invoke-Lane's PINNED_PREVIOUS). A second promotion of the same version keeps the entry it already has.
+try {
+    $replaced = Get-Content -LiteralPath $PinFile -Raw -ErrorAction Stop | ConvertFrom-Json
+    if ([string]$replaced.version -ceq $Version) { $replaced = $replaced.previous }
+    $replacedVersion = [string]$replaced.version
+    $replacedSandbox = [string]$replaced.windowsSandbox
+    if ($replacedVersion -match $CODEX_PIN_VERSION_PATTERN -and $replacedVersion -cne $Version -and @('elevated', 'unelevated') -ccontains $replacedSandbox) {
+        $pin.previous = [ordered]@{ version = $replacedVersion; windowsSandbox = $replacedSandbox
+            probedModels = @($replaced.probedModels | Where-Object { $_ -is [string] -and $_ }) }
+    }
+} catch { }  # no old pin, or one that does not read: there is nothing proven to keep
 try {
     $tmp = "$PinFile.tmp$PID"
     [System.IO.File]::WriteAllText($tmp, (($pin | ConvertTo-Json -Depth 4) + "`n"), [System.Text.UTF8Encoding]::new($false))

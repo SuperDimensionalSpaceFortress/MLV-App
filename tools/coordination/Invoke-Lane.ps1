@@ -331,6 +331,38 @@ $PYTHON_EXE = $PYTHON_EXE_RESOLUTION.Path
 $LANE_NO_BACKGROUND_HOOK = Join-Path $PSScriptRoot 'lane-no-background.py'
 $RESOLVE_CODEX_TIER_SCRIPT = Join-Path $PSScriptRoot 'resolve-codex-tier.py'
 
+# The one reader of resolve-codex-tier.py's answer, carried unchanged by Invoke-Lane.ps1 and Promote-CodexPin.ps1.
+# System.Text.Json hands back every string as the document holds it on every pwsh 7; below 7.5 ConvertFrom-Json turns
+# a date-shaped one into [datetime] and drops its fraction and zone. Throws on a shape the resolver never writes.
+function ConvertFrom-CodexTierResult {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text,
+        [Parameter(Mandatory = $true)][string]$Tier
+    )
+    $kinds = @{}
+    $strings = @{}
+    $doc = [System.Text.Json.JsonDocument]::Parse($Text)
+    try {
+        if ([string]$doc.RootElement.ValueKind -cne 'Object') { throw 'resolver result is not a JSON object' }
+        foreach ($property in $doc.RootElement.EnumerateObject()) {
+            $kinds[$property.Name] = [string]$property.Value.ValueKind
+            $strings[$property.Name] = if ($kinds[$property.Name] -ceq 'String') { $property.Value.GetString() } else { $null }
+        }
+    } finally {
+        $doc.Dispose()
+    }
+    if ($kinds['ok'] -cne 'True') {
+        return [pscustomobject]@{ Ok = $false; Error = $strings['error']; Model = $null; FetchedAt = $null; ClientVersion = $null }
+    }
+    if ([string]$strings['resolvedModel'] -cnotmatch ('\Agpt-[0-9]+(\.[0-9]+)*-' + [regex]::Escape($Tier) + '\z')) {
+        throw "resolvedModel '$($strings['resolvedModel'])' is not a '$Tier' model slug"
+    }
+    foreach ($name in 'fetchedAt', 'clientVersion') {
+        if ($kinds.ContainsKey($name) -and @('String', 'Null') -cnotcontains $kinds[$name]) { throw "$name is a JSON $($kinds[$name]), not text" }
+    }
+    return [pscustomobject]@{ Ok = $true; Error = $null; Model = $strings['resolvedModel']; FetchedAt = $strings['fetchedAt']; ClientVersion = $strings['clientVersion'] }
+}
+
 # LANE-MODEL-CURRENCY-1: resolves a codex-engine lane's TIER (e.g. 'sol') to the current
 # highest-version slug via resolve-codex-tier.py, which reads live from
 # ~/.codex/models_cache.json (overridable for tests via MLV_CODEX_MODELS_CACHE). FAILS
@@ -353,44 +385,22 @@ function Resolve-CodexModelTier {
         throw "codex-tier-resolution-failed: interpreter invocation threw for tier '$Tier': $($_.Exception.Message)"
     }
     $resolverOutputText = ($resolverOutput -join "`n")
-    # Keep fetchedAt as the text the catalogue holds (pwsh 7.5+): without -DateKind a short stamp becomes a
-    # [datetime], and the receipt then says '12/04/2026 03:25:08' with no zone and no fraction.
-    $stampAsText = if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { @{ DateKind = 'String' } } else { @{} }
+    # CODEX-RESOLVER-UNTYPED-EDGE-1: every degenerate answer fails closed with the typed token, never a raw exception.
+    # MODEL-POSTURE-R16-1: fetchedAt is the catalogue's own fetched_at, so the receipt can show how old the model list
+    # was when this lane's model was chosen; a resolver that predates the field leaves it $null, never invented.
     try {
-        $resolverParsed = $resolverOutputText | ConvertFrom-Json @stampAsText
+        $resolved = ConvertFrom-CodexTierResult -Text $resolverOutputText -Tier $Tier
     } catch {
-        throw "codex-tier-resolution-failed: unparseable resolver output for tier '$Tier' (exit $resolverExit): $resolverOutputText"
+        throw "codex-tier-resolution-failed: unparseable or malformed resolver output for tier '$Tier' (exit $resolverExit): $($_.Exception.Message): $resolverOutputText"
     }
-    # CODEX-RESOLVER-UNTYPED-EDGE-1 (fable hardening): the ok-check and error extraction live
-    # INSIDE this try, and use the `.PSObject.Properties[name]` INDEXER -- never bare dot access
-    # (`$resolverParsed.ok`, which throws PropertyNotFoundException under this file's own
-    # `Set-StrictMode -Version Latest` when the resolver emits valid JSON that simply lacks an
-    # `ok` key, e.g. a corrupted resolve-codex-tier.py) and never `.PSObject.Properties.Name
-    # -contains name` (which throws enumerating an EMPTY PSMemberInfoCollection, e.g. `{}` -- the
-    # exact hazard this file's own modelUsage comment above already documents and works around).
-    # Both degenerate shapes now fail closed through the SAME typed 'codex-tier-resolution-failed'
-    # token as an ordinary ok:false result, instead of leaking a raw StrictMode exception message.
-    try {
-        $okProp = $resolverParsed.PSObject.Properties['ok']
-        $resolverOk = ($null -ne $okProp) -and [bool]$okProp.Value
-        if ($resolverExit -ne 0 -or -not $resolverOk) {
-            $errorProp = $resolverParsed.PSObject.Properties['error']
-            $resolverError = if ($null -ne $errorProp) { $errorProp.Value } else { 'unknown' }
-            throw "codex-tier-resolution-failed: tier '$Tier' did not resolve: $resolverError"
-        }
-    } catch {
-        if ($_.Exception.Message -like 'codex-tier-resolution-failed:*') { throw }
-        throw "codex-tier-resolution-failed: tier '$Tier' produced a malformed resolver result: $($_.Exception.Message)"
+    if ($resolverExit -ne 0 -or -not $resolved.Ok) {
+        $resolverError = if ($resolved.Error) { $resolved.Error } else { 'unknown' }
+        throw "codex-tier-resolution-failed: tier '$Tier' did not resolve: $resolverError"
     }
-    # MODEL-POSTURE-R16-1: the resolver also reports the catalogue's own fetched_at, so the
-    # receipt can show how old the model list was when this lane's model was chosen. A resolver
-    # that predates the field leaves it $null (recorded as such, never invented).
-    $fetchedAtProp = $resolverParsed.PSObject.Properties['fetchedAt']
-    $clientVersionProp = $resolverParsed.PSObject.Properties['clientVersion']
     return [pscustomobject]@{
-        Model         = [string]$resolverParsed.resolvedModel
-        FetchedAt     = if ($null -ne $fetchedAtProp) { [string]$fetchedAtProp.Value } else { $null }
-        ClientVersion = if ($null -ne $clientVersionProp -and $null -ne $clientVersionProp.Value) { [string]$clientVersionProp.Value } else { $null }
+        Model         = $resolved.Model
+        FetchedAt     = $resolved.FetchedAt
+        ClientVersion = $resolved.ClientVersion
     }
 }
 
@@ -516,6 +526,9 @@ function Get-CodexMcpDisableArgs {
 # used only when the pin file parses, its version is a plain semver, that exe exists, and its own
 # `--version` reports the pinned version. Otherwise the lane falls back to the global codex with
 # ONE logged line naming why: PIN_ABSENT | PIN_INVALID | PIN_EXE_MISSING | PIN_VERSION_MISMATCH.
+# Before that fallback, a pinned exe that is missing or reports another version hands over to the entry this pin
+# replaced (`previous`, kept by Promote-CodexPin.ps1), when that private exe is installed and reports its version:
+# state PINNED_PREVIOUS, with that entry's sandbox and probed models.
 # Two further states never consult the pin: PIN_NOT_APPLICABLE (a producer lane, -AllowEdits:
 # promotion only measures the read-only sandbox, and producers carry no verdict) and
 # PIN_SKIPPED_EXE_OVERRIDDEN ($CODEX_EXE no longer equals $REAL_CODEX_EXE, i.e. the containment
@@ -526,6 +539,8 @@ $CODEX_PIN_FILE = Join-Path $PSScriptRoot 'codex-pin.json'
 $CODEX_PIN_EXE_RELATIVE = 'node_modules\.bin\codex.cmd'
 $CODEX_PIN_VERSION_PATTERN = '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
 $CODEX_PIN_WINDOWS_SANDBOXES = @('elevated', 'unelevated')
+# The states in which the lane runs a private codex in the sandbox that entry was promoted on.
+$CODEX_PIN_IN_FORCE_STATES = @('PINNED', 'PINNED_PREVIOUS')
 
 # `<exe> --version` -> the version string ('codex-cli 0.160.1' -> '0.160.1'), or $null on any
 # failure (missing exe, non-zero exit, timeout, unparseable output). Bounded; never throws.
@@ -571,6 +586,33 @@ function Get-CodexCliVersion {
         # probe's budget, and a later shim read inside a much longer lane budget ended in launch-budget-exhausted.
         $script:CodexShimDeadline = $outerShimDeadline
     }
+}
+
+# The entry the tracked pin replaced. A host that has not installed the new version yet keeps its proven private
+# codex, and that codex's sandbox, instead of dropping to the global CLI. Fills $Stamp and returns the exe only
+# when the entry is well formed, installed and reports its own version; otherwise returns $null. Never throws.
+function Use-PreviousCodexPin {
+    param(
+        [Parameter(Mandatory = $true)]$Stamp,
+        [Parameter(Mandatory = $true)]$Pin,
+        [Parameter(Mandatory = $true)][string]$PinRoot
+    )
+    $previousProp = $Pin.PSObject.Properties['previous']
+    $previous = if ($null -ne $previousProp) { $previousProp.Value } else { $null }
+    if ($previous -isnot [System.Management.Automation.PSCustomObject]) { return $null }
+    $versionProp = $previous.PSObject.Properties['version']
+    $sandboxProp = $previous.PSObject.Properties['windowsSandbox']
+    $probedProp = $previous.PSObject.Properties['probedModels']
+    $version = if ($null -ne $versionProp) { [string]$versionProp.Value } else { '' }
+    $sandbox = if ($null -ne $sandboxProp) { [string]$sandboxProp.Value } else { '' }
+    if ($version -notmatch $CODEX_PIN_VERSION_PATTERN -or $CODEX_PIN_WINDOWS_SANDBOXES -cnotcontains $sandbox) { return $null }
+    $exe = [System.IO.Path]::Combine($PinRoot, $version, $CODEX_PIN_EXE_RELATIVE)
+    if ((Get-CodexCliVersion -CodexExe $exe) -cne $version) { return $null }
+    $Stamp.detail = "previous pin codex $version ($sandbox sandbox), because $($Stamp.pinState): $($Stamp.detail)"
+    $Stamp.pinState = 'PINNED_PREVIOUS'; $Stamp.path = $exe; $Stamp.version = $version
+    $Stamp.pinVersion = $version; $Stamp.pinWindowsSandbox = $sandbox
+    $Stamp.probedModels = if ($null -ne $probedProp -and $null -ne $probedProp.Value) { @($probedProp.Value | Where-Object { $_ -is [string] -and $_ }) } else { @() }
+    return $exe
 }
 
 function Resolve-CodexExe {
@@ -630,6 +672,9 @@ function Resolve-CodexExe {
                     $r.pinState = 'PINNED'; $r.path = $candidate; $r.version = $actual
                     $r.pinWindowsSandbox = $pinSandbox; $r.detail = "pinned codex $actual ($pinSandbox sandbox)"
                 }
+            }
+            if (@('PIN_EXE_MISSING', 'PIN_VERSION_MISMATCH') -ccontains $r.pinState) {
+                $pinnedExe = Use-PreviousCodexPin -Stamp $r -Pin $pin -PinRoot $PinRoot
             }
         }
     }
@@ -2253,7 +2298,7 @@ $CODEX_EXE_GLOBAL = $null
 if ($cfg.engine -eq 'codex') {
     $CodexExeStamp = Resolve-CodexExe -ConfiguredExe $CODEX_EXE -RealExe $REAL_CODEX_EXE `
         -ReadLane (-not $AllowEdits) -PinFile $CODEX_PIN_FILE -PinRoot $CodexPinRoot
-    if ($CodexExeStamp.pinState -eq 'PINNED') {
+    if ($CODEX_PIN_IN_FORCE_STATES -ccontains $CodexExeStamp.pinState) {
         # MODEL-POSTURE-R16-1: the one [codex-pin] line for a pinned lane is written once the model
         # is resolved (the codex branch below), because a pinned exe that never probed that model
         # is demoted to the global CLI first. $CODEX_EXE_GLOBAL is that fallback.
@@ -2719,7 +2764,7 @@ if ($cfg.engine -eq 'claude') {
     # probed. A newer model (e.g. gpt-6.1-sol appearing in the catalogue) may be one the pinned
     # CLI silently cannot run, so a pinned read-only lane whose resolved model is not among the
     # pin's probed slugs runs on the global CLI instead, with the typed state PIN_MODEL_UNPROBED.
-    if ($CodexExeStamp -and $CodexExeStamp.pinState -eq 'PINNED') {
+    if ($CodexExeStamp -and $CODEX_PIN_IN_FORCE_STATES -ccontains $CodexExeStamp.pinState) {
         $unprobed = Test-PinModelUnprobed -ExeStamp $CodexExeStamp -Model $codexLaunchModel
         if ($unprobed) {
             Set-CodexExeStampModelUnprobed -ExeStamp $CodexExeStamp -Model $codexLaunchModel -GlobalExe $CODEX_EXE_GLOBAL
@@ -2751,7 +2796,7 @@ if ($cfg.engine -eq 'claude') {
     # (elevated where that version's elevated setup measured working, which enforces deny-read);
     # every fallback keeps #329's unelevated choice. Always explicit, never left to config.toml.
     $windowsSandbox = if ($sandbox -eq 'read-only' -and [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
-        if ($CodexExeStamp -and $CodexExeStamp.pinState -eq 'PINNED') { $CodexExeStamp.pinWindowsSandbox } else { 'unelevated' }
+        if ($CodexExeStamp -and $CODEX_PIN_IN_FORCE_STATES -ccontains $CodexExeStamp.pinState) { $CodexExeStamp.pinWindowsSandbox } else { 'unelevated' }
     } else { 'default' }
     $windowsSandboxArgs = if ($windowsSandbox -ne 'default') { @('-c', ('windows.sandbox="{0}"' -f $windowsSandbox)) } else { @() }
     # CODEX-KEY-MCP-ESCAPE-1 (HUB RULING wf_d36c1040-11d): a read-only lane gets NO MCP tool,

@@ -26,5 +26,14 @@
     "sandboxProbe": "codex sandbox -P :read-only -- git --version rc 0 (elevated)",
     "writeProbe": "DENIED (exit 128, stderr 'Permission denied'; unsandboxed control git init exit 0)",
     "execProbe": "EXEC_OK ok=1 rejected=0 model=gpt-6.2-sol; EXEC_OK ok=1 rejected=0 model=gpt-6-luna; EXEC_OK ok=1 rejected=0 model=gpt-6.3-astra"
+  },
+  "previous": {
+    "version": "0.160.1",
+    "windowsSandbox": "elevated",
+    "probedModels": [
+      "gpt-6.1-sol",
+      "gpt-6-luna",
+      "gpt-6-astra"
+    ]
   }
 }

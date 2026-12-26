@@ -385,7 +385,8 @@ historical receipts.
 
 Which mode a read-only codex key lane really runs is decided in
 `Invoke-Lane.ps1` (`$windowsSandbox`): when the codex pin is in force
-(`pinState=PINNED`) it is the pin's mode, `windowsSandbox` in
+(`pinState=PINNED`, or `PINNED_PREVIOUS` on a host that has only the pin's
+`previous` install, 0.160.1) it is that entry's mode, `windowsSandbox` in
 `tools/coordination/codex-pin.json` (`elevated` for 0.168.0); the
 **unelevated** mode (PR #329) is only the fallback for a lane that is not
 pinned (including `PIN_MODEL_UNPROBED`: the pin's `probedModels` do not list
