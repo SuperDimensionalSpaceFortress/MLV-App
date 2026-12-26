@@ -2396,8 +2396,11 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         self.assertLessEqual(t1["staleAfterSec"], 900, "the ticket's lifetime must not grow with the wait")
         time.sleep(4.0)
         t2 = ticket()
-        self.assertNotEqual(t1["heartbeatUtc"], t2["heartbeatUtc"], "the wait refreshed no heartbeat: a long cooldown outlives its ticket")
+        self.assert_the_wait_beat(t1, t2)
         p.wait(timeout=180)
+
+    def assert_the_wait_beat(self, t1: dict, t2: dict) -> None:
+        self.assertNotEqual(t1["heartbeatUtc"], t2["heartbeatUtc"], "the wait refreshed no heartbeat: a long cooldown outlives its ticket")
 
     # ---- CI-FLAKE-VENUE-FIFO-TICKET-READ-SHARING-1: the reader of a ticket that its live owner replaces (hosted job 159515497237: PermissionError on the test above's one read) ----
 
@@ -2408,29 +2411,19 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         return f
 
     def hold_with_no_share(self, f: Path):
-        """Open f with FileShare.None and return the call that lets it go. A real sharing violation for every other open until then, with no timing in it."""
-        import ctypes
-        from ctypes import wintypes
-        k = ctypes.WinDLL("kernel32", use_last_error=True)
-        k.CreateFileW.restype, k.CreateFileW.argtypes = wintypes.HANDLE, [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-        k.CloseHandle.argtypes = [wintypes.HANDLE]
-        h = k.CreateFileW(str(f), 0x80000000, 0, None, 3, 0, None)   # GENERIC_READ, share nothing, OPEN_EXISTING
-        self.assertNotIn(h, (None, wintypes.HANDLE(-1).value), f"the hold did not open: {ctypes.get_last_error()}")
-        held = [h]
-        def let_go() -> None:
-            if held:
-                k.CloseHandle(held.pop())
-        self.addCleanup(let_go)
+        """f held open with share mode 0 until release(): a real sharing violation for every other open, with no timing in it."""
+        hold = self.lease.ExclusiveHold(f)
+        self.addCleanup(hold.release)
         with self.assertRaises(PermissionError):   # the hold bites: the single read of the base meets it for certain
             f.read_text(encoding="utf-8")
-        return let_go
+        return hold
 
     def test_a_ticket_held_for_a_moment_is_read_again(self) -> None:
-        let_go, naps = self.hold_with_no_share(self.a_ticket_file()), []
+        hold, naps = self.hold_with_no_share(self.a_ticket_file()), []
         def sleep(sec: float) -> None:   # the holder lets go only after the first read was refused
             naps.append(sec)
-            let_go()
-        self.assertEqual(read_one_ticket(self.ticket_dir, sleep=sleep), {"phase": "cooldown"})
+            hold.release()
+        self.assertEqual(read_one_ticket(self.ticket_dir, clock=lambda: 0.0, sleep=sleep), {"phase": "cooldown"})
         self.assertEqual(len(naps), 1)
 
     def test_a_ticket_held_past_the_limit_raises_the_sharing_violation(self) -> None:
@@ -2449,7 +2442,15 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
                 f.unlink()
                 self.a_ticket_file('{"phase": "waiting"}', name="0000000000000000102-p1-1")
             return f.read_text(encoding="utf-8")
-        self.assertEqual(read_one_ticket(self.ticket_dir, sleep=lambda sec: None, read=read), {"phase": "waiting"})
+        self.assertEqual(read_one_ticket(self.ticket_dir, clock=lambda: 0.0, sleep=lambda sec: None, read=read), {"phase": "waiting"})
+
+    def test_only_a_later_heartbeat_of_the_same_cooldown_ticket_counts_as_one(self) -> None:
+        # adversary A2 on b6b1c9a1: a second read made again after the wait's end finds the flip to waiting (it writes a new heartbeatUtc too), or the ticket taken anew after a loss: neither is a heartbeat
+        t1 = {"phase": "cooldown", "heartbeatUtc": "2026-12-26T20:00:00Z", "nonce": "a"}
+        self.assert_the_wait_beat(t1, {**t1, "heartbeatUtc": "2026-12-26T20:00:01Z"})
+        for name, t2 in (("no beat", t1), ("the flip to waiting", {**t1, "phase": "waiting", "heartbeatUtc": "2026-12-26T20:00:14Z"}), ("a new ticket", {**t1, "nonce": "b", "heartbeatUtc": "2026-12-26T20:00:05Z"})):
+            with self.subTest(name), self.assertRaises(AssertionError):
+                self.assert_the_wait_beat(t1, t2)
 
     def test_every_other_ticket_fault_is_raised_at_once(self) -> None:
         def no_sleep(sec: float) -> None:
@@ -2478,14 +2479,22 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
 
     def test_the_ticket_read_limit_holds_for_every_hold_read_and_sleep_time(self) -> None:
         # A fake clock in whole ms. A hold that ends inside the limit is always read, however slow the refused reads and the sleeps are; a longer one is given up on only after a read that started at or
-        # past the limit, and that read is the last.
-        self.a_ticket_file()
+        # past the limit, and that read is the last (adversary A1 on b6b1c9a1: with a slow LISTING a second one followed it).
+        now, list_ms = [0], 0
+        class Listing:   # the ticket folder: its listing takes list_ms
+            @staticmethod
+            def exists() -> bool:
+                return True
+            @staticmethod
+            def glob(pattern: str) -> list:
+                now[0] += list_ms
+                return ["the ticket"]
         for exc in (PermissionError(13, "as open() raises it: no winerror"), PermissionError(13, "x", "f", 32), PermissionError(13, "x", "f", 5), FileNotFoundError(2, "gone")):
             for limit in (0, 40, 5000):
                 holds = sorted({*range(0, 6001, 250), *(max(0, limit + d) for d in (-51, -50, -1, 0, 1, 50, 51))})
-                for read_ms, late_ms, hold in ((r, s, h) for r in (0, 10, 300, 3000) for s in (0, 50, 2000) for h in holds):
-                    now, starts = [0], []
-                    def read(f: Path) -> str:
+                for list_ms, read_ms, late_ms, hold in ((n, r, s, h) for n in (0, 30, 300) for r in (0, 10, 300, 3000) for s in (0, 50, 2000) for h in holds):
+                    now[0], starts = 0, []
+                    def read(f: str) -> str:
                         starts.append(now[0])
                         now[0] += read_ms
                         if starts[-1] < hold:
@@ -2494,17 +2503,17 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
                     def sleep(sec: float) -> None:
                         now[0] += round(sec * 1000) + late_ms
                     try:
-                        got = read_one_ticket(self.ticket_dir, limit_sec=limit / 1000, clock=lambda: now[0] / 1000, sleep=sleep, read=read)
+                        got = read_one_ticket(Listing, limit_sec=limit / 1000, clock=lambda: now[0] / 1000, sleep=sleep, read=read)
                     except type(exc):
                         got = None
-                    case = f"{exc!r} limit={limit} read={read_ms} late={late_ms} hold={hold} starts={starts[-3:]} end={now[0]}"
+                    case = f"{exc!r} limit={limit} list={list_ms} read={read_ms} late={late_ms} hold={hold} starts={starts[-3:]} end={now[0]}"
                     self.assertEqual(got is not None, starts[-1] >= hold, case)
                     if hold <= limit:
                         self.assertIsNotNone(got, case)
                     if got is None:
                         self.assertGreaterEqual(starts[-1], limit, case)
                     self.assertTrue(all(s < limit for s in starts[:-1]), case)
-                    self.assertLessEqual(now[0], limit + 2 * read_ms + late_ms, case)
+                    self.assertLessEqual(now[0], limit + list_ms + 2 * read_ms + late_ms, case)
 
     def test_the_ticket_is_never_removed_by_unbounded_io_on_a_deadline_bound_path(self) -> None:
         # adversary A1 (r3 pass 1): Close-BatchTicket ran Remove-VenueTicket inline in the input-guard refusal and the DEADLINE break, ahead of the bounded release and the typed refusal;
