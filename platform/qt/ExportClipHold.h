@@ -99,6 +99,19 @@ std::function<void( const typename Sampler::Result & )> heldSamplerLanding( look
     };
 }
 
+// The same with a report of every delivered result, at once: a result that never lands is still on record.
+template <typename Sampler, typename Arrived, typename Landing>
+std::function<void( const typename Sampler::Result & )> heldSamplerLanding( look_assist_pump::AnalysisPump &pump,
+                                                                            const Sampler &sampler, Arrived arrived, Landing landing )
+{
+    const auto held = heldSamplerLanding( pump, sampler, landing );
+    return [arrived, held]( const typename Sampler::Result &result )
+    {
+        arrived( result );
+        held( result );
+    };
+}
+
 constexpr int kBaselineRetryMs = 3000;
 
 // One wait of Look Assist for a settled baseline frame. `due` then asks for one more render and waits again, or gives the

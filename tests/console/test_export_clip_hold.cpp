@@ -186,6 +186,38 @@ TEST(ExportClipHold, AResultHeldByASessionThatMeetsTheExportRunsOnceAfterItWitho
     ASSERT_TRUE( pump.releaseExternalHold().isEmpty() );
 }
 
+// The sampler's record names every delivered result (LookAssistSamplerProcessWiring), also one that was held and never lands.
+TEST(ExportClipHold, AHeldSamplerResultIsOnRecordWhenItArrives)
+{
+    struct FakeSampler
+    {
+        struct Result
+        {
+            uint64_t generation;
+        };
+        uint64_t current = 1;
+        uint64_t generation() const { return current; }
+    } sampler;
+    AnalysisPump pump;
+    bool exportInProgress = false;
+    int recorded = 0;
+    int landed = 0;
+    const auto deliver = export_clip_hold::heldSamplerLanding( pump, sampler,
+        [&recorded]( const FakeSampler::Result & ) { ++recorded; },
+        [&landed]( const FakeSampler::Result & ) { ++landed; } );
+    export_clip_hold::DialogHold hold( pump, exportInProgress );
+    deliver( FakeSampler::Result{ 1 } );
+    ASSERT_EQ( 1, recorded );
+    ASSERT_EQ( 0, landed );
+    sampler.current = 2;   // another clip, or a cancel, before the held result comes back
+    export_clip_hold::runHeld( hold.release() );
+    ASSERT_EQ( 1, recorded );
+    ASSERT_EQ( 0, landed );
+    deliver( FakeSampler::Result{ 2 } );
+    ASSERT_EQ( 2, recorded );
+    ASSERT_EQ( 1, landed );
+}
+
 // Case 4: a clip change does what MainWindow does before it frees the clip: beginMutation, then wait for the borrowers.
 TEST(ExportClipHold, TheClipCannotBeFreedWhileTheExportJobReadsIt)
 {

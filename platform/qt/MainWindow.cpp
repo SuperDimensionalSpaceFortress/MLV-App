@@ -27530,10 +27530,13 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
         std::move( job ),
         this,
         export_clip_hold::heldSamplerLanding( m_lookAssistPump, m_dynamicLookAssistSampler,
+            [this]( const DynamicLookAssistSampler::Result &result )
+            {
+                logInteractionEvent( QStringLiteral("look_assist.dynamic.sampler"), result.recordFields() );
+            },
             [this, launchExp, launchTemp, launchTint, cutIn0, cutOut0, sampledDeadline, sampledAnchor, sampledTarget,
              sampledTicket, savedCurve, totalFrames, sampledSourceStamp, sampledRequireSourceIdentity]( const DynamicLookAssistSampler::Result &result )
         {
-            logInteractionEvent( QStringLiteral("look_assist.dynamic.sampler"), result.recordFields() );
             const auto resumeIfWaiting = [this]( const void *identity )
             {
                 clearLookAssistProgress();
