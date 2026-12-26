@@ -71,10 +71,16 @@ def _q(value: object) -> str:
 
 
 def _pwsh(script: str, *, timeout: int = 120) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
-        capture_output=True, text=True, timeout=timeout,
-    )
+    # The output goes to files, not pipes: after a timeout Windows' subprocess.run reads a pipe to its end with no limit,
+    # and a child the script started holds that pipe open for as long as it lives.
+    with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
+        proc = subprocess.run(
+            [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+            stdout=out, stderr=err, timeout=timeout,
+        )
+        out.seek(0)
+        err.seek(0)
+        return subprocess.CompletedProcess(proc.args, proc.returncode, out.read(), err.read())
 
 
 def src_slice(src: str, start: str, end: str, skip: int = 0) -> str:
@@ -876,7 +882,9 @@ def _loop_verdict(line: str, window: float, launch_only: bool = False, gate: Pat
     proc = _pwsh(f"$ErrorActionPreference = 'Stop'; . {_q(gate)}; "
                  + _verdict_statement(line, window, launch_only, clip_frames, nonce, require_window_stop), timeout=_row_limit(timeout))
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    return json.loads(proc.stdout)
+    verdict = json.loads(proc.stdout)
+    assert isinstance(verdict, dict), f"the row gave no verdict object: {proc.stdout!r}"
+    return verdict
 
 
 # CI-UBUNTU-PLAY-GATE-CLASS-COST-1: what a table of rows costs is the pwsh starts, one after another. Every row still has a
@@ -1172,9 +1180,13 @@ def _table_verdicts(gate: Path = GATE) -> list[tuple]:
 
 # CI-UBUNTU-PLAY-GATE-CLASS-COST-1 r2: the rows of a table run at the same time, so a verdict must not depend on anything one
 # row can hand another. This reads the gate's source (it never runs it): it finds the gate functions the row statement calls
-# and every gate function those call, and refuses in them, and in the file's top-level statements, anything that is not on the
-# lists of harmless commands, types and methods below. File access, waits, named mutexes and events and process starts are on
-# none of them; a new harmless name is added here by the change that needs it.
+# and every gate function those call, and refuses in them, and in the file's top-level statements and traps, anything that is
+# not on the lists of harmless commands, types and methods below. File access, waits, named mutexes and events and process
+# starts are on none of them; a new harmless name is added here by the change that needs it.
+# A name must also resolve to one thing only (sol A1 on a45015fcc): every function is defined once, at the top level, under a
+# Verb-Noun name; a variable called with & appears, in the whole file, only as `$x = { ... }` and as `& $x`; nothing binds a
+# variable by a name in a string (out-variable parameters, splatting, data statements, default parameter values). Code
+# outside the end block (clean, begin, process, param, using, #requires) is refused.
 _SHARES_NOTHING_CHECK = r"""
 param([string[]]$Gate, [string]$Statement)
 $ErrorActionPreference = 'Stop'
@@ -1193,8 +1205,42 @@ function Read-Source($ast) { $all = $ast.FindAll({ $true }, $true); return $all 
 $reports = foreach ($path in $Gate) {
     $tokens = $null; $errors = $null
     $file = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+    $refused = [System.Collections.Generic.List[string]]::new()
+    $everything = Read-Source $file
     $functions = @{}
-    foreach ($n in (Read-Source $file)) { if ($n -is "$L.FunctionDefinitionAst") { $functions[$n.Name] = $n } }
+    foreach ($n in $everything) {
+        if ($n -isnot "$L.FunctionDefinitionAst") { continue }
+        # A Verb-Noun name is one no alias has; an alias would run in the function's place.
+        if ($n.Name -notmatch '^[A-Za-z]+-[A-Za-z0-9]+$' -or $n.Parent -ne $file.EndBlock -or $functions.ContainsKey($n.Name)) {
+            $refused.Add("<file>: a function that is not defined once, at the top level, under a Verb-Noun name: $($n.Name)")
+        }
+        $functions[$n.Name] = $n
+    }
+    $called = @{}
+    foreach ($n in $everything) {
+        if ($n -is "$L.CommandAst" -and $n.InvocationOperator -eq 'Ampersand' -and $n.CommandElements[0] -is "$L.VariableExpressionAst") {
+            $called[($n.CommandElements[0].VariablePath.UserPath -replace '^.*:')] = $true
+        }
+    }
+    foreach ($n in $everything) {
+        $bad = $null
+        if ($n -is "$L.VariableExpressionAst") {
+            $name = $n.VariablePath.UserPath -replace '^.*:'
+            if ($n.Splatted) { $bad = 'splatting' }
+            elseif (@('ExecutionContext', 'PSCmdlet', 'PSDefaultParameterValues') -contains $name) { $bad = 'engine variable' }
+            elseif ($called.ContainsKey($name)) {
+                $parent = $n.Parent
+                $isDefinition = $parent -is "$L.AssignmentStatementAst" -and $parent.Left -eq $n -and $parent.Operator -eq 'Equals' -and
+                    $parent.Right -is "$L.CommandExpressionAst" -and $parent.Right.Expression -is "$L.ScriptBlockExpressionAst"
+                $isCall = $parent -is "$L.CommandAst" -and $parent.InvocationOperator -eq 'Ampersand' -and $parent.CommandElements[0] -eq $n
+                if (@('_', 'args', 'input', 'this', 'matches', 'foreach', 'switch', 'PSItem') -contains $name -or
+                    -not ($isDefinition -or $isCall)) { $bad = 'a called variable used any other way' }
+            }
+        } elseif ($n -is "$L.CommandParameterAst") {
+            if ($n.ParameterName -match '^(ov|ev|wv|iv|pv|outv|errorv|warningv|informationv|pi)') { $bad = 'out-variable parameter' }
+        } elseif ($n -is "$L.DataStatementAst") { $bad = 'data statement' }
+        if ($bad) { $refused.Add("<file>: ${bad}: $($n.Parent.Extent.Text)") }
+    }
     $call = [System.Management.Automation.Language.Parser]::ParseInput($Statement, [ref]$tokens, [ref]$errors)
     $roots = @(foreach ($n in (Read-Source $call)) {
             if ($n -is "$L.CommandAst" -and $n.GetCommandName() -and $functions.ContainsKey($n.GetCommandName())) { $n.GetCommandName() } })
@@ -1202,9 +1248,10 @@ $reports = foreach ($path in $Gate) {
     $seen = [ordered]@{}
     foreach ($name in $roots) { $seen[$name] = $true; $queue.Enqueue(@($name, $functions[$name])) }
     foreach ($s in $file.EndBlock.Statements) { if ($s -isnot "$L.FunctionDefinitionAst") { $queue.Enqueue(@('<top level>', $s)) } }
-    $refused = [System.Collections.Generic.List[string]]::new()
-    if ($file.UsingStatements.Count -gt 0 -or $file.ParamBlock -or $file.BeginBlock -or $file.ProcessBlock -or $file.DynamicParamBlock) {
-        $refused.Add('<top level>: a using statement, param block or named block')
+    foreach ($s in $file.EndBlock.Traps) { $queue.Enqueue(@('<top level>', $s)) }
+    if ($file.UsingStatements.Count -gt 0 -or $file.ParamBlock -or $file.BeginBlock -or $file.ProcessBlock -or $file.DynamicParamBlock -or
+        $file.CleanBlock -or $file.ScriptRequirements) {
+        $refused.Add('<top level>: a using statement, #requires, param block or named block')
     }
     while ($queue.Count -gt 0) {
         $where, $body = $queue.Dequeue()
@@ -1231,6 +1278,7 @@ $reports = foreach ($path in $Gate) {
                 } elseif ($command -eq 'New-Object') {
                     if ($n.CommandElements.Count -ne 2 -or $newObjects -notcontains $n.CommandElements[1].Extent.Text) { $bad = 'new object' }
                 } elseif ($cmdlets -notcontains $command) { $bad = 'command' }
+                elseif ($n.CommandElements.Count -ne 2 -or $n.CommandElements[1] -isnot "$L.ScriptBlockExpressionAst") { $bad = 'filter form' }
             } elseif ($n -is "$L.TypeExpressionAst" -or $n -is "$L.TypeConstraintAst") {
                 if ($types -notcontains $n.TypeName.FullName) { $bad = 'type' }
             } elseif ($n -is "$L.InvokeMemberExpressionAst") {
@@ -1310,11 +1358,43 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
             "a built script block": (verdict, "& ([scriptblock]::Create('1'))"),
             "a top-level read": ("\nfunction Get-GuiSmokeLoopVerdict {", "$script:seen = Get-Content fixture.ready"),
         }
-        mutants = []
+        # sol A1 on a45015fcc: a variable called with & could be bound again, by name, after its script block was written.
+        block = "$review = { $false }; "
+        call = "; & $review -LiteralPath fixture.ready"
+        mutations.update({
+            "foreach rebinds a called block": (verdict, block + "foreach ($review in @('Test-Path')) { }" + call),
+            "a parameter rebinds a called block": (verdict, block + "$x = { param($review) & $review }; $null = & $x 'Test-Path'"),
+            "a scoped assignment rebinds a called block": (verdict, block + "$script:review = 'Test-Path'" + call),
+            "an out-variable rebinds a called block": (
+                verdict, block + "$null = @('Test-Path') | Where-Object { $true } -OutVariable review" + call),
+            "a gate function's out-variable": (
+                verdict, block + "$null = Test-GuiSmokeIntegerLiteral -Text '1' -ov review" + call),
+            "a splatted common parameter": (
+                verdict, "$common = @{ OutVariable = 'x' }; $null = Test-GuiSmokeIntegerLiteral -Text '1' @common"),
+            "a data statement": (verdict, "data review { 'Test-Path' }"),
+            "default parameter values": (verdict, "$PSDefaultParameterValues = @{ 'Where-Object:OutVariable' = 'x' }"),
+        })
+        mutated_sources = {}
         for name, (needle, added) in mutations.items():
             self.assertEqual(source.count(needle), 1, f"mutation anchor not unique or vanished: {name}")
-            mutants.append(self.tmp_gate(source.replace(needle, f"\n    {added}{needle}")))
-        for name, report in zip(mutations, self._shared_state_reports(mutants), strict=True):
+            mutated_sources[name] = source.replace(needle, f"\n    {added}{needle}")
+        read = "$null = [IO.File]::ReadAllText('fixture.ready')"
+        self.assertEqual(source.count(helper), 1)
+        # sol A1 and A2 on a45015fcc: a name resolved to the wrong definition, and code outside the scanned blocks.
+        mutated_sources.update({
+            "a later nested definition hides the live one": (
+                source.replace(helper, f"\n    {marker}{helper}")
+                + "\nfunction Unused-GuiSmokeShadow { function Test-GuiSmokeIntegerLiteral { param($Text) $true } }\n"),
+            "a scoped function shadows an allowed cmdlet": source + f"\nfunction script:Where-Object {{ {read} }}\n",
+            "a clean block": f"end {{\n{source}\n}}\nclean {{ {read} }}\n",
+            "a trap": source + f"\ntrap {{ {read}; continue }}\n",
+            "a required module": "#requires -Modules NoSuchGateModule\n" + source,
+            # An alias outranks a function of the same name: `gc` here would run Get-Content, not the function scanned.
+            "a function an alias outranks": (
+                source.replace(verdict, f"\n    $null = gc fixture.ready{verdict}") + "\nfunction gc { $true }\n"),
+        })
+        mutants = [self.tmp_gate(text) for text in mutated_sources.values()]
+        for name, report in zip(mutated_sources, self._shared_state_reports(mutants), strict=True):
             with self.subTest(name):
                 self.assertTrue(report["refused"], f"mutation '{name}' survived the check")
 
@@ -1422,6 +1502,50 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired):
             _loop_verdicts([dict(line=_summary_line(), window=24)], mutated, row_timeout=5)
         self.assertLess(time.monotonic() - started, 40)
+
+    def test_a_timed_out_row_is_not_held_open_by_a_child_it_started(self) -> None:
+        # sol A3 on a45015fcc: on a timeout Windows read the row's pipes to their end, and a child the row had started
+        # kept them open for as long as it lived, so no row of the table was reported before then.
+        holder = (f"Start-Process -NoNewWindow -Wait -FilePath {_q(PWSH)} -ArgumentList "
+                  "'-NoLogo','-NoProfile','-NonInteractive','-Command','\"Start-Sleep -Seconds 60\"'")
+        started = time.monotonic()
+        rows = _pwsh_each([holder, "1"], timeout=10)
+        self.assertLess(time.monotonic() - started, 45)
+        self.assertIsInstance(rows[0][1], subprocess.TimeoutExpired, rows[0])
+        self.assertEqual(rows[1][0].stdout.strip(), "1", rows[1])
+
+    def test_no_child_holding_the_output_can_stretch_a_row_past_its_limit(self) -> None:
+        # The same bound swept over every limit, row duration and child lifetime, with no process and no sleep: the
+        # stand-in waits the way CPython does, which reads a PIPE to its end (that is, until the child lets go).
+        clock = []
+
+        def cpython(args, *, timeout, capture_output=False, stdout=None, stderr=None, **_options):
+            piped = capture_output or subprocess.PIPE in (stdout, stderr)
+            takes, held = (float(part) for part in args[-1].split())
+            waited = max(takes, held) if piped else takes
+            if waited > timeout:
+                clock.append(max(timeout, held) if piped else timeout)
+                raise subprocess.TimeoutExpired(args, timeout)
+            clock.append(waited)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        seconds = [0, 0.001, 4.999, 5, 5.001, 30, 119.999, 120, 120.001, 130, 3600]
+        with mock.patch.object(subprocess, "run", cpython):
+            for limit in (0.001, 5, 119.999, 120):
+                for takes in seconds:
+                    for held in seconds:
+                        clock.clear()
+                        _settled(lambda: _pwsh(f"{takes} {held}", timeout=limit))
+                        self.assertEqual(clock, [min(takes, limit)], (limit, takes, held))
+
+    def test_a_row_whose_output_is_not_one_verdict_object_is_refused(self) -> None:
+        # sol A4 on a45015fcc: a zero exit with `null` or a list was handed on as a verdict.
+        for text in ("null", "[]", "1", '"x"'):
+            def stand_in(script: str, *, timeout: float = 120) -> subprocess.CompletedProcess:
+                return subprocess.CompletedProcess([], 0, text, "")
+            with self.subTest(text), mock.patch(f"{__name__}._pwsh", stand_in):
+                with self.assertRaises(AssertionError):
+                    _loop_verdict("", 24)
 
     def test_a_table_row_that_gives_no_verdict_is_refused(self) -> None:
         source = GATE.read_text(encoding="utf-8")
