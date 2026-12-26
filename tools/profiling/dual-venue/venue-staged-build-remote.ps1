@@ -137,10 +137,11 @@ try {
     $exit = $x::Call([Environment].GetMethod('Exit'), [Linq.Expressions.Expression[]]@($x::Constant(3)))
     $hardEnd = $x::Lambda([Threading.TimerCallback], $x::Block([Linq.Expressions.Expression[]]@($say, $exit)), [Linq.Expressions.ParameterExpression[]]@($x::Parameter([object], 'state'))).Compile()
     # counted from this script's start, not from here; the second timer only exits, 1 s later, for a report that blocks on a full stderr
-    $dueMs = [int][Math]::Max(0.0, $maxMs + 2000.0 - $clock.Elapsed.TotalMilliseconds)
-    $timer = [Threading.Timer]::new($hardEnd, $null, $dueMs, [Threading.Timeout]::Infinite)
+    # (each reads the clock as it is set, so a hold-up between the two moves neither end)
+    $dueIn = { param($AtMs) [int][Math]::Max(0.0, $AtMs - $clock.Elapsed.TotalMilliseconds) }
+    $timer = [Threading.Timer]::new($hardEnd, $null, (& $dueIn ($maxMs + 2000.0)), [Threading.Timeout]::Infinite)
     $exitOnly = $x::Lambda([Threading.TimerCallback], $exit, [Linq.Expressions.ParameterExpression[]]@($x::Parameter([object], 'state'))).Compile()
-    $lastTimer = [Threading.Timer]::new($exitOnly, $null, $dueMs + 1000, [Threading.Timeout]::Infinite)
+    $lastTimer = [Threading.Timer]::new($exitOnly, $null, (& $dueIn ($maxMs + 3000.0)), [Threading.Timeout]::Infinite)
     if ([string]::IsNullOrWhiteSpace([string]$rq.expectedHost) -or -not [string]::Equals([string]$rq.expectedHost, [Environment]::MachineName, [StringComparison]::OrdinalIgnoreCase)) { & $stop 'ERROR' "wrong host: this is $([Environment]::MachineName)" '' }
     $agentRoot = [string]$rq.agentRoot
     if ($agentRoot -cnotmatch '^[A-Za-z]:\\') { & $stop 'ERROR' 'agentRoot is not a local drive path' '' }

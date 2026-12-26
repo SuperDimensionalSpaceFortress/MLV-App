@@ -1011,7 +1011,7 @@ function Resolve-VenueBuildCheckRoute {
     }
     if (-not $SeamPath -and $AgentShare) {
         # (as the file system reads them: `\\bachelor\mlv-agent\.` is the venue's own share)
-        $norm = { param($S) $t = ([string]$S).Replace('/', '\'); try { $t = [IO.Path]::GetFullPath($t) } catch { }; $t.TrimEnd('\') }
+        $norm = { param($S) $t = ([string]$S).Replace('/', '\') -replace '^\\\\[?.]\\UNC\\', '\\'; try { $t = [IO.Path]::GetFullPath($t) } catch { }; $t.TrimEnd('\') }
         if (-not [string]::Equals((& $norm $AgentShare), (& $norm $entry.agentShare), [StringComparison]::OrdinalIgnoreCase)) { $out.route = 'share'; $out.reason = 'agent-share-override' }
     }
     [pscustomobject]$out
@@ -1055,7 +1055,10 @@ function Invoke-VenueBuildCheckSsh {
         [Parameter(Mandatory)][Diagnostics.Stopwatch]$Clock, [Parameter(Mandatory)][double]$EndSec)
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $startSec = 0.0; $limitSec = 0.0   # the call's start and length on the caller's clock (endSec: where the whole check must have ended)
-    $end = { param($State, $Kind, $Detail) [pscustomobject]@{ state = $State; kind = $Kind; detail = "kind=$Kind $(([string]$Detail) -replace '\s+', ' ')".Trim(); answer = $null; bytes = $null; wallMs = [long]$sw.ElapsedMilliseconds; endSec = $startSec + $limitSec } }
+    $end = { param($State, $Kind, $Detail)
+        # an answer (whole, or busy) that is only judged after the limit is no answer in time either
+        if ($State -cne 'BUILD_CHECK_NO_ANSWER' -and (& $now) -gt $startSec + $limitSec) { $State = 'BUILD_CHECK_NO_ANSWER'; $Kind = 'timeout'; $Detail = "the answer was only judged after the call's limit of $([Math]::Round($limitSec, 1)) s" }
+        [pscustomobject]@{ state = $State; kind = $Kind; detail = "kind=$Kind $(([string]$Detail) -replace '\s+', ' ')".Trim(); answer = $null; bytes = $null; wallMs = [long]$sw.ElapsedMilliseconds; endSec = $startSec + $limitSec } }
     $no = { param($Kind, $Detail) & $end 'BUILD_CHECK_NO_ANSWER' $Kind $Detail }
     $b64 = { param($S) [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes([string]$S)) }
     $now = { Get-VenueBuildCheckSec -Clock $Clock }
@@ -1064,7 +1067,8 @@ function Invoke-VenueBuildCheckSsh {
     $room = $EndSec - (& $now)
     if (-not ($room -ge $script:VenueBuildCheckMinSec)) { return (& $noRoom $room) }
     # read before the call's limit is measured, so a slow read is never spent out of the call's own limit
-    try { $scriptB64 = & $b64 ([IO.File]::ReadAllText($script:VenueBuildCheckRemoteScript)) } catch { return (& $no 'launch' "the remote script could not be read: $($_.Exception.Message)") }
+    try { $scriptB64 = & $b64 ([IO.File]::ReadAllText($script:VenueBuildCheckRemoteScript)) }
+    catch { $why = $_.Exception.Message; $room = $EndSec - (& $now); if (-not ($room -ge $script:VenueBuildCheckMinSec)) { return (& $noRoom $room) }; return (& $no 'launch' "the remote script could not be read: $why") }
     $startSec = & $now; $left = $EndSec - $startSec; $sw.Restart()
     if (-not ($left -ge $script:VenueBuildCheckMinSec)) { return (& $noRoom $left) }
     # the whole call, the end of its process tree included, fits in $limitSec; the wait for the answer ends the tail before that
@@ -1077,13 +1081,16 @@ function Invoke-VenueBuildCheckSsh {
         maxSec = [int][Math]::Max(1.0, [Math]::Floor($limitSec - $script:VenueBuildCheckReserveSec)) }
     $line = "& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$scriptB64')))) -Request '$(& $b64 ($request | ConvertTo-Json -Compress -Depth 4))'`n"
     $leftMs = { param($Sec) [int][Math]::Max(0.0, ($startSec + $Sec - (& $now)) * 1000.0) }
-    $p = $null; $text = ''; $ot = $null; $et = $null; $killTried = $false
+    $p = $null; $text = ''; $ot = $null; $et = $null; $killTried = $false; $ending = @{ kill = $null }
+    # Kill(tree) on a pool thread: it looks at every process of the machine and can take longer than the wait it is given (a compiled delegate, as a script block has no runspace there)
+    $x = [Linq.Expressions.Expression]
+    $killTree = { [Threading.Tasks.Task]::Run([Action]($x::Lambda([Action], $x::Call($x::Constant($p), [Diagnostics.Process].GetMethod('Kill', [type[]]@([bool])), [Linq.Expressions.Expression[]]@($x::Constant($true))), [Linq.Expressions.ParameterExpression[]]@()).Compile())) }
     # Ends the process tree, in 2 s and inside $limitSec, and says what is proven: ended = the kill failed for none of its processes, the root is gone and nothing holds its output open. Kill(tree)
     # reaches the children of a root that already exited too (one that holds the output open is what is waited for then), so it is never skipped for an exited root.
     $endTree = {
         $kc = [Diagnostics.Stopwatch]::StartNew(); $ended = $false; $endWhy = 'it had not ended 2 s after the kill'
         $killMs = { [int][Math]::Max(0.0, [Math]::Min(2000.0 - $kc.Elapsed.TotalMilliseconds, (& $leftMs $limitSec))) }
-        try { $p.Kill($true); $ended = $p.WaitForExit((& $killMs)) -and [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($ot, $et), (& $killMs)) } catch { $endWhy = $_.Exception.Message }
+        try { $ending.kill = & $killTree; $ended = $ending.kill.Wait((& $killMs)) -and $p.WaitForExit((& $killMs)) -and [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($ot, $et), (& $killMs)) } catch { $endWhy = $_.Exception.Message }
         $(if ($ended) { 'its process tree was ended' } else { "its process tree may still run: $endWhy" })
     }
     try {
@@ -1116,10 +1123,11 @@ function Invoke-VenueBuildCheckSsh {
         if ($null -ne $p) {
             # (a caller that stopped this pipeline; there is no wait here, so nothing is added to the limit)
             try { if (-not $killTried -and -not $p.HasExited) { $p.Kill($true) } } catch { }
-            try { $p.Dispose() } catch { }
+            # (a kill still at work keeps its process object)
+            try { if ($null -eq $ending.kill -or $ending.kill.IsCompleted) { $p.Dispose() } } catch { }
         }
     }
-    $tag = 'VENUE_STAGED_BUILD_REMOTE '
+    $tag ='VENUE_STAGED_BUILD_REMOTE '
     $tagged = @($text -split "`r?`n" | Where-Object { $_.StartsWith($tag, [StringComparison]::Ordinal) })
     if ($tagged.Count -eq 0) { return (& $no 'no-line' 'the answer carries no VENUE_STAGED_BUILD_REMOTE line') }
     if ($tagged.Count -gt 1) { return (& $no 'two-lines' "the answer carries $($tagged.Count) VENUE_STAGED_BUILD_REMOTE lines") }
@@ -1144,7 +1152,7 @@ function Invoke-VenueBuildCheckSsh {
     if ((@($a.busyChecks | ForEach-Object { "$($_.at)=$($_.state)" }) -join ' ') -cne $wantChecks) { return (& $no 'busy-unknown' 'the answer does not show an idle venue at every busy test') }
     if ([string]$a.manifest.name -cne $ManifestName -or [string]$a.manifest.state -cnotin @('OK', 'MISSING')) { return (& $no 'file-entry' "the manifest entry is not one of $ManifestName") }
     $files = @($a.files)
-    $r =& $end 'OK' 'ok' ''; $r.answer = $a
+    $r =& $end 'OK' 'ok' ''; if ($r.state -cne 'OK') { return $r }; $r.answer = $a
     if ([string]$a.manifest.state -ceq 'MISSING') {
         if ($files.Count) { return (& $no 'file-entry' 'the answer names files of a build whose manifest is missing') }
         return $r

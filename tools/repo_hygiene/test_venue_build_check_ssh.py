@@ -352,17 +352,18 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
                         self.assertTrue(vlb._wait_pid_gone(int(pid), 5), f"pid {pid} outlived the call")
 
     def test_a2_a_tree_that_outlives_the_kill_is_never_said_to_have_ended_and_the_wait_for_it_stays_in_the_limit(self) -> None:
-        # the module with its kills taken out, as a kill that fails or has no effect: the root (hang) or only its child (orphan) is still there
+        # the module with its kills replaced: by nothing, as a kill that fails or has no effect (the root, hang, or only its child, orphan, is still there), or by one that takes 4 s
         tree = self.case / "tree" / "profiling"
         shutil.copytree(DV.parent, tree)
         module = tree / "dual-venue" / MODULE.name
         text = module.read_text(encoding="utf-8")
         start, stop = text.index("function Invoke-VenueBuildCheckSsh"), text.index("function Get-VenueArtifactProblem")
-        body = text[start:stop].replace("$p.Kill($true)", "[void]$p")
-        self.assertNotEqual(body, text[start:stop])
-        module.write_text(text[:start] + body + text[stop:], encoding="utf-8")
-        for mode in ("hang", "orphan"):
-            with self.subTest(mode):
+        for mode, on_pool, in_line in (("hang", "[Threading.Tasks.Task]::CompletedTask", "[void]$p"), ("orphan", "[Threading.Tasks.Task]::CompletedTask", "[void]$p"),
+                                       ("hang", "[Threading.Tasks.Task]::Delay(4000)", "[Threading.Thread]::Sleep(4000)")):
+            with self.subTest(mode, kill=on_pool):
+                body = text[start:stop].replace("& $killTree", on_pool).replace("$p.Kill($true)", in_line)
+                self.assertNotEqual(body, text[start:stop])
+                module.write_text(text[:start] + body + text[stop:], encoding="utf-8")
                 (self.case / "ssh-calls.jsonl").unlink(missing_ok=True)
                 got = self.call(mode, module=module, limits={"VenueBuildCheckWallSec": 8.0, "VenueBuildCheckReserveSec": 2.0}, pidsFile=str(self.case / "ssh-calls.jsonl.pids"))
                 self.assert_no_answer(got, "timeout")
@@ -385,25 +386,28 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
         # with a remote script that cannot be read, a budget already spent is still said to be that: a busy venue's repeat keeps its answer by it
         for q, r in zip(points, self.on_clock(points, seam, str(self.case / "no-such-script.ps1"))):
             with self.subTest("unreadable script", **q):
-                asked = q["to"] if q["read"] == 1 else q["at"]
+                asked = q["to"] if q["read"] <= 2 else q["at"]   # (the second read comes after the failed read of the script)
                 self.assertEqual(r["kind"], "launch" if q["end"] - asked >= 25.0 else "no-room", r)
                 self.assertEqual("the remote script could not be read" in r["detail"], r["kind"] == "launch", r)
 
     def test_a1_an_answer_first_seen_after_the_limit_is_no_answer(self) -> None:
-        # reads 1-3 come before the start, 4-6 bound the three waits, 7 is the look at the clock once the answer is whole
+        # reads 1-3 come before the start, 4-6 bound the three waits, 7 is the look at the clock once the answer is in, 8 the one when it was judged
         def points(reads: tuple[int, ...]) -> list[dict]:
             return [{"at": 0.0, "end": end, "to": limit + late, "read": read} for end, limit in ((40.0, 40.0), (330.0, 90.0)) for read in reads
-                    for late in ((-0.25, 0.0, 0.25, 10.0, 300.0) if read == 7 else (0.25, 10.0, 300.0))]
+                    for late in ((-0.25, 0.0, 0.25, 10.0, 300.0) if read >= 7 else (0.25, 10.0, 300.0))]
         late = lambda q: q["to"] > min(q["end"], 90.0)
         quick = write_seam(self.case, self.root, sshExe=os.path.join(os.environ["SystemRoot"], "System32", "cmd.exe"), sshArgs=["/d", "/c", "exit 0"])
         sweep = points((4, 5, 6, 7))
         for q, r in zip(sweep, self.on_clock(sweep, quick)):
             with self.subTest(**q):
                 self.assertEqual(r["kind"], "timeout" if late(q) else "no-line", r)   # (no-line: the answer was read)
-        whole = [q for q in points((7,)) if q["to"] - min(q["end"], 90.0) in (0.0, 0.25)]
-        for q, r in zip(whole, self.on_clock(whole, write_seam(self.case, self.root))):
-            with self.subTest("a whole answer", **q):
-                self.assertEqual(r["kind"], "timeout" if late(q) else "ok", r)
+        near = [q for q in points((7, 8)) if q["to"] - min(q["end"], 90.0) in (0.0, 0.25)]
+        for label, kind, arrange in (("a whole answer", "ok", lambda: None), ("no manifest there", "ok", self.manifest.unlink),
+                                     ("busy", "busy", lambda: (self.root / "running" / "j1.started.json").write_text("{}", encoding="utf-8"))):
+            arrange()
+            for q, r in zip(near, self.on_clock(near, write_seam(self.case, self.root))):
+                with self.subTest(label, **q):
+                    self.assertEqual(r["kind"], "timeout" if late(q) else kind, r)
 
     def test_a1_what_is_done_with_the_answer_ends_at_the_ssh_limit_too(self) -> None:
         # the caller has 330 s, the call 12 s: a read of the manifest facts that blocks for 20 s, and a caller held up past the limit before that read, are no answer
@@ -425,10 +429,11 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
                    "busyProcessNames": [IDLE_NAME], "maxSec": 5}
         b64 = lambda s: base64.b64encode(s.encode("utf-8")).decode()
 
-        def ends_after(case: tuple[float, str]) -> float | None:
-            delay, block = case
+        def ends_after(case: tuple[float, float, str]) -> float | None:
+            delay, between, block = case
             text = self.injected_text({"$timer = $null": "[Console]::Out.WriteLine('T0 ' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()); [Console]::Out.Flush()",
-                                       "$x = [Linq.Expressions.Expression]": f"[Threading.Thread]::Sleep({int(delay * 1000)})", "$m = & $readFile": block})
+                                       "$x = [Linq.Expressions.Expression]": f"[Threading.Thread]::Sleep({int(delay * 1000)})",
+                                       "$exitOnly = ": f"[Threading.Thread]::Sleep({int(between * 1000)})", "$m = & $readFile": block})
             p = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             try:
                 p.stdin.write(f"& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64(text)}')))) -Request '{b64(json.dumps(request))}'\n")
@@ -447,11 +452,11 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
                 p.stderr.close()
 
         sleeps, full = "[Threading.Thread]::Sleep(600000)", "[Console]::Error.Write([string]::new('x', 4194304))"
-        cases = {(0.0, sleeps): 7.0, (4.0, sleeps): 7.0, (6.5, sleeps): 7.0, (9.0, sleeps): 9.0, (0.0, full): 8.0}
+        cases = {(0.0, 0.0, sleeps): 7.0, (4.0, 0.0, sleeps): 7.0, (6.5, 0.0, sleeps): 7.0, (9.0, 0.0, sleeps): 9.0, (0.0, 0.0, full): 8.0, (0.0, 5.0, full): 8.0}
         with ThreadPoolExecutor(len(cases)) as pool:
             took = list(pool.map(ends_after, cases))
-        for (delay, block), want, sec in zip(cases, cases.values(), took):
-            with self.subTest(timer_set_after=delay, stderr_blocked=block == full):
+        for (delay, between, block), want, sec in zip(cases, cases.values(), took):
+            with self.subTest(timer_set_after=delay, second_timer_later_by=between, stderr_blocked=block == full):
                 self.assertIsNotNone(sec, "it never ended")
                 self.assertGreater(sec, want - 0.2)
                 self.assertLess(sec, want + 3.5)
@@ -586,8 +591,9 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
         own = "\\\\venue-host.invalid\\build-share"
         table = self.case / "venues.json"
         table.write_text(json.dumps({"venues": {"bachelor": {"agentShare": own, "agentRoot": "C:\\a", "expectedHost": "B", "stagedBuildCheck": {"route": "ssh", "sshHost": "b"}}}}), encoding="utf-8")
-        same = [own, own.upper(), own + "\\", own + "\\\\", own.replace("\\", "/"), own.replace("\\", "/") + "/", own + "\\.", own + "\\.\\", own + "\\sub\\..", own + "/./sub/../"]
-        other = [own + "\\sub", own + "\\.\\sub", own + "\\sub\\..\\sub2", own + "2", "\\\\other-host.invalid\\build-share", "C:\\build-share"]
+        same = [own, own.upper(), own + "\\", own + "\\\\", own.replace("\\", "/"), own.replace("\\", "/") + "/", own + "\\.", own + "\\.\\", own + "\\sub\\..", own + "/./sub/../",
+                "\\\\?\\UNC" + own[1:], "\\\\.\\UNC" + own[1:] + "\\.", "//?/unc/" + own[2:].replace("\\", "/")]
+        other = [own + "\\sub", own + "\\.\\sub", own + "\\sub\\..\\sub2", own + "2", "\\\\?\\UNC" + own[1:] + "\\sub", "\\\\other-host.invalid\\build-share", "C:\\build-share"]
         script = (f"Import-Module '{vlb.psq(MODULE)}' -Force -DisableNameChecking\nforeach ($s in ('{'|'.join(same + other)}' -split '\\|')) {{\n"
                   f"$r = Resolve-VenueBuildCheckRoute -Venue bachelor -TablePath '{vlb.psq(table)}' -AgentShare $s; \"ROW $s|$($r.route)|$($r.reason)\" }}")
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
@@ -835,7 +841,7 @@ class VenueBuildCheckBatchTests(vlb.VenueLeaseBatchLegPlanTests):
         tree = self.case / "tree" / "profiling"
         shutil.copytree(DV.parent, tree)
         self.plan_runner = tree / "dual-venue" / "Invoke-VenueLeaseBatch.ps1"
-        self.addCleanup(delattr, self, "plan_runner")
+        self.addCleanup(self.__dict__.pop, "plan_runner", None)
         text = self.plan_runner.read_text(encoding="utf-8")
         self.assertEqual(text.count(old), 1, old)
         self.plan_runner.write_text(text.replace(old, new), encoding="utf-8")
@@ -849,13 +855,19 @@ class VenueBuildCheckBatchTests(vlb.VenueLeaseBatchLegPlanTests):
 
     def test_a15_the_open_guards_ssh_time_counts_from_the_opens_result_and_ends_before_the_agents_idle_bound(self) -> None:
         # the running agent releases an idle lease after 38 s; less -ProbeIdleMarginSec 5 and the 10 s spent since the result, 23 s are left: under the 25 s a call needs
-        self.patched_runner("        $b.openOutcome = $op.outcome\n", "        $b.openOutcome = $op.outcome; Start-Sleep -Seconds 10\n")
-        r = self.ssh_run(self.one_item(), "pass", "-ProbeIdleMarginSec", "5", FAKE_IDLE_SEC="38")
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn("reason=BUILD_CHECK_NO_ANSWER ", r.stderr)
-        self.assertIn("kind=no-room ", r.stderr)
-        self.assertEqual(len(ssh_calls(self.case)), 2, "no call in the open guard")
-        self.assertEqual([k.split(":")[0] for k in self.kinds()], ["OPEN", "CLOSE"])
+        # (the second hold-up is around the one read of the guard's clock that places the end, so between it and the read of the time since the result)
+        read = "$openGuard.clock.Elapsed.TotalSeconds"
+        for label, old, new in (("before the guard", "        $b.openOutcome = $op.outcome\n", "        $b.openOutcome = $op.outcome; Start-Sleep -Seconds 10\n"),
+                                ("between the two clock reads", read, f"(& {{ Start-Sleep -Seconds 5; {read}; Start-Sleep -Seconds 5 }})")):
+            with self.subTest(label):
+                self.fresh()
+                self.patched_runner(old, new)
+                r = self.ssh_run(self.one_item(), "pass", "-ProbeIdleMarginSec", "5", FAKE_IDLE_SEC="38")
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("reason=BUILD_CHECK_NO_ANSWER ", r.stderr)
+                self.assertIn("kind=no-room ", r.stderr)
+                self.assertEqual(len(ssh_calls(self.case)), 2, "no call in the open guard")
+                self.assertEqual([k.split(":")[0] for k in self.kinds()], ["OPEN", "CLOSE"])
 
     def test_a17_the_share_route_is_said_and_makes_no_ssh_call(self) -> None:
         for label, extra, reason in (("setting", True, "seam"), ("another agent share", False, "agent-share-override")):

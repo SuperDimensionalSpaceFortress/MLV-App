@@ -2954,7 +2954,8 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         # published ends it sooner: the lease is released at that bound, and a hash after it would run on a venue this batch no longer holds
         $sshIdle = Get-PublishedIdleBound $openLb.value
         $sshRoom = $(if ($sshIdle.state -ceq 'VALID') { [Math]::Min(90.0, [double]$sshIdle.sec - $ProbeIdleMarginSec) } else { 90.0 })
-        $openGuard.sshEndSec = $(if ($null -ne $openResultTs) { $sshRoom - [Diagnostics.Stopwatch]::GetElapsedTime($openResultTs).TotalSeconds + $openGuard.clock.Elapsed.TotalSeconds } else { 0.0 })
+        # (the guard's clock is read first: a hold-up between the two reads then only makes the end sooner)
+        $openGuard.sshEndSec = $(if ($null -ne $openResultTs) { $openGuard.clock.Elapsed.TotalSeconds + $sshRoom - [Diagnostics.Stopwatch]::GetElapsedTime($openResultTs).TotalSeconds } else { 0.0 })
         $openHit = Test-OpenOutputAlias
         $script:guardBudget = $null; $script:buildCheckLeaseId = ''
         # r10 (adversary-49bf0ddc.json A1): an admission or leaseBatch that is there but is not ONE object, or a leaseBatch object that names no usable lease for this token, may be
