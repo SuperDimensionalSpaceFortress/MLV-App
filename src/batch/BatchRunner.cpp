@@ -1435,6 +1435,9 @@ int BatchRunner::exportRenderedVideoFile(
             /* A prior Look Assist sample or cached result cannot attest to this frame. */
             if( requireForcedHq ) llrpResetLastRunTimingForCurrentThread();
             getMlvProcessedFrame16( mlvObject, frameIndex, frameBuffer, workerThreads );
+            /* Read once and before mlvFrameIsKnownBad (adversary 17af709f A2): a decoder thread may still mark the frame
+             * unreadable, and a second read could then contradict the first. */
+            const bool renderFailed = mlvLastFrameRenderFailed() != 0;
             if( requireForcedHq )
             {
                 const int dualIsoOutcome = llrpGetLastDualIsoOutcome();
@@ -1447,7 +1450,7 @@ int BatchRunner::exportRenderedVideoFile(
                 }
                 else if( action == FORCED_HQ_FRAME_STOP )
                 {
-                    if( !mlvLastFrameRenderFailed() ) /* a failed raw read never got to the merge: named just below */
+                    if( !renderFailed ) /* a failed raw read never got to the merge: named just below */
                     {
                         BatchLogger::err(QStringLiteral("[BATCH] ERROR: RENDER_DUAL_ISO_NOT_APPLIED clip=%1 frame=%2\n")
                             .arg(baseName, QString::number(frameIndex)));
@@ -1458,7 +1461,7 @@ int BatchRunner::exportRenderedVideoFile(
             }
             /* RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a frame whose render failed (no memory for the debayer or a buffer)
              * is black, not a picture: it refuses the clip the way a missing reconstruction does. */
-            if( mlvLastFrameRenderFailed() )
+            if( renderFailed )
             {
                 BatchLogger::err(QStringLiteral("[BATCH] ERROR: RENDER_FRAME_FAILED clip=%1 frame=%2\n")
                     .arg(baseName, QString::number(frameIndex)));

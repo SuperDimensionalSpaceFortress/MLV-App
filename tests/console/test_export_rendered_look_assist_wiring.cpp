@@ -880,9 +880,14 @@ TEST(ExportRenderFailureWiring, BatchStopsBeforeThePipeWrite)
 {
     ASSERT_TRUE(writerStopsOnAFailedRender(collapseSpaces(renderedBody()), QStringLiteral("for(uint32_tframeIndex=cutIn-1;"),
         QStringLiteral("getMlvProcessedFrame16("), 0,
-        QStringLiteral("if(mlvLastFrameRenderFailed())"),
+        QStringLiteral("if(renderFailed)"),
         QStringLiteral("reconstructionFailed=true;break;"),
         QStringLiteral("pipeline.writeAll(")));
+    // adversary 17af709f A2: read once, right after the render and before the registry is asked.
+    const QString body = collapseSpaces(stripComments(renderedBody()));
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral("mlvLastFrameRenderFailed(")));
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral("getMlvProcessedFrame16(mlvObject,frameIndex,frameBuffer,workerThreads);"
+                                                       "constboolrenderFailed=mlvLastFrameRenderFailed()!=0;")));
 }
 
 TEST(ExportRenderFailureWiring, StabilizationScaledBranchStopsBeforeItsWrite)
