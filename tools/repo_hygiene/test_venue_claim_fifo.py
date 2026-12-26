@@ -70,8 +70,22 @@ def quoted(read) -> str:
 
 def refuse_event_words(case_dir: Path) -> None:
     """The venue logs print run dirs as they are and many checks here look for an event word anywhere in a line, so no fixture path may carry one."""
-    if re.search(r"(TICKET|CLAIM|BATCH|CHAIN|GATE)_", str(case_dir)):
+    if re.search(r"(TICKET|CLAIM|BATCH|CHAIN|GATE)_[A-Z]", str(case_dir)):
         raise AssertionError(f"the temp root carries a log event word, so a path line would read as that event: {case_dir}")
+
+
+def read_past_a_hold(read, limit_sec: float = TICKET_READ_LIMIT_SEC, clock=time.monotonic, sleep=time.sleep):
+    """read(), again every 50 ms while Windows refuses it for a sharing violation, so another process's hold on a live log does not fail a check; it gives up with that error once a read that started at or
+    past limit_sec was refused. Everything else is raised at once."""
+    end = clock() + limit_sec
+    while True:
+        last = clock() >= end
+        try:
+            return read()
+        except PermissionError as exc:
+            if last or getattr(exc, "winerror", None) not in (None, 5, 32):
+                raise
+        sleep(max(0.0, min(0.05, end - clock())))
 
 
 def read_one_ticket(ticket_dir: Path, context=lambda: "", limit_sec: float = TICKET_READ_LIMIT_SEC, clock=time.monotonic, sleep=time.sleep, read=lambda f: f.read_text(encoding="utf-8"), name: str | None = None) -> dict:
@@ -187,10 +201,10 @@ class VenueClaimFifoTests(unittest.TestCase):
 
     def log_has(self, run_dir: Path, needle: str) -> bool:
         f = run_dir / "chain.log"
-        return f.exists() and needle in f.read_text(encoding="utf-8")
+        return f.exists() and needle in read_past_a_hold(lambda: f.read_text(encoding="utf-8"))
 
     def chain_log(self, run_dir: Path) -> list[str]:
-        return (run_dir / "chain.log").read_text(encoding="utf-8").splitlines()
+        return read_past_a_hold(lambda: (run_dir / "chain.log").read_text(encoding="utf-8")).splitlines()
 
     def leg_starts(self) -> list[str]:
         if not self.leg_log.exists():
@@ -439,7 +453,7 @@ $plain = Request-VenueClaim -Venue bachelor -RunDir 'run-L2' -ClaimDir $d
         try:
             outs = [self.finish(p, 240) for p in (px, pa, pb)]
         except subprocess.TimeoutExpired:
-            logs = {rd.name: quoted(lambda f=rd / "chain.log": f.read_text(encoding="utf-8") if f.exists() else "(no chain.log)") for rd in (rd_x, rd_a, rd_b)}
+            logs = {rd.name: quoted(lambda f=rd / "chain.log": f.read_text(encoding="utf-8", errors="replace") if f.exists() else "(no chain.log)") for rd in (rd_x, rd_a, rd_b)}
             tickets = sorted(f.name for f in self.ticket_dir.glob("*.ticket.json")) if self.ticket_dir.exists() else []
             self.fail("a chain did not finish in 240 s\n" + "\n----\n".join(f"{k}:\n{v}" for k, v in logs.items()) + f"\nclaim exists={self.claim_path.exists()} tickets={tickets} legs={self.leg_starts()}")
         self.assertEqual([p.returncode for p in (px, pa, pb)], [0, 0, 0], "\n----\n".join(outs))
@@ -2263,7 +2277,7 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
     @staticmethod
     def batch_log(p: subprocess.Popen) -> str:
         f = Path(p.run_dir) / "batch.log"   # type: ignore[attr-defined]
-        return f.read_text(encoding="utf-8", errors="replace") if f.exists() else ""
+        return read_past_a_hold(lambda: f.read_text(encoding="utf-8", errors="replace")) if f.exists() else ""
 
     def wait_for(self, predicate, what: str, timeout: float = 90.0) -> None:
         t0 = time.time()
@@ -2383,6 +2397,7 @@ $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B
         log = self.batch_log(p)
         self.assertLess(log.index("BATCH_WAIT batch=2"), log.index("TICKET_TAKEN batch=2"))
         p.wait(timeout=180)
+        self.taken_ticket_name(p)   # no retake in the finished run either
 
     ATOMIC_PHASE = """
 $A = New-VenueTicket -Venue bachelor -RunDir 'run-A' -ClaimDir $d
@@ -2434,7 +2449,9 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         log = self.batch_log(p)   # one read: the message quotes what was searched
         names = re.findall(self.COOLDOWN_TICKET_TAKEN, log)
         self.assertEqual(len(names), 1, f"the log names no one ticket taken for batch 2's cooldown\n{log}")
-        self.assertNotRegex(log, r"(?m)^\S+ TICKET_RETAKEN batch=2 ", "batch 2's ticket was taken anew: the one there now is not the one it took for its cooldown")
+        out = getattr(p, "out_path", None)   # a line whose append to batch.log was refused is on stdout only
+        said = log if out is None or not Path(out).exists() else log + "\n" + read_past_a_hold(lambda: Path(out).read_text(encoding="utf-8", errors="replace"))
+        self.assertNotRegex(said, r"(?m)^\S+ TICKET_RETAKEN batch=2 ", "batch 2's ticket was taken anew: the one there now is not the one it took for its cooldown")
         return names[0]
 
     def taken_ticket(self, p: subprocess.Popen) -> dict:
@@ -2670,6 +2687,7 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
             with self.subTest(word=word), self.assertRaises(AssertionError):
                 refuse_event_words(Path(f"C:/t/{word} y/case-1"))
         refuse_event_words(self.case)
+        refuse_event_words(Path("C:/Temp/BATCH_results/case-1"))   # spells no event, so it is a usable temp root
 
     def test_a_ticket_taken_anew_is_not_the_one_taken_for_the_cooldown_though_it_has_its_name(self) -> None:
         # adversary A4 on 057f5b17: a retake can get the same name (the same ticks, pid and start) with a new nonce, and only the log says it happened
@@ -2707,6 +2725,76 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
             reads.clear()
             with self.subTest(check=check.__name__), self.assertRaisesRegex(AssertionError, rf"(?s){want}.*the log was not read"):
                 check(p)
+
+    def test_a_retake_whose_log_append_was_refused_is_read_from_stdout(self) -> None:
+        # adversary A1 on 4df6114a: a refused append sends the TICKET_RETAKEN line to stdout only, and the retake check read batch.log alone
+        from types import SimpleNamespace
+        name, out = "0000000000000000101-p1-1.ticket.json", self.case / "stdout-x.txt"
+        p = SimpleNamespace(run_dir=self.case, out_path=out)
+        taken = f"T TICKET_TAKEN batch=2 ticket={name} phase=cooldown (before the wait)\n"
+        (self.case / "batch.log").write_text(taken, encoding="utf-8")
+        out.write_text(taken, encoding="utf-8")
+        self.assertEqual(self.taken_ticket_name(p), name)
+        out.write_text(taken + "T TICKET_RETAKEN batch=2 ticket=0000000000000000102-p1-1.ticket.json phase=cooldown (the ticket was removed during the wait: back of the line)\n", encoding="utf-8")
+        with self.assertRaisesRegex(AssertionError, "was taken anew"):
+            self.taken_ticket_name(p)
+
+    def test_a_live_log_held_for_a_moment_is_read_again_by_every_log_reader(self) -> None:
+        # adversary A2 on 4df6114a: the log readers read once, so another process's hold on a live log failed a check that had passed
+        import functools
+        from types import SimpleNamespace
+        from unittest import mock
+        p, limited = SimpleNamespace(run_dir=self.case), globals().get("read_past_a_hold", lambda read, **_: read())   # without the retry: one read, for the RED run
+        for name, read, want in (("batch.log", lambda: self.batch_log(p), "T X\n"), ("chain.log", lambda: VenueClaimFifoTests.chain_log(None, self.case), ["T X"]),
+                                 ("chain.log", lambda: VenueClaimFifoTests.log_has(None, self.case, "T X"), True)):
+            f = self.case / name
+            f.write_text("T X\n", encoding="utf-8")
+            hold, naps = self.hold_with_no_share(f), []
+            def sleep(sec: float) -> None:
+                naps.append(sec)
+                hold.release()
+            with self.subTest(name, want=want), mock.patch.dict(globals(), {"read_past_a_hold": functools.partial(limited, clock=lambda: 0.0, sleep=sleep)}):
+                self.assertEqual(read(), want)
+                self.assertEqual(len(naps), 1)
+            hold.release()
+
+    def test_the_log_read_limit_holds_for_every_hold_read_and_sleep_time(self) -> None:
+        # TB-01 sweep of the log readers' retry, a fake clock in whole ms: the same bounds as the ticket's read
+        import functools
+        from unittest import mock
+        limited, now = globals().get("read_past_a_hold", lambda read, **_: read()), [0]
+        (self.case / "batch.log").write_text("x", encoding="utf-8")
+        from types import SimpleNamespace
+        p = SimpleNamespace(run_dir=self.case)
+        for exc in (PermissionError(13, "as open() raises it: no winerror"), PermissionError(13, "x", "f", 32), PermissionError(13, "x", "f", 5)):
+            for limit in (0, 40, 5000):
+                holds = sorted({*range(0, 6001, 250), *(max(0, limit + d) for d in (-51, -50, -1, 0, 1, 50, 51))})
+                for read_ms, late_ms, hold in ((r, s, h) for r in (0, 10, 300, 3000) for s in (0, 50, 2000) for h in holds):
+                    now[0], starts = 0, []
+                    def read(*args, **kwargs) -> str:
+                        starts.append(now[0])
+                        now[0] += read_ms
+                        if starts[-1] < hold:
+                            raise exc
+                        return "x"
+                    def sleep(sec: float) -> None:
+                        now[0] += round(sec * 1000) + late_ms
+                    with mock.patch.object(Path, "read_text", read), mock.patch.dict(globals(), {"read_past_a_hold": functools.partial(limited, limit_sec=limit / 1000, clock=lambda: now[0] / 1000, sleep=sleep)}):
+                        try:
+                            got = self.batch_log(p)
+                        except PermissionError:
+                            got = None
+                    case = f"{exc!r} limit={limit} read={read_ms} late={late_ms} hold={hold} starts={starts[-3:]} end={now[0]}"
+                    self.assertEqual(got is not None, starts[-1] >= hold, case)
+                    if hold <= limit:
+                        self.assertIsNotNone(got, case)
+                    if got is None:
+                        self.assertGreaterEqual(starts[-1], limit, case)
+                    self.assertTrue(all(s < limit for s in starts[:-1]), case)
+                    self.assertLessEqual(now[0], limit + 2 * read_ms + late_ms, case)
+        for exc in (OSError(5, "I/O error"), PermissionError(13, "write protected", "f", 19), FileNotFoundError(2, "gone")):
+            with self.subTest(exc=exc), mock.patch.object(Path, "read_text", side_effect=exc), self.assertRaises(type(exc)):
+                self.batch_log(p)
 
     def test_every_other_ticket_fault_is_raised_at_once(self) -> None:
         def no_sleep(sec: float) -> None:
