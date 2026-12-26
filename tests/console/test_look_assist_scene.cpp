@@ -6432,7 +6432,7 @@ TEST(LookAssistScene, ACalibrationPreviewAfterThePreparationEndedRestartsNothing
 
     const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
     const int from = src.indexOf( QStringLiteral("constexpr int kAutoCalibrationWaitBoundMs = 5000;") );
-    const int to = src.indexOf( QStringLiteral("requestFrameRefresh( calibrationPending, \"look-assist-dynamic-auto-calibration\" );"), from );
+    const int to = src.indexOf( QStringLiteral("requestFrameRefresh( calibrationPending, \"look-assist-dynamic-auto-calibration\", "), from );
     ASSERT_TRUE( from > 0 && to > from );
     const QString wait = src.mid( from, to - from );
     ASSERT_TRUE( wait.contains( QStringLiteral(
@@ -6504,6 +6504,78 @@ TEST(LookAssistScene, ACalibrationWaitStartsNothingAtOrAfterTheDeadline)
     ASSERT_TRUE( started > 20 && refused > 50 );
 }
 
+// The refresh that the wait asks for runs later: from an event, and every 5 ms while another frame is drawing. On a fake clock, for each
+// moment of the request, delay of the callback, end of that other frame, and refresh that someone else asked for: none that the wait
+// asked for starts at the deadline or after it, one whose time comes sooner does start, and the foreign one is always drawn.
+TEST(LookAssistScene, ACalibrationRefreshStartsNothingAtOrAfterTheDeadline)
+{
+    using namespace look_assist_lifecycle;
+    constexpr int D = 5000;
+    int points = 0, drawn = 0, droppedAtOnce = 0, droppedLater = 0, foreignDrawn = 0;
+    for( int asked : { 0, D - 100, D - 11, D - 6, D - 5, D - 2, D - 1 } )
+        for( int delay : { 0, 1, 2, 3, 10, 200 } )
+            for( int busyUntil : { 0, D - 7, D - 1, D, D + 1, D + 30 } )
+                for( int foreign : { -1, asked, asked + 1, D - 1, D, D + 2 } )
+                {
+                    if( foreign >= 0 && foreign < asked ) continue;
+                    bool frameChanged = false;   // the window's: whoever finds it set and nothing drawing may draw
+                    int own = -1, any = -1, looks = 0;
+                    int ownLook = asked + delay, foreignLook = foreign < 0 ? -1 : foreign + delay;
+                    for( int now = asked; now <= D + 400; ++now )
+                    {
+                        if( now == foreign ) frameChanged = true;
+                        if( now == ownLook )
+                        {
+                            const RefreshStep step = boundedRefreshStep( true, calibrationWaitLeftMs( now, D ) > 0, now < busyUntil );
+                            if( step == RefreshStep::Drop ) ( looks ? droppedLater : droppedAtOnce )++;
+                            if( step == RefreshStep::Draw ) { own = any = now; frameChanged = false; }
+                            if( step == RefreshStep::Wait ) ownLook += 5;
+                            ++looks;
+                        }
+                        if( now == foreignLook && frameChanged )
+                        {
+                            if( now < busyUntil ) foreignLook += 5;
+                            else { any = now; frameChanged = false; }
+                        }
+                    }
+                    int first = asked + delay;   // the first look that finds nothing drawing
+                    while( first < busyUntil ) first += 5;
+                    ASSERT_EQ( first < D ? first : -1, own );
+                    ASSERT_TRUE( foreign < 0 || any >= foreign );
+                    ++points;
+                    drawn += own >= 0;
+                    foreignDrawn += foreign >= 0 && own < 0;
+                }
+    ASSERT_TRUE( points > 1000 && drawn > 200 && droppedAtOnce > 100 && droppedLater > 100 && foreignDrawn > 100 );
+    // Asked for one millisecond before the end with the callback two after it; the 5 ms retry past the end; no clip any more.
+    ASSERT_TRUE( RefreshStep::Drop == boundedRefreshStep( true, calibrationWaitLeftMs( D + 2, D ) > 0, false ) );
+    ASSERT_TRUE( RefreshStep::Drop == boundedRefreshStep( true, calibrationWaitLeftMs( D - 1 + 5, D ) > 0, true ) );
+    ASSERT_TRUE( RefreshStep::Drop == boundedRefreshStep( false, true, false ) );
+
+    // The window is read only: it marks nothing for such a refresh before the draw, and asks in the callback and in each retry.
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
+    const int from = src.indexOf( QStringLiteral("void MainWindow::requestFrameRefresh(") );
+    const int to = src.indexOf( QStringLiteral("bool MainWindow::shouldUseGpu16PreviewPath("), from );
+    ASSERT_TRUE( from > 0 && to > from );
+    const QString body = src.mid( from, to - from );
+    ASSERT_TRUE( body.contains( QStringLiteral("requestFrameRefresh( resetCurrentFrameCache, heldReason.constData(), mayStart );") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("if( !mayStart ) markChanged(); if( !m_fileLoaded ) return;") ) );
+    ASSERT_EQ( 1, body.count( QStringLiteral("m_frameChanged = true;") ) );
+    ASSERT_EQ( 2, body.count( QStringLiteral("markChanged();") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral(
+        "const auto step = look_assist_lifecycle::boundedRefreshStep( m_fileLoaded, mayStart(), busy ); "
+        "if( step == look_assist_lifecycle::RefreshStep::Drop ) return; "
+        "if( step == look_assist_lifecycle::RefreshStep::Draw ) { markChanged(); timerFrameEvent(); return; }") ) );
+    // Every other refresh is decided as before, and only the calibration wait gives a last moment.
+    ASSERT_TRUE( body.contains( QStringLiteral(
+        "else if( !m_fileLoaded || !m_frameChanged || m_lookAssistPump.sessionOpen() ) { return; } "
+        "else if( !m_frameStillDrawing ) { timerFrameEvent(); return; }") ) );
+    ASSERT_EQ( 1, src.count( QStringLiteral(
+        "if( look_assist_lifecycle::calibrationWaitLeftMs( waited(), waitBoundMs ) > 0 ) "
+        "requestFrameRefresh( calibrationPending, \"look-assist-dynamic-auto-calibration\", [waited, waitBoundMs]() { "
+        "return look_assist_lifecycle::calibrationWaitLeftMs( waited(), waitBoundMs ) > 0; } ); return;") ) );
+}
+
 // A4 again, for the steps that these programs cannot run up to their deadline: the question stands directly before each of them.
 TEST(LookAssistScene, EachPreparationStepAsksForItsTimeDirectlyBeforeItStarts)
 {
@@ -6515,6 +6587,7 @@ TEST(LookAssistScene, EachPreparationStepAsksForItsTimeDirectlyBeforeItStarts)
     ASSERT_EQ( 1, process.count( QStringLiteral("if (cancelled()) return {}; Leftovers::ofThisThread().tryAgain();") ) );
     ASSERT_EQ( 1, process.count( QStringLiteral(
         "if (cancelled()) return {}; if (!TempFolder::createUnique(tempPath, settingsPath, settingsId, &settingsHandle))") ) );
+    ASSERT_EQ( 1, process.count( QStringLiteral("stopped = cancelled(); if (!stopped) child.start(); child.setCreateProcess") ) );
     // A3 of the same review, here because it reads the same file: one progress record for each frame of the schedule, no fewer.
     ASSERT_EQ( 1, process.count( QStringLiteral(
         "if (frames.records() != sampleFrames.size() || !Sampler::validMeasurementCounts(job, measurement.workersStarted,") ) );
@@ -8673,8 +8746,10 @@ TEST(LookAssistScene, IndoorTungstenRetriesOvercoolingOnlyWithVerifiedWarmerPict
     req.rawHeight = 240;
     // An amber room with a reliable neutral patch. The first solve leaves
     // a weak blue cast that passes the patch test but fails the room check.
-    req.renderTungstenBalance = []( double, int temperature, int, LookAssistRenderedPicture *out )
+    int renders = 0;
+    req.renderTungstenBalance = [&renders]( double, int temperature, int, LookAssistRenderedPicture *out )
     {
+        ++renders;
         out->width = 80;
         out->height = 60;
         out->downscaleFactor = 4;
@@ -8690,9 +8765,19 @@ TEST(LookAssistScene, IndoorTungstenRetriesOvercoolingOnlyWithVerifiedWarmerPict
         out->stats = analyzeLookAssistThumbnail( out->rgb.data(), 80, 60 );
         return true;
     };
-    LookAssistPreset preset = presetForLookAssistScene( req.scene, raw );
-    const auto wb = resolveLookAssistWhiteBalance(
-        req, []( int, int, int *t, int *tint ) { *t = 2950; *tint = 0; }, &preset );
+    const auto solve = []( int, int, int *t, int *tint ) { *t = 2950; *tint = 0; };
+    // With Dynamic off the rejection is final: the base, the probe and the first solve are rendered, and no more.
+    LookAssistPreset off = presetForLookAssistScene( req.scene, raw );
+    const auto kept = resolveLookAssistWhiteBalance( req, solve, &off );
+    ASSERT_FALSE( kept.tungstenRefined );
+    ASSERT_EQ( std::string( "verify-room-cool-cast-rejected" ), kept.tungstenRefineReason.toStdString() );
+    ASSERT_EQ( 6000, kept.temperature );
+    ASSERT_EQ( 3, renders );
+    ASSERT_TRUE( off.dependsOnDynamic );
+    renders = 0;
+    LookAssistPreset preset = presetForLookAssistScene( req.scene, raw, nullptr, nullptr, LookAssistFlavor::Classic, true );
+    const auto wb = resolveLookAssistWhiteBalance( req, solve, &preset );
+    ASSERT_TRUE( renders > 3 );
     ASSERT_TRUE( wb.tungstenRefined );
     ASSERT_TRUE( wb.temperature > 2950 && wb.temperature < 3500 );
     ASSERT_EQ( 0.0, wb.tungstenVerifyBalBA );
@@ -12027,7 +12112,17 @@ TEST(LookAssistScene, WhiteBalanceRetreatKeepsGradeOnlyOnFreshCleanMeasurement)
         const auto before = evaluateLookAssistPostSafety( in, 240, 0 );
         ASSERT_TRUE( before.action != LookAssistSafetyAction::Keep );
         int calls = 0;
-        const bool recovered = lookAssistTryBaselineWhiteBalance( in, 240, 0, 100,
+        // With Dynamic off the attempt is not made: no render, and the measured input goes on as it is.
+        LookAssistPreset withoutDynamic;
+        ASSERT_FALSE( lookAssistTryBaselineWhiteBalance( withoutDynamic, in, 240, 0, 100,
+            [&]( int, int, LookAssistStats *out ) { ++calls; *out = clean; return true; } ) );
+        ASSERT_EQ( 0, calls );
+        ASSERT_EQ( 4200 * int( in.floorLiftedNight ) + 6000 * int( !in.floorLiftedNight ), in.finalTemperature );
+        ASSERT_EQ( -25, in.finalTint );
+        ASSERT_TRUE( in.autoWhiteBalanceValid && withoutDynamic.dependsOnDynamic );
+        LookAssistPreset preset;
+        preset.dynamicLook = true;
+        const bool recovered = lookAssistTryBaselineWhiteBalance( preset, in, 240, 0, 100,
             [&]( int temperature, int tint, LookAssistStats *out ) {
                 ++calls;
                 *out = clean;
@@ -12042,13 +12137,29 @@ TEST(LookAssistScene, WhiteBalanceRetreatKeepsGradeOnlyOnFreshCleanMeasurement)
         ASSERT_TRUE( kept.finalAction == LookAssistSafetyAction::Keep && !kept.retreated );
         ASSERT_EQ( 240, kept.finalExposure );
     }
+    /* Read only, because the window cannot be run here: batch, both grades of the window and the session thumbnails hand the mode of
+     * their receipt to the preset, and a click on Dynamic makes a grade that depends on it again. */
+    const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
+    ASSERT_EQ( 1, window.count( QStringLiteral("flavorCopy, dynamicCopy );") ) );
+    ASSERT_EQ( 1, window.count( QStringLiteral("dynamicCopy = receipt->lookAssistDynamic(),") ) );
+    ASSERT_EQ( 1, window.count( QStringLiteral("flavorForTheWalk, receipt->lookAssistDynamic() );") ) );
+    ASSERT_EQ( 1, readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") ).count( QStringLiteral("flavor, receipt->lookAssistDynamic() );") ) );
+    ASSERT_EQ( 1, readRepoFile( QStringLiteral("platform/qt/SessionThumbnailLookAssistWorker.h") )
+                      .count( QStringLiteral("flavor, result.gradedReceipt.lookAssistDynamic());") ) );
+    ASSERT_EQ( 1, window.count( QStringLiteral("m_lastLookAssistDependsOnDynamic = r.preset.dependsOnDynamic;") ) );
+    ASSERT_EQ( 1, window.count( QStringLiteral("m_lastLookAssistDependsOnDynamic = preset.dependsOnDynamic;") ) );
+    ASSERT_EQ( 1, window.count( QStringLiteral(
+        "if( gradeDependsOnMode && m_lookAssistApplied.flavorChanged( ACTIVE_RECEIPT, ACTIVE_RECEIPT->lookAssistEnabled() ) ) "
+        "{ m_lookAssistFlavorOutcome.clear(); on_checkBoxLookAssistEnable_clicked( true ); return; }") ) );
     for( int failure = 0; failure < 7; ++failure )
     {
         auto in = risk;
         if( failure == 5 ) in.postStatsRendered = false;
         if( failure == 6 ) in.autoWhiteBalanceValid = false;
         int calls = 0;
-        const bool recovered = lookAssistTryBaselineWhiteBalance( in, 240, 0, 100,
+        LookAssistPreset preset;
+        preset.dynamicLook = true;
+        const bool recovered = lookAssistTryBaselineWhiteBalance( preset, in, 240, 0, 100,
             [&]( int, int, LookAssistStats *out ) {
                 ++calls;
                 *out = clean;

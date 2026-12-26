@@ -2080,20 +2080,21 @@ static void refineTungstenFromRenderedPicture( const LookAssistWhiteBalanceReque
                     && std::isfinite( verifyBalBA )
                     && ( fabs( verifyBalG ) > 5.0 || fabs( verifyBalBA ) > 6.0 || verifyBalBA >= 4.0 );
                 // A neutral patch in a dark room can put the visible mean just
-                // over the blue limit. Let the existing bounded walk try a
-                // warmer picture. Verification still uses the original limits.
+                // over the blue limit. With Dynamic on, let the existing bounded walk
+                // try a warmer picture. Verification still uses the original limits.
                 const bool retryOvercooled =
                     primaryFailReason == QStringLiteral("verify-room-cool-cast-rejected")
-                    && ( mildWarmIndoorBaseCandidate
-                      || ( verify.stats.visibleMeanB - verify.stats.visibleMeanR <= 10.0
-                        && lookAssistCoolFraction( verify ) <= 0.25 ) )
                     && static_cast<int64_t>( verify.stats.balanceSamples ) >= requiredNeutralGain
                     && std::isfinite( out->tungstenVerifyWarmFraction )
                     && out->tungstenVerifyWarmFraction <= warmLocusFraction
                     && std::isfinite( verify.stats.magentaArtifactRatio )
                     && verify.stats.magentaArtifactRatio < 0.02
                     && std::isfinite( verifyBalG )
-                    && std::isfinite( verifyBalBA );
+                    && std::isfinite( verifyBalBA )
+                    && ( mildWarmIndoorBaseCandidate
+                      || ( verify.stats.visibleMeanB - verify.stats.visibleMeanR <= 10.0
+                        && lookAssistCoolFraction( verify ) <= 0.25
+                        && preset->dynamicStep() ) );
                 if( primaryFailReason == QStringLiteral("verify-surface-not-neutral")
                  || residualRoomBalanceBias
                  || retryOvercooled )
@@ -2203,8 +2204,9 @@ static void refineTungstenFromRenderedPicture( const LookAssistWhiteBalanceReque
                 const double maxAllowedCoolFrac = mildWarmIndoorBaseCandidate ? 0.38 : 0.25;
                 const double maxAllowedVisBA = mildWarmIndoorBaseCandidate ? 10.0 : 6.0;
                 const bool overCooledCoolCast =
-                    ( std::isfinite( bestCoolFrac ) && bestCoolFrac > maxAllowedCoolFrac )
-                    || verifyVisBA > maxAllowedVisBA;
+                    ( ( std::isfinite( bestCoolFrac ) && bestCoolFrac > maxAllowedCoolFrac )
+                      || verifyVisBA > maxAllowedVisBA )
+                    && ( mildWarmIndoorBaseCandidate || preset->dynamicStep() );
                 if( overCooledCoolCast )
                 {
                     const double visExcess = qMax( 0.0, verifyVisBA - ( maxAllowedVisBA - 2.0 ) );
@@ -3609,6 +3611,7 @@ LookAssistWhiteBalanceResolution resolveLookAssistWhiteBalance( const LookAssist
         LookAssistWhiteBalanceResolution probeOut = out;
         LookAssistPreset probePreset = *preset;
         refineTungstenFromRenderedPicture( request, solve, &probePreset, &probeOut, true );
+        preset->dependsOnDynamic = probePreset.dependsOnDynamic;
         out.tungstenRefineAttempted = probeOut.tungstenRefineAttempted;
         out.tungstenRefineRenders = probeOut.tungstenRefineRenders;
         out.tungstenRefineReason = probeOut.tungstenRefineReason;
@@ -4439,7 +4442,7 @@ void lookAssistApplyFlavorDeltas( LookAssistPreset *preset, LookAssistScene scen
     // the three graded flavors read as one look.
     LookAssistFlavorDeltas d = lookAssistFlavorDeltasForScene( scene, flavor );
     if( flavor == LookAssistFlavor::Cinematic && scene == LookAssistScene::Night
-     && preset->protectNightShadows )
+     && preset->protectNightShadows && preset->dynamicStep() )
     {
         // The normal -50 would turn the night rescue into shadow suppression.
         // Retain half the recovered lift and keep the S-curve at half strength.
@@ -4911,9 +4914,11 @@ LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
                                            const LookAssistStats &stats,
                                            const LookAssistStats *colorStats,
                                            const LookAssistStats *displayStats,
-                                           LookAssistFlavor flavor )
+                                           LookAssistFlavor flavor,
+                                           bool dynamic )
 {
     LookAssistPreset preset;
+    preset.dynamicLook = dynamic;
     int targetMedian = 110;
 
     switch( scene )
@@ -5644,7 +5649,7 @@ LookAssistPostSafetyDecision evaluateLookAssistPostSafety( const LookAssistPostS
 }
 
 bool lookAssistTryBaselineWhiteBalance(
-    LookAssistPostSafetyInput &input, int appliedExposure, int baselineExposure, int minSamples,
+    LookAssistPreset &preset, LookAssistPostSafetyInput &input, int appliedExposure, int baselineExposure, int minSamples,
     const std::function<bool( int temperature, int tint, LookAssistStats *stats )> &render )
 {
     if( !render || !input.canAnalyzeProcessedColor || !input.postStatsRendered
@@ -5658,6 +5663,7 @@ bool lookAssistTryBaselineWhiteBalance(
        && first.warning != QStringLiteral("global-green-cast")
        && first.warning != QStringLiteral("localized-green-artifact") ) )
         return false;
+    if( !preset.dynamicStep() ) return false;   // before the render: without Dynamic there is none
 
     LookAssistPostSafetyInput retry = input;
     retry.finalTemperature = input.baseTemperature;

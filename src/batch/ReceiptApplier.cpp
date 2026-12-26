@@ -1440,7 +1440,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         stats,
         useProcessedColorStats ? &processedColorStats : nullptr,
         displayStatsValid ? &displayStats : nullptr,
-        flavor );
+        flavor, receipt->lookAssistDynamic() );
     const int baseTemperature = receipt->temperature() == -1
                               ? 6000
                               : qBound( 2000, receipt->temperature(), 10000 );
@@ -1812,7 +1812,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
 
         if( !windowLitApplied && !manualDaylightApplied && !masterScenePass
          && lookAssistTryBaselineWhiteBalance(
-                safetyInput, preset.exposure, baselineExposure, minColorBalanceSamples,
+                preset, safetyInput, preset.exposure, baselineExposure, minColorBalanceSamples,
                 [&]( int temp, int tintValue, LookAssistStats *out ) {
                     return renderHeadlessPost( preset.exposure, temp, tintValue, out );
                 } ) )
@@ -1959,6 +1959,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             anchorKeyframe.tint = finalTint;
             const LookAssistWhiteBalanceBounds wbBounds = lookAssistWhiteBalanceBounds( stats, scene );
             LookAssistKeyframeCurve dynamicCurve;
+            // No question for the time: an export has no deadline, and it needs the whole analysis.
             if( sampleDynamicLookAssistCurve( mlvObject,
                                               processingObject,
                                               cutIn0,
@@ -2377,7 +2378,8 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( prevReadOnly );
     processingFreeClone( clone );
 
-    if( cancelled.load( std::memory_order_acquire ) || missingCorrection.load( std::memory_order_relaxed ) ) return false;
+    // Asked once more after the last decode: a sample that ended too late gives no curve.
+    if( stopped() || missingCorrection.load( std::memory_order_relaxed ) ) return false;
 
     std::vector<LookAssistDynamicSample> samples;
     samples.reserve( orderedSamples.size() );

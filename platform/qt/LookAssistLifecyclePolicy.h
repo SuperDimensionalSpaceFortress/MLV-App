@@ -444,6 +444,16 @@ inline int calibrationWaitLeftMs( qint64 waitedMs, int boundMs )
     return static_cast<int>( qBound( qint64( 0 ), boundMs - waitedMs, qint64( boundMs ) ) );
 }
 
+// A refresh that may only start for so long, looked at in its callback and in each retry. Until it draws it has marked nothing, so
+// one that is dropped takes nothing away from a refresh that someone else asked for.
+enum class RefreshStep { Drop, Wait, Draw };
+
+inline RefreshStep boundedRefreshStep( bool fileLoaded, bool mayStart, bool busy )
+{
+    if( !fileLoaded || !mayStart ) return RefreshStep::Drop;
+    return busy ? RefreshStep::Wait : RefreshStep::Draw;
+}
+
 // The preparation that asked for the sample has ended while the wait went on: it had a deadline, and now there is none.
 inline bool calibrationWaitOrphaned( std::chrono::steady_clock::time_point asked, std::chrono::steady_clock::time_point current )
 {

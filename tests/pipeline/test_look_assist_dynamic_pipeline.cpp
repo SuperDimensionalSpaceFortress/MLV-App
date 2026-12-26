@@ -427,11 +427,30 @@ TEST(LookAssistDynamicPipeline, FastPatternSurvivesDisabledHqSliders)
     const int privatePattern = llrawproc_analysis_seed(raw).diso_pattern;
     raw->diso_pattern = 3; // Direct GUI export samples the current live clip.
     const int exportPattern = llrawproc_analysis_seed(raw).diso_pattern;
+    /* The fault that the merge-base has with Dynamic off too: its analysis always looked for the rows itself (pattern 0), so with
+     * rows picked by hand it measured another picture than the one on screen. */
+    std::vector<uint16_t> shown(size_t(getMlvWidth(clip)) * getMlvHeight(clip));
+    auto measured = shown;
+    auto lookedFor = shown;
+    int equal = 0, other = 0, failed = 0;
+    for (int picked = 1; picked <= 4; ++picked)
+    {
+        raw->diso_pattern = 0;
+        failed += getMlvRawFrameProcessedUint16Direct(clip, 0, lookedFor.data(), nullptr);
+        raw->diso_pattern = picked;
+        failed += getMlvRawFrameProcessedUint16(clip, 0, shown.data(), nullptr);
+        failed += getMlvRawFrameProcessedUint16Direct(clip, 0, measured.data(), nullptr);
+        equal += measured == shown;
+        other += lookedFor != shown;
+    }
     freeMlvObject(clip);
     processingFreeClone(proc);
     ASSERT_EQ(1, pattern);
     ASSERT_EQ(1, privatePattern);
     ASSERT_EQ(3, exportPattern);
+    ASSERT_EQ(0, failed);
+    ASSERT_EQ(4, equal);
+    ASSERT_TRUE(other >= 3);   // all but the one that the search finds
 }
 
 TEST(LookAssistDynamicPipeline, MissingSampleCannotPublishAnAnchorOnlyCurve)
@@ -459,6 +478,21 @@ TEST(LookAssistDynamicPipeline, MissingSampleCannotPublishAnAnchorOnlyCurve)
     };
     ASSERT_TRUE(sample());
     ASSERT_TRUE(measured);
+    // The deadline passes before the first sample, after each of the others, or after the last one, which is too late as well.
+    for (int inTime = 0; inTime <= 2; ++inTime)
+    {
+        int done = 0, total = 0;
+        measured = true;
+        const bool late = ReceiptApplier::sampleDynamicLookAssistCurve(
+            clip, proc, 0, 1, LookAssistKeyframe{0, 140, 5600, 0}, LookAssistWhiteBalanceBounds{},
+            8, 1, config, &curve, [&] { return done >= inTime; }, [&](int n, int of) { done = n; total = of; },
+            {}, nullptr, nullptr, &measured);
+        ASSERT_FALSE(late);
+        ASSERT_FALSE(measured);
+        ASSERT_TRUE(curve.isEmpty());
+        ASSERT_EQ(inTime, done);
+        ASSERT_EQ(inTime ? 2 : 0, total);
+    }
     // Change only the in-memory index of this private handle.
     clip->video_index[1].frame_offset = uint64_t(1) << 40;
     const bool ok = sample();

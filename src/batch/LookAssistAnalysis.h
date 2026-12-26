@@ -113,6 +113,12 @@ struct LookAssistPreset
     int tintDelta = 0;
     // Keep the metering decision when the GUI overlays a flavor after its WB pass.
     bool protectNightShadows = false;
+    // Dynamic is on for this grade. The night protection above, the wider tungsten retry and the baseline balance attempt run only
+    // then; without it a grade has the values and the renders it had before Dynamic.
+    bool dynamicLook = false;
+    // One of those steps applied, or would have applied with Dynamic on: the other mode grades this picture differently.
+    bool dependsOnDynamic = false;
+    bool dynamicStep() { dependsOnDynamic = true; return dynamicLook; }
 };
 
 struct LookAssistAutoWhiteBalancePatch
@@ -1140,13 +1146,14 @@ private:
     const void *m_baselineShownReceipt = nullptr;   // r10: baseline put back on this receipt, nothing landed since (label only)
 };
 
-/* flavor defaults to Classic, so every caller that does not pass one is master's. The scene verdict is the
- * caller's (always the Classic classifier); the flavor only shapes the sliders. */
+/* flavor defaults to Classic and dynamic to off, so every caller that does not pass one is master's. The scene verdict is
+ * the caller's (always the Classic classifier); the flavor only shapes the sliders. dynamic: LookAssistPreset::dynamicLook. */
 LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
                                            const LookAssistStats &stats,
                                            const LookAssistStats *colorStats = nullptr,
                                            const LookAssistStats *displayStats = nullptr,
-                                           LookAssistFlavor flavor = LookAssistFlavor::Classic );
+                                           LookAssistFlavor flavor = LookAssistFlavor::Classic,
+                                           bool dynamic = false );
 
 /* Shared green-cast escalation predicate used identically by GUI sync, GUI async, and headless ReceiptApplier:
  * escalates green casts/artifacts when WB pushed tint strongly negative (finalTint <= -20 or tintDelta <= -20)
@@ -1347,10 +1354,10 @@ LookAssistPostSafetyDecision evaluateLookAssistPostSafety( const LookAssistPostS
                                                            int appliedExposure,
                                                            int baselineExposure );
 
-// Try the original temperature and tint on a fresh clone at the SAME exposure and grade.
+// With Dynamic on, try the original temperature and tint on a fresh clone at the SAME exposure and grade.
 // Replace the measured input only when that image clears the full safety check.
 bool lookAssistTryBaselineWhiteBalance(
-    LookAssistPostSafetyInput &input, int appliedExposure, int baselineExposure, int minSamples,
+    LookAssistPreset &preset, LookAssistPostSafetyInput &input, int appliedExposure, int baselineExposure, int minSamples,
     const std::function<bool( int temperature, int tint, LookAssistStats *stats )> &render );
 
 struct LookAssistPostSafetyOutcome

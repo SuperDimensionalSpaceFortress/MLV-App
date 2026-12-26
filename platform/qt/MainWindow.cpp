@@ -21602,10 +21602,21 @@ lookassist::LookAssistAnalysisCacheKey MainWindow::buildLookAssistAnalysisCacheK
     return key;
 }
 
+QString MainWindow::lookAssistSliderState() const
+{
+    return QStringLiteral("%1/%2/%3/%4/%5/%6/%7/%8")
+        .arg( ui->horizontalSliderExposure->value() ).arg( ui->horizontalSliderContrast->value() )
+        .arg( ui->horizontalSliderPivot->value() ).arg( ui->horizontalSliderTemperature->value() )
+        .arg( ui->horizontalSliderTint->value() ).arg( ui->horizontalSliderVibrance->value() )
+        .arg( ui->horizontalSliderShadows->value() ).arg( ui->horizontalSliderHighlights->value() );
+}
+
 void MainWindow::storeLookAssistAnalysisCache( ReceiptSettings *receipt, int requestedFrame, int representativeFrame, bool safetyFallback, int baseTemp, int baseTint )
 {
     if( !receipt || m_exportInProgress || s_lookAssistMasterScenePass ) return;
+    m_lookAssistDependsOnDynamic.insert( receipt, m_lastLookAssistDependsOnDynamic ? lookAssistSliderState() : QString() );
     lookassist::LookAssistAnalysisCacheEntry entry;
+    entry.dependsOnDynamic = m_lastLookAssistDependsOnDynamic;
     entry.key = buildLookAssistAnalysisCacheKey( receipt, requestedFrame );
     entry.representativeFrame = representativeFrame;
     entry.safetyFallback = safetyFallback;
@@ -21737,6 +21748,7 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
     m_lastLookAssistChromaSmoothAutoApplied = cached.chromaSmoothAutoApplied;
     m_lastLookAssistWbBounds = cached.wbBounds;
     m_lastLookAssistSafetyFallback = cached.safetyFallback;
+    m_lookAssistDependsOnDynamic.insert( receipt, cached.dependsOnDynamic ? lookAssistSliderState() : QString() );
 
     const LookAssistFlavor flavor = currentLookAssistFlavor();
     if( cached.safetyFallback )
@@ -22793,6 +22805,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                      displayStatsUi,
                      displayStatsValidUi,
                      receipt,
+                     dynamicCopy = receipt->lookAssistDynamic(),
                      restoreLookAssistSafetyBaseline,
                      clipBorrower = std::move( clipBorrower )]() mutable
         {
@@ -22865,7 +22878,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                         statsCopy,
                         useProcessedColorStatsCopy ? &processedColorStatsCopy : nullptr,
                         displayStatsValidUi ? &displayStatsUi : nullptr,
-                        flavorCopy );
+                        flavorCopy, dynamicCopy );
 
             // Select thumbnail for WB patch search
             const unsigned char *autoWbThumbnail =
@@ -23389,7 +23402,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             if( !manualDaylightApplied && r.baseTemperature >= tempMin && r.baseTemperature <= tempMax
              && r.baseTint >= tintMin && r.baseTint <= tintMax
              && lookAssistTryBaselineWhiteBalance(
-                    asyncSafetyInput, r.preset.exposure, asyncBaselineExposure, asyncMinBalanceSamples,
+                    r.preset, asyncSafetyInput, r.preset.exposure, asyncBaselineExposure, asyncMinBalanceSamples,
                     [&]( int temp, int tintValue, LookAssistStats *out ) {
                         return renderWorkerPost( r.preset.exposure, temp, tintValue, out );
                     } ) )
@@ -23577,6 +23590,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 m_lastLookAssistChromaSmoothAutoApplied = r.chromaSmoothAutoApplied;
                 m_lastLookAssistColorCastWarning        = r.colorCastWarning;
                 m_lastLookAssistSafetyFallback          = false;
+                m_lastLookAssistDependsOnDynamic        = r.preset.dependsOnDynamic;
 
                 // Apply preset values to the active receipt and sliders (UI-thread only).
                 // Guard: only apply to the receipt that was active at dispatch time.
@@ -23997,7 +24011,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 stats,
                 useProcessedColorStats ? &processedColorStats : nullptr,
                 displayStatsValidUi ? &displayStatsUi : nullptr,
-                flavorForTheWalk );
+                flavorForTheWalk, receipt->lookAssistDynamic() );
     const int baseTemperature = receipt->temperature() == -1
                               ? ui->horizontalSliderTemperature->value()
                               : receipt->temperature();
@@ -24828,7 +24842,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
      && baseTemperature <= ui->horizontalSliderTemperature->maximum()
      && baseTint >= ui->horizontalSliderTint->minimum() && baseTint <= ui->horizontalSliderTint->maximum()
      && lookAssistTryBaselineWhiteBalance(
-            retryInput, preset.exposure,
+            preset, retryInput, preset.exposure,
             receipt->lookAssistBaselineValid() ? receipt->lookAssistBaselineExposure() : preset.exposure,
             minColorBalanceSamples, measurePostLook ) )
     {
@@ -24926,6 +24940,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     m_lastLookAssistColorCastWarning =
         postColorCastWarningOf( postColorStatsValid, postColorStats );
     m_lastLookAssistSafetyFallback = false;
+    m_lastLookAssistDependsOnDynamic = preset.dependsOnDynamic;
 
     logInteractionEvent(
         QStringLiteral("look_assist.apply.auto_wb"),
@@ -25283,6 +25298,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             anchorKf.temperature = ui->horizontalSliderTemperature->value();
             anchorKf.tint = ui->horizontalSliderTint->value();
             LookAssistKeyframeCurve sampledCurve;
+            // No question for the time: an export has no deadline, and it needs the whole analysis.
             const bool sampledOk = ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,
                                                                                  m_pProcessingObject,
                                                                                  cutIn0,
@@ -27877,7 +27893,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
         waitTimeoutTimer->start( leftMs );
         // Read again directly before the render. With nothing left none is asked for, and the timeout refuses the request.
         if( look_assist_lifecycle::calibrationWaitLeftMs( waited(), waitBoundMs ) > 0 )
-            requestFrameRefresh( calibrationPending, "look-assist-dynamic-auto-calibration" );
+            requestFrameRefresh( calibrationPending, "look-assist-dynamic-auto-calibration", [waited, waitBoundMs]() {
+                return look_assist_lifecycle::calibrationWaitLeftMs( waited(), waitBoundMs ) > 0; } );
         return;
     }
     const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );
@@ -28256,15 +28273,15 @@ void MainWindow::clearPresentationForClipOpen( const char *reason )
     }
 }
 
-void MainWindow::requestFrameRefresh( bool resetCurrentFrameCache, const char *reason )
+void MainWindow::requestFrameRefresh( bool resetCurrentFrameCache, const char *reason, const std::function<bool()> &mayStart )
 {
     // A pump turn must not reset the frame cache under the analysis. The analysis's own GUI-side steps are not a turn.
     if( m_lookAssistPump.pumping() )
     {
         const QByteArray heldReason( reason ? reason : "" );
-        m_lookAssistPump.hold( [this, resetCurrentFrameCache, heldReason]()
+        m_lookAssistPump.hold( [this, resetCurrentFrameCache, heldReason, mayStart]()
         {
-            requestFrameRefresh( resetCurrentFrameCache, heldReason.constData() );
+            requestFrameRefresh( resetCurrentFrameCache, heldReason.constData(), mayStart );
         } );
         return;
     }
@@ -28282,27 +28299,46 @@ void MainWindow::requestFrameRefresh( bool resetCurrentFrameCache, const char *r
             .arg( bool01( ui->actionPlay->isChecked() ) )
             .arg( ui->horizontalSliderPosition->value() ) );
 
-    if( resetCurrentFrameCache && m_pMlvObject )
+    const auto markChanged = [this, resetCurrentFrameCache]()
     {
-        resetMlvCachedFrame( m_pMlvObject );
-    }
+        if( resetCurrentFrameCache && m_pMlvObject )
+        {
+            resetMlvCachedFrame( m_pMlvObject );
+        }
 
-    invalidateDisplayPreviewCache();
-    m_frameChanged = true;
+        invalidateDisplayPreviewCache();
+        m_frameChanged = true;
+    };
+    // With mayStart nothing is marked before the draw, where the frame timer could pick it up after the last moment.
+    if( !mayStart ) markChanged();
 
     if( !m_fileLoaded ) return;
 
     const auto attempts = std::make_shared<int>( 0 );
     const auto retry = std::make_shared<std::function<void()>>();
     const std::weak_ptr<std::function<void()>> weakRetry( retry );
-    *retry = [this, attempts, weakRetry, refreshReason]()
+    *retry = [this, attempts, weakRetry, refreshReason, markChanged, mayStart]()
     {
+        if( mayStart )
+        {
+            // Busy: everything that would make timerFrameEvent() leave the frame marked and undrawn.
+            const bool busy = m_frameStillDrawing || m_lookAssistPump.sessionOpen() || m_dontDraw || m_inOpeningProcess
+                || !m_exportQueue.empty();
+            const auto step = look_assist_lifecycle::boundedRefreshStep( m_fileLoaded, mayStart(), busy );
+            if( step == look_assist_lifecycle::RefreshStep::Drop ) return;
+            if( step == look_assist_lifecycle::RefreshStep::Draw )
+            {
+                markChanged();
+                timerFrameEvent();
+                return;
+            }
+        }
         // Holds off during a Look Assist analysis: m_frameChanged stays set, and the analysis's caller refreshes on landing.
-        if( !m_fileLoaded || !m_frameChanged || m_lookAssistPump.sessionOpen() )
+        else if( !m_fileLoaded || !m_frameChanged || m_lookAssistPump.sessionOpen() )
         {
             return;
         }
-        if( !m_frameStillDrawing )
+        else if( !m_frameStillDrawing )
         {
             timerFrameEvent();
             return;
@@ -35151,6 +35187,7 @@ void MainWindow::exportHandler( void )
                 anchorKf.temperature = ui->horizontalSliderTemperature->value();
                 anchorKf.tint = ui->horizontalSliderTint->value();
                 lookassist::LookAssistKeyframeCurve exportCurve;
+                // No question for the time: an export has no deadline, and it needs the whole analysis.
                 const bool sampledOk = ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,
                                                                                      m_pProcessingObject,
                                                                                      cutIn0,
@@ -43790,11 +43827,22 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
             .arg( bool01( ACTIVE_RECEIPT->lookAssistEnabled() ) )
             .arg( ui->horizontalSliderPosition->value() ) );
 
+    // A grade that a Dynamic-only step shapes, landed and not edited since, or one still being made: again for this mode, on the
+    // path of a flavor change. An edited grade stays as the user left it.
+    const bool gradeDependsOnMode = m_lookAssistAsyncTarget == ACTIVE_RECEIPT
+        || m_lookAssistDependsOnDynamic.value( ACTIVE_RECEIPT ) == lookAssistSliderState();
+    ACTIVE_RECEIPT->setLookAssistKeyframes( QString() );
+    m_activeDynamicLookCurve.keyframes.clear();
+    m_activeDynamicLookReceipt = nullptr;
+    if( gradeDependsOnMode && m_lookAssistApplied.flavorChanged( ACTIVE_RECEIPT, ACTIVE_RECEIPT->lookAssistEnabled() ) )
+    {
+        m_lookAssistFlavorOutcome.clear();
+        on_checkBoxLookAssistEnable_clicked( true );
+        return;
+    }
+
     if( !checked )
     {
-        ACTIVE_RECEIPT->setLookAssistKeyframes( QString() );
-        m_activeDynamicLookCurve.keyframes.clear();
-        m_activeDynamicLookReceipt = nullptr;
         waitForRenderThreadIdleBeforeCoreMutation( "look-assist-dynamic-off" );
         if( m_pProcessingObject )
         {
@@ -43809,9 +43857,6 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
         return;
     }
 
-    ACTIVE_RECEIPT->setLookAssistKeyframes( QString() );
-    m_activeDynamicLookCurve.keyframes.clear();
-    m_activeDynamicLookReceipt = nullptr;
     if( !export_receipt::shouldStartDynamicLookAssistOnToggle(
             checked,
             ACTIVE_RECEIPT->lookAssistEnabled(),

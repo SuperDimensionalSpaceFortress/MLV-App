@@ -1408,6 +1408,10 @@ private:
     int m_dynamicPendingTrimLaunchTint = 0;
     QHash<const ReceiptSettings *, export_receipt::DynamicPendingTrimDelta> m_exportPendingDynamicTrims;
     QSet<const void *> m_lookAssistSafetyFallbackReceipts;
+    // Landed grades that the other Dynamic mode would make differently, each with the sliders it left (LookAssistPreset::dependsOnDynamic).
+    QHash<const void *, QString> m_lookAssistDependsOnDynamic;
+    bool m_lastLookAssistDependsOnDynamic = false;
+    QString lookAssistSliderState() const;
     QSet<const void *> m_lookAssistFallbackRetryAttemptedReceipts;
     QHash<const void *, QVector<int>> m_lookAssistFallbackRetryQueues;
     bool m_lookAssistFallbackRetryInProgress = false;
@@ -2725,7 +2729,8 @@ private:
     GpuPreviewProcessingConfig gpuPreviewProcessingConfigForCurrentSettings(
         QString *reason );
     void clearPresentationForClipOpen( const char *reason );
-    void requestFrameRefresh( bool resetCurrentFrameCache, const char *reason = nullptr );
+    // mayStart: asked until the draw starts; once it says no, this refresh is dropped. Without it a refresh has no last moment.
+    void requestFrameRefresh( bool resetCurrentFrameCache, const char *reason = nullptr, const std::function<bool()> &mayStart = {} );
     void readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings *receipt , int version);
     static void writeXmlElementsToFile( QXmlStreamWriter *xmlWriter, ReceiptSettings *receipt );
     QString dynamicReplayBinding( const llrawproc_runtime_state_t *sampled = nullptr );

@@ -731,7 +731,8 @@ private:
         if (cancelled()) return {};
         QElapsedTimer clock;
         clock.start();
-        if (!jobObject.start(child)) return fallback(QStringLiteral("launch_failed"));
+        bool stopped = false;
+        if (!jobObject.start(child, cancelled, stopped)) return stopped ? Outcome() : fallback(QStringLiteral("launch_failed"));
         const qint64 pid = child.processId();
 
         if (child.write(packet) != packet.size()) return fallback(QStringLiteral("request_not_sent"));
@@ -862,7 +863,8 @@ private:
             return true;
         }
 
-        bool start(QProcess &child)
+        // Sets stopped and starts nothing when the caller has cancelled, or its deadline has passed, while this was made ready.
+        bool start(QProcess &child, const std::function<bool()> &cancelled, bool &stopped)
         {
             handle = CreateJobObjectW(nullptr, nullptr);
             if (!handle) return false;
@@ -888,7 +890,8 @@ private:
                     handleListReady = configureChildAttributes(list, handleListAttribute, inherited,
                                                                UpdateProcThreadAttribute, startup, a);
                 });
-                child.start();
+                stopped = cancelled();
+                if (!stopped) child.start();
                 child.setCreateProcessArgumentsModifier({});
             }
             DeleteProcThreadAttributeList(list);

@@ -19,9 +19,17 @@ assist active; it should have an aesthetic cinematic color grade.*
 The code is one table, `kCinematicFlavorDeltas` in `src/batch/LookAssistAnalysis.cpp`, read through
 `lookAssistCinematicDeltasForScene()`. `presetForLookAssistScene()` takes a trailing `flavor` argument that
 defaults to Classic; Classic returns before any flavor code runs. The flavor is laid over a preset by
-`lookAssistApplyFlavorDeltas()`, which `presetForLookAssistScene()` itself ends in.
+`lookAssistApplyFlavorDeltas()`, which `presetForLookAssistScene()` itself ends in. A last argument, off by
+default, says that Dynamic is on.
 
 ## Dynamic exposure and white balance
+
+With Dynamic off, a grade has the values and the number of renders it had before Dynamic existed, in the GUI and in
+batch. Three steps of the initial look run only with Dynamic on: the night shadow protection of Cinematic (below), the
+warmer second try after a tungsten solve that came out slightly too blue, and the check of the original white balance
+(see Reporting). A click on Dynamic makes the grade again when one of these steps matters for it and the sliders are as
+the grade left them. An edited grade, or one that came with a session file, keeps its sliders. One repair counts for
+both modes: with Fast Dual ISO and rows picked by hand, the analysis reads the picture with those rows, as shown.
 
 The initial look is a preview. During the last 30% of analysis, private workers sample
 the clip with the same RAW corrections, Dual ISO settings and exposure anchor. The
@@ -134,8 +142,8 @@ Intent, column by column:
 * **Pivot -**: gives back a little of the mid-tone brightness the contrast takes (measured on the fixtures: a
   lower pivot brightens, a higher one darkens).
 * **Shadows -**: lifted-but-not-milky blacks. Classic lifts the shadows (that is what makes a dark clip visible);
-  Cinematic lifts them less. On a Night frame with a flat RAW floor and a display median of 1–4,
-  Cinematic keeps half of the recovered shadows and adds 30 contrast points. This requires visible
+  Cinematic lifts them less. With Dynamic on, and only then, on a Night frame with a flat RAW floor and a display
+  median of 1–4, Cinematic keeps half of the recovered shadows and adds 30 contrast points. This requires visible
   highlight detail (p99 above 16 and at most 210), no neon spike and at most 0.2% above video white.
   Exposure, white balance, highlight roll-off and color follow the usual rules.
 * **Highlights -**: highlights rolled off harder than Classic: controlled, not clipped-looking.
@@ -534,7 +542,7 @@ or replacing the receipt requires fresh evidence. A replay check does not prove 
 
 ## Reporting
 
-When an automatic white balance shift triggers a green cast or a floor-lifted AWB risk, Look Assist
+With Dynamic on, when an automatic white balance shift triggers a green cast or a floor-lifted AWB risk, Look Assist
 first checks the original temperature and tint at the selected exposure. It renders one fresh
 thumbnail with the same grade. A verified neutral result keeps the exposure, contrast, vibrance,
 flavor and curve. The batch log records `safety_wb_retreat` and the decision

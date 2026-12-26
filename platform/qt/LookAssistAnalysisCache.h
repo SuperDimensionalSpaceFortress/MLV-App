@@ -68,6 +68,7 @@ struct LookAssistAnalysisCacheEntry
 {
     LookAssistAnalysisCacheKey key;
     int representativeFrame = -1;
+    bool dependsOnDynamic = false;
     bool safetyFallback = false;
     QString sceneName;
     int sceneId = 0;

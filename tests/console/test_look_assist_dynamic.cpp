@@ -247,7 +247,7 @@ TEST(LookAssistDynamic, PendingAutoCalibrationWaitsUntilResolvedBeforeSampling)
     ASSERT_TRUE(preLaunch.contains(QStringLiteral("dualIsoAutoCalibrationWaitExpired(")));
     ASSERT_TRUE(preLaunch.contains(QStringLiteral("setTimerType( Qt::PreciseTimer )")));
     ASSERT_TRUE(preLaunch.contains(QStringLiteral("waitTimeoutTimer->start( qMax( 1, remainingMs ) )")));
-    ASSERT_TRUE(preLaunch.contains(QStringLiteral("requestFrameRefresh( calibrationPending, \"look-assist-dynamic-auto-calibration\" );")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("requestFrameRefresh( calibrationPending, \"look-assist-dynamic-auto-calibration\", ")));
     ASSERT_EQ(3, src.count(QStringLiteral("if( !dynamicSamplingStartedAsync && !isDynamicAutoCalibrationWaitActive() )")));
 }
 

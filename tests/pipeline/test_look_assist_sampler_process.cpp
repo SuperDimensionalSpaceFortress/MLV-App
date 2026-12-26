@@ -2034,9 +2034,9 @@ TEST(LookAssistSamplerProcess, ALateSampleAndALateReplyAreNotAccepted)
     {
         const ScopedEnv child(childModeName, mode);
         int looks = 0, counted = 0;
-        // The fifth query is the first one of the wait: the four before it precede the launch.
+        // The sixth query is the first one of the wait: the five before it precede the launch.
         const auto outcome = outcomeOf(childFor(path, options), clipJob(path, 2, 1),
-                                       [&] { if (++looks == 5) QThread::msleep(5000); return false; },
+                                       [&] { if (++looks == 6) QThread::msleep(5000); return false; },
                                        [&](int, int) { ++counted; });
         ASSERT_EQ(0, counted);   // nor does a late sample move the "Keyframing Look (n/m)" counter
         ASSERT_TRUE(outcome.curve.isEmpty());
@@ -2122,9 +2122,14 @@ TEST(LookAssistSamplerProcess, CancellingStopsTheChildAndDoesNotFallBack)
     }
 
     /* A4 of the review of dcf2bd72: the deadline can pass while the request is made ready. A run that is over at one of its first
-     * three questions has made no folder for the child, then or later. */
+     * three questions has made no folder for the child, then or later. The fifth comes when all is ready, and directly before the
+     * launch: over there, no child was started either. A child writes its line soon, so that question gives it time to. */
     const auto child = childFor(path);
-    for (int last = 1; last <= 4; ++last)
+    QTemporaryDir logDir;
+    ASSERT_TRUE(logDir.isValid());
+    const QString log = logDir.filePath(QStringLiteral("children.txt"));
+    const ScopedEnv logName(childLogName, log.toLocal8Bit());
+    for (int last = 1; last <= 5; ++last)
     {
         QTemporaryDir dir;
         ASSERT_TRUE(dir.isValid());
@@ -2132,11 +2137,16 @@ TEST(LookAssistSamplerProcess, CancellingStopsTheChildAndDoesNotFallBack)
         const ScopedEnv tmp("TMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
         const auto empty = [&dir] { return QDir(dir.path()).entryList(QDir::Dirs | QDir::NoDotAndDotDot).isEmpty(); };
         std::vector<bool> made;   // at each question
-        const auto outcome = outcomeOf(child, job, [&] { made.push_back(!empty()); return int(made.size()) >= last; });
+        const auto outcome = outcomeOf(child, job, [&] {
+            made.push_back(!empty());
+            for (int i = 0; made.size() == 5 && i < 100 && !QFile::exists(log); ++i) QThread::msleep(20);
+            return int(made.size()) >= last;
+        });
         ASSERT_TRUE(outcome.curve.isEmpty() && outcome.fallback.isEmpty());
         ASSERT_EQ(size_t(last), made.size());
-        for (int question = 1; question <= last; ++question) ASSERT_EQ(question == 4, bool(made[size_t(question - 1)]));
+        for (int question = 1; question <= last; ++question) ASSERT_EQ(question >= 4, bool(made[size_t(question - 1)]));
         ASSERT_TRUE(empty());
+        ASSERT_FALSE(QFile::exists(log));
     }
 }
 
