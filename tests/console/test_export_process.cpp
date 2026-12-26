@@ -1300,13 +1300,15 @@ TEST( ExportProcess, QueueLimitCountsAPauseAnywhereInTheWait )
             if( ++asked == 4 && !encoder.openGate( "read" ) ) return true;
             return false;
         } );
+        encoder.pinFirstLook( 0.0 ); // no question while the queue is filled
         while( true )
         {
             while( front.waitForBytesWritten( 100 ) ) {} // until nothing more is taken, so the first look finds no room
             if( !hasRoom() ) break;
             ASSERT_TRUE( encoder.pipeline.writeAll( frame.constData(), frame.size() ) );
         }
-        asked = 0;
+        ASSERT_EQ( 0, asked );
+        StreamingPipelineTestAccess::setFirstLookClock( encoder.pipeline, {} );
         QObject::connect( &front, &QProcess::bytesWritten, [&]( qint64 ) { noted = true; } );
         StreamingPipelineTestAccess::setClock( encoder.pipeline, [&]() {
             ++readings;
