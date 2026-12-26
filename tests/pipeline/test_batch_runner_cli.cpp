@@ -2798,9 +2798,19 @@ bool writePlainClip(const QString &path, int emptyFrame = -1)
     rawi.raw_info.cfa_pattern = 0x02010100;
     rawi.raw_info.calibration_illuminant1 = 21;
 
+    /* a known camera: without its colour matrix every render is one flat colour */
+    mlv_idnt_hdr_t idnt;
+    std::memset(&idnt, 0, sizeof idnt);
+    std::memcpy(idnt.blockType, "IDNT", 4);
+    idnt.blockSize = static_cast<uint32_t>(sizeof idnt);
+    idnt.timestamp = 1100;
+    std::memcpy(idnt.cameraName, "Canon EOS 5D Mark III", 21);
+    idnt.cameraModel = 0x80000285;
+
     QByteArray bytes;
     bytes.append(reinterpret_cast<const char *>(&mlvi), sizeof mlvi);
     bytes.append(reinterpret_cast<const char *>(&rawi), sizeof rawi);
+    bytes.append(reinterpret_cast<const char *>(&idnt), sizeof idnt);
     for( int frame = 0; frame < kPlainFrames; ++frame )
     {
         QByteArray payload;
@@ -2820,7 +2830,8 @@ bool writePlainClip(const QString &path, int emptyFrame = -1)
     return f.open(QIODevice::WriteOnly) && f.write(bytes) == bytes.size();
 }
 
-/* The fixture receipt for that clip: all three frames, AMaZE, no dual ISO, no focus pixel map, the clip's own levels. */
+/* The fixture receipt for that clip: all three frames, AMaZE, Look Assist off, no dual ISO, no focus pixel map, the
+ * clip's own levels. */
 bool writePlainReceipt(const QString &path)
 {
     QString text = readText(tinyReceipt());
@@ -2831,7 +2842,8 @@ bool writePlainReceipt(const QString &path)
         QStringLiteral("<dualIso>2</dualIso>"), QStringLiteral("<dualIso>0</dualIso>"),
         QStringLiteral("<focusPixels>1</focusPixels>"), QStringLiteral("<focusPixels>0</focusPixels>"),
         QStringLiteral("<rawBlack>20470</rawBlack>"), QStringLiteral("<rawBlack>-1</rawBlack>"),
-        QStringLiteral("<rawWhite>2840</rawWhite>"), QStringLiteral("<rawWhite>-1</rawWhite>") };
+        QStringLiteral("<rawWhite>2840</rawWhite>"),
+        QStringLiteral("<rawWhite>-1</rawWhite><lookAssistEnabled>0</lookAssistEnabled>") };
     for( int i = 0; i < edits.size(); i += 2 )
     {
         if( text.count(edits.at(i)) != 1 ) return false;
@@ -3007,9 +3019,10 @@ void assertAFailedFrameIsRenderedAgain(const char *row, RenderEntry entry, bool 
     const int secondHit = getMlvLastProcessed8CacheHit();
     const int secondDirect = getMlvLastProcessed8DirectPathActive();
     std::printf("[RENDER-FAILURE] %s first flat=%d flag=%d; second flat=%d flag=%d equalsControl=%d cacheHit8=%d direct8=%d; "
-                "control flat=%d flag=%d direct8=%d sha1=%s\n",
+                "control first=%u last=%u flat=%d flag=%d direct8=%d sha1=%s\n",
                 row, isFlat(first) ? 1 : 0, firstFlag, isFlat(second) ? 1 : 0, secondFlag, second == control ? 1 : 0, secondHit,
-                secondDirect, isFlat(control) ? 1 : 0, controlFlag, controlDirect,
+                secondDirect, static_cast<unsigned>(control.front()), static_cast<unsigned>(control.back()),
+                isFlat(control) ? 1 : 0, controlFlag, controlDirect,
                 sha1Of(control.data(), control.size() * sizeof(uint16_t)).c_str());
 
     ASSERT_FALSE(isFlat(control));
