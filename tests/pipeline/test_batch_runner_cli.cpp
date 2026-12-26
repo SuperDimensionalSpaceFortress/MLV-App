@@ -18,6 +18,7 @@ extern "C" {
 }
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
+#include "corrupt_clip_fixture.h"
 #include "mlv_pipeline_fixture.h"
 #include "../../src/batch/ReceiptSafety.h"
 
@@ -2713,7 +2714,8 @@ int renderFailureEncoderStandIn(int argc, char **argv)
     int width = 0;
     int height = 0;
     int fps = 0;
-    if( std::sscanf(spec, "%dx%d@%d", &width, &height, &fps) != 3 || fps <= 0 || argc < 3 ) return 97;
+    if( std::sscanf(spec, "%dx%d@%d", &width, &height, &fps) != 3 || width <= 0 || height <= 0 || fps <= 0 || argc < 3 )
+        return 97;
 #ifdef Q_OS_WIN
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
@@ -2831,15 +2833,16 @@ bool writePlainClip(const QString &path, int emptyFrame = -1)
 }
 
 /* The fixture receipt for that clip: all three frames, AMaZE, Look Assist off, no dual ISO, no focus pixel map, the
- * clip's own levels. */
-bool writePlainReceipt(const QString &path)
+ * clip's own levels. forcedHq: dual ISO HQ, forced by the user. */
+bool writePlainReceipt(const QString &path, bool forcedHq = false)
 {
     QString text = readText(tinyReceipt());
     const QString amaze = QString::number(static_cast<int>(ReceiptSettings::AMaZE));
     const QStringList edits = {
         QStringLiteral("<cutOut>2</cutOut>"), QStringLiteral("<cutOut>3</cutOut>"),
         QStringLiteral("<debayer>2</debayer>"), QStringLiteral("<debayer>") + amaze + QStringLiteral("</debayer>"),
-        QStringLiteral("<dualIso>2</dualIso>"), QStringLiteral("<dualIso>0</dualIso>"),
+        QStringLiteral("<dualIso>2</dualIso>"), forcedHq ? QStringLiteral("<dualIso>1</dualIso>") : QStringLiteral("<dualIso>0</dualIso>"),
+        QStringLiteral("<dualIsoForced>0<"), forcedHq ? QStringLiteral("<dualIsoForced>1<") : QStringLiteral("<dualIsoForced>0<"),
         QStringLiteral("<focusPixels>1</focusPixels>"), QStringLiteral("<focusPixels>0</focusPixels>"),
         QStringLiteral("<rawBlack>20470</rawBlack>"), QStringLiteral("<rawBlack>-1</rawBlack>"),
         QStringLiteral("<rawWhite>2840</rawWhite>"),
@@ -2913,8 +2916,8 @@ std::string sha1Of(const void *data, size_t size)
                                     QCryptographicHash::Sha1).toHex().toStdString();
 }
 
-/* failedCall: 1-based AMaZE call that fails, 0 for none. */
-PlainExport exportPlainClip(int failedCall, int emptyFrame = -1)
+/* failedCall: 1-based AMaZE call that fails, 0 for none. forcedHqRawFailure: forced dual ISO HQ and every raw read fails. */
+PlainExport exportPlainClip(int failedCall, int emptyFrame = -1, bool forcedHqRawFailure = false)
 {
     PlainExport r;
     QTemporaryDir dir;
@@ -2923,7 +2926,7 @@ PlainExport exportPlainClip(int failedCall, int emptyFrame = -1)
     const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
     const QString log = QDir(dir.path()).filePath(QStringLiteral("run.log"));
     ASSERT_TRUE(!clip.isEmpty() && QDir().mkpath(out));
-    ASSERT_TRUE(writePlainClip(clip, emptyFrame) && writePlainReceipt(receipt));
+    ASSERT_TRUE(writePlainClip(clip, emptyFrame) && writePlainReceipt(receipt, forcedHqRawFailure));
     {
         BatchCliScope scope(log);
         EncoderStandInScope standIn;
@@ -2931,6 +2934,7 @@ PlainExport exportPlainClip(int failedCall, int emptyFrame = -1)
         useRenderedH264(QCoreApplication::applicationFilePath());
         BatchContext::setReceiptPath(receipt);
         if( failedCall > 0 ) amazeDemosaicSetAllocationFailureForTesting(failedCall + 1);
+        if( forcedHqRawFailure ) mlvCacheSetRawAcquisitionFailureForTesting(1);
         r.exitCode = BatchRunner::run(clip, out);
     }
     r.log = readText(log);
@@ -3054,6 +3058,64 @@ TEST(BatchRunnerCli, RenderFailureRefusesTheFrameThatFailed)
     assertRefusedAt(exportPlainClip(3), 2);
 }
 
+/* adversary b09d8b4f A4: under forced HQ a raw read that failed never reached the merge; the error names the failed render,
+ * not the merge. */
+TEST(BatchRunnerCli, RenderFailureUnderForcedHqNamesTheRender)
+{
+    const PlainExport r = exportPlainClip(0, -1, true);
+    assertRefusedAt(r, 0);
+    ASSERT_FALSE(r.log.contains(QStringLiteral("RENDER_DUAL_ISO_NOT_APPLIED")));
+}
+
+/* adversary b09d8b4f A2: a failed render writes no processed-stage capture. The capture reads its variables once per
+ * process, so the test runs itself again with them set. */
+TEST(BatchRunnerCli, RenderFailureIsNotCaptured)
+{
+    static const char kDirVar[] = "MLVAPP_PIPELINE_CAPTURE_DIR";
+    static const char kChildVar[] = "MLVAPP_TEST_RENDER_FAILURE_CAPTURE_CHILD";
+    if( !qEnvironmentVariableIsSet(kChildVar) )
+    {
+        QTemporaryDir shots;
+        ASSERT_TRUE(shots.isValid());
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QString::fromLatin1(kDirVar), shots.path());
+        env.insert(QStringLiteral("MLVAPP_PIPELINE_CAPTURE_LABEL"), QStringLiteral("run"));
+        env.insert(QStringLiteral("MLVAPP_PIPELINE_CAPTURE_FRAMES"), QStringLiteral("1"));
+        env.insert(QString::fromLatin1(kChildVar), QStringLiteral("1"));
+        QProcess child;
+        child.setProcessEnvironment(env);
+        child.setProcessChannelMode(QProcess::MergedChannels);
+        child.start(QCoreApplication::applicationFilePath(),
+                    QStringList{ QStringLiteral("--gtest_filter=BatchRunnerCli.RenderFailureIsNotCaptured") });
+        ASSERT_TRUE(child.waitForFinished(120000));
+        std::printf("%s", child.readAll().constData());
+        ASSERT_EQ(0, child.exitCode());
+        return;
+    }
+    const QDir shots(qEnvironmentVariable(kDirVar));
+    const auto processedShots = [&]() {
+        return static_cast<int>(shots.entryList(QStringList() << QStringLiteral("run_S4_*") << QStringLiteral("run_S5_*"),
+                                                QDir::Files).size());
+    };
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    MlvPipelineFixture fixture;
+    openPlainFixture(fixture, dir, false);
+    RenderFailureScope failure;
+    debayerAmazeSetAllocationFailureForTesting(1);
+    renderBy(fixture, RenderEntry::Frame16, 1);
+    const int after16 = processedShots();
+    renderBy(fixture, RenderEntry::Frame8, 1);
+    const int after8 = processedShots();
+    RenderFailureScope::off();
+    renderBy(fixture, RenderEntry::Frame8, 1);
+    std::printf("[RENDER-FAILURE] capture files after a failed 16-bit render=%d, 8-bit=%d, after a good render=%d\n",
+                after16, after8, processedShots());
+    ASSERT_EQ(0, after16);
+    ASSERT_EQ(0, after8);
+    ASSERT_TRUE(processedShots() > 0); /* the capture was on */
+}
+
 /* G1: without a failure the encoder gets three pictures, the same ones each time. */
 TEST(BatchRunnerCli, RenderWithoutAFailureExportsEveryFrame)
 {
@@ -3093,6 +3155,29 @@ TEST(BatchRunnerCli, AKnownBadFrameIsNotARenderFailure)
             ASSERT_EQ(0, mlvLastFrameRenderFailed());
         }
     }
+}
+
+/* G2 (adversary b09d8b4f A1): so is a frame whose payload this very render finds damaged: no flag, and it is kept, as
+ * before (RENDER-UNREADABLE-FRAME-SILENT-BLACK-1 is the card that reports it). */
+TEST(BatchRunnerCli, AFrameFoundUnreadableIsNotARenderFailure)
+{
+    corrupt_clip::Workspace workspace;
+    ASSERT_TRUE(workspace.ready());
+    const std::string clip = workspace.build(corrupt_clip::Damage::C1_SoiOverwritten, 7);
+    ASSERT_FALSE(clip.empty());
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE(fixture.openClipFile(QString::fromStdString(clip), &error));
+    ASSERT_TRUE(fixture.loadReceipt(QStringLiteral("tests/fixtures/receipts/tiny_dual_iso_preview.marxml"), &error));
+    ASSERT_TRUE(fixture.applyReceipt(&error));
+    setMlvAlwaysUseAmaze(fixture.video());
+    ASSERT_EQ(0, mlvFrameIsKnownBad(fixture.video(), 7));
+    const std::vector<uint16_t> first = renderBy(fixture, RenderEntry::Frame16, 7);
+    ASSERT_EQ(0, mlvLastFrameRenderFailed());
+    ASSERT_EQ(1, mlvFrameIsKnownBad(fixture.video(), 7));
+    ASSERT_EQ(1, fixture.video()->current_processed_frame_active);
+    std::printf("[RENDER-FAILURE] G2 damaged payload flat=%d sha1=%s\n", isFlat(first) ? 1 : 0,
+                sha1Of(first.data(), first.size() * sizeof(uint16_t)).c_str());
 }
 
 /* R2 */

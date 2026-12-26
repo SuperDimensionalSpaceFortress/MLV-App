@@ -132,7 +132,8 @@ int mlvLastFrameRenderFailed(void)
 {
     return g_mlv_last_frame_render_failed;
 }
-/* A frame already known to be unreadable never sets the flag: its export and its caching stay as they were. */
+/* A frame known to be unreadable, this render's own decode included, never sets the flag: its export and its caching stay
+ * as they were. */
 static void mlv_note_frame_render_failed(mlvObject_t * video, uint64_t frameIndex)
 {
     if (!mlvFrameIsKnownBad(video, frameIndex)) g_mlv_last_frame_render_failed = 1;
@@ -9430,11 +9431,16 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
         {
             const double debayer_start = mlv_stage_timing_now();
             getMlvRawFrameDebayered(video, frameIndex, unprocessed_frame);
-            /* RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a failed render is never stored; the else branch at
-             * processed16_store then clears the current-frame slot. */
-            if (g_mlv_last_frame_render_failed) store_processed16_cache = 0;
             g_mlv_last_debayered_frame_ms = (mlv_stage_timing_now() - debayer_start) * 1000.0;
             mlv_stage_timing_note_elapsed("debayered_frame", frameIndex, g_mlv_last_debayered_frame_ms);
+            /* RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a failed render is never processed (its S4 stage capture would record
+             * a black frame) and never stored; the else branch at processed16_store clears the current-frame slot. */
+            if (g_mlv_last_frame_render_failed)
+            {
+                store_processed16_cache = 0;
+                memset(outputFrame, 0, (size_t)rgb_frame_size * sizeof(uint16_t));
+                goto processed16_store;
+            }
         }
     }
 

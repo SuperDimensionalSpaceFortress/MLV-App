@@ -1447,10 +1447,13 @@ int BatchRunner::exportRenderedVideoFile(
                 }
                 else if( action == FORCED_HQ_FRAME_STOP )
                 {
-                    BatchLogger::err(QStringLiteral("[BATCH] ERROR: RENDER_DUAL_ISO_NOT_APPLIED clip=%1 frame=%2\n")
-                        .arg(baseName, QString::number(frameIndex)));
-                    reconstructionFailed = true;
-                    break;
+                    if( !mlvLastFrameRenderFailed() ) /* a failed raw read never got to the merge: named just below */
+                    {
+                        BatchLogger::err(QStringLiteral("[BATCH] ERROR: RENDER_DUAL_ISO_NOT_APPLIED clip=%1 frame=%2\n")
+                            .arg(baseName, QString::number(frameIndex)));
+                        reconstructionFailed = true;
+                        break;
+                    }
                 }
             }
             /* RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a frame whose render failed (no memory for the debayer or a buffer)
