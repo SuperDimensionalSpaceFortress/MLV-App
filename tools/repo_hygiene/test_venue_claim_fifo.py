@@ -57,6 +57,62 @@ def utc_iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+TICKET_READ_LIMIT_SEC = 5.0
+
+
+def quoted(read) -> str:
+    """What a failure message quotes from a live file: a refused read is said in the message, never raised in place of the failure."""
+    try:
+        return read()
+    except OSError as exc:
+        return f"(the log was not read: {exc!r})"
+
+
+def refuse_event_words(case_dir: Path) -> None:
+    """The venue logs print run dirs as they are and many checks here look for an event word anywhere in a line, so no fixture path may carry one."""
+    if re.search(r"(TICKET|CLAIM|BATCH|CHAIN|GATE)_[A-Z]", str(case_dir)):
+        raise AssertionError(f"the temp root carries a log event word, so a path line would read as that event: {case_dir}")
+
+
+def read_past_a_hold(read, limit_sec: float = TICKET_READ_LIMIT_SEC, clock=time.monotonic, sleep=time.sleep):
+    """read(), again every 50 ms while Windows refuses it for a sharing violation, so another process's hold on a live log does not fail a check; it gives up with that error once a read that started at or
+    past limit_sec was refused. Everything else is raised at once."""
+    end = clock() + limit_sec
+    while True:
+        last = clock() >= end
+        try:
+            return read()
+        except PermissionError as exc:
+            if last or getattr(exc, "winerror", None) not in (None, 5, 32):
+                raise
+        sleep(max(0.0, min(0.05, end - clock())))
+
+
+def read_one_ticket(ticket_dir: Path, context=lambda: "", limit_sec: float = TICKET_READ_LIMIT_SEC, clock=time.monotonic, sleep=time.sleep, read=lambda f: f.read_text(encoding="utf-8"), name: str | None = None) -> dict:
+    """The one ticket in ticket_dir, whose live owner may be replacing it (a heartbeat): Windows can refuse that one read. Listed and read again, every 50 ms, only on a sharing violation or on a file gone
+    since the listing; it gives up with that error once a read that started at or past limit_sec was refused. Everything else is raised at once, broken JSON too (the writer publishes with a move).
+    name is the file the ticket must be. A wrong count or name fails at that listing, and context() is read for the message only, outside the retry: its own OSError is quoted, never retried."""
+    def fail(what: str):
+        raise AssertionError(f"{what}\n{quoted(context)}")
+    end = clock() + limit_sec
+    while True:
+        files = list(ticket_dir.glob("*.ticket.json")) if ticket_dir.exists() else []
+        if len(files) != 1:
+            fail(f"one cooldown ticket expected, found {files}")
+        if name is not None and files[0].name != name:
+            fail(f"found {files[0].name}, expected {name}: not the ticket the batch took for its cooldown")
+        last = clock() >= end   # asked right before the read: the listing takes time too
+        try:
+            text = read(files[0])
+        except (PermissionError, FileNotFoundError) as exc:
+            # open() reports a sharing violation as errno 13 with NO winerror (it goes through the C runtime); a Win32 call gives 5 or 32
+            if last or (isinstance(exc, PermissionError) and getattr(exc, "winerror", None) not in (None, 5, 32)):
+                raise
+        else:
+            return json.loads(text)
+        sleep(max(0.0, min(0.05, end - clock())))
+
+
 @requires_windows_pwsh
 class VenueClaimFifoTests(unittest.TestCase):
     @classmethod
@@ -79,6 +135,7 @@ class VenueClaimFifoTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.case = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp))
+        refuse_event_words(self.case)
         self.claims = self.case / "claims"
         self.claim_path = self.claims / "bachelor.claim.json"
         self.ticket_dir = self.claims / "bachelor.tickets"
@@ -144,10 +201,10 @@ class VenueClaimFifoTests(unittest.TestCase):
 
     def log_has(self, run_dir: Path, needle: str) -> bool:
         f = run_dir / "chain.log"
-        return f.exists() and needle in f.read_text(encoding="utf-8")
+        return f.exists() and needle in read_past_a_hold(lambda: f.read_text(encoding="utf-8"))
 
     def chain_log(self, run_dir: Path) -> list[str]:
-        return (run_dir / "chain.log").read_text(encoding="utf-8").splitlines()
+        return read_past_a_hold(lambda: (run_dir / "chain.log").read_text(encoding="utf-8")).splitlines()
 
     def leg_starts(self) -> list[str]:
         if not self.leg_log.exists():
@@ -396,7 +453,7 @@ $plain = Request-VenueClaim -Venue bachelor -RunDir 'run-L2' -ClaimDir $d
         try:
             outs = [self.finish(p, 240) for p in (px, pa, pb)]
         except subprocess.TimeoutExpired:
-            logs = {rd.name: (rd / "chain.log").read_text(encoding="utf-8") if (rd / "chain.log").exists() else "(no chain.log)" for rd in (rd_x, rd_a, rd_b)}
+            logs = {rd.name: quoted(lambda f=rd / "chain.log": f.read_text(encoding="utf-8", errors="replace") if f.exists() else "(no chain.log)") for rd in (rd_x, rd_a, rd_b)}
             tickets = sorted(f.name for f in self.ticket_dir.glob("*.ticket.json")) if self.ticket_dir.exists() else []
             self.fail("a chain did not finish in 240 s\n" + "\n----\n".join(f"{k}:\n{v}" for k, v in logs.items()) + f"\nclaim exists={self.claim_path.exists()} tickets={tickets} legs={self.leg_starts()}")
         self.assertEqual([p.returncode for p in (px, pa, pb)], [0, 0, 0], "\n----\n".join(outs))
@@ -2169,6 +2226,7 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.case = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp))
+        refuse_event_words(self.case)
         self.claims = self.case / "claims"
         self.claim_path = self.claims / "bachelor.claim.json"
         self.ticket_dir = self.claims / "bachelor.tickets"
@@ -2219,7 +2277,7 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
     @staticmethod
     def batch_log(p: subprocess.Popen) -> str:
         f = Path(p.run_dir) / "batch.log"   # type: ignore[attr-defined]
-        return f.read_text(encoding="utf-8", errors="replace") if f.exists() else ""
+        return read_past_a_hold(lambda: f.read_text(encoding="utf-8", errors="replace")) if f.exists() else ""
 
     def wait_for(self, predicate, what: str, timeout: float = 90.0) -> None:
         t0 = time.time()
@@ -2232,7 +2290,8 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
     def claim_taken_utc(self, p: subprocess.Popen) -> datetime:
         import re
         m = re.search(r"CLAIM_TAKEN batch=1 nonce=\S+ expiresUtc=(\S+)", self.batch_log(p))
-        self.assertIsNotNone(m, f"no CLAIM_TAKEN line:\n{self.batch_log(p)}\n{Path(p.out_path).read_text(encoding='utf-8', errors='replace')}")   # type: ignore[attr-defined]
+        if m is None:   # an assert's message argument is built even when it passes: the live files are read on a failure only
+            self.fail(f"no CLAIM_TAKEN line:\n{quoted(lambda: self.batch_log(p))}\n{quoted(lambda: Path(p.out_path).read_text(encoding='utf-8', errors='replace'))}")   # type: ignore[attr-defined]
         return datetime.fromisoformat(m.group(1).replace("Z", "+00:00")[:26] + "+00:00" if "+" not in m.group(1)[-6:] else m.group(1))
 
     def test_a_lease_batch_that_waited_longer_takes_the_claim_before_a_later_one_that_polls_faster(self) -> None:
@@ -2300,12 +2359,14 @@ $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B
         self.assertEqual(r["phaseA"], "cooldown", "the phase is stored in its one spelling")
         self.assertEqual((r["b1"], r["b1Granted"]), ("TAKEN", True), "a cooldown ticket, however spelled, never blocks a ready waiter behind it")
 
+    COOLDOWN_TICKET_TAKEN = r"(?m)^\S+ TICKET_TAKEN batch=2 ticket=(\S+) phase=cooldown "   # the event, after its stamp: a run dir printed on another line can spell the same words
+
     def wait_for_cooldown_ticket(self, p: subprocess.Popen) -> None:
         # BATCH_WAIT is logged BEFORE the ticket is taken (the ticket call is a bounded read on its own thread), so wait for the TICKET_TAKEN line: the ticket file exists once it is logged
         try:
-            self.wait_for(lambda: "TICKET_TAKEN batch=2" in self.batch_log(p), "batch 2's cooldown ticket taken")
+            self.wait_for(lambda: re.search(self.COOLDOWN_TICKET_TAKEN, self.batch_log(p)), "batch 2's cooldown ticket taken")
         except AssertionError as exc:
-            self.fail(f"{exc}\n{self.batch_log(p)}")
+            self.fail(f"{exc}\n{quoted(lambda: self.batch_log(p))}")
 
     def test_a_slow_ticket_worker_leaves_no_ticket_at_batch_wait_and_the_helper_waits_for_ticket_taken(self) -> None:
         # Grok CoS G2(b) (#878): the r4 race was a heartbeat test that waited for BATCH_WAIT, logged before the cooldown ticket is taken. The ticket worker is made SLOW here (a copy of
@@ -2327,13 +2388,16 @@ $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B
         try:
             self.wait_for(lambda: "BATCH_WAIT batch=2" in self.batch_log(p), "batch 2's BATCH_WAIT line")
         except AssertionError as exc:
-            self.fail(f"{exc}\n{self.batch_log(p)}")
-        self.assertEqual(tickets(), [], f"a ticket exists at BATCH_WAIT although the worker is slow: the slow-worker seam did not bite\n{self.batch_log(p)}")
+            self.fail(f"{exc}\n{quoted(lambda: self.batch_log(p))}")
+        early = tickets()
+        if early:
+            self.fail(f"a ticket exists at BATCH_WAIT although the worker is slow: the slow-worker seam did not bite: {early}\n{quoted(lambda: self.batch_log(p))}")
         self.wait_for_cooldown_ticket(p)
-        self.assertEqual(len(tickets()), 1, f"TICKET_TAKEN is logged but the ticket file is not there\n{self.batch_log(p)}")
+        self.assert_the_taken_ticket_is_there(p)
         log = self.batch_log(p)
         self.assertLess(log.index("BATCH_WAIT batch=2"), log.index("TICKET_TAKEN batch=2"))
         p.wait(timeout=180)
+        self.taken_ticket_name(p)   # no retake in the finished run either
 
     ATOMIC_PHASE = """
 $A = New-VenueTicket -Venue bachelor -RunDir 'run-A' -ClaimDir $d
@@ -2366,17 +2430,434 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         spec_b.write_text(json.dumps({"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": "fx-b", "backends": ["cpu", "cuda"], "scaleFactor": 1}), encoding="utf-8")
         p = self.start_batch("W", claim_poll=1, specs=f"{self.spec},{spec_b}", extra=("-TicketBeatSec", "1"), cooldown="14", FAKE_LEASE_REMAIN="70,2700", FAKE_LEG_REMAIN="50,2600")
         self.wait_for_cooldown_ticket(p)
-        def ticket() -> dict:
-            files = list(self.ticket_dir.glob("*.ticket.json")) if self.ticket_dir.exists() else []
-            self.assertEqual(len(files), 1, f"one cooldown ticket expected, found {files}\n{self.batch_log(p)}")
-            return json.loads(files[0].read_text(encoding="utf-8"))
-        t1 = ticket()
+        t1 = self.taken_ticket(p)
         self.assertEqual(t1["phase"], "cooldown")
         self.assertLessEqual(t1["staleAfterSec"], 900, "the ticket's lifetime must not grow with the wait")
         time.sleep(4.0)
-        t2 = ticket()
-        self.assertNotEqual(t1["heartbeatUtc"], t2["heartbeatUtc"], "the wait refreshed no heartbeat: a long cooldown outlives its ticket")
+        t2 = self.taken_ticket(p)
+        self.assert_the_wait_beat(t1, t2)
         p.wait(timeout=180)
+        self.taken_ticket_name(p)   # a retake's file is there before its log line, so the finished log is asked once more
+
+    def assert_the_taken_ticket_is_there(self, p: subprocess.Popen) -> None:
+        there = [f.name for f in self.ticket_dir.glob("*.ticket.json")]
+        name = self.taken_ticket_name(p)
+        if there != [name]:   # the log is read again for the message only, so only on a failure
+            self.fail(f"TICKET_TAKEN is logged but the ticket file it names is not there: named {name}, found {there}\n{quoted(lambda: self.batch_log(p))}")
+
+    def taken_ticket_name(self, p: subprocess.Popen) -> str:
+        log = self.batch_log(p)   # one read: the message quotes what was searched
+        names = re.findall(self.COOLDOWN_TICKET_TAKEN, log)
+        self.assertEqual(len(names), 1, f"the log names no one ticket taken for batch 2's cooldown\n{log}")
+        out = getattr(p, "out_path", None)   # a line whose append to batch.log was refused is on stdout only
+        said = log if out is None or not Path(out).exists() else log + "\n" + read_past_a_hold(lambda: Path(out).read_text(encoding="utf-8", errors="replace"))
+        self.assertNotRegex(said, r"(?m)^\S+ TICKET_RETAKEN batch=2 ", "batch 2's ticket was taken anew: the one there now is not the one it took for its cooldown")
+        return names[0]
+
+    def taken_ticket(self, p: subprocess.Popen) -> dict:
+        """The ticket batch 2 took for its cooldown, which it replaces every second for its heartbeat. One taken anew after a loss is a failure, never read as this one."""
+        return read_one_ticket(self.ticket_dir, context=lambda: self.batch_log(p), name=self.taken_ticket_name(p))
+
+    def assert_the_wait_beat(self, t1: dict, t2: dict) -> None:
+        self.assertEqual((t2["phase"], t2["nonce"]), ("cooldown", t1["nonce"]), "the second read is not the same ticket still in its cooldown: its heartbeatUtc says nothing about the wait's heartbeat")
+        self.assertNotEqual(t1["heartbeatUtc"], t2["heartbeatUtc"], "the wait refreshed no heartbeat: a long cooldown outlives its ticket")
+
+    # ---- CI-FLAKE-VENUE-FIFO-TICKET-READ-SHARING-1: the reader of a ticket that its live owner replaces (hosted job 159515497237: PermissionError on the test above's one read) ----
+
+    def a_ticket_file(self, body: str = '{"phase": "cooldown"}', name: str = "0000000000000000101-p1-1") -> Path:
+        self.ticket_dir.mkdir(parents=True, exist_ok=True)
+        f = self.ticket_dir / f"{name}.ticket.json"
+        f.write_text(body, encoding="utf-8")
+        return f
+
+    def hold_with_no_share(self, f: Path):
+        """f held open with share mode 0 until release(): a real sharing violation for every other open, with no timing in it."""
+        hold = self.lease.ExclusiveHold(f)
+        self.addCleanup(hold.release)
+        with self.assertRaises(PermissionError):   # the hold bites: the single read of the base meets it for certain
+            f.read_text(encoding="utf-8")
+        return hold
+
+    def test_a_ticket_held_for_a_moment_is_read_again(self) -> None:
+        hold, naps = self.hold_with_no_share(self.a_ticket_file()), []
+        def sleep(sec: float) -> None:   # the holder lets go only after the first read was refused
+            naps.append(sec)
+            hold.release()
+        self.assertEqual(read_one_ticket(self.ticket_dir, clock=lambda: 0.0, sleep=sleep), {"phase": "cooldown"})
+        self.assertEqual(len(naps), 1)
+
+    def test_a_ticket_held_past_the_limit_raises_the_sharing_violation(self) -> None:
+        self.hold_with_no_share(self.a_ticket_file())
+        now = [0.0]
+        def sleep(sec: float) -> None:
+            now[0] += sec
+        with self.assertRaises(PermissionError):
+            read_one_ticket(self.ticket_dir, clock=lambda: now[0], sleep=sleep)
+        self.assertEqual(now[0], TICKET_READ_LIMIT_SEC, "it gave up before, or went on after, the limit")
+
+    def test_a_ticket_that_vanished_after_the_listing_is_listed_again(self) -> None:
+        first = self.a_ticket_file()
+        def read(f: Path) -> str:
+            if f == first:
+                f.unlink()
+                self.a_ticket_file('{"phase": "waiting"}', name="0000000000000000102-p1-1")
+            return f.read_text(encoding="utf-8")
+        self.assertEqual(read_one_ticket(self.ticket_dir, clock=lambda: 0.0, sleep=lambda sec: None, read=read), {"phase": "waiting"})
+
+    def test_only_a_later_heartbeat_of_the_same_cooldown_ticket_counts_as_one(self) -> None:
+        # adversary A2 on b6b1c9a1: a second read made again after the wait's end finds the flip to waiting (it writes a new heartbeatUtc too), or the ticket taken anew after a loss: neither is a heartbeat
+        t1 = {"phase": "cooldown", "heartbeatUtc": "2026-12-26T20:00:00Z", "nonce": "a"}
+        self.assert_the_wait_beat(t1, {**t1, "heartbeatUtc": "2026-12-26T20:00:01Z"})
+        for name, t2 in (("no beat", t1), ("the flip to waiting", {**t1, "phase": "waiting", "heartbeatUtc": "2026-12-26T20:00:14Z"}), ("a new ticket", {**t1, "nonce": "b", "heartbeatUtc": "2026-12-26T20:00:05Z"})):
+            with self.subTest(name), self.assertRaises(AssertionError):
+                self.assert_the_wait_beat(t1, t2)
+
+    def test_only_the_ticket_the_log_names_as_taken_for_the_cooldown_is_accepted(self) -> None:
+        # adversary A1, A2 on a575035a: no ticket at all passed when the log named none for the cooldown (it was taken later, phase=waiting), and a ticket taken anew after a loss passed for the first one
+        from types import SimpleNamespace
+        p, first, other = SimpleNamespace(run_dir=self.case), "0000000000000000101-p1-1", "0000000000000000102-p1-1"
+        cooldown = f"T TICKET_TAKEN batch=2 ticket={first}.ticket.json phase=cooldown (before the wait)\n"
+        waiting = f"T TICKET_UNAVAILABLE batch=2 timeout\nT TICKET_TAKEN batch=2 ticket={first}.ticket.json phase=waiting position=1/1\n"
+        for name, log, there, good in (("the named one", cooldown, first, True), ("another one", cooldown, other, False), ("none", cooldown, None, False), ("none, none named", waiting, None, False),
+                                       ("taken after the wait", waiting, first, False)):
+            for f in self.ticket_dir.glob("*"):
+                f.unlink()
+            if there:
+                self.a_ticket_file(name=there)
+            (self.case / "batch.log").write_text(log, encoding="utf-8")
+            for check in (self.assert_the_taken_ticket_is_there, self.taken_ticket):
+                with self.subTest(name, check=check.__name__):
+                    if good:
+                        check(p)
+                    else:
+                        with self.assertRaises(AssertionError):
+                            check(p)
+
+    def test_the_log_is_not_read_between_the_ticket_listing_and_its_open(self) -> None:
+        # adversary A1 on 06aa4ff3: the name check built its message, so it read batch.log, before every open. That time fell after the deadline sample, and a refused LOG read was retried as a ticket's
+        name, events, refusals = "0000000000000000101-p1-1.ticket.json", [], []
+        class Ticket:
+            def __init__(self, name: str) -> None:
+                self.name = name
+            def read_text(self, encoding: str) -> str:
+                events.append("open")
+                if refusals:
+                    raise refusals.pop()
+                return '{"phase": "cooldown"}'
+        class Listing:
+            there = name
+            def exists(self) -> bool:
+                return True
+            def glob(self, pattern: str) -> list:
+                events.append("list")
+                return [Ticket(self.there)]
+        def counted_log(p: object) -> str:
+            events.append("log")
+            return f"T TICKET_TAKEN batch=2 ticket={name} phase=cooldown (before the wait)\n"
+        self.batch_log, self.ticket_dir = counted_log, Listing()   # type: ignore[assignment, method-assign]
+        for case, refused, want in (("read at once", [], ["list", "open"]), ("refused once", [PermissionError(13, "held")], ["list", "open", "list", "open"])):
+            events.clear()
+            refusals[:] = refused
+            with self.subTest(case):
+                self.assertEqual(self.taken_ticket(None), {"phase": "cooldown"})
+                self.assertEqual(events[events.index("list"):], want)   # the log is read for the ticket's name before the first listing
+        events.clear()
+        self.ticket_dir.there = "0000000000000000102-p1-1.ticket.json"
+        with self.subTest("another ticket"), self.assertRaisesRegex(AssertionError, r"(?s)0000000000000000102.*not the ticket the batch took for its cooldown\nT TICKET_TAKEN batch=2 "):
+            self.taken_ticket(None)
+        self.assertNotIn("open", events)
+
+    def test_a_log_that_cannot_be_read_never_replaces_or_retries_a_wrong_ticket(self) -> None:
+        # sol r2 blocker on c4f796f7: the wrong-name message read batch.log inside the retried read, so a refused LOG read was retried as the ticket's and the named ticket listed next was accepted
+        name, other = "0000000000000000101-p1-1.ticket.json", "0000000000000000102-p1-1.ticket.json"
+        class Ticket:
+            def __init__(self, name: str) -> None:
+                self.name = name
+            def read_text(self, encoding: str) -> str:
+                return '{"phase": "cooldown"}'
+            def __repr__(self) -> str:
+                return self.name
+        for exc in (PermissionError(13, "held"), FileNotFoundError(2, "gone"), OSError(5, "I/O error")):
+            for refusals in (1, 10**9):   # the diagnostic's log read is refused once, or for good
+                for wrong, want in (([other], rf"(?s){other}, expected {name}.*the log was not read"), ([], r"(?s)found \[\].*the log was not read"),
+                                    ([name, other], rf"(?s)found \[{name}, {other}\].*the log was not read")):
+                    listings, listed, refused = [wrong, [name]], [], []
+                    class Listing:
+                        def exists(self) -> bool:
+                            return True
+                        def glob(self, pattern: str) -> list:
+                            listed.append(1)
+                            return [Ticket(n) for n in (listings.pop(0) if len(listings) > 1 else listings[0])]
+                    def log(p: object) -> str:
+                        if listed and len(refused) < refusals:   # a read before the first listing is the one for the ticket's name, not a diagnostic's
+                            refused.append(1)
+                            raise exc
+                        return f"T TICKET_TAKEN batch=2 ticket={name} phase=cooldown (before the wait)\n"
+                    self.batch_log, self.ticket_dir = log, Listing()   # type: ignore[assignment, method-assign]
+                    check = (lambda: self.taken_ticket(None)) if wrong == [other] else (lambda: read_one_ticket(self.ticket_dir, context=lambda: log(None), limit_sec=0.1))
+                    with self.subTest(exc=type(exc).__name__, refusals=refusals, wrong=len(wrong)), self.assertRaisesRegex(AssertionError, want):
+                        check()
+
+    def test_the_log_is_read_once_for_the_tickets_name_so_no_message_read_can_fail_a_good_check(self) -> None:
+        # the sibling of the above: the messages of the name lookup and of the there-check read batch.log again even when both passed, so a refused read failed a good ticket
+        from types import SimpleNamespace
+        name, reads = "0000000000000000101-p1-1.ticket.json", []
+        def log(p: object) -> str:
+            reads.append(1)
+            if len(reads) > 1:
+                raise PermissionError(13, "held")
+            return f"T TICKET_TAKEN batch=2 ticket={name} phase=cooldown (before the wait)\n"
+        self.batch_log = log   # type: ignore[assignment, method-assign]
+        self.a_ticket_file(name=name.removesuffix(".ticket.json"))
+        for check in (self.taken_ticket_name, self.assert_the_taken_ticket_is_there, self.taken_ticket):
+            reads.clear()
+            with self.subTest(check=check.__name__):
+                check(SimpleNamespace(run_dir=self.case))
+                self.assertEqual(len(reads), 1)
+
+    def test_a_wrong_ticket_fails_at_its_listing_for_every_time_the_log_read_takes_or_is_refused(self) -> None:
+        # TB-01 sweep, a fake clock in whole ms: the named ticket is held until flip, then another one is listed. That listing is the last, its file is not opened and nothing is slept after it, whatever the
+        # listing, the reads, the sleeps and the log read take and however often the log read is refused.
+        import functools
+        from unittest import mock
+        name, other = "0000000000000000101-p1-1.ticket.json", "0000000000000000102-p1-1.ticket.json"
+        read_limited, now, events, times = read_one_ticket, [0], [], {}
+        class Ticket:
+            def __init__(self, name: str) -> None:
+                self.name = name
+            def read_text(self, encoding: str) -> str:
+                events.append(("open", self.name))
+                now[0] += times["read"]
+                raise PermissionError(13, "held")
+        class Listing:
+            def exists(self) -> bool:
+                return True
+            def glob(self, pattern: str) -> list:
+                now[0] += times["list"]
+                there = other if now[0] >= times["flip"] else name
+                events.append(("list", there))
+                return [Ticket(there)]
+        def log(p: object) -> str:
+            if events:   # a diagnostic's read; one before the first listing is for the ticket's name
+                times["logs"] += 1
+                now[0] += times["diag"]
+                if times["logs"] <= times["refusals"]:
+                    raise PermissionError(13, "held")
+            return f"T TICKET_TAKEN batch=2 ticket={name} phase=cooldown (before the wait)\n"
+        def sleep(sec: float) -> None:
+            events.append(("sleep", ""))
+            now[0] += round(sec * 1000) + times["late"]
+        self.batch_log, self.ticket_dir = log, Listing()   # type: ignore[assignment, method-assign]
+        points = 0
+        for limit in (0, 40, 5000):
+            flips = sorted({0, 1, 49, 50, 51, 250, 1000, 6000, *(max(0, limit + d) for d in (-1, 0, 1, 50))})
+            with mock.patch.dict(globals(), {"read_one_ticket": functools.partial(read_limited, limit_sec=limit / 1000, clock=lambda: now[0] / 1000, sleep=sleep)}):
+                for flip, list_ms, read_ms, late_ms, diag_ms, refusals in ((f, n, r, s, d, k) for f in flips for n in (0, 30, 300) for r in (0, 10, 3000) for s in (0, 2000) for d in (0, 30, 6000) for k in (0, 1, 10**9)):
+                    times.update(flip=flip, list=list_ms, read=read_ms, late=late_ms, diag=diag_ms, refusals=refusals, logs=0)
+                    now[0], points = 0, points + 1
+                    events.clear()
+                    try:
+                        got: object = self.taken_ticket(None)
+                    except (AssertionError, PermissionError) as exc:
+                        got = exc
+                    case = f"limit={limit} flip={flip} list={list_ms} read={read_ms} late={late_ms} diag={diag_ms} refusals={refusals} got={got!r} tail={events[-4:]}"
+                    if ("list", other) in events:
+                        self.assertIsInstance(got, AssertionError, case)
+                        self.assertEqual(events.index(("list", other)), len(events) - 1, case)
+                    else:   # the limit ended before the other ticket was there
+                        self.assertIsInstance(got, PermissionError, case)
+        self.assertGreater(points, 5000)
+
+    def test_a_path_that_carries_a_ticket_record_is_not_one(self) -> None:
+        # adversary A1 on 057f5b17: BATCH_RUN_START prints runDir as it is, and the unanchored pattern read a take record out of it
+        from types import SimpleNamespace
+        p, name = SimpleNamespace(run_dir=self.case), "0000000000000000101-p1-1.ticket.json"
+        start = "2026-12-26T20:00:00Z BATCH_RUN_START runDir=C:\\t\\TICKET_TAKEN batch=2 ticket=x phase=cooldown y\\run-W\n"
+        taken = f"2026-12-26T20:00:01Z TICKET_TAKEN batch=2 ticket={name} phase=cooldown (before the wait)\n"
+        self.a_ticket_file(name=name.removesuffix(".ticket.json"))
+        (self.case / "batch.log").write_text(start + taken, encoding="utf-8")
+        self.assertEqual(self.taken_ticket(p), {"phase": "cooldown"})
+        (self.case / "batch.log").write_text(start, encoding="utf-8")
+        for f in self.ticket_dir.iterdir():
+            f.rename(self.ticket_dir / "x.ticket.json")
+        for check in (self.assert_the_taken_ticket_is_there, self.taken_ticket):
+            with self.subTest(check=check.__name__), self.assertRaisesRegex(AssertionError, "names no one ticket taken"):
+                check(p)
+        for word in ("TICKET_TAKEN batch=2", "CLAIM_HELD", "BATCH_WAIT"):   # every other match of a log line is a substring one: no fixture path may carry an event word
+            with self.subTest(word=word), self.assertRaises(AssertionError):
+                refuse_event_words(Path(f"C:/t/{word} y/case-1"))
+        refuse_event_words(self.case)
+        refuse_event_words(Path("C:/Temp/BATCH_results/case-1"))   # spells no event, so it is a usable temp root
+
+    def test_a_ticket_taken_anew_is_not_the_one_taken_for_the_cooldown_though_it_has_its_name(self) -> None:
+        # adversary A4 on 057f5b17: a retake can get the same name (the same ticks, pid and start) with a new nonce, and only the log says it happened
+        from types import SimpleNamespace
+        p, name = SimpleNamespace(run_dir=self.case), "0000000000000000101-p1-1.ticket.json"
+        self.a_ticket_file(name=name.removesuffix(".ticket.json"))
+        (self.case / "batch.log").write_text(f"T TICKET_TAKEN batch=2 ticket={name} phase=cooldown (before the wait)\n"
+                                             f"T TICKET_RETAKEN batch=2 ticket={name} phase=cooldown (the ticket was removed during the wait: back of the line)\n", encoding="utf-8")
+        for check in (self.taken_ticket_name, self.assert_the_taken_ticket_is_there, self.taken_ticket):
+            with self.subTest(check=check.__name__), self.assertRaisesRegex(AssertionError, "was taken anew"):
+                check(p)
+
+    def test_a_refused_log_read_never_takes_the_place_of_a_failure(self) -> None:
+        # adversary A2 on 057f5b17: the failure messages read the live log, and a refused read was raised instead of the failure
+        from types import SimpleNamespace
+        name, other = "0000000000000000101-p1-1", "0000000000000000102-p1-1"
+        p, reads = SimpleNamespace(run_dir=self.case, out_path=self.case / "no-such-out"), []
+        def log(p: object) -> str:
+            reads.append(1)
+            if len(reads) > refused_from:
+                raise PermissionError(13, "held")
+            return f"T TICKET_TAKEN batch=2 ticket={name}.ticket.json phase=cooldown (before the wait)\n"
+        self.batch_log = log   # type: ignore[assignment, method-assign]
+        self.wait_for = lambda predicate, what, timeout=0: self.fail(f"timed out waiting for {what}")   # type: ignore[assignment, method-assign]
+        for there in (other, None):
+            for f in self.ticket_dir.glob("*"):
+                f.unlink()
+            if there:
+                self.a_ticket_file(name=there)
+            reads.clear()
+            refused_from = 1
+            with self.subTest("there-check", there=there), self.assertRaisesRegex(AssertionError, r"(?s)TICKET_TAKEN is logged but.*the log was not read"):
+                self.assert_the_taken_ticket_is_there(p)
+        for check, refused_from, want in ((self.wait_for_cooldown_ticket, 0, "timed out waiting for"), (self.claim_taken_utc, 1, "no CLAIM_TAKEN line")):
+            reads.clear()
+            with self.subTest(check=check.__name__), self.assertRaisesRegex(AssertionError, rf"(?s){want}.*the log was not read"):
+                check(p)
+
+    def test_a_retake_whose_log_append_was_refused_is_read_from_stdout(self) -> None:
+        # adversary A1 on 4df6114a: a refused append sends the TICKET_RETAKEN line to stdout only, and the retake check read batch.log alone
+        from types import SimpleNamespace
+        name, out = "0000000000000000101-p1-1.ticket.json", self.case / "stdout-x.txt"
+        p = SimpleNamespace(run_dir=self.case, out_path=out)
+        taken = f"T TICKET_TAKEN batch=2 ticket={name} phase=cooldown (before the wait)\n"
+        (self.case / "batch.log").write_text(taken, encoding="utf-8")
+        out.write_text(taken, encoding="utf-8")
+        self.assertEqual(self.taken_ticket_name(p), name)
+        out.write_text(taken + "T TICKET_RETAKEN batch=2 ticket=0000000000000000102-p1-1.ticket.json phase=cooldown (the ticket was removed during the wait: back of the line)\n", encoding="utf-8")
+        with self.assertRaisesRegex(AssertionError, "was taken anew"):
+            self.taken_ticket_name(p)
+
+    def test_a_live_log_held_for_a_moment_is_read_again_by_every_log_reader(self) -> None:
+        # adversary A2 on 4df6114a: the log readers read once, so another process's hold on a live log failed a check that had passed
+        import functools
+        from types import SimpleNamespace
+        from unittest import mock
+        p, limited = SimpleNamespace(run_dir=self.case), globals().get("read_past_a_hold", lambda read, **_: read())   # without the retry: one read, for the RED run
+        for name, read, want in (("batch.log", lambda: self.batch_log(p), "T X\n"), ("chain.log", lambda: VenueClaimFifoTests.chain_log(None, self.case), ["T X"]),
+                                 ("chain.log", lambda: VenueClaimFifoTests.log_has(None, self.case, "T X"), True)):
+            f = self.case / name
+            f.write_text("T X\n", encoding="utf-8")
+            hold, naps = self.hold_with_no_share(f), []
+            def sleep(sec: float) -> None:
+                naps.append(sec)
+                hold.release()
+            with self.subTest(name, want=want), mock.patch.dict(globals(), {"read_past_a_hold": functools.partial(limited, clock=lambda: 0.0, sleep=sleep)}):
+                self.assertEqual(read(), want)
+                self.assertEqual(len(naps), 1)
+            hold.release()
+
+    def test_the_log_read_limit_holds_for_every_hold_read_and_sleep_time(self) -> None:
+        # TB-01 sweep of the log readers' retry, a fake clock in whole ms: the same bounds as the ticket's read
+        import functools
+        from unittest import mock
+        limited, now = globals().get("read_past_a_hold", lambda read, **_: read()), [0]
+        (self.case / "batch.log").write_text("x", encoding="utf-8")
+        from types import SimpleNamespace
+        p = SimpleNamespace(run_dir=self.case)
+        for exc in (PermissionError(13, "as open() raises it: no winerror"), PermissionError(13, "x", "f", 32), PermissionError(13, "x", "f", 5)):
+            for limit in (0, 40, 5000):
+                holds = sorted({*range(0, 6001, 250), *(max(0, limit + d) for d in (-51, -50, -1, 0, 1, 50, 51))})
+                for read_ms, late_ms, hold in ((r, s, h) for r in (0, 10, 300, 3000) for s in (0, 50, 2000) for h in holds):
+                    now[0], starts = 0, []
+                    def read(*args, **kwargs) -> str:
+                        starts.append(now[0])
+                        now[0] += read_ms
+                        if starts[-1] < hold:
+                            raise exc
+                        return "x"
+                    def sleep(sec: float) -> None:
+                        now[0] += round(sec * 1000) + late_ms
+                    with mock.patch.object(Path, "read_text", read), mock.patch.dict(globals(), {"read_past_a_hold": functools.partial(limited, limit_sec=limit / 1000, clock=lambda: now[0] / 1000, sleep=sleep)}):
+                        try:
+                            got = self.batch_log(p)
+                        except PermissionError:
+                            got = None
+                    case = f"{exc!r} limit={limit} read={read_ms} late={late_ms} hold={hold} starts={starts[-3:]} end={now[0]}"
+                    self.assertEqual(got is not None, starts[-1] >= hold, case)
+                    if hold <= limit:
+                        self.assertIsNotNone(got, case)
+                    if got is None:
+                        self.assertGreaterEqual(starts[-1], limit, case)
+                    self.assertTrue(all(s < limit for s in starts[:-1]), case)
+                    self.assertLessEqual(now[0], limit + 2 * read_ms + late_ms, case)
+        for exc in (OSError(5, "I/O error"), PermissionError(13, "write protected", "f", 19), FileNotFoundError(2, "gone")):
+            with self.subTest(exc=exc), mock.patch.object(Path, "read_text", side_effect=exc), self.assertRaises(type(exc)):
+                self.batch_log(p)
+
+    def test_every_other_ticket_fault_is_raised_at_once(self) -> None:
+        def no_sleep(sec: float) -> None:
+            raise AssertionError("it read again")
+        def refused(exc: Exception):
+            def read(f: Path) -> str:
+                raise exc
+            return read
+        ticket = self.a_ticket_file()
+        for body in ("", '{"phase": "cool'):   # the writer publishes with a move: a half-written ticket is a real failure
+            with self.subTest(body=body):
+                ticket.write_text(body, encoding="utf-8")
+                with self.assertRaises(json.JSONDecodeError):
+                    read_one_ticket(self.ticket_dir, sleep=no_sleep)
+        for exc in (OSError(5, "I/O error"), PermissionError(13, "write protected", str(ticket), 19)):
+            with self.subTest(exc=exc), self.assertRaises(type(exc)) as got:
+                read_one_ticket(self.ticket_dir, sleep=no_sleep, read=refused(exc))
+            self.assertIs(got.exception, exc)
+        self.a_ticket_file(name="0000000000000000102-p1-1")
+        with self.assertRaisesRegex(AssertionError, r"(?s)one cooldown ticket expected, found \[.*p1-1.*p1-1.*\]\nTHE LOG"):
+            read_one_ticket(self.ticket_dir, context=lambda: "THE LOG", sleep=no_sleep)
+        for f in self.ticket_dir.iterdir():
+            f.unlink()
+        with self.assertRaisesRegex(AssertionError, r"one cooldown ticket expected, found \[\]\nTHE LOG"):
+            read_one_ticket(self.ticket_dir, context=lambda: "THE LOG", sleep=no_sleep)
+
+    def test_the_ticket_read_limit_holds_for_every_hold_read_and_sleep_time(self) -> None:
+        # A fake clock in whole ms. A hold that ends inside the limit is always read, however slow the refused reads and the sleeps are; a longer one is given up on only after a read that started at or
+        # past the limit, and that read is the last (adversary A1 on b6b1c9a1: with a slow LISTING a second one followed it).
+        now, list_ms = [0], 0
+        class Listing:   # the ticket folder: its listing takes list_ms
+            @staticmethod
+            def exists() -> bool:
+                return True
+            @staticmethod
+            def glob(pattern: str) -> list:
+                now[0] += list_ms
+                return ["the ticket"]
+        for exc in (PermissionError(13, "as open() raises it: no winerror"), PermissionError(13, "x", "f", 32), PermissionError(13, "x", "f", 5), FileNotFoundError(2, "gone")):
+            for limit in (0, 40, 5000):
+                holds = sorted({*range(0, 6001, 250), *(max(0, limit + d) for d in (-51, -50, -1, 0, 1, 50, 51))})
+                for list_ms, read_ms, late_ms, hold in ((n, r, s, h) for n in (0, 30, 300) for r in (0, 10, 300, 3000) for s in (0, 50, 2000) for h in holds):
+                    now[0], starts = 0, []
+                    def read(f: str) -> str:
+                        starts.append(now[0])
+                        now[0] += read_ms
+                        if starts[-1] < hold:
+                            raise exc
+                        return '{"phase": "cooldown"}'
+                    def sleep(sec: float) -> None:
+                        now[0] += round(sec * 1000) + late_ms
+                    try:
+                        got = read_one_ticket(Listing, limit_sec=limit / 1000, clock=lambda: now[0] / 1000, sleep=sleep, read=read)
+                    except type(exc):
+                        got = None
+                    case = f"{exc!r} limit={limit} list={list_ms} read={read_ms} late={late_ms} hold={hold} starts={starts[-3:]} end={now[0]}"
+                    self.assertEqual(got is not None, starts[-1] >= hold, case)
+                    if hold <= limit:
+                        self.assertIsNotNone(got, case)
+                    if got is None:
+                        self.assertGreaterEqual(starts[-1], limit, case)
+                    self.assertTrue(all(s < limit for s in starts[:-1]), case)
+                    self.assertLessEqual(now[0], limit + list_ms + 2 * read_ms + late_ms, case)
 
     def test_the_ticket_is_never_removed_by_unbounded_io_on_a_deadline_bound_path(self) -> None:
         # adversary A1 (r3 pass 1): Close-BatchTicket ran Remove-VenueTicket inline in the input-guard refusal and the DEADLINE break, ahead of the bounded release and the typed refusal;
@@ -2784,7 +3265,7 @@ foreach ($shape in @('null', 'missing', 'trailing-space', 'other', 'array', 'sof
         try:
             self.wait_for(lambda: "CLAIM_TAKEN batch=2" in self.batch_log(p), "batch 2's claim", timeout=170)
         except AssertionError as exc:
-            self.fail(f"{exc}\n{self.batch_log(p)}")
+            self.fail(f"{exc}\n{quoted(lambda: self.batch_log(p))}")
         log = self.batch_log(p)
         self.assertIn("TICKET_UNAVAILABLE batch=2", log, f"the slow-creation seam did not bite\n{log}")
         def at(pattern: str) -> datetime:
