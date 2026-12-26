@@ -3337,11 +3337,12 @@ TEST(BatchRunnerCli, PartialRemovalKeepsItsBound)
     QList<qint64> releases = { -1, 1, 1999, 2001 };
     for( qint64 at = 0; at <= 2500; at += 25 ) releases << at;
     int points = 0, removedPoints = 0, wrong = 0, afterBound = 0;
-    for( const qint64 overshootMs : { 0, 1, 15, 100 } )
+    /* overshoot: how late every wait ends. lost: how much earlier than the bound that can put the last try: a wait and its end. */
+    struct LateWait { qint64 overshoot; qint64 lost; };
+    for( const LateWait &late : { LateWait{ 0, 0 }, LateWait{ 1, step + 1 }, LateWait{ 15, step + 15 }, LateWait{ 100, step + 100 } } )
     for( const qint64 tryMs : { 0, 7, 170, 340, 680 } ) /* 170, 340, 680: the overrun may grow with one try, never faster */
     {
         qint64 longest = 0;
-        const qint64 cycleMs = overshootMs > 0 ? step + overshootMs : 0; /* what a late wait can cost the last try */
         for( const qint64 releaseAt : releases )
         {
             QFile f(path);
@@ -3349,7 +3350,7 @@ TEST(BatchRunnerCli, PartialRemovalKeepsItsBound)
             f.close();
             FakeRemoval removal;
             removal.tryMs = tryMs;
-            removal.overshootMs = overshootMs;
+            removal.overshootMs = late.overshoot;
             removal.releaseAt = releaseAt;
             if( releaseAt != 0 ) ASSERT_TRUE(removal.block.hold(path));
             QString answer;
@@ -3360,13 +3361,13 @@ TEST(BatchRunnerCli, PartialRemovalKeepsItsBound)
             const bool gone = !QFileInfo::exists(path);
             bool right = gone ? answer == path : answer.isEmpty(); /* a kept file is never answered as removed */
             if( releaseAt == 0 ) right = right && gone && removal.waits == 0 && removal.now == 0; /* the normal case: no wait */
-            if( releaseAt > 0 && releaseAt <= bound - tryMs - cycleMs ) right = right && gone;
+            if( releaseAt > 0 && releaseAt <= bound - tryMs - late.lost ) right = right && gone;
             if( releaseAt < 0 || releaseAt > bound ) right = right && !gone;
             if( gone && releaseAt > 0 )
-                right = right && removal.now >= releaseAt && removal.now <= releaseAt + tryMs + step + overshootMs;
+                right = right && removal.now >= releaseAt && removal.now <= releaseAt + tryMs + step + late.overshoot;
             if( gone && removal.now > bound ) { right = false; ++afterBound; } /* this try started after the bound */
             if( !gone ) right = right && removal.now >= bound;
-            right = right && removal.now <= bound + qMax(tryMs, overshootMs);
+            right = right && removal.now <= bound + qMax(tryMs, late.overshoot);
             if( removal.now > longest ) longest = removal.now;
             if( !right ) ++wrong;
             if( gone ) ++removedPoints;
@@ -3375,7 +3376,7 @@ TEST(BatchRunnerCli, PartialRemovalKeepsItsBound)
             ASSERT_TRUE(gone || QFile::remove(path));
         }
         std::printf("[RENDER-FAILURE] removal sweep: waits end %lld ms late, one try %lld ms, longest removal %lld ms\n",
-                    static_cast<long long>(overshootMs), static_cast<long long>(tryMs), static_cast<long long>(longest));
+                    static_cast<long long>(late.overshoot), static_cast<long long>(tryMs), static_cast<long long>(longest));
     }
     std::printf("[RENDER-FAILURE] removal sweep: points=%d removed=%d wrong=%d removed_after_bound=%d\n", points, removedPoints,
                 wrong, afterBound);
