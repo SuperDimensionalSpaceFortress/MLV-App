@@ -771,6 +771,7 @@ TEST(ExportClipHoldWiring, APausedReconWarmThatMeetsTheExportRunsAfterIt)
     int last = -1;
     for( const char *step : { "export_clip_hold::DialogHold clipHold(",
                               "const int droppedWarms = m_pRenderThread->dropQueuedPlaybackReconWarmsLocked();", "m_pRenderThread->unlock();",
+                              "m_playbackReconWarmPosts = playback_recon_warm_run::postsAfterDrop( m_playbackReconWarmPosts, droppedWarms );",
                               "if( droppedWarms > 0 ) postPlaybackReconWarm( m_playbackRoutePrewarmClipGeneration );", "exportDialog->exec();" } )
     {
         const int at = frame.indexOf( QString::fromLatin1( step ) );
@@ -779,6 +780,10 @@ TEST(ExportClipHoldWiring, APausedReconWarmThatMeetsTheExportRunsAfterIt)
     }
     ASSERT_TRUE( readSource( "platform/qt/RenderFrameThread.cpp" ).contains( QStringLiteral(
         "return playback_recon_warm_run::dropQueuedWarms( m_reconRequests );" ) ) );
+    // Adversary 765a3953 A1: every post asks for budget right before it counts, and nothing else counts one.
+    ASSERT_TRUE( functionBody( source, "void MainWindow::postPlaybackReconWarm(" ).contains( QStringLiteral(
+        "if( !playback_recon_warm_run::postsRemain( m_playbackReconWarmPosts ) ) return;\n        ++m_playbackReconWarmPosts;" ) ) );
+    ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral( "++m_playbackReconWarmPosts" ) ) ) );
 }
 
 // Adversary 78fd1e8f A3: the automation smoke imports clips, moves the playhead and starts Play from its own timers.

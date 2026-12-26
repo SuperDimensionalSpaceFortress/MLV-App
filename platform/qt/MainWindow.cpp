@@ -28916,7 +28916,8 @@ void MainWindow::on_actionExportCurrentFrame_triggered()
         m_pRenderThread->lock();
         const int droppedWarms = m_pRenderThread->dropQueuedPlaybackReconWarmsLocked();
         m_pRenderThread->unlock();
-        // A dropped warm reports nothing back, so it is posted again: held here, run after the export.
+        // A dropped warm reports nothing back, so it is posted again: held here, run after the export. Its old post is given back.
+        m_playbackReconWarmPosts = playback_recon_warm_run::postsAfterDrop( m_playbackReconWarmPosts, droppedWarms );
         if( droppedWarms > 0 ) postPlaybackReconWarm( m_playbackRoutePrewarmClipGeneration );
     }
     exportDialog->exec();
@@ -37861,6 +37862,7 @@ void MainWindow::postPlaybackReconWarm( quint64 clipGeneration )
         !m_pRenderThread->isIdle() );
     if( decision.run )
     {
+        if( !playback_recon_warm_run::postsRemain( m_playbackReconWarmPosts ) ) return;
         ++m_playbackReconWarmPosts;
         // the paused frame on screen is the frame Play renders first
         const int frame = m_lastPresentedRequestContextValid ? static_cast<int>( m_lastPresentedRequestContext.frameNumber )
@@ -37886,7 +37888,7 @@ void MainWindow::postPlaybackReconWarm( quint64 clipGeneration )
 void MainWindow::schedulePlaybackReconWarmRepost( playback_recon_warm_run::Reason reason, quint64 clipGeneration )
 {
     if( m_playbackReconWarmRepostArmed
-     ||!playback_recon_warm_run::repostAfterSkip( reason, m_playbackReconWarmPosts ) ) return;
+     || !playback_recon_warm_run::repostAfterSkip( reason, m_playbackReconWarmPosts ) ) return;
     m_playbackReconWarmRepostArmed = true;
     QTimer::singleShot( playback_recon_warm_run::kRepostDelayMs, this,
                         [this, clipGeneration]() { postPlaybackReconWarm( clipGeneration ); } );
