@@ -21,6 +21,11 @@ enforcement card was never built), so every new lane re-broke it. This file is t
 
 from __future__ import annotations
 
+import ast
+import base64
+import contextlib
+import ctypes
+import itertools
 import json
 import math
 import os
@@ -29,10 +34,14 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest import mock
 from pathlib import Path
 
+from tools.coordination import doctrine_outbox   # its bounded process-tree stop: a Job Object, or a process group
 from tools.repo_hygiene.synthetic_mlv import (
     FRAMES_30S_AT_23976,
     FRAMES_SHORT_FIXTURE,
@@ -68,11 +77,107 @@ def _q(value: object) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
+_ROW_CLEANUP_S = 10   # one limit for the whole clean-up of a timed-out row: the tree stop, the reap and the drain together
+_TASKKILL_S = 30      # the tree stop's own limit for taskkill, its way without a job; it cannot be shortened from here
+
+
+class _RowTimeout(subprocess.TimeoutExpired):
+    """A row's time-out. No clean-up here can prove that everything the row started has ended: the row runs before it joins
+    its job, a child can leave its process group, and the tree stop drops a killpg error. So the text always says that,
+    with whatever was seen to fail. A hung row settles by its own limit plus the clean-up's, and the text names both."""
+
+    def __init__(self, cmd, timeout: float, clean_up_s: float, unended: str) -> None:
+        super().__init__(cmd, timeout)
+        self.clean_up_s, self.unended = clean_up_s, unended
+
+    def __str__(self) -> str:
+        seen = f"its process tree was NOT ended: {self.unended}" if self.unended else "a child it started may still run"
+        return f"{super().__str__()}, then at most {self.clean_up_s} s of clean-up; clean-up not confirmed: {seen}"
+
+    def __repr__(self) -> str:
+        return f"TimeoutExpired({str(self)!r})"
+
+
+def _row_job(proc: subprocess.Popen):
+    """A Windows Job Object over the row's process: it still reaches the children after the process itself has exited."""
+    if os.name != "nt":
+        return None
+    try:
+        return doctrine_outbox._WinJob(proc.pid)
+    except OSError:
+        return None   # the tree stop falls back to taskkill /T
+
+
+def _clean_up_limit(job) -> float:
+    return _ROW_CLEANUP_S + (_TASKKILL_S if os.name == "nt" and job is None else 0)
+
+
+def _shorten(owner, name: str, left) -> None:
+    """From now on owner.<name>(timeout) waits no longer than left(), whatever limit its caller asks for."""
+    wait = getattr(owner, name)
+    setattr(owner, name, lambda timeout: wait(min(timeout, left())))
+
+
+def _end_row_tree(proc: subprocess.Popen, job) -> str:
+    """End a row's process and all it started, every step under the one clean-up limit. What was seen to fail, or ''."""
+    limit, begun = _clean_up_limit(job), time.monotonic()
+
+    def left() -> float:
+        return max(0, limit - (time.monotonic() - begun))
+
+    problems = []
+    _shorten(proc, "wait", left)
+    if job is not None:
+        _shorten(job, "kill_and_wait", left)
+    try:
+        doctrine_outbox._kill_route_tree(proc, job)
+    except Exception as error:
+        problems.append(repr(error))
+    try:
+        proc.communicate(timeout=min(_ROW_CLEANUP_S, left()))   # the pipes close only once every process holding them is gone
+    except Exception as error:
+        problems.append(repr(error))
+    finally:
+        if job is not None:
+            job.close()
+    return "; ".join(problems)
+
+
+def _run(argv: list[str], *, timeout: float, **options) -> subprocess.CompletedProcess:
+    # One limit covers the run AND its output, which ends only when every process holding the pipes (the child and any
+    # process it started) has let go. Not subprocess.run or `with`: after a timeout run() on Windows reads the pipes to their
+    # end with no limit, and closing a pipe there waits for the thread still reading it.
+    if os.name != "nt":
+        options["start_new_session"] = True   # its own process group, so the tree can be signalled as one
+    begun = time.monotonic()
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **options)
+    job = _row_job(proc)
+    try:
+        out, err = proc.communicate(timeout=max(0, timeout - (time.monotonic() - begun)))
+        late = time.monotonic() - begun > timeout   # the wait can hand over a result that it saw only after the limit
+    except subprocess.TimeoutExpired as expired:
+        raise _RowTimeout(proc.args, timeout, _clean_up_limit(job), _end_row_tree(proc, job)) from expired
+    except BaseException:
+        _end_row_tree(proc, job)
+        raise
+    if job is not None:
+        job.close()
+    if late:
+        raise _RowTimeout(proc.args, timeout, _clean_up_limit(job), "")
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+
+
 def _pwsh(script: str, *, timeout: int = 120) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
-        capture_output=True, text=True, timeout=timeout,
-    )
+    return _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+                timeout=timeout)
+
+
+def _json_once(text: str):
+    """json.loads for a verdict: a field written twice is refused, where json.loads keeps the last one."""
+    def fields(pairs: list[tuple]) -> dict:
+        assert len(dict(pairs)) == len(pairs), f"a field is doubled: {text!r}"
+        return dict(pairs)
+    return json.loads(text, object_pairs_hook=fields)
 
 
 def src_slice(src: str, start: str, end: str, skip: int = 0) -> str:
@@ -327,11 +432,11 @@ class ClipLengthGateTests(_TmpCase):
 
     def test_r4_a2_the_gates_parts_are_full_paths_even_for_a_relative_input(self) -> None:
         clip = write_synthetic_mlv(self.tmp / ("rel" + MLV_EXTENSION), 400, file_num=0, file_count=1, guid=0x5A5A0001)
-        proc = subprocess.run(
+        proc = _run(
             [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
              f". {_q(GATE)}; (Get-GuiSmokeClipLength -Path ('.' + [IO.Path]::DirectorySeparatorChar + {_q(clip.name)})).parts "
              "| ConvertTo-Json -Compress"],
-            capture_output=True, text=True, timeout=120, cwd=str(self.tmp))
+            timeout=120, cwd=str(self.tmp))
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         parts = json.loads(proc.stdout)
         parts = parts if isinstance(parts, list) else [parts]
@@ -563,10 +668,10 @@ class ClipLengthGateTests(_TmpCase):
         def check(extra_env: dict, call: str = "Test-GuiSmokeParentEnvironment") -> dict:
             env = {k: v for k, v in os.environ.items() if not k.upper().startswith("MLVAPP_AUTOPLAY_")}
             env.update(extra_env)
-            proc = subprocess.run(
+            proc = _run(
                 [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
                  f". {_q(GATE)}; {call} | ConvertTo-Json -Compress"],
-                capture_output=True, text=True, timeout=120, env=env)
+                timeout=120, env=env)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             return json.loads(proc.stdout)
         self.assertEqual(check({})["verdict"], "OK")
@@ -586,10 +691,10 @@ class ClipLengthGateTests(_TmpCase):
             env = {k: v for k, v in os.environ.items()
                    if not k.upper().startswith(("MLVAPP_AUTOPLAY_", "MLVAPP_F3_"))}
             env.update(env_extra or {})
-            proc = subprocess.run(
+            proc = _run(
                 [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
                  f". {_q(GATE)}; {call} | ConvertTo-Json -Compress"],
-                capture_output=True, text=True, timeout=120, env=env)
+                timeout=120, env=env)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             return json.loads(proc.stdout)
         for entry in ("MLVAPP_F3_DISABLE_CUT_RANGE_REPAIR=1", "mlvapp_f3_disable_cut_range_repair=0",
@@ -620,11 +725,11 @@ class RunnerChokePointTests(_TmpCase):
 
     def run_runner(self, clip: Path, *extra: str) -> subprocess.CompletedProcess:
         out = self.tmp / "out.json"
-        return subprocess.run(
+        return _run(
             [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(RUNNER),
              "-RepoRoot", str(ROOT), "-ExePath", str(self.exe), "-Input", str(clip), "-Output", str(out),
              "-DryRun", *extra],
-            capture_output=True, text=True, timeout=180,
+            timeout=180,
         )
 
     def dry_run_arguments(self, proc: subprocess.CompletedProcess) -> list[str]:
@@ -720,11 +825,11 @@ class RunnerChokePointTests(_TmpCase):
 
     def test_enforce_2_an_inherited_autoplay_variable_is_refused_by_the_runner(self) -> None:
         env = dict(os.environ, MLVAPP_AUTOPLAY_SECONDS="30")
-        proc = subprocess.run(
+        proc = _run(
             [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(RUNNER),
              "-RepoRoot", str(ROOT), "-ExePath", str(self.exe), "-Input", str(self.clip("thirty", FRAMES_30S_AT_23976)),
              "-Output", str(self.tmp / "out.json"), "-DryRun"],
-            capture_output=True, text=True, timeout=180, env=env)
+            timeout=180, env=env)
         self.assertEqual(proc.returncode, EXIT_PASS_THROUGH, proc.stdout + proc.stderr)
         self.assertIn("inherited_autoplay_hook_has_no_length_gate", proc.stderr)
 
@@ -738,9 +843,9 @@ class RunnerChokePointTests(_TmpCase):
         script = (
             f"& {_q(RUNNER)} -RepoRoot {_q(ROOT)} -ExePath {_q(self.exe)} -Input {_q(clip)} "
             f"-Output {_q(out)} -DryRun {tail_ps}; exit $LASTEXITCODE")
-        return subprocess.run(
+        return _run(
             [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
-            capture_output=True, text=True, timeout=180)
+            timeout=180)
 
     def test_the_allowloop_parameter_no_longer_exists(self) -> None:
         clip = self.clip("thirty", FRAMES_30S_AT_23976)
@@ -855,20 +960,96 @@ def _summary_line(**values: object) -> str:
     return re.sub(r"%(\d+)", lambda m: by_index.get(int(m.group(1)), "0"), template)
 
 
-def _loop_verdict(line: str, window: float, launch_only: bool = False, gate: Path = GATE, clip_frames: int = 0,
-                  nonce: str = RUN_NONCE, require_window_stop: bool = False) -> dict:
-    """Runs the shared parser + Get-GuiSmokeLoopVerdict (the code the runner calls) on a summary line.
-    -RequireWindowStop is passed only when the keyword is True, so every other row calls the base signature."""
+def _verdict_statement(line: str, window: float, launch_only: bool = False, clip_frames: int = 0, nonce: str = RUN_NONCE,
+                       require_window_stop: bool = False) -> str:
+    """The PowerShell that judges ONE summary line with the shared parser + Get-GuiSmokeLoopVerdict (the code the runner
+    calls). -RequireWindowStop is passed only when the keyword is True, so every other row calls the base signature."""
     window_stop = " -RequireWindowStop $true" if require_window_stop else ""
+    return (f"$s = Convert-PlaybackLogLineToObject {_q(line)}; "
+            f"Get-GuiSmokeLoopVerdict -Summary $s -WindowSeconds {window} -ExpectedRunNonce {_q(nonce)} "
+            f"-LaunchOnlyProbe ${'true' if launch_only else 'false'} -ClipFrames {clip_frames}{window_stop} "
+            "| ConvertTo-Json -Compress -Depth 4")
+
+
+def _loop_verdict(line: str, window: float, launch_only: bool = False, gate: Path = GATE, clip_frames: int = 0,
+                  nonce: str = RUN_NONCE, require_window_stop: bool = False, timeout: int = 120) -> dict:
+    """One summary line in its own pwsh process."""
     # r6 (sol r1 B3): the runner runs under $ErrorActionPreference = 'Stop' (run-release-gui-smoke.ps1:149), where a cast that
     # throws loses the verdict (no typed failure, no exit 43). Without it the exception is swallowed and the row looks fine.
-    proc = _pwsh(
-        f"$ErrorActionPreference = 'Stop'; . {_q(gate)}; $s = Convert-PlaybackLogLineToObject {_q(line)}; "
-        f"Get-GuiSmokeLoopVerdict -Summary $s -WindowSeconds {window} -ExpectedRunNonce {_q(nonce)} "
-        f"-LaunchOnlyProbe ${'true' if launch_only else 'false'} -ClipFrames {clip_frames}{window_stop} "
-        "| ConvertTo-Json -Compress -Depth 4")
+    proc = _pwsh(f"$ErrorActionPreference = 'Stop'; . {_q(gate)}; "
+                 + _verdict_statement(line, window, launch_only, clip_frames, nonce, require_window_stop), timeout=_row_limit(timeout))
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    return json.loads(proc.stdout)
+    verdict = _json_once(proc.stdout)
+    # sol r3 B3: the fields every caller reads are checked here, so a row without them fails as that row.
+    assert (isinstance(verdict, dict) and isinstance(verdict.get("invalid"), bool)
+            and isinstance(verdict.get("failures"), list) and all(isinstance(f, str) for f in verdict["failures"])), (
+        f"the row gave no verdict object (invalid: true/false, failures: a list of text): {proc.stdout!r}")
+    # The gate writes invalid = ($failures.Count -gt 0). Only a mutant gate may break that: its own row judges what it wrote.
+    assert gate != GATE or verdict["invalid"] == bool(verdict["failures"]), (
+        f"the verdict's invalid is not what its failures say: {proc.stdout!r}")
+    return verdict
+
+
+# CI-UBUNTU-PLAY-GATE-CLASS-COST-1: what a table of rows costs is the pwsh starts, one after another. Every row still has a
+# process of its own (nothing a row leaves in $script:, the environment or .NET statics can reach another row: adversary A1
+# on b1ef6313 and on 66605579), its own time limit and its own exit code; the processes only run at the same time.
+_ROW_WORKERS = min(8, os.cpu_count() or 1)
+_ROW_LIMIT_S = 120   # the longest a row's process may run; a caller may ask for less, never for more or for none
+
+
+def _row_limit(seconds):
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 < seconds <= _ROW_LIMIT_S:
+        raise ValueError(f"a row limit is a number of seconds in (0, {_ROW_LIMIT_S}], not {seconds!r}")
+    return seconds
+
+
+def _settled(call) -> tuple:
+    """(value, None), or (None, the exception): a row that fails is kept in its place, so it cannot hide the rows after it."""
+    try:
+        return call(), None
+    except Exception as error:
+        return None, error
+
+
+def _row_value(settled: tuple):
+    """The value of one settled row; raises that row's own failure. Call it inside the row's subTest."""
+    value, error = settled
+    if error is not None:
+        raise error
+    return value
+
+
+def _row_values(rows: list[tuple], names: list[str] | None = None) -> list:
+    """Every settled row's value. One failed row raises its own failure; several raise one that names each of them.
+    With `names`, any failure, a single one too, is raised under its row's name."""
+    failed = [(index, error) for index, (_value, error) in enumerate(rows) if error is not None]
+    if len(failed) > 1 or (failed and names):
+        raise AssertionError("\n".join(f"{names[index] if names else f'row {index}'}: {error!r}" for index, error in failed))
+    return [_row_value(row) for row in rows]
+
+
+def _each_row(calls: list) -> list[tuple]:
+    with ThreadPoolExecutor(max_workers=_ROW_WORKERS) as pool:
+        return list(pool.map(_settled, calls))
+
+
+def _pwsh_each(scripts: list[str], *, timeout: int = _ROW_LIMIT_S) -> list[tuple]:
+    """_pwsh for every script, several processes at a time, settled rows in the scripts' order."""
+    _row_limit(timeout)
+    return _each_row([lambda script=script: _pwsh(script, timeout=timeout) for script in scripts])
+
+
+def _loop_rows(requests: list[dict], gate: Path = GATE, *, row_timeout: int = _ROW_LIMIT_S) -> list[tuple]:
+    """_loop_verdict for many lines: `requests` are _verdict_statement keyword sets, settled rows in their order."""
+    _row_limit(row_timeout)
+    return _each_row([lambda request=request: _loop_verdict(**request, gate=gate, timeout=row_timeout)
+                      for request in requests])
+
+
+def _loop_verdicts(requests: list[dict], gate: Path = GATE, *, row_timeout: int = _ROW_LIMIT_S,
+                   names: list[str] | None = None) -> list[dict]:
+    """The verdicts of _loop_rows. A row whose process fails or runs out of time raises, as _loop_verdict does."""
+    return _row_values(_loop_rows(requests, gate, row_timeout=row_timeout), names)
 
 
 # (summary fields, window, launch_only, expected invalid) -- the behaviour table the mutation test reuses.
@@ -1071,15 +1252,200 @@ OVERRUN_CASES = [
 ]
 
 
-def _overrun_outcome(row, gate: Path = GATE) -> tuple:
-    _name, fields, window, launch_only, require, clip_frames, *_expected = row
-    verdict = _loop_verdict(_summary_line(**fields), window, launch_only, gate=gate, clip_frames=clip_frames,
-                            require_window_stop=require)
+def _overrun_requests(rows) -> list[dict]:
+    return [dict(line=_summary_line(**fields), window=window, launch_only=launch_only, clip_frames=clip_frames,
+                 require_window_stop=require)
+            for _name, fields, window, launch_only, require, clip_frames, *_expected in rows]
+
+
+def _overrun_judged(verdict: dict) -> tuple:
+    """(outcome, failures) of one verdict."""
     failures = verdict.get("failures") or []
     if isinstance(failures, str):
         failures = [failures]
-    return (verdict["invalid"], any(f.startswith("PLAY_OVERRAN_WINDOW: ") for f in failures),
-            any(f.startswith("INVALID_LOOPED") for f in failures)), failures
+    return ((verdict["invalid"], any(f.startswith("PLAY_OVERRAN_WINDOW: ") for f in failures),
+             any(f.startswith("INVALID_LOOPED") for f in failures)), failures)
+
+
+def _overrun_outcomes(rows, gate: Path = GATE) -> list[tuple]:
+    """(outcome, failures) per OVERRUN_CASES row, one pwsh process per row."""
+    verdicts = _loop_verdicts(_overrun_requests(rows), gate, names=[row[0] for row in rows])
+    return [_overrun_judged(verdict) for verdict in verdicts]
+
+
+def _overrun_outcome(row, gate: Path = GATE) -> tuple:
+    return _overrun_outcomes([row], gate)[0]
+
+
+def _table_rows(gate: Path = GATE) -> list[tuple]:
+    """(fields, window, launch_only, expected invalid, settled verdict) per LOOP_VERDICT_CASES row, one pwsh process each."""
+    cases = [_case(row) for row in LOOP_VERDICT_CASES]
+    settled = _loop_rows(
+        [dict(line=_summary_line(**fields), window=window, launch_only=launch_only, clip_frames=clip_frames)
+         for fields, window, launch_only, _expected, clip_frames in cases], gate)
+    return [(fields, window, launch_only, expected, row)
+            for (fields, window, launch_only, expected, _clip_frames), row in zip(cases, settled, strict=True)]
+
+
+def _table_verdicts(gate: Path = GATE) -> list[tuple]:
+    """_table_rows with each row's verdict; failed rows raise, each named."""
+    rows = _table_rows(gate)
+    verdicts = _row_values([row for *_case, row in rows], [f"behaviour row {index}" for index in range(len(rows))])
+    return [(*case, verdict) for (*case, _row), verdict in zip(rows, verdicts, strict=True)]
+
+
+# CI-UBUNTU-PLAY-GATE-CLASS-COST-1 r2: the rows of a table run at the same time, so a verdict must not depend on anything one
+# row can hand another. This reads the gate's source (it never runs it): it finds the gate functions the row statement calls
+# and every gate function those call, and refuses in them, and in the file's top-level statements and traps, anything that is
+# not on the lists of harmless commands, types and methods below. File access, waits, named mutexes and events and process
+# starts are on none of them; a new harmless name is added here by the change that needs it.
+# A name must also resolve to one thing only (sol A1 on a45015fcc): every function is defined once, at the top level, under a
+# Verb-Noun name; a variable called with & appears, in the whole file, only as `$x = { ... }` and as `& $x`; nothing binds a
+# variable by a name in a string (out-variable parameters, splatting, data statements, default parameter values). Code
+# outside the end block (clean, begin, process, param, using, #requires) is refused.
+_SHARES_NOTHING_CHECK = r"""
+param([string[]]$Gate, [string]$Statement)
+$ErrorActionPreference = 'Stop'
+$L = 'System.Management.Automation.Language'
+$cmdlets = @('Where-Object')
+$newObjects = @('System.Collections.Generic.List[string]')
+$types = @('bool', 'char', 'decimal', 'double', 'int', 'int64', 'long', 'single', 'string', 'string[]', 'void', 'ref', 'ordered',
+    'pscustomobject', 'Math', 'regex', 'StringComparison', 'Numerics.BigInteger', 'Globalization.CultureInfo',
+    'Globalization.NumberStyles', 'System.Globalization.CultureInfo', 'System.Globalization.NumberStyles',
+    'System.Text.RegularExpressions.RegexOptions')
+$methods = @('Abs', 'Add', 'Ceiling', 'ContainsKey', 'DivRem', 'EndsWith', 'Equals', 'Floor', 'GetType', 'IndexOf', 'IsInfinity',
+    'IsMatch', 'IsNaN', 'IsNegativeInfinity', 'IsNullOrEmpty', 'IsNullOrWhiteSpace', 'IsPositiveInfinity', 'LastIndexOf', 'Match',
+    'Matches', 'Max', 'Min', 'new', 'NextMatch', 'Parse', 'Pow', 'Remove', 'Substring', 'ToString', 'Trim', 'TrimStart',
+    'Truncate', 'TryParse')
+function Read-Source($ast) { $all = $ast.FindAll({ $true }, $true); return $all }
+$reports = foreach ($path in $Gate) {
+    $tokens = $null; $errors = $null
+    $file = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+    $refused = [System.Collections.Generic.List[string]]::new()
+    if ($errors.Count) { $refused.Add("<file>: the source does not parse: $($errors[0].Message)") }
+    $everything = Read-Source $file
+    $functions = @{}
+    foreach ($n in $everything) {
+        if ($n -isnot "$L.FunctionDefinitionAst") { continue }
+        # A Verb-Noun name is one no alias has; an alias would run in the function's place.
+        if ($n.Name -notmatch '^[A-Za-z]+-[A-Za-z0-9]+$' -or $n.Parent -ne $file.EndBlock -or $functions.ContainsKey($n.Name)) {
+            $refused.Add("<file>: a function that is not defined once, at the top level, under a Verb-Noun name: $($n.Name)")
+        }
+        $functions[$n.Name] = $n
+    }
+    $called = @{}
+    foreach ($n in $everything) {
+        if ($n -is "$L.CommandAst" -and $n.InvocationOperator -eq 'Ampersand' -and $n.CommandElements[0] -is "$L.VariableExpressionAst") {
+            $called[($n.CommandElements[0].VariablePath.UserPath -replace '^.*:')] = $true
+        }
+    }
+    foreach ($n in $everything) {
+        $bad = $null
+        if ($n -is "$L.VariableExpressionAst") {
+            $name = $n.VariablePath.UserPath -replace '^.*:'
+            if ($n.Splatted) { $bad = 'splatting' }
+            elseif (@('ExecutionContext', 'PSCmdlet', 'PSDefaultParameterValues') -contains $name) { $bad = 'engine variable' }
+            elseif ($called.ContainsKey($name)) {
+                $parent = $n.Parent
+                $isDefinition = $parent -is "$L.AssignmentStatementAst" -and $parent.Left -eq $n -and $parent.Operator -eq 'Equals' -and
+                    $parent.Right -is "$L.CommandExpressionAst" -and $parent.Right.Expression -is "$L.ScriptBlockExpressionAst"
+                $isCall = $parent -is "$L.CommandAst" -and $parent.InvocationOperator -eq 'Ampersand' -and $parent.CommandElements[0] -eq $n
+                if (@('_', 'args', 'input', 'this', 'matches', 'foreach', 'switch', 'PSItem') -contains $name -or
+                    -not ($isDefinition -or $isCall)) { $bad = 'a called variable used any other way' }
+            }
+        } elseif ($n -is "$L.CommandParameterAst") {
+            if ($n.ParameterName -match '^(ov|ev|wv|iv|pv|outv|errorv|warningv|informationv|pi)') { $bad = 'out-variable parameter' }
+        } elseif ($n -is "$L.DataStatementAst") { $bad = 'data statement' }
+        elseif ($n -is "$L.AttributeAst" -and $n.Parent -is "$L.ParamBlockAst" -and
+            $n.TypeName.FullName -match '(^|\.)Alias(Attribute)?$') { $bad = 'a function alias' }
+        if ($bad) { $refused.Add("<file>: ${bad}: $($n.Parent.Extent.Text)") }
+    }
+    $call = [System.Management.Automation.Language.Parser]::ParseInput($Statement, [ref]$tokens, [ref]$errors)
+    $roots = @(foreach ($n in (Read-Source $call)) {
+            if ($n -is "$L.CommandAst" -and $n.GetCommandName() -and $functions.ContainsKey($n.GetCommandName())) { $n.GetCommandName() } })
+    $queue = [System.Collections.Generic.Queue[object]]::new()
+    $seen = [ordered]@{}
+    foreach ($name in $roots) { $seen[$name] = $true; $queue.Enqueue(@($name, $functions[$name])) }
+    foreach ($s in $file.EndBlock.Statements) { if ($s -isnot "$L.FunctionDefinitionAst") { $queue.Enqueue(@('<top level>', $s)) } }
+    foreach ($s in $file.EndBlock.Traps) { $queue.Enqueue(@('<top level>', $s)) }
+    if ($file.UsingStatements.Count -gt 0 -or $file.ParamBlock -or $file.BeginBlock -or $file.ProcessBlock -or $file.DynamicParamBlock -or
+        $file.CleanBlock -or $file.ScriptRequirements) {
+        $refused.Add('<top level>: a using statement, #requires, param block or named block')
+    }
+    while ($queue.Count -gt 0) {
+        $where, $body = $queue.Dequeue()
+        $nodes = Read-Source $body
+        # A variable invoked with & must hold a script block written in this same function, and nothing else.
+        $blocks = @{}
+        foreach ($n in $nodes) {
+            if ($n -is "$L.AssignmentStatementAst" -and $n.Left -is "$L.VariableExpressionAst") {
+                $isBlock = $n.Right -is "$L.CommandExpressionAst" -and $n.Right.Expression -is "$L.ScriptBlockExpressionAst"
+                $key = $n.Left.VariablePath.UserPath
+                $blocks[$key] = $isBlock -and (-not $blocks.ContainsKey($key) -or $blocks[$key])
+            }
+        }
+        foreach ($n in $nodes) {
+            $bad = $null
+            if ($n -is "$L.CommandAst") {
+                $command = $n.GetCommandName()
+                if (-not $command) {
+                    $target = $n.CommandElements[0]
+                    if (-not ($n.InvocationOperator -eq 'Ampersand' -and $target -is "$L.VariableExpressionAst" -and
+                            $blocks[$target.VariablePath.UserPath])) { $bad = 'call' }
+                } elseif ($functions.ContainsKey($command)) {
+                    if (-not $seen.Contains($command)) { $seen[$command] = $true; $queue.Enqueue(@($command, $functions[$command])) }
+                } elseif ($command -eq 'New-Object') {
+                    if ($n.CommandElements.Count -ne 2 -or $newObjects -notcontains $n.CommandElements[1].Extent.Text) { $bad = 'new object' }
+                } elseif ($cmdlets -notcontains $command) { $bad = 'command' }
+                elseif ($n.CommandElements.Count -ne 2 -or $n.CommandElements[1] -isnot "$L.ScriptBlockExpressionAst") { $bad = 'filter form' }
+            } elseif ($n -is "$L.TypeExpressionAst" -or $n -is "$L.TypeConstraintAst") {
+                if ($types -notcontains $n.TypeName.FullName) { $bad = 'type' }
+            } elseif ($n -is "$L.InvokeMemberExpressionAst") {
+                if ($n.Member -isnot "$L.StringConstantExpressionAst" -or $methods -notcontains $n.Member.Value -or
+                    ($n.Static -and $n.Expression -isnot "$L.TypeExpressionAst")) { $bad = 'method' }
+            } elseif ($n -is "$L.MemberExpressionAst") {
+                if ($n.Static -and $n.Expression -isnot "$L.TypeExpressionAst") { $bad = 'static member' }
+            } elseif ($n -is "$L.VariableExpressionAst") {
+                if ($n.VariablePath.IsDriveQualified) { $bad = 'drive variable' }
+            } elseif ($n -is "$L.RedirectionAst") { $bad = 'redirection' }
+            elseif ($n -is "$L.SwitchStatementAst") { if ($n.Flags -band [System.Management.Automation.Language.SwitchFlags]::File) { $bad = 'switch -File' } }
+            elseif ($n -is "$L.BinaryExpressionAst") { if ($n.Operator -eq 'As' -and $n.Right -isnot "$L.TypeExpressionAst") { $bad = '-as' } }
+            if ($bad) { $refused.Add("${where}: ${bad}: $($n.Extent.Text)") }
+        }
+    }
+    [pscustomobject]@{ roots = $roots; reached = @($seen.Keys); refused = @($refused) }
+}
+ConvertTo-Json -InputObject @($reports) -Depth 4 -Compress
+"""
+
+
+def _gone_within(pid: int, seconds: float) -> bool:
+    """True once the process `pid` is seen to have ended (a zombie has ended) within `seconds`; one first seen later is no."""
+    deadline = time.monotonic() + seconds
+    if os.name == "nt":
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel.OpenProcess(0x00100000, False, pid)   # SYNCHRONIZE
+        if not handle:
+            # ERROR_INVALID_PARAMETER: no such process
+            return ctypes.get_last_error() == 87 and time.monotonic() <= deadline
+        try:
+            return kernel.WaitForSingleObject(handle, int(seconds * 1000)) == 0 and time.monotonic() <= deadline
+        finally:
+            kernel.CloseHandle(handle)
+    while True:
+        try:
+            ended = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z"
+        except (FileNotFoundError, ProcessLookupError):
+            ended = True
+        now = time.monotonic()
+        if ended or now >= deadline:
+            return ended and now <= deadline
+        time.sleep(min(0.05, deadline - now))
 
 
 @requires_pwsh
@@ -1096,11 +1462,703 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                 self.assertRegex(template, rf"\b{key}=%\d+", template)
 
     def test_the_behaviour_table(self) -> None:
-        for row in LOOP_VERDICT_CASES:
-            fields, window, launch_only, expected, clip_frames = _case(row)
-            with self.subTest(fields=fields, window=window, launch_only=launch_only):
-                verdict = _loop_verdict(_summary_line(**fields), window, launch_only, clip_frames=clip_frames)
+        for index, (fields, window, launch_only, expected, row) in enumerate(_table_rows()):
+            with self.subTest(row=index, fields=fields, window=window, launch_only=launch_only):
+                verdict = _row_value(row)
                 self.assertEqual(verdict["invalid"], expected, verdict)
+
+    def _shared_state_reports(self, gates: list[Path]) -> list[dict]:
+        tmp = tempfile.TemporaryDirectory(prefix="gate-static-")
+        self.addCleanup(tmp.cleanup)
+        check = Path(tmp.name) / "shares-nothing.ps1"
+        check.write_text(_SHARES_NOTHING_CHECK, encoding="utf-8")
+        statement = _verdict_statement(_summary_line(), 24, require_window_stop=True)
+        proc = _pwsh(f"& {_q(check)} -Gate {','.join(_q(gate) for gate in gates)} -Statement {_q(statement)}")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_a_loop_verdict_reads_and_waits_on_nothing_another_row_could_change(self) -> None:
+        # CI-UBUNTU-PLAY-GATE-CLASS-COST-1, adversary A1 on 186e587a: rows that run at the same time could wait for each
+        # other through a file. The real gate's verdict path has no way to do that, and this keeps it so.
+        (report,) = self._shared_state_reports([GATE])
+        self.assertIn("Get-GuiSmokeLoopVerdict", report["roots"])
+        self.assertGreater(len(report["reached"]), len(report["roots"]), report)
+        self.assertEqual(report["refused"], [])
+
+    def test_the_reads_and_waits_on_nothing_check_is_mutation_tested(self) -> None:
+        source = GATE.read_text(encoding="utf-8")
+        verdict = "\n    $failures = @()\n    $paceRule = 'native'; $conformPlaybackFps"
+        # Test-GuiSmokeIntegerLiteral is reached only through another helper (Get-GuiSmokeExactCounter).
+        helper = "\n    if ($null -eq $Text) { return $false }\n    $t = [regex]::Match"
+        marker = "[IO.File]::WriteAllText('fixture.ready', 'x'); $null = [IO.File]::ReadAllText('fixture.ready')"
+        mutations = {
+            "a marker file in the verdict": (verdict, marker),
+            "a marker file in a helper": (helper, marker),
+            "a sleep": (verdict, "Start-Sleep -Seconds 5"),
+            "a file cmdlet": (verdict, "Set-Content -LiteralPath fixture.ready -Value x"),
+            "a redirection": (verdict, "'x' > fixture.ready"),
+            "a drive variable": (verdict, "${C:fixture.ready} = 'x'"),
+            "a named mutex": (verdict, "$m = New-Object Threading.Mutex($false, 'gate-row')"),
+            "a named event": (verdict, "$e = [Threading.EventWaitHandle]::new($false, 'ManualReset', 'gate-row')"),
+            "a wait on a handle": (verdict, "$null = $Summary.WaitOne(5000)"),
+            "a process start": (verdict, "Start-Process cmd"),
+            "a native command": (verdict, "& 'cmd.exe' /c exit"),
+            "a built script block": (verdict, "& ([scriptblock]::Create('1'))"),
+            "a top-level read": ("\nfunction Get-GuiSmokeLoopVerdict {", "$script:seen = Get-Content fixture.ready"),
+        }
+        # sol A1 on a45015fcc: a variable called with & could be bound again, by name, after its script block was written.
+        block = "$review = { $false }; "
+        call = "; & $review -LiteralPath fixture.ready"
+        mutations.update({
+            "foreach rebinds a called block": (verdict, block + "foreach ($review in @('Test-Path')) { }" + call),
+            "a parameter rebinds a called block": (verdict, block + "$x = { param($review) & $review }; $null = & $x 'Test-Path'"),
+            "a scoped assignment rebinds a called block": (verdict, block + "$script:review = 'Test-Path'" + call),
+            "an out-variable rebinds a called block": (
+                verdict, block + "$null = @('Test-Path') | Where-Object { $true } -OutVariable review" + call),
+            "a gate function's out-variable": (
+                verdict, block + "$null = Test-GuiSmokeIntegerLiteral -Text '1' -ov review" + call),
+            "a splatted common parameter": (
+                verdict, "$common = @{ OutVariable = 'x' }; $null = Test-GuiSmokeIntegerLiteral -Text '1' @common"),
+            "a data statement": (verdict, "data review { 'Test-Path' }"),
+            "default parameter values": (verdict, "$PSDefaultParameterValues = @{ 'Where-Object:OutVariable' = 'x' }"),
+        })
+        mutated_sources = {}
+        for name, (needle, added) in mutations.items():
+            self.assertEqual(source.count(needle), 1, f"mutation anchor not unique or vanished: {name}")
+            mutated_sources[name] = source.replace(needle, f"\n    {added}{needle}")
+        read = "$null = [IO.File]::ReadAllText('fixture.ready')"
+        self.assertEqual(source.count(helper), 1)
+        # sol A1 and A2 on a45015fcc: a name resolved to the wrong definition, and code outside the scanned blocks.
+        mutated_sources.update({
+            "a later nested definition hides the live one": (
+                source.replace(helper, f"\n    {marker}{helper}")
+                + "\nfunction Unused-GuiSmokeShadow { function Test-GuiSmokeIntegerLiteral { param($Text) $true } }\n"),
+            "a scoped function shadows an allowed cmdlet": source + f"\nfunction script:Where-Object {{ {read} }}\n",
+            "a clean block": f"end {{\n{source}\n}}\nclean {{ {read} }}\n",
+            "a trap": source + f"\ntrap {{ {read}; continue }}\n",
+            "a required module": "#requires -Modules NoSuchGateModule\n" + source,
+            # An alias outranks a function of the same name: `gc` here would run Get-Content, not the function scanned.
+            "a function an alias outranks": (
+                source.replace(verdict, f"\n    $null = gc fixture.ready{verdict}") + "\nfunction gc { $true }\n"),
+            # sol A1 and A5 on 0f9e893c8: an alias a function declares for itself, and source the parser gave up on.
+            "a function declares another one's name as its alias": source + (
+                "\nfunction Test-GateShadow { [Alias('Test-GuiSmokeIntegerLiteral')] param([string]$Text) " + read + " }\n"),
+            "source that does not parse": source + "\n<# never closed\n",
+        })
+        mutants = [self.tmp_gate(text) for text in mutated_sources.values()]
+        for name, report in zip(mutated_sources, self._shared_state_reports(mutants), strict=True):
+            with self.subTest(name):
+                self.assertTrue(report["refused"], f"mutation '{name}' survived the check")
+
+    def test_a_failing_row_names_itself_and_hides_no_other(self) -> None:
+        # adversary A2 on 186e587a: the first failing row raised before any subTest, unnamed, and the rest were never judged.
+        calls = []
+
+        def failing_row(script: str, *, timeout: float = 120) -> subprocess.CompletedProcess:
+            calls.append(script)
+            if len(calls) % 2:
+                raise subprocess.TimeoutExpired("pwsh", timeout)
+            return subprocess.CompletedProcess([], 1, "", "row fault")
+
+        for method in ("test_the_behaviour_table", "test_the_overrun_table",
+                       "test_r8_a1_a_counter_text_that_is_not_an_integer_is_refused_not_rounded"):
+            with self.subTest(method):
+                calls.clear()
+                result = unittest.TestResult()
+                with mock.patch(f"{__name__}._pwsh", failing_row):
+                    type(self)(method).run(result)
+                reported = result.failures + result.errors
+                self.assertGreater(len(calls), 1)
+                self.assertEqual(len(reported), len(calls), reported[:2])
+                self.assertEqual(len({str(test) for test, _text in reported}), len(calls))
+
+    def test_the_row_limit_cannot_be_switched_off_or_raised(self) -> None:
+        # adversary A3 on 186e587a: None removed the limit and a number past 120 raised it. No process runs here: the
+        # stand-in cuts a row the way subprocess does, when the row would take longer than its limit.
+        asked = []
+
+        def row(script: str, *, timeout: float) -> subprocess.CompletedProcess:
+            asked.append(timeout)
+            if float(script if script.replace(".", "").isdigit() else 0) > timeout:
+                raise subprocess.TimeoutExpired("pwsh", timeout)
+            return subprocess.CompletedProcess([], 0, '{"invalid": false, "failures": []}', "")
+
+        allowed = [0.001, 119.999, *range(1, 121)]
+        refused = [None, True, "120", 0, -0.0, 120.001, 10**9, float("inf"), float("-inf"), float("nan"),
+                   *range(-130, 0), *range(121, 131)]
+        entries = {
+            "one row": lambda limit: _loop_verdict("", 24, timeout=limit),
+            "a table": lambda limit: _loop_verdicts([dict(line="", window=24)], row_timeout=limit),
+            "scripts": lambda limit: _pwsh_each(["x"], timeout=limit),
+        }
+        with mock.patch(f"{__name__}._pwsh", row):
+            for name, call in entries.items():
+                for limit in allowed:
+                    asked.clear()
+                    call(limit)
+                    self.assertEqual(asked, [limit], name)
+                for limit in refused:
+                    asked.clear()
+                    with self.assertRaises(ValueError, msg=f"{name} took {limit!r}"):
+                        call(limit)
+                    self.assertEqual(asked, [], name)
+            durations = [0, 4.999, 5, 5.001, 119.999, 120, 120.001, 130]
+            for limit in (0.001, 5, 119.999, 120):
+                settled = _pwsh_each([f"{takes:.3f}" for takes in durations], timeout=limit)
+                self.assertEqual([error is None for _proc, error in settled], [takes <= limit for takes in durations], limit)
+
+    def test_the_rows_of_a_table_keep_their_order(self) -> None:
+        # CI-UBUNTU-PLAY-GATE-CLASS-COST-1: rows run at the same time; each verdict still belongs to its row.
+        forward = _overrun_outcomes(OVERRUN_CASES)
+        self.assertEqual(_overrun_outcomes(OVERRUN_CASES[::-1])[::-1], forward)
+        for name in ("O1 F1 8bcdb433, true count", "O8 a real wrap", "O5 1a667e8d"):
+            index = next(i for i, row in enumerate(OVERRUN_CASES) if row[0] == name)
+            self.assertEqual(_overrun_outcome(OVERRUN_CASES[index]), forward[index], name)
+
+    def test_a_row_never_sees_what_an_earlier_row_left_behind(self) -> None:
+        # CI-UBUNTU-PLAY-GATE-CLASS-COST-1, adversary A1 on b1ef6313 and on 66605579: a gate that keeps state between calls
+        # must judge a row of a table as it judges that row alone. A shared process kept $script: state; a runspace per row
+        # still kept process-wide .NET state. O7 is judged here by a gate that switches its overrun rule off for the first
+        # caller that reaches it, wherever that state is kept.
+        source = GATE.read_text(encoding="utf-8")
+        needle = "\n    $failures = @()\n    $paceRule = 'native'"
+        self.assertEqual(source.count(needle), 1)
+        index = next(i for i, row in enumerate(OVERRUN_CASES) if row[0] == "O7 23.976 one over")
+        _name, fields, window, launch_only, require, clip_frames, *_expected = OVERRUN_CASES[index]
+        leaks = {name: (f"\n    if (-not ${name}ReviewSawVerdict -and $Summary.native_fps -eq 23.976) "
+                        f"{{ $RequireWindowStop = $false }}; ${name}ReviewSawVerdict = '1'")
+                 for name in ("script:", "global:", "env:")}
+        leaks["AppContext"] = ("\n    if ($Summary.source_advanced -eq 649 -and $null -eq [AppContext]::GetData('mlv.seen')) "
+                               "{ $RequireWindowStop = $false }; [AppContext]::SetData('mlv.seen', $true)")
+        # adversary A4 on 186e587a: a parent that already has the env: variable handed it to every row. Each mutant gate
+        # clears it as it loads, so only in the row's own process; the parent has it set here to prove that is enough.
+        load = "function Get-GuiSmokeLoopVerdict {"
+        self.assertEqual(source.count(load), 1)
+        clean = source.replace(load, "Remove-Item -LiteralPath Env:ReviewSawVerdict -ErrorAction Ignore\n" + load)
+        with mock.patch.dict(os.environ, {"ReviewSawVerdict": "1"}):
+            for name, leak in leaks.items():
+                with self.subTest(name):
+                    mutated = self.tmp_gate(clean.replace(needle, leak + needle))
+                    alone = _loop_verdict(_summary_line(**fields), window, launch_only, gate=mutated, clip_frames=clip_frames,
+                                          require_window_stop=require)
+                    self.assertFalse(alone["invalid"], alone)
+                    self.assertEqual(_overrun_outcomes(OVERRUN_CASES, mutated)[index][0][0], alone["invalid"])
+
+    def test_a_row_that_blocks_past_its_limit_is_cut(self) -> None:
+        # adversary A2 on 66605579: a synchronous .NET call kept a row running past its limit.
+        source = GATE.read_text(encoding="utf-8")
+        needle = "function Get-GuiSmokeLoopVerdict {"
+        self.assertEqual(source.count(needle), 1)
+        mutated = self.tmp_gate(source.replace(needle, "[Threading.Thread]::Sleep(60000)\n" + needle, 1))
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            _loop_verdicts([dict(line=_summary_line(), window=24)], mutated, row_timeout=5)
+        self.assertLess(time.monotonic() - started, 40)
+
+    def test_a_timed_out_row_is_not_held_open_by_a_child_it_started(self) -> None:
+        # sol A3 on a45015fcc: on a timeout Windows read the row's pipes to their end, and a child the row had started
+        # kept them open for as long as it lived, so no row of the table was reported before then.
+        holder = (f"Start-Process -NoNewWindow -Wait -FilePath {_q(PWSH)} -ArgumentList "
+                  "'-NoLogo','-NoProfile','-NonInteractive','-Command','\"Start-Sleep -Seconds 60\"'")
+        started = time.monotonic()
+        rows = _pwsh_each([holder, "1"], timeout=10)
+        self.assertLess(time.monotonic() - started, 45)
+        self.assertIsInstance(rows[0][1], subprocess.TimeoutExpired, rows[0])
+        self.assertEqual(rows[1][0].stdout.strip(), "1", rows[1])
+
+    def test_a_row_is_judged_on_all_its_output_and_within_its_limit(self) -> None:
+        # sol A3 and A4 on 0f9e893c8, swept over every limit, row duration and child lifetime with no process and no
+        # sleep: a row passes only once its output has ENDED (the row and every child holding it let go), and settles by
+        # its limit either way. The stand-in is a Popen: a PIPE ends when the last holder lets go, a file does not say.
+        clock = []
+
+        class Popen:
+            def __init__(self, args, *, stdout=None, **_options):
+                self.args, self.returncode, self.stdout, self.stderr = args, 0, None, None
+                takes, held = (float(part) for part in args[-1].split())
+                self.ends = max(takes, held) if stdout == subprocess.PIPE else takes
+
+            def communicate(self, input=None, timeout=None):
+                if timeout is None:   # an unbounded drain: CPython's run() on Windows after a timeout
+                    clock.append(self.ends)
+                    return "", ""
+                clock.append(min(self.ends, timeout))
+                if self.ends > timeout:
+                    raise subprocess.TimeoutExpired(self.args, timeout)
+                return "", ""
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+        seconds = [0, 0.001, 4.999, 5, 5.001, 30, 119.999, 120, 120.001, 130, 3600]
+        # The stand-in has no process to put in a job or to stop; the tree stop has its own tests below.
+        with mock.patch.object(subprocess, "Popen", Popen), mock.patch(f"{__name__}._row_job", lambda _proc: None), \
+                mock.patch(f"{__name__}._end_row_tree", lambda _proc, _job: ""), \
+                mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: sum(clock))):
+            for limit in (0.001, 5, 119.999, 120):
+                for takes in seconds:
+                    for held in seconds:
+                        clock.clear()
+                        _proc, error = _settled(lambda: _pwsh(f"{takes} {held}", timeout=limit))
+                        ends = max(takes, held)
+                        self.assertEqual((clock, error is None), ([min(ends, limit)], ends <= limit), (limit, takes, held))
+
+    def test_output_a_child_writes_after_the_row_exits_is_still_read(self) -> None:
+        # sol A3 on 0f9e893c8: a verdict followed by more output must not be judged on the part written first.
+        # sol r3 B2: only an event may order the two, never a number of seconds.
+        proc = self._late_output()
+        self.assertEqual(proc.stdout.split(), ["first", "7"], proc.stderr)
+
+    def _late_output(self, tail: str = "") -> subprocess.CompletedProcess:
+        """A row that prints `first`, then runs `tail`; the child it started prints `7` once the row's own process has ENDED.
+        The row goes on only when the child is watching it, so the child cannot miss it or take a later process for it.
+        On Linux the ended row stays a zombie until its output ends, and that waits for the child: a zombie has ended."""
+        tmp = tempfile.TemporaryDirectory(prefix="gate-late-")
+        self.addCleanup(tmp.cleanup)
+        watching = Path(tmp.name) / "watching"
+        child = (
+            "$stat = \"/proc/$env:GATE_ROW_PID/stat\"\n"
+            "if ($IsWindows) { $row = [Diagnostics.Process]::GetProcessById([int]$env:GATE_ROW_PID); $null = $row.Handle }\n"
+            f"[IO.File]::WriteAllText({_q(watching)}, 'x')\n"
+            "if ($IsWindows) { $row.WaitForExit() } else {\n"
+            "  while ((Test-Path -LiteralPath $stat) -and [IO.File]::ReadAllText($stat) -notmatch '\\) [ZX] ') { Start-Sleep -Milliseconds 50 } }\n"
+            "'7'")
+        encoded = base64.b64encode(child.encode("utf-16-le")).decode("ascii")
+        late = (f"$env:GATE_ROW_PID = $PID; Start-Process -NoNewWindow -FilePath {_q(PWSH)} -ArgumentList "
+                f"'-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand','{encoded}'; "
+                f"while (-not (Test-Path -LiteralPath {_q(watching)})) {{ Start-Sleep -Milliseconds 50 }}; "
+                f"[Console]::Out.WriteLine('first'); [Console]::Out.Flush(){tail}")
+        return _pwsh(late, timeout=90)
+
+    def test_the_late_output_comes_after_the_row_has_really_ended(self) -> None:
+        # sol r4 B3: a row still running a second after its first line had its child's output read before its own last line.
+        proc = self._late_output("; Start-Sleep -Seconds 1; [Console]::Out.WriteLine('last'); [Console]::Out.Flush()")
+        self.assertEqual(proc.stdout.split(), ["first", "last", "7"], proc.stderr)
+
+    def test_every_failed_row_of_a_batch_is_named(self) -> None:
+        # sol A2 on 0f9e893c8: a batch raised its first failed row only, and the others vanished.
+        def stand_in(script: str, *, timeout: float = 120) -> subprocess.CompletedProcess:
+            if "first" in script:
+                raise subprocess.TimeoutExpired("pwsh", timeout)
+            raise OSError("second row only")
+
+        requests = [dict(line="first", window=24), dict(line="second", window=24)]
+        with mock.patch(f"{__name__}._pwsh", stand_in):
+            with self.assertRaises(AssertionError) as caught:
+                _loop_verdicts(requests)
+        for expected in ("row 0", "TimeoutExpired", "row 1", "second row only"):
+            self.assertIn(expected, str(caught.exception))
+
+    def test_a_row_whose_output_is_not_one_verdict_object_is_refused(self) -> None:
+        # sol A4 on a45015fcc: a zero exit with `null` or a list was handed on as a verdict.
+        for text in ("null", "[]", "1", '"x"'):
+            def stand_in(script: str, *, timeout: float = 120) -> subprocess.CompletedProcess:
+                return subprocess.CompletedProcess([], 0, text, "")
+            with self.subTest(text), mock.patch(f"{__name__}._pwsh", stand_in):
+                with self.assertRaises(AssertionError):
+                    _loop_verdict("", 24)
+
+    def test_a_table_row_that_gives_no_verdict_is_refused(self) -> None:
+        source = GATE.read_text(encoding="utf-8")
+        needle = "function Get-GuiSmokeLoopVerdict {"
+        self.assertEqual(source.count(needle), 1)
+        mutated = self.tmp_gate(source.replace(needle, needle + "\n    throw 'mutant'", 1))
+        with self.assertRaises(AssertionError):
+            _table_verdicts(mutated)
+
+    def test_a_timed_out_row_leaves_no_process_behind(self) -> None:
+        # sol r3 B1: the time-out killed only the row's own pwsh, and a child it had started lived on. Both shapes: the
+        # row still waits for its child, and the row has exited while the child holds its pipes.
+        tmp = tempfile.TemporaryDirectory(prefix="gate-tree-")
+        self.addCleanup(tmp.cleanup)
+        # A row has to have started its child before its limit cuts it. A slow machine that had not is given the longer
+        # limits in turn, up to the most a row may have; only a run with both children started is judged.
+        for attempt, limit in enumerate((15, 60, _ROW_LIMIT_S), start=1):
+            rows = {}
+            for name, tail in (("the row waits for its child", "; Start-Sleep -Seconds 120"), ("the row has exited", "")):
+                pidfile = Path(tmp.name) / f"attempt-{attempt}-{len(rows)}.pid"
+                rows[name] = (pidfile, (
+                    f"$p = Start-Process -NoNewWindow -PassThru -FilePath {_q(PWSH)} -ArgumentList "
+                    "'-NoLogo','-NoProfile','-NonInteractive','-Command','\"Start-Sleep -Seconds 120\"'; "
+                    f"[IO.File]::WriteAllText({_q(pidfile)}, [string]$p.Id){tail}"))
+            settled = _pwsh_each([script for _pidfile, script in rows.values()], timeout=limit)
+            if all(pidfile.is_file() and pidfile.read_text(encoding="utf-8") for pidfile, _script in rows.values()):
+                break
+        for (name, (pidfile, _script)), (_proc, error) in zip(rows.items(), settled, strict=True):
+            with self.subTest(name):
+                self.assertIsInstance(error, subprocess.TimeoutExpired, (_proc, error))
+                self.assertNotIn("NOT ended", str(error))
+                pid = int(pidfile.read_text(encoding="utf-8"))
+                self.assertTrue(_gone_within(pid, 30), f"the row's child {pid} outlived the row")
+
+    def test_a_tree_that_cannot_be_ended_fails_the_row_and_says_so(self) -> None:
+        # sol r3 B1: a kill that raised replaced the time-out, and the wait after it had no limit. No process runs here.
+        from tools.coordination import doctrine_outbox
+        drains = []
+
+        class Popen:
+            pid = 0
+
+            def __init__(self, args, **_options):
+                self.args, self.returncode, self.stdout, self.stderr = args, None, object(), object()
+
+            def communicate(self, input=None, timeout=None):
+                assert timeout is not None, "a drain with no limit"
+                if drains and drains.pop(0):
+                    return "", ""
+                raise subprocess.TimeoutExpired(self.args, timeout)
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                assert timeout is not None, "a wait with no limit"
+                return 0
+
+            def kill(self):
+                raise PermissionError("access denied")
+
+        def refused(_proc, _job):
+            raise PermissionError("access denied")
+
+        def no_job(_pid):
+            raise OSError("no job object")
+
+        cases = (  # (name, the tree stop, what each drain of the row's pipes does: the row's own, then the clean-up's)
+            ("the kill raises", refused, [False, True], "PermissionError"),
+            ("the pipes stay held", lambda _proc, _job: None, [False, False], "TimeoutExpired"),
+            ("the tree ends", lambda _proc, _job: None, [False, True], None),
+        )
+        for name, stop, answers, said in cases:
+            with self.subTest(name), mock.patch.object(subprocess, "Popen", Popen), \
+                    mock.patch.object(doctrine_outbox, "_WinJob", no_job), \
+                    mock.patch.object(doctrine_outbox, "_kill_route_tree", stop):
+                drains[:] = answers
+                with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                    _pwsh("x", timeout=5)
+                self.assertEqual(caught.exception.timeout, 5)
+                for text in (str(caught.exception), repr(caught.exception)):
+                    if said is None:
+                        self.assertNotIn("NOT ended", text)
+                    else:
+                        self.assertIn("NOT ended", text)
+                        self.assertIn(said, text)
+
+    def test_the_row_clean_up_stays_within_its_own_limit(self) -> None:
+        # The timing sweep: row limit x row duration x child lifetime x how long the pipes stay held after the tree
+        # stop, on a clock the stand-in advances. No process and no sleep.
+        from tools.coordination import doctrine_outbox
+        clock = []
+
+        class Popen:
+            pid = 0
+
+            def __init__(self, args, **_options):
+                takes, held, release = (float(part) for part in args[-1].split())
+                self.args, self.returncode, self.stdout, self.stderr = args, 0, object(), object()
+                self.left, self.release, self.stopped = max(takes, held), release, False
+
+            def communicate(self, input=None, timeout=None):
+                assert timeout is not None, "a drain with no limit"
+                needs = self.release if self.stopped else self.left
+                clock.append(min(needs, timeout))
+                if needs > timeout:
+                    raise subprocess.TimeoutExpired(self.args, timeout)
+                return "", ""
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                assert timeout is not None, "a wait with no limit"
+                return 0
+
+            def kill(self):
+                pass
+
+        def no_job(_pid):
+            raise OSError("no job object")
+
+        def stop(proc, _job):
+            proc.stopped = True
+
+        seconds = [0, 0.001, 4.999, 5, 5.001, 30, 119.999, 120, 120.001, 130, 3600]
+        releases = [0, 0.001, 9.999, 10, 10.001, 130, float("inf")]
+        with mock.patch.object(subprocess, "Popen", Popen), mock.patch.object(doctrine_outbox, "_WinJob", no_job), \
+                mock.patch.object(doctrine_outbox, "_kill_route_tree", stop), \
+                mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: sum(clock))):
+            for limit in (0.001, 5, 119.999, 120):
+                for takes in seconds:
+                    for held in seconds:
+                        for release in releases:
+                            clock.clear()
+                            _proc, error = _settled(lambda: _pwsh(f"{takes} {held} {release}", timeout=limit))
+                            ends = max(takes, held)
+                            inputs = (limit, takes, held, release)
+                            if ends <= limit:
+                                self.assertEqual((clock, error), ([ends], None), inputs)
+                                continue
+                            self.assertIsInstance(error, subprocess.TimeoutExpired, inputs)
+                            self.assertEqual(clock, [limit, min(release, _ROW_CLEANUP_S)], inputs)
+                            self.assertEqual("NOT ended" in str(error), release > _ROW_CLEANUP_S, inputs)
+
+    @contextlib.contextmanager
+    def _stand_in_row(self, host: str, job: bool, killpg=None):
+        """Yields run(limit, ends, late, stop, reap, drain) -> (the clock when the row settled, its error or None): one _pwsh
+        row on a stand-in clock. Its output ends at `ends` and that is seen `late` seconds later; the tree stop, the reap
+        and the drain each need that long. No process, no sleep; the real _run, clean-up and _kill_route_tree run."""
+        now, needs = [0.0], {}
+
+        def takes(step: str, timeout: float) -> bool:
+            now[0] += min(needs[step], timeout)
+            return needs[step] <= timeout
+
+        class Popen:
+            pid, returncode = 4242, 0
+
+            def __init__(self, args, **_options):
+                self.args, self.step = args, "ends"
+
+            def communicate(self, input=None, timeout=None):
+                ended = takes(self.step, timeout)
+                if self.step == "ends":
+                    now[0] += needs["late"]
+                self.step = "drain"
+                if not ended:
+                    raise subprocess.TimeoutExpired(self.args, timeout)
+                return "", ""
+
+            def wait(self, timeout=None):
+                if not takes("reap", timeout):
+                    raise subprocess.TimeoutExpired(self.args, timeout)
+                return 0
+
+            def kill(self):
+                pass
+
+        class Job:
+            def __init__(self, _pid):
+                if not job:
+                    raise OSError("no job object")
+
+            def kill_and_wait(self, timeout):
+                return 0 if takes("stop", timeout) else 1   # 0: no process is active IN THE JOB
+
+            def close(self):
+                pass
+
+        def taskkill(args, **options):
+            if not takes("stop", options["timeout"]):
+                raise subprocess.TimeoutExpired(args, options["timeout"])
+            return subprocess.CompletedProcess(args, 0)
+
+        def run(limit, ends, late=0, stop=0, reap=0, drain=0):
+            now[0] = 0.0
+            needs.update(ends=ends, late=late, stop=stop, reap=reap, drain=drain)
+            _proc, error = _settled(lambda: _pwsh("x", timeout=limit))
+            return now[0], error
+
+        system = SimpleNamespace(name=host, killpg=killpg or (lambda _pid, _signal: None))
+        with mock.patch.object(subprocess, "Popen", Popen), mock.patch.object(subprocess, "run", taskkill), \
+                mock.patch(f"{__name__}.os", system), mock.patch.object(doctrine_outbox, "os", system), \
+                mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: now[0])), \
+                mock.patch.object(doctrine_outbox.signal, "SIGKILL", 9, create=True), \
+                mock.patch.object(doctrine_outbox, "_WinJob", Job):
+            yield run
+
+    def _stand_in_hosts(self) -> dict:
+        def refused(_pid, _signal):
+            raise PermissionError("access denied")
+        # name: (_stand_in_row arguments, the one limit over the whole clean-up)
+        return {"a job": (("nt", True), 10), "no job": (("nt", False), 40), "a process group": (("posix", False), 10),
+                "a group that may not be signalled": (("posix", False, refused), 10)}
+
+    def test_a_time_out_never_says_that_the_whole_tree_ended(self) -> None:
+        # sol r4 B1: a child started before the row joined its job, or a killpg that raised, was left behind in silence.
+        # In every row here the stop, the reap and the drain all succeed.
+        for name, (host, clean_up) in self._stand_in_hosts().items():
+            with self.subTest(name), self._stand_in_row(*host) as run:
+                _settled_at, error = run(5, float("inf"))
+                self.assertIsInstance(error, subprocess.TimeoutExpired)
+                for text in (str(error), repr(error)):
+                    for said in ("clean-up not confirmed", "after 5 seconds", f"at most {clean_up} s"):
+                        self.assertIn(said, text)
+
+    def test_a_late_result_is_a_time_out_and_the_clean_up_has_one_limit(self) -> None:
+        # sol r4 B2, swept: a result first seen after the limit is a time-out, and a hung row settles by its limit plus ONE
+        # clean-up limit, not one each for the stop, the reap and the drain.
+        forever = float("inf")
+        waits = (0, 4, 10, 30, forever)
+        for name, (host, clean_up) in self._stand_in_hosts().items():
+            late_passed, too_long, passed = [], [], 0
+            with self._stand_in_row(*host) as run:
+                for limit in (0.001, 5, 119.999, 120):
+                    for ends in (0, limit / 2, limit, limit + 0.001, forever):
+                        for late in (0, 0.001, 0.1, 30):
+                            for steps in itertools.product(waits, repeat=3):
+                                settled_at, error = run(limit, ends, late, *steps)
+                                inputs = (limit, ends, late, *steps)
+                                passed += error is None
+                                if (error is None) != (ends + late <= limit):
+                                    late_passed.append(inputs)
+                                if settled_at > min(ends, limit) + late + (clean_up if ends > limit else 0) + 1e-6:
+                                    too_long.append((settled_at, *inputs))
+            with self.subTest(name, check="a late result"):
+                self.assertEqual((late_passed[:3], passed > 0), ([], True))
+            with self.subTest(name, check="one clean-up limit"):
+                self.assertEqual(too_long[:3], [])
+
+    def test_only_the_children_of_one_attempt_are_judged(self) -> None:
+        # sol r4 B4: one attempt left only the first pid file and the next only the second, and the two made one pass.
+        # Swept over which file each of the three attempts writes: 64 patterns.
+        for pattern in itertools.product((0, 1, 2, 3), repeat=3):
+            attempts, judged = [], []
+
+            def each(scripts: list[str], *, timeout: float) -> list[tuple]:
+                attempts.append(timeout)
+                for index, script in enumerate(scripts):
+                    if pattern[len(attempts) - 1] >> index & 1:
+                        pidfile = re.search(r"WriteAllText\('([^']+\.pid)'", script)[1]
+                        Path(pidfile).write_text(str(100 * len(attempts) + index), encoding="utf-8")
+                return [(None, subprocess.TimeoutExpired("pwsh", timeout)) for _script in scripts]
+
+            result = unittest.TestResult()
+            with mock.patch(f"{__name__}._pwsh_each", each), \
+                    mock.patch(f"{__name__}._gone_within", lambda pid, _seconds: judged.append(pid) or True):
+                type(self)("test_a_timed_out_row_leaves_no_process_behind").run(result)
+            whole = pattern.index(3) + 1 if 3 in pattern else None
+            with self.subTest(pattern):
+                self.assertEqual(result.wasSuccessful(), whole is not None)
+                if whole:
+                    self.assertEqual(judged, [100 * whole, 100 * whole + 1])
+
+    def test_an_end_first_seen_after_the_limit_does_not_count(self) -> None:
+        # sol r4 B4, swept on a stand-in clock: limit x how long one look takes x when the process ends x how it shows.
+        now, seen = [0.0], []
+
+        def look(takes: float, ends: float) -> bool:
+            gone = now[0] >= ends
+            now[0] += takes
+            if gone:
+                seen.append(now[0])
+            return gone
+
+        def judge(limit: float, takes: float, ends: float, how: str) -> bool:
+            class Stat:
+                def __init__(self, *_parts):
+                    pass
+
+                def read_text(self):
+                    if look(takes, ends) and how == "no such process":
+                        raise FileNotFoundError
+                    return "7 (pwsh) Z 1" if seen else "7 (pwsh) S 1"
+
+            def wait(_handle, milliseconds):   # the kernel ends the wait on time; the waiter runs again `takes` later
+                now[0] += min(ends, milliseconds / 1000)
+                return 0 if look(takes, ends) else 258
+
+            kernel = SimpleNamespace(OpenProcess=lambda *_a: 0 if how == "no such process" and look(takes, ends) else 1,
+                                     WaitForSingleObject=wait, CloseHandle=lambda _handle: 1)
+            now[0] = 0.0
+            seen.clear()
+            with mock.patch.object(ctypes, "WinDLL", lambda *_a, **_k: kernel, create=True), \
+                    mock.patch.object(ctypes, "get_last_error", lambda: 87, create=True), mock.patch(f"{__name__}.Path", Stat):
+                return _gone_within(7, limit)
+
+        clock = SimpleNamespace(monotonic=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+        for host in ("posix", "nt"):
+            wrong, answers = [], set()
+            with mock.patch(f"{__name__}.time", clock), mock.patch(f"{__name__}.os", SimpleNamespace(name=host)):
+                for limit in (0, 0.02, 1, 30):
+                    for takes in (0, 0.01, 0.07, 1.1, 31):
+                        for ends in (0, limit / 2, limit, limit + 0.001, limit + 1, float("inf")):
+                            for how in ("no such process", "a zombie, or a signalled handle"):
+                                answer = judge(limit, takes, ends, how)
+                                answers.add(answer)
+                                in_time = bool(seen) and seen[0] <= limit
+                                must_see = ends + 2 * takes + 0.06 <= limit
+                                if answer != in_time or now[0] > limit + 2 * takes + 1e-6 or (must_see and not answer):
+                                    wrong.append((limit, takes, ends, how, answer, now[0]))
+            with self.subTest(host):
+                self.assertEqual((wrong[:3], answers), ([], {True, False}))
+
+    def test_doubled_fields_and_a_verdict_against_its_own_failures_are_refused(self) -> None:
+        # sol r4 B5: json.loads keeps the last of two fields with one name, and `invalid` was not held against `failures`.
+        # Swept over every object of one to four of these fields; the oracle counts the fields as they are written.
+        fields = ('"invalid": true', '"invalid": false', '"failures": []', '"failures": ["INVALID_LOOPED"]')
+        good = {frozenset((fields[0], fields[3])), frozenset((fields[1], fields[2]))}
+        answer = [""]
+
+        def stand_in(script: str, *, timeout: float = 120) -> subprocess.CompletedProcess:
+            return subprocess.CompletedProcess([], 0, answer[0], "")
+
+        rows = OVERRUN_CASES[:2]
+        with mock.patch(f"{__name__}._pwsh", stand_in):
+            wrong = []
+            for count in range(1, 5):
+                for chosen in itertools.product(fields, repeat=count):
+                    answer[0] = "{" + ", ".join(chosen) + "}"
+                    _verdict, error = _settled(lambda: _loop_verdict("", 24))
+                    if (error is None) != (count == 2 and frozenset(chosen) in good) or not isinstance(error, (AssertionError, type(None))):
+                        wrong.append((answer[0], error))
+            self.assertEqual(wrong[:3], [])
+            for answer[0] in ('{"invalid":true,"invalid":false,"failures":[]}', '{"invalid":false,"failures":["INVALID_LOOPED"]}'):
+                with self.subTest(answer[0]), self.assertRaises(AssertionError) as caught:
+                    _overrun_outcomes(rows)
+                for row in rows:
+                    self.assertIn(row[0], str(caught.exception))
+            for answer[0] in ('{"ok":false,"ok":true}', '{"ok":true,"ok":false,"reason":"not_an_integer"}'):
+                result = unittest.TestResult()
+                type(self)("test_r8_a1_a_counter_text_that_is_not_an_integer_is_refused_not_rounded").run(result)
+                with self.subTest(answer[0]):
+                    self.assertEqual(len(result.failures + result.errors), 14)
+
+    def test_no_child_of_this_file_is_run_without_a_tree_stop(self) -> None:
+        # sol r3 B1, the class: subprocess.run kills only the direct child at its time-out and then, on Windows, reads the
+        # pipes to their end with no limit. Every child here goes through _run.
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        found = [node.lineno for node in ast.walk(tree)
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                 and isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess"
+                 and node.func.attr in ("run", "call", "check_call", "check_output")]
+        self.assertEqual(found, [])
+
+    def test_every_row_without_the_verdict_fields_is_refused_and_named(self) -> None:
+        # sol r3 B3: two rows that gave `{}` settled as good ones; the first KeyError named neither and hid the second.
+        answers = ("{}", '{"failures": []}', '{"invalid": false}', '{"invalid": 1, "failures": []}',
+                   '{"invalid": "False", "failures": []}', '{"invalid": false, "failures": null}',
+                   '{"invalid": true, "failures": "INVALID_LOOPED"}', '{"invalid": true, "failures": [1]}')
+        rows = OVERRUN_CASES[:2]
+        for text in answers:
+            def stand_in(script: str, *, timeout: float = 120) -> subprocess.CompletedProcess:
+                return subprocess.CompletedProcess([], 0, text, "")
+
+            with self.subTest(text), mock.patch(f"{__name__}._pwsh", stand_in):
+                with self.assertRaises(AssertionError):
+                    _loop_verdict("", 24)
+                with self.assertRaises(AssertionError) as caught:
+                    _overrun_outcomes(rows)
+                for row in rows:
+                    self.assertIn(row[0], str(caught.exception))
+                with self.assertRaises(AssertionError) as caught:
+                    _overrun_outcomes(rows[1:])
+                self.assertIn(rows[1][0], str(caught.exception))
+                with self.assertRaises(AssertionError) as caught:
+                    _table_verdicts()
+                for index in (0, len(LOOP_VERDICT_CASES) - 1):
+                    self.assertIn(f"behaviour row {index}:", str(caught.exception))
 
     def test_a_summary_without_the_source_frame_fields_is_invalid(self) -> None:
         # ENFORCE-3: a build that cannot report source_advanced / required_source_frames cannot prove the footage
@@ -1156,32 +2214,32 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertIn(needle, source, f"mutation anchor vanished: {name}")
                 mutated = self.tmp_gate(source.replace(needle, replacement))
-                flipped = []
-                for row in LOOP_VERDICT_CASES:
-                    fields, window, launch_only, expected, clip_frames = _case(row)
-                    got = _loop_verdict(_summary_line(**fields), window, launch_only, gate=mutated, clip_frames=clip_frames)
-                    if got["invalid"] != expected:
-                        flipped.append(fields)
+                flipped = [fields for fields, _window, _launch_only, expected, got in _table_verdicts(mutated)
+                           if got["invalid"] != expected]
                 self.assertTrue(flipped, f"mutation '{name}' survived the behaviour table")
 
     def test_the_overrun_table(self) -> None:
-        for row in OVERRUN_CASES:
+        for row, settled in zip(OVERRUN_CASES, _loop_rows(_overrun_requests(OVERRUN_CASES)), strict=True):
             name, _fields, _window, _launch, _require, _clip, *expected = row
             with self.subTest(name):
-                outcome, failures = _overrun_outcome(row)
+                outcome, failures = _overrun_judged(_row_value(settled))
                 self.assertEqual(outcome, tuple(expected), failures)
 
     def test_r8_a1_a_counter_text_that_is_not_an_integer_is_refused_not_rounded(self) -> None:
         # The profile receipt keeps a counter as TEXT; [decimal]::TryParse rounds a 29+ digit fraction to an integer, and the
         # Truncate check then passes it. The text must be an integer literal (a fraction of zeros, an exponent) to be read as one.
-        for text, ok in (("599.99999999999999999999999999999", False), ("600.0000000000000000000000000000001", False),
-                         ("0.9999999999999999999999999999999", False), ("1.5", False), ("600.0", True), ("6e2", True),
-                         ("+600", True), ("600", True), ("59999999999999999999999999999999e-29", False), ("6.48e2", True),
-                         ("64800e-2", True), ("64801e-2", False), ("0e-9999", True), ("1e-1", False)):
+        table = (("599.99999999999999999999999999999", False), ("600.0000000000000000000000000000001", False),
+                 ("0.9999999999999999999999999999999", False), ("1.5", False), ("600.0", True), ("6e2", True),
+                 ("+600", True), ("600", True), ("59999999999999999999999999999999e-29", False), ("6.48e2", True),
+                 ("64800e-2", True), ("64801e-2", False), ("0e-9999", True), ("1e-1", False))
+        procs = _pwsh_each([f". {_q(GATE)}; Get-GuiSmokeExactCounter -Value {_q(text)} | ConvertTo-Json -Compress"
+                            for text, _ok in table])
+        for (text, ok), settled in zip(table, procs, strict=True):
             with self.subTest(text):
-                proc = _pwsh(f". {_q(GATE)}; Get-GuiSmokeExactCounter -Value {_q(text)} | ConvertTo-Json -Compress")
+                proc = _row_value(settled)
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                read = json.loads(proc.stdout)
+                read = _json_once(proc.stdout)
+                self.assertIsInstance(read.get("ok"), bool, read)   # 1 == True: the type is part of the answer
                 self.assertEqual(read["ok"], ok, read)
                 if not ok:
                     self.assertEqual(read["reason"], "not_an_integer", read)
@@ -1231,7 +2289,8 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(source.count(needle), 1, f"mutation anchor not unique or vanished: {name}")
                 mutated = self.tmp_gate(source.replace(needle, replacement))
-                flipped = [row[0] for row in OVERRUN_CASES if _overrun_outcome(row, gate=mutated)[0] != tuple(row[6:])]
+                flipped = [row[0] for row, (outcome, _failures)
+                           in zip(OVERRUN_CASES, _overrun_outcomes(OVERRUN_CASES, mutated), strict=True) if outcome != tuple(row[6:])]
                 self.assertTrue(flipped, f"mutation '{name}' survived the overrun table")
 
     def test_exit_43_is_reachable_under_erroractionpreference_stop(self) -> None:
@@ -1436,7 +2495,7 @@ class SourceFramesOracleParityTests(unittest.TestCase):
             "($s.PSObject.Properties['wrap_count'] -and [int64]$s.wrap_count -gt 0)); "
             "[pscustomobject]@{ invalid = ($v.invalid -or $w) } | ConvertTo-Json -Compress")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        return json.loads(proc.stdout)["invalid"]
+        return _json_once(proc.stdout)["invalid"]
 
     def _module_invalid(self, line: str) -> bool:
         proc = _pwsh(
@@ -1444,7 +2503,7 @@ class SourceFramesOracleParityTests(unittest.TestCase):
             f"$v = Get-AttrCudaSourceFramesVerdict -SummaryLine {_q(line)} -ExpectedRunNonce {_q(RUN_NONCE)}; "
             "[pscustomobject]@{ invalid = [bool]$v.invalid } | ConvertTo-Json -Compress")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        return json.loads(proc.stdout)["invalid"]
+        return _json_once(proc.stdout)["invalid"]
 
     def test_both_carriers_agree_on_every_source_frame_row_and_on_an_absent_summary(self) -> None:
         for row in SOURCE_FRAME_CASES:
@@ -1466,7 +2525,7 @@ class SourceFramesOracleParityTests(unittest.TestCase):
             f"$v = Get-AttrCudaSourceFramesVerdict -SummaryLine {_q(line)} -ExpectedRunNonce {_q(RUN_NONCE)}; "
             "[pscustomobject]@{ failures = @($v.failures | ForEach-Object { [string]$_ }) } | ConvertTo-Json -Compress")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        return json.loads(proc.stdout)["failures"]
+        return _json_once(proc.stdout)["failures"]
 
     def _assert_hfr_wording(self, module: Path | None = None) -> None:
         """PLAYBACK-CLIP-LENGTH-HFR-10S-1 r3e: the module applies the HFR wording with a -replace on the base message, so a
@@ -3044,9 +4103,9 @@ class ProfileWrapperGateTests(_TmpCase):
         script = (
             f"& {_q(PROFILE_WRAPPER)} -RepoRoot {_q(ROOT)} -ExePath {_q(self.exe)} -Input {_q(clip)} "
             f"-Output {_q(self.tmp / 'profile.json')} -DryRun {tail_ps}; exit $LASTEXITCODE")
-        return subprocess.run(
+        return _run(
             [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
-            capture_output=True, text=True, timeout=180)
+            timeout=180)
 
     def test_sol_b3_exercise_play_action_on_the_tracked_fixture_is_refused(self) -> None:
         # Sol's exact repro: -Input tracked large_dual_iso -Frames 3 -ShowWindow -AdditionalArgs @('--exercise-play-action').
@@ -3562,6 +4621,52 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
 
     def test_the_real_sources_are_clean(self) -> None:
         self.assertEqual(scan_app_play_sources(self.sources), [])
+
+    def test_a_kept_scan_result_is_never_reused_for_another_text(self) -> None:
+        # CI-UBUNTU-PLAY-GATE-CLASS-COST-1: strip_cpp and function_spans keep results for the process. The key is the text,
+        # so a mutated text under the same path is read again, and a caller cannot change what the next caller gets.
+        anchor = 'forceLoopOffForAutomation( "gui-smoke-measured" );'
+        mutated = self._mutated(anchor, anchor + "\n    m_playRequiredSourceFrames = 1;")
+        self.assertEqual(scan_app_play_sources(self.sources), [])
+        self.assertNotEqual(scan_app_play_sources(mutated), [])
+        self.assertEqual(scan_app_play_sources(self.sources), [])
+        code = "void MainWindow::f( int a )\n{ { } }\n"
+        first = _app_play_scan.function_spans(code)
+        self.assertEqual([name for _start, _end, name in first], ["MainWindow::f"])
+        first.clear()
+        self.assertEqual(len(_app_play_scan.function_spans(code)), 1)
+
+    def test_the_tokenizer_slices_keep_every_offset_rule(self) -> None:
+        # CI-UBUNTU-PLAY-GATE-CLASS-COST-1: strip_cpp copies runs, comments and literals in slices. Every (blank, keep) here
+        # is what the character-by-character tokenizer returned, its handling of an unfinished literal included.
+        for text, blank, keep in (
+                ("a//x\ny", "a\ny", "a\ny"),
+                ("a//x", "a", "a"),
+                ("a/*1\n2\n*/b", "a\n\n b", "a\n\n b"),
+                ("a/*open\n", "a\n ", "a\n "),
+                ('f("x\\"y");', 'f("    ");', 'f("x\\"y");'),
+                ("'\\''+1'0", "'  '+1'0", "'\\''+1'0"),
+                ('s="ab\ncd', 's="  "cd', 's="ab\ncd'),
+                ('s="a\\\nb"', 's="  "b""', 's="a\\\nb"'),
+                ('R"d(x\n)d";', "     \n   ;", 'R"d(x\n)d";'),
+        ):
+            with self.subTest(text):
+                self.assertEqual(strip_cpp(text), (blank, keep))
+
+    def test_a_literal_led_pattern_matches_where_the_word_boundary_one_did(self) -> None:
+        # CI-UBUNTU-PLAY-GATE-CLASS-COST-1: _word("x") is `\bx` spelled so that the pattern starts with the literal.
+        word = _app_play_scan._word
+        text = ("actionPlay xactionPlay _actionPlay ->actionPlay .actionPlay(actionPlay\u00e9actionPlay 1actionPlay "
+                "actionPlayactionPlay\nactionPlay")
+        self.assertEqual([m.start() for m in re.finditer(word("actionPlay"), text)],
+                         [m.start() for m in re.finditer(r"\bactionPlay", text)])
+        loop = _app_play_scan._WALL_CLOCK_PLAY_LOOP
+        for statement, found in (("while( t.elapsed() < 9 && ui->actionPlay->isChecked() )", True),
+                                 ("while( ui->actionPlay->isChecked() && t.elapsed() < 9 )", True),
+                                 ("dowhile( t.elapsed() < 9 && ui->actionPlay->isChecked() )", False),
+                                 ("while( ui->actionPlay->isChecked() )", False)):
+            with self.subTest(statement):
+                self.assertEqual(bool(loop.search(statement)), found)
 
     def test_no_generated_or_build_output_is_scanned(self) -> None:
         for path in self.sources:
