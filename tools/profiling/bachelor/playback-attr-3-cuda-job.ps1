@@ -485,6 +485,10 @@ param(
     # fs_on@4000,fs_off@8000,restore@12000,maximize@16000), WINDOWED legs only (the app refuses it otherwise). Adds the env at the same env-list site and
     # the windowToggles* scalars to the success summary, only when asked; absent: the emitted job is the text it was before this parameter.
     [switch]$MidPlayWindowToggles,
+    # GUI-SMOKE-EARLY-PLAY-SWITCH-1: the smoke presses Play once the first grade is in, while the Look Assist curve is still being sampled
+    # (MLVAPP_GUI_SMOKE_EARLY_PLAY=1), and runs without the CPU settle, which would give the sampler time to finish. Absent: the emitted job is the text
+    # it was before this parameter.
+    [switch]$EarlyPlay,
     # CPU-S1-FS-SPIKE-TEAM-PARTITION-1: the asymmetric playback OpenMP team partition (MLVAPP_PLAYBACK_RECON_OMP_THREADS=<r> and
     # MLVAPP_PLAYBACK_PREP_OMP_THREADS=<p> in the app's env list). Both or neither; 0 (the default) passes nothing and the emitted job is the text it was
     # before these parameters.
@@ -7348,6 +7352,19 @@ Write-JobTrace "step window-toggles requested=$($windowToggleEvidence.requested)
     $text = $text.Substring(0, $wtKeysAt + $wtKeysAnchor.Length) + (($wtKeyLines -join $wtEol) + $wtEol) + $text.Substring($wtKeysAt + $wtKeysAnchor.Length)
 }
 
+# GUI-SMOKE-EARLY-PLAY-SWITCH-1: the early-play arm adds MLVAPP_GUI_SMOKE_EARLY_PLAY=1 at the same env-list site and drops the smoke's CPU settle (the sampler
+# would finish during it, so Play would not be early), only when asked. Each site must match exactly once, or the generator throws (the runner also requires
+# the app's own playback_smoke.early_play record before the leg counts).
+if ($EarlyPlay) {
+    $earlyPlayEnvAnchor = [regex]"(?<ind>[ \t]*)'MLVAPP_PLAYBACK_PHASE3_UNATTENDED=1',(?<nl>\r?\n)"
+    if ($earlyPlayEnvAnchor.Matches($text).Count -ne 1) { throw 'DUAL_VENUE_EARLY_PLAY_ANCHOR_MISSING the job template has no single env-list site to add MLVAPP_GUI_SMOKE_EARLY_PLAY to' }
+    $text = $earlyPlayEnvAnchor.Replace($text, [System.Text.RegularExpressions.MatchEvaluator]{
+        param($m)
+        $m.Value + $m.Groups['ind'].Value + "'MLVAPP_GUI_SMOKE_EARLY_PLAY=1'," + $m.Groups['nl'].Value
+    })
+    $text = Edit-DualVenueSmokeCommand $text ' -SettleMs 2500 ' ' -SettleMs 0 -SettleCpuPercent -1 ' 'DUAL_VENUE_EARLY_PLAY_ANCHOR_MISSING' 'drop the CPU settle from'
+}
+
 # CPU-S1-FS-SPIKE-TEAM-PARTITION-1: the team-partition arm adds MLVAPP_PLAYBACK_RECON_OMP_THREADS=<r> and MLVAPP_PLAYBACK_PREP_OMP_THREADS=<p> at the same
 # env-list site, only when asked, both or neither. The anchor must match exactly once, or the generator throws (the runner also requires the app's own
 # playback_smoke.omp_teams record to report recon_omp=<r> prep_omp=<p> before the leg counts).
@@ -8820,6 +8837,7 @@ $clipContentSha256 = if ($isFixtureRehearsal) {
     disableReconReleaseDeferred = [bool]$DisableReconReleaseDeferred
     dueWakeDeliveryPost = [bool]$DueWakeDeliveryPost
     midPlayWindowToggles = [bool]$MidPlayWindowToggles
+    earlyPlay = [bool]$EarlyPlay
     reconOmpThreads = $(if ($ReconOmpThreads -gt 0) { $ReconOmpThreads } else { $null })
     prepOmpThreads = $(if ($PrepOmpThreads -gt 0) { $PrepOmpThreads } else { $null })
     scope =$(if ([string]::IsNullOrEmpty($Scope)) { 'none' } else { $Scope })

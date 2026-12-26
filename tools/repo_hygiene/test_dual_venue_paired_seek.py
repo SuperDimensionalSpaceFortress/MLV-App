@@ -398,7 +398,7 @@ class ControlContainerShapeTests(RunnerHarness, unittest.TestCase):
 
 
 BOOL_SWITCHES = ("forceLookAssist", "corePartitionTelemetry", "disableLookAssist", "presentTrace", "firstPresentCapture", "warmReuseMissDump", "unpaced",
-                 "disablePrepPointwiseFast", "prepConflatedMove", "utilSample", "disableReconReleaseDeferred", "dueWakeDeliveryPost", "midPlayWindowToggles")   # every generatorArgs member leg-spec.schema.json types as a boolean (prepConflatedMove: const true)
+                 "disablePrepPointwiseFast", "prepConflatedMove", "utilSample", "disableReconReleaseDeferred", "earlyPlay", "dueWakeDeliveryPost", "midPlayWindowToggles")   # every generatorArgs member leg-spec.schema.json types as a boolean (prepConflatedMove: const true)
 
 
 @requires_windows_pwsh
@@ -414,6 +414,9 @@ class GeneratorArgsBooleanStrictnessTests(RunnerHarness, unittest.TestCase):
         # displayMode windowed: midPlayWindowToggles true is refused on any other display mode (VENUE-LEG-FULLSCREEN-TOGGLE-DURING-PLAY-1 adversary A4), a refusal this
         # strictness test is not about; no other switch reads displayMode
         spec = '{"schema":"mlv-app/dual-venue-leg/v1","legType":"speed","displayMode":"windowed","generatorArgs":{"%s":%s}}' % (name, raw_json)
+        if name == "earlyPlay":
+            # GUI-SMOKE-EARLY-PLAY-SWITCH-1: earlyPlay true needs Look Assist on, another refusal this strictness test is not about, so the leg forces it
+            spec = spec.replace('"generatorArgs":{', '"generatorArgs":{"forceLookAssist":true,')
         if name == "midPlayWindowToggles":
             # VENUE-LEG-FULLSCREEN-TOGGLE-DURING-PLAY-1 r12 (fable r11 note): a requested leg is refused unless its criteria bind the five toggle scalars for every
             # backend it names (WINDOW_TOGGLES_CRITERIA_UNBOUND), another refusal this strictness test is not about, so the spec carries a complete binding

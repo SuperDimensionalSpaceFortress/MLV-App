@@ -667,6 +667,9 @@ try {
         # VENUE-LEG-FULLSCREEN-TOGGLE-DURING-PLAY-1 r1: the four mid-play window toggles of a windowed leg (the schema refuses it on a fullscreen leg); judged below
         # by the job's own windowToggles* summary scalars. Only a JSON true arms it.
         if ($spec.generatorArgs.PSObject.Properties['midPlayWindowToggles'] -and $spec.generatorArgs.midPlayWindowToggles -is [bool] -and $spec.generatorArgs.midPlayWindowToggles) { $gen['MidPlayWindowToggles'] = $true }
+        # GUI-SMOKE-EARLY-PLAY-SWITCH-1: Play while the Look Assist curve is still being sampled, on a look leg or a forced-look leg; judged below by the app's own
+        # playback_smoke.early_play record. Only a JSON true arms it.
+        if ($spec.generatorArgs.PSObject.Properties['earlyPlay'] -and $spec.generatorArgs.earlyPlay -is [bool] -and $spec.generatorArgs.earlyPlay) { $gen['EarlyPlay'] = $true }
         # CPU-S1-FS-SPIKE-TEAM-PARTITION-1: the asymmetric OpenMP team partition (both or neither; the generator refuses one alone), for any leg; judged below by
         # the app's own playback_smoke.omp_teams readback.
         if ($spec.generatorArgs.PSObject.Properties['reconOmpThreads']) { $gen['ReconOmpThreads'] = [int]$spec.generatorArgs.reconOmpThreads }
@@ -1231,6 +1234,13 @@ if ($outcome -in @('PASS', 'FAIL')) {
 $unpacedVerdict = Get-DvUnpacedEvidence -Spec $spec -LogText $runLogText
 if ($outcome -in @('PASS', 'FAIL') -and $unpacedVerdict.blocks) {
     $detail = "INVALID: the job result was $outcome ($detail) but UNPACED_NOT_HONOURED: $($unpacedVerdict.reason). A paced run is no throughput measurement"
+    $outcome = 'INVALID'
+}
+# GUI-SMOKE-EARLY-PLAY-SWITCH-1, FAIL CLOSED: a leg that asks for an early Play counts only when the measured Play began with the first grade in and the curve still
+# being sampled (EARLY_PLAY_NOT_HONOURED otherwise); a leg that does not ask is INVALID when the app reports one all the same (EARLY_PLAY_INHERITED).
+$earlyPlayVerdict = Get-DvEarlyPlayEvidence -Spec $spec -LogText $runLogText
+if ($outcome -in @('PASS', 'FAIL') -and $earlyPlayVerdict.blocks) {
+    $detail = "INVALID: the job result was $outcome ($detail) but $($earlyPlayVerdict.reason)"
     $outcome = 'INVALID'
 }
 # VENUE-LEG-PLAYBACK-MAX-THREADS-ARG-1, FAIL CLOSED: a leg that asks for a worker-thread cap of n counts only when the measured session's own worker count and the

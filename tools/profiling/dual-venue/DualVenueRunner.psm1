@@ -1870,6 +1870,79 @@ function Get-DvUnpacedEvidence {
     [ordered]@{ requested = $requested; active = $active; dropFrame = $dropFrame; verdict = $verdict; reason = $reason; blocks = ($verdict -ceq 'NOT_HONOURED') }
 }
 
+function Get-DvEarlyPlayEvidence {
+    <#
+    .SYNOPSIS
+    GUI-SMOKE-EARLY-PLAY-SWITCH-1: did a leg that asks for an early Play (generatorArgs.earlyPlay = true, MLVAPP_GUI_SMOKE_EARLY_PLAY=1) begin its measured Play
+    with the first grade in and the Look Assist curve still being sampled? Two sources in the app's own run log must agree: the measured session's one
+    `playback_smoke.early_play` record (the state sampled right before the Play), and the record order (a look_assist.dynamic.sample_start before that session's
+    playback_smoke.start, and no sample_complete between the two). FAIL CLOSED: anything else on a leg that asked is NOT_HONOURED and blocks. A leg that did not
+    ask blocks on ANY playback_smoke.early_play record (INHERITED: the variable came from the launcher). `curveLanded` is information only: did the curve land
+    while the measured Play ran? Pure and shared: the runner gates on it and Test-DvReceiptValid re-derives it from the hashed run log.
+    #>
+    param([Parameter(Mandatory)]$Spec, [AllowNull()][AllowEmptyString()][string]$LogText)
+    $raw = Get-DvProp (Get-DvProp $Spec 'generatorArgs') 'earlyPlay'
+    $requested = ($raw -is [bool]) -and $raw
+    $observed = $null
+    $curveLanded = $null
+    $verdict = 'NOT_REQUESTED'
+    $reason = $null
+    $lines = [string[]]([string]$LogText -split $script:DvLogLineBreak)
+    $nameEnd = '(?!' + $script:DvNameChar + ')'
+    if (-not $requested) {
+        $markerRx = [regex]::new('playback_smoke\.early_play' + $nameEnd, $script:DvCi)
+        $records = 0
+        foreach ($line in $lines) { if ($markerRx.IsMatch($line) -and (Get-DvMarkerRecordIndex -Line $line -MarkerRx $markerRx) -ge 0) { $records++ } }
+        if ($records -gt 0) {
+            $verdict = 'INHERITED'
+            $reason = "EARLY_PLAY_INHERITED: the run log carries $records playback_smoke.early_play record(s) but the leg does not name earlyPlay (MLVAPP_GUI_SMOKE_EARLY_PLAY came from the launcher's environment)"
+        }
+    }
+    else {
+        $verdict = 'NOT_HONOURED'
+        $curveLanded = 'not-during-play'
+        $read = Get-DvSmokeSessionLineRead -LogText $LogText -Marker 'early_play'
+        $start = Get-DvSmokeSessionLineRead -LogText $LogText -Marker 'start'
+        $f = $read.fields
+        $observed = [ordered]@{ requested = ConvertTo-DvInt64 $f['requested']; gradeLanded = ConvertTo-DvInt64 $f['grade_landed']; samplingInFlight = ConvertTo-DvInt64 $f['sampling_in_flight']
+                                curveApplied = ConvertTo-DvInt64 $f['curve_applied']; ready = ConvertTo-DvInt64 $f['ready']; lookWaitMs = ConvertTo-DvInt64 $f['look_wait_ms'] }
+        # the record order: the measured start, the last sampling begun before it, and whether that sampling finished before it or during the Play
+        $startAt = -1
+        $sampleAt = -1
+        $completeAt = -1
+        if ($start.found -and -not $start.unreadable) {
+            $session = [string]$start.fields['session']
+            $startRx = [regex]::new($script:DvRecordStart + 'playback_smoke\.start session=' + $session + '(?![0-9])', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+            $summaryRx = [regex]::new($script:DvRecordStart + 'playback_smoke\.summary session=' + $session + '(?![0-9])', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+            $sampleRx = [regex]::new($script:DvRecordStart + 'interaction_trace event=look_assist\.dynamic\.sample_start' + $nameEnd, [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+            $completeRx = [regex]::new('interaction_trace event=look_assist\.dynamic\.sample_complete' + $nameEnd, $script:DvCi)
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+                $line = $lines[$i]
+                if ($startAt -lt 0) {
+                    if ($startRx.IsMatch($line)) { $startAt = $i }
+                    elseif ($sampleRx.IsMatch($line)) { $sampleAt = $i }
+                    elseif ($completeRx.IsMatch($line) -and (Get-DvMarkerRecordIndex -Line $line -MarkerRx $completeRx) -ge 0) { $completeAt = $i }
+                }
+                elseif ($summaryRx.IsMatch($line)) { break }
+                elseif ($completeRx.IsMatch($line) -and (Get-DvMarkerRecordIndex -Line $line -MarkerRx $completeRx) -ge 0) { $curveLanded = 'during-play' }
+            }
+        }
+        $wrong = @(foreach ($pair in @(@('requested', '1'), @('grade_landed', '1'), @('sampling_in_flight', '1'), @('curve_applied', '0'), @('ready', '0'))) {
+            if (-not [string]::Equals([string]$f[$pair[0]], $pair[1], [StringComparison]::Ordinal)) { "$($pair[0])=$($f[$pair[0]]), not $($pair[1])" }
+        })
+        $why = $null
+        if (-not $read.found) { $why = 'the run log has no playback_smoke.early_play record for the measured session, so the app never reported an early Play' }
+        elseif ($read.unreadable) { $why = "the measured session's playback_smoke.early_play record is unreadable ($($read.count) records for the session, a repeated session key, or a record that is not the app's exact line)" }
+        elseif ($wrong.Count -gt 0) { $why = "playback_smoke.early_play does not show a first grade in and a curve still being sampled ($($wrong -join '; '))" }
+        elseif ([string]$f['look_wait_ms'] -cnotmatch '\A[0-9]+\z') { $why = 'playback_smoke.early_play has no whole look_wait_ms, so the record was cut' }
+        elseif ($startAt -lt 0) { $why = 'the run log has no single readable playback_smoke.start record for the measured session, so the order of the sampling and the Play is unknown' }
+        elseif ($sampleAt -lt 0) { $why = 'no look_assist.dynamic.sample_start record stands before the measured playback_smoke.start, so no curve was being sampled' }
+        elseif ($completeAt -gt $sampleAt) { $why = 'a look_assist.dynamic.sample_complete record stands between the last sample_start and the measured playback_smoke.start, so the curve was in before the Play' }
+        if ($null -eq $why) { $verdict = 'HONOURED' } else { $reason = "EARLY_PLAY_NOT_HONOURED: $why" }
+    }
+    [ordered]@{ requested = $requested; observed = $observed; verdict = $verdict; reason = $reason; blocks = ($verdict -cin @('NOT_HONOURED', 'INHERITED')); curveLanded = $curveLanded }
+}
+
 function Get-DvLookLabelEvidence {
     <#
     .SYNOPSIS
@@ -4686,7 +4759,7 @@ $script:ExportFields = @('format', 'maxFrames', 'receipt', 'receiptSha256', 'dua
 $script:ExportExcludedKeys = @('look', 'displayMode', 'visualCapture', 'visualCaptureOptOutReason', 'acceptedEffectiveScale', 'presentTearingExpectedReason')
 $script:ExportGeneratorArgs = @('cpuQuiescenceThresholdPercent')
 # the generatorArgs members leg-spec.schema.json types boolean (prepConflatedMove: const true); a test pins this list to the schema
-$script:GeneratorArgsBooleanSwitches = @('forceLookAssist', 'corePartitionTelemetry', 'disableLookAssist', 'presentTrace', 'firstPresentCapture', 'warmReuseMissDump', 'unpaced', 'disablePrepPointwiseFast', 'prepConflatedMove', 'utilSample', 'disableReconReleaseDeferred', 'dueWakeDeliveryPost', 'midPlayWindowToggles')
+$script:GeneratorArgsBooleanSwitches = @('forceLookAssist', 'corePartitionTelemetry', 'disableLookAssist', 'presentTrace', 'firstPresentCapture', 'warmReuseMissDump', 'unpaced', 'disablePrepPointwiseFast', 'prepConflatedMove', 'utilSample', 'disableReconReleaseDeferred', 'earlyPlay', 'dueWakeDeliveryPost', 'midPlayWindowToggles')
 # EXPORT-VENUE-LEG-1: an export leg's typed shape (the schema's export block and its allOf exclusions), and `export` refused on any other leg. Called by
 # Get-DvLegSpecShapeRefusal, so the leg and the lease batch's preflight refuse the same specs before a lease opens. Returns the refusal text, or $null.
 function Get-DvExportShapeRefusal {
@@ -4773,6 +4846,15 @@ function Get-DvLegSpecShapeRefusal {
             # reconciler's own Get-DvWindowToggleCriteriaGap and with its typed reason, so an unbound leg is refused before a lease opens, not only after its run
             $toggleCriteriaGap = Get-DvWindowToggleCriteriaGap -Spec $Spec
             if ($null -ne $toggleCriteriaGap) { return "WINDOW_TOGGLES_CRITERIA_UNBOUND: the leg names midPlayWindowToggles but $toggleCriteriaGap" }
+        }
+        # GUI-SMOKE-EARLY-PLAY-SWITCH-1: an early Play begins while the Look Assist curve is being sampled, so the leg must run Look Assist (the schema's allOf rule
+        # says the same). Refused here, before a lease opens; without it the run could only end EARLY_PLAY_NOT_HONOURED.
+        if ((Get-DvProp $genArgsProp.Value 'earlyPlay') -eq $true) {
+            $earlyLegType = Get-DvProp $Spec 'legType'
+            $earlyLook = ($earlyLegType -is [string] -and $earlyLegType -ceq 'look') -or ((Get-DvProp $genArgsProp.Value 'forceLookAssist') -eq $true)
+            if (-not $earlyLook -or (Get-DvProp $genArgsProp.Value 'disableLookAssist') -eq $true) {
+                return 'generatorArgs.earlyPlay needs Look Assist on (legType "look" or generatorArgs.forceLookAssist true) and never generatorArgs.disableLookAssist true'
+            }
         }
         # CPU-S1-FS-SPIKE-TEAM-PARTITION-1 (adversary A3 and A4 on 84d66a4b): a PRESENT team-partition key is a whole number from 1 to 20 (PLAYBACK-CPU-OMP-CAP-ABOVE-16-1; was 16) -- a JSON int, the
         # convention look.contactSheetFrames uses (a JSON number with a fraction, 12.0 included, parses to a double and is no whole number here), never null --
@@ -8270,6 +8352,9 @@ function Test-DvReceiptValid {
             # CUDA-HEADROOM-1: an unpaced leg the app did not run unpaced is the pace wall, not throughput (Get-DvUnpacedEvidence).
             $unpacedVerdict = Get-DvUnpacedEvidence -Spec $spec -LogText $ev.logText
             if ($unpacedVerdict.blocks) { $invalid.Add("UNPACED_NOT_HONOURED: $($unpacedVerdict.reason); a paced run is no throughput measurement") }
+            # GUI-SMOKE-EARLY-PLAY-SWITCH-1: an early-play leg whose Play did not begin while the curve was being sampled, or an early Play no leg asked for (Get-DvEarlyPlayEvidence).
+            $earlyPlayVerdict = Get-DvEarlyPlayEvidence -Spec $spec -LogText $ev.logText
+            if ($earlyPlayVerdict.blocks) { $invalid.Add($earlyPlayVerdict.reason) }
             # VENUE-NATIVE-LEG-LOOKLEG-LABEL-1 r1: a receipt that CLAIMS the look ran (lookAssistOn true) must be backed by the hashed evidence -- the app's own run log says
             # look_assist_enabled=1, the hashed summary.json says the look was forced and the flavor the app reported is the one requested, and lookAssistFlavor is that flavor.
             # Only the claim is re-derived (a receipt that predates the field, or says false, claims nothing); the leg TYPE binding above is untouched.
@@ -10641,7 +10726,7 @@ Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, 
     ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvLegSpecTextRefusal, Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
     Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Test-DvVisualCaptureSurfaceStale, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, ConvertTo-DvOneLineText, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
     Test-DvUnderClaudeState, Test-DvLocalReceiptRoot, Read-DvClipConsent, Get-DvClipAdmission, Get-DvSmokeSummaryFields, Get-DvConformPaceProof, Get-DvConformArmVerdict, Get-DvMinPlaySeconds, Get-DvPlaybackProblems,
-    Get-DvPlaybackEvidence, ConvertFrom-DvRunLogBytes, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvDefaultPlaybackTeamPartition, Get-DvPlaybackDebayerEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
+    Get-DvPlaybackEvidence, ConvertFrom-DvRunLogBytes, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvEarlyPlayEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvDefaultPlaybackTeamPartition, Get-DvPlaybackDebayerEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
     New-DvHealthProbeJobText, ConvertFrom-DvProbeStdout,
     Get-DvResultToken, Resolve-DvJobOutcome, Get-DvExportEvidence, Get-DvExportOutcome, Test-DvCriteria, Get-DvPresentMonGapVerdict, Get-DvVerbatimMetrics, Get-DvCriteriaMetrics, Get-DvTailVisualEvidence, ConvertFrom-DvStrictJsonBytes, Get-DvTailCreditDetail, New-DvReceipt, Write-DvReceipt, Get-DvAcceptanceVerdict, Get-DvStoredPlaybackFieldProblems,
     Read-DvReceiptDisplayPath, New-DvDisplayPathBlock, New-DvDisplayStateProbeText, ConvertTo-DvEscapedText

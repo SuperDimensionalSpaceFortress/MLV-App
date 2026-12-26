@@ -11869,6 +11869,10 @@ bool MainWindow::waitForAutomatedLookAssist( const char *site, int *waitMs, bool
             && ( ui->actionPlay->isChecked() || position == ui->horizontalSliderPosition->value() );
         reason = state.refusal( sameTarget, timer.elapsed(), ui->actionPlay->isChecked() );
         if( reason || state.ready() ) break;
+        if( m_smokeEarlyPlay && look_assist_lifecycle::earlyPlayReached( state,
+                m_lookAssistPump.sessionOpen() || m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0
+                    || m_lookAssistFallbackRetryInProgress,
+                m_dynamicLookAssistSampler.isSamplingInFlight() ) ) break;
 
         // A queued delivery installs the curve on this thread. Joining the
         // worker or sleeping until it finishes would starve that delivery.
@@ -11904,6 +11908,8 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
     QScopedValueRollback<QElapsedTimer> smokeBudget( m_automatedLookWaitTimer );
     if( !options.disableLookAssist && !export_receipt::isLookAssistDisabledByEnv() )
         m_automatedLookWaitTimer.start();
+    // GUI-SMOKE-EARLY-PLAY-SWITCH-1: measurement only, off unless the variable is exactly 1 (the only read of it).
+    QScopedValueRollback<bool> smokeEarlyPlay( m_smokeEarlyPlay, qgetenv( "MLVAPP_GUI_SMOKE_EARLY_PLAY" ) == "1" );
     m_lookAssistAutoWarmupDeferralCount = 0;
     // PLAYBACK-SOURCE-FRAME-IDENTITY-1 r8 pass 1 A1: a visual-capture run holds every clip it opens from the open (see recordClipOpenSourceStamp)
     m_holdClipSourceFromOpen = !options.visualCaptureDir.isEmpty();
@@ -12302,7 +12308,8 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         }
     }
 
-    const QByteArray smokeGrade = lookAssistEnabledForSmoke ? automatedGradeSnapshot() : QByteArray();
+    // An early Play has no finished grade to hold: the curve lands while it runs.
+    const QByteArray smokeGrade = lookAssistEnabledForSmoke && !m_smokeEarlyPlay ? automatedGradeSnapshot() : QByteArray();
     logInteractionEvent(
         QStringLiteral("gui_smoke.look_assist_settle"),
         QStringLiteral("enabled=%1 diagnostics_valid=%2 wait_ms=%3 position=%4 scene=%5")
@@ -12849,7 +12856,7 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
     // code requested the LARGER of the two and let a short timeout hide behind a long target).
     if( smokeExpired() ) return 14;
     if( !smokeTarget.matches( automatedLookTarget() )
-        || ( lookAssistEnabledForSmoke && ( smokeGrade.isEmpty() || smokeGrade != automatedGradeSnapshot() ) ) )
+        || ( lookAssistEnabledForSmoke && !m_smokeEarlyPlay && ( smokeGrade.isEmpty() || smokeGrade != automatedGradeSnapshot() ) ) )
     {
         m_playbackSmokeFullscreenLossLatchArmed = false;
         recordAutomatedLookRefusal( "gui-smoke-measured", QStringLiteral("LOOK_ASSIST_TARGET_CHANGED") );
@@ -12931,6 +12938,19 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         qInfo().noquote()
             << QStringLiteral( "playback_smoke.measured_session id=%1" )
                    .arg( static_cast<qulonglong>( m_playbackSmokeSessionId ) );
+    }
+    // GUI-SMOKE-EARLY-PLAY-SWITCH-1: the state programmaticPlay() sampled right before the trigger, never a fresh one.
+    if( m_smokeEarlyPlay )
+    {
+        qInfo().noquote()
+            << QStringLiteral( "playback_smoke.early_play session=%1 requested=1 grade_landed=%2 sampling_in_flight=%3 "
+                               "curve_applied=%4 ready=%5 look_wait_ms=%6" )
+                   .arg( static_cast<qulonglong>( m_playbackSmokeSessionId ) )
+                   .arg( bool01( m_smokeEarlyPlayLook.gradeLanded ) )
+                   .arg( bool01( m_smokeEarlyPlaySampling ) )
+                   .arg( bool01( m_smokeEarlyPlayLook.curveApplied ) )
+                   .arg( bool01( m_smokeEarlyPlayLook.ready() ) )
+                   .arg( lookAssistWaitMs );
     }
 
     /* The play transition is where the normal GUI turns the policy on for
@@ -41704,6 +41724,11 @@ bool MainWindow::programmaticPlay( const char *site, double requestedSeconds )
     m_playRequestedSeconds = requestedSeconds;
     m_playPaceFps = verdict.paceFps;
     m_playPaceHistory = playback_frame_range::PlayPaceHistory();
+    if( m_smokeEarlyPlay )
+    {
+        m_smokeEarlyPlayLook = automatedLookState();
+        m_smokeEarlyPlaySampling = m_dynamicLookAssistSampler.isSamplingInFlight();
+    }
     m_lastProgrammaticPlayStartClock.start();
     ui->actionPlay->trigger();   // allowlisted: the gate's own Play
     return true;

@@ -1334,6 +1334,11 @@ private:
     uint64_t m_failedAutomatedLookGeneration = 0;
     look_assist_lifecycle::CompletedLookSample m_completedLookSample;
     bool m_waitingForAutomatedLook = false;
+    // GUI-SMOKE-EARLY-PLAY-SWITCH-1 (measurement, default off): Play while the curve is still being sampled, and the
+    // look state sampled right before that Play.
+    bool m_smokeEarlyPlay = false;
+    look_assist_lifecycle::AutomatedLook m_smokeEarlyPlayLook;
+    bool m_smokeEarlyPlaySampling = false;
     int m_profileLookStartFrame = -1;
     QElapsedTimer m_automatedLookWaitTimer;
     QElapsedTimer m_startupLookWaitTimer;

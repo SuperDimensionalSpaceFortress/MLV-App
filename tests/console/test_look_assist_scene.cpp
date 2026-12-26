@@ -6699,6 +6699,110 @@ TEST(LookAssistScene, AutomatedPlaybackChecksReadinessBeforeTheMeasurement)
     ASSERT_FALSE( source.contains( QStringLiteral("warmup_during_measured_pass=1") ) );
 }
 
+// GUI-SMOKE-EARLY-PLAY-SWITCH-1 A1: every combination of the inputs. The three look fields the rule does not read
+// (busy, curveApplied, safetyFallback) are walked too, so none of them can change the answer.
+TEST(LookAssistScene, EarlyPlayIsReachedInExactlyOneShape)
+{
+    int reached = 0;
+    for( int bits = 0; bits < 512; ++bits )
+    {
+        const auto on = [bits]( int bit ) { return ( bits & ( 1 << bit ) ) != 0; };
+        look_assist_lifecycle::AutomatedLook look;
+        look.enabled = on( 0 );
+        look.gradeLanded = on( 1 );
+        look.needsCurve = on( 2 );
+        look.failed = on( 3 );
+        const bool analysing = on( 4 );
+        const bool sampling = on( 5 );
+        look.busy = on( 6 );
+        look.curveApplied = on( 7 );
+        look.safetyFallback = on( 8 );
+        const bool expected = ( bits & 63 ) == ( 1 | 2 | 4 | 32 ); // enabled, landed, curve needed, sampler running
+        const bool actual = look_assist_lifecycle::earlyPlayReached( look, analysing, sampling );
+        ASSERT_EQ( expected, actual );
+        if( actual ) ++reached;
+    }
+    ASSERT_EQ( 8, reached ); // one shape of the six inputs, times the eight values of the unread fields
+}
+
+// GUI-SMOKE-EARLY-PLAY-SWITCH-1 A2: with the variable unset the member stays false, and every new branch needs it.
+TEST(LookAssistScene, EarlyPlaySwitchIsReadOnceAndGuardsEveryNewBranch)
+{
+    const QString source = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const QString header = readRepoFile( QStringLiteral("platform/qt/MainWindow.h") );
+    const auto slice = [&source]( const char *from, const char *to ) {
+        const int begin = source.indexOf( QString::fromLatin1( from ) );
+        const int end = source.indexOf( QString::fromLatin1( to ), begin );
+        return begin >= 0 && end > begin ? source.mid( begin, end - begin ) : QString();
+    };
+    const QString wait = slice( "bool MainWindow::waitForAutomatedLookAssist(", "int MainWindow::runGuiPlaybackSmoke(" );
+    const QString smoke = slice( "int MainWindow::runGuiPlaybackSmoke(", "bool MainWindow::importNewMlv(QString fileName)" );
+    const QString gate = slice( "bool MainWindow::programmaticPlay(", "void MainWindow::programmaticStop(" );
+    ASSERT_FALSE( wait.isEmpty() || smoke.isEmpty() || gate.isEmpty() );
+
+    // One read, one write, at the top of the smoke, and only the exact value 1 turns it on.
+    ASSERT_EQ( 1, source.count( QStringLiteral("MLVAPP_GUI_SMOKE_EARLY_PLAY") ) );
+    const int budget = smoke.indexOf( QStringLiteral("QScopedValueRollback<QElapsedTimer> smokeBudget(") );
+    const int read = smoke.indexOf( QStringLiteral(
+        "QScopedValueRollback<bool> smokeEarlyPlay( m_smokeEarlyPlay, qgetenv( \"MLVAPP_GUI_SMOKE_EARLY_PLAY\" ) == \"1\" );") );
+    ASSERT_TRUE( budget >= 0 && budget < read && read < smoke.indexOf( QStringLiteral("options.inputPath.isEmpty()") ) );
+    ASSERT_EQ( 1, header.count( QStringLiteral("bool m_smokeEarlyPlay = false;") ) );
+    ASSERT_FALSE( source.contains( QRegularExpression( QStringLiteral("\\bm_smokeEarlyPlay\\s*=[^=]") ) ) );
+    // The read, the break, the two grade skips, the state sample and the log line: nothing else uses the member.
+    ASSERT_EQ( 6, source.count( QRegularExpression( QStringLiteral("\\bm_smokeEarlyPlay\\b") ) ) );
+
+    // The ordinary break is unchanged and comes first; the early one is a second break behind the member.
+    ASSERT_EQ( 1, source.count( QStringLiteral("        if( reason || state.ready() ) break;\n") ) );
+    ASSERT_TRUE( wait.contains( QStringLiteral(
+        "        if( reason || state.ready() ) break;\n"
+        "        if( m_smokeEarlyPlay && look_assist_lifecycle::earlyPlayReached( state,\n"
+        "                m_lookAssistPump.sessionOpen() || m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0\n"
+        "                    || m_lookAssistFallbackRetryInProgress,\n"
+        "                m_dynamicLookAssistSampler.isSamplingInFlight() ) ) break;\n") ) );
+
+    // Only the grade half is skipped; the target half still refuses a changed clip.
+    ASSERT_TRUE( smoke.contains( QStringLiteral(
+        "const QByteArray smokeGrade = lookAssistEnabledForSmoke && !m_smokeEarlyPlay ? automatedGradeSnapshot() : QByteArray();") ) );
+    ASSERT_TRUE( smoke.contains( QStringLiteral(
+        "if( !smokeTarget.matches( automatedLookTarget() )\n"
+        "        || ( lookAssistEnabledForSmoke && !m_smokeEarlyPlay && ( smokeGrade.isEmpty() || smokeGrade != automatedGradeSnapshot() ) ) )") ) );
+
+    // The state is sampled after the last budget check, and only the clock start stands between it and Play.
+    const int sample = gate.indexOf( QStringLiteral(
+        "    if( m_smokeEarlyPlay )\n"
+        "    {\n"
+        "        m_smokeEarlyPlayLook = automatedLookState();\n"
+        "        m_smokeEarlyPlaySampling = m_dynamicLookAssistSampler.isSamplingInFlight();\n"
+        "    }\n"
+        "    m_lastProgrammaticPlayStartClock.start();\n"
+        "    ui->actionPlay->trigger();") );
+    ASSERT_TRUE( sample > gate.lastIndexOf( QStringLiteral("automatedLookBudgetAvailable()") ) );
+    ASSERT_TRUE( sample > gate.indexOf( QStringLiteral("m_playPaceHistory = ") ) );
+    ASSERT_EQ( 1, source.count( QStringLiteral("m_smokeEarlyPlayLook = ") ) );
+    ASSERT_EQ( 1, source.count( QStringLiteral("m_smokeEarlyPlaySampling = ") ) );
+
+    // The line reports that sample, never the state after the event pump that follows Play.
+    const int session = smoke.indexOf( QStringLiteral("playback_smoke.measured_session id=%1") );
+    const int guard = smoke.indexOf( QStringLiteral("    if( m_smokeEarlyPlay )\n    {\n        qInfo().noquote()"), session );
+    const int after = smoke.indexOf( QStringLiteral("applyEffectiveDualIsoPlaybackSettings();"), session );
+    ASSERT_TRUE( session > 0 && session < guard && guard < after );
+    const QString line = smoke.mid( guard, after - guard );
+    ASSERT_TRUE( line.contains( QStringLiteral("playback_smoke.early_play session=%1 requested=1 grade_landed=%2 sampling_in_flight=%3 \"") ) );
+    ASSERT_TRUE( line.contains( QStringLiteral("\"curve_applied=%4 ready=%5 look_wait_ms=%6\"") ) );
+    const QString values[] = { QStringLiteral("m_playbackSmokeSessionId"), QStringLiteral("m_smokeEarlyPlayLook.gradeLanded"),
+        QStringLiteral("m_smokeEarlyPlaySampling"), QStringLiteral("m_smokeEarlyPlayLook.curveApplied"),
+        QStringLiteral("m_smokeEarlyPlayLook.ready()"), QStringLiteral("lookAssistWaitMs") };
+    int at = 0;
+    for( const QString &value : values )
+    {
+        at = line.indexOf( value, at + 1 );
+        ASSERT_TRUE( at > 0 );
+    }
+    ASSERT_FALSE( line.contains( QStringLiteral("automatedLookState()") ) );
+    ASSERT_FALSE( line.contains( QStringLiteral("isSamplingInFlight()") ) );
+    ASSERT_EQ( 1, source.count( QStringLiteral("playback_smoke.early_play") ) );
+}
+
 TEST(LookAssistScene, SmokeChargesSetupAndFallbackToTheSameDeadline)
 {
     QFile file( repo_file_path( QStringLiteral("platform/qt/MainWindow.cpp") ) );

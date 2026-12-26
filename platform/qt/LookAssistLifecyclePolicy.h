@@ -416,6 +416,12 @@ struct AutomatedLook
     }
 };
 
+// Measurement only (GUI smoke, MLVAPP_GUI_SMOKE_EARLY_PLAY=1): the first grade is in and its curve is still being sampled.
+inline bool earlyPlayReached( const AutomatedLook &look, bool analysing, bool sampling )
+{
+    return look.enabled && look.gradeLanded && look.needsCurve && !look.failed && !analysing && sampling;
+}
+
 /*! True when Look Assist analysis / async landing must skip rather than mutating
  *  live processing or reading m_pMlvObject concurrently with active playback. */
 inline bool shouldSkipDueToPlayback( bool isPlaying )
