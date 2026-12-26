@@ -4599,6 +4599,7 @@ def test_codex_pin_version_is_the_one_the_workstation_setup_installs_and_promote
     readme = (ROOT / "tools" / "workstation" / "README.md").read_text(encoding="utf-8")
     assert f"[string]$CodexPinVersion = '{version}'" in setup
     assert f"(lanes pinned to {version})" in setup
+    assert "'--prefix', $pinDir, \"@openai/codex@$CodexPinVersion\"" in setup
     assert f"codex lane pin {version} |" in readme
     setup_calls = [l for l in setup.splitlines() if "Promote-CodexPin.ps1" in l]
     readme_calls = [l for l in readme.splitlines() if "Promote-CodexPin.ps1" in l]
