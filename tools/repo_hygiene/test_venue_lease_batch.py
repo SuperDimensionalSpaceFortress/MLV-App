@@ -46,6 +46,8 @@ from tools.repo_hygiene.venue_fixture_modules import copy_cross_tree_modules
 ROOT = Path(__file__).resolve().parents[2]
 DV = ROOT / "tools" / "profiling" / "dual-venue"
 RUNNER = DV / "Invoke-VenueLeaseBatch.ps1"
+# r8 (adversary-a1cc9796.json A2): the runner's proof that the one setup write made batch-jobs (fake-write tests take it out by this exact text)
+VLB_JOBS_PROOF = "if (-not [IO.Directory]::Exists([IO.Path]::Combine($RunDir, 'batch-jobs')))"
 MODULE = DV / "VenueChain.psm1"
 LEG = DV / "Invoke-VenueLeg.ps1"
 AGENT = ROOT / "tools" / "profiling" / "bachelor" / "ultra-magnus-agent.ps1"
@@ -89,7 +91,8 @@ MIXED_CLOCK_WAIT_UNTIL_RX = re.compile(r"""['"]-WaitUntilUtc['"]\s*,|-WaitUntilU
 KNOWN_WALL_DEADLINES = frozenset({
     ("Invoke-VenueBaseline.ps1", "CAPTURED_WALL", "$deadline = $startedUtc.AddSeconds($MaxTotalSec)"),
     ("Invoke-VenueChain.ps1", "CAPTURED_WALL", "$deadline = $(if ($DeadlineUtc) { [DateTimeOffset]::Parse($DeadlineUtc, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime } else { $t0.AddHours(6) })"),
-    ("Invoke-VenueLeaseBatch.ps1", "CAPTURED_WALL", "$deadline = $(if ($DeadlineUtc) { [DateTimeOffset]::Parse($DeadlineUtc, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime } else { $t0.AddHours(6) })"),
+    # VENUE-LEASE-BATCH-DEADLINE-PARSE-1: the same 6 h default; the explicit value is now read (and refused) before -RunDir exists, and only the parsed instant is used here
+    ("Invoke-VenueLeaseBatch.ps1", "CAPTURED_WALL", "$deadline = $(if ($null -ne $deadlineGiven) { $deadlineGiven } else { $t0.AddHours(6) })"),
 })
 
 
@@ -5989,8 +5992,9 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
     # r7: the static half: every write primitive in the runner is either asked about first (Test-RunDirWrite on the same line or the two before it) or listed here with why it needs no
     # ask. A new writer that is neither fails this test, so the next unguarded writer is found here, not by a reviewer.
     _R7_UNGUARDED_OK = {
-        "New-Item -ItemType Directory -Force -Path $RunDir": "creates -RunDir before any input is accepted",
-        "New-Item -ItemType Directory -Force -Path $jobDir": "creates batch-jobs before any input is accepted",
+        # VENUE-LEASE-BATCH-DEADLINE-PARSE-1 r2 (adversary-86d0baab.json A1): one write now makes both
+        # (r5, keys r4b B1 + adversary-8b676e8a.json A1: built from the resolved, file-system-qualified -RunDir)
+        "New-Item -ItemType Directory -Force -Path \"Microsoft.PowerShell.Core\\FileSystem::$([IO.Path]::Combine($RunDir, 'batch-jobs'))\"": "creates -RunDir and batch-jobs (one write) before any input is accepted",
         "$null = New-Item -ItemType Directory -Path $redirect": "the output redirect: a NEW folder under TEMP, never -RunDir",
         "[IO.File]::Open($f, [IO.FileMode]::CreateNew": "the job file: CreateNew in a folder the guard just asked about (or the TEMP redirect); it never opens an existing file",
         "[IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read": "a read",
@@ -6926,7 +6930,10 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         r = self.run_batch([spec], "-ExportBudgetScript", str(fake), "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=1)), FAKE_BUDGET_PID_FILE=str(pid_file))
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         # r19 (adversary pass 22 A1): with no room left no spec read starts either, so the refusal can now come at the first read (SPEC_READ_TIMEOUT), before the budget's own
-        noroom = r"BATCH_USAGE (EXPORT_BUDGET_PREFLIGHT_TIMEOUT|SPEC_READ_TIMEOUT) "
+        # VENUE-LEASE-BATCH-DEADLINE-PARSE-1: and a deadline 1 s ahead is usually gone before pwsh reaches the -DeadlineUtc check, which refuses it DEADLINE_UTC_PAST before any write
+        # (r2: or, when it passes while -RunDir is set up, DEADLINE_UTC_EXPIRED_IN_SETUP; adversary-610009d2.json A6 stays ADVISORY: the preflight's own no-room window is
+        # 2 to 4.5 s of room at a pwsh startup no test controls)
+        noroom = r"BATCH_USAGE (EXPORT_BUDGET_PREFLIGHT_TIMEOUT|SPEC_READ_TIMEOUT|DEADLINE_UTC_PAST|DEADLINE_UTC_EXPIRED_IN_SETUP) "
         self.assertRegex(r.stderr, noroom)
         self.assertFalse(pid_file.exists(), "no preflight child was started with no room left")
         self.assertEqual(self.kinds(), [])
@@ -6938,15 +6945,17 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         r = self.run_batch([spec], "-ExportBudgetScript", str(fake), "-DeadlineUtc", "0001-01-01T00:00:00Z", FAKE_BUDGET_PID_FILE=str(pid_file))
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         # adversary pass 22 A1: a deadline long gone starts NO read (a 1 s floor read the spec anyway and refused only at the budget): the first read is the typed refusal
-        self.assertIn("BATCH_USAGE SPEC_READ_TIMEOUT ", r.stderr)
+        # VENUE-LEASE-BATCH-DEADLINE-PARSE-1: it is now refused even earlier, at the -DeadlineUtc check, before -RunDir or any read (DEADLINE_UTC_PAST, still exit 2, still no child)
+        self.assertIn("BATCH_USAGE DEADLINE_UTC_PAST ", r.stderr)
         self.assertFalse(pid_file.exists(), "no preflight child was started with no room left")
         for p in (self.events, self.leg_args, self.claim_path):
             p.unlink(missing_ok=True)
         shutil.rmtree(self.run_dir, ignore_errors=True)
         r = self.run_plan(self.write_plan([self.item(spec, "A", self.commit_a)]), "-ExportBudgetScript", str(fake), "-DeadlineUtc", "0001-01-01T00:00:00Z", FAKE_BUDGET_PID_FILE=str(pid_file))
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        # (r19: the plan file's own bounded read refuses first with no room: LEG_PLAN_UNREADABLE, still typed and never LEG_PLAN_INVALID)
-        self.assertRegex(r.stderr, r"LEG_PLAN_REFUSED reason=(EXPORT_BUDGET_PREFLIGHT_TIMEOUT item=1 |SPEC_READ_TIMEOUT item=1 |LEG_PLAN_UNREADABLE )")
+        # (r19: the plan file's own bounded read refuses first with no room: LEG_PLAN_UNREADABLE, still typed and never LEG_PLAN_INVALID; the -DeadlineUtc check now comes first of all)
+        self.assertIn("BATCH_USAGE DEADLINE_UTC_PAST ", r.stderr)
+        self.assertFalse(self.run_dir.exists(), "a deadline already past writes nothing")
         self.assertNotIn("LEG_PLAN_INVALID", r.stderr)
         self.assertFalse(pid_file.exists(), "no preflight child was started with no room left")
 
@@ -10949,7 +10958,13 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
                 got_leg = self.run_ps(f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n" + leg_receipt_root_guard_ps(DV / "Invoke-VenueLeg.ps1", bad[name]))
                 self.assertTrue(got_leg.startswith("REFUSED DVE_RECEIPT_ROOT_MUST_STAY_LOCAL"), got_leg)
         batch_text = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
-        self.assertNotIn("GetUnresolvedProviderPathFromPSPath", batch_text, "the batch guard must not normalise -ReceiptRoot before the one helper judges the raw spelling")
+        # (VENUE-LEASE-BATCH-DEADLINE-PARSE-1 r5: the one use of the resolver is -RunDir's, in the run-dir setup AFTER the -ReceiptRoot guard; it never takes -ReceiptRoot)
+        rr_guard = batch_text[batch_text.index("if ([string]::IsNullOrWhiteSpace($ReceiptRoot))"):batch_text.index("\n$DeadlineUtc = ")]
+        self.assertNotIn("GetUnresolvedProviderPathFromPSPath", rr_guard, "the batch guard must not normalise -ReceiptRoot before the one helper judges the raw spelling")
+        # (r6, adversary-1e1d7a76.json A1: the second use re-reads the resolved -RunDir from the PowerShell location, to refuse one that location reads in another provider)
+        self.assertEqual(re.findall(r"GetUnresolvedProviderPathFromPSPath\(([^)]*)\)", batch_text),
+                         ["$RunDir, [ref]$rdProvider, [ref]$rdDrive", "$RunDir, [ref]$rdReadProvider, [ref]$rdReadDrive"], "the resolver never takes -ReceiptRoot")
+        self.assertLess(batch_text.index("Test-DvLocalReceiptRoot -Path $ReceiptRoot"), batch_text.index("GetUnresolvedProviderPathFromPSPath"))
         # a provider-qualified or drive-relative spelling stays refused (the helper resolves a relative value through the file system only)
         base = self.clean_base()
         odd = {"registry": "HKLM:\\Software\\.claude-state\\r", "env-drive": "Env:\\x\\.claude-state\\r", "drive-relative": "C:rel\\.claude-state\\r",
@@ -12060,6 +12075,1695 @@ class LeaseEndUtcTimezoneTests(unittest.TestCase):
         for shape in ("null", "garbage", "number", "array"):
             with self.subTest(shape=shape):
                 self.assertIsNone(got[shape], f"{shape} is no instant: {got}")
+
+
+def deadline_setup_expiry_sweep(rule_ps: str, work: Path) -> tuple[list, int]:
+    """VENUE-LEASE-BATCH-DEADLINE-PARSE-1 r2 timing sweep (adversary-610009d2.json A4). rule_ps defines Test-DvDeadlinePassed(DeadlineUtc, CheckedUtc, Elapsed, NowUtc).
+    Every point is integer ticks: room = deadline - pre-write check (1 ms .. 600 s), d = true (monotonic) setup time, s = wall-clock step during setup. The exact oracle:
+    the deadline has passed iff d >= room (it passed in true time, whatever the wall clock says) or d + s >= room (the wall clock, the deadline's own reference, says so).
+    So: never let through on a step back, never refuse early with no step. Returns (wrong points, number of points). No sleep: a fake clock, one pwsh process."""
+    sec = 10_000_000
+    rooms = [10_000, sec // 2, sec, 30 * sec, 600 * sec]
+    steps = [k * 15 * sec for k in range(-8, 9)] + [-1, 1]
+    grid = []
+    for room in rooms:
+        for d in sorted({room * k // 20 for k in range(41)} | {room - 1, room + 1}):
+            for s in steps:
+                grid.append([room, d, s])
+    grid_file = work / "deadline-sweep-grid.json"
+    grid_file.write_text(json.dumps(grid), encoding="utf-8")
+    checked = 638_700_000_000_000_000
+    script = (rule_ps + "\n"
+              + f"$checked = [DateTime]::new({checked}L, [DateTimeKind]::Utc)\n"
+              + f"$rows = Get-Content -Raw -LiteralPath '{psq(grid_file)}' | ConvertFrom-Json -NoEnumerate\n"
+              + "$sb = [Text.StringBuilder]::new()\n"
+              + "foreach ($r in $rows) { $hit = Test-DvDeadlinePassed ($checked.AddTicks([long]$r[0])) $checked ([TimeSpan]::FromTicks([long]$r[1])) ($checked.AddTicks([long]$r[1] + [long]$r[2]))\n"
+              + "  $null = $sb.Append($(if ($hit -is [bool] -and $hit) { '1' } elseif ($hit -is [bool]) { '0' } else { '?' })) }\n"
+              + "[Console]::Out.Write($sb.ToString())\n")
+    out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=300)
+    got = out.stdout.strip()
+    if out.returncode != 0 or len(got) != len(grid):
+        return [("harness", out.returncode, out.stderr[-2000:], len(got), len(grid))], len(grid)
+    failures = []
+    for (room, d, s), g in zip(grid, got):
+        want = "1" if (d >= room or d + s >= room) else "0"
+        if g != want:
+            failures.append({"room_ticks": room, "setup_ticks": d, "step_ticks": s, "want": want, "got": g})
+    return failures, len(grid)
+
+
+# VENUE-LEASE-BATCH-DEADLINE-PARSE-1 (#1002 adversary pass-6 A8 / Grok G9): -DeadlineUtc was parsed with a bare [DateTimeOffset]::Parse AFTER -RunDir and batch-jobs were
+# created, so a value it could not read threw an untyped exception (no BATCH_USAGE line, exit 1) and left both directories behind; an offsetless value was read in the HOST's
+# zone (the same text named different instants on different hosts); and a deadline already past was accepted. It is now read before anything is written: trimmed (blank = not
+# given, the default deadline), an ISO 8601 date-time with Z or +hh:mm / -hh:mm only, and a deadline at or before the run's start refused.
+@requires_windows_pwsh
+class VenueLeaseBatchDeadlineUtcTests(unittest.TestCase):
+    """-DeadlineUtc is validated before -RunDir exists: typed BATCH_USAGE DEADLINE_UTC_* refusals (exit 2) and the accepted forms. Same fakes and harness as
+    VenueLeaseBatchRunnerTests (borrowed, not inherited, so its cases are not run a second time); nothing reaches a venue."""
+
+    setUpClass = VenueLeaseBatchRunnerTests.__dict__["setUpClass"]
+    tearDownClass = VenueLeaseBatchRunnerTests.__dict__["tearDownClass"]
+    setUp = VenueLeaseBatchRunnerTests.setUp
+    _init_case = VenueLeaseBatchRunnerTests._init_case
+    run_batch = VenueLeaseBatchRunnerTests.run_batch
+    batch_cmd = VenueLeaseBatchRunnerTests.batch_cmd
+    kinds = VenueLeaseBatchRunnerTests.kinds
+
+    def _assert_refused_before_any_write(self, value: str, code: str) -> None:
+        shutil.rmtree(self.run_dir, ignore_errors=True)
+        for p in (self.events, self.claim_path):
+            p.unlink(missing_ok=True)
+        r = self.run_batch(self.specs[:1], "-DeadlineUtc", value)
+        out = f"value={value!r}\n" + r.stdout + r.stderr
+        try:
+            self.assertEqual(r.returncode, 2, out)
+            self.assertIn(f"BATCH_USAGE {code} ", r.stderr, out)
+            self.assertFalse(self.run_dir.exists(), "a refused -DeadlineUtc left -RunDir behind: " + out)
+            self.assertEqual(self.kinds(), [], "nothing was submitted on a refused -DeadlineUtc")
+            self.assertFalse(self.claim_path.exists(), "no claim was written on a refused -DeadlineUtc")
+        finally:
+            shutil.rmtree(self.run_dir, ignore_errors=True)
+
+    def _explicit_cap(self) -> datetime:
+        log = (self.run_dir / "batch.log").read_text(encoding="utf-8")
+        m = re.search(r" START_CAP source=explicit capUtc=(\S+) ", log)
+        self.assertIsNotNone(m, "an accepted -DeadlineUtc is kept as the caller's deadline (START_CAP source=explicit): " + log)
+        # adversary-0d1dfc34.json A5: parse_utc keeps 6 fraction digits, so the 7th (one tick) is compared on the raw 'o' text the runner logged
+        self.assertRegex(m.group(1), r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{7}Z\Z", "the cap is logged as a UTC round-trip ('o') instant")
+        return parse_utc(m.group(1))
+
+    def test_deadline_utc_unreadable_is_a_typed_usage_refusal_before_any_write(self) -> None:
+        # RED on aec316cb: Parse threw (exit 1, no BATCH_USAGE line) after -RunDir and batch-jobs were created; and a space or a basic-format offset Parse reads was accepted
+        for value in ("not-a-time", "2026-13-01T00:00:00Z", "2026-12-12T24:00:00Z", "2026-12-12", "2099-12-12 18:00:00Z", "2099-12-12T18:00:00+0530",
+                      "2099-12-12T18:00:00+15:00", "2099-12-12t18:00:00z", "  x  ", "0001-01-01T00:00:00+01:00"):
+            with self.subTest(value=value):
+                self._assert_refused_before_any_write(value, "DEADLINE_UTC_UNREADABLE")
+        r = self.run_batch(self.specs[:1], "-DeadlineUtc", "not-a-time")
+        self.assertIn("BATCH_USAGE DEADLINE_UTC_UNREADABLE -DeadlineUtc must be an ISO 8601 time with Z or an explicit offset, got 'not-a-time'", r.stderr, r.stdout + r.stderr)
+        self.assertFalse(self.run_dir.exists())
+
+    def test_deadline_utc_offsetless_with_an_impossible_field_is_unreadable_not_no_offset(self) -> None:
+        # adversary-0d1dfc34.json A1 (introduced): the offsetless branch checked the digit shape only, so an impossible date or clock field with no offset was typed
+        # DEADLINE_UTC_NO_OFFSET (whose remedy, adding Z, still leaves a value no parser reads). NO_OFFSET is now only a date-time that reads once Z is added.
+        for value in ("2099-02-29T18:00:00", "2099-12-12T24:00", "0000-00-00T99:99", "2099-13-01T00:00:00.1234567"):
+            with self.subTest(value=value):
+                self._assert_refused_before_any_write(value, "DEADLINE_UTC_UNREADABLE")
+
+    def test_deadline_utc_check_runs_before_the_first_write_and_the_run_start_stays_after_setup(self) -> None:
+        # adversary-0d1dfc34.json A2 (introduced): r1 moved $t0 above the -RunDir / batch-jobs setup to compare the deadline with it, so a slow or suspended setup moved the
+        # 6 h default (and every room counted from $t0) earlier than on aec316cb. The check reads its own clock before the first write; $t0 is read where it always was.
+        src = RUNNER.read_text(encoding="utf-8")
+        past = src.index("Stop-Usage \"DEADLINE_UTC_PAST ")
+        mkdir_run = mkdir_jobs = src.index("New-Item -ItemType Directory -Force -Path \"Microsoft.PowerShell.Core\\FileSystem::$([IO.Path]::Combine($RunDir, 'batch-jobs'))\" | Out-Null")   # (r2: one write makes both)
+        t0 = src.index("\n$t0 = [DateTime]::UtcNow\n")
+        self.assertLess(past, mkdir_run, "the past-deadline refusal comes before -RunDir is created")
+        self.assertGreater(t0, mkdir_jobs, "the run start ($t0, the 6 h default's anchor) is read after the run-dir setup, as on aec316cb")
+        self.assertEqual(src.count("\n$t0 = [DateTime]::UtcNow\n"), 1, "one run-start read")
+        self.assertIn("$deadline = $(if ($null -ne $deadlineGiven) { $deadlineGiven } else { $t0.AddHours(6) })", src[t0:t0 + 1600], "the deadline follows the run start")
+
+    def _run_setup_block(self, run_dir: Path, *, ahead_ms: int, spin_on: str, prelude: str = "", pause_ms: int = 0) -> subprocess.CompletedProcess:
+        """The runner's OWN -DeadlineUtc / run-dir setup lines (from the parse to $pwshExe), run alone with a stub Stop-Usage and a New-Item that really makes the directory
+        and, on the call named by spin_on ('jobs' = the one batch-jobs write, 'none'), first waits until the deadline has passed (a slow or suspended setup, no sleep), then makes
+        the directory (and throws as New-Item does when that fails).
+        r5 (sol r4b, pass-7 A3 / Grok G4): the deadline given is an hour ahead, so no scheduler pause before the pre-write check can pass it; a spinning setup write then sets it
+        ahead_ms after ITS OWN start (a deadline ahead at the check that passes during the write), never ahead_ms after a wall stamp taken before pwsh reached the check.
+        pause_ms busy-waits that long between the stamp and the block: the scheduler pause the fixture must survive."""
+        src = RUNNER.read_text(encoding="utf-8")
+        block = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        dl_at_write = f"$script:deadlineGiven = [DateTime]::UtcNow.AddMilliseconds({ahead_ms}); while ([DateTime]::UtcNow -le $deadlineGiven) {{ }}"
+        script = (
+            prelude
+            + "function Stop-Usage([string]$Message) { [Console]::Error.WriteLine(\"BATCH_USAGE $Message\"); exit 2 }\n"
+            + f"$script:spinOn = '{spin_on}'\n"
+            + "function New-Item { param([string]$ItemType, [switch]$Force, [string]$Path)\n"
+            + "  $which = $(if ($Path -like '*batch-jobs') { 'jobs' } else { 'run' }); if ($which -ceq $script:spinOn) { " + dl_at_write + " }\n"
+            + "  $Path = $Path -replace '^Microsoft\\.PowerShell\\.Core\\\\FileSystem::', ''; $null = [IO.Directory]::CreateDirectory($Path)\n"
+            + "  if ($script:spinOn -ceq 'jobs-vanish') { " + dl_at_write + "; [IO.Directory]::Move($RunDir, \"$RunDir.moved\") }\n"
+            + "  return [IO.DirectoryInfo]::new($Path) }\n"
+            + f"$RunDir = '{psq(run_dir)}'\n"
+            + f"$DeadlineUtc = [DateTime]::UtcNow.AddMilliseconds({ahead_ms if spin_on == 'none' else 3_600_000}).ToString('o')\n"
+            + f"$pauseSw = [Diagnostics.Stopwatch]::StartNew(); while ($pauseSw.Elapsed.TotalMilliseconds -lt {pause_ms}) {{ }}\n"
+            + block
+            + "\n[Console]::Out.WriteLine('DEADLINE=' + $deadline.ToString('o') + ' GIVEN=' + $deadlineGiven.ToString('o'))\nexit 0\n")
+        return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+
+    def test_deadline_utc_that_passes_during_the_one_setup_write_is_refused_and_nothing_is_removed(self) -> None:
+        # r2 (adversary-610009d2.json A2 + A3, adversary-86d0baab.json A1): the r1 rollback let the batch-jobs mkdir run after the deadline had passed, and removed only two of
+        # the directories New-Item may have made; a check between two mkdirs still left the second to run after a later expiry. The setup is now ONE write; a deadline that
+        # passes during it is refused at the run start, and nothing is removed: -RunDir, batch-jobs and the missing parent New-Item made are left as they are.
+        run_dir = self.case / "missing-parent" / "run"
+        out = self._run_setup_block(run_dir, ahead_ms=400, spin_on="jobs")
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("BATCH_USAGE DEADLINE_UTC_EXPIRED_IN_SETUP ", out.stderr)
+        self.assertIn("left as they are", out.stderr)
+        self.assertTrue((run_dir / "batch-jobs").is_dir(), "what New-Item made is left as it is (never removed)")
+        src = RUNNER.read_text(encoding="utf-8")
+        setup = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        self.assertEqual(setup.count("New-Item -ItemType"), 1, "the setup makes its directories in one write")
+
+    def test_deadline_utc_that_passes_during_the_setup_write_is_typed_even_when_that_write_fails(self) -> None:
+        # r2 (adversary-610009d2.json A2, adversary-86d0baab.json A4): with batch-jobs occupied by a plain file, a mkdir that failed after the deadline had passed ended untyped
+        # (exit 1) before the run-start check. A failure with the deadline passed is the typed refusal; with the deadline still ahead it stays the write's own error.
+        for name, ahead_ms, spin_on, want_rc in (("expired", 400, "jobs", 2), ("in-time", 60000, "none", 1)):
+            with self.subTest(name=name):
+                run_dir = self.case / f"occupied-{name}"
+                run_dir.mkdir()
+                (run_dir / "batch-jobs").write_text("not a directory", encoding="utf-8")
+                out = self._run_setup_block(run_dir, ahead_ms=ahead_ms, spin_on=spin_on, prelude="$ErrorActionPreference = 'Stop'\n")
+                self.assertEqual(out.returncode, want_rc, out.stdout + out.stderr)
+                if want_rc == 2:
+                    lines = [ln for ln in out.stderr.splitlines() if "BATCH_USAGE" in ln]
+                    self.assertEqual(len(lines), 1, out.stderr)
+                    self.assertIn("BATCH_USAGE DEADLINE_UTC_EXPIRED_IN_SETUP ", lines[0])
+                    self.assertIn("the setup then failed", lines[0])
+                else:
+                    self.assertNotIn("BATCH_USAGE", out.stderr, "a failed write with the deadline ahead keeps its own error")
+                    self.assertIn("batch-jobs", out.stderr)
+                self.assertTrue((run_dir / "batch-jobs").is_file(), "the file is untouched")
+
+    def test_deadline_utc_that_passes_before_run_dir_vanishes_under_the_setup_is_typed(self) -> None:
+        # r2 (adversary-894a1026.json A4): the write succeeded, the deadline passed, and another writer moved -RunDir away before it was resolved; Resolve-Path threw outside
+        # the catch (exit 1, untyped). The resolution is inside the same catch, so the failure is the typed refusal.
+        run_dir = self.case / "vanish"
+        out = self._run_setup_block(run_dir, ahead_ms=400, spin_on="jobs-vanish", prelude="$ErrorActionPreference = 'Stop'\n")
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        lines = [ln for ln in out.stderr.splitlines() if "BATCH_USAGE" in ln]
+        self.assertEqual(len(lines), 1, out.stderr)
+        self.assertIn("BATCH_USAGE DEADLINE_UTC_EXPIRED_IN_SETUP ", lines[0])
+        self.assertIn("the setup then failed", lines[0])
+        self.assertTrue((self.case / "vanish.moved" / "batch-jobs").is_dir(), "nothing is removed")
+
+    def test_deadline_utc_survives_an_inherited_out_variable_default(self) -> None:
+        # r2 (adversary-86d0baab.json A3): a caller's $PSDefaultParameterValues['Resolve-Path:OutVariable']='deadlineGiven' is inherited by `& script`, overwrote the parsed
+        # deadline with an ArrayList, and the setup check then failed parameter conversion untyped after the mkdir. The runner's scope now starts with no caller default.
+        args, e = self.batch_cmd(self.specs[:1], "-DeadlineUtc", "2099-12-12T18:00:00Z")
+        i = args.index("-File")
+        call = "& " + " ".join(a if re.fullmatch(r"-[A-Za-z]\w*", a) else f"'{psq(a)}'" for a in args[i + 1:])
+        # (a profile-wide default for a parameter this script does not have reaches none of the cmdlets it calls either)
+        script = "$PSDefaultParameterValues['Resolve-Path:OutVariable'] = 'deadlineGiven'\n$PSDefaultParameterValues['*:Encoding'] = 'utf8'\n" + call + "\nexit $LASTEXITCODE\n"
+        r = subprocess.run(args[:i] + ["-Command", script], capture_output=True, text=True, timeout=600, env=e)
+        self.assertNotIn("ArrayList", r.stdout + r.stderr)
+        self.assertTrue((self.run_dir / "batch.log").is_file(), r.stdout + r.stderr)
+        self.assertEqual(self._explicit_cap(), datetime(2099, 12, 12, 18, 0, 0, tzinfo=timezone.utc), r.stdout + r.stderr)
+        src = RUNNER.read_text(encoding="utf-8")
+        self.assertLess(src.index("\n$PSDefaultParameterValues = @{}\n"), src.index("\n$deadlineGiven = $null\n"), "the reset comes before any cmdlet the setup calls")
+
+    def test_deadline_utc_caller_default_for_this_scripts_own_parameter_is_a_caller_argument_not_detected_in_the_body(self) -> None:
+        # r3 (adversary-65e4787d.json A1/A2, DISTINGUISH of adversary-894a1026.json A1): a caller $PSDefaultParameterValues entry for one of THIS script's own parameters is
+        # a caller argument, bound by PowerShell before any script line runs (true on base aec316cb for every parameter). The r2 in-body detector was defeated by wildcard
+        # parameter names ('*:Deadline*'), invocation aliases ('vlb:DeadlineUtc') and a scriptblock default that set 'Disabled' before the check ran, so it is gone; only the
+        # script-scope reset stays (it stops caller defaults reaching the cmdlets this script calls, adversary-86d0baab.json A3).
+        src = RUNNER.read_text(encoding="utf-8")
+        self.assertNotIn("CALLER_PARAMETER_DEFAULT", src, "no in-body detector of caller defaults for this script's own parameters")
+        self.assertNotIn("$dlCallerDefaults", src)
+        self.assertEqual(src.count("\n$PSDefaultParameterValues = @{}\n"), 1, "the script-scope reset stays")
+        self.assertLess(src.index("\n$PSDefaultParameterValues = @{}\n"), src.index("\nImport-Module "), "the reset comes before the first cmdlet the script calls")
+
+    def test_deadline_utc_clock_anchor_sweep(self) -> None:
+        # r2 (adversary-86d0baab.json A2 + adversary-894a1026.json A3) + r3 (adversary-65e4787d.json A3/A4) TIMING SWEEP of the runner's own Get-DvClockAnchor, on fake
+        # clocks (no sleep): each try reads mono, wall, mono; a try whose bracket is wider than TightTicks is taken again, at most Tries times. Swept: the number of stalled
+        # tries before a tight one (0 .. Tries+2), the stall width (TightTicks+1, 10x, 2 s, 12 s), the tight width (0, 1, TightTicks-1, TightTicks), Tries in {1, 2, 20},
+        # and the wall readings across the tries (rising; the first try 60 s ahead and then stepped back; the anchor try stepped back 120 s). Exact integer-tick oracle:
+        # the anchor is the FIRST tight try (or the last one in Tries when none is); its wall and width are that try's; the elapsed time is counted from that try's bracket
+        # END when it is tight (late by at most TightTicks, never early) and from its bracket START when no try was tight (A3: never late, whatever the stall; it may refuse
+        # early in that pathological case). r4 (adversary-3fc7e0c4.json A1): checkedWall ages EVERY try's wall read from its OWN bracket (ref_k = its end when tight, its
+        # start when loose): checkedWall = max_k(wall_k - ref_k) + ref_last. So it is at least every wall read (A4), never late for any try by more than that try's own
+        # tight width (an earlier loose read 60 s ahead, then a wall step back, used to be aged only from the anchor's point: late by up to that try's width), and early by at
+        # most that try's own width.
+        src = RUNNER.read_text(encoding="utf-8")
+        start = src.index("function Get-DvClockAnchor(")
+        fn = src[start:src.index("\n}\n", start) + 3]
+        tight = 10_000
+        base = 638_700_000_000_000_000
+        cases, want = [], []
+        for tries in (1, 2, 20):
+            for stalled in range(0, tries + 3):
+                for stall_w in (tight + 1, 10 * tight, 20_000_000, 120_000_000):
+                    for tight_w in (0, 1, tight - 1, tight):
+                        for walls_kind in ("rising", "ahead-then-back", "back-at-anchor"):
+                            seq, t, widths = [], 1_000_000, []
+                            for k in range(stalled + 1):
+                                w = stall_w if k < stalled else tight_w
+                                seq += [t, t + w]; widths.append(w); t += w + 7
+                            n = min(stalled + 1, tries)
+                            walls = [base + 1000 * k for k in range(stalled + 1)]
+                            if walls_kind == "ahead-then-back":
+                                walls[0] = base + 600_000_000
+                            elif walls_kind == "back-at-anchor":
+                                walls[n - 1] = base - 1_200_000_000
+                            is_tight = widths[n - 1] <= tight
+                            # r6 (adversary-1e1d7a76.json A2): every read, tight or loose, is aged from its bracket's START, so the anchor is never late
+                            mono = seq[2 * n - 2]
+                            refs = [seq[2 * k] for k in range(n)]
+                            checked = max(walls[k] - refs[k] for k in range(n)) + refs[n - 1]
+                            cases.append([tries, seq, walls])
+                            want.append(([mono, widths[n - 1], n, walls[n - 1], checked, int(is_tight)], seq[2 * n - 2], seq[2 * n - 1]))
+        grid = self.case / "anchor-grid.json"
+        grid.write_text(json.dumps(cases), encoding="utf-8")
+        script = (fn + f"$rows = Get-Content -Raw -LiteralPath '{psq(grid)}' | ConvertFrom-Json -NoEnumerate\n"
+                  "$out = foreach ($r in $rows) { $script:q = [Collections.Generic.Queue[long]]::new(); foreach ($v in $r[1]) { $script:q.Enqueue([long]$v) }\n"
+                  "  $script:w = [Collections.Generic.Queue[long]]::new(); foreach ($v in $r[2]) { $script:w.Enqueue([long]$v) }\n"
+                  f"  $a = Get-DvClockAnchor {{ $script:q.Dequeue() }} {{ [DateTime]::new($script:w.Dequeue(), [DateTimeKind]::Utc) }} ([int]$r[0]) {tight}\n"
+                  "  '{0} {1} {2} {3} {4} {5}' -f $a.monoTicks, $a.widthTicks, $a.tries, $a.wall.Ticks, $a.checkedWall.Ticks, [int][bool]$a.tight }\n"
+                  "[Console]::Out.Write(($out -join \"`n\"))\n")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=300)
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        got = out.stdout.strip().splitlines()
+        self.assertEqual(len(got), len(cases), out.stderr[-2000:])
+        self.assertGreater(len(cases), 1000)
+        bad = []
+        for (tries, seq, walls), (exp, begin, end), line in zip(cases, want, got):
+            try:
+                g = [int(x) for x in line.split()]
+            except ValueError:
+                bad.append({"tries": tries, "unparsable": line[:200]})
+                continue
+            if g != exp:
+                bad.append({"tries": tries, "seq": seq[:6], "walls": walls[:3], "want": exp, "got": g})
+                continue
+            # the wall read lies inside [begin, end]: counted from begin, elapsed >= the true time since it (never late). r6 (A2): always from begin
+            if g[0] != begin:
+                bad.append({"bound": "the elapsed time is not counted from the anchor bracket's start", "got": g})
+            if g[4] < max(walls[:g[2]]):
+                bad.append({"bound": "a wall read of an earlier try was discarded", "got": g})
+            # r4 (A1): at the anchor's point (ref_last = g[0]), try k's wall read is at least g[0] - seq[2k] old (read no earlier than its bracket start). checkedWall must
+            # cover that for EVERY try (r6, adversary-1e1d7a76.json A2: never short, a tight try included), and exceed it by at most that try's own width.
+            n = g[2]
+            for k in range(n):
+                oldest = walls[k] + (g[0] - seq[2 * k])
+                if g[4] < oldest:
+                    bad.append({"bound": "try k's wall read aged late", "k": k, "got": g, "oldest": oldest})
+            if g[4] > max(walls[k] + (g[0] - seq[2 * k]) for k in range(n)):
+                bad.append({"bound": "early by more than a try's own width", "got": g})
+        self.assertEqual(bad, [], f"{len(bad)} wrong of {len(cases)}: {bad[:5]}")
+
+    def test_deadline_utc_anchor_ages_an_earlier_loose_wall_read_from_its_own_bracket(self) -> None:
+        # r4 (adversary-3fc7e0c4.json A1, its exact input): try 1 is loose, mono [0, 100000000], wall 18:00:00; the wall steps back 50 s; try 2 is tight, mono
+        # [100000001, 100000002], wall 17:59:10. Setup ends at mono 110000002, wall 17:59:11. Up to 11.0000002 s have passed since the 18:00:00 read, so a deadline of
+        # 18:00:10.5 has passed. 3fc7e0c4 aged that read from the anchor's point (1 s): both legs of Test-DvDeadlinePassed missed it.
+        src = RUNNER.read_text(encoding="utf-8")
+        fns = ""
+        for name in ("function Test-DvDeadlinePassed(", "function Get-DvClockAnchor("):
+            start = src.index(name)
+            fns += src[start:src.index("\n}\n", start) + 3]
+        t = lambda hms: f"[DateTime]::new(2026, 12, 12, {hms}, [DateTimeKind]::Utc)"
+        script = (fns + "$script:q = [Collections.Generic.Queue[long]]::new(); foreach ($v in 0, 100000000, 100000001, 100000002) { $script:q.Enqueue($v) }\n"
+                  + f"$script:w = [Collections.Generic.Queue[DateTime]]::new(); $script:w.Enqueue({t('18, 0, 0')}); $script:w.Enqueue({t('17, 59, 10')})\n"
+                  + "$a = Get-DvClockAnchor { $script:q.Dequeue() } { $script:w.Dequeue() } 20 10000\n"
+                  + "$dl = [DateTime]::new(2026, 12, 12, 18, 0, 10, 500, [DateTimeKind]::Utc)\n"
+                  + f"$passed = Test-DvDeadlinePassed $dl $a.checkedWall ([TimeSpan]::FromTicks(110000002 - $a.monoTicks)) ({t('17, 59, 11')})\n"
+                  + "[Console]::Out.Write(\"PASSED=$passed TRIES=$($a.tries) CHECKED=$($a.checkedWall.Ticks)\")\n")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        self.assertIn("PASSED=True TRIES=2 ", out.stdout, out.stdout + out.stderr)
+        # (r6, adversary-1e1d7a76.json A2: the anchor's point is now the tight try's bracket START, 100000001, not its end)
+        want = int((datetime(2026, 12, 12, 18, 0, 0, tzinfo=timezone.utc) - datetime(1, 1, 1, tzinfo=timezone.utc)).total_seconds()) * 10_000_000 + 100000001
+        self.assertIn(f"CHECKED={want}", out.stdout, "the 18:00:00 read, aged from its own bracket start to the anchor's point")
+
+    def test_deadline_utc_that_passes_during_the_anchor_sampling_is_refused_before_any_write(self) -> None:
+        # r4 (adversary-3fc7e0c4.json A2, its shape): tries 1-19 are loose (each stalls 2 ms after its wall read); try 20 reads the wall before the deadline and then stalls
+        # until the deadline has passed. The deadline passed BEFORE the pre-write check ran, so it is DEADLINE_UTC_PAST with no directory made. 3fc7e0c4 compared the
+        # deadline with the wall read alone, made -RunDir, and refused it only afterwards as DEADLINE_UTC_EXPIRED_IN_SETUP.
+        run_dir = self.case / "sampling-a2"
+        src = RUNNER.read_text(encoding="utf-8")
+        call = "Get-DvClockAnchor { $dlClock.Elapsed.Ticks } { [DateTime]::UtcNow } 20 10000"
+        self.assertEqual(src.count(call), 1, "the runner's own anchor call")
+        wall = ("{ $script:wn++; $wr = [DateTime]::UtcNow; $sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.Elapsed.TotalMilliseconds -lt 2) { }; "
+                "if ($script:wn -ge 20) { while ([DateTime]::UtcNow -le $deadlineGiven) { } }; $wr }")
+        block = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")].replace(call, "Get-DvClockAnchor { $dlClock.Elapsed.Ticks } " + wall + " 20 10000")
+        script = ("function Stop-Usage([string]$Message) { [Console]::Error.WriteLine(\"BATCH_USAGE $Message\"); exit 2 }\n$script:wn = 0\n"
+                  + f"$RunDir = '{psq(run_dir)}'\n$DeadlineUtc = [DateTime]::UtcNow.AddMilliseconds(3000).ToString('o')\n" + block
+                  + "\n[Console]::Out.WriteLine('TRIES=' + $dlAnchor.tries + ' WALL=' + $dlAnchor.wall.ToString('o') + ' GIVEN=' + $deadlineGiven.ToString('o'))\nexit 0\n")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("BATCH_USAGE DEADLINE_UTC_PAST ", out.stderr, out.stdout + out.stderr)
+        self.assertIn("nothing was written", out.stderr)
+        self.assertFalse(run_dir.exists(), "a deadline gone before the pre-write check makes no directory")
+
+    def test_deadline_utc_that_passes_while_batch_jobs_is_made_is_refused_at_the_run_start_and_no_directory_is_ever_removed(self) -> None:
+        # r2 (adversary-610009d2.json A1 blocker): the r1 rollback deleted a directory when a pre-mkdir Test-Path read it absent; another writer could have made it after
+        # that read, and an inherited $PSDefaultParameterValues['Test-Path:PathType']='Leaf' read an existing directory as absent. No directory is ever removed now.
+        for name, pre_exist, prelude in (("fresh", False, ""), ("shared-empty", True, "$PSDefaultParameterValues['Test-Path:PathType'] = 'Leaf'\n")):
+            with self.subTest(name=name):
+                run_dir = self.case / f"jobs-{name}"
+                if pre_exist:
+                    (run_dir / "batch-jobs").mkdir(parents=True)
+                out = self._run_setup_block(run_dir, ahead_ms=400, spin_on="jobs", prelude=prelude)
+                self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+                self.assertIn("BATCH_USAGE DEADLINE_UTC_EXPIRED_IN_SETUP ", out.stderr)
+                self.assertIn("run's start", out.stderr)
+                self.assertTrue((run_dir / "batch-jobs").is_dir(), "batch-jobs is left as it is (never removed)")
+
+    def test_deadline_utc_setup_within_the_deadline_keeps_the_given_instant(self) -> None:
+        # GUARD: a setup that ends before the deadline runs on the caller's exact instant
+        run_dir = self.case / "in-time"
+        out = self._run_setup_block(run_dir, ahead_ms=60000, spin_on="none")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        m = re.search(r"DEADLINE=(\S+) GIVEN=(\S+)", out.stdout)
+        self.assertIsNotNone(m, out.stdout)
+        self.assertEqual(m.group(1), m.group(2), "the run's deadline is the given instant")
+        self.assertTrue((run_dir / "batch-jobs").is_dir())
+
+    def test_deadline_utc_setup_write_lands_under_the_resolved_run_dir_for_every_spelling(self) -> None:
+        # r5 (keys r4b B1: fable, sol, opus key3; adversary r4c A2): the one setup write joined batch-jobs onto the RAW -RunDir before it was resolved. A bare drive spec
+        # ('C:' from a cwd that is not the drive root) made C:\batch-jobs at the DRIVE ROOT while Resolve-Path named the drive's current directory, so batch-jobs under the run
+        # dir was never made (every job JOB_WRITE_FAILED) and a directory was written outside -RunDir. Run here on a PSDrive rooted in this case's temp dir (never a real drive
+        # root): the runner's own setup lines with the REAL New-Item, from a location one level below each drive's root. P-06 sweep: bare drive, drive-relative child, '.',
+        # '..', relative, relative with a trailing slash, absolute, absolute with a trailing slash, drive-rooted. Each must make exactly one batch-jobs, under the run dir the
+        # script then uses, with nothing else under that drive's root; a UNC spelling resolves to itself (computed through the same resolution line, nothing written).
+        src = RUNNER.read_text(encoding="utf-8")
+        block = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        rows = []
+        for i, (spec_t, rel) in enumerate((("{V}:", "sub"), ("{V}:sub2", "sub/sub2"), (".", "sub"), ("..", ""), ("rel\\run", "sub/rel/run"),
+                                           ("rel\\run2\\", "sub/rel/run2"), ("{D}\\abs\\run", "abs/run"), ("{D}\\abs\\run2\\", "abs/run2"), ("{V}:\\abs3", "abs3"))):
+            root = self.case / f"drv-{i}"
+            (root / "sub").mkdir(parents=True)
+            rows.append((i, root, spec_t.replace("{V}", f"VLB{i}").replace("{D}", str(root)), root / rel if rel else root))
+        # r5 adversary-e8faec83.json A1 (introduced by e8faec83): a -RunDir on another provider (HKCU:\Software, Variable:, Env:) resolved to a bare provider path that the
+        # write then read RELATIVE to the file-system location (C:\case\HKEY_CURRENT_USER\Software\batch-jobs). A -RunDir whose provider path is not a fully qualified
+        # file-system path is now refused typed before the write (here Variable: and Env:, process-local, and a provider-qualified relative path; nothing may be made).
+        for spec_t in ("Variable:\\vlb-rd", "Env:\\VLB_RD_PROBE", "FileSystem::rel3"):
+            i = len(rows)
+            root = self.case / f"drv-{i}"
+            (root / "sub").mkdir(parents=True)
+            rows.append((i, root, spec_t, None))
+        # r5 adversary-8b676e8a.json A1 (introduced by 8b676e8a): from a PowerShell location on another provider (Env:), Join-Path, New-Item and Resolve-Path re-read a
+        # \\?\ (or UNC) run dir in THAT provider, so batch-jobs was never made under it. Run from Env:, a FileSystem-qualified \\?\ spelling and a plain absolute one.
+        env_loc = set()
+        for name, prefix in (("q1", "FileSystem::\\\\?\\"), ("q2", "")):
+            i = len(rows)
+            root = self.case / f"drv-{i}"
+            (root / "sub").mkdir(parents=True)
+            rows.append((i, root, f"{prefix}{root}\\{name}", root / name))
+            env_loc.add(i)
+        script = ("function Stop-Usage([string]$Message) { throw \"BATCH_USAGE $Message\" }\n"
+                  "function Invoke-Setup([string]$Spec) { $RunDir = $Spec; $DeadlineUtc = ''\n" + block + "\nreturn $RunDir + '|' + $jobDir }\n")
+        for i, root, spec, _ in rows:
+            loc = "Env:" if i in env_loc else f"VLB{i}:\\sub"
+            script += (f"$null = New-PSDrive -Name 'VLB{i}' -PSProvider FileSystem -Root '{psq(root)}' -Scope Global; Set-Location -LiteralPath '{loc}'\n"
+                       f"try {{ [Console]::Out.WriteLine('ROW|{i}|' + (Invoke-Setup '{psq(spec)}')) }} catch {{ [Console]::Out.WriteLine('ERR|{i}|' + $_.Exception.Message) }}\n")
+        script += ("$unc = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath('\\\\srv\\share\\run')\n"
+                   "[Console]::Out.WriteLine('UNC|' + $unc + '|' + [IO.Path]::Combine($unc, 'batch-jobs'))\n")
+        ps1 = self.case / "setup-paths.ps1"
+        ps1.write_text(script, encoding="utf-8-sig")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps1)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = {int(ln.split("|")[1]): ln.split("|")[2:] for ln in out.stdout.splitlines() if ln.startswith(("ROW|", "ERR|"))}
+        norm = lambda p: os.path.normcase(re.sub(r"\A\\\\\?\\", "", str(p)).rstrip("\\/"))
+        bad = []
+        for i, root, spec, want in rows:
+            made = sorted(norm(p) for p in root.rglob("batch-jobs"))
+            if want is None:
+                if made or got.get(i) is None or not got[i][0].startswith("BATCH_USAGE RUN_DIR_NOT_A_FILE_SYSTEM_PATH ") or out.stdout.count(f"ROW|{i}|"):
+                    bad.append({"spec": spec, "refused": got.get(i), "batch-jobs made": made})
+                continue
+            if made != [norm(want / "batch-jobs")]:
+                bad.append({"spec": spec, "batch-jobs made": made, "want": norm(want / "batch-jobs")})
+            if got.get(i) is None or len(got[i]) != 2 or norm(got[i][0]) != norm(want) or norm(got[i][1]) != norm(want / "batch-jobs"):
+                bad.append({"spec": spec, "runDir|jobDir": got.get(i), "want": norm(want)})
+        self.assertEqual(bad, [], f"{len(bad)} wrong: {bad}\n{out.stdout}{out.stderr}")
+        self.assertIn("UNC|\\\\srv\\share\\run|\\\\srv\\share\\run\\batch-jobs", out.stdout)
+        setup = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        self.assertLess(setup.index("$RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdProvider, [ref]$rdDrive)"),
+                        setup.index("New-Item -ItemType Directory"), "the run dir is resolved before the write is built from it")
+
+    def test_deadline_utc_pre_write_check_sweep_on_fake_clocks_counts_every_pause_before_the_write(self) -> None:
+        # r6 (adversary-1e1d7a76.json A2 blocker, Grok G5 / pass-10 A3) TIMING SWEEP of the runner's OWN setup block (parse, anchor, pre-write check, resolution, re-check,
+        # the one write) on fake clocks: every read of either clock advances true time T by one tick, and ONE pause of P ticks, with a wall-clock step of S, is put before
+        # read j. Swept: j over every read the block makes before its write (0 .. 11), P in {0, 1, 9000 (inside a tight bracket), 10001 (a loose one), 29 s}, S in {-120 s,
+        # 0, +120 s}, and the deadline at every tick boundary around T, T + P, T + S and T + S + P (inside the anchor's sampling, inside the check, after it). The block's
+        # New-Item records the instant of the write. Exact integer-tick oracle, from the reads themselves: a deadline at or before max over the anchor's wall reads of
+        # (wall_k + T_write - T(wall_k)) (each read aged in true time), or at or before any wall read of the check, has passed by the write: a write then is LATE. A
+        # refusal is EARLY when the deadline is after max(wall_k + T_stop - T(m1_k)) (each read aged from its bracket's start, the allowed margin) and after every check read.
+        # 1e1d7a76 is RED: its check read the monotonic clock before the wall clock (a pause between them, with the wall stepped back, was let through: the adversary's
+        # 29 s input) and aged a tight read from its bracket's end (the 9000-tick pause inside a tight bracket).
+        src = RUNNER.read_text(encoding="utf-8")
+        call = "Get-DvClockAnchor { $dlClock.Elapsed.Ticks } { [DateTime]::UtcNow } 20 10000"
+        self.assertEqual(src.count(call), 1, "the runner's own anchor call")
+        block = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        block = block.replace(call, "Get-DvClockAnchor { Read-FakeMono 'a' } { Read-FakeWall 'a' } 20 10000")
+        block = block.replace("$dlClock.Elapsed.Ticks", "(Read-FakeMono 'c')").replace("[DateTime]::UtcNow", "(Read-FakeWall 'c')")
+        self.assertNotIn("UtcNow", block, "every wall read of the setup goes through the fake")
+        sec = 10_000_000
+        base = 638_700_000_000_000_000
+        grid = []
+        seen = set()
+        for j in range(12):
+            for p in (0, 1, 9_000, 10_001, 29 * sec):
+                for s in (-120 * sec, 0, 120 * sec):
+                    key = (j if (p or s) else -1, p, s)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    xs = sorted({x + y for x in (0, p, s, s + p) for y in range(-1, 15)})
+                    for x in xs:
+                        grid.append([j, p, s, base + x])
+        grid_file = self.case / "prewrite-sweep-grid.json"
+        grid_file.write_text(json.dumps(grid), encoding="utf-8")
+        run_dir = self.case / "prewrite-sweep-run"
+        script = (
+            "function Stop-Usage([string]$Message) { if (-not $script:wrote -and -not $script:stopMsg) { $script:stopMsg = $Message; $script:tdec = $script:T }; throw \"BATCH_USAGE $Message\" }\n"
+            "function New-Item { param([string]$ItemType, [switch]$Force, [string]$Path) if (-not $script:stopMsg) { $script:wrote = 1; $script:tdec = $script:T }; throw 'VLB_SWEEP_WROTE' }\n"
+            "function Step-Fake { if ($script:n -eq $script:pauseAt) { $script:T += $script:P; $script:off = $script:S }; $script:T += 1; $script:n++ }\n"
+            # (r7, adversary-ef043158.json A1: EVERY wall read before the decision counts, the checks' own reads too, each aged in true time for the late limit and from the
+            # monotonic read just before it for the early margin; a check's wall read that a later step back hid used to be discarded)
+            "function Read-FakeMono([string]$Tag) { Step-Fake; $script:lastM = $script:T; return $script:T }\n"
+            "function Read-FakeWall([string]$Tag) { Step-Fake; $v = $script:base + $script:T + $script:off\n"
+            "  if (-not $script:wrote -and -not $script:stopMsg) { $script:aLate = [Math]::Max($script:aLate, $v - $script:T); $script:aEarly = [Math]::Max($script:aEarly, $v - $script:lastM); if ($Tag -cne 'a') { $script:cw = [Math]::Max($script:cw, $v) } }\n"
+            "  return [DateTime]::new($v, [DateTimeKind]::Utc) }\n"
+            f"function Invoke-Point([long]$Deadline) {{ $RunDir = '{psq(run_dir)}'; $DeadlineUtc = [DateTime]::new($Deadline, [DateTimeKind]::Utc).ToString('o')\n"
+            + block + "\n}\n"
+            f"$script:base = {base}L\n"
+            f"$rows = Get-Content -Raw -LiteralPath '{psq(grid_file)}' | ConvertFrom-Json -NoEnumerate\n"
+            "$sb = [Text.StringBuilder]::new()\n"
+            "foreach ($r in $rows) {\n"
+            "  $script:T = 0L; $script:n = 0; $script:pauseAt = [int]$r[0]; $script:P = [long]$r[1]; $script:S = [long]$r[2]; $script:off = 0L; $script:lastM = 0L\n"
+            "  $script:aLate = [long]::MinValue; $script:aEarly = [long]::MinValue; $script:cw = [long]::MinValue; $script:wrote = 0; $script:stopMsg = $null; $script:tdec = -1L\n"
+            "  try { Invoke-Point ([long]$r[3]) } catch { }\n"
+            "  $kind = $(if ($script:wrote) { 'W' } elseif ($script:stopMsg -clike 'DEADLINE_UTC_PAST *') { 'P' } else { 'O' })\n"
+            "  $null = $sb.AppendLine(('{0} {1} {2} {3} {4}' -f $kind, $script:tdec, $script:aLate, $script:aEarly, $script:cw)) }\n"
+            "[Console]::Out.Write($sb.ToString())\n")
+        ps1 = self.case / "prewrite-sweep.ps1"
+        ps1.write_text(script, encoding="utf-8-sig")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps1)], capture_output=True, text=True, timeout=600)
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        got = out.stdout.strip().splitlines()
+        self.assertEqual(len(got), len(grid), out.stderr[-2000:])
+        self.assertGreater(len(grid), 5000)
+        bad, kinds = [], {"W": 0, "P": 0}
+        for (j, p, s, dl), line in zip(grid, got):
+            kind, tdec, a_late, a_early, cw = line.split()
+            tdec, a_late, a_early, cw = int(tdec), int(a_late), int(a_early), int(cw)
+            if kind not in kinds:
+                bad.append({"j": j, "p": p, "s": s, "dl": dl - base, "neither a write nor DEADLINE_UTC_PAST": line})
+                continue
+            kinds[kind] += 1
+            if kind == "W" and (dl <= a_late + tdec or dl <= cw):
+                bad.append({"late": "written after the deadline had passed", "j": j, "p": p, "s": s, "dl": dl - base, "tWrite": tdec, "limit": max(a_late + tdec, cw) - base})
+            if kind == "P" and dl > a_early + tdec and dl > cw:
+                bad.append({"early": "refused before the deadline", "j": j, "p": p, "s": s, "dl": dl - base, "tStop": tdec, "limit": max(a_early + tdec, cw) - base})
+        self.assertGreater(kinds["W"], 100, "the sweep reaches writes")
+        self.assertGreater(kinds["P"], 100, "and refusals")
+        self.assertEqual(bad, [], f"{len(bad)} of {len(grid)} sweep points wrong, first: {bad[:5]}")
+        self.assertFalse(run_dir.exists(), "the fake write makes nothing")
+
+    def test_deadline_utc_failed_write_recheck_sweep_on_fake_clocks_counts_every_pause_in_the_catch(self) -> None:
+        # r7 (the r6 sibling sweep, class "a deadline re-check reads the monotonic clock before the wall clock"): when the one setup write FAILS, its catch decides between the
+        # typed DEADLINE_UTC_EXPIRED_IN_SETUP and the write's own error. TIMING SWEEP of the runner's OWN setup block on fake clocks (as the pre-write sweep above): every clock
+        # read advances true time T by one tick; the fake New-Item records the write and throws; ONE pause of P ticks, with a wall-clock step of S, is put before the k-th
+        # clock read AFTER the write (k over 0 .. 3: every read the catch makes, and none). Swept: P in {0, 1, 9000, 10001, 29 s}, S in {-120 s, 0, +120 s}, and the deadline
+        # at every tick boundary around T, T + P, T + S and T + S + P. Exact integer-tick oracle from the reads themselves (tDec = true time when the catch decided): the
+        # deadline has passed by then iff it is at or before max over the anchor's wall reads of (wall_k + tDec - T(wall_k)) or at or before a wall read the catch made, and
+        # then the write's own error is LATE (an expired deadline reported untyped). The typed refusal is EARLY when the deadline is after max(wall_k + tDec - T(m1_k)) (each
+        # anchor read aged from its bracket's start, the allowed margin) and after every wall read of the catch.
+        # 966e1a49 is RED: its catch evaluated (Get-DvSinceCheck) before ([DateTime]::UtcNow), so a pause between the two with the wall clock stepped back left both stale.
+        src = RUNNER.read_text(encoding="utf-8")
+        call = "Get-DvClockAnchor { $dlClock.Elapsed.Ticks } { [DateTime]::UtcNow } 20 10000"
+        self.assertEqual(src.count(call), 1, "the runner's own anchor call")
+        block = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        block = block.replace(call, "Get-DvClockAnchor { Read-FakeMono 'a' } { Read-FakeWall 'a' } 20 10000")
+        block = block.replace("$dlClock.Elapsed.Ticks", "(Read-FakeMono 'c')").replace("[DateTime]::UtcNow", "(Read-FakeWall 'c')")
+        self.assertNotIn("UtcNow", block, "every wall read of the setup goes through the fake")
+        sec = 10_000_000
+        base = 638_700_000_000_000_000
+        grid = []
+        seen = set()
+        for k in range(5):
+            for p in (0, 1, 9_000, 10_001, 29 * sec):
+                for s in (-120 * sec, 0, 120 * sec):
+                    key = (k if (p or s) else -1, p, s)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    xs = sorted({x + y for x in (0, p, s, s + p) for y in range(-1, 20)})
+                    for x in xs:
+                        grid.append([k, p, s, base + x])
+        grid_file = self.case / "failwrite-sweep-grid.json"
+        grid_file.write_text(json.dumps(grid), encoding="utf-8")
+        run_dir = self.case / "failwrite-sweep-run"
+        script = (
+            "function Stop-Usage([string]$Message) { if (-not $script:stopMsg) { $script:stopMsg = $Message; $script:tdec = $script:T }; throw \"BATCH_USAGE $Message\" }\n"
+            "function New-Item { param([string]$ItemType, [switch]$Force, [string]$Path) if (-not $script:stopMsg) { $script:wrote = 1; $script:twrite = $script:T }; throw 'VLB_SWEEP_WRITE_FAILED' }\n"
+            "function Step-Fake { if ($script:wrote) { if ($script:post -eq $script:pauseAt) { $script:T += $script:P; $script:off = $script:S }; $script:post++ }; $script:T += 1 }\n"
+            # (r7, adversary-ef043158.json A1: every wall read counts, the pre-write checks' and the catch's own too; see the pre-write sweep)
+            "function Read-FakeMono([string]$Tag) { Step-Fake; $script:lastM = $script:T; return $script:T }\n"
+            "function Read-FakeWall([string]$Tag) { Step-Fake; $v = $script:base + $script:T + $script:off\n"
+            "  $script:aLate = [Math]::Max($script:aLate, $v - $script:T); $script:aEarly = [Math]::Max($script:aEarly, $v - $script:lastM)\n"
+            "  if ($Tag -cne 'a' -and $script:wrote) { $script:cwPost = [Math]::Max($script:cwPost, $v) }\n"
+            "  return [DateTime]::new($v, [DateTimeKind]::Utc) }\n"
+            f"function Invoke-Point([long]$Deadline) {{ $RunDir = '{psq(run_dir)}'; $DeadlineUtc = [DateTime]::new($Deadline, [DateTimeKind]::Utc).ToString('o')\n"
+            + block + "\n}\n"
+            f"$script:base = {base}L\n"
+            f"$rows = Get-Content -Raw -LiteralPath '{psq(grid_file)}' | ConvertFrom-Json -NoEnumerate\n"
+            "$sb = [Text.StringBuilder]::new()\n"
+            "foreach ($r in $rows) {\n"
+            "  $script:T = 0L; $script:post = 0; $script:pauseAt = [int]$r[0]; $script:P = [long]$r[1]; $script:S = [long]$r[2]; $script:off = 0L; $script:lastM = 0L\n"
+            "  $script:aLate = [long]::MinValue; $script:aEarly = [long]::MinValue; $script:cwPost = [long]::MinValue; $script:wrote = 0; $script:twrite = -1L\n"
+            "  $script:stopMsg = $null; $script:tdec = -1L; $err = ''\n"
+            "  try { Invoke-Point ([long]$r[3]) } catch { $err = $_.Exception.Message }\n"
+            "  if ($script:wrote -and -not $script:stopMsg -and $err -ceq 'VLB_SWEEP_WRITE_FAILED') { $script:tdec = $script:T }\n"
+            "  $kind = $(if (-not $script:wrote) { $(if ($script:stopMsg -clike 'DEADLINE_UTC_PAST *') { 'P' } else { 'O' }) } elseif ($script:stopMsg -clike 'DEADLINE_UTC_EXPIRED_IN_SETUP *') { 'X' } elseif (-not $script:stopMsg -and $err -ceq 'VLB_SWEEP_WRITE_FAILED') { 'R' } else { 'O' })\n"
+            "  $null = $sb.AppendLine(('{0} {1} {2} {3} {4} {5}' -f $kind, $script:tdec, $script:aLate, $script:aEarly, $script:cwPost, $script:post)) }\n"
+            "[Console]::Out.Write($sb.ToString())\n")
+        ps1 = self.case / "failwrite-sweep.ps1"
+        ps1.write_text(script, encoding="utf-8-sig")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps1)], capture_output=True, text=True, timeout=600)
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        got = out.stdout.strip().splitlines()
+        self.assertEqual(len(got), len(grid), out.stderr[-2000:])
+        self.assertGreater(len(grid), 1000)
+        bad, kinds = [], {"X": 0, "R": 0, "P": 0}
+        posts = set()
+        for (k, p, s, dl), line in zip(grid, got):
+            kind, tdec, a_late, a_early, cw, post = line.split()
+            tdec, a_late, a_early, cw = int(tdec), int(a_late), int(a_early), int(cw)
+            if kind not in kinds:
+                bad.append({"k": k, "p": p, "s": s, "dl": dl - base, "neither a typed refusal, the write's own error nor DEADLINE_UTC_PAST": line})
+                continue
+            kinds[kind] += 1
+            if kind == "P":
+                continue
+            posts.add(int(post))
+            if kind == "R" and (dl <= a_late + tdec or dl <= cw):
+                bad.append({"late": "an expired deadline reported as the write's own error", "k": k, "p": p, "s": s, "dl": dl - base, "tDec": tdec, "limit": max(a_late + tdec, cw) - base})
+            if kind == "X" and dl > a_early + tdec and dl > cw:
+                bad.append({"early": "typed EXPIRED_IN_SETUP before the deadline", "k": k, "p": p, "s": s, "dl": dl - base, "tDec": tdec, "limit": max(a_early + tdec, cw) - base})
+        self.assertGreater(kinds["X"], 100, "the sweep reaches typed refusals")
+        self.assertGreater(kinds["R"], 100, "and the write's own error")
+        self.assertEqual(bad, [], f"{len(bad)} of {len(grid)} sweep points wrong, first: {bad[:5]}")
+        # (r7, adversary-ef043158.json A1: the catch reads monotonic, wall, monotonic, as every check does; k = 0..2 pause before each, k = 3 and 4 after all)
+        self.assertEqual(posts, {3}, "the catch reads three clocks after the write, and its message reuses them")
+        self.assertFalse(run_dir.exists(), "the fake write makes nothing")
+
+    def test_deadline_utc_check_wall_reads_are_kept_when_the_wall_clock_steps_back_after_them(self) -> None:
+        # r7 (adversary-ef043158.json A1, introduced): the pre-write checks compared their own wall read and then discarded it, so a wall clock stepped FORWARD before a
+        # check (read just short of the deadline) and stepped BACK after the write let the later re-checks (the failed-write catch, the run start) accept a deadline that
+        # the kept read, aged, had reached. TIMING SWEEP on fake clocks: every clock read advances true time one tick; a forward step F is put before clock read j (j over
+        # every read before the write), and a step back B before the first read after the write. Swept: j 0..12, F in {+1 tick, +9000, +27 s}, B in {-20 s, -(F + 20 s)},
+        # the write failing (the catch decides) or succeeding (the run start decides), the deadline at every tick around T + F. Oracle as the sweeps above: every wall read
+        # before the decision counts, aged in true time (late limit) and from the monotonic read before it (early margin). 8dc21bae/ef043158 are RED (accepted late).
+        src = RUNNER.read_text(encoding="utf-8")
+        call = "Get-DvClockAnchor { $dlClock.Elapsed.Ticks } { [DateTime]::UtcNow } 20 10000"
+        block = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        block = block.replace(call, "Get-DvClockAnchor { Read-FakeMono 'a' } { Read-FakeWall 'a' } 20 10000")
+        block = block.replace("$dlClock.Elapsed.Ticks", "(Read-FakeMono 'c')").replace("[DateTime]::UtcNow", "(Read-FakeWall 'c')")
+        self.assertNotIn("UtcNow", block)
+        # (r8: the fake write makes nothing, so the proof that it made batch-jobs, which reads no clock, is taken out; mode 'fail' is the failed write)
+        self.assertEqual(block.count(VLB_JOBS_PROOF), 1)
+        block = block.replace(VLB_JOBS_PROOF, "if ($false)")
+        sec = 10_000_000
+        base = 638_700_000_000_000_000
+        grid = []
+        for mode in ("fail", "ok"):
+            for j in range(13):
+                for f in (1, 9_000, 27 * sec):
+                    for b in (-20 * sec, -(f + 20 * sec)):
+                        for y in range(-2, 24):
+                            grid.append([mode, j, f, b, base + f + y])
+        grid_file = self.case / "stepback-sweep-grid.json"
+        grid_file.write_text(json.dumps(grid), encoding="utf-8")
+        run_dir = self.case / "stepback-sweep-run"
+        script = (
+            "function Stop-Usage([string]$Message) { if (-not $script:stopMsg) { $script:stopMsg = $Message; $script:tdec = $script:T }; throw \"BATCH_USAGE $Message\" }\n"
+            "function New-Item { param([string]$ItemType, [switch]$Force, [string]$Path) if (-not $script:stopMsg) { $script:wrote = 1 }; if ($script:mode -ceq 'fail') { throw 'VLB_STEP_WRITE_FAILED' } }\n"
+            "function Resolve-Path { param([string]$LiteralPath) [pscustomobject]@{ ProviderPath = ($LiteralPath -replace '^Microsoft\\.PowerShell\\.Core\\\\FileSystem::', '') } }\n"
+            "function Step-Fake { if (-not $script:wrote -and $script:n -eq $script:pauseAt) { $script:off += $script:F }; if ($script:wrote -and -not $script:backDone) { $script:off += $script:B; $script:backDone = $true }; $script:T += 1; $script:n++ }\n"
+            "function Read-FakeMono([string]$Tag) { Step-Fake; $script:lastM = $script:T; return $script:T }\n"
+            "function Read-FakeWall([string]$Tag) { Step-Fake; $v = $script:base + $script:T + $script:off\n"
+            "  if (-not $script:stopMsg) { $script:aLate = [Math]::Max($script:aLate, $v - $script:T); $script:aEarly = [Math]::Max($script:aEarly, $v - $script:lastM); if ($Tag -cne 'a') { $script:cw = [Math]::Max($script:cw, $v) } }\n"
+            "  return [DateTime]::new($v, [DateTimeKind]::Utc) }\n"
+            # (the point's deadline is $vlbDlTicks: PowerShell names are case-insensitive, so a [long]$Deadline parameter would be the runner's own $deadline)
+            f"function Invoke-Point([long]$vlbDlTicks) {{ $RunDir = '{psq(run_dir)}'; $DeadlineUtc = [DateTime]::new($vlbDlTicks, [DateTimeKind]::Utc).ToString('o')\n"
+            + block + "\n}\n"
+            f"$script:base = {base}L\n"
+            f"$rows = Get-Content -Raw -LiteralPath '{psq(grid_file)}' | ConvertFrom-Json -NoEnumerate\n"
+            "$sb = [Text.StringBuilder]::new()\n"
+            "foreach ($r in $rows) {\n"
+            "  $script:mode = [string]$r[0]; $script:T = 0L; $script:n = 0; $script:pauseAt = [int]$r[1]; $script:F = [long]$r[2]; $script:B = [long]$r[3]; $script:off = 0L; $script:lastM = 0L\n"
+            "  $script:backDone = $false; $script:aLate = [long]::MinValue; $script:aEarly = [long]::MinValue; $script:cw = [long]::MinValue; $script:wrote = 0; $script:stopMsg = $null; $script:tdec = -1L; $err = ''\n"
+            "  try { Invoke-Point ([long]$r[4]) } catch { $err = $_.Exception.Message }\n"
+            "  if (-not $script:stopMsg) { $script:tdec = $script:T }\n"
+            "  $kind = $(if ($script:stopMsg -clike 'DEADLINE_UTC_PAST *') { 'P' } elseif ($script:stopMsg -clike 'DEADLINE_UTC_EXPIRED_IN_SETUP *') { 'X' } elseif ($script:stopMsg) { 'O' } elseif ($err -ceq 'VLB_STEP_WRITE_FAILED') { 'R' } elseif ($err) { 'O' } else { 'C' })\n"
+            "  $null = $sb.AppendLine(('{0} {1} {2} {3} {4} {5} {6}' -f $kind, $script:tdec, $script:aLate, $script:aEarly, $script:cw, $script:wrote, ($err -replace '\\s+', '_'))) }\n"
+            "[Console]::Out.Write($sb.ToString())\n")
+        ps1 = self.case / "stepback-sweep.ps1"
+        ps1.write_text(script, encoding="utf-8-sig")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps1)], capture_output=True, text=True, timeout=600)
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        got = out.stdout.strip().splitlines()
+        self.assertEqual(len(got), len(grid), out.stderr[-2000:])
+        bad, kinds = [], {"P": 0, "X": 0, "R": 0, "C": 0}
+        for (mode, j, f, b, dl), line in zip(grid, got):
+            kind, tdec, a_late, a_early, cw, wrote = line.split()[:6]
+            tdec, a_late, a_early, cw = int(tdec), int(a_late), int(a_early), int(cw)
+            if kind not in kinds or (kind in "RC" and wrote != "1") or (kind == "R" and mode != "fail") or (kind == "C" and mode != "ok"):
+                bad.append({"mode": mode, "j": j, "f": f, "b": b, "dl": dl - base, "unexpected": line})
+                continue
+            kinds[kind] += 1
+            if kind in "RC" and (dl <= a_late + tdec or dl <= cw):
+                bad.append({"late": "an expired deadline accepted", "mode": mode, "j": j, "f": f, "b": b, "dl": dl - base, "tDec": tdec, "limit": max(a_late + tdec, cw) - base})
+            if kind in "PX" and dl > a_early + tdec and dl > cw:
+                bad.append({"early": "refused before the deadline", "mode": mode, "j": j, "f": f, "b": b, "dl": dl - base, "tDec": tdec, "limit": max(a_early + tdec, cw) - base})
+        unexpected = [x for x in bad if "unexpected" in x]
+        self.assertEqual(unexpected, [], f"{len(unexpected)} points neither refused, rethrown nor run on ({kinds}), first: {unexpected[:3]}")
+        self.assertEqual(bad, [], f"{len(bad)} of {len(grid)} sweep points wrong ({kinds}), first: {bad[:5]}")
+        self.assertGreater(kinds["X"] + kinds["P"], 100, "the sweep reaches refusals")
+        self.assertGreater(kinds["R"], 50, "the failed write's own error")
+        self.assertGreater(kinds["C"], 50, "and runs that go on")
+        self.assertFalse(run_dir.exists(), "the fake write makes nothing")
+
+    def test_deadline_utc_expired_in_setup_message_reports_the_elapsed_time_its_decision_read(self) -> None:
+        # r8 (adversary-c47aee4a.json A3, advisory, introduced): the run start decided EXPIRED_IN_SETUP on one elapsed sample and then read the monotonic clock AGAIN for
+        # its message, so a pause between the two (a suspended process) put a different elapsed time in the refusal than the one that decided it. Fake clocks: every clock
+        # read advances true time one tick, the deadline is 10 s after the start, the setup write takes W (5 s: ahead after it; 20 s: passed during it), and a pause P (one
+        # tick, 5 s, 90 s) is put before clock read j (j over every read and beyond; P x W x j = 252 points). Wherever the run start refuses, the seconds in its message are the decision's own sample (Test-DvDeadlinePassed's Elapsed, rounded as the message
+        # rounds it). c47aee4a is RED (the pause right after the decision reports 110 s against a 20 s decision).
+        src = RUNNER.read_text(encoding="utf-8")
+        call = "Get-DvClockAnchor { $dlClock.Elapsed.Ticks } { [DateTime]::UtcNow } 20 10000"
+        block = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        head = "function Test-DvDeadlinePassed([DateTime]$DeadlineUtc, [DateTime]$CheckedUtc, [TimeSpan]$Elapsed, [DateTime]$NowUtc) {"
+        self.assertEqual(block.count(head), 1)
+        block = block.replace(head, head.replace("Test-DvDeadlinePassed(", "Test-DvDeadlinePassedReal("))
+        block = block.replace(call, "Get-DvClockAnchor { Read-FakeMono } { Read-FakeWall } 20 10000")
+        block = block.replace("$dlClock.Elapsed.Ticks", "(Read-FakeMono)").replace("[DateTime]::UtcNow", "(Read-FakeWall)")
+        self.assertNotIn("UtcNow", block)
+        self.assertEqual(block.count(VLB_JOBS_PROOF), 1)
+        block = block.replace(VLB_JOBS_PROOF, "if ($false)")   # (the fake write makes nothing and succeeds)
+        sec = 10_000_000
+        base = 638_700_000_000_000_000
+        run_dir = self.case / "a3-message-run"
+        script = (
+            "function Stop-Usage([string]$Message) { if (-not $script:stopMsg) { $script:stopMsg = $Message; $script:decided = \"$([Math]::Round($script:lastSince.TotalSeconds, 3))\" }; throw \"BATCH_USAGE $Message\" }\n"
+            "function Test-DvDeadlinePassed([DateTime]$DeadlineUtc, [DateTime]$CheckedUtc, [TimeSpan]$Elapsed, [DateTime]$NowUtc) { $script:lastSince = $Elapsed; return (Test-DvDeadlinePassedReal $DeadlineUtc $CheckedUtc $Elapsed $NowUtc) }\n"
+            "function New-Item { param([string]$ItemType, [switch]$Force, [string]$Path) $script:T += $script:W }\n"
+            "function Resolve-Path { param([string]$LiteralPath) [pscustomobject]@{ ProviderPath = ($LiteralPath -replace '^Microsoft\\.PowerShell\\.Core\\\\FileSystem::', '') } }\n"
+            "function Step-Fake { if ($script:n -eq $script:pauseAt) { $script:T += $script:P }; $script:T += 1; $script:n++ }\n"
+            "function Read-FakeMono { Step-Fake; return $script:T }\n"
+            f"function Read-FakeWall {{ Step-Fake; return [DateTime]::new({base}L + $script:T, [DateTimeKind]::Utc) }}\n"
+            f"function Invoke-Point {{ $RunDir = '{psq(run_dir)}'; $DeadlineUtc = [DateTime]::new({base}L + 10L * {sec}, [DateTimeKind]::Utc).ToString('o')\n"
+            + block + "\n}\n"
+            "$sb = [Text.StringBuilder]::new()\n"
+            f"foreach ($pw in @(@(1L, {5 * sec}L), @(1L, {20 * sec}L), @({5 * sec}L, {5 * sec}L), @({5 * sec}L, {20 * sec}L), @({90 * sec}L, {5 * sec}L), @({90 * sec}L, {20 * sec}L))) {{ foreach ($j in -1..40) {{\n"
+            "  $script:P = $pw[0]; $script:W = $pw[1]\n"
+            "  $script:T = 0L; $script:n = 0; $script:pauseAt = $j; $script:stopMsg = $null; $script:decided = ''; $script:lastSince = [TimeSpan]::Zero\n"
+            "  try { Invoke-Point } catch { }\n"
+            "  $null = $sb.AppendLine(('{0}|{1}|{2}' -f $j, $script:decided, $script:stopMsg)) } }\n"
+            "[Console]::Out.Write($sb.ToString())\n")
+        ps1 = self.case / "a3-message-sample.ps1"
+        ps1.write_text(script, encoding="utf-8-sig")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps1)], capture_output=True, text=True, timeout=300, cwd=str(self.case))
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        got = out.stdout.strip().splitlines()
+        self.assertEqual(len(got), 6 * 42, out.stdout[-2000:])
+        bad, run_start = [], 0
+        for line in got:
+            j, decided, msg = line.split("|", 2)
+            if not msg.startswith("DEADLINE_UTC_EXPIRED_IN_SETUP ") or "the run's start" not in msg:
+                continue
+            run_start += 1
+            m = re.search(r"were made: (\S+) s after the clock anchor on the monotonic clock \(every wall read so far", msg)
+            if m is None or m.group(1) != decided:
+                bad.append({"j": j, "decided": decided, "reported": m.group(1) if m else None})
+        self.assertGreater(run_start, 5, got)
+        self.assertEqual(bad, [], f"{len(bad)} refusals report another elapsed time than their decision read: {bad[:4]}")
+        self.assertFalse(run_dir.exists(), "the fake write makes nothing")
+
+    def test_deadline_utc_run_dir_extended_path_through_a_short_name_alias_is_the_same_directory(self) -> None:
+        # r8 (adversary-a1cc9796.json A1, introduced): GetFullPath expands an existing 8.3 alias in the drive form of a \\?\ path ('C:\x\LONGDI~1' -> 'C:\x\long directory'),
+        # so the lexical drive-form test failed, the \\?\ form was kept, and from Env: / HKCU: the re-read refused it with RUN_DIR_NOT_READ_FROM_THIS_LOCATION. A segment that
+        # differs only by that expansion names the same file; the long form is used. A trailing-dot segment (kept by \\?\, stripped by the drive form) still keeps \\?\.
+        # a1cc9796 is RED (exit 2 from Env: and HKCU:).
+        import ctypes
+        parent = self.case / "a1 short-name alias parent directory"
+        parent.mkdir()
+        buf = ctypes.create_unicode_buffer(1024)
+        n = ctypes.windll.kernel32.GetShortPathNameW(str(parent), buf, 1024)
+        short = buf.value if n else ""
+        if "~" not in Path(short).name:
+            self.skipTest(f"this volume made no 8.3 alias for {parent} (got {short!r})")
+        target = parent / "run"
+        bad = []
+        for loc_name, prelude in (("filesystem", ""), ("env", "Set-Location Env:\n"), ("registry", "Set-Location HKCU:\\Software\n")):
+            for name, spec in (("fs-ext-short", f"FileSystem::\\\\?\\{short}\\run"), ("core-fs-ext-short", f"Microsoft.PowerShell.Core\\FileSystem::\\\\?\\{short}\\run"),
+                               ("fs-dev-short", f"FileSystem::\\\\.\\{short}\\run"), ("fs-short", f"FileSystem::{short}\\run")):
+                shutil.rmtree(target, ignore_errors=True)
+                out = self._run_setup_block(spec, ahead_ms=3_600_000, spin_on="none", prelude=prelude)
+                made = (target / "batch-jobs").is_dir()
+                if out.returncode != 0 or not made or "BATCH_USAGE" in out.stderr:
+                    bad.append({"location": loc_name, "row": name, "spec": spec, "rc": out.returncode, "made": made, "stderr": out.stderr.strip()[-300:]})
+        # r8 iteration 2 (adversary-e4af385c.json A2): the alias with every ancestor in another case (the file system is case-insensitive; GetFullPath returns the on-disk
+        # case) is the same directory too, from every location.
+        upper = short[:3] + short[3:].upper()
+        self.assertNotEqual(upper, short)
+        for loc_name, prelude in (("filesystem", ""), ("env", "Set-Location Env:\n"), ("registry", "Set-Location HKCU:\\Software\n")):
+            shutil.rmtree(target, ignore_errors=True)
+            spec = f"FileSystem::\\\\?\\{upper}\\RUN"
+            out = self._run_setup_block(spec, ahead_ms=3_600_000, spin_on="none", prelude=prelude)
+            made = (target / "batch-jobs").is_dir()
+            if out.returncode != 0 or not made or "BATCH_USAGE" in out.stderr:
+                bad.append({"location": loc_name, "row": "fs-ext-short-upper-ancestors", "spec": spec, "rc": out.returncode, "made": made, "stderr": out.stderr.strip()[-300:]})
+        # r8 iteration 2 (adversary-e4af385c.json A1, blocker): a '..' (or '/', '.', a doubled separator, a trailing dot) that \\?\ keeps literal is never run by the drive form:
+        # 'foo~bar/../elsewhere' used to pass the segment heuristic and make <parent>\elsewhere\batch-jobs. Whatever the setup then does with the \\?\ form, it never makes
+        # the directory the drive form would name.
+        for name, inner in (("tilde-slash-dotdot", "foo~bar/../elsewhere-1"), ("tilde-dotdot", "foo~bar\\..\\elsewhere-2"), ("tilde-dot", "foo~bar\\.\\..\\elsewhere-3"),
+                            ("double-sep", "foo~bar\\\\..\\elsewhere-4")):
+            spec = f"FileSystem::\\\\?\\{parent}\\{inner}"
+            out = self._run_setup_block(spec, ahead_ms=3_600_000, spin_on="none", prelude="")
+            leaf = inner.rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
+            if (parent / leaf).exists():
+                bad.append({"row": name, "spec": spec, "rc": out.returncode, "why": f"the drive form's {leaf} was made", "stderr": out.stderr.strip()[-300:]})
+        self.assertEqual(bad, [], f"{len(bad)} rows refused or misplaced, first: {bad[:3]}")
+        # the helper keeps \\?\ for a segment the drive form would rewrite (a trailing dot), and returns the drive form for an alias.
+        # r10 (hosted CI run 49195096843): it returns that drive form AS SPELLED, alias kept: GetFullPath's expansion renamed every ancestor too (the runner's TEMP is
+        # C:\Users\RUNNER~1\...), so the run reported paths in a spelling the caller never gave.
+        src = RUNNER.read_text(encoding="utf-8")
+        fn_at = src.index("function Test-DvSameSpelling(")
+        fns = src[fn_at:src.index("\n$dlWriteStarted = $false\n")]
+        probe = (fns + f"\n$r1 = Get-DvDriveFormOf '{psq(short)}\\run.'\n$r2 = Get-DvDriveFormOf '{psq(short)}\\run'\n"
+                 "[Console]::Out.WriteLine('R1=' + [string]($null -eq $r1)); [Console]::Out.WriteLine('R2=' + $r2)\n")
+        p = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", probe], capture_output=True, text=True, timeout=120)
+        self.assertIn("R1=True", p.stdout, p.stdout + p.stderr)
+        r2 = next((ln[3:] for ln in p.stdout.splitlines() if ln.startswith("R2=")), "")
+        self.assertEqual(r2, f"{short}\\run", p.stdout + p.stderr)
+        self.assertIn("~", r2, "the alias is kept as the caller spelled it")
+
+    def test_deadline_utc_run_dir_canonicalisation_keeps_8_3_aliases_and_matches_get_full_path_name_on_generated_spellings(self) -> None:
+        # r10 (hosted CI run 49195096843: 17 tests red on bc528c62, every one passing on a host whose TEMP has no '~'): the runner's TEMP is the 8.3 alias
+        # C:\Users\RUNNER~1\..., and the setup's GetFullPath EXPANDED it (and every other existing alias), so the run dir and every path the run reports or compares with the
+        # caller's own spelling of its inputs (RECEIPT_PERSIST_FAILED file=, BATCH_WRITE_REFUSED file=, the output zone) changed spelling. DIFFERENTIAL test over generated
+        # -RunDir spellings rooted at an existing 8.3 alias (plain, FileSystem-qualified, and \\?\ for a tail the drive form keeps): the run dir the runner's own setup lines
+        # use must equal the exact oracle, GetFullPathNameW of the given text (Python's os.path.abspath, which never expands an alias), with no trailing separator; a \\?\
+        # row must equal its drive form as spelled. bc528c62 is RED (the rows come back in the long form).
+        import ctypes
+        import random
+        parent = self.case / "r10 short-name alias parent directory"
+        parent.mkdir()
+        buf = ctypes.create_unicode_buffer(1024)
+        n = ctypes.windll.kernel32.GetShortPathNameW(str(parent), buf, 1024)
+        short = buf.value if n else ""
+        if "~" not in Path(short).name:
+            self.skipTest(f"this volume made no 8.3 alias for {parent} (got {short!r})")
+        rnd = random.Random(20261214)
+        tokens = ["run", "d~1", "x~y", "ALONGD~1", "k", "~"]
+        rows = []
+        for i in range(60):
+            form = ("plain", "fs", "ext")[i % 3]
+            parts, depth = [], 0
+            for _ in range(rnd.randint(1, 4)):
+                c = rnd.random()
+                if form != "ext" and c < 0.12 and depth > 0:
+                    parts.append("..")
+                    depth -= 1
+                elif form != "ext" and c < 0.22:
+                    parts.append(".")
+                elif form != "ext" and c < 0.30:
+                    parts.append("")   # a doubled separator
+                else:
+                    parts.append(f"{rnd.choice(tokens)}{i}")
+                    depth += 1
+            parts.append(f"leaf~{i}")
+            sep = "\\" if form == "ext" else rnd.choice(["\\", "/"])
+            given = short + sep + sep.join(parts)
+            spec = {"plain": given, "fs": f"FileSystem::{given}", "ext": f"FileSystem::\\\\?\\{given}"}[form]
+            rows.append((i, form, spec, os.path.abspath(given).rstrip("\\")))
+        src = RUNNER.read_text(encoding="utf-8")
+        block = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        script = ("function Stop-Usage([string]$Message) { throw \"BATCH_USAGE $Message\" }\n"
+                  "function Invoke-Setup([string]$Spec) { $RunDir = $Spec; $DeadlineUtc = ''\n" + block + "\nreturn $RunDir }\n"
+                  f"Set-Location -LiteralPath '{psq(self.case)}'\n")
+        for i, _, spec, _ in rows:
+            script += f"try {{ [Console]::Out.WriteLine('ROW|{i}|' + (Invoke-Setup '{psq(spec)}')) }} catch {{ [Console]::Out.WriteLine('ERR|{i}|' + $_.Exception.Message) }}\n"
+        ps1 = self.case / "r10-alias-spellings.ps1"
+        ps1.write_text(script, encoding="utf-8-sig")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps1)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = {int(ln.split("|")[1]): ln.split("|", 2)[2] for ln in out.stdout.splitlines() if ln.startswith(("ROW|", "ERR|"))}
+        same = lambda a, b: a[:1].lower() == b[:1].lower() and a[1:] == b[1:]   # (a drive letter is case-insensitive; everything after it is compared exactly)
+        bad = [{"row": i, "form": form, "spec": spec, "got": got.get(i), "want": want} for i, form, spec, want in rows
+               if got.get(i) is None or not same(got[i].rstrip("\\"), want) or not Path(want, "batch-jobs").is_dir()]
+        self.assertEqual(bad, [], f"{len(bad)} of {len(rows)} wrong, first: {bad[:4]}\n{out.stderr[-2000:]}")
+        self.assertTrue(all("~" in got[i] for i, _, _, _ in rows), "every run dir keeps the caller's alias")
+
+    def test_deadline_utc_run_dir_canonicalisation_never_runs_out_of_a_hold_character(self) -> None:
+        # r10 adversary-bea5afe6.json A3 (introduced by bea5afe6): Get-DvFullPathAsSpelled searched only U+E000..U+F8FF for a character to hold each '~', so a valid path holding
+        # every private-use character (the adversary's input: C:\mlvtmp\ + 32 segments of 200 characters partitioning U+E000..U+F8FF) was refused with
+        # RUN_DIR_NOT_A_FILE_SYSTEM_PATH, although it needs no hold at all. Without a '~', and with one (a hold is then found outside the private-use area), the helper and
+        # the \\?\ drive form must return GetFullPathNameW of the text (os.path.abspath, the exact oracle), alias kept. bea5afe6 is RED (both came back $null).
+        import base64
+        pua = "".join(chr(c) for c in range(0xE000, 0xF900))
+        segs = [pua[k:k + 200] for k in range(0, len(pua), 200)]
+        self.assertEqual(len(segs), 32)
+        cases = {"no-tilde": "C:\\mlvtmp\\" + "\\".join(segs), "tilde": "C:\\mlvtmp\\RUN~1\\" + "\\".join(segs) + "\\x~y\\.\\z"}
+        src = RUNNER.read_text(encoding="utf-8")
+        fns = src[src.index("function Test-DvSameSpelling("):src.index("\n$dlWriteStarted = $false\n")]
+        b64 = lambda s: base64.b64encode(s.encode("utf-16-le")).decode("ascii")
+        probe = fns + "\nfunction Show($v) { if ($null -eq $v) { 'NULL' } else { [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($v)) } }\n"
+        for name, p in cases.items():
+            probe += (f"$p = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{b64(p)}'))\n"
+                      f"[Console]::Out.WriteLine('{name}|full|' + (Show (Get-DvFullPathAsSpelled $p)))\n"
+                      f"[Console]::Out.WriteLine('{name}|drive|' + (Show (Get-DvDriveFormOf $p)))\n")
+        ps1 = self.case / "r10-a3-hold.ps1"
+        ps1.write_text(probe, encoding="utf-8-sig")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps1)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = {tuple(ln.split("|")[:2]): ln.split("|")[2] for ln in out.stdout.splitlines() if ln.count("|") == 2}
+        self.assertEqual(got.get(("no-tilde", "full")), b64(os.path.abspath(cases["no-tilde"])), out.stderr)
+        self.assertEqual(got.get(("no-tilde", "drive")), b64(os.path.abspath(cases["no-tilde"])), out.stderr)
+        self.assertEqual(got.get(("tilde", "full")), b64(os.path.abspath(cases["tilde"])), out.stderr)
+        self.assertIn("~", base64.b64decode(got[("tilde", "full")]).decode("utf-16-le"))
+        self.assertEqual(got.get(("tilde", "drive")), "NULL", "a '.' segment keeps the \\\\?\\ form, as before")
+
+    def test_deadline_utc_run_dir_drive_form_filter_matches_an_exact_ordinal_oracle_on_generated_segments(self) -> None:
+        # r9 (adversary-a915a1f7.json A1 + A2, introduced): Get-DvDriveFormOf kept the \\?\ form (so the setup refused the run dir from Env: with
+        # RUN_DIR_NOT_READ_FROM_THIS_LOCATION, exit 2) for two kinds of ordinary segment: (A1) COM0 / LPT0 / COM0.txt, which its device regex matched although they are not on the
+        # documented reserved list (DOCUMENTED_DOS_DEVICE_STEMS: digits 1-9 and the superscripts 1-3); (A2) a segment such as 'run.' + U+00AD or '.' + U+00AD, which the
+        # culture-aware EndsWith('.') and -ceq '.' read as a trailing dot or a '.' segment. DIFFERENTIAL test over generated segments against an exact oracle: the drive form is
+        # refused iff the segment is ordinally '.' or '..', ends ordinally in '.' or ' ', or its stem before the first dot is a documented device name (ASCII case-insensitive)
+        # or CONIN$ / CONOUT$. Space-before-extension device spellings ('COM1 .txt') are left out: the helper hands those to GetFullPath, whose answer is host-dependent.
+        # Then the adversary's literal inputs run through the runner's own setup lines from Env: and must make batch-jobs in the given directory. a915a1f7 is RED.
+        import random
+        rnd = random.Random(20261214)
+        shy, ignorable = "\u00ad", ["\u00ad", "\u200d", "\u200c", "\ufeff", "\u0301"]
+        stems = (["run", "x", "venue-r9", "a b", "caf\u00e9", "CONSOLE", "COM10", "LPT10", "NULL", "conin", "con\u0131n$", "COM\u2070", "COM\uff11", "conout$", "CONIN$", "cOnIn$"]
+                 + [f"{p}{d}" for p in ("COM", "LPT", "com", "Lpt") for d in "0123456789\u00b9\u00b2\u00b3"] + ["CON", "PRN", "AUX", "NUL", "nul", "aux"])
+        segs = {".", "..", "." + shy, ".." + shy, shy + ".", "run." + shy, "run" + shy + ".", "run.", "run ", "run" + shy, "COM0", "LPT0", "COM0.txt", "LPT0.log", "CO" + shy + "M1",
+                "CONIN$.txt", "CONOUT$.log", "conin$.x.y", "CONIN$", "conout$", "NUL.txt", "COM1.log"}
+        for _ in range(600):
+            s = rnd.choice(stems)
+            k = rnd.randrange(7)
+            if k == 1:
+                s += rnd.choice([".txt", ".tar.gz", ".", ".log"])
+            elif k == 2:
+                s += rnd.choice([".", " ", ". ", " ."]) + rnd.choice(ignorable)
+            elif k == 3:
+                i = rnd.randrange(len(s) + 1)
+                s = s[:i] + rnd.choice(ignorable) + s[i:]
+            elif k == 4:
+                s += rnd.choice([".", " "])
+            elif k == 5:
+                s = rnd.choice([".", ".."]) + rnd.choice(ignorable)
+            segs.add(s)
+        segs = sorted(segs)
+
+        def ascii_upper(t: str) -> str:
+            return "".join(c.upper() if "a" <= c <= "z" else c for c in t)
+
+        # r9 iteration 1 (adversary-c45a9d7b.json A1, introduced): the extension rule ('NUL.txt' is NUL) is for the documented names only; the console names are devices only
+        # when spelled whole ('CONIN$', any case), so 'CONIN$.txt' and 'CONOUT$.log' are ordinary names and keep the drive form.
+        def oracle_keeps_extended(seg: str) -> bool:
+            stem = ascii_upper(seg.split(".", 1)[0])
+            return seg in (".", "..") or seg.endswith(".") or seg.endswith(" ") or stem in DOCUMENTED_DOS_DEVICE_STEMS or ascii_upper(seg) in ("CONIN$", "CONOUT$")
+
+        inners = []
+        for seg in segs:
+            if not oracle_keeps_extended(seg) and " ." in seg:
+                continue   # a stem + spaces + extension the helper defers to GetFullPath (host-dependent); never generated as an ordinary name
+            inners.append(["C:\\x\\" + seg + "\\r", oracle_keeps_extended(seg)])
+            inners.append(["C:\\x\\" + seg, oracle_keeps_extended(seg)])
+        src = RUNNER.read_text(encoding="utf-8")
+        fns = src[src.index("function Test-DvSameSpelling("):src.index("\n$dlWriteStarted = $false\n")]
+        cases_file = self.case / "drive-form-segments.json"
+        cases_file.write_text(json.dumps([x[0] for x in inners], ensure_ascii=True), encoding="utf-8")
+        script = (fns + f"\n$p = Get-Content -Raw -Encoding utf8 -LiteralPath '{psq(cases_file)}' | ConvertFrom-Json -NoEnumerate\n"
+                  "[Console]::Out.Write((@(foreach ($x in $p) { [int]($null -eq (Get-DvDriveFormOf ([string]$x))) }) -join ''))\n")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        got = out.stdout.strip()
+        self.assertEqual(len(got), len(inners), out.stdout[-500:])
+        wrong = [{"inner": x[0].encode("unicode_escape").decode(), "helper_keeps": g == "1", "oracle_keeps": x[1]} for x, g in zip(inners, got) if (g == "1") != x[1]]
+        self.assertGreater(sum(1 for x in inners if x[1]), 100, "the sweep has segments the drive form would rewrite")
+        self.assertGreater(sum(1 for x in inners if not x[1]), 100, "and ordinary ones")
+        self.assertEqual(wrong, [], f"{len(wrong)} of {len(inners)} paths judged unlike the oracle, first: {wrong[:5]}")
+        # the adversary's literal inputs, through the runner's own setup lines, from Env: and from a file-system location
+        bad = []
+        for name, leaf in (("a1-com0", ["COM0"]), ("a1-lpt0", ["LPT0"]), ("a1-com0-ext", ["COM0.txt"]), ("a2-run-dot-shy", ["run." + shy]), ("a2-dot-shy-component", ["." + shy, "run"]),
+                           ("c45a-conin-ext", ["CONIN$.txt"]), ("c45a-conout-ext-middle", ["CONOUT$.log", "run"])):
+            target = self.case.joinpath("r9-" + name, *leaf)
+            spec = "FileSystem::\\\\?\\" + str(target)
+            for loc_name, prelude in (("env", "Set-Location Env:\n"), ("filesystem", "")):
+                shutil.rmtree(self.case / ("r9-" + name), ignore_errors=True)
+                r = self._run_setup_block(spec, ahead_ms=3_600_000, spin_on="none", prelude=prelude)
+                made = (target / "batch-jobs").is_dir()
+                if r.returncode != 0 or not made or "BATCH_USAGE" in r.stderr:
+                    bad.append({"row": name, "location": loc_name, "rc": r.returncode, "made": made, "stderr": r.stderr.strip()[-300:]})
+        self.assertEqual(bad, [], f"{len(bad)} ordinary run dirs refused or misplaced, first: {bad[:3]}")
+
+    def test_temp_outside_run_dir_separator_test_matches_an_exact_ordinal_oracle_on_generated_pairs(self) -> None:
+        # r9 sibling sweep (class of adversary-a915a1f7.json A2, a culture-aware compare in a path-spelling test): Assert-TempOutsideRunDir appended the separator only when
+        # EndsWith('\') was false, and EndsWith(string) is culture-aware: a run dir whose last segment ends in '\' + U+00AD (a soft hyphen, or another ignorable code point)
+        # read as already ending in '\', so the prefix lost its separator and a SIBLING TEMP ('C:\x\<U+00AD>other') was refused as inside -RunDir. DIFFERENTIAL test over
+        # generated pairs against an exact oracle: inside iff the TEMP spelling plus one '\' starts, ASCII case-insensitively, with the run dir's spelling (trailing '\' removed,
+        # a drive root kept) plus one '\'. a915a1f7 is RED.
+        import random
+        rnd = random.Random(2026121409)
+        ignorable = ["\u00ad", "\u200d", "\u200c", "\ufeff", "\u0301"]
+        bases = ["C:\\x\\run", "d:\\venue\\r9", "C:\\", "\\\\host\\share\\run", "C:\\a b"]
+        pairs = []
+        for _ in range(300):
+            rd = rnd.choice(bases)
+            if rnd.random() < 0.6 and not rd.endswith("\\"):
+                rd += "\\" + rnd.choice(ignorable)
+            elif rnd.random() < 0.5 and not rd.endswith("\\"):
+                rd += rnd.choice(ignorable)
+            k = rnd.randrange(5)
+            stem = rd.rstrip("\\") + ("\\" if re.fullmatch(r"[A-Za-z]:", rd.rstrip("\\")) else "")   # (a drive root stays rooted: 'C:other' is drive-relative)
+            if k == 0:
+                tp = stem.rstrip("\\") + "\\t"
+            elif k == 1:
+                tp = stem + rnd.choice(["other", "x\\t", "\u00adq"])
+            elif k == 2:
+                tp = rd.rstrip("\\")[:-1] if len(rd.rstrip("\\")) > 3 else "C:\\elsewhere"
+            elif k == 3:
+                tp = rd.rstrip("\\").upper() + "\\T"
+            else:
+                tp = rnd.choice(bases).rstrip("\\") + "\\tmp" + rnd.choice(ignorable + [""])
+            pairs.append([rd + rnd.choice(["", "\\"]), tp])
+
+        def ascii_upper(t: str) -> str:
+            return "".join(c.upper() if "a" <= c <= "z" else c for c in t)
+
+        def prefix(p: str) -> str:
+            t = p.rstrip("\\")
+            if re.fullmatch(r"[A-Za-z]:", t):
+                t += "\\"
+            return t if t.endswith("\\") else t + "\\"
+
+        oracle = lambda rd, tp: ascii_upper(prefix(tp)).startswith(ascii_upper(prefix(rd)))
+        src = RUNNER.read_text(encoding="utf-8")
+        trim_at = src.index("function Remove-TrailingSeparator(")
+        assert_at = src.index("function Assert-TempOutsideRunDir(")
+        fns = src[trim_at:src.index("\n}\n", trim_at) + 3] + src[assert_at:src.index("\n}\n", assert_at) + 3]
+        pairs_file = self.case / "temp-prefix-pairs.json"
+        pairs_file.write_text(json.dumps(pairs, ensure_ascii=True), encoding="utf-8")
+        script = (fns + f"$p = Get-Content -Raw -Encoding utf8 -LiteralPath '{psq(pairs_file)}' | ConvertFrom-Json -NoEnumerate\n"
+                  "[Console]::Out.Write((@(foreach ($x in $p) { try { Assert-TempOutsideRunDir ([string]$x[0]) ([string]$x[1]) 'T'; 0 } catch { 1 } }) -join ''))\n")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        got = out.stdout.strip()
+        self.assertEqual(len(got), len(pairs), out.stdout[-500:])
+        want = "".join(str(int(oracle(rd, tp))) for rd, tp in pairs)
+        wrong = [{"runDir": rd.encode("unicode_escape").decode(), "temp": tp.encode("unicode_escape").decode(), "helper_inside": g == "1", "oracle_inside": w == "1"}
+                 for (rd, tp), g, w in zip(pairs, got, want) if g != w]
+        self.assertGreater(want.count("1"), 50, "the sweep has TEMP paths inside the run dir")
+        self.assertGreater(want.count("0"), 50, "and outside it")
+        self.assertEqual(wrong, [], f"{len(wrong)} of {len(pairs)} pairs judged unlike the ordinal oracle, first: {wrong[:4]}")
+
+    def test_deadline_utc_run_dir_spelling_helper_matches_an_exact_ordinal_oracle_on_generated_pairs(self) -> None:
+        # r8 (adversary-a1cc9796.json A5, advisory): PowerShell's -ceq is culture-aware, so the spelling helper called 'C:\review\run' and 'c:\review\ru<U+00AD>n' (a soft
+        # hyphen inside) the same path. DIFFERENTIAL test over generated pairs against an exact oracle: the same iff ordinally equal, or both start with an ASCII drive
+        # letter and colon and differ only in that letter's case. Pairs: drive-letter case flips, case flips elsewhere, and insertions of characters a culture compare
+        # ignores or folds (soft hyphen, zero-width joiner and non-joiner, a combining mark, a precomposed vs decomposed letter, 'ss' vs sharp s). a1cc9796 is RED.
+        import random
+        rnd = random.Random(20261213)
+        bases = ["C:\\review\\run", "d:\\x\\venue-r8\\run", "\\\\?\\C:\\review\\run", "Z:\\a b\\straße", "C:\\caf\u00e9\\run", "\\\\host\\share\\run"]
+        tweaks = ["\u00ad", "\u200d", "\u200c", "\u0301", "\ufeff"]
+        pairs = []
+        for _ in range(400):
+            a = rnd.choice(bases)
+            b = a
+            for _ in range(rnd.randint(1, 3)):
+                k = rnd.randrange(6)
+                if k == 0 and b[:1].isalpha():
+                    b = b[0].swapcase() + b[1:]
+                elif k == 1:
+                    i = rnd.randrange(len(b))
+                    b = b[:i] + b[i].swapcase() + b[i + 1:]
+                elif k == 2:
+                    i = rnd.randrange(1, len(b) + 1)
+                    b = b[:i] + rnd.choice(tweaks) + b[i:]
+                elif k == 3:
+                    b = b.replace("\u00e9", "e\u0301")
+                elif k == 4:
+                    b = b.replace("\u00df", "ss")
+            pairs.append([a, b])
+            pairs.append([a, a[0].swapcase() + a[1:]])
+        oracle = lambda a, b: a == b or (re.match(r"[A-Za-z]:", a) is not None and re.match(r"[A-Za-z]:", b) is not None and a[0].lower() == b[0].lower() and a[1:] == b[1:])
+        src = RUNNER.read_text(encoding="utf-8")
+        fn_at = src.index("function Test-DvSameSpelling(")
+        fn = src[fn_at:src.index("\n}\n", fn_at) + 3]
+        pairs_file = self.case / "spelling-pairs.json"
+        pairs_file.write_text(json.dumps(pairs, ensure_ascii=True), encoding="utf-8")
+        script = (fn + f"$p = Get-Content -Raw -Encoding utf8 -LiteralPath '{psq(pairs_file)}' | ConvertFrom-Json -NoEnumerate\n"
+                  "[Console]::Out.Write((@(foreach ($x in $p) { [int](Test-DvSameSpelling ([string]$x[0]) ([string]$x[1])) }) -join ''))\n")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        got = out.stdout.strip()
+        self.assertEqual(len(got), len(pairs), out.stdout[-500:])
+        want = "".join(str(int(oracle(a, b))) for a, b in pairs)
+        wrong = [{"a": a, "b": b, "helper": g, "oracle": w} for (a, b), g, w in zip(pairs, got, want) if g != w]
+        self.assertGreater(want.count("1"), 100, "the sweep has equal pairs")
+        self.assertGreater(want.count("0"), 100, "and unequal ones")
+        self.assertEqual(wrong, [], f"{len(wrong)} of {len(pairs)} pairs judged unlike the ordinal oracle, first: {wrong[:4]}")
+
+    def test_deadline_utc_setup_write_over_a_batch_jobs_file_is_a_failed_write(self) -> None:
+        # r8 (adversary-a1cc9796.json A2, introduced): New-Item -ItemType Directory -Force returns with NO error over an existing plain file named batch-jobs (PowerShell 7.6),
+        # so the setup went on as if the write had succeeded and its failure handling never ran. The write is now proved (BATCH_JOBS_NOT_A_DIRECTORY): with the deadline
+        # ahead that is the failure's own error (no BATCH_USAGE, nothing run after it); when the deadline passed during the write it is DEADLINE_UTC_EXPIRED_IN_SETUP and
+        # names the failure. The REAL New-Item runs (wrapped only to let the deadline pass during it). a1cc9796 is RED (SETUP_OK on both rows).
+        src = RUNNER.read_text(encoding="utf-8")
+        block = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        bad = []
+        for row, during in (("ahead", ""), ("passes-during-write", "$script:deadlineGiven = [DateTime]::UtcNow.AddMilliseconds(300); while ([DateTime]::UtcNow -le $deadlineGiven) { }\n")):
+            run_dir = self.case / f"a2-file-{row}"
+            run_dir.mkdir()
+            (run_dir / "batch-jobs").write_text("occupied", encoding="utf-8")
+            script = ("$ErrorActionPreference = 'Stop'\n"
+                      "function Stop-Usage([string]$Message) { [Console]::Error.WriteLine(\"BATCH_USAGE $Message\"); exit 2 }\n"
+                      "function New-Item { param([string]$ItemType, [switch]$Force, [string]$Path) $r = Microsoft.PowerShell.Management\\New-Item -ItemType $ItemType -Force:$Force -Path $Path\n"
+                      + during + " $r }\n"
+                      f"$RunDir = '{psq(run_dir)}'\n$DeadlineUtc = [DateTime]::UtcNow.AddHours(1).ToString('o')\n"
+                      + block + "\n[Console]::Out.WriteLine('SETUP_OK')\nexit 0\n")
+            out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+            usage = [ln for ln in out.stderr.splitlines() if "BATCH_USAGE" in ln]
+            if "SETUP_OK" in out.stdout or out.returncode == 0:
+                bad.append({"row": row, "rc": out.returncode, "why": "the setup went on over a batch-jobs file"})
+            elif row == "ahead" and (usage or "BATCH_JOBS_NOT_A_DIRECTORY" not in out.stderr):
+                bad.append({"row": row, "rc": out.returncode, "want": "the write's own error, no BATCH_USAGE", "stderr": out.stderr[-400:]})
+            elif row != "ahead" and (out.returncode != 2 or len(usage) != 1 or "DEADLINE_UTC_EXPIRED_IN_SETUP " not in usage[0] or "BATCH_JOBS_NOT_A_DIRECTORY" not in usage[0]):
+                bad.append({"row": row, "rc": out.returncode, "want": "EXPIRED_IN_SETUP naming the failed write", "stderr": out.stderr[-400:]})
+            if (run_dir / "batch-jobs").read_text(encoding="utf-8") != "occupied":
+                bad.append({"row": row, "why": "the file in the way was changed"})
+        self.assertEqual(bad, [], bad)
+
+    def test_deadline_utc_shared_or_locked_caller_default_map_is_refused_typed_and_left_alone(self) -> None:
+        # r8 (adversary-a1cc9796.json A3, introduced by the r2 reset): a caller's $PSDefaultParameterValues made AllScope is ONE variable in every scope, so the runner's
+        # reset replaced the CALLER's map; made ReadOnly too, the reset threw untyped before -DeadlineUtc was read. Both are refused typed (BATCH_USAGE
+        # PS_DEFAULT_PARAMETER_VALUES_SHARED, exit 2), the caller's map unchanged, nothing written. a1cc9796 is RED (ReadOnly: untyped; AllScope: the caller's map emptied).
+        args, e = self.batch_cmd(self.specs[:1], "-DeadlineUtc", "0001-01-01T00:00:00Z")
+        i = args.index("-File")
+        call = "& " + " ".join(a if re.fullmatch(r"-[A-Za-z]\w*", a) else f"'{psq(a)}'" for a in args[i + 1:])
+        bad = []
+        # r10 (adversary-bea5afe6.json A2, introduced by the r8 guard): ReadOnly alone is no shared map: run with & the script's own scope shadows it, and the caller's map is
+        # untouched, so it is no longer refused (here it reaches the -DeadlineUtc read: DEADLINE_UTC_PAST). A DOT-SOURCED run's scope is the caller's, so the reset
+        # replaced a writable caller map (or threw untyped on a ReadOnly one): it is refused typed, before the reset, the caller's map unchanged. bea5afe6 is RED
+        # (ReadOnly with &: refused; dot-sourced writable: the caller's map emptied; dot-sourced ReadOnly: untyped).
+        for opts, how in (("ReadOnly", "&"), ("None", "."), ("ReadOnly", ".")):
+            shutil.rmtree(self.run_dir, ignore_errors=True)
+            script = (f"Set-Variable -Name PSDefaultParameterValues -Value @{{'Get-Content:Encoding'='utf8'}} -Option {opts} -Force\n"
+                      f"try {{ {how} {call[2:]} }} catch {{ [Console]::Error.WriteLine('UNTYPED ' + $_.Exception.Message) }}\n"
+                      "finally { [Console]::Out.WriteLine('RC=' + $LASTEXITCODE + ' CALLER_MAP=' + (@($PSDefaultParameterValues.Keys) -join ',')) }\n")
+            r = subprocess.run(args[:i] + ["-Command", script], capture_output=True, text=True, timeout=600, env=e)
+            usage = [ln for ln in r.stderr.splitlines() if ln.startswith("BATCH_USAGE ")]
+            want = "BATCH_USAGE PS_DEFAULT_PARAMETER_VALUES_SHARED this script was dot-sourced" if how == "." else "BATCH_USAGE DEADLINE_UTC_PAST "
+            if (len(usage) != 1 or not usage[0].startswith(want) or "UNTYPED" in r.stderr
+                    or "RC=2 CALLER_MAP=Get-Content:Encoding" not in r.stdout or self.run_dir.exists()):
+                bad.append({"options": opts, "how": how, "rc": r.returncode, "stdout": r.stdout[-300:], "stderr": r.stderr[-400:], "runDirMade": self.run_dir.exists()})
+        for opts in ("AllScope,ReadOnly", "AllScope"):
+            shutil.rmtree(self.run_dir, ignore_errors=True)
+            script = (f"Set-Variable -Name PSDefaultParameterValues -Value @{{'Get-Content:Encoding'='utf8'}} -Option {opts} -Force\n"
+                      f"try {{ {call} }} catch {{ [Console]::Error.WriteLine('UNTYPED ' + $_.Exception.Message) }}\n"
+                      "[Console]::Out.WriteLine('RC=' + $LASTEXITCODE + ' CALLER_MAP=' + (@($PSDefaultParameterValues.Keys) -join ','))\n")
+            r = subprocess.run(args[:i] + ["-Command", script], capture_output=True, text=True, timeout=600, env=e)
+            usage = [ln for ln in r.stderr.splitlines() if ln.startswith("BATCH_USAGE ")]
+            if (len(usage) != 1 or not usage[0].startswith("BATCH_USAGE PS_DEFAULT_PARAMETER_VALUES_SHARED ") or "UNTYPED" in r.stderr
+                    or "RC=2 CALLER_MAP=Get-Content:Encoding" not in r.stdout or self.run_dir.exists()):
+                bad.append({"options": opts, "stdout": r.stdout[-300:], "stderr": r.stderr[-400:], "runDirMade": self.run_dir.exists()})
+        self.assertEqual(bad, [], bad)
+
+    def test_deadline_utc_dot_sourced_refusal_leaves_every_caller_variable_alone(self) -> None:
+        # r11 (adversary-b44af20f.json A1, introduced by the r10 refusal): a dot-sourced run's scope IS the caller's, so every assignment before the refusal wrote the
+        # caller: $ErrorActionPreference and $PSNativeCommandUseErrorActionPreference were changed, and a caller's ReadOnly $pdpVar / $pdpShared / $pdpWhy made the
+        # refusal's own assignments throw VariableNotWritable, untyped. The refusal is now the first statement after param() and assigns nothing: typed (exit 2), the
+        # caller's preferences and map unchanged, nothing written. b44af20f is RED (preferences changed; with a ReadOnly name, UNTYPED).
+        args, e = self.batch_cmd(self.specs[:1], "-DeadlineUtc", "0001-01-01T00:00:00Z")
+        i = args.index("-File")
+        call = " ".join(a if re.fullmatch(r"-[A-Za-z]\w*", a) else f"'{psq(a)}'" for a in args[i + 1:])
+        bad = []
+        for locked in ((), ("pdpWhy",), ("pdpVar", "pdpShared", "pdpWhy")):
+            shutil.rmtree(self.run_dir, ignore_errors=True)
+            script = ("Set-Variable -Name PSDefaultParameterValues -Value @{'Get-Content:Encoding'='utf8'} -Force\n"
+                      "$ErrorActionPreference = 'Continue'\n$PSNativeCommandUseErrorActionPreference = $true\n"
+                      + "".join(f"Set-Variable -Name {n} -Option ReadOnly -Value 'outer'\n" for n in locked)
+                      + f"try {{ . {call} }} catch {{ [Console]::Error.WriteLine('UNTYPED ' + $_.Exception.Message) }}\n"
+                      "finally { [Console]::Out.WriteLine('RC=' + $LASTEXITCODE + ' EAP=' + $ErrorActionPreference + ' PNC=' + $PSNativeCommandUseErrorActionPreference"
+                      " + ' MAP=' + (@($PSDefaultParameterValues.Keys) -join ',')) }\n")
+            r = subprocess.run(args[:i] + ["-Command", script], capture_output=True, text=True, timeout=600, env=e)
+            usage = [ln for ln in r.stderr.splitlines() if ln.startswith("BATCH_USAGE ")]
+            if (len(usage) != 1 or not usage[0].startswith("BATCH_USAGE PS_DEFAULT_PARAMETER_VALUES_SHARED this script was dot-sourced, so its scope is the caller's: ")
+                    or "UNTYPED" in r.stderr or "RC=2 EAP=Continue PNC=True MAP=Get-Content:Encoding" not in r.stdout or self.run_dir.exists()):
+                bad.append({"locked": locked, "rc": r.returncode, "stdout": r.stdout[-300:], "stderr": r.stderr[-400:], "runDirMade": self.run_dir.exists()})
+        self.assertEqual(bad, [], bad)
+
+    def test_deadline_utc_shared_scope_with_no_dot_is_refused_before_any_caller_variable_changes(self) -> None:
+        # r12 (adversary-adddfc75.json A1, introduced by the r10/r11 refusal): Invoke-Command -NoNewScope, ForEach-Object -Process and InvokeScript($false, ...) run the
+        # runner's script block in the CALLER's scope with no '.' InvocationName, so the '.'-only test let the preference and map lines change the caller's variables. In those
+        # forms the runner has no $MyInvocation of its own (it reads the caller's, or one with no command), so the refusal admits only a run whose $MyInvocation.MyCommand
+        # is this file's own script block. Callers here: the -Command global scope and a caller SCRIPT file. adddfc75 is RED (preferences and map changed, no typed refusal).
+        # The shared-scope calls pass positional arguments only (Venue, LegSpec, LegSet, Repeats, Backend, RunDir, SourceCommit, BuildManifestSha256); -RunDir names no
+        # file-system path, so a run that is NOT refused stops at RUN_DIR_NOT_A_FILE_SYSTEM_PATH before it writes anything or reads a venue seam.
+        # & on the runner's script block has its own scope and is still admitted (named arguments, an expired -DeadlineUtc: DEADLINE_UTC_PAST).
+        args, e = self.batch_cmd(self.specs[:1], "-DeadlineUtc", "0001-01-01T00:00:00Z")
+        i = args.index("-File")
+        named = " ".join(a if re.fullmatch(r"-[A-Za-z]\w*", a) else f"'{psq(a)}'" for a in args[i + 2:])
+        pos = f"'bachelor', '{psq(self.specs[0])}', '', 1, 'cpu', 'Env:\\VLB_SHARED_SCOPE_PROBE', '{SHA}', '{MANIFEST}'"
+        prelude = (f"$sb = (Get-Command -Name '{psq(self.runner)}').ScriptBlock\n"
+                   "Set-Variable -Name PSDefaultParameterValues -Value @{'Get-Content:Encoding'='utf8'} -Force\n"
+                   "$ErrorActionPreference = 'Continue'\n$PSNativeCommandUseErrorActionPreference = $true\n")
+        # (no $LASTEXITCODE read: an exit from a script block does not set it, and under strict mode reading it unset throws; the process exit code is read instead)
+        report = ("finally { [Console]::Out.WriteLine('CALLER EAP=' + $ErrorActionPreference + ' PNC=' + $PSNativeCommandUseErrorActionPreference"
+                  " + ' MAP=' + (@($PSDefaultParameterValues.Keys) -join ',')) }\n")
+        forms = {"icm-nonewscope": f"Invoke-Command -NoNewScope -ScriptBlock $sb -ArgumentList {pos}",
+                 "invokescript-shared": f"[void]$ExecutionContext.InvokeCommand.InvokeScript($false, $sb, $null, @({pos}))"}
+        bad = []
+        # ("strict": a caller's Set-StrictMode is inherited by the shared scope, so the refusal's own reads must not throw under it)
+        for caller in ("command", "script", "strict"):
+            for form, call in forms.items():
+                shutil.rmtree(self.run_dir, ignore_errors=True)
+                body = (("Set-StrictMode -Version Latest\n" if caller == "strict" else "") + prelude
+                        + f"try {{ {call} }} catch {{ [Console]::Error.WriteLine('UNTYPED ' + $_.Exception.Message) }}\n" + report)
+                if caller == "script":
+                    caller_file = self.case / f"a1-caller-{form}.ps1"
+                    caller_file.write_text(body, encoding="utf-8")
+                    r = subprocess.run(args[:i] + ["-File", str(caller_file)], capture_output=True, text=True, timeout=600, env=e)
+                else:
+                    r = subprocess.run(args[:i] + ["-Command", body], capture_output=True, text=True, timeout=600, env=e)
+                usage = [ln for ln in r.stderr.splitlines() if ln.startswith("BATCH_USAGE ")]
+                if (r.returncode != 2 or len(usage) != 1 or not usage[0].startswith("BATCH_USAGE PS_DEFAULT_PARAMETER_VALUES_SHARED this script has no scope of its own")
+                        or "UNTYPED" in r.stderr or "CALLER EAP=Continue PNC=True MAP=Get-Content:Encoding" not in r.stdout or self.run_dir.exists()):
+                    bad.append({"caller": caller, "form": form, "rc": r.returncode, "stdout": r.stdout[-300:], "stderr": r.stderr[-500:]})
+        shutil.rmtree(self.run_dir, ignore_errors=True)
+        body = prelude + f"try {{ & $sb {named} }} catch {{ [Console]::Error.WriteLine('UNTYPED ' + $_.Exception.Message) }}\n" + report
+        r = subprocess.run(args[:i] + ["-Command", body], capture_output=True, text=True, timeout=600, env=e)
+        usage = [ln for ln in r.stderr.splitlines() if ln.startswith("BATCH_USAGE ")]
+        if (r.returncode != 2 or len(usage) != 1 or not usage[0].startswith("BATCH_USAGE DEADLINE_UTC_PAST ") or "UNTYPED" in r.stderr
+                or "CALLER EAP=Continue PNC=True MAP=Get-Content:Encoding" not in r.stdout or self.run_dir.exists()):
+            bad.append({"form": "amp-scriptblock (own scope, admitted)", "rc": r.returncode, "stdout": r.stdout[-300:], "stderr": r.stderr[-500:]})
+        self.assertEqual(bad, [], bad)
+
+    def test_deadline_utc_caller_allscope_variable_named_like_a_runner_variable_is_refused_typed(self) -> None:
+        # r13 (adversary-e9c32694.json A2, introduced): an AllScope variable is ONE variable in every scope, so a caller's AllScope $deadlineGiven was the runner's own
+        # $deadlineGiven: ReadOnly, the setup's `$deadlineGiven = $null` threw VariableNotWritable untyped before -DeadlineUtc was read; writable, the setup overwrote the
+        # caller's value. The r8 guard tested only $PSDefaultParameterValues for AllScope. The class is every name the runner writes (an assignment, a [ref] argument such
+        # as TryParse's $dlParsed, the $Matches a -cmatch fills, a function parameter), so the refusal now covers EVERY AllScope variable the engine did not make
+        # (BATCH_USAGE CALLER_ALLSCOPE_VARIABLE, exit 2), before the first assignment, the caller's variable unchanged, nothing written. e9c32694 is RED (ReadOnly rows
+        # UNTYPED or a later usage line; writable rows overwritten).
+        args, e = self.batch_cmd(self.specs[:1], "-DeadlineUtc", "not-a-time")
+        i = args.index("-File")
+        call = "& " + " ".join(a if re.fullmatch(r"-[A-Za-z]\w*", a) else f"'{psq(a)}'" for a in args[i + 1:])
+        bad = []
+        for name in ("deadlineGiven", "dlParsed", "here", "Matches"):
+            for opts in ("AllScope,ReadOnly", "AllScope"):
+                shutil.rmtree(self.run_dir, ignore_errors=True)
+                script = (f"Set-Variable -Name {name} -Value 'outer' -Option {opts} -Force\n"
+                          f"try {{ {call} }} catch {{ [Console]::Error.WriteLine('UNTYPED ' + $_.Exception.Message) }}\n"
+                          f"finally {{ [Console]::Out.WriteLine('RC=' + $LASTEXITCODE + ' CALLER=' + [string]$ExecutionContext.SessionState.PSVariable.GetValue('{name}')) }}\n")
+                r = subprocess.run(args[:i] + ["-Command", script], capture_output=True, text=True, timeout=600, env=e)
+                usage = [ln for ln in r.stderr.splitlines() if ln.startswith("BATCH_USAGE ")]
+                if (len(usage) != 1 or not usage[0].startswith("BATCH_USAGE CALLER_ALLSCOPE_VARIABLE ") or f"${name}" not in usage[0] or "UNTYPED" in r.stderr
+                        or "RC=2 CALLER=outer" not in r.stdout or self.run_dir.exists()):
+                    bad.append({"name": name, "options": opts, "rc": r.returncode, "stdout": r.stdout[-300:], "stderr": r.stderr[-500:], "runDirMade": self.run_dir.exists()})
+        self.assertEqual(bad, [], bad)
+
+    def test_deadline_utc_caller_allscope_census_is_not_blinded_by_a_shadowing_variable_drive(self) -> None:
+        # r13 (adversary-5e8e506a.json A1, introduced by the r13 census): the AllScope census listed 'Variable:\', and a caller's own drive named Variable (a FileSystem
+        # drive made in the caller's scope) shadows the built-in one, so the census saw files, no AllScope variable, and admitted the run: an AllScope $PSDefaultParameterValues
+        # was then emptied by the reset (or threw untyped when ReadOnly), and an AllScope $deadlineGiven overwritten. The census now requires the Variable drive it reads to
+        # be the variable provider and every item it lists to be a variable, and the map's own AllScope test reads the variable directly again. 5e8e506a is RED.
+        args, e = self.batch_cmd(self.specs[:1], "-DeadlineUtc", "not-a-time")
+        i = args.index("-File")
+        call = "& " + " ".join(a if re.fullmatch(r"-[A-Za-z]\w*", a) else f"'{psq(a)}'" for a in args[i + 1:])
+        shadow_root = self.case / "shadow-variable-drive"
+        shadow_root.mkdir(exist_ok=True)
+        bad = []
+        for name, value, tag in (("PSDefaultParameterValues", "@{'Get-Date:Format'='o'}", "BATCH_USAGE PS_DEFAULT_PARAMETER_VALUES_SHARED "),
+                                 ("deadlineGiven", "'outer'", "BATCH_USAGE CALLER_ALLSCOPE_VARIABLE ")):
+            for opts in ("AllScope,ReadOnly", "AllScope"):
+                shutil.rmtree(self.run_dir, ignore_errors=True)
+                script = ("& {\n"
+                          f"Set-Variable -Name {name} -Value {value} -Option {opts} -Force\n"
+                          f"New-PSDrive -Name Variable -PSProvider FileSystem -Root '{psq(shadow_root)}' -Scope Local | Out-Null\n"
+                          f"try {{ {call} }} catch {{ [Console]::Error.WriteLine('UNTYPED ' + $_.Exception.Message) }}\n"
+                          f"finally {{ [Console]::Out.WriteLine('RC=' + $LASTEXITCODE + ' CALLER=' + $(if ('{name}' -ceq 'deadlineGiven') {{ [string]$ExecutionContext.SessionState.PSVariable.GetValue('{name}') }} else {{ @($ExecutionContext.SessionState.PSVariable.GetValue('{name}').Keys) -join ',' }})) }}\n"
+                          "}\n")
+                r = subprocess.run(args[:i] + ["-Command", script], capture_output=True, text=True, timeout=600, env=e)
+                usage = [ln for ln in r.stderr.splitlines() if ln.startswith("BATCH_USAGE ")]
+                want_caller = "RC=2 CALLER=outer" if name == "deadlineGiven" else "RC=2 CALLER=Get-Date:Format"
+                if (len(usage) != 1 or not usage[0].startswith(tag) or "UNTYPED" in r.stderr or want_caller not in r.stdout or self.run_dir.exists()):
+                    bad.append({"name": name, "options": opts, "rc": r.returncode, "stdout": r.stdout[-300:], "stderr": r.stderr[-500:], "runDirMade": self.run_dir.exists()})
+        self.assertEqual(bad, [], bad)
+
+    def test_deadline_utc_allscope_engine_allowlist_covers_every_engine_allscope_variable(self) -> None:
+        # r13 (A2 above): the refusal admits an AllScope variable only when its name is one the engine itself makes AllScope. A pwsh that adds one would refuse every run,
+        # so the list is pinned against a fresh pwsh, in -Command and in -File form: every AllScope name there is on the runner's list (the refusal assigns nothing, so the
+        # runner spells the list three times, in its test and twice in its message, and every copy must be equal).
+        # r14 (adversary-60b1bbd1.json A1): the names are admitted only as the engine's own variables, so the runner now spells three lists, each twice (the refusal's
+        # test and its message, which tests the census last): the engine names, the '<name>|<type>|<options>[|<value>:<value type>]' signatures, and the names whose
+        # value is part of the signature. Every copy must be equal, and the signatures, evaluated in a fresh pwsh, must equal that pwsh's own AllScope variables,
+        # read with the same formula, in -Command and in -File form (a pwsh whose engine variables differ would refuse every run).
+        src = RUNNER.read_text(encoding="utf-8")
+
+        def copies(start: str, end: str) -> list[str]:
+            found, at = [], src.find(start)
+            while at >= 0:
+                stop = src.index(end, at + len(start))
+                found.append(src[at + len(start):stop])
+                at = src.find(start, stop)
+            return found
+
+        names_copies = copies("(@($ExecutionContext.InvokeProvider.ChildItem.Get('Variable:\\', $false)) + [string[]]@(", ")).Where(")
+        sig_copies = copies("[Linq.Enumerable]::Contains([string[]]@('?|", "), [string]$_.Name + '|'")
+        valued_copies = copies("[Linq.Enumerable]::Contains([string[]]@('IsCoreCLR', ", "), [string]$_.Name, [StringComparer]::Ordinal)")
+        for what, found in (("engine names", names_copies), ("signatures", sig_copies), ("valued names", valued_copies)):
+            self.assertEqual(len(found), 2, f"the {what} list appears in the refusal's test and in its message")
+            self.assertEqual(found[0], found[1], f"both copies of the {what} list are equal")
+        names = re.findall(r"'((?:[^']|'')*)'", names_copies[0])
+        sig_text = "@('?|" + sig_copies[0] + ")"
+        sig_heads = [s for s in re.findall(r"'((?:[^']|'')*)'", sig_text) if "|System.Management.Automation." in s]
+        self.assertEqual([h.split("|")[0] for h in sig_heads], names, "every engine name has one signature, in the same order and spelling")
+        valued = ["IsCoreCLR"] + re.findall(r"'((?:[^']|'')*)'", valued_copies[0])
+        self.assertEqual(valued, [h.split("|")[0] for h in sig_heads if h.count("|") >= 3], "the valued names are the signatures that carry a value")
+        valued_ps = "@(" + ", ".join(f"'{n}'" for n in valued) + ")"
+        probe = (f"[string[]]$vlbSig = {sig_text}\n[string[]]$vlbValued = {valued_ps}\n"
+                 "$vlbGot = @(Get-Variable | Where-Object { $_.Options -band [Management.Automation.ScopedItemOptions]::AllScope } | ForEach-Object { [string]$_.Name + '|' + "
+                 "$_.GetType().FullName + '|' + $_.Options + $(if ([Linq.Enumerable]::Contains($vlbValued, [string]$_.Name, [StringComparer]::Ordinal)) { '|' + [string]$_.Value "
+                 "+ ':' + $(if ($null -eq $_.Value) { '' } else { $_.Value.GetType().FullName }) }) })\n"
+                 "[Console]::Out.Write(($vlbSig -join \"`n\") + \"`n---`n\" + ($vlbGot -join \"`n\"))\n")
+        probe_file = self.case / "allscope-probe.ps1"
+        probe_file.write_text(probe, encoding="utf-8")
+        for form in (["-Command", probe], ["-File", str(probe_file)]):
+            out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", *form], capture_output=True, text=True, timeout=120)
+            self.assertEqual(out.returncode, 0, out.stderr[-1000:])
+            want, _, got = out.stdout.partition("\n---\n")
+            want_set, got_set = sorted(x for x in want.splitlines() if x), sorted(x for x in got.splitlines() if x)
+            self.assertGreater(len(got_set), 5, out.stdout)
+            self.assertEqual(got_set, want_set, f"{form[0]}: the engine's AllScope variables are exactly the runner's signatures")
+
+    def test_deadline_utc_engine_home_is_read_nowhere_in_the_dual_venue_tools(self) -> None:
+        # r14 iteration 1 (adversary-049327fe.json A1): the census checks $HOME by type and options only (its engine value, read from USERPROFILE at start, cannot be
+        # recovered later), so a caller's re-made ReadOnly, AllScope $HOME with another value is admitted. That is harmless only while nothing here reads $HOME: the
+        # runner, the modules it imports in-process and the scripts beside them read the home directory, if ever, from .NET or the environment, never from $HOME.
+        pat = re.compile(r"\$(?:\{\s*)?(?:global:|script:|local:)?home\b|variable:\\?home\b|GetValue\(\s*['\"]home['\"]|-Name\s+['\"]?home\b", re.IGNORECASE)
+        hits = [f"{p.name}:{n}" for p in sorted(DV.iterdir()) if p.suffix.lower() in (".ps1", ".psm1")
+                for n, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1) if not line.lstrip().startswith("#") and pat.search(line)]
+        self.assertEqual(hits, [], "a dual-venue script reads $HOME, which the AllScope census admits by type and options only")
+
+    def test_deadline_utc_caller_replaced_engine_variable_is_refused_typed(self) -> None:
+        # r14 (adversary-60b1bbd1.json A1, introduced by the r13 census): the census admitted an AllScope variable by its NAME alone, so a caller that removed an engine
+        # variable (Remove-Variable IsWindows -Scope Global -Force; eight of them are ReadOnly, not Constant, so -Force removes them) and made its own AllScope one of that
+        # name was admitted, and the spoofed $IsWindows reached DualVenueRunner.psm1 (Start-DvGitInJob) in place of the engine's. An engine name is now admitted only
+        # when the variable seen here is the engine's: its exact type (QuestionMarkVariable, PSCultureVariable, PSUICultureVariable, else PSVariable), its exact options,
+        # and, for $IsWindows, $IsLinux, $IsMacOS and $IsCoreCLR, the engine's value ($HOME is not value-checked, see the USERPROFILE control below, so its
+        # ReadOnly,AllScope row with another value is admitted and is not a row here); every engine name must also be AllScope and the same variable as the global
+        # one, so a removed one, or one re-made without AllScope (which the modules read through the global scope), is refused too. Every row: BATCH_USAGE
+        # CALLER_ALLSCOPE_VARIABLE naming the variable, exit 2, nothing written. 60b1bbd1 is RED (every row reaches DEADLINE_UTC_NOT_ISO8601 instead). Control: an
+        # untouched session is admitted (it reaches the -DeadlineUtc refusal).
+        args, e = self.batch_cmd(self.specs[:1], "-DeadlineUtc", "not-a-time")
+        i = args.index("-File")
+        call = "& " + " ".join(a if re.fullmatch(r"-[A-Za-z]\w*", a) else f"'{psq(a)}'" for a in args[i + 1:])
+        spoof = {"IsWindows": "(-not $IsWindows)", "IsLinux": "(-not $IsLinux)", "IsMacOS": "(-not $IsMacOS)", "IsCoreCLR": "$false",
+                 "HOME": "'C:\\vlb-spoof-home'", "PSCulture": "'xx-XX'", "PSUICulture": "'xx-XX'", "?": "$true"}
+        forms = {"allscope-readonly": "-Option ReadOnly,AllScope", "allscope": "-Option AllScope", "plain": "", "removed": None}
+        report = "finally { [Console]::Out.WriteLine('RC=' + $LASTEXITCODE) }\n"
+        bad = []
+        shutil.rmtree(self.run_dir, ignore_errors=True)
+        r = subprocess.run(args[:i] + ["-Command", f"try {{ {call} }} catch {{ [Console]::Error.WriteLine('UNTYPED ' + $_.Exception.Message) }}\n" + report],
+                           capture_output=True, text=True, timeout=600, env=e)
+        usage = [ln for ln in r.stderr.splitlines() if ln.startswith("BATCH_USAGE ")]
+        if len(usage) != 1 or usage[0].startswith("BATCH_USAGE CALLER_ALLSCOPE_VARIABLE ") or "UNTYPED" in r.stderr or "RC=2" not in r.stdout:
+            bad.append({"row": "control (untouched session)", "rc": r.returncode, "stdout": r.stdout[-300:], "stderr": r.stderr[-500:]})
+        # r14 iteration 1 (adversary-049327fe.json A1, introduced): the engine read $HOME from USERPROFILE (HOME off Windows) once, at start, and a session may change that
+        # environment variable later, so the live value is not the engine's: an intact $HOME was refused. Control: a session that changed both is still admitted.
+        shutil.rmtree(self.run_dir, ignore_errors=True)
+        r = subprocess.run(args[:i] + ["-Command", "$env:USERPROFILE = 'C:\\vlb-alt-profile'\n$env:HOME = 'C:\\vlb-alt-profile'\n"
+                                       f"try {{ {call} }} catch {{ [Console]::Error.WriteLine('UNTYPED ' + $_.Exception.Message) }}\n" + report],
+                           capture_output=True, text=True, timeout=600, env=e)
+        usage = [ln for ln in r.stderr.splitlines() if ln.startswith("BATCH_USAGE ")]
+        if len(usage) != 1 or usage[0].startswith("BATCH_USAGE CALLER_ALLSCOPE_VARIABLE ") or "UNTYPED" in r.stderr or "RC=2" not in r.stdout:
+            bad.append({"row": "control (USERPROFILE and HOME changed after start, $HOME intact)", "rc": r.returncode, "stdout": r.stdout[-300:], "stderr": r.stderr[-500:]})
+        for name, value in spoof.items():
+            for form, opts in forms.items():
+                if name == "HOME" and form == "allscope-readonly":
+                    continue
+                shutil.rmtree(self.run_dir, ignore_errors=True)
+                script = (f"$vlbSpoof = {value}\n"
+                          f"Remove-Variable -Name '{name}' -Scope Global -Force\n"
+                          + ("" if opts is None else f"New-Variable -Name '{name}' -Scope Global -Value $vlbSpoof {opts}\n")
+                          + f"try {{ {call} }} catch {{ [Console]::Error.WriteLine('UNTYPED ' + $_.Exception.Message) }}\n" + report)
+                r = subprocess.run(args[:i] + ["-Command", script], capture_output=True, text=True, timeout=600, env=e)
+                usage = [ln for ln in r.stderr.splitlines() if ln.startswith("BATCH_USAGE ")]
+                if (len(usage) != 1 or not usage[0].startswith("BATCH_USAGE CALLER_ALLSCOPE_VARIABLE ") or f"${name} " not in usage[0] or "UNTYPED" in r.stderr
+                        or "RC=2" not in r.stdout or self.run_dir.exists()):
+                    bad.append({"name": name, "form": form, "rc": r.returncode, "stdout": r.stdout[-300:], "stderr": r.stderr[-500:], "runDirMade": self.run_dir.exists()})
+        self.assertEqual(bad, [], bad)
+
+    def test_deadline_utc_run_dir_unnormalised_qualified_spellings_are_one_directory_not_refused(self) -> None:
+        # r7 (adversary-8dc21bae.json A1, introduced): the provider-qualified resolution keeps the caller's spelling ('/' separators, a '\.' or '\sub\..' segment, a doubled
+        # separator) while the unqualified re-read normalises it, so the raw comparison refused a valid file-system run dir with RUN_DIR_NOT_READ_FROM_THIS_LOCATION. The
+        # resolved value is canonicalised once (GetFullPath), so the setup accepts it from every location and makes batch-jobs in the one normalised directory.
+        # 8dc21bae is RED (exit 2, RUN_DIR_NOT_READ_FROM_THIS_LOCATION).
+        root = self.case / "a1-spell"
+        target = root / "run"
+        fwd = str(target).replace("\\", "/")
+        spellings = {
+            "fs-forward": f"FileSystem::{fwd}",
+            "core-fs-forward": f"Microsoft.PowerShell.Core\\FileSystem::{fwd}",
+            "fs-dot": f"FileSystem::{target}\\.",
+            "fs-dotdot": f"FileSystem::{target}\\sub\\..",
+            "fs-double-sep": f"FileSystem::{root}\\\\run",
+        }
+        # r8 (adversary-c47aee4a.json A1, introduced; sibling :513): the drive letter is case-insensitive, but the qualified resolution and GetFullPath keep the caller's case
+        # ('c:') while the unqualified re-read returns the PSDrive root ('C:\'), so the case-sensitive comparison refused a valid run dir. Every spelling above, the plain
+        # drive path and the \\?\ / \\.\ extended forms are also run with the drive letter in lower and in upper case (generated, so no spelling is tested in one case only).
+        # c47aee4a is RED (exit 2, RUN_DIR_NOT_READ_FROM_THIS_LOCATION on every lower-case qualified row).
+        self.assertRegex(str(target), r"\A[A-Za-z]:\\", "the fixture is on a drive-letter path")
+        cased = {"plain": str(target), "fs-ext": f"FileSystem::\\\\?\\{target}", "core-fs-ext": f"Microsoft.PowerShell.Core\\FileSystem::\\\\?\\{target}",
+                 "fs-dev": f"FileSystem::\\\\.\\{target}", **spellings}
+        for name, spec in list(cased.items()):
+            at = re.search(r"[A-Za-z]:[\\/]", spec).start()
+            for case_name, letter in (("lower", spec[at].lower()), ("upper", spec[at].upper())):
+                spellings[f"{name}-{case_name}-drive"] = spec[:at] + letter + spec[at + 1:]
+        self.assertGreaterEqual(sum(1 for k in spellings if k.endswith("-lower-drive")), 9)
+        bad = []
+        for loc_name, prelude in (("filesystem", ""), ("env", "Set-Location Env:\n"), ("registry", "Set-Location HKCU:\\Software\n")):
+            for name, spec in spellings.items():
+                shutil.rmtree(root, ignore_errors=True)
+                out = self._run_setup_block(spec, ahead_ms=3_600_000, spin_on="none", prelude=prelude)
+                made = (target / "batch-jobs").is_dir()
+                if out.returncode != 0 or not made or "BATCH_USAGE" in out.stderr:
+                    bad.append({"location": loc_name, "row": name, "spec": spec, "rc": out.returncode, "made": made, "stderr": out.stderr.strip()[-400:]})
+        shutil.rmtree(root, ignore_errors=True)
+        self.assertEqual(bad, [], f"{len(bad)} rows refused or misplaced, first: {bad[:3]}")
+        src = RUNNER.read_text(encoding="utf-8")
+        setup = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        # (r10, adversary-bea5afe6.json A1: the canonicalisation is lexical, Get-DvFullPathAsSpelled, so 8.3 aliases are kept; a bare GetFullPath would expand them)
+        self.assertIn("    $rdFull = Get-DvFullPathAsSpelled $RunDir\n", setup, "the resolved value is canonicalised once, before the re-read compares it")
+        self.assertIn("    $RunDir = $rdFull\n", setup)
+        self.assertNotIn("GetFullPath($RunDir)", setup, "no canonicalisation that expands an 8.3 alias")
+
+    def test_deadline_utc_run_dir_refusals_inside_the_setup_report_a_deadline_that_passed_first(self) -> None:
+        # r7 (adversary-8dc21bae.json A3, introduced): a -RunDir refusal inside the setup's try (a drive the re-read cannot find, a non-file-system provider path) ran Stop-Usage
+        # with its own code, so a deadline that passed before it (a pause after the first check) was reported as a path refusal, not as the deadline. Each such refusal now
+        # re-checks the deadline first (DEADLINE_UTC_PAST: nothing was written). Fake clocks as the sweeps above: every clock read advances true time by one tick; the
+        # deadline is 30 s after the start. Mode 'resolve': a 60 s pause DURING the -RunDir resolution (inserted right after the first top-level check, where the code reads
+        # no clock: a slow drive lookup or a suspended process), so the deadline has passed before the refusal and it must be DEADLINE_UTC_PAST. Mode 'read j': the pause
+        # is put before clock read j instead (j over every read and beyond); when it came before the refusal the refusal is DEADLINE_UTC_PAST, otherwise the path refusal.
+        # 8dc21bae is RED (mode 'resolve' gives the path refusal after the pause).
+        missing = next((f"{c}:" for c in "QZYXWVUTSRPONMLKJIHGF" if not os.path.exists(f"{c}:\\")), None)
+        self.assertIsNotNone(missing, "a drive letter this host does not have")
+        src = RUNNER.read_text(encoding="utf-8")
+        call = "Get-DvClockAnchor { $dlClock.Elapsed.Ticks } { [DateTime]::UtcNow } 20 10000"
+        block = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        first_check = "\nAssert-DvDeadlineAhead\n"
+        self.assertEqual(block.count(first_check), 1, "one top-level pre-write check, before the resolution")
+        block = block.replace(first_check, first_check + "if ($script:pauseAt -lt 0) { $script:T += 60L * 10000000; $script:didPause = $true }\n")
+        block = block.replace(call, "Get-DvClockAnchor { Read-FakeMono } { Read-FakeWall } 20 10000")
+        block = block.replace("$dlClock.Elapsed.Ticks", "(Read-FakeMono)").replace("[DateTime]::UtcNow", "(Read-FakeWall)")
+        self.assertNotIn("UtcNow", block)
+        sec = 10_000_000
+        base = 638_700_000_000_000_000
+        rows = {"missing-drive": (f"FileSystem::{missing}\\venue-r7", "RUN_DIR_NOT_READ_FROM_THIS_LOCATION "),
+                "registry-path": ("HKCU:\\Software\\venue-r7", "RUN_DIR_NOT_A_FILE_SYSTEM_PATH "),
+                # (r7, adversary-ef043158.json A2: the FIRST resolver throws on an unqualified missing drive; nothing was written, so a deadline that passed first is
+                # DEADLINE_UTC_PAST, never EXPIRED_IN_SETUP's "while -RunDir and batch-jobs were made"; with the deadline ahead the resolver's own error is rethrown)
+                "missing-drive-unqualified": (f"{missing}\\venue-r7", "")}
+        script = (
+            "function Stop-Usage([string]$Message) { if (-not $script:stopMsg) { $script:stopMsg = $Message; $script:paused = $script:didPause }; throw \"BATCH_USAGE $Message\" }\n"
+            "function New-Item { param([string]$ItemType, [switch]$Force, [string]$Path) $script:wrote = 1; throw 'VLB_A3_WROTE' }\n"
+            "function Step-Fake { if ($script:n -eq $script:pauseAt) { $script:T += 60L * " + str(sec) + "; $script:didPause = $true }; $script:T += 1; $script:n++ }\n"
+            "function Read-FakeMono { Step-Fake; return $script:T }\n"
+            f"function Read-FakeWall {{ Step-Fake; return [DateTime]::new({base}L + $script:T, [DateTimeKind]::Utc) }}\n"
+            f"function Invoke-Point([string]$Spec) {{ $RunDir = $Spec; $DeadlineUtc = [DateTime]::new({base}L + 30L * {sec}, [DateTimeKind]::Utc).ToString('o')\n"
+            + block + "\n}\n"
+            "$sb = [Text.StringBuilder]::new()\n"
+            "foreach ($spec in $args) { foreach ($j in -1..23) {\n"
+            "  $script:T = 0L; $script:n = 0; $script:pauseAt = $j; $script:didPause = $false; $script:paused = $false; $script:stopMsg = $null; $script:wrote = 0\n"
+            "  try { Invoke-Point $spec } catch { }\n"
+            "  $null = $sb.AppendLine(('{0}|{1}|{2}|{3}|{4}' -f $j, [int]$script:paused, $script:wrote, $script:n, $script:stopMsg)) } }\n"
+            "[Console]::Out.Write($sb.ToString())\n")
+        ps1 = self.case / "a3-refusal-order.ps1"
+        ps1.write_text(script, encoding="utf-8-sig")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps1)] + [spec for spec, _ in rows.values()],
+                             capture_output=True, text=True, timeout=300, cwd=str(self.case))
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        got = out.stdout.strip().splitlines()
+        self.assertEqual(len(got), 25 * len(rows), out.stdout[-2000:])
+        bad, seen = [], {"past": 0, "path": 0}
+        for i, (name, (spec, path_code)) in enumerate(rows.items()):
+            for line in got[25 * i:25 * (i + 1)]:
+                j, paused, wrote, reads, msg = line.split("|", 4)
+                if wrote != "0":
+                    bad.append({"row": name, "j": j, "wrote": "the fake write ran on a refused run dir"})
+                elif paused == "1":
+                    seen["past"] += 1
+                    if not msg.startswith("DEADLINE_UTC_PAST "):
+                        bad.append({"row": name, "j": j, "want": "DEADLINE_UTC_PAST (the pause came first)", "got": msg[:160]})
+                else:
+                    seen["path"] += 1
+                    if (not msg.startswith(path_code)) if path_code else (msg != ""):
+                        bad.append({"row": name, "j": j, "want": path_code or "the resolver's own error, no BATCH_USAGE", "got": msg[:160]})
+        self.assertGreater(seen["past"], 4, got)
+        self.assertGreater(seen["path"], 4, got)
+        self.assertEqual(bad, [], f"{len(bad)} rows wrong, first: {bad[:4]}")
+
+    def test_deadline_utc_run_dir_matrix_setup_and_its_consumers_use_one_file_system_directory_from_every_location(self) -> None:
+        # r6 (adversary-1e1d7a76.json A1, Grok G4): the setup made batch-jobs under a \\?\ run dir from an Env: location, and then every later consumer (L's Add-Content,
+        # the output guards' Get-ChildItem / Test-Path / Join-Path, the job file, the receipts) read $RunDir UNQUALIFIED in the Environment provider: OUTPUT_ZONE_UNRESOLVED,
+        # JOB_WRITE_FAILED, bare file names. Matrix: the caller location (FileSystem, Registry HKCU:\Software, Env:, a bare PSDrive rooted in this case's temp dir) x the
+        # -RunDir spelling (plain absolute, FileSystem::\\?\, PSDrive-qualified). Each row runs the runner's OWN setup lines with the real New-Item, then the consumer
+        # shapes the runner uses on $RunDir / $jobDir / $batchLog, from the same location; every write and read must land in the ONE resolved directory, nothing outside it.
+        # A run dir this location would read in another provider (a UNC path from Env:) is refused typed, before the write. Never a real drive root.
+        src = RUNNER.read_text(encoding="utf-8")
+        block = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        consumers = (
+            "Add-Content -LiteralPath $batchLog -Value 'line'\n"
+            "if (-not (Test-Path -LiteralPath $jobDir -PathType Container)) { throw \"Test-Path does not see the job folder $jobDir\" }\n"
+            "$null = @(Get-ChildItem -LiteralPath $jobDir -Force -Recurse -File -ErrorAction Stop)\n"
+            "$f = Join-Path $jobDir 'job-1.job.ps1'; $fs = [IO.File]::Open($f, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None); $fs.Dispose()\n"
+            "$perBatch = Join-Path $RunDir 'batch-01.json'; [IO.File]::WriteAllText($perBatch, '{}')\n"
+            "Add-Content -LiteralPath (Join-Path $RunDir 'batches.jsonl') -Value '{}' -ErrorAction Stop\n"
+            "$listed = @(Get-ChildItem -LiteralPath $RunDir -Force -ErrorAction Stop | ForEach-Object { $_.Name }) -join ','\n"
+            "$gate = Join-Path $RunDir 'gate.log'; $leaf = Split-Path -Leaf $RunDir\n"
+            "return ($RunDir + '|' + $jobDir + '|' + $f + '|' + $perBatch + '|' + $gate + '|' + $leaf + '|' + $listed)\n")
+        script = ("function Stop-Usage([string]$Message) { throw \"BATCH_USAGE $Message\" }\n"
+                  "function Invoke-Row([string]$Spec) { $RunDir = $Spec; $DeadlineUtc = ''\n" + block + "\n" + consumers + "}\n")
+        rows = []
+        root = self.case / "mx"
+        root.mkdir()
+        script += f"$null = New-PSDrive -Name 'VLBMX' -PSProvider FileSystem -Root '{psq(root)}' -Scope Global\n"
+        locs = {"fs": str(root), "reg": "HKCU:\\Software", "env": "Env:", "drive": "VLBMX:\\"}
+        for lname in locs:
+            for sname, spell in (("plain", "{abs}"), ("ext", "FileSystem::\\\\?\\{abs}"), ("psdrive", "VLBMX:\\{name}")):
+                name = f"{lname}-{sname}"
+                rows.append((name, lname, spell.replace("{abs}", str(root / name)).replace("{name}", name), root / name))
+        for name, lname, spec, _ in rows:
+            script += (f"Set-Location -LiteralPath '{psq(locs[lname])}'\n"
+                       f"try {{ [Console]::Out.WriteLine('ROW|{name}|' + (Invoke-Row '{psq(spec)}')) }} catch {{ [Console]::Out.WriteLine('ERR|{name}|' + ($_.Exception.Message -replace '\\s+', ' ')) }}\n")
+        script += ("Set-Location -LiteralPath 'Env:'\n"
+                   "try { [Console]::Out.WriteLine('UNCENV|' + (Invoke-Row 'FileSystem::\\\\vlb-no-such-host\\share\\run')) } catch { [Console]::Out.WriteLine('UNCENV|' + ($_.Exception.Message -replace '\\s+', ' ')) }\n")
+        ps1 = self.case / "rundir-matrix.ps1"
+        ps1.write_text(script, encoding="utf-8-sig")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps1)], capture_output=True, text=True, timeout=300, cwd=str(self.case))
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = {ln.split("|")[1]: ln.split("|") for ln in out.stdout.splitlines() if ln.startswith(("ROW|", "ERR|"))}
+        norm = lambda p: os.path.normcase(re.sub(r"\A\\\\\?\\", "", str(p)).rstrip("\\/"))
+        bad = []
+        for name, lname, spec, want in rows:
+            g = got.get(name)
+            if g is None or g[0] != "ROW" or len(g) != 9:
+                bad.append({"row": name, "spec": spec, "got": g})
+                continue
+            run, job, f, per, gate, leaf, listed = g[2:]
+            expect = {"runDir": (run, want), "jobDir": (job, want / "batch-jobs"), "jobFile": (f, want / "batch-jobs" / "job-1.job.ps1"),
+                      "receipt": (per, want / "batch-01.json"), "gate": (gate, want / "gate.log")}
+            for k, (v, w) in expect.items():
+                if norm(v) != norm(w):
+                    bad.append({"row": name, "field": k, "got": v, "want": str(w)})
+            if leaf != name:
+                bad.append({"row": name, "leaf": leaf})
+            if set(listed.split(",")) != {"batch-jobs", "batch.log", "batch-01.json", "batches.jsonl"}:
+                bad.append({"row": name, "listed": listed})
+            on_disk = sorted(p.relative_to(want).as_posix() for p in want.rglob("*")) if want.is_dir() else None
+            if on_disk != ["batch-01.json", "batch-jobs", "batch-jobs/job-1.job.ps1", "batch.log", "batches.jsonl"]:
+                bad.append({"row": name, "on disk": on_disk})
+        stray = sorted(p.name for p in root.iterdir() if p.name not in {n for n, *_ in rows})
+        stray += sorted(p.name for p in self.case.iterdir() if p.name in {"batch.log", "batch-01.json", "batches.jsonl", "job-1.job.ps1", "batch-jobs"})
+        self.assertEqual(bad, [], f"{len(bad)} wrong: {bad[:6]}\n{out.stdout[-3000:]}{out.stderr[-2000:]}")
+        self.assertEqual(stray, [], "every write lands under its own run dir, nothing beside it or in the process directory")
+        unc = [ln for ln in out.stdout.splitlines() if ln.startswith("UNCENV|")]
+        self.assertEqual(len(unc), 1, out.stdout)
+        self.assertIn("BATCH_USAGE RUN_DIR_NOT_READ_FROM_THIS_LOCATION ", unc[0], "a UNC run dir read from Env: is refused typed before the write")
+
+    def test_deadline_utc_setup_fixtures_hold_under_a_scheduler_pause(self) -> None:
+        # r5 (sol r4b hardening, pass-7 A3 / Grok G4) TIMING SWEEP of the fixture itself: the setup rows stamped the deadline 400 ms ahead of a wall read taken before pwsh
+        # reached the pre-write check, so a pause over 400 ms there turned the row's EXPIRED_IN_SETUP into a (correct) DEADLINE_UTC_PAST and failed it. Each setup-expiry
+        # shape now runs with a pause of 0, 1, 399, 401, 1200 and 2500 ms between the stamp and the block (both sides of the old 400 ms bound) and still reaches its own outcome.
+        shapes = (("jobs", "", None, "run's start"), ("jobs", "$ErrorActionPreference = 'Stop'\n", "occupied", "the setup then failed"),
+                  ("jobs-vanish", "$ErrorActionPreference = 'Stop'\n", None, "the setup then failed"))
+        bad, points = [], 0
+        for pause in (0, 1, 399, 401, 1200, 2500):
+            for k, (spin_on, prelude, pre, want) in enumerate(shapes):
+                points += 1
+                run_dir = self.case / f"pause-{pause}-{k}"
+                if pre == "occupied":
+                    run_dir.mkdir()
+                    (run_dir / "batch-jobs").write_text("not a directory", encoding="utf-8")
+                out = self._run_setup_block(run_dir, ahead_ms=400, spin_on=spin_on, prelude=prelude, pause_ms=pause)
+                lines = [ln for ln in out.stderr.splitlines() if "BATCH_USAGE" in ln]
+                if out.returncode != 2 or len(lines) != 1 or "BATCH_USAGE DEADLINE_UTC_EXPIRED_IN_SETUP " not in lines[0] or want not in lines[0]:
+                    bad.append({"pause_ms": pause, "shape": spin_on, "pre": pre, "rc": out.returncode, "stderr": out.stderr[-300:]})
+        self.assertEqual(points, 18)
+        self.assertEqual(bad, [], f"{len(bad)} of {points} points wrong: {bad[:4]}")
+
+    def test_deadline_utc_setup_expiry_sweep_on_both_clocks(self) -> None:
+        # r2 (adversary-610009d2.json A4) TIMING SWEEP: the setup-expiry rule read ONE wall clock, so a clock stepped back during setup let an expired deadline through. Swept
+        # over the room left at the pre-write check, the true (monotonic) setup time from 0 to 2x that room in 1/20 steps plus one tick either side of it, and a wall-clock step
+        # from -120 s to +120 s in 15 s steps plus one tick either side of 0, on the runner's own Test-DvDeadlinePassed, against an exact integer-tick oracle.
+        src = RUNNER.read_text(encoding="utf-8")
+        start = src.index("function Test-DvDeadlinePassed(")
+        rule = src[start:src.index("\n}\n", start) + 3]
+        failures, points = deadline_setup_expiry_sweep(rule, self.case)
+        self.assertGreater(points, 3000)
+        self.assertEqual(failures, [], f"{len(failures)} of {points} sweep points wrong, first: {failures[:5]}")
+
+    def test_deadline_utc_setup_checks_sit_before_each_later_write_and_read_both_clocks(self) -> None:
+        # r2: the re-checks are where the sweep's rule is applied: when the one setup write fails, and at the recorded start after it; both pass the monotonic elapsed time;
+        # the Stopwatch starts right AFTER the pre-write wall read (adversary-86d0baab.json A2: so it can only under-count, never refuse early); and nothing in the setup reads
+        # Test-Path or deletes.
+        src = RUNNER.read_text(encoding="utf-8")
+        setup = src[src.index("\n$deadlineGiven = $null\n"):src.index("\n$pwshExe = ")]
+        # (r2, adversary-894a1026.json A3: the wall read is now bracketed by two monotonic reads; see the anchor sweep. r3, adversary-65e4787d.json A4: the pre-write check
+        # and every re-check read the greatest wall instant of all the anchor's tries, so a read already past the deadline is never discarded. r4, adversary-3fc7e0c4.json
+        # A1: that instant is checkedWall, each try's read aged from its own bracket. A2: the pre-write check also counts the time since the anchor, on both clocks.)
+        chk_sw = ("\n$dlClock = [Diagnostics.Stopwatch]::StartNew()\n$dlAnchor = Get-DvClockAnchor { $dlClock.Elapsed.Ticks } { [DateTime]::UtcNow } 20 10000\n"
+                  "function Get-DvSinceCheck { return [TimeSpan]::FromTicks($dlClock.Elapsed.Ticks - $dlAnchor.monoTicks) }\n")
+        self.assertEqual(setup.count(chk_sw), 1, "the pre-write wall read is the bracketed anchor")
+        # r6 (adversary-1e1d7a76.json A2): the check reads the wall clock FIRST and the monotonic clock LAST, then compares, so a pause inside it is counted; it runs before
+        # the resolution and again right before the one write. r7 (adversary-ef043158.json A1): every check's wall read is kept (aged from a monotonic read just before
+        # it) in $dlAnchor.checkedWall, the one instant every check compares; see the step-back sweep.
+        self.assertIn("    $m0 = $dlClock.Elapsed.Ticks\n    $wall = [DateTime]::UtcNow\n    Add-DvWallSeen $wall $m0\n    $since = Get-DvSinceCheck\n"
+                      "    return [pscustomobject]@{ wall = $wall; since = $since; passed = (Test-DvDeadlinePassed $deadlineGiven $dlAnchor.checkedWall $since $wall) }\n",
+                      setup, "a check counts the time spent sampling (A2), monotonic clock last, and keeps its wall read (r7 A1)")
+        self.assertIn("    $dlNow = Read-DvDeadlineClocks\n    if ($dlNow.passed) { Stop-Usage \"DEADLINE_UTC_PAST ", setup)
+        self.assertNotIn("$dlCheckedUtc", setup, "no copy of the kept instant that a later read would leave stale")
+        self.assertEqual(setup.count("Assert-DvDeadlineAhead\n"), 2, "the pre-write check runs before the resolution and right before the write")
+        self.assertIn("function Get-DvSinceCheck { return [TimeSpan]::FromTicks($dlClock.Elapsed.Ticks - $dlAnchor.monoTicks) }", setup)
+        self.assertEqual(setup.count("$dlClock = "), 1)
+        self.assertNotIn("$dlClock.Elapsed $", setup, "every re-check counts from the anchor's end, never from the Stopwatch's start")
+        past = setup.index("\nAssert-DvDeadlineAhead\n")
+        # (r5: -RunDir is resolved, and refused unless it is a fully qualified file-system path, inside the same try, before the one write is built from it)
+        mk = setup.index("try {\n    $rdShown = $RunDir -replace '[\\p{C}\\p{Zl}\\p{Zp}]', '?'; $rdProvider = $null; $rdDrive = $null\n"
+                         "    $RunDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDir, [ref]$rdProvider, [ref]$rdDrive)\n"
+                         "    if ($rdProvider.Name -cne 'FileSystem' -or -not [IO.Path]::IsPathFullyQualified($RunDir)) { Stop-DvRunDirUsage \"RUN_DIR_NOT_A_FILE_SYSTEM_PATH ")
+        nk = setup.index("    Assert-DvDeadlineAhead\n    $dlWriteStarted = $true\n    New-Item -ItemType Directory -Force -Path \"Microsoft.PowerShell.Core\\FileSystem::$([IO.Path]::Combine($RunDir, 'batch-jobs'))\" | Out-Null\n")
+        # (r8, adversary-a1cc9796.json A2: the write is proved before the run dir is resolved, inside the same try, so a batch-jobs file in the way is a failed write)
+        # (r11, adversary-b44af20f.json A2, introduced by r8: the proof read the run dir BEFORE the final resolution, so a run dir replaced between the two passed it and every
+        # later consumer joined the replacement. The proof now reads the resolved value, last in the try, and nothing assigns $RunDir after it.)
+        self.assertIn("    $RunDir = (Resolve-Path -LiteralPath \"Microsoft.PowerShell.Core\\FileSystem::$RunDir\").ProviderPath\n"
+                      "    if (-not [IO.Directory]::Exists([IO.Path]::Combine($RunDir, 'batch-jobs'))) { throw \"BATCH_JOBS_NOT_A_DIRECTORY ", setup[nk:])
+        proof = setup.index("    if (-not [IO.Directory]::Exists([IO.Path]::Combine($RunDir, 'batch-jobs'))) { throw \"BATCH_JOBS_NOT_A_DIRECTORY ", nk)
+        self.assertIn(" (a file of that name is in the way)\" }\n}\ncatch {\n", setup[proof:], "the proof is the try's last statement")
+        self.assertIsNone(re.search(r"\$RunDir\s*=(?!=)", setup[proof:]), "nothing re-assigns $RunDir after the proof, so the proved directory is the one every consumer joins")
+        # (r6, adversary-1e1d7a76.json A1: plus the drive-letter form of a \\?\ drive path and the refusal of a run dir this location reads in another provider)
+        # (r7, adversary-8dc21bae.json A1: plus the one GetFullPath canonicalisation of the resolved value)
+        # (r8, adversary-c47aee4a.json A1: plus adopting the re-read's spelling, which differs from the resolved value at most in the drive letter's case)
+        # (r10, hosted CI 49195096843: the canonicalisation is the lexical Get-DvFullPathAsSpelled, its typed refusal, then adopting its value: two lines more)
+        self.assertIn("\n    $RunDir = $rdRead\n    Assert-DvDeadlineAhead\n", setup[mk:nk + 40])
+        self.assertIn("\n    $rdFull = Get-DvFullPathAsSpelled $RunDir\n    if ($null -eq $rdFull) { Stop-DvRunDirUsage \"RUN_DIR_NOT_A_FILE_SYSTEM_PATH ", setup[mk:nk])
+        self.assertEqual(setup[mk:nk].count("\n"), 12, "nothing but the resolution, its refusals and the deadline re-check stands between the try and the write")
+        mk = nk
+        t0 = setup.index("\n$t0 = [DateTime]::UtcNow\n")
+        # (r7, the r6 A2 sibling: the failed-write re-check also reads the wall clock first and the monotonic clock last; see its fake-clock sweep)
+        # (r7, adversary-ef043158.json A2: a failure before the write started is the pre-write refusal, never EXPIRED_IN_SETUP)
+        recheck_fail = setup.index("        if (-not $dlWriteStarted) { Assert-DvDeadlineAhead; throw }\n        $dlFail = Read-DvDeadlineClocks\n        if ($dlFail.passed) {\n", mk)
+        self.assertNotIn("(Get-DvSinceCheck) ([DateTime]::UtcNow)", setup, "no re-check evaluates the monotonic clock before the wall clock")
+        self.assertIn("\n$t0Mono = $dlClock.Elapsed.Ticks ", setup)
+        self.assertIn("\n$t0 = [DateTime]::UtcNow\nAdd-DvWallSeen $t0 $t0Mono\n", setup, "the run start keeps its wall read too (r7 A1)")
+        # (r8, adversary-c47aee4a.json A3: the run start reads the elapsed time once, for its decision and its message; see the message-sample sweep)
+        self.assertIn("\n$t0Since = Get-DvSinceCheck ", setup)
+        recheck_t0 = setup.index("(Test-DvDeadlinePassed $deadlineGiven $dlAnchor.checkedWall $t0Since $t0)")
+        self.assertLess(setup.index(chk_sw), past)
+        self.assertLess(past, mk, "the pre-write check comes before the one write")
+        self.assertLess(mk, recheck_fail, "a failed write is judged against the deadline in its catch")
+        self.assertLess(recheck_fail, setup.index("    throw\n}\n", mk), "and rethrown only with the deadline ahead")
+        self.assertLess(mk, t0)
+        self.assertLess(t0, recheck_t0)
+        self.assertLess(recheck_t0, setup.index("\n$deadline = "), "re-checked at the run start before the deadline is used")
+        for banned in ("Test-Path", "Delete(", "Remove-Item"):
+            self.assertNotIn(banned, setup, f"the setup never decides a removal ({banned})")
+
+    def test_deadline_utc_refusal_is_one_line_whatever_the_value_carries(self) -> None:
+        # adversary-5f1f722f.json A5: only C0 controls were masked, so a U+0085 / U+2028 in the value split the typed refusal across lines
+        for value in ("x\u0085BATCH_USAGE y", "x y", "x​y"):
+            with self.subTest(value=repr(value)):
+                r = self.run_batch(self.specs[:1], "-DeadlineUtc", value)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                lines = [ln for ln in r.stderr.splitlines() if "DEADLINE_UTC" in ln or "BATCH_USAGE" in ln]
+                self.assertEqual(len(lines), 1, repr(r.stderr))
+                self.assertIn("BATCH_USAGE DEADLINE_UTC_UNREADABLE ", lines[0])
+                self.assertFalse(self.run_dir.exists())
+                # r2 (adversary-610009d2.json A5): that filter counted only lines naming DEADLINE_UTC / BATCH_USAGE, so a break before a tail with neither went unseen. The
+                # refusal line (split on the newline Console.WriteLine writes) holds no Unicode line break at all and ends at the value's closing quote.
+                raw = [ln.rstrip("\r") for ln in r.stderr.split("\n") if "BATCH_USAGE" in ln]
+                self.assertEqual(len(raw), 1, repr(r.stderr))
+                self.assertEqual(len(raw[0].splitlines()), 1, "no Unicode line break survives in the refusal: " + repr(raw[0]))
+                self.assertTrue(raw[0].endswith("'"), "the refusal ends at the value's closing quote: " + repr(raw[0]))
+
+    def test_deadline_utc_refusal_holds_no_unicode_line_break(self) -> None:
+        # r2 (adversary-610009d2.json A5): every character Python's str.splitlines() breaks on, each before a tail naming neither code, stays inside the one refusal line
+        for brk in ("\u000b", "\u000c", "\u001c", "\u001d", "\u001e", "\u0085", " ", " "):
+            value = f"x{brk}y"
+            with self.subTest(value=repr(value)):
+                r = self.run_batch(self.specs[:1], "-DeadlineUtc", value)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                raw = [ln.rstrip("\r") for ln in r.stderr.split("\n") if "BATCH_USAGE" in ln]
+                self.assertEqual(len(raw), 1, repr(r.stderr))
+                self.assertEqual(raw[0], "BATCH_USAGE DEADLINE_UTC_UNREADABLE -DeadlineUtc must be an ISO 8601 time with Z or an explicit offset, got 'x?y'", repr(r.stderr))
+                self.assertFalse(self.run_dir.exists())
+
+    def test_deadline_utc_keeps_the_seventh_fraction_digit(self) -> None:
+        # adversary-5f1f722f.json A6: every accepted row carried a 0 in the 7th digit, so dropping it went unseen; a value with one is logged to the tick
+        want = (datetime.now(timezone.utc) + timedelta(seconds=240)).replace(microsecond=0)
+        value = want.strftime("%Y-%m-%dT%H:%M:%S") + ".1234567Z"
+        r = self.run_batch(self.specs[:1], "-DeadlineUtc", value)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f" START_CAP source=explicit capUtc={value} ", (self.run_dir / "batch.log").read_text(encoding="utf-8"))
+
+    def test_deadline_utc_without_an_offset_is_refused_never_read_in_the_host_zone(self) -> None:
+        # RED on aec316cb: an offsetless value was read in this host's local zone and converted, and the batch ran on that instant
+        ahead = datetime.now(timezone.utc) + timedelta(hours=2)
+        for value in (ahead.strftime("%Y-%m-%dT%H:%M:%S"), ahead.strftime("%Y-%m-%dT%H:%M"), ahead.strftime("%Y-%m-%dT%H:%M:%S.%f") + "0"):
+            with self.subTest(value=value):
+                self._assert_refused_before_any_write(value, "DEADLINE_UTC_NO_OFFSET")
+
+    def test_deadline_utc_at_or_before_the_start_is_refused(self) -> None:
+        # RED on aec316cb: a deadline already past was accepted, -RunDir created, and the batch ran to its own DEADLINE / no-room refusal
+        past = datetime.now(timezone.utc) - timedelta(hours=1)
+        for value in (utc_iso(past), past.astimezone(timezone(timedelta(hours=5, minutes=30))).isoformat(timespec="seconds"), "0001-01-01T00:00:00Z"):
+            with self.subTest(value=value):
+                self._assert_refused_before_any_write(value, "DEADLINE_UTC_PAST")
+
+    def test_deadline_utc_blank_is_not_given_and_the_default_deadline_runs(self) -> None:
+        # GUARD: an empty value was "not given" on aec316cb and still is; a whitespace-only one threw there (Parse of "   "), and is now trimmed to "not given" too
+        for value in ("", "   "):
+            with self.subTest(value=value):
+                shutil.rmtree(self.run_dir, ignore_errors=True)
+                r = self.run_batch(self.specs[:1], "-DeadlineUtc", value)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual([b["endReason"] for b in batch_result(r.stdout)["batches"]], ["ALL_LEGS_DONE"], r.stdout)
+                log =(self.run_dir / "batch.log").read_text(encoding="utf-8")
+                self.assertIn(" START_CAP source=", log)
+                self.assertNotIn("START_CAP source=explicit", log, "a blank -DeadlineUtc is not the caller's deadline")
+
+    def test_deadline_utc_with_z_or_an_offset_is_accepted_as_that_instant(self) -> None:
+        # GUARD (green on aec316cb and after): a 'Z' value (the seconds form callers pass, and the 7-digit round-trip form ToString('o') writes) and a +05:30 offset are accepted
+        # and the run's deadline is that exact UTC instant
+        want = (datetime.now(timezone.utc) + timedelta(seconds=240)).replace(microsecond=0)
+        for value in (utc_iso(want), want.strftime("%Y-%m-%dT%H:%M:%S.%f") + "0Z", want.astimezone(timezone(timedelta(hours=5, minutes=30))).isoformat(timespec="seconds"),
+                      want.astimezone(timezone(timedelta(hours=-6))).isoformat(timespec="seconds")):
+            with self.subTest(value=value):
+                shutil.rmtree(self.run_dir, ignore_errors=True)
+                r = self.run_batch(self.specs[:1], "-DeadlineUtc", value)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual([b["endReason"] for b in batch_result(r.stdout)["batches"]], ["ALL_LEGS_DONE"], r.stdout)
+                self.assertEqual(self._explicit_cap(), want, value)
+                self.assertIn(f" START_CAP source=explicit capUtc={want.strftime('%Y-%m-%dT%H:%M:%S')}.0000000Z ", (self.run_dir / "batch.log").read_text(encoding="utf-8"), value)
+
+    def test_deadline_utc_padded_with_whitespace_is_trimmed_then_read(self) -> None:
+        # the trim comes first: a valid 'Z' value with leading / trailing blanks is that instant, never a refusal
+        want = (datetime.now(timezone.utc) + timedelta(seconds=240)).replace(microsecond=0)
+        r = self.run_batch(self.specs[:1], "-DeadlineUtc", f"  {utc_iso(want)}\t")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self._explicit_cap(), want)
 
 
 if __name__ == "__main__":
