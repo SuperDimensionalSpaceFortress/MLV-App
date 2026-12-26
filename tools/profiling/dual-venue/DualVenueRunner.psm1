@@ -4849,8 +4849,9 @@ function Get-DvLegSpecShapeRefusal {
     if ($null -ne $genArgsProp) {
         foreach ($switchName in $script:GeneratorArgsBooleanSwitches) {
             $switchProp = $genArgsProp.Value.PSObject.Properties[$switchName]
-            # GUI-SMOKE-EARLY-PLAY-SWITCH-1 (adversary pass 1 on 5fce5154, A7): PowerShell finds a member in any case, the schema does not, so `EarlyPlay` armed a leg the schema refuses
-            if ($null -ne $switchProp -and -not [string]::Equals($switchProp.Name, $switchName, [StringComparison]::Ordinal)) {
+            # GUI-SMOKE-EARLY-PLAY-SWITCH-1 (adversary pass 1 on 5fce5154, A7): PowerShell finds a member in any case, the schema does not, so `EarlyPlay` armed a leg the schema refuses.
+            # The older switches keep their reading (test_r4_a_member_the_contract_reads_is_spelled_exactly pins it)
+            if ($switchName -ceq 'earlyPlay' -and $null -ne $switchProp -and -not [string]::Equals($switchProp.Name, $switchName, [StringComparison]::Ordinal)) {
                 return "generatorArgs.$($switchProp.Name) must be spelled $switchName, as the schema does"
             }
             if ($null -ne $switchProp -and $switchProp.Value -isnot [bool]) {

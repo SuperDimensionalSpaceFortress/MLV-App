@@ -6594,9 +6594,8 @@ class EarlyPlayLegSpecTests(unittest.TestCase):
                  ("true with forceLookAssist false", self.with_args(pace, forceLookAssist=False, earlyPlay=True), "needs Look Assist on"),
                  ("true with Look Assist disabled", self.with_args(pace, disableLookAssist=True, earlyPlay=True), "needs Look Assist on"),
                  ("true on a look leg with Look Assist disabled", self.with_args(look, disableLookAssist=True, earlyPlay=True), "needs Look Assist on")]
-        # adversary pass 1 on 5fce5154, A7: PowerShell finds a member in any case, the schema does not; one check covers every switch of the list
-        cases += [(f"{key} spelled another way", self.with_args(pace, **{key: True}), f"generatorArgs.{key} must be spelled {key[0].lower() + key[1:]}")
-                  for key in ("EarlyPlay", "Unpaced", "PresentTrace")]
+        # adversary pass 1 on 5fce5154, A7: PowerShell finds a member in any case, the schema does not
+        cases += [(f"{key} spelled another way", self.with_args(pace, **{key: True}), f"generatorArgs.{key} must be spelled earlyPlay") for key in ("EarlyPlay", "earlyplay")]
         cases += [(f"{bad!r} on a look leg", self.with_args(look, earlyPlay=bad), "generatorArgs.earlyPlay must be JSON true or false") for bad in ("true", "", 1, 0, None)]
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "specs.json"
