@@ -51,10 +51,10 @@ REAL_EXPORT_RECEIPT = {"schema": "mlv-app/dual-venue-receipt/v1", "scale": None,
                                   "files": None, "stages": None, "problems": [], "containmentAdvisory": [], "verdict": "PASS"}}
 
 
-def run_ps(body: str) -> subprocess.CompletedProcess:
+def run_ps(body: str, timeout: int = 120) -> subprocess.CompletedProcess:
     script = f"$ErrorActionPreference = 'Stop'; Import-Module '{MODULE}' -Force -DisableNameChecking; " + body
     return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
-                          capture_output=True, text=True, creationflags=_NO_WINDOW, timeout=120)
+                          capture_output=True, text=True, creationflags=_NO_WINDOW, timeout=timeout)
 
 
 # The stalled-read controls move the module's OWN clocks at the exact point under test. Nothing sleeps against a short end, so a slow runner can neither time a read out nor let
@@ -62,10 +62,12 @@ def run_ps(body: str) -> subprocess.CompletedProcess:
 #   result-read       after the second bounded read (result.json) answered, before Read-VenueFileBytesBounded judges the answer against -EndUtc
 #   classify-result   right before the last end check of a playback standing
 #   classify-receipt  right before the end check of the export exemption
-# 'utc' steps the wall clock forward (VenueTestUtcStepSec). 'stopwatch' makes Get-VenueLegHostLoad's own read stopwatch show that many seconds (classify points only).
+# 'utc' steps the wall clock forward (VenueTestUtcStepSec). 'stopwatch' makes Get-VenueLegHostLoad's own read stopwatch show that many seconds (classify points only); a budget
+# given with it becomes the call's read budget at that same point, so a short budget is judged without any real read having to fit in it.
 _MOVE_CLOCK = (
     "if ($script:hookClock -eq 'utc') { $script:VenueTestUtcStepSec = $script:hookSec } "
-    "else { Set-Variable -Scope 1 -Name readClock -Value ([pscustomobject]@{ Elapsed = [TimeSpan]::FromSeconds($script:hookSec) }) }"
+    "else { Set-Variable -Scope 1 -Name readClock -Value ([pscustomobject]@{ Elapsed = [TimeSpan]::FromSeconds($script:hookSec) }); "
+    "if ($null -ne $script:hookBudget) { Set-Variable -Scope 1 -Name budgetSec -Value ([double]$script:hookBudget) } }"
 )
 CLOCK_HOOKS = (
     "& (Get-Module VenueChain) { "
@@ -78,8 +80,8 @@ CLOCK_HOOKS = (
     "function script:ConvertFrom-VenueSmokeHostLoad { $o = & $script:realSmokeHostLoad @args; if ($script:hookAt -eq 'classify-result') { " + _MOVE_CLOCK + " }; $o }; "
     "function script:Test-VenueReceiptIsExportLeg { $o = & $script:realExportLeg @args; if ($script:hookAt -eq 'classify-receipt') { " + _MOVE_CLOCK + " }; $o } "
     "}; "
-    "function Set-Hook($at, $clock, $sec) { & (Get-Module VenueChain) { param($a, $c, $s) "
-    "$script:hookAt = $a; $script:hookClock = $c; $script:hookSec = $s; $script:hookReads = @(); $script:VenueTestUtcStepSec = 0 } $at $clock $sec }; "
+    "function Set-Hook($at, $clock, $sec, $budget = $null) { & (Get-Module VenueChain) { param($a, $c, $s, $b) "
+    "$script:hookAt = $a; $script:hookClock = $c; $script:hookSec = $s; $script:hookBudget = $b; $script:hookReads = @(); $script:VenueTestUtcStepSec = 0 } $at $clock $sec $budget }; "
 )
 # No read in those tests can time out (run_ps kills the process at 120 s, and every read has 600 s and an end an hour out); a moved clock of 7200 s is past both.
 FAR_BUDGET = "-ReadTimeoutSec 600"
@@ -942,9 +944,9 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
                 CLOCK_HOOKS +
                 f"$a = {play}; Write-Output ('A=' + $a.state + '/' + $a.provisional); "
                 f"$x = {export}; Write-Output ('X=' + $x.state + '/' + $x.applies); "
-                "Set-Hook 'classify-result' 'stopwatch' 7200; "
+                "Set-Hook 'classify-result' 'stopwatch' 2.2 1.5; "   # the input's short budget, 0.7 s past it
                 f"$b = {play}; Write-Output ('B=' + $b.state + '/' + $b.provisional); Write-Output ('BWHY=' + $b.reason); "
-                "Set-Hook 'classify-receipt' 'stopwatch' 7200; "
+                "Set-Hook 'classify-receipt' 'stopwatch' 2.2 1.5; "
                 f"$y = {export}; Write-Output ('Y=' + $y.state + '/' + $y.applies); Write-Output ('YWHY=' + $y.reason)")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
@@ -961,11 +963,14 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
 
     def test_the_end_checks_after_a_read_refuse_only_past_their_own_end(self) -> None:
         # The three end checks the tests above drive, each swept to both sides of its end on the module's own clocks (no sleep): the standing is kept up to the end and refused past it.
-        # A UTC end is 3600 s out (3000 s stepped is inside it by more than run_ps lets a process live, 3601 s is past it whatever the call itself took); the read budget is 600 s
-        # and the check is strictly past it. One process per check: run_ps gives each 120 s for its at most 12 reads, so reads that each take several seconds still finish.
+        # The UTC points freeze the module's wall clock, so the seconds left are exactly 3600 less the step: nothing left is already past. The stopwatch points are (read budget,
+        # elapsed): the budget itself is still inside, 1 ms more is not, at the 600 s of the reads and at a short 1.5 s (no grace period, no floor under a short budget).
+        # One process per check, each allowed 300 s for its at most 12 reads.
         import hashlib
-        utc_points = ((0, False), (6, False), (3000, False), (3601, True), (7200, True))
-        watch_points = ((0, False), (599, False), (600, False), (600.001, True), (601, True), (7200, True))
+        utc_points = tuple((None, step, past) for step, past in ((0, False), (3599.999, False), (3600, True), (3600.001, True), (3600.25, True), (7200, True)))
+        watch_points = ((600, 0, False), (600, 600, False), (600, 600.001, True), (1.5, 1.5, False), (1.5, 1.501, True), (1.5, 2.2, True))
+        freeze = ("$now = [DateTime]::UtcNow; & (Get-Module VenueChain) { param($n) $script:frozenNow = $n; "
+                  "$script:VenueTestUtcNowScript = { $script:frozenNow } } $now; ")
         file_reason = "an answer seen after the caller's absolute end"
         late_reason = "classified after the caller's absolute end or its read budget"
         checks = (("result-read", "utc", "playback", utc_points, file_reason),
@@ -980,14 +985,15 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
             paths = {"playback": self.write_leg(Path(d), rid, {"receiptId": rid, "outcome": "PASS", "evidence": {"resultJsonSha256": sha}}, {"hostLoad": QUIET}),
                      "export": self.write_leg(Path(d), "realexp-4", REAL_EXPORT_RECEIPT, None)}
             for at, clock, leg, points, reason in checks:
-                body, expected = [CLOCK_HOOKS], {}
-                end = FAR_END if clock == "utc" else ""
-                for sec, past in points:
-                    key = f"{at}/{clock}/{sec}"
+                body, expected = [CLOCK_HOOKS, freeze if clock == "utc" else ""], {}
+                end = "-CallDeadlineUtc ($now.AddSeconds(3600))" if clock == "utc" else ""
+                for budget, sec, past in points:
+                    key = f"{at}/{clock}/{budget}/{sec}"
                     expected[key] = ("unknown", reason) if past else ("quiet" if leg == "playback" else "not-applicable", "")
-                    body.append(f"Set-Hook '{at}' '{clock}' {sec}; $s = Get-VenueLegHostLoad -ReceiptPath '{paths[leg]}' -PlannedLegType '{leg}' {FAR_BUDGET} {end}; "
+                    given = "$null" if budget is None else budget
+                    body.append(f"Set-Hook '{at}' '{clock}' {sec} {given}; $s = Get-VenueLegHostLoad -ReceiptPath '{paths[leg]}' -PlannedLegType '{leg}' {FAR_BUDGET} {end}; "
                                 f"Write-Output ('{key}=' + $s.state + '|' + $s.reason); ")
-                p = run_ps("".join(body))
+                p = run_ps("".join(body), timeout=300)
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
                 self.assertEqual(sorted(got), sorted(expected), p.stdout)
