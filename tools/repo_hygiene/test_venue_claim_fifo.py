@@ -61,11 +61,23 @@ TICKET_READ_LIMIT_SEC = 5.0
 
 
 def read_one_ticket(ticket_dir: Path, context=lambda: "", limit_sec: float = TICKET_READ_LIMIT_SEC, clock=time.monotonic, sleep=time.sleep, read=lambda f: f.read_text(encoding="utf-8")) -> dict:
-    """The one ticket in ticket_dir."""
-    files = list(ticket_dir.glob("*.ticket.json")) if ticket_dir.exists() else []
-    if len(files) != 1:
-        raise AssertionError(f"one cooldown ticket expected, found {files}\n{context()}")
-    return json.loads(read(files[0]))
+    """The one ticket in ticket_dir, whose live owner may be replacing it (a heartbeat): Windows can refuse that one read. Listed and read again, every 50 ms, only on a sharing violation or on a file gone
+    since the listing; it gives up with that error once a read that started at or past limit_sec was refused. Everything else is raised at once, broken JSON too (the writer publishes with a move)."""
+    end = clock() + limit_sec
+    while True:
+        last = clock() >= end
+        files = list(ticket_dir.glob("*.ticket.json")) if ticket_dir.exists() else []
+        if len(files) != 1:
+            raise AssertionError(f"one cooldown ticket expected, found {files}\n{context()}")
+        try:
+            text = read(files[0])
+        except (PermissionError, FileNotFoundError) as exc:
+            # open() reports a sharing violation as errno 13 with NO winerror (it goes through the C runtime); a Win32 call gives 5 or 32
+            if last or (isinstance(exc, PermissionError) and getattr(exc, "winerror", None) not in (None, 5, 32)):
+                raise
+        else:
+            return json.loads(text)
+        sleep(max(0.0, min(0.05, end - clock())))
 
 
 @requires_windows_pwsh
