@@ -773,7 +773,10 @@ class HeavySetTests(unittest.TestCase):
         self.assertEqual(re.findall(r"(?m)^\s+if:.*$", plain),
                          ["    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}"])
         self.assertNotRegex(plain, r"--heavy-part\s+(?!\$\{\{ matrix\.part \}\})")
-        self.assertIn("    runs-on: windows-latest\n", job)
+        self.assertIn(
+            "    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_RUNS_ON != '' && fromJSON(vars.CI_RUNS_ON) || 'windows-latest' }}\n",
+            job,
+        )
 
     def test_the_shard_job_never_runs_a_heavy_part(self) -> None:
         self.assertNotIn("--heavy-part", _windows_shard_job())

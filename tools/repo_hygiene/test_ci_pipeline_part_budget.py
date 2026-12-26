@@ -1779,7 +1779,7 @@ class PartJobStructureTests(unittest.TestCase):
         for label, job in (
             ("job name only", self.part_job.replace(job_name, "    name: Windows Product Oracles part\n", 1).replace(env_anchor, env_anchor + hidden, 1)),
             ("artifact only", self.part_job.replace(UPLOAD_NAME, "          name: shared\n", 1).replace(env_anchor, env_anchor + hidden, 1)),
-            ("job name moved down", self.part_job.replace(job_name, "", 1).replace("    runs-on: windows-latest\n", "    runs-on: windows-latest\n" + job_name, 1)),
+            ("job name moved down", self.part_job.replace(job_name, "", 1).replace("    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_RUNS_ON != '' && fromJSON(vars.CI_RUNS_ON) || 'windows-latest' }}\n", "    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_RUNS_ON != '' && fromJSON(vars.CI_RUNS_ON) || 'windows-latest' }}\n" + job_name, 1)),
             ("artifact name under path", self.part_job.replace(UPLOAD_NAME, "          name: shared\n", 1).replace(
                 "          path: |\n", "          path: |\n            " + UPLOAD_NAME.strip() + "\n", 1)),
             ("guard line nested", self.part_job.replace(

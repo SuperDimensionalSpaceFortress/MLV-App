@@ -191,7 +191,7 @@ jobs:
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
     if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
-    runs-on: windows-latest
+    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_RUNS_ON != '' && fromJSON(vars.CI_RUNS_ON) || 'windows-latest' }}
     # One Windows runner took 39-61 min for the whole suite (73.5 min on PR #225, cap 75).
     # Shards 1-7 each run a seventh of the unittest classes, weighted by measured seconds
     # (about 9.5 min of tests), and shard 8 runs the pytest guardrails plus the remaining
@@ -297,7 +297,7 @@ jobs:
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
     if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
-    runs-on: windows-latest
+    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_RUNS_ON != '' && fromJSON(vars.CI_RUNS_ON) || 'windows-latest' }}
     # About 15-20 min measured; 45 leaves more than 2x for runner variance.
     timeout-minutes: 45
     steps:
@@ -334,7 +334,7 @@ jobs:
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
     if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
-    runs-on: windows-latest
+    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_RUNS_ON != '' && fromJSON(vars.CI_RUNS_ON) || 'windows-latest' }}
     # About 10-15 min expected per part after splitting the 4 files 2+2; 45 leaves >3x for variance.
     timeout-minutes: 45
     strategy:
@@ -389,7 +389,7 @@ jobs:
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
     if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
-    runs-on: windows-latest
+    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_RUNS_ON != '' && fromJSON(vars.CI_RUNS_ON) || 'windows-latest' }}
     # About 20 min expected (18 min of tests plus setup); 45 leaves more than 2x for runner variance, the
     # same cap as the other split-out coordination jobs.
     timeout-minutes: 45
@@ -433,7 +433,7 @@ jobs:
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
     if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
-    runs-on: windows-latest
+    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_RUNS_ON != '' && fromJSON(vars.CI_RUNS_ON) || 'windows-latest' }}
     # About 10-19 min expected per part after splitting the 2 files across 2 matrix runners; 45 leaves >2x for variance.
     timeout-minutes: 45
     strategy:
@@ -493,7 +493,7 @@ jobs:
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
     if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}
-    runs-on: windows-latest
+    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_RUNS_ON != '' && fromJSON(vars.CI_RUNS_ON) || 'windows-latest' }}
     # The shard job's cap and budget: each part is expected at about 16-18 min including setup.
     timeout-minutes: 50
     strategy:
@@ -588,7 +588,7 @@ jobs:
     name: Windows Product Oracles part ${{ matrix.part }}/8
     needs: protected-check-route
     if: ${{ always() && !cancelled() }}
-    runs-on: windows-latest
+    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_RUNS_ON != '' && fromJSON(vars.CI_RUNS_ON) || 'windows-latest' }}
     # PRODUCT-ORACLES-PART-TIMEOUT-HEADROOM-1: at 3 parts, the 14 newest green merge_group runs
     # (47368969657 back to 46833990684, 2026-12-02..04, 42 part jobs) took 21.6-58.7 min a part,
     # median about 40 min, and 4 jobs ran over 45 min (the slowest 1.3 min under this cap). The
@@ -1210,7 +1210,7 @@ jobs:
     name: Windows GUI Pilot
     needs: protected-check-route
     if: ${{ always() && !cancelled() }}
-    runs-on: windows-latest
+    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_RUNS_ON != '' && fromJSON(vars.CI_RUNS_ON) || 'windows-latest' }}
     timeout-minutes: 60
 
     defaults:
@@ -1357,7 +1357,7 @@ jobs:
     # gate leaves it red, never skipped).
     needs: windows-dispatch-order
     if: ${{ always() }}
-    runs-on: windows-latest
+    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_RUNS_ON != '' && fromJSON(vars.CI_RUNS_ON) || 'windows-latest' }}
     timeout-minutes: 30
 
     defaults:
