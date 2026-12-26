@@ -44,6 +44,8 @@ ROOT = Path(__file__).resolve().parents[2]
 DV = ROOT / "tools" / "profiling" / "dual-venue"
 # STAGE_NIGHTLY_DRIVER lets the red-first run point the SAME tests at a fixture driver (the copied pre-card behaviour); CI never sets it.
 DRIVER = Path(os.environ.get("STAGE_NIGHTLY_DRIVER") or (DV / "Invoke-VenueStageNightly.ps1"))
+# STAGE_NIGHTLY_BASELINE: the same for the Invoke-VenueBaseline.ps1 copy of the bounded-read helper (BoundedWaitFromLaunchSweepTests); CI never sets it.
+BASELINE = Path(os.environ.get("STAGE_NIGHTLY_BASELINE") or (DV / "Invoke-VenueBaseline.ps1"))
 REUSE_MODULE = DV / "VenueStageReuse.psm1"
 PWSH = shutil.which("pwsh")
 requires_windows_pwsh = unittest.skipIf(PWSH is None or sys.platform != "win32", "needs pwsh on Windows")
@@ -160,7 +162,7 @@ exit 0
 """
 
 # um-run.ps1 stand-in: the agent is simulated in-process. A JobId whose outbox result exists is refused exactly as UmRunDrop refuses it (UMRUN_JOBID_IN_USE).
-# FAKE_UMRUN_<DLLPAIR|STAGE|SMOKE>: ok (default) | unresolved | retracted | fail | wrongcache (stage only: STAGE_OK, but the cache keeps other bytes) | inuse | inuse-all.
+# FAKE_UMRUN_<DLLPAIR|STAGE|SMOKE>: ok (default) | unresolved | retracted | fail | wrongcache (stage only: STAGE_OK, but the cache keeps other bytes) | inuse | inuse-all | movedenied | metaverify | noheartbeat | tokenprefix.
 # The line also records the other two waits, the notAfterUtc the drop would write (LEASE-NOT-AFTER-SINGLE-LEG-SUBMITTERS-1; empty = none) and when it was
 # called. LEASE-NOT-AFTER-SUBMITTER-DEADLINE-TIMING-1 r2: for the drop-relative form it computes that value the way UmRunDrop.psm1 does, min(now + budget,
 # cap), refusing a passed cap (UMRUN_NOT_AFTER_CAP_PASSED, also forced by FAKE_UMRUN_<kind>=cappassed), and records the budget and cap it was handed.
@@ -199,6 +201,10 @@ if ($mode -eq 'unresolved') { throw "UNRESOLVED: $JobId was claimed by the agent
 if ($mode -eq 'retracted') { throw "RETRACTED: $JobId reached its queue wait ceiling (fixture); not a failure, retry with a new -JobId if desired" }
 if ($mode -eq 'cappassed') { throw "UMRUN_NOT_AFTER_CAP_PASSED -NotAfterCapUtc '$NotAfterCapUtc' is not later than now (fixture); nothing was placed" }
 if ($mode -eq 'placementstall') { throw "UMRUN_NOT_AFTER_PLACEMENT_STALL 300 s passed between the not-after clock read and the job's rename, more than 15 s on each of 4 reads (fixture); the job was not made visible" }
+if ($mode -eq 'movedenied') { throw "UMRUN_MOVE_ACCESS_DENIED source=$ScriptPath.repub destination=$AgentShare\inbox\$JobId.meta.json attempts=6 cause=another handle holds the destination open probe=OPEN_SHARING_VIOLATION (fixture)" }
+if ($mode -eq 'metaverify') { throw "UMRUN_JOB_METADATA_VERIFY_FAILED $JobId.meta.json did not round-trip to the share (not-after re-publish) (fixture)" }
+if ($mode -eq 'noheartbeat') { throw "No agent heartbeat at $AgentShare (fixture)" }
+if ($mode -eq 'tokenprefix') { throw "UMRUN_MOVE_ACCESS_DENIED_CACHE_MISS $JobId is a different refusal that only starts with the same letters (fixture)" }
 $code = 0
 if ($mode -eq 'fail') { $code = 5; $out = 'RESULT=STAGE_FAILED STEP=fixture EXIT=5' }
 elseif ($kind -eq 'DLLPAIR') {
@@ -605,6 +611,60 @@ class VenueStageNightlyTests(unittest.TestCase):
         self.assert_exit(p, "SHARE_UNREACHABLE")
         self.assertIn("the share stalled while the job was being placed; the job was never made visible, nothing was submitted", p.stdout + p.stderr)
         self.assertIn("UMRUN_NOT_AFTER_PLACEMENT_STALL", p.stdout + p.stderr)
+
+    def test_a_move_the_drop_refuses_after_its_retries_is_a_typed_nothing_submitted_exit(self) -> None:
+        # NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1: UMRUN_MOVE_ACCESS_DENIED (UmRunDrop's not-after re-publish Move, refused past its retry budget) is thrown before the
+        # job's own rename, so the job was never visible: SHARE_UNREACHABLE like the placement stall, never the step's generic failure (STAGE_FAILED)
+        p = self.run_driver(env={"FAKE_UMRUN_STAGE": "movedenied"})
+        self.assert_exit(p, "SHARE_UNREACHABLE")
+        self.assertIn("the share refused the job's metadata move; the job was never made visible, nothing was submitted", p.stdout + p.stderr)
+        self.assertIn("UMRUN_MOVE_ACCESS_DENIED", p.stdout + p.stderr)
+        self.assertIn("cause=another handle", p.stdout + p.stderr)
+
+    def test_job_metadata_the_drop_could_not_verify_is_a_typed_nothing_submitted_exit(self) -> None:
+        # NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1: UMRUN_JOB_METADATA_VERIFY_FAILED (the meta.json did not round-trip, or its re-publish temporary changed) is thrown
+        # before the job's own rename too: SHARE_UNREACHABLE with the job never visible, never the step's generic failure
+        p = self.run_driver(env={"FAKE_UMRUN_STAGE": "metaverify"})
+        self.assert_exit(p, "SHARE_UNREACHABLE")
+        self.assertIn("the share did not hold the job's metadata intact; the job was never made visible, nothing was submitted", p.stdout + p.stderr)
+        self.assertIn("UMRUN_JOB_METADATA_VERIFY_FAILED", p.stdout + p.stderr)
+
+    def test_every_share_unreachable_um_run_refusal_asks_the_share_root_first(self) -> None:
+        # NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1 adversary A1: every SHARE_UNREACHABLE exit goes through Stop-ShareUnreachable (a bounded read of the share ROOT; an
+        # access-denied root prints the typed `SHARE_ACCESS_DENIED <root>` line first, then exits 41). The new move-denied and metadata-verify lines, and the two
+        # um-run refusals beside them (placement stall, no heartbeat), used to call Stop-Nightly directly and skipped it. -TestShareRootProbe is a scriptblock, which
+        # -File cannot bind, so a wrapper script passes it.
+        wrapper = self.stubs / "driver-denied-root.ps1"
+        wrapper.write_text("& '" + str(DRIVER).replace("'", "''") + "' @args -TestShareRootProbe { throw [System.UnauthorizedAccessException]::new('Access to the path is denied.') }\n"
+                           "exit $LASTEXITCODE\n", encoding="utf-8")
+        for mode in ("movedenied", "metaverify", "placementstall", "noheartbeat"):
+            with self.subTest(mode=mode):
+                p = subprocess.run(self.args(driver=wrapper), capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL,
+                                   env={**os.environ, "FAKE_CALLS": str(self.calls_log), "FAKE_SHA": SHA, "FAKE_UMRUN_STAGE": mode})
+                self.assert_exit(p, "SHARE_UNREACHABLE")
+                self.assertRegex(p.stdout, r"(?m)^SHARE_ACCESS_DENIED \S", p.stdout + p.stderr)
+                self.assertIn("access denied, not a missing share", p.stdout)
+
+    def test_a_longer_refusal_token_that_only_starts_like_a_mapped_one_is_not_mapped(self) -> None:
+        # NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1 adversary A3: the mapped refusals match their whole token, not a prefix, so UMRUN_MOVE_ACCESS_DENIED_CACHE_MISS (some
+        # other refusal) keeps the step's generic failure instead of being read as a share refusal with the job never visible
+        p = self.run_driver(env={"FAKE_UMRUN_STAGE": "tokenprefix"})
+        self.assert_exit(p, "STAGE_FAILED")
+        self.assertNotIn("never made visible", p.stdout + p.stderr)
+
+    def test_the_work_dir_is_this_runs_own_venue_and_process(self) -> None:
+        # NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1 r7 (adversary pass 14 A5 on 9f176f84, pass 13 A6): the venue mutexes admit one run per venue, so two venues
+        # staging one sha in the same UTC second shared runs\<utc>-<sha12>: one generator replaced the other's job file and log. RED on 9f176f84: the leaf was
+        # <utc>-<sha12>. Now it also carries the venue and the driver's own process id (the process this test started: pwsh -File runs the driver in it).
+        e = {**os.environ, "FAKE_CALLS": str(self.calls_log), "FAKE_SHA": SHA}
+        proc = subprocess.Popen(self.args("-Venue", "bachelor"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=e, stdin=subprocess.DEVNULL)
+        out, err = proc.communicate(timeout=300)
+        self.assertEqual(proc.returncode, 0, out + err)
+        dirs = [d.name for d in (self.build_root / "runs").iterdir()]
+        self.assertEqual(len(dirs), 1, dirs)
+        # r8 fix iteration 1 (adversary pass 17 A7 on c0cc74f1): and a per-invocation nonce (two runspaces of one process). RED on c0cc74f1: no nonce.
+        self.assertRegex(dirs[0], rf"^\d{{8}}T\d{{6}}Z-{S12}-bachelor-p{proc.pid}-[0-9a-f]{{8}}$")
+        self.assertIn(str(self.build_root / "runs" / dirs[0]), out)
 
     # ---------------------------------------------------------------- the owner-footage gate: side files are the build package, never anything else
     def test_side_files_are_only_this_shas_build_package_under_the_build_root(self) -> None:
@@ -1988,6 +2048,684 @@ class StageNotAfterTypedExitTests(unittest.TestCase):
 
 
 @requires_windows_pwsh
+class BoundedProbePausedParentTests(unittest.TestCase):
+    """NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1 r2 (adversary A1/A2 on 9ea78623, RED first): the bounded share probes, lifted out of the driver as they are, with a
+    PAUSED PARENT (the process descheduled between two lines) injected as a sleep right after one exact line of the lifted text. No long real sleeps.
+    A1: Invoke-Bounded launched its worker before it re-read the cap, so a pause between Stop-ShareUnreachable's $rbSec sample and the launch started a probe past
+    the total deadline (Invoke-Child the same between its $remain sample and Process.Start). A2: the answer was accepted on the total cap only, so a root answer
+    seen after -ProbeTimeoutSec (the parent paused after the launch) still printed SHARE_ACCESS_DENIED. Invoke-VenueBaseline.ps1 carries the same helper."""
+
+    RB_LINE = "$rbSec = [Math]::Min([int]$ProbeTimeoutSec, [int](Get-RemainingSec))"
+    LAUNCH_LINE = "$async = $ps.BeginInvoke()"
+    REMAIN_LINE = "    $remainSec = (Get-NightlyLeftSec)\n"
+    BASELINE = DV / "Invoke-VenueBaseline.ps1"
+    PRELUDE = (
+        "$ErrorActionPreference = 'Stop'\n"
+        "New-Module -Name VenueChain -ScriptBlock { $script:VenueAbandonedReads = 0; function Get-VenueAbandonedReads { $script:VenueAbandonedReads }; "
+        "Export-ModuleMember -Function Get-VenueAbandonedReads } | Import-Module\n"
+        "$script:Sw = [Diagnostics.Stopwatch]::StartNew(); $script:BudgetSec = 3600.0\n"
+        "function Get-NightlyLeftSec { $script:BudgetSec - $script:Sw.Elapsed.TotalSeconds }\n"
+        "function Get-RemainingSec { [int][Math]::Floor((Get-NightlyLeftSec)) }\n"
+        "function Stop-Nightly([string]$Reason, [string]$Detail = '', [string[]]$Verbatim = @()) { throw ('STOP|' + $Reason + '|' + $Detail + '|' + ($Verbatim -join ',')) }\n"
+    )
+
+    @staticmethod
+    def lift(path: Path, name: str) -> str:
+        text = path.read_text(encoding="utf-8")
+        start = text.index(f"function {name}(")
+        return text[start:text.index("\n}\n", start) + 3]
+
+    def inject(self, fn: str, line: str, pause_ms: int) -> str:
+        # the paused parent: the lifted text with a sleep right after ONE exact line (the first one, when the fix samples the same line again later)
+        self.assertIn(line, fn)
+        return fn.replace(line, line.rstrip("\n") + f"; Start-Sleep -Milliseconds {pause_ms}" + ("\n" if line.endswith("\n") else ""), 1)
+
+    def run_ps(self, script: str) -> str:
+        p = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120,
+                           stdin=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return p.stdout
+
+    def root_probe(self, left_sec: float, probe_timeout_sec: int, rb_pause_ms: int = 0, launch_pause_ms: int = 0) -> tuple[str, str]:
+        bounded = self.lift(DRIVER, "Invoke-Bounded")
+        stop = self.lift(DRIVER, "Stop-ShareUnreachable")
+        if launch_pause_ms:
+            bounded = self.inject(bounded, self.LAUNCH_LINE, launch_pause_ms)
+        if rb_pause_ms:
+            stop = self.inject(stop, self.RB_LINE, rb_pause_ms)
+        script = (self.PRELUDE
+                  + f"$shareRootModule = '{psq(DV.parent / 'ShareRootAccess.psm1')}'; $share = '\\\\nowhere\\share'; $ProbeTimeoutSec = {probe_timeout_sec}\n"
+                  "$TestShareRootProbe = { throw [System.UnauthorizedAccessException]::new('Access to the path is denied.') }\n"
+                  + bounded + stop
+                  + f"$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + {left_sec}\n"
+                  "$s = ''; try { Stop-ShareUnreachable 'probe detail' } catch { $s = [string]$_.Exception.Message }\n"
+                  "[Console]::Out.WriteLine('RESULT ' + $s); [Console]::Out.WriteLine('ABANDONED ' + (Get-VenueAbandonedReads)); [Environment]::Exit(0)\n")
+        out = self.run_ps(script)
+        result = re.search(r"(?m)^RESULT (.*)$", out)
+        abandoned = re.search(r"(?m)^ABANDONED (\d+)", out)
+        self.assertIsNotNone(result, out)
+        self.assertIsNotNone(abandoned, out)
+        return result.group(1).rstrip("\r"), abandoned.group(1)
+
+    def test_a1_a_root_probe_is_never_launched_once_a_pause_spent_the_cap(self) -> None:
+        # 1.6 s left at the $rbSec sample (a 1 s probe), then the parent pauses 2 s: the cap has passed when the worker would start. RED on 9ea78623: the worker
+        # was started (and then abandoned, counted) past the deadline. Fixed: what is left is read again right before the launch, and nothing starts.
+        result, abandoned = self.root_probe(left_sec=1.6, probe_timeout_sec=5, rb_pause_ms=2000)
+        self.assertEqual(result, "STOP|SHARE_UNREACHABLE|probe detail|")
+        self.assertEqual(abandoned, "0", "no worker was launched past the total deadline")
+
+    def test_a2_a_root_answer_seen_after_the_probe_bound_supplies_no_access_denied_line(self) -> None:
+        # a 3 s probe, the cap far away; the parent pauses 4 s right after the launch, the worker answers ACCESS_DENIED inside that pause. RED on 9ea78623: the
+        # handle was signaled, the total cap was not passed, so SHARE_ACCESS_DENIED was printed from an answer seen past -ProbeTimeoutSec.
+        result, _ = self.root_probe(left_sec=3600, probe_timeout_sec=3, launch_pause_ms=4000)
+        self.assertEqual(result, "STOP|SHARE_UNREACHABLE|probe detail|")
+
+    def test_a_root_answer_inside_its_bound_still_prints_the_typed_line(self) -> None:
+        # the control for both: no pause, the denied root is typed as before
+        result, abandoned = self.root_probe(left_sec=3600, probe_timeout_sec=5)
+        self.assertTrue(result.startswith("STOP|SHARE_UNREACHABLE|probe detail (the share root \\\\nowhere\\share cannot be read: access denied"), result)
+        self.assertTrue(result.endswith("|SHARE_ACCESS_DENIED \\\\nowhere\\share"), result)
+        self.assertEqual(abandoned, "0")
+
+    def bounded_answer(self, path: Path, pause_ms: int) -> str:
+        # the helper on its own (the driver's Read-Share :329 and cache probe :558 take it; Invoke-VenueBaseline.ps1:117 is the same helper): a 2 s read
+        fn = self.lift(path, "Invoke-Bounded")
+        if pause_ms:
+            fn = self.inject(fn, self.LAUNCH_LINE, pause_ms)
+        script = (self.PRELUDE + fn + "$r = Invoke-Bounded { 'ANSWER' } @() 2\n"
+                  "[Console]::Out.WriteLine('BOUNDED ok=' + $r.ok + ' timedOut=' + $r.timedOut + ' value=' + $r.value); [Environment]::Exit(0)\n")
+        m = re.search(r"(?m)^BOUNDED (.*)$", self.run_ps(script))
+        self.assertIsNotNone(m)
+        return m.group(1).rstrip("\r")
+
+    def test_a2_siblings_an_answer_seen_after_the_read_bound_is_a_timed_out_read(self) -> None:
+        # RED on 9ea78623 for both files: ok=True value=ANSWER, an answer seen 3.5 s after the launch of a 2 s read
+        for path in (DRIVER, self.BASELINE):
+            with self.subTest(path=path.name):
+                self.assertEqual(self.bounded_answer(path, 3500), "ok=False timedOut=True value=")
+                self.assertEqual(self.bounded_answer(path, 0), "ok=True timedOut=False value=ANSWER")
+
+    def at_prefix(self, fn: str, prefix: str, where: str, pause_ms: int) -> str:
+        # r4: the paused parent right BEFORE or AFTER the first line that starts with prefix (a prefix the old and the fixed text share, so one test runs on both)
+        line = next((l for l in fn.splitlines(True) if l.startswith(prefix)), None)
+        self.assertIsNotNone(line, prefix)
+        if where == "before":
+            body = line[len(line) - len(line.lstrip(" ")):]
+            return fn.replace(line, line[:len(line) - len(body)] + f"Start-Sleep -Milliseconds {pause_ms}; " + body, 1)
+        return self.inject(fn, line, pause_ms)
+
+    def child(self, left_sec: float, after_sample_ms: int = 0, before_start_ms: int = 0, after_wait_bound_ms: int = 0, child_delay_ms: int = 0,
+              after_line: tuple[str, int] | None = None, at: tuple[str, str, int] | None = None, kill_pause_ms: int = 0,
+              until_ms: int = 0, replace: tuple[str, str] | None = None, append_after: tuple[str, str] | None = None,
+              bounded_at: tuple[str, str, int] | None = None) -> tuple[str, bool]:
+        # Invoke-Child lifted with its typed not-started stop; a child that runs writes a marker (after child_delay_ms)
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "child-ran.txt"
+            fn = self.lift(DRIVER, "Invoke-Child")
+            if after_line:
+                fn = self.inject(fn, after_line[0], after_line[1])
+            if at:
+                fn = self.at_prefix(fn, at[0], at[1], at[2])
+            if kill_pause_ms:
+                # r4 (adversary A1 on 21714abc): the parent pauses after HasExited said "running" and before Kill(true) reaches Windows
+                kill = "try { $p.Kill($true)"
+                self.assertEqual(fn.count(kill), 1)
+                fn = fn.replace(kill, f"try {{ Start-Sleep -Milliseconds {kill_pause_ms}; $p.Kill($true)")
+            if append_after:
+                line = next((l for l in fn.splitlines(True) if l.startswith(append_after[0])), None)
+                self.assertIsNotNone(line, append_after[0])
+                fn = fn.replace(line, line.rstrip("\n") + "; " + append_after[1] + "\n", 1)
+            if replace:
+                # r4 fix iteration 1: one exact edit of the lifted text (a kill that throws after ending the root, a reader holding the log)
+                self.assertEqual(fn.count(replace[0]), 1, replace[0])
+                fn = fn.replace(replace[0], replace[1])
+            if after_sample_ms:
+                fn = self.inject(fn, self.REMAIN_LINE, after_sample_ms)
+            if after_wait_bound_ms:
+                # the pause right after the wait bound is read (after the start), before WaitForExit
+                line = next(l for l in fn.splitlines(True) if l.startswith("    $waitMs = "))
+                fn = self.inject(fn, line, after_wait_bound_ms)
+            if child_delay_ms:
+                marker_cmd = f"Start-Sleep -Milliseconds {child_delay_ms}; [IO.File]::WriteAllText('{psq(marker)}', 'ran')"
+            else:
+                marker_cmd = f"[IO.File]::WriteAllText('{psq(marker)}', 'ran')"
+            if until_ms:
+                # r4 fix iteration 1: the child runs until an ABSOLUTE instant (until_ms after the budget is set), so its end does not move with its start-up time
+                marker_cmd = ("`$t = [DateTime]::Parse('$until').ToUniversalTime(); while ([DateTime]::UtcNow -lt `$t) { Start-Sleep -Milliseconds 20 }; "
+                              f"[IO.File]::WriteAllText('{psq(marker)}', 'ran')")
+            if before_start_ms:
+                self.assertEqual(fn.count(self.START_LINE), 1)
+                fn = fn.replace(self.START_LINE, f"    Start-Sleep -Milliseconds {before_start_ms};" + self.START_LINE[3:])
+            helper = self.lift(DRIVER, "Stop-ChildNotStarted") if "function Stop-ChildNotStarted(" in DRIVER.read_text(encoding="utf-8") else ""
+            # r6 (adversary A2 on 0623953d): the log write runs on Invoke-Bounded, so the helper is lifted beside Invoke-Child (harmless on an older driver)
+            bounded = self.lift(DRIVER, "Invoke-Bounded")
+            if bounded_at:
+                # r6 fix iteration 1: the paused parent inside the log write's Invoke-Bounded (adversary A4 on 5e5b805b)
+                bounded = self.at_prefix(bounded, bounded_at[0], bounded_at[1], bounded_at[2])
+            helper += bounded
+            script = (self.PRELUDE + f"$pwshExe = [Environment]::ProcessPath; $script:WorkDir = '{psq(tmp)}'; $MaxTotalSec = 600\n" + helper + fn
+                      + f"$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + {left_sec}; $until = [DateTime]::UtcNow.AddMilliseconds({until_ms}).ToString('o')\n"
+                      f"$t0 = $script:Sw.Elapsed.TotalSeconds; try {{ $c = Invoke-Child 'probe' '' @() -CommandText \"{marker_cmd}\"; "
+                      "$s = 'CHILD started=' + $c.started + ' timedOut=' + $c.timedOut } catch { $s = [string]$_.Exception.Message }\n"
+                      "[Console]::Out.WriteLine('ELAPSED ' + [Math]::Round($script:Sw.Elapsed.TotalSeconds - $t0, 2).ToString([Globalization.CultureInfo]::InvariantCulture))\n"
+                      "Start-Sleep -Milliseconds 1500; [Console]::Out.WriteLine('RESULT ' + $s)\n"
+                      "if ($c) { [Console]::Out.WriteLine('KILLED ' + $c.killed); [Console]::Out.WriteLine('CAPSTATE ' + $c.capState); [Console]::Out.WriteLine('LOGERROR ' + $c.logError) }\n"
+                      "$log = Join-Path $script:WorkDir 'probe.log'; if (Test-Path -LiteralPath $log) { [Console]::Out.WriteLine('LOG ' + @(Get-Content -LiteralPath $log)[0]) }\n"
+                      "[Environment]::Exit(0)\n")
+            out = self.run_ps(script)
+            self.last_child_out = out
+            m = re.search(r"(?m)^RESULT (.*)$", out)
+            self.assertIsNotNone(m, out)
+            return m.group(1).rstrip("\r"), marker.exists()
+
+    START_LINE = "    $p = [Diagnostics.Process]::Start($psi)\n"
+
+    def test_a1_sibling_a_child_is_never_started_once_a_pause_spent_the_cap(self) -> None:
+        # Invoke-Child (:415): 4.5 s left at its $remain sample (it starts a child with more than 2 s left), then the parent pauses 3 s. RED on 9ea78623: the
+        # child started with 1.5 s left (under the 2 s it refuses to start with). Fixed: re-sampled right before Process.Start.
+        # r2 fix iteration 1 (adversary A3 on f17d974c): the refusal is the typed cap exit naming that nothing started, never a timedOut every caller reads as
+        # "ran and was killed at the cap" (um-run's was STAGE_UNRESOLVED, "the agent may still own" a job no child submitted). RED on f17d974c: started=False timedOut=True.
+        result, ran = self.child(left_sec=4.5, after_sample_ms=3000)
+        self.assertRegex(result, r"^STOP\|STAGE_CAP_EXCEEDED\|probe was not started: [0-9.]+ s of the 600 s cap were left .*no child ran")
+        self.assertFalse(ran, "no child ran past what the cap left")
+
+    def test_a2_iteration_a_child_started_past_the_cap_is_killed_at_once(self) -> None:
+        # adversary A2 on f17d974c: no clock read is atomic with the start, so the parent can pause between the last check (3.5 s left, it passes) and the start
+        # (4 s later, past the cap). RED on f17d974c: the wait was the stale sample with a 1 s floor, so the child ran and wrote its marker. Fixed: what is left is
+        # read right after the start and bounds the wait with no floor; the child is killed at once, typed as killed at the cap (it did start).
+        result, ran = self.child(left_sec=3.5, before_start_ms=4000)
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertFalse(ran, "a child started past the cap is killed before it does anything")
+
+    def test_a1_iteration_2_a_child_exit_seen_past_the_cap_is_never_acted_on(self) -> None:
+        # adversary A1 on 76c7b057: 4.5 s left at the start; the parent pauses 7 s right after the wait bound is read; the child exits on its own ~4-5 s in,
+        # past the cap, so WaitForExit sees an exit at once. RED on 76c7b057: started=True timedOut=False (um-run's UMRUN_RETURNED past the deadline was a
+        # submission). Fixed: an exit seen past the cap is typed as past the cap.
+        result, ran = self.child(left_sec=4.5, after_wait_bound_ms=7000, child_delay_ms=4000)
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertTrue(ran, "the child really ran to its end (it was not killed); only its exit is not acted on")
+
+    def test_r3_a3_a_child_that_exited_past_the_cap_is_never_reported_as_killed(self) -> None:
+        # adversary A3 on 45237673: the same schedule as above (the child exits on its own past the cap, nobody kills it). RED on 45237673: no killed field and
+        # the log said exit=killed-at-cap, so um-run's STAGE_UNRESOLVED and the assembler's exit said "was killed". Fixed: killed=False, the log names the exit.
+        result, ran = self.child(left_sec=4.5, after_wait_bound_ms=7000, child_delay_ms=4000)
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertTrue(ran)
+        self.assertRegex(self.last_child_out, r"(?m)^KILLED False\r?$")
+        # r6 (adversary A2 on 0623953d): the exit is seen past the cap, so no log write starts (it was an unbounded write past the deadline); the label the log
+        # used to carry is the result's capState, which names the unwritten log
+        self.assertRegex(self.last_child_out, self.PAST_CAP_NO_LOG.format(label=r"exit-seen-past-cap \(code 0, not acted on\)"))
+        self.assertNotRegex(self.last_child_out, r"(?m)^LOG ")
+
+    # r6: a child seen past the cap starts no log write; its capState carries the exit label and names the log it did not write
+    PAST_CAP_NO_LOG = r"(?m)^CAPSTATE {label}; the log .*probe\.log was not written \(not started: [0-9.]+ s of the cap left\)\r?$"
+
+    def test_r3_a3_control_a_child_killed_at_the_cap_is_reported_as_killed(self) -> None:
+        result, ran = self.child(left_sec=3.5, before_start_ms=4000)
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertRegex(self.last_child_out, r"(?m)^KILLED True\r?$")
+        self.assertRegex(self.last_child_out, self.PAST_CAP_NO_LOG.format(label="killed-at-cap"))
+        self.assertNotRegex(self.last_child_out, r"(?m)^LOG ")
+
+    def test_r3_a4_a_worker_its_gate_refused_is_a_cap_cut_never_a_share_error(self) -> None:
+        # adversary A4 on 45237673: 1.5 s left passes the pre-launch check, the parent pauses 2 s before the launch (the worker starts past the cap and its gate
+        # throws VENUE_READ_NOT_STARTED), then 1 s after it, so the handle is already signaled when the zero wait runs. RED on 45237673: the catch returned
+        # ok=False timedOut=False with no capCut, which Read-Share :362 and the cache probe :609 typed SHARE_UNREACHABLE (41). Fixed: a cap cut (50).
+        fn = self.lift(DRIVER, "Invoke-Bounded")
+        clock = "    $clock = [Diagnostics.Stopwatch]::StartNew()\n"
+        self.assertEqual(fn.count(clock), 1)
+        fn = fn.replace(clock, "    Start-Sleep -Milliseconds 2000;" + clock[3:])
+        fn = self.inject(fn, self.LAUNCH_LINE, 1000)
+        script = (self.PRELUDE + fn + "$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + 1.5\n"
+                  "$r = Invoke-Bounded { 'ANSWER' } @() 2\n"
+                  "[Console]::Out.WriteLine('BOUNDED ok=' + $r.ok + ' timedOut=' + $r.timedOut + ' capCut=' + $r.capCut); [Environment]::Exit(0)\n")
+        self.assertIn("BOUNDED ok=False timedOut=True capCut=True", self.run_ps(script))
+
+    def test_r3_it2_a1_a_read_error_naming_the_token_is_still_a_read_error(self) -> None:
+        # adversary A1 on 78f0d7b8: a read that fails with a path containing VENUE_READ_NOT_STARTED, the cap far away. RED on 78f0d7b8: the substring regex took
+        # it for the gate's refusal (timedOut=True capCut=True, exit 50). Fixed: only the per-call refusal text, compared exactly, is the cap's cut.
+        script = (self.PRELUDE + self.lift(DRIVER, "Invoke-Bounded") + "$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + 60\n"
+                  "$r = Invoke-Bounded { throw \"Could not find file '\\\\h\\VENUE_READ_NOT_STARTED\\x.json'.\" } @() 5\n"
+                  "[Console]::Out.WriteLine('BOUNDED ok=' + $r.ok + ' timedOut=' + $r.timedOut + ' capCut=' + $r.capCut); [Environment]::Exit(0)\n")
+        self.assertIn("BOUNDED ok=False timedOut=False capCut=\n", self.run_ps(script).replace("\r", ""))
+
+    def test_r3_it2_a5_a_child_that_exited_before_the_kill_is_not_killed(self) -> None:
+        # adversary A5 on 78f0d7b8: the wait times out with the child still running, the parent pauses 4 s, and the child exits on its own inside that pause,
+        # before the kill. RED on 78f0d7b8: killed was latched from the timeout (KILLED True, exit=killed-at-cap). Fixed: no kill ran on a live child.
+        line = "    $timedOut = -not $p.WaitForExit($waitMs)\n"
+        # r5: 3.0 s left (was 3.5 s), the same margin fix as test_r4_a1 (the exact-remainder wait left this child ~0.35 s of margin)
+        result, ran = self.child(left_sec=3.0, after_line=(line, 4000), child_delay_ms=3500)
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertTrue(ran, "the child ran to its own end")
+        self.assertRegex(self.last_child_out, r"(?m)^KILLED False\r?$")
+        self.assertRegex(self.last_child_out, self.PAST_CAP_NO_LOG.format(label=r"exit-seen-past-cap \(code 0, not acted on\)"))
+
+    def test_r3_it2_a6_output_collected_past_the_cap_is_never_the_answer(self) -> None:
+        # adversary A6 on 78f0d7b8: the child exits at once inside the cap; the parent pauses 6 s while collecting its output, past the cap. RED on 78f0d7b8: the
+        # past-cap check ran before the collection, so started=True timedOut=False and the late output was used. Fixed: the check runs after the collection.
+        line = "    [void]$outTask.Wait(15000); [void]$errTask.Wait(15000)\n"
+        result, ran = self.child(left_sec=4.5, after_line=(line, 6000))
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertRegex(self.last_child_out, r"(?m)^KILLED False\r?$")
+
+    def test_a2_iteration_2_a_worker_launched_past_the_cap_reads_nothing(self) -> None:
+        # adversary A2 on 76c7b057: 1.5 s left passes the pre-launch check, then the parent pauses 2 s before BeginInvoke, so the worker starts past the cap, and
+        # BeginStop cannot retract I/O a worker already began (modelled here by a stop that arrives too late: BeginStop removed from the lifted text). RED on
+        # 76c7b057: the read ran (its marker is written). Fixed: the worker reads the shared monotonic clock first and starts no read past the cap.
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "read-ran.txt"
+            fn = self.lift(DRIVER, "Invoke-Bounded")
+            stop = "try { [void]$ps.BeginStop($null, $null) } catch { }"
+            self.assertEqual(fn.count(stop), 1)
+            fn = fn.replace(stop, "<# the stop arrives after the read began #>")
+            clock = "    $clock = [Diagnostics.Stopwatch]::StartNew()\n"
+            self.assertEqual(fn.count(clock), 1)
+            fn = fn.replace(clock, "    Start-Sleep -Milliseconds 2000;" + clock[3:])
+            script = (self.PRELUDE + fn + "$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + 1.5\n"
+                      f"$r = Invoke-Bounded {{ param($m) [IO.File]::WriteAllText($m, 'ran'); 'ANSWER' }} @('{psq(marker)}') 2\n"
+                      "Start-Sleep -Milliseconds 2500; [Console]::Out.WriteLine('BOUNDED ok=' + $r.ok + ' timedOut=' + $r.timedOut + ' capCut=' + $r.capCut); [Environment]::Exit(0)\n")
+            out = self.run_ps(script)
+            self.assertIn("BOUNDED ok=False timedOut=True capCut=True", out)
+            self.assertFalse(marker.exists(), "a worker launched past the cap starts no read")
+
+    def test_a_worker_with_room_still_reads_through_the_gate(self) -> None:
+        # the gate passes the read's own arguments through unchanged (an array argument stays one argument)
+        script = (self.PRELUDE + self.lift(DRIVER, "Invoke-Bounded") + "$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + 60\n"
+                  "$r = Invoke-Bounded { param($a, $b) \"$a|$($b -join ',')|$($b.Count)\" } @('x', @(1, 2, 3)) 5\n"
+                  "[Console]::Out.WriteLine('BOUNDED ok=' + $r.ok + ' value=' + $r.value); [Environment]::Exit(0)\n")
+        self.assertIn("BOUNDED ok=True value=x|1,2,3|3", self.run_ps(script))
+
+    def test_a_child_with_room_still_runs(self) -> None:
+        result, ran = self.child(left_sec=60)
+        self.assertEqual(result, "CHILD started=True timedOut=False")
+        self.assertTrue(ran)
+
+    def test_a1_iteration_an_answer_inside_its_bound_and_the_cap_is_used_after_a_pause(self) -> None:
+        # adversary A1 on f17d974c: 6 s left, a 5 s root probe; the parent pauses 3.5 s right after the launch, so the wait sampled after it is cut to 2.5 s
+        # by the cap. The answer was seen ~3.5 s after the launch: inside its 5 s bound and inside the cap. RED on f17d974c: it was compared with the 2.5 s
+        # cap-shortened wait and dropped. Fixed: compared with the read's own bound.
+        result, abandoned = self.root_probe(left_sec=6.0, probe_timeout_sec=5, launch_pause_ms=3500)
+        self.assertTrue(result.endswith("|SHARE_ACCESS_DENIED \\\\nowhere\\share"), result)
+        self.assertEqual(abandoned, "0")
+
+    def test_r4_a1_a_child_that_exits_while_the_kill_is_on_its_way_is_not_killed(self) -> None:
+        # adversary A1 on 21714abc: the wait times out with the child running and HasExited says so; the parent pauses 4 s before Kill(true) reaches Windows and
+        # the child exits on its own (code 0) inside that pause. Windows Kill(true) returns normally on an exited process. RED on 21714abc: killRan and gone were
+        # both true, so KILLED True and exit=killed-at-cap. Fixed: killed is read from the exit the kill leaves (TerminateProcess's -1), never from Kill returning.
+        # r5: 3.0 s left and a 3.5 s child (was 3.5 s and 3 s): since r4 fix iteration 1 the wait is the exact remainder, not its integer floor, so a child of pwsh
+        # start-up plus 3 s could end inside a ~3.4 s wait (timedOut=False, measured once in r5's GREEN); now it outlives the wait by ~0.8 s and still ends in the pause
+        result, ran = self.child(left_sec=3.0, child_delay_ms=3500, kill_pause_ms=4000)
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertTrue(ran, "the child ran to its own end")
+        self.assertRegex(self.last_child_out, r"(?m)^KILLED False\r?$")
+        self.assertRegex(self.last_child_out, self.PAST_CAP_NO_LOG.format(label=r"exit-seen-past-cap \(code 0, not acted on\)"))
+
+    def test_r4_a2_output_first_taken_after_the_check_is_never_the_answer(self) -> None:
+        # adversary A2 on 21714abc: the child exits at once inside the cap; the past-cap check passes; the parent pauses 6 s before the first .Result access, past
+        # the cap. RED on 21714abc: started=True timedOut=False, the late output classified the child. Fixed: the clock is read AFTER the output is taken.
+        result, _ = self.child(left_sec=4.5, at=("    $out = $(if ($outTask.IsCompleted)", "before", 6000))
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertRegex(self.last_child_out, r"(?m)^KILLED False\r?$")
+
+    def test_r4_a2_a_stalled_log_write_never_delivers_an_answer_past_the_cap(self) -> None:
+        # adversary A2 on 21714abc (sibling :496): the synchronous log write stalls 6 s, past the cap, after every check. RED on 21714abc: timedOut=False. Fixed:
+        # the last clock read is after the write.
+        # r5 (adversary A5 on 0a9653bf, the SMB variant): the log is written ONCE; a second write after the deadline was observed is one more unbounded operation
+        # past the cap. RED on 0a9653bf: the log was rewritten (LOG exit=exit-seen-past-cap). Fixed: the log keeps the one write, the result names what it holds.
+        # r6: the write runs on Invoke-Bounded (adversary A2 on 0623953d), so the pause follows that line: the write ended in time, then the cap passed
+        result, _ = self.child(left_sec=4.5, at=(self.LOG_WRITE_LINE, "after", 6000))
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertRegex(self.last_child_out, r"(?m)^KILLED False\r?$")
+        self.assertRegex(self.last_child_out, r"(?m)^LOG exit=0\r?$")
+        # r8 fix iteration 1 (adversary pass 17 A3 on c0cc74f1): the exit and the output were seen in time and the write ended in time (the pause follows it),
+        # so the label says the exit was seen IN TIME. RED on c0cc74f1: "exit-seen-past-cap".
+        self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE exit-seen-in-time \(code 0; the cap passed before it was used, not acted on\); the log .*probe\.log was written before the cap was seen to pass "
+                                              r"and names exit=0, which is not acted on\r?$")
+
+    def test_r4_a4_a_pause_in_the_pipe_setup_grants_the_child_no_fresh_seconds(self) -> None:
+        # adversary A4 on 21714abc (parent side): 4.5 s left; the wait bound was sampled right after the start, then the parent pauses 6 s in the pipe setup, past
+        # the cap, while the child runs. RED on 21714abc: WaitForExit was still granted the ~4.4 s sampled before the pause, so the child ran on to write its
+        # marker ~8 s in. Fixed: the bound is sampled right before WaitForExit, after the pipe setup: zero, and the child is killed at once.
+        result, ran = self.child(left_sec=4.5, child_delay_ms=7000, at=("    $outTask = $p.StandardOutput.ReadToEndAsync()", "after", 6000))
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertFalse(ran, "no fresh seconds after the cap: the child is killed before it writes")
+        self.assertRegex(self.last_child_out, r"(?m)^KILLED True\r?$")
+
+    END_INVOKE = "    try { $v = @($ps.EndInvoke($async))"
+
+    def bounded_late(self, path: Path, left_sec: float, body: str) -> str:
+        # adversary A5 on 21714abc: the parent pauses 3 s right before EndInvoke (after the handle was signaled in time and the bound check passed), a 2 s read
+        fn = self.at_prefix(self.lift(path, "Invoke-Bounded"), self.END_INVOKE, "before", 3000)
+        script = (self.PRELUDE + fn + f"$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + {left_sec}\n"
+                  f"$r = Invoke-Bounded {{ {body} }} @() 2\n"
+                  "[Console]::Out.WriteLine('BOUNDED ok=' + $r.ok + ' timedOut=' + $r.timedOut + ' capCut=' + $r.capCut + ' value=' + $r.value); [Environment]::Exit(0)\n")
+        m = re.search(r"(?m)^BOUNDED (.*)$", self.run_ps(script))
+        self.assertIsNotNone(m)
+        return m.group(1).rstrip("\r")
+
+    def test_r4_a5_an_answer_taken_after_its_bound_is_never_used(self) -> None:
+        # RED on 21714abc (both files): ok=True value=ANSWER, an answer first taken 3 s after the launch of a 2 s read. Fixed: the clock is read after EndInvoke.
+        for path in (DRIVER, self.BASELINE):
+            with self.subTest(path=path.name):
+                self.assertRegex(self.bounded_late(path, 3600, "'ANSWER'"), r"^ok=False timedOut=True capCut=(False)? value=$")
+
+    def test_r4_a5_an_answer_or_a_throw_taken_after_the_cap_is_the_caps_cut(self) -> None:
+        # the absolute variant: 2.5 s left, the 3 s pause before EndInvoke crosses the cap. RED on 21714abc: a throw (a locked manifest) was ok=False
+        # timedOut=False, the share's error (41, :374 and :634 before :376/:635 checked the cap). Fixed: past the cap, a value or a throw is the cap's cut (50).
+        for body in ("'ANSWER'", "throw 'The process cannot access the file because it is being used by another process.'"):
+            with self.subTest(body=body[:5]):
+                self.assertEqual(self.bounded_late(DRIVER, 2.5, body), "ok=False timedOut=True capCut=True value=")
+
+    def test_r4_it1_a2_an_own_bound_timeout_with_the_cap_open_is_the_shares_never_the_caps(self) -> None:
+        # adversary A2 on 45bbdb76: 7 s left, a 5 s read; the parent pauses 4.5 s after the launch, so the wait is cut to the cap's 2.5 s (capCut latched). The
+        # worker answers ~5.7 s in: past its own 5 s bound, with ~1.3 s of the cap still open. RED on 45bbdb76: capCut=True, so the cache probe and Read-Share
+        # typed STAGE_CAP_EXCEEDED (50) for the share's own timeout. Fixed: whose cut it is, is decided from the cap at the take.
+        fn = self.inject(self.lift(DRIVER, "Invoke-Bounded"), self.LAUNCH_LINE, 4500)
+        script = (self.PRELUDE + fn + "$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + 7.0\n"
+                  "$r = Invoke-Bounded { Start-Sleep -Milliseconds 5500; $false } @() 5\n"
+                  "[Console]::Out.WriteLine('BOUNDED ok=' + $r.ok + ' timedOut=' + $r.timedOut + ' capCut=' + $r.capCut); [Environment]::Exit(0)\n")
+        self.assertIn("BOUNDED ok=False timedOut=True capCut=False", self.run_ps(script))
+
+    def test_r4_it1_a4_a_child_with_more_than_2_s_left_is_started(self) -> None:
+        # adversary A4 on 45bbdb76 (floor variant): 2.95 s left is more than the 2 s the refusal names. RED on 45bbdb76: its integer floor (2) refused it.
+        result, ran = self.child(left_sec=2.95)
+        self.assertEqual(result, "CHILD started=True timedOut=False")
+        self.assertTrue(ran)
+
+    def test_r4_it1_a4_the_wait_is_the_real_remainder_not_its_integer_floor(self) -> None:
+        # adversary A4 on 45bbdb76: 5.95 s left; the child answers 5.45 s in (an absolute instant). RED on 45bbdb76: the wait was Min(floor 5 s, 5.9 s) = 5 s,
+        # so a child that answered inside the cap was killed. Fixed: the wait is the last sample alone.
+        result, ran = self.child(left_sec=5.95, until_ms=5450)
+        self.assertEqual(result, "CHILD started=True timedOut=False")
+        self.assertTrue(ran)
+
+    def test_r4_it1_a6_a_tree_kill_that_throws_after_ending_the_root_is_still_a_kill_and_says_so(self) -> None:
+        # adversary A6 on 45bbdb76: Kill(true) ends the root (-1) and THEN throws for a descendant it could not end. RED on 45bbdb76: the throw skipped
+        # $killRan, so KILLED False and the caller said "was not killed by this call", and the throw was dropped. Fixed: killed, and the throw is named.
+        result, ran = self.child(left_sec=3.5, child_delay_ms=10000,
+                                 replace=("try { $p.Kill($true)", "try { $p.Kill($true); throw [AggregateException]::new('a descendant could not be ended')"))
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertFalse(ran)
+        self.assertRegex(self.last_child_out, r"(?m)^KILLED True\r?$")
+        # r6: killed at the cap, so no log write starts either (adversary A2 on 0623953d); the capState names both
+        self.assertRegex(self.last_child_out, self.PAST_CAP_NO_LOG.format(
+            label=r"killed-at-cap \(the tree kill reported: a descendant could not be ended; a descendant may outlive it\)"))
+
+    def test_r4_it1_a7_a_log_rewrite_that_fails_is_named_in_the_result(self) -> None:
+        # adversary A7 on 45bbdb76: the first log write crosses the cap (a 6 s stall) and a reader then holds the log. RED on 45bbdb76: the result said past the
+        # cap and the log said exit=0, unannounced. Fixed: the result names the log that still says exit=0 (r5, A5 on 0a9653bf: written once, never rewritten).
+        hold = ("$script:held = [IO.File]::Open((Join-Path $script:WorkDir \"$Label.log\"), 'Open', 'Read', 'Read'); Start-Sleep -Milliseconds 6000")
+        result, _ = self.child(left_sec=4.5, append_after=(self.LOG_WRITE_LINE, hold))
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE exit-seen-in-time \(code 0; the cap passed before it was used, not acted on\); the log .*probe\.log was written before the cap was seen to pass and names exit=0")
+        self.assertRegex(self.last_child_out, r"(?m)^LOG exit=0\r?$")
+
+    def test_r5_a5_a_log_the_call_could_not_write_is_never_claimed_to_hold_its_exit(self) -> None:
+        # adversary A5 on 0a9653bf: the log already holds older text (exit=7) and a reader holds it before the first write, which fails; the cap passes in that
+        # stall. RED on 0a9653bf: the first failure was swallowed, the rewrite failed too, and the result claimed the log "still names the exit as seen in time"
+        # when this call never wrote it. Fixed: the result says the log could not be written, and the old text stays what it is.
+        seed = ("[IO.File]::WriteAllText($logPath, \"exit=7`n\"); $script:held = [IO.File]::Open($logPath, 'Open', 'Read', 'Read'); Start-Sleep -Milliseconds 6000")
+        result, _ = self.child(left_sec=4.5, append_after=("    $logPath = Join-Path $script:WorkDir", seed))
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        # r6: the stall puts the write past the cap, so it is never started (adversary A2 on 0623953d): "was not written"; either way never a claim of its exit
+        self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE exit-seen-in-time \(code 0; the cap passed before it was used, not acted on\); the log .*probe\.log (?:could not be|was not) written \(")
+        self.assertNotIn("seen in time", self.last_child_out)
+        self.assertRegex(self.last_child_out, r"(?m)^LOG exit=7\r?$")
+
+    def test_r5_it2_a2_an_in_time_child_whose_log_could_not_be_written_says_so(self) -> None:
+        # adversary A2 on e267bc13: 60 s left, the child exits 0 in time; the log holds an older call's exit=7 and a reader holds it, so the write fails. RED on
+        # e267bc13: the result was exit 0, timedOut False, empty capState and nothing about the log. Fixed: logError names the unwritten log on every result.
+        seed = ("[IO.File]::WriteAllText($logPath, \"exit=7`n\"); $script:held = [IO.File]::Open($logPath, 'Open', 'Read', 'Read')")
+        result, ran = self.child(left_sec=60, append_after=("    $logPath = Join-Path $script:WorkDir", seed))
+        self.assertEqual(result, "CHILD started=True timedOut=False")
+        self.assertTrue(ran)
+        self.assertRegex(self.last_child_out, r"(?m)^LOGERROR the log .*probe\.log could not be written \(")
+        self.assertRegex(self.last_child_out, r"(?m)^LOG exit=7\r?$")
+
+    # r6 (adversary A2 on 0623953d): the one line of Invoke-Child that writes the child's log, on the bounded worker
+    LOG_WRITE_LINE = "    $lw = Invoke-Bounded {"
+
+    def test_r6_a2_the_log_write_never_holds_the_call_past_the_cap_sweep(self) -> None:
+        # adversary A2 on 0623953d: the child's one log write was a synchronous write with no budget, started even once the cap was seen to pass, so a stalled
+        # SMB -BuildRoot held the call (and the typed exit and the mutex behind it) for as long as the write stalled. The write's stall is swept from 0 to 30 s,
+        # on both sides of what is left of the cap, for a child that answers in time (8 s left) and one killed at the cap (3.5 s left). RED on 0623953d: every
+        # stall longer than what is left delays the return by the whole stall. Fixed: the write is bounded by what is left of the cap (never started under 1 s),
+        # so the call returns by the cap plus the kill and the collection, and a write that did not end in time is named, never claimed.
+        stall_at = "[IO.File]::WriteAllText("
+        bound_margin_sec = 2.5
+        # (cap left, child delay, write stall): in time and well inside the cap, in time near it, past it, far past it; killed with no stall and far past it
+        points = ((8.0, 0, 0), (8.0, 0, 2000), (8.0, 0, 5000), (8.0, 0, 12000), (8.0, 0, 30000), (3.5, 10000, 0), (3.5, 10000, 30000))
+        for left_sec, child_delay_ms, stall_ms in points:
+            with self.subTest(left_sec=left_sec, child_delay_ms=child_delay_ms, stall_ms=stall_ms):
+                result, _ = self.child(left_sec=left_sec, child_delay_ms=child_delay_ms,
+                                       replace=(stall_at, f"Start-Sleep -Milliseconds {stall_ms}; " + stall_at))
+                m = re.search(r"(?m)^ELAPSED ([0-9.]+)\r?$", self.last_child_out)
+                self.assertIsNotNone(m, self.last_child_out)
+                elapsed = float(m.group(1))
+                self.assertLessEqual(elapsed, left_sec + bound_margin_sec, f"the call returned {elapsed} s after it started, past the {left_sec} s cap")
+                if child_delay_ms == 0 and stall_ms <= 5000:
+                    # the write ends inside the cap: the child's in-time exit is used and its log says so
+                    self.assertEqual(result, "CHILD started=True timedOut=False")
+                    self.assertRegex(self.last_child_out, r"(?m)^LOG exit=0\r?$")
+                    self.assertRegex(self.last_child_out, r"(?m)^LOGERROR \r?$")
+                elif child_delay_ms == 0:
+                    # the write did not end inside the cap: past the cap, and the result names the write that did not finish, never a log it holds
+                    self.assertEqual(result, "CHILD started=True timedOut=True")
+                    self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE exit-seen-in-time \(code 0; the cap passed before it was used, not acted on\); the log .*probe\.log write did not answer inside "
+                                                          r"the cap \(no answer in .*what the log holds is not known")
+                    self.assertNotRegex(self.last_child_out, r"(?m)^LOG ")
+                else:
+                    self.assertEqual(result, "CHILD started=True timedOut=True")
+                    self.assertRegex(self.last_child_out, self.PAST_CAP_NO_LOG.format(label="killed-at-cap"))
+
+    def test_r6_it1_a4_a_log_write_taken_past_the_cap_is_never_called_unwritten(self) -> None:
+        # adversary A4 on 5e5b805b: 8 s left, the child exits 0 at once, the write lands in time, and the parent pauses 9 s right before EndInvoke, so the take is
+        # past the cap. RED on 5e5b805b: the late take was reported as "the log could not be written" while the log held this call's exit=0. Fixed: the result
+        # says the write did not answer inside the cap and what the log holds is not known.
+        result, _ = self.child(left_sec=8.0, bounded_at=(self.END_INVOKE, "before", 9000))
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertRegex(self.last_child_out, r"(?m)^LOG exit=0\r?$")
+        self.assertNotIn("could not be written", self.last_child_out)
+        self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE exit-seen-in-time \(code 0; the cap passed before it was used, not acted on\); the log .*probe\.log write did not answer inside the cap .*"
+                                              r"what the log holds is not known")
+
+    def test_r6_it1_a5_an_in_time_log_failure_is_printed_whatever_the_caller_does(self) -> None:
+        # adversary A5 on 5e5b805b: 60 s left, the child exits 0 in time, a reader holds the old exit=7 log so the write fails; a caller's success path
+        # (STAGE_SKIP_ALREADY, a reuse, um-run OK) never read logError. RED on 5e5b805b: nothing was printed. Fixed: Invoke-Child prints one typed line.
+        seed = ("[IO.File]::WriteAllText($logPath, \"exit=7`n\"); $script:held = [IO.File]::Open($logPath, 'Open', 'Read', 'Read')")
+        result, ran = self.child(left_sec=60, append_after=("    $logPath = Join-Path $script:WorkDir", seed))
+        self.assertEqual(result, "CHILD started=True timedOut=False")
+        self.assertTrue(ran)
+        self.assertRegex(self.last_child_out, r"(?m)^STAGE_NIGHTLY_CHILD_LOG_NOT_WRITTEN label=probe log=.*probe\.log could not be written \(")
+        self.assertRegex(self.last_child_out, r"(?m)^LOG exit=7\r?$")
+
+    # r8 (adversary pass 16 A3 on 677db389): the drop's refusals that say the job was never made visible (Invoke-UmRun classifies each one)
+    PRE_VISIBILITY = ("UMRUN_MOVE_ACCESS_DENIED source=a.repub destination=b.meta.json attempts=6; the job was not made visible (fixture)",
+                      "UMRUN_JOB_METADATA_VERIFY_FAILED x.meta.json did not round-trip to the share (fixture)",
+                      "UMRUN_NOT_AFTER_PLACEMENT_STALL 300 s passed (fixture)",
+                      "UMRUN_NOT_AFTER_CAP_PASSED the cap passed before the claim (fixture)")
+
+    # r8 fix iteration 1 (adversary pass 17 A2 on c0cc74f1): um-run's own refusals before its drop (um-run.ps1 :188/:191, the drop is :205) and a retraction
+    PRE_DROP = ("SHARE_ACCESS_DENIED \\\\h\\s", "No agent heartbeat at \\\\h\\s\\heartbeat.txt (fixture)")
+    OUTPUT_TAKE_PREFIX = "    $out = $(if ($outTask.IsCompleted)"
+
+    def um_run_with_real_child(self, cases: list[tuple[str, int]], log_stall_ms: int, output_pause_ms: int = 0) -> list[str]:
+        # Invoke-UmRun lifted as it is, over the REAL Invoke-Child (lifted as it is, renamed Invoke-RealChild, the parent paused log_stall_ms right after the
+        # child's log write). The stub sets 4.5 s of the cap left when um-run starts (the drop already took the rest) and runs a child that prints one um-run
+        # line and exits with its code, inside the cap. Each case is one Invoke-UmRun call; the line it ends with is returned.
+        with tempfile.TemporaryDirectory() as tmp:
+            text = DRIVER.read_text(encoding="utf-8")
+            real = self.lift(DRIVER, "Invoke-Child")
+            if log_stall_ms:
+                real = self.at_prefix(real, self.LOG_WRITE_LINE, "after", log_stall_ms)
+            if output_pause_ms:
+                # the parent pauses right before it takes the output (the child already exited, the wait saw it in time)
+                real = self.at_prefix(real, self.OUTPUT_TAKE_PREFIX, "before", output_pause_ms)
+            real = real.replace("function Invoke-Child(", "function Invoke-RealChild(", 1)
+            last_line = next(l for l in text.splitlines() if l.startswith("function Get-LastLine(")) + "\n"
+            stubs = ("function Assert-VenueFree { }\nfunction Assert-StagePackageSideFile { }\nfunction Sync-NightlyDeadline { }\nfunction Say { }\n"
+                     "function Test-UmRunJobIdInUseMessage { $false }\n"
+                     "function Stop-ShareUnreachable([string]$Detail, [string]$Root) { throw ('STOP|SHARE_UNREACHABLE|' + $Detail + '|') }\n"
+                     "function Get-DvJobNotAfter { [pscustomobject]@{ budgetSec = $null; notAfterUtc = $null; capUtc = $null; source = 'fixture' } }\n"
+                     "function Invoke-Child([string]$Label, [string]$Script, [string[]]$ArgList, [string]$CommandText = '') { "
+                     "$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + 4.5; Invoke-RealChild $Label '' @() -CommandText $env:FAKE_CHILD }\n"
+                     f"$pwshExe = [Environment]::ProcessPath; $script:WorkDir = '{psq(tmp)}'; $MaxTotalSec = 60\n"
+                     "$script:Deadline = [DateTime]::UtcNow.AddHours(1); $UmRun = 'um-run.ps1'; $TestNotAfterSampleDelayMs = 0\n")
+            helpers = last_line + self.lift(DRIVER, "Stop-ChildNotStarted") + self.lift(DRIVER, "Invoke-Bounded") + real + self.lift(DRIVER, "Invoke-UmRun")
+            calls = ""
+            for line, code in cases:
+                child = f"[Console]::Out.WriteLine('{psq(line)}'); exit {code}"
+                calls += (f"$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + 3600; $env:FAKE_CHILD = '{psq(child)}'; $s = ''\n"
+                          "try { $r = Invoke-UmRun 'stage' 'job.ps1' @() 'stage-job' '\\\\h\\s' 3600 'STAGE_FAILED'; $s = 'RETURNED ' + $r } "
+                          "catch { $s = [string]$_.Exception.Message }\n[Console]::Out.WriteLine('RESULT ' + $s)\n")
+            # the lifted text is longer than a command line takes (WinError 206), so it runs from a script file in the temp dir
+            script = Path(tmp) / "umrun-real-child.ps1"
+            script.write_text(self.PRELUDE + stubs + helpers + calls + "[Environment]::Exit(0)\n", encoding="utf-8-sig")
+            p = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)], capture_output=True, text=True, timeout=180,
+                               stdin=subprocess.DEVNULL)
+            out = p.stdout
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            results = [m.rstrip("\r") for m in re.findall(r"(?m)^RESULT (.*)$", out)]
+            self.assertEqual(len(results), len(cases), out)
+            return results
+
+    def test_r8_a3_a_refusal_seen_in_time_is_never_reported_as_owned_when_only_the_log_passed_the_cap(self) -> None:
+        # adversary pass 16 A3 on 677db389 (:846): um-run exits 1 inside the cap with the drop's typed refusal (the job was never made visible), its output is
+        # taken in time, and only the child's log write runs past the cap. RED on 677db389: STAGE_UNRESOLVED "did not finish inside the cap ... the agent may
+        # still own" a job that was never made visible. Fixed: still the cap's exit (STAGE_CAP_EXCEEDED, the log write overran), but it names the in-time end:
+        # um-run exited in time and the job was never made visible.
+        # r8 fix iteration 1 (adversary pass 17 A2 on c0cc74f1): um-run's own pre-drop refusals and a retraction are no job the agent can own either, and
+        # UMRUN_RETURNED means the job ended. RED on c0cc74f1: all four said STAGE_UNRESOLVED "may still own".
+        refusals = list(self.PRE_VISIBILITY) + list(self.PRE_DROP)
+        # r8 fix iteration 2 (adversary pass 18 A4/A5 on 5a3e7962): UMRUN_RETURNED (no proof the job ended: the result reader takes any object at its name)
+        # and RETRACTED: (a withdrawn job the agent may already have listed) are controls: they may still be owned. RED on 5a3e7962: both STAGE_CAP_EXCEEDED.
+        controls = [("UMRUN_RETURNED", 0), ("UMRUN_ERROR UNRESOLVED: the agent claimed it (fixture)", 1),
+                    ("UMRUN_ERROR RETRACTED: stage-job was withdrawn after the agent listed it (fixture)", 1)]
+        cases = [(f"UMRUN_ERROR {m}", 1) for m in refusals] + controls
+        results = self.um_run_with_real_child(cases, log_stall_ms=6000)
+        for m, result in zip(refusals, results):
+            with self.subTest(refusal=m.split(" ")[0]):
+                self.assertTrue(result.startswith("STOP|STAGE_CAP_EXCEEDED|"), result)
+                self.assertIn(m.split(" ")[0], result)
+                self.assertIn("exited in time", result)
+                self.assertIn("nothing was submitted", result)
+                self.assertNotIn("may still own", result)
+                self.assertNotIn("did not finish inside", result)
+        # controls: a job um-run may have left with the agent; the text says the exit was in time
+        for (line, code), result in zip(controls, results[len(refusals):]):
+            with self.subTest(control=line[:30]):
+                self.assertTrue(result.startswith("STOP|STAGE_UNRESOLVED|"), result)
+                self.assertIn("may still own stage-job", result)
+                self.assertIn(f"exited in time (exit {code})", result)
+                self.assertNotIn("did not finish inside", result)
+                self.assertNotIn("nothing was submitted", result)
+
+    def test_r8_fi1_a1_an_exit_seen_in_time_whose_output_was_taken_late_is_never_called_outliving(self) -> None:
+        # adversary pass 17 A1 on c0cc74f1 (:538): the child exits at once and the wait sees it in time; the parent pauses 6 s before it takes the output, past
+        # the cap. The output is not read (taken past the cap), but the exit was seen in time. RED on c0cc74f1: capState "exit-seen-past-cap" and um-run said
+        # "did not finish inside the cap". Fixed: "exit-seen-in-time", and um-run names the in-time exit and the output it does not read.
+        result, _ = self.child(left_sec=4.5, at=(self.OUTPUT_TAKE_PREFIX, "before", 6000))
+        self.assertEqual(result, "CHILD started=True timedOut=True")
+        self.assertRegex(self.last_child_out, r"(?m)^CAPSTATE exit-seen-in-time \(code 0; the cap passed before it was used, not acted on\)")
+        (um,) = self.um_run_with_real_child([(f"UMRUN_ERROR {self.PRE_VISIBILITY[0]}", 1)], log_stall_ms=0, output_pause_ms=6000)
+        self.assertTrue(um.startswith("STOP|STAGE_UNRESOLVED|"), um)
+        self.assertIn("exited in time (exit 1)", um)
+        self.assertIn("output was taken, so its output is not read", um)
+        self.assertNotIn("did not finish inside", um)
+
+    def test_r8_a3_a_refusal_seen_in_time_is_never_called_owned_at_any_log_stall_sweep(self) -> None:
+        # TIMING SWEEP (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1) over the one timing input this fix reads: the parent's pause right after the child's log write,
+        # swept across what is left of the cap when the write ends (4.5 s left when um-run starts, minus the child's start-up and the write: ~3-4 s). Points
+        # 0/1000/1500 ms end inside it, 6500/9000 ms past it (every point at least 2 s from the band the boundary can fall in). Inside: the refusal is classified
+        # by its token (SHARE_UNREACHABLE). Past: the cap's exit, naming the in-time end. At NO point is a never-visible job "owned". RED on 677db389: the two
+        # past-cap points said STAGE_UNRESOLVED "the agent may still own".
+        refusal = f"UMRUN_ERROR {self.PRE_VISIBILITY[0]}"
+        for stall_ms in (0, 1000, 1500, 6500, 9000):
+            (result,) = self.um_run_with_real_child([(refusal, 1)], log_stall_ms=stall_ms)
+            with self.subTest(stall_ms=stall_ms):
+                self.assertNotIn("may still own", result)
+                self.assertIn("never made visible", result)
+                if stall_ms <= 1500:
+                    self.assertTrue(result.startswith("STOP|SHARE_UNREACHABLE|"), result)
+                else:
+                    self.assertTrue(result.startswith("STOP|STAGE_CAP_EXCEEDED|"), result)
+                    self.assertIn("exited in time (exit 1)", result)
+
+    def test_r8_a3_control_an_in_time_refusal_with_its_log_in_time_is_classified_as_before(self) -> None:
+        # the same children with no log stall: the refusal is classified by its token (SHARE_UNREACHABLE), um-run's return is OK
+        results = self.um_run_with_real_child([(f"UMRUN_ERROR {self.PRE_VISIBILITY[0]}", 1), ("UMRUN_RETURNED", 0)], log_stall_ms=0)
+        self.assertTrue(results[0].startswith("STOP|SHARE_UNREACHABLE|"), results[0])
+        self.assertIn("never made visible", results[0])
+        self.assertEqual(results[1], "RETURNED OK")
+
+    def test_r8_a3_siblings_every_child_cap_exit_names_an_in_time_end_apart(self) -> None:
+        # pass 16 A3 siblings :721/:896/:932/:1001: every caller of Invoke-Child that types its cap exits first tells apart a child that EXITED IN TIME and
+        # whose log write alone passed the cap (logPastCap) from one that outlived the cap, so no exit says "outlived" or "did not finish" about it. RED on
+        # 677db389: no caller read logPastCap (Invoke-Child did not return it).
+        text = DRIVER.read_text(encoding="utf-8")
+        # r8 fix iteration 1 (pass 17 A1/A3): the field is endedInTime (the exit seen in time, whatever step the cap passed after)
+        self.assertIn("endedInTime = ($timedOut -and $exitInTime)", self.lift(DRIVER, "Invoke-Child"))
+        children = set(re.findall(r"\$(\w+) = Invoke-Child ", text))
+        lines = text.splitlines()
+        checked = 0
+        for var in sorted(children):
+            at = [i for i, l in enumerate(lines) if re.match(rf"^\s*if \(\${var}\.timedOut", l)]
+            if not at:
+                continue
+            checked += 1
+            # the first cap test of each child, and (for um-run's block form) every line up to its next cap test
+            block = "\n".join(lines[at[0]:at[1]] if len(at) > 1 else lines[at[0]:at[0] + 1])
+            with self.subTest(var=var):
+                self.assertIn(f"${var}.endedInTime", lines[at[0]])
+                self.assertNotRegex(block, r"outlived|did not finish|still running|was killed|log write then ran past")
+                self.assertIn("exited in time", block)
+        self.assertGreaterEqual(checked, 5)
+
+    def test_r5_a2_a_worker_the_pause_left_under_1_s_of_the_cap_starts_no_read(self) -> None:
+        # adversary A2 on 0a9653bf: 1.9 s left passes the parent's 1 s pre-launch floor, then the parent pauses 1.2 s before the launch, so the worker starts with
+        # ~0.7 s left; the stop arrives after the read began (BeginStop removed from the lifted text). RED on 0a9653bf: the worker gate tested only "the cap has
+        # passed", so the read ran (its marker is written). Fixed: the gate keeps the parent's 1 s floor.
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "read-ran.txt"
+            fn = self.lift(DRIVER, "Invoke-Bounded")
+            stop = "try { [void]$ps.BeginStop($null, $null) } catch { }"
+            self.assertEqual(fn.count(stop), 1)
+            fn = fn.replace(stop, "<# the stop arrives after the read began #>")
+            clock = "    $clock = [Diagnostics.Stopwatch]::StartNew()\n"
+            self.assertEqual(fn.count(clock), 1)
+            fn = fn.replace(clock, "    Start-Sleep -Milliseconds 1200;" + clock[3:])
+            script = (self.PRELUDE + fn + "$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + 1.9\n"
+                      f"$r = Invoke-Bounded {{ param($m) [IO.File]::WriteAllText($m, 'ran'); 'ANSWER' }} @('{psq(marker)}') 2\n"
+                      "Start-Sleep -Milliseconds 2500; [Console]::Out.WriteLine('BOUNDED ok=' + $r.ok + ' timedOut=' + $r.timedOut + ' capCut=' + $r.capCut); [Environment]::Exit(0)\n")
+            out = self.run_ps(script)
+            self.assertFalse(marker.exists(), "a worker with under 1 s of the cap left starts no read")
+            self.assertIn("BOUNDED ok=False timedOut=True capCut=True", out)
+
+    def test_r5_a6_every_child_cap_exit_carries_the_cap_state(self) -> None:
+        # adversary A6 on 0a9653bf: the three generator exits (smoke-runner, DLL pair, stage) dropped Invoke-Child's capState, so a kill error (a descendant that
+        # may outlive the tree kill) or an unwritten log never reached the typed result. RED on 0a9653bf: 3 of 5 cap exits lacked it. Fixed: every one names it.
+        text = DRIVER.read_text(encoding="utf-8")
+        children = set(re.findall(r"\$(\w+) = Invoke-Child ", text))
+        exits = [(v, m) for v, m in re.findall(r"(?m)^\s*if \(\$(\w+)\.timedOut[^{]*\{ Stop-Nightly '[A-Z_]+' (.*)$", text) if v in children]
+        self.assertGreaterEqual(len(exits), 5, exits)
+        missing = [var for var, msg in exits if f"$(${var}.capState)" not in msg]
+        self.assertEqual(missing, [])
+
+    def test_r4_it1_a8_the_workers_cleanup_is_never_charged_to_an_answer_taken_in_time(self) -> None:
+        # adversary A8 on 45bbdb76: the answer is taken at once, then the worker's cleanup (Dispose) stalls 3 s, a 2 s read. RED on 45bbdb76 (both files): the
+        # clock was read after the cleanup, so an answer taken in time was dropped. Fixed: the clocks are read in the block that takes it.
+        for path in (DRIVER, self.BASELINE):
+            with self.subTest(path=path.name):
+                fn = self.lift(path, "Invoke-Bounded")
+                dispose = "finally { $ps.Dispose() }"
+                self.assertEqual(fn.count(dispose), 1)
+                fn = fn.replace(dispose, "finally { Start-Sleep -Milliseconds 3000; $ps.Dispose() }")
+                script = (self.PRELUDE + fn + "$script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + 3600\n$r = Invoke-Bounded { 'ANSWER' } @() 2\n"
+                          "[Console]::Out.WriteLine('BOUNDED ok=' + $r.ok + ' timedOut=' + $r.timedOut + ' value=' + $r.value); [Environment]::Exit(0)\n")
+                self.assertIn("BOUNDED ok=True timedOut=False value=ANSWER", self.run_ps(script))
+
+
+@requires_windows_pwsh
 class NonFiniteBudgetEndpointTests(unittest.TestCase):
     """VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r28 (sol r27 blocker VENUE-STAGE-NONFINITE-ENDPOINT-ERASES-CAP-1, catalogue B-03): a caller-budget endpoint that is not a
     finite number (NaN, +Inf, -Inf) is REFUSED with the typed VENUE_BUDGET_ENDPOINT_NONFINITE before any read starts, at every site that takes one
@@ -2074,6 +2812,166 @@ class NonFiniteBudgetEndpointTests(unittest.TestCase):
         out, both = self.run_ps("$r = Invoke-VenueBoundedRead -ScriptText 'param($p) [Threading.Thread]::Sleep(3000); 1' -Argument 'x' -TimeoutSec 5 "
                                 "-Clock ([Diagnostics.Stopwatch]::StartNew()) -EndSec 1; 'CTRL=' + $r.answered")
         self.assertIn("CTRL=False", out, both)
+
+
+@requires_windows_pwsh
+class ShareRootProbeAsksTheRefusingShareTests(unittest.TestCase):
+    """NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1 r7 (adversary pass 13 A1 on 83e65d45, siblings :385/:386/:836/:842/:848/:865/:879): a SHARE_UNREACHABLE exit's
+    root probe asks the root of the share that refused, never the venue share by default. With -Venue bachelor the DLL pair is read from and submitted to
+    Ultra-Magnus ($dllShare), so a denied Ultra-Magnus root prints SHARE_ACCESS_DENIED <that root> while the Bachelor root stays readable. The helpers are
+    lifted out of the driver as they are (the BoundedProbePausedParentTests harness), and the DLL-outbox reads are the driver's own statements, run verbatim.
+    The two shares must differ, and the -AgentShare seam makes them equal, so this cannot run through the whole driver."""
+
+    VENUE = "\\\\venue-host\\mlv-agent"
+    DLL = "\\\\dll-host\\g\\agent"
+
+    def prelude(self) -> str:
+        lift = BoundedProbePausedParentTests.lift
+        text = DRIVER.read_text(encoding="utf-8")
+        last_line = next(l for l in text.splitlines() if l.startswith("function Get-LastLine(")) + "\n"
+        return (BoundedProbePausedParentTests.PRELUDE
+                + f"$shareRootModule = '{psq(DV.parent / 'ShareRootAccess.psm1')}'; $ProbeTimeoutSec = 5; $MaxTotalSec = 3600\n"
+                + f"$share = '{self.VENUE}'; $dllShare = '{self.DLL}'; $dllOutbox = \"$dllShare\\outbox\"\n"
+                # only the DLL host's root is denied; the probe text is rebuilt in the worker, so it is self-contained
+                + "$TestShareRootProbe = { param($r) if ($r -like '\\\\dll-host\\*') { throw [System.UnauthorizedAccessException]::new('Access to the path is denied.') } }\n"
+                + last_line
+                + "".join(lift(DRIVER, n) for n in ("Invoke-Bounded", "Stop-ShareUnreachable", "Get-ProbeSec", "Read-Share")))
+
+    def run_ps(self, script: str) -> list[str]:
+        p = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180,
+                           stdin=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        results = [m.rstrip("\r") for m in re.findall(r"(?m)^RESULT (.*)$", p.stdout)]
+        self.assertTrue(results, p.stdout + p.stderr)
+        return results
+
+    def assert_dll_root_denied(self, result: str) -> None:
+        self.assertTrue(result.startswith("STOP|SHARE_UNREACHABLE|"), result)
+        self.assertIn(f"(the share root {self.DLL} cannot be read: access denied", result)
+        self.assertTrue(result.endswith(f"|SHARE_ACCESS_DENIED {self.DLL}"), result)
+        self.assertNotIn(self.VENUE, result)
+
+    def test_a_failed_dll_outbox_read_asks_the_dll_share_root(self) -> None:
+        # RED on 83e65d45: Read-Share's probe took the script's $share (the venue share), which answered READABLE, so the DLL host's denied root was never named
+        # and the exit carried no SHARE_ACCESS_DENIED line. Both of the driver's DLL-outbox reads (before and after the submission) run verbatim here.
+        lines = [l.strip() for l in DRIVER.read_text(encoding="utf-8").splitlines() if re.search(r'Read-Share "\$dllOutbox\\', l)]
+        self.assertEqual(len(lines), 2, lines)
+        for line in lines:
+            with self.subTest(line=line):
+                script = (self.prelude()
+                          + "$DllReuseByName = { param($mod, $outbox, $id, $sha, $suffix) throw 'the outbox read failed (fixture)' }\n"
+                          + f"$reuseModule = 'm'; $dllId = 'playback-attr-3-cuda-dllpair-{S12}'; $dllBaseId = $dllId; $commit = '{SHA}'; $DllJobIdSuffix = ''\n"
+                          + "$s = ''; try { " + line + " } catch { $s = [string]$_.Exception.Message }\n"
+                          + "[Console]::Out.WriteLine('RESULT ' + $s); [Environment]::Exit(0)\n")
+                (result,) = self.run_ps(script)
+                self.assertIn("the outbox read failed (fixture)", result)
+                self.assert_dll_root_denied(result)
+
+    def test_every_um_run_share_refusal_asks_the_root_of_the_share_it_submitted_to(self) -> None:
+        # Pass 13 A1 (:849) and its siblings :836/:842/:848: Invoke-UmRun's four Stop-ShareUnreachable exits probe the share the job was SUBMITTED to. The DLL
+        # pair goes to $dllShare: a denied DLL root is named. The control submits to the venue share: its root is readable, so no denial line is printed even
+        # though the DLL root is denied. Invoke-UmRun is lifted as it is, its collaborators stubbed (the child prints the drop's typed refusal).
+        stubs = ("function Assert-VenueFree { }\nfunction Assert-StagePackageSideFile { }\nfunction Sync-NightlyDeadline { }\nfunction Say { }\n"
+                 "function Test-UmRunJobIdInUseMessage { $false }\n"
+                 "function Get-DvJobNotAfter { [pscustomobject]@{ budgetSec = $null; notAfterUtc = $null; capUtc = $null; source = 'fixture' } }\n"
+                 "function Invoke-Child { [pscustomobject]@{ timedOut = $false; killed = $false; exit = 1; out = ('UMRUN_ERROR ' + $env:FAKE_UMRUN_MSG); err = ''; capState = '' } }\n"
+                 "$script:Deadline = [DateTime]::UtcNow.AddHours(1); $UmRun = 'um-run.ps1'; $TestNotAfterSampleDelayMs = 0\n")
+        msgs = ["UMRUN_JOB_METADATA_VERIFY_FAILED x.meta.json did not round-trip to the share (fixture)",
+                "UMRUN_MOVE_ACCESS_DENIED source=a.repub destination=b.meta.json attempts=6 (fixture)",
+                "UMRUN_NOT_AFTER_PLACEMENT_STALL 300 s passed (fixture)",
+                "No agent heartbeat at the share (fixture)"]
+        calls = ""
+        for target in ("$dllShare", "$share"):
+            for m in msgs:
+                calls += (f"$env:FAKE_UMRUN_MSG = '{psq(m)}'; $s = ''\n"
+                          f"try {{ $null = Invoke-UmRun 'dllpair' 'job.ps1' @() 'playback-attr-3-cuda-dllpair-{S12}' {target} 3600 'DLLPAIR_FAILED' -LaterHarvest }} "
+                          "catch { $s = [string]$_.Exception.Message }\n[Console]::Out.WriteLine('RESULT ' + $s)\n")
+        results = self.run_ps(self.prelude() + stubs + BoundedProbePausedParentTests.lift(DRIVER, "Invoke-UmRun") + calls + "[Environment]::Exit(0)\n")
+        self.assertEqual(len(results), 2 * len(msgs), results)
+        for m, result in zip(msgs * 2, results):
+            self.assertIn(m.split(" ")[0], result)
+        for result in results[:len(msgs)]:
+            with self.subTest(target="dll", result=result):
+                self.assert_dll_root_denied(result)
+        for result in results[len(msgs):]:
+            with self.subTest(target="venue", result=result):
+                self.assertTrue(result.startswith("STOP|SHARE_UNREACHABLE|"), result)
+                self.assertNotIn("SHARE_ACCESS_DENIED", result)
+                self.assertTrue(result.endswith("|"), result)
+
+
+@requires_windows_pwsh
+class BoundedWaitFromLaunchSweepTests(unittest.TestCase):
+    """NIGHTLY-UMRUN-MOVE-DENIED-TOKEN-MAP-1 r7 (adversary pass 14 A2 on 9f176f84, read variant; sibling Invoke-VenueBaseline.ps1:120): a bounded read's own
+    bound runs from its launch. A pause between the launch and the wait used to be granted the whole bound again, so a 3 s read paused 2 s after the launch
+    returned 5 s after it (and, with the cap 3.6 s away, waited on to the cap and called it the cap's cut). TIMING SWEEP over every timing input of the wait:
+    the post-launch pause (0 to 3.5 s), the read bound (3 s), the cap left at the launch (3600, 3.6 and 2.0 s: far, just past the bound, before the bound;
+    2.0 s keeps the worker's 1 s start gate 1 s away) and a body that never answers (the slowest work). Real sleeps (the lifted helper waits on a real
+    handle); every point is at least 0.5 s from a boundary and the tolerance is 0.4 s. The helpers are lifted as they are (BoundedProbePausedParentTests
+    harness), the pause injected right after the launch."""
+
+    LAUNCH_LINE = "$async = $ps.BeginInvoke()"
+    TOL = 0.4
+
+    # r7 fix iteration 2 (adversary pass 15 A1 on f93fa074): the second pause point, right AFTER the read's own remainder is sampled. On f93fa074 the cap was
+    # a second clock read after it, so a pause here left the own remainder stale. The line is the same text in both versions.
+    OWN_SAMPLE_LINE = "$waitSec = [Math]::Max(0.0, $Sec - $clock.Elapsed.TotalSeconds); $capCut = $false"
+
+    def sweep(self, path: Path, points: list[tuple[int, float]], sec: str, anchor: str | None = None) -> list[tuple[int, float, float, str, str]]:
+        fn = BoundedProbePausedParentTests.lift(path, "Invoke-Bounded")
+        self.assertIn(self.LAUNCH_LINE, fn)
+        if anchor is None:
+            fn = fn.replace(self.LAUNCH_LINE, self.LAUNCH_LINE + "; $script:LaunchAt = $script:Sw.Elapsed.TotalSeconds; Start-Sleep -Milliseconds $script:PauseMs", 1)
+        else:
+            self.assertIn(anchor, fn)
+            fn = fn.replace(self.LAUNCH_LINE, self.LAUNCH_LINE + "; $script:LaunchAt = $script:Sw.Elapsed.TotalSeconds", 1)
+            fn = fn.replace(anchor, anchor + "; Start-Sleep -Milliseconds $script:PauseMs", 1)
+        loop = "".join(
+            f"$script:PauseMs = {p}; $script:BudgetSec = $script:Sw.Elapsed.TotalSeconds + {left}\n"
+            f"$r = Invoke-Bounded {{ Start-Sleep -Seconds 30 }} @() {sec}\n"
+            "$e = $script:Sw.Elapsed.TotalSeconds - $script:LaunchAt\n"
+            f"[Console]::Out.WriteLine('POINT {p} {left} ' + $e.ToString([Globalization.CultureInfo]::InvariantCulture) + ' ' + $r.timedOut + ' ' + $r.capCut)\n"
+            for p, left in points)
+        p = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", BoundedProbePausedParentTests.PRELUDE + fn + loop + "[Environment]::Exit(0)\n"],
+                           capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        rows = [(int(a), float(b), float(c), d, f) for a, b, c, d, f in re.findall(r"(?m)^POINT (\d+) (\S+) (\S+) (\S+) (\S*)\r?$", p.stdout)]
+        self.assertEqual(len(rows), len(points), p.stdout + p.stderr)
+        return rows
+
+    def test_the_driver_wait_never_outlives_the_bound_from_its_launch_sweep(self) -> None:
+        # RED on 9f176f84: every point with a pause of 0.5 s or more returned pause + 3 s after the launch (capped by the cap), and the 3.6 s-cap rows with a
+        # pause of 1 s or more said capCut
+        points = [(p, 3600.0) for p in (0, 500, 1000, 2000, 3500)] + [(p, 3.6) for p in (0, 500, 1000, 2000)] + [(p, 2.0) for p in (0, 500)]
+        for pause, left, took, timed_out, cap_cut in self.sweep(DRIVER, points, "3.0"):
+            with self.subTest(pause_ms=pause, cap_left=left, took=took):
+                self.assertEqual(timed_out, "True")
+                bound = min(max(pause / 1000.0, 3.0), max(pause / 1000.0, left))
+                self.assertLessEqual(took, bound + self.TOL, "the wait outlived the read's bound from its launch (or the cap)")
+                self.assertGreaterEqual(took, min(3.0, left) - 0.05, "the wait ended before the read's bound and the cap")
+                self.assertEqual(cap_cut, "True" if left < 3.0 else "False", "capCut only when the cap, not the read's own bound, ended the wait")
+
+    def test_a_pause_after_the_own_remainder_sample_never_regrants_it_sweep(self) -> None:
+        # Pass 15 A1: the same points with the pause right after the own remainder is sampled. RED on f93fa074: with the cap far, every pause of 0.5 s or more
+        # returned pause + 3 s after the launch, and with the cap 3.6 s away it waited on to the cap and said capCut. Fixed: one read of the budget clock gives
+        # both remainders, after the pause.
+        points = [(p, 3600.0) for p in (0, 500, 1000, 2000, 3500)] + [(p, 3.6) for p in (0, 500, 1000, 2000)] + [(p, 2.0) for p in (0, 500)]
+        for pause, left, took, timed_out, cap_cut in self.sweep(DRIVER, points, "3.0", anchor=self.OWN_SAMPLE_LINE):
+            with self.subTest(pause_ms=pause, cap_left=left, took=took):
+                self.assertEqual(timed_out, "True")
+                bound = min(max(pause / 1000.0, 3.0), max(pause / 1000.0, left))
+                self.assertLessEqual(took, bound + self.TOL, "the wait outlived the read's bound from its launch (or the cap)")
+                self.assertGreaterEqual(took, min(3.0, left) - 0.05, "the wait ended before the read's bound and the cap")
+                self.assertEqual(cap_cut, "True" if left < 3.0 else "False", "capCut only when the cap, not the read's own bound, ended the wait")
+
+    def test_the_baseline_wait_never_outlives_the_bound_from_its_launch_sweep(self) -> None:
+        # the Invoke-VenueBaseline.ps1 copy (no cap there: the bound alone). RED on 9f176f84: pause + 3 s.
+        points = [(p, 3600.0) for p in (0, 500, 1000, 2000, 3500)]
+        for pause, _, took, timed_out, _ in self.sweep(BASELINE, points, "3"):
+            with self.subTest(pause_ms=pause, took=took):
+                self.assertEqual(timed_out, "True")
+                self.assertLessEqual(took, max(pause / 1000.0, 3.0) + self.TOL)
+                self.assertGreaterEqual(took, 3.0 - 0.05)
 
 
 if __name__ == "__main__":
