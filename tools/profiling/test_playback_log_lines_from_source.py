@@ -112,8 +112,14 @@ def run(rows=9, pipeline="cpu", observations=None, unpaced=True, handed=None):
     return out
 
 
+def next_line(lines):
+    """The line the app writes after the last one of these: finishPlaybackSmokeTelemetry() goes on after each of its records."""
+    tag = re.search(r"playback_smoke\.(\w+)", lines[-1])
+    return smoke({"summary": "summary_bad_frames", "gpu_window_swaps": "gpu_window_swap_calls"}.get(tag and tag[1], "cpu_summary"))
+
+
 def audit(lines, **options):
-    raw = ("\r\n".join(lines) + "\r\n").encode("utf-8")
+    raw = ("\r\n".join([*lines, next_line(lines)]) + "\r\n").encode("utf-8")
     base = dict(sha256=hashlib.sha256(raw).hexdigest(), nonce=NONCE, width=1808, height=2268, pipeline="cpu",
                 engine_mode=1, pace="unpaced", presenter="none")
     return handoffs.audit(raw, **{**base, **options})
@@ -538,9 +544,9 @@ class PreparationLinesOfTheCurrentSource(unittest.TestCase):
                   run_nonce=NONCE),
         ]
 
-    def verify(self, lines, **options):
-        raw = ("\r\n".join(lines) + "\r\n").encode("utf-8")
-        return preparation.verify(raw, hashlib.sha256(raw).hexdigest(), **options)
+    def verify(self, lines, nonce=NONCE, **options):
+        raw = ("\r\n".join([*lines, next_line(lines)]) + "\r\n").encode("utf-8")
+        return preparation.verify(raw, hashlib.sha256(raw).hexdigest(), nonce=nonce, **options)
 
     def test_the_order_and_cut_checks_read_the_current_lines(self):
         self.assertEqual(self.verify(self.lines()), dict(keyframes=2, preparation_ms=9010, final_precheck_ms=10322, position=0))
@@ -692,13 +698,15 @@ class ARecordCountsOnlyWhenItIsWhole(unittest.TestCase):
     MODES = (dict(), dict(require_measured=True), dict(require_play_scale=True))
 
     def cuts(self, lines, at):
-        """The log up to line `at`, cut after every byte of that line and of its line end, bare and with each line end added.
-        Yields the bytes, and whether they hold that line whole: all of it, with a line end."""
+        """The log up to line `at`, cut after every byte of that line and of its line end, bare and with each line end added, once
+        and twice. Yields the bytes, and whether that line counts: all of it is there, with a line end and a byte of the next line."""
         head = "".join(line + "\r\n" for line in lines[:at]).encode()
         line = lines[at].encode()
         for size in range(1, len(line) + 1):
-            for end in (b"", b"\r", b"\n", b"\r\n"):
-                yield head + line[:size] + end, size == len(line) and end.endswith(b"\n")
+            for end in (b"", b"\r", b"\n", b"\r\n", b"\n\n", b"\r\n\r\n"):
+                yield head + line[:size] + end, False
+        for end in (b"\n", b"\r\n"):
+            yield head + line + end + b"[", True
 
     def sweep(self, lines, at, read, expected):
         """No cut gives a figure. With `expected`, the whole line gives it."""
@@ -716,7 +724,7 @@ class ARecordCountsOnlyWhenItIsWhole(unittest.TestCase):
         self.assertRegex(lines[at], r"playback_smoke\.summary session=1 .* run_nonce=" + NONCE + "$")
         for options in self.MODES:
             def read(raw, options=options):
-                return preparation.verify(raw, hashlib.sha256(raw).hexdigest(), **options)
+                return preparation.verify(raw, hashlib.sha256(raw).hexdigest(), nonce=NONCE, **options)
             with self.subTest(options=options):
                 self.sweep(lines, at, read, PreparationLinesOfTheCurrentSource().verify(lines, **options))
 
@@ -729,10 +737,155 @@ class ARecordCountsOnlyWhenItIsWhole(unittest.TestCase):
             expected = PreparationLinesOfTheCurrentSource().verify(lines, **options)
             for nonce in (NONCE.upper(), "n" + NONCE, "none"):
                 with self.subTest(nonce=nonce, options=options):
-                    self.assertEqual(PreparationLinesOfTheCurrentSource().verify(ending(nonce), **options), expected)
+                    self.assertEqual(PreparationLinesOfTheCurrentSource().verify(ending(nonce), nonce, **options), expected)
             for nonce in ("", "0", "n", "non", NONCE[:8], NONCE[:31], NONCE + "0", "n" + NONCE[:31], "g" + NONCE[1:]):
                 with self.subTest(nonce=nonce, options=options), self.assertRaisesRegex(ValueError, "went on and ended"):
                     PreparationLinesOfTheCurrentSource().verify(ending(nonce), **options)
+
+    def test_a_nonce_cut_to_another_one_is_another_run(self):
+        # sol's second finding on 3b10003d: 33 digits cut to 32. Fable's further input: none1234 cut to none.
+        lines = TheReadersTakeTheLinesAsTheAppFramesThem().bound()
+        head = "\r\n".join(lines).replace("run_nonce=" + NONCE, "run_nonce=").encode()
+        for options in self.MODES:
+            expected = PreparationLinesOfTheCurrentSource().verify(lines, **options)
+            def read(raw, nonce, options=options):
+                return preparation.verify(raw, hashlib.sha256(raw).hexdigest(), nonce=nonce, **options)
+            for whole, cut in (("7" * 33, "7" * 32), ("none1234", "none")):
+                for end in ("\n", "\r\n"):
+                    with self.subTest(whole=whole, end=end, options=options):
+                        self.assertEqual(read(head + (whole + end + "[").encode(), whole), expected)
+                        for after in ("", "["):
+                            with self.assertRaisesRegex(ValueError, "went on and ended"):
+                                read(head + (cut + end + after).encode(), whole)
+                        # A caller who asks for the cut one: the summary is the last line, so it is not known to be whole.
+                        with self.assertRaisesRegex(ValueError, "went on and ended"):
+                            read(head + (cut + end).encode(), cut)
+            for nonce in ("", "none1", "NONE", "a b c d e", "7" * 65, "7" * 31 + "\n"):
+                with self.subTest(asked=nonce, options=options), self.assertRaisesRegex(ValueError, "invalid expected nonce"):
+                    read(head + f"{nonce}\r\n[".encode(), nonce)
+        # The forms a caller may ask for are those the app keeps.
+        rule = source("PlaybackFrameRange.h")
+        self.assertIn('inline const char *noRunNonce() { return "none"; }', rule)
+        self.assertIn("if( value.size() < 8 || value.size() > 64 ) return noRunNonce();", rule)
+
+    def read(self, raw, **options):
+        base = dict(sha256=hashlib.sha256(raw).hexdigest(), nonce=NONCE, width=1808, height=2268, pipeline="cpu",
+                    engine_mode=1, pace="unpaced", presenter="none")
+        return handoffs.audit(raw, **{**base, **options})
+
+    # The last line of sol's first input on 3b10003d, whole.
+    TIMING = PREFIX + ("playback_smoke.present_trace session=1 row=8,8,8,341.000,41.000,0.000,0.000,0.000,0.000,0.000,0.000,0.0000,"
+                       "0.000,0,0,0,0.000,0,0.0000,0.000,0,0")
+
+    def timed(self, last):
+        """sol's nine-frame unpaced log with this last timing row: Play stops at 427.900 ms, the last hand-over is at 427.000."""
+        lines = run(handed=[100_000 + 41_000 * i for i in range(8)] + [427_000])
+        return [*(line.replace("stop_qpc_ms=428.000 ", "stop_qpc_ms=427.900 ") for line in lines[:-1]), last]
+
+    def test_a_timing_row_cut_after_any_byte_gives_no_figure(self):
+        lines = self.timed(self.TIMING)
+        expected = audit(lines)
+        self.assertEqual((expected["rows"], expected["timing_ids_checked"]), (9, True))
+        self.assertEqual([expected["presentation_window"][name] for name in (
+            "presented_fps_after_first_present", "timeline_fps_after_first_present")], [24.398] * 2)
+        self.sweep(lines, len(lines) - 1, self.read, expected)
+        # The same rows close a paced log that carries a timing trace.
+        paced = [line for line in run() if "pace_unpaced" not in line]
+        self.sweep(paced, len(paced) - 1, lambda raw: self.read(raw, pace="paced"), audit(paced, pace="paced"))
+
+    def test_the_inputs_of_the_reviews_of_the_timing_row(self):
+        # sol: the final 0 is gone. opus and fable: the same with the row of run(), and 12 re-syncs cut to 1.
+        for name, whole in (("sol", self.TIMING), ("run", run()[-1]), ("twelve", self.TIMING[:-1] + "12")):
+            lines = self.timed(whole)
+            expected = audit(lines)
+            self.assertEqual(expected["rows"], 9)
+            for end in ("\n", "\r\n"):
+                with self.subTest(name=name, end=end), self.assertRaises(ValueError):
+                    self.read((end.join(lines)[:-1] + end).encode())
+
+    def test_every_column_of_a_timing_row_holds_what_the_app_writes_there(self):
+        # Another line follows here, so the columns alone decide.
+        self.assertIn('"' + handoffs.TRACE_FORMAT + '"', source("PlaybackPresentTrace.h"))
+        head, row = self.TIMING.split(" row=")
+        columns, formats = row.split(","), handoffs.TRACE_FORMAT.split(",")
+        self.assertEqual(len(columns), len(formats))
+        def with_row(text):
+            return audit(self.timed(f"{head} row={text}"))
+        expected = with_row(row)
+        for size in range(row.rindex(",") + 1):
+            with self.subTest(size=size), self.assertRaises(ValueError):
+                with_row(row[:size])
+        for at, form in enumerate(formats):
+            bad = ["", "x", columns[at] + "x", "x" + columns[at], "+1", "01", "nan", "inf", "1e3", "--1", "1.", ".5", "\u0661"]
+            bad += ["1.5", "-1"] if form == "%d" else ["-", "1.5" if form != "%.0f" else "1.0", "-1."]
+            for value in bad:
+                with self.subTest(column=at, value=value), self.assertRaises(ValueError):
+                    with_row(",".join([*columns[:at], value, *columns[at + 1:]]))
+        # -1 is the app's unknown for ready, prev_end and last_adv.
+        for at in (5, 12, 19):
+            self.assertEqual(with_row(",".join([*columns[:at], "-1.000", *columns[at + 1:]])), expected)
+
+    def test_generated_timing_rows_are_read_as_the_app_prints_them(self):
+        # The oracle prints exact values with the app's own format string. Python and C print %d and %.Nf alike.
+        import random
+        rng = random.Random(1185)
+        head = self.TIMING.split(" row=")[0]
+        for _ in range(300):
+            values = [rng.choice((0, 1, 12, rng.randint(0, 10**6))) if form == "%d" else rng.choice((-1.0, 0.0, rng.uniform(-50, 10**5)))
+                      for form in handoffs.TRACE_FORMAT.split(",")]
+            values[0], values[1], values[3] = 8, 8, 341.0
+            row = handoffs.TRACE_FORMAT % tuple(values)
+            with self.subTest(row=row):
+                self.assertEqual(audit(self.timed(f"{head} row={row}"))["rows"], 9)
+                at = rng.randrange(row.rindex(",") + 1)
+                with self.assertRaises(ValueError):
+                    audit(self.timed(f"{head} row={row[:at]}"))
+
+    def test_a_tail_cut_inside_a_character_leaves_the_complete_part_readable(self):
+        # sol's third finding on 3b10003d, and characters of two, three and four bytes. The app names its source file by path.
+        texture = handoffs.PIPELINES[4]
+        swaps = dict(pipeline=texture, presenter="cuda_amaze", require_swap_trace=True, require_stop_clock=True)
+        bound = TheReadersTakeTheLinesAsTheAppFramesThem().bound()
+        logs = [(run(), self.read), (run(pipeline=texture), lambda raw: self.read(raw, **swaps))]
+        logs += [(bound, lambda raw, options=options: preparation.verify(raw, hashlib.sha256(raw).hexdigest(), nonce=NONCE, **options))
+                 for options in self.MODES]
+        tail = (smoke("gpu_window_swap_calls") + " (C:/build-\u00e9/\u20ac/\U0001f3ac/MainWindow.cpp:41317)").encode()
+        for number, (lines, read) in enumerate(logs):
+            for end in ("\n", "\r\n"):
+                whole = (end.join(lines) + end).encode()
+                expected = read(whole + tail + end.encode())
+                for size in range(1, len(tail) + 1):
+                    with self.subTest(log=number, end=end, size=size):
+                        self.assertEqual(read(whole + tail[:size]), expected)
+                # Inside a line that ends, such bytes refuse the log, in the reader's own words.
+                for bad in (b"\xc3", b"\xe2\x82", b"\xf0\x9f\x8e", b"\xff"):
+                    with self.subTest(log=number, end=end, bad=bad):
+                        with self.assertRaisesRegex(ValueError, "a line of the log is not UTF-8") as caught:
+                            read(whole + b"x" + bad + end.encode() + tail)
+                        self.assertNotIsInstance(caught.exception, UnicodeDecodeError)
+
+    def test_a_record_of_the_audit_in_the_last_line_is_never_counted(self):
+        # Also one that only a check needs: a comparison record can be cut short as well.
+        for tag, fields in (("frame", {}), ("cpu_dualiso_recon_scale_summary", {}), ("slip_summary", {}), ("summary", {})):
+            line = smoke_joined(tag) if tag == "slip_summary" else smoke(tag, **fields)
+            for end in ("\n", "\r\n"):
+                with self.subTest(tag=tag, end=end), self.assertRaisesRegex(ValueError, "the log ends at"):
+                    self.read((end.join([*run(), line]) + end).encode())
+
+    def test_the_app_writes_a_line_after_every_needed_record(self):
+        # The rule for the last line rests on this. finishPlaybackSmokeTelemetry() has no way out between a record and the next line.
+        body = MAIN[MAIN.index("void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )"):]
+        body = body[:body.index("\n}\n")]
+        for record, after in (("summary ", "summary_bad_frames "), ("handoff_batch ", "cpu_summary "), ("present_trace ", "cpu_summary "),
+                              ("gpu_window_swaps ", "gpu_window_swap_calls ")):
+            start = body.index(f'"playback_smoke.{record}')
+            code = body[start:body.index(f'"playback_smoke.{after}')]
+            with self.subTest(record=record):
+                self.assertNotRegex(code, r"\n    (?:    )?(?:if\([^\n]*\) )?return;")
+                # Written in the block of the record or in the one around it, not behind a condition of its own.
+                statement = body[:start + len(code)].rindex("qInfo().noquote()")
+                indent = len(body[:statement]) - body[:statement].rindex("\n") - 1
+                self.assertEqual(indent, 8 if record == "gpu_window_swaps " else 4)
 
     def test_a_hand_over_row_or_a_swap_record_cut_after_any_byte_gives_no_figure(self):
         cpu = run(unpaced=False)
@@ -745,9 +898,7 @@ class ARecordCountsOnlyWhenItIsWhole(unittest.TestCase):
                 ("swap totals", gpu, len(gpu) - 1, swaps, "gpu_window_swaps session=1 ", True)):
             self.assertIn("playback_smoke." + record, lines[at])
             def read(raw, options=options):
-                base = dict(sha256=hashlib.sha256(raw).hexdigest(), nonce=NONCE, width=1808, height=2268, pipeline="cpu",
-                            engine_mode=1, pace="unpaced", presenter="none")
-                return handoffs.audit(raw, **{**base, **options})
+                return self.read(raw, **options)
             # The swap totals follow the last swap row, so no log that ends at that row is read.
             with self.subTest(name=name):
                 self.sweep(lines, at, read, audit(lines, **options) if ends else None)
@@ -758,17 +909,16 @@ class ARecordCountsOnlyWhenItIsWhole(unittest.TestCase):
         for options in self.MODES:
             expected = PreparationLinesOfTheCurrentSource().verify(lines, **options)
             for end in ("\n", "\r\n"):
-                for tail in ("", end.join(later) + end, later[1], later[0][:-20]):
+                for tail in (next_line(lines) + end, end.join(later) + end, later[1], later[0][:-20]):
                     raw = (end.join(lines) + end + tail).encode()
                     with self.subTest(end=end, tail=tail, options=options):
-                        self.assertEqual(preparation.verify(raw, hashlib.sha256(raw).hexdigest(), **options), expected)
+                        self.assertEqual(preparation.verify(raw, hashlib.sha256(raw).hexdigest(), nonce=NONCE, **options), expected)
         expected = audit(run())
         for end in ("\n", "\r\n"):
-            for tail in ("", PREFIX + "an unrelated message" + end, PREFIX + "an unrel"):
+            for tail in (next_line(run()) + end, PREFIX + "an unrelated message" + end, PREFIX + "an unrel"):
                 raw = (end.join(run()) + end + tail).encode()
                 with self.subTest(end=end, tail=tail):
-                    self.assertEqual(handoffs.audit(raw, sha256=hashlib.sha256(raw).hexdigest(), nonce=NONCE, width=1808, height=2268,
-                                                    pipeline="cpu", engine_mode=1, pace="unpaced", presenter="none"), expected)
+                    self.assertEqual(self.read(raw), expected)
 
 
 if __name__ == "__main__":

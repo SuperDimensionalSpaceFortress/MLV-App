@@ -1,5 +1,10 @@
 """Offline preparation checks. No player or media required."""
 import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 from tools.profiling.playback_preparation import verify
@@ -22,9 +27,19 @@ def trace():
         " run_nonce=" + "7" * 32]
 
 
+NONCE = "7" * 32
+
+
+def written(rows):
+    """These lines, and behind a summary the line that the app always writes next."""
+    if "playback_smoke.summary " in rows[-1]:
+        rows = [*rows, "[2026-12-23T07:08:16.746Z] [INFO] [0x28ea0] playback_smoke.summary_bad_frames session=1 bad_frames_skipped=0 bad_frames_known=0"]
+    return ("\r\n".join(rows) + "\r\n").encode()
+
+
 def check(rows, **kwargs):
-    raw = ("\r\n".join(rows) + "\r\n").encode()
-    return verify(raw, hashlib.sha256(raw).hexdigest(), **kwargs)
+    raw = written(rows)
+    return verify(raw, hashlib.sha256(raw).hexdigest(), nonce=NONCE, **kwargs)
 
 
 KEYS = "0:120:6100:4;936:140:6200:5"
@@ -310,19 +325,19 @@ class ThePlayWentOnAndEnded(unittest.TestCase):
                 check(rows[:at + 1], **options)
 
     def test_no_cut_off_log_gives_a_result(self):
-        # Every length in bytes. Nothing short of the summary's own line end gives a result; from there on each length does.
+        # Every length in bytes. Nothing short of the first byte after the summary's line gives a result; from there on each length does.
         for options in self.MODES:
-            raw = ("\r\n".join(self.rows(options)) + "\r\n").encode()
+            raw = written(self.rows(options))
             expected = check(self.rows(options), **options)
-            whole = raw.index(b"\n", raw.index(b"playback_smoke.summary")) + 1
+            whole = raw.index(b"\n", raw.index(b"playback_smoke.summary")) + 2
             for size in range(1, whole):
                 part = raw[:size]
                 with self.subTest(size=size, options=options), self.assertRaises(ValueError):
-                    verify(part, hashlib.sha256(part).hexdigest(), **options)
+                    verify(part, hashlib.sha256(part).hexdigest(), nonce=NONCE, **options)
             for size in range(whole, len(raw) + 1):
                 part = raw[:size]
                 with self.subTest(size=size, options=options):
-                    self.assertEqual(verify(part, hashlib.sha256(part).hexdigest(), **options), expected)
+                    self.assertEqual(verify(part, hashlib.sha256(part).hexdigest(), nonce=NONCE, **options), expected)
 
     def test_only_the_end_of_this_play_counts(self):
         for options in self.MODES:
@@ -389,6 +404,22 @@ class Preparation(unittest.TestCase):
         self.assertEqual(dict(keyframes=13, preparation_ms=9010, final_precheck_ms=10322,
                               position=0), check(trace()))
 
+    def test_the_command_line_wants_the_nonce_of_the_launch(self):
+        raw = written(trace())
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "run.log"
+            log.write_bytes(raw)
+            def call(*more):
+                return subprocess.run([sys.executable, str(Path(__file__).with_name("playback_preparation.py")), str(log), "--sha256",
+                                       hashlib.sha256(raw).hexdigest(), *more], capture_output=True, text=True)
+            good = call("--nonce", NONCE)
+            self.assertEqual((good.returncode, json.loads(good.stdout)), (0, check(trace())))
+            for more, said in (((), "--nonce"), (("--nonce", "none"), "wrong run"), (("--nonce", NONCE[:-1]), "wrong run")):
+                with self.subTest(more=more):
+                    bad = call(*more)
+                    self.assertEqual((bad.returncode, bad.stdout), (2, ""))
+                    self.assertIn(said, bad.stderr)
+
     def test_play_before_delivery(self):
         rows = trace()
         with self.assertRaisesRegex(ValueError, "before keyframe"):
@@ -404,7 +435,7 @@ class Preparation(unittest.TestCase):
 
     def test_bad_evidence(self):
         with self.assertRaises(ValueError):
-            verify(b"untrusted", "0" * 64)
+            verify(b"untrusted", "0" * 64, nonce=NONCE)
         for i, old, new in [(0, "936", "935"), (1, "13", "1"), (1, "dynamic=1", "dynamic=0"),
                             (2, "eligible=1", "eligible=0"), (3, "9010", "9011"),
                             (4, "10322", "180000"), (4, "10322", "2"),

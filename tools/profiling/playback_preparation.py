@@ -15,9 +15,10 @@ In every mode the log must show that the measured Play went on and ended: its
 playback_smoke.summary, of at least two frames. A log cut off before that is
 refused. That record is also where Play ends for the checks below. A stop that
 only begins, or the line of a trigger alone, does not end it.
-The summary counts only whole: its line ends, and it has the app's last field,
-run_nonce, in full. That is "none", 32 hex digits, or "n" and 32 hex digits, as
-the launchers write it. A log without that field is refused.
+The summary counts only whole: its line ends, something follows it, and its last
+field, run_nonce, is the nonce the launcher gave the app (--nonce), in full. For
+an app that ran without one that is "none". Another nonce, one cut short or a
+log without that field is refused.
 A printed curve must follow the app's own rules for each keyframe and lie inside
 the cut, in every mode. With the measured checks, these logged grade changes
 during Play refuse the run: the smoke exposure step, a look applied, a Look
@@ -48,8 +49,6 @@ RESERVE = "play_gate.reserved"
 PLAY = "playback_smoke.start"
 TIMED = "playback_smoke.measured_session"   # the app names the Play it timed, once, after starting it
 ENDED = "playback_smoke.summary"   # written when that Play's session closes
-# Its last field in each form the app or a launcher writes. No form begins another, so a value cut short matches none.
-RUN_NONCE = re.compile(r"none|n?[0-9a-fA-F]{32}")
 ORDER = [SAMPLE, DONE, CHECK, SETTLE, CHECK, RESERVE, PLAY, TIMED, ENDED]
 SAMPLER = "look_assist.dynamic.sampler"
 TOGGLE = ("play.toggled.begin", "play.toggled.end")
@@ -129,14 +128,16 @@ def measured_grade(rows, *, require_play_scale=False):
                 binding_sha256=done["binding_sha256"], runtime=runtime)
 
 
-def verify(raw, digest, *, require_measured=False, require_play_scale=False):
+def verify(raw, digest, *, nonce, require_measured=False, require_play_scale=False):
     require_measured = require_measured or require_play_scale
     require(0 < len(raw) <= LIMIT and b"\0" not in raw, "invalid log size or encoding")
     require(hashlib.sha256(raw).hexdigest() == digest.lower(), "receipt log digest mismatch")
+    require(re.fullmatch("none|[0-9A-Za-z]{8,64}", nonce), "invalid expected nonce")     # what the app keeps of MLVAPP_RUN_NONCE
     rows = []
+    whole = False
     thread = None
     event, order = (MEASURED_EVENT, MEASURED_ORDER) if require_measured else (EVENT, ORDER)
-    for line in physical_lines(raw):
+    for line, followed in physical_lines(raw):
         match = record_at(line, event, may_warn=EXPOSURE_STEP)
         if not match:
             continue
@@ -152,8 +153,6 @@ def verify(raw, digest, *, require_measured=False, require_play_scale=False):
             require(len(rows) == len(order) or PLAY not in order[:len(rows)], "the grade changed during Play")
             continue
         fields, _ = record_fields(line, match.end())
-        if tag == ENDED and not RUN_NONCE.fullmatch(fields.get("run_nonce", "")):
-            continue  # Cut short, so it is no summary: Play is not shown to have ended.
         current = prefix.rsplit("[", 1)[1]
         if thread is None:
             thread = current
@@ -166,8 +165,11 @@ def verify(raw, digest, *, require_measured=False, require_play_scale=False):
         require(len(rows) < len(order) and tag == order[len(rows)],
                 "out of order or unexpected event " + tag)
         rows.append(fields)
+        whole = followed
     require(len(rows) >= len(order) - 1, "incomplete preparation or missing Play")
-    require(len(rows) == len(order), "the log does not show that the measured Play went on and ended")
+    # A summary in the last line may be cut short, and then it does not count.
+    require(len(rows) == len(order) and whole, "the log does not show that the measured Play went on and ended")
+    require(rows[-1].get("run_nonce", "").lower() == nonce.lower(), "wrong run or a nonce cut short: not shown that this Play went on and ended")
     sampling, done, initial, settle, measured, reserved, play, timed, ended = (
         row for name, row in zip(order, rows) if name in ORDER)
 
@@ -215,13 +217,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     parser.add_argument("--sha256", required=True)
+    parser.add_argument("--nonce", required=True, help="the MLVAPP_RUN_NONCE of the launch, or none")
     parser.add_argument("--require-measured", action="store_true")
     parser.add_argument("--require-play-scale", action="store_true",
                         help="require a measured grade and full effective scale at Play")
     args = parser.parse_args()
     try:
         with args.log.open("rb") as stream:
-            print(json.dumps(verify(stream.read(LIMIT + 1), args.sha256,
+            print(json.dumps(verify(stream.read(LIMIT + 1), args.sha256, nonce=args.nonce,
                                     require_measured=args.require_measured,
                                     require_play_scale=args.require_play_scale)))
     except (ValueError, OSError) as exc:

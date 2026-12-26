@@ -67,6 +67,10 @@ def retime(text, elapsed, frames=2):
 
 
 def inspect(text, **kwargs):
+    if text.endswith("\n"):
+        # The app goes on to write after the last record; a log that ends at one is cut off.
+        tag = "gpu_window_swap_calls" if "playback_smoke.gpu_window_swaps " in text.splitlines()[-1] else "cpu_summary"
+        text += f"[2026-12-23T00:44:57.705Z] [INFO] [0x28288] playback_smoke.{tag} session=1\r\n"
     raw = text.encode("utf-8")
     options = dict(sha256=hashlib.sha256(raw).hexdigest(), nonce=NONCE, width=1808,
                    height=2268, pipeline=TEXTURE, engine_mode=1, pace="paced", presenter="cuda_amaze")

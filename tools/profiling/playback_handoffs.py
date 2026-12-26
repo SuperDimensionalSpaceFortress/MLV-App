@@ -58,7 +58,8 @@ then null, and unknown_swap_times gives the reason. The figures up to Play stop 
 microsecond of the stop, as the log does not say which came first. An older log does not say it for any swap, so there all of them are null.
 A null figure is unknown; take it from no other field.
 A record is read only from a line that ends. What follows the last line end is not looked at, so a record that was still
-being written counts as missing.
+being written counts as missing. A log whose last line is a record of this audit is refused: the app writes more after each of
+them, so such a log was cut off, and a number that lost its last digits looks like a whole one.
 These contradictions are refused: a scale clamp that is off but names a requested scale, a frame record
 (HEAVY arm) that differs from its row, a run identity with another native rate or another render size, a summary of
 reduced reconstruction, a window-capture close with an earlier stop, swap summary times that are not its events' times.
@@ -109,6 +110,11 @@ PIPELINES = ("cpu", "gpu_preview", "gpu_recon_readback", "gpu_texture_readback",
              "gpu_texture_no_readback")
 TRACE_COLUMNS = ("i,frame,pos,t,iv,ready,uil,draw,render,queue,grab,credit,prev_end,ticks,busy,pred,max_tick_gap,"
                  "adv,adv_frames,last_adv,last_tick_diff,audio_syncs")
+# The app's own format of these columns. A value with decimals is also read as a plain whole number.
+TRACE_FORMAT = "%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.4f,%.3f,%d,%d,%d,%.3f,%d,%.4f,%.3f,%.0f,%d"
+WHOLE = "(?:0|[1-9][0-9]*)"
+TRACE_VALUE = {"%d": WHOLE, "%.0f": "-?" + WHOLE, "%.3f": f"-?{WHOLE}(?:[.][0-9]{{3}})?", "%.4f": f"-?{WHOLE}(?:[.][0-9]{{4}})?"}
+TRACE_ROW = re.compile(",".join(TRACE_VALUE[form] for form in TRACE_FORMAT.split(",")))
 # Records about the same Play that have no fixed place in the stream. check_side_records() compares some of their fields.
 SIDE = ("frame", "run_identity", "slip_summary", "cpu_dualiso_recon_scale_summary", "gpu_dualiso_recon_scale_summary")
 TAGS = ("start", "measured_session", "summary", "pace_unpaced", "pace_summary", "gpu_summary", "handoffs", "handoff_batch",
@@ -139,10 +145,17 @@ def number(text, maximum=2**64 - 1):
 
 
 def physical_lines(raw):
+    """Every line that ends, and whether more than line ends follows it. A line cut short is the last one of its file, whoever added
+    its line end, so a record that is needed counts only when something follows it. The app writes on after each such record."""
     # Only LF and CRLF terminate a record. Other separators must stay
     # attached to the fields they would otherwise hide from the validator.
-    # What follows the last line end is not a whole line, so no record is read from it.
-    return re.split(r"\r?\n", raw.decode("utf-8-sig"))[:-1]
+    # What follows the last line end is not a whole line, or even whole characters, so it goes before the bytes are decoded.
+    try:
+        lines = re.split(r"\r?\n", raw[:raw.rfind(b"\n") + 1].decode("utf-8-sig"))[:-1]
+    except UnicodeDecodeError:
+        raise ValueError("a line of the log is not UTF-8") from None
+    followed = raw.rstrip(b"\r\n").count(b"\n")
+    return [(line, i < followed) for i, line in enumerate(lines)]
 
 
 def record_fields(line, offset):
@@ -174,11 +187,12 @@ def records(raw, marker=MARKER, side=None):
     """Ignore unrelated messages. A record of the audited kinds with a bad or repeated field is refused, never skipped.
     SIDE records are put in side."""
     previous, measured = None, False
-    for line in physical_lines(raw):
+    for line, followed in physical_lines(raw):
         match = record_at(line, marker)
         if not match:
             continue
         tag = match[match.lastindex]
+        require(followed, f"the log ends at {tag}, which may be cut short")
         require(line[match.end():].startswith(" "), "missing field separator")
         fields, _ = record_fields(line, match.end())
         if tag == "measured_session":
@@ -702,10 +716,10 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
         require(tag == "present_trace_header" and trace.get("rows") == str(n), "missing timing trace")
         require(trace.get("cols") == TRACE_COLUMNS, "unknown timing columns")
         for i, display in enumerate(displays):
-            timing = take("present_trace")
-            tokens = timing.get("row", "").split(",")
-            require(len(tokens) == TRACE_COLUMNS.count(",") + 1 and tokens[:2] == [str(i), str(display)],
-                    "timing trace and handoffs disagree")
+            row = take("present_trace").get("row", "")
+            require(TRACE_ROW.fullmatch(row), "incomplete or invalid timing row")
+            tokens = row.split(",")
+            require(tokens[:2] == [str(i), str(display)], "timing trace and handoffs disagree")
             times.append(thousandths(tokens[3]))
         # Row times and the summary come from the same clock reads, each rounded on its own.
         require(abs(times[0] - thousandths(summary.get("first_present_ms", ""))) <= 1
