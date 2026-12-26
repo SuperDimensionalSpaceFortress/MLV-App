@@ -2778,9 +2778,13 @@ QString equalIsoClip(const QTemporaryDir &dir)
             if( size < 8 || at + static_cast<qsizetype>(size) > bytes.size() ) return QString();
             const char *type = bytes.constData() + at;
             if( !patch && std::memcmp(type, "EXPO", 4) == 0 )
+            {
+                if( size < sizeof(mlv_expo_hdr_t) ) return QString();
                 std::memcpy(&iso, bytes.constData() + at + offsetof(mlv_expo_hdr_t, isoValue), sizeof iso);
+            }
             if( patch && std::memcmp(type, "DISO", 4) == 0 )
             {
+                if( size < sizeof(mlv_diso_hdr_t) ) return QString();
                 std::memcpy(bytes.data() + at + offsetof(mlv_diso_hdr_t, isoValue), &iso, sizeof iso);
                 ++patched;
             }
@@ -2866,14 +2870,17 @@ QString flatClip(const QTemporaryDir &dir)
     return writeBytes(path, bytes) ? path : QString();
 }
 
-struct ForcedRun { int exitCode = -1; QString text; QList<QJsonObject> events; int filesLeft = -1; };
+/* encoderRead: what the stand-in encoder wrote about its input; 0 when it wrote nothing. */
+struct ForcedRun { int exitCode = -1; QString text; QList<QJsonObject> events; int filesLeft = -1; qlonglong encoderRead = 0; };
 
 /* One frame of `clip` through the rendered H.264 runner. filesLeft counts every file under the output folder after it. */
 ForcedRun runForcedRender(const QTemporaryDir &dir, const QString &name, const QString &clip, const QString &receipt)
 {
     const QString out = QDir(dir.path()).filePath(name);
     const QString logPath = QDir(dir.path()).filePath(name + QStringLiteral(".log"));
+    const QString readPath = QDir(dir.path()).filePath(QStringLiteral("encoder_read.txt"));
     ASSERT_TRUE(QDir().mkpath(out));
+    ASSERT_TRUE(!QFileInfo::exists(readPath) || QFile::remove(readPath));
     ForcedRun run;
     {
         BatchCliScope scope(logPath);
@@ -2888,6 +2895,7 @@ ForcedRun runForcedRender(const QTemporaryDir &dir, const QString &name, const Q
     }
     run.text = readText(logPath);
     run.events = s_events;
+    run.encoderRead = readText(readPath).trimmed().toLongLong();
     run.filesLeft = 0;
     for( QDirIterator it(out, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories); it.hasNext(); it.next() ) ++run.filesLeft;
     return run;
@@ -3001,6 +3009,7 @@ TEST(BatchRunnerCli, AForcedHqRenderStopsAtAFrameThatDoesNotMerge)
     ASSERT_TRUE(aborted.first().startsWith(QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED flat frames=0/1 partial_removed=")));
     ASSERT_EQ(0, (int)linesStartingWith(run.text, QStringLiteral("[BATCH] RENDER_PROGRESS ")).size());
     ASSERT_EQ(0, run.filesLeft);
+    ASSERT_TRUE(run.encoderRead == 0);
 
     ASSERT_EQ(1, (int)stops.size());
     const QJsonObject stop = stops.first();
@@ -3023,11 +3032,13 @@ TEST(BatchRunnerCli, AForcedHqRenderThatMergesReachesTheEncoder)
     const ForcedRun run = runForcedRender(dir, QStringLiteral("merged"), clip, receipt);
     const QStringList progress = linesStartingWith(run.text, QStringLiteral("[BATCH] RENDER_PROGRESS "));
     /* the progress line alone proves no encoder: the pipe takes a frame for an encoder that has already ended */
-    const QString readPath = QDir(dir.path()).filePath(QStringLiteral("encoder_read.txt"));
-    const qlonglong encoderRead = QFileInfo::exists(readPath) ? readText(readPath).trimmed().toLongLong() : -1;
-    std::printf("[FORCED-CONTROL] exit=%d encoder_read=%lld %s\n", run.exitCode, encoderRead,
+    std::printf("[FORCED-CONTROL] exit=%d encoder_read=%lld %s\n", run.exitCode, run.encoderRead,
                 progress.join(QLatin1Char('|')).trimmed().toLocal8Bit().constData());
-    ASSERT_TRUE(encoderRead > 0);
+#ifdef Q_OS_WIN
+    ASSERT_TRUE(run.encoderRead > 0); /* lines */
+#else
+    ASSERT_TRUE(run.encoderRead == 320 * 240 * 6); /* one whole rgb48 frame */
+#endif
     ASSERT_EQ(1, (int)progress.size());
     ASSERT_TRUE(progress.first().startsWith(QStringLiteral("[BATCH] RENDER_PROGRESS equal_iso frames=1/1 ")));
     ASSERT_EQ(0, (int)linesStartingWith(run.text, QStringLiteral("[BATCH] ERROR: RENDER_DUAL_ISO_NOT_APPLIED ")).size());

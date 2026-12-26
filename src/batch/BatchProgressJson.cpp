@@ -592,7 +592,7 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
         /* r5 (fable r4 B1, face 1): with no current clip, the clip ends where the record's fixed fields
          * " frames=<n>/<m> partial_removed=" start. Where they occur more than once (the clip name holds them, and so does
          * the path, which carries the clip), the boundary is a guess the event names (clipAmbiguous): the last place whose
-         * path carries the clip before it, else the last place. */
+         * path carries the clip before it, else the first place. */
         if( stoppedRender && !restStartsWithClip )
         {
             static const QRegularExpression fixedFields( QStringLiteral(" frames=\\d+/\\d+ partial_removed=") );
@@ -605,11 +605,12 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
             }
             if( !places.isEmpty() )
             {
-                int pick = places.size() - 1;
+                int pick = 0;
                 if( places.size() > 1 )
                 {
-                    /* r10: a path always "carries" an empty clip, so the place at 0 is never evidence; with no better
-                     * place the last one stands, as before */
+                    /* r10: a path always "carries" an empty clip, so the place at 0 is never evidence. With no better place
+                     * the first one stands (adversary 0db221bd A1): the fields hold a '/', which no source base name can,
+                     * and an explicit output path can hold them without carrying the clip */
                     for( int i = places.size() - 1; i >= 0; --i )
                         if( places.at( i ).first > 0
                          && rest.mid( places.at( i ).second ).contains( rest.left( places.at( i ).first ) ) ) { pick = i; break; }
