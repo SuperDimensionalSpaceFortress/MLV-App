@@ -32,6 +32,7 @@ Section headings are stable IDs. Demoted sections and where they went:
 
 | Section (stable ID) | Now lives in |
 |---|---|
+| Data retention and purge checks | [agents/testing-and-notes.md](agents/testing-and-notes.md) |
 | Agent Bridge — Session Closeout | [claude/session-closeout.md](claude/session-closeout.md) |
 | Agent Bridge — Session Startup (Hook-Driven) | [claude/agent-bridge-session-startup.md](claude/agent-bridge-session-startup.md) |
 | Architecture (Locked — Do Not Deviate) | [claude/batch-cli-spec.md](claude/batch-cli-spec.md) |
