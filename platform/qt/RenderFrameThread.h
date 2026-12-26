@@ -304,6 +304,7 @@ public:
         double dualIsoPreviewRowscaleMs = 0.0;
         double frameReadyEmitStageTime = 0.0;
         PresentationContext presentationContext;
+        bool rawFixEditedDuringRender = false;   // DisplayPreviewCachePolicy.h: show this picture, do not keep it
         bool processedFrame8Active = false;
         uint64_t processedFrame8Signature = 0;
         bool processedFrame16Active = false;
@@ -644,6 +645,7 @@ private:
         double dualIsoPreviewRowscaleMs = 0.0;
         double frameReadyEmitStageTime = 0.0;
         ReadyFrame::PresentationContext presentationContext;
+        bool rawFixEditedDuringRender = false;
         bool processedFrame8Active = false;
         uint64_t processedFrame8Signature = 0;
         bool processedFrame16Active = false;
@@ -708,6 +710,7 @@ private:
             dualIsoPreviewRegressionMs = 0.0;
             dualIsoPreviewRowscaleMs = 0.0;
             frameReadyEmitStageTime = 0.0;
+            rawFixEditedDuringRender = false;
             processedFrame8Active = false;
             processedFrame8Signature = 0;
             processedFrame16Active = false;

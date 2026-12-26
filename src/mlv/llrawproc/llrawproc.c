@@ -9339,14 +9339,15 @@ int llrpGetVerticalStripeMode(mlvObject_t * video)
 }
 
 /* Writes one of the four flags fix_flag_changes counts. Write and count are one step under the lock, so a render that read
- * the new value finds the count raised when it asks for it (mlv_receipt_fix_flag_changes in video_mlv.c). */
+ * the new value under it finds the count raised when it asks for it. mlv_receipt_fix_flag_changes in video_mlv.c asks
+ * without the lock, so the count is raised last. */
 static void llrawproc_set_fix_flag(mlvObject_t * video, int * flag, int value)
 {
     pthread_mutex_lock(&video->llrawproc_mutex);
     if (*flag != value)
     {
         *flag = value;
-        ++video->llrawproc->fix_flag_changes;
+        __atomic_fetch_add(&video->llrawproc->fix_flag_changes, 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&video->llrawproc_mutex);
 }

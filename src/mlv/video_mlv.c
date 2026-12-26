@@ -1316,19 +1316,27 @@ static uint64_t mlv_render_mutable_state_fingerprint(mlvObject_t * video)
 
 /* How often the receipt's four raw-fix flags have changed. A picture made while one changed may have the edit or lack it,
  * whatever the flags say afterwards: a flag switched on and back off reads the same as before. Such a picture is returned
- * but not cached, and the next request renders again. An entry point samples this before the signature it looks up, and
- * compares it after the signature it stores under. */
-static uint64_t mlv_receipt_fix_flag_changes(mlvObject_t * video)
+ * but not cached, and the next request renders again. An entry point samples this before the signature it looks up. The
+ * store compares it in the critical section that makes the entry ready: an edit before that is seen, and after a later one
+ * the app empties the caches, which finds the entry. It takes no lock, so a store may ask with any lock held. The setter
+ * raises the count after it wrote the flag, so a render that read the new value under llrawproc_mutex finds it raised. */
+uint64_t mlv_receipt_fix_flag_changes(const mlvObject_t * video)
 {
     if (!video || !video->llrawproc)
     {
         return 0;
     }
-    pthread_mutex_lock(&video->llrawproc_mutex);
-    const uint64_t changes = video->llrawproc->fix_flag_changes;
-    pthread_mutex_unlock(&video->llrawproc_mutex);
-    return changes;
+    return __atomic_load_n(&video->llrawproc->fix_flag_changes, __ATOMIC_ACQUIRE);
 }
+
+/* Where the pipeline tests let an edit come in. Only tests/pipeline/pipeline_tests.pro defines the switch. */
+#ifdef MLV_RENDER_OVERLAP_TEST_SEAM
+void (*g_mlv_render_overlap_test_seam)(mlvObject_t * video, const char * where) = NULL;
+#define MLV_RENDER_OVERLAP_SEAM(video, where) \
+    do { if (g_mlv_render_overlap_test_seam) g_mlv_render_overlap_test_seam((video), (where)); } while (0)
+#else
+#define MLV_RENDER_OVERLAP_SEAM(video, where) ((void)0)
+#endif
 
 /* For a returned 8-bit picture that is not cached: the frame's consumers read these fields after the render. */
 static void mlv_note_processed_frame_8bit_not_cached(mlvObject_t * video)
@@ -2190,13 +2198,33 @@ static uint16_t * mlv_prepare_processed_frame_16bit_cache(mlvObject_t * video,
     return cache;
 }
 
+/* Makes a filled 16-bit entry ready (a slot of the ring, or below 0 the current frame), unless a raw-fix flag changed since
+ * the render's entry. The 16-bit entries have no lock of their own, so this holds the setters' lock: a setter comes before
+ * the check, or after the entry is there for the app to invalidate. Call it without llrawproc_mutex. */
+static void mlv_publish_16bit_entry_unless_edited(mlvObject_t * video, int slot, uint64_t entryFixChanges)
+{
+    pthread_mutex_lock(&video->llrawproc_mutex);
+    const int unedited = mlv_receipt_fix_flag_changes(video) == entryFixChanges;
+    if (slot >= 0)
+    {
+        video->processed_16bit_cache_active[slot] = (uint8_t)unedited;
+    }
+    else
+    {
+        video->current_processed_frame_active = unedited;
+        if (!unedited) video->current_processed_frame_signature = 0;
+    }
+    pthread_mutex_unlock(&video->llrawproc_mutex);
+}
+
 static void mlv_store_processed_frame_16bit_cache_with_scale(mlvObject_t * video,
                                                              uint64_t frameIndex,
                                                              int threads,
                                                              uint64_t signature,
                                                              const uint16_t * frame_data,
                                                              uint64_t rgb_frame_words,
-                                                             int scaleFactor)
+                                                             int scaleFactor,
+                                                             uint64_t entryFixChanges)
 {
     const double store_start = mlv_stage_timing_now();
     uint16_t * cache = mlv_prepare_processed_frame_16bit_cache(video, rgb_frame_words);
@@ -2226,12 +2254,14 @@ static void mlv_store_processed_frame_16bit_cache_with_scale(mlvObject_t * video
         return;
     }
 
+    video->processed_16bit_cache_active[slot] = 0;
     memcpy(slot_buffer, frame_data, (size_t)rgb_frame_words * sizeof(uint16_t));
-    video->processed_16bit_cache_active[slot] = 1;
     video->processed_16bit_cache_frame[slot] = frameIndex;
     video->processed_16bit_cache_threads[slot] = threads;
     video->processed_16bit_cache_signature[slot] = signature;
     video->processed_16bit_cache_scale[slot] = normalizedScale;
+    MLV_RENDER_OVERLAP_SEAM(video, "before-16bit-ring-store");
+    mlv_publish_16bit_entry_unless_edited(video, slot, entryFixChanges);
     g_mlv_last_processed16_cache_store_ms += (mlv_stage_timing_now() - store_start) * 1000.0;
     mlv_stage_timing_note_elapsed("processed16_cache_store",
                                   frameIndex,
@@ -2251,7 +2281,8 @@ static void mlv_store_processed_frame_16bit_cache(mlvObject_t * video,
                                                      signature,
                                                      frame_data,
                                                      rgb_frame_words,
-                                                     1);
+                                                     1,
+                                                     mlv_receipt_fix_flag_changes(video));
 }
 
 static void mlv_reset_processed_frame_8bit_cache_locked(mlvObject_t * video)
@@ -2599,8 +2630,15 @@ static void mlv_store_processed_frame_8bit_cache_with_scale(mlvObject_t * video,
                                                             int prefetched,
                                                             int scaleFactor,
                                                             int phase4bPath,
-                                                            int phase4bYCropRows)
+                                                            int phase4bYCropRows,
+                                                            uint64_t entryFixChanges)
 {
+    if (mlv_receipt_fix_flag_changes(video) != entryFixChanges)
+    {
+        mlv_note_processed_frame_8bit_not_cached(video);
+        return;
+    }
+
     /* Aggressive x1/x2/x4 playback is the hot sequential lane now. When the
      * foreground render is not already serving the direct8 path, the cache
      * write mostly adds mutex/copy overhead for a frame that is not being
@@ -2624,19 +2662,29 @@ static void mlv_store_processed_frame_8bit_cache_with_scale(mlvObject_t * video,
         return;
     }
 
+    MLV_RENDER_OVERLAP_SEAM(video, "before-8bit-store");
     const double store_start = mlv_stage_timing_now();
     pthread_mutex_lock(&video->processed8_prefetch_mutex);
-    mlv_store_processed_frame_8bit_cache_locked_with_scale(video,
-                                                           frameIndex,
-                                                           threads,
-                                                           signature,
-                                                           frame_data,
-                                                           rgb_frame_size,
-                                                           update_current_entry,
-                                                           prefetched,
-                                                           scaleFactor,
-                                                           phase4bPath,
-                                                           phase4bYCropRows);
+    /* Asked again in here: this is the lock the app's invalidation takes. */
+    if (mlv_receipt_fix_flag_changes(video) == entryFixChanges)
+    {
+        mlv_store_processed_frame_8bit_cache_locked_with_scale(video,
+                                                               frameIndex,
+                                                               threads,
+                                                               signature,
+                                                               frame_data,
+                                                               rgb_frame_size,
+                                                               update_current_entry,
+                                                               prefetched,
+                                                               scaleFactor,
+                                                               phase4bPath,
+                                                               phase4bYCropRows);
+    }
+    else
+    {
+        video->current_processed_frame_8bit_active = 0;
+        video->current_processed_frame_8bit_signature = 0;
+    }
     pthread_mutex_unlock(&video->processed8_prefetch_mutex);
     g_mlv_last_processed8_cache_store_ms += (mlv_stage_timing_now() - store_start) * 1000.0;
     mlv_stage_timing_note_elapsed("processed8_cache_store",
@@ -3097,7 +3145,6 @@ static void mlv_processed8_prefetch_execute_task(const mlv_processed8_prefetch_t
                   task->scaleFactor);
         const int phase4bPath = renderOk ? mlv_phase4bv2_last_path_taken() : 0;
         const int phase4bYCropRows = renderOk ? mlv_phase4bv3_last_y_crop_rows() : 0;
-        const int fixFlagsKept = mlv_receipt_fix_flag_changes(task->video) == task->fixFlagChanges;
 
         int debugStored = 0;
         pthread_mutex_lock(&task->video->processed8_prefetch_mutex);
@@ -3116,7 +3163,7 @@ static void mlv_processed8_prefetch_execute_task(const mlv_processed8_prefetch_t
             pthread_cond_broadcast(&task->video->processed8_prefetch_cond);
         }
         if (renderOk
-            && fixFlagsKept
+            && mlv_receipt_fix_flag_changes(task->video) == task->fixFlagChanges
             && !task->video->processed8_prefetch_stop
             && task->generation == task->video->processed8_prefetch_generation
             && !mlv_processed_frame_8bit_cache_contains_locked_with_scale(task->video,
@@ -6338,24 +6385,20 @@ void mlv_phase4bv_reset_env_cache_for_testing(void)
  * absolute coordinates or column indices. Sharp/Smooth playback falls back
  * when any are enabled; Aggressive Performance preview may skip them as an
  * explicit coarse-preview approximation. Dual ISO HQ recon is the headline
- * case; if it's enabled and the path is otherwise compatible, v2 is safe. */
+ * case; if it's enabled and the path is otherwise compatible, v2 is safe.
+ * The four flags are read in one hold of the setters' lock. Read one by one, an edit that switches one on and then another
+ * off can fall between the reads, and they all look off though one was on the whole time. A caller asks once per attempt,
+ * and what it then tells llrawproc rests on that answer. Call it without llrawproc_mutex. */
 static int mlv_phase4bv2_receipt_compatible(mlvObject_t * video)
 {
     if (!video || !video->llrawproc) return 0;
-    llrawprocObject_t * shared = video->llrawproc;
-    if (mlvPlaybackAggressivePreviewMode()
-     && (shared->focus_pixels
-      || shared->bad_pixels
-      || shared->vertical_stripes
-      || shared->pattern_noise))
-    {
-        return 1;
-    }
-    if (shared->focus_pixels) return 0;
-    if (shared->bad_pixels) return 0;
-    if (shared->vertical_stripes) return 0;
-    if (shared->pattern_noise) return 0;
-    return 1;
+    const llrawprocObject_t * shared = video->llrawproc;
+    pthread_mutex_lock(&video->llrawproc_mutex);
+    int fixes_on = shared->focus_pixels != 0;
+    MLV_RENDER_OVERLAP_SEAM(video, "between-flag-reads");
+    fixes_on |= shared->bad_pixels || shared->vertical_stripes || shared->pattern_noise;
+    pthread_mutex_unlock(&video->llrawproc_mutex);
+    return !fixes_on || mlvPlaybackAggressivePreviewMode();
 }
 
 /* Phase 4B-v2: one-shot diagnostic logger. Set MLVAPP_LOG_PHASE4BV2=1 to
@@ -9430,10 +9473,11 @@ processed16_store:
             {
                 memcpy(processed_cache, outputFrame, (size_t)rgb_frame_size * sizeof(uint16_t));
             }
-            video->current_processed_frame_active = 1;
             video->current_processed_frame = frameIndex;
             video->current_processed_frame_threads = threads;
             video->current_processed_frame_signature = final_signature;
+            MLV_RENDER_OVERLAP_SEAM(video, "before-16bit-exact-store");
+            mlv_publish_16bit_entry_unless_edited(video, -1, entry_fix_changes);
         }
         else
         {
@@ -9449,7 +9493,8 @@ processed16_store:
                                                              final_signature,
                                                              outputFrame,
                                                              rgb_frame_size,
-                                                             normalizedScale);
+                                                             normalizedScale,
+                                                             entry_fix_changes);
         }
     }
     else
@@ -9730,24 +9775,18 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
         const int stored_phase4b_path = mlv_phase4bv2_last_path_taken();
         const int stored_phase4b_y_crop_rows = mlv_phase4bv3_last_y_crop_rows();
 
-        if (mlv_receipt_fix_flag_changes(video) == entry_fix_changes)
-        {
-            mlv_store_processed_frame_8bit_cache_with_scale(video,
-                                                            frameIndex,
-                                                            threads,
-                                                            stored_signature,
-                                                            outputFrame,
-                                                            rgb_frame_size,
-                                                            1,
-                                                            0,
-                                                            normalizedScale,
-                                                            stored_phase4b_path,
-                                                            stored_phase4b_y_crop_rows);
-        }
-        else
-        {
-            mlv_note_processed_frame_8bit_not_cached(video);
-        }
+        mlv_store_processed_frame_8bit_cache_with_scale(video,
+                                                        frameIndex,
+                                                        threads,
+                                                        stored_signature,
+                                                        outputFrame,
+                                                        rgb_frame_size,
+                                                        1,
+                                                        0,
+                                                        normalizedScale,
+                                                        stored_phase4b_path,
+                                                        stored_phase4b_y_crop_rows,
+                                                        entry_fix_changes);
 
         /* S5_processed8 capture (direct8 fast path) */
         if (mlv_pipeline_capture_should_capture_frame(frameIndex))
@@ -9869,25 +9908,19 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
             video->current_processed_frame_active
                 ? video->current_processed_frame_signature
                 : mlv_processed_frame_signature_with_scale(video, frameIndex, normalizedScale);
-        if (mlv_receipt_fix_flag_changes(video) == entry_fix_changes)
-        {
-            mlv_store_processed_frame_8bit_cache_with_scale(
-                video,
-                frameIndex,
-                threads,
-                stored_signature,
-                outputFrame,
-                rgb_frame_size,
-                1,
-                0,
-                normalizedScale,
-                mlv_phase4bv2_last_path_taken(),
-                mlv_phase4bv3_last_y_crop_rows());
-        }
-        else
-        {
-            mlv_note_processed_frame_8bit_not_cached(video);
-        }
+        mlv_store_processed_frame_8bit_cache_with_scale(
+            video,
+            frameIndex,
+            threads,
+            stored_signature,
+            outputFrame,
+            rgb_frame_size,
+            1,
+            0,
+            normalizedScale,
+            mlv_phase4bv2_last_path_taken(),
+            mlv_phase4bv3_last_y_crop_rows(),
+            entry_fix_changes);
     }
 
     g_mlv_last_processed8_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
@@ -10037,11 +10070,7 @@ int getMlvProcessedFrame8ScaledFromRaw16(mlvObject_t * video,
         mlv_processed_frame_signature_with_scale(video, frameIndex, normalizedScale);
     const int stored_phase4b_path = mlv_phase4bv2_last_path_taken();
     const int stored_phase4b_y_crop_rows = mlv_phase4bv3_last_y_crop_rows();
-    if (!skip_processed8_main_cache && mlv_receipt_fix_flag_changes(video) != entry_fix_changes)
-    {
-        mlv_note_processed_frame_8bit_not_cached(video);
-    }
-    else if (!skip_processed8_main_cache)
+    if (!skip_processed8_main_cache)
     {
         mlv_store_processed_frame_8bit_cache_with_scale(video,
                                                         frameIndex,
@@ -10053,7 +10082,8 @@ int getMlvProcessedFrame8ScaledFromRaw16(mlvObject_t * video,
                                                         0,
                                                         normalizedScale,
                                                         stored_phase4b_path,
-                                                        stored_phase4b_y_crop_rows);
+                                                        stored_phase4b_y_crop_rows,
+                                                        entry_fix_changes);
     }
 
     g_mlv_last_processed8_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
@@ -10168,7 +10198,8 @@ int getMlvProcessedFrame8ScaledFromReconnedRaw16(mlvObject_t * video,
                                                         0,
                                                         normalizedScale,
                                                         stored_phase4b_path,
-                                                        stored_phase4b_y_crop_rows);
+                                                        stored_phase4b_y_crop_rows,
+                                                        mlv_receipt_fix_flag_changes(video));   /* not guarded yet */
     }
 
     g_mlv_last_processed8_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
@@ -10643,7 +10674,8 @@ int getMlvProcessedFrame8ScaledFromReducedReconnedRaw16(mlvObject_t * video,
                                                         0,
                                                         normalizedScale,
                                                         0,
-                                                        full_h - reducedHeight * normalizedScale);
+                                                        full_h - reducedHeight * normalizedScale,
+                                                        mlv_receipt_fix_flag_changes(video));   /* not guarded yet */
     }
     else
     {

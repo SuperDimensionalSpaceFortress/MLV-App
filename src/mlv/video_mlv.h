@@ -581,6 +581,8 @@ int getMlvLastProcessed8DirectPathActive(void);
 int getMlvLastProcessed8CacheHit(void);
 int getMlvLastProcessed8CacheHitScaleFactor(void);
 int getMlvLastProcessed8PrefetchHit(void);
+/* How often the receipt's four raw-fix flags have changed; takes no lock. A picture whose render saw it change is not kept. */
+uint64_t mlv_receipt_fix_flag_changes(const mlvObject_t * video);
 int getMlvProcessed8PrefetchEnabledForTesting(const mlvObject_t * video);
 int mlvWaitForProcessed8PrefetchIdleForTesting(mlvObject_t * video, uint32_t timeout_ms);
 void mlvSetProcessed8PrefetchPrepareFailuresForTesting(mlvObject_t * video, int count);

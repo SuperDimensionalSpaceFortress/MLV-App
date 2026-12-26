@@ -2008,6 +2008,7 @@ bool RenderFrameThread::acquireReadySlotLocked( ReadyFrame *frame,
         frame->dualIsoPreviewRegressionMs = slot.dualIsoPreviewRegressionMs;
         frame->dualIsoPreviewRowscaleMs = slot.dualIsoPreviewRowscaleMs;
         frame->frameReadyEmitStageTime = slot.frameReadyEmitStageTime;
+        frame->rawFixEditedDuringRender = slot.rawFixEditedDuringRender;
         frame->processedFrame8Active = slot.processedFrame8Active;
         frame->processedFrame8Signature = slot.processedFrame8Signature;
         frame->processedFrame16Active = slot.processedFrame16Active;
@@ -4309,6 +4310,8 @@ void RenderFrameThread::drawFrame( int slotIndex,
                                    bool decodedRawFrameAlreadyReconned )
 {
     FrameSlot &slot = m_frameSlots[slotIndex];
+    /* PROCESSED8-RENDER-OVERLAP-BYTES-RACE-1 r4: before every render call below, so whatever their stores refuse is seen. */
+    const uint64_t rawFixChangesAtDrawFrameEntry = mlv_receipt_fix_flag_changes( m_pMlvObject );
     /* CPU-S1-DUALISO-MIX-CHROMA-LEVER-2 r3: the llrawproc run count at entry, so the AVX2 proof
      * published below describes this frame's run only (ReconWorkerSplit.h). */
     const quint64 llrpRunGenerationAtDrawFrameEntry =
@@ -7779,6 +7782,9 @@ bad_frame_redraw:
         m_pMlvObject && m_pMlvObject->current_processed_frame_active;
     slot.processedFrame16Signature =
         m_pMlvObject ? m_pMlvObject->current_processed_frame_signature : 0;
+    /* After the four fields above: an edit empties them too, and an empty one looks like a route that has no signature. */
+    slot.rawFixEditedDuringRender =
+        mlv_receipt_fix_flag_changes( m_pMlvObject ) != rawFixChangesAtDrawFrameEntry;
     if( m_pMlvObject && m_pMlvObject->llrawproc )
     {
         slot.dualIsoPattern = m_pMlvObject->llrawproc->diso_pattern;

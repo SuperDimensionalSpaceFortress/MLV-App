@@ -16,6 +16,9 @@ DEFINES += STDOUT_SILENT
 # replaced. See that file for why (and r9 below for the real codec beside it).
 DEFINES += ENABLE_JPEG2K
 
+# PROCESSED8-RENDER-OVERLAP-BYTES-RACE-1: the points in video_mlv.c where test_processed8_render_overlap.cpp lets an edit in.
+DEFINES += MLV_RENDER_OVERLAP_TEST_SEAM
+
 # PLAYBACK-SOURCE-FRAME-IDENTITY-1 r9: the JPEG2K source identity is the DECODED picture, so a real codestream must go
 # through the real decoder. OpenJPH is linked as MLVApp.pro links it (same source list, same AVX/AVX2/AVX512 and WASM
 # exclusions), plus SSSE3 excluded because this build's C++ flags have no -mssse3 (OpenJPH then selects its generic block
@@ -210,6 +213,7 @@ HEADERS += \
     $$REPO_ROOT/src/batch/ReceiptXmlWalk.h \
     $$REPO_ROOT/src/processing/ThreadExitCache.h \
     $$REPO_ROOT/platform/qt/Debayered16ReconReusePolicy.h \
+    $$REPO_ROOT/platform/qt/DisplayPreviewCachePolicy.h \
     $$REPO_ROOT/tests/common/minitest.h \
     $$REPO_ROOT/tests/common/test_artifacts.h \
     $$REPO_ROOT/tests/common/test_runtime.h \
