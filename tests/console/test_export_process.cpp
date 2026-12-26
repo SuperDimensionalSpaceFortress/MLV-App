@@ -1192,6 +1192,145 @@ TEST( ExportProcess, QueueLimitCountsTheWaitUntilRoomWasSeen )
     ASSERT_EQ( 0, wrong );
 }
 
+// Adversary e7082ba5 A2: Unix reports each part of a write that the encoder took. A part is not a frame: only a write that is
+// taken completely starts the stall time again. Two writes of 1 MiB are queued (8 s each at 128 KiB/s), output comes every
+// 200 ms and a part after every `every` outputs. The refusal is checked against the time since the last complete write.
+TEST( ExportProcess, QueueLimitPartsOfAFrameAreNoProgress )
+{
+    using export_process::StreamingPipelineTestAccess;
+    const QByteArray frame = numberedFrame( 0 );
+    const qint64 step = 200;
+    int points = 0;
+    int wrong = 0;
+    for( const int given : { 1000, 120000 } )
+    {
+        for( const qint64 part : { qint64( 1 ), qint64( 4096 ), kFrameBytes - 1, kFrameBytes, kFrameBytes + 1 } )
+        {
+            for( const int every : { 1, 44, 49, 595 } ) // 45 outputs reach the shorter limit; 595 are the 119 s of the finding
+            {
+                GatedEncoder encoder; // its gate stays shut
+                ASSERT_TRUE( encoder.start() );
+                ASSERT_TRUE( encoder.fillPipe() );
+                for( int write = 0; write < 2; ++write ) ASSERT_TRUE( encoder.pipeline.writeAll( frame.constData(), frame.size() ) );
+                qint64 now = 0;
+                qint64 taken = 0;
+                qint64 since = 0; // since the last write was taken completely
+                bool refused = false;
+                StreamingPipelineTestAccess::setClock( encoder.pipeline, [&]() { return now; } );
+                StreamingPipelineTestAccess::setFirstLookClock( encoder.pipeline, [&]( const QElapsedTimer & ) {
+                    for( int output = 1; output <= 20000 && !refused; ++output )
+                    {
+                        now += step;
+                        since += step;
+                        const qint64 bytes = output % every ? 0 : qMin( part, 2 * kFrameBytes - taken );
+                        if( bytes > 0 )
+                        {
+                            emit StreamingPipelineTestAccess::front( encoder.pipeline ).bytesWritten( bytes );
+                            if( ( taken + bytes ) / kFrameBytes > taken / kFrameBytes ) since = 0;
+                            taken += bytes;
+                        }
+                        StreamingPipelineTestAccess::outputCame( encoder.pipeline );
+                        refused = StreamingPipelineTestAccess::waitRefused( encoder.pipeline );
+                    }
+                    return 1.0;
+                } );
+                encoder.pipeline.setQueueLimit( 64 * kFrameBytes, {}, given );
+                const bool accepted = StreamingPipelineTestAccess::waitForRoom( encoder.pipeline, 1 );
+                const qint64 limit = given + ( taken < 2 * kFrameBytes ? 8000 : 0 );
+                ++points;
+                if( !refused || accepted || since < limit || since > limit + 3 * step )
+                {
+                    ++wrong;
+                    std::cerr << "given=" << given << " part=" << part << " every=" << every << " taken=" << taken << " refused=" << refused
+                              << " since=" << since << " limit=" << limit << "\n";
+                }
+                ASSERT_TRUE( encoder.stopReader() );
+            }
+        }
+    }
+    std::cerr << "points=" << points << " wrong=" << wrong << "\n";
+    ASSERT_EQ( 0, wrong );
+}
+
+// The same for an encoder that prints nothing: 4096 bytes before every slice of the wait, and the frame does not fit.
+TEST( ExportProcess, QueueLimitPartsOfAFrameAreNoProgressInAQuietWait )
+{
+    using export_process::StreamingPipelineTestAccess;
+    GatedEncoder encoder; // its gate stays shut
+    ASSERT_TRUE( encoder.start() );
+    ASSERT_TRUE( encoder.fillPipe() );
+    encoder.pinFirstLook( 0.0 );
+    const QByteArray frame = numberedFrame( 0 );
+    ASSERT_TRUE( encoder.pipeline.writeAll( frame.constData(), frame.size() ) );
+    int asked = 0;
+    encoder.pipeline.setQueueLimit( 1, [&]() {
+        if( ++asked > 200 ) return true; // no stall was seen
+        emit StreamingPipelineTestAccess::front( encoder.pipeline ).bytesWritten( 4096 );
+        return false;
+    }, 1000, 0 );
+    ASSERT_FALSE( encoder.pipeline.writeAll( frame.constData(), frame.size() ) );
+    if( asked > 200 ) std::cerr << "asked=" << asked << "\n";
+    ASSERT_TRUE( asked <= 200 );
+    ASSERT_TRUE( encoder.pipeline.diagnostics().contains( QStringLiteral("\nno frame was taken completely for ") ) );
+    ASSERT_TRUE( encoder.stopReader() );
+}
+
+// Adversary e7082ba5 A3: this process can be paused between any two statements of the wait. A pause of 250 ms is put in front
+// of each reading of the clock in turn, up to the one that sees the room. All of them are a part of the wait, whichever two
+// readings they lie between; only the pause before the first reading is in front of the wait.
+TEST( ExportProcess, QueueLimitCountsAPauseAnywhereInTheWait )
+{
+    using export_process::StreamingPipelineTestAccess;
+    const QByteArray frame = numberedFrame( 0 );
+    int points = 0;
+    int wrong = 0;
+    for( int pauseAt = 1; pauseAt <= 12; ++pauseAt )
+    {
+        qint64 now = 0;
+        qint64 startedAt = 0;
+        int readings = 0;
+        int asked = 0;
+        bool noted = false;
+        GatedEncoder encoder;
+        ASSERT_TRUE( encoder.start() );
+        QProcess &front = StreamingPipelineTestAccess::front( encoder.pipeline );
+        const auto hasRoom = [&]() { return encoder.pipeline.queuedBytes() + kFrameBytes <= kQueueLimit; };
+        encoder.pipeline.setQueueLimit( kQueueLimit, [&]() {
+            if( ++asked == 4 && !encoder.openGate( "read" ) ) return true;
+            return false;
+        } );
+        while( true )
+        {
+            while( front.waitForBytesWritten( 100 ) ) {} // until nothing more is taken, so the first look finds no room
+            if( !hasRoom() ) break;
+            ASSERT_TRUE( encoder.pipeline.writeAll( frame.constData(), frame.size() ) );
+        }
+        asked = 0;
+        QObject::connect( &front, &QProcess::bytesWritten, [&]( qint64 ) { noted = true; } );
+        StreamingPipelineTestAccess::setClock( encoder.pipeline, [&]() {
+            ++readings;
+            if( !noted ) now += readings == pauseAt ? 251 : 1;
+            if( readings == 1 ) startedAt = now;
+            return now;
+        } );
+        const double before = encoder.pipeline.queueCounters().waitedMs;
+        ASSERT_TRUE( encoder.pipeline.writeAll( frame.constData(), frame.size() ) );
+        ASSERT_TRUE( noted );
+        ASSERT_TRUE( readings > pauseAt );
+        const double waitedMs = encoder.pipeline.queueCounters().waitedMs - before;
+        const double expected = static_cast<double>( now - startedAt );
+        ++points;
+        if( qAbs( waitedMs - expected ) > 1e-6 )
+        {
+            ++wrong;
+            std::cerr << "pauseAt=" << pauseAt << " readings=" << readings << " waitedMs=" << waitedMs << " expected=" << expected << "\n";
+        }
+        ASSERT_TRUE( encoder.pipeline.finish() );
+    }
+    std::cerr << "points=" << points << " wrong=" << wrong << "\n";
+    ASSERT_EQ( 0, wrong );
+}
+
 // Adversary 984a939c A3: the encoder closes its input and goes on running.
 TEST( ExportProcess, QueueLimitFailsTheFrameWhoseEncoderClosedItsInput )
 {
