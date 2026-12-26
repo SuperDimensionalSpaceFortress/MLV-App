@@ -1317,9 +1317,8 @@ static uint64_t mlv_render_mutable_state_fingerprint(mlvObject_t * video)
 /* How often the receipt's four raw-fix flags have changed. A picture made while one changed may have the edit or lack it,
  * whatever the flags say afterwards: a flag switched on and back off reads the same as before. Such a picture is returned
  * but not cached, and the next request renders again. An entry point samples this before the signature it looks up. The
- * store compares it in the critical section that makes the entry ready: an edit before that is seen, and after a later one
- * the app empties the caches, which finds the entry. It takes no lock, so a store may ask with any lock held. The setter
- * raises the count after it wrote the flag, so a render that read the new value under llrawproc_mutex finds it raised. */
+ * store compares it and makes the entry ready in one hold of fix_flags_mutex: an edit before that is seen, and one after it
+ * cannot be in the picture. This takes no lock itself, so it may be asked with any lock held. */
 uint64_t mlv_receipt_fix_flag_changes(const mlvObject_t * video)
 {
     if (!video || !video->llrawproc)
@@ -2199,12 +2198,12 @@ static uint16_t * mlv_prepare_processed_frame_16bit_cache(mlvObject_t * video,
 }
 
 /* Makes a filled 16-bit entry ready (a slot of the ring, or below 0 the current frame), unless a raw-fix flag changed since
- * the render's entry. The 16-bit entries have no lock of their own, so this holds the setters' lock: a setter comes before
- * the check, or after the entry is there for the app to invalidate. Call it without llrawproc_mutex. */
+ * the render's entry. A setter comes before the check, or after the entry is there for the app to invalidate. */
 static void mlv_publish_16bit_entry_unless_edited(mlvObject_t * video, int slot, uint64_t entryFixChanges)
 {
-    pthread_mutex_lock(&video->llrawproc_mutex);
+    pthread_mutex_lock(&video->fix_flags_mutex);
     const int unedited = mlv_receipt_fix_flag_changes(video) == entryFixChanges;
+    MLV_RENDER_OVERLAP_SEAM(video, slot >= 0 ? "in-16bit-ring-store" : "in-16bit-exact-store");
     if (slot >= 0)
     {
         video->processed_16bit_cache_active[slot] = (uint8_t)unedited;
@@ -2214,7 +2213,7 @@ static void mlv_publish_16bit_entry_unless_edited(mlvObject_t * video, int slot,
         video->current_processed_frame_active = unedited;
         if (!unedited) video->current_processed_frame_signature = 0;
     }
-    pthread_mutex_unlock(&video->llrawproc_mutex);
+    pthread_mutex_unlock(&video->fix_flags_mutex);
 }
 
 static void mlv_store_processed_frame_16bit_cache_with_scale(mlvObject_t * video,
@@ -2515,22 +2514,24 @@ static uint8_t * mlv_prepare_processed_frame_8bit_cache_locked(mlvObject_t * vid
     return cache;
 }
 
-static void mlv_store_processed_frame_8bit_cache_locked_with_scale(mlvObject_t * video,
-                                                                   uint64_t frameIndex,
-                                                                   int threads,
-                                                                   uint64_t signature,
-                                                                   const uint8_t * frame_data,
-                                                                   uint64_t rgb_frame_size,
-                                                                   int update_current_entry,
-                                                                   int prefetched,
-                                                                   int scaleFactor,
-                                                                   int phase4bPath,
-                                                                   int phase4bYCropRows)
+/* Returns 1 when the picture is stored. If a raw-fix flag changed since entryFixChanges was sampled, the slot stays empty. */
+static int mlv_store_processed_frame_8bit_cache_locked_with_scale(mlvObject_t * video,
+                                                                  uint64_t frameIndex,
+                                                                  int threads,
+                                                                  uint64_t signature,
+                                                                  const uint8_t * frame_data,
+                                                                  uint64_t rgb_frame_size,
+                                                                  int update_current_entry,
+                                                                  int prefetched,
+                                                                  int scaleFactor,
+                                                                  int phase4bPath,
+                                                                  int phase4bYCropRows,
+                                                                  uint64_t entryFixChanges)
 {
     uint8_t * cache = mlv_prepare_processed_frame_8bit_cache_locked(video, rgb_frame_size);
     if (!cache)
     {
-        return;
+        return 0;
     }
 
     const int normalizedScale = mlv_normalize_playback_scale_factor(scaleFactor);
@@ -2546,35 +2547,45 @@ static void mlv_store_processed_frame_8bit_cache_locked_with_scale(mlvObject_t *
 
     if (slot < 0)
     {
-        return;
+        return 0;
     }
 
     uint8_t * slot_buffer = mlv_processed_frame_8bit_cache_slot(video, (uint32_t)slot, rgb_frame_size);
     if (!slot_buffer)
     {
         mlv_reset_processed_frame_8bit_cache_locked(video);
-        return;
+        return 0;
     }
 
+    video->processed_8bit_cache_active[slot] = 0;
+    video->processed_8bit_cache_state[slot] = MLV_PROCESSED_8BIT_PREFETCH_EMPTY;
     memcpy(slot_buffer, frame_data, (size_t)rgb_frame_size);
-    video->processed_8bit_cache_active[slot] = 1;
     video->processed_8bit_cache_frame[slot] = frameIndex;
     video->processed_8bit_cache_threads[slot] = threads;
     video->processed_8bit_cache_signature[slot] = signature;
     video->processed_8bit_cache_scale[slot] = normalizedScale;
     video->processed_8bit_cache_phase4b_path[slot] = phase4bPath;
     video->processed_8bit_cache_phase4b_y_crop_rows[slot] = phase4bYCropRows;
-    video->processed_8bit_cache_state[slot] = MLV_PROCESSED_8BIT_PREFETCH_READY;
     video->processed_8bit_cache_prefetched[slot] = prefetched != 0;
     video->processed_8bit_cache_generation[slot] = video->processed8_prefetch_generation;
 
+    pthread_mutex_lock(&video->fix_flags_mutex);
+    const int unedited = mlv_receipt_fix_flag_changes(video) == entryFixChanges;
+    MLV_RENDER_OVERLAP_SEAM(video, "in-8bit-store");
+    if (unedited)
+    {
+        video->processed_8bit_cache_active[slot] = 1;
+        video->processed_8bit_cache_state[slot] = MLV_PROCESSED_8BIT_PREFETCH_READY;
+    }
     if (update_current_entry)
     {
-        video->current_processed_frame_8bit_active = 1;
+        video->current_processed_frame_8bit_active = unedited;
         video->current_processed_frame_8bit = frameIndex;
         video->current_processed_frame_8bit_threads = threads;
-        video->current_processed_frame_8bit_signature = signature;
+        video->current_processed_frame_8bit_signature = unedited ? signature : 0;
     }
+    pthread_mutex_unlock(&video->fix_flags_mutex);
+    return unedited;
 }
 
 static void mlv_store_processed_frame_8bit_cache_locked(mlvObject_t * video,
@@ -2596,7 +2607,8 @@ static void mlv_store_processed_frame_8bit_cache_locked(mlvObject_t * video,
                                                            prefetched,
                                                            1,
                                                            0,
-                                                           0);
+                                                           0,
+                                                           mlv_receipt_fix_flag_changes(video));
 }
 
 static void mlv_store_processed_frame_8bit_cache(mlvObject_t * video,
@@ -2665,26 +2677,18 @@ static void mlv_store_processed_frame_8bit_cache_with_scale(mlvObject_t * video,
     MLV_RENDER_OVERLAP_SEAM(video, "before-8bit-store");
     const double store_start = mlv_stage_timing_now();
     pthread_mutex_lock(&video->processed8_prefetch_mutex);
-    /* Asked again in here: this is the lock the app's invalidation takes. */
-    if (mlv_receipt_fix_flag_changes(video) == entryFixChanges)
-    {
-        mlv_store_processed_frame_8bit_cache_locked_with_scale(video,
-                                                               frameIndex,
-                                                               threads,
-                                                               signature,
-                                                               frame_data,
-                                                               rgb_frame_size,
-                                                               update_current_entry,
-                                                               prefetched,
-                                                               scaleFactor,
-                                                               phase4bPath,
-                                                               phase4bYCropRows);
-    }
-    else
-    {
-        video->current_processed_frame_8bit_active = 0;
-        video->current_processed_frame_8bit_signature = 0;
-    }
+    mlv_store_processed_frame_8bit_cache_locked_with_scale(video,
+                                                           frameIndex,
+                                                           threads,
+                                                           signature,
+                                                           frame_data,
+                                                           rgb_frame_size,
+                                                           update_current_entry,
+                                                           prefetched,
+                                                           scaleFactor,
+                                                           phase4bPath,
+                                                           phase4bYCropRows,
+                                                           entryFixChanges);
     pthread_mutex_unlock(&video->processed8_prefetch_mutex);
     g_mlv_last_processed8_cache_store_ms += (mlv_stage_timing_now() - store_start) * 1000.0;
     mlv_stage_timing_note_elapsed("processed8_cache_store",
@@ -3163,7 +3167,6 @@ static void mlv_processed8_prefetch_execute_task(const mlv_processed8_prefetch_t
             pthread_cond_broadcast(&task->video->processed8_prefetch_cond);
         }
         if (renderOk
-            && mlv_receipt_fix_flag_changes(task->video) == task->fixFlagChanges
             && !task->video->processed8_prefetch_stop
             && task->generation == task->video->processed8_prefetch_generation
             && !mlv_processed_frame_8bit_cache_contains_locked_with_scale(task->video,
@@ -3173,18 +3176,19 @@ static void mlv_processed8_prefetch_execute_task(const mlv_processed8_prefetch_t
                                                                           task->generation,
                                                                           task->scaleFactor))
         {
-            mlv_store_processed_frame_8bit_cache_locked_with_scale(task->video,
-                                                                   targetFrame,
-                                                                   task->threads,
-                                                                   targetSignature,
-                                                                   prefetchBuffer,
-                                                                   task->rgb_frame_size,
-                                                                   0,
-                                                                   1,
-                                                                   task->scaleFactor,
-                                                                   phase4bPath,
-                                                                   phase4bYCropRows);
-            debugStored = 1;
+            debugStored =
+                mlv_store_processed_frame_8bit_cache_locked_with_scale(task->video,
+                                                                       targetFrame,
+                                                                       task->threads,
+                                                                       targetSignature,
+                                                                       prefetchBuffer,
+                                                                       task->rgb_frame_size,
+                                                                       0,
+                                                                       1,
+                                                                       task->scaleFactor,
+                                                                       phase4bPath,
+                                                                       phase4bYCropRows,
+                                                                       task->fixFlagChanges);
         }
         pthread_mutex_unlock(&task->video->processed8_prefetch_mutex);
         if (mlv_processed8_prefetch_debug_enabled())
@@ -6386,18 +6390,20 @@ void mlv_phase4bv_reset_env_cache_for_testing(void)
  * when any are enabled; Aggressive Performance preview may skip them as an
  * explicit coarse-preview approximation. Dual ISO HQ recon is the headline
  * case; if it's enabled and the path is otherwise compatible, v2 is safe.
- * The four flags are read in one hold of the setters' lock. Read one by one, an edit that switches one on and then another
+ * The four flags are read in one hold of fix_flags_mutex. Read one by one, an edit that switches one on and then another
  * off can fall between the reads, and they all look off though one was on the whole time. A caller asks once per attempt,
- * and what it then tells llrawproc rests on that answer. Call it without llrawproc_mutex. */
+ * and what it then tells llrawproc rests on that answer. Not under llrawproc_mutex: read-ahead can hold that one while it
+ * searches a whole frame for bad pixels, and the frame on screen would wait for it before its decode. */
 static int mlv_phase4bv2_receipt_compatible(mlvObject_t * video)
 {
     if (!video || !video->llrawproc) return 0;
     const llrawprocObject_t * shared = video->llrawproc;
-    pthread_mutex_lock(&video->llrawproc_mutex);
+    pthread_mutex_lock(&video->fix_flags_mutex);
     int fixes_on = shared->focus_pixels != 0;
     MLV_RENDER_OVERLAP_SEAM(video, "between-flag-reads");
     fixes_on |= shared->bad_pixels || shared->vertical_stripes || shared->pattern_noise;
-    pthread_mutex_unlock(&video->llrawproc_mutex);
+    pthread_mutex_unlock(&video->fix_flags_mutex);
+    MLV_RENDER_OVERLAP_SEAM(video, "flags-read");
     return !fixes_on || mlvPlaybackAggressivePreviewMode();
 }
 
@@ -11421,6 +11427,7 @@ mlvObject_t * initMlvObject()
     pthread_mutex_init(&video->g_mutexCount, NULL);
     pthread_mutex_init(&video->g_mutexCacheLifecycle, NULL);
     pthread_mutex_init(&video->llrawproc_mutex, NULL);
+    pthread_mutex_init(&video->fix_flags_mutex, NULL);
     pthread_mutex_init(&video->llrawproc_worker_mutex, NULL);
     pthread_mutex_init(&video->processed8_prefetch_mutex, NULL);
     video->processed8_prefetch_cond_clock_monotonic =
@@ -11585,6 +11592,7 @@ void freeMlvObject(mlvObject_t * video)
     pthread_mutex_destroy(&video->g_mutexFind);
     pthread_mutex_destroy(&video->g_mutexCount);
     pthread_mutex_destroy(&video->llrawproc_mutex);
+    pthread_mutex_destroy(&video->fix_flags_mutex);
     pthread_mutex_destroy(&video->llrawproc_worker_mutex);
     pthread_mutex_destroy(&video->processed8_prefetch_mutex);
     pthread_cond_destroy(&video->processed8_prefetch_cond);

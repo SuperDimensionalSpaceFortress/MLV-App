@@ -169,6 +169,11 @@ typedef struct {
     processingObject_t * processing;
     llrawprocObject_t * llrawproc;
     pthread_mutex_t llrawproc_mutex;
+    /* Guards llrawproc's focus_pixels, bad_pixels, vertical_stripes, pattern_noise and fix_flag_changes, and nothing else.
+     * Always the innermost lock: while it is held, take no other lock, and do not wait, allocate or touch a file. A setter
+     * holds llrawproc_mutex too, so a reader needs one of the two. The dark-frame loader's private clip has no llrawproc,
+     * so it has no flags and leaves this one alone. */
+    pthread_mutex_t fix_flags_mutex;
     pthread_mutex_t llrawproc_worker_mutex;
     llrawprocWorkerState_t * llrawproc_workers;
     uint32_t llrawproc_worker_capacity;

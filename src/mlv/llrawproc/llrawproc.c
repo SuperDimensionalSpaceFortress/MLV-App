@@ -9338,17 +9338,26 @@ int llrpGetVerticalStripeMode(mlvObject_t * video)
     return video->llrawproc->vertical_stripes;
 }
 
-/* Writes one of the four flags fix_flag_changes counts. Write and count are one step under the lock, so a render that read
- * the new value under it finds the count raised when it asks for it. mlv_receipt_fix_flag_changes in video_mlv.c asks
- * without the lock, so the count is raised last. */
+#ifdef MLV_RENDER_OVERLAP_TEST_SEAM
+extern void (*g_mlv_render_overlap_test_seam)(mlvObject_t * video, const char * where);   /* video_mlv.c */
+#endif
+
+/* Writes one of the four flags fix_flag_changes counts. Write and count are one step under both locks, so a render that
+ * read the new value under either of them finds the count raised when it asks for it. mlv_receipt_fix_flag_changes in
+ * video_mlv.c asks without a lock, so the count is raised last. */
 static void llrawproc_set_fix_flag(mlvObject_t * video, int * flag, int value)
 {
     pthread_mutex_lock(&video->llrawproc_mutex);
+    pthread_mutex_lock(&video->fix_flags_mutex);
+#ifdef MLV_RENDER_OVERLAP_TEST_SEAM
+    if (g_mlv_render_overlap_test_seam) g_mlv_render_overlap_test_seam(video, "flag-write");
+#endif
     if (*flag != value)
     {
         *flag = value;
         __atomic_fetch_add(&video->llrawproc->fix_flag_changes, 1, __ATOMIC_RELEASE);
     }
+    pthread_mutex_unlock(&video->fix_flags_mutex);
     pthread_mutex_unlock(&video->llrawproc_mutex);
 }
 
