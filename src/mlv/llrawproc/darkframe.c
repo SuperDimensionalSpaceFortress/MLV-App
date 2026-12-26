@@ -169,6 +169,13 @@ static void df_unload( mlvObject_t* df_mlv )
     pthread_mutex_destroy(&df_mlv->llrawproc_worker_mutex);
 }
 
+/* the packed samples of a width x height frame are not all there, or have no usable bit depth */
+static int df_not_decodable(uint64_t packed_size, uint32_t width, uint32_t height, uint32_t bits_per_pixel)
+{
+    return bits_per_pixel == 0 || bits_per_pixel > 16 || width == 0 || height == 0
+        || packed_size < (uint64_t)width * height * bits_per_pixel / 8;
+}
+
 /* load dark frame from external averaged MLV file into loaded, which must be empty; video->llrawproc is not touched */
 static int df_load_ext(const mlvObject_t * video, char * df_filename, dark_frame_copy_t * loaded, char * error_message)
 {
@@ -243,7 +250,8 @@ static int df_load_ext(const mlvObject_t * video, char * df_filename, dark_frame
     }
     /* Load dark frame data to the allocated buffer */
     file_set_pos(df_mlv.file[0], df_mlv.video_index[0].frame_offset, SEEK_SET);
-    if ( fread(df_packed_buf, df_mlv.video_index[0].frame_size, 1, df_mlv.file[0]) != 1 )
+    if ( df_not_decodable(df_mlv.video_index[0].frame_size, df_mlv.RAWI.xRes, df_mlv.RAWI.yRes, df_mlv.RAWI.raw_info.bits_per_pixel)
+      || fread(df_packed_buf, df_mlv.video_index[0].frame_size, 1, df_mlv.file[0]) != 1 )
     {
         snprintf(err_msg, sizeof(err_msg), "Could not read dark frame from the file:\n\n%s", df_filename);
 #ifndef STDOUT_SILENT
@@ -294,7 +302,8 @@ static int df_load_ext(const mlvObject_t * video, char * df_filename, dark_frame
     return 0;
 }
 
-/* load dark frame from current MLVs internal DARK block into loaded, which must be empty; video->llrawproc is not touched */
+/* load dark frame from current MLVs internal DARK block into loaded, which must be empty; video->llrawproc is not touched.
+ * One of another size than the clip loads, and the subtraction skips it: unchanged (DARKFRAME-INT-SIZE-MISMATCH-SILENT-1) */
 static int df_load_int(mlvObject_t * video, dark_frame_copy_t * loaded)
 {
     /* if DARK block is not found return error */
@@ -312,7 +321,8 @@ static int df_load_int(mlvObject_t * video, dark_frame_copy_t * loaded)
     }
     /* Load dark frame data to the allocated buffer */
     file_set_pos(video->file[0], video->dark_frame_offset, SEEK_SET);
-    if ( fread(df_packed_buf, df_packed_size, 1, video->file[0]) != 1 )
+    if ( df_not_decodable(df_packed_size, video->DARK.xRes, video->DARK.yRes, video->DARK.bits_per_pixel)
+      || fread(df_packed_buf, df_packed_size, 1, video->file[0]) != 1 )
     {
 #ifndef STDOUT_SILENT
         printf("DF: could not read the internal dark frame\n");
