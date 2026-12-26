@@ -2716,9 +2716,10 @@ bool writeBytes(const QString &path, const QByteArray &bytes)
     return f.open(QIODevice::WriteOnly | QIODevice::Truncate) && f.write(bytes) == bytes.size();
 }
 
-/* A stand-in for ffmpeg. The encode call starts with "-r <fps>": it reads the frames on stdin to the end and writes
- * nothing. Any other call is a probe and ends at once with an error, so a render that is encoded whole ends in the
- * runner's verification failure. Empty when the script cannot be written. */
+/* A stand-in for ffmpeg. The encode call starts with "-r <fps>": it reads the frames on stdin to the end and then has a
+ * number above 0 in encoder_read.txt beside it (bytes; lines on Windows). Any other call is a probe and ends at once with
+ * an error, so a render that is encoded whole ends in the runner's verification failure. Empty when the script cannot be
+ * written. */
 QString standInEncoder(const QTemporaryDir &dir)
 {
 #ifdef Q_OS_WIN
@@ -2726,11 +2727,11 @@ QString standInEncoder(const QTemporaryDir &dir)
     const QByteArray script =
         "@echo off\r\n"
         "if not \"%~1\"==\"-r\" exit /b 1\r\n"
-        "\"%SystemRoot%\\System32\\find.exe\" /c /v \"\" >nul\r\n"
+        "\"%SystemRoot%\\System32\\find.exe\" /c /v \"\" >\"%~dp0encoder_read.txt\"\r\n"
         "exit /b 0\r\n";
 #else
     const QString path = QDir(dir.path()).filePath(QStringLiteral("encoder.sh"));
-    const QByteArray script = "#!/bin/sh\n[ \"$1\" = \"-r\" ] || exit 1\nexec cat >/dev/null\n";
+    const QByteArray script = "#!/bin/sh\n[ \"$1\" = \"-r\" ] || exit 1\nexec wc -c >\"${0%/*}/encoder_read.txt\"\n";
 #endif
     if( !writeBytes(path, script) ) return QString();
     return QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner) ? path : QString();
@@ -3021,8 +3022,12 @@ TEST(BatchRunnerCli, AForcedHqRenderThatMergesReachesTheEncoder)
     ASSERT_TRUE(!clip.isEmpty() && !receipt.isEmpty());
     const ForcedRun run = runForcedRender(dir, QStringLiteral("merged"), clip, receipt);
     const QStringList progress = linesStartingWith(run.text, QStringLiteral("[BATCH] RENDER_PROGRESS "));
-    std::printf("[FORCED-CONTROL] exit=%d %s\n", run.exitCode,
+    /* the progress line alone proves no encoder: the pipe takes a frame for an encoder that has already ended */
+    const QString readPath = QDir(dir.path()).filePath(QStringLiteral("encoder_read.txt"));
+    const qlonglong encoderRead = QFileInfo::exists(readPath) ? readText(readPath).trimmed().toLongLong() : -1;
+    std::printf("[FORCED-CONTROL] exit=%d encoder_read=%lld %s\n", run.exitCode, encoderRead,
                 progress.join(QLatin1Char('|')).trimmed().toLocal8Bit().constData());
+    ASSERT_TRUE(encoderRead > 0);
     ASSERT_EQ(1, (int)progress.size());
     ASSERT_TRUE(progress.first().startsWith(QStringLiteral("[BATCH] RENDER_PROGRESS equal_iso frames=1/1 ")));
     ASSERT_EQ(0, (int)linesStartingWith(run.text, QStringLiteral("[BATCH] ERROR: RENDER_DUAL_ISO_NOT_APPLIED ")).size());
