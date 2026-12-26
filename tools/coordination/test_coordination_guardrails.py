@@ -2504,6 +2504,8 @@ def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_c
     script = (
         "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'\n"
         f". '{REFUSAL_HELPER}'\n"
+        # K4-ANSWER also calls Get-AgyRemainingMs (agy route), which lives in Invoke-Lane.ps1, not in the refusal helper
+        + re.search(r"(?m)^function Get-AgyRemainingMs \{.*\}$", body.replace("\r\n", "\n")).group(0) + "\n"
         f"$cfg = @{{ engine = '{engine}' }}\n"
         f"$lastPath = '{lf}'\n"
         f"$stdout = [IO.File]::ReadAllText('{tmp_path / 'w.stdout.txt'}')\n"
@@ -2902,7 +2904,9 @@ def _codex_bom_answer_rows(tmp_path, cases):
     k4 = _sentinel_block(body, "K4-ANSWER")
     m = re.search(r"\n(    \$final = \$codexAnswerEvidence\n.*?)\n    # LANE-MODEL-CURRENCY-1 round 2 \(sol blocker 2\)", body, re.S)
     assert m, "Invoke-Lane.ps1's codex answer branch lost its anchors"
-    helpers = "\n".join(re.search(rf"(?ms)^function {n}\b.*?^\}}", body).group(0) for n in ("Write-Utf8NoBom", "Get-Sha256"))
+    helpers = "\n".join(re.search(rf"(?ms)^function {n}\b.*?^\}}", body).group(0) for n in ("Write-Utf8NoBom", "Get-Sha256", "Clear-FailedLastPath", "Write-Utf8NoBomAtomic"))
+    # Write-Utf8NoBomAtomic calls Get-AgyRemainingMs, which Invoke-Lane.ps1 writes on one line
+    helpers += "\n" + re.search(r"(?m)^function Get-AgyRemainingMs \{.*\}$", body).group(0)
     d = tmp_path / "a3"
     d.mkdir()
     manifest = []
@@ -6711,7 +6715,7 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $ReservationsPath=$Ledger
 $tokens=$null;$errors=$null
-foreach($pair in @(@($Lane,'Add-DispatchLedgerRow'),@($Workstream,'Write-DispatchReservation'))) {
+foreach($pair in @(@($Lane,'Get-AgyRemainingMs'),@($Lane,'Add-DispatchLedgerRow'),@($Workstream,'Write-DispatchReservation'))) {
     $ast=[Management.Automation.Language.Parser]::ParseFile($pair[0],[ref]$tokens,[ref]$errors)
     if($errors.Count){throw 'source parse failed'}
     $found=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $pair[1]},$true))
