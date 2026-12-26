@@ -17,6 +17,7 @@ no-fixture behaviour removes the variable, and a fixture tree missing a required
 file still refuses (both in test_get_doctrine_brief.py).
 """
 
+import importlib.util
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,17 @@ DOCTRINE_FIXTURE_ROOT = Path(__file__).resolve().parent / "fixtures" / "doctrine
 # CI-SHARD8-GUARDRAILS-COST-1: skip Git for Windows' two-process launcher for every git these tests run
 # (see fast_git_path.py for the measurement and the MLV_TEST_GIT_LAUNCHER=1 escape hatch).
 fast_git_path.install()
+
+_SKIPS = Path(__file__).resolve().parents[1] / "repo_hygiene" / "hosted_windows_skips.py"
+_skips_spec = importlib.util.spec_from_file_location("hosted_windows_skips", _SKIPS)
+_hosted_windows_skips = importlib.util.module_from_spec(_skips_spec)
+_skips_spec.loader.exec_module(_hosted_windows_skips)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    # CI-MQ-SELF-HOSTED-RUNNERS-1 r3: in a Windows CI job a machine-dependent skip is a failure, never a quiet loss of a test.
+    return _hosted_windows_skips.fail_machine_skip((yield))
 
 
 @pytest.fixture(autouse=True)

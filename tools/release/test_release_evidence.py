@@ -33,6 +33,14 @@ from .release_evidence import (
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def _skip_or_fail_in_hosted_ci(case: unittest.TestCase, message: str) -> None:
+    """CI-MQ-SELF-HOSTED-RUNNERS-1 r3, the pattern of test_safety_lint_parity.py: hosted runners can create symlinks, so in a
+    GitHub Actions job a missing privilege is a broken runner and fails; elsewhere the test skips."""
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        case.fail(f"{message} -- CI must not skip this test: the runner's account needs the symlink privilege")
+    case.skipTest(message)
+
+
 def _pe(machine: int = 0x8664, *, dll: bool = False) -> bytes:
     value = bytearray(256)
     value[:2] = b"MZ"
@@ -797,7 +805,7 @@ class ReleaseEvidenceTests(unittest.TestCase):
         try:
             linked.symlink_to("plugins/image.dll")
         except OSError as exc:
-            self.skipTest(f"file symlinks are unavailable: {exc}")
+            _skip_or_fail_in_hosted_ci(self, f"file symlinks are unavailable: {exc}")
         inventory = inventory_path(product, logical_name="MLVApp")
         self.assertEqual(
             inventory["links"],
@@ -900,7 +908,7 @@ class ReleaseEvidenceTests(unittest.TestCase):
             current.symlink_to("A", target_is_directory=True)
             resources.symlink_to("Versions/Current/Resources", target_is_directory=True)
         except OSError as exc:
-            self.skipTest(f"directory symlinks are unavailable: {exc}")
+            _skip_or_fail_in_hosted_ci(self, f"directory symlinks are unavailable: {exc}")
         inventory = inventory_path(product, logical_name="MLVApp")
         framework_links = {
             row["path"]: row for row in inventory["links"] if "QtCore.framework" in row["path"]

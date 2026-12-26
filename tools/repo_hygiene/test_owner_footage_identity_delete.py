@@ -329,7 +329,7 @@ class SymlinkViewTests(_PwshCase):
         try:
             os.symlink(probe_target, self.tmp / "raw-probe-link.bin")
         except (OSError, NotImplementedError):
-            self.skipTest("this host cannot create a symbolic link (no Developer Mode, not elevated)")
+            self.skipTest("this host cannot create a raw symbolic link (no Developer Mode, not elevated)")
 
     def _fields(self, name: str, path: Path, follow: bool = False) -> dict:
         proc = self.run_with_module(

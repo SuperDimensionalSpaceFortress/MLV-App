@@ -193,6 +193,127 @@ def workflow_job_timeouts(workflow_text: str) -> dict[str, int | None]:
     return timeouts
 
 
+# CI-MQ-SELF-HOSTED-RUNNERS-1 r3: the one runner selector of every Windows job in tests.yml. The repository
+# variable is an on switch; the self-hosted labels are a literal, so no value can name another runner.
+WINDOWS_RUNS_ON = (
+    "${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && "
+    "fromJSON('[\"self-hosted\",\"Windows\",\"X64\",\"mlv-win-fast\"]') || 'windows-latest' }}"
+)
+SELF_HOSTED_LABELS = ["self-hosted", "Windows", "X64", "mlv-win-fast"]
+WINDOWS_RUNNER_JOBS = {
+    "repo-hygiene-python-windows-shard",
+    "repo-hygiene-python-windows-containment",
+    "repo-hygiene-python-windows-coordination-heavy",
+    "repo-hygiene-python-windows-slot-heavy",
+    "repo-hygiene-python-windows-guardrails-heavy",
+    "repo-hygiene-python-windows-unittest-heavy",
+    "windows-product-oracles-part",
+    "windows-gui-pilot",
+    "batch-compile",
+}
+
+
+def workflow_runners(workflow_text: str) -> dict[str, list[str]]:
+    """Every job id with the values of its job-level ``runs-on`` keys, as written (no key gives ``[]``)."""
+    workflow = workflow_text.replace("\r\n", "\n")
+    lines = workflow[workflow.index("\njobs:\n") + len("\njobs:\n") :].split("\n")
+    runners: dict[str, list[str]] = {}
+    current = ""
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 2:
+            current = line.strip().split(":", 1)[0].strip("\"' ")
+            runners.setdefault(current, [])
+        elif indent == 4:
+            found = re.match(r"""["']?runs-on["']?\s*:\s*(.*?)\s*$""", line.strip())
+            if found:
+                runners[current].append(found.group(1))
+    return runners
+
+
+def windows_runner_problems(workflow_text: str) -> list[str]:
+    """Why the runner of a tests.yml job is not the pinned one: the nine Windows jobs carry WINDOWS_RUNS_ON, every other job ubuntu-latest."""
+    runners = workflow_runners(workflow_text)
+    problems = [f"{job}: this Windows job is missing" for job in sorted(WINDOWS_RUNNER_JOBS - set(runners))]
+    for job, values in runners.items():
+        want = WINDOWS_RUNS_ON if job in WINDOWS_RUNNER_JOBS else "ubuntu-latest"
+        if values != [want]:
+            problems.append(f"{job}: runs-on is {values}, not {[want]}")
+    return problems
+
+
+def evaluate_runs_on(value: str, event: str, variables: dict[str, str]):
+    """GitHub's result for a ``${{ }}`` runs-on scalar: only the operators and names the nine selectors use.
+
+    ``&&`` and ``||`` return an operand and stop early, strings compare without regard to case, an unset
+    variable reads as an empty string, and an array is true even when it is empty.
+    """
+    source = value.strip().removeprefix("${{").removesuffix("}}").strip()
+    tokens = re.findall(r"'(?:[^']|'')*'|==|!=|&&|\|\||[()]|[A-Za-z_][\w.-]*", source)
+    if "".join(tokens) != re.sub(r"\s+(?=(?:[^']*'[^']*')*[^']*$)", "", source):
+        raise ValueError(f"not an expression this reader knows: {source}")
+    at = 0
+
+    def take(expected: str | None = None) -> str:
+        nonlocal at
+        token = tokens[at]
+        if expected is not None and token != expected:
+            raise ValueError(f"expected {expected}, got {token}")
+        at += 1
+        return token
+
+    def primary():
+        token = take()
+        if token.startswith("'"):
+            return lambda: token[1:-1].replace("''", "'")
+        if token == "fromJSON":
+            take("(")
+            inner = either()
+            take(")")
+            return lambda: json.loads(inner())
+        if token == "github.event_name":
+            return lambda: event
+        if token.startswith("vars."):
+            return lambda: variables.get(token.removeprefix("vars."), "")
+        raise ValueError(f"unknown name {token}")
+
+    def comparison():
+        left = primary()
+        if at < len(tokens) and tokens[at] in ("==", "!="):
+            operator, right = take(), primary()
+            return lambda: (left().casefold() == right().casefold()) is (operator == "==")
+        return left
+
+    def chain(operator: str, operand, stop_on: bool):
+        terms = [operand()]
+        while at < len(tokens) and tokens[at] == operator:
+            take()
+            terms.append(operand())
+
+        def run():
+            result = None
+            for term in terms:
+                result = term()
+                if (isinstance(result, (list, dict)) or bool(result)) is stop_on:
+                    break
+            return result
+
+        return run
+
+    def both():
+        return chain("&&", comparison, False)
+
+    def either():
+        return chain("||", both, True)
+
+    program = either()
+    if at != len(tokens):
+        raise ValueError(f"unread tokens: {tokens[at:]}")
+    return program()
+
+
 def merge_group_trigger_problem(trigger_section: str) -> str | None:
     """Why the workflow's trigger block is not the merge-group run on every master commit, or None."""
     if "  merge_group:\n    types: [checks_requested]\n" not in trigger_section:
@@ -399,6 +520,69 @@ SLOT_HEAVY_PATHS = [
     "tests\\coordination\\test_heavy_slot_order_proof.py",
     "tests\\coordination\\test_lane_dirty_save.py",
 ]
+
+
+class WindowsRunnerSelectorTests(unittest.TestCase):
+    """CI-MQ-SELF-HOSTED-RUNNERS-1 r3: which runner each job of tests.yml can reach, for every switch value and event."""
+
+    # The last six rows are the values of the r2 reviews: a bare word failed to parse, `[]` passed an empty
+    # label list, and the arrays and the quoted label sent Windows jobs to any runner they named.
+    SWITCH_VALUES = (
+        (None, False), ("", False), ("on", True), ("ON", True), ("off", False), ("true", False), ("on ", False), (" ", False),
+        ("windows", False), ("[]", False), ('["self-hosted"]', False), ('["self-hosted","Windows","X64","mlv-win-fast"]', False),
+        ('"ubuntu-latest"', False), ("null", False),
+    )
+
+    def setUp(self) -> None:
+        self.workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+
+    def test_every_switch_value_gives_hosted_windows_or_the_fixed_label_set(self) -> None:
+        runners = workflow_runners(self.workflow)
+        for job in sorted(WINDOWS_RUNNER_JOBS):
+            for event in ("merge_group", "pull_request", "workflow_dispatch"):
+                for value, switched_on in self.SWITCH_VALUES:
+                    with self.subTest(job=job, event=event, value=value):
+                        # Both names: the row is about what a value of the workflow's own variable can do.
+                        variables = {} if value is None else {"CI_MQ_SELF_HOSTED": value, "CI_RUNS_ON": value}
+                        want = SELF_HOSTED_LABELS if switched_on and event == "merge_group" else "windows-latest"
+                        self.assertEqual(evaluate_runs_on(runners[job][0], event, variables), want)
+
+    def test_exactly_nine_jobs_carry_the_windows_selector_and_every_other_job_is_ubuntu(self) -> None:
+        self.assertEqual(windows_runner_problems(self.workflow), [])
+        self.assertEqual(len(WINDOWS_RUNNER_JOBS), 9)
+        self.assertEqual(self.workflow.count(f"\n    runs-on: {WINDOWS_RUNS_ON}\n"), 9)
+
+    def test_a_changed_or_added_windows_runner_is_refused(self) -> None:
+        line = f"    runs-on: {WINDOWS_RUNS_ON}\n"
+        for job in sorted(WINDOWS_RUNNER_JOBS):
+            start = self.workflow.index(f"\n  {job}:\n")
+            at = self.workflow.index(line, start)
+            for label, changed in (
+                ("back to hosted", "    runs-on: windows-latest\n"),
+                ("another event", line.replace("'merge_group'", "'pull_request'")),
+                ("hard-coded self-hosted", "    runs-on: [self-hosted, Windows, X64, mlv-win-fast]\n"),
+                ("labels from the variable", line.replace("fromJSON('[\"self-hosted\",\"Windows\",\"X64\",\"mlv-win-fast\"]')", "fromJSON(vars.CI_RUNS_ON)")),
+                ("block list", "    runs-on:\n      - self-hosted\n"),
+                ("quoted key twice", line + "    \"runs-on\": windows-latest\n"),
+            ):
+                with self.subTest(job=job, mutant=label):
+                    mutated = self.workflow[:at] + changed + self.workflow[at + len(line) :]
+                    problems = windows_runner_problems(mutated)
+                    self.assertTrue(len(problems) == 1 and problems[0].startswith(f"{job}: "), problems)
+        for label, job, extra in (
+            ("tenth hosted Windows job", "extra-windows", "    runs-on: windows-latest\n"),
+            ("tenth job with the selector", "extra-windows", line),
+            ("tenth job, self-hosted", "Extra_Job", "    runs-on: self-hosted\n"),
+            ("job with a matrix runner", "extra-matrix", "    runs-on: ${{ matrix.os }}\n"),
+            ("job that calls a workflow", "extra-call", "    uses: ./.github/workflows/Windows.yml\n"),
+        ):
+            with self.subTest(mutant=label):
+                problems = windows_runner_problems(self.workflow.rstrip("\n") + f"\n\n  {job}:\n{extra}")
+                self.assertTrue(len(problems) == 1 and problems[0].startswith(f"{job}: "), problems)
+        gate = self.workflow.index("\n  windows-dispatch-order:\n")
+        at = self.workflow.index("    runs-on: ubuntu-latest\n", gate)
+        moved = self.workflow[:at] + "    runs-on: windows-2022\n" + self.workflow[at + len("    runs-on: ubuntu-latest\n") :]
+        self.assertEqual([p.split(":")[0] for p in windows_runner_problems(moved)], ["windows-dispatch-order"])
 
 
 class RepoHygieneTests(unittest.TestCase):
@@ -1744,10 +1928,11 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertEqual(required_context_skip_problems(workflow), [])
 
         # The shape r3 shipped, built from the real file: Batch Compile behind the gate, skippable.
+        runs_on = f"    runs-on: {WINDOWS_RUNS_ON}\n"
         skippable = workflow.replace(
-            "    needs: windows-dispatch-order\n    if: ${{ always() }}\n    runs-on: windows-latest\n    timeout-minutes: 30",
+            f"    needs: windows-dispatch-order\n    if: ${{{{ always() }}}}\n{runs_on}    timeout-minutes: 30",
             "    needs: windows-dispatch-order\n    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}\n"
-            "    runs-on: windows-latest\n    timeout-minutes: 30",
+            f"{runs_on}    timeout-minutes: 30",
         )
         self.assertNotEqual(skippable, workflow)
         problems = required_context_skip_problems(skippable)
@@ -1764,11 +1949,11 @@ class RepoHygieneTests(unittest.TestCase):
 
         # adversary r4 A1: a missing `if:` (the implicit success() skips it behind a failed gate), a quoted
         # `"if":` key, and a constant-false condition are all skippable.
-        always_line = "    needs: windows-dispatch-order\n    if: ${{ always() }}\n    runs-on: windows-latest\n    timeout-minutes: 30"
+        always_line = f"    needs: windows-dispatch-order\n    if: ${{{{ always() }}}}\n{runs_on}    timeout-minutes: 30"
         for label, replacement in (
-            ("no if", "    needs: windows-dispatch-order\n    runs-on: windows-latest\n    timeout-minutes: 30"),
-            ("quoted false", '    needs: windows-dispatch-order\n    "if": ${{ false }}\n    runs-on: windows-latest\n    timeout-minutes: 30'),
-            ("plain false", "    needs: windows-dispatch-order\n    if: ${{ false }}\n    runs-on: windows-latest\n    timeout-minutes: 30"),
+            ("no if", f"    needs: windows-dispatch-order\n{runs_on}    timeout-minutes: 30"),
+            ("quoted false", f'    needs: windows-dispatch-order\n    "if": ${{{{ false }}}}\n{runs_on}    timeout-minutes: 30'),
+            ("plain false", f"    needs: windows-dispatch-order\n    if: ${{{{ false }}}}\n{runs_on}    timeout-minutes: 30"),
         ):
             with self.subTest(mutant=label):
                 mutated = workflow.replace(always_line, replacement)
