@@ -131,10 +131,11 @@ void Scripting::executePostExportScript()
     }
     file4.close();
 
-    if( m_isTiff )
+    filename = "/tmp/mlvapp_path/tif_creation";
+    if( !m_isTiff ) QFile::remove( filename ); //left by an earlier batch: not every script removes it
+    else
     {
         //working with HDR tif files. Bash script need to know about this. Send a file tmp which bash can look for
-        filename = "/tmp/mlvapp_path/tif_creation";
         QFile file3(filename);
         file3.open(QIODevice::WriteOnly);
         file3.close();
