@@ -27738,6 +27738,7 @@ void MainWindow::clearPresentationForClipOpen( const char *reason )
             m_pScene->setSceneRect( 0, 0, 10, 10 );
         }
         ui->graphicsView->viewport()->update();
+        const QScopedValueRollback<bool> clipIsReplaced( m_clipReplacementPumping, true );
         qApp->processEvents( QEventLoop::ExcludeUserInputEvents
                            | QEventLoop::ExcludeSocketNotifiers );
     }
@@ -46808,11 +46809,11 @@ void MainWindow::armStartupUpdateCheck( void )
 }
 
 // Whether a prompt that opens by itself would stop work that is running now: an export with its preparation and its final
-// reopen, an import or a session being opened, the MAPP run (it disables the window), any dialog, menu or native file
-// dialog, and any wait in an event loop of its own.
+// reopen, an import or a session being opened, one clip being replaced by another, the MAPP run (it disables the window),
+// any dialog, menu or native file dialog, and any wait in an event loop of its own.
 bool MainWindow::automaticPromptWouldInterrupt( void ) const
 {
-    return m_exportInProgress || m_inOpeningProcess || !isEnabled()
+    return m_exportInProgress || m_inOpeningProcess || m_clipReplacementPumping || !isEnabled()
         || QApplication::activeModalWidget() || QApplication::activePopupWidget()
         || QThread::currentThread()->loopLevel() > 1;
 }

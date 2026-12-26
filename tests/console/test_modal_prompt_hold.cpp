@@ -503,10 +503,13 @@ TEST(ModalPromptHoldWiring, TheGatesAskAboutAllRunningWorkAndTheFocusPixelCheckW
 {
     const QString source = sourceText( QStringLiteral( "platform/qt/MainWindow.cpp" ) );
     const QString rule = functionText( source, QStringLiteral( "bool MainWindow::automaticPromptWouldInterrupt(" ) );
-    for( const char *work : { "m_exportInProgress", "m_inOpeningProcess", "!isEnabled()", "QApplication::activeModalWidget()",
+    for( const char *work : { "m_exportInProgress", "m_inOpeningProcess", "m_clipReplacementPumping", "!isEnabled()", "QApplication::activeModalWidget()",
                               "QApplication::activePopupWidget()", "QThread::currentThread()->loopLevel() > 1" } )
         ASSERT_TRUE( rule.contains( QString::fromLatin1( work ) ) );
     ASSERT_FALSE( rule.contains( QStringLiteral( "&& " ) ) );
+    const QString replaced = functionText( source, QStringLiteral( "void MainWindow::clearPresentationForClipOpen(" ) );
+    const int flagged = replaced.indexOf( QStringLiteral( "clipIsReplaced( m_clipReplacementPumping, true );" ) );
+    ASSERT_TRUE( flagged >= 0 && replaced.indexOf( QStringLiteral( "qApp->processEvents(" ) ) > flagged );
     const QString header = sourceText( QStringLiteral( "platform/qt/MainWindow.h" ) );
     ASSERT_TRUE( header.contains( QStringLiteral( "[this]() { return automaticPromptWouldInterrupt(); }," ) ) );
     ASSERT_TRUE( header.contains( QStringLiteral( "{ QTimer::singleShot( ms, this, std::move( wake ) ); }" ) ) );
