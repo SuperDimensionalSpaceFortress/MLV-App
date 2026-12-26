@@ -9,15 +9,24 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import errno
+import hashlib
 import importlib.util
 import io
 import json
+import os
+import posixpath
+import random
+import re
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from datetime import date
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "render_roadmap.py"
@@ -30,6 +39,10 @@ _spec.loader.exec_module(render_roadmap)
 
 def load_fixture() -> dict:
     return json.loads(FIXTURE.read_text(encoding="utf-8"))
+
+
+# (ROADMAP-RENDER-PARKED-SPLIT-1 r3 A8) the parked heading as its physical line: a scope note may hold the same words mid-line
+PARKED_HEADING_LINE = "\n## Parked with reason\n"
 
 
 def row(card: str, state: str, stamp: str, kind: str = "product", priority: int = 3, **extra) -> dict:
@@ -94,7 +107,7 @@ class OpenTableTests(unittest.TestCase):
 class ParkedSectionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.text = render_roadmap.render(load_fixture())
-        self.section = self.text.split("## Parked with reason")[1]
+        self.section = self.text.split(PARKED_HEADING_LINE)[1]
 
     def test_lists_only_parked_product_rows(self) -> None:
         self.assertIn("PARKED-E", self.section)
@@ -112,7 +125,7 @@ class ParkedSectionTests(unittest.TestCase):
     def test_a_short_note_is_kept_whole_and_an_empty_one_says_so(self) -> None:
         data = load_fixture()
         data["rows"].append(row("PARKED-SHORT", "parked", "2026-10-02T00:00:00Z", notes="line one\nline two"))
-        section = render_roadmap.render(data).split("## Parked with reason")[1]
+        section = render_roadmap.render(data).split(PARKED_HEADING_LINE)[1]
         self.assertIn("line one line two", section)
         self.assertIn("(no note)", section)
 
@@ -157,7 +170,7 @@ class ScopeNoteTests(unittest.TestCase):
         open_part, rest = text.split("## Drain")
         self.assertIn(SCOPE_NOTE_LINE, open_part)
         self.assertLess(open_part.index(SCOPE_NOTE_LINE), open_part.index("| P | card |"))
-        self.assertIn(SCOPE_NOTE_LINE, rest.split("## Parked with reason")[1])
+        self.assertIn(SCOPE_NOTE_LINE, rest.split(PARKED_HEADING_LINE)[1])
 
     def test_note_text_is_data_so_the_not_deferred_clause_survives_verbatim(self) -> None:
         text = render_roadmap.render(self.with_notes(SCOPE_NOTE))
@@ -572,7 +585,7 @@ class OwnerAskTests(unittest.TestCase):
     def test_parked_owner_asks_section_lists_reason_and_age(self) -> None:
         text = render_roadmap.render(self.owner_board())
         self.assertIn("## Parked owner asks", text)
-        section = text.split("## Parked owner asks")[1].split("## Parked with reason")[0]
+        section = text.split("## Parked owner asks")[1].split(PARKED_HEADING_LINE)[0]
         self.assertIn("- OWNER-UNC-PARKED (P3, unclassified): parked 10 d (since 2026-10-13): INTAKE-GUARD 2026-10-13", section)
         # the park age counts from pinned_utc when the row has one (the hub's -Set park), else from source_ledger_stamp
         self.assertIn("- OWNER-PROD-PARKED (P6, product): parked 3 d (since 2026-10-20): throughput swarm 3", section)
@@ -586,7 +599,7 @@ class OwnerAskTests(unittest.TestCase):
         self.assertNotIn("x" * 98, line)
 
     def test_an_owner_ask_is_not_listed_twice(self) -> None:
-        reason = render_roadmap.render(self.owner_board()).split("## Parked with reason")[1]
+        reason = render_roadmap.render(self.owner_board()).split(PARKED_HEADING_LINE)[1]
         self.assertNotIn("OWNER-UNC-PARKED", reason)
         self.assertNotIn("OWNER-PROD-PARKED", reason)
         self.assertIn("PARKED-E", reason)
@@ -603,8 +616,8 @@ class OwnerAskTests(unittest.TestCase):
                 notes="design r1 says no", resolution="no_go"),
         ]
         text = render_roadmap.render(data)
-        asks = text.split("## Parked owner asks")[1].split("## Parked with reason")[0]
-        reason = text.split("## Parked with reason")[1]
+        asks = text.split("## Parked owner asks")[1].split(PARKED_HEADING_LINE)[0]
+        reason = text.split(PARKED_HEADING_LINE)[1]
         for card in ("OWNER-DONE-PARKED", "OWNER-SUPERSEDED-PARKED", "OWNER-PRODUCT-NOGO"):
             self.assertNotIn(card, asks)
         # a resolved owner ask of another kind is tooling churn like any other: counted on one line, not listed one by one
@@ -619,7 +632,7 @@ class OwnerAskTests(unittest.TestCase):
                 "rows": [row("OWNER-1", "parked", stamp, kind="product", origin="owner", notes=notes, **extra)]}
 
     def owed(self, data: dict) -> str:
-        return render_roadmap.render(data).split("## Parked owner asks")[1].split("## Parked with reason")[0]
+        return render_roadmap.render(data).split("## Parked owner asks")[1].split(PARKED_HEADING_LINE)[0]
 
     def test_a1_an_unfinished_ask_naming_done_or_a_closed_card_stays_owed(self) -> None:
         for notes in ("waits for #123 to be done", "not DONE yet; waits for #123", "until it has shipped",
@@ -742,7 +755,7 @@ class R2AdversaryTests(unittest.TestCase):
         return row(card, "parked", extra.pop("stamp", "2026-10-20T00:00:00Z"), origin="owner", notes=notes, **extra)
 
     def owed(self, data: dict) -> str:
-        return render_roadmap.render(data).split("## Parked owner asks")[1].split("## Parked with reason")[0]
+        return render_roadmap.render(data).split("## Parked owner asks")[1].split(PARKED_HEADING_LINE)[0]
 
     def load_code(self, data: dict) -> tuple[int, str]:
         p = Path(self.tmp.name) / "q.json"
@@ -817,7 +830,7 @@ class R2AdversaryTests(unittest.TestCase):
     def test_a3_112_parked_owner_rows_with_100_char_notes_fit_the_budget(self) -> None:
         text = render_roadmap.render(self.adversary_a3_board())
         self.assertLessEqual(render_roadmap._budget_size(text), ROADMAP_BUDGET_BYTES)
-        owed = text.split("## Parked owner asks")[1].split("## Parked with reason")[0]
+        owed = text.split("## Parked owner asks")[1].split(PARKED_HEADING_LINE)[0]
         self.assertEqual(sum(1 for l in owed.splitlines() if l.startswith("- OWNER-")), render_roadmap.OWNER_LIST_MAX)
         self.assertIn("- ... and %d more owner asks parked (card-queue.json)" % (112 - render_roadmap.OWNER_LIST_MAX), owed)
 
@@ -1061,7 +1074,7 @@ class R3Tests(unittest.TestCase):
     def test_a1_the_collapsed_owner_line_is_no_longer_than_the_placeholder(self) -> None:
         self.assertLessEqual(len(render_roadmap.OWNER_COLLAPSED_LINE), len("- (no owner ask is parked)"))
         text = render_roadmap.render(self.a1_board(row("OWNER-1", "parked", self.STAMP, kind="hub-tooling", origin="owner")))
-        owed = text.split("## Parked owner asks")[1].split("## Parked with reason")[0]
+        owed = text.split("## Parked owner asks")[1].split(PARKED_HEADING_LINE)[0]
         self.assertEqual([l for l in owed.splitlines() if l], [render_roadmap.OWNER_COLLAPSED_LINE])
 
     def test_a1_a_board_that_fits_still_lists_its_owner_asks(self) -> None:
@@ -1810,6 +1823,2468 @@ class R4BudgetTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(render_roadmap._budget_size(text), self.crlf_size(text))
 
+
+PARKED_LINE_RX = re.compile(r"^- ([A-Za-z0-9][A-Za-z0-9._-]*) \(P-?\d+[,)]", re.MULTILINE)   # (r3 A8) P-1 is a priority too
+
+
+class ParkedSplitTests(unittest.TestCase):
+    """ROADMAP-RENDER-PARKED-SPLIT-1: the parked backlog grows every day and every product/playback park is listed, so the single
+    tracked file went over its 20000-byte budget (25487 B from the live queue on 2026-12-16). With --parked-out the "Parked with
+    reason" section is its own rendered file: the main file stays within budget however many rows are parked, and every row stays
+    discoverable (open rows in the main table, parked rows in the parked file); --check fails when either file drifts."""
+
+    GENERATED = "2026-12-16T14:00:00Z"
+    OLD = "2026-09-01T00:00:00Z"   # outside the 7-day window, so parked rows move no drain count
+
+    def board(self, parked_n: int, note_len: int = 140, open_n: int = 30, owner_parked_n: int = 0, owner_open_n: int = 0) -> dict:
+        rows = [row("OPEN-PRODUCT-CARD-%03d" % i, "queued", self.OLD) for i in range(open_n)]
+        rows += [row("PARKED-PRODUCT-CARD-WITH-A-LONG-ID-%04d" % i, "parked", self.OLD,
+                     notes=("parked because " + "x" * note_len)[:note_len]) for i in range(parked_n)]
+        rows += [row("OWNER-ASK-%02d" % i, "parked", self.OLD, origin="owner", notes="owed " + "y" * 90) for i in range(owner_parked_n)]
+        rows += [row("OWNER-OPEN-%02d" % i, "queued", self.OLD, kind="hub-tooling", priority=1, origin="owner")
+                 for i in range(owner_open_n)]
+        return {"schema": "mlv-app/card-queue/v1", "generated_utc": self.GENERATED, "rows": rows, "scope_notes": [SCOPE_NOTE]}
+
+    def run_main(self, data: dict, *extra: str) -> tuple:
+        """main() with --out roadmap.md --parked-out roadmap-parked.md in a temp dir: (exit code, main path, parked path, stderr)."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(os.path.realpath(tmp.name))   # (r3 A4) the renderer writes through resolved paths; the write mocks compare these
+        q, out, parked = root / "q.json", root / "roadmap.md", root / "roadmap-parked.md"
+        q.write_text(json.dumps(data), encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            try:
+                code = render_roadmap.main(["--card-queue", str(q), "--out", str(out), "--parked-out", str(parked), *extra])
+            except SystemExit as exc:   # argparse refuses an unknown flag with SystemExit(2)
+                code = exc.code
+        return code, out, parked, err.getvalue()
+
+    def cli_again(self, out: Path, parked: Path, *extra: str) -> tuple:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = render_roadmap.main(["--card-queue", str(out.parent / "q.json"), "--out", str(out), "--parked-out", str(parked), *extra])
+        return code, err.getvalue()
+
+    def assert_every_row_discoverable(self, data: dict, main_text: str, parked_text: str) -> None:
+        open_cards = sorted(r["card"] for r in data["rows"] if r["state"] not in render_roadmap.CLOSED_STATES)
+        parked_cards = sorted(r["card"] for r in data["rows"] if r["state"] == "parked" and r.get("origin") != "owner")
+        self.assertEqual(sorted(table_cards(main_text)), open_cards)
+        self.assertEqual(sorted(PARKED_LINE_RX.findall(parked_text.split("\n## Parked with reason\n")[1])), parked_cards)
+        self.assertEqual(PARKED_LINE_RX.findall(main_text.split("\n## Parked with reason\n")[1]), [], "no parked line stays in the main file")
+
+    def test_red_a_growing_parked_backlog_keeps_the_tracked_roadmap_within_budget(self) -> None:
+        data = self.board(150)
+        # the single file the renderer wrote before this card is over budget on parked product rows alone
+        self.assertGreater(render_roadmap._budget_size(render_roadmap.render(data)), ROADMAP_BUDGET_BYTES)
+        code, out, parked, err = self.run_main(data)
+        self.assertEqual(code, 0, err)
+        main_text, parked_text = out.read_bytes().decode("utf-8"), parked.read_bytes().decode("utf-8")
+        self.assertLessEqual(render_roadmap._budget_size(main_text), ROADMAP_BUDGET_BYTES)
+        self.assertLessEqual(render_roadmap._budget_size(parked_text), render_roadmap.PARKED_BUDGET_BYTES)
+        self.assert_every_row_discoverable(data, main_text, parked_text)
+        self.assertIn("Listed in [roadmap-parked.md](roadmap-parked.md)", main_text)
+        self.assertIn("[roadmap.md](roadmap.md)", parked_text)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.cli_again(out, parked, "--check")[0], 0)
+
+    def test_the_main_file_does_not_grow_with_the_parked_backlog(self) -> None:
+        """Once the parked backlog pushes the single file past its budget the tier stops changing, so the main file is constant."""
+        # (r3 A9) the pointer's digest names each parked file; everything else, and the size, is constant
+        mains = [re.sub(r"sha256 [0-9a-f]{64}", "sha256 <digest>", render_roadmap.render_split(self.board(n, owner_open_n=10))[0])
+                 for n in (150, 1000, 3000)]
+        self.assertEqual(mains[0], mains[1])
+        self.assertEqual(mains[1], mains[2])
+        for n in (0, 10, 60, 150, 1000):
+            with self.subTest(parked_n=n):
+                self.assertLessEqual(render_roadmap._budget_size(render_roadmap.render_split(self.board(n))[0]), ROADMAP_BUDGET_BYTES)
+
+    def test_parked_notes_shrink_to_the_widest_width_that_fits_and_no_row_is_dropped(self) -> None:
+        for parked_n, width in ((60, 140), (150, 100), (250, 30)):
+            with self.subTest(parked_n=parked_n):
+                data = self.board(parked_n)
+                main_text, parked_text = render_roadmap.render_split(data)
+                self.assertIn("Park notes are cut to %d characters" % width, parked_text)
+                self.assertLessEqual(render_roadmap._budget_size(parked_text), render_roadmap.PARKED_BUDGET_BYTES)
+                self.assert_every_row_discoverable(data, main_text, parked_text)
+
+    def test_past_the_narrowest_width_every_row_is_kept_and_the_overrun_is_reported(self) -> None:
+        data = self.board(600)
+        code, out, parked, err = self.run_main(data)
+        self.assertEqual(code, 0, err)
+        parked_text = parked.read_bytes().decode("utf-8")
+        self.assertGreater(render_roadmap._budget_size(parked_text), render_roadmap.PARKED_BUDGET_BYTES)
+        self.assertIn("over its 25000-byte budget", err)
+        self.assert_every_row_discoverable(data, out.read_bytes().decode("utf-8"), parked_text)
+
+    def test_the_split_is_the_single_render_cut_in_two_when_that_fits(self) -> None:
+        single = render_roadmap.render(load_fixture())
+        main_text, parked_text = render_roadmap.render_split(load_fixture())
+        head, section = single.split("\n## Parked with reason\n")
+        self.assertTrue(main_text.startswith(head + "\n## Parked with reason\n\n"))
+        self.assertTrue(parked_text.endswith("\n## Parked with reason\n" + section))
+        self.assertEqual(len(GENERATED_FROM_LINE_RX.findall(parked_text)), 1)
+        self.assertIn("generated_from: 2026-10-23T12:00:00Z\n", parked_text)
+
+    def test_a1_the_main_file_is_the_single_file_above_the_parked_heading(self) -> None:
+        """r2 adversary A1: the hub's drift detector renders the SINGLE file and counts its open table against the tracked main file.
+        A split whose tier was chosen by the main file's size kept open owner rows the collapsed single file drops: permanent false
+        drift. The split now takes render()'s tier, so everything above the parked heading is the single file's text."""
+        boards = [load_fixture(), self.board(10, owner_open_n=26), self.board(150, owner_open_n=26),
+                  self.board(150, owner_parked_n=render_roadmap.OWNER_LIST_MAX, owner_open_n=26), self.board(1000, owner_open_n=26)]
+        for i, data in enumerate(boards):
+            with self.subTest(board=i):
+                single_head = render_roadmap.render(data).split("\n## Parked with reason\n")[0]
+                main_head = render_roadmap.render_split(data)[0].split("\n## Parked with reason\n")[0]
+                self.assertEqual(main_head, single_head)
+                self.assertEqual(sorted(table_cards(main_head)), sorted(table_cards(single_head)))
+
+    def test_check_fails_when_either_file_drifts_or_is_missing(self) -> None:
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.cli_again(out, parked, "--check")[0], 0)
+        for path in (out, parked):   # a CRLF checkout of either file is not drift
+            path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+        self.assertEqual(self.cli_again(out, parked, "--check")[0], 0)
+        good = parked.read_bytes()
+        dropped = b"".join(l for l in good.splitlines(keepends=True) if b"CARD-WITH-A-LONG-ID-0007 " not in l)
+        self.assertLess(len(dropped), len(good))
+        parked.write_bytes(dropped)   # one parked row removed by hand
+        code, err = self.cli_again(out, parked, "--check")
+        self.assertEqual(code, 1)
+        self.assertIn("roadmap-parked.md is stale", err)
+        parked.unlink()
+        code, err = self.cli_again(out, parked, "--check")
+        self.assertEqual(code, 1)
+        self.assertIn("is missing", err)
+        self.assertFalse(parked.exists(), "--check writes nothing")
+        self.assertEqual(self.cli_again(out, parked)[0], 0)
+        out.write_bytes(out.read_bytes() + b"extra\n")
+        self.assertEqual(self.cli_again(out, parked, "--check")[0], 1)
+
+    def bare(self, out: Path, *extra: str) -> tuple:
+        """main() with --out only (the old single-file command): (exit code, stderr)."""
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            try:
+                code = render_roadmap.main(["--card-queue", str(out.parent / "q.json"), "--out", str(out), *extra])
+            except SystemExit as exc:
+                code = exc.code
+        return code, err.getvalue()
+
+    def test_a2_a_bare_out_on_a_split_pair_re_renders_the_pair(self) -> None:
+        """r2 adversary A2: the old single-file command (no --parked-out) on docs/roadmap.md restored the inline parked section and left
+        the companion stale. With roadmap-parked.md beside --out it is the parked file, so the pair stays split and in step."""
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.bare(out, "--check")[0], 0)
+        newer = self.board(151)
+        newer["generated_utc"] = "2026-12-16T15:00:00Z"
+        (out.parent / "q.json").write_text(json.dumps(newer), encoding="utf-8")
+        self.assertEqual(self.bare(out, "--check")[0], 1)
+        code, err = self.bare(out)
+        self.assertEqual(code, 0, err)
+        main_text, parked_text = out.read_bytes().decode("utf-8"), parked.read_bytes().decode("utf-8")
+        self.assertEqual((main_text, parked_text), render_roadmap.render_split(newer))
+        self.assert_every_row_discoverable(newer, main_text, parked_text)
+        self.assertEqual(self.cli_again(out, parked, "--check")[0], 0)
+
+    def test_a_single_file_check_on_a_split_roadmap_is_stale_not_silent(self) -> None:
+        """With no companion beside --out, a bare --check against a split main file still reads stale."""
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        parked.unlink()
+        self.assertEqual(self.bare(out, "--check")[0], 1)
+
+    def test_a5_no_output_may_be_the_queue_or_the_other_output(self) -> None:
+        """r2 adversary A5: --parked-out naming the queue overwrote it with Markdown, and two hard-linked names passed the spelling
+        check and wrote one file twice. Both refuse (exit 2) and change nothing; so does the pre-existing --out == --card-queue."""
+        code, out, parked, err = self.run_main(self.board(10))
+        self.assertEqual(code, 0, err)
+        q = out.parent / "q.json"
+        before = {p: p.read_bytes() for p in (q, out, parked)}
+        link = out.parent / "linked.md"
+        os.link(out, link)
+        for argv in (["--out", str(out), "--parked-out", str(q)], ["--out", str(q)], ["--out", str(q), "--parked-out", str(parked)],
+                     ["--out", str(out), "--parked-out", str(link)]):
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+                    render_roadmap.main(["--card-queue", str(q), *argv])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("must name a different file", err.getvalue())
+                self.assertEqual({p: p.read_bytes() for p in before}, before)
+
+    def test_a6_a_failed_second_write_changes_neither_file(self) -> None:
+        """r2 adversary A6: main was written before parked, so a parked write that failed left the new main with the old parked file."""
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        newer = self.board(152)
+        newer["generated_utc"] = "2026-12-16T15:00:00Z"
+        (out.parent / "q.json").write_text(json.dumps(newer), encoding="utf-8")
+        before = (out.read_bytes(), parked.read_bytes())
+        for failure in (PermissionError("denied (test)"), KeyboardInterrupt()):   # (pass 2 A3) an interrupt is restored too
+            with self.subTest(failure=type(failure).__name__):
+                with mock.patch.object(render_roadmap, "_put", self.failing_write(parked, failure)):
+                    if isinstance(failure, KeyboardInterrupt):
+                        with self.assertRaises(KeyboardInterrupt):
+                            self.cli_again_code(out, parked)
+                    else:
+                        code, err = self.cli_again_code(out, parked)
+                        self.assertEqual(code, 2)
+                        self.assertIn("no output file was changed", err)
+                self.assertEqual((out.read_bytes(), parked.read_bytes()), before)
+                self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["q.json", "roadmap-parked.md", "roadmap.md"])
+
+    @staticmethod
+    def failing_write(target: Path, failure: BaseException, restore_fails: Path = None):
+        """A render_roadmap._put (the one write and restore seam) that raises `failure` on the first write to `target` (and on every
+        write to `restore_fails`)."""
+        real, state = render_roadmap._put, {"failed": False}
+
+        def write_bytes(self_path, data, *expect):
+            if self_path == restore_fails:
+                raise PermissionError("restore denied (test)")
+            if self_path == target and not state["failed"]:
+                state["failed"] = True
+                raise failure
+            return real(self_path, data, *expect)
+        return write_bytes
+
+    def test_a2_pass2_a_failed_restore_names_the_file_left_changed(self) -> None:
+        """r2 pass 2 A2: when the restore of the main file fails too, the message must not say nothing changed."""
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        newer = self.board(152)
+        newer["generated_utc"] = "2026-12-16T15:00:00Z"
+        (out.parent / "q.json").write_text(json.dumps(newer), encoding="utf-8")
+        real, calls = render_roadmap._put, []
+
+        def write_bytes(self_path, data, *expect):
+            calls.append(self_path)
+            if self_path == parked or (self_path == out and len(calls) > 1):   # parked fails, then the restore of main fails
+                raise PermissionError("denied (test)")
+            return real(self_path, data, *expect)
+
+        with mock.patch.object(render_roadmap, "_put", write_bytes):
+            code, err = self.cli_again_code(out, parked)
+        self.assertEqual(code, 2)
+        self.assertNotIn("no output file was changed", err)
+        # (r3 A6) the parked write failed before it changed a byte, so only the main file is named
+        self.assertEqual(err.split("CHANGED ", 1)[1].strip(), str(out))
+
+    def test_a6_pass2_a_linked_output_is_replaced_not_written_through(self) -> None:
+        """r2 pass 2 A6 (superseded by r4 pass 7 A1, hub route rule E): the single-file write used to update the file behind a hard
+        link. A write through an existing name can reach a file that name was linked to a moment after the check (the queue), so the
+        output name is now REPLACED: it holds the render, and another hard link to the old file keeps the old bytes."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        published, out = Path(tmp.name) / "published.md", Path(tmp.name) / "roadmap.md"
+        published.write_bytes(b"old\n")
+        os.link(published, out)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(render_roadmap.main(["--card-queue", str(FIXTURE), "--out", str(out)]), 0)
+        self.assertEqual(out.read_bytes(), render_roadmap.render(load_fixture()).encode("utf-8"))
+        self.assertEqual(published.read_bytes(), b"old\n")
+        self.assertEqual(sorted(p.name for p in Path(tmp.name).iterdir()), ["published.md", "roadmap.md"], "no temp file left")
+
+    def test_a7_pass2_an_empty_output_name_is_a_typed_refusal(self) -> None:
+        """r2 pass 2 A7: '--out=' is Path('.'), and with_name() raised ValueError (a traceback, exit 1)."""
+        for argv in (["--out="], ["--out=", "--check"], ["--out", "x.md", "--parked-out="]):
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+                    render_roadmap.main(["--card-queue", str(FIXTURE), *argv])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("must name a file", err.getvalue())
+
+    @staticmethod
+    def edge_board(n: int, last_chain: str, with_owner: bool) -> dict:
+        """n open product rows with long chains, no parks, no scope notes (r2 pass 2 A4); the last chain empty is A1's accepted board,
+        and one open owner ask of another kind appended is A2's board."""
+        rows = [row("CARD-%03d-%s" % (i, "A" * 95), "queued", "2026-11-01", priority=1,
+                    order_chain={"chain": last_chain if i == n - 1 else "X" * 90, "index": 1}) for i in range(n)]
+        if with_owner:
+            rows.append({"card": "OWNER-1", "kind": "hub-tooling", "origin": "owner", "state": "queued", "priority": 1,
+                         "source_ledger_stamp": "2026-11-01"})
+        return {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-16T15:09:35Z", "rows": rows}
+
+    def edge_boards(self) -> list:
+        return [self.edge_board(n, c, o) for n in range(60, 90) for c in ("X" * 90, "") for o in (False, True)]
+
+    def test_r3_a1_a2_the_main_file_is_render_s_tier_and_never_written_over_budget(self) -> None:
+        """r3 A1, A2: at the budget edge the r2 fallback picked another tier, which still gave a main file over budget (A1: one empty
+        chain) or dropped an open owner row the single file lists (A2: the drift detector then reads an added card). Now the main file is
+        always render()'s tier above the parked heading, and a main file over budget is refused (exit 2) with nothing written. Swept over
+        every edge board: both outcomes must be seen, and in each the open table equals the single file's."""
+        outcomes = {0: 0, 2: 0}
+        for i, data in enumerate(self.edge_boards()):
+            single = render_roadmap.render(data)
+            main_text, _parked = render_roadmap.render_split(data)
+            with self.subTest(board=i):
+                self.assertEqual(main_text.split(PARKED_HEADING_LINE)[0], single.split(PARKED_HEADING_LINE)[0])
+                self.assertEqual(sorted(table_cards(main_text)), sorted(table_cards(single)))
+                code, out, parked, err = self.run_main(data)
+                outcomes[code] = outcomes.get(code, 0) + 1
+                if render_roadmap._budget_size(main_text) <= ROADMAP_BUDGET_BYTES:
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(out.read_bytes().decode("utf-8"), main_text)
+                else:
+                    self.assertEqual(code, 2, err)
+                    self.assertIn("over its 20000-byte budget", err)
+                    self.assertIn("no output file was changed", err)
+                    self.assertFalse(out.exists() or parked.exists())
+        self.assertGreater(outcomes[0], 0)
+        self.assertGreater(outcomes[2], 0, "the sweep must reach a board whose main file is over budget")
+        # A1's exact board: a single file that fits, whose main file is over in every tier
+        a1 = self.edge_board(74, "", False)
+        self.assertLessEqual(render_roadmap._budget_size(render_roadmap.render(a1)), ROADMAP_BUDGET_BYTES)
+        self.assertEqual(self.run_main(a1)[0], 2)
+
+    def test_r3_a2_the_owner_row_the_single_file_lists_is_never_dropped_from_the_main_file(self) -> None:
+        """r3 A2's exact board: 73 product rows, the last with an empty chain, plus OWNER-1 of another kind."""
+        board = self.edge_board(73, "", True)
+        single = render_roadmap.render(board)
+        self.assertIn("OWNER-1", table_cards(single))
+        self.assertIn("OWNER-1", table_cards(render_roadmap.render_split(board)[0]))
+
+    def cli_again_code(self, out: Path, parked: Path, *extra: str) -> tuple:
+        """cli_again, with a SystemExit (a _die or argparse refusal) read as its exit code: (exit code, stderr)."""
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            try:
+                code = render_roadmap.main(["--card-queue", str(out.parent / "q.json"), "--out", str(out), "--parked-out", str(parked),
+                                            *extra])
+            except SystemExit as exc:
+                code = exc.code
+        return code, err.getvalue()
+
+    def test_a7_outputs_with_no_relative_link_are_a_typed_refusal(self) -> None:
+        """r2 adversary A7: os.path.relpath raises ValueError across Windows volumes; that was a traceback, not exit 2."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out, parked = Path(tmp.name) / "roadmap.md", Path(tmp.name) / "roadmap-parked.md"
+        err = io.StringIO()
+        with mock.patch.object(render_roadmap, "_link", side_effect=ValueError("path is on mount 'D:', start on mount 'C:'")), \
+                contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+            render_roadmap.main(["--card-queue", str(FIXTURE), "--out", str(out), "--parked-out", str(parked)])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("same volume", err.getvalue())
+        self.assertFalse(out.exists() or parked.exists())
+
+    def test_a8_links_to_paths_with_spaces_and_hashes_work(self) -> None:
+        """r2 adversary A8: '[../parked dir/roadmap #1.md](../parked dir/roadmap #1.md)' is not a Markdown link (space, '#')."""
+        main_text, parked_text = render_roadmap.render_split(load_fixture(), "../parked dir/roadmap #1.md", "../main dir/a(b).md")
+        self.assertIn("Listed in [../parked dir/roadmap #1.md](../parked%20dir/roadmap%20%231.md),", main_text)
+        self.assertIn("[../main dir/a(b).md](../main%20dir/a%28b%29.md)", parked_text)
+        self.assertEqual(render_roadmap._md_link("a]b[c\\.md"), "[a\\]b\\[c\\\\.md](a%5Db%5Bc%5C.md)")
+        self.assertEqual(render_roadmap._md_link("roadmap-parked.md"), "[roadmap-parked.md](roadmap-parked.md)")
+
+    def test_parked_out_must_differ_from_out(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out = Path(tmp.name) / "roadmap.md"
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+            render_roadmap.main(["--card-queue", str(FIXTURE), "--out", str(out), "--parked-out", str(out)])
+        self.assertEqual(raised.exception.code, 2)
+        # the refusal names the reason (an unknown --parked-out flag also exits 2, so the code alone proves nothing)
+        self.assertIn("--parked-out must name a different file than --out", err.getvalue())
+        self.assertFalse(out.exists())
+
+    def test_the_renderer_and_the_parity_test_share_the_parked_budget(self) -> None:
+        self.assertEqual(render_roadmap.PARKED_BUDGET_BYTES, _parity.PARKED_BUDGET_BYTES)
+
+    EMPTY = {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-16T14:00:00Z", "rows": []}
+
+    def tmp_root(self) -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(os.path.realpath(tmp.name))
+        (root / "q.json").write_text(json.dumps(self.EMPTY), encoding="utf-8")
+        return root
+
+    def refused(self, root: Path, *argv: str) -> str:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+            render_roadmap.main(["--card-queue", str(root / "q.json"), *argv])
+        self.assertEqual(raised.exception.code, 2, err.getvalue())
+        return err.getvalue()
+
+    def test_r3_a3_two_links_to_one_absent_file_are_one_output(self) -> None:
+        """r3 A3: two symlinks to the same ABSENT target passed (samefile raises before the target exists); both writes hit one file."""
+        root = self.tmp_root()
+        try:
+            os.symlink(root / "target.md", root / "roadmap.md")
+            os.symlink(root / "target.md", root / "roadmap-parked.md")
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest("no symlink here: %s" % exc)
+        err = self.refused(root, "--out", str(root / "roadmap.md"), "--parked-out", str(root / "roadmap-parked.md"))
+        self.assertIn("--parked-out must name a different file than --out", err)
+        self.assertFalse((root / "target.md").exists())
+
+    def test_r3_a3_identity_is_the_resolved_path_on_every_host(self) -> None:
+        """r3 A3 without symlink rights: the identity is os.path.realpath's, so two spellings it resolves to one absent file are one."""
+        root = self.tmp_root()
+        real = os.path.realpath
+
+        def realpath(p, *a, **k):
+            return str(root / "target.md") if Path(p).name in ("a.md", "b.md") else real(p, *a, **k)
+        with mock.patch.object(render_roadmap.os.path, "realpath", realpath):
+            self.assertTrue(render_roadmap._same_file(render_roadmap._resolve(root / "a.md"), render_roadmap._resolve(root / "b.md")))
+        self.assertFalse(render_roadmap._same_file(render_roadmap._resolve(root / "a.md"), render_roadmap._resolve(root / "b.md")))
+
+    def test_r3_a3_a10_a_stream_or_control_character_name_is_refused(self) -> None:
+        """r3 A3: roadmap.md::$DATA is roadmap.md on NTFS under a spelling no identity check reads. A control character would break the
+        pointer line (A10 sibling). Both refuse (exit 2) and write nothing; a drive letter is still a drive."""
+        root = self.tmp_root()
+        for argv in (["--out", str(root / "roadmap.md"), "--parked-out", str(root / "roadmap.md::$DATA")],
+                     ["--out", str(root / "roadmap.md:alt"), "--parked-out", str(root / "p.md")],
+                     ["--out", str(root / "road\nmap.md"), "--parked-out", str(root / "p.md")],
+                     ["--out", str(root / "roadmap.md"), "--parked-out", str(root / "p\x1b.md")]):
+            with self.subTest(argv=argv):
+                self.assertIn("must name a plain file", self.refused(root, *argv))
+                self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json"])
+        self.assertEqual(render_roadmap._name_problem(Path("C:/x/roadmap.md")), "")
+
+    def test_r3_a4_a_dangling_link_output_is_restored_as_a_link(self) -> None:
+        """r3 A4: a dangling symlink output was backed up as absent, and a failed parked write then unlinked the LINK and left the new
+        target. Now the write acts on the resolved target: the failure removes target.md and the link is still there, still dangling."""
+        root = self.tmp_root()
+        out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+        try:
+            os.symlink(root / "target.md", out)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest("no symlink here: %s" % exc)
+        parked.write_bytes(b"old parked\n")
+        with mock.patch.object(render_roadmap, "_put", self.failing_write(parked, PermissionError("denied (test)"))):
+            code, err = self.cli_again_code(out, parked)
+        self.assertEqual(code, 2, err)
+        self.assertIn("no output file was changed", err)
+        self.assertTrue(out.is_symlink())
+        self.assertFalse((root / "target.md").exists())
+        self.assertEqual(parked.read_bytes(), b"old parked\n")
+
+    def interrupted(self, out: Path, parked: Path, restore_failure: BaseException) -> tuple:
+        """The parked write lands in full (r7 pass 9 A3: _put replaces the entry, so all of its bytes or none; a cut-off prefix is not a
+        state this run can leave) then raises KeyboardInterrupt; the parked restore raises restore_failure; the main restore succeeds.
+        (raised exception, stderr); self.parked_written holds the parked bytes this run wrote."""
+        real, state = render_roadmap._put, {"parked": 0}
+
+        def write_bytes(self_path, data, *expect):
+            if self_path == parked:
+                state["parked"] += 1
+                if state["parked"] == 1:
+                    real(self_path, data, *expect)
+                    self.parked_written = data
+                    raise KeyboardInterrupt()
+                raise restore_failure
+            return real(self_path, data, *expect)
+        err = io.StringIO()
+        with mock.patch.object(render_roadmap, "_put", write_bytes), contextlib.redirect_stderr(err), \
+                self.assertRaises(KeyboardInterrupt) as raised:
+            render_roadmap.main(["--card-queue", str(out.parent / "q.json"), "--out", str(out), "--parked-out", str(parked)])
+        return raised.exception, err.getvalue()
+
+    def test_r3_a5_an_interrupt_still_reports_the_file_left_changed_and_restores_the_rest(self) -> None:
+        """r3 A5: the interrupt was re-raised before the CHANGED diagnostic, and a second interrupt during the restore skipped the other
+        files. Both restore failures (an OSError, a second KeyboardInterrupt) now name the parked file, restore main, then re-raise."""
+        for restore_failure in (PermissionError("restore denied (test)"), KeyboardInterrupt()):
+            with self.subTest(restore_failure=type(restore_failure).__name__):
+                code, out, parked, err = self.run_main(self.board(10))
+                self.assertEqual(code, 0, err)
+                newer = self.board(12)
+                (out.parent / "q.json").write_text(json.dumps(newer), encoding="utf-8")
+                old_main = out.read_bytes()
+                _exc, err = self.interrupted(out, parked, restore_failure)
+                self.assertEqual(parked.read_bytes(), self.parked_written)
+                self.assertEqual(out.read_bytes(), old_main, "main is restored after the second failure")
+                self.assertEqual(err.split("CHANGED ", 1)[1].strip(), str(parked))
+
+    def test_r3_a6_a_file_whose_open_failed_is_not_reported_changed(self) -> None:
+        """r3 A6: parked was marked touched before its open, so an unchanged parked file (read-only, every write refused before it
+        truncated) was reported CHANGED. Now only files whose bytes still differ, read back, are named."""
+        code, out, parked, err = self.run_main(self.board(10))
+        self.assertEqual(code, 0, err)
+        (out.parent / "q.json").write_text(json.dumps(self.board(12)), encoding="utf-8")
+        before = (out.read_bytes(), parked.read_bytes())
+        real = render_roadmap._put
+
+        def write_bytes(self_path, data, *expect):
+            if self_path == parked:
+                raise PermissionError("read-only (test)")
+            return real(self_path, data, *expect)
+        with mock.patch.object(render_roadmap, "_put", write_bytes):
+            code, err = self.cli_again_code(out, parked)
+        self.assertEqual(code, 2)
+        self.assertIn("no output file was changed", err)
+        self.assertNotIn("CHANGED", err)
+        self.assertEqual((out.read_bytes(), parked.read_bytes()), before)
+
+    def two_queues(self) -> tuple:
+        """r3 A7's queues A and B (one generated_utc): A has OPEN-A queued and PARK-A parked, B has OPEN-B queued and PARK-A parked."""
+        def q(open_card, park_card):
+            return {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-16T14:00:00Z",
+                    "rows": [row(open_card, "queued", "2026-09-01", priority=1), row(park_card, "parked", "2026-09-01", priority=1)]}
+        return q("OPEN-A", "PARK-A"), q("OPEN-B", "PARK-A")
+
+    def test_r3_a7_a_writer_whose_pair_another_writer_changed_exits_2(self) -> None:
+        """r3 A7: two writers interleaved left a pair from neither, and both exited 0. Each writer now reads its pair back: one whose main
+        file another writer replaced after it was written exits 2."""
+        a, b = self.two_queues()
+        code, out, parked, err = self.run_main(a)
+        self.assertEqual(code, 0, err)
+        b_main = render_roadmap.render_split(b)[0].encode("utf-8")
+        real = render_roadmap._put
+
+        def write_bytes(self_path, data, *expect):
+            real(self_path, data, *expect)
+            if self_path == parked:   # the other writer's main lands after this run's parked write
+                real(out, b_main)
+        with mock.patch.object(render_roadmap, "_put", write_bytes):
+            code, err = self.cli_again_code(out, parked)
+        self.assertEqual(code, 2)
+        self.assertIn("changed after this run wrote it", err)
+
+    def test_r3_a7_check_reads_one_pair(self) -> None:
+        """r3 A7: --check read main from one pair and parked from the next; B's parked bytes equal A's, so both reads matched A. The main
+        file is read again after the parked file, and a change between the reads is a failed check."""
+        a, b = self.two_queues()
+        code, out, parked, err = self.run_main(a)
+        self.assertEqual(code, 0, err)
+        b_main, b_parked = (t.encode("utf-8") for t in render_roadmap.render_split(b))
+        self.assertEqual(b_parked, parked.read_bytes(), "the A7 shape: B's parked file is A's, byte for byte")
+        real_read, state = render_roadmap._read_output, {"done": False}
+
+        def read_bytes(self_path, *args):
+            if self_path == parked and not state["done"]:   # writer B finishes both writes between the checker's two reads
+                state["done"] = True
+                out.write_bytes(b_main)
+                parked.write_bytes(b_parked)
+            return real_read(self_path, *args)
+        with mock.patch.object(render_roadmap, "_read_output", read_bytes):
+            code, err = self.cli_again(out, parked, "--check")
+        self.assertEqual(code, 1)
+        self.assertIn("changed during the check", err)
+
+    def test_r3_a9_the_pointer_carries_the_parked_file_digest(self) -> None:
+        """r3 A9: the same-run proof was the generated_from text only (whole seconds). The pointer now carries the sha256 of the parked
+        text, so a pair mixed from two same-second renders names other bytes; the CRLF checkout of the parked file has the same digest."""
+        a, b = self.two_queues()
+        main_a, parked_a = render_roadmap.render_split(a)
+        b["rows"][1]["card"] = "PARK-B"
+        _main_b, parked_b = render_roadmap.render_split(b)
+        self.assertIn("(sha256 %s)." % hashlib.sha256(parked_a.encode("utf-8")).hexdigest(), main_a)
+        self.assertNotIn(render_roadmap.parked_digest(parked_b), main_a)
+        self.assertEqual(render_roadmap.parked_digest(parked_a.replace("\n", "\r\n")), render_roadmap.parked_digest(parked_a))
+        tail = main_a.split(PARKED_HEADING_LINE, 1)[1]
+        self.assertIsNotNone(_parity.POINTER_RX.fullmatch(tail), tail)
+        _parity.RoadmapQueueParityTests().assert_split_pair(main_a, parked_a)
+        with self.assertRaises(AssertionError):
+            _parity.RoadmapQueueParityTests().assert_split_pair(main_a, parked_b)
+
+    def test_r3_a10_a_backtick_or_angle_bracket_in_a_name_is_escaped_in_the_label(self) -> None:
+        """r3 A10: a backtick in the parked file name opened a code span that swallowed the link's closing bracket and destination."""
+        self.assertEqual(render_roadmap._md_link("road`map-parked.md"), "[road\\`map-parked.md](road%60map-parked.md)")
+        self.assertEqual(render_roadmap._md_link("a<b>.md"), "[a\\<b>.md](a%3Cb%3E.md)")
+        main_text, _parked = render_roadmap.render_split(self.EMPTY, "road`map-parked.md")
+        pointer = main_text.split(PARKED_HEADING_LINE, 1)[1]
+        self.assertEqual(pointer.count("`") - pointer.count("\\`"), 2, "only the `card-queue.json` code span is left unescaped")
+
+    def test_r3_p4_a1_a_bare_out_follows_the_main_file_s_own_pointer(self) -> None:
+        """r3 pass 4 A1: a bare --out on a split main whose companion was deleted, or rendered under another name, wrote the single file
+        (inline parks, 25687 B). The main file's pointer names its companion, so the pair stays split either way."""
+        for companion in ("roadmap-parked.md", "separate.md"):
+            with self.subTest(companion=companion):
+                code, out, parked, err = self.run_main(self.board(150))
+                self.assertEqual(code, 0, err)
+                target = out.parent / companion
+                if companion == "roadmap-parked.md":
+                    parked.unlink()
+                else:
+                    self.assertEqual(self.cli_again(out, target)[0], 0)
+                    parked.unlink()
+                code, err = self.bare(out)
+                self.assertEqual(code, 0, err)
+                main_text = out.read_bytes().decode("utf-8")
+                self.assertLessEqual(render_roadmap._budget_size(main_text), ROADMAP_BUDGET_BYTES)
+                self.assertIn("Listed in [%s](%s)" % (companion, companion), main_text)
+                self.assertEqual(sorted(p.name for p in out.parent.iterdir()), sorted(["q.json", "roadmap.md", companion]))
+                self.assertEqual(self.bare(out, "--check")[0], 0)
+
+    def test_r3_p4_a2_a_link_changed_after_the_check_cannot_redirect_the_write(self) -> None:
+        """r3 pass 4 A2: the outputs were resolved again at write time, so a parked link switched to the queue after the identity check
+        overwrote the queue. Each output is resolved once; the write goes to the file that was checked."""
+        root = self.tmp_root()
+        out, parked, indep, q = root / "roadmap.md", root / "roadmap-parked.md", root / "indep.md", root / "q.json"
+        indep.write_bytes(b"OLD-P\n")
+        try:
+            os.symlink(indep, parked)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest("no symlink here: %s" % exc)
+        queue_before = q.read_bytes()
+        real_resolve, calls = render_roadmap._resolve, []
+
+        def resolve(path):
+            result = real_resolve(path)
+            calls.append(path)
+            if Path(path) == parked:   # a second process switches the link once the renderer has looked at it
+                os.remove(parked)
+                os.symlink(q, parked)
+            return result
+        with mock.patch.object(render_roadmap, "_resolve", resolve):
+            code, err = self.cli_again_code(out, parked)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(q.read_bytes(), queue_before)
+        self.assertIn(b"# MLV-App parked product cards", indep.read_bytes())
+
+    def test_r3_p4_a3_an_alias_that_appears_with_the_first_write_is_refused_and_rolled_back(self) -> None:
+        """r3 pass 4 A3: two absent names one file only once the first exists (an 8.3 alias, a case-insensitive name); the second write
+        replaced the first. Before each write the target is checked against the files already written; the first is rolled back."""
+        root = self.tmp_root()
+        out, parked = root / "roadmap-long.md", root / "ROADMA~1.MD"
+        real_samefile = os.path.samefile
+
+        def samefile(a, b):
+            if {Path(a).name, Path(b).name} == {out.name, parked.name}:
+                return out.exists()
+            return real_samefile(a, b)
+        with mock.patch.object(render_roadmap.os.path, "samefile", samefile):
+            code, err = self.cli_again_code(out, parked)
+        self.assertEqual(code, 2)
+        self.assertIn("are one file", err)
+        self.assertIn("no output file was changed", err)
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json"])
+
+    def test_r3_p4_a5_the_rollback_never_erases_another_writer_s_pair(self) -> None:
+        """r3 pass 4 A5: writer A wrote main; writer B then wrote and verified both files; A's parked open failed before changing a byte.
+        A's rollback compared B's files with A's backup and overwrote both. A file holding bytes this run did not write is left as is."""
+        a, b = self.two_queues()
+        b["rows"][1]["card"] = "PARK-B"
+        code, out, parked, err = self.run_main(self.board(10))
+        self.assertEqual(code, 0, err)
+        (out.parent / "q.json").write_text(json.dumps(a), encoding="utf-8")
+        b_main, b_parked = (t.encode("utf-8") for t in render_roadmap.render_split(b))
+        real = render_roadmap._put
+
+        def write_bytes(self_path, data, *expect):
+            if self_path == parked and b"PARK-A" in data:   # A's parked write: B has finished first, then A's open is refused
+                real(out, b_main)
+                real(parked, b_parked)
+                raise PermissionError("sharing violation (test)")
+            return real(self_path, data, *expect)
+        with mock.patch.object(render_roadmap, "_put", write_bytes):
+            code, err = self.cli_again_code(out, parked)
+        self.assertEqual(code, 2)
+        self.assertEqual((out.read_bytes(), parked.read_bytes()), (b_main, b_parked))
+        self.assertIn("left as another writer wrote them (not restored): %s, %s" % (parked, out), err)
+
+    def test_r3_p4_a6_absent_unreadable_and_changed_are_told_apart(self) -> None:
+        """r3 pass 4 A6: a created file whose metadata then read 'access denied' looked absent (lexists), so it was left behind under 'no
+        output file was changed'; and a byte-identical file that could not be read back was reported CHANGED."""
+        root = self.tmp_root()
+        out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+        real_write, real_read = render_roadmap._put, render_roadmap._read_output   # (r10) the one output reader
+
+        def write_bytes(self_path, data, *expect):   # case 1: main is created; the parked write is refused
+            if self_path == parked:
+                raise PermissionError("denied (test)")
+            return real_write(self_path, data, *expect)
+
+        def read_bytes(self_path, *args):
+            if self_path == out and out.exists():   # once created, the main file cannot be read
+                raise PermissionError("read denied (test)")
+            return real_read(self_path, *args)
+        with mock.patch.object(render_roadmap, "_put", write_bytes), mock.patch.object(render_roadmap, "_read_output", read_bytes):
+            code, err = self.cli_again_code(out, parked)
+        self.assertEqual(code, 2)
+        self.assertIn("could not write", err)
+        # (r7 pass 10 A1) a file the rollback cannot read is not proven this run's: it is left and named, never removed blind
+        self.assertIn("UNVERIFIED (cannot be read back) %s" % out, err)
+        self.assertNotIn("no output file was changed", err)
+        self.assertTrue(out.exists(), "a file whose bytes cannot be read is not removed")
+        out.unlink()
+        parked.write_bytes(b"old-p\n")   # case 2: parked exists; every write and read of it is refused
+
+        def read_bytes2(self_path, *args):
+            if self_path == parked and calls["reads"] > 0:
+                raise PermissionError("read denied (test)")
+            calls["reads"] += self_path == parked
+            return real_read(self_path, *args)
+        calls = {"reads": 0}
+        with mock.patch.object(render_roadmap, "_put", write_bytes), mock.patch.object(render_roadmap, "_read_output", read_bytes2):
+            code, err = self.cli_again_code(out, parked)
+        self.assertEqual(code, 2)
+        self.assertNotIn("CHANGED", err)
+        self.assertIn("UNVERIFIED (cannot be read back) %s" % parked, err)
+        self.assertEqual(parked.read_bytes(), b"old-p\n")
+
+    def test_r3_p4_a7_a_second_sigint_during_the_restore_is_held(self) -> None:
+        """r3 pass 4 A7: a second interrupt delivered at the first restore step escaped before any restore or message. SIGINT is held
+        while restoring: every file is restored, the message is printed, then the interrupt is raised."""
+        code, out, parked, err = self.run_main(self.board(10))
+        self.assertEqual(code, 0, err)
+        (out.parent / "q.json").write_text(json.dumps(self.board(12)), encoding="utf-8")
+        old_main, old_parked = out.read_bytes(), parked.read_bytes()
+        real, state = render_roadmap._put, {"parked": 0}
+
+        def write_bytes(self_path, data, *expect):
+            if self_path == parked:
+                state["parked"] += 1
+                if state["parked"] == 1:
+                    real(self_path, data, *expect)   # (r7 pass 9 A3) the write lands in full: a replace leaves all of its bytes or none
+                    raise KeyboardInterrupt()
+                signal.raise_signal(signal.SIGINT)   # the second Ctrl+C, during the first restore
+            return real(self_path, data, *expect)
+        err, handler_before = io.StringIO(), signal.getsignal(signal.SIGINT)
+        with mock.patch.object(render_roadmap, "_put", write_bytes), contextlib.redirect_stderr(err), self.assertRaises(KeyboardInterrupt):
+            render_roadmap.main(["--card-queue", str(out.parent / "q.json"), "--out", str(out), "--parked-out", str(parked)])
+        self.assertEqual(state["parked"], 2, "the second interrupt arrived during the parked restore")
+        self.assertEqual((out.read_bytes(), parked.read_bytes()), (old_main, old_parked))
+        self.assertIn("no output file was changed", err.getvalue())
+        self.assertIs(signal.getsignal(signal.SIGINT), handler_before)
+
+    def test_r3_p4_a8_links_are_computed_between_the_resolved_files(self) -> None:
+        """r3 pass 4 A8: abspath folded 'hop/..' before following the link 'hop', so both links named the wrong folder; and on Windows an
+        extended-length spelling of the same volume was refused as another volume."""
+        root = self.tmp_root()
+        (root / "other" / "child").mkdir(parents=True)
+        out = root / "roadmap.md"
+        try:
+            os.symlink(root / "other" / "child", root / "hop", target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest("no symlink here: %s" % exc)
+        spelled = root / "hop" / ".." / "parking.md"
+        actual = Path(os.path.realpath(spelled))   # POSIX: other/parking.md (the link first); Windows reads '..' lexically: parking.md
+        code, err = self.cli_again_code(out, spelled)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(actual.is_file())
+        dest = re.search(r"Listed in \[[^\]]*\]\(([^)]*)\)", out.read_bytes().decode("utf-8")).group(1)
+        # (r7 pass 9 A1 sibling) compared as spelled, not case-folded: a fold would pass a link into a same-name folder of another case
+        self.assertEqual(os.path.realpath(root / dest), os.path.realpath(actual), "the pointer leads to the file")
+        back = re.search(r"in the same run as \[[^\]]*\]\(([^)]*)\)", actual.read_bytes().decode("utf-8")).group(1)
+        self.assertEqual(os.path.realpath(actual.parent / back), os.path.realpath(out), "the link back leads to main")
+        if os.name != "nt":
+            self.assertEqual(dest, "other/parking.md")
+        if os.name == "nt":
+            code, err = self.cli_again_code(out, Path("\\\\?\\" + str(root / "parked.md")))
+            self.assertEqual(code, 0, err)
+            self.assertIn("Listed in [parked.md](parked.md)", out.read_bytes().decode("utf-8"))
+
+    def test_r3_p4_a9_a_name_that_is_not_utf8_is_refused(self) -> None:
+        """r3 pass 4 A9: a POSIX byte name (p\\xff.md, read as a lone surrogate) passed the name check and quote() raised."""
+        root = self.tmp_root()
+        self.assertEqual(render_roadmap._name_problem(Path("p\udcff.md")), "is not valid UTF-8")
+        for argv in (["--out", str(root / "roadmap.md"), "--parked-out", str(root / "p\udcff.md")],
+                     ["--out", str(root / "p\udcff.md"), "--parked-out", str(root / "roadmap.md")]):
+            with self.subTest(argv=argv[1][-8:] + argv[3][-8:]):
+                self.assertIn("is not valid UTF-8", self.refused(root, *argv))
+
+    def test_r3_p4_a10_a_device_or_folder_output_is_refused(self) -> None:
+        """r3 pass 4 A10: NUL, /dev/null or a FIFO keeps no rendered bytes (a FIFO with no reader blocks). Only an absent output or a
+        regular file is written; a folder is refused too."""
+        root = self.tmp_root()
+        (root / "folder.md").mkdir()
+        outputs = [root / "folder.md"] + ([Path("NUL")] if os.name == "nt" else [Path("/dev/null")])
+        for bad in outputs:
+            for argv in (["--out", str(root / "roadmap.md"), "--parked-out", str(bad)], ["--out", str(bad)]):
+                with self.subTest(argv=argv):
+                    self.assertIn("must name a regular file", self.refused(root, *argv))
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ["folder.md", "q.json"])
+
+    def test_r3_p5_a3_an_unreadable_main_is_never_un_split(self) -> None:
+        """r3 pass 5 A3: a bare --out whose main file could not be read was taken as 'no pointer' and rendered the single file."""
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        before = (out.read_bytes(), parked.read_bytes())
+        real_read, state = render_roadmap._read_output, {"n": 0}
+
+        def read_bytes(self_path, *args):
+            if self_path == out and state["n"] == 0:
+                state["n"] += 1
+                raise PermissionError("denied (test)")
+            return real_read(self_path, *args)
+        with mock.patch.object(render_roadmap, "_read_output", read_bytes):
+            code, err = self.bare(out)
+        self.assertEqual(code, 2)
+        self.assertIn("to find the parked file it points at", err)
+        self.assertEqual((out.read_bytes(), parked.read_bytes()), before)
+
+    def test_r3_p5_a5_an_extended_prefix_stays_when_the_plain_spelling_is_another_file(self) -> None:
+        """r3 pass 5 A5: '\\\\?\\C:\\x\\parked.md.' (trailing dot, literal) and 'C:\\x\\parked.md' are two files; the prefix stays."""
+        if os.name != "nt":
+            self.skipTest("Windows path parsing")
+        root = self.tmp_root()
+        self.assertEqual(str(render_roadmap._resolve(Path("\\\\?\\" + str(root / "parked.md.")))), "\\\\?\\" + str(root / "parked.md."))
+        self.assertEqual(str(render_roadmap._resolve(Path("\\\\?\\" + str(root / "parked.md")))), str(root / "parked.md"))
+
+    def test_r3_p5_a6_the_resolved_name_is_checked_too(self) -> None:
+        """r3 pass 5 A6: a plain link name resolving to a name with no link text (not UTF-8, a control character) passed."""
+        root = self.tmp_root()
+        for bad in ("p\udcff.md", "p\nq.md"):
+            with self.subTest(bad=repr(bad)), mock.patch.object(
+                    render_roadmap, "_resolve", lambda p, bad=bad: root / bad if Path(p).name == "alias.md" else Path(os.path.realpath(p))):
+                err = self.refused(root, "--out", str(root / "roadmap.md"), "--parked-out", str(root / "alias.md"))
+                self.assertIn("resolves to", err)
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json"])
+
+    def test_r3_p5_a7_a_sigint_during_the_final_read_back_is_held_until_the_pair_is_written(self) -> None:
+        """r3 pass 5 A7: SIGINT was held only inside the rollback; one at the final read-back escaped. It is held for the whole write."""
+        code, out, parked, err = self.run_main(self.board(10))
+        self.assertEqual(code, 0, err)
+        newer = self.board(12)
+        (out.parent / "q.json").write_text(json.dumps(newer), encoding="utf-8")
+        real_read, state = render_roadmap._read_output, {"sent": False}
+
+        def read_bytes(self_path, *args):
+            data = real_read(self_path, *args)
+            if self_path == out and data == render_roadmap.render_split(newer)[0].encode("utf-8") and not state["sent"]:
+                state["sent"] = True
+                signal.raise_signal(signal.SIGINT)   # Ctrl+C during the final read-back
+            return data
+        err, handler_before = io.StringIO(), signal.getsignal(signal.SIGINT)
+        with mock.patch.object(render_roadmap, "_read_output", read_bytes), contextlib.redirect_stderr(err), self.assertRaises(KeyboardInterrupt):
+            render_roadmap.main(["--card-queue", str(out.parent / "q.json"), "--out", str(out), "--parked-out", str(parked)])
+        self.assertTrue(state["sent"])
+        self.assertEqual((out.read_bytes().decode("utf-8"), parked.read_bytes().decode("utf-8")), render_roadmap.render_split(newer))
+        self.assertIn("written in full or restored", err.getvalue())
+        self.assertIs(signal.getsignal(signal.SIGINT), handler_before)
+
+    def link_to_queue(self, name: Path) -> None:
+        """A second process puts a hard link to the queue at `name` (r3 pass 6 A1)."""
+        if name.exists():
+            os.remove(name)
+        try:
+            os.link(name.parent / "q.json", name)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest("no hard link here: %s" % exc)
+
+    def test_r4_a1_an_output_linked_to_the_queue_after_the_checks_is_never_written(self) -> None:
+        """r3 pass 6 A1: the alias check before each write compared the target only with the outputs already written. A hard link from an
+        output name to the queue, made after main()'s identity checks (or after the backups), got the Markdown and the queue was lost.
+        Every write first compares its target with the queue too; the outputs already written are rolled back."""
+        real_split, real_render, real_write = render_roadmap.render_split, render_roadmap.render, render_roadmap._put
+        for when in ("after the checks", "after the backups", "single file"):
+            with self.subTest(when=when):
+                root = self.tmp_root()
+                out, parked, q = root / "roadmap.md", root / "roadmap-parked.md", root / "q.json"
+                queue_before = q.read_bytes()
+
+                def split(*args, **kwargs):
+                    self.link_to_queue(parked)
+                    return real_split(*args, **kwargs)
+
+                def render(*args, **kwargs):
+                    self.link_to_queue(out)
+                    return real_render(*args, **kwargs)
+
+                def write_bytes(self_path, data, *expect):
+                    if self_path == out:   # main's write: the backups were taken, parked is next
+                        self.link_to_queue(parked)
+                    return real_write(self_path, data, *expect)
+                if when == "after the checks":
+                    with mock.patch.object(render_roadmap, "render_split", split):
+                        code, err = self.cli_again_code(out, parked)
+                elif when == "after the backups":
+                    with mock.patch.object(render_roadmap, "_put", write_bytes):
+                        code, err = self.cli_again_code(out, parked)
+                else:
+                    with mock.patch.object(render_roadmap, "render", render):
+                        code, err = self.bare(out)
+                self.assertEqual(code, 2, err)
+                self.assertEqual(q.read_bytes(), queue_before, "the queue keeps its bytes")
+                self.assertIn("is the --card-queue file", err)
+                if when != "single file":
+                    self.assertFalse(out.exists(), "the main file written first is rolled back")
+
+    def test_r4_a1_sibling_the_rollback_never_restores_into_the_queue(self) -> None:
+        """r3 pass 6 A1 sibling (rollback at :794): main is replaced by a hard link to the queue, and the queue cut to zero bytes (a
+        prefix of every render), before the rollback. Restoring main's old bytes would write them into the queue."""
+        root = self.tmp_root()
+        out, parked, q = root / "roadmap.md", root / "roadmap-parked.md", root / "q.json"
+        out.write_bytes(b"OLD-M\n")
+        real_put = render_roadmap._put
+
+        def write_bytes(self_path, data, *expect):
+            if self_path == parked:
+                self.link_to_queue(out)
+                q.write_bytes(b"")   # the test's own cut of the queue, not the renderer's write seam
+                raise PermissionError("denied (test)")
+            return real_put(self_path, data, *expect)
+        with mock.patch.object(render_roadmap, "_put", write_bytes):
+            code, err = self.cli_again_code(out, parked)
+        self.assertEqual(code, 2, err)
+        self.assertEqual(q.read_bytes(), b"", "the queue is never restored into")
+        self.assertIn("left as another writer wrote them (not restored): %s" % out, err)
+
+    def test_r4_a4_a_name_win32_reads_as_another_file_is_a_typed_refusal(self) -> None:
+        """r3 pass 6 A4: an extended-prefix output whose plain spelling is another file (a '.' or ' ' at a name's end) kept its prefix,
+        and the relative link to the plain main file was refused as 'another volume'. Such a name is refused for what it is; a prefix
+        that changes nothing is dropped, so its link works."""
+        if os.name != "nt":
+            self.skipTest("Windows path parsing")
+        root = self.tmp_root()
+        for tail in ("parking.md.", "parking.md ", "hop.\\parking.md"):
+            for flag in ("--parked-out", "--out"):
+                with self.subTest(tail=tail, flag=flag):
+                    bad = "\\\\?\\" + str(root / tail)
+                    argv = (["--out", str(root / "roadmap.md"), "--parked-out", bad] if flag == "--parked-out"
+                            else ["--out", bad, "--parked-out", str(root / "roadmap-parked.md")])
+                    err = self.refused(root, *argv, "--check")
+                    self.assertIn("%s must name a plain file" % flag, err)
+                    self.assertIn("Win32 reads as another file", err)
+                    self.assertNotIn("same volume", err)
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json"])
+        out, parked = root / "roadmap.md", "\\\\?\\" + str(root / "parking.md")
+        self.assertEqual(self.cli_again_code(out, Path(parked))[0], 0)
+        self.assertIn("Listed in [parking.md](parking.md)", out.read_text(encoding="utf-8"))
+        self.assertEqual(self.cli_again_code(out, Path(parked), "--check")[0], 0)
+
+    @contextlib.contextmanager
+    def race_after(self, name: str, victim: Path, q: Path):
+        """Patch render_roadmap.<name> (an identity check or a content check) so that, right after it answers for `victim` the first time,
+        a second process that is not a renderer hard-links the queue to the victim's name; the answer is returned unchanged, as the
+        check saw it before the link (r4 pass 7 A1: a check by name, then an open by name, keeps a window between them)."""
+        real, state = getattr(render_roadmap, name), {"fired": False}
+
+        def checked(target, *rest):
+            result = real(target, *rest)
+            if Path(target) == victim and not state["fired"]:
+                state["fired"] = True
+                self.link_to_queue(victim)
+            return result
+        with mock.patch.object(render_roadmap, name, checked):
+            yield state
+
+    @contextlib.contextmanager
+    def write_then_fail(self, victim: Path):
+        """The write of `victim` lands in full, then raises PermissionError (so a rollback has `victim` to restore)."""
+        real, state = render_roadmap._put, {"failed": False}
+
+        def put(target, data, *expect):
+            real(target, data, *expect)
+            if Path(target) == victim and not state["failed"]:
+                state["failed"] = True
+                raise PermissionError("denied (test)")
+        with mock.patch.object(render_roadmap, "_put", put):
+            yield
+
+    @contextlib.contextmanager
+    def fail_before_write(self, victim: Path):
+        """The identity check of `victim` raises PermissionError the first time: every file before it was written, `victim` not."""
+        real, state = render_roadmap._is_queue, {"failed": False}
+
+        def checked(target, queue):
+            if Path(target) == victim and not state["failed"]:
+                state["failed"] = True
+                raise PermissionError("denied (test)")
+            return real(target, queue)
+        with mock.patch.object(render_roadmap, "_is_queue", checked):
+            yield
+
+    def test_r5_a1_a_hard_link_made_between_the_check_and_the_write_never_reaches_the_queue(self) -> None:
+        """r4 pass 7 A1: _is_queue (and _this_run_wrote) ran, then the output was opened by NAME; a hard link queue <-> output made by a
+        non-renderer process in between made the open write through to the queue, for the main write and for the rollback's restore, for
+        --out and for --parked-out. Every write and every restore now replaces the directory entry (a temp file in the same folder, then
+        os.replace), so the new name never reaches the inode behind the old one. The queue keeps its bytes in all four timings. (r9 pass 14
+        A1) The link changes what the output name holds after the backup (or after this run wrote it), so the write and the restore now
+        refuse it as another writer's file and keep it: exit 2, the queue untouched, never written through."""
+        for when in ("write", "restore"):
+            for flag in ("--out", "--parked-out"):
+                with self.subTest(when=when, flag=flag):
+                    root = self.tmp_root()
+                    out, parked, q = root / "roadmap.md", root / "roadmap-parked.md", root / "q.json"
+                    victim = out if flag == "--out" else parked
+                    if when == "restore":
+                        self.assertEqual(self.cli_again_code(out, parked)[0], 0)
+                        q.write_text(json.dumps(self.board(12)), encoding="utf-8")
+                    old = {p: p.read_bytes() for p in (out, parked) if p.exists()}
+                    queue_before = q.read_bytes()
+                    if when == "write":
+                        with self.race_after("_is_queue", victim, q) as state:
+                            code, err = self.cli_again_code(out, parked)
+                        self.assertEqual(code, 2, err)
+                        self.assertIn("another writer", err)
+                    else:
+                        failing = self.write_then_fail(parked) if victim == parked else self.fail_before_write(parked)
+                        with failing, self.race_after("_this_run_wrote", victim, q) as state:
+                            code, err = self.cli_again_code(out, parked)
+                        self.assertEqual(code, 2, err)
+                        self.assertNotIn("no output file was changed", err)
+                        others = {p: b for p, b in old.items() if p != victim}
+                        self.assertEqual({p: p.read_bytes() for p in others}, others, "the other output is restored")
+                    self.assertTrue(state["fired"], "the second process got its window")
+                    self.assertEqual(q.read_bytes(), queue_before, "the queue keeps its bytes")
+                    self.assertEqual([p.name for p in root.iterdir() if p.name.startswith(".")], [], "no temp file left")
+
+    def test_r5_a1_the_single_file_write_is_closed_too(self) -> None:
+        """r4 pass 7 A1 sibling: the single file (no --parked-out) was written through the same open-by-name."""
+        root = self.tmp_root()
+        out, q = root / "roadmap.md", root / "q.json"
+        queue_before = q.read_bytes()
+        with self.race_after("_is_queue", out, q) as state:
+            code, err = self.bare(out)
+        self.assertEqual(code, 2, err)   # (r9 pass 14 A1) another writer's file at the output name is kept, never replaced
+        self.assertTrue(state["fired"])
+        self.assertEqual(q.read_bytes(), queue_before)
+
+    def test_r5_a1_a_write_that_fails_leaves_no_temp_file_and_the_old_bytes(self) -> None:
+        """r4 pass 7 A1 route: the temp file is removed on every failure path (a failed os.replace, a failed write)."""
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        (out.parent / "q.json").write_text(json.dumps(self.board(152)), encoding="utf-8")
+        before = (out.read_bytes(), parked.read_bytes())
+        for seam in ("replace", "fsync"):
+            with self.subTest(seam=seam):
+                real = getattr(os, seam)
+
+                def failing(*args, real=real, **kwargs):
+                    raise PermissionError("denied (test)")
+                with mock.patch.object(render_roadmap.os, seam, failing):
+                    code, err = self.cli_again_code(out, parked)
+                self.assertEqual(code, 2, err)
+                self.assertEqual((out.read_bytes(), parked.read_bytes()), before)
+                self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["q.json", "roadmap-parked.md", "roadmap.md"])
+
+    def read_only(self, *paths: Path) -> None:
+        """Give each file the read-only bit (FILE_ATTRIBUTE_READONLY on Windows) and clear it again at cleanup."""
+        for path in paths:
+            os.chmod(path, stat.S_IREAD)
+            self.addCleanup(lambda p=path: os.path.exists(p) and os.chmod(p, stat.S_IREAD | stat.S_IWRITE))
+
+    def test_r6_dc07_a_read_only_output_fails_closed_and_leaves_no_temp_file(self) -> None:
+        """Catalogue row DC-07 (opus r5 blocker): a read-only output under the temp + os.replace writer. _put copies the output's mode
+        onto its temp file, so on Windows the temp is read-only too; os.replace onto the read-only name fails (ERROR_ACCESS_DENIED), and
+        the cleanup's unlink of the read-only temp failed as well and was swallowed, leaving a `.render_roadmap-*.tmp` beside the output on
+        every run. Expected: exit 2, the old bytes, no temp file left, for the main write (read-only --out), for the write after it (a
+        read-only --parked-out, so the main file is written and then restored) and for the single file. No write is mocked: the
+        read-only bit is real. (POSIX renames over a read-only name, so there the write lands and only the no-temp clause applies.)"""
+        for case in ("main", "parked", "single"):
+            with self.subTest(case=case):
+                code, out, parked, err = self.run_main(self.board(150))
+                self.assertEqual(code, 0, err)
+                (out.parent / "q.json").write_text(json.dumps(self.board(152)), encoding="utf-8")
+                names = ["q.json", "roadmap-parked.md", "roadmap.md"]
+                if case == "single":   # a single file, not a split main (whose pointer a bare --out follows)
+                    parked.unlink()
+                    out.unlink()
+                    (out.parent / "q.json").write_text(json.dumps(self.board(150)), encoding="utf-8")
+                    code, err = self.bare(out)
+                    self.assertEqual(code, 0, err)
+                    (out.parent / "q.json").write_text(json.dumps(self.board(152)), encoding="utf-8")
+                    names.remove("roadmap-parked.md")
+                files = [out] if case == "single" else [out, parked]
+                before = [p.read_bytes() for p in files]
+                self.read_only(parked if case == "parked" else out)
+                code, err = self.bare(out) if case == "single" else self.cli_again_code(out, parked)
+                self.assertEqual(sorted(p.name for p in out.parent.iterdir()), names, "no temp file left")
+                if os.name == "nt":
+                    self.assertEqual(code, 2, err)
+                    self.assertIn("no output file was changed", err)
+                    self.assertEqual([p.read_bytes() for p in files], before)
+                else:
+                    self.assertEqual(code, 0, err)
+
+    def test_r6_dc07_a_restore_onto_a_read_only_name_leaves_no_temp_file(self) -> None:
+        """DC-07 at the rollback's restore (_put of the old bytes): the parked write fails on a real read-only file, and the main file,
+        already written, is made read-only before its restore (a seam on _this_run_wrote, which runs just before the restore; _put and
+        os.replace are not mocked). The restore cannot replace a read-only name on Windows, so the message names the main file CHANGED,
+        and its temp file is removed, not left behind."""
+        if os.name != "nt":
+            self.skipTest("Windows: os.replace onto a read-only name fails only there")
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        (out.parent / "q.json").write_text(json.dumps(self.board(152)), encoding="utf-8")
+        self.read_only(parked)
+        real, state = render_roadmap._this_run_wrote, {"fired": False}
+
+        def checked(target, data, *ident):
+            if Path(target) == out and not state["fired"]:
+                state["fired"] = True
+                self.read_only(out)
+            return real(target, data, *ident)
+        with mock.patch.object(render_roadmap, "_this_run_wrote", checked):
+            code, err = self.cli_again_code(out, parked)
+        self.assertTrue(state["fired"], "the restore of the main file was reached")
+        self.assertEqual(code, 2, err)
+        self.assertIn("CHANGED %s" % out, err)
+        self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["q.json", "roadmap-parked.md", "roadmap.md"], "no temp file left")
+
+    def test_r6_dc07_sibling_the_rollback_removes_a_new_file_it_made_read_only(self) -> None:
+        """DC-07 sibling (the rollback's other cleanup): a main file that did not exist is removed when the parked write fails. _put
+        gives a new file 0o666 & ~umask, so under a umask that drops the write bit the file this run created is read-only, and on Windows
+        the rollback's unlink of it failed (swallowed): the run said CHANGED and left a main file that no render paired. Expected: exit 2,
+        no output file changed, the main file absent again and no temp file left."""
+        if os.name != "nt":
+            self.skipTest("Windows: unlinking a read-only file fails only there")
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        out.unlink()
+        parked_before = parked.read_bytes()
+        self.read_only(parked)
+        umask = os.umask(0o222)
+        try:
+            code, err = self.cli_again_code(out, parked)
+        finally:
+            os.umask(umask)
+        self.addCleanup(lambda: out.exists() and os.chmod(out, stat.S_IREAD | stat.S_IWRITE))
+        self.assertEqual(code, 2, err)
+        self.assertIn("no output file was changed", err)
+        self.assertFalse(out.exists(), "the main file this run created is removed")
+        self.assertEqual(parked.read_bytes(), parked_before)
+        self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["q.json", "roadmap-parked.md"], "no temp file left")
+
+    def test_r6_pass8_a1_a_same_second_mixed_pair_is_the_later_render_byte_for_byte(self) -> None:
+        """r6 pass 8 A1 (DISTINGUISH): main from B with parked from A passes --check against B. That is not a pair from two renders: A's
+        parked bytes ARE B's (the open card is rendered only in the main file), so the mixed pair equals B's own render byte for byte."""
+        a, b = self.two_queues()
+        main_b, parked_b = render_roadmap.render_split(b)
+        self.assertEqual(render_roadmap.render_split(a)[1], parked_b)
+        root = self.tmp_root()
+        out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+        (root / "q.json").write_text(json.dumps(b), encoding="utf-8")
+        self.assertEqual(self.cli_again_code(out, parked)[0], 0)
+        self.assertEqual((out.read_text(encoding="utf-8"), parked.read_text(encoding="utf-8")), (main_b, parked_b))
+
+    def test_r6_pass8_a2_an_unreadable_read_back_is_not_reported_changed(self) -> None:
+        """r6 pass 8 A2: a reader that denied read sharing during the final read-back made the run say the file 'changed after this run
+        wrote it'. Every write landed, so the message says it cannot be read back (exit 2) and the pair is this render."""
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        (out.parent / "q.json").write_text(json.dumps(self.board(152)), encoding="utf-8")
+        real_put, real_read, state = render_roadmap._put, render_roadmap._read_output, {"written": 0, "fired": False}
+
+        def put(target, data, *expect):
+            real_put(target, data, *expect)
+            state["written"] += 1
+
+        def read_bytes(self_path, *args):
+            if state["written"] == 2 and self_path == parked and not state["fired"]:
+                state["fired"] = True
+                raise PermissionError("sharing violation (test)")
+            return real_read(self_path, *args)
+        with mock.patch.object(render_roadmap, "_put", put), mock.patch.object(render_roadmap, "_read_output", read_bytes):
+            code, err = self.cli_again_code(out, parked)
+        self.assertTrue(state["fired"])
+        self.assertEqual(code, 2, err)
+        self.assertIn("was written but cannot be read back to confirm it", err)
+        self.assertNotIn("changed after this run wrote it", err)
+        self.assertEqual(self.cli_again_code(out, parked, "--check")[0], 0, "the pair on disk is this render")
+
+    def test_r6_pass8_a3_a_temp_file_another_process_holds_is_named_not_left_silently(self) -> None:
+        """r6 pass 8 A3: a watcher holding the temp file without delete sharing makes even the DC-07 removal fail. The renderer cannot
+        delete a file another process holds, so it names the file it had to leave (a warning) instead of leaving it silently."""
+        if os.name != "nt":
+            self.skipTest("Windows: os.replace onto a read-only name fails only there")
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        (out.parent / "q.json").write_text(json.dumps(self.board(152)), encoding="utf-8")
+        self.read_only(out)
+
+        def held(name, *rest, **kwargs):
+            raise PermissionError(32, "The process cannot access the file because it is being used by another process (test)", name)
+        with mock.patch.object(render_roadmap.os, "unlink", held):
+            code, err = self.cli_again_code(out, parked)
+        self.assertEqual(code, 2, err)
+        self.assertIn("no output file was changed", err)
+        left = [p.name for p in out.parent.iterdir() if p.name.startswith(".render_roadmap-")]
+        self.assertEqual(len(left), 1, left)
+        self.assertIn("warning: could not remove the temp file", err)
+        self.assertIn(left[0], err)
+
+    def test_r6_pass8_a4_a5_a_name_win32_reads_as_another_file_or_a_device_is_refused(self) -> None:
+        """r6 pass 8 A4, A5: 'roadmap.md.' and 'roadmap-parked.md ' (no extended prefix) and 'NUL.md' passed every check ('NUL.md' is the
+        NUL device, so --check said 'is missing'); a '\\\\?\\GLOBALROOT' path raised a traceback in realpath. Each is a typed exit 2 and
+        nothing is written, in either output slot."""
+        if os.name != "nt":
+            self.skipTest("Windows path parsing")
+        root = self.tmp_root()
+        main, side = str(root / "roadmap.md"), str(root / "roadmap-parked.md")
+        bad = [str(root / "roadmap.md."), str(root / "roadmap-parked.md "), str(root / "NUL.md")]
+        if not hasattr(os.path, "isreserved"):
+            bad = []   # Python < 3.13 has no Win32 name rules; the GLOBALROOT case below still applies
+        for name in bad:
+            for flag in ("--out", "--parked-out"):
+                with self.subTest(name=name, flag=flag):
+                    argv = ["--out", name, "--parked-out", side] if flag == "--out" else ["--out", main, "--parked-out", name]
+                    for extra in ((), ("--check",)):
+                        err = self.refused(root, *argv, *extra)
+                        self.assertIn("%s must name a plain file" % flag, err)
+                        self.assertIn("Win32 reads as another file or a device", err)
+        for flag in ("--out", "--parked-out"):
+            with self.subTest(name="GLOBALROOT", flag=flag):
+                dev = "\\\\?\\GLOBALROOT\\Device\\Null"
+                argv = ["--out", dev, "--parked-out", side] if flag == "--out" else ["--out", main, "--parked-out", dev]
+                err = self.refused(root, *argv, "--check")
+                self.assertIn("%s must name a" % flag, err)
+                self.assertNotIn("Traceback", err)
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json"])
+
+    def test_r6_pass9_a4_a_cancelled_segment_is_not_checked_and_a5_the_rules_hold_without_isreserved(self) -> None:
+        """r6 pass 9 A4: 'docs\\discard.\\..\\roadmap.md' names docs\\roadmap.md, but the reserved check scanned the cancelled segment and
+        refused it. A5: on Python 3.12 (no os.path.isreserved) 'roadmap.md.' passed. The check now reads the reduced path, and the Win32
+        rules are written out, so they hold with os.path.isreserved removed."""
+        if os.name != "nt":
+            self.skipTest("Windows path parsing")
+        code, out, parked, err = self.run_main(self.board(10))
+        self.assertEqual(code, 0, err)
+        for seg in ("discard.", "discard ", "discard"):
+            with self.subTest(seg=seg):
+                spelled = str(out.parent / seg / ".." / "roadmap.md")
+                code, err = self.cli_again_code(Path(spelled), parked, "--check")
+                self.assertEqual(code, 0, err)
+        with mock.patch.object(render_roadmap.os.path, "isreserved", None, create=True):
+            for name, flag in (("roadmap.md.", "--out"), ("NUL.md", "--parked-out")):
+                with self.subTest(no_isreserved=name):
+                    argv = (["--out", str(out.parent / name), "--parked-out", str(parked)] if flag == "--out"
+                            else ["--out", str(out), "--parked-out", str(out.parent / name)])
+                    self.assertIn("Win32 reads as another file or a device", self.refused(out.parent, *argv, "--check"))
+
+    def test_r6_pass9_a5_the_written_out_rules_match_os_path_isreserved(self) -> None:
+        """Differential check of _reserved against the stdlib oracle (os.path.isreserved, Python 3.13+) over generated names: every
+        device name with and without an extension, case and trailing-space variants, a trailing '.' or ' ', reserved characters, and plain
+        names that only look close."""
+        if os.name != "nt" or not hasattr(os.path, "isreserved"):
+            self.skipTest("needs Windows and os.path.isreserved")
+        stems = sorted(render_roadmap._WIN32_DEVICES) + ["COM0", "LPT0", "COM10", "NULL", "CONX", "roadmap", "aux_", "a", "com1x"]
+        names = set()
+        for stem in stems:
+            for variant in (stem, stem.lower(), stem.title(), stem + " ", " " + stem):
+                for tail in ("", ".md", ".md.", ".", " ", ". ", ".tar.gz", " .md"):
+                    names.add(variant + tail)
+        names |= {"a%sb.md" % c for c in '"*<>?|'} | {"roadmap.md", "roadmap-parked.md", "x..md", ".hidden", "..md"}
+        mismatched = []
+        for name in sorted(names):
+            path = "C:\\docs\\" + name
+            if render_roadmap._reserved(Path(path)) != os.path.isreserved(path):
+                mismatched.append((name, os.path.isreserved(path)))
+        self.assertGreater(len(names), 400)
+        self.assertEqual(mismatched, [])
+
+    def test_r6_pass9_a2_a_held_sigint_after_a_failed_restore_does_not_claim_every_output_was_restored(self) -> None:
+        """r6 pass 9 A2: a Ctrl+C held while the parked write failed and the main file's restore failed too printed CHANGED, then
+        'every output was written in full or restored'. And a Ctrl+C held during a read-back that could not read was lost to _die's exit
+        2. The interrupt line now says not every output is confirmed, and the held Ctrl+C is raised after _die's message."""
+        code, out, parked, err = self.run_main(self.board(10))
+        self.assertEqual(code, 0, err)
+        (out.parent / "q.json").write_text(json.dumps(self.board(12)), encoding="utf-8")
+        real_put, state = render_roadmap._put, {"n": 0}
+
+        def put(target, data, *expect):
+            state["n"] += 1
+            if state["n"] == 1:
+                return real_put(target, data, *expect)   # the main file is written
+            if state["n"] == 2:
+                signal.raise_signal(signal.SIGINT)   # Ctrl+C while the parked write fails
+            raise PermissionError("denied (test)")   # the parked write, then the main file's restore
+        err = io.StringIO()
+        with mock.patch.object(render_roadmap, "_put", put), contextlib.redirect_stderr(err), self.assertRaises(KeyboardInterrupt):
+            render_roadmap.main(["--card-queue", str(out.parent / "q.json"), "--out", str(out), "--parked-out", str(parked)])
+        self.assertIn("CHANGED %s" % out, err.getvalue())
+        self.assertIn("not every output is confirmed", err.getvalue())
+        self.assertNotIn("every output was written in full or restored", err.getvalue())
+        real_read, sent = render_roadmap._read_output, {"n": 0}
+
+        def read_bytes(self_path, *args):
+            if self_path == parked and sent["n"] == 1:
+                sent["n"] = 2
+                signal.raise_signal(signal.SIGINT)
+                raise PermissionError("sharing violation (test)")
+            return real_read(self_path, *args)
+
+        def put2(target, data, *expect):
+            real_put(target, data, *expect)
+            if target == parked:
+                sent["n"] = 1   # both written: the next read of the parked file is the read-back
+        err = io.StringIO()
+        with mock.patch.object(render_roadmap, "_put", put2), mock.patch.object(render_roadmap, "_read_output", read_bytes), \
+                contextlib.redirect_stderr(err), self.assertRaises(KeyboardInterrupt):
+            render_roadmap.main(["--card-queue", str(out.parent / "q.json"), "--out", str(out), "--parked-out", str(parked)])
+        self.assertEqual(sent["n"], 2)
+        self.assertIn("cannot be read back to confirm it", err.getvalue())
+        self.assertIn("not every output is confirmed", err.getvalue())
+
+    def test_r6_pass8_a6_an_unreadable_output_under_check_keeps_status_1_and_is_not_called_missing(self) -> None:
+        """r6 pass 8 A6: under --check a main file that cannot be read (a handle that denies read sharing) made the bare route exit 2 and
+        the explicit route say the existing file 'is missing'. Both keep the comparison status 1 and say it cannot be read."""
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        real_read = render_roadmap._read_output   # (r10) the one output reader
+
+        def read_bytes(self_path, *args):
+            if self_path == out:
+                raise PermissionError("sharing violation (test)")
+            return real_read(self_path, *args)
+        for route in ("bare", "explicit"):
+            with self.subTest(route=route):
+                with mock.patch.object(render_roadmap, "_read_output", read_bytes):
+                    code, err = self.bare(out, "--check") if route == "bare" else self.cli_again_code(out, parked, "--check")
+                self.assertEqual(code, 1, err)
+                self.assertIn("cannot be read", err)
+                self.assertNotIn("is missing", err)
+        with mock.patch.object(render_roadmap, "_read_output", read_bytes):
+            code, err = self.bare(out)
+        self.assertEqual(code, 2, "a write still refuses to un-split a main file it cannot read")
+        self.assertIn("no output file was changed", err)
+
+    def test_r7_pass9_a1_links_keep_the_case_of_each_folder(self) -> None:
+        """r6 pass 9 A1: ntpath.relpath compares folders case-insensitively, so with case-sensitive NTFS folders A and a the main file
+        A\\roadmap.md pointed at roadmap-parked.md beside itself instead of ../a/roadmap-parked.md, and a bare refresh then wrote
+        A\\roadmap-parked.md. _link compares the RESOLVED folders as spelled (realpath gives an existing folder its on-disk case); only the
+        drive is read without case. Plain strings: no case-sensitive folder is needed."""
+        root = Path(os.path.abspath(os.sep)) / "roadmap-review"
+        out, parked = root / "A" / "roadmap.md", root / "a" / "roadmap-parked.md"
+        self.assertEqual(render_roadmap._link(parked, out), "../a/roadmap-parked.md")
+        self.assertEqual(render_roadmap._link(out, parked), "../A/roadmap.md")
+        self.assertEqual(render_roadmap._link(root / "A" / "roadmap-parked.md", out), "roadmap-parked.md", "the control")
+        if os.name == "nt":   # a drive letter is one drive whatever its case
+            self.assertEqual(render_roadmap._link(Path("c:\\r\\p.md"), Path("C:\\r\\m.md")), "p.md")
+            with self.assertRaises(ValueError):
+                render_roadmap._link(Path("D:\\r\\p.md"), Path("C:\\r\\m.md"))
+
+    def test_r7_pass9_a1_the_link_matches_a_case_sensitive_oracle(self) -> None:
+        """r6 pass 9 A1, differential (FIX-ROUND-CLASS-SWEEP-1 item 4): over generated folder pairs whose names differ only in case,
+        _link equals posixpath.relpath on the same components (an exact, case-sensitive oracle), and following the link from the main
+        file's folder, component by component, lands on the target's components exactly."""
+        rng = random.Random(20261219)
+        root = Path(os.path.abspath(os.sep))
+        checked = 0
+        for _ in range(600):
+            t_parts = ["".join(rng.choice("aAbB") for _c in range(rng.randint(1, 2))) for _d in range(rng.randint(0, 3))]
+            f_parts = ["".join(rng.choice("aAbB") for _c in range(rng.randint(1, 2))) for _d in range(rng.randint(0, 3))]
+            target, from_file = root.joinpath(*t_parts, "p.md"), root.joinpath(*f_parts, "m.md")
+            oracle = posixpath.relpath("/" + "/".join(t_parts + ["p.md"]), "/" + "/".join(f_parts))
+            link = render_roadmap._link(target, from_file)
+            self.assertEqual(link, oracle, (t_parts, f_parts))
+            walked = list(f_parts)
+            for step in link.split("/"):
+                if step == "..":
+                    walked.pop()
+                else:
+                    walked.append(step)
+            self.assertEqual(walked, t_parts + ["p.md"], (t_parts, f_parts))
+            checked += 1
+        self.assertEqual(checked, 600)
+
+    def test_r7_pass9_a1_sibling_identity_does_not_fold_case(self) -> None:
+        """r6 pass 9 A1 sibling (_identity, :658-668): roadmap.md and ROADMAP.md in one case-sensitive folder are two files, and the
+        case fold read them as one. Identity is the resolved spelling; one file under two spellings is still one: realpath gives an
+        existing file its on-disk case, a hard link or an alias is caught by samefile, and two absent spellings that a case-insensitive
+        folder reads as one are caught when the first is written (the _Collision check in _write_held)."""
+        root = self.tmp_root()
+        self.assertNotEqual(render_roadmap._identity(root / "roadmap.md"), render_roadmap._identity(root / "ROADMAP.md"))
+        (root / "roadmap.md").write_bytes(b"x\n")
+        insensitive = os.path.exists(root / "ROADMAP.md")   # a case-insensitive folder (the default on Windows and macOS)
+        if not insensitive:   # a case-sensitive folder: one of the two exists, so they are two files
+            self.assertFalse(render_roadmap._same_file(render_roadmap._resolve(root / "roadmap.md"), render_roadmap._resolve(root / "ROADMAP.md")))
+            (root / "ROADMAP.md").write_bytes(b"y\n")
+            self.assertFalse(render_roadmap._same_file(render_roadmap._resolve(root / "roadmap.md"), render_roadmap._resolve(root / "ROADMAP.md")))
+            return
+        self.assertTrue(render_roadmap._same_file(render_roadmap._resolve(root / "ROADMAP.md"), render_roadmap._resolve(root / "roadmap.md")))
+        code, err = self.cli_again_code(root / "roadmap.md", root / "ROADMAP.md")
+        self.assertEqual(code, 2, err)
+        self.assertIn("--parked-out must name a different file than --out", err)
+        self.assertEqual((root / "roadmap.md").read_bytes(), b"x\n")
+        (root / "roadmap.md").unlink()   # both absent: refused too (r7 pass 10 A3, test_r7_pass10_a3_...)
+        code, err = self.cli_again_code(root / "roadmap.md", root / "ROADMAP.md")
+        self.assertEqual(code, 2, err)
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json"])
+
+    def editor_writes_main(self, out: Path, parked: Path, state: dict):
+        """_put seam: the main write lands; then, before the parked write fails, an editor (not a renderer) writes the first line of this
+        run's main bytes (b'# MLV-App product roadmap' and its line end) into the main file by name, a complete short file, and finishes
+        before the rollback reads it. state['editor'] holds the bytes the editor wrote."""
+        real = render_roadmap._put
+
+        def put(target, data, *expect):
+            if Path(target) == parked:
+                state["editor"] = out.read_bytes().split(b"\n", 1)[0] + b"\n"
+                self.assertTrue(out.read_bytes().startswith(state["editor"]), "a prefix of this run's main bytes")
+                out.write_bytes(state["editor"])
+                raise PermissionError("denied (test)")
+            return real(target, data, *expect)
+        return mock.patch.object(render_roadmap, "_put", put)
+
+    def test_r7_pass9_a3_an_editor_s_prefix_of_this_run_s_output_is_left_alone(self) -> None:
+        """r6 pass 9 A3: _this_run_wrote counted any prefix of this run's bytes as its own ('a write cut off'). Since r5 every write is a
+        temp file plus os.replace, so a file this run wrote holds all of its bytes or none: a prefix is another writer's complete file
+        (an editor that wrote b'# MLV-App product roadmap\\n'), and the rollback restored OLD-M over it, or deleted it when main was new,
+        and said no output file was changed. A file holding anything but exactly this run's bytes is left as is and named."""
+        for initial in (b"OLD-M\n", None):
+            with self.subTest(main_existed=initial is not None):
+                root = self.tmp_root()
+                out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+                if initial is not None:
+                    out.write_bytes(initial)
+                parked.write_bytes(b"OLD-P\n")
+                state = {}
+                with self.editor_writes_main(out, parked, state):
+                    code, err = self.cli_again_code(out, parked)
+                self.assertEqual(code, 2, err)
+                self.assertTrue(state["editor"].startswith(b"# MLV-App product roadmap"))
+                self.assertEqual(out.read_bytes(), state["editor"], "the editor's file is neither restored over nor deleted")
+                self.assertEqual(parked.read_bytes(), b"OLD-P\n")
+                self.assertIn("left as another writer wrote them (not restored): %s" % out, err)
+        self.assertTrue(render_roadmap._this_run_wrote(out, out.read_bytes()), "exactly this run's bytes are this run's")
+        self.assertFalse(render_roadmap._this_run_wrote(out, out.read_bytes() + b"more"), "a prefix of them is not")
+
+    def editor_then(self, out: Path, parked: Path, unreadable: bool, sigint: bool):
+        """Seams for r7 pass 10 A1/A2: the main write lands; an editor then saves EDITOR\\n into the main file; the parked write raises
+        PermissionError (with a Ctrl+C delivered there when `sigint`); from then on every read of the main file is refused when
+        `unreadable` (a replace or a removal would still succeed)."""
+        real_put, real_read, state = render_roadmap._put, render_roadmap._read_output, {"edited": False}
+
+        def put(target, data, *expect):
+            if Path(target) == parked and not state["edited"]:
+                out.write_bytes(b"EDITOR\n")
+                state["edited"] = True
+                if sigint:
+                    signal.raise_signal(signal.SIGINT)
+                raise PermissionError("denied (test)")
+            return real_put(target, data, *expect)
+
+        def read_bytes(self_path, *args):
+            if unreadable and state["edited"] and self_path == out:
+                raise PermissionError("read denied (test)")
+            return real_read(self_path, *args)
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(render_roadmap, "_put", put))
+        stack.enter_context(mock.patch.object(render_roadmap, "_read_output", read_bytes))
+        return stack
+
+    def test_r7_pass10_a1_a_file_the_rollback_cannot_read_is_never_restored_over_or_removed(self) -> None:
+        """r7 pass 10 A1: _this_run_wrote read 'cannot be read' as 'this run's', so an editor's EDITOR\\n that denied reads was restored
+        over with OLD-M (or removed when the main file was new) and the run said no output file was changed. Bytes the rollback cannot
+        read are not proven this run's: the file is left as it is and named UNVERIFIED."""
+        for initial in (b"OLD-M\n", None):
+            with self.subTest(main_existed=initial is not None):
+                root = self.tmp_root()
+                out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+                if initial is not None:
+                    out.write_bytes(initial)
+                parked.write_bytes(b"OLD-P\n")
+                with self.editor_then(out, parked, unreadable=True, sigint=False):
+                    code, err = self.cli_again_code(out, parked)
+                self.assertEqual(code, 2, err)
+                self.assertEqual(out.read_bytes(), b"EDITOR\n", "neither restored over nor removed")
+                self.assertEqual(parked.read_bytes(), b"OLD-P\n")
+                self.assertIn("UNVERIFIED (cannot be read back) %s" % out, err)
+                self.assertNotIn("no output file was changed", err)
+
+    def test_r7_pass10_a2_a_held_sigint_does_not_claim_a_restore_another_writer_s_file_prevented(self) -> None:
+        """r7 pass 10 A2: the rollback skipped a file holding another writer's bytes without counting it, so the run said 'no output file
+        was changed' and, under a held Ctrl+C, 'every output was written in full or restored' while EDITOR\\n stayed in the main file."""
+        root = self.tmp_root()
+        out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+        out.write_bytes(b"OLD-M\n")
+        parked.write_bytes(b"OLD-P\n")
+        err = io.StringIO()
+        with self.editor_then(out, parked, unreadable=False, sigint=True), contextlib.redirect_stderr(err), \
+                self.assertRaises(KeyboardInterrupt):
+            render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(out), "--parked-out", str(parked)])
+        self.assertEqual(out.read_bytes(), b"EDITOR\n")
+        self.assertIn("left as another writer wrote them (not restored): %s" % out, err.getvalue())
+        self.assertNotIn("no output file was changed", err.getvalue())
+        self.assertIn("not every output is confirmed", err.getvalue())
+        self.assertNotIn("every output was written in full or restored", err.getvalue())
+
+    def test_r7_pass10_a3_two_absent_names_that_differ_only_in_case_are_refused(self) -> None:
+        """r7 pass 10 A3: with the output absent in a case-insensitive folder, --out Roadmap.md --parked-out roadmap.md --check returned 1
+        (two missing files) instead of refusing one file named twice. Neither name exists, so nothing read-only tells a case-sensitive
+        folder from a case-insensitive one: such a pair is refused (no roadmap pair needs two names that differ only in case). When either
+        exists, realpath and samefile decide (test_r7_pass9_a1_sibling_identity_does_not_fold_case)."""
+        if os.name != "nt":
+            self.skipTest("the fold is the Windows default; os.path.normcase folds nothing elsewhere")
+        root = self.tmp_root()
+        for extra in (("--check",), ()):
+            with self.subTest(extra=extra):
+                code, err = self.cli_again_code(root / "Roadmap.md", root / "roadmap.md", *extra)
+                self.assertEqual(code, 2, err)
+                self.assertIn("--parked-out must name a different file than --out", err)
+                self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json"])
+
+    def test_r7_pass10_a4_a_companion_whose_metadata_cannot_be_read_is_not_skipped(self) -> None:
+        """r7 pass 10 A4: a bare --out whose main holds no pointer probes <stem>-parked<suffix>; a metadata probe that raised
+        PermissionError escaped main() on Python 3.12 and read as 'absent' on 3.14, so --check confirmed the main file alone (exit 0).
+        Unreadable is neither absent nor present: --check keeps status 1 and says it cannot be read; a write refuses (exit 2)."""
+        root = self.tmp_root()
+        out = root / "review-main.md"
+        companion = root / "review-main-parked.md"
+        code, err = self.bare(out)
+        self.assertEqual(code, 0, err)
+        companion.write_bytes(b"OLD-P\n")
+        before = out.read_bytes()
+        real_stat, real_is_file = os.stat, Path.is_file
+
+        def stat_(path, *args, **kwargs):
+            if os.fspath(path) == str(companion):
+                raise PermissionError(13, "denied (test)", str(companion))
+            return real_stat(path, *args, **kwargs)
+
+        def is_file(python):   # Path.is_file on a metadata probe that is refused: 3.12 raises, 3.14 reads it as absent
+            def probe(self_path, *args, **kwargs):
+                if str(self_path) == str(companion):
+                    if python == "3.12":
+                        raise PermissionError(13, "denied (test)", str(companion))
+                    return False
+                return real_is_file(self_path, *args, **kwargs)
+            return probe
+        for python in ("3.12", "3.14"):
+            for extra, expected in ((("--check",), 1), ((), 2)):
+                with self.subTest(python=python, extra=extra):
+                    with mock.patch.object(render_roadmap.os, "stat", stat_), mock.patch.object(Path, "is_file", is_file(python)):
+                        try:
+                            code, err = self.bare(out, *extra)
+                        except PermissionError as exc:   # escaped main(): the 3.12 shape before the fix
+                            code, err = "escaped", str(exc)
+                    self.assertEqual(code, expected, err)
+                    self.assertIn("cannot be read", err)
+                    self.assertEqual((out.read_bytes(), companion.read_bytes()), (before, b"OLD-P\n"))
+
+    def test_r7_pass10_a5_name_rules_read_the_lexically_reduced_name(self) -> None:
+        """r7 pass 10 A5: Win32 reduces 'docs\\discard:unused\\..\\roadmap.md' to docs\\roadmap.md, but the ':' and control-character
+        rule read the cancelled segment and refused the tracked pair (exit 2). Like the reserved-name rule (r6 pass 9 A4), it reads the
+        reduced name; the resolved name is still checked as well."""
+        if os.name != "nt":
+            self.skipTest("POSIX resolves '..' through the folder, not lexically")
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        root = out.parent
+        for segment in ("discard:unused", "discard\x01"):
+            for flag in ("--out", "--parked-out"):
+                with self.subTest(segment=segment, flag=flag):
+                    spelled_out = root / segment / ".." / out.name if flag == "--out" else out
+                    spelled_parked = root / segment / ".." / parked.name if flag == "--parked-out" else parked
+                    code, err = self.cli_again_code(Path(str(spelled_out)), Path(str(spelled_parked)), "--check")
+                    self.assertEqual(code, 0, err)
+        self.assertIn("must name a plain file", self.cli_again_code(root / "ab:c.md", parked, "--check")[1], "a surviving ':' still refuses")
+
+    def test_r3_advisory_a12_a_boolean_priority_is_refused(self) -> None:
+        root = self.tmp_root()
+        (root / "q.json").write_text(json.dumps(dict(self.EMPTY, rows=[row("OPEN-A", "queued", "2026-09-01", priority=True)])),
+                                     encoding="utf-8")
+        self.assertIn("non-integer priority", self.refused(root, "--out", str(root / "roadmap.md")))
+
+    def test_r8_pass11_a1_the_queue_file_this_run_read_is_never_written_after_a_publisher_swaps_the_name(self) -> None:
+        """r7 pass 11 A1: --card-queue queue.json names snapshot A when the run loads it; a publisher then points queue.json at snapshot B.
+        The identity checks protected B (what the name reached after the load), so --parked-out snapshot-a.json (or --out) replaced the
+        snapshot the run had read with rendered Markdown (exit 0). The file whose bytes were read is protected by its own identity, taken
+        from the open handle, and the queue name is resolved before the load, so the protected file is the one read."""
+        for flag in ("--parked-out", "--out"):
+            with self.subTest(flag=flag):
+                root = self.tmp_root()
+                snap_a, snap_b, queue = root / "snapshot-a.json", root / "snapshot-b.json", root / "queue.json"
+                snap_a.write_text(json.dumps(self.EMPTY), encoding="utf-8")
+                snap_b.write_text(json.dumps(self.EMPTY), encoding="utf-8")
+                os.link(snap_a, queue)   # queue.json reaches snapshot A (a hard link: no symlink privilege needed)
+                before = snap_a.read_bytes()
+                real_load = render_roadmap._load
+
+                def load(path, *args, **kwargs):
+                    data = real_load(path, *args, **kwargs)
+                    os.link(snap_b, root / "publish.tmp")   # the publisher swaps queue.json to snapshot B after the load
+                    os.replace(root / "publish.tmp", queue)
+                    return data
+                out, parked = (root / "roadmap.md", snap_a) if flag == "--parked-out" else (snap_a, root / "roadmap-parked.md")
+                err = io.StringIO()
+                with mock.patch.object(render_roadmap, "_load", load), contextlib.redirect_stderr(err):
+                    try:
+                        code = render_roadmap.main(["--card-queue", str(queue), "--out", str(out), "--parked-out", str(parked)])
+                    except SystemExit as exc:
+                        code = exc.code
+                self.assertEqual(code, 2, err.getvalue())
+                self.assertEqual(snap_a.read_bytes(), before, "the snapshot this run read keeps its bytes")
+                self.assertIn("--card-queue", err.getvalue())
+
+    def rotate_into_junction(self, stage: Path, incoming: Path, state: dict) -> None:
+        """A publisher's folder rotation: stage is renamed away and a junction named stage now reaches incoming. A refusal (the run holds
+        the folder) is recorded, not raised: the renderer is under test, not the rotation."""
+        import _winapi
+        try:
+            os.rename(stage, stage.with_name(stage.name + "-old"))
+        except OSError as exc:
+            state["blocked"] = str(exc)
+            return
+        _winapi.CreateJunction(str(incoming), str(stage))
+        self.addCleanup(lambda: os.path.lexists(stage) and os.rmdir(stage))
+        state["rotated"] = True
+
+    def test_r8_pass11_a2_a_folder_rotated_into_a_junction_never_redirects_a_write(self) -> None:
+        """r7 pass 11 A2: --parked-out stage\\roadmap-parked.md; after the checks (before the writes, or after the main write) stage is
+        renamed away and replaced by a junction to incoming. _put wrote the same spelling through the new parent, replacing incoming's
+        roadmap-parked.md (OTHER), and the read-back followed it too (exit 0). The run now holds every output folder open without delete
+        sharing for the whole write, after checking it is still the folder the checks saw: a rotation before the hold is refused (exit 2,
+        nothing written), and one during it is refused by Windows."""
+        if os.name != "nt":
+            self.skipTest("junctions and the folder hold are Windows behaviour")
+        for when in ("before the writes", "after the main write"):
+            with self.subTest(when=when):
+                root = self.tmp_root()
+                stage, incoming = root / "stage", root / "incoming"
+                stage.mkdir()
+                incoming.mkdir()
+                out, parked = root / "roadmap.md", stage / "roadmap-parked.md"
+                parked.write_bytes(b"OLD PARKED\n")
+                (incoming / "roadmap-parked.md").write_bytes(b"OTHER\n")
+                state = {}
+                real_put, real_write_all = render_roadmap._put, render_roadmap._write_all
+
+                def put(target, data, *expect):
+                    real_put(target, data, *expect)
+                    if when == "after the main write" and Path(target).name == "roadmap.md" and not state:
+                        self.rotate_into_junction(stage, incoming, state)
+
+                def write_all(*args, **kwargs):
+                    if when == "before the writes":
+                        self.rotate_into_junction(stage, incoming, state)
+                    return real_write_all(*args, **kwargs)
+                err = io.StringIO()
+                with mock.patch.object(render_roadmap, "_put", put), mock.patch.object(render_roadmap, "_write_all", write_all), \
+                        contextlib.redirect_stderr(err):
+                    try:
+                        code = render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(out), "--parked-out", str(parked)])
+                    except SystemExit as exc:
+                        code = exc.code
+                self.assertEqual((incoming / "roadmap-parked.md").read_bytes(), b"OTHER\n", "incoming's file is never written")
+                if state.get("rotated"):
+                    self.assertEqual(code, 2, err.getvalue())
+                    self.assertIn("changed since the check", err.getvalue())
+                else:
+                    self.assertIn("blocked", state)
+                    self.assertEqual(code, 0, err.getvalue())
+                    self.assertTrue(parked.read_bytes().startswith(b"# MLV-App parked product cards"))
+
+    def test_r8_pass11_a3_an_output_that_vanishes_during_the_target_probe_is_missing_under_check(self) -> None:
+        """r7 pass 11 A3: _target_problem probed lexists, then isfile; an output removed between the two read as 'not a regular file' and
+        --check exited 2 where a missing output is comparison status 1. One metadata probe classifies it: absent is missing (status 1),
+        a probe that is refused is 'cannot be read' (status 1 under --check, exit 2 for a write)."""
+        for which in ("out", "parked"):
+            with self.subTest(which=which):
+                root = self.tmp_root()
+                out, parked = root / "review-main.md", root / "review-parked.md"
+                self.assertEqual(self.cli_again_code(out, parked)[0], 0)
+                target = out if which == "out" else parked
+                real_resolve, real_stat, real_isfile = render_roadmap._resolve, os.stat, os.path.isfile
+                trap = {"armed": False}
+
+                def resolve(path):
+                    resolved = real_resolve(path)
+                    if resolved == target:
+                        trap["armed"] = True   # the next metadata probe of the output is the target check
+                    return resolved
+
+                def vanishing(real):
+                    def probe(path, *args, **kwargs):
+                        if trap["armed"] and os.fspath(path) == str(target):
+                            trap["armed"] = False
+                            os.unlink(target)   # another process removes it between the probes
+                        return real(path, *args, **kwargs)
+                    return probe
+                with mock.patch.object(render_roadmap, "_resolve", resolve), mock.patch.object(os, "stat", vanishing(real_stat)), \
+                        mock.patch.object(os.path, "isfile", vanishing(real_isfile)):
+                    code, err = self.cli_again_code(out, parked, "--check")
+                self.assertFalse(target.exists())
+                self.assertEqual(code, 1, err)
+                self.assertIn("%s is missing" % target, err)
+        root = self.tmp_root()
+        out, parked = root / "review-main.md", root / "review-parked.md"
+        self.assertEqual(self.cli_again_code(out, parked)[0], 0)
+        real_stat = os.stat
+
+        def denied(path, *args, **kwargs):
+            if os.fspath(path) == str(parked):
+                raise PermissionError(13, "denied (test)", str(parked))
+            return real_stat(path, *args, **kwargs)
+        for extra, expected in ((("--check",), 1), ((), 2)):
+            with self.subTest(refused_probe=extra):
+                with mock.patch.object(os, "stat", denied):
+                    code, err = self.cli_again_code(out, parked, *extra)
+                self.assertEqual(code, expected, err)
+                self.assertIn("cannot be read", err)
+
+    def test_r8_pass11_a4_the_main_file_changes_only_where_the_single_file_tier_changes(self) -> None:
+        """r7 pass 11 A4: 25 open owner asks of kind q and 115 old parks fit the base tier; a 116th old park (outside the drain window)
+        pushes the single file to the collapsed fallback and the main file goes from 1885 to 2026 CRLF bytes. That is the documented
+        design (r2 A1: the main file is the single file's text above the parked heading, so the hub's drift detector and the tracked file
+        read one open table), and the claim that the main file 'does not grow with the parked backlog' was wrong: it changes exactly where
+        render()'s tier does, stays within budget (or the pair is refused), and is constant past the last tier. Pinned on the adversary's
+        board, swept across the boundary."""
+        stamp = "2026-10-01"
+
+        def board(parks: int) -> dict:
+            rows = [row("ASK-%02d" % i, "queued", stamp, kind="q", priority=1, origin="owner") for i in range(25)]
+            rows += [row("PARK-%03d" % i, "parked", stamp, priority=1, notes="x" * 140) for i in range(parks)]
+            return {"schema": "mlv-app/card-queue/v1", "generated_utc": "2026-12-16T14:00:00Z", "rows": rows}
+
+        def strip(text: str) -> str:
+            return re.sub(r"sha256 [0-9a-f]{64}", "sha256 <digest>", text)
+        mains, heads = {}, {}
+        for n in range(100, 181):
+            data = board(n)
+            main_text = render_roadmap.render_split(data)[0]
+            self.assertLessEqual(render_roadmap._budget_size(main_text), ROADMAP_BUDGET_BYTES)
+            heads[n] = render_roadmap._split_at_parked(render_roadmap.render(data))[0]
+            self.assertTrue(main_text.startswith(heads[n]), "the main file is the single file's text above the parked heading")
+            mains[n] = strip(main_text)
+        changes = [n for n in range(101, 181) if mains[n] != mains[n - 1]]
+        self.assertEqual(changes, [n for n in range(101, 181) if heads[n] != heads[n - 1]], "it changes only where the tier does")
+        # owner caps 22..1 (106-113), the collapsed tier (114), the base tier (115), the collapsed fallback from 116 (the adversary's step)
+        self.assertEqual(changes, list(range(106, 117)))
+        self.assertEqual(len(set(mains[n] for n in range(116, 181))), 1, "constant past the last tier")
+        self.assertEqual((render_roadmap._budget_size(render_roadmap.render_split(board(115))[0]),
+                          render_roadmap._budget_size(render_roadmap.render_split(board(116))[0])), (1885, 2026))
+        self.assertNotIn("does not grow with the parked backlog", render_roadmap.__doc__)
+
+    def test_r8_pass12_a1_a_folder_rotated_between_the_two_output_checks_is_refused(self) -> None:
+        """r8 pass 12 A1: --out stage\\roadmap.md --parked-out stage\\roadmap-parked.md; stage is replaced by another folder between the two
+        checked() calls. The second capture overwrote the first folder identity, so the hold accepted the new folder and both writes could
+        land there. The first identity a folder shows is kept, and a later check that sees another one refuses (exit 2)."""
+        root = self.tmp_root()
+        stage = root / "stage"
+        stage.mkdir()
+        out, parked = stage / "roadmap.md", stage / "roadmap-parked.md"
+        out.write_bytes(b"OLD-M\n")
+        parked.write_bytes(b"OLD-P\n")
+        real_resolve, calls, state = render_roadmap._resolve, [], {}
+
+        def resolve(path):
+            calls.append(path)
+            if Path(path) == parked:   # the --parked-out check: the publisher has replaced stage with a new folder holding both names
+                try:
+                    os.rename(stage, root / "stage-old")
+                except OSError as exc:   # (r9 pass 14 A3) the hold on --out's folder, taken before this check, refuses it (Windows)
+                    state["refused"] = exc
+                    raise
+                stage.mkdir()
+                out.write_bytes(b"NEW-M\n")
+                parked.write_bytes(b"NEW-P\n")
+            return real_resolve(path)
+        err = io.StringIO()
+        with mock.patch.object(render_roadmap, "_resolve", resolve), contextlib.redirect_stderr(err):
+            try:
+                code = render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(out), "--parked-out", str(parked)])
+            except SystemExit as exc:
+                code = exc.code
+        self.assertEqual(code, 2, err.getvalue())
+        if "refused" in state:   # the rotation never happened: no file in stage changed
+            self.assertEqual((out.read_bytes(), parked.read_bytes()), (b"OLD-M\n", b"OLD-P\n"))
+            self.assertFalse((root / "stage-old").exists())
+            return
+        self.assertEqual((out.read_bytes(), parked.read_bytes()), (b"NEW-M\n", b"NEW-P\n"), "the new folder's files are not written")
+        self.assertEqual(((root / "stage-old" / "roadmap.md").read_bytes(), (root / "stage-old" / "roadmap-parked.md").read_bytes()),
+                         (b"OLD-M\n", b"OLD-P\n"))
+        self.assertIn("changed", err.getvalue())
+
+    def test_r8_pass12_a2_the_file_the_queue_name_reaches_after_the_load_is_never_written(self) -> None:
+        """r8 pass 12 A2: queue.json reaches snapshot A at the load and snapshot B after it; --parked-out snapshot-b.json (or --out). r8's
+        A1 fix protected only A (resolved before the load), so B was replaced and the queue NAME then read rendered Markdown. Both are
+        protected: the file read (by identity) and whatever the --card-queue name reaches, re-checked before each write."""
+        for flag in ("--parked-out", "--out"):
+            for when in ("after the load", "after the checks"):
+                with self.subTest(flag=flag, when=when):
+                    root = self.tmp_root()
+                    snap_a, snap_b, queue = root / "snapshot-a.json", root / "snapshot-b.json", root / "queue.json"
+                    snap_a.write_text(json.dumps(self.EMPTY), encoding="utf-8")
+                    snap_b.write_text(json.dumps(self.EMPTY), encoding="utf-8")
+                    os.link(snap_a, queue)
+                    before = snap_b.read_bytes()
+                    real_resolve, first = render_roadmap._resolve, {"queue": True}
+
+                    def resolve(path):   # a symbolic link queue.json -> snapshot-a.json at the load (no symlink privilege needed)
+                        if Path(path) == queue and first["queue"]:
+                            first["queue"] = False
+                            return real_resolve(snap_a)
+                        return real_resolve(path)
+
+                    def publish():
+                        os.link(snap_b, root / "publish.tmp")
+                        os.replace(root / "publish.tmp", queue)
+                    real_load, real_write_all = render_roadmap._load, render_roadmap._write_all
+
+                    def load(path, *args, **kwargs):
+                        data = real_load(path, *args, **kwargs)
+                        if when == "after the load":
+                            publish()
+                        return data
+
+                    def write_all(*args, **kwargs):
+                        if when == "after the checks":
+                            publish()
+                        return real_write_all(*args, **kwargs)
+                    out, parked = (root / "roadmap.md", snap_b) if flag == "--parked-out" else (snap_b, root / "roadmap-parked.md")
+                    err = io.StringIO()
+                    with mock.patch.object(render_roadmap, "_load", load), mock.patch.object(render_roadmap, "_write_all", write_all), \
+                            mock.patch.object(render_roadmap, "_resolve", resolve), contextlib.redirect_stderr(err):
+                        try:
+                            code = render_roadmap.main(["--card-queue", str(queue), "--out", str(out), "--parked-out", str(parked)])
+                        except SystemExit as exc:
+                            code = exc.code
+                    self.assertEqual(code, 2, err.getvalue())
+                    self.assertEqual(snap_b.read_bytes(), before, "the file the queue name reaches keeps its bytes")
+                    self.assertEqual(queue.read_bytes(), before)
+
+    def test_r8_pass12_a3_a_folder_the_hold_cannot_open_is_still_written_and_checked(self) -> None:
+        """r8 pass 12 A3: a POSIX folder of mode 0300 (write and search, no list) holds a usable output, but the hold's read-open of the
+        folder needed list access, so the write exited 2 and a current --check exited 1. A folder the hold cannot open is checked by its
+        identity alone (not held), and the write and --check go on. (r8 pass 12 A5) An absent folder is not a hold failure either: its
+        output is reported missing."""
+        root = self.tmp_root()
+        out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+        self.assertEqual(self.cli_again_code(out, parked)[0], 0)
+
+        def refused(folder):
+            raise PermissionError(13, "denied (test)", folder)
+        for extra in ((), ("--check",)):
+            with self.subTest(extra=extra):
+                with mock.patch.object(render_roadmap, "_open_folder", refused):
+                    code, err = self.cli_again_code(out, parked, *extra)
+                self.assertEqual(code, 0, err)
+        if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
+            listless = root / "listless"
+            listless.mkdir()
+            out2, parked2 = listless / "roadmap.md", listless / "roadmap-parked.md"
+            self.assertEqual(self.cli_again_code(out2, parked2)[0], 0)
+            os.chmod(listless, 0o300)
+            self.addCleanup(os.chmod, listless, 0o700)
+            for extra in ((), ("--check",)):
+                with self.subTest(posix_mode="0300", extra=extra):
+                    code, err = self.cli_again_code(out2, parked2, *extra)
+                    self.assertEqual(code, 0, err)
+        absent = root / "absent-folder" / "roadmap.md"
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(absent), "--parked-out", str(parked), "--check"])
+        err = err.getvalue()
+        self.assertEqual(code, 1, err)
+        self.assertIn("%s is missing" % absent, err)
+        self.assertNotIn("could not hold", err)
+
+    def test_r9_pass13_a1_a_default_companion_name_too_long_for_the_file_system_is_no_companion(self) -> None:
+        """r8 pass 13 A1: a bare --out whose stem is 249 characters derives <stem>-parked.md, a 259-character name no file system holds.
+        Its probe raised WinError 123 (ENAMETOOLONG on POSIX), so a valid single-file write exited 2 and a current --check exited 1.
+        An invalid-name answer from that probe means no companion can exist there: the single-file workflow goes on. Also driven by a
+        seam for each code a file system gives for a name it cannot hold (123, 206 on Windows; ENAMETOOLONG)."""
+        root = self.tmp_root()
+        out = root / ("a" * 249 + ".md")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(out)])
+        self.assertEqual(code, 0, err.getvalue())
+        with contextlib.redirect_stderr(err):
+            code = render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(out), "--check"])
+        self.assertEqual(code, 0, err.getvalue())
+        out2 = root / "roadmap.md"
+        companion = str(root / "roadmap-parked.md")
+        real_stat = os.stat
+        for winerror, number in ((123, errno.EINVAL), (206, errno.ENAMETOOLONG), (None, errno.ENAMETOOLONG)):
+            def too_long(path, *args, **kwargs):
+                if os.fspath(path) == companion:
+                    exc = OSError(number, "name too long (test)", companion)
+                    if winerror is not None:
+                        exc.winerror = winerror
+                    raise exc
+                return real_stat(path, *args, **kwargs)
+            for extra in ((), ("--check",)):
+                with self.subTest(winerror=winerror, errno=number, extra=extra):
+                    err = io.StringIO()
+                    with mock.patch.object(os, "stat", too_long), contextlib.redirect_stderr(err):
+                        try:
+                            code = render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(out2), *extra])
+                        except SystemExit as exc:
+                            code = exc.code
+                    self.assertEqual(code, 0, err.getvalue())
+
+    def test_r9_pass13_a2_a_queue_name_switched_to_the_output_during_the_write_is_restored(self) -> None:
+        """r8 pass 13 A2: queue.json reaches snapshot-a at the load; the publisher points it at snapshot-b (the output) while _put fsyncs,
+        after the last pre-write check. os.replace then installed rendered Markdown where the queue name reads. Each write is checked
+        again after its replace: a file the queue name now reaches is this run's to undo, so the run restores the snapshot's bytes and
+        exits 2. The queue name is a symbolic link here, modelled by os.path.samefile (no symlink privilege needed)."""
+        for flag in ("--out", "--parked-out"):
+            with self.subTest(flag=flag):
+                root = self.tmp_root()
+                snap_a, snap_b, queue = root / "snapshot-a.json", root / "snapshot-b.json", root / "queue.json"
+                snap_a.write_text(json.dumps(self.EMPTY), encoding="utf-8")
+                snap_b.write_text(json.dumps(dict(self.EMPTY, generated_utc="2026-12-16T14:01:00Z")), encoding="utf-8")
+                queue.write_bytes(snap_a.read_bytes())
+                before = snap_b.read_bytes()
+                state = {"published": False, "fsyncs": 0}
+                out, parked = (snap_b, root / "roadmap-parked.md") if flag == "--out" else (root / "roadmap.md", snap_b)
+                publish_at = 1 if flag == "--out" else 2
+                real_samefile, real_fsync, real_resolve = os.path.samefile, os.fsync, render_roadmap._resolve
+
+                def reach(path):
+                    return (snap_b if state["published"] else snap_a) if Path(os.fspath(path)) == queue else path
+
+                def samefile(a, b):
+                    return real_samefile(reach(a), reach(b))
+
+                def resolve(path):
+                    return real_resolve(reach(path))
+
+                def fsync(fd):
+                    state["fsyncs"] += 1
+                    real_fsync(fd)
+                    if state["fsyncs"] == publish_at:
+                        state["published"] = True
+                err = io.StringIO()
+                with mock.patch.object(os.path, "samefile", samefile), mock.patch.object(os, "fsync", fsync), \
+                        mock.patch.object(render_roadmap, "_resolve", resolve), contextlib.redirect_stderr(err):
+                    try:
+                        code = render_roadmap.main(["--card-queue", str(queue), "--out", str(out), "--parked-out", str(parked)])
+                    except SystemExit as exc:
+                        code = exc.code
+                self.assertTrue(state["published"])
+                self.assertEqual(code, 2, err.getvalue())
+                self.assertEqual(snap_b.read_bytes(), before, "the file the queue name reaches holds the snapshot again")
+
+    def test_r9_pass13_a3_a_folder_rotated_after_the_output_probe_is_refused(self) -> None:
+        """r8 pass 13 A3: --out stage\\roadmap.md --parked-out parked\\parked.md. stage is rotated after the output's probe and before its
+        identity was sampled, so the replacement was recorded as the folder the checks saw and the hold accepted it. The identity is
+        sampled before the probe and compared after it: a rotation in between refuses (exit 2) and no file in either folder changes."""
+        root = self.tmp_root()
+        stage, other = root / "stage", root / "parked"
+        stage.mkdir()
+        other.mkdir()
+        out, parked = stage / "roadmap.md", other / "parked.md"
+        out.write_bytes(b"OLD-M\n")
+        parked.write_bytes(b"OLD-P\n")
+        real_problem, done = render_roadmap._target_problem, {"rotated": False}
+
+        def problem(resolved):
+            answer = real_problem(resolved)
+            if Path(resolved) == out and not done["rotated"]:
+                done["rotated"] = True
+                os.rename(stage, root / "stage-old")
+                stage.mkdir()
+                out.write_bytes(b"NEW-M\n")
+            return answer
+        err = io.StringIO()
+        with mock.patch.object(render_roadmap, "_target_problem", problem), contextlib.redirect_stderr(err):
+            try:
+                code = render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(out), "--parked-out", str(parked)])
+            except SystemExit as exc:
+                code = exc.code
+        self.assertTrue(done["rotated"])
+        self.assertEqual(code, 2, err.getvalue())
+        self.assertEqual(out.read_bytes(), b"NEW-M\n")
+        self.assertEqual((root / "stage-old" / "roadmap.md").read_bytes(), b"OLD-M\n")
+        self.assertEqual(parked.read_bytes(), b"OLD-P\n")
+        self.assertIn("changed", err.getvalue())
+
+    def test_r9_pass13_a4_an_absent_output_folder_that_appears_during_the_write_gets_no_file(self) -> None:
+        """r8 pass 13 A4: --out pending\\roadmap.md --parked-out docs\\roadmap-parked.md with pending absent. pending was made after the
+        last still() and before mkstemp, so the main file was installed there and the companion replaced; the final folder check then
+        exited outside the rollback, leaving both. A write refuses an absent output folder up front (mkstemp could not write there), and
+        the post-write folder and queue checks run inside the rollback. Both inputs: the folder made at the first mkstemp, and made after
+        both writes (before the read-back)."""
+        for when in ("mkstemp", "read-back"):
+            with self.subTest(when=when):
+                root = self.tmp_root()
+                pending, docs = root / "pending", root / "docs"
+                docs.mkdir()
+                out, parked = pending / "roadmap.md", docs / "roadmap-parked.md"
+                parked.write_bytes(b"OLD-P\n")
+                real_mkstemp, real_compare = tempfile.mkstemp, render_roadmap._compare
+
+                def mkstemp(*args, **kwargs):
+                    if when == "mkstemp" and not pending.exists():
+                        pending.mkdir()
+                    return real_mkstemp(*args, **kwargs)
+
+                def compare(target, before):
+                    if when == "read-back" and not pending.exists():
+                        pending.mkdir()
+                    return real_compare(target, before)
+                err = io.StringIO()
+                with mock.patch.object(tempfile, "mkstemp", mkstemp), mock.patch.object(render_roadmap, "_compare", compare), \
+                        contextlib.redirect_stderr(err):
+                    try:
+                        code = render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(out), "--parked-out", str(parked)])
+                    except SystemExit as exc:
+                        code = exc.code
+                self.assertEqual(code, 2, err.getvalue())
+                self.assertFalse(out.exists(), "no file is installed in a folder that was absent at the checks")
+                self.assertEqual(parked.read_bytes(), b"OLD-P\n", "the companion keeps its bytes")
+                self.assertIn("no output file was changed", err.getvalue())
+
+    def test_r9_pass13_a5_a_temp_name_the_path_limit_refuses_falls_back_to_a_shorter_one(self) -> None:
+        """r8 pass 13 A5: _put's temp name (.render_roadmap-XXXXXXXX.tmp, 28 bytes) can exceed the system path limit where the output's
+        own name does not, so a valid long-path write exited 2. On ENAMETOOLONG (WinError 206) the temp is made again with the shortest
+        name mkstemp makes ('.' and 8 random characters, 9 bytes). Swept over file systems whose path limit is the output path plus 0..30
+        bytes: every limit at which the 9-byte name fits writes (exit 0); the documented limit is an output folder path within 10 bytes
+        of the system limit with an output name shorter than 9 bytes."""
+        root = self.tmp_root()
+        out = root / "roadmap.md"   # a 10-byte name: the 9-byte fallback always fits within the output path's own length
+        real_mkstemp = tempfile.mkstemp
+        for slack in range(0, 31):
+            limit = len(str(out)) + slack
+
+            def mkstemp(suffix=None, prefix=None, dir=None, text=False):
+                if len(os.path.join(dir, (prefix or "") + "x" * 8 + (suffix or ""))) > limit:
+                    exc = OSError(errno.ENAMETOOLONG, "path too long (test)")
+                    if os.name == "nt":
+                        exc.winerror = 206
+                    raise exc
+                return real_mkstemp(suffix=suffix, prefix=prefix, dir=dir, text=text)
+            with self.subTest(slack=slack):
+                if out.exists():
+                    out.unlink()
+                err = io.StringIO()
+                with mock.patch.object(tempfile, "mkstemp", mkstemp), contextlib.redirect_stderr(err):
+                    try:
+                        code = render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(out)])
+                    except SystemExit as exc:
+                        code = exc.code
+                self.assertEqual(code, 0, err.getvalue())
+                self.assertEqual(out.read_bytes().decode("utf-8"), render_roadmap.render(self.EMPTY))
+                self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json", "roadmap.md"], "no temp file is left")
+
+    def test_r9_pass14_a1_a_snapshot_published_at_the_output_during_the_write_is_kept(self) -> None:
+        """r9 pass 14 A1: --card-queue queue.json --out b.json; during the temp's fsync the publisher writes a snapshot at b.json and
+        points queue.json at it. os.replace discarded that snapshot, and the rollback then removed the rendered file (b.json absent at the
+        backup) or restored the OLDER snapshot read before the write, reporting no file changed. An absent output is installed without
+        replacing (a file made meanwhile refuses the install), and an existing one only over the bytes the backup read: the publisher's
+        snapshot is kept in both cases, and the run exits 2 naming it."""
+        for case in ("absent at the backup", "older snapshot at the backup"):
+            with self.subTest(case=case):
+                root = self.tmp_root()
+                snap_a, snap_b, queue = root / "a.json", root / "b.json", root / "queue.json"
+                snap_a.write_text(json.dumps(self.EMPTY), encoding="utf-8")
+                queue.write_bytes(snap_a.read_bytes())
+                published = json.dumps(dict(self.EMPTY, generated_utc="2026-12-16T15:10:00Z")).encode("utf-8")
+                if case == "older snapshot at the backup":
+                    snap_b.write_text(json.dumps(dict(self.EMPTY, generated_utc="2026-12-16T15:00:00Z")), encoding="utf-8")
+                state = {"published": False}
+                real_samefile, real_fsync, real_resolve = os.path.samefile, os.fsync, render_roadmap._resolve
+
+                def reach(path):
+                    return (snap_b if state["published"] else snap_a) if Path(os.fspath(path)) == queue else path
+
+                def samefile(a, b):
+                    return real_samefile(reach(a), reach(b))
+
+                def resolve(path):
+                    return real_resolve(reach(path))
+
+                def fsync(fd):
+                    real_fsync(fd)
+                    if not state["published"]:
+                        snap_b.write_bytes(published)   # the publisher's new snapshot, then the switch of the queue name
+                        state["published"] = True
+                err = io.StringIO()
+                with mock.patch.object(os.path, "samefile", samefile), mock.patch.object(os, "fsync", fsync), \
+                        mock.patch.object(render_roadmap, "_resolve", resolve), contextlib.redirect_stderr(err):
+                    try:
+                        code = render_roadmap.main(["--card-queue", str(queue), "--out", str(snap_b)])
+                    except SystemExit as exc:
+                        code = exc.code
+                self.assertTrue(state["published"])
+                self.assertEqual(code, 2, err.getvalue())
+                self.assertEqual(snap_b.read_bytes(), published, "the publisher's snapshot is kept")
+                self.assertNotIn("no output file was changed", err.getvalue())
+                self.assertIn("another writer", err.getvalue())
+                self.assertEqual(sorted(p.name for p in root.iterdir()), ["a.json", "b.json", "q.json", "queue.json"], "no temp left")
+
+    def test_r9_pass14_a2_an_output_folder_absent_at_the_checks_and_made_before_the_hold_gets_no_file(self) -> None:
+        """r9 pass 14 A2: --out pending\\roadmap.md --parked-out docs\\roadmap-parked.md, pending absent at both folder samples and made
+        after checked() returns and before the hold opens it. The checks recorded None (also the value for an identity that cannot be
+        read), so the hold took the new folder and both writes landed. Absent is recorded as absent: a folder there at the hold refuses."""
+        for when in ("first hold open", "second hold open"):
+            with self.subTest(when=when):
+                root = self.tmp_root()
+                pending, docs = root / "pending", root / "docs"
+                docs.mkdir()
+                out, parked = pending / "roadmap.md", docs / "roadmap-parked.md"
+                parked.write_bytes(b"OLD-P\n")
+                real_open, opens = render_roadmap._open_folder, []
+
+                def open_folder(folder):
+                    opens.append(folder)
+                    if Path(folder) == pending and not pending.exists() and (when == "first hold open" or len(opens) > 1):
+                        pending.mkdir()
+                    return real_open(folder)
+                argv = ["--card-queue", str(root / "q.json"), "--out", str(out), "--parked-out", str(parked)]
+                if when == "second hold open":   # pending is the --parked-out folder, opened after docs
+                    argv = ["--card-queue", str(root / "q.json"), "--out", str(docs / "roadmap.md"), "--parked-out", str(out)]
+                err = io.StringIO()
+                with mock.patch.object(render_roadmap, "_open_folder", open_folder), contextlib.redirect_stderr(err):
+                    try:
+                        code = render_roadmap.main(argv)
+                    except SystemExit as exc:
+                        code = exc.code
+                self.assertTrue(pending.exists())
+                self.assertEqual(code, 2, err.getvalue())
+                self.assertFalse(out.exists(), "no file is installed in a folder that was absent at the checks")
+                self.assertEqual(parked.read_bytes(), b"OLD-P\n")
+                self.assertFalse((docs / "roadmap.md").exists())
+                self.assertIn("no output file was changed", err.getvalue())
+
+    def test_r9_pass14_a3_the_pointer_is_read_from_the_checked_folder(self) -> None:
+        """r9 pass 14 A3: a bare --out stage\\roadmap.md whose main points at ../archive/a.md. After the folder samples, stage is moved
+        aside for the pointer read and a folder whose main points at ../archive/b.md is put there, then the original comes back before the
+        hold. The run chose archive/b.md and rewrote it. The hold on --out's folder is taken before the pointer is read: on Windows the
+        rotation is refused, on POSIX the read goes through the held folder. Either way archive/b.md keeps its bytes and the pair written
+        is stage/roadmap.md + archive/a.md."""
+        root = self.tmp_root()
+        stage, swap, archive = root / "stage", root / "swap", root / "archive"
+        for folder in (stage, swap, archive):
+            folder.mkdir()
+        q = str(root / "q.json")
+        for main_file, parked_file in ((stage / "roadmap.md", archive / "a.md"), (swap / "roadmap.md", archive / "b.md")):
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(render_roadmap.main(["--card-queue", q, "--out", str(main_file), "--parked-out", str(parked_file)]), 0)
+        (archive / "b.md").write_bytes(b"B-STAYS\n")
+        (archive / "a.md").write_bytes(b"A-OLD\n")
+        real_pointed, done = render_roadmap._pointed_companion, {}
+
+        def pointed(*args, **kwargs):
+            try:
+                os.rename(stage, root / "stage-aside")
+                os.rename(swap, stage)
+            except OSError as exc:   # the hold refused the rotation (Windows)
+                done["refused"] = exc
+                return real_pointed(*args, **kwargs)
+            try:
+                return real_pointed(*args, **kwargs)
+            finally:
+                os.rename(stage, swap)
+                os.rename(root / "stage-aside", stage)
+                done["rotated"] = True
+        err = io.StringIO()
+        with mock.patch.object(render_roadmap, "_pointed_companion", pointed), contextlib.redirect_stderr(err):
+            try:
+                code = render_roadmap.main(["--card-queue", q, "--out", str(stage / "roadmap.md")])
+            except SystemExit as exc:
+                code = exc.code
+        self.assertTrue(done)
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertEqual((archive / "b.md").read_bytes(), b"B-STAYS\n", "the swapped-in folder's companion is never written")
+        self.assertNotEqual((archive / "a.md").read_bytes(), b"A-OLD\n", "the checked main's own companion is the one rendered")
+
+    def test_r9_pass15_a1_an_editor_s_copy_of_the_exact_render_is_never_rolled_back(self) -> None:
+        """r9 pass 15 A1: --out roadmap.md; during the staged file's fsync an editor copies the exact render (a saved copy) to roadmap.md.
+        The install refused it (absent at the backup) or the compare did (OLD at the backup), but the rollback compared bytes only, took
+        the editor's file for this run's, and removed it or restored OLD over it, printing 'no output file was changed'. Only a file
+        this run installed (by identity) is restored or removed: the editor's copy is kept and named."""
+        for case in ("absent at the backup", "OLD at the backup"):
+            with self.subTest(case=case):
+                root = self.tmp_root()
+                out = root / "roadmap.md"
+                if case == "OLD at the backup":
+                    out.write_bytes(b"OLD\n")
+                saved = render_roadmap.render(self.EMPTY).encode("utf-8")
+                state, real_fsync = {"copied": False}, os.fsync
+
+                def fsync(fd):
+                    real_fsync(fd)
+                    if not state["copied"]:
+                        state["copied"] = True
+                        tmp = root / "editor.tmp"
+                        tmp.write_bytes(saved)
+                        os.replace(tmp, out)   # the editor's own save: a new file holding exactly the render's bytes
+                err = io.StringIO()
+                with mock.patch.object(os, "fsync", fsync), contextlib.redirect_stderr(err):
+                    try:
+                        code = render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(out)])
+                    except SystemExit as exc:
+                        code = exc.code
+                self.assertTrue(state["copied"])
+                self.assertEqual(code, 2, err.getvalue())
+                self.assertEqual(out.read_bytes(), saved, "the editor's file is kept")
+                self.assertNotIn("no output file was changed", err.getvalue())
+                self.assertIn("another writer", err.getvalue())
+
+    @unittest.skipIf(os.name == "nt", "the hard-link install is the POSIX route; Windows installs with os.rename")
+    def test_r9_pass15_a3_a_new_output_keeps_the_umask_mode(self) -> None:
+        """r9 pass 15 A3: with umask 0222 a new output must be 0444; the POSIX install linked the staged file and then cleared its temp
+        name with _remove, which first set the write bit on the shared inode (0644). The temp name is unlinked as it is."""
+        root = self.tmp_root()
+        out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+        old = os.umask(0o222)
+        try:
+            code, err = self.cli_again_code(out, parked)
+        finally:
+            os.umask(old)
+        self.assertEqual(code, 0, err)
+        self.assertEqual((stat.S_IMODE(out.stat().st_mode), stat.S_IMODE(parked.stat().st_mode)), (0o444, 0o444))
+
+    def test_r10_pass15_a2_a4_no_output_is_read_by_its_live_path(self) -> None:
+        """r9 pass 15 A2, A4 (class sweep): every output read (the backup, _put's compare, the rollback's _compare and _this_run_wrote,
+        the read-back, --check's _stale, the pointer) goes through _read_output, which reads through the held folder and refuses a
+        non-regular entry without blocking. Path.read_bytes on an output, anywhere in a run, is the defect: it follows the live path and
+        opens a FIFO for a blocking read."""
+        root = self.tmp_root()
+        out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+        real_path_read, seen = Path.read_bytes, []
+
+        def path_read(self_path):
+            if Path(self_path) in (out, parked):
+                seen.append(str(self_path))
+            return real_path_read(self_path)
+        runs = (("first write", ()), ("rewrite", ()), ("check", ("--check",)), ("bare --out", None), ("failed write", ()))
+        for label, extra in runs:
+            with self.subTest(run=label):
+                seen.clear()
+                failing = (mock.patch.object(render_roadmap, "_put", self.failing_write(parked, PermissionError(13, "denied (test)")))
+                           if label == "failed write" else contextlib.nullcontext())
+                with mock.patch.object(Path, "read_bytes", path_read), failing:
+                    if extra is None:
+                        err = io.StringIO()
+                        with contextlib.redirect_stderr(err):
+                            code = render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(out)])
+                    else:
+                        code, _err = self.cli_again_code(out, parked, *extra)
+                self.assertIn(code, (0, 2))
+                self.assertEqual(seen, [], "an output read by its live path")
+
+    def test_r10_pass15_a4_a_non_regular_entry_is_refused_not_read(self) -> None:
+        """r9 pass 15 A4: _read_output refuses a name that is not a regular file (a device here; a FIFO on POSIX below) with a typed
+        OSError, never a read of it."""
+        with self.assertRaises(OSError) as raised:
+            render_roadmap._read_output(Path(os.devnull))
+        self.assertIsInstance(raised.exception, render_roadmap._NotRegular)
+        self.assertIn("not a regular file", str(raised.exception))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo") and hasattr(signal, "SIGALRM"), "a FIFO in the file system is POSIX")
+    def test_r10_pass15_a4_a_fifo_made_after_the_probe_is_refused_without_blocking(self) -> None:
+        """r9 pass 15 A4: parked.md is absent at the probe; a FIFO with no writer is made there before the backup read. The backup read
+        opened it for a blocking read and the CLI never returned. Now it is refused (exit 2, nothing written) within the alarm."""
+        root = self.tmp_root()
+        out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+        real_still, state = render_roadmap._FolderHold.still, {"made": False}
+
+        def still(self_hold, target):
+            if Path(target) == parked and not state["made"] and not os.path.lexists(parked):
+                os.mkfifo(parked)
+                state["made"] = True
+            return real_still(self_hold, target)
+
+        def alarm(_signum, _frame):
+            raise TimeoutError("the run blocked on the FIFO")
+        previous = signal.signal(signal.SIGALRM, alarm)
+        signal.alarm(20)
+        try:
+            with mock.patch.object(render_roadmap._FolderHold, "still", still):
+                code, err = self.cli_again_code(out, parked)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+        self.assertTrue(state["made"])
+        self.assertEqual(code, 2, err)
+        self.assertIn("not a regular file", err)
+        self.assertFalse(out.exists(), "nothing is written")
+        self.assertTrue(stat.S_ISFIFO(os.lstat(parked).st_mode))
+        with self.assertRaises(render_roadmap._NotRegular):
+            render_roadmap._read_output(parked)
+
+    @unittest.skipIf(os.name == "nt" or os.open not in os.supports_dir_fd, "the read through the held folder is the POSIX route")
+    def test_r10_pass15_a2_check_reads_the_held_folder_not_a_folder_rotated_in(self) -> None:
+        """r9 pass 15 A2: --check with --parked-out archive/parked.md holding OLD-P. After archive is held, a folder holding the expected
+        parked bytes is rotated in for the parked read and rotated back before the final identity probes. _stale read by the live path,
+        saw the expected bytes, and --check exited 0. It reads through the held folder: OLD-P is stale, exit 1."""
+        root = self.tmp_root()
+        stage, archive, sub = root / "stage", root / "archive", root / "sub"
+        for folder in (stage, archive, sub):
+            folder.mkdir()
+        out, parked = stage / "roadmap.md", archive / "parked.md"
+        self.assertEqual(self.cli_again_code(out, parked)[0], 0)
+        (sub / "parked.md").write_bytes(parked.read_bytes())
+        parked.write_bytes(b"OLD-P\n")
+        real_add, real_still, state = render_roadmap._FolderHold.add, render_roadmap._FolderHold.still, {"rotated": 0, "back": 0}
+
+        def add(self_hold, folder, expected):
+            real_add(self_hold, folder, expected)
+            if folder == str(archive) and not state["rotated"]:
+                os.rename(archive, root / "archive-aside")
+                os.rename(sub, archive)
+                state["rotated"] += 1
+
+        def still(self_hold, target):
+            if Path(target).parent == archive and state["rotated"] and not state["back"]:
+                os.rename(archive, sub)
+                os.rename(root / "archive-aside", archive)
+                state["back"] += 1
+            return real_still(self_hold, target)
+        with mock.patch.object(render_roadmap._FolderHold, "add", add), mock.patch.object(render_roadmap._FolderHold, "still", still):
+            code, err = self.cli_again_code(out, parked, "--check")
+        self.assertEqual((state["rotated"], state["back"]), (1, 1))
+        self.assertEqual(code, 1, err)
+        self.assertIn("%s is stale" % parked, err)
+
+    def test_r10_pass16_a1_a_folder_absent_at_the_hold_is_read_as_absent(self) -> None:
+        """r10 pass 16 A1: --check --parked-out park/roadmap-parked.md with park/ absent at the hold. A publisher puts park/ holding the
+        exact parked render in place for the read and withdraws it before the final still(). The read went by the live path, matched,
+        and --check exited 0 with no parked file on disk. A folder held as absent has no output in it: the parked file is missing."""
+        root = self.tmp_root()
+        out, park = root / "roadmap.md", root / "park"
+        park.mkdir()
+        parked = park / "roadmap-parked.md"
+        self.assertEqual(self.cli_again_code(out, parked)[0], 0)
+        exact = parked.read_bytes()
+        parked.unlink()
+        park.rmdir()
+        real_read, state = render_roadmap._read_output, {"published": 0}
+
+        def read(target, *args, **kwargs):
+            if Path(target) != parked or state["published"]:
+                return real_read(target, *args, **kwargs)
+            park.mkdir()
+            parked.write_bytes(exact)
+            state["published"] += 1
+            try:
+                return real_read(target, *args, **kwargs)
+            finally:
+                parked.unlink()
+                park.rmdir()
+        with mock.patch.object(render_roadmap, "_read_output", read):
+            code, err = self.cli_again_code(out, parked, "--check")
+        self.assertEqual(state["published"], 1)
+        self.assertFalse(park.exists())
+        self.assertEqual(code, 1, err)
+        self.assertIn("%s is missing" % parked, err)
+
+    def test_r10_pass16_a2_put_refuses_when_the_live_folder_is_not_the_held_one(self) -> None:
+        """r10 pass 16 A2: _put compared the held folder's entry and replaced the live path's, so a folder rotated in after still()
+        had its own draft overwritten. _put compares the entry it replaces (the live path) and, right before the install, refuses when
+        the live folder is not the held one. The rotation is modelled by a hold whose recorded identity is not the live folder's (on
+        Windows the hold blocks a real rotation)."""
+        root = self.tmp_root()
+        folder = root / "out"
+        folder.mkdir()
+        target = folder / "roadmap.md"
+        target.write_bytes(b"old main")
+        hold = render_roadmap._FolderHold({str(folder): render_roadmap._folder_seen(folder)}, write=True)
+        try:
+            name, fd, ident = hold.held[0]
+            hold.held[0] = (name, fd, (ident[0], ident[1] + 1))   # the live folder is no longer the one held
+            for expect in (b"old main", render_roadmap._ANY):
+                with self.subTest(expect=expect if expect is not render_roadmap._ANY else "any"):
+                    with self.assertRaises(OSError):
+                        render_roadmap._put(target, b"rendered", expect)
+                    self.assertEqual(target.read_bytes(), b"old main", "the live folder's file is never replaced")
+            self.assertEqual(sorted(p.name for p in folder.iterdir()), ["roadmap.md"], "no temp file is left")
+        finally:
+            hold.close()
+
+    @unittest.skipIf(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0,
+                     "POSIX mode bits for an unprivileged process; Windows always grants the owner read")
+    def test_r10_pass16_a3_a_umask_that_makes_a_new_output_unreadable_is_refused_before_any_write(self) -> None:
+        """r10 pass 16 A3: umask 0444 makes a new output mode 0222. Both outputs were installed, the read-back got EACCES, and the run
+        exited 2 with both files left (a retry then refused them as unreadable). The run refuses before any write: nothing is made."""
+        root = self.tmp_root()
+        out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+        old = os.umask(0o444)
+        try:
+            code, err = self.cli_again_code(out, parked)
+        finally:
+            os.umask(old)
+        self.assertEqual(code, 2, err)
+        self.assertIn("umask", err)
+        self.assertIn("no output file was changed", err)
+        self.assertFalse(out.exists() or parked.exists())
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json"])
+
+    @contextlib.contextmanager
+    def group_readable_only(self, old: Path):
+        """A POSIX access model that runs on every host (r11 pass 17 A1): `old` belongs to another user, mode 0040, and this process reads
+        it as a group member; every other file is this process's own, so a chmod that drops the owner read bit makes it unreadable."""
+        real_open, real_fstat, real_stat, real_chmod = os.open, os.fstat, os.stat, os.chmod
+
+        def key(st):
+            return (st.st_dev, st.st_ino)
+        foreign = key(real_stat(old))
+        modes = {foreign: 0o040}
+
+        class Shown:
+            def __init__(self, st) -> None:
+                self._st, self.st_mode = st, stat.S_IFREG | modes[key(st)]
+
+            def __getattr__(self, name: str):
+                return getattr(self._st, name)
+
+        def shown(st):
+            return Shown(st) if key(st) in modes else st
+
+        def open_(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            owned = key(real_fstat(fd))
+            if owned != foreign and not modes.get(owned, 0o600) & stat.S_IRUSR:
+                os.close(fd)
+                raise PermissionError(13, "Permission denied (model)", str(path))
+            return fd
+
+        def chmod(path, mode, *args, **kwargs):
+            modes[key(real_stat(path))] = mode
+        with mock.patch.object(os, "open", open_), mock.patch.object(os, "fstat", lambda fd: shown(real_fstat(fd))), \
+                mock.patch.object(os, "stat", lambda *args, **kwargs: shown(real_stat(*args, **kwargs))), \
+                mock.patch.object(os, "chmod", chmod), \
+                mock.patch.object(render_roadmap, "_reads_any_mode", lambda: False, create=True):
+            yield
+        self.assertIs(os.chmod, real_chmod)
+
+    def test_r11_pass17_a1_an_output_whose_mode_this_run_could_not_read_back_is_refused_before_any_write(self) -> None:
+        """r11 pass 17 A1: roadmap.md is another user's, mode 0040, readable through its group. The replacement kept 0040 but was this
+        run's own file, so the read-back got EACCES and the run exited 2 with the old bytes gone. Either file of the pair is refused
+        before any write."""
+        for case in ("main", "parked"):
+            with self.subTest(case=case):
+                root = self.tmp_root()
+                out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+                out.write_bytes(b"old main\n")
+                parked.write_bytes(b"old parked\n")
+                with self.group_readable_only(out if case == "main" else parked):
+                    code, err = self.cli_again_code(out, parked)
+                self.assertEqual(code, 2, err)
+                self.assertEqual((out.read_bytes(), parked.read_bytes()), (b"old main\n", b"old parked\n"), err)
+                self.assertIn("mode 040", err)
+                self.assertIn("no output file was changed", err)
+                self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json", "roadmap-parked.md", "roadmap.md"])
+
+    def test_r11_pass17_a1_put_refuses_a_mode_dropped_after_the_backup(self) -> None:
+        """r11 pass 17 A1 sibling: the mode changed to 0040 after main()'s backup read. _put refuses right before the replace."""
+        root = self.tmp_root()
+        target = root / "roadmap.md"
+        target.write_bytes(b"old main\n")
+        with self.group_readable_only(target):
+            with self.assertRaises(OSError):
+                render_roadmap._put(target, b"rendered\n", b"old main\n")
+        self.assertEqual(target.read_bytes(), b"old main\n")
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json", "roadmap.md"], "no temp file is left")
+
+    def test_r11_pass17_a2_the_mode_is_never_taken_from_a_passing_entry(self) -> None:
+        """r11 pass 17 A2: a sync process shows a read-only entry at the output's name only while _put stats it. A new output took that
+        entry's mode instead of 0666 less the umask; an existing one (sibling) lost its own mode. A new output's mode comes from the
+        umask alone, and a replaced one's from the very file whose bytes were compared."""
+        for case in ("absent", "existing"):
+            with self.subTest(case=case):
+                root = self.tmp_root()
+                target, aside, control = root / "roadmap.md", root / "aside", root / "control"
+                control.write_bytes(b"control\n")
+                if case == "existing":
+                    target.write_bytes(b"old main\n")
+                real_stat = os.stat
+
+                def stat_(path, *args, **kwargs):
+                    if not isinstance(path, (str, Path)) or Path(path) != target:
+                        return real_stat(path, *args, **kwargs)
+                    if case == "existing":
+                        os.replace(target, aside)
+                    target.write_bytes(b"passing\n")
+                    os.chmod(target, stat.S_IREAD)
+                    try:
+                        return real_stat(path, *args, **kwargs)
+                    finally:
+                        os.chmod(target, stat.S_IREAD | stat.S_IWRITE)
+                        os.unlink(target)
+                        if case == "existing":
+                            os.replace(aside, target)
+                with mock.patch.object(os, "stat", stat_):
+                    render_roadmap._put(target, b"rendered\n", None if case == "absent" else b"old main\n")
+                self.assertEqual(target.read_bytes(), b"rendered\n")
+                self.assertEqual(oct(stat.S_IMODE(target.stat().st_mode)), oct(stat.S_IMODE(control.stat().st_mode)))
+
+
+GENERATED_FROM_LINE_RX = re.compile(r"^generated_from: \S+$", re.MULTILINE)
 
 
 if __name__ == "__main__":
