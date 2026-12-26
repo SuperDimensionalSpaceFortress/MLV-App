@@ -82,6 +82,7 @@ param(
     [int]$ReceiptGiveUpReads = 200,           # a receipt that still does not parse after this many reads ends the window (never skipped)
     [double]$WindowClaimDelaySeconds = 0,     # test seam: pause between the unused-directory check and the claim, to make the race certain
     [double]$PostSwitchDelaySeconds = 0,      # test seam: pause right after a switch write (a descheduled driver)
+    [switch]$ReportSwitchRefusals,            # test seam: one stderr line, stamped, for each switch rewrite attempt that was refused
     [double]$DiskProbeBytes = -1              # test seam: C: available bytes (>= 0 replaces the drive query)
 )
 
@@ -300,7 +301,8 @@ function Set-Switch([string]$State, [int]$Count, [int]$Block) {
         }
         $script:appliedBlock = $Block; $script:appliedState = $State; $script:appliedCount = $Count
         $script:switchAttemptStart = [DateTime]::UtcNow    # the start of the attempt that finally lands is the block's real start (adversary r4 A1)
-        try { Write-AtomicText $SwitchPath (New-SwitchText $State $Count $Block); return } catch { $lastError = $_ }
+        try { Write-AtomicText $SwitchPath (New-SwitchText $State $Count $Block); return }
+        catch { $lastError = $_; if ($ReportSwitchRefusals) { [Console]::Error.WriteLine('AB_SWITCH_REFUSED utc=' + (Get-IsoUtc ([DateTime]::UtcNow))) } }
         # r6 (c), the A6 rule: a retry may not START after the budget minus its maximum jitter (40 ms), so no attempt starts past the budget
         if (-not (Test-HeavySlotAbRetryMayStart -Now ([DateTime]::UtcNow) -GiveUp $giveUp -MaxJitterMs 40)) { break }
         Start-Sleep -Milliseconds (10 + $jitter.Next(0, 30))
