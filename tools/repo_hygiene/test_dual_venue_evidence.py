@@ -375,6 +375,10 @@ DEBAYER_UNPACED_LEGS = {f"legs/m16-1243-debayer-{arm}-unpaced-fullscreen-s1.json
                         for arm in ("cpu-bilinear", "cpu-amaze", "cuda-amaze")}
 DEBAYER_LEGS = {**{rel.replace("-unpaced-", "-paced-"): "legs/m16-1243-pace-cinematic-fullscreen-s1.json" for rel in DEBAYER_UNPACED_LEGS}, **DEBAYER_UNPACED_LEGS}
 SHIPPED_LEGS = (*SHIPPED_LEGS, *DEBAYER_LEGS)
+# GUI-SMOKE-EARLY-PLAY-SWITCH-1 r4: the early-Play twin of the fullscreen s1 display cell (generatorArgs.earlyPlay true), keyed to that cell. It differs from
+# it only in legId and that key, carries its own name so its results are never read as the ordinary cell's, and is in no leg set (a special measurement).
+EARLY_PLAY_LEGS = {"legs/m16-1243-display-fullscreen-s1-earlyplay.json": "legs/m16-1243-display-fullscreen-s1.json"}
+SHIPPED_LEGS = (*SHIPPED_LEGS, *EARLY_PLAY_LEGS)
 assert len(set(SHIPPED_LEGS)) == len(SHIPPED_LEGS), "a shipped leg is listed twice"
 SHIPPED_LEGS_PS =", ".join(f"'{rel}'" for rel in SHIPPED_LEGS)
 OTHER_CLIP = "Z99-9999"
@@ -9639,6 +9643,26 @@ class LegSpecSchemaTests(unittest.TestCase):
             self.assertEqual(arm["criteria"], expected_criteria, rel)
             self.assertEqual(dict(arm, legId=twin["legId"], scaleFactor=twin["scaleFactor"], backends=twin["backends"], criteria=twin["criteria"]), twin, rel)
 
+    def test_the_early_play_leg_is_its_cell_with_the_switch_on(self) -> None:
+        """GUI-SMOKE-EARLY-PLAY-SWITCH-1 r4: the early-Play leg differs from its display cell only in its legId and generatorArgs.earlyPlay true, on both
+        backends. No other leg sets the key, and the standing display matrix does not name it."""
+        self.assertEqual(EARLY_PLAY_LEGS, {"legs/m16-1243-display-fullscreen-s1-earlyplay.json": "legs/m16-1243-display-fullscreen-s1.json"})
+        for rel, twin_rel in EARLY_PLAY_LEGS.items():
+            arm = json.loads((DV / rel).read_text(encoding="utf-8"))
+            self.jsonschema.validate(arm, self.schema)
+            twin = json.loads((DV / twin_rel).read_text(encoding="utf-8"))
+            self.assertNotIn("earlyPlay", twin["generatorArgs"], twin_rel)
+            self.assertEqual(arm["legId"], twin["legId"] + "-earlyplay", rel)
+            self.assertEqual(arm["legId"], Path(rel).stem, rel)
+            self.assertEqual(arm["backends"], ["cuda", "cpu"], rel)
+            self.assertIs(arm["generatorArgs"].pop("earlyPlay"), True, rel)
+            self.assertEqual(dict(arm, legId=twin["legId"]), twin, rel)
+        for path in sorted((DV / "legs").glob("*.json")):
+            if "legs/" + path.name not in EARLY_PLAY_LEGS:
+                self.assertNotIn("earlyPlay", json.loads(path.read_text(encoding="utf-8")).get("generatorArgs") or {}, path.name)
+        for path in sorted((DV / "legsets").glob("*.json")):
+            self.assertFalse(set(json.loads(path.read_text(encoding="utf-8"))["legs"]) & set(EARLY_PLAY_LEGS), path.name)
+
     def test_the_identity_legs_are_their_twins_with_the_capture_on(self) -> None:
         """PLAYBACK-STARTUP-WAIT-PREWARM-1: an identity leg differs from its twin only in its legId and generatorArgs.firstPresentCapture true."""
         self.assertEqual(self.schema["properties"]["generatorArgs"]["properties"]["firstPresentCapture"]["type"], "boolean")
@@ -9783,8 +9807,9 @@ class LegSpecSchemaTests(unittest.TestCase):
             if spec["card"] == "DUAL-VENUE-DISPLAY-MATRIX-1":   # the display-matrix legs are cinematic look legs named by their cell (display mode and scale)
                 self.assertEqual(spec["legId"], path.stem, path.name)   # (-ptrace: the cell with the present trace on, PTRACE_LEGS;
                 # -identity: the cell with the first-present identity capture on, IDENTITY_LEGS; -missdump: the warm-reuse miss dump on,
-                # MISSDUMP_LEGS; -teampart: the OpenMP team partition on, TEAMPART_LEGS, CPU-S1-FS-SPIKE-TEAM-PARTITION-1)
-                self.assertRegex(spec["legId"], r"^m16-1243-display-(fullscreen|windowed)-s[124](-ptrace|-identity|-missdump|-teampart)?$", path.name)
+                # MISSDUMP_LEGS; -teampart: the OpenMP team partition on, TEAMPART_LEGS, CPU-S1-FS-SPIKE-TEAM-PARTITION-1;
+                # -earlyplay: Play pressed while the Look Assist curve is still being sampled, EARLY_PLAY_LEGS, GUI-SMOKE-EARLY-PLAY-SWITCH-1)
+                self.assertRegex(spec["legId"], r"^m16-1243-display-(fullscreen|windowed)-s[124](-ptrace|-identity|-missdump|-teampart|-earlyplay)?$", path.name)
                 self.assertNotIn("prepConflatedMove", spec.get("generatorArgs") or {}, path.name)
                 self.assertEqual("reconOmpThreads" in (spec.get("generatorArgs") or {}), spec["legId"].endswith("-teampart"), path.name)
             elif spec["card"] == "PLAYBACK-CPU-UTIL-OMP-SWEEP-SPECS-1":   # the OpenMP team-size sweep and LIGHT util twins of the s1 -teampart legs, named by arm
@@ -10234,6 +10259,8 @@ NO_PACE_TWIN_BY_DESIGN = {
     # PLAYBACK-CPU-OMP-CAP-ABOVE-16-1: the team-size arms above the old cap of 16 (t16p20, t20) of the two s1 -teampart sources.
     **{f"m16-1243-display-{mode}-s1-teampart-{arm}": "OpenMP team-size (above 16) A/B arm of the s1 team-partition source: its figures compare it with the T16 arm on the same contact-sheet schedule, so a capture-free twin waits for the first PR that cites an absolute figure from it"
        for mode in ("fullscreen", "windowed") for arm in OMP_CAP_ARMS},
+    # GUI-SMOKE-EARLY-PLAY-SWITCH-1 r4: the early-Play arm of the fullscreen s1 display cell.
+    "m16-1243-display-fullscreen-s1-earlyplay": "early-Play arm of its display cell, asking what happens right after Play; no merged PR cites an absolute figure from it, so a capture-free twin waits for the first PR that does",
 }
 
 
