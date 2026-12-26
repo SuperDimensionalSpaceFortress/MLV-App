@@ -3184,13 +3184,17 @@ TEST(BatchRunnerCli, AFrameFoundUnreadableIsNotARenderFailure)
                 sha1Of(first.data(), first.size() * sizeof(uint16_t)).c_str());
 }
 
-/* adversary 8ce50938 A1: another thread finds the frame unreadable after the failure was noted and before the call returns.
- * The registry then reports the frame, so the status is 0 on every entry. The hook stands in for that thread. */
-TEST(BatchRunnerCli, AFrameFoundUnreadableDuringAFailedRenderIsNotARenderFailure)
+/* adversary 8ce50938 A1, e9c861a1 A1 and A2: another thread finds the frame unreadable after the failure was noted, before
+ * the call returns (frame 1, the hook stands in for that thread) or after it (frame 2). The registry then reports the
+ * frame, so the status is 0 on every entry, and what the failed render left is in no cache. */
+TEST(BatchRunnerCli, AFrameFoundUnreadableAroundAFailedRenderIsNotARenderFailure)
 {
     struct Marking { mlvObject_t *video; int calls; };
     struct HookOff { ~HookOff() { mlvSetFrameRenderFailedHookForTest(nullptr, nullptr); } } hookOff;
     FullPlaybackResolutionScope fullResolution;
+    int wrongDuring = 0;
+    int wrongKept = 0;
+    int wrongAfter = 0;
     for( const bool direct8 : { true, false } )
     {
         for( const RenderEntry entry : { RenderEntry::Frame16, RenderEntry::Frame8, RenderEntry::Frame8Scaled1 } )
@@ -3210,15 +3214,29 @@ TEST(BatchRunnerCli, AFrameFoundUnreadableDuringAFailedRenderIsNotARenderFailure
             const std::vector<uint16_t> frame = renderBy(fixture, entry, 1);
             const int flag = mlvLastFrameRenderFailed();
             mlvSetFrameRenderFailedHookForTest(nullptr, nullptr);
-            std::printf("[RENDER-FAILURE] found unreadable meanwhile: direct8=%d entry=%d noted=%d flag=%d knownBad=%d flat=%d\n",
-                        direct8 ? 1 : 0, static_cast<int>(entry), marking.calls, flag, mlvFrameIsKnownBad(fixture.video(), 1),
-                        isFlat(frame) ? 1 : 0);
-            ASSERT_TRUE(marking.calls > 0);
+            const int slotKept = fixture.video()->current_processed_frame_active;
+            renderBy(fixture, RenderEntry::Frame8, 1);
+            const int cacheHit = getMlvLastProcessed8CacheHit();
+
+            renderBy(fixture, entry, 2);
+            const int before = mlvLastFrameRenderFailed();
+            ASSERT_EQ(1, mlvMarkFrameBad(fixture.video(), 2));
+            const int after = mlvLastFrameRenderFailed();
+            std::printf("[RENDER-FAILURE] found unreadable: direct8=%d entry=%d noted=%d flag=%d flat=%d slotKept=%d cacheHit8=%d; "
+                        "after the return: flag %d then %d\n", direct8 ? 1 : 0, static_cast<int>(entry), marking.calls, flag,
+                        isFlat(frame) ? 1 : 0, slotKept, cacheHit, before, after);
+            ASSERT_TRUE(marking.calls > 0 && isFlat(frame));
             ASSERT_EQ(1, mlvFrameIsKnownBad(fixture.video(), 1));
-            ASSERT_TRUE(isFlat(frame));
-            ASSERT_EQ(0, flag);
+            ASSERT_EQ(1, before);
+            if( flag != 0 ) ++wrongDuring;
+            if( slotKept != 0 || cacheHit != 0 ) ++wrongKept;
+            if( after != 0 ) ++wrongAfter;
         }
     }
+    std::printf("[RENDER-FAILURE] found unreadable: of 6 rows wrong during=%d kept=%d after=%d\n", wrongDuring, wrongKept, wrongAfter);
+    ASSERT_EQ(0, wrongDuring);
+    ASSERT_EQ(0, wrongKept);
+    ASSERT_EQ(0, wrongAfter);
 }
 
 /* R2 */
