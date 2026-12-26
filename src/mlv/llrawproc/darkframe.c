@@ -82,6 +82,7 @@ static void df_install(mlvObject_t * video, dark_frame_copy_t * copy)
     video->llrawproc->dark_frame_loaded_mode = copy->mode;
     video->llrawproc->dark_frame_loaded_filename = copy->filename;
     memset(copy, 0, sizeof(*copy));
+    video->llrawproc->dark_frame_load_failed = 0;
     df_bump_version(video);
 }
 
@@ -433,7 +434,7 @@ int df_validate(mlvObject_t * video, char * df_filename, char * error_message)
 }
 
 /* process DF modes: Off, Ext or Int, if Off just free all DF data. Returns a DF_INIT_* value; llrawproc_mutex is held.
- * A failure is logged once, until a load succeeds or the user changes the dark frame (llrawproc.c clears the flag). */
+ * A failure is logged once, until a load succeeds (df_install) or the dark frame is set again (llrawproc.c). */
 int df_init(mlvObject_t * video)
 {
     llrawprocObject_t * llrawproc = video->llrawproc;

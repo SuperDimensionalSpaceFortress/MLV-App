@@ -6146,39 +6146,13 @@ static void llrawproc_bump_bad_map_version(llrawprocObject_t * shared)
     shared->bad_pixel_map_version = llrawproc_next_version(shared->bad_pixel_map_version);
 }
 
-/* A frame rendered without its dark frame may have left a bad-pixel map and stripe factors: measure both again. */
-static void llrawproc_remeasure_frame_corrections(llrawprocObject_t * shared)
-{
-    reset_bpm_status(&shared->bad_pixel_map, &shared->bpm_status);
-    llrawproc_bump_bad_map_version(shared);
-    shared->compute_stripes = 1;
-}
-
-/* The failed dark frame loads now, or the user changed the dark frame. Does nothing without an earlier failure. */
-static void llrawproc_end_dark_frame_failure(llrawprocObject_t * shared)
-{
-    if (!shared->dark_frame_load_failed) return;
-    shared->dark_frame_load_failed = 0;
-    llrawproc_remeasure_frame_corrections(shared);
-}
-
-/* df_init() for a run of this thread; llrawproc_mutex is held. Returns its DF_INIT_* value. A read-only analysis leaves
- * the shared measurements alone: the flag stays set, and the next real run ends the failure. */
-static int llrawproc_prepare_dark_frame(mlvObject_t * video, int shared_read_only)
+/* df_init() for a run of this thread; llrawproc_mutex is held. Returns its DF_INIT_* value. After a failed load nothing
+ * has to be measured again: the bad-pixel map and the stripe factors are taken before the dark frame is subtracted. */
+static int llrawproc_prepare_dark_frame(mlvObject_t * video)
 {
     const int result = df_init(video);
     g_llrawproc_last_dark_frame_load_failed = (result == DF_INIT_FAILED);
-    if (result == DF_INIT_LOADED && !shared_read_only) llrawproc_end_dark_frame_failure(video->llrawproc);
     return result;
-}
-
-/* Before a run releases the lock under which it measured: this frame has no dark frame, and while the lock was free
- * another thread loaded it (or the user changed it) and reset the measurements. Do not leave this frame's in their
- * place. A read-only shadow keeps its own copy of the flag. */
-static void llrawproc_drop_uncorrected_measurements(llrawprocObject_t * shared)
-{
-    if (g_llrawproc_last_dark_frame_load_failed && !shared->dark_frame_load_failed)
-        llrawproc_remeasure_frame_corrections(shared);
 }
 
 static const pixel_map * llrawproc_worker_get_focus_map_copy(llrawprocWorkerState_t * worker,
@@ -7048,8 +7022,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         worker->bad_pixel_map_version = 0;
     }
 
-    const int dark_frame_loaded = llrawproc_prepare_dark_frame(video, shared_read_only) == DF_INIT_LOADED;
-    if (dark_frame_loaded)
+    if (llrawproc_prepare_dark_frame(video) == DF_INIT_LOADED)
     {
         const double dark_frame_start = mlv_stage_timing_now();
         if (llrawproc_worker_sync_dark_frame_copy(worker, shared)
@@ -7073,11 +7046,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         }
         dark_frame_ms += (mlv_stage_timing_now() - dark_frame_start) * 1000.0;
     }
-    if (shared_read_only)
-    {
-        shared = llrawproc_read_only_shadow(shared);
-        if (dark_frame_loaded) llrawproc_end_dark_frame_failure(shared); /* in the private copy only */
-    }
+    if (shared_read_only) shared = llrawproc_read_only_shadow(shared);
     focus_pixels = shared->focus_pixels;
     fpi_method = shared->fpi_method;
     bad_pixels = shared->bad_pixels;
@@ -7261,8 +7230,6 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         else bad_interpolate_outside_lock = 0;
         bad_pixels_ms += (mlv_stage_timing_now() - bad_pixels_start) * 1000.0;
     }
-
-    llrawproc_drop_uncorrected_measurements(shared);
 
     pthread_mutex_unlock(&video->llrawproc_mutex);
     g_llrawproc_last_shared_lock_ms += (mlv_stage_timing_now() - shared_lock_start) * 1000.0;
@@ -8056,7 +8023,6 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                 }
                 else bad_interpolate_outside_lock = 0;
             }
-            llrawproc_drop_uncorrected_measurements(shared);
             pthread_mutex_unlock(&video->llrawproc_mutex);
             g_llrawproc_last_dualiso_refine_lock_ms += (mlv_stage_timing_now() - refine_lock_start) * 1000.0;
             g_llrawproc_last_shared_lock_ms += g_llrawproc_last_dualiso_refine_lock_ms;
@@ -8754,7 +8720,7 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
     }
 
     /* Dark frame: only safe if its dimensions match the override. */
-    if (llrawproc_prepare_dark_frame(video, isolated_analysis && g_llrawproc_analysis_shared_read_only) == DF_INIT_LOADED)
+    if (llrawproc_prepare_dark_frame(video) == DF_INIT_LOADED)
     {
         if (llrawproc_worker_sync_dark_frame_copy(worker, shared)
          && worker->dark_frame_data_copy
@@ -9709,7 +9675,7 @@ void llrpInitDarkFrameExtFileName(mlvObject_t * video, char * df_filename)
     df_init_filename(video, df_filename);
     if (changed || validated) df_free(video);
     if (!validated) df_free_standby(video);
-    llrawproc_end_dark_frame_failure(video->llrawproc);
+    video->llrawproc->dark_frame_load_failed = 0;
     pthread_mutex_unlock(&video->llrawproc_mutex);
 }
 
@@ -9720,7 +9686,7 @@ void llrpFreeDarkFrameExtFileName(mlvObject_t * video)
     df_free_filename(video);
     if (changed) df_free(video);
     df_free_standby(video);
-    llrawproc_end_dark_frame_failure(video->llrawproc);
+    video->llrawproc->dark_frame_load_failed = 0;
     pthread_mutex_unlock(&video->llrawproc_mutex);
 }
 
@@ -9741,7 +9707,7 @@ void llrpSetDarkFrameMode(mlvObject_t * video, int value)
     {
         video->llrawproc->dark_frame = value;
     }
-    llrawproc_end_dark_frame_failure(video->llrawproc);
+    video->llrawproc->dark_frame_load_failed = 0;
     pthread_mutex_unlock(&video->llrawproc_mutex);
 }
 
@@ -9777,7 +9743,6 @@ int llrpPrepareDarkFrameForExport(mlvObject_t * video)
         const int result = df_init(video);
         if (result == DF_INIT_FAILED) prepared = -1;
         else if (result == DF_INIT_LOADED && failed_before) prepared = 1;
-        if (prepared == 1) llrawproc_end_dark_frame_failure(video->llrawproc);
     }
     pthread_mutex_unlock(&video->llrawproc_mutex);
     return prepared;

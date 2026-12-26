@@ -506,7 +506,8 @@ TEST(DarkFrameLoadFailure, ValidatingAnotherFileLeavesTheActiveDarkFrameAlone)
     ASSERT_SAMPLES(corrected(clipSamples(0), darkSamples(3)), rig.render(0));
 }
 
-/* Row 4: the bad-pixel map searched on an uncorrected frame is not kept for the corrected ones. */
+/* Row 4, green on the base too: a failed first frame spoils no later one. The bad-pixel map and the stripe factors are
+ * measured before the dark frame is subtracted, so they are the same with and without it. */
 TEST(DarkFrameLoadFailure, AFailedFirstFrameLeavesNoBadPixelMapBehind)
 {
     Rig rig;
@@ -515,7 +516,10 @@ TEST(DarkFrameLoadFailure, AFailedFirstFrameLeavesNoBadPixelMapBehind)
     rig.setName(kDarkA);
     llrpSetDarkFrameMode(rig.video(), 1);
     llrpSetBadPixelMode(rig.video(), 1);
-    (void)rig.render(0);
+    llrpSetVerticalStripeMode(rig.video(), 1);
+    llrpComputeStripesOn(rig.video());
+    ASSERT_TRUE(!difference(corrected(clipSamples(0), darkSamples(0)), rig.render(0)).empty());
+    ASSERT_EQ(2, rig.video()->llrawproc->bpm_status); /* the hot pixel is in the map */
     rig.putBack(kDarkA);
     const Samples second = rig.render(0);
 
@@ -527,6 +531,8 @@ TEST(DarkFrameLoadFailure, AFailedFirstFrameLeavesNoBadPixelMapBehind)
     llrpInitDarkFrameExtFileName(fresh.video(), dark.data());
     llrpSetDarkFrameMode(fresh.video(), 1);
     llrpSetBadPixelMode(fresh.video(), 1);
+    llrpSetVerticalStripeMode(fresh.video(), 1);
+    llrpComputeStripesOn(fresh.video());
     ASSERT_SAMPLES(Rig::render(fresh.video(), 0), second);
 }
 
@@ -679,7 +685,7 @@ TEST(DarkFrameLoadFailure, AFailureIsLoggedOnceUntilTheDarkFrameChanges)
     ASSERT_TRUE(lines[2].contains(QStringLiteral("internal dark frame of the clip")));
 }
 
-/* The export check: failed, loads now after a failure (the measurements of the uncorrected frame go), nothing to say. */
+/* The export check: failed, loads now after a failure (the caller drops its cached frames), nothing to say. */
 TEST(DarkFrameLoadFailure, TheExportCheckReportsAFailureAndTheRecoveryFromIt)
 {
     Rig rig;
@@ -696,19 +702,10 @@ TEST(DarkFrameLoadFailure, TheExportCheckReportsAFailureAndTheRecoveryFromIt)
     ASSERT_EQ(-1, llrpPrepareDarkFrameForExport(video));
     ASSERT_EQ(-1, llrpPrepareDarkFrameForExport(video));
     rig.putBack(kDarkA);
-    video->llrawproc->compute_stripes = 0;
-    video->llrawproc->bpm_status = 3;
     ASSERT_EQ(1, llrpPrepareDarkFrameForExport(video));
-    ASSERT_EQ(1, video->llrawproc->compute_stripes);
-    ASSERT_EQ(0, video->llrawproc->bpm_status);
-    /* without a failure nothing is measured again */
-    video->llrawproc->compute_stripes = 0;
-    video->llrawproc->bpm_status = 3;
     ASSERT_EQ(0, llrpPrepareDarkFrameForExport(video));
     rig.choose(kDarkB);
     ASSERT_EQ(0, llrpPrepareDarkFrameForExport(video));
-    ASSERT_EQ(0, video->llrawproc->compute_stripes);
-    ASSERT_EQ(3, video->llrawproc->bpm_status);
 }
 
 /* A refused file leaves no dark frame behind, as before; a chosen one is held once, in use or in standby. */
@@ -766,8 +763,8 @@ TEST(DarkFrameLoadFailure, DataThatCannotBeDecodedIsNotADarkFrame)
     }
 }
 
-/* A read-only analysis that is the first to read the file again corrects its own picture, and leaves the measurements of
- * the uncorrected frame to the next real run. */
+/* A read-only analysis that is the first to read the file again corrects its own picture and leaves the shared
+ * measurements as they are. */
 TEST(DarkFrameLoadFailure, AReadOnlyAnalysisDoesNotTouchTheSharedMeasurements)
 {
     Rig rig;
@@ -779,7 +776,7 @@ TEST(DarkFrameLoadFailure, AReadOnlyAnalysisDoesNotTouchTheSharedMeasurements)
     ASSERT_EQ(1, runFixes(rig.video()));
     rig.putBack(kDarkA);
     llrawprocObject_t * const state = rig.video()->llrawproc;
-    ASSERT_EQ(2, state->bpm_status); /* the hot pixel of the uncorrected frame */
+    ASSERT_EQ(2, state->bpm_status); /* the hot pixel */
     const uint32_t version = state->bad_pixel_map_version;
     state->compute_stripes = 0;
 
@@ -791,31 +788,13 @@ TEST(DarkFrameLoadFailure, AReadOnlyAnalysisDoesNotTouchTheSharedMeasurements)
     (void)llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread(previous);
     llrpFreeWorkerState(&worker);
 
-    ASSERT_SAMPLES(corrected(clipSamples(0), darkSamples(0)), frame);
+    Samples expected = corrected(clipSamples(0), darkSamples(0));
+    const std::size_t hot = static_cast<std::size_t>(kHotY * kWidth + kHotX);
+    expected[hot] = frame[hot]; /* interpolated, it is in the map */
+    ASSERT_SAMPLES(expected, frame);
     ASSERT_EQ(2, state->bpm_status);
     ASSERT_EQ(version, state->bad_pixel_map_version);
     ASSERT_EQ(0, state->compute_stripes);
-
-    ASSERT_EQ(0, runFixes(rig.video()));
-    ASSERT_EQ(3, state->bpm_status); /* searched again: no bad pixel in the corrected frame */
-    ASSERT_EQ(1, state->compute_stripes);
-}
-
-/* Source only: a worker rendering without its dark frame can be overtaken by the recovery while it holds no lock. Both
- * places that measure the shared bad-pixel map drop such a measurement before they release the lock again. */
-TEST(DarkFrameLoadFailure, EveryBadPixelSearchIsDroppedWhenTheRecoveryOvertookIt)
-{
-    const QString source = readText(repo_file_path(QStringLiteral("src/mlv/llrawproc/llrawproc.c")));
-    int searches = 0;
-    for (int at = source.indexOf(QStringLiteral("prepare_bad_pixel_map(&shared->bad_pixel_map,")); at >= 0;
-         at = source.indexOf(QStringLiteral("prepare_bad_pixel_map(&shared->bad_pixel_map,"), at + 1))
-    {
-        ++searches;
-        const int unlock = source.indexOf(QStringLiteral("pthread_mutex_unlock(&video->llrawproc_mutex);"), at);
-        const int drop = source.indexOf(QStringLiteral("llrawproc_drop_uncorrected_measurements(shared);"), at);
-        ASSERT_TRUE(drop > at && drop < unlock);
-    }
-    ASSERT_EQ(2, searches);
 }
 
 /* Guards: the behaviour that must not change. */
