@@ -4554,6 +4554,12 @@ UNRESOLVED_EXECUTED_SITES = {
          "runspace of this process: it Add-Types $script:VenueBoundedJobSource (the single-quoted here-string C# job type just above, CreateJobObjectW / "
          "TerminateJobObject / QueryInformationJobObject / CloseHandle only) and calls Create / Active / Close once to warm them. It compiles a type and "
          "opens and closes one empty job object; nothing here launches a process"),
+        ("& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(",
+         "VENUE-PLAN-CHECK-HASH-WAITER-REDESIGN-1 r6: the one stdin line Invoke-VenueBuildCheckSsh writes to ssh, run by `pwsh -NoProfile -Command -` on the "
+         "venue, never on the hub. $scriptB64 is the whole text of the tracked venue-staged-build-remote.ps1 beside this module "
+         "($script:VenueBuildCheckRemoteScript, a literal Join-Path under $PSScriptRoot with one writer), which the census scans in its own file: it only "
+         "reads files and process names, and starts no process. The -Request value is base64 of a JSON object of names and limits, which that script parses "
+         "and never runs. Both values are base64, so neither can close the quotes around it. The hub's own child is ssh, waited on for at most 90 s and then killed"),
     ],
     "tools/profiling/dual-venue/Wait-VenueQuiet.ps1": [
         ("[void]$ps.AddScript($script:UmRunWorker.ToString())",
