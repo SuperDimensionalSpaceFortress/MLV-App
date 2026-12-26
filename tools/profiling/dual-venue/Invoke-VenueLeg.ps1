@@ -1285,7 +1285,7 @@ if ($outcome -in @('PASS', 'FAIL') -and $windowToggleReconcileVerdict.blocks) {
 # CPU-S1-FS-SPIKE-TEAM-PARTITION-1, FAIL CLOSED: a leg that asks for the OpenMP team partition counts only when the measured session's own
 # playback_smoke.omp_teams record reports partition=r+p (recon_omp=r, prep_omp=p, override=0); a value in the launcher's env block is a request, not
 # engagement, and a binary that emits no such record is a typed INVALID, never a PASS or FAIL. A leg that does not ask blocks only when the app reports one.
-$teamPartitionVerdict = Get-DvTeamPartitionEvidence -Spec $spec -LogText $runLogText
+$teamPartitionVerdict = Get-DvTeamPartitionEvidence -Spec $spec -LogText $runLogText -Summary $summary
 if ($teamPartitionVerdict.named) { $receipt['teamPartition'] = [ordered]@{ requested = $teamPartitionVerdict.requested; observed = $teamPartitionVerdict.observed; verdict = $teamPartitionVerdict.verdict } }
 if ($outcome -in @('PASS', 'FAIL') -and $teamPartitionVerdict.blocks) {
     $detail = "INVALID: the job result was $outcome ($detail) but TEAM_PARTITION_NOT_HONOURED: $($teamPartitionVerdict.reason). A run whose OpenMP team partition is not the one its leg names (r+p when it asks, otherwise off) is no measurement of that arm"
