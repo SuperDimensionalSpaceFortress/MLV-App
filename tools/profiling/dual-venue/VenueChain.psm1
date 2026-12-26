@@ -1271,7 +1271,7 @@ function Get-VenueStagedBuildManifest {
         $ssh = Invoke-VenueBuildCheckSsh -Check $BuildCheck -SourceCommit $SourceCommit -ManifestName ([IO.Path]::GetFileName($path)) -AllowLeaseId $AllowLeaseId -Clock $callClock -EndSec $(if ($CallCapSec -gt 0) { [Math]::Min($TimeoutSec, $CallCapSec) } else { $TimeoutSec })
         if ($ssh.state -cne 'OK') { return [pscustomobject]@{ state = $ssh.state; sha256 = $null; path = $path; error = $ssh.detail; contentProblem = $null; artifactProblem = $null; kind = $ssh.kind; remote = $null; wallMs = $ssh.wallMs } }
         # what is left to do with the answer ends at the ssh call's own limit, not at the caller's longer budget
-        $TimeoutSec = [Math]::Min($TimeoutSec, [double]$ssh.endSec)
+        $TimeoutSec = [Math]::Min([double]$TimeoutSec, [double]$ssh.endSec)
         if ($null -eq $ssh.bytes) { return [pscustomobject]@{ state = 'NOT_STAGED'; sha256 = $null; path = $path; error = $null; contentProblem = $null; artifactProblem = $null; kind = $ssh.kind; remote = $ssh.answer; wallMs = $ssh.wallMs } }
     }
     # -ProbeScript is the offline test seam for a read that never answers; production passes none.
