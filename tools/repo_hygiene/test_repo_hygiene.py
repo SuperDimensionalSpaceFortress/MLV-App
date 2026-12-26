@@ -1744,10 +1744,11 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertEqual(required_context_skip_problems(workflow), [])
 
         # The shape r3 shipped, built from the real file: Batch Compile behind the gate, skippable.
+        runs_on = "    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_RUNS_ON != '' && fromJSON(vars.CI_RUNS_ON) || 'windows-latest' }}\n"
         skippable = workflow.replace(
-            "    needs: windows-dispatch-order\n    if: ${{ always() }}\n    runs-on: windows-latest\n    timeout-minutes: 30",
+            f"    needs: windows-dispatch-order\n    if: ${{{{ always() }}}}\n{runs_on}    timeout-minutes: 30",
             "    needs: windows-dispatch-order\n    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}\n"
-            "    runs-on: windows-latest\n    timeout-minutes: 30",
+            f"{runs_on}    timeout-minutes: 30",
         )
         self.assertNotEqual(skippable, workflow)
         problems = required_context_skip_problems(skippable)
