@@ -1103,12 +1103,24 @@ TEST(BatchProgressJson, RenderCancelledKeepsItsPartialPathWhole)
  * relative paths, and it may carry the clip's name. The oracle is the values each record is built from.
  * With the clip known, and with an empty clip, every record is read exactly; with copies in the path and the clip not
  * known, it also carries clipAmbiguous.
- * What the text cannot decide: a clip that is not known, a relative output path, and later in it a full path that
- * repeats everything before it. The same bytes are then the record of a longer clip. Such a record carries clipAmbiguous
- * and names the clip or no clip, never another one. The runner always makes a clip that has a name known. */
+ * What the text cannot decide: a clip that is not known, a relative output path, and later in it a full path whose file
+ * is named after everything before it. The same bytes are then the record of a longer clip. Such a record carries
+ * clipAmbiguous and names the clip or no clip, never another one. The runner always makes a clip that has a name known.
+ * A path that only holds that text ("/Xclip 7 ...", or a folder of that name) is decided (adversary 90b26ce8 A1). */
 TEST(BatchProgressJson, AStoppedRenderWhosePathHoldsItsFixedFieldsNeverInventsAClip)
 {
-    const QStringList segments = { QStringLiteral("/a"), QStringLiteral("/clip 7"), QStringLiteral("b ") };
+    /* the reported record: "/XA ..." holds the text before it, but names no file after it */
+    BatchProgressJson::resetForTests();
+    const QString heldPath = QStringLiteral("rel frames=1/2 partial_removed=/XA frames=0/1 partial_removed=rel/take.partial-4216-1.mp4");
+    const QList<QJsonObject> held = BatchProgressJson::translateRecord(
+        QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED A frames=0/1 partial_removed=") + heldPath + QLatin1Char('\n'));
+    ASSERT_EQ(1, (int)held.size());
+    ASSERT_EQ(std::string("A"), s(held.first().value("clip").toString()));
+    ASSERT_EQ(0, held.first().value("frame").toInt(-1));
+    ASSERT_EQ(1, held.first().value("total").toInt(-1));
+    ASSERT_EQ(s(heldPath), s(held.first().value("partial_removed").toString()));
+
+    const QStringList segments = { QStringLiteral("/a"), QStringLiteral("/clip 7"), QStringLiteral("b "), QStringLiteral("/Xclip 7") };
     const QStringList copies = { QStringLiteral(" frames=0/1 partial_removed="), QStringLiteral(" frames=99/88 partial_removed=") };
     struct Path { QString text; QVector<int> copyStarts; QVector<int> copyEnds; };
     QVector<Path> paths;
@@ -1131,23 +1143,25 @@ TEST(BatchProgressJson, AStoppedRenderWhosePathHoldsItsFixedFieldsNeverInventsAC
                 }
         level = next;
     }
-    ASSERT_EQ(3 + 18 + 108 + 648, (int)paths.size());
+    ASSERT_EQ(4 + 32 + 256 + 2048, (int)paths.size());
 
     std::string wrong;
     int checked = 0;
     int undecided = 0;
     for( const QString &tag : { QStringLiteral("RENDER_CANCELLED"), QStringLiteral("RENDER_DUAL_ISO_ABORTED") } )
       for( const QString &name : { QString(), QStringLiteral("clip 7") } )
+       for( const QString &ending : { QStringLiteral("/take.mp4"), QStringLiteral(".mp4") } )
         for( const Path &p : paths )
         {
-            const QString path = p.text + QStringLiteral("/take.mp4");
+            const QString path = p.text + ending;
             const QString before = name + QStringLiteral(" frames=0/1 partial_removed=");
             bool sameBytes = false; /* the record is also that of a longer clip */
             if( !name.isEmpty() && !path.startsWith(QLatin1Char('/')) )
                 for( int i = 0; i < p.copyStarts.size(); ++i )
                 {
                     const QString later = path.mid(p.copyEnds.at(i));
-                    if( later.startsWith(QLatin1Char('/')) && later.contains(before + path.left(p.copyStarts.at(i))) ) sameBytes = true;
+                    const QString longerClip = before + path.left(p.copyStarts.at(i));
+                    if( later.startsWith(QLatin1Char('/')) && later.endsWith(QLatin1Char('/') + longerClip + QStringLiteral(".mp4")) ) sameBytes = true;
                 }
             for( const QString &current : { QString(), name, QStringLiteral("other") } )
             {
@@ -1170,8 +1184,8 @@ TEST(BatchProgressJson, AStoppedRenderWhosePathHoldsItsFixedFieldsNeverInventsAC
             }
         }
     ASSERT_EQ(std::string(), wrong);
-    ASSERT_EQ(2 * 2 * 777 * 3, checked);
-    ASSERT_EQ(2 * 2 * 22, undecided);
+    ASSERT_EQ(2 * 2 * 2 * 2340 * 3, checked);
+    ASSERT_EQ(2 * 2 * 14, undecided);
     BatchProgressJson::resetForTests();
 }
 

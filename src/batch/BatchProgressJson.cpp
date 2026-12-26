@@ -615,16 +615,22 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
                      * is never the tail of a path: these are the runner's own fields */
                     if( pathAt( places.size() - 1 ) == QStringLiteral("none") ) pick = places.size() - 1;
                     /* Text before the first fields that is followed by no full path is a clip with a relative output path,
-                     * or a longer text whose own path carries it. The bytes can be the same, so then the later fields are
-                     * read but no clip is named. An empty clip is never such a text (it is the one clip name the runner
-                     * cannot make known). */
+                     * or a longer text whose own full path names its file after it ("/<all the text before>.<ending>").
+                     * Those records are the same bytes, so then the later fields are read but no clip is named; a path that
+                     * only holds that text somewhere is none (adversary 90b26ce8 A1). An empty clip is never such a text
+                     * (it is the one clip name the runner cannot make known). */
                     else if( places.at( 0 ).first > 0 && !fullPath.match( pathAt( 0 ) ).hasMatch() )
                         for( int i = places.size() - 1; i > 0 && pick == 0; --i )
-                            if( fullPath.match( pathAt( i ) ).hasMatch() && pathAt( i ).contains( rest.left( places.at( i ).first ) ) )
+                        {
+                            const QString path = pathAt( i );
+                            const QString named = QLatin1Char('/') + rest.left( places.at( i ).first ) + QLatin1Char('.');
+                            const int at = path.lastIndexOf( named );
+                            if( at >= 0 && path.indexOf( QLatin1Char('/'), at + named.size() ) < 0 && fullPath.match( path ).hasMatch() )
                             {
                                 pick = i;
                                 clipUnknown = true;
                             }
+                        }
                     o.insert( QStringLiteral("clipAmbiguous"), true );
                 }
                 clip = clipUnknown ? QString() : rest.left( places.at( pick ).first );
