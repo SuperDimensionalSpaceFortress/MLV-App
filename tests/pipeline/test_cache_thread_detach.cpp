@@ -623,7 +623,7 @@ TEST(CacheThreadDetach, ARowKeepsItsLimitForEveryEndAndEveryPause)
     {
         ASSERT_EQ(kWaitSliceMs, nextWaitMs(kRowLimit, elapsed));
     }
-    for (const nanoseconds elapsed : { kRowLimit, (nanoseconds::max)() })   // no wait begins once the limit has passed
+    for (const nanoseconds elapsed : { kRowLimit, (nanoseconds::max)() })   // no wait begins once a reading shows that the limit has passed
     {
         bool waited = false;
         ASSERT_FALSE(endsWithin(kRowLimit, [&]() { return elapsed; }, [&](DWORD) -> DWORD { waited = true; return WAIT_OBJECT_0; }));
@@ -683,12 +683,14 @@ void checkLauncherFirst(std::chrono::nanoseconds limit, std::chrono::nanoseconds
 {
     const auto child = std::make_shared<ChildRow>(kFailedStartRow);
     child->limit = limit;
-    child->clock = [=, row = child.get(), row_thread = GetCurrentThreadId(), readings = 0]() mutable {
-        if (GetCurrentThreadId() == row_thread) return WaitForSingleObject(row->launcher, 6 * kWaitMs), (std::max)(limit, at_resume) + std::chrono::milliseconds(100);
+    bool slow = false;   // the wait for the launcher gave up, so it did not run first
+    child->clock = [=, &slow, row = child.get(), row_thread = GetCurrentThreadId(), readings = 0]() mutable {
+        if (GetCurrentThreadId() == row_thread) return slow |= WaitForSingleObject(row->launcher, 6 * kWaitMs) != WAIT_OBJECT_0, (std::max)(limit, at_resume) + std::chrono::milliseconds(100);
         if (++readings == gives_up_at) row->state = ChildRow::GivenUp;
         return readings == 1 ? at_creation : at_resume;
     };
     ASSERT_EQ(static_cast<int>(SeamFailed), child->run());
+    if (slow) FAIL_WITH("the launcher had not ended: it did not run first", child->text);
     const int creations = at_creation < limit && gives_up_at != 1, resumes = creations && at_resume < limit && gives_up_at != 2;
     ASSERT_EQ(creations, child->creations);
     ASSERT_EQ(resumes, child->resumes);
@@ -729,8 +731,9 @@ TEST(CacheThreadDetach, ALateChildRunsNoBodyWhereverItsLauncherWasHeld)
             }
 }
 
-// The child is held after its question until the limit has passed for its row. It goes on and ends before the row's look at the clock,
-// or before the look that observes the end; or it is still held at the look, and the job ends it. None of the three counts.
+// The child asks in time and is then held at its pause; the row fails unless it got there. The first arm lets it go at the look before
+// the wait for it, and that look, made after its end, is past the limit. The second lets it go there too, but that look still reads 0:
+// only the look that observes the end is late. The third never lets it go: the look is past the limit and the job ends the child.
 TEST(CacheThreadDetach, AChildPausedAfterItsQuestionNeverCounts)
 {
     using std::chrono::nanoseconds;
@@ -738,22 +741,27 @@ TEST(CacheThreadDetach, AChildPausedAfterItsQuestionNeverCounts)
     for (const int when : { EndsBeforeTheLook, EndsAtTheLook, HeldThroughTheLook })
     {
         const auto child = std::make_shared<ChildRow>(kFailedStartRow, HoldAfterQuestion);
-        child->clock = [=, row = child.get(), row_thread = GetCurrentThreadId(), looks = 0]() mutable -> nanoseconds {
+        bool paused = false, slow = false;   // seen at the first look, before any release; the released child outlasted its wait
+        child->clock = [=, &paused, &slow, row = child.get(), row_thread = GetCurrentThreadId(), looks = 0]() mutable -> nanoseconds {
             if (GetCurrentThreadId() != row_thread) return nanoseconds(0);
             if (++looks == 1) for (const auto until = Clock::now() + kRowLimit; row->channel->at_fault != 1 && Clock::now() < until;) Sleep(1);
+            if (looks == 1) paused = row->channel->at_fault == 1;
             if (looks == 3 && when != HeldThroughTheLook)   // the look before the wait for the child
             {
                 InterlockedExchange(&row->channel->at_fault, 2);   // it goes on, and has ended when this look returns
-                WaitForSingleObject(row->process, kWaitMs);
+                slow = WaitForSingleObject(row->process, 6 * kWaitMs) != WAIT_OBJECT_0;
             }
             return looks > (when == EndsAtTheLook ? 3 : 2) ? row->limit + nanoseconds(1) : nanoseconds(0);
         };
         ASSERT_EQ(static_cast<int>(SeamFailed), child->run());
+        if (!paused) FAIL_WITH("the pause was never reached", child->text);
+        if (slow) FAIL_WITH("the released child was slow: it had not ended within its wait", child->text);
         ASSERT_TRUE(child->gone && leavesNothing(*child));
         const int ran = when != HeldThroughTheLook;
         ASSERT_TRUE(child->channel->entered == ran && child->channel->results == ran);
         DWORD code = 0;   // a result that ran is whole and matches its exit code
         ASSERT_TRUE(GetExitCodeProcess(child->process, &code) && verdictOf(code, *child->channel, child->token) == (ran ? Kept : SeamFailed));
+        ASSERT_TRUE(ran || code == static_cast<DWORD>(SeamFailed));   // a held child was ended by the job, not by itself
     }
 }
 
