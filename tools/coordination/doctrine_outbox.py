@@ -520,7 +520,15 @@ _GIT_VERSION_RE = re.compile(r"^git version (\d+)\.(\d+)(?:\.(\d+))?")
 @functools.lru_cache(maxsize=1)
 def git_version_text() -> str:
     """`git --version`, probed once per process (the seam the tests replace). A git that cannot be run raises OSError."""
-    return subprocess.run(["git", "--version"], capture_output=True, text=True, timeout=30).stdout
+    return subprocess.run(["git", "--version"], capture_output=True, text=True, timeout=30, env=_git_env()).stdout
+
+
+def _git_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment of the tool's git reads: the caller's without GIT_TRACE*, then `extra_env`. An inherited trace
+    destination is a file every git call appends to."""
+    env = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_TRACE")}
+    env.update(extra_env or {})
+    return env
 
 
 def parse_git_version(text: str) -> tuple[int, int, int] | None:
@@ -553,9 +561,7 @@ def require_no_lazy_fetch_honoured(bus: pathlib.Path) -> None:
 
 def _run_git(repo: pathlib.Path, args: list[str], input_text: str | None = None,
              extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
-    if extra_env:
-        env.update(extra_env)
+    env = _git_env({"GIT_OPTIONAL_LOCKS": "0", **(extra_env or {})})
     # This tool decides line-ending fidelity for the bytes it appends, byte-prefix-verified
     # in Python before any git call; the host's global core.autocrlf must not silently
     # renormalize a committed CRLF target back to LF underneath that check.
@@ -587,10 +593,9 @@ def has_lone_cr(raw: bytes) -> bool:
 def git_show_item_text(repo: pathlib.Path, spec: str) -> tuple[int, str, str, bool]:
     """(returncode, text, stderr, lone_cr) of `git show <spec>`: the text read by item_text_from_bytes and stripped as git_try strips
     it, and whether the blob held a lone CR (has_lone_cr, judged on the raw bytes before any strip)."""
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
     proc = subprocess.run(
         ["git", "-C", str(repo), "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "show", spec],
-        capture_output=True, timeout=120, env=env,
+        capture_output=True, timeout=120, env=_git_env({"GIT_OPTIONAL_LOCKS": "0"}),
     )
     return (proc.returncode, item_text_from_bytes(proc.stdout).strip(),
             proc.stderr.decode("utf-8", errors="replace").strip(), has_lone_cr(proc.stdout))
@@ -626,10 +631,10 @@ def cat_file_blob(repo: pathlib.Path, ref: str, path: str, extra_env: dict[str, 
     path is looked up with `git ls-tree`, which exits 0 with no output only when `ref` is readable
     and carries no such path. Anything else raises Refusal TIP_BLOB_READ_FAILED, so a read failure
     is never mistaken for an empty file. `extra_env` (opt-in, NO_LAZY_FETCH_ENV for a read-only bus) reaches both git calls;
-    None leaves the environment untouched."""
+    None adds nothing to the environment of _git_env."""
     proc = subprocess.run(
         ["git", "-C", str(repo), "cat-file", "blob", f"{ref}:{path}"],
-        capture_output=True, timeout=120, **({"env": {**os.environ, **extra_env}} if extra_env else {}),
+        capture_output=True, timeout=120, env=_git_env(extra_env),
     )
     if proc.returncode == 0:
         return proc.stdout
@@ -2442,6 +2447,14 @@ def range_added_items(repo: pathlib.Path, rev_range: str) -> set[str]:
                          rev_range, "--", OUTBOX_DIR))
 
 
+def added_in_range_from(repo: pathlib.Path, sha: str, path: str, in_range: set[str]) -> bool:
+    """True when a commit of `in_range` adds the card `sha` holds at `path`. Asked from `sha` itself and without
+    `--full-history`, so an add of another card under the same name on a sibling branch does not count.
+    `log.follow` off: on, a one-file log reads a copied card as a copy, not an add."""
+    adds = git(repo, "-c", "log.follow=false", "log", "--no-merges", "--diff-filter=A", "--format=%H", sha, "--", path)
+    return not in_range.isdisjoint(adds.split())
+
+
 def check_commit_bare(repo: pathlib.Path, sha: str, deny_terms: list[tuple[str, str]]) -> list[str]:
     """`trailer_mode: bare` -- the fleet bus reference's grammar. The trailer is exactly `none` or
     `outbox`; `outbox` means THIS commit adds an item under the outbox directory (not the README,
@@ -2482,9 +2495,10 @@ def check_commit_bare(repo: pathlib.Path, sha: str, deny_terms: list[tuple[str, 
     return problems
 
 
-def check_commit(repo: pathlib.Path, sha: str, added_items: set[str],
+def check_commit(repo: pathlib.Path, sha: str, added_items: set[str], in_range: set[str],
                  deny_terms: list[tuple[str, str]]) -> list[str]:
-    """Problems with one commit's `Doctrine-Export:` trailers; empty means it passes."""
+    """Problems with one commit's `Doctrine-Export:` trailers; empty means it passes. `added_items` and `in_range` are
+    the outbox paths the range adds and its non-merge commits."""
     if TRAILER_MODE == "bare":
         return check_commit_bare(repo, sha, deny_terms)
     files = git_paths(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha)
@@ -2515,6 +2529,9 @@ def check_commit(repo: pathlib.Path, sha: str, added_items: set[str],
         rc, text, _err, lone_cr = git_show_item_text(repo, f"{sha}:{norm}")
         if rc != 0:
             problems.append(f"DOCTRINE_EXPORT_OUTBOX_ITEM_MISSING_AT_COMMIT: {norm}")
+            continue
+        if not added_in_range_from(repo, sha, norm, in_range):  # the name is in the range; the card held here must be too
+            problems.append(f"DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE: {norm}")
             continue
         try:
             parsed = parse_item(text + "\n", lone_cr)
@@ -2639,7 +2656,7 @@ def check_commits(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str
                      f"{SENT_LEDGER_ABSENT}: {ledger if ledger is not None else repo / LEDGER_REL}")
     failures: dict[str, list[str]] = {}
     for sha in shas:
-        problems = check_commit(repo, sha, added, deny_terms)
+        problems = check_commit(repo, sha, added, set(shas), deny_terms)
         if sent_keys:
             problems += check_sent_item_edits(repo, sha, sent_keys)
         if problems:
@@ -2894,17 +2911,20 @@ def cmd_stop(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str, str
         data = json.load(sys.stdin)
     except Exception:  # noqa: BLE001 -- no or malformed hook JSON is "not active"
         data = {}
-    if data.get("stop_hook_active"):
+    # Active unless absent or false: some callers send the string "false", and `null` or `[]` is not hook input at all.
+    active = data.get("stop_hook_active") if isinstance(data, dict) else None
+    if active not in (None, False, "false"):
         return 0
     since = int(time.time()) - HOOK_STOP_WINDOW_S
     rc, out, _err = git_try(repo, "rev-list", "--no-merges", f"--since={since}", rev_range)
     if rc != 0:
         return 0
-    added = set(git_paths(repo, "log", "--full-history", "--no-merges", "--diff-filter=A", "--name-only", "--format=",
-                          f"--since={since}", rev_range, "--", OUTBOX_DIR))
+    # The window picks the commits judged. What the range added is read over the whole range, as pre-push reads it.
+    added = range_added_items(repo, rev_range)
+    in_range = set(git(repo, "rev-list", "--no-merges", rev_range).split())
     problems: list[str] = []
     for sha in out.split():
-        problems.extend(check_commit(repo, sha, added, deny_terms))
+        problems.extend(check_commit(repo, sha, added, in_range, deny_terms))
     if not problems:
         return 0
     print(json.dumps({"decision": "block",
