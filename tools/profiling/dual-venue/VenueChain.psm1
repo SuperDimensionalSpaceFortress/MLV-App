@@ -1477,6 +1477,14 @@ function Get-VenueRemoteJobState {
     & $out 'NOT_FINISHED' $pending $null
 }
 
+$script:VenueJobResultWorkerText = @'
+param($a)
+$ErrorActionPreference = 'Stop'
+$ask = { if (($a.endUtcTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $a.endUtcTicks) -or ($null -ne $a.clock -and $a.clock.Elapsed.TotalSeconds -ge $a.clockEndSec)) { throw 'the caller''s end had passed before this step of the read; nothing more was read' } }
+. $ask
+if (-not (Test-Path -LiteralPath $a.path -PathType Leaf)) { '<ABSENT>' } else { . $ask; [IO.File]::ReadAllText($a.path) }
+'@
+
 function Get-VenueJobResult {
     <#
     .SYNOPSIS
@@ -1485,10 +1493,16 @@ function Get-VenueJobResult {
     .OUTPUTS
     [pscustomobject]@{ state (FOUND | ABSENT | UNKNOWN); result (the parsed result when FOUND); error }
     #>
-    param([Parameter(Mandatory)][string]$AgentShare, [string]$JobId = '', [ValidateRange(1, 600)][int]$TimeoutSec = 30)
+    # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r5 (adversary-f3af8a4c.json A3): -EndUtc (the caller's absolute end) and -Clock/-EndSec (its end on its own stopwatch) go to the bounded
+    # read as they are: it starts nothing once either has passed, its worker's setup included, and never acts on an answer seen after it (UNKNOWN). Absent: -TimeoutSec alone, as before.
+    param([Parameter(Mandatory)][string]$AgentShare, [string]$JobId = '', [ValidateRange(1, 600)][int]$TimeoutSec = 30, [DateTime]$EndUtc, [Diagnostics.Stopwatch]$Clock = $null, [double]$EndSec = 0)
     if ($JobId -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') { return [pscustomobject]@{ state = 'UNKNOWN'; result = $null; error = 'no usable job id' } }
     $path = $AgentShare.TrimEnd('\') + '\outbox\' + $JobId + '.result.json'
-    $r = Invoke-VenueBoundedRead -ScriptText 'if (Test-Path -LiteralPath $args[0] -PathType Leaf) { [IO.File]::ReadAllText($args[0]) } else { "<ABSENT>" }' -Argument $path -TimeoutSec $TimeoutSec
+    # r7 (adversary-24c1bc72.json A4): the worker is handed the same ends and asks them itself right before each of its two share steps ($script:VenueFileReadWorkerText's rule), so one that is
+    # scheduled late, or held in the first step, reads nothing past the caller's end. (A7: -EndUtc is taken as the instant it names, whatever its Kind.)
+    $ends = @{}; if ($PSBoundParameters.ContainsKey('EndUtc')) { $ends.EndUtc = $EndUtc.ToUniversalTime() }; if ($null -ne $Clock) { $ends.Clock = $Clock; $ends.EndSec = $EndSec }
+    $arg = [pscustomobject]@{ path = $path; endUtcTicks = $(if ($ends.ContainsKey('EndUtc')) { $ends.EndUtc.Ticks } else { 0L }); clock = $Clock; clockEndSec = $EndSec }
+    $r = Invoke-VenueBoundedRead -ScriptText $script:VenueJobResultWorkerText -Argument $arg -TimeoutSec $TimeoutSec @ends
     if (-not $r.answered) { return [pscustomobject]@{ state = 'UNKNOWN'; result = $null; error = $r.error } }
     $text = [string](@($r.value) -join "`n")
     if ($text -ceq '<ABSENT>') { return [pscustomobject]@{ state = 'ABSENT'; result = $null; error = $null } }
@@ -1645,6 +1659,11 @@ $script:LivenessReadbackText = @'
 param($A)
 foreach ($t in $A.functions) { . ([scriptblock]::Create($t)) }
 $notAfterDir = $A.dir
+if ($A.endUtcTicks -gt 0) {
+    # r9 (adversary-bcb881aa.json A5): the agent's reader sleeps 200 ms and opens the file again after a sharing violation; its text is the agent's, so the end is asked where that sleep returns
+    function Start-Sleep { param([double]$Seconds, [int]$Milliseconds) Microsoft.PowerShell.Utility\Start-Sleep @PSBoundParameters; if ([DateTime]::UtcNow.Ticks -ge $A.endUtcTicks) { throw 'the caller''s end passed while the sidecar was held; it was not opened again' } }
+}
+if ($A.endUtcTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $A.endUtcTicks) { throw 'the caller''s end had passed before the sidecar was read; no file was touched' }
 $v = Get-JobNotAfterVerdict -Metadata ([pscustomobject]@{ notAfterUtc = $A.notAfterUtc }) -Sidecar (Read-JobNotAfterSidecar -JobId $A.jobId)
 [ordered]@{ state = $v.state; livenessState = $v.livenessState; livenessUntilUtc = $v.livenessUntilUtc; why = $v.why } | ConvertTo-Json -Compress
 '@
@@ -1657,24 +1676,32 @@ function Test-VenueJobLivenessReadback {
     agent script whose functions cannot be lifted, is not live (fail closed). A live sidecar with state 'passed' means the job's own notAfterUtc has passed (the deadline
     crossed): the caller types that DEADLINE, not a liveness failure.
     #>
-    param([Parameter(Mandatory)][string]$AgentShare, [Parameter(Mandatory)][string]$JobId, [string]$NotAfterUtc = '', [string]$AgentScript = '', [ValidateRange(1, 600)][int]$TimeoutSec = 30)
+    param([Parameter(Mandatory)][string]$AgentShare, [Parameter(Mandatory)][string]$JobId, [string]$NotAfterUtc = '', [string]$AgentScript = '', [ValidateRange(1, 600)][int]$TimeoutSec = 30, [DateTime]$EndUtc)
+    # (LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r5, adversary-f3af8a4c.json A3: -EndUtc, the caller's absolute end, as Get-VenueJobResult: past it, no share read starts: not live)
+    # (r7, adversary-24c1bc72.json A4, A7, A8: the worker asks that end itself right before the sidecar read; its Kind is honoured; and it is the LAST parameter, so every position is as before)
     # r2: agentScriptSha256 is the hash of the checkout's agent script the parser was lifted from, so a later drift between the checkout and the deployed agent shows in the receipt.
     $sha = $null
     $no = { param($why) [pscustomobject]@{ live = $false; state = 'UNKNOWN'; livenessState = 'UNKNOWN'; livenessUntilUtc = $null; why = $why; error = $why; agentScriptSha256 = $sha } }
     # r3 (Dot B1 on 46768a21): a hash or read that throws after Test-Path succeeded (the script locked or vanished) is a not-live answer like any other. It never
     # reaches the runner as an exception, which the runner's cleanup would read as a sent open.
     try {
+        # r9 (adversary-bcb881aa.json A5): the agent script (it can be on a share) is read ONCE, on the same bounded worker as every other file here, so a path that stops answering costs this caller
+        # -TimeoutSec or its -EndUtc, never an unbounded wait (the probe, the hash and the parse each held this thread for as long as their own read took; the hash did before this card too).
+        # The hash and the parse are both of those bytes.
+        $ends = @{}; if ($PSBoundParameters.ContainsKey('EndUtc')) { $ends.EndUtc = $EndUtc.ToUniversalTime() }
         if (-not $AgentScript) { $AgentScript = Join-Path $PSScriptRoot '..\bachelor\ultra-magnus-agent.ps1' }
-        if (-not (Test-Path -LiteralPath $AgentScript -PathType Leaf)) { return & $no "the agent script is not at $AgentScript" }
-        $sha = (Get-FileHash -LiteralPath $AgentScript -Algorithm SHA256).Hash.ToLowerInvariant()
-        $ast = [System.Management.Automation.Language.Parser]::ParseFile($AgentScript, [ref]$null, [ref]$null)
+        $scriptBytes = Read-VenueFileBytesBounded -Path $AgentScript -TimeoutSec $TimeoutSec -MissingIsNull @ends
+        if ($null -eq $scriptBytes) { return & $no "the agent script is not at $AgentScript" }
+        $sha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([byte[]]$scriptBytes)).ToLowerInvariant()
+        $scriptText = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$scriptBytes)).ReadToEnd()   # UTF-8 unless a BOM says otherwise, as ParseFile reads a file
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput($scriptText, [ref]$null, [ref]$null)
         $fns = @(foreach ($n in 'Get-JobNotAfterVerdict', 'Read-JobNotAfterSidecar') {
             $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true)
             if ($null -ne $f) { $f.Extent.Text }
         })
         if ($fns.Count -ne 2) { return & $no 'the agent script does not define both Get-JobNotAfterVerdict and Read-JobNotAfterSidecar' }
-        $arg = [pscustomobject]@{ functions = $fns; dir = ($AgentShare.TrimEnd('\') + '\notafter'); jobId = $JobId; notAfterUtc = $NotAfterUtc }
-        $r = Invoke-VenueBoundedRead -ScriptText $script:LivenessReadbackText -Argument $arg -TimeoutSec $TimeoutSec
+        $arg = [pscustomobject]@{ functions = $fns; dir = ($AgentShare.TrimEnd('\') + '\notafter'); jobId = $JobId; notAfterUtc = $NotAfterUtc; endUtcTicks = $(if ($ends.ContainsKey('EndUtc')) { $ends.EndUtc.Ticks } else { 0L }) }
+        $r = Invoke-VenueBoundedRead -ScriptText $script:LivenessReadbackText -Argument $arg -TimeoutSec $TimeoutSec @ends
         if (-not $r.answered) { return & $no "read-back: $($r.error)" }
         $v = try { [string](@($r.value) -join '') | ConvertFrom-Json -ErrorAction Stop } catch { $null }
         if ($null -eq $v -or $null -eq $v.livenessState) { return & $no "read-back gave no verdict: $([string](@($r.value) -join ''))" }
@@ -1751,11 +1778,17 @@ function Read-VenueLeaseBatchReceipt {
     .OUTPUTS
     [pscustomobject]@{ state (FOUND | ABSENT | UNKNOWN); record; error }
     #>
-    param([Parameter(Mandatory)][string]$AgentShare, [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{12}$')][string]$Token, [string]$LeaseId = '', [ValidateRange(1, 600)][int]$TimeoutSec = 30)
+    param([Parameter(Mandatory)][string]$AgentShare, [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{12}$')][string]$Token, [string]$LeaseId = '', [ValidateRange(1, 600)][int]$TimeoutSec = 30, [DateTime]$EndUtc)
     $path = $AgentShare.TrimEnd('\') + '\logs\lease-batch-' + $Token + '.jsonl'
-    $r = Invoke-VenueBoundedRead -ScriptText 'if (Test-Path -LiteralPath $args[0] -PathType Leaf) { [IO.File]::ReadAllLines($args[0]) } else { "<ABSENT>" }' -Argument $path -TimeoutSec $TimeoutSec
+    # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r7 (adversary-096b6195.json A4): 'Stop', so a read that throws (another process holds the file) is UNKNOWN, as documented; without it the worker
+    # answered with no lines and the locked receipt read ABSENT
+    # r9 (adversary-bcb881aa.json A3): -EndUtc, the caller's absolute end, as Get-VenueJobResult takes it, on that function's own worker ('Stop' too, and it asks the end before each share step):
+    # past it nothing is started, waited for or acted on (UNKNOWN). Absent: -TimeoutSec alone, as before.
+    $ends = @{}; if ($PSBoundParameters.ContainsKey('EndUtc')) { $ends.EndUtc = $EndUtc.ToUniversalTime() }
+    $arg = [pscustomobject]@{ path = $path; endUtcTicks = $(if ($ends.ContainsKey('EndUtc')) { $ends.EndUtc.Ticks } else { 0L }); clock = $null; clockEndSec = 0 }
+    $r = Invoke-VenueBoundedRead -ScriptText $script:VenueJobResultWorkerText -Argument $arg -TimeoutSec $TimeoutSec @ends
     if (-not $r.answered) { return [pscustomobject]@{ state = 'UNKNOWN'; record = $null; error = $r.error } }
-    $lines = @($r.value | ForEach-Object { [string]$_ } | Where-Object { $_ })
+    $lines = @(([string](@($r.value) -join "`n")) -split "`r`n|`r|`n" | Where-Object { $_ })
     if ($lines.Count -eq 1 -and $lines[0] -ceq '<ABSENT>') { return [pscustomobject]@{ state = 'ABSENT'; record = $null; error = $null } }
     foreach ($line in $lines) {
         $rec = Read-VenueJsonObjectLine $line

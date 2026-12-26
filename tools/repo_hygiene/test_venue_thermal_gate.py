@@ -431,12 +431,15 @@ class ThermalGateModuleTests(unittest.TestCase):
                      # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r6/r7 (adversary-bc0614c0.json A1, adversary-8e715b8d.json A2): the run deadline as the child's hard cutoff, on the wall clock and on the
                      # counter (in memory), and the deadline's own re-read as the last statement before the start (a clock read, no file or share)
                      # r9 (hosted CI): $hasDeadline (a thermal probe with the batch's deadline), and the counter instant raised to 1 by a comparison (in memory)
-                     "if ($hasDeadline) {", "$qArgs += @('-HardCutoffUtc', $deadline.ToString('o'))", "$hcTs = [Diagnostics.Stopwatch]::GetTimestamp(); $hcLeftSec",
+                     # (LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r7, sol key r6 B2: $hardEnd is the deadline for a thermal re-probe, the deadline plus the child's own 245 s of room otherwise)
+                     "if ($hasDeadline) {", "$qArgs += @('-HardCutoffUtc', $hardEnd.ToString('o'))", "$hcTs = [Diagnostics.Stopwatch]::GetTimestamp(); $hcLeftSec",
                      "$hcEndTs = $hcTs + [long]([Math]::Max(-1.0, [Math]::Min(31536000.0, $hcLeftSec)) * [double][Diagnostics.Stopwatch]::Frequency); if ($hcEndTs -lt 1L) { $hcEndTs = 1L }",
                      "$qArgs += @('-HardCutoffTs', ", "}",
                      # LEGS-2 r2 (adversary-0ef116c9.json A3): the thermal admission's fresh re-ask (a clock read and the budget function, in memory)
                      "if ($null -ne $ThermalState) { $el = Get-ThermalElapsedSec $ThermalState -Ceiling }",
                      "if ($null -ne $ThermalState -and -not (Get-VenueThermalProbeBudget -CapSec $ThermalWaitCapSec -DispatchGraceSec $ThermalDispatchGraceSec -ElapsedSec $el ",
+                     # (LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r3, adversary-2584b479.json A4: $hasDeadline is any batch deadline, so this one re-read also holds a probe outside a
+                     # thermal wait; r2's separate non-thermal re-read was folded into it)
                      "if ($hasDeadline -and [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds) -lt 1) { return [pscustomobject]@{ expiredBeforeDispatch = $true } }")
         while after and after[0].lstrip().startswith(in_memory):
             after.pop(0)
