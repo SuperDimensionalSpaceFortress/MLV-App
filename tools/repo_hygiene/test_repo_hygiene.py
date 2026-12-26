@@ -193,6 +193,106 @@ def workflow_job_timeouts(workflow_text: str) -> dict[str, int | None]:
     return timeouts
 
 
+# CI-CHECKOUT-STALL-BOUND-1. On 2026-12-25 three hosted jobs hung in the checkout's `git fetch`
+# until their 30 or 50 minute job limit cancelled them. actions/checkout repeats a fetch that
+# FAILS (three attempts, 10-20 s apart) but waits for ever on one that HANGS, so git itself has
+# to give up on a stalled transfer. The step limit is the backstop for any other wait and for a
+# stall that begins too late to be retried. It stays above the slowest successful checkout
+# measured on 2026-12-25 (1015 s), so a slow but healthy download is not cut.
+CHECKOUT_STEP_MINUTES = 20
+# A job this short is itself the hard end; a shorter step limit would cut a checkout it allows.
+CHECKOUT_SHORT_JOB_MINUTES = 10
+CHECKOUT_STALL_ENV = {"GIT_HTTP_LOW_SPEED_LIMIT": "1000", "GIT_HTTP_LOW_SPEED_TIME": "120"}
+# There is no YAML parser in the hygiene dependencies, so a checkout step is accepted in this one
+# written form and nothing else: any other key (`if`, `continue-on-error`, `ssh-key`, which would
+# leave HTTP) or spelling is refused rather than interpreted. A drift lint, not a YAML reader.
+CHECKOUT_STEP_FORM = re.compile(
+    r"(name: [^\n]+\n)?"
+    r"uses: actions/checkout@[0-9a-f]{40}( # v[0-9.]+)?\n"
+    r"with:\n"
+    r"  persist-credentials: false\n"
+    r"(  fetch-depth: [0-9]+\n)?"
+    r"(  ref: \$\{\{ env\.[A-Z_]+ \}\}\n)?"
+    r"(timeout-minutes: (?P<limit>[0-9]{1,4})\n)?"
+    r"env:\n" + "".join(f'  {name}: "{value}"\n' for name, value in CHECKOUT_STALL_ENV.items())
+)
+
+
+def checkout_bound_problems(workflow_text: str) -> list[str]:
+    """Every way a checkout step of this workflow can hang unbounded; empty when none can."""
+    lines = [
+        "" if line.lstrip().startswith("#") else line.rstrip()
+        for line in workflow_text.replace("\r\n", "\n").split("\n")
+    ]
+    # A quoted key, a `?` key, a flow-style step or an escaped key in a flow mapping can spell
+    # `uses` or any other key past a line search.
+    problems = [
+        f"line {index + 1}: quoted keys and flow-style steps are refused"
+        for index, line in enumerate(lines)
+        if re.match(r"^ *(- +)?(\"(\\.|[^\"\\])*\"|'[^']*') *:( |$)", line)
+        or re.match(r"^ *- +\{", line)
+        or re.match(r"^ *(- +)?\?( |$)", line)
+        or re.search(r"[{,] *\"[^\"]*\\[xuU][^\"]*\" *:", line)
+    ]
+    # `uses` is a bare key with one plain value. A quoted, escaped or folded value can name the
+    # checkout action without the search below seeing it.
+    problems += [
+        f"line {index + 1}: `uses` must be a bare key with one plain unquoted value"
+        for index, line in enumerate(lines)
+        if re.search(r"(?:^ *(?:- +)?(?:[!&]\S* +)*|[{\[,] *)uses *:", line)
+        and not re.fullmatch(r" *(?:- +)?uses *: +[A-Za-z0-9_.:/@-]+( +#.*)?", line)
+    ]
+    # Job ids are written at two spaces and a job's keys at four, so that a line at four spaces is a
+    # key of its job and never text inside one of its block scalars.
+    after_jobs = next((lines[i + 1 :] for i, line in enumerate(lines) if re.match(r"^jobs:( +#.*)?$", line)), [])
+    if not re.match(r"^  [^ ]", next(filter(None, after_jobs), "")):
+        problems.append("`jobs:` must be followed by job ids at two spaces")
+    # Under `jobs:` every line at indent 2 is a job key.
+    job_starts = [i for i, line in enumerate(lines) if re.match(r"^  [^ ]", line)]
+    for index, line in enumerate(lines):
+        # A trailing comment that mentions the action is not a checkout.
+        if "actions/checkout@" not in line.split(" #", 1)[0]:
+            continue
+        where = f"line {index + 1}"
+        key_indent = len(re.match(r"^ *(- +)?", line).group(0))
+        # The step starts at the nearest `-` whose first key sits in this key column.
+        start = next(
+            (
+                i
+                for i in range(index, -1, -1)
+                if (dash := re.match(r"^ *- +", lines[i])) and len(dash.group(0)) == key_indent
+            ),
+            None,
+        )
+        if start is None:
+            problems.append(f"{where}: the checkout step cannot be read")
+            continue
+        end = start + 1
+        while end < len(lines) and (not lines[end] or lines[end].startswith(" " * key_indent)):
+            end += 1
+        step = "".join(entry[key_indent:] + "\n" for entry in lines[start:end] if entry)
+        form = CHECKOUT_STEP_FORM.fullmatch(step)
+        if not form:
+            problems.append(f"{where}: the checkout step is not in the one accepted form (CHECKOUT_STEP_FORM)")
+            continue
+
+        job_start = max((i for i in job_starts if i < start), default=0)
+        job_end = min((i for i in job_starts if i > start), default=len(lines))
+        if not re.match(r"^    [^ ]", next(filter(None, lines[job_start + 1 : job_end]), "")):
+            problems.append(f"{where}: the job's keys must be written at four spaces")
+        job_limit = re.search(
+            r"(?m)^    timeout-minutes: *([0-9]{1,4})(\s+#.*)?$", "\n".join(lines[job_start:job_end])
+        )
+        if job_limit is None:
+            problems.append(f"{where}: the job needs its own literal timeout-minutes")
+        elif int(job_limit.group(1)) <= CHECKOUT_SHORT_JOB_MINUTES:
+            if form["limit"]:
+                problems.append(f"{where}: a step limit here would cut a checkout the short job allows")
+        elif form["limit"] != str(CHECKOUT_STEP_MINUTES) or int(job_limit.group(1)) <= CHECKOUT_STEP_MINUTES:
+            problems.append(f"{where}: needs timeout-minutes: {CHECKOUT_STEP_MINUTES}, under the job's own limit")
+    return problems
+
+
 def merge_group_trigger_problem(trigger_section: str) -> str | None:
     """Why the workflow's trigger block is not the merge-group run on every master commit, or None."""
     if "  merge_group:\n    types: [checks_requested]\n" not in trigger_section:
@@ -2858,6 +2958,169 @@ class RepoHygieneTests(unittest.TestCase):
             {7},
             "all artifact uploads must use the official Node 24-capable v7 action line",
         )
+
+    def test_every_checkout_step_gives_up_on_a_stalled_transfer(self) -> None:
+        workflow_dir = ROOT / ".github" / "workflows"
+        # factory-bridge.yml is not covered: demote-factory-bridge.ps1 pins its job body by hash,
+        # and in-tree Agent Bridge CI changes are suspended.
+        exempt = {"factory-bridge.yml"}
+        paths = [*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")]
+        self.assertLessEqual(exempt, {path.name for path in paths})
+        # A full-history checkout can fetch twice. Both fetches' three stalled attempts (two
+        # 20 s backoffs each) fit under the step limit, and so does the slowest healthy checkout.
+        # Each on its own: stalls followed by a download that slow are cut by the limit.
+        stalled = 2 * (3 * int(CHECKOUT_STALL_ENV["GIT_HTTP_LOW_SPEED_TIME"]) + 2 * 20)
+        self.assertLess(max(stalled, 1015), CHECKOUT_STEP_MINUTES * 60)
+        sites = 0
+        for path in paths:
+            if path.name in exempt:
+                continue
+            workflow = path.read_text(encoding="utf-8")
+            sites += len(re.findall(r"(?m)^ *- uses: actions/checkout@", workflow))
+            with self.subTest(workflow=path.name):
+                self.assertEqual(checkout_bound_problems(workflow), [])
+        self.assertGreaterEqual(sites, 17)
+
+    def test_the_checkout_bound_reader_refuses_each_unbounded_form(self) -> None:
+        bounded = (
+            "jobs:\n"
+            "  one:\n"
+            "    timeout-minutes: 30\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@" + "a" * 40 + " # v5\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+            "        timeout-minutes: 20\n"
+            "        env:\n"
+            '          GIT_HTTP_LOW_SPEED_LIMIT: "1000"\n'
+            '          GIT_HTTP_LOW_SPEED_TIME: "120"\n'
+            "      - run: echo\n"
+            "        timeout-minutes: 1\n"
+        )
+        self.assertEqual(checkout_bound_problems(bounded), [])
+        named = bounded.replace("      - uses:", "      - name: Check out\n        uses:")
+        self.assertEqual(checkout_bound_problems(named), [])
+        # A job of 10 minutes or less is itself the hard end: a shorter step limit would cut a slow
+        # checkout that the job allows (adversary A1).
+        short_job = bounded.replace("    timeout-minutes: 30", "    timeout-minutes: 10").replace(
+            "        timeout-minutes: 20\n", ""
+        )
+        self.assertEqual(checkout_bound_problems(short_job), [])
+        self.assertNotEqual(
+            checkout_bound_problems(short_job.replace("        env:\n", "        timeout-minutes: 8\n        env:\n")), []
+        )
+        # A7: another spacing after the dash is the same step, never a traceback.
+        wide = bounded.replace("      - uses:", "      -  uses:")
+        for key in ("        with:", "        timeout-minutes: 20", "        env:"):
+            wide = wide.replace(key, " " + key)
+        wide = wide.replace("          persist", "           persist").replace("          GIT", "           GIT")
+        self.assertEqual(checkout_bound_problems(wide), [])
+        # A6: a quoted job key still starts that job.
+        quoted_job = bounded.replace(
+            "jobs:\n", "jobs:\n  other:\n    timeout-minutes: 30\n    steps:\n      - run: echo\n"
+        ).replace('  one:\n    timeout-minutes: 30', '  "one":\n    timeout-minutes: 6')
+        self.assertNotEqual(checkout_bound_problems(quoted_job), [])
+        # Second pass A3, A4: YAML decodes an escaped key or value that no line search reads.
+        self.assertNotEqual(
+            checkout_bound_problems(
+                short_job.replace("        env:\n", '        "\\u0074imeout-minutes": 8\n        env:\n')
+            ),
+            [],
+        )
+        hidden = '      - "uses": "actions/\\u0063heckout@' + "a" * 40 + '"\n'
+        self.assertNotEqual(checkout_bound_problems(bounded + hidden), [])
+        for label, old, new in (
+            ("escaped hidden failure", "        env:\n", '        "\\u0063ontinue-on-error": true\n        env:\n'),
+            # Second pass A5: over SSH the two HTTP variables do nothing.
+            ("ssh transfer", "          persist-credentials: false\n", "          persist-credentials: false\n          ssh-key: k\n"),
+            ("skipped checkout", "        env:\n", "        if: false\n        env:\n"),
+            ("quoted hidden failure", "        env:\n", '        "continue-on-error": true\n        env:\n'),
+            ("limit git cannot represent", '_LIMIT: "1000"', '_LIMIT: "9223372036854775808"'),
+            ("limit too low to see a stall", '_LIMIT: "1000"', '_LIMIT: "1"'),
+            ("stall time beyond the policy", '_TIME: "120"', '_TIME: "386"'),
+            ("unreadably long value", '_TIME: "120"', '_TIME: "' + "9" * 4301 + '"'),
+            ("limit inside the measured envelope", "timeout-minutes: 20", "timeout-minutes: 16"),
+            ("no step limit", "        timeout-minutes: 20\n", ""),
+            ("limit only in a comment", "        timeout-minutes: 20", "        # timeout-minutes: 20"),
+            ("expression limit", "timeout-minutes: 20", "timeout-minutes: ${{ 20 }}"),
+            ("limit too long", "timeout-minutes: 20", "timeout-minutes: 21"),
+            ("limit not under the job's", "    timeout-minutes: 30", "    timeout-minutes: 20"),
+            ("job has no limit", "    timeout-minutes: 30\n", ""),
+            ("retries do not fit", "timeout-minutes: 20", "timeout-minutes: 6"),
+            ("no env", "        env:\n", "        with-env:\n"),
+            ("no speed limit", '          GIT_HTTP_LOW_SPEED_LIMIT: "1000"\n', ""),
+            ("speed time zero", 'LOW_SPEED_TIME: "120"', 'LOW_SPEED_TIME: "0"'),
+            ("misspelled", "GIT_HTTP_LOW_SPEED_TIME", "GIT_HTTP_LOW_SPEEDTIME"),
+            ("hidden failure", "        env:\n", "        continue-on-error: true\n        env:\n"),
+            ("flow-style step", "      - run: echo\n", "      - { uses: actions/checkout@v5 }\n"),
+        ):
+            with self.subTest(label=label):
+                self.assertIn(old, bounded)
+                self.assertNotEqual(checkout_bound_problems(bounded.replace(old, new, 1)), [])
+
+    def test_the_checkout_bound_reader_sees_every_spelling_and_job_indent(self) -> None:
+        # There is no YAML parser here: what each input means is fixed by how it is built.
+        action = "actions/checkout@" + "a" * 40
+        step = (
+            "      - uses: " + action + "\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+            "        timeout-minutes: 20\n"
+            "        env:\n"
+            '          GIT_HTTP_LOW_SPEED_LIMIT: "1000"\n'
+            '          GIT_HTTP_LOW_SPEED_TIME: "120"\n'
+        )
+        bounded = "jobs:\n  one:\n    timeout-minutes: 30\n    steps:\n" + step + "      - run: echo\n"
+        self.assertEqual(checkout_bound_problems(bounded), [])
+        # A second, unbounded checkout in any spelling is never accepted (A1).
+        spellings = {
+            "plain": action,
+            "double-quoted": f'"{action}"',
+            "single-quoted": f"'{action}'",
+            "unicode escape": '"' + action.replace("checkout", "\\u0063heckout") + '"',
+            "hex escape": '"' + action.replace("checkout", "\\x63heckout") + '"',
+            "escaped slash": '"' + action.replace("/", "\\/") + '"',
+            "continued line": '"' + action.replace("checkout", "check\\\n          out") + '"',
+            "folded": ">-\n          " + action,
+            "next line": "\n          " + action,
+        }
+        layouts = {
+            "block": "      - uses: VALUE\n",
+            "dash alone": "      -\n        uses: VALUE\n",
+            "flow": "      - {uses: VALUE}\n",
+            "flow under a lone dash": "      -\n        {uses: VALUE, with: {persist-credentials: false}}\n",
+            "escaped flow key": '      -\n        {"\\u0075ses": VALUE}\n',
+            "question-mark key": "      - ? uses\n        : VALUE\n",
+            "tagged key": "      - !!str uses: VALUE\n",
+            "anchored key": "      - &key uses: VALUE\n",
+        }
+        for spelling, value in spellings.items():
+            for layout, template in layouts.items():
+                with self.subTest(spelling=spelling, layout=layout):
+                    self.assertNotEqual(checkout_bound_problems(bounded + template.replace("VALUE", value)), [])
+        # The real limit is 120 minutes and the checkout has none of its own. In no column may a line
+        # of the job's block-scalar name pose as a short job limit (A3).
+        unlimited = step.replace("        timeout-minutes: 20\n", "")
+        for column in range(3, 9):
+            for posing in (5, 10):
+                pad = " " * column
+                text = " " * max(4, column + 1)
+                workflow = (
+                    f"jobs:\n  one:\n{pad}name: |\n{text}timeout-minutes: {posing}\n"
+                    f"{pad}timeout-minutes: 120\n{pad}steps:\n{unlimited}"
+                )
+                with self.subTest(column=column, posing=posing):
+                    self.assertNotEqual(checkout_bound_problems(workflow), [])
+        shifted_ids = (
+            "jobs:\n   short:\n    timeout-minutes: 10\n    steps:\n      - run: echo\n"
+            "   long:\n    timeout-minutes: 120\n    steps:\n" + unlimited
+        )
+        self.assertNotEqual(checkout_bound_problems(shifted_ids), [])
+        # A trailing comment that mentions the action does not make a step a checkout (A4).
+        mentioned = bounded.replace(
+            "      - run: echo\n", "      - name: Docs # see actions/checkout@v5\n        run: echo\n"
+        )
+        self.assertEqual(checkout_bound_problems(mentioned), [])
 
     def test_linuxdeploy_downloads_are_fixed_and_checksum_verified(self) -> None:
         workflow_dir = ROOT / ".github" / "workflows"
