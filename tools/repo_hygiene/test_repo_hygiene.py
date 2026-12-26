@@ -3,11 +3,14 @@ import itertools
 import json
 import os
 import re
+import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from collections import Counter
@@ -221,6 +224,47 @@ CHECKOUT_STEP_FORM = re.compile(
     r"(timeout-minutes: (?P<limit>[0-9]{1,4})\n)?"
     r"env:\n" + "".join(f'  {name}: "{value}"\n' for name, value in CHECKOUT_STALL_ENV.items())
 )
+
+
+# r6: the 25 minute limit still let one hung fetch use the whole step (job 160816458455), so each
+# full-history job of tests.yml first fetches by itself under a watchdog. The script stands in each
+# of the seven steps: a top-level `env` is refused by required_context_skip_problems.
+PREFETCH_STEP_NAME = "Fetch the full history under a stall watchdog"
+PREFETCH_STALL_SECONDS = 120
+PREFETCH_POLL_SECONDS = 5
+PREFETCH_PAUSE_SECONDS = 15
+PREFETCH_TRIES = 3
+PREFETCH_STEP_MINUTES = 20
+# Allowances, not settings of the script: one look at the tree, and evidence plus stop and clean-up.
+PREFETCH_LOOK_SECONDS = 1
+PREFETCH_EVIDENCE_SECONDS = 30
+PREFETCH_JOBS = (
+    "repo-hygiene-python-ubuntu-shard",
+    "repo-hygiene-python-windows-shard",
+    "repo-hygiene-python-windows-containment",
+    "repo-hygiene-python-windows-coordination-heavy",
+    "repo-hygiene-python-windows-slot-heavy",
+    "repo-hygiene-python-windows-guardrails-heavy",
+    "repo-hygiene-python-windows-unittest-heavy",
+)
+
+
+def prefetch_cut_bound(stall: float, poll: float, look: float) -> float:
+    """The longest time from the last movement of a fetch to the end of the look that cuts it."""
+    return stall + 2 * poll + 4 * look
+
+
+def prefetch_steps(workflow_text: str) -> dict[str, list[str]]:
+    """Each job id of the workflow with the prefetch steps written in it."""
+    jobs = re.split(r"(?m)^  ([a-z0-9-]+):\n", workflow_text[workflow_text.index("\njobs:\n") :])
+    step = re.compile(r"(?m)^      - name: " + re.escape(PREFETCH_STEP_NAME) + r"\n(?:       [^\n]*\n)+")
+    return {name: step.findall(body) for name, body in zip(jobs[1::2], jobs[2::2])}
+
+
+def prefetch_script(workflow_text: str) -> str:
+    """The run body of the first job's prefetch step as YAML reads it, or "" when there is none."""
+    found = prefetch_steps(workflow_text).get(PREFETCH_JOBS[0])
+    return textwrap.dedent(found[0].split("\n        run: |\n", 1)[1]) if found else ""
 
 
 YAML_QUOTE_END = {'"': re.compile(r'(?:[^"\\]|\\.)*"'), "'": re.compile(r"(?:[^']|'')*'(?!')")}
@@ -3319,6 +3363,314 @@ class RepoHygieneTests(unittest.TestCase):
                 # No text swallows the structure after it.
                 then = text + "      - *x\n"
                 self.assertEqual(yaml_reuse_lines(then), [then.count("\n")])
+
+    def test_full_history_checkouts_fetch_first_under_a_watchdog(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+        checkout = (
+            "\n      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+            "          fetch-depth: 0\n"
+            f"        timeout-minutes: {CHECKOUT_STEP_MINUTES}\n"
+            "        env:\n"
+        )
+        steps = prefetch_steps(workflow)
+        self.assertEqual({job: len(found) for job, found in steps.items() if found}, dict.fromkeys(PREFETCH_JOBS, 1))
+        texts = {steps[job][0] for job in PREFETCH_JOBS}
+        self.assertEqual(len(texts), 1, "the step must be the same in every job")
+        step = texts.pop()
+        self.assertEqual(workflow.count(step + checkout), len(PREFETCH_JOBS))
+        # Only the 10 minute router job checks the full history out without it.
+        self.assertEqual(workflow.count("          fetch-depth: 0\n"), len(PREFETCH_JOBS) + 1)
+        self.assertIn(f"\n        timeout-minutes: {PREFETCH_STEP_MINUTES}\n", step)
+        self.assertIn("$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true;", step)
+        # The settings are for the tests below; no workflow sets one.
+        self.assertIsNone(re.search(r"PREFETCH_[A-Z_]+\"?:|PREFETCH_[A-Z_]+ *=", workflow))
+
+        script = prefetch_script(workflow)
+        self.assertIn(
+            f"\n$stall = {PREFETCH_STALL_SECONDS}; $poll = {PREFETCH_POLL_SECONDS}; "
+            f"$pause = {PREFETCH_PAUSE_SECONDS}; $tries = {PREFETCH_TRIES}\n",
+            script,
+        )
+        # The fetch is anonymous, and nothing that could hold a secret is printed.
+        for word in ("token", "extraheader", "authorization", "environ", "trace2.envvars", "trace2.configparams", "${{"):
+            self.assertNotIn(word, script.lower())
+        self.assertEqual(checkout_bound_problems(workflow), [])
+        self.assertEqual(yaml_reuse_lines(workflow), [])
+
+    def test_the_prefetch_step_limit_holds_one_cut_and_the_slowest_good_checkout(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+        self.assertTrue(prefetch_script(workflow))
+        cut = int(prefetch_cut_bound(PREFETCH_STALL_SECONDS, PREFETCH_POLL_SECONDS, PREFETCH_LOOK_SECONDS))
+        limit = PREFETCH_STEP_MINUTES * 60
+        # One failed try of any length up to the cut, its evidence, the pause, then a good fetch.
+        worst = max(
+            lost + evidence + PREFETCH_PAUSE_SECONDS + good
+            for lost in range(0, cut + 1)
+            for evidence in range(0, PREFETCH_EVIDENCE_SECONDS + 1)
+            for good in (1, 36, CHECKOUT_SLOWEST_GOOD_SECONDS)
+        )
+        self.assertEqual(worst, 1194)
+        self.assertLess(worst, limit)
+        # When every try is cut, the script itself ends the step and says so.
+        all_cut = PREFETCH_TRIES * (cut + PREFETCH_EVIDENCE_SECONDS) + (PREFETCH_TRIES - 1) * PREFETCH_PAUSE_SECONDS
+        self.assertLess(all_cut, limit)
+        limits = workflow_job_timeouts(workflow)
+        for job in PREFETCH_JOBS:
+            self.assertLess(PREFETCH_STEP_MINUTES, limits[job], job)
+
+    def require_pwsh(self) -> None:
+        for tool in ("pwsh", "git"):
+            if not shutil.which(tool):
+                if os.environ.get("GITHUB_ACTIONS") == "true":
+                    self.fail(f"{tool} is missing on the hosted runner")
+                self.skipTest(f"{tool} is not installed")
+
+    def test_the_prefetch_watchdog_cuts_after_the_stall_time_and_never_before(self) -> None:
+        # The script's own Step-PrefetchQuiet on a fake clock, for every timing input of the loop.
+        self.require_pwsh()
+        script = prefetch_script((ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8"))
+        function = re.search(r"(?ms)^function Step-PrefetchQuiet.*?^\}\n", script)
+        self.assertIsNotNone(function)
+        sweep = textwrap.dedent(
+            """
+            $ErrorActionPreference = 'Stop'
+            # Returns when the last look began and ended, or nothing when no look cut within the horizon.
+            function Invoke-Loop($Stall, $Poll, $Look, $Sample, $LastMove, $CpuRate, $Horizon) {
+              $state = @{ Mark = '0'; Cpu = 0.0; Seen = 0.0; Moved = [double]$Look }
+              for ($now = [double]$Look; $now -le $Horizon; $now += $Look) {
+                $now += $Poll
+                $mark = [string][Math]::Min($now + $Sample * $Look, $LastMove)
+                if ((Step-PrefetchQuiet $state $mark ($CpuRate * $now) $now ($now + $Look)) -ge $Stall) { return @($now, ($now + $Look)) }
+              }
+            }
+            $points = 0; $early = 0; $late = 0
+            foreach ($stall in 3, 30, 120) { foreach ($poll in 1, 5, 7) { foreach ($look in 0, 0.5, 1, 10) {
+              foreach ($sample in 0, 1) { foreach ($twelfth in 0..24) {
+                $last = $twelfth * ($poll + $look) / 12
+                $points++
+                $cut = Invoke-Loop $stall $poll $look $sample $last 0 1000
+                if (-not $cut -or $cut[1] - [Math]::Max($last, $look) -gt $stall + 2 * $poll + 4 * $look + 1e-6) { $late++ }
+                elseif ($cut[0] - $last -lt $stall - 1e-6) { $early++ }
+              } }
+              # CPU alone, in ms per second: 1 % of a core and less is a waiting git, more is work.
+              foreach ($rate in 0, 1, 5, 9.9) { $points++; if (-not (Invoke-Loop $stall $poll $look 0 0 $rate 1000)) { $late++ } }
+              foreach ($rate in 20, 100, 1000) { $points++; if (Invoke-Loop $stall $poll $look 0 0 $rate 400) { $early++ } }
+            } } }
+            "points=$points early=$early late=$late"
+            """
+        )
+        # The control counts from the start of the look that saw the movement, which is too soon.
+        too_soon = function.group(0).replace("$State.Moved = $After", "$State.Moved = $Before")
+        self.assertNotEqual(too_soon, function.group(0))
+        results = []
+        with tempfile.TemporaryDirectory() as tmp:
+            for body in (function.group(0), too_soon):
+                path = Path(tmp) / "sweep.ps1"
+                path.write_text(body + sweep, encoding="utf-8")
+                done = subprocess.run(
+                    ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(path)], text=True, capture_output=True, timeout=300
+                )
+                self.assertEqual(done.returncode, 0, done.stderr)
+                results.append(done.stdout.strip())
+        self.assertEqual(results[0], "points=2052 early=0 late=0")
+        self.assertRegex(results[1], r"^points=2052 early=[1-9][0-9]* late=0$")
+
+    def run_prefetch(self, root: Path, upload_pack: str = "", **changes: str) -> tuple[int, str, Path]:
+        """Run the workflow's own step on a small repository. ``upload_pack`` is Python that serves it."""
+        self.require_pwsh()
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+        found = prefetch_steps(workflow).get(PREFETCH_JOBS[0])
+        self.assertTrue(found, "the workflow has no prefetch step")
+        shell = re.search(r"(?m)^        shell: (.+)$", found[0]).group(1)
+
+        env = {name: value for name, value in os.environ.items() if not name.upper().startswith(("GIT_", "PREFETCH_"))}
+        config = root / "global.gitconfig"
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=str(config))
+        bare, source, workspace, temp = (root / name for name in ("bare.git", "source", "workspace", "temp"))
+        lines = [
+            "[user]\n\tname = t\n\temail = t@example.invalid\n",
+            f'[url "{bare.as_uri()}"]\n\tinsteadOf = https://prefetch.invalid/o/r\n',
+        ]
+        if upload_pack:
+            server = root / "upload_pack.py"
+            server.write_text(textwrap.dedent(upload_pack), encoding="utf-8")
+            command = f'\\"{Path(sys.executable).as_posix()}\\" -I \\"{server.as_posix()}\\"'
+            lines.append(f'[remote "origin"]\n\tuploadpack = "{command}"\n')
+        config.write_text("".join(lines), encoding="utf-8")
+
+        def run_git(*args: str) -> str:
+            return subprocess.run(["git", *args], env=env, text=True, capture_output=True, check=True).stdout.strip()
+
+        for folder in (source, workspace, temp):
+            folder.mkdir()
+        run_git("init", "--quiet", "--initial-branch=master", str(source))
+        # More than 100 objects, so that git indexes the pack as it does for the real repository.
+        for number in range(128):
+            (source / f"blob-{number}.bin").write_bytes(os.urandom(16 * 1024))
+        run_git("-C", str(source), "add", ".")
+        run_git("-C", str(source), "commit", "--quiet", "-m", "one")
+        run_git("-C", str(source), "tag", "v1")
+        run_git("-C", str(source), "branch", "side")
+        run_git("-C", str(source), "commit", "--quiet", "--allow-empty", "-m", "two")
+        run_git("clone", "--quiet", "--bare", str(source), str(bare))
+
+        env.update(
+            GITHUB_WORKSPACE=str(workspace),
+            RUNNER_TEMP=str(temp),
+            GITHUB_SERVER_URL="https://prefetch.invalid",
+            GITHUB_REPOSITORY="o/r",
+            GITHUB_SHA=run_git("--git-dir", str(bare), "rev-parse", "master"),
+            PREFETCH_STALL_SECONDS="3",
+            PREFETCH_POLL_SECONDS="1",
+            PREFETCH_PAUSE_SECONDS="0",
+        )
+        env.update(changes)
+        step = root / "step.ps1"
+        step.write_text(prefetch_script(workflow), encoding="utf-8")
+        command_line = [part.replace("{0}", str(step)) for part in shlex.split(shell)]
+        done = subprocess.run(
+            command_line, cwd=workspace, env=env, text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=300
+        )
+        self.assertFalse(list(root.rglob("*.lock")))
+        return done.returncode, done.stdout + done.stderr, workspace
+
+    def assert_prefetched(self, root: Path, workspace: Path) -> None:
+        bare = root / "bare.git"
+        refs = git(bare, "for-each-ref", "--format=%(objectname) %(refname)").stdout
+        self.assertEqual(refs.count("\n"), 3)
+        self.assertEqual(
+            git(workspace, "for-each-ref", "--format=%(objectname) %(refname)").stdout.split("\n"),
+            sorted(refs.replace(" refs/heads/", " refs/remotes/origin/").split("\n"), key=lambda line: line[41:] or "~"),
+        )
+        self.assertEqual(git(workspace, "rev-parse", "HEAD").stdout, git(bare, "rev-parse", "master").stdout)
+        # What the checkout action asks before it keeps the folder.
+        self.assertEqual(git(workspace, "config", "--local", "--get", "remote.origin.url").stdout, "https://prefetch.invalid/o/r\n")
+        self.assertEqual(git(workspace, "symbolic-ref", "--quiet", "HEAD", check=False).returncode, 1)
+        self.assertEqual(git(workspace, "status", "--porcelain").stdout, "")
+        for command in (("submodule", "status"), ("clean", "-ffdx"), ("reset", "--hard", "HEAD")):
+            git(workspace, *command)
+
+    def test_the_prefetch_step_fetches_every_branch_and_tag(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp).resolve()
+            code, output, workspace = self.run_prefetch(root)
+            self.assertEqual(code, 0, output)
+            self.assertEqual(output.count(" fetched in "), 1, output)
+            self.assertNotIn("evidence", output)
+            self.assert_prefetched(root, workspace)
+
+    def test_a_prefetch_that_fetched_nothing_fails_the_step(self) -> None:
+        refuse = "import sys\nsys.exit(1)\n"
+        no_try = "no try of 3 fetched the history"
+        for label, upload_pack, changes, failed_tries, reason in (
+            ("the server refuses", refuse, {}, PREFETCH_TRIES, no_try),
+            ("the commit does not exist", "", {"GITHUB_SHA": "1" * 40}, PREFETCH_TRIES, no_try),
+            # The branches arrive, but there is nothing to check out.
+            ("no commit is named", "", {"GITHUB_SHA": ""}, 0, "non-zero exit code"),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                code, output, _ = self.run_prefetch(Path(tmp).resolve(), upload_pack, **changes)
+                self.assertNotEqual(code, 0, output)
+                self.assertIn(reason, output)
+                self.assertEqual(len(re.findall(r"try \d failed with code [1-9]", output)), failed_tries, output)
+
+    def test_the_prefetch_step_cuts_a_hung_fetch_and_leaves_other_git_processes_alone(self) -> None:
+        # Each hung server holds a connection to this test, so its end is seen here. The other git is
+        # busy all the time: it must neither be stopped nor keep the watchdog from seeing the stall.
+        with (
+            tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp,
+            socket.create_server(("127.0.0.1", 0)) as listener,
+        ):
+            root = Path(tmp).resolve()
+            hang = f"""
+                import socket, time
+                held = socket.create_connection(("127.0.0.1", {listener.getsockname()[1]}))
+                time.sleep(600)
+                """
+            other = subprocess.Popen(
+                ["git", "hash-object", "--stdin"], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+            )
+            stop = threading.Event()
+
+            def feed() -> None:
+                while not stop.is_set():
+                    other.stdin.write(b"\0" * (4 << 20))
+                    stop.wait(0.02)
+
+            feeder = threading.Thread(target=feed, daemon=True)
+            feeder.start()
+            try:
+                code, output, _ = self.run_prefetch(root, hang)
+                survived = other.poll() is None and feeder.is_alive()
+            finally:
+                stop.set()
+                feeder.join(30)
+                hashed = other.communicate(timeout=30)[0]
+            self.assertNotEqual(code, 0, output)
+            cuts = [int(seconds) for seconds in re.findall(r"try \d cut after (\d+) s, nothing moved for", output)]
+            self.assertEqual(len(cuts), PREFETCH_TRIES, output)
+            self.assertGreaterEqual(min(cuts), 3)
+            groups = re.findall(r"(?s)::group::checkout prefetch try \d evidence\n(.*?)::endgroup::", output)
+            self.assertEqual(len(groups), PREFETCH_TRIES, output)
+            for group in groups:
+                self.assertIn("process: pid ", group)
+                self.assertIn("trace2: ", group)
+            self.assertIn("no try of 3 fetched the history", output)
+            self.assertTrue(survived, "a git process outside the tree of the fetch was stopped")
+            self.assertEqual(other.returncode, 0)
+            self.assertRegex(hashed, rb"^[0-9a-f]{40}")
+            listener.settimeout(5)
+            for _ in range(PREFETCH_TRIES):
+                with listener.accept()[0] as held:
+                    held.settimeout(10)
+                    try:
+                        self.assertEqual(held.recv(1), b"", "a hung server is still running")
+                    except ConnectionResetError:
+                        pass  # it was stopped
+
+    def test_the_prefetch_step_recovers_after_a_hung_try(self) -> None:
+        # The first server leaves a lock and a part of a pack behind and hangs; the second one serves.
+        serve_second = """
+            import pathlib, subprocess, sys, time
+            root = pathlib.Path(__file__).parent
+            if not (root / "hung").exists():
+                (root / "hung").touch()
+                (root / "workspace/.git/shallow.lock").touch()
+                (root / "workspace/.git/objects/pack").mkdir(exist_ok=True)
+                (root / "workspace/.git/objects/pack/tmp_pack_left").write_bytes(b"x")
+                time.sleep(600)
+            sys.exit(subprocess.call(["git", "upload-pack", sys.argv[-1]]))
+            """
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp).resolve()
+            code, output, workspace = self.run_prefetch(root, serve_second)
+            self.assertEqual(code, 0, output)
+            self.assertRegex(output, r"(?s)try 1 cut after \d+ s, nothing moved for .*process: pid .*try 2 fetched in ")
+            self.assertRegex(output, r"pack file: tmp_pack_left 1 bytes")
+            self.assertEqual(list((workspace / ".git" / "objects").rglob("tmp_*")), [])
+            self.assert_prefetched(root, workspace)
+
+    def test_the_prefetch_step_never_cuts_a_slow_fetch_that_moves(self) -> None:
+        relay = """
+            import subprocess, sys, time
+            real = subprocess.Popen(["git", "upload-pack", sys.argv[-1]], stdout=subprocess.PIPE)
+            while chunk := real.stdout.read1(16384):
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+                time.sleep(0.15)
+            sys.exit(real.wait())
+            """
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp).resolve()
+            code, output, workspace = self.run_prefetch(root, relay)
+            self.assertEqual(code, 0, output)
+            self.assertNotIn(" cut after ", output)
+            fetched = re.findall(r"try (\d) fetched in (\d+) s", output)
+            self.assertEqual([number for number, _ in fetched], ["1"], output)
+            self.assertGreater(int(fetched[0][1]), 3 * 3, "the fetch must outlast three stall windows")
+            self.assert_prefetched(root, workspace)
 
     def test_linuxdeploy_downloads_are_fixed_and_checksum_verified(self) -> None:
         workflow_dir = ROOT / ".github" / "workflows"
