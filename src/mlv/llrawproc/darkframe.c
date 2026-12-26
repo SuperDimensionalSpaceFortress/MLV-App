@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (C) 2018 Bouncyball
  *
  * This program is free software; you can redistribute it and/or
@@ -50,21 +50,51 @@ static void df_bump_version(mlvObject_t * video)
     video->llrawproc->dark_frame_version = df_next_version(video->llrawproc->dark_frame_version);
 }
 
-static void df_set_loaded_filename(mlvObject_t * video, const char * filename)
+static void df_free_copy(dark_frame_copy_t * copy)
 {
-    if (!video || !video->llrawproc) return;
+    free(copy->data);
+    free(copy->filename);
+    memset(copy, 0, sizeof(*copy));
+}
 
-    free(video->llrawproc->dark_frame_loaded_filename);
-    video->llrawproc->dark_frame_loaded_filename = NULL;
-
-    if (!filename) return;
-
-    const size_t filename_size = strlen(filename);
-    video->llrawproc->dark_frame_loaded_filename = calloc(filename_size + 1, 1);
-    if (video->llrawproc->dark_frame_loaded_filename)
+/* buffers of a loaded dark frame; filename is NULL for the internal one. Returns 0 only when everything is allocated */
+static int df_alloc_copy(dark_frame_copy_t * copy, uint32_t size, const char * filename)
+{
+    copy->size = size;
+    copy->data = calloc(size + 4, 1);
+    if (filename) copy->filename = calloc(strlen(filename) + 1, 1);
+    if (!copy->data || (filename && !copy->filename))
     {
-        memcpy(video->llrawproc->dark_frame_loaded_filename, filename, filename_size);
+        df_free_copy(copy);
+        return 1;
     }
+    if (filename) memcpy(copy->filename, filename, strlen(filename));
+    return 0;
+}
+
+/* make a loaded dark frame the active one; the buffers move and copy is left empty */
+static void df_install(mlvObject_t * video, dark_frame_copy_t * copy)
+{
+    df_free(video);
+    video->llrawproc->dark_frame_hdr = copy->hdr;
+    video->llrawproc->dark_frame_size = copy->size;
+    video->llrawproc->dark_frame_data = copy->data;
+    video->llrawproc->dark_frame_loaded_mode = copy->mode;
+    video->llrawproc->dark_frame_loaded_filename = copy->filename;
+    memset(copy, 0, sizeof(*copy));
+    video->llrawproc->dark_frame_load_failed = 0;
+    df_bump_version(video);
+}
+
+/* the active data is the external dark frame of the configured file */
+static int df_active_is_configured_file(const llrawprocObject_t * llrawproc)
+{
+    return llrawproc->dark_frame_data
+        && llrawproc->dark_frame_size != 0
+        && llrawproc->dark_frame_loaded_mode == DF_EXT
+        && llrawproc->dark_frame_filename
+        && llrawproc->dark_frame_loaded_filename
+        && strcmp(llrawproc->dark_frame_filename, llrawproc->dark_frame_loaded_filename) == 0;
 }
 
 static int df_loaded_matches_request(const mlvObject_t * video)
@@ -77,15 +107,23 @@ static int df_loaded_matches_request(const mlvObject_t * video)
     switch (llrawproc->dark_frame)
     {
         case DF_EXT:
-            return llrawproc->dark_frame_loaded_mode == DF_EXT
-                && llrawproc->dark_frame_filename
-                && llrawproc->dark_frame_loaded_filename
-                && strcmp(llrawproc->dark_frame_filename, llrawproc->dark_frame_loaded_filename) == 0;
+            return df_active_is_configured_file(llrawproc);
         case DF_INT:
             return llrawproc->dark_frame_loaded_mode == DF_INT;
         default:
             return 0;
     }
+}
+
+int df_standby_matches(const mlvObject_t * video, const char * df_filename)
+{
+    const dark_frame_copy_t * standby = &video->llrawproc->dark_frame_standby;
+    return standby->data && df_filename && strcmp(standby->filename, df_filename) == 0;
+}
+
+void df_free_standby(mlvObject_t * video)
+{
+    df_free_copy(&video->llrawproc->dark_frame_standby);
 }
 
 /* unload the darkframe mlv */
@@ -132,11 +170,18 @@ static void df_unload( mlvObject_t* df_mlv )
     pthread_mutex_destroy(&df_mlv->llrawproc_worker_mutex);
 }
 
-/* load dark frame from external averaged MLV file */
-static int df_load_ext(mlvObject_t * video, char * error_message)
+/* the packed samples of a width x height frame are not all there, or have no usable bit depth */
+static int df_not_decodable(uint64_t packed_size, uint32_t width, uint32_t height, uint32_t bits_per_pixel)
+{
+    return bits_per_pixel == 0 || bits_per_pixel > 16 || width == 0 || height == 0
+        || packed_size < (uint64_t)width * height * bits_per_pixel / 8;
+}
+
+/* load dark frame from external averaged MLV file into loaded, which must be empty; video->llrawproc is not touched */
+static int df_load_ext(const mlvObject_t * video, char * df_filename, dark_frame_copy_t * loaded, char * error_message)
 {
     /* If file name is not set return error */
-    if(!video->llrawproc->dark_frame_filename) return 1;
+    if(!df_filename) return 1;
     /* Parse dark frame MLV */
     mlvObject_t df_mlv = { 0 };
     pthread_mutex_init(&df_mlv.g_mutexFind, NULL);
@@ -145,7 +190,7 @@ static int df_load_ext(mlvObject_t * video, char * error_message)
     pthread_mutex_init(&df_mlv.llrawproc_mutex, NULL);
     pthread_mutex_init(&df_mlv.llrawproc_worker_mutex, NULL);
     char err_msg[256] = { 0 };
-    int ret = openMlvClip(&df_mlv, video->llrawproc->dark_frame_filename, 2, err_msg);
+    int ret = openMlvClip(&df_mlv, df_filename, 2, err_msg);
     if(ret != 0)
     {
 #ifndef STDOUT_SILENT
@@ -159,7 +204,7 @@ static int df_load_ext(mlvObject_t * video, char * error_message)
     /* if lossless MLV return error */
     if(df_mlv.MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)
     {
-        sprintf(err_msg, "Can not use lossless MLV as a dark frame:\n\n%s", video->llrawproc->dark_frame_filename);
+        snprintf(err_msg, sizeof(err_msg), "Can not use lossless MLV as a dark frame:\n\n%s", df_filename);
 #ifndef STDOUT_SILENT
         printf("DF: %s\n", err_msg);
 #endif
@@ -171,7 +216,7 @@ static int df_load_ext(mlvObject_t * video, char * error_message)
     /* if resolution mismatch detected */
     if( (df_mlv.RAWI.xRes != video->RAWI.xRes) || (df_mlv.RAWI.yRes != video->RAWI.yRes) )
     {
-        sprintf(err_msg, "Video clip and dark frame resolutions have not matched:\n\n%s", video->llrawproc->dark_frame_filename);
+        snprintf(err_msg, sizeof(err_msg), "Video clip and dark frame resolutions have not matched:\n\n%s", df_filename);
 #ifndef STDOUT_SILENT
         printf("DF: %s\n", err_msg);
 #endif
@@ -183,7 +228,7 @@ static int df_load_ext(mlvObject_t * video, char * error_message)
     /* if MLV has more than one frame just show the warning */
     if( df_mlv.MLVI.videoFrameCount > 1 )
     {
-        sprintf(err_msg, "For proper use as a dark frame all frames of this MLV have to be averaged first:\n\n%s", video->llrawproc->dark_frame_filename);
+        snprintf(err_msg, sizeof(err_msg), "For proper use as a dark frame all frames of this MLV have to be averaged first:\n\n%s", df_filename);
 #ifndef STDOUT_SILENT
         printf("DF: %s\n", err_msg);
 #endif
@@ -192,22 +237,9 @@ static int df_load_ext(mlvObject_t * video, char * error_message)
 
     /* Allocate dark frame data buffer */
     uint8_t * df_packed_buf = calloc(df_mlv.video_index[0].frame_size, 1);
-    if(!df_packed_buf)
+    if(!df_packed_buf || df_alloc_copy(loaded, df_mlv.RAWI.xRes * df_mlv.RAWI.yRes * 2, df_filename) != 0)
     {
-        sprintf(err_msg, "Packed buffer allocation error");
-#ifndef STDOUT_SILENT
-        printf("DF: %s\n", err_msg);
-#endif
-        if(error_message != NULL) strcpy(error_message, err_msg);
-        /* Close darkframe MLV */
-        df_unload( &df_mlv );
-        return 1;
-    }
-    /* Load dark frame data to the allocated buffer */
-    file_set_pos(df_mlv.file[0], df_mlv.video_index[0].frame_offset, SEEK_SET);
-    if ( fread(df_packed_buf, df_mlv.video_index[0].frame_size, 1, df_mlv.file[0]) != 1 )
-    {
-        sprintf(err_msg, "Could not read dark frame from the file:\n\n%s", video->llrawproc->dark_frame_filename);
+        snprintf(err_msg, sizeof(err_msg), "Dark frame buffer allocation error");
 #ifndef STDOUT_SILENT
         printf("DF: %s\n", err_msg);
 #endif
@@ -217,39 +249,49 @@ static int df_load_ext(mlvObject_t * video, char * error_message)
         df_unload( &df_mlv );
         return 1;
     }
-    /* Free all data related to the dark frame if needed */
-    df_free(video);
+    /* Load dark frame data to the allocated buffer */
+    file_set_pos(df_mlv.file[0], df_mlv.video_index[0].frame_offset, SEEK_SET);
+    if ( df_not_decodable(df_mlv.video_index[0].frame_size, df_mlv.RAWI.xRes, df_mlv.RAWI.yRes, df_mlv.RAWI.raw_info.bits_per_pixel)
+      || fread(df_packed_buf, df_mlv.video_index[0].frame_size, 1, df_mlv.file[0]) != 1 )
+    {
+        snprintf(err_msg, sizeof(err_msg), "Could not read dark frame from the file:\n\n%s", df_filename);
+#ifndef STDOUT_SILENT
+        printf("DF: %s\n", err_msg);
+#endif
+        if(error_message != NULL) strcpy(error_message, err_msg);
+        free(df_packed_buf);
+        df_free_copy(loaded);
+        /* Close darkframe MLV */
+        df_unload( &df_mlv );
+        return 1;
+    }
     /* Fill DARK block header */
-    memcpy(&video->llrawproc->dark_frame_hdr.blockType, "DARK", 4);
-    video->llrawproc->dark_frame_hdr.blockSize = sizeof(mlv_dark_hdr_t) + df_mlv.video_index[0].frame_size;
-    video->llrawproc->dark_frame_hdr.timestamp = 0xFFFFFFFFFFFFFFFF;
-    video->llrawproc->dark_frame_hdr.samplesAveraged = MAX(df_mlv.VIDF.frameNumber + 1, df_mlv.MLVI.videoFrameCount);
-    video->llrawproc->dark_frame_hdr.cameraModel = df_mlv.IDNT.cameraModel;
-    video->llrawproc->dark_frame_hdr.xRes = df_mlv.RAWI.xRes;
-    video->llrawproc->dark_frame_hdr.yRes = df_mlv.RAWI.yRes;
-    video->llrawproc->dark_frame_hdr.rawWidth = df_mlv.RAWI.raw_info.width;
-    video->llrawproc->dark_frame_hdr.rawHeight = df_mlv.RAWI.raw_info.height;
-    video->llrawproc->dark_frame_hdr.bits_per_pixel = df_mlv.RAWI.raw_info.bits_per_pixel;
-    video->llrawproc->dark_frame_hdr.black_level = df_mlv.RAWI.raw_info.black_level;
-    video->llrawproc->dark_frame_hdr.white_level = df_mlv.RAWI.raw_info.white_level;
-    video->llrawproc->dark_frame_hdr.sourceFpsNom = df_mlv.MLVI.sourceFpsNom;
-    video->llrawproc->dark_frame_hdr.sourceFpsDenom = df_mlv.MLVI.sourceFpsDenom;
-    video->llrawproc->dark_frame_hdr.isoMode = df_mlv.EXPO.isoMode;
-    video->llrawproc->dark_frame_hdr.isoValue = df_mlv.EXPO.isoValue;
-    video->llrawproc->dark_frame_hdr.isoAnalog = df_mlv.EXPO.isoAnalog;
-    video->llrawproc->dark_frame_hdr.digitalGain = df_mlv.EXPO.digitalGain;
-    video->llrawproc->dark_frame_hdr.shutterValue = df_mlv.EXPO.shutterValue;
-    video->llrawproc->dark_frame_hdr.binning_x = df_mlv.RAWC.binning_x;
-    video->llrawproc->dark_frame_hdr.skipping_x = df_mlv.RAWC.skipping_x;
-    video->llrawproc->dark_frame_hdr.binning_y = df_mlv.RAWC.binning_y;
-    video->llrawproc->dark_frame_hdr.skipping_y = df_mlv.RAWC.skipping_y;
-    /* Allocate the dark frame 16bit buffer */
-    video->llrawproc->dark_frame_size = df_mlv.RAWI.xRes * df_mlv.RAWI.yRes * 2;
-    video->llrawproc->dark_frame_data = calloc(video->llrawproc->dark_frame_size + 4, 1);
-    dng_unpack_image_bits(video->llrawproc->dark_frame_data, (uint16_t*)df_packed_buf, df_mlv.RAWI.xRes, df_mlv.RAWI.yRes, df_mlv.RAWI.raw_info.bits_per_pixel);
-    video->llrawproc->dark_frame_loaded_mode = DF_EXT;
-    df_set_loaded_filename(video, video->llrawproc->dark_frame_filename);
-    df_bump_version(video);
+    memcpy(&loaded->hdr.blockType, "DARK", 4);
+    loaded->hdr.blockSize = sizeof(mlv_dark_hdr_t) + df_mlv.video_index[0].frame_size;
+    loaded->hdr.timestamp = 0xFFFFFFFFFFFFFFFF;
+    loaded->hdr.samplesAveraged = MAX(df_mlv.VIDF.frameNumber + 1, df_mlv.MLVI.videoFrameCount);
+    loaded->hdr.cameraModel = df_mlv.IDNT.cameraModel;
+    loaded->hdr.xRes = df_mlv.RAWI.xRes;
+    loaded->hdr.yRes = df_mlv.RAWI.yRes;
+    loaded->hdr.rawWidth = df_mlv.RAWI.raw_info.width;
+    loaded->hdr.rawHeight = df_mlv.RAWI.raw_info.height;
+    loaded->hdr.bits_per_pixel = df_mlv.RAWI.raw_info.bits_per_pixel;
+    loaded->hdr.black_level = df_mlv.RAWI.raw_info.black_level;
+    loaded->hdr.white_level = df_mlv.RAWI.raw_info.white_level;
+    loaded->hdr.sourceFpsNom = df_mlv.MLVI.sourceFpsNom;
+    loaded->hdr.sourceFpsDenom = df_mlv.MLVI.sourceFpsDenom;
+    loaded->hdr.isoMode = df_mlv.EXPO.isoMode;
+    loaded->hdr.isoValue = df_mlv.EXPO.isoValue;
+    loaded->hdr.isoAnalog = df_mlv.EXPO.isoAnalog;
+    loaded->hdr.digitalGain = df_mlv.EXPO.digitalGain;
+    loaded->hdr.shutterValue = df_mlv.EXPO.shutterValue;
+    loaded->hdr.binning_x = df_mlv.RAWC.binning_x;
+    loaded->hdr.skipping_x = df_mlv.RAWC.skipping_x;
+    loaded->hdr.binning_y = df_mlv.RAWC.binning_y;
+    loaded->hdr.skipping_y = df_mlv.RAWC.skipping_y;
+    /* Unpack to the dark frame 16bit buffer */
+    dng_unpack_image_bits(loaded->data, (uint16_t*)df_packed_buf, df_mlv.RAWI.xRes, df_mlv.RAWI.yRes, df_mlv.RAWI.raw_info.bits_per_pixel);
+    loaded->mode = DF_EXT;
 #ifndef STDOUT_SILENT
     printf("DF: initialized Ext mode\n");
 #endif
@@ -261,42 +303,40 @@ static int df_load_ext(mlvObject_t * video, char * error_message)
     return 0;
 }
 
-/* load dark frame from current MLVs internal DARK block header */
-static int df_load_int(mlvObject_t * video)
+/* load dark frame from current MLVs internal DARK block into loaded, which must be empty; video->llrawproc is not touched.
+ * One of another size than the clip loads, and the subtraction skips it: unchanged (DARKFRAME-INT-SIZE-MISMATCH-SILENT-1) */
+static int df_load_int(mlvObject_t * video, dark_frame_copy_t * loaded)
 {
     /* if DARK block is not found return error */
     if(!video->DARK.blockType[0]) return 1;
     /* Allocate dark frame data buffer */
     size_t df_packed_size = video->DARK.blockSize - sizeof(mlv_dark_hdr_t);
     uint8_t * df_packed_buf = calloc(df_packed_size, 1);
-    if(!df_packed_buf)
+    if(!df_packed_buf || df_alloc_copy(loaded, video->DARK.xRes * video->DARK.yRes * 2, NULL) != 0)
     {
 #ifndef STDOUT_SILENT
-        printf("DF: packed buffer allocation error\n");
-#endif
-        return 1;
-    }
-    /* Load dark frame data to the allocated buffer */
-    file_set_pos(video->file[0], video->dark_frame_offset, SEEK_SET);
-    if ( fread(df_packed_buf, df_packed_size, 1, video->file[0]) != 1 )
-    {
-#ifndef STDOUT_SILENT
-        printf("DF: could not read frame: %s\n", video->llrawproc->dark_frame_filename);
+        printf("DF: dark frame buffer allocation error\n");
 #endif
         free(df_packed_buf);
         return 1;
     }
-    /* Free all data related to the dark frame if needed */
-    df_free(video);
+    /* Load dark frame data to the allocated buffer */
+    file_set_pos(video->file[0], video->dark_frame_offset, SEEK_SET);
+    if ( df_not_decodable(df_packed_size, video->DARK.xRes, video->DARK.yRes, video->DARK.bits_per_pixel)
+      || fread(df_packed_buf, df_packed_size, 1, video->file[0]) != 1 )
+    {
+#ifndef STDOUT_SILENT
+        printf("DF: could not read the internal dark frame\n");
+#endif
+        free(df_packed_buf);
+        df_free_copy(loaded);
+        return 1;
+    }
     /* Copy DARK block header */
-    memcpy(&video->llrawproc->dark_frame_hdr, &video->DARK, sizeof(mlv_dark_hdr_t));
-    /* Allocate the dark frame 16bit buffer */
-    video->llrawproc->dark_frame_size = video->DARK.xRes * video->DARK.yRes * 2;
-    video->llrawproc->dark_frame_data = calloc(video->llrawproc->dark_frame_size + 4, 1);
-    dng_unpack_image_bits(video->llrawproc->dark_frame_data, (uint16_t*)df_packed_buf, video->DARK.xRes, video->DARK.yRes, video->DARK.bits_per_pixel);
-    video->llrawproc->dark_frame_loaded_mode = DF_INT;
-    df_set_loaded_filename(video, NULL);
-    df_bump_version(video);
+    memcpy(&loaded->hdr, &video->DARK, sizeof(mlv_dark_hdr_t));
+    /* Unpack to the dark frame 16bit buffer */
+    dng_unpack_image_bits(loaded->data, (uint16_t*)df_packed_buf, video->DARK.xRes, video->DARK.yRes, video->DARK.bits_per_pixel);
+    loaded->mode = DF_INT;
 #ifndef STDOUT_SILENT
     printf("DF: initialized Int mode\n");
 #endif
@@ -370,35 +410,96 @@ void df_subtract_snapshot(const uint16_t * dark_frame_data,
     }
 }
 
-/* validate external dark frame file */
+/* validate external dark frame file. Takes llrawproc_mutex itself, only after the file is read. A valid file waits in
+ * the standby slot until its name is set; the correction in use stays. */
 int df_validate(mlvObject_t * video, char * df_filename, char * error_message)
 {
-    df_init_filename(video, df_filename);
-    int ret = df_load_ext(video, error_message);
-    df_free_filename(video);
-    df_free(video);
+    dark_frame_copy_t loaded = { 0 };
+    int ret = df_load_ext(video, df_filename, &loaded, error_message);
+
+    pthread_mutex_lock(&video->llrawproc_mutex);
+    df_free_standby(video);
+    if(ret == 0)
+    {
+        video->llrawproc->dark_frame_standby = loaded;
+    }
+    else
+    {
+        df_free_filename(video);
+        df_free(video);
+    }
+    pthread_mutex_unlock(&video->llrawproc_mutex);
 
     return ret;
 }
 
-/* process DF modes: Off, Ext or Int, if Off just free all DF data */
+/* process DF modes: Off, Ext or Int, if Off just free all DF data. Returns a DF_INIT_* value; llrawproc_mutex is held.
+ * A failure is logged once, until a load succeeds (df_install) or the dark frame is set again (llrawproc.c). */
 int df_init(mlvObject_t * video)
 {
-    switch(video->llrawproc->dark_frame)
+    llrawprocObject_t * llrawproc = video->llrawproc;
+    dark_frame_copy_t loaded = { 0 };
+    int ret;
+
+    switch(llrawproc->dark_frame)
     {
         case DF_EXT:
-            if( df_loaded_matches_request(video) ) return 0;
-            return df_load_ext(video, NULL);
+            if( !llrawproc->dark_frame_filename ) return DF_INIT_NOTHING;
+            if( df_loaded_matches_request(video) ) return DF_INIT_LOADED;
+            if( df_standby_matches(video, llrawproc->dark_frame_filename) )
+            {
+                df_install(video, &llrawproc->dark_frame_standby);
+                return DF_INIT_LOADED;
+            }
+            ret = df_load_ext(video, llrawproc->dark_frame_filename, &loaded, NULL);
+            break;
         case DF_INT:
-            if( df_loaded_matches_request(video) ) return 0;
-            return df_load_int(video);
+            if( df_loaded_matches_request(video) ) return DF_INIT_LOADED;
+            if( !video->DARK.blockType[0] ) return DF_INIT_NOTHING;
+            ret = df_load_int(video, &loaded);
+            break;
         default:
-            df_free(video);
-            return 1; // DF mode = Off
+            df_park(video);
+            return DF_INIT_NOTHING; // DF mode = Off
     }
+
+    if( ret == 0 )
+    {
+        df_install(video, &loaded);
+        return DF_INIT_LOADED;
+    }
+
+    if( !llrawproc->dark_frame_load_failed )
+    {
+        llrawproc->dark_frame_load_failed = 1;
+        fprintf(stderr, "DF: the dark frame could not be loaded, frames are not corrected: %s\n",
+                llrawproc->dark_frame == DF_EXT ? llrawproc->dark_frame_filename : "internal dark frame of the clip");
+    }
+    return DF_INIT_FAILED;
 }
 
-/* free all DF data */
+/* dark frame switched off: keep the configured file's data for the next time it is switched on, free all else. A copy
+ * already in the slot is newer (a validation puts it there) and stays. */
+void df_park(mlvObject_t * video)
+{
+    llrawprocObject_t * llrawproc = video->llrawproc;
+    if( !llrawproc->dark_frame_standby.data && df_active_is_configured_file(llrawproc) )
+    {
+        dark_frame_copy_t * standby = &llrawproc->dark_frame_standby;
+        standby->hdr = llrawproc->dark_frame_hdr;
+        standby->size = llrawproc->dark_frame_size;
+        standby->data = llrawproc->dark_frame_data;
+        standby->mode = llrawproc->dark_frame_loaded_mode;
+        standby->filename = llrawproc->dark_frame_loaded_filename;
+        llrawproc->dark_frame_data = NULL;
+        llrawproc->dark_frame_size = 0;
+        memset(&llrawproc->dark_frame_hdr, 0, sizeof(mlv_dark_hdr_t));
+        llrawproc->dark_frame_loaded_filename = NULL;
+    }
+    df_free(video);
+}
+
+/* free all data of the active dark frame */
 void df_free(mlvObject_t * video)
 {
     const int had_state = video->llrawproc->dark_frame_data
@@ -415,7 +516,8 @@ void df_free(mlvObject_t * video)
         video->llrawproc->dark_frame_size = 0;
         memset(&video->llrawproc->dark_frame_hdr, 0, sizeof(mlv_dark_hdr_t));
     }
-    df_set_loaded_filename(video, NULL);
+    free(video->llrawproc->dark_frame_loaded_filename);
+    video->llrawproc->dark_frame_loaded_filename = NULL;
     video->llrawproc->dark_frame_loaded_mode = DF_OFF;
     if (had_state) df_bump_version(video);
 }

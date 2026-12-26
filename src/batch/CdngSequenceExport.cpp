@@ -177,9 +177,16 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
         return result;
     }
 
+    /* A dark frame that does not load refuses the frames below (not of a pass-through export, which uses none), and then
+     * the WAV must not replace one of an earlier export: it is written after the loop, if a frame was exported. */
+    const bool darkFrameMissing = codecProfile != CODEC_CDNG_FAST && llrpPrepareDarkFrameForExport( mlvObject ) < 0;
+    const QString darkFrameReason =
+        QStringLiteral(": the dark frame could not be loaded; switch it off to export without it");
+
     /* --- Export WAV audio if requested --- */
-    if( doesMlvHaveAudio( mlvObject ) && audioExport )
+    const auto exportWav = [&]()
     {
+        if( !doesMlvHaveAudio( mlvObject ) || !audioExport ) return;
         QString wavFileName = pathName;
         if( codecOption == CODEC_CNDG_DEFAULT )
             wavFileName = wavFileName + QStringLiteral("/%1.wav").arg( clipBaseName );
@@ -194,7 +201,8 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
 #else
         writeMlvAudioToWaveCut( mlvObject, wavFileName.toLatin1().data(), cutIn, cutOut );
 #endif
-    }
+    };
+    if( !darkFrameMissing ) exportWav();
 
     /* --- Compute pixel aspect ratio from stretch factors --- */
     int32_t picAR[4] = { 0 };
@@ -265,6 +273,7 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
     /* --- Frame export loop (cutIn/cutOut are 1-based) --- */
     int totalFrames = cutOut - cutIn + 1;
     bool aborted = false;
+    bool darkFrameRefused = false;
     uint64_t lastReportedGpuVramBytes = 0;
     bool hasReportedGpuVramBytes = false;
     const bool usePayloadHandoff = cdngPayloadHandoffEnabled();
@@ -331,6 +340,7 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
         QByteArray propertiesBytes = properties_fn.toLatin1();
 #endif
         int saveErr = 0;
+        llrpResetLastRunTimingForCurrentThread(); /* a pass-through frame runs no llrawproc: no reason of an earlier frame */
         if( useAsyncWriter )
         {
             saveErr = saveDngFrameViaAsyncPayloadWriter( payloadWriter,
@@ -354,8 +364,10 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
         }
         if( saveErr )
         {
+            const QString reason = llrpDarkFrameLoadFailedForCurrentThread() ? darkFrameReason : QString();
+            if( !reason.isEmpty() ) darkFrameRefused = true;
             /* Frame save failed — BatchPrompts decides skip-or-abort */
-            if( BatchPrompts::shouldSkipFrame( clipBaseName, frame, filePathNr ) )
+            if( BatchPrompts::shouldSkipFrame( clipBaseName, frame, filePathNr + reason ) )
             {
                 result.framesSkipped++;
                 continue;
@@ -364,7 +376,7 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
             {
                 result.success = false;
                 result.errorMessage = QStringLiteral("saveDngFrame failed for frame %1 (%2)")
-                    .arg( frame ).arg( filePathNr );
+                    .arg( frame ).arg( filePathNr ) + reason;
                 aborted = true;
                 break;
             }
@@ -458,10 +470,17 @@ ProcessResult CdngSequenceExport::exportCdngSequence(
     /* Free DNG struct */
     freeDngObject( cinemaDng );
 
+    if( darkFrameMissing && result.framesExported > 0 ) exportWav();
+
     if( !aborted )
     {
         result.success = ( result.framesSkipped == 0 )
                          || BatchContext::skipErrors();
+        if( darkFrameRefused && result.framesExported == 0 ) /* every frame was skipped: nothing was exported */
+        {
+            result.success = false;
+            result.errorMessage = QStringLiteral("no frame exported") + darkFrameReason;
+        }
     }
     result.elapsedSeconds = timer.elapsed() / 1000.0;
     return result;

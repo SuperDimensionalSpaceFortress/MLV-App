@@ -539,10 +539,10 @@ TEST(ExportRenderedLookAssistWiring, APreEncodeFailureSamplesTheFlagAfterItsLine
     const QString helper = batchRunnerFunction(QStringLiteral("int renderedPreEncodeExit("));
     ASSERT_FALSE(helper.isEmpty());
     ASSERT_TRUE(preEncodeExitSamplesAroundTheLine(helper));
-    // Every failure exit between the analysis and the frame loop goes through it (six: an analysis exception (r6
-    // adversary A3), an unsupported receipt grade stage (INAPP-BATCH-SPLIT-B-RUNNER-1 r7), plan, partial reservation or
-    // invocation, spawn, buffers).
-    ASSERT_EQ(6, countOccurrences(renderedBody(), QStringLiteral("return renderedPreEncodeExit(")));
+    // Every failure exit between the analysis and the frame loop goes through it (seven: an analysis exception (r6
+    // adversary A3), an unsupported receipt grade stage (INAPP-BATCH-SPLIT-B-RUNNER-1 r7), a dark frame that does not
+    // load, plan, partial reservation or invocation, spawn, buffers).
+    ASSERT_EQ(7,countOccurrences(renderedBody(), QStringLiteral("return renderedPreEncodeExit(")));
     // The predicate catches the r2 shape (one sample, before the line) and a dead second sample.
     QString oneSample = helper;
     oneSample.replace(QStringLiteral("BatchLogger::err( failureLine );"), QStringLiteral("BatchLogger::err( failureLine ); return failureCode;"));

@@ -12004,7 +12004,17 @@ int saveMlvHeaders(mlvObject_t * video, FILE * output_mlv, int export_audio, int
     if(video->INFO.blockType[0] && video->INFO_STRING[0]) mlv_headers_size += video->INFO.blockSize;
     if(video->llrawproc->dark_frame && export_mode < MLV_AVERAGED_FRAME) // if normal MLV export specified and dark frame exists
     {
-        df_init(video);
+        pthread_mutex_lock(&video->llrawproc_mutex);
+        const int dark_frame_missing = df_init(video);
+        pthread_mutex_unlock(&video->llrawproc_mutex);
+        if(dark_frame_missing)
+        {
+            snprintf(error_message, 256, "The dark frame could not be loaded. Switch it off to export without it:  %.150s",
+                     video->llrawproc->dark_frame == 2 ? "internal dark frame of the clip"
+                     : video->llrawproc->dark_frame_filename ? video->llrawproc->dark_frame_filename : "no file chosen");
+            DEBUG( printf("\n%s\n", error_message); )
+            return 1;
+        }
         DEBUG( printf("Block Size = %u, DF Size = %u, Export Mode = %u, Filename = %s\n", video->llrawproc->dark_frame_hdr.blockSize, video->llrawproc->dark_frame_size, export_mode, video->llrawproc->dark_frame_filename); )
         DEBUG( printf("Headers Size += %u\n", video->llrawproc->dark_frame_hdr.blockSize); )
         mlv_headers_size += video->llrawproc->dark_frame_hdr.blockSize;

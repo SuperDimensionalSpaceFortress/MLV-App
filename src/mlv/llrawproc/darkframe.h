@@ -32,9 +32,16 @@ void df_init_filename(mlvObject_t * video, char * df_filename);
 void df_free_filename(mlvObject_t * video);
 
 enum { DF_OFF, DF_EXT, DF_INT };
+/* df_init(): loaded, nothing to apply (off, external without a file, internal on a clip without a DARK block), or the
+ * configured dark frame could not be loaded */
+enum { DF_INIT_LOADED = 0, DF_INIT_NOTHING = 1, DF_INIT_FAILED = 2 };
+/* takes llrawproc_mutex itself; every other function here is called with it held */
 int df_validate(mlvObject_t * video, char * df_filename, char * error_message);
 int df_init(mlvObject_t * video);
 void df_free(mlvObject_t * video);
+void df_park(mlvObject_t * video);
+int df_standby_matches(const mlvObject_t * video, const char * df_filename);
+void df_free_standby(mlvObject_t * video);
 
 void df_subtract(mlvObject_t * video, uint16_t * raw_image_buff, size_t raw_image_size);
 void df_subtract_snapshot(const uint16_t * dark_frame_data,

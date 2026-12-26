@@ -1239,6 +1239,29 @@ int BatchRunner::exportRenderedVideoFile(
     ReceiptApplier::printFingerprint( mlvObject, processingObject );
     BatchLogger::out( ReceiptGradeApplier::gradeFingerprint( processingObject ) );
 
+    /* A dark frame that is switched on but cannot be loaded refuses the job: the frames would not be corrected. */
+    const int darkFrame = llrpPrepareDarkFrameForExport( mlvObject );
+    if( darkFrame < 0 )
+    {
+        const char *darkFile = mlvObject->llrawproc->dark_frame == 1 ? mlvObject->llrawproc->dark_frame_filename : nullptr;
+#ifdef Q_OS_UNIX
+        const QString darkSource = darkFile ? QString::fromUtf8( darkFile ) : QStringLiteral("internal");
+#else
+        const QString darkSource = darkFile ? QString::fromLatin1( darkFile ) : QStringLiteral("internal");
+#endif
+        freeMlvObject( mlvObject );
+        freeProcessingObject( processingObject );
+        return renderedPreEncodeExit( 4,
+            QStringLiteral("[BATCH] ERROR: RENDER_DARK_FRAME_NOT_LOADED clip=%1 source=%2. The dark frame could not be loaded; switch it off in the receipt to export without it.\n")
+                .arg( baseName, darkSource ),
+            baseName, framesToExport, QString() );
+    }
+    if( darkFrame > 0 ) /* it loads now after a failure: frames cached before are not corrected */
+    {
+        resetMlvCache( mlvObject );
+        resetMlvCachedFrame( mlvObject );
+    }
+
     /* ---- Complete the plan against the clip's real geometry ------------- */
     double stretchX = STRETCH_H_100;
     double stretchY = STRETCH_V_100;
