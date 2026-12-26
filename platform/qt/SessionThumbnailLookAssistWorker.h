@@ -44,6 +44,7 @@
 #include "../src/batch/RawAspectStretchPolicy.h"
 #include "../src/batch/RawLevelsValidator.h"
 #include "../src/batch/ReceiptApplier.h"
+#include "../../src/batch/CdngSequenceExport.h"
 #include "../src/mlv/llrawproc/llrawproc.h"
 #include "../src/mlv/video_mlv.h"
 #include "../src/processing/raw_processing.h"
@@ -415,7 +416,7 @@ private:
         setMlvProcessing(mlv, proc);
         rawlevels::resolveReceiptRawLevels(&result.gradedReceipt, mlv, job.rawPolicy);
         if (isCancelled()) return result;
-        ReceiptApplier::applyToMlv(&result.gradedReceipt, mlv, proc);
+        ReceiptApplier::applyToMlv(&result.gradedReceipt, mlv, proc, nullptr, isCancelled);
         if (isCancelled()) return result;
 
         // Isolate thumbnail grading from expensive CPU AMaZE Dual-ISO (1.1 s/frame) and pixel-map scans while keeping
@@ -434,7 +435,12 @@ private:
             }
         }
 
-        const int analysisFrame = selectRepresentativeAnalysisFrame(mlv, isCancelled);
+        // Keep the lightweight icon renderer, but use the same source as export.
+        const uint32_t cutIn = result.gradedReceipt.cutIn();
+        const int analysisFrame = ReceiptApplier::useManualDualIsoAnchor(mlv)
+            ? int(CdngSequenceExport::lookAssistAnalysisFrameIndex(cutIn, cutIn))
+            : selectRepresentativeAnalysisFrame(mlv, isCancelled);
+        if (analysisFrame < 0 || uint64_t(analysisFrame) >= getMlvFrames(mlv)) return result;
         result.analysisFrame = analysisFrame;
 
         if (!isCancelled())
@@ -484,7 +490,7 @@ private:
                         if (colorW <= 0 || colorH <= 0 || isCancelled()) return false;
                         processedThumbnail.resize(colorW * colorH * 3);
                         unsigned char *processedOut = reinterpret_cast<unsigned char *>(processedThumbnail.data());
-                        if (!ReceiptApplier::processedThumbnailAtExposure(mlv, analysisFrame, colorDs, 1, exposureStops, processedOut))
+                        if (!ReceiptApplier::processedThumbnailAtExposure(mlv, analysisFrame, colorDs, 1, exposureStops, processedOut, isCancelled))
                             return false;
                         *out = lookassist::analyzeLookAssistThumbnail(
                             reinterpret_cast<const unsigned char *>(processedThumbnail.constData()),
@@ -512,7 +518,7 @@ private:
                             const double presetStops =
                                 lookassist::presetForLookAssistScene(scene, stats, nullptr, nullptr, flavor).exposure / 100.0;
                             renderedAtPreset = ReceiptApplier::processedThumbnailAtExposure(
-                                mlv, analysisFrame, colorDs, 1, presetStops, processedOut);
+                                mlv, analysisFrame, colorDs, 1, presetStops, processedOut, isCancelled);
                         }
                         bool processedRendered = renderedAtPreset;
                         if (!renderedAtPreset && !isCancelled())
@@ -535,7 +541,7 @@ private:
                                 const double liftedStops = mlv->processing->exposure_stops + liftStops;
                                 if (ReceiptApplier::processedThumbnailAtExposure(
                                         mlv, analysisFrame, colorDs, 1, liftedStops,
-                                        reinterpret_cast<unsigned char *>(liftedThumb.data())))
+                                        reinterpret_cast<unsigned char *>(liftedThumb.data()), isCancelled))
                                 {
                                     const lookassist::LookAssistStats liftedStats = lookassist::analyzeLookAssistThumbnail(
                                         reinterpret_cast<const unsigned char *>(liftedThumb.constData()),
@@ -607,9 +613,9 @@ private:
                         wbRequest.rawWidth = rawW;
                         wbRequest.rawHeight = rawH;
                         wbRequest.renderBalance = ReceiptApplier::lookAssistBalanceRenderer(
-                            mlv, analysisFrame, colorDs, colorW, colorH, 1, false);
+                            mlv, analysisFrame, colorDs, colorW, colorH, 1, false, false, isCancelled);
                         wbRequest.renderTungstenBalance = ReceiptApplier::lookAssistMeasureOnlyDisplayRenderer(
-                            mlv, analysisFrame, colorDs, colorW, colorH, 1);
+                            mlv, analysisFrame, colorDs, colorW, colorH, 1, isCancelled);
                         auto interruptible = [&isCancelled](lookassist::LookAssistRenderBalanceFn render)
                         {
                             return [&isCancelled, render](double exposure, int temp, int tint,

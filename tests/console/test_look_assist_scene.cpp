@@ -234,7 +234,7 @@ TEST(LookAssistScene, PrivateSolvesRespectImportValidationOptOut)
 {
     const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
     const auto worker = readRepoFile( QStringLiteral("platform/qt/SessionThumbnailLookAssistWorker.h") );
-    const int gate = gui.indexOf( QStringLiteral("ReceiptApplier::manualDaytime( m_pMlvObject, candidate )") );
+    const int gate = gui.indexOf( QStringLiteral("if( useExportAnchor )") );
     const int policy = gui.indexOf( QStringLiteral("const rawlevels::Policy policy = rawLevelsImportPolicy( false );"), gate );
     ASSERT_TRUE( gate >= 0 && policy > gate && policy < gui.indexOf( QStringLiteral("m_lookAssistPump.call("), gate ) );
     ASSERT_TRUE( gui.contains( QStringLiteral("job.rawPolicy = rawLevelsImportPolicy( false );") ) );
@@ -419,7 +419,7 @@ TEST(LookAssistScene, PrivateOpenAndRecoveryRecheckOriginalDeadline)
 {
     const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
     const auto batch = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
-    const int gate = gui.indexOf( QStringLiteral("ReceiptApplier::manualDaytime( m_pMlvObject, candidate )") );
+    const int gate = gui.indexOf( QStringLiteral("if( useExportAnchor )") );
     const int open = gui.indexOf( QStringLiteral("openPrivateClip( path,"), gate );
     const int apply = gui.indexOf( QStringLiteral("ReceiptApplier::applyToMlv( &grade,"), open );
     const int solve = gui.indexOf( QStringLiteral("solved = ReceiptApplier::applyHeadlessLookAssist("), apply );
@@ -431,11 +431,19 @@ TEST(LookAssistScene, PrivateOpenAndRecoveryRecheckOriginalDeadline)
     const int light = batch.indexOf( "static RecoveryIlluminant measureRecoveryLight(" );
     const int decode = batch.indexOf( "prepare_area_average_downscale_thumnail_source_cachefree(", light );
     const int balance = batch.indexOf( "tryRecoveryBalance( [&]", decode );
-    const int model = batch.indexOf( "const auto model = readRecoveryModel();", balance );
+    const int model = batch.indexOf( "const auto model = readRecoveryModel( expired );", balance );
     const int probe = batch.indexOf( "measureRecoveryLight( video, processing, frame, scale, width*height, expired )", model );
     ASSERT_TRUE( light > 0 && decode > light && balance > decode && model > balance && probe > model );
     ASSERT_TRUE( batch.mid( light, decode - light ).contains( "expired()" ) );
     ASSERT_TRUE( batch.mid( balance, model - balance ).contains( "expired()" ) );
+    const int loader = batch.indexOf( "static RecoveryModel readRecoveryModel(" );
+    const int openFile = batch.indexOf( "file.open(", loader );
+    const int size = batch.indexOf( "file.size()", openFile );
+    const int read = batch.indexOf( "file.read(", size );
+    ASSERT_TRUE( loader > 0 && openFile > loader && size > openFile && read > size );
+    ASSERT_TRUE( batch.mid( openFile, size - openFile ).contains( "timedOut()" ) );
+    ASSERT_TRUE( batch.mid( size, read - size ).contains( "timedOut()" ) );
+    ASSERT_TRUE( batch.contains( "preparedCache->levelsClone && !( expired && expired() )" ) );
 }
 
 TEST(LookAssistScene, PrivateSolveAndWorkerRejectUnmatchedDarkCalibration)
@@ -877,7 +885,7 @@ TEST(LookAssistScene, EvidenceRequiresDirectMetadataAndSuccessfulDecode)
     const int stop = batch.indexOf( QStringLiteral("writeFailed = true;"), reject );
     const int record = batch.indexOf( QStringLiteral("decodedRgb.append( frameHash );") );
     ASSERT_TRUE( classify >= 0 && reject > classify && stop > reject && record > stop );
-    ASSERT_TRUE( core.contains( QStringLiteral("if (g_mlv_render_decode_depth && g_mlv_render_failed)") ) );
+    ASSERT_TRUE( core.contains( QStringLiteral("if (g_mlv_render_decode_depth && g_mlv_render_failed && mlvLookAssistEvidenceEnabled())") ) );
     ASSERT_TRUE( applier.contains( QStringLiteral("autoWhiteBalanceValid = false;") ) );
     ASSERT_TRUE( applier.contains( QStringLiteral("rejected-safety-fallback") ) );
 }
@@ -951,10 +959,16 @@ TEST(LookAssistScene, ManualDualIsoUsesExportDecisionBeforeGuiFrameScanAndRefine
 {
     const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
     const int apply = gui.indexOf( QStringLiteral("void MainWindow::applyLookAssistToReceipt(") );
-    const int gate = gui.indexOf( QStringLiteral("ReceiptApplier::manualDaytime( m_pMlvObject, candidate )"), apply );
+    const int gate = gui.indexOf( QStringLiteral("if( useExportAnchor )"), apply );
     const int scan = gui.indexOf( QStringLiteral("lookAssistShouldScanRepresentativeFrame( stats )"), apply );
     ASSERT_TRUE( apply >= 0 && gate > apply && scan > gate );
     const auto branch = gui.mid( gate, scan - gate );
+    ASSERT_TRUE( branch.contains( "CdngSequenceExport::lookAssistAnalysisFrameIndex( cutIn, cutIn )" ) );
+    ASSERT_TRUE( branch.contains( "grade.setCutIn( cutIn );" ) );
+    const auto worker = readRepoFile( QStringLiteral("platform/qt/SessionThumbnailLookAssistWorker.h") );
+    ASSERT_TRUE( worker.contains( "ReceiptApplier::useManualDualIsoAnchor(mlv)" ) );
+    ASSERT_TRUE( worker.contains( "CdngSequenceExport::lookAssistAnalysisFrameIndex(cutIn, cutIn)" ) );
+    ASSERT_TRUE( branch.contains( "reason=export_anchor_unavailable" ) );
     ASSERT_TRUE( branch.contains( QStringLiteral("ReceiptSettings grade = *receipt;") ) );
     ASSERT_TRUE( branch.contains( QStringLiteral("lookAssistFlavorName( currentLookAssistFlavor() )") ) );
     ASSERT_TRUE( branch.contains( QStringLiteral("openPrivateClip( path,") ) );
@@ -3534,7 +3548,7 @@ TEST(LookAssistScene, BothConsumersApplyTheWindowLitCheckOnlyOnTheExposureBound)
     // The renderer itself: the isolated render with the llrawproc read-only switch around it, restored after.
     const int measureOnly = applier.indexOf( QStringLiteral("LookAssistRenderBalanceFn ReceiptApplier::lookAssistMeasureOnlyRenderer(") );
     ASSERT_TRUE( measureOnly > 0 );
-    ASSERT_TRUE( applier.indexOf( QStringLiteral("cpuCores, true );"), measureOnly ) > measureOnly );
+    ASSERT_TRUE( applier.indexOf( QStringLiteral("cpuCores, true, false, expired );"), measureOnly ) > measureOnly );
     ASSERT_TRUE( applier.contains( QStringLiteral(
         "const int previousReadOnly = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );") ) );
     ASSERT_TRUE( applier.contains( QStringLiteral(
@@ -4436,7 +4450,7 @@ TEST(LookAssistScene, BothConsumersAskTheWindowLitCheckAtTheDisplayLevels)
     // The display renderer is the measure-only (isolated, read-only) render with the display's levels, nothing else.
     const int displayRenderer = applier.indexOf( QStringLiteral("LookAssistRenderBalanceFn ReceiptApplier::lookAssistMeasureOnlyDisplayRenderer(") );
     ASSERT_TRUE( displayRenderer > 0 );
-    ASSERT_TRUE( applier.indexOf( QStringLiteral("cpuCores, true,\n                                      true );"), displayRenderer ) > displayRenderer );
+    ASSERT_TRUE( applier.indexOf( QStringLiteral("cpuCores, true, true, expired );"), displayRenderer ) > displayRenderer );
     ASSERT_TRUE( applier.contains( QStringLiteral("if( displayLevels ) settings.flags |= MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;") ) );
 }
 
@@ -5614,7 +5628,7 @@ TEST(LookAssistScene, ManualLensCinemaShutterDualIsoDaylightReclassifiesWithoutH
         ASSERT_TRUE( scene == LookAssistScene::Night );
     }
 
-    // 4. K6 #4 & #5: Pre-damped tungsten solver result (4400 K raw candidate damped to 5300 K in preset â€”
+    // 4. K6 #4 & #5: Pre-damped tungsten solver result (4400 K raw candidate damped to 5300 K in preset —
     // applied temp 5300 K passes >= 4900 K on its own!) MUST STILL BE REJECTED by the pre-damped candidate check.
     {
         LookAssistStats stats = makeManualDualIsoRaw( 100.0, 15608.0, 1600.0 );

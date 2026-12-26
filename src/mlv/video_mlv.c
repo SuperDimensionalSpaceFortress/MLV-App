@@ -9416,9 +9416,9 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
         {
             const double debayer_start = mlv_stage_timing_now();
             getMlvRawFrameDebayered(video, frameIndex, unprocessed_frame);
-            if (g_mlv_render_decode_depth && g_mlv_render_failed)
+            if (g_mlv_render_decode_depth && g_mlv_render_failed && mlvLookAssistEvidenceEnabled())
             {
-                /* Do not tone-map or cache a failed decode's zero fill. */
+                /* Evidence must reject a failed decode. Normal exports grade the placeholder as before. */
                 memset(outputFrame, 0, (size_t)rgb_frame_size * sizeof(uint16_t));
                 video->current_processed_frame_active = 0;
                 return;

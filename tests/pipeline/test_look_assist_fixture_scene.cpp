@@ -126,6 +126,52 @@ std::vector<uint8_t> renderWith( MlvPipelineFixture &fixture, int frame, int tem
 
 } // namespace
 
+TEST(LookAssistFixtureScene, ExpirationDuringColorPreparationNeverStartsAnotherProbe)
+{
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE( fixture.openClipFile( repo_file_path( QString::fromLatin1( kTrackedFixtureClips[0].file ) ), &error ) );
+    ASSERT_TRUE( fixture.applyReceipt( &error ) );
+    auto *video = fixture.video();
+    const int width = getMlvWidth(video) / 8, height = getMlvHeight(video) / 8;
+    std::vector<unsigned char> pixels( size_t(width) * height * 3, 73 );
+    for( bool isolated : { false, true } )
+    {
+        int checks = 0;
+        const auto expired = [&]() { return ++checks >= 2; };
+        auto render = ReceiptApplier::lookAssistBalanceRenderer( video, 0, 8, width, height, 1, isolated, true, expired );
+        LookAssistRenderedPicture picture;
+        ASSERT_FALSE( render( 0.0, 6000, 0, &picture ) );
+        ASSERT_TRUE( checks >= 2 && picture.width == 0 );
+        ASSERT_FALSE( ReceiptApplier::processedThumbnailAtBalance(
+            video, 0, 8, 1, 0.0, 6000, 0, isolated, pixels.data(), true, expired ) );
+    }
+    ASSERT_FALSE( ReceiptApplier::processedThumbnailAtExposure(
+        video, 0, 8, 1, 0.0, pixels.data(), []() { return true; } ) );
+    ASSERT_TRUE( std::all_of( pixels.begin(), pixels.end(), []( unsigned char v ) { return v == 73; } ) );
+}
+
+TEST(LookAssistFixtureScene, OrdinaryUnreadableFrameRetainsLogTransfer)
+{
+    ASSERT_FALSE( mlvLookAssistEvidenceEnabled() );
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE( fixture.openClipFile( repo_file_path( QString::fromLatin1( kTrackedFixtureClips[0].file ) ), &error ) );
+    ASSERT_TRUE( fixture.applyReceipt( &error ) );
+    auto *video = fixture.video();
+    disableMlvCaching( video );
+    processingSetImageProfile( fixture.processing(), PROFILE_ALEXA_LOG );
+    processingDisableAgX( fixture.processing() );
+    ASSERT_TRUE( mlvMarkFrameBad( video, 0 ) );
+    resetMlvCachedFrame( video );
+    std::vector<uint16_t> rgb( size_t(getMlvWidth(video)) * getMlvHeight(video) * 3 );
+    getMlvProcessedFrame16( video, 0, rgb.data(), 1 );
+    ASSERT_TRUE( mlvLastRenderDecodeFailed() );
+    // Alexa Log-C encodes zero as 0.092809. A literal zero bypassed the transfer.
+    ASSERT_TRUE( rgb.front() >= 6080 && rgb.front() <= 6084 );
+    ASSERT_TRUE( std::all_of( rgb.begin(), rgb.end(), [&]( uint16_t v ) { return v == rgb.front(); } ) );
+}
+
 TEST(LookAssistFixtureScene, EveryTrackedFixtureClipReadsAsDaylightNotNight)
 {
     for( const FixtureClip &clip : kTrackedFixtureClips )

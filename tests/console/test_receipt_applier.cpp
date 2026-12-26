@@ -94,6 +94,29 @@ TEST(ReceiptApplier, DeadlineStopsBeforePrivateReceiptAnalysis)
     ASSERT_EQ(-1, result.measuredAnchor);
 }
 
+TEST(ReceiptApplier, ManualDualIsoKeepsTheExportAnchorAfterDaylight)
+{
+    auto video = std::make_unique<mlvObject_t>();
+    auto raw = std::make_unique<llrawprocObject_t>();
+    video->llrawproc = raw.get();
+    char path[] = "manual.MLV";
+    video->path = path;
+    raw->diso_validity = DISO_VALID;
+    video->LENS.aperture = 0;
+    for (int hour : {12, 17, 22})
+    {
+        video->RTCI.tm_hour = hour;
+        ASSERT_TRUE(ReceiptApplier::useManualDualIsoAnchor(video.get()));
+        ASSERT_EQ(0u, BatchRunner::lookAssistAnalysisFrameIndex(1, 60));
+        ASSERT_EQ(21u, BatchRunner::lookAssistAnalysisFrameIndex(22, 60));
+    }
+    video->LENS.aperture = 560;
+    ASSERT_FALSE(ReceiptApplier::useManualDualIsoAnchor(video.get()));
+    video->LENS.aperture = 0;
+    raw->diso_validity = DISO_INVALID;
+    ASSERT_FALSE(ReceiptApplier::useManualDualIsoAnchor(video.get()));
+}
+
 TEST(ReceiptApplier, OnlyEvidenceRejectsAnOrdinaryUnreadableFrame)
 {
     for( bool failed : { false, true } )

@@ -358,8 +358,10 @@ private:
     /* A private clip ready to be metered. The receipt sets raw corrections on the clip itself and levels on its processing
      * object, so every worker's clip gets both; without them it would meter another picture than the first clip does.
      * graded: whether the whole grade is on it. A malformed curve is laid on none, and memory can run out for one of them. */
-    static mlvObject_t *openGradedClip( const Job &job, int cores, bool *graded )
+    static mlvObject_t *openGradedClip( const Job &job, int cores, bool *graded,
+                                        const std::function<bool()> &cancelled )
     {
+        if( cancelled() ) return nullptr;
         mlvObject_t *clip = openPrivateClipForSampling( job.clipPath );
         processingObject_t *proc = clip ? initProcessingObject() : nullptr;
         if( !proc )
@@ -372,7 +374,12 @@ private:
         setMlvCpuCores( clip, cores );
 
         ReceiptSettings receiptCopy = job.receipt;
-        ReceiptApplier::applyToMlv( &receiptCopy, clip, proc );
+        ReceiptApplier::applyToMlv( &receiptCopy, clip, proc, nullptr, cancelled );
+        if( cancelled() )
+        {
+            closeGradedClip( clip );
+            return nullptr;
+        }
         *graded = ReceiptApplier::applyLookAssistGradeToProcessing( &receiptCopy, proc );
         processingSetExposureStops( proc, receipt_grade::exposureStops( job.anchorKeyframe.exposure ) );
         processingSetWhiteBalance( proc, job.anchorKeyframe.temperature, receipt_grade::tint( job.anchorKeyframe.tint ) );
@@ -476,7 +483,7 @@ private:
 
         const int samplerCores = qBound( 1, QThread::idealThreadCount() / 2, 8 );
         bool graded = false;
-        mlvObject_t *privateMlv = openGradedClip( task.job, samplerCores, &graded );
+        mlvObject_t *privateMlv = openGradedClip( task.job, samplerCores, &graded, isCancelled );
         if( !privateMlv )
         {
             deliver( task, std::move( result ) );
@@ -499,7 +506,7 @@ private:
             for( int w = 1; w < parallelWorkerCount && sourceMatched && !isCancelled(); ++w )
             {
                 bool sameGrade = false;
-                mlvObject_t *extra = openGradedClip( task.job, qMax( 1, samplerCores / parallelWorkerCount ), &sameGrade );
+                mlvObject_t *extra = openGradedClip( task.job, qMax( 1, samplerCores / parallelWorkerCount ), &sameGrade, isCancelled );
                 if( extra && sameGrade == graded )
                 {
                     if( checkSourceIdentity && !matchesExpectedSource( extra ) )

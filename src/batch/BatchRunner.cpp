@@ -2172,10 +2172,10 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
     }
 
     /* --- Receipt resolution (4-way priority) ---
-     * 1. --receipt <file>       â†’ explicit, exit 5 on failure
-     * 2. --default-receipt      â†’ GUI default, exit 5 if not configured/missing
-     * 3. auto-detect            â†’ GUI default if enabled in QSettings, warn on missing
-     * 4. none                   â†’ use defaults */
+     * 1. --receipt <file>       → explicit, exit 5 on failure
+     * 2. --default-receipt      → GUI default, exit 5 if not configured/missing
+     * 3. auto-detect            → GUI default if enabled in QSettings, warn on missing
+     * 4. none                   → use defaults */
     QString receiptPath = BatchContext::receiptPath();
     bool useDefault     = BatchContext::useDefaultReceipt();
     ReceiptSettings receipt;  /* default-constructed */
@@ -2210,7 +2210,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
     }
     else if( useDefault )
     {
-        /* Priority 2: --default-receipt flag â€” read GUI's QSettings */
+        /* Priority 2: --default-receipt flag — read GUI's QSettings */
         QSettings set( QSettings::UserScope,
                        QStringLiteral("magiclantern.MLVApp"),
                        QStringLiteral("MLVApp") );
@@ -2249,7 +2249,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
     }
     else
     {
-        /* Priority 3: auto-detect â€” check GUI QSettings silently */
+        /* Priority 3: auto-detect — check GUI QSettings silently */
         QSettings set( QSettings::UserScope,
                        QStringLiteral("magiclantern.MLVApp"),
                        QStringLiteral("MLVApp") );
@@ -2639,7 +2639,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
     /* The output folder and frame-file stem: the clip's base name unless a job named it. */
     QString baseName = outputName.isEmpty() ? QFileInfo(mlvPath).completeBaseName() : outputName;
 
-    /* Open MLV file using the C API â€” same as MainWindow::openMlv() */
+    /* Open MLV file using the C API — same as MainWindow::openMlv() */
     int mlvErr = MLV_ERR_NONE;
     char mlvErrMsg[256] = { 0 };
 
@@ -3068,7 +3068,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         }
     }
 
-    /* Print runtime FINGERPRINT â€” proves settings reached the pipeline */
+    /* Print runtime FINGERPRINT — proves settings reached the pipeline */
     ReceiptApplier::printFingerprint( mlvObject, processingObject );
 
     /* r19 (Codex K6 delta): freeze the pre-export expected (BlackLevel, WhiteLevel) from frame 0 BEFORE export

@@ -21728,7 +21728,9 @@ lookassist::LookAssistAnalysisCacheKey MainWindow::buildLookAssistAnalysisCacheK
     // Without a stable source and index, solve normally but never replay.
     key.receiptIdentity = key.sourceIdentity.isEmpty() ? nullptr : receipt;
     key.clipFileName = ACTIVE_CLIP ? ACTIVE_CLIP->getName() : QString();
-    key.analysisFrame = analysisFrame;
+    key.analysisFrame = ReceiptApplier::useManualDualIsoAnchor( m_pMlvObject )
+        ? int( CdngSequenceExport::lookAssistAnalysisFrameIndex( ui->spinBoxCutIn->value(), ui->spinBoxCutIn->value() ) )
+        : analysisFrame;
     key.dualIsoMode = m_pMlvObject ? llrpGetDualIsoMode( m_pMlvObject ) : 0;
     key.flavorId = static_cast<int>( currentLookAssistFlavor() );
     if( receipt )
@@ -22401,94 +22403,10 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     m_lastLookAssistAnalysisAutoSampleCount ) ) );
     }
     const int requestedFrame = analysisFrame;
-    {
-        // PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: analyse the frame the viewer shows; a known-bad frame resolves to the
-        // previous good one (never decoded here). r1 adversary A11: after the settled check, which compares the
-        // REQUESTED frame with the last presented request.
-        const int64_t source = mlvResolveDisplayFrame( m_pMlvObject, static_cast<uint64_t>( analysisFrame ) );
-        if( source >= 0 ) analysisFrame = static_cast<int>( source );
-    }
-
-    // Keep the technical raw fix in sync with the auto look.
-    const int beforeRawBlack = ui->horizontalSliderRawBlack->value();
-    const int beforeRawWhite = ui->horizontalSliderRawWhite->value();
-    applyRawLevelsAutoFix( receipt );
-    logInteractionEvent(
-        QStringLiteral("look_assist.apply.raw_levels"),
-        QStringLiteral("before_black=%1 before_white=%2 after_black=%3 after_white=%4 original_black=%5 original_white=%6 frame=%7")
-            .arg( beforeRawBlack )
-            .arg( beforeRawWhite )
-            .arg( ui->horizontalSliderRawBlack->value() )
-            .arg( ui->horizontalSliderRawWhite->value() )
-            .arg( m_pMlvObject ? (int)getMlvOriginalBlackLevel( m_pMlvObject ) : -1 )
-            .arg( m_pMlvObject ? (int)getMlvOriginalWhiteLevel( m_pMlvObject ) : -1 )
-            .arg( ui->horizontalSliderPosition->value() ) );
-    // Leave clip geometry alone here. Look Assist should improve the image
-    // balance without silently changing the frame shape or stretch preset.
-
-    const int raw_w = m_pMlvObject->RAWI.xRes;
-    const int raw_h = m_pMlvObject->RAWI.yRes;
-    if( raw_w <= 0 || raw_h <= 0 )
-    {
-        logInteractionEvent(
-            QStringLiteral("look_assist.apply.skip"),
-            QStringLiteral("reason=invalid_raw_size raw_w=%1 raw_h=%2").arg( raw_w ).arg( raw_h ) );
-        return;
-    }
-
-    int downscaleFactor = 8;
-    if( raw_w > 4000 || raw_h > 2500 ) downscaleFactor = 12;
-    else if( raw_w > 2800 || raw_h > 1900 ) downscaleFactor = 10;
-    else if( raw_w > 1800 || raw_h > 1200 ) downscaleFactor = 8;
-    else downscaleFactor = 6;
-
-    const int width = raw_w / downscaleFactor;
-    const int height = raw_h / downscaleFactor;
-    if( width <= 0 || height <= 0 )
-    {
-        logInteractionEvent(
-            QStringLiteral("look_assist.apply.skip"),
-            QStringLiteral("reason=invalid_thumbnail_size raw_w=%1 raw_h=%2 downscale=%3 width=%4 height=%5")
-                .arg( raw_w )
-                .arg( raw_h )
-                .arg( downscaleFactor )
-                .arg( width )
-                .arg( height ) );
-        return;
-    }
-
-    QByteArray thumbnail;
-    thumbnail.resize( width * height * 3 );
-    {
-        const look_assist_pump::SegmentClock segment( &m_lookAssistApplyTiming.rawThumbMs );
-        if( !automatedLookBudgetAvailable() ) return;
-        if( !m_lookAssistPump.call( automatedLookWorkDeadline(), [&]()
-        {
-            get_area_average_downscale_raw_thumnail( m_pMlvObject,
-                                                     analysisFrame,
-                                                     downscaleFactor,
-                                                     reinterpret_cast<unsigned char *>( thumbnail.data() ) );
-        } ) ) return;
-    }
-
-    LookAssistStats stats = analyzeLookAssistThumbnail(
-                reinterpret_cast<const unsigned char *>( thumbnail.constData() ),
-                width,
-                height );
-
-    // The GUI can otherwise choose a brighter frame and refine the solved WB
-    // again on the playback pipeline. For a manual-lens Dual ISO floor, use
-    // the export solver on the requested source frame, before either step.
-    LookAssistStats candidate = stats;
-    lookAssistSetSceneEv100( &candidate, m_pMlvObject->EXPO.isoValue,
-                             static_cast<double>( m_pMlvObject->EXPO.shutterValue ),
-                             m_pMlvObject->LENS.aperture, ReceiptApplier::lookAssistRecoveryIso( m_pMlvObject ) );
-    int cameraK = 6000, cameraTint = 0;
-    const bool cameraWb = ReceiptApplier::asShotWhiteBalanceControls( m_pMlvObject, &cameraK, &cameraTint );
-    lookAssistSetAsShotWhiteBalance( &candidate, cameraWb, cameraK, cameraTint );
-    if( !s_lookAssistMasterScenePass && !m_lookAssistFallbackRetryInProgress
-     && ReceiptApplier::manualDaytime( m_pMlvObject, candidate ) && m_pMlvObject->path
-     && QByteArray( m_pMlvObject->path ).toLower().endsWith( ".mlv" ) )
+    // A paused playhead identifies the settled request, not the grade anchor.
+    // Use the same cut and solver for manual Dual ISO in every lighting condition.
+    const bool useExportAnchor = ReceiptApplier::useManualDualIsoAnchor( m_pMlvObject );
+    if( useExportAnchor )
     {
         // The active row can differ from the loaded clip during a queued export.
 #ifdef Q_OS_UNIX
@@ -22498,6 +22416,12 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
 #endif
         const QString sourceIdentity = lookAssistOpenIdentity( m_pMlvObject );
         ReceiptSettings grade = *receipt;
+        const uint32_t cutIn = m_exportInProgress ? receipt->cutIn() : uint32_t( ui->spinBoxCutIn->value() );
+        grade.setCutIn( cutIn );
+        if( !m_exportInProgress ) grade.setCutOut( uint32_t( ui->spinBoxCutOut->value() ) );
+        analysisFrame = int( CdngSequenceExport::lookAssistAnalysisFrameIndex( cutIn, cutIn ) );
+        if( analysisFrame < 0 || analysisFrame >= totalFrames ) return;
+        m_lastLookAssistAnalysisFrame = analysisFrame;
         // The widget may be newer than the persisted receipt after an edit.
         if( ui->labelCurves ) grade.setGradationCurve( ui->labelCurves->configuration() );
         grade.setLookAssistFlavor( lookAssistFlavorName( currentLookAssistFlavor() ) );
@@ -22536,7 +22460,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             // like-for-like before applying any receipt overrides.
             setMlvProcessing( video.get(), processing.get() );
             if( lookAssistOpenIdentity( video.get() ) != sourceIdentity || expired() ) return;
-            ReceiptApplier::applyToMlv( &grade, video.get(), processing.get(), &policy );
+            ReceiptApplier::applyToMlv( &grade, video.get(), processing.get(), &policy, expired );
             if( expired() || !ReceiptApplier::matchesDarkFrame( grade, video.get() ) || expired() ) return;
             solved = ReceiptApplier::applyHeadlessLookAssist(
                 &grade, video.get(), processing.get(), analysisFrame, false, &decision, QString(), expired );
@@ -22608,7 +22532,88 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             applyLookAssistEntry( receipt, requestedFrame, entry );
             return;
         }
+        // An empty anchor is also a decision. Do not grade from a later
+        // frame or run the GUI-only refinement when batch declined the solve.
+        logInteractionEvent( QStringLiteral("look_assist.apply.skip"), QStringLiteral("reason=export_anchor_unavailable") );
+        return;
     }
+    {
+        // PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: analyse the frame the viewer shows; a known-bad frame resolves to the
+        // previous good one (never decoded here). r1 adversary A11: after the settled check, which compares the
+        // REQUESTED frame with the last presented request.
+        const int64_t source = mlvResolveDisplayFrame( m_pMlvObject, static_cast<uint64_t>( analysisFrame ) );
+        if( source >= 0 ) analysisFrame = static_cast<int>( source );
+    }
+
+    const auto probeExpired = [deadline = automatedLookWorkDeadline()] {
+        return std::chrono::steady_clock::now() >= deadline;
+    };
+    // Keep the technical raw fix in sync with the auto look.
+    const int beforeRawBlack = ui->horizontalSliderRawBlack->value();
+    const int beforeRawWhite = ui->horizontalSliderRawWhite->value();
+    applyRawLevelsAutoFix( receipt );
+    logInteractionEvent(
+        QStringLiteral("look_assist.apply.raw_levels"),
+        QStringLiteral("before_black=%1 before_white=%2 after_black=%3 after_white=%4 original_black=%5 original_white=%6 frame=%7")
+            .arg( beforeRawBlack )
+            .arg( beforeRawWhite )
+            .arg( ui->horizontalSliderRawBlack->value() )
+            .arg( ui->horizontalSliderRawWhite->value() )
+            .arg( m_pMlvObject ? (int)getMlvOriginalBlackLevel( m_pMlvObject ) : -1 )
+            .arg( m_pMlvObject ? (int)getMlvOriginalWhiteLevel( m_pMlvObject ) : -1 )
+            .arg( ui->horizontalSliderPosition->value() ) );
+    // Leave clip geometry alone here. Look Assist should improve the image
+    // balance without silently changing the frame shape or stretch preset.
+
+    const int raw_w = m_pMlvObject->RAWI.xRes;
+    const int raw_h = m_pMlvObject->RAWI.yRes;
+    if( raw_w <= 0 || raw_h <= 0 )
+    {
+        logInteractionEvent(
+            QStringLiteral("look_assist.apply.skip"),
+            QStringLiteral("reason=invalid_raw_size raw_w=%1 raw_h=%2").arg( raw_w ).arg( raw_h ) );
+        return;
+    }
+
+    int downscaleFactor = 8;
+    if( raw_w > 4000 || raw_h > 2500 ) downscaleFactor = 12;
+    else if( raw_w > 2800 || raw_h > 1900 ) downscaleFactor = 10;
+    else if( raw_w > 1800 || raw_h > 1200 ) downscaleFactor = 8;
+    else downscaleFactor = 6;
+
+    const int width = raw_w / downscaleFactor;
+    const int height = raw_h / downscaleFactor;
+    if( width <= 0 || height <= 0 )
+    {
+        logInteractionEvent(
+            QStringLiteral("look_assist.apply.skip"),
+            QStringLiteral("reason=invalid_thumbnail_size raw_w=%1 raw_h=%2 downscale=%3 width=%4 height=%5")
+                .arg( raw_w )
+                .arg( raw_h )
+                .arg( downscaleFactor )
+                .arg( width )
+                .arg( height ) );
+        return;
+    }
+
+    QByteArray thumbnail;
+    thumbnail.resize( width * height * 3 );
+    {
+        const look_assist_pump::SegmentClock segment( &m_lookAssistApplyTiming.rawThumbMs );
+        if( !automatedLookBudgetAvailable() ) return;
+        if( !m_lookAssistPump.call( automatedLookWorkDeadline(), [&]()
+        {
+            get_area_average_downscale_raw_thumnail( m_pMlvObject,
+                                                     analysisFrame,
+                                                     downscaleFactor,
+                                                     reinterpret_cast<unsigned char *>( thumbnail.data() ) );
+        } ) ) return;
+    }
+
+    LookAssistStats stats = analyzeLookAssistThumbnail(
+                reinterpret_cast<const unsigned char *>( thumbnail.constData() ),
+                width,
+                height );
 
     if( !m_lookAssistFallbackRetryAttemptedReceipts.contains( receipt )
      && lookAssistShouldScanRepresentativeFrame( stats )
@@ -22734,7 +22739,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 colorDownscaleFactor,
                 qMax( 1, mlvappEffectiveWorkerThreadCount() ),
                 exposureStops,
-                reinterpret_cast<unsigned char *>( processedThumbnail.data() ) );
+                reinterpret_cast<unsigned char *>( processedThumbnail.data() ), probeExpired );
         } ) ) return false;
         if( !renderedAtExposure )
             return false;
@@ -22810,7 +22815,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     colorDownscaleFactor,
                     qMax( 1, mlvappEffectiveWorkerThreadCount() ),
                     presetExposureStops,
-                    reinterpret_cast<unsigned char *>( processedThumbnail.data() ) );
+                    reinterpret_cast<unsigned char *>( processedThumbnail.data() ), probeExpired );
             } ) ) return;
         }
         bool processedRendered = renderedAtPresetExposure;
@@ -22853,7 +22858,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                         colorDownscaleFactor,
                         qMax( 1, mlvappEffectiveWorkerThreadCount() ),
                         liftedStops,
-                        reinterpret_cast<unsigned char *>( liftedThumbnail.data() ) );
+                        reinterpret_cast<unsigned char *>( liftedThumbnail.data() ), probeExpired );
                 } ) ) return;
                 if( liftedRendered )
                 {
@@ -24385,7 +24390,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     };
     wbRequest.renderBalance = renderOnAnalysisWorker( ReceiptApplier::lookAssistBalanceRenderer(
         m_pMlvObject, analysisFrame, colorDownscaleFactor, colorWidth, colorHeight,
-        qMax( 1, mlvappEffectiveWorkerThreadCount() ), false ) );
+        qMax( 1, mlvappEffectiveWorkerThreadCount() ), false, false, probeExpired ) );
     wbRequest.rotated180 = ( m_pMlvObject && m_pMlvObject->processing
                           && m_pMlvObject->processing->transformation == TR_ROT180 );
     wbRequest.masterScenePass = s_lookAssistMasterScenePass;
@@ -24393,7 +24398,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     {
         wbRequest.renderTungstenBalance = renderOnAnalysisWorker( ReceiptApplier::lookAssistMeasureOnlyDisplayRenderer(
             m_pMlvObject, analysisFrame, colorDownscaleFactor, colorWidth, colorHeight,
-            qMax( 1, mlvappEffectiveWorkerThreadCount() ) ) );
+            qMax( 1, mlvappEffectiveWorkerThreadCount() ), probeExpired ) );
     }
     const bool mixedLight = manualDaytime && ReceiptApplier::checkMixedLight( wbRequest, displayStatsUi );
     LookAssistWhiteBalanceResolution wb;
@@ -24475,10 +24480,10 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     windowLitRequest.stats = &windowLitStats;
     windowLitRequest.renderBalance = renderOnAnalysisWorker( ReceiptApplier::lookAssistMeasureOnlyRenderer(
         m_pMlvObject, analysisFrame, colorDownscaleFactor, colorWidth, colorHeight,
-        qMax( 1, mlvappEffectiveWorkerThreadCount() ) ) );
+        qMax( 1, mlvappEffectiveWorkerThreadCount() ), probeExpired ) );
     windowLitRequest.renderDisplayBalance = renderOnAnalysisWorker( ReceiptApplier::lookAssistMeasureOnlyDisplayRenderer(
         m_pMlvObject, analysisFrame, colorDownscaleFactor, colorWidth, colorHeight,
-        qMax( 1, mlvappEffectiveWorkerThreadCount() ) ) );
+        qMax( 1, mlvappEffectiveWorkerThreadCount() ), probeExpired ) );
     LookAssistWindowLitCheck windowLit;
     {
         const look_assist_pump::SegmentClock segment( &m_lookAssistApplyTiming.windowLitMs );

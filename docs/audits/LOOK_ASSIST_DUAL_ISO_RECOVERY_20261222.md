@@ -803,3 +803,35 @@ brighter with less contrast, and the indoor floor and clothing visible in
 the shadows. No sampled frame went blank. The strips show the encoded
 output. Pixel checks tie the GUI export to the encoder input. This does
 not measure monitor presentation or prove an artistic match.
+
+### Match export at the cut and keep the transfer on unreadable frames
+
+A paused frame at 59 previously selected a different grade than export.
+For .MLV clips with missing aperture metadata and valid or forced Dual ISO,
+the viewer now sends the original cut-in to the shared solver regardless
+of capture hour. The choice precedes representative-frame scanning. An
+empty anchor cannot trigger a second solve on a brighter frame. The cache
+and lightweight session icon use the same cut-in. Only the private solve
+sets the grade here. The existing representative-frame behavior of other
+clips is separate work under LOOK-ASSIST-GUI-BATCH-ANCHOR-FRAME-1.
+
+An unreadable placeholder still sets the decode failure flag. Ordinary
+exports process the placeholder through the grade as before. Only diagnostic
+verification bypasses that step and rejects the frame. Before this change
+the new real-decoder regression failed on a known-bad frame under Alexa
+Log-C. The test now verifies a uniform transfer floor near 6082 in RGB16.
+
+The model reader checks time after open and size and before each subsequent
+operation. Probe renderers carry the original deadline through allocation,
+clone preparation and decoding. The private import checks each sampled
+RAW read and dark-frame validation. A pipeline test expires the callback
+during color preparation. There is still no interruption of an individual
+OS call already in progress.
+
+503 native tests, 256 Python tests and 15 pipeline tests passed with
+unchanged references. The frame-59 toggle check ran and stabilized on
+all three clips, with frame 0 recorded and all eleven controls unchanged.
+The nine GUI and batch frame comparisons agreed on 110,714,688 RGB16
+samples. The three 120-frame exports matched the private review files
+byte for byte. Time from the last trace marker to exit was 252 ms for
+M04-0830, 247 ms for M25-1159 and 232 ms for M25-1256.

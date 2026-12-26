@@ -66,7 +66,8 @@ public:
     static void applyToMlv(ReceiptSettings *receipt,
                             mlvObject_t *mlvObject,
                             processingObject_t *processingObject,
-                            const rawlevels::Policy *rawLevels = nullptr);
+                            const rawlevels::Policy *rawLevels = nullptr,
+                            const std::function<bool()> &expired = {});
 
     /* Canonical raw black/white level application from receipt to mlvObject + llrawproc + processingObject
      * (native-range clamp, black/white pair clamp, 16-bit processing bit-depth scaling, DNG level reset).
@@ -134,6 +135,7 @@ public:
                                            int *temperature,
                                            int *tint);
 
+    static bool useManualDualIsoAnchor(mlvObject_t *video);
     static bool manualDaytime(mlvObject_t *video, const lookassist::LookAssistStats &raw);
     static bool checkMixedLight(lookassist::LookAssistWhiteBalanceRequest &request,
                                 const lookassist::LookAssistStats &meter);
@@ -163,7 +165,8 @@ public:
                                              int downscaleFactor,
                                              int cpuCores,
                                              double exposureStops,
-                                             unsigned char *outBuffer);
+                                             unsigned char *outBuffer,
+                                            const std::function<bool()> &expired = {});
 
     /* The display-space exposure meter: the robust (median of three) display-referred statistics of the clip,
      * rendered at 15 / 50 / 85 % of its frames through the cache-free processed-thumbnail primitive with the
@@ -199,7 +202,8 @@ public:
                                             int tint,
                                             bool isolated,
                                             unsigned char *outBuffer,
-                                            bool displayLevels = false);
+                                            bool displayLevels = false,
+                                            const std::function<bool()> &expired = {});
 
     /* processedThumbnailAtBalance + analyzeLookAssistThumbnail as the callback the shared white-balance
      * resolution asks about the picture. */
@@ -210,7 +214,8 @@ public:
                                                                      int thumbHeight,
                                                                      int cpuCores,
                                                                      bool isolated,
-                                                                     bool displayLevels = false);
+                                                                     bool displayLevels = false,
+                                            const std::function<bool()> &expired = {});
 
     /* The renderer for a MEASURE-ONLY check (the window-lit verification in both consumers): the isolated,
      * read-only render above, so measuring cannot change any shared processing or low-level raw state. */
@@ -219,7 +224,8 @@ public:
                                                                          int downscaleFactor,
                                                                          int thumbWidth,
                                                                          int thumbHeight,
-                                                                         int cpuCores);
+                                                                         int cpuCores,
+                                            const std::function<bool()> &expired = {});
 
     /* The same measure-only render at the DISPLAY's levels (MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS): the window-lit
      * check's last question, whether the balance it applies is neutral where the display shows the surface
@@ -229,7 +235,8 @@ public:
                                                                                 int downscaleFactor,
                                                                                 int thumbWidth,
                                                                                 int thumbHeight,
-                                                                                int cpuCores);
+                                                                                int cpuCores,
+                                            const std::function<bool()> &expired = {});
 
     /* 8-bit raw-thumbnail white ceiling (85% linear headroom below the thumbnail's actual output white level:
      * HQ Dual-ISO dng output levels when llrpHQDualIso is active, otherwise unscaled RAWI levels). */
