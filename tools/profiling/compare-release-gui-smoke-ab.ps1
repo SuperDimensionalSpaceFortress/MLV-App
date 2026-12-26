@@ -132,8 +132,11 @@ function Read-SmokeSourceOnce {
             # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1-R4-NARROW-1 r2 (adversary-6596e055.json A7): -NoEnumerate, so a root that is a ONE-element array stays an array (refused below as "not one object"),
             # never unwrapped into its member and read as the figure object
             $smoke = ConvertFrom-Json -InputObject $parseText -Depth 100 -NoEnumerate
+            # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1 (adversary 69828b64 A2): a fraction the parser rounded to a whole number reads as its own text
+            Restore-GuiSmokeJsonNumberText -Object $smoke -Text $parseText
         }
         catch {
+            $smoke = $null
             $parseError = ($_.Exception.Message -replace '\s+', ' ')
         }
     }
@@ -185,10 +188,9 @@ function Assert-RecordedFileBinding {
     }
     $recordedPath = [string](Get-NestedValue -Object $Recorded -Path "path")
     $recordedSha = [string](Get-NestedValue -Object $Recorded -Path "sha256")
-    $recordedLength = Get-NestedValue -Object $Recorded -Path "length"
     if (-not [string]::Equals($Actual.path, $recordedPath, [StringComparison]::OrdinalIgnoreCase) -or
         $Actual.sha256 -ne $recordedSha -or
-        [int64]$Actual.length -ne [int64]$recordedLength) {
+        [int64]$Actual.length -ne (Get-RequiredReceiptCounter $Recorded "length" "$Label capture-time binding")) {
         throw "$Label current bytes do not match its capture-time binding."
     }
 }
@@ -217,7 +219,12 @@ function Convert-PlaybackLogLineToObject {
             [System.Globalization.NumberStyles]::Float,
             [System.Globalization.CultureInfo]::InvariantCulture,
             [ref]$doubleValue)) {
-            $result[$key] = $doubleValue
+            # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1: an integer too large for Int64, or a fraction the double parser rounded to a whole
+            # number, stays TEXT: the double has lost its digits, and Get-GuiSmokeExactCounter can only refuse what it can still see.
+            if ([regex]::IsMatch($rawValue, '^[+-]?[0-9]+\z') -or
+                ([Math]::Floor($doubleValue) -eq $doubleValue -and [Math]::Abs($doubleValue) -lt 9007199254740992.0 -and
+                 -not (Test-GuiSmokeIntegerLiteral -Text $rawValue))) { $result[$key] = $rawValue }
+            else { $result[$key] = $doubleValue }
         }
         else {
             $result[$key] = $rawValue
@@ -290,14 +297,33 @@ function Get-NestedValue {
     $current
 }
 
+function Get-RequiredReceiptCounter {
+    # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1: one receipt or log counter a binding compares, read by the gate's exact reader. A plain [int64]
+    # cast rounded 1.5 to 2, read an empty string or a missing field as 0 (two missing fields then compared equal, a pass by accident) and
+    # threw an untyped error past Int64. Refused here in the shape of the callers' own refusals: a throw that names the field.
+    param(
+        [object]$Object,
+        [string]$Path,
+        [string]$Label
+    )
+
+    $value = Get-GuiSmokeCounterField -Object $Object -Path $Path
+    $read = Get-GuiSmokeExactCounter -Value $value
+    if (-not $read.present) { throw "$Label $Path is missing; a missing counter is never read as 0." }
+    if (-not $read.ok) { throw "$Label $Path=$value is not an exact integer ($($read.reason))." }
+    $read.value
+}
+
 function Get-FirstNestedValue {
     param(
         [object]$Object,
-        [string[]]$Paths
+        [string[]]$Paths,
+        [switch]$Counter
     )
 
     foreach ($path in $Paths) {
-        $value = Get-NestedValue -Object $Object -Path $path
+        # -Counter: a list in a counter's place is kept for the exact reader to refuse, never unrolled into its one element
+        $value = if ($Counter) { Get-GuiSmokeCounterField -Object $Object -Path $path } else { Get-NestedValue -Object $Object -Path $path }
         if ($null -ne $value -and -not [string]::IsNullOrWhiteSpace([string]$value)) {
             return $value
         }
@@ -398,17 +424,19 @@ function Get-LegEvidenceBinding {
     Assert-RecordedFileBinding `
         -Actual $manifest -Recorded (Get-NestedValue $Smoke "evidence.inputs.buildManifest") `
         -Label "$Name build manifest"
-    $manifestData = Get-Content -LiteralPath $manifest.path -Raw | ConvertFrom-Json -Depth 50
+    $manifestText = Get-Content -LiteralPath $manifest.path -Raw
+    $manifestData = $manifestText | ConvertFrom-Json -Depth 50
+    Restore-GuiSmokeJsonNumberText -Object $manifestData -Text $manifestText
     $buildSha = [string](Get-NestedValue -Object $manifestData -Path "head")
     $git = Get-GitTreeBinding -Smoke $Smoke -BuildSha $buildSha -Label $Name
     if ((Get-NestedValue $manifestData "dirty") -ne $false -or
-        [int](Get-NestedValue $manifestData "provenanceStampDirty") -ne 0 -or
+        (Get-RequiredReceiptCounter $manifestData "provenanceStampDirty" "$Name build manifest") -ne 0 -or
         (Get-NestedValue $manifestData "provenanceStampShaMatchesHead") -ne $true -or
         [string](Get-NestedValue $manifestData "provenanceStampSha") -ne $buildSha -or
         [string](Get-NestedValue $manifestData "sha256") -ne $exe.sha256 -or
         [string](Get-NestedValue $manifestData "exe") -ne [IO.Path]::GetFileName($exe.path) -or
         (Get-NestedValue $manifestData "selfContained") -ne $true -or
-        [int](Get-NestedValue $manifestData "launchProbe.exitCode") -ne 0) {
+        (Get-RequiredReceiptCounter $manifestData "launchProbe.exitCode" "$Name build manifest") -ne 0) {
         throw "$Name build manifest is dirty, unbound, or not independently runnable."
     }
     $stamp = Get-EmbeddedBuildStamp -Path $exe.path
@@ -435,7 +463,9 @@ function Get-LegEvidenceBinding {
     if ($rawMetadata -notmatch 'run_metadata=(?<json>\{.*\})') {
         throw "$Name run metadata line is malformed."
     }
-    $loggedMetadata = $Matches["json"] | ConvertFrom-Json -Depth 50
+    $loggedMetadataText = $Matches["json"]
+    $loggedMetadata = $loggedMetadataText | ConvertFrom-Json -Depth 50
+    Restore-GuiSmokeJsonNumberText -Object $loggedMetadata -Text $loggedMetadataText
     if ((Convert-ToStableValueText $loggedMetadata) -ne
         (Convert-ToStableValueText (Get-NestedValue $Smoke "log.runMetadata"))) {
         throw "$Name parsed run metadata differs from the per-run log snapshot."
@@ -443,8 +473,8 @@ function Get-LegEvidenceBinding {
     $nonce = [string](Get-NestedValue $Smoke "evidence.runNonce")
     if ($nonce -notmatch '^[0-9a-f]{32}$' -or
         [string](Get-NestedValue $loggedMetadata "gui_smoke_run_nonce") -ne $nonce -or
-        [int64](Get-NestedValue $loggedMetadata "process_id") -ne
-            [int64](Get-NestedValue $Smoke "process.id") -or
+        (Get-RequiredReceiptCounter $loggedMetadata "process_id" "$Name run metadata") -ne
+            (Get-RequiredReceiptCounter $Smoke "process.id" "$Name smoke") -or
         [string](Get-NestedValue $loggedMetadata "build_sha") -ne $buildSha) {
         throw "$Name run nonce/process/build binding is invalid."
     }
@@ -482,12 +512,12 @@ function Get-LegEvidenceBinding {
         (Convert-ToStableValueText (Get-NestedValue $Smoke "visualQuality.visualState"))) {
         throw "$Name visual state differs from the per-run log snapshot."
     }
-    if ([int64](Get-NestedValue $summary "last_presented_frame") -ne
-            [int64](Get-NestedValue $Smoke "validation.lastPresentedFrame") -or
-        [int64](Get-NestedValue $summary "first_presented_frame") -ne
-            [int64](Get-NestedValue $Smoke "validation.firstPresentedFrame") -or
-        [int64](Get-NestedValue $summary "presented_frames") -ne
-            [int64](Get-NestedValue $Smoke "validation.presentedFrames")) {
+    if ((Get-RequiredReceiptCounter $summary "last_presented_frame" "$Name playback summary") -ne
+            (Get-RequiredReceiptCounter $Smoke "validation.lastPresentedFrame" "$Name smoke") -or
+        (Get-RequiredReceiptCounter $summary "first_presented_frame" "$Name playback summary") -ne
+            (Get-RequiredReceiptCounter $Smoke "validation.firstPresentedFrame" "$Name smoke") -or
+        (Get-RequiredReceiptCounter $summary "presented_frames" "$Name playback summary") -ne
+            (Get-RequiredReceiptCounter $Smoke "validation.presentedFrames" "$Name smoke")) {
         throw "$Name playback summary differs from the per-run log snapshot."
     }
 
@@ -503,16 +533,16 @@ function Get-LegEvidenceBinding {
             [StringComparison]::OrdinalIgnoreCase) -or
         $screenshot.sha256 -ne [string](Get-NestedValue $capture "image.sha256") -or
         $screenshot.sha256 -ne [string](Get-NestedValue $screenshotEvent "sha256") -or
-        [int64]$screenshot.length -ne [int64](Get-NestedValue $capture "length") -or
-        [int64]$screenshot.length -ne [int64](Get-NestedValue $screenshotEvent "bytes") -or
-        [int]$image.width -ne [int](Get-NestedValue $screenshotEvent "width") -or
-        [int]$image.height -ne [int](Get-NestedValue $screenshotEvent "height") -or
-        [int64](Get-NestedValue $capture "frame") -ne [int64](Get-NestedValue $screenshotEvent "frame") -or
-        [int64](Get-NestedValue $capture "serial") -ne [int64](Get-NestedValue $screenshotEvent "serial") -or
-        [int64](Get-NestedValue $capture "generation") -ne [int64](Get-NestedValue $screenshotEvent "generation") -or
-        [int64](Get-NestedValue $screenshotEvent "frame") -ne
-            [int64](Get-NestedValue $summary "last_presented_frame") -or
-        [int64](Get-NestedValue $screenshotEvent "serial") -le 0) {
+        [int64]$screenshot.length -ne (Get-RequiredReceiptCounter $capture "length" "$Name screenshot capture") -or
+        [int64]$screenshot.length -ne (Get-RequiredReceiptCounter $screenshotEvent "bytes" "$Name screenshot event") -or
+        [int]$image.width -ne (Get-RequiredReceiptCounter $screenshotEvent "width" "$Name screenshot event") -or
+        [int]$image.height -ne (Get-RequiredReceiptCounter $screenshotEvent "height" "$Name screenshot event") -or
+        (Get-RequiredReceiptCounter $capture "frame" "$Name screenshot capture") -ne (Get-RequiredReceiptCounter $screenshotEvent "frame" "$Name screenshot event") -or
+        (Get-RequiredReceiptCounter $capture "serial" "$Name screenshot capture") -ne (Get-RequiredReceiptCounter $screenshotEvent "serial" "$Name screenshot event") -or
+        (Get-RequiredReceiptCounter $capture "generation" "$Name screenshot capture") -ne (Get-RequiredReceiptCounter $screenshotEvent "generation" "$Name screenshot event") -or
+        (Get-RequiredReceiptCounter $screenshotEvent "frame" "$Name screenshot event") -ne
+            (Get-RequiredReceiptCounter $summary "last_presented_frame" "$Name playback summary") -or
+        (Get-RequiredReceiptCounter $screenshotEvent "serial" "$Name screenshot event") -le 0) {
         throw "$Name screenshot bytes/frame/serial are not atomically bound to the run log."
     }
 
@@ -1173,11 +1203,11 @@ foreach ($leg in @(
 )) {
     $validationOk = Get-NestedValue $leg.Smoke "validation.ok"
     $launchOnly = Get-NestedValue $leg.Smoke "validation.launchOnlyProbe"
-    $presented = Get-FirstNestedValue $leg.Smoke @(
+    $presented = Get-FirstNestedValue -Counter $leg.Smoke @(
         "validation.presentedFrames", "log.summary.presented_frames")
-    $firstPresented = Get-FirstNestedValue $leg.Smoke @(
+    $firstPresented = Get-FirstNestedValue -Counter $leg.Smoke @(
         "validation.firstPresentedFrame", "log.summary.first_presented_frame")
-    $lastPresented = Get-FirstNestedValue $leg.Smoke @(
+    $lastPresented = Get-FirstNestedValue -Counter $leg.Smoke @(
         "validation.lastPresentedFrame", "log.summary.last_presented_frame")
     $presentedFrameEvidence[$leg.Name] = [pscustomobject]@{
         presentedFrames = $presented
@@ -1190,11 +1220,24 @@ foreach ($leg in @(
     if ($launchOnly -eq $true) {
         $failures += "$($leg.Name) smoke is launch-only and cannot enter a playback A/B."
     }
-    if ($null -eq $presented -or [int64]$presented -lt 2) {
+    # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1: a counter that is present but not an exact integer is a failure that names it, never a cast
+    $presentedRead = Get-GuiSmokeExactCounter -Value $presented
+    $firstRead = Get-GuiSmokeExactCounter -Value $firstPresented
+    $lastRead = Get-GuiSmokeExactCounter -Value $lastPresented
+    foreach ($counter in @(
+        [pscustomobject]@{ Name = "presentedFrames"; Value = $presented; Read = $presentedRead },
+        [pscustomobject]@{ Name = "firstPresentedFrame"; Value = $firstPresented; Read = $firstRead },
+        [pscustomobject]@{ Name = "lastPresentedFrame"; Value = $lastPresented; Read = $lastRead }
+    )) {
+        if (-not $counter.Read.ok) {
+            $failures += "$($leg.Name) smoke $($counter.Name)=$($counter.Value) is not an exact integer ($($counter.Read.reason))."
+        }
+    }
+    if (-not $presentedRead.present -or ($presentedRead.ok -and $presentedRead.value -lt 2)) {
         $failures += "$($leg.Name) smoke did not present at least two frames."
     }
-    if ($null -eq $firstPresented -or $null -eq $lastPresented -or
-        [int64]$firstPresented -eq [int64]$lastPresented) {
+    if (-not $firstRead.present -or -not $lastRead.present -or
+        ($firstRead.ok -and $lastRead.ok -and $firstRead.value -eq $lastRead.value)) {
         $failures += "$($leg.Name) smoke did not prove displayed-frame advancement."
     }
 }
@@ -1235,8 +1278,10 @@ if ($displayComparability.status -ne 'same') {
 
 $beforeLastPresented = $presentedFrameEvidence.before.lastPresentedFrame
 $afterLastPresented = $presentedFrameEvidence.after.lastPresentedFrame
-if ($null -eq $beforeLastPresented -or $null -eq $afterLastPresented -or
-    [int64]$beforeLastPresented -ne [int64]$afterLastPresented) {
+$beforeLastRead = Get-GuiSmokeExactCounter -Value $beforeLastPresented
+$afterLastRead = Get-GuiSmokeExactCounter -Value $afterLastPresented
+if (-not $beforeLastRead.present -or -not $afterLastRead.present -or -not $beforeLastRead.ok -or -not $afterLastRead.ok -or
+    $beforeLastRead.value -ne $afterLastRead.value) {
     $failures += (
         "Screenshot A/B is not frame-locked: before lastPresentedFrame=" +
         "$beforeLastPresented, after lastPresentedFrame=$afterLastPresented."

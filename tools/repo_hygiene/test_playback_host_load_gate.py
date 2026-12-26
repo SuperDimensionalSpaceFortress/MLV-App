@@ -3899,7 +3899,8 @@ class ResidueR2CudaAbReadSmokeSummaryTests(_ProbeCase):
     script = CUDA_AB_SCRIPT
     functions = ["Convert-PlaybackLogLineToObject", "Get-ScopedPlaybackLogLines", "Add-NullableDouble", "Get-AverageOrNull", "Convert-ToNullableDouble",
                  "Convert-ToNullableInt64", "Get-NestedValue", "Get-SmokeSummaryHostLoadFields", "Read-SmokeSummary"]
-    preamble = f"Import-Module '{VENUE_CHAIN_MODULE}' -Function ConvertFrom-VenueSmokeResultText, Find-VenueJsonDuplicateMember -DisableNameChecking\n"
+    # Read-SmokeSummary reads its counters through the gate's exact reader, which the script dot-sources before its own functions
+    preamble = f". '{CUDA_AB_SCRIPT.parent / 'gui-smoke-length-gate.ps1'}'\nImport-Module '{VENUE_CHAIN_MODULE}' -Function ConvertFrom-VenueSmokeResultText, Find-VenueJsonDuplicateMember -DisableNameChecking\n"
 
     def _summary(self, text: str) -> subprocess.CompletedProcess:
         smoke = self.tmp / "smoke.json"
@@ -4335,7 +4336,9 @@ class ResidueR2SiblingReaderTests(unittest.TestCase):
         self.assertIn("try { $result = ConvertFrom-Json -InputObject $resultText -NoEnumerate }", p3)
         self.assertIn("try { $summary = $summaryText | ConvertFrom-Json }", p3)
         # (A9 sibling: the packet manifest's parse is a recorded import failure too)
-        self.assertIn("try { $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json }", p3)
+        # (GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1: the parse and the number-text step share one read of the manifest, inside one try)
+        self.assertRegex(p3.replace("\r\n", "\n"), r"try \{\n +\$manifestText = Get-Content -LiteralPath \$manifestPath -Raw\n +\$manifest = \$manifestText \| ConvertFrom-Json\n"
+                         r" +Restore-GuiSmokeJsonNumberText -Object \$manifest -Text \$manifestText\n +\}\n +catch \{ \$manifest = \$null; Add-Failure \$importFailures ")
         self.assertNotIn("        $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json\n", p3)
         # adversary-88890049.json A2: a null manifest lists no artifact (@($null) is one null entry whose empty path named the extraction directory)
         self.assertIn("foreach ($file in @(@($manifest.files) | Where-Object { $null -ne $_ })) {", p3)

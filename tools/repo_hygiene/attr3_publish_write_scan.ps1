@@ -220,7 +220,9 @@ if ($ModulePath.Count -eq 0) {
         (Join-Path $PSScriptRoot '..\profiling\bachelor\AttrCudaOwnerFootage.psm1'),
         # UM-DISPLAY-SELECT-AND-LOG-1 round 3: the shared display-identity parser the job embeds
         # (ConvertFrom-GuiSmokeDisplayLog / Get-GuiSmokeDisplayIdentity), a pinned closure sibling.
-        (Join-Path $PSScriptRoot '..\profiling\gui-smoke-display-identity.ps1')
+        (Join-Path $PSScriptRoot '..\profiling\gui-smoke-display-identity.ps1'),
+        # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1: the exact counter reader the job embeds (Get-GuiSmokeExactCounter), a pinned closure sibling too.
+        (Join-Path $PSScriptRoot '..\profiling\gui-smoke-length-gate.ps1')
     )
 }
 

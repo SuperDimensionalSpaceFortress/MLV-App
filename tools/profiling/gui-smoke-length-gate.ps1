@@ -1011,6 +1011,90 @@ function Get-GuiSmokeExactCounter {
     return [pscustomobject]@{ present = $true; ok = $true; value = [int64]$exact; reason = '' }
 }
 
+function Get-GuiSmokeCounterScalar {
+    # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1 (adversary 69828b64 A1): Get-GuiSmokeExactCounter judges the STRING of a value, and the string of a
+    # one-element array is its element, so a receipt's "fallbackFrameCount":[0] read as 0. A list or a map is handed on as a marker text that the
+    # exact reader refuses and the caller's refusal prints; every other value is returned as it is.
+    param([AllowNull()]$Value)
+    if ($Value -is [Collections.IEnumerable] -and $Value -isnot [string]) { return "not-a-scalar($($Value.GetType().Name))" }
+    return $Value
+}
+
+function Get-GuiSmokeCounterField {
+    # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1 (adversary 69828b64 A1): the value at a dotted path of a parsed receipt, for the exact reader. $null when
+    # any part is absent. The path is walked HERE because a function that returns a property value unrolls a one-element array into its element.
+    param([AllowNull()]$Object, [Parameter(Mandatory = $true)][string]$Path)
+    $current = $Object
+    foreach ($part in $Path.Split('.')) {
+        if ($null -eq $current) { return $null }
+        $property = $current.PSObject.Properties[$part]
+        if (-not $property) { return $null }
+        $current = $property.Value
+    }
+    return (Get-GuiSmokeCounterScalar -Value $current)
+}
+
+function Restore-GuiSmokeJsonNumberText {
+    <#
+    .SYNOPSIS
+    GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1 (adversary 69828b64 A2): puts back, in place, the JSON TEXT of every number in -Object (what
+    ConvertFrom-Json made of -Text) that is a fraction the parser rounded to a whole double: 1e-400 is not 0 and 0.99999999999999999999999 is not 1,
+    but only the text can say so. Get-GuiSmokeExactCounter then refuses that text. Every other value keeps its type and value.
+    A document that spells no such number is left alone without a walk: a literal that rounds to a whole number has an exponent or at least 16
+    characters. In a document that spells one, a whole double whose own text cannot be found (the text is not standard JSON) THROWS, and the callers
+    treat that as a parse refusal; it is never read as the rounded number. Same reader and options as Get-GuiSmokeProfileReceiptSummary.
+    #>
+    param([AllowNull()]$Object, [AllowNull()][AllowEmptyString()][string]$Text)
+    if ($null -eq $Object -or [string]::IsNullOrEmpty($Text)) { return }
+    $isRounded = { param([double]$number, [string]$literal)
+        [Math]::Floor($number) -eq $number -and [Math]::Abs($number) -lt 9007199254740992.0 -and -not (Test-GuiSmokeIntegerLiteral -Text $literal) }
+    $suspect = $false
+    foreach ($match in [regex]::Matches($Text, '[0-9.]+[eE][+-]?[0-9]+|[0-9.]{16,}')) {
+        $parsed = 0.0
+        if ([double]::TryParse($match.Value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$parsed) -and
+            (& $isRounded $parsed $match.Value)) { $suspect = $true; break }
+    }
+    if (-not $suspect) { return }
+    $document = $null
+    try {
+        $options = [System.Text.Json.JsonDocumentOptions]@{ MaxDepth = 1024; CommentHandling = 'Skip'; AllowTrailingCommas = $true }
+        $document = [System.Text.Json.JsonDocument]::Parse($Text.TrimStart([char]0xFEFF), $options)
+    } catch { $document = $null }
+    try {
+        $root = if ($null -ne $document) { $document.RootElement } else { $null }
+        # ConvertFrom-Json without -NoEnumerate hands a one-element root array on as its element
+        if ($null -ne $root -and $root.ValueKind -eq 'Array' -and $root.GetArrayLength() -eq 1 -and $Object -isnot [Collections.IList]) { $root = $root[0] }
+        $pending = [Collections.Generic.Stack[object]]::new()
+        $pending.Push([pscustomobject]@{ Node = $Object; Element = $root })
+        while ($pending.Count -gt 0) {
+            $item = $pending.Pop()
+            $isList = $item.Node -is [Collections.IList]
+            $elements = @{}
+            if ($null -ne $item.Element) {
+                if ($isList -and $item.Element.ValueKind -eq 'Array') { $at = 0; foreach ($member in $item.Element.EnumerateArray()) { $elements["$at"] = $member; $at++ } }
+                elseif (-not $isList -and $item.Element.ValueKind -eq 'Object') { foreach ($member in $item.Element.EnumerateObject()) { $elements[$member.Name] = $member.Value } }
+            }
+            $names = if ($isList) { @(0..($item.Node.Count - 1) | Where-Object { $item.Node.Count -gt 0 }) } else { @($item.Node.PSObject.Properties | ForEach-Object { $_.Name }) }
+            foreach ($name in $names) {
+                $value = $null
+                if ($isList) { $value = $item.Node[$name] } else { $value = $item.Node.PSObject.Properties[$name].Value }
+                $element = $elements["$name"]
+                if ($value -is [double]) {
+                    if ([Math]::Floor($value) -ne $value -or [Math]::Abs($value) -ge 9007199254740992.0) { continue }
+                    if ($null -eq $element -or $element.ValueKind -ne 'Number') { throw "the JSON text of the number '$name' could not be verified, so its rounded value is not read" }
+                    $literal = $element.GetRawText()
+                    if (& $isRounded $value $literal) {
+                        if ($isList) { $item.Node[$name] = $literal } else { $item.Node.PSObject.Properties[$name].Value = $literal }
+                    }
+                }
+                elseif ($value -is [Collections.IList] -or $value -is [Management.Automation.PSCustomObject]) {
+                    $pending.Push([pscustomobject]@{ Node = $value; Element = $element })
+                }
+            }
+        }
+    } finally { if ($null -ne $document) { $document.Dispose() } }
+}
+
 function Get-GuiSmokeAbsentReceiptFields {
     <#
     .SYNOPSIS

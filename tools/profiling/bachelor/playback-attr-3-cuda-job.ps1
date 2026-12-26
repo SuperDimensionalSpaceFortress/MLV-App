@@ -1072,6 +1072,12 @@ $embeddedFunctions = $embeddedFunctions + "`r`n# VENUE-SESSION-LOCKED-REFUSAL-1 
 $embeddedFunctions = $embeddedFunctions + "`r`n# HFR-CONFORM-AWARE-RECEIPT-ORACLES-1 >>>`r`n" + (Get-AttrCudaEmbeddedFunctionSource -Name @(
     'Get-AttrCudaConformAwareSourceFramesVerdict'
 )) +"`r`n# HFR-CONFORM-AWARE-RECEIPT-ORACLES-1 <<<"
+# GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1: the gate's exact counter reader, which the embedded source-frame oracle calls (the emitted job has no
+# sibling file to load it from), spliced inside its own sentinel brackets for the same byte-identity reason as the splices above.
+$embeddedFunctions = $embeddedFunctions + "`r`n# COUNTER-EXACT-READ-1 >>>`r`n" + (Get-AttrCudaEmbeddedFunctionSource -ModulePath (Join-Path $PSScriptRoot '..\gui-smoke-length-gate.ps1') -Name @(
+    'Test-GuiSmokeIntegerLiteral',
+    'Get-GuiSmokeExactCounter'
+)) +"`r`n# COUNTER-EXACT-READ-1 <<<"
 # PRESENTMON-BACHELOR-CUDA-INTERNAL-GAP-1: the temporal arm over the app's swap window (it calls the embedded Get-AttrCudaTemporalCoverage and the strict swap-stamp reader
 # beside it, which the job-stop arm calls too), spliced inside its own sentinel brackets for the same byte-identity reason as the splices above.
 $embeddedFunctions = $embeddedFunctions + "`r`n# PRESENTMON-BACHELOR-CUDA-INTERNAL-GAP-1 >>>`r`n" + (Get-AttrCudaEmbeddedFunctionSource -Name @(

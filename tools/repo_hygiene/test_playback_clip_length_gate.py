@@ -1492,7 +1492,10 @@ class SourceFramesOracleParityTests(unittest.TestCase):
         needle = "-replace 'under 20 s of real footage', 'under 10 s of real footage'"
         self.assertEqual(source.count(needle), 1, "the HFR wording replace moved; update this pin")
         with tempfile.TemporaryDirectory(prefix="hfr-wording-red-") as tmp:
-            broken = Path(tmp) / "AttrCudaArtifacts.psm1"
+            # laid out like the tree: the module reads its counters with ..\gui-smoke-length-gate.ps1 (GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1)
+            shutil.copyfile(GATE, Path(tmp) / "gui-smoke-length-gate.ps1")
+            broken = Path(tmp) / "bachelor" / "AttrCudaArtifacts.psm1"
+            broken.parent.mkdir()
             broken.write_text(source.replace(needle, "-replace 'under 21 s of real footage', 'under 10 s of real footage'"), encoding="utf-8")
             with self.assertRaises(AssertionError):
                 self._assert_hfr_wording(broken)
