@@ -71,16 +71,20 @@ def _q(value: object) -> str:
 
 
 def _pwsh(script: str, *, timeout: int = 120) -> subprocess.CompletedProcess:
-    # The output goes to files, not pipes: after a timeout Windows' subprocess.run reads a pipe to its end with no limit,
-    # and a child the script started holds that pipe open for as long as it lives.
-    with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
-        proc = subprocess.run(
-            [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
-            stdout=out, stderr=err, timeout=timeout,
-        )
-        out.seek(0)
-        err.seek(0)
-        return subprocess.CompletedProcess(proc.args, proc.returncode, out.read(), err.read())
+    # One limit covers the run AND its output, which ends only when every process holding the pipes (the script and any
+    # child it started) has let go. Not subprocess.run or `with`: after a timeout run() on Windows reads the pipes to their
+    # end with no limit, and closing a pipe there waits for the thread still reading it.
+    proc = subprocess.Popen(
+        [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
 
 def src_slice(src: str, start: str, end: str, skip: int = 0) -> str:
@@ -916,6 +920,14 @@ def _row_value(settled: tuple):
     return value
 
 
+def _row_values(rows: list[tuple]) -> list:
+    """Every settled row's value. One failed row raises its own failure; several raise one that names each of them."""
+    failed = [(index, error) for index, (_value, error) in enumerate(rows) if error is not None]
+    if len(failed) > 1:
+        raise AssertionError("\n".join(f"row {index}: {error!r}" for index, error in failed))
+    return [_row_value(row) for row in rows]
+
+
 def _each_row(calls: list) -> list[tuple]:
     with ThreadPoolExecutor(max_workers=_ROW_WORKERS) as pool:
         return list(pool.map(_settled, calls))
@@ -936,7 +948,7 @@ def _loop_rows(requests: list[dict], gate: Path = GATE, *, row_timeout: int = _R
 
 def _loop_verdicts(requests: list[dict], gate: Path = GATE, *, row_timeout: int = _ROW_LIMIT_S) -> list[dict]:
     """The verdicts of _loop_rows. A row whose process fails or runs out of time raises, as _loop_verdict does."""
-    return [_row_value(row) for row in _loop_rows(requests, gate, row_timeout=row_timeout)]
+    return _row_values(_loop_rows(requests, gate, row_timeout=row_timeout))
 
 
 # (summary fields, window, launch_only, expected invalid) -- the behaviour table the mutation test reuses.
@@ -1174,8 +1186,10 @@ def _table_rows(gate: Path = GATE) -> list[tuple]:
 
 
 def _table_verdicts(gate: Path = GATE) -> list[tuple]:
-    """_table_rows with each row's verdict; the first failed row raises."""
-    return [(*case, _row_value(row)) for *case, row in _table_rows(gate)]
+    """_table_rows with each row's verdict; failed rows raise, each named."""
+    rows = _table_rows(gate)
+    verdicts = _row_values([row for *_case, row in rows])
+    return [(*case, verdict) for (*case, _row), verdict in zip(rows, verdicts, strict=True)]
 
 
 # CI-UBUNTU-PLAY-GATE-CLASS-COST-1 r2: the rows of a table run at the same time, so a verdict must not depend on anything one
@@ -1206,6 +1220,7 @@ $reports = foreach ($path in $Gate) {
     $tokens = $null; $errors = $null
     $file = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
     $refused = [System.Collections.Generic.List[string]]::new()
+    if ($errors.Count) { $refused.Add("<file>: the source does not parse: $($errors[0].Message)") }
     $everything = Read-Source $file
     $functions = @{}
     foreach ($n in $everything) {
@@ -1239,6 +1254,8 @@ $reports = foreach ($path in $Gate) {
         } elseif ($n -is "$L.CommandParameterAst") {
             if ($n.ParameterName -match '^(ov|ev|wv|iv|pv|outv|errorv|warningv|informationv|pi)') { $bad = 'out-variable parameter' }
         } elseif ($n -is "$L.DataStatementAst") { $bad = 'data statement' }
+        elseif ($n -is "$L.AttributeAst" -and $n.Parent -is "$L.ParamBlockAst" -and
+            $n.TypeName.FullName -match '(^|\.)Alias(Attribute)?$') { $bad = 'a function alias' }
         if ($bad) { $refused.Add("<file>: ${bad}: $($n.Parent.Extent.Text)") }
     }
     $call = [System.Management.Automation.Language.Parser]::ParseInput($Statement, [ref]$tokens, [ref]$errors)
@@ -1392,6 +1409,10 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
             # An alias outranks a function of the same name: `gc` here would run Get-Content, not the function scanned.
             "a function an alias outranks": (
                 source.replace(verdict, f"\n    $null = gc fixture.ready{verdict}") + "\nfunction gc { $true }\n"),
+            # sol A1 and A5 on 0f9e893c8: an alias a function declares for itself, and source the parser gave up on.
+            "a function declares another one's name as its alias": source + (
+                "\nfunction Test-GateShadow { [Alias('Test-GuiSmokeIntegerLiteral')] param([string]$Text) " + read + " }\n"),
+            "source that does not parse": source + "\n<# never closed\n",
         })
         mutants = [self.tmp_gate(text) for text in mutated_sources.values()]
         for name, report in zip(mutated_sources, self._shared_state_reports(mutants), strict=True):
@@ -1514,29 +1535,71 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         self.assertIsInstance(rows[0][1], subprocess.TimeoutExpired, rows[0])
         self.assertEqual(rows[1][0].stdout.strip(), "1", rows[1])
 
-    def test_no_child_holding_the_output_can_stretch_a_row_past_its_limit(self) -> None:
-        # The same bound swept over every limit, row duration and child lifetime, with no process and no sleep: the
-        # stand-in waits the way CPython does, which reads a PIPE to its end (that is, until the child lets go).
+    def test_a_row_is_judged_on_all_its_output_and_within_its_limit(self) -> None:
+        # sol A3 and A4 on 0f9e893c8, swept over every limit, row duration and child lifetime with no process and no
+        # sleep: a row passes only once its output has ENDED (the row and every child holding it let go), and settles by
+        # its limit either way. The stand-in is a Popen: a PIPE ends when the last holder lets go, a file does not say.
         clock = []
 
-        def cpython(args, *, timeout, capture_output=False, stdout=None, stderr=None, **_options):
-            piped = capture_output or subprocess.PIPE in (stdout, stderr)
-            takes, held = (float(part) for part in args[-1].split())
-            waited = max(takes, held) if piped else takes
-            if waited > timeout:
-                clock.append(max(timeout, held) if piped else timeout)
-                raise subprocess.TimeoutExpired(args, timeout)
-            clock.append(waited)
-            return subprocess.CompletedProcess(args, 0, "", "")
+        class Popen:
+            def __init__(self, args, *, stdout=None, **_options):
+                self.args, self.returncode, self.stdout, self.stderr = args, 0, None, None
+                takes, held = (float(part) for part in args[-1].split())
+                self.ends = max(takes, held) if stdout == subprocess.PIPE else takes
+
+            def communicate(self, input=None, timeout=None):
+                if timeout is None:   # an unbounded drain: CPython's run() on Windows after a timeout
+                    clock.append(self.ends)
+                    return "", ""
+                clock.append(min(self.ends, timeout))
+                if self.ends > timeout:
+                    raise subprocess.TimeoutExpired(self.args, timeout)
+                return "", ""
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
 
         seconds = [0, 0.001, 4.999, 5, 5.001, 30, 119.999, 120, 120.001, 130, 3600]
-        with mock.patch.object(subprocess, "run", cpython):
+        with mock.patch.object(subprocess, "Popen", Popen):
             for limit in (0.001, 5, 119.999, 120):
                 for takes in seconds:
                     for held in seconds:
                         clock.clear()
-                        _settled(lambda: _pwsh(f"{takes} {held}", timeout=limit))
-                        self.assertEqual(clock, [min(takes, limit)], (limit, takes, held))
+                        _proc, error = _settled(lambda: _pwsh(f"{takes} {held}", timeout=limit))
+                        ends = max(takes, held)
+                        self.assertEqual((clock, error is None), ([min(ends, limit)], ends <= limit), (limit, takes, held))
+
+    def test_output_a_child_writes_after_the_row_exits_is_still_read(self) -> None:
+        # sol A3 on 0f9e893c8: a verdict followed by more output must not be judged on the part written first.
+        late = (f"Start-Process -NoNewWindow -FilePath {_q(PWSH)} -ArgumentList "
+                "'-NoLogo','-NoProfile','-NonInteractive','-Command','\"Start-Sleep -Seconds 5; 7\"'; 'first'")
+        self.assertEqual(_pwsh(late, timeout=90).stdout.split(), ["first", "7"])
+
+    def test_every_failed_row_of_a_batch_is_named(self) -> None:
+        # sol A2 on 0f9e893c8: a batch raised its first failed row only, and the others vanished.
+        def stand_in(script: str, *, timeout: float = 120) -> subprocess.CompletedProcess:
+            if "first" in script:
+                raise subprocess.TimeoutExpired("pwsh", timeout)
+            raise OSError("second row only")
+
+        requests = [dict(line="first", window=24), dict(line="second", window=24)]
+        with mock.patch(f"{__name__}._pwsh", stand_in):
+            with self.assertRaises(AssertionError) as caught:
+                _loop_verdicts(requests)
+        for expected in ("row 0", "TimeoutExpired", "row 1", "second row only"):
+            self.assertIn(expected, str(caught.exception))
 
     def test_a_row_whose_output_is_not_one_verdict_object_is_refused(self) -> None:
         # sol A4 on a45015fcc: a zero exit with `null` or a list was handed on as a verdict.
