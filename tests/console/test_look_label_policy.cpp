@@ -1411,7 +1411,7 @@ TEST(LookLabelWiring, A1r18bEveryOutcomeChangeIsFollowedByARelabel)
         }
     }
     printf("[A1r18bW] sites=%d\n", sites);
-    ASSERT_EQ(12, sites);
+    ASSERT_EQ(13, sites);   // the 13th: a click on Dynamic that makes the grade again, through the switch handler
     // The switch-off branch relabels after its clear.
     const QString toggle = functionBody(mw, QStringLiteral("void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )"));
     const int cleared = toggle.indexOf(QStringLiteral("m_lookAssistFlavorOutcome.clear();   // the baseline is back"));
