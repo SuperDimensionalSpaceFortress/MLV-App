@@ -33,6 +33,7 @@ extern "C" {
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -373,11 +374,27 @@ struct BatchScope
     }
 };
 
-ProcessResult exportCdng(Rig & rig, const QString & out)
+ProcessResult exportCdng(Rig & rig, const QString & out, int codec = CODEC_CDNG, bool audio = false)
 {
     return CdngSequenceExport::exportCdngSequence(
-        rig.video(), out, QStringLiteral("D"), CODEC_CDNG, CODEC_CNDG_DEFAULT, 1, kFrames,
-        STRETCH_H_100, STRETCH_V_100, false, true);
+        rig.video(), out, QStringLiteral("D"), codec, CODEC_CNDG_DEFAULT, 1, kFrames,
+        STRETCH_H_100, STRETCH_V_100, audio, true);
+}
+
+/* One second of silence, as the opener leaves it; the clip owns and frees the buffer. */
+void addSound(mlvObject_t * video)
+{
+    video->MLVI.audioClass = 1;
+    video->WAVI = header<mlv_wavi_hdr_t>("WAVI");
+    video->WAVI.format = 1;
+    video->WAVI.channels = 2;
+    video->WAVI.samplingRate = 48000;
+    video->WAVI.bytesPerSecond = 192000;
+    video->WAVI.blockAlign = 4;
+    video->WAVI.bitsPerSample = 16;
+    video->audios = 1;
+    video->audio_size = 192000;
+    video->audio_data = static_cast<uint8_t *>(std::calloc(1, 192000 + 64));
 }
 
 int filesUnder(const QString & root)
@@ -391,7 +408,7 @@ int filesUnder(const QString & root)
 QString readText(const QString & path)
 {
     QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) return QString();
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) return QString();
     return QString::fromUtf8(file.readAll());
 }
 
@@ -535,13 +552,42 @@ TEST(DarkFrameLoadFailure, ACdngExportRefusesEveryFrameWhoseDarkFrameDoesNotLoad
             std::fprintf(stderr, "ROW5 async=%d skip=%d success=%d exported=%d skipped=%d files=%d error=%s\n", async,
                          skip, result.success ? 1 : 0, result.framesExported, result.framesSkipped, filesUnder(out),
                          result.errorMessage.toLocal8Bit().constData());
+            /* Nothing was exported, so the job failed with --skip-errors too. */
             const QString reason = QStringLiteral("dark frame could not be loaded");
-            const bool refused = skip ? result.framesSkipped == static_cast<int>(kFrames)
-                                      : !result.success && result.errorMessage.contains(reason);
-            if (!refused || result.framesExported != 0 || filesUnder(out) != 0 || !readText(logPath).contains(reason))
+            const bool refused = !result.success && result.errorMessage.contains(reason)
+                              && (!skip || result.framesSkipped == static_cast<int>(kFrames));
+            if (!refused ||result.framesExported != 0 || filesUnder(out) != 0 || !readText(logPath).contains(reason))
                 wrong += "async=" + std::to_string(async) + " skip=" + std::to_string(skip) + "; ";
         }
     ASSERT_EQ(std::string(), wrong);
+}
+
+/* The sound file is written before the first frame: a refused export leaves an earlier one alone. A pass-through export
+ * uses no dark frame and is not refused. */
+TEST(DarkFrameLoadFailure, ARefusedCdngExportKeepsTheSoundFileOfAnEarlierOne)
+{
+    struct Case { int mode; int codec; bool exports; };
+    const Case cases[] = { { 2, CODEC_CDNG, false }, { 2, CODEC_CDNG_FAST, true }, { 0, CODEC_CDNG, true } };
+    for (const Case & c : cases)
+    {
+        Rig rig;
+        rig.open(darkBlock(nullptr));
+        llrpSetDarkFrameMode(rig.video(), c.mode);
+        addSound(rig.video());
+        ASSERT_TRUE(doesMlvHaveAudio(rig.video()));
+        const QString out = rig.path("out");
+        const QString wav = out + QStringLiteral("/D/D.wav");
+        ASSERT_TRUE(QDir().mkpath(out + QStringLiteral("/D")));
+        ASSERT_TRUE(writeFile(wav, QByteArray("earlier")));
+        ProcessResult result;
+        {
+            BatchScope scope(rig.path("run.log"), false, false);
+            result = exportCdng(rig, out, c.codec, true);
+        }
+        ASSERT_EQ(c.exports, result.success);
+        ASSERT_EQ(c.exports ? static_cast<int>(kFrames) : 0, result.framesExported);
+        ASSERT_EQ(!c.exports, readText(wav) == QStringLiteral("earlier"));
+    }
 }
 
 /* Row 6, source only (see the file header): the rendered batch export asks for the dark frame before it completes its
@@ -552,7 +598,7 @@ TEST(DarkFrameLoadFailure, ARenderedBatchExportChecksTheDarkFrameBeforeItsPlan)
     const int exporter = source.indexOf(QStringLiteral("int BatchRunner::exportRenderedVideoFile("));
     ASSERT_TRUE(exporter >= 0);
     const int graded = source.indexOf(QStringLiteral("ReceiptGradeApplier::applyDebayer( receipt, mlvObject );"), exporter);
-    const int prepared = source.indexOf(QStringLiteral("llrpPrepareDarkFrameForExport( mlvObject )"), exporter);
+    const int prepared = source.indexOf(QStringLiteral("const int darkFrame = llrpPrepareDarkFrameForExport( mlvObject );\n    if( darkFrame < 0 )\n    {"), exporter);
     const int exit4 = source.indexOf(QStringLiteral("renderedPreEncodeExit( 4,"), prepared);
     const int line = source.indexOf(QStringLiteral("[BATCH] ERROR: RENDER_DARK_FRAME_NOT_LOADED clip=%1 source=%2"), prepared);
     const int planned = source.indexOf(QStringLiteral("batchRenderedVideoJobPlanWithMetadata("), exporter);
@@ -590,6 +636,8 @@ TEST(DarkFrameLoadFailure, TheThreadFlagTellsWhetherTheLastRunLackedItsDarkFrame
     rig.setName(kDarkA);
     ASSERT_EQ(0, runFixes(rig.video())); /* off */
     llrpSetDarkFrameMode(rig.video(), 1);
+    ASSERT_EQ(-1, llrpPrepareDarkFrameForExport(rig.video()));
+    ASSERT_EQ(0, llrpDarkFrameLoadFailedForCurrentThread()); /* the export check is not a run */
     ASSERT_EQ(1, runFixes(rig.video()));
     llrpSaveLastRunTimingForCurrentThread();
     llrpResetLastRunTimingForCurrentThread();
@@ -689,6 +737,85 @@ TEST(DarkFrameLoadFailure, TheLoadedCopyIsHeldOnceAndARefusedFileClearsIt)
     rig.choose(kDarkA);
     llrpFreeDarkFrameExtFileName(rig.video());
     ASSERT_TRUE(state->dark_frame_standby.data == nullptr);
+}
+
+/* Data the unpacker cannot decode, or less data than the frame needs, is a failed load and never a frame of zeros. */
+TEST(DarkFrameLoadFailure, DataThatCannotBeDecodedIsNotADarkFrame)
+{
+    const Samples dark = darkSamples(0);
+    const int missing = 1000;
+    for (int kind = 0; kind < 2; ++kind) /* 0: no bit depth, 1: too little data */
+    {
+        QByteArray block = darkBlock(&dark);
+        mlv_dark_hdr_t * const darkHeader = reinterpret_cast<mlv_dark_hdr_t *>(block.data());
+        if (kind == 0) darkHeader->bits_per_pixel = 0;
+        else darkHeader->blockSize -= static_cast<uint32_t>(missing);
+        if (kind == 1) block.chop(missing);
+        Rig rig;
+        rig.open(block);
+        llrpSetDarkFrameMode(rig.video(), 2);
+        ASSERT_EQ(1, runFixes(rig.video()));
+
+        QByteArray file = clipBytes(std::vector<Samples>(1, dark));
+        const int vidf = file.size() - static_cast<int>(sizeof(mlv_vidf_hdr_t)) - packed(dark).size();
+        if (kind == 0) reinterpret_cast<mlv_rawi_hdr_t *>(file.data() + sizeof(mlv_file_hdr_t))->raw_info.bits_per_pixel = 0;
+        else reinterpret_cast<mlv_vidf_hdr_t *>(file.data() + vidf)->blockSize -= static_cast<uint32_t>(missing);
+        if (kind == 1) file.chop(missing);
+        ASSERT_TRUE(writeFile(rig.path(kDarkA), file));
+        ASSERT_TRUE(rig.validate(kDarkA) != 0);
+    }
+}
+
+/* A read-only analysis that is the first to read the file again corrects its own picture, and leaves the measurements of
+ * the uncorrected frame to the next real run. */
+TEST(DarkFrameLoadFailure, AReadOnlyAnalysisDoesNotTouchTheSharedMeasurements)
+{
+    Rig rig;
+    rig.open();
+    rig.hide(kDarkA);
+    rig.setName(kDarkA);
+    llrpSetDarkFrameMode(rig.video(), 1);
+    llrpSetBadPixelMode(rig.video(), 1);
+    ASSERT_EQ(1, runFixes(rig.video()));
+    rig.putBack(kDarkA);
+    llrawprocObject_t * const state = rig.video()->llrawproc;
+    ASSERT_EQ(2, state->bpm_status); /* the hot pixel of the uncorrected frame */
+    const uint32_t version = state->bad_pixel_map_version;
+    state->compute_stripes = 0;
+
+    Samples frame = clipSamples(0);
+    llrawprocWorkerState_t worker;
+    llrpInitWorkerState(&worker);
+    const int previous = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread(1);
+    applyLLRawProcObjectWorkerIsolatedAnalysis(rig.video(), frame.data(), frame.size() * sizeof(uint16_t), &worker, 0);
+    (void)llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread(previous);
+    llrpFreeWorkerState(&worker);
+
+    ASSERT_SAMPLES(corrected(clipSamples(0), darkSamples(0)), frame);
+    ASSERT_EQ(2, state->bpm_status);
+    ASSERT_EQ(version, state->bad_pixel_map_version);
+    ASSERT_EQ(0, state->compute_stripes);
+
+    ASSERT_EQ(0, runFixes(rig.video()));
+    ASSERT_EQ(3, state->bpm_status); /* searched again: no bad pixel in the corrected frame */
+    ASSERT_EQ(1, state->compute_stripes);
+}
+
+/* Source only: a worker rendering without its dark frame can be overtaken by the recovery while it holds no lock. Both
+ * places that measure the shared bad-pixel map drop such a measurement before they release the lock again. */
+TEST(DarkFrameLoadFailure, EveryBadPixelSearchIsDroppedWhenTheRecoveryOvertookIt)
+{
+    const QString source = readText(repo_file_path(QStringLiteral("src/mlv/llrawproc/llrawproc.c")));
+    int searches = 0;
+    for (int at = source.indexOf(QStringLiteral("prepare_bad_pixel_map(&shared->bad_pixel_map,")); at >= 0;
+         at = source.indexOf(QStringLiteral("prepare_bad_pixel_map(&shared->bad_pixel_map,"), at + 1))
+    {
+        ++searches;
+        const int unlock = source.indexOf(QStringLiteral("pthread_mutex_unlock(&video->llrawproc_mutex);"), at);
+        const int drop = source.indexOf(QStringLiteral("llrawproc_drop_uncorrected_measurements(shared);"), at);
+        ASSERT_TRUE(drop > at && drop < unlock);
+    }
+    ASSERT_EQ(2, searches);
 }
 
 /* Guards: the behaviour that must not change. */
