@@ -425,6 +425,16 @@
       ]
     },
     {
+      "path": "platform/qt/PlaybackFrameHandoff.h",
+      "anchor": "return swapReturnStageSeconds > 0.0 && handoffStageSeconds == swapReturnStageSeconds ;",
+      "class": "value_fallback_select",
+      "clock": "qpc_stage_clock",
+      "justification": "PLAYBACK-FRAME-HANDOFF-LAND-1 r17: isSwapReturn() names which of two clock readings the app took as a frame's hand-over time, for the handoff_at_swap column of a diagnostic row. Both are points in time, not durations. swapReturnStageSeconds == 0 is the 'no swap in this presentation' sentinel (MainWindow.cpp presentPlaybackPreparedFrame clears it at its entry); a real reading is never 0, and GpuPresentTailTiming::painted is set beside it at both swap sites, so a zero is not the only sign of a missing swap. The equality is a copy, not a coincidence: after a swap both window presenters return true, and MainWindow then stores playback_av_sync::presentHandOffStageTime(presenterReturn, swapReturn), which returns swapReturn itself whenever it is at or before the presenter's return, equal readings included. A swap reading after the presenter's return is not taken, and the two values then differ. Pinned by PlaybackFrameHandoff.ATimeIsNamedAfterTheMomentTheAppTook (also at equal readings). It labels a stored value and never decides whether any stage ran.",
+      "lines": [
+        88
+      ]
+    },
+    {
       "path": "platform/qt/PlaybackNativePaceGuard.h",
       "anchor": "return pacedMs > 0.0 ? frames * 1000.0 / pacedMs : 0.0 ;",
       "class": "division_guard",
