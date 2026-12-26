@@ -1,4 +1,5 @@
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -195,13 +196,18 @@ def workflow_job_timeouts(workflow_text: str) -> dict[str, int | None]:
 # CI-CHECKOUT-STALL-BOUND-1. On 2026-12-25 three hosted jobs hung in the checkout's `git fetch`
 # until their 30 or 50 minute job limit cancelled them. actions/checkout repeats a fetch that
 # FAILS (three attempts, 10-20 s apart) but waits for ever on one that HANGS, so git itself has
-# to give up on a stalled transfer. The step limit is the backstop for any other wait and for a
-# stall that begins too late to be retried. It stays above the slowest successful checkout
-# measured on 2026-12-25 (1015 s), so a slow but healthy download is not cut.
-CHECKOUT_STEP_MINUTES = 20
+# to give up on a stalled transfer. The step limit is the backstop for any other wait. It leaves
+# room for two stalled tries, their pauses AND then the slowest successful checkout measured on
+# 2026-12-25 (1015 s): 1295 s in all. A checkout that needs more than the limit in all is cut,
+# also when it is still moving.
+CHECKOUT_STEP_MINUTES = 25
 # A job this short is itself the hard end; a shorter step limit would cut a checkout it allows.
 CHECKOUT_SHORT_JOB_MINUTES = 10
 CHECKOUT_STALL_ENV = {"GIT_HTTP_LOW_SPEED_LIMIT": "1000", "GIT_HTTP_LOW_SPEED_TIME": "120"}
+# The pinned action's retry loop (three tries, 10 to 20 s apart) and the slowest good checkout.
+CHECKOUT_FETCH_TRIES = 3
+CHECKOUT_RETRY_PAUSE_SECONDS = 20
+CHECKOUT_SLOWEST_GOOD_SECONDS = 1015
 # There is no YAML parser in the hygiene dependencies, so a checkout step is accepted in this one
 # written form and nothing else: any other key (`if`, `continue-on-error`, `ssh-key`, which would
 # leave HTTP) or spelling is refused rather than interpreted. A drift lint, not a YAML reader.
@@ -217,8 +223,87 @@ CHECKOUT_STEP_FORM = re.compile(
 )
 
 
+YAML_QUOTE_END = {'"': re.compile(r'(?:[^"\\]|\\.)*"'), "'": re.compile(r"(?:[^']|'')*'(?!')")}
+# A plain scalar ends at `: ` or ` #`; inside a flow collection also at a flow indicator.
+YAML_PLAIN = (
+    re.compile(r"(?:(?!:(?:[ \t]|$)|[ \t]#).)+"),
+    re.compile(r"(?:(?!:(?:[ \t,\[\]{}]|$)|[ \t]#)[^,\[\]{}])+"),
+)
+
+
+def yaml_reuse_lines(workflow_text: str) -> list[int]:
+    """The line numbers where a YAML anchor, alias or merge key stands as structure.
+
+    Each lets YAML put a step into a job where no line of it is written, which a line reader cannot
+    follow. No workflow needs one, so all are refused. This only tells structure from text: comments,
+    quoted scalars, block scalar bodies and the further lines of a plain scalar.
+    """
+    found: list[int] = []
+    quote = ""  # the quote of a scalar that is still open
+    body = None  # a block scalar holds every line indented more than this
+    plain = None  # a plain scalar goes on in every line indented more than this
+    owner = key = 0  # the column of the latest `-` or key, and of the latest node
+    depth = 0  # open flow collections
+    for number, line in enumerate(workflow_text.replace("\r\n", "\n").split("\n"), 1):
+        indent = len(line) - len(line.lstrip(" "))
+        if not quote:
+            if not line.strip() or (body is not None and indent > body):
+                continue
+            body = None
+            if plain is not None and indent > plain and not line.lstrip().startswith("#"):
+                continue
+        plain = None
+        node = True  # a node may start here
+        at = 3 if not quote and re.match(r"---( |$)", line) else 0
+        while at < len(line):
+            char, rest = line[at], line[at:]
+            spaced = rest[1:2] in ("", " ", "\t")
+            if quote:
+                closed = YAML_QUOTE_END[quote].match(line, at)
+                if not closed:
+                    break
+                at, quote, node = closed.end(), "", False
+            elif char in " \t":
+                at += 1
+            elif char == "#" and (at == 0 or line[at - 1] in " \t"):
+                break
+            elif node and char in "&*!":
+                if char != "!":
+                    found.append(number)
+                at += len(re.match(r".[^\s\[\]{},]*", rest).group(0))
+                node = char != "*"  # an anchor or a tag is followed by its node
+            elif node and char in "\"'":
+                quote, key, at = char, at, at + 1
+            elif node and not depth and re.match(r"[|>][1-9+-]*(?:\s+(?:#.*)?)?$", rest):
+                body = owner
+                break
+            elif char in "[{" and (node or depth):
+                key = key if depth else at
+                depth, node, at = depth + 1, True, at + 1
+            elif depth and char in "]},":
+                depth, node, at = depth - (char != ","), char == ",", at + 1
+            elif node and char in "-?" and spaced:
+                owner = key = at
+                at += 1
+            elif char == ":" and (spaced or (depth and (not node or rest[1:2] in (",", "]", "}")))):
+                owner, node, at = key, True, at + 1
+            else:
+                scalar = YAML_PLAIN[bool(depth)].match(line, at)
+                if not scalar:
+                    at += 1
+                    continue
+                if scalar.group(0).rstrip() == "<<":
+                    found.append(number)
+                key, at, node = at, scalar.end(), False
+                if not depth and line[at : at + 1] != ":":
+                    plain = owner
+    if quote or depth:
+        found.append(number)  # never closed: the scan lost its place, so it vouches for nothing
+    return found
+
+
 def checkout_bound_problems(workflow_text: str) -> list[str]:
-    """Every way a checkout step of this workflow can hang unbounded; empty when none can."""
+    """Why a checkout step of this workflow is not bounded in the accepted way; empty when none."""
     lines = [
         "" if line.lstrip().startswith("#") else line.rstrip()
         for line in workflow_text.replace("\r\n", "\n").split("\n")
@@ -232,6 +317,10 @@ def checkout_bound_problems(workflow_text: str) -> list[str]:
         or re.match(r"^ *- +\{", line)
         or re.match(r"^ *(- +)?\?( |$)", line)
         or re.search(r"[{,] *\"[^\"]*\\[xuU][^\"]*\" *:", line)
+    ]
+    # The checks below judge a step where it is written; these would run it somewhere else.
+    problems += [
+        f"line {number}: YAML anchors, aliases and merge keys are refused" for number in yaml_reuse_lines(workflow_text)
     ]
     # `uses` is a bare key with one plain value. A quoted, escaped or folded value can name the
     # checkout action without the search below seeing it.
@@ -250,16 +339,18 @@ def checkout_bound_problems(workflow_text: str) -> list[str]:
     job_starts = [i for i, line in enumerate(lines) if re.match(r"^  [^ ]", line)]
     for index, line in enumerate(lines):
         # A trailing comment that mentions the action is not a checkout.
-        if "actions/checkout@" not in line.split(" #", 1)[0]:
+        if "actions/checkout@" not in line.split(" #", 1)[0].lower():
             continue
         where = f"line {index + 1}"
         key_indent = len(re.match(r"^ *(- +)?", line).group(0))
-        # The step starts at the nearest `-` whose first key sits in this key column.
+        # The step starts at the nearest `-` whose first key sits in this key column, or at a lone
+        # dash left of it (never the accepted form).
         start = next(
             (
                 i
                 for i in range(index, -1, -1)
-                if (dash := re.match(r"^ *- +", lines[i])) and len(dash.group(0)) == key_indent
+                if (dash := re.match(r"^( *)-( +|$)", lines[i]))
+                and (len(dash.group(0)) == key_indent or (not dash.group(2) and len(dash.group(1)) < key_indent))
             ),
             None,
         )
@@ -2965,16 +3056,13 @@ class RepoHygieneTests(unittest.TestCase):
         exempt = {"factory-bridge.yml"}
         paths = [*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")]
         self.assertLessEqual(exempt, {path.name for path in paths})
-        # A full-history checkout can fetch twice. Both fetches' three stalled attempts (two
-        # 20 s backoffs each) fit under the step limit, and so does the slowest healthy checkout.
-        # Each on its own: stalls followed by a download that slow are cut by the limit.
-        stalled = 2 * (3 * int(CHECKOUT_STALL_ENV["GIT_HTTP_LOW_SPEED_TIME"]) + 2 * 20)
-        self.assertLess(max(stalled, 1015), CHECKOUT_STEP_MINUTES * 60)
         sites = 0
         for path in paths:
+            workflow = path.read_text(encoding="utf-8")
+            # Anchors and aliases are refused everywhere, also where the step form is not asked.
+            self.assertEqual(yaml_reuse_lines(workflow), [], path.name)
             if path.name in exempt:
                 continue
-            workflow = path.read_text(encoding="utf-8")
             sites += len(re.findall(r"(?m)^ *- uses: actions/checkout@", workflow))
             with self.subTest(workflow=path.name):
                 self.assertEqual(checkout_bound_problems(workflow), [])
@@ -2989,7 +3077,7 @@ class RepoHygieneTests(unittest.TestCase):
             "      - uses: actions/checkout@" + "a" * 40 + " # v5\n"
             "        with:\n"
             "          persist-credentials: false\n"
-            "        timeout-minutes: 20\n"
+            "        timeout-minutes: 25\n"
             "        env:\n"
             '          GIT_HTTP_LOW_SPEED_LIMIT: "1000"\n'
             '          GIT_HTTP_LOW_SPEED_TIME: "120"\n'
@@ -3002,7 +3090,7 @@ class RepoHygieneTests(unittest.TestCase):
         # A job of 10 minutes or less is itself the hard end: a shorter step limit would cut a slow
         # checkout that the job allows (adversary A1).
         short_job = bounded.replace("    timeout-minutes: 30", "    timeout-minutes: 10").replace(
-            "        timeout-minutes: 20\n", ""
+            "        timeout-minutes: 25\n", ""
         )
         self.assertEqual(checkout_bound_problems(short_job), [])
         self.assertNotEqual(
@@ -3010,7 +3098,7 @@ class RepoHygieneTests(unittest.TestCase):
         )
         # A7: another spacing after the dash is the same step, never a traceback.
         wide = bounded.replace("      - uses:", "      -  uses:")
-        for key in ("        with:", "        timeout-minutes: 20", "        env:"):
+        for key in ("        with:", "        timeout-minutes: 25", "        env:"):
             wide = wide.replace(key, " " + key)
         wide = wide.replace("          persist", "           persist").replace("          GIT", "           GIT")
         self.assertEqual(checkout_bound_problems(wide), [])
@@ -3038,14 +3126,15 @@ class RepoHygieneTests(unittest.TestCase):
             ("limit too low to see a stall", '_LIMIT: "1000"', '_LIMIT: "1"'),
             ("stall time beyond the policy", '_TIME: "120"', '_TIME: "386"'),
             ("unreadably long value", '_TIME: "120"', '_TIME: "' + "9" * 4301 + '"'),
-            ("limit inside the measured envelope", "timeout-minutes: 20", "timeout-minutes: 16"),
-            ("no step limit", "        timeout-minutes: 20\n", ""),
-            ("limit only in a comment", "        timeout-minutes: 20", "        # timeout-minutes: 20"),
-            ("expression limit", "timeout-minutes: 20", "timeout-minutes: ${{ 20 }}"),
-            ("limit too long", "timeout-minutes: 20", "timeout-minutes: 21"),
-            ("limit not under the job's", "    timeout-minutes: 30", "    timeout-minutes: 20"),
+            ("limit inside the measured envelope", "timeout-minutes: 25", "timeout-minutes: 16"),
+            ("no room for two failed tries", "timeout-minutes: 25", "timeout-minutes: 20"),
+            ("no step limit", "        timeout-minutes: 25\n", ""),
+            ("limit only in a comment", "        timeout-minutes: 25", "        # timeout-minutes: 25"),
+            ("expression limit", "timeout-minutes: 25", "timeout-minutes: ${{ 25 }}"),
+            ("limit too long", "timeout-minutes: 25", "timeout-minutes: 26"),
+            ("limit not under the job's", "    timeout-minutes: 30", "    timeout-minutes: 25"),
             ("job has no limit", "    timeout-minutes: 30\n", ""),
-            ("retries do not fit", "timeout-minutes: 20", "timeout-minutes: 6"),
+            ("retries do not fit", "timeout-minutes: 25", "timeout-minutes: 6"),
             ("no env", "        env:\n", "        with-env:\n"),
             ("no speed limit", '          GIT_HTTP_LOW_SPEED_LIMIT: "1000"\n', ""),
             ("speed time zero", 'LOW_SPEED_TIME: "120"', 'LOW_SPEED_TIME: "0"'),
@@ -3064,7 +3153,7 @@ class RepoHygieneTests(unittest.TestCase):
             "      - uses: " + action + "\n"
             "        with:\n"
             "          persist-credentials: false\n"
-            "        timeout-minutes: 20\n"
+            "        timeout-minutes: 25\n"
             "        env:\n"
             '          GIT_HTTP_LOW_SPEED_LIMIT: "1000"\n'
             '          GIT_HTTP_LOW_SPEED_TIME: "120"\n'
@@ -3099,7 +3188,8 @@ class RepoHygieneTests(unittest.TestCase):
                     self.assertNotEqual(checkout_bound_problems(bounded + template.replace("VALUE", value)), [])
         # The real limit is 120 minutes and the checkout has none of its own. In no column may a line
         # of the job's block-scalar name pose as a short job limit (A3).
-        unlimited = step.replace("        timeout-minutes: 20\n", "")
+        unlimited = step.replace("        timeout-minutes: 25\n", "")
+        self.assertNotEqual(unlimited, step)
         for column in range(3, 9):
             for posing in (5, 10):
                 pad = " " * column
@@ -3120,6 +3210,115 @@ class RepoHygieneTests(unittest.TestCase):
             "      - run: echo\n", "      - name: Docs # see actions/checkout@v5\n        run: echo\n"
         )
         self.assertEqual(checkout_bound_problems(mentioned), [])
+        # A step that begins with a lone dash is its own step, not part of the bounded one above.
+        lone = "      -\n        uses: " + action + "\n"
+        self.assertNotEqual(checkout_bound_problems(bounded.replace("      - run: echo\n", lone)), [])
+        # Action names are not case sensitive.
+        cased = "      - uses: " + action.replace("actions/checkout", "actions/Checkout") + "\n"
+        self.assertNotEqual(checkout_bound_problems(bounded + cased), [])
+
+    def test_a_checkout_that_recovers_inside_the_tries_is_not_cut(self) -> None:
+        # The action's retry loop on a fake clock, for the two bounds TOGETHER: each failed try
+        # lasts up to the stall time, each pause 10 s to the longest, and the last try is good and
+        # takes up to the slowest fetch measured. The worst sum must fit the step limit.
+        stall = int(CHECKOUT_STALL_ENV["GIT_HTTP_LOW_SPEED_TIME"])
+        pauses = range(10, CHECKOUT_RETRY_PAUSE_SECONDS + 1)
+        worst = max(
+            sum(lost) + sum(waits) + good
+            for failed in range(CHECKOUT_FETCH_TRIES)
+            for lost in itertools.product(range(0, stall + 1, 10), repeat=failed)
+            for waits in itertools.product(pauses, repeat=failed)
+            for good in (1, 36, CHECKOUT_SLOWEST_GOOD_SECONDS)
+        )
+        self.assertEqual(worst, 2 * (stall + CHECKOUT_RETRY_PAUSE_SECONDS) + CHECKOUT_SLOWEST_GOOD_SECONDS)
+        self.assertLess(worst, CHECKOUT_STEP_MINUTES * 60)
+        # A full-history checkout can fetch twice; every try of both fetches stalled still ends.
+        stalled = CHECKOUT_FETCH_TRIES * stall + (CHECKOUT_FETCH_TRIES - 1) * CHECKOUT_RETRY_PAUSE_SECONDS
+        self.assertLess(2 * stalled, CHECKOUT_STEP_MINUTES * 60)
+
+    def test_the_checkout_bound_reader_refuses_yaml_anchors_aliases_and_merge_keys(self) -> None:
+        # An anchor lets YAML run a step in a job where no line of it is written.
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+        head, router = workflow.split("\n  protected-check-route:\n", 1)
+        aliased = (
+            head + "\n  protected-check-route:\n" + router.replace("\n    steps:\n", "\n    steps: &checkout_steps\n", 1)
+            + "\n  late-route:\n    runs-on: ubuntu-latest\n    timeout-minutes: 120\n"
+            + "    env:\n      ROUTER_HEAD: ${{ github.sha }}\n    steps: *checkout_steps\n"
+        )
+        self.assertEqual(aliased.count("&checkout_steps"), 1)
+        step = (
+            "      - uses: actions/checkout@" + "a" * 40 + " # v5\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+            f"        timeout-minutes: {CHECKOUT_STEP_MINUTES}\n"
+            "        env:\n"
+            '          GIT_HTTP_LOW_SPEED_LIMIT: "1000"\n'
+            '          GIT_HTTP_LOW_SPEED_TIME: "120"\n'
+        )
+        bounded = "jobs:\n  one:\n    timeout-minutes: 30\n    steps:\n" + step
+        self.assertEqual(checkout_bound_problems(bounded), [])
+        for label, text in (
+            ("the router job's steps on a long job", aliased),
+            ("one checkout step", bounded.replace("      - uses:", "      - &co\n        uses:") + "      - *co\n"),
+            ("one run step", bounded + "      - &a\n        run: echo\n      - *a\n"),
+            ("merge key", bounded + "      - <<: *x\n"),
+            ("merge key alone", bounded + "        <<: {shell: bash}\n"),
+            ("unused anchor", bounded + "      - name: &unused Docs\n        run: echo\n"),
+        ):
+            with self.subTest(label=label):
+                self.assertNotEqual(checkout_bound_problems(text), [])
+        # What each input means is fixed by how it is built: these places hold structure.
+        structure = (
+            "      - MARK\n",
+            "      -\n        MARK\n",
+            "      - run: MARK\n",
+            "      - name: x\n        with: MARK\n",
+            "    strategy:\n      MARK\n",
+            "      - !!str MARK\n",
+            "    needs: [one, MARK]\n",
+            "    needs: [one,\n      MARK]\n",
+            "    env: {A: MARK}\n",
+            "    env: {A: 'q', B: MARK}\n",
+            "      - ? MARK\n        : v\n",
+            "      - MARK : v\n",
+            "      - name: 'a\n          b'\n        with: MARK\n",
+            "--- MARK\n",
+            "      - run:\tMARK\n",
+            "      - run:\t|\n          echo\n        with: MARK\n",
+        )
+        for marker in ("&x", "*x", "&checkout-steps.1", "*checkout-steps.1"):
+            for place in structure:
+                with self.subTest(marker=marker, place=place):
+                    self.assertNotEqual(checkout_bound_problems(bounded + place.replace("MARK", marker)), [])
+        # A block scalar ends where the indentation does, and what follows is structure again.
+        for header in ("|", ">", "|-", ">+", "|2", "|  # c", "&x |"):
+            for owner in ("      - run: ", "      - name: x\n        run: ", '      - "run": '):
+                text = owner + header + "\n          echo\n\n          *not-an-alias\n      - *x\n"
+                lines = [n for n in yaml_reuse_lines(text)]
+                with self.subTest(header=header, owner=owner):
+                    self.assertEqual(lines[-1], text.count("\n"))
+                    self.assertEqual(len(lines), 2 if "&" in header else 1)
+
+    def test_the_checkout_bound_reader_takes_text_for_text(self) -> None:
+        for label, text in (
+            ("quoted filters", "    branches: ['release/*', \"*.x\"]\n    paths:\n      - '**/*.md'\n"),
+            ("run body", "      - run: |\n          ls *.md && echo <<: *x\n          a && b\n          *) exit 1 ;;\n\n          &x\n"),
+            ("folded if", "      - if: >-\n          a &&\n          b\n"),
+            ("item block", "      - |\n        *x\n"),
+            ("plain run", "      - run: ls *.md && echo &x\n"),
+            ("plain run that goes on", "      - run: echo a\n          && echo b\n          *x\n"),
+            ("plain value on its own line", "      - run:\n          echo\n          *x\n"),
+            ("double quoted over lines", '      - run: "echo \\"\n          *x\n          &y"\n'),
+            ("single quoted over lines", "      - run: 'it''s\n          *x'\n"),
+            ("comment", "      - run: echo # *x &y <<:\n  # *x\n"),
+            ("expression", "      - if: ${{ a && b }}\n        env: {A: 'x*', B: \"&\"}\n"),
+            ("not a merge key", "      - run: cat <<'EOF'\n        env:\n          A: <<x\n"),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(yaml_reuse_lines(text), [])
+                # No text swallows the structure after it.
+                then = text + "      - *x\n"
+                self.assertEqual(yaml_reuse_lines(then), [then.count("\n")])
 
     def test_linuxdeploy_downloads_are_fixed_and_checksum_verified(self) -> None:
         workflow_dir = ROOT / ".github" / "workflows"
