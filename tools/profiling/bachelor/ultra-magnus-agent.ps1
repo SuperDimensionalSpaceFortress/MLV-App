@@ -639,7 +639,7 @@ function Test-ProcessIdentityMatch {
 
 function Get-DescendantProcessIdentities {
     # BACHELOR-LEASE-RENEW-MARGIN-1 r1: -OnEach runs before every CIM query of the walk. The job monitor passes its quiet-lease
-    # renew tick, because this walk (one CIM query for the root and one per descendant) is the slow step of a monitor slice under a heavy
+    # renew tick, because this walk (one CIM query for the root, at most two per descendant) is the slow step of a monitor slice under a heavy
     # leg's load: a renew due mid-walk starts mid-walk, not one whole slice later. It must never wait for a renew to finish (its only waits are
     # bounded: a collected renew's output reads, about 4 s, and the lease sidecar read's retries); nothing it returns is kept.
     # It ticks only BETWEEN queries: one CIM query that alone outlasts the cadence still delays a due renew until it returns.
@@ -649,10 +649,11 @@ function Get-DescendantProcessIdentities {
     # -Visited (each pid walked once) ends a ring of equal stamps. With either stamp unreadable the origin cannot be shown: the row is not
     # returned, nothing under it is walked, and it is logged by name (once). The order is a WALL CLOCK order: a clock stepped back between
     # two creations makes a real child read older (refused, logged) and can make a stranger read newer (card BACHELOR-JOB-OBJECT-CONTAINMENT-1).
-    # The identity returned is the listed ROW's. A pid is read again only to DROP what was listed under it when it passed to another
-    # process during the walk.
+    # The identity returned is the listed ROW's. For a descendant (-Recheck) that has rows listed under it, its pid is read once more:
+    # if a newer process holds it, rows created from that process's start on are its children, not ours; if the read fails or has no
+    # creation time, none can be shown; if the pid is simply gone, the rows stay (an ended process's children must still be stopped).
     param([Parameter(Mandatory = $true)][int]$ParentProcessId, [scriptblock]$OnEach = $null, $ParentStartUtc = $null,
-        [System.Collections.Generic.HashSet[int]]$Visited = $null)
+        [System.Collections.Generic.HashSet[int]]$Visited = $null, [switch]$Recheck)
 
     if ($null -eq $Visited) { $Visited = [System.Collections.Generic.HashSet[int]]::new() }
     [void]$Visited.Add($ParentProcessId)
@@ -665,6 +666,7 @@ function Get-DescendantProcessIdentities {
     $parentTicks = if ($null -ne $parentStamp) { $parentStamp.Ticks - ($parentStamp.Ticks % 10) } else { $null }
     if ($null -ne $OnEach) { $null = & $OnEach }
     $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$ParentProcessId" -ErrorAction SilentlyContinue)
+    $taken = [System.Collections.Generic.List[object]]::new()
     foreach ($child in $children) {
         $childProcessId = [int]$child.ProcessId
         if ($Visited.Contains($childProcessId)) { continue }
@@ -691,25 +693,40 @@ function Get-DescendantProcessIdentities {
             }
             continue
         }
-        $below = @(Get-DescendantProcessIdentities -ParentProcessId $childProcessId -OnEach $OnEach -ParentStartUtc $made -Visited $Visited)
-        if ($below.Count -gt 0) {
-            # Rows listed under this pid are its children only while it is still the same process (a pid that is simply gone keeps them).
-            if ($null -ne $OnEach) { $null = & $OnEach }
-            $now = Get-ProcessIdentity -ProcessId $childProcessId
-            if ($now.exists -and $null -ne $now.startEpochMs -and $now.startEpochMs -ne $startEpochMs) {
-                Add-AgentLogLine "descendant walk: pid=$childProcessId passed to another process during the walk; $($below.Count) process(es) listed under it are not taken, so not stopped"
-                $below = @()
+        $taken.Add([pscustomobject]@{
+            ticks = $made.Ticks - ($made.Ticks % 10); made = $made
+            identity = [pscustomobject]@{
+                exists = $true; processId = $childProcessId; startUtc = $startUtc; startEpochMs = $startEpochMs
+                imagePath = $child.ExecutablePath; commandLine = $child.CommandLine
+            }
+        })
+    }
+    if ($Recheck -and $taken.Count -gt 0) {
+        if ($null -ne $OnEach) { $null = & $OnEach }
+        $until = $null   # rows created at or after this are not taken
+        try {
+            $holder = @(Get-CimInstance Win32_Process -Filter "ProcessId=$ParentProcessId" -ErrorAction Stop)
+            if ($holder.Count -gt 0) {
+                if (-not $holder[0].CreationDate) { $until = [long]::MinValue }
+                else {
+                    $held = ([DateTime]$holder[0].CreationDate).ToUniversalTime()
+                    if (($held.Ticks - ($held.Ticks % 10)) -ne $parentTicks) { $until = $held.Ticks - ($held.Ticks % 10) }
+                }
             }
         }
-        $below
-        [pscustomobject]@{
-            exists       = $true
-            processId    = $childProcessId
-            startUtc     = $startUtc
-            startEpochMs = $startEpochMs
-            imagePath    = $child.ExecutablePath
-            commandLine  = $child.CommandLine
+        catch { $until = [long]::MinValue }
+        if ($null -ne $until) {
+            $dropped = @($taken | Where-Object { $_.ticks -ge $until } | ForEach-Object { $_.identity.processId })
+            if ($dropped.Count -gt 0) {
+                Add-AgentLogLine "descendant walk: pid=$ParentProcessId passed to another process or could not be read again; not taken, so not stopped: pid=$($dropped -join ',')"
+                $taken = @($taken | Where-Object { $_.ticks -lt $until })
+            }
         }
+    }
+    foreach ($entry in $taken) {
+        if (-not $Visited.Add($entry.identity.processId)) { continue }
+        Get-DescendantProcessIdentities -ParentProcessId $entry.identity.processId -OnEach $OnEach -ParentStartUtc $entry.made -Visited $Visited -Recheck
+        $entry.identity
     }
 }
 
@@ -3765,7 +3782,7 @@ function Test-QuietLeaseOwnerPid {
     # A listed row is not a live owner: the child must still be that process after the walk.
     if ($null -ne $kid) {
         $now = Get-ProcessIdentity -ProcessId $OwnerPid
-        if ($now.exists -and $now.startEpochMs -eq $kid.startEpochMs) { return [pscustomobject]@{ ok = $true; why = "child of wrapper pid $($Lease.pid)" } }
+        if ($now.exists -and $now.startUtc -and $now.startUtc -ceq $kid.startUtc) { return [pscustomobject]@{ ok = $true; why = "child of wrapper pid $($Lease.pid)" } }
     }
     return [pscustomobject]@{ ok = $false; why = "lease active line names pid $OwnerPid, which is neither the request wrapper (pid $($Lease.pid)) nor its child" }
 }

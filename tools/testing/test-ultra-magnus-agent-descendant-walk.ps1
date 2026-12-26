@@ -19,7 +19,7 @@ param(
 #   missing-stamp  - a row, or a root, with no creation time: not stopped, and the refused row is logged by name
 #   parent-gone    - a root that has ended is walked with its known start; with none nothing is taken
 #   row-identity   - the identity used for the kill is the listed row's, not a later read of the pid
-#   ticks          - the -OnEach tick runs before every query, one query per walked process, no identity read
+#   ticks          - the -OnEach tick runs before every query; one listing per walked process, one more read of a descendant with rows under it
 #   owner-pid      - the quiet lease's owner check refuses a stranger and a child that has gone, and accepts the wrapper's child
 #   sub-ms         - creation order holds below a millisecond
 #   passed-pid     - what is listed under a pid that passed to another process during the walk is not taken
@@ -75,6 +75,7 @@ function Set-Table([object[]]$Rows, [object[]]$Later = @()) {
     $script:Queries = [System.Collections.Generic.List[string]]::new()
     $script:Stopped = [System.Collections.Generic.List[int]]::new()
     $script:GonePids = @()
+    $script:FailPids = @()
     $script:QueryBudget = 4 * $Rows.Count + 8
     $script:QueryClock = [Diagnostics.Stopwatch]::StartNew()
     $script:Log.Clear()
@@ -87,7 +88,7 @@ $script:FakeCim = {
     if ($script:Queries.Count -gt $script:QueryBudget) { throw "walk did not end: more than $($script:QueryBudget) queries" }
     if ($script:QueryClock.Elapsed.TotalSeconds -gt 20) { throw 'walk did not end: over 20 s' }
     if ($Filter -cmatch '^ParentProcessId=(\d+)$') { $k = [int]$Matches[1]; if ($script:ByParent.ContainsKey($k)) { return $script:ByParent[$k].ToArray() } return }
-    if ($Filter -cmatch '^ProcessId=(\d+)$') { $k = [int]$Matches[1]; if ($script:ById.ContainsKey($k) -and $script:GonePids -notcontains $k) { return $script:ById[$k] } return }
+    if ($Filter -cmatch '^ProcessId=(\d+)$') { $k = [int]$Matches[1]; if ($script:FailPids -contains $k) { throw 'CIM timeout (test)' }; if ($script:ById.ContainsKey($k) -and $script:GonePids -notcontains $k) { return $script:ById[$k] } return }
     throw "unexpected filter [$Filter]"
 }
 $script:FakeStop = {
@@ -176,7 +177,7 @@ $cases['ticks'] = {
     Assert-True ($got.Count -eq 3) "three descendants (got $($got.Count))"
     # One listing per walked pid, and one more read only of a descendant that had something listed under it (pid 101): never more than
     # the two queries per descendant the walk made before.
-    Assert-True (($script:Queries -join ';') -ceq 'ParentProcessId=100;ParentProcessId=101;ParentProcessId=102;ProcessId=101;ParentProcessId=103') "the walk's queries: $($script:Queries -join ';')"
+    Assert-True (($script:Queries -join ';') -ceq 'ParentProcessId=100;ParentProcessId=101;ProcessId=101;ParentProcessId=102;ParentProcessId=103') "the walk's queries: $($script:Queries -join ';')"
     Assert-True (($seen -join ',') -ceq '0,1,2,3,4') "the tick runs before each query (queries already made at each tick: $($seen -join ','))"
 }
 
@@ -202,6 +203,25 @@ $cases['passed-pid'] = {
     $script:GonePids = @(101)
     $got = @(Invoke-Walk 100 (Get-Stamp 10) | ForEach-Object { $_.processId } | Sort-Object)
     Assert-True (($got -join ',') -ceq '101,200') "an exited child's own child is still taken (got $($got -join ','))"
+    # The read that cannot say who holds 101 (it fails, or the row has no creation time) takes nothing listed under 101.
+    Set-Table $rows
+    $script:FailPids = @(101)
+    $got = @(Invoke-Walk 100 (Get-Stamp 10) | ForEach-Object { $_.processId } | Sort-Object)
+    Assert-True (($got -join ',') -ceq '101') "a failed second read takes nothing under the pid (got $($got -join ','))"
+    Set-Table $rows -Later @((New-Row 101 4 $null 'unstamped.exe'))
+    $got = @(Invoke-Walk 100 (Get-Stamp 10) | ForEach-Object { $_.processId } | Sort-Object)
+    Assert-True (($got -join ',') -ceq '101') "a second read with no creation time takes nothing under the pid (got $($got -join ','))"
+    # The newer holder started in the same millisecond as the child it replaced.
+    $close = @((New-Row 100 4 10), (New-Row 101 100 11), (New-Row 200 101 11 'foreign.exe'))
+    $close[1].CreationDate = (Get-Stamp 11).AddTicks(1000); $close[2].CreationDate = (Get-Stamp 11).AddTicks(11000)
+    $newer = New-Row 101 4 11 'newcomer.exe'; $newer.CreationDate = (Get-Stamp 11).AddTicks(9000)
+    Set-Table $close -Later @($newer)
+    $got = @(Invoke-Walk 100 (Get-Stamp 10) | ForEach-Object { $_.processId } | Sort-Object)
+    Assert-True (($got -join ',') -ceq '101') "a holder newer by microseconds is another process (got $($got -join ','))"
+    # A real child of 101, created before the newer holder existed, is still taken, with what hangs under it.
+    Set-Table @((New-Row 100 4 10), (New-Row 101 100 11), (New-Row 102 101 12 'real.exe'), (New-Row 103 102 20), (New-Row 200 101 16 'foreign.exe')) -Later @((New-Row 101 4 15 'newcomer.exe'))
+    $null = Stop-ProcessTree -RootProcessId 100 -RootStartEpochMs (Get-Ms (Get-Stamp 10))
+    Assert-True ((Get-StoppedText) -ceq '100,102,103') "children older than the newer holder are stopped, its own is not (got $(Get-StoppedText))"
 }
 
 $cases['odd-input'] = {
@@ -222,6 +242,12 @@ $cases['owner-pid'] = {
     $script:GonePids = @(101)
     Assert-True (-not (Test-QuietLeaseOwnerPid -Lease $lease -OwnerPid 101).ok) "a child that was listed and has gone is not a live owner"
     $script:GonePids = @()
+    # The pid's newer holder, started in the same millisecond, is not the listed child.
+    $listed = New-Row 101 100 11; $listed.CreationDate = (Get-Stamp 11).AddTicks(1000)
+    $newer = New-Row 101 4 11; $newer.CreationDate = (Get-Stamp 11).AddTicks(9000)
+    Set-Table @((New-Row 100 4 10), $listed) -Later @($newer)
+    Assert-True (-not (Test-QuietLeaseOwnerPid -Lease $lease -OwnerPid 101).ok) "a newer holder of the pid, microseconds apart, is not the owner"
+    Set-Table @((New-Row 100 4 10), (New-Row 101 100 11), (New-Row 200 100 5 'stranger.exe'))
     # The identity read failed at launch: the held Process object still knows the start.
     $held = [pscustomobject]@{ pid = 100; identity = [pscustomobject]@{ startUtc = $null; startEpochMs = $null }; proc = [pscustomobject]@{ StartTime = (Get-Stamp 10) } }
     Assert-True ((Test-QuietLeaseOwnerPid -Lease $held -OwnerPid 101).ok) "the wrapper's child is accepted by the held Process's start"
