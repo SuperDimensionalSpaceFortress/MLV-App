@@ -146,6 +146,7 @@ foreach ($name in $liftNotAfter) {
 # lease-batch r4 (the merge of not-after r1): the same, so batch-refusal-ends-batch fails on behaviour against an agent without it.
 foreach ($name in @('Close-LeaseBatchAfterRelease', 'ConvertTo-UtcDateTime', 'Get-LeaseWaitHeatField', 'Get-LeaseSlotAgeText', 'ConvertFrom-HeavySlotHolderText', 'Add-LeaseSlotSnapshot', 'Get-LeaseSnapshotHeadroomSec',
         'Write-LeaseSlotSnapshotLine', 'Update-LeaseSlotSnapshots', 'Set-LeaseCoverageAtLaunch', 'Test-LeaseLocalFixedPath', 'Get-LeaseSlotSnapshotWaitMs', 'Initialize-LeaseProbeWatchdog',
+        'Write-DescendantRefusals',   # ULTRA-MAGNUS-AGENT-WALK-CREATION-ORDER-1: Stop-ProcessTree writes the descendant walks' lines with it
         'Stop-ProcessAfterStartFailure')) {   # AGENT-LEASE-HEAT-TRACE-BOUND-HARDEN-1 r2: the post-start stop (sol r1 B4-post-start); absent on a base agent
    # r5: the last one (the probe's own watchdog; called below, as the agent does at start). r4: the two before it (the local-path rule, the bound-capped wait); from ConvertTo-UtcDateTime on: AGENT-LEASE-PENDING-HEAT-TRACE-1 (ConvertTo-UtcDateTime: the headroom helper reads the sidecar bound with it; the last three: r3, the asynchronous probe and the coverage at launch)
     $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)

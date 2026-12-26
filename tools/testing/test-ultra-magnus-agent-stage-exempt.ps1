@@ -92,6 +92,9 @@ if ($null -ne $classifyFn) { . ([scriptblock]::Create($classifyFn.Extent.Text)) 
 # Reset-Case kills one still in flight before it clears calls.jsonl, so it never lands in the next case's calls.
 foreach ($name in @('Get-LeaseWaitHeatField', 'Get-LeaseSlotAgeText', 'ConvertFrom-HeavySlotHolderText', 'Add-LeaseSlotSnapshot', 'Get-LeaseSnapshotHeadroomSec',
         'Write-LeaseSlotSnapshotLine', 'Update-LeaseSlotSnapshots', 'Set-LeaseCoverageAtLaunch', 'Test-LeaseLocalFixedPath', 'Get-LeaseSlotSnapshotWaitMs')) { $fn = Find-Function $name; if ($null -ne $fn) { . ([scriptblock]::Create($fn.Extent.Text)) } }
+# ULTRA-MAGNUS-AGENT-WALK-CREATION-ORDER-1: Stop-ProcessTree and Invoke-QueuedJob write the descendant walks' lines with it; lifted when present.
+$refusalsFn = Find-Function 'Write-DescendantRefusals'
+if ($null -ne $refusalsFn) { . ([scriptblock]::Create($refusalsFn.Extent.Text)) }
 $script:LeaseSlotSnapshots = [System.Collections.Generic.List[object]]::new()
 $script:LeaseSnapshotProbeSec = 30
 # BACHELOR-LEASE-BATCH-LEGS-1 r5: Invoke-QueuedJob and the lease wait call the lease-batch block (no batch is open here); lifted when present.

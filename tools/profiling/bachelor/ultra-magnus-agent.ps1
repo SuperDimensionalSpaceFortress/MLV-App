@@ -645,18 +645,26 @@ function Get-DescendantProcessIdentities {
     # It ticks only BETWEEN queries: one CIM query that alone outlasts the cadence still delays a due renew until it returns.
     # ULTRA-MAGNUS-AGENT-WALK-CREATION-ORDER-1: ParentProcessId is only a number, and Windows gives it out again. A listed row is a child
     # only when it was created AT OR AFTER its parent (-ParentStartUtc is the parent's start, a DateTime or its "o" text), compared to the
-    # microsecond CIM keeps. Equal counts: creation stamps advance in clock ticks, so a real child can carry its parent's stamp, and
-    # -Visited (each pid walked once) ends a ring of equal stamps. With either stamp unreadable the origin cannot be shown: the row is not
-    # returned, nothing under it is walked, and it is logged by name (once). The order is a WALL CLOCK order: a clock stepped back between
-    # two creations makes a real child read older (refused, logged) and can make a stranger read newer (card BACHELOR-JOB-OBJECT-CONTAINMENT-1).
+    # microsecond CIM keeps. Equal counts: creation stamps advance in clock ticks, so a real child can carry its parent's stamp. With either
+    # stamp unreadable the origin cannot be shown: the row is not returned, nothing under it is walked, and it is logged by name (once).
+    # -Visited (pid -> the creation stamps it was walked with) ends a ring: a (pid, stamp) pair is walked once. A visited pid with ANOTHER stamp
+    # is another process that took the number over during the walk: it is returned and walked too, and what is listed under it counts from the
+    # FIRST visited stamp of that pid, because a late child of the older holder is still ours. So the walk makes at most 1 + 2 * D queries, D
+    # being the different processes it returns (a tree that keeps starting processes during the walk adds to D, as it always did).
     # The identity returned is the listed ROW's. For a descendant (-Recheck) that has rows listed under it, its pid is read once more:
     # if a newer process holds it, rows created from that process's start on are its children, not ours; if the read fails or has no
     # creation time, none can be shown; if the pid is simply gone, the rows stay (an ended process's children must still be stopped).
+    # NOT told apart by the fields Windows lists, and taken as a child as before this card: a stranger with exactly its listed parent's stamp;
+    # and the child of a process that took a walked pid over and ended again between two queries. Those need a held handle (PR 1149) or a job
+    # object (card BACHELOR-JOB-OBJECT-CONTAINMENT-1). So does a WALL CLOCK stepped back between two creations: a real child then reads older
+    # (refused, logged) and a stranger can read newer.
+    # The walk never writes the log: a slow append here would hold up a due renew. The lines wait for Write-DescendantRefusals.
     param([Parameter(Mandatory = $true)][int]$ParentProcessId, [scriptblock]$OnEach = $null, $ParentStartUtc = $null,
-        [System.Collections.Generic.HashSet[int]]$Visited = $null, [switch]$Recheck)
+        [hashtable]$Visited = $null, [switch]$Recheck)
 
-    if ($null -eq $Visited) { $Visited = [System.Collections.Generic.HashSet[int]]::new() }
-    [void]$Visited.Add($ParentProcessId)
+    if ($null -eq $Visited) { $Visited = @{} }
+    if ($null -eq $script:DescendantRefusalsSeen) { $script:DescendantRefusalsSeen = [System.Collections.Generic.HashSet[string]]::new() }
+    if ($null -eq $script:DescendantRefusalsPending) { $script:DescendantRefusalsPending = [System.Collections.Generic.List[string]]::new() }
     $parentStamp = $null
     if ($ParentStartUtc -is [datetime]) { $parentStamp = $ParentStartUtc.ToUniversalTime() }
     elseif ($ParentStartUtc -is [string]) {
@@ -664,37 +672,43 @@ function Get-DescendantProcessIdentities {
         if ([DateTimeOffset]::TryParse($ParentStartUtc, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$parsed)) { $parentStamp = $parsed.UtcDateTime }
     }
     $parentTicks = if ($null -ne $parentStamp) { $parentStamp.Ticks - ($parentStamp.Ticks % 10) } else { $null }
+    $oldestTicks = $null   # the first stamp this pid was walked with
+    if ($null -ne $parentTicks) {
+        if (-not $Visited.ContainsKey($ParentProcessId)) { $Visited[$ParentProcessId] = [System.Collections.Generic.SortedSet[long]]::new() }
+        [void]$Visited[$ParentProcessId].Add($parentTicks)
+        $oldestTicks = $Visited[$ParentProcessId].Min
+    }
     if ($null -ne $OnEach) { $null = & $OnEach }
     $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$ParentProcessId" -ErrorAction SilentlyContinue)
     $taken = [System.Collections.Generic.List[object]]::new()
     foreach ($child in $children) {
         $childProcessId = [int]$child.ProcessId
-        if ($Visited.Contains($childProcessId)) { continue }
         $made = $null
+        $madeTicks = $null
         $startUtc = $null
         $startEpochMs = $null
         if ($child.CreationDate) {
             try {
                 $made = ([DateTime]$child.CreationDate).ToUniversalTime()
+                $madeTicks = $made.Ticks - ($made.Ticks % 10)
                 $startUtc = $made.ToString("o")
                 $startEpochMs = [DateTimeOffset]::Parse($startUtc).ToUnixTimeMilliseconds()
             }
-            catch { $made = $null; $startUtc = $null; $startEpochMs = $null }
+            catch { $made = $null; $madeTicks = $null; $startUtc = $null; $startEpochMs = $null }
         }
+        if ($null -ne $madeTicks -and $Visited.ContainsKey($childProcessId) -and $Visited[$childProcessId].Contains($madeTicks)) { continue }
         $refusal =
             if ($null -eq $parentTicks) { "parent-start-unknown" }
             elseif ($null -eq $made) { "no-creation-time" }
-            elseif (($made.Ticks - ($made.Ticks % 10)) -lt $parentTicks) { "created-before-parent" }
+            elseif ($madeTicks -lt $oldestTicks) { "created-before-parent" }
             else { $null }
         if ($null -ne $refusal) {
-            if ($null -eq $script:DescendantRefusalsLogged) { $script:DescendantRefusalsLogged = [System.Collections.Generic.HashSet[string]]::new() }
-            if ($script:DescendantRefusalsLogged.Add("$ParentProcessId/$childProcessId/$($child.Name)/$startUtc/$refusal")) {
-                Add-AgentLogLine "descendant walk: not taken as a child, so not stopped: pid=$childProcessId name=$($child.Name) listedParent=$ParentProcessId reason=$refusal"
-            }
+            $note = "descendant walk: not taken as a child, so not stopped: pid=$childProcessId name=$($child.Name) listedParent=$ParentProcessId created=$startUtc reason=$refusal"
+            if ($script:DescendantRefusalsSeen.Add($note)) { $script:DescendantRefusalsPending.Add("$note seenUtc=$([DateTime]::UtcNow.ToString('o'))") }
             continue
         }
         $taken.Add([pscustomobject]@{
-            ticks = $made.Ticks - ($made.Ticks % 10); made = $made
+            ticks = $madeTicks; made = $made
             identity = [pscustomobject]@{
                 exists = $true; processId = $childProcessId; startUtc = $startUtc; startEpochMs = $startEpochMs
                 imagePath = $child.ExecutablePath; commandLine = $child.CommandLine
@@ -718,16 +732,27 @@ function Get-DescendantProcessIdentities {
         if ($null -ne $until) {
             $dropped = @($taken | Where-Object { $_.ticks -ge $until } | ForEach-Object { $_.identity.processId })
             if ($dropped.Count -gt 0) {
-                Add-AgentLogLine "descendant walk: pid=$ParentProcessId passed to another process or could not be read again; not taken, so not stopped: pid=$($dropped -join ',')"
+                $note = "descendant walk: pid=$ParentProcessId passed to another process or could not be read again; not taken, so not stopped: pid=$($dropped -join ',')"
+                if ($script:DescendantRefusalsSeen.Add($note)) { $script:DescendantRefusalsPending.Add("$note seenUtc=$([DateTime]::UtcNow.ToString('o'))") }
                 $taken = @($taken | Where-Object { $_.ticks -lt $until })
             }
         }
     }
     foreach ($entry in $taken) {
-        if (-not $Visited.Add($entry.identity.processId)) { continue }
-        Get-DescendantProcessIdentities -ParentProcessId $entry.identity.processId -OnEach $OnEach -ParentStartUtc $entry.made -Visited $Visited -Recheck
+        $entryId = $entry.identity.processId
+        if ($Visited.ContainsKey($entryId) -and $Visited[$entryId].Contains($entry.ticks)) { continue }   # walked meanwhile, deeper in this walk
+        Get-DescendantProcessIdentities -ParentProcessId $entryId -OnEach $OnEach -ParentStartUtc $entry.made -Visited $Visited -Recheck
         $entry.identity
     }
+}
+
+function Write-DescendantRefusals {
+    # ULTRA-MAGNUS-AGENT-WALK-CREATION-ORDER-1: writes the lines the descendant walks left. Called only after Stop-ProcessTree has stopped its
+    # tree and when a job has ended, never while a job is monitored. A slow log delays the agent there as its other log lines do. Lines not
+    # yet written are lost if the agent dies first.
+    $lines = $script:DescendantRefusalsPending
+    $script:DescendantRefusalsPending = $null
+    foreach ($line in $lines) { Add-AgentLogLine $line }
 }
 
 function Stop-ProcessTree {
@@ -763,6 +788,7 @@ function Stop-ProcessTree {
             # The child may already have exited while the tree was being walked.
         }
     }
+    Write-DescendantRefusals
     return @($killed)
 }
 
@@ -3778,11 +3804,11 @@ function Test-QuietLeaseOwnerPid {
     # ULTRA-MAGNUS-AGENT-WALK-CREATION-ORDER-1: the wrapper's start as read at launch, else from the Process object held here.
     $wrapperStartUtc = $Lease.identity.startUtc
     if (-not $wrapperStartUtc) { try { $wrapperStartUtc = $Lease.proc.StartTime.ToUniversalTime() } catch { } }
-    $kid = @(Get-DescendantProcessIdentities -ParentProcessId $Lease.pid -ParentStartUtc $wrapperStartUtc | Where-Object { $_.exists -and [int]$_.processId -eq $OwnerPid }) | Select-Object -First 1
-    # A listed row is not a live owner: the child must still be that process after the walk.
-    if ($null -ne $kid) {
+    $kids = @(Get-DescendantProcessIdentities -ParentProcessId $Lease.pid -ParentStartUtc $wrapperStartUtc | Where-Object { $_.exists -and [int]$_.processId -eq $OwnerPid })
+    # A listed row is not a live owner: the owner must still be one of the listed processes after the walk (more than one when the pid passed on).
+    if ($kids.Count -gt 0) {
         $now = Get-ProcessIdentity -ProcessId $OwnerPid
-        if ($now.exists -and $now.startUtc -and $now.startUtc -ceq $kid.startUtc) { return [pscustomobject]@{ ok = $true; why = "child of wrapper pid $($Lease.pid)" } }
+        if ($now.exists -and $now.startUtc -and @($kids | ForEach-Object { $_.startUtc }) -ccontains $now.startUtc) { return [pscustomobject]@{ ok = $true; why = "child of wrapper pid $($Lease.pid)" } }
     }
     return [pscustomobject]@{ ok = $false; why = "lease active line names pid $OwnerPid, which is neither the request wrapper (pid $($Lease.pid)) nor its child" }
 }
@@ -5049,6 +5075,7 @@ function Invoke-QueuedJob {
         $keepAwakeEndUtc = (Get-Date).ToUniversalTime().ToString("o")
         $keepAwakeEndOk = Set-AgentKeepAwake -Enable $false
         Add-AgentLogLine "keep-awake end job=$jobId ok=$keepAwakeEndOk"
+        Write-DescendantRefusals
         if ($null -ne $jobProcess) {
             $jobProcess.Dispose()
         }

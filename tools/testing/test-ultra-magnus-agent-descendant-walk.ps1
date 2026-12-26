@@ -24,8 +24,12 @@ param(
 #   sub-ms         - creation order holds below a millisecond
 #   passed-pid     - what is listed under a pid that passed to another process during the walk is not taken
 #   odd-input      - a blank parent start refuses; a caller's empty visited set still excludes the root
-# equal-stamp and live also pass on the base: they guard the side where real children must still be stopped.
-#   callers        - every walk call in the agent passes the parent's start
+#   reused-mid-walk - a later descendant that took over an ended one's number during the walk is stopped, with its children
+#   query-bound    - at most 1 + 2 * D queries for D processes returned; exact counts at n, 2n and 4n for a star, a chain, a ring and a reused number
+#   moving-table   - generated tables that change before every query (fixed seed): no running real child is lost, and the query bound holds
+#   slow-log       - a slow log append never holds up a due renew (swept) or a stop; the refusals are written after them
+# equal-stamp, the first part of reused-mid-walk and live also pass on the base: they guard the side where real children must still be stopped.
+#   callers       - every walk call in the agent passes the parent's start
 #   property       - generated process tables (fixed seed) against the true tree each was made from
 #   live           - real processes: child and grandchild are found and stopped, also after their parent ended
 # Prints one JSON object; exit 1 when any case fails.
@@ -43,7 +47,10 @@ foreach ($name in @('Get-ProcessIdentity', 'Test-EpochMillisClose', 'Test-Proces
     Assert-True ($null -ne $fn) "agent defines $name"
     . ([scriptblock]::Create($fn.Extent.Text))
 }
-$script:Log = [System.Collections.Generic.List[string]]::new()
+# Lifted when present, so an agent before it still reaches every case.
+$writeFn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Write-DescendantRefusals' }, $true)
+if ($null -ne $writeFn) { . ([scriptblock]::Create($writeFn.Extent.Text)) }
+$script:Log =[System.Collections.Generic.List[string]]::new()
 function Add-AgentLogLine([string]$Message) { $script:Log.Add($Message) }
 # A base agent's walk takes no parent start; it is then called without one, so each case fails on behaviour there.
 $script:HasParentStart = (Get-Command Get-DescendantProcessIdentities).Parameters.ContainsKey('ParentStartUtc')
@@ -62,8 +69,8 @@ function New-Row([int]$Id, [int]$Parent, $Tick, [string]$Name = 'x.exe') {
     $made = if ($null -eq $Tick) { $null } else { Get-Stamp ([int]$Tick) }
     return [pscustomobject]@{ ProcessId = $Id; ParentProcessId = $Parent; CreationDate = $made; ExecutablePath = "C:\fake\$Name"; CommandLine = "$Name $Id"; Name = $Name }
 }
-# -Later: the rows a ProcessId= read answers when they differ from the listing (the pid passed to another process in between).
-function Set-Table([object[]]$Rows, [object[]]$Later = @()) {
+# What the queries answer from here on. A case that changes the table while a walk runs calls this from $script:BeforeAnswer.
+function Set-Rows([object[]]$Rows) {
     $script:ById = @{}; $script:ByParent = @{}
     foreach ($r in $Rows) {
         $script:ById[[int]$r.ProcessId] = $r
@@ -71,7 +78,12 @@ function Set-Table([object[]]$Rows, [object[]]$Later = @()) {
         if (-not $script:ByParent.ContainsKey($k)) { $script:ByParent[$k] = [System.Collections.Generic.List[object]]::new() }
         $script:ByParent[$k].Add($r)
     }
+}
+# -Later: the rows a ProcessId= read answers when they differ from the listing (the pid passed to another process in between).
+function Set-Table([object[]]$Rows, [object[]]$Later = @()) {
+    Set-Rows $Rows
     foreach ($r in $Later) { $script:ById[[int]$r.ProcessId] = $r }
+    $script:BeforeAnswer = $null   # { param($Filter) ... }: runs before each query is answered
     $script:Queries = [System.Collections.Generic.List[string]]::new()
     $script:Stopped = [System.Collections.Generic.List[int]]::new()
     $script:GonePids = @()
@@ -79,14 +91,18 @@ function Set-Table([object[]]$Rows, [object[]]$Later = @()) {
     $script:QueryBudget = 4 * $Rows.Count + 8
     $script:QueryClock = [Diagnostics.Stopwatch]::StartNew()
     $script:Log.Clear()
-    $script:DescendantRefusalsLogged = $null
+    Reset-Refusals
 }
+function Reset-Refusals { $script:DescendantRefusalsSeen = $null; $script:DescendantRefusalsPending = $null; $script:DescendantRefusalsLogged = $null }   # the last: before r2
+# What the walks refused: written to the log, or waiting to be.
+function Get-Refusals { return @(@($script:Log) + @($script:DescendantRefusalsPending) | Where-Object { $_ }) }
 $script:FakeCim = {
     [CmdletBinding()]
     param([Parameter(Position = 0)][string]$ClassName, [string]$Filter)
     $script:Queries.Add($Filter)
     if ($script:Queries.Count -gt $script:QueryBudget) { throw "walk did not end: more than $($script:QueryBudget) queries" }
     if ($script:QueryClock.Elapsed.TotalSeconds -gt 20) { throw 'walk did not end: over 20 s' }
+    if ($null -ne $script:BeforeAnswer) { $null = & $script:BeforeAnswer $Filter }
     if ($Filter -cmatch '^ParentProcessId=(\d+)$') { $k = [int]$Matches[1]; if ($script:ByParent.ContainsKey($k)) { return $script:ByParent[$k].ToArray() } return }
     if ($Filter -cmatch '^ProcessId=(\d+)$') { $k = [int]$Matches[1]; if ($script:FailPids -contains $k) { throw 'CIM timeout (test)' }; if ($script:ById.ContainsKey($k) -and $script:GonePids -notcontains $k) { return $script:ById[$k] } return }
     throw "unexpected filter [$Filter]"
@@ -110,7 +126,7 @@ $cases['reused-pid'] = {
     Assert-True (@($script:Log | Where-Object { $_ -match 'pid=300 name=older\.exe ' }).Count -eq 1) "the refused process under a child is logged by name: $($script:Log -join ' | ')"
     # The same refusal on the next walk (the job monitor walks every slice) is not logged again.
     $null = @(Invoke-Walk 100 (Get-Stamp 10))
-    Assert-True (@($script:Log | Where-Object { $_ -match 'pid=200 ' }).Count -eq 1) "a refusal is logged once, not once per walk"
+    Assert-True (@(Get-Refusals | Where-Object { $_ -match 'pid=200 ' }).Count -eq 1) "a refusal is logged once, not once per walk"
 }
 
 $cases['ring'] = {
@@ -156,7 +172,7 @@ $cases['parent-gone'] = {
     Set-Table @((New-Row 101 100 11 'kid.exe'))
     $none = @(Invoke-Walk 100 $null)
     Assert-True ($none.Count -eq 0) "an ended root with no known start takes nothing (got $($none.Count))"
-    Assert-True (@($script:Log | Where-Object { $_ -match 'pid=101 name=kid\.exe .*reason=parent-start-unknown' }).Count -eq 1) "and names what it left: $($script:Log -join ' | ')"
+    Assert-True (@(Get-Refusals | Where-Object { $_ -match 'pid=101 name=kid\.exe .*reason=parent-start-unknown' }).Count -eq 1) "and names what it left: $(@(Get-Refusals) -join ' | ')"
 }
 
 $cases['row-identity'] = {
@@ -229,7 +245,9 @@ $cases['odd-input'] = {
     Set-Table @((New-Row 101 100 5 'stranger.exe'))
     Assert-True (@(Invoke-Walk 100 ' ').Count -eq 0) "a blank parent start is unknown, not zero"
     Set-Table @((New-Row 100 100 10), (New-Row 101 100 10))
-    $got = @(Get-DescendantProcessIdentities -ParentProcessId 100 -ParentStartUtc (Get-Stamp 10).ToString('o') -Visited ([System.Collections.Generic.HashSet[int]]::new()) | ForEach-Object { $_.processId })
+    $a = @{ ParentProcessId = 100; ParentStartUtc = (Get-Stamp 10).ToString('o') }
+    $a.Visited = if ((Get-Command Get-DescendantProcessIdentities).Parameters['Visited'].ParameterType -eq [hashtable]) { @{} } else { [System.Collections.Generic.HashSet[int]]::new() }
+    $got = @(Get-DescendantProcessIdentities @a | ForEach-Object { $_.processId })
     Assert-True (($got -join ',') -ceq '101') "the root is not its own descendant with a caller's empty visited set; a start given as text is read (got $($got -join ','))"
 }
 
@@ -252,6 +270,159 @@ $cases['owner-pid'] = {
     $held = [pscustomobject]@{ pid = 100; identity = [pscustomobject]@{ startUtc = $null; startEpochMs = $null }; proc = [pscustomobject]@{ StartTime = (Get-Stamp 10) } }
     Assert-True ((Test-QuietLeaseOwnerPid -Lease $held -OwnerPid 101).ok) "the wrapper's child is accepted by the held Process's start"
     Assert-True (-not (Test-QuietLeaseOwnerPid -Lease $held -OwnerPid 200).ok) "and the stranger is still refused"
+    # The number passed from one descendant to a later one during the walk: both are listed, and the live one is the owner.
+    Set-Table @((New-Row 100 4 10), (New-Row 101 100 11), (New-Row 102 100 12), (New-Row 201 101 13 'old.exe'))
+    $script:BeforeAnswer = { param($Filter) if ($Filter -ceq 'ParentProcessId=102') { Set-Rows @((New-Row 100 4 10), (New-Row 101 100 11), (New-Row 102 100 12), (New-Row 201 102 16 'new.exe')) } }
+    Assert-True ((Test-QuietLeaseOwnerPid -Lease $lease -OwnerPid 201).ok) "the later descendant that took the number over is the owner"
+}
+
+$cases['reused-mid-walk'] = {
+    Set-Item function:Get-CimInstance $script:FakeCim; Set-Item function:Stop-Process $script:FakeStop
+    $base = @((New-Row 100 4 0 'root.exe'), (New-Row 101 100 1 'a.exe'), (New-Row 102 100 2 'b.exe'))
+    # Pass 3 A1: 101 lists 201 (old), which ends; then 102 lists a new 201.
+    Set-Table @($base + (New-Row 201 101 3 'old.exe'))
+    $script:BeforeAnswer = { param($Filter) if ($Filter -ceq 'ParentProcessId=102') { Set-Rows @($base + (New-Row 201 102 6 'new.exe')) } }
+    $null = Stop-ProcessTree -RootProcessId 100 -RootStartEpochMs (Get-Ms (Get-Stamp 0))
+    Assert-True ((Get-StoppedText) -ceq '100,101,102,201') "the later child that took the number over is stopped (got $(Get-StoppedText))"
+    # Its own child too, and a late child of the older holder that only this second listing shows; a stranger older than both holders is not.
+    Set-Table @($base + (New-Row 201 101 3 'old.exe'))
+    $script:BeforeAnswer = { param($Filter) if ($Filter -ceq 'ParentProcessId=102') {
+            Set-Rows @($base + (New-Row 201 102 6 'new.exe') + (New-Row 301 201 7 'newkid.exe') + (New-Row 302 201 5 'latekid.exe') + (New-Row 303 201 -4 'stranger.exe')) } }
+    $null = Stop-ProcessTree -RootProcessId 100 -RootStartEpochMs (Get-Ms (Get-Stamp 0))
+    Assert-True ((Get-StoppedText) -ceq '100,101,102,201,301,302') "the later holder's child and the older holder's late child are stopped, a stranger is not (got $(Get-StoppedText))"
+    # A ring through the reused number: each (pid, stamp) is walked once, so it ends.
+    Set-Table @($base + (New-Row 201 101 3 'old.exe'))
+    $script:BeforeAnswer = { param($Filter) if ($Filter -ceq 'ParentProcessId=102') { Set-Rows @((New-Row 100 4 0), (New-Row 101 201 6), (New-Row 102 100 2), (New-Row 201 102 6), (New-Row 202 101 6)) } }
+    $script:QueryBudget = 60
+    $null = @(Invoke-Walk 100 (Get-Stamp 0))
+    $lists = @($script:Queries | Where-Object { $_ -like 'ParentProcessId=*' } | Group-Object | ForEach-Object { "$($_.Name)x$($_.Count)" } | Sort-Object)
+    Assert-True (($lists -join ';') -ceq 'ParentProcessId=100x1;ParentProcessId=101x2;ParentProcessId=102x1;ParentProcessId=201x2;ParentProcessId=202x1') "one listing per process, two for a number two processes had: $($lists -join ';')"
+}
+
+$cases['query-bound'] = {
+    Set-Item function:Get-CimInstance $script:FakeCim; Set-Item function:Stop-Process $script:FakeStop
+    # At most 1 + 2 * D queries, D = different processes returned. Exact counts at n, 2n and 4n for each shape.
+    foreach ($n in 8, 16, 32) {
+        $shapes = [ordered]@{
+            star  = @{ rows = @((New-Row 100 4 0)) + @(1..$n | ForEach-Object { New-Row (1000 + $_) 100 $_ }); found = $n; queries = 1 + $n }
+            chain = @{ rows = @((New-Row 100 4 0)) + @(1..$n | ForEach-Object { New-Row (1000 + $_) $(if ($_ -eq 1) { 100 } else { 999 + $_ }) $_ }); found = $n; queries = 2 * $n }
+            ring  = @{ rows = @((New-Row 100 (1000 + $n) 0)) + @(1..$n | ForEach-Object { New-Row (1000 + $_) $(if ($_ -eq 1) { 100 } else { 999 + $_ }) 0 }); found = $n; queries = 2 * $n }
+            # n children, and under each of them the number 5000 is a different process.
+            reuse = @{ rows = @((New-Row 100 4 0)) + @(1..$n | ForEach-Object { New-Row (1000 + $_) 100 $_ }); found = 2 * $n; queries = 1 + 3 * $n }
+        }
+        foreach ($shape in $shapes.Keys) {
+            $s = $shapes[$shape]
+            Set-Table $s.rows
+            $script:QueryBudget = 8 * $n + 8
+            if ($shape -ceq 'reuse') {
+                $script:BeforeAnswer = { param($Filter) if ($Filter -cmatch '^ParentProcessId=(1\d\d\d)$') { Set-Rows @($s.rows + (New-Row 5000 ([int]$Matches[1]) (100 + [int]$Matches[1]))) } }
+            }
+            $got = @(Invoke-Walk 100 (Get-Stamp 0))
+            $different = @($got | ForEach-Object { "$($_.processId)/$($_.startUtc)" } | Sort-Object -Unique).Count
+            Assert-True ($got.Count -eq $s.found -and $different -eq $got.Count) "$shape n=${n}: each process is returned once (got $($got.Count), different $different, want $($s.found))"
+            Assert-True ($script:Queries.Count -eq $s.queries -and $script:Queries.Count -le 1 + 2 * $different) "$shape n=${n}: queries=$($script:Queries.Count) want $($s.queries), bound $(1 + 2 * $different)"
+        }
+    }
+}
+
+$cases['moving-table'] = {
+    # The property under change: a process table that moves before EVERY query (starts, ends, numbers given out again), against the true links.
+    Set-Item function:Get-CimInstance $script:FakeCim; Set-Item function:Stop-Process $script:FakeStop
+    $rng = [System.Random]::new($Seed + 1)
+    $seen = @{ twice = 0; returned = 0 }
+    for ($t = 0; $t -lt $Tables; $t++) {
+        $script:Alive = [System.Collections.Generic.Dictionary[int, object]]::new()
+        $script:Tick = 1
+        $script:Listed = [System.Collections.Generic.HashSet[object]]::new()   # nodes shown under their number's listing
+        $root = [pscustomobject]@{ Id = 100; ParentId = 4; Tick = 1; Parent = $null }
+        $script:Alive[100] = $root
+        $move = {
+            $keys = @($script:Alive.Keys | Sort-Object)
+            if ($script:Alive.Count -lt 3 -or ($rng.NextDouble() -lt 0.55 -and $script:Alive.Count -lt 10)) {
+                $free = @(100..110 | Where-Object { -not $script:Alive.ContainsKey($_) })
+                $id = [int]$free[$rng.Next($free.Count)]
+                $script:Tick++
+                $parent = $script:Alive[$keys[$rng.Next($keys.Count)]]
+                $script:Alive[$id] = [pscustomobject]@{ Id = $id; ParentId = $parent.Id; Tick = $script:Tick; Parent = $parent }
+            }
+            else {
+                $victim = [int]$keys[$rng.Next($keys.Count)]
+                if ($victim -ne 100) { [void]$script:Alive.Remove($victim); $script:Tick++ }   # the root stays: its caller holds it
+            }
+        }
+        for ($i = 0; $i -lt 25; $i++) { & $move }
+        Set-Table @($script:Alive.Values | ForEach-Object { New-Row $_.Id $_.ParentId $_.Tick })
+        $script:QueryBudget = 400
+        $script:Moves = 0
+        $script:BeforeAnswer = {
+            param($Filter)
+            if ($script:Moves -lt 60) { $script:Moves++; & $move; Set-Rows @($script:Alive.Values | ForEach-Object { New-Row $_.Id $_.ParentId $_.Tick }) }
+            if ($Filter -cmatch '^ParentProcessId=(\d+)$') { $p = [int]$Matches[1]; foreach ($n in $script:Alive.Values) { if ($n.ParentId -eq $p) { [void]$script:Listed.Add($n) } } }
+        }
+        $got = @(Invoke-Walk 100 (Get-Stamp 1))
+        $keysGot = @($got | ForEach-Object { "$($_.processId)/$($_.startEpochMs)" })
+        $set = [System.Collections.Generic.HashSet[string]]::new([string[]]$keysGot)
+        $isGot = { param($n) [object]::ReferenceEquals($n, $root) -or $set.Contains("$($n.Id)/$(Get-Ms (Get-Stamp $n.Tick))") }
+        $where = "table $t seed $Seed got [$($keysGot -join ' ')] queries [$($script:Queries -join ';')]"
+        Assert-True ($set.Count -eq $got.Count) "each process is returned once: $where"
+        Assert-True ($script:Queries.Count -le 1 + 2 * $got.Count) "at most 1 + 2 * $($got.Count) queries, made $($script:Queries.Count): $where"
+        # Nothing real is lost: a process still running at the end, shown in a listing, whose true parent was taken, is taken.
+        foreach ($n in $script:Alive.Values) {
+            if ($null -eq $n.Parent -or -not $script:Listed.Contains($n) -or -not (& $isGot $n.Parent)) { continue }
+            Assert-True (& $isGot $n) "a running child $($n.Id)@$($n.Tick) of a taken $($n.Parent.Id)@$($n.Parent.Tick) is taken: $where"
+        }
+        $seen.returned += $got.Count
+        if (@($got | Group-Object processId | Where-Object { $_.Count -gt 1 }).Count -gt 0) { $seen.twice++ }
+    }
+    Assert-True ($seen.twice -gt 20 -and $seen.returned -gt $Tables) "the tables hold numbers that two descendants had in one walk: $($seen | ConvertTo-Json -Compress)"
+}
+
+$cases['slow-log'] = {
+    # Pass 3 A4: a refused row's log line must not hold up a due renew. A model of the job monitor on a fake clock: walk (tick before each
+    # query), tick, 5 s wait. The renew may start late by one query or one wait, never by the log. Swept: when the renew comes due, the log
+    # append's cost and the query's cost.
+    $script:Clock = 0.0
+    $script:LogCost = 0.0
+    $script:OpCost = 0.0
+    Set-Item function:Get-CimInstance { [CmdletBinding()] param([Parameter(Position = 0)][string]$ClassName, [string]$Filter) $script:Clock += $script:OpCost; & $script:FakeCim $ClassName -Filter $Filter }
+    Set-Item function:Add-AgentLogLine { param([string]$Message) $script:Clock += $script:LogCost; $script:Log.Add($Message) }
+    Set-Item function:Stop-Process $script:FakeStop
+    $rows = @((New-Row 100 4 10), (New-Row 200 100 5 'stranger.exe'), (New-Row 101 100 11), (New-Row 102 101 12), (New-Row 201 101 4 'stranger2.exe'))
+    $points = 0
+    $late = [System.Collections.Generic.List[string]]::new()
+    foreach ($op in 0.01, 1.0, 9.0) {
+        foreach ($cost in 0.0, 1.0, 40.0, 100.0, 200.0) {
+            $slice = 5 * $op + 5
+            for ($k = 0; $k -le 24; $k++) {
+                $due = 29.0 + ($k / 12.0) * $slice   # from before the first query to past the second slice
+                Set-Table $rows
+                $script:Clock = 29.0; $script:LogCost = $cost; $script:OpCost = $op; $script:RenewedAt = $null
+                $tick = { if ($null -eq $script:RenewedAt -and $script:Clock -ge $due) { $script:RenewedAt = $script:Clock } }
+                for ($s = 0; $s -lt 40 -and $null -eq $script:RenewedAt; $s++) {
+                    $null = @(Invoke-Walk 100 (Get-Stamp 10) $tick)
+                    & $tick
+                    $script:Clock += 5
+                }
+                $points++
+                $wait = if ($null -eq $script:RenewedAt) { [double]::PositiveInfinity } else { $script:RenewedAt - $due }
+                if ($wait -gt [Math]::Max($op, 5.0) + 0.001) { $late.Add("op=$op log=$cost due=$([Math]::Round($due, 2)) late=$([Math]::Round($wait, 1))") }
+            }
+        }
+    }
+    Assert-True ($late.Count -eq 0) "$($late.Count) of $points points start the renew late; first: $(@($late | Select-Object -First 3) -join ' | ')"
+    # The lines are not lost, and a stop does not wait for them: they are written after it.
+    Set-Table $rows
+    $script:StoppedAtLog = -1
+    Set-Item function:Add-AgentLogLine { param([string]$Message) if ($script:StoppedAtLog -lt 0) { $script:StoppedAtLog = $script:Stopped.Count }; $script:Log.Add($Message) }
+    $null = Stop-ProcessTree -RootProcessId 100 -RootStartEpochMs (Get-Ms (Get-Stamp 10))
+    Assert-True ($script:StoppedAtLog -eq 3 -and @($script:Log | Where-Object { $_ -match 'pid=(200|201) .*seenUtc=' }).Count -eq 2) "both refusals are written, after the three stops (stops before the first line: $($script:StoppedAtLog)): $($script:Log -join ' | ')"
+    # In the agent: the job writes them once it has ended, and its monitor loop never does.
+    $job = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-QueuedJob' }, $true)
+    $isWrite = { param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Write-DescendantRefusals' }
+    $loops = @($job.FindAll({ param($n) $n -is [System.Management.Automation.Language.WhileStatementAst] }, $true))
+    $finals = @($job.FindAll({ param($n) $n -is [System.Management.Automation.Language.TryStatementAst] -and $null -ne $n.Finally }, $true) | ForEach-Object { $_.Finally })
+    Assert-True (@($loops | Where-Object { @($_.FindAll($isWrite, $true)).Count -gt 0 }).Count -eq 0) "no loop of Invoke-QueuedJob writes the refusals"
+    Assert-True (@($finals | Where-Object { @($_.FindAll($isWrite, $true)).Count -gt 0 }).Count -eq 1) "Invoke-QueuedJob writes the refusals in the finally that ends the job"
 }
 
 $cases['callers'] = {
@@ -390,13 +561,13 @@ Start-Sleep -Seconds 90
         return @($Walked | Where-Object { $_.processId -ne $Trio.ids.child -and $_.processId -ne $Trio.ids.grandchild -and [IO.Path]::GetFileName([string]$_.imagePath) -ne 'conhost.exe' } | ForEach-Object { "$($_.processId):$($_.imagePath)" })
     }
     try {
-        $script:DescendantRefusalsLogged = $null
+        Reset-Refusals
         # 1. A live parent: the whole tree is found and stopped, as a cancel or a timeout does it.
         $a = Start-Trio 'a'
         $identity = Get-ProcessIdentity -ProcessId $a.root.Id
         $walked = @(Invoke-Walk $a.root.Id $identity.startUtc)
         $pids = @($walked | ForEach-Object { $_.processId })
-        Assert-True ($pids -contains $a.ids.child -and $pids -contains $a.ids.grandchild) "child $($a.ids.child) and grandchild $($a.ids.grandchild) are found (got $($pids -join ',')); log: $($script:Log -join ' | ')"
+        Assert-True ($pids -contains $a.ids.child -and $pids -contains $a.ids.grandchild) "child $($a.ids.child) and grandchild $($a.ids.grandchild) are found (got $($pids -join ',')); log: $(@(Get-Refusals) -join ' | ')"
         Assert-True (@(Get-Unexpected $walked $a).Count -eq 0) "nothing else is taken: $(@(Get-Unexpected $walked $a) -join ', ')"
         $null = Stop-ProcessTree -RootProcessId $a.root.Id -RootStartEpochMs $identity.startEpochMs
         foreach ($p in @($a.root, $a.child, $a.grandchild)) { Assert-True ($p.WaitForExit(15000)) "pid $($p.Id) of the live tree is stopped" }
@@ -405,7 +576,7 @@ Start-Sleep -Seconds 90
         $b.root.Kill(); Assert-True ($b.root.WaitForExit(15000)) "the second parent ended"
         $left = @(Invoke-Walk $b.root.Id $b.root.StartTime.ToUniversalTime())
         $leftIds = @($left | ForEach-Object { $_.processId })
-        Assert-True ($leftIds -contains $b.ids.child -and $leftIds -contains $b.ids.grandchild) "an ended parent's child and grandchild are found (got $($leftIds -join ',')); log: $($script:Log -join ' | ')"
+        Assert-True ($leftIds -contains $b.ids.child -and $leftIds -contains $b.ids.grandchild) "an ended parent's child and grandchild are found (got $($leftIds -join ',')); log: $(@(Get-Refusals) -join ' | ')"
         Assert-True (@(Get-Unexpected $left $b).Count -eq 0) "nothing else is taken: $(@(Get-Unexpected $left $b) -join ', ')"
         $null = Stop-VerifiedProcessIdentities -Identities $left
         foreach ($p in @($b.child, $b.grandchild)) { Assert-True ($p.WaitForExit(15000)) "pid $($p.Id) left by the ended parent is stopped" }
