@@ -835,3 +835,37 @@ The nine GUI and batch frame comparisons agreed on 110,714,688 RGB16
 samples. The three 120-frame exports matched the private review files
 byte for byte. Time from the last trace marker to exit was 252 ms for
 M04-0830, 247 ms for M25-1159 and 232 ms for M25-1256.
+
+### Keep the viewer and export together after edits
+
+Changing Cut In with Look Assist on now updates the receipt for a
+missing-aperture Dual ISO MLV, clears the old decision and schedules the
+same baseline restore and solve as a profile change. Loading a receipt
+does not schedule an extra solve. The as-shot marker on an imported
+baseline resolves to the clip's temperature and tint before restoration.
+The DNG writer clamps the local tag without overwriting the source crop.
+
+The MLV scan and external calibration loader check cancellation before
+each new read, including the gap between the generic and full MLVI
+headers. The check follows the current analysis thread and its private
+sampling workers. The synchronous system call already running can still
+delay completion. Cancellation leaves all opened chunks available to
+cleanup.
+
+The Cut In wiring and single-DNG tests failed before the correction.
+The new pipeline tests export a DNG from a clip with an oversized source
+area and expire the scanner between the two headers. The new white
+balance case covers 6000 K, 4300 K and an explicit manual choice.
+
+505 console tests, 17 pipeline tests and 278 focused Python tests passed.
+The four partition checks each accounted for all 10,325 Python tests.
+In a separate instrumented GUI run, moving Cut In from 1 to 60 selected
+frame 59 for all three clips. The displayed exposure and temperature
+matched one-frame batch exports at that cut (295 and 6090 K, 0 and 6000 K,
+400 and 4700 K). The middle clip fell back to its baseline. Removing the
+cut restored frame 0 and the original controls. This establishes agreement,
+not artistic quality at a different cut.
+
+At the original cut the three 120-frame rerenders matched the private
+review copies byte for byte. Nine comparisons covered 110,714,688 RGB16
+samples. Last trace marker to process exit was 326 ms, 248 ms and 223 ms.

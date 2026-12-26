@@ -1,4 +1,5 @@
 #include <cstdint>
+#include "../../src/mlv/analysis_io.h"
 #include <cstdlib>
 
 #include "../../src/mlv_include.h"
@@ -14,6 +15,20 @@ extern "C" {
 #include <cstring>
 
 extern "C" {
+
+static thread_local mlvAnalysisBudget_t analysisBudget{};
+
+int mlvAnalysisStopped(void)
+{
+    return analysisBudget.stop && analysisBudget.stop(analysisBudget.context);
+}
+
+mlvAnalysisBudget_t mlvSwapAnalysisBudget(mlvAnalysisBudget_t next)
+{
+    const auto prior = analysisBudget;
+    analysisBudget = next;
+    return prior;
+}
 
 int llrpDetectFocusDotFixMode(mlvObject_t * video)
 {

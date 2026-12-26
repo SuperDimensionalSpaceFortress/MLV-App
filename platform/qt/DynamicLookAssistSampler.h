@@ -362,6 +362,7 @@ private:
                                         const std::function<bool()> &cancelled )
     {
         if( cancelled() ) return nullptr;
+        const ReceiptApplier::AnalysisIoScope io( cancelled );
         mlvObject_t *clip = openPrivateClipForSampling( job.clipPath );
         processingObject_t *proc = clip ? initProcessingObject() : nullptr;
         if( !proc )

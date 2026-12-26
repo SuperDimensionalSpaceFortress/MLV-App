@@ -5,6 +5,9 @@
  * so we must include the full header (forward declaration won't work). */
 #include "../../src/mlv_include.h"
 #include "LookAssistAnalysis.h"
+#include "../mlv/analysis_io.h"
+#include <functional>
+#include <utility>
 
 class ReceiptSettings;
 namespace rawlevels { struct Policy; }
@@ -18,6 +21,26 @@ namespace rawlevels { struct Policy; }
 class ReceiptApplier
 {
 public:
+    // Each sampler thread installs its own callback. Keep the earlier budget
+    // active inside nested helpers, and restore it even on an early return.
+    class AnalysisIoScope
+    {
+        std::function<bool()> stop;
+        mlvAnalysisBudget_t previous;
+        static int stopped(const void *ctx)
+        {
+            const auto &scope = *static_cast<const AnalysisIoScope *>(ctx);
+            return (scope.previous.stop && scope.previous.stop(scope.previous.context))
+                || (scope.stop && scope.stop());
+        }
+    public:
+        explicit AnalysisIoScope(std::function<bool()> check)
+            : stop(std::move(check)), previous(mlvSwapAnalysisBudget({stopped, this})) {}
+        ~AnalysisIoScope() { mlvSwapAnalysisBudget(previous); }
+        AnalysisIoScope(const AnalysisIoScope &) = delete;
+        AnalysisIoScope &operator=(const AnalysisIoScope &) = delete;
+    };
+
     /* Apply all CDNG-relevant receipt settings to the MLV pipeline.
      * receipt is non-const because the GUI logic mutates certain fields
      * (e.g. dualIsoForced, dualIso) during application. */
@@ -131,6 +154,7 @@ public:
      * only in WB_CUSTOM (DNG sequences), presets mapped to their kelvin, default 6000 K. The ONE
      * decoder: MainWindow::setWhiteBalanceFromMlv calls it, and Look Assist (GUI and headless) uses it
      * as the fallback prior when no neutral patch can be trusted. */
+    static void resolveLookAssistBaselineWhiteBalance(ReceiptSettings *receipt, mlvObject_t *clip);
     static bool asShotWhiteBalanceControls(mlvObject_t *mlvObject,
                                            int *temperature,
                                            int *tint);

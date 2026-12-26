@@ -401,6 +401,7 @@ private:
         }
 
         const int cores = 2;
+        const ReceiptApplier::AnalysisIoScope io(isCancelled);
         mlvObject_t *mlv = openPrivateClip(job.clipPath, cores);
         if (!mlv) return result;
         std::unique_ptr<processingObject_t, void (*)(processingObject_t *)> processing(nullptr, freeProcessingObject);

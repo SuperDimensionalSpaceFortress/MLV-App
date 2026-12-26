@@ -81,6 +81,44 @@ static void destroy_runtime_objects(mlvObject_t * video)
     video->cached_frames = nullptr;
 }
 
+TEST(ReceiptApplier, CutInRegradesTheActiveManualDualIsoReceipt)
+{
+    QFile src(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_TRUE(src.open(QIODevice::ReadOnly));
+    const auto gui = src.readAll();
+    const auto start = gui.indexOf("void MainWindow::on_spinBoxCutIn_valueChanged(");
+    const auto end = gui.indexOf("void MainWindow::on_spinBoxCutOut_valueChanged(", start);
+    ASSERT_TRUE(start >= 0 && end > start);
+    const auto cut = gui.mid(start, end - start);
+    ASSERT_TRUE(cut.contains("ReceiptApplier::useManualDualIsoAnchor"));
+    ASSERT_TRUE(cut.contains("!m_setSliders"));
+    const auto set = cut.indexOf("ACTIVE_RECEIPT->setCutIn(");
+    const auto clear = cut.indexOf("m_lookAssistApplied.clearIf(");
+    ASSERT_TRUE(set >= 0 && clear > set && cut.indexOf("on_checkBoxLookAssistEnable_clicked( true )") > clear);
+}
+
+TEST(ReceiptApplier, RestoredLookResolvesAsShotBaselineBeforeFallback)
+{
+    auto video = std::make_unique<mlvObject_t>();
+    ReceiptSettings grade;
+    grade.setLookAssistBaselineValid(true);
+    for (int kelvin : {6000, 4300})
+    {
+        video->WBAL.wb_mode = 9;
+        video->WBAL.kelvin = kelvin;
+        grade.setLookAssistBaselineTemperature(-1);
+        grade.setLookAssistBaselineTint(60);
+        ReceiptApplier::resolveLookAssistBaselineWhiteBalance(&grade, video.get());
+        ASSERT_EQ(kelvin, grade.lookAssistBaselineTemperature());
+        ASSERT_EQ(0, grade.lookAssistBaselineTint());
+    }
+    grade.setLookAssistBaselineTemperature(5520);
+    grade.setLookAssistBaselineTint(-17);
+    ReceiptApplier::resolveLookAssistBaselineWhiteBalance(&grade, video.get());
+    ASSERT_EQ(5520, grade.lookAssistBaselineTemperature());
+    ASSERT_EQ(-17, grade.lookAssistBaselineTint());
+}
+
 TEST(ReceiptApplier, DeadlineStopsBeforePrivateReceiptAnalysis)
 {
     ReceiptSettings grade;

@@ -611,6 +611,7 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
                                  const rawlevels::Policy *rawLevels,
                                  const std::function<bool()> &expired)
 {
+    const AnalysisIoScope io( expired );
     if( expired && expired() ) return;
     /* sol r3 A7: values outside a GUI slider's range grade as the slider's end, as in the GUI. */
     clampToGuiRanges( receipt );
@@ -1178,6 +1179,18 @@ int ReceiptApplier::lookAssistRecoveryIso(mlvObject_t *mlvObject)
     return mlvObject->llrawproc->diso2;
 }
 
+// An imported baseline may use the receipt's as-shot sentinel. Resolve it
+// before either restoration, so a safety fallback hands off actual controls.
+void ReceiptApplier::resolveLookAssistBaselineWhiteBalance(ReceiptSettings *receipt, mlvObject_t *clip)
+{
+    if( !receipt || !clip || !receipt->lookAssistBaselineValid() ) return;
+    int kelvin = receipt->lookAssistBaselineTemperature();
+    int tint = receipt->lookAssistBaselineTint();
+    if( kelvin == -1 ) asShotWhiteBalanceControls( clip, &kelvin, &tint );
+    receipt->setLookAssistBaselineTemperature( qBound( 2000, kelvin, 10000 ) );
+    receipt->setLookAssistBaselineTint( qBound( -100, tint, 100 ) );
+}
+
 bool ReceiptApplier::asShotWhiteBalanceControls(mlvObject_t *mlvObject, int *temperature, int *tint)
 {
     if( !mlvObject || !temperature || !tint ) return false;
@@ -1583,6 +1596,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                                              const QString &evidenceId,
                                              const std::function<bool()> &expired)
 {
+    const AnalysisIoScope io( expired );
     if( result ) *result = AnalysisResult{};
     const auto timedOut = [&]() { return expired && expired(); };
     if( timedOut() ) return false;
@@ -1622,6 +1636,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     const int entryReceiptRawBlack = receipt->rawBlack();
     const int entryReceiptRawWhite = receipt->rawWhite();
 
+    resolveLookAssistBaselineWhiteBalance( receipt, mlvObject );
     if( receipt->lookAssistBaselineValid() )
         restoreHeadlessLookAssistBaseline( receipt );
     else
@@ -2532,6 +2547,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                   const std::vector<mlvObject_t *> &parallelMlvObjects,
                                                   bool *allSamplesMeasured)
 {
+    const AnalysisIoScope io( isCancelled );
     if( allSamplesMeasured ) *allSamplesMeasured = false;
     if( isCancelled && isCancelled() ) return false;
     if( !mlvObject || !baseProcessing || !outCurve ) return false;
@@ -2742,6 +2758,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             processingObject_t *wProc = extraClones[w] ? extraClones[w] : clone;
             threads.emplace_back( [&, wMlv, wProc]()
             {
+                const AnalysisIoScope workerIo( isCancelled );
                 const int wPrevRo = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
                 std::vector<unsigned char> wThumb( static_cast<size_t>( width ) * static_cast<size_t>( height ) * 3u, 0 );
                 while( !cancelled.load( std::memory_order_acquire ) )

@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "darkframe.h"
+#include "../analysis_io.h"
 
 #define MIN(a,b) (((a)<(b))?(a):(b))
 #define MAX(a,b) (((a)>(b))?(a):(b))
@@ -31,6 +32,7 @@
 
 static uint64_t file_set_pos(FILE *stream, uint64_t offset, int whence)
 {
+    if (mlvAnalysisStopped()) return (uint64_t)-1;
 #if defined(__WIN32)
     return fseeko64(stream, offset, whence);
 #else
@@ -205,7 +207,7 @@ static int df_load_ext(mlvObject_t * video, char * error_message)
     }
     /* Load dark frame data to the allocated buffer */
     file_set_pos(df_mlv.file[0], df_mlv.video_index[0].frame_offset, SEEK_SET);
-    if ( fread(df_packed_buf, df_mlv.video_index[0].frame_size, 1, df_mlv.file[0]) != 1 )
+    if ( mlvAnalysisRead(df_packed_buf, df_mlv.video_index[0].frame_size, 1, df_mlv.file[0]) != 1 )
     {
         sprintf(err_msg, "Could not read dark frame from the file:\n\n%s", video->llrawproc->dark_frame_filename);
 #ifndef STDOUT_SILENT
@@ -278,7 +280,7 @@ static int df_load_int(mlvObject_t * video)
     }
     /* Load dark frame data to the allocated buffer */
     file_set_pos(video->file[0], video->dark_frame_offset, SEEK_SET);
-    if ( fread(df_packed_buf, df_packed_size, 1, video->file[0]) != 1 )
+    if ( mlvAnalysisRead(df_packed_buf, df_packed_size, 1, video->file[0]) != 1 )
     {
 #ifndef STDOUT_SILENT
         printf("DF: could not read frame: %s\n", video->llrawproc->dark_frame_filename);

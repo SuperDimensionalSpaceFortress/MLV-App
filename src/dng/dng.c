@@ -2123,17 +2123,8 @@ static void dng_fill_header(mlvObject_t * mlv_data, dngObject_t * dng_data, uint
             }
         }
 
-        //we get the active area of the original raw source, not the recorded data, so overwrite the active area if the recorded data does
-        //not contain the OB areas
-        if(mlv_data->RAWI.xRes < mlv_data->RAWI.raw_info.active_area.x2 ||
-           mlv_data->RAWI.yRes < mlv_data->RAWI.raw_info.active_area.y2)
-        {
-            mlv_data->RAWI.raw_info.active_area.x1 = 0;
-            mlv_data->RAWI.raw_info.active_area.y1 = 0;
-            mlv_data->RAWI.raw_info.active_area.x2 = mlv_data->RAWI.xRes;
-            mlv_data->RAWI.raw_info.active_area.y2 = mlv_data->RAWI.yRes;
-        }
-        
+        /* Clamp the DNG tag in the local dng_active_area below. A single-frame
+         * export borrows the viewer's RAWI, including its source identity. */
         /* FPS stuff*/
         int32_t frame_rate[2] = {mlv_data->MLVI.sourceFpsNom, mlv_data->MLVI.sourceFpsDenom};
         if(dng_data->fps_float > 0)

@@ -151,6 +151,62 @@ TEST(LookAssistFixtureScene, ExpirationDuringColorPreparationNeverStartsAnotherP
     ASSERT_TRUE( std::all_of( pixels.begin(), pixels.end(), []( unsigned char v ) { return v == 73; } ) );
 }
 
+#include <QTemporaryDir>
+#include <memory>
+
+TEST(LookAssistFixtureScene, SingleDngExportKeepsLookAssistSourceIdentity)
+{
+    QTemporaryDir output;
+    ASSERT_TRUE(output.isValid());
+    std::unique_ptr<processingObject_t, decltype(&freeProcessingObject)> proc(initProcessingObject(), freeProcessingObject);
+    std::unique_ptr<mlvObject_t, decltype(&freeMlvObject)> video(initMlvObject(), freeMlvObject);
+    disableMlvCaching(video.get());
+    auto path = QFile::encodeName(repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv")));
+    char error[1024] = {};
+    ASSERT_EQ(MLV_ERR_NONE, openMlvClip(video.get(), path.data(), MLV_OPEN_SCAN, error));
+    setMlvProcessing(video.get(), proc.get());
+    video->RAWI.raw_info.active_area.y2 = video->RAWI.yRes + 4;
+    const auto before = ReceiptApplier::lookAssistMetadataDigest(video.get());
+    int32_t aspect[4] = {1, 1, 1, 1};
+    std::unique_ptr<dngObject_t, decltype(&freeDngObject)> dng(
+        initDngObject(video.get(), 0, 1, aspect), freeDngObject);
+    ASSERT_TRUE(bool(dng));
+    auto target = QFile::encodeName(output.filePath(QStringLiteral("frame.dng")));
+    auto props = QFile::encodeName(output.filePath(QStringLiteral("props.txt")));
+    ASSERT_EQ(0, saveDngFrame(video.get(), dng.get(), 0, target.data(), props.constData()));
+    ASSERT_EQ(int(video->RAWI.yRes) + 4, int(video->RAWI.raw_info.active_area.y2));
+    ASSERT_TRUE(before == ReceiptApplier::lookAssistMetadataDigest(video.get()));
+}
+
+TEST(LookAssistFixtureScene, ScanDeadlineBetweenMlvHeadersStopsBeforeFullRead)
+{
+    std::unique_ptr<mlvObject_t, decltype(&freeMlvObject)> video(initMlvObject(), freeMlvObject);
+    disableMlvCaching(video.get());
+    auto path = QFile::encodeName(repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv")));
+    char error[1024] = {};
+    bool expired = false;
+    {
+        // Expire just as the initial generic header comes back, before the
+        // seek and the larger MLVI read. No wall-clock assumptions.
+        ReceiptApplier::AnalysisIoScope budget([&] {
+            if (video->file && video->file[0] && ftell(video->file[0]) == long(sizeof(mlv_hdr_t)))
+                expired = true;
+            return expired;
+        });
+        ReceiptApplier::AnalysisIoScope nested([] { return false; });
+        ASSERT_EQ(MLV_ERR_IO, openMlvClip(video.get(), path.data(), MLV_OPEN_SCAN, error));
+        ASSERT_TRUE(expired);
+        ASSERT_EQ(1, video->filenum);
+        ASSERT_EQ(0, int(video->MLVI.blockSize));
+        ASSERT_EQ(long(sizeof(mlv_hdr_t)), ftell(video->file[0]));
+        unsigned char pixel = 0;
+        ASSERT_EQ(size_t(0), mlvAnalysisRead(&pixel, 1, 1, video->file[0]));
+    }
+    ASSERT_FALSE(mlvAnalysisStopped());
+    unsigned char byte = 0;
+    ASSERT_EQ(size_t(1), mlvAnalysisRead(&byte, 1, 1, video->file[0]));
+}
+
 TEST(LookAssistFixtureScene, OrdinaryUnreadableFrameRetainsLogTransfer)
 {
     ASSERT_FALSE( mlvLookAssistEvidenceEnabled() );

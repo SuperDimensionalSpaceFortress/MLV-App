@@ -21336,6 +21336,7 @@ void MainWindow::restoreLookAssistBaseline( ReceiptSettings *receipt )
     receipt->setExposure( receipt->lookAssistBaselineExposure() );
     receipt->setContrast( receipt->lookAssistBaselineContrast() );
     receipt->setPivot( receipt->lookAssistBaselinePivot() );
+    ReceiptApplier::resolveLookAssistBaselineWhiteBalance( receipt, m_pMlvObject );
     receipt->setTemperature( receipt->lookAssistBaselineTemperature() );
     receipt->setTint( receipt->lookAssistBaselineTint() );
     receipt->setVibrance( receipt->lookAssistBaselineVibrance() );
@@ -22289,6 +22290,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         targetReceipt->setExposure( targetReceipt->lookAssistBaselineExposure() );
         targetReceipt->setContrast( targetReceipt->lookAssistBaselineContrast() );
         targetReceipt->setPivot( targetReceipt->lookAssistBaselinePivot() );
+        ReceiptApplier::resolveLookAssistBaselineWhiteBalance( targetReceipt, m_pMlvObject );
         targetReceipt->setTemperature( targetReceipt->lookAssistBaselineTemperature() );
         targetReceipt->setTint( targetReceipt->lookAssistBaselineTint() );
         targetReceipt->setVibrance( targetReceipt->lookAssistBaselineVibrance() );
@@ -22441,6 +22443,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         const auto expired = [deadline]() { return std::chrono::steady_clock::now() >= deadline; };
         if( !m_lookAssistPump.call( deadline, guardedLookAssistSolve( solved, [&]()
         {
+            const ReceiptApplier::AnalysisIoScope io( expired );
             std::unique_ptr<processingObject_t, void (*)(processingObject_t *)> processing(
                 initProcessingObject(), freeProcessingObject );
             if( !processing || expired() ) return;
@@ -46952,6 +46955,21 @@ void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)
     // r9 (sol DC-07): setSliders (Reset Receipt) also calls this directly with an unchanged cut, so focus alone is not an edit:
     // the box's own value is observed on every run, and only a moved one restarts the run.
     const bool cutInMoved = m_cutInSeen.moved( ui->spinBoxCutIn->value() );
+    // Only user edits emit the spin-box signal. Loading/normalizing a receipt
+    // calls this slot directly under a signal blocker and owns its own solve.
+    if( sender() == ui->spinBoxCutIn && m_fileLoaded && !m_setSliders
+        && !m_inOpeningProcess && !m_exportInProgress && ACTIVE_RECEIPT
+        && ui->checkBoxLookAssistEnable->isChecked()
+        && ReceiptApplier::useManualDualIsoAnchor( m_pMlvObject )
+        && receiptOwnedByLoadedClip( "look-assist-cut-in" ) )
+    {
+        // setReceipt during the deferred baseline restore reads both cuts.
+        ACTIVE_RECEIPT->setCutIn( uint32_t( ui->spinBoxCutIn->value() ) );
+        ACTIVE_RECEIPT->setCutOut( uint32_t( ui->spinBoxCutOut->value() ) );
+        m_lookAssistApplied.clearIf( ACTIVE_RECEIPT );
+        m_lookAssistFlavorOutcome.clear();
+        on_checkBoxLookAssistEnable_clicked( true );
+    }
     if( playback_info_label::cutBoxChangeRestartsDropRun( m_fileLoaded, ui->spinBoxCutIn->hasFocus(), cutInMoved ) ) restartDropFrameRunCount( ui->actionPlay->isChecked() );
 
     //Refresh Timecode Label
