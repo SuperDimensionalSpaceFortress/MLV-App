@@ -8,6 +8,7 @@ repeat failures inside a window and also always exits 0.
 """
 import importlib.util
 import json
+import math
 import os
 import re
 import subprocess
@@ -15,6 +16,8 @@ import sys
 import tempfile
 import time
 import unittest
+from fractions import Fraction
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TOOL = os.path.join(ROOT, "tools", "coordination", "defect_ledger.py")
@@ -712,6 +715,243 @@ class EscapesTests(unittest.TestCase):
         later = dl.escapes(merged_log=no_log, records_dir=no_dir, since_days=7, known_flakes=None,
                            now=dl.fmt_utc(time.time() + 30 * 86400), git_repo=repo)
         self.assertIn("reverts=0", later[0])  # the same merge is outside a window that ended 30 days later
+
+    # --- DEFECT-LEDGER-REVERT-SCAN-EPOCH-SINCE-1: the git prefilter must not depend on the child's local clock ---
+
+    def _revert_repo(self, name, merge_epochs, tip_epoch=None):
+        """A repo whose master carries one 'Revert "..."' --no-ff merge per epoch (committer date = the epoch),
+        and, when tip_epoch is given, an ordinary commit with that committer date on top of them."""
+        repo = os.path.join(self.dir, name)
+        os.makedirs(repo)
+        try:
+            subprocess.run(["git", "-C", repo, "init", "-q", "-b", "master"], check=True, capture_output=True)
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest("git unavailable")
+        # Built with `git fast-import` because it takes the committer date as a raw epoch: `git commit` refuses a
+        # date past 2**31 on Windows git, and the merges here carry exact dates.
+        stream, mark = [], [0]
+
+        def commit(ref, epoch, message, parent=None, merge=None, files=()):
+            mark[0] += 1
+            body = message.encode("utf-8")
+            stream.append(b"commit refs/heads/%s\nmark :%d\ncommitter t <t@example.invalid> %d +0000\ndata %d\n%s\n"
+                          % (ref.encode(), mark[0], epoch, len(body), body))
+            if parent:
+                stream.append(b"from :%d\n" % parent)
+            if merge:
+                stream.append(b"merge :%d\n" % merge)
+            for fname in files:
+                stream.append(b"M 644 inline %s\ndata 1\nx\n" % fname.encode())
+            stream.append(b"\n")
+            return mark[0]
+        tip = commit("master", 1700000000, "base", files=["a.txt"])
+        for i, epoch in enumerate(merge_epochs):
+            side = commit("side%d" % i, epoch, "side work %d" % i, parent=1, files=["s%d.txt" % i])
+            tip = commit("master", epoch, 'Revert "earlier change %d"' % i, parent=tip, merge=side,
+                         files=["s%d.txt" % i])
+        if tip_epoch is not None:
+            commit("master", tip_epoch, "tip work", parent=tip, files=["tip.txt"])
+        subprocess.run(["git", "-C", repo, "fast-import", "--quiet"], input=b"".join(stream), check=True,
+                       capture_output=True)
+        return repo
+
+    def _escapes_with_git_child(self, repo, now, child_env, since_days=7, reject_since_as_filter=0):
+        """escapes() with `child_env` added to the git child only (and every git argv recorded).
+        reject_since_as_filter=<exit code> answers any argv carrying --since-as-filter with that exit, as a git
+        older than 2.37 does (129 for a usage error, 128 for a fatal one), without running it."""
+        real_run = subprocess.run
+        calls = []
+
+        def run(cmd, *a, **kw):
+            if cmd[:1] == ["git"]:
+                calls.append(list(cmd))
+                if reject_since_as_filter and any(x.startswith("--since-as-filter") for x in cmd):
+                    return subprocess.CompletedProcess(cmd, reject_since_as_filter, "", "unknown option")
+                kw["env"] = dict(os.environ, **child_env)
+            return real_run(cmd, *a, **kw)
+        with mock.patch.object(dl.subprocess, "run", run):
+            lines = dl.escapes(merged_log=os.path.join(self.dir, "no-log.jsonl"), records_dir=os.path.join(self.dir, "nodir"),
+                               since_days=since_days, known_flakes=None, now=now, git_repo=repo)
+        return lines, [c for c in calls if "log" in c]
+
+    @staticmethod
+    def _date_args(argv):
+        return [a for a in argv if a.startswith(("--since", "--until", "--after", "--before", "--max-age", "--min-age"))]
+
+    def test_git_revert_prefilter_is_one_integer_epoch_pruning_since_three_days_before_lo(self):
+        lo = dl.parse_utc("2026-12-01T01:00:00Z")
+        now = dl.fmt_utc(lo + 7 * 86400)
+        repo = self._revert_repo("repo-argv", [int(lo) + 3600])
+        _lines, log_calls = self._escapes_with_git_child(repo, now, {})
+        self.assertEqual(len(log_calls), 1, log_calls)
+        self.assertEqual(self._date_args(log_calls[0]), ["--since=%d" % (int(lo) - 3 * 86400)], log_calls[0])
+
+    def test_a_window_reaching_before_git_reads_integers_as_epochs_passes_no_git_date_and_still_scans(self):
+        hi = dl.parse_utc("2026-12-08T01:00:00Z")
+        repo = self._revert_repo("repo-wide", [int(hi) - 3600])
+        _lines, log_calls = self._escapes_with_git_child(repo, dl.fmt_utc(hi), {})
+        self.assertEqual(len(self._date_args(log_calls[0])), 1, log_calls)  # 7 d: the date is there
+        wide, log_calls = self._escapes_with_git_child(repo, dl.fmt_utc(hi), {}, since_days=1e6)
+        self.assertEqual(self._date_args(log_calls[0]), [], log_calls)  # 1e6 d reaches before 1973: no git date at all
+        self.assertIn("reverts=1", wide[0], wide)  # a cutoff of "-86400000" would be read as 'now' and hide it
+
+    def test_a_cutoff_git_cannot_hold_as_an_epoch_passes_no_git_date_and_still_scans(self):
+        # now = 2100-01-09: lo - 3 d is past 2**31, which Windows git turns into a 64-bit garbage max-age.
+        hi = int(dl.parse_utc("2100-01-09T00:00:00Z"))
+        repo = self._revert_repo("repo-2100", [hi - 3600])
+        lines, log_calls = self._escapes_with_git_child(repo, dl.fmt_utc(hi), {})
+        self.assertEqual(self._date_args(log_calls[0]), [], log_calls)
+        self.assertIn("reverts=1", lines[0], lines)
+
+    def test_the_prefilter_epoch_is_exact_over_generated_cutoffs_against_a_fraction_oracle(self):
+        # Differential: for every generated lo (both sides of 1e8 and 2**31-1 after the 3-day slack, fractional
+        # seconds, negatives, far futures) the date argument must equal floor(Fraction(lo) - 3 d) when that is in
+        # git's integer-epoch range and be absent otherwise. git's own reading of the argument is checked too.
+        slack = 3 * 86400
+        edges = [100000000, 2 ** 31 - 1]
+        los = [0.0, -1.0, 1.0, 1e18]
+        for e in edges:
+            for d in (-2, -1, 0, 1, 2):
+                for frac in (0.0, 0.25, 0.999):
+                    los.append(float(e + slack + d + frac))
+        rng = [1000003 * i % 4000000000 + (i % 7) / 7.0 for i in range(1, 30)]
+        rng += [slack + 100000000 + 31999999 * i % 2000000000 + (i % 7) / 7.0 for i in range(1, 40)]  # inside the range
+        los += [float(x) for x in rng]
+        seen_with, seen_without = 0, 0
+        for lo in los:
+            calls = []
+
+            def run(cmd, *a, **kw):
+                calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            with mock.patch.object(dl.subprocess, "run", run):
+                dl._git_reverts("repo", lo, lo + 7 * 86400, [])
+            self.assertEqual(len(calls), 1, (lo, calls))
+            cutoff = math.floor(Fraction(lo) - slack)
+            args = self._date_args(calls[0])
+            if 100000000 <= cutoff < 2 ** 31 - 1:
+                self.assertEqual(args, ["--since=%d" % cutoff], (lo, args))
+                seen_with += 1
+                parsed = subprocess.run(["git", "rev-parse", args[0]], capture_output=True, text=True)
+                self.assertEqual(parsed.stdout.strip(), "--max-age=%d" % cutoff, (lo, parsed))
+            else:
+                self.assertEqual(args, [], (lo, args))
+                seen_without += 1
+        self.assertGreater(seen_with, 40)
+        self.assertGreater(seen_without, 10)
+
+    def test_a_git_rejecting_since_as_filter_with_any_exit_still_counts_the_revert_and_is_never_asked_for_it(self):
+        # A git older than 2.37 answers --since-as-filter with exit 128 (fatal) or 129 (usage): the scan must not
+        # depend on the flag at all, so the result and the argv are the same for every answer.
+        lo = int(dl.parse_utc("2026-12-01T01:00:00Z"))
+        repo = self._revert_repo("repo-old-git", [lo + 3600])
+        for code in (0, 128, 129):
+            lines, log_calls = self._escapes_with_git_child(repo, dl.fmt_utc(lo + 7 * 86400), {}, reject_since_as_filter=code)
+            self.assertEqual(len(log_calls), 1, (code, log_calls))
+            self.assertFalse([a for a in log_calls[0] if a.startswith("--since-as-filter")], (code, log_calls))
+            self.assertIn("reverts=1", lines[0], (code, lines))
+            self.assertFalse([ln for ln in lines if "unreadable git" in ln or "lacks" in ln], (code, lines))
+
+    def _git_scan_run(self, duration, code, timeout_s):
+        """_git_reverts against a fake git on a fake clock: the call lasts `duration` seconds and exits `code` (a
+        call that would outlast its `timeout` raises TimeoutExpired, as subprocess.run does). Returns
+        (row count, timeouts seen, notes). No sleeps."""
+        timeouts, notes = [], []
+        lo = dl.parse_utc("2026-12-01T01:00:00Z")
+        stdout = "a" * 40 + "\x1f%d\x1fRevert \"x\"\x1f\x1e" % int(lo + 3600)
+
+        def run(cmd, *a, **kw):
+            timeouts.append(kw["timeout"])
+            if duration > kw["timeout"]:
+                raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+            return subprocess.CompletedProcess(cmd, code, stdout if code == 0 else "", "")
+        with mock.patch.object(dl.subprocess, "run", run), mock.patch.object(dl, "GIT_TIMEOUT_S", timeout_s):
+            found = dl._git_reverts("repo", lo, lo + 7 * 86400, notes)
+        return len(found), timeouts, notes
+
+    def test_the_git_scan_makes_one_call_with_the_whole_budget_swept_over_duration_budget_and_exit_code(self):
+        # TIMING SWEEP: budget {5, 30, 120} s x the walk lasting 0, T/4, T/2, T-1, T-0.001, T, T+0.001, T+1, 1.5T s
+        # x exit code {0, 128, 129}. A walk that finishes inside the budget is counted whatever its length (the
+        # 20 s / 10 s split of the first attempt lost the 11 s walk); one call only, so no later attempt can see a
+        # stale relative timeout or accept late output.
+        points = 0
+        for budget in (5, 30, 120):
+            for duration in (0, budget / 4.0, budget / 2.0, budget - 1, budget - 0.001, budget, budget + 0.001, budget + 1, budget * 1.5):
+                for code in (0, 128, 129):
+                    rows, timeouts, notes = self._git_scan_run(duration, code, budget)
+                    points += 1
+                    where = (budget, duration, code, timeouts, notes)
+                    self.assertEqual(timeouts, [budget], where)
+                    if duration > budget:
+                        self.assertEqual((rows, notes), (0, ["ESCAPE unreadable git TimeoutExpired"]), where)
+                    elif code == 0:
+                        self.assertEqual((rows, notes), (1, []), where)
+                    else:
+                        self.assertEqual((rows, notes), (0, ["ESCAPE unreadable git exit=%d" % code]), where)
+        self.assertEqual(points, 81)
+
+    def test_the_prefilter_cutoff_is_never_later_than_the_bare_date_the_old_scan_passed(self):
+        # Oracle: git's own reading (rev-parse --since=<bare date>) of the date fork/master passed, in the same child
+        # TZ and wall clock. Our epoch may be earlier (a wider prefilter), never later, or a skewed tip dated
+        # between the two would prune a revert the old scan reached. TZ west of, at and east of UTC, every hour.
+        wall0 = int(dl.parse_utc("2026-12-08T00:00:00Z"))
+        points = 0
+        for lo_text in ("2026-12-01T01:00:00Z", "2026-12-01T13:00:00Z", "2026-12-01T23:59:59Z"):
+            lo = dl.parse_utc(lo_text)
+            repo = self._revert_repo("repo-oracle-%d" % int(lo), [int(lo) + 60])
+            bare = dl.fmt_utc(lo - 86400)[:10]
+            for tz in ("CST6", "UTC0", "JST-9", "NZDT-13", "LINT-14"):
+                for hour in range(24):
+                    child_env = {"TZ": tz, "GIT_TEST_DATE_NOW": str(wall0 + hour * 3600 + 1234)}
+                    old = subprocess.run(["git", "rev-parse", "--since=%s" % bare], capture_output=True, text=True,
+                                         env=dict(os.environ, **child_env)).stdout.strip()
+                    self.assertTrue(old.startswith("--max-age="), (bare, tz, hour, old))
+                    _lines, log_calls = self._escapes_with_git_child(repo, dl.fmt_utc(lo + 7 * 86400), child_env)
+                    ours = int(self._date_args(log_calls[0])[0].split("=", 1)[1])
+                    points += 1
+                    self.assertLessEqual(ours, int(old.split("=", 1)[1]), (lo_text, tz, hour, ours, old))
+        self.assertEqual(points, 3 * 5 * 24)
+
+    def test_a_tip_dated_before_the_old_cutoff_but_after_the_bare_date_does_not_hide_the_revert_behind_it(self):
+        # lo = 12-01T13:00Z; the old scan's bare date 2026-11-30 opened at 11-30T00:00Z on a UTC host at 00:00; the tip
+        # is 11-30T06:00Z (7 h before lo - 1 d) and its parent is the revert. Any git answer to --since-as-filter
+        # (the flag is never sent) leaves the same result.
+        lo = int(dl.parse_utc("2026-12-01T13:00:00Z"))
+        hi = lo + 7 * 86400
+        repo = self._revert_repo("repo-skew", [lo + 3600], tip_epoch=lo - 86400 - 7 * 3600)
+        child_env = {"TZ": "UTC0", "GIT_TEST_DATE_NOW": str(int(dl.parse_utc("2026-12-08T00:00:00Z")))}
+        for code in (0, 129):
+            lines, log_calls = self._escapes_with_git_child(repo, dl.fmt_utc(hi), child_env, reject_since_as_filter=code)
+            self.assertEqual(len(log_calls), 1, (code, log_calls))
+            self.assertIn("reverts=1", lines[0], (code, lines))
+
+    def test_replay_on_a_utc_minus_6_host_after_18_local_finds_a_revert_between_lo_and_the_local_opening(self):
+        # lo = 01:00Z; the child's wall clock reads 21:00 local (CST6) = 03:00Z, so a bare date resolves to
+        # local 21:00 on 2026-11-30 = 2026-12-01T03:00Z, after lo. The revert at 02:00Z sits between the two.
+        lo = dl.parse_utc("2026-12-01T01:00:00Z")
+        now = dl.fmt_utc(lo + 7 * 86400)
+        repo = self._revert_repo("repo-replay", [int(lo) + 3600])
+        child_env = {"TZ": "CST6", "GIT_TEST_DATE_NOW": str(int(dl.parse_utc("2026-12-08T03:00:00Z")))}
+        lines, _calls = self._escapes_with_git_child(repo, now, child_env)
+        self.assertIn("reverts=1", lines[0], lines)
+        self.assertEqual(len([ln for ln in lines if ln.startswith("ESCAPE revert ")]), 1, lines)
+
+    def test_revert_scan_is_independent_of_the_child_time_zone_and_time_of_day(self):
+        # Sweep: child TZ (west of, at and east of UTC) x child wall-clock hour (every hour of the day) x lo early
+        # and late in its UTC day. A revert exactly at lo and one exactly at hi are both inside the inclusive window.
+        wall0 = int(dl.parse_utc("2026-12-08T00:00:00Z"))
+        points = 0
+        for lo_text in ("2026-12-01T01:00:00Z", "2026-12-01T13:00:00Z"):
+            lo = int(dl.parse_utc(lo_text))
+            hi = lo + 7 * 86400
+            repo = self._revert_repo("repo-sweep-%d" % lo, [lo, hi])
+            for tz in ("CST6", "UTC0", "JST-9", "NZDT-13"):
+                for hour in range(24):
+                    child_env = {"TZ": tz, "GIT_TEST_DATE_NOW": str(wall0 + hour * 3600 + 1234)}
+                    lines, _calls = self._escapes_with_git_child(repo, dl.fmt_utc(hi), child_env)
+                    points += 1
+                    self.assertIn("reverts=2", lines[0], (lo_text, tz, hour, lines))
+        self.assertEqual(points, 2 * 4 * 24)
 
 
 if __name__ == "__main__":
