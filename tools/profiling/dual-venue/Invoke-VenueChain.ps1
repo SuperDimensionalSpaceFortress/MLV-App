@@ -641,10 +641,15 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
         $sArgs += @('-ExpectSpecSha256', [string]$Leg.specSha256)   # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1: the supplementary child runs the planned bytes or nothing
         if ($SheetCopyDir) { $sArgs += @('-SheetCopyDir', $SheetCopyDir) }
         L "LEG $($Leg.name) SUPPLEMENTARY_RUN venue=$suppVenue role=supplementary trigger=$Trigger quietVerdict=$($sq.verdict) quietMean=$(Format-Mean $sq.mean) capSec=$capSec umManifestSha256=$($built.sha256) spec=$($Leg.spec) backend=$(if ($Leg.backend) { $Leg.backend } else { 'spec' })"
-        $sr = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList $sArgs -TimeoutSec $capSec
+        # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (the Invoke-VenueChain.ps1 sibling of adversary-56480148.json A5): $capSec is sized from -DeadlineUtc, so the client's
+        # wait honours that ABSOLUTE end too (Invoke-VenueBoundedProcess -EndUtc: no client started once it has passed, both exit waits sliced against it, an exit seen past it a
+        # timeout); the relative wait alone ran on for the rest of $capSec after a wall-clock step past the deadline. r1 pass 21 (adversary-8b56285d.json A5): ALWAYS, the cap
+        # seam (-TestSupplementaryCapSec) included: that parameter is accepted on any run, so a run that set it with the real leg script dropped the deadline from the client's wait
+        $sEndArg = @{}; $sEndArg['EndUtc'] = $deadline
+        $sr = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList $sArgs -TimeoutSec $capSec @sEndArg
         # R2-RESIDUE-2 r1 (adversary A2 on 36c22ed2): started=$false means the process listing before the launch used the whole allowance and NOTHING was launched: no client was killed and no job exists, so
-        # no unresolved-job guard is armed; the offer is skipped like a deadline too near
-        if ($sr.started -eq $false) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "the process listing before the launch used the whole $capSec s allowance: nothing was launched" $false; return }
+        # no unresolved-job guard is armed; the offer is skipped like a deadline too near. r1: or the run deadline (-EndUtc) had passed before the launch
+        if ($sr.started -eq $false) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "nothing was launched: the process listing before the launch used the whole $capSec s allowance, or the run deadline had passed before the launch" $false; return }
         if ($sr.timedOut) {
             # Arm the unresolved-job guard at once, BEFORE any fallible step (the output write below, the receipt read, the share reads): the client was killed, the job it submitted was not,
             # and an exception from here on must leave the venue read as busy-or-unknown, never idle. Armed with no ids first, so even a failure reading the ids fails closed.
