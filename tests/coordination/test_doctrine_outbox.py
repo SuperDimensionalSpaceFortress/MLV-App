@@ -12,6 +12,7 @@ Named mutations (each turns the named test red, then is reverted):
 from __future__ import annotations
 
 import importlib.util
+import itertools
 import json
 import os
 import re
@@ -1224,6 +1225,50 @@ def test_an_inherited_git_trace_destination_is_not_written_by_the_tools_git_read
             wrote.append(name)
             sink.unlink()
     assert wrote == []
+
+
+@pytest.mark.parametrize("renames", [None, "true", "copies", "false"])
+def test_a_card_renamed_inside_the_outbox_in_range_is_added_under_its_new_name(tmp_path, monkeypatch, capsys, renames):
+    """With `diff.renames` on, the range scan read the rename as R and `--diff-filter=A` dropped the new name."""
+    src, base = _range_repo(tmp_path)
+    if renames is not None:
+        git(src, "config", "diff.renames", renames)
+    old = "doctrine-outbox/20260929-old-name.md"
+    _commit(src, {old: item_text()}, "adds the card")
+    git(src, "mv", old, SIDE_ITEM)
+    git(src, "commit", "-m", "renames the card")
+    _commit(src, {"agents/a.md": "a\n"}, "cites the new name\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    assert ob.range_added_items(src, f"{base}..HEAD") == {old, SIDE_ITEM}
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+    assert _stop_output(src, f"{base}..HEAD", monkeypatch, capsys) == ""
+
+
+# Every casing of "true", then values that are not the marker: falsy and truthy, of each JSON type.
+_TRUE_CASINGS = ["".join(c) for c in itertools.product("tT", "rR", "uU", "eE")]
+_NOT_THE_MARKER = [False, None, 0, 1, 1.0, -1, "", " ", "false", "False", "1", "yes", "on", " true", "true ", "truex",
+                   "tru", [], [True], ["true"], {}, {"true": True}]
+
+
+@pytest.mark.parametrize("value", [True, *_TRUE_CASINGS, *_NOT_THE_MARKER], ids=repr)
+def test_the_stop_hook_yields_only_for_true_or_the_word_true(tmp_path, monkeypatch, capsys, value):
+    src, base = _range_repo(tmp_path)
+    _commit(src, {"agents/a.md": "a\n"}, "no trailer")
+    said = _stop_output(src, f"{base}..HEAD", monkeypatch, capsys, json.dumps({"stop_hook_active": value}))
+    if value is True or (isinstance(value, str) and value.lower() == "true"):
+        assert said == ""
+    else:
+        assert json.loads(said)["decision"] == "block"
+
+
+@pytest.mark.parametrize("rev_range", ["missing-base..HEAD", "HEAD..missing-tip"])
+def test_the_stop_hook_says_on_stderr_that_an_unreadable_range_was_not_checked(tmp_path, monkeypatch, capsys, rev_range):
+    src, _ = _range_repo(tmp_path)
+    monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO("{}"))
+    assert ob.cmd_stop(src, rev_range, []) == 0
+    said = capsys.readouterr()
+    assert said.out == ""
+    lines = said.err.splitlines()
+    assert len(lines) == 1 and rev_range in lines[0] and "did NOT run" in lines[0], said.err
 
 
 def test_an_unresolvable_range_is_unknown_not_a_pass(tmp_path, capsys):
