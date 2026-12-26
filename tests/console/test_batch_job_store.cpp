@@ -22,6 +22,15 @@
 
 #include <string>
 
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QVector>
+
+#ifdef Q_OS_UNIX
+#include <sys/stat.h>
+#include <sys/types.h>
+#endif
+
 #ifdef Q_OS_WIN
 #include <QElapsedTimer>
 #include <QFileInfo>
@@ -814,4 +823,742 @@ TEST(BatchJobStore, ADoneEventRefreshesTheJobTotals)
     ASSERT_TRUE(BatchJobStore::applyEvent(q, fail));
     ASSERT_EQ(7, (int)q->framesDone);
     ASSERT_TRUE(q->framesTotal >= 7);
+}
+
+/* ---- INAPP-BATCH-GUI-HARDENING-1 r1 (PR #970 r16 items 6, 10, 7, 8 = sol S5, S9, S6, S7) ---- */
+
+namespace {
+
+QByteArray queueText(const QList<QByteArray> &entries)
+{
+    QByteArray text("{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":[");
+    for (int i = 0; i < entries.size(); ++i)
+    {
+        if (i) text += ',';
+        text += entries.at(i);
+    }
+    text += "]}";
+    return text;
+}
+
+bool writeBytes(const QString &path, const QByteArray &bytes)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    return file.write(bytes) == bytes.size();
+}
+
+QByteArray readBytes(const QString &path)
+{
+    /* closed before the next save: Windows refuses to replace a file that is still open */
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return QByteArray();
+    return file.readAll();
+}
+
+QByteArray entryText(const QByteArray &id, const QByteArray &fields)
+{
+    QByteArray e("{\"job\":{\"id\":\"");
+    e += id;
+    e += "\",\"clips\":[\"C:/clips/A\"],\"output\":\"D:/out\"}";
+    if (!fields.isEmpty())
+    {
+        e += ',';
+        e += fields;
+    }
+    e += '}';
+    return e;
+}
+
+/* The saved file holds this entry's TEXT byte for byte (the reader kept it verbatim). r2 (sol B2): never compared
+ * through QJsonDocument, which rounds a number past 2^53 on both sides and so cannot see a value the save changed. */
+bool savedHoldsVerbatim(const QByteArray &savedBytes, const QByteArray &entry)
+{
+    return savedBytes.contains(entry);
+}
+
+QJsonObject batchEvent(const char *kind, const char *clip)
+{
+    QJsonObject o;
+    o.insert(QStringLiteral("event"), QString::fromLatin1(kind));
+    o.insert(QStringLiteral("clip"), QString::fromLatin1(clip));
+    return o;
+}
+
+QJsonObject settleEvent(const char *kind, const char *clip, double exported)
+{
+    QJsonObject o = batchEvent(kind, clip);
+    o.insert(QStringLiteral("exported"), exported);
+    o.insert(QStringLiteral("skipped"), 0.0);
+    if (QByteArray(kind) == "fail") o.insert(QStringLiteral("error"), QStringLiteral("job clip setup failed (exit 5)"));
+    return o;
+}
+
+QJsonObject clipFrame(const char *clip, double done, double total, double ms)
+{
+    QJsonObject o = batchEvent("frame", clip);
+    o.insert(QStringLiteral("frame"), done);
+    o.insert(QStringLiteral("total"), total);
+    o.insert(QStringLiteral("ms"), ms);
+    return o;
+}
+
+} // namespace
+
+/* S5 (r16 item 6), the json's input: a queue.json with one good entry and entries this build cannot interpret: an
+ * unknown state, and counts that are fractional, negative, past 2^53 or a string, and a gpuExport that is a string.
+ * None of them is listed (a lenient reader turned "verifying" into Queued and cast 0.5, -1 and 2^53+2 into counts,
+ * the last one undefined behaviour); each is kept verbatim, saved back unchanged, and survives a second round trip. */
+TEST(BatchJobStore, AnEntryWithAnUnknownStateOrABadCountIsKeptVerbatim)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QByteArray good = entryText("ok", "\"state\":\"paused\",\"framesDone\":3,\"framesTotal\":10");
+    const QList<QByteArray> bad = {
+        entryText("s1", "\"state\":\"verifying\""),
+        entryText("f1", "\"framesDone\":0.5"),
+        entryText("f2", "\"framesDone\":-1"),
+        entryText("f3", "\"framesDone\":9007199254740994"),
+        entryText("f4", "\"framesDone\":\"12\""),
+        entryText("g1", "\"gpuExport\":\"yes\""),
+    };
+    BatchJobStore disk(dir.path());
+    ASSERT_TRUE(writeBytes(disk.queueFilePath(), queueText(QList<QByteArray>() << good << bad)));
+    QString error;
+    ASSERT_TRUE(disk.load(&error));
+    ASSERT_EQ(1, disk.count());
+    ASSERT_EQ(std::string("ok"), disk.at(0).job.id.toStdString());
+    ASSERT_EQ(3, (int)disk.at(0).framesDone);
+    ASSERT_EQ(10, (int)disk.at(0).framesTotal);
+    for (const char *id : {"s1", "f1", "f2", "f3", "f4", "g1"}) ASSERT_TRUE(disk.idInUse(QString::fromLatin1(id)));
+    ASSERT_TRUE(disk.save(&error));
+    const QByteArray bytes = readBytes(disk.queueFilePath());
+    ASSERT_TRUE(bytes.contains("verifying"));
+    ASSERT_TRUE(bytes.contains("9007199254740994"));
+    const QJsonArray saved = QJsonDocument::fromJson(bytes).object().value(QStringLiteral("jobs")).toArray();
+    ASSERT_EQ(7, (int)saved.size());
+    for (const QByteArray &entry : bad) ASSERT_TRUE(savedHoldsVerbatim(bytes, entry));
+
+    BatchJobStore again(dir.path());
+    ASSERT_TRUE(again.load(&error));
+    ASSERT_EQ(1, again.count());
+    ASSERT_TRUE(again.save(&error));
+    const QByteArray twice = readBytes(again.queueFilePath());
+    for (const QByteArray &entry : bad) ASSERT_TRUE(savedHoldsVerbatim(twice, entry));
+}
+
+/* S5 property test (FIX-ROUND-CLASS-SWEEP-1 item 4): entries generated over value classes for every field the reader
+ * takes, written as JSON TEXT, are each either listed with exactly the oracle's values or kept verbatim, as an
+ * independent oracle that follows the rule decides. The oracle never asks Qt: every case carries its own verdict.
+ *   state: absent (Queued) or one of six exact strings, else kept;
+ *   framesDone, framesTotal, estimateTotal: absent (0; estimateTotal defaults to framesTotal) or an integral number
+ *     in [0, 2^53], else kept;
+ *   exitCode: absent (-1) or an integral number in the int range, else kept;
+ *   outputClaimed, gpuExport: absent (false) or a bool, else kept;  message: absent ("") or a string, else kept. */
+TEST(BatchJobStore, TheQueueEntryReaderMatchesAnExactOracle)
+{
+    struct Case { const char *text; bool ok; qint64 value; const char *str; }; /* text nullptr: the key is absent */
+    const QVector<Case> states = {
+        {nullptr, true, int(QueuedJobState::Queued), nullptr},
+        {"\"queued\"", true, int(QueuedJobState::Queued), nullptr},
+        {"\"running\"", true, int(QueuedJobState::Paused), nullptr}, /* a saved running job comes back Paused */
+        {"\"paused\"", true, int(QueuedJobState::Paused), nullptr},
+        {"\"done\"", true, int(QueuedJobState::Done), nullptr},
+        {"\"failed\"", true, int(QueuedJobState::Failed), nullptr},
+        {"\"cancelled\"", true, int(QueuedJobState::Cancelled), nullptr},
+        {"\"verifying\"", false, 0, nullptr},
+        {"\"Queued\"", false, 0, nullptr},
+        {"\"\"", false, 0, nullptr},
+        {"\"done \"", false, 0, nullptr},
+        {"3", false, 0, nullptr},
+        {"null", false, 0, nullptr},
+        {"true", false, 0, nullptr},
+        {"[]", false, 0, nullptr},
+        {"{}", false, 0, nullptr},
+    };
+    const QVector<Case> counts = {
+        {nullptr, true, 0, nullptr},
+        {"0", true, 0, nullptr},
+        {"1", true, 1, nullptr},
+        {"-0", true, 0, nullptr},
+        {"12.0", true, 12, nullptr},
+        {"1e2", true, 100, nullptr},
+        {"9007199254740991", true, 9007199254740991LL, nullptr},
+        {"9007199254740992", true, 9007199254740992LL, nullptr},
+        {"-1", false, 0, nullptr},
+        {"9007199254740994", false, 0, nullptr},
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        {"9007199254740993", false, 0, nullptr}, /* exact as an integer, but rounds to 2^53 as a double */
+#endif
+        {"18446744073709551616", false, 0, nullptr},
+        {"1e300", false, 0, nullptr},
+        {"0.5", false, 0, nullptr},
+        {"2.5", false, 0, nullptr},
+        {"-0.5", false, 0, nullptr},
+        {"\"12\"", false, 0, nullptr},
+        {"true", false, 0, nullptr},
+        {"false", false, 0, nullptr},
+        {"null", false, 0, nullptr},
+        {"[]", false, 0, nullptr},
+        {"[3]", false, 0, nullptr},
+        {"{}", false, 0, nullptr},
+    };
+    const QVector<Case> exitCodes = {
+        {nullptr, true, -1, nullptr},
+        {"0", true, 0, nullptr},
+        {"-1", true, -1, nullptr},
+        {"3", true, 3, nullptr},
+        {"2147483647", true, 2147483647LL, nullptr},
+        {"-2147483648", true, -2147483647LL - 1, nullptr},
+        {"5.0", true, 5, nullptr},
+        {"2147483648", false, 0, nullptr},
+        {"-2147483649", false, 0, nullptr},
+        {"1.5", false, 0, nullptr},
+        {"1e300", false, 0, nullptr},
+        {"\"3\"", false, 0, nullptr},
+        {"null", false, 0, nullptr},
+        {"true", false, 0, nullptr},
+        {"[]", false, 0, nullptr},
+    };
+    const QVector<Case> bools = {
+        {nullptr, true, 0, nullptr},
+        {"true", true, 1, nullptr},
+        {"false", true, 0, nullptr},
+        {"\"yes\"", false, 0, nullptr},
+        {"\"true\"", false, 0, nullptr},
+        {"1", false, 0, nullptr},
+        {"0", false, 0, nullptr},
+        {"null", false, 0, nullptr},
+        {"[]", false, 0, nullptr},
+        {"{}", false, 0, nullptr},
+    };
+    const QVector<Case> messages = {
+        {nullptr, true, 0, ""},
+        {"\"hi\"", true, 0, "hi"},
+        {"\"\"", true, 0, ""},
+        {"\"exit 5: receipt\"", true, 0, "exit 5: receipt"},
+        {"5", false, 0, nullptr},
+        {"null", false, 0, nullptr},
+        {"true", false, 0, nullptr},
+        {"[]", false, 0, nullptr},
+        {"{}", false, 0, nullptr},
+    };
+    /* field order: state, framesDone, framesTotal, estimateTotal, exitCode, outputClaimed, gpuExport, message */
+    const char *keys[8] = {"state", "framesDone", "framesTotal", "estimateTotal", "exitCode", "outputClaimed",
+                           "gpuExport", "message"};
+    const QVector<Case> *tables[8] = {&states, &counts, &counts, &counts, &exitCodes, &bools, &bools, &messages};
+
+    QVector<QVector<int>> picks;
+    /* every case of every field, the others absent */
+    for (int f = 0; f < 8; ++f)
+        for (int c = 0; c < tables[f]->size(); ++c)
+        {
+            QVector<int> p(8, 0);
+            p[f] = c;
+            picks << p;
+        }
+    /* mixed entries: a fixed-seed LCG, so a failure reproduces */
+    quint32 seed = 0x5eed1234u;
+    auto next = [&seed](int n) { seed = seed * 1664525u + 1013904223u; return int((seed >> 8) % quint32(n)); };
+    for (int i = 0; i < 400; ++i)
+    {
+        QVector<int> p(8, 0);
+        for (int f = 0; f < 8; ++f)
+        {
+            /* mostly valid cases, so whole valid entries with many keys present are common */
+            const int roll = next(4);
+            int c = next(tables[f]->size());
+            if (roll != 0)
+                for (int tries = 0; tries < 8 && !tables[f]->at(c).ok; ++tries) c = next(tables[f]->size());
+            p[f] = c;
+        }
+        picks << p;
+    }
+
+    QList<QByteArray> entries;
+    for (int i = 0; i < picks.size(); ++i)
+    {
+        QByteArray fields;
+        for (int f = 0; f < 8; ++f)
+        {
+            const Case &c = tables[f]->at(picks[i][f]);
+            if (!c.text) continue;
+            if (!fields.isEmpty()) fields += ',';
+            fields += '"';
+            fields += keys[f];
+            fields += "\":";
+            fields += c.text;
+        }
+        entries << entryText("e" + QByteArray::number(i), fields);
+    }
+
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    BatchJobStore store(dir.path());
+    ASSERT_TRUE(writeBytes(store.queueFilePath(), queueText(entries)));
+    QString error;
+    ASSERT_TRUE(store.load(&error));
+    ASSERT_TRUE(store.save(&error));
+    const QByteArray savedBytes = readBytes(store.queueFilePath());
+    const QJsonArray saved = QJsonDocument::fromJson(savedBytes).object().value(QStringLiteral("jobs")).toArray();
+
+    std::string mismatches;
+    int mismatchCount = 0;
+    int listedExpected = 0;
+    auto note = [&](int i, const std::string &what) {
+        if (++mismatchCount <= 25) mismatches += "e" + std::to_string(i) + ": " + what + "\n";
+    };
+    for (int i = 0; i < picks.size(); ++i)
+    {
+        bool ok = true;
+        for (int f = 0; f < 8; ++f) ok = ok && tables[f]->at(picks[i][f]).ok;
+        const QString id = QStringLiteral("e%1").arg(i);
+        const int index = store.indexOf(id);
+        if (!ok)
+        {
+            if (index >= 0) note(i, "listed, but the oracle keeps it verbatim: " + entries.at(i).toStdString());
+            else if (!savedHoldsVerbatim(savedBytes, entries.at(i))) note(i, "not saved back verbatim");
+            else if (!store.idInUse(id)) note(i, "its id is not reserved");
+            continue;
+        }
+        ++listedExpected;
+        if (index < 0)
+        {
+            note(i, "kept, but the oracle lists it: " + entries.at(i).toStdString());
+            continue;
+        }
+        const QueuedJob &q = store.at(index);
+        const Case &state = states.at(picks[i][0]);
+        const qint64 done = counts.at(picks[i][1]).value;
+        const qint64 total = counts.at(picks[i][2]).value;
+        const Case &estimate = counts.at(picks[i][3]);
+        const qint64 expectEstimate = estimate.text ? estimate.value : total;
+        const bool wasRunning = state.text && QByteArray(state.text) == "\"running\"";
+        const bool claimed = bools.at(picks[i][5]).value != 0 || done > 0 || wasRunning;
+        if (int(q.state) != int(state.value)) note(i, "state");
+        if (q.framesDone != done) note(i, "framesDone=" + std::to_string(q.framesDone));
+        if (q.framesTotal != total) note(i, "framesTotal=" + std::to_string(q.framesTotal));
+        if (q.estimateTotal != expectEstimate) note(i, "estimateTotal=" + std::to_string(q.estimateTotal));
+        if (qint64(q.exitCode) != exitCodes.at(picks[i][4]).value) note(i, "exitCode=" + std::to_string(q.exitCode));
+        if (q.outputClaimed != claimed) note(i, "outputClaimed");
+        if (q.gpuExport != (bools.at(picks[i][6]).value != 0)) note(i, "gpuExport");
+        if (q.message.toStdString() != std::string(messages.at(picks[i][7]).str)) note(i, "message");
+    }
+    if (store.count() != listedExpected)
+        note(-1, "listed " + std::to_string(store.count()) + ", oracle " + std::to_string(listedExpected));
+    ASSERT_EQ(std::string(), mismatchCount ? std::to_string(mismatchCount) + " mismatches\n" + mismatches : std::string());
+    ASSERT_EQ((int)picks.size(), (int)saved.size());
+}
+
+/* S9 (r16 item 10): a queue.json that exists but is not a regular file is refused before it is opened, with a typed
+ * error. On Windows the case is a folder named queue.json. The FIFO case (open() would block on it) and the symlink
+ * case (a link to a regular file still loads: the link policy is unchanged) build only under Q_OS_UNIX; the Windows
+ * host that runs this suite does not run them. */
+TEST(BatchJobStore, AQueueFileThatIsNotARegularFileIsRefusedBeforeItIsOpened)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    BatchJobStore store(dir.path());
+    ASSERT_TRUE(QDir(dir.path()).mkdir(QStringLiteral("queue.json")));
+    QString error;
+    ASSERT_TRUE(!store.load(&error));
+    ASSERT_TRUE(error.contains(QStringLiteral("is not a regular file")));
+    ASSERT_EQ(0, store.count());
+#ifdef Q_OS_UNIX
+    QTemporaryDir fifoDir;
+    ASSERT_TRUE(fifoDir.isValid());
+    BatchJobStore fifo(fifoDir.path());
+    ASSERT_EQ(0, ::mkfifo(QFile::encodeName(fifo.queueFilePath()).constData(), 0600));
+    error.clear();
+    ASSERT_TRUE(!fifo.load(&error)); /* returns: a reader that opened the FIFO would block here with no writer */
+    ASSERT_TRUE(error.contains(QStringLiteral("is not a regular file")));
+
+    QTemporaryDir linkDir;
+    ASSERT_TRUE(linkDir.isValid());
+    BatchJobStore linked(linkDir.path());
+    const QString target = QDir(linkDir.path()).filePath(QStringLiteral("real-queue.json"));
+    ASSERT_TRUE(writeBytes(target, queueText(QList<QByteArray>() << entryText("ok", QByteArray()))));
+    ASSERT_TRUE(QFile::link(target, linked.queueFilePath()));
+    ASSERT_TRUE(linked.load(&error));
+    ASSERT_EQ(1, linked.count());
+#endif
+}
+
+/* S6 (r16 item 7): a clip a DONE or FAIL settled is seen even when it has no total of its own, and it counts at its
+ * settled frames. (a) estimate 200 over two clips: A fails in its setup (exported=0, before any FILE), B exports 100 of
+ * 100: the total is 100, not 200 (A gave up its estimate share). (b) estimate 20: A reaches 5 of 10 and fails with 3
+ * committed: the total is 13 (3 plus B's share 10), not 20 (A gave up its unwritten remainder). */
+TEST(BatchJobStore, ASettledClipWithoutATotalGivesUpItsEstimateShare)
+{
+    BatchJobStore store(QStringLiteral("unused"));
+    QString error;
+    BatchJob ab = makeJob(QStringLiteral("ab"), QStringLiteral("C:/clips/A"));
+    BatchJobClip b;
+    b.path = QStringLiteral("C:/clips/B");
+    ab.clips << b;
+    ASSERT_TRUE(store.add(ab, 200, &error));
+    QueuedJob *q = store.find(QStringLiteral("ab"));
+    q->state = QueuedJobState::Running;
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, settleEvent("fail", "A", 0.0)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, batchEvent("file", "B")));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, clipFrame("B", 100, 100, 1000)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, settleEvent("done", "B", 100.0)));
+    ASSERT_EQ(100, (int)q->framesDone);
+    ASSERT_EQ(100, (int)q->framesTotal);
+
+    BatchJob ab2 = ab;
+    ab2.id = QStringLiteral("ab2");
+    ASSERT_TRUE(store.add(ab2, 20, &error));
+    q = store.find(QStringLiteral("ab2"));
+    q->state = QueuedJobState::Running;
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, batchEvent("file", "A")));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, clipFrame("A", 5, 10, 1000)));
+    ASSERT_EQ(20, (int)q->framesTotal); /* A open at its own total 10, B's share 10: unchanged by this round */
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, settleEvent("fail", "A", 3.0)));
+    ASSERT_EQ(3, (int)q->framesDone);
+    ASSERT_EQ(13, (int)q->framesTotal);
+}
+
+/* S7 (r16 item 8): every DONE or FAIL that arrives with no clip open is a clip of its own. A job exports clip A twice
+ * (output names A1 and A2) and then B, estimate 30; both exports of A fail in their setup before any FILE, then B
+ * exports 10 of 10. The two failures are two clips, each settled at 0, so the total is 10. Keyed by name they were one
+ * clip, and the second export's estimate share stayed: 20 (with or without S6, so this row proves S7 alone). */
+TEST(BatchJobStore, EachSetupFailureBeforeAnyFileIsItsOwnClip)
+{
+    BatchJobStore store(QStringLiteral("unused"));
+    QString error;
+    BatchJob job = makeJob(QStringLiteral("aab"), QStringLiteral("C:/clips/A"));
+    job.clips[0].outputName = QStringLiteral("A1");
+    BatchJobClip a2;
+    a2.path = QStringLiteral("C:/clips/A");
+    a2.outputName = QStringLiteral("A2");
+    job.clips << a2;
+    BatchJobClip b;
+    b.path = QStringLiteral("C:/clips/B");
+    job.clips << b;
+    ASSERT_TRUE(store.add(job, 30, &error));
+    QueuedJob *q = store.find(QStringLiteral("aab"));
+    q->state = QueuedJobState::Running;
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, settleEvent("fail", "A", 0.0)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, settleEvent("fail", "A", 0.0)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, batchEvent("file", "B")));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, clipFrame("B", 10, 10, 1000)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, settleEvent("done", "B", 10.0)));
+    ASSERT_EQ(10, (int)q->framesDone);
+    ASSERT_EQ(10, (int)q->framesTotal);
+}
+
+/* ---- INAPP-BATCH-GUI-HARDENING-1 r2 (sol r1 B1, B2, B4, B5 on cb0774a5) ---- */
+
+/* B1: Qt parses a JSON number into a double, so a literal that is NOT a whole number but rounds to one
+ * (1.00000000000000001, 2147483647.00000001, 9007199254740992.1) read as an integer and was listed. Each is kept
+ * verbatim, and the save writes its own text back. */
+TEST(BatchJobStore, AFractionalCountThatRoundsToAWholeNumberIsKeptVerbatim)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QList<QByteArray> bad = {
+        entryText("t1", "\"framesTotal\":1.00000000000000001"),
+        entryText("d1", "\"framesDone\":9007199254740992.1"),
+        entryText("e1", "\"estimateTotal\":9007199254740992.1"),
+        entryText("x1", "\"exitCode\":2147483647.00000001"),
+        entryText("x2", "\"exitCode\":-2147483648.0000000001"),
+        entryText("t2", "\"framesTotal\":100000000000000000001e-20"),
+    };
+    BatchJobStore store(dir.path());
+    ASSERT_TRUE(writeBytes(store.queueFilePath(), queueText(bad)));
+    QString error;
+    ASSERT_TRUE(store.load(&error));
+    ASSERT_EQ(0, store.count());
+    ASSERT_TRUE(store.save(&error));
+    const QByteArray bytes = readBytes(store.queueFilePath());
+    for (const QByteArray &entry : bad) ASSERT_TRUE(savedHoldsVerbatim(bytes, entry));
+}
+
+/* B2: a kept entry is saved back as its own text, so a number Qt cannot hold exactly (a future field past 2^63, a
+ * count past 2^53) is not rewritten. The reader's listed rows and the kept rows both survive a second round trip. */
+TEST(BatchJobStore, AKeptEntryIsSavedBackAsItsOwnText)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QByteArray good = entryText("ok", "\"state\":\"queued\",\"framesTotal\":10");
+    const QList<QByteArray> kept = {
+        entryText("s1", "\"state\":\"verifying\",\"futureCounter\":9223372036854775809"),
+        entryText("s2", "\"state\":\"verifying\",\"futureRatio\":0.1000000000000000055511151231257827,\"n\":-0.0e-7"),
+        QByteArray("[1, 2.50, \"x\"]"),
+        QByteArray("12345678901234567890123"),
+    };
+    BatchJobStore store(dir.path());
+    ASSERT_TRUE(writeBytes(store.queueFilePath(), queueText(QList<QByteArray>() << good << kept)));
+    QString error;
+    ASSERT_TRUE(store.load(&error));
+    ASSERT_EQ(1, store.count());
+    ASSERT_TRUE(store.save(&error));
+    const QByteArray once = readBytes(store.queueFilePath());
+    for (const QByteArray &entry : kept) ASSERT_TRUE(savedHoldsVerbatim(once, entry));
+
+    BatchJobStore again(dir.path());
+    ASSERT_TRUE(again.load(&error));
+    ASSERT_EQ(1, again.count());
+    ASSERT_EQ(10, (int)again.at(0).framesTotal);
+    ASSERT_TRUE(again.save(&error));
+    const QByteArray twice = readBytes(again.queueFilePath());
+    for (const QByteArray &entry : kept) ASSERT_TRUE(savedHoldsVerbatim(twice, entry));
+}
+
+/* B1/B2 differential test (FIX-ROUND-CLASS-SWEEP-1 item 4): numeric literals GENERATED from a known exact value, so the
+ * oracle is the construction, never a parse. Each value N is written in many spellings (plain, "-", ".000", an
+ * exponent that moves the decimal point, trailing zeros with a negative exponent, e/E/e+), and each spelling also with a
+ * nonzero digit past the decimal point (a value that is not whole). A count field lists the entry iff the value is
+ * whole and in [0, 2^53]; exitCode iff whole and in the int range. A listed entry holds exactly N; any other is kept
+ * and saved back as its own text. */
+TEST(BatchJobStore, NumericQueueFieldsMatchAnExactConstructionOracle)
+{
+    const qint64 p53 = qint64(1) << 53;
+    QVector<qint64> values = {0, 1, 7, 12, 100, 1000000, 2147483647LL, 2147483648LL, -1, -2147483647LL - 1,
+                              -2147483649LL, p53 - 1, p53, p53 + 1, p53 + 2, 1000000000000000LL,
+                              9223372036854775807LL, -9223372036854775807LL};
+    quint64 seed = 0x9e3779b97f4a7c15ull;
+    auto next = [&seed]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 11; };
+    for (int i = 0; i < 60; ++i) values << qint64(next() % quint64(p53 + 3));
+    for (int i = 0; i < 20; ++i) values << qint64(next() % 4294967296ull) - 2147483648LL;
+
+    struct Gen { QByteArray text; qint64 value; bool whole; };
+    QVector<Gen> gens;
+    for (qint64 n : values)
+    {
+        const bool neg = n < 0;
+        const quint64 magnitude = neg ? quint64(-(n + 1)) + 1u : quint64(n);
+        const QByteArray digits = QByteArray::number(magnitude);
+        const QByteArray sign = neg ? "-" : "";
+        auto add = [&](const QByteArray &t, bool whole) { gens << Gen{t, n, whole}; };
+        add(sign + digits, true);
+        add(sign + digits + ".000", true);
+        add(sign + digits + ".0000000000000000000001", false);
+        add(sign + digits + ".5", false);
+        /* JSON allows no leading zero, so 0 is spelled 0e-5, and its not-whole twin 1e-5 */
+        add(sign + (magnitude ? digits + "00000" : QByteArray("0")) + "e-5", true);
+        add(sign + (magnitude ? digits + "00001" : QByteArray("1")) + "e-5", false);
+        add(sign + (magnitude ? digits + "0000000000000000000000" : QByteArray("0")) + "E-22", true);
+        add(sign + (magnitude ? digits + "0000000000000000000001" : QByteArray("1")) + "E-22", false);
+        for (int p = 1; p <= digits.size() + 2; ++p)
+        {
+            /* digits with the decimal point moved p places left, then an exponent of p moves it back */
+            QByteArray padded = digits;
+            while (padded.size() <= p) padded.prepend('0');
+            const QByteArray mantissa = padded.left(padded.size() - p) + "." + padded.mid(padded.size() - p);
+            add(sign + mantissa + "e" + QByteArray::number(p), true);
+            add(sign + mantissa + "e+" + QByteArray::number(p), true);
+            add(sign + mantissa + "1E" + QByteArray::number(p), false);
+        }
+    }
+
+    const char *keys[4] = {"framesDone", "framesTotal", "estimateTotal", "exitCode"};
+    QList<QByteArray> entries;
+    struct Expect { int key; qint64 value; bool listed; };
+    QVector<Expect> expects;
+    for (int g = 0; g < gens.size(); ++g)
+    {
+        const int k = g % 4;
+        const qint64 lo = k == 3 ? -2147483647LL - 1 : 0;
+        const qint64 hi = k == 3 ? 2147483647LL : p53;
+        const Gen &gen = gens.at(g);
+        expects << Expect{k, gen.value, gen.whole && gen.value >= lo && gen.value <= hi};
+        entries << entryText("n" + QByteArray::number(g), "\"" + QByteArray(keys[k]) + "\":" + gen.text);
+        /* the generator writes only JSON: a spelling Qt refuses is a bug of this test, named here */
+        ASSERT_EQ(std::string(), QJsonDocument::fromJson(entries.last()).isObject() ? std::string()
+                                                                                    : entries.last().toStdString());
+    }
+
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    BatchJobStore store(dir.path());
+    ASSERT_TRUE(writeBytes(store.queueFilePath(), queueText(entries)));
+    QString error;
+    const bool loaded = store.load(&error);
+    ASSERT_EQ(std::string(), loaded ? std::string() : error.toStdString());
+    ASSERT_TRUE(store.save(&error));
+    const QByteArray savedBytes = readBytes(store.queueFilePath());
+
+    std::string mismatches;
+    int mismatchCount = 0;
+    auto note = [&](int g, const std::string &what) {
+        if (++mismatchCount <= 25) mismatches += entries.at(g).toStdString() + ": " + what + "\n";
+    };
+    for (int g = 0; g < gens.size(); ++g)
+    {
+        const int index = store.indexOf(QStringLiteral("n%1").arg(g));
+        const Expect &e = expects.at(g);
+        if (!e.listed)
+        {
+            if (index >= 0) note(g, "listed, but the value is not whole or out of range");
+            else if (!savedHoldsVerbatim(savedBytes, entries.at(g))) note(g, "not saved back as its own text");
+            continue;
+        }
+        if (index < 0)
+        {
+            note(g, "kept, but the value is whole and in range");
+            continue;
+        }
+        const QueuedJob &q = store.at(index);
+        const qint64 got = e.key == 0 ? q.framesDone : e.key == 1 ? q.framesTotal : e.key == 2 ? q.estimateTotal
+                                                                                               : qint64(q.exitCode);
+        if (got != e.value) note(g, "read " + std::to_string(got) + ", exact " + std::to_string(e.value));
+    }
+    ASSERT_EQ(std::string(), mismatchCount ? std::to_string(mismatchCount) + " mismatches of "
+                                                 + std::to_string(gens.size()) + "\n" + mismatches : std::string());
+}
+
+/* B4: the row ETA follows the remaining frames whenever the totals change, not only on a FRAME. Estimate 30 over A, B,
+ * C; A runs 9/10 at 900 ms and 10/10 at 1000 ms (10 fps, 20 left: 2000 ms); DONE A 10 then B fails in its setup
+ * (exported 0): 10 left, so the row and the queue both read 1000 ms. */
+TEST(BatchJobStore, TheRowEtaFollowsTheTotalsASettledClipChanges)
+{
+    BatchJobStore store(QStringLiteral("unused"));
+    QString error;
+    BatchJob job = makeJob(QStringLiteral("abc"), QStringLiteral("C:/clips/A"));
+    for (const char *p : {"C:/clips/B", "C:/clips/C"})
+    {
+        BatchJobClip c;
+        c.path = QString::fromLatin1(p);
+        job.clips << c;
+    }
+    ASSERT_TRUE(store.add(job, 30, &error));
+    QueuedJob *q = store.find(QStringLiteral("abc"));
+    q->state = QueuedJobState::Running;
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, batchEvent("file", "A")));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, clipFrame("A", 9, 10, 900)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, clipFrame("A", 10, 10, 1000)));
+    ASSERT_EQ(2000, (int)q->etaMs);
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, settleEvent("done", "A", 10.0)));
+    ASSERT_EQ(2000, (int)q->etaMs);
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, settleEvent("fail", "B", 0.0)));
+    ASSERT_EQ(10, (int)q->framesDone);
+    ASSERT_EQ(20, (int)q->framesTotal);
+    ASSERT_EQ(1000, (int)BatchJobStore::cumulativeEtaMs(store.jobs()));
+    ASSERT_EQ(1000, (int)q->etaMs);
+
+    /* a RESUME credit changes the totals too: estimate 20 over A and B at 10 fps on A, then B resumes with 5 on disk */
+    BatchJob ab = makeJob(QStringLiteral("ab"), QStringLiteral("C:/clips/A"));
+    BatchJobClip b;
+    b.path = QStringLiteral("C:/clips/B");
+    ab.clips << b;
+    ASSERT_TRUE(store.add(ab, 20, &error));
+    q = store.find(QStringLiteral("ab"));
+    q->state = QueuedJobState::Running;
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, batchEvent("file", "A")));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, clipFrame("A", 9, 10, 900)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, clipFrame("A", 10, 10, 1000)));
+    ASSERT_EQ(1000, (int)q->etaMs); /* 10 left at 10 fps */
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, settleEvent("done", "A", 10.0)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, batchEvent("file", "B")));
+    QJsonObject resume = batchEvent("resume", "B");
+    resume.insert(QStringLiteral("credit"), 5.0);
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, resume));
+    ASSERT_EQ(15, (int)q->framesDone);
+    ASSERT_EQ(20, (int)q->framesTotal);
+    ASSERT_EQ(500, (int)q->etaMs); /* 5 left at 10 fps */
+}
+
+/* B5: progress a clip reports before any FILE (a FRAME, a RESUME credit) settles with that clip's DONE or FAIL, as it
+ * did before this card; only a DONE or FAIL with nothing pending is a clip of its own (S7). */
+TEST(BatchJobStore, ProgressBeforeAnyFileSettlesWithItsOwnClip)
+{
+    BatchJobStore store(QStringLiteral("unused"));
+    QString error;
+    /* one clip, no estimate: FRAME A 5/10, DONE A exported=3: 3 of 3, never 8 of 13 */
+    ASSERT_TRUE(store.add(makeJob(QStringLiteral("f"), QStringLiteral("C:/clips/A")), 0, &error));
+    QueuedJob *q = store.find(QStringLiteral("f"));
+    q->state = QueuedJobState::Running;
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, clipFrame("A", 5, 10, 1000)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, settleEvent("done", "A", 3.0)));
+    ASSERT_EQ(3, (int)q->framesDone);
+    ASSERT_EQ(3, (int)q->framesTotal);
+
+    /* one clip, no estimate: RESUME A credit=4, FAIL A exported=1: settled at 5 of 5 (credit plus committed) */
+    ASSERT_TRUE(store.add(makeJob(QStringLiteral("r"), QStringLiteral("C:/clips/A")), 0, &error));
+    q = store.find(QStringLiteral("r"));
+    q->state = QueuedJobState::Running;
+    QJsonObject resume = batchEvent("resume", "A");
+    resume.insert(QStringLiteral("credit"), 4.0);
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, resume));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, settleEvent("fail", "A", 1.0)));
+    ASSERT_EQ(5, (int)q->framesDone);
+    ASSERT_EQ(5, (int)q->framesTotal);
+
+    /* two clips, no estimate: A fails in its setup, then B reports FRAME 5/10 and DONE exported=3, all before any FILE:
+     * B's frame never lands on A's settled key, and B settles at 3: 3 of 3 */
+    BatchJob ab = makeJob(QStringLiteral("ab"), QStringLiteral("C:/clips/A"));
+    BatchJobClip b;
+    b.path = QStringLiteral("C:/clips/B");
+    ab.clips << b;
+    ASSERT_TRUE(store.add(ab, 0, &error));
+    q = store.find(QStringLiteral("ab"));
+    q->state = QueuedJobState::Running;
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, settleEvent("fail", "A", 0.0)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, clipFrame("B", 5, 10, 1000)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, settleEvent("done", "B", 3.0)));
+    ASSERT_EQ(3, (int)q->framesDone);
+    ASSERT_EQ(3, (int)q->framesTotal);
+
+    /* FILE opens the clip after pre-FILE progress was settled: the next clip is its own occurrence, never the name key */
+    BatchJob ab2 = ab;
+    ab2.id = QStringLiteral("ab2");
+    ASSERT_TRUE(store.add(ab2, 0, &error));
+    q = store.find(QStringLiteral("ab2"));
+    q->state = QueuedJobState::Running;
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, clipFrame("A", 5, 10, 1000)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, settleEvent("done", "A", 5.0)));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, batchEvent("file", "B")));
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, clipFrame("B", 2, 4, 2000)));
+    ASSERT_EQ(7, (int)q->framesDone);
+    ASSERT_EQ(9, (int)q->framesTotal);
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, settleEvent("done", "B", 4.0)));
+    ASSERT_EQ(9, (int)q->framesDone);
+    ASSERT_EQ(9, (int)q->framesTotal);
+
+    /* a stop after a pre-FILE FRAME (no DONE): the frame is provisional and drops back to 0 */
+    ASSERT_TRUE(store.add(makeJob(QStringLiteral("s"), QStringLiteral("C:/clips/A")), 10, &error));
+    q = store.find(QStringLiteral("s"));
+    q->state = QueuedJobState::Running;
+    ASSERT_TRUE(BatchJobStore::applyEvent(q, clipFrame("A", 5, 10, 1000)));
+    BatchJobStore::settleUncommitted(q);
+    ASSERT_EQ(0, (int)q->framesDone);
+}
+
+/* B6 (sol r1 B6): the queue file is opened by openRegularFileForRead, which decides the type on the OPENED file, so the
+ * isFile() check before it is only an early message: a FIFO swapped in after that check is refused, never waited on.
+ * Called here with no check before it. A regular file opens and reads; a folder is refused with the typed error. The
+ * writerless-FIFO case (a blocking open() would hang this test) builds only under Q_OS_UNIX; this Windows host and the
+ * hosted CI jobs do not run it. */
+TEST(BatchJobStore, TheQueueFileOpenDecidesItsTypeOnTheOpenedFile)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString regular = QDir(dir.path()).filePath(QStringLiteral("queue.json"));
+    ASSERT_TRUE(writeBytes(regular, QByteArray("{}")));
+    QString error;
+    {
+        QFile file;
+        ASSERT_TRUE(BatchJobStore::openRegularFileForRead(regular, &file, &error));
+        ASSERT_EQ(std::string("{}"), file.readAll().toStdString());
+    }
+    const QString folder = QDir(dir.path()).filePath(QStringLiteral("folder.json"));
+    ASSERT_TRUE(QDir().mkpath(folder));
+    {
+        QFile file;
+        error.clear();
+        ASSERT_TRUE(!BatchJobStore::openRegularFileForRead(folder, &file, &error));
+        ASSERT_TRUE(error.contains(QStringLiteral("is not a regular file")));
+    }
+#ifdef Q_OS_UNIX
+    const QString fifo = QDir(dir.path()).filePath(QStringLiteral("fifo.json"));
+    ASSERT_EQ(0, ::mkfifo(QFile::encodeName(fifo).constData(), 0600));
+    {
+        QFile file;
+        error.clear();
+        ASSERT_TRUE(!BatchJobStore::openRegularFileForRead(fifo, &file, &error)); /* returns: never blocks */
+        ASSERT_TRUE(error.contains(QStringLiteral("is not a regular file")));
+    }
+#endif
 }
