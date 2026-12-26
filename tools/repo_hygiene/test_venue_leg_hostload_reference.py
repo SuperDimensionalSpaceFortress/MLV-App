@@ -51,10 +51,41 @@ REAL_EXPORT_RECEIPT = {"schema": "mlv-app/dual-venue-receipt/v1", "scale": None,
                                   "files": None, "stages": None, "problems": [], "containmentAdvisory": [], "verdict": "PASS"}}
 
 
-def run_ps(body: str) -> subprocess.CompletedProcess:
+def run_ps(body: str, timeout: int = 120) -> subprocess.CompletedProcess:
     script = f"$ErrorActionPreference = 'Stop'; Import-Module '{MODULE}' -Force -DisableNameChecking; " + body
     return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
-                          capture_output=True, text=True, creationflags=_NO_WINDOW, timeout=120)
+                          capture_output=True, text=True, creationflags=_NO_WINDOW, timeout=timeout)
+
+
+# The stalled-read controls move the module's OWN clocks at the exact point under test. Nothing sleeps against a short end, so a slow runner can neither time a read out nor let
+# another layer refuse first. Each point is a wrapper, installed in the module's scope, around the call that precedes one end check:
+#   result-read       after the second bounded read (result.json) answered, before Read-VenueFileBytesBounded judges the answer against -EndUtc
+#   classify-result   right before the last end check of a playback standing
+#   classify-receipt  right before the end check of the export exemption
+# 'utc' steps the wall clock forward (VenueTestUtcStepSec). 'stopwatch' makes Get-VenueLegHostLoad's own read stopwatch show that many seconds (classify points only); a budget
+# given with it becomes the call's read budget at that same point, so a short budget is judged without any real read having to fit in it.
+_MOVE_CLOCK = (
+    "if ($script:hookClock -eq 'utc') { $script:VenueTestUtcStepSec = $script:hookSec } "
+    "else { Set-Variable -Scope 1 -Name readClock -Value ([pscustomobject]@{ Elapsed = [TimeSpan]::FromSeconds($script:hookSec) }); "
+    "if ($null -ne $script:hookBudget) { Set-Variable -Scope 1 -Name budgetSec -Value ([double]$script:hookBudget) } }"
+)
+CLOCK_HOOKS = (
+    "& (Get-Module VenueChain) { "
+    "$script:hookAt = ''; $script:hookClock = ''; $script:hookSec = 0; $script:hookReads = @(); "
+    "$script:realBoundedRead = ${function:Invoke-VenueBoundedRead}; "
+    "$script:realSmokeHostLoad = ${function:ConvertFrom-VenueSmokeHostLoad}; "
+    "$script:realExportLeg = ${function:Test-VenueReceiptIsExportLeg}; "
+    "function script:Invoke-VenueBoundedRead { $o = & $script:realBoundedRead @args; $script:hookReads += [string]$o.answered + ':' + @($o.value).Count; "
+    "if ($script:hookAt -eq 'result-read' -and $script:hookReads.Count -eq 2) { $script:VenueTestUtcStepSec = $script:hookSec }; $o }; "
+    "function script:ConvertFrom-VenueSmokeHostLoad { $o = & $script:realSmokeHostLoad @args; if ($script:hookAt -eq 'classify-result') { " + _MOVE_CLOCK + " }; $o }; "
+    "function script:Test-VenueReceiptIsExportLeg { $o = & $script:realExportLeg @args; if ($script:hookAt -eq 'classify-receipt') { " + _MOVE_CLOCK + " }; $o } "
+    "}; "
+    "function Set-Hook($at, $clock, $sec, $budget = $null) { & (Get-Module VenueChain) { param($a, $c, $s, $b) "
+    "$script:hookAt = $a; $script:hookClock = $c; $script:hookSec = $s; $script:hookBudget = $b; $script:hookReads = @(); $script:VenueTestUtcStepSec = 0 } $at $clock $sec $budget }; "
+)
+# No read in those tests can time out (run_ps kills the process at 120 s, and every read has 600 s and an end an hour out); a moved clock of 7200 s is past both.
+FAR_BUDGET = "-ReadTimeoutSec 600"
+FAR_END = "-CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(3600))"
 
 
 def ps_json(value: object) -> str:
@@ -842,29 +873,32 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
     def test_r4n2_p3_a2_an_answer_seen_after_the_absolute_deadline_is_never_acted_on(self) -> None:
         # adversary-d10f5241.json A2, its input: Get-VenueLegHostLoad -CallDeadlineUtc <now+2 s>; the receipt read finishes; the caller is suspended (or the wall clock steps ten seconds) INSIDE the
         # final result.json read, which then returns its bytes while the stopwatch still shows under a second. RED on d10f5241: the late-answer check read the stopwatch alone, the bytes were
-        # accepted and the leg read quiet, collected, non-provisional after its UTC deadline. The seam VenueTestPostReadDelayMs is that suspension (after the read answered, before the answer is
-        # judged): the standing is now unknown. Without the suspension the same call still reads quiet.
+        # accepted and the leg read quiet, collected, non-provisional after its UTC deadline. The wall clock is stepped past the deadline after the bounded read of result.json answered and before
+        # the answer is judged: the standing is now unknown. Without the step the same call still reads quiet. BOUNDED shows the bounded read accepted both answers, so only the file layer's own
+        # check can have refused (the bounded read words its refusal the same way).
         import hashlib
         with tempfile.TemporaryDirectory() as d:
             quiet = json.dumps({"hostLoad": QUIET})
             sha = hashlib.sha256(quiet.encode("utf-8")).hexdigest()
             rid = "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd"
             path = self.write_leg(Path(d), rid, {"receiptId": rid, "outcome": "PASS", "evidence": {"resultJsonSha256": sha}}, {"hostLoad": QUIET})
+            call = f"Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' {FAR_BUDGET} {FAR_END}"
             p = run_ps(
-                "$vc = Get-Module VenueChain; "
-                f"$a = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec 20 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(2.5)); Write-Output ('A=' + $a.state + '/' + $a.provisional); "
-                "& $vc { $script:VenueTestPostReadDelayMs = 3000 }; "
-                f"$b = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec 20 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(2.5)); Write-Output ('B=' + $b.state + '/' + $b.provisional); Write-Output ('BWHY=' + $b.reason); "
-                "& $vc { $script:VenueTestPostReadDelayMs = 0 }")
+                CLOCK_HOOKS +
+                f"$a = {call}; Write-Output ('A=' + $a.state + '/' + $a.provisional); "
+                "Set-Hook 'result-read' 'utc' 7200; "
+                f"$b = {call}; Write-Output ('B=' + $b.state + '/' + $b.provisional); Write-Output ('BWHY=' + $b.reason); "
+                "Write-Output ('BOUNDED=' + ((& (Get-Module VenueChain) { $script:hookReads }) -join ','))")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
         self.assertEqual(got["A"], "quiet/False", p.stdout)
         self.assertEqual(got["B"], "unknown/True", "an answer seen after the absolute deadline is not acted on: " + p.stdout)
-        self.assertIn("absolute end", got["BWHY"], p.stdout)
+        self.assertEqual(got["BOUNDED"], "True:1,True:1", "a bounded read refused or brought no bytes, so this is not a late answer the file layer refused: " + p.stdout)
+        self.assertIn("the read of 'result.json' did not finish: an answer seen after the caller's absolute end", got["BWHY"], p.stdout)
 
     def test_r2res_a2_bytes_that_reach_classification_after_the_absolute_end_are_never_quiet_or_exempt(self) -> None:
-        # adversary-3be19c39.json A2, its input: a valid PASS receipt and matching quiet result.json, -CallDeadlineUtc 2.5 s away, and the caller suspended 3 s AFTER the read's own end check and
-        # BEFORE the bytes are classified (the seams VenueTestPostBytesDelayMs / VenueTestPostReceiptBytesDelayMs). RED on 3be19c39: Get-VenueLegHostLoad returned quiet / not-applicable after the end,
+        # adversary-3be19c39.json A2, its input: a valid PASS receipt and matching quiet result.json, a -CallDeadlineUtc, and the end passing AFTER the read's own end check and
+        # BEFORE the bytes are classified (the wall clock is stepped there). RED on 3be19c39: Get-VenueLegHostLoad returned quiet / not-applicable after the end,
         # so the caller could count the leg. The absolute end is checked again before a quiet or export-exempt answer is returned: unknown and provisional, never counted.
         import hashlib
         with tempfile.TemporaryDirectory() as d:
@@ -873,27 +907,28 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
             rid = "efefefef-efef-4fef-8fef-efefefefefef"
             path = self.write_leg(Path(d), rid, {"receiptId": rid, "outcome": "PASS", "evidence": {"resultJsonSha256": sha}}, {"hostLoad": QUIET})
             exp = self.write_leg(Path(d), "realexp-2", REAL_EXPORT_RECEIPT, None)
+            play = f"Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' {FAR_BUDGET} {FAR_END}"
+            export = f"Get-VenueLegHostLoad -ReceiptPath '{exp}' -PlannedLegType 'export' {FAR_BUDGET} {FAR_END}"
             p = run_ps(
-                "$vc = Get-Module VenueChain; "
-                f"$a = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec 20 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(2.5)); Write-Output ('A=' + $a.state + '/' + $a.provisional); "
-                f"$x = Get-VenueLegHostLoad -ReceiptPath '{exp}' -PlannedLegType 'export' -ReadTimeoutSec 20 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(2.5)); Write-Output ('X=' + $x.state + '/' + $x.applies); "
-                "& $vc { $script:VenueTestPostBytesDelayMs = 3000 }; "
-                f"$b = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec 20 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(2.5)); Write-Output ('B=' + $b.state + '/' + $b.provisional); Write-Output ('BWHY=' + $b.reason); "
-                "& $vc { $script:VenueTestPostBytesDelayMs = 0; $script:VenueTestPostReceiptBytesDelayMs = 3000 }; "
-                f"$y = Get-VenueLegHostLoad -ReceiptPath '{exp}' -PlannedLegType 'export' -ReadTimeoutSec 20 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(2.5)); Write-Output ('Y=' + $y.state + '/' + $y.applies); Write-Output ('YWHY=' + $y.reason); "
-                "& $vc { $script:VenueTestPostReceiptBytesDelayMs = 0 }")
+                CLOCK_HOOKS +
+                f"$a = {play}; Write-Output ('A=' + $a.state + '/' + $a.provisional); "
+                f"$x = {export}; Write-Output ('X=' + $x.state + '/' + $x.applies); "
+                "Set-Hook 'classify-result' 'utc' 7200; "
+                f"$b = {play}; Write-Output ('B=' + $b.state + '/' + $b.provisional); Write-Output ('BWHY=' + $b.reason); "
+                "Set-Hook 'classify-receipt' 'utc' 7200; "
+                f"$y = {export}; Write-Output ('Y=' + $y.state + '/' + $y.applies); Write-Output ('YWHY=' + $y.reason)")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
         self.assertEqual(got["A"], "quiet/False", "no stall: the read inside the deadline reads quiet: " + p.stdout)
         self.assertEqual(got["X"], "not-applicable/False", "no stall: a planned export is exempt: " + p.stdout)
         self.assertEqual(got["B"], "unknown/True", "bytes classified after the absolute end are never quiet: " + p.stdout)
-        self.assertIn("absolute end", got["BWHY"], p.stdout)
+        self.assertIn("classified after the caller's absolute end", got["BWHY"], "a read that only timed out proves nothing here: " + p.stdout)
         self.assertEqual(got["Y"], "unknown/True", "a receipt answer seen after the absolute end grants no export exemption: " + p.stdout)
-        self.assertIn("absolute end", got["YWHY"], p.stdout)
+        self.assertIn("classified after the caller's absolute end", got["YWHY"], p.stdout)
 
     def test_r2res2_a2_a_call_with_no_deadline_never_returns_quiet_or_exempt_past_its_own_read_budget(self) -> None:
-        # adversary-f1221390.json A2, its input: Get-VenueLegHostLoad -ReadTimeoutSec 1.5 and NO -CallDeadlineUtc over a valid receipt and result.json; the caller is suspended 2 s after the reads (the seams
-        # VenueTestPostBytesDelayMs / VenueTestPostReceiptBytesDelayMs). RED on f1221390: the closure that guards the quiet and export-exempt returns judged only a supplied UTC deadline, so a call with none
+        # adversary-f1221390.json A2, its input: Get-VenueLegHostLoad with a read budget and NO -CallDeadlineUtc over a valid receipt and result.json; the budget runs out after the reads
+        # (the input suspended the caller there; here the call's read stopwatch is moved past the budget at that point, so no correct read is ever timed out). RED on f1221390: the closure that guards the quiet and export-exempt returns judged only a supplied UTC deadline, so a call with none
         # (the baseline's, the leg's own) returned quiet / not-applicable past the shared read budget. The budget on the shared stopwatch is the end then. The chain and the batch also judge their own
         # -DeadlineUtc where they consume the standing (pinned below).
         import hashlib
@@ -903,26 +938,69 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
             rid = "f1f1f1f1-f1f1-4f1f-8f1f-f1f1f1f1f1f1"
             path = self.write_leg(Path(d), rid, {"receiptId": rid, "outcome": "PASS", "evidence": {"resultJsonSha256": sha}}, {"hostLoad": QUIET})
             exp = self.write_leg(Path(d), "realexp-3", REAL_EXPORT_RECEIPT, None)
+            play = f"Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' {FAR_BUDGET}"
+            export = f"Get-VenueLegHostLoad -ReceiptPath '{exp}' -PlannedLegType 'export' {FAR_BUDGET}"
             p = run_ps(
-                "$vc = Get-Module VenueChain; "
-                f"$a = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec 1.5; Write-Output ('A=' + $a.state + '/' + $a.provisional); "
-                f"$x = Get-VenueLegHostLoad -ReceiptPath '{exp}' -PlannedLegType 'export' -ReadTimeoutSec 1.5; Write-Output ('X=' + $x.state + '/' + $x.applies); "
-                "& $vc { $script:VenueTestPostBytesDelayMs = 2000 }; "
-                f"$b = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec 1.5; Write-Output ('B=' + $b.state + '/' + $b.provisional); Write-Output ('BWHY=' + $b.reason); "
-                "& $vc { $script:VenueTestPostBytesDelayMs = 0; $script:VenueTestPostReceiptBytesDelayMs = 2000 }; "
-                f"$y = Get-VenueLegHostLoad -ReceiptPath '{exp}' -PlannedLegType 'export' -ReadTimeoutSec 1.5; Write-Output ('Y=' + $y.state + '/' + $y.applies); Write-Output ('YWHY=' + $y.reason); "
-                "& $vc { $script:VenueTestPostReceiptBytesDelayMs = 0 }")
+                CLOCK_HOOKS +
+                f"$a = {play}; Write-Output ('A=' + $a.state + '/' + $a.provisional); "
+                f"$x = {export}; Write-Output ('X=' + $x.state + '/' + $x.applies); "
+                "Set-Hook 'classify-result' 'stopwatch' 2.2 1.5; "   # the input's short budget, 0.7 s past it
+                f"$b = {play}; Write-Output ('B=' + $b.state + '/' + $b.provisional); Write-Output ('BWHY=' + $b.reason); "
+                "Set-Hook 'classify-receipt' 'stopwatch' 2.2 1.5; "
+                f"$y = {export}; Write-Output ('Y=' + $y.state + '/' + $y.applies); Write-Output ('YWHY=' + $y.reason)")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
         self.assertEqual(got["A"], "quiet/False", "no stall: reads quiet: " + p.stdout)
         self.assertEqual(got["X"], "not-applicable/False", "no stall: a planned export is exempt: " + p.stdout)
         self.assertEqual(got["B"], "unknown/True", "bytes classified after the read budget are never quiet: " + p.stdout)
-        self.assertIn("read budget", got["BWHY"], p.stdout)
+        self.assertIn("classified after the caller's absolute end or its read budget", got["BWHY"], p.stdout)
         self.assertEqual(got["Y"], "unknown/True", "an export answer seen after the read budget is not exempt: " + p.stdout)
+        self.assertIn("classified after the caller's absolute end or its read budget", got["YWHY"], p.stdout)
         for label, script in (("chain", "Invoke-VenueChain.ps1"), ("batch", "Invoke-VenueLeaseBatch.ps1")):
             text = (DV_DIR / script).read_text(encoding="utf-8")
             # R2-NARROW-1 r7 (sol r7 A3): the inline guard became the one shared Limit-VenueHostLoadToDeadline (its body is pinned by the r7 tests); the same position and the same -DeadlineUtc
             self.assertRegex(text, r"-CallDeadlineUtc \$deadline\r?\n(?:\s+#[^\n]*\r?\n)+\s+\$hl = Limit-VenueHostLoadToDeadline -Standing \$hl -DeadlineUtc \$deadline", f"{label}: the standing is judged against -DeadlineUtc where it is consumed")
+
+    def test_the_end_checks_after_a_read_refuse_only_past_their_own_end(self) -> None:
+        # The three end checks the tests above drive, each swept to both sides of its end on the module's own clocks (no sleep): the standing is kept up to the end and refused past it.
+        # The UTC points freeze the module's wall clock, so the seconds left are exactly 3600 less the step: nothing left is already past. The stopwatch points are (read budget,
+        # elapsed): the budget itself is still inside, 1 ms more is not, at the 600 s of the reads and at a short 1.5 s (no grace period, no floor under a short budget).
+        # One process per check, each allowed 300 s for its at most 12 reads.
+        import hashlib
+        utc_points = tuple((None, step, past) for step, past in ((0, False), (3599.999, False), (3600, True), (3600.001, True), (3600.25, True), (7200, True)))
+        watch_points = ((600, 0, False), (600, 600, False), (600, 600.001, True), (1.5, 1.5, False), (1.5, 1.501, True), (1.5, 2.2, True))
+        freeze = ("$now = [DateTime]::UtcNow; & (Get-Module VenueChain) { param($n) $script:frozenNow = $n; "
+                  "$script:VenueTestUtcNowScript = { $script:frozenNow } } $now; ")
+        file_reason = "an answer seen after the caller's absolute end"
+        late_reason = "classified after the caller's absolute end or its read budget"
+        checks = (("result-read", "utc", "playback", utc_points, file_reason),
+                  ("classify-result", "utc", "playback", utc_points, late_reason),
+                  ("classify-receipt", "utc", "export", utc_points, late_reason),
+                  ("classify-result", "stopwatch", "playback", watch_points, late_reason),
+                  ("classify-receipt", "stopwatch", "export", watch_points, late_reason))
+        with tempfile.TemporaryDirectory() as d:
+            quiet = json.dumps({"hostLoad": QUIET})
+            sha = hashlib.sha256(quiet.encode("utf-8")).hexdigest()
+            rid = "a7a7a7a7-a7a7-4a7a-8a7a-a7a7a7a7a7a7"
+            paths = {"playback": self.write_leg(Path(d), rid, {"receiptId": rid, "outcome": "PASS", "evidence": {"resultJsonSha256": sha}}, {"hostLoad": QUIET}),
+                     "export": self.write_leg(Path(d), "realexp-4", REAL_EXPORT_RECEIPT, None)}
+            for at, clock, leg, points, reason in checks:
+                body, expected = [CLOCK_HOOKS, freeze if clock == "utc" else ""], {}
+                end = "-CallDeadlineUtc ($now.AddSeconds(3600))" if clock == "utc" else ""
+                for budget, sec, past in points:
+                    key = f"{at}/{clock}/{budget}/{sec}"
+                    expected[key] = ("unknown", reason) if past else ("quiet" if leg == "playback" else "not-applicable", "")
+                    given = "$null" if budget is None else budget
+                    body.append(f"Set-Hook '{at}' '{clock}' {sec} {given}; $s = Get-VenueLegHostLoad -ReceiptPath '{paths[leg]}' -PlannedLegType '{leg}' {FAR_BUDGET} {end}; "
+                                f"Write-Output ('{key}=' + $s.state + '|' + $s.reason); ")
+                p = run_ps("".join(body), timeout=300)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+                for key, (state, why) in expected.items():
+                    with self.subTest(point=key):
+                        self.assertEqual(got[key].split("|", 1)[0], state, got[key])
+                        self.assertIn(why, got[key], got[key])
 
     def test_r2_pass2_a5_a7_a13_the_matrix_refuses_a_replaced_receipt_the_planner_refuses_a_duplicated_legtype_the_verdict_keeps_a_list(self) -> None:
         # adversary-b3d61554.json A5: the matrix drops the receipt whose bytes are not the ones the child published (as the baseline refuses them), so a replacement's outcome and
@@ -1373,7 +1451,8 @@ class HostLoadWaitHonoursUtcDeadlineTests(unittest.TestCase):
                 self.assertIn("absolute end", got["ERR"], got)
 
     def test_adv3_a1_an_answer_seen_after_the_reads_own_bound_is_never_acted_on(self) -> None:
-        # adversary-48578eab.json A1 (introduced), its input: VenueTestPostWaitSampleDelayMs=1500 (the caller stalls 1.5 s right after the wait's sample), a worker that answers 42 after
+        # adversary-48578eab.json A1 (introduced), its input: VenueTestPostWaitSampleDelayMs (the caller stalls right after the wait's sample; 5 s here, the input's 1.5 left a slow
+        # worker 0.4 s before the row read "no answer" and failed), a worker that answers 42 after
         # 1.1 s, -TimeoutSec 1, a running -Clock with -EndSec 20, -EndUtc U0+60 s. The read's OWN bound (1 s on its wait clock) has run out when the loop looks; its last look
         # (WaitOne(0)) found the finished worker, and the late checks read only the optional caller ends, so 42 was returned as answered. Each row leaves out one or both optional
         # clocks (the no-clock row is pass-2 ADVISORY A2's path): an answer seen after the read's own bound is never acted on, on every path.
@@ -1385,39 +1464,50 @@ class HostLoadWaitHonoursUtcDeadlineTests(unittest.TestCase):
         )
         for label, extra in rows:
             with self.subTest(row=label):
-                body = (
-                    "$vc = Get-Module VenueChain; "
-                    "& $vc { $script:VenueTestPostWaitSampleDelayMs = 1500 }; "
-                    "$r = & $vc { param($x) $sw = [Diagnostics.Stopwatch]::StartNew(); "
-                    "Invoke-Expression ('Invoke-VenueBoundedRead -ScriptText ''param($a) [Threading.Thread]::Sleep(1100); 42'' -Argument 0 -TimeoutSec 1 ' + $x) } "
-                    f"'{extra}'; "
-                    "Write-Output ('ANSWERED=' + $r.answered); Write-Output ('VALUE=' + (@($r.value) -join ',')); Write-Output ('ERR=' + $r.error); "
-                    "Complete-VenueProcess -ExitCode 0")
-                p = run_ps(body)
-                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-                got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
+                for stall_ms in (5000, 15000):   # "no answer" = the worker had not finished when the caller looked, which shows nothing about a late answer: look later
+                    body = (
+                        "$vc = Get-Module VenueChain; "
+                        f"& $vc {{ $script:VenueTestPostWaitSampleDelayMs = {stall_ms} }}; "
+                        "$r = & $vc { param($x)$sw = [Diagnostics.Stopwatch]::StartNew(); "
+                        "Invoke-Expression ('Invoke-VenueBoundedRead -ScriptText ''param($a) [Threading.Thread]::Sleep(1100); 42'' -Argument 0 -TimeoutSec 1 ' + $x) } "
+                        f"'{extra}'; "
+                        "Write-Output ('ANSWERED=' + $r.answered); Write-Output ('VALUE=' + (@($r.value) -join ',')); Write-Output ('ERR=' + $r.error); "
+                        "Complete-VenueProcess -ExitCode 0")
+                    p = run_ps(body)
+                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                    got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
+                    if not got.get("ERR", "").startswith("no answer in"):
+                        break
                 self.assertEqual(got["ANSWERED"], "False", f"an answer seen after the read's own 1 s bound was acted on: {got}")
                 self.assertEqual(got["VALUE"], "", got)
                 self.assertIn("read's own bound", got["ERR"], got)
 
     def test_adv3_a2_a_job_result_seen_after_its_own_bound_reads_unknown(self) -> None:
         # adversary-9bc903a3.json ADVISORY A2 (the no-clock path, closed by the A1 fix): Get-VenueJobResult -TimeoutSec 1 reads a result.json that is there at once, but the caller stalls
-        # 1.5 s after the wait's sample. RED on 48578eab: FOUND, acted on past its own bound. It reads UNKNOWN, typed.
+        # after the wait's sample. RED on 48578eab: FOUND, acted on past its own bound. It reads UNKNOWN, typed.
+        # Neither half rests on the runner's speed: the stall is 5 s (the input's 1.5), so a slow read has still finished when the caller looks and is judged for lateness ("an answer
+        # seen"); a read slower than that ("no answer in 1 s") shows nothing about lateness and is run once more with a 15 s stall. The control, with no stall, has a 30 s bound of its own.
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "outbox").mkdir()
             (Path(d) / "outbox" / "job1.result.json").write_text('{"status":"done"}', encoding="utf-8")
-            p = run_ps(
-                "$vc = Get-Module VenueChain; & $vc { $script:VenueTestPostWaitSampleDelayMs = 1500 }; "
-                f"$r = Get-VenueJobResult -AgentShare '{d}' -JobId 'job1' -TimeoutSec 1; "
-                "Write-Output ('STATE=' + $r.state); Write-Output ('ERR=' + $r.error); "
-                "& $vc { $script:VenueTestPostWaitSampleDelayMs = 0 }; "
-                f"Write-Output ('CONTROL=' + (Get-VenueJobResult -AgentShare '{d}' -JobId 'job1' -TimeoutSec 1).state); "
-                "Complete-VenueProcess -ExitCode 0")
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
+            for stall_ms in (5000, 15000):
+                p = run_ps(
+                    f"$vc = Get-Module VenueChain; & $vc {{ $script:VenueTestPostWaitSampleDelayMs = {stall_ms} }}; "
+                    f"$r = Get-VenueJobResult -AgentShare '{d}' -JobId 'job1' -TimeoutSec 1; "
+                    "Write-Output ('STATE=' + $r.state); Write-Output ('ERR=' + $r.error); "
+                    "& $vc { $script:VenueTestPostWaitSampleDelayMs = 0 }; "
+                    f"$c = Get-VenueJobResult -AgentShare '{d}' -JobId 'job1' -TimeoutSec 30; "
+                    "Write-Output ('CONTROL=' + $c.state); Write-Output ('CONTROLSTATUS=' + $c.result.status); Write-Output ('CONTROLERR=' + ($c.error -replace '\\s+', ' ')); "
+                    "Complete-VenueProcess -ExitCode 0")
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
+                if not got.get("ERR", "").startswith("no answer in"):
+                    break
         self.assertEqual(got["STATE"], "UNKNOWN", f"a job result seen after the read's own bound was acted on: {got}")
         self.assertIn("read's own bound", got["ERR"], got)
         self.assertEqual(got["CONTROL"], "FOUND", f"control: no stall, the same read is found: {got}")
+        if os.name == "nt":  # the module joins the path with backslashes, as the venue hosts do
+            self.assertEqual(got["CONTROLSTATUS"], "done", f"control: the file was read, FOUND alone does not show it: {got}")
 
     def test_d_the_bounded_read_is_handed_the_absolute_end(self) -> None:
         # structural pin: Read-VenueFileBytesBounded forwards -EndUtc into Invoke-VenueBoundedRead's wait (the one wait both host-load reads, and so the chain, batch and baseline, use)
