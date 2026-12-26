@@ -1006,7 +1006,8 @@ function Resolve-VenueBuildCheckRoute {
         }
     }
     if (-not $SeamPath -and $AgentShare) {
-        $norm = { param($S) ([string]$S).Replace('/', '\').TrimEnd('\') }
+        # (as the file system reads them: `\\bachelor\mlv-agent\.` is the venue's own share)
+        $norm = { param($S) $t = ([string]$S).Replace('/', '\'); try { $t = [IO.Path]::GetFullPath($t) } catch { }; $t.TrimEnd('\') }
         if (-not [string]::Equals((& $norm $AgentShare), (& $norm $entry.agentShare), [StringComparison]::OrdinalIgnoreCase)) { $out.route = 'share'; $out.reason = 'agent-share-override' }
     }
     [pscustomobject]$out
@@ -1016,6 +1017,24 @@ function Get-VenueBuildManifestPath {
     # The one place that spells the staged manifest's path on a share (the file Invoke-VenueLeg hashes).
     param([Parameter(Mandatory)][string]$AgentShare, [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}\z')][string]$SourceCommit)
     $AgentShare.TrimEnd('\') + '\cache\playback-attr-3-cuda-' + $SourceCommit.Substring(0, 12) + '-build.json'
+}
+
+function Get-VenueBuildCheckSec {
+    # The ONE clock read behind every bound of Invoke-VenueBuildCheckSsh: seconds on the caller's budget clock (a test puts its own clock here).
+    param([Parameter(Mandatory)][Diagnostics.Stopwatch]$Clock)
+    $Clock.Elapsed.TotalSeconds
+}
+
+function Get-VenueClaimForCheck {
+    # The venue's claim for the plan preflight: Get-VenueClaimStatus's claim plus unread. A claim file somebody holds, or one half written, says nothing about who owns the venue. Both last
+    # milliseconds, so it is read again; one still unread at the last try is unknown, never a held claim.
+    param([Parameter(Mandatory)][string]$Venue, [string]$ClaimDir = '', [ValidateRange(1, 100)][int]$Tries = 10, [ValidateRange(0, 5000)][int]$WaitMs = 200)
+    for ($try = 1; $true; $try++) {
+        $c = (Get-VenueClaimStatus -Venue $Venue -ClaimDir $ClaimDir).claim
+        $unread = $c.state -ceq 'BUSY' -or $c.reason -ceq 'being-written'
+        if (-not $unread -or $try -ge $Tries) { return [pscustomobject]@{ state = $c.state; claim = $c.claim; unread = $unread } }
+        Start-Sleep -Milliseconds $WaitMs
+    }
 }
 
 function Invoke-VenueBuildCheckSsh {
@@ -1031,13 +1050,19 @@ function Invoke-VenueBuildCheckSsh {
     param([Parameter(Mandatory)]$Check, [Parameter(Mandatory)][string]$SourceCommit, [Parameter(Mandatory)][string]$ManifestName, [string]$AllowLeaseId = '',
         [Parameter(Mandatory)][Diagnostics.Stopwatch]$Clock, [Parameter(Mandatory)][double]$EndSec)
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $end = { param($State, $Kind, $Detail) [pscustomobject]@{ state = $State; kind = $Kind; detail = "kind=$Kind $(([string]$Detail) -replace '\s+', ' ')".Trim(); answer = $null; bytes = $null; wallMs = [long]$sw.ElapsedMilliseconds } }
+    $startSec = 0.0; $limitSec = 0.0   # the call's start and length on the caller's clock (endSec: where the whole check must have ended)
+    $end = { param($State, $Kind, $Detail) [pscustomobject]@{ state = $State; kind = $Kind; detail = "kind=$Kind $(([string]$Detail) -replace '\s+', ' ')".Trim(); answer = $null; bytes = $null; wallMs = [long]$sw.ElapsedMilliseconds; endSec = $startSec + $limitSec } }
     $no = { param($Kind, $Detail) & $end 'BUILD_CHECK_NO_ANSWER' $Kind $Detail }
     $b64 = { param($S) [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes([string]$S)) }
-    # read before the room is measured, so a slow read is never spent out of the call's own limit
+    $now = { Get-VenueBuildCheckSec -Clock $Clock }
+    $noRoom = { param($Left) & $no 'no-room' "$([Math]::Floor([Math]::Max(0.0, $Left) * 100.0) / 100.0) s are left of the caller's budget, under the $($script:VenueBuildCheckMinSec) s a call needs; no ssh call was made" }
+    # asked first, so that a budget already spent is said to be that whatever else fails (a busy venue's repeat keeps its answer by it)
+    $room = $EndSec - (& $now)
+    if (-not ($room -ge $script:VenueBuildCheckMinSec)) { return (& $noRoom $room) }
+    # read before the call's limit is measured, so a slow read is never spent out of the call's own limit
     try { $scriptB64 = & $b64 ([IO.File]::ReadAllText($script:VenueBuildCheckRemoteScript)) } catch { return (& $no 'launch' "the remote script could not be read: $($_.Exception.Message)") }
-    $left = $EndSec - $Clock.Elapsed.TotalSeconds; $sw.Restart()
-    if (-not ($left -ge $script:VenueBuildCheckMinSec)) { return (& $no 'no-room' "$([Math]::Floor([Math]::Max(0.0, $left) * 100.0) / 100.0) s are left of the caller's budget, under the $($script:VenueBuildCheckMinSec) s a call needs; no ssh call was made") }
+    $startSec = & $now; $left = $EndSec - $startSec; $sw.Restart()
+    if (-not ($left -ge $script:VenueBuildCheckMinSec)) { return (& $noRoom $left) }
     # the whole call, the end of its process tree included, fits in $limitSec; the wait for the answer ends the tail before that
     $limitSec = [Math]::Min([double]$script:VenueBuildCheckWallSec, $left)
     $wallSec = $limitSec - $script:VenueBuildCheckTailSec
@@ -1047,35 +1072,46 @@ function Invoke-VenueBuildCheckSsh {
         artifacts = [ordered]@{ packageZip = $names.packageZip; exe = $names.exe; dll = $names.dll }; allowLeaseId = $AllowLeaseId; busyProcessNames = @($Check.busyProcessNames)
         maxSec = [int][Math]::Max(1.0, [Math]::Floor($limitSec - $script:VenueBuildCheckReserveSec)) }
     $line = "& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$scriptB64')))) -Request '$(& $b64 ($request | ConvertTo-Json -Compress -Depth 4))'`n"
-    $leftMs = { [int][Math]::Max(0.0, $wallSec * 1000.0 - $sw.Elapsed.TotalMilliseconds) }
-    $p = $null; $text = ''
+    $leftMs = { param($Sec) [int][Math]::Max(0.0, ($startSec + $Sec - (& $now)) * 1000.0) }
+    $p = $null; $text = ''; $ot = $null; $et = $null; $killTried = $false
+    # Ends the process tree, in 2 s and inside $limitSec, and says what is proven: ended = the kill failed for none of its processes, the root is gone and nothing holds its output open. Kill(tree)
+    # reaches the children of a root that already exited too (one that holds the output open is what is waited for then), so it is never skipped for an exited root.
+    $endTree = {
+        $kc = [Diagnostics.Stopwatch]::StartNew(); $ended = $false; $endWhy = 'it had not ended 2 s after the kill'
+        $killMs = { [int][Math]::Max(0.0, [Math]::Min(2000.0 - $kc.Elapsed.TotalMilliseconds, (& $leftMs $limitSec))) }
+        try { $p.Kill($true); $ended = $p.WaitForExit((& $killMs)) -and [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($ot, $et), (& $killMs)) } catch { $endWhy = $_.Exception.Message }
+        $(if ($ended) { 'its process tree was ended' } else { "its process tree may still run: $endWhy" })
+    }
     try {
         $si = [Diagnostics.ProcessStartInfo]::new([string]$Check.sshExe)
         foreach ($a in @($Check.sshArgs)) { [void]$si.ArgumentList.Add([string]$a) }
         $si.UseShellExecute = $false; $si.CreateNoWindow = $true
         $si.RedirectStandardInput = $true; $si.RedirectStandardOutput = $true; $si.RedirectStandardError = $true
         $si.StandardInputEncoding = [Text.UTF8Encoding]::new($false); $si.StandardOutputEncoding = [Text.UTF8Encoding]::new($false); $si.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+        # asked again right before the start: a caller held up since the first look starts nothing late
+        $room = $EndSec - (& $now)
+        if (-not ($room -ge $script:VenueBuildCheckMinSec)) { return (& $noRoom $room) }
         try { $p = [Diagnostics.Process]::Start($si) } catch { return (& $no 'launch' "ssh could not be started: $($_.Exception.Message)") }
         $ot = $p.StandardOutput.ReadToEndAsync(); $et = $p.StandardError.ReadToEndAsync()
         $done = $false
         # (a write into a program that already ended fails; its exit code says more than that failure)
-        $wrote = $(try { $p.StandardInput.WriteAsync($line).Wait((& $leftMs)) } catch { $true })
+        $wrote = $(try { $p.StandardInput.WriteAsync($line).Wait((& $leftMs $wallSec)) } catch { $true })
         if ($wrote) {
             try { $p.StandardInput.Close() } catch { }
-            $done = $p.WaitForExit((& $leftMs)) -and [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($ot, $et), (& $leftMs))
+            $done = $p.WaitForExit((& $leftMs $wallSec)) -and [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($ot, $et), (& $leftMs $wallSec))
         }
-        if (-not $done) {
-            # Kill(tree) reaches the children of a root that already exited too (one that holds the output open is what is waited for then), so it is never skipped for an exited root
-            $ended = $false; $endWhy = 'it had not ended 2 s after the kill'
-            try { $p.Kill($true); $ended = $p.WaitForExit(2000) } catch { $endWhy = $_.Exception.Message }
-            return (& $no 'timeout' "ssh did not answer within $([Math]::Round($wallSec, 1)) s ($(if ($ended) { 'its process tree was ended' } else { "its process tree may still run: $endWhy" }))")
+        # an answer that is only seen after the limit (this thread was held up) is no answer in time, however soon it was given
+        if (-not $done -or (& $now) -gt $startSec + $limitSec) {
+            $killTried = $true
+            return (& $no 'timeout' "ssh did not answer within $([Math]::Round($wallSec, 1)) s ($(& $endTree))")
         }
         if ($p.ExitCode -ne 0) { return (& $no 'exit' "ssh exit $($p.ExitCode): $((@($et.Result -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -First 2) -join ' / ')") }
         $text = [string]$ot.Result
-    } catch { return (& $no 'launch' "the ssh call failed: $($_.Exception.Message)") }
+    } catch { $failed = $_.Exception.Message; $killTried = $true; return (& $no 'launch' "the ssh call failed: $failed$(if ($null -ne $p) { " ($(& $endTree))" })") }
     finally {
         if ($null -ne $p) {
-            try { if (-not $p.HasExited) { $p.Kill($true); [void]$p.WaitForExit(2000) } } catch { }
+            # (a caller that stopped this pipeline; there is no wait here, so nothing is added to the limit)
+            try { if (-not $killTried -and -not $p.HasExited) { $p.Kill($true) } } catch { }
             try { $p.Dispose() } catch { }
         }
     }
@@ -1220,6 +1256,8 @@ function Get-VenueStagedBuildManifest {
         $TimeoutSec = [Math]::Min(600.0, $TimeoutSec + [double]$ArtifactTimeoutSec)
         $ssh = Invoke-VenueBuildCheckSsh -Check $BuildCheck -SourceCommit $SourceCommit -ManifestName ([IO.Path]::GetFileName($path)) -AllowLeaseId $AllowLeaseId -Clock $callClock -EndSec $(if ($CallCapSec -gt 0) { [Math]::Min($TimeoutSec, $CallCapSec) } else { $TimeoutSec })
         if ($ssh.state -cne 'OK') { return [pscustomobject]@{ state = $ssh.state; sha256 = $null; path = $path; error = $ssh.detail; contentProblem = $null; artifactProblem = $null; kind = $ssh.kind; remote = $null; wallMs = $ssh.wallMs } }
+        # what is left to do with the answer ends at the ssh call's own limit, not at the caller's longer budget
+        $TimeoutSec = [Math]::Min($TimeoutSec, [double]$ssh.endSec)
         if ($null -eq $ssh.bytes) { return [pscustomobject]@{ state = 'NOT_STAGED'; sha256 = $null; path = $path; error = $null; contentProblem = $null; artifactProblem = $null; kind = $ssh.kind; remote = $ssh.answer; wallMs = $ssh.wallMs } }
     }
     # -ProbeScript is the offline test seam for a read that never answers; production passes none.
@@ -1294,7 +1332,7 @@ function Get-VenueStagedBuildManifest {
     # (-EndIsBoundEnd off), so a plain timeout carries no clause
     $readCapped = ($CallCapSec -gt 0 -and $CallCapSec -lt $TimeoutSec)
     $r = Invoke-VenueBoundedRead -ScriptText $readText -Argument $(if ($null -ne $ssh) { @{ bytes = $ssh.bytes } } else { $path }) -TimeoutSec $TimeoutSec -Clock $callClock -EndSec $boundEndSec -EndIsBoundEnd:(-not $readCapped)
-    if (-not $r.answered) { return [pscustomobject]@{ state = $silentState; sha256 = $null; path = $path; error = $r.error; contentProblem = $null } }
+    if (-not $r.answered) { return [pscustomobject]@{ state = $silentState; sha256 = $null; path = $path; error = "$(if ($null -ne $ssh) { 'kind=timeout ' })$($r.error)"; contentProblem = $null; kind = $(if ($null -ne $ssh) { 'timeout' }) } }
     if ($null -eq $ProbeScript -and $r.value.Count -gt 0 -and ([string]$r.value[0]).StartsWith('VENUE_PREDICATE_REFUSED:', [StringComparison]::Ordinal)) { throw ([string]$r.value[0]).Substring('VENUE_PREDICATE_REFUSED:'.Length) }
     $sha = $(if ($r.value.Count -gt 0) { [string]$r.value[0] } else { '' })
     if ($sha -cmatch '^[0-9a-f]{64}$') {
@@ -3214,7 +3252,7 @@ function Get-VenueDriverScriptMissing {
     return ''
 }
 
-Export-ModuleMember -Function Resolve-VenueBuildCheckRoute, Get-VenueBuildManifestPath, New-VenueCapsProbeId,Get-VenueDriverScriptMissing, Get-VenueMainRoot, Get-VenueClaimPath, Get-VenueClaim, Get-VenueClaimStaleReason, Request-VenueClaim, Release-VenueClaim,
+Export-ModuleMember -Function Resolve-VenueBuildCheckRoute, Get-VenueBuildManifestPath, Get-VenueClaimForCheck, New-VenueCapsProbeId, Get-VenueDriverScriptMissing, Get-VenueMainRoot, Get-VenueClaimPath, Get-VenueClaim, Get-VenueClaimStaleReason, Request-VenueClaim, Release-VenueClaim,
     Get-VenueTicketDir, New-VenueTicket, Get-VenueTickets, Get-VenueTicketStaleReason, Get-VenueTicketProbeStaleSec, Update-VenueTicket, Remove-VenueTicket, Get-VenueClaimStatus, Format-VenueClaimStatus, Format-VenueTicketQueue,
     ConvertFrom-VenueGateLog, Get-VenueQuietRateTable, Format-VenueQuietRateTable, Select-VenueQuietWindow,
     Get-VenueSupplementarySpecSkip, Get-VenueSupplementaryIdle, Get-VenueStagedBuildManifest, Get-VenueStagedArtifactNames, Get-VenueRemoteJobIds, Get-VenueRemoteJobState, Invoke-VenueBoundedProcess, Complete-VenueProcess,

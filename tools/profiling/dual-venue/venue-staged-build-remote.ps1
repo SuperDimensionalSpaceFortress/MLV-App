@@ -19,7 +19,7 @@
 param([string]$Request = '')
 $ErrorActionPreference = 'Stop'
 $clock = [Diagnostics.Stopwatch]::StartNew()
-$timer = $null
+$timer = $null; $lastTimer = $null
 $out = [ordered]@{ schema = 'mlv-app/venue-staged-build-remote/v1'; nonce = ''; host = [Environment]::MachineName; state = 'ERROR'; reason = ''; error = ''; errorFile = ''
     manifest = $null; manifestLast = $null; files = @(); busyChecks = @(); elapsedMs = 0 }
 $files = [Collections.Generic.List[object]]::new()
@@ -136,7 +136,11 @@ try {
     $say = $x::Call($x::Constant([Console]::Error, [IO.TextWriter]), [IO.TextWriter].GetMethod('WriteLine', [type[]]@([object])), [Linq.Expressions.Expression[]]@($x::Constant($stage, [object])))
     $exit = $x::Call([Environment].GetMethod('Exit'), [Linq.Expressions.Expression[]]@($x::Constant(3)))
     $hardEnd = $x::Lambda([Threading.TimerCallback], $x::Block([Linq.Expressions.Expression[]]@($say, $exit)), [Linq.Expressions.ParameterExpression[]]@($x::Parameter([object], 'state'))).Compile()
-    $timer = [Threading.Timer]::new($hardEnd, $null, [int]($maxMs + 2000.0), [Threading.Timeout]::Infinite)
+    # counted from this script's start, not from here; the second timer only exits, 1 s later, for a report that blocks on a full stderr
+    $dueMs = [int][Math]::Max(0.0, $maxMs + 2000.0 - $clock.Elapsed.TotalMilliseconds)
+    $timer = [Threading.Timer]::new($hardEnd, $null, $dueMs, [Threading.Timeout]::Infinite)
+    $exitOnly = $x::Lambda([Threading.TimerCallback], $exit, [Linq.Expressions.ParameterExpression[]]@($x::Parameter([object], 'state'))).Compile()
+    $lastTimer = [Threading.Timer]::new($exitOnly, $null, $dueMs + 1000, [Threading.Timeout]::Infinite)
     if ([string]::IsNullOrWhiteSpace([string]$rq.expectedHost) -or -not [string]::Equals([string]$rq.expectedHost, [Environment]::MachineName, [StringComparison]::OrdinalIgnoreCase)) { & $stop 'ERROR' "wrong host: this is $([Environment]::MachineName)" '' }
     $agentRoot = [string]$rq.agentRoot
     if ($agentRoot -cnotmatch '^[A-Za-z]:\\') { & $stop 'ERROR' 'agentRoot is not a local drive path' '' }
@@ -179,6 +183,7 @@ $out.busyChecks = $busyChecks.ToArray()
 $out.elapsedMs = [long]$clock.ElapsedMilliseconds
 [Console]::Out.WriteLine('VENUE_STAGED_BUILD_REMOTE ' + ($out | ConvertTo-Json -Compress -Depth 5))
 [Console]::Out.Flush()
-# at once, with no wait for a read still in the kernel (the time limit). (the timer is named here so that it stays alive until now)
+# at once, with no wait for a read still in the kernel (the time limit). (the timers are named here so that they stay alive until now)
 if ($null -ne $timer) { $timer.Dispose() }
+if ($null -ne $lastTimer) { $lastTimer.Dispose() }
 [Environment]::Exit(0)

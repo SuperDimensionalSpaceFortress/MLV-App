@@ -1840,7 +1840,9 @@ if ($legPlanMode) {
                 # another owner that holds the claim may be measuring: its venue gets no ssh call from here, not even a busy test
                 $putOff = ''
                 if ($script:buildCheck.route -ceq 'ssh') {
-                    $cs = (Get-VenueClaimStatus -Venue $Venue -ClaimDir $ClaimDir).claim
+                    $cs = Get-VenueClaimForCheck -Venue $Venue -ClaimDir $ClaimDir
+                    # who holds the venue is not known: no call goes to a venue that may be measuring, and only a claim that was read, or a busy venue, puts the check off
+                    if ($cs.unread) { $script:RunOutputAliased = $true; Stop-PlanRefused 'BUILD_CHECK_NO_ANSWER' $it.item "the staged build for $short was not checked: kind=claim-unread the venue claim file could not be read (another process holds it or it is half written), so whether another owner holds the venue is unknown; no ssh call was made" }
                     if ($cs.state -cin @('LIVE', 'BUSY') -and -not ($null -ne $cs.claim -and [string]$cs.claim.ownerPid -ceq [string]$PID)) { $putOff = "claim-held state=$($cs.state)$(if ($null -ne $cs.claim) { " holderPid=$($cs.claim.ownerPid) runDir=$($cs.claim.runDir)" })" }
                 }
                 if (-not $putOff) {
