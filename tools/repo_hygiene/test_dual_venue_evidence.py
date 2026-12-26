@@ -26100,6 +26100,122 @@ class TeamPartitionEvidenceTests(unittest.TestCase):
                     self.assertEqual({k: k in v["reason"] for k in held}, held, v["reason"])
 
 
+    # VENUE-TEAM-PARTITION-NO-RECORD-THREADS-1 r2 (sol r13-A2): with no split requested the summary's openmp_threads_last is judged with or without a team
+    # record, against the lower of the expected count and the CPUs the leg's own generatorArgs.benchAffinityMask pins it to. The job pins itself and the app
+    # inherits the mask: libgomp's maximum follows it, Qt's idealThreadCount (the worker count) does not.
+    PINNED12 = {"generatorArgs": {"benchAffinityMask": "0x00FFF"}}
+
+    @classmethod
+    def summary_log(cls, *records: str, openmp: object = None, workers: object = None, tail: str = "") -> str:
+        fields = ("" if workers is None else f" worker_threads_last={workers}") + ("" if openmp is None else f" openmp_threads_last={openmp}") + tail
+        return cls.log(*records, start=cls.START).replace("presented_frames=600", "presented_frames=600" + fields)
+
+    def assert_counts(self, v: dict, observed: str | None) -> None:
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"], v["reason"]), (observed, "NOT_REQUESTED", False, None), v)
+
+    def assert_cut(self, v: dict, observed: str | None, *names: str, pinned: int | None) -> None:
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), (observed, "NOT_HONOURED", True), v)
+        self.assertIn("TEAM_PARTITION_INHERITED", v["reason"])
+        for name in names:
+            self.assertIn(name, v["reason"])
+        if pinned is None:
+            self.assertNotIn("pinned", v["reason"])
+        else:
+            self.assertIn(f"pinned to {pinned} CPUs", v["reason"])
+
+    def test_no_record_a_team_below_the_worker_count_without_a_pin_is_refused(self) -> None:
+        v = self.verdict({}, self.summary_log(openmp=1, workers=16))
+        self.assert_cut(v, None, "openmp_threads_last=1", "worker_threads_last=16", pinned=None)
+
+    def test_no_record_equal_counts_count(self) -> None:
+        self.assert_counts(self.verdict({}, self.summary_log(openmp=16, workers=16)), None)
+
+    def test_no_record_a_summary_without_one_of_the_two_fields_counts(self) -> None:
+        for spec, fields in itertools.product(({}, self.PINNED12), ({"openmp": 1}, {"workers": 16}, {})):
+            with self.subTest(spec=spec, fields=fields):
+                self.assert_counts(self.verdict(spec, self.summary_log(**fields)), None)
+
+    def test_no_record_a_leg_pinned_to_12_with_a_team_of_12_and_16_workers_counts(self) -> None:
+        self.assert_counts(self.verdict(self.PINNED12, self.summary_log(openmp=12, workers=16)), None)
+        # the committed pinned leg's own spec, not a copy of its mask
+        leg = json.loads((DV / "legs" / "m16-1243-partition-b1-pcore-unpaced-windowed-s1.json").read_text(encoding="utf-8"))
+        self.assert_counts(self.verdict(leg, self.summary_log(openmp=12, workers=16)), None)
+
+    def test_no_record_a_leg_pinned_to_12_with_a_team_of_1_is_refused(self) -> None:
+        v = self.verdict(self.PINNED12, self.summary_log(openmp=1, workers=16))
+        self.assert_cut(v, None, "openmp_threads_last=1", "worker_threads_last=16", pinned=12)
+
+    def test_a_named_but_unreadable_mask_is_refused_and_never_read_as_no_pin(self) -> None:
+        clean = self.record("off", "0", "0", cores="16", pointwise="16")
+        logs = (self.summary_log(openmp=16, workers=16), self.summary_log(clean, openmp=16, workers=16), self.summary_log())
+        masks = ("", "0x0", "0x00000", "0xFFG", "FFF", "4095", 4095, None, ["0x00FFF"], "0x100000", " 0xFFF", "0xFFF\n", True)
+        cases = [({"generatorArgs": {"benchAffinityMask": mask}}, log) for mask in masks for log in logs]
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", cases)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for (spec, _), v in zip(cases, out, strict=True):
+            with self.subTest(mask=spec["generatorArgs"]["benchAffinityMask"]):
+                self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+                self.assertIn("generatorArgs.benchAffinityMask", v["reason"])
+
+    def test_record_a_leg_pinned_to_12_with_a_team_of_12_and_a_recon_count_of_16_counts(self) -> None:
+        record = self.record("off", "0", "0", cores="16", pointwise="16", logical="32")
+        self.assert_counts(self.verdict(self.PINNED12, self.summary_log(record, openmp=12, workers=16)), "off")
+
+    def test_record_a_leg_pinned_to_12_with_a_team_of_1_is_refused(self) -> None:
+        record = self.record("off", "0", "0", cores="16", pointwise="16", logical="32")
+        v = self.verdict(self.PINNED12, self.summary_log(record, openmp=1, workers=16))
+        self.assert_cut(v, "off", "openmp_threads_last=1", "recon_cpu_cores 16", pinned=12)
+
+    def test_record_a_lower_team_without_a_pin_is_refused(self) -> None:
+        record = self.record("off", "0", "0", cores="16", pointwise="16", logical="32")
+        v = self.verdict({}, self.summary_log(record, openmp=12, workers=16))
+        self.assert_cut(v, "off", "openmp_threads_last=12", "recon_cpu_cores 16", pinned=None)
+
+    def test_a_field_the_summary_writes_twice_or_not_as_a_number_is_never_read_as_absent(self) -> None:
+        record = self.record("off", "0", "0", cores="16", pointwise="16")
+        cases = (("team twice", {"openmp": 16, "workers": 16, "tail": " openmp_threads_last=1"}, "openmp_threads_last=(not one readable value)", False),
+                 ("team not a number", {"openmp": "x", "workers": 16}, "openmp_threads_last=x", False),
+                 ("workers twice", {"openmp": 16, "workers": 16, "tail": " worker_threads_last=1"}, "worker_threads_last=(not one readable value)", True),
+                 ("workers not a number", {"openmp": 16, "workers": "x"}, "worker_threads_last=x", True))
+        table = [({}, self.summary_log(**fields)) for _, fields, _, _ in cases] + [({}, self.summary_log(record, **fields)) for _, fields, _, _ in cases]
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", table)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for index, v in enumerate(out):
+            name, _, want, workers_only = cases[index % len(cases)]
+            with_record = index >= len(cases)
+            with self.subTest(case=name, record=with_record):
+                # with a record the expected count is the record's own recon_cpu_cores, so the worker field is not read there
+                if with_record and workers_only:
+                    self.assert_counts(v, "off")
+                else:
+                    self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+                    self.assertIn(want, v["reason"])
+
+    def test_property_the_team_is_compared_with_the_lower_of_the_expected_count_and_the_pinned_cpus(self) -> None:
+        # FIX-ROUND-CLASS-SWEEP-1 item 4: generated masks, counts and both branches against an exact oracle written once more here
+        rng = random.Random(20261225)
+        masks = [None, "0x1", "0X00003", "0x00030", "0x00fff", "0xFFFFF", "0x80000"] + [f"0x{rng.randrange(1, 1 << 20):X}" for _ in range(20)]
+        cases, wants = [], []
+        for mask in masks:
+            spec = {} if mask is None else {"generatorArgs": {"benchAffinityMask": mask}}
+            pinned = None if mask is None else bin(int(mask[2:], 16)).count("1")
+            for _ in range(12):
+                expected = rng.choice((1, 2, 6, 12, 16, 20))
+                floor = expected if pinned is None else min(expected, pinned)
+                team = rng.choice((max(0, floor - 1), floor, floor + 1, rng.randrange(0, 25)))
+                record = self.record("off", "0", "0", cores=str(expected), pointwise=str(expected), logical="32")
+                for log in (self.summary_log(openmp=team, workers=expected), self.summary_log(record, openmp=team, workers=expected)):
+                    cases.append((spec, log))
+                    wants.append((team < floor, mask, expected, team))
+        self.assertGreater(sum(w[0] for w in wants), 100)
+        self.assertGreater(sum(not w[0] for w in wants), 200)
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", cases)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for (blocks, mask, expected, team), v in zip(wants, out, strict=True):
+            with self.subTest(mask=mask, expected=expected, team=team):
+                self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED" if blocks else "NOT_REQUESTED", blocks), v)
+
+
 @requires_windows_pwsh
 class SmokeSessionStartReadClassTests(unittest.TestCase):
     """VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r2 (adversary r1b A1/A2 siblings): every reader of a measured-session line (Get-DvSmokeSessionLineRead and
