@@ -2640,6 +2640,33 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         for call in ("Get-AdmissionLeaseBatch $Result)", "Get-AdmissionLeaseBatch $op.result", "Get-AdmissionLeaseBatch $jr.result)", "Get-AdmissionLeaseBatch $cr.result }", "Get-AdmissionLeaseBatch $null"):
             self.assertEqual(src.count(call), 1, call)
 
+    def test_export_cdng_total_containment_2_r5_an_idle_bound_that_is_a_json_object_with_a_gettype_member_is_invalid_not_a_throw(self) -> None:
+        # EXPORT-CDNG-TOTAL-CONTAINMENT-2 R5: Get-PublishedIdleBound's INVALID text called $v.GetType() on the published idleSec, and a JSON OBJECT {"GetType":null} answers that
+        # member access with its own (null) property, so the call threw "Method invocation failed" under Stop instead of returning INVALID. It is the one site whose value can be a JSON
+        # object: the other .GetType() sites run only after Test-JsonObject proved the value is not one. Read under Stop, as the runner runs.
+        script = (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+            "foreach ($n in 'Test-JsonObject', 'Get-PublishedIdleBound') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) }\n"
+            "$out = [ordered]@{}\n"
+            "foreach ($c in @(@('getTypeObject', '{\"GetType\":null}'), @('getTypeString', '{\"GetType\":\"x\"}'), @('plainObject', '{\"a\":1}'), @('string', '\"300\"'), @('valid', '300'))) {\n"
+            "  $lb = ('{\"token\":\"0123456789ab\",\"leaseId\":\"L1\",\"idleSec\":' + $c[1] + '}') | ConvertFrom-Json\n"
+            "  $out[$c[0]] = try { $b = Get-PublishedIdleBound $lb; \"$($b.state)|$($b.text)\" } catch { \"THREW|$($_.Exception.Message)\" }\n"
+            "}\n"
+            "$out | ConvertTo-Json -Compress\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout)
+        for case in ("getTypeObject", "getTypeString"):
+            with self.subTest(case=case):
+                self.assertFalse(got[case].startswith("THREW|"), got[case])
+                self.assertTrue(got[case].startswith("INVALID|JSON object '"), got[case])
+        # (an object without such a member names its own type, as before)
+        self.assertEqual(got["plainObject"], "INVALID|PSCustomObject '@{a=1}'")
+        self.assertEqual(got["string"], "INVALID|String '300'")
+        self.assertEqual(got["valid"], "VALID|300")
+
     # ---------------------------------------------------------------- r4 (adversary r4 A1): the idle anchor is the agent job's end, not when this runner got round to it
     def test_lease_batch_idle_end_r4_adv_a1_the_idle_allowance_starts_before_the_opens_liveness_cleanup(self) -> None:
         # adversary-253ac155.json A1: the anchor was sampled after Stop-VenueJobLiveness -Remove, so a slow cleanup was not spent from the allowance. Agent bound 70, margin 60

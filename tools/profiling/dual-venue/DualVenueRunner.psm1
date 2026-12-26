@@ -1470,7 +1470,9 @@ function Get-DvPlaybackProblems {
     if (($null -ne $jobAdvanced -and $jobAdvanced -ne $advanced) -or ($null -ne $jobRequired -and $jobRequired -ne $required)) {
         $reasons.Add('JOB_DISAGREES_WITH_LOG: the job''s source-frame block does not match the playback_smoke.summary line of the run log')
     }
-    foreach ($f in @(Get-DvProp $Playback 'jobFailures')) { if ($null -ne $f -and [string]$f -ne '') { $reasons.Add("the job's own oracle reported: $f") } }
+    # (EXPORT-CDNG-TOTAL-CONTAINMENT-2 r5, sibling of the blanket filter: Get-DvProp returns the list whole, so the assignment unrolls it once and each failure is its own reason, never one joined string)
+    $jobFailures = Get-DvProp $Playback 'jobFailures'
+    foreach ($f in @($jobFailures)) { if ($null -ne $f -and [string]$f -ne '') { $reasons.Add("the job's own oracle reported: $f") } }
     $rehearsal = Get-DvProp $Playback 'fixtureRehearsal'
     if ($rehearsal -ne $false) { $reasons.Add('FIXTURE_REHEARSAL: the job did not report fixtureRehearsal=false; a fixture rehearsal is never venue playback evidence') }
     $jobClip = [string](Get-DvProp $Playback 'clipId')
@@ -4611,6 +4613,36 @@ function Get-DvBackendNotDerivable {
 $script:ContactFramesSchema = 'mlv-app/dual-venue-contact-frames/v1'
 $script:ContactFrameNamePattern = '^[A-Za-z0-9][A-Za-z0-9._-]*\.(png|json)$'
 
+function Get-DvDirectoryEntries {
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r11 (adversary r10 pass 4 A4): the entries of the DIRECTORY at $Path, read when they are enumerated, hidden and system entries
+    # included (Get-ChildItem -Force's set). Get-ChildItem -LiteralPath of an ordinary FILE returns that file and does not throw, so a listed directory renamed away
+    # and replaced by a file of the same name after its Test-Path was listed as one unlisted child. .NET enumeration refuses that path when it enumerates: a file is an
+    # IOException, a removed directory a DirectoryNotFoundException (an IOException too), whatever the caller's $ErrorActionPreference, and Test-DvReceiptValid's guard
+    # types either as INCOMPLETE EVIDENCE_UNREADABLE. Each entry is a [IO.FileSystemInfo]: a caller reads Attributes (Directory, ReparsePoint) and Name, never PSIsContainer.
+    param([Parameter(Mandatory)][string]$Path)
+    # (adversary r11 pass 5 A5: a RELATIVE path is resolved where the caller's Test-Path resolved it, never against the process directory .NET would use)
+    # r15: never through the engine session: this file is a splice source, and a session root ($ExecutionContext) named anywhere in it makes the attr3 splice
+    # scan read every computed member (.$Backend) as reaching the session, so no extractor call is provable (test_attr3_spliced_body_scan.py
+    # SplicedBodyScanOnRealSourcesTests). From a location on another provider (Env:, HKCU:) a relative path names no directory: typed unreadable.
+    # r16 (adversary r16 A1): .NET rules joined to the location's ProviderPath are NOT PowerShell's resolution for every spelling the caller's Test-Path
+    # accepts: a provider-qualified one (FileSystem::C:\x, Microsoft.PowerShell.Core\FileSystem::C:\x) became <location>\FileSystem::C:\x, a drive-relative
+    # one (C:x) followed no drive location, a PS-drive one (dvq:\x) and a drive-rooted one (\x, from a PS drive) named another directory. A path that is not
+    # fully qualified is resolved by PowerShell itself (Get-Item, the provider resolution Test-Path used); only a FileSystem DIRECTORY is enumerated. Nothing
+    # there is a DirectoryNotFoundException; a file, or another provider's item, or any other resolution error is an IOException: both are the class the
+    # receipt guard types EVIDENCE_UNREADABLE, never a provider error. The enumeration below still decides what is there when it runs.
+    $full = $Path
+    if (-not [IO.Path]::IsPathFullyQualified($Path)) {
+        $item = $null
+        try { $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
+        catch [System.Management.Automation.ItemNotFoundException] { throw [IO.DirectoryNotFoundException]::new("Could not find a part of the path '$Path'.", $_.Exception) }
+        catch { throw [IO.IOException]::new("'$Path' could not be resolved by PowerShell: $($_.Exception.Message)", $_.Exception) }
+        if ($item -isnot [IO.DirectoryInfo]) { throw [IO.IOException]::new("'$Path' does not name a FileSystem directory") }
+        $full = $item.FullName
+    }
+    $entries = @([IO.DirectoryInfo]::new($full).EnumerateFileSystemInfos())   # (enumerated here, inside the call; the caller wraps the output in @())
+    $entries
+}
+
 function Read-DvContactFrames {
     <#
     .SYNOPSIS
@@ -4644,9 +4676,13 @@ function Read-DvContactFrames {
     }
     if ($listed.Count -eq 0) { $reasons.Add('CONTACT_FRAMES_UNLISTED: the manifest lists no frame'); return (& $done) }
     if (-not (Test-Path -LiteralPath $rawDir -PathType Container)) { $reasons.Add('CONTACT_FRAMES_UNLISTED: the evidence directory has no contact-sheet\raw directory'); return (& $done) }
-    foreach ($actual in @(Get-ChildItem -LiteralPath $rawDir -Force)) {
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r10 (fable r9 B2): -ErrorAction Stop whatever the caller's preference, so a directory removed after the Test-Path above throws
+    # ItemNotFoundException (typed EVIDENCE_UNREADABLE by Test-DvReceiptValid's guard) instead of listing as empty under Continue
+    # r11 (adversary r10 pass 4 A4): Get-DvDirectoryEntries, not Get-ChildItem: a directory replaced by an ordinary FILE after that Test-Path is an IOException, not a listing of the file
+    foreach ($actual in @(Get-DvDirectoryEntries -Path $rawDir)) {
         $isReparse = (($actual.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
-        if ($actual.PSIsContainer -or $isReparse -or -not $listed.Contains($actual.Name.ToLowerInvariant()) -or $listed[$actual.Name.ToLowerInvariant()].name -cne $actual.Name) {
+        $isDirectory = (($actual.Attributes -band [IO.FileAttributes]::Directory) -ne 0)
+        if ($isDirectory -or $isReparse -or -not $listed.Contains($actual.Name.ToLowerInvariant()) -or $listed[$actual.Name.ToLowerInvariant()].name -cne $actual.Name) {
             $reasons.Add("CONTACT_FRAME_UNLISTED: contact-sheet\raw holds '$($actual.Name)', which the hashed manifest does not list as a plain file")
         }
     }
@@ -5097,9 +5133,12 @@ function Get-DvPairedSeekVerdict {
     $inPassBytes = @{}
     foreach ($f in @($InPassFiles)) { if ($null -ne $f) { $inPassBytes[[string](Get-DvProp $f 'name')] = (Get-DvProp $f 'bytes') } }
     if (-not [string]::IsNullOrEmpty($SeekDir) -and (Test-Path -LiteralPath $SeekDir -PathType Container)) {
-        foreach ($actual in @(Get-ChildItem -LiteralPath $SeekDir -Force | Sort-Object Name)) {
+        # (r10, fable r9 B2 / sol r9 finding 3: -ErrorAction Stop, as Read-DvContactFrames' listing; a directory removed after the Test-Path is a typed unreadable one)
+        # (r11, adversary r10 pass 4 A4: Get-DvDirectoryEntries; a directory replaced by a FILE after the Test-Path is an IOException, not a paired-still mismatch)
+        foreach ($actual in @(Get-DvDirectoryEntries -Path $SeekDir | Sort-Object Name)) {
             $isReparse = (($actual.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
-            if ($actual.PSIsContainer -or $isReparse -or -not $listedSha.ContainsKey($actual.Name)) { $mismatches.Add("'$($actual.Name)' is in paired-seek\contact-sheet\raw but the paired-still listing does not name it as a plain file (every collected still is listed and checked)") }
+            $isDirectory = (($actual.Attributes -band [IO.FileAttributes]::Directory) -ne 0)
+            if ($isDirectory -or $isReparse -or -not $listedSha.ContainsKey($actual.Name)) { $mismatches.Add("'$($actual.Name)' is in paired-seek\contact-sheet\raw but the paired-still listing does not name it as a plain file (every collected still is listed and checked)") }
         }
     }
     $frameList = $null -ne $RequestedFrames
@@ -6609,23 +6648,40 @@ function Get-DvExportWallContainmentProblem {
 # bracket entry/exit time the worker's own clock does not see, so it is judged as a SYSTEMATIC gap: more than a tenth of the frames (adversary A1: a mean let ONE 2000 ms scheduler pause in the
 # bracket and the producer void a 480-frame run whose children were exact; a pause is a few frames, a forged or mis-wired total is most of them). Same tolerance as every pair (5 % + 1 ms).
 # The worker's own total (llrawproc_total_ms, dng.c:588, adversary A4) is the exact identity, on the worker's one clock, so when a frame carries it, it agrees with the children either way, per frame.
-# A frame that does not carry the total is not judged against it: llrawproc_ms is an optional total and a stage the app did not run is permitted absent. A frame that lacks some of the eight children is still
-# held to what it DOES carry (r2, sol r1 B2): the present children are a lower bound on the sum, so they must still fit inside llrawproc_ms and inside the worker's llrawproc_total_ms; only the
-# "total longer than its children" direction needs all eight.
+# A frame that does not carry the total is not judged against it: llrawproc_ms is an optional total, and a frame without it is outside every rule below (the whole group may be absent).
+# EXPORT-CDNG-TOTAL-CONTAINMENT-2 R1 (opus r1 H2 / fable r1 H1, the TYPED ABSENCE RULE): beside the bracket the eight sum members are NOT optional. dng.c writes them on every frame that carries
+# llrawproc_ms: each of the four bracket sites calls export_profile_note_llrawproc_breakdown right after export_profile_stage_end(..., EXPORT_PROFILE_LLRAWPROC, ...) (dng.c ~:2767-2769, :2866-2867,
+# :2947-2948, :3025-3026), export_profile_stage_set sets the stage_mask bit even for a 0 value (~:579-589, :624-626), and the per-frame writer (~:1449-1455) emits every masked stage. So a frame
+# that carries llrawproc_ms and LACKS the property of one of the seven timed children or llrawproc_other_ms is a typed evidence problem (EXPORT_STAGE_SUM_UNDERIVABLE): "the bracket is longer
+# than its children" cannot be judged on it, and is never taken as passed. An absent member is never imputed as 0 and such a frame is never counted in $judged. A member that is PRESENT but
+# not a conforming timing is EXPORT_RECORD_INVALID (Test-DvExportCdngProfileRecords) and is not counted again here. llrawproc_total_ms stays optional. The present children are still a lower
+# bound (r2, sol r1 B2): they must fit inside llrawproc_ms and inside the worker's llrawproc_total_ms, so a frame missing a member is still judged in the over-the-container directions.
 $script:ExportCdngLlrawprocTimedChildren = @('llrawproc_dark_frame', 'llrawproc_vertical_stripes', 'llrawproc_focus_pixels', 'llrawproc_bad_pixels', 'llrawproc_pattern_noise', 'llrawproc_dual_iso', 'llrawproc_chroma_smooth')
 
 function Get-DvExportCdngTotalFrameProblems {
-    # $Frames: the successful profile frame records. Returns the typed problems (zero to four): EXPORT_STAGE_CONTAINMENT_MISMATCH (the total past producer_frame_ms on some frame, or the worker's llrawproc_total_ms past the bracket that wraps it) and
-    # EXPORT_STAGE_SUM_MISMATCH (the seven timed children plus llrawproc_other_ms past llrawproc_ms on some frame, llrawproc_ms past that sum on more than a tenth of the frames, or the worker's
-    # llrawproc_total_ms apart from that sum on some frame).
+    # $Frames: the successful profile frame records. Returns the typed problems (zero to five): EXPORT_STAGE_CONTAINMENT_MISMATCH (the total past producer_frame_ms on some frame, or the worker's llrawproc_total_ms past the bracket that wraps it),
+    # EXPORT_STAGE_SUM_MISMATCH (the seven timed children plus llrawproc_other_ms past llrawproc_ms on some frame, llrawproc_ms past that sum on more than a tenth of the judged frames, or the worker's
+    # llrawproc_total_ms apart from that sum on some frame) and EXPORT_STAGE_SUM_UNDERIVABLE (a frame that carries llrawproc_ms lacks one of the eight sum members: the typed absence rule above).
     param($Frames)
     $past = [System.Collections.Generic.List[string]]::new(); $beyond = [System.Collections.Generic.List[string]]::new(); $longer = [System.Collections.Generic.List[string]]::new()
     $worker = [System.Collections.Generic.List[string]]::new(); $workerOut = [System.Collections.Generic.List[string]]::new()
     $judged = 0
+    # (R1, the typed absence rule: the frames that carry the llrawproc_ms PROPERTY, those of them that lack a sum member's PROPERTY, the members lacked (in table order) and the first lack)
+    $sumMembers = @(@($script:ExportCdngLlrawprocTimedChildren) + 'llrawproc_other' | ForEach-Object { "${_}_ms" })
+    $bracketed = 0; $lacking = 0; $lackedFields = [System.Collections.Generic.List[string]]::new(); $firstLack = $null
     # (every comparison is Test-DvExportBeyondTolerance: unrounded decimal arithmetic against the exact limit plus one epsilon; the figures are [decimal] throughout. Adversary pass A2 on 62dff0fa; sol r2 B1.)
     $timing = { param($frame, $field) $v = Get-DvProp $frame $field; if ($null -ne $frame.PSObject.Properties[$field] -and $null -eq (Get-DvExportTimingProblem $v)) { [decimal][double]$v } else { $null } }
     foreach ($frame in @($Frames)) {
         $at = Get-DvProp $frame 'frame_index'
+        if ($null -ne $frame.PSObject.Properties['llrawproc_ms']) {
+            $bracketed++
+            $absent = @($sumMembers | Where-Object { $null -eq $frame.PSObject.Properties[$_] })
+            if ($absent.Count -gt 0) {
+                $lacking++
+                foreach ($a in $absent) { if (-not $lackedFields.Contains($a)) { $lackedFields.Add($a) } }
+                if ($null -eq $firstLack) { $firstLack = "frame_index $at lacks $($absent[0])" }
+            }
+        }
         $total = & $timing $frame 'llrawproc_ms'
         $producer = & $timing $frame 'producer_frame_ms'
         if ($null -ne $total -and $null -ne $producer -and (Test-DvExportBeyondTolerance $total $producer)) {
@@ -6662,6 +6718,11 @@ function Get-DvExportCdngTotalFrameProblems {
         "EXPORT_STAGE_SUM_MISMATCH: $($longer.Count) of $judged frame(s) publish an llrawproc_ms longer than the seven timed children plus llrawproc_other_ms it totals (first: $($longer[0])), so the published llrawproc total is not the work its children measured"
     }
     if ($worker.Count -gt 0) { "EXPORT_STAGE_SUM_MISMATCH: $($worker.Count) frame(s) publish a worker llrawproc_total_ms that is not the sum of the llrawproc children it totals (first: $($worker[0])), so the published llrawproc timings are not one measurement" }
+    if ($lacking -gt 0) {
+        # (the members in table order, so the text is the same whichever frame lacked one first)
+        $fieldList = @($sumMembers | Where-Object { $lackedFields.Contains($_) }) -join ', '
+        "EXPORT_STAGE_SUM_UNDERIVABLE: $lacking of $bracketed frame(s) that carry llrawproc_ms lack $fieldList (first: $firstLack); the producer writes the seven timed children and llrawproc_other_ms beside every llrawproc_ms bracket (dng.c export_profile_note_llrawproc_breakdown), so `"the bracket is longer than its children`" cannot be judged and is never taken as passed"
+    }
 }
 
 function Get-DvExportInt64($Value) {
@@ -6724,6 +6785,9 @@ $script:ExportCdngRequiredTimingFields = @('producer_frame_ms', 'llrawproc_dual_
 # (EXPORT-CDNG-TOTAL-CONTAINMENT-1 r2, sol r1 B1 / INV-4: the worker's own total is read by Get-DvExportCdngTotalFrameProblems, so a PRESENT one is schema-checked like every timing above: a string, null,
 # array or over-ceiling value is EXPORT_RECORD_INVALID, never treated as absent. It is not a published stage row, so it joins no window rule: only the value domain is checked, on every frame that carries it.)
 $script:ExportCdngSchemaOnlyTimingFields = @('llrawproc_total_ms')
+# EXPORT-CDNG-TOTAL-CONTAINMENT-2 R3a (adversary A6): the raw text of every JSON number a frame record holds in a member named *_ms is the form dng.c prints its timings in (the per-frame
+# writer, ~:1454, `%.6f`): digits, an optional fraction, no sign and no exponent. -1e-400 parses to -0 and passes the sign check; 1e3 parses to 1000; neither is a record the writer wrote.
+$script:ExportProfileNumberForm = '\A[0-9]{1,12}(?:\.[0-9]{1,9})?\z'
 # Stage-log record: one line, exactly this shape. Every line that carries the tag must match it (the digits are bounded so no value can overflow a cast).
 $script:ExportStageLogTag = '[mlv-stage-timing]'
 $script:ExportStageLogRecord = '^\[mlv-stage-timing\] frame=(?<f>[0-9]{1,12}) stage=(?<s>[a-z0-9_]{1,64}) ms=(?<ms>[0-9]{1,12}(?:\.[0-9]{1,9})?)$'
@@ -6733,6 +6797,13 @@ function Get-DvExportTimingProblem {
     param($Value)
     if ($null -eq $Value) { return 'is JSON null' }
     if (-not ($Value -is [double] -or $Value -is [int] -or $Value -is [long] -or $Value -is [decimal])) { return "is a $(Get-DvTypeName $Value), not a JSON number" }
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 R3b (adversary A6): a [decimal] (the stage log's exact figure, or an exact per-frame sum of its records) is judged as the decimal it is: after a
+    # [double] cast 86400000.000000001 rounds onto the ceiling and passed it. A decimal is always finite.
+    if ($Value -is [decimal]) {
+        if ($Value -lt [decimal]0) { return 'is negative' }
+        if ($Value -gt [decimal]$script:ExportTimingMaxMs) { return "is past the $($script:ExportTimingMaxMs) ms ceiling" }
+        return $null
+    }
     $d = [double]$Value
     if (-not [double]::IsFinite($d)) { return 'is not finite' }
     if ($d -lt 0) { return 'is negative' }
@@ -6764,20 +6835,72 @@ function Get-DvExportStageRow {
 
 function Test-DvExportCdngProfileRecords {
     # The CDNG profile's `frames` against the tables above. Returns [pscustomobject]@{ rows; ok; problems }: rows = the object records, ok = the successful ones.
-    param($Profile)
+    # -ProfileText (R3a): the text $Profile was parsed from; with it, every *_ms number of a frame record is also held to the writer's number form ($script:ExportProfileNumberForm).
+    param($Profile, [AllowNull()][AllowEmptyString()][string]$ProfileText = '')
     $problems = [System.Collections.Generic.List[string]]::new()
     $list = Get-DvProp $Profile 'frames'
-    $rows = @(); $ok = @()
+    $rows = @(); $ok = @(); $rowAt = [System.Collections.Generic.List[int]]::new()   # ($rowAt: each row's index in `frames`, which the raw-text walk below is keyed by)
     if ($null -ne $list -and $list -isnot [array]) { $problems.Add('EXPORT_RECORD_INVALID: export-profile.json frames is not a JSON array of frame records (one object or a scalar is no list)') }
     elseif ($null -ne $list) {
         $notObject = [System.Collections.Generic.List[string]]::new(); $rows = [System.Collections.Generic.List[object]]::new()
-        for ($i = 0; $i -lt $list.Count; $i++) { if ($list[$i] -is [System.Management.Automation.PSCustomObject]) { $rows.Add($list[$i]) } else { $notObject.Add([string]$i) } }
+        for ($i = 0; $i -lt $list.Count; $i++) { if ($list[$i] -is [System.Management.Automation.PSCustomObject]) { $rows.Add($list[$i]); $rowAt.Add($i) } else { $notObject.Add([string]$i) } }
         if ($notObject.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($notObject.Count) profile frame record(s) are not JSON objects (first at index $($notObject[0]))") }
         $rows = @($rows)
         $declared = Get-DvProp $Profile 'frame_count'
         if ($null -ne $declared -and (Get-DvExportInt64 $declared) -ne [int64]$list.Count) { $problems.Add("EXPORT_RECORD_INVALID: export-profile.json frame_count is $(ConvertTo-Json -InputObject $declared -Compress -Depth 2) but frames holds $($list.Count) record(s)") }
     }
     if ($rows.Count -eq 0) { $problems.Add('EXPORT_PROFILE_ABSENT: export-profile.json lists no frame, so there is nothing to read a stage share from') }
+    # R3a: the raw JSON number text of every *_ms member of every frame record, from a System.Text.Json walk of the same text (list index -> the member names not in the writer's
+    # form). Text System.Text.Json does not accept is the strict reader's refusal (Get-DvExportStrictJsonRefusal, typed by the caller), so the walk then finds nothing.
+    $rawForm = @{}
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r5 (adversary A3 on 29866a79): ConvertFrom-Json reads every member as a [double], and 86400000.000000001 rounds onto the 24 h ceiling, so the
+    # value check below admitted it. The same walk reads each writer-form figure as the EXACT [decimal] its text is (digits and a fraction of at most 21 digits, which a decimal holds),
+    # and a figure past the ceiling is held to it (list index -> the member names past it).
+    $rawOver = @{}
+    # r11 (adversary r10 pass 4 A5): the raw text of every member the two maps above refuse (list index -> member name -> its raw JSON text), so the rows the measurement
+    # reads carry that text instead of the number ConvertFrom-Json made of it (below)
+    $rawRefused = @{}
+    $keepRaw = { param($at, $name, $text) if (-not $rawRefused.ContainsKey($at)) { $rawRefused[$at] = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase) }; $rawRefused[$at][$name] = $text }
+    if (-not [string]::IsNullOrEmpty($ProfileText)) {
+        try {
+            $doc = [System.Text.Json.JsonDocument]::Parse($ProfileText)
+            try {
+                if ($doc.RootElement.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                    foreach ($top in $doc.RootElement.EnumerateObject()) {
+                        if (-not [string]::Equals($top.Name, 'frames', [StringComparison]::OrdinalIgnoreCase) -or $top.Value.ValueKind -ne [System.Text.Json.JsonValueKind]::Array) { continue }
+                        $j = 0
+                        foreach ($el in $top.Value.EnumerateArray()) {
+                            if ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                                foreach ($p in $el.EnumerateObject()) {
+                                    if ($p.Name.EndsWith('_ms', [StringComparison]::OrdinalIgnoreCase) -and $p.Value.ValueKind -eq [System.Text.Json.JsonValueKind]::Number) {
+                                        $rawText = $p.Value.GetRawText()
+                                        if ($rawText -cnotmatch $script:ExportProfileNumberForm) {
+                                            if (-not $rawForm.ContainsKey($j)) { $rawForm[$j] = [System.Collections.Generic.List[string]]::new() }
+                                            $rawForm[$j].Add($p.Name)
+                                            & $keepRaw $j $p.Name $rawText
+                                        }
+                                        elseif ([decimal]::Parse($rawText, [System.Globalization.NumberStyles]::AllowDecimalPoint, [System.Globalization.CultureInfo]::InvariantCulture) -gt [decimal]$script:ExportTimingMaxMs) {
+                                            if (-not $rawOver.ContainsKey($j)) { $rawOver[$j] = [System.Collections.Generic.List[string]]::new() }
+                                            $rawOver[$j].Add($p.Name)
+                                            & $keepRaw $j $p.Name $rawText
+                                        }
+                                    }
+                                }
+                            }
+                            $j++
+                        }
+                    }
+                }
+            }
+            finally { $doc.Dispose() }
+        }
+        catch { $rawForm = @{}; $rawOver = @{}; $rawRefused = @{} }
+    }
+    $schemaFields = @(@($script:ExportCdngTimingFields) + @($script:ExportCdngSchemaOnlyTimingFields))
+    # r10 (adversary r10 pass 3 A1): which raw member IS a schema timing is decided ORDINALLY, ignoring case only (the rule PSObject member lookup uses, so it names the
+    # member the schema loop below checked). PowerShell's -contains compares linguistically, so "raw<U+00AD>_read_ms" (a soft hyphen) matched raw_read_ms; its own
+    # value was then never checked, and its raw-text refusal was skipped as if it had been
+    $schemaFieldSet = [System.Collections.Generic.HashSet[string]]::new([string[]]$schemaFields, [StringComparer]::OrdinalIgnoreCase)
     # the per-record schema
     $broken = [ordered]@{}
     $note = { param($field, $why, $at) $k = "$field $why"; if (-not $broken.Contains($k)) { $broken[$k] = [System.Collections.Generic.List[int]]::new() }; $broken[$k].Add($at) }
@@ -6786,11 +6909,44 @@ function Test-DvExportCdngProfileRecords {
         if ((Get-DvProp $r 'success') -isnot [bool]) { & $note 'success' 'is not a JSON boolean' $i }
         $fi = Get-DvProp $r 'frame_index'
         if (-not (($fi -is [int] -or $fi -is [long]) -and [int64]$fi -ge 0)) { & $note 'frame_index' 'is not a non-negative integer' $i }
-        foreach ($field in @($script:ExportCdngTimingFields) + @($script:ExportCdngSchemaOnlyTimingFields)) {
+        foreach ($field in $schemaFields) {
             if ($null -eq $r.PSObject.Properties[$field]) { continue }
             $why = Get-DvExportTimingProblem (Get-DvProp $r $field)
             if ($null -ne $why) { & $note $field $why $i }
         }
+        # (R3a: a member the schema above already refused for its value is not counted a second time for its form)
+        if ($rawForm.ContainsKey($rowAt[$i])) {
+            foreach ($name in $rawForm[$rowAt[$i]]) {
+                if ($schemaFieldSet.Contains($name) -and $null -ne (Get-DvExportTimingProblem (Get-DvProp $r $name))) { continue }
+                & $note $name "is not in the writer's number form (dng.c %.6f: digits, an optional fraction, no sign, no exponent)" $i
+            }
+        }
+        # (r5, A3: a schema timing whose exact text is past the ceiling, which its [double] value hid; one the value check already refused is not counted twice)
+        if ($rawOver.ContainsKey($rowAt[$i])) {
+            foreach ($name in $rawOver[$rowAt[$i]]) {
+                # (r10, adversary r10 A2: every numeric *_ms member the walk read, as the number-form check above does; a writer timing outside the schema table, such as
+                # raw_read_decode_unpack_ms or frame_total_ms, was found past the ceiling and then dropped here)
+                if ($schemaFieldSet.Contains($name) -and $null -ne (Get-DvExportTimingProblem (Get-DvProp $r $name))) { continue }
+                & $note $name "is past the $($script:ExportTimingMaxMs) ms ceiling" $i
+            }
+        }
+    }
+    # r11 (adversary r10 pass 4 A5): a member refused above for its RAW text (not the writer's number form, or past the ceiling only as exact text) is no measurement.
+    # It was refused and then still measured as the number ConvertFrom-Json made of it: llrawproc_ms 6e1 was taken as 60 ms, added EXPORT_STAGE_SUM_MISMATCH and
+    # published a stage row. The rows returned for measurement (rows / ok) are copies whose refused members hold their raw text, a JSON string to every reader
+    # below. Each reader already drops a member whose value the schema refuses (Get-DvExportTimingProblem), so the member is excluded exactly as a refused value is.
+    # Presence is unchanged, so the window rule and the typed absence rule read the record as published.
+    if ($rawRefused.Count -gt 0) {
+        $measured = [System.Collections.Generic.List[object]]::new()
+        for ($i = 0; $i -lt $rows.Count; $i++) {
+            $row = $rows[$i]
+            if ($rawRefused.ContainsKey($rowAt[$i])) {
+                $row = $row.PSObject.Copy()
+                foreach ($pair in $rawRefused[$rowAt[$i]].GetEnumerator()) { $prop = $row.PSObject.Properties[$pair.Key]; if ($null -ne $prop) { $prop.Value = [string]$pair.Value } }
+            }
+            $measured.Add($row)
+        }
+        $rows = @($measured)
     }
     foreach ($k in $broken.Keys) { $problems.Add("EXPORT_RECORD_INVALID: profile frame record(s) at index $(@($broken[$k] | Select-Object -First 3) -join ', ')$(if ($broken[$k].Count -gt 3) { " and $($broken[$k].Count - 3) more" }): $k") }
     $ok = @($rows | Where-Object { $s = Get-DvProp $_ 'success'; $s -is [bool] -and $s })
@@ -6807,6 +6963,79 @@ function Test-DvExportCdngProfileRecords {
         if ($missing.Count -gt 0) { $problems.Add("EXPORT_PROFILE_ABSENT: a successful profile frame carries no $($missing -join ' / '), so the stage share and the clip's dual-ISO class cannot be read") }
     }
     [pscustomobject]@{ rows = @($rows); ok = @($ok); problems = @($problems) }
+}
+
+function Test-DvExportJsonNotUtf8 {
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r10 (adversary r10 A3): $true when $Name is a published JSON document (*.json) whose BYTES are not UTF-8. The writer and the validator
+    # decode those bytes with replacement (a byte that is not UTF-8 becomes U+FFFD), and the strict reader re-encodes that text, so it never saw the byte the receipt
+    # hashes. Both call this on the hashed bytes and refuse the document as EVIDENCE_UNPARSABLE. Module-private; pure; never throws.
+    param([string]$Name, [AllowNull()][byte[]]$Bytes)
+    if ($null -eq $Bytes -or -not ([string]$Name).EndsWith('.json', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    try { $null = [Text.UTF8Encoding]::new($false, $true).GetString($Bytes); return $false } catch { return $true }
+}
+
+function Get-DvExportStrictJsonRefusal {
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 R2 (adversary A5): $null when $Text, as its UTF-8 bytes, is a document the strict reader (ConvertFrom-DvStrictJsonBytes) reads; otherwise the reason,
+    # as a predicate for "<document> ...". The callers ask only about a text ConvertFrom-Json already read as ONE JSON object, so a refusal is either a member named twice in one object
+    # (ConvertFrom-Json keeps only the last: `"llrawproc_total_ms":"900","llrawproc_total_ms":40` read 40, and the string the record schema refuses was never seen), or text
+    # System.Text.Json does not accept (a comment, a trailing comma, a non-number literal, depth past 64), which no export writer prints. Pure; never throws.
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    # r11 (adversary r11 pass 5 A2): $Text is a document's text with its ONE byte-order mark already dropped (ConvertTo-DvText); a U+FEFF still first is a second mark, which
+    # the re-encoding below turned back into a BOM the strict reader skips, so two marks read as one
+    if (([string]$Text).Length -gt 0 -and ([string]$Text)[0] -eq [char]0xFEFF) { return 'begins with more than one byte-order mark, which no export writer prints' }
+    if ([string]::IsNullOrWhiteSpace([string]$Text)) { return 'holds no JSON object (it is empty)' }
+    if ($null -ne (ConvertFrom-DvStrictJsonBytes ([Text.UTF8Encoding]::new($false).GetBytes([string]$Text)))) { return $null }
+    $rootKind = $null
+    try { $d = [System.Text.Json.JsonDocument]::Parse([string]$Text); try { $rootKind = $d.RootElement.ValueKind } finally { $d.Dispose() } }
+    catch { return 'is not strict JSON (System.Text.Json does not accept it: a comment, a trailing comma, a non-number literal or depth past 64), which no export writer prints' }
+    # (a root that is not one object: ConvertFrom-Json without -NoEnumerate unwraps a one-element root array into its element)
+    if ($rootKind -ne [System.Text.Json.JsonValueKind]::Object) { return 'is not one JSON object' }
+    # r11 (adversary r10 pass 4 A3): a member name or string value that is no Unicode text (a lone UTF-16 surrogate escape) is the strict reader's other refusal
+    if (Test-DvJsonTextUndecodable $Text) { return 'holds a string that is not Unicode text (a lone UTF-16 surrogate escape), which no export writer prints' }
+    'names a member twice in one object (ConvertFrom-Json keeps only the last)'
+}
+
+function Get-DvExportDocumentRefusal {
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r11 (adversary r11 pass 5 A1 / A2 / A3): $null when the hashed BYTES of the published export-profile.json or output-manifest.json are
+    # one strict JSON object (UTF-8, at most one byte-order mark: ConvertFrom-DvStrictJsonBytes), else the typed reason in the document's own family. The writer and the
+    # validator call it on every one of the two they collect, and a refusal makes the leg INVALID whatever the outcome: Get-DvExportOutcome maps a failure terminal
+    # (EXPORT_EXIT_NONZERO ...) to FAIL before it reads a problem, the reader's '' is 'absent' (so an EMPTY published file was never judged), and a ProRes leg's profile
+    # is read by nothing. summary.json is refused by its own identity path in both callers, and a document that is not UTF-8 by Test-DvExportJsonNotUtf8. Pure; never throws.
+    param([string]$Name, [AllowNull()][byte[]]$Bytes)
+    $family = @{ 'export-profile.json' = 'EXPORT_RECORD_INVALID: export-profile.json {0}, so the record is not read'; 'output-manifest.json' = 'EXPORT_OUTPUT_MISMATCH: output-manifest.json {0}, so the manifest is not read' }
+    if (-not $family.ContainsKey([string]$Name) -or $null -eq $Bytes) { return $null }
+    try {
+        if ($null -ne (ConvertFrom-DvStrictJsonBytes $Bytes)) { return $null }
+        $why = Get-DvExportStrictJsonRefusal (ConvertTo-DvText $Bytes)
+        if ($null -eq $why) { $why = 'is not one strict JSON object' }
+    }
+    catch { $why = 'is not one strict JSON object' }
+    $family[[string]$Name] -f $why
+}
+
+function Test-DvJsonTextUndecodable {
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r11 (adversary r10 pass 4 A3): $true when $Text is JSON System.Text.Json parses and some member name or string value in it, at any
+    # depth, does not decode as Unicode text (a lone UTF-16 surrogate escape: "\uD800"). $false otherwise, including text that does not parse. Pure; never throws.
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    try { $doc = [System.Text.Json.JsonDocument]::Parse([string]$Text) } catch { return $false }
+    try {
+        $strictText = [Text.UTF8Encoding]::new($false, $true)
+        $pending = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new()
+        $pending.Push($doc.RootElement)
+        while ($pending.Count -gt 0) {
+            $el = $pending.Pop()
+            try {
+                if ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                    foreach ($p in $el.EnumerateObject()) { $pName = $p.Name; if ($null -eq $pName) { return $true }; $null = $strictText.GetByteCount([string]$pName); $pending.Push($p.Value) }
+                }
+                elseif ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) { foreach ($item in $el.EnumerateArray()) { $pending.Push($item) } }
+                elseif ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { $null = $strictText.GetByteCount([string]$el.GetString()) }
+            }
+            catch { return $true }
+        }
+        return $false
+    }
+    finally { $doc.Dispose() }
 }
 
 # EXPORT-RENDER-PIPE-TIMING-2 r2 (fable / opus key3 / sol r7 on 18c52966): ONE line grammar for the three batch.log lines the export reader binds: RENDER_START
@@ -7264,8 +7493,11 @@ function Test-DvExportStageLogRecords {
     $overflow = [System.Collections.Generic.List[string]]::new()
     foreach ($name in $script:ExportRenderedStages) {
         foreach ($f in @($perStage[$name].Keys | Sort-Object { [int64]$_ })) {
-            $why = Get-DvExportTimingProblem $perStage[$name][$f]
-            if ($null -ne $why) { $overflow.Add("stage $name frame $f (the sum of its records) $why") }
+            $why = Get-DvExportTimingProblem $perStageD[$name][$f]   # (EXPORT-CDNG-TOTAL-CONTAINMENT-2 R3b: the EXACT [decimal] sum; the [double] one rounded 86400000.000000001 onto the ceiling)
+            # (r11, adversary r11 pass 5 A6: and it is no SAMPLE: the [double] sum the stage rows and the untimed residual read rounded 86400000.000000001 onto the ceiling and
+            # was published as a mean. The map now holds the exact refused [decimal], which every reader drops as a refused timing (Get-DvExportTimingProblem); the frame stays
+            # present, so the window checks read the record as published)
+            if ($null -ne $why) { $overflow.Add("stage $name frame $f (the sum of its records) $why"); $perStage[$name][$f] = $perStageD[$name][$f] }
         }
     }
     if ($overflow.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($overflow.Count) accumulated per-frame stage timing(s) do not conform (first: $($overflow[0]))") }
@@ -7389,6 +7621,8 @@ function Get-DvExportEvidence {
         try { $manifest = $OutputManifestText | ConvertFrom-Json -NoEnumerate -ErrorAction Stop; $parsed = $true } catch { $problems.Add('EXPORT_OUTPUT_MISMATCH: output-manifest.json does not parse') }
         # adversary r1 A2: JSON null (or an array, a scalar) parses without an exception and is no manifest
         if ($parsed -and $manifest -isnot [System.Management.Automation.PSCustomObject]) { $problems.Add('EXPORT_OUTPUT_MISMATCH: output-manifest.json is not one JSON object'); $manifest = $null }
+        # EXPORT-CDNG-TOTAL-CONTAINMENT-2 R2 (adversary A5): the strict reader too, on the same text: a manifest naming count twice was read as its last count
+        if ($null -ne $manifest) { $strictWhy = Get-DvExportStrictJsonRefusal $OutputManifestText; if ($null -ne $strictWhy) { $problems.Add("EXPORT_OUTPUT_MISMATCH: output-manifest.json $strictWhy, so the manifest is not read"); $manifest = $null } }
         if ($null -ne $manifest) {
             $count = Get-DvExportInt64 (Get-DvProp $manifest 'count'); $bytes = Get-DvExportInt64 (Get-DvProp $manifest 'totalBytes')
             $kind = [string](Get-DvProp $manifest 'kind'); $wantKind = $(if ($Format -ceq 'prores') { 'mov' } else { 'dng' })
@@ -7427,8 +7661,17 @@ function Get-DvExportEvidence {
         if ([string]::IsNullOrEmpty($ProfileText)) { $problems.Add('EXPORT_PROFILE_ABSENT: export-profile.json is absent') }
         else {
             $parsed = $false
-            try { $profile = $ProfileText | ConvertFrom-Json -NoEnumerate -ErrorAction Stop; $parsed = $true } catch { $problems.Add('EXPORT_PROFILE_ABSENT: export-profile.json does not parse') }
+            # (r10, adversary r10 A4: ConvertFrom-Json throws on two members whose names differ only by case; that is a member named twice, the record refusal the
+            # strict reader gives, not an absent profile)
+            try { $profile = $ProfileText | ConvertFrom-Json -NoEnumerate -ErrorAction Stop; $parsed = $true }
+            catch {
+                $strictWhy = Get-DvExportStrictJsonRefusal $ProfileText
+                if ($null -ne $strictWhy -and $strictWhy.StartsWith('names a member twice', [StringComparison]::Ordinal)) { $problems.Add("EXPORT_RECORD_INVALID: export-profile.json $strictWhy, so the record is not read") }
+                else { $problems.Add('EXPORT_PROFILE_ABSENT: export-profile.json does not parse') }
+            }
             if ($parsed -and $profile -isnot [System.Management.Automation.PSCustomObject]) { $problems.Add('EXPORT_PROFILE_ABSENT: export-profile.json is not one JSON object'); $profile = $null }
+            # EXPORT-CDNG-TOTAL-CONTAINMENT-2 R2 (adversary A5): the strict reader too, on the same text, so a frame that names a timing twice is not read as its last value
+            if ($null -ne $profile) { $strictWhy = Get-DvExportStrictJsonRefusal $ProfileText; if ($null -ne $strictWhy) { $problems.Add("EXPORT_RECORD_INVALID: export-profile.json $strictWhy, so the record is not read"); $profile = $null } }
             if ($null -ne $profile -and [string](Get-DvProp $profile 'schema') -cne 'mlvapp.export_stage_profile.v1') { $problems.Add('EXPORT_PROFILE_ABSENT: export-profile.json is not an mlvapp.export_stage_profile.v1 document'); $profile = $null }
         }
         if ($null -ne $profile) {
@@ -7436,7 +7679,7 @@ function Get-DvExportEvidence {
             if ([string]::IsNullOrEmpty($ExpectedBuildId)) { $problems.Add('EXPORT_PROFILE_FOREIGN: no expected build id (the job summary names no sourceCommit), so export-profile.json cannot be bound to the build the job ran') }
             elseif ([string](Get-DvProp $profile 'build_id') -cne $ExpectedBuildId) { $problems.Add('EXPORT_PROFILE_FOREIGN: export-profile.json build_id is not the build the job ran') }
             # r7: ONE schema (Test-DvExportCdngProfileRecords) validates the container, every frame record, every timing and the frame windows before anything is counted
-            $records = Test-DvExportCdngProfileRecords -Profile $profile
+            $records = Test-DvExportCdngProfileRecords -Profile $profile -ProfileText $ProfileText   # (R3a: the same text, for the writer's number form)
             foreach ($p in $records.problems) { $problems.Add($p) }
             $rows = @($records.rows); $ok = @($records.ok)
             $m.profileFramesSucceeded = [int64]$ok.Count
@@ -7512,6 +7755,12 @@ function Get-DvExportEvidence {
     }
     else {
         $m.profileFramesSucceeded = $null; $m['profileFramesSucceededCouldNotCheck'] = 'a ProRes export is timed by the stage-timing log, not the export stage profiler'
+        # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r11 (adversary r10 pass 4 A2): the profile times no ProRes stage, but a PUBLISHED export-profile.json is a hashed JSON document of
+        # this leg, held to the one strict reader like summary.json and output-manifest.json whatever the format: {"frames":[],"frames":[]} on a ProRes leg kept PASS
+        if (-not [string]::IsNullOrEmpty($ProfileText)) {
+            $strictWhy = Get-DvExportStrictJsonRefusal $ProfileText
+            if ($null -ne $strictWhy) { $problems.Add("EXPORT_RECORD_INVALID: export-profile.json $strictWhy, so the record is not read") }
+        }
         $buildClass = $RenderPipeBuildClass.ToLowerInvariant()   # (r2 fix 1, advisory A9: ValidateSet admits any case, so DERIVE derives too)
         if ($buildClass -ceq 'derive') { $buildClass = Get-DvRenderPipeBuildClass -BuildId $ExpectedBuildId }
         # EXPORT-RENDER-PIPE-TIMING-1: the clip's dual-ISO class and renderPipeTimed are read from the stage log below; a log from an older build (or no log) leaves each
@@ -7843,18 +8092,26 @@ function Test-DvExportReceiptValid {
     $evidence = Get-DvProp $Receipt 'evidence'
     $dir = $(if (-not [string]::IsNullOrWhiteSpace($EvidenceDir)) { $EvidenceDir } else { [string](Get-DvProp $evidence 'localEvidenceDir') })
     $texts = @{}; $umRun = $null; $files = $null   # (adversary r1 A3: $files is read below even when the evidence directory is absent)
+    $notUtf8 = @{}   # (r11, adversary r10 pass 4 A1: the listed documents refused as not UTF-8; their replaced text is never read)
     if ([string]::IsNullOrWhiteSpace($dir) -or -not (Test-Path -LiteralPath $dir -PathType Container)) { $Incomplete.Add('EVIDENCE_ABSENT: the local evidence directory the receipt names is not present') }
     else {
         $umClaim = [string](Get-DvProp $evidence 'umRunJsonSha256')
         $umFile = Join-Path $dir 'um-run.json'
         if ($umClaim -cnotmatch '^[0-9a-f]{64}$' -or -not (Test-Path -LiteralPath $umFile -PathType Leaf)) { $Incomplete.Add('EVIDENCE_ABSENT: um-run.json (evidence.umRunJsonSha256) is not in the evidence') }
-        elseif ((Get-DvSha256OfFile $umFile) -cne $umClaim) { $Invalid.Add('EVIDENCE_HASH_MISMATCH: um-run.json does not hash to the sha256 the receipt claims') }
         else {
-            $parsed = $false
-            try { $umRun = (ConvertTo-DvText ([IO.File]::ReadAllBytes($umFile))) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop; $parsed = $true } catch { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json is not valid JSON') }
-            # adversary r1 A2: JSON null parses without an exception and is no um-run record
-            if ($parsed -and $umRun -isnot [System.Management.Automation.PSCustomObject]) { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json is not one JSON object'); $umRun = $null }
-            if ($null -ne $umRun -and [string](Get-DvProp $umRun 'schema') -cne $script:UmRunSchema) { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json is not a dual-venue um-run record'); $umRun = $null }
+            # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r10 (fable r9 B1, opus key3 INV-2, sol r9 A2 note): ONE read, outside any catch. The file was hashed by one read and
+            # parsed from a second read inside a catch-all, so a file locked or removed between the two was typed INVALID 'not valid JSON' and the writer ended the
+            # leg INVALID. The hash and the parse are now of the same bytes (no window between them), and a read that fails reaches the validator's guard:
+            # INCOMPLETE EVIDENCE_UNREADABLE, so the writer ends the leg UNRESOLVED. The catch below covers the parse only.
+            $umBytes = [IO.File]::ReadAllBytes($umFile)
+            if ((Get-DvSha256OfBytes $umBytes) -cne $umClaim) { $Invalid.Add('EVIDENCE_HASH_MISMATCH: um-run.json does not hash to the sha256 the receipt claims') }
+            else {
+                $parsed = $false
+                try { $umRun = (ConvertTo-DvText $umBytes) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop; $parsed = $true } catch { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json is not valid JSON') }
+                # adversary r1 A2: JSON null parses without an exception and is no um-run record
+                if ($parsed -and $umRun -isnot [System.Management.Automation.PSCustomObject]) { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json is not one JSON object'); $umRun = $null }
+                if ($null -ne $umRun -and [string](Get-DvProp $umRun 'schema') -cne $script:UmRunSchema) { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json is not a dual-venue um-run record'); $umRun = $null }
+            }
         }
         $files = Get-DvProp $exportBlock 'files'
         if ($null -eq $files) { $Incomplete.Add('EVIDENCE_ABSENT: export.files lists no published file') }
@@ -7866,6 +8123,13 @@ function Test-DvExportReceiptValid {
                 if ($claim -cnotmatch '^[0-9a-f]{64}$' -or -not (Test-Path -LiteralPath $file -PathType Leaf)) { $Incomplete.Add("EVIDENCE_ABSENT: export/$name is not in the evidence"); continue }
                 $b = [IO.File]::ReadAllBytes($file)
                 if ((Get-DvSha256OfBytes $b) -cne $claim) { $Invalid.Add("EVIDENCE_HASH_MISMATCH: export/$name does not hash to the sha256 the receipt claims"); continue }
+                # r10 (adversary r10 A3): the hashed BYTES of a JSON document must be UTF-8; the text below replaces a byte that is not, and the writer refuses the same bytes
+                # (r11, adversary r10 pass 4 A1: and it is NOT read: its replaced text added EXPORT_SUMMARY_MISMATCH reasons from bytes this line had refused)
+                if (Test-DvExportJsonNotUtf8 -Name $name -Bytes $b) { $Invalid.Add("EVIDENCE_UNPARSABLE: export/$name is not UTF-8 text, so it is not read"); $notUtf8[$name] = $true; continue }
+                # (r11, adversary r11 pass 5 A1 / A3: the published profile and manifest are judged as the bytes they are, whatever the job's result: a refusal is INVALID even
+                # beside a failure terminal, which the re-derivation below would accept as FAIL, and an empty one is no 'absent' document)
+                $docWhy = Get-DvExportDocumentRefusal -Name $name -Bytes $b
+                if ($null -ne $docWhy) { $Invalid.Add($docWhy) }
                 $texts[$name] = ConvertTo-DvText $b
             }
         }
@@ -7875,8 +8139,10 @@ function Test-DvExportReceiptValid {
         $parsed = $false
         try { $summary = $texts['summary.json'] | ConvertFrom-Json -NoEnumerate -ErrorAction Stop; $parsed = $true } catch { $Invalid.Add('EVIDENCE_UNPARSABLE: export/summary.json is not valid JSON') }
         if ($parsed -and $summary -isnot [System.Management.Automation.PSCustomObject]) { $Invalid.Add('EVIDENCE_UNPARSABLE: export/summary.json is not one JSON object'); $summary = $null }
+        # EXPORT-CDNG-TOTAL-CONTAINMENT-2 R2 (adversary A5): the strict reader too, on the same text: a summary naming venue twice was bound by its last venue
+        if ($null -ne $summary) { $strictWhy = Get-DvExportStrictJsonRefusal $texts['summary.json']; if ($null -ne $strictWhy) { $Invalid.Add("EVIDENCE_UNPARSABLE: export/summary.json $strictWhy, so it is not read"); $summary = $null } }
     }
-    elseif ($null -ne $files) { $Incomplete.Add('EVIDENCE_ABSENT: export/summary.json is not listed in export.files') }
+    elseif ($null -ne $files -and -not $notUtf8.ContainsKey('summary.json')) { $Incomplete.Add('EVIDENCE_ABSENT: export/summary.json is not listed in export.files') }
     if ($null -ne $summary -and $null -ne $specExport) {
         $venueName = [string](Get-DvProp (Get-DvProp $Receipt 'venue') 'name')
         foreach ($pair in @(@('schema', 'export-stage-job.v1'), @('legType', 'export'), @('format', [string](Get-DvProp $specExport 'format')), @('clipId', [string](Get-DvProp $subject 'clipId')), @('backend', 'cpu'),
@@ -7924,6 +8190,28 @@ function Test-DvExportReceiptValid {
     [pscustomobject]@{ valid = ($status -in @('VERIFIED', 'VERIFIED_OFFLINE_TEST')); status = $status; reasons = $reasons; unbound = $Unbound; evidenceDir = $dir; legType = 'export' }
 }
 
+# EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4 fix 1 (adversary A1 on 29866a79): Test-DvReceiptValid's evidence I/O guard is held while its body runs. Module-private, so no caller
+# can switch the guard off; initialised here because this module runs Set-StrictMode -Version Latest.
+$script:DvReceiptValidGuardHeld = $false
+
+# EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4 fix 1 (adversary A4 on 29866a79): the first quoted absolute path (drive or UNC) in a .NET I/O message, read from the RAW message so
+# a double space survives, and closed only by a quote that ends the quoted span (followed by whitespace, punctuation or the end), so an apostrophe inside the path
+# that is followed by a letter (C:\evidence\owner's clip\...) does not cut it; one followed by a space (C:\evidence\owner' notes\...) still ends the path there
+# (sol r9 finding 1, successor EVIDENCE-UNREADABLE-PATH-SHAPE-1). '(validator)' when the message quotes no path. The validator's guard and Write-DvReceipt's catch share it.
+function Get-DvQuotedPathInMessage([string]$Message) {
+    $m = [regex]::Match([string]$Message, '''((?:[A-Za-z]:\\|\\\\).+?)''(?=[\s.,:;)"]|$)')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return '(validator)'
+}
+
+# EXPORT-CDNG-TOTAL-CONTAINMENT-2 r7 (hosted CI on 25ea52c3): the EXPANDED spelling of an absolute path, so an 8.3 short form (C:\Users\RUNNER~1\...) and the long
+# form .NET quotes in its I/O message (C:\Users\runneradmin\...) compare equal. [IO.Path]::GetFullPath expands each short component that exists. A text that is not an
+# absolute path ('(validator)'), or one GetFullPath refuses, is returned unchanged.
+function Get-DvExpandedPath([string]$Path) {
+    if (-not ($Path -match '^(?:[A-Za-z]:[\\/]|\\\\)')) { return $Path }
+    try { return [IO.Path]::GetFullPath($Path) } catch { return $Path }
+}
+
 function Test-DvReceiptValid {
     <#
     .SYNOPSIS
@@ -7959,6 +8247,41 @@ function Test-DvReceiptValid {
     # a non-object root, a walk that threw): the marker follows the parsed object alone. In every unreadable case the receipt is INVALID with DISPLAY_PATH_TEXT_UNREADABLE. The file readers
     # (Invoke-VenueBaseline, New-VenueSheetPair, New-VenueFlavorPair) and Write-DvReceipt pass it; a caller that omits it is judged on the parsed object, as before.
     param([Parameter(Mandatory)]$Receipt, [string]$RepoRoot = '', [string]$EvidenceDir = '', [switch]$AllowOfflineTestMode, [byte[]]$OfflineLegSpecBytes = $null, [AllowNull()][AllowEmptyString()][string]$ReceiptText = '')
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4 (R4, adversary A7): an evidence read that throws must never escape the validator. Every read below (summary.json, the manifest, the
+    # result, the log, um-run.json, export/<name>, the paired stills and Get-DvPairedSeekVerdict's re-read of them, the contact frames, the sheet, ...) runs under this ONE
+    # guard: an I/O failure (a file held with FileShare.None, one removed after Test-Path, access denied, a listed directory removed after its Test-Path) ends the call
+    # as a typed INCOMPLETE verdict, EVIDENCE_UNREADABLE. No read sits inside a local catch that types its failure as anything but unreadable (r10: um-run.json was
+    # hashed, then re-read inside a parse catch that typed a failed re-read INVALID; it is now read once), and each directory listing runs with -ErrorAction Stop
+    # whatever the caller's preference (r10).
+    # evidenceUnreadable keeps the path and the .NET message, and Write-DvReceipt re-throws them as DVE_EVIDENCE_VALIDATION_IO|<path>|<reason>, so the writer still ends
+    # the leg UNRESOLVED (CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r5). The validator's own DVE_TAIL_VISUAL_UNREADABLE throw is typed the same way (its pinned text and the
+    # writer's tag are unchanged). Any other throw (a defect, an injected failure) is not an unreadable file and still escapes.
+    # PowerShell wraps a .NET method's exception (MethodInvocationException), so the guard walks the chain rather than trusting a typed catch clause.
+    # r4 fix 1 (adversary A1 on 29866a79): the re-entry state is MODULE-PRIVATE ($script:DvReceiptValidGuardHeld), never a parameter a caller could pass to switch the
+    # guard off, and the finally releases it whatever the inner call did (a call after an escaping throw is guarded again).
+    if (-not $script:DvReceiptValidGuardHeld) {
+        $script:DvReceiptValidGuardHeld = $true
+        try { return (Test-DvReceiptValid @PSBoundParameters) }
+        catch {
+            $ioError = $null
+            # r10 (fable r9 B2): a provider's not-found error (Get-ChildItem of a directory removed after its Test-Path) is ItemNotFoundException, not an IOException;
+            # it is an unreadable evidence path too. (.NET's FileNotFoundException and DirectoryNotFoundException are IOExceptions already.)
+            for ($e = $_.Exception; $null -ne $e; $e = $e.InnerException) { if ($e -is [System.IO.IOException] -or $e -is [System.UnauthorizedAccessException] -or $e -is [System.Management.Automation.ItemNotFoundException]) { $ioError = $e; break } }
+            # the validator's own DVE_TAIL_VISUAL_UNREADABLE throw (app-visual.json or a tail still could not be re-read) is an unreadable evidence file too; its text is pinned
+            $ioType = $(if ($null -ne $ioError) { $ioError.GetType().Name } elseif (([string]$_.Exception.Message).StartsWith('DVE_TAIL_VISUAL_UNREADABLE the post-close tail evidence ', [StringComparison]::Ordinal)) { 'DVE_TAIL_VISUAL_UNREADABLE' } else { $null })
+            if ($null -eq $ioType) { throw }
+            $ioReason = ([string]$_.Exception.Message) -replace '\s+', ' '
+            $ioWhere = Get-DvQuotedPathInMessage ([string]$_.Exception.Message)   # r4 fix 1 (A4): from the RAW message, before whitespace is collapsed
+            $ioRoot = $(if ($EvidenceDir) { $EvidenceDir } else { [string](Get-DvProp (Get-DvProp $Receipt 'evidence') 'localEvidenceDir') })
+            # r7: the root and the quoted path are both EXPANDED before the cut. A caller may spell the root by its 8.3 short form, while .NET quotes the long form.
+            $ioRoot = $(if ($ioRoot) { (Get-DvExpandedPath $ioRoot).TrimEnd('\', '/') } else { '' })
+            $ioWhereFull = Get-DvExpandedPath $ioWhere
+            $ioShown = $(if ($ioRoot -and $ioWhereFull.StartsWith($ioRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { $ioWhereFull.Substring($ioRoot.Length + 1) } else { $ioWhere })
+            return [pscustomobject]@{ valid = $false; status = 'INCOMPLETE'; reasons = @("EVIDENCE_UNREADABLE: $ioShown could not be read ($ioType)"); unbound = @()
+                evidenceUnreadable = [pscustomobject]@{ path = $ioWhere; reason = $ioReason } }
+        }
+        finally { $script:DvReceiptValidGuardHeld = $false }
+    }
     $incomplete = [System.Collections.Generic.List[string]]::new()
     $invalid = [System.Collections.Generic.List[string]]::new()
     $outcome = [string](Get-DvProp $Receipt 'outcome')
@@ -8024,7 +8347,10 @@ function Test-DvReceiptValid {
                     if ($prefix -cne '' -and -not $lineSha.StartsWith($prefix, [StringComparison]::Ordinal)) { $invalid.Add('CONSENT_LINE_MISMATCH: admission.consentSha256Prefix is not the prefix of admission.ownerLineSha256') }
                     $ownRecords = @($consent.records | Where-Object { [string]$_.venue -ceq $venueName -and [string]$_.clipId -ceq $clipId })
                     if ($consentKind -ceq 'blanket') {
-                        $ownBlankets = @(@(Get-DvProp $consent 'blankets') | Where-Object { $null -ne $_ -and [string]$_.ownerSentenceSha256 -ceq $lineSha -and [string]$_.recordedBy -ceq 'owner' -and [string]$_.writtenBy -ceq 'owner' })
+                        # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r5: Get-DvProp returns the list WHOLE (`return ,`), so @(Get-DvProp ...) was ONE element, the list itself: an empty list made
+                        # `$_.ownerSentenceSha256` a StrictMode throw (fatal under the r4 guard's try) and two blankets read as one joined string. The assignment unrolls it once.
+                        $blanketList = Get-DvProp $consent 'blankets'
+                        $ownBlankets = @(@($blanketList) | Where-Object { $null -ne $_ -and [string](Get-DvProp $_ 'ownerSentenceSha256') -ceq $lineSha -and [string](Get-DvProp $_ 'recordedBy') -ceq 'owner' -and [string](Get-DvProp $_ 'writtenBy') -ceq 'owner' })
                         if ($ownBlankets.Count -eq 0) { $invalid.Add('CONSENT_NOT_IN_BLOB: the committed consent blob holds no owner blanket record whose sentence sha256 equals admission.ownerLineSha256') }
                     }
                     elseif ($ownRecords.Count -eq 0) { $invalid.Add('CONSENT_NOT_IN_BLOB: the committed consent blob holds no owner record for this venue and clip id') }
@@ -8065,7 +8391,7 @@ function Test-DvReceiptValid {
                         $nowBlob = Get-DvBlobById -RepoRoot $RepoRoot -BlobSha $nowId
                         $now = $(if ($nowBlob.ok) { Read-DvClipConsent -Text $nowBlob.text -Table $table } else { $null })
                         if ($null -ne $now -and $now.ok) {
-                            if ([string](Get-DvProp $admission 'consentKind') -ceq 'blanket') { $stillConsented = (@(@(Get-DvProp $now 'blankets') | Where-Object { $null -ne $_ -and [string]$_.ownerSentenceSha256 -ceq $lineSha -and [string]$_.recordedBy -ceq 'owner' }).Count -gt 0) }
+                            if ([string](Get-DvProp $admission 'consentKind') -ceq 'blanket') { $nowBlankets = Get-DvProp $now 'blankets'; $stillConsented = (@(@($nowBlankets) | Where-Object { $null -ne $_ -and [string](Get-DvProp $_ 'ownerSentenceSha256') -ceq $lineSha -and [string](Get-DvProp $_ 'recordedBy') -ceq 'owner' }).Count -gt 0) }   # (r5: unrolled once, as above)
                             else { $stillConsented = (@($now.records | Where-Object { [string]$_.venue -ceq $venueName -and [string]$_.clipId -ceq $clipId -and [string]$_.ownerLineSha256 -ceq $lineSha -and [string]$_.recordedBy -ceq 'owner' }).Count -gt 0) }
                         }
                     }
@@ -9174,16 +9500,24 @@ function ConvertFrom-DvStrictJsonBytes {
             if ($doc.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return $null }
             $pending = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new()
             $pending.Push($doc.RootElement)
+            # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r11 (adversary r10 pass 4 A3): every member name and every string VALUE, at any depth, is decoded as text. "\uD800" (a lone
+            # UTF-16 surrogate escape) is ASCII and System.Text.Json parses it, but it is no Unicode text: GetString() throws, and ConvertFrom-Json read it as U+FFFD.
+            # PowerShell turns the throwing JsonProperty.Name getter into $null, so a $null name is refused too; the strict encoder refuses any lone surrogate left.
+            $strictText = [Text.UTF8Encoding]::new($false, $true)
             while ($pending.Count -gt 0) {
                 $el = $pending.Pop()
                 if ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
                     $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
                     foreach ($p in $el.EnumerateObject()) {
-                        if (-not $names.Add($p.Name)) { return $null }
+                        $pName = $p.Name
+                        if ($null -eq $pName) { return $null }
+                        $null = $strictText.GetByteCount([string]$pName)
+                        if (-not $names.Add($pName)) { return $null }
                         $pending.Push($p.Value)
                     }
                 }
                 elseif ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) { foreach ($item in $el.EnumerateArray()) { $pending.Push($item) } }
+                elseif ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { $null = $strictText.GetByteCount([string]$el.GetString()) }
             }
         }
         finally { $doc.Dispose() }
@@ -10020,9 +10354,13 @@ function Write-DvReceipt {
         try { $validity = Test-DvReceiptValid -Receipt $Receipt -RepoRoot $RepoRoot -AllowOfflineTestMode:$OfflineTestMode -OfflineLegSpecBytes $(if ($OfflineTestMode) { $LegSpecBytes } else { $null }) -ReceiptText $receiptText }
         catch {
             $reason = ([string]$_.Exception.Message) -replace '\s+', ' '
-            $where = $(if ($reason -match "'((?:[A-Za-z]:\\|\\\\)[^']+)'") { $Matches[1] } else { '(validator)' })
+            $where = Get-DvQuotedPathInMessage ([string]$_.Exception.Message)   # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4 fix 1 (A4 sibling): the RAW message, apostrophes kept
             throw [System.Management.Automation.RuntimeException]::new("DVE_EVIDENCE_VALIDATION_IO|$where|$reason")
         }
+        # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4 (R4): the validator now TYPES an unreadable evidence file (INCOMPLETE, EVIDENCE_UNREADABLE) instead of throwing; the writer
+        # keeps the r5 class, the same DVE_EVIDENCE_VALIDATION_IO|<path>|<reason> it threw before, so the leg ends UNRESOLVED, never INVALID
+        $unreadable = $validity.PSObject.Properties['evidenceUnreadable']
+        if ($null -ne $unreadable -and $null -ne $unreadable.Value) { throw [System.Management.Automation.RuntimeException]::new("DVE_EVIDENCE_VALIDATION_IO|$($unreadable.Value.path)|$($unreadable.Value.reason)") }
         # A production receipt that re-derives is ADVISORY (valid=false, VENUE_ANCHOR_ABSENT): it is written as the local diagnostic record, stamped as such,
         # and no reader treats it as a PASS. Anything that does not re-derive (INVALID / INCOMPLETE) is refused outright.
         if (-not ($validity.valid -or $validity.status -ceq 'ADVISORY')) { throw "DVE_RECEIPT_INVALID a $($Receipt['outcome']) receipt that does not re-derive from committed consent and hashed run evidence is refused ($($validity.status)): $($validity.reasons -join '; ')" }

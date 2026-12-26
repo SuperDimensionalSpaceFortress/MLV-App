@@ -2256,7 +2256,9 @@ function Get-PublishedIdleBound($LeaseBatch) {
     elseif ($null -ne $LeaseBatch -and $null -ne $LeaseBatch.PSObject.Properties['idleSec']) { $present = $true; $v = $LeaseBatch.idleSec }
     if (-not $present) { return [pscustomobject]@{ state = 'ABSENT'; sec = $null; text = 'absent' } }
     if (($v -is [int] -or $v -is [long]) -and $v -gt 0 -and $v -le 86400) { return [pscustomobject]@{ state = 'VALID'; sec = [int]$v; text = [string]$v } }
-    [pscustomobject]@{ state = 'INVALID'; sec = $null; text = $(if ($null -eq $v) { 'null' } else { "$($v.GetType().Name) '$v'" }) }
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 R5: idleSec may be a JSON OBJECT here (nothing above proves it is not one), and {"GetType":null} answers .GetType() with its own member, which
+    # threw "Method invocation failed" out of this reader; the type name is read under a guard, so such a value is INVALID with its text naming a JSON object
+    [pscustomobject]@{ state = 'INVALID'; sec = $null; text = $(if ($null -eq $v) { 'null' } else { "$(try { $v.GetType().Name } catch { 'JSON object' }) '$v'" }) }
 }
 
 function Get-IdleBoundConfigRefusal([int]$IdleSec, [string]$Source) {
