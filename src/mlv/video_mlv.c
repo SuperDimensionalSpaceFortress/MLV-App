@@ -892,22 +892,46 @@ static uint64_t mlv_hash_lut(uint64_t hash, const lut_t * lut)
     return hash;
 }
 
+/* Where the pipeline tests let an edit come in. Only tests/pipeline/pipeline_tests.pro defines the switch. The pointer is
+ * read once: a test may take its function away while another thread is here. */
+#ifdef MLV_RENDER_OVERLAP_TEST_SEAM
+void (*g_mlv_render_overlap_test_seam)(mlvObject_t * video, const char * where) = NULL;
+#define MLV_RENDER_OVERLAP_SEAM(video, where) \
+    do { \
+        void (*const seam)(mlvObject_t *, const char *) = __atomic_load_n(&g_mlv_render_overlap_test_seam, __ATOMIC_ACQUIRE); \
+        if (seam) seam((video), (where)); \
+    } while (0)
+#else
+#define MLV_RENDER_OVERLAP_SEAM(video, where) ((void)0)
+#endif
+
 /* The llrawproc settings scalars, in the order mlv_hash_llrawproc_state has
- * always hashed them (it calls this first, so its value is unchanged). */
-static uint64_t mlv_hash_llrawproc_settings_scalars(uint64_t hash, const llrawprocObject_t * llrawproc)
+ * always hashed them (it calls this first, so its value is unchanged).
+ * The four raw-fix flags are read in one hold of fix_flags_mutex: a cache hit rests on this hash, and read one by one they
+ * can look like a combination that never was. */
+static uint64_t mlv_hash_llrawproc_settings_scalars(uint64_t hash, mlvObject_t * video)
 {
+    const llrawprocObject_t * llrawproc = video->llrawproc;
+    pthread_mutex_lock(&video->fix_flags_mutex);
+    const int focus_pixels = llrawproc->focus_pixels;
+    MLV_RENDER_OVERLAP_SEAM(video, "between-signature-flag-reads");
+    const int bad_pixels = llrawproc->bad_pixels;
+    const int vertical_stripes = llrawproc->vertical_stripes;
+    const int pattern_noise = llrawproc->pattern_noise;
+    pthread_mutex_unlock(&video->fix_flags_mutex);
+
     hash = mlv_hash_bytes(hash, &llrawproc->fix_raw, sizeof(llrawproc->fix_raw));
-    hash = mlv_hash_bytes(hash, &llrawproc->vertical_stripes, sizeof(llrawproc->vertical_stripes));
+    hash = mlv_hash_bytes(hash, &vertical_stripes, sizeof(vertical_stripes));
     hash = mlv_hash_bytes(hash, &llrawproc->compute_stripes, sizeof(llrawproc->compute_stripes));
-    hash = mlv_hash_bytes(hash, &llrawproc->focus_pixels, sizeof(llrawproc->focus_pixels));
+    hash = mlv_hash_bytes(hash, &focus_pixels, sizeof(focus_pixels));
     hash = mlv_hash_bytes(hash, &llrawproc->fpi_method, sizeof(llrawproc->fpi_method));
     hash = mlv_hash_bytes(hash, &llrawproc->fpm_status, sizeof(llrawproc->fpm_status));
-    hash = mlv_hash_bytes(hash, &llrawproc->bad_pixels, sizeof(llrawproc->bad_pixels));
+    hash = mlv_hash_bytes(hash, &bad_pixels, sizeof(bad_pixels));
     hash = mlv_hash_bytes(hash, &llrawproc->bps_method, sizeof(llrawproc->bps_method));
     hash = mlv_hash_bytes(hash, &llrawproc->bpi_method, sizeof(llrawproc->bpi_method));
     hash = mlv_hash_bytes(hash, &llrawproc->bpm_status, sizeof(llrawproc->bpm_status));
     hash = mlv_hash_bytes(hash, &llrawproc->chroma_smooth, sizeof(llrawproc->chroma_smooth));
-    hash = mlv_hash_bytes(hash, &llrawproc->pattern_noise, sizeof(llrawproc->pattern_noise));
+    hash = mlv_hash_bytes(hash, &pattern_noise, sizeof(pattern_noise));
     hash = mlv_hash_bytes(hash, &llrawproc->deflicker_target, sizeof(llrawproc->deflicker_target));
     hash = mlv_hash_bytes(hash, &llrawproc->diso_validity, sizeof(llrawproc->diso_validity));
     hash = mlv_hash_bytes(hash, &llrawproc->dual_iso, sizeof(llrawproc->dual_iso));
@@ -933,14 +957,15 @@ static uint64_t mlv_hash_llrawproc_settings_scalars(uint64_t hash, const llrawpr
     return hash;
 }
 
-static uint64_t mlv_hash_llrawproc_state(uint64_t hash, const llrawprocObject_t * llrawproc)
+static uint64_t mlv_hash_llrawproc_state(uint64_t hash, mlvObject_t * video)
 {
+    const llrawprocObject_t * llrawproc = video->llrawproc;
     if (!llrawproc)
     {
         return mlv_hash_bytes(hash, "", 1);
     }
 
-    hash = mlv_hash_llrawproc_settings_scalars(hash, llrawproc);
+    hash = mlv_hash_llrawproc_settings_scalars(hash, video);
     /* Phase 2C: diso_pattern, diso_ev_correction, diso_black_delta and the
      * dng_* fields are auto-published per frame by Dual ISO recon (see
      * src/mlv/llrawproc/llrawproc.c:llrawproc_publish_worker_results) and
@@ -991,7 +1016,7 @@ uint64_t getMlvLlrawprocSettingsFingerprint(mlvObject_t * video)
         return mlv_hash_bytes(hash, "", 1);
     }
     pthread_mutex_lock(&video->llrawproc_mutex);
-    hash = mlv_hash_llrawproc_settings_scalars(hash, llrawproc);
+    hash = mlv_hash_llrawproc_settings_scalars(hash, video);
     /* r3 (fable r2 H1): the dual-ISO pattern and exposure matching are recon
      * inputs (manual EV, black delta and pattern; dualiso.c uses any value other
      * than 1 / -1 as given). The processed-frame cache key leaves them out because
@@ -1123,7 +1148,7 @@ static uint64_t mlv_processed_frame_state_signature_with_scale(mlvObject_t * vid
     hash = mlv_hash_bytes(hash, &video->ca_blue, sizeof(video->ca_blue));
     hash = mlv_hash_bytes(hash, &video->RAWI.raw_info.black_level, sizeof(video->RAWI.raw_info.black_level));
     hash = mlv_hash_bytes(hash, &video->RAWI.raw_info.white_level, sizeof(video->RAWI.raw_info.white_level));
-    hash = mlv_hash_llrawproc_state(hash, video->llrawproc);
+    hash = mlv_hash_llrawproc_state(hash, video);
 
     if (!processing)
     {
@@ -1304,7 +1329,7 @@ static uint64_t mlv_render_mutable_state_fingerprint(mlvObject_t * video)
     }
     hash = mlv_hash_bytes(hash, &video->RAWI.raw_info.black_level, sizeof(video->RAWI.raw_info.black_level));
     hash = mlv_hash_bytes(hash, &video->RAWI.raw_info.white_level, sizeof(video->RAWI.raw_info.white_level));
-    hash = mlv_hash_llrawproc_state(hash, video->llrawproc);
+    hash = mlv_hash_llrawproc_state(hash, video);
     processingObject_t * processing = mlv_effective_processing(video);
     if (processing)
     {
@@ -1328,14 +1353,14 @@ uint64_t mlv_receipt_fix_flag_changes(const mlvObject_t * video)
     return __atomic_load_n(&video->llrawproc->fix_flag_changes, __ATOMIC_ACQUIRE);
 }
 
-/* Where the pipeline tests let an edit come in. Only tests/pipeline/pipeline_tests.pro defines the switch. */
-#ifdef MLV_RENDER_OVERLAP_TEST_SEAM
-void (*g_mlv_render_overlap_test_seam)(mlvObject_t * video, const char * where) = NULL;
-#define MLV_RENDER_OVERLAP_SEAM(video, where) \
-    do { if (g_mlv_render_overlap_test_seam) g_mlv_render_overlap_test_seam((video), (where)); } while (0)
-#else
-#define MLV_RENDER_OVERLAP_SEAM(video, where) ((void)0)
-#endif
+/* Every step that compares the count and then keeps a picture takes fix_flags_mutex here. The tests' pause point is part of
+ * taking the lock, so a comparison that is made before it leaves a gap that they see. */
+static void mlv_lock_fix_flags_to_keep(mlvObject_t * video, const char * where)
+{
+    (void)where;
+    MLV_RENDER_OVERLAP_SEAM(video, where);
+    pthread_mutex_lock(&video->fix_flags_mutex);
+}
 
 /* For a returned 8-bit picture that is not cached: the frame's consumers read these fields after the render. */
 static void mlv_note_processed_frame_8bit_not_cached(mlvObject_t * video)
@@ -2201,7 +2226,7 @@ static uint16_t * mlv_prepare_processed_frame_16bit_cache(mlvObject_t * video,
  * the render's entry. A setter comes before the check, or after the entry is there for the app to invalidate. */
 static void mlv_publish_16bit_entry_unless_edited(mlvObject_t * video, int slot, uint64_t entryFixChanges)
 {
-    pthread_mutex_lock(&video->fix_flags_mutex);
+    mlv_lock_fix_flags_to_keep(video, slot >= 0 ? "lock-16bit-ring-store" : "lock-16bit-exact-store");
     const int unedited = mlv_receipt_fix_flag_changes(video) == entryFixChanges;
     MLV_RENDER_OVERLAP_SEAM(video, slot >= 0 ? "in-16bit-ring-store" : "in-16bit-exact-store");
     if (slot >= 0)
@@ -2569,7 +2594,7 @@ static int mlv_store_processed_frame_8bit_cache_locked_with_scale(mlvObject_t * 
     video->processed_8bit_cache_prefetched[slot] = prefetched != 0;
     video->processed_8bit_cache_generation[slot] = video->processed8_prefetch_generation;
 
-    pthread_mutex_lock(&video->fix_flags_mutex);
+    mlv_lock_fix_flags_to_keep(video, "lock-8bit-store");
     const int unedited = mlv_receipt_fix_flag_changes(video) == entryFixChanges;
     MLV_RENDER_OVERLAP_SEAM(video, "in-8bit-store");
     if (unedited)
@@ -8032,9 +8057,11 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
     pthread_mutex_lock(&video->g_mutexFind);
     int cache_window_active = mlv_frame_in_cache_window(video, frameIndex);
     cache_state = video->cached_frames[frameIndex];
+    /* The app clears this entry after an edit, but a request can come in between. So the entry carries its count. */
     if (cache_state == MLV_FRAME_NOT_CACHED
         && video->current_cached_frame_active
-        && video->current_cached_frame == frameIndex)
+        && video->current_cached_frame == frameIndex
+        && video->current_cached_frame_fix_flag_changes == mlv_receipt_fix_flag_changes(video))
     {
         memcpy(outputFrame, video->rgb_raw_current_frame, frame_size);
         copied_from_cache = 1;
@@ -8100,6 +8127,8 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
     /* The debayered-frame total contains this call's own decode and llrawproc, as every sibling route's does
      * (RenderFrameThread subtracts the raw and llrawproc records to get debayer_exclusive_ms). */
     const double debayer_start = mlv_stage_timing_now();
+    const uint64_t entry_fix_changes = mlv_receipt_fix_flag_changes(video);
+    MLV_RENDER_OVERLAP_SEAM(video, "debayered-decode");
     const int decoded = get_mlv_raw_frame_debayered_with_status(
         video, frameIndex, raw_frame, current_frame, doesMlvAlwaysUseAmaze(video));
     g_mlv_last_debayered_frame_ms = (mlv_stage_timing_now() - debayer_start) * 1000.0;
@@ -8112,11 +8141,17 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
         pthread_mutex_unlock(&video->g_mutexFind);
         return 0;
     }
+    MLV_RENDER_OVERLAP_SEAM(video, "before-debayered-store");
     pthread_mutex_lock(&video->g_mutexFind);
     memcpy(outputFrame, video->rgb_raw_current_frame, frame_size);
-    video->current_cached_frame_active = 1;
     video->current_cached_frame = frameIndex;
+    video->current_cached_frame_fix_flag_changes = entry_fix_changes;
+    /* An edit since the count was sampled may be in this picture or not: the caller gets it, but it is not kept. */
+    mlv_lock_fix_flags_to_keep(video, "lock-debayered-store");
+    video->current_cached_frame_active = mlv_receipt_fix_flag_changes(video) == entry_fix_changes;
+    pthread_mutex_unlock(&video->fix_flags_mutex);
     pthread_mutex_unlock(&video->g_mutexFind);
+    MLV_RENDER_OVERLAP_SEAM(video, "after-debayered-store");
     return 1;
 }
 

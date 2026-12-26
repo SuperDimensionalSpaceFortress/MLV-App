@@ -46,6 +46,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -238,25 +239,78 @@ struct ScopedWindowHook
     ~ScopedWindowHook() { mlvSetLlrawprocStageGroupWriteHookForTest(nullptr, nullptr); }
 };
 
-// Calls `action` once, the first time a render comes to the seam called `where`.
+// What the seams of video_mlv.c call. They only ever hold SeamGate::enter, which outlives everything. detach() takes the
+// row's callback away and returns when no thread is inside it any more, so a read-ahead worker that comes late finds nothing.
+class SeamGate
+{
+public:
+    using Callback = std::function<void(mlvObject_t *, const char *)>;
+
+    static void enter(mlvObject_t * video, const char * where)
+    {
+        std::shared_ptr<const Callback> callback;
+        {
+            std::lock_guard<std::mutex> lock(s_mutex);
+            if (!s_callback) return;
+            callback = s_callback;
+            ++s_inside;
+        }
+        (*callback)(video, where);   // without the mutex: an edit in here comes to the seam of the setters
+        std::lock_guard<std::mutex> lock(s_mutex);
+        ++s_calls;
+        --s_inside;
+        s_cv.notify_all();
+    }
+    static void attach(Callback callback)
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        s_callback = std::make_shared<const Callback>(std::move(callback));
+        __atomic_store_n(&g_mlv_render_overlap_test_seam, &SeamGate::enter, __ATOMIC_RELEASE);
+    }
+    static void detach()
+    {
+        std::unique_lock<std::mutex> lock(s_mutex);
+        s_callback.reset();
+        s_cv.wait(lock, [] { return s_inside == 0; });
+    }
+    static bool attached()
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        return s_callback != nullptr;
+    }
+    static int calls()   // that came through to a callback
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        return s_calls;
+    }
+
+private:
+    static inline std::mutex s_mutex;
+    static inline std::condition_variable s_cv;
+    static inline std::shared_ptr<const Callback> s_callback;
+    static inline int s_inside = 0;
+    static inline int s_calls = 0;
+};
+
+struct ScopedGate
+{
+    explicit ScopedGate(SeamGate::Callback callback) { SeamGate::attach(std::move(callback)); }
+    ~ScopedGate() { SeamGate::detach(); }
+};
+
+// Calls `action` once, the first time a render comes to the seam called `where`. One thread renders while it is there.
 struct ScopedSeam
 {
-    static inline ScopedSeam * active = nullptr;
-    const char * where;
-    std::function<void(mlvObject_t *)> action;
     int fired = 0;
+    ScopedGate gate;   // last, so it is gone first
 
-    ScopedSeam(const char * where_, std::function<void(mlvObject_t *)> action_) : where(where_), action(std::move(action_))
+    ScopedSeam(const char * where, std::function<void(mlvObject_t *)> action)
+        : gate([this, where, action](mlvObject_t * video, const char * at) {
+              if (fired || std::strcmp(at, where) != 0) return;
+              fired = 1;
+              action(video);
+          })
     {
-        active = this;
-        g_mlv_render_overlap_test_seam = &ScopedSeam::run;
-    }
-    ~ScopedSeam() { g_mlv_render_overlap_test_seam = nullptr; }
-    static void run(mlvObject_t * video, const char * at)
-    {
-        if (active->fired || std::strcmp(at, active->where) != 0) return;
-        active->fired = 1;
-        active->action(video);
     }
 };
 
@@ -492,6 +546,13 @@ void rowEditIsNotHiddenByACache(MlvPipelineFixture & fixture, int row, int scale
                + std::to_string(fresh.path));
 }
 
+bool mutexIsFree(pthread_mutex_t * mutex)
+{
+    if (pthread_mutex_trylock(mutex) != 0) return false;
+    pthread_mutex_unlock(mutex);
+    return true;
+}
+
 // An edit as the app makes it: the setter, then the caches are emptied.
 void editFlag(mlvObject_t * video, std::size_t flag, int value)
 {
@@ -499,11 +560,12 @@ void editFlag(mlvObject_t * video, std::size_t flag, int value)
     invalidateMlvProcessedPreviewCache(video);
 }
 
-bool mutexIsFree(pthread_mutex_t * mutex)
+// The same with everything the app empties, the full-size debayered frame too. Where the render holds a lock of the caches, the
+// app would wait to empty them, so there it is the setter alone.
+void editFlagLikeTheWindow(mlvObject_t * video, std::size_t flag, int value)
 {
-    if (pthread_mutex_trylock(mutex) != 0) return false;
-    pthread_mutex_unlock(mutex);
-    return true;
+    kFlagSetters[flag](video, value);
+    if (mutexIsFree(&video->g_mutexFind) && mutexIsFree(&video->processed8_prefetch_mutex)) resetMlvCache(video);
 }
 
 // A setter takes both locks. Row 27 shows that it holds the second one while it writes.
@@ -562,11 +624,16 @@ void rowFlagsAreReadTogether(MlvPipelineFixture & fixture, int row, int scale, i
     writeFlags(video, kAllOff);
 }
 
-// Where the edit of a row comes in: a seam of video_mlv.c, or, without one, right after the reconstruction.
+// Where the edit of a row comes in: a seam of video_mlv.c, or, without one, right after the reconstruction. And what is emptied
+// with it. Emptying everything takes the signature out of an entry that is being stored, so it would hide a store that keeps
+// the picture. The rows right before the lock leave the entry they ask for alone.
+enum class Empties { Everything, Nothing, OnlyTheCurrentFrame };
+
 struct UndoneEdit
 {
     int row;
     const char * seam;
+    Empties empties = Empties::Everything;
 };
 
 // One flag is switched on and back off while a render stands between its lookup and its store. All flags then read as
@@ -582,14 +649,16 @@ void rowsUndoneEditIsNotCached(MlvPipelineFixture & fixture, int scale, Entry en
     const Picture fresh = renderThroughEntry(fixture, asks_again, 0, scale);
     for (const UndoneEdit & place : edits)
     {
-        struct Edit { mlvObject_t * video; std::size_t flag; } edit = { video, flag };
+        struct Edit { mlvObject_t * video; std::size_t flag; Empties empties; } edit = { video, flag, place.empties };
         WindowHook on_and_off;
         on_and_off.owner = std::this_thread::get_id();
         on_and_off.context = &edit;
         on_and_off.action = [](void * context) {
             const Edit * e = static_cast<Edit *>(context);
-            editFlag(e->video, e->flag, 1);
-            editFlag(e->video, e->flag, 0);
+            kFlagSetters[e->flag](e->video, 1);
+            kFlagSetters[e->flag](e->video, 0);
+            if (e->empties == Empties::Everything) invalidateMlvProcessedPreviewCache(e->video);
+            if (e->empties == Empties::OnlyTheCurrentFrame) resetMlvCachedFrame(e->video);
         };
         invalidateMlvProcessedPreviewCache(video);
         if (place.seam)
@@ -843,57 +912,84 @@ void rowReadAheadLooksRightBeforeItsStore(MlvPipelineFixture & fixture, int row,
 // Another thread switches a flag on and back off, with the bare setters, when an 8-bit store of `frame` has compared the
 // count and has not made its entry ready. If the store lets a setter run there, it stands still until the edit is over. If
 // not, the edit waits by itself. Its first write notes whether the setter holds the short lock and whether the entry is ready.
+//
+// The editor thread is there before the hook is, and only finish() ends it. finish() lets no new edit begin, waits for one
+// that did, and takes the hook away when nobody is inside it. After it the results are those of this thread alone.
 struct EditInsideAStore
 {
-    static inline EditInsideAStore * active = nullptr;
     const uint64_t frame;
     const std::thread::id not_on;   // the stores of this thread are left alone
-    std::atomic<bool> came{ false };
-    std::thread editor;
+    bool came = false;
     bool wrote = false;
     bool locked_at_write = false;
     bool ready_at_write = false;
 
-    EditInsideAStore(uint64_t frame_, std::thread::id not_on_) : frame(frame_), not_on(not_on_)
+    EditInsideAStore(mlvObject_t * video, uint64_t frame_, std::thread::id not_on_)
+        : frame(frame_), not_on(not_on_), m_editor([this, video] { editWhenAStoreCame(video); })
     {
-        active = this;
-        g_mlv_render_overlap_test_seam = &EditInsideAStore::run;
+        SeamGate::attach([this](mlvObject_t * edited, const char * at) { run(edited, at); });
     }
     ~EditInsideAStore() { finish(); }
     void finish()
     {
-        if (editor.joinable()) editor.join();
-        g_mlv_render_overlap_test_seam = nullptr;
-    }
-    static void run(mlvObject_t * video, const char * at)
-    {
-        EditInsideAStore & edit = *active;
-        if (std::strcmp(at, "in-8bit-store") == 0)
+        if (!m_editor.joinable()) return;
         {
-            if (std::this_thread::get_id() == edit.not_on || edit.came.exchange(true)) return;
-            const bool open = aSetterCanRun(video);
-            edit.editor = std::thread([video] {
-                llrpSetFocusPixelMode(video, 1);
-                llrpSetFocusPixelMode(video, 0);
-            });
-            if (open) edit.editor.join();
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_closed = true;
+            m_cv.notify_all();
+            m_cv.wait(lock, [this] { return !came || m_done; });
         }
-        else if (std::strcmp(at, "flag-write") == 0 && !edit.wrote)
-        {
-            edit.wrote = true;
-            edit.locked_at_write = !mutexIsFree(&video->fix_flags_mutex);
-            for (int slot = 0; slot < MLV_PROCESSED_8BIT_CACHE_SLOTS; ++slot)
-            {
-                if (video->processed_8bit_cache_active[slot] && video->processed_8bit_cache_state[slot] == 1   // ready
-                    && video->processed_8bit_cache_frame[slot] == edit.frame) edit.ready_at_write = true;
-            }
-        }
+        SeamGate::detach();
+        m_editor.join();
     }
     std::string describe() const
     {
         return "came=" + std::to_string(came ? 1 : 0) + " locked_at_write=" + std::to_string(locked_at_write ? 1 : 0)
              + " ready_at_write=" + std::to_string(ready_at_write ? 1 : 0);
     }
+
+private:
+    void editWhenAStoreCame(mlvObject_t * video)
+    {
+        {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_cv.wait(lock, [this] { return came || m_closed; });
+            if (!came) return;
+        }
+        llrpSetFocusPixelMode(video, 1);
+        llrpSetFocusPixelMode(video, 0);
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_done = true;
+        m_cv.notify_all();
+    }
+    void run(mlvObject_t * video, const char * at)
+    {
+        if (std::strcmp(at, "in-8bit-store") == 0)
+        {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            if (std::this_thread::get_id() == not_on || came || m_closed) return;
+            const bool open = aSetterCanRun(video);   // asked before the editor can take a lock
+            came = true;
+            m_cv.notify_all();
+            if (open) m_cv.wait(lock, [this] { return m_done; });
+        }
+        else if (std::strcmp(at, "flag-write") == 0 && !wrote)   // only the editor sets a flag meanwhile
+        {
+            wrote = true;
+            locked_at_write = !mutexIsFree(&video->fix_flags_mutex);
+            for (int slot = 0; slot < MLV_PROCESSED_8BIT_CACHE_SLOTS; ++slot)
+            {
+                if (video->processed_8bit_cache_active[slot] && video->processed_8bit_cache_state[slot] == 1   // ready
+                    && video->processed_8bit_cache_frame[slot] == frame) ready_at_write = true;
+            }
+        }
+    }
+
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    bool m_closed = false;
+    bool m_done = false;
+    std::thread m_editor;   // last, so it starts when the others are there; assigned once, before anyone can look at it
 };
 
 // Rows 27 to 29: the three 8-bit stores of the thread that renders. The edit comes after the entry is ready, or the next
@@ -905,7 +1001,7 @@ void rowAnEditWaitsForTheStore(MlvPipelineFixture & fixture, int row, int scale,
     invalidateMlvProcessedPreviewCache(video);
     const Picture fresh = renderThroughEntry(fixture, Entry::Rgb8, 0, scale);
     invalidateMlvProcessedPreviewCache(video);
-    EditInsideAStore edit(0, std::thread::id());
+    EditInsideAStore edit(video, 0, std::thread::id());
     renderThroughEntry(fixture, entry, 0, scale);
     edit.finish();
     const bool took_direct8 = getMlvLastProcessed8DirectPathActive() != 0;
@@ -923,7 +1019,18 @@ void rowAnEditWaitsForTheStore(MlvPipelineFixture & fixture, int row, int scale,
                + std::to_string(renders.fired) + " " + describeDifference(again, fresh));
 }
 
-// Row 30: the same for frame 1 in the read-ahead worker, which the request of frame 0 starts.
+// The request of frame 0 starts the read-ahead worker on frame 1, and `edit` waits for its store. When this returns, the hook
+// is gone and nobody is inside it, whatever the worker still does. Returns what went wrong when the worker did not come to
+// rest within `idle_ms`: such a row has not seen what it asks for.
+std::string readAheadWithAnEdit(MlvPipelineFixture & fixture, int scale, uint32_t idle_ms, EditInsideAStore & edit)
+{
+    renderThroughEntry(fixture, Entry::Rgb8, 0, scale);
+    const bool idle = mlvWaitForProcessed8PrefetchIdleForTesting(fixture.video(), idle_ms) != 0;
+    edit.finish();
+    return idle ? std::string() : "setup-failure=read-ahead-not-idle limit_ms=" + std::to_string(idle_ms);
+}
+
+// Row 30: the same for frame 1 in the read-ahead worker.
 void rowAnEditWaitsForTheReadAheadStore(MlvPipelineFixture & fixture, int row, int scale)
 {
     mlvObject_t * video = fixture.video();
@@ -933,10 +1040,16 @@ void rowAnEditWaitsForTheReadAheadStore(MlvPipelineFixture & fixture, int row, i
     const Picture fresh = renderThroughEntry(fixture, Entry::Rgb8, 1, scale);
     invalidateMlvProcessedPreviewCache(video);
     qputenv("MLVAPP_EXPERIMENTAL_PROCESSED8_PREFETCH", "1");
-    EditInsideAStore edit(1, std::this_thread::get_id());
-    renderThroughEntry(fixture, Entry::Rgb8, 0, scale);
-    bool idle = mlvWaitForProcessed8PrefetchIdleForTesting(video, idle_ms) != 0;
-    edit.finish();
+    EditInsideAStore edit(video, 1, std::this_thread::get_id());
+    const std::string failure = readAheadWithAnEdit(fixture, scale, idle_ms, edit);
+    if (!failure.empty())
+    {
+        qputenv("MLVAPP_EXPERIMENTAL_PROCESSED8_PREFETCH", "0");
+        invalidateMlvProcessedPreviewCache(video);
+        report(row, scale, false, failure);
+        return;
+    }
+    bool idle = true;
     const Picture got = renderThroughEntry(fixture, Entry::Rgb8, 1, scale);
     const int prefetched = getMlvLastProcessed8PrefetchHit();
     idle = mlvWaitForProcessed8PrefetchIdleForTesting(video, idle_ms) != 0 && idle;
@@ -984,14 +1097,266 @@ void rowThe16BitStoresHoldTheShortLock(MlvPipelineFixture & fixture, int row, in
     static std::string seen;
     seen.clear();
     invalidateMlvProcessedPreviewCache(fixture.video());
-    g_mlv_render_overlap_test_seam = [](mlvObject_t * video, const char * where) {
-        if (std::strncmp(where, "in-16bit-", 9) != 0) return;
-        seen += std::string(where + 9) + (mutexIsFree(&video->fix_flags_mutex) ? " short=free" : " short=held")
-              + (mutexIsFree(&video->llrawproc_mutex) ? " long=free " : " long=held ");
-    };
-    renderThroughEntry(fixture, Entry::Rgb16, 0, scale);
-    g_mlv_render_overlap_test_seam = nullptr;
+    {
+        const ScopedGate gate([](mlvObject_t * video, const char * where) {
+            if (std::strncmp(where, "in-16bit-", 9) != 0) return;
+            seen += std::string(where + 9) + (mutexIsFree(&video->fix_flags_mutex) ? " short=free" : " short=held")
+                  + (mutexIsFree(&video->llrawproc_mutex) ? " long=free " : " long=held ");
+        });
+        renderThroughEntry(fixture, Entry::Rgb16, 0, scale);
+    }
     report(row, scale, seen == "exact-store short=held long=free ring-store short=held long=free ", seen);
+}
+
+// The places a request comes to from its decode of the full-size frame on, where another thread's edit can come in. The ones
+// inside a hold of the setters' lock are not among them.
+struct RequestPoints
+{
+    const std::thread::id owner = std::this_thread::get_id();
+    std::string edit_at;
+    std::function<void()> edit;
+    std::vector<std::string> seen;
+    int decodes = 0;
+    bool edited = false;
+
+    void reach(const std::string & where)
+    {
+        if (std::this_thread::get_id() != owner) return;
+        if (where == "debayered-decode") ++decodes;
+        if (!decodes || where == "flag-write" || where == "flags-read" || where.rfind("in-", 0) == 0 || where.rfind("between-", 0) == 0) return;
+        if (std::find(seen.begin(), seen.end(), where) == seen.end()) seen.push_back(where);
+        if (where != edit_at || edited) return;
+        edited = true;
+        edit();
+    }
+};
+
+template <typename Render>
+Picture renderWithPoints(RequestPoints & points, const Render & render)
+{
+    WindowHook hook;   // the stage groups are written when the raw repairs are done
+    hook.owner = points.owner;
+    hook.context = &points;
+    hook.action = [](void * context) { static_cast<RequestPoints *>(context)->reach("raw-repaired"); };
+    const ScopedWindowHook window(&hook);
+    const ScopedGate gate([&points](mlvObject_t *, const char * where) { points.reach(where); });
+    return render();
+}
+
+const char * const kFullSizePoints = "debayered-decode raw-repaired before-debayered-store lock-debayered-store "
+                                     "after-debayered-store before-16bit-exact-store lock-16bit-exact-store "
+                                     "before-16bit-ring-store lock-16bit-ring-store before-8bit-store lock-8bit-store ";
+
+// Rows 34 and 35: the playback picture at full size, which keeps the debayered frame as well. One flag changes at one place of
+// a request, and the same frame asked for again has to be decoded again and be the picture of the receipt as it is then. That
+// next request has the edit at the next place, so the requests make a chain through all the places. The first place is the only
+// one before the repairs, so from the second on a request's own edit is not in its picture.
+void rowNoEditIsHiddenByTheFullSizeFrame(MlvPipelineFixture & fixture, int row, ReceiptFlags flags, std::size_t flag,
+                                         bool edit_has_to_show)
+{
+    mlvObject_t * video = fixture.video();
+    const auto render = [&] { return renderThroughEntry(fixture, Entry::Rgb8, 0, 1); };
+    std::array<Picture, 2> fresh;
+    for (const int value : { 1, 0 })
+    {
+        flags[flag] = value;
+        writeFlags(video, flags);
+        resetMlvCache(video);
+        fresh[static_cast<std::size_t>(value)] = render();
+    }
+    RequestPoints unedited;
+    resetMlvCache(video);
+    const bool steady = samePicture(renderWithPoints(unedited, render), fresh[0]);
+    std::string places;
+    for (const std::string & place : unedited.seen) places += place + " ";
+    resetMlvCache(video);
+
+    std::size_t state = 0;
+    int edits = 0;
+    int failed_again = 0;
+    std::string kept;   // the places whose edit the next request did not see
+    std::string previous;
+    std::vector<std::string> requests = unedited.seen;
+    requests.push_back(std::string());   // the last one has no edit of its own
+    for (const std::string & place : requests)
+    {
+        for (int attempt = 0; attempt < 2; ++attempt)
+        {
+            const std::size_t at_start = state;
+            RequestPoints points;
+            points.edit_at = place;
+            points.edit = [&] {
+                state = 1 - state;
+                editFlagLikeTheWindow(video, flag, static_cast<int>(state));
+            };
+            const Picture got = renderWithPoints(points, render);
+            const bool right = points.decodes == 1 && (place == "debayered-decode" || samePicture(got, fresh[at_start]));
+            if (right)
+            {
+                edits += points.edited ? 1 : 0;
+                break;
+            }
+            if (attempt == 0) kept += previous + " ";
+            else ++failed_again;
+            resetMlvCache(video);   // so the place gets its own turn
+        }
+        previous = place;
+    }
+    const bool shows = fresh[0].pixels != fresh[1].pixels;
+    report(row, 1, steady && places == kFullSizePoints && (shows || !edit_has_to_show) && kept.empty() && failed_again == 0
+                       && edits == static_cast<int>(unedited.seen.size()) && readFlags(video)[flag] == static_cast<int>(state),
+           "kept_after=[" + kept + "] edits=" + std::to_string(edits) + " failed_again=" + std::to_string(failed_again) + " steady="
+               + std::to_string(steady ? 1 : 0) + " edit_shows=" + std::to_string(shows ? 1 : 0) + " path="
+               + std::to_string(fresh[0].path) + " places=[" + places + "]");
+}
+
+// Row 36: the setter has run and the app has not emptied the caches yet. A request that comes in there gets the picture of the
+// new receipt: the playback picture, and the debayered frame that the white balance picker and the analysis read.
+void rowARequestBeforeTheCachesAreEmptied(MlvPipelineFixture & fixture, int row)
+{
+    mlvObject_t * video = fixture.video();
+    const auto playback = [&] { return renderThroughEntry(fixture, Entry::Rgb8, 0, 1); };
+    const auto debayered = [&] {
+        Picture picture;
+        picture.pixels = fixture.renderDebayeredFrame16(0);
+        picture.ok = 1;
+        return picture;
+    };
+    bool green = true;
+    std::string detail;
+    const auto ask = [&](const char * name, const auto & render) {
+        writeFlags(video, { 1, 0, 0, 0 });
+        resetMlvCache(video);
+        const Picture before = render();
+        llrpSetBadPixelMode(video, 1);
+        RequestPoints points;
+        const Picture between = renderWithPoints(points, render);
+        resetMlvCache(video);
+        const Picture fresh = render();
+        const bool shows = before.pixels != fresh.pixels;
+        green = green && shows && points.decodes == 1 && samePicture(between, fresh);
+        detail += std::string(name) + ": decodes=" + std::to_string(points.decodes) + " edit_shows=" + std::to_string(shows ? 1 : 0)
+                + " " + describeDifference(between, fresh) + " ";
+    };
+    ask("playback", playback);
+    ask("debayered", debayered);
+    report(row, 1, green, detail);
+}
+
+// Row 37: a clip nobody edits is decoded as often as before: once for a frame, whoever asks for it, also when a setter writes
+// the value that is there and when only the processing changed. The entry holds one frame, so a change of frame decodes.
+void rowAnUneditedFrameIsDecodedOnce(MlvPipelineFixture & fixture, int row)
+{
+    mlvObject_t * video = fixture.video();
+    writeFlags(video, { 1, 0, 0, 0 });
+    resetMlvCache(video);
+    RequestPoints points;
+    std::string counted;
+    const auto ask = [&](uint64_t frame, bool debayered) {
+        const Picture ignored = renderWithPoints(points, [&] {
+            Picture picture;
+            if (debayered) picture.pixels = fixture.renderDebayeredFrame16(frame);
+            else picture = renderThroughEntry(fixture, Entry::Rgb8, frame, 1);
+            return picture;
+        });
+        counted += std::to_string(points.decodes) + " ";
+    };
+    ask(0, false);
+    ask(0, false);
+    ask(0, true);
+    llrpSetFocusPixelMode(video, 1);
+    ask(0, true);
+    processingSetSharpening(fixture.processing(), 0.02);
+    ask(0, false);
+    processingSetSharpening(fixture.processing(), 0.01);
+    ask(1, false);
+    ask(1, true);
+    ask(0, true);
+    report(row, 1, counted == "1 1 1 1 1 2 2 3 ", "decodes_after_each_request=" + counted);
+}
+
+// Rows 38 and 39: bad pixels are on, focus pixels go on, then bad pixels go off, all while a request computes the signature it
+// looks up. One repair is on the whole time, so the picture without repairs that is in the cache is not the answer. If the
+// request lets no setter in there, the edit waits, and the picture is that of the first receipt.
+void rowTheSignatureIsOfOneReceipt(MlvPipelineFixture & fixture, int row, int scale, Entry entry)
+{
+    mlvObject_t * video = fixture.video();
+    const auto render = [&] { return renderThroughEntry(fixture, entry, 0, scale); };
+    const auto rendersAgain = [&](Picture * picture) {
+        WindowHook hook;
+        hook.owner = std::this_thread::get_id();
+        hook.action = [](void *) {};
+        const ScopedWindowHook scoped(&hook);
+        *picture = render();
+        return hook.fired;
+    };
+    const ReceiptFlags bad_pixels_on = { 0, 1, 0, 0 };
+    writeFlags(video, bad_pixels_on);
+    invalidateMlvProcessedPreviewCache(video);
+    const Picture repaired = render();
+    writeFlags(video, kAllOff);
+    invalidateMlvProcessedPreviewCache(video);
+    const Picture bare = render();
+    Picture again;
+    const bool in_the_cache = !rendersAgain(&again) && again.pixels == bare.pixels;   // a 16-bit hit names no path
+
+    writeFlags(video, bad_pixels_on);   // nothing is emptied: the picture without repairs stays in the cache
+    bool came_between = false;
+    int fired = 0;
+    int rendered = 0;
+    Picture got;
+    {
+        ScopedSeam seam("between-signature-flag-reads", [&](mlvObject_t *) {
+            if (!aSetterCanRun(video)) return;
+            came_between = true;
+            llrpSetFocusPixelMode(video, 1);
+            llrpSetBadPixelMode(video, 0);
+        });
+        rendered = rendersAgain(&got);
+        fired = seam.fired;
+    }
+    const bool shows = bare.pixels != repaired.pixels;
+    report(row, scale, fired && in_the_cache && shows && rendered && got.pixels != bare.pixels && (came_between || samePicture(got, repaired)),
+           "seam=" + std::to_string(fired) + " came_between=" + std::to_string(came_between ? 1 : 0) + " bare_in_cache="
+               + std::to_string(in_the_cache ? 1 : 0) + " repair_shows=" + std::to_string(shows ? 1 : 0) + " rendered="
+               + std::to_string(rendered) + " got: " + describeDifference(got, repaired) + " reference_path="
+               + std::to_string(repaired.path));
+    writeFlags(video, kAllOff);
+    invalidateMlvProcessedPreviewCache(video);
+}
+
+// Row 43: what row 30 does when the worker is not at rest at the limit. The worker stands before its store longer than any of
+// the limits. Each time the row has to say so, and when the worker goes on, nothing of the row may be called.
+void rowALateReadAheadFindsNoHook(MlvPipelineFixture & fixture, int row, int scale)
+{
+    mlvObject_t * video = fixture.video();
+    const uint32_t wait_ms = static_cast<uint32_t>(std::chrono::milliseconds(kHangLimit).count() / 2);
+    writeFlags(video, kAllOff);
+    invalidateMlvProcessedPreviewCache(video);
+    qputenv("MLVAPP_EXPERIMENTAL_PROCESSED8_PREFETCH", "1");
+    mlvSetProcessed8PrefetchPauseBeforeStoreForTesting(video, 1);
+    renderThroughEntry(fixture, Entry::Rgb8, 0, scale);
+    const bool paused = mlvWaitForProcessed8PrefetchPausedBeforeStoreForTesting(video, wait_ms) != 0;
+    std::string failures;
+    int came = 0;
+    for (const uint32_t limit_ms : { 0u, 1u, 20u })
+    {
+        EditInsideAStore edit(video, 1, std::this_thread::get_id());
+        failures += readAheadWithAnEdit(fixture, scale, limit_ms, edit) + " ";
+        came += edit.came ? 1 : 0;
+    }
+    const bool hook_is_gone = !SeamGate::attached();
+    const int calls = SeamGate::calls();
+    mlvSetProcessed8PrefetchPauseBeforeStoreForTesting(video, 0);
+    const bool idle = mlvWaitForProcessed8PrefetchIdleForTesting(video, wait_ms) != 0;
+    const int late_calls = SeamGate::calls() - calls;
+    qputenv("MLVAPP_EXPERIMENTAL_PROCESSED8_PREFETCH", "0");
+    const std::string typed = "setup-failure=read-ahead-not-idle limit_ms=";
+    report(row, scale, paused && idle && hook_is_gone && came == 0 && late_calls == 0
+                           && failures == typed + "0 " + typed + "1 " + typed + "20 ",
+           "paused=" + std::to_string(paused ? 1 : 0) + " idle=" + std::to_string(idle ? 1 : 0) + " hook_is_gone="
+               + std::to_string(hook_is_gone ? 1 : 0) + " came=" + std::to_string(came) + " late_calls=" + std::to_string(late_calls)
+               + " " + failures);
 }
 
 // The test entry point refuses what the reduced renderer does not make. The clip is not opened a second time for this.
@@ -1200,8 +1565,11 @@ TEST(Processed8RenderOverlap, ChildRunsTheRowsUnderTheReExec)
     rowEditIsNotHiddenByACache(fixture, 8, 4, Entry::Rgb8, true);
     rowEditIsNotHiddenByACache(fixture, 9, 4, Entry::Rgb8FromRaw, true);
     rowsUndoneEditIsNotCached(fixture, 4, Entry::Rgb16, false, 0,
-                              { { 11, nullptr }, { 19, "before-16bit-exact-store" }, { 20, "before-16bit-ring-store" } });
-    rowsUndoneEditIsNotCached(fixture, 4, Entry::Rgb8, true, 1, { { 12, nullptr }, { 21, "before-8bit-store" } });
+                              { { 11, nullptr }, { 19, "before-16bit-exact-store" }, { 20, "before-16bit-ring-store" },
+                                { 40, "lock-16bit-exact-store", Empties::Nothing },
+                                { 41, "lock-16bit-ring-store", Empties::OnlyTheCurrentFrame } });
+    rowsUndoneEditIsNotCached(fixture, 4, Entry::Rgb8, true, 1,
+                              { { 12, nullptr }, { 21, "before-8bit-store" }, { 42, "lock-8bit-store", Empties::Nothing } });
     rowsUndoneEditIsNotCached(fixture, 4, Entry::Rgb8FromRaw, true, 2, { { 13, nullptr }, { 22, "before-8bit-store" } });
     rowUndoneEditInThePicture(fixture, 15, 25, 4);
     rowReadAheadKeepsItsReceipt(fixture, 16, 4);
@@ -1209,6 +1577,7 @@ TEST(Processed8RenderOverlap, ChildRunsTheRowsUnderTheReExec)
     rowAnEditWaitsForTheStore(fixture, 27, 4, Entry::Rgb8, true);
     rowAnEditWaitsForTheStore(fixture, 28, 4, Entry::Rgb8FromRaw, true);
     rowAnEditWaitsForTheReadAheadStore(fixture, 30, 4);
+    rowALateReadAheadFindsNoHook(fixture, 43, 4);
     rowThe16BitStoresHoldTheShortLock(fixture, 33, 4);
     rowEveryFlagIsCounted(fixture);
 
@@ -1240,7 +1609,19 @@ TEST(Processed8RenderOverlap, ChildRunsTheRowsUnderTheReExec)
     rowTheChoiceDoesNotWait(fixture, 32, 2, 11, [&] { return renderThroughEntry(fixture, Entry::Rgb8, 0, 2); });
     rowTheChoiceDoesNotWait(fixture, 32, 1, 7, [&] { return renderThroughEntry(fixture, Entry::Rgb8, 0, 1); });
     rowAnEditWaitsForTheStore(fixture, 29, 4, Entry::Rgb8, false);
+    rowTheSignatureIsOfOneReceipt(fixture, 38, 2, Entry::Rgb8);
+    rowTheSignatureIsOfOneReceipt(fixture, 39, 2, Entry::Rgb16);
     rowUnsupportedScales(fixture);
+
+    // Rows 34 to 37 make the picture at full size. The half-size preview is on, and with a repair on it is not used. Row 34 is
+    // the HQ Dual ISO picture, with the faster of its two interpolations. The rest is an ordinary clip.
+    llrpSetDualIsoInterpolationMethod(fixture.video(), 1);
+    rowNoEditIsHiddenByTheFullSizeFrame(fixture, 34, { 0, 1, 0, 0 }, 0, false);
+    llrpSetDualIsoMode(fixture.video(), 0);
+    llrpSetDualIsoValidity(fixture.video(), 0);
+    rowNoEditIsHiddenByTheFullSizeFrame(fixture, 35, { 1, 0, 0, 0 }, 1, true);
+    rowARequestBeforeTheCachesAreEmptied(fixture, 36);
+    rowAnUneditedFrameIsDecodedOnce(fixture, 37);
 }
 
 // Row 1: inside a render the shared flags hold the receipt's values.
@@ -1397,6 +1778,74 @@ TEST(Processed8RenderOverlap, TheChoiceOfARouteDoesNotWaitForLlrawproc)
 TEST(Processed8RenderOverlap, The16BitStoresHoldTheShortLock)
 {
     assertRowIsGreen(33, { 4 });
+}
+
+// Rows 34 and 35: the full-size debayered frame hides no edit, wherever it comes between the decode and the return.
+TEST(Processed8RenderOverlap, NoEditIsHiddenByTheFullSizeFrame)
+{
+    assertRowIsGreen(34, { 1 });
+    assertRowIsGreen(35, { 1 });
+}
+
+// Row 36: nor for a request that comes before the app has emptied the caches.
+TEST(Processed8RenderOverlap, ARequestBeforeTheCachesAreEmptiedHasTheEdit)
+{
+    assertRowIsGreen(36, { 1 });
+}
+
+// Row 37: and a clip nobody edits is decoded no more often than before.
+TEST(Processed8RenderOverlap, AnUneditedFrameIsDecodedOnce)
+{
+    assertRowIsGreen(37, { 1 });
+}
+
+// Rows 38 and 39: the signature of a lookup is that of a receipt that was there (8-bit, 16-bit).
+TEST(Processed8RenderOverlap, TheSignatureIsOfOneReceipt)
+{
+    assertRowIsGreen(38, { 2 });
+    assertRowIsGreen(39, { 2 });
+}
+
+// Rows 40 to 42: as rows 19 to 21, but the edit comes right before the store takes the lock. A store that compares the count
+// before that keeps the picture.
+TEST(Processed8RenderOverlap, AStoreComparesUnderTheLock)
+{
+    assertRowIsGreen(40, { 4 });
+    assertRowIsGreen(41, { 4 });
+    assertRowIsGreen(42, { 4 });
+}
+
+// Row 43: a read-ahead worker that is late finds no hook of a row that has given up, and the row says what happened.
+TEST(Processed8RenderOverlap, ALateReadAheadFindsNoHook)
+{
+    assertRowIsGreen(43, { 4 });
+}
+
+// A hook that is taken away while a thread is inside it: the one who takes it away waits, and the next call finds nothing.
+TEST(Processed8RenderOverlap, AHookIsTakenAwayWhenNobodyIsInside)
+{
+    for (int round = 0; round < 50; ++round)
+    {
+        std::atomic<bool> inside{ false };
+        std::atomic<bool> taken_away{ false };
+        bool taken_away_too_early = false;
+        SeamGate::attach([&](mlvObject_t *, const char *) {
+            inside = true;
+            while (SeamGate::attached()) std::this_thread::yield();
+            for (int turn = 0; turn < 20 * round; ++turn) std::this_thread::yield();
+            taken_away_too_early = taken_away;
+        });
+        const int calls = SeamGate::calls();
+        std::thread worker([] { SeamGate::enter(nullptr, "test"); });
+        while (!inside) std::this_thread::yield();
+        SeamGate::detach();
+        taken_away = true;
+        SeamGate::enter(nullptr, "test");
+        const int calls_after = SeamGate::calls();
+        worker.join();
+        ASSERT_TRUE(!taken_away_too_early);
+        ASSERT_EQ(calls + 1, calls_after);
+    }
 }
 
 // Row 25 runs the decision, not the window. That the window asks it for both the lookup and the store, and that drawFrame
@@ -1591,7 +2040,8 @@ TEST(Processed8RenderOverlap, TheChildEndsBeforeTheShardLimit)
     ASSERT_TRUE(kLimits.total() < kAllLimitsMs);
     // if every wait of the child ran out, it would still print its rows itself: per scale row 2 waits up to three limits
     // (its hook one, its main thread two, at the same time) and row 4 one; rows 5 and 6 wait three in all, row 15 one, and
-    // row 16 one and three halves, row 24 three halves, row 30 two halves, and rows 31 and 32 one half for each of two scales
-    const int half_waits = 2 * (2 * (2 + 1) + 3 + 1 + 1) + 3 + 3 + 2 + 4;
+    // row 16 one and three halves, row 24 three halves, rows 30 and 43 two halves each, and rows 31 and 32 one half for each
+    // of two scales
+    const int half_waits = 2 * (2 * (2 + 1) + 3 + 1 + 1) + 3 + 3 + 2 + 2 + 4;
     ASSERT_TRUE(half_waits * std::chrono::duration_cast<std::chrono::milliseconds>(kHangLimit).count() / 2 < kLimits.child_ms);
 }

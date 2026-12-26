@@ -9350,7 +9350,8 @@ static void llrawproc_set_fix_flag(mlvObject_t * video, int * flag, int value)
     pthread_mutex_lock(&video->llrawproc_mutex);
     pthread_mutex_lock(&video->fix_flags_mutex);
 #ifdef MLV_RENDER_OVERLAP_TEST_SEAM
-    if (g_mlv_render_overlap_test_seam) g_mlv_render_overlap_test_seam(video, "flag-write");
+    void (*const seam)(mlvObject_t *, const char *) = __atomic_load_n(&g_mlv_render_overlap_test_seam, __ATOMIC_ACQUIRE);
+    if (seam) seam(video, "flag-write");
 #endif
     if (*flag != value)
     {

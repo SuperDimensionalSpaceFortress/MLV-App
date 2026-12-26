@@ -225,6 +225,7 @@ typedef struct {
     /* A single cached frame, speeds up when asking for the same (non-cached) frame over and over again */
     int current_cached_frame_active;
     uint64_t current_cached_frame; int times_requested;
+    uint64_t current_cached_frame_fix_flag_changes; /* llrawproc's fix_flag_changes when that frame was made */
     uint16_t * rgb_raw_current_frame;
     uint64_t rgb_raw_current_frame_words;
 
