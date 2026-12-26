@@ -6566,6 +6566,7 @@ TEST(LookAssistScene, ACalibrationRefreshStartsNothingAtOrAfterTheDeadline)
         "const auto step = look_assist_lifecycle::boundedRefreshStep( m_fileLoaded, mayStart(), busy ); "
         "if( step == look_assist_lifecycle::RefreshStep::Drop ) return; "
         "if( step == look_assist_lifecycle::RefreshStep::Draw ) { markChanged(); timerFrameEvent(); return; }") ) );
+    ASSERT_EQ( 1, src.count( QStringLiteral("look_assist_lifecycle::boundedRefreshStep( m_fileLoaded, mayStart(), busy );") ) );
     // Every other refresh is decided as before, and only the calibration wait gives a last moment.
     ASSERT_TRUE( body.contains( QStringLiteral(
         "else if( !m_fileLoaded || !m_frameChanged || m_lookAssistPump.sessionOpen() ) { return; } "
