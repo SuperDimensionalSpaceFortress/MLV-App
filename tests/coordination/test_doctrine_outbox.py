@@ -1243,6 +1243,23 @@ def test_a_card_renamed_inside_the_outbox_in_range_is_added_under_its_new_name(t
     assert _stop_output(src, f"{base}..HEAD", monkeypatch, capsys) == ""
 
 
+@pytest.mark.parametrize("renames", [None, "true", "copies", "false"])
+def test_a_citation_of_a_renamed_card_passes_pre_push_and_stop(tmp_path, monkeypatch, capsys, renames):
+    """The two gates on their own, without the range scan's assertion ahead of them."""
+    src, base = _range_repo(tmp_path)
+    if renames is not None:
+        git(src, "config", "diff.renames", renames)
+    old = "doctrine-outbox/20260929-old-name.md"
+    _commit(src, {old: item_text()}, "adds the card")
+    git(src, "mv", old, SIDE_ITEM)
+    git(src, "commit", "-m", "renames the card")
+    _commit(src, {"agents/a.md": "a\n"}, "cites the new name\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    pre_push = ob.check_commits(src, f"{base}..HEAD", [])
+    stop = _stop_output(src, f"{base}..HEAD", monkeypatch, capsys)
+    assert pre_push == {}, f"pre-push refused; Stop said: {stop!r}"
+    assert stop == "", stop
+
+
 # Every casing of "true", then values that are not the marker: falsy and truthy, of each JSON type.
 _TRUE_CASINGS = ["".join(c) for c in itertools.product("tT", "rR", "uU", "eE")]
 _NOT_THE_MARKER = [False, None, 0, 1, 1.0, -1, "", " ", "false", "False", "1", "yes", "on", " true", "true ", "truex",

@@ -2442,14 +2442,17 @@ def is_finding_path(path: str) -> bool:
 
 def range_added_items(repo: pathlib.Path, rev_range: str) -> set[str]:
     """Outbox paths any commit in `rev_range` adds. `--full-history`: a path-limited log otherwise drops a merged
-    side branch whose net change under OUTBOX_DIR is empty, though its commits are judged one by one."""
-    return set(git_paths(repo, "log", "--full-history", "--no-merges", "--diff-filter=A", "--name-only", "--format=",
-                         rev_range, "--", OUTBOX_DIR))
+    side branch whose net change under OUTBOX_DIR is empty, though its commits are judged one by one.
+    `--no-renames`: with `diff.renames` on (git's default) a renamed card is not listed under its new name."""
+    return set(git_paths(repo, "log", "--full-history", "--no-merges", "--no-renames", "--diff-filter=A",
+                         "--name-only", "--format=", rev_range, "--", OUTBOX_DIR))
 
 
 def added_in_range_from(repo: pathlib.Path, sha: str, path: str, in_range: set[str]) -> bool:
-    """True when a commit of `in_range` adds the card `sha` holds at `path`. Asked from `sha` itself and without
-    `--full-history`, so an add of another card under the same name on a sibling branch does not count.
+    """True when a one-file log of `path` from `sha` (no `--full-history`) finds an add by a commit of `in_range`.
+    It matches the name, not the card's bytes. An add on a sibling branch that git simplifies away does not count.
+    Two accepted limits: a merge that differs from both parents walks both, so an add of another card under this
+    name counts; of two independent adds of identical bytes git follows one, so the in-range one can be missed.
     `log.follow` off: on, a one-file log reads a copied card as a copy, not an add."""
     adds = git(repo, "-c", "log.follow=false", "log", "--no-merges", "--diff-filter=A", "--format=%H", sha, "--", path)
     return not in_range.isdisjoint(adds.split())
@@ -2655,8 +2658,9 @@ def check_commits(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str
         skips.append(f"{SENT_LEDGER_UNREADABLE}: {found}" if found is not None else
                      f"{SENT_LEDGER_ABSENT}: {ledger if ledger is not None else repo / LEDGER_REL}")
     failures: dict[str, list[str]] = {}
+    in_range = set(shas)
     for sha in shas:
-        problems = check_commit(repo, sha, added, set(shas), deny_terms)
+        problems = check_commit(repo, sha, added, in_range, deny_terms)
         if sent_keys:
             problems += check_sent_item_edits(repo, sha, sent_keys)
         if problems:
@@ -2897,8 +2901,8 @@ def cmd_pre_push(repo: pathlib.Path, deny_terms: list[tuple[str, str]], remote: 
 
 
 def cmd_stop(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str, str]]) -> int:
-    """Stop hook: block ONCE (stop_hook_active ends the loop) when a commit from the last 24 h in
-    `rev_range` would be refused at push. A nudge at the seam the session is standing on; the
+    """Stop hook: block ONCE (stop_hook_active, true or the word true in any letter case, ends the loop)
+    when a commit from the last 24 h in `rev_range` would be refused at push. A nudge at the seam the session is standing on; the
     refusing gate is pre-push.
 
     The range is the commits NOT YET on the remote: the config's `default_range` (for a project whose
@@ -2906,18 +2910,21 @@ def cmd_stop(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str, str
     commit already on the remote cannot be repaired by the follow-up commit the nudge asks for, so it
     is never judged. CONSTRAINT: a project must therefore set `default_range` (or pass `--ref`) to a
     base that exists locally; an unresolvable range is no nudge, because a Stop hook never wedges a
-    session."""
+    session. It is not silent: when the first history read fails, one stderr line names the range and
+    says the check did not run."""
     try:
         data = json.load(sys.stdin)
     except Exception:  # noqa: BLE001 -- no or malformed hook JSON is "not active"
         data = {}
-    # Active unless absent or false: some callers send the string "false", and `null` or `[]` is not hook input at all.
+    # Only `true` or the word "true" switches the check off; every other value, and input that is no object, leaves it on.
     active = data.get("stop_hook_active") if isinstance(data, dict) else None
-    if active not in (None, False, "false"):
+    if active is True or (isinstance(active, str) and active.lower() == "true"):
         return 0
     since = int(time.time()) - HOOK_STOP_WINDOW_S
     rc, out, _err = git_try(repo, "rev-list", "--no-merges", f"--since={since}", rev_range)
     if rc != 0:
+        print(f"[doctrine-outbox] stop: the trailer check did NOT run: git could not read the range {rev_range}",
+              file=sys.stderr)
         return 0
     # The window picks the commits judged. What the range added is read over the whole range, as pre-push reads it.
     added = range_added_items(repo, rev_range)
