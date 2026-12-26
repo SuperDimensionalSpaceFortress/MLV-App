@@ -43,7 +43,7 @@ param(
     [string]$GitName = 'Layi',
     [string]$GitEmail = 'kidfob@gmail.com',
     [string]$QtVersion = '6.10.2',
-    [string]$CodexPinVersion = '0.160.1',
+    [string]$CodexPinVersion = '0.168.0',
     # Capped at 16 TB (the Windows per-file limit): the MB value (GB * 1024) must fit the uint32 the pagefile setting takes, or the step would
     # fail AFTER it had turned automatic pagefile management off (adversary A10).
     # 0 = leave as is; otherwise 8..16384. The initial size is 8192 MB, so a maximum below 8 GB is an invalid initial/maximum pair that would be rejected AFTER
@@ -127,7 +127,7 @@ $LeaseFile = 'HUB-LEASE.json'
 $SourceUserProfile = 'C:\Users\obabalola'
 $ReferenceVersions = [ordered]@{
     git = '2.40.0'; gh = '2.97.0'; pwsh = '7.6.9'; python = '3.14.3'; node = '24.14.0'; npm = '8.17.0'
-    claude = '2.1.322'; codex = '0.167.1 (lanes pinned to 0.160.1)'; qt = '6.10.2 mingw_64'; mingw = 'mingw1310_64'
+    claude = '2.1.322'; codex = '0.167.1 (lanes pinned to 0.168.0)'; qt = '6.10.2 mingw_64'; mingw = 'mingw1310_64'
     openssh = 'OpenSSH_for_Windows_9.5p1'; ram = '64 GiB'; cpus = '16 logical'; pagefile = '8192/32768 MB'
 }
 
@@ -753,6 +753,15 @@ function Install-WingetPackage {
     }
 }
 
+# The version an installed codex.cmd reports itself, or '' when it is absent or gives no answer. The folder name and the file prove no version.
+function Get-CodexCmdVersion {
+    param([Parameter(Mandatory = $true)][string]$Exe)
+    if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { return '' }
+    try { $out = (Invoke-GitTraceScrubbed { & $Exe --version 2>$null }) -join "`n" } catch { return '' }
+    if ($LASTEXITCODE -eq 0 -and $out -match '(?m)^codex-cli\s+(\S+)\s*$') { return $Matches[1] }
+    return ''
+}
+
 function Invoke-PhasePackages {
     if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
         Write-Log 'winget missing: install "App Installer" from the Microsoft Store, then re-run' 'MANUAL'
@@ -787,7 +796,7 @@ function Invoke-PhasePackages {
             else { Invoke-Step "npm install -g $pkg" { [void](Invoke-Native -Exe 'npm' -Arguments @('install', '-g', $pkg)) } }
         }
         $pinDir = Join-Path $MlvTmp "codex-pin\$CodexPinVersion"
-        if (-not (Test-Path -LiteralPath (Join-Path $pinDir 'node_modules\.bin\codex.cmd'))) {
+        if ((Get-CodexCmdVersion -Exe (Join-Path $pinDir 'node_modules\.bin\codex.cmd')) -cne $CodexPinVersion) {
             Invoke-Step "codex lane pin $CodexPinVersion into $pinDir (promotion probe stays owner-run after sign-in)" {
                 [void][IO.Directory]::CreateDirectory($pinDir)
                 [void](Invoke-Native -Exe 'npm' -Arguments @('install', '--prefix', $pinDir, "@openai/codex@$CodexPinVersion"))
@@ -4373,6 +4382,23 @@ function Invoke-MeterInstalls {
 # ---------------------------------------------------------------------------------------------
 # Phase: Verify (read-only report, plus the share preflight and the two meter installs)
 # ---------------------------------------------------------------------------------------------
+# The lanes' own pin: the version the tracked file names, at the folder lanes look in (Invoke-Lane.ps1's
+# -CodexPinRoot default). -CodexPinVersion and -MlvTmp only say what Packages installs.
+function Get-CodexLanePinReport {
+    param(
+        [Parameter(Mandatory = $true)][string]$PinFile,
+        [string]$LanePinRoot = 'C:\mlvtmp\codex-pin'
+    )
+    $version = try { [string](Get-Content -LiteralPath $PinFile -Raw -ErrorAction Stop | ConvertFrom-Json).version } catch { '' }
+    if ($version -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?\z') {
+        return [pscustomobject]@{ Installed = $false; Line = "tracked codex lane pin: unreadable ($PinFile)" }
+    }
+    $exe = [System.IO.Path]::Combine($LanePinRoot, $version, 'node_modules\.bin\codex.cmd')
+    $reported = Get-CodexCmdVersion -Exe $exe
+    $installed = $reported -ceq $version
+    return [pscustomobject]@{ Installed = $installed; Line = "tracked codex lane pin $version (lanes use this) : $installed  [$exe reports '$reported']" }
+}
+
 function Invoke-PhaseVerify {
     Update-SessionPath
     Write-Log '--- toolchain (VIRTUAL-TEN reference in brackets)'
@@ -4386,7 +4412,9 @@ function Invoke-PhaseVerify {
     $hookPy = Join-Path $env:LOCALAPPDATA 'Python\bin\python.exe'
     Write-Log "hook python $hookPy : $(if (Test-Path -LiteralPath $hookPy) { 'present' } else { 'MISSING (user + project hooks call this exact path)' })" $(if (Test-Path -LiteralPath $hookPy) { 'OK' } else { 'WARN' })
     Write-Log "qmake  $(Test-Path (Join-Path $QtRoot "$QtVersion\mingw_64\bin\qmake.exe"))   mingw32-make $(Test-Path (Join-Path $MingwDir 'bin\mingw32-make.exe'))"
-    Write-Log "codex lane pin $CodexPinVersion : $(Test-Path (Join-Path $MlvTmp "codex-pin\$CodexPinVersion\node_modules\.bin\codex.cmd"))"
+    Write-Log "codex lane pin $CodexPinVersion : $((Get-CodexCmdVersion -Exe (Join-Path $MlvTmp "codex-pin\$CodexPinVersion\node_modules\.bin\codex.cmd")) -ceq $CodexPinVersion)"
+    $lanePin = Get-CodexLanePinReport -PinFile (Join-Path $Repo 'tools\coordination\codex-pin.json')
+    Write-Log $lanePin.Line $(if ($lanePin.Installed) { 'OK' } else { 'WARN' })
     Write-Log '--- host'
     $sshd = Get-Service sshd -ErrorAction SilentlyContinue
     Write-Log "sshd: $(if ($sshd) { "$($sshd.Status)/$($sshd.StartType)" } else { 'not installed' })  DefaultShell: $((Get-ItemProperty 'HKLM:\SOFTWARE\OpenSSH' -ErrorAction SilentlyContinue).DefaultShell)"
@@ -4432,7 +4460,7 @@ function Invoke-PhaseChecklist {
         '    verify: claude auth status --json -> loggedIn, firstParty, a plan that can run lanes, and orgId equal to THIS host''s Claude Desktop org.',
         '    Sign in to Claude Desktop with the SAME account as this host''s CLI (the account-drift hook compares the two on this host).',
         ' 4. codex login                        (and sign in to Codex desktop / ChatGPT desktop)',
-        '    then: pwsh -NoProfile -File "C:\!Layi Wkspc\MLV-App\tools\coordination\Promote-CodexPin.ps1"   (lane codex pin probe)',
+        '    then: pwsh -NoProfile -File "C:\!Layi Wkspc\MLV-App\tools\coordination\Promote-CodexPin.ps1" -Version 0.168.0   (lane codex pin probe)',
         ' 5. Tailscale: sign in, confirm  tailscale ping bachelor.tail47abfa.ts.net',
         ' 6. BACHELOR: append  %USERPROFILE%\.ssh\id_ed25519_bachelor.pub  to BACHELOR (user layib) authorized keys, then  ssh bachelor hostname',
         '    SMB share \\bachelor\mlv-agent: if it asks for credentials, store them yourself (cmdkey or the Explorer prompt). Never list processed\ or outbox\ unbounded.',
