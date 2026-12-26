@@ -98,6 +98,9 @@ def _pin_runner_identity(monkeypatch):
     monkeypatch.setenv("USERPROFILE", "C:\\Users\\outboxtestacct")
     monkeypatch.setenv("HOME", "C:\\Users\\outboxtestacct")
     monkeypatch.delenv("DOCTRINE_OUTBOX_CONFIG", raising=False)
+    # An inherited commit date would age every fixture commit out of the Stop hook's 24 h window, so a Stop test would pass on silence.
+    monkeypatch.delenv("GIT_AUTHOR_DATE", raising=False)
+    monkeypatch.delenv("GIT_COMMITTER_DATE", raising=False)
 
 
 @pytest.fixture
@@ -203,7 +206,19 @@ def test_the_steward_handoff_card_supersedes_the_earlier_card():
     assert len(fields) == 1, fields
     for earlier in EARLIER_CARDS:
         ids = [line[3:].strip() for line in earlier.read_text(encoding="utf-8").splitlines() if line.startswith("## ")]
-        assert len(ids) == 1 and ids[0] in fields[0], (earlier.name, ids, fields[0])
+        assert len(ids) == 1 and _names_card(fields[0], ids[0]), (earlier.name, ids, fields[0])
+
+
+def _names_card(field: str, card_id: str) -> bool:
+    """True when `card_id` is a COMPLETE word of the `supersedes:` field: `...-1` is not named by `...-10`."""
+    return card_id in re.split(r"[\s,;]+", field)
+
+
+def test_a_supersedes_field_names_a_card_only_by_its_whole_id():
+    assert _names_card("supersedes: mlv-app/card-1 (its digest)", "mlv-app/card-1")
+    assert _names_card("supersedes: mlv-app/card-2, mlv-app/card-1", "mlv-app/card-1")
+    assert not _names_card("supersedes: mlv-app/card-10 (its digest)", "mlv-app/card-1")
+    assert not _names_card("supersedes: mlv-app/card-1-followup (its digest)", "mlv-app/card-1")
 
 
 def test_only_the_live_handoff_card_carries_the_current_digest_and_the_sent_ones_are_not_chased():

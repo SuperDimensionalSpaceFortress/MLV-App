@@ -57,6 +57,9 @@ _GIT_LOCAL_ENV_VARS = _read_git_local_env_vars()
 def _hermetic_git_environment(monkeypatch):
     for name in _GIT_LOCAL_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+    # An inherited commit date would age every fixture commit out of the Stop hook's 24 h window, so a Stop test would pass on silence.
+    for name in ("GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE"):
+        monkeypatch.delenv(name, raising=False)
 
 GIT_ID = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false"]
 
@@ -1121,6 +1124,106 @@ def test_an_item_added_then_removed_counts_as_added_in_a_linear_and_a_merged_his
         monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO("{}"))
         assert ob.cmd_stop(src, f"{base}..HEAD", []) == 0
         assert capsys.readouterr().out == ""
+
+
+def _stop_output(src, rev_range, monkeypatch, capsys, payload="{}"):
+    monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO(payload))
+    assert ob.cmd_stop(src, rev_range, []) == 0
+    return capsys.readouterr().out
+
+
+def _same_name_other_card_repo(tmp_path):
+    """A valid card is on master before the range and a range commit cites it. A sibling branch deletes it, adds a DIFFERENT card
+    (which does not validate) under the same name, then restores the first card's bytes; the merge is TREESAME under doctrine-outbox/."""
+    src, _ = _range_repo(tmp_path)
+    base = _commit(src, {SIDE_ITEM: item_text()}, "the card lands before the range")
+    git(src, "checkout", "-b", "sibling")
+    git(src, "rm", "-q", SIDE_ITEM)
+    git(src, "commit", "-m", "sibling deletes it")
+    _commit(src, {SIDE_ITEM: item_text(kind="typo")}, "sibling adds a different card")
+    _commit(src, {SIDE_ITEM: item_text()}, "sibling restores the first card")
+    git(src, "checkout", "master")
+    citing = _commit(src, {"agents/a.md": "a\n"}, "cites the older card\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    git(src, "merge", "--no-ff", "sibling", "-m", "Merge pull request #3 from sibling")
+    return src, base, citing
+
+
+def test_a_same_named_card_added_on_a_sibling_branch_does_not_discharge_a_citation_of_an_older_card(tmp_path, monkeypatch, capsys):
+    src, base, citing = _same_name_other_card_repo(tmp_path)
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {citing: [f"DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE: {SIDE_ITEM}"]}
+    said = json.loads(_stop_output(src, f"{base}..HEAD", monkeypatch, capsys))
+    assert said["decision"] == "block" and "OUTBOX_ITEM_NOT_ADDED_IN_RANGE" in said["reason"]
+
+
+def test_a_card_added_in_range_counts_for_a_later_commit_after_it_is_edited_and_merged(tmp_path):
+    src, base = _range_repo(tmp_path)
+    git(src, "checkout", "-b", "feature")
+    _commit(src, {SIDE_ITEM: item_text()}, "adds the card")
+    git(src, "checkout", "master")
+    _commit(src, {"src/m.cpp": "m\n"}, "master moves on")
+    git(src, "merge", "--no-ff", "feature", "-m", "Merge pull request #4 from feature")
+    _commit(src, {SIDE_ITEM: item_text(body="### Edited finding\nBody.\n")}, "edits the card")
+    _commit(src, {"agents/a.md": "a\n"}, "cites it\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+
+
+def test_a_new_card_copied_from_an_older_one_counts_as_added_with_log_follow_on(tmp_path):
+    """`log.follow` turns a one-file `git log` into a rename/copy chase, so a copied card would read as the older card's add."""
+    src, _ = _range_repo(tmp_path)
+    base = _commit(src, {"doctrine-outbox/20260929-older-item.md": item_text()}, "older card")
+    git(src, "config", "log.follow", "true")
+    _commit(src, {"agents/a.md": "a\n", SIDE_ITEM: item_text()}, "copies it\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+
+
+def test_the_stop_hook_judges_added_in_range_over_the_same_range_as_pre_push(tmp_path, monkeypatch, capsys):
+    """The 24 h window picks which commits Stop judges; a card the range added earlier than that is still added in range."""
+    src, base = _range_repo(tmp_path)
+    for name, value in dated(30 * 3600).items():
+        monkeypatch.setenv(name, value)
+    _commit(src, {SIDE_ITEM: item_text()}, "adds the card 30 hours ago")
+    for name in dated(0):
+        monkeypatch.delenv(name)
+    _commit(src, {"agents/a.md": "a\n"}, "cites it now\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+    assert _stop_output(src, f"{base}..HEAD", monkeypatch, capsys) == ""
+
+
+@pytest.mark.parametrize("payload", ["not json", "null", "[]", '"text"', '{"stop_hook_active": false}',
+                                     '{"stop_hook_active": "false"}', '{"stop_hook_active": null}'])
+def test_the_stop_hook_checks_the_range_unless_the_hook_input_says_it_is_active(tmp_path, monkeypatch, capsys, payload):
+    src, base = _range_repo(tmp_path)
+    _commit(src, {"agents/a.md": "a\n"}, "no trailer")
+    assert json.loads(_stop_output(src, f"{base}..HEAD", monkeypatch, capsys, payload))["decision"] == "block"
+
+
+@pytest.mark.parametrize("payload", ['{"stop_hook_active": true}', '{"stop_hook_active": "true"}'])
+def test_the_stop_hook_yields_when_the_hook_input_says_it_is_active(tmp_path, monkeypatch, capsys, payload):
+    src, base = _range_repo(tmp_path)
+    _commit(src, {"agents/a.md": "a\n"}, "no trailer")
+    assert _stop_output(src, f"{base}..HEAD", monkeypatch, capsys, payload) == ""
+
+
+@pytest.mark.parametrize("variable", ["GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF"])
+def test_an_inherited_git_trace_destination_is_not_written_by_the_tools_git_reads(tmp_path, monkeypatch, variable):
+    src = init_source(tmp_path)
+    sink = tmp_path / "inherited-trace.log"
+    monkeypatch.setenv(variable, str(sink))
+    reads = {
+        "git": lambda: ob.git(src, "rev-parse", "HEAD"),
+        "git_paths": lambda: ob.git_paths(src, "ls-tree", "--name-only", "HEAD"),
+        "git_show_item_text": lambda: ob.git_show_item_text(src, "HEAD:absent.md"),
+        "cat_file_blob": lambda: ob.cat_file_blob(src, "HEAD", "absent.md"),
+        "cat_file_blob with extra_env": lambda: ob.cat_file_blob(src, "HEAD", "absent.md", extra_env=ob.NO_LAZY_FETCH_ENV),
+        "git_version_text": ob.git_version_text.__wrapped__,
+    }
+    wrote = []
+    for name, read in reads.items():
+        read()
+        if sink.exists():
+            wrote.append(name)
+            sink.unlink()
+    assert wrote == []
 
 
 def test_an_unresolvable_range_is_unknown_not_a_pass(tmp_path, capsys):
