@@ -92,7 +92,7 @@ def run(rows=9, pipeline="cpu", observations=None, unpaced=True, handed=None):
         out += [smoke("present_trace", row=f"{i},{i},{i},{13 + 41 * i}.000" + ",0" * (header.count(",") - 3)) for i in range(rows)]
     if texture:
         out.append(smoke("swap_ring", seen=rows, rows=rows))
-        swaps = [f"{i + 1},{100 + 41 * i}.000,{14 + i},1" for i in range(rows)]
+        swaps = [f"{i + 1},{100 + 41 * i}.000,{14 + i},1,1" for i in range(rows)]
         out += [smoke("swap_batch", first=i, data=";".join(swaps[i:i + 8])) for i in range(0, rows, 8)]
         out.append(smoke("gpu_window_swaps", window_active=1, telemetry_enabled=1, swaps=rows, frames_presented=rows,
                          new_frame_swaps=rows, max_gap_ms="41.000", max_gap_before_serial=1, max_gap_after_serial=2,
@@ -123,6 +123,7 @@ class HandoffLinesOfTheCurrentSource(unittest.TestCase):
                        require_swap_trace=True, require_stop_clock=True, expect_play=("0", "23.976", "1"))
         self.assertEqual(result["issue_counts"], {})
         self.assertEqual(result["window_swap_trace"]["swaps"], 9)
+        self.assertEqual(result["window_swap_trace"]["playback_window"]["max_gap_ms"], 41)
 
     def test_no_other_smoke_line_disturbs_the_record(self):
         lines = run()
@@ -210,10 +211,30 @@ class HandoffLinesOfTheCurrentSource(unittest.TestCase):
             record = re.search(r"noteRealSwap(?:At)?\([^\n]*\);", site)
             self.assertEqual(record[0], "noteRealSwapAt(m_lastPresentTailTiming.swap_return_stage_time);")
             self.assertRegex(site, r"^\s*m_lastPresentTailTiming\.swap_return_stage_time = mlv_stage_timing_now\(\);")
-        body = WINDOW[WINDOW.index("void GpuDisplayWindow::noteRealSwapAt(double returnedStageTime)"):]
+        body = WINDOW[WINDOW.index("void GpuDisplayWindow::noteRealSwapAt(double stageTime, bool atReturn)"):]
         body = body[:body.index("\n}\n")]
-        self.assertIn("const double qpcMs = returnedStageTime * 1000.0;", body)
+        self.assertIn("const double qpcMs = stageTime * 1000.0;", body)
         self.assertNotIn("mlv_stage_timing_now()", body)
+
+    def test_the_record_says_of_each_swap_whether_its_time_is_the_return(self):
+        # Review finding 4 of r14. Qt's own swap has no time at its return: the slot reads the clock and says so. Every other call
+        # hands over a time read at the return, which is what the header's default says.
+        self.assertIn("void noteRealSwapAt(double stageTime, bool atReturn = true);", source("GpuDisplayWindow.h"))
+        self.assertEqual(re.findall(r"[^\n]*GpuDisplayWindow::noteRealSwap\);", WINDOW),
+                         ["        connect(this, &QOpenGLWindow::frameSwapped, this, &GpuDisplayWindow::noteRealSwap);"])
+        slot = WINDOW[WINDOW.index("void GpuDisplayWindow::noteRealSwap()"):]
+        self.assertIn("    noteRealSwapAt( mlv_stage_timing_now(), false );\n}\n", slot[:slot.index("\n}\n") + 3])
+        self.assertEqual(sorted(re.findall(r"noteRealSwap(?:At)?\([^\n]*\);", WINDOW)), sorted([
+            "noteRealSwapAt( mlv_stage_timing_now(), false );", "noteRealSwapAt( mlv_stage_timing_now() );",
+            *["noteRealSwapAt(m_lastPresentTailTiming.swap_return_stage_time);"] * 2]))
+        capture = WINDOW[WINDOW.index("glContext->swapBuffers(win);"):]
+        code = [line.strip() for line in capture.split("\n")[1:12] if line.strip() and not line.strip().startswith("//")]
+        self.assertEqual(code[0], "if ( swapTelemetryEnabled() ) win->noteRealSwapAt( mlv_stage_timing_now() );")
+        # Both log forms print the mark of the record itself.
+        self.assertEqual(WINDOW.count("record.atReturn = atReturn;"), 1)
+        self.assertEqual(WINDOW.count(".arg( record.atReturn ? 1 : 0 );"), 1)
+        self.assertEqual(WINDOW.count(".arg( r.atReturn ? 1 : 0 );"), 1)
+        self.assertIn('data << QStringLiteral( "%1,%2,%3,%4,%5" )', WINDOW)
 
     def test_the_smoke_runner_starts_the_app_without_an_inherited_switch(self):
         runner = (QT.parents[1] / "tools" / "profiling" / "run-release-gui-smoke.ps1").read_text(encoding="utf-8")
@@ -479,6 +500,7 @@ class PreparationLinesOfTheCurrentSource(unittest.TestCase):
             event("play.triggered.begin", **cut),
             event("play.triggered.end", which=-1, **cut),
             smoke("measured_session", id=1),
+            smoke("summary", reason="play-stop", start_position=0, presented_frames=9, gui_fps_status_text="Playback: 23 fps"),
         ]
 
     def verify(self, lines, **options):
@@ -487,6 +509,14 @@ class PreparationLinesOfTheCurrentSource(unittest.TestCase):
 
     def test_the_order_and_cut_checks_read_the_current_lines(self):
         self.assertEqual(self.verify(self.lines()), dict(keyframes=2, preparation_ms=9010, final_precheck_ms=10322, position=0))
+
+    def test_the_summary_is_written_after_the_stop_line_and_before_the_stop_ends(self):
+        # The preparation reader takes the summary as the end of Play. In the app one unbroken call leads from the stop to it.
+        toggle = MAIN[MAIN.index("void MainWindow::on_actionPlay_toggled(bool checked)"):]
+        toggle = toggle[:toggle.index("\n}\n")]
+        steps = [toggle.index(text) for text in ('"play.toggled.begin"', 'finishPlaybackSmokeTelemetry( "play-stop" );',
+                                                 "resumePendingLookAssistAfterPlayStop();", '"play.toggled.end"')]
+        self.assertEqual(steps, sorted(steps))
 
     def test_an_older_saved_edit_is_no_fresh_sampling_in_any_mode(self):
         lines = self.lines()

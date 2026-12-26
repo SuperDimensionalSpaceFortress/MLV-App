@@ -17,7 +17,8 @@ def trace():
     ]
     return [prefix + "interaction_trace event=" + row for row in rows] + [
         prefix + "playback_smoke.start session=1 position=0 cut_in=1 cut_out=937 scale_request=1",
-        prefix + "playback_smoke.measured_session id=1"]
+        prefix + "playback_smoke.measured_session id=1",
+        prefix + 'playback_smoke.summary session=1 reason=play-stop presented_frames=599 start_position=0 gui_fps_status_text="Playback: 23 fps"']
 
 
 def check(rows, **kwargs):
@@ -30,8 +31,7 @@ CURVE = hashlib.sha256(KEYS.encode()).hexdigest()
 
 
 def measured_trace():
-    rows = trace()
-    marker = rows.pop()
+    *rows, marker, summary = trace()
     prefix = rows[0].split("look_assist.", 1)[0]
     rows[0] += " raw_fixes_enabled=1 inputs_sha256=" + "1" * 64
     rows[1] = rows[1].replace("keyframes=13", "keyframes=2")
@@ -50,6 +50,7 @@ def measured_trace():
         " binding_sha256=" + "3" * 64,
         marker,
         prefix + "play.toggled.begin checked=0 position=599",
+        summary,
         prefix + "play.toggled.end checked=0 position=599",
     ]
 
@@ -130,7 +131,7 @@ class MeasuredGrade(unittest.TestCase):
             rows[index] = rows[index].replace(old, new)
             with self.subTest(index=index, change=new), self.assertRaises(ValueError):
                 check(rows, require_measured=True)
-        for i in (1, 7, 8, 9, 10, 11, 12):
+        for i in (1, 7, 8, 9, 10, 11, 12, 14):
             rows = measured_trace()
             with self.subTest(duplicate=i), self.assertRaises(ValueError):
                 check(rows[:i+1] + rows[i:], require_measured=True)
@@ -210,7 +211,7 @@ class GradeHeldThroughPlay(unittest.TestCase):
     def test_a_look_applied_or_switched_during_play_is_refused_and_not_before_it(self):
         expected = check(measured_trace(), require_measured=True)
         play = next(i for i, row in enumerate(measured_trace()) if "playback_smoke.start" in row)
-        stop = next(i for i, row in enumerate(measured_trace()) if "toggled.begin checked=0" in row)
+        stop = next(i for i, row in enumerate(measured_trace()) if "playback_smoke.summary" in row)
         for name in ("look_assist.apply.result", "look_assist.toggle.begin", "look_assist.dynamic.toggle"):
             line = "interaction_trace event=" + name + " checked=0 detail=free text"
             for at in range(len(measured_trace()) + 1):
@@ -221,10 +222,23 @@ class GradeHeldThroughPlay(unittest.TestCase):
                     else:
                         self.assertEqual(check(self.with_line(line, at), require_measured=True), expected)
 
+    def test_the_line_of_a_trigger_alone_does_not_end_play(self):
+        # Open item A5 of r8. A trigger line with checked=0 and no stop: a grade change after it was let through.
+        head = measured_trace()[:13]
+        prefix = head[0].split("look_assist.", 1)[0]
+        for name in ("play.triggered.begin", "play.triggered.end", "play.toggled.begin", "play.toggled.end"):
+            alone = [*head, prefix + name + " checked=0 position=12"]
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, "went on and ended"):
+                    check(alone, require_measured=True)
+                changed = [*alone, prefix + "look_assist.apply.result ok=1", *measured_trace()[13:]]
+                with self.assertRaisesRegex(ValueError, "grade changed during Play"):
+                    check(changed, require_measured=True)
+
     def test_a_tag_inside_a_quoted_path_is_no_event(self):
         import random
         rng = random.Random(1225)
-        names = ["playback_smoke.start", "playback_smoke.measured_session", "interaction_trace event=play_gate.reserved",
+        names = ["playback_smoke.start", "playback_smoke.measured_session", "playback_smoke.summary", "interaction_trace event=play_gate.reserved",
                  "interaction_trace event=play.toggled.begin", "interaction_trace event=look_assist.dynamic.sample_complete",
                  "gui_smoke.mid_session_exposure_change", "interaction_trace event=look_assist.apply.result"]
         parts = ["C:/! Evidence", "a b", "checked=0", "[INFO]", "(z)", " "]
@@ -237,6 +251,56 @@ class GradeHeldThroughPlay(unittest.TestCase):
                 at = rng.randint(0, len(rows))
                 with self.subTest(path=path, at=at, options=options):
                     self.assertEqual(check(rows[:at] + [line] + rows[at:], **options), expected)
+
+
+class ThePlayWentOnAndEnded(unittest.TestCase):
+    """PLAYBACK-FRAME-HANDOFF-LAND-1 r15, finding 3 of sol's review of 8c631e11: a log cut off at the start of the measured Play."""
+
+    MODES = (dict(), dict(require_measured=True), dict(require_play_scale=True))
+
+    def rows(self, options):
+        rows = measured_trace() if options else trace()
+        if options:
+            rows[11] += " play_scale=1"
+        return rows
+
+    def test_the_input_of_the_review(self):
+        for options in self.MODES:
+            rows = self.rows(options)
+            at = next(i for i, row in enumerate(rows) if row.endswith("measured_session id=1"))
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "went on and ended"):
+                check(rows[:at + 1], **options)
+
+    def test_no_cut_off_log_gives_a_result(self):
+        # Every length in bytes, up to the last field the reader asks of the summary.
+        for options in self.MODES:
+            raw = "\r\n".join(self.rows(options)).encode()
+            expected = check(self.rows(options), **options)
+            whole = raw.index(b"start_position=0 gui") + len(b"start_position=0")
+            for size in range(1, whole):
+                part = raw[:size]
+                with self.subTest(size=size, options=options), self.assertRaises(ValueError):
+                    verify(part, hashlib.sha256(part).hexdigest(), **options)
+            self.assertEqual(verify(raw[:whole], hashlib.sha256(raw[:whole]).hexdigest(), **options), expected)
+
+    def test_only_the_end_of_this_play_counts(self):
+        for options in self.MODES:
+            rows = self.rows(options)
+            expected = check(rows, **options)
+            at = next(i for i, row in enumerate(rows) if "playback_smoke.summary" in row)
+            def changed(old, new):
+                self.assertIn(old, rows[at])
+                return check([*rows[:at], rows[at].replace(old, new), *rows[at + 1:]], **options)
+            self.assertEqual(changed("play-stop", "visual-capture"), expected)
+            for old, new in (("session=1", "session=2"), ("play-stop", "play-restart"), ("reason=play-stop ", ""),
+                             ("presented_frames=599", "presented_frames=1"), ("presented_frames=599", "presented_frames=0"),
+                             ("presented_frames=599 ", ""), ("start_position=0", "start_position=7"), ("start_position=0 ", "")):
+                with self.subTest(options=options, new=new), self.assertRaises(ValueError):
+                    changed(old, new)
+            for name, bad in dict(before_the_marker=[*rows[:at - (2 if options else 1)], rows[at], *rows[at - (2 if options else 1):at], *rows[at + 1:]],
+                                  first=[rows[at], *rows[:at], *rows[at + 1:]], twice=[*rows, rows[at]]).items():
+                with self.subTest(options=options, name=name), self.assertRaises(ValueError):
+                    check(bad, **options)
 
 
 class CurveOfTheDefaultMode(unittest.TestCase):
@@ -264,7 +328,7 @@ class Preparation(unittest.TestCase):
                     check(rows, **options)
 
     def test_letter_case_and_source_location_follow_the_hand_off_reader(self):
-        where = " (C:/!Layi Wkspc/MLV-App/platform/qt/MainWindow.cpp:27464)"
+        where = " (D:/! made up (x86)/qt/MainWindow.cpp:27464)"
         self.assertEqual(check([row + where for row in trace()]), check(trace()))
         self.assertEqual(check([row + where for row in measured_trace()], require_measured=True),
                          check(measured_trace(), require_measured=True))
@@ -287,7 +351,7 @@ class Preparation(unittest.TestCase):
     def test_play_before_delivery(self):
         rows = trace()
         with self.assertRaisesRegex(ValueError, "before keyframe"):
-            check([rows[0], rows[6], *rows[1:6], rows[7]])
+            check([rows[0], rows[6], *rows[1:6], *rows[7:]])
 
     def test_missing_or_repeated_event(self):
         rows = trace()

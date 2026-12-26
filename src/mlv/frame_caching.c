@@ -48,8 +48,19 @@ static MLV_DEBAYER_THREAD_LOCAL struct {
     int completed;
 } g_cpu_observation;
 
+/* The switch, one plain value for the whole process. Every function below that
+ * touches g_cpu_observation asks it first: on MinGW each access to that state is
+ * a call to __emutls_get_address, and the first one on a thread allocates. */
+static int g_cpu_observation_on = 0;
+
+void mlvSetCpuDebayerObservation(int on)
+{
+    g_cpu_observation_on = on != 0;
+}
+
 void mlvBeginCpuDebayerObservation(const mlvObject_t *video, uint64_t frame)
 {
+    if (!g_cpu_observation_on) return;
     g_cpu_observation.video = video;
     g_cpu_observation.frame = frame;
     g_cpu_observation.observed = MLV_CPU_UNOBSERVED;
@@ -61,6 +72,7 @@ void mlvBeginCpuDebayerObservation(const mlvObject_t *video, uint64_t frame)
  * single name describes the frame. */
 static void note_cpu_debayer(const mlvObject_t *video, uint64_t frame, int route)
 {
+    if (!g_cpu_observation_on) return;
     if (!g_cpu_observation.video) return;
     if (video != g_cpu_observation.video || frame != g_cpu_observation.frame
         || g_cpu_observation.completed)
@@ -84,6 +96,7 @@ static void note_cpu_debayer_kernel(const mlvObject_t *video, uint64_t frame, in
  * open on this thread. Without one it is not recorded. */
 void mlvNoteCpuBilinearKernel(int width, int height)
 {
+    if (!g_cpu_observation_on) return;
     if (g_cpu_observation.video)
         note_cpu_debayer_kernel(g_cpu_observation.video, g_cpu_observation.frame, 0, width, height);
 }
@@ -95,6 +108,7 @@ void mlvNoteCpuDebayerCacheHit(const mlvObject_t *video, uint64_t frame)
 
 int mlvEndCpuDebayerObservation(void)
 {
+    if (!g_cpu_observation_on) return MLV_CPU_UNOBSERVED;
     const int result = g_cpu_observation.observed;
     g_cpu_observation.video = NULL;
     g_cpu_observation.observed = MLV_CPU_UNOBSERVED;

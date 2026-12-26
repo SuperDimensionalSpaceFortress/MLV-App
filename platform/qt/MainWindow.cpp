@@ -2908,6 +2908,9 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     QLoggingCategory::setFilterRules(QStringLiteral("qt.network.ssl=false"));
 #endif
 
+    // PLAYBACK-FRAME-HANDOFF-LAND-1 r15: before any thread renders. While it is off no thread touches the observation state
+    mlvSetCpuDebayerObservation( playback_frame_handoff::requested() );
+
     //Set Render Thread
     m_pRenderThread = new RenderFrameThread();
     m_pRenderThread->start();

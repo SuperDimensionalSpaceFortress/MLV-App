@@ -80,7 +80,7 @@ def verbose(base):
     prefix = base.split("playback_smoke.", 1)[0]
     swaps = "".join(
         prefix + f"gpu_window.swap session=1 serial={i} qpc_ms={t}.000 utc=2026-12-23T00:44:57.705Z "
-        f"presented_serial={s} presented_serial_valid=1\r\n"
+        f"presented_serial={s} presented_serial_valid=1 at_return=1\r\n"
         for i, (t, s) in enumerate([(100, 14), (120, 14), (150, 15), (156, 15)], 1))
     totals = (prefix + "playback_smoke.gpu_window_swaps session=1 window_active=1 telemetry_enabled=1 "
               "swaps=4 max_gap_ms=30.000 max_gap_before_serial=2 max_gap_after_serial=3 "
@@ -95,8 +95,8 @@ def compact(n, count=None):
     base = log(n)
     count = n if count is None else count
     prefix = base.split("start session=", 1)[0]
-    rows = [f"{i+1},{100+i}.000,{14+min(i, n-1)},1" for i in range(count)]
-    tags = [f"swap_ring session=1 seen={count} rows={count} cols=serial,qpc_ms,presented_serial,valid"]
+    rows = [f"{i+1},{100+i}.000,{14+min(i, n-1)},1,1" for i in range(count)]
+    tags = [f"swap_ring session=1 seen={count} rows={count} cols=serial,qpc_ms,presented_serial,valid,at_return"]
     for first in range(0, count, 8):
         tags.append(f"swap_batch session=1 first={first} data=" + ";".join(rows[first:first+8]))
     tags.append("gpu_window_swaps session=1 window_active=1 telemetry_enabled=1 "
@@ -298,6 +298,8 @@ class PlaybackHandoffTests(unittest.TestCase):
             ("swap_batch session=1 first=8", "swap_batch session=1 first=0"),
             ("9,108.000,22,1", "9,108.000,22,0"), ("9,108.000,22,1", "9,108.000,22"),
             ("9,108.000,22,1", "9,108.000,22,1;"), ("9,108.000", "8,108.000"),
+            ("9,108.000,22,1,1", "9,108.000,22,1,2"), ("9,108.000,22,1,1", "9,108.000,22,1,"), ("9,108.000,22,1,1", "9,108.000,22,1"),
+            ("valid,at_return", "valid"),
             ("9,108.000", "9,109.000"), ("9,108.000", "9,nan"),
         ]:
             self.assertIn(old, sample)
@@ -553,14 +555,14 @@ class PlaybackHandoffTests(unittest.TestCase):
         window = (root / "GpuDisplayWindow.cpp").read_text(encoding="utf-8")
         main = (root / "MainWindow.cpp").read_text(encoding="utf-8")
         self.assertIn("gpu_window.swap session=%1 serial=%2 qpc_ms=%3 utc=%4", window)
-        self.assertIn("presented_serial=%5 presented_serial_valid=%6", window)
+        self.assertIn('presented_serial=%5 presented_serial_valid=%6 at_return=%7"', window)
         stop = window.split("GpuDisplayWindow::swapTelemetrySnapshot()", 1)[1].split(
             "void GpuDisplayWindow::noteRealSwap()", 1)[0]
         self.assertLess(stop.index("g_swapTelemetrySessionActive = false;"), stop.index("::summarize("))
         self.assertLess(stop.index("::summarize("), stop.index("!swapTelemetryPerEventLogEnabled()"))
         self.assertIn("&& playback_frame_handoff::requested() )", stop)
         self.assertIn("seen <= kSwapTelemetryRingCapacity ? static_cast<int>( seen ) : 0", stop)
-        self.assertIn("playback_smoke.swap_ring session=%1 seen=%2 rows=%3 cols=serial,qpc_ms,presented_serial,valid", stop)
+        self.assertIn('playback_smoke.swap_ring session=%1 seen=%2 rows=%3 cols=serial,qpc_ms,presented_serial,valid,at_return"', stop)
         self.assertIn("playback_smoke.swap_batch session=%1 first=%2 data=%3", stop)
         self.assertIn("kSwapTelemetryRingCapacity = 2048", (root / "GpuDisplayWindow.h").read_text("utf-8"))
         self.assertIn("task.requestSerial = readyFrame.requestSerial;", main)
@@ -684,9 +686,11 @@ class LogsOfTheRealApp(unittest.TestCase):
                     record_fields(line, 3)
 
 
-def painted(swaps, ring, stop=160, gate=216):
+def painted(swaps, ring, stop=160, gate=216, returned=None):
     """A Play of the frames 14 and 15 from 86 ms, with these swaps (ms, serial) and the totals the app derives from them: a swap
-    is a new frame when its serial is above every one before it (GpuWindowSwapTelemetryPolicy::isNewFrameSwap)."""
+    is a new frame when its serial is above every one before it (GpuWindowSwapTelemetryPolicy::isNewFrameSwap). returned holds
+    the at_return of each swap, all 1 by default; False writes the log of an app that does not say it."""
+    marks = [""] * len(swaps) if returned is False else [str(int(mark)) for mark in returned or [1] * len(swaps)]
     base = retime(log(2), stop - 86).replace(
         "handoffs session=1 ", f"handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms={stop}.000 closed_qpc_ms={stop}.000 ")
     prefix = base.split("playback_smoke.", 1)[0]
@@ -702,14 +706,91 @@ def painted(swaps, ring, stop=160, gate=216):
               f"new_frame_p95_gap_ms={sorted(frame_gaps)[(95 * len(frame_gaps) - 1) // 100]}.000 superseded_before_paint=0 "
               f"new_frame_swaps={len(fresh)} new_frame_max_gap_ms={max(frame_gaps)}.000")
     if ring:
-        rows = [f"{i},{t}.000,{s},1" for i, (t, s) in enumerate(swaps, 1)]
-        tags = [f"playback_smoke.swap_ring session=1 seen={len(rows)} rows={len(rows)} cols=serial,qpc_ms,presented_serial,valid"]
+        rows = [f"{i},{t}.000,{s},1" + (mark and "," + mark) for i, ((t, s), mark) in enumerate(zip(swaps, marks), 1)]
+        tags = [f"playback_smoke.swap_ring session=1 seen={len(rows)} rows={len(rows)} cols=serial,qpc_ms,presented_serial,valid"
+                + ("" if returned is False else ",at_return")]
         tags += [f"playback_smoke.swap_batch session=1 first={i} data=" + ";".join(rows[i:i + 8]) for i in range(0, len(rows), 8)]
         return base + "".join(prefix + tag + "\r\n" for tag in (*tags, totals))
     first, rest = base.split("\r\n", 1)
     events = "".join(f"{prefix}gpu_window.swap session=1 serial={i} qpc_ms={t}.000 utc=2026-12-23T00:44:57.705Z presented_serial={s} "
-                     "presented_serial_valid=1\r\n" for i, (t, s) in enumerate(swaps, 1))
+                     "presented_serial_valid=1" + (mark and " at_return=" + mark) + "\r\n"
+                     for i, ((t, s), mark) in enumerate(zip(swaps, marks), 1))
     return first + "\r\n" + events + rest + prefix + totals + "\r\n"
+
+
+class ASwapIsDatedAtItsReturnOrItsTimeIsUnknown(unittest.TestCase):
+    """PLAYBACK-FRAME-HANDOFF-LAND-1 r15, finding 4 of sol's review of 8c631e11. Qt gives a later signal for its own swaps and no
+    time at their return."""
+
+    OPTIONS = dict(require_swap_trace=True, require_stop_clock=True)
+    FIRST = ("play_to_first_swap_ms",)
+    PLAY = ("last_new_frame_to_play_stop_ms", "max_gap_ms", "p95_gap_ms", "gaps_at_least_two_native_periods", "longest_gap",
+            "frames_per_second", "painted_after_play_stop")
+    FRAMES = ("source_jump_timing", "new_frame_fps_including_stop", "p95_including_stop_ms", "p95_between_frames_ms",
+              "between_frames_fps", "last_new_frame_to_gate_ms", "worst_interval_fps_equivalent", "max_between_frames_ms",
+              "before_request", "after_request", "max_including_stop_ms", "before_source", "after_source")
+    SWAPS = ("max_swap_gap_ms", "swap_fps")
+
+    def read(self, swaps, ring, **options):
+        trace = inspect(painted(swaps, ring, **options), **self.OPTIONS)["window_swap_trace"]
+        return {**trace, **trace.pop("playback_window")}
+
+    def test_the_input_of_the_review(self):
+        # Play starts at 86, the swaps return at 100 and 150, and each slot runs `late` ms after its swap. The review had 8 and 0,
+        # and read 22 ms to the first swap and a largest gap of 42 ms, where 14 and 50 are true.
+        for ring in (False, True):
+            true = self.read([(100, 14), (150, 15)], ring)
+            self.assertEqual((true["play_to_first_swap_ms"], true["max_gap_ms"]), (14, 50))
+            self.assertNotIn("unknown_swap_times", true)
+            for late in ((8, 0), (0, 0), (1, 1), (0, 8)):
+                late_swaps = [(100 + late[0], 14), (150 + late[1], 15)]
+                for returned, why in ((False, "the log does not say"), ([0, 0], "2 of 2 swaps are dated after their return")):
+                    with self.subTest(ring=ring, late=late, returned=returned):
+                        got = self.read(late_swaps, ring, returned=returned)
+                        for name in self.FIRST + self.PLAY + self.FRAMES + self.SWAPS:
+                            self.assertIsNone(got[name], name)
+                        self.assertIn(why, got["unknown_swap_times"])
+                        self.assertEqual((got["swaps"], got["repaints"], got["play_stop_to_summary_gate_ms"]), (2, 0, 56))
+
+    def test_a_figure_is_the_true_one_or_unknown(self):
+        # The oracle knows when each swap returned. A slot runs up to 12 ms later, before the next swap. Whatever the mix, a figure is
+        # what the return times give, or it is null, and it is null only when a time it stands on is not a return time.
+        import random
+        rng = random.Random(1185)
+        for _ in range(500):
+            ring, count = rng.random() < .5, rng.randint(2, 12)
+            back = [100]
+            while len(back) < count:
+                back.append(back[-1] + rng.randint(14, 60))
+            second, stop = rng.randint(1, count - 1), back[-1] + rng.randint(13, 40)
+            times = dict(stop=stop, gate=stop + rng.randint(0, 100))
+            serials = [14 if i < second else 15 for i in range(count)]
+            marks = [rng.random() < .7 for _ in back]
+            shown = [t if mark else t + rng.randint(0, 12) for t, mark in zip(back, marks)]
+            with self.subTest(ring=ring, back=back, shown=shown, marks=marks, second=second, **times):
+                true = self.read(list(zip(back, serials)), ring, **times)
+                got = self.read(list(zip(shown, serials)), ring, returned=marks, **times)
+                for names, dated in ((self.FIRST, marks[0]), (self.PLAY + self.FRAMES, marks[0] and marks[second]), (self.SWAPS, all(marks))):
+                    for name in names:
+                        self.assertEqual(got[name], true[name] if dated else None, name)
+                self.assertEqual("unknown_swap_times" in got, not all(marks))
+
+    def test_a_repaint_of_before_play_by_qt_leaves_the_figures_of_this_play_known(self):
+        for ring in (False, True):
+            got = self.read([(92, 13), (100, 14), (150, 15)], ring, returned=[0, 1, 1])
+            self.assertEqual(got.pop("repaints_before_first_frame"), 1)
+            self.assertEqual(got, self.read([(100, 14), (150, 15)], ring))
+
+    def test_a_mark_is_there_for_every_swap_or_for_none(self):
+        text = painted([(100, 14), (150, 15)], False)
+        for old, new in ((" at_return=1", ""), ("at_return=1", "at_return=2"), ("at_return=1", "at_return="), ("at_return=1", "at_return=01")):
+            with self.subTest(new=new), self.assertRaisesRegex(ValueError, "mark of a swap time"):
+                inspect(text.replace(old, new, 1), **self.OPTIONS)
+
+    def test_the_help_states_the_limit(self):
+        from tools.profiling import playback_handoffs
+        for part in ("MLVAPP_GPU_WINDOW_PAINT_PER_SUBMIT=0", "at_return", "unknown_swap_times"):
+            self.assertIn(part, playback_handoffs.__doc__)
 
 
 class ARepaintOfTheFrameFromBeforePlay(unittest.TestCase):

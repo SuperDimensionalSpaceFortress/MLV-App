@@ -13425,6 +13425,11 @@ TEST(DualIsoPipeline, AFinishedFrameFromAnyProcessedCacheIsObservedOnceAsACacheH
     fixture.processing()->use_cam_matrix = 0;   // the 8-bit entry then goes through processed16
     ASSERT_TRUE(processingCanUseDirect8BitOutput(fixture.processing()) == 0);
     ASSERT_TRUE(getMlvFrames(fixture.video()) >= 2);
+    struct ObservationOn   // off by default; the app sets it once at its start
+    {
+        ObservationOn() { mlvSetCpuDebayerObservation(1); }
+        ~ObservationOn() { mlvSetCpuDebayerObservation(0); }
+    } const observationOn;
 
     const auto observe = [&](uint64_t frame, auto render) {
         mlvBeginCpuDebayerObservation(fixture.video(), frame);

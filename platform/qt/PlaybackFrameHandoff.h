@@ -24,12 +24,20 @@
 
 namespace playback_frame_handoff
 {
-// The one reader of the switch. The frame rows (MainWindow) and the swap ring
-// (GpuDisplayWindow) both ask here, so no value can turn on only one of them.
-inline bool requested()
+// What the environment says now. The app asks requested().
+inline bool switchedOn()
 {
     return playback_env_flag::resolve(
         playback_env_flag::parse( qgetenv( "MLVAPP_PLAYBACK_FRAME_HANDOFFS" ).constData() ), false );
+}
+
+// The switch, read once for the process. The frame rows (MainWindow), the swap ring
+// (GpuDisplayWindow) and the CPU observation (mlvSetCpuDebayerObservation) all take
+// it from here, so no value can turn on only one of them.
+inline bool requested()
+{
+    static const bool on = switchedOn();
+    return on;
 }
 
 // A texture without readback can be produced by several presenters. Use

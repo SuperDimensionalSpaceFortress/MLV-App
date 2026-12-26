@@ -363,7 +363,7 @@ GpuWindowSwapTelemetrySnapshot GpuDisplayWindow::swapTelemetrySnapshot()
         const int rows = seen <= kSwapTelemetryRingCapacity ? static_cast<int>( seen ) : 0;
         const auto session = static_cast<qulonglong>( snapshot.sessionId );
         QStringList lines;
-        lines << QStringLiteral( "playback_smoke.swap_ring session=%1 seen=%2 rows=%3 cols=serial,qpc_ms,presented_serial,valid" )
+        lines << QStringLiteral( "playback_smoke.swap_ring session=%1 seen=%2 rows=%3 cols=serial,qpc_ms,presented_serial,valid,at_return" )
                      .arg( session ).arg( static_cast<qulonglong>( seen ) ).arg( rows );
         for ( int first = 0; first < rows; first += 8 )
         {
@@ -371,9 +371,10 @@ GpuWindowSwapTelemetrySnapshot GpuDisplayWindow::swapTelemetrySnapshot()
             for ( int i = first; i < rows && i < first + 8; ++i )
             {
                 const auto &r = win->m_swapTelemetryRing[ static_cast<std::size_t>( i ) ];
-                data << QStringLiteral( "%1,%2,%3,%4" )
+                data << QStringLiteral( "%1,%2,%3,%4,%5" )
                             .arg( static_cast<qulonglong>( r.swapSerial ) ).arg( r.qpcMs, 0, 'f', 3 )
-                            .arg( static_cast<qulonglong>( r.presentedSerial ) ).arg( r.presentedSerialValid ? 1 : 0 );
+                            .arg( static_cast<qulonglong>( r.presentedSerial ) ).arg( r.presentedSerialValid ? 1 : 0 )
+                            .arg( r.atReturn ? 1 : 0 );
             }
             lines << QStringLiteral( "playback_smoke.swap_batch session=%1 first=%2 data=%3" )
                          .arg( session ).arg( first ).arg( data.join( QLatin1Char( ';' ) ) );
@@ -389,15 +390,15 @@ void GpuDisplayWindow::noteRealSwap()
     // Closed session (past the gate, or no session begun yet): a queued or
     // screenshot-capture swap must not be attributed to a finished session.
     if ( !g_swapTelemetrySessionActive ) return;
-    noteRealSwapAt( mlv_stage_timing_now() );
+    noteRealSwapAt( mlv_stage_timing_now(), false );
 }
 
-void GpuDisplayWindow::noteRealSwapAt(double returnedStageTime)
+void GpuDisplayWindow::noteRealSwapAt(double stageTime, bool atReturn)
 {
     if ( !swapTelemetryEnabled() ) return;
     if ( !g_swapTelemetrySessionActive ) return;
 
-    const double qpcMs = returnedStageTime * 1000.0;
+    const double qpcMs = stageTime * 1000.0;
     const quint64 swapSerial = ++m_swapTelemetryCounters.swapCount;
     const QString utc = QDateTime::currentDateTimeUtc().toString( Qt::ISODateWithMs );
 
@@ -406,6 +407,7 @@ void GpuDisplayWindow::noteRealSwapAt(double returnedStageTime)
     record.qpcMs = qpcMs;
     record.presentedSerial = m_presentedSerial;
     record.presentedSerialValid = m_presentedSerialValid;
+    record.atReturn = atReturn;
     m_swapTelemetryRing[ static_cast<std::size_t>( ( swapSerial - 1 ) % kSwapTelemetryRingCapacity ) ] = record;
 
     if ( swapSerial == 1 )
@@ -463,13 +465,14 @@ void GpuDisplayWindow::noteRealSwapAt(double returnedStageTime)
         qInfo().noquote()
             << QStringLiteral(
                    "gpu_window.swap session=%1 serial=%2 qpc_ms=%3 utc=%4 "
-                   "presented_serial=%5 presented_serial_valid=%6" )
+                   "presented_serial=%5 presented_serial_valid=%6 at_return=%7" )
                    .arg( static_cast<qulonglong>( g_swapTelemetrySessionId ) )
                    .arg( static_cast<qulonglong>( record.swapSerial ) )
                    .arg( record.qpcMs, 0, 'f', 3 )
                    .arg( utc )
                    .arg( static_cast<qulonglong>( record.presentedSerial ) )
-                   .arg( record.presentedSerialValid ? 1 : 0 );
+                   .arg( record.presentedSerialValid ? 1 : 0 )
+                   .arg( record.atReturn ? 1 : 0 );
     }
 }
 
@@ -2999,7 +3002,7 @@ void GpuDisplayWindow::swapOutsidePaintEventAndRecord(GpuDisplayWindow *win, QOp
     // NOT fire for it -- record it explicitly so swap telemetry covers every real swap.
     // PLAYBACK-CPU-VISUAL-CAPTURE-TIMING-2 r2: the screenshot grab and the visual-capture
     // forced paint both swap HERE, once per frame they paint, never inline.
-    if ( swapTelemetryEnabled() ) win->noteRealSwap();
+    if ( swapTelemetryEnabled() ) win->noteRealSwapAt( mlv_stage_timing_now() );
     // PLAYBACK-PRESENT-TAIL-TIMING-1: a path-2 swap inside the tail window (gated like the recorder above)
     if ( swapTelemetryEnabled() ) win->m_tailWindow.grabSwap();
 }

@@ -22,7 +22,7 @@ swap ring to submissions. A wrapped ring or counters alone cannot establish
 this mapping. Stop-gate time includes end-of-session logging. Only interior
 intervals identify a pair of frame sources. Never change the timing
 arm's logging settings for this check, as synchronous logging affects cadence.
-For new GPU runs use --require-swap-trace --require-stop-clock. The nested
+For new GPU runs use --require-swap-trace --require-stop-clock, and leave painting at the submission on. The nested
 playback_window measures first swap through Play stop, including a genuine
 terminal pause. The original gate-based metrics also include summary overhead.
 Play stop is the moment Play was switched off, or the moment the session closed when Play went on
@@ -43,6 +43,12 @@ Stop puts it, or cut-in moved during Play, also when it was put back. A log that
 cut-in stood at the close, gives null too.
 Qt can repaint the frame of before Play until the first new one is painted. Its serial is below start_serial. Such swaps
 are checked with the app's totals and then left out of every figure; repaints_before_first_frame counts them.
+A swap's own time is the moment it returned. The app reads that moment for the swaps it makes itself. For a swap that Qt makes
+on its own (all of them with MLVAPP_GPU_WINDOW_PAINT_PER_SUBMIT=0) it has only a later signal, and other work can run in
+between, so that time is late by an unknown amount. The log says which of the two each time is (at_return). Figures of the
+swaps come from return times only. The first swap is unknown when its own time is not one, every figure of the gaps and rates
+of new frames when the time of any new frame is not one, and those of all swaps when the time of any swap is not one. They are
+then null, and unknown_swap_times gives the reason. An older log does not say it for any swap, so there all of them are null.
 A null figure is unknown; take it from no other field.
 These contradictions are refused: a scale clamp that is off but names a requested scale, a frame record
 (HEAVY arm) that differs from its row, a run identity with another native rate or another render size, a summary of
@@ -82,6 +88,7 @@ COLUMNS = ("serial,display,request,render_input,image_w,image_h,"
            "recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter")
 CPU_COLUMNS = COLUMNS + ",cpu_observation"
 TIMED_COLUMNS = CPU_COLUMNS + ",handoff_us"
+SWAP_COLUMNS = "serial,qpc_ms,presented_serial,valid"
 CPU_OBSERVATIONS = ("unobserved", "bilinear", "amaze", "cache", "ambiguous")
 PRESENTERS = ("none", "cuda_direct", "cuda_retained", "cuda_bridge", "gl_compute", "bilinear", "unknown", "amaze_texture")
 EXPECTED = {"none": {0}, "cuda_amaze": {1, 2, 3}, "gl_amaze": {4}, "bilinear": {5}, "amaze_texture": {7}}
@@ -249,8 +256,9 @@ def p95(samples):
 
 def ring_events(header, take):
     n = number(header.get("rows", ""), 2048)
+    marked = header.get("cols") == SWAP_COLUMNS + ",at_return"
     require(n > 0 and header.get("seen") == str(n)
-            and header.get("cols") == "serial,qpc_ms,presented_serial,valid"
+            and (marked or header.get("cols") == SWAP_COLUMNS)
             and set(header) == {"session", "seen", "rows", "cols"}, "incomplete swap ring")
     events = []
     for first in range(0, n, 8):
@@ -261,9 +269,11 @@ def ring_events(header, take):
         require(len(rows) == min(8, n - first), "wrong swap batch length")
         for row in rows:
             parts = row.split(",")
-            require(len(parts) == 4, "bad swap row")
+            require(len(parts) == 4 + marked, "bad swap row")
             events.append(dict(session=fields["session"], serial=parts[0], qpc_ms=parts[1],
                                presented_serial=parts[2], presented_serial_valid=parts[3]))
+            if marked:
+                events[-1]["at_return"] = parts[4]
     return events
 
 
@@ -309,11 +319,17 @@ def swap_trace(events, totals, serials, sources, compact, clock, native_mfps, fl
             and totals.get("swaps_minus_frames_presented") == str(count - len(serials))
             and totals.get("superseded_before_paint") == "0", "swap totals disagree")
     frames, times, gaps, early = [], [], [], 0
+    # Which swaps, and which first swaps of a frame, are dated at their return. An older log does not say it for any swap.
+    marks = {event.get("at_return") for event in events}
+    require(marks == {None} or marks <= {"0", "1"}, "missing or invalid mark of a swap time")
+    returned, frames_returned = [], []
+    keys = {"session", "serial", "qpc_ms", "presented_serial", "presented_serial_valid"}
+    keys |= (set() if compact else {"utc"}) | (set() if marks == {None} else {"at_return"})
     for i, event in enumerate(events, 1):
         require(event.get("serial") == str(i) and event.get("presented_serial_valid") == "1",
                 "missing or invalid swap")
-        keys = {"session", "serial", "qpc_ms", "presented_serial", "presented_serial_valid"}
-        require(set(event) == (keys if compact else keys | {"utc"}), "unexpected swap fields")
+        require(set(event) == keys, "unexpected swap fields")
+        returned.append(event.get("at_return") == "1")
         now = thousandths(event.get("qpc_ms", ""))
         if times:
             require(now >= times[-1], "swap clock regressed")
@@ -322,6 +338,7 @@ def swap_trace(events, totals, serials, sources, compact, clock, native_mfps, fl
         serial = number(event.get("presented_serial", ""))
         if not frames or serial != frames[-1][0]:
             frames.append((serial, now))
+            frames_returned.append(returned[-1])
         early += serial < min(floor, serials[0])
     # The app counts the first swap of a serial above all before it as a new frame, also one from before this Play.
     painted = [serial for serial, _ in frames]
@@ -357,6 +374,7 @@ def swap_trace(events, totals, serials, sources, compact, clock, native_mfps, fl
     if early:
         # The app's totals are checked. What is reported starts at the first frame of this Play.
         frames, intervals, times, gaps = frames[old:], intervals[old:], times[early:], gaps[early:]
+        returned, frames_returned = returned[early:], frames_returned[old:]
         count = len(times)
         extra["repaints_before_first_frame"] = early
     interior = frames[-1][1] - frames[0][1]
@@ -367,6 +385,13 @@ def swap_trace(events, totals, serials, sources, compact, clock, native_mfps, fl
         gated_rate = round(len(frames) * 1_000_000 / (times[-1] + last_to_gate - times[0]), 3)
     worst = max(intervals)
     idx = intervals.index(worst)
+
+    def known(figures, dated):
+        return figures if all(dated) else dict.fromkeys(figures)
+
+    if not all(returned):
+        extra["unknown_swap_times"] = ("the log does not say which swap times were read at the return of the swap" if marks == {None} else
+                                       f"{returned.count(False)} of {count} swaps are dated after their return, by Qt's signal")
     if clock is not None:
         start, stop, closed = clock
         # The app resets the swap counters just before Play. Three rounded values can disagree by one microsecond.
@@ -387,11 +412,12 @@ def swap_trace(events, totals, serials, sources, compact, clock, native_mfps, fl
         longest = max(play_gaps)
         first = play_gaps.index(longest)
         terminal = first == len(play_intervals)
-        extra["source_jump_timing"] = source_jump_timing(sources[:painted], play_intervals, native_mfps)
-        extra["playback_window"] = dict(
-            play_to_first_swap_ms=(times[0] - start) / 1000,
+        extra.update(known(dict(source_jump_timing=source_jump_timing(sources[:painted], play_intervals, native_mfps)), frames_returned))
+        # The gate is the last swap's time plus the app's own distance to it, so what that time is does not matter here.
+        extra["playback_window"] = dict(play_stop_to_summary_gate_ms=max(0, overhead) / 1000)
+        extra["playback_window"].update(known(dict(play_to_first_swap_ms=(times[0] - start) / 1000), returned[:1]))
+        extra["playback_window"].update(known(dict(
             last_new_frame_to_play_stop_ms=play_tail / 1000,
-            play_stop_to_summary_gate_ms=max(0, overhead) / 1000,
             max_gap_ms=longest / 1000, p95_gap_ms=p95(play_gaps) / 1000,
             gaps_at_least_two_native_periods=sum(long_frame_gap(gap, native_mfps) for gap in play_gaps),
             longest_gap=dict(end="play_stop" if terminal else "new_frame",
@@ -401,16 +427,18 @@ def swap_trace(events, totals, serials, sources, compact, clock, native_mfps, fl
                              native_periods=round(longest * native_mfps / 1_000_000_000, 3),
                              occurrences=play_gaps.count(longest)),
             frames_per_second=round(painted * 1_000_000 / (stop - times[0]), 3),
-            painted_after_play_stop=len(frames) - painted)
-    return dict(swaps=count, repaints=count - len(frames), max_swap_gap_ms=maximum / 1000,
-                swap_fps=swap_rate, new_frame_fps_including_stop=gated_rate,
-                p95_including_stop_ms=gated_p95 / 1000, p95_between_frames_ms=p95(intervals) / 1000,
-                between_frames_fps=round(len(intervals) * 1_000_000 / interior, 3),
-                last_new_frame_to_gate_ms=tail / 1000,
-                worst_interval_fps_equivalent=round(1_000_000 / worst, 3) if worst else None,
-                max_between_frames_ms=worst / 1000, before_request=serials[idx],
-                after_request=serials[idx + 1], max_including_stop_ms=gated / 1000,
-                before_source=sources[idx], after_source=sources[idx + 1], **extra)
+            painted_after_play_stop=len(frames) - painted), frames_returned))
+    return dict(swaps=count, repaints=count - len(frames),
+                **known(dict(max_swap_gap_ms=maximum / 1000, swap_fps=swap_rate), returned),
+                **known(dict(
+                    new_frame_fps_including_stop=gated_rate,
+                    p95_including_stop_ms=gated_p95 / 1000, p95_between_frames_ms=p95(intervals) / 1000,
+                    between_frames_fps=round(len(intervals) * 1_000_000 / interior, 3),
+                    last_new_frame_to_gate_ms=tail / 1000,
+                    worst_interval_fps_equivalent=round(1_000_000 / worst, 3) if worst else None,
+                    max_between_frames_ms=worst / 1000, before_request=serials[idx],
+                    after_request=serials[idx + 1], max_including_stop_ms=gated / 1000,
+                    before_source=sources[idx], after_source=sources[idx + 1]), frames_returned), **extra)
 
 
 def check_play_settings(start, summary, first_source, expected):

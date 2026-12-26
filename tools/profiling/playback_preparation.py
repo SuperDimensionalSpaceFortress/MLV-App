@@ -11,6 +11,10 @@ It requires the untrimmed curve to match and the grade binding to survive
 Play in this run. Use --require-play-scale for new full-resolution comparisons.
 It includes the measured checks and requires the effective scale at Play.
 Older logs without that field can still describe preparation and the grade.
+In every mode the log must show that the measured Play went on and ended: its
+playback_smoke.summary, of at least two frames. A log cut off before that is
+refused. That record is also where Play ends for the checks below. A stop that
+only begins, or the line of a trigger alone, does not end it.
 A printed curve must follow the app's own rules for each keyframe and lie inside
 the cut, in every mode. With the measured checks, these logged grade changes
 during Play refuse the run: the smoke exposure step, a look applied, a Look
@@ -38,15 +42,16 @@ SETTLE = "gui_smoke.look_assist_settle"
 RESERVE = "play_gate.reserved"
 PLAY = "playback_smoke.start"
 TIMED = "playback_smoke.measured_session"   # the app names the Play it timed, once, after starting it
-ORDER = [SAMPLE, DONE, CHECK, SETTLE, CHECK, RESERVE, PLAY, TIMED]
+ENDED = "playback_smoke.summary"   # written when that Play's session closes
+ORDER = [SAMPLE, DONE, CHECK, SETTLE, CHECK, RESERVE, PLAY, TIMED, ENDED]
 SAMPLER = "look_assist.dynamic.sampler"
 TOGGLE = ("play.toggled.begin", "play.toggled.end")
 TRIGGER = ("play.triggered.begin", "play.triggered.end")
 MEASURED_ORDER = [SAMPLE, SAMPLER, DONE, CHECK, SETTLE, CHECK, RESERVE, TOGGLE[0], PLAY,
-                  TOGGLE[1], *TRIGGER, TIMED]
+                  TOGGLE[1], *TRIGGER, TIMED, ENDED]
 # Exposure, temperature and tint of one keyframe, as LookAssistKeyframeCurve::parse() takes them.
 KEY_LIMITS = ((-400, 400), (2000, 10000), (-100, 100))
-BASE = (r"playback_smoke\.(?:start|measured_session)\b|interaction_trace event=("
+BASE = (r"playback_smoke\.(?:start|measured_session|summary)\b|interaction_trace event=("
         r"look_assist\.dynamic\.sample_\w+|automation\.look_assist_precheck|"
         r"gui_smoke\.look_assist_(?:safety_fallback_)?settle|play_gate\.\w+")
 EVENT = re.compile(BASE + r")\b")
@@ -71,7 +76,7 @@ def valid_curve(keys, first, last):
 
 
 def measured_grade(rows, *, require_play_scale=False):
-    sampling, sampler, done, initial, _, _, _, toggle, play, toggled, trigger, triggered, _ = rows
+    sampling, sampler, done, initial, _, _, _, toggle, play, toggled, trigger, triggered, _, _ = rows
     for fields, key in ((sampling, "inputs_sha256"), (done, "curve_sha256"), (done, "binding_sha256")):
         require(re.fullmatch("[0-9a-f]{64}", fields.get(key, "")), "missing or invalid grade digest")
     mode = sampler.get("mode")
@@ -123,7 +128,6 @@ def verify(raw, digest, *, require_measured=False, require_play_scale=False):
     require(hashlib.sha256(raw).hexdigest() == digest.lower(), "receipt log digest mismatch")
     rows = []
     thread = None
-    stopped = False
     event, order = (MEASURED_EVENT, MEASURED_ORDER) if require_measured else (EVENT, ORDER)
     for line in physical_lines(raw):
         match = record_at(line, event)
@@ -132,8 +136,8 @@ def verify(raw, digest, *, require_measured=False, require_play_scale=False):
         prefix = line[:match.start()]
         tag = match[1] or match[0]
         if tag in LOOK_CHANGES or tag == EXPOSURE_STEP:
-            # Before Play a look is applied in the ordinary course, and after the stop nothing is measured any more.
-            if not stopped:
+            # Before Play a look is applied in the ordinary course, and after its summary nothing is measured any more.
+            if len(rows) < len(order):
                 if tag == EXPOSURE_STEP:
                     require(record_fields(line, match.end())[0].get("applied") == "0", "the grade changed during Play")
                 else:
@@ -146,15 +150,15 @@ def verify(raw, digest, *, require_measured=False, require_play_scale=False):
         require(thread == current, "events span multiple threads")
         if tag == PLAY and len(rows) < 2:
             raise ValueError("Play before keyframe delivery")
-        if (require_measured and len(rows) == len(order) and tag in (*TOGGLE, *TRIGGER)
+        if (require_measured and len(rows) >= len(order) - 1 and tag in (*TOGGLE, *TRIGGER)
                 and fields.get("checked") == "0"):
-            stopped = True
-            continue  # A later stop has its own toggle and sometimes a trigger.
+            continue  # The stop has its own toggle around the summary and sometimes a trigger. Neither is the end.
         require(len(rows) < len(order) and tag == order[len(rows)],
                 "out of order or unexpected event " + tag)
         rows.append(fields)
-    require(len(rows) == len(order), "incomplete preparation or missing Play")
-    sampling, done, initial, settle, measured, reserved, play, timed = (
+    require(len(rows) >= len(order) - 1, "incomplete preparation or missing Play")
+    require(len(rows) == len(order), "the log does not show that the measured Play went on and ended")
+    sampling, done, initial, settle, measured, reserved, play, timed, ended = (
         row for name, row in zip(order, rows) if name in ORDER)
 
     def read(row, key, maximum=2147483647):
@@ -171,6 +175,10 @@ def verify(raw, digest, *, require_measured=False, require_play_scale=False):
             and play.get("session") == play.get("scale_request") == "1", "unexpected run")
     require(timed == {"id": "1"}, "the prepared Play is not the measured one")
     pos = read(play, "position")
+    # The hand-off reader takes the same two reasons and the same least number of frames.
+    require(ended.get("session") == "1" and ended.get("reason") in ("play-stop", "visual-capture")
+            and read(ended, "start_position") == pos and read(ended, "presented_frames") >= 2,
+            "the summary is not one of the measured Play having gone on and ended")
     first, last = read(play, "cut_in") - 1, read(play, "cut_out") - 1
     require(0 <= first <= pos < last and read(reserved, "position") == read(settle, "position") == pos
             and read(reserved, "cut_in") == first + 1 and read(reserved, "cut_out") == last + 1

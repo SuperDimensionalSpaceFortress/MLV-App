@@ -12,6 +12,12 @@ using playback_frame_handoff::Presenter;
 using playback_frame_handoff::Row;
 using playback_frame_handoff::Recorder;
 constexpr Row held { 17, 51, 51, 48, 1808, 2268, 904, 1134, 2, 4, -1, Presenter::CudaDirect };
+// The app sets it once at its start. It is off by default.
+struct ObservationOn
+{
+    ObservationOn() { mlvSetCpuDebayerObservation( 1 ); }
+    ~ObservationOn() { mlvSetCpuDebayerObservation( 0 ); }
+};
 }
 
 TEST(PlaybackFrameHandoff, RetainsRequestedAndSelectedInputsAndBothSizes)
@@ -216,13 +222,90 @@ TEST(PlaybackFrameHandoff, OnlyTheExactOnValuesAskForTheRecord)
     const QByteArray before = qgetenv(name);
     const auto with = [&](const char *value) {
         qputenv(name, value);
-        return playback_frame_handoff::requested();
+        return playback_frame_handoff::switchedOn();
     };
     for (const char *on : { "1", "true", "on", "yes", " TRUE " }) ASSERT_TRUE(with(on));
     for (const char *off : { "1garbage", "2", "0", "false", "off", "no", "", " " }) ASSERT_FALSE(with(off));
+    // The app reads it once: a value that changes later cannot turn on only a part of the record.
     qunsetenv(name);
-    ASSERT_FALSE(playback_frame_handoff::requested());
+    ASSERT_FALSE(playback_frame_handoff::switchedOn());
+    const bool first = playback_frame_handoff::requested();
+    ASSERT_TRUE(with(first ? "0" : "1") != first);
+    ASSERT_TRUE(playback_frame_handoff::requested() == first);
     if (was) qputenv(name, before);
+    else qunsetenv(name);
+}
+
+// Review finding 1 of r14 (O-01). What a thread's observation holds shows whether a call touched it: an attempt is left open on this
+// thread with a cache hit in it, then the switch goes off and every entry runs. Each one that writes would change or close it.
+TEST(PlaybackFrameHandoff, WithTheSwitchOffNoCallTouchesTheObservation)
+{
+    const char *name = "MLVAPP_PLAYBACK_FRAME_HANDOFFS";
+    const bool was = qEnvironmentVariableIsSet(name);
+    const QByteArray before = qgetenv(name);
+    auto video = std::make_unique<mlvObject_t>();
+    video->RAWI.xRes = video->RAWI.yRes = 64;
+    std::vector<float> scratch(64 * 64, 0.0f);
+    std::vector<uint16_t> out(3 * 64 * 64);
+    const auto everyEntry = [&]() {
+        mlvBeginCpuDebayerObservation(video.get(), 9);
+        ASSERT_TRUE(get_mlv_raw_frame_debayered_from_processed_raw_u16_dims(
+            video.get(), 9, 64, 64, scratch.data(), out.data(), 1, 0, 1, 0, "synthetic"));
+        mlvNoteCpuBilinearKernel(64, 64);
+        mlvNoteCpuDebayerCacheHit(video.get(), 9);
+        return mlvEndCpuDebayerObservation();
+    };
+    for (const char *value : { static_cast<const char *>(nullptr), "off", "1garbage" })
+    {
+        if (value) qputenv(name, value);
+        else qunsetenv(name);
+        mlvSetCpuDebayerObservation(1);
+        mlvBeginCpuDebayerObservation(video.get(), 7);
+        mlvNoteCpuDebayerCacheHit(video.get(), 7);
+        mlvSetCpuDebayerObservation(playback_frame_handoff::switchedOn());
+        ASSERT_EQ(int(MLV_CPU_UNOBSERVED), everyEntry());
+        mlvSetCpuDebayerObservation(1);
+        ASSERT_EQ(int(MLV_CPU_CACHE), mlvEndCpuDebayerObservation());
+    }
+    // With it on the same calls are one attempt with three notes, which no single name describes.
+    qputenv(name, "1");
+    mlvSetCpuDebayerObservation(playback_frame_handoff::switchedOn());
+    ASSERT_EQ(int(MLV_CPU_AMBIGUOUS), everyEntry());
+    mlvSetCpuDebayerObservation(0);
+    if (was) qputenv(name, before);
+    else qunsetenv(name);
+}
+
+// A read leaves no trace, so the source is read for it: each function that names the state asks the switch in its first line, and
+// no other file can name it. The app sets the switch before it makes the render thread.
+TEST(PlaybackFrameHandoff, EveryFunctionThatNamesTheObservationAsksTheSwitchFirst)
+{
+    auto source = [](const QString &name) {
+        QFile file(repo_file_path(name));
+        ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+        return QString::fromUtf8(file.readAll());
+    };
+    const QString cache = source(QStringLiteral("src/mlv/frame_caching.c"));
+    const QString state = QStringLiteral("g_cpu_observation.");
+    const QString guard = QStringLiteral("\n{\n    if (!g_cpu_observation_on) return");
+    int functions = 0;
+    for (int at = cache.indexOf(state); at >= 0; ++functions)
+    {
+        const int body = cache.lastIndexOf(QStringLiteral("\n{\n"), at);
+        ASSERT_TRUE(body >= 0);
+        ASSERT_EQ(guard.toStdString(), cache.mid(body, guard.size()).toStdString());
+        at = cache.indexOf(state, cache.indexOf(QStringLiteral("\n}\n"), at));
+    }
+    ASSERT_EQ(4, functions);
+    ASSERT_EQ(1, cache.count(QStringLiteral("g_cpu_observation;")));
+    ASSERT_TRUE(cache.contains(QStringLiteral("\nstatic int g_cpu_observation_on = 0;\n")));
+    ASSERT_EQ(1, cache.count(QStringLiteral("g_cpu_observation_on = on")));
+
+    const QString gui = source(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const int set = gui.indexOf(QStringLiteral("mlvSetCpuDebayerObservation( playback_frame_handoff::requested() );"));
+    const int thread = gui.indexOf(QStringLiteral("m_pRenderThread = new RenderFrameThread();"));
+    ASSERT_TRUE(set >= 0 && set < thread);
+    ASSERT_EQ(1, gui.count(QStringLiteral("mlvSetCpuDebayerObservation(")));
 }
 
 TEST(PlaybackFrameHandoff, RendererKeepsTheFinalSelectionAndResetsReusedSlots)
@@ -256,6 +339,7 @@ TEST(PlaybackFrameHandoff, RendererKeepsTheFinalSelectionAndResetsReusedSlots)
 // dispatch and recording boundary, without inferring rendered image quality.
 TEST(PlaybackFrameHandoff, CpuObservationFollowsOneFullSizeAttemptOnThisThread)
 {
+    const ObservationOn on;
     auto video = std::make_unique<mlvObject_t>();
     video->RAWI.xRes = video->RAWI.yRes = 64;
     auto draw = [&](int method, int size, uint64_t source) {
@@ -298,6 +382,7 @@ TEST(PlaybackFrameHandoff, CpuObservationFollowsOneFullSizeAttemptOnThisThread)
 // algorithm without a code of its own, before or after, makes it a mix.
 TEST(PlaybackFrameHandoff, AnyOtherCompletedKernelMakesTheAttemptAmbiguous)
 {
+    const ObservationOn on;
     auto video = std::make_unique<mlvObject_t>();
     video->RAWI.xRes = video->RAWI.yRes = 64;
     std::vector<float> scratch(64 * 64, 0.0f);
@@ -387,6 +472,7 @@ TEST(PlaybackFrameHandoff, OnlyItsOwnSwitchTurnsTheRecordOn)
 // shared helper, or the render thread's own direct calls.
 TEST(PlaybackFrameHandoff, AFullSizeBilinearKernelIsNamedWhoeverCallsIt)
 {
+    const ObservationOn on;
     auto video = std::make_unique<mlvObject_t>();
     video->RAWI.xRes = video->RAWI.yRes = 64;
     std::vector<uint16_t> raw(64 * 64), out(3 * 64 * 64);
