@@ -2323,10 +2323,12 @@ $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B
         self.assertEqual(r["phaseA"], "cooldown", "the phase is stored in its one spelling")
         self.assertEqual((r["b1"], r["b1Granted"]), ("TAKEN", True), "a cooldown ticket, however spelled, never blocks a ready waiter behind it")
 
+    COOLDOWN_TICKET_TAKEN = r"TICKET_TAKEN batch=2 ticket=(\S+) phase=cooldown "
+
     def wait_for_cooldown_ticket(self, p: subprocess.Popen) -> None:
         # BATCH_WAIT is logged BEFORE the ticket is taken (the ticket call is a bounded read on its own thread), so wait for the TICKET_TAKEN line: the ticket file exists once it is logged
         try:
-            self.wait_for(lambda: "TICKET_TAKEN batch=2" in self.batch_log(p), "batch 2's cooldown ticket taken")
+            self.wait_for(lambda: re.search(self.COOLDOWN_TICKET_TAKEN, self.batch_log(p)), "batch 2's cooldown ticket taken")
         except AssertionError as exc:
             self.fail(f"{exc}\n{self.batch_log(p)}")
 
@@ -2398,11 +2400,21 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         p.wait(timeout=180)
 
     def assert_the_taken_ticket_is_there(self, p: subprocess.Popen) -> None:
-        there, log = [f.name for f in self.ticket_dir.glob("*.ticket.json")], self.batch_log(p)
-        self.assertEqual(there, re.findall(r"TICKET_TAKEN batch=2 ticket=(\S+) phase=cooldown", log), f"TICKET_TAKEN is logged but the ticket file it names is not there\n{log}")
+        there = [f.name for f in self.ticket_dir.glob("*.ticket.json")]
+        self.assertEqual(there, [self.taken_ticket_name(p)], f"TICKET_TAKEN is logged but the ticket file it names is not there\n{self.batch_log(p)}")
 
-    def taken_ticket(self, p: subprocess.Popen) -> dict:   # the batch replaces the file every second for its heartbeat
-        return read_one_ticket(self.ticket_dir, context=lambda: self.batch_log(p))
+    def taken_ticket_name(self, p: subprocess.Popen) -> str:
+        names = re.findall(self.COOLDOWN_TICKET_TAKEN, self.batch_log(p))
+        self.assertEqual(len(names), 1, f"the log names no one ticket taken for batch 2's cooldown\n{self.batch_log(p)}")
+        return names[0]
+
+    def taken_ticket(self, p: subprocess.Popen) -> dict:
+        """The ticket batch 2 took for its cooldown, which it replaces every second for its heartbeat. One taken anew after a loss is a failure, never read as this one."""
+        name = self.taken_ticket_name(p)
+        def read(f: Path) -> str:
+            self.assertEqual(f.name, name, f"not the ticket the batch took for its cooldown\n{self.batch_log(p)}")
+            return f.read_text(encoding="utf-8")
+        return read_one_ticket(self.ticket_dir, context=lambda: self.batch_log(p), read=read)
 
     def assert_the_wait_beat(self, t1: dict, t2: dict) -> None:
         self.assertEqual((t2["phase"], t2["nonce"]), ("cooldown", t1["nonce"]), "the second read is not the same ticket still in its cooldown: its heartbeatUtc says nothing about the wait's heartbeat")
