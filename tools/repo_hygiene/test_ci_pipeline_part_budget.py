@@ -1412,7 +1412,7 @@ PWSH = shutil.which("pwsh")
 # outside the pipeline step (pinned line by line in EXPECTED_STEP_BODY) is pinned by fingerprint:
 # non-blank lines with their indentation, line comments dropped. A change here is a decision to
 # re-measure the seeds when it adds work, then re-pin.
-PART_JOB_SHA256 = "48cc6b8383f865bf2b9cbaf64592487a1b6966fa106fd1ac9b7502b4835df76e"
+PART_JOB_SHA256 = "7e78982761c49b38ef78b47d7ec3a34d660365a716a4eb5e0caaa830684f098f"
 
 
 def _part_job_fingerprint(part_job: str) -> str:
@@ -1770,6 +1770,8 @@ class PartJobStructureTests(unittest.TestCase):
         )
         env_anchor = "    env:\n      QT_VERSION: 6.10.2\n"
         self.assertIn(env_anchor, self.part_job)
+        runs_on = "    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && fromJSON('[\"self-hosted\",\"Windows\",\"X64\",\"mlv-win-fast\"]') || 'windows-latest' }}\n"
+        self.assertIn(runs_on, self.part_job)
         mutated = (
             self.part_job.replace(job_name, "    name: Windows Product Oracles part\n", 1)
             .replace(UPLOAD_NAME, "          name: windows-product-oracles-pipeline-crash-forensics-shared\n", 1)
@@ -1779,7 +1781,7 @@ class PartJobStructureTests(unittest.TestCase):
         for label, job in (
             ("job name only", self.part_job.replace(job_name, "    name: Windows Product Oracles part\n", 1).replace(env_anchor, env_anchor + hidden, 1)),
             ("artifact only", self.part_job.replace(UPLOAD_NAME, "          name: shared\n", 1).replace(env_anchor, env_anchor + hidden, 1)),
-            ("job name moved down", self.part_job.replace(job_name, "", 1).replace("    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_RUNS_ON != '' && fromJSON(vars.CI_RUNS_ON) || 'windows-latest' }}\n", "    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_RUNS_ON != '' && fromJSON(vars.CI_RUNS_ON) || 'windows-latest' }}\n" + job_name, 1)),
+            ("job name moved down", self.part_job.replace(job_name, "", 1).replace(runs_on, runs_on + job_name, 1)),
             ("artifact name under path", self.part_job.replace(UPLOAD_NAME, "          name: shared\n", 1).replace(
                 "          path: |\n", "          path: |\n            " + UPLOAD_NAME.strip() + "\n", 1)),
             ("guard line nested", self.part_job.replace(

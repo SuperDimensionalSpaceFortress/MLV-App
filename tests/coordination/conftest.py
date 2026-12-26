@@ -10,6 +10,8 @@ import importlib.util
 import os
 from pathlib import Path
 
+import pytest
+
 # CI-SHARD8-GUARDRAILS-COST-2: most tests here start a cold pwsh child (some compile with Add-Type). PowerShell's own startup
 # telemetry and update check are work no test needs: MEASURED 2026-11-04 on the hub VM, alternating variants, 25 rounds of
 # `pwsh -NoProfile -Command exit 0`: median 0.380 s -> 0.362 s; with an Add-Type compile: 1.063 s -> 0.929 s. The children
@@ -22,3 +24,14 @@ _spec = importlib.util.spec_from_file_location("fast_git_path", _FAST_GIT)
 _fast_git_path = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_fast_git_path)
 _fast_git_path.install()
+
+_SKIPS = Path(__file__).resolve().parents[2] / "tools" / "repo_hygiene" / "hosted_windows_skips.py"
+_skips_spec = importlib.util.spec_from_file_location("hosted_windows_skips", _SKIPS)
+_hosted_windows_skips = importlib.util.module_from_spec(_skips_spec)
+_skips_spec.loader.exec_module(_hosted_windows_skips)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    # CI-MQ-SELF-HOSTED-RUNNERS-1 r3: in a Windows CI job a machine-dependent skip is a failure, never a quiet loss of a test.
+    return _hosted_windows_skips.fail_machine_skip((yield))

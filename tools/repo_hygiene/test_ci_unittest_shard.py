@@ -774,7 +774,7 @@ class HeavySetTests(unittest.TestCase):
                          ["    if: ${{ !cancelled() && needs.windows-dispatch-order.result == 'success' }}"])
         self.assertNotRegex(plain, r"--heavy-part\s+(?!\$\{\{ matrix\.part \}\})")
         self.assertIn(
-            "    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_RUNS_ON != '' && fromJSON(vars.CI_RUNS_ON) || 'windows-latest' }}\n",
+            "    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && fromJSON('[\"self-hosted\",\"Windows\",\"X64\",\"mlv-win-fast\"]') || 'windows-latest' }}\n",
             job,
         )
 
