@@ -9,20 +9,28 @@
  * never blocked or mutated. Uses shared monotonic generation + stopped flags checked
  * both before QMetaObject::invokeMethod and inside the queued lambda, explicit
  * stopAndJoin() shutdown, and QObject::destroyed cancellation so callbacks queued
- * before stop/cancel or receiver teardown become guaranteed no-ops. */
+ * before stop/cancel or receiver teardown become guaranteed no-ops.
+ *
+ * PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: start() can be given an isolated sampler (a child process, see
+ * DynamicLookAssistProcess.h) that is asked first, on this worker thread. When it gives a reason instead of a curve, the
+ * sampling above runs here, once. */
 
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/ReceiptApplier.h"
 #include "../../src/batch/ReceiptGradeMapping.h"
 #include "../../src/mlv_include.h"
+#include "LookAssistLifecyclePolicy.h"
 #include "ReceiptSettings.h"
+#include "VisualCaptureSourceGuard.h"
 
+#include <QCryptographicHash>
 #include <QFileInfo>
 #include <QMetaObject>
 #include <QObject>
 #include <QPointer>
 #include <QString>
 #include <QThread>
+#include <chrono>
 
 #include <algorithm>
 #include <atomic>
@@ -32,7 +40,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <thread>
+#include <vector>
 
 class DynamicLookAssistSampler
 {
@@ -49,6 +57,11 @@ public:
         lookassist::LookAssistWhiteBalanceBounds wbBounds;
         lookassist::LookAssistDynamicConfig config;
         int downscaleFactor = 8;
+        QByteArray expectedSourceStamp;
+        bool requireSourceIdentity = false;
+        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
+        // Private clips metered in parallel. Part of the job, so that a child process uses the player's count.
+        int workerCount = qBound( 1, QThread::idealThreadCount() / 4, 4 );
     };
 
     struct Result
@@ -57,11 +70,41 @@ public:
         const void *receiptIdentity = nullptr;
         bool success = false;
         bool cancelled = false;
+        bool allSamplesMeasured = false;
+        bool sourceIdentityMatched = false;
         lookassist::LookAssistKeyframeCurve curve;
+        int openedSamplerClips = 0;                         // private clips this process opened; 0 when a child sampled
+        QByteArray clipIndex;                               // clipIndex() of all those private clips; empty when they differ or lack a part of the grade
+        bool sampledInChild = false;
+        QString fallback = QStringLiteral( "none" );        // why the isolated sampler gave no curve
+        qint64 elapsedMs = 0;                               // from the start of the task to the end of its sampling (not to the callback)
+
+        // The fields of the look_assist.dynamic.sampler record. The digest is of the sampler's curve, before manual trims.
+        QString recordFields() const
+        {
+            return QStringLiteral( "mode=%1 fallback=%2 elapsed_ms=%3 curve_sha256=%4" )
+                .arg( sampledInChild ? QStringLiteral( "child" ) : QStringLiteral( "inprocess" ), fallback )
+                .arg( elapsedMs )
+                .arg( curve.isEmpty() ? QStringLiteral( "none" )
+                    : QString::fromLatin1( QCryptographicHash::hash(
+                          curve.serialize().toUtf8(), QCryptographicHash::Sha256 ).toHex() ) );
+        }
     };
 
     using CompletionCallback = std::function<void( const Result & )>;
     using ProgressCallback = std::function<void( int completed, int total )>;
+
+    // What an isolated sampler returns: a curve, or the reason there is none. Neither: it was cancelled.
+    struct IsolatedOutcome
+    {
+        lookassist::LookAssistKeyframeCurve curve;
+        QString fallback;
+        bool allSamplesMeasured = false;
+    };
+    /* Called on the worker thread, which it may block. It must return soon after the cancellation query turns true, and may
+     * keep neither callback. */
+    using IsolatedSampler = std::function<IsolatedOutcome(
+        const Job &, const std::function<bool()> &cancelled, const ProgressCallback & )>;
 
     DynamicLookAssistSampler()
         : m_generation( std::make_shared<std::atomic<uint64_t>>( 0 ) )
@@ -88,6 +131,13 @@ public:
     {
         const uint64_t inFlight = m_inFlightGeneration->load( std::memory_order_acquire );
         return inFlight != 0 && inFlight == m_generation->load( std::memory_order_acquire );
+    }
+
+    /* Counts the starts and the ends of the worker's tasks: odd while it works on one, a cancelled one included, and even
+     * before a queued task starts and while a finished result waits in the event queue. */
+    uint64_t activity() const
+    {
+        return m_activity.load();
     }
 
     uint64_t cancel()
@@ -119,9 +169,10 @@ public:
             m_pending = PendingTask{};
         }
         m_cv.notify_all();
-        if( m_thread.joinable() )
+        if( m_thread )
         {
-            m_thread.join();
+            m_thread->wait();
+            m_thread.reset();
         }
     }
 
@@ -135,7 +186,8 @@ public:
             [this]() { return !m_hasPending && !m_busy; } );
     }
 
-    uint64_t start( Job job, QObject *receiver, CompletionCallback onComplete, ProgressCallback onProgress = nullptr )
+    uint64_t start( Job job, QObject *receiver, CompletionCallback onComplete, ProgressCallback onProgress = nullptr,
+                    IsolatedSampler isolated = nullptr )
     {
         std::shared_ptr<std::atomic<bool>> receiverAlive =
             std::make_shared<std::atomic<bool>>( receiver != nullptr );
@@ -185,9 +237,11 @@ public:
             {
                 return gen;
             }
-            if( !m_thread.joinable() )
+            if( !m_thread )
             {
-                m_thread = std::thread( [this]() { runLoop(); } );
+                // A Qt thread: the isolated sampler drives a QProcess on it.
+                m_thread.reset( QThread::create( [this]() { runLoop(); } ) );
+                m_thread->start();
             }
             m_pending = PendingTask{
                 std::move( job ),
@@ -195,7 +249,9 @@ public:
                 QPointer<QObject>( receiver ),
                 std::move( receiverAlive ),
                 std::move( onComplete ),
-                std::move( onProgress )
+                std::move( onProgress ),
+                std::move( isolated ),
+                std::chrono::steady_clock::time_point()
             };
             m_hasPending = true;
             m_inFlightGeneration->store( gen, std::memory_order_release );
@@ -242,6 +298,48 @@ public:
         return obj;
     }
 
+    /* What an open clip was read as: which frame is at which place in which segment, and the headers its picture depends on. Two
+     * opens with the same value decode the same frames, wherever each took its index from (the blocks or the .MAPP) and however
+     * many segments it found. The levels are those of the open: a receipt changes the ones in RAWI. For a clip that has its
+     * processing object. */
+    static QByteArray clipIndex( const mlvObject_t *clip )
+    {
+        QCryptographicHash hash( QCryptographicHash::Sha256 );
+        const auto add = [&hash]( const auto &value )
+        {
+            hash.addData( QByteArray::fromRawData( reinterpret_cast<const char *>( &value ), int( sizeof( value ) ) ) );
+        };
+        mlv_rawi_hdr_t rawi = clip->RAWI;
+        rawi.raw_info.black_level = clip->original_black_level;
+        rawi.raw_info.white_level = clip->original_white_level;
+        add( rawi );
+        add( clip->MLVI );
+        add( clip->RAWC );
+        add( clip->IDNT );
+        add( clip->EXPO );
+        add( clip->WBAL );
+        add( clip->DISO );
+        add( clip->DARK );
+        add( clip->dark_frame_offset );
+        add( clip->linearise_lut != nullptr );
+        if( clip->linearise_lut )   // always allocated whole
+            hash.addData( QByteArray::fromRawData( reinterpret_cast<const char *>( clip->linearise_lut ),
+                                                   int( MLV_LINEARISE_LUT_ENTRIES * sizeof( *clip->linearise_lut ) ) ) );
+        add( clip->filenum );
+        add( clip->frames );
+        for( uint32_t f = 0; clip->video_index && f < clip->frames; ++f )
+        {
+            const frame_index_t &frame = clip->video_index[f];   // field by field: the struct has padding
+            add( frame.chunk_num );
+            add( frame.frame_number );
+            add( frame.frame_size );
+            add( frame.frame_offset );
+            add( frame.frame_time );
+            add( frame.block_offset );
+        }
+        return hash.result().toHex();
+    }
+
 private:
     struct PendingTask
     {
@@ -251,13 +349,49 @@ private:
         std::shared_ptr<std::atomic<bool>> receiverAlive;
         CompletionCallback onComplete;
         ProgressCallback onProgress;
+        IsolatedSampler isolated;
+        std::chrono::steady_clock::time_point startedAt;
     };
+
+    /* A private clip ready to be metered. The receipt sets raw corrections on the clip itself and levels on its processing
+     * object, so every worker's clip gets both; without them it would meter another picture than the first clip does.
+     * graded: whether the whole grade is on it. A malformed curve is laid on none, and memory can run out for one of them. */
+    static mlvObject_t *openGradedClip( const Job &job, int cores, bool *graded )
+    {
+        mlvObject_t *clip = openPrivateClipForSampling( job.clipPath );
+        processingObject_t *proc = clip ? initProcessingObject() : nullptr;
+        if( !proc )
+        {
+            if( clip ) freeMlvObject( clip );
+            return nullptr;
+        }
+        setMlvProcessing( clip, proc );
+        disableMlvCaching( clip );
+        setMlvCpuCores( clip, cores );
+
+        ReceiptSettings receiptCopy = job.receipt;
+        ReceiptApplier::applyToMlv( &receiptCopy, clip, proc );
+        *graded = ReceiptApplier::applyLookAssistGradeToProcessing( &receiptCopy, proc );
+        processingSetExposureStops( proc, receipt_grade::exposureStops( job.anchorKeyframe.exposure ) );
+        processingSetWhiteBalance( proc, job.anchorKeyframe.temperature, receipt_grade::tint( job.anchorKeyframe.tint ) );
+        return clip;
+    }
+
+    static void closeGradedClip( mlvObject_t *clip )
+    {
+        processingObject_t *privateProc = clip->processing;
+        freeMlvObject( clip );
+        /* Use processingFreeClone to ensure transfer-function strings and compiled
+         * expressions are released cleanly along with the processor buffers. */
+        processingFreeClone( privateProc );
+    }
 
     void executeTask( const PendingTask &task )
     {
         auto isCancelled = [this, &task]() -> bool
         {
             return m_stopped->load( std::memory_order_acquire )
+                || std::chrono::steady_clock::now() >= task.job.deadline
                 || m_generation->load( std::memory_order_acquire ) != task.job.generation
                 || ( task.rawReceiver && task.receiverAlive
                      && !task.receiverAlive->load( std::memory_order_acquire ) );
@@ -266,78 +400,119 @@ private:
         Result result;
         result.generation = task.job.generation;
         result.receiptIdentity = task.job.receiptIdentity;
+        // Expiry is a terminal delivery for the current visit. Ordinary
+        // generation cancellation, teardown and receiver loss remain silent.
+        const auto reportExpiry = [&]() {
+            if( std::chrono::steady_clock::now() < task.job.deadline ) return;
+            result.success = false;
+            result.cancelled = true;
+            deliver( task, std::move( result ) );
+        };
 
         if( isCancelled() )
         {
-            result.cancelled = true;
+            reportExpiry();
             return;
         }
 
-        mlvObject_t *privateMlv = openPrivateClipForSampling( task.job.clipPath );
+        auto forwardProgress = [&]( int completed, int total )
+        {
+            if( !task.onProgress || !task.rawReceiver || !task.receiverAlive ) return;
+            if( m_stopped->load( std::memory_order_acquire ) || isCancelled() ) return;
+            QPointer<QObject> guard = task.receiverGuard;
+            auto genPtr = m_generation;
+            auto stoppedPtr = m_stopped;
+            auto alivePtr = task.receiverAlive;
+            const uint64_t expectedGen = task.job.generation;
+            ProgressCallback progCb = task.onProgress;
+            QMetaObject::invokeMethod(
+                task.rawReceiver,
+                [guard, genPtr, stoppedPtr, alivePtr, expectedGen, progCb, completed, total]()
+                {
+                    if( guard.isNull() || !alivePtr->load( std::memory_order_acquire ) ) return;
+                    if( stoppedPtr->load( std::memory_order_acquire ) ) return;
+                    if( genPtr->load( std::memory_order_acquire ) != expectedGen ) return;
+                    progCb( completed, total );
+                },
+                Qt::QueuedConnection );
+        };
+
+        if( task.isolated )
+        {
+            IsolatedOutcome outcome = task.isolated( task.job, isCancelled, forwardProgress );
+            if( isCancelled() )
+            {
+                reportExpiry();
+                return;
+            }
+            if( !outcome.curve.isEmpty() )
+            {
+                result.success = true;
+                result.sampledInChild = true;
+                result.sourceIdentityMatched = !task.job.expectedSourceStamp.isEmpty();
+                result.allSamplesMeasured = outcome.allSamplesMeasured;
+                result.curve = std::move( outcome.curve );
+                deliver( task, std::move( result ) );
+                return;
+            }
+            result.fallback = outcome.fallback.isEmpty() ? QStringLiteral( "no_curve" ) : outcome.fallback;
+        }
+
+        const auto matchesExpectedSource = [&]( const mlvObject_t *obj ) -> bool
+        {
+            if( !obj || task.job.expectedSourceStamp.isEmpty() ) return false;
+            const QByteArray actual = visual_capture_source_difference::SourceWriteGuard::openStamp(
+                obj->file, obj->filenum );
+            return look_assist_lifecycle::sampleMatchesExpectedSource( task.job.expectedSourceStamp, actual );
+        };
+        const bool checkSourceIdentity = task.job.requireSourceIdentity || !task.job.expectedSourceStamp.isEmpty();
+
+        const int samplerCores = qBound( 1, QThread::idealThreadCount() / 2, 8 );
+        bool graded = false;
+        mlvObject_t *privateMlv = openGradedClip( task.job, samplerCores, &graded );
         if( !privateMlv )
         {
             deliver( task, std::move( result ) );
             return;
         }
-
-        processingObject_t *privateProc = initProcessingObject();
-        if( !privateProc )
+        if( checkSourceIdentity && !matchesExpectedSource( privateMlv ) )
         {
-            freeMlvObject( privateMlv );
+            closeGradedClip( privateMlv );
             deliver( task, std::move( result ) );
             return;
         }
-
-        setMlvProcessing( privateMlv, privateProc );
-        disableMlvCaching( privateMlv );
-        const int samplerCores = qBound( 1, QThread::idealThreadCount() / 2, 8 );
-        setMlvCpuCores( privateMlv, samplerCores );
-
-        ReceiptSettings receiptCopy = task.job.receipt;
-        ReceiptApplier::applyToMlv( &receiptCopy, privateMlv, privateProc );
-        ReceiptApplier::applyLookAssistGradeToProcessing( &receiptCopy, privateProc );
-        processingSetExposureStops( privateProc, receipt_grade::exposureStops( task.job.anchorKeyframe.exposure ) );
-        processingSetWhiteBalance( privateProc,
-                                   task.job.anchorKeyframe.temperature,
-                                   receipt_grade::tint( task.job.anchorKeyframe.tint ) );
-
         if( !isCancelled() )
         {
-            auto forwardProgress = [&]( int completed, int total )
-            {
-                if( !task.onProgress || !task.rawReceiver || !task.receiverAlive ) return;
-                if( m_stopped->load( std::memory_order_acquire ) || isCancelled() ) return;
-                QPointer<QObject> guard = task.receiverGuard;
-                auto genPtr = m_generation;
-                auto stoppedPtr = m_stopped;
-                auto alivePtr = task.receiverAlive;
-                const uint64_t expectedGen = task.job.generation;
-                ProgressCallback progCb = task.onProgress;
-                QMetaObject::invokeMethod(
-                    task.rawReceiver,
-                    [guard, genPtr, stoppedPtr, alivePtr, expectedGen, progCb, completed, total]()
-                    {
-                        if( guard.isNull() || !alivePtr->load( std::memory_order_acquire ) ) return;
-                        if( stoppedPtr->load( std::memory_order_acquire ) ) return;
-                        if( genPtr->load( std::memory_order_acquire ) != expectedGen ) return;
-                        progCb( completed, total );
-                    },
-                    Qt::QueuedConnection );
-            };
             lookassist::LookAssistKeyframeCurve curve;
-            const int parallelWorkerCount = qBound( 1, QThread::idealThreadCount() / 4, 4 );
+            const int parallelWorkerCount = qBound( 1, task.job.workerCount, 4 );
             std::vector<mlvObject_t *> extraMlvObjects;
-            for( int w = 1; w < parallelWorkerCount && !isCancelled(); ++w )
+            bool sourceMatched = !checkSourceIdentity || matchesExpectedSource( privateMlv );
+            for( int w = 1; w < parallelWorkerCount && sourceMatched && !isCancelled(); ++w )
             {
-                if( mlvObject_t *extra = openPrivateClipForSampling( task.job.clipPath ) )
+                bool sameGrade = false;
+                mlvObject_t *extra = openGradedClip( task.job, qMax( 1, samplerCores / parallelWorkerCount ), &sameGrade );
+                if( extra && sameGrade == graded )
                 {
-                    setMlvCpuCores( extra, qMax( 1, samplerCores / parallelWorkerCount ) );
+                    if( checkSourceIdentity && !matchesExpectedSource( extra ) )
+                    {
+                        closeGradedClip( extra );
+                        sourceMatched = false;
+                        break;
+                    }
                     extraMlvObjects.push_back( extra );
                 }
+                else if( extra )
+                {
+                    closeGradedClip( extra );   // it would meter another picture than the first clip
+                }
             }
-            const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
+            result.openedSamplerClips = 1 + static_cast<int>( extraMlvObjects.size() );
+            if( graded ) result.clipIndex = clipIndex( privateMlv );
+            for( const mlvObject_t *extra : extraMlvObjects )
+                if( clipIndex( extra ) != result.clipIndex ) result.clipIndex.clear();
+            const bool ok = sourceMatched && !isCancelled() && ReceiptApplier::sampleDynamicLookAssistCurve(
                 privateMlv,
-                privateProc,
+                privateMlv->processing,
                 task.job.cutIn0,
                 task.job.cutOut0,
                 task.job.anchorKeyframe,
@@ -348,18 +523,34 @@ private:
                 &curve,
                 isCancelled,
                 forwardProgress,
-                extraMlvObjects );
+                extraMlvObjects,
+                &result.allSamplesMeasured );
+            if( ok && checkSourceIdentity )
+            {
+                sourceMatched = matchesExpectedSource( privateMlv );
+                for( const mlvObject_t *extra : extraMlvObjects )
+                {
+                    if( !sourceMatched ) break;
+                    sourceMatched = matchesExpectedSource( extra );
+                }
+            }
             for( mlvObject_t *extra : extraMlvObjects )
             {
-                freeMlvObject( extra );
+                closeGradedClip( extra );
             }
             if( isCancelled() )
             {
                 result.cancelled = true;
             }
+            else if( !sourceMatched )
+            {
+                result.allSamplesMeasured = false;
+                result.sourceIdentityMatched = false;
+            }
             else if( ok && !curve.isEmpty() )
             {
                 result.success = true;
+                result.sourceIdentityMatched = checkSourceIdentity;
                 result.curve = std::move( curve );
             }
         }
@@ -368,20 +559,20 @@ private:
             result.cancelled = true;
         }
 
-        freeMlvObject( privateMlv );
-        /* Use processingFreeClone to ensure transfer-function strings and compiled
-         * expressions are released cleanly along with the processor buffers. */
-        processingFreeClone( privateProc );
+        closeGradedClip( privateMlv );
 
         if( !result.cancelled && !isCancelled() )
         {
             deliver( task, std::move( result ) );
         }
+        else reportExpiry();
     }
 
     void deliver( const PendingTask &task, Result result )
     {
         if( !task.onComplete ) return;
+        result.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - task.startedAt ).count();
         std::unique_lock<std::mutex> deliveryLock( *m_deliveryMutex );
         if( !m_acceptingDeliveries || m_stopped->load( std::memory_order_acquire ) ) return;
         if( m_generation->load( std::memory_order_acquire ) != task.job.generation ) return;
@@ -453,7 +644,10 @@ private:
             m_hasPending = false;
             m_busy = true;
             lock.unlock();
+            task.startedAt = std::chrono::steady_clock::now();
+            ++m_activity;
             executeTask( task );
+            ++m_activity;
             lock.lock();
             m_busy = false;
             if( !m_hasPending )
@@ -466,6 +660,7 @@ private:
     std::shared_ptr<std::atomic<uint64_t>> m_generation;
     std::shared_ptr<std::atomic<uint64_t>> m_inFlightGeneration;
     std::shared_ptr<std::atomic<bool>> m_stopped;
+    std::atomic<uint64_t> m_activity{ 0 };
     std::shared_ptr<std::mutex> m_deliveryMutex;
     bool m_acceptingDeliveries = true;
     QMetaObject::Connection m_receiverDestroyedConn;
@@ -476,7 +671,7 @@ private:
     bool m_hasPending = false;
     bool m_busy = false;
     bool m_stop = false;
-    std::thread m_thread;
+    std::unique_ptr<QThread> m_thread;
 };
 
 #endif // DYNAMIC_LOOK_ASSIST_SAMPLER_H

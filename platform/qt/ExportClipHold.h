@@ -66,23 +66,22 @@ inline void runOrHoldForExport( look_assist_pump::AnalysisPump &pump, const bool
     pump.hold( [&pump, &exportInProgress, work]() { runOrHoldForExport( pump, exportInProgress, work ); } );
 }
 
-// Auto Play Next waits for the next clip's Look Assist grade, then starts Play once, and never while an export has the clip.
+// Auto Play Next waits for the next clip's Look Assist grade, then `resume` settles its ticket, and never while an export has
+// the clip. `resume` ends the wait when it settles; a held call that finds the wait ended does nothing.
 template <typename Receipt>
-void resumeAutoPlayNext( look_assist_pump::AnalysisPump &pump, const bool &exportInProgress, bool &waiting,
-                         const Receipt *&pending, const Receipt *receipt, std::function<void()> startPlay )
+void resumeAutoPlayNext( look_assist_pump::AnalysisPump &pump, const bool &exportInProgress, const bool &waiting,
+                         const Receipt *const &pending, const Receipt *receipt, std::function<void()> resume )
 {
     if( !waiting || !receipt || pending != receipt ) return;
     if( exportInProgress )
     {
-        pump.hold( [&pump, &exportInProgress, &waiting, &pending, receipt, startPlay]()
+        pump.hold( [&pump, &exportInProgress, &waiting, &pending, receipt, resume]()
         {
-            resumeAutoPlayNext( pump, exportInProgress, waiting, pending, receipt, startPlay );
+            resumeAutoPlayNext( pump, exportInProgress, waiting, pending, receipt, resume );
         } );
         return;
     }
-    waiting = false;
-    pending = nullptr;
-    startPlay();
+    resume();
 }
 
 // A sampler completion that waits for the pump. The result is kept by value, so it outlives the sampler's callback, and it
@@ -102,51 +101,42 @@ std::function<void( const typename Sampler::Result & )> heldSamplerLanding( look
 
 constexpr int kBaselineRetryMs = 3000;
 
-// Look Assist waits for a settled baseline frame. If none came after kBaselineRetryMs, `retry` asks for one more render (it
-// returns false when nothing is left to wait for); kBaselineRetryMs later `abandon` gives the grade up. An export draws no
-// preview: a retry that comes due during one runs after it, and a give-up whose wait met one, wherever in the wait it
-// began or ended, waits kBaselineRetryMs again after it. That holds for a batch export too, which sets only the flag. Work
-// that an analysis session held asks all of this again when it comes back.
-inline void armBaselineRetry( look_assist_pump::AnalysisPump &pump, const bool &exportInProgress,
-                              const std::function<void( int, std::function<void()> )> &schedule,
-                              std::function<bool()> retry, std::function<void()> abandon )
+// One wait of Look Assist for a settled baseline frame. `due` then asks for one more render and waits again, or gives the
+// grade up. An export draws no preview, so a wait that met one, wherever in the wait it began or ended, starts again in full
+// after it. That holds for a batch export too, which sets only the flag. A wait that an analysis session held asks all of
+// this again when it comes back.
+inline void armBaselineWait( look_assist_pump::AnalysisPump &pump, const bool &exportInProgress,
+                             const std::function<void( int, std::function<void()> )> &schedule, int waitMs,
+                             std::function<void()> due )
 {
     struct Wait
     {
         look_assist_pump::AnalysisPump &pump;
         const bool &exportInProgress;
         std::function<void( int, std::function<void()> )> schedule;
-        std::function<bool()> retry;
-        std::function<void()> abandon;
+        int waitMs;
+        std::function<void()> due;
 
-        void retryDue() const
-        {
-            const Wait self = *this;
-            if( exportInProgress || pump.sessionOpen() ) pump.hold( [self]() { self.retryDue(); } );
-            else if( retry() ) self.armGiveUp();
-        }
-
-        void armGiveUp() const
+        void arm() const
         {
             const Wait self = *this;
             const unsigned long long exportsEnded = pump.externalHoldsEnded();
-            schedule( kBaselineRetryMs, [self, exportsEnded]() { self.giveUpDue( exportsEnded ); } );
+            schedule( waitMs, [self, exportsEnded]() { self.elapsed( exportsEnded ); } );
         }
 
-        void giveUpDue( unsigned long long exportsEnded ) const
+        void elapsed( unsigned long long exportsEnded ) const
         {
             const Wait self = *this;
-            if( exportInProgress ) pump.hold( [self]() { self.armGiveUp(); } );
-            else if( pump.externalHoldsEnded() != exportsEnded ) self.armGiveUp();
-            else if( pump.sessionOpen() ) pump.hold( [self, exportsEnded]() { self.giveUpDue( exportsEnded ); } );
-            else abandon();
+            if( exportInProgress ) pump.hold( [self]() { self.arm(); } );
+            else if( pump.externalHoldsEnded() != exportsEnded ) self.arm();
+            else if( pump.sessionOpen() ) pump.hold( [self, exportsEnded]() { self.elapsed( exportsEnded ); } );
+            else due();
         }
     };
-    const Wait wait{ pump, exportInProgress, schedule, std::move( retry ), std::move( abandon ) };
-    schedule( kBaselineRetryMs, [wait]() { wait.retryDue(); } );
+    Wait{ pump, exportInProgress, schedule, waitMs, std::move( due ) }.arm();
 }
 
-// The schedule MainWindow gives armBaselineRetry. Qt's default coarse timer may fire up to 5% early, 150 ms of the 3 s, and
+// The schedule MainWindow gives armBaselineWait. Qt's default coarse timer may fire up to 5% early, 150 ms of the 3 s, and
 // a give-up that early drops a frame that was in time. A precise timer never fires early.
 inline std::function<void( int, std::function<void()> )> preciseSingleShot( QObject *context )
 {

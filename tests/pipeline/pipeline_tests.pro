@@ -1,6 +1,8 @@
 include(../common/test_defaults.pri)
 
 QT += core gui opengl
+# test_look_assist_sampler_process.cpp counts file lookups through a QAbstractFileEngineHandler
+win32:greaterThan(QT_MAJOR_VERSION, 5): QT += core-private
 
 TEMPLATE = app
 TARGET = pipeline_tests
@@ -172,6 +174,7 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_sh_frame_state_proxy.cpp \
     $$REPO_ROOT/tests/pipeline/test_look_assist_analysis_render_race.cpp \
     $$REPO_ROOT/tests/pipeline/test_look_assist_analysis_thread_identity.cpp \
+    $$REPO_ROOT/tests/pipeline/test_look_assist_sampler_process.cpp \
     $$REPO_ROOT/tests/pipeline/test_raw_uint16_prefetch_ring.cpp \
     $$REPO_ROOT/tests/pipeline/test_corrupt_frame_playback.cpp \
     $$REPO_ROOT/tests/pipeline/test_raw_uint16_prefetch_parallel.cpp \
@@ -248,6 +251,11 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/ClipLifecycleBarrier.h \
     $$REPO_ROOT/platform/qt/ExportClipHold.h \
     $$REPO_ROOT/platform/qt/LookAssistAnalysisPump.h \
+    $$REPO_ROOT/platform/qt/DynamicLookAssistDelivery.h \
+    $$REPO_ROOT/platform/qt/DynamicLookAssistProcess.h \
+    $$REPO_ROOT/platform/qt/DynamicLookAssistRequest.h \
+    $$REPO_ROOT/platform/qt/DynamicLookAssistSource.h \
+    $$REPO_ROOT/tests/pipeline/look_assist_sampler_test_child.h \
     $$REPO_ROOT/src/batch/BatchRenderedVideoPlan.h \
     $$REPO_ROOT/src/batch/CdngSequenceExport.h \
     $$REPO_ROOT/src/batch/DebayerAdvisor.h \

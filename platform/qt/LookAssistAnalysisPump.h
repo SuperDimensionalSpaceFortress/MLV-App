@@ -17,6 +17,7 @@
 #include <QVector>
 #include <QtGlobal>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -283,13 +284,25 @@ public:
         m_lastTurn.start();
     }
 
+    // Test seam only: invoked on the worker after started=true and OpenMP setup, before heavy().
+    void setBeforeHeavyHookForTest( std::function<void()> hook ) { m_beforeHeavyHook = std::move( hook ); }
+
     // Runs the call on the worker and pumps until it returns; inline when no session is open.
     void call( const std::function<void()> &heavy )
     {
+        call( std::chrono::steady_clock::time_point::max(), heavy );
+    }
+
+    // The job can wait in the worker queue. Check its original budget at
+    // execution too, and always join a started call before releasing its inputs.
+    bool call( std::chrono::steady_clock::time_point until, const std::function<void()> &heavy )
+    {
+        using Clock = std::chrono::steady_clock;
+        if( Clock::now() >= until ) return false;
         if( !m_worker )
         {
             heavy();
-            return;
+            return Clock::now() < until;
         }
 #ifdef _OPENMP
         // omp_set_num_threads and omp_set_dynamic bind to the calling thread, so a new thread does not inherit them.
@@ -301,31 +314,73 @@ public:
         {
             std::mutex mutex;
             std::condition_variable done;
+            bool started = false;
+            bool cancelled = false;
             bool finished = false;
         };
-        // Shared: the worker may still be leaving the mutex when the caller wakes and returns.
+        // Shared: the worker may still be leaving the mutex or skipping a
+        // cancelled queued job after the caller has returned.
         const auto completion = std::make_shared<Completion>();
-        m_worker->post( [&heavy, completion
+        const auto beforeHeavy = m_beforeHeavyHook;
+        m_worker->post( [&heavy, completion, until, beforeHeavy
 #ifdef _OPENMP
                          , callerMaxThreads, callerDynamic
 #endif
                         ]()
         {
+            {
+                std::lock_guard<std::mutex> lock( completion->mutex );
+                if( completion->cancelled || Clock::now() >= until )
+                {
+                    completion->finished = true;
+                    completion->done.notify_all();
+                    return;
+                }
+                completion->started = true;
+            }
 #ifdef _OPENMP
-            if( omp_get_dynamic() != callerDynamic ) omp_set_dynamic( callerDynamic );
-            if( omp_get_max_threads() != callerMaxThreads ) omp_set_num_threads( callerMaxThreads );
+            const int prevDynamic = omp_get_dynamic();
+            const int prevMaxThreads = omp_get_max_threads();
+            if( prevDynamic != callerDynamic ) omp_set_dynamic( callerDynamic );
+            if( prevMaxThreads != callerMaxThreads ) omp_set_num_threads( callerMaxThreads );
 #endif
-            heavy();
+            if( beforeHeavy ) beforeHeavy();
+            if( until == Clock::time_point::max() || Clock::now() < until ) heavy();
+#ifdef _OPENMP
+            if( omp_get_dynamic() != prevDynamic ) omp_set_dynamic( prevDynamic );
+            if( omp_get_max_threads() != prevMaxThreads ) omp_set_num_threads( prevMaxThreads );
+#endif
             std::lock_guard<std::mutex> lock( completion->mutex );
             completion->finished = true;
             completion->done.notify_all();
         } );
-        pumpUntil( [&completion]( int waitMs )
+        bool timedOutQueued = false;
+        pumpUntil( [&completion, until, &timedOutQueued]( int waitMs )
         {
+            const auto now = Clock::now();
             std::unique_lock<std::mutex> lock( completion->mutex );
-            return completion->done.wait_for( lock, std::chrono::milliseconds( waitMs ),
-                                              [&completion]() { return completion->finished; } );
+            if( completion->finished ) return true;
+            if( !completion->started && now >= until )
+            {
+                completion->cancelled = true;
+                timedOutQueued = true;
+                return true;
+            }
+            const auto waitSlice = ( !completion->started && until != Clock::time_point::max() )
+                ? std::min<Clock::duration>( std::chrono::milliseconds( waitMs ), until - now )
+                : std::chrono::milliseconds( waitMs );
+            if( completion->done.wait_for( lock, waitSlice,
+                                           [&completion]() { return completion->finished; } ) )
+                return true;
+            if( !completion->started && Clock::now() >= until )
+            {
+                completion->cancelled = true;
+                timedOutQueued = true;
+                return true;
+            }
+            return false;
         } );
+        return !timedOutQueued && Clock::now() < until;
     }
 
     // Pumps until the render is idle or the bound passes. Returns whether it went idle.
@@ -334,16 +389,29 @@ public:
         QElapsedTimer clock;
         clock.start();
         m_drainingRender = true;
+        const qint64 boundNs = qint64( boundMs ) * 1000000;
         bool wentIdle = idle();
-        while( !wentIdle && clock.elapsed() < boundMs )
+        if( wentIdle && !boundMs )
+        {
+            m_drainingRender = false;
+            if( waitedMs ) *waitedMs = static_cast<int>( clock.nsecsElapsed() / 1000000 );
+            return true;
+        }
+        while( !wentIdle && clock.nsecsElapsed() < boundNs )
         {
             pumpTurn();
-            std::this_thread::sleep_for( std::chrono::milliseconds( kTurnWaitMs ) );
+            wentIdle = idle();
+            if( wentIdle || clock.nsecsElapsed() >= boundNs ) break;
+            const qint64 leftNs = boundNs - clock.nsecsElapsed();
+            if( leftNs <= 0 ) break;
+            std::this_thread::sleep_for( std::chrono::nanoseconds(
+                qMin<qint64>( qint64( kTurnWaitMs ) * 1000000, leftNs ) ) );
             wentIdle = idle();
         }
         m_drainingRender = false;
-        if( waitedMs ) *waitedMs = static_cast<int>( clock.elapsed() );
-        return wentIdle;
+        const qint64 observedNs = clock.nsecsElapsed();
+        if( waitedMs ) *waitedMs = static_cast<int>( observedNs / 1000000 );
+        return wentIdle && observedNs < boundNs;
     }
 
 private:
@@ -404,6 +472,7 @@ private:
     }
 
     AnalysisWorker *m_worker = nullptr;
+    std::function<void()> m_beforeHeavyHook;
     QElapsedTimer m_lastTurn;
     double m_guiBlockMaxMs = 0.0;
     unsigned long long m_ticks = 0;

@@ -98,22 +98,55 @@ static inline int mlv_stage_timing_enabled(void)
     return enabled;
 }
 
+/* Test seams on the calling thread: before a unit's one open, and before it settles its stream. Nothing unless a unit
+ * defines them before it includes this header (tests/pipeline/test_dual_iso_applied_stage_log.cpp). */
+#ifndef MLV_STAGE_TIMING_BEFORE_OPEN_FOR_TEST
+#define MLV_STAGE_TIMING_BEFORE_OPEN_FOR_TEST() ((void)0)
+#define MLV_STAGE_TIMING_BEFORE_SETTLE_FOR_TEST() ((void)0)
+#endif
+
+/* ONE HANDLE ON THE LOG PER PROCESS (CI-FLAKE-STAGE-TIMING-RECORD-INTERLEAVE-1). A record is kept whole by its stream's own
+ * lock. On Windows an append is a seek to the end and then a write, under a lock each handle has for itself: with two
+ * handles on the log, one handle's record can land over the other's. So the open log is one variable that the linker merges
+ * across every translation unit that includes this header, NULL until a unit has opened the log. */
+#if defined(_WIN32)
+__declspec(selectany) FILE * g_mlv_stage_timing_log = NULL;
+#else
+__attribute__((weak)) FILE * g_mlv_stage_timing_log = NULL;
+#endif
+
+/* Puts `stream` into an empty slot, in one step, and returns what the slot then holds. A NULL `stream` only reads it. */
+static inline FILE * mlv_stage_timing_fill_slot(FILE ** slot, FILE * stream)
+{
+#if defined(_MSC_VER)
+    FILE * held = (FILE *)InterlockedCompareExchangePointer((PVOID volatile *)slot, stream, NULL);
+    return held ? held : stream;
+#else
+    FILE * held = NULL;
+    return __atomic_compare_exchange_n(slot, &held, stream, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? stream : held;
+#endif
+}
+
+/* The log (MLVAPP_STAGE_TIMING_FILE), or stderr when no file is named or it does not open. ONE STREAM PER UNIT: a unit
+ * settles its stream once (`settled`, a static of a static inline function, is one per unit), and a call that finds it
+ * settled opens nothing. So a unit's records never go to two streams, and a failed open leaves the log to the other units. */
 static inline FILE * mlv_stage_timing_stream(void)
 {
-    static int initialized = 0;
-    static FILE * stream = NULL;
+    static FILE * settled = NULL;
+    FILE * stream = mlv_stage_timing_fill_slot(&settled, NULL);
+    if (stream) return stream;
 
-    if (!initialized)
+    stream = mlv_stage_timing_fill_slot(&g_mlv_stage_timing_log, NULL);
+    if (!stream)
     {
+        MLV_STAGE_TIMING_BEFORE_OPEN_FOR_TEST();
         const char * path = getenv("MLVAPP_STAGE_TIMING_FILE");
-        if (path && path[0] != '\0')
-        {
-            stream = fopen(path, "a");
-        }
-        initialized = 1;
+        FILE * opened = (path && path[0] != '\0') ? fopen(path, "a") : NULL;
+        stream = mlv_stage_timing_fill_slot(&g_mlv_stage_timing_log, opened);
+        if (opened && opened != stream) fclose(opened);   /* another thread's handle is the log; this one is unused */
     }
-
-    return stream ? stream : stderr;
+    MLV_STAGE_TIMING_BEFORE_SETTLE_FOR_TEST();
+    return mlv_stage_timing_fill_slot(&settled, stream ? stream : stderr);
 }
 
 /* HIGH-RESOLUTION MONOTONIC CLOCK.
@@ -169,6 +202,58 @@ static inline double mlv_stage_timing_now(void)
 #else
     return omp_get_wtime();
 #endif
+}
+
+/* CPU-AMAZE-FULL-RES-OVERLAP-1: one read of the clock above in two forms. `seconds` is what mlv_stage_timing_now() gives
+ * for that read. `ticks` is the counter itself, `ticks_per_second` of them a second, so a difference of two samples is
+ * exact however long the machine has been up. ticks_per_second is 0 when the counter could not be read and
+ * omp_get_wtime() answered: then there are only seconds. */
+typedef struct
+{
+    double seconds;
+    int64_t ticks;
+    int64_t ticks_per_second;
+} mlv_stage_timing_sample_t;
+
+static inline mlv_stage_timing_sample_t mlv_stage_timing_sample_of_counter(int64_t counter, int64_t per_second)
+{
+    mlv_stage_timing_sample_t sample;
+    sample.seconds = (double)counter / (double)per_second;
+    sample.ticks = counter;
+    sample.ticks_per_second = per_second;
+    return sample;
+}
+
+static inline mlv_stage_timing_sample_t mlv_stage_timing_sample_of_timespec(int64_t sec, int64_t nsec)
+{
+    mlv_stage_timing_sample_t sample;
+    sample.seconds = (double)sec + (double)nsec * 1e-9;
+    sample.ticks = sec * 1000000000 + nsec;
+    sample.ticks_per_second = 1000000000;
+    return sample;
+}
+
+static inline mlv_stage_timing_sample_t mlv_stage_timing_sample(void)
+{
+    mlv_stage_timing_sample_t fallback;
+#if defined(_WIN32)
+    LARGE_INTEGER frequency;   /* fixed at boot; reading it is not a clock read */
+    LARGE_INTEGER counter;
+    if (QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0 && QueryPerformanceCounter(&counter))
+    {
+        return mlv_stage_timing_sample_of_counter(counter.QuadPart, frequency.QuadPart);
+    }
+#elif defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+    {
+        return mlv_stage_timing_sample_of_timespec((int64_t)ts.tv_sec, (int64_t)ts.tv_nsec);
+    }
+#endif
+    fallback.seconds = omp_get_wtime();
+    fallback.ticks = 0;
+    fallback.ticks_per_second = 0;
+    return fallback;
 }
 
 static inline uint64_t mlv_stage_timing_now_ns(void)

@@ -786,14 +786,21 @@ public:
      *  Every block after ordinal 1 takes its ordinal as before (r2 pass 4 A1). */
     void noteUnreportedSetupBlock( const PresentSetupSample &s )
     {
+        m_lastSetupSteady = false;
         if( !presentSetupMeasured( s ) || m_setupMeasured == 0 ) return;
         noteUnreportedSetupBlocks( 1 );
+        m_lastSetupSteady = s.textureAllocated || m_setupMeasured > 1 + kPresentSetupStartupSamples;
     }
+
+    /*! PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: whether the setup last given to notePresentSetup or noteUnreportedSetupBlock
+     *  is a steady one, for the blur-upload split line (PlaybackBlurUploadSplit.h). */
+    bool lastPresentSetupSteady() const { return m_lastSetupSteady; }
 
     /*! PLAYBACK-GL-PRESENT-SETUP-STALL-1: one texture-present setup block (a present that ran a presenter). The
      *  session's first is its one-time allocation: kept apart as present_setup_first_ms, counted nowhere else. */
     void notePresentSetup( const PresentSetupSample &s )
     {
+        m_lastSetupSteady = false;   // the excluded first setup returns below
         // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1: the startup window's ordinal counts MEASURED setups over the whole
         // session, the excluded first included, so a phantom (a present refused before its setup) never takes a slot,
         // even as the first (r1 adversary pass 2 A2). Ordinal 1 is the allocation; 2..1+kPresentSetupStartupSamples
@@ -830,6 +837,7 @@ public:
         const bool startup = measured && !s.textureAllocated && std::isfinite( setupMs ) && frame >= 0
                           && m_setupMeasured >= 2 && m_setupMeasured <= 1 + kPresentSetupStartupSamples;
         const bool steady = measured && !startup;
+        m_lastSetupSteady = steady;
         if( setupMs > kPresentSetupStallMs )   // > 50 implies measured, so the two counters sum to the total
         {
             ++m_setupOver50;
@@ -1169,6 +1177,7 @@ private:
     int m_catchupAfterFirstFrames = 0;
     bool m_caughtUp = false;
 
+    bool m_lastSetupSteady = false;
     bool m_setupFirstKnown = false;
     double m_setupFirstMs = 0.0;
     int m_setupSamples = 0;
