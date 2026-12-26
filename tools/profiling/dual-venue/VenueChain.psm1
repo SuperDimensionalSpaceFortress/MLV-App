@@ -1006,7 +1006,8 @@ function Resolve-VenueBuildCheckRoute {
             # the host is an argument of ssh: a plain name only, so it can never be read as an option
             if ($setting.sshHost -isnot [string] -or $setting.sshHost -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}\z') { & $bad 'the ssh route needs a plain sshHost' }
             $out.sshHost = [string]$setting.sshHost; $out.sshExe = $script:VenueBuildCheckSshExe
-            $out.sshArgs = [string[]]@('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', $out.sshHost, 'pwsh -NoProfile -Command -')
+            # UpdateHostKeys=no: a read-only check writes no known_hosts. StrictHostKeyChecking is left alone: in BatchMode a host whose key is not known is refused.
+            $out.sshArgs = [string[]]@('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'UpdateHostKeys=no', $out.sshHost, 'pwsh -NoProfile -Command -')
         }
     }
     if (-not $SeamPath -and $AgentShare) {
@@ -1062,7 +1063,7 @@ function Invoke-VenueBuildCheckSsh {
     $no = { param($Kind, $Detail) & $end 'BUILD_CHECK_NO_ANSWER' $Kind $Detail }
     $b64 = { param($S) [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes([string]$S)) }
     $now = { Get-VenueBuildCheckSec -Clock $Clock }
-    $noRoom = { param($Left) & $no 'no-room' "$([Math]::Floor([Math]::Max(0.0, $Left) * 100.0) / 100.0) s are left of the caller's budget, under the $($script:VenueBuildCheckMinSec) s a call needs; no ssh call was made" }
+    $noRoom = { param($Left, $Of = "the caller's budget") & $no 'no-room' "$([Math]::Floor([Math]::Max(0.0, $Left) * 100.0) / 100.0) s are left of $Of, under the $($script:VenueBuildCheckMinSec) s a call needs; no ssh call was made" }
     # asked first, so that a budget already spent is said to be that whatever else fails (a busy venue's repeat keeps its answer by it)
     $room = $EndSec - (& $now)
     if (-not ($room -ge $script:VenueBuildCheckMinSec)) { return (& $noRoom $room) }
@@ -1099,9 +1100,9 @@ function Invoke-VenueBuildCheckSsh {
         $si.UseShellExecute = $false; $si.CreateNoWindow = $true
         $si.RedirectStandardInput = $true; $si.RedirectStandardOutput = $true; $si.RedirectStandardError = $true
         $si.StandardInputEncoding = [Text.UTF8Encoding]::new($false); $si.StandardOutputEncoding = [Text.UTF8Encoding]::new($false); $si.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
-        # asked again right before the start: a caller held up since the first look starts nothing late
-        $room = $EndSec - (& $now)
-        if (-not ($room -ge $script:VenueBuildCheckMinSec)) { return (& $noRoom $room) }
+        # asked again right before the start, of the caller's budget and of the call's own limit (which never ends after it): a caller held up since the first look starts nothing late
+        $room = $startSec + $limitSec - (& $now)
+        if (-not ($room -ge $script:VenueBuildCheckMinSec)) { return (& $noRoom $room "the caller's budget or of this call's own limit") }
         try { $p = [Diagnostics.Process]::Start($si) } catch { return (& $no 'launch' "ssh could not be started: $($_.Exception.Message)") }
         $ot = $p.StandardOutput.ReadToEndAsync(); $et = $p.StandardError.ReadToEndAsync()
         $done = $false
@@ -1264,6 +1265,12 @@ function Get-VenueStagedBuildManifest {
     $path = Get-VenueBuildManifestPath -AgentShare $AgentShare -SourceCommit $SourceCommit
     # VENUE-PLAN-CHECK-HASH-WAITER-REDESIGN-1: the ssh route. Its answer stands in for both share reads below (the manifest bytes, then the digests); every content rule is the same code.
     $ssh = $null; $silentState = 'UNREACHABLE'
+    # asked last, right before a STAGED answer is given: one compared only after the ssh call's own limit is no answer in time
+    $sshLate = {
+        if ($null -ne $ssh -and (Get-VenueBuildCheckSec -Clock $callClock) -gt [double]$ssh.endSec) {
+            [pscustomobject]@{ state = 'BUILD_CHECK_NO_ANSWER'; sha256 = $null; path = $path; error = "kind=timeout the staged build was only compared after the ssh call's limit ($([Math]::Round([double]$ssh.endSec, 2)) s into the check)"; contentProblem = $null; artifactProblem = $null; kind = 'timeout'; remote = $null; wallMs = $ssh.wallMs }
+        }
+    }
     if ($VerifyArtifacts -and $null -ne $BuildCheck -and [string]$BuildCheck.route -ceq 'ssh') {
         $ProbeScript = $null; $silentState = 'BUILD_CHECK_NO_ANSWER'
         # the caller's whole budget: both phases' bounds, inside its cap
@@ -1384,7 +1391,9 @@ function Get-VenueStagedBuildManifest {
                 }
                 $last = $ssh.answer.manifestLast; $leaf = [IO.Path]::GetFileName($path)
                 if ([string]$last.state -ceq 'MISSING') { $missing += "manifest $leaf" } elseif ([string]$last.sha256 -cne $sha) { $differs += "manifest $leaf hashes to $($last.sha256)" }
-                return [pscustomobject]@{ state = 'STAGED'; sha256 = $sha; path = $path; error = $null; contentProblem = $problem; artifactProblem = (Get-VenueArtifactProblem -Missing $missing -Differs $differs -CacheDir $cacheDir); kind = $ssh.kind; remote = $ssh.answer; wallMs = $ssh.wallMs }
+                $compared = Get-VenueArtifactProblem -Missing $missing -Differs $differs -CacheDir $cacheDir
+                if ($late = & $sshLate) { return $late }
+                return [pscustomobject]@{ state = 'STAGED'; sha256 = $sha; path = $path; error = $null; contentProblem = $problem; artifactProblem = $compared; kind = $ssh.kind; remote = $ssh.answer; wallMs = $ssh.wallMs }
             }
             $probe = $(if ($null -ne $ArtifactProbeScript) { $ArtifactProbeScript } else {
                     {
@@ -1458,6 +1467,7 @@ function Get-VenueStagedBuildManifest {
             if (-not $missing.Count -and -not $differs.Count -and $notime.Count) { return [pscustomobject]@{ state = 'UNREACHABLE'; sha256 = $null; path = $path; error = "the cached artifacts could not be hashed: no time is left of -TimeoutSec $([Math]::Round($TimeoutSec, 2)) to start hashing $($notime[0]) (under $ArtifactMinSec s left)"; contentProblem = $null; artifactProblem = $null; artifactsUnhashed = $true } }
             $artifactProblem = Get-VenueArtifactProblem -Missing $missing -Differs $differs -CacheDir $cacheDir
         }
+        if ($late = & $sshLate) { return $late }   # (the ssh route comes here with an unsound manifest: nothing was compared)
         return [pscustomobject]@{ state = 'STAGED'; sha256 = $sha; path = $path; error = $null; contentProblem = $problem; artifactProblem = $artifactProblem }
     }
     [pscustomobject]@{ state = 'NOT_STAGED'; sha256 = $null; path = $path; error = $null; contentProblem = $null; artifactProblem = $null }

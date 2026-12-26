@@ -745,6 +745,17 @@ pwsh -NoProfile -File tools\profiling\dual-venue\Invoke-VenueStageNightly.ps1 [-
   (`.claude-state\hub-autopilot\disk-floor.ps1`, `host-commit-gate.ps1`): exit 3 with the gate's own text, and a missing gate is
   `GATE_UNAVAILABLE`. It bounds every child by `-MaxTotalSec`. The typed exit table is in the script header.
 
+## The staged-build check over ssh (VENUE-PLAN-CHECK-HASH-WAITER-REDESIGN-1)
+
+A venue whose `venues.json` `stagedBuildCheck.route` is `ssh` hashes the staged build on the venue in one bounded, read-only call
+(`venue-staged-build-remote.ps1`); the hub compares the digests. A check that cannot be made is a refusal, never a share read.
+Accepted limits:
+
+- A file replaced after its own hash, inside one call, is not seen by that call. The claim guard and the leg's own job hash the build again before it runs.
+- A link, or a name that differs only in case, passes when the bytes are the pinned bytes. The check is about bytes; the leg opens the same path.
+- The test of the remote time limit needs sparse files. On a volume without them it fails with a clear text and removes its file, never a false pass.
+- The kill of a local ssh does not prove that every process of its tree, or the remote script, ended. A refusal whose kill is not proven says the tree may still run.
+
 ## The display-path block (`venue.displayPath`, VENUE-LEG-DISPLAY-PATH-RECEIPT-NARROW-2)
 
 Why it exists: two legs on one venue with a byte-identical exe, clip and spec can still differ, and a receipt that does not say which video

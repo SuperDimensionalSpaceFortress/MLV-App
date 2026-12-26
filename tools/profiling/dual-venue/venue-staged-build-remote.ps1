@@ -38,7 +38,9 @@ $testBusy = {
     $busy = ''; $unknown = ''
     [void]$stage.Clear().Append("VENUE_REMOTE_HARD_LIMIT blocked in the $At busy test")
     try {
-        $markers = [IO.Directory]::GetFiles((Join-Path $agentRoot 'running'), '*.started.json')
+        # a marker, or one still being written (<id>.started.json.<hex>.tmp), is live as the quiet gate counts it; one the agent set aside (.stale-/.corrupt-<ticks>) is not.
+        # One listing: a marker renamed from its tmp between two listings would be in neither.
+        $markers = @([IO.Directory]::GetFiles((Join-Path $agentRoot 'running'), '*.started.json*') | Where-Object { $_ -match '\.started\.json(\.[^\\]+\.tmp)?$' })
         if ($markers.Length -gt 0) { $busy = "active job marker $([IO.Path]::GetFileName($markers[0]))" }
     } catch { $unknown = "running\ could not be listed: $(& $oneLine $_.Exception.Message)" }
     if (-not $busy) {

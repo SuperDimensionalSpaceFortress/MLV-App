@@ -99,6 +99,8 @@ elif mode == "digestlist": a["files"][1]["sha256"] = [a["files"][1]["sha256"]]
 elif mode == "fewchecks": a["busyChecks"] = [a["busyChecks"][0], a["busyChecks"][-1]]
 elif mode == "nullfile": a["files"].append(None)
 elif mode == "neglength": a["files"][1]["length"] = -1
+elif mode == "manifestname": a["manifest"]["name"] = "playback-attr-3-cuda-000000000000-build.json"
+elif mode == "nolast": a["manifestLast"] = None
 elif mode != "twolines": sys.exit("unknown mode " + mode)
 print(TAG + json.dumps(a))
 if mode == "twolines": print(TAG + json.dumps(a))
@@ -140,6 +142,32 @@ $rows = foreach ($q in $c.points) {
     $clock = [JumpClock]::new(); $clock.At = $q.at; $clock.To = $q.to; $clock.Read = $q.read
     $r = & (Get-Module VenueChain) { param($a) Invoke-VenueBuildCheckSsh @a } @{ Check = $check; SourceCommit = $c.commit; ManifestName = $c.manifestName; Clock = $clock; EndSec = [double]$q.end }
     [ordered]@{ kind = $r.kind; endSec = $r.endSec; detail = $r.detail }
+}
+'CASE_RESULT=' + (ConvertTo-Json -InputObject @($rows) -Compress)
+Complete-VenueProcess -ExitCode 0
+"""
+
+# Get-VenueStagedBuildManifest with the ssh call and its clock stood in for: the answer is in on time (or `answered` s past the call's end), and the clock reads `later` s past that end
+# once the last comparison is made. No point waits.
+LATE_CALLER = r"""
+param([string]$Module, [string]$CasePath)
+$ErrorActionPreference = 'Stop'
+Import-Module $Module -Force -DisableNameChecking
+$c = [IO.File]::ReadAllText($CasePath) | ConvertFrom-Json
+$check = Resolve-VenueBuildCheckRoute -Venue bachelor -SeamPath $c.seam
+& (Get-Module VenueChain) {
+    function script:Get-VenueBuildCheckSec { param($Clock) $script:tSec }
+    function script:Invoke-VenueBuildCheckSsh { param($Check, $SourceCommit, $ManifestName, $AllowLeaseId, $Clock, $EndSec)
+        $script:tSec = $script:tEnd + $script:tCase.answered
+        [pscustomobject]@{ state = 'OK'; kind = 'ok'; detail = ''; answer = $script:tCase.answer; bytes = [Convert]::FromBase64String($script:tCase.bytes); wallMs = 1L; endSec = $script:tEnd } }
+    # the last step of the comparison moves the clock, so a look at it taken before that step still reads on time
+    $script:tProblem = ${function:Get-VenueArtifactProblem}
+    function script:Get-VenueArtifactProblem { param($Missing, $Differs, $CacheDir) $script:tSec = $script:tEnd + $script:tCase.later; & $script:tProblem -Missing $Missing -Differs $Differs -CacheDir $CacheDir }
+}
+$rows = foreach ($q in $c.points) {
+    & (Get-Module VenueChain) { param($q) $script:tCase = $q; $script:tEnd = [double]$q.end } $q
+    $r = Get-VenueStagedBuildManifest -AgentShare $c.share -SourceCommit $c.commit -TimeoutSec 120 -VerifyArtifacts -BuildCheck $check
+    [ordered]@{ state = $r.state; kind = $r.kind; sha256 = $r.sha256; contentProblem = $r.contentProblem; artifactProblem = $r.artifactProblem }
 }
 'CASE_RESULT=' + (ConvertTo-Json -InputObject @($rows) -Compress)
 Complete-VenueProcess -ExitCode 0
@@ -251,7 +279,7 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.tmp = Path(tempfile.mkdtemp(prefix="venue-build-check-"))
-        for name, text in (("caller", CALLER), ("clock-caller", CLOCK_CALLER), ("claim-caller", CLAIM_CALLER)):
+        for name, text in (("caller", CALLER), ("clock-caller", CLOCK_CALLER), ("claim-caller", CLAIM_CALLER), ("late-caller", LATE_CALLER)):
             (cls.tmp / f"{name}.ps1").write_text(text, encoding="utf-8")
 
     @classmethod
@@ -352,7 +380,7 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
         for mode, kind in {"nonce": "wrong-nonce", "host": "wrong-host", "extra": "file-entry", "dup": "file-entry", "absent": "file-entry", "wrongname": "file-entry", "nodigest": "file-entry",
                            "badmanifest": "manifest-digest", "nobusy": "busy-unknown", "twolines": "two-lines", "schema": "unparsable", "state": "unparsable",
                            "rootarray": "unparsable", "schemalist": "unparsable", "busylist": "unparsable", "hostlist": "unparsable", "manifestlist": "unparsable", "digestlist": "unparsable",
-                           "requestlist": "wrong-nonce", "fewchecks": "busy-unknown", "nullfile": "file-entry", "neglength": "file-entry"}.items():
+                           "requestlist": "wrong-nonce", "fewchecks": "busy-unknown", "nullfile": "file-entry", "neglength": "file-entry", "manifestname": "file-entry", "nolast": "file-entry"}.items():
             with self.subTest(mode):
                 self.assert_no_answer(self.call(mode), kind)
 
@@ -379,7 +407,8 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
         for mode in ("hang", "deaf", "orphan"):
             with self.subTest(mode):
                 self.fresh()
-                got = self.call(mode, limits={"VenueBuildCheckWallSec": 8.0, "VenueBuildCheckReserveSec": 2.0})
+                # (a shortened wall limit needs the minimum under it: no call starts with less than the minimum left of its own limit)
+                got = self.call(mode, limits={"VenueBuildCheckWallSec": 8.0, "VenueBuildCheckReserveSec": 2.0, "VenueBuildCheckMinSec": 4.0})
                 self.assert_no_answer(got, "timeout")
                 self.assertIn("(its process tree was ended)", got["error"])
                 self.assertLessEqual(got["wallMs"], 8000, "the end of the process tree is inside the wall limit too")
@@ -401,7 +430,7 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
                 self.assertNotEqual(body, text[start:stop])
                 module.write_text(text[:start] + body + text[stop:], encoding="utf-8")
                 (self.case / "ssh-calls.jsonl").unlink(missing_ok=True)
-                got = self.call(mode, module=module, limits={"VenueBuildCheckWallSec": 8.0, "VenueBuildCheckReserveSec": 2.0}, pidsFile=str(self.case / "ssh-calls.jsonl.pids"))
+                got = self.call(mode, module=module, limits={"VenueBuildCheckWallSec": 8.0, "VenueBuildCheckReserveSec": 2.0, "VenueBuildCheckMinSec": 4.0}, pidsFile=str(self.case / "ssh-calls.jsonl.pids"))
                 self.assert_no_answer(got, "timeout")
                 self.assertGreaterEqual(got["alive"], 1, got)
                 self.assertIn("(its process tree may still run: ", got["error"])
@@ -412,12 +441,13 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
         seam = write_seam(self.case, self.root, sshExe=str(self.case / "no-such-ssh.exe"))
         points = [{"at": 3.5, "end": 3.5 + room, "to": 3.5 + held, "read": read}
                   for room in (24.5, 24.75, 25.0, 25.25, 26.0, 40.0, 60.0, 90.0, 90.25, 120.0, 330.0) for read in (1, 2, 3)
-                  for held in sorted({h for h in (0.0, 0.25, 0.5, room - 25.25, room - 25.0, room - 24.75, room, room + 5.0) if h >= 0})]
+                  for held in sorted({h for h in (0.0, 0.25, 0.5, room - 25.25, room - 25.0, room - 24.75, room, room + 5.0, 64.75, 65.0, 65.25, 89.75, 90.25, 91.0) if h >= 0})]
         for q, r in zip(points, self.on_clock(points, seam)):
             with self.subTest(**q):
-                self.assertEqual(r["kind"], "launch" if q["end"] - q["to"] >= 25.0 else "no-room", r)
+                # the third read is the one right before the start: the call's own 90 s count there too, not only the caller's budget
+                started = q["to"] if q["read"] <= 2 else q["at"]
+                self.assertEqual(r["kind"], "launch" if min(started + 90.0, q["end"]) - q["to"] >= 25.0 else "no-room", r)
                 if r["kind"] == "launch":
-                    started = q["to"] if q["read"] <= 2 else q["at"]
                     self.assertEqual(r["endSec"], min(started + 90.0, q["end"]), "the whole check ends at the call's limit")
         # with a remote script that cannot be read, a budget already spent is still said to be that: a busy venue's repeat keeps its answer by it
         for q, r in zip(points, self.on_clock(points, seam, str(self.case / "no-such-script.ps1"))):
@@ -447,17 +477,43 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
 
     def test_a1_what_is_done_with_the_answer_ends_at_the_ssh_limit_too(self) -> None:
         # the caller has 330 s, the call 12 s: a read of the manifest facts that blocks for 20 s, and a caller held up past the limit before that read, are no answer
-        limits = {"VenueBuildCheckWallSec": 12.0, "VenueBuildCheckReserveSec": 2.0}
-        for label, more, over, why in (("a slow facts read", {"TestReadDelayMs": 20000}, {}, ""), ("held up before it", {"TestPreReadDelayMs": 12500}, {}, "no time is left of -TimeoutSec"),
-                                       ("and under a cap", {"TestPreReadDelayMs": 12500, "CallCapSec": 12.0}, {"VenueBuildCheckMinSec": 4.0}, "no time is left of -CallCapSec")):
+        limits = {"VenueBuildCheckWallSec": 12.0, "VenueBuildCheckReserveSec": 2.0, "VenueBuildCheckMinSec": 4.0}
+        for label, more, why in (("a slow facts read", {"TestReadDelayMs": 20000}, ""), ("held up before it", {"TestPreReadDelayMs": 12500}, "no time is left of -TimeoutSec"),
+                                 ("and under a cap", {"TestPreReadDelayMs": 12500, "CallCapSec": 12.0}, "no time is left of -CallCapSec")):
             with self.subTest(label):
                 self.fresh()
-                got = self.call(limits={**limits, **over}, timeoutSec=30, artifactTimeoutSec=300, more=more)
+                got = self.call(limits=limits, timeoutSec=30, artifactTimeoutSec=300, more=more)
                 self.assertEqual(len(ssh_calls(self.case)), 1)
                 self.assert_no_answer(got, "timeout")
                 self.assertIn(why, got["error"])
                 if not why:
                     self.assertLess(got["sec"], 15.0, "the 12 s limit, not the end of the read")
+
+    def test_a1_a_staged_answer_compared_after_the_ssh_limit_is_no_answer(self) -> None:
+        files = [{"label": k, "name": n, "state": "OK", "length": 1, "sha256": hashlib.sha256((self.cache / n).read_bytes()).hexdigest()} for k, n in self.names().items()]
+        good = self.manifest.read_bytes()
+        unsound = good.replace(b'"pendingSymbolPresence": false', b'"pendingSymbolPresence": 0')   # STAGED with a contentProblem: nothing is compared
+        self.assertNotEqual(unsound, good)
+
+        def point(how: str, end: float, late: float) -> dict:
+            body = unsound if how == "content" else good
+            got = [dict(f, sha256="0" * 64) if how == "differs" and f["label"] == "exe" else f for f in files]
+            answer = {"files": got, "manifestLast": {"state": "OK", "sha256": hashlib.sha256(body).hexdigest()}}
+            return {"how": how, "end": end, "answered": late if how == "content" else -1.0, "later": late, "bytes": base64.b64encode(body).decode(), "answer": answer}
+
+        points = [point(how, end, late) for how in ("match", "differs", "content") for end in (40.0, 90.0) for late in (-0.5, -0.25, 0.0, 0.25, 10.0, 300.0)]
+        p = self.case / "late-case.json"
+        p.write_text(json.dumps({"seam": str(write_seam(self.case, self.root)), "commit": self.commit, "share": str(self.case / "no-share"), "points": points}), encoding="utf-8")
+        rows = self.run_caller("late-caller", MODULE, p)
+        self.assertEqual(len(rows), len(points))
+        for q, r in zip(points, rows):
+            with self.subTest(q["how"], end=q["end"], late=q["later"]):
+                if q["later"] > 0:
+                    self.assertEqual((r["state"], r["kind"], r["sha256"]), ("BUILD_CHECK_NO_ANSWER", "timeout", None), r)
+                    continue
+                self.assertEqual(r["state"], "STAGED", r)
+                self.assertEqual(bool(r["contentProblem"]), q["how"] == "content", r)
+                self.assertEqual((r["artifactProblem"] or "").startswith("BUILD_ARTIFACT_MISMATCH "), q["how"] == "differs", r)
 
     def test_a12_the_remote_hard_end_counts_from_the_scripts_start_and_needs_no_reader_of_stderr(self) -> None:
         # a limit of 5 s, so a hard end at 7 s however late the timer is set, or at once when it is set after that; 1 s later when the report blocks. The script says when it started.
@@ -525,6 +581,7 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
         me, start = os.getpid(), process_start_ms(os.getpid())
         cases = {
             "active job marker": (lambda: (self.root / "running" / "j1.started.json").write_text("{}", encoding="utf-8"), {}, "active job marker j1.started.json"),
+            "unresolved marker tmp": (lambda: (self.root / "running" / f"j1.started.json.{'a' * 32}.tmp").write_text("{}", encoding="utf-8"), {}, f"active job marker j1.started.json.{'a' * 32}.tmp"),
             "foreign lease": (lambda: lease_record(self.root, "lease-x", me, start), {}, "active lease lease-x.lease.json"),
             "matching process": (lambda: None, {"busyProcessNames": [Path(sys.executable).stem + "*"]}, "running process "),
         }
@@ -548,6 +605,9 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
         gone.wait(timeout=60)
         lease_record(self.root, "lease-gone", gone.pid, start)
         lease_record(self.root, "lease-own", me, start)
+        # markers the agent has set aside are resolved, as the quiet gate reads them
+        for name in (f"j1.started.json.{'a' * 32}.tmp.stale-638000000000000000", "j2.started.json.corrupt-638000000000000000"):
+            (self.root / "running" / name).write_text("{}", encoding="utf-8")
         self.assertEqual(self.call(allowLeaseId="lease-own")["state"], "STAGED")
         self.assertEqual(self.call(allowLeaseId="lease-other")["state"], "VENUE_BUSY")
         # a record of another name that says it is the caller's lease is a foreign one
@@ -641,7 +701,8 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
                   "foreach ($a in @(@{Venue='bachelor'}, @{Venue='bachelor';AgentShare='\\\\BACHELOR\\mlv-agent\\'}, @{Venue='bachelor';AgentShare='C:\\x'}, @{Venue='ultra-magnus'})) {\n"
                   "$r = Resolve-VenueBuildCheckRoute @a; \"ROW $($r.venue)|$($r.route)|$($r.reason)|$($r.sshHost)|$($r.sshArgs -join ' ')\" }")
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
-        ssh = "bachelor|-o BatchMode=yes -o ConnectTimeout=10 bachelor pwsh -NoProfile -Command -"
+        # UpdateHostKeys=no: the check never writes known_hosts. StrictHostKeyChecking stays unset, so BatchMode refuses a host whose key is not known
+        ssh = "bachelor|-o BatchMode=yes -o ConnectTimeout=10 -o UpdateHostKeys=no bachelor pwsh -NoProfile -Command -"
         self.assertEqual([l[4:] for l in r.stdout.splitlines() if l.startswith("ROW ")],
                          [f"bachelor|ssh|venue-setting|{ssh}", f"bachelor|ssh|venue-setting|{ssh}", f"bachelor|share|agent-share-override|{ssh}", "ultra-magnus|share|venue-setting||"], r.stdout + r.stderr)
 
