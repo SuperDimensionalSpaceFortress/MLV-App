@@ -11415,6 +11415,619 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
         got = json.loads(self.run_ps(stub + "$o | ConvertTo-Json -Compress\n"))
         self.assertEqual(got, {"exact": True, "lower": True, "windows": False, "windows-bare": False, "one-deep": False, "backslash-less": False})
 
+    @staticmethod
+    def volume_device(letter: str) -> str:
+        """ADV-A2 r2: the REAL DOS-device target of a drive letter on this host (C: is not \\Device\\HarddiskVolume3 on every runner), so an injected table agrees with the file system it sits on."""
+        buf = ctypes.create_unicode_buffer(4096)
+        if ctypes.windll.kernel32.QueryDosDeviceW(f"{letter}:", buf, 4096) == 0:
+            raise unittest.SkipTest(f"QueryDosDeviceW({letter}:) failed on this host")
+        return buf.value
+
+    @staticmethod
+    def short_form(p: Path) -> str:
+        """ADV-A2 r2: the 8.3 spelling of an existing path (the hosted runner's temp root is C:\\Users\\RUNNER~1\\...); the long spelling itself when the volume makes no short names."""
+        buf = ctypes.create_unicode_buffer(4096)
+        n = ctypes.windll.kernel32.GetShortPathNameW(str(p), buf, 4096)
+        return buf.value if 0 < n < 4096 else str(p)
+
+    @staticmethod
+    def long_name(p: Path) -> str:
+        """ADV-A2 r3 (hosted CI, TEMP = C:\\Users\\RUNNER~1\\...): the long spelling of an existing path, through GetLongPathNameW, the expansion Test-DvLocalReceiptRoot applies to the path it certifies.
+        A certificate is compared to this, never to the caller's TEMP spelling. Fails the test when the path cannot be expanded (it must exist)."""
+        buf = ctypes.create_unicode_buffer(32768)
+        n = ctypes.windll.kernel32.GetLongPathNameW(str(p), buf, 32768)
+        if not 0 < n < 32768:
+            raise AssertionError(f"GetLongPathNameW({p}) failed")
+        return buf.value
+
+    def test_adv_a2_a_drive_letter_is_judged_on_its_final_physical_location_not_on_its_spelling(self) -> None:
+        # LEASE-BATCH-RECEIPT-ROOT-1-ADV-A2 (#729 r11 adversary A2): containment was judged on the GetFullPath SPELLING (`Q:\x\.claude-state\r`), so a SUBST letter that resolves into an agentShare or board
+        # path, a letter mapped to a network location, and a letter whose mapping cannot be read were all certified (DriveInfo reports a SUBST letter as Fixed and an unmapped one as NoRootDirectory).
+        # The mapping is INJECTED through the module's QueryDosDevice seam ($script:DvDosDeviceQuery): this test never runs `subst` or `net use`. A letter that is not mapped on this host stands in for the mapped one.
+        free = [c for c in self.no_device_letters() if not Path(f"{c}:\\").exists()]
+        if len(free) < 2:
+            self.skipTest("no two unused drive letters on this host")
+        q, r = free[0], free[1]
+        base = self.clean_base()
+        share = base / "agent-share"
+        share.mkdir()
+        other = base / "elsewhere"
+        other.mkdir()
+        # each case: the DOS-device targets the injected resolver answers for the letters, then the path judged
+        maps = {
+            "control-real-volume": ({q: "\\Device\\HarddiskVolume3"}, f"{q}:\\x\\.claude-state\\r", True),
+            "control-subst-to-a-local-dir-outside-every-share": ({q: f"\\??\\{other}"}, f"{q}:\\x\\.claude-state\\r", True),
+            "subst-into-an-agentshare": ({q: f"\\??\\{share}"}, f"{q}:\\x\\.claude-state\\r", False),
+            "subst-into-a-subdirectory-of-an-agentshare": ({q: f"\\??\\{share}\\sub"}, f"{q}:\\.claude-state\\r", False),
+            "subst-through-a-second-subst-into-an-agentshare": ({q: f"\\??\\{r}:\\a", r: f"\\??\\{share}"}, f"{q}:\\x\\.claude-state\\r", False),
+            "subst-onto-a-unc": ({q: "\\??\\UNC\\bachelor\\mlv-agent"}, f"{q}:\\x\\.claude-state\\r", False),
+            "network-redirector-mapping": ({q: f"\\Device\\LanmanRedirector\\;{q}:0000000000012345\\bachelor\\mlv-agent"}, f"{q}:\\x\\.claude-state\\r", False),
+            "mup-mapping": ({q: "\\Device\\Mup\\bachelor\\mlv-agent"}, f"{q}:\\x\\.claude-state\\r", False),
+            "mapping-cannot-be-read": ({}, f"{q}:\\x\\.claude-state\\r", False),
+            "subst-cycle": ({q: f"\\??\\{r}:\\a", r: f"\\??\\{q}:\\b"}, f"{q}:\\x\\.claude-state\\r", False),
+            # r2 (hosted CI, ADV-A1 rows #1117): a letter with NO DOS device at all (QueryDosDeviceW fails with ERROR_FILE_NOT_FOUND) names no location, so it is judged on its spelling and planned;
+            # an unreadable mapping (above) still refuses. NO_SUCH_DOS_DEVICE is the seam's spelling of that answer.
+            "letter-with-no-dos-device-is-its-own-spelling": ({q: "NO_SUCH_DOS_DEVICE"}, f"{q}:\\x\\.claude-state\\r", True),
+            "letter-with-no-dos-device-spelled-under-the-share-is-refused": ({q: "NO_SUCH_DOS_DEVICE"}, f"{q}:\\x\\.claude-state\\r", None),
+            # r7 (adversary pass 7 A1 sibling): only the letter the path is SPELLED on is judged on its spelling. A SUBST hop onto a letter with no DOS device reaches no location, so it is refused
+            # (it was certified as `R:\a\...` from r2 to r6, and every caller's own Join-Path then threw DriveNotFound raw), like a link onto such a letter.
+            "subst-onto-a-letter-with-no-dos-device-is-refused": ({q: f"\\??\\{r}:\\a", r: "NO_SUCH_DOS_DEVICE"}, f"{q}:\\x\\.claude-state\\r", False),
+        }
+        real = str(share)[0].upper()
+        dev = self.volume_device(real)
+        for name, (mapping, path, expect) in maps.items():
+            # the real letter the temp dirs live on is its own volume (derived on this host) unless a case says otherwise; every other letter answers only what the case maps (an unmapped letter reads as unreadable)
+            shares = [str(share)]
+            if expect is None:   # the share itself is spelled on the letter that has no DOS device: the spelled match refuses it
+                shares, expect = [f"{q}:\\x"], False
+            table = "".join(f"'{k}' = '{psq(v)}'; " for k, v in {real: dev, **mapping}.items())
+            script = (
+                f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n"
+                f"$map = @{{ {table} }}\n"
+                "& (Get-Module DualVenueRunner) { param($m) $script:DvDosDeviceQuery = { param($letter) $m[[string]$letter] }.GetNewClosure() } $map\n"
+                f"$v = Test-DvLocalReceiptRoot -Path '{psq(path)}' -AgentShares @({', '.join(f"'{psq(s)}'" for s in shares)})\n"
+                "[bool]$v\n"
+            )
+            got = (self.run_ps(script).splitlines() or [""])[-1]
+            self.assertIn(got, ("True", "False"), f"{name}: the child did not answer a boolean: {got!r}")
+            self.assertEqual(got == "True", expect, f"{name}: mapping {mapping} path {path} shares {shares} -> certified={got}")
+
+    def test_adv_a2_r1_pass1_letters_of_one_volume_and_links_composed_with_substitutions_are_judged_on_the_final_location(self) -> None:
+        # sol pass 1 on head 991b0521: (A2) two letters naming ONE volume agree only as a volume-device path, not as letters; (A1) a SUBST target that is a junction into a share, and a share that is a link whose
+        # target is spelled through a SUBST letter, compose. Real junctions on a temp tree (never `subst` / `net use`); the letter mapping is injected through the QueryDosDevice seam.
+        free = [c for c in self.no_device_letters() if not Path(f"{c}:\\").exists()]
+        if not free or not hasattr(__import__("_winapi"), "CreateJunction"):
+            self.skipTest("no unused drive letter, or no junction support")
+        import _winapi
+        q = free[0]
+        base = self.clean_base()
+        share = base / "agent-share"
+        share.mkdir()
+        agent = base / "agent"
+        agent.mkdir()
+        _winapi.CreateJunction(str(share), str(base / "alias"))        # alias -> the share
+        real = str(share)[0].upper()
+        vol = self.volume_device(real)   # r2 (hosted CI): the volume the temp tree is really on, derived on this host, never a constant
+        tail = str(base)[2:]
+        # r2 (hosted CI, runner temp root C:\Users\RUNNER~1\...): the same directory spelled 8.3, upper-cased and with a trailing separator is the same share; the second letter is held to it whatever the spelling
+        short_tail = self.short_form(base)[2:]
+        short_share = self.short_form(share)
+        cases = {
+            # name: (mapping, path, shares, certified?)
+            "a2-second-letter-of-the-same-volume": ({q: vol}, f"{q}:{tail}\\agent-share\\.claude-state\\r", [str(share)], False),
+            "a2-control-second-letter-outside-the-share": ({q: vol}, f"{q}:{tail}\\agent\\.claude-state\\r", [str(share)], True),
+            "a2-r2-second-letter-spelled-8dot3-long-share": ({q: vol}, f"{q}:{short_tail}\\agent-share\\.claude-state\\r", [str(share)], False),
+            "a2-r2-second-letter-spelled-8dot3-share-8dot3": ({q: vol}, f"{q}:{short_tail}\\agent-share\\.claude-state\\r", [short_share], False),
+            "a2-r2-second-letter-spelled-long-share-8dot3": ({q: vol}, f"{q}:{tail}\\agent-share\\.claude-state\\r", [short_share], False),
+            "a2-r2-second-letter-upper-case-share-trailing-separator": ({q: vol}, f"{q}:{tail.upper()}\\AGENT-SHARE\\.claude-state\\r", [str(share) + "\\"], False),
+            "a2-r2-control-second-letter-spelled-8dot3-outside-the-share": ({q: vol}, f"{q}:{short_tail}\\agent\\.claude-state\\r", [str(share)], True),
+            "a1-subst-onto-a-junction-into-the-share": ({q: f"\\??\\{base}\\alias"}, f"{q}:\\x\\.claude-state\\r", [str(share)], False),
+            "a1-control-subst-onto-a-plain-dir": ({q: f"\\??\\{agent}"}, f"{q}:\\x\\.claude-state\\r", [str(share)], True),
+            # a share that is a LINK whose target is spelled through a SUBST letter ($settle on the share keys) needs a junction to an unmapped letter, which Windows refuses to create: not exercised here
+        }
+        for name, (mapping, path, shares, expect) in cases.items():
+            table = "".join(f"'{k}' = '{psq(v)}'; " for k, v in {real: vol, **mapping}.items())
+            sh = ", ".join(f"'{psq(s)}'" for s in shares)
+            script = (
+                f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n"
+                f"$map = @{{ {table} }}\n"
+                "& (Get-Module DualVenueRunner) { param($m) $script:DvDosDeviceQuery = { param($letter) $m[[string]$letter] }.GetNewClosure() } $map\n"
+                f"$v = Test-DvLocalReceiptRoot -Path '{psq(path)}' -AgentShares @({sh})\n"
+                "[bool]$v\n"
+            )
+            got = (self.run_ps(script).splitlines() or [""])[-1]
+            self.assertIn(got, ("True", "False"), f"{name}: the child did not answer a boolean: {got!r}")
+            self.assertEqual(got == "True", expect, f"{name}: mapping {mapping} path {path} shares {shares} -> certified={got}")
+
+    def test_adv_a2_r1_pass2_a_volume_root_share_keeps_other_volumes_usable_and_the_link_budget_spans_substitutions(self) -> None:
+        # sol pass 2 on head 9be732ed: (A1) a share that is a whole volume (`D:\`, or a link to it) normalises to `D:`; the device key threw on it and the catch refused EVERY receipt root, on any volume.
+        # (A2) the 16-link budget restarted per walk, so links on both sides of a drive substitution added up past 16 (head -> Q:\ then 16 junctions behind Q: = 17 links).
+        free = [c for c in self.no_device_letters() if not Path(f"{c}:\\").exists()]
+        if not free or not hasattr(__import__("_winapi"), "CreateJunction"):
+            self.skipTest("no unused drive letter, or no junction support")
+        import _winapi
+        q = free[0]
+        base = self.clean_base()
+        real = str(base)[0].upper()
+        vol = self.volume_device(real)   # r2: the real volume of the temp tree on this host
+
+        def judge(mapping: dict, path: str, shares: list, psdrive: bool = False) -> bool:
+            table = "".join(f"'{k}' = '{psq(v)}'; " for k, v in {real: vol, **mapping}.items())
+            sh = ", ".join(f"'{psq(s)}'" for s in shares)
+            # `Join-Path 'Q:\' x` (the link walk) needs the drive registered with the session: register Q on a temp root and let the helper's own Get-PSDrive judgement see it as a plain `Q:\` drive (the r8 stub shape)
+            drive = (
+                f"New-PSDrive -Name {q} -PSProvider FileSystem -Root '{psq(base)}' -Scope Global | Out-Null\n"
+                f"function global:Get-PSDrive {{ [CmdletBinding()] param([string]$Name)\n"
+                f"  if ($Name -eq '{q}') {{ return [pscustomobject]@{{ Name = '{q}'; Provider = [pscustomobject]@{{ Name = 'FileSystem' }}; Root = '{q}:\\'; DisplayRoot = '' }} }}\n"
+                "  Microsoft.PowerShell.Management\\Get-PSDrive @PSBoundParameters }\n"
+            ) if psdrive else ""
+            script = (
+                drive +
+                f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n"
+                f"$map = @{{ {table} }}\n"
+                "& (Get-Module DualVenueRunner) { param($m) $script:DvDosDeviceQuery = { param($letter) $m[[string]$letter] }.GetNewClosure() } $map\n"
+                f"$v = Test-DvLocalReceiptRoot -Path '{psq(path)}' -AgentShares @({sh})\n"
+                "if ($null -ne $v) { 'CERT' } else { 'REFUSED' }\n"
+            )
+            out = self.run_ps(script).splitlines()
+            self.assertIn(out[-1], ("CERT", "REFUSED"), out)
+            return out[-1] == "CERT"
+
+        # A1: the share is the root of another volume; a receipt root on this volume is unrelated to it and stays certified, one on that volume is refused
+        other = {q: vol + "9"}   # r2: a volume device that is NOT the temp tree's on any host (HarddiskVolume3 -> HarddiskVolume39)
+        whole = base / "whole-volume"   # the adversary's shape: a share that is a LINK to the root of another volume (the walk returns `Q:\`, which normalises to `Q:`)
+        try:
+            os.symlink(f"{q}:\\", str(whole), target_is_directory=True)
+        except OSError:
+            self.skipTest("directory symlinks are not permitted for this user")
+        self.assertTrue(judge(other, f"{base}\\.claude-state\\r", [str(whole)], True), "a link to another volume's root as the share refused an unrelated volume's receipt root")
+        self.assertFalse(judge(other, f"{q}:\\x\\.claude-state\\r", [str(whole)], True), "a receipt root on the share's own volume root was certified")
+
+        # A2: 16 links in total settle across the substitution, a 17th is refused
+        def chain(n_junctions: int, name: str) -> str:
+            root = base / name / ".claude-state"
+            root.mkdir(parents=True)
+            (root / "real").mkdir()
+            prev = root / "real"
+            for i in range(n_junctions, 0, -1):
+                j = root / f"j{i:02d}"
+                _winapi.CreateJunction(str(prev), str(j))
+                prev = j
+            try:
+                os.symlink(f"{q}:\\", str(root / "head"), target_is_directory=True)
+            except OSError:
+                self.skipTest("directory symlinks are not permitted for this user")
+            return str(root)
+
+        ok_root = chain(15, "ok")
+        bad_root = chain(16, "bad")
+        self.assertTrue(judge({q: f"\\??\\{ok_root}\\j01"}, f"{ok_root}\\head\\receipts", [str(base / "agent-share")], True), "head + 15 junctions = 16 links must settle")
+        self.assertFalse(judge({q: f"\\??\\{bad_root}\\j01"}, f"{bad_root}\\head\\receipts", [str(base / "agent-share")], True), "head + 16 junctions = 17 links across a substitution must be refused")
+
+    def test_adv_a2_r2_pass3_volume_root_share_partition_alias_unsettled_share_removable_and_short_alias(self) -> None:
+        # sol pass 3 on head fcd37b5f: (A2) a direct whole-volume share `C:\` excludes the volume through its other letters; (A4) a \Device\HarddiskN\PartitionM letter is an alias of a volume device and
+        # is refused; (A5) a share whose letters and links cannot be settled refuses the whole judgement; (A6) a local floppy / optical letter still plans; (A1) a short alias with no '~' is the same share.
+        free = [c for c in self.no_device_letters() if not Path(f"{c}:\\").exists()]
+        if not free or not hasattr(__import__("_winapi"), "CreateJunction"):
+            self.skipTest("no unused drive letter, or no junction support")
+        import _winapi
+        q = free[0]
+        base = self.clean_base()
+        real = str(base)[0].upper()
+        vol = self.volume_device(real)
+        tail = str(base)[2:]
+        share = base / "agent-share"
+        share.mkdir()
+
+        def judge(mapping: dict, path: str, shares: list) -> str:
+            table = "".join(f"'{k}' = '{psq(v)}'; " for k, v in {real: vol, **mapping}.items())
+            sh = ", ".join(f"'{psq(s)}'" for s in shares)
+            script = (
+                f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n"
+                f"$map = @{{ {table} }}\n"
+                "& (Get-Module DualVenueRunner) { param($m) $script:DvDosDeviceQuery = { param($letter) $m[[string]$letter] }.GetNewClosure() } $map\n"
+                f"$v = Test-DvLocalReceiptRoot -Path '{psq(path)}' -AgentShares @({sh})\n"
+                "if ($null -ne $v) { 'CERT ' + $v } else { 'REFUSED' }\n"
+            )
+            out = self.run_ps(script).splitlines()
+            self.assertTrue(out and (out[-1] == "REFUSED" or out[-1].startswith("CERT ")), out)
+            return out[-1]
+
+        # A2: the share is the whole volume, spelled as its root
+        self.assertEqual(judge({q: vol}, f"{q}:{tail}\\x\\.claude-state\\r", [f"{real}:\\"]), "REFUSED", "a second letter of a whole-volume share was certified")
+        self.assertTrue(judge({q: vol + "9"}, f"{q}:\\x\\.claude-state\\r", [f"{real}:\\"]).startswith("CERT "), "a letter of ANOTHER volume was refused by a whole-volume share")
+        # A4: a partition alias is not a volume device
+        self.assertEqual(judge({q: "\\Device\\Harddisk0\\Partition1"}, f"{q}:\\x\\.claude-state\\r", [str(share)]), "REFUSED", "a HarddiskN\\PartitionM letter was certified")
+        # A6: a local floppy / optical letter plans, and the certificate is the path it judged (A8: the value, not only success)
+        for dev in ("\\Device\\Floppy0", "\\Device\\CdRom0"):
+            self.assertEqual(judge({q: dev}, f"{q}:\\x\\.claude-state\\r", [str(share)]), f"CERT {q}:\\x\\.claude-state\\r", dev)
+        # A8: a SUBST control certifies its SETTLED physical path, not its spelling. r3 (hosted CI): that path is the LONG form (the runner's TEMP is spelled RUNNER~1, the certificate says runneradmin),
+        # so the expectation is derived per host through the same long-name expansion, never the TEMP spelling
+        other = base / "elsewhere"
+        other.mkdir()
+        self.assertEqual(judge({q: f"\\??\\{other}"}, f"{q}:\\x\\.claude-state\\r", [str(share)]), f"CERT {self.long_name(other)}\\x\\.claude-state\\r")
+        # A5: the share is reached through a substituted letter whose route has 17 junctions; its location cannot be settled, so nothing is certified against it
+        landing = base / "landing"
+        (landing / "share").mkdir(parents=True)
+        prev = landing
+        for i in range(17, 0, -1):
+            j = base / f"j{i:02d}"
+            _winapi.CreateJunction(str(prev), str(j))
+            prev = j
+        self.assertEqual(judge({q: f"\\??\\{base}\\j01"}, f"{landing}\\share\\.claude-state\\r", [f"{q}:\\share"]), "REFUSED", "a share that cannot be settled was dropped and its own location certified")
+        # A1: a short alias with no '~' (SetFileShortName needs SeRestorePrivilege; skipped when this user cannot set one)
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        aliased = base / "agent-share-long-name"
+        aliased.mkdir()
+        k.CreateFileW.restype = ctypes.c_void_p
+        k.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+        k.SetFileShortNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        h = k.CreateFileW(str(aliased), 0x40000000 | 0x00010000, 0x7, None, 3, 0x02000000, None)
+        named = False
+        if h not in (None, ctypes.c_void_p(-1).value):
+            named = bool(k.SetFileShortNameW(ctypes.c_void_p(h), "AGENTX"))
+            k.CloseHandle(ctypes.c_void_p(h))
+        if named:
+            self.assertEqual(judge({q: vol}, f"{q}:{tail}\\AGENTX\\.claude-state\\r", [str(aliased)]), "REFUSED", "a second letter spelled through a short alias without '~' was certified")
+            self.assertEqual(judge({}, f"{base}\\AGENTX\\.claude-state\\r", [str(aliased)]), "REFUSED", "the share's own letter spelled through a short alias without '~' was certified")
+
+    def judge_real(self, path: str, shares: list) -> str:
+        """ADV-A2 r6: Test-DvLocalReceiptRoot with NO seam (the real QueryDosDevice, attribute and long-name lookups): 'CERT <path>' or 'REFUSED'."""
+        sh = ", ".join(f"'{psq(s)}'" for s in shares)
+        script = (
+            f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n"
+            f"$v = Test-DvLocalReceiptRoot -Path '{psq(path)}' -AgentShares @({sh})\n"
+            "if ($null -ne $v) { 'CERT ' + $v } else { 'REFUSED' }\n"
+        )
+        out = self.run_ps(script).splitlines()
+        self.assertTrue(out and (out[-1] == "REFUSED" or out[-1].startswith("CERT ")), out)
+        return out[-1]
+
+    def test_adv_a2_r6_a1_links_inside_a_real_subst_letter_count_toward_the_one_link_budget(self) -> None:
+        # adversary pass 4 A1 (head 4e07734c): after a link rewrite onto a SUBST letter spelling, the walk examined `Q:\exit` directly. Windows followed the junctions hidden inside Q:'s target and
+        # resolved the exit link, so 16 of 18 links never reached the budget and the route was certified. The QueryDosDevice seam cannot reproduce that hidden traversal, so a REAL `subst` letter is
+        # mapped (no admin needed) and removed in a finally. Junctions only (no symlink privilege): head -> Q:\exit, Q: = subst of j01, j01 -> ... -> jNN -> landing, landing\exit -> safe.
+        # NN = 16 is 18 links: refused. NN = 14 is 16 links: certified, as the long form of safe\receipts. A share that is the 18-link head refuses the whole judgement.
+        if not hasattr(__import__("_winapi"), "CreateJunction"):
+            self.skipTest("no junction support")
+        subst = shutil.which("subst")
+        if subst is None:
+            self.skipTest("no subst on this host")
+        import _winapi
+        base = Path(self.long_name(self.clean_base()))
+
+        def route(n_junctions: int, name: str):
+            case = base / name
+            landing = case / "landing"
+            landing.mkdir(parents=True)
+            safe = case / ".claude-state" / "safe"
+            safe.mkdir(parents=True)
+            _winapi.CreateJunction(str(safe), str(landing / "exit"))
+            prev = landing
+            for i in range(n_junctions, 0, -1):
+                j = case / f"j{i:02d}"
+                _winapi.CreateJunction(str(prev), str(j))
+                prev = j
+            return case, safe
+
+        def with_letter(target: Path, body):
+            free = [c for c in self.no_device_letters() if not Path(f"{c}:\\").exists()]
+            if not free:
+                self.skipTest("no unused drive letter")
+            q = free[0]
+            try:
+                # pass 7 A3: the SETUP call runs inside the try too, so a timeout after subst has already mapped the letter still reaches the undo below
+                made = subprocess.run([subst, f"{q}:", str(target)], capture_output=True, text=True, timeout=60)
+                if made.returncode != 0:
+                    self.skipTest(f"subst failed on this host: {made.stdout}{made.stderr}")
+                return body(q)
+            finally:
+                undo = subprocess.run([subst, f"{q}:", "/D"], capture_output=True, text=True, timeout=60)
+                # pass 5 A3 / pass 6 A4: the mapping is proven gone INSIDE the finally, so a cleanup failure is raised even when the body failed or skipped. pass 7 A3/A4: proven by the
+                # NAMESPACE (the letter has no DOS device again, as it had when it was picked), not by the undo's exit code, which is non-zero when the setup never mapped the letter
+                if q not in self.no_device_letters(q):
+                    raise AssertionError(f"subst {q}: /D did not remove the mapping (exit {undo.returncode}): {undo.stdout}{undo.stderr}")
+
+        def run(n_junctions: int, name: str):
+            case, safe = route(n_junctions, name)
+
+            def body(q: str):
+                self.assertTrue(Path(f"{q}:\\exit").exists(), f"the subst letter {q}: does not reach the route")
+                head = case / ".claude-state" / "head"
+                _winapi.CreateJunction(f"{q}:\\exit", str(head))
+                outside = base / f"{name}-elsewhere" / ".claude-state" / "r"
+                return (self.judge_real(f"{head}\\receipts", [str(base / "agent-share")]),
+                        self.judge_real(str(outside), [str(head)]), safe, outside)
+            return with_letter(case / "j01", body)
+
+        cert, share_row, safe, outside = run(14, "ok")
+        self.assertEqual(cert, f"CERT {safe}\\receipts", "head + 14 junctions + exit = 16 links must settle on the physical safe path")
+        self.assertEqual(share_row, f"CERT {outside}", "a share whose route is 16 links settles; an unrelated receipt root stays certified")
+        cert, share_row, _safe, _outside = run(16, "bad")
+        self.assertEqual(cert, "REFUSED", "head + 16 junctions inside a subst letter + exit = 18 links was certified")
+        self.assertEqual(share_row, "REFUSED", "a share whose route is 18 links through a subst letter was settled instead of refusing the judgement")
+
+    def test_adv_a2_r6_a2_an_existing_prefix_whose_long_name_cannot_be_read_is_refused(self) -> None:
+        # adversary pass 4 A2 (head 4e07734c): when GetLongPathNameW fails for an EXISTING prefix (ERROR_ACCESS_DENIED under a parent that allows traversal but not listing), the normaliser returned the
+        # unexpanded spelling as the comparison key, so a short alias compared unequal to the share's long form and a path inside the share was certified. Without SeRestorePrivilege the alias is the
+        # natural 8.3 one; denying Everyone (RD) on the parent makes the long-name lookup fail while the attributes stay readable. The deny is removed in a finally.
+        base = Path(self.long_name(self.clean_base()))
+        share = base / "agent-share-long-name"
+        (share / ".claude-state").mkdir(parents=True)
+        alias = Path(self.short_form(share)).name
+        if alias.lower() == share.name.lower():
+            self.skipTest("this volume makes no 8.3 short names")
+        cand = f"{base}\\{alias}\\.claude-state\\r"
+        self.assertEqual(self.judge_real(cand, [str(share)]), "REFUSED", "control: the short alias of the share, readable, is the share")
+        icacls = shutil.which("icacls")
+        if icacls is None:
+            self.skipTest("no icacls on this host")
+        try:
+            # pass 7 A3: the SETUP call runs inside the try too, so a timeout after icacls has already added the deny still reaches the removal and read-back below
+            denied = subprocess.run([icacls, str(base), "/deny", "*S-1-1-0:(RD)"], capture_output=True, text=True, timeout=60)
+            if denied.returncode != 0:
+                self.skipTest(f"icacls could not deny listing: {denied.stdout}{denied.stderr}")
+            buf = ctypes.create_unicode_buffer(32768)
+            if 0 < ctypes.windll.kernel32.GetLongPathNameW(f"{base}\\{alias}", buf, 32768) < 32768:
+                self.skipTest("this host still expands the short name under a list deny")
+            self.assertTrue(os.path.isdir(f"{base}\\{alias}"), "the alias must stay readable under the list deny")
+            self.assertEqual(self.judge_real(cand, [str(share)]), "REFUSED", "an existing prefix whose long name cannot be read was certified inside the share")
+        finally:
+            undo = subprocess.run([icacls, str(base), "/remove:d", "*S-1-1-0"], capture_output=True, text=True, timeout=60)
+            # pass 5 A4 / pass 6 A4: the deny entry is proven gone (exit code and an ACL read-back) INSIDE the finally, so a cleanup failure is raised even when the body skipped or failed
+            acl = subprocess.run([icacls, str(base)], capture_output=True, text=True, timeout=60)
+            if undo.returncode != 0 or acl.returncode != 0 or "DENY" in acl.stdout.upper():
+                raise AssertionError(f"the list deny is still on {base} (remove exit {undo.returncode}): {undo.stdout}{undo.stderr}{acl.stdout}")
+
+    def test_adv_a2_r6_a2_property_a_failed_lookup_on_any_judged_prefix_is_never_a_certificate(self) -> None:
+        # FIX-ROUND-CLASS-SWEEP-1 item 4 for the class of pass 4 A2 ("a lookup failure read as a usable answer"): seeded trials inject OS lookup failures through the module's
+        # $script:DvLookupFault seam ('long': GetLongPathNameW fails for a path at or under a faulted prefix, the way a parent that denies listing fails it; 'exists': the attribute lookup of
+        # exactly that path fails with an error that is not "not found"). The oracle does not read the implementation: a failed long-name lookup on an EXISTING prefix of the candidate or a
+        # share, or a failed attribute lookup on ANY prefix of them, is REFUSED; failures injected only on unrelated paths give the seam-off verdict.
+        import random
+        base = Path(self.long_name(self.clean_base()))
+        share = base / "agent-share"
+        (share / "x").mkdir(parents=True)
+        (base / "tree" / ".claude-state" / "a" / "b").mkdir(parents=True)
+        (base / "decoy" / "d").mkdir(parents=True)
+        shares = [str(share), str(base / "gone" / "share")]
+        cands = {
+            "outside-existing": (str(base / "tree" / ".claude-state" / "a" / "b"), "CERT"),
+            "outside-partly-new": (str(base / "tree" / ".claude-state" / "a" / "new" / "r"), "CERT"),
+            "inside-share": (str(share / "x" / ".claude-state" / "r"), "REFUSED"),
+        }
+
+        def prefixes(p: str) -> list:
+            parts = p.split("\\")
+            return ["\\".join(parts[:i]) for i in range(2, len(parts) + 1)]
+
+        decoys = [str(base / "decoy"), str(base / "decoy" / "d"), str(base / "zzz" / "q")]
+        rng = random.Random(20261221)
+        trials = []
+        for _ in range(60):
+            name = rng.choice(sorted(cands))
+            cand, baseline = cands[name]
+            judged = sorted(set(prefixes(cand)).union(*[prefixes(s) for s in shares]))
+            pool = judged + decoys
+            f_long = rng.sample(pool, rng.choice((0, 1, 1, 2)))
+            f_exists = rng.sample(pool, rng.choice((0, 0, 1)))
+            if rng.random() < 0.3:   # a third of the trials fault only unrelated paths: the verdict must not move
+                f_long, f_exists = rng.sample(decoys, 1), rng.sample(decoys, rng.choice((0, 1)))
+            existing = {p for p in judged if os.path.exists(p)}
+            refused = bool(set(f_exists) & set(judged)) or bool(set(f_long) & existing)
+            trials.append({"name": name, "path": cand, "long": f_long, "exists": f_exists, "expect": "REFUSED" if refused else baseline})
+        self.assertTrue(any(t["expect"] == "REFUSED" and cands[t["name"]][1] == "CERT" for t in trials), "the seed must fault a certified candidate")
+        self.assertTrue(any(t["expect"] == "CERT" for t in trials), "the seed must keep some certified trials")
+        spec = base / "trials.json"
+        spec.write_text(json.dumps({"shares": shares, "trials": trials, "baselines": {k: v[0] for k, v in cands.items()}}), encoding="utf-8")
+        script = (
+            f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n"
+            f"$spec = [IO.File]::ReadAllText('{psq(spec)}') | ConvertFrom-Json\n"
+            "$shares = @($spec.shares)\n"
+            "$out = [ordered]@{ baseline = [ordered]@{}; trials = @() }\n"
+            "foreach ($p in $spec.baselines.PSObject.Properties) { $v = Test-DvLocalReceiptRoot -Path ([string]$p.Value) -AgentShares $shares; $out.baseline[$p.Name] = $(if ($null -ne $v) { 'CERT' } else { 'REFUSED' }) }\n"
+            "foreach ($t in $spec.trials) {\n"
+            "  $fault = { param($kind, $p) $p = ([string]$p).TrimEnd('\\'); if ($kind -eq 'long') { foreach ($f in @($t.long)) { if ($p.Equals([string]$f, [StringComparison]::OrdinalIgnoreCase) -or $p.StartsWith([string]$f + '\\', [StringComparison]::OrdinalIgnoreCase)) { return $true } } }\n"
+            "    else { foreach ($f in @($t.exists)) { if ($p.Equals([string]$f, [StringComparison]::OrdinalIgnoreCase)) { return $true } } }; return $false }.GetNewClosure()\n"
+            "  & (Get-Module DualVenueRunner) { param($f) $script:DvLookupFault = $f } $fault\n"
+            "  $v = Test-DvLocalReceiptRoot -Path ([string]$t.path) -AgentShares $shares\n"
+            "  $out.trials += $(if ($null -ne $v) { 'CERT' } else { 'REFUSED' })\n"
+            "  & (Get-Module DualVenueRunner) { $script:DvLookupFault = $null }\n"
+            "}\n"
+            "$out | ConvertTo-Json -Compress -Depth 4\n"
+        )
+        got = json.loads(self.run_ps(script).splitlines()[-1])
+        self.assertEqual(got["baseline"], {k: v[1] for k, v in cands.items()}, "seam-off baseline")
+        # pass 5 A2: every trial answered (zip would silently drop the missing ones)
+        self.assertEqual(len(got["trials"]), len(trials), f"the child answered {len(got['trials'])} of {len(trials)} trials")
+        bad = [(t["name"], t["long"], t["exists"], t["expect"], g) for t, g in zip(trials, got["trials"]) if g != t["expect"]]
+        self.assertEqual(bad, [], f"{len(bad)} of {len(trials)} trials disagree with the oracle")
+
+    def test_adv_a2_r10_a1_no_lookup_is_made_through_a_link_before_the_walk_judges_it(self) -> None:
+        # adversary pass 8 A1 (head fea7994f, introduced major): the long-name normaliser found the existing prefix by probing the WHOLE path first and shortening it, so the attribute lookup of
+        # `<tree>\.claude-state\archive\trend.jsonl` made Windows traverse the link `archive` (to a UNC share: a network wait outside every caller's budget) before the link walk refused the hop.
+        # Every attribute and long-name lookup is recorded through the $script:DvLookupFault seam (it faults nothing); none may name a path BELOW a link, the link itself is judged as an entry.
+        import _winapi
+        base = Path(self.long_name(self.clean_base()))
+        target = base / "elsewhere" / ".claude-state" / "t"
+        target.mkdir(parents=True)
+        tree = base / "tree" / ".claude-state"
+        tree.mkdir(parents=True)
+        rows = {"junction-to-a-local-directory": (tree / "archive", lambda link: _winapi.CreateJunction(str(target), str(link)))}
+        rows["symlink-to-a-unc-share"] = (tree / "unc-archive", lambda link: os.symlink("\\\\archive.invalid\\receipts", str(link), target_is_directory=True))
+        for label, (link, make) in rows.items():
+            with self.subTest(label):
+                try:
+                    make(link)
+                except OSError as e:
+                    self.skipTest(f"cannot create the {label} on this host: {e}")
+                cand = f"{link}\\trend.jsonl"
+                script = (
+                    f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n"
+                    "$global:DvR10Probes = [System.Collections.Generic.List[string]]::new()\n"
+                    "& (Get-Module DualVenueRunner) { $script:DvLookupFault = { param($kind, $p) $global:DvR10Probes.Add([string]$p); return $false } }\n"
+                    f"$v = Test-DvLocalReceiptRoot -Path '{psq(cand)}' -AgentShares @('{psq(base / 'agent-share')}')\n"
+                    "& (Get-Module DualVenueRunner) { $script:DvLookupFault = $null }\n"
+                    "[Console]::Out.Write($(if ($null -ne $v) { 'CERT ' + $v } else { 'REFUSED' }) + [char]10)\n"
+                    "foreach ($p in $global:DvR10Probes) { [Console]::Out.Write('PROBE ' + $p + [char]10) }\n"
+                )
+                out = self.run_ps(script).splitlines()
+                probes = [line[len("PROBE "):] for line in out if line.startswith("PROBE ")]
+                verdict = [line for line in out if line == "REFUSED" or line.startswith("CERT ")]
+                self.assertTrue(probes, "the seam recorded no lookup: the test would prove nothing")
+                below = [p for p in probes if p.lower().startswith(str(link).lower() + "\\")]
+                self.assertEqual(below, [], f"a lookup went through the link {link} before the walk judged it")
+                if label.startswith("junction"):
+                    self.assertEqual(verdict, [f"CERT {target}\\trend.jsonl"], out)
+                else:
+                    self.assertEqual(verdict, ["REFUSED"], out)
+
+    def test_adv_a2_r6_pass5_a1_the_certificate_is_the_long_form_of_the_settled_path(self) -> None:
+        # adversary pass 5 A1 (head 6dd0b153): a SUBST target (or link target) that spells an existing directory in a form GetFullPath keeps -- a short alias without '~', or an 8.3-length name in
+        # another case, both of which GetLongPathNameW canonicalises -- was returned as spelled, not as the long form the certificate carries (r3 A8). The case row needs no privilege; the
+        # no-'~' alias row needs SeRestorePrivilege (SetFileShortNameW) and is skipped as a subTest where the token cannot enable it.
+        free = [c for c in self.no_device_letters() if not Path(f"{c}:\\").exists()]
+        if not free:
+            self.skipTest("no unused drive letter")
+        q = free[0]
+        base = Path(self.long_name(self.clean_base()))
+        real = str(base)[0].upper()
+        vol = self.volume_device(real)
+        tree = base / "rtree"
+        (tree / ".claude-state").mkdir(parents=True)
+        shares = [str(base / "unrelated-share")]
+
+        def judge(mapping: dict, path: str) -> str:
+            table = "".join(f"'{k}' = '{psq(v)}'; " for k, v in {real: vol, **mapping}.items())
+            script = (
+                f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n"
+                f"$map = @{{ {table} }}\n"
+                "& (Get-Module DualVenueRunner) { param($m) $script:DvDosDeviceQuery = { param($letter) $m[[string]$letter] }.GetNewClosure() } $map\n"
+                f"$v = Test-DvLocalReceiptRoot -Path '{psq(path)}' -AgentShares @({', '.join(f"'{psq(s)}'" for s in shares)})\n"
+                "if ($null -ne $v) { 'CERT ' + $v } else { 'REFUSED' }\n"
+            )
+            out = self.run_ps(script).splitlines()
+            self.assertTrue(out and (out[-1] == "REFUSED" or out[-1].startswith("CERT ")), out)
+            return out[-1]
+
+        want = f"CERT {tree}\\.claude-state\\receipts"
+        self.assertEqual(judge({q: f"\\??\\{base}\\RTREE"}, f"{q}:\\.claude-state\\receipts"), want, "a SUBST target spelled in another case was certified as spelled")
+        self.assertEqual(judge({}, f"{base}\\RTREE\\.claude-state\\receipts"), want, "a direct spelling in another case was certified as spelled")
+        self.assertEqual(judge({}, want[len("CERT "):]), want, "the certificate re-judges to itself")
+        with self.subTest(row="short-alias-without-tilde"):
+            # pass 6 A5: the token is never adjusted (no privilege state outlives this row); like the pass 3 fixture, the row runs only where SetFileShortNameW already works
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            aliased = base / "local-receipt-tree"
+            (aliased / ".claude-state").mkdir(parents=True)
+            k.CreateFileW.restype = ctypes.c_void_p
+            k.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+            k.SetFileShortNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+            named = False
+            h = k.CreateFileW(str(aliased), 0x40000000 | 0x00010000, 0x7, None, 3, 0x02000000, None)
+            if h not in (None, ctypes.c_void_p(-1).value):
+                named = bool(k.SetFileShortNameW(ctypes.c_void_p(h), "LOCALX"))
+                k.CloseHandle(ctypes.c_void_p(h))
+            if not named:
+                self.skipTest("this token cannot set a short name (SeRestorePrivilege not enabled)")
+            self.assertEqual(judge({q: f"\\??\\{base}\\LOCALX"}, f"{q}:\\.claude-state\\receipts"), f"CERT {aliased}\\.claude-state\\receipts", "a SUBST target spelled through a short alias without '~' was certified as spelled")
+
+    def test_adv_a2_r6_pass6_a2_a_link_onto_a_letter_with_no_dos_device_is_refused(self) -> None:
+        # adversary pass 5 A5 (pre-existing) asked for a link onto a letter with no DOS device and no PowerShell drive to be judged on its spelling; pass 6 A2 showed that certificate breaks every
+        # caller's own Join-Path (the batch's evidence sibling, the leg, the strip preflight: DriveNotFound, raw, not typed). The link walk keeps Join-Path, so such a link is REFUSED (fail closed)
+        # and the callers keep their typed refusal. No seam: a real free letter.
+        free = [c for c in self.no_device_letters() if not Path(f"{c}:\\").exists()]
+        if not free:
+            self.skipTest("no unused drive letter")
+        q = free[0]
+        base = Path(self.long_name(self.clean_base()))
+        (base / ".claude-state").mkdir()
+        try:
+            os.symlink(f"{q}:\\.claude-state", str(base / ".claude-state" / "head"), target_is_directory=True)
+        except OSError:
+            self.skipTest("directory symlinks are not permitted for this user")
+        self.assertEqual(self.judge_real(f"{base}\\.claude-state\\head\\receipts", [str(base / "agent-share")]), "REFUSED", "a link onto a letter with no DOS device was certified")
+        self.assertTrue(self.judge_real(f"{base}\\.claude-state\\receipts", [str(base / "agent-share")]).startswith("CERT "), "control: the same tree without the link is certified")
+
+    @staticmethod
+    def no_device_letters(letters: str = "QRSTUVWXY") -> list:
+        """ADV-A2 r7 (adversary pass 7 A4): the letters that have NO DOS device at all (QueryDosDeviceW fails with ERROR_FILE_NOT_FOUND). Path.exists() is not enough: an empty optical
+        drive (\\Device\\CdRom0, no medium) reads as absent there, yet it is a mapped letter, so a fixture that needs an unmapped letter (or a letter it may SUBST) asks the namespace."""
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.QueryDosDeviceW.restype = ctypes.c_uint32
+        k.QueryDosDeviceW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
+        free = []
+        for c in letters:
+            buf = ctypes.create_unicode_buffer(4096)
+            if k.QueryDosDeviceW(f"{c}:", buf, 4096) == 0 and ctypes.get_last_error() == 2:
+                free.append(c)
+        return free
+
+    def test_adv_a2_r7_pass7_a1_a_link_or_substitution_onto_a_letter_with_no_dos_device_is_refused_terminal_or_not(self) -> None:
+        # adversary pass 7 A1 (head 88ba07c7): r6 refused a link onto a letter with no DOS device only when a TAIL followed it (Join-Path threw); a TERMINAL link (`receipt-link -> Q:\.claude-state\receipts`)
+        # skipped Join-Path and was certified as `Q:\...`, so every caller's own Join-Path (the batch's evidence sibling, the leg, the strip preflight) threw DriveNotFound raw. Class sweep: every way a judged
+        # path can be REWRITTEN onto such a letter -- a link that is the last component, a link with a tail, either one reached through a second link, and a SUBST hop -- is refused. The ORIGINAL spelling on a
+        # letter with no DOS device stays judged on its spelling (ADV-A1). Real symlinks onto a letter the namespace confirms is unmapped; the SUBST hop is injected through the QueryDosDevice seam.
+        free = self.no_device_letters()
+        if len(free) < 3:
+            self.skipTest("fewer than three drive letters with no DOS device on this host")
+        q, r, s = free[0], free[1], free[2]
+        base = Path(self.long_name(self.clean_base()))
+        cs = base / ".claude-state"
+        (cs / "real").mkdir(parents=True)
+        try:
+            os.symlink(f"{q}:\\.claude-state\\receipts", str(cs / "receipt-link"), target_is_directory=True)
+        except OSError:
+            self.skipTest("directory symlinks are not permitted for this user")
+        os.symlink(f"{q}:\\.claude-state", str(cs / "head"), target_is_directory=True)
+        os.symlink(str(cs / "receipt-link"), str(cs / "hop-terminal"), target_is_directory=True)
+        os.symlink(str(cs / "head"), str(cs / "hop-middle"), target_is_directory=True)
+        os.symlink(str(cs / "real"), str(cs / "good"), target_is_directory=True)
+        os.symlink(str(cs / "good"), str(cs / "hop-good"), target_is_directory=True)
+        rows = {
+            "terminal-link": (str(cs / "receipt-link"), "REFUSED"),
+            "terminal-link-trailing-separator": (str(cs / "receipt-link") + "\\", "REFUSED"),
+            "link-with-a-tail": (str(cs / "head" / "receipts"), "REFUSED"),
+            "link-with-a-deeper-tail": (str(cs / "head" / "a" / "b"), "REFUSED"),
+            "terminal-link-through-a-second-link": (str(cs / "hop-terminal"), "REFUSED"),
+            "link-with-a-tail-through-a-second-link": (str(cs / "hop-middle" / "receipts"), "REFUSED"),
+            "control-terminal-link-onto-a-local-directory": (str(cs / "good"), f"CERT {cs}\\real"),
+            "control-link-with-a-tail-onto-a-local-directory": (str(cs / "good" / "receipts"), f"CERT {cs}\\real\\receipts"),
+            "control-chained-link-onto-a-local-directory": (str(cs / "hop-good" / "receipts"), f"CERT {cs}\\real\\receipts"),
+            "control-no-link": (str(cs / "receipts"), f"CERT {cs}\\receipts"),
+            "control-original-spelling-on-the-unmapped-letter": (f"{q}:\\.claude-state\\receipts", f"CERT {q}:\\.claude-state\\receipts"),
+        }
+        spec = base / "rows.json"
+        spec.write_text(json.dumps({k: v[0] for k, v in rows.items()}), encoding="utf-8")
+        script = (
+            f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n"
+            f"$spec = [IO.File]::ReadAllText('{psq(spec)}') | ConvertFrom-Json\n"
+            "$out = [ordered]@{}\n"
+            f"foreach ($p in $spec.PSObject.Properties) {{ $v = Test-DvLocalReceiptRoot -Path ([string]$p.Value) -AgentShares @('{psq(base / 'agent-share')}'); $out[$p.Name] = $(if ($null -ne $v) {{ 'CERT ' + $v }} else {{ 'REFUSED' }}) }}\n"
+            "$out | ConvertTo-Json -Compress\n"
+        )
+        got = json.loads(self.run_ps(script).splitlines()[-1])
+        self.assertEqual(sorted(got), sorted(rows), "the child must answer every row")
+        bad = {k: (v[1], got[k]) for k, v in rows.items() if got[k] != v[1]}
+        self.assertEqual(bad, {}, f"q={q}: rows that disagree (expected, got)")
+        # the SUBST hop (seam): a letter whose DOS target is spelled through another letter that has no DOS device reaches no location either, one hop or two
+        real = str(base)[0].upper()
+        vol = self.volume_device(real)
+        judged = f"{q}:\\x\\.claude-state\\r"
+        for name, mapping, expect in (
+                ("subst-onto-a-letter-with-no-dos-device", {q: f"\\??\\{r}:\\a", r: "NO_SUCH_DOS_DEVICE"}, "REFUSED"),
+                ("subst-through-a-subst-onto-a-letter-with-no-dos-device", {q: f"\\??\\{r}:\\a", r: f"\\??\\{s}:\\b", s: "NO_SUCH_DOS_DEVICE"}, "REFUSED"),
+                ("control-the-letter-itself-has-no-dos-device", {q: "NO_SUCH_DOS_DEVICE"}, f"CERT {judged}"),
+                ("control-subst-onto-a-local-directory", {q: f"\\??\\{cs}\\real"}, f"CERT {cs}\\real\\x\\.claude-state\\r")):
+            table = "".join(f"'{k}' = '{psq(v)}'; " for k, v in {real: vol, **mapping}.items())
+            script = (
+                f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n"
+                f"$map = @{{ {table} }}\n"
+                "& (Get-Module DualVenueRunner) { param($m) $script:DvDosDeviceQuery = { param($letter) $m[[string]$letter] }.GetNewClosure() } $map\n"
+                f"$v = Test-DvLocalReceiptRoot -Path '{psq(judged)}' -AgentShares @('{psq(base / 'agent-share')}')\n"
+                "if ($null -ne $v) { 'CERT ' + $v } else { 'REFUSED' }\n"
+            )
+            self.assertEqual(self.run_ps(script).splitlines()[-1], expect, f"{name}: mapping {mapping}")
+
     def test_r8_b3_a_component_longer_than_the_volume_maximum_is_refused_before_any_side_effect(self) -> None:
         # sol B3 literal: a 256-character component is certified though GetVolumeInformationW reports 255 for the volume (such a directory cannot be created)
         drive = os.environ.get("SystemDrive", "C:") + "\\"
