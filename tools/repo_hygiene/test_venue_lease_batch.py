@@ -10243,6 +10243,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # held with FileShare.None does). On 31ba19ee the preflight refused SHARE_UNREACHABLE BEFORE the manifest's run-output guard, and that refusal's log line was appended to
         # batch.log, which is the manifest. The guard now comes first, as it did before the artifact hash existed. The hard-link case (two names, so never appended to) shows the same
         # order on any host: it was refused SHARE_UNREACHABLE, never named as the run output it is; the symbolic-link case needs the privilege to make one (hosted CI has it).
+        # VENUE-PLAN-CHECK-HASH-WAITER-REDESIGN-1: that guard opens the manifest again with no bound, on a share that may just have stopped answering, so a build whose artifacts could
+        # not be hashed is refused SHARE_UNREACHABLE at once, on stderr only. What this case protects is unchanged: the manifest that is batch.log is never appended to.
         import hashlib
         c = "7" * 40
         probe = self.case / "artifact-probe-throws.ps1"
@@ -10266,7 +10268,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                 r = self.run_plan(self.write_plan([self.item(self.specs[0], "A", c, manifest=staged)]), "-ArtifactProbeScript", str(probe))
                 self.assertEqual(hashlib.sha256(log.read_bytes()).hexdigest(), before, "the staged manifest was appended to through batch.log: " + r.stderr)
                 self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-                self.assertIn("LEG_PLAN_REFUSED reason=BUILD_MANIFEST_IS_RUN_OUTPUT item=1 ", r.stderr)
+                self.assertIn("LEG_PLAN_REFUSED reason=SHARE_UNREACHABLE item=1 ", r.stderr)
                 self.assertEqual(self.kinds(), [], "nothing is submitted")
 
     def test_r16_b2_a_temp_on_a_drive_that_does_not_exist_keeps_the_open_s_stop_and_writes_no_job_into_the_run_dir(self) -> None:

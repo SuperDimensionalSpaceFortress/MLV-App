@@ -950,6 +950,241 @@ function Get-VenueClaimShapeSource {
     $mm.Value
 }
 
+# VENUE-PLAN-CHECK-HASH-WAITER-REDESIGN-1: HOW the staged build is hashed for the lease batch. The share route reads every byte over SMB (about 195 ms a round trip to Bachelor: the hash often
+# did not end in 300 s, so no batch could start). The ssh route runs venue-staged-build-remote.ps1 on the venue over ONE bounded ssh call and returns the manifest bytes and the digests; the
+# hub compares them. A check that cannot be made is a refusal, never a pass, and a failed ssh check never falls back to the share.
+$script:VenueBuildCheckWallSec = 90.0      # one call's wall limit, or what is left of the caller's budget when that is less
+$script:VenueBuildCheckReserveSec = 15.0   # the remote script ends itself this much before the local limit
+$script:VenueBuildCheckMinSec = 25.0       # with less left no call starts
+$script:VenueBuildCheckTailSec = 3.0       # kept of the wall limit for ending the local process tree (2 s at most) and reading the manifest facts
+$script:VenueBuildCheckSshExe = 'C:\Windows\System32\OpenSSH\ssh.exe'
+$script:VenueBuildCheckRemoteScript = Join-Path $PSScriptRoot 'venue-staged-build-remote.ps1'
+
+function Resolve-VenueBuildCheckRoute {
+    <#
+    .SYNOPSIS
+    How a venue's staged build is checked: { venue, route (ssh | share), sshHost, agentRoot, expectedHost, reason, sshExe, sshArgs, busyProcessNames, minSec, busyRetrySec, openBusyRetrySec }.
+    The setting is venues.<venue>.stagedBuildCheck in venues.json. One that is missing, unknown or malformed THROWS the typed refusal BUILD_CHECK_ROUTE_UNKNOWN; it is never read as a default.
+    The ssh route answers for the venue's own agentRoot only, so an -AgentShare that is not the venue's own agentShare takes the share route (reason=agent-share-override).
+    -SeamPath is the lease batch's offline seam: a JSON file { route, sshExe, sshArgs, agentRoot, expectedHost, busyProcessNames [, busyRetrySec] } that stands for the setting.
+    #>
+    param([Parameter(Mandatory)][string]$Venue, [string]$AgentShare = '', [string]$TablePath = '', [string]$SeamPath = '')
+    $bad = { param($Why) throw "BUILD_CHECK_ROUTE_UNKNOWN venue=${Venue}: $Why" }
+    $out = [ordered]@{ venue = $Venue; route = ''; sshHost = ''; agentRoot = ''; expectedHost = ''; reason = ''; sshExe = ''; sshArgs = @(); busyProcessNames = @('MLVApp*')
+        minSec = $script:VenueBuildCheckMinSec; busyRetrySec = 60.0; openBusyRetrySec = 10.0 }
+    $file = $(if ($SeamPath) { $SeamPath } elseif ($TablePath) { $TablePath } else { Join-Path $PSScriptRoot 'venues.json' })
+    $doc = $null
+    try { $doc = [IO.File]::ReadAllText($file) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { & $bad "'$file' could not be read as JSON: $($_.Exception.Message -replace '\s+', ' ')" }
+    if ($doc -isnot [System.Management.Automation.PSCustomObject]) { & $bad "'$file' is not one JSON object" }
+    if ($SeamPath) {
+        $entry = $doc; $setting = $doc; $out.reason = 'seam'
+    } else {
+        $entry = $doc.venues.$Venue
+        if ($entry -isnot [System.Management.Automation.PSCustomObject]) { & $bad 'venues.json has no such venue' }
+        $prop = $entry.PSObject.Properties['stagedBuildCheck']
+        if ($null -eq $prop) { & $bad 'venues.json has no stagedBuildCheck for it' }
+        $setting = $prop.Value; $out.reason = 'venue-setting'
+        if ($setting -isnot [System.Management.Automation.PSCustomObject]) { & $bad 'stagedBuildCheck is not one JSON object' }
+    }
+    if ($setting.route -isnot [string] -or $setting.route -cnotin @('ssh', 'share')) { & $bad "stagedBuildCheck.route '$($setting.route)' is not ssh or share" }
+    $out.route = [string]$setting.route
+    if ($out.route -ceq 'ssh') {
+        if ($entry.agentRoot -isnot [string] -or $entry.agentRoot -cnotmatch '^[A-Za-z]:\\') { & $bad 'the ssh route needs a local agentRoot' }
+        if ($entry.expectedHost -isnot [string] -or $entry.expectedHost -cnotmatch '^[A-Za-z0-9][A-Za-z0-9-]{0,62}\z') { & $bad 'the ssh route needs an expectedHost' }
+        $out.agentRoot = [string]$entry.agentRoot; $out.expectedHost = [string]$entry.expectedHost
+        if ($SeamPath) {
+            if ($setting.sshExe -isnot [string] -or -not $setting.sshExe) { & $bad 'the seam names no sshExe' }
+            $out.sshExe = [string]$setting.sshExe; $out.sshArgs = [string[]]@($setting.sshArgs | Where-Object { $null -ne $_ })
+            $out.busyProcessNames = [string[]]@($setting.busyProcessNames | Where-Object { $_ })
+            if ($out.busyProcessNames.Count -eq 0) { & $bad 'the seam names no busyProcessNames' }
+            if ($setting.PSObject.Properties['busyRetrySec']) {
+                $retry = $setting.busyRetrySec
+                if (-not ($retry -is [long] -or $retry -is [int] -or $retry -is [double]) -or -not ($retry -ge 0.1 -and $retry -le 600)) { & $bad "the seam's busyRetrySec '$retry' is not a number of 0.1 to 600" }
+                $out.busyRetrySec = [double]$retry
+            }
+        } else {
+            # the host is an argument of ssh: a plain name only, so it can never be read as an option
+            if ($setting.sshHost -isnot [string] -or $setting.sshHost -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}\z') { & $bad 'the ssh route needs a plain sshHost' }
+            $out.sshHost = [string]$setting.sshHost; $out.sshExe = $script:VenueBuildCheckSshExe
+            $out.sshArgs = [string[]]@('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', $out.sshHost, 'pwsh -NoProfile -Command -')
+        }
+    }
+    if (-not $SeamPath -and $AgentShare) {
+        # (as the file system reads them: `\\bachelor\mlv-agent\.` is the venue's own share)
+        $norm = { param($S) $t = ([string]$S).Replace('/', '\') -replace '^\\\\[?.]\\UNC\\', '\\'; try { $t = [IO.Path]::GetFullPath($t) } catch { }; $t.TrimEnd('\') }
+        if (-not [string]::Equals((& $norm $AgentShare), (& $norm $entry.agentShare), [StringComparison]::OrdinalIgnoreCase)) { $out.route = 'share'; $out.reason = 'agent-share-override' }
+    }
+    [pscustomobject]$out
+}
+
+function Get-VenueBuildManifestPath {
+    # The one place that spells the staged manifest's path on a share (the file Invoke-VenueLeg hashes).
+    param([Parameter(Mandatory)][string]$AgentShare, [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}\z')][string]$SourceCommit)
+    $AgentShare.TrimEnd('\') + '\cache\playback-attr-3-cuda-' + $SourceCommit.Substring(0, 12) + '-build.json'
+}
+
+function Get-VenueBuildCheckSec {
+    # The ONE clock read behind every bound of Invoke-VenueBuildCheckSsh: seconds on the caller's budget clock (a test puts its own clock here).
+    param([Parameter(Mandatory)][Diagnostics.Stopwatch]$Clock)
+    $Clock.Elapsed.TotalSeconds
+}
+
+function Get-VenueClaimForCheck {
+    # The venue's claim for the plan preflight: Get-VenueClaimStatus's claim plus unread. A claim file somebody holds, or one half written, says nothing about who owns the venue. Both last
+    # milliseconds, so it is read again; one still unread at the last try is unknown, never a held claim.
+    param([Parameter(Mandatory)][string]$Venue, [string]$ClaimDir = '', [ValidateRange(1, 100)][int]$Tries = 10, [ValidateRange(0, 5000)][int]$WaitMs = 200)
+    for ($try = 1; $true; $try++) {
+        $c = (Get-VenueClaimStatus -Venue $Venue -ClaimDir $ClaimDir).claim
+        $unread = $c.state -ceq 'BUSY' -or $c.reason -ceq 'being-written'
+        if (-not $unread -or $try -ge $Tries) { return [pscustomobject]@{ state = $c.state; claim = $c.claim; unread = $unread } }
+        Start-Sleep -Milliseconds $WaitMs
+    }
+}
+
+function Invoke-VenueBuildCheckSsh {
+    <#
+    .SYNOPSIS
+    ONE ssh call that hashes a staged build on the venue (venue-staged-build-remote.ps1), and the check that its answer is whole and is the answer to THIS request.
+    The tracked copy of the pattern of the hub's bachelor-ssh-fallback-lib.ps1 (Invoke-BachelorRemoteSsh): BatchMode, ConnectTimeout, one base64 stdin line, stdin closed, a hard wall limit that
+    kills the process tree. The stdin write is inside that limit too: a program that never reads its stdin would hold a plain Write for ever.
+    .OUTPUTS
+    [pscustomobject]@{ state (OK | VENUE_BUSY | BUILD_CHECK_NO_ANSWER); kind; detail; answer; bytes; wallMs }. kind: no-room | timeout | exit | launch | no-line | two-lines | unparsable |
+    wrong-nonce | wrong-host | file-entry | file-read-error | manifest-digest | busy-unknown | remote-time-limit | remote-error. OK carries the parsed answer, and bytes ($null = no manifest there).
+    #>
+    param([Parameter(Mandatory)]$Check, [Parameter(Mandatory)][string]$SourceCommit, [Parameter(Mandatory)][string]$ManifestName, [string]$AllowLeaseId = '',
+        [Parameter(Mandatory)][Diagnostics.Stopwatch]$Clock, [Parameter(Mandatory)][double]$EndSec)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $startSec = 0.0; $limitSec = 0.0   # the call's start and length on the caller's clock (endSec: where the whole check must have ended)
+    $end = { param($State, $Kind, $Detail)
+        # an answer (whole, or busy) that is only judged after the limit is no answer in time either
+        if ($State -cne 'BUILD_CHECK_NO_ANSWER' -and (& $now) -gt $startSec + $limitSec) { $State = 'BUILD_CHECK_NO_ANSWER'; $Kind = 'timeout'; $Detail = "the answer was only judged after the call's limit of $([Math]::Round($limitSec, 1)) s" }
+        [pscustomobject]@{ state = $State; kind = $Kind; detail = "kind=$Kind $(([string]$Detail) -replace '\s+', ' ')".Trim(); answer = $null; bytes = $null; wallMs = [long]$sw.ElapsedMilliseconds; endSec = $startSec + $limitSec } }
+    $no = { param($Kind, $Detail) & $end 'BUILD_CHECK_NO_ANSWER' $Kind $Detail }
+    $b64 = { param($S) [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes([string]$S)) }
+    $now = { Get-VenueBuildCheckSec -Clock $Clock }
+    $noRoom = { param($Left) & $no 'no-room' "$([Math]::Floor([Math]::Max(0.0, $Left) * 100.0) / 100.0) s are left of the caller's budget, under the $($script:VenueBuildCheckMinSec) s a call needs; no ssh call was made" }
+    # asked first, so that a budget already spent is said to be that whatever else fails (a busy venue's repeat keeps its answer by it)
+    $room = $EndSec - (& $now)
+    if (-not ($room -ge $script:VenueBuildCheckMinSec)) { return (& $noRoom $room) }
+    # read before the call's limit is measured, so a slow read is never spent out of the call's own limit
+    try { $scriptB64 = & $b64 ([IO.File]::ReadAllText($script:VenueBuildCheckRemoteScript)) }
+    catch { $why = $_.Exception.Message; $room = $EndSec - (& $now); if (-not ($room -ge $script:VenueBuildCheckMinSec)) { return (& $noRoom $room) }; return (& $no 'launch' "the remote script could not be read: $why") }
+    $startSec = & $now; $left = $EndSec - $startSec; $sw.Restart()
+    if (-not ($left -ge $script:VenueBuildCheckMinSec)) { return (& $noRoom $left) }
+    # the whole call, the end of its process tree included, fits in $limitSec; the wait for the answer ends the tail before that
+    $limitSec = [Math]::Min([double]$script:VenueBuildCheckWallSec, $left)
+    $wallSec = $limitSec - $script:VenueBuildCheckTailSec
+    $names = Get-VenueStagedArtifactNames -SourceCommit $SourceCommit
+    $nonce = [guid]::NewGuid().ToString('N')
+    $request = [ordered]@{ nonce = $nonce; expectedHost = [string]$Check.expectedHost; agentRoot = [string]$Check.agentRoot; manifestName = $ManifestName
+        artifacts = [ordered]@{ packageZip = $names.packageZip; exe = $names.exe; dll = $names.dll }; allowLeaseId = $AllowLeaseId; busyProcessNames = @($Check.busyProcessNames)
+        maxSec = [int][Math]::Max(1.0, [Math]::Floor($limitSec - $script:VenueBuildCheckReserveSec)) }
+    $line = "& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$scriptB64')))) -Request '$(& $b64 ($request | ConvertTo-Json -Compress -Depth 4))'`n"
+    $leftMs = { param($Sec) [int][Math]::Max(0.0, ($startSec + $Sec - (& $now)) * 1000.0) }
+    $p = $null; $text = ''; $ot = $null; $et = $null; $killTried = $false; $ending = @{ kill = $null }
+    # Kill(tree) on a pool thread: it looks at every process of the machine and can take longer than the wait it is given (a compiled delegate, as a script block has no runspace there)
+    $x = [Linq.Expressions.Expression]
+    $killTree = { [Threading.Tasks.Task]::Run([Action]($x::Lambda([Action], $x::Call($x::Constant($p), [Diagnostics.Process].GetMethod('Kill', [type[]]@([bool])), [Linq.Expressions.Expression[]]@($x::Constant($true))), [Linq.Expressions.ParameterExpression[]]@()).Compile())) }
+    # Ends the process tree, in 2 s and inside $limitSec, and says what is proven: ended = the kill failed for none of its processes, the root is gone and nothing holds its output open. Kill(tree)
+    # reaches the children of a root that already exited too (one that holds the output open is what is waited for then), so it is never skipped for an exited root.
+    $endTree = {
+        $kc = [Diagnostics.Stopwatch]::StartNew(); $ended = $false; $endWhy = 'it had not ended 2 s after the kill'
+        $killMs = { [int][Math]::Max(0.0, [Math]::Min(2000.0 - $kc.Elapsed.TotalMilliseconds, (& $leftMs $limitSec))) }
+        try { $ending.kill = & $killTree; $ended = $ending.kill.Wait((& $killMs)) -and $p.WaitForExit((& $killMs)) -and [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($ot, $et), (& $killMs)) } catch { $endWhy = $_.Exception.Message }
+        $(if ($ended) { 'its process tree was ended' } else { "its process tree may still run: $endWhy" })
+    }
+    try {
+        $si = [Diagnostics.ProcessStartInfo]::new([string]$Check.sshExe)
+        foreach ($a in @($Check.sshArgs)) { [void]$si.ArgumentList.Add([string]$a) }
+        $si.UseShellExecute = $false; $si.CreateNoWindow = $true
+        $si.RedirectStandardInput = $true; $si.RedirectStandardOutput = $true; $si.RedirectStandardError = $true
+        $si.StandardInputEncoding = [Text.UTF8Encoding]::new($false); $si.StandardOutputEncoding = [Text.UTF8Encoding]::new($false); $si.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+        # asked again right before the start: a caller held up since the first look starts nothing late
+        $room = $EndSec - (& $now)
+        if (-not ($room -ge $script:VenueBuildCheckMinSec)) { return (& $noRoom $room) }
+        try { $p = [Diagnostics.Process]::Start($si) } catch { return (& $no 'launch' "ssh could not be started: $($_.Exception.Message)") }
+        $ot = $p.StandardOutput.ReadToEndAsync(); $et = $p.StandardError.ReadToEndAsync()
+        $done = $false
+        # (a write into a program that already ended fails; its exit code says more than that failure)
+        $wrote = $(try { $p.StandardInput.WriteAsync($line).Wait((& $leftMs $wallSec)) } catch { $true })
+        if ($wrote) {
+            try { $p.StandardInput.Close() } catch { }
+            $done = $p.WaitForExit((& $leftMs $wallSec)) -and [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($ot, $et), (& $leftMs $wallSec))
+        }
+        # an answer that is only seen after the limit (this thread was held up) is no answer in time, however soon it was given
+        if (-not $done -or (& $now) -gt $startSec + $limitSec) {
+            $killTried = $true
+            return (& $no 'timeout' "ssh did not answer within $([Math]::Round($wallSec, 1)) s ($(& $endTree))")
+        }
+        if ($p.ExitCode -ne 0) { return (& $no 'exit' "ssh exit $($p.ExitCode): $((@($et.Result -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -First 2) -join ' / ')") }
+        $text = [string]$ot.Result
+    } catch { $failed = $_.Exception.Message; $killTried = $true; return (& $no 'launch' "the ssh call failed: $failed$(if ($null -ne $p) { " ($(& $endTree))" })") }
+    finally {
+        if ($null -ne $p) {
+            # (a caller that stopped this pipeline; there is no wait here, so nothing is added to the limit)
+            try { if (-not $killTried -and -not $p.HasExited) { $p.Kill($true) } } catch { }
+            # (a kill still at work keeps its process object)
+            try { if ($null -eq $ending.kill -or $ending.kill.IsCompleted) { $p.Dispose() } } catch { }
+        }
+    }
+    $tag ='VENUE_STAGED_BUILD_REMOTE '
+    $tagged = @($text -split "`r?`n" | Where-Object { $_.StartsWith($tag, [StringComparison]::Ordinal) })
+    if ($tagged.Count -eq 0) { return (& $no 'no-line' 'the answer carries no VENUE_STAGED_BUILD_REMOTE line') }
+    if ($tagged.Count -gt 1) { return (& $no 'two-lines' "the answer carries $($tagged.Count) VENUE_STAGED_BUILD_REMOTE lines") }
+    $a = $null
+    try { $a = $tagged[0].Substring($tag.Length) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { $a = $null }
+    if ($a -isnot [System.Management.Automation.PSCustomObject] -or $a.schema -isnot [string] -or $a.schema -cne 'mlv-app/venue-staged-build-remote/v1') { return (& $no 'unparsable' 'the VENUE_STAGED_BUILD_REMOTE line is not the answer object') }
+    # (only files and busyChecks are lists: a cast would read any other field that is a one-element list as its element)
+    foreach ($o in @($a; $a.manifest; $a.manifestLast; $a.files; $a.busyChecks)) { foreach ($f in $(if ($null -ne $o) { $o.PSObject.Properties })) { if ($f.Value -is [array] -and $f.Name -cnotin @('files', 'busyChecks')) { return (& $no 'unparsable' "the answer's $($f.Name) is a list") } } }
+    if (-not [string]::Equals([string]$a.nonce, $nonce, [StringComparison]::Ordinal)) { return (& $no 'wrong-nonce' 'the answer is not the answer to this request') }
+    if (-not [string]::Equals([string]$a.host, [string]$Check.expectedHost, [StringComparison]::OrdinalIgnoreCase)) { return (& $no 'wrong-host' "host '$($a.host)' answered, not '$($Check.expectedHost)'") }
+    switch -CaseSensitive ([string]$a.state) {
+        'OK' { }
+        'BUSY' { return (& $end 'VENUE_BUSY' 'busy' $a.reason) }
+        'UNKNOWN' { return (& $no 'busy-unknown' $a.reason) }
+        'TIME_LIMIT' { return (& $no 'remote-time-limit' $a.error) }
+        'FILE_ERROR' { return (& $no 'file-read-error' "file=$($a.errorFile) $($a.error)") }
+        'ERROR' { return (& $no 'remote-error' $a.error) }
+        default { return (& $no 'unparsable' "the answer's state '$($a.state)' is not one this hub knows") }
+    }
+    # an idle claim is taken only from the tests themselves: every one of them is there, in its order, and read idle
+    $wantChecks = $(if ([string]$a.manifest.state -ceq 'MISSING') { 'before=idle end=idle' } else { 'before=idle manifest=idle packageZip=idle exe=idle dll=idle end=idle' })
+    if ((@($a.busyChecks | ForEach-Object { "$($_.at)=$($_.state)" }) -join ' ') -cne $wantChecks) { return (& $no 'busy-unknown' 'the answer does not show an idle venue at every busy test') }
+    if ([string]$a.manifest.name -cne $ManifestName -or [string]$a.manifest.state -cnotin @('OK', 'MISSING')) { return (& $no 'file-entry' "the manifest entry is not one of $ManifestName") }
+    $files = @($a.files)
+    $r =& $end 'OK' 'ok' ''; if ($r.state -cne 'OK') { return $r }; $r.answer = $a
+    if ([string]$a.manifest.state -ceq 'MISSING') {
+        if ($files.Count) { return (& $no 'file-entry' 'the answer names files of a build whose manifest is missing') }
+        return $r
+    }
+    $sha64 = '^[0-9a-f]{64}\z'
+    $bytes = $null; try { $bytes = [Convert]::FromBase64String([string]$a.manifest.bytesBase64) } catch { $bytes = $null }
+    if ($null -eq $bytes) { return (& $no 'unparsable' 'the manifest bytes are not base64') }
+    $h = [Security.Cryptography.SHA256]::Create(); try { $own = ([BitConverter]::ToString($h.ComputeHash([byte[]]$bytes)) -replace '-', '').ToLowerInvariant() } finally { $h.Dispose() }
+    if ([string]$a.manifest.sha256 -cne $own) { return (& $no 'manifest-digest' "the manifest bytes hash to $own, not to the $($a.manifest.sha256) the venue named") }
+    if ([string]$a.manifestLast.state -cnotin @('OK', 'MISSING') -or ([string]$a.manifestLast.state -ceq 'OK' -and [string]$a.manifestLast.sha256 -cnotmatch $sha64)) { return (& $no 'file-entry' 'the last manifest read is absent') }
+    foreach ($k in 'packageZip', 'exe', 'dll') {
+        $e = @($files | Where-Object { [string]$_.label -ceq $k })
+        if ($e.Count -ne 1) { return (& $no 'file-entry' "the answer has $($e.Count) entries for $k, not one") }
+        if ([string]$e[0].name -cne [string]$names[$k]) { return (& $no 'file-entry' "the $k entry is '$($e[0].name)', not '$($names[$k])'") }
+        if ([string]$e[0].state -cnotin @('OK', 'MISSING') -or ([string]$e[0].state -ceq 'OK' -and ([string]$e[0].sha256 -cnotmatch $sha64 -or -not ($e[0].length -is [long] -or $e[0].length -is [int]) -or $e[0].length -lt 0))) { return (& $no 'file-entry' "the $k entry carries no digest and length") }
+    }
+    if ($files.Count -ne 3) { return (& $no 'file-entry' "the answer has $($files.Count) file entries, not three") }
+    $r.bytes = [byte[]]$bytes
+    $r
+}
+
+function Get-VenueArtifactProblem {
+    # The typed problem of a staged build's files, from "<label> <name>" (absent) and "<label> <name> hashes to <sha256>" (different) entries: '' = none. Both routes end here.
+    param([AllowEmptyCollection()][string[]]$Missing = @(), [AllowEmptyCollection()][string[]]$Differs = @(), [string]$CacheDir = '')
+    # r9 (Grok G11 on #814): the manifest item gone or changed keeps its typed code, but its cause is the manifest, never a missing exe
+    $manifestGone = @(@($Missing) + @($Differs) | Where-Object { $_ -and $_.StartsWith('manifest ') })
+    if ($manifestGone.Count) { "$(if (@($Missing | Where-Object { $_.StartsWith('manifest ') }).Count) { 'BUILD_ARTIFACT_MISSING' } else { 'BUILD_ARTIFACT_MISMATCH' }) the build manifest was retired or replaced while its artifacts were hashed: $($manifestGone -join '; ') in $CacheDir" }
+    elseif ($Missing.Count) { "BUILD_ARTIFACT_MISSING the cached artifact is absent from ${CacheDir}: $($Missing -join '; ') (the leg job hashes it against the build manifest and throws after the lease opened)" }
+    elseif ($Differs.Count) { "BUILD_ARTIFACT_MISMATCH the cached artifact does not hash to the build manifest's digest in ${CacheDir}: $($Differs -join '; ') (the leg job throws after the lease opened)" }
+    else { '' }
+}
+
 function Get-VenueStagedBuildManifest {
     <#
     .SYNOPSIS
@@ -960,6 +1195,9 @@ function Get-VenueStagedBuildManifest {
     which is what an offline -ProbeScript that returns only a hash gets).
     .OUTPUTS
     [pscustomobject]@{ state (STAGED | NOT_STAGED | UNREACHABLE); sha256; path; error; contentProblem }
+    VENUE-PLAN-CHECK-HASH-WAITER-REDESIGN-1: with -BuildCheck (Resolve-VenueBuildCheckRoute) on the ssh route AND -VerifyArtifacts, the manifest and the artifact digests come from one ssh call
+    on the venue and nothing is read over the share. Two more states: VENUE_BUSY (the venue works for somebody; .error says what runs) and BUILD_CHECK_NO_ANSWER (.kind says why). A call
+    without -VerifyArtifacts, or with no -BuildCheck, reads the share as before.
     #>
     param([Parameter(Mandatory)][string]$AgentShare, [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}\z')][string]$SourceCommit, [ValidateRange(1.0, 600.0)][double]$TimeoutSec = 30, [scriptblock]$ProbeScript = $null,
         [switch]$VerifyArtifacts, [ValidateRange(0, 600)][int]$ArtifactTimeoutSec = 0, [scriptblock]$ArtifactProbeScript = $null, [ValidateRange(1.0, 600.0)][double]$ArtifactMinSec = 1,
@@ -985,7 +1223,9 @@ function Get-VenueStagedBuildManifest {
         # end on it, never as a UTC instant: turning the remainder into an instant and back with a second UtcNow read let a forward wall-clock step (NTP, a VM resume) between the two
         # reads read as the budget spent. -CallCapSec becomes at most what is left of (-CallBudgetEndSec - -CallBudgetClock.Elapsed) when this call's clock starts, so a delay
         # between the caller's sample and this call still never moves the end later, and no wall-clock read sits between the two monotonic clocks. $null / 0 = none.
-        [Diagnostics.Stopwatch]$CallBudgetClock = $null, [double]$CallBudgetEndSec = 0)
+        [Diagnostics.Stopwatch]$CallBudgetClock = $null, [double]$CallBudgetEndSec = 0,
+        # VENUE-PLAN-CHECK-HASH-WAITER-REDESIGN-1: the resolved route, and the id of the one lease that does not make the venue busy (the caller's own, '' = none)
+        $BuildCheck = $null, [string]$AllowLeaseId = '')
     # -ArtifactTimeoutSec 0 (the default): the artifact hash gets what is left of -TimeoutSec after the manifest read (under -ArtifactMinSec left, no hash: UNREACHABLE), so the whole call stays inside -TimeoutSec, as
     # every caller that passes 30 relies on. A caller that can afford more (the pre-claim plan preflight) or must afford less (the post-claim guard) says so.
     # r7 (sol r6 B1): -TimeoutSec and what is left of it are seconds with their fraction, never floored: the lease batch guard hands over a 2.8 s remainder as 2.8.
@@ -1021,7 +1261,19 @@ function Get-VenueStagedBuildManifest {
             $CallCapSec = $(if ($CallCapSec -gt 0) { [Math]::Min($CallCapSec, $dlCap) } else { $dlCap })
         }
     }
-    $path = $AgentShare.TrimEnd('\') + '\cache\playback-attr-3-cuda-' + $SourceCommit.Substring(0, 12) + '-build.json'
+    $path = Get-VenueBuildManifestPath -AgentShare $AgentShare -SourceCommit $SourceCommit
+    # VENUE-PLAN-CHECK-HASH-WAITER-REDESIGN-1: the ssh route. Its answer stands in for both share reads below (the manifest bytes, then the digests); every content rule is the same code.
+    $ssh = $null; $silentState = 'UNREACHABLE'
+    if ($VerifyArtifacts -and $null -ne $BuildCheck -and [string]$BuildCheck.route -ceq 'ssh') {
+        $ProbeScript = $null; $silentState = 'BUILD_CHECK_NO_ANSWER'
+        # the caller's whole budget: both phases' bounds, inside its cap
+        $TimeoutSec = [Math]::Min(600.0, $TimeoutSec + [double]$ArtifactTimeoutSec)
+        $ssh = Invoke-VenueBuildCheckSsh -Check $BuildCheck -SourceCommit $SourceCommit -ManifestName ([IO.Path]::GetFileName($path)) -AllowLeaseId $AllowLeaseId -Clock $callClock -EndSec $(if ($CallCapSec -gt 0) { [Math]::Min($TimeoutSec, $CallCapSec) } else { $TimeoutSec })
+        if ($ssh.state -cne 'OK') { return [pscustomobject]@{ state = $ssh.state; sha256 = $null; path = $path; error = $ssh.detail; contentProblem = $null; artifactProblem = $null; kind = $ssh.kind; remote = $null; wallMs = $ssh.wallMs } }
+        # what is left to do with the answer ends at the ssh call's own limit, not at the caller's longer budget
+        $TimeoutSec = [Math]::Min([double]$TimeoutSec, [double]$ssh.endSec)
+        if ($null -eq $ssh.bytes) { return [pscustomobject]@{ state = 'NOT_STAGED'; sha256 = $null; path = $path; error = $null; contentProblem = $null; artifactProblem = $null; kind = $ssh.kind; remote = $ssh.answer; wallMs = $ssh.wallMs } }
+    }
     # -ProbeScript is the offline test seam for a read that never answers; production passes none.
     $read = $(if ($null -ne $ProbeScript) { $ProbeScript } else {
             {
@@ -1029,9 +1281,13 @@ function Get-VenueStagedBuildManifest {
                 # r13 (Dot A1''): a read that fails (a manifest a writer holds open, a share error) ends the read, so it is UNREACHABLE with its own error. Under the runspace's default
                 # Continue, a failed byte read went on with no bytes and the read reported NOT_STAGED, a manifest it never looked at.
                 $ErrorActionPreference = 'Stop'
-                if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return '' }
-                # ONE read: the digest and the facts below come from the same bytes (a file replaced between two reads would pair one version's hash with another's content)
-                $bytes = [IO.File]::ReadAllBytes($p)
+                # (the ssh route hands over the bytes the venue returned, not a path)
+                if ($p -is [hashtable]) { $bytes = [byte[]]$p.bytes }
+                else {
+                    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return '' }
+                    # ONE read: the digest and the facts below come from the same bytes (a file replaced between two reads would pair one version's hash with another's content)
+                    $bytes = [IO.File]::ReadAllBytes($p)
+                }
                 $sha = [Security.Cryptography.SHA256]::Create()
                 try { ([BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '').ToLowerInvariant() } finally { $sha.Dispose() }
                 # r6 (adversary A1): decoded exactly as Assert-AttrCudaBuildManifest's own file read does (UTF-8 default, ONE BOM consumed, UTF-16/32 by BOM), from the bytes already hashed
@@ -1076,21 +1332,21 @@ function Get-VenueStagedBuildManifest {
         $capLeft = $CallCapSec - $readStartSec
         # r14 fix iteration 1 (adversary A1 on f7408e9f, sibling :723): the floor is $script:VenueMinReadSec (0.5 s), never 1: -TimeoutSec / -CallCapSec 1 (the least
         # they accept) less ANY preparation time was under 1 s, so the minimum bound could never read at all
-        if ($capLeft -lt $script:VenueMinReadSec) { return [pscustomobject]@{ state = 'UNREACHABLE'; sha256 = $null; path = $path; error = "the staged manifest could not be read: no time is left of -CallCapSec $([Math]::Round($CallCapSec, 2))$(if ($null -ne $CallDeadlineUtc) { ' (-CallDeadlineUtc ' + ([DateTime]$CallDeadlineUtc).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture) + ')' })$(if ($null -ne $CallBudgetClock) { ' (-CallBudgetEndSec ' + [Math]::Round($CallBudgetEndSec, 2).ToString([Globalization.CultureInfo]::InvariantCulture) + ' on the caller''s clock)' }) ($([Math]::Floor([Math]::Max(0.0, $capLeft) * 100.0) / 100.0) s left, under $script:VenueMinReadSec)"; contentProblem = $null } }
+        if ($capLeft -lt $script:VenueMinReadSec) { return [pscustomobject]@{ state = $silentState; sha256 = $null; path = $path; error = "$(if ($null -ne $ssh) { 'kind=timeout ' })the staged manifest could not be read: no time is left of -CallCapSec $([Math]::Round($CallCapSec, 2))$(if ($null -ne $CallDeadlineUtc) { ' (-CallDeadlineUtc ' + ([DateTime]$CallDeadlineUtc).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture) + ')' })$(if ($null -ne $CallBudgetClock) { ' (-CallBudgetEndSec ' + [Math]::Round($CallBudgetEndSec, 2).ToString([Globalization.CultureInfo]::InvariantCulture) + ' on the caller''s clock)' }) ($([Math]::Floor([Math]::Max(0.0, $capLeft) * 100.0) / 100.0) s left, under $script:VenueMinReadSec)"; contentProblem = $null; kind = $(if ($null -ne $ssh) { 'timeout' }) } }
     }
     # r13 (adversary A1 on 5fe750fa, siblings Invoke-VenueChain.ps1:354 / Invoke-VenueLeaseBatch.ps1:1250): the read ends at the BOUND's end on the call clock
     # ($boundEndSec: -TimeoutSec, or -CallCapSec when sooner), the end the hash below is measured against. r12 ended it at $readStartSec + -TimeoutSec, so time
     # spent before the read (preparing it, a descheduled caller) ran the call past -TimeoutSec: -TimeoutSec 1 after 1.5 s answered NOT_STAGED at ~2.2 s.
     # Under 1 s of it left (the least a read can be given) there is no read: UNREACHABLE.
     $readSec = $boundEndSec - $readStartSec
-    if ($readSec -lt $script:VenueMinReadSec) { return [pscustomobject]@{ state = 'UNREACHABLE'; sha256 = $null; path = $path; error = "the staged manifest could not be read: no time is left of -TimeoutSec $([Math]::Round($TimeoutSec, 2)) ($([Math]::Floor([Math]::Max(0.0, $readSec) * 100.0) / 100.0) s left, under $script:VenueMinReadSec)"; contentProblem = $null } }
+    if ($readSec -lt $script:VenueMinReadSec) { return [pscustomobject]@{ state = $silentState; sha256 = $null; path = $path; error = "$(if ($null -ne $ssh) { 'kind=timeout ' })the staged manifest could not be read: no time is left of -TimeoutSec $([Math]::Round($TimeoutSec, 2)) ($([Math]::Floor([Math]::Max(0.0, $readSec) * 100.0) / 100.0) s left, under $script:VenueMinReadSec)"; contentProblem = $null; kind = $(if ($null -ne $ssh) { 'timeout' }) } }
     # r14 (Grok G21 on #814): the read is handed the caller's REAL bound (-TimeoutSec) and -EndSec does the clamping, so a cut-short wait names the bound the
     # operator set ("cut the 2 s bound short"), never the remainder $readSec, which the wait's own later sample is always a little under (the clause fired on every timeout)
     # r16 (Grok G22 on #814): the read's end is the bound's OWN end unless -CallCapSec lowered it under -TimeoutSec; only then did something cut the bound short
     # (-EndIsBoundEnd off), so a plain timeout carries no clause
     $readCapped = ($CallCapSec -gt 0 -and $CallCapSec -lt $TimeoutSec)
-    $r = Invoke-VenueBoundedRead -ScriptText $readText -Argument $path -TimeoutSec $TimeoutSec -Clock $callClock -EndSec $boundEndSec -EndIsBoundEnd:(-not $readCapped)
-    if (-not $r.answered) { return [pscustomobject]@{ state = 'UNREACHABLE'; sha256 = $null; path = $path; error = $r.error; contentProblem = $null } }
+    $r = Invoke-VenueBoundedRead -ScriptText $readText -Argument $(if ($null -ne $ssh) { @{ bytes = $ssh.bytes } } else { $path }) -TimeoutSec $TimeoutSec -Clock $callClock -EndSec $boundEndSec -EndIsBoundEnd:(-not $readCapped)
+    if (-not $r.answered) { return [pscustomobject]@{ state = $silentState; sha256 = $null; path = $path; error = "$(if ($null -ne $ssh) { 'kind=timeout ' })$($r.error)"; contentProblem = $null; kind = $(if ($null -ne $ssh) { 'timeout' }) } }
     if ($null -eq $ProbeScript -and $r.value.Count -gt 0 -and ([string]$r.value[0]).StartsWith('VENUE_PREDICATE_REFUSED:', [StringComparison]::Ordinal)) { throw ([string]$r.value[0]).Substring('VENUE_PREDICATE_REFUSED:'.Length) }
     $sha = $(if ($r.value.Count -gt 0) { [string]$r.value[0] } else { '' })
     if ($sha -cmatch '^[0-9a-f]{64}$') {
@@ -1119,6 +1375,17 @@ function Get-VenueStagedBuildManifest {
                     $h = @($r.value | Select-Object -Skip 1 | ForEach-Object { [string]$_ } | Where-Object { $_.StartsWith("H:$k=") }) | Select-Object -First 1
                     @{ label = $k; name = $names[$k]; path = ($cacheDir + '\' + $names[$k]); sha = $h.Substring(("H:$k=").Length) }
                 })
+            if ($null -ne $ssh) {
+                # the digests the venue returned, held against the manifest's own claims here; the last manifest read against the first
+                $missing = @(); $differs = @()
+                foreach ($i in $items) {
+                    $e = @($ssh.answer.files | Where-Object { [string]$_.label -ceq $i.label })[0]
+                    if ([string]$e.state -ceq 'MISSING') { $missing += "$($i.label) $($i.name)" } elseif ([string]$e.sha256 -cne $i.sha) { $differs += "$($i.label) $($i.name) hashes to $($e.sha256)" }
+                }
+                $last = $ssh.answer.manifestLast; $leaf = [IO.Path]::GetFileName($path)
+                if ([string]$last.state -ceq 'MISSING') { $missing += "manifest $leaf" } elseif ([string]$last.sha256 -cne $sha) { $differs += "manifest $leaf hashes to $($last.sha256)" }
+                return [pscustomobject]@{ state = 'STAGED'; sha256 = $sha; path = $path; error = $null; contentProblem = $problem; artifactProblem = (Get-VenueArtifactProblem -Missing $missing -Differs $differs -CacheDir $cacheDir); kind = $ssh.kind; remote = $ssh.answer; wallMs = $ssh.wallMs }
+            }
             $probe = $(if ($null -ne $ArtifactProbeScript) { $ArtifactProbeScript } else {
                     {
                         param($items)
@@ -1189,12 +1456,7 @@ function Get-VenueStagedBuildManifest {
             $notime = @($lines | Where-Object { $_.StartsWith('NOTIME:') } | ForEach-Object { $p = $_.Split(':', 3); "$($p[1]) $($p[2])" })
             # a file found absent or different before the time ran out is still that typed problem; with none, a file never started is a hash that did not finish (UNREACHABLE)
             if (-not $missing.Count -and -not $differs.Count -and $notime.Count) { return [pscustomobject]@{ state = 'UNREACHABLE'; sha256 = $null; path = $path; error = "the cached artifacts could not be hashed: no time is left of -TimeoutSec $([Math]::Round($TimeoutSec, 2)) to start hashing $($notime[0]) (under $ArtifactMinSec s left)"; contentProblem = $null; artifactProblem = $null; artifactsUnhashed = $true } }
-            # r9 (Grok G11 on #814): the manifest item gone or changed keeps its typed code, but its cause is the manifest, never a missing exe
-            $manifestGone = @(@($missing) + @($differs) | Where-Object { $_.StartsWith('manifest ') })
-            $artifactProblem = $(if ($manifestGone.Count) { "$(if (@($missing | Where-Object { $_.StartsWith('manifest ') }).Count) { 'BUILD_ARTIFACT_MISSING' } else { 'BUILD_ARTIFACT_MISMATCH' }) the build manifest was retired or replaced while its artifacts were hashed: $($manifestGone -join '; ') in $cacheDir" }
-                elseif ($missing.Count) { "BUILD_ARTIFACT_MISSING the cached artifact is absent from $cacheDir`: $($missing -join '; ') (the leg job hashes it against the build manifest and throws after the lease opened)" }
-                elseif ($differs.Count) { "BUILD_ARTIFACT_MISMATCH the cached artifact does not hash to the build manifest's digest in ${cacheDir}: $($differs -join '; ') (the leg job throws after the lease opened)" }
-                else { '' })
+            $artifactProblem = Get-VenueArtifactProblem -Missing $missing -Differs $differs -CacheDir $cacheDir
         }
         return [pscustomobject]@{ state = 'STAGED'; sha256 = $sha; path = $path; error = $null; contentProblem = $problem; artifactProblem = $artifactProblem }
     }
@@ -3004,7 +3266,7 @@ function Get-VenueDriverScriptMissing {
     return ''
 }
 
-Export-ModuleMember -Function New-VenueCapsProbeId, Get-VenueDriverScriptMissing, Get-VenueMainRoot, Get-VenueClaimPath, Get-VenueClaim, Get-VenueClaimStaleReason, Request-VenueClaim, Release-VenueClaim,
+Export-ModuleMember -Function Resolve-VenueBuildCheckRoute, Get-VenueBuildManifestPath, Get-VenueClaimForCheck, New-VenueCapsProbeId, Get-VenueDriverScriptMissing, Get-VenueMainRoot, Get-VenueClaimPath, Get-VenueClaim, Get-VenueClaimStaleReason, Request-VenueClaim, Release-VenueClaim,
     Get-VenueTicketDir, New-VenueTicket, Get-VenueTickets, Get-VenueTicketStaleReason, Get-VenueTicketProbeStaleSec, Update-VenueTicket, Remove-VenueTicket, Get-VenueClaimStatus, Format-VenueClaimStatus, Format-VenueTicketQueue,
     ConvertFrom-VenueGateLog, Get-VenueQuietRateTable, Format-VenueQuietRateTable, Select-VenueQuietWindow,
     Get-VenueSupplementarySpecSkip, Get-VenueSupplementaryIdle, Get-VenueStagedBuildManifest, Get-VenueStagedArtifactNames, Get-VenueRemoteJobIds, Get-VenueRemoteJobState, Invoke-VenueBoundedProcess, Complete-VenueProcess,
