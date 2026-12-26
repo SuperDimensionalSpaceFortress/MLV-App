@@ -929,6 +929,23 @@ TEST(ExportRenderFailureWiring, SingleFrameExportStopsBeforeItsSave)
         QStringLiteral(".save(fileName,")));
 }
 
+// adversary b09d8b4f A3 / d392e150 A1: a batch in which a render failed runs no post-export script and is not "ready".
+TEST(ExportRenderFailureWiring, AFailedRenderEndsTheBatchWithoutTheSuccessActions)
+{
+    const QString pipe = exportPipeBody();
+    ASSERT_TRUE(pipe.contains(QStringLiteral("if(stabRenderFailedFrame>=0)m_exportRenderFailed=true;QMessageBox::critical(")));
+    ASSERT_TRUE(pipe.contains(QStringLiteral("if(streamRenderFailedFrame>=0)m_exportRenderFailed=true;QMessageBox::critical(")));
+    ASSERT_TRUE(exportAvFoundationBody().contains(
+        QStringLiteral("if(avfRenderFailedFrame>=0){m_exportRenderFailed=true;QMessageBox::critical(")));
+    const QString handler = mainWindowBody(QStringLiteral("void MainWindow::exportHandler( void )"),
+                                           QStringLiteral("//Play button pressed"));
+    ASSERT_TRUE(handler.contains(QStringLiteral("m_exportAbortPressed=false;m_exportRenderFailed=false;")));
+    const int failed = handler.indexOf(QStringLiteral("if(m_exportRenderFailed&&!m_exportAbortPressed){"));
+    const int success = handler.indexOf(QStringLiteral("}elseif(!m_exportAbortPressed){m_pScripting->executePostExportScript();"));
+    ASSERT_TRUE(failed >= 0 && success > failed);
+    ASSERT_EQ(1, countOccurrences(handler, QStringLiteral("executePostExportScript(")));
+}
+
 // (5)
 TEST(ExportRenderedLookAssistWiring, CdngExportLookAssistIsUnchanged)
 {

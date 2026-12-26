@@ -17543,6 +17543,7 @@ void MainWindow::startExportPipe(QString fileName)
             if( !stabFinished && !m_exportAbortPressed )
             {
                 staberr = true;
+                if( stabRenderFailedFrame >= 0 ) m_exportRenderFailed = true;
                 QMessageBox::critical(
                     this, tr( "File export failed" ),
                     stabRenderFailedFrame >= 0
@@ -18197,6 +18198,7 @@ void MainWindow::startExportPipe(QString fileName)
             if( !processFinished && !m_exportAbortPressed )
             {
                 const QString diagnostics = exportPipeline.diagnostics().trimmed();
+                if( streamRenderFailedFrame >= 0 ) m_exportRenderFailed = true;
                 QMessageBox::critical(
                     this,
                     tr( "File export failed" ),
@@ -18743,6 +18745,7 @@ void MainWindow::startExportAVFoundation(QString fileName)
     freeAVEncoder(encoder);
     if( avfRenderFailedFrame >= 0 )
     {
+        m_exportRenderFailed = true;
         QMessageBox::critical( this, tr( "File export failed" ),
                                tr( "Frame %1 could not be rendered (out of memory?). File %2 was not exported completely." )
                                    .arg( QString::number( avfRenderFailedFrame + 1 ), fileName ) );
@@ -34559,6 +34562,7 @@ void MainWindow::exportHandler( void )
         //If not running save number of jobs
         numberOfJobs = m_exportQueue.size();
         m_exportAbortPressed = false;
+        m_exportRenderFailed = false;
         jobNumber = 0;
         // r4 (adversary A3/A4): a new batch starts with a full retry budget, and no earlier batch's retry
         // timer drives it; the export holds a clip until its final reopen.
@@ -34776,7 +34780,13 @@ void MainWindow::exportHandler( void )
         resetExportOpenAbortRetries();
         m_exportInProgress = false;
 
-        if( !m_exportAbortPressed )
+        if( m_exportRenderFailed && !m_exportAbortPressed )
+        {
+            //RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a file of this batch is incomplete (already reported): no post-export script
+            if( ui->actionNotificationExportFinished->isChecked() )
+                QMessageBox::warning( this, tr( "Export" ), tr( "Not every file was exported completely." ) );
+        }
+        else if( !m_exportAbortPressed )
         {
             //Start export script when ready
             m_pScripting->executePostExportScript();
