@@ -109,7 +109,8 @@ public:
     static bool applyHeadlessLookAssist(ReceiptSettings *receipt, mlvObject_t *video,
                                         processingObject_t *processing, uint32_t frame,
                                         bool masterScenePass, AnalysisResult *result,
-                                        const QString &evidenceId = QString());
+                                        const QString &evidenceId = QString(),
+                                        const std::function<bool()> &expired = {});
 
     /* Pushes the grade applyHeadlessLookAssist wrote into the receipt (exposure, contrast, pivot, vibrance, shadows,
      * highlights and, when it is not the default, the gradation curve) into the processing object, mapped the way the
@@ -137,11 +138,13 @@ public:
     static bool checkMixedLight(lookassist::LookAssistWhiteBalanceRequest &request,
                                 const lookassist::LookAssistStats &meter);
     // Probe only private processing clones. The caller supplies a copy of the restored receipt.
+    // Empty means no loaded, validated external calibration could be proven.
+    static QByteArray loadedDarkFrameDigest(mlvObject_t *video);
     static bool recoverLookAssistFloor(
         ReceiptSettings &grade, mlvObject_t *video, processingObject_t *processing, int frame,
         int scale, int width, int height, const lookassist::LookAssistStats &raw,
         const lookassist::LookAssistStats &meter, const lookassist::LookAssistPostSafetyInput &input,
-        const QString &warning, bool mixedLight);
+        const QString &warning, bool mixedLight, const std::function<bool()> &expired = {});
 
     /* The dual-ISO recovery ISO Look Assist credits against the aperture-bounded EV100: the second ISO llrawproc
      * decoded from the DISO block at clip open (its isoValue is an encoding, not an ISO), and only for a clip whose

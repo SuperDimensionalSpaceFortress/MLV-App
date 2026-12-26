@@ -104,17 +104,21 @@ class LookAssistParityTest(unittest.TestCase):
         verified = ("[BATCH] RENDER_VERIFIED sample decoded_frames=120 decoded_duration=5.0"
                     " decoded_frame_bytes=12 dimensions=2x2 bytes=5 container_probe=C:/video tools/ffprobe.exe"
                     " probe_source=ffprobe-json codec=h264 container=mp4 sar=unset dar=unset")
+        self.grade = ("[BATCH] GRADE exposure=4.1200 contrast=0.0910 pivot=0.4600 kelvin=5970.0 tint=0.40 "
+                      "clarity=0.0000 vibrance=1.0561 saturation=1.0000 shadows=0.4800 highlights=-0.5100 "
+                      "sharpen=0.0000 camMatrix=1 gamut=0 tonemap=1 gamma=3.1500 lut=0 filter=0 vignette=0 "
+                      "exr=1 agx=1 transfer=(x < 0.0) ? 0 : pow(x / (1.0 + x), 1/3.15)")
         self.log = ("[BATCH] LOOK_ASSIST controls " + json.dumps(dict(controls, input_clip=self.gui["input_clip"], run_id="a"*32))
                     + "\n" + start + "\n" + verified
                     + "\n[BATCH] LOOK_ASSIST render " + json.dumps(dict(
                         stretch_x=1, stretch_y=1, resize_width=0, resize_height=0,
                         start_record=start, verified_record=verified,
                         run_id="a"*32, input_clip=self.gui["input_clip"], output="C:/out/sample.mp4",
-                        source_sha256="b"*64, gradation_sha256="c"*64, dynamic_active=True, grade="grade", raw_frames=[self.raw]*120,
+                        source_sha256="b"*64, gradation_sha256="c"*64, dynamic_active=True, grade=self.grade, raw_frames=[self.raw]*120,
                         rgb_sha256=["d"*64]*120,
                         sha256=hashlib.sha256(b"video").hexdigest(), decoded_frames=120, first_frame=0, last_frame=119)))
         digest = hashlib.sha256(self.gui["look_assist_receipt_xml"].encode()).hexdigest()
-        self.report = {"schema": "mlvapp.receipt-parity/1", "guiGrade": "grade", "headlessGrade": "grade",
+        self.report = {"schema": "mlvapp.receipt-parity/1", "guiGrade": self.grade, "headlessGrade": self.grade,
                        "dynamicExport": True, "exportRgbSha256": "d"*64,
                        "guiRawBefore": self.raw, "headlessRawBefore": self.raw,
                        "guiRaw": self.raw, "headlessRaw": self.raw, "headlessUnsupported": "",
@@ -323,6 +327,18 @@ class LookAssistParityTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(self.check_export(dict(self.gui, input_clip=prefix), log,
                     [dict(self.report, clip=prefix)])["samples"], 12)
+
+    def test_matching_fingerprints_cannot_hide_wrong_applied_sliders(self):
+        self.check_export(self.gui, self.log, [self.report])
+        for old, new in (("4.1200", "1.2000"), ("0.0910", "0.1400"), ("0.4600", "0.7500"),
+                         ("5970.0", "6000.0"), ("0.40 ", "1.60 "), ("1.0561", "1.0000"),
+                         ("0.4800", "0.4900"), ("-0.5100", "0.5100"), ("4.1200", "nan"),
+                         ("4.1200", "4.1200 exposure=1.2000"), (self.grade, "grade")):
+            wrong = self.grade.replace(old, new)
+            self.assertNotEqual(self.grade, wrong)
+            report = dict(self.report, guiGrade=wrong, headlessGrade=wrong)
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                self.check_export(self.gui, self.log.replace(self.grade, wrong), [report])
 
     def test_other_run_or_grade_cannot_certify_frames(self):
         for field in ("Grade", "Raw"):

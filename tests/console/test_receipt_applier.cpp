@@ -81,6 +81,50 @@ static void destroy_runtime_objects(mlvObject_t * video)
     video->cached_frames = nullptr;
 }
 
+TEST(ReceiptApplier, DeadlineStopsBeforePrivateReceiptAnalysis)
+{
+    ReceiptSettings grade;
+    grade.setLookAssistEnabled(true);
+    ReceiptApplier::AnalysisResult result;
+    result.measuredAnchor = 5;
+    int checks = 0;
+    ASSERT_FALSE(ReceiptApplier::applyHeadlessLookAssist(&grade, nullptr, nullptr, 0, false, &result,
+                                                        QString(), [&] { ++checks; return true; }));
+    ASSERT_EQ(1, checks);
+    ASSERT_EQ(-1, result.measuredAnchor);
+}
+
+TEST(ReceiptApplier, ExternalDarkFrameRequiresActualMatchingCalibration)
+{
+    auto video = std::make_unique<mlvObject_t>();
+    auto raw = std::make_unique<llrawprocObject_t>();
+    video->llrawproc = raw.get();
+    pthread_mutex_init(&video->llrawproc_mutex, nullptr);
+    uint16_t pixels[] = {2148, 2126};
+    char path[] = "dark.MLV";
+    video->RAWI.xRes = 2;
+    video->RAWI.yRes = 1;
+    raw->fix_raw = 1;
+    raw->dark_frame = raw->dark_frame_loaded_mode = 1;
+    raw->dark_frame_filename = raw->dark_frame_loaded_filename = path;
+    raw->dark_frame_size = sizeof(pixels);
+    raw->dark_frame_hdr.black_level = 2048;
+    const auto digest = [&] { return ReceiptApplier::loadedDarkFrameDigest(video.get()); };
+    ASSERT_TRUE(digest().isEmpty());
+    raw->dark_frame_data = pixels;
+    const auto retained = digest();
+    ASSERT_EQ(32, retained.size());
+    ++pixels[0];
+    ASSERT_TRUE(retained != digest());
+    --pixels[0];
+    ASSERT_TRUE(retained == digest());
+    ++raw->dark_frame_hdr.black_level;
+    ASSERT_TRUE(retained != digest());
+    raw->dark_frame = 0;
+    ASSERT_TRUE(digest().isEmpty());
+    pthread_mutex_destroy(&video->llrawproc_mutex);
+}
+
 TEST(ReceiptApplier, FileDigestMatchesParsedBytesAndInMemoryGrade)
 {
     QTemporaryDir dir;

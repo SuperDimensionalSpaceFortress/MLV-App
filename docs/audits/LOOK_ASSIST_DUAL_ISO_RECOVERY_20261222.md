@@ -734,3 +734,27 @@ exports keep the existing warning for a known unreadable frame. Evidence
 runs reject that placeholder. The targeted test suites passed 496 console
 cases and 254 Python cases. Both platform partitions covered 10,323 tests
 across 946 classes. All 13 pipeline tests passed against the existing references.
+
+### Keep the preparation deadline inside the analysis worker
+
+A private clip open can consume the last part of the preparation budget.
+The worker checks the same monotonic deadline again before applying the
+receipt, starting the solve and running further probes and samples. A
+started operation can still take time to return. No worker is detached.
+
+When external dark subtraction is active, the GUI uses the live clip for
+the main decision and skips private cache reuse. The dynamic sampler uses
+a single decoder. It must match the loaded subtraction pixels and black
+level on the active clip before a curve can land. A missing or busy
+calibration fails the measurement. A synthetic regression changes the
+retained sample and black level independently. The three field clips
+do not establish external dark-frame performance.
+
+The verifier now compares the grade against the sliders using the engine
+mapping for exposure, contrast, pivot, temperature, nonlinear tint,
+vibrance, shadows and highlights. Eleven inconsistent fingerprints
+previously passed. The native suite passed 500 cases, Python passed 255,
+and the pipeline replay passed 13. The GUI and batch matched again on
+frames 0, 59 and 119 in each of the three 120-frame exports. All files
+still match the prior verified outputs. The final profile markers
+preceded exit by 541, 227 and 253 ms in clip order.

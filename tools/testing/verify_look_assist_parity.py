@@ -22,6 +22,38 @@ SLIDERS = ("exposure", "contrast", "pivot", "temperature", "tint", "vibrance",
 FIELDS = SLIDERS + ("analysis_frame", "scene", "curve", "fallback")
 
 
+def verify_applied_grade(grade, controls):
+    """Match the native base grade before the renderer applies per-frame overrides."""
+    if not isinstance(grade, str):
+        raise ValueError("Missing applied grade")
+    match = re.fullmatch(
+        r"\[BATCH\] GRADE exposure=(-?[0-9]+\.[0-9]{4}) contrast=(-?[0-9]+\.[0-9]{4})"
+        r" pivot=(-?[0-9]+\.[0-9]{4}) kelvin=([0-9]+\.[0-9]) tint=(-?[0-9]+\.[0-9]{2})"
+        r" clarity=-?[0-9]+\.[0-9]{4} vibrance=(-?[0-9]+\.[0-9]{4}) saturation=-?[0-9]+\.[0-9]{4}"
+        r" shadows=(-?[0-9]+\.[0-9]{4}) highlights=(-?[0-9]+\.[0-9]{4})"
+        r" sharpen=-?[0-9]+\.[0-9]{4} camMatrix=-?[0-9]+ gamut=-?[0-9]+ tonemap=-?[0-9]+"
+        r" gamma=-?[0-9]+\.[0-9]{4} lut=-?[0-9]+ filter=-?[0-9]+ vignette=-?[0-9]+"
+        r" exr=-?[0-9]+ agx=-?[0-9]+ transfer=.*", grade)
+    if not match:
+        raise ValueError("Malformed applied grade")
+    names = ("exposure", "contrast", "pivot", "temperature", "tint", "vibrance", "shadows", "highlights")
+    if any(type(controls[k]) is not int or abs(controls[k]) > 100000 for k in names):
+        raise ValueError("Invalid grade controls")
+    exp, contrast, pivot, kelvin, tint, vibrance, shadows, highlights = (controls[k] for k in names)
+    if not -100 <= vibrance <= 100:
+        raise ValueError("Invalid vibrance")
+    # ReceiptGradeMapping.h and raw_processing.c. The engine stores scaled
+    # contrast and nonlinear tint. Compare at gradeFingerprint's precision.
+    expected = (exp / 100 + 1.2, contrast / 100 * 0.65, pivot / 100, kelvin,
+                math.copysign((abs(tint) / 100) ** 1.75 * 10, tint),
+                ((vibrance + 100) / 100) ** math.log2(3.6),
+                shadows * 1.5 / 100, highlights * 1.5 / 100)
+    for name, actual, target in zip(names, match.groups(), expected):
+        tolerance = 0.005 if name == "tint" else 0.00005
+        if abs(float(actual) - target) > tolerance + 1e-12:
+            raise ValueError(f"Applied grade differs from slider {name}")
+
+
 def load_record(text):
     def unique(pairs):
         record = {}
@@ -478,6 +510,7 @@ def verify(metadata, log, reports, rendered_file):
                    "chroma_smooth": "chromaSmooth"}.get(name, name)
             if type(gui) is not int or scalar(tag) != str(gui):
                 raise ValueError(f"GUI receipt differs from slider {name}")
+    verify_applied_grade(export.get("grade"), batch)
     reports = list(reports)
     if not reports:
         raise ValueError("Missing frame comparison")

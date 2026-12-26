@@ -58,6 +58,8 @@ public:
         lookassist::LookAssistDynamicConfig config;
         int downscaleFactor = 8;
         QByteArray expectedSourceStamp;
+        QByteArray expectedDarkFrame;
+        bool requireDarkFrame = false;
         bool requireSourceIdentity = false;
         std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
         // Private clips metered in parallel. Part of the job, so that a child process uses the player's count.
@@ -437,7 +439,12 @@ private:
                 Qt::QueuedConnection );
         };
 
-        if( task.isolated )
+        if( task.job.requireDarkFrame && task.job.expectedDarkFrame.isEmpty() )
+        {
+            deliver( task, std::move( result ) );
+            return;
+        }
+        if( task.isolated && !task.job.requireDarkFrame )
         {
             IsolatedOutcome outcome = task.isolated( task.job, isCancelled, forwardProgress );
             if( isCancelled() )
@@ -484,7 +491,9 @@ private:
         if( !isCancelled() )
         {
             lookassist::LookAssistKeyframeCurve curve;
-            const int parallelWorkerCount = qBound( 1, task.job.workerCount, 4 );
+            // External dark frames load lazily. An idle worker has no pixels
+            // to verify, so keep the calibrated cut on one checked decoder.
+            const int parallelWorkerCount = task.job.requireDarkFrame ? 1 : qBound( 1, task.job.workerCount, 4 );
             std::vector<mlvObject_t *> extraMlvObjects;
             bool sourceMatched = !checkSourceIdentity || matchesExpectedSource( privateMlv );
             for( int w = 1; w < parallelWorkerCount && sourceMatched && !isCancelled(); ++w )
@@ -525,7 +534,11 @@ private:
                 forwardProgress,
                 extraMlvObjects,
                 &result.allSamplesMeasured );
-            if( ok && checkSourceIdentity )
+            // Only a successful decode can prove which calibration was used.
+            if( ok && task.job.requireDarkFrame )
+                sourceMatched = extraMlvObjects.empty()
+                    && task.job.expectedDarkFrame == ReceiptApplier::loadedDarkFrameDigest( privateMlv );
+            if( ok && sourceMatched && checkSourceIdentity )
             {
                 sourceMatched = matchesExpectedSource( privateMlv );
                 for( const mlvObject_t *extra : extraMlvObjects )

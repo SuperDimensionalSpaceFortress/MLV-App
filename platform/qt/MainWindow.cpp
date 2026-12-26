@@ -21784,9 +21784,16 @@ static void copyLookAssistControls( lookassist::LookAssistAnalysisCacheEntry &en
     entry.keyframesSerialized = receipt->lookAssistKeyframes();
 }
 
+static bool privateLookNeedsExternalDarkFrame( mlvObject_t *video, ReceiptSettings *receipt )
+{
+    return ( receipt && receipt->rawFixesEnabled() && receipt->darkFrameEnabled() == 1 )
+        || ( video && video->llrawproc && video->llrawproc->fix_raw && llrpGetDarkFrameMode( video ) == 1 );
+}
+
 void MainWindow::storeLookAssistAnalysisCache( ReceiptSettings *receipt, int requestedFrame, int representativeFrame, bool safetyFallback, int baseTemp, int baseTint )
 {
     if( !receipt || m_exportInProgress || s_lookAssistMasterScenePass ) return;
+    if( privateLookNeedsExternalDarkFrame( m_pMlvObject, receipt ) ) return;
     lookassist::LookAssistAnalysisCacheEntry entry;
     entry.key = buildLookAssistAnalysisCacheKey( receipt, requestedFrame );
     entry.representativeFrame = representativeFrame;
@@ -21812,6 +21819,7 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
     {
         return false;
     }
+    if( privateLookNeedsExternalDarkFrame( m_pMlvObject, receipt ) ) return false;
     const lookassist::LookAssistAnalysisCacheKey key = buildLookAssistAnalysisCacheKey( receipt, analysisFrame );
     lookassist::LookAssistAnalysisCacheEntry cached;
     if( !m_lookAssistAnalysisCache.lookup( key, &cached ) )
@@ -22471,6 +22479,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     const bool cameraWb = ReceiptApplier::asShotWhiteBalanceControls( m_pMlvObject, &cameraK, &cameraTint );
     lookAssistSetAsShotWhiteBalance( &candidate, cameraWb, cameraK, cameraTint );
     if( !s_lookAssistMasterScenePass && !m_lookAssistFallbackRetryInProgress
+     && !privateLookNeedsExternalDarkFrame( m_pMlvObject, receipt )
      && ReceiptApplier::manualDaytime( m_pMlvObject, candidate ) && m_pMlvObject->path
      && QByteArray( m_pMlvObject->path ).toLower().endsWith( ".mlv" ) )
     {
@@ -22495,27 +22504,32 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         const auto key = buildLookAssistAnalysisCacheKey( receipt, requestedFrame );
         updateLookAssistProgress( 20, tr("Analyzing Look Assist...") );
         if( !automatedLookBudgetAvailable() ) return;
-        if( !m_lookAssistPump.call( automatedLookWorkDeadline(), guardedLookAssistSolve( solved, [&]()
+        const auto deadline = automatedLookWorkDeadline();
+        const auto expired = [deadline]() { return std::chrono::steady_clock::now() >= deadline; };
+        if( !m_lookAssistPump.call( deadline, guardedLookAssistSolve( solved, [&]()
         {
             std::unique_ptr<processingObject_t, void (*)(processingObject_t *)> processing(
                 initProcessingObject(), freeProcessingObject );
-            if( !processing ) return;
+            if( !processing || expired() ) return;
             std::unique_ptr<mlvObject_t, void (*)(mlvObject_t *)> video(
                 SessionThumbnailLookAssistWorker::openPrivateClip( path, mlvappEffectiveWorkerThreadCount() ),
                 freeMlvObject );
-            if( !video || sourceIdentity.isEmpty() ) return;
+            if( !video || sourceIdentity.isEmpty() || expired() ) return;
             // setMlvProcessing snapshots the original RAW levels. Compare
             // like-for-like before applying any receipt overrides.
             setMlvProcessing( video.get(), processing.get() );
-            if( lookAssistOpenIdentity( video.get() ) != sourceIdentity ) return;
+            if( lookAssistOpenIdentity( video.get() ) != sourceIdentity || expired() ) return;
             ReceiptApplier::applyToMlv( &grade, video.get(), processing.get(), &policy );
+            if( expired() ) return;
             solved = ReceiptApplier::applyHeadlessLookAssist(
-                &grade, video.get(), processing.get(), analysisFrame, false, &decision );
+                &grade, video.get(), processing.get(), analysisFrame, false, &decision, QString(), expired );
+            if( expired() ) return;
             if( solved && decision.measuredAnchor >= 0 )
                 measuredStamp = visual_capture_source_difference::SourceWriteGuard::openStamp(
                     video->file, video->filenum );
         } ) ) ) return;
-        if( solved && lookAssistOpenIdentity( m_pMlvObject ) == sourceIdentity )
+        if( solved && !privateLookNeedsExternalDarkFrame( m_pMlvObject, receipt )
+            && lookAssistOpenIdentity( m_pMlvObject ) == sourceIdentity )
         {
             LookAssistAnalysisCacheEntry entry;
             entry.key = key;
@@ -25382,11 +25396,13 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             ReceiptSettings restored = *receipt;
             const QString warning = m_lastLookAssistColorCastWarning;
             if( !automatedLookBudgetAvailable() ) return;
-            if( !m_lookAssistPump.call( automatedLookWorkDeadline(), guardedLookAssistSolve( recoveredFloor, [&]() {
+            const auto deadline = automatedLookWorkDeadline();
+            if( !m_lookAssistPump.call( deadline, guardedLookAssistSolve( recoveredFloor, [&]() {
                 recoveredFloor = ReceiptApplier::recoverLookAssistFloor(
                     restored, m_pMlvObject, m_pProcessingObject, analysisFrame,
                     colorDownscaleFactor, colorWidth, colorHeight, stats, displayStatsUi,
-                    floorSafety, warning, mixedLight );
+                    floorSafety, warning, mixedLight,
+                    [deadline]() { return std::chrono::steady_clock::now() >= deadline; } );
             } ) ) ) return;
             if( recoveredFloor )
             {
@@ -27885,6 +27901,11 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     lookassist::LookAssistKeyframeCurve savedCurve;
     if( sampledTicket )
         lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &savedCurve );
+    job.requireDarkFrame = privateLookNeedsExternalDarkFrame( m_pMlvObject, receipt );
+    if( job.requireDarkFrame )
+        job.expectedDarkFrame = ReceiptApplier::loadedDarkFrameDigest( m_pMlvObject );
+    const auto sampledDarkFrame = job.expectedDarkFrame;
+    const bool requireDarkFrame = job.requireDarkFrame;
     const auto sampledSourceStamp = job.expectedSourceStamp;
     const bool sampledRequireSourceIdentity = job.requireSourceIdentity;
     m_completedLookSample = {};
@@ -27901,7 +27922,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
         std::move( job ),
         this,
         [this, launchExp, launchTemp, launchTint, cutIn0, cutOut0, sampledDeadline, sampledAnchor, sampledTarget,
-         sampledTicket, savedCurve, totalFrames, sampledSourceStamp, sampledRequireSourceIdentity]( const DynamicLookAssistSampler::Result &result )
+         sampledTicket, savedCurve, totalFrames, sampledSourceStamp, sampledRequireSourceIdentity,
+         requireDarkFrame, sampledDarkFrame]( const DynamicLookAssistSampler::Result &result )
         {
             logInteractionEvent( QStringLiteral("look_assist.dynamic.sampler"), result.recordFields() );
             const auto resumeIfWaiting = [this]( const void *identity )
@@ -27919,6 +27941,10 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 m_clipOpenSourceStampObject == static_cast<const void *>( m_pMlvObject )
                 && m_clipOpenSourceStampGeneration == static_cast<quint64>( m_clipLifecycleBarrier.generation() );
             const bool sourceMismatch = !sourceVerified
+                || !sampledTarget.sameVisit( automatedLookTarget() )
+                || requireDarkFrame != privateLookNeedsExternalDarkFrame( m_pMlvObject, ACTIVE_RECEIPT )
+                || ( requireDarkFrame && ( sampledDarkFrame.isEmpty()
+                    || sampledDarkFrame != ReceiptApplier::loadedDarkFrameDigest( m_pMlvObject ) ) )
                 || ( !sampledSourceStamp.isEmpty() && currentStampMatchesClip && !m_clipOpenSourceStamp.isEmpty()
                      && sampledSourceStamp != m_clipOpenSourceStamp );
             if( result.cancelled || !result.success || sourceMismatch

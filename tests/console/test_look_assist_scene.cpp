@@ -415,6 +415,34 @@ TEST(LookAssistScene, OptionalSolveExceptionsLeaveFallbackAvailable)
     ASSERT_TRUE( solved );
 }
 
+TEST(LookAssistScene, PrivateOpenAndRecoveryRecheckOriginalDeadline)
+{
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const auto batch = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
+    const int gate = gui.indexOf( QStringLiteral("ReceiptApplier::manualDaytime( m_pMlvObject, candidate )") );
+    const int open = gui.indexOf( QStringLiteral("openPrivateClip( path,"), gate );
+    const int apply = gui.indexOf( QStringLiteral("ReceiptApplier::applyToMlv( &grade,"), open );
+    const int solve = gui.indexOf( QStringLiteral("solved = ReceiptApplier::applyHeadlessLookAssist("), apply );
+    ASSERT_TRUE( gate > 0 && open > gate && apply > open && solve > apply );
+    ASSERT_TRUE( gui.mid( open, apply - open ).contains( "expired()" ) );
+    ASSERT_TRUE( gui.mid( apply, solve - apply ).contains( "expired()" ) );
+    ASSERT_TRUE( batch.contains( "&displayStats, &displayMeterSamples, {}, expired" ) );
+    ASSERT_TRUE( batch.contains( "&dynamicCurve, expired, nullptr, {}, &measuredCut" ) );
+    ASSERT_TRUE( batch.contains( "if( expired && expired() ) return false;" ) );
+}
+
+TEST(LookAssistScene, PrivateSolveAndWorkerRejectUnmatchedDarkCalibration)
+{
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const auto worker = readRepoFile( QStringLiteral("platform/qt/DynamicLookAssistSampler.h") );
+    ASSERT_TRUE( gui.count( "privateLookNeedsExternalDarkFrame(" ) >= 4 );
+    ASSERT_TRUE( gui.contains( "job.expectedDarkFrame" ) );
+    ASSERT_TRUE( worker.contains( "task.job.expectedDarkFrame" ) );
+    ASSERT_TRUE( worker.contains( "parallelWorkerCount = task.job.requireDarkFrame ? 1 :" ) );
+    ASSERT_TRUE( worker.contains( "task.isolated && !task.job.requireDarkFrame" ) );
+    ASSERT_TRUE( worker.contains( "ReceiptApplier::loadedDarkFrameDigest(" ) );
+}
+
 TEST(LookAssistScene, PrivateGradeReusesOnlyFreshVerifiedMeasurements)
 {
     const auto src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
@@ -448,8 +476,10 @@ TEST(LookAssistScene, OptionalSolvesGuardWorkerCallbacksAndRespectDeadlines)
     const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
     for( const auto &result : {QStringLiteral("solved"), QStringLiteral("rendered"), QStringLiteral("recoveredFloor")} )
     {
-        ASSERT_TRUE( gui.contains( QStringLiteral("if( !m_lookAssistPump.call( automatedLookWorkDeadline(), guardedLookAssistSolve( ")
-                                  + result + QStringLiteral(",") ) );
+        const QString deadline = result == QStringLiteral("rendered") ? QStringLiteral("automatedLookWorkDeadline()")
+                                                                       : QStringLiteral("deadline");
+        ASSERT_TRUE( gui.contains( QStringLiteral("if( !m_lookAssistPump.call( ") + deadline
+                                   + QStringLiteral(", guardedLookAssistSolve( ") + result + QStringLiteral(",") ) );
     }
 }
 
