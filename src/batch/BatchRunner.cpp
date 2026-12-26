@@ -158,23 +158,44 @@ private:
     void (*m_previousTerm)(int) = SIG_ERR;
 };
 
+qint64 partialRemovalNowMs()
+{
+    QElapsedTimer timer;
+    timer.start();
+    return timer.msecsSinceReference();
+}
+
+void partialRemovalSleepMs( int ms ) { QThread::msleep( static_cast<unsigned long>( ms ) ); }
+
+const BatchRunner::PartialRemovalClock kPartialRemovalClock = { &partialRemovalNowMs, &partialRemovalSleepMs };
+const BatchRunner::PartialRemovalClock *s_partialRemovalClock = &kPartialRemovalClock;
+const qint64 kPartialRemovalBoundMs = 2000;
+const qint64 kPartialRemovalStepMs = 50;
+
 /* Removes the partial output and answers the path when it is gone, an empty string when it was not removed, so a
  * RENDER_CANCELLED receipt never names a file it left behind (r3, r2 adversary A9 on 40efaff7). A partial that is
  * still there (held open elsewhere) is named in a WARNING line instead. When nothing is left to remove and this run
  * already removed a stale partial before the encoder started (stalePartialRemoved), that removal is the one answered: the
  * encoder created no replacement, so the receipt must not say none (r8 adversary A2 on 9221e0ac). Its answer describes
- * the moment it ran, so it is called right where the receipt line is written, never earlier (r15). */
+ * the moment it ran, so it is called right where the receipt line is written, never earlier (r15).
+ * RENDER-DEBAYER-FAILURE-BLACK-FRAME-1 (sol r4): on Windows a program that has the file open without delete sharing (a virus
+ * scanner) makes the removal fail for as long as it does, usually a moment. So a failed removal is tried again every 50 ms;
+ * the last try starts at most 2 s after the first. The first try does not wait. */
 QString removeRenderedPartial(const QString &partialPath, bool stalePartialRemoved = false)
 {
     if( partialPath.isEmpty() ) return QString();
-    if( QFile::remove( partialPath ) ) return partialPath;
-    if( QFileInfo::exists( partialPath ) )
+    const qint64 start = s_partialRemovalClock->nowMs();
+    for( ;; )
     {
-        BatchLogger::err(QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path=%1 (could not be removed)\n")
-            .arg(partialPath));
-        return QString();
+        if( QFile::remove( partialPath ) ) return partialPath;
+        if( !QFileInfo::exists( partialPath ) ) return stalePartialRemoved ? partialPath : QString();
+        const qint64 left = kPartialRemovalBoundMs - ( s_partialRemovalClock->nowMs() - start );
+        if( left <= 0 ) break;
+        s_partialRemovalClock->sleepMs( static_cast<int>( qMin( left, kPartialRemovalStepMs ) ) );
     }
-    return stalePartialRemoved ? partialPath : QString();
+    BatchLogger::err(QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path=%1 (could not be removed)\n")
+        .arg(partialPath));
+    return QString();
 }
 
 /* The same answer for an exit whose encoder never started (the cancel before the spawn, a spawn that failed): this run
@@ -917,6 +938,16 @@ int BatchRunner::withdrawStaleLevelsRecord( const QString &clipRoot,
         }
     }
     return static_cast<int>( outcome );
+}
+
+void BatchRunner::setPartialRemovalClockForTests( const PartialRemovalClock *clock )
+{
+    s_partialRemovalClock = clock ? clock : &kPartialRemovalClock;
+}
+
+QString BatchRunner::removeRenderedPartialForTests( const QString &partialPath )
+{
+    return removeRenderedPartial( partialPath );
 }
 
 static BatchRunner::ExportLoopMlvMutatorForTests s_exportLoopMlvMutatorForTests = nullptr;

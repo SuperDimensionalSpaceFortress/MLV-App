@@ -28,6 +28,7 @@ extern "C" {
 #include <QCryptographicHash>
 #include <QDir>
 #include <QDirIterator>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -39,9 +40,11 @@ extern "C" {
 #include <QStringList>
 #include <QTemporaryDir>
 
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -51,6 +54,7 @@ extern "C" {
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
 #include <fcntl.h>
 #include <io.h>
 #else
@@ -2704,19 +2708,45 @@ TEST(BatchRunnerCli, R19_LookAssistExportAndResumePreserveFrozenLevels)
  * rendered frame and no other (RenderFailureRefusesTheFrameThatFailed proves the count). The encoder is this executable
  * started again (renderFailureEncoderStandIn): it keeps the raw frames it is sent, so a test can read what was published. */
 
-static const char kEncoderStandInVar[] = "MLVAPP_TEST_ENCODER_STANDIN"; /* "<width>x<height>@<fps>" */
+static const char kEncoderStandInVar[] = "MLVAPP_TEST_ENCODER_STANDIN"; /* "<width>x<height>@<fps>:<pid of the test run>" */
 
-/* Called first in test_main.cpp's main(): plays ffmpeg for BatchRunner when the variable is set, else returns -1. */
+/* The process that started this one; -1 when the system does not say. */
+static long long parentProcessId()
+{
+#ifdef Q_OS_WIN
+    long long parent = -1;
+    const HANDLE all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if( all == INVALID_HANDLE_VALUE ) return -1;
+    PROCESSENTRY32W entry;
+    entry.dwSize = sizeof entry;
+    for( BOOL more = Process32FirstW(all, &entry); more && parent < 0; more = Process32NextW(all, &entry) )
+        if( entry.th32ProcessID == GetCurrentProcessId() ) parent = static_cast<long long>(entry.th32ParentProcessID);
+    CloseHandle(all);
+    return parent;
+#else
+    return static_cast<long long>(getppid());
+#endif
+}
+
+/* Called first in test_main.cpp's main(): plays ffmpeg for BatchRunner when this process was started as the encoder, else
+ * returns -1 and the test run goes on. The variable alone proves nothing, a test run can inherit it (sol r4 blocker 2): it
+ * has to name the process that started this one, and no argument may be an option of the test runner. Those all start with
+ * "--"; ffmpeg's have one dash. */
 int renderFailureEncoderStandIn(int argc, char **argv)
 {
     const char *spec = std::getenv(kEncoderStandInVar);
     if( !spec || !*spec ) return -1;
+    for( int i = 1; i < argc; ++i ) if( std::strncmp(argv[i], "--", 2) == 0 ) return -1;
     int width = 0;
     int height = 0;
     int fps = 0;
-    char rest = 0; /* a spec with anything after the fps is refused */
-    if( std::sscanf(spec, "%dx%d@%d%c", &width, &height, &fps, &rest) != 3 || width <= 0 || height <= 0 || fps <= 0 || argc < 3 )
-        return 97;
+    long long startedBy = 0;
+    char rest = 0; /* a spec with anything after the process id is not one */
+    if( std::sscanf(spec, "%dx%d@%d:%lld%c", &width, &height, &fps, &startedBy, &rest) != 4 ) return -1;
+    const long long parent = parentProcessId();
+    if( parent < 0 ) return 98;
+    if( parent != startedBy ) return -1;
+    if( width <= 0 || height <= 0 || fps <= 0 || argc < 3 ) return 97;
 #ifdef Q_OS_WIN
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
@@ -2874,7 +2904,8 @@ struct EncoderStandInScope
 {
     EncoderStandInScope()
     {
-        qputenv(kEncoderStandInVar, QStringLiteral("%1x%2@25").arg(kPlainWidth).arg(kPlainHeight).toLatin1());
+        qputenv(kEncoderStandInVar, QStringLiteral("%1x%2@25:%3").arg(QString::number(kPlainWidth), QString::number(kPlainHeight),
+                                                                      QString::number(QCoreApplication::applicationPid())).toLatin1());
     }
     ~EncoderStandInScope() { qunsetenv(kEncoderStandInVar); }
 };
@@ -2885,6 +2916,83 @@ struct FullPlaybackResolutionScope
     const int level = mlvPlaybackProxyLevel();
     FullPlaybackResolutionScope() { mlvSetPlaybackProxyLevel(0); }
     ~FullPlaybackResolutionScope() { mlvSetPlaybackProxyLevel(level); }
+};
+
+/* Another program that keeps a file from being removed, as a virus scanner does: on Windows an open without delete sharing.
+ * Elsewhere an open file can be removed, so its folder loses the write permission instead (root ignores that). */
+class RemovalBlock
+{
+public:
+    ~RemovalBlock() { release(); }
+    RemovalBlock() = default;
+    RemovalBlock(const RemovalBlock &) = delete;
+    RemovalBlock &operator=(const RemovalBlock &) = delete;
+#ifdef Q_OS_WIN
+    static bool possible() { return true; }
+    bool hold(const QString &path)
+    {
+        m_file = CreateFileW(reinterpret_cast<const wchar_t *>(QDir::toNativeSeparators(path).utf16()), GENERIC_READ,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        return m_file != INVALID_HANDLE_VALUE;
+    }
+    void release()
+    {
+        if( m_file != INVALID_HANDLE_VALUE ) CloseHandle(m_file);
+        m_file = INVALID_HANDLE_VALUE;
+    }
+private:
+    HANDLE m_file = INVALID_HANDLE_VALUE;
+#else
+    static bool possible() { return geteuid() != 0; }
+    bool hold(const QString &path)
+    {
+        m_folder = QFile::encodeName(QFileInfo(path).absolutePath());
+        return chmod(m_folder.constData(), 0555) == 0;
+    }
+    void release()
+    {
+        if( !m_folder.isEmpty() ) chmod(m_folder.constData(), 0755);
+        m_folder.clear();
+    }
+private:
+    QByteArray m_folder;
+#endif
+};
+
+/* The clock of the partial's removal, faked: a failed try takes tryMs, a wait takes what was asked for, and the program that
+ * holds the file lets go at releaseAt (0: it never held it, -1: it never lets go). No real time passes. */
+struct FakeRemoval
+{
+    qint64 tryMs = 0;
+    qint64 releaseAt = 0;
+    bool cancelToo = false; /* exportPlainClip: the user cancels while the frame fails */
+    qint64 now = 0;
+    int clockReads = 0;
+    int waits = 0;
+    RemovalBlock block;
+    QString heldPath;
+    void advance(qint64 ms)
+    {
+        now += ms;
+        if( releaseAt >= 0 && now >= releaseAt ) block.release();
+    }
+};
+FakeRemoval *s_fakeRemoval = nullptr;
+
+struct FakeRemovalScope
+{
+    BatchRunner::PartialRemovalClock clock;
+    explicit FakeRemovalScope(FakeRemoval *removal)
+    {
+        s_fakeRemoval = removal;
+        clock.nowMs = []() -> qint64 {
+            if( s_fakeRemoval->clockReads++ > 0 ) s_fakeRemoval->advance(s_fakeRemoval->tryMs);
+            return s_fakeRemoval->now;
+        };
+        clock.sleepMs = [](int ms) { ++s_fakeRemoval->waits; s_fakeRemoval->advance(ms); };
+        BatchRunner::setPartialRemovalClockForTests(&clock);
+    }
+    ~FakeRemovalScope() { BatchRunner::setPartialRemovalClockForTests(nullptr); }
 };
 
 struct PlainExport
@@ -2918,9 +3026,12 @@ std::string sha1Of(const void *data, size_t size)
                                     QCryptographicHash::Sha1).toHex().toStdString();
 }
 
-/* failedCall: 1-based AMaZE call that fails, 0 for none. forcedHqRawFailure: forced dual ISO HQ and every raw read fails. */
-PlainExport exportPlainClip(int failedCall, int emptyFrame = -1, bool forcedHqRawFailure = false)
+/* failedCall: 1-based AMaZE call that fails, 0 for none. forcedHqRawFailure: forced dual ISO HQ and every raw read fails.
+ * removal: another program opens the partial while the frame fails (the hook runs on the rendering thread), as it says. */
+PlainExport exportPlainClip(int failedCall, int emptyFrame = -1, bool forcedHqRawFailure = false, FakeRemoval *removal = nullptr)
 {
+    struct Holder { QString folder; FakeRemoval *removal; } holder{ QString(), removal };
+    struct HookOff { ~HookOff() { mlvSetFrameRenderFailedHookForTest(nullptr, nullptr); } } hookOff;
     PlainExport r;
     QTemporaryDir dir;
     const QString clip = fixtureCopyNamed(dir, QStringLiteral("plain")); /* a named copy; its bytes are replaced below */
@@ -2937,10 +3048,24 @@ PlainExport exportPlainClip(int failedCall, int emptyFrame = -1, bool forcedHqRa
         BatchContext::setReceiptPath(receipt);
         if( failedCall > 0 ) amazeDemosaicSetAllocationFailureForTesting(failedCall + 1);
         if( forcedHqRawFailure ) mlvCacheSetRawAcquisitionFailureForTesting(1);
+        std::unique_ptr<FakeRemovalScope> clock;
+        if( removal )
+        {
+            holder.folder = out;
+            clock.reset(new FakeRemovalScope(removal));
+            mlvSetFrameRenderFailedHookForTest([](void *context) {
+                Holder *h = static_cast<Holder *>(context);
+                const QFileInfoList partials = QDir(h->folder).entryInfoList(QStringList() << QStringLiteral("*mlvapp-partial*"), QDir::Files);
+                if( partials.size() == 1 && h->removal->block.hold(partials.first().absoluteFilePath()) )
+                    h->removal->heldPath = partials.first().absoluteFilePath();
+                if( h->removal->cancelToo ) std::raise(SIGINT);
+            }, &holder);
+        }
         r.exitCode = BatchRunner::run(clip, out);
     }
     r.log = readText(log);
     r.partials = partialMarkersUnder(out);
+    if( removal ) removal->block.release(); /* so the folder can be removed */
     const QFileInfoList finals = QDir(out).entryInfoList(QStringList() << QStringLiteral("plain.mp4"), QDir::Files);
     r.finals = static_cast<int>(finals.size());
     if( r.finals == 1 )
@@ -3058,6 +3183,189 @@ TEST(BatchRunnerCli, RenderFailureRefusesTheFrameThatFailed)
     ASSERT_EQ(1, fourth.finals);
     assertRefusedAt(exportPlainClip(1), 0);
     assertRefusedAt(exportPlainClip(3), 2);
+}
+
+/* sol r4 blocker 1: another program has the partial open when the failed export removes it, and lets go 300 ms later. The one
+ * removal attempt left the file behind; both exits that name the removal (the failure's and the cancel's) try again. */
+TEST(BatchRunnerCli, RenderFailureRemovesAPartialThatIsHeldForAMoment)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    for( const bool cancelToo : { false, true } )
+    {
+        FakeRemoval removal;
+        removal.releaseAt = 300;
+        removal.cancelToo = cancelToo;
+        const PlainExport r = exportPlainClip(2, -1, false, &removal);
+        std::printf("[RENDER-FAILURE] held 300 ms cancel=%d: held=%d exit=%d finals=%d partials=%d waits=%d fake_ms=%lld\n",
+                    cancelToo ? 1 : 0, removal.heldPath.isEmpty() ? 0 : 1, r.exitCode, r.finals, r.partials, removal.waits,
+                    static_cast<long long>(removal.now));
+        ASSERT_FALSE(removal.heldPath.isEmpty());
+        ASSERT_EQ(4, r.exitCode);
+        ASSERT_EQ(0, r.finals);
+        ASSERT_EQ(0, r.partials);
+        ASSERT_FALSE(r.log.contains(QStringLiteral("RENDER_PARTIAL_KEPT")));
+        const QStringList receipt = linesStartingWith(r.log, cancelToo ? QStringLiteral("[BATCH] RENDER_CANCELLED plain ")
+                                                                       : QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED clip=plain "));
+        ASSERT_EQ(1, static_cast<int>(receipt.size()));
+        ASSERT_TRUE(QDir::cleanPath(receipt.first().section(QStringLiteral("partial_removed="), 1).trimmed()) == QDir::cleanPath(removal.heldPath));
+        ASSERT_TRUE(removal.now >= 300 && removal.now <= 350);
+    }
+}
+
+/* A file held longer than the bound stays: the export is refused all the same, publishes nothing, names the file as kept (not
+ * as removed), and stops trying. */
+TEST(BatchRunnerCli, RenderFailureNamesAPartialThatStaysHeld)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    FakeRemoval removal;
+    removal.releaseAt = -1;
+    const PlainExport r = exportPlainClip(2, -1, false, &removal);
+    std::printf("[RENDER-FAILURE] held for good: exit=%d finals=%d partials=%d waits=%d fake_ms=%lld\n", r.exitCode, r.finals,
+                r.partials, removal.waits, static_cast<long long>(removal.now));
+    ASSERT_FALSE(removal.heldPath.isEmpty());
+    ASSERT_EQ(4, r.exitCode);
+    ASSERT_EQ(0, r.finals);
+    ASSERT_EQ(1, r.partials);
+    const QStringList kept = linesStartingWith(r.log, QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path="));
+    ASSERT_EQ(1, static_cast<int>(kept.size()));
+    ASSERT_TRUE(kept.first().contains(QFileInfo(removal.heldPath).fileName()));
+    ASSERT_EQ(1, static_cast<int>(r.log.count(QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED clip=plain frames=1/3 partial_removed=none"))));
+    ASSERT_EQ(0, static_cast<int>(r.log.count(QStringLiteral("RENDER_VERIFIED"))));
+    ASSERT_TRUE(r.log.contains(QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")));
+    ASSERT_EQ(2000, static_cast<int>(removal.now)); /* it tried up to the bound, and no longer */
+}
+
+/* TIMING_SWEEP: the removal alone, over how long the file is held (0 to 2500 ms and for good) and how long one try takes. The
+ * bound is 2000 ms plus the try that is running then. */
+TEST(BatchRunnerCli, PartialRemovalKeepsItsBound)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    const qint64 bound = 2000;
+    const qint64 step = 50;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString folder = QDir(dir.path()).filePath(QStringLiteral("out"));
+    ASSERT_TRUE(QDir().mkpath(folder));
+    const QString path = QDir(folder).filePath(QStringLiteral("held.mlvapp-partial-1-1.mp4"));
+    BatchCliScope log(QDir(dir.path()).filePath(QStringLiteral("sweep.log")));
+    QList<qint64> releases = { -1, 1, 1999, 2001 };
+    for( qint64 at = 0; at <= 2500; at += 25 ) releases << at;
+    int points = 0, removedPoints = 0, wrong = 0;
+    for( const qint64 tryMs : { 0, 7, 170, 340, 680 } ) /* 170, 340, 680: the overrun may grow with one try, never faster */
+    {
+        qint64 longest = 0;
+        for( const qint64 releaseAt : releases )
+        {
+            QFile f(path);
+            ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+            f.close();
+            FakeRemoval removal;
+            removal.tryMs = tryMs;
+            removal.releaseAt = releaseAt;
+            if( releaseAt != 0 ) ASSERT_TRUE(removal.block.hold(path));
+            QString answer;
+            {
+                FakeRemovalScope clock(&removal);
+                answer = BatchRunner::removeRenderedPartialForTests(path);
+            }
+            const bool gone = !QFileInfo::exists(path);
+            bool right = gone ? answer == path : answer.isEmpty(); /* a kept file is never answered as removed */
+            if( releaseAt == 0 ) right = right && gone && removal.waits == 0 && removal.now == 0; /* the normal case: no wait */
+            if( releaseAt > 0 && releaseAt <= bound - tryMs ) right = right && gone;
+            if( releaseAt < 0 || releaseAt > bound ) right = right && !gone;
+            if( gone && releaseAt > 0 ) right = right && removal.now >= releaseAt && removal.now <= releaseAt + tryMs + step;
+            if( !gone ) right = right && removal.now >= bound;
+            right = right && removal.now <= bound + tryMs;
+            if( removal.now > longest ) longest = removal.now;
+            if( !right ) ++wrong;
+            if( gone ) ++removedPoints;
+            ++points;
+            removal.block.release();
+            ASSERT_TRUE(gone || QFile::remove(path));
+        }
+        std::printf("[RENDER-FAILURE] removal sweep: one try %lld ms, longest removal %lld ms\n", static_cast<long long>(tryMs),
+                    static_cast<long long>(longest));
+    }
+    std::printf("[RENDER-FAILURE] removal sweep: points=%d removed=%d wrong=%d\n", points, removedPoints, wrong);
+    ASSERT_EQ(0, wrong);
+}
+
+/* The same with the real clock, once: the waits are real and they end. */
+TEST(BatchRunnerCli, PartialRemovalEndsOnTheRealClock)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString folder = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString path = QDir(folder).filePath(QStringLiteral("held.mlvapp-partial-1-1.mp4"));
+    ASSERT_TRUE(QDir().mkpath(folder));
+    BatchCliScope log(QDir(dir.path()).filePath(QStringLiteral("real.log")));
+    QFile f(path);
+    ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+    f.close();
+    RemovalBlock block;
+    ASSERT_TRUE(block.hold(path));
+    QElapsedTimer timer;
+    timer.start();
+    const QString answer = BatchRunner::removeRenderedPartialForTests(path);
+    const qint64 took = timer.elapsed();
+    std::printf("[RENDER-FAILURE] removal on the real clock: answer empty=%d took=%lld ms\n", answer.isEmpty() ? 1 : 0,
+                static_cast<long long>(took));
+    ASSERT_TRUE(answer.isEmpty() && QFileInfo::exists(path));
+    ASSERT_TRUE(took >= 1900 && took < 30000); /* the upper limit only says that it ends: the host may be busy */
+}
+
+/* sol r4 blocker 2: a test run that inherits the stand-in's variable is still a test run. Row 1 is sol's command: the file -y
+ * is then the hash output the caller asked for, never the stand-in's copy of its stdin. Row 2: nobody asked for a file -y.
+ * Row 3: the variable is exactly what this process gives its encoders, and the options still say test run. */
+TEST(BatchRunnerCli, AnInheritedStandInVariableDoesNotReplaceATestRun)
+{
+    const QString filter = QStringLiteral("--gtest_filter=BatchRunnerCli.RenderFailureRefusesTheExport");
+    const QString hashOutput = QStringLiteral("--hash-output");
+    struct Row { QString value; QStringList arguments; bool hashFile; };
+    QString ownValue;
+    {
+        EncoderStandInScope standIn;
+        ownValue = qEnvironmentVariable(kEncoderStandInVar);
+    }
+    const QList<Row> rows = {
+        { QStringLiteral("48x40@25"), QStringList{ filter, hashOutput, QStringLiteral("-y") }, true },
+        { QStringLiteral("48x40@25"), QStringList{ filter, QStringLiteral("-y") }, false },
+        { ownValue, QStringList{ filter, QStringLiteral("-y") }, false } };
+    int wrong = 0;
+    for( const Row &row : rows )
+    {
+        QTemporaryDir cwd;
+        ASSERT_TRUE(cwd.isValid());
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QString::fromLatin1(kEncoderStandInVar), row.value);
+        QProcess child;
+        child.setProcessEnvironment(env);
+        child.setWorkingDirectory(cwd.path());
+        child.setProcessChannelMode(QProcess::MergedChannels);
+        child.setStandardInputFile(QProcess::nullDevice());
+        child.start(QCoreApplication::applicationFilePath(), row.arguments);
+        ASSERT_TRUE(child.waitForFinished(120000));
+        const bool ran = child.readAll().contains("[PASS] BatchRunnerCli.RenderFailureRefusesTheExport");
+        const QString stray = QDir(cwd.path()).filePath(QStringLiteral("-y"));
+        const bool exists = QFileInfo::exists(stray);
+        const bool fileRight = row.hashFile ? readText(stray).startsWith(QLatin1Char('{')) : !exists;
+        std::printf("[RENDER-FAILURE] inherited %s=%s args=%s: exit=%d ran=%d fileExists=%d fileRight=%d\n", kEncoderStandInVar,
+                    row.value.toUtf8().constData(), row.arguments.join(QLatin1Char(' ')).toUtf8().constData(), child.exitCode(),
+                    ran ? 1 : 0, exists ? 1 : 0, fileRight ? 1 : 0);
+        if( child.exitCode() != 0 || !ran || !fileRight ) ++wrong;
+    }
+    ASSERT_EQ(0, wrong);
+
+    /* A plain encoder command line, but the variable names this process, which is not the one that started this process. */
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString target = QDir(dir.path()).filePath(QStringLiteral("target.bin"));
+    QByteArray words[] = { QByteArrayLiteral("pipeline_tests"), QByteArrayLiteral("-y"), QFile::encodeName(target) };
+    char *arguments[] = { words[0].data(), words[1].data(), words[2].data(), nullptr };
+    EncoderStandInScope standIn;
+    ASSERT_EQ(-1, renderFailureEncoderStandIn(3, arguments));
+    ASSERT_FALSE(QFileInfo::exists(target));
 }
 
 /* adversary b09d8b4f A4: under forced HQ a raw read that failed never reached the merge; the error names the failed render,
