@@ -119,6 +119,12 @@ void SingleFrameExportDialog::exportViaQt()
     uint8_t *pRawImage = (uint8_t*)malloc(rawImageBytes);
     if( !pRawImage ) return;
     getMlvProcessedFrame8( m_pMlvObject, m_frameNr, pRawImage, 1 );
+    if( mlvLastFrameRenderFailed() ) //RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a black frame, not a picture
+    {
+        free( pRawImage );
+        QMessageBox::critical( this, tr( "MLV App - Export file error" ), tr( "Could not save: %1\n" ).arg( fileName ), QMessageBox::Cancel, QMessageBox::Cancel );
+        return;
+    }
 
     uint8_t * imgBufferScaled8;
     imgBufferScaled8 = ( uint8_t* )malloc( getMlvWidth(m_pMlvObject) * stretchX * getMlvHeight(m_pMlvObject) * stretchY * 3 * sizeof( uint8_t ) );

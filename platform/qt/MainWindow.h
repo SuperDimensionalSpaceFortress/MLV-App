@@ -1093,6 +1093,7 @@ private:
     bool m_audioExportEnabled;
     bool m_hdrExport;
     bool m_exportAbortPressed;
+    bool m_exportRenderFailed = false; // RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a frame of this batch could not be rendered
     // r3: an export job whose open a busy prep task refused is retried, not dropped.
     bool m_exportRetryHeadJob = false;
     int m_exportOpenAbortRetries = 0;

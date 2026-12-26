@@ -125,6 +125,39 @@ processingObject_t * mlvSetThreadLocalProcessingOverride(processingObject_t * pr
  * render) could land between them: the reader (DualVenueRunner.psm1) reads a llrawproc_dual_iso record by the llrawproc
  * record right before it, and rejected the log. The lines, their order and their text are unchanged. */
 static MLV_STAGE_THREAD_LOCAL int g_mlv_render_decode_depth = 0;
+/* RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: 1 when this thread's last getMlvProcessedFrame8 / 16 (or Scaled) call wrote no
+ * picture (contract in video_mlv.h, mlvLastFrameRenderFailed). */
+static MLV_STAGE_THREAD_LOCAL int g_mlv_last_frame_render_failed = 0;
+static MLV_STAGE_THREAD_LOCAL mlvObject_t * g_mlv_last_failed_render_video = NULL; /* set with the flag, read only while it is 1 */
+static MLV_STAGE_THREAD_LOCAL uint64_t g_mlv_last_failed_render_frame = 0;
+/* Adversary 8ce50938 A1, e9c861a1 A1: a cache worker may find the frame unreadable at any moment after the failure was
+ * noted, so the registry is asked here, when the caller wants the status. The flag itself stays as the render left it:
+ * what that render did not finish is neither stored nor captured (e9c861a1 A2). */
+int mlvLastFrameRenderFailed(void)
+{
+    return g_mlv_last_frame_render_failed
+        && !mlvFrameIsKnownBad(g_mlv_last_failed_render_video, g_mlv_last_failed_render_frame);
+}
+/* Test seam (video_mlv.h): runs on the rendering thread after each failure is noted. NULL in the product. */
+static void (*g_mlv_frame_render_failed_hook)(void *) = NULL;
+static void * g_mlv_frame_render_failed_hook_context = NULL;
+void mlvSetFrameRenderFailedHookForTest(void (*hook)(void *), void * context)
+{
+    g_mlv_frame_render_failed_hook = hook;
+    g_mlv_frame_render_failed_hook_context = context;
+}
+/* A frame known to be unreadable, this render's own decode included, never sets the flag: its export and its caching stay
+ * as they were. */
+static void mlv_note_frame_render_failed(mlvObject_t * video, uint64_t frameIndex)
+{
+    if (!mlvFrameIsKnownBad(video, frameIndex))
+    {
+        g_mlv_last_frame_render_failed = 1;
+        g_mlv_last_failed_render_video = video;
+        g_mlv_last_failed_render_frame = frameIndex;
+    }
+    if (g_mlv_frame_render_failed_hook) g_mlv_frame_render_failed_hook(g_mlv_frame_render_failed_hook_context);
+}
 /* Test seam (video_mlv.h): runs on the writing thread after each write a group makes to the stream. NULL in the product. */
 static void (*g_mlv_llrawproc_stage_group_write_hook)(void *) = NULL;
 static void * g_mlv_llrawproc_stage_group_write_hook_context = NULL;
@@ -8111,6 +8144,7 @@ void getMlvRawFrameDebayered(mlvObject_t * video, uint64_t frameIndex, uint16_t 
     int decoded_fresh = 0;
     if (!getMlvRawFrameDebayeredChecked(video, frameIndex, outputFrame, &decoded_fresh))
     {
+        mlv_note_frame_render_failed(video, frameIndex);
         g_mlv_last_debayered_frame_ms = 0.0;
         return;
     }
@@ -8705,11 +8739,18 @@ static int mlv_render_processed_frame8_direct_with_processing(mlvObject_t * vide
          * route 0, never an older proxy code. Telemetry only (scale 1: the
          * presentation resampler returns Nearest before it reads the tag). */
         g_mlv_phase4bv2_path_taken = 0;
-        get_mlv_raw_frame_debayered(video,
-                                    frameIndex,
-                                    raw_frame,
-                                    unprocessed_frame,
-                                    doesMlvAlwaysUseAmaze(video));
+        /* RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a failed render is reported, so no caller stores the black frame. A
+         * known-bad frame goes on as before. */
+        if (!get_mlv_raw_frame_debayered_with_status(video,
+                                                     frameIndex,
+                                                     raw_frame,
+                                                     unprocessed_frame,
+                                                     doesMlvAlwaysUseAmaze(video))
+            && !mlvFrameIsKnownBad(video, frameIndex))
+        {
+            memset(outputFrame, 0, (size_t)rgb_frame_size);
+            return 0;
+        }
     }
     if (recordTelemetry)
     {
@@ -9110,6 +9151,7 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
                                                    uint64_t precomputed_signature)
 {
     const double total_start = mlv_stage_timing_now();
+    g_mlv_last_frame_render_failed = 0;
     g_mlv_phase4bv2_path_taken = 0;
     g_mlv_phase4bv3_y_crop_rows = 0;
     g_mlv_phase4bv2_last_fallback_reason = "none";
@@ -9228,6 +9270,7 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
                                                          rgb_frame_size);
     if (!unprocessed_frame)
     {
+        mlv_note_frame_render_failed(video, frameIndex);
         memset(outputFrame, 0, (size_t)rgb_frame_size * sizeof(uint16_t));
         video->current_processed_frame_active = 0;
         g_mlv_last_processed16_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
@@ -9288,6 +9331,7 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
         }
         if (!mlv_render_scaled_rgb16(video, frameIndex, unprocessed_frame, normalizedScale, threads))
         {
+            mlv_note_frame_render_failed(video, frameIndex);
             memset(outputFrame, 0, (size_t)rgb_frame_size * sizeof(uint16_t));
             video->current_processed_frame_active = 0;
             g_mlv_last_processed16_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
@@ -9409,6 +9453,14 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
             getMlvRawFrameDebayered(video, frameIndex, unprocessed_frame);
             g_mlv_last_debayered_frame_ms = (mlv_stage_timing_now() - debayer_start) * 1000.0;
             mlv_stage_timing_note_elapsed("debayered_frame", frameIndex, g_mlv_last_debayered_frame_ms);
+            /* RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a failed render is never processed (its S4 stage capture would record
+             * a black frame) and never stored; the else branch at processed16_store clears the current-frame slot. */
+            if (g_mlv_last_frame_render_failed)
+            {
+                store_processed16_cache = 0;
+                memset(outputFrame, 0, (size_t)rgb_frame_size * sizeof(uint16_t));
+                goto processed16_store;
+            }
         }
     }
 
@@ -9542,6 +9594,7 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
         prev_override = mlvSetThreadLocalProcessingOverride(dng_override);
     }
     const double total_start = mlv_stage_timing_now();
+    g_mlv_last_frame_render_failed = 0;
     const int previous_preview_mode = processingPlaybackPreviewModeEnabled();
     const int previous_aggressive_preview_mode =
         processingPlaybackAggressivePreviewModeEnabled();
@@ -9722,6 +9775,7 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
                                                                 normalizedScale,
                                                                 1))
         {
+            mlv_note_frame_render_failed(video, frameIndex);
             pthread_mutex_lock(&video->processed8_prefetch_mutex);
             video->current_processed_frame_8bit_active = 0;
             mlv_reset_processed_frame_8bit_cache_locked(video);
@@ -9799,6 +9853,7 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
                                                 rgb_frame_size);
         if (!processed_frame)
         {
+            mlv_note_frame_render_failed(video, frameIndex);
             memset(outputFrame, 0, (size_t)rgb_frame_size);
             video->current_processed_frame_active = 0;
             pthread_mutex_lock(&video->processed8_prefetch_mutex);
@@ -9850,6 +9905,14 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
     }
     g_mlv_last_processed16_to_8bit_ms = (mlv_stage_timing_now() - convert_start) * 1000.0;
     mlv_stage_timing_note_elapsed("processed16_to_8bit", frameIndex, g_mlv_last_processed16_to_8bit_ms);
+
+    /* RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a failed 16-bit render is never captured or stored as this frame's picture. */
+    if (g_mlv_last_frame_render_failed)
+    {
+        g_mlv_last_processed8_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
+        mlv_stage_timing_note("processed8_total", frameIndex, total_start);
+        goto cleanup;
+    }
 
     /* S5_processed8 capture (indirect path: processed16 -> 8) */
     if (mlv_pipeline_capture_should_capture_frame(frameIndex))

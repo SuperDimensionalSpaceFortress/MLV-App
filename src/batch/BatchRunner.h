@@ -86,6 +86,12 @@ public:
     /* adversary 86382f40 A4: publish a verified rendered partial under its final name in one atomic replace; an
      * existing final is never removed first, so a stop or a failed rename leaves the old final whole. */
     static bool publishRenderedOutput( const QString &partialPath, const QString &finalPath );
+    /* RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: the clock of the partial's removal (removeRenderedPartial), and a way to call
+     * that removal alone, for tests. nowMs is read once before the first try and once after every failed try. A null
+     * clock is the real one again; the caller keeps the clock alive while it is set. */
+    struct PartialRemovalClock { qint64 (*nowMs)(); void (*sleepMs)( int ms ); };
+    static void setPartialRemovalClockForTests( const PartialRemovalClock *clock );
+    static QString removeRenderedPartialForTests( const QString &partialPath );
 
     /* r17b (adversary 9d33bd0c A1-A3): folder lock path, properties-file digest, and stale-record withdrawal helpers. */
     static QString clipFolderLockPath(const QString &outputRoot, const QString &baseName);

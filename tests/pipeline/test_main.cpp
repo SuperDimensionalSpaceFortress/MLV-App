@@ -338,8 +338,16 @@ static int run_all_with_playback_path_reset()
     return failed;
 }
 
+// RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: test_batch_runner_cli.cpp starts this executable as the export's "ffmpeg". The exit
+// code when this process is such a child (its environment variable is set), else -1.
+int renderFailureEncoderStandIn(int argc, char ** argv);
+
 int main(int argc, char ** argv)
 {
+    const int encoderStandInExit = renderFailureEncoderStandIn(argc, argv);
+    if (encoderStandInExit >= 0) {
+        return encoderStandInExit;
+    }
     test_runtime::force_single_threaded_pipeline();
     mlvapp_force_singlethread_init();
     test_runtime::prefer_desktop_opengl_on_windows();
