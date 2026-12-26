@@ -206,6 +206,42 @@ def process_start_ms(pid: int) -> int:
     return int(r.stdout.strip())
 
 
+def hollow_file(path: Path, size: int) -> None:
+    """A file of `size` zero bytes that takes under 1 MB of disk, or an AssertionError with the file removed.
+
+    Not by truncate(): on Windows that writes the zeros, and written zeros take disk in a sparse file too (32 GB filled a hosted runner's disk). Only the end of the file is moved here.
+    """
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.SetFilePointerEx.argtypes = [wintypes.HANDLE, ctypes.c_longlong, ctypes.c_void_p, wintypes.DWORD]
+    k.SetEndOfFile.argtypes = [wintypes.HANDLE]
+    k.GetCompressedFileSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+    k.GetCompressedFileSizeW.restype = wintypes.DWORD
+    try:
+        path.write_bytes(b"")
+        r = subprocess.run(["fsutil", "sparse", "setflag", str(path)], capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            raise AssertionError(f"{path.name} could not be marked sparse: {r.stdout}{r.stderr}")
+        with open(path, "r+b") as f:
+            handle = msvcrt.get_osfhandle(f.fileno())
+            if not k.SetFilePointerEx(handle, size, None, 0) or not k.SetEndOfFile(handle):
+                raise AssertionError(f"the end of {path.name} could not be moved to {size}: {ctypes.WinError(ctypes.get_last_error())}")
+            os.fsync(f.fileno())   # before the flush, written zeros are not counted as allocated yet
+        high = wintypes.DWORD(0)
+        ctypes.set_last_error(0)
+        low = k.GetCompressedFileSizeW(str(path), ctypes.byref(high))
+        if low == 0xFFFFFFFF and ctypes.get_last_error():
+            raise AssertionError(f"the disk use of {path.name} could not be read: {ctypes.WinError(ctypes.get_last_error())}")
+        allocated = (high.value << 32) + low
+        if path.stat().st_size != size or allocated >= 1024 ** 2:
+            raise AssertionError(f"{path.name} is {path.stat().st_size} bytes long and takes {allocated} bytes of disk; wanted: {size} long, under 1 MB of disk")
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
 @vlb.requires_windows_pwsh
 class VenueBuildCheckModuleTests(unittest.TestCase):
     """Get-VenueStagedBuildManifest -BuildCheck and Resolve-VenueBuildCheckRoute, one call each."""
@@ -625,11 +661,7 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
 
     def test_a20_the_remote_script_ends_itself_at_its_limit_inside_a_large_file(self) -> None:
         zip_path = self.cache / self.names()["packageZip"]
-        zip_path.write_bytes(b"")
-        r = subprocess.run(["fsutil", "sparse", "setflag", str(zip_path)], capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        with open(zip_path, "r+b") as f:
-            f.truncate(32 * 1024 ** 3)   # no disk is used: every byte of a sparse file's hole reads as zero. More than SHA-256 takes in the 6 s the remote script gets here
+        hollow_file(zip_path, 32 * 1024 ** 3)   # more than SHA-256 takes in the 6 s the remote script gets here
         try:   # (6 s, not 1: on a loaded host the first busy test and the manifest alone can take a second)
             got = self.call(limits={"VenueBuildCheckWallSec": 50.0, "VenueBuildCheckReserveSec": 44.0})
         finally:
