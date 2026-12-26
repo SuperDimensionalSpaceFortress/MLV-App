@@ -146,6 +146,7 @@ foreach ($name in $liftNotAfter) {
 # lease-batch r4 (the merge of not-after r1): the same, so batch-refusal-ends-batch fails on behaviour against an agent without it.
 foreach ($name in @('Close-LeaseBatchAfterRelease', 'ConvertTo-UtcDateTime', 'Get-LeaseWaitHeatField', 'Get-LeaseSlotAgeText', 'ConvertFrom-HeavySlotHolderText', 'Add-LeaseSlotSnapshot', 'Get-LeaseSnapshotHeadroomSec',
         'Write-LeaseSlotSnapshotLine', 'Update-LeaseSlotSnapshots', 'Set-LeaseCoverageAtLaunch', 'Test-LeaseLocalFixedPath', 'Get-LeaseSlotSnapshotWaitMs', 'Initialize-LeaseProbeWatchdog',
+        'Write-DescendantRefusals',   # ULTRA-MAGNUS-AGENT-WALK-CREATION-ORDER-1: Stop-ProcessTree writes the descendant walks' lines with it
         'Stop-ProcessAfterStartFailure')) {   # AGENT-LEASE-HEAT-TRACE-BOUND-HARDEN-1 r2: the post-start stop (sol r1 B4-post-start); absent on a base agent
    # r5: the last one (the probe's own watchdog; called below, as the agent does at start). r4: the two before it (the local-path rule, the bound-capped wait); from ConvertTo-UtcDateTime on: AGENT-LEASE-PENDING-HEAT-TRACE-1 (ConvertTo-UtcDateTime: the headroom helper reads the sidecar bound with it; the last three: r3, the asynchronous probe and the coverage at launch)
     $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
@@ -5850,7 +5851,8 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
                 function Get-CimInstance {
                     [CmdletBinding()] param([Parameter(Position = 0)][string]$ClassName, [string]$Filter)
                     Step-RsClock $script:RsOpCost
-                    if ($Filter -ceq 'ParentProcessId=4000') { return @(4001, 4002, 4003, 4004 | ForEach-Object { [pscustomobject]@{ ProcessId = $_ } }) }
+                    # ULTRA-MAGNUS-AGENT-WALK-CREATION-ORDER-1: a listed row is a child only with a creation time at or after its parent's.
+                    if ($Filter -ceq 'ParentProcessId=4000') { return @(4001, 4002, 4003, 4004 | ForEach-Object { [pscustomobject]@{ ProcessId = $_; CreationDate = $t0.AddSeconds(1) } }) }
                     return @()
                 }
                 function Get-ProcessIdentity { param([int]$ProcessId) Step-RsClock $script:RsOpCost; return [pscustomobject]@{ exists = $true; processId = $ProcessId; startEpochMs = 1 } }
@@ -5873,11 +5875,19 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
                 $script:QuietLease = $lease; $script:QuietLeaseWaiting = $null; $script:LeaseBatch = $null
                 $hasOnEach = (Get-Command Get-DescendantProcessIdentities).Parameters.ContainsKey('OnEach')
                 $slices = [System.Collections.Generic.List[object]]::new()
-                # Slice lengths (walk + 5 s wait): 70-90 s, the 90 s ones twice; 9 clock steps per walk (5 CIM queries, 4 identities).
+                # Slice lengths (walk + 5 s wait): 70-90 s, the 90 s ones twice. Clock steps per walk: 5 CIM queries (an agent before
+                # ULTRA-MAGNUS-AGENT-WALK-CREATION-ORDER-1 takes no parent start and also reads 4 identities: 9).
+                $walkArgs = @{ ParentProcessId = 4000 }
+                $opsPerWalk = 9.0
+                if ((Get-Command Get-DescendantProcessIdentities).Parameters.ContainsKey('ParentStartUtc')) {
+                    $walkArgs.ParentStartUtc = $t0
+                    $opsPerWalk = 5.0
+                }
+                if ($hasOnEach) { $walkArgs.OnEach = { Invoke-QuietLeaseRenewTick } }
                 foreach ($target in @(70, 90, 80, 75, 90, 85, 72, 88)) {
                     $sliceStart = Get-Date
-                    $script:RsOpCost = ($target - 5) / 9.0
-                    $walk = if ($hasOnEach) { @(Get-DescendantProcessIdentities -ParentProcessId 4000 -OnEach { Invoke-QuietLeaseRenewTick }) } else { @(Get-DescendantProcessIdentities -ParentProcessId 4000) }
+                    $script:RsOpCost = ($target - 5) / $opsPerWalk
+                    $walk = @(Get-DescendantProcessIdentities @walkArgs)
                     Invoke-QuietLeaseRenewTick
                     $gap = Get-QuietLeaseRenewOkGapSec -Lease $lease
                     Step-RsClock 5
