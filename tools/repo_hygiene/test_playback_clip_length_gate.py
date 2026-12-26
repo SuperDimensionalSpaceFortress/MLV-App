@@ -3474,6 +3474,92 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.sources = _load_play_sources()
 
+    def test_look_progress_cleanup_only_clears_its_own_status(self) -> None:
+        _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
+        for name in ("clearRefusedAutoNext", "maybeResumeAutoPlayNextAfterLookAssist", "clearLookAssistProgress"):
+            with self.subTest(method=name):
+                body = code.split(f"void MainWindow::{name}(", 1)[1].split("\n}", 1)[0]
+                self.assertIn("m_lookAssistProgressMessage.clear( statusBar() );", body)
+                self.assertNotIn("clearMessage(", body)
+        for name, text in (("scheduleAutoPlayNextClip", "msg"), ("updateLookAssistProgress", "message")):
+            body = code.split(f"void MainWindow::{name}(", 1)[1].split("\n}", 1)[0]
+            self.assertIn(f"m_lookAssistProgressMessage.show( statusBar(), {text} );", body)
+        self.assertIn("m_lookAssistProgressMessage.setPersistentNoticeProvider(", code)
+        resume = code.split("void MainWindow::maybeResumeAutoPlayNextAfterLookAssist(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("m_lookAssistProgressMessage.showTemporary(", resume)
+        self.assertNotIn("statusBar()->showMessage(", resume)
+
+    def test_new_visit_detaches_auto_next_before_grading_even_if_delivery_is_held(self) -> None:
+        _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
+        opened = code.split("void MainWindow::markClipOpenSucceeded( quint64 nextTicket )", 1)[1].split("\n}", 1)[0]
+        self.assertEqual(1, code.count("markClipOpenSucceeded();"))  # Fast Open cannot inherit a ticket
+        self.assertEqual(1, code.count("markClipOpenSucceeded( nextTicket );"))
+        self.assertIn("if( m_nextClipAdmission.rejectOnUnexpectedOpen( nextTicket ) )", opened)
+        self.assertLess(opened.index("++m_clipOpenGeneration;"), opened.index("rejectOnUnexpectedOpen( nextTicket )"))
+        self.assertLess(opened.index("rejectOnUnexpectedOpen( nextTicket )"), opened.index("clearRefusedAutoNext("))
+        clear = code.split("void MainWindow::clearRefusedAutoNext( const QString &reason )", 1)[1].split("\n}", 1)[0]
+        self.assertLess(clear.index("m_autoPlayNextWaitingForLookAssist = false;"),
+                        clear.index("hideAutoPlayNextFullscreenOverlay();"))
+        self.assertLess(clear.index("m_autoPlayNextPendingReceipt = nullptr;"),
+                        clear.index("hideAutoPlayNextFullscreenOverlay();"))
+        self.assertEqual(1, clear.count("recordAutomatedLookRefusal("))
+        schedule = code.split("void MainWindow::scheduleAutoPlayNextClip( void )", 1)[1].split("\n}", 1)[0]
+        self.assertNotIn("expectNextOpen", code)
+        self.assertLess(schedule.index("openNextVisibleClip( ticket );"),
+                        schedule.index("m_autoPlayNextWaitingForLookAssist = true;"))
+        manual = code.split("void MainWindow::on_actionNext_Clip_triggered()", 1)[1].split("\n}", 1)[0]
+        self.assertIn("openNextVisibleClip( 0 );", manual)
+        select = code.split("void MainWindow::openNextVisibleClip( quint64 nextTicket )", 1)[1].split("\n}", 1)[0]
+        self.assertIn(".data( ROLE_REALINDEX ).toInt(), nextTicket );", select)
+        editor = code.split("int MainWindow::showFileInEditor( int row, quint64 nextTicket )", 1)[1].split("\n}", 1)[0]
+        call = editor.index("openMlv( GET_CLIP( row )->getPath(), nextTicket );")
+        refusal = editor.index("if( nextTicket && m_nextClipAdmission.reject( nextTicket ) )")
+        self.assertLess(call, refusal)
+        cleanup = editor.index("clearRefusedAutoNext(")
+        self.assertLess(refusal, cleanup)
+        self.assertLess(cleanup, editor.index("if( plan.reopenOld ) showFileInEditor( oldActive );"))
+        self.assertLess(cleanup, editor.index("retryClipReopenAfterPrepAbort("))
+
+    def test_manual_sampling_survives_a_changed_cut_but_automation_requires_the_sampled_cut(self) -> None:
+        _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
+        start = code.index("const bool preparing = sampledDeadline")
+        delivery = " ".join(code[start:code.index("m_failedAutomatedLookGeneration", start)].split())
+        self.assertIn("preparing ? !curveMatchesPlaybackCut( result.curve, cutIn0, cutOut0, sampledAnchor )"
+                      " : !look_assist_lifecycle::savedCurveFitsClip( result.curve,", delivery)
+        self.assertIn("first != sampledFirst || last != sampledLast", code)
+
+    def test_auto_next_fallback_clears_both_curves_and_syncs_before_inline_completion(self) -> None:
+        _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
+        for receipt, count in (("activeReceipt", 2), ("receipt", 1)):
+            starts = code.split(f"m_lookAssistSafetyFallbackReceipts.insert( {receipt} );")[1:]
+            branches = [s.split("return;", 1)[0] for s in starts
+                        if f"{receipt}->setLookAssistGradeLanded( true );" in s[:600]]
+            self.assertEqual(len(branches), count)
+            for branch in branches:
+                with self.subTest(receipt=receipt, site=branch[:100]):
+                    notify = branch.index(f"maybeResumeAutoPlayNextAfterLookAssist( {receipt} );")
+                    self.assertLess(branch.index("m_activeDynamicLookCurve.keyframes.clear();"), notify)
+                    self.assertLess(branch.index(f"{receipt}->setLookAssistKeyframes( QString() );"), notify)
+                    self.assertLess(branch.index(f"syncLookAssistDerivedUiToReceipt( {receipt} );"), notify)
+
+    def test_auto_next_retains_saved_keys_before_applying_new_offsets_and_recording_proof(self) -> None:
+        _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
+        launch = code.index("const auto sampledTarget = automatedLookTarget();")
+        begin = code.index("m_dynamicLookAssistSampler.start(", launch)
+        self.assertIn("receipt->lookAssistKeyframes()", code[launch:begin])
+        self.assertIn("m_nextClipAdmission.pending()", code[launch:begin])
+        apply = code.index("look_assist_lifecycle::deliveryCurve(", begin)
+        store = code.index("ACTIVE_RECEIPT->setLookAssistKeyframes(", apply)
+        self.assertIn("m_nextClipAdmission.current( sampledTicket )", code[apply:store])
+        self.assertIn("m_activeDynamicLookReceipt == ACTIVE_RECEIPT", code[begin:apply])
+        self.assertIn("m_activeDynamicLookCurve.serialize() == ACTIVE_RECEIPT->lookAssistKeyframes()", code[begin:apply])
+        self.assertIn("dExp, dTemp, dTint, editedCurve", code[apply:store])
+        self.assertNotIn("landedCurve.applyManualOffset(", code[apply:store])
+        proof = code.index("m_completedLookSample = { sampledTarget", store)
+        self.assertIn("const QString acceptedDeliveredKeys = m_nextClipAdmission.current( sampledTicket )", code[store:proof])
+        self.assertIn("sampledAnchor, measuredKeys, acceptedDeliveredKeys", code[proof:proof+200])
+        self.assertIn("curve_source=%3", code[proof:proof+1200])
+
     def test_the_real_sources_are_clean(self) -> None:
         self.assertEqual(scan_app_play_sources(self.sources), [])
 
@@ -3590,6 +3676,45 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
                 self.assertIn(anchor, body)
                 mutated = self._mutated(anchor, "true /* mutated */", count=1)
                 self._assert_caught(mutated, "programmaticPlay must")
+
+    def test_both_refusals_must_exit_unconditionally(self) -> None:
+        for stmt, condition in (
+            ("reportPlayRefusal( site, verdict, lookReady );", "lookReady"),
+            ('recordAutomatedLookRefusal( site, QStringLiteral("LOOK_ASSIST_TIMEOUT") );', "!lookReady"),
+        ):
+            anchor = stmt + "\n        "
+            with self.subTest(stmt=stmt):
+                self._assert_caught(self._mutated(anchor + "return false;",
+                                    anchor + f"if( {condition} ) return false;"),
+                                    "programmaticPlay must exit")
+
+    def test_failed_readiness_cannot_be_ignored_or_reversed(self) -> None:
+        prefix = "const bool alreadyPlaying = ui->actionPlay->isChecked();\n    "
+        header = prefix + "if( !lookReady )"
+        check = "if( alreadyPlaying && verdict.ok )"
+        for old, new in ((header, prefix + "if( !lookReady && false )"),
+                         (header, prefix + "if( false ) if( !lookReady )"),
+                         (check, "verdict.ok = true; " + check),
+                         (check, "auto &alias = verdict.ok; alias = true; " + check)):
+            with self.subTest(new=new):
+                self._assert_caught(self._mutated(old, new),
+                                    "programmaticPlay must preserve the readiness result")
+
+    def test_refusal_cannot_be_cleared_before_admission(self) -> None:
+        anchor = "const bool alreadyPlaying = ui->actionPlay->isChecked();"
+        for write in ("lookReady = true;", "(lookReady) = true;",
+                      "bool &readyAlias = lookReady; readyAlias = true;"):
+            with self.subTest(write=write):
+                self._assert_caught(self._mutated(anchor, write + " " + anchor),
+                                    "programmaticPlay must preserve the readiness result")
+
+    def test_missing_or_unconditional_post_look_window_check_is_caught(self) -> None:
+        after = "if( lookReady ) verdict = checkPlayableWindow( site, requestedSeconds );"
+        for replacement in ("", "verdict = checkPlayableWindow( site, requestedSeconds );",
+                            "if( false ) { " + after + " }", "if( false ) " + after,
+                            "return false; " + after):
+            with self.subTest(replacement=replacement):
+                self._assert_caught(self._mutated(after, replacement), "programmaticPlay must contain")
 
     def test_mutation_disabling_the_ledger_guard_with_false_and_is_caught(self) -> None:
         # sol hardening: `false &&` used to leave the substring the old scan looked for.
@@ -4386,8 +4511,15 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
 
     def test_b2_the_play_window_is_timed_from_the_moment_play_has_started(self) -> None:
         _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
-        after_play = code[code.index('"gui-smoke-measured",'):]
-        self.assertIn("playbackClock.restart();", after_play[:2500])
+        # The paused window check uses this same site before grade preparation.
+        # Only the successful Play path can start the measurement clock.
+        trigger = 'if( !programmaticPlay( "gui-smoke-measured",'
+        self.assertEqual(code.count(trigger), 1)
+        after_play = code[code.index(trigger):][:2500]
+        checked = after_play.index("if( !ui->actionPlay->isChecked() )")
+        failure_end = after_play.index("}", checked)
+        self.assertIn("return 7;", after_play[checked:failure_end])
+        self.assertGreater(after_play.index("playbackClock.restart();"), failure_end)
 
     def test_b3_the_gate_measures_the_range_the_engine_plays(self) -> None:
         _, code = strip_cpp(self.sources[self.MAIN_WINDOW])

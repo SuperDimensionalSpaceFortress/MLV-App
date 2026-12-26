@@ -104,4 +104,60 @@ static inline bool receiptSanitizeClipLocalDualIsoState( ReceiptSettings *receip
     return changed;
 }
 
+/* True when the clip reports DISO_VALID with a usable (distinct) ISO pair.
+ * An equal ISO pair (e.g. EXPO 800 / DISO 800) reports DISO_VALID in
+ * llrawproc.c:9538 but cannot drive metadata-based reconstruction. */
+static inline bool receiptHasUsableDetectedDualIsoPair( mlvObject_t *mlvObject )
+{
+    if( !mlvObject || !mlvObject->llrawproc ) return false;
+    return llrpGetDualIsoValidity( mlvObject ) == DISO_VALID
+        && mlvObject->llrawproc->diso1 >= 100
+        && mlvObject->llrawproc->diso2 >= 100
+        && mlvObject->llrawproc->diso1 != mlvObject->llrawproc->diso2;
+}
+
+/* Batch rendered video only, after applyToMlv. A receipt with no calibration
+ * tags inherits the two UI auto sentinels. Toggling the correction sign twice
+ * leaves EV at zero. Forced clips have no usable ISO pair, so resolve auto
+ * fields from the frame histogram and preserve explicit, usable slider values. */
+static inline bool receiptPrepareForcedHqRender( ReceiptSettings *receipt, mlvObject_t *video )
+{
+    if( !receipt || !video || !video->llrawproc ) return false;
+    llrawprocObject_t *raw = video->llrawproc;
+    if( !raw->fix_raw || raw->diso_validity != DISO_FORCED || raw->dual_iso != DISO_20BIT )
+        return false;
+
+    const int ev = receipt->dualIsoEvCorrection();
+    const int black = receipt->dualIsoBlackDelta();
+    /* The full reconstruction accepts 0.5 through 6 stops. Zero black is valid. */
+    if( ev != 1 && ( ev > -100 || ev < -1200 ) ) return false;
+    if( black < -1 || black > 100 ) return false;
+    raw->diso_auto_correction = -2;
+    raw->diso_ev_correction = ev == 1 ? 1.0 : ev / 200.0;
+    raw->diso_black_delta = black;
+    return true;
+}
+
+enum ForcedHqFrameAction
+{
+    FORCED_HQ_FRAME_OK = 0,
+    FORCED_HQ_FRAME_WARN_UNREADABLE = 1,
+    FORCED_HQ_FRAME_STOP = 2
+};
+
+/* After getMlvProcessedFrame16 on a forced-HQ frame: a known-bad (placeholder,
+ * truncated, or corrupt) frame never reaches llrawproc, so its outcome stays
+ * UNKNOWN. Retain master behavior (write the frame with a warning) instead of
+ * deleting the whole render. Any real merge failure or healthy-frame UNKNOWN
+ * still stops before encoding. */
+static inline ForcedHqFrameAction receiptClassifyForcedHqFrameOutcome( int outcome,
+                                                                       int frameIsKnownBad )
+{
+    if( outcome == LLRP_DUAL_ISO_OUTCOME_APPLIED )
+        return FORCED_HQ_FRAME_OK;
+    if( outcome == LLRP_DUAL_ISO_OUTCOME_UNKNOWN && frameIsKnownBad )
+        return FORCED_HQ_FRAME_WARN_UNREADABLE;
+    return FORCED_HQ_FRAME_STOP;
+}
+
 #endif // RECEIPTSAFETY_H

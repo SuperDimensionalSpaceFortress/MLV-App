@@ -594,6 +594,91 @@ function Test-LaneQuoteLedLineIsMalformedValue {
     return ((Get-LaneBlankTrimmed -Text $Line.Substring($close + 1)).Length -eq 0)
 }
 
+# KEY-PUBLISH-GLUED-FENCE-1 (ledger QUEUED 2026-12-19T06:31:22Z). Two codex keys (#1127 luna r5 review-pr1127-luna-r5-20261219T0548Z,
+# #891 luna r4 review-pr891-luna-r4-20261123T0245Z) ended with the closing fence GLUED to the last json line ('}```', nothing after it). A glued
+# run is not a fence line, so the block stayed open to the end, its body '{...}```' failed the strict parse, and an APPROVE was booked
+# codex-no-verdict.
+# r2 (keys luna B1, opus B1, fable B1 on r1: the two readers did not share one fence grammar; r1 stripped a glued run for ANY open final fence --
+# tilde, any info string, any blank indentation -- while the publisher read only a backtick json opener and otherwise fell back to an EARLIER
+# block, so a final CHANGES_REQUESTED could become a counted APPROVE). THE GLUED-FENCE GRAMMAR G is defined ONCE, in the table
+# tools/coordination/testdata/glued-fence-grammar.json (byte-identical to the hub-tools copy publish_review_leg.py is tested against), and this
+# function implements it step for step as hub-tools publish_review_leg.py glued_fence_scan does:
+#   G0 not_glued: the answer does not end (after space/tab/CR/LF) with '}' + a run of 3+ backticks or 3+ tildes; every reader reads as before.
+#   G1 refuse bare-cr: a CR not followed by LF. Lines = Split-LaneJsonLines (CRLF / LF; no bare CR is left).
+#   G2 fence-ish line: after its prefix of characters that are not printable ASCII (0x21-0x7E) it starts with 3+ backticks or 3+ tildes; that
+#      prefix must be 0-3 U+0020 spaces, else refuse fence-indent (Get-LaneFenceMarker takes ANY blank prefix; G takes only what both agree on).
+#   G3 fence state from the FIRST line: outside a fence a fence-ish line opens one (any kind, length, info string); inside, a fence-ish line of
+#      the SAME character and at least the opening length closes it when only space/tab follow the run, is content when a printable ASCII
+#      character follows, and is refuse closer-tail otherwise (Get-LaneFenceMarker -Close trims every Unicode blank).
+#   G4 outside a fence, a line whose first printable ASCII character is '{', '[' or '"' is refuse top-level-json-like (the scan below treats a
+#      fence line inside an unfinished top-level value as content; G refuses every top-level json-like line instead of re-implementing that).
+#   G5 at the end a fence is still open (else refuse no-open-final-fence) and it is a BACKTICK fence whose info string is exactly 'json' (ordinal;
+#      space/tab may follow), else refuse final-fence-not-backtick-json: an open outer ````text / ~~~ / ```text fence is never a verdict block.
+#   G6 the last line of that fence that is not space/tab only ends (before space/tab) with '}' + a run of the OPENING character at least as long
+#      as the opening, else refuse glued-run.
+#   G7 body = the fence's lines after the opener, the last cut before the run, joined by LF; it starts (after JSON whitespace) with '{' (else
+#      body-not-object), holds at most 512 '{' plus '[' (else body-too-nested) and parses as one strict object (else body-unparsable). Accept.
+# Returns [pscustomobject]@{ state = 'not_glued'|'accept'|'refuse'; reason; body; startLine }. A refuse is FINAL (Get-LaneTerminalCandidate
+# returns 'none', so codex-no-verdict): an earlier block never stands in for an answer that ends glued.
+# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r7 (hub NARROW ruling): this reader is the PR's whole runtime change. Rule R0 of the table (how the key
+# FILE is decoded) is NOT applied by Invoke-Lane's harvest, which keeps the base Get-Content -Raw read (a UTF-16 / UTF-32 BOM file is decoded by
+# its BOM, adversary 527e0d56 A3); the receipt digest / write-back clause was re-filed as KEY-RECEIPT-DIGEST-AT-WRITE-1.
+function Get-LaneGluedPrintableStart {
+    param([AllowEmptyString()][AllowNull()][string]$Line)
+    if ([string]::IsNullOrEmpty($Line)) { return 0 }
+    $m = [regex]::Match($Line, '[\x21-\x7E]')
+    if ($m.Success) { return $m.Index }
+    return $Line.Length
+}
+
+function Get-LaneGluedFenceScan {
+    param([AllowEmptyString()][AllowNull()][string]$Answer)
+    if ([string]::IsNullOrEmpty($Answer) -or -not [regex]::IsMatch($Answer, '\}(`{3,}|~{3,})[ \t\r\n]*\z')) {
+        return [pscustomobject]@{ state = 'not_glued'; reason = $null; body = $null; startLine = -1 }
+    }
+    $refuse = { param([string]$Why) [pscustomobject]@{ state = 'refuse'; reason = $Why; body = $null; startLine = -1 } }
+    if ([regex]::IsMatch($Answer, '\r(?!\n)')) { return (& $refuse 'bare-cr') }
+    $lines = @(Split-LaneJsonLines -Text $Answer)
+    $openIdx = -1; $openCh = 0; $openLen = 0
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $ln = [string]$lines[$i]
+        $q = Get-LaneGluedPrintableStart -Line $ln
+        $rest = $ln.Substring($q)
+        $run = [regex]::Match($rest, '^(`{3,}|~{3,})')
+        if ($run.Success -and ($q -gt 3 -or $ln.Substring(0, $q).Replace(' ', '').Length -ne 0)) { return (& $refuse 'fence-indent') }
+        if ($openIdx -lt 0) {
+            if ($run.Success) { $openIdx = $i; $openCh = [int]$run.Value[0]; $openLen = $run.Value.Length; continue }
+            if ($rest.Length -gt 0 -and '{["'.IndexOf($rest[0]) -ge 0) { return (& $refuse 'top-level-json-like') }
+            continue
+        }
+        if ($run.Success -and [int]$run.Value[0] -eq $openCh -and $run.Value.Length -ge $openLen) {
+            $tail = $rest.Substring($run.Length)
+            if ($tail.Trim([char[]](32, 9)).Length -eq 0) { $openIdx = -1; $openCh = 0; $openLen = 0; continue }
+            if (-not [regex]::IsMatch($tail, '[\x21-\x7E]')) { return (& $refuse 'closer-tail') }
+        }
+    }
+    if ($openIdx -lt 0) { return (& $refuse 'no-open-final-fence') }
+    $opener = [string]$lines[$openIdx]
+    $info = $opener.Substring((Get-LaneGluedPrintableStart -Line $opener) + $openLen)
+    if ($openCh -ne 96 -or -not (Test-LaneOrdinalEqual -Value $info.TrimEnd([char[]](32, 9)) -Expected 'json')) { return (& $refuse 'final-fence-not-backtick-json') }
+    $k = $lines.Count - 1
+    while ($k -gt $openIdx -and ([string]$lines[$k]).Trim([char[]](32, 9)).Length -eq 0) { $k-- }
+    $last = if ($k -gt $openIdx) { ([string]$lines[$k]).TrimEnd([char[]](32, 9)) } else { '' }
+    $g = [regex]::Match($last, '(?<=\})(`+|~+)\z')
+    if (-not $g.Success -or [int]$g.Value[0] -ne $openCh -or $g.Value.Length -lt $openLen) { return (& $refuse 'glued-run') }
+    $keep = New-Object System.Collections.Generic.List[string]
+    for ($j = $openIdx + 1; $j -lt $k; $j++) { $keep.Add([string]$lines[$j]) }
+    $keep.Add($last.Substring(0, $g.Index))
+    $body = $keep -join "`n"
+    if (-not $body.TrimStart([char[]](32, 9, 10, 13)).StartsWith([char]'{')) { return (& $refuse 'body-not-object') }
+    if ([regex]::Matches($body, '[{\[]').Count -gt 512) { return (& $refuse 'body-too-nested') }
+    # r5 (H2): a run of 4301+ ASCII digits anywhere in the body is refused before the parse (Python json refuses an integer of more than 4300 digits,
+    # System.Text.Json accepts it); the same textual rule as hub-tools publish_review_leg.py, so the readers agree without comparing number parsers.
+    if ([regex]::IsMatch($body, '[0-9]{4301}')) { return (& $refuse 'body-digit-run') }
+    if ($null -eq (ConvertFrom-LaneJsonObject -Text $body)) { return (& $refuse 'body-unparsable') }
+    return [pscustomobject]@{ state = 'accept'; reason = $null; body = $body; startLine = $openIdx }
+}
+
 # Get-LaneTerminalCandidate: the ONE selector of an answer's terminal JSON candidate, by POSITION across
 # both forms (KERNEL-K4 r3, Dot items 1 and 3). The candidates are the fenced blocks and the unfenced
 # top-level values; the LAST one in the answer decides and an earlier one never stands in for it.
@@ -608,6 +693,9 @@ function Get-LaneTerminalCandidate {
     param([AllowEmptyString()][AllowNull()][string]$Answer)
     $none = [pscustomobject]@{ form = 'none'; text = $null; startLine = -1 }
     if ([string]::IsNullOrWhiteSpace($Answer)) { return $none }
+    # KEY-PUBLISH-GLUED-FENCE-1 r2: grammar G (Get-LaneGluedFenceScan) decides every answer that ends glued; its refuse is final.
+    $glued = Get-LaneGluedFenceScan -Answer $Answer
+    if ($glued.state -eq 'refuse') { return $none }
     $lines = @(Split-LaneJsonLines -Text $Answer)
     $inBlock = $false; $fenceChar = ''; $fenceLen = 0
     $cur = $null; $curStart = -1
@@ -644,7 +732,16 @@ function Get-LaneTerminalCandidate {
     # parse decides: a complete object whose closing fence the model dropped is a finished verdict (two REAL
     # complete codex receipts end that way), while truncated JSON, trailing prose, or a close of another
     # character or a shorter length (all of which stay in the body) fail the parse and are never a completion.
-    if ($inBlock) { return [pscustomobject]@{ form = 'fenced'; text = ($cur -join "`n"); startLine = $curStart } }
+    # KEY-PUBLISH-GLUED-FENCE-1 r2: an answer that ENDS glued was decided by grammar G at the top of this function. An accepted block is
+    # the candidate only when G's open fence is the very fence this scan left open (belt and braces: the two state machines agree on every
+    # input G does not refuse; any disagreement refuses); every other answer is read exactly as before.
+    if ($glued.state -eq 'accept') {
+        if ($inBlock -and $curStart -eq $glued.startLine) { return [pscustomobject]@{ form = 'fenced'; text = $glued.body; startLine = $curStart } }
+        return $none
+    }
+    if ($inBlock) {
+        return [pscustomobject]@{ form = 'fenced'; text = ($cur -join "`n"); startLine = $curStart }
+    }
     $firstTail = if ($null -eq $lastFence) { 0 } else { $lastFence.endLine + 1 }
     if ($firstTail -lt $lines.Count) {
         $tailText = ($lines[$firstTail..($lines.Count - 1)] -join "`n")

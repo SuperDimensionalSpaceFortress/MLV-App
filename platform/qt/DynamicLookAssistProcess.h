@@ -1,0 +1,923 @@
+#ifndef DYNAMIC_LOOK_ASSIST_PROCESS_H
+#define DYNAMIC_LOOK_ASSIST_PROCESS_H
+
+/* PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: the Keyframed Look Assist sampler in a child process of the player.
+ *
+ * Why: on Bachelor (CUDA AMaZE) the shadows/highlights blur upload stalled once per clip for 0.2-0.9 s in 14 of 17 runs
+ * whose sampler had run inside the player, and in 0 of 29 runs whose sampler had run in a child. What the graphics driver
+ * does with the sampler's work in its process is inferred from that, not observed.
+ *
+ * What: the child is this same executable, started by the sampler thread. It runs the same DynamicLookAssistSampler with the
+ * same job and sends the curve back, so the curve is the in-process one. Anything the child cannot take, or any failure,
+ * is reported as a reason and the caller samples in-process, once. Cancellation is not a failure. */
+
+#include "DynamicLookAssistDelivery.h"
+
+#ifdef Q_OS_WIN
+#include "AutomationSettings.h"
+#include "DynamicLookAssistSource.h"
+
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFileInfo>
+#include <QProcess>
+#include <QProcessEnvironment>
+#include <QThreadStorage>
+#include <QUuid>
+
+#include <array>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+
+// The limits are on silence, not on the whole job: a long clip may take as long as it needs while samples keep arriving.
+struct DynamicLookAssistProcessOptions
+{
+    int firstSampleMs = 120000;   // from launch to the first sampled frame (opening and indexing the clip)
+    int noProgressMs = 60000;     // from one sampled frame to the next, and from the last one to the exit
+    QString program;              // empty: this executable (tests name a missing one)
+};
+
+/* Those limits, as the player applies them at each look: a sample or an exit counts from when it was seen, and one that is
+ * first seen at or after its limit came too late. */
+class DynamicLookAssistSilence
+{
+public:
+    DynamicLookAssistSilence(int firstSampleMs, int noProgressMs) : m_firstMs(firstSampleMs), m_nextMs(noProgressMs) {}
+
+    // now, here and below: ms since the launch. How long the next wait may be: at most this long, and not past the limit.
+    int waitMs(qint64 now, int most) const { return int(qBound(qint64(0), left(now), qint64(most))); }
+
+    // The reason to give up, or nothing. Asked before anything that was read by now is used, so that nothing late counts.
+    QString late(qint64 now) const
+    {
+        if (left(now) > 0) return {};
+        return m_records ? QStringLiteral("no_progress_timeout") : QStringLiteral("first_sample_timeout");
+    }
+
+    // records: the samples read by now, in time.
+    void seen(qint64 now, quint32 records)
+    {
+        if (records == m_records) return;
+        m_records = records;
+        m_since = now;
+    }
+
+private:
+    qint64 left(qint64 now) const { return (m_records ? m_nextMs : m_firstMs) - (now - m_since); }
+
+    const int m_firstMs;
+    const int m_nextMs;
+    qint64 m_since = 0;
+    quint32 m_records = 0;
+};
+
+class DynamicLookAssistProcess
+{
+    using Request = DynamicLookAssistRequest;
+    using Delivery = DynamicLookAssistDelivery;
+    using Sampler = DynamicLookAssistSampler;
+    using Source = DynamicLookAssistSource;
+
+public:
+    using Options = DynamicLookAssistProcessOptions;
+    using Outcome = Sampler::IsolatedOutcome;
+
+    static QString option() { return QStringLiteral("--look-assist-sampler-child"); }
+
+    // The control arm: MLVAPP_LOOK_ASSIST_SAMPLER=inprocess keeps the sampler in the player. Any other value is the default.
+    static const char *modeSwitchName() { return "MLVAPP_LOOK_ASSIST_SAMPLER"; }
+
+    /* The child sampler for the clip the player has open; an empty function when the switch asks for the in-process one.
+     * openClip: that clip, with its processing object; read here only. openStamp: its stamp from when it was opened
+     * (SourceWriteGuard::openStamp). No file is touched here. */
+    static Sampler::IsolatedSampler childSampler(const mlvObject_t *openClip, const QByteArray &openStamp,
+                                                 Request::Writer writer, const Options &options = Options())
+    {
+        if (qgetenv(modeSwitchName()) == "inprocess") return {};
+        OpenClip clip;
+        clip.stamp = openStamp;
+        clip.read = std::make_shared<const ClipCopy>(*openClip);
+        clip.pixelMap = QString::asprintf("%x_%ix%i", openClip->IDNT.cameraModel, openClip->RAWI.raw_info.width,
+                                          openClip->RAWI.raw_info.height);
+        clip.focusPixels = llrpDetectFocusDotFixMode(const_cast<mlvObject_t *>(openClip));   // it only reads the clip's headers
+        return [clip, writer, options](const Sampler::Job &job, const std::function<bool()> &cancelled,
+                                       const Sampler::ProgressCallback &progress) {
+            return run(job, clip, writer, options, cancelled, progress);
+        };
+    }
+
+    /* In the child's main(), before anything opens a setting: its store is the empty folder run() made for it. False (and the
+     * process keeps the native store, so it must end) for any other folder. */
+    static bool useChildSettings()
+    {
+        const QString dir = qEnvironmentVariable("MLVAPP_AUTOMATION_SETTINGS_DIR");
+        const auto everything = QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot;
+        return QDir::isAbsolutePath(dir) && QDir(dir).exists() && QDir(dir).isEmpty(everything)
+            && automation_settings::isolate(dir) == dir;
+    }
+
+    /* The child's main(): one request from stdin, progress and the reply on the pipe it was given as stderr. False (and no
+     * reply) for any start that is not the player's own. */
+    static bool serve(QCoreApplication &app, DynamicLookAssistWorker::Parts parts, Request::Writer writer)
+    {
+        if (QCoreApplication::instance() != &app || app.inherits("QGuiApplication")
+            || QThread::currentThread() != app.thread() || app.thread()->loopLevel() || !parts || !writer)
+            return false;
+        SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);   // a crash ends it, with no dialog
+        const auto args = app.arguments();
+        if (args.size() != 3 || args.at(1) != option() || args.at(2).isEmpty()) return false;
+        const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+        BOOL contained = FALSE;
+        if (!IsProcessInJob(GetCurrentProcess(), nullptr, &contained) || !contained
+            || GetFileType(input) != FILE_TYPE_PIPE || GetFileType(GetStdHandle(STD_ERROR_HANDLE)) != FILE_TYPE_PIPE)
+            return false;
+        const Pipe output;
+        if (!output.handle) return false;
+        // Stage timing and debug-capture relay are intentionally out of scope for the sampler child
+        // (tracked separately under LOOK-ASSIST-CHILD-MEASUREMENT-RELAY-1): never touch player debug outputs.
+        qunsetenv("MLVAPP_PIPELINE_CAPTURE_DIR");
+        qunsetenv("DUALISO_DEBUG_SOURCE_SMOOTH_DIR");
+        qunsetenv("MLVAPP_STAGE_TIMING_FILE");
+        qunsetenv("MLVAPP_STAGE_TIMING");
+
+        QByteArray packet;
+        char chunk[4096];
+        for (;;)
+        {
+            DWORD count = 0;
+            if (!ReadFile(input, chunk, sizeof(chunk), &count, nullptr))
+            {
+                if (GetLastError() != ERROR_BROKEN_PIPE) return false;
+                break;
+            }
+            if (!count || packet.size() + int(count) > Request::maxBytes) return false;
+            packet.append(chunk, int(count));
+        }
+        const auto response = DynamicLookAssistWorker::sample(
+            app, packet, args.at(2), parts, writer, [&output](int completed, int total) {
+                output.send(DynamicLookAssistFrames::progress(completed, total));
+            });
+        return !response.isEmpty() && output.send(DynamicLookAssistFrames::reply(response));
+    }
+
+private:
+    // What Sampler::clipIndex() reads of an open clip. Only immutable indexed fields are copied (never live worker
+    // counters, mutable VIDF headers, or mutex state). The copy is quick, also for a clip with millions of frames; the
+    // digest is computed on the sampler thread.
+    struct ClipCopy
+    {
+        mlvObject_t clip = {};
+        std::vector<frame_index_t> frames;
+        std::vector<uint16_t> table;
+
+        explicit ClipCopy(const mlvObject_t &open)
+        {
+            clip.RAWI = open.RAWI;
+            clip.original_black_level = open.original_black_level;
+            clip.original_white_level = open.original_white_level;
+            clip.MLVI = open.MLVI;
+            clip.RAWC = open.RAWC;
+            clip.IDNT = open.IDNT;
+            clip.EXPO = open.EXPO;
+            clip.WBAL = open.WBAL;
+            clip.DISO = open.DISO;
+            clip.DARK = open.DARK;
+            clip.dark_frame_offset = open.dark_frame_offset;
+            clip.filenum = open.filenum;
+            clip.frames = open.frames;
+            if (open.video_index && open.frames > 0)
+            {
+                frames.assign(open.video_index, open.video_index + open.frames);
+                clip.video_index = frames.data();
+            }
+            if (open.linearise_lut)
+            {
+                table.assign(open.linearise_lut, open.linearise_lut + MLV_LINEARISE_LUT_ENTRIES);
+                clip.linearise_lut = table.data();
+            }
+        }
+        ClipCopy(const ClipCopy &) = delete;
+        ClipCopy &operator=(const ClipCopy &) = delete;
+    };
+
+    // The clip as the player has it open.
+    struct OpenClip
+    {
+        QByteArray stamp;
+        std::shared_ptr<const ClipCopy> read;
+        QString pixelMap;     // the name, without its suffix, by which the decoder looks for a pixel map (pixelproc.c)
+        int focusPixels = 0;  // the mode that a receipt with -1 gets for this clip, as in ReceiptApplier::applyToMlv
+    };
+
+    // One line of a launch on the player's stderr. Its tag is not the player's, so that no reader of the player's records counts it.
+    static void tell(const QString &launch, const QByteArray &text)
+    {
+        const QByteArray line = "[look-assist-sampler-timing] launch=" + launch.toLatin1() + ' ' + text + '\n';
+        std::fwrite(line.constData(), 1, size_t(line.size()), stderr);   // one call, so no other record lands inside it
+        std::fflush(stderr);
+    }
+
+    friend struct LookAssistTempFolderTestAccess;
+
+    /* Handle-based creation, identity capture, and recursive removal for a child's temporary folder.
+     *
+     * Creation uses NtCreateFile(FILE_CREATE) so the directory cannot already exist and its identity is read from the exact
+     * handle returned by creation (no path lookup gap). Removal opens the path with \\?\ prefix and without FILE_SHARE_DELETE,
+     * verifies the handle's identity (requiring both reads to succeed and match), enumerates children from that handle, opens
+     * every child relative to its parent handle via NtCreateFile(RootDirectory) without following reparse points, and deletes
+     * each entry and the folder by handle via FileDispositionInfoEx (falling back to FileDispositionInfo). */
+    struct TempFolder
+    {
+        struct DirId
+        {
+            bool ok = false;
+            bool hasWideId = false;
+            ULONGLONG wideVolume = 0;
+            std::array<BYTE, 16> wideFileId{};
+            DWORD volume = 0;
+            DWORD indexHigh = 0;
+            DWORD indexLow = 0;
+            QString volumeGuid;   // lowercase \\?\Volume{GUID} when available
+
+            bool matches(const DirId &other) const
+            {
+                if (!ok || !other.ok) return false;
+                if (hasWideId != other.hasWideId) return false;
+                if (volumeGuid != other.volumeGuid) return false;
+                if (hasWideId)
+                    return wideVolume == other.wideVolume && wideFileId == other.wideFileId;
+                return volume == other.volume && indexHigh == other.indexHigh && indexLow == other.indexLow;
+            }
+        };
+
+        struct NtUnicodeString
+        {
+            USHORT Length;
+            USHORT MaximumLength;
+            PWSTR Buffer;
+        };
+        struct NtObjectAttributes
+        {
+            ULONG Length;
+            HANDLE RootDirectory;
+            NtUnicodeString *ObjectName;
+            ULONG Attributes;
+            PVOID SecurityDescriptor;
+            PVOID SecurityQualityOfService;
+        };
+        struct NtIoStatusBlock
+        {
+            union {
+                LONG Status;
+                PVOID Pointer;
+            };
+            ULONG_PTR Information;
+        };
+        using NtCreateFileFn = LONG(NTAPI *)(PHANDLE, ACCESS_MASK, NtObjectAttributes *, NtIoStatusBlock *,
+                                             PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+
+        static NtCreateFileFn ntCreateFile()
+        {
+            static const NtCreateFileFn fn = [] {
+                const FARPROC raw = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile");
+                NtCreateFileFn resolved = nullptr;
+                std::memcpy(&resolved, &raw, sizeof(resolved));
+                return resolved;
+            }();
+            return fn;
+        }
+
+        static std::wstring extendedNativePath(const QString &path)
+        {
+            std::wstring native = QDir::toNativeSeparators(QDir::cleanPath(path)).toStdWString();
+            if (native.compare(0, 4, L"\\\\?\\") == 0) return native;
+            if (native.compare(0, 2, L"\\\\") == 0) return L"\\\\?\\UNC\\" + native.substr(2);
+            return L"\\\\?\\" + native;
+        }
+
+        static std::wstring ntPath(const QString &path)
+        {
+            std::wstring ext = extendedNativePath(path);
+            ext.replace(0, 4, L"\\??\\");
+            return ext;
+        }
+
+        static QString volumeGuidOf(HANDLE handle)
+        {
+            std::vector<wchar_t> buffer(512);
+            DWORD length = GetFinalPathNameByHandleW(handle, buffer.data(), DWORD(buffer.size()),
+                                                     FILE_NAME_NORMALIZED | VOLUME_NAME_GUID);
+            if (length >= buffer.size())
+            {
+                buffer.resize(size_t(length) + 1);
+                length = GetFinalPathNameByHandleW(handle, buffer.data(), DWORD(buffer.size()),
+                                                   FILE_NAME_NORMALIZED | VOLUME_NAME_GUID);
+            }
+            if (length == 0 || length >= buffer.size()) return {};
+            const QString finalPath = QString::fromWCharArray(buffer.data(), int(length));
+            static const QString prefix = QStringLiteral("\\\\?\\Volume{");
+            if (!finalPath.startsWith(prefix, Qt::CaseInsensitive)) return {};
+            const int close = finalPath.indexOf(QLatin1Char('}'), prefix.size());
+            if (close < 0 || (close + 1 < finalPath.size() && finalPath.at(close + 1) != QLatin1Char('\\'))) return {};
+            return finalPath.left(close + 1).toLower();
+        }
+
+        static DirId readDirId(HANDLE handle)
+        {
+            DirId id;
+            if (handle == INVALID_HANDLE_VALUE || !handle) return id;
+            BY_HANDLE_FILE_INFORMATION info = {};
+            if (!GetFileInformationByHandle(handle, &info)) return id;
+            if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                return id;
+            struct WideFileIdInfo
+            {
+                ULONGLONG VolumeSerialNumber;
+                BYTE FileId[16];
+            };
+            constexpr int kFileIdInfoClass = 18; // FileIdInfo (declared only for _WIN32_WINNT >= 0x0602)
+            WideFileIdInfo wide = {};
+            if (GetFileInformationByHandleEx(handle, static_cast<FILE_INFO_BY_HANDLE_CLASS>(kFileIdInfoClass), &wide, sizeof(wide)))
+            {
+                id.hasWideId = true;
+                id.wideVolume = wide.VolumeSerialNumber;
+                std::memcpy(id.wideFileId.data(), wide.FileId, sizeof(wide.FileId));
+            }
+            id.volumeGuid = volumeGuidOf(handle);
+            id.volume = info.dwVolumeSerialNumber;
+            id.indexHigh = info.nFileIndexHigh;
+            id.indexLow = info.nFileIndexLow;
+            id.ok = true;
+            return id;
+        }
+
+        static bool markDeleteByHandle(HANDLE handle)
+        {
+            struct DispositionInfoEx
+            {
+                DWORD Flags;
+            };
+            constexpr int kFileDispositionInfoExClass = 21; // FileDispositionInfoEx (Win10+)
+            constexpr DWORD kDelete = 0x00000001;
+            constexpr DWORD kPosixSemantics = 0x00000002;
+            DispositionInfoEx ex{kDelete | kPosixSemantics};
+            if (SetFileInformationByHandle(handle, static_cast<FILE_INFO_BY_HANDLE_CLASS>(kFileDispositionInfoExClass), &ex, sizeof(ex)))
+                return true;
+            FILE_DISPOSITION_INFO legacy = {};
+            legacy.DeleteFile = TRUE;
+            return SetFileInformationByHandle(handle, FileDispositionInfo, &legacy, sizeof(legacy)) != FALSE;
+        }
+
+        static bool createUnique(const QString &parentPath, QString &createdPath, DirId &createdId, HANDLE *outHandle = nullptr)
+        {
+            createdPath.clear();
+            createdId = {};
+            if (outHandle) *outHandle = INVALID_HANDLE_VALUE;
+            const NtCreateFileFn createFn = ntCreateFile();
+            if (!createFn) return false;
+            constexpr ULONG kObjCaseInsensitive = 0x00000040UL;
+            constexpr ULONG kFileCreate = 0x00000002UL;
+            constexpr ULONG kFileDirectoryFile = 0x00000001UL;
+            constexpr ULONG kFileSynchronousIoNonalert = 0x00000020UL;
+            constexpr ULONG kFileOpenReparsePoint = 0x00200000UL;
+            constexpr LONG kStatusObjectNameCollision = LONG(0xC0000035L);
+
+            const QString cleanParent = QDir::cleanPath(QDir::fromNativeSeparators(parentPath));
+            const QString prefix = cleanParent.endsWith(QLatin1Char('/')) ? cleanParent : cleanParent + QLatin1Char('/');
+            for (int attempt = 0; attempt < 64; ++attempt)
+            {
+                const QString candidate = prefix + QStringLiteral("MLVApp-")
+                    + QString::fromLatin1(QUuid::createUuid().toByteArray(QUuid::Id128).left(12));
+                std::wstring nt = ntPath(candidate);
+                const size_t byteLen = nt.size() * sizeof(wchar_t);
+                if (byteLen == 0 || byteLen >= 65534) return false;
+                NtUnicodeString name{USHORT(byteLen), USHORT(byteLen), nt.data()};
+                NtObjectAttributes oa{sizeof(oa), nullptr, &name, kObjCaseInsensitive, nullptr, nullptr};
+                NtIoStatusBlock iosb = {};
+                HANDLE handle = INVALID_HANDLE_VALUE;
+                // Omit FILE_SHARE_DELETE so no other process can rename or replace the directory while pinned.
+                const LONG status = createFn(&handle, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE, &oa, &iosb,
+                                             nullptr, FILE_ATTRIBUTE_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                             kFileCreate, kFileDirectoryFile | kFileOpenReparsePoint | kFileSynchronousIoNonalert,
+                                             nullptr, 0);
+                if (status == kStatusObjectNameCollision) continue;
+                if (status < 0 || handle == INVALID_HANDLE_VALUE || !handle) return false;
+                const DirId id = readDirId(handle);
+                if (!id.ok)
+                {
+                    markDeleteByHandle(handle);
+                    CloseHandle(handle);
+                    return false;
+                }
+                if (outHandle) *outHandle = handle;
+                else CloseHandle(handle);
+                createdPath = candidate;
+                createdId = id;
+                return true;
+            }
+            return false;
+        }
+
+        // Empties and marks for deletion a directory handle already verified to belong to this launch and pinned without FILE_SHARE_DELETE.
+        static bool removeByHandle(HANDLE dir)
+        {
+            const NtCreateFileFn createFn = ntCreateFile();
+            if (!createFn) return false;
+            constexpr ULONG kObjCaseInsensitive = 0x00000040UL;
+            constexpr ULONG kFileOpen = 0x00000001UL;
+            constexpr ULONG kFileDirectoryFile = 0x00000001UL;
+            constexpr ULONG kFileSynchronousIoNonalert = 0x00000020UL;
+            constexpr ULONG kFileOpenReparsePoint = 0x00200000UL;
+            constexpr LONG kStatusObjectNameNotFound = LONG(0xC0000034L);
+            constexpr LONG kStatusDeletePending = LONG(0xC0000056L);
+
+            struct ChildEntry
+            {
+                std::wstring name;
+                DWORD attrs;
+                LONGLONG fileId;
+            };
+            std::vector<ChildEntry> children;
+            std::vector<unsigned long long> buffer(8192); // 64 KiB, 8-byte aligned
+            for (;;)
+            {
+                const DWORD bufBytes = DWORD(buffer.size() * sizeof(unsigned long long));
+                if (!GetFileInformationByHandleEx(dir, FileIdBothDirectoryInfo, buffer.data(), bufBytes))
+                {
+                    const DWORD err = GetLastError();
+                    if (err == ERROR_NO_MORE_FILES) break;
+                    if (err == ERROR_MORE_DATA && bufBytes < 1024u * 1024u)
+                    {
+                        buffer.resize(buffer.size() * 2);
+                        continue;
+                    }
+                    return false;
+                }
+                DWORD offset = 0;
+                for (;;)
+                {
+                    const auto *entry = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO *>(
+                        reinterpret_cast<const char *>(buffer.data()) + offset);
+                    const size_t chars = entry->FileNameLength / sizeof(wchar_t);
+                    if (chars > 0)
+                    {
+                        std::wstring name(entry->FileName, chars);
+                        if (name != L"." && name != L"..")
+                            children.push_back({std::move(name), entry->FileAttributes, entry->FileId.QuadPart});
+                    }
+                    if (entry->NextEntryOffset == 0) break;
+                    offset += entry->NextEntryOffset;
+                }
+            }
+
+            bool allRemoved = true;
+            for (const ChildEntry &childEntry : children)
+            {
+                if (childEntry.name.empty() || childEntry.name == L"." || childEntry.name == L".."
+                    || childEntry.name.find_first_of(L"\\/:") != std::wstring::npos)
+                {
+                    allRemoved = false;
+                    continue;
+                }
+                std::wstring leaf = childEntry.name;
+                const size_t byteLen = leaf.size() * sizeof(wchar_t);
+                if (byteLen >= 65534)
+                {
+                    allRemoved = false;
+                    continue;
+                }
+                const bool isRealDir = (childEntry.attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+                    && (childEntry.attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+                const bool isReadOnly = (childEntry.attrs & FILE_ATTRIBUTE_READONLY) != 0;
+                const ACCESS_MASK access = FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE
+                    | (isRealDir ? FILE_LIST_DIRECTORY : 0)
+                    | (isReadOnly ? FILE_WRITE_ATTRIBUTES : 0);
+                const ULONG options = kFileOpenReparsePoint | kFileSynchronousIoNonalert
+                    | (isRealDir ? kFileDirectoryFile : 0);
+                NtUnicodeString name{USHORT(byteLen), USHORT(byteLen), leaf.data()};
+                NtObjectAttributes oa{sizeof(oa), dir, &name, kObjCaseInsensitive, nullptr, nullptr};
+                NtIoStatusBlock iosb = {};
+                HANDLE child = INVALID_HANDLE_VALUE;
+                const LONG status = createFn(&child, access, &oa, &iosb, nullptr, 0,
+                                             FILE_SHARE_READ | FILE_SHARE_WRITE, kFileOpen, options, nullptr, 0);
+                if (status == kStatusObjectNameNotFound || status == kStatusDeletePending) continue;
+                if (status < 0 || child == INVALID_HANDLE_VALUE || !child)
+                {
+                    allRemoved = false;
+                    continue;
+                }
+                BY_HANDLE_FILE_INFORMATION childInfo = {};
+                bool ok = false;
+                if (GetFileInformationByHandle(child, &childInfo))
+                {
+                    const LONGLONG actualFileId = LONGLONG((ULONGLONG(childInfo.nFileIndexHigh) << 32)
+                                                           | ULONGLONG(childInfo.nFileIndexLow));
+                    if (childEntry.fileId == 0 || actualFileId != childEntry.fileId)
+                    {
+                        CloseHandle(child);
+                        allRemoved = false;
+                        continue;
+                    }
+                    const bool actualRealDir = (childInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+                        && (childInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+                    if (actualRealDir)
+                    {
+                        ok = isRealDir && removeByHandle(child);
+                    }
+                    else
+                    {
+                        bool clearedReadOnly = false;
+                        if ((childInfo.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0 && isReadOnly)
+                        {
+                            // Never mutate a shared attribute on a hard-linked file (or when link count is unknown).
+                            FILE_STANDARD_INFO stdInfo = {};
+                            if (GetFileInformationByHandleEx(child, FileStandardInfo, &stdInfo, sizeof(stdInfo))
+                                && stdInfo.NumberOfLinks == 1)
+                            {
+                                FILE_BASIC_INFO basic = {};
+                                const DWORD attrs = childInfo.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY;
+                                basic.FileAttributes = attrs ? attrs : FILE_ATTRIBUTE_NORMAL;
+                                clearedReadOnly = SetFileInformationByHandle(child, FileBasicInfo, &basic, sizeof(basic)) != FALSE;
+                            }
+                        }
+                        ok = markDeleteByHandle(child);
+                        if (!ok && clearedReadOnly)
+                        {
+                            FILE_BASIC_INFO restore = {};
+                            restore.FileAttributes = childInfo.dwFileAttributes;
+                            SetFileInformationByHandle(child, FileBasicInfo, &restore, sizeof(restore));
+                        }
+                    }
+                }
+                CloseHandle(child);
+                if (!ok) allRemoved = false;
+            }
+            return allRemoved && markDeleteByHandle(dir);
+        }
+
+        // Whether nothing has that name anymore, or the original folder was removed by handle. Another folder is kept.
+        static bool removeIfMatches(const QString &path, const DirId &expected)
+        {
+            if (!expected.ok) return false;
+            const std::wstring native = extendedNativePath(path);
+            const HANDLE handle = CreateFileW(native.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+                                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                              FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (handle == INVALID_HANDLE_VALUE)
+            {
+                const DWORD err = GetLastError();
+                return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+            }
+            const bool match = readDirId(handle).matches(expected);
+            const bool removed = match && removeByHandle(handle);
+            CloseHandle(handle);
+            return removed;
+        }
+    };
+
+    /* The folders of this sampler thread's children that could not be removed, as when another program held a file in one. Each is
+     * tried again when a later child gets its folder, a few times, and once more when the thread ends: the sampler stops then, and
+     * Qt deletes this object on that thread. No try waits for anything. */
+    struct Leftovers
+    {
+        struct Folder
+        {
+            QString path, launch;
+            TempFolder::DirId id;   // of the folder that run() created; its name can be another folder's later
+            int tries = 3;
+            bool remove() const { return TempFolder::removeIfMatches(path, id); }
+        };
+        std::vector<Folder> folders;
+
+        static Leftovers &ofThisThread()
+        {
+            static QThreadStorage<Leftovers> all;
+            return all.localData();
+        }
+
+        void tryAgain()
+        {
+            for (auto folder = folders.begin(); folder != folders.end();)
+            {
+                const bool removed = folder->tries > 0 && folder->tries-- && folder->remove();
+                folder = removed ? folders.erase(folder) : folder + 1;
+            }
+        }
+
+        ~Leftovers()
+        {
+            for (const Folder &folder : folders)
+                if (!folder.remove())
+                    tell(folder.launch, "folder_not_removed path=" + QDir::toNativeSeparators(folder.path).toLocal8Bit());
+        }
+    };
+
+    // Removes the folder that run() made for one child while pinned from creation, or leaves that to Leftovers.
+    struct FolderRemoval
+    {
+        const Leftovers::Folder folder;
+        HANDLE pinnedHandle = INVALID_HANDLE_VALUE;
+        FolderRemoval(Leftovers::Folder f, HANDLE h) : folder(std::move(f)), pinnedHandle(h) {}
+        FolderRemoval(const FolderRemoval &) = delete;
+        FolderRemoval &operator=(const FolderRemoval &) = delete;
+        ~FolderRemoval()
+        {
+            bool removed = false;
+            if (pinnedHandle != INVALID_HANDLE_VALUE)
+            {
+                removed = TempFolder::readDirId(pinnedHandle).matches(folder.id)
+                    && TempFolder::removeByHandle(pinnedHandle);
+                CloseHandle(pinnedHandle);
+                pinnedHandle = INVALID_HANDLE_VALUE;
+            }
+            else
+            {
+                removed = folder.remove();
+            }
+            if (!removed) Leftovers::ofThisThread().folders.push_back(folder);
+        }
+    };
+
+    static Outcome fallback(const QString &reason)
+    {
+        Outcome outcome;
+        outcome.fallback = reason;
+        return outcome;
+    }
+
+    // Checks whether a pixel map may exist in the player's current folder without traversing junctions, symlinks,
+    // or network shares (before the child's silence timer starts). Any non-local cwd, reparse point, or non-absence
+    // error fails closed so the caller falls back in-process without blocking.
+    static bool pixelMapMayExist(const QString &fileName)
+    {
+        const DWORD needed = GetCurrentDirectoryW(0, nullptr);
+        if (!needed) return true;
+        std::vector<wchar_t> cwdBuf(needed);
+        const DWORD len = GetCurrentDirectoryW(needed, cwdBuf.data());
+        if (!len || len >= needed) return true;
+        const QString cwd = QDir::fromNativeSeparators(QString::fromWCharArray(cwdBuf.data(), int(len)));
+        if (!Source::localFolder(cwd)) return true;
+        const QString fullPath = (cwd.endsWith(QLatin1Char('/')) ? cwd : cwd + QLatin1Char('/')) + fileName;
+        const DWORD attrs = GetFileAttributesW(TempFolder::extendedNativePath(fullPath).c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES)
+        {
+            const DWORD err = GetLastError();
+            return err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND;
+        }
+        return true;
+    }
+
+    // On the sampler thread. A cancelled run returns an outcome with neither a curve nor a reason.
+    static Outcome run(const Sampler::Job &job, const OpenClip &open, Request::Writer writer, const Options &options,
+                       const std::function<bool()> &cancelled, const Sampler::ProgressCallback &progress)
+    {
+        const QByteArray &openStamp = open.stamp;
+        const auto *app = QCoreApplication::instance();
+        if (!app || QThread::currentThread() == app->thread()) return fallback(QStringLiteral("wrong_thread"));
+        if (cancelled()) return {};
+        if (!Source::supportedPath(job.clipPath)) return fallback(QStringLiteral("unsupported_clip"));
+        if (openStamp.isEmpty()) return fallback(QStringLiteral("no_open_stamp"));
+        // Before the clip's name is looked up, which could block for long when a folder on the way leads to a network share.
+        if (!Source::openedOnItsDrive(job.clipPath, openStamp)) return fallback(QStringLiteral("unsupported_clip"));
+        const Source::Hold clip(job.clipPath, openStamp);   // until the child is gone
+        if (!clip.direct()) return fallback(QStringLiteral("unsupported_clip"));
+        if (!clip.isTheOpenClip()) return fallback(QStringLiteral("clip_changed"));
+        if (!clip.held()) return fallback(QStringLiteral("clip_in_use"));
+        /* The other files the decoder would open by name, which nothing here holds. The dark frame: any name that
+         * ReceiptApplier would try. A pixel map: one in the current folder, where the player's decoder looks, and only when it
+         * would look there (llrawproc.c, pixelproc.c): with the raw fixes on, for a .fpm unless the focus pixels are off, for a
+         * .bpm only when the bad pixels come from a map. The folder can be on a share that hangs. The child has another current
+         * folder, an empty one, so none that comes later reaches it. */
+        ReceiptSettings receipt = job.receipt;
+        if (receipt.darkFrameFileName().endsWith(QStringLiteral("mlv"), Qt::CaseInsensitive))
+            return fallback(QStringLiteral("external_dark_frame"));
+        const int focusPixels = receipt.focusPixels() == -1 ? open.focusPixels : receipt.focusPixels();
+        if (receipt.rawFixesEnabled()
+            && ((focusPixels != 0 && pixelMapMayExist(open.pixelMap + QStringLiteral(".fpm")))
+                || (receipt.badPixels() == 3 && pixelMapMayExist(open.pixelMap + QStringLiteral(".bpm")))))
+            return fallback(QStringLiteral("pixel_map_file"));
+        const QByteArray openIndex = Sampler::clipIndex(&open.read->clip);
+
+        Request request;
+        request.job = job;
+        request.generation = job.generation;
+        request.nonce = QUuid::createUuid().toByteArray(QUuid::Id128);
+        const auto parts = Source::identity(openStamp);
+        const auto packet = request.encode(parts, writer);
+        if (packet.isEmpty()) return fallback(QStringLiteral("request_rejected"));
+
+        // The child's folder is made in the temporary one. On a share that could block for long, so the name is asked for here:
+        // QDir::tempPath() would already look the folder up.
+        wchar_t temp[MAX_PATH + 1];
+        const DWORD tempLength = GetTempPathW(MAX_PATH + 1, temp);
+        if (!tempLength || tempLength > MAX_PATH
+            || !Source::localFolder(QDir::fromNativeSeparators(QString::fromWCharArray(temp, int(tempLength)))))
+            return fallback(QStringLiteral("temp_not_local"));
+
+        // Declared in this order so the child is gone before its pinned folder is removed.
+        Leftovers::ofThisThread().tryAgain();
+        const QString tempPath = QDir::fromNativeSeparators(QString::fromWCharArray(temp, int(tempLength)));
+        QString settingsPath;
+        TempFolder::DirId settingsId;
+        HANDLE settingsHandle = INVALID_HANDLE_VALUE;
+        if (!TempFolder::createUnique(tempPath, settingsPath, settingsId, &settingsHandle))
+            return fallback(QStringLiteral("no_settings_dir"));
+        const QString launch = QStringLiteral("sampler_%1_").arg(QCoreApplication::applicationPid()) + QString::fromLatin1(request.nonce);
+        const FolderRemoval removal({settingsPath, launch, settingsId}, settingsHandle);
+        auto env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("MLVAPP_AUTOMATION_SETTINGS_DIR"), settingsPath);
+        // Optional stage-timing and debug-capture relay are tracked separately under LOOK-ASSIST-CHILD-MEASUREMENT-RELAY-1.
+        env.remove(QStringLiteral("MLVAPP_PIPELINE_CAPTURE_DIR"));
+        env.remove(QStringLiteral("DUALISO_DEBUG_SOURCE_SMOOTH_DIR"));
+        env.remove(QStringLiteral("MLVAPP_STAGE_TIMING_FILE"));
+        env.remove(QStringLiteral("MLVAPP_STAGE_TIMING"));
+        auto process = std::make_unique<QProcess>();
+        QProcess &child = *process;
+        JobObject jobObject;
+        const Teardown teardown{jobObject, process};
+        child.setProcessEnvironment(env);
+        child.setWorkingDirectory(settingsPath);
+        child.setProgram(options.program.isEmpty() ? QCoreApplication::applicationFilePath() : options.program);
+        child.setArguments({option(), job.clipPath});
+        child.setStandardOutputFile(QProcess::nullDevice());   // the decoder logs there
+        child.setReadChannel(QProcess::StandardError);
+        if (cancelled()) return {};
+        QElapsedTimer clock;
+        clock.start();
+        if (!jobObject.start(child)) return fallback(QStringLiteral("launch_failed"));
+        const qint64 pid = child.processId();
+
+        if (child.write(packet) != packet.size()) return fallback(QStringLiteral("request_not_sent"));
+        child.closeWriteChannel();
+        DynamicLookAssistFrames frames;
+        DynamicLookAssistSilence silence(options.firstSampleMs, options.noProgressMs);
+        for (;;)
+        {
+            if (cancelled()) return {};
+            if (child.state() != QProcess::NotRunning) child.waitForFinished(silence.waitMs(clock.elapsed(), 20));
+            const bool ended = child.state() == QProcess::NotRunning;   // read after this: an ended child has nothing more
+            const QByteArray bytes = child.readAllStandardError();
+            const qint64 now = clock.elapsed();
+            const QString late = silence.late(now);
+            if (!late.isEmpty()) return fallback(late);
+            if (!frames.feed(bytes, progress)) return fallback(QStringLiteral("bad_reply"));
+            silence.seen(now, frames.records());
+            if (ended) break;
+        }
+        if (cancelled()) return {};
+        if (child.exitStatus() != QProcess::NormalExit) return fallback(QStringLiteral("child_crashed"));
+        if (child.exitCode() != 0) return fallback(QStringLiteral("child_exit_%1").arg(child.exitCode()));
+        if (!frames.complete()) return fallback(QStringLiteral("bad_reply"));
+        // Neither the held segments, nor what the child found by name next to them: another segment, another .MAPP.
+        if (!clip.unchanged() || Delivery::clipIndexOf(frames.replyBytes()) != openIndex)
+            return fallback(QStringLiteral("clip_changed"));
+
+        Outcome outcome;
+        Delivery delivery(packet, pid, openIndex);
+        if (!delivery.take(frames.replyBytes(), request, parts, writer, outcome.curve, &outcome.allSamplesMeasured))
+            return fallback(QStringLiteral("bad_reply"));
+        if (cancelled()) return {};
+        return outcome;
+    }
+
+    /* The child's own copy of its reply pipe. Every other writer of stderr in the child (the decoder prints there on some
+     * Dual ISO clips) is sent to NUL, so only send() reaches the player. */
+    struct Pipe
+    {
+        HANDLE handle = nullptr;
+
+        Pipe()
+        {
+            const HANDLE self = GetCurrentProcess();
+            if (!DuplicateHandle(self, GetStdHandle(STD_ERROR_HANDLE), self, &handle, 0, FALSE, DUPLICATE_SAME_ACCESS))
+                handle = nullptr;
+            if (!handle) return;
+            if (!std::freopen("NUL", "w", stderr))
+            {
+                CloseHandle(handle);
+                handle = nullptr;
+                return;
+            }
+            SetStdHandle(STD_ERROR_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stderr))));
+        }
+        Pipe(const Pipe &) = delete;
+        Pipe &operator=(const Pipe &) = delete;
+        ~Pipe() { if (handle) CloseHandle(handle); }
+
+        bool send(const QByteArray &bytes) const
+        {
+            DWORD sent = 0;
+            return WriteFile(handle, bytes.constData(), DWORD(bytes.size()), &sent, nullptr) && sent == DWORD(bytes.size());
+        }
+    };
+
+    /* A kill-on-close job. The child joins it as it is created (as in BatchWorkerPool): assigning it afterwards would leave
+     * a moment in which a player that dies leaves the child behind. */
+    struct JobObject
+    {
+        HANDLE handle = nullptr;
+
+        JobObject() = default;
+        JobObject(const JobObject &) = delete;
+        JobObject &operator=(const JobObject &) = delete;
+        ~JobObject() { close(); }
+
+        void close()
+        {
+            if (handle) CloseHandle(handle);
+            handle = nullptr;
+        }
+
+        template <typename UpdateFn>
+        static bool configureChildAttributes(LPPROC_THREAD_ATTRIBUTE_LIST list, DWORD_PTR handleListAttribute,
+                                             HANDLE (&inherited)[3], UpdateFn &&updateFn,
+                                             STARTUPINFOEXW &startup, QProcess::CreateProcessArguments *a)
+        {
+            startup.StartupInfo = *a->startupInfo;
+            startup.StartupInfo.cb = sizeof(startup);
+            startup.StartupInfo.dwFlags |= STARTF_USESHOWWINDOW;
+            startup.StartupInfo.wShowWindow = SW_HIDE;
+            // Only the three standard handles: not the player's open clip, nor another process's pipes.
+            inherited[0] = startup.StartupInfo.hStdInput;
+            inherited[1] = startup.StartupInfo.hStdOutput;
+            inherited[2] = startup.StartupInfo.hStdError;
+            if (!updateFn(list, 0, handleListAttribute, inherited, sizeof(inherited), nullptr, nullptr))
+            {
+                // Fail closed so CreateProcessW cannot launch with a job-only attribute list.
+                a->inheritHandles = false;
+                a->applicationName = nullptr;
+                a->arguments = nullptr;
+                startup.lpAttributeList = nullptr;
+                a->startupInfo = &startup.StartupInfo;
+                a->flags |= EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW;
+                return false;
+            }
+            startup.lpAttributeList = list;
+            a->startupInfo = &startup.StartupInfo;
+            a->flags |= EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW;
+            return true;
+        }
+
+        bool start(QProcess &child)
+        {
+            handle = CreateJobObjectW(nullptr, nullptr);
+            if (!handle) return false;
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (!SetInformationJobObject(handle, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) return false;
+            SIZE_T size = 0;
+            InitializeProcThreadAttributeList(nullptr, 2, 0, &size);
+            if (!size) return false;
+            std::vector<char> storage(size);
+            auto list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+            if (!InitializeProcThreadAttributeList(list, 2, 0, &size)) return false;
+            // PROC_THREAD_ATTRIBUTE_JOB_LIST and PROC_THREAD_ATTRIBUTE_HANDLE_LIST, also for older MinGW headers.
+            constexpr DWORD_PTR jobListAttribute = 0x0002000D;
+            constexpr DWORD_PTR handleListAttribute = 0x00020002;
+            const bool ready = UpdateProcThreadAttribute(list, 0, jobListAttribute, &handle, sizeof(handle), nullptr, nullptr) != FALSE;
+            bool handleListReady = false;
+            if (ready)
+            {
+                STARTUPINFOEXW startup = {};
+                HANDLE inherited[3] = {};
+                child.setCreateProcessArgumentsModifier([&](QProcess::CreateProcessArguments *a) {
+                    handleListReady = configureChildAttributes(list, handleListAttribute, inherited,
+                                                               UpdateProcThreadAttribute, startup, a);
+                });
+                child.start();
+                child.setCreateProcessArgumentsModifier({});
+            }
+            DeleteProcThreadAttributeList(list);
+            return ready && handleListReady && child.state() == QProcess::Running && child.processId() > 0;
+        }
+    };
+
+    /* Every way out of run() ends the child and waits for it, but not without a limit: a child that Windows cannot end yet is
+     * left to it, because ~QProcess() would wait for ever (as in BatchWorkerPool). */
+    struct Teardown
+    {
+        JobObject &job;
+        std::unique_ptr<QProcess> &child;
+        ~Teardown()
+        {
+            job.close();
+            if (child->state() != QProcess::NotRunning && !child->waitForFinished(5000)
+                && child->state() != QProcess::NotRunning)
+            {
+                (void)child.release();
+            }
+        }
+    };
+};
+#endif // Q_OS_WIN
+#endif // DYNAMIC_LOOK_ASSIST_PROCESS_H
