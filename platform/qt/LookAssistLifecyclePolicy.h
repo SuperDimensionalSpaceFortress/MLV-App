@@ -461,11 +461,12 @@ inline bool calibrationRefreshMayStart( quint64 waitGeneration, quint64 currentG
 }
 
 // A click on Dynamic changes the mode and the grade together, or neither. A grade that depends on the mode is made again, which can
-// start only when no render is running. So that render is waited for first, and a click that cannot have it is taken back.
+// start only when no render is running, and a click to off resets the processing, which needs the same. So for both that render is
+// waited for first, and a click that cannot have it is taken back.
 template<class RenderIdle, class TakeBack, class Change, class Regrade>
-inline bool applyDynamicClick( bool regradeNeeded, RenderIdle renderIdle, TakeBack takeBack, Change change, Regrade regrade )
+inline bool applyDynamicClick( bool regradeNeeded, bool dynamicOn, RenderIdle renderIdle, TakeBack takeBack, Change change, Regrade regrade )
 {
-    if( regradeNeeded && !renderIdle() )
+    if( ( regradeNeeded || !dynamicOn ) && !renderIdle() )
     {
         takeBack();
         return false;
@@ -473,6 +474,24 @@ inline bool applyDynamicClick( bool regradeNeeded, RenderIdle renderIdle, TakeBa
     change();
     if( regradeNeeded ) regrade();
     return true;
+}
+
+// What a session file holds for a receipt. A click that makes a grade again puts the baseline on the sliders first. Until the new
+// grade lands, a stored baseline would make the file read as a graded one, so it says that there is none: when it is opened, those
+// sliders are the baseline and the clip is graded. At any other moment, or with a slider moved since, the receipt goes in as it is.
+template<class Receipt, class Owned>
+inline Receipt sessionReceipt( Receipt r, const Owned &owned )
+{
+    if( r.lookAssistRegradePending() && r.lookAssistEnabled() && r.lookAssistBaselineGradationCurve().isEmpty()
+     && r.exposure() == r.lookAssistBaselineExposure() && r.contrast() == r.lookAssistBaselineContrast()
+     && r.pivot() == r.lookAssistBaselinePivot() && r.temperature() == r.lookAssistBaselineTemperature()
+     && r.tint() == r.lookAssistBaselineTint() && r.vibrance() == r.lookAssistBaselineVibrance()
+     && r.shadows() == r.lookAssistBaselineShadows() && r.highlights() == r.lookAssistBaselineHighlights()
+     && ( owned.black || r.rawBlack() == r.lookAssistBaselineRawBlack() )
+     && ( owned.white || r.rawWhite() == r.lookAssistBaselineRawWhite() )
+     && r.chromaSmooth() == qBound( 0, r.lookAssistBaselineChromaSmooth(), 3 ) )
+        r.setLookAssistBaselineValid( false );
+    return r;
 }
 
 // The measurement of the picture after the look. Refused: the preparation had no time left for the render, or for its answer.

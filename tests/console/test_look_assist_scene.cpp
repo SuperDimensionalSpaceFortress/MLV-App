@@ -18,6 +18,7 @@
 
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/RawLevelsValidator.h"
+#include "../../src/batch/ReceiptLoader.h"
 #include "../../platform/qt/ExportReceiptClone.h"
 #include "../../platform/qt/LookAssistAnalysisCache.h"
 #include "../../platform/qt/DualIsoPatternMapping.h"
@@ -36,6 +37,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <memory>
 #include <vector>
@@ -6569,6 +6571,7 @@ TEST(LookAssistScene, ACalibrationRefreshStartsNothingAtOrAfterTheDeadline)
         "if( step == look_assist_lifecycle::RefreshStep::Drop ) return; "
         "if( step == look_assist_lifecycle::RefreshStep::Draw ) { markChanged(); timerFrameEvent(); return; }") ) );
     ASSERT_EQ( 1, src.count( QStringLiteral("look_assist_lifecycle::boundedRefreshStep( m_fileLoaded, mayStart(), busy );") ) );
+    ASSERT_EQ( 1, body.count( QStringLiteral("const bool busy = m_frameStillDrawing || m_lookAssistPump.sessionOpen() || m_dontDraw || m_inOpeningProcess || !m_exportQueue.empty();") ) );
     // Every other refresh is decided as before, and only the calibration wait gives a last moment.
     ASSERT_TRUE( body.contains( QStringLiteral(
         "else if( !m_fileLoaded || !m_frameChanged || m_lookAssistPump.sessionOpen() ) { return; } "
@@ -6636,9 +6639,9 @@ TEST(LookAssistScene, ACalibrationRefreshOfAWaitThatIsOverDrawsNothing)
         "isDynamicAutoCalibrationWaitActive() ? m_dynamicAutoCalibrationWaitGeneration : 0, waited(), waitBoundMs ); } ); return;") ) );
 }
 
-// A click on Dynamic whose grade has to be made again, while a render runs for each of these times: at 2000 ms and later the click is
-// taken back and nothing has changed, in both directions; before that the mode and the grade change together. A click that needs no new
-// grade waits for nothing here.
+// A click on Dynamic whose grade has to be made again, or that switches Dynamic off, while a render runs for each of these times: at
+// 2000 ms and later the click is taken back and nothing has changed; before that the mode and the grade change together. A click to on
+// that needs no new grade waits for nothing.
 TEST(LookAssistScene, ADynamicClickChangesTheModeAndTheGradeTogetherOrNeither)
 {
     struct Window
@@ -6656,19 +6659,21 @@ TEST(LookAssistScene, ADynamicClickChangesTheModeAndTheGradeTogetherOrNeither)
                 Window w;
                 w.flag = w.gradeOf = !checked;
                 w.box = checked;   // the click has already moved it
-                int waits = 0;
-                const bool applied = look_assist_lifecycle::applyDynamicClick( dependsOnMode,
+                int waits = 0, unbounded = 0;
+                const bool applied = look_assist_lifecycle::applyDynamicClick( dependsOnMode, checked,
                     [&] { ++waits; return busyMs < 2000; },
                     [&] { w.box = w.flag; },
                     [&] {
                         w.flag = checked;
                         w.curve.clear();
-                        if( !checked ) { w.processing = w.slider; ++w.refreshes; }
+                        // The window takes the render lock here, for as long as the render runs.
+                        if( !checked ) { unbounded += busyMs >= 2000; w.processing = w.slider; ++w.refreshes; }
                     },
                     [&] { w.marker = false; w.slider = checked ? 60 : 50; w.gradeOf = checked; ++w.refreshes; } );
-                const bool mayRefuse = dependsOnMode && busyMs >= 2000;
+                const bool mayRefuse = ( dependsOnMode || !checked ) && busyMs >= 2000;
+                ASSERT_EQ( 0, unbounded );
                 ASSERT_EQ( !mayRefuse, applied );
-                ASSERT_EQ( dependsOnMode ? 1 : 0, waits );
+                ASSERT_EQ( dependsOnMode || !checked ? 1 : 0, waits );
                 ASSERT_EQ( w.flag, w.box );
                 ASSERT_EQ( mayRefuse ? !checked : checked, w.flag );
                 if( dependsOnMode ) ASSERT_EQ( w.flag, w.gradeOf );   // no session can hold one mode with the grade of the other
@@ -6679,7 +6684,7 @@ TEST(LookAssistScene, ADynamicClickChangesTheModeAndTheGradeTogetherOrNeither)
                 refused += mayRefuse;
                 regraded += dependsOnMode && applied;
             }
-    ASSERT_TRUE( refused == 6 && regraded == 8 );
+    ASSERT_TRUE( refused == 9 && regraded == 8 );
 
     // Read only, because the window cannot be run here: what it puts into those four steps.
     const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
@@ -6688,16 +6693,18 @@ TEST(LookAssistScene, ADynamicClickChangesTheModeAndTheGradeTogetherOrNeither)
     ASSERT_TRUE( from > 0 && to > from );
     const QString click = src.mid( from, to - from );
     ASSERT_TRUE( click.contains( QStringLiteral(
-        "return automatedLookBudgetAvailable( kToggleDrainBoundMs ) "
-        "&& drainRenderAndPrepBoundedNoPump( kToggleDrainBoundMs, &waitedMs ) && automatedLookBudgetAvailable(); };") ) );
+        "return ( !dependsOnMode || automatedLookBudgetAvailable( kToggleDrainBoundMs ) ) "
+        "&& drainRenderAndPrepBoundedNoPump( kToggleDrainBoundMs, &waitedMs ) "
+        "&& ( !dependsOnMode || automatedLookBudgetAvailable() ); };") ) );
     const int takeBack = click.indexOf( QStringLiteral(
         "const QSignalBlocker blocker( ui->checkBoxLookAssistDynamic ); "
         "ui->checkBoxLookAssistDynamic->setChecked( ACTIVE_RECEIPT->lookAssistDynamic() );") );
     const int change = click.indexOf( QStringLiteral("const auto change = [this, checked]() { m_dynamicLookAssistSampler.cancel();") );
     const int regrade = click.indexOf( QStringLiteral("const auto regrade = [this]() {") );
     const int decided = click.indexOf( QStringLiteral(
-        "if( !look_assist_lifecycle::applyDynamicClick( dependsOnMode, renderIdle, takeBack, change, regrade ) "
+        "if( !look_assist_lifecycle::applyDynamicClick( dependsOnMode, checked, renderIdle, takeBack, change, regrade ) "
         "|| dependsOnMode || !checked ) return;") );
+    ASSERT_EQ( 1, src.count( QStringLiteral("look_assist_lifecycle::applyDynamicClick( dependsOnMode, checked, renderIdle, takeBack, change, regrade )") ) );
     ASSERT_TRUE( takeBack > 0 && change > takeBack && regrade > change && decided > regrade );
     const QString before = click.left( change ), changes = click.mid( change, regrade - change );
     for( const char *step : { "setLookAssistDynamic(", "keyframes.clear()", ".cancel();", "flavorChanged(", "setLookAssistKeyframes(" } )
@@ -6706,6 +6713,46 @@ TEST(LookAssistScene, ADynamicClickChangesTheModeAndTheGradeTogetherOrNeither)
     ASSERT_TRUE( changes.contains( QStringLiteral(
         "if( checked ) return; waitForRenderThreadIdleBeforeCoreMutation( \"look-assist-dynamic-off\" );") ) );
     ASSERT_TRUE( changes.contains( QStringLiteral("requestFrameRefresh( true, \"look-assist-dynamic-off\" ); };") ) );
+}
+
+// The same steps on a clock, for each millisecond that a render still runs, 1500 to 2500, and each kind of click. The wait looks at the
+// render until 2000 ms are over. The change to off then takes the render lock without a limit, so it must find the render over.
+TEST(LookAssistScene, AClickToOffNeverWaitsPastTheLimit)
+{
+    int refused = 0, changed = 0, longest = 0;
+    for( const bool checked : { false, true } )
+        for( const bool dependsOnMode : { false, true } )
+            for( int busyMs = 1500; busyMs <= 2500; ++busyMs )
+            {
+                int now = 0, takenBack = 0, changes = 0, regrades = 0;
+                const bool applied = look_assist_lifecycle::applyDynamicClick( dependsOnMode, checked,
+                    [&] { now = qMin( busyMs, 2000 ); return busyMs < 2000; },
+                    [&] { ++takenBack; },
+                    [&] { ++changes; if( !checked ) now = qMax( now, busyMs ); },
+                    [&] { ++regrades; } );
+                const bool waits = dependsOnMode || !checked;
+                const bool atLimit = waits && busyMs >= 2000;
+                ASSERT_TRUE( now <= 2000 );
+                ASSERT_EQ( waits ? qMin( busyMs, 2000 ) : 0, now );
+                ASSERT_EQ( !atLimit, applied );
+                ASSERT_EQ( atLimit ? 1 : 0, takenBack );
+                ASSERT_EQ( atLimit ? 0 : 1, changes );
+                ASSERT_EQ( dependsOnMode && !atLimit ? 1 : 0, regrades );
+                refused += atLimit;
+                changed += changes;
+                longest = qMax( longest, now );
+            }
+    ASSERT_TRUE( refused == 3 * 501 && changed == 4 * 1001 - 3 * 501 && longest == 2000 );
+    // The rows of the finding: to off, the grade does not depend on the mode; a render that never ends in time, and one of 100 ms.
+    for( const int busyMs : { 60000, 100 } )
+    {
+        int unbounded = 0, changes = 0, regrades = 0;
+        look_assist_lifecycle::applyDynamicClick( false, false, [&] { return busyMs < 2000; }, [] {},
+                                                  [&] { ++changes; unbounded += busyMs >= 2000; }, [&] { ++regrades; } );
+        ASSERT_EQ( busyMs == 100 ? 1 : 0, changes );
+        ASSERT_EQ( 0, unbounded );
+        ASSERT_EQ( 0, regrades );
+    }
 }
 
 // The time of an automated start ends between two measurements after the look. The merge base left the first one and its flag in place,
@@ -6737,7 +6784,136 @@ TEST(LookAssistScene, AMeasurementRefusedAtTheDeadlineKeepsTheEarlierOneWithDyna
         "LookAssistStats fresh; measurePostLook( 0, 0, &fresh ); "
         "return look_assist_lifecycle::takePostMeasurement( postRender, preset.dynamicLook, fresh, &postColorStats, &lastPostRendered ) "
         "&& postColorStats.median > 0.0") ) );
+    ASSERT_EQ( 1, src.count( QStringLiteral("look_assist_lifecycle::takePostMeasurement( postRender, preset.dynamicLook, fresh, &postColorStats, &lastPostRendered )") ) );
     ASSERT_EQ( 1, src.count( QStringLiteral("} ) ) return false; postRender = PostRender::Failed; if( !postRendered ) return false;") ) );
+}
+
+// A click that makes a grade again puts the baseline on the sliders first. A session saved before the new grade lands reads as not
+// graded, with those sliders as its baseline. At any other moment the file holds the receipt as it is.
+TEST(LookAssistScene, ASessionSavedDuringARegradeOpensAsNotGradedYet)
+{
+    // The elements of a session file that this can touch, by the rules of the window's writer, and the reader of batch.
+    const auto written = []( ReceiptSettings r ) {
+        QString xml = QStringLiteral("<receipt version=\"4\">\n");
+        const auto add = [&]( const char *name, const QString &value ) {
+            xml += QStringLiteral("<%1>%2</%1>\n").arg( QString::fromLatin1( name ), value );
+        };
+        add( "exposure", QString::number( r.exposure() ) );
+        add( "contrast", QString::number( r.contrast() ) );
+        add( "pivot", QString::number( r.pivot() ) );
+        add( "temperature", QString::number( r.temperature() ) );
+        add( "tint", QString::number( r.tint() ) );
+        add( "vibrance", QString::number( r.vibrance() ) );
+        add( "shadows", QString::number( r.shadows() ) );
+        add( "highlights", QString::number( r.highlights() ) );
+        add( "lookAssistEnabled", QString::number( r.lookAssistEnabled() ) );
+        if( look_assist_lifecycle::shouldWriteLookAssistFlavorElement( r.lookAssistFlavor(), r.lookAssistBaselineValid() ) )
+            add( "lookAssistFlavor", r.lookAssistFlavor() );
+        if( r.lookAssistDynamic() ) add( "lookAssistDynamic", QStringLiteral("1") );
+        add( "lookAssistBaselineValid", QString::number( r.lookAssistBaselineValid() ) );
+        add( "lookAssistBaselineExposure", QString::number( r.lookAssistBaselineExposure() ) );
+        add( "lookAssistBaselineTemperature", QString::number( r.lookAssistBaselineTemperature() ) );
+        if( !r.lookAssistBaselineGradationCurve().isEmpty() )
+            add( "lookAssistBaselineGradationCurve", r.lookAssistBaselineGradationCurve() );
+        add( "chromaSmooth", QString::number( r.chromaSmooth() ) );
+        add( "rawBlack", QString::number( r.rawBlack() ) );
+        add( "rawWhite", QString::number( r.rawWhite() ) );
+        return xml + QStringLiteral("</receipt>\n");
+    };
+    const auto saved = [&]( ReceiptSettings r ) {
+        return written( look_assist_lifecycle::sessionReceipt( r, rawlevels::levelsOwnership( &r ) ) );
+    };
+    // The moment after the click: the baseline is on the sliders and the new grade has not landed.
+    const auto clicked = []( const QString &flavor, bool dynamic ) {
+        ReceiptSettings r;
+        r.setExposure( 31 );          r.setLookAssistBaselineExposure( 31 );
+        r.setContrast( 5 );           r.setLookAssistBaselineContrast( 5 );
+        r.setPivot( 61 );             r.setLookAssistBaselinePivot( 61 );
+        r.setTemperature( 5400 );     r.setLookAssistBaselineTemperature( 5400 );
+        r.setTint( 3 );               r.setLookAssistBaselineTint( 3 );
+        r.setVibrance( 7 );           r.setLookAssistBaselineVibrance( 7 );
+        r.setShadows( 11 );           r.setLookAssistBaselineShadows( 11 );
+        r.setHighlights( -9 );        r.setLookAssistBaselineHighlights( -9 );
+        r.setRawBlack( 20480 );       r.setLookAssistBaselineRawBlack( 20480 );
+        r.setRawWhite( 15000 );       r.setLookAssistBaselineRawWhite( 15000 );
+        r.setChromaSmooth( 1 );       r.setLookAssistBaselineChromaSmooth( 1 );
+        r.setLookAssistEnabled( true );
+        r.setLookAssistFlavor( flavor );
+        r.setLookAssistDynamic( dynamic );
+        r.setLookAssistBaselineValid( true );
+        r.setLookAssistGradeLanded( false );
+        r.setLookAssistRegradePending( true );
+        return r;
+    };
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    int files = 0;
+    for( const QString &flavor : { QStringLiteral("classic"), QStringLiteral("cinematic") } )
+        for( const bool dynamic : { false, true } )
+        {
+            const QString path = dir.filePath( QStringLiteral("saved-%1.marxml").arg( ++files ) );
+            QFile file( path );
+            ASSERT_TRUE( file.open( QIODevice::WriteOnly ) );
+            file.write( saved( clicked( flavor, dynamic ) ).toUtf8() );
+            file.close();
+            ReceiptSettings read;
+            QString error;
+            ASSERT_TRUE( ReceiptLoader::loadFromFile( path, &read, &error ) );
+            ASSERT_TRUE( read.lookAssistEnabled() );
+            // The window's reader calls a grade landed when both are true (pinned below).
+            ASSERT_FALSE( read.lookAssistEnabled() && read.lookAssistBaselineValid() );
+            // What the open path makes the baseline of such a file: the sliders, which are the baseline of before the click.
+            ASSERT_TRUE( read.exposure() == 31 && read.contrast() == 5 && read.pivot() == 61 && read.temperature() == 5400
+                         && read.tint() == 3 && read.vibrance() == 7 && read.shadows() == 11 && read.highlights() == -9
+                         && read.rawBlack() == 20480 && read.rawWhite() == 15000 && read.chromaSmooth() == 1 );
+            ASSERT_EQ( flavor.toStdString(), read.lookAssistFlavor().toStdString() );
+            ASSERT_EQ( dynamic, read.lookAssistDynamic() );
+        }
+
+    // Every other moment: the same bytes as the receipt itself.
+    const auto same = [&]( const std::function<void( ReceiptSettings & )> &then ) {
+        ReceiptSettings r = clicked( QStringLiteral("classic"), true );
+        then( r );
+        return saved( r ) == written( r );
+    };
+    ASSERT_FALSE( same( []( ReceiptSettings & ) {} ) );
+    ASSERT_TRUE( same( []( ReceiptSettings &r ) { r.setExposure( 60 ); r.setLookAssistGradeLanded( true ); } ) );
+    ASSERT_TRUE( same( []( ReceiptSettings &r ) { r.setLookAssistGradeLanded( true ); } ) );   // a grade that is the baseline
+    ASSERT_TRUE( same( []( ReceiptSettings &r ) { r.setExposure( 60 ); r.setLookAssistGradeLanded( true ); r.setTint( 9 ); } ) );
+    ASSERT_TRUE( same( []( ReceiptSettings &r ) { r.setLookAssistEnabled( false ); } ) );
+    ASSERT_TRUE( same( []( ReceiptSettings &r ) { r.setLookAssistRegradePending( false ); } ) );   // just opened, or analysis refused
+    ASSERT_TRUE( same( []( ReceiptSettings &r ) { r.setLookAssistBaselineValid( false ); } ) );
+    ASSERT_TRUE( same( []( ReceiptSettings &r ) { r.setLookAssistBaselineGradationCurve( QStringLiteral("0;0;1;1;") ); } ) );
+    // A slider moved while the grade is being made: the user's, whichever it is.
+    ASSERT_TRUE( same( []( ReceiptSettings &r ) { r.setExposure( 32 ); } ) );
+    ASSERT_TRUE( same( []( ReceiptSettings &r ) { r.setContrast( 6 ); } ) );
+    ASSERT_TRUE( same( []( ReceiptSettings &r ) { r.setPivot( 62 ); } ) );
+    ASSERT_TRUE( same( []( ReceiptSettings &r ) { r.setTemperature( 5401 ); } ) );
+    ASSERT_TRUE( same( []( ReceiptSettings &r ) { r.setTint( 4 ); } ) );
+    ASSERT_TRUE( same( []( ReceiptSettings &r ) { r.setVibrance( 8 ); } ) );
+    ASSERT_TRUE( same( []( ReceiptSettings &r ) { r.setShadows( 12 ); } ) );
+    ASSERT_TRUE( same( []( ReceiptSettings &r ) { r.setHighlights( -8 ); } ) );
+    ASSERT_TRUE( same( []( ReceiptSettings &r ) { r.setChromaSmooth( 2 ); } ) );
+    ASSERT_TRUE( same( []( ReceiptSettings &r ) { r.setRawBlack( 20490 ); } ) );
+    ASSERT_TRUE( same( []( ReceiptSettings &r ) { r.setRawWhite( 15001 ); } ) );
+    // Levels that the user decided are not put back by the click, so they say nothing about it.
+    ASSERT_FALSE( same( []( ReceiptSettings &r ) { r.setRawLevelsSource( 2 ); r.setRawBlack( 20490 ); r.setRawWhite( 15001 ); } ) );
+
+    // Read only, because the window cannot be run here: only the session writer asks, and every such click passes the one line that marks.
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
+    const int from = src.indexOf( QStringLiteral("void MainWindow::saveSession(QString fileName)") );
+    const int to = src.indexOf( QStringLiteral("void MainWindow::resetReceiptWithDefault("), from );
+    ASSERT_TRUE( from > 0 && to > from );
+    const QString save = src.mid( from, to - from );
+    ASSERT_TRUE( save.contains( QStringLiteral(
+        "ReceiptSettings saved = look_assist_lifecycle::sessionReceipt( *GET_RECEIPT(i), rawlevels::levelsOwnership( GET_RECEIPT(i) ) ); "
+        "writeXmlElementsToFile( &xmlWriter, &saved );") ) );
+    ASSERT_EQ( 1, src.count( QStringLiteral("look_assist_lifecycle::sessionReceipt(") ) );
+    ASSERT_EQ( 1, src.count( QStringLiteral("setLookAssistRegradePending(") ) );
+    ASSERT_EQ( 1, src.count( QStringLiteral(
+        "if( !checked ) ACTIVE_RECEIPT->setLookAssistGradeLanded( false ); ACTIVE_RECEIPT->setLookAssistRegradePending( checked );") ) );
+    ASSERT_EQ( 1, src.count( QStringLiteral(
+        "receipt->setLookAssistGradeLanded( receipt->lookAssistEnabled() && receipt->lookAssistBaselineValid() );") ) );
 }
 
 // The Dual ISO calibration resets, with Dynamic off, against the rules of the merge base written out here. A negative method is the

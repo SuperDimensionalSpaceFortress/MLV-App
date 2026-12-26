@@ -19064,7 +19064,8 @@ void MainWindow::saveSession(QString fileName)
         xmlWriter.writeAttribute( "file", GET_CLIP(i)->getPath() );
         xmlWriter.writeAttribute( "relative", QDir( QFileInfo( fileName ).path() ).relativeFilePath( GET_CLIP(i)->getPath() ) );
         xmlWriter.writeAttribute( "mark", QString( "%1" ).arg( GET_RECEIPT(i)->mark() ) );
-        writeXmlElementsToFile( &xmlWriter, GET_RECEIPT(i) );
+        ReceiptSettings saved = look_assist_lifecycle::sessionReceipt( *GET_RECEIPT(i), rawlevels::levelsOwnership( GET_RECEIPT(i) ) );
+        writeXmlElementsToFile( &xmlWriter, &saved );
         xmlWriter.writeEndElement();
     }
     xmlWriter.writeEndElement();
@@ -43556,6 +43557,7 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
     m_lookAssistFallbackRetryAttemptedReceipts.remove( ACTIVE_RECEIPT );
     m_lookAssistFallbackRetryQueues.remove( ACTIVE_RECEIPT );
     if( !checked ) ACTIVE_RECEIPT->setLookAssistGradeLanded( false );
+    ACTIVE_RECEIPT->setLookAssistRegradePending( checked );   // until the new grade lands
     ++m_lookAssistDeferredGeneration;
     clearLookAssistPendingAfterPlay();
     ++m_lookLabelSlidersApplied;   // r18 (adversary r17 dc21c1c9 A1): the switch regrades, so the kept label reads the click (sameGrade)
@@ -43843,11 +43845,11 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
              || m_lookAssistDependsOnDynamic.value( ACTIVE_RECEIPT ) == lookAssistSliderState() );
     constexpr int kToggleDrainBoundMs = 2000;   // as for the Look Assist check box
     int waitedMs = 0;
-    const auto renderIdle = [&]()
+    const auto renderIdle = [&]()   // only a new grade uses the time of an automated preparation
     {
-        return automatedLookBudgetAvailable( kToggleDrainBoundMs )
+        return ( !dependsOnMode || automatedLookBudgetAvailable( kToggleDrainBoundMs ) )
             && drainRenderAndPrepBoundedNoPump( kToggleDrainBoundMs, &waitedMs )
-            && automatedLookBudgetAvailable();
+            && ( !dependsOnMode || automatedLookBudgetAvailable() );
     };
     const auto takeBack = [&]()
     {
@@ -43893,7 +43895,7 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
         const QScopedValueRollback<bool> idle( m_lookToggleRenderIdle, true );
         on_checkBoxLookAssistEnable_clicked( true );
     };
-    if( !look_assist_lifecycle::applyDynamicClick( dependsOnMode, renderIdle, takeBack, change, regrade )
+    if( !look_assist_lifecycle::applyDynamicClick( dependsOnMode, checked, renderIdle, takeBack, change, regrade )
      || dependsOnMode || !checked ) return;
 
     if( !export_receipt::shouldStartDynamicLookAssistOnToggle(
