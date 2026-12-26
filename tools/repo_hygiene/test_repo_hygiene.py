@@ -1765,11 +1765,11 @@ class RepoHygieneTests(unittest.TestCase):
 
         # adversary r4 A1: a missing `if:` (the implicit success() skips it behind a failed gate), a quoted
         # `"if":` key, and a constant-false condition are all skippable.
-        always_line = "    needs: windows-dispatch-order\n    if: ${{ always() }}\n    runs-on: windows-latest\n    timeout-minutes: 30"
+        always_line = f"    needs: windows-dispatch-order\n    if: ${{{{ always() }}}}\n{runs_on}    timeout-minutes: 30"
         for label, replacement in (
-            ("no if", "    needs: windows-dispatch-order\n    runs-on: windows-latest\n    timeout-minutes: 30"),
-            ("quoted false", '    needs: windows-dispatch-order\n    "if": ${{ false }}\n    runs-on: windows-latest\n    timeout-minutes: 30'),
-            ("plain false", "    needs: windows-dispatch-order\n    if: ${{ false }}\n    runs-on: windows-latest\n    timeout-minutes: 30"),
+            ("no if", f"    needs: windows-dispatch-order\n{runs_on}    timeout-minutes: 30"),
+            ("quoted false", f'    needs: windows-dispatch-order\n    "if": ${{{{ false }}}}\n{runs_on}    timeout-minutes: 30'),
+            ("plain false", f"    needs: windows-dispatch-order\n    if: ${{{{ false }}}}\n{runs_on}    timeout-minutes: 30"),
         ):
             with self.subTest(mutant=label):
                 mutated = workflow.replace(always_line, replacement)
