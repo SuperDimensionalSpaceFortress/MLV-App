@@ -744,7 +744,8 @@ TEST(LookAssistDynamicPipeline, OnlyTheCountsOfACompleteRunAreAccepted)
 }
 
 // A4 of the same review. The sampler asks directly before each frame it reads. From the first yes on it reads nothing, the anchor
-// that sets the target included, which used to be read before the first question.
+// that sets the target included, which used to be read before the first question. The file is wound back at the start and at the yes:
+// two reads of one frame end at the same place, so the place alone would not show the second one.
 TEST(LookAssistDynamicPipeline, NoFrameIsReadOnceTheSamplerIsStopped)
 {
     const QString clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
@@ -761,13 +762,14 @@ TEST(LookAssistDynamicPipeline, NoFrameIsReadOnceTheSamplerIsStopped)
         cfg.sampleIntervalSeconds = 0.01;
         LookAssistKeyframeCurve curve;
         int asked = 0;
-        const long before = std::ftell(mlv->file[0]);
+        std::rewind(mlv->file[0]);
         long stoppedAt = -1;
         const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
             mlv, proc, 0, 1, LookAssistKeyframe{1, 0, 5600, 0}, LookAssistWhiteBalanceBounds{2000, 10000, -100, 100}, 6, 1, cfg, &curve,
             [&]() {
                 if (++asked != last) return asked > last;
                 stoppedAt = std::ftell(mlv->file[0]);
+                std::rewind(mlv->file[0]);
                 return true;
             });
         const long after = std::ftell(mlv->file[0]);
@@ -780,8 +782,8 @@ TEST(LookAssistDynamicPipeline, NoFrameIsReadOnceTheSamplerIsStopped)
             continue;
         }
         ASSERT_TRUE(curve.isEmpty());
-        ASSERT_EQ(stoppedAt, after);
-        if (last == 1) ASSERT_EQ(before, after);
+        ASSERT_EQ(last == 1, stoppedAt == 0);   // nothing is read before the first question, and something before each later one
+        ASSERT_EQ(0L, after);
     }
     ASSERT_TRUE(complete >= 3);   // the anchor and the two samples, at least
 }

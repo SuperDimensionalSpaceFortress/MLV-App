@@ -2034,9 +2034,9 @@ TEST(LookAssistSamplerProcess, ALateSampleAndALateReplyAreNotAccepted)
     {
         const ScopedEnv child(childModeName, mode);
         int looks = 0, counted = 0;
-        // The third query is the first one of the wait: the two before it precede the launch.
+        // The fifth query is the first one of the wait: the four before it precede the launch.
         const auto outcome = outcomeOf(childFor(path, options), clipJob(path, 2, 1),
-                                       [&] { if (++looks == 3) QThread::msleep(5000); return false; },
+                                       [&] { if (++looks == 5) QThread::msleep(5000); return false; },
                                        [&](int, int) { ++counted; });
         ASSERT_EQ(0, counted);   // nor does a late sample move the "Keyframing Look (n/m)" counter
         ASSERT_TRUE(outcome.curve.isEmpty());

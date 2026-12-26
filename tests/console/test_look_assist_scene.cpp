@@ -6467,7 +6467,8 @@ TEST(LookAssistScene, ACalibrationPreviewAfterThePreparationEndedRestartsNothing
 }
 
 // A4 of the review of dcf2bd72. The wait asks for its render, and starts its timer, some time after it read the deadline. For every
-// deadline and every such delay around it: something is started only before the deadline, and its timer never runs past it.
+// deadline and every such delay around it: something is started only before the deadline. The timer starts no work, it refuses the
+// request, so it ends at the limit of the wait or less than one millisecond later: sooner, and it would have to be started again.
 TEST(LookAssistScene, ACalibrationWaitStartsNothingAtOrAfterTheDeadline)
 {
     using namespace look_assist_lifecycle;
@@ -6490,7 +6491,10 @@ TEST(LookAssistScene, ACalibrationWaitStartsNothingAtOrAfterTheDeadline)
             ASSERT_TRUE( left >= 0 && left <= waitBound );
             if( left > 0 )
             {
-                ASSERT_TRUE( now < end && now + std::chrono::milliseconds( left ) <= end );
+                const Clock::time_point limit = begin + std::chrono::milliseconds( waitBound );
+                const Clock::time_point fires = now + std::chrono::milliseconds( left );
+                ASSERT_TRUE( now < end && limit <= end );
+                ASSERT_TRUE( fires >= limit && fires < limit + std::chrono::milliseconds( 1 ) );
                 ++started;
             }
             else refused += now >= end;
