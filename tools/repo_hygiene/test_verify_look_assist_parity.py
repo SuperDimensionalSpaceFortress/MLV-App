@@ -634,6 +634,18 @@ class LookAssistParityTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.check_export(self.gui, log.replace(old, new, 1), [self.report], complete=True)
 
+    def test_windows_relative_names_stop_at_the_drive_root(self):
+        body, row = self.log.rsplit(" render ", 1)
+        rel = "../../Day/sample.MLV"
+        record = dict(json.loads(row), open_path=rel, working_directory="C:/Run")
+        log = self.capture(self.gui, body + " render " + json.dumps(record))
+        log = log.replace("input=C:/Day/sample.MLV", "input=" + rel, 1)
+        log = log.replace("output=C:/out/sample.mp4", "output=../../../out/sample.mp4", 1)
+        self.check_export(self.gui, log, [self.report], complete=True)
+        for wrong in ("../../Other/sample.MLV", "../../day/sample.MLV"):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                self.check_export(self.gui, log.replace(rel, wrong), [self.report], complete=True)
+
     def test_relative_decoder_paths_with_markers(self):
         relative = "Day\n[BATCH] DONE archive/sample.MLV"
         source, dest = "/tmp/" + relative, "/private/sample.mp4"

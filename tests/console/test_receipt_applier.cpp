@@ -98,7 +98,7 @@ TEST(ReceiptApplier, CutInRegradesTheActiveManualDualIsoReceipt)
     ASSERT_TRUE(set >= 0 && clear > set && toggle > clear);
     ASSERT_TRUE(cut.contains("generation != m_lookAssistDeferredGeneration"));
     ASSERT_TRUE(cut.contains("serial != m_lookAssistManualEditSerial"));
-    ASSERT_TRUE(cut.contains("target.matches( automatedLookTarget() )"));
+    ASSERT_TRUE(cut.contains("target.acceptsCutRefresh( automatedLookTarget() )"));
     ASSERT_TRUE(cut.contains("!drainRenderAndPrepBoundedNoPump( 1, nullptr )"));
     ASSERT_TRUE(cut.indexOf("retry->start();") < toggle);
     ASSERT_TRUE(cut.indexOf("if( generation == m_lookAssistDeferredGeneration ) retry->start();", toggle) > toggle);

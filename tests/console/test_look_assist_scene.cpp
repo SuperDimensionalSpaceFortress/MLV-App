@@ -7553,6 +7553,19 @@ TEST(LookAssistScene, AutomatedPlayRequiresTheSameVisitAndEffectiveMode)
     ASSERT_FALSE( single.isDynamic() );
 }
 
+TEST(LookAssistScene, BusyCutRefreshSurvivesTurningDynamicOffBeforeRetry)
+{
+    using look_assist_lifecycle::LookTarget;
+    int receipt = 0, other = 1;
+    const LookTarget atCut{ 7, &receipt, true, true };
+    const LookTarget afterOff{ 7, &receipt, true, false };
+    ASSERT_FALSE( atCut.matches( afterOff ) );
+    ASSERT_TRUE( atCut.acceptsCutRefresh( afterOff ) );
+    ASSERT_FALSE( atCut.acceptsCutRefresh( LookTarget{ 8, &receipt, true, false } ) );
+    ASSERT_FALSE( atCut.acceptsCutRefresh( LookTarget{ 7, &other, true, false } ) );
+    ASSERT_FALSE( atCut.acceptsCutRefresh( LookTarget{ 7, &receipt, false, false } ) );
+}
+
 TEST(LookAssistScene, ManualCutEditRetainsKeysWithoutCertifyingAnotherCut)
 {
     using namespace look_assist_lifecycle;

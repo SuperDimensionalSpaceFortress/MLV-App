@@ -35,6 +35,7 @@
 #endif
 
 #include "dng.h"
+#include "../mlv/analysis_io.h"
 #include "dng_tag_codes.h"
 #include "dng_tag_types.h"
 #include "dng_tag_values.h"
@@ -2473,6 +2474,7 @@ int dng_decompress_image(uint16_t * output_buffer, size_t output_buffer_capacity
     lj92 decoder_object;
 
     const uint32_t expected_bpp = bpp;
+    if (mlvAnalysisStopped()) return LJ92_ERROR_CORRUPT;
     int ret = lj92_open(&decoder_object, (uint8_t*)input_buffer, input_buffer_size, &width, &height, &decoded_bpp, &components);
     if(ret != LJ92_ERROR_NONE)
     {
@@ -2500,6 +2502,7 @@ int dng_decompress_image(uint16_t * output_buffer, size_t output_buffer_capacity
         ret = LJ92_ERROR_CORRUPT;
     }
     if (ret == LJ92_ERROR_NONE) {
+        if (mlvAnalysisStopped()) { lj92_close(decoder_object); return LJ92_ERROR_CORRUPT; }
         ret = lj92_decode(decoder_object, output_buffer, (int)expected_pixels, 0, NULL, 0);
     }
     if(ret != LJ92_ERROR_NONE)

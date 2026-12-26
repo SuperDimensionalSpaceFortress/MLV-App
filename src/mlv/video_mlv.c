@@ -12762,42 +12762,46 @@ int saveMlvAVFrame(mlvObject_t * video, FILE * output_mlv, int export_audio, int
 int openMcrawClip(mlvObject_t * video, char * mcrawPath, int open_mode, char * error_message)
 {
     video->is_preview_open = (open_mode == MLV_OPEN_PREVIEW) ? 1 : 0;
+    if (mlvAnalysisStopped()) return MLV_ERR_IO;
     video->path = malloc( strlen(mcrawPath) + 1 );
+    if (!video->path) return MLV_ERR_OPEN;
     memcpy(video->path, mcrawPath, strlen(mcrawPath));
     video->path[strlen(mcrawPath)] = 0x0;
 
     mr_ctx_t *ctx = mr_decoder_new(0);
+    if (!ctx) return MLV_ERR_OPEN;
 
     int res = mr_decoder_open(ctx, mcrawPath);
 
-    if (res == 0) {
+    if (res == 0 && !mlvAnalysisStopped()) {
         res = mr_decoder_parse(ctx);
     }
 
-    if (res != 0)
+    if (res != 0 || mlvAnalysisStopped())
     {
+        mr_decoder_close(ctx);
+        mr_decoder_free(ctx);
         sprintf(error_message, "Could not open file:  %s", video->path);
         DEBUG( printf("\n%s\n", error_message); )
         return MLV_ERR_OPEN; // can not open file
     }
 
+    /* Transfer the stream only after its mutex is ready. The video
+     * owns it through any later cancellation, just like an MLV chunk. */
     FILE **files = malloc(sizeof(FILE*));
+    pthread_mutex_t *mutex = malloc(sizeof(*mutex));
+    if (!files || !mutex || pthread_mutex_init(mutex, NULL) != 0)
+    {
+        free(mutex);
+        free(files);
+        mr_decoder_close(ctx);
+        mr_decoder_free(ctx);
+        return MLV_ERR_OPEN;
+    }
     files[0] = mr_get_file_handle(ctx);
     video->file = files;
-
-
-    /* Mutexes for every file */
-    video->main_file_mutex = calloc(sizeof(pthread_mutex_t), 1);
-    pthread_mutex_init(video->main_file_mutex, NULL);
-
-    /* In preview mode we don't need to waste time on audio loading from MAPP */
-    if (open_mode != MLV_OPEN_PREVIEW)
-    {
-        // DEBUG DEBUG DEBUG DEBUG DEBUG DEBUG DEBUG DEBUG DEBUG DEBUG DEBUG DEBUG DEBUG DEBUG DEBUG DEBUG DEBUG DEBUG DEBUG
-        //if (!load_mapp(video)) {
-        //    goto short_cut;
-        //}
-    }
+    video->main_file_mutex = mutex;
+    video->filenum = 1;
 
     int64_t video_index_max = mr_get_frame_count(ctx);
 
@@ -12812,6 +12816,11 @@ int openMcrawClip(mlvObject_t * video, char * mcrawPath, int open_mode, char * e
     video->audios      = mr_get_audio_packet_count(ctx);
     video->audio_index = (frame_index_t *)calloc(video->audios, sizeof(frame_index_t));
 
+    if (!video->video_index || (video->audios && !video->audio_index))
+    {
+        mr_decoder_free(ctx);
+        return MLV_ERR_OPEN;
+    }
     mr_buffer_offset_t *offsets = mr_get_index(ctx);
 
     for (int64_t i = 0; i < video->frames; i++)
@@ -12928,6 +12937,7 @@ int openMcrawClip(mlvObject_t * video, char * mcrawPath, int open_mode, char * e
     video->EXPO.shutterValue     = mr_get_exposure_time(ctx) / 1000;
 
     time_t t = mr_get_timestamp(ctx) / 1000;
+    mr_decoder_free(ctx);
     struct tm tm = *localtime(&t);
 
     memcpy(&video->RTCI.blockType, "RTCI", 4);
@@ -12950,14 +12960,16 @@ int openMcrawClip(mlvObject_t * video, char * mcrawPath, int open_mode, char * e
     /* Reads MLV audio into buffer (video->audio_data) and sync it,
      * set full audio buffer size (video->audio_buffer_size) and
      * aligned usable audio data size (video->audio_size) */
+    if (mlvAnalysisStopped()) return MLV_ERR_IO;
     readMlvAudioData(video);
+    if (mlvAnalysisStopped()) return MLV_ERR_IO;
 
     /* Save mapp file if this feature is on */
     if (open_mode == MLV_OPEN_MAPP && !mlvLookAssistEvidenceEnabled())  {
        save_mapp(video);
     }
 
-short_cut:
+    if (mlvAnalysisStopped()) return MLV_ERR_IO;
 
     /* Set imaginary lossless bit depth */
     setMlvLosslessBpp(video);
@@ -12989,7 +13001,7 @@ short_cut:
 
     isMlvActive(video) = 5;
     const int cache_was_enabled = !mlvCacheShouldStop(video);
-    if (cache_was_enabled && (open_mode != MLV_OPEN_PREVIEW))
+    if (!analysis_budget.stop && cache_was_enabled && (open_mode != MLV_OPEN_PREVIEW))
     {
         mlvCacheSetStop(video, 1);
         setMlvRawCacheLimitMegaBytes(video, getMlvRawCacheLimitMegaBytes(video));
@@ -13033,8 +13045,9 @@ int openDngFolderClip(mlvObject_t * video, char * dirPath, int open_mode, char *
         snprintf(error_message, 256, "Out of memory opening DNG folder:  %.200s", video->path);
         return MLV_ERR_OPEN;
     }
-    if (dng_sequence_open(dirPath, seq) != 0 || !seq->info.valid)
+    if (dng_sequence_open(dirPath, seq) != 0 || !seq->info.valid || mlvAnalysisStopped())
     {
+        dng_sequence_free(seq);
         free(seq);
         snprintf(error_message, 256, "No readable CinemaDNG frames in folder:  %.195s", video->path);
         DEBUG( printf("\n%s\n", error_message); )

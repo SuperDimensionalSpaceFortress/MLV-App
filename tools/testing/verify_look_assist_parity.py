@@ -9,6 +9,7 @@ import argparse
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
+import ntpath
 import posixpath
 import re
 import math
@@ -441,11 +442,14 @@ def verify(metadata, log, reports, rendered_file):
         if value == goal:
             return True
         path = path_type(value)
-        if path.is_absolute():
-            return posixpath.normpath(value) == goal
-        if not cwd or path.drive or path.root:
-            return False
-        return posixpath.normpath(posixpath.join(source_path(cwd), value)) == goal
+        # Keep the drive or UNC share rooted when parents run past it.
+        # Compare the resulting spelling without folding case.
+        paths = posixpath if posix else ntpath
+        if not path.is_absolute():
+            if not cwd or path.drive or path.root:
+                return False
+            value = paths.join(source_path(cwd), value)
+        return source_path(paths.normpath(value)) == goal
 
     def matches_invocation(line):
         codec_name = "h265" if interval[1] == "hevc" else interval[1]

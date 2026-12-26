@@ -908,3 +908,43 @@ The nine frame comparisons covered 110,714,688 RGB16 samples. Times
 from the last trace entry to process exit were 268, 231 and 240 ms.
 These are processing measurements on Ultra Magnus. Interactive fleet
 playback is a separate release check.
+
+### First reads, Dynamic mode and Windows paths
+
+Camera-folder discovery now checks for cancellation during enumeration,
+before opening another file, after header and strip reads and before
+unpacking. MotionCam also checks before and after container reads.
+Failed opens release the file and decoder. A successful open transfers
+the file to the clip for cleanup. A synchronous read already in progress
+can still finish late.
+
+The old DNG reader never consulted the deadline inside the header
+parser. The MotionCam reader advanced into the next item when the
+header exhausted the budget. The tests use a DNG exported from the
+fixture and a temporary MotionCam file with a valid header. They check
+that cancellation leaves the output pixels untouched or the stream
+position at the header boundary. The DNG test retries the same frame.
+
+The viewer now keeps a pending Cut In change when Dynamic is switched
+off before the renderer is ready. It uses the current mode for the same
+clip visit. Changing clips, disabling Look Assist or editing the grade
+still invalidates the request. Playback retains its stricter mode check.
+
+Windows relative paths now resolve against the recorded working
+directory with Windows rules, including parent steps above the drive
+root. The verifier still rejects the wrong folder and differing case.
+
+Open follow-up CLIP-MAP-LEGACY-NO-CURVE-TABLE-1 covers older v4 maps
+that omitted a camera curve before the new writer guard. This revision
+does not rewrite those maps.
+
+An instrumented GUI run on each review clip changed Cut In from 1 to
+20 and 60, turned Dynamic off while the request was pending, held the
+renderer busy for 2.25 seconds and released it. Each used frame 59 and
+matched the static batch exposure and temperature. Removing the cut
+restored frame 0. All three 120-frame exports again matched the private
+review files byte for byte. The nine frame checks compared 110,714,688
+RGB16 samples. Final trace to process exit took 260, 244 and 242 ms.
+
+636 console cases, 23 pipeline cases and 280 focused Python tests passed.
+Four partition checks each accounted for 10,327 Python tests.

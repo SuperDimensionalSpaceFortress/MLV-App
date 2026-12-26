@@ -46988,7 +46988,7 @@ void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)
                 retry->deleteLater();
             };
             if( generation != m_lookAssistDeferredGeneration || serial != m_lookAssistManualEditSerial
-                || !target.enabled || !target.matches( automatedLookTarget() ) || !allowed()
+                || !target.acceptsCutRefresh( automatedLookTarget() ) || !allowed()
                 || !ui->checkBoxLookAssistEnable->isChecked() || ui->spinBoxCutIn->value() != arg1
                 || !receiptOwnedByLoadedClip( "look-assist-cut-in" ) )
             {

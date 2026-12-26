@@ -10,6 +10,8 @@
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
 #include "mlv_pipeline_fixture.h"
+#include "../../src/dng/dng_reader.h"
+#include "../../src/mlv/mcraw/mcraw.h"
 
 #include "../../platform/qt/ReceiptSettings.h"
 #include "../../src/batch/BatchLogger.h"
@@ -182,6 +184,64 @@ TEST(LookAssistFixtureScene, SingleDngExportKeepsLookAssistSourceIdentity)
     ASSERT_TRUE(ReceiptApplier::useManualDualIsoAnchor(video.get()));
     ASSERT_EQ(int(video->RAWI.yRes) + 4, int(video->RAWI.raw_info.active_area.y2));
     ASSERT_TRUE(before == ReceiptApplier::lookAssistMetadataDigest(video.get()));
+
+    // Reopen the real export. Expire on the header return, then at each
+    // boundary through strip unpack. No cancelled call can write pixels.
+    auto folder = QFile::encodeName(output.path());
+    dng_sequence_t seq{};
+    ASSERT_EQ(0, dng_sequence_open(folder.constData(), &seq));
+    std::unique_ptr<dng_sequence_t, decltype(&dng_sequence_free)> cleanup(&seq, dng_sequence_free);
+    std::vector<uint16_t> pixels(size_t(seq.info.width) * seq.info.height, 0xffff);
+    int headerChecks = 0;
+    {
+        ReceiptApplier::AnalysisIoScope count([&] { ++headerChecks; return false; });
+        dng_frame_info_t info{};
+        ASSERT_EQ(0, dng_reader_parse_file(target.constData(), &info));
+    }
+    ASSERT_TRUE(headerChecks >= 3);
+    {
+        int checks = 0;
+        ReceiptApplier::AnalysisIoScope stop([&] { return ++checks >= headerChecks; });
+        dng_frame_info_t info{};
+        ASSERT_TRUE(dng_reader_parse_file(target.constData(), &info) != 0);
+    }
+    int boundaries = 0;
+    {
+        ReceiptApplier::AnalysisIoScope count([&] { ++boundaries; return false; });
+        ASSERT_EQ(0, dng_sequence_get_bayer16(&seq, 0, pixels.data()));
+    }
+    ASSERT_TRUE(boundaries >= headerChecks + 3);
+    std::fill(pixels.begin(), pixels.end(), 0xffff);
+    for (int limit = headerChecks; limit <= boundaries; ++limit)
+    {
+        int checks = 0;
+        ReceiptApplier::AnalysisIoScope stop([&] { return ++checks >= limit; });
+        ASSERT_TRUE(dng_sequence_get_bayer16(&seq, 0, pixels.data()) != 0);
+        ASSERT_TRUE(std::all_of(pixels.begin(), pixels.end(), [](uint16_t v) { return v == 0xffff; }));
+    }
+    ASSERT_EQ(0, dng_sequence_get_bayer16(&seq, 0, pixels.data()));
+}
+
+TEST(LookAssistFixtureScene, MotionCamDeadlineAfterHeaderLeavesMetadataUnread)
+{
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    QFile file(tmp.filePath(QStringLiteral("header.mcraw")));
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    mr_hdr_t header{};
+    memcpy(header.ident, MCRAW_CONTAINER_ID, 7);
+    header.version = MCRAW_CONTAINER_VERSION;
+    ASSERT_EQ(qint64(sizeof(header)), file.write(reinterpret_cast<const char *>(&header), sizeof(header)));
+    ASSERT_EQ(qint64(32), file.write(QByteArray(32, 0)));
+    file.close();
+    const auto dispose = [](mr_ctx_t *ctx) { mr_decoder_close(ctx); mr_decoder_free(ctx); };
+    std::unique_ptr<mr_ctx_t, decltype(dispose)> ctx(mr_decoder_new(0), dispose);
+    ASSERT_TRUE(bool(ctx));
+    ASSERT_EQ(0, mr_decoder_open(ctx.get(), QFile::encodeName(file.fileName()).constData()));
+    auto *stream = mr_get_file_handle(ctx.get());
+    ReceiptApplier::AnalysisIoScope stop([&] { return ftell(stream) >= long(sizeof(header)); });
+    ASSERT_EQ(int(kMrErrorRead), mr_decoder_parse(ctx.get()));
+    ASSERT_EQ(long(sizeof(header)), ftell(stream));
 }
 
 TEST(LookAssistFixtureScene, ScanDeadlineBetweenMlvHeadersStopsBeforeFullRead)

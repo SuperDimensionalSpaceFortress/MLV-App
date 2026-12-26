@@ -21,6 +21,7 @@
 #include <math.h>
 
 #include "mcraw.h"
+#include "../analysis_io.h"
 #include "cJSON.h"
 
 struct mr_ctx_s
@@ -127,8 +128,17 @@ void mr_decoder_close(mr_ctx_t *ctx)
 }
 
 //-----------------------------------------------------------------------------
+/* An in-flight read can finish past the deadline. Refuse its result
+ * before parsing metadata or starting the next container operation. */
+static size_t mr_read(void *dst, size_t size, size_t count, FILE *stream)
+{
+    size_t got = mlvAnalysisRead(dst, size, count, stream);
+    return mlvAnalysisStopped() ? 0 : got;
+}
+
 static int mr_fseek(FILE *stream, uint64_t offset, int whence)
 {
+    if (mlvAnalysisStopped()) return -1;
 #if defined(__WIN32)
     return fseeko64(stream, offset, whence);
 #else
@@ -139,6 +149,8 @@ static int mr_fseek(FILE *stream, uint64_t offset, int whence)
 //-----------------------------------------------------------------------------
 static int mr_set_error(mr_ctx_t *ctx, int error, const char *msg, ...)
 {
+    // A cancelled private read is not evidence of a malformed recording.
+    if (mlvAnalysisStopped()) return kMrErrorRead;
     va_list args;
     va_start(args, msg);
     vprintf(msg, args);
@@ -336,7 +348,7 @@ static int mr_read_file_metadata(mr_ctx_t *ctx)
     int res = 0;
     const char *sensor_arrangement = NULL;
 
-    if (fread(&metadataItem, sizeof(mr_item_t), 1, ctx->fd) != 1 || metadataItem.type != METADATA) {
+    if (mr_read(&metadataItem, sizeof(mr_item_t), 1, ctx->fd) != 1 || metadataItem.type != METADATA) {
         return mr_set_error(ctx, -1, "Invalid camera metadata");
     }
 
@@ -345,7 +357,7 @@ static int mr_read_file_metadata(mr_ctx_t *ctx)
         return mr_set_error(ctx, kMrErrorRead, "Failed to allocate metadata buffer");
     }
 
-    if (fread(metadataJson, metadataItem.size, 1, ctx->fd) != 1) {
+    if (mr_read(metadataJson, metadataItem.size, 1, ctx->fd) != 1) {
         res = mr_set_error(ctx, kMrErrorRead, "File read error");
         goto done;
     }
@@ -462,7 +474,7 @@ void mr_dump(mr_ctx_t *ctx)
 
     mr_hdr_t file_hdr = {};
 
-    if (fread(&file_hdr, sizeof(mr_hdr_t), 1, ctx->fd) != 1)
+    if (mr_read(&file_hdr, sizeof(mr_hdr_t), 1, ctx->fd) != 1)
     {
         printf("File is too short to be valid");
         return;
@@ -480,7 +492,7 @@ void mr_dump(mr_ctx_t *ctx)
 
     while (pos < ctx->index_data_offset)
     {
-        if (fread(&item, sizeof(mr_item_t), 1, ctx->fd) != 1)
+        if (mr_read(&item, sizeof(mr_item_t), 1, ctx->fd) != 1)
         {
             printf("Failed to read item\n");
             return;
@@ -518,7 +530,7 @@ static int mr_read_audio_offset(mr_ctx_t *ctx)
     {
         mr_item_t item = {};
 
-        fread(&item, sizeof(mr_item_t), 1, ctx->fd);
+        if (mr_read(&item, sizeof(mr_item_t), 1, ctx->fd) != 1) break;
 
         // Skip things we don't need
         if (item.type == BUFFER ||
@@ -536,13 +548,14 @@ static int mr_read_audio_offset(mr_ctx_t *ctx)
         {
             mr_audio_index_t index = {};
 
-            fread(&index, sizeof(mr_audio_index_t), 1, ctx->fd);
+            if (mr_read(&index, sizeof(mr_audio_index_t), 1, ctx->fd) != 1 || !index.numOffsets) break;
 
             // Read all audio offsets
-            ctx->nb_audio_offsets = index.numOffsets;
             ctx->audio_offsets    = calloc(index.numOffsets, sizeof(mr_buffer_offset_t));
 
-            fread(ctx->audio_offsets, index.numOffsets * sizeof(mr_buffer_offset_t), 1, ctx->fd);
+            if (!ctx->audio_offsets || mr_read(ctx->audio_offsets, sizeof(mr_buffer_offset_t), index.numOffsets, ctx->fd) != index.numOffsets)
+                return mr_set_error(ctx, kMrErrorRead, "Failed to read audio offsets");
+            ctx->nb_audio_offsets = index.numOffsets;
 
             break;
         }
@@ -582,7 +595,6 @@ static void sort_offsets(mr_buffer_offset_t *offsets, uint32_t nb_offsets)
 //-----------------------------------------------------------------------------
 static int mr_read_index(mr_ctx_t *ctx)
 {
-    uint64_t fread_err = 1;
 
     // Seek to index item (at the end of file)
 
@@ -593,33 +605,29 @@ static int mr_read_index(mr_ctx_t *ctx)
     }
 
     mr_item_t bufferIndexItem = {};
-    fread_err &= fread(&bufferIndexItem, sizeof(mr_item_t), 1, ctx->fd);
+    if (mr_read(&bufferIndexItem, sizeof(mr_item_t), 1, ctx->fd) != 1) return kMrErrorRead;
 
     if (bufferIndexItem.type != BUFFER_INDEX) {
         return mr_set_error(ctx, -1, "Invalid index");
     }
 
     mr_buffer_index_t index = {};
-    fread_err &= fread(&index, sizeof(mr_buffer_index_t), 1, ctx->fd);
+    if (mr_read(&index, sizeof(mr_buffer_index_t), 1, ctx->fd) != 1 || !index.numOffsets) return kMrErrorRead;
 
     // Check validity of index
     if (index.magicNumber != MCRAW_INDEX_MAGIC_NUMBER) {
         return mr_set_error(ctx, -1, "Corrupted file");
     }
 
-    ctx->nb_offsets = index.numOffsets;
     ctx->offsets    = calloc(index.numOffsets, sizeof(mr_buffer_offset_t));
 
     ctx->index_data_offset = index.indexDataOffset;
 
-    mr_fseek(ctx->fd, index.indexDataOffset, SEEK_SET);
-
-    fread_err &= fread(ctx->offsets, index.numOffsets * sizeof(mr_buffer_offset_t), 1, ctx->fd);
-
-    if (!fread_err) {
+    if (!ctx->offsets || mr_fseek(ctx->fd, index.indexDataOffset, SEEK_SET) != 0
+        || mr_read(ctx->offsets, sizeof(mr_buffer_offset_t), index.numOffsets, ctx->fd) != index.numOffsets) {
         return mr_set_error(ctx, kMrErrorRead, "File read error");
     }
-
+    ctx->nb_offsets = index.numOffsets;
     sort_offsets(ctx->offsets, index.numOffsets);
 
     if (ctx->verbose)
@@ -666,6 +674,7 @@ static int mr_read_index(mr_ctx_t *ctx)
 //-----------------------------------------------------------------------------
 int mr_decoder_open(mr_ctx_t *ctx, const char *filename)
 {
+    if (mlvAnalysisStopped()) return -1;
     ctx->fd = fopen(filename, "rb");
 
     if (!ctx->fd)
@@ -682,54 +691,19 @@ int mr_decoder_parse(mr_ctx_t *ctx)
 {
     mr_hdr_t file_hdr;
 
-    mr_fseek(ctx->fd, 0, SEEK_SET);
+    if (mr_fseek(ctx->fd, 0, SEEK_SET) != 0) return kMrErrorSeek;
+    if (mr_read(&file_hdr, sizeof(mr_hdr_t), 1, ctx->fd) != 1)
+        return mr_set_error(ctx, -1, "File is too short to be a valid mcraw");
+    if (file_hdr.version != MCRAW_CONTAINER_VERSION)
+        return mr_set_error(ctx, -1, "Invalid container version %d", file_hdr.version);
+    if (memcmp(file_hdr.ident, MCRAW_CONTAINER_ID, 7) != 0)
+        return mr_set_error(ctx, -1, "File header is missing, invalid file");
 
-    while (1)
-    {
-        // Read file header
-        if (fread(&file_hdr, sizeof(mr_hdr_t), 1, ctx->fd) != 1)
-        {
-            mr_set_error(ctx, -1, "File is too short to be a valid mcraw");
-            break;
-        }
-
-        if ((file_hdr.version != MCRAW_CONTAINER_VERSION))
-        {
-            mr_set_error(ctx, -1, "Invalid container version %d", file_hdr.version);
-            break;
-        }
-
-        if (memcmp(file_hdr.ident, MCRAW_CONTAINER_ID, 7) != 0)
-        {
-            mr_set_error(ctx, -1, "File header is missing, invalid file");
-            break;
-        }
-
-        if (mr_read_file_metadata(ctx) != 0) {
-            break;
-        }
-
-        if (mr_read_index(ctx) != 0) {
-            break;
-        }
-
-        if (mr_read_audio_offset(ctx) != 0) {
-            break;
-        }
-
-        if (read_first_frame(ctx) != 0) {
-            break;
-        }
-
-        break;
-    }
-
-    if (ctx->last_error != 0)
-    {
-        return ctx->last_error;
-    }
-
-    return 0;
+    int res = mr_read_file_metadata(ctx);
+    if (!res && !mlvAnalysisStopped()) res = mr_read_index(ctx);
+    if (!res && !mlvAnalysisStopped()) res = mr_read_audio_offset(ctx);
+    if (!res && !mlvAnalysisStopped()) res = read_first_frame(ctx);
+    return mlvAnalysisStopped() ? kMrErrorRead : res;
 }
 
 //-----------------------------------------------------------------------------
@@ -762,13 +736,13 @@ int mr_read_audio_packet(FILE *fd, int64_t offset, mr_packet_t *pkt)
     }
 
     mr_item_t item = {};
-    if (fread(&item, sizeof(mr_item_t), 1, fd) != 1) {
+    if (mr_read(&item, sizeof(mr_item_t), 1, fd) != 1) {
         return kMrErrorRead;
     }
 
     packet_resize(pkt, item.size);
 
-    if (fread(pkt->data, pkt->size, 1, fd) != 1) {
+    if (mr_read(pkt->data, pkt->size, 1, fd) != 1) {
         return kMrErrorRead;
     }
 
@@ -777,7 +751,7 @@ int mr_read_audio_packet(FILE *fd, int64_t offset, mr_packet_t *pkt)
     // Read metadata if available
 
     mr_audio_metadata_t metadata = {};
-    if (fread(&metadata, sizeof(mr_audio_metadata_t), 1, fd) == 1)
+    if (mr_read(&metadata, sizeof(mr_audio_metadata_t), 1, fd) == 1)
     {
         if (metadata.item.type == AUDIO_DATA_METADATA) {
             pkt->timestamp = metadata.timestampNs;
@@ -797,13 +771,13 @@ int mr_read_video_frame(FILE *fd, int64_t offset, mr_packet_t *pkt)
     }
 
     mr_item_t item = {};
-    if (fread(&item, sizeof(mr_item_t), 1, fd) != 1) {
+    if (mr_read(&item, sizeof(mr_item_t), 1, fd) != 1) {
         return kMrErrorRead;
     }
 
     packet_resize(pkt, item.size);
 
-    if (fread(pkt->data, pkt->size, 1, fd) != 1) {
+    if (mr_read(pkt->data, pkt->size, 1, fd) != 1) {
         return kMrErrorRead;
     }
 
@@ -816,7 +790,7 @@ int mr_read_video_frame(FILE *fd, int64_t offset, mr_packet_t *pkt)
 int mr_read_frame_metadata(FILE *fd, mr_frame_data_t *frame_data)
 {
     mr_item_t item = {};
-    if (fread(&item, sizeof(mr_item_t), 1, fd) != 1) {
+    if (mr_read(&item, sizeof(mr_item_t), 1, fd) != 1) {
         return kMrErrorRead;
     }
 
@@ -825,7 +799,7 @@ int mr_read_frame_metadata(FILE *fd, mr_frame_data_t *frame_data)
 
     packet_resize(&pkt, item.size);
 
-    if (fread(pkt.data, pkt.size, 1, fd) == 1)
+    if (mr_read(pkt.data, pkt.size, 1, fd) == 1)
     {
         cJSON *metadata = cJSON_ParseWithLength((const char *)pkt.data, pkt.size);
         const char *pixel_format = NULL;
@@ -880,7 +854,7 @@ static int read_first_frame(mr_ctx_t *ctx)
     }
 
     mr_item_t item = {};
-    if (fread(&item, sizeof(mr_item_t), 1, ctx->fd) != 1) {
+    if (mr_read(&item, sizeof(mr_item_t), 1, ctx->fd) != 1) {
         return kMrErrorRead;
     }
 
