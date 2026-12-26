@@ -31,6 +31,7 @@ extern "C" {
 #include <QList>
 #include <QLockFile>
 #include <QProcess>
+#include <QStandardPaths>
 #include <QStringList>
 #include <QTemporaryDir>
 
@@ -169,10 +170,8 @@ void useRenderedH264(const QString &anyExistingFile)
 QString tinyClip() { return repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv")); }
 QString tinyReceipt() { return repo_file_path(QStringLiteral("tests/fixtures/receipts/tiny_dual_iso_preview.marxml")); }
 
-QByteArray writeSyntheticIdentityCurvClipBytes()
+QByteArray writeSyntheticIdentityCurvClipBytes(const uint16_t w = 8, const uint16_t h = 8)
 {
-    const uint16_t w = 8;
-    const uint16_t h = 8;
     const int32_t bpp = 14;
     const int packedBytes = (w * h * bpp) / 8;
 
@@ -467,6 +466,54 @@ TEST(BatchRunnerCli, AnOpenedCurvClipWithInvalidCutKeepsLowCurvDomainVerdict)
     ASSERT_EQ(1, summary.size());
     ASSERT_TRUE(summary.first().startsWith(
         QStringLiteral("[BATCH] DEBAYER_ADVISOR_SUMMARY analysed=0 mismatched=0 applied=0 not_analysed=1 ")));
+}
+
+/* EXPORT-PIPELINE-OVERLAP-PROFILE-1 G2: a frame the forced Dual ISO check refuses ends the export at that frame, with
+ * the abort line and no partial left. The clip is synthetic (black frames, no DISO block), so the reconstruction is
+ * attempted and never applied; the encoder is any program that starts, since no frame reaches it. */
+TEST(BatchRunnerCli, AFrameRefusedByTheForcedDualIsoCheckEndsTheExport)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = QDir(dir.path()).filePath(QStringLiteral("black.") + QFileInfo(tinyClip()).suffix());
+    {
+        QFile f(clip);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        const QByteArray bytes = writeSyntheticIdentityCurvClipBytes(256, 128);
+        ASSERT_EQ(bytes.size(), f.write(bytes));
+    }
+    const QString receipt = QDir(dir.path()).filePath(QStringLiteral("forced-hq.marxml"));
+    {
+        QFile f(receipt);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("<receipt version=\"4\"><lookAssistEnabled>0</lookAssistEnabled><rawFixesEnabled>1</rawFixesEnabled>"
+                "<dualIsoForced>1</dualIsoForced><dualIso>1</dualIso></receipt>");
+    }
+#ifdef Q_OS_WIN
+    const QString encoder = QStandardPaths::findExecutable(QStringLiteral("where"));
+#else
+    const QString encoder = QStandardPaths::findExecutable(QStringLiteral("true"));
+#endif
+    ASSERT_FALSE(encoder.isEmpty());
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    ASSERT_TRUE(QDir().mkpath(out));
+    const QString logPath = QDir(dir.path()).filePath(QStringLiteral("refused.log"));
+    int exitCode = 0;
+    {
+        BatchCliScope scope(logPath);
+        useRenderedH264(encoder);
+        BatchContext::setReceiptPath(receipt);
+        exitCode = BatchRunner::run(clip, out);
+    }
+    const QString text = readText(logPath);
+    if (!text.contains(QStringLiteral("RENDER_DUAL_ISO_ABORTED"))) std::printf("%s\n", qPrintable(text));
+    ASSERT_EQ(4, exitCode);
+    ASSERT_EQ(1, linesStartingWith(text, QStringLiteral("[BATCH] ERROR: RENDER_DUAL_ISO_NOT_APPLIED clip=black frame=0")).size());
+    const QStringList aborted = linesStartingWith(text, QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED clip=black frames=0/2 partial_removed="));
+    ASSERT_EQ(1, aborted.size());
+    ASSERT_FALSE(aborted.first().contains(QStringLiteral("partial_removed=none")));
+    ASSERT_FALSE(text.contains(QStringLiteral("encode failed")));
+    ASSERT_FALSE(QDirIterator(out, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories).hasNext());
 }
 
 /* adversary 86382f40 A2: a partial that cannot be reserved (an I/O failure; here the output's folder is a regular file,

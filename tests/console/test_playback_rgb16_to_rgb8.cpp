@@ -264,7 +264,7 @@ TEST(PlaybackRgb16ToRgb8, AHelperModeIsOnlyTheFirstArgument)
         return console_helper_mode(static_cast<int>(argv.size()), argv.data());
     };
     const char * const helpers[] = { "--rgb16to8-child", "--pipeline-noisy-helper", "--pipeline-match-helper", "--batch-pool-holder",
-                                     "--batch" };
+                                     "--batch", "--pipeline-gated-reader" };
     for (const char * helper : helpers) {
         ASSERT_EQ(std::string(helper), modeOf({ helper, "x" }));
         ASSERT_EQ(std::string("--gtest-filter=A.B"), modeOf({ "--gtest-filter=A.B", "--hash-output", helper }));

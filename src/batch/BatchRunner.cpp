@@ -1401,6 +1401,12 @@ int BatchRunner::exportRenderedVideoFile(
             baseName, framesToExport, partialPath, false, ownFile );
     }
 
+    /* EXPORT-PIPELINE-OVERLAP-PROFILE-1: this process queues at most 4 finished frames for the encoder, besides the one
+     * in the render buffer (the system's pipe holds a little more); without a limit an encoder slower than the render
+     * piled up the whole clip in memory. A cancel ends that wait. */
+    pipeline.setQueueLimit( 4 * static_cast<qint64>( ( scaled ? scaledPixels : sourcePixels ) * sizeof(uint16_t) ),
+                            &BatchRenderCancelScope::cancelled );
+
     const int workerThreads = mlvappEffectiveWorkerThreadCount();
     bool writeFailed = false;
     bool reconstructionFailed = false;
@@ -1751,6 +1757,8 @@ int BatchRunner::exportRenderedVideoFile(
         .arg(baseName, QString::number(framesWritten),
              QString::number(clipTimer.elapsed() / 1000.0, 'f', 1)));
 
+    /* Last: no diagnostic write stands in front of the published output. */
+    stageTiming.pipeSummary( pipeline.queueCounters() );
     return 0;
 }
 
