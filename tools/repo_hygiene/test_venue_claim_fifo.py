@@ -57,6 +57,17 @@ def utc_iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+TICKET_READ_LIMIT_SEC = 5.0
+
+
+def read_one_ticket(ticket_dir: Path, context=lambda: "", limit_sec: float = TICKET_READ_LIMIT_SEC, clock=time.monotonic, sleep=time.sleep, read=lambda f: f.read_text(encoding="utf-8")) -> dict:
+    """The one ticket in ticket_dir."""
+    files = list(ticket_dir.glob("*.ticket.json")) if ticket_dir.exists() else []
+    if len(files) != 1:
+        raise AssertionError(f"one cooldown ticket expected, found {files}\n{context()}")
+    return json.loads(read(files[0]))
+
+
 @requires_windows_pwsh
 class VenueClaimFifoTests(unittest.TestCase):
     @classmethod
@@ -2366,10 +2377,8 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         spec_b.write_text(json.dumps({"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": "fx-b", "backends": ["cpu", "cuda"], "scaleFactor": 1}), encoding="utf-8")
         p = self.start_batch("W", claim_poll=1, specs=f"{self.spec},{spec_b}", extra=("-TicketBeatSec", "1"), cooldown="14", FAKE_LEASE_REMAIN="70,2700", FAKE_LEG_REMAIN="50,2600")
         self.wait_for_cooldown_ticket(p)
-        def ticket() -> dict:
-            files = list(self.ticket_dir.glob("*.ticket.json")) if self.ticket_dir.exists() else []
-            self.assertEqual(len(files), 1, f"one cooldown ticket expected, found {files}\n{self.batch_log(p)}")
-            return json.loads(files[0].read_text(encoding="utf-8"))
+        def ticket() -> dict:   # the batch replaces the file every second for its heartbeat
+            return read_one_ticket(self.ticket_dir, context=lambda: self.batch_log(p))
         t1 = ticket()
         self.assertEqual(t1["phase"], "cooldown")
         self.assertLessEqual(t1["staleAfterSec"], 900, "the ticket's lifetime must not grow with the wait")
@@ -2377,6 +2386,113 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         t2 = ticket()
         self.assertNotEqual(t1["heartbeatUtc"], t2["heartbeatUtc"], "the wait refreshed no heartbeat: a long cooldown outlives its ticket")
         p.wait(timeout=180)
+
+    # ---- CI-FLAKE-VENUE-FIFO-TICKET-READ-SHARING-1: the reader of a ticket that its live owner replaces (hosted job 159515497237: PermissionError on the test above's one read) ----
+
+    def a_ticket_file(self, body: str = '{"phase": "cooldown"}', name: str = "0000000000000000101-p1-1") -> Path:
+        self.ticket_dir.mkdir(parents=True, exist_ok=True)
+        f = self.ticket_dir / f"{name}.ticket.json"
+        f.write_text(body, encoding="utf-8")
+        return f
+
+    def hold_with_no_share(self, f: Path):
+        """Open f with FileShare.None and return the call that lets it go. A real sharing violation for every other open until then, with no timing in it."""
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateFileW.restype, k.CreateFileW.argtypes = wintypes.HANDLE, [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k.CreateFileW(str(f), 0x80000000, 0, None, 3, 0, None)   # GENERIC_READ, share nothing, OPEN_EXISTING
+        self.assertNotIn(h, (None, wintypes.HANDLE(-1).value), f"the hold did not open: {ctypes.get_last_error()}")
+        held = [h]
+        def let_go() -> None:
+            if held:
+                k.CloseHandle(held.pop())
+        self.addCleanup(let_go)
+        with self.assertRaises(PermissionError):   # the hold bites: the single read of the base meets it for certain
+            f.read_text(encoding="utf-8")
+        return let_go
+
+    def test_a_ticket_held_for_a_moment_is_read_again(self) -> None:
+        let_go, naps = self.hold_with_no_share(self.a_ticket_file()), []
+        def sleep(sec: float) -> None:   # the holder lets go only after the first read was refused
+            naps.append(sec)
+            let_go()
+        self.assertEqual(read_one_ticket(self.ticket_dir, sleep=sleep), {"phase": "cooldown"})
+        self.assertEqual(len(naps), 1)
+
+    def test_a_ticket_held_past_the_limit_raises_the_sharing_violation(self) -> None:
+        self.hold_with_no_share(self.a_ticket_file())
+        now = [0.0]
+        def sleep(sec: float) -> None:
+            now[0] += sec
+        with self.assertRaises(PermissionError):
+            read_one_ticket(self.ticket_dir, clock=lambda: now[0], sleep=sleep)
+        self.assertEqual(now[0], TICKET_READ_LIMIT_SEC, "it gave up before, or went on after, the limit")
+
+    def test_a_ticket_that_vanished_after_the_listing_is_listed_again(self) -> None:
+        first = self.a_ticket_file()
+        def read(f: Path) -> str:
+            if f == first:
+                f.unlink()
+                self.a_ticket_file('{"phase": "waiting"}', name="0000000000000000102-p1-1")
+            return f.read_text(encoding="utf-8")
+        self.assertEqual(read_one_ticket(self.ticket_dir, sleep=lambda sec: None, read=read), {"phase": "waiting"})
+
+    def test_every_other_ticket_fault_is_raised_at_once(self) -> None:
+        def no_sleep(sec: float) -> None:
+            raise AssertionError("it read again")
+        def refused(exc: Exception):
+            def read(f: Path) -> str:
+                raise exc
+            return read
+        ticket = self.a_ticket_file()
+        for body in ("", '{"phase": "cool'):   # the writer publishes with a move: a half-written ticket is a real failure
+            with self.subTest(body=body):
+                ticket.write_text(body, encoding="utf-8")
+                with self.assertRaises(json.JSONDecodeError):
+                    read_one_ticket(self.ticket_dir, sleep=no_sleep)
+        for exc in (OSError(5, "I/O error"), PermissionError(13, "write protected", str(ticket), 19)):
+            with self.subTest(exc=exc), self.assertRaises(type(exc)) as got:
+                read_one_ticket(self.ticket_dir, sleep=no_sleep, read=refused(exc))
+            self.assertIs(got.exception, exc)
+        self.a_ticket_file(name="0000000000000000102-p1-1")
+        with self.assertRaisesRegex(AssertionError, r"(?s)one cooldown ticket expected, found \[.*p1-1.*p1-1.*\]\nTHE LOG"):
+            read_one_ticket(self.ticket_dir, context=lambda: "THE LOG", sleep=no_sleep)
+        for f in self.ticket_dir.iterdir():
+            f.unlink()
+        with self.assertRaisesRegex(AssertionError, r"one cooldown ticket expected, found \[\]\nTHE LOG"):
+            read_one_ticket(self.ticket_dir, context=lambda: "THE LOG", sleep=no_sleep)
+
+    def test_the_ticket_read_limit_holds_for_every_hold_read_and_sleep_time(self) -> None:
+        # A fake clock in whole ms. A hold that ends inside the limit is always read, however slow the refused reads and the sleeps are; a longer one is given up on only after a read that started at or
+        # past the limit, and that read is the last.
+        self.a_ticket_file()
+        for exc in (PermissionError(13, "as open() raises it: no winerror"), PermissionError(13, "x", "f", 32), PermissionError(13, "x", "f", 5), FileNotFoundError(2, "gone")):
+            for limit in (0, 40, 5000):
+                holds = sorted({*range(0, 6001, 250), *(max(0, limit + d) for d in (-51, -50, -1, 0, 1, 50, 51))})
+                for read_ms, late_ms, hold in ((r, s, h) for r in (0, 10, 300, 3000) for s in (0, 50, 2000) for h in holds):
+                    now, starts = [0], []
+                    def read(f: Path) -> str:
+                        starts.append(now[0])
+                        now[0] += read_ms
+                        if starts[-1] < hold:
+                            raise exc
+                        return '{"phase": "cooldown"}'
+                    def sleep(sec: float) -> None:
+                        now[0] += round(sec * 1000) + late_ms
+                    try:
+                        got = read_one_ticket(self.ticket_dir, limit_sec=limit / 1000, clock=lambda: now[0] / 1000, sleep=sleep, read=read)
+                    except type(exc):
+                        got = None
+                    case = f"{exc!r} limit={limit} read={read_ms} late={late_ms} hold={hold} starts={starts[-3:]} end={now[0]}"
+                    self.assertEqual(got is not None, starts[-1] >= hold, case)
+                    if hold <= limit:
+                        self.assertIsNotNone(got, case)
+                    if got is None:
+                        self.assertGreaterEqual(starts[-1], limit, case)
+                    self.assertTrue(all(s < limit for s in starts[:-1]), case)
+                    self.assertLessEqual(now[0], limit + 2 * read_ms + late_ms, case)
 
     def test_the_ticket_is_never_removed_by_unbounded_io_on_a_deadline_bound_path(self) -> None:
         # adversary A1 (r3 pass 1): Close-BatchTicket ran Remove-VenueTicket inline in the input-guard refusal and the DEADLINE break, ahead of the bounded release and the typed refusal;
