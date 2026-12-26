@@ -2338,7 +2338,7 @@ TEST(PlaybackDueWakeSend, C_AWakeInsideAPresentOrAnAdvanceIsDeferredCountedAndRe
                                           QStringLiteral( "m_lastPresentTailTiming = GpuPresentTailTiming();" ) );
     ASSERT_TRUE( present.contains( QStringLiteral( "const PlaybackDueWakeDeferScope dueWakeDeferScope( this );" ) ) );
     const QString timer = functionBody( source, QStringLiteral( "void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )" ),
-                                        QStringLiteral( "if( m_lookAssistPump.sessionOpen() ) return;" ) );
+                                        QStringLiteral( "if( m_lookAssistPump.clipIsHeld() ) return;" ) );
     ASSERT_TRUE( timer.contains( QStringLiteral( "const PlaybackDueWakeDeferScope dueWakeDeferScope( this );" ) ) );
     // every arm clears the pending deferral; only the outermost scope end re-arms, and only when none did
     // armPlaybackDueWake, the wake's own re-arm, and the scope end (before it re-arms)

@@ -401,6 +401,7 @@ HEADERS += MainWindow.h \
            DynamicLookAssistSource.h \
            PlaybackBlurUploadSplit.h \
            LookAssistAnalysisPump.h \
+           ExportClipHold.h \
            DynamicLookAssistSampler.h \
            SessionThumbnailLookAssistWorker.h \
            CrashForensics.h \
@@ -576,6 +577,7 @@ HEADERS += MainWindow.h \
     UserManualDialog.h \
     QRecentFilesMenu.h \
     SingleFrameExportDialog.h \
+    SingleFrameExportRunner.h \
     StretchFactors.h \
     DarkStyleModern.h \
     Curves.h \

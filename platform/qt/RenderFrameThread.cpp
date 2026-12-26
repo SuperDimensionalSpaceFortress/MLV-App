@@ -2499,6 +2499,17 @@ void RenderFrameThread::detachClipBeforeFree( void )
     gpuAmazeDebayerResetOffloadRing();
 }
 
+void RenderFrameThread::dropQueuedPlaybackReconWarms( void )
+{
+    QMutexLocker locker( &m_mutex );
+    dropQueuedPlaybackReconWarmsLocked();
+}
+
+int RenderFrameThread::dropQueuedPlaybackReconWarmsLocked( void )
+{
+    return playback_recon_warm_run::dropQueuedWarms( m_reconRequests );
+}
+
 /* PLAYBACK-STARTUP-WAIT-S1-RECON-WARM-RUN-1 Row W: the paused warm, on the recon worker that will run Play frame 0
  * (its worker state keys set_luts). No slot, no frameReady, no cache, and m_active* is never touched; the outcome --
  * with any retained token, which the GUI releases -- is posted to this object's (GUI) thread. */

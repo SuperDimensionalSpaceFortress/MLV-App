@@ -7,6 +7,9 @@
 
 #include "../../platform/qt/PlaybackReconWarmRunPolicy.h"
 
+#include <algorithm>
+#include <cstdio>
+#include <deque>
 #include <string>
 
 using playback_recon_warm_run::Decision;
@@ -125,6 +128,94 @@ TEST(PlaybackReconWarmRunPolicy, OnlyARealRequestSkipIsRepostedWithinTheBudget)
     ASSERT_FALSE(repostAfterSkip(Reason::CudaSuppressed, 1));
     ASSERT_FALSE(repostAfterSkip(Reason::ReconNotRetained, 1));
     ASSERT_TRUE(playback_recon_warm_run::kRepostDelayMs > 0);
+}
+
+namespace {
+
+struct QueueEntry { bool warm; };
+
+// The post counter and the recon queue, used in MainWindow's order: a post asks for budget, then counts and queues; an
+// export drops the queued warms, gives their posts back, and posts one again once it has ended.
+struct WarmPosts
+{
+    int counted = 0;
+    std::deque<QueueEntry> queue;
+
+    int queuedWarms() const
+    {
+        return static_cast<int>(std::count_if(queue.begin(), queue.end(), [](const QueueEntry &e) { return e.warm; }));
+    }
+    void post()
+    {
+        if (!playback_recon_warm_run::postsRemain(counted)) return;
+        ++counted;
+        queue.push_back({true});
+    }
+    // the worker takes the warm and skips it for real work
+    void skipAtTake() { playback_recon_warm_run::dropQueuedWarms(queue); }
+    void meetAnExport()
+    {
+        const int dropped = playback_recon_warm_run::dropQueuedWarms(queue);
+        counted = playback_recon_warm_run::postsAfterDrop(counted, dropped);
+        if (dropped > 0) post();
+    }
+};
+
+} // namespace
+
+// Adversary 765a3953 A1: an export dropped a queued warm and posted it again without giving the post back, so post 60
+// was followed by 61, 62 and so on, one for each export.
+TEST(PlaybackReconWarmRunPolicy, AWarmDroppedByAnExportIsPostedAgainWithinTheBudget)
+{
+    const int cap = playback_recon_warm_run::kMaxPosts;
+    ASSERT_EQ(60, cap);
+    for (const int attempts : {1, 2, cap - 1, cap, cap + 1})
+    {
+        WarmPosts posts;
+        for (int i = 0; i < attempts; ++i)
+        {
+            // attempt 61 finds no budget and leaves warm 60 in the queue
+            if (playback_recon_warm_run::postsRemain(posts.counted)) posts.skipAtTake();
+            posts.post();
+        }
+        const int expected = std::min(attempts, cap);
+        for (int exports = 0; exports <= 5; ++exports)
+        {
+            std::printf("[warm-posts] attempts=%d exports=%d counted=%d queued=%d\n", attempts, exports, posts.counted,
+                        posts.queuedWarms());
+            ASSERT_EQ(expected, posts.counted);
+            ASSERT_EQ(1, posts.queuedWarms());
+            posts.meetAnExport();
+        }
+    }
+}
+
+// A count that is already past the limit never grows, and the count never goes below zero.
+TEST(PlaybackReconWarmRunPolicy, TheBudgetHoldsFromAnyCount)
+{
+    const int cap = playback_recon_warm_run::kMaxPosts;
+    for (int counted = 0; counted <= cap + 3; ++counted)
+    {
+        ASSERT_EQ(counted < cap, playback_recon_warm_run::postsRemain(counted));
+        for (int dropped = 0; dropped <= 3; ++dropped)
+        {
+            const int left = counted > dropped ? counted - dropped : 0;
+            ASSERT_EQ(left, playback_recon_warm_run::postsAfterDrop(counted, dropped));
+        }
+
+        const int most = counted > cap ? counted : cap;
+        WarmPosts posts;
+        posts.counted = counted;
+        posts.queue = {{false}, {true}, {false}};
+        for (int exports = 0; exports < 5; ++exports)
+        {
+            posts.meetAnExport();
+            ASSERT_TRUE(posts.counted <= most);
+        }
+        // the other entries of the queue stay
+        ASSERT_EQ(2, static_cast<int>(posts.queue.size()) - posts.queuedWarms());
+        ASSERT_TRUE(posts.queuedWarms() <= 1);
+    }
 }
 
 TEST(PlaybackReconWarmRunPolicy, TheGuiAmazeStepNeedsAnOutputOfThisClipWhilePaused)

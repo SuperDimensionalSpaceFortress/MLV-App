@@ -4829,6 +4829,26 @@
       "lines": [
         1495
       ]
+    },
+    {
+      "path": "tests/console/test_export_clip_hold.cpp",
+      "anchor": "const bool automated = budgetMs > 0 ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "ASYNC-SINGLEFRAME-1141-1 r15 test model: budgetMs is a number the test chooses (0 = a wait started by hand, above 0 = an automated one) and picks which wait the model runs. No time is measured and no stage runs.",
+      "lines": [
+        599
+      ]
+    },
+    {
+      "path": "tests/console/test_export_clip_hold.cpp",
+      "anchor": "if ( isFirst ? ( automated && remainingMs <= 0 ) : nextMs == 0 ) { giveUp ( ) ; return ; }",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "ASYNC-SINGLEFRAME-1141-1 r15 test model of the app's give-up rule on a fake clock: remainingMs is the budget minus the fake time, and nextMs is the policy's next delay, where 0 means no more retries. No time is measured and no stage runs.",
+      "lines": [
+        614
+      ]
     }
   ]
 }

@@ -112,8 +112,10 @@ PINNED_STOP_STATEMENTS = {
         "m_automationVerdict.resolve( autoplayState );",
         # r2 (fable H3): the refusal exits with qApp->exit( 14 ) -- never qApp->quit(), which in Qt 6 sends the close event
         # (and, before r2, its blocking save-session prompt) -- so an unattended refused autoplay really exits non-zero.
-        "m_automationVerdict.fail(); if( autoplayExit ) QTimer::singleShot( 400, this, [](){ "
-        "qApp->exit( playback_frame_range::AutomationVerdictLatch::kFailExitCode ); } ); return;",
+        # ASYNC-SINGLEFRAME-1141-1 r14: it still exits 14, but after a single-frame export that is open by then.
+        "m_automationVerdict.fail(); if( autoplayExit ) QTimer::singleShot( 400, this, [this](){ "
+        "export_clip_hold::runOrHoldForExport( m_lookAssistPump, m_exportInProgress, [](){ "
+        "qApp->exit( playback_frame_range::AutomationVerdictLatch::kFailExitCode ); } ); } ); return;",
     ),
     # r2 (fable H3): an automation run never blocks on the save-session prompt (the latch is sticky: armed() outlives a
     # Reached verdict). Without this guard qApp->quit() / a close event waits on a dialog nobody can answer.

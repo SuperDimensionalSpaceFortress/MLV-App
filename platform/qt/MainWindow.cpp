@@ -3082,7 +3082,8 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                                 .arg( autoplaySeconds ) );
                         m_automationVerdict.fail();
                         if( autoplayExit )
-                            QTimer::singleShot( 400, this, [](){ qApp->exit( playback_frame_range::AutomationVerdictLatch::kFailExitCode ); } );
+                            QTimer::singleShot( 400, this, [this](){ export_clip_hold::runOrHoldForExport( m_lookAssistPump, m_exportInProgress,
+                                [](){ qApp->exit( playback_frame_range::AutomationVerdictLatch::kFailExitCode ); } ); } );
                         return;
                     };
                     if( expiredOnOpen )
@@ -3107,7 +3108,7 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                         refuseAutoplay();
                         return;
                     }
-                    const bool waiting = m_lookAssistPump.sessionOpen();
+                    const bool waiting = m_lookAssistPump.clipIsHeld();
                     if( ( timedLook || automatedLookTarget().enabled )
                         && ( !automatedLookBudgetAvailable() || !settleFits ) )
                     {
@@ -3151,7 +3152,7 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                     connect( autoplayPoll, &QTimer::timeout, this,
                              [this, autoplayPoll, autoplayClock, autoplayExit]()
                     {
-                        if( m_lookAssistPump.sessionOpen() ) return;
+                        if( m_lookAssistPump.clipIsHeld() ) return;
                         const playback_frame_range::PlayStopState autoplayState =
                             programmaticPlayState( autoplayClock->elapsed(), playback_frame_range::playSafetyMs( m_playRequestedSeconds, automationPlayPaceMode() ) );
                         if( autoplayState == playback_frame_range::PlayStopState::Continue ) return;
@@ -3172,7 +3173,9 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                         if( autoplayExit )
                         {
                             const int autoplayExitCode = autoplayState == playback_frame_range::PlayStopState::Reached ? 0 : 14;
-                            QTimer::singleShot( 400, this, [autoplayExitCode](){ qApp->exit( autoplayExitCode ); } );
+                            // An exit under an export ends its dialog before it shows how the export ended, so it waits.
+                            QTimer::singleShot( 400, this, [this, autoplayExitCode](){ export_clip_hold::runOrHoldForExport( m_lookAssistPump, m_exportInProgress,
+                                [autoplayExitCode](){ qApp->exit( autoplayExitCode ); } ); } );
                         }
                     } );
                     autoplayPoll->start();
@@ -3552,8 +3555,9 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
 {
     const GuiOtherBusyScope otherBusySpan( this, gui_present_gap::OtherBusySpan::TimerFrame );
     const PlaybackDueWakeDeferScope dueWakeDeferScope( this );   // FULLSCREEN-S1S2-PRESENT-GAP-1: never an advance inside one
-    // No render starts during a Look Assist analysis. m_frameChanged stays set, so the first tick after landing draws.
-    if( m_lookAssistPump.sessionOpen() ) return;
+    // No render starts and Play does not advance during a Look Assist analysis or a single-frame export. m_frameChanged stays
+    // set, so the first tick afterwards draws.
+    if( m_lookAssistPump.clipIsHeld() ) return;
     // LOOK-LABEL-PLAYBACK-INFO-1 r2 (adversary A1): a deferred info change relabels on its own monotonic 250 ms gate, every tick,
     // never behind the fps meter's wall-clock gate or a measured rate.
     flushPlaybackInfoIfDue();
@@ -3716,11 +3720,15 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
     if( m_frameChanged )
     {
         m_countTimeDown = 3; //3 secs
-        // CPU-S1-FS-SPIKE-TEAM-PARTITION-1: the recon-side count (the playback count unless the recon knob is set).
-        const int cores = ui->actionPlay->isChecked()
-            ? mlvappPlaybackReconWorkerThreadCount()
-            : mlvappEffectiveWorkerThreadCount();
-        setMlvCpuCores( m_pMlvObject, cores );
+        // Avoid racing async SingleFrameExportDialog reads of video->cpu_cores while an export holds the clip.
+        if( !m_exportInProgress )
+        {
+            // CPU-S1-FS-SPIKE-TEAM-PARTITION-1: the recon-side count (the playback count unless the recon knob is set).
+            const int cores = ui->actionPlay->isChecked()
+                ? mlvappPlaybackReconWorkerThreadCount()
+                : mlvappEffectiveWorkerThreadCount();
+            setMlvCpuCores( m_pMlvObject, cores );
+        }
     }
 
     //Trigger Drawing
@@ -3753,6 +3761,10 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
     }
     if( m_frameChanged && !m_dontDraw && !m_inOpeningProcess )
     {
+        if( m_exportInProgress )
+        {
+            return;
+        }
         m_frameChanged = false; //first do this, if there are changes between rendering
         m_playbackRedrawAfterResize = false;
         if( ui->actionPlay->isChecked() )
@@ -3895,7 +3907,8 @@ void MainWindow::timerEvent(QTimerEvent *t)
         }
 
         // The analysis worker reads the clip's core count: it changes after the analysis lands.
-        if( m_fileLoaded && !m_lookAssistPump.sessionOpen() )
+        // Skip while m_exportInProgress so async single-frame export never races writes to video->cpu_cores.
+        if( m_fileLoaded && !m_lookAssistPump.sessionOpen() && !m_exportInProgress )
         {
             //get all cores again
             if( m_countTimeDown == 0 )
@@ -3997,7 +4010,7 @@ void MainWindow::resizeEvent(QResizeEvent *event)
         break;
     }
 
-    if( m_fileLoaded )
+    if( m_fileLoaded && !m_exportInProgress )
     {
         if( m_pRenderThread )
         {
@@ -4151,7 +4164,7 @@ void MainWindow::dropEvent(QDropEvent *event)
     }
 
     // OLE delivers a drop through a sent message, which a pump turn dispatches. The same drop runs again on landing.
-    if( m_lookAssistPump.pumping() )
+    if( m_lookAssistPump.arrivedWhileClipIsHeld() )
     {
         m_lookAssistPump.hold( [this, urls]()
         {
@@ -4205,7 +4218,7 @@ void MainWindow::dropEvent(QDropEvent *event)
 //Open a couple of MLVs
 void MainWindow::openMlvSet( QStringList list )
 {
-    if( m_lookAssistPump.pumping() )
+    if( m_lookAssistPump.arrivedWhileClipIsHeld() )
     {
         m_lookAssistPump.hold( [this, list]() { openMlvSet( list ); } );
         return;
@@ -4318,7 +4331,8 @@ void MainWindow::closeEvent(QCloseEvent *event)
 {
     // Close frees the clip, and that waits on the analysis's barrier borrower. A window-system close stays queued through
     // the pump, but qApp->quit() sends this event directly (Qt 6), so the event is held here on either path.
-    if( m_lookAssistPump.sessionOpen() )
+    // A single-frame export holds it too: closing stops Play, which writes the clip's settings.
+    if( m_lookAssistPump.clipIsHeld() )
     {
         event->ignore();
         m_lookAssistPump.hold( [this]() { close(); } );
@@ -17283,6 +17297,17 @@ void MainWindow::startExportPipe(QString fileName)
     else
         colorTag = SPACETAG_UNKNOWN;
 
+    // ASYNC-SINGLEFRAME-1141-1 r18: a job that fails before its encoder starts ends as the end of this function does. Without
+    // exportReady the batch stops here for good: the window stays disabled and what waits for the batch never runs.
+    const auto endFailedJob = [&]()
+    {
+        if( !ffmpegAudioCommand.isEmpty() ) QFile::remove( wavFileName );   // only the temporary WAV this job wrote
+        QFile::remove( QString( vidstabFile ).remove( QLatin1Char( '"' ) ) );
+        if( !ui->actionAlwaysUseAMaZE->isChecked() ) { setMlvDontAlwaysUseAmaze( m_pMlvObject ); }
+        m_dontDraw = false;
+        emit exportReady();
+    };
+
     //Dimension & scaling
     int width = getMlvWidth(m_pMlvObject);
     int height = getMlvHeight(m_pMlvObject);
@@ -17318,6 +17343,7 @@ void MainWindow::startExportPipe(QString fileName)
             QMessageBox::critical( this,
                                    tr( "File export failed" ),
                                    tr( "Rendered stretch dimensions are invalid or too large." ) );
+            endFailedJob();
             return;
         }
         width = dimensions.width;
@@ -17348,6 +17374,7 @@ void MainWindow::startExportPipe(QString fileName)
             QMessageBox::critical( this,
                                    tr( "File export failed" ),
                                    tr( "CineForm export dimensions are invalid or too large to align safely." ) );
+            endFailedJob();
             return;
         }
         scaled = scaled || alignedWidth != width || alignedHeight != height;
@@ -17361,6 +17388,7 @@ void MainWindow::startExportPipe(QString fileName)
         QMessageBox::critical( this,
                                tr( "File export failed" ),
                                tr( "Rendered output dimensions are invalid or too large." ) );
+        endFailedJob();
         return;
     }
 
@@ -18029,6 +18057,7 @@ void MainWindow::startExportPipe(QString fileName)
             {
                 QMessageBox::critical( this, tr( "File export failed" ),
                                        tr( "Could not construct the final ffmpeg pipeline stage." ) );
+                endFailedJob();
                 return;
             }
             finalInvocation.arguments = finalInvocation.arguments.mid( 0, rawRateIndex )
@@ -18387,6 +18416,15 @@ void MainWindow::startExportMlv(QString fileName)
 #endif
     if (!mlvOut)
     {
+        // As for a frame that cannot be saved below: say so, offer to stop the batch, and end this job.
+        if( QMessageBox::critical( this,
+                                   tr( "MLV App - Export file error" ),
+                                   tr( "Could not open the output file %1." ).arg( pathName ),
+                                   tr( "Abort current export" ),
+                                   tr( "Abort batch export" ),
+                                   0, 1 ) ) exportAbort();
+        m_dontDraw = false;
+        emit exportReady();
         return;
     }
 
@@ -18578,6 +18616,9 @@ void MainWindow::startExportAVFoundation(QString fileName)
             QMessageBox::critical( this,
                                    tr( "File export failed" ),
                                    tr( "Rendered stretch dimensions are invalid or too large." ) );
+            if( !ui->actionAlwaysUseAMaZE->isChecked() ) { setMlvDontAlwaysUseAmaze( m_pMlvObject ); }
+            m_dontDraw = false;
+            emit exportReady();
             return;
         }
         width = dimensions.width;
@@ -18607,6 +18648,9 @@ void MainWindow::startExportAVFoundation(QString fileName)
         QMessageBox::critical( this,
                                tr( "File export failed" ),
                                tr( "Rendered output dimensions are invalid or too large." ) );
+        if( !ui->actionAlwaysUseAMaZE->isChecked() ) { setMlvDontAlwaysUseAmaze( m_pMlvObject ); }
+        m_dontDraw = false;
+        emit exportReady();
         return;
     }
 
@@ -20928,7 +20972,7 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
             // black screen held while the synchronous analysis blocks the UI thread. Re-validate inside
             // since ACTIVE_RECEIPT / enabled state could change during the short delay.
             if( !automatedPause ) disconnect( *readyConnection );
-            QTimer::singleShot( 50, this, [this, activeReceiptAtLoad, baselineFrame, analysisFrame,
+            const std::function<void()> analyseAfterPaint = [this, activeReceiptAtLoad, baselineFrame, analysisFrame,
                 expectedDeferredGen, manualEditSerialAtDefer, automatedPause, presentedGeneration,
                 baselineRequestFloor, applied, readyConnection, baselineAllowed]()
             {
@@ -21016,6 +21060,10 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
                 syncLookAssistDerivedUiToReceipt( ACTIVE_RECEIPT );
                 setReceipt( ACTIVE_RECEIPT );
                 requestFrameRefresh( true, "look-assist-baseline-frame-ready" );
+            };
+            QTimer::singleShot( 50, this, [this, analyseAfterPaint]()
+            {
+                export_clip_hold::runOrHoldForExport( m_lookAssistPump, m_exportInProgress, analyseAfterPaint );
             } );
         };
 
@@ -21095,11 +21143,16 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
             if( *applied ) { *retry = nullptr; return; }
             const int nextDelayMs = automatedWait
                 ? look_assist_lifecycle::deferredBaselineRetryDelayMs( true, remainingAutomatedMs() )
-                : 3000;
+                : export_clip_hold::kBaselineRetryMs;
             if( nextDelayMs == 0 ) { finish(); return; }
-            QTimer::singleShot( nextDelayMs, this, [retry]() { if( *retry ) (*retry)(); } );
+            export_clip_hold::armBaselineWait( m_lookAssistPump, m_exportInProgress, export_clip_hold::preciseSingleShot( this ),
+                                               nextDelayMs, automatedWait ? export_clip_hold::AfterExport::RunWhenDue
+                                                                          : export_clip_hold::AfterExport::WaitAgain,
+                                               [retry]() { if( *retry ) (*retry)(); } );
         };
-        QTimer::singleShot( 3000, this, [retry]() { if( *retry ) (*retry)(); } );
+        export_clip_hold::armBaselineWait( m_lookAssistPump, m_exportInProgress, export_clip_hold::preciseSingleShot( this ),
+                                           export_clip_hold::kBaselineRetryMs, export_clip_hold::AfterExport::RunWhenDue,
+                                           [retry]() { if( *retry ) (*retry)(); } );
         requestFrameRefresh( true, "look-assist-baseline-load" );
     }
     else
@@ -21493,7 +21546,7 @@ void MainWindow::executePendingLookAssistResume( ReceiptSettings *targetReceipt,
         scheduleLookAssistAfterPlay( ACTIVE_RECEIPT, expectedManualEditSerial, allowed );
         return;
     }
-    if( m_lookAssistPump.sessionOpen() )
+    if( m_lookAssistPump.clipIsHeld() )
     {
         m_lookAssistPump.hold( [this, targetReceipt, resumeGen, expectedManualEditSerial, allowed]()
         {
@@ -27509,10 +27562,14 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     m_dynamicLookAssistSampler.start(
         std::move( job ),
         this,
-        [this, launchExp, launchTemp, launchTint, cutIn0, cutOut0, sampledDeadline, sampledAnchor, sampledTarget,
-         sampledTicket, savedCurve, totalFrames, sampledSourceStamp, sampledRequireSourceIdentity]( const DynamicLookAssistSampler::Result &result )
+        export_clip_hold::heldSamplerLanding( m_lookAssistPump, m_dynamicLookAssistSampler,
+            [this]( const DynamicLookAssistSampler::Result &result )
+            {
+                logInteractionEvent( QStringLiteral("look_assist.dynamic.sampler"), result.recordFields() );
+            },
+            [this, launchExp, launchTemp, launchTint, cutIn0, cutOut0, sampledDeadline, sampledAnchor, sampledTarget,
+             sampledTicket, savedCurve, totalFrames, sampledSourceStamp, sampledRequireSourceIdentity]( const DynamicLookAssistSampler::Result &result )
         {
-            logInteractionEvent( QStringLiteral("look_assist.dynamic.sampler"), result.recordFields() );
             const auto resumeIfWaiting = [this]( const void *identity )
             {
                 clearLookAssistProgress();
@@ -27544,7 +27601,6 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 }
                 return;
             }
-            if( result.generation != m_dynamicLookAssistSampler.generation() ) return;
             if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT )
             {
                 resumeIfWaiting( result.receiptIdentity );
@@ -27612,7 +27668,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             clearLookAssistProgress();
             requestFrameRefresh( true, "look-assist-dynamic-ready" );
             maybeResumeAutoPlayNextAfterLookAssist( ACTIVE_RECEIPT );
-        },
+        } ),
         [this]( int completed, int total )
         {
             if( total <= 0 || !m_fileLoaded || !ACTIVE_RECEIPT || !ACTIVE_RECEIPT->lookAssistDynamic() ) return;
@@ -27731,7 +27787,7 @@ void MainWindow::clearPresentationForClipOpen( const char *reason )
 void MainWindow::requestFrameRefresh( bool resetCurrentFrameCache, const char *reason )
 {
     // A pump turn must not reset the frame cache under the analysis. The analysis's own GUI-side steps are not a turn.
-    if( m_lookAssistPump.pumping() )
+    if( m_lookAssistPump.arrivedWhileClipIsHeld() )
     {
         const QByteArray heldReason( reason ? reason : "" );
         m_lookAssistPump.hold( [this, resetCurrentFrameCache, heldReason]()
@@ -29636,6 +29692,16 @@ void MainWindow::on_actionExport_triggered()
     exportHandler();
 }
 
+// The Play stop restores the receipt's debayer and Dual ISO settings, and the first frame presented afterwards sets them again.
+// A single-frame export does that first, so a frame presented late, while the dialog is open, no longer writes the clip.
+void MainWindow::settleClipAfterPlayStop( void )
+{
+    if( !m_playbackStopped ) return;
+    selectDebayerAlgorithm();
+    applyEffectiveDualIsoPlaybackSettings();
+    m_playbackStopped = false;
+}
+
 //Export actual frame as 16bit png
 void MainWindow::on_actionExportCurrentFrame_triggered()
 {
@@ -29648,19 +29714,32 @@ void MainWindow::on_actionExportCurrentFrame_triggered()
         QMessageBox::information( this, tr( "Export" ), tr( "The selected clip is not loaded yet. Select it again, then export the frame." ) );
         return;
     }
+    settleClipAfterPlayStop();
     SingleFrameExportDialog *exportDialog = new SingleFrameExportDialog( this,
                                                                          m_pMlvObject,
+                                                                         m_clipLifecycleBarrier,
                                                                          ACTIVE_RECEIPT->fileName(),
                                                                          ui->horizontalSliderPosition->value(),
                                                                          getHorizontalStretchFactor(true),
                                                                          getVerticalStretchFactor(true) );
     // r4 (adversary 0e65f0cc A1): the dialog holds m_pMlvObject across its event loop; no deferred reopen or
     // FileOpen may free it meanwhile.
-    const bool exportWasInProgress = m_exportInProgress;
-    m_exportInProgress = true;
+    export_clip_hold::DialogHold clipHold( m_lookAssistPump, m_exportInProgress );
+    // Ensure any in-flight preview render completes before the modal dialog runs async decode.
+    if( m_pRenderThread )
+    {
+        m_pRenderThread->lock();
+        const int droppedWarms = m_pRenderThread->dropQueuedPlaybackReconWarmsLocked();
+        m_pRenderThread->unlock();
+        // A dropped warm reports nothing back, so it is posted again: held here, run after the export. Its old post is given back.
+        m_playbackReconWarmPosts = playback_recon_warm_run::postsAfterDrop( m_playbackReconWarmPosts, droppedWarms );
+        if( droppedWarms > 0 ) postPlaybackReconWarm( m_playbackRoutePrewarmClipGeneration );
+    }
     exportDialog->exec();
-    m_exportInProgress = exportWasInProgress;
-    delete exportDialog;
+    delete exportDialog;   // waits for the worker
+    const auto held = clipHold.release();
+    if( !m_exportInProgress && m_fileLoaded ) m_frameChanged = true;
+    export_clip_hold::runHeld( held );
 }
 
 //Enable / Disable the highlight reconstruction
@@ -32853,43 +32932,46 @@ void MainWindow::hideAutoPlayNextFullscreenOverlay( void )
 
 void MainWindow::maybeResumeAutoPlayNextAfterLookAssist( const ReceiptSettings *receipt )
 {
-    if( !m_autoPlayNextWaitingForLookAssist || !receipt || m_autoPlayNextPendingReceipt != receipt )
-        return;
-    // A queued GUI landing can beat the worker's final in-flight decrement.
-    // Keep the existing timer and ticket until the worker has really left.
-    const auto state = automatedLookState();
-    if( m_nextClipAdmission.deferWhileBusy( m_nextClipTarget.matches( automatedLookTarget() ),
-                                             state.busy, state.failed ) ) return;
-    m_nextClipAdmission.complete( m_lookAssistPump, m_nextClipAdmission.ticket(),
-        [this, receipt]()
-        {
-            m_autoPlayNextWaitingForLookAssist = false;
-            m_autoPlayNextPendingReceipt = nullptr;
-            hideAutoPlayNextFullscreenOverlay();
-            m_lookAssistProgressMessage.clear( statusBar() );
-            return m_fileLoaded && SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0
-                && ACTIVE_RECEIPT == receipt && ui->actionAutoPlayNext
-                && ui->actionAutoPlayNext->isChecked()
-                && !ui->actionPlay->isChecked()
-                && m_nextClipTarget.matches( automatedLookTarget() ) && automatedLookState().ready();
-        },
-        [this]() {
-            const auto visit = m_nextClipTarget;
-            const auto before = m_sessionPlayOrigin.starts;
-            startPlayForAutoPlayNext();
-            m_sessionPlayOrigin.confirmNext( before, visit, ui->actionPlay->isChecked() );
-        },
-        [this, receipt]()
-        {
-            recordAutomatedLookRefusal( "auto-next", QStringLiteral("LOOK_ASSIST_NEXT_CLIP_REFUSED") );
-            if( m_fileLoaded && SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0
-                && ACTIVE_RECEIPT == receipt && ui->actionAutoPlayNext
-                && ui->actionAutoPlayNext->isChecked() && statusBar() )
-                m_lookAssistProgressMessage.showTemporary(
-                    statusBar(),
-                    tr( "Look Assist was not ready in time. Automatic playback stopped." ),
-                    10000 );
-        } );
+    // Not while an export has the clip. The ticket's deadline runs on: a next clip that is too late after the export is refused.
+    export_clip_hold::resumeAutoPlayNext( m_lookAssistPump, m_exportInProgress, m_autoPlayNextWaitingForLookAssist,
+                                          m_autoPlayNextPendingReceipt, receipt, [this, receipt]()
+    {
+        // A queued GUI landing can beat the worker's final in-flight decrement.
+        // Keep the existing timer and ticket until the worker has really left.
+        const auto state = automatedLookState();
+        if( m_nextClipAdmission.deferWhileBusy( m_nextClipTarget.matches( automatedLookTarget() ),
+                                                 state.busy, state.failed ) ) return;
+        m_nextClipAdmission.complete( m_lookAssistPump, m_nextClipAdmission.ticket(),
+            [this, receipt]()
+            {
+                m_autoPlayNextWaitingForLookAssist = false;
+                m_autoPlayNextPendingReceipt = nullptr;
+                hideAutoPlayNextFullscreenOverlay();
+                m_lookAssistProgressMessage.clear( statusBar() );
+                return m_fileLoaded && SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0
+                    && ACTIVE_RECEIPT == receipt && ui->actionAutoPlayNext
+                    && ui->actionAutoPlayNext->isChecked()
+                    && !ui->actionPlay->isChecked()
+                    && m_nextClipTarget.matches( automatedLookTarget() ) && automatedLookState().ready();
+            },
+            [this]() {
+                const auto visit = m_nextClipTarget;
+                const auto before = m_sessionPlayOrigin.starts;
+                startPlayForAutoPlayNext();
+                m_sessionPlayOrigin.confirmNext( before, visit, ui->actionPlay->isChecked() );
+            },
+            [this, receipt]()
+            {
+                recordAutomatedLookRefusal( "auto-next", QStringLiteral("LOOK_ASSIST_NEXT_CLIP_REFUSED") );
+                if( m_fileLoaded && SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0
+                    && ACTIVE_RECEIPT == receipt && ui->actionAutoPlayNext
+                    && ui->actionAutoPlayNext->isChecked() && statusBar() )
+                    m_lookAssistProgressMessage.showTemporary(
+                        statusBar(),
+                        tr( "Look Assist was not ready in time. Automatic playback stopped." ),
+                        10000 );
+            } );
+    } );
 }
 
 void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
@@ -32905,7 +32987,7 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
     const QString flavor = qEnvironmentVariable( "MLVAPP_AUTO_SESSION_SMOKE_FLAVOR", QStringLiteral( "cinematic" ) ).trimmed();
     const QString saveThumbsDir = qEnvironmentVariable( "MLVAPP_AUTO_SESSION_SMOKE_SAVE_THUMBS_DIR" ).trimmed();
 
-    QTimer::singleShot( 1000, this, [this, smokeDir, targetClips, importLimit, playSec, flavor, saveThumbsDir]()
+    const auto startSmoke = [this, smokeDir, targetClips, importLimit, playSec, flavor, saveThumbsDir]()
     {
         // Enforce Full Scale (1x) Full Quality playback even inside an isolated QSettings store.
         applyPlaybackPreviewResolution( static_cast<int>( PlaybackPreviewResolution::Full ), false, false );
@@ -33011,6 +33093,8 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
         poll->setInterval( 500 );
         connect( poll, &QTimer::timeout, this, [this, poll, st, targetClips, playSec, maxSmokeMs, saveThumbsDir, firstVisit, lookAssistDisabled]()
         {
+            // The smoke moves the playhead, starts Play and ends the app: none of it while an export reads the clip.
+            if( m_exportInProgress ) return;
             auto countSessionProgress = [this]( int *outLanded, int *outGradedThumbs )
             {
                 int landed = 0;
@@ -33117,7 +33201,8 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                 poll->stop();
                 if( isFullScreen() && ui->actionFullscreen ) ui->actionFullscreen->trigger();
                 const int exitCode = autoSessionSmokeSummaryExitCode( st->zeroSourceFrameCount );
-                QTimer::singleShot( 500, this, [exitCode]() { qApp->exit( exitCode ); } );
+                QTimer::singleShot( 500, this, [this, exitCode]() { export_clip_hold::runOrHoldForExport( m_lookAssistPump, m_exportInProgress,
+                    [exitCode]() { qApp->exit( exitCode ); } ); } );
                 return;
             }
             if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT )
@@ -33272,13 +33357,17 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
             }
         } );
         poll->start();
+    };
+    QTimer::singleShot( 1000, this, [this, startSmoke]()
+    {
+        export_clip_hold::runOrHoldForExport( m_lookAssistPump, m_exportInProgress, startSmoke );
     } );
 }
 
 void MainWindow::scheduleAutoPlayNextSafetyTimeout( const ReceiptSettings *pendingReceipt, quint64 ticket )
 {
     const int delay = qMin( 250, m_nextClipAdmission.remainingMs() );
-    QTimer::singleShot( delay, Qt::PreciseTimer, this, [this, pendingReceipt, ticket]()
+    const std::function<void()> check = [this, pendingReceipt, ticket]()
     {
         if( !m_nextClipAdmission.current( ticket ) || !m_autoPlayNextWaitingForLookAssist
             || m_autoPlayNextPendingReceipt != pendingReceipt )
@@ -33292,6 +33381,11 @@ void MainWindow::scheduleAutoPlayNextSafetyTimeout( const ReceiptSettings *pendi
             return;
         }
         maybeResumeAutoPlayNextAfterLookAssist( pendingReceipt );
+    };
+    // The whole check waits for an export, so the poll still runs if the next clip is busy again after it.
+    QTimer::singleShot( delay, Qt::PreciseTimer, this, [this, check]()
+    {
+        export_clip_hold::runOrHoldForExport( m_lookAssistPump, m_exportInProgress, check );
     } );
 }
 
@@ -33301,7 +33395,8 @@ void MainWindow::scheduleAutoPlayNextClip( void )
     const quint64 ticket = m_nextClipAdmission.begin();
     m_autoPlayNextWaitingForLookAssist = false;
     m_autoPlayNextPendingReceipt = nullptr;
-    QTimer::singleShot( 0, this, [this, ticket, origin]()
+    // An export that opens before this turn holds the clip that ended: the next clip opens after it.
+    const std::function<void()> playNextClip = [this, ticket, origin]()
     {
         const auto reject = [this, ticket]()
         {
@@ -33335,6 +33430,10 @@ void MainWindow::scheduleAutoPlayNextClip( void )
             return;
         }
         maybeResumeAutoPlayNextAfterLookAssist( pendingReceipt );
+    };
+    QTimer::singleShot( 0, this, [this, playNextClip]()
+    {
+        export_clip_hold::runOrHoldForExport( m_lookAssistPump, m_exportInProgress, playNextClip );
     } );
 }
 
@@ -34506,7 +34605,7 @@ void MainWindow::on_actionFullscreen_triggered( bool checked )
 void MainWindow::exportHandler( void )
 {
     // An export job replaces the clip, and that waits on the analysis's barrier borrower.
-    if( m_lookAssistPump.pumping() )
+    if( m_lookAssistPump.arrivedWhileClipIsHeld() )
     {
         m_lookAssistPump.hold( [this]() { exportHandler(); } );
         return;
@@ -34761,6 +34860,9 @@ void MainWindow::exportHandler( void )
 
         //Caching is in which state? Set it!
         if( ui->actionCaching->isChecked() ) on_actionCaching_triggered();
+
+        // What waited for this batch (runOrHoldForExport, resumeAutoPlayNext) runs now.
+        export_clip_hold::runHeld( m_lookAssistPump.releaseExternalHold() );
     }
 }
 
@@ -38699,7 +38801,7 @@ void MainWindow::notePlaybackSmokePresentedFrame(
 // PLAYBACK-STARTUP-WAIT-PREWARM-1 Row B (PlaybackRoutePrewarmPolicy.h): once per clip load, while paused.
 void MainWindow::runPlaybackRoutePrewarm( quint64 clipGeneration )
 {
-    if( m_lookAssistPump.pumping() )
+    if( m_lookAssistPump.arrivedWhileClipIsHeld() )
     {
         m_lookAssistPump.hold( [this, clipGeneration]() { runPlaybackRoutePrewarm( clipGeneration ); } );
         return;
@@ -38763,8 +38865,8 @@ void MainWindow::runPlaybackRoutePrewarm( quint64 clipGeneration )
 void MainWindow::postPlaybackReconWarm( quint64 clipGeneration )
 {
     m_playbackReconWarmRepostArmed = false;
-    // The warm renders this clip: it waits for the analysis, without spending a post.
-    if( m_lookAssistPump.pumping() )
+    // The warm renders this clip: it waits for the analysis or the export (r9, sol r8 B1), without spending a post.
+    if( m_exportInProgress || m_lookAssistPump.pumping() )
     {
         m_lookAssistPump.hold( [this, clipGeneration]() { postPlaybackReconWarm( clipGeneration ); } );
         return;
@@ -38781,6 +38883,7 @@ void MainWindow::postPlaybackReconWarm( quint64 clipGeneration )
         !m_pRenderThread->isIdle() );
     if( decision.run )
     {
+        if( !playback_recon_warm_run::postsRemain( m_playbackReconWarmPosts ) ) return;
         ++m_playbackReconWarmPosts;
         // the paused frame on screen is the frame Play renders first
         const int frame = m_lastPresentedRequestContextValid ? static_cast<int>( m_lastPresentedRequestContext.frameNumber )
@@ -38816,7 +38919,7 @@ void MainWindow::schedulePlaybackReconWarmRepost( playback_recon_warm_run::Reaso
 // then ALWAYS release the token -- including the skipped, stale-clip and playing cases.
 void MainWindow::onPlaybackReconWarmDone( const RenderFrameThread::PlaybackReconWarmDone &done )
 {
-    if( m_lookAssistPump.pumping() )
+    if( m_lookAssistPump.arrivedWhileClipIsHeld() )
     {
         const RenderFrameThread::PlaybackReconWarmDone heldDone = done;
         m_lookAssistPump.hold( [this, heldDone]() { onPlaybackReconWarmDone( heldDone ); } );
@@ -43109,9 +43212,9 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
             this,
             &MainWindow::frameReady,
             this,
-            [applyAfterBaselineFrame]()
+            [this, applyAfterBaselineFrame]()
             {
-                applyAfterBaselineFrame();
+                export_clip_hold::runOrHoldForExport( m_lookAssistPump, m_exportInProgress, applyAfterBaselineFrame );
             } );
 
         auto retry = std::make_shared<std::function<void()>>();
@@ -43181,11 +43284,16 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
             if( *applied ) { *retry = nullptr; return; }
             const int nextDelayMs = automatedWait
                 ? look_assist_lifecycle::deferredBaselineRetryDelayMs( true, remainingAutomatedMs() )
-                : 3000;
+                : export_clip_hold::kBaselineRetryMs;
             if( nextDelayMs == 0 ) { finish(); return; }
-            QTimer::singleShot( nextDelayMs, this, [retry]() { if( *retry ) (*retry)(); } );
+            export_clip_hold::armBaselineWait( m_lookAssistPump, m_exportInProgress, export_clip_hold::preciseSingleShot( this ),
+                                               nextDelayMs, automatedWait ? export_clip_hold::AfterExport::RunWhenDue
+                                                                          : export_clip_hold::AfterExport::WaitAgain,
+                                               [retry]() { if( *retry ) (*retry)(); } );
         };
-        QTimer::singleShot( 3000, this, [retry]() { if( *retry ) (*retry)(); } );
+        export_clip_hold::armBaselineWait( m_lookAssistPump, m_exportInProgress, export_clip_hold::preciseSingleShot( this ),
+                                           export_clip_hold::kBaselineRetryMs, export_clip_hold::AfterExport::RunWhenDue,
+                                           [retry]() { if( *retry ) (*retry)(); } );
         requestFrameRefresh( true, "look-assist-toggle-baseline" );
         return;
     }
@@ -44288,12 +44396,7 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
         setBadPixelCrosshairVisibility( false );
     }
 
-    if( m_playbackStopped == true )
-    {
-        selectDebayerAlgorithm();
-        applyEffectiveDualIsoPlaybackSettings();
-        m_playbackStopped = false;
-    }
+    settleClipAfterPlayStop();
 
     ui->actionDeleteSelectedClips->setEnabled( true );
 
@@ -46765,7 +46868,7 @@ void MainWindow::on_actionCheckForUpdates_triggered( void )
 void MainWindow::updateCheck(void)
 {
     // The startup timer can fire during a Look Assist analysis, and the check runs an event loop of its own.
-    if( m_lookAssistPump.pumping() )
+    if( m_lookAssistPump.arrivedWhileClipIsHeld() )
     {
         m_lookAssistPump.hold( [this]() { updateCheck(); } );
         return;

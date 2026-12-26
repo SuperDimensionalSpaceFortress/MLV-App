@@ -759,22 +759,24 @@ TEST(LookAssistAnalysisPumpWiring, EverySiteAPumpTurnCanReachHoldsItself)
         const char *guard;
     };
     const Site sites[] = {
-        { "void MainWindow::timerFrameEvent(", "if( m_lookAssistPump.sessionOpen() ) return;" },
+        // ASYNC-SINGLEFRAME-1141-1: clipIsHeld is sessionOpen or a single-frame export, arrivedWhileClipIsHeld is pumping or
+        // that export (tests/console/test_export_clip_hold.cpp, ThePumpsClipQuestionsCoverTheExport).
+        { "void MainWindow::timerFrameEvent(", "if( m_lookAssistPump.clipIsHeld() ) return;" },
         { "void MainWindow::timerEvent(", "m_fileLoaded && !m_lookAssistPump.sessionOpen()" },
         { "void MainWindow::resizeEvent(", "m_lookAssistPump.sessionOpen()" },
-        { "void MainWindow::updateCheck(", "m_lookAssistPump.pumping()" },
+        { "void MainWindow::updateCheck(", "m_lookAssistPump.arrivedWhileClipIsHeld()" },
         // Adversary A2: the request comes back at landing, it is not dropped.
         { "bool MainWindow::event(", "QEvent *const heldOpen = look_assist_pump::heldCopy( event );" },
-        { "void MainWindow::dropEvent(", "m_lookAssistPump.pumping()" },
-        { "void MainWindow::openMlvSet(", "m_lookAssistPump.pumping()" },
+        { "void MainWindow::dropEvent(", "m_lookAssistPump.arrivedWhileClipIsHeld()" },
+        { "void MainWindow::openMlvSet(", "m_lookAssistPump.arrivedWhileClipIsHeld()" },
         { "void MainWindow::onPlaybackPrepResultReady(", "m_lookAssistPump.holdsPresentation()" },
         { "void MainWindow::drawFrameReady(", "m_lookAssistPump.holdsPresentation()" },
-        { "void MainWindow::requestFrameRefresh(", "m_lookAssistPump.pumping()" },
+        { "void MainWindow::requestFrameRefresh(", "m_lookAssistPump.arrivedWhileClipIsHeld()" },
         { "void MainWindow::scheduleClipReopenRetry(", "m_lookAssistPump.sessionOpen()" },
-        { "void MainWindow::exportHandler(", "m_lookAssistPump.pumping()" },
-        { "void MainWindow::runPlaybackRoutePrewarm(", "m_lookAssistPump.pumping()" },
+        { "void MainWindow::exportHandler(", "m_lookAssistPump.arrivedWhileClipIsHeld()" },
+        { "void MainWindow::runPlaybackRoutePrewarm(", "m_lookAssistPump.arrivedWhileClipIsHeld()" },
         { "void MainWindow::postPlaybackReconWarm(", "m_lookAssistPump.pumping()" },
-        { "void MainWindow::onPlaybackReconWarmDone(", "m_lookAssistPump.pumping()" },
+        { "void MainWindow::onPlaybackReconWarmDone(", "m_lookAssistPump.arrivedWhileClipIsHeld()" },
     };
     for( const Site &site : sites )
     {
@@ -1282,7 +1284,7 @@ TEST(LookAssistAnalysisPumpWiring, ACurveWidgetResizeOnlyRedrawsAndNeverWritesTh
 TEST(LookAssistAnalysisPumpWiring, CloseEventHoldsTheCloseUntilLanding)
 {
     const QString body = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::closeEvent(" ) );
-    const int guard = body.indexOf( QStringLiteral( "m_lookAssistPump.sessionOpen()" ) );
+    const int guard = body.indexOf( QStringLiteral( "m_lookAssistPump.clipIsHeld()" ) );
     ASSERT_TRUE( guard >= 0 );
     const int held = body.indexOf( QStringLiteral( "m_lookAssistPump.hold( [this]() { close(); } );" ), guard );
     ASSERT_TRUE( held > guard );

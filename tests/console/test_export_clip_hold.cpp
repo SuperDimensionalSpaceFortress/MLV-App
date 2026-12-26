@@ -1,0 +1,1293 @@
+// ASYNC-SINGLEFRAME-1141-1: a single-frame export decodes the open clip on a worker while its dialog pumps the GUI thread.
+// These tests run the code MainWindow uses (platform/qt/ExportClipHold.h) with the real pump, barrier and export runner.
+// MainWindow cannot be built headless, so the ExportClipHoldWiring tests only read source text. The cases that need a real
+// sampler generation are in tests/pipeline/test_export_clip_hold_sampler.cpp.
+#include "../common/minitest.h"
+#include "../common/repo_paths.h"
+
+#include "../../platform/qt/ExportClipHold.h"
+#include "../../platform/qt/LookAssistLifecyclePolicy.h"
+#include "../../platform/qt/SingleFrameExportRunner.h"
+
+#include <QCoreApplication>
+#include <QElapsedTimer>
+#include <QEvent>
+#include <QEventLoop>
+#include <QFile>
+#include <QMetaObject>
+#include <QObject>
+#include <QRegularExpression>
+#include <QSemaphore>
+#include <QString>
+#include <QTextStream>
+#include <QTimer>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <functional>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+using look_assist_pump::AnalysisPump;
+using look_assist_pump::AnalysisWorker;
+
+namespace
+{
+
+QString readSource( const char *relative )
+{
+    const QString path = repo_file_path( QString::fromLatin1( relative ) );
+    QFile file( path );
+    if( path.isEmpty() || !file.open( QIODevice::ReadOnly | QIODevice::Text ) ) return QString();
+    QTextStream in( &file );
+    return in.readAll();
+}
+
+// The function whose definition starts at the signature, to its closing brace at column 0.
+QString functionBody( const QString &source, const char *signature )
+{
+    const int at = source.indexOf( QString::fromLatin1( signature ) );
+    if( at < 0 ) return QString();
+    const int end = source.indexOf( QStringLiteral( "\n}\n" ), at );
+    return end > at ? source.mid( at, end - at ) : QString();
+}
+
+bool pumpEventsUntil( const std::function<bool()> &done, int timeoutMs )
+{
+    QElapsedTimer clock;
+    clock.start();
+    while( !done() && clock.elapsed() < timeoutMs ) QCoreApplication::processEvents( QEventLoop::WaitForMoreEvents, 10 );
+    return done();
+}
+
+// A failed assertion releases nothing, so a job never waits for its test without a bound.
+constexpr int kJobWaitMs = 10000;
+
+struct FakeReceipt
+{
+};
+
+// MainWindow's Auto Play Next wait on a fake clock, with the real ticket. As there, `ready` ends the wait when it settles.
+struct NextClipWait
+{
+    AnalysisPump &pump;
+    const bool &exportInProgress;
+    std::chrono::steady_clock::time_point now{};
+    look_assist_lifecycle::NextClipAdmission admission{ [this]() { return now; } };
+    bool waiting = false;
+    const FakeReceipt *pending = nullptr;
+    int playStarts = 0;
+    int startsDuringExport = 0;
+    int refusals = 0;
+
+    NextClipWait( AnalysisPump &thePump, const bool &theFlag ) : pump( thePump ), exportInProgress( theFlag ) {}
+
+    void begin( const FakeReceipt *receipt )
+    {
+        admission.begin();
+        waiting = true;
+        pending = receipt;
+    }
+
+    void resume( const FakeReceipt *receipt )
+    {
+        export_clip_hold::resumeAutoPlayNext( pump, exportInProgress, waiting, pending, receipt, [this]()
+        {
+            admission.complete( pump, admission.ticket(),
+                [this]() { waiting = false; pending = nullptr; return true; },
+                [this]() { ++playStarts; if( exportInProgress ) ++startsDuringExport; },
+                [this]() { ++refusals; } );
+        } );
+    }
+};
+
+} // namespace
+
+TEST(ExportClipHold, ThePumpsClipQuestionsCoverTheExport)
+{
+    AnalysisPump pump;
+    bool exportInProgress = false;
+    ASSERT_FALSE( pump.clipIsHeld() );
+    ASSERT_FALSE( pump.arrivedWhileClipIsHeld() );
+    export_clip_hold::DialogHold hold( pump, exportInProgress );
+    ASSERT_TRUE( exportInProgress );
+    ASSERT_TRUE( pump.clipIsHeld() );
+    ASSERT_TRUE( pump.arrivedWhileClipIsHeld() );
+    hold.release();
+    ASSERT_FALSE( exportInProgress );
+    ASSERT_FALSE( pump.clipIsHeld() );
+    ASSERT_FALSE( pump.arrivedWhileClipIsHeld() );
+
+    // An open session holds the clip from timers, but the session's own GUI-side steps are no arrival.
+    AnalysisWorker worker;
+    pump.beginSession( &worker );
+    ASSERT_TRUE( pump.clipIsHeld() );
+    ASSERT_FALSE( pump.arrivedWhileClipIsHeld() );
+    pump.endSession();
+}
+
+// Case 1: a queued result is delivered by the dialog's event loop. It waits for the end of the export and then runs once.
+TEST(ExportClipHold, AResultThatArrivesDuringTheExportRunsOnceAfterIt)
+{
+    AnalysisPump pump;
+    bool exportInProgress = false;
+    QObject receiver;
+    int delivered = 0;
+    int landed = 0;
+    export_clip_hold::DialogHold hold( pump, exportInProgress );
+    QMetaObject::invokeMethod( &receiver, [&]()
+    {
+        ++delivered;
+        pump.runOrHold( [&landed]() { ++landed; } );
+    }, Qt::QueuedConnection );
+    ASSERT_TRUE( pumpEventsUntil( [&]() { return delivered == 1; }, 5000 ) );
+    ASSERT_EQ( 0, landed );
+    export_clip_hold::runHeld( hold.release() );
+    ASSERT_EQ( 1, landed );
+    QCoreApplication::processEvents();
+    ASSERT_TRUE( pump.releaseExternalHold().isEmpty() );
+    ASSERT_EQ( 1, landed );
+}
+
+// Case 3: an analysis session held the result. It is handed back while an export is open, is held again, and runs once after
+// the export. By then the callback that delivered it is gone.
+TEST(ExportClipHold, AResultHeldByASessionThatMeetsTheExportRunsOnceAfterItWithoutItsOwner)
+{
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    bool exportInProgress = false;
+    int landed = 0;
+    int landedValue = 0;
+    pump.beginSession( &worker );
+    {
+        const auto value = std::make_shared<int>( 42 );
+        std::function<void()> callback = [&, value]()
+        {
+            pump.runOrHold( [&landed, &landedValue, value]()
+            {
+                ++landed;
+                landedValue = *value;
+            } );
+        };
+        callback();
+    }
+    auto fromSession = pump.endSession();
+    ASSERT_EQ( 1, static_cast<int>( fromSession.size() ) );
+
+    export_clip_hold::DialogHold hold( pump, exportInProgress );
+    export_clip_hold::runHeld( fromSession );
+    fromSession.clear();
+    ASSERT_EQ( 0, landed );
+    export_clip_hold::runHeld( hold.release() );
+    ASSERT_EQ( 1, landed );
+    ASSERT_EQ( 42, landedValue );
+    ASSERT_TRUE( pump.releaseExternalHold().isEmpty() );
+}
+
+// The sampler's record names every delivered result (LookAssistSamplerProcessWiring), also one that was held and never lands.
+TEST(ExportClipHold, AHeldSamplerResultIsOnRecordWhenItArrives)
+{
+    struct FakeSampler
+    {
+        struct Result
+        {
+            uint64_t generation;
+        };
+        uint64_t current = 1;
+        uint64_t generation() const { return current; }
+    } sampler;
+    AnalysisPump pump;
+    bool exportInProgress = false;
+    int recorded = 0;
+    int landed = 0;
+    const auto deliver = export_clip_hold::heldSamplerLanding( pump, sampler,
+        [&recorded]( const FakeSampler::Result & ) { ++recorded; },
+        [&landed]( const FakeSampler::Result & ) { ++landed; } );
+    export_clip_hold::DialogHold hold( pump, exportInProgress );
+    deliver( FakeSampler::Result{ 1 } );
+    ASSERT_EQ( 1, recorded );
+    ASSERT_EQ( 0, landed );
+    sampler.current = 2;   // another clip, or a cancel, before the held result comes back
+    export_clip_hold::runHeld( hold.release() );
+    ASSERT_EQ( 1, recorded );
+    ASSERT_EQ( 0, landed );
+    deliver( FakeSampler::Result{ 2 } );
+    ASSERT_EQ( 2, recorded );
+    ASSERT_EQ( 1, landed );
+}
+
+// Case 4: a clip change does what MainWindow does before it frees the clip: beginMutation, then wait for the borrowers.
+TEST(ExportClipHold, TheClipCannotBeFreedWhileTheExportJobReadsIt)
+{
+    ClipLifecycleBarrier barrier;
+    QSemaphore reading;   // before the runner, whose end waits for the job that uses them
+    QSemaphore finish;
+    SingleFrameExportRunner runner;
+    ASSERT_TRUE( runner.start( export_clip_hold::withClipBorrow<SingleFrameExportResult>(
+        barrier, barrier.generation(), [&]() -> SingleFrameExportResult
+    {
+        reading.release();
+        finish.tryAcquire( 1, kJobWaitMs );
+        SingleFrameExportResult result;
+        result.ok = true;
+        return result;
+    } ) ) );
+    ASSERT_TRUE( reading.tryAcquire( 1, 5000 ) );
+    barrier.beginMutation();
+    const bool freeableWhileReading = barrier.waitForNoBorrowersFor( std::chrono::milliseconds( 50 ) );
+    finish.release();
+    ASSERT_FALSE( freeableWhileReading );
+    // The GUI thread runs no event here, so neither the job nor its borrow waits for the GUI thread or the completion poll.
+    ASSERT_TRUE( barrier.waitForNoBorrowersFor( std::chrono::milliseconds( 5000 ) ) );
+    ASSERT_TRUE( runner.isRunning() );
+    ASSERT_TRUE( pumpEventsUntil( [&]() { return !runner.isRunning(); }, 5000 ) );
+}
+
+TEST(ExportClipHold, AJobThatThrowsGivesTheClipBack)
+{
+    ClipLifecycleBarrier barrier;
+    QSemaphore reading;
+    QSemaphore finish;
+    bool reportedOk = true;
+    SingleFrameExportRunner runner;
+    QObject::connect( &runner, &SingleFrameExportRunner::finished, &runner,
+                      [&]( const SingleFrameExportResult &result ) { reportedOk = result.ok; } );
+    ASSERT_TRUE( runner.start( export_clip_hold::withClipBorrow<SingleFrameExportResult>(
+        barrier, barrier.generation(), [&]() -> SingleFrameExportResult
+    {
+        reading.release();
+        finish.tryAcquire( 1, kJobWaitMs );
+        throw std::runtime_error( "decode failed" );
+    } ) ) );
+    ASSERT_TRUE( reading.tryAcquire( 1, 5000 ) );
+    const int borrowersWhileReading = barrier.borrowerCount();
+    finish.release();
+    ASSERT_EQ( 1, borrowersWhileReading );
+    ASSERT_TRUE( barrier.waitForNoBorrowersFor( std::chrono::milliseconds( 5000 ) ) );
+    ASSERT_TRUE( pumpEventsUntil( [&]() { return !runner.isRunning(); }, 5000 ) );
+    ASSERT_FALSE( reportedOk );
+}
+
+TEST(ExportClipHold, AJobThatNeverRunsGivesTheClipBack)
+{
+    ClipLifecycleBarrier barrier;
+    {
+        const std::function<int()> job =
+            export_clip_hold::withClipBorrow<int>( barrier, barrier.generation(), []() { return 1; } );
+        ASSERT_TRUE( static_cast<bool>( job ) );
+        ASSERT_EQ( 1, barrier.borrowerCount() );
+    }
+    ASSERT_EQ( 0, barrier.borrowerCount() );
+}
+
+// The dialog keeps the generation it opened with. After a clip change no job starts, so none reads the freed clip.
+TEST(ExportClipHold, AJobForAClipThatWasReplacedNeverStarts)
+{
+    ClipLifecycleBarrier barrier;
+    const uint64_t openedWith = barrier.generation();
+    bool ran = false;
+    const std::function<SingleFrameExportResult()> work = [&ran]()
+    {
+        ran = true;
+        return SingleFrameExportResult{};
+    };
+    barrier.beginMutation();
+    SingleFrameExportRunner runner;
+    // while the new clip loads
+    ASSERT_FALSE( runner.start( export_clip_hold::withClipBorrow<SingleFrameExportResult>( barrier, openedWith, work ) ) );
+    barrier.reopen();
+    ASSERT_FALSE( runner.start( export_clip_hold::withClipBorrow<SingleFrameExportResult>( barrier, openedWith, work ) ) );
+    ASSERT_FALSE( runner.isRunning() );
+    ASSERT_FALSE( ran );
+    ASSERT_EQ( 0, barrier.borrowerCount() );
+}
+
+// Case 5.
+TEST(ExportClipHold, HeldResultsComeBackInOrder)
+{
+    AnalysisPump pump;
+    bool exportInProgress = false;
+    std::vector<int> ran;
+    export_clip_hold::DialogHold hold( pump, exportInProgress );
+    for( int i = 0; i < 5; ++i )
+    {
+        if( i % 2 ) pump.runOrHold( [&ran, i]() { ran.push_back( i ); } );
+        else export_clip_hold::runOrHoldForExport( pump, exportInProgress, [&ran, i]() { ran.push_back( i ); } );
+    }
+    ASSERT_TRUE( ran.empty() );
+    export_clip_hold::runHeld( hold.release() );
+    ASSERT_EQ( 5, static_cast<int>( ran.size() ) );
+    for( int i = 0; i < 5; ++i ) ASSERT_EQ( i, ran[static_cast<size_t>( i )] );
+}
+
+TEST(ExportClipHold, AnExportThatEndsInsideASessionLosesNothing)
+{
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    bool exportInProgress = false;
+    int landed = 0;
+    export_clip_hold::DialogHold hold( pump, exportInProgress );
+    pump.runOrHold( [&landed]() { ++landed; } );
+    pump.beginSession( &worker );
+    export_clip_hold::runHeld( hold.release() );
+    ASSERT_EQ( 0, landed );   // the session still has the clip
+    export_clip_hold::runHeld( pump.endSession() );
+    ASSERT_EQ( 1, landed );
+}
+
+TEST(ExportClipHold, ANestedExportNeitherSetsNorReleasesTheHold)
+{
+    AnalysisPump pump;
+    bool exportInProgress = false;
+    int landed = 0;
+    export_clip_hold::DialogHold outer( pump, exportInProgress );
+    pump.runOrHold( [&landed]() { ++landed; } );
+    {
+        export_clip_hold::DialogHold inner( pump, exportInProgress );
+        export_clip_hold::runHeld( inner.release() );
+    }
+    ASSERT_TRUE( exportInProgress );
+    ASSERT_TRUE( pump.externalHold() );
+    ASSERT_EQ( 0, landed );
+    export_clip_hold::runHeld( outer.release() );
+    ASSERT_FALSE( exportInProgress );
+    ASSERT_FALSE( pump.externalHold() );
+    ASSERT_EQ( 1, landed );
+
+    // Inside a batch export, which sets only the flag, a dialog leaves the pump's hold off and the flag on.
+    exportInProgress = true;
+    export_clip_hold::DialogHold insideBatch( pump, exportInProgress );
+    ASSERT_FALSE( pump.externalHold() );
+    ASSERT_TRUE( insideBatch.release().isEmpty() );
+    ASSERT_TRUE( exportInProgress );
+}
+
+// Case 6, opus key3 blocker: the inline Look Assist landing calls this directly, not through the pump.
+TEST(ExportClipHold, AutoPlayNextStartsPlayOnceAndOnlyAfterTheExport)
+{
+    AnalysisPump pump;
+    bool exportInProgress = false;
+    const FakeReceipt receipt;
+    const FakeReceipt otherReceipt;
+    NextClipWait next( pump, exportInProgress );
+    next.begin( &receipt );
+    export_clip_hold::DialogHold hold( pump, exportInProgress );
+    next.resume( &receipt );
+    next.resume( &receipt );   // the inline landing and the safety timeout can both ask
+    next.resume( &otherReceipt );
+    ASSERT_EQ( 0, next.playStarts );
+    ASSERT_EQ( 0, next.refusals );
+    ASSERT_TRUE( next.waiting );
+    export_clip_hold::runHeld( hold.release() );
+    ASSERT_EQ( 1, next.playStarts );
+    ASSERT_EQ( 0, next.startsDuringExport );
+    ASSERT_EQ( 0, next.refusals );
+    ASSERT_FALSE( next.waiting );
+    ASSERT_TRUE( next.pending == nullptr );
+    next.resume( &receipt );
+    ASSERT_EQ( 1, next.playStarts );
+}
+
+// The ticket's deadline runs on during an export. Whenever the grade lands and the export ends, Play starts at most once, only
+// after the export, and only in time; a next clip that is too late is refused once.
+TEST(ExportClipHold, AutoPlayNextDeadlineSweepAnExportNeverBringsALatePlay)
+{
+    const int budget = look_assist_lifecycle::automatedLookTimeoutMs;
+    const FakeReceipt receipt;
+    int points = 0;
+    int wrong = 0;
+    for( const bool batch : { false, true } )
+        for( const int landMs : { 0, 1, 1000, budget - 1, budget, budget + 1 } )
+            for( const int afterMs : { 0, 1, 2999, budget - 1, budget, budget + 1 } )
+            {
+                AnalysisPump pump;
+                bool exportInProgress = false;
+                NextClipWait next( pump, exportInProgress );
+                next.begin( &receipt );
+                const auto start = next.now;
+                std::unique_ptr<export_clip_hold::DialogHold> dialog;
+                if( batch ) exportInProgress = true;
+                else dialog = std::make_unique<export_clip_hold::DialogHold>( pump, exportInProgress );
+                next.now = start + std::chrono::milliseconds( landMs );
+                next.resume( &receipt );
+                const bool silentDuringExport = next.playStarts == 0 && next.refusals == 0;
+                next.now += std::chrono::milliseconds( afterMs );
+                if( batch ) exportInProgress = false;
+                export_clip_hold::runHeld( dialog ? dialog->release() : pump.releaseExternalHold() );
+                const bool inTime = landMs + afterMs < budget;
+                ++points;
+                if( !silentDuringExport || next.playStarts != ( inTime ? 1 : 0 ) || next.refusals != ( inTime ? 0 : 1 ) )
+                {
+                    if( ++wrong <= 5 )
+                        std::fprintf( stderr, "[next-clip-sweep] wrong: batch=%d land=%d ms, export ends %d ms later, plays=%d refusals=%d\n",
+                                      batch ? 1 : 0, landMs, afterMs, next.playStarts, next.refusals );
+                }
+            }
+    std::fprintf( stderr, "[next-clip-sweep] points=%d wrong=%d\n", points, wrong );
+    ASSERT_EQ( 0, wrong );
+}
+
+// Case 7: a batch export sets only m_exportInProgress. What meets it waits in the pump and exportHandler hands it back.
+TEST(ExportClipHold, WorkThatMeetsABatchExportRunsOnceAfterTheBatch)
+{
+    AnalysisPump pump;
+    bool exportInProgress = true;
+    const FakeReceipt receipt;
+    NextClipWait next( pump, exportInProgress );
+    next.begin( &receipt );
+    int nextClips = 0;
+    next.resume( &receipt );
+    export_clip_hold::runOrHoldForExport( pump, exportInProgress, [&nextClips]() { ++nextClips; } );
+    ASSERT_EQ( 0, next.playStarts );
+    ASSERT_EQ( 0, nextClips );
+    exportInProgress = false;
+    export_clip_hold::runHeld( pump.releaseExternalHold() );
+    ASSERT_EQ( 1, next.playStarts );
+    ASSERT_EQ( 1, nextClips );
+    ASSERT_TRUE( pump.releaseExternalHold().isEmpty() );
+}
+
+namespace
+{
+
+enum class ModelJob
+{
+    Works,
+    FailsAndEnds,      // the job shows its error and sends exportReady
+    FailsAndReturns    // the job returns without it, as seven returns of MainWindow did up to 60f520cc
+};
+
+// exportHandler's order of steps with the real pump and hold: drop the job that ended, start the next one, or end the batch,
+// put the flag down and hand back what was held. It is a model: the real handler and jobs need the window. That the real jobs
+// all end is read from the source in EveryReturnOfABatchExportEndsItsJob.
+struct BatchModel
+{
+    AnalysisPump &pump;
+    std::vector<ModelJob> queue;
+    std::function<void()> duringJob;
+    bool exportInProgress = false;
+    bool running = false;
+    int started = 0;
+    int batchesEnded = 0;
+
+    void exportReady()
+    {
+        if( running ) queue.erase( queue.begin() );
+        running = true;
+        exportInProgress = true;
+        if( !queue.empty() )
+        {
+            ++started;
+            duringJob();
+            if( queue.front() != ModelJob::FailsAndReturns ) exportReady();
+            return;
+        }
+        running = false;
+        exportInProgress = false;
+        ++batchesEnded;
+        export_clip_hold::runHeld( pump.releaseExternalHold() );
+    }
+};
+
+} // namespace
+
+// r17: a timed exit that a batch holds runs once, after the batch, also when a job fails early. The last row is the defect: a job
+// that returns without exportReady strands the batch, the jobs after it and the exit.
+TEST(ExportClipHold, ATimedExitHeldByABatchWhoseJobFailsEarlyRunsOnceAfterTheBatch)
+{
+    struct Row
+    {
+        std::vector<ModelJob> jobs;
+        int started;
+        int exits;
+    };
+    const Row rows[] = {
+        { { ModelJob::Works, ModelJob::Works }, 2, 1 },
+        { { ModelJob::FailsAndEnds }, 1, 1 },
+        { { ModelJob::FailsAndEnds, ModelJob::Works }, 2, 1 },
+        { { ModelJob::Works, ModelJob::FailsAndEnds }, 2, 1 },
+        { { ModelJob::FailsAndEnds, ModelJob::FailsAndEnds, ModelJob::Works }, 3, 1 },
+        { { ModelJob::FailsAndReturns, ModelJob::Works }, 1, 0 },
+    };
+    for( const Row &row : rows )
+    {
+        AnalysisPump pump;
+        QObject context;
+        bool timerFired = false;
+        int exits = 0;
+        int exitsBeforeTheEnd = 0;
+        BatchModel batch{ pump, row.jobs, {} };
+        batch.duringJob = [&]() { pumpEventsUntil( [&]() { return timerFired; }, kJobWaitMs ); };
+        QTimer::singleShot( 0, &context, [&]()
+        {
+            timerFired = true;
+            export_clip_hold::runOrHoldForExport( pump, batch.exportInProgress, [&]()
+            {
+                ++exits;
+                if( batch.batchesEnded != 1 ) ++exitsBeforeTheEnd;
+            } );
+        } );
+        batch.exportReady();
+        ASSERT_TRUE( timerFired );
+        ASSERT_EQ( row.started, batch.started );
+        ASSERT_EQ( row.exits, exits );
+        ASSERT_EQ( 0, exitsBeforeTheEnd );
+        ASSERT_EQ( row.exits, batch.batchesEnded );
+        ASSERT_EQ( row.exits == 0, batch.exportInProgress );
+    }
+}
+
+// Adversary 78fd1e8f A4: a timer that ends the app falls due while an export is busy. qApp->exit ends every running event
+// loop, the dialog's too (here a stand-in ends that loop), so it waits until the export has reported how its job ended.
+TEST(ExportClipHold, AnExitThatFallsDueDuringABusyExportWaitsForItsResult)
+{
+    AnalysisPump pump;
+    bool exportInProgress = false;
+    QSemaphore finish;
+    QEventLoop dialogLoop;
+    int exits = 0;
+    int reports = 0;
+    bool reportedOk = true;
+    SingleFrameExportRunner runner;
+    QObject::connect( &runner, &SingleFrameExportRunner::finished, &runner, [&]( const SingleFrameExportResult &result )
+    {
+        ++reports;
+        reportedOk = result.ok;
+        dialogLoop.exit( 7 );
+    } );
+    export_clip_hold::DialogHold hold( pump, exportInProgress );
+    ASSERT_TRUE( runner.start( [&finish]()
+    {
+        finish.tryAcquire( 1, kJobWaitMs );
+        SingleFrameExportResult result;
+        result.ok = false;   // the save failed
+        return result;
+    } ) );
+    QTimer::singleShot( 20, &runner, [&]()
+    {
+        export_clip_hold::runOrHoldForExport( pump, exportInProgress, [&]()
+        {
+            ++exits;
+            dialogLoop.exit( 0 );
+        } );
+        finish.release();
+    } );
+    const int loopCode = dialogLoop.exec();
+    ASSERT_EQ( 7, loopCode );
+    ASSERT_EQ( 1, reports );
+    ASSERT_FALSE( reportedOk );
+    ASSERT_EQ( 0, exits );
+    export_clip_hold::runHeld( hold.release() );
+    ASSERT_EQ( 1, exits );
+}
+
+// Adversary 78fd1e8f A2: Qt's default timer may fire up to 5% early, and a give-up that early drops a frame that was in time.
+// Only the precise type never does, on every platform, so the test asks the timer for its type.
+TEST(ExportClipHold, TheBaselineWaitUsesATimerThatNeverFiresEarly)
+{
+    QObject context;
+    int fired = 0;
+    export_clip_hold::preciseSingleShot( &context )( 30, [&fired]() { ++fired; } );
+    const QTimer *timer = context.findChild<QTimer *>();
+    ASSERT_TRUE( timer != nullptr );
+    ASSERT_TRUE( timer->timerType() == Qt::PreciseTimer );
+    ASSERT_TRUE( timer->isSingleShot() );
+    ASSERT_EQ( 30, timer->interval() );
+    ASSERT_TRUE( pumpEventsUntil( [&]() { return fired > 0; }, 5000 ) );
+    QCoreApplication::sendPostedEvents( nullptr, QEvent::DeferredDelete );
+    ASSERT_TRUE( context.findChild<QTimer *>() == nullptr );
+    ASSERT_EQ( 1, fired );
+}
+
+// A give-up that an analysis session held comes back while an export is open. The frame could not be drawn meanwhile, so the
+// grade gets its full wait again after the export.
+TEST(ExportClipHold, AGiveUpThatASessionHeldAsksAboutTheExportAgain)
+{
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    bool exportInProgress = false;
+    std::vector<std::function<void()>> timers;
+    std::vector<int> waits;
+    int due = 0;
+    const auto fire = [&timers]( size_t index )
+    {
+        const std::function<void()> work = timers[index];
+        work();
+    };
+    export_clip_hold::armBaselineWait(
+        pump, exportInProgress, [&]( int ms, std::function<void()> work )
+        {
+            waits.push_back( ms );
+            timers.push_back( std::move( work ) );
+        }, 1234, export_clip_hold::AfterExport::WaitAgain, [&due]() { ++due; } );
+    ASSERT_EQ( 1, static_cast<int>( timers.size() ) );
+    pump.beginSession( &worker );
+    fire( 0 );
+    const auto fromSession = pump.endSession();
+    ASSERT_EQ( 0, due );
+    {
+        export_clip_hold::DialogHold hold( pump, exportInProgress );
+        export_clip_hold::runHeld( fromSession );
+        export_clip_hold::runHeld( hold.release() );
+    }
+    ASSERT_EQ( 0, due );
+    ASSERT_EQ( 2, static_cast<int>( timers.size() ) );
+    fire( 1 );
+    ASSERT_EQ( 1, due );
+    ASSERT_EQ( 2, static_cast<int>( timers.size() ) );
+    for( const int ms : waits ) ASSERT_EQ( 1234, ms );
+}
+
+namespace
+{
+
+struct ExportInterval
+{
+    int openMs;
+    int closeMs;
+};
+
+// A dialog sets the flag and the pump's hold. A batch sets only the flag, and exportHandler hands back what was held.
+enum class ExportKind
+{
+    Dialog,
+    Batch
+};
+
+struct BaselineRun
+{
+    int resetsDuringExport = 0;
+    int resets = 0;
+    int firstResetAtMs = -1;
+    int applied = 0;
+    bool gaveUp = false;
+    int abandonedAtMs = 0;   // only when gaveUp
+};
+
+// Look Assist's baseline wait on a fake clock. The first frame never settles, so the grade needs the frame that a retry
+// asks for. That frame takes renderMs. An export draws nothing: a frame not yet drawn when it opens starts again after it.
+// The retry loop is MainWindow's: by hand it asks for one more frame and then gives up; with an automated budget (budgetMs > 0)
+// it asks again until the budget ends. The budget runs on during an export.
+BaselineRun runBaselineWait( const std::vector<ExportInterval> &exports, int renderMs, ExportKind exportKind = ExportKind::Dialog,
+                             int budgetMs = 0 )
+{
+    struct Timer
+    {
+        int dueMs;
+        std::function<void()> work;
+    };
+    AnalysisPump pump;
+    bool exportInProgress = false;
+    int nowMs = 0;
+    std::vector<Timer> timers;
+    BaselineRun run;
+    bool framePending = false;
+    int frameDueMs = 0;   // only while a frame is pending and no export is open
+
+    const bool automated = budgetMs > 0;
+    const auto schedule = [&]( int ms, std::function<void()> work ) { timers.push_back( Timer{ nowMs + ms, std::move( work ) } ); };
+    const auto giveUp = [&]()
+    {
+        run.gaveUp = true;
+        run.abandonedAtMs = nowMs;
+    };
+    bool firstRetry = true;
+    std::function<void()> retry = [&]()
+    {
+        if( run.applied || run.gaveUp ) return;
+        const bool isFirst = firstRetry;
+        firstRetry = false;
+        const int remainingMs = std::max( 0, budgetMs - nowMs );
+        const int nextMs = look_assist_lifecycle::deferredBaselineRetryDelayMs( automated, remainingMs );
+        if( isFirst ? ( automated && remainingMs <= 0 ) : nextMs == 0 ) { giveUp(); return; }
+        if( ++run.resets == 1 ) run.firstResetAtMs = nowMs;
+        if( exportInProgress ) ++run.resetsDuringExport;
+        framePending = true;
+        frameDueMs = nowMs + renderMs;
+        export_clip_hold::armBaselineWait( pump, exportInProgress, schedule, automated ? nextMs : export_clip_hold::kBaselineRetryMs,
+                                           automated ? export_clip_hold::AfterExport::RunWhenDue : export_clip_hold::AfterExport::WaitAgain,
+                                           retry );
+    };
+    export_clip_hold::armBaselineWait( pump, exportInProgress, schedule, export_clip_hold::kBaselineRetryMs,
+                                       export_clip_hold::AfterExport::RunWhenDue, retry );
+
+    std::unique_ptr<export_clip_hold::DialogHold> dialog;
+    size_t nextExport = 0;
+    for( int step = 0; step < 1000; ++step )
+    {
+        // the earliest of: the dialog opening or closing, a due timer, a drawn frame
+        int atMs = 0;
+        int kind = 0;   // 0: nothing left to happen
+        size_t timerIndex = 0;
+        const auto consider = [&]( int dueMs, int what )
+        {
+            if( kind != 0 && dueMs >= atMs ) return false;
+            atMs = dueMs;
+            kind = what;
+            return true;
+        };
+        if( exportInProgress ) consider( exports[nextExport].closeMs, 1 );
+        else if( nextExport < exports.size() ) consider( exports[nextExport].openMs, 2 );
+        if( framePending && !exportInProgress ) consider( frameDueMs, 3 );
+        for( size_t i = 0; i < timers.size(); ++i )
+            if( consider( timers[i].dueMs, 4 ) ) timerIndex = i;
+        if( kind == 0 ) break;
+        nowMs = std::max( nowMs, atMs );
+        if( kind == 1 )
+        {
+            if( !dialog ) exportInProgress = false;
+            const auto held = dialog ? dialog->release() : pump.releaseExternalHold();
+            dialog.reset();
+            ++nextExport;
+            if( framePending ) frameDueMs = nowMs + renderMs;
+            export_clip_hold::runHeld( held );
+        }
+        else if( kind == 2 )
+        {
+            if( exportKind == ExportKind::Dialog ) dialog = std::make_unique<export_clip_hold::DialogHold>( pump, exportInProgress );
+            else exportInProgress = true;
+        }
+        else if( kind == 3 )
+        {
+            framePending = false;
+            if( !run.gaveUp ) ++run.applied;
+        }
+        else
+        {
+            const std::function<void()> work = timers[timerIndex].work;
+            timers.erase( timers.begin() + static_cast<std::ptrdiff_t>( timerIndex ) );
+            work();
+        }
+    }
+    return run;
+}
+
+std::vector<int> sweepPoints( int fromMs, int toMs, int stepMs )
+{
+    std::vector<int> points;
+    for( int ms = fromMs; ms <= toMs; ms += stepMs ) points.push_back( ms );
+    const int wait = export_clip_hold::kBaselineRetryMs;
+    for( const int bound : { wait, 2 * wait, 3 * wait } )
+        for( const int off : { -1, 0, 1 } )
+            if( bound + off >= fromMs && bound + off <= toMs ) points.push_back( bound + off );
+    return points;
+}
+
+// The first retry never comes later than without the hold: at the end of its wait, or when the export that is open then closes.
+int firstRetryDueMs( const std::vector<ExportInterval> &exports )
+{
+    int dueMs = export_clip_hold::kBaselineRetryMs;
+    for( const ExportInterval &interval : exports )
+        if( interval.openMs <= dueMs && dueMs < interval.closeMs ) dueMs = interval.closeMs;
+    return dueMs;
+}
+
+} // namespace
+
+// Case 6, sol blocker, and the timing sweep over both 3 s timeouts: whenever an export opens and closes, the retry never
+// resets the frame cache during it, and a frame that takes less than the wait is always in time for the waiting grade.
+// Every point runs for a single-frame export and (adversary 78fd1e8f A7) for a batch export.
+static void sweepBaselineWait( ExportKind kind )
+{
+    const int wait = export_clip_hold::kBaselineRetryMs;
+    int points = 0;
+    int resetsDuringExport = 0;
+    int gradesLost = 0;
+    int badGiveUps = 0;
+    int lateRetries = 0;
+    const auto check = [&]( const std::vector<ExportInterval> &exports )
+    {
+        const int lastCloseMs = exports.empty() ? 0 : exports.back().closeMs;
+        for( const int renderMs : { 5, wait / 2, wait - 5 } )
+        {
+            const BaselineRun run = runBaselineWait( exports, renderMs, kind );
+            ++points;
+            resetsDuringExport += run.resetsDuringExport;
+            if( run.applied != 1 || run.gaveUp )
+            {
+                if( ++gradesLost <= 5 )
+                    std::fprintf( stderr, "[baseline-sweep] grade lost: first export %d..%d ms, last close %d ms, render %d ms\n",
+                                  exports.empty() ? -1 : exports.front().openMs, exports.empty() ? -1 : exports.front().closeMs,
+                                  lastCloseMs, renderMs );
+            }
+        }
+        // The other side of the bound: a frame that never comes is given up once, and not long after the last export.
+        const BaselineRun never = runBaselineWait( exports, 1000000, kind );
+        ++points;
+        resetsDuringExport += never.resetsDuringExport;
+        if( never.firstResetAtMs != firstRetryDueMs( exports ) ) ++lateRetries;
+        const bool givenUp = never.applied == 0 && never.resets == 1 && never.gaveUp && never.abandonedAtMs >= 2 * wait
+            && never.abandonedAtMs <= std::max( 2 * wait, lastCloseMs + 2 * wait );
+        if( !givenUp && ++badGiveUps <= 5 )
+            std::fprintf( stderr, "[baseline-sweep] give-up at %d ms, resets %d, last close %d ms\n",
+                          never.abandonedAtMs, never.resets, lastCloseMs );
+    };
+
+    check( {} );
+    for( const int openMs : sweepPoints( 0, 3 * wait + 500, 100 ) )
+        for( const int lengthMs : { 1, 100, 700, 1500, 2500, 2900, wait - 1, wait, wait + 1, wait + 100, 2 * wait, 3 * wait } )
+            check( { { openMs, openMs + lengthMs } } );
+    // Two exports, one after the other, with every gap up to more than one wait.
+    for( const int openMs : { 100, wait - 100, wait + 100, wait + 1500, 2 * wait - 100 } )
+        for( const int lengthMs : { 100, 1500, wait + 100 } )
+            for( const int gapMs : sweepPoints( 1, wait + 501, 100 ) )
+                for( const int secondMs : { 1, 1500, wait + 100 } )
+                {
+                    const int secondOpen = openMs + lengthMs + gapMs;
+                    check( { { openMs, openMs + lengthMs }, { secondOpen, secondOpen + secondMs } } );
+                }
+    std::fprintf( stderr, "[baseline-sweep] %s points=%d resets_during_export=%d grades_lost=%d bad_give_ups=%d late_retries=%d\n",
+                  kind == ExportKind::Dialog ? "single-frame" : "batch", points, resetsDuringExport, gradesLost, badGiveUps, lateRetries );
+    ASSERT_EQ( 0, resetsDuringExport );
+    ASSERT_EQ( 0, gradesLost );
+    ASSERT_EQ( 0, badGiveUps );
+    ASSERT_EQ( 0, lateRetries );
+}
+
+TEST(ExportClipHold, BaselineRetrySweepNoExportTimingDropsTheGrade)
+{
+    sweepBaselineWait( ExportKind::Dialog );
+}
+
+TEST(ExportClipHold, BaselineRetrySweepNoBatchExportTimingDropsTheGrade)
+{
+    sweepBaselineWait( ExportKind::Batch );
+}
+
+// The same sweep for an automated wait (autoplay, Auto Play Next, smoke), which asks again every 3 s until its budget ends:
+// no retry during an export, no grade lost while the budget has room for one more retry, and one give-up at the budget's end.
+TEST(ExportClipHold, BaselineRetrySweepNoExportTimingDropsAnAutomatedGrade)
+{
+    const int wait = export_clip_hold::kBaselineRetryMs;
+    const int budget = 10 * wait;
+    int points = 0;
+    int resetsDuringExport = 0;
+    int gradesLost = 0;
+    int badGiveUps = 0;
+    int lateRetries = 0;
+    for( const ExportKind kind : { ExportKind::Dialog, ExportKind::Batch } )
+        for( const int openMs : sweepPoints( 0, budget + 500, 100 ) )
+            for( const int lengthMs : { 1, 700, 1500, wait - 1, wait, wait + 1, 2 * wait, 3 * wait } )
+            {
+                const int closeMs = openMs + lengthMs;
+                const std::vector<ExportInterval> exports{ { openMs, closeMs } };
+                for( const int renderMs : { 5, wait / 2, wait - 5 } )
+                {
+                    const BaselineRun run = runBaselineWait( exports, renderMs, kind, budget );
+                    ++points;
+                    resetsDuringExport += run.resetsDuringExport;
+                    if( closeMs + 2 * wait <= budget && ( run.applied != 1 || run.gaveUp ) ) ++gradesLost;
+                }
+                const BaselineRun never = runBaselineWait( exports, 1000000, kind, budget );
+                ++points;
+                resetsDuringExport += never.resetsDuringExport;
+                if( never.firstResetAtMs != firstRetryDueMs( exports ) ) ++lateRetries;
+                if( never.applied != 0 || !never.gaveUp || never.abandonedAtMs < budget
+                    || never.abandonedAtMs > std::max( budget, closeMs ) )
+                {
+                    if( ++badGiveUps <= 5 )
+                        std::fprintf( stderr, "[baseline-sweep] automated give-up at %d ms, export %d..%d ms\n",
+                                      never.abandonedAtMs, openMs, closeMs );
+                }
+            }
+    std::fprintf( stderr, "[baseline-sweep] automated points=%d resets_during_export=%d grades_lost=%d bad_give_ups=%d late_retries=%d\n",
+                  points, resetsDuringExport, gradesLost, badGiveUps, lateRetries );
+    ASSERT_EQ( 0, resetsDuringExport );
+    ASSERT_EQ( 0, gradesLost );
+    ASSERT_EQ( 0, badGiveUps );
+    ASSERT_EQ( 0, lateRetries );
+}
+
+// Adversary 86ab0536 A1: the first wait begins 4 s before the budget ends and a short export opens during it. The one retry
+// that the budget has room for still comes at 3 s, on both sides of the last frame time that is in time.
+TEST(ExportClipHold, AShortExportDoesNotCostAnAutomatedWaitItsLastRetry)
+{
+    const int wait = export_clip_hold::kBaselineRetryMs;
+    const int budget = wait + 1000;
+    for( const ExportKind kind : { ExportKind::Dialog, ExportKind::Batch } )
+    {
+        const BaselineRun inTime = runBaselineWait( { { 100, 600 } }, 999, kind, budget );
+        ASSERT_EQ( wait, inTime.firstResetAtMs );
+        ASSERT_EQ( 1, inTime.applied );
+        ASSERT_FALSE( inTime.gaveUp );
+        const BaselineRun late = runBaselineWait( { { 100, 600 } }, 1001, kind, budget );
+        ASSERT_EQ( 1, late.resets );
+        ASSERT_EQ( 0, late.applied );
+        ASSERT_TRUE( late.gaveUp );
+        ASSERT_EQ( budget, late.abandonedAtMs );
+    }
+}
+
+// Controls for the sweep: without an export the two waits are the 3 s they always were, on both sides of the bound.
+TEST(ExportClipHold, WithoutAnExportTheBaselineWaitIsUnchanged)
+{
+    const int wait = export_clip_hold::kBaselineRetryMs;
+    ASSERT_EQ( 3000, wait );
+    ASSERT_EQ( 1, runBaselineWait( {}, wait - 1 ).applied );
+    const BaselineRun late = runBaselineWait( {}, wait + 1 );
+    ASSERT_EQ( 0, late.applied );
+    ASSERT_TRUE( late.gaveUp );
+    ASSERT_EQ( 2 * wait, late.abandonedAtMs );
+    const BaselineRun automated = runBaselineWait( {}, 1000000, ExportKind::Dialog, 4 * wait + 100 );
+    ASSERT_TRUE( automated.gaveUp );
+    ASSERT_EQ( 4 * wait + 100, automated.abandonedAtMs );
+    ASSERT_EQ( 4, automated.resets );
+}
+
+// ---- From here on the tests read source text only: they show that MainWindow and the dialog use the code tested above. ----
+
+TEST(ExportClipHoldWiring, TheExportHoldsBeforeTheDialogAndReleasesAfterTheWorker)
+{
+    const QString body = functionBody( readSource( "platform/qt/MainWindow.cpp" ),
+                                       "void MainWindow::on_actionExportCurrentFrame_triggered(" );
+    ASSERT_TRUE( !body.isEmpty() );
+    int last = -1;
+    for( const char *step : { "ui->actionPlay->setChecked( false );", "settleClipAfterPlayStop();", "m_clipLifecycleBarrier,",
+                              "export_clip_hold::DialogHold clipHold(", "exportDialog->exec();", "delete exportDialog;",
+                              "clipHold.release();", "export_clip_hold::runHeld( held );" } )
+    {
+        const int at = body.indexOf( QString::fromLatin1( step ) );
+        std::printf( "[export-hold-wiring] %s at %d\n", step, at );
+        ASSERT_TRUE( at > last );
+        last = at;
+    }
+}
+
+// Stopping Play restores the receipt's debayer and Dual ISO settings before the export reads the clip, and the frame
+// presented late finds nothing left to set.
+TEST(ExportClipHoldWiring, ThePlayStopRestoresTheReceiptsSettingsAndALateFrameWritesNothing)
+{
+    const QString source = readSource( "platform/qt/MainWindow.cpp" );
+    const QString toggled = functionBody( source, "void MainWindow::on_actionPlay_toggled(bool checked)" );
+    const int stopped = toggled.indexOf( QStringLiteral( "m_playbackStopped = true;" ) );
+    const int debayer = toggled.indexOf( QStringLiteral( "\n    selectDebayerAlgorithm();\n    applyEffectiveDualIsoPlaybackSettings();\n" ) );
+    ASSERT_TRUE( stopped > 0 && debayer > stopped );
+    const QString settle = functionBody( source, "void MainWindow::settleClipAfterPlayStop(" );
+    ASSERT_TRUE( settle.contains( QStringLiteral( "if( !m_playbackStopped ) return;" ) ) );
+    ASSERT_TRUE( settle.contains( QStringLiteral( "m_playbackStopped = false;" ) ) );
+    const QString presented = functionBody( source, "void MainWindow::finishPresentedFrame(" );
+    ASSERT_TRUE( presented.contains( QStringLiteral( "settleClipAfterPlayStop();" ) ) );
+    ASSERT_FALSE( presented.contains( QStringLiteral( "selectDebayerAlgorithm();" ) ) );
+}
+
+TEST(ExportClipHoldWiring, BothExportChannelsBorrowTheClipTheDialogOpenedWith)
+{
+    const QString source = readSource( "platform/qt/SingleFrameExportDialog.cpp" );
+    ASSERT_TRUE( !source.isEmpty() );
+    ASSERT_EQ( 2, static_cast<int>( source.count( QStringLiteral( "started = startOnClip( [" ) ) ) );
+    ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral( "m_runner.start(" ) ) ) );
+    ASSERT_TRUE( functionBody( source, "bool SingleFrameExportDialog::startOnClip(" ).contains( QStringLiteral(
+        "m_runner.start( export_clip_hold::withClipBorrow<SingleFrameExportResult>( m_clipBarrier, m_clipGeneration," ) ) );
+    ASSERT_TRUE( source.contains( QStringLiteral( "m_clipGeneration(clipBarrier.generation())" ) ) );
+}
+
+TEST(ExportClipHoldWiring, PlayDoesNotAdvanceDuringTheExport)
+{
+    const QString body = functionBody( readSource( "platform/qt/MainWindow.cpp" ), "void MainWindow::timerFrameEvent(" );
+    const int guard = body.indexOf( QStringLiteral( "if( m_lookAssistPump.clipIsHeld() ) return;" ) );
+    ASSERT_TRUE( guard >= 0 );
+    ASSERT_TRUE( body.indexOf( QStringLiteral( "playbackHandling( timeDiff );" ) ) > guard );
+}
+
+// Every other path of the PR's table: the function and the guard it carries.
+TEST(ExportClipHoldWiring, EveryPathToTheClipWaitsForTheExport)
+{
+    const QString source = readSource( "platform/qt/MainWindow.cpp" );
+    struct Site
+    {
+        const char *signature;
+        const char *guard;
+        int count;
+    };
+    const Site sites[] = {
+        { "void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)",
+          "export_clip_hold::runOrHoldForExport( m_lookAssistPump, m_exportInProgress, analyseAfterPaint );", 1 },
+        // the first wait and the one that every retry starts
+        { "void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)",
+          "export_clip_hold::armBaselineWait( m_lookAssistPump, m_exportInProgress, export_clip_hold::preciseSingleShot( this ),", 2 },
+        { "void MainWindow::on_checkBoxLookAssistEnable_clicked(",
+          "export_clip_hold::runOrHoldForExport( m_lookAssistPump, m_exportInProgress, applyAfterBaselineFrame );", 1 },
+        { "void MainWindow::on_checkBoxLookAssistEnable_clicked(",
+          "export_clip_hold::armBaselineWait( m_lookAssistPump, m_exportInProgress, export_clip_hold::preciseSingleShot( this ),", 2 },
+        { "void MainWindow::executePendingLookAssistResume(", "if( m_lookAssistPump.clipIsHeld() )", 1 },
+        { "void MainWindow::startDynamicLookAssistSamplingForReceipt(",
+          "export_clip_hold::heldSamplerLanding( m_lookAssistPump, m_dynamicLookAssistSampler,", 1 },
+        { "void MainWindow::maybeResumeAutoPlayNextAfterLookAssist(", "export_clip_hold::resumeAutoPlayNext(", 1 },
+        { "void MainWindow::scheduleAutoPlayNextSafetyTimeout(",
+          "export_clip_hold::runOrHoldForExport( m_lookAssistPump, m_exportInProgress, check );", 1 },
+        { "void MainWindow::scheduleAutoPlayNextClip(",
+          "export_clip_hold::runOrHoldForExport( m_lookAssistPump, m_exportInProgress, playNextClip );", 1 },
+        { "void MainWindow::requestFrameRefresh(", "if( m_lookAssistPump.arrivedWhileClipIsHeld() )", 1 },
+        { "void MainWindow::closeEvent(", "if( m_lookAssistPump.clipIsHeld() )", 1 },
+        { "void MainWindow::postPlaybackReconWarm(", "if( m_exportInProgress || m_lookAssistPump.pumping() )\n    {\n"
+          "        m_lookAssistPump.hold( [this, clipGeneration]() { postPlaybackReconWarm( clipGeneration ); } );", 1 },
+        { "void MainWindow::scheduleClipReopenRetry(", "const bool clipHeld = m_exportInProgress", 1 },
+    };
+    for( const Site &site : sites )
+    {
+        const QString body = functionBody( source, site.signature );
+        std::printf( "[export-hold-wiring] %s\n", site.signature );
+        ASSERT_TRUE( !body.isEmpty() );
+        ASSERT_EQ( site.count, static_cast<int>( body.count( QString::fromLatin1( site.guard ) ) ) );
+    }
+    // The automation autoplay start and stop wait too. No other code drives the pump's external hold.
+    const int autoplay = source.indexOf( QStringLiteral( "const bool waiting = m_lookAssistPump.clipIsHeld();" ) );
+    const int autoplayWait = source.indexOf( QStringLiteral( "                    if( waiting )\n" ), autoplay );
+    ASSERT_TRUE( autoplay > 0 && autoplayWait > autoplay );
+    ASSERT_TRUE( source.indexOf( QStringLiteral( "if( !programmaticPlay( \"autoplay\", autoplaySeconds ) )" ) ) > autoplayWait );
+    ASSERT_EQ( 0, static_cast<int>( source.count( QStringLiteral( "setExternalHold(" ) ) ) );
+}
+
+// Adversary 78fd1e8f A1: the paused recon warm waits for the export and is not lost. Its repost timer still runs during one, and
+// a queued warm that the export drops is posted again (and held) before the dialog opens.
+TEST(ExportClipHoldWiring, APausedReconWarmThatMeetsTheExportRunsAfterIt)
+{
+    const QString source = readSource( "platform/qt/MainWindow.cpp" );
+    const QString repost = functionBody( source, "void MainWindow::schedulePlaybackReconWarmRepost(" );
+    ASSERT_TRUE( repost.contains( QStringLiteral( "postPlaybackReconWarm( clipGeneration );" ) ) );
+    ASSERT_FALSE( repost.contains( QStringLiteral( "m_exportInProgress" ) ) );
+    ASSERT_FALSE( functionBody( source, "void MainWindow::postPlaybackReconWarm(" ).contains( QStringLiteral( "if( m_exportInProgress ) return;" ) ) );
+    const QString frame = functionBody( source, "void MainWindow::on_actionExportCurrentFrame_triggered(" );
+    int last = -1;
+    for( const char *step : { "export_clip_hold::DialogHold clipHold(",
+                              "const int droppedWarms = m_pRenderThread->dropQueuedPlaybackReconWarmsLocked();", "m_pRenderThread->unlock();",
+                              "m_playbackReconWarmPosts = playback_recon_warm_run::postsAfterDrop( m_playbackReconWarmPosts, droppedWarms );",
+                              "if( droppedWarms > 0 ) postPlaybackReconWarm( m_playbackRoutePrewarmClipGeneration );", "exportDialog->exec();" } )
+    {
+        const int at = frame.indexOf( QString::fromLatin1( step ) );
+        ASSERT_TRUE( at > last );
+        last = at;
+    }
+    ASSERT_TRUE( readSource( "platform/qt/RenderFrameThread.cpp" ).contains( QStringLiteral(
+        "return playback_recon_warm_run::dropQueuedWarms( m_reconRequests );" ) ) );
+    // Adversary 765a3953 A1: every post asks for budget right before it counts, and nothing else counts one.
+    ASSERT_TRUE( functionBody( source, "void MainWindow::postPlaybackReconWarm(" ).contains( QStringLiteral(
+        "if( !playback_recon_warm_run::postsRemain( m_playbackReconWarmPosts ) ) return;\n        ++m_playbackReconWarmPosts;" ) ) );
+    ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral( "++m_playbackReconWarmPosts" ) ) ) );
+}
+
+// Adversary 78fd1e8f A3: the automation smoke imports clips, moves the playhead and starts Play from its own timers.
+TEST(ExportClipHoldWiring, TheAutoSessionSmokeWaitsForTheExport)
+{
+    const QString body = functionBody( readSource( "platform/qt/MainWindow.cpp" ), "void MainWindow::maybeStartAutoSessionSmokeFromEnv(" );
+    ASSERT_TRUE( !body.isEmpty() );
+    const int poll = body.indexOf( QStringLiteral( "connect( poll, &QTimer::timeout" ) );
+    const int guard = body.indexOf( QStringLiteral( "if( m_exportInProgress ) return;" ), poll );
+    ASSERT_TRUE( poll > 0 && guard > poll );
+    for( const char *action : { "poll->stop();", "programmaticStop(", "startPlayForAutoSessionSmoke();", "\"setValue\"" } )
+        ASSERT_TRUE( body.indexOf( QString::fromLatin1( action ) ) > guard );
+    ASSERT_TRUE( body.contains( QStringLiteral( "export_clip_hold::runOrHoldForExport( m_lookAssistPump, m_exportInProgress, startSmoke );" ) ) );
+    ASSERT_EQ( 0, static_cast<int>( body.count( QStringLiteral( " startSmoke(" ) ) ) );
+}
+
+// Adversary 78fd1e8f A4: every timer that ends the app goes through the hold.
+TEST(ExportClipHoldWiring, NoTimerEndsTheAppDuringTheExport)
+{
+    const QString source = readSource( "platform/qt/MainWindow.cpp" );
+    const int timedExits = static_cast<int>( source.count( QRegularExpression( QStringLiteral(
+        "singleShot\\([^;]*\\{\\s*qApp->(exit|quit)\\(" ) ) ) );
+    const int heldExits = static_cast<int>( source.count( QRegularExpression( QStringLiteral(
+        "singleShot\\([^;]*\\{\\s*export_clip_hold::runOrHoldForExport\\( m_lookAssistPump, m_exportInProgress,\\s*"
+        "\\[[^\\]]*\\]\\(\\)\\s*\\{\\s*qApp->exit\\(" ) ) ) );
+    ASSERT_EQ( 3, timedExits );
+    ASSERT_EQ( 3, heldExits );
+}
+
+// A batch export hands back what waited for it, after the flag is down and the clip is open again.
+TEST(ExportClipHoldWiring, TheBatchExportReleasesWhatItHeld)
+{
+    const QString body = functionBody( readSource( "platform/qt/MainWindow.cpp" ), "void MainWindow::exportHandler( void )" );
+    const int down = body.indexOf( QStringLiteral( "m_exportInProgress = false;" ) );
+    const int release = body.indexOf( QStringLiteral( "export_clip_hold::runHeld( m_lookAssistPump.releaseExternalHold() );" ) );
+    ASSERT_TRUE( down > 0 );
+    ASSERT_TRUE( release > down );
+}
+
+namespace
+{
+
+// Comments gone, literals emptied, every run of white space one space.
+QString codeOnly( const QString &source )
+{
+    static const QRegularExpression token( QStringLiteral(
+        "//[^\\n]*|/\\*.*?\\*/|\"(?:\\\\.|[^\"\\\\\\n])*\"|'(?:\\\\.|[^'\\\\\\n])+'" ),
+        QRegularExpression::DotMatchesEverythingOption );
+    QString out;
+    qsizetype from = 0;
+    for( auto it = token.globalMatch( source ); it.hasNext(); )
+    {
+        const QRegularExpressionMatch match = it.next();
+        out += source.mid( from, match.capturedStart() - from );
+        out += match.captured().startsWith( QLatin1Char( '/' ) ) ? QStringLiteral( " " ) : QStringLiteral( "\"\"" );
+        from = match.capturedEnd();
+    }
+    return ( out + source.mid( from ) ).simplified();
+}
+
+const QString kJobEnd = QStringLiteral( "emit exportReady();" );
+const QString kFailedJobEnd = QStringLiteral( "endFailedJob();" );
+
+// What is wrong with the ends of one batch export function, one line each. exportHandler goes on only when a job sends
+// exportReady, so every way out of the function sends it exactly once, as its last step and under no condition of its own. A
+// return inside a lambda leaves only the lambda. The helper endFailedJob counts when its own last step is exportReady.
+QStringList jobEndProblems( const QString &function )
+{
+    QString code = codeOnly( function );
+    QStringList problems;
+    static const QRegularExpression lambda( QStringLiteral( "\\[[^\\[\\]]*\\] ?\\([^()]*\\) ?(?:mutable ?)?(?:-> ?[\\w:]+ ?)?\\{" ) );
+    bool helperEnds = false;
+    for( QRegularExpressionMatch match = lambda.match( code ); match.hasMatch(); match = lambda.match( code ) )
+    {
+        qsizetype end = match.capturedEnd();
+        for( int depth = 1; end < code.size() && depth > 0; ++end )
+        {
+            if( code.at( end ) == QLatin1Char( '{' ) ) ++depth;
+            else if( code.at( end ) == QLatin1Char( '}' ) ) --depth;
+        }
+        const QString body = code.mid( match.capturedEnd(), end - 1 - match.capturedEnd() ).trimmed();
+        if( code.left( match.capturedStart() ).endsWith( QStringLiteral( "const auto endFailedJob = " ) ) )
+            helperEnds = body.endsWith( QStringLiteral( "; " ) + kJobEnd ) && body.count( kJobEnd ) == 1
+                         && !body.contains( QStringLiteral( "return" ) );
+        else if( body.contains( QStringLiteral( "exportReady" ) ) ) problems << QStringLiteral( "exportReady in a lambda" );
+        code.replace( match.capturedStart(), end - match.capturedStart(), QStringLiteral( "LAMBDA" ) );
+    }
+    if( helperEnds ) code.replace( kFailedJobEnd, kJobEnd );
+    code = code.trimmed();
+
+    const auto context = [&code]( qsizetype at ) { return code.mid( qMax<qsizetype>( 0, at - 70 ), 90 ); };
+    static const QRegularExpression endBefore( QStringLiteral( "[;{}] ?emit exportReady\\(\\);$" ) );
+    static const QRegularExpression leaves( QStringLiteral( "\\b(?:return|throw|goto)\\b" ) );
+    for( auto it = leaves.globalMatch( code ); it.hasNext(); )
+    {
+        const qsizetype at = it.next().capturedStart();
+        if( !code.mid( at ).startsWith( QStringLiteral( "return;" ) ) || !endBefore.match( code.left( at ).trimmed() ).hasMatch() )
+            problems << QStringLiteral( "leaves without ending the job: " ) + context( at );
+    }
+    if( !endBefore.match( code ).hasMatch() ) problems << QStringLiteral( "runs to its end without ending the job" );
+    for( qsizetype at = code.indexOf( kJobEnd ); at >= 0; at = code.indexOf( kJobEnd, at + 1 ) )
+    {
+        const QString after = code.mid( at + kJobEnd.size() ).trimmed();
+        if( !after.isEmpty() && !after.startsWith( QStringLiteral( "return;" ) ) )
+            problems << QStringLiteral( "goes on after ending the job: " ) + context( at );
+    }
+    return problems;
+}
+
+// The functions exportHandler starts for a job, read from its text, so a new one is checked too. A call on another object, as
+// m_pStatusDialog->startExportTime(), is no job.
+QStringList batchExportFunctions( const QString &source )
+{
+    static const QRegularExpression start( QStringLiteral( "(?<![\\w>.])(startExport\\w*)\\(" ) );
+    QStringList names;
+    for( auto it = start.globalMatch( codeOnly( functionBody( source, "void MainWindow::exportHandler( void )" ) ) ); it.hasNext(); )
+        names << it.next().captured( 1 );
+    names.removeDuplicates();
+    return names;
+}
+
+} // namespace
+
+// r17: a batch job that returned without exportReady left the window disabled and kept everything held for the batch, a timed exit
+// too. Reads the text of every function that runs a job, the macOS one included. On 60f520cc seven returns are reported.
+TEST(ExportClipHoldWiring, EveryReturnOfABatchExportEndsItsJob)
+{
+    const QString source = readSource( "platform/qt/MainWindow.cpp" );
+    ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral( "connect( this, SIGNAL(exportReady()), this, SLOT(exportHandler()) );" ) ) ) );
+    const QStringList functions = batchExportFunctions( source );
+    for( const char *name : { "startExportPipe", "startExportCdng", "startExportMlv", "startExportAVFoundation" } )
+        ASSERT_TRUE( functions.contains( QString::fromLatin1( name ) ) );
+    int problems = 0;
+    for( const QString &name : functions )
+    {
+        const QString body = functionBody( source, QStringLiteral( "void MainWindow::%1(" ).arg( name ).toLatin1().constData() );
+        ASSERT_TRUE( !body.isEmpty() );
+        for( const QString &problem : jobEndProblems( body ) )
+        {
+            ++problems;
+            std::printf( "[batch-job-end] %s %s\n", qPrintable( name ), qPrintable( problem ) );
+        }
+    }
+    std::printf( "[batch-job-end] functions=%d problems=%d\n", static_cast<int>( functions.size() ), problems );
+    ASSERT_EQ( 0, problems );
+}
+
+// The check above sees a return that a later change adds or breaks: each real end with its exportReady taken out, a bare return
+// put in after each error message, and one row for each way a text can look right.
+TEST(ExportClipHoldWiring, TheJobEndCheckReportsAReturnThatALaterChangeAdds)
+{
+    const QString source = readSource( "platform/qt/MainWindow.cpp" );
+    int broken = 0;
+    for( const QString &name : batchExportFunctions( source ) )
+    {
+        const QString body = codeOnly( functionBody( source, QStringLiteral( "void MainWindow::%1(" ).arg( name ).toLatin1().constData() ) );
+        const int before = static_cast<int>( jobEndProblems( body ).size() );
+        for( const QString &end : { kJobEnd, kFailedJobEnd } )
+            for( qsizetype at = body.indexOf( end ); at >= 0; at = body.indexOf( end, at + 1 ) )
+            {
+                ++broken;
+                ASSERT_TRUE( jobEndProblems( QString( body ).remove( at, end.size() ) ).size() > before );
+            }
+        const QString drawingOff = QStringLiteral( "m_dontDraw = true;" );
+        const qsizetype early = body.indexOf( drawingOff );
+        ASSERT_TRUE( early > 0 );
+        ASSERT_TRUE( jobEndProblems( QString( body ).insert( early + drawingOff.size(), QStringLiteral( " if( late ) return;" ) ) ).size() > before );
+    }
+    std::printf( "[batch-job-end] real ends broken one at a time=%d\n", broken );
+    ASSERT_TRUE( broken >= 16 );
+
+    const QString end = QStringLiteral( " work(); emit exportReady();" );
+    const QString helper = QStringLiteral( "void f() { const auto endFailedJob = [&]() { m_dontDraw = false; emit exportReady(); };" );
+    const QString good[] = {
+        QStringLiteral( "void f() {" ) + end,
+        QStringLiteral( "void f() { if( bad ) { show(); emit exportReady(); return; }" ) + end,
+        QStringLiteral( "void f() { const auto g = [this]( int a, int /*b*/ ) -> bool { if( a ) return false; return true; };" ) + end,
+        helper + QStringLiteral( " if( bad ) { endFailedJob(); return; }" ) + end,
+    };
+    for( const QString &text : good ) ASSERT_TRUE( jobEndProblems( text ).isEmpty() );
+    const QString bad[] = {
+        QStringLiteral( "void f() { if( bad ) return;" ) + end,
+        QStringLiteral( "void f() { if( bad ) { show(); return; }" ) + end,
+        QStringLiteral( "void f() { if( bad ) { /* emit exportReady(); */ return; }" ) + end,
+        QStringLiteral( "void f() { if( bad ) { // emit exportReady();\n return; }" ) + end,
+        QStringLiteral( "void f() { if( bad ) { show( \"; emit exportReady();\" ); return; }" ) + end,
+        QStringLiteral( "void f() { if( bad ) { if( worse ) emit exportReady(); return; }" ) + end,
+        QStringLiteral( "void f() { if( bad ) { if( worse ) { emit exportReady(); } return; }" ) + end,
+        QStringLiteral( "void f() { if( bad ) {\n#ifdef X\n emit exportReady();\n#endif\n return; }" ) + end,
+        QStringLiteral( "void f() { if( bad ) { emit exportReady(); show(); return; }" ) + end,
+        QStringLiteral( "void f() { if( bad ) { emit exportReady(); }" ) + end,
+        QStringLiteral( "void f() { if( bad ) return leave();" ) + end,
+        QStringLiteral( "void f() { if( bad ) throw 1;" ) + end,
+        QStringLiteral( "void f() { work();" ),
+        QStringLiteral( "void f() { work(); if( good ) emit exportReady();" ),
+        QStringLiteral( "void f() { const auto g = [this]() { emit exportReady(); }; if( bad ) { g(); return; }" ) + end,
+        QStringLiteral( "void f() { if( bad ) { endFailedJob(); return; }" ) + end,
+        QStringLiteral( "void f() { const auto endFailedJob = [&]() { m_dontDraw = false; }; if( bad ) { endFailedJob(); return; }" ) + end,
+        QStringLiteral( "void f() { const auto endFailedJob = [&]() { a(); if( x ) emit exportReady(); }; if( bad ) { endFailedJob(); return; }" ) + end,
+        helper + QStringLiteral( " if( bad ) { endFailedJob(); }" ) + end,
+    };
+    for( const QString &text : bad )
+    {
+        if( jobEndProblems( text ).isEmpty() ) std::printf( "[batch-job-end] not reported: %s\n", qPrintable( text ) );
+        ASSERT_FALSE( jobEndProblems( text ).isEmpty() );
+    }
+}
+
+// A failed job also turns drawing on again and leaves no file of its own, and an MLV export that cannot open its file says so.
+TEST(ExportClipHoldWiring, AFailedBatchJobCleansUpAsAFinishedOneDoes)
+{
+    const QString source = readSource( "platform/qt/MainWindow.cpp" );
+    const QString pipe = codeOnly( functionBody( source, "void MainWindow::startExportPipe(" ) );
+    ASSERT_TRUE( pipe.contains( QStringLiteral(
+        "const auto endFailedJob = [&]() { if( !ffmpegAudioCommand.isEmpty() ) QFile::remove( wavFileName ); " ) ) );
+    ASSERT_TRUE( pipe.contains( QStringLiteral( "{ setMlvDontAlwaysUseAmaze( m_pMlvObject ); } m_dontDraw = false; emit exportReady(); };" ) ) );
+    ASSERT_EQ( 4, static_cast<int>( pipe.count( QStringLiteral( "); endFailedJob(); return; }" ) ) ) );
+    const QString mlv = codeOnly( functionBody( source, "void MainWindow::startExportMlv(" ) );
+    const int unopened = mlv.indexOf( QStringLiteral( "if (!mlvOut) { if( QMessageBox::critical( this," ) );
+    ASSERT_TRUE( unopened > 0 );
+    ASSERT_TRUE( mlv.indexOf( QStringLiteral( "exportAbort(); m_dontDraw = false; emit exportReady(); return; }" ), unopened ) > unopened );
+    const QString mac = codeOnly( functionBody( source, "void MainWindow::startExportAVFoundation(" ) );
+    ASSERT_EQ( 2, static_cast<int>( mac.count( QStringLiteral(
+        "{ setMlvDontAlwaysUseAmaze( m_pMlvObject ); } m_dontDraw = false; emit exportReady(); return; }" ) ) ) );
+}

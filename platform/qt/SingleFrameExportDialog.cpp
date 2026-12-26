@@ -8,7 +8,9 @@
 #include "SingleFrameExportDialog.h"
 #include "ui_SingleFrameExportDialog.h"
 #include "StretchFactors.h"
+#include "ExportClipHold.h"
 
+#include <QCloseEvent>
 #include <QFileDialog>
 #include <QMessageBox>
 #include <QSettings>
@@ -19,19 +21,24 @@
 #include <QFileInfo>
 #include <QLockFile>
 #include <QStandardPaths>
+#include <array>
+#include <cstdlib>
 #include <memory>
-#include "avir/avirthreadpool.h"
+#include "avir/avir.h"
 #include "batch/BatchRunner.h"
 
 //Constructor
 SingleFrameExportDialog::SingleFrameExportDialog(QWidget *parent,
                                                  mlvObject_t *pMlvObject,
+                                                 ClipLifecycleBarrier &clipBarrier,
                                                  QString fileName,
                                                  int frameNr,
                                                  double stretchX,
                                                  double stretchY) :
     QDialog(parent),
-    ui(new Ui::SingleFrameExportDialog)
+    ui(new Ui::SingleFrameExportDialog),
+    m_clipBarrier(clipBarrier),
+    m_clipGeneration(clipBarrier.generation())
 {
     ui->setupUi(this);
     setWindowFlags( Qt::Dialog | Qt::WindowTitleHint | Qt::WindowCloseButtonHint );
@@ -45,15 +52,69 @@ SingleFrameExportDialog::SingleFrameExportDialog(QWidget *parent,
     auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
     ui->comboBoxCodec->setCurrentIndex( set.value( "singleFrameExportCodec", 0 ).toUInt() );
     m_lastPath = set.value( "lastSingleFramePath", QDir::homePath() ).toString();
+    connect( &m_runner, &SingleFrameExportRunner::finished,
+             this, &SingleFrameExportDialog::onExportFinished );
 }
 
 //Destructor
 SingleFrameExportDialog::~SingleFrameExportDialog()
 {
+    m_runner.wait();
     auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
     set.setValue( "singleFrameExportCodec", ui->comboBoxCodec->currentIndex() );
     set.setValue( "lastSingleFramePath", m_lastPath );
     delete ui;
+}
+
+void SingleFrameExportDialog::reject()
+{
+    if( m_runner.isRunning() ) return;
+    QDialog::reject();
+}
+
+void SingleFrameExportDialog::closeEvent(QCloseEvent *event)
+{
+    if( m_runner.isRunning() )
+    {
+        event->ignore();
+        return;
+    }
+    QDialog::closeEvent(event);
+}
+
+void SingleFrameExportDialog::setExportBusy(bool busy)
+{
+    ui->pushButtonOk->setEnabled( !busy );
+    ui->pushButtonCancel->setEnabled( !busy );
+    ui->comboBoxCodec->setEnabled( !busy );
+    ui->pushButtonOk->setText( busy ? tr( "Exporting..." ) : tr( "Export" ) );
+}
+
+// The worker borrows the clip until the job ends. A clip that changed since the dialog opened is never read: no start.
+bool SingleFrameExportDialog::startOnClip(std::function<SingleFrameExportResult()> work)
+{
+    return m_runner.start( export_clip_hold::withClipBorrow<SingleFrameExportResult>( m_clipBarrier, m_clipGeneration, std::move( work ) ) );
+}
+
+void SingleFrameExportDialog::onExportFinished(const SingleFrameExportResult &result)
+{
+    setExportBusy( false );
+    if( !result.ok )
+    {
+        const QString title = result.title.isEmpty() ? tr( "MLV App - Export error" ) : result.title;
+        const QString message = result.message.isEmpty() ? tr( "Export failed." ) : result.message;
+        if( result.isWarning )
+        {
+            QMessageBox::warning( this, title, message );
+        }
+        else
+        {
+            QMessageBox::critical( this, title, message, QMessageBox::Cancel, QMessageBox::Cancel );
+        }
+        QDialog::reject();
+        return;
+    }
+    QDialog::accept();
 }
 
 //Cancel dialog
@@ -65,9 +126,9 @@ void SingleFrameExportDialog::on_pushButtonCancel_clicked()
 //Ok and Export
 void SingleFrameExportDialog::on_pushButtonOk_clicked()
 {
+    if( m_runner.isRunning() ) return;
     if( ui->comboBoxCodec->currentIndex() > 1 ) exportViaQt();
     else if( ui->comboBoxCodec->currentIndex() <= 1 ) exportDng();
-    this->accept();
 }
 
 //Qt export channel
@@ -106,49 +167,95 @@ void SingleFrameExportDialog::exportViaQt()
     //Exit if not an PNG file or aborted
     if( fileName == QString( "" )
             || !( fileName.endsWith( ".png", Qt::CaseInsensitive )
-               || fileName.endsWith( ".jpg", Qt::CaseInsensitive ) ) ) return;
+               || fileName.endsWith( ".jpg", Qt::CaseInsensitive ) ) )
+    {
+        QDialog::accept();
+        return;
+    }
 
     //Save last path for next time
     m_lastPath = QFileInfo( fileName ).absolutePath();
 
-    //Get frame from library
-    const size_t rawImageBytes = (size_t)3
-        * (size_t)getMlvWidth(m_pMlvObject)
-        * (size_t)getMlvHeight(m_pMlvObject)
-        * sizeof(uint8_t);
-    uint8_t *pRawImage = (uint8_t*)malloc(rawImageBytes);
-    if( !pRawImage ) return;
-    getMlvProcessedFrame8( m_pMlvObject, m_frameNr, pRawImage, 1 );
-
-    uint8_t * imgBufferScaled8;
-    imgBufferScaled8 = ( uint8_t* )malloc( getMlvWidth(m_pMlvObject) * stretchX * getMlvHeight(m_pMlvObject) * stretchY * 3 * sizeof( uint8_t ) );
-    if( !imgBufferScaled8 )
+    mlvObject_t *pMlvObject = m_pMlvObject;
+    const int frameNr = m_frameNr;
+    const int codecIdx = ui->comboBoxCodec->currentIndex();
+    const QString errSaveTitle = tr( "MLV App - Export file error" );
+    const QString errSaveMsg = tr( "Could not save: %1\n" ).arg( fileName );
+    const QString errAllocMsg = tr( "Could not allocate the export buffers for: %1\n" ).arg( fileName );
+    bool started = false;
+    try
     {
-        free( pRawImage );
-        return;
+        started = startOnClip( [pMlvObject, frameNr, stretchX, stretchY, fileName, codecIdx, errSaveTitle, errSaveMsg, errAllocMsg]() -> SingleFrameExportResult {
+        SingleFrameExportResult res;
+        //Get frame from library
+        const size_t rawImageBytes = (size_t)3
+            * (size_t)getMlvWidth(pMlvObject)
+            * (size_t)getMlvHeight(pMlvObject)
+            * sizeof(uint8_t);
+        using MallocPtr = std::unique_ptr<uint8_t, decltype(&std::free)>;
+        MallocPtr pRawImage( static_cast<uint8_t*>( std::malloc( rawImageBytes ) ), &std::free );
+        if( !pRawImage )
+        {
+            res.title = errSaveTitle;
+            res.message = errAllocMsg;
+            return res;
+        }
+        getMlvProcessedFrame8( pMlvObject, frameNr, pRawImage.get(), 1 );
+
+        MallocPtr imgBufferScaled8(
+            static_cast<uint8_t*>( std::malloc( getMlvWidth(pMlvObject) * stretchX * getMlvHeight(pMlvObject) * stretchY * 3 * sizeof( uint8_t ) ) ),
+            &std::free );
+        if( !imgBufferScaled8 )
+        {
+            res.title = errSaveTitle;
+            res.message = errAllocMsg;
+            return res;
+        }
+
+        // Run AVIR synchronously on this single-frame worker thread (ThreadPool = nullptr)
+        // so partial pool submission can never leave queued work referencing unwound locals.
+        avir::CImageResizerVars vars; vars.ThreadPool = nullptr;
+        avir::CImageResizerParamsUltra roptions;
+        avir::CImageResizer<> image_resizer( 8, 0, roptions );
+        image_resizer.resizeImage( pRawImage.get(),
+                                    getMlvWidth(pMlvObject),
+                                    getMlvHeight(pMlvObject), 0,
+                                    imgBufferScaled8.get(),
+                                    getMlvWidth(pMlvObject) * stretchX,
+                                    getMlvHeight(pMlvObject) * stretchY,
+                                    3, 0, &vars );
+
+        bool saved = false;
+        if( codecIdx == 2 )
+            saved = QImage( ( unsigned char *) imgBufferScaled8.get(), getMlvWidth(pMlvObject) * stretchX, getMlvHeight(pMlvObject) * stretchY, QImage::Format_RGB888 )
+                    .save( fileName, "png", -1 );
+        else
+            saved = QImage( ( unsigned char *) imgBufferScaled8.get(), getMlvWidth(pMlvObject) * stretchX, getMlvHeight(pMlvObject) * stretchY, QImage::Format_RGB888 )
+                    .save( fileName, "jpg", -1 );
+
+        if( !saved )
+        {
+            res.title = errSaveTitle;
+            res.message = errSaveMsg;
+            return res;
+        }
+        res.ok = true;
+        return res;
+        } );
     }
-
-    avir_scale_thread_pool scaling_pool;
-    avir::CImageResizerVars vars; vars.ThreadPool = &scaling_pool;
-    avir::CImageResizerParamsUltra roptions;
-    avir::CImageResizer<> image_resizer( 8, 0, roptions );
-    image_resizer.resizeImage( pRawImage,
-                                getMlvWidth(m_pMlvObject),
-                                getMlvHeight(m_pMlvObject), 0,
-                                imgBufferScaled8,
-                                getMlvWidth(m_pMlvObject) * stretchX,
-                                getMlvHeight(m_pMlvObject) * stretchY,
-                                3, 0, &vars );
-
-    if( ui->comboBoxCodec->currentIndex() == 2 )
-        QImage( ( unsigned char *) imgBufferScaled8, getMlvWidth(m_pMlvObject) * stretchX, getMlvHeight(m_pMlvObject) * stretchY, QImage::Format_RGB888 )
-                .save( fileName, "png", -1 );
+    catch( ... )
+    {
+        started = false;
+    }
+    if( started )
+    {
+        setExportBusy( true );
+    }
     else
-        QImage( ( unsigned char *) imgBufferScaled8, getMlvWidth(m_pMlvObject) * stretchX, getMlvHeight(m_pMlvObject) * stretchY, QImage::Format_RGB888 )
-                .save( fileName, "jpg", -1 );
-
-    free( imgBufferScaled8 );
-    free( pRawImage );
+    {
+        setExportBusy( false );
+        QMessageBox::critical( this, tr( "MLV App - Export error" ), tr( "Could not start the background export worker." ) );
+    }
 }
 
 //DNG export channel
@@ -166,7 +273,11 @@ void SingleFrameExportDialog::exportDng()
 
     //Exit if not an PNG file or aborted
     if( fileName == QString( "" )
-            || !fileName.endsWith( ".dng", Qt::CaseInsensitive ) ) return;
+            || !fileName.endsWith( ".dng", Qt::CaseInsensitive ) )
+    {
+        QDialog::accept();
+        return;
+    }
 
     //Save last path for next time
     m_lastPath = QFileInfo( fileName ).absolutePath();
@@ -224,62 +335,97 @@ void SingleFrameExportDialog::exportDng()
         picAR[2] = 1; picAR[3] = 1;
     }
 
-    //Init DNG data struct
-    dngObject_t * cinemaDng = initDngObject( m_pMlvObject, ui->comboBoxCodec->currentIndex(), 1, picAR ); // 2nd param: 0 = uncompresed, 1 = lossless
-    if( !cinemaDng )
+    const int codecIdx = ui->comboBoxCodec->currentIndex();
+    const int frameNr = m_frameNr;
+    mlvObject_t *pMlvObject = m_pMlvObject;
+    const QString errAllocTitle = tr( "MLV App - Export file error" );
+    const QString errAllocMsg = tr( "Could not allocate the DNG export buffers for: %1\n" ).arg( fileName );
+    const QString warnBusyTitle = tr( "MLV App - Export folder busy" );
+    const QString warnRawTitle = tr( "MLV App - Stale RAW levels record" );
+    const QString warnRawMsg = tr( "Could not clear stale RAW levels record before export." );
+    const std::array<int32_t, 4> picARCopy = { picAR[0], picAR[1], picAR[2], picAR[3] };
+    bool started = false;
+    try
     {
-        QMessageBox::critical( this, tr( "MLV App - Export file error" ),
-                               tr( "Could not allocate the DNG export buffers for: %1\n" ).arg( fileName ),
-                               QMessageBox::Cancel, QMessageBox::Cancel );
-        return;
-    }
+        started = startOnClip( [pMlvObject, codecIdx, frameNr, fileName, picARCopy,
+                         errAllocTitle, errAllocMsg, warnBusyTitle, warnRawTitle, warnRawMsg]() -> SingleFrameExportResult {
+        SingleFrameExportResult res;
+        int32_t localPicAR[4] = { picARCopy[0], picARCopy[1], picARCopy[2], picARCopy[3] };
+        //Init DNG data struct
+        using DngPtr = std::unique_ptr<dngObject_t, decltype(&freeDngObject)>;
+        DngPtr cinemaDng( initDngObject( pMlvObject, codecIdx, 1, localPicAR ), &freeDngObject ); // 2nd param: 0 = uncompresed, 1 = lossless
+        if( !cinemaDng )
+        {
+            res.title = errAllocTitle;
+            res.message = errAllocMsg;
+            return res;
+        }
 
-    //Save cDNG frame
-    // RAW-LEVELS-AUTO-DETECT-GUI-1 (adversary 25011b28 A4): coordinate via the clip-folder lock and withdraw any
-    // folder .rawlevels vouch before overwriting/adding a single DNG; abort fail-closed if busy or unremovable.
-    const QFileInfo outInfo( fileName );
-    const QString outDirRaw = outInfo.absolutePath();
-    QDir().mkpath( outDirRaw );
-    const QString outDirCanonical = QFileInfo( outDirRaw ).canonicalFilePath();
-    const QString clipFolder = outDirCanonical.isEmpty() ? outDirRaw : outDirCanonical;
-    std::unique_ptr<QLockFile> folderLock(
-        new QLockFile( BatchRunner::clipFolderLockPathForFolder( clipFolder ) ) );
-    folderLock->setStaleLockTime( 0 );
-    if( !folderLock->tryLock( 0 ) )
-    {
-        folderLock.reset();
-        freeDngObject( cinemaDng );
-        QMessageBox::warning( this, tr( "MLV App - Export folder busy" ),
-                              tr( "Another export holds %1." ).arg( clipFolder ) );
-        return;
-    }
-    const QString canonicalRecord = QDir( clipFolder ).filePath( QDir( clipFolder ).dirName() + QStringLiteral(".rawlevels") );
-    const QString aliasRecord = QDir( clipFolder ).filePath( outInfo.dir().dirName() + QStringLiteral(".rawlevels") );
-    auto withdrawRecord = []( const QString &p ) { return !QFileInfo::exists( p ) || QFile::remove( p ); };
-    if( !withdrawRecord( canonicalRecord ) || ( aliasRecord != canonicalRecord && !withdrawRecord( aliasRecord ) ) )
-    {
-        folderLock.reset();
-        freeDngObject( cinemaDng );
-        QMessageBox::warning( this, tr( "MLV App - Stale RAW levels record" ),
-                              tr( "Could not clear stale RAW levels record before export." ) );
-        return;
-    }
-    const QString exportFileName = QDir( clipFolder ).filePath( outInfo.fileName() );
+        //Save cDNG frame
+        // RAW-LEVELS-AUTO-DETECT-GUI-1 (adversary 25011b28 A4): coordinate via the clip-folder lock and withdraw any
+        // folder .rawlevels vouch before overwriting/adding a single DNG; abort fail-closed if busy or unremovable.
+        const QFileInfo outInfo( fileName );
+        const QString outDirRaw = outInfo.absolutePath();
+        QDir().mkpath( outDirRaw );
+        const QString outDirCanonical = QFileInfo( outDirRaw ).canonicalFilePath();
+        const QString clipFolder = outDirCanonical.isEmpty() ? outDirRaw : outDirCanonical;
+        std::unique_ptr<QLockFile> folderLock(
+            new QLockFile( BatchRunner::clipFolderLockPathForFolder( clipFolder ) ) );
+        folderLock->setStaleLockTime( 0 );
+        if( !folderLock->tryLock( 0 ) )
+        {
+            folderLock.reset();
+            res.isWarning = true;
+            res.title = warnBusyTitle;
+            res.message = QObject::tr( "Another export holds %1." ).arg( clipFolder );
+            return res;
+        }
+        const QString canonicalRecord = QDir( clipFolder ).filePath( QDir( clipFolder ).dirName() + QStringLiteral(".rawlevels") );
+        const QString aliasRecord = QDir( clipFolder ).filePath( outInfo.dir().dirName() + QStringLiteral(".rawlevels") );
+        auto withdrawRecord = []( const QString &p ) { return !QFileInfo::exists( p ) || QFile::remove( p ); };
+        if( !withdrawRecord( canonicalRecord ) || ( aliasRecord != canonicalRecord && !withdrawRecord( aliasRecord ) ) )
+        {
+            folderLock.reset();
+            res.isWarning = true;
+            res.title = warnRawTitle;
+            res.message = warnRawMsg;
+            return res;
+        }
+        const QString exportFileName = QDir( clipFolder ).filePath( outInfo.fileName() );
 #ifdef Q_OS_UNIX
-    QString properties_fn = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
-    properties_fn.append("/mlv-dng-params.txt");
-    const bool saveFailed = saveDngFrame( m_pMlvObject, cinemaDng, m_frameNr, exportFileName.toUtf8().data(), properties_fn.toUtf8().data() );
+        QString properties_fn = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+        properties_fn.append("/mlv-dng-params.txt");
+        const bool saveFailed = saveDngFrame( pMlvObject, cinemaDng.get(), frameNr, exportFileName.toUtf8().data(), properties_fn.toUtf8().data() );
 #else
-    QString properties_fn = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
-    properties_fn.append("/mlv-dng-params.txt");
-    const bool saveFailed = saveDngFrame( m_pMlvObject, cinemaDng, m_frameNr, exportFileName.toLatin1().data(), properties_fn.toLatin1().data() );
+        QString properties_fn = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+        properties_fn.append("/mlv-dng-params.txt");
+        const bool saveFailed = saveDngFrame( pMlvObject, cinemaDng.get(), frameNr, exportFileName.toLatin1().data(), properties_fn.toLatin1().data() );
 #endif
-    folderLock.reset();
-    if( saveFailed )
-    {
-        QMessageBox::critical( this, tr( "MLV App - Export file error" ), tr( "Could not save: %1\n" ).arg( exportFileName ), QMessageBox::Cancel, QMessageBox::Cancel );
-    }
+        folderLock.reset();
+        if( saveFailed )
+        {
+            res.title = errAllocTitle;
+            res.message = QObject::tr( "Could not save: %1\n" ).arg( exportFileName );
+        }
+        else
+        {
+            res.ok = true;
+        }
 
-    //Free DNG data struct
-    freeDngObject( cinemaDng );
+        return res;
+        } );
+    }
+    catch( ... )
+    {
+        started = false;
+    }
+    if( started )
+    {
+        setExportBusy( true );
+    }
+    else
+    {
+        setExportBusy( false );
+        QMessageBox::critical( this, tr( "MLV App - Export error" ), tr( "Could not start the background export worker." ) );
+    }
 }

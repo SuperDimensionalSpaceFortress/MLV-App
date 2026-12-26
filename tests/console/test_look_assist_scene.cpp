@@ -7657,7 +7657,7 @@ TEST(LookAssistScene, P1LifecyclePlayRaceDrainTimeoutAndEarlyDisconnect)
 
     // P0-6 + P1-13: Play-race guards + resumePendingLookAssistAfterPlayStop / executePendingLookAssistResume wired into
     // on_actionPlay_toggled(!checked), invoking applyLookAssistFromFrameReady directly (bypassing WarmupHq catch-22)
-    // with resumeGen + m_lookAssistPump.hold(...) deferral if a pump session is open.
+    // with resumeGen + m_lookAssistPump.hold(...) deferral if a pump session or a single-frame export has the clip.
     ASSERT_TRUE( window.count( QStringLiteral("look_assist_lifecycle::shouldSkipDueToPlayback(") ) >= 6 );
     ASSERT_TRUE( window.count( QStringLiteral("scheduleLookAssistAfterPlay(") ) >= 6 );
     ASSERT_TRUE( window.contains( QStringLiteral("reason=playing_at_delivery generation=%1") ) );
@@ -7666,7 +7666,7 @@ TEST(LookAssistScene, P1LifecyclePlayRaceDrainTimeoutAndEarlyDisconnect)
     const QString resumeBody = window.mid( resumeFn, applyFromReady - resumeFn );
     ASSERT_TRUE( resumeBody.contains( QStringLiteral("const uint64_t resumeGen = ++m_lookAssistDeferredGeneration;") ) );
     ASSERT_TRUE( resumeBody.contains( QStringLiteral("|| m_lookAssistDeferredGeneration != resumeGen") ) );
-    ASSERT_TRUE( resumeBody.contains( QStringLiteral("if( m_lookAssistPump.sessionOpen() )\n    {\n        m_lookAssistPump.hold(") ) );
+    ASSERT_TRUE( resumeBody.contains( QStringLiteral("if( m_lookAssistPump.clipIsHeld() )\n    {\n        m_lookAssistPump.hold(") ) );
     ASSERT_TRUE( resumeBody.contains( QStringLiteral("applyLookAssistFromFrameReady( ACTIVE_RECEIPT, stoppedFrame );") ) );
     ASSERT_FALSE( resumeBody.contains( QStringLiteral("on_checkBoxLookAssistEnable_clicked( true )") ) );
     const int playToggled = window.indexOf( QStringLiteral("void MainWindow::on_actionPlay_toggled(bool checked)") );
