@@ -35,8 +35,7 @@ public:
     explicit Updater( QObject *parent = nullptr,
                       QUrl url = QUrl(),
                       QString version = "",
-                      QNetworkAccessManager *externalManager = nullptr,
-                      const QString &releasesFilePath = QString() );
+                      QNetworkAccessManager *externalManager = nullptr );
     ~Updater();
 
     void checkForUpdatesAsync( void );
@@ -50,8 +49,8 @@ public:
     // The day on which that answer arrived, however long its result waits. Invalid without a usable answer, and for a
     // handed-over result: the check that found it has recorded its own day.
     QDate answeredOn( void ) const { return m_answeredOn; }
-    // For tests: the clock that answeredOn() is taken from.
-    void setToday( std::function<QDate()> today ) { m_today = std::move( today ); }
+    // For tests: the clock that answeredOn() is taken from. An empty one is refused.
+    void setToday( std::function<QDate()> today ) { if( today ) m_today = std::move( today ); }
     ChangeLog getUpdateChangelog( void ){ return m_changelog; }
     QString getDownloadUrl( void ){ return m_downloadUrl; }
 
@@ -73,7 +72,6 @@ private:
     bool m_inFlight = false;
     bool m_cancelled = false;
     bool m_checkSucceeded = false;
-    quint64 m_requestGeneration = 0;
     QDate m_answeredOn;
     std::function<QDate()> m_today = []() { return QDate::currentDate(); };
 };

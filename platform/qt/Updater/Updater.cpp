@@ -8,8 +8,8 @@
 #include "Updater.h"
 #include <QByteArray>
 #include <QCollator>
-#include <QCoreApplication>
 #include <QDebug>
+#include <QRegularExpression>
 
 static const auto naturalSortQstringComparator = [](const QString& l, const QString& r) {
     static QCollator collator;
@@ -21,17 +21,13 @@ static const auto naturalSortQstringComparator = [](const QString& l, const QStr
 Updater::Updater(QObject *parent,
                  QUrl url,
                  QString version,
-                 QNetworkAccessManager *externalManager,
-                 const QString &releasesFilePath)
+                 QNetworkAccessManager *externalManager)
     : QObject{parent}
-    , m_manager(new DownloadManager(externalManager, this))
+    , m_manager(new DownloadManager(externalManager, this, true))
     , m_url(url)
     , m_version(version)
     , m_downloadUrl("")
 {
-    m_manager->setBodyCopyPath(releasesFilePath.isEmpty()
-                                   ? QString("%1/releases").arg(QCoreApplication::applicationDirPath())
-                                   : releasesFilePath);
     connect(m_manager, &DownloadManager::downloadsFinished,
             this, &Updater::onDownloadsFinished);
 }
@@ -60,7 +56,6 @@ void Updater::checkForUpdatesAsync( void )
         return;
     }
     m_inFlight = true;
-    ++m_requestGeneration;
     m_manager->doDownload( m_url );
 }
 
@@ -75,7 +70,6 @@ void Updater::setFinishedResult( const ChangeLog &changelog, const QString &down
 void Updater::cancel( void )
 {
     m_cancelled = true;
-    ++m_requestGeneration;
     const bool wasInFlight = m_inFlight;
     m_inFlight = false;
     if( wasInFlight && m_manager )
@@ -101,7 +95,6 @@ void Updater::onDownloadsFinished( bool success )
     }
 
     bool parsedOk = false;
-    // The bytes this check received itself. The file beside the app can already hold the answer of another copy.
     const QJsonArray releases = parseReleaseList( m_manager->body(), &parsedOk );
     if( !parsedOk )
     {
@@ -114,23 +107,24 @@ void Updater::onDownloadsFinished( bool success )
     m_changelog.clear();
     m_downloadUrl.clear();
     bool available = false;
-    // An empty list has nothing to offer. A list of releases that all lack a tag says nothing about the latest version.
+    // An empty list has nothing to offer. A list without one version in its tags says nothing about the latest one.
     bool usable = releases.isEmpty();
 
     for( const QJsonValue &entry : releases )
     {
         const QJsonObject obj = entry.toObject();
         const QString releaseTag = obj.value( "tag_name" ).toString();
-        if( releaseTag.trimmed().isEmpty() ) continue;
+        if( !releaseTag.contains( QRegularExpression( "[0-9]" ) ) ) continue;
         usable = true;
         if( m_version.isEmpty() ) continue;
         if( !naturalSortQstringComparator( m_version, releaseTag ) ) continue;
         if( !releaseTag.startsWith( m_version.at(0) ) ) continue;
         if( !available )
         {
-            // Without a link of its own the release is on the page that belongs to the address asked.
+            // Without a web address of its own the release is on the page that belongs to the address asked.
             m_downloadUrl = obj.value( "html_url" ).toString();
-            if( QUrl( m_downloadUrl ).host().isEmpty() ) m_downloadUrl = m_url.toString().replace( "api.github.com/repos/", "github.com/" );
+            const QUrl link( m_downloadUrl );
+            if( link.host().isEmpty() || ( link.scheme() != "https" && link.scheme() != "http" ) ) m_downloadUrl = m_url.toString().replace( "api.github.com/repos/", "github.com/" );
         }
         available = true;
         m_changelog.push_back({ releaseTag,

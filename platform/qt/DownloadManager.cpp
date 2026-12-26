@@ -43,8 +43,8 @@
 #include "AtomicFileReplace.h"
 #include "FpmNameValidator.h"
 
-DownloadManager::DownloadManager(QNetworkAccessManager *externalManager, QObject *parent)
-    : QObject(parent)
+DownloadManager::DownloadManager(QNetworkAccessManager *externalManager, QObject *parent, bool keepInMemory)
+    : QObject(parent), m_keepInMemory(keepInMemory)
 {
     if (externalManager) {
         manager = externalManager;
@@ -176,12 +176,9 @@ void DownloadManager::downloadFinished(QNetworkReply *reply)
                 url.toEncoded().constData(),
                 qPrintable(reply->errorString()));
         m_downloadSucess = false;
-    } else if (!m_bodyCopyPath.isEmpty()) {
+    } else if (m_keepInMemory) {
         m_body = reply->readAll();
         m_downloadSucess = true;
-        if (!writeAtomically(m_bodyCopyPath, m_body)) {
-            fprintf(stderr, "Could not atomically save %s\n", qPrintable(m_bodyCopyPath));
-        }
     } else {
         QString filename = saveFileName(url);
         if (filename.isEmpty()) {

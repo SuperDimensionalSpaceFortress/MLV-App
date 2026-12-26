@@ -2377,9 +2377,9 @@ static QString mlvAppUpdateReleasesUrl()
 // The day is the one on which the answer arrived: a dialog can hold its result back past midnight.
 static void recordUpdateCheck( const QDate &day )
 {
-    if( !day.isValid() ) return;
     auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
-    set.setValue( "lastUpdateCheck", day.toString() );
+    if( StartupUpdateCheck::recordsDay( day, set.value( "lastUpdateCheck" ).toString(), QDate::currentDate() ) )
+        set.setValue( "lastUpdateCheck", day.toString() );
 }
 
 #define FACTOR_DS       22.5

@@ -1,7 +1,8 @@
 #ifndef STARTUPUPDATECHECK_H
 #define STARTUPUPDATECHECK_H
 
-#include <QtGlobal>
+#include <QDate>
+#include <QString>
 
 // ASYNC-UPDATER-1138-1: whether the daily startup check is still owed, and whether a given run of it is still current.
 // An open update dialog supersedes every run started before it, so no second dialog comes up over it. Only a check that
@@ -36,6 +37,14 @@ public:
     {
         m_owed = false;
         return success;
+    }
+
+    // An older day never replaces a newer one, which another running copy can have recorded. A recorded day after today (a
+    // clock that was once wrong) or one that cannot be read does not count as newer.
+    static bool recordsDay( const QDate &day, const QString &recorded, const QDate &today )
+    {
+        const QDate newer = QDate::fromString( recorded );
+        return day.isValid() && ( newer <= day || newer > today );
     }
 
 private:

@@ -336,8 +336,10 @@ TEST(ModalPromptHoldWiring, OnlyACheckThatSucceededRecordsTheDayAndAFailedOneLea
     // One place writes the day, and it writes the day it is given: the clock can have passed midnight since the answer.
     ASSERT_EQ( static_cast<int>( source.count( QStringLiteral( "setValue( \"lastUpdateCheck\"" ) ) ), 1 );
     const QString record = functionText( source, QStringLiteral( "static void recordUpdateCheck( const QDate &day )" ) );
-    ASSERT_TRUE( record.contains( QStringLiteral( "if( !day.isValid() ) return;" ) ) );
-    ASSERT_TRUE( record.contains( QStringLiteral( "set.setValue( \"lastUpdateCheck\", day.toString() );" ) ) );
+    // Only over a day it may replace, which is the rule that test_updater_async.cpp drives.
+    const int replaced = record.indexOf( QStringLiteral( "if( StartupUpdateCheck::recordsDay( day, set.value( \"lastUpdateCheck\" ).toString(), QDate::currentDate() ) )" ) );
+    const int written = record.indexOf( QStringLiteral( "set.setValue( \"lastUpdateCheck\", day.toString() );" ) );
+    ASSERT_TRUE( replaced >= 0 && written > replaced );
 
     const QString shared = functionText( source, QStringLiteral( "void MainWindow::showUpdateDialog(" ) );
     const int opened = shared.indexOf( QStringLiteral( "m_startupCheck.dialogOpened();" ) );
