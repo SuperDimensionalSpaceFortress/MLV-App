@@ -23,6 +23,9 @@ from __future__ import annotations
 
 import ast
 import base64
+import contextlib
+import ctypes
+import itertools
 import json
 import math
 import os
@@ -34,6 +37,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest import mock
 from pathlib import Path
 
@@ -73,18 +77,22 @@ def _q(value: object) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
-_ROW_CLEANUP_S = 10   # after the tree stop, a row's pipes get this long to close
+_ROW_CLEANUP_S = 10   # one limit for the whole clean-up of a timed-out row: the tree stop, the reap and the drain together
+_TASKKILL_S = 30      # the tree stop's own limit for taskkill, its way without a job; it cannot be shortened from here
 
 
 class _RowTimeout(subprocess.TimeoutExpired):
-    """A row's time-out, with whatever its clean-up could not end."""
+    """A row's time-out. No clean-up here can prove that everything the row started has ended: the row runs before it joins
+    its job, a child can leave its process group, and the tree stop drops a killpg error. So the text always says that,
+    with whatever was seen to fail. A hung row settles by its own limit plus the clean-up's, and the text names both."""
 
-    def __init__(self, expired: subprocess.TimeoutExpired, unended: str) -> None:
-        super().__init__(expired.cmd, expired.timeout)
-        self.unended = unended
+    def __init__(self, cmd, timeout: float, clean_up_s: float, unended: str) -> None:
+        super().__init__(cmd, timeout)
+        self.clean_up_s, self.unended = clean_up_s, unended
 
     def __str__(self) -> str:
-        return super().__str__() + (f"; its process tree was NOT ended: {self.unended}" if self.unended else "")
+        seen = f"its process tree was NOT ended: {self.unended}" if self.unended else "a child it started may still run"
+        return f"{super().__str__()}, then at most {self.clean_up_s} s of clean-up; clean-up not confirmed: {seen}"
 
     def __repr__(self) -> str:
         return f"TimeoutExpired({str(self)!r})"
@@ -100,15 +108,33 @@ def _row_job(proc: subprocess.Popen):
         return None   # the tree stop falls back to taskkill /T
 
 
+def _clean_up_limit(job) -> float:
+    return _ROW_CLEANUP_S + (_TASKKILL_S if os.name == "nt" and job is None else 0)
+
+
+def _shorten(owner, name: str, left) -> None:
+    """From now on owner.<name>(timeout) waits no longer than left(), whatever limit its caller asks for."""
+    wait = getattr(owner, name)
+    setattr(owner, name, lambda timeout: wait(min(timeout, left())))
+
+
 def _end_row_tree(proc: subprocess.Popen, job) -> str:
-    """End a row's process and all it started, every step under a limit. '' when that is confirmed, else what was not."""
+    """End a row's process and all it started, every step under the one clean-up limit. What was seen to fail, or ''."""
+    limit, begun = _clean_up_limit(job), time.monotonic()
+
+    def left() -> float:
+        return max(0, limit - (time.monotonic() - begun))
+
     problems = []
+    _shorten(proc, "wait", left)
+    if job is not None:
+        _shorten(job, "kill_and_wait", left)
     try:
         doctrine_outbox._kill_route_tree(proc, job)
     except Exception as error:
         problems.append(repr(error))
     try:
-        proc.communicate(timeout=_ROW_CLEANUP_S)   # the pipes close only once every process holding them is gone
+        proc.communicate(timeout=min(_ROW_CLEANUP_S, left()))   # the pipes close only once every process holding them is gone
     except Exception as error:
         problems.append(repr(error))
     finally:
@@ -123,23 +149,35 @@ def _run(argv: list[str], *, timeout: float, **options) -> subprocess.CompletedP
     # end with no limit, and closing a pipe there waits for the thread still reading it.
     if os.name != "nt":
         options["start_new_session"] = True   # its own process group, so the tree can be signalled as one
+    begun = time.monotonic()
     proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **options)
     job = _row_job(proc)
     try:
-        out, err = proc.communicate(timeout=timeout)
+        out, err = proc.communicate(timeout=max(0, timeout - (time.monotonic() - begun)))
+        late = time.monotonic() - begun > timeout   # the wait can hand over a result that it saw only after the limit
     except subprocess.TimeoutExpired as expired:
-        raise _RowTimeout(expired, _end_row_tree(proc, job)) from expired
+        raise _RowTimeout(proc.args, timeout, _clean_up_limit(job), _end_row_tree(proc, job)) from expired
     except BaseException:
         _end_row_tree(proc, job)
         raise
     if job is not None:
         job.close()
+    if late:
+        raise _RowTimeout(proc.args, timeout, _clean_up_limit(job), "")
     return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
 
 def _pwsh(script: str, *, timeout: int = 120) -> subprocess.CompletedProcess:
     return _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
                 timeout=timeout)
+
+
+def _json_once(text: str):
+    """json.loads for a verdict: a field written twice is refused, where json.loads keeps the last one."""
+    def fields(pairs: list[tuple]) -> dict:
+        assert len(dict(pairs)) == len(pairs), f"a field is doubled: {text!r}"
+        return dict(pairs)
+    return json.loads(text, object_pairs_hook=fields)
 
 
 def src_slice(src: str, start: str, end: str, skip: int = 0) -> str:
@@ -941,11 +979,14 @@ def _loop_verdict(line: str, window: float, launch_only: bool = False, gate: Pat
     proc = _pwsh(f"$ErrorActionPreference = 'Stop'; . {_q(gate)}; "
                  + _verdict_statement(line, window, launch_only, clip_frames, nonce, require_window_stop), timeout=_row_limit(timeout))
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    verdict = json.loads(proc.stdout)
+    verdict = _json_once(proc.stdout)
     # sol r3 B3: the fields every caller reads are checked here, so a row without them fails as that row.
     assert (isinstance(verdict, dict) and isinstance(verdict.get("invalid"), bool)
             and isinstance(verdict.get("failures"), list) and all(isinstance(f, str) for f in verdict["failures"])), (
         f"the row gave no verdict object (invalid: true/false, failures: a list of text): {proc.stdout!r}")
+    # The gate writes invalid = ($failures.Count -gt 0). Only a mutant gate may break that: its own row judges what it wrote.
+    assert gate != GATE or verdict["invalid"] == bool(verdict["failures"]), (
+        f"the verdict's invalid is not what its failures say: {proc.stdout!r}")
     return verdict
 
 
@@ -1379,9 +1420,9 @@ ConvertTo-Json -InputObject @($reports) -Depth 4 -Compress
 
 
 def _gone_within(pid: int, seconds: float) -> bool:
-    """True once the process `pid` has ended (a zombie has ended); waits up to `seconds` for it."""
+    """True once the process `pid` is seen to have ended (a zombie has ended) within `seconds`; one first seen later is no."""
+    deadline = time.monotonic() + seconds
     if os.name == "nt":
-        import ctypes
         from ctypes import wintypes
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel.OpenProcess.restype = wintypes.HANDLE
@@ -1390,22 +1431,21 @@ def _gone_within(pid: int, seconds: float) -> bool:
         kernel.CloseHandle.argtypes = [wintypes.HANDLE]
         handle = kernel.OpenProcess(0x00100000, False, pid)   # SYNCHRONIZE
         if not handle:
-            return ctypes.get_last_error() == 87              # ERROR_INVALID_PARAMETER: no such process
+            # ERROR_INVALID_PARAMETER: no such process
+            return ctypes.get_last_error() == 87 and time.monotonic() <= deadline
         try:
-            return kernel.WaitForSingleObject(handle, int(seconds * 1000)) == 0
+            return kernel.WaitForSingleObject(handle, int(seconds * 1000)) == 0 and time.monotonic() <= deadline
         finally:
             kernel.CloseHandle(handle)
-    deadline = time.monotonic() + seconds
     while True:
         try:
-            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-        except FileNotFoundError:
-            return True
-        if state == "Z":
-            return True
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(0.05)
+            ended = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z"
+        except (FileNotFoundError, ProcessLookupError):
+            ended = True
+        now = time.monotonic()
+        if ended or now >= deadline:
+            return ended and now <= deadline
+        time.sleep(min(0.05, deadline - now))
 
 
 @requires_pwsh
@@ -1665,7 +1705,8 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         seconds = [0, 0.001, 4.999, 5, 5.001, 30, 119.999, 120, 120.001, 130, 3600]
         # The stand-in has no process to put in a job or to stop; the tree stop has its own tests below.
         with mock.patch.object(subprocess, "Popen", Popen), mock.patch(f"{__name__}._row_job", lambda _proc: None), \
-                mock.patch(f"{__name__}._end_row_tree", lambda _proc, _job: ""):
+                mock.patch(f"{__name__}._end_row_tree", lambda _proc, _job: ""), \
+                mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: sum(clock))):
             for limit in (0.001, 5, 119.999, 120):
                 for takes in seconds:
                     for held in seconds:
@@ -1676,18 +1717,35 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
 
     def test_output_a_child_writes_after_the_row_exits_is_still_read(self) -> None:
         # sol A3 on 0f9e893c8: a verdict followed by more output must not be judged on the part written first.
-        # sol r3 B2: the child writes only once the parent says it is done, never after a number of seconds. The parent
-        # is held up first, longer than the five seconds the child once counted, so only the signal can order the two.
+        # sol r3 B2: only an event may order the two, never a number of seconds.
+        proc = self._late_output()
+        self.assertEqual(proc.stdout.split(), ["first", "7"], proc.stderr)
+
+    def _late_output(self, tail: str = "") -> subprocess.CompletedProcess:
+        """A row that prints `first`, then runs `tail`; the child it started prints `7` once the row's own process has ENDED.
+        The row goes on only when the child is watching it, so the child cannot miss it or take a later process for it.
+        On Linux the ended row stays a zombie until its output ends, and that waits for the child: a zombie has ended."""
         tmp = tempfile.TemporaryDirectory(prefix="gate-late-")
         self.addCleanup(tmp.cleanup)
-        done = Path(tmp.name) / "parent-done"
-        child = f"while (-not (Test-Path -LiteralPath {_q(done)})) {{ Start-Sleep -Milliseconds 50 }}; '7'"
+        watching = Path(tmp.name) / "watching"
+        child = (
+            "$stat = \"/proc/$env:GATE_ROW_PID/stat\"\n"
+            "if ($IsWindows) { $row = [Diagnostics.Process]::GetProcessById([int]$env:GATE_ROW_PID); $null = $row.Handle }\n"
+            f"[IO.File]::WriteAllText({_q(watching)}, 'x')\n"
+            "if ($IsWindows) { $row.WaitForExit() } else {\n"
+            "  while ((Test-Path -LiteralPath $stat) -and [IO.File]::ReadAllText($stat) -notmatch '\\) [ZX] ') { Start-Sleep -Milliseconds 50 } }\n"
+            "'7'")
         encoded = base64.b64encode(child.encode("utf-16-le")).decode("ascii")
-        late = (f"Start-Process -NoNewWindow -FilePath {_q(PWSH)} -ArgumentList "
-                f"'-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand','{encoded}'; Start-Sleep -Seconds 6; "
-                f"[Console]::Out.WriteLine('first'); [Console]::Out.Flush(); [IO.File]::WriteAllText({_q(done)}, 'x')")
-        proc = _pwsh(late, timeout=90)
-        self.assertEqual(proc.stdout.split(), ["first", "7"], proc.stderr)
+        late = (f"$env:GATE_ROW_PID = $PID; Start-Process -NoNewWindow -FilePath {_q(PWSH)} -ArgumentList "
+                f"'-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand','{encoded}'; "
+                f"while (-not (Test-Path -LiteralPath {_q(watching)})) {{ Start-Sleep -Milliseconds 50 }}; "
+                f"[Console]::Out.WriteLine('first'); [Console]::Out.Flush(){tail}")
+        return _pwsh(late, timeout=90)
+
+    def test_the_late_output_comes_after_the_row_has_really_ended(self) -> None:
+        # sol r4 B3: a row still running a second after its first line had its child's output read before its own last line.
+        proc = self._late_output("; Start-Sleep -Seconds 1; [Console]::Out.WriteLine('last'); [Console]::Out.Flush()")
+        self.assertEqual(proc.stdout.split(), ["first", "last", "7"], proc.stderr)
 
     def test_every_failed_row_of_a_batch_is_named(self) -> None:
         # sol A2 on 0f9e893c8: a batch raised its first failed row only, and the others vanished.
@@ -1725,16 +1783,16 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         # row still waits for its child, and the row has exited while the child holds its pipes.
         tmp = tempfile.TemporaryDirectory(prefix="gate-tree-")
         self.addCleanup(tmp.cleanup)
-        rows = {}
-        for name, tail in (("the row waits for its child", "; Start-Sleep -Seconds 120"), ("the row has exited", "")):
-            pidfile = Path(tmp.name) / f"{len(rows)}.pid"
-            rows[name] = (pidfile, (
-                f"$p = Start-Process -NoNewWindow -PassThru -FilePath {_q(PWSH)} -ArgumentList "
-                "'-NoLogo','-NoProfile','-NonInteractive','-Command','\"Start-Sleep -Seconds 120\"'; "
-                f"[IO.File]::WriteAllText({_q(pidfile)}, [string]$p.Id){tail}"))
         # A row has to have started its child before its limit cuts it. A slow machine that had not is given the longer
         # limits in turn, up to the most a row may have; only a run with both children started is judged.
-        for limit in (15, 60, _ROW_LIMIT_S):
+        for attempt, limit in enumerate((15, 60, _ROW_LIMIT_S), start=1):
+            rows = {}
+            for name, tail in (("the row waits for its child", "; Start-Sleep -Seconds 120"), ("the row has exited", "")):
+                pidfile = Path(tmp.name) / f"attempt-{attempt}-{len(rows)}.pid"
+                rows[name] = (pidfile, (
+                    f"$p = Start-Process -NoNewWindow -PassThru -FilePath {_q(PWSH)} -ArgumentList "
+                    "'-NoLogo','-NoProfile','-NonInteractive','-Command','\"Start-Sleep -Seconds 120\"'; "
+                    f"[IO.File]::WriteAllText({_q(pidfile)}, [string]$p.Id){tail}"))
             settled = _pwsh_each([script for _pidfile, script in rows.values()], timeout=limit)
             if all(pidfile.is_file() and pidfile.read_text(encoding="utf-8") for pidfile, _script in rows.values()):
                 break
@@ -1839,7 +1897,8 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         seconds = [0, 0.001, 4.999, 5, 5.001, 30, 119.999, 120, 120.001, 130, 3600]
         releases = [0, 0.001, 9.999, 10, 10.001, 130, float("inf")]
         with mock.patch.object(subprocess, "Popen", Popen), mock.patch.object(doctrine_outbox, "_WinJob", no_job), \
-                mock.patch.object(doctrine_outbox, "_kill_route_tree", stop):
+                mock.patch.object(doctrine_outbox, "_kill_route_tree", stop), \
+                mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: sum(clock))):
             for limit in (0.001, 5, 119.999, 120):
                 for takes in seconds:
                     for held in seconds:
@@ -1854,6 +1913,217 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                             self.assertIsInstance(error, subprocess.TimeoutExpired, inputs)
                             self.assertEqual(clock, [limit, min(release, _ROW_CLEANUP_S)], inputs)
                             self.assertEqual("NOT ended" in str(error), release > _ROW_CLEANUP_S, inputs)
+
+    @contextlib.contextmanager
+    def _stand_in_row(self, host: str, job: bool, killpg=None):
+        """Yields run(limit, ends, late, stop, reap, drain) -> (the clock when the row settled, its error or None): one _pwsh
+        row on a stand-in clock. Its output ends at `ends` and that is seen `late` seconds later; the tree stop, the reap
+        and the drain each need that long. No process, no sleep; the real _run, clean-up and _kill_route_tree run."""
+        now, needs = [0.0], {}
+
+        def takes(step: str, timeout: float) -> bool:
+            now[0] += min(needs[step], timeout)
+            return needs[step] <= timeout
+
+        class Popen:
+            pid, returncode = 4242, 0
+
+            def __init__(self, args, **_options):
+                self.args, self.step = args, "ends"
+
+            def communicate(self, input=None, timeout=None):
+                ended = takes(self.step, timeout)
+                if self.step == "ends":
+                    now[0] += needs["late"]
+                self.step = "drain"
+                if not ended:
+                    raise subprocess.TimeoutExpired(self.args, timeout)
+                return "", ""
+
+            def wait(self, timeout=None):
+                if not takes("reap", timeout):
+                    raise subprocess.TimeoutExpired(self.args, timeout)
+                return 0
+
+            def kill(self):
+                pass
+
+        class Job:
+            def __init__(self, _pid):
+                if not job:
+                    raise OSError("no job object")
+
+            def kill_and_wait(self, timeout):
+                return 0 if takes("stop", timeout) else 1   # 0: no process is active IN THE JOB
+
+            def close(self):
+                pass
+
+        def taskkill(args, **options):
+            if not takes("stop", options["timeout"]):
+                raise subprocess.TimeoutExpired(args, options["timeout"])
+            return subprocess.CompletedProcess(args, 0)
+
+        def run(limit, ends, late=0, stop=0, reap=0, drain=0):
+            now[0] = 0.0
+            needs.update(ends=ends, late=late, stop=stop, reap=reap, drain=drain)
+            _proc, error = _settled(lambda: _pwsh("x", timeout=limit))
+            return now[0], error
+
+        system = SimpleNamespace(name=host, killpg=killpg or (lambda _pid, _signal: None))
+        with mock.patch.object(subprocess, "Popen", Popen), mock.patch.object(subprocess, "run", taskkill), \
+                mock.patch(f"{__name__}.os", system), mock.patch.object(doctrine_outbox, "os", system), \
+                mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: now[0])), \
+                mock.patch.object(doctrine_outbox.signal, "SIGKILL", 9, create=True), \
+                mock.patch.object(doctrine_outbox, "_WinJob", Job):
+            yield run
+
+    def _stand_in_hosts(self) -> dict:
+        def refused(_pid, _signal):
+            raise PermissionError("access denied")
+        # name: (_stand_in_row arguments, the one limit over the whole clean-up)
+        return {"a job": (("nt", True), 10), "no job": (("nt", False), 40), "a process group": (("posix", False), 10),
+                "a group that may not be signalled": (("posix", False, refused), 10)}
+
+    def test_a_time_out_never_says_that_the_whole_tree_ended(self) -> None:
+        # sol r4 B1: a child started before the row joined its job, or a killpg that raised, was left behind in silence.
+        # In every row here the stop, the reap and the drain all succeed.
+        for name, (host, clean_up) in self._stand_in_hosts().items():
+            with self.subTest(name), self._stand_in_row(*host) as run:
+                _settled_at, error = run(5, float("inf"))
+                self.assertIsInstance(error, subprocess.TimeoutExpired)
+                for text in (str(error), repr(error)):
+                    for said in ("clean-up not confirmed", "after 5 seconds", f"at most {clean_up} s"):
+                        self.assertIn(said, text)
+
+    def test_a_late_result_is_a_time_out_and_the_clean_up_has_one_limit(self) -> None:
+        # sol r4 B2, swept: a result first seen after the limit is a time-out, and a hung row settles by its limit plus ONE
+        # clean-up limit, not one each for the stop, the reap and the drain.
+        forever = float("inf")
+        waits = (0, 4, 10, 30, forever)
+        for name, (host, clean_up) in self._stand_in_hosts().items():
+            late_passed, too_long, passed = [], [], 0
+            with self._stand_in_row(*host) as run:
+                for limit in (0.001, 5, 119.999, 120):
+                    for ends in (0, limit / 2, limit, limit + 0.001, forever):
+                        for late in (0, 0.001, 0.1, 30):
+                            for steps in itertools.product(waits, repeat=3):
+                                settled_at, error = run(limit, ends, late, *steps)
+                                inputs = (limit, ends, late, *steps)
+                                passed += error is None
+                                if (error is None) != (ends + late <= limit):
+                                    late_passed.append(inputs)
+                                if settled_at > min(ends, limit) + late + (clean_up if ends > limit else 0) + 1e-6:
+                                    too_long.append((settled_at, *inputs))
+            with self.subTest(name, check="a late result"):
+                self.assertEqual((late_passed[:3], passed > 0), ([], True))
+            with self.subTest(name, check="one clean-up limit"):
+                self.assertEqual(too_long[:3], [])
+
+    def test_only_the_children_of_one_attempt_are_judged(self) -> None:
+        # sol r4 B4: one attempt left only the first pid file and the next only the second, and the two made one pass.
+        # Swept over which file each of the three attempts writes: 64 patterns.
+        for pattern in itertools.product((0, 1, 2, 3), repeat=3):
+            attempts, judged = [], []
+
+            def each(scripts: list[str], *, timeout: float) -> list[tuple]:
+                attempts.append(timeout)
+                for index, script in enumerate(scripts):
+                    if pattern[len(attempts) - 1] >> index & 1:
+                        pidfile = re.search(r"WriteAllText\('([^']+\.pid)'", script)[1]
+                        Path(pidfile).write_text(str(100 * len(attempts) + index), encoding="utf-8")
+                return [(None, subprocess.TimeoutExpired("pwsh", timeout)) for _script in scripts]
+
+            result = unittest.TestResult()
+            with mock.patch(f"{__name__}._pwsh_each", each), \
+                    mock.patch(f"{__name__}._gone_within", lambda pid, _seconds: judged.append(pid) or True):
+                type(self)("test_a_timed_out_row_leaves_no_process_behind").run(result)
+            whole = pattern.index(3) + 1 if 3 in pattern else None
+            with self.subTest(pattern):
+                self.assertEqual(result.wasSuccessful(), whole is not None)
+                if whole:
+                    self.assertEqual(judged, [100 * whole, 100 * whole + 1])
+
+    def test_an_end_first_seen_after_the_limit_does_not_count(self) -> None:
+        # sol r4 B4, swept on a stand-in clock: limit x how long one look takes x when the process ends x how it shows.
+        now, seen = [0.0], []
+
+        def look(takes: float, ends: float) -> bool:
+            gone = now[0] >= ends
+            now[0] += takes
+            if gone:
+                seen.append(now[0])
+            return gone
+
+        def judge(limit: float, takes: float, ends: float, how: str) -> bool:
+            class Stat:
+                def __init__(self, *_parts):
+                    pass
+
+                def read_text(self):
+                    if look(takes, ends) and how == "no such process":
+                        raise FileNotFoundError
+                    return "7 (pwsh) Z 1" if seen else "7 (pwsh) S 1"
+
+            def wait(_handle, milliseconds):   # the kernel ends the wait on time; the waiter runs again `takes` later
+                now[0] += min(ends, milliseconds / 1000)
+                return 0 if look(takes, ends) else 258
+
+            kernel = SimpleNamespace(OpenProcess=lambda *_a: 0 if how == "no such process" and look(takes, ends) else 1,
+                                     WaitForSingleObject=wait, CloseHandle=lambda _handle: 1)
+            now[0] = 0.0
+            seen.clear()
+            with mock.patch.object(ctypes, "WinDLL", lambda *_a, **_k: kernel, create=True), \
+                    mock.patch.object(ctypes, "get_last_error", lambda: 87, create=True), mock.patch(f"{__name__}.Path", Stat):
+                return _gone_within(7, limit)
+
+        clock = SimpleNamespace(monotonic=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+        for host in ("posix", "nt"):
+            wrong, answers = [], set()
+            with mock.patch(f"{__name__}.time", clock), mock.patch(f"{__name__}.os", SimpleNamespace(name=host)):
+                for limit in (0, 0.02, 1, 30):
+                    for takes in (0, 0.01, 0.07, 1.1, 31):
+                        for ends in (0, limit / 2, limit, limit + 0.001, limit + 1, float("inf")):
+                            for how in ("no such process", "a zombie, or a signalled handle"):
+                                answer = judge(limit, takes, ends, how)
+                                answers.add(answer)
+                                in_time = bool(seen) and seen[0] <= limit
+                                must_see = ends + 2 * takes + 0.06 <= limit
+                                if answer != in_time or now[0] > limit + 2 * takes + 1e-6 or (must_see and not answer):
+                                    wrong.append((limit, takes, ends, how, answer, now[0]))
+            with self.subTest(host):
+                self.assertEqual((wrong[:3], answers), ([], {True, False}))
+
+    def test_doubled_fields_and_a_verdict_against_its_own_failures_are_refused(self) -> None:
+        # sol r4 B5: json.loads keeps the last of two fields with one name, and `invalid` was not held against `failures`.
+        # Swept over every object of one to four of these fields; the oracle counts the fields as they are written.
+        fields = ('"invalid": true', '"invalid": false', '"failures": []', '"failures": ["INVALID_LOOPED"]')
+        good = {frozenset((fields[0], fields[3])), frozenset((fields[1], fields[2]))}
+        answer = [""]
+
+        def stand_in(script: str, *, timeout: float = 120) -> subprocess.CompletedProcess:
+            return subprocess.CompletedProcess([], 0, answer[0], "")
+
+        rows = OVERRUN_CASES[:2]
+        with mock.patch(f"{__name__}._pwsh", stand_in):
+            wrong = []
+            for count in range(1, 5):
+                for chosen in itertools.product(fields, repeat=count):
+                    answer[0] = "{" + ", ".join(chosen) + "}"
+                    _verdict, error = _settled(lambda: _loop_verdict("", 24))
+                    if (error is None) != (count == 2 and frozenset(chosen) in good) or not isinstance(error, (AssertionError, type(None))):
+                        wrong.append((answer[0], error))
+            self.assertEqual(wrong[:3], [])
+            for answer[0] in ('{"invalid":true,"invalid":false,"failures":[]}', '{"invalid":false,"failures":["INVALID_LOOPED"]}'):
+                with self.subTest(answer[0]), self.assertRaises(AssertionError) as caught:
+                    _overrun_outcomes(rows)
+                for row in rows:
+                    self.assertIn(row[0], str(caught.exception))
+            for answer[0] in ('{"ok":false,"ok":true}', '{"ok":true,"ok":false,"reason":"not_an_integer"}'):
+                result = unittest.TestResult()
+                type(self)("test_r8_a1_a_counter_text_that_is_not_an_integer_is_refused_not_rounded").run(result)
+                with self.subTest(answer[0]):
+                    self.assertEqual(len(result.failures + result.errors), 14)
 
     def test_no_child_of_this_file_is_run_without_a_tree_stop(self) -> None:
         # sol r3 B1, the class: subprocess.run kills only the direct child at its time-out and then, on Windows, reads the
@@ -1968,7 +2238,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
             with self.subTest(text):
                 proc = _row_value(settled)
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                read = json.loads(proc.stdout)
+                read = _json_once(proc.stdout)
                 self.assertIsInstance(read.get("ok"), bool, read)   # 1 == True: the type is part of the answer
                 self.assertEqual(read["ok"], ok, read)
                 if not ok:
@@ -2225,7 +2495,7 @@ class SourceFramesOracleParityTests(unittest.TestCase):
             "($s.PSObject.Properties['wrap_count'] -and [int64]$s.wrap_count -gt 0)); "
             "[pscustomobject]@{ invalid = ($v.invalid -or $w) } | ConvertTo-Json -Compress")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        return json.loads(proc.stdout)["invalid"]
+        return _json_once(proc.stdout)["invalid"]
 
     def _module_invalid(self, line: str) -> bool:
         proc = _pwsh(
@@ -2233,7 +2503,7 @@ class SourceFramesOracleParityTests(unittest.TestCase):
             f"$v = Get-AttrCudaSourceFramesVerdict -SummaryLine {_q(line)} -ExpectedRunNonce {_q(RUN_NONCE)}; "
             "[pscustomobject]@{ invalid = [bool]$v.invalid } | ConvertTo-Json -Compress")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        return json.loads(proc.stdout)["invalid"]
+        return _json_once(proc.stdout)["invalid"]
 
     def test_both_carriers_agree_on_every_source_frame_row_and_on_an_absent_summary(self) -> None:
         for row in SOURCE_FRAME_CASES:
@@ -2255,7 +2525,7 @@ class SourceFramesOracleParityTests(unittest.TestCase):
             f"$v = Get-AttrCudaSourceFramesVerdict -SummaryLine {_q(line)} -ExpectedRunNonce {_q(RUN_NONCE)}; "
             "[pscustomobject]@{ failures = @($v.failures | ForEach-Object { [string]$_ }) } | ConvertTo-Json -Compress")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        return json.loads(proc.stdout)["failures"]
+        return _json_once(proc.stdout)["failures"]
 
     def _assert_hfr_wording(self, module: Path | None = None) -> None:
         """PLAYBACK-CLIP-LENGTH-HFR-10S-1 r3e: the module applies the HFR wording with a -replace on the base message, so a
