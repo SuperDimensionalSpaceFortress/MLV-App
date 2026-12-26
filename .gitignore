@@ -45,6 +45,7 @@ platform/build-*
 !tools/coordination/build-guard.ps1
 !tests/coordination/test_build_guard.py
 !tests/coordination/test_build_log_append_concurrent.py
+!tests/pipeline/test_processing_gamma_table_builds.cpp
 .qtcreator
 
 # Docs tree is the canonical documentation set; track it even if filenames
