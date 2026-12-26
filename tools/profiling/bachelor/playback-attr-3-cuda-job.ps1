@@ -7356,6 +7356,8 @@ Write-JobTrace "step window-toggles requested=$($windowToggleEvidence.requested)
 # would finish during it, so Play would not be early), only when asked. Each site must match exactly once, or the generator throws (the runner also requires
 # the app's own playback_smoke.early_play record before the leg counts).
 if ($EarlyPlay) {
+    # adversary pass 1 on 5fce5154, A5: with Look Assist off nothing is sampled, so the job would play the ordinary way under an early name
+    if ($DisableLookAssist) { throw 'DUAL_VENUE_EARLY_PLAY_NEEDS_LOOK_ASSIST -EarlyPlay cannot be combined with -DisableLookAssist (Play is early only while the Look Assist curve is being sampled)' }
     $earlyPlayEnvAnchor = [regex]"(?<ind>[ \t]*)'MLVAPP_PLAYBACK_PHASE3_UNATTENDED=1',(?<nl>\r?\n)"
     if ($earlyPlayEnvAnchor.Matches($text).Count -ne 1) { throw 'DUAL_VENUE_EARLY_PLAY_ANCHOR_MISSING the job template has no single env-list site to add MLVAPP_GUI_SMOKE_EARLY_PLAY to' }
     $text = $earlyPlayEnvAnchor.Replace($text, [System.Text.RegularExpressions.MatchEvaluator]{

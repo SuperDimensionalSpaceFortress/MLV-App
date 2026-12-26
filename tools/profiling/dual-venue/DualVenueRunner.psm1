@@ -1910,23 +1910,41 @@ function Get-DvEarlyPlayEvidence {
         $startAt = -1
         $sampleAt = -1
         $completeAt = -1
+        $recordAt = -1
+        $sampleCut = $null
         if ($start.found -and -not $start.unreadable) {
-            $session = [string]$start.fields['session']
-            $startRx = [regex]::new($script:DvRecordStart + 'playback_smoke\.start session=' + $session + '(?![0-9])', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
-            $summaryRx = [regex]::new($script:DvRecordStart + 'playback_smoke\.summary session=' + $session + '(?![0-9])', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
-            $sampleRx = [regex]::new($script:DvRecordStart + 'interaction_trace event=look_assist\.dynamic\.sample_start' + $nameEnd, [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
-            $completeRx = [regex]::new('interaction_trace event=look_assist\.dynamic\.sample_complete' + $nameEnd, $script:DvCi)
+            # adversary pass 1 on 5fce5154: A3 a sampling counts only as the app's whole record (a cut or look-alike one is none), the early record stands between that
+            # session's start and its summary, and `sample_complete.x` is another event; A9 only the session's own summary ends the Play
+            $anchored = [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
+            $ofSession = ' session=' + [string]$start.fields['session'] + '(?= |\z)'
+            $eventEnd = '(?![.\-])' + $nameEnd
+            $startRx = [regex]::new($script:DvRecordStart + 'playback_smoke\.start' + $ofSession, $anchored)
+            $recordRx = [regex]::new($script:DvRecordStart + 'playback_smoke\.early_play' + $ofSession, $anchored)
+            $summaryRx = [regex]::new($script:DvRecordStart + 'playback_smoke\.summary' + $ofSession, $anchored)
+            $sampleRx = [regex]::new('interaction_trace event=look_assist\.dynamic\.sample_start' + $eventEnd, $script:DvCi)
+            $sampleExactRx = [regex]::new($script:DvRecordStart + 'interaction_trace event=look_assist\.dynamic\.sample_start cut_in=(?<in>[0-9]{1,9}) cut_out=(?<out>[0-9]{1,9}) anchor=[0-9]+ exp=-?[0-9]+ temp=-?[0-9]+ tint=-?[0-9]+(?= |\z)', $anchored)
+            $completeRx = [regex]::new('interaction_trace event=look_assist\.dynamic\.sample_complete' + $eventEnd, $script:DvCi)
+            $completedDuring = $false
             for ($i = 0; $i -lt $lines.Count; $i++) {
                 $line = $lines[$i]
                 if ($startAt -lt 0) {
                     if ($startRx.IsMatch($line)) { $startAt = $i }
-                    elseif ($sampleRx.IsMatch($line)) { $sampleAt = $i }
+                    elseif ($sampleRx.IsMatch($line) -and (Get-DvMarkerRecordIndex -Line $line -MarkerRx $sampleRx) -ge 0) {
+                        $m = $sampleExactRx.Match($line)
+                        $sampleAt = $(if ($m.Success) { $i } else { -1 })
+                        $sampleCut = $(if ($m.Success) { "$(1 + [int]$m.Groups['in'].Value)-$(1 + [int]$m.Groups['out'].Value)" } else { $null })
+                    }
                     elseif ($completeRx.IsMatch($line) -and (Get-DvMarkerRecordIndex -Line $line -MarkerRx $completeRx) -ge 0) { $completeAt = $i }
                 }
-                elseif ($summaryRx.IsMatch($line)) { break }
-                elseif ($completeRx.IsMatch($line) -and (Get-DvMarkerRecordIndex -Line $line -MarkerRx $completeRx) -ge 0) { $curveLanded = 'during-play' }
+                elseif ($summaryRx.IsMatch($line)) { if ($completedDuring) { $curveLanded = 'during-play' }; break }
+                elseif ($recordRx.IsMatch($line)) { $recordAt = $i }
+                elseif ($completeRx.IsMatch($line) -and (Get-DvMarkerRecordIndex -Line $line -MarkerRx $completeRx) -ge 0) { $completedDuring = $true }
             }
         }
+        # A2: the app logs the sampler's cut from 0 and the Play's cut from 1; a sampler on another cut is not measuring this Play's curve
+        $playCut = "$($start.fields['cut_in'])-$($start.fields['cut_out'])"
+        # A10: the smoke's whole preparation budget is 180 s, so a longer wait is no reading of the app's
+        $waitWhole = ([string]$f['look_wait_ms'] -cmatch '\A[0-9]{1,6}\z') -and [int]$f['look_wait_ms'] -le 180000
         $wrong = @(foreach ($pair in @(@('requested', '1'), @('grade_landed', '1'), @('sampling_in_flight', '1'), @('curve_applied', '0'), @('ready', '0'))) {
             if (-not [string]::Equals([string]$f[$pair[0]], $pair[1], [StringComparison]::Ordinal)) { "$($pair[0])=$($f[$pair[0]]), not $($pair[1])" }
         })
@@ -1934,9 +1952,11 @@ function Get-DvEarlyPlayEvidence {
         if (-not $read.found) { $why = 'the run log has no playback_smoke.early_play record for the measured session, so the app never reported an early Play' }
         elseif ($read.unreadable) { $why = "the measured session's playback_smoke.early_play record is unreadable ($($read.count) records for the session, a repeated session key, or a record that is not the app's exact line)" }
         elseif ($wrong.Count -gt 0) { $why = "playback_smoke.early_play does not show a first grade in and a curve still being sampled ($($wrong -join '; '))" }
-        elseif ([string]$f['look_wait_ms'] -cnotmatch '\A[0-9]+\z') { $why = 'playback_smoke.early_play has no whole look_wait_ms, so the record was cut' }
+        elseif (-not $waitWhole) { $why = "playback_smoke.early_play has no look_wait_ms from 0 to 180000 (it is '$($f['look_wait_ms'])'), so the record is not a whole one of the app's" }
         elseif ($startAt -lt 0) { $why = 'the run log has no single readable playback_smoke.start record for the measured session, so the order of the sampling and the Play is unknown' }
-        elseif ($sampleAt -lt 0) { $why = 'no look_assist.dynamic.sample_start record stands before the measured playback_smoke.start, so no curve was being sampled' }
+        elseif ($recordAt -lt 0) { $why = 'the playback_smoke.early_play record does not stand between the measured playback_smoke.start and that session''s summary, so it is not a report on this Play' }
+        elseif ($sampleAt -lt 0) { $why = 'no whole look_assist.dynamic.sample_start record is the last one before the measured playback_smoke.start, so no curve is shown as being sampled' }
+        elseif (-not [string]::Equals($sampleCut, $playCut, [StringComparison]::Ordinal)) { $why = "the curve was being sampled for the cut $sampleCut but the measured Play ran the cut $playCut, so it was not this Play's curve" }
         elseif ($completeAt -gt $sampleAt) { $why = 'a look_assist.dynamic.sample_complete record stands between the last sample_start and the measured playback_smoke.start, so the curve was in before the Play' }
         if ($null -eq $why) { $verdict = 'HONOURED' } else { $reason = "EARLY_PLAY_NOT_HONOURED: $why" }
     }
@@ -4829,6 +4849,10 @@ function Get-DvLegSpecShapeRefusal {
     if ($null -ne $genArgsProp) {
         foreach ($switchName in $script:GeneratorArgsBooleanSwitches) {
             $switchProp = $genArgsProp.Value.PSObject.Properties[$switchName]
+            # GUI-SMOKE-EARLY-PLAY-SWITCH-1 (adversary pass 1 on 5fce5154, A7): PowerShell finds a member in any case, the schema does not, so `EarlyPlay` armed a leg the schema refuses
+            if ($null -ne $switchProp -and -not [string]::Equals($switchProp.Name, $switchName, [StringComparison]::Ordinal)) {
+                return "generatorArgs.$($switchProp.Name) must be spelled $switchName, as the schema does"
+            }
             if ($null -ne $switchProp -and $switchProp.Value -isnot [bool]) {
                 return "generatorArgs.$switchName must be JSON true or false (it is $(ConvertTo-Json -InputObject $switchProp.Value -Compress -Depth 3))"
             }
@@ -8163,7 +8187,9 @@ function Test-DvReceiptValid {
                     $specTextRefusal = Get-DvLegSpecTextRefusal -SpecText ([string]$leg.text)
                     if ($null -ne $specTextRefusal) { $invalid.Add("LEG_SPEC_NOT_COMMITTED: $specTextRefusal") }
                     # r3 (adversary on 96300b01 A7): a committed leg that names a debayer meets the contract the runner enforces before it starts (scale 1, a supported backend)
-                    if ($null -ne (Get-DvDebayerRequest -Spec $spec)) {
+                    # GUI-SMOKE-EARLY-PLAY-SWITCH-1 (adversary pass 1 on 5fce5154, A6): so does a leg that names earlyPlay, whatever its type or spelling
+                    $specArgs = Get-DvProp $spec 'generatorArgs'
+                    if ($null -ne (Get-DvDebayerRequest -Spec $spec) -or $specArgs -is [array] -or ($null -ne $specArgs -and $null -ne $specArgs.PSObject.Properties['earlyPlay'])) {
                         $specShapeRefusal = Get-DvLegSpecShapeRefusal -Spec $spec
                         if ($null -ne $specShapeRefusal) { $invalid.Add("LEG_SPEC_INVALID: the committed leg spec is one the runner refuses: $specShapeRefusal") }
                     }

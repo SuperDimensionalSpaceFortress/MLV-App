@@ -1439,6 +1439,14 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
         self.assertLess(runner.index(mapping), runner.index("if (-not $isLook -and $spec.generatorArgs.PSObject.Properties['forceLookAssist']"),
                         "the mapping must sit outside the forceLookAssist branch")
 
+    def test_early_play_with_look_assist_disabled_is_refused(self) -> None:
+        """Adversary pass 1 on 5fce5154, A5: with Look Assist off nothing is sampled, so the job would play the ordinary way under an early name."""
+        out = self.tmp / "ep-no-look.job.ps1"
+        proc = run_pwsh(self.generator_command(GENERATOR, out, ["-EarlyPlay", "-DisableLookAssist"]))
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("DUAL_VENUE_EARLY_PLAY_NEEDS_LOOK_ASSIST", proc.stdout + proc.stderr)
+        self.assertFalse(out.exists())
+
     def test_a_job_template_without_an_early_play_anchor_is_refused(self) -> None:
         """GUI-SMOKE-EARLY-PLAY-SWITCH-1 A6: the env site and the settle text must each be there exactly once, or the generator throws and writes no job."""
         source = GENERATOR.read_text(encoding="utf-8")
@@ -6435,7 +6443,7 @@ class EarlyPlayEvidenceTests(unittest.TestCase):
     PREFIX = "[2026-12-26T15:00:00.000Z] [INFO] [0x1a2b] "
     SAMPLE_START = "interaction_trace event=look_assist.dynamic.sample_start cut_in=0 cut_out=599 anchor=0 exp=0 temp=5600 tint=0"
     SAMPLE_COMPLETE = "interaction_trace event=look_assist.dynamic.sample_complete keyframes=2 dynamic=1 curve_source=measured keys=0:1:5600:0;599:2:5600:0"
-    START = "playback_smoke.start session=3 position=0 worker_threads=12"
+    START = "playback_smoke.start session=3 position=0 cut_in=1 cut_out=600 worker_threads=12"
     MARKER = "playback_smoke.measured_session id=3"
     SUMMARY = "playback_smoke.summary session=3 reason=reached presented_frames=600"
 
@@ -6493,6 +6501,39 @@ class EarlyPlayEvidenceTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual((v["requested"], v["verdict"], v["blocks"]), (True, "NOT_HONOURED", True))
                 self.assertTrue(v["reason"].startswith("EARLY_PLAY_NOT_HONOURED: "), v["reason"])
+
+    def test_the_sampling_and_the_record_must_be_the_measured_plays_own(self) -> None:
+        """Adversary pass 1 on 5fce5154: A2 (the sampler ran on another cut than the Play), A3 (a cut or look-alike sample_start, a displaced early record), A10 (a wait
+        the app cannot have measured)."""
+        good, start = self.record(), self.SAMPLE_START
+        recut = self.log(good).replace("cut_out=600", "cut_out=550")
+        ahead = self.log(before=(start, good))
+        out = self.verdicts([("A2 the cut changed after the sampling began", self.EARLY, recut),
+                             ("A2 the cut-in changed", self.EARLY, self.log(good).replace("cut_in=1 ", "cut_in=5 ")),
+                             ("A2 a start without its cut", self.EARLY, self.log(good).replace(" cut_in=1 cut_out=600", "")),
+                             ("A3 a bare sample_start", self.EARLY, self.log(good, before=("interaction_trace event=look_assist.dynamic.sample_start",))),
+                             ("A3 sample_start.fake", self.EARLY, self.log(good, before=(start.replace("sample_start ", "sample_start.fake "),))),
+                             ("A3 the record ahead of the start", self.EARLY, ahead),
+                             ("A3 the record after the summary", self.EARLY, self.log(after=(good,))),
+                             ("A10 past the 180 s budget", self.EARLY, self.log(good.replace("=812", "=180001"))),
+                             ("A10 past a 32-bit count", self.EARLY, self.log(good.replace("=812", "=2147483648"))),
+                             ("A10 past a 64-bit count", self.EARLY, self.log(good.replace("=812", "=9223372036854775808")))])
+        for name, v in out.items():
+            with self.subTest(name):
+                self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True))
+        out = self.verdicts([("A3 sample_complete.fake is another event", self.EARLY, self.log(good, before=(start, self.SAMPLE_COMPLETE.replace("sample_complete ", "sample_complete.fake ")))),
+                             ("A10 the whole budget", self.EARLY, self.log(good.replace("=812", "=180000")))])
+        for name, v in out.items():
+            with self.subTest(name):
+                self.assertEqual((v["verdict"], v["blocks"]), ("HONOURED", False), v["reason"])
+
+    def test_the_curve_landed_during_the_play_only_up_to_that_sessions_own_summary(self) -> None:
+        """Adversary pass 1 on 5fce5154, A9: `session=3x` ends no interval, and without the session's summary the end of the Play is unknown."""
+        good, done = self.record(), self.SAMPLE_COMPLETE
+        no_end = self.log(good, during=(done,)).replace(self.PREFIX + self.SUMMARY + "\n", "")
+        out = self.verdicts([("a look-alike summary first", self.EARLY, self.log(good, during=("playback_smoke.summary session=3x reason=reached", done))),
+                             ("no summary", self.EARLY, no_end)])
+        self.assertEqual({name: v["curveLanded"] for name, v in out.items()}, {"a look-alike summary first": "during-play", "no summary": "not-during-play"})
 
     def test_a_leg_that_did_not_ask_blocks_only_on_a_record(self) -> None:
         plain = ({}, {"generatorArgs": {"unpaced": True}}, {"generatorArgs": {"earlyPlay": False}})
@@ -6553,6 +6594,9 @@ class EarlyPlayLegSpecTests(unittest.TestCase):
                  ("true with forceLookAssist false", self.with_args(pace, forceLookAssist=False, earlyPlay=True), "needs Look Assist on"),
                  ("true with Look Assist disabled", self.with_args(pace, disableLookAssist=True, earlyPlay=True), "needs Look Assist on"),
                  ("true on a look leg with Look Assist disabled", self.with_args(look, disableLookAssist=True, earlyPlay=True), "needs Look Assist on")]
+        # adversary pass 1 on 5fce5154, A7: PowerShell finds a member in any case, the schema does not; one check covers every switch of the list
+        cases += [(f"{key} spelled another way", self.with_args(pace, **{key: True}), f"generatorArgs.{key} must be spelled {key[0].lower() + key[1:]}")
+                  for key in ("EarlyPlay", "Unpaced", "PresentTrace")]
         cases += [(f"{bad!r} on a look leg", self.with_args(look, earlyPlay=bad), "generatorArgs.earlyPlay must be JSON true or false") for bad in ("true", "", 1, 0, None)]
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "specs.json"
@@ -6575,6 +6619,34 @@ class EarlyPlayLegSpecTests(unittest.TestCase):
         module = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
         listed = re.findall(r"'([A-Za-z]+)'", re.search(r"(?m)^\$script:GeneratorArgsBooleanSwitches = @\((.*)\)", module).group(1))
         self.assertEqual(sorted(listed), sorted(k for k, v in props.items() if v.get("type") == "boolean" or isinstance(v.get("const"), bool)))
+
+
+@requires_windows_pwsh
+class EarlyPlayReceiptTests(EvidenceFactory, ModuleMutationMixin, unittest.TestCase):
+    """GUI-SMOKE-EARLY-PLAY-SWITCH-1 A4 end to end: the leg runner and the receipt validator refuse the same runs with the same two codes."""
+
+    def setUp(self) -> None:
+        self.make_harness()
+
+    def test_the_leg_runner_refuses_an_inherited_early_play(self) -> None:
+        self.write_artifacts(extra_log_lines=[EarlyPlayEvidenceTests.record()])
+        _, receipt, _ = self.run_leg("ultra-magnus", self.write_spec(), extra=["-Backend", "cpu"])
+        self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+        self.assertIn("EARLY_PLAY_INHERITED", receipt["outcomeDetail"])
+        self.assertNotIn("EarlyPlay", self.generator_calls()[-1])
+
+    def test_the_validator_re_derives_it_and_refuses_a_spec_the_runner_refuses(self) -> None:
+        """Adversary pass 1 on 5fce5154, A6: a committed earlyPlay of "true" was read as not requested, so an ordinary run stayed ADVISORY."""
+        look = {"forceLookAssist": True, "lookFlavor": "classic"}
+        for name, args, lines, needle in (("asked and never early", {**look, "earlyPlay": True}, [], "EARLY_PLAY_NOT_HONOURED"),
+                                          ("inherited", None, [EarlyPlayEvidenceTests.record()], "EARLY_PLAY_INHERITED"),
+                                          ("a string", {**look, "earlyPlay": "true"}, [], "LEG_SPEC_INVALID: the committed leg spec is one the runner refuses: generatorArgs.earlyPlay"),
+                                          ("another spelling", {**look, "EarlyPlay": True}, [], "LEG_SPEC_INVALID: the committed leg spec is one the runner refuses: generatorArgs.EarlyPlay"),
+                                          ("no look", {"earlyPlay": True}, [], "LEG_SPEC_INVALID: the committed leg spec is one the runner refuses: generatorArgs.earlyPlay needs Look Assist on")):
+            with self.subTest(name):
+                repo = self.prod_repo(spec=self.write_spec(generator_args=args))
+                ev = self.evidence("ep-" + name.replace(" ", "-"), backend="cuda", extra_log_lines=lines)
+                self.expect(self.status_batch(repo, [(self.receipt_for(repo, ev, backend="cuda"), ev)])[0], "INVALID", name, needle=needle)
 
 
 @requires_windows_pwsh
