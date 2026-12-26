@@ -34563,6 +34563,7 @@ void MainWindow::exportHandler( void )
         numberOfJobs = m_exportQueue.size();
         m_exportAbortPressed = false;
         m_exportRenderFailed = false;
+        m_pScripting->resetNextScriptInputTiff(); //a failed or aborted batch ran no script, which is what clears it otherwise
         jobNumber = 0;
         // r4 (adversary A3/A4): a new batch starts with a full retry budget, and no earlier batch's retry
         // timer drives it; the export holds a clip until its final reopen.

@@ -2714,7 +2714,8 @@ int renderFailureEncoderStandIn(int argc, char **argv)
     int width = 0;
     int height = 0;
     int fps = 0;
-    if( std::sscanf(spec, "%dx%d@%d", &width, &height, &fps) != 3 || width <= 0 || height <= 0 || fps <= 0 || argc < 3 )
+    char rest = 0; /* a spec with anything after the fps is refused */
+    if( std::sscanf(spec, "%dx%d@%d%c", &width, &height, &fps, &rest) != 3 || width <= 0 || height <= 0 || fps <= 0 || argc < 3 )
         return 97;
 #ifdef Q_OS_WIN
     _setmode(_fileno(stdin), _O_BINARY);
@@ -2748,6 +2749,7 @@ int renderFailureEncoderStandIn(int argc, char **argv)
     }
     if( has("-frames:v") )
     {
+        if( frames < 1 ) return 93;
         const std::vector<char> rgb24(static_cast<size_t>(width) * height * 3, 1);
         std::fwrite(rgb24.data(), 1, rgb24.size(), stdout);
         return 0;

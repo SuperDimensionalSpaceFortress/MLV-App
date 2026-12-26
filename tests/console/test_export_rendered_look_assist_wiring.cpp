@@ -946,6 +946,21 @@ TEST(ExportRenderFailureWiring, AFailedRenderEndsTheBatchWithoutTheSuccessAction
     ASSERT_EQ(1, countOccurrences(handler, QStringLiteral("executePostExportScript(")));
 }
 
+// adversary 4ee573e9 A1: only the script run cleared the "input is TIFF" marker, so a batch that ran no script left it to
+// the next one. A batch now clears it when it starts, before any job can set it.
+TEST(ExportRenderFailureWiring, ABatchStartsWithoutTheLastBatchsTiffMarker)
+{
+    const QString header = collapseSpaces(readRepoFile(QStringLiteral("platform/qt/Scripting.h")));
+    ASSERT_TRUE(header.contains(QStringLiteral("voidresetNextScriptInputTiff(void){m_isTiff=false;}")));
+    const QString handler = mainWindowBody(QStringLiteral("void MainWindow::exportHandler( void )"),
+                                           QStringLiteral("//Play button pressed"));
+    const int batchStart = handler.indexOf(QStringLiteral("numberOfJobs=m_exportQueue.size();"));
+    const int reset = handler.indexOf(QStringLiteral("m_exportRenderFailed=false;m_pScripting->resetNextScriptInputTiff();"));
+    const int firstJob = handler.indexOf(QStringLiteral("exportRunning=true;"));
+    ASSERT_TRUE(batchStart >= 0 && reset > batchStart && firstJob > reset);
+    ASSERT_EQ(0, countOccurrences(handler, QStringLiteral("setNextScriptInputTiff(")));
+}
+
 // (5)
 TEST(ExportRenderedLookAssistWiring, CdngExportLookAssistIsUnchanged)
 {
