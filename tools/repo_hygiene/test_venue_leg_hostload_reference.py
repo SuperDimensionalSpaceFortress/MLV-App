@@ -73,7 +73,7 @@ CLOCK_HOOKS = (
     "$script:realBoundedRead = ${function:Invoke-VenueBoundedRead}; "
     "$script:realSmokeHostLoad = ${function:ConvertFrom-VenueSmokeHostLoad}; "
     "$script:realExportLeg = ${function:Test-VenueReceiptIsExportLeg}; "
-    "function script:Invoke-VenueBoundedRead { $o = & $script:realBoundedRead @args; $script:hookReads += [string]$o.answered; "
+    "function script:Invoke-VenueBoundedRead { $o = & $script:realBoundedRead @args; $script:hookReads += [string]$o.answered + ':' + @($o.value).Count; "
     "if ($script:hookAt -eq 'result-read' -and $script:hookReads.Count -eq 2) { $script:VenueTestUtcStepSec = $script:hookSec }; $o }; "
     "function script:ConvertFrom-VenueSmokeHostLoad { $o = & $script:realSmokeHostLoad @args; if ($script:hookAt -eq 'classify-result') { " + _MOVE_CLOCK + " }; $o }; "
     "function script:Test-VenueReceiptIsExportLeg { $o = & $script:realExportLeg @args; if ($script:hookAt -eq 'classify-receipt') { " + _MOVE_CLOCK + " }; $o } "
@@ -891,7 +891,7 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
         got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
         self.assertEqual(got["A"], "quiet/False", p.stdout)
         self.assertEqual(got["B"], "unknown/True", "an answer seen after the absolute deadline is not acted on: " + p.stdout)
-        self.assertEqual(got["BOUNDED"], "True,True", "the bounded read refused, so the file layer's check was never reached: " + p.stdout)
+        self.assertEqual(got["BOUNDED"], "True:1,True:1", "a bounded read refused or brought no bytes, so this is not a late answer the file layer refused: " + p.stdout)
         self.assertIn("the read of 'result.json' did not finish: an answer seen after the caller's absolute end", got["BWHY"], p.stdout)
 
     def test_r2res_a2_bytes_that_reach_classification_after_the_absolute_end_are_never_quiet_or_exempt(self) -> None:
@@ -961,9 +961,10 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
 
     def test_the_end_checks_after_a_read_refuse_only_past_their_own_end(self) -> None:
         # The three end checks the tests above drive, each swept to both sides of its end on the module's own clocks (no sleep): the standing is kept up to the end and refused past it.
-        # A UTC end is 3600 s out (3500 s stepped is inside it, 3601 s is past it whatever the call itself took); the read budget is 600 s and the check is strictly past it.
+        # A UTC end is 3600 s out (3000 s stepped is inside it by more than run_ps lets a process live, 3601 s is past it whatever the call itself took); the read budget is 600 s
+        # and the check is strictly past it. One process per check: run_ps gives each 120 s for its at most 12 reads, so reads that each take several seconds still finish.
         import hashlib
-        utc_points = ((0, False), (6, False), (3500, False), (3601, True), (7200, True))
+        utc_points = ((0, False), (6, False), (3000, False), (3601, True), (7200, True))
         watch_points = ((0, False), (599, False), (600, False), (600.001, True), (601, True), (7200, True))
         file_reason = "an answer seen after the caller's absolute end"
         late_reason = "classified after the caller's absolute end or its read budget"
@@ -978,22 +979,22 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
             rid = "a7a7a7a7-a7a7-4a7a-8a7a-a7a7a7a7a7a7"
             paths = {"playback": self.write_leg(Path(d), rid, {"receiptId": rid, "outcome": "PASS", "evidence": {"resultJsonSha256": sha}}, {"hostLoad": QUIET}),
                      "export": self.write_leg(Path(d), "realexp-4", REAL_EXPORT_RECEIPT, None)}
-            body, expected = [CLOCK_HOOKS], {}
             for at, clock, leg, points, reason in checks:
+                body, expected = [CLOCK_HOOKS], {}
                 end = FAR_END if clock == "utc" else ""
                 for sec, past in points:
                     key = f"{at}/{clock}/{sec}"
                     expected[key] = ("unknown", reason) if past else ("quiet" if leg == "playback" else "not-applicable", "")
                     body.append(f"Set-Hook '{at}' '{clock}' {sec}; $s = Get-VenueLegHostLoad -ReceiptPath '{paths[leg]}' -PlannedLegType '{leg}' {FAR_BUDGET} {end}; "
                                 f"Write-Output ('{key}=' + $s.state + '|' + $s.reason); ")
-            p = run_ps("".join(body))
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
-        self.assertEqual(sorted(got), sorted(expected), p.stdout)
-        for key, (state, reason) in expected.items():
-            with self.subTest(point=key):
-                self.assertEqual(got[key].split("|", 1)[0], state, got[key])
-                self.assertIn(reason, got[key], got[key])
+                p = run_ps("".join(body))
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
+                self.assertEqual(sorted(got), sorted(expected), p.stdout)
+                for key, (state, why) in expected.items():
+                    with self.subTest(point=key):
+                        self.assertEqual(got[key].split("|", 1)[0], state, got[key])
+                        self.assertIn(why, got[key], got[key])
 
     def test_r2_pass2_a5_a7_a13_the_matrix_refuses_a_replaced_receipt_the_planner_refuses_a_duplicated_legtype_the_verdict_keeps_a_list(self) -> None:
         # adversary-b3d61554.json A5: the matrix drops the receipt whose bytes are not the ones the child published (as the baseline refuses them), so a replacement's outcome and
