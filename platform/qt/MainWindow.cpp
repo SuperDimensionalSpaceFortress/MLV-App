@@ -3263,6 +3263,9 @@ MainWindow::~MainWindow()
     }
     if( m_pAudioPlayback ) m_pAudioPlayback->stop();
 
+    // The grade-set worker is stopped and joined before anything it could use goes.
+    m_dynamicLook.builder.stopAndJoin();
+
     if( m_pMlvObject )
     {
         freeActiveMlvObjectAfterLifecycleBarrier( "destructor" );
@@ -3723,14 +3726,19 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
         setMlvCpuCores( m_pMlvObject, cores );
     }
 
+    if( ui->actionPlay->isChecked() ) pollDynamicLookSet();
+
     //Trigger Drawing
     static int lastDrawnPlaybackPosition = -1;
     if( !ui->actionPlay->isChecked() )
     {
         lastDrawnPlaybackPosition = -1;
         m_playbackRedrawAfterResize = false;
+        m_dynamicLookRedrawPending = false;
     }
-    else if( resize_playback_policy::suppressDuplicatePlaybackDraw( m_frameChanged, ui->horizontalSliderPosition->value(), lastDrawnPlaybackPosition, m_playbackRedrawAfterResize ) )
+    else if( resize_playback_policy::suppressDuplicatePlaybackDraw( m_frameChanged, ui->horizontalSliderPosition->value(), lastDrawnPlaybackPosition,
+                 resize_playback_policy::redrawsHeldFrame( m_playbackRedrawAfterResize, m_dynamicLookRedrawPending,
+                     measuredPlayHold() != playback_frame_range::MeasuredHold::None ) ) )
     {
         /* Fast timer polling (mlvappPlaybackTimerIntervalMs) can mark the
          * frame changed on ticks where elapsed-time pacing advanced zero
@@ -3755,6 +3763,7 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
     {
         m_frameChanged = false; //first do this, if there are changes between rendering
         m_playbackRedrawAfterResize = false;
+        m_dynamicLookRedrawPending = false;
         if( ui->actionPlay->isChecked() )
         {
             lastDrawnPlaybackPosition = ui->horizontalSliderPosition->value();
@@ -5224,11 +5233,7 @@ void MainWindow::queuePlaybackLookaheadRequests(
             &lookaheadContext.gpuPreviewProcessingConfig,
             &lookaheadContext.gpuPresentationOptions.previewProcessing,
             [&]() {
-                return gpuPreviewProcessingConfigForDynamicOverride(
-                    lookaheadDynamic.exposure,
-                    lookaheadDynamic.temperature,
-                    lookaheadDynamic.tint,
-                    nullptr );
+                return gpuPreviewProcessingConfigForDynamicOverride( lookaheadDynamic, nullptr );
             },
             [&]() {
                 return gpuPreviewProcessingConfigForCurrentSettings( nullptr );
@@ -5546,7 +5551,9 @@ bool MainWindow::freeActiveMlvObjectAfterLifecycleBarrier( const char *reason )
     if( m_pRenderThread ) m_pRenderThread->detachClipBeforeFree();
     m_dynamicLookAssistSampler.cancel();
     clearDynamicPendingTrim();
-    m_dynamicGpuConfigCache.clear();
+    // Snapshots and built clones borrow the clip's dual-ISO state, so the build in flight ends, and all of them are freed, first.
+    dropDynamicLooks();
+    m_dynamicLook.builder.cancelAndWaitIdle();
 
     logInteractionEvent(
         QStringLiteral("clip_lifecycle.free"),
@@ -9060,10 +9067,6 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
         m_lastQueuedGpuPreviewProcessingConfig =
             gpuPreviewProcessingConfigForCurrentSettings(
                 &m_lastQueuedPlaybackProcessingReason );
-        if( playbackPolicyActive() )
-        {
-            prewarmDynamicGpuConfigCacheForActiveCurve();
-        }
     }
     if( playbackProcessingSelected
      && !m_renderThreadUsingGpuPreviewProcessing
@@ -9397,11 +9400,7 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
     {
         QString dynReason;
         const GpuPreviewProcessingConfig dynCfg =
-            gpuPreviewProcessingConfigForDynamicOverride(
-                dynamicLookOverride.exposure,
-                dynamicLookOverride.temperature,
-                dynamicLookOverride.tint,
-                &dynReason );
+            gpuPreviewProcessingConfigForDynamicOverride( dynamicLookOverride, &dynReason );
         requestContext.gpuPreviewProcessingConfig = dynCfg;
         if( m_renderThreadUsingGpuPreviewProcessing )
         {
@@ -11748,7 +11747,9 @@ look_assist_lifecycle::AutomatedLook MainWindow::automatedLookState()
     look.busy = m_lookAssistPump.sessionOpen()
         || m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0
         || m_lookAssistFallbackRetryInProgress
-        || m_dynamicLookAssistSampler.isSamplingInFlight();
+        || m_dynamicLookAssistSampler.isSamplingInFlight()
+        // The worker still builds the grades of the landed curve.
+        || m_dynamicLook.builder.building();
     look.needsCurve = receipt->lookAssistDynamic() && getMlvFrames( m_pMlvObject ) > 1;
     look.safetyFallback = m_lookAssistSafetyFallbackReceipts.contains( receipt );
     look.curveApplied = m_activeDynamicLookReceipt == receipt
@@ -15266,6 +15267,19 @@ int MainWindow::openMlv( QString fileName, quint64 nextTicket )
     return MLV_ERR_NONE;
 }
 
+// The measured loop armed the paced required-frame hold for the session that is open now.
+bool MainWindow::pacedMeasuredHoldArmed( void ) const
+{
+    return m_pacedMeasuredHoldSession != 0 && m_playbackSmokeActive && m_pacedMeasuredHoldSession == m_playbackSmokeSessionId;
+}
+
+// Asked by playbackHandling before it advances, and by timerFrameEvent when it decides whether to draw a held frame once more.
+playback_frame_range::MeasuredHold MainWindow::measuredPlayHold( void ) const
+{
+    return playback_frame_range::measuredHoldReached( m_automationPacingIsolated, mlvappPlaybackUnpacedRequested(), pacedMeasuredHoldArmed(),
+        m_playbackSmokeTargetPresentedFrames, m_sourceAdvance.consumed(), m_playRequiredSourceFrames );
+}
+
 //Handles the playback and must be triggered from timer
 void MainWindow::playbackHandling(int timeDiff)
 {
@@ -15287,10 +15301,9 @@ void MainWindow::playbackHandling(int timeDiff)
         // frame (Bachelor fullscreen, present ~32 ms per 16.7 ms frame: one stall ran 1499 -> 2858). While that loop is armed
         // for this open session, an unpinned paced Play holds once the required source frames are consumed, so the loop's
         // next stop check sees Reached at the required frame; the loop disarms it on exit and the tail plays on.
-        const bool pacedHoldArmed = m_pacedMeasuredHoldSession != 0 && m_playbackSmokeActive
-                                 && m_pacedMeasuredHoldSession == m_playbackSmokeSessionId;
-        if( playback_frame_range::pacedMeasuredHoldReached( m_automationPacingIsolated, mlvappPlaybackUnpacedRequested(), pacedHoldArmed,
-                m_playbackSmokeTargetPresentedFrames, m_sourceAdvance.consumed(), m_playRequiredSourceFrames ) )
+        const bool pacedHoldArmed = pacedMeasuredHoldArmed();
+        const playback_frame_range::MeasuredHold measuredHold = measuredPlayHold();
+        if( measuredHold == playback_frame_range::MeasuredHold::Paced )
         {
             notePacedMeasuredHold();
             return;
@@ -15305,9 +15318,7 @@ void MainWindow::playbackHandling(int timeDiff)
         // (r1 venue: Reached at 480 frames, seen at 615). Once the required source frames are consumed, hold.
         // REFERENCE-FRAME-PRESENTED-COUNT-LOOP-EXIT-1 r8 fix 1 (adversary A1): a pinned capture holds one frame later, on its
         // identity frame start + N (the counter counts the start frame, so consumed == required is the playhead on start + N - 1).
-        if( m_automationPacingIsolated && mlvappPlaybackUnpacedRequested() && programmaticPlayConsumed()
-         && playback_frame_range::pinnedUnpacedHoldReached( m_playbackSmokeTargetPresentedFrames, m_sourceAdvance.consumed(),
-                                                            m_playRequiredSourceFrames ) ) return;
+        if( measuredHold == playback_frame_range::MeasuredHold::Unpaced ) return;
 
         //when on last frame (r32 fix iteration 2, adversary A1 + A2 on 03850f7b: under conform with Drop Frame and Loop the
         //drop-frame engine owns the wrap from the last frame -- see playback_frame_range::outerLastFrameBranchHandlesTick;
@@ -20055,8 +20066,7 @@ void MainWindow::deleteSession()
     m_sessionThumbnailLookAssistWorker.cancelAll();
     m_preGradedThumbnailClips.clear();
     m_lookAssistAnalysisCache.clear();
-    m_dynamicGpuConfigCache.clear();
-    m_dynamicGpuConfigCachePrewarmedDigest = 0;
+    dropDynamicLooks();
     //Clear the memory
     m_pModel->clear();
 
@@ -27137,28 +27147,14 @@ void MainWindow::invalidateGpuPreviewProcessingConfigCache( void )
 
 namespace
 {
-inline int quantizeSignedStep( int val, int step )
-{
-    if( step <= 1 ) return val;
-    const int half = step / 2;
-    return ( val >= 0 ? ( val + half ) / step : ( val - half ) / step ) * step;
-}
-
-inline void quantizePlaybackDynamicOverride( int &exp, int &temp, int &tint )
-{
-    exp = quantizeSignedStep( exp, 5 );
-    temp = quantizeSignedStep( temp, 25 );
-    tint = quantizeSignedStep( tint, 2 );
-}
-
 inline uint64_t computeDynamicBaseConfigDigest(
     const GpuPreviewProcessingConfig &baseCfg,
     const processingObject_t *proc,
-    uint64_t fallbackGeneration )
+    uint64_t gradientMaskRevision )
 {
     if( !baseCfg.enabled )
     {
-        return ( 1ULL << 63 ) | ( fallbackGeneration & ~( 1ULL << 63 ) );
+        return ( 1ULL << 63 ) | dynamic_look::liveSettingsKey( *proc, gradientMaskRevision );
     }
     uint64_t h = 14695981039346656037ULL;
     auto mix64 = [&h]( uint64_t v )
@@ -27179,6 +27175,18 @@ inline uint64_t computeDynamicBaseConfigDigest(
     mix64( static_cast<uint64_t>( baseCfg.applyChroma ? ( 1 + ( baseCfg.chromaBlurRadius << 1 ) ) : 0 ) );
     mix64( static_cast<uint64_t>( baseCfg.applySharpen ? 1 : 0 ) );
     mix64( static_cast<uint64_t>( baseCfg.applyMedian ? ( 1 + ( baseCfg.medianWindow << 1 ) + ( baseCfg.medianStrength << 8 ) ) : 0 ) );
+    // What a build clones and no group above carries: the gamma table, the gradient mask (a raw pointer in the config) and the
+    // camera matrix choice (a bool there). WbMatrix stays out: it moves with the base white balance, which every entry replaces.
+    mix64( baseCfg.lutGroupDigests[GpuPreviewLutGroupGamma] );
+    mix64( dynamic_look::unhashedInputsKey( baseCfg.applyGradient, gradientMaskRevision, proc->use_cam_matrix ) );
+    // The base tables sample these at the base exposure only, and an entry builds its own tables at another one: the transfer
+    // function itself, the gradient's exposure, and whether exposure goes into the gradient's matrix or its gamma.
+    for( const char *c = proc->transfer_function_string; c && *c; ++c ) mix64( static_cast<unsigned char>( *c ) );
+    uint64_t gradientStops = 0;
+    static_assert( sizeof( gradientStops ) == sizeof( proc->gradient_exposure_stops ), "the bits of a double" );
+    if( baseCfg.applyGradient ) std::memcpy( &gradientStops, &proc->gradient_exposure_stops, sizeof( gradientStops ) );
+    mix64( gradientStops );
+    mix64( proc->tonemap_function );
     h &= ~( 1ULL << 63 );
     return h != 0 ? h : 1ULL;
 }
@@ -27197,7 +27205,34 @@ void MainWindow::refreshActiveDynamicLookCurveFromReceipt( ReceiptSettings *rece
     {
         m_activeDynamicLookCurve = std::move( parsed );
         m_activeDynamicLookReceipt = receipt;
+        redrawHeldFrameForDynamicLook();
     }
+}
+
+// A loop that holds one frame draws it once, and only a draw looks its grade up: a new curve needs one more. While a measurement holds the
+// timeline (measuredPlayHold, isolated automation runs only) the request waits: one more draw would be counted as a presented frame.
+void MainWindow::redrawHeldFrameForDynamicLook( void )
+{
+    if( ui->actionPlay->isChecked() ) m_dynamicLookRedrawPending = true;
+}
+
+static dynamic_look::Tuple dynamicLookGradeAt( const lookassist::LookAssistKeyframeCurve &curve, int frameIndex )
+{
+    const lookassist::LookAssistKeyframe kf = curve.evaluate( frameIndex );
+    return { kf.exposure, kf.temperature, kf.tint };
+}
+
+bool MainWindow::dynamicLookCurveActive( void )
+{
+    return m_fileLoaded
+        && SESSION_CLIP_COUNT > 0
+        && SESSION_ACTIVE_CLIP_ROW >= 0
+        && ACTIVE_RECEIPT
+        && !export_receipt::isLookAssistDisabledByEnv()
+        && m_activeDynamicLookReceipt == ACTIVE_RECEIPT
+        && ACTIVE_RECEIPT->lookAssistEnabled()
+        && ACTIVE_RECEIPT->lookAssistDynamic()
+        && m_activeDynamicLookCurve.isDynamic();
 }
 
 RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( int frameIndex )
@@ -27211,31 +27246,33 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
         return ov;
     }
 
-    if( !export_receipt::isLookAssistDisabledByEnv()
-     && m_activeDynamicLookReceipt == ACTIVE_RECEIPT
-     && ACTIVE_RECEIPT->lookAssistEnabled()
-     && ACTIVE_RECEIPT->lookAssistDynamic()
-     && m_activeDynamicLookCurve.isDynamic() )
+    // The wanted grade and what the lookup served for it: the exact entry, or while playing the nearest one, the fixed look or none.
+    const auto apply = [&ov]( const dynamic_look::Tuple &wanted, const DynamicLookServed &served )
     {
-        const lookassist::LookAssistKeyframe kf = m_activeDynamicLookCurve.evaluate( frameIndex );
-        int effExp = kf.exposure;
-        int effTemp = kf.temperature;
-        int effTint = kf.tint;
-        if( ui->actionPlay->isChecked() )
-        {
-            quantizePlaybackDynamicOverride( effExp, effTemp, effTint );
-        }
         ov.active = true;
-        ov.exposure = effExp;
-        ov.temperature = effTemp;
-        ov.tint = effTint;
-        if( const DynamicGpuConfigCacheEntry *entry =
-                dynamicOverrideCacheEntry( effExp, effTemp, effTint ) )
-        {
-            ov.processingClone = entry->processingClone;
-        }
+        ov.exposure = wanted.exposure;
+        ov.temperature = wanted.temperature;
+        ov.tint = wanted.tint;
+        ov.source = served.source;
+        ov.served = served.tuple;
+        if( served.entry ) ov.processingClone = served.entry->processingClone;
+    };
+
+    if( dynamicLookCurveActive() ) try
+    {
+        const dynamic_look::Tuple exact = dynamicLookGradeAt( m_activeDynamicLookCurve, frameIndex );
+        const dynamic_look::Tuple wanted = ui->actionPlay->isChecked() ? dynamic_look::quantize( exact ) : exact;
+        apply( wanted, dynamicOverrideCacheEntry( wanted, false ) );
         return ov;
     }
+    catch( const std::bad_alloc & ) // the evaluation allocates: this draw shows the base grade
+    {
+        apply( {}, {} );
+        redrawHeldFrameForDynamicLook();
+        return ov;
+    }
+    // No curve is active any more (switched off, reset): its set stops building and goes.
+    if( m_dynamicLook.hasJob ) dropDynamicLooks();
 
     // LOOK-ASSIST-DYNAMIC-1 (r8/r9): preserve absolute per-frame BaselineExposure &
     // AsShotNeutral on reopened Dynamic CinemaDNG sequences across GPU and CPU preview.
@@ -27262,148 +27299,268 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
                     targetTint = qBound( -100, targetTint + ( dngGrade.wb_tint - dngGrade.frame0_wb_tint ), 100 );
                 }
 
-                ov.active = true;
-                ov.exposure = targetExp;
-                ov.temperature = targetTemp;
-                ov.tint = targetTint;
-                if( const DynamicGpuConfigCacheEntry *entry =
-                        dynamicOverrideCacheEntry( targetExp, targetTemp, targetTint ) )
-                {
-                    ov.processingClone = entry->processingClone;
-                }
+                const dynamic_look::Tuple wanted{ targetExp, targetTemp, targetTint };
+                for( int attempt = 0; attempt < 2 && !ov.processingClone; ++attempt ) apply( wanted, dynamicOverrideCacheEntry( wanted, true ) );
+                // No memory twice: served nothing, not the base grade, so the engine builds the frame's own grade (dynamicLookProcessing).
+                // The preview config and the raw shortcuts have no such step: there the frame shows the current settings, as on master.
+                if( !ov.processingClone ) ov.source = dynamic_look::Source::None;
             }
         }
     }
     return ov;
 }
 
-const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEntry(
-    int exposure, int temperature, int tint )
+uint64_t MainWindow::dynamicLookBaseGen( void )
+{
+    const GpuPreviewProcessingConfig base = gpuPreviewProcessingConfigForCurrentSettings( nullptr );
+    if( base.enabled ) return computeDynamicBaseConfigDigest( base, m_pProcessingObject, m_gradientMaskRevision );
+    // A disabled base is read whole (a few MB), so once per config generation: a changed setting always moves that before a draw.
+    if( m_dynamicLookDisabledBaseGeneration != m_gpuPreviewProcessingConfigCacheGeneration )
+    {
+        m_dynamicLookDisabledBaseKey = computeDynamicBaseConfigDigest( base, m_pProcessingObject, m_gradientMaskRevision );
+        m_dynamicLookDisabledBaseGeneration = m_gpuPreviewProcessingConfigCacheGeneration;
+    }
+    return m_dynamicLookDisabledBaseKey;
+}
+
+// syncBuild: the reopened-CinemaDNG metadata grade, always built exactly here, playing or not; it leaves the grade set alone.
+// A curve lookup made while Play is checked never clones or builds: it starts the set when none matches and is served from it.
+// Without memory the frame gets the base grade, and the next lookup tries again: a held frame is drawn once more for it.
+MainWindow::DynamicLookServed MainWindow::dynamicOverrideCacheEntry( const dynamic_look::Tuple &wanted, bool syncBuild )
+try
 {
     if( !m_pProcessingObject )
     {
-        return nullptr;
+        return {};
     }
-    const GpuPreviewProcessingConfig &baseCfg = gpuPreviewProcessingConfigForCurrentSettings( nullptr );
-    const uint64_t baseGen = computeDynamicBaseConfigDigest(
-        baseCfg, m_pProcessingObject, m_gpuPreviewProcessingConfigCacheGeneration );
-    if( !m_dynamicGpuConfigCache.empty() && m_dynamicGpuConfigCache.front().baseConfigGen != baseGen )
+    const dynamic_look::Identity identity = dynamicLookIdentity();
+    const uint64_t baseGen = identity.baseGen;
+    std::shared_ptr<DynamicLookEntry> entry;
+    if( !syncBuild )
     {
-        m_dynamicGpuConfigCache.clear();
-        m_dynamicGpuConfigCachePrewarmedDigest = 0;
-    }
-    for( DynamicGpuConfigCacheEntry &entry : m_dynamicGpuConfigCache )
-    {
-        if( entry.baseConfigGen == baseGen
-         && entry.exposure == exposure
-         && entry.temperature == temperature
-         && entry.tint == tint )
+        m_dynamicLook.keepOnly( identity );
+        if( ui->actionPlay->isChecked() )
         {
-            entry.lastUse = ++m_dynamicGpuConfigCacheUseCounter;
-            return &entry;
+            if( !m_dynamicLook.hasJob ) startDynamicLookSet( identity );
+            return m_dynamicLook.lookup( wanted );
+        }
+        const DynamicLookServed served = m_dynamicLook.lookup( wanted );
+        if( served.source == dynamic_look::Source::Exact ) entry = served.entry;
+    }
+
+    if( !entry )
+    {
+        if( !m_dynamicLookPausedCache.empty() && m_dynamicLookPausedCache.front().baseGen != baseGen ) trimDynamicLookPausedCache( 0 );
+        for( DynamicLookPausedEntry &paused : m_dynamicLookPausedCache )
+        {
+            if( !( paused.tuple == wanted ) ) continue;
+            paused.lastUse = ++m_dynamicLookPausedUseCounter;
+            entry = paused.entry;
+            break;
         }
     }
-
-    processingObject_t *rawClone = processingCloneForRenderOverride( m_pProcessingObject );
-    if( !rawClone )
+    if( !entry )
     {
-        return nullptr;
+        trimDynamicLookPausedCache( dynamicLookPausedCapacity() - 1 );
+        m_dynamicLook.builder.makeRoom();
+        processingObject_t *rawClone = processingCloneForRenderOverride( m_pProcessingObject );
+        if( !rawClone )
+        {
+            return {};
+        }
+        std::shared_ptr<processingObject_t> clone( rawClone, &processingFreeClone );
+        processingSetExposureStops( clone.get(), receipt_grade::exposureStops( wanted.exposure ) );
+        processingSetWhiteBalance( clone.get(), wanted.temperature, receipt_grade::tint( wanted.tint ) );
+        entry = std::make_shared<DynamicLookEntry>();
+        entry->config = gpuPreviewProcessingBuildConfig( clone.get(), &entry->reason );
+        entry->processingClone = std::move( clone );
+        m_dynamicLookPausedCache.push_back( { baseGen, wanted, ++m_dynamicLookPausedUseCounter, entry } );
     }
-    std::shared_ptr<processingObject_t> clone( rawClone, &processingFreeClone );
-    processingSetExposureStops( clone.get(), receipt_grade::exposureStops( exposure ) );
-    processingSetWhiteBalance( clone.get(), temperature, receipt_grade::tint( tint ) );
-    QString buildReason;
-    GpuPreviewProcessingConfig config = gpuPreviewProcessingBuildConfig( clone.get(), &buildReason );
-
-    DynamicGpuConfigCacheEntry newEntry;
-    newEntry.baseConfigGen = baseGen;
-    newEntry.exposure = exposure;
-    newEntry.temperature = temperature;
-    newEntry.tint = tint;
-    newEntry.lastUse = ++m_dynamicGpuConfigCacheUseCounter;
-    newEntry.config = config;
-    newEntry.reason = buildReason;
-    newEntry.processingClone = std::move( clone );
-
-    if( m_dynamicGpuConfigCache.size() < kDynamicGpuConfigCacheCapacity )
-    {
-        m_dynamicGpuConfigCache.push_back( std::move( newEntry ) );
-        return &m_dynamicGpuConfigCache.back();
-    }
-    auto oldest = std::min_element(
-        m_dynamicGpuConfigCache.begin(),
-        m_dynamicGpuConfigCache.end(),
-        []( const DynamicGpuConfigCacheEntry &a, const DynamicGpuConfigCacheEntry &b ) {
-            return a.lastUse < b.lastUse;
-        } );
-    if( oldest != m_dynamicGpuConfigCache.end() )
-    {
-        *oldest = std::move( newEntry );
-        return &( *oldest );
-    }
-    return nullptr;
+    if( !syncBuild ) m_dynamicLook.applyFixed( baseGen, wanted, entry );
+    return { dynamic_look::Source::Exact, wanted, entry };
+}
+catch( const std::bad_alloc & )
+{
+    redrawHeldFrameForDynamicLook();
+    return {};
 }
 
+// The config of the very entry the request's lookup was served: the one whose clone the override carries. Never starts or builds one.
 GpuPreviewProcessingConfig MainWindow::gpuPreviewProcessingConfigForDynamicOverride(
-    int exposure, int temperature, int tint, QString *reason )
+    const RenderFrameThread::DynamicLookOverride &look, QString *reason )
 {
-    if( const DynamicGpuConfigCacheEntry *entry =
-            dynamicOverrideCacheEntry( exposure, temperature, tint ) )
+    if( look.processingClone )
     {
-        if( reason ) *reason = entry->reason;
-        return entry->config;
+        const auto carried = [&look]( const DynamicLookEntry &entry ) { return entry.processingClone == look.processingClone; };
+        std::shared_ptr<DynamicLookEntry> entry;
+        if( m_dynamicLook.fixed.entry && carried( *m_dynamicLook.fixed.entry ) ) entry = m_dynamicLook.fixed.entry;
+        for( size_t i = 0; !entry && m_dynamicLook.set && i < m_dynamicLook.set->items.size(); ++i )
+        {
+            if( carried( *m_dynamicLook.set->items[i].entry ) ) entry = m_dynamicLook.set->items[i].entry;
+        }
+        for( size_t i = 0; !entry && i < m_dynamicLookPausedCache.size(); ++i )
+        {
+            if( carried( *m_dynamicLookPausedCache[i].entry ) ) entry = m_dynamicLookPausedCache[i].entry;
+        }
+        if( entry )
+        {
+            if( reason ) *reason = entry->reason;
+            GpuPreviewProcessingConfig config = entry->config;
+            const RenderFrameThread::DualIsoPeaks peaks = m_pRenderThread->lastDualIsoPeaks();
+            dynamic_look::refreshDualIsoPeaks( config, peaks.main, peaks.gradient, GpuPreviewLutGroupHighestGreenDiso );
+            return config;
+        }
     }
     return gpuPreviewProcessingConfigForCurrentSettings( reason );
 }
 
-void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( void )
+static void setDualIsoPeaks( processingObject_t *clone, RenderFrameThread::DualIsoPeaks peaks )
 {
-    if( !m_fileLoaded || !m_pMlvObject || !m_pProcessingObject || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT )
-        return;
-    if( m_activeDynamicLookReceipt != ACTIVE_RECEIPT
-     || !ACTIVE_RECEIPT->lookAssistEnabled()
-     || !ACTIVE_RECEIPT->lookAssistDynamic()
-     || !m_activeDynamicLookCurve.isDynamic() )
-    {
-        return;
-    }
-    const GpuPreviewProcessingConfig &baseCfg = gpuPreviewProcessingConfigForCurrentSettings( nullptr );
-    const uint64_t baseGen = computeDynamicBaseConfigDigest(
-        baseCfg, m_pProcessingObject, m_gpuPreviewProcessingConfigCacheGeneration );
-    uint64_t curveAndBaseDigest = baseGen ^ ( static_cast<uint64_t>( m_activeDynamicLookCurve.keyframes.size() ) * 0x9E3779B97F4A7C15ULL );
-    for( const lookassist::LookAssistKeyframe &kf : m_activeDynamicLookCurve.keyframes )
-    {
-        curveAndBaseDigest ^= static_cast<uint64_t>( static_cast<uint32_t>( kf.frameIndex ) )
-                            ^ ( static_cast<uint64_t>( static_cast<uint32_t>( kf.exposure + 4096 ) ) << 16 )
-                            ^ ( static_cast<uint64_t>( static_cast<uint32_t>( kf.temperature ) ) << 30 )
-                            ^ ( static_cast<uint64_t>( static_cast<uint32_t>( kf.tint + 512 ) ) << 46 );
-        curveAndBaseDigest *= 1099511628211ULL;
-    }
-    if( curveAndBaseDigest != 0 && m_dynamicGpuConfigCachePrewarmedDigest == curveAndBaseDigest && !m_dynamicGpuConfigCache.empty() )
-    {
-        return;
-    }
+    clone->highest_green_diso = peaks.main;
+    clone->highest_green_gradient_diso = peaks.gradient;
+}
 
-    const int totalF = static_cast<int>( getMlvFrames( m_pMlvObject ) );
-    if( totalF <= 0 ) return;
-    QSet<quint64> seenTuples;
-    const size_t maxPrewarm = kDynamicGpuConfigCacheCapacity - 8u;
-    for( int f = 0; f < totalF && seenTuples.size() < static_cast<int>( maxPrewarm ); ++f )
+MainWindow::DynamicLookSnapshot::~DynamicLookSnapshot()
+{
+    if( proc ) processingFreeClone( proc );
+}
+
+std::vector<dynamic_look::Tuple> MainWindow::DynamicLookSnapshot::tuples( const std::function<bool()> &cancelled ) const
+{
+    return dynamic_look::distinctTuples( totalFrames, [this]( int frame ) {
+        return dynamic_look::quantize( dynamicLookGradeAt( curve, frame ) );
+    }, cancelled );
+}
+
+// Worker thread: the build of dynamicOverrideCacheEntry, from the snapshot instead of the live processing object.
+std::shared_ptr<MainWindow::DynamicLookEntry> MainWindow::DynamicLookSnapshot::build( const dynamic_look::Tuple &grade ) const
+{
+    processingObject_t *rawClone = processingCloneForRenderOverride( proc );
+    if( !rawClone ) return nullptr;
+    std::shared_ptr<processingObject_t> clone( rawClone, &processingFreeClone );
+    processingSetExposureStops( clone.get(), receipt_grade::exposureStops( grade.exposure ) );
+    processingSetWhiteBalance( clone.get(), grade.temperature, receipt_grade::tint( grade.tint ) );
+    auto entry = std::make_shared<DynamicLookEntry>();
+    entry->config = gpuPreviewProcessingBuildConfig( clone.get(), &entry->reason );
+    clone->dual_iso = liveDualIso;
+    entry->processingClone = std::move( clone );
+    return entry;
+}
+
+dynamic_look::Identity MainWindow::dynamicLookIdentity( void )
+{
+    dynamic_look::Identity identity;
+    identity.baseGen = dynamicLookBaseGen();
+    identity.totalFrames = m_pMlvObject ? static_cast<int>( getMlvFrames( m_pMlvObject ) ) : 0;
+    for( const lookassist::LookAssistKeyframe &k : m_activeDynamicLookCurve.keyframes )
     {
-        const lookassist::LookAssistKeyframe kf = m_activeDynamicLookCurve.evaluate( f );
-        int qExp = kf.exposure;
-        int qTemp = kf.temperature;
-        int qTint = kf.tint;
-        quantizePlaybackDynamicOverride( qExp, qTemp, qTint );
-        const quint64 tupleKey =
-            ( static_cast<quint64>( static_cast<uint32_t>( qExp + 32768 ) & 0xFFFFu ) << 32 )
-            | ( static_cast<quint64>( static_cast<uint32_t>( qTemp ) & 0xFFFFu ) << 16 )
-            | static_cast<quint64>( static_cast<uint32_t>( qTint + 32768 ) & 0xFFFFu );
-        if( seenTuples.contains( tupleKey ) ) continue;
-        seenTuples.insert( tupleKey );
-        dynamicOverrideCacheEntry( qExp, qTemp, qTint );
+        identity.keyframes.push_back( { k.frameIndex, k.exposure, k.temperature, k.tint } );
     }
-    m_dynamicGpuConfigCachePrewarmedDigest = curveAndBaseDigest != 0 ? curveAndBaseDigest : 1ULL;
+    return identity;
+}
+
+// GUI thread: one snapshot, then the worker. A failed snapshot or thread, or no memory for either, leaves no job: the frame keeps
+// the fixed or base grade, and the next playing lookup tries again.
+void MainWindow::startDynamicLookSet( const dynamic_look::Identity &identity )
+try
+{
+    if( identity.totalFrames <= 0 ) return;
+    auto snapshot = std::make_shared<DynamicLookSnapshot>();
+    processingObject_t *clone = processingCloneForRenderOverride( m_pProcessingObject );
+    if( !clone ) return;
+    snapshot->proc = clone;
+    setDualIsoPeaks( clone, m_pRenderThread->lastDualIsoPeaks() ); // the copied ones may be a running render's
+    snapshot->liveDualIso = clone->dual_iso;
+    if( clone->dual_iso )
+    {
+        // The worker reads this copy, never the clip's flag, which the GUI thread writes.
+        snapshot->dualIso = *clone->dual_iso;
+        clone->dual_iso = &snapshot->dualIso;
+    }
+    snapshot->curve = m_activeDynamicLookCurve;
+    snapshot->totalFrames = identity.totalFrames;
+    // The worker may finish a build before start() returns, so the room for the whole set is made first.
+    trimDynamicLookPausedCache( dynamic_look::kMaxKeptEntries - dynamic_look::kMaxSetEntries );
+    const auto post = [this]() {
+        QMetaObject::invokeMethod( this, [this]() { deliverDynamicLookSet(); }, Qt::QueuedConnection );
+    };
+    // A grade is a clone and the config the builder makes of it. The base config is what the same builder made of these settings: empty
+    // where it refuses them, else the same tables. Exposure and white balance decide neither, so one answer holds for every grade.
+    const uint64_t gradeBytes = dynamic_look::bytesOfAClone( *clone )
+                              + gpuPreviewProcessingConfigBytes( gpuPreviewProcessingConfigForCurrentSettings( nullptr ) );
+    const auto room = [gradeBytes]() {
+        return dynamic_look::roomForAnotherGrade( getFreeCommitBytes(), gradeBytes, dynamic_look::kFreeMemoryFloor );
+    };
+    m_dynamicLook.start( identity, std::move( snapshot ), post, room );
+}
+catch( const std::bad_alloc & )
+{
+}
+
+// GUI thread, one queued call per publication. Held while a Look Assist analysis pumps the event loop: the install reads the processing
+// object the analysis changes. Held work comes back here and asks again. Without memory to hold it the set stays in the outbox, and the
+// next playing tick takes it; no exception leaves a Qt callback.
+void MainWindow::deliverDynamicLookSet( void )
+try
+{
+    if( m_lookAssistPump.sessionOpen() ) m_lookAssistPump.hold( [this]() { deliverDynamicLookSet(); } );
+    else installDynamicLookSet();
+}
+catch( const std::bad_alloc & )
+{
+}
+
+// GUI thread, from the call above or a playing tick. The builder hands out nothing of a job that was cancelled or replaced, and every
+// lookup checks the set against the current settings and curve before it serves it. A paused frame is already exact. Play draws its next
+// frame anyway, but a loop that holds one frame has none, so the next tick may draw the same position once more.
+void MainWindow::installDynamicLookSet( void )
+{
+    if( !m_pProcessingObject || !m_pRenderThread ) return;
+    // The peaks may have moved since the snapshot. Only entries new in this publication take them: a render may be using the others.
+    const RenderFrameThread::DualIsoPeaks peaks = m_pRenderThread->lastDualIsoPeaks();
+    const bool installed = m_dynamicLook.install( [peaks]( DynamicLookEntry &entry ) {
+        setDualIsoPeaks( entry.processingClone.get(), peaks );
+    } );
+    if( !installed ) return;
+    trimDynamicLookPausedCache( dynamicLookPausedCapacity() );
+    // Not m_frameChanged: set before a tick it also drops the base config, which no new grade changes.
+    redrawHeldFrameForDynamicLook();
+}
+
+// Every playing tick, and never a wait for the worker. Takes a publication whose queued call got no memory or met the worker's lock. And
+// while the curve has no job (no memory for its start, or none for its list, or an earlier Play's was refused room), one more draw even of
+// a held frame: its lookup starts the job again.
+void MainWindow::pollDynamicLookSet( void )
+{
+    if( m_lookAssistPump.sessionOpen() || !dynamicLookCurveActive() ) return;
+    installDynamicLookSet();
+    if( !m_dynamicLook.jobStands() ) redrawHeldFrameForDynamicLook();
+}
+
+size_t MainWindow::dynamicLookPausedCapacity( void ) const
+{
+    // Until the first publication says how many grades the curve has, the job may build up to the cap.
+    if( !m_dynamicLook.hasJob ) return dynamic_look::kMaxKeptEntries;
+    return dynamic_look::kMaxKeptEntries
+         - ( m_dynamicLook.set ? std::min( m_dynamicLook.set->tupleTotal, dynamic_look::kMaxSetEntries ) : dynamic_look::kMaxSetEntries );
+}
+
+void MainWindow::trimDynamicLookPausedCache( size_t keep )
+{
+    while( m_dynamicLookPausedCache.size() > keep )
+    {
+        const auto oldest = std::min_element( m_dynamicLookPausedCache.begin(), m_dynamicLookPausedCache.end(),
+            []( const DynamicLookPausedEntry &a, const DynamicLookPausedEntry &b ) { return a.lastUse < b.lastUse; } );
+        m_dynamicLook.builder.retire( std::move( oldest->entry ) );
+        m_dynamicLookPausedCache.erase( oldest );
+    }
+}
+
+void MainWindow::dropDynamicLooks( void )
+{
+    m_dynamicLook.dropSet();
+    m_dynamicLook.dropFixed();
+    trimDynamicLookPausedCache( 0 );
 }
 
 void MainWindow::startDynamicLookAssistSamplingForReceipt(
@@ -27590,11 +27747,17 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             if( result.allSamplesMeasured && sourceVerified )
                 m_completedLookSample = { sampledTarget, result.generation, cutIn0, cutOut0,
                                           sampledAnchor, measuredKeys, acceptedDeliveredKeys };
-            m_dynamicGpuConfigCachePrewarmedDigest = 0;
             invalidateGpuPreviewProcessingConfigCache();
-            if( landedCurve.isDynamic() && m_pMlvObject )
+            // Paused, the set starts now, so Play finds it built. While playing the lookup of the next draw starts it.
+            redrawHeldFrameForDynamicLook();
+            if( landedCurve.isDynamic() && m_pProcessingObject && !ui->actionPlay->isChecked() ) try
             {
-                prewarmDynamicGpuConfigCacheForActiveCurve();
+                const dynamic_look::Identity identity = dynamicLookIdentity();
+                m_dynamicLook.keepOnly( identity );
+                if( !m_dynamicLook.hasJob ) startDynamicLookSet( identity );
+            }
+            catch( const std::bad_alloc & ) // no memory for the key: no job, and the landing goes on
+            {
             }
             logInteractionEvent(
                 QStringLiteral("look_assist.dynamic.sample_complete"),
@@ -27637,6 +27800,7 @@ void MainWindow::applyDynamicLookAssistManualOffset( int dExp, int dTemp, int dT
     ACTIVE_RECEIPT->setLookAssistKeyframes( m_activeDynamicLookCurve.serialize() );
     m_lookAssistAnalysisCache.updateKeyframes( ACTIVE_RECEIPT, ACTIVE_RECEIPT->lookAssistKeyframes() );
     invalidateGpuPreviewProcessingConfigCache();
+    redrawHeldFrameForDynamicLook();
 }
 
 GpuPreviewProcessingConfig MainWindow::gpuPreviewProcessingConfigForCurrentSettings(
@@ -41390,6 +41554,35 @@ void MainWindow::on_actionPlay_toggled(bool checked)
     // PLAYBACK-INFO-DF-DROPPED-COUNT-1: a Play starts a dropped-frame run at 0 ("DF on (0 dropped)") before the relabel below; a
     // Stop keeps the last count on screen.
     if( checked ) restartDropFrameRunCount( true, true );
+    // The grades this Play showed: counted while it plays, written once when it stops. sets: grade sets started during this Play;
+    // tuples, built, failed and worker_ms: the newest set, whenever it was started.
+    if( checked )
+    {
+        m_dynamicLookPlayGrades = dynamic_look::PlayGradeCounts();
+        m_dynamicLook.beginPlay();
+    }
+    else if( m_dynamicLookPlayGrades.shown > 0 )
+    {
+        const dynamic_look::PlayGradeCounts &grades = m_dynamicLookPlayGrades;
+        const auto built = m_dynamicLook.builder.progress();
+        logInteractionEvent(
+            QStringLiteral("look_assist.dynamic.play_grades"),
+            QStringLiteral("shown=%1 exact=%2 nearest=%3 fixed=%4 base=%5 first_exact_at=%6 last_inexact_at=%7"
+                           " sets=%8 tuples=%9 built=%10 failed=%11 worker_ms=%12")
+                .arg( grades.shown )
+                .arg( grades.exact )
+                .arg( grades.nearest )
+                .arg( grades.fixed )
+                .arg( grades.base )
+                .arg( grades.firstExactAt )
+                .arg( grades.lastInexactAt )
+                .arg( m_dynamicLook.sets )
+                .arg( static_cast<qulonglong>( built.tuples ) )
+                .arg( static_cast<qulonglong>( built.built ) )
+                .arg( static_cast<qulonglong>( built.failed ) )
+                .arg( built.workerMs, 0, 'f', 3 ) );
+        m_dynamicLookPlayGrades = dynamic_look::PlayGradeCounts();
+    }
     // r13 (adversary pass 15 A2 on 189dd4f9): a stall belongs to the Play it happened in. Kept across Stop -> Play, it made the
     // new Play's "--" relabel repaint the retained paused frame at once; a stall of this Play is set again after its own draw.
     m_playbackFramesStalled = false;
@@ -43693,6 +43886,17 @@ void MainWindow::recordPresentedFrame( const RenderFrameThread::ReadyFrame &read
 {
     ++m_playbackPresentedFrameCount;   // r21 (adversary pass 20 A3): the fps meter advances only when this moved
     m_playbackFpsMeterPresentedStamp = mlvappMonotonicNow();   // INFO-2 r2 (pass 1 A2): the presentation time, taken at the handoff (r22: monotonic)
+    if( ui->actionPlay->isChecked() && dynamicLookCurveActive() ) try
+    {
+        const RenderFrameThread::DynamicLookOverride &shown = requestContext.dynamicLookOverride;
+        const dynamic_look::Tuple wanted = dynamic_look::quantize(
+            dynamicLookGradeAt( m_activeDynamicLookCurve, static_cast<int>( readyFrame.frameNumber ) ) );
+        m_dynamicLookPlayGrades.add( dynamic_look::classifyShown( shown.active ? shown.source : dynamic_look::Source::None,
+                                                                  shown.served, wanted ) );
+    }
+    catch( const std::bad_alloc & ) // the evaluation allocates: this frame is not counted, and it is still presented
+    {
+    }
     m_lastPresentedRequestSerial = readyFrame.requestSerial;
     m_lastPresentedRequestContext = requestContext;
     m_lastPresentedRequestContextValid = true;
@@ -46337,6 +46541,7 @@ void MainWindow::setGradientMask(void)
                                (float)m_pGradientElement->getFinalPos().y(),
                                (float)m_pGradientElement->getStartPos().x(),
                                (float)m_pGradientElement->getStartPos().y() );
+    ++m_gradientMaskRevision;
 
     /*qDebug() << "Gradient" << (float)m_pGradientElement->getFinalPos().x() <<
             (float)m_pGradientElement->getFinalPos().y() <<

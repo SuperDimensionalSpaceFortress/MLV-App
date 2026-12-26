@@ -118,9 +118,10 @@ TEST(LookAssistSamplerProcessWiring, TheSamplerRecordIsLoggedAtTheTopOfTheComple
     const int lambda = body.indexOf(QStringLiteral("( const DynamicLookAssistSampler::Result &result )"));
     const int record = body.indexOf(QStringLiteral("QStringLiteral(\"look_assist.dynamic.sampler\")"));
     const int firstReturn = body.indexOf(QStringLiteral("return;"), lambda);
-    const int prewarm = body.indexOf(QStringLiteral("prewarmDynamicGpuConfigCacheForActiveCurve("));
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2: the landing starts the grade-set worker where it built the grades itself.
+    const int gradeSet = body.indexOf(QStringLiteral("startDynamicLookSet( identity );"));
     ASSERT_TRUE(lambda > 0 && record > lambda);
-    ASSERT_TRUE(firstReturn > record && prewarm > record);
+    ASSERT_TRUE(firstReturn > record && gradeSet > record);
     ASSERT_EQ(1, static_cast<int>(body.count(QStringLiteral("look_assist.dynamic.sampler\""))));
     // the sampler's own curve, before the manual trims are added
     const int trims = body.indexOf(QStringLiteral("look_assist_lifecycle::deliveryCurve("));

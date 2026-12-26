@@ -8,6 +8,8 @@
 #ifndef SYSTEMMEMORY_H
 #define SYSTEMMEMORY_H
 
+#include <stdint.h>
+
 #if defined(_WIN32)
 #include <Windows.h>
 
@@ -99,5 +101,17 @@ size_t getMemorySize( )
 #endif
 }
 
+/**
+ * MLV-App: the bytes this process can still commit (RAM and page file), or UINT64_MAX where the system does not say.
+ */
+inline uint64_t getFreeCommitBytes( )
+{
+#if defined(_WIN32)
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof(status);
+    if ( GlobalMemoryStatusEx( &status ) ) return status.ullAvailPageFile;
+#endif
+    return UINT64_MAX;
+}
 
 #endif // SYSTEMMEMORY_H

@@ -35,6 +35,8 @@
 #include "LookAssistAnalysisPump.h"
 #include "LookAssistLifecyclePolicy.h"
 #include "DynamicLookAssistSampler.h"
+#include "DynamicLookSet.h"
+#include "DynamicLookBaseKey.h"
 #include "SessionThumbnailLookAssistWorker.h"
 #include "ExportReceiptClone.h"
 #include <QHash>
@@ -1039,6 +1041,8 @@ private:
     // PLAYER-FULLSCREEN-KEEPS-PLAYING-1 (adversary A2): a resize during Play redraws the current position once, past
     // timerFrameEvent's duplicate-position suppression (a Play that holds one frame never advances to redraw it).
     bool m_playbackRedrawAfterResize = false;
+    // The same for a new Dynamic Look Assist grade, but it waits while a measurement holds the timeline (measuredPlayHold).
+    bool m_dynamicLookRedrawPending = false;
     int m_currentFrameIndex;
     double m_newPosDropMode;
     bool m_dontDraw;
@@ -1395,8 +1399,7 @@ private:
         if( receipt ) receipt->setLookAssistKeyframes( QString() );
         m_activeDynamicLookCurve.keyframes.clear();
         m_activeDynamicLookReceipt = nullptr;
-        m_dynamicGpuConfigCache.clear();
-        m_dynamicGpuConfigCachePrewarmedDigest = 0;
+        dropDynamicLooks();
         m_lookAssistSafetyFallbackReceipts.remove( receipt );
         m_lookAssistFallbackRetryAttemptedReceipts.remove( receipt );
         m_lookAssistAnalysisCache.invalidateReceipt( receipt );
@@ -1411,7 +1414,7 @@ private:
     void applyDynamicLookAssistManualOffset( int dExp, int dTemp, int dTint );
     RenderFrameThread::DynamicLookOverride dynamicLookOverrideForFrame( int frameIndex );
     GpuPreviewProcessingConfig gpuPreviewProcessingConfigForDynamicOverride(
-        int exposure, int temperature, int tint, QString *reason = nullptr );
+        const RenderFrameThread::DynamicLookOverride &look, QString *reason );
     ClipLifecycleBarrier m_clipLifecycleBarrier;
     // PLAYBACK-SOURCE-FRAME-IDENTITY-1 r8 (fable r7 key A1): the open clip's files as they were when it was opened, before
     // any frame of it was decoded (SourceWriteGuard::openStamp), and the clip (lifecycle generation + object) they belong to.
@@ -2330,24 +2333,64 @@ private:
     int m_gpuPreviewProcessingConfigCacheGradientHighestGreenDiso = 0;
     GpuPreviewProcessingConfig m_gpuPreviewProcessingConfigCache;
     QString m_gpuPreviewProcessingConfigCacheReason;
-    struct DynamicGpuConfigCacheEntry
+    // Bumped by every setGradientMask and part of the base digest while a gradient is applied, so a moved mask re-keys every look.
+    uint64_t m_gradientMaskRevision = 0;
+    // The base digest of a disabled base config (DynamicLookBaseKey.h) and the config generation it was read at; 0: none yet.
+    uint64_t m_dynamicLookDisabledBaseKey = 0;
+    uint64_t m_dynamicLookDisabledBaseGeneration = 0;
+
+    // The grades of a dynamic Look Assist curve (DynamicLookSet.h). While Play is checked no entry is built on the GUI thread: one
+    // worker builds the whole curve from one snapshot. Paused, Stop and export lookups stay synchronous and exact, and their entries
+    // live in the paused cache.
+    struct DynamicLookEntry
     {
-        uint64_t baseConfigGen = 0;
-        int exposure = 0;
-        int temperature = 6000;
-        int tint = 0;
-        uint64_t lastUse = 0;
         GpuPreviewProcessingConfig config;
         QString reason;
         std::shared_ptr<processingObject_t> processingClone;
+        dynamic_look::LivingGrade living;
     };
-    static constexpr size_t kDynamicGpuConfigCacheCapacity = 256;
-    std::vector<DynamicGpuConfigCacheEntry> m_dynamicGpuConfigCache;
-    uint64_t m_dynamicGpuConfigCacheUseCounter = 0;
-    uint64_t m_dynamicGpuConfigCachePrewarmedDigest = 0;
-    const DynamicGpuConfigCacheEntry *dynamicOverrideCacheEntry(
-        int exposure, int temperature, int tint );
-    void prewarmDynamicGpuConfigCacheForActiveCurve( void );
+    struct DynamicLookSnapshot
+    {
+        // A clone whose dual-ISO flag points at the copy below, so the worker never reads clip memory the GUI thread writes.
+        // liveDualIso is the pointer a synchronous clone carries; build() puts it on what it returns.
+        processingObject_t *proc = nullptr;
+        int dualIso = 0;
+        int *liveDualIso = nullptr;
+        lookassist::LookAssistKeyframeCurve curve;
+        int totalFrames = 0;
+
+        DynamicLookSnapshot() = default;
+        DynamicLookSnapshot( const DynamicLookSnapshot & ) = delete;
+        DynamicLookSnapshot &operator=( const DynamicLookSnapshot & ) = delete;
+        ~DynamicLookSnapshot(); // frees proc
+        std::vector<dynamic_look::Tuple> tuples( const std::function<bool()> &cancelled ) const;
+        std::shared_ptr<DynamicLookEntry> build( const dynamic_look::Tuple &grade ) const;
+    };
+    struct DynamicLookPausedEntry
+    {
+        uint64_t baseGen = 0;
+        dynamic_look::Tuple tuple;
+        uint64_t lastUse = 0;
+        std::shared_ptr<DynamicLookEntry> entry;
+    };
+    using DynamicLookServed = dynamic_look::Served<DynamicLookEntry>;
+    dynamic_look::LookState<DynamicLookSnapshot, DynamicLookEntry> m_dynamicLook;
+    std::vector<DynamicLookPausedEntry> m_dynamicLookPausedCache;
+    uint64_t m_dynamicLookPausedUseCounter = 0;
+    dynamic_look::PlayGradeCounts m_dynamicLookPlayGrades;
+    bool dynamicLookCurveActive( void );
+    uint64_t dynamicLookBaseGen( void );
+    DynamicLookServed dynamicOverrideCacheEntry( const dynamic_look::Tuple &wanted, bool syncBuild );
+    dynamic_look::Identity dynamicLookIdentity( void );
+    void startDynamicLookSet( const dynamic_look::Identity &identity );
+    void deliverDynamicLookSet( void );
+    void installDynamicLookSet( void );
+    void pollDynamicLookSet( void );
+    void redrawHeldFrameForDynamicLook( void );
+    size_t dynamicLookPausedCapacity( void ) const; // what the set, built or building, leaves of kMaxKeptEntries
+    void trimDynamicLookPausedCache( size_t keep );
+    // Every look goes: the job, the set, the fixed look and the paused cache. Never waits for a build; the worker frees them.
+    void dropDynamicLooks( void );
     std::deque<PresentationRequestContext> m_pendingPresentationRequests;
     PresentationRequestContext m_lastPresentedRequestContext;
     bool m_lastPresentedRequestContextValid = false;
@@ -2556,6 +2599,8 @@ private:
     void beginMeasuredDispatchLoop( void );
     void endMeasuredDispatchLoop( void );
     void notePacedMeasuredHold( void );
+    bool pacedMeasuredHoldArmed( void ) const;
+    playback_frame_range::MeasuredHold measuredPlayHold( void ) const;
     void finishPresentedFrame( uint64_t displayFrame,
                                RenderFrameThread::ReadyFrame &readyFrame,
                                const PresentationRequestContext &requestContext,

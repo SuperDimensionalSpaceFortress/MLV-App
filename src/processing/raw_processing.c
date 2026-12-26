@@ -735,9 +735,7 @@ int processingGetGamutCount(void)
 /* Easy way to deal with storing blurred images/stuff that takes ages to calculate */
 processing_buffer_t * new_image_buffer()
 {
-    processing_buffer_t * buffer = (processing_buffer_t *)calloc(sizeof(processing_buffer_t),1);
-    buffer->image = NULL;
-    return buffer;
+    return (processing_buffer_t *)calloc(sizeof(processing_buffer_t),1);
 }
 void buffer_set_size(processing_buffer_t * buffer, int width, int height)
 {
@@ -756,6 +754,7 @@ uint16_t * get_buffer(processing_buffer_t * buffer)
 }
 void free_image_buffer(processing_buffer_t * buffer)
 {
+    if (buffer == NULL) return;
     if (buffer->image != NULL) free(buffer->image);
     free(buffer);
 }
@@ -1100,14 +1099,19 @@ static int ensure_sharpen_mask_scratch(processingObject_t * processing, size_t p
 
 /* Allocation half of initProcessingObject: the object and every buffer it owns,
  * without the default setters. processingCloneForAnalysisOnce uses it alone,
- * because it overwrites all the setter output from its source anyway. */
+ * because it overwrites all the setter output from its source anyway.
+ * NULL when one of them gets no memory; the others are freed then. A film net or a first
+ * blur image may be missing, as before: the app starts without it, a clone does not. */
 static processingObject_t * alloc_processing_object_buffers(void)
 {
     processingObject_t * processing = calloc( 1, sizeof(processingObject_t) );
+    if (!processing) return NULL;
 
     processing->filter = initFilterObject();
+    if (!processing->filter) goto no_memory;
 
     processing->lut = init_lut();
+    if (!processing->lut) goto no_memory;
     processing->lut_on = 0;
 
     /* For precalculated matrix values */
@@ -1115,6 +1119,7 @@ static processingObject_t * alloc_processing_object_buffers(void)
     {
         processing->pre_calc_matrix[i] = malloc( 65536 * sizeof(int32_t) );
         processing->pre_calc_matrix_gradient[i] = malloc( 65536 * sizeof(int32_t) );
+        if (!processing->pre_calc_matrix[i] || !processing->pre_calc_matrix_gradient[i]) goto no_memory;
     }
 
     /* A nothing matrix */
@@ -1130,6 +1135,8 @@ static processingObject_t * alloc_processing_object_buffers(void)
     processing->shadows_highlights.blur_image = new_image_buffer();
     processing->shadows_highlights.blur_image_half_in = new_image_buffer();
     processing->shadows_highlights.blur_image_half_out = new_image_buffer();
+    if (!processing->shadows_highlights.blur_image || !processing->shadows_highlights.blur_image_half_in
+        || !processing->shadows_highlights.blur_image_half_out) goto no_memory;
     buffer_set_size(processing->shadows_highlights.blur_image, 2, 2); /* Fix craxh */
     buffer_set_size(processing->shadows_highlights.blur_image_half_in, 2, 2);
     buffer_set_size(processing->shadows_highlights.blur_image_half_out, 2, 2);
@@ -1145,6 +1152,7 @@ static processingObject_t * alloc_processing_object_buffers(void)
     for (int i = 0; i < 7; ++i)
     {
         processing->cs_zone.pre_calc_rgb_to_YCbCr[i] = malloc( 65536 * sizeof(int32_t) );
+        if (!processing->cs_zone.pre_calc_rgb_to_YCbCr[i]) goto no_memory;
         for (int j = 0; j < 65536; ++j)
         {
             processing->cs_zone.pre_calc_rgb_to_YCbCr[i][j] = (double)j * rgb_to_YCbCr[i];
@@ -1153,6 +1161,7 @@ static processingObject_t * alloc_processing_object_buffers(void)
     for (int i = 0; i < 4; ++i)
     {
         processing->cs_zone.pre_calc_YCbCr_to_rgb[i] = malloc( 65536 * sizeof(int32_t) );
+        if (!processing->cs_zone.pre_calc_YCbCr_to_rgb[i]) goto no_memory;
         for (int j = 0; j < 65536; ++j)
         {
             processing->cs_zone.pre_calc_YCbCr_to_rgb[i][j] = (double)(j-32768) * YCbCr_to_rgb[i];
@@ -1167,6 +1176,10 @@ static processingObject_t * alloc_processing_object_buffers(void)
     processing->x_variable.context = 0;
 
     return processing;
+
+no_memory:
+    freeProcessingObject(processing);
+    return NULL;
 }
 
 
@@ -1174,6 +1187,7 @@ processingObject_t * initProcessingObject()
 {
     __atomic_fetch_add(&g_processing_full_init_count, 1, __ATOMIC_RELAXED);
     processingObject_t * processing = alloc_processing_object_buffers();
+    if (!processing) return NULL;
 
     processing->exr_mode = 0;
     processing->AgX = 1;
@@ -6110,22 +6124,29 @@ static uint64_t processing_analysis_source_fingerprint(const processingObject_t 
     return hash;
 }
 
+static int has_every_net_and_blur_image(const processingObject_t * processing)
+{
+    const filterObject_t * f = processing->filter;
+    return f->net_fj && f->net_vis3 && f->net_p400 && f->net_kodak_ektar && f->net_toyc && f->net_sepia && f->net_cine1
+        && f->net_cine2 && f->net_cine3 && get_buffer(processing->shadows_highlights.blur_image)
+        && get_buffer(processing->shadows_highlights.blur_image_half_in)
+        && get_buffer(processing->shadows_highlights.blur_image_half_out);
+}
+
 static processingObject_t * processingCloneForAnalysisOnce(const processingObject_t * src)
 {
-    if (!src)
+    /* init always installs a transfer function: a source without one got no memory for it */
+    if (!src || !src->transfer_function_string)
     {
         return NULL;
     }
 
     /* The default setters in initProcessingObject (about 15 tinyexpr gamma-table
-     * builds) are overwritten below by *clone = *src, so only allocate. Exception:
-     * a source with no transfer function string leaves the clone with the default
-     * one that init compiles, so that case keeps the full init. */
-    processingObject_t * clone = src->transfer_function_string
-                               ? alloc_processing_object_buffers()
-                               : initProcessingObject();
-    if (!clone)
+     * builds) are overwritten below by *clone = *src, so only allocate. */
+    processingObject_t * clone = alloc_processing_object_buffers();
+    if (!clone || !has_every_net_and_blur_image(clone))
     {
+        processingFreeClone(clone);
         return NULL;
     }
 
@@ -6984,6 +7005,12 @@ static char * compile_ternary(char * function)
         if (!found_splitval) return invalid_output;
 
         char * ternary_left = malloc(string_length + 10);
+        if (!function_string || !ternary_left)
+        {
+            free(function_string);
+            free(ternary_left);
+            return NULL;
+        }
         strcpy(ternary_left, function + question_mark_pos + 1);
         for (int i = 0; ternary_left[i]; ++i) if (ternary_left[i] == ':') ternary_left[i] = 0;
 
@@ -7000,7 +7027,7 @@ static char * compile_ternary(char * function)
     else if (num_question_marks == 0)
     {
         function_string = malloc(string_length+1);
-        strcpy(function_string, function);
+        if (function_string) strcpy(function_string, function);
     }
 
     return function_string;

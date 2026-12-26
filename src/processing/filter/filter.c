@@ -15,8 +15,9 @@
 filterObject_t * initFilterObject()
 {
     filterObject_t * filter = malloc(sizeof(filterObject_t));
+    if (!filter) return NULL;
 
-    /* 
+    /*
      * """""""""Diclaimer"""""""""
      * These networks are *definitely* *not* imitating any well known plugin 
      * that claims to convert anything to film or anything like that.

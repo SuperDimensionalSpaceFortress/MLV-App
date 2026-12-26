@@ -16,6 +16,7 @@
 #include "../../src/mlv_include.h"
 #include "MainWindowGpuPreviewPolicy.h"
 #include "Debayered16ReconReusePolicy.h"
+#include "DynamicLookSet.h"
 #include "Phase3Mode.h"
 #include "PlaybackAmazeOffloadPolicy.h"
 #include "PlaybackDecodeRenderOverlap.h"
@@ -172,6 +173,9 @@ public:
         int exposure = 0;
         int temperature = 6000;
         int tint = 0;
+        // What the clone was built for; exposure, temperature and tint above stay the wanted grade.
+        dynamic_look::Source source = dynamic_look::Source::None;
+        dynamic_look::Tuple served;
         std::shared_ptr<processingObject_t> processingClone;
     };
 
@@ -424,6 +428,15 @@ public:
                       const ReadyFrame::PresentationContext &presentationContext,
                       const PresentationPreparationOptions &presentationPreparation );
     void setGpuPlaybackReconTextureLutSnapshotGeneration( uint64_t generation );
+    /* The dual-ISO highlight peaks as the last finished processed render left them in the object it rendered through: a look's clone,
+     * or the clip's own. A render writes those two fields without a lock, so the grade set of a dynamic look takes them from here,
+     * never from the object. Never waits. */
+    struct DualIsoPeaks
+    {
+        uint16_t main;
+        uint16_t gradient;
+    };
+    DualIsoPeaks lastDualIsoPeaks( void ) const { return m_lastDualIsoPeaks.load( std::memory_order_acquire ); }
     /* PLAYBACK-STARTUP-WAIT-S1-RECON-WARM-RUN-1 Row W (GUI thread): queue ONE paused recon warm run of frameNumber at
      * the Play-time scale on the recon worker (PlaybackReconWarmRun.h). Reason::None when queued; RealRequestPending
      * when any render, decode or recon work is pending now. Its result arrives as playbackReconWarmDone. */
@@ -812,6 +825,8 @@ private:
         m_gpuPlaybackReconTextureLutCache;
     uint64_t m_gpuPlaybackReconTextureLutCacheUseCounter = 0;
     std::atomic<uint64_t> m_gpuPlaybackReconTextureLutSnapshotGeneration{1};
+    std::atomic<DualIsoPeaks> m_lastDualIsoPeaks{ DualIsoPeaks{ 0, 0 } };
+    void handOverDualIsoPeaks( const processingObject_t *rendered ); // the render thread after a render, or init() while none runs
     struct PendingRetainedBayerRelease
     {
         const uint16_t *deviceBayer16 = nullptr;

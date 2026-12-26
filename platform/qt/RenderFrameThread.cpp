@@ -65,6 +65,16 @@ struct ScopedThreadProcessingOverride
     ScopedThreadProcessingOverride &operator=( const ScopedThreadProcessingOverride & ) = delete;
 };
 
+// What a frame with an active dynamic look renders through: the clone it was served, or the live object (the base grade) when it was
+// served none. Some override is always set then: without one, a CinemaDNG frame would add its own baseline exposure and white balance.
+// Source::None is that very grade when the GUI thread had no memory for it: no override, and the engine builds it itself.
+processingObject_t *dynamicLookProcessing( const RenderFrameThread::DynamicLookOverride &look, const mlvObject_t *clip )
+{
+    if( !look.active || look.source == dynamic_look::Source::None ) return nullptr;
+    if( look.processingClone ) return look.processingClone.get();
+    return clip ? clip->processing : nullptr;
+}
+
 bool releaseSlotRetainedDeviceBayer(
     const uint16_t * &deviceBayer16,
     int &width,
@@ -1092,6 +1102,12 @@ RenderFrameThread::~RenderFrameThread()
     }
 }
 
+void RenderFrameThread::handOverDualIsoPeaks( const processingObject_t *rendered )
+{
+    if( !rendered ) return;
+    m_lastDualIsoPeaks.store( { rendered->highest_green_diso, rendered->highest_green_gradient_diso }, std::memory_order_release );
+}
+
 //Init all objects
 void RenderFrameThread::init(mlvObject_t *pMlvObject, int imageWidth, int imageHeight)
 {
@@ -1110,6 +1126,7 @@ void RenderFrameThread::init(mlvObject_t *pMlvObject, int imageWidth, int imageH
     m_decodeWorkerStop = false;
     m_reconWorkerStop = false;
     m_pMlvObject = pMlvObject;
+    handOverDualIsoPeaks( m_pMlvObject ? m_pMlvObject->processing : nullptr );
     m_imageWidth = imageWidth;
     m_imageHeight = imageHeight;
     m_activeUseGpuBilinearDebayer = false;
@@ -5556,9 +5573,7 @@ bad_frame_redraw:
     {
         renderThreadProcessed16StageRan = true;
         const ScopedThreadProcessingOverride dynamicOverrideGuard(
-            m_activeRenderRequest.dynamicLookOverride.active
-                ? m_activeRenderRequest.dynamicLookOverride.processingClone.get()
-                : nullptr );
+            dynamicLookProcessing( m_activeRenderRequest.dynamicLookOverride, m_pMlvObject ) );
         getMlvProcessedFrame16Scaled( m_pMlvObject,
                                       frameNumber,
                                       slot.rawImage16.data(),
@@ -6060,9 +6075,7 @@ bad_frame_redraw:
         // Every path below reaches one getMlvProcessedFrame8* entry.
         renderThreadProcessed8StageRan = true;
         const ScopedThreadProcessingOverride dynamicOverrideGuard(
-            m_activeRenderRequest.dynamicLookOverride.active
-                ? m_activeRenderRequest.dynamicLookOverride.processingClone.get()
-                : nullptr );
+            dynamicLookProcessing( m_activeRenderRequest.dynamicLookOverride, m_pMlvObject ) );
         bool renderedFromPhase3Raw = false;
         bool renderedFromReducedRecon = false;
         bool renderedFromGpuTextureNoReadbackStatePath = false;
@@ -7785,6 +7798,12 @@ bad_frame_redraw:
         slot.dualIsoAutoCorrection = m_pMlvObject->llrawproc->diso_auto_correction;
         slot.dualIsoEvCorrection = m_pMlvObject->llrawproc->diso_ev_correction;
         slot.dualIsoBlackDelta = m_pMlvObject->llrawproc->diso_black_delta;
+    }
+    // A processed stage leaves its peaks in the object it rendered through: the clone of a look, else the live object. Without one no peak moved.
+    if( renderThreadProcessed8StageRan || renderThreadProcessed16StageRan )
+    {
+        const processingObject_t *rendered = dynamicLookProcessing( m_activeRenderRequest.dynamicLookOverride, m_pMlvObject );
+        handOverDualIsoPeaks( rendered || !m_pMlvObject ? rendered : m_pMlvObject->processing );
     }
 
     const double renderThreadEndStageTime = mlv_stage_timing_now();

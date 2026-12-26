@@ -203,6 +203,12 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_debayer_advisor_fixture.cpp \
     $$REPO_ROOT/tests/pipeline/test_look_assist_dynamic_pipeline.cpp
 
+# A clone without memory: this program's own malloc, calloc and free go through the test. The linker of macOS has no --wrap.
+!macx {
+    SOURCES += $$REPO_ROOT/tests/pipeline/test_processing_clone_no_memory.cpp
+    QMAKE_LFLAGS += -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=free
+}
+
 RESOURCES += \
     $$REPO_ROOT/src/batch/DebayerAdvisor.qrc
 

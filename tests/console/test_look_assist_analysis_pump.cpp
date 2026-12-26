@@ -4,6 +4,7 @@
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
 
+#include "../../platform/qt/DynamicLookSet.h"
 #include "../../platform/qt/LookAssistAnalysisPump.h"
 #include "../../platform/qt/ReceiptParityPaths.h"
 
@@ -247,6 +248,69 @@ TEST(LookAssistAnalysisPump, AHeldResultThatComesBackDuringAnotherSessionIsHeldA
     ASSERT_EQ( 1, static_cast<int>( held.size() ) );
     for( const auto &work : held ) work();
     ASSERT_EQ( 1, ran );
+}
+
+// The grade-set worker posts each publication to the GUI thread, and its install reads the processing object an analysis is changing.
+// A publication posted during an analysis waits for the landing; when the clip was freed meanwhile it installs nothing. The builder and
+// the pump are the real ones; MainWindow's own line is pinned below.
+TEST(LookAssistAnalysisPump, APublishedGradeSetWaitsForTheLanding)
+{
+    struct Snapshot
+    {
+        std::vector<dynamic_look::Tuple> tuples( const std::function<bool()> & ) const
+        {
+            std::vector<dynamic_look::Tuple> list;
+            for( int i = 0; i < 40; ++i ) list.push_back( { 5 * i, 6000, 0 } );
+            return list;
+        }
+        std::shared_ptr<int> build( const dynamic_look::Tuple &t ) const { return std::make_shared<int>( t.exposure ); }
+    };
+    for( const bool clipFreed : { false, true } )
+    {
+        QObject context;
+        AnalysisWorker worker;
+        AnalysisPump pump;
+        dynamic_look::LookState<Snapshot, int> looks( false );
+        bool inCall = false;
+        int posts = 0;
+        int calls = 0;
+        int installed = 0;
+        int ranDuringCall = 0;
+        const std::function<void()> install = [&]()
+        {
+            ++calls;
+            if( inCall ) ++ranDuringCall;
+            if( looks.install( []( int & ) {} ) ) ++installed;
+        };
+        const auto post = [&]()
+        {
+            ++posts;
+            QMetaObject::invokeMethod( &context, [&pump, install]() { pump.runOrHold( install ); }, Qt::QueuedConnection );
+        };
+
+        pump.beginSession( &worker );
+        looks.start( dynamic_look::Identity(), std::make_shared<Snapshot>(), post );
+        looks.builder.runPending();   // three levels, 40 grades
+        ASSERT_EQ( 3, posts );
+        inCall = true;
+        pump.call( []() { sleepMs( 60 ); } );
+        inCall = false;
+        ASSERT_TRUE( pump.pumpTicks() >= 1ULL );
+        ASSERT_EQ( 0, ranDuringCall );
+        ASSERT_EQ( 0, calls );
+        ASSERT_TRUE( looks.set == nullptr );
+
+        if( clipFreed ) looks.dropSet();   // what a clip free does before it waits for the worker
+        const auto held = pump.endSession();
+        ASSERT_EQ( 3, static_cast<int>( held.size() ) );
+        for( const auto &work : held ) work();
+        ASSERT_EQ( 3, calls );
+        ASSERT_EQ( clipFreed ? 0 : 1, installed );   // the first call takes the newest set, the others find nothing
+        ASSERT_EQ( clipFreed, looks.set == nullptr );
+        if( !clipFreed ) ASSERT_EQ( 40, static_cast<int>( looks.set->items.size() ) );
+        QCoreApplication::processEvents();
+        ASSERT_EQ( 3, calls );
+    }
 }
 
 TEST(LookAssistAnalysisPump, ExpiredWorkDoesNotRunOnEitherRoute)
@@ -809,9 +873,21 @@ TEST(LookAssistAnalysisPumpWiring, ATogglePutsAPendingResultOutOfDate)
 TEST(LookAssistAnalysisPumpWiring, TheQueuedDeliveriesToMainWindowAreTheOnesInTheCensus)
 {
     const QString source = mainWindowSource();
-    // The worker's deadline cleanup is a third delivery. It must be held too,
+    // The async result, the display-meter progress callback, the async worker's deadline cleanup (held), and the grade-set
+    // worker's publication (held: its install reads the live processing object, which the analysis changes).
+    ASSERT_EQ( 4, static_cast<int>( source.count( QStringLiteral( "QMetaObject::invokeMethod( this," ) ) ) );
+    ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral(
+        "QMetaObject::invokeMethod( this, [this]() { deliverDynamicLookSet(); }, Qt::QueuedConnection );" ) ) ) );
+    const QString deliver = functionBody( source, QStringLiteral( "void MainWindow::deliverDynamicLookSet(" ) );
+    ASSERT_TRUE( deliver.contains( QStringLiteral(
+        "if( m_lookAssistPump.sessionOpen() ) m_lookAssistPump.hold( [this]() { deliverDynamicLookSet(); } );\n    else installDynamicLookSet();" ) ) );
+    // The definition, the delivery above, and the playing tick's poll, which returns while an analysis session is open.
+    ASSERT_EQ( 3, static_cast<int>( source.count( QStringLiteral( "installDynamicLookSet(" ) ) ) );
+    const QString poll = functionBody( source, QStringLiteral( "void MainWindow::pollDynamicLookSet(" ) );
+    const int guard = poll.indexOf( QStringLiteral( "if( m_lookAssistPump.sessionOpen() || !dynamicLookCurveActive() ) return;" ) );
+    ASSERT_TRUE( guard >= 0 && guard < poll.indexOf( QStringLiteral( "installDynamicLookSet();" ) ) );
+    // The worker's deadline cleanup must be held too,
     // and must never clear a different generation or receipt after the hold.
-    ASSERT_EQ( 3, static_cast<int>( source.count( QStringLiteral( "QMetaObject::invokeMethod( this," ) ) ) );
     const int expiry = source.indexOf( QStringLiteral( "QMetaObject::invokeMethod( this, [this, dispatchGeneration, receipt]()" ) );
     ASSERT_TRUE( expiry >= 0 );
     const int end = source.indexOf( QStringLiteral( "}, Qt::QueuedConnection );" ), expiry );
@@ -825,11 +901,12 @@ TEST(LookAssistAnalysisPumpWiring, TheQueuedDeliveriesToMainWindowAreTheOnesInTh
     // The async result, the display-meter progress callback (harmless to analysis: only updates
     // the non-modal progress bar / status bar on the GUI thread when meterActive is still true),
     // playbackPrepResultReady -> onPlaybackPrepResultReady (which holds itself),
-    // BatchManager::persistFailed -> the batch queue warning (which runs through runOrHold, held), and
+    // BatchManager::persistFailed -> the batch queue warning (which runs through runOrHold, held),
     // seedR16AmazeTextureAdmissionIfNeeded -> R16 probe completion (harmless to analysis: updates
     // m_r16AdmissionSeedState, reaps m_r16SeedThread, and refreshes the non-modal quality indicator
-    // without mutating MLV/processing state or dispatching frames).
-    ASSERT_EQ( 6, static_cast<int>( source.count( QStringLiteral( "Qt::QueuedConnection" ) ) ) );
+    // without mutating MLV/processing state or dispatching frames), the async worker's deadline cleanup (held), and the
+    // grade-set publication (held).
+    ASSERT_EQ( 7,static_cast<int>( source.count( QStringLiteral( "Qt::QueuedConnection" ) ) ) );
     const QString batch = source.mid( source.indexOf( QStringLiteral( "&BatchManager::persistFailed" ) ), 900 );
     ASSERT_TRUE( batch.contains( QStringLiteral( "m_lookAssistPump.runOrHold(" ) ) );
     ASSERT_TRUE( batch.indexOf( QStringLiteral( "m_lookAssistPump.runOrHold(" ) ) < batch.indexOf( QStringLiteral( "QMessageBox::warning" ) ) );
