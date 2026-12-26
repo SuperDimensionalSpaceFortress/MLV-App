@@ -139,6 +139,12 @@ function ConvertFrom-CodexTierResult {
     foreach ($name in 'fetchedAt', 'clientVersion') {
         if ($kinds.ContainsKey($name) -and @('String', 'Null') -cnotcontains $kinds[$name]) { throw "$name is a JSON $($kinds[$name]), not text" }
     }
+    # The resolver's own rule for a stamp (_parse_fetched_at): every field in range, a day that exists. The text is kept as it stands.
+    if ($null -ne $strings['fetchedAt']) {
+        $stamp = [regex]::Match($strings['fetchedAt'], '\A[\s\x1c-\x1f]*(?<day>[0-9]{4}-[0-9]{2}-[0-9]{2})T([01][0-9]|2[0-3])(:[0-5][0-9]){2}(\.[0-9]+)?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])[\s\x1c-\x1f]*\z')
+        if (-not $stamp.Success) { throw "fetchedAt '$($strings['fetchedAt'])' is not a time stamp in range" }
+        [void][datetime]::ParseExact($stamp.Groups['day'].Value, 'yyyy-MM-dd', [cultureinfo]::InvariantCulture)
+    }
     return [pscustomobject]@{ Ok = $true; Error = $null; Model = $strings['resolvedModel']; FetchedAt = $strings['fetchedAt']; ClientVersion = $strings['clientVersion'] }
 }
 

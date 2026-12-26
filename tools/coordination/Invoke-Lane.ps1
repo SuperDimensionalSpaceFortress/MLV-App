@@ -363,6 +363,12 @@ function ConvertFrom-CodexTierResult {
     foreach ($name in 'fetchedAt', 'clientVersion') {
         if ($kinds.ContainsKey($name) -and @('String', 'Null') -cnotcontains $kinds[$name]) { throw "$name is a JSON $($kinds[$name]), not text" }
     }
+    # The resolver's own rule for a stamp (_parse_fetched_at): every field in range, a day that exists. The text is kept as it stands.
+    if ($null -ne $strings['fetchedAt']) {
+        $stamp = [regex]::Match($strings['fetchedAt'], '\A[\s\x1c-\x1f]*(?<day>[0-9]{4}-[0-9]{2}-[0-9]{2})T([01][0-9]|2[0-3])(:[0-5][0-9]){2}(\.[0-9]+)?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])[\s\x1c-\x1f]*\z')
+        if (-not $stamp.Success) { throw "fetchedAt '$($strings['fetchedAt'])' is not a time stamp in range" }
+        [void][datetime]::ParseExact($stamp.Groups['day'].Value, 'yyyy-MM-dd', [cultureinfo]::InvariantCulture)
+    }
     return [pscustomobject]@{ Ok = $true; Error = $null; Model = $strings['resolvedModel']; FetchedAt = $strings['fetchedAt']; ClientVersion = $strings['clientVersion'] }
 }
 
@@ -545,6 +551,10 @@ $CODEX_PIN_WINDOWS_SANDBOXES = @('elevated', 'unelevated')
 # The states in which the lane runs a private codex in the sandbox that entry was promoted on.
 $CODEX_PIN_IN_FORCE_STATES = @('PINNED', 'PINNED_PREVIOUS')
 
+# All version probes of one launch share this limit and this clock: a quarter of the lane's own limit, at most 10 s. What
+# a slow answer used up is gone for the next probe, and once nothing is left no probe starts. RanOut goes into the receipt.
+$CODEX_VERSION_PROBE = @{ Clock = [System.Diagnostics.Stopwatch]::new(); LimitMs = [math]::Min(10000.0, $TimeoutSec * 250.0); RanOut = $false }
+
 # `<exe> --version` -> the version string ('codex-cli 0.160.1' -> '0.160.1'), or $null on any
 # failure (missing exe, non-zero exit, timeout, unparseable output). Bounded; never throws.
 function Get-CodexCliVersion {
@@ -553,14 +563,18 @@ function Get-CodexCliVersion {
         [int]$TimeoutMs = 15000
     )
     $outerShimDeadline = $script:CodexShimDeadline
+    $answer = $null
+    # One deadline for everything below: the shim reads, the wait for the child and the read of its output. The earliest of
+    # the caller's own limit, what is left for all probes, and the lane's deadline once that is set.
+    $script:CodexShimDeadline = Get-CodexShimDeadline -Ms ([math]::Min([double]$TimeoutMs, $CODEX_VERSION_PROBE.LimitMs - $CODEX_VERSION_PROBE.Clock.Elapsed.TotalMilliseconds))
+    $vLeftMs = { [int][math]::Max(0.0, [math]::Floor(($script:CodexShimDeadline - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency)) }
+    $CODEX_VERSION_PROBE.Clock.Start()
     try {
+        if ((& $vLeftMs) -eq 0) { return $null }
         if (-not (Test-Path -LiteralPath $CodexExe -PathType Leaf)) { return $null }
         $vPsi = [System.Diagnostics.ProcessStartInfo]::new()
         # r12 (ADVISORY A3 on c4f381a7): the probe runs the RESOLVED launch, so an unsupported shim is never run (it answers $null here and
         # the lane refuses it, typed, at its own resolution); the shim is re-hashed immediately before this Process.Start.
-        # r12 fix iteration 1 (adversary A2 on 2d55c467): the shim reads count against the same $TimeoutMs as the process wait.
-        $vSw = [System.Diagnostics.Stopwatch]::StartNew()
-        $script:CodexShimDeadline = Get-CodexShimDeadline -Ms $TimeoutMs
         $vLaunch = Resolve-CodexShimLaunch -Exe $CodexExe
         $vPsi.UseShellExecute = $false
         $vPsi.CreateNoWindow = $true
@@ -568,23 +582,26 @@ function Get-CodexCliVersion {
         $vPsi.RedirectStandardOutput = $true
         $vPsi.RedirectStandardError = $true
         Set-CodexLaunchStartInfo -Psi $vPsi -Launch $vLaunch -Argv @('--version')
-        $vLeftMs = [int]($TimeoutMs - $vSw.ElapsedMilliseconds)
-        if ($vLeftMs -le 0) { return $null }
+        if ((& $vLeftMs) -eq 0) { return $null }
         $vProc = [System.Diagnostics.Process]::Start($vPsi)
         $vProc.StandardInput.Close()
         $vOut = $vProc.StandardOutput.ReadToEndAsync()
         $vErr = $vProc.StandardError.ReadToEndAsync()
-        if (-not $vProc.WaitForExit($vLeftMs)) {
+        if (-not $vProc.WaitForExit((& $vLeftMs))) {
+            $CODEX_VERSION_PROBE.RanOut = $true
             try { $vProc.Kill($true) } catch { }
             return $null
         }
-        $vProc.WaitForExit()
         if ($vProc.ExitCode -ne 0) { return $null }
-        if ($vOut.Result -match '(?m)^codex-cli\s+(\S+)\s*$') { return $Matches[1] }
-        return $null
+        # A process the child started can hold the pipe open after the child has ended.
+        if (-not $vOut.Wait((& $vLeftMs))) { $CODEX_VERSION_PROBE.RanOut = $true; return $null }
+        if ($vOut.Result -match '(?m)^codex-cli\s+(\S+)\s*$') { $answer = $Matches[1] }
+        return $answer
     } catch {
         return $null
     } finally {
+        $CODEX_VERSION_PROBE.Clock.Stop()
+        if ($null -eq $answer -and (& $vLeftMs) -eq 0) { $CODEX_VERSION_PROBE.RanOut = $true }
         # r14 (Dot B4): the narrowing lasts as long as this probe. Left in place, the lane's own deadline (Get-CodexShimDeadline keeps the earlier of the two) inherited this
         # probe's budget, and a later shim read inside a much longer lane budget ended in launch-budget-exhausted.
         $script:CodexShimDeadline = $outerShimDeadline
@@ -692,7 +709,14 @@ function Resolve-CodexExe {
         }
     }
     if ($null -eq $pinnedExe) { $r.version = Get-CodexCliVersion -CodexExe $ConfiguredExe }
+    $r.detail += Get-CodexVersionProbeNote
     return $r
+}
+
+# What the receipt says when a version probe got no answer in time; '' otherwise.
+function Get-CodexVersionProbeNote {
+    if (-not $CODEX_VERSION_PROBE.RanOut) { return '' }
+    return "; a codex --version probe ran out of time (limit for all probes of this launch: $([int]$CODEX_VERSION_PROBE.LimitMs) ms)"
 }
 
 # MODEL-POSTURE-R16-1: true when the pinned CLI never exec-probed $Model. Case-exact, whole-slug
@@ -722,6 +746,7 @@ function Set-CodexExeStampModelUnprobed {
     $ExeStamp.detail = "resolved model '$Model' is not among the models pinned codex $($ExeStamp.pinVersion) probed ($probedText)"
     $ExeStamp.path = $GlobalExe
     $ExeStamp.version = Get-CodexCliVersion -CodexExe $GlobalExe
+    $ExeStamp.detail += Get-CodexVersionProbeNote
     $ExeStamp.pinWindowsSandbox = $null
 }
 

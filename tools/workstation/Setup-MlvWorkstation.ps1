@@ -753,13 +753,26 @@ function Install-WingetPackage {
     }
 }
 
-# The version an installed codex.cmd reports itself, or '' when it is absent or gives no answer. The folder name and the file prove no version.
+# The version an installed codex.cmd reports itself; the folder name and the file prove none. Version is '' when the file is absent or its
+# answer names no version. No answer in time is not that: Unverified then holds the reason, and nothing may be installed over the file.
 function Get-CodexCmdVersion {
-    param([Parameter(Mandatory = $true)][string]$Exe)
-    if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { return '' }
-    try { $out = (Invoke-GitTraceScrubbed { & $Exe --version 2>$null }) -join "`n" } catch { return '' }
-    if ($LASTEXITCODE -eq 0 -and $out -match '(?m)^codex-cli\s+(\S+)\s*$') { return $Matches[1] }
-    return ''
+    param([Parameter(Mandatory = $true)][string]$Exe, [int]$TimeoutSec = 30)
+    $r = [pscustomobject]@{ Version = ''; Unverified = '' }
+    if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { return $r }
+    $child = $null
+    try {
+        $psi = [System.Diagnostics.ProcessStartInfo]::new($Exe, '--version')
+        $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        $child = Invoke-GitTraceScrubbed { [System.Diagnostics.Process]::Start($psi) }
+        $out = $child.StandardOutput.ReadToEndAsync(); [void]$child.StandardError.ReadToEndAsync()
+        # One limit for both waits: a process the child started can hold the pipe open after the child has ended.
+        if (-not $child.WaitForExit($TimeoutSec * 1000) -or -not $out.Wait([int][Math]::Max(0, $TimeoutSec * 1000 - $clock.ElapsedMilliseconds))) {
+            $r.Unverified = "codex.cmd --version gave no answer within $TimeoutSec s"
+            $child.Kill($true)
+        } elseif ($child.ExitCode -eq 0 -and $out.Result -match '(?m)^codex-cli\s+(\S+)\s*$') { $r.Version = $Matches[1] }
+    } catch { } finally { if ($child) { $child.Dispose() } }
+    return $r
 }
 
 function Invoke-PhasePackages {
@@ -796,7 +809,10 @@ function Invoke-PhasePackages {
             else { Invoke-Step "npm install -g $pkg" { [void](Invoke-Native -Exe 'npm' -Arguments @('install', '-g', $pkg)) } }
         }
         $pinDir = Join-Path $MlvTmp "codex-pin\$CodexPinVersion"
-        if ((Get-CodexCmdVersion -Exe (Join-Path $pinDir 'node_modules\.bin\codex.cmd')) -cne $CodexPinVersion) {
+        $pinFound = Get-CodexCmdVersion -Exe (Join-Path $pinDir 'node_modules\.bin\codex.cmd')
+        if ($pinFound.Unverified) {
+            Write-Log "codex pin $CodexPinVersion NOT VERIFIED, left as it is: $($pinFound.Unverified)" 'WARN'
+        } elseif ($pinFound.Version -cne $CodexPinVersion) {
             Invoke-Step "codex lane pin $CodexPinVersion into $pinDir (promotion probe stays owner-run after sign-in)" {
                 [void][IO.Directory]::CreateDirectory($pinDir)
                 [void](Invoke-Native -Exe 'npm' -Arguments @('install', '--prefix', $pinDir, "@openai/codex@$CodexPinVersion"))
@@ -4389,14 +4405,23 @@ function Get-CodexLanePinReport {
         [Parameter(Mandatory = $true)][string]$PinFile,
         [string]$LanePinRoot = 'C:\mlvtmp\codex-pin'
     )
-    $version = try { [string](Get-Content -LiteralPath $PinFile -Raw -ErrorAction Stop | ConvertFrom-Json).version } catch { '' }
+    # The same two rules as Resolve-CodexExe in Invoke-Lane.ps1; a test holds the two functions against each other.
+    $version = ''; $sandbox = ''
+    try {
+        $pin = Get-Content -LiteralPath $PinFile -Raw -ErrorAction Stop | ConvertFrom-Json
+        if ($pin -is [System.Management.Automation.PSCustomObject]) { $version = [string]$pin.version; $sandbox = [string]$pin.windowsSandbox }
+    } catch { }
     if ($version -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?\z') {
         return [pscustomobject]@{ Installed = $false; Line = "tracked codex lane pin: unreadable ($PinFile)" }
     }
+    if (@('elevated', 'unelevated') -cnotcontains $sandbox) {
+        return [pscustomobject]@{ Installed = $false; Line = "tracked codex lane pin $version : INVALID, lanes use the global codex  [windowsSandbox is '$sandbox', not elevated or unelevated, in $PinFile]" }
+    }
     $exe = [System.IO.Path]::Combine($LanePinRoot, $version, 'node_modules\.bin\codex.cmd')
-    $reported = Get-CodexCmdVersion -Exe $exe
-    $installed = $reported -ceq $version
-    return [pscustomobject]@{ Installed = $installed; Line = "tracked codex lane pin $version (lanes use this) : $installed  [$exe reports '$reported']" }
+    $found = Get-CodexCmdVersion -Exe $exe
+    if ($found.Unverified) { return [pscustomobject]@{ Installed = $false; Line = "tracked codex lane pin $version (lanes use this) : NOT VERIFIED  [${exe}: $($found.Unverified)]" } }
+    $installed = $found.Version -ceq $version
+    return [pscustomobject]@{ Installed = $installed; Line = "tracked codex lane pin $version (lanes use this) : $installed  [$exe reports '$($found.Version)']" }
 }
 
 function Invoke-PhaseVerify {
@@ -4412,7 +4437,7 @@ function Invoke-PhaseVerify {
     $hookPy = Join-Path $env:LOCALAPPDATA 'Python\bin\python.exe'
     Write-Log "hook python $hookPy : $(if (Test-Path -LiteralPath $hookPy) { 'present' } else { 'MISSING (user + project hooks call this exact path)' })" $(if (Test-Path -LiteralPath $hookPy) { 'OK' } else { 'WARN' })
     Write-Log "qmake  $(Test-Path (Join-Path $QtRoot "$QtVersion\mingw_64\bin\qmake.exe"))   mingw32-make $(Test-Path (Join-Path $MingwDir 'bin\mingw32-make.exe'))"
-    Write-Log "codex lane pin $CodexPinVersion : $((Get-CodexCmdVersion -Exe (Join-Path $MlvTmp "codex-pin\$CodexPinVersion\node_modules\.bin\codex.cmd")) -ceq $CodexPinVersion)"
+    Write-Log "codex lane pin $CodexPinVersion : $(Get-CodexCmdVersion -Exe (Join-Path $MlvTmp "codex-pin\$CodexPinVersion\node_modules\.bin\codex.cmd") | ForEach-Object { if ($_.Unverified) { "NOT VERIFIED ($($_.Unverified))" } else { $_.Version -ceq $CodexPinVersion } })"
     $lanePin = Get-CodexLanePinReport -PinFile (Join-Path $Repo 'tools\coordination\codex-pin.json')
     Write-Log $lanePin.Line $(if ($lanePin.Installed) { 'OK' } else { 'WARN' })
     Write-Log '--- host'
