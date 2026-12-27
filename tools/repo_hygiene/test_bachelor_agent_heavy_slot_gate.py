@@ -433,6 +433,59 @@ def _fifo_capture_io_region(fifo: str) -> str:
     return fifo[begin:fifo.index("# END bounded capture io")]
 
 
+# CI-FLAKE-KILLED-SUITE-CAPTURE-READ-1 r2: a stand-in for the clock, the sleeps and the root wait of the release wait and the scratch
+# removal, so the test chooses every point in time and no runner delay can move a result. The world (a held file, a folder that goes
+# away) changes only when the stand-in clock advances.
+_STAND_IN_CLOCK = (
+    "    public class StandInClock {\n"
+    "        public static long Now, Queue, Work, Late, ReleaseAt, Ends;\n"
+    "        public static string Vanish;\n"
+    "        public static System.Collections.Generic.List<long> Tries = new System.Collections.Generic.List<long>();\n"
+    "        static System.Collections.Generic.List<FileStream> held = new System.Collections.Generic.List<FileStream>();\n"
+    "        long start;\n"
+    "        public static StandInClock StartNew() { return new StandInClock { start = Now }; }\n"
+    "        public long ElapsedMilliseconds { get { return Now - start; } }\n"
+    "        public static void Reset(long queue, long work, long late, long releaseAt) {\n"
+    "            Drop(); Now = 0; Queue = queue; Work = work; Late = late; ReleaseAt = releaseAt; Ends = 0; Vanish = null; Tries.Clear(); }\n"
+    "        public static void Hold(string path) { held.Add(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None)); }\n"
+    "        public static void Drop() { foreach (var s in held) { s.Dispose(); } held.Clear(); }\n"
+    "        public static void Advance(long ms) {\n"
+    "            Now += ms;\n"
+    "            if (Now < ReleaseAt || held.Count == 0) { return; }\n"
+    "            Drop();\n"
+    "            if (Vanish != null) { Directory.Delete(Vanish, true); }\n"
+    "        }\n"
+    "        public static void Sleep(int ms) { Advance(ms + Late); }\n"
+    "        public static void Try() { Tries.Add(Now); Advance(Work); }\n"
+    "        public bool WaitForExit(int ms) { Advance(Math.Min(Ends, (long)ms)); return Ends <= ms; }\n"
+    "    }\n")
+
+
+def _swapped(text: str, old: str, new: str, count: int) -> str:
+    """text with old replaced by new, only when old occurs exactly `count` times (a silent no-op would leave a real clock in)."""
+    if text.count(old) != count:
+        raise AssertionError(f"{old!r} occurs {text.count(old)} times, expected {count}: the stand-in clock would not be in place")
+    return text.replace(old, new)
+
+
+def _stand_in_clock_script(rest: str) -> str:
+    """The capture region on the stand-in clock, its type compiled, followed by `rest`."""
+    region = _fifo_capture_io_region(FIFO_TEST.read_text(encoding="ascii"))
+    for old, new, count in (
+            ("    public static class BoundedCaptureIo {", _STAND_IN_CLOCK + "    public static class BoundedCaptureIo {", 1),
+            ("var clock = Stopwatch.StartNew();", "var clock = StandInClock.StartNew();", 2),
+            ("Retry(Stopwatch clock,", "Retry(StandInClock clock,", 1),
+            ("System.Threading.Thread.Sleep((int)Math.Min(50L, left));", "StandInClock.Sleep((int)Math.Min(50L, left));", 1),
+            ("Func<bool> probe = () => {", "Func<bool> probe = () => { StandInClock.Try();", 1),
+            ("Func<bool> remove = () => {", "Func<bool> remove = () => { StandInClock.Try();", 1),
+            ("var held = new System", "StandInClock.Advance(StandInClock.Queue); var held = new System", 1),
+            ('string left = "";', 'StandInClock.Advance(StandInClock.Queue); string left = "";', 1)):
+        region = _swapped(region, old, new, count)
+    start, end = region.index("function Wait-CaptureRelease"), region.index("function Read-CapturedResult")
+    wait = _swapped(region[start:end], "[Diagnostics.Stopwatch]::StartNew()", "[StandInClock]::StartNew()", 1)
+    return region[:start] + wait + region[end:] + "\nInitialize-BoundedCaptureIo\n" + rest
+
+
 # sol r12 B1: what a forced end of a pwsh process looks like in code. Neither the bounded capture helpers nor the proof of their exit may use it.
 _FORCED_EXIT = re.compile(r"(?im)Environment\]?::Exit|Environment\.Exit|Environment\.FailFast|SetShouldExit|(?:^|[;{}])\s*exit\b")
 
@@ -989,23 +1042,99 @@ class KilledSuiteCaptureTests(unittest.TestCase):
 
     def test_no_retry_of_a_release_probe_or_a_removal_starts_after_its_deadline(self) -> None:
         # adversary A3 (62dd3ce0) and A1 (bc9b3cdd): one more attempt could start after the bound, and time spent queued did not count.
-        proc = _run_pwsh_script(self._region_script(
-            "$script:starts = [Collections.Generic.List[long]]::new()\n"
-            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
-            "[BoundedCaptureIo]::Retry($clock, 120, [Func[bool]]{ $script:starts.Add($clock.ElapsedMilliseconds); $false })\n"
-            "Write-Output ('INSIDE|' + ($script:starts.Count -ge 1) + '|' + @($script:starts | Where-Object { $_ -ge 120 }).Count)\n"
-            "$script:starts.Clear()\n"
-            "[BoundedCaptureIo]::Retry($clock, 1, [Func[bool]]{ $script:starts.Add(0); $false })\n"
-            "Write-Output ('EXPIRED|' + $script:starts.Count)\n"))
+        # adversary A7 (10748fb9): on the real clock one late 50 ms sleep passed the 120 ms bound and the test failed. The clock is the
+        # test's own, and the late sleep is one of its inputs. A retry is expected only where one sleep ends inside the bound.
+        proc = _run_pwsh_script(_stand_in_clock_script(
+            "$none = 0; $late_ = 0; $points = 0\n"
+            "foreach ($bound in 1, 49, 50, 51, 100, 120, 2000) { foreach ($late in @(0..40 | ForEach-Object { $_ * 5 }) + 2000) {\n"
+            "  foreach ($work in 0, 30, 500) {\n"
+            "    [StandInClock]::Reset(0, $work, $late, 0); $points++\n"
+            "    [BoundedCaptureIo]::Retry([StandInClock]::StartNew(), $bound, [Func[bool]]{ [StandInClock]::Try(); $false })\n"
+            "    $tries = [StandInClock]::Tries\n"
+            "    if (([Math]::Min(50, $bound) + $late) -lt $bound -and $tries.Count -lt 1) { $none++ }\n"
+            "    if ($tries.Count -gt 0 -and $tries[$tries.Count - 1] -ge $bound) { $late_++ } } } }\n"
+            "Write-Output ('INSIDE|' + ($none -eq 0) + '|' + $late_)\n"
+            "[StandInClock]::Reset(0, 0, 0, 0); $clock = [StandInClock]::StartNew(); [StandInClock]::Advance(5)\n"
+            "[BoundedCaptureIo]::Retry($clock, 1, [Func[bool]]{ [StandInClock]::Try(); $false })\n"
+            "Write-Output ('EXPIRED|' + [StandInClock]::Tries.Count)\n"))
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("INSIDE|True|0", proc.stdout, proc.stdout + proc.stderr)
-        self.assertIn("EXPIRED|0", proc.stdout, proc.stdout + proc.stderr)
+        self.assertIn("INSIDE|True|0", proc.stdout.splitlines(), proc.stdout + proc.stderr)
+        self.assertIn("EXPIRED|0", proc.stdout.splitlines(), proc.stdout + proc.stderr)
         region = _fifo_capture_io_region(FIFO_TEST.read_text(encoding="ascii"))
         for name in ("DeleteDirectory(string dir", "AwaitReadable(string[] paths"):
             body = region[region.index(name):]
             body = body[:body.index("\n        }\n")]
             self.assertLess(body.index("Stopwatch.StartNew()"), body.index("Task.Run"), f"{name}: the clock starts before the task is queued")
             self.assertIn("Retry(clock, ", body, name)
+
+    def test_a_release_note_says_held_only_after_an_open_was_refused(self) -> None:
+        # adversary A2 (10748fb9): when the taskkill had left 1 ms, or the root wait or the task queue spent the allowance, no open was
+        # tried and the note still said "held". Swept: the allowance, the root's end, the queue, the release, the open and the sleep.
+        for name in ("a", "b"):
+            (self.work / f"{name}.txt").write_text("x", encoding="ascii")
+        proc = _run_pwsh_script(_stand_in_clock_script(
+            f"$a = {self._quoted(self.work / 'a.txt')}; $b = {self._quoted(self.work / 'b.txt')}\n"
+            "$proc = [StandInClock]::new(); $script:points = 0; $script:said = 0; $script:bad = [Collections.Generic.List[string]]::new()\n"
+            "function Test-Point($bound, $ends, $queue, $release, $work, $late) {\n"
+            "  [StandInClock]::Reset($queue, $work, $late, $release); [StandInClock]::Ends = $ends\n"
+            "  [StandInClock]::Hold($a); [StandInClock]::Hold($b); [StandInClock]::Advance(0)\n"
+            "  $note = Wait-CaptureRelease $proc @($a, $b) $bound\n"
+            "  $tries = [StandInClock]::Tries; $script:points++\n"
+            "  $last = if ($tries.Count) { $tries[$tries.Count - 1] } else { -1 }\n"
+            "  $refused = $tries.Count -gt 0 -and ($last + $work) -lt $release\n"
+            "  $held = $note.StartsWith('captures still held '); if ($held) { $script:said++ }\n"
+            "  $why = if ($tries.Count -eq 0) { 'no open tried' } elseif ($held -ne $refused) { 'note does not follow the last open' }\n"
+            "         elseif (-not $held -and $note) { 'unexpected note' } elseif ($tries.Count -gt 1 -and $last -ge $bound) { 'late retry' }\n"
+            "  if ($why) { $script:bad.Add(\"$why bound=$bound ends=$ends queue=$queue release=$release work=$work late=$late note=$note\") }\n"
+            "}\n"
+            "$costs = @(@(0, 0), @(500, 0), @(0, 125), @(750, 125))\n"
+            "foreach ($bound in 1, 100, 1000, 10000) { $half = [int]($bound / 2)\n"
+            "  foreach ($ends in 0, $half, $bound, ($bound + 60)) { foreach ($queue in 0, $half, ($bound - 1), $bound, ($bound + 1), ($bound + 500)) {\n"
+            "    foreach ($release in 0, $half, ($bound - 1), $bound, ($bound + 1), (3 * $bound)) { foreach ($c in $costs) {\n"
+            "      Test-Point $bound $ends $queue $release $c[0] $c[1] } } } } }\n"
+            "foreach ($t in 0..48) { foreach ($c in $costs) { Test-Point 1000 0 0 (25 * $t) $c[0] $c[1]; Test-Point 1000 0 (25 * $t) 0 $c[0] $c[1] } }\n"
+            "[StandInClock]::Drop()\n"
+            "Write-Output \"POINTS|$($script:points)|$($script:said)\"\n"
+            "Write-Output \"BAD|$($script:bad.Count)\"\n"
+            "$script:bad | Select-Object -First 8\n"))
+        self.assertEqual(proc.returncode, 0, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertIn("BAD|0", proc.stdout.splitlines(), proc.stdout[-3000:])
+        points, said = map(int, re.search(r"(?m)^POINTS\|(\d+)\|(\d+)", proc.stdout).groups())
+        self.assertGreater(said, 0, "the sweep never held a file past the last open")
+        self.assertGreater(points, said, "the sweep never released one")
+
+    def test_a_scratch_removal_report_follows_the_folder_as_it_stands_at_the_end(self) -> None:
+        # adversary A4 (10748fb9): the report was the last attempt's look, so a folder that went away afterwards (a delete still pending)
+        # was reported as left behind. Swept: the retry window, when the folder is let go of or goes, the queue, the removal and the sleep.
+        proc = _run_pwsh_script(_stand_in_clock_script(
+            f"$dir = {self._quoted(self.work / 'scratch')}\n"
+            "$script:points = 0; $script:left = 0; $script:bad = [Collections.Generic.List[string]]::new()\n"
+            "function Test-Point($retry, $at, $queue, $work, $late, $vanish) {\n"
+            "  [StandInClock]::Reset($queue, $work, $late, $at)\n"
+            "  $null = [IO.Directory]::CreateDirectory($dir); [IO.File]::WriteAllText(\"$dir\\stdout.txt\", 'x')\n"
+            "  if ($vanish) { [StandInClock]::Vanish = $dir }\n"
+            "  [StandInClock]::Hold(\"$dir\\stdout.txt\"); [StandInClock]::Advance(0)\n"
+            "  $report = [BoundedCaptureIo]::DeleteDirectory($dir, $retry).Result\n"
+            "  $there = [IO.Directory]::Exists($dir); $tries = [StandInClock]::Tries; $script:points++\n"
+            "  if ($there) { $script:left++ }\n"
+            "  $why = if (($report -eq '') -eq $there) { 'report does not match the folder' }\n"
+            "         elseif ($tries.Count -gt 1 -and $tries[$tries.Count - 1] -ge $retry) { 'late retry' }\n"
+            "  if ($why) { $script:bad.Add(\"$why retry=$retry at=$at queue=$queue work=$work late=$late vanish=$vanish there=$there report=$report\") }\n"
+            "}\n"
+            "$windows = @{ 0 = @(0, 1, 200); 1000 = @(0..48 | ForEach-Object { 25 * $_ })\n"
+            "              4000 = @(@(0..21 | ForEach-Object { 200 * $_ }) + 3950, 3975, 3999, 4001) }\n"
+            "foreach ($retry in 0, 1000, 4000) { foreach ($at in $windows[$retry]) {\n"
+            "  foreach ($queue in 0, [Math]::Max(0, $retry - 50), ($retry + 1)) { foreach ($c in @(@(0, 0), @(75, 0), @(0, 125))) {\n"
+            "    foreach ($vanish in $false, $true) { Test-Point $retry $at $queue $c[0] $c[1] $vanish } } } } }\n"
+            "[StandInClock]::Drop()\n"
+            "Write-Output \"POINTS|$($script:points)|$($script:left)\"\n"
+            "Write-Output \"BAD|$($script:bad.Count)\"\n"
+            "$script:bad | Select-Object -First 8\n"))
+        self.assertEqual(proc.returncode, 0, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertIn("BAD|0", proc.stdout.splitlines(), proc.stdout[-3000:])
+        points, left = map(int, re.search(r"(?m)^POINTS\|(\d+)\|(\d+)", proc.stdout).groups())
+        self.assertGreater(left, 0, "the sweep never left the folder behind")
+        self.assertGreater(points, left, "the sweep never removed it")
 
     def test_the_shared_read_takes_what_the_file_held_and_does_not_chase_a_writer(self) -> None:
         # adversary A2 (bc9b3cdd): a survivor that appends faster than the read kept ReadToEnd going until the bound discarded everything.

@@ -612,21 +612,27 @@ function Initialize-BoundedCaptureIo {
             var clock = Stopwatch.StartNew();   // before the task: time spent queued counts
             return Task.Run(() => {
                 string left = "";
-                Func<bool> remove = () => {
-                    try { Directory.Delete(dir, true); } catch (Exception) { }
+                Func<bool> look = () => {
                     try { File.GetAttributes(dir); left = "still present: " + dir; }
                     catch (FileNotFoundException) { left = ""; }
                     catch (DirectoryNotFoundException) { left = ""; }
                     catch (Exception e) { left = "removal not confirmed: " + dir + " (" + e.GetType().Name + ": " + e.Message + ")"; }
                     return left.Length == 0;
                 };
+                Func<bool> remove = () => {
+                    try { Directory.Delete(dir, true); } catch (Exception) { }
+                    return look();
+                };
                 if (!remove()) { Retry(clock, retryMs, remove); }   // the first removal always runs, as it did before the retry
+                look();   // the report is the folder as it stands now, not as the last removal saw it (a pending delete can land later)
                 return left;
             });
         }
         // CI-FLAKE-KILLED-SUITE-CAPTURE-READ-1: opens each path (never reads it), with ReadAllText's own share mode, until none is refused for a
         // sharing or lock violation or boundMs has passed on a monotonic clock. Returns the paths still refused. Any other answer ends the
         // wait for that path, and the one read that follows reports it.
+        // The first open always runs, also when nothing is left of boundMs, so a returned path is one an open was refused on. That open, and
+        // an open that returns a few ms after the bound (its answer is used), lie inside the caller's grace and lose no text.
         public static Task<string[]> AwaitReadable(string[] paths, int boundMs) {
             var clock = Stopwatch.StartNew();   // before the task: time spent queued counts
             return Task.Run(() => {
@@ -639,7 +645,7 @@ function Initialize-BoundedCaptureIo {
                     });
                     return held.Count == 0;
                 };
-                if (clock.ElapsedMilliseconds < boundMs && !probe()) { Retry(clock, boundMs, probe); }
+                if (!probe()) { Retry(clock, boundMs, probe); }
                 return held.ToArray();
             });
         }
