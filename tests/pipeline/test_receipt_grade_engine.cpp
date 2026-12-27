@@ -1504,3 +1504,43 @@ TEST(ReceiptGradeEngine, TheGammaSurvivesAnUnchangedTransferText)
     ASSERT_EQ(std::string(), wrong);
     ASSERT_EQ(12, cells);
 }
+
+/* MCRAW-LOADED-MACRO-BRACKETS-1: an unset camera matrix (-1) resolves to 1 for every clip but a MotionCam clip, where it
+ * is 0, as in the player (MainWindow::setSliders). The class is set on an open clip of another kind and put back before
+ * any assertion; nothing is rendered while it is set. RED before the macro had outer brackets: 1 for the MotionCam class. */
+TEST(ReceiptGradeEngine, AnUnsetCameraMatrixFollowsTheClipKind)
+{
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE(openGraded(&fixture));
+    fixture.receipt().setTemperature(5200);
+    fixture.receipt().setTint(0);
+
+    fixture.receipt().setCamMatrixUsed(-1);
+    ReceiptGradeApplier::applyGrade(&fixture.receipt(), fixture.video(), fixture.processing());
+    ASSERT_EQ(1, (int)fixture.receipt().camMatrixUsed());
+    ASSERT_EQ(1, (int)processingGetUsedCamMatrix(fixture.processing()));
+
+    fixture.receipt().setCamMatrixUsed(-1);
+    const uint16_t savedClass = fixture.video()->MLVI.videoClass;
+    fixture.video()->MLVI.videoClass = (uint16_t)( savedClass | MLV_VIDEO_CLASS_FLAG_MCRAW );
+    ReceiptGradeApplier::applyGrade(&fixture.receipt(), fixture.video(), fixture.processing());
+    fixture.video()->MLVI.videoClass = savedClass;
+    ASSERT_EQ(0, (int)fixture.receipt().camMatrixUsed());
+    ASSERT_EQ(0, (int)processingGetUsedCamMatrix(fixture.processing()));
+}
+
+/* The macro behind the row above is one value inside a larger expression, with `?:` after it and with `!` before it.
+ * Both values go into one string, so a failure shows both. */
+TEST(ReceiptGradeEngine, TheMotionCamTestIsOneValueInAnExpression)
+{
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE(openGraded(&fixture));
+    mlvObject_t *v = fixture.video();
+    const uint16_t savedClass = v->MLVI.videoClass;
+    v->MLVI.videoClass = (uint16_t)( savedClass | MLV_VIDEO_CLASS_FLAG_MCRAW );
+    const int ternaryWithFlag = (isMcrawLoaded(v) ? 0 : 1);
+    v->MLVI.videoClass = savedClass;
+    const int notWithoutFlag = (!isMcrawLoaded(v) && 1);
+    ASSERT_EQ(std::string("ternary-with-flag=0 not-without-flag=1"),
+              "ternary-with-flag=" + std::to_string(ternaryWithFlag) + " not-without-flag=" + std::to_string(notWithoutFlag));
+}

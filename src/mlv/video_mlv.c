@@ -13631,6 +13631,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                     }
                 }
                 else if (walk_damage_since_vidf && !walk_last_vidf_valid && video_frames == 0
+                         && open_mode != MLV_OPEN_PREVIEW   /* a preview has one frame, and it must have a picture */
                          && video->VIDF.frameNumber >= 1 && video->VIDF.frameNumber <= 256
                          && video->MLVI.sourceFpsNom > 0 && video->MLVI.sourceFpsDenom > 0)
                 {

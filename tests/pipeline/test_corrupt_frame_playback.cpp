@@ -3479,3 +3479,87 @@ TEST(CorruptFramePlayback, R8_A3_OutOfOrderFramesGetPlaceholdersOnlyForLostFrame
     std::fprintf( stderr, "R8 A3 sweep points=%d failed=%d\n", points, failed );
     ASSERT_EQ( 0, failed );
 }
+
+namespace
+{
+
+// One preview open (Fast Open: one picture, frame 0), read and closed before anything is asserted.
+struct PreviewRead
+{
+    int code = -1;
+    int status = -1;
+    uint64_t hash = 0;
+    uint64_t frames = 0;
+    uint32_t firstSize = 0;
+};
+
+PreviewRead readPreview( const std::string &path )
+{
+    PreviewRead r;
+    char error[256] = { 0 };
+    mlvObject_t *video = initMlvObjectWithClip( const_cast<char *>( path.c_str() ), MLV_OPEN_PREVIEW, &r.code, error );
+    if( r.code == MLV_ERR_NONE )
+    {
+        r.status = corrupt_clip::decodedHash( video, 0, &r.hash );
+        r.frames = getMlvFrames( video );
+        r.firstSize = video->video_index[0].frame_size;
+    }
+    freeMlvObject( video );
+    std::fprintf( stderr, "preview code=%d decode=%d frames=%llu first_size=%u error=%s\n", r.code, r.status,
+                  (unsigned long long)r.frames, (unsigned)r.firstSize, error );
+    return r;
+}
+
+} // namespace
+
+// MCRAW-LOADED-MACRO-BRACKETS-1: a preview open of a clip whose first frame is lost shows the first good frame; it never
+// puts an entry without data in front of it. Compressed clip. RED before the leading fill was limited to a full open:
+// the decode of frame 0 failed.
+TEST(CorruptFramePlayback, PreviewOfACompressedClipWithALostFirstFrameShowsTheFirstGoodFrame)
+{
+    Workspace ws;
+    ASSERT_TRUE( ws.ready() );
+    const std::string path = ws.buildMany( Damage::C5_HeaderZeroed, { 0 }, "C5_0_preview" );
+    ASSERT_TRUE( !path.empty() );
+    const PreviewRead r = readPreview( path );
+    ASSERT_EQ( (int)MLV_ERR_NONE, r.code );
+    ASSERT_EQ( 0, r.status );
+    ASSERT_EQ( ws.cleanHashes()[1], r.hash );
+    ASSERT_EQ( (uint64_t)1, r.frames );
+    ASSERT_TRUE( r.firstSize != 0 );
+}
+
+// The same for an uncompressed clip. Before the card its picture was right only because the decoder's check for an entry
+// without data never ran (the entry carries the good frame's offset): the frame count is RED there, and with the macro
+// brackets alone the decode is RED.
+TEST(CorruptFramePlayback, PreviewOfAnUncompressedClipWithALostFirstFrameShowsTheFirstGoodFrame)
+{
+    Workspace ws;
+    ASSERT_TRUE( ws.ready() );
+    const std::string plain = ws.path( "plain_preview" );
+    {
+        MlvPipelineFixture clean;
+        ASSERT_TRUE( openDamaged( &clean, ws.cleanPath() ) );
+        ASSERT_TRUE( corrupt_clip::exportCopy( clean.video(), plain, MLV_DECOMPRESS ) );
+    }
+    uint64_t firstGood = 0;
+    {
+        MlvPipelineFixture full;
+        ASSERT_TRUE( openDamaged( &full, plain ) );
+        ASSERT_EQ( 0, isMlvCompressed( full.video() ) ? 1 : 0 );
+        ASSERT_EQ( 0, corrupt_clip::decodedHash( full.video(), 1, &firstGood ) );
+    }
+    std::vector<uint8_t> bytes;
+    ASSERT_TRUE( corrupt_clip::readFile( plain, &bytes ) );
+    const std::vector<corrupt_clip::VidfLoc> vidfs = corrupt_clip::walkVidf( bytes );
+    ASSERT_EQ( (size_t)16, vidfs.size() );
+    std::memset( bytes.data() + vidfs[0].block, 0, 16 );
+    const std::string damaged = ws.path( "plain_preview_C5_0" );
+    ASSERT_TRUE( corrupt_clip::writeFile( damaged, bytes, bytes.size() ) );
+
+    const PreviewRead r = readPreview( damaged );
+    ASSERT_EQ( (int)MLV_ERR_NONE, r.code );
+    ASSERT_EQ( 0, r.status );
+    ASSERT_EQ( firstGood, r.hash );
+    ASSERT_EQ( (uint64_t)1, r.frames );
+}

@@ -460,6 +460,43 @@ TEST(UpstreamSyncHardening, Jpeg2000ChannelTableIsRejectedBeforeAnyDecode)
 #endif
 }
 
+/* MCRAW-LOADED-MACRO-BRACKETS-1: an index entry without data (frame_size 0, a frame whose block was lost) is refused by
+ * the decoder and the frame is BAD, though the file still holds a readable frame at the entry's offset. The control is
+ * the same file with its index untouched. RED while isMcrawLoaded had no outer brackets: the check never ran and the
+ * call returned 0. */
+TEST(UpstreamSyncHardening, AnIndexEntryWithoutDataIsRefused)
+{
+    QTemporaryDir temporary;
+    ASSERT_TRUE(temporary.isValid());
+
+    QByteArray payload(static_cast<int>(kSyntheticPackedSize), '\x00');
+    for (int i = 0; i < payload.size(); ++i) payload[i] = static_cast<char>(i + 1);
+    QByteArray bytes = syntheticMlviBlock(MLV_VIDEO_CLASS_RAW, 1u);
+    bytes.append(syntheticRawiBlock(static_cast<uint16_t>(kSyntheticWidth),
+                                    static_cast<uint16_t>(kSyntheticHeight),
+                                    kSyntheticBitdepth));
+    bytes.append(syntheticVidfBlock(payload, 0u));
+    const QString path = temporary.filePath("index-entry-without-data.testclip");
+    ASSERT_TRUE(writeSyntheticClip(path, bytes));
+
+    std::vector<uint16_t> frame(static_cast<std::size_t>(kSyntheticWidth) * kSyntheticHeight,
+                                static_cast<uint16_t>(0));
+    {
+        SyntheticClip control(path, MLV_OPEN_PREVIEW);
+        ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), control.err());
+        ASSERT_EQ(kSyntheticPackedSize, control.indexedFrameSize(0));
+        ASSERT_EQ(0, getMlvRawFrameUint16Uncached(control.video(), 0, frame.data()));
+        ASSERT_EQ(0, mlvFrameIsKnownBad(control.video(), 0));
+    }
+
+    SyntheticClip clip(path, MLV_OPEN_PREVIEW);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    clip.video()->video_index[0].frame_size = 0;
+    ASSERT_NE(0, getMlvRawFrameUint16Uncached(clip.video(), 0, frame.data()));
+    ASSERT_EQ(1, mlvFrameIsKnownBad(clip.video(), 0));
+    ASSERT_EQ(static_cast<int64_t>(1), static_cast<int64_t>(mlvBadFrameCount(clip.video())));
+}
+
 /* Item 2(d): both compressed MLV export branches must decode through the
  * codec-neutral reader. isMlvCompressed() admits JPEG2000 as well as LJ92, so
  * calling the LJ92-only dng_decompress_image() there fails (or corrupts) every
