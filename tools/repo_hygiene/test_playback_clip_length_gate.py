@@ -2107,6 +2107,35 @@ class LogRecordBodyParityTests(unittest.TestCase):
             self.assertRegex(convert, rf"\${name} = if \(\${name}Line\) {{ Convert-PlaybackLogLineToReadableObject \${name}Line }} else {{ \$null }}")
         self.assertIn("Convert-PlaybackLogLineToReadableObject $_", src_slice(RUNNER.read_text(encoding="utf-8"), "$glProbeObjects = ", "$glProbeActiveObjects"))
 
+    def test_current_grade_requires_matching_preplay_evidence(self) -> None:
+        src = RUNNER.read_text(encoding="utf-8")
+        grade = "interaction_trace event=look_assist.grade.applied frame=0 flavor=classic fallback=0 exp=380 temp=6370 tint=18 keyframes=0"
+        settle = "interaction_trace event=gui_smoke.look_assist_settle enabled=1 diagnostics_valid=1 wait_ms=13418 position=0 scene=night"
+        visual = ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 look_assist_diagnostics_valid=1 "
+                  "look_assist_scene=night exposure=380 temperature=6370 tint=18")
+        play = "interaction_trace event=play.toggled.begin checked=1"
+        rows = [[grade, settle, visual, play], [settle, visual, play],
+                [settle, visual, play, grade], [settle, grade, visual, play],
+                [grade, settle, visual.replace("6370", "6000"), play],
+                [grade, settle.replace("valid=1", "valid=0"), visual, play],
+                [grade + " (C:/b/M.cpp:", settle, visual, play],
+                [grade, grade.replace("tint=18", "tint=19"), settle, visual, play],
+                [grade.replace("exp=380", "exp=379"), settle, visual, play],
+                [grade, settle, visual.replace("scene=night", "scene=day"), play],
+                ["interaction_trace event=look_assist.apply.result scene=night",
+                 grade.replace("exp=380", "exp=379"), settle, visual, play],
+                [grade.replace("fallback=0", "fallback=1"), settle, visual, play]]
+        got = _pwsh(
+            f". {_q(GATE)}; $ErrorActionPreference='Stop'; "
+            f"$cases = ConvertFrom-Json {_q(json.dumps(rows))}; "
+            "foreach ($recentLines in $cases) {\n"
+            + src_slice(src, "$lookAssistSettleLine = ", "$playbackPolicyLine = ")
+            + src_slice(src, "$lookAssistSettle = if", "$playbackPolicy = if")
+            + src_slice(src, "$lookAssistApplied =", "$scaleRequestStart =")
+            + "Write-Output ([int]$lookAssistApplied)\n}")
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual(got.stdout.split(), ["1"] + ["0"] * 10 + ["1"])
+
     def test_red_b2_an_unreadable_look_assist_record_sets_no_positive_flag(self) -> None:
         """sol r1 B2, its inputs: an unreadable auto_wb_async_applied / safety_fallback line set applied=true; an unreadable visual_state passed
         -DisableLookAssist."""

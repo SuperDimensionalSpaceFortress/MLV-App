@@ -2381,6 +2381,30 @@ $lookAssistApply = if ($lookAssistApplyLine) { Convert-PlaybackLogLineToReadable
 $lookAssistAsyncApply = if ($lookAssistAsyncApplyLine) { Convert-PlaybackLogLineToReadableObject $lookAssistAsyncApplyLine } else { $null }
 $lookAssistSafetyFallback = if ($lookAssistSafetyFallbackLine) { Convert-PlaybackLogLineToReadableObject $lookAssistSafetyFallbackLine } else { $null }
 $visualState = if ($visualStateLine) { Convert-PlaybackLogLineToReadableObject $visualStateLine } else { $null }
+# A unified grade is evidence only for the matching settled state before Play.
+# Do not credit a reapply during playback or reuse an earlier successful grade.
+$lookAssistGrade = $null
+$gradeMatched = $false
+$beforePlay = @($safetyScanLines)
+$gradeLine = $beforePlay | Where-Object { $_ -like "*event=look_assist.grade.applied*" } | Select-Object -Last 1
+if ($gradeLine -and $lookAssistSettle -and $visualState) {
+    $grade = Convert-PlaybackLogLineToReadableObject $gradeLine
+    $settledAt = [array]::LastIndexOf($beforePlay, $lookAssistSettleLine)
+    $gradeMatched = $null -ne $grade -and
+        [array]::LastIndexOf($beforePlay, $gradeLine) -lt $settledAt -and
+        $settledAt -lt [array]::LastIndexOf($beforePlay, $visualStateLine) -and
+        $grade.event -ceq 'look_assist.grade.applied' -and
+        $grade.frame -is [long] -and $grade.frame -ge 0 -and
+        -not [string]::IsNullOrWhiteSpace($grade.flavor) -and
+        $grade.fallback -is [long] -and $grade.fallback -in 0,1 -and
+        $grade.exp -is [long] -and $visualState.exposure -is [long] -and $grade.exp -eq $visualState.exposure -and
+        $grade.temp -is [long] -and $visualState.temperature -is [long] -and $grade.temp -eq $visualState.temperature -and
+        $grade.tint -is [long] -and $visualState.tint -is [long] -and $grade.tint -eq $visualState.tint -and
+        $visualState.look_assist_enabled -eq 1 -and $visualState.look_assist_diagnostics_valid -eq 1 -and
+        -not [string]::IsNullOrWhiteSpace($lookAssistSettle.scene) -and
+        $visualState.look_assist_scene -ceq $lookAssistSettle.scene
+    if ($gradeMatched) { $lookAssistGrade = $grade }
+}
 $playbackPolicy = if ($playbackPolicyLine) { Convert-PlaybackLogLineToObject $playbackPolicyLine } else { $null }
 $cpuSettle = if ($cpuSettleLine) { Convert-PlaybackLogLineToObject $cpuSettleLine } else { $null }
 $clipLifecycleStress = if ($clipLifecycleStressLine) { Convert-PlaybackLogLineToObject $clipLifecycleStressLine } else { $null }
@@ -2500,12 +2524,12 @@ $lookAssistApplied =
     ($null -ne $lookAssistSettle) -and
     ($lookAssistSettle.enabled -eq 1) -and
     ($lookAssistSettle.diagnostics_valid -eq 1) -and
-    ( ( ($null -ne $lookAssistApply) -and
+    ( $gradeMatched -or (-not $gradeLine -and ( ( ($null -ne $lookAssistApply) -and
         (-not [string]::IsNullOrWhiteSpace([string]$lookAssistApply.scene)) ) -or
       ( ($null -ne $lookAssistAsyncApply) -and
         (-not [string]::IsNullOrWhiteSpace([string]$lookAssistSettle.scene)) ) -or
       ( ($null -ne $lookAssistSafetyFallback) -and
-        (-not [string]::IsNullOrWhiteSpace([string]$lookAssistSettle.scene)) ) )
+        (-not [string]::IsNullOrWhiteSpace([string]$lookAssistSettle.scene)) ) )) )
 
 $scaleRequestStart = Get-ObjectPropertyValue $playbackStart "scale_request"
 $scaleRequestLast = Get-ObjectPropertyValue $playbackSummary "scale_request_last"
@@ -2984,7 +3008,8 @@ $result = [pscustomobject]@{
             applied = [bool]$lookAssistApplied
             asyncApplied = [bool]($null -ne $lookAssistAsyncApply)
             asyncDecision = Get-ObjectPropertyValue $lookAssistAsyncApply "decision"
-            safetyFallback = [bool]($null -ne $lookAssistSafetyFallback)
+            gradeApplied = $lookAssistGrade
+            safetyFallback = if ($gradeMatched) { [bool]$lookAssistGrade.fallback } else { $null -ne $lookAssistSafetyFallback }
             safetyWarning = Get-ObjectPropertyValue $lookAssistSafetyFallback "warning"
             safetyDecision = Get-ObjectPropertyValue $lookAssistSafetyFallback "decision"
             safetyFrame = Get-ObjectPropertyValue $lookAssistSafetyFallback "frame"
@@ -3154,6 +3179,7 @@ $result = [pscustomobject]@{
         dualIsoMixChromaSummary = $dualIsoMixChromaSummary
         lookAssistSettle = $lookAssistSettle
         lookAssistApply = $lookAssistApply
+        lookAssistGrade = $lookAssistGrade
         lookAssistSafetyFallback = $lookAssistSafetyFallback
         visualState = $visualState
         playbackPolicy = $playbackPolicy
