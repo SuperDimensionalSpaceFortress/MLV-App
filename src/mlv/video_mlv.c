@@ -13404,6 +13404,12 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
         uint64_t file_size = file_get_pos(video->file[i]);
         if ( !file_size )
         {
+            if ( i > 0 )
+            {
+                /* Skip empty/stub trailing companion chunks (e.g. 0-byte .M00) rather than aborting the whole clip. */
+                DEBUG( printf("\nSkipping zero byte companion chunk %d: %s\n", i, video->path); )
+                continue;
+            }
             sprintf(error_message, "Zero byte size file:  %s", video->path);
             DEBUG( printf("\n%s\n", error_message); )
             --video->filenum;
