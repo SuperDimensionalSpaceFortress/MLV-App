@@ -82,8 +82,8 @@ param(
     [int]$ReceiptGiveUpReads = 200,           # a receipt that still does not parse after this many reads ends the window (never skipped)
     [double]$WindowClaimDelaySeconds = 0,     # test seam: pause between the unused-directory check and the claim, to make the race certain
     [double]$PostSwitchDelaySeconds = 0,      # test seam: pause right after a switch write (a descheduled driver)
-    [switch]$ReportSwitchRefusals,            # test seam: one stderr line, stamped, for each switch rewrite attempt that was refused
-    [double]$DiskProbeBytes = -1              # test seam: C: available bytes (>= 0 replaces the drive query)
+    [double]$DiskProbeBytes = -1,             # test seam: C: available bytes (>= 0 replaces the drive query)
+    [string]$SwitchAttemptsFile = ''          # test seam: one json line per switch rewrite attempt, appended once after its retry loop; empty = off
 )
 
 $ErrorActionPreference = 'Stop'
@@ -294,23 +294,51 @@ function Set-Switch([string]$State, [int]$Count, [int]$Block) {
     $lastError = $null
     $giveUp = [DateTime]::UtcNow.AddSeconds($SwitchRetrySeconds)
     $jitter = New-Object System.Random
-    while ($true) {
-        if ($State -cne 'REVERTED' -and $Block -ge 0 -and $script:blockSec -gt 0) {
-            $dueNow = [int][Math]::Floor(([DateTime]::UtcNow - $script:windowStart).TotalSeconds / $script:blockSec)
-            if ($dueNow -gt $Block) { $Block = $dueNow; $State = if ($Block % 2 -eq 0) { 'A' } else { 'B' }; $Count = if ($State -ceq 'B') { 2 } else { 1 } }
+    # test seam: the attempts stay in memory while the loop runs (no diagnostic I/O may spend the retry budget) and are written after it
+    $attempts = if ($SwitchAttemptsFile) { New-Object System.Collections.Generic.List[object] } else { $null }
+    try {
+        while ($true) {
+            $dueRead = $null
+            if ($State -cne 'REVERTED' -and $Block -ge 0 -and $script:blockSec -gt 0) {
+                $dueRead = [DateTime]::UtcNow
+                $dueNow = [int][Math]::Floor(($dueRead - $script:windowStart).TotalSeconds / $script:blockSec)
+                if ($dueNow -gt $Block) { $Block = $dueNow; $State = if ($Block % 2 -eq 0) { 'A' } else { 'B' }; $Count = if ($State -ceq 'B') { 2 } else { 1 } }
+            }
+            $script:appliedBlock = $Block; $script:appliedState = $State; $script:appliedCount = $Count
+            $script:switchAttemptStart = [DateTime]::UtcNow    # the start of the attempt that finally lands is the block's real start (adversary r4 A1)
+            try {
+                Write-AtomicText $SwitchPath (New-SwitchText $State $Count $Block)
+                if ($null -ne $attempts) { $attempts.Add(@{ due = $dueRead; block = $Block; state = $State; start = $script:switchAttemptStart; refused = $null }) }
+                return
+            }
+            catch {
+                $lastError = $_
+                if ($null -ne $attempts) { $attempts.Add(@{ due = $dueRead; block = $Block; state = $State; start = $script:switchAttemptStart; refused = [DateTime]::UtcNow }) }
+            }
+            # r6 (c), the A6 rule: a retry may not START after the budget minus its maximum jitter (40 ms), so no attempt starts past the budget
+            if (-not (Test-HeavySlotAbRetryMayStart -Now ([DateTime]::UtcNow) -GiveUp $giveUp -MaxJitterMs 40)) { break }
+            Start-Sleep -Milliseconds (10 + $jitter.Next(0, 30))
+            # r9 B3: the sleep is a request, not a bound (the host may resume this thread late). The prediction above is made BEFORE the sleep, so
+            # the clock is read again AFTER it: an attempt whose start is already past the shared deadline is never made.
+            if (-not (Test-HeavySlotAbRetryMayStart -Now ([DateTime]::UtcNow) -GiveUp $giveUp -MaxJitterMs 0)) { break }
         }
-        $script:appliedBlock = $Block; $script:appliedState = $State; $script:appliedCount = $Count
-        $script:switchAttemptStart = [DateTime]::UtcNow    # the start of the attempt that finally lands is the block's real start (adversary r4 A1)
-        try { Write-AtomicText $SwitchPath (New-SwitchText $State $Count $Block); return }
-        catch { $lastError = $_; if ($ReportSwitchRefusals) { [Console]::Error.WriteLine('AB_SWITCH_REFUSED utc=' + (Get-IsoUtc ([DateTime]::UtcNow))) } }
-        # r6 (c), the A6 rule: a retry may not START after the budget minus its maximum jitter (40 ms), so no attempt starts past the budget
-        if (-not (Test-HeavySlotAbRetryMayStart -Now ([DateTime]::UtcNow) -GiveUp $giveUp -MaxJitterMs 40)) { break }
-        Start-Sleep -Milliseconds (10 + $jitter.Next(0, 30))
-        # r9 B3: the sleep is a request, not a bound (the host may resume this thread late). The prediction above is made BEFORE the sleep, so
-        # the clock is read again AFTER it: an attempt whose start is already past the shared deadline is never made.
-        if (-not (Test-HeavySlotAbRetryMayStart -Now ([DateTime]::UtcNow) -GiveUp $giveUp -MaxJitterMs 0)) { break }
+        throw $lastError
     }
-    throw $lastError
+    finally {
+        if ($null -ne $attempts -and $attempts.Count -gt 0) {
+            # a failed diagnostic write is swallowed: it changes no verdict, exit code or receipt
+            try {
+                $lines = foreach ($a in $attempts) {
+                    [ordered]@{
+                        dueUtc = $(if ($null -ne $a.due) { Get-IsoUtc $a.due } else { $null }); block = $a.block; state = $a.state
+                        startUtc = (Get-IsoUtc $a.start); refusedUtc = $(if ($null -ne $a.refused) { Get-IsoUtc $a.refused } else { $null })
+                    } | ConvertTo-Json -Compress
+                }
+                Write-HeavySlotAbFile -Path $SwitchAttemptsFile -Text ((@($lines) -join "`n") + "`n") -Append
+            }
+            catch { }
+        }
+    }
 }
 
 function Get-FullPathSafe([string]$p) { try { return (Resolve-HeavySlotAbRealPath $p) } catch { return $p } }
@@ -482,11 +510,17 @@ if (-not $createdNew) { Write-Refused 'driver-running' }
 # (adversary r2 A7): a SwitchPath pointed into the HeavySlot dir would overwrite heavy-slot itself.
 $readOnlyInputs = @($HeavySlotDir, $FastSuitesPath, $CoreTempFeed, $MemoryProbeFile, $EventProbeFile, $DiskProbeFile) | Where-Object { $_ }
 foreach ($ro in $readOnlyInputs) {
-    foreach ($w in @($SwitchPath, ($SwitchPath + '.lock'), ($SwitchPath + '.tmp'), $WindowDir)) {
+    foreach ($w in @($SwitchPath, ($SwitchPath + '.lock'), ($SwitchPath + '.tmp'), $WindowDir, $SwitchAttemptsFile | Where-Object { $_ })) {
         if (Test-PathInside $w $ro) { Write-Refused "path-overlap ($w is, or lies under, the read-only input $ro)" }
     }
 }
 if (Test-PathInside $SwitchPath $WindowDir) { Write-Refused "path-overlap (the switch $SwitchPath lies under the window dir $WindowDir)" }
+# the attempts file is APPENDED to: it may not be the switch or its lock / temp name, or lie in the window dir (it would corrupt them)
+if ($SwitchAttemptsFile) {
+    foreach ($w in @($SwitchPath, ($SwitchPath + '.lock'), ($SwitchPath + '.tmp'), $WindowDir)) {
+        if (Test-PathInside $SwitchAttemptsFile $w) { Write-Refused "path-overlap (the attempts file $SwitchAttemptsFile is, or lies under, $w)" }
+    }
+}
 
 # ONE live driver per SWITCH, whatever -MutexName says: an exclusive lock file beside the switch is held for the life of the process
 # (adversary r2 A10). It is never removed; a refusal leaves it as an empty file.
