@@ -4745,6 +4745,16 @@
       ]
     },
     {
+      "path": "platform/qt/LookAssistLifecyclePolicy.h",
+      "anchor": "if ( leftMs <= 0 ) return - 1 ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-DYNAMIC-1 r54: calibrationReadDelayMs permits no read of the RAW state once no whole millisecond of the monotonic bound of the Dual ISO auto-calibration wait is left; deadline control, never proof that a read or a calibration ran.",
+      "lines": [
+        460
+      ]
+    },
+    {
       "path": "platform/qt/MainWindow.cpp",
       "anchor": "if ( leftMs <= 0 )",
       "class": "not_run_proof_structural",
