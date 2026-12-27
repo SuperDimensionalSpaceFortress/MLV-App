@@ -483,6 +483,51 @@ inline bool applyDynamicClick( bool regradeNeeded, bool dynamicOn, RenderIdle re
     return true;
 }
 
+// What such a click can have to wait for. Work that is queued counts like work that runs, because its thread can take it at any moment.
+// All of it is asked for by the window's thread alone, which the click holds, so nothing new comes between the last look and the change.
+struct DynamicClickWork
+{
+    bool render = false;       // a render or a warm-up run
+    bool warmQueued = false;   // a warm-up run that nobody has taken yet
+    bool prep = false;         // the preparation of a frame for the screen
+    bool prepQueued = false;
+    bool analysis = false;     // an analysis of the initial look on a thread of its own; only a new grade waits for those
+
+    bool busy( bool regradeNeeded ) const
+    {
+        return render || warmQueued || prep || prepQueued || ( regradeNeeded && analysis );
+    }
+};
+
+// Everything that such a click waits for, before it changes anything: true once nothing is left, never at the limit or later. lastWait is
+// the window's own wait, which also lets go of the prefetch. It finds nothing running, but takes a while, so the work and the clock are
+// looked at once more after it.
+template<class ElapsedMs, class SleepMs, class Work, class LastWait>
+inline bool waitForDynamicClick( int boundMs, bool regradeNeeded, ElapsedMs elapsedMs, SleepMs sleepMs, Work work, LastWait lastWait, int *waitedMs )
+{
+    bool waited = false;
+    for( ;; )
+    {
+        const bool busy = work().busy( regradeNeeded );
+        const qint64 now = elapsedMs();
+        *waitedMs = static_cast<int>( now );
+        if( now >= boundMs ) return false;
+        if( !busy && waited ) return true;
+        if( busy ) sleepMs( static_cast<int>( qMin( qint64( 4 ), boundMs - now ) ) );
+        else lastWait();
+        waited = !busy;
+    }
+}
+
+// The sliders have become the baseline, and no grade is on them yet: pending until one lands. A file that was saved in that state holds no
+// baseline, so opening it comes here too, and a second save says the same as the first.
+template<class Receipt>
+inline void baselineCaptured( Receipt &r )
+{
+    r.setLookAssistBaselineValid( true );
+    r.setLookAssistRegradePending( true );
+}
+
 // What a session file holds for a receipt. A click that makes a grade again puts the baseline on the sliders first. Until the new
 // grade lands, a stored baseline would make the file read as a graded one, so it says that there is none: when it is opened, those
 // sliders are the baseline and the clip is graded. At any other moment, or with a slider moved since, the receipt goes in as it is.

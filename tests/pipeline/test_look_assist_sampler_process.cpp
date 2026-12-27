@@ -1163,6 +1163,28 @@ TEST(LookAssistSamplerProcess, EachFailedChildFallsBackExactlyOnce)
     assertFellBackOnce(runArm(refused, childFor(path)), reference, "request_rejected", 0);
 }
 
+// A stream that is complete in itself, with a valid and fully measured reply, and a total that is not the one of the schedule: one
+// sample, where the player asked for the cut 0 to 2. The same child with its own records is taken, so nothing but the total is wrong.
+TEST(LookAssistSamplerProcess, AReplyWithAnotherTotalThanTheScheduleIsRefused)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const Sampler::Job job = clipJob(path, 2, 1);
+    const Arm reference = runArm(job, {});
+    ASSERT_TRUE(reference.result.success);
+    ASSERT_TRUE(!reference.progress.empty() && reference.progress.back().second > 1);
+
+    const Arm honest = runArm(job, childFor(path), "own total");
+    ASSERT_EQ(std::string("none"), honest.result.fallback.toStdString());
+    ASSERT_TRUE(honest.result.success && honest.result.sampledInChild);
+    ASSERT_TRUE(honest.progress == reference.progress);
+    ASSERT_TRUE(honest.result.curve.keyframes == reference.result.curve.keyframes);
+
+    const Arm lying = runArm(job, childFor(path), "one of one");
+    assertFellBackOnce(lying, reference, "bad_reply", 1, 1);
+    ASSERT_TRUE(lying.progress.front() == std::make_pair(1, 1));
+}
+
 TEST(LookAssistSamplerProcess, AChangedClipFallsBackExactlyOnce)
 {
     const QString fixture = tinyClip();
@@ -2757,6 +2779,25 @@ TEST(LookAssistSamplerProcess, ManualFallbackEstimatePublishesWithoutCertifying)
     ASSERT_FALSE(Sampler::shouldPublishSampledCurve(false, false, varying));
 }
 
+// The child's side by hand: the real sampler and its real reply. oneOfOne: in place of its records, one that says it is all of them.
+int replyByHand(QCoreApplication &app, bool oneOfOne)
+{
+    const int pipe = _dup(_fileno(stderr));   // the decoder writes to stderr too
+    if (pipe < 0 || !std::freopen("NUL", "w", stderr)) return 16;
+    _setmode(pipe, _O_BINARY);
+    _setmode(_fileno(stdin), _O_BINARY);
+    QFile input;
+    if (!input.open(stdin, QIODevice::ReadOnly)) return 17;
+    const QByteArray packet = input.readAll();
+    QByteArray records;
+    const QByteArray response = DynamicLookAssistWorker::sample(
+        app, packet, app.arguments().at(2), Source::fingerprint, sampleXml,
+        [&records](int completed, int total) { records += Frames::progress(completed, total); });
+    if (response.isEmpty()) return 18;
+    const QByteArray stream = (oneOfOne ? Frames::progress(1, 1) : records) + Frames::reply(response);
+    return _write(pipe, stream.constData(), unsigned(stream.size())) == stream.size() ? 0 : 19;
+}
+
 int lookAssistSamplerTestChild(int argc, char **argv)
 {
     if (argc == 3 && qstrcmp(argv[1], testPlayerOption) == 0) return samplerTestPlayer(argc, argv);
@@ -2779,6 +2820,7 @@ int lookAssistSamplerTestChild(int argc, char **argv)
     // From here on as in MLVApp's main().
     if (argc != 3 || !Process::useChildSettings()) return 14;
     QCoreApplication app(argc, argv);
+    if (mode == "own total" || mode == "one of one") return replyByHand(app, mode == "one of one");
     const auto parts = mode == "written" ? writtenDuringSampling
         : mode == "segment" ? segmentDuringSampling
         : mode == "nomap" ? fingerprintWithNoMapInReach
