@@ -97,6 +97,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_pre_dualiso_telemetry_reset_wiring.cpp \
     $$REPO_ROOT/tests/console/test_llrawproc_residual_telemetry_wiring.cpp \
     $$REPO_ROOT/tests/console/test_export_render_pipe_timing_wiring.cpp \
+    $$REPO_ROOT/tests/console/test_avir_scale_pool_reuse.cpp \
     $$REPO_ROOT/tests/console/test_dualiso_gpu_split_telemetry_wiring.cpp \
     $$REPO_ROOT/tests/console/test_debayered16_recon_provenance_wiring.cpp \
     $$REPO_ROOT/tests/console/test_debayered16_honour_scale_wiring.cpp \

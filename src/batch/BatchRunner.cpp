@@ -33,12 +33,12 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QStorageInfo>
-#include <memory>
 #include <QList>
 #include <QCryptographicHash>
 #include <QLockFile>
 #include <QStandardPaths>
 
+#include <memory>
 #include <set>
 #include <vector>
 
@@ -1521,6 +1521,8 @@ int BatchRunner::exportRenderedVideoFile(
                                          scaledBuffer,
                                          outWidth, outHeight,
                                          3, 0, &scalingVars );
+            /* export_scale holds the resize call only. The pool's threads start before the loop and join when this
+             * function returns, so its figures cannot be compared with a build that made a pool per frame. */
             stageTiming.note( MLV_STAGE_EXPORT_SCALE, frameIndex, scaleStart );
         }
 
