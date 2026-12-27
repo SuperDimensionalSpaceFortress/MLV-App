@@ -44,8 +44,17 @@ public static class VenueLegSpecNative {
     // r2 adversary pass 2 A4: the read also answers the file identity of the handle it read through, so the caller protects the identity whose bytes it judged (a file renamed
     // aside and replaced between the read and the census is still protected).
     public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error, out string identity) {
-        bytes = null; error = null; identity = null;
+        int started;
+        return ReadWithin(path, delayMs, timeoutMs, notAfterTicks, out bytes, out error, out identity, out started);
+    }
+    // VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r8 (sol r7 B1): the read also answers how far its worker got (started): 0 = never LAUNCHED (no bound, or the absolute end
+    // already reached at entry: nothing was opened); 1 = launched and given up on while it still ran (a read may still be held on the share); 2 = launched and SETTLED (the
+    // task finished, answered or threw, before the caller looked: nothing is left running). A caller types a TIMEOUT with 0 or 2 as no room / an answer after the end, and
+    // only one with 1 as a read given up on with the input's location unknown (r8 pass 17 A5: a task that finished just before a suspended caller's post-wait check).
+    public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error, out string identity, out int started) {
+        bytes = null; error = null; identity = null; started = 0;
         if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
+        started = 1;
         // r1 adversary pass 3 A1: the read itself starts only before the absolute end (checked again after the seam's sleep), and the wait is the shorter of the bound and what is
         // left before the absolute end, so a caller descheduled after computing its bound never waits a stale interval past it
         // r2 adversary A4: ONE bound, fixed at entry. The worker starts no read past it and gives up an answer that arrived after it (it throws instead of returning), so a caller
@@ -74,8 +83,11 @@ public static class VenueLegSpecNative {
                 return new object[] { ms.ToArray(), key };
             }
         });
-        try { if (!b.WaitFor(t)) { return 2; } }
-        catch (AggregateException e) { if (b.Over() || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
+        // r8 pass 18 (adversary-27b57bac.json A2): WaitFor reads its end before it looks at the task again, so a task that finished while a descheduled caller slept is
+        // settled, not running (a task that finishes after this look stays running: the fail-closed side)
+        try { if (!b.WaitFor(t)) { if (t.IsCompleted) { started = 2; } return 2; } }
+        catch (AggregateException e) { started = 2; if (b.Over() || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
+        started = 2;
         if (b.Over()) { return 2; }
         bytes = (byte[])t.Result[0]; identity = (string)t.Result[1];
         return 0;
@@ -91,13 +103,18 @@ public static class VenueLegSpecNative {
         public Bound(int timeoutMs, long notAfterTicks) { capMs = timeoutMs; notAfter = notAfterTicks; }
         public bool Over() {
             if (expired) { return true; }
-            if (sw.ElapsedMilliseconds >= capMs || Past(notAfter)) { expired = true; return true; }
+            // VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (carried 96dd23d2-A7 sibling): the wall clock is looked up FIRST and the stopwatch read after it, so a lookup that
+            // stalls past the cap is on that read (read first, a stale "inside the cap" let an answer seen after it be taken)
+            if (Past(notAfter) || sw.ElapsedMilliseconds >= capMs) { expired = true; return true; }
             return false;
         }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
         public int LeftMs() {
-            long left = capMs - sw.ElapsedMilliseconds;
-            if (notAfter > 0) { left = Math.Min(left, (notAfter - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond); }
+            // r1 pass 21 (adversary-8b56285d.json A7, the Over() class): the wall clock is looked up FIRST and the stopwatch read after it, so a lookup that stalls past the cap is
+            // on that read (a cap remainder read before it was a stale wait granted after the monotonic end)
+            long utcLeft = long.MaxValue;
+            if (notAfter > 0) { utcLeft = (notAfter - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond; }
+            long left = Math.Min(capMs - sw.ElapsedMilliseconds, utcLeft);
             return (int)Math.Max(0L, Math.Min((long)int.MaxValue, left));
         }
         // r4 (adversary pass 6 A5): one Task.Wait(LeftMs()) sampled the wall clock once, so a clock step across the absolute end left the caller waiting for the rest of the

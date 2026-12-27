@@ -360,6 +360,18 @@ function Resolve-DvNativeResult {
     $Real
 }
 
+function Test-DvGateOpen {
+    # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 pass 21 (adversary-8b56285d.json A9): Start-DvGitInJob's -BeforeResume answers "go" only as exactly one boolean $true; any other
+    # output (a stray line beside a $false, two values, nothing, a throw) is a refusal. [bool] of a two-element array is $true. No parameter type here: this file is a splice
+    # source (see Start-DvGitInJob's r3 note), so the gate is invoked as the caller already type-checked it.
+    param([Parameter(Mandatory)]$Gate)
+    # the @() outside: an assignment from a try statement unrolls a one-element array (StrictMode then has no .Count on it). r1 pass 22 (adversary-3fe67d32.json A1): a gate
+    # that THROWS is closed, whatever it wrote before the throw ({ $true; throw } kept its $true)
+    $threw = $false
+    $answer = @(try { & $Gate } catch { $threw = $true })
+    (-not $threw) -and ($answer.Count -eq 1) -and ($answer[0] -is [bool]) -and $answer[0]
+}
+
 function Start-DvGitInJob {
     # CI-FLAKE-DV-GIT-PIPE-STRAGGLER-KILL-1: start $Psi's program SUSPENDED, put it in $Job, then resume it, so that nothing git starts can
     # ever be outside the job. Process.Start then AssignProcessToJobObject left a window (measured: 20 ms was enough on an idle host, and
@@ -388,8 +400,14 @@ function Start-DvGitInJob {
     # r3: -BeforeResume carries no type constraint, and its type is checked by its full name below (a value of any other type is refused, never invoked): this file is a splice source,
     # and an engine type named anywhere in it (the scriptblock type) makes attr3_publish_write_scan.ps1 read every computed member (`.$Backend`) as able to reach the session, so its
     # extractor calls become unproven-binding and no spliced body is enumerated (test_attr3_spliced_body_scan.py SplicedBodyScanOnRealSourcesTests).
-    param([Parameter(Mandatory)]$Native, [Parameter(Mandatory)][IntPtr]$Job, [Parameter(Mandatory)]$Psi, $BeforeResume)
+    # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (adversary-56480148.json A1): -BeforeResume is asked ALSO immediately before CreateProcessW, after every preparation step
+    # (pipes, command line, environment block), so a cutoff that passed while this function prepared creates no child at all: @{ Failure = 'DV_GIT_CREATE_REFUSED'; Detail } with
+    # NOTHING created and nothing left open (the one typed failure with no child; the caller must not start another process either). Only the CreateProcessW call itself now lies
+    # between that read and the creation. -CleanupWaitMs (default 5000, the old fixed wait) bounds the failure cleanup's wait for the terminated child, so a refused start's cleanup
+    # stays inside the caller's own cleanup budget.
+    param([Parameter(Mandatory)]$Native, [Parameter(Mandatory)][IntPtr]$Job, [Parameter(Mandatory)]$Psi, $BeforeResume, [ValidateRange(0, 60000)][int]$CleanupWaitMs = 5000)
     if ([IntPtr]::Size -ne 8) { return $null }
+    if ($null -ne $BeforeResume -and $BeforeResume.GetType().FullName -cne 'System.Management.Automation.ScriptBlock') { return [pscustomobject]@{ Failure = 'DV_GIT_CREATE_REFUSED'; Detail = 'the resume check is not a script block' } }
     $m = [Runtime.InteropServices.Marshal]
     $handles = [Collections.Generic.List[IntPtr]]::new()   # every raw handle still ours to close
     $mem = [Collections.Generic.List[IntPtr]]::new()
@@ -423,6 +441,9 @@ function Start-DvGitInJob {
         $envText = (($keys | ForEach-Object { $_ + '=' + $Psi.Environment[$_] }) -join "`0") + "`0`0"
         $cmdPtr = $m::StringToHGlobalUni($cmd); $mem.Add($cmdPtr)
         $envPtr = $m::StringToHGlobalUni($envText); $mem.Add($envPtr)
+        # r1 (adversary-56480148.json A1): the caller's cutoff read last, right before the creation (nothing created yet: the catch below returns the typed refusal)
+        # r1 pass 21 (adversary-8b56285d.json A9): an answer is "go" only when it is exactly one boolean $true (Test-DvGateOpen): a refusal beside a stray output line is a refusal
+        if ($null -ne $BeforeResume) { $step = 'DV_GIT_CREATE_REFUSED'; if (-not (Test-DvGateOpen $BeforeResume)) { throw 'the caller refused the creation' }; $step = 'DV_GIT_START_FAILED' }
         # CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, the parent's current directory, handles inherited (as Process.Start does).
         if (-not (Resolve-DvNativeResult 'CreateProcessW' $(if (Test-DvNativeSkipped 'CreateProcessW') { $false } else { $Native::CreateProcessW([IntPtr]::Zero, $cmdPtr, [IntPtr]::Zero, [IntPtr]::Zero, $true, [uint32](0x4 -bor 0x400 -bor 0x08000000), $envPtr, [IntPtr]::Zero, $si, $pi) }))) { throw 'CreateProcessW failed' }
         $suspendedProcess = $m::ReadIntPtr($pi, 0); $suspendedThread = $m::ReadIntPtr($pi, 8); $childPid = $m::ReadInt32($pi, 16)
@@ -434,7 +455,7 @@ function Start-DvGitInJob {
         if ($null -ne $BeforeResume) {
             $step = 'DV_GIT_RESUME_REFUSED'
             if ($BeforeResume.GetType().FullName -cne 'System.Management.Automation.ScriptBlock') { throw 'the resume check is not a script block' }
-            if (-not [bool](& $BeforeResume)) { throw 'the caller refused the resume' }
+            if (-not (Test-DvGateOpen $BeforeResume)) { throw 'the caller refused the resume' }
         }
         $step = 'DV_GIT_RESUME_FAILED'
         # ResumeThread returns the previous suspend count: 1 for the thread CREATE_SUSPENDED made (now running), -1 (0xFFFFFFFF) on failure,
@@ -461,10 +482,12 @@ function Start-DvGitInJob {
             if ($null -ne $script:DvCleanupGate) { try { [void](& $script:DvCleanupGate $childPid $suspendedProcess $Job) } catch { $null = $_ } }
             try { if ($null -ne $proc) { $proc.Kill($true) } else { [System.Diagnostics.Process]::GetProcessById($childPid).Kill($true) } } catch { $null = $_ }
             [void]$Native::TerminateJobObject($Job, [uint32]1)
-            try { if ($null -ne $proc) { [void]$proc.WaitForExit(5000) } } catch { $null = $_ }
+            try { if ($null -ne $proc) { [void]$proc.WaitForExit($CleanupWaitMs) } } catch { $null = $_ }
             foreach ($s in @($errStream, $outStream)) { if ($null -ne $s) { try { $s.Dispose() } catch { $null = $_ } } }
             if ($null -ne $proc) { try { $proc.Dispose() } catch { $null = $_ } }
             [pscustomobject]@{ Failure = $step; Detail = $detail }
+        } elseif ($step -ceq 'DV_GIT_CREATE_REFUSED') {
+            [pscustomobject]@{ Failure = $step; Detail = $_.Exception.Message }
         } else {
             $null
         }
