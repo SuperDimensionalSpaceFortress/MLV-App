@@ -543,6 +543,251 @@ TEST(LookAssistDynamicPipeline, FastPatternSurvivesDisabledHqSliders)
     ASSERT_TRUE(other >= 3);   // all but the one that the search finds
 }
 
+// A made-up RAW state behind a made-up clip. No file is opened.
+struct RawStateOnly
+{
+    llrawprocObject_t raw{};
+    std::unique_ptr<mlvObject_t> clip = std::make_unique<mlvObject_t>();
+    std::vector<uint16_t> dark = std::vector<uint16_t>(8 * 4 + 2, 0);
+    std::vector<char> selected{'s', 0}, loaded{'s', 0};
+
+    RawStateOnly()
+    {
+        clip->llrawproc = &raw;
+        clip->RAWI.xRes = 8;
+        clip->RAWI.yRes = 4;
+        pthread_mutex_init(&clip->llrawproc_mutex, nullptr);
+        raw.fix_raw = 1;
+        raw.dual_iso = 1;
+        raw.diso_validity = DISO_VALID;
+        raw.diso_auto_correction = -1;
+        raw.diso_ev_correction = 1;
+        raw.diso_black_delta = -1;
+    }
+    ~RawStateOnly() { pthread_mutex_destroy(&clip->llrawproc_mutex); }
+    // An external dark frame whose picture has this value. 0: none is loaded.
+    void load(uint16_t value)
+    {
+        std::fill(dark.begin(), dark.end(), value);
+        raw.dark_frame = value ? 1 : 0;
+        raw.dark_frame_loaded_mode = raw.dark_frame;
+        raw.dark_frame_filename = value ? selected.data() : nullptr;
+        raw.dark_frame_loaded_filename = value ? loaded.data() : nullptr;
+        raw.dark_frame_data = value ? dark.data() : nullptr;
+        raw.dark_frame_size = value ? uint32_t(8 * 4 * sizeof(uint16_t)) : 0;
+    }
+    void match(int pattern, double ev, int black)
+    {
+        raw.diso_pattern = pattern;
+        raw.diso_ev_correction = ev;
+        raw.diso_black_delta = black;
+    }
+};
+
+// The wait for the HQ match keeps the dark frame that the click read. Every pair of a picture at the click and one at the restart.
+TEST(LookAssistDynamicPipeline, AWaitForTheMatchKnowsTheDarkFrameThatTheClickRead)
+{
+    using Sampler = DynamicLookAssistSampler;
+    int same = 0, other = 0;
+    for (uint16_t atClick = 0; atClick < 4; ++atClick)
+        for (uint16_t atRestart = 0; atRestart < 4; ++atRestart)
+        {
+            RawStateOnly state;
+            state.load(atClick);
+            Sampler::RawRead click, restart;
+            ASSERT_TRUE(click.take(state.clip.get()));
+            QByteArray id, digest;
+            {
+                const Sampler::RawRead::Use use(click);
+                id = Sampler::darkFrameId(state.clip.get());
+                digest = Sampler::RawRead::inUse(state.clip.get())->darkFrameDigest();
+            }
+            ASSERT_EQ(atClick == 0, id.isEmpty());
+            ASSERT_EQ(atClick == 0, digest.isEmpty());
+            state.load(0);          // subtraction off, then the selection that is there at the restart
+            state.load(atRestart);
+            ASSERT_TRUE(restart.take(state.clip.get()));
+            ASSERT_EQ(atClick == atRestart, restart.sameDarkFrame(id, digest));
+            ASSERT_EQ(atClick == atRestart, restart.sameDarkFrame(id, QByteArray()));   // a caller that knows only the id
+            ++(atClick == atRestart ? same : other);
+        }
+    ASSERT_TRUE(same == 4 && other == 12);
+
+    // The same picture with another black level, and a file that is selected and not loaded yet, are no longer what the click read.
+    RawStateOnly state;
+    state.load(7);
+    Sampler::RawRead click, restart;
+    ASSERT_TRUE(click.take(state.clip.get()));
+    const QByteArray id = Sampler::darkFrameId(state.clip.get());
+    const QByteArray digest = click.darkFrameDigest();
+    ASSERT_FALSE(digest.isEmpty());
+    state.raw.dark_frame_hdr.black_level = 1;
+    ASSERT_TRUE(restart.take(state.clip.get()));
+    ASSERT_FALSE(restart.sameDarkFrame(id, digest));
+    state.raw.dark_frame_hdr.black_level = 0;
+    state.selected[0] = 'o';
+    ASSERT_TRUE(restart.take(state.clip.get()));
+    ASSERT_FALSE(restart.sameDarkFrame(id, digest));
+    state.selected[0] = 's';
+    ASSERT_TRUE(restart.take(state.clip.get()));
+    ASSERT_TRUE(restart.sameDarkFrame(id, digest));
+}
+
+// The steps of the wait on a fake clock, with the real lock and the real reads. The window cannot be run here, so a source check in the
+// console tests holds that its handler has the same steps in the same order. Swept: the time of the match, of a change of the dark frame,
+// of the lock another thread holds, and the time between two previews, on both sides of the limit.
+TEST(LookAssistDynamicPipeline, AWaitForTheMatchNeverRestartsWithAnotherDarkFrame)
+{
+    using Sampler = DynamicLookAssistSampler;
+    constexpr int bound = 5000;
+    RawStateOnly state;
+    mlvObject_t *clip = state.clip.get();
+    int points = 0, restarts = 0, changed = 0, timeouts = 0;
+    for (const int step : {40, 333, 1000})
+        for (const int settled : {0, 40, 2000, 4960, 4999, 5000, 5040})
+            for (const int changeAt : {-1, 0, 1, 1999, 2000, 2001, 4960, 5000, 6000})
+                for (const int heldFrom : {0, 1000, 1999, 4000})
+                    for (const int heldFor : {0, 1, 900, 3000, 6000})
+                    {
+                        state.load(1);
+                        Sampler::RawRead click;
+                        ASSERT_TRUE(click.take(clip));
+                        const QByteArray id = Sampler::darkFrameId(clip);
+                        const QByteArray digest = click.darkFrameDigest();
+                        bool finished = false, restarted = false, cancelled = false, freeInTime = false;
+                        int refused = 0, previews = 0;
+                        for (int now = step; now < bound + 2 * step && !finished; now += step)
+                        {
+                            const bool isChanged = changeAt >= 0 && now >= changeAt;
+                            const bool held = now >= heldFrom && now < heldFrom + heldFor;
+                            state.load(isChanged ? 2 : 1);
+                            if (!held && !isChanged && now >= settled && now < bound) freeInTime = true;
+                            if (held) pthread_mutex_lock(&clip->llrawproc_mutex);
+                            Sampler::RawRead raw;
+                            const bool known = raw.take(clip);
+                            if (held) pthread_mutex_unlock(&clip->llrawproc_mutex);
+                            ASSERT_EQ(!held, known);
+                            if (known && !raw.sameDarkFrame(id, digest)) { finished = cancelled = true; break; }
+                            if (!known || now < settled) { ++previews; refused += !known; continue; }
+                            if (!look_assist_lifecycle::takeCalibrationPreview(finished, now, bound)) continue;
+                            restarted = true;
+                            // Another thread has the lock again by the time that the start reads.
+                            pthread_mutex_lock(&clip->llrawproc_mutex);
+                            {
+                                const Sampler::RawRead::Use use(raw);
+                                const bool sameId = Sampler::darkFrameId(clip) == id;
+                                const bool sameDigest = Sampler::darkFrameDigest(clip) == digest;
+                                pthread_mutex_unlock(&clip->llrawproc_mutex);
+                                ASSERT_TRUE(sameId && sameDigest);
+                            }
+                            ASSERT_TRUE(!isChanged && now < bound);
+                        }
+                        ASSERT_EQ(freeInTime, restarted);   // no restart is lost, and none is made up
+                        ASSERT_FALSE(restarted && cancelled);
+                        ASSERT_TRUE(refused <= previews);
+                        ++points;
+                        restarts += restarted;
+                        changed += cancelled;
+                        timeouts += !restarted && !cancelled;
+                    }
+    ASSERT_EQ(3 * 7 * 9 * 4 * 5, points);
+    ASSERT_TRUE(restarts > 100 && changed > 100 && timeouts > 100);
+}
+
+// The credit of the private solve and the match that it is for come from one read under the lock. While another thread holds that lock,
+// for example half way through writing a match, there is no credit and no wait.
+TEST(LookAssistDynamicPipeline, ThePrivateSolveGetsNoCreditWhileAnotherThreadHoldsTheRawState)
+{
+    using Sampler = DynamicLookAssistSampler;
+    RawStateOnly state;
+    mlvObject_t *clip = state.clip.get();
+    const llrawprocObject_t measured = state.raw;
+    bool credit = false;
+    int runs = 0;
+    llrawproc_runtime_state_t seen{};
+    const auto decide = [&] {
+        credit = false;
+        return Sampler::RawRead::whileStill(clip, [&](const llrawproc_runtime_state_t &now) {
+            ++runs;
+            seen = now;
+            credit = Sampler::measuredAsOnScreen(measured, *clip->llrawproc);
+        });
+    };
+    state.match(-3, -2.9, 12);
+    ASSERT_TRUE(decide() && credit && runs == 1);
+    ASSERT_TRUE(seen.diso_pattern == -3 && seen.diso_auto_correction == -1 && seen.diso_ev_correction == -2.9 && seen.diso_black_delta == 12);
+    const auto proved = seen;
+
+    // The holder writes the pattern, then waits before it writes the rest. When somebody waits for the lock, nobody tells it to go on.
+    std::mutex mutex;
+    std::condition_variable moved;
+    bool half = false, release = false, waitedFor = false;
+    std::thread holder([&] {
+        pthread_mutex_lock(&clip->llrawproc_mutex);
+        std::unique_lock<std::mutex> lock(mutex);
+        state.raw.diso_pattern = -2;
+        half = true;
+        moved.notify_all();
+        waitedFor = !moved.wait_for(lock, std::chrono::milliseconds(3000), [&] { return release; });
+        state.raw.diso_ev_correction = -4.0;
+        state.raw.diso_black_delta = 30;
+        pthread_mutex_unlock(&clip->llrawproc_mutex);
+    });
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        moved.wait(lock, [&] { return half; });
+    }
+    const bool decided = decide();
+    const bool creditWhileHeld = credit;
+    Sampler::RawRead late;
+    const bool boundWhileHeld = late.takeUnchanged(clip, proved);
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        release = true;
+    }
+    moved.notify_all();
+    holder.join();
+    ASSERT_FALSE(waitedFor);
+    ASSERT_TRUE(!decided && !creditWhileHeld && !boundWhileHeld);
+    ASSERT_EQ(1, runs);
+
+    // Free again. The new match gets its own credit, and the credit of before does not bind to it.
+    ASSERT_FALSE(late.takeUnchanged(clip, proved));
+    ASSERT_TRUE(decide() && credit && seen.diso_ev_correction == -4.0);
+    ASSERT_TRUE(late.takeUnchanged(clip, seen));
+}
+
+// The later bind takes the credit only for the match that the credit is for: each part of it alone is enough to decline.
+TEST(LookAssistDynamicPipeline, ThePrivateSolveBindsOnlyToTheMatchItsCreditIsFor)
+{
+    using Sampler = DynamicLookAssistSampler;
+    int equal = 0, declined = 0;
+    for (const int method : {-1, -2})
+        for (const int patternA : {-3, 0, 2}) for (const int patternB : {-3, 0, 2})
+            for (const double evA : {1.0, -2.9}) for (const double evB : {1.0, -2.9})
+                for (const int blackA : {-1, 12}) for (const int blackB : {-1, 12})
+                    for (const int methodB : {-1, -2})
+                    {
+                        RawStateOnly state;
+                        state.raw.diso_auto_correction = method;
+                        state.match(patternA, evA, blackA);
+                        llrawproc_runtime_state_t credited{};
+                        ASSERT_TRUE(Sampler::RawRead::whileStill(state.clip.get(), [&](const llrawproc_runtime_state_t &now) { credited = now; }));
+                        state.raw.diso_auto_correction = methodB;
+                        state.match(patternB, evB, blackB);
+                        state.raw.dng_white_level = 999;   // a level that every frame writes is no part of the match
+                        const bool same = method == methodB && patternA == patternB && evA == evB && blackA == blackB;
+                        Sampler::RawRead read;
+                        ASSERT_EQ(same, read.takeUnchanged(state.clip.get(), credited));
+                        ++(same ? equal : declined);
+                    }
+    ASSERT_TRUE(equal == 24 && declined == 552);
+    // Without a RAW state there is nothing to read.
+    Sampler::RawRead read;
+    ASSERT_FALSE(read.takeUnchanged(nullptr, {}));
+    ASSERT_FALSE(Sampler::RawRead::whileStill(nullptr, [](const llrawproc_runtime_state_t &) {}));
+}
+
 // The solve on the export's private clip counts as the measurement of the grade on screen only for the same RAW state.
 TEST(LookAssistDynamicPipeline, ThePrivateSolveProvesOnlyTheRawStateItMeasured)
 {

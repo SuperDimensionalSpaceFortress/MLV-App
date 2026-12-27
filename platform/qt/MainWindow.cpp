@@ -21896,6 +21896,10 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
 // Dual ISO match on screen is pending or not on the controls yet there is no such grade: the sampler then waits and measures.
 void MainWindow::bindPrivateLookToGradeOnScreen()
 {
+    // The credit is for the match of that moment. One read answers whether it is still that one, and gives the grade.
+    DynamicLookAssistSampler::RawRead raw;
+    if( !raw.takeUnchanged( m_pMlvObject, m_privateLookRawState ) ) return;
+    const DynamicLookAssistSampler::RawRead::Use use( raw );
     ReceiptSettings shown = *ACTIVE_RECEIPT;
     captureReceiptControls( &shown );
     llrawproc_runtime_state_t cal{};
@@ -22598,8 +22602,14 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 m_completedLookSample = { solveTarget, measuredGeneration, decision.measuredFirst,
                                           decision.measuredLast, decision.measuredAnchor,
                                           entry.keyframesSerialized, QString(), QByteArray() };
-                m_privateLookMeasuredAsOnScreen = m_pMlvObject->llrawproc
-                    && DynamicLookAssistSampler::measuredAsOnScreen( measuredRaw, *m_pMlvObject->llrawproc );
+                // The cache worker writes the match under the lock of the RAW state. While it has that lock there is no credit, and the
+                // sampler measures.
+                m_privateLookMeasuredAsOnScreen = false;
+                DynamicLookAssistSampler::RawRead::whileStill( m_pMlvObject, [&]( const llrawproc_runtime_state_t &state ) {
+                    m_privateLookRawState = state;
+                    m_privateLookMeasuredAsOnScreen = m_pMlvObject->llrawproc
+                        && DynamicLookAssistSampler::measuredAsOnScreen( measuredRaw, *m_pMlvObject->llrawproc );
+                } );
             }
             entry.chromaSmoothAutoApplied = decision.autoChroma;
             entry.wbBounds = decision.bounds;
@@ -28220,6 +28230,10 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
         const quint64 expectedClipOpenGen = m_clipOpenGeneration;
         const uint64_t manualEditSerialAtDefer = m_lookAssistManualEditSerial;
         const int expectedAutoCorrection = liveCalibration.diso_auto_correction;
+        // The external dark frame that this request is for. A click has read it already, id and digest in one read.
+        const auto *clickRead = DynamicLookAssistSampler::RawRead::inUse( m_pMlvObject );
+        const QByteArray darkFrameAtDefer = DynamicLookAssistSampler::darkFrameId( m_pMlvObject );
+        const QByteArray darkDigestAtDefer = clickRead ? clickRead->darkFrameDigest() : QByteArray();
         // An automated start is refused at its own deadline. The wait may not outlive it, so its limit and every later reading
         // count from this one moment.
         const auto waitStart = std::chrono::steady_clock::now();
@@ -28260,7 +28274,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
 
         auto onFrameReady = [this, receipt, anchorFrame, wbBounds, isCalibrationSettled,
                              waitGen, expectedSamplerGen, expectedClipOpenGen,
-                             manualEditSerialAtDefer, expectedAutoCorrection,
+                             manualEditSerialAtDefer, expectedAutoCorrection, darkFrameAtDefer, darkDigestAtDefer,
                              waited, waitDeadline, waitBoundMs, finished, previewsSeen, lastPending, cancelWait]()
         {
             if( *finished ) return;
@@ -28296,10 +28310,23 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 cancelWait( "preparation_ended" );
                 return;
             }
+            // One read that never waits, for the dark frame, the match and the start below. While another thread has the lock, this is
+            // one more preview that restarts nothing.
+            DynamicLookAssistSampler::RawRead raw;
+            const bool known = raw.take( m_pMlvObject );
+            if( known && !raw.sameDarkFrame( darkFrameAtDefer, darkDigestAtDefer ) )
+            {
+                cancelWait( "dark_frame_changed" );
+                return;
+            }
             ReceiptSettings liveCheck = *ACTIVE_RECEIPT;
             captureReceiptControls( &liveCheck );
             llrawproc_runtime_state_t cal{};
-            if( !DynamicLookAssistSampler::captureCalibration( m_pMlvObject, liveCheck, cal ) )
+            const auto captured = [&]() {
+                const DynamicLookAssistSampler::RawRead::Use use( raw );
+                return DynamicLookAssistSampler::captureCalibration( m_pMlvObject, liveCheck, cal );
+            };
+            if( !known || !captured() )
             {
                 ++(*previewsSeen);
                 return;
@@ -28327,7 +28354,10 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                     .arg( static_cast<qulonglong>( waitedMs ) )
                     .arg( *previewsSeen + 1 )
                     .arg( QString::fromLatin1( DynamicLookAssistSampler::calibrationId( cal ) ) ) );
-            startDynamicLookAssistSamplingForReceipt( receipt, anchorFrame, wbBounds );
+            {
+                const DynamicLookAssistSampler::RawRead::Use use( raw );
+                startDynamicLookAssistSamplingForReceipt( receipt, anchorFrame, wbBounds );
+            }
             // No caller is left to answer the wait when this restart ended without a sample.
             if( !m_dynamicLookAssistSampler.isSamplingInFlight() && !isDynamicAutoCalibrationWaitActive() )
             {

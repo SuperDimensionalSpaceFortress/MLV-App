@@ -1340,6 +1340,7 @@ private:
     uint64_t m_failedAutomatedLookGeneration = 0;
     look_assist_lifecycle::CompletedLookSample m_completedLookSample;
     bool m_privateLookMeasuredAsOnScreen = false;   // from the private solve to applyLookAssistEntry(), which puts its grade on screen
+    llrawproc_runtime_state_t m_privateLookRawState{};   // the Dual ISO match on screen in that same read
     void bindPrivateLookToGradeOnScreen();
     bool m_waitingForAutomatedLook = false;
     int m_profileLookStartFrame = -1;

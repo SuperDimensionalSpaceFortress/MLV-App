@@ -141,6 +141,22 @@ public:
             return true;
         }
         const llrawproc_runtime_state_t &state() const { return m_state; }
+        // Whether this read has the same external dark frame as an earlier one. The digest was not known when it is empty.
+        bool sameDarkFrame( const QByteArray &id, const QByteArray &digest ) const
+        { return m_darkFrame == id && ( digest.isEmpty() || m_darkFrameDigest == digest ); }
+        const QByteArray &darkFrameDigest() const { return m_darkFrameDigest; }
+        // take(), and the Dual ISO match is still the given one.
+        bool takeUnchanged( mlvObject_t *clip, const llrawproc_runtime_state_t &before )
+        { return take( clip ) && llrpSharedRuntimeStateEqual( &m_state, &before ); }
+        // Runs a read of the RAW state while no other thread can write it. False, and nothing is run, when another thread holds the lock.
+        template<class Read> static bool whileStill( mlvObject_t *clip, Read read )
+        {
+            if( !clip || !clip->llrawproc || pthread_mutex_trylock( &clip->llrawproc_mutex ) != 0 ) return false;
+            const auto *raw = clip->llrawproc;
+            read( { raw->diso_pattern, raw->diso_auto_correction, raw->diso_ev_correction, raw->diso_black_delta, 0, 0, 0 } );
+            pthread_mutex_unlock( &clip->llrawproc_mutex );
+            return true;
+        }
         static const RawRead *inUse( const mlvObject_t *clip )
         {
             const RawRead *read = current();

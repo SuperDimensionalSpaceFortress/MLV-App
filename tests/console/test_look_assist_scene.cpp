@@ -8097,6 +8097,65 @@ TEST(LookAssistScene, AClickToOnThatKeepsTheGradeNeverWaitsForTheRawStateAfterTh
         "if( const RawRead *read = RawRead::inUse( clip ) ) return read->m_darkFrameDigest; return ReceiptApplier::loadedDarkFrameDigest( clip );") ) );
 }
 
+// Read only, because the window cannot be run here. The restart after the wait for the HQ match takes one read that never waits, ends the
+// wait when its dark frame is not the one of the request, and gives that same read to the start of the sampler.
+TEST(LookAssistScene, TheRestartAfterTheWaitForTheMatchKeepsTheDarkFrameOfItsRequest)
+{
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
+    const int setUp = src.indexOf( QStringLiteral("constexpr int kAutoCalibrationWaitBoundMs = 5000;") );
+    const int from = src.indexOf( QStringLiteral("auto onFrameReady = [this, receipt, anchorFrame, wbBounds, isCalibrationSettled,"), setUp );
+    const int to = src.indexOf( QStringLiteral("m_dynamicAutoCalibrationReadyConnection = connect("), from );
+    ASSERT_TRUE( setUp > 0 && from > setUp && to > from );
+    ASSERT_TRUE( src.mid( setUp, from - setUp ).contains( QStringLiteral(
+        "const auto *clickRead = DynamicLookAssistSampler::RawRead::inUse( m_pMlvObject ); "
+        "const QByteArray darkFrameAtDefer = DynamicLookAssistSampler::darkFrameId( m_pMlvObject ); "
+        "const QByteArray darkDigestAtDefer = clickRead ? clickRead->darkFrameDigest() : QByteArray();") ) );
+    const QString handler = src.mid( from, to - from );
+    int last = 0;
+    for( const char *step : {
+             "cancelWait( \"preparation_ended\" ); return; }",
+             "DynamicLookAssistSampler::RawRead raw; const bool known = raw.take( m_pMlvObject ); "
+             "if( known && !raw.sameDarkFrame( darkFrameAtDefer, darkDigestAtDefer ) ) { cancelWait( \"dark_frame_changed\" ); return; }",
+             "const auto captured = [&]() { const DynamicLookAssistSampler::RawRead::Use use( raw ); "
+             "return DynamicLookAssistSampler::captureCalibration( m_pMlvObject, liveCheck, cal ); }; "
+             "if( !known || !captured() ) { ++(*previewsSeen); return; }",
+             "if( !isCalibrationSettled( liveCheck, cal, &pendingNow ) )",
+             "look_assist_lifecycle::takeCalibrationPreview(",
+             "{ const DynamicLookAssistSampler::RawRead::Use use( raw ); "
+             "startDynamicLookAssistSamplingForReceipt( receipt, anchorFrame, wbBounds ); }" } )
+    {
+        const int at = handler.indexOf( QString::fromLatin1( step ) );
+        ASSERT_TRUE( at > last );
+        ASSERT_EQ( 1, handler.count( QString::fromLatin1( step ) ) );
+        last = at;
+    }
+    ASSERT_EQ( 1, handler.count( QStringLiteral("captureCalibration(") ) );
+    ASSERT_EQ( 1, handler.count( QStringLiteral("startDynamicLookAssistSamplingForReceipt(") ) );
+    ASSERT_FALSE( handler.contains( QStringLiteral("darkFrameId(") ) );   // it takes the lock when no read is in use
+}
+
+// Read only too. The answer for the private solve is worked out under the lock of the RAW state, with the match it is for, and the bind
+// that follows takes one read that has to show that same match.
+TEST(LookAssistScene, TheCreditOfThePrivateSolveIsReadUnderTheLockAndBoundToThatMatch)
+{
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
+    ASSERT_EQ( 1, src.count( QStringLiteral("DynamicLookAssistSampler::measuredAsOnScreen(") ) );
+    ASSERT_EQ( 1, src.count( QStringLiteral(
+        "m_privateLookMeasuredAsOnScreen = false; "
+        "DynamicLookAssistSampler::RawRead::whileStill( m_pMlvObject, [&]( const llrawproc_runtime_state_t &state ) { "
+        "m_privateLookRawState = state; m_privateLookMeasuredAsOnScreen = m_pMlvObject->llrawproc "
+        "&& DynamicLookAssistSampler::measuredAsOnScreen( measuredRaw, *m_pMlvObject->llrawproc ); } );") ) );
+    const int bind = src.indexOf( QStringLiteral("void MainWindow::bindPrivateLookToGradeOnScreen() {") );
+    ASSERT_TRUE( bind > 0 );
+    const QString body = src.mid( bind, src.indexOf( QStringLiteral("void MainWindow::applyLookAssistEntry("), bind ) - bind );
+    const int read = body.indexOf( QStringLiteral(
+        "DynamicLookAssistSampler::RawRead raw; if( !raw.takeUnchanged( m_pMlvObject, m_privateLookRawState ) ) return; "
+        "const DynamicLookAssistSampler::RawRead::Use use( raw );") );
+    const int controls = body.indexOf( QStringLiteral("captureReceiptControls( &shown );") );
+    const int grade = body.indexOf( QStringLiteral("const QByteArray grade = dynamicSamplingGrade( &cal );") );
+    ASSERT_TRUE( read > 0 && controls > read && grade > controls );
+}
+
 // A grade that depends on the mode has landed, from a measurement or from the cache. One control is then set to another value. That is an
 // edit whatever the control is, so a click on Dynamic makes no new grade and the value stays. With nothing edited the grade is made again.
 TEST(LookAssistScene, EveryControlThatTheBaselinePutsBackCountsAsAnEditOfTheGrade)
