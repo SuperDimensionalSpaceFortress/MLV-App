@@ -73,6 +73,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_look_assist_scene.cpp \
     $$REPO_ROOT/tests/console/test_look_assist_flavors.cpp \
     $$REPO_ROOT/tests/console/test_look_assist_dynamic.cpp \
+    $$REPO_ROOT/tests/console/test_look_assist_neutral_surface_wb.cpp \
     $$REPO_ROOT/tests/console/test_rendered_video_runner.cpp \
     $$REPO_ROOT/tests/console/test_sync_download_waiter.cpp \
     $$REPO_ROOT/tests/console/test_download_manager.cpp \
@@ -288,6 +289,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/MainWindowGpuPreviewPolicy.h \
     $$REPO_ROOT/platform/qt/GpuImageUploadPolicy.h \
     $$REPO_ROOT/src/processing/cube_lut.h \
+    $$REPO_ROOT/src/processing/LookAssistNeutralSurfaceWb.h \
     $$REPO_ROOT/src/batch/DebayerAdvisor.h \
     $$REPO_ROOT/platform/qt/GpuGlComputeContext.h \
     $$REPO_ROOT/platform/qt/GpuGlComputeAmaze.h \
