@@ -1,4 +1,6 @@
 #include "../../platform/qt/ColorToolButton.h"
+#include "../../platform/qt/Curves.h"
+#include "../../platform/qt/HueVsDiagram.h"
 #include "../../platform/qt/Debayered16ReconReusePolicy.h"
 #include "../../platform/qt/DualIsoPlaybackPolicy.h"
 #include "../../platform/qt/DualIsoPatternMapping.h"
@@ -32,9 +34,11 @@ extern "C" {
 #include "../../platform/qt/ViewerDoubleClickFilter.h"
 #include "../../platform/qt/WaveFormMonitor.h"
 #include "../../platform/qt/ZebraThresholds.h"
+#include "../common/curve_text_cases.h"
 #include "../common/image_regression.h"
 #include "../common/repo_paths.h"
 #include "../common/test_runtime.h"
+#include "curve_engine_recorder.h"
 
 #include <QApplication>
 #include <QComboBox>
@@ -660,6 +664,13 @@ class GuiSmokeTest : public QObject
 private slots:
     void rgb16DisplayReferencePreservesEndpoints();
     void checkedStateUpdatesPalette();
+    // CURVE-WIDGETS-KEEP-PREVIOUS-CLIP-CURVE-1: a clip never shows or stores the curve of the clip before it
+    void curveText_gradationWidgetNeverKeepsTheOtherClip_data();
+    void curveText_gradationWidgetNeverKeepsTheOtherClip();
+    void curveText_hueWidgetNeverKeepsTheOtherClip_data();
+    void curveText_hueWidgetNeverKeepsTheOtherClip();
+    void curveText_hueWidgetIsNeverWithoutPoints();
+    void curveText_healthyTextsSurviveTheWidgets();
     void playerShortcutMap_tableIsTheStandardMap();
     void playerShortcutMap_uiActionsExist();
     void playerShortcutMap_bindAppliesExactlyTheTable();
@@ -8050,6 +8061,124 @@ void GuiSmokeTest::toggleSettingsDialog_saveFailureKeepsDialogOpenAndShowsErrorB
         QCOMPARE( app_toggle_settings::resolve( app_toggle_settings::ToggleId::PlaybackBackend, *setStore, emptyEnv ).effectiveToken,
                   QStringLiteral( "cpu" ) );
     }
+}
+
+/* CURVE-WIDGETS-KEEP-PREVIOUS-CLIP-CURVE-1. MainWindow has one set of curve widgets and one processing object for all
+ * clips, and stores what the widget holds in the receipt of the clip that is open. So a text that a widget cannot use
+ * must put the default curve in the widget and in the engine, never leave the curve of the clip before. */
+void GuiSmokeTest::curveText_gradationWidgetNeverKeepsTheOtherClip_data()
+{
+    QTest::addColumn<int>("index");
+    const auto &cases = curve_text_cases::gradation();
+    for( size_t i = 0; i < cases.size(); ++i ) QTest::newRow(cases[i].name) << int(i);
+}
+
+void GuiSmokeTest::curveText_gradationWidgetNeverKeepsTheOtherClip()
+{
+    QFETCH(int, index);
+    const curve_text_cases::Case &clipB = curve_text_cases::gradation()[size_t(index)];
+    const std::unique_ptr<processingObject_t> processing(new processingObject_t{});
+    Curves widget;
+    widget.setProcessingObject(processing.get());
+
+    const QString clipA = QString::fromLatin1(curve_text_cases::kOtherClipGradation);
+    widget.setConfiguration(clipA);
+    QCOMPARE(widget.configuration(), clipA);
+
+    curve_engine_recorder::clear();
+    widget.setConfiguration(curve_text_cases::text(clipB));
+    const QString expected = curve_text_cases::expected(clipB, curve_text_cases::kDefaultGradation);
+    QCOMPARE(widget.configuration(), expected);
+    for( int channel = 0; channel < 4; ++channel )
+    {
+        QVERIFY(curve_engine_recorder::gradation[channel].calls > 0);
+        QCOMPARE(curve_engine_recorder::gradation[channel].points,
+                 curve_text_cases::points(expected.section(QLatin1Char('?'), channel, channel)));
+    }
+}
+
+void GuiSmokeTest::curveText_hueWidgetNeverKeepsTheOtherClip_data()
+{
+    QTest::addColumn<int>("index");
+    QTest::addColumn<int>("type");
+    const auto &cases = curve_text_cases::hue();
+    const char *types[] = { "hue-vs-hue", "hue-vs-saturation", "hue-vs-luminance", "luminance-vs-saturation" };
+    for( int type = 0; type < 4; ++type )
+        for( size_t i = 0; i < cases.size(); ++i )
+            QTest::addRow("%s: %s", types[type], cases[i].name) << int(i) << type;
+}
+
+void GuiSmokeTest::curveText_hueWidgetNeverKeepsTheOtherClip()
+{
+    QFETCH(int, index);
+    QFETCH(int, type);   // the diagram type is the engine's channel number too
+    const curve_text_cases::Case &clipB = curve_text_cases::hue()[size_t(index)];
+    const std::unique_ptr<processingObject_t> processing(new processingObject_t{});
+    QWidget parent;      // a child label is 100 pixels wide, so each paint is short
+    HueVsDiagram widget(&parent);
+    widget.setDiagramType(static_cast<HueVsDiagram::DiagramType>(type));
+    widget.setProcessingObject(processing.get());
+
+    const QString clipA = QString::fromLatin1(curve_text_cases::kOtherClipHue);
+    widget.setConfiguration(clipA);
+    QCOMPARE(widget.configuration(), clipA);
+
+    curve_engine_recorder::clear();
+    widget.setConfiguration(curve_text_cases::text(clipB));
+    const QString expected = curve_text_cases::expected(clipB, curve_text_cases::kDefaultHue);
+    QCOMPARE(widget.configuration(), expected);
+    for( int channel = 0; channel < 4; ++channel )
+        QCOMPARE(curve_engine_recorder::hue[channel].calls > 0, channel == type);
+    QCOMPARE(curve_engine_recorder::hue[type].points, curve_text_cases::points(expected));
+}
+
+/* The text "?" used to leave the widget without points: its configuration() was empty, and a mouse press read point 0 of
+ * an empty list. The press runs only when the widget has points, because without them it is undefined behaviour. */
+void GuiSmokeTest::curveText_hueWidgetIsNeverWithoutPoints()
+{
+    QWidget parent;
+    HueVsDiagram widget(&parent);
+    widget.setConfiguration(QStringLiteral("?"));
+    const QString flat = QString::fromLatin1(curve_text_cases::kDefaultHue);
+    QCOMPARE(widget.configuration(), flat);
+
+    for( const QPointF &position : { QPointF(0, 90), QPointF(50, 40) } )   // on the first point, and on no point
+    {
+        QMouseEvent press(QEvent::MouseButtonPress, position, widget.mapToGlobal(position), Qt::LeftButton,
+                          Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(&widget, &press);
+        QCOMPARE(widget.configuration(), flat);
+    }
+}
+
+/* Control: a healthy text is loaded as it is, and what the widget writes loads again without a change. */
+void GuiSmokeTest::curveText_healthyTextsSurviveTheWidgets()
+{
+    int healthy = 0;
+    for( const curve_text_cases::Case &c : curve_text_cases::gradation() )
+    {
+        if( !c.healthy() ) continue;
+        ++healthy;
+        Curves widget;
+        widget.setConfiguration(curve_text_cases::text(c));
+        const QString written = widget.configuration();
+        QCOMPARE(written, QString::fromLatin1(c.holds));
+        widget.setConfiguration(written);
+        QCOMPARE(widget.configuration(), written);
+    }
+    for( const curve_text_cases::Case &c : curve_text_cases::hue() )
+    {
+        if( !c.healthy() ) continue;
+        ++healthy;
+        QWidget parent;
+        HueVsDiagram widget(&parent);
+        widget.setConfiguration(curve_text_cases::text(c));
+        const QString written = widget.configuration();
+        QCOMPARE(written, QString::fromLatin1(c.holds));
+        widget.setConfiguration(written);
+        QCOMPARE(widget.configuration(), written);
+    }
+    QCOMPARE(healthy, 10);
 }
 
 int main(int argc, char ** argv)

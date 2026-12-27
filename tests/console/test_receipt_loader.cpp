@@ -1,8 +1,10 @@
 #include "../common/minitest.h"
+#include "../common/curve_text_cases.h"
 #include "../common/hash_helpers.h"
 #include "../common/repo_paths.h"
 #include "../common/test_artifacts.h"
 
+#include "../../src/batch/ReceiptApplier.h"
 #include "../../src/batch/ReceiptLoader.h"
 #include "../../src/batch/ReceiptXmlWalk.h"
 #include "../../platform/qt/ReceiptSettings.h"
@@ -2159,4 +2161,66 @@ TEST(ReceiptLoader, DualIsoBlackDeltaAndForcedRejectMalformedValuesAndPreserveSe
         ASSERT_EQ(1, evAuto.dualIsoEvCorrection());
         ASSERT_EQ(0, evAuto.dualIsoBlackDelta());
     }
+}
+
+/* CURVE-WIDGETS-KEEP-PREVIOUS-CLIP-CURVE-1: an empty curve element is the default curve, in both XML spellings, and the
+ * floor recovery of Look Assist treats that receipt like one without the elements. */
+TEST(ReceiptLoader, EmptyCurveElementsLoadAsTheDefaultCurves)
+{
+    const char *elements[] = { "gradationCurve", "hueVsHue", "hueVsSaturation", "hueVsLuminance", "lumaVsSaturation" };
+    // The loader gives a receipt without camMatrixUsed the matrix 0, which blocks the recovery on its own.
+    const QByteArray head = QByteArrayLiteral("<receipt version=\"4\"><exposure>5</exposure><camMatrixUsed>1</camMatrixUsed>");
+    ReceiptSettings absent;
+    ASSERT_TRUE(loadReceiptText(head + "</receipt>", &absent));
+    ASSERT_FALSE(ReceiptApplier::floorRecoveryBlocked(absent));
+    ReceiptSettings defaults;
+    std::string wrong;
+    for( const bool selfClosing : { false, true } )
+    {
+        const std::string form = selfClosing ? " self-closing" : " open-close";
+        QByteArray xml = head;
+        for( const char *element : elements )
+            xml += selfClosing ? QByteArray("<") + element + "/>"
+                               : QByteArray("<") + element + "></" + element + ">";
+        ReceiptSettings receipt;
+        ASSERT_TRUE(loadReceiptText(xml + "</receipt>", &receipt));
+        ASSERT_EQ(5, receipt.exposure());
+        if( receipt.gradationCurve() != defaults.gradationCurve() ) wrong += form + " gradationCurve;";
+        if( receipt.hueVsHue() != defaults.hueVsHue() ) wrong += form + " hueVsHue;";
+        if( receipt.hueVsSaturation() != defaults.hueVsSaturation() ) wrong += form + " hueVsSaturation;";
+        if( receipt.hueVsLuminance() != defaults.hueVsLuminance() ) wrong += form + " hueVsLuminance;";
+        if( receipt.lumaVsSaturation() != defaults.lumaVsSaturation() ) wrong += form + " lumaVsSaturation;";
+        if( ReceiptApplier::floorRecoveryBlocked(receipt) ) wrong += form + " floorRecoveryBlocked;";
+    }
+    ASSERT_EQ(std::string(), wrong);
+}
+
+/* Control: a broken text that is not empty stays in the receipt as it is, so the batch can still refuse it. */
+TEST(ReceiptLoader, BrokenCurveTextsStayInTheReceipt)
+{
+    int broken = 0;
+    for( const curve_text_cases::Case &c : curve_text_cases::gradation() )
+    {
+        if( !c.refused ) continue;
+        ++broken;
+        ReceiptSettings receipt;
+        ASSERT_TRUE(loadReceiptText(QByteArray("<receipt version=\"4\"><gradationCurve>") + c.text
+                                    + "</gradationCurve></receipt>", &receipt));
+        ASSERT_EQ(std::string(c.text), receipt.gradationCurve().toStdString());
+    }
+    for( const curve_text_cases::Case &c : curve_text_cases::hue() )
+    {
+        if( !c.refused ) continue;
+        ++broken;
+        QByteArray xml = QByteArrayLiteral("<receipt version=\"4\">");
+        for( const char *element : { "hueVsHue", "hueVsSaturation", "hueVsLuminance", "lumaVsSaturation" } )
+            xml += QByteArray("<") + element + ">" + c.text + "</" + element + ">";
+        ReceiptSettings receipt;
+        ASSERT_TRUE(loadReceiptText(xml + "</receipt>", &receipt));
+        ASSERT_EQ(std::string(c.text), receipt.hueVsHue().toStdString());
+        ASSERT_EQ(std::string(c.text), receipt.hueVsSaturation().toStdString());
+        ASSERT_EQ(std::string(c.text), receipt.hueVsLuminance().toStdString());
+        ASSERT_EQ(std::string(c.text), receipt.lumaVsSaturation().toStdString());
+    }
+    ASSERT_EQ(10, broken);
 }

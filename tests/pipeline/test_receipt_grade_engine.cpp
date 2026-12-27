@@ -16,6 +16,7 @@
  * `MLVApp --receipt-parity`, which needs a desktop session and is refused on the hub VM. */
 
 #include "../common/minitest.h"
+#include "../common/curve_text_cases.h"
 #include "../common/repo_paths.h"
 
 #include "mlv_pipeline_fixture.h"
@@ -1311,6 +1312,164 @@ TEST(ReceiptGradeEngine, AnEmptyCurveChannelResetsTheEarlierCurve)
     f.receipt().setGradationCurve(QStringLiteral("0.5;0.5;?0.5;0.5;?0.5;0.5;?0.5;0.5;?"));
     ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
     ASSERT_EQ(60000, (int)f.processing()->gcurve_y[60000]);
+}
+
+namespace {
+/* The engine's curve tables, one entry per channel: gradation Y R G B, then the four hue curves and their used flags. */
+struct CurveTables
+{
+    std::vector<uint16_t> gradation[4];
+    std::vector<float> hue[4];
+    int hueUsed[4];
+};
+
+CurveTables curveTables(const processingObject_t *p)
+{
+    CurveTables t;
+    const uint16_t *gradation[4] = { p->gcurve_y, p->gcurve_r, p->gcurve_g, p->gcurve_b };
+    const float *hue[4] = { p->hue_vs_hue, p->hue_vs_saturation, p->hue_vs_luma, p->luma_vs_saturation };
+    const int used[4] = { p->hue_vs_hue_used, p->hue_vs_saturation_used, p->hue_vs_luma_used,
+                          p->luma_vs_saturation_used };
+    for( int channel = 0; channel < 4; channel++ )
+    {
+        t.gradation[channel].assign(gradation[channel], gradation[channel] + 65536);
+        t.hue[channel].assign(hue[channel], hue[channel] + 36000);
+        t.hueUsed[channel] = used[channel];
+    }
+    return t;
+}
+
+bool sameGradation(const CurveTables &a, const CurveTables &b)
+{
+    for( int channel = 0; channel < 4; channel++ ) if( a.gradation[channel] != b.gradation[channel] ) return false;
+    return true;
+}
+
+bool sameHue(const CurveTables &a, const CurveTables &b, int channel)
+{
+    return a.hue[channel] == b.hue[channel] && a.hueUsed[channel] == b.hueUsed[channel];
+}
+
+void setHueCurve(ReceiptSettings &r, int channel, const QString &text)
+{
+    if( channel == 0 ) r.setHueVsHue(text);
+    else if( channel == 1 ) r.setHueVsSaturation(text);
+    else if( channel == 2 ) r.setHueVsLuminance(text);
+    else r.setLumaVsSaturation(text);
+}
+
+ReceiptGradeResult gradeCurves(MlvPipelineFixture &f, const QString &gradation, const QString (&hue)[4])
+{
+    f.receipt().setGradationCurve(gradation);
+    for( int channel = 0; channel < 4; channel++ ) setHueCurve(f.receipt(), channel, hue[channel]);
+    return ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
+}
+} // namespace
+
+/* CURVE-WIDGETS-KEEP-PREVIOUS-CLIP-CURVE-1: the batch reads each text of the shared table as the widgets of the player
+ * do. One processing object is graded with the curves of another clip and then with the text; a new one is graded with
+ * the text the widget holds. A text that is applied gives equal tables; a refused gradation leaves the tables alone.
+ * The broken hue texts have their own row below. */
+TEST(ReceiptGradeEngine, TheBatchReadsEveryCurveTextAsTheWidgetsDo)
+{
+    using namespace curve_text_cases;
+    const QString otherGradation = QString::fromLatin1(kOtherClipGradation);
+    const QString flat = QString::fromLatin1(kDefaultHue);
+    const QString otherHue = QString::fromLatin1(kOtherClipHue);
+    const QString otherHues[4] = { otherHue, otherHue, otherHue, otherHue };
+    const QString flats[4] = { flat, flat, flat, flat };
+
+    MlvPipelineFixture f, fresh;
+    ASSERT_TRUE(openGraded(&f));
+    ASSERT_TRUE(openGraded(&fresh));
+    f.receipt().setTransferFunction(QStringLiteral("x"));   // keeps each grade cheap
+    fresh.receipt().setTransferFunction(QStringLiteral("x"));
+    std::string wrong;
+    QString error;
+
+    for( const Case &c : gradation() )
+    {
+        gradeCurves(f, otherGradation, flats);
+        const CurveTables before = curveTables(f.processing());
+        const ReceiptGradeResult r = gradeCurves(f, text(c), flats);
+        const CurveTables after = curveTables(f.processing());
+        const bool refused = hasTokenPrefix(r, QStringLiteral("gradation-curve"));
+        if( refused != c.refused ) wrong += std::string("gradation ") + c.name + (refused ? " refused; " : " applied; ");
+        CurveTables expectedTables = before;
+        if( !c.refused )
+        {
+            ASSERT_TRUE(fresh.resetProcessing(&error));
+            ASSERT_TRUE(!hasTokenPrefix(gradeCurves(fresh, expected(c, kDefaultGradation), flats),
+                                        QStringLiteral("gradation-curve")));
+            expectedTables = curveTables(fresh.processing());
+            ASSERT_FALSE(sameGradation(before, expectedTables));
+        }
+        if( !sameGradation(after, expectedTables) ) wrong += std::string("gradation ") + c.name + " tables; ";
+    }
+
+    const QString identity = QString::fromLatin1(kDefaultGradation);
+    for( const Case &c : hue() )
+    {
+        if( c.refused ) continue;
+        gradeCurves(f, identity, otherHues);
+        const CurveTables before = curveTables(f.processing());
+        const QString texts[4] = { text(c), text(c), text(c), text(c) };
+        const ReceiptGradeResult r = gradeCurves(f, identity, texts);
+        const CurveTables after = curveTables(f.processing());
+        if( hasTokenPrefix(r, QStringLiteral("hue-curve")) ) wrong += std::string("hue ") + c.name + " refused; ";
+        const QString held = expected(c, kDefaultHue);
+        const QString helds[4] = { held, held, held, held };
+        ASSERT_TRUE(fresh.resetProcessing(&error));
+        ASSERT_TRUE(!hasTokenPrefix(gradeCurves(fresh, identity, helds), QStringLiteral("hue-curve")));
+        const CurveTables expectedTables = curveTables(fresh.processing());
+        for( int channel = 0; channel < 4; channel++ )
+        {
+            ASSERT_FALSE(sameHue(before, expectedTables, channel));
+            if( !sameHue(after, expectedTables, channel) ) wrong += std::string("hue ") + c.name + " tables; ";
+        }
+    }
+    ASSERT_EQ(std::string(), wrong);
+}
+
+/* CURVE-WIDGETS-KEEP-PREVIOUS-CLIP-CURVE-1: a broken hue text is the typed refusal hue-curve-invalid:<channel> and
+ * sends nothing to the engine. Each broken text in one channel at a time: only that channel is refused and only that
+ * channel keeps its curve; the others take the flat curve of the same receipt. */
+TEST(ReceiptGradeEngine, ABrokenHueCurveIsRefusedAndSendsNothing)
+{
+    using namespace curve_text_cases;
+    const QString identity = QString::fromLatin1(kDefaultGradation);
+    const QString flat = QString::fromLatin1(kDefaultHue);
+    const QString other = QString::fromLatin1(kOtherClipHue);
+    const QString others[4] = { other, other, other, other };
+
+    MlvPipelineFixture f;
+    ASSERT_TRUE(openGraded(&f));
+    f.receipt().setTransferFunction(QStringLiteral("x"));
+    std::string wrong;
+    int broken = 0;
+    for( const Case &c : hue() )
+    {
+        if( !c.refused ) continue;
+        ++broken;
+        for( int channel = 0; channel < 4; channel++ )
+        {
+            const std::string where = std::string(c.name) + ":" + std::to_string(channel);
+            ASSERT_TRUE(!hasTokenPrefix(gradeCurves(f, identity, others), QStringLiteral("hue-curve")));
+            const CurveTables before = curveTables(f.processing());
+            QString texts[4] = { flat, flat, flat, flat };
+            texts[channel] = text(c);
+            const ReceiptGradeResult r = gradeCurves(f, identity, texts);
+            const CurveTables after = curveTables(f.processing());
+            for( int i = 0; i < 4; i++ )
+            {
+                if( hasToken(r, QStringLiteral("hue-curve-invalid:%1").arg(i)) != ( i == channel ) )
+                    wrong += where + " token " + std::to_string(i) + "; ";
+                if( sameHue(before, after, i) != ( i == channel ) ) wrong += where + " table " + std::to_string(i) + "; ";
+            }
+        }
+    }
+    ASSERT_EQ(3, broken);
+    ASSERT_EQ(std::string(), wrong);
 }
 
 namespace {
