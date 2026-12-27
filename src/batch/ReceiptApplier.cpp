@@ -1723,9 +1723,8 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
            && mlvFrameIsKnownBad( mlvObject, static_cast<uint64_t>( frameIndex ) ) )
     {
         const int64_t source = mlvResolveDisplayFrame( mlvObject, static_cast<uint64_t>( frameIndex ) );
-        if( source < 0 ) break;   // every frame is bad: today's skip below
+        if( source < 0 || timedOut() ) break;   // every frame is bad: today's skip below
         frameIndex = static_cast<int>( source );
-        if( timedOut() ) return false;
         get_area_average_downscale_raw_thumnail(
             mlvObject,
             frameIndex,
@@ -1736,7 +1735,14 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             width,
             height );
     }
-    if( frameIndex != requestedFrame && !masterScenePass )
+    // A stopped search says nothing about the clip: the last read may have failed on the stop and not on the frame.
+    if( timedOut() )
+    {
+        receipt->setLookAssistBaselineValid( false );
+        restoreHeadlessRawLevels( levelsBeforeAutoFix, receipt, mlvObject, processingObject );
+        return false;
+    }
+    if( frameIndex != requestedFrame && stats.median > 0.0 && !masterScenePass )
         BatchLogger::out( QStringLiteral(
             "[BATCH] LOOK_ASSIST anchor_frame requested=%1 used=%2 reason=unreadable_frame\n" )
             .arg( requestedFrame )
@@ -2349,6 +2355,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                 return m;
             } );
 
+        if( timedOut() ) return false;   // a stopped probe is no evidence for the fallback below
         // The solved look is already metered and verified. Keep its exposure and
         // successful neutral patch, and use the confirmed scene for dynamic WB bounds.
         if( manualDaytime && scene == LookAssistScene::Night && postStatsValid
@@ -2476,9 +2483,9 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         }
     }
 
+    if( timedOut() ) return false;
     if( result )
     {
-        if( timedOut() ) return false;
         result->raw = stats;
         result->processed = useProcessedColorStats;
         result->balance = useProcessedColorStats ? processedColorStats : stats;

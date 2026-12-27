@@ -1125,6 +1125,7 @@ int BatchRunner::exportRenderedVideoFile(
                   QString::number( cutIn ), QString::number( cutOut ), QString::number( unclampedCutOut ) ));
     }
     const uint32_t framesToExport = cutOut - cutIn + 1;
+    if( s_exportLoopMlvMutatorForTests ) s_exportLoopMlvMutatorForTests( mlvObject, -2 );
 
     /* ---- Receipt -> pipeline, the same call the CDNG runner makes ------- */
     knowReceiptStrings( receipt, mlvPath ); /* F5: dark-frame warnings and the GRADE transfer text below */
@@ -1162,7 +1163,7 @@ int BatchRunner::exportRenderedVideoFile(
      * the processing object too. Off (receipt or MLVAPP_NO_LOOK_ASSIST) or a skipped
      * analysis returns false and nothing more is pushed. The cancel scope is installed
      * first, so Ctrl+C during the analysis is the typed cancellation below, not a kill
-     * (adversary A9 on 16d54744). */
+     * (adversary A9 on 16d54744). The analysis asks the same flag, so it stops there too. */
     BatchRenderCancelScope cancelScope;
     // One process can render the same input with multiple receipts.
     const bool evidenceMode = mlvLookAssistEvidenceEnabled();
@@ -1172,7 +1173,8 @@ int BatchRunner::exportRenderedVideoFile(
     {
         lookAssistApplied = ReceiptApplier::applyHeadlessLookAssist(
             receipt, mlvObject, processingObject,
-            CdngSequenceExport::lookAssistAnalysisFrameIndex( cutIn, cutIn ), false, nullptr, evidenceId );
+            CdngSequenceExport::lookAssistAnalysisFrameIndex( cutIn, cutIn ), false, nullptr, evidenceId,
+            &BatchRenderCancelScope::cancelled );
     }
     catch( ... )
     {

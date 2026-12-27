@@ -15,7 +15,9 @@
 #include "mlv_pipeline_fixture.h"
 
 #include "../../platform/qt/ReceiptSettings.h"
+#include "../../src/batch/BatchContext.h"
 #include "../../src/batch/BatchLogger.h"
+#include "../../src/batch/BatchRunner.h"
 #include "../../src/batch/CdngSequenceExport.h"
 #include "../../src/batch/ReceiptApplier.h"
 
@@ -24,6 +26,7 @@
 #include <QTemporaryDir>
 
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <functional>
 #include <vector>
@@ -695,6 +698,7 @@ TEST(ExportRenderedLookAssistGrade, TheSearchForAGoodFrameEndsWhenEveryFrameUpTo
     mlvResetRawUint16DecodeCountsForTesting( 0 );
     ASSERT_FALSE( solve.applied );
     ASSERT_TRUE( solve.log.contains( QLatin1String( "empty analysis stats" ) ) );
+    ASSERT_FALSE( solve.log.contains( QLatin1String( "anchor_frame" ) ) );   // r4: no frame was used
     ASSERT_TRUE( reads == std::vector<uint32_t>( frames.size(), 1u ) );
     ASSERT_EQ( static_cast<int64_t>( frames.size() ), mlvBadFrameCount( fixture.video() ) );
 
@@ -734,8 +738,199 @@ TEST(ExportRenderedLookAssistGrade, TheSearchForAGoodFrameStopsAtTheDeadline)
             const uint32_t startedInside = ( budget + cost - 1 ) / cost;
             ASSERT_FALSE( solve.applied );
             ASSERT_EQ( startedInside < frames ? startedInside : frames, reads );
-            // Only a finished search says that the clip has no usable frame.
-            ASSERT_EQ( startedInside >= frames, solve.log.contains( QLatin1String( "empty analysis stats" ) ) );
+            // Only a search that finished inside the budget says that the clip has no usable frame. r4: a budget that
+            // ends during the last read says nothing, because that read may have failed on the budget and not on the frame.
+            ASSERT_EQ( budget > cost * frames, solve.log.contains( QLatin1String( "empty analysis stats" ) ) );
+        }
+    }
+}
+
+// ---- r4: Ctrl+C in the rendered export ------------------------------------------------------------------------------
+// The whole rendered export runs in-process through BatchRunner::run, so its own cancel flag, handler and call of the
+// solve are the ones under test. The flag is set by a real SIGINT that is raised from inside a frame read, at a fixed read
+// or poll, never at a time. The clip is the tracked fixture; its frames are lost in the open clip's index in memory.
+namespace
+{
+
+struct ExportCancel
+{
+    bool loseEveryFrame = false;
+    uint32_t atRead = 0;    // raise while the n-th frame read since the clip was opened runs; 0 = never
+    long atPoll = 0;        // raise at the n-th stop check of the analysis; 0 = never
+    uint64_t frames = 0;    // set when the export has opened the clip
+    long polls = 0;
+    bool analysisEnded = false;
+    bool raised = false;
+};
+ExportCancel g_exportCancel;
+
+void ignoreSignal( int ) {}
+
+void onRenderedClipOpen( mlvObject_t *video, int framesDone )
+{
+    if( framesDone != -2 ) return;
+    g_exportCancel.frames = getMlvFrames( video );
+    if( g_exportCancel.loseEveryFrame )
+    {
+        // Past the end of the file: the read of the frame's header comes back short, so the frame is refused as bad data.
+        for( uint64_t frame = 0; frame < g_exportCancel.frames; ++frame )
+            video->video_index[frame].block_offset = uint64_t( 1 ) << 40;
+        mlvFrameHealthInit( video );
+    }
+    resetMlvCache( video );
+    resetMlvCachedFrame( video );
+    mlvResetRawUint16DecodeCountsForTesting( 1 );
+}
+
+void onExportLine( const QString &line )
+{
+    if( line.contains( QLatin1String( "LOOK_ASSIST applied " ) ) ) g_exportCancel.analysisEnded = true;
+}
+
+// Every frame read asks its thread's analysis budget between its steps. This one never stops a read itself.
+bool pollExport()
+{
+    ExportCancel &c = g_exportCancel;
+    if( c.raised || c.analysisEnded ) return false;
+    uint32_t reads = 0;
+    for( uint64_t frame = 0; frame < c.frames; ++frame ) reads += mlvRawUint16DecodeCountForTesting( frame );
+    if( reads == 0 ) return false;   // the first thumbnail has not started
+    ++c.polls;
+    if( ( c.atRead && reads >= c.atRead ) || ( c.atPoll && c.polls >= c.atPoll ) )
+    {
+        c.raised = true;   // once: Windows resets the handler when it runs
+        std::raise( SIGINT );
+    }
+    return false;
+}
+
+struct ExportRun
+{
+    int exitCode = -1;
+    QString log;
+    std::vector<uint32_t> reads;
+    int count( const char *text ) const { return static_cast<int>( log.count( QLatin1String( text ) ) ); }
+};
+
+ExportRun runRenderedExport( const ExportCancel &cancel, bool dynamic, int cutOut )
+{
+    ExportRun run;
+    QTemporaryDir dir;
+    const QString receiptPath = dir.filePath( QStringLiteral( "look.marxml" ) );
+    QFile receiptFile( receiptPath );
+    if( !receiptFile.open( QIODevice::WriteOnly ) ) return run;
+    receiptFile.write( QStringLiteral( "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<receipt version=\"4\" mlvapp=\"1.14\">\n"
+                                       "<lookAssistEnabled>1</lookAssistEnabled>\n<lookAssistDynamic>%1</lookAssistDynamic>\n"
+                                       "<cutIn>1</cutIn>\n<cutOut>%2</cutOut>\n</receipt>\n" )
+                           .arg( QString::number( dynamic ? 1 : 0 ), QString::number( cutOut ) ).toUtf8() );
+    receiptFile.close();
+
+    const bool batchMode = BatchContext::isBatchMode();
+    const bool validate = BatchContext::rawLevelsValidate();
+    const QString receiptBefore = BatchContext::receiptPath();
+    const QString ffmpegBefore = BatchContext::renderedVideoFfmpegExecutable();
+    const BatchExportFormatRequest requestBefore = BatchContext::exportFormatRequest();
+    BatchExportFormatRequest request;
+    request.format = BatchExportFormat::RenderedVideo;
+    request.renderedCodec = BatchRenderedVideoCodec::H264;
+    request.renderedContainer = BatchRenderedVideoContainer::Mp4;
+    const QString clip = repo_file_path( QString::fromLatin1( kAnchorClip ) );
+    BatchContext::setBatchMode( true );
+    BatchContext::setRawLevelsValidate( false );   // it reads frames before the analysis does
+    BatchContext::setReceiptPath( receiptPath );
+    BatchContext::setExportFormatRequest( request );
+    BatchContext::setRenderedVideoFfmpegExecutable( clip );   // exists, but is no program: no encoder ever starts
+    const QString logPath = dir.filePath( QStringLiteral( "export.log" ) );
+    BatchLogger::init( logPath );
+    BatchLogger::setProgressSink( &onExportLine, nullptr );
+    g_exportCancel = cancel;
+    BatchRunner::setExportLoopMlvMutatorForTests( &onRenderedClipOpen );
+    void ( *const handlerBefore )( int ) = std::signal( SIGINT, ignoreSignal );
+    {
+        const ReceiptApplier::AnalysisIoScope io( pollExport );
+        run.exitCode = BatchRunner::run( clip, dir.filePath( QStringLiteral( "out" ) ) );
+    }
+    if( handlerBefore != SIG_ERR ) std::signal( SIGINT, handlerBefore );
+    BatchRunner::setExportLoopMlvMutatorForTests( nullptr );
+    BatchLogger::setProgressSink( nullptr, nullptr );
+    BatchLogger::shutdown();
+    for( uint64_t frame = 0; frame < g_exportCancel.frames; ++frame )
+        run.reads.push_back( mlvRawUint16DecodeCountForTesting( frame ) );
+    mlvResetRawUint16DecodeCountsForTesting( 0 );
+    BatchContext::setRenderedVideoFfmpegExecutable( ffmpegBefore );
+    BatchContext::setExportFormatRequest( requestBefore );
+    BatchContext::setReceiptPath( receiptBefore );
+    BatchContext::setRawLevelsValidate( validate );
+    BatchContext::setBatchMode( batchMode );
+    QFile logFile( logPath );
+    if( logFile.open( QIODevice::ReadOnly | QIODevice::Text ) ) run.log = QString::fromUtf8( logFile.readAll() );
+    return run;
+}
+
+} // namespace
+
+// sol r3 blocker: the cancel arrives during the read of the n-th damaged frame, for every n. No thumbnail starts after it,
+// and the export reports the cancellation, not a clip without a readable frame.
+TEST(ExportRenderedLookAssistGrade, CtrlCDuringTheSearchForAGoodFrameStartsNoFurtherThumbnail)
+{
+    ExportCancel cancel;
+    cancel.loseEveryFrame = true;
+    const ExportRun whole = runRenderedExport( cancel, false, 1 );
+    const uint32_t frames = static_cast<uint32_t>( whole.reads.size() );
+    ASSERT_TRUE( frames > 9 );
+    ASSERT_EQ( 4, whole.exitCode );
+    ASSERT_TRUE( whole.reads == std::vector<uint32_t>( frames, 1u ) );
+    ASSERT_EQ( 1, whole.count( "LOOK_ASSIST skipped: empty analysis stats" ) );
+    ASSERT_EQ( 0, whole.count( "RENDER_CANCELLED" ) );
+
+    for( uint32_t read = 1; read <= frames; ++read )
+    {
+        cancel.atRead = read;
+        const ExportRun run = runRenderedExport( cancel, false, 1 );
+        ASSERT_TRUE( g_exportCancel.raised );
+        // Frame 0 is left out: the debayer advisor asks for it again before the export looks at its flag.
+        uint32_t startedAfter = 0;
+        for( uint32_t frame = 1; frame < frames; ++frame )
+        {
+            if( frame < read ) ASSERT_EQ( 1u, run.reads[frame] );
+            else startedAfter += run.reads[frame];
+        }
+        ASSERT_EQ( 0u, startedAfter );
+        ASSERT_EQ( 4, run.exitCode );
+        ASSERT_EQ( 1, run.count( "[BATCH] RENDER_CANCELLED " ) );
+        ASSERT_EQ( 0, run.count( "LOOK_ASSIST skipped" ) );
+        ASSERT_EQ( 0, run.count( "anchor_frame" ) );
+        ASSERT_EQ( 0, run.count( "LOOK_ASSIST applied " ) );
+        ASSERT_EQ( 0, run.count( "RENDER_LOOK" ) );
+    }
+}
+
+// The same flag now reaches the rest of the analysis. A cancel at any stage of it grades nothing and logs no verdict that
+// comes from the reads it stopped.
+TEST(ExportRenderedLookAssistGrade, CtrlCLaterInTheAnalysisWritesNoGrade)
+{
+    for( int dynamic = 0; dynamic < 2; ++dynamic )
+    {
+        const int cutOut = dynamic ? 16 : 1;
+        const ExportRun whole = runRenderedExport( ExportCancel(), dynamic != 0, cutOut );
+        const long polls = g_exportCancel.polls;
+        ASSERT_EQ( 1, whole.count( "LOOK_ASSIST applied " ) );
+        ASSERT_EQ( 1, whole.count( "RENDER_LOOK applied=true" ) );
+        ASSERT_EQ( 0, whole.count( "RENDER_CANCELLED" ) );
+        const int fallbacks = whole.count( "safety_fallback" );
+        ASSERT_TRUE( polls > 8 );
+        for( int step = 0; step <= 8; ++step )
+        {
+            ExportCancel cancel;
+            cancel.atPoll = 1 + ( polls - 1 ) * step / 8;   // the first check, the last one, and seven between them
+            const ExportRun run = runRenderedExport( cancel, dynamic != 0, cutOut );
+            ASSERT_TRUE( g_exportCancel.raised );
+            ASSERT_EQ( 4, run.exitCode );
+            ASSERT_EQ( 1, run.count( "[BATCH] RENDER_CANCELLED " ) );
+            ASSERT_EQ( 0, run.count( "LOOK_ASSIST applied " ) );
+            ASSERT_EQ( 0, run.count( "RENDER_LOOK" ) );
+            ASSERT_EQ( 0, run.count( "LOOK_ASSIST skipped" ) );
+            ASSERT_TRUE( run.count( "safety_fallback" ) <= fallbacks );
         }
     }
 }
