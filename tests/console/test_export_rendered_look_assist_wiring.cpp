@@ -984,6 +984,22 @@ TEST(ExportRenderFailureWiring, ABatchStartsWithoutTheLastBatchsTiffMarker)
     ASSERT_EQ(0, countOccurrences(handler, QStringLiteral("->setNextScriptInputTiff(")));
 }
 
+// r9, the join with PR 1167: the engine keeps two statuses, and each of the three failures under the 16-bit render sets both.
+// The missing buffer and the scaled render have no row that runs them (RENDER-FAILURE-SCALED-ROUTE-ROW-1), so this reads the source.
+TEST(ExportRenderFailureWiring, EveryEngineFailureSetsBothStatuses)
+{
+    const QString engine = collapseSpaces(stripComments(readRepoFile(QStringLiteral("src/mlv/video_mlv.c"))));
+    const QString both = QStringLiteral(
+        "if(g_mlv_render_decode_depth)g_mlv_render_failed=1;mlv_note_frame_render_failed(video,frameIndex);");
+    ASSERT_EQ(3, countOccurrences(engine, both));
+    ASSERT_EQ(1, countOccurrences(engine, QStringLiteral("if(!unprocessed_frame){") + both + QStringLiteral("memset(outputFrame,0,")));
+    ASSERT_EQ(1, countOccurrences(engine, QStringLiteral(
+        "if(!mlv_render_scaled_rgb16(video,frameIndex,unprocessed_frame,normalizedScale,threads)){") + both
+        + QStringLiteral("memset(outputFrame,0,")));
+    // Each is off again when a render starts, and only there.
+    ASSERT_EQ(1, countOccurrences(engine, QStringLiteral("if(!g_mlv_render_decode_depth)g_mlv_render_failed=0;")));
+}
+
 // adversary 8ce50938 A4: --receipt-parity compared two failed renders, both black, and reported a pass.
 TEST(ExportRenderFailureWiring, ReceiptParityIsNotAPassAfterAFailedRender)
 {
@@ -991,15 +1007,21 @@ TEST(ExportRenderFailureWiring, ReceiptParityIsNotAPassAfterAFailedRender)
                                         QStringLiteral("int MainWindow::runHeadlessPlaybackProfile("));
     ASSERT_EQ(3, countOccurrences(body, QStringLiteral("getMlvProcessedFrame16(")));
     ASSERT_EQ(1, countOccurrences(body, QStringLiteral(
-        "getMlvProcessedFrame16(m_pMlvObject,frameIndex,guiFrame.data(),cores);boolrenderFailed=mlvLastFrameRenderFailed()!=0;")));
+        "getMlvProcessedFrame16(m_pMlvObject,frameIndex,guiFrame.data(),cores);boolrenderFailed=mlvLastFrameRenderFailed()!=0;"
+        "constboolguiDecoded=!mlvLastRenderDecodeFailed()&&")));
     ASSERT_EQ(1, countOccurrences(body, QStringLiteral(
         "getMlvProcessedFrame16(video,frameIndex,headlessFrame.data(),cores);"
-        "if(sameGeometry&&mlvLastFrameRenderFailed())renderFailed=true;")));
+        "if(sameGeometry&&mlvLastFrameRenderFailed())renderFailed=true;"
+        "constboolheadlessDecoded=sameGeometry&&!mlvLastRenderDecodeFailed()&&")));
     // PR 1167 brought a third render, the graded export of the evidence run.
     const QString exportRender = QStringLiteral(
-        "getMlvProcessedFrame16(m_pMlvObject,frameIndex,guiFrame.data(),cores);if(mlvLastFrameRenderFailed())renderFailed=true;");
+        "getMlvProcessedFrame16(m_pMlvObject,frameIndex,guiFrame.data(),cores);if(mlvLastFrameRenderFailed())renderFailed=true;"
+        "exportDecoded=!mlvLastRenderDecodeFailed();");
     ASSERT_EQ(1, countOccurrences(body, exportRender));
-    ASSERT_EQ(1, countOccurrences(body, QStringLiteral("&&grade.unsupported.isEmpty()&&!renderFailed;")));
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral(
+        "&&guiDecoded&&headlessDecoded&&sameGeometry&&hasSignal&&mismatched==0&&grade.unsupported.isEmpty()&&!renderFailed;")));
+    for (const char * field : {"hasSignal", "guiDecoded", "headlessDecoded"})
+        ASSERT_EQ(1, countOccurrences(body, QStringLiteral("report.insert(QStringLiteral(\"%1\"),%1);").arg(QLatin1String(field))));
     ASSERT_EQ(1, countOccurrences(body, QStringLiteral("pass=pass&&exportDecoded&&!exportDigest.isEmpty()&&!renderFailed;")));
     ASSERT_EQ(0, countOccurrences(body, QStringLiteral("renderFailed=false")));
     // One failure gives one report: the error line and the report field come once each, after the last render.
