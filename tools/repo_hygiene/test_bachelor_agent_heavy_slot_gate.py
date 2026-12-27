@@ -842,7 +842,7 @@ class KilledSuiteCaptureTests(unittest.TestCase):
     still held after its tree was killed. RED on f35e0fa8: the single read ran while the holder was alive, so the failure carried
     "<read failed: ...>" for both files and the last announced step was lost."""
 
-    BOUND_SEC = 25  # long enough for the stand-in to start its holder on a loaded runner; the kill always lands after that
+    BOUND_SEC = 40  # long enough for the stand-in to start its holder on a loaded runner (adversary A7, bc9b3cdd); the kill lands after it
     SLACK_SEC = 30  # pwsh start, the capture type's compile and the taskkill on a loaded runner
 
     # The holder opens the suite's process handle, then outlives the suite by argv[2] seconds (or until the `stop` file appears). It
@@ -984,14 +984,55 @@ class KilledSuiteCaptureTests(unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired, msg="the unrelated process was terminated"):
             bystander.wait(timeout=1)
 
-    def test_neither_release_poll_sleeps_past_its_deadline(self) -> None:
-        # adversary A3 (62dd3ce0): a whole 50 ms sleep before the deadline check let one more probe or delete run after the bound.
+    def _region_script(self, rest: str) -> str:
+        return _fifo_capture_io_region(FIFO_TEST.read_text(encoding="ascii")) + "\nInitialize-BoundedCaptureIo\n" + rest
+
+    def test_no_retry_of_a_release_probe_or_a_removal_starts_after_its_deadline(self) -> None:
+        # adversary A3 (62dd3ce0) and A1 (bc9b3cdd): one more attempt could start after the bound, and time spent queued did not count.
+        proc = _run_pwsh_script(self._region_script(
+            "$script:starts = [Collections.Generic.List[long]]::new()\n"
+            "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
+            "[BoundedCaptureIo]::Retry($clock, 120, [Func[bool]]{ $script:starts.Add($clock.ElapsedMilliseconds); $false })\n"
+            "Write-Output ('INSIDE|' + ($script:starts.Count -ge 1) + '|' + @($script:starts | Where-Object { $_ -ge 120 }).Count)\n"
+            "$script:starts.Clear()\n"
+            "[BoundedCaptureIo]::Retry($clock, 1, [Func[bool]]{ $script:starts.Add(0); $false })\n"
+            "Write-Output ('EXPIRED|' + $script:starts.Count)\n"))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("INSIDE|True|0", proc.stdout, proc.stdout + proc.stderr)
+        self.assertIn("EXPIRED|0", proc.stdout, proc.stdout + proc.stderr)
         region = _fifo_capture_io_region(FIFO_TEST.read_text(encoding="ascii"))
         for name in ("DeleteDirectory(string dir", "AwaitReadable(string[] paths"):
             body = region[region.index(name):]
             body = body[:body.index("\n        }\n")]
-            self.assertRegex(body, r"System\.Threading\.Thread\.Sleep\(\(int\)Math\.Min\(50L, (?:left|remaining)\)\);", name)
-            self.assertNotIn("Thread.Sleep(50)", body, name)
+            self.assertLess(body.index("Stopwatch.StartNew()"), body.index("Task.Run"), f"{name}: the clock starts before the task is queued")
+            self.assertIn("Retry(clock, ", body, name)
+
+    def test_the_shared_read_takes_what_the_file_held_and_does_not_chase_a_writer(self) -> None:
+        # adversary A2 (bc9b3cdd): a survivor that appends faster than the read kept ReadToEnd going until the bound discarded everything.
+        grows = ("Add-Type -TypeDefinition 'public class GrowingStream : System.IO.MemoryStream { int grown;"
+                 " public override int Read(byte[] b, int o, int c) { if (grown++ < 64) { long at = Position; Seek(0, System.IO.SeekOrigin.End);"
+                 " var more = new byte[4096]; for (int i = 0; i < more.Length; i++) { more[i] = (byte)120; } Write(more, 0, more.Length);"
+                 " Position = at; } return base.Read(b, o, c); } }'\n")
+        proc = _run_pwsh_script(self._region_script(
+            grows +
+            "$s = [GrowingStream]::new(); $first = [Text.Encoding]::UTF8.GetBytes('SUITE-PROGRESS standin case=held'); $s.Write($first, 0, $first.Length); $s.Position = 0\n"
+            "Write-Output ('SNAPSHOT|' + [BoundedCaptureIo]::ReadSnapshot($s))\n"))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("SNAPSHOT|SUITE-PROGRESS standin case=held", proc.stdout.splitlines(), proc.stdout[:500] + proc.stderr)
+
+    def test_a_killed_suite_is_always_read_shared_and_a_finished_one_never(self) -> None:
+        # adversary A3 (bc9b3cdd): a capture that was free when probed and taken again before the read lost its text to a refused open.
+        script = (BoundedCaptureIoTests._suite_stub_script() +
+                  "function Wait-CaptureRelease { '' }\n"
+                  "function Read-CapturedResult([string]$Path, [switch]$Shared) { $script:shared += \"$([bool]$Shared);\"; [pscustomobject]@{ Ok = $true; Text = '{\"a\":1}' } }\n"
+                  "foreach ($finished in $false, $true) {\n"
+                  "  $script:finish = $finished; $script:cleanupNote = ''; $script:removed = 0; $script:shared = ''\n"
+                  "  try { $null = Invoke-BoundedSuite 'case-x' 'C:\\s.ps1' 5 3>$null } catch { }\n"
+                  "  Write-Output \"FINISHED=$finished|$($script:shared)\" }\n")
+        proc = _run_pwsh_script(script)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("FINISHED=False|True;True;", proc.stdout, proc.stdout + proc.stderr)
+        self.assertIn("FINISHED=True|False;False;", proc.stdout, proc.stdout + proc.stderr)
 
     def test_a_capture_worker_scratch_directory_held_briefly_after_the_kill_is_still_removed(self) -> None:
         # The sibling of the same shape: Stop-CaptureWorker kills the worker's tree and then removes the directory that holds its redirect

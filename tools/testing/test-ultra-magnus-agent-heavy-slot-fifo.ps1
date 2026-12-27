@@ -519,13 +519,29 @@ function Initialize-BoundedCaptureIo {
     using System.Threading.Tasks;
     public static class BoundedCaptureIo {
         public static Task<string> ReadAllText(string path) { return Task.Run(() => File.ReadAllText(path)); }
-        // CI-FLAKE-KILLED-SUITE-CAPTURE-READ-1: what the file holds now, shared with a writer that is still alive. Only for a killed suite whose
-        // captures were still held when the release wait ended.
+        // CI-FLAKE-KILLED-SUITE-CAPTURE-READ-1: what the file holds now, shared with a writer that may still be alive. Only for a killed suite,
+        // so a survivor that holds (or takes back) a capture cannot cost its text.
         public static Task<string> ReadAllTextShared(string path) {
             return Task.Run(() => {
-                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                using (var reader = new StreamReader(stream)) { return reader.ReadToEnd(); }
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) { return ReadSnapshot(stream); }
             });
+        }
+        // The text of the bytes the stream holds NOW. A writer that keeps appending is not followed: ReadToEnd would chase it until the read
+        // bound discarded everything.
+        public static string ReadSnapshot(Stream stream) {
+            var bytes = new byte[checked((int)stream.Length)];
+            int got = 0, n;
+            while (got < bytes.Length && (n = stream.Read(bytes, got, bytes.Length - got)) > 0) { got += n; }
+            using (var reader = new StreamReader(new MemoryStream(bytes, 0, got))) { return reader.ReadToEnd(); }
+        }
+        // Sleeps, then runs attempt again, until it answers true or boundMs have passed on `clock`. No attempt starts after that.
+        public static void Retry(Stopwatch clock, int boundMs, Func<bool> attempt) {
+            while (true) {
+                long left = boundMs - clock.ElapsedMilliseconds;
+                if (left <= 0) { return; }
+                System.Threading.Thread.Sleep((int)Math.Min(50L, left));
+                if (clock.ElapsedMilliseconds >= boundMs || attempt()) { return; }
+            }
         }
         // null when the file is not there (a capture worker that ended without writing its answer).
         public static Task<string> ReadIfPresent(string path) { return Task.Run(() => File.Exists(path) ? File.ReadAllText(path) : null); }
@@ -593,38 +609,38 @@ function Initialize-BoundedCaptureIo {
         // '' only when the directory is confirmed gone (the same rule as Delete below). The removal is tried again for up to retryMs
         // (CI-FLAKE-KILLED-SUITE-CAPTURE-READ-1: a process of the killed tree that is still ending holds its redirect file for a moment).
         public static Task<string> DeleteDirectory(string dir, int retryMs) {
+            var clock = Stopwatch.StartNew();   // before the task: time spent queued counts
             return Task.Run(() => {
-                var clock = Stopwatch.StartNew();
-                while (true) {
-                    string left;
+                string left = "";
+                Func<bool> remove = () => {
                     try { Directory.Delete(dir, true); } catch (Exception) { }
                     try { File.GetAttributes(dir); left = "still present: " + dir; }
-                    catch (FileNotFoundException) { return ""; }
-                    catch (DirectoryNotFoundException) { return ""; }
+                    catch (FileNotFoundException) { left = ""; }
+                    catch (DirectoryNotFoundException) { left = ""; }
                     catch (Exception e) { left = "removal not confirmed: " + dir + " (" + e.GetType().Name + ": " + e.Message + ")"; }
-                    long remaining = retryMs - clock.ElapsedMilliseconds;
-                    if (remaining <= 0) { return left; }
-                    System.Threading.Thread.Sleep((int)Math.Min(50L, remaining));
-                }
+                    return left.Length == 0;
+                };
+                if (!remove()) { Retry(clock, retryMs, remove); }   // the first removal always runs, as it did before the retry
+                return left;
             });
         }
         // CI-FLAKE-KILLED-SUITE-CAPTURE-READ-1: opens each path (never reads it), with ReadAllText's own share mode, until none is refused for a
         // sharing or lock violation or boundMs has passed on a monotonic clock. Returns the paths still refused. Any other answer ends the
         // wait for that path, and the one read that follows reports it.
         public static Task<string[]> AwaitReadable(string[] paths, int boundMs) {
+            var clock = Stopwatch.StartNew();   // before the task: time spent queued counts
             return Task.Run(() => {
-                var clock = Stopwatch.StartNew();
                 var held = new System.Collections.Generic.List<string>(paths);
-                while (true) {
+                Func<bool> probe = () => {
                     held.RemoveAll(p => {
                         try { new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.Read).Dispose(); return true; }
                         catch (IOException e) { int code = e.HResult & 0xFFFF; return code != 32 && code != 33; }
                         catch (Exception) { return true; }
                     });
-                    long left = boundMs - clock.ElapsedMilliseconds;
-                    if (held.Count == 0 || left <= 0) { return held.ToArray(); }
-                    System.Threading.Thread.Sleep((int)Math.Min(50L, left));
-                }
+                    return held.Count == 0;
+                };
+                if (clock.ElapsedMilliseconds < boundMs && !probe()) { Retry(clock, boundMs, probe); }
+                return held.ToArray();
             });
         }
         // Returns '' only when EVERY path is confirmed gone. File.Exists / Directory.Exists answer false on ANY error (an access-denied
@@ -1047,10 +1063,10 @@ function Invoke-BoundedSuite([string]$Name, [string]$Script, [int]$TimeoutSec) {
             $heldNote = Wait-CaptureRelease $p @($outF, $errF) ([Math]::Max(1, [Math]::Min($KillReleaseBoundMs, 60000 - [int]$killClock.ElapsedMilliseconds)))
         }
         # Each file is opened and read ONCE, under the bound (sol r6 B1): the same text feeds the diagnostic and, for a finished suite, the JSON.
-        # Captures still held after the release wait (a survivor can outlive any bound) are read as they stand, so the last step is not lost.
-        # $heldNote is empty for a finished suite: its read is unchanged.
-        $outR = Read-CapturedResult $outF -Shared:([bool]$heldNote)
-        $errR = Read-CapturedResult $errF -Shared:([bool]$heldNote)
+        # A killed suite's captures are read as they stand: a survivor can outlive any release bound, or take a file back after the probe, and
+        # the last step must not be lost to either. A finished suite's read is unchanged.
+        $outR = Read-CapturedResult $outF -Shared:(-not $finished)
+        $errR = Read-CapturedResult $errF -Shared:(-not $finished)
         $text = (@((Get-DiagnosticTail $outR.Text), (Get-DiagnosticTail $errR.Text)) | ForEach-Object { $_ -split '\r?\n' } | Where-Object { $_ }) -join ' | '
         if (-not $finished) {
             $fail = "$Name ($Script) exceeded its $TimeoutSec s bound${waitNote} (ran $ranSec s) and $killNote; output so far: $text"
