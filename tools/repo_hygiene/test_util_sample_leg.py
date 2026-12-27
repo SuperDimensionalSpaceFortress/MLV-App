@@ -255,6 +255,16 @@ DRIVER = r"""
 $r = [ordered]@{}
 $cst = [TimeZoneInfo]::FindSystemTimeZoneById('Central Standard Time')
 function J($v) { $v | ConvertTo-Json -Depth 8 -Compress }
+# CI-FLAKE-UTIL-SAMPLE-STALL-CATCHUP-GAP-1: runs the sampler loop until it has written $RowCount rows, so a paused host makes a case slower, never shorter. The
+# seams are called inside the loop, so its own variables are in scope there ($res.rows, $next, $prevMs, $w, $cmA, $cmB): the stop file is written at the
+# first clock read after row $RowCount. The 30 s deadline only ends a loop that stopped writing rows, and endedBy says so ("deadline", never "stop-file").
+$lrUtc = { [DateTime]::UtcNow.Ticks }
+function Invoke-LoopForRows([string]$Csv, [int]$RowCount, $Total, $Clock = $null, $Snap = $null, [string]$Loop = 'Invoke-UtilSampleCpuLoop') {
+    $lr = @{ stop = "$Csv.stop"; rows = $RowCount; done = $false; clock = $(if ($null -eq $Clock) { $lrUtc } else { $Clock }) }
+    & $Loop $Csv $lr.stop 'no-such-process-name-xyz' 200 30000 $Total 0 0 0 0 {
+        if (-not $lr.done -and $res.rows -ge $lr.rows) { $lr.done = $true; [IO.File]::WriteAllText($lr.stop, 'stop') }
+        & $lr.clock } '' $Snap
+}
 $ws = [DateTime]::new(2026, 11, 1, 14, 0, 0, 0, [DateTimeKind]::Utc); $we = $ws.AddMilliseconds(800)
 $win = [ordered]@{ startUtc = $ws; endUtc = $we; clockWhy = $null }
 $H = "utc,cpuTotalPct,appPid,appCpuCores,fromUtc,clockStepMs,intervalMs,counterMs`n"
@@ -343,7 +353,7 @@ $dx = Start-UtilSampleGpu 'cpu' $pw (Join-Path $t 'g5.csv') { @{ state = 'absent
 $r['startNoDgpu'] = @{ status = $dx.status; reason = $dx.reason; proc = ($null -eq $dx.proc) }
 $cf = Start-UtilSampleCpu (Join-Path $t 'no-such\pwsh.exe') 'AAAA' (Join-Path $t 'c1.csv') (Join-Path $t 'c1.stop') 'MLVApp' 0 1000 0 0
 $r['cpuStartMissing'] = @{ status = $cf.status; reason = $cf.reason; proc = ($null -eq $cf.proc) }
-$loop = Invoke-UtilSampleCpuLoop (Join-Path $t 'c2.csv') (Join-Path $t 'c2.stop') 'no-such-process-name-xyz' 400 1300 { throw 'counter exploded' } 0 0 0 0
+$loop = Invoke-LoopForRows (Join-Path $t 'c2.csv') 2 { throw 'counter exploded' } $null { param($br, $sw) if ($null -ne $br -and $null -ne $sw) { $br['a'] = $sw.Elapsed.TotalMilliseconds; $br['b'] = $br['a'] }; @{} }
 $lines = @([IO.File]::ReadAllLines((Join-Path $t 'c2.csv')))
 $r['cpuLoopThrowingCounter'] = @{ endedBy = $loop.endedBy; header = $lines[0]; rows = ($lines.Count - 1); firstRow = $(if ($lines.Count -gt 1) { $lines[1] }); errors = $loop.counterErrors }
 # A10: a live pid whose start time is not the parent's is a reused pid: parent-gone
@@ -464,13 +474,51 @@ try {
     $a1None = Resolve-UtilSampleNvidiaSmi
 } finally { $env:PATH = $a1OldPath; $env:SystemRoot = $a1OldRoot; $env:ProgramFiles = $a1OldPf }
 $r['r4A1'] = @{ drive = [string]$a1Drive; found = [string]$a1Found; expected = (Join-Path $a1Root 'System32\nvidia-smi.exe'); none = [string]$a1None }
-# r4 adversary b544cdb8 A2: one stalled counter read must not be followed by a burst of catch-up rows (each weighted as a whole interval by the summary)
-$script:a2n = 0
-$a2 = Invoke-UtilSampleCpuLoop (Join-Path $t 'a2.csv') (Join-Path $t 'a2.stop') 'no-such-process-name-xyz' 200 2500 { $script:a2n++; if ($script:a2n -eq 2) { Start-Sleep -Milliseconds 1200 }; 5 } 0 0 0 0
-$a2stamps = @([IO.File]::ReadAllLines((Join-Path $t 'a2.csv')) | Select-Object -Skip 1 | ForEach-Object { [DateTime]::Parse(($_ -split ',')[0], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind) })
-$a2min = 1e9
-for ($i = 1; $i -lt $a2stamps.Count; $i++) { $a2min = [math]::Min($a2min, ($a2stamps[$i] - $a2stamps[$i - 1]).TotalMilliseconds) }
-$r['r4A2'] = @{ rows = $a2stamps.Count; minGapMs = [math]::Round($a2min); endedBy = $a2.endedBy }
+# r4 adversary b544cdb8 A2: one stalled counter read must not be followed by a burst of catch-up rows (each weighted as a whole interval by the summary).
+# CI-FLAKE-UTIL-SAMPLE-STALL-CATCHUP-GAP-1: a row's utc is the clock read after its snapshot, i.e. when the tick RAN, not the boundary it ran for. A tick a
+# paused host let in late, followed by one on time, is a short gap with no burst (77 ms on a hosted runner), so the gap between two stamps judges nothing.
+# The loop's own schedule does: at tick k's counter read $next is already the boundary after k's, so k ran for $next - 200. That boundary must be the one the
+# tick before announced or, when that one had passed by the end of the row before ($prevMs), a whole interval after that end; no tick runs before its
+# boundary, and every row is one tick.
+function Invoke-ScheduleProbe([string]$Name, [string]$Loop, [int]$StallMs, $Clock = $null) {
+    $sp = @{ n = 0; ticks = [Collections.Generic.List[object]]::new() }
+    $csv = Join-Path $t "$Name.csv"
+    $sr = @(Invoke-LoopForRows $csv 5 {
+        $sp.n++
+        if ($sp.n -gt 1) { $sp.ticks.Add(@{ next = $next; prevEnd = $prevMs; at = $w.Elapsed.TotalMilliseconds }) }
+        if ($sp.n -eq 2 -and $StallMs -gt 0) { Start-Sleep -Milliseconds $StallMs }
+        5 } $Clock $null $Loop)[-1]
+    $bad = [Collections.Generic.List[string]]::new(); $overdue = 0; $late = 0.0; $announced = $null
+    for ($i = 0; $i -lt $sp.ticks.Count; $i++) {
+        $k = $sp.ticks[$i]
+        if ($null -eq $k.next -or $null -eq $k.prevEnd) { $bad.Add("tick$i-schedule-not-visible"); continue }
+        $due = $k.next - 200
+        $want = $announced
+        if ($null -eq $want) { $want = $k.prevEnd + 200 } elseif ($want -le $k.prevEnd) { $overdue++; $want = $k.prevEnd + 200 }
+        if ($due -lt $want - 0.001) { $bad.Add("tick$i-catch-up: ran for boundary $([math]::Round($due)), the schedule allows $([math]::Round($want)) (the row before ended at $([math]::Round($k.prevEnd)))") }
+        if ($k.at -lt $due - 0.001) { $bad.Add("tick$i-early: ran at $([math]::Round($k.at)) for boundary $([math]::Round($due))") }
+        $late = [math]::Max($late, $k.at - $due); $announced = $k.next
+    }
+    # the step tail row carries no total and is no tick
+    $stamps = @([IO.File]::ReadAllLines($csv) | Select-Object -Skip 1 | Where-Object { ($_ -split ',')[1] -ne '' } | ForEach-Object { [DateTime]::Parse(($_ -split ',')[0], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind) })
+    $gap = 1e9; for ($i = 1; $i -lt $stamps.Count; $i++) { $gap = [math]::Min($gap, ($stamps[$i] - $stamps[$i - 1]).TotalMilliseconds) }
+    @{ rows = $stamps.Count; ticks = $sp.ticks.Count; bad = @($bad); overdue = $overdue; lateMs = [math]::Round($late); endedBy = $sr.endedBy; stampGapMs = [math]::Round($gap) }
+}
+$r['r4A2'] = Invoke-ScheduleProbe 'a2' 'Invoke-UtilSampleCpuLoop' 500
+# the flake's shape: the tick after row 1 is let in 150 ms after its boundary and the next one is on time
+$script:a2let = $false
+$r['r4A2Late'] = Invoke-ScheduleProbe 'a2late' 'Invoke-UtilSampleCpuLoop' 0 {
+    if (-not $script:a2let -and $res.rows -eq 1) { $script:a2let = $true; while ($w.Elapsed.TotalMilliseconds -lt $next + 150) { Start-Sleep -Milliseconds 5 } }
+    [DateTime]::UtcNow.Ticks }
+# the oracle is red on the defect: copies of the loop with the re-basing line gone (b544cdb8: overdue boundaries run back to back), or re-based to at once
+$a2src = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-UtilSampleCpuLoop' }, $true).Extent.Text
+# (matched by shape, so a change of when or from which read the loop re-bases does not make this case stale)
+$a2line = [regex]'(if \(\$next [^{\r\n]*\{ \$next = \$\w+ \+ )\$IntervalMs \}'
+$r['r4A2Mutants'] = @{ sites = $a2line.Matches($a2src).Count }
+foreach ($m2 in @(@('burst', ''), @('atOnce', '${1}1 }'))) {
+    . ([scriptblock]::Create($a2line.Replace($a2src.Replace('function Invoke-UtilSampleCpuLoop(', "function Invoke-A2Mutant$($m2[0])("), $m2[1])))
+    $r['r4A2Mutants'][$m2[0]] = Invoke-ScheduleProbe "a2$($m2[0])" "Invoke-A2Mutant$($m2[0])" 500
+}
 # r4 key hardening: an empty SystemRoot no longer ends the search before PATH is walked
 $a1OldPath = $env:PATH; $a1OldRoot = $env:SystemRoot
 try { $env:SystemRoot = ''; $env:PATH = Join-Path $a1Root 'System32'; $a1NoRoot = Resolve-UtilSampleNvidiaSmi } finally { $env:PATH = $a1OldPath; $env:SystemRoot = $a1OldRoot }
@@ -479,7 +527,7 @@ $inv = [Globalization.CultureInfo]::InvariantCulture; $rk = [Globalization.DateT
 # ---- r5 B1 (sol r4): a counter read descheduled for 600 ms AFTER it measured (so the row is written late) must not move an interval boundary:
 # every row's stated interval (fromUtc .. utc) must contain the span between the two reads it measures (call 1 is the warm-up read)
 $script:b1m = [Collections.Generic.List[int64]]::new()
-$b1loop = Invoke-UtilSampleCpuLoop (Join-Path $t 'r5b1.csv') (Join-Path $t 'r5b1.stop') 'no-such-process-name-xyz' 200 2200 { $script:b1m.Add([DateTime]::UtcNow.Ticks); if ($script:b1m.Count -eq 3) { Start-Sleep -Milliseconds 600 }; 5 } 0 0 0 0
+$b1loop = Invoke-LoopForRows (Join-Path $t 'r5b1.csv') 6 { $script:b1m.Add([DateTime]::UtcNow.Ticks); if ($script:b1m.Count -eq 3) { Start-Sleep -Milliseconds 600 }; 5 }
 $b1lines = @([IO.File]::ReadAllLines((Join-Path $t 'r5b1.csv')) | Select-Object -Skip 1)
 $b1bad = [Collections.Generic.List[string]]::new(); $b1prev = $null; $b1steps = [Collections.Generic.List[double]]::new()
 for ($i = 0; $i -lt $b1lines.Count -and $i + 1 -lt $script:b1m.Count; $i++) {
@@ -499,11 +547,10 @@ $b1t = $H + (CpuRow $p0.AddMilliseconds(100) 0 1234 0 $p0.AddMilliseconds(-910))
 for ($i = 2; $i -le 21; $i++) { $b1t += (CpuRow $p0.AddMilliseconds(1000 * $i + 100) 0 1234 0 $p0.AddMilliseconds(1000 * ($i - 1) + 90)) }
 $b1s = Get-UtilSampleCpuSummary (ConvertFrom-UtilSampleCpuCsv $b1t) ([ordered]@{ status = 'running'; reason = $null }) ([ordered]@{ startUtc = $p0.AddMilliseconds(500); endUtc = $p0.AddMilliseconds(20500); clockWhy = $null }) ([ordered]@{ stopped = $true; killed = $false; exitedBeforeStop = $false; exitCode = 0 })
 $r['r5B1'] = @{ status = $b1s.status; total = $b1s.totalMean; cores = $b1s.appCoresMean; inWindow = $b1s.rowsInWindow }
-# ---- r5 B2 (sol r4): an ordered clock excursion. Loop: a clock stepped +100 ms for 300 ms, then back; the rows' clockStepMs must show it and the
-# witness must refuse a window over them
-$script:b2t0 = $null
-$b2clock = { $n = [DateTime]::UtcNow.Ticks; if ($null -eq $script:b2t0) { $script:b2t0 = $n }; $el = ($n - $script:b2t0) / 1e4; if ($el -ge 500 -and $el -lt 800) { $n + 1000000 } else { $n } }
-$b2loop = Invoke-UtilSampleCpuLoop (Join-Path $t 'r5b2.csv') (Join-Path $t 'r5b2.stop') 'no-such-process-name-xyz' 200 1600 { 5 } 0 0 0 0 $b2clock
+# ---- r5 B2 (sol r4): an ordered clock excursion. Loop: a clock stepped +100 ms from row 2 to row 3, then back; the rows' clockStepMs must show it and the
+# witness must refuse a window over them (the excursion is a count of rows, not a span of time a paused host could skip)
+$b2clock = { $n = [DateTime]::UtcNow.Ticks; if ($res.rows -eq 2) { $n + 1000000 } else { $n } }
+$b2loop = Invoke-LoopForRows (Join-Path $t 'r5b2.csv') 5 { 5 } $b2clock
 $b2p = ConvertFrom-UtilSampleCpuCsv ([IO.File]::ReadAllText((Join-Path $t 'r5b2.csv')))
 $b2steps = @($b2p.rows | ForEach-Object { $_.step } | Where-Object { $null -ne $_ })
 $b2rows = @($b2p.rows)
@@ -552,10 +599,10 @@ for ($i = 7; $i -le 20; $i++) { $b4t += (CpuRow $p0.AddSeconds($i) 0 1234 0 $p0.
 $b4 = Get-UtilSampleCpuSummary (ConvertFrom-UtilSampleCpuCsv $b4t) $run ([ordered]@{ startUtc = $p0; endUtc = $p0.AddSeconds(20); clockWhy = $null }) $okStop
 $r['r5B4'] = @{ status = $b4.status; total = $b4.totalMean; cores = $b4.appCoresMean; inWindow = $b4.rowsInWindow }
 # ---- adversary 01d6ad51 (r5 fix iteration) ----
-# A1: a step that lands inside every clock bracket for 300 ms (one read of each pair stepped +100 ms) must still be counted
-$script:a1t0 = $null; $script:a1n = 0
-$a1clock = { $n = [DateTime]::UtcNow.Ticks; if ($null -eq $script:a1t0) { $script:a1t0 = $n }; $el = ($n - $script:a1t0) / 1e4; if ($el -ge 500 -and $el -lt 800) { $script:a1n++; if ($script:a1n % 2 -eq 0) { return $n + 1000000 } }; $n }
-[void](Invoke-UtilSampleCpuLoop (Join-Path $t 'r5a1.csv') (Join-Path $t 'r5a1.stop') 'no-such-process-name-xyz' 200 1600 { 5 } 0 0 0 0 $a1clock)
+# A1: a step that lands inside every clock bracket from row 2 to row 3 (one read of each pair stepped +100 ms) must still be counted
+$script:a1n = 0
+$a1clock = { $n = [DateTime]::UtcNow.Ticks; if ($res.rows -eq 2) { $script:a1n++; if ($script:a1n % 2 -eq 0) { return $n + 1000000 } }; $n }
+[void](Invoke-LoopForRows (Join-Path $t 'r5a1.csv') 5 { 5 } $a1clock)
 $a1s = @((ConvertFrom-UtilSampleCpuCsv ([IO.File]::ReadAllText((Join-Path $t 'r5a1.csv')))).rows | ForEach-Object { $_.step } | Where-Object { $null -ne $_ })
 $r['advA1'] = @{ rows = $a1s.Count; maxStep = $(if ($a1s.Count) { ($a1s | Measure-Object -Maximum).Maximum } else { -1 }) }
 # A2 (exact case): the read begun at 2 s completes at 6 s; rows (end, start, total, cores, intervalMs): (1,0,0,0,1000) (6,1,100,1,5000) (7,2,0,0,1000),
@@ -608,34 +655,35 @@ $x1s = Get-UtilSampleCpuSummary $x1p $run $x1w $okStop
 $x1u = Get-UtilSampleCpuSummary (ConvertFrom-UtilSampleCpuCsv ($x1t -replace '(T14:00:06\.0000000Z,100,[^\n]*,5000),1000', '$1,')) $run $x1w $okStop
 $r['r6A1'] = @{ parseWhy = $x1p.why; clock = $x1w.clockWhy; status = $x1s.status; total = $x1s.totalMean; cores = $x1s.appCoresMean; inWindow = $x1s.rowsInWindow; unbound = $x1u.status }
 # A1 (loop): the snapshot after the second row's counter read stalls 1 s (the finding's deschedule); every row's counterMs must be the span between
-# the two counter reads it measured (recorded by the counter itself), not the snapshots' span
-$script:x1n = 0; $script:x1cm = [Collections.Generic.List[double]]::new(); $x1sw = [Diagnostics.Stopwatch]::StartNew()
-$x1snap = { param($br, $sw) $script:x1n++; if ($script:x1n -eq 3) { Start-Sleep -Milliseconds 1000 }; if ($null -ne $br -and $null -ne $sw) { $br['a'] = $sw.Elapsed.TotalMilliseconds; $br['b'] = $br['a'] }; @{} }
-$x1loop = @(Invoke-UtilSampleCpuLoop (Join-Path $t 'r6a1.csv') (Join-Path $t 'r6a1.stop') 'no-such-process-name-xyz' 200 2600 { $script:x1cm.Add($x1sw.Elapsed.TotalMilliseconds); 5 } 0 0 0 0 $null '' $x1snap)
-$x1lines = @([IO.File]::ReadAllLines((Join-Path $t 'r6a1.csv')) | Select-Object -Skip 1)
-$x1bad = [Collections.Generic.List[string]]::new(); $x1stall = $null
-for ($i = 0; $i -lt $x1lines.Count -and $i + 1 -lt $script:x1cm.Count; $i++) {
+# the two counter reads it measured (recorded by the counter itself on the loop's own stopwatch), not the snapshots' span. The loop dates a read by the middle of
+# its bracket ($cmA..$cmB), so the two may differ by the two half-brackets and by nothing else, and only a bracket over 50 ms leaves counterMs empty.
+$script:x1n = 0; $script:x1cm = [Collections.Generic.List[double]]::new(); $script:x1br = [Collections.Generic.List[double]]::new(); $script:x1lag = $null
+$x1snap = { param($br, $sw) $script:x1n++; $script:x1br.Add($cmB - $cmA); if ($script:x1n -eq 3) { Start-Sleep -Milliseconds 1000; $script:x1lag = $sw.Elapsed.TotalMilliseconds - $script:x1cm[2] }; if ($null -ne $br -and $null -ne $sw) { $br['a'] = $sw.Elapsed.TotalMilliseconds; $br['b'] = $br['a'] }; @{} }
+$x1loop = @(Invoke-LoopForRows (Join-Path $t 'r6a1.csv') 6 { $script:x1cm.Add($w.Elapsed.TotalMilliseconds); 5 } $null $x1snap)
+$x1lines = @([IO.File]::ReadAllLines((Join-Path $t 'r6a1.csv')) | Select-Object -Skip 1 | Where-Object { ($_ -split ',')[1] -ne '' })
+$x1bad = [Collections.Generic.List[string]]::new()
+for ($i = 0; $i -lt $x1lines.Count; $i++) {
     $f = $x1lines[$i] -split ','
     $want = $script:x1cm[$i + 1] - $script:x1cm[$i]
-    if ($f.Count -lt 8 -or $f[7] -eq '') { $x1bad.Add("row$i-no-counterMs"); continue }
+    $wide = [math]::Max($script:x1br[$i], $script:x1br[$i + 1]) -gt 50
+    if ($f.Count -lt 8 -or $f[7] -eq '') { if (-not $wide) { $x1bad.Add("row$i-no-counterMs") }; continue }
+    if ($wide) { $x1bad.Add("row$i-counterMs-over-a-wide-bracket"); continue }
     $got = [double]::Parse($f[7], $inv)
-    if ([math]::Abs($got - $want) -gt 25) { $x1bad.Add("row$i-counterMs-$([math]::Round($got))-measured-$([math]::Round($want))") }
-    if ([double]::Parse($f[6], $inv) -ge 900 -and $null -eq $x1stall) { $x1stall = @{ intervalMs = [math]::Round([double]::Parse($f[6], $inv)); counterMs = [math]::Round($got) } }
+    if ([math]::Abs($got - $want) -gt ($script:x1br[$i] + $script:x1br[$i + 1]) / 2 + 0.01) { $x1bad.Add("row$i-counterMs-$([math]::Round($got, 3))-measured-$([math]::Round($want, 3))") }
 }
-$r['r6A1Loop'] = @{ rows = $x1lines.Count; bad = @($x1bad); stall = $x1stall; outputs = $x1loop.Count; created = [bool]$x1loop[-1].created }
+$r['r6A1Loop'] = @{ rows = $x1lines.Count; bad = @($x1bad); stallLagMs = [math]::Round([double]$script:x1lag); outputs = $x1loop.Count; created = [bool]$x1loop[-1].created }
 # ---- adversary 793d5dee A1 (r6 pass 9, exact case scaled 1 s -> 200 ms): app pid 1234 (stable start time) uses exactly one core; the snapshot reads
 # its cumulative CPU time, then the sampler is descheduled 800 ms (the finding's 15.25 s -> 19.25 s) before the snapshot returns. Every row's
 # appCpuCores must stay 1.0 and the windowed mean 1.0 (it was 0.789 at 793d5dee: the stalled row's delta was divided by a span that included the
-# stall, and the compensating row fell outside Play). The fake CPU time is a stopwatch of the test's own, so the seam behaves the same on any head.
+# stall, and the compensating row fell outside Play). The fake CPU time IS the read that dates the snapshot, so a host pause cannot come between them.
 $script:z1n = 0; $script:z1sw = [Diagnostics.Stopwatch]::StartNew()
 $z1snap = { param($br, $sw)
     $script:z1n++
-    if ($null -ne $br -and $null -ne $sw) { $br['a'] = $sw.Elapsed.TotalMilliseconds }
-    $cpu = $script:z1sw.Elapsed.TotalSeconds
-    if ($null -ne $br -and $null -ne $sw) { $br['b'] = $sw.Elapsed.TotalMilliseconds }
+    $cpu = $(if ($null -ne $sw) { $sw.Elapsed.TotalSeconds } else { $script:z1sw.Elapsed.TotalSeconds })
+    if ($null -ne $br -and $null -ne $sw) { $br['a'] = 1000 * $cpu; $br['b'] = 1000 * $cpu }
     if ($script:z1n -eq 5) { Start-Sleep -Milliseconds 800 }
     @{ '1234,1' = @(1234, $cpu) } }
-[void](Invoke-UtilSampleCpuLoop (Join-Path $t 'r6z1.csv') (Join-Path $t 'r6z1.stop') 'no-such-process-name-xyz' 200 3000 { 25 } 0 0 0 0 $null '' $z1snap)
+[void](Invoke-LoopForRows (Join-Path $t 'r6z1.csv') 7 { 25 } $null $z1snap)
 $z1p = ConvertFrom-UtilSampleCpuCsv ([IO.File]::ReadAllText((Join-Path $t 'r6z1.csv')))
 $z1rows = @($z1p.rows)
 $z1w = $null; $z1s = $null
@@ -751,8 +799,9 @@ $k1snap = { param($br, $sw)
     if ($script:k1n -eq 1) { $p = [pscustomobject]@{ Id = 1234; Path = 'C:\job\MLVApp.exe'; StartTime = $k1st; TotalProcessorTime = [TimeSpan]::FromSeconds(1) } }
     elseif ($script:k1n -eq 2) { $p = New-ReusedAppDouble }
     else { $p = [pscustomobject]@{ Id = 1234; Path = 'C:\other\Other.exe'; StartTime = $k1st.AddSeconds(500); TotalProcessorTime = [TimeSpan]::FromSeconds(2) } }
-    Get-UtilSampleAppSnapshot @($p) 'C:\job\MLVApp.exe' $sw $br }
-[void](Invoke-UtilSampleCpuLoop (Join-Path $t 'k1.csv') (Join-Path $t 'k1.stop') 'no-such-process-name-xyz' 200 700 { 5 } 0 0 0 0 $null '' $k1snap)
+    Get-UtilSampleAppSnapshot @($p) 'C:\job\MLVApp.exe' $sw $br
+    if ($null -ne $br -and $br.ContainsKey('a')) { $br['b'] = $br['a'] } }   # dated by one read: a pause between the two would leave intervalMs empty
+[void](Invoke-LoopForRows (Join-Path $t 'k1.csv') 2 { 5 } $null $k1snap)
 $k1rows = @([IO.File]::ReadAllLines((Join-Path $t 'k1.csv')) | Select-Object -Skip 1)
 $r['k1B1'] = @{ cpuUnderOldKey = $(if ($k1cur.ContainsKey($k1key)) { $k1cur[$k1key][1] }); keys = @($k1cur.Keys).Count; falseCpuSeconds = $k1false; reusedBeforeHandle = @($k1before.Keys).Count
     control = (@($k1ok.Keys) -join ';'); controlCpu = $(if ($k1ok.ContainsKey($k1key)) { $k1ok[$k1key][1] }); loopRows = $k1rows.Count
@@ -780,12 +829,12 @@ $a3firstOwned = [bool](Test-UtilSampleCpuOwned $utilSampleCpuStart $a3first)
 # ---- adversary 88e10edc A1 (scaled): two rows are written on a steady clock; right after row 2's closing clock read the wall clock steps back
 # 100 ms and the stop file appears, so the next poll's clock read observes the step and the stop-file check ends the loop before another row. At
 # 88e10edc that pending step was dropped with the loop: every written row was steady and the witness verified the window (null)
-$script:e1sq = 0; $script:e1armAt = -1; $script:e1stepped = $false; $script:e1n = 0; $e1stop = Join-Path $t 'e1.stop'
-$e1clock = { $script:e1sq++
-    if ($script:e1armAt -gt 0 -and $script:e1sq -ge $script:e1armAt -and -not $script:e1stepped) { $script:e1stepped = $true; [IO.File]::WriteAllText($e1stop, 'stop') }
+$script:e1stepped = $false; $e1stop = Join-Path $t 'e1.stop'
+$e1clock = {
+    if ($res.rows -ge 2 -and -not $script:e1stepped) { $script:e1stepped = $true; [IO.File]::WriteAllText($e1stop, 'stop') }
     if ($script:e1stepped) { [DateTime]::UtcNow.Ticks - 1000000 } else { [DateTime]::UtcNow.Ticks } }
-$e1snap = { param($br, $sw) $script:e1n++; if ($script:e1n -eq 3) { $script:e1armAt = $script:e1sq + 3 }; if ($null -ne $br -and $null -ne $sw) { $br['a'] = $sw.Elapsed.TotalMilliseconds; $br['b'] = $br['a'] }; @{} }
-$e1res = Invoke-UtilSampleCpuLoop (Join-Path $t 'e1.csv') $e1stop 'no-such-process-name-xyz' 200 5000 { 5 } 0 0 0 0 $e1clock '' $e1snap
+$e1snap = { param($br, $sw) if ($null -ne $br -and $null -ne $sw) { $br['a'] = $sw.Elapsed.TotalMilliseconds; $br['b'] = $br['a'] }; @{} }
+$e1res = Invoke-UtilSampleCpuLoop (Join-Path $t 'e1.csv') $e1stop 'no-such-process-name-xyz' 200 30000 { 5 } 0 0 0 0 $e1clock '' $e1snap
 $e1p = ConvertFrom-UtilSampleCpuCsv ([IO.File]::ReadAllText((Join-Path $t 'e1.csv')))
 $e1rows = @($e1p.rows)
 $e1w = $(if ($e1rows.Count -ge 2) { [ordered]@{ startUtc = $e1rows[0].fromUtc; endUtc = $e1rows[1].utc } })
@@ -858,7 +907,7 @@ $f1snap = { param($br, $sw)
     $script:f1n++
     if ($script:f1n -eq 3 -and $null -eq $script:f1lock) { $script:f1lock = [IO.File]::Open($f1csv, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite); $script:f1lock.Lock(0, 1099511627776) }
     if ($null -ne $br -and $null -ne $sw) { $br['a'] = $sw.Elapsed.TotalMilliseconds; $br['b'] = $br['a'] }; @{} }
-$f1res = & { $ErrorActionPreference = 'Continue'; Invoke-UtilSampleCpuLoop $f1csv (Join-Path $t 'f1w.stop') 'no-such-process-name-xyz' 200 2000 { 5 } 0 0 0 0 $null '' $f1snap 2>$null }
+$f1res = & { $ErrorActionPreference = 'Continue'; Invoke-UtilSampleCpuLoop $f1csv (Join-Path $t 'f1w.stop') 'no-such-process-name-xyz' 200 30000 { 5 } 0 0 0 0 $null '' $f1snap 2>$null }
 $f1res = @($f1res)[-1]
 $f1locked = ($null -ne $script:f1lock)
 if ($f1locked) { try { $script:f1lock.Unlock(0, 1099511627776) } catch { }; $script:f1lock.Dispose() }
@@ -1042,12 +1091,12 @@ $r['d2Loop'] = @{ rows = $d2rows.Count; maxStep = (@($d2rows | ForEach-Object { 
     witness = (Get-UtilSampleClockWitness $d2p $run ([ordered]@{ startUtc = $d2rows[0].fromUtc; endUtc = $d2rows[$d2rows.Count - 1].utc })) }
 # ---- the tail (adversary 88e10edc A1's shape, a sub-limit step this time): row 1 sees +20 ms and row 2 is steady; after row 2's closing read the clock
 # moves 10 ms more and the stop file appears, so only the tail read sees the cumulative 30 ms, and its own step is 10 ms
-$script:d3sq = 0; $script:d3armAt = -1; $script:d3stepped = $false; $script:d3n = 0; $script:d3off = 0.0; $d3stop = Join-Path $t 'd3.stop'
-$d3clock = { $script:d3sq++
-    if ($script:d3armAt -gt 0 -and $script:d3sq -ge $script:d3armAt -and -not $script:d3stepped) { $script:d3stepped = $true; $script:d3off = 30.0; [IO.File]::WriteAllText($d3stop, 'stop') }
+$script:d3stepped = $false; $script:d3n = 0; $script:d3off = 0.0; $d3stop = Join-Path $t 'd3.stop'
+$d3clock = {
+    if ($res.rows -ge 2 -and -not $script:d3stepped) { $script:d3stepped = $true; $script:d3off = 30.0; [IO.File]::WriteAllText($d3stop, 'stop') }
     [DateTime]::UtcNow.Ticks + [int64](1e4 * $script:d3off) }
-$d3snap = { param($br, $sw) $script:d3n++; if ($script:d3n -eq 2) { $script:d3off = 20.0 }; if ($script:d3n -eq 3) { $script:d3armAt = $script:d3sq + 3 }; if ($null -ne $br -and $null -ne $sw) { $br['a'] = $sw.Elapsed.TotalMilliseconds; $br['b'] = $br['a'] }; @{} }
-$d3res = Invoke-UtilSampleCpuLoop (Join-Path $t 'd3.csv') $d3stop 'no-such-process-name-xyz' 200 5000 { 5 } 0 0 0 0 $d3clock '' $d3snap
+$d3snap = { param($br, $sw) $script:d3n++; if ($script:d3n -eq 2) { $script:d3off = 20.0 }; if ($null -ne $br -and $null -ne $sw) { $br['a'] = $sw.Elapsed.TotalMilliseconds; $br['b'] = $br['a'] }; @{} }
+$d3res = Invoke-UtilSampleCpuLoop (Join-Path $t 'd3.csv') $d3stop 'no-such-process-name-xyz' 200 30000 { 5 } 0 0 0 0 $d3clock '' $d3snap
 $d3p = ConvertFrom-UtilSampleCpuCsv ([IO.File]::ReadAllText((Join-Path $t 'd3.csv')))
 $d3rows = @($d3p.rows)
 $r['d3Tail'] = @{ endedBy = $d3res.endedBy; stepped = $script:d3stepped; realRows = @($d3rows | Where-Object { $null -ne $_.total }).Count
@@ -1138,16 +1187,16 @@ $script:g3i = 0; $g3ck = @{ u = $null; m = 0.0; e = 0.0; maxStep = 0.0 }; $g3w =
 $g3tick = { $p0.Ticks + $(if ($script:g3i -gt 0) { [int64]$script:g3i * 10000000 + 250004 } else { 0 }) }
 for ($script:g3i = 0; $script:g3i -le 11; $script:g3i++) { $g3w.Elapsed.TotalMilliseconds = $script:g3i * 1000.0; [void](Read-UtilSampleClock $g3ck $g3w $g3tick) }
 $script:g3raw = [double]$g3ck.maxStep
-$g3rowCsv = Join-Path $t 'g3row.csv'
-[void](& { function Read-UtilSampleClock($Ck, $Watch, $UtcTicks) { $Ck.maxStep = $script:g3raw; [DateTime]::UtcNow }
-    Invoke-UtilSampleCpuLoop $g3rowCsv (Join-Path $t 'g3row.stop') 'no-such-process-name-xyz' 200 700 { 5 } 0 0 0 0 $null '' { param($br, $sw) @{} } })
+$g3rowCsv = Join-Path $t 'g3row.csv'; $g3rowStop = Join-Path $t 'g3row.stop'
+[void](& { function Read-UtilSampleClock($Ck, $Watch, $UtcTicks) { $Ck.maxStep = $script:g3raw; if ($res.rows -ge 2) { [IO.File]::WriteAllText($g3rowStop, 'stop') }; [DateTime]::UtcNow }
+    Invoke-UtilSampleCpuLoop $g3rowCsv $g3rowStop 'no-such-process-name-xyz' 200 30000 { 5 } 0 0 0 0 $null '' { param($br, $sw) @{} } })
 $g3rp = ConvertFrom-UtilSampleCpuCsv ([IO.File]::ReadAllText($g3rowCsv)); $g3rr = @($g3rp.rows)
 $script:g3c = 0; $script:g3arm = -1; $script:g3n = 0; $g3stop = Join-Path $t 'g3tail.stop'; $g3tailCsv = Join-Path $t 'g3tail.csv'
 $g3res = & { function Read-UtilSampleClock($Ck, $Watch, $UtcTicks) { $script:g3c++
         if ($script:g3arm -gt 0 -and $script:g3c -eq $script:g3arm + 2) { [IO.File]::WriteAllText($g3stop, 'stop') }
         if ($script:g3arm -gt 0 -and $script:g3c -ge $script:g3arm + 3) { $Ck.maxStep = $script:g3raw }
         [DateTime]::UtcNow }
-    Invoke-UtilSampleCpuLoop $g3tailCsv $g3stop 'no-such-process-name-xyz' 200 5000 { 5 } 0 0 0 0 $null '' { param($br, $sw) $script:g3n++; if ($script:g3n -eq 3) { $script:g3arm = $script:g3c }; @{} } }
+    Invoke-UtilSampleCpuLoop $g3tailCsv $g3stop 'no-such-process-name-xyz' 200 30000 { 5 } 0 0 0 0 $null '' { param($br, $sw) $script:g3n++; if ($script:g3n -eq 3) { $script:g3arm = $script:g3c }; @{} } }
 $g3res = @($g3res)[-1]
 $g3tp = ConvertFrom-UtilSampleCpuCsv ([IO.File]::ReadAllText($g3tailCsv)); $g3tr = @($g3tp.rows)
 $r['g3A3'] = @{ raw = $script:g3raw
@@ -1295,9 +1344,25 @@ class UtilSamplePureHelperTests(unittest.TestCase):
         self.assertEqual(a1["none"], "", "no nvidia-smi anywhere is the empty string")
 
     def test_r4_a2_a_stalled_read_is_not_followed_by_a_burst_of_catch_up_rows(self) -> None:
+        # judged by the boundaries the loop scheduled, never by the wall-clock gap between two rows (stampGapMs is there for the reader only)
         a2 = self.r["r4A2"]
-        self.assertGreaterEqual(a2["rows"], 3, a2)
-        self.assertGreaterEqual(a2["minGapMs"], 100, f"rows landed back to back after the stall (interval 200 ms): {a2}")
+        self.assertEqual((a2["rows"], a2["ticks"], a2["endedBy"]), (5, 5, "stop-file"), f"a row is not one scheduled tick: {a2}")
+        self.assertGreaterEqual(a2["overdue"], 1, f"the stall passed no boundary, so the probe tested nothing: {a2}")
+        self.assertEqual(a2["bad"], [], f"the rows after the stall caught up on boundaries it had passed: {a2}")
+
+    def test_r4_a2_a_late_tick_followed_by_one_on_time_is_not_a_burst(self) -> None:
+        # the hosted failure (minGapMs 77 over 6 rows): each row ran for its own boundary, one of them late
+        late = self.r["r4A2Late"]
+        self.assertEqual((late["rows"], late["ticks"], late["endedBy"]), (5, 5, "stop-file"), late)
+        self.assertGreaterEqual(late["lateMs"], 150, f"the probe let no tick in late: {late}")
+        self.assertEqual(late["bad"], [], f"a late tick read as a burst: {late}")
+
+    def test_r4_a2_the_schedule_oracle_is_red_on_a_loop_that_catches_up(self) -> None:
+        m = self.r["r4A2Mutants"]
+        self.assertEqual(m["sites"], 1, "the loop's re-basing line moved: the mutants below changed nothing")
+        for name, caught in (("burst", 2), ("atOnce", 1)):
+            with self.subTest(mutant=name):
+                self.assertGreaterEqual(len([b for b in m[name]["bad"] if "catch-up" in b]), caught, f"the oracle passed a loop that catches up: {m[name]}")
 
     def test_r5_k1_no_frozen_commit_byte_pin_in_this_test_file(self) -> None:
         # opus / fable r4 key K1 (catalogue P-01): T1 compared this tree's jobs with a frozen commit's generator, which reds on any later edit
@@ -1367,8 +1432,7 @@ class UtilSamplePureHelperTests(unittest.TestCase):
         loop = self.r["r6A1Loop"]
         self.assertGreaterEqual(loop["rows"], 3, loop)
         self.assertEqual(loop["bad"], [], f"a row's counterMs is not the span between the two counter reads it measured: {loop}")
-        self.assertIsNotNone(loop["stall"], f"the stalled snapshot left no long row: {loop}")
-        self.assertLess(loop["stall"]["counterMs"], 400, f"the stalled row's counter measured about 200 ms, not the snapshots' span: {loop}")
+        self.assertGreaterEqual(loop["stallLagMs"], 990, f"no snapshot was stalled after its counter read, so the two spans never differed: {loop}")
         self.assertEqual((loop["outputs"], loop["created"]), (1, True), "the loop emits one result, which says its CreateNew succeeded")
 
     def test_adv_793d5dee_a1_a_stall_after_the_snapshot_reads_is_not_part_of_their_interval(self) -> None:
@@ -1649,7 +1713,7 @@ class UtilSamplePureHelperTests(unittest.TestCase):
 
     def test_t5_a_throwing_counter_still_writes_rows_and_ends_typed(self) -> None:
         got = self.r["cpuLoopThrowingCounter"]
-        self.assertEqual(got["endedBy"], "deadline")
+        self.assertEqual(got["endedBy"], "stop-file")
         self.assertEqual(got["header"], "utc,cpuTotalPct,appPid,appCpuCores,fromUtc,clockStepMs,intervalMs,counterMs")
         self.assertGreaterEqual(got["rows"], 1)
         self.assertRegex(got["firstRow"], r"^\d{4}-\d\d-\d\dT[^,]+Z,,,,\d{4}-\d\d-\d\dT[^,]+Z,\d+(\.\d+)?,\d+(\.\d+)?,$",

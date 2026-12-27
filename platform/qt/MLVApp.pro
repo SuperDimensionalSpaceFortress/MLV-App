@@ -448,6 +448,7 @@ HEADERS += MainWindow.h \
            ViewerIdlePolicy.h \
            ViewerCursorSurfaces.h \
            ViewerMouseRetrievalHook.h \
+           PlaybackQualityStatusLabel.h \
            LookLabelOverlay.h \
            LookAssistFlavorUiLabels.h \
            PlaybackScopesDuringPlayback.h \
@@ -599,6 +600,7 @@ HEADERS += MainWindow.h \
     NoScrollSpinBox.h \
     NoScrollComboBox.h \
     TranscodeDialog.h \
+    TranscodeJobRunner.h \
     CrossElement.h \
     BadPixelFileHandler.h \
     ../../src/processing/tinyexpr/tinyexpr.h \
