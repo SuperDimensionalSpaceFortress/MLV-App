@@ -6652,11 +6652,14 @@ static void undo_14bit(uint16_t * raw_image_buff, size_t raw_image_size, uint32_
     int bits_shift = 14 - bpp;
     /* calculate rounding number to be added to the raw value before shifting right to minimize rounding error */
     uint32_t rounding_number = (uint32_t)pow(2, bits_shift - 1);
+    /* a fix can end above the lifted maximum, and white rounds up: no sample may pass the clip's own bit depth */
+    const uint32_t sample_max = (1u << bpp) - 1u;
 
     #pragma omp parallel for
     for(uint32_t i = 0; i < pixel_count; ++i)
     {
-        raw_image_buff[i] = (raw_image_buff[i] + rounding_number) >> bits_shift;
+        const uint32_t sample = (raw_image_buff[i] + rounding_number) >> bits_shift;
+        raw_image_buff[i] = (uint16_t)(sample > sample_max ? sample_max : sample);
     }
 }
 
@@ -7310,17 +7313,10 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
     if (stop_before_dual_iso)
     {
         /* The caller hands this frame to a second run, which lifts it to 14 bit itself, so it goes back in the clip's own
-         * bit depth. A fix can end above the lifted maximum and undo_14bit rounds up: cap both. */
+         * bit depth. */
         if (original_bits_per_pixel < 14)
         {
-            const uint16_t sample_max = (uint16_t)((1u << original_bits_per_pixel) - 1u);
-            const size_t sample_count = raw_image_size / sizeof(uint16_t);
             undo_14bit(raw_image_buff, raw_image_size, original_bits_per_pixel);
-            #pragma omp parallel for
-            for (size_t i = 0; i < sample_count; ++i)
-            {
-                if (raw_image_buff[i] > sample_max) raw_image_buff[i] = sample_max;
-            }
         }
         g_llrawproc_last_pre_dualiso_fix_ms = (mlv_stage_timing_now() - apply_start) * 1000.0;
         g_llrawproc_last_total_ms = g_llrawproc_last_pre_dualiso_fix_ms;

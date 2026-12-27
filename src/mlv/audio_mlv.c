@@ -321,6 +321,23 @@ void writeMlvAudioToWave(mlvObject_t * video, char * path)
     fclose(wave_file);
 }
 
+/* The bytes of silence that belong before audio block i: the time a skipped empty companion file took, or 0. Without it
+ * all later sound would play too early. The time between the two blocks around the gap, less the sound of the first. */
+static uint64_t mlv_audio_silence_before(const mlvObject_t * video, uint32_t i, uint64_t audio_sample_size)
+{
+    if (i == 0 || video->index_empty_chunks == 0) return 0;
+    const frame_index_t * prev = &video->audio_index[i - 1u];
+    const frame_index_t * next = &video->audio_index[i];
+    const uint64_t first_time = video->video_index[0].frame_time;
+    const uint64_t last_time = video->video_index[video->frames - 1u].frame_time;
+    if (next->chunk_num <= prev->chunk_num + 1 || next->frame_time <= prev->frame_time
+     || last_time <= first_time || next->frame_time - prev->frame_time > last_time - first_time) return 0;
+    const uint64_t samples = (uint64_t)((double)(next->frame_time - prev->frame_time) * (double)video->WAVI.samplingRate
+                                        / 1000000.0 + 0.5);
+    const uint64_t present = prev->frame_size / audio_sample_size;
+    return samples > present ? (samples - present) * audio_sample_size : 0;
+}
+
 void readMlvAudioData(mlvObject_t * video)
 {
     if (!video) return;
@@ -339,6 +356,7 @@ void readMlvAudioData(mlvObject_t * video)
     int fread_err = 1;
     uint64_t mlv_audio_buffer_offset = 0;
     uint64_t allocated_size = initMlvAudioSize(video);
+    for (uint32_t i = 1; i < video->audios; ++i) allocated_size += mlv_audio_silence_before(video, i, audio_sample_size);
     if (allocated_size > SIZE_MAX) return;
     uint8_t * mlv_audio_buffer = allocated_size ? malloc(allocated_size) : NULL;
     uint64_t mlv_audio_size = allocated_size;
@@ -429,6 +447,9 @@ void readMlvAudioData(mlvObject_t * video)
     {
         for (uint32_t i = 0; i < video->audios; ++i)
         {
+            const uint64_t silence = mlv_audio_buffer ? mlv_audio_silence_before(video, i, audio_sample_size) : 0;
+            if (silence) memset(mlv_audio_buffer + mlv_audio_buffer_offset, 0, (size_t)silence);
+            mlv_audio_buffer_offset += silence;
             pthread_mutex_lock(video->main_file_mutex + video->audio_index[i].chunk_num);
             /* Go to audio block position */
             file_set_pos(video->file[video->audio_index[i].chunk_num], video->audio_index[i].frame_offset, SEEK_SET);

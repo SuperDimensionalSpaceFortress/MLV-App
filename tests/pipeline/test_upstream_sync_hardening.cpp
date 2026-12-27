@@ -700,6 +700,127 @@ TEST(UpstreamSyncHardening, TwoEmptyCompanionFilesFillEachLostFrameOnce)
     assertEveryFrameInItsPlace({ onTime({ 0, 1 }), {}, onTime({ 5, 2 }), {}, onTime({ 6, 7 }) }, 8, 2);
 }
 
+/* Adversary pass 2, A1: the lost frame 2 lies below the highest frame of the main file. */
+TEST(UpstreamSyncHardening, EmptyCompanionFileKeepsThePlaceOfALostFrameBelowTheHighest)
+{
+    assertEveryFrameInItsPlace({ onTime({ 0, 1, 3 }), {}, onTime({ 4, 5 }) }, 6, 1);
+}
+
+/* Pass 2, A2: frame 2 comes late, after the even times of the lost frames 3 and 4; they must still come after it. */
+TEST(UpstreamSyncHardening, PlaceholdersAfterAnEmptyCompanionFileComeAfterALateFrame)
+{
+    assertEveryFrameInItsPlace({ onTime({ 0, 1 }), {}, { { 5, 202000 }, { 2, 180000 }, { 6, 242000 } } }, 7, 2);
+}
+
+/* Pass 2, A3: damage in the file after the empty one does not bring the check of the times back. */
+TEST(UpstreamSyncHardening, DamageAfterAnEmptyCompanionFileKeepsFramesInPlace)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeFrameFiles(dir, { onTime({ 0, 1 }), {}, onTime({ 2 }), { { 4, 202000 }, { 5, 242000 } } }));
+    ASSERT_TRUE(writeSyntheticClip(sequenceFilePath(dir, 1), syntheticMlviBlock(MLV_VIDEO_CLASS_RAW, 0) + QByteArray(1, '\x00')));
+    SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    ASSERT_EQ(6, static_cast<int>(getMlvFrames(clip.video())));
+    ASSERT_EQ(1, static_cast<int>(clip.video()->index_damage_regions));
+    for (uint32_t index = 0; index < 6u; ++index)
+    {
+        const uint32_t number = clip.video()->video_index[index].frame_number;
+        ASSERT_EQ(index, number);
+    }
+}
+
+/* Pass 2, A6: frame 2 is there but holds no data. It keeps its own entry, and no placeholder is counted for it. */
+TEST(UpstreamSyncHardening, FrameWithoutDataAfterAnEmptyCompanionFileIsNotCountedAsAPlaceholder)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeFrameFiles(dir, { onTime({ 0, 1 }), {}, onTime({ 3 }) }));
+    const QByteArray payload(static_cast<int>(kSyntheticPackedSize), '\x00');
+    ASSERT_TRUE(writeSyntheticClip(sequenceFilePath(dir, 1),
+                                   syntheticMlviBlock(MLV_VIDEO_CLASS_RAW, 3)
+                                       + syntheticVidfBlock(payload, 3, sequenceFrameTime(3))
+                                       + syntheticVidfBlock(QByteArray(), 2, sequenceFrameTime(2))
+                                       + syntheticVidfBlock(payload, 4, sequenceFrameTime(4))));
+    SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    ASSERT_EQ(5, static_cast<int>(getMlvFrames(clip.video())));
+    int withoutData = 0;
+    for (std::size_t index = 0; index < 5u; ++index)
+    {
+        const uint32_t number = clip.video()->video_index[index].frame_number;
+        ASSERT_EQ(static_cast<uint32_t>(index), number);
+        withoutData += clip.indexedFrameSize(index) == 0 ? 1 : 0;
+    }
+    ASSERT_EQ(1, withoutData);
+    ASSERT_EQ(2, static_cast<int>(clip.video()->video_index[2].chunk_num));   /* the frame's own entry, from its own file */
+    ASSERT_EQ(0, static_cast<int>(clip.video()->index_placeholder_frames));
+}
+
+/* Pass 2, A4: 48000 Hz mono, 40 ms of sound in each block. The sound of frame 1 is lost with its file: silence takes its
+ * place, so the sound of frame 2 starts at sample 3840 and not at 1920. */
+TEST(UpstreamSyncHardening, SoundAfterAnEmptyCompanionFileStaysWithItsFrame)
+{
+    const auto wavi = [] {
+        mlv_wavi_hdr_t header;
+        std::memset(&header, 0, sizeof header);
+        std::memcpy(header.blockType, "WAVI", 4);
+        header.blockSize = static_cast<uint32_t>(sizeof header);
+        header.timestamp = 1100;
+        header.format = 1;
+        header.channels = 1;
+        header.samplingRate = 48000;
+        header.bytesPerSecond = 96000;
+        header.blockAlign = 2;
+        header.bitsPerSample = 16;
+        return QByteArray(reinterpret_cast<const char *>(&header), sizeof header);
+    };
+    const auto audf = [](uint32_t number, uint64_t time, int16_t value) {
+        const std::vector<int16_t> samples(1920, value);
+        mlv_audf_hdr_t header;
+        std::memset(&header, 0, sizeof header);
+        std::memcpy(header.blockType, "AUDF", 4);
+        header.blockSize = static_cast<uint32_t>(sizeof header + samples.size() * sizeof(samples[0]));
+        header.timestamp = time;
+        header.frameNumber = number;
+        return QByteArray(reinterpret_cast<const char *>(&header), sizeof header)
+            + QByteArray(reinterpret_cast<const char *>(samples.data()), static_cast<int>(samples.size() * sizeof(samples[0])));
+    };
+    const auto withSound = [](QByteArray block) {
+        const uint16_t wav = 1;   /* audioClass of the file header */
+        std::memcpy(block.data() + offsetof(mlv_file_hdr_t, audioClass), &wav, sizeof wav);
+        return block;
+    };
+    const QByteArray payload(static_cast<int>(kSyntheticPackedSize), '\x00');
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeSyntheticClip(sequenceFilePath(dir, kMainFile),
+                                   withSound(syntheticMlviBlock(MLV_VIDEO_CLASS_RAW, 1))
+                                       + syntheticRawiBlock(static_cast<uint16_t>(kSyntheticWidth),
+                                                            static_cast<uint16_t>(kSyntheticHeight), kSyntheticBitdepth)
+                                       + wavi() + syntheticVidfBlock(payload, 0, 2000) + audf(0, 2000, 1000)));
+    ASSERT_TRUE(writeSyntheticClip(sequenceFilePath(dir, 0), QByteArray()));
+    ASSERT_TRUE(writeSyntheticClip(sequenceFilePath(dir, 1),
+                                   withSound(syntheticMlviBlock(MLV_VIDEO_CLASS_RAW, 1))
+                                       + syntheticVidfBlock(payload, 2, 82000) + audf(2, 82000, 2000)));
+    SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    ASSERT_EQ(3, static_cast<int>(getMlvFrames(clip.video())));
+    ASSERT_TRUE(clip.video()->audio_data != nullptr);
+    ASSERT_TRUE(clip.video()->audio_size >= 5760u * sizeof(int16_t));
+    const auto sampleAt = [&clip](std::size_t position) {
+        int16_t value = 0;
+        std::memcpy(&value, reinterpret_cast<const char *>(clip.video()->audio_data) + position * sizeof value, sizeof value);
+        return static_cast<int>(value);
+    };
+    ASSERT_EQ(1000, sampleAt(0));
+    ASSERT_EQ(1000, sampleAt(1919));
+    ASSERT_EQ(0, sampleAt(1920));
+    ASSERT_EQ(0, sampleAt(3839));
+    ASSERT_EQ(2000, sampleAt(3840));
+    ASSERT_EQ(2000, sampleAt(5759));
+}
+
 /* Adversary pass 1, A3: a preview open has one frame, and that one must be a picture. */
 TEST(UpstreamSyncHardening, PreviewOpenPastAnEmptyCompanionFileShowsAFrameWithData)
 {

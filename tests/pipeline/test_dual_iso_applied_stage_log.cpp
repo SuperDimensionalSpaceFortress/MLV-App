@@ -495,6 +495,7 @@ TEST(DualIsoAppliedOutcome, DarkFrameIsSubtractedInTheScaleOfTheFrameBelow14Bit)
         const int shift = 12 - bits;
         std::vector<uint16_t> source(static_cast<std::size_t>(kPicture) * kPicture, static_cast<uint16_t>(1000 >> shift));
         source[0] = static_cast<uint16_t>(512 >> shift);
+        source[1] = static_cast<uint16_t>(4093 >> shift);   // its dark sample is below black, so it ends above white
         for (const bool smaller : { true, false })
         {
             for (const bool with_dims : { false, true })
@@ -509,6 +510,7 @@ TEST(DualIsoAppliedOutcome, DarkFrameIsSubtractedInTheScaleOfTheFrameBelow14Bit)
                 ASSERT_TRUE(raw->dark_frame_data != nullptr);
                 std::fill_n(raw->dark_frame_data, source.size(), static_cast<uint16_t>(640 >> shift));
                 raw->dark_frame_data[0] = static_cast<uint16_t>(2048 >> shift);
+                raw->dark_frame_data[1] = static_cast<uint16_t>(508 >> shift);
                 raw->dark_frame_hdr.bits_per_pixel = static_cast<uint32_t>(bits);
                 raw->dark_frame_hdr.black_level = static_cast<uint32_t>(512 >> shift);
                 raw->dark_frame_loaded_mode = 2;   // DF_INT (darkframe.h)
@@ -524,6 +526,8 @@ TEST(DualIsoAppliedOutcome, DarkFrameIsSubtractedInTheScaleOfTheFrameBelow14Bit)
                 }
                 ASSERT_EQ(872 >> shift, sample);
                 ASSERT_EQ(0, static_cast<int>(out[0]));
+                // Pass 2, A5: white stays white. It rounded up to 1 << bits, which the packing of the bit depth cuts to 0.
+                ASSERT_EQ((1 << bits) - 1, static_cast<int>(out[1]));
             }
         }
     }
