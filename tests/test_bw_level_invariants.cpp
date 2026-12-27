@@ -1,3 +1,4 @@
+// No project builds this file: it checks its own copy of the formula. The product is tested in tests/pipeline/test_bw_level_invariants_rows.cpp.
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
