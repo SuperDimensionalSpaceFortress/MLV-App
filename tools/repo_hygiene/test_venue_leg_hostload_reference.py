@@ -87,6 +87,19 @@ CLOCK_HOOKS = (
 FAR_BUDGET = "-ReadTimeoutSec 600"
 FAR_END = "-CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(3600))"
 
+# A row about what the caller does with a FINISHED worker has to know it finished before the caller looks, however slow the runner. Invoke-VenueBoundedRead calls no function between
+# its wait's sample and its look on the no-clock path, so the point is a variable breakpoint on the write of $done there (set from the module's scope, so it sees the wait's locals;
+# the module has no seam for it). It acts once: it waits for the worker's handle, at most 60 s, and then, with lateSec set, makes the read's own wait clock show that many seconds.
+# The script prints $global:lateLook: 'True' = the worker had finished; 'False' = still running after 60 s (the host); 'not-run' = the point was never reached.
+LATE_LOOK_HOOK = (
+    "$global:lateSec = 0; $global:lateLook = 'not-run'; "
+    "& (Get-Module VenueChain) { param($m) $null = Set-PSBreakpoint -Script $m -Variable done -Mode Write -Action { "
+    "if ($global:lateLook -eq 'not-run' -and $null -ne $async) { $global:lateLook = [string]$async.AsyncWaitHandle.WaitOne(60000); "
+    "if ($global:lateSec -gt 0) { Set-Variable -Scope 1 -Name waitClock -Value ([pscustomobject]@{ Elapsed = [TimeSpan]::FromSeconds($global:lateSec) }) } } } "
+    f"}} '{MODULE}'; "
+)
+NOT_LOOKED_AFTER_THE_WORKER = "not a product result: the worker was still running 60 s after the wait's sample (a slow host), or the test's hook never ran"
+
 
 def ps_json(value: object) -> str:
     """A PowerShell expression that yields the JSON value as objects (ConvertFrom-Json), or $null."""
@@ -1435,79 +1448,87 @@ class HostLoadWaitHonoursUtcDeadlineTests(unittest.TestCase):
         # the worker has answered before the loop looks (VenueTestPreWaitDelayMs 500); the UTC reads are U0 at entry and setup, U0+120 s at the loop's check, then U0 again (a clock read
         # that steps back, or one throw/null read that then recovers). RED on 9bc903a3: the loop saw the end passed, but WaitOne(0) found the answer, the recovered clock passed the
         # answer check, and 42 was returned as answered. An end once seen passed is final: no answer.
+        # "The worker has answered before the loop looks" is waited for (LATE_LOOK_HOOK), never assumed from a 500 ms stall.
         for label, third in (("step", "[DateTime]::UtcNow.AddSeconds(120)"), ("throw", "throw 'no wall clock'"), ("null", "$null")):
             with self.subTest(third_read=label):
                 body = (
+                    LATE_LOOK_HOOK +
                     "$vc = Get-Module VenueChain; "
-                    f"& $vc {{ $script:n = 0; $script:VenueTestPreWaitDelayMs = 500; $script:VenueTestUtcNowScript = {{ $script:n++; if ($script:n -eq 3) {{ {third} }} else {{ [DateTime]::UtcNow }} }} }}; "
+                    f"& $vc {{ $script:n = 0; $script:VenueTestUtcNowScript = {{ $script:n++; if ($script:n -eq 3) {{ {third} }} else {{ [DateTime]::UtcNow }} }} }}; "
                     "$r = & $vc { $sw = [Diagnostics.Stopwatch]::StartNew(); Invoke-VenueBoundedRead -ScriptText 'param($a) 42' -Argument 0 -TimeoutSec 20 -Clock $sw -EndSec 20 -EndUtc ([DateTime]::UtcNow.AddSeconds(60)) }; "
+                    "Write-Output ('HOOK=' + $global:lateLook); "
                     "Write-Output ('ANSWERED=' + $r.answered); Write-Output ('VALUE=' + (@($r.value) -join ',')); Write-Output ('ERR=' + $r.error); Write-Output ('READS=' + (& $vc { $script:n })); "
                     "Complete-VenueProcess -ExitCode 0")
                 p = run_ps(body)
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
+                self.assertEqual(got["HOOK"], "True", f"{NOT_LOOKED_AFTER_THE_WORKER}: {got}")
                 self.assertEqual(got["ANSWERED"], "False", f"an answer seen after the wait saw the UTC end passed was acted on: {got}")
                 self.assertEqual(got["VALUE"], "", got)
                 self.assertIn("absolute end", got["ERR"], got)
 
     def test_adv3_a1_an_answer_seen_after_the_reads_own_bound_is_never_acted_on(self) -> None:
-        # adversary-48578eab.json A1 (introduced), its input: VenueTestPostWaitSampleDelayMs (the caller stalls right after the wait's sample; 5 s here, the input's 1.5 left a slow
-        # worker 0.4 s before the row read "no answer" and failed), a worker that answers 42 after
-        # 1.1 s, -TimeoutSec 1, a running -Clock with -EndSec 20, -EndUtc U0+60 s. The read's OWN bound (1 s on its wait clock) has run out when the loop looks; its last look
-        # (WaitOne(0)) found the finished worker, and the late checks read only the optional caller ends, so 42 was returned as answered. Each row leaves out one or both optional
-        # clocks (the no-clock row is pass-2 ADVISORY A2's path): an answer seen after the read's own bound is never acted on, on every path.
+        # adversary-48578eab.json A1 (introduced), its input: the caller stalls right after the wait's sample, a worker that answers 42 after 1.1 s, -TimeoutSec 1, a running -Clock,
+        # -EndUtc. The read's OWN bound (1 s on its wait clock) has run out when the loop looks; its last look (WaitOne(0)) found the finished worker, and the late checks read only the
+        # optional caller ends, so 42 was returned as answered. Each row leaves out one or both optional clocks (the no-clock row is pass-2 ADVISORY A2's path): an answer seen after the
+        # read's own bound is never acted on, on every path.
+        # The late answer is made, not waited for: LATE_LOOK_HOOK holds the caller until the worker has finished, then the read's own clock shows 16 s. The caller's ends are far off.
         rows = (
-            ("clock+utc", "-Clock $sw -EndSec 20 -EndUtc ([DateTime]::UtcNow.AddSeconds(60))"),
-            ("clock-only", "-Clock $sw -EndSec 20"),
-            ("utc-only", "-EndUtc ([DateTime]::UtcNow.AddSeconds(60))"),
+            ("clock+utc", "-Clock $sw -EndSec 600 -EndUtc ([DateTime]::UtcNow.AddSeconds(3600))"),
+            ("clock-only", "-Clock $sw -EndSec 600"),
+            ("utc-only", "-EndUtc ([DateTime]::UtcNow.AddSeconds(3600))"),
             ("no-clock", ""),
         )
         for label, extra in rows:
             with self.subTest(row=label):
-                for stall_ms in (5000, 15000):   # "no answer" = the worker had not finished when the caller looked, which shows nothing about a late answer: look later
-                    body = (
-                        "$vc = Get-Module VenueChain; "
-                        f"& $vc {{ $script:VenueTestPostWaitSampleDelayMs = {stall_ms} }}; "
-                        "$r = & $vc { param($x)$sw = [Diagnostics.Stopwatch]::StartNew(); "
-                        "Invoke-Expression ('Invoke-VenueBoundedRead -ScriptText ''param($a) [Threading.Thread]::Sleep(1100); 42'' -Argument 0 -TimeoutSec 1 ' + $x) } "
-                        f"'{extra}'; "
-                        "Write-Output ('ANSWERED=' + $r.answered); Write-Output ('VALUE=' + (@($r.value) -join ',')); Write-Output ('ERR=' + $r.error); "
-                        "Complete-VenueProcess -ExitCode 0")
-                    p = run_ps(body)
-                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-                    got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
-                    if not got.get("ERR", "").startswith("no answer in"):
-                        break
+                body = (
+                    LATE_LOOK_HOOK +
+                    "$global:lateSec = 16; "
+                    "$vc = Get-Module VenueChain; "
+                    "$r = & $vc { param($x)$sw = [Diagnostics.Stopwatch]::StartNew(); "
+                    "Invoke-Expression ('Invoke-VenueBoundedRead -ScriptText ''param($a) [Threading.Thread]::Sleep(1100); 42'' -Argument 0 -TimeoutSec 1 ' + $x) } "
+                    f"'{extra}'; "
+                    "Write-Output ('HOOK=' + $global:lateLook); "
+                    "Write-Output ('ANSWERED=' + $r.answered); Write-Output ('VALUE=' + (@($r.value) -join ',')); Write-Output ('ERR=' + $r.error); "
+                    "Complete-VenueProcess -ExitCode 0")
+                p = run_ps(body)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
+                self.assertEqual(got["HOOK"], "True", f"{NOT_LOOKED_AFTER_THE_WORKER}: {got}")
                 self.assertEqual(got["ANSWERED"], "False", f"an answer seen after the read's own 1 s bound was acted on: {got}")
                 self.assertEqual(got["VALUE"], "", got)
-                self.assertIn("read's own bound", got["ERR"], got)
+                self.assertIn("an answer seen 15 s after the read's own bound", got["ERR"], got)
 
     def test_adv3_a2_a_job_result_seen_after_its_own_bound_reads_unknown(self) -> None:
         # adversary-9bc903a3.json ADVISORY A2 (the no-clock path, closed by the A1 fix): Get-VenueJobResult -TimeoutSec 1 reads a result.json that is there at once, but the caller stalls
         # after the wait's sample. RED on 48578eab: FOUND, acted on past its own bound. It reads UNKNOWN, typed.
-        # Neither half rests on the runner's speed: the stall is 5 s (the input's 1.5), so a slow read has still finished when the caller looks and is judged for lateness ("an answer
-        # seen"); a read slower than that ("no answer in 1 s") shows nothing about lateness and is run once more with a 15 s stall. The control, with no stall, has a 30 s bound of its own.
+        # The late answer is made, not waited for: LATE_LOOK_HOOK holds the caller until the module's own read has finished, then the read's clock shows 16 s. The control, with the
+        # clock left alone, has the longest bound the call takes, and shows that the fixture was decoded: FOUND alone does not (a read of no file reads FOUND with no result).
         with tempfile.TemporaryDirectory() as d:
-            (Path(d) / "outbox").mkdir()
-            (Path(d) / "outbox" / "job1.result.json").write_text('{"status":"done"}', encoding="utf-8")
-            for stall_ms in (5000, 15000):
-                p = run_ps(
-                    f"$vc = Get-Module VenueChain; & $vc {{ $script:VenueTestPostWaitSampleDelayMs = {stall_ms} }}; "
-                    f"$r = Get-VenueJobResult -AgentShare '{d}' -JobId 'job1' -TimeoutSec 1; "
-                    "Write-Output ('STATE=' + $r.state); Write-Output ('ERR=' + $r.error); "
-                    "& $vc { $script:VenueTestPostWaitSampleDelayMs = 0 }; "
-                    f"$c = Get-VenueJobResult -AgentShare '{d}' -JobId 'job1' -TimeoutSec 30; "
-                    "Write-Output ('CONTROL=' + $c.state); Write-Output ('CONTROLSTATUS=' + $c.result.status); Write-Output ('CONTROLERR=' + ($c.error -replace '\\s+', ' ')); "
-                    "Complete-VenueProcess -ExitCode 0")
-                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-                got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
-                if not got.get("ERR", "").startswith("no answer in"):
-                    break
+            share = Path(d) / "share"
+            (share / "outbox").mkdir(parents=True)
+            fixtures = [share / "outbox" / "job1.result.json"]
+            if os.name != "nt":   # the module joins the path with backslashes; off Windows they are ordinary characters of a file name, and [IO.File] opens exactly that name
+                fixtures.append(Path(f"{share}\\outbox\\job1.result.json"))
+            for fixture in fixtures:
+                fixture.write_text('{"status":"done"}', encoding="utf-8")
+            p = run_ps(
+                LATE_LOOK_HOOK +
+                "$global:lateSec = 16; "
+                f"$r = Get-VenueJobResult -AgentShare '{share}' -JobId 'job1' -TimeoutSec 1; "
+                "Write-Output ('HOOK=' + $global:lateLook); Write-Output ('STATE=' + $r.state); Write-Output ('ERR=' + $r.error); "
+                "$global:lateSec = 0; "
+                f"$c = Get-VenueJobResult -AgentShare '{share}' -JobId 'job1' -TimeoutSec 600; "
+                "Write-Output ('CONTROL=' + $c.state); Write-Output ('CONTROLSTATUS=' + $c.result.status); Write-Output ('CONTROLERR=' + ($c.error -replace '\\s+', ' ')); "
+                "Complete-VenueProcess -ExitCode 0")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
+        self.assertEqual(got["HOOK"], "True", f"{NOT_LOOKED_AFTER_THE_WORKER}: {got}")
         self.assertEqual(got["STATE"], "UNKNOWN", f"a job result seen after the read's own bound was acted on: {got}")
-        self.assertIn("read's own bound", got["ERR"], got)
-        self.assertEqual(got["CONTROL"], "FOUND", f"control: no stall, the same read is found: {got}")
-        if os.name == "nt":  # the module joins the path with backslashes, as the venue hosts do
-            self.assertEqual(got["CONTROLSTATUS"], "done", f"control: the file was read, FOUND alone does not show it: {got}")
+        self.assertIn("an answer seen 15 s after the read's own bound", got["ERR"], got)
+        self.assertEqual(got["CONTROL"], "FOUND", f"control: the clock left alone, the same read is found: {got}")
+        self.assertEqual(got["CONTROLSTATUS"], "done", f"control: the fixture was not decoded, so FOUND shows nothing: {got}")
+        self.assertEqual(got["CONTROLERR"], "", got)
 
     def test_d_the_bounded_read_is_handed_the_absolute_end(self) -> None:
         # structural pin: Read-VenueFileBytesBounded forwards -EndUtc into Invoke-VenueBoundedRead's wait (the one wait both host-load reads, and so the chain, batch and baseline, use)
