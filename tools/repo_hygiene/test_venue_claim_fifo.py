@@ -30,6 +30,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -59,38 +60,80 @@ def utc_iso(dt: datetime) -> str:
 
 TICKET_READ_LIMIT_SEC = 5.0
 
+# the log event words the checks here search for: a new check for a new event adds it (test_the_temp_root_guard_knows_every_event_word_these_checks_spell)
+EVENT_WORDS = ("TICKET_TAKEN", "TICKET_KEPT", "TICKET_DROPPED", "TICKET_ENDED", "TICKET_STALE_REMOVED", "TICKET_RETAKEN", "TICKET_UNAVAILABLE", "TICKET_QUEUE", "TICKET_PHASE_", "TICKET_DUMP",
+               "CLAIM_HELD", "CLAIM_TAKEN", "CLAIM_RELEASED", "CLAIM_STATUS", "CLAIM_LATE_GRANT", "BATCH_WAIT", "BATCH_RUN_START", "BATCH_END", "CHAIN_START",
+               "GATE_BUSY", "GATE_CUTOFF", "GATE_UNREADABLE", "GATE_READ_RETRY")
+
+READ_ONCE: list = []   # non-empty inside read_once()
+
+
+@contextmanager
+def read_once():
+    """Inside, read_past_a_hold reads once: in a poll the next poll is the retry, and a failure message takes what it can get."""
+    READ_ONCE.append(None)
+    try:
+        yield
+    finally:
+        READ_ONCE.pop()
+
+
+def a_hold(exc: PermissionError) -> bool:
+    """A sharing violation: open() reports it as errno 13 with NO winerror (it goes through the C runtime); a Win32 call gives 5 or 32."""
+    return getattr(exc, "winerror", None) in (None, 5, 32)
+
 
 def quoted(read) -> str:
-    """What a failure message quotes from a live file: a refused read is said in the message, never raised in place of the failure."""
+    """What a failure message quotes from a live file: one read, and a refused one is said in the message, never raised in place of the failure."""
     try:
-        return read()
+        with read_once():
+            return read()
     except OSError as exc:
         return f"(the log was not read: {exc!r})"
 
 
 def refuse_event_words(case_dir: Path) -> None:
     """The venue logs print run dirs as they are and many checks here look for an event word anywhere in a line, so no fixture path may carry one."""
-    if re.search(r"(TICKET|CLAIM|BATCH|CHAIN|GATE)_[A-Z]", str(case_dir)):
+    if any(word in str(case_dir) for word in EVENT_WORDS):
         raise AssertionError(f"the temp root carries a log event word, so a path line would read as that event: {case_dir}")
 
 
 def read_past_a_hold(read, limit_sec: float = TICKET_READ_LIMIT_SEC, clock=time.monotonic, sleep=time.sleep):
-    """read(), again every 50 ms while Windows refuses it for a sharing violation, so another process's hold on a live log does not fail a check; it gives up with that error once a read that started at or
-    past limit_sec was refused. Everything else is raised at once."""
-    end = clock() + limit_sec
+    """read(), again every 50 ms while Windows refuses it for a sharing violation, so another process's hold on a live log does not fail a check; it gives up with that error once a read whose start was
+    sampled at or past limit_sec was refused. A thread held between that sample and its open can add one refused open past the limit, never more: no sample tells when the open after it starts.
+    Everything else is raised at once. Inside read_once() the limit is zero."""
+    end = clock() + (0.0 if READ_ONCE else limit_sec)
     while True:
         last = clock() >= end
         try:
             return read()
         except PermissionError as exc:
-            if last or getattr(exc, "winerror", None) not in (None, 5, 32):
+            if last or not a_hold(exc):
                 raise
         sleep(max(0.0, min(0.05, end - clock())))
 
 
+def wait_until(predicate, timeout: float) -> bool:
+    """True when predicate() is seen true at or before timeout seconds. A log read inside is made once and a refused one is "not yet", so no read adds a budget of its own to the wait."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        try:
+            with read_once():
+                hit = predicate()
+        except PermissionError as exc:
+            if not a_hold(exc):
+                raise
+            hit = False
+        if hit:
+            return time.monotonic() <= end
+        time.sleep(0.2)
+    return False
+
+
 def read_one_ticket(ticket_dir: Path, context=lambda: "", limit_sec: float = TICKET_READ_LIMIT_SEC, clock=time.monotonic, sleep=time.sleep, read=lambda f: f.read_text(encoding="utf-8"), name: str | None = None) -> dict:
     """The one ticket in ticket_dir, whose live owner may be replacing it (a heartbeat): Windows can refuse that one read. Listed and read again, every 50 ms, only on a sharing violation or on a file gone
-    since the listing; it gives up with that error once a read that started at or past limit_sec was refused. Everything else is raised at once, broken JSON too (the writer publishes with a move).
+    since the listing; it gives up with that error once a read whose start was sampled at or past limit_sec was refused (at most one more refused open than that, as in read_past_a_hold). Everything else is
+    raised at once, broken JSON too (the writer publishes with a move).
     name is the file the ticket must be. A wrong count or name fails at that listing, and context() is read for the message only, outside the retry: its own OSError is quoted, never retried."""
     def fail(what: str):
         raise AssertionError(f"{what}\n{quoted(context)}")
@@ -105,8 +148,7 @@ def read_one_ticket(ticket_dir: Path, context=lambda: "", limit_sec: float = TIC
         try:
             text = read(files[0])
         except (PermissionError, FileNotFoundError) as exc:
-            # open() reports a sharing violation as errno 13 with NO winerror (it goes through the C runtime); a Win32 call gives 5 or 32
-            if last or (isinstance(exc, PermissionError) and getattr(exc, "winerror", None) not in (None, 5, 32)):
+            if last or (isinstance(exc, PermissionError) and not a_hold(exc)):
                 raise
         else:
             return json.loads(text)
@@ -192,12 +234,8 @@ class VenueClaimFifoTests(unittest.TestCase):
         return Path(p.out_path).read_text(encoding="utf-8", errors="replace")   # type: ignore[attr-defined]
 
     def wait_for(self, predicate, what: str, timeout: float = 60.0) -> None:
-        t0 = time.time()
-        while time.time() - t0 < timeout:
-            if predicate():
-                return
-            time.sleep(0.2)
-        self.fail(f"timed out waiting for {what}")
+        if not wait_until(predicate, timeout):
+            self.fail(f"timed out waiting for {what}")
 
     def log_has(self, run_dir: Path, needle: str) -> bool:
         f = run_dir / "chain.log"
@@ -370,7 +408,8 @@ $plain = Request-VenueClaim -Venue bachelor -RunDir 'run-L2' -ClaimDir $d
         outs = [self.finish(p, 240) for p in (px, pa, pb)]
         self.assertEqual([p.returncode for p in (px, pa, pb)], [0, 0, 0], "\n----\n".join(outs))
         self.assertEqual(self.leg_starts(), ["fx-c.json", "fx-a.json", "fx-b.json"], "B, the later arrival, polled faster and took the claim first: no FIFO")
-        self.assertTrue(any("queue=[#1" in l and "#2" in l for l in self.chain_log(rd_b)), self.chain_log(rd_b))
+        log_b = self.chain_log(rd_b)   # one read: a second one for the message could be refused and fail a good check
+        self.assertTrue(any("queue=[#1" in l and "#2" in l for l in log_b), log_b)
         self.assertFalse(self.claim_path.exists(), "a claim was left behind")
         self.assertEqual(list(self.ticket_dir.glob("*.ticket.json")), [], "a ticket was left behind")
 
@@ -431,6 +470,19 @@ $plain = Request-VenueClaim -Venue bachelor -RunDir 'run-L2' -ClaimDir $d
         self.assertEqual(p.returncode, 0, out)
         self.assertEqual(self.leg_starts(), ["fx-a.json"])
 
+    def test_a_held_leg_log_never_takes_the_place_of_a_chain_that_did_not_finish(self) -> None:
+        # sol r3 (hardening) on 41be8575: the timeout handler read the leg log for its message, so a held leg log raised in place of the timeout
+        def did_not_finish(p: object, timeout: float) -> str:
+            raise subprocess.TimeoutExpired("chain", timeout)
+        def held() -> list:
+            raise PermissionError(13, "held")
+        self.start_chain = lambda *a, **k: None   # type: ignore[assignment, method-assign]
+        self.wait_for = lambda predicate, what, timeout=0: None   # type: ignore[assignment, method-assign]
+        self.finish = did_not_finish   # type: ignore[assignment, method-assign]
+        self.leg_starts = held   # type: ignore[assignment, method-assign]
+        with self.assertRaisesRegex(AssertionError, r"(?s)a chain did not finish.*legs=\(the log was not read"):
+            self.run_kept_head_scenario(None)
+
     # ---------------------------------------------------------------- r2: a kept place is bounded, a probe window is derived, equal ticks have a tie-break
     def mutant_runner(self, old: str, new: str) -> Path:
         """A copy of the runner + module in a scratch dir with ONE source line replaced (the replaced text must occur exactly once)."""
@@ -455,7 +507,7 @@ $plain = Request-VenueClaim -Venue bachelor -RunDir 'run-L2' -ClaimDir $d
         except subprocess.TimeoutExpired:
             logs = {rd.name: quoted(lambda f=rd / "chain.log": f.read_text(encoding="utf-8", errors="replace") if f.exists() else "(no chain.log)") for rd in (rd_x, rd_a, rd_b)}
             tickets = sorted(f.name for f in self.ticket_dir.glob("*.ticket.json")) if self.ticket_dir.exists() else []
-            self.fail("a chain did not finish in 240 s\n" + "\n----\n".join(f"{k}:\n{v}" for k, v in logs.items()) + f"\nclaim exists={self.claim_path.exists()} tickets={tickets} legs={self.leg_starts()}")
+            self.fail("a chain did not finish in 240 s\n" + "\n----\n".join(f"{k}:\n{v}" for k, v in logs.items()) + f"\nclaim exists={self.claim_path.exists()} tickets={tickets} legs={quoted(self.leg_starts)}")
         self.assertEqual([p.returncode for p in (px, pa, pb)], [0, 0, 0], "\n----\n".join(outs))
         return self.leg_starts(), self.chain_log(rd_a), self.chain_log(rd_b)
 
@@ -821,7 +873,7 @@ exit $LASTEXITCODE
                 seen_busy = False
                 t = time.monotonic()
                 while time.monotonic() - t < cutoff_sec - 1 and p.poll() is None:
-                    if log.exists() and "queued=1 running=0" in log.read_text(encoding="utf-8", errors="replace"):
+                    if log.exists() and "queued=1 running=0" in quoted(lambda: log.read_text(encoding="utf-8", errors="replace")):   # a held gate log is "not yet"
                         seen_busy = True
                         break
                     time.sleep(0.1)
@@ -1867,7 +1919,7 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         seen_busy = False
         t = time.monotonic()
         while time.monotonic() - t < 10 and p.poll() is None:
-            if log.exists() and "queued=1 running=0" in log.read_text(encoding="utf-8", errors="replace"):
+            if log.exists() and "queued=1 running=0" in quoted(lambda: log.read_text(encoding="utf-8", errors="replace")):   # a held gate log is "not yet"
                 seen_busy = True
                 break
             time.sleep(0.1)
@@ -2280,12 +2332,8 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
         return read_past_a_hold(lambda: f.read_text(encoding="utf-8", errors="replace")) if f.exists() else ""
 
     def wait_for(self, predicate, what: str, timeout: float = 90.0) -> None:
-        t0 = time.time()
-        while time.time() - t0 < timeout:
-            if predicate():
-                return
-            time.sleep(0.2)
-        self.fail(f"timed out waiting for {what}")
+        if not wait_until(predicate, timeout):
+            self.fail(f"timed out waiting for {what}")
 
     def claim_taken_utc(self, p: subprocess.Popen) -> datetime:
         import re
@@ -2456,7 +2504,13 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
 
     def taken_ticket(self, p: subprocess.Popen) -> dict:
         """The ticket batch 2 took for its cooldown, which it replaces every second for its heartbeat. One taken anew after a loss is a failure, never read as this one."""
-        return read_one_ticket(self.ticket_dir, context=lambda: self.batch_log(p), name=self.taken_ticket_name(p))
+        ticket = read_one_ticket(self.ticket_dir, context=lambda: self.batch_log(p), name=self.taken_ticket_name(p))
+        pid = getattr(p, "pid", None)
+        if pid is not None:   # a real batch process: the body must be its own too, not only the file's name (the run dir by its last two parts: a temp root can have an 8.3 spelling)
+            def tail(path: object) -> list:
+                return [part.lower() for part in Path(str(path)).parts[-2:]]
+            self.assertEqual((ticket.get("ownerPid"), tail(ticket.get("runDir"))), (pid, tail(p.run_dir)), "the ticket's body is not the batch's own (ownerPid, run dir)")
+        return ticket
 
     def assert_the_wait_beat(self, t1: dict, t2: dict) -> None:
         self.assertEqual((t2["phase"], t2["nonce"]), ("cooldown", t1["nonce"]), "the second read is not the same ticket still in its cooldown: its heartbeatUtc says nothing about the wait's heartbeat")
@@ -2688,6 +2742,16 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
                 refuse_event_words(Path(f"C:/t/{word} y/case-1"))
         refuse_event_words(self.case)
         refuse_event_words(Path("C:/Temp/BATCH_results/case-1"))   # spells no event, so it is a usable temp root
+        refuse_event_words(Path("C:/Temp/BATCH_RESULTS/case-1"))   # sol r3 on 41be8575: an upper-case word no check searches for is usable too
+
+    def test_the_temp_root_guard_knows_every_event_word_these_checks_spell(self) -> None:
+        # the guard names its words, so a check added for a new event must add it: every such word in this file is guarded, or listed here as no log event
+        not_events = {"BATCH_RESULTS", "CHAIN_ARGS_PS", "CLAIM_FIFO_DV_DIR", "CLAIM_PATH", "TICKET_READ_LIMIT_SEC"}
+        spelled = set(re.findall(r"(?:TICKET|CLAIM|BATCH|CHAIN|GATE)_[A-Z][A-Z_]*", Path(__file__).read_text(encoding="utf-8")))
+        self.assertEqual(sorted(w for w in spelled - not_events if not any(e in w for e in EVENT_WORDS)), [])
+        for word in EVENT_WORDS:
+            with self.subTest(word=word), self.assertRaises(AssertionError):
+                refuse_event_words(Path(f"C:/t/{word} y/case-1"))
 
     def test_a_ticket_taken_anew_is_not_the_one_taken_for_the_cooldown_though_it_has_its_name(self) -> None:
         # adversary A4 on 057f5b17: a retake can get the same name (the same ticks, pid and start) with a new nonce, and only the log says it happened
@@ -2795,6 +2859,122 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         for exc in (OSError(5, "I/O error"), PermissionError(13, "write protected", "f", 19), FileNotFoundError(2, "gone")):
             with self.subTest(exc=exc), mock.patch.object(Path, "read_text", side_effect=exc), self.assertRaises(type(exc)):
                 self.batch_log(p)
+
+    def test_a_wait_ends_at_its_own_deadline_for_every_marker_hold_read_and_sleep_time(self) -> None:
+        # sol r3 blocker on 41be8575 (TB-01 sweep, a fake clock in whole ms): a log read inside a poll had a 5 s retry budget of its own, so a marker first seen after the wait's deadline passed the wait,
+        # and a held log raised its sharing violation instead of the timeout. Both classes' wait_for, the batch.log and chain.log readers.
+        import functools
+        from types import SimpleNamespace
+        from unittest import mock
+        limited, now, times, starts = read_past_a_hold, [0], {}, []
+        def read(*args: object, **kwargs: object) -> str:
+            starts.append(now[0])
+            now[0] += times["read"]
+            if starts[-1] < times["free"]:
+                raise PermissionError(13, "held")
+            return "T X\n" if starts[-1] >= times["shows"] else "\n"
+        def clock() -> float:
+            return now[0] / 1000
+        def sleep(sec: float) -> None:
+            now[0] += round(sec * 1000) + times["late"]
+        for name in ("batch.log", "chain.log"):
+            (self.case / name).write_text("", encoding="utf-8")
+        p = SimpleNamespace(run_dir=self.case)
+        waits = (("lease batch", type(self).wait_for, lambda: "T X" in self.batch_log(p)), ("chain", VenueClaimFifoTests.wait_for, lambda: VenueClaimFifoTests.log_has(None, self.case, "T X")))
+        points = 0
+        with mock.patch.object(Path, "read_text", read), mock.patch.object(time, "time", clock), mock.patch.object(time, "monotonic", clock), mock.patch.object(time, "sleep", sleep), \
+                mock.patch.dict(globals(), {"read_past_a_hold": functools.partial(limited, clock=clock, sleep=sleep)}):
+            for wait_name, wait, seen in waits:
+                for limit in (1000, 60000, 90000):
+                    around = sorted({*range(0, 1601, 25), 6000, 10**9} if limit == 1000 else {0, limit - 1000, limit - 201, limit - 1, limit, limit + 1, limit + 49, limit + 6000, 10**9})
+                    for shows, free in [(at, 0) for at in around] + [(0, at) for at in around]:
+                        for read_ms, late_ms in ((r, s) for r in (0, 10, 500, 750) for s in (0, 50, 2000)):
+                            times.update(shows=shows, free=free, read=read_ms, late=late_ms)
+                            now[0], points = 0, points + 1
+                            starts.clear()
+                            try:
+                                wait(self, seen, "the marker", timeout=limit / 1000)
+                                got: object = "passed"
+                            except (AssertionError, PermissionError) as exc:
+                                got = exc
+                            case = f"{wait_name} limit={limit} shows={shows} free={free} read={read_ms} late={late_ms} got={got!r} starts={starts[-3:]} end={now[0]}"
+                            self.assertNotIsInstance(got, PermissionError, case)
+                            self.assertTrue(all(s < limit for s in starts), case)
+                            self.assertLessEqual(now[0], limit + read_ms + 200 + late_ms, case)   # one poll in flight and its sleep, never a read budget on top
+                            if got == "passed":
+                                self.assertLessEqual(now[0], limit, case)
+                            if max(shows, free) + 2 * read_ms + 200 + late_ms <= limit:
+                                self.assertEqual(got, "passed", case)
+        self.assertGreater(points, 3000)
+
+    def test_a_failure_message_reads_a_held_log_once_and_gives_the_next_read_its_retry_back(self) -> None:
+        # sol r3 blocker on 41be8575: a wait that had timed out read the log for its message with a fresh 5 s retry budget
+        import functools
+        from types import SimpleNamespace
+        from unittest import mock
+        limited, reads, naps, p = read_past_a_hold, [], [], SimpleNamespace(run_dir=self.case)
+        now = [0.0]
+        def held(*args: object, **kwargs: object) -> str:
+            reads.append(1)
+            raise PermissionError(13, "held")
+        def sleep(sec: float) -> None:
+            naps.append(sec)
+            now[0] += sec
+        (self.case / "batch.log").write_text("x", encoding="utf-8")
+        with mock.patch.object(Path, "read_text", held), mock.patch.dict(globals(), {"read_past_a_hold": functools.partial(limited, clock=lambda: now[0], sleep=sleep)}):
+            self.assertIn("the log was not read", quoted(lambda: self.batch_log(p)))
+            self.assertEqual((len(reads), naps), (1, []))
+            with self.assertRaises(PermissionError):   # an authoritative read after a message still waits out a hold
+                self.batch_log(p)
+            self.assertGreater(len(reads), 2)
+
+    def test_a_ticket_body_that_is_not_the_batchs_own_is_not_read_as_its_ticket(self) -> None:
+        # sol r3 (hardening) on 41be8575: another holder's body under the expected basename, with one nonce in both samples, passed the heartbeat check
+        from types import SimpleNamespace
+        name, run_dir = "0000000000000000101-p1-1", self.case / "run-W"
+        run_dir.mkdir()
+        p = SimpleNamespace(run_dir=run_dir, pid=4242)
+        (run_dir / "batch.log").write_text(f"T TICKET_TAKEN batch=2 ticket={name}.ticket.json phase=cooldown (before the wait)\n", encoding="utf-8")
+        own = {"phase": "cooldown", "nonce": "a", "ownerPid": 4242, "runDir": str(run_dir)}
+        self.a_ticket_file(json.dumps(own), name=name)
+        self.assertEqual(self.taken_ticket(p), own)
+        for what, other in (("another pid", {"ownerPid": 99}), ("another run dir", {"runDir": str(self.case / "run-B")}), ("another case's run dir", {"runDir": "C:\\elsewhere\\run-W"})):
+            self.a_ticket_file(json.dumps({**own, **other}), name=name)
+            with self.subTest(what), self.assertRaisesRegex(AssertionError, "not the batch's own"):
+                self.taken_ticket(p)
+
+    def test_a_thread_held_between_the_clock_sample_and_its_open_adds_one_refused_open_past_the_limit_and_no_more(self) -> None:
+        # sol r3 on 41be8575 (A3, both helpers): no sample can tell when the open it precedes starts. The clock here jumps by gap right after every sample, the case sol drove.
+        now, gap, starts, worst = [0], [0], [], 0
+        def clock() -> float:
+            sampled = now[0]
+            now[0] += gap[0]
+            return sampled / 1000
+        def sleep(sec: float) -> None:
+            now[0] += round(sec * 1000)
+        def held(*args: object) -> str:
+            starts.append(now[0])
+            raise PermissionError(13, "held")
+        class Listing:
+            def exists(self) -> bool:
+                return True
+            def glob(self, pattern: str) -> list:
+                return ["the ticket"]
+        helpers = (("log", lambda limit: read_past_a_hold(held, limit_sec=limit, clock=clock, sleep=sleep)),
+                   ("ticket", lambda limit: read_one_ticket(Listing(), limit_sec=limit, clock=clock, sleep=sleep, read=held)))   # type: ignore[arg-type]
+        for helper, call in helpers:
+            for limit in (0, 40, 5000):
+                for g in sorted({0, 1, 9, 10, 25, 49, 50, 51, 500, 750, 2000, 6000, *(max(0, limit + d) for d in (-1, 0, 1))}):
+                    now[0], gap[0] = 0, g
+                    starts.clear()
+                    with self.assertRaises(PermissionError):
+                        call(limit / 1000)
+                    late = [s for s in starts if s >= limit]
+                    case = f"{helper} limit={limit} gap={g} starts={starts[-4:]}"
+                    self.assertGreaterEqual(len(late), 1, case)
+                    self.assertLessEqual(len(late), 2, case)
+                    worst = max(worst, len(late))
+        self.assertEqual(worst, 2, "the sweep never reached the gap that straddles the limit")
 
     def test_every_other_ticket_fault_is_raised_at_once(self) -> None:
         def no_sleep(sec: float) -> None:
