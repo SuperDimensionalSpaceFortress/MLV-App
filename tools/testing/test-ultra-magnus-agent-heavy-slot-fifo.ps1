@@ -495,6 +495,8 @@ $results.unit = $unit
 # open, the read, the completed suite's JSON and the final removal) runs on a pool thread under its own bound; a step that overruns is
 # ABANDONED and named in the verdict, never awaited. Only plain .NET runs on those threads (a PowerShell scriptblock needs a runspace).
 # The worst case after the wait and the kill is 2 x $ReadBoundMs + $CaptureCleanupBoundMs; a Python pin sums it into the outer guard.
+# CI-FLAKE-KILLED-SUITE-CAPTURE-READ-1: after a kill the reads also wait for the captures to be let go of (Wait-CaptureRelease), for at most
+# $KillReleaseBoundMs. That time comes out of the 60 s taskkill allowance, so it adds only $KillReleaseGraceMs to the worst case.
 # adversary r14 A1: this region must be SELF-CONTAINED (every test dot-sources only it), so the quoting function it and Invoke-BoundedSuite
 # both call lives inside it; a Python pin fails if the region calls any function the script defines outside it.
 function ConvertTo-CommandLineArg([string]$Value) {
@@ -505,6 +507,8 @@ function ConvertTo-CommandLineArg([string]$Value) {
 $ReadBoundMs = 10000
 $CaptureCleanupBoundMs = 10000
 $CaptureIoMaxMs = 60000
+$KillReleaseBoundMs = 10000
+$KillReleaseGraceMs = 1000
 function Initialize-BoundedCaptureIo {
     if ('BoundedCaptureIo' -as [type]) { return }
     Add-Type -TypeDefinition @'
@@ -577,14 +581,39 @@ function Initialize-BoundedCaptureIo {
                 catch (Exception e) { return e.GetType().Name + ": " + e.Message; }
             });
         }
-        // '' only when the directory is confirmed gone (the same rule as Delete below).
-        public static Task<string> DeleteDirectory(string dir) {
+        // '' only when the directory is confirmed gone (the same rule as Delete below). The removal is tried again for up to retryMs
+        // (CI-FLAKE-KILLED-SUITE-CAPTURE-READ-1: a process of the killed tree that is still ending holds its redirect file for a moment).
+        public static Task<string> DeleteDirectory(string dir, int retryMs) {
             return Task.Run(() => {
-                try { Directory.Delete(dir, true); } catch (Exception) { }
-                try { File.GetAttributes(dir); return "still present: " + dir; }
-                catch (FileNotFoundException) { return ""; }
-                catch (DirectoryNotFoundException) { return ""; }
-                catch (Exception e) { return "removal not confirmed: " + dir + " (" + e.GetType().Name + ": " + e.Message + ")"; }
+                var clock = Stopwatch.StartNew();
+                while (true) {
+                    string left;
+                    try { Directory.Delete(dir, true); } catch (Exception) { }
+                    try { File.GetAttributes(dir); left = "still present: " + dir; }
+                    catch (FileNotFoundException) { return ""; }
+                    catch (DirectoryNotFoundException) { return ""; }
+                    catch (Exception e) { left = "removal not confirmed: " + dir + " (" + e.GetType().Name + ": " + e.Message + ")"; }
+                    if (clock.ElapsedMilliseconds >= retryMs) { return left; }
+                    System.Threading.Thread.Sleep(50);
+                }
+            });
+        }
+        // CI-FLAKE-KILLED-SUITE-CAPTURE-READ-1: opens each path (never reads it), with ReadAllText's own share mode, until none is refused for a
+        // sharing or lock violation or boundMs has passed on a monotonic clock. Returns the paths still refused. Any other answer ends the
+        // wait for that path, and the one read that follows reports it.
+        public static Task<string[]> AwaitReadable(string[] paths, int boundMs) {
+            return Task.Run(() => {
+                var clock = Stopwatch.StartNew();
+                var held = new System.Collections.Generic.List<string>(paths);
+                while (true) {
+                    held.RemoveAll(p => {
+                        try { new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.Read).Dispose(); return true; }
+                        catch (IOException e) { int code = e.HResult & 0xFFFF; return code != 32 && code != 33; }
+                        catch (Exception) { return true; }
+                    });
+                    if (held.Count == 0 || clock.ElapsedMilliseconds >= boundMs) { return held.ToArray(); }
+                    System.Threading.Thread.Sleep(50);
+                }
             });
         }
         // Returns '' only when EVERY path is confirmed gone. File.Exists / Directory.Exists answer false on ANY error (an access-denied
@@ -766,7 +795,7 @@ function Stop-CaptureWorker($Worker) {
         if (-not $reaped) { $notes.Add("capture worker $($p.Id) is not confirmed ended after $CaptureWorkerReapMs ms") }
     }
     try {
-        $del = [BoundedCaptureIo]::DeleteDirectory($Worker.Dir)
+        $del = [BoundedCaptureIo]::DeleteDirectory($Worker.Dir, [Math]::Max(0, $CaptureWorkerReapMs - 1000))   # ends inside the wait below
         if (-not $del.Wait($CaptureWorkerReapMs)) { $notes.Add("capture worker scratch removal abandoned: $($Worker.Dir)") }
         elseif ($del.Result) { $notes.Add("capture worker scratch $($del.Result)") }
     }
@@ -890,6 +919,26 @@ function Get-CaptureStepText($Worker, [scriptblock]$Start, $Argument, [scriptblo
     if (-not $made[0].Wait($left)) { return $null }
     return [string](Get-CaptureTaskResult $made[0])
 }
+function Wait-CaptureRelease($Process, [string[]]$Paths, [int]$BoundMs = $KillReleaseBoundMs) {
+    # CI-FLAKE-KILLED-SUITE-CAPTURE-READ-1: a kill returns before the tree has ended. The suite and every process it started inherited the
+    # two redirect handles, and ReadAllText shares a file for reading only, so one writer still alive refuses the single read. This waits, on
+    # one monotonic bound, for the root process to end and then for every capture to open. '' when they all open; otherwise a note naming the
+    # ones still held. It reads nothing and never throws.
+    Assert-CaptureIoBound 'capture release wait' $BoundMs
+    try {
+        Initialize-BoundedCaptureIo
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $ended = $false
+        try { $ended = $Process.WaitForExit($BoundMs) } catch { }
+        $left = [Math]::Max(0, $BoundMs - [int]$clock.ElapsedMilliseconds)
+        $open = [BoundedCaptureIo]::AwaitReadable($Paths, $left)
+        if (-not $open.Wait($left + $KillReleaseGraceMs)) { return "capture release wait abandoned after $([Math]::Round($BoundMs / 1000, 3)) s: $($Paths -join ', ')" }
+        if ($open.Result.Count -eq 0) { return '' }
+        $root = if ($ended) { '' } else { ' (the suite process had not ended)' }
+        return "captures still held $([Math]::Round($BoundMs / 1000, 3)) s after the kill$($root): $($open.Result -join ', ')"
+    }
+    catch { return "capture release wait failed: $($_.Exception.Message)" }
+}
 function Read-CapturedResult([string]$Path, [int]$BoundMs = $ReadBoundMs, [scriptblock]$Start = $null) {
     Assert-CaptureIoBound 'captured-output read' $BoundMs
     $name = [IO.Path]::GetFileName($Path)
@@ -969,8 +1018,10 @@ function Invoke-BoundedSuite([string]$Name, [string]$Script, [int]$TimeoutSec) {
         $finished = $false; $waitNote = ''
         try { $finished = $p.WaitForExit($waitMs) } catch { $waitNote = " (the wait itself failed: $($_.Exception.Message))" }
         $killNote = 'its process tree was killed'
+        $heldNote = ''; $ranSec = 0
         if (-not $finished) {
             # The kill itself is bounded (sol adversary A2): a hung taskkill.exe must not hold the suite-named failure back.
+            $killClock = [Diagnostics.Stopwatch]::StartNew()
             try {
                 $k = Start-Process -FilePath 'taskkill.exe' -ArgumentList @('/F', '/T', '/PID', [string]$p.Id) -NoNewWindow -PassThru
                 if (-not $k.WaitForExit(60000)) { $k.Kill(); $killNote = 'its process tree kill is NOT confirmed (taskkill.exe still running after 60 s)' }
@@ -978,13 +1029,18 @@ function Invoke-BoundedSuite([string]$Name, [string]$Script, [int]$TimeoutSec) {
             }
             catch { $killNote = "its process tree kill is NOT confirmed (taskkill.exe failed: $($_.Exception.Message))" }
             try { $p.Kill() } catch { }
+            $ranSec = [int]$clock.Elapsed.TotalSeconds
+            # CI-FLAKE-KILLED-SUITE-CAPTURE-READ-1: read only once the dying tree has let go. The wait takes what the taskkill left of its
+            # 60 s, never more than $KillReleaseBoundMs, so the worst case of a killed suite does not grow.
+            $heldNote = Wait-CaptureRelease $p @($outF, $errF) ([Math]::Max(1, [Math]::Min($KillReleaseBoundMs, 60000 - [int]$killClock.ElapsedMilliseconds)))
         }
         # Each file is opened and read ONCE, under the bound (sol r6 B1): the same text feeds the diagnostic and, for a finished suite, the JSON.
         $outR = Read-CapturedResult $outF
         $errR = Read-CapturedResult $errF
         $text = (@((Get-DiagnosticTail $outR.Text), (Get-DiagnosticTail $errR.Text)) | ForEach-Object { $_ -split '\r?\n' } | Where-Object { $_ }) -join ' | '
         if (-not $finished) {
-            $fail = "$Name ($Script) exceeded its $TimeoutSec s bound${waitNote} (ran $([int]$clock.Elapsed.TotalSeconds) s) and $killNote; output so far: $text"
+            $fail = "$Name ($Script) exceeded its $TimeoutSec s bound${waitNote} (ran $ranSec s) and $killNote; output so far: $text"
+            if ($heldNote) { $fail += "; $heldNote" }
             # CI-FLAKE-STAGE-EXEMPT-120S-BOUND-1: the last step the suite announced, taken from all of stderr and not from its tail. It also
             # goes on a stderr line of its own, because the console error view wraps a long exception message in the middle of a line.
             # r2 (adversary r11 A1 again): splitting the capture into lines scaled with what the suite printed. This searches ordinally from

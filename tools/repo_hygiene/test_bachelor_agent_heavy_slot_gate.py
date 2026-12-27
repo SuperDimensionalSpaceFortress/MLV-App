@@ -547,7 +547,11 @@ class BachelorAgentHeavySlotGatePins(unittest.TestCase):
         # sol r6 B1/B2: after the wait and the kill each suite also spends two bounded captured-output reads and one bounded cleanup.
         read_sec = int(re.search(r"^\$ReadBoundMs = (\d+)000$", fifo, re.M).group(1))
         cleanup_sec = int(re.search(r"^\$CaptureCleanupBoundMs = (\d+)000$", fifo, re.M).group(1))
-        per_suite_io = 2 * read_sec + cleanup_sec
+        # CI-FLAKE-KILLED-SUITE-CAPTURE-READ-1: the post-kill release wait is taken out of the taskkill allowance (pinned here), so a killed
+        # suite adds only its grace.
+        self.assertIn("[Math]::Min($KillReleaseBoundMs, " + str(taskkill) + "000 - [int]$killClock.ElapsedMilliseconds)", fifo)
+        grace_sec = int(re.search(r"^\$KillReleaseGraceMs = (\d+)000$", fifo, re.M).group(1))
+        per_suite_io = 2 * read_sec + cleanup_sec + grace_sec
         worst_case = FIFO_UNIT_CASES_SEC + (quiet + taskkill + per_suite_io) + (stage + taskkill + per_suite_io)
         self.assertGreater(UNIT_RUN_TIMEOUT_SEC, worst_case,
                            f"the outer guard ({UNIT_RUN_TIMEOUT_SEC} s) must outlast unit cases + both sub-suite bounds + both bounded kills "
@@ -829,6 +833,150 @@ class BachelorAgentHeavySlotGateUnit(unittest.TestCase):
         body = body[:body.index("\n}\n")]
         self.assertIn("(Get-DiagnosticTail $errR.Text)", body, "the stderr tail (where the progress lines are) feeds the failure text")
         self.assertIn("output so far: $text", body)
+
+
+@unittest.skipIf(PWSH is None, "pwsh is not on PATH")
+@unittest.skipUnless(os.name == "nt", "a redirect file that refuses a second open while a writer holds it is Windows behaviour")
+class KilledSuiteCaptureTests(unittest.TestCase):
+    """CI-FLAKE-KILLED-SUITE-CAPTURE-READ-1: the real Invoke-BoundedSuite (no stubs) against a stand-in suite whose redirect files are
+    still held after its tree was killed. RED on f35e0fa8: the single read ran while the holder was alive, so the failure carried
+    "<read failed: ...>" for both files and the last announced step was lost."""
+
+    BOUND_SEC = 25  # long enough for the stand-in to start its holder on a loaded runner; the kill always lands after that
+    SLACK_SEC = 30  # pwsh start, the capture type's compile and the taskkill on a loaded runner
+
+    # The holder opens the suite's process handle, then outlives the suite by argv[2] seconds. It inherited the suite's two redirect
+    # handles, and its parent has already ended, so `taskkill /T` (a walk over live parent links) does not list it.
+    HOLDER = ("import ctypes, os, pathlib, sys, time\n"
+              "from ctypes import wintypes\n"
+              "work = pathlib.Path(__file__).parent\n"
+              "kernel32 = ctypes.WinDLL('kernel32')\n"
+              "kernel32.OpenProcess.restype = wintypes.HANDLE\n"
+              "kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]\n"
+              "kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]\n"
+              "suite = kernel32.OpenProcess(0x00100000, False, int(sys.argv[1]))  # SYNCHRONIZE\n"
+              "(work / 'holder.pid').write_text(str(os.getpid()))\n"
+              "(work / 'ready').write_text('')\n"
+              "if suite:\n"
+              "    kernel32.WaitForSingleObject(suite, 180000)\n"
+              "time.sleep(float(sys.argv[2]))\n")
+    STARTER = ("import pathlib, subprocess, sys, time\n"
+               "work = pathlib.Path(__file__).parent\n"
+               "subprocess.Popen([sys.executable, str(work / 'holder.py'), *sys.argv[1:]], stdin=subprocess.DEVNULL,\n"
+               "                 stdout=sys.stdout, stderr=sys.stderr)\n"
+               "deadline = time.monotonic() + 60\n"
+               "while not (work / 'ready').exists() and time.monotonic() < deadline:\n"
+               "    time.sleep(0.05)\n")
+
+    @staticmethod
+    def _quoted(value: object) -> str:
+        return "'" + str(value).replace("'", "''") + "'"
+
+    def setUp(self) -> None:
+        self.work = Path(tempfile.mkdtemp(prefix="killed-suite-"))
+        self.addCleanup(shutil.rmtree, self.work, True)
+        self.addCleanup(self._end_holder)  # runs first (last added): a holder that is still alive keeps the captures in place
+
+    def _end_holder(self) -> None:
+        pid_file = self.work / "holder.pid"
+        if not pid_file.exists():
+            return
+        with contextlib.suppress(OSError):
+            os.kill(int(pid_file.read_text()), 9)  # TerminateProcess on Windows; an already ended holder raises OSError
+        time.sleep(1)
+
+    def _held_suite(self, hold_sec: int) -> str:
+        (self.work / "holder.py").write_text(self.HOLDER, encoding="utf-8")
+        (self.work / "starter.py").write_text(self.STARTER, encoding="utf-8")
+        starter = '"' + str(self.work / "starter.py") + '"'
+        return ("param([string]$RepoRoot, [string]$AgentScript)\n"
+                "[Console]::Error.WriteLine('SUITE-PROGRESS standin case=holder-start elapsedMs=1')\n"
+                f"$s = Start-Process -FilePath {self._quoted(sys.executable)} -ArgumentList {self._quoted(starter)}, \"$PID\", '{hold_sec}' -NoNewWindow -PassThru\n"
+                "$s.WaitForExit()\n"
+                "[Console]::Out.WriteLine('partial stdout of the stand-in')\n"
+                "[Console]::Error.WriteLine('SUITE-PROGRESS standin case=held elapsedMs=2')\n"
+                "Start-Sleep -Seconds 600\n")
+
+    def _run_suite(self, suite_text: str, case: str) -> tuple[str, int, str]:
+        """(the verdict text from RESULT: or CAUGHT:, the milliseconds Invoke-BoundedSuite took, stderr)."""
+        fifo = FIFO_TEST.read_text(encoding="ascii")
+        start = fifo.index("function ConvertTo-CommandLineArg")
+        body = fifo[start:fifo.index("\n}\n", fifo.index("function Invoke-BoundedSuite")) + 3]
+        (self.work / "tmp").mkdir()
+        (self.work / "suite.ps1").write_text(suite_text, encoding="utf-8")
+        script = (f"$RepoRoot = {self._quoted(self.work)}; $agentScript = {self._quoted(self.work / 'agent.ps1')}\n"
+                  f"$env:TMP = {self._quoted(self.work / 'tmp')}; $env:TEMP = $env:TMP\n"
+                  "function Assert-True([bool]$Condition, [string]$Message) { if (-not $Condition) { throw \"FAIL: $Message\" } }\n" + body + "\n"
+                  "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+                  f"try {{ $r = Invoke-BoundedSuite 'standin cases' {self._quoted(self.work / 'suite.ps1')} {self.BOUND_SEC}\n"
+                  "  $verdict = 'RESULT:' + (ConvertTo-Json -Compress ([ordered]@{ exit = $r.ExitCode; json = $r.Json; text = $r.Text })) }\n"
+                  "catch { $verdict = 'CAUGHT:' + $_.Exception.Message }\n"
+                  "[Console]::Out.Write($verdict + \"`nELAPSEDMS:\" + $sw.ElapsedMilliseconds)\n")
+        with _pwsh_script_argv(script) as argv:
+            rc, stdout, stderr = run_bounded(argv, 300, case)
+        self.assertEqual(rc, 0, stdout[-3000:] + stderr[-3000:])
+        # The bounded taskkill inherits stdout, so its "SUCCESS: ..." lines come first; the verdict follows its marker.
+        match = re.search(r"(?s)((?:RESULT|CAUGHT):.*)\nELAPSEDMS:(\d+)", stdout.replace("\r\n", "\n"))
+        self.assertIsNotNone(match, stdout[-3000:] + stderr[-3000:])
+        return match.group(1), int(match.group(2)), stderr
+
+    def test_captures_released_shortly_after_the_kill_are_read_and_the_last_step_is_named(self) -> None:
+        hold = 4
+        verdict, elapsed_ms, stderr = self._run_suite(self._held_suite(hold), "killed-suite-released-late")
+        self.assertTrue((self.work / "holder.pid").exists(), "the stand-in never started its holder: " + verdict)
+        self.assertIn("standin cases (", verdict)
+        self.assertIn(f"exceeded its {self.BOUND_SEC} s bound", verdict)
+        self.assertRegex(verdict, r"output so far: .*partial stdout of the stand-in.*SUITE-PROGRESS standin case=held elapsedMs=2")
+        self.assertRegex(verdict, r"(?m)^last step: SUITE-PROGRESS standin case=held elapsedMs=2")
+        self.assertIn("SUITE-STALLED standin cases; last step: SUITE-PROGRESS standin case=held elapsedMs=2", stderr)
+        for absent in ("read failed", "captures still held", "capture cleanup"):
+            self.assertNotIn(absent, verdict)
+        self.assertGreaterEqual(elapsed_ms, (self.BOUND_SEC + hold) * 1000, "the holder kept the files this long after the bound")
+        self.assertLess(elapsed_ms, (self.BOUND_SEC + 11 + self.SLACK_SEC) * 1000)
+        self.assertEqual(list((self.work / "tmp").glob("*.tmp")), [], "both capture files were removed")
+
+    def test_captures_that_stay_held_past_the_release_bound_are_a_named_failure_inside_it(self) -> None:
+        verdict, elapsed_ms, _ = self._run_suite(self._held_suite(150), "killed-suite-stays-held")
+        self.assertTrue((self.work / "holder.pid").exists(), "the stand-in never started its holder: " + verdict)
+        self.assertIn("FAIL: standin cases (", verdict)
+        self.assertIn(f"exceeded its {self.BOUND_SEC} s bound", verdict)
+        self.assertRegex(verdict, r"output so far: <read failed: .+?> \| <read failed: .+?>")
+        self.assertRegex(verdict, r"; captures still held 10 s after the kill: .+\.tmp, .+\.tmp")
+        self.assertIn("capture cleanup incomplete: still present: ", verdict)
+        self.assertGreaterEqual(elapsed_ms, (self.BOUND_SEC + 10) * 1000, "the release wait ran to its bound")
+        self.assertLess(elapsed_ms, (self.BOUND_SEC + 11 + self.SLACK_SEC) * 1000, "and no further")
+
+    def test_a_finished_suite_keeps_its_exit_code_json_and_text(self) -> None:
+        suite = ("param([string]$RepoRoot, [string]$AgentScript)\n"
+                 "[Console]::Out.Write(\"{`r`n  `\"a`\": 1`r`n}`r`n\")\n"
+                 "[Console]::Error.WriteLine('SUITE-PROGRESS standin case=only elapsedMs=1')\n"
+                 "exit 3\n")
+        verdict, _, _ = self._run_suite(suite, "killed-suite-finished-control")
+        self.assertTrue(verdict.startswith("RESULT:"), verdict)
+        self.assertEqual(json.loads(verdict[len("RESULT:"):]),
+                         {"exit": 3, "json": "{\n  \"a\": 1\n}", "text": "{ |   \"a\": 1 | } | SUITE-PROGRESS standin case=only elapsedMs=1"})
+
+    def test_a_capture_worker_scratch_directory_held_briefly_after_the_kill_is_still_removed(self) -> None:
+        # The sibling of the same shape: Stop-CaptureWorker kills the worker's tree and then removes the directory that holds its redirect
+        # files, once. A process still ending keeps a file for a moment, and the directory was left behind.
+        holder = self.work / "hold_file.py"
+        holder.write_text("import pathlib, sys, time\n"
+                          "handle = open(sys.argv[1], 'w')\n"
+                          "pathlib.Path(sys.argv[2]).write_text('')\n"
+                          "time.sleep(2)\n", encoding="utf-8")
+        scratch, ready = self.work / "scratch", self.work / "ready"
+        scratch.mkdir()
+        args = ", ".join(self._quoted('"' + str(p) + '"') for p in (holder, scratch / "stdout.txt", ready))
+        script = (_fifo_capture_io_region(FIFO_TEST.read_text(encoding="ascii")) + "\n"
+                  "Initialize-BoundedCaptureIo\n"
+                  f"$null = Start-Process -FilePath {self._quoted(sys.executable)} -ArgumentList {args} -NoNewWindow -PassThru\n"
+                  f"while (-not [IO.File]::Exists({self._quoted(ready)})) {{ Start-Sleep -Milliseconds 10 }}\n"
+                  f"$note = Stop-CaptureWorker ([pscustomobject]@{{ Dir = {self._quoted(scratch)}; Process = $null; Group = $null; Job = $null }})\n"
+                  "Write-Output ('NOTE|[' + $note + ']')\n")
+        proc = _run_pwsh_script(script)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("NOTE|[]", proc.stdout, proc.stdout + proc.stderr)
+        self.assertFalse(scratch.exists(), "the scratch directory was left behind")
 
 
 @unittest.skipUnless(os.name == "nt", "the bound is a Windows process-tree kill")
