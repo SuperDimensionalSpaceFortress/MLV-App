@@ -438,25 +438,33 @@ def _fifo_capture_io_region(fifo: str) -> str:
 # away) changes only when the stand-in clock advances.
 _STAND_IN_CLOCK = (
     "    public class StandInClock {\n"
-    "        public static long Now, Queue, Work, Late, ReleaseAt, Ends;\n"
+    "        public static long Now, Queue, Work, Late, ReleaseAt, Ends, Gap;\n"
     "        public static string Vanish;\n"
     "        public static System.Collections.Generic.List<long> Tries = new System.Collections.Generic.List<long>();\n"
+    "        public static System.Collections.Generic.List<string> Opens = new System.Collections.Generic.List<string>();\n"
     "        static System.Collections.Generic.List<FileStream> held = new System.Collections.Generic.List<FileStream>();\n"
+    "        static System.Collections.Generic.List<long> until = new System.Collections.Generic.List<long>();\n"
     "        long start;\n"
     "        public static StandInClock StartNew() { return new StandInClock { start = Now }; }\n"
     "        public long ElapsedMilliseconds { get { return Now - start; } }\n"
     "        public static void Reset(long queue, long work, long late, long releaseAt) {\n"
-    "            Drop(); Now = 0; Queue = queue; Work = work; Late = late; ReleaseAt = releaseAt; Ends = 0; Vanish = null; Tries.Clear(); }\n"
-    "        public static void Hold(string path) { held.Add(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None)); }\n"
-    "        public static void Drop() { foreach (var s in held) { s.Dispose(); } held.Clear(); }\n"
+    "            Drop(); Now = 0; Queue = queue; Work = work; Late = late; ReleaseAt = releaseAt; Ends = 0; Gap = 0; Vanish = null;\n"
+    "            Tries.Clear(); Opens.Clear(); }\n"
+    "        public static void Hold(string path) { Hold(path, ReleaseAt); }\n"
+    "        public static void Hold(string path, long releaseAt) {\n"
+    "            held.Add(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None)); until.Add(releaseAt); }\n"
+    "        public static void Drop() { foreach (var s in held) { s.Dispose(); } held.Clear(); until.Clear(); }\n"
     "        public static void Advance(long ms) {\n"
     "            Now += ms;\n"
-    "            if (Now < ReleaseAt || held.Count == 0) { return; }\n"
-    "            Drop();\n"
-    "            if (Vanish != null) { Directory.Delete(Vanish, true); }\n"
+    "            bool gone = false;\n"
+    "            for (int i = held.Count - 1; i >= 0; i--) {\n"
+    "                if (Now >= until[i]) { held[i].Dispose(); held.RemoveAt(i); until.RemoveAt(i); gone = true; } }\n"
+    "            if (gone && Vanish != null) { Directory.Delete(Vanish, true); }\n"
     "        }\n"
     "        public static void Sleep(int ms) { Advance(ms + Late); }\n"
     "        public static void Try() { Tries.Add(Now); Advance(Work); }\n"
+    # An open is noted as \"path|clock when it began\"; it is answered Gap ms later.
+    "        public static void Open(string path) { Opens.Add(path + \"|\" + Now); Advance(Gap); }\n"
     "        public bool WaitForExit(int ms) { Advance(Math.Min(Ends, (long)ms)); return Ends <= ms; }\n"
     "    }\n")
 
@@ -483,6 +491,8 @@ def _stand_in_clock_script(rest: str) -> str:
             ("Func<bool> probe = () => {", "Func<bool> probe = () => { StandInClock.Try();", 1),
             ("Func<bool> remove = () => {", "Func<bool> remove = () => { StandInClock.Try();", 1),
             ("var held = new System", "StandInClock.Advance(StandInClock.Queue); var held = new System", 1),
+            ("try { new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.Read).Dispose(); return true; }",
+             "StandInClock.Open(p); try { new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.Read).Dispose(); return true; }", 1),
             ('string left = "";', 'StandInClock.Advance(StandInClock.Queue); string left = "";', 1)):
         region = _swapped(region, old, new, count)
     start, end = region.index("function Wait-CaptureRelease"), region.index("function Read-CapturedResult")
@@ -676,6 +686,17 @@ class BachelorAgentHeavySlotGatePins(unittest.TestCase):
         self.assertGreater(UNIT_RUN_TIMEOUT_SEC, worst_case,
                            f"the outer guard ({UNIT_RUN_TIMEOUT_SEC} s) must outlast unit cases + both sub-suite bounds + both bounded kills "
                            f"+ both suites' bounded reads and cleanup ({worst_case} s)")
+
+    def test_the_capture_bounds_are_the_stated_ones(self) -> None:
+        # sol r3 B2 and its siblings: the outer-guard sum above has seconds to spare, so a larger release limit, grace or retry window
+        # passed it. Each production value is stated here, so changing one is a decision and not an accident.
+        fifo = FIFO_TEST.read_text(encoding="ascii")
+        for name, value in (("ReadBoundMs", 10000), ("CaptureCleanupBoundMs", 10000), ("CaptureIoMaxMs", 60000),
+                            ("KillReleaseBoundMs", 10000), ("KillReleaseGraceMs", 1000)):
+            self.assertEqual(re.findall(r"(?m)^\$" + name + r" = (.+)$", fifo), [str(value)], name)
+        # The scratch removal retries for 1 s less than the wait for it, so a removal that keeps failing is reported, not abandoned.
+        self.assertIn("DeleteDirectory($Worker.Dir, [Math]::Max(0, $CaptureWorkerReapMs - 1000))", fifo)
+        self.assertIn("$del.Wait($CaptureWorkerReapMs)", fifo)
 
     def test_the_suite_bounds_are_range_checked_before_any_child_is_launched(self) -> None:
         # adversary r4 pass 3 A1: -QuietLeaseBoundSec -1 or 2147484 bound as a legal [int], then WaitForExit threw after the child
@@ -960,10 +981,14 @@ class BachelorAgentHeavySlotGateUnit(unittest.TestCase):
 class KilledSuiteCaptureTests(unittest.TestCase):
     """CI-FLAKE-KILLED-SUITE-CAPTURE-READ-1: the real Invoke-BoundedSuite (no stubs) against a stand-in suite whose redirect files are
     still held after its tree was killed. RED on f35e0fa8: the single read ran while the holder was alive, so the failure carried
-    "<read failed: ...>" for both files and the last announced step was lost."""
+    "<read failed: ...>" for both files and the last announced step was lost.
 
-    BOUND_SEC = 40  # long enough for the stand-in to start its holder on a loaded runner (adversary A7, bc9b3cdd); the kill lands after it
-    SLACK_SEC = 30  # pwsh start, the capture type's compile and the taskkill on a loaded runner
+    sol r3 B3: no row depends on how fast a runner is. A hung suite's bound starts only after the suite has announced its last step, the
+    taskkill's share of the release bound is a fixed number, and every real-time limit that is not the thing under test only stops a hang."""
+
+    HUNG_BOUND_SEC = 1  # counted from the announcement, not from the launch
+    FINISHED_BOUND_SEC = 200  # the finished row's suite ends by itself: only a hang reaches this
+    HOLD_SEC = 600  # the holder outlasts every limit of a row; the test ends it
 
     # The holder opens the suite's process handle, then outlives the suite by argv[2] seconds (or until the `stop` file, or the `refused`
     # file of a refused open, appears). It inherited the suite's two redirect handles, and its parent has already ended, so `taskkill /T` (a walk over live parent links) does
@@ -986,7 +1011,7 @@ class KilledSuiteCaptureTests(unittest.TestCase):
                "work = pathlib.Path(__file__).parent\n"
                "subprocess.Popen([sys.executable, str(work / 'holder.py'), *sys.argv[1:]], stdin=subprocess.DEVNULL,\n"
                "                 stdout=sys.stdout, stderr=sys.stderr)\n"
-               "deadline = time.monotonic() + 60\n"
+               "deadline = time.monotonic() + 120\n"   # only stops a hang
                "while not (work / 'ready').exists() and time.monotonic() < deadline:\n"
                "    time.sleep(0.05)\n")
 
@@ -1012,30 +1037,40 @@ class KilledSuiteCaptureTests(unittest.TestCase):
             except OSError:
                 time.sleep(0.1)
 
-    def _ceiling_ms(self) -> int:
-        """The suite bound, the 60 s the taskkill and the release wait share, its 1 s grace, and slack for a loaded runner."""
-        return (self.BOUND_SEC + TASKKILL_BOUND_SEC + 1 + self.SLACK_SEC) * 1000
-
-    def _held_suite(self, hold_sec: int) -> str:
+    def _held_suite(self) -> str:
         (self.work / "holder.py").write_text(self.HOLDER, encoding="utf-8")
         (self.work / "starter.py").write_text(self.STARTER, encoding="utf-8")
         starter = '"' + str(self.work / "starter.py") + '"'
         return ("param([string]$RepoRoot, [string]$AgentScript)\n"
                 "[Console]::Error.WriteLine('SUITE-PROGRESS standin case=holder-start elapsedMs=1')\n"
-                f"$s = Start-Process -FilePath {self._quoted(sys.executable)} -ArgumentList {self._quoted(starter)}, \"$PID\", '{hold_sec}' -NoNewWindow -PassThru\n"
+                f"$s = Start-Process -FilePath {self._quoted(sys.executable)} -ArgumentList {self._quoted(starter)}, \"$PID\", '{self.HOLD_SEC}' -NoNewWindow -PassThru\n"
                 "$s.WaitForExit()\n"
                 "[Console]::Out.WriteLine('partial stdout of the stand-in')\n"
                 "[Console]::Error.WriteLine('SUITE-PROGRESS standin case=held elapsedMs=2')\n"
+                f"[IO.File]::WriteAllText({self._quoted(self.work / 'announced')}, '')\n"
                 "Start-Sleep -Seconds 600\n")
 
-    def _run_suite(self, suite_text: str, case: str, release_on_refusal: bool = False) -> tuple[str, int, str]:
-        """(the verdict text from RESULT: or CAUGHT:, the milliseconds Invoke-BoundedSuite took, stderr). With release_on_refusal the
+    def _run_suite(self, suite_text: str, case: str, hung: bool = True, release_on_refusal: bool = False) -> tuple[str, int, str]:
+        """(the verdict text from RESULT: or CAUGHT:, the milliseconds from the suite's announcement to the end of Invoke-BoundedSuite,
+        stderr). For a hung suite the real wait for its exit starts once it has announced its last step. With release_on_refusal the
         first refused open of the release wait writes the `refused` file the holder lets go on, and waits there until the file opens."""
         fifo = FIFO_TEST.read_text(encoding="ascii")
         start = fifo.index("function ConvertTo-CommandLineArg")
         body = fifo[start:fifo.index("\n}\n", fifo.index("function Invoke-BoundedSuite")) + 3]
+        if hung:
+            wait = "try { $finished = $p.WaitForExit($waitMs) }"
+            body = _swapped(body, wait,
+                            "try { $limit = [Diagnostics.Stopwatch]::StartNew()\n"
+                            f"            while (-not [IO.File]::Exists({self._quoted(self.work / 'announced')}) -and -not $p.HasExited -and "
+                            "$limit.ElapsedMilliseconds -lt 180000) { Start-Sleep -Milliseconds 20 }\n"
+                            "            $sw.Restart(); $finished = $p.WaitForExit($waitMs) }", 1)
+            # How long taskkill took is the runner's business: the release bound is the one for a taskkill that took no time.
+            body = _swapped(body, "$killClock = [Diagnostics.Stopwatch]::StartNew()",
+                            "$killClock = [pscustomobject]@{ ElapsedMilliseconds = 0 }", 1)
+        # The waits for a pool thread are not the thing under test here (the stated values are pinned by the capture-bound pin).
+        body += "$ReadBoundMs = 60000; $CaptureCleanupBoundMs = 60000; $KillReleaseGraceMs = 60000\n"
         if release_on_refusal:
-            # The release bound is widened to what the taskkill leaves of its 60 s: only a hang may end this wait.
+            # The release bound is widened to the whole 60 s it shares with the taskkill: only a hang may end this wait.
             body = (_with_refusal_gate(body, _OPEN_REFUSED) + "Initialize-BoundedCaptureIo\n"
                     f"[RefusalGate]::Seen = {self._quoted(self.work / 'refused')}\n"
                     "$KillReleaseBoundMs = 60000\n")
@@ -1045,7 +1080,8 @@ class KilledSuiteCaptureTests(unittest.TestCase):
                   f"$env:TMP = {self._quoted(self.work / 'tmp')}; $env:TEMP = $env:TMP\n"
                   "function Assert-True([bool]$Condition, [string]$Message) { if (-not $Condition) { throw \"FAIL: $Message\" } }\n" + body + "\n"
                   "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
-                  f"try {{ $r = Invoke-BoundedSuite 'standin cases' {self._quoted(self.work / 'suite.ps1')} {self.BOUND_SEC}\n"
+                  f"try {{ $r = Invoke-BoundedSuite 'standin cases' {self._quoted(self.work / 'suite.ps1')} "
+                  f"{self.HUNG_BOUND_SEC if hung else self.FINISHED_BOUND_SEC}\n"
                   "  $verdict = 'RESULT:' + (ConvertTo-Json -Compress ([ordered]@{ exit = $r.ExitCode; json = $r.Json; text = $r.Text })) }\n"
                   "catch { $verdict = 'CAUGHT:' + $_.Exception.Message }\n"
                   "[Console]::Out.Write($verdict + \"`nELAPSEDMS:\" + $sw.ElapsedMilliseconds)\n")
@@ -1059,46 +1095,45 @@ class KilledSuiteCaptureTests(unittest.TestCase):
 
     def test_captures_released_shortly_after_the_kill_are_read_and_the_last_step_is_named(self) -> None:
         # sol r2 (the same shape as its B3): a 4 s hold raced the 10 s release bound. The holder now lets go on the first refused open.
-        verdict, elapsed_ms, stderr = self._run_suite(self._held_suite(150), "killed-suite-released-late", release_on_refusal=True)
+        verdict, elapsed_ms, stderr = self._run_suite(self._held_suite(), "killed-suite-released-late", release_on_refusal=True)
         self.assertTrue((self.work / "ready").exists(), "the stand-in never started its holder: " + verdict)
         self.assertTrue((self.work / "refused").exists(), "the release wait never saw the files held: " + verdict)
         self.assertIn("standin cases (", verdict)
-        self.assertIn(f"exceeded its {self.BOUND_SEC} s bound", verdict)
+        self.assertIn(f"exceeded its {self.HUNG_BOUND_SEC} s bound", verdict)
         self.assertRegex(verdict, r"output so far: .*partial stdout of the stand-in.*SUITE-PROGRESS standin case=held elapsedMs=2")
         self.assertRegex(verdict, r"(?m)^last step: SUITE-PROGRESS standin case=held elapsedMs=2")
         self.assertIn("SUITE-STALLED standin cases; last step: SUITE-PROGRESS standin case=held elapsedMs=2", stderr)
         for absent in ("read failed", "captures refused", "capture cleanup", "is short"):
             self.assertNotIn(absent, verdict)
-        self.assertGreaterEqual(elapsed_ms, self.BOUND_SEC * 1000, "the suite ran to its bound")
-        self.assertLess(elapsed_ms, self._ceiling_ms())
+        self.assertGreaterEqual(elapsed_ms, self.HUNG_BOUND_SEC * 1000, "the suite ran to its bound")
         self.assertEqual(list((self.work / "tmp").glob("*.tmp")), [], "both capture files were removed")
 
     def test_captures_that_stay_held_past_the_release_bound_are_a_named_failure_inside_it(self) -> None:
-        verdict, elapsed_ms, _ = self._run_suite(self._held_suite(150), "killed-suite-stays-held")
+        verdict, elapsed_ms, _ = self._run_suite(self._held_suite(), "killed-suite-stays-held")
         self.assertTrue((self.work / "ready").exists(), "the stand-in never started its holder: " + verdict)
         self.assertIn("FAIL: standin cases (", verdict)
-        self.assertIn(f"exceeded its {self.BOUND_SEC} s bound", verdict)
+        self.assertIn(f"exceeded its {self.HUNG_BOUND_SEC} s bound", verdict)
         # A survivor can outlive any bound (seen once on a loaded host with the real suite), so the files that are still held are read as
         # they stand, shared with their writer: the last step is not lost, and the held files are still named.
         self.assertRegex(verdict, r"output so far: partial stdout of the stand-in \| .*SUITE-PROGRESS standin case=held elapsedMs=2")
         self.assertRegex(verdict, r"(?m)^last step: SUITE-PROGRESS standin case=held elapsedMs=2")
         self.assertNotIn("read failed", verdict)
-        # The note names when the last refused open began. The release bound is 10 s, or what a slow taskkill left of its 60 s, and a
-        # first open that a loaded runner delays past it still runs, so only the hang slack bounds the number from above.
-        held = re.search(r"; captures refused at the last open, ([0-9.]+) s into the release wait \(release after that is not confirmed\)"
-                         r"[^:]*: .+\.tmp, .+\.tmp", verdict)
+        # The note names when the last round of opens began. A first open that a loaded runner delays past the release bound still runs,
+        # so no upper limit on the number holds here: the bound itself is read by the handed-bound sweep and the capture-bound pin.
+        held = re.search(r"; captures refused in the last round of opens, which began ([0-9.]+) s into the release wait "
+                         r"\(release after that is not confirmed\)[^:]*: .+\.tmp, .+\.tmp", verdict)
         self.assertIsNotNone(held, verdict)
-        self.assertLess(float(held.group(1)), 10 + self.SLACK_SEC)
+        # Still there at the end: the wait gave up on them and did not outwait the holder.
         self.assertIn("capture cleanup incomplete: still present: ", verdict)
-        self.assertGreaterEqual(elapsed_ms, (self.BOUND_SEC + float(held.group(1))) * 1000, "the last open was tried that far into the wait")
-        self.assertLess(elapsed_ms, self._ceiling_ms(), "and no further: the holder would have kept the files far longer")
+        self.assertGreaterEqual(elapsed_ms, (self.HUNG_BOUND_SEC + float(held.group(1))) * 1000,
+                                "the last round of opens was that far into the wait")
 
     def test_a_finished_suite_keeps_its_exit_code_json_and_text(self) -> None:
         suite = ("param([string]$RepoRoot, [string]$AgentScript)\n"
                  "[Console]::Out.Write(\"{`r`n  `\"a`\": 1`r`n}`r`n\")\n"
                  "[Console]::Error.WriteLine('SUITE-PROGRESS standin case=only elapsedMs=1')\n"
                  "exit 3\n")
-        verdict, _, _ = self._run_suite(suite, "killed-suite-finished-control")
+        verdict, _, _ = self._run_suite(suite, "killed-suite-finished-control", hung=False)
         self.assertTrue(verdict.startswith("RESULT:"), verdict)
         self.assertEqual(json.loads(verdict[len("RESULT:"):]),
                          {"exit": 3, "json": "{\n  \"a\": 1\n}", "text": "{ |   \"a\": 1 | } | SUITE-PROGRESS standin case=only elapsedMs=1"})
@@ -1156,6 +1191,7 @@ class KilledSuiteCaptureTests(unittest.TestCase):
             (self.work / f"{name}.txt").write_text("x", encoding="ascii")
         proc = _run_pwsh_script(_stand_in_clock_script(
             f"$a = {self._quoted(self.work / 'a.txt')}; $b = {self._quoted(self.work / 'b.txt')}\n"
+            "$KillReleaseGraceMs = 60000\n"   # the queue is the stand-in's: a task dispatched late must not end the wait
             "$proc = [StandInClock]::new(); $script:points = 0; $script:said = 0; $script:bad = [Collections.Generic.List[string]]::new()\n"
             "function Test-Point($bound, $ends, $queue, $release, $work, $late) {\n"
             "  [StandInClock]::Reset($queue, $work, $late, $release); [StandInClock]::Ends = $ends\n"
@@ -1165,7 +1201,7 @@ class KilledSuiteCaptureTests(unittest.TestCase):
             "  $last = if ($tries.Count) { $tries[$tries.Count - 1] } else { -1 }\n"
             "  $seen = $last + $work\n"   # when the last open was answered
             "  $refused = $tries.Count -gt 0 -and $seen -lt $release\n"
-            "  $said = [regex]::Match($note, '^captures refused at the last open, ([0-9.]+) s into the release wait \\(release after that is not confirmed\\)([^:]*): ')\n"
+            "  $said = [regex]::Match($note, '^captures refused in the last round of opens, which began ([0-9.]+) s into the release wait \\(release after that is not confirmed\\)([^:]*): ')\n"
             "  $held = $said.Success; if ($held) { $script:said++ }\n"
             "  $root = if ($ends -le $bound) { '' } else { ' (the suite process had not ended when its wait gave up)' }\n"
             "  $why = if ($tries.Count -eq 0) { 'no open tried' } elseif ($held -ne $refused) { 'note does not follow the last open' }\n"
@@ -1196,10 +1232,72 @@ class KilledSuiteCaptureTests(unittest.TestCase):
         self.assertGreater(said, 0, "the sweep never held a file past the last open")
         self.assertGreater(points, said, "the sweep never released one")
         lines = proc.stdout.splitlines()
-        self.assertIn(f"LATEWAKE|captures refused at the last open, 9.9 s into the release wait (release after that is not confirmed): "
-                      f"{self.work / 'a.txt'}, {self.work / 'b.txt'}|woke=10075", lines, proc.stdout[-3000:])
-        self.assertIn(f"ROOTUNKNOWN|captures refused at the last open, 0.95 s into the release wait (release after that is not confirmed) "
-                      f"(root status not confirmed): {self.work / 'a.txt'}", lines, proc.stdout[-3000:])
+        self.assertIn(f"LATEWAKE|captures refused in the last round of opens, which began 9.9 s into the release wait (release after that "
+                      f"is not confirmed): {self.work / 'a.txt'}, {self.work / 'b.txt'}|woke=10075", lines, proc.stdout[-3000:])
+        self.assertIn(f"ROOTUNKNOWN|captures refused in the last round of opens, which began 0.95 s into the release wait (release after "
+                      f"that is not confirmed) (root status not confirmed): {self.work / 'a.txt'}", lines, proc.stdout[-3000:])
+
+    def test_a_release_note_never_gives_one_file_the_open_time_of_another(self) -> None:
+        # sol r3 B1: the clock is read once for a round of opens, and the note called it the time of the last open, so a stderr refused
+        # at 9970 ms was said to have been opened at 9950 ms. Each open now takes `gap` ms and each file has its own release. The exact
+        # note is worked out from the opens the stand-in saw.
+        for name in ("a", "b"):
+            (self.work / f"{name}.txt").write_text("x", encoding="ascii")
+        proc = _run_pwsh_script(_stand_in_clock_script(
+            f"$a = {self._quoted(self.work / 'a.txt')}; $b = {self._quoted(self.work / 'b.txt')}\n"
+            "$KillReleaseGraceMs = 60000\n"   # the stand-in has no real delay to allow for: only a hang may end the wait
+            "$proc = [StandInClock]::new(); $script:points = 0; $script:staggered = 0; $script:bad = [Collections.Generic.List[string]]::new()\n"
+            "function Test-Point($bound, $queue, $gap, $late, $freeA, $freeB) {\n"
+            "  [StandInClock]::Reset($queue, 0, $late, 0); [StandInClock]::Gap = $gap\n"
+            "  [StandInClock]::Hold($a, $freeA); [StandInClock]::Hold($b, $freeB); [StandInClock]::Advance(0)\n"
+            "  $note = Wait-CaptureRelease $proc @($a, $b) $bound\n"
+            "  $script:points++; $began = [StandInClock]::Tries[[StandInClock]::Tries.Count - 1]; $refused = @()\n"
+            "  foreach ($open in [StandInClock]::Opens) {\n"
+            "    $path, $at = $open.Split('|')\n"
+            "    $free = if ($path -ceq $a) { $freeA } else { $freeB }\n"
+            "    if ([long]$at -ge $began -and ([long]$at + $gap) -lt $free) { $refused += $path; if ([long]$at -gt $began) { $script:staggered++ } } }\n"
+            "  $want = if ($refused) { \"captures refused in the last round of opens, which began $([Math]::Round($began / 1000, 3)) s into the \" +\n"
+            "    \"release wait (release after that is not confirmed): $($refused -join ', ')\" } else { '' }\n"
+            "  if ($note -cne $want) { $script:bad.Add(\"bound=$bound queue=$queue gap=$gap late=$late free=$freeA,$freeB note=$note want=$want\") }\n"
+            "}\n"
+            "foreach ($bound in 100, 10000) { foreach ($queue in 0, ($bound - 50), ($bound + 1)) { foreach ($gap in 0, 1, 20, 75) {\n"
+            "  $times = @(0, ($queue - 1), ($queue + $gap), ($queue + $gap + 1), ($queue + 2 * $gap), ($queue + 2 * $gap + 1), (3 * $bound))\n"
+            "  foreach ($freeA in $times) { foreach ($freeB in $times) { foreach ($late in 0, 125) {\n"
+            "    Test-Point $bound $queue $gap $late $freeA $freeB } } } } } }\n"
+            # sol r3 B1, its literal input: stdout let go at 9949 ms and opened at 9950, stderr opened at 9970 and refused.
+            "[StandInClock]::Reset(9950, 0, 0, 0); [StandInClock]::Gap = 20\n"
+            "[StandInClock]::Hold($a, 9949); [StandInClock]::Hold($b, 9991)\n"
+            "Write-Output ('STAGGER|' + (Wait-CaptureRelease $proc @($a, $b) 10000) + '|' + ([StandInClock]::Opens -join ','))\n"
+            "[StandInClock]::Drop()\n"
+            "Write-Output \"POINTS|$($script:points)|$($script:staggered)\"\n"
+            "Write-Output \"BAD|$($script:bad.Count)\"\n"
+            "$script:bad | Select-Object -First 8\n"))
+        self.assertEqual(proc.returncode, 0, proc.stdout[-3000:] + proc.stderr[-3000:])
+        lines = proc.stdout.splitlines()
+        self.assertIn(f"STAGGER|captures refused in the last round of opens, which began 9.95 s into the release wait (release after that "
+                      f"is not confirmed): {self.work / 'b.txt'}|{self.work / 'a.txt'}|9950,{self.work / 'b.txt'}|9970",
+                      lines, proc.stdout[-3000:])
+        self.assertIn("BAD|0", lines, proc.stdout[-3000:])
+        points, staggered = map(int, re.search(r"(?m)^POINTS\|(\d+)\|(\d+)", proc.stdout).groups())
+        self.assertGreater(staggered, 0, "no refused open began later than its round")
+        self.assertGreater(points, 0)
+
+    def test_the_release_wait_is_handed_its_production_bound_less_what_taskkill_used(self) -> None:
+        # sol r3 B2: nothing failed when the 10 s release limit became 20 s. The bound Invoke-BoundedSuite hands over is read for every
+        # length of the taskkill, on a clock the test sets: 10 s, or what is left of the 60 s the two share, never under 1 ms.
+        swept = {0: 10000, 1: 10000, 25000: 10000, 49999: 10000, 50000: 10000, 50001: 9999, 55000: 5000, 59000: 1000,
+                 59999: 1, 60000: 1, 60001: 1, 90000: 1}
+        script = (_swapped(BoundedCaptureIoTests._suite_stub_script(), "$killClock = [Diagnostics.Stopwatch]::StartNew()",
+                           "$killClock = [pscustomobject]@{ ElapsedMilliseconds = $script:killMs }", 1) +
+                  "function Wait-CaptureRelease($Process, [string[]]$Paths, [int]$BoundMs) { $script:handed += \"$BoundMs;\"; '' }\n"
+                  f"foreach ($ms in {', '.join(map(str, swept))}) {{\n"
+                  "  $script:killMs = $ms; $script:handed = ''; $script:finish = $false; $script:cleanupNote = ''\n"
+                  "  try { $null = Invoke-BoundedSuite 'case-x' 'C:\\s.ps1' 5 3>$null } catch { }\n"
+                  "  Write-Output \"BOUND|$ms|$($script:handed)\" }\n")
+        proc = _run_pwsh_script(script)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual([line for line in proc.stdout.splitlines() if line.startswith("BOUND|")],
+                         [f"BOUND|{ms}|{bound};" for ms, bound in swept.items()], proc.stdout + proc.stderr)
 
     def test_a_scratch_removal_report_follows_the_folder_as_it_stands_at_the_end(self) -> None:
         # adversary A4 (10748fb9): the report was the last attempt's look, so a folder that went away afterwards (a delete still pending)
@@ -1309,6 +1407,7 @@ class KilledSuiteCaptureTests(unittest.TestCase):
         body = _swapped(body, "return ReadSnapshot(stream", "return ReadSnapshot(new CutOnFirstRead(stream, path)", 1)
         script = ("$RepoRoot = 'C:\\repo'; $agentScript = 'C:\\repo\\agent.ps1'\n"
                   "function Assert-True([bool]$Condition, [string]$Message) { if (-not $Condition) { throw \"FAIL: $Message\" } }\n" + body + "\n"
+                  "$ReadBoundMs = 60000; $CaptureCleanupBoundMs = 60000; $KillReleaseGraceMs = 60000\n"   # a late pool thread changes no row
                   "function Start-Process { param([string]$FilePath, $ArgumentList, [switch]$NoNewWindow, [switch]$PassThru, $RedirectStandardOutput, $RedirectStandardError)\n"
                   "  $suite = $FilePath -ne 'taskkill.exe'\n"
                   "  if ($suite) {\n"

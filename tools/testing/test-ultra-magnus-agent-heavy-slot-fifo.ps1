@@ -635,8 +635,9 @@ function Initialize-BoundedCaptureIo {
         // Any other answer ends the wait for that path, and the one read that follows reports it.
         // The first open always runs, also when nothing is left of boundMs, so a returned path is one an open was refused on. That open, and
         // an open that returns a few ms after the bound (its answer is used), lie inside the caller's grace and lose no text.
-        // Paths: still refused at the last round of opens. AtMs: the clock when that round began (meaningless when Paths is empty). Nothing
-        // is known about the files after it: a wake-up from the retry sleep can be late by any amount.
+        // Paths: still refused at the last round of opens. AtMs: the clock when that round began (meaningless when Paths is empty). It is read
+        // once for the round, so it is not the time of any one path's open: each began then or later. Nothing is known about the files
+        // after the round: a wake-up from the retry sleep can be late by any amount.
         public sealed class Refused { public string[] Paths; public long AtMs; }
         public static Task<Refused> AwaitReadable(Stopwatch clock, string[] paths, int boundMs) {
             return Task.Run(() => {
@@ -963,8 +964,8 @@ function Wait-CaptureRelease($Process, [string[]]$Paths, [int]$BoundMs = $KillRe
     # CI-FLAKE-KILLED-SUITE-CAPTURE-READ-1: a kill returns before the tree has ended. The suite and every process it started inherited the
     # two redirect handles, and ReadAllText shares a file for reading only, so one writer still alive refuses the single read. This waits, on
     # one monotonic bound, for the root process to end and then for every capture to open. '' when they all open; otherwise a note naming the
-    # ones refused at the last open, and when that was: it says nothing about a time at which no open was tried. It reads nothing and never
-    # throws.
+    # ones refused in the last round of opens, and when that round began: it says nothing about a time at which no open was tried. It reads
+    # nothing and never throws.
     Assert-CaptureIoBound 'capture release wait' $BoundMs
     try {
         Initialize-BoundedCaptureIo
@@ -976,7 +977,7 @@ function Wait-CaptureRelease($Process, [string[]]$Paths, [int]$BoundMs = $KillRe
         if (-not $open.Wait($left + $KillReleaseGraceMs)) { return "capture release wait abandoned after $([Math]::Round($clock.ElapsedMilliseconds / 1000, 3)) s: $($Paths -join ', ')" }
         if ($open.Result.Paths.Count -eq 0) { return '' }
         $root = if ($null -eq $ended) { ' (root status not confirmed)' } elseif ($ended) { '' } else { ' (the suite process had not ended when its wait gave up)' }
-        return "captures refused at the last open, $([Math]::Round($open.Result.AtMs / 1000, 3)) s into the release wait (release after that is not confirmed)$($root): $($open.Result.Paths -join ', ')"
+        return "captures refused in the last round of opens, which began $([Math]::Round($open.Result.AtMs / 1000, 3)) s into the release wait (release after that is not confirmed)$($root): $($open.Result.Paths -join ', ')"
     }
     catch { return "capture release wait failed: $($_.Exception.Message)" }
 }
