@@ -11,6 +11,7 @@
 #include "../../src/batch/ReceiptApplier.h"
 #include "../../src/batch/ReceiptLoader.h"
 #include "../../src/batch/WorkerThreadCount.h"
+#include "../../platform/qt/ExportProcess.h"
 #include "../../platform/qt/ReceiptSettings.h"
 #include "../../src/dng/dng.h"
 extern "C" {
@@ -2712,7 +2713,8 @@ TEST(BatchRunnerCli, R19_LookAssistExportAndResumePreserveFrozenLevels)
  * rendered frame and no other (RenderFailureRefusesTheFrameThatFailed proves the count). The encoder is this executable
  * started again (renderFailureEncoderStandIn): it keeps the raw frames it is sent, so a test can read what was published. */
 
-static const char kEncoderStandInVar[] = "MLVAPP_TEST_ENCODER_STANDIN"; /* "<width>x<height>@<fps>:<pid of the test run>" */
+/* The mark: "<width>x<height>@<fps>:<pid of the test run>", and after it, if the test run says what a child may run, "/<filter>". */
+static const char kEncoderStandInVar[] = "MLVAPP_TEST_ENCODER_STANDIN";
 
 /* The process that started this one; -1 when the system does not say. */
 static long long parentProcessId()
@@ -2738,54 +2740,89 @@ struct EncoderMark
     int height = 0;
     int fps = 0;
     long long startedBy = 0;
+    std::string filter;
 };
 
-/* Reads the variable. False when it is not set or not such a mark: a size over 8192, or anything after the process id. */
+/* Reads the variable. False when it is not set or not such a mark: a size over 8192, or after the process id anything but a filter. */
 static bool readEncoderMark(EncoderMark *mark)
 {
     const char *spec = std::getenv(kEncoderStandInVar);
-    char rest = 0;
-    if( !spec || std::sscanf(spec, "%5dx%5d@%5d:%lld%c", &mark->width, &mark->height, &mark->fps, &mark->startedBy, &rest) != 4 ) return false;
+    int end = 0;
+    if( !spec || std::sscanf(spec, "%5dx%5d@%5d:%lld%n", &mark->width, &mark->height, &mark->fps, &mark->startedBy, &end) != 4 ) return false;
+    const char *rest = spec + end;
+    if( rest[0] == '/' && rest[1] != 0 ) mark->filter = rest + 1;
+    else if( rest[0] != 0 ) return false;
     return mark->width > 0 && mark->width <= 8192 && mark->height > 0 && mark->height <= 8192 && mark->fps > 0 && mark->startedBy > 0;
 }
 
-/* A test that starts this executable again without any argument that names a test gives it the filter in GTEST_FILTER. It counts
- * only beside the mark of the parent, so a GTEST_FILTER left in a shell or a CI job never narrows a test run. */
-[[maybe_unused]] static const bool s_filterFromTheParentTest = []() {
+/* Called in test_main.cpp's main(): the only tests this run may execute when the test that started it said so in its mark, else "".
+ * Nothing else in the environment narrows a test run: a GTEST_FILTER left in a shell or a CI job is not read (sol r6 blocker 4). */
+std::string renderFailureFilterFromTheParentTest()
+{
     EncoderMark mark;
-    const char *filter = std::getenv("GTEST_FILTER");
-    if( !filter || !*filter || !readEncoderMark(&mark) || mark.startedBy != parentProcessId() ) return false;
-    minitest::set_filter(filter);
-    return true;
-}();
+    return readEncoderMark(&mark) && !mark.filter.empty() && mark.startedBy == parentProcessId() ? mark.filter : std::string();
+}
+
+/* The arguments BatchRunner starts its encoder with for an H.264 export of this size and rate, built by the product's own functions.
+ * The output path is the last one. */
+static QStringList encodeArguments(int width, int height, int fps, const QString &output)
+{
+    BatchExportFormatRequest request;
+    request.format = BatchExportFormat::RenderedVideo;
+    request.renderedCodec = BatchRenderedVideoCodec::H264;
+    request.renderedContainer = BatchRenderedVideoContainer::Mp4;
+    BatchRenderedVideoOutputPlan outputPlan;
+    outputPlan.outputPath = QStringLiteral("out.mp4"); /* one word; the caller's takes its place below */
+    outputPlan.ready = true;
+    const BatchRenderedVideoFfmpegCommandPlan plan = batchRenderedVideoFfmpegCommandPlanFromParts(
+        batchRenderedVideoFfmpegFramePlanFromMetadata(
+            batchRenderedVideoSourceMetadata(width, height, fps, STRETCH_H_100, STRETCH_V_100),
+            batchRenderedVideoDefaultRenderSettings(), batchRenderedVideoEncoderPresetFromRequest(request).profile),
+        batchRenderedVideoFfmpegFilterPlanForCurrentBuild(), batchRenderedVideoFfmpegVideoPlanFromRequest(request), outputPlan);
+    QStringList words = export_process::invocationFromTemplate(
+        plan.executable, batchRenderedVideoFfmpegArgumentsWithOutputPath(plan, outputPlan.outputPath)).arguments;
+    if( !words.isEmpty() ) words.last() = output;
+    return words;
+}
+
+/* Everything BatchRunner starts its encoder with, whole: the encode, the decode probe, the one-frame probe, the stream dump. */
+static QList<QStringList> encoderCalls(int width, int height, int fps, const QString &input, const QString &output)
+{
+    const auto words = [](const char *text) { return QString::fromLatin1(text).split(QLatin1Char(' ')); };
+    return { encodeArguments(width, height, fps, output),
+             words("-hide_banner -v error -i") << input << words("-progress pipe:1 -f null -"),
+             words("-hide_banner -v error -i") << input << words("-frames:v 1 -f rawvideo -pix_fmt rgb24 -"),
+             words("-hide_banner -i") << input };
+}
 
 /* Called first in test_main.cpp's main(): plays ffmpeg for BatchRunner when this process was started as the encoder, else
  * returns -1 and the test run goes on. The variable alone proves nothing, a test run can inherit it (sol r4 blocker 2): it
- * has to name the process that started this one, and the arguments have to be one of the calls BatchRunner starts its encoder
- * with (sol r5 blocker 3). Everything else is a test run. A call that BatchRunner changes has to be changed here as well: until
+ * has to name the process that started this one, and the arguments have to be, from the first to the last, one of the calls
+ * BatchRunner starts its encoder with for this mark (sol r5 and r6 blocker 3). Everything else is a test run, and so is every
+ * call with an argument that starts with --gtest. A probe that BatchRunner changes has to be changed in encoderCalls as well: until
  * then the child runs no test (EncoderStandInScope), writes no output, and the exports of these tests fail. */
 int renderFailureEncoderStandIn(int argc, char **argv)
 {
     EncoderMark mark;
     if( !readEncoderMark(&mark) ) return -1;
-    const char *const value = nullptr; /* any word: a rate, a size, a format, a path */
-    const auto startsWith = [&](std::initializer_list<const char *> words) {
-        int i = 1;
-        for( const char *word : words )
-        {
-            if( i >= argc || (word && std::strcmp(argv[i], word) != 0) ) return false;
-            ++i;
-        }
+    QStringList given;
+    for( int i = 1; i < argc; ++i )
+    {
+        if( std::strncmp(argv[i], "--gtest", 7) == 0 ) return -1;
+        given << QString::fromLocal8Bit(argv[i]);
+    }
+    const QString path; /* null stands for any path; a word that starts with a dash is none */
+    const QList<QStringList> calls = encoderCalls(mark.width, mark.height, mark.fps, path, path);
+    const auto is = [&](const QStringList &words) {
+        if( words.isEmpty() || given.size() != words.size() ) return false;
+        for( int i = 0; i < words.size(); ++i )
+            if( words.at(i).isNull() ? given.at(i).startsWith(QLatin1Char('-')) : given.at(i) != words.at(i) ) return false;
         return true;
     };
-    const auto is = [&](std::initializer_list<const char *> words) {
-        return argc == static_cast<int>(words.size()) + 1 && startsWith(words);
-    };
-    /* BatchRenderedVideoPlan.cpp's rawInputArguments; the codec's words follow, the output path is the last one */
-    const bool encode = argc > 12 && startsWith({ "-r", value, "-y", "-f", "rawvideo", "-s", value, "-pix_fmt", value, "-i", "-" });
-    const bool decodeProbe = is({ "-hide_banner", "-v", "error", "-i", value, "-progress", "pipe:1", "-f", "null", "-" });
-    const bool frameProbe = is({ "-hide_banner", "-v", "error", "-i", value, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-" });
-    const bool streamDump = is({ "-hide_banner", "-i", value });
+    const bool encode = is(calls.at(0));
+    const bool decodeProbe = is(calls.at(1));
+    const bool frameProbe = is(calls.at(2));
+    const bool streamDump = is(calls.at(3));
     if( !encode && !decodeProbe && !frameProbe && !streamDump ) return -1;
     const long long parent = parentProcessId();
     if( parent < 0 ) return 98;
@@ -2941,24 +2978,7 @@ struct RenderFailureScope
     }
 };
 
-/* GTEST_FILTER names no test: an encoder call the stand-in does not know is a test run, and it must not run this suite again. */
-struct EncoderStandInScope
-{
-    const bool hadFilter = qEnvironmentVariableIsSet("GTEST_FILTER");
-    const QByteArray filterBefore = qgetenv("GTEST_FILTER");
-    EncoderStandInScope()
-    {
-        qputenv("GTEST_FILTER", QByteArrayLiteral("BatchRunnerCli.NoTestHasThisName"));
-        qputenv(kEncoderStandInVar, QStringLiteral("%1x%2@25:%3").arg(QString::number(kPlainWidth), QString::number(kPlainHeight),
-                                                                      QString::number(QCoreApplication::applicationPid())).toLatin1());
-    }
-    ~EncoderStandInScope()
-    {
-        qunsetenv(kEncoderStandInVar);
-        if( hadFilter ) qputenv("GTEST_FILTER", filterBefore);
-        else qunsetenv("GTEST_FILTER");
-    }
-};
+const char kNoSuchTest[] = "BatchRunnerCli.NoTestHasThisName";
 
 struct EncoderMarkScope
 {
@@ -2966,14 +2986,19 @@ struct EncoderMarkScope
     ~EncoderMarkScope() { qunsetenv(kEncoderStandInVar); }
 };
 
-/* What BatchRunner starts the encoder with: the encode, the decode probe, the one-frame probe, the stream dump. */
+/* The mark this process gives its children. */
+QString ownMark() { return QStringLiteral("%1x%2@25:%3").arg(QString::number(kPlainWidth), QString::number(kPlainHeight),
+                                                             QString::number(QCoreApplication::applicationPid())); }
+
+/* The mark names no test: an encoder call the stand-in does not know is a test run, and it must not run this suite again. */
+struct EncoderStandInScope : EncoderMarkScope
+{
+    EncoderStandInScope() : EncoderMarkScope(ownMark() + QLatin1Char('/') + QString::fromLatin1(kNoSuchTest)) {}
+};
+
 QList<QStringList> encoderCalls(const QString &input, const QString &output)
 {
-    const auto words = [](const char *text) { return QString::fromLatin1(text).split(QLatin1Char(' ')); };
-    return { words("-r 25 -y -f rawvideo -s 48x40 -pix_fmt rgb48 -i - -c:v libx264") << output,
-             words("-hide_banner -v error -i") << input << words("-progress pipe:1 -f null -"),
-             words("-hide_banner -v error -i") << input << words("-frames:v 1 -f rawvideo -pix_fmt rgb24 -"),
-             words("-hide_banner -i") << input };
+    return ::encoderCalls(kPlainWidth, kPlainHeight, 25, input, output);
 }
 
 /* What this process would answer in main() if it had been started with these arguments. */
@@ -2986,6 +3011,44 @@ int standInAnswerTo(const QStringList &arguments)
     argv.push_back(nullptr);
     return renderFailureEncoderStandIn(static_cast<int>(words.size()), argv.data());
 }
+
+/* This executable started again, in an empty folder and with nothing to read. mark: the stand-in's variable, not set when null. */
+struct ChildRun
+{
+    int exitCode = -1;
+    QByteArray output;
+    QStringList passed; /* the tests it ran, each has to pass */
+    int files = 0;      /* in its folder, afterwards */
+};
+
+ChildRun runChild(const QString &mark, const QString &gtestFilter, const QStringList &arguments)
+{
+    ChildRun run;
+    QTemporaryDir cwd;
+    ASSERT_TRUE(cwd.isValid());
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.remove(QString::fromLatin1(kEncoderStandInVar));
+    env.remove(QStringLiteral("GTEST_FILTER"));
+    if( !mark.isNull() ) env.insert(QString::fromLatin1(kEncoderStandInVar), mark);
+    if( !gtestFilter.isNull() ) env.insert(QStringLiteral("GTEST_FILTER"), gtestFilter);
+    QProcess child;
+    child.setProcessEnvironment(env);
+    child.setWorkingDirectory(cwd.path());
+    child.setProcessChannelMode(QProcess::MergedChannels);
+    child.setStandardInputFile(QProcess::nullDevice());
+    child.start(QCoreApplication::applicationFilePath(), arguments);
+    ASSERT_TRUE(child.waitForFinished(120000));
+    run.exitCode = child.exitStatus() == QProcess::NormalExit ? child.exitCode() : -1;
+    run.output = child.readAll();
+    for( const QByteArray &line : run.output.split('\n') )
+        if( line.startsWith("[PASS] ") ) run.passed << QString::fromLatin1(line.mid(7).trimmed());
+    run.files = static_cast<int>(QDir(cwd.path()).entryList(QDir::Files | QDir::Hidden).size());
+    return run;
+}
+
+/* Two quick tests, for a child to run. */
+const char kQuickTest[] = "BatchRunnerCli.AnOutputNamedLikeAReservedPartialIsRefused";
+const char kOtherQuickTest[] = "BatchRunnerCli.AStandInMarkHasABoundedSize";
 
 /* The playback entry at scale 1 renders at full resolution, not through the half-size proxy. */
 struct FullPlaybackResolutionScope
@@ -3051,13 +3114,32 @@ struct FakeRemoval
     int waits = 0;
     RemovalBlock block;
     QString heldPath;
+    qint64 deletedAt = -1; /* the program that holds deletedPath removes it itself then, -1: never */
+    QString deletedPath;
     void advance(qint64 ms)
     {
         now += ms;
-        if( releaseAt >= 0 && now >= releaseAt ) block.release();
+        const bool deletes = deletedAt >= 0 && now >= deletedAt;
+        if( deletes || (releaseAt >= 0 && now >= releaseAt) ) block.release();
+        if( deletes ) QFile::remove(deletedPath);
     }
 };
 FakeRemoval *s_fakeRemoval = nullptr;
+
+/* The same clock in tenths of a millisecond; the product reads whole ones, rounded down, as QElapsedTimer gives them. A try takes no
+ * time, the first wait ends at wakeAt, every later one on time, and the file is let go at releaseAt. */
+struct FakeRemovalInTenths
+{
+    qint64 now = 0;
+    qint64 wakeAt = 0;
+    qint64 releaseAt = 0;
+    qint64 lastTryAt = 0;
+    int clockReads = 0;
+    int waits = 0;
+    bool waited = false; /* since the last read */
+    RemovalBlock block;
+};
+FakeRemovalInTenths *s_fakeTenths = nullptr;
 
 struct FakeRemovalScope
 {
@@ -3337,9 +3419,10 @@ TEST(BatchRunnerCli, PartialRemovalKeepsItsBound)
     QList<qint64> releases = { -1, 1, 1999, 2001 };
     for( qint64 at = 0; at <= 2500; at += 25 ) releases << at;
     int points = 0, removedPoints = 0, wrong = 0, afterBound = 0;
-    /* overshoot: how late every wait ends. lost: how much earlier than the bound that can put the last try: a wait and its end. */
+    /* overshoot: how late every wait ends. lost: how much earlier than the bound that can put the last try: 1 ms, because the clock is
+     * read in whole ms and 2000 may already be later; with late waits a wait and its end. */
     struct LateWait { qint64 overshoot; qint64 lost; };
-    for( const LateWait &late : { LateWait{ 0, 0 }, LateWait{ 1, step + 1 }, LateWait{ 15, step + 15 }, LateWait{ 100, step + 100 } } )
+    for( const LateWait &late : { LateWait{ 0, 1 }, LateWait{ 1, step + 1 }, LateWait{ 15, step + 15 }, LateWait{ 100, step + 100 } } )
     for( const qint64 tryMs : { 0, 7, 170, 340, 680 } ) /* 170, 340, 680: the overrun may grow with one try, never faster */
     {
         qint64 longest = 0;
@@ -3380,6 +3463,136 @@ TEST(BatchRunnerCli, PartialRemovalKeepsItsBound)
     }
     std::printf("[RENDER-FAILURE] removal sweep: points=%d removed=%d wrong=%d removed_after_bound=%d\n", points, removedPoints,
                 wrong, afterBound);
+    ASSERT_EQ(0, wrong);
+}
+
+/* TIMING_SWEEP, sol r6 blocker 1: started at 100000.1 ms and awake at 102000.8 ms, the clock reads 100000 and 102000, and a removal
+ * started 0.7 ms after the bound. Here in 0.1 ms steps: where in its millisecond the first try starts, when the file is let go, and
+ * when the wait ends. No try starts after 2000.0 ms of true time, and a wait that ends 1 ms or more before that is followed by one. */
+TEST(BatchRunnerCli, PartialRemovalKeepsItsBoundBetweenTwoMilliseconds)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    const qint64 bound = 20000;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString folder = QDir(dir.path()).filePath(QStringLiteral("out"));
+    ASSERT_TRUE(QDir().mkpath(folder));
+    const QString path = QDir(folder).filePath(QStringLiteral("held.mlvapp-partial-1-1.mp4"));
+    BatchCliScope log(QDir(dir.path()).filePath(QStringLiteral("tenths.log")));
+    struct ClockScope
+    {
+        BatchRunner::PartialRemovalClock clock;
+        ClockScope()
+        {
+            clock.nowMs = []() -> qint64 {
+                if( s_fakeTenths->clockReads++ > 0 && !s_fakeTenths->waited ) s_fakeTenths->lastTryAt = s_fakeTenths->now;
+                s_fakeTenths->waited = false;
+                return s_fakeTenths->now / 10;
+            };
+            clock.sleepMs = [](int ms) {
+                s_fakeTenths->waited = true;
+                s_fakeTenths->now = s_fakeTenths->waits++ == 0 ? s_fakeTenths->wakeAt : s_fakeTenths->now + ms * 10;
+                if( s_fakeTenths->now >= s_fakeTenths->releaseAt ) s_fakeTenths->block.release();
+            };
+            BatchRunner::setPartialRemovalClockForTests(&clock);
+        }
+        ~ClockScope() { BatchRunner::setPartialRemovalClockForTests(nullptr); }
+    };
+    int points = 0, removedPoints = 0, wrong = 0, afterBound = 0, gaveUpEarly = 0;
+    for( qint64 start = 1000000; start < 1000010; ++start )
+    for( qint64 release = bound - 10; release <= bound + 10; ++release )
+    for( qint64 wake = bound - 20; wake <= bound + 10; ++wake )
+    {
+        QFile f(path);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.close();
+        FakeRemovalInTenths removal;
+        removal.now = start;
+        removal.lastTryAt = start;
+        removal.wakeAt = start + wake;
+        removal.releaseAt = start + release;
+        ASSERT_TRUE(removal.block.hold(path));
+        s_fakeTenths = &removal;
+        QString answer;
+        {
+            ClockScope clock;
+            answer = BatchRunner::removeRenderedPartialForTests(path);
+        }
+        s_fakeTenths = nullptr;
+        const bool gone = !QFileInfo::exists(path);
+        if( gone ) removal.lastTryAt = removal.now; /* the try that removed it; the clock is not read after it */
+        const bool late = removal.lastTryAt - start > bound;
+        const bool early = wake <= bound - 10 && removal.lastTryAt - start < wake;
+        if( late ) ++afterBound;
+        if( early ) ++gaveUpEarly;
+        if( late || early || (gone ? answer != path : !answer.isEmpty()) ) ++wrong;
+        if( gone ) ++removedPoints;
+        ++points;
+        removal.block.release();
+        ASSERT_TRUE(gone || QFile::remove(path));
+    }
+    std::printf("[RENDER-FAILURE] removal sweep in 0.1 ms: points=%d removed=%d wrong=%d tries_after_bound=%d gave_up_early=%d\n", points,
+                removedPoints, wrong, afterBound, gaveUpEarly);
+    ASSERT_EQ(6510, points);
+    ASSERT_TRUE(removedPoints > 0);
+    ASSERT_EQ(0, wrong);
+}
+
+/* sol r6 blocker 2: seen at 1999 ms, removed by its holder at 2001 ms, awake at 2015 ms, and the log said the file was kept. What the
+ * line says has to be true after the last wait: one line for a file that is still there, none for one that is gone. */
+TEST(BatchRunnerCli, APartialThatIsGoneIsNotNamedAsKept)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString folder = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString logPath = QDir(dir.path()).filePath(QStringLiteral("gone.log"));
+    ASSERT_TRUE(QDir().mkpath(folder));
+    struct Point { qint64 tryTakes; qint64 late; qint64 deletedAt; QString name; bool there; bool named; };
+    QList<Point> points;
+    {
+        BatchCliScope log(logPath);
+        for( const qint64 tryTakes : { 0, 1999 } ) /* 1999: the first try fails at 1999 ms, as in sol's input */
+        for( const qint64 late : { 0, 15 } )
+        for( const qint64 deletedAt : { -1, 1, 1000, 1998, 1999, 2000, 2001, 2014, 2015, 2016, 3000 } )
+        {
+            Point p{ tryTakes, late, deletedAt, QStringLiteral("held-%1.mlvapp-partial-1-1.mp4").arg(points.size()), false, false };
+            const QString path = QDir(folder).filePath(p.name);
+            QFile f(path);
+            ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+            f.close();
+            FakeRemoval removal;
+            removal.tryMs = tryTakes;
+            removal.overshootMs = late;
+            removal.releaseAt = -1;
+            removal.deletedAt = deletedAt;
+            removal.deletedPath = path;
+            ASSERT_TRUE(removal.block.hold(path));
+            {
+                FakeRemovalScope clock(&removal);
+                p.named = !BatchRunner::removeRenderedPartialForTests(path).isEmpty();
+            }
+            p.there = QFileInfo::exists(path);
+            points << p;
+            removal.block.release();
+            ASSERT_TRUE(!p.there || QFile::remove(path));
+        }
+    }
+    const QStringList kept = linesStartingWith(readText(logPath), QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path="));
+    int wrong = 0, falseLines = 0, there = 0;
+    for( const Point &p : points )
+    {
+        const int lines = static_cast<int>(kept.filter(p.name).size());
+        if( p.there ) ++there;
+        if( !p.there && lines > 0 ) ++falseLines;
+        if( lines != (p.there ? 1 : 0) || p.named ) ++wrong; /* another program removed it, so it is never answered as removed */
+        if( p.tryTakes == 1999 && p.late == 15 )
+            std::printf("[RENDER-FAILURE] seen at 1999 ms, deleted at %lld, awake at 2015: there=%d kept_lines=%d\n",
+                        static_cast<long long>(p.deletedAt), p.there ? 1 : 0, lines);
+    }
+    std::printf("[RENDER-FAILURE] kept lines: points=%d still_there=%d false_lines=%d wrong=%d\n", static_cast<int>(points.size()), there,
+                falseLines, wrong);
+    ASSERT_TRUE(there > 0 && there < points.size());
     ASSERT_EQ(0, wrong);
 }
 
@@ -3425,15 +3638,10 @@ TEST(BatchRunnerCli, AnInheritedStandInVariableDoesNotReplaceATestRun)
     const QString filter = QStringLiteral("--gtest_filter=BatchRunnerCli.RenderFailureRefusesTheExport");
     const QString hashOutput = QStringLiteral("--hash-output");
     struct Row { QString value; QStringList arguments; bool hashFile; };
-    QString ownValue;
-    {
-        EncoderStandInScope standIn;
-        ownValue = qEnvironmentVariable(kEncoderStandInVar);
-    }
     const QList<Row> rows = {
         { QStringLiteral("48x40@25"), QStringList{ filter, hashOutput, QStringLiteral("-y") }, true },
         { QStringLiteral("48x40@25"), QStringList{ filter, QStringLiteral("-y") }, false },
-        { ownValue, QStringList{ filter, QStringLiteral("-y") }, false } };
+        { ownMark(), QStringList{ filter, QStringLiteral("-y") }, false } };
     int wrong = 0;
     for( const Row &row : rows )
     {
@@ -3469,7 +3677,7 @@ TEST(BatchRunnerCli, AnInheritedStandInVariableDoesNotReplaceATestRun)
 }
 
 /* sol r5 blocker 3: the mark names the real parent in every row, and only the arguments say what the process is. They have to be
- * one of the batch's encoder calls; anything else is a test run (GTEST_FILTER keeps it to one quick test). */
+ * one of the batch's encoder calls; anything else is a test run (the mark keeps it to one quick test). */
 TEST(BatchRunnerCli, OnlyAnEncoderCallMakesTheStandIn)
 {
     const QString quick = QStringLiteral("BatchRunnerCli.AnOutputNamedLikeAReservedPartialIsRefused");
@@ -3492,9 +3700,8 @@ TEST(BatchRunnerCli, OnlyAnEncoderCallMakesTheStandIn)
         QTemporaryDir cwd;
         ASSERT_TRUE(cwd.isValid());
         QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-        env.insert(QString::fromLatin1(kEncoderStandInVar), QStringLiteral("%1@25:%2").arg(QString::fromLatin1(row.size),
-                                                                QString::number(QCoreApplication::applicationPid())));
-        env.insert(QStringLiteral("GTEST_FILTER"), quick);
+        env.insert(QString::fromLatin1(kEncoderStandInVar), QStringLiteral("%1@25:%2/%3").arg(QString::fromLatin1(row.size),
+                                                                QString::number(QCoreApplication::applicationPid()), quick));
         QProcess child;
         child.setProcessEnvironment(env);
         child.setWorkingDirectory(cwd.path());
@@ -3513,8 +3720,8 @@ TEST(BatchRunnerCli, OnlyAnEncoderCallMakesTheStandIn)
     }
     ASSERT_EQ(0, wrong);
 
-    /* Every encoder call with one word missing, one fixed word changed, or a word more in front (behind too, for the probes,
-     * which are fixed to their end). The output's folder does not exist, so an accepted encode could not start to read. */
+    /* Every encoder call with one word missing, one word changed, or a word more in front, behind, or before the output. The output's
+     * folder does not exist, so an accepted encode answers 96 before it reads anything. */
     const QString noOutput = QDir(dir.path()).filePath(QStringLiteral("nofolder/out.mp4"));
     EncoderMarkScope mark(QStringLiteral("48x40@25:%1").arg(parentProcessId()));
     int calls = 0, accepted = 0;
@@ -3526,24 +3733,104 @@ TEST(BatchRunnerCli, OnlyAnEncoderCallMakesTheStandIn)
     };
     for( const QStringList &call : encoderCalls(input, noOutput) )
     {
-        const bool encode = call.first() == QStringLiteral("-r");
-        const int fixedWords = encode ? 11 : static_cast<int>(call.size()); /* up to "-i -": the codec's words follow */
-        for( int i = 0; i < fixedWords; ++i )
+        for( int i = 0; i < call.size(); ++i )
         {
             QStringList changed = call;
             changed.removeAt(i);
             refuse(changed);
-            if( call.at(i) == input || (encode && (i == 1 || i == 6 || i == 8)) ) continue; /* a value: rate, size, format */
+            if( call.at(i) == input || call.at(i) == noOutput ) continue; /* any path is one */
             changed = call;
             changed[i] = QStringLiteral("x");
             refuse(changed);
         }
         refuse(QStringList(QStringLiteral("x")) + call);
-        refuse(encode ? call.mid(0, fixedWords) : call + QStringList(QStringLiteral("x"))); /* an encode without an output */
+        refuse(call + QStringList(QStringLiteral("x")));
     }
+    const QStringList encode = encoderCalls(input, noOutput).first();
+    ASSERT_TRUE(encode.size() > 12 && encode.last() == noOutput);
+    refuse(encode.mid(0, encode.size() - 1) << QStringLiteral("x") << noOutput);
+    refuse(encode.mid(0, encode.size() - 1) << QStringLiteral("-an"));
     std::printf("[RENDER-FAILURE] near misses of the encoder calls: calls=%d accepted=%d\n", calls, accepted);
-    ASSERT_TRUE(calls > 50);
+    ASSERT_TRUE(calls > 80);
     ASSERT_EQ(0, accepted);
+    ASSERT_EQ(96, standInAnswerTo(encode)); /* and the call itself is one */
+}
+
+/* sol r6 blocker 3: an argument that starts with --gtest means a test run, wherever it stands in an encoder call; the first row is
+ * sol's command. The last row is the whole call without such an argument: the encoder, which writes its output and runs no test. */
+TEST(BatchRunnerCli, AGtestArgumentAlwaysMeansATestRun)
+{
+    const QString output = QStringLiteral("out.bin");
+    const QString filter = QStringLiteral("--gtest_filter=") + QString::fromLatin1(kQuickTest);
+    const QStringList encode = encodeArguments(kPlainWidth, kPlainHeight, 25, output);
+    ASSERT_TRUE(encode.size() > 12);
+    const QStringList words = encode.mid(0, encode.size() - 1);
+    const QList<QStringList> calls = {
+        words.mid(0, 11) << QStringLiteral("-c:v") << QStringLiteral("invalid_encoder") << filter << output,
+        words + QStringList{ filter, output },
+        words + QStringList{ filter },
+        words + QStringList{ QStringLiteral("--gtest_filter"), QString::fromLatin1(kQuickTest), output },
+        QStringList{ QStringLiteral("-hide_banner"), QStringLiteral("-i"), filter },
+        QStringList{ QStringLiteral("-hide_banner"), QStringLiteral("-v"), QStringLiteral("error"), QStringLiteral("-i"), filter,
+                     QStringLiteral("-progress"), QStringLiteral("pipe:1"), QStringLiteral("-f"), QStringLiteral("null"), QStringLiteral("-") },
+        encode };
+    const QString mark = QStringLiteral("48x40@25:%1").arg(QCoreApplication::applicationPid());
+    int wrong = 0;
+    for( const QStringList &call : calls )
+    {
+        const bool testRun = call != encode;
+        const ChildRun run = runChild(mark, QString(), call);
+        const bool right = testRun ? run.exitCode == 0 && run.files == 0 && run.passed == QStringList(QString::fromLatin1(kQuickTest))
+                                   : run.exitCode == 0 && run.files == 1 && run.passed.isEmpty();
+        std::printf("[RENDER-FAILURE] own mark args=[%s]: exit=%d ran=%d files=%d right=%d\n",
+                    call.join(QLatin1Char(' ')).toUtf8().constData(), run.exitCode, static_cast<int>(run.passed.size()), run.files, right ? 1 : 0);
+        if( !right ) ++wrong;
+    }
+    ASSERT_EQ(0, wrong);
+}
+
+/* sol r6 blocker 4 and fable r6: what a child may run stands in the mark of the test that started it, and nowhere else. GTEST_FILTER
+ * names no test in every row and changes nothing. A run that the mark narrowed says so, and fails when it leaves no test. */
+TEST(BatchRunnerCli, OnlyTheMarkOfTheParentNarrowsATestRun)
+{
+    const QString quick = QString::fromLatin1(kQuickTest);
+    const QString other = QString::fromLatin1(kOtherQuickTest);
+    const QString own = QStringLiteral("48x40@25:%1").arg(QCoreApplication::applicationPid());
+    struct Row { const char *what; QString mark; bool narrows; QStringList allowed; };
+    const QList<Row> rows = {
+        { "no mark", QString(), false, {} },
+        { "malformed, no process id", QStringLiteral("48x40@25/") + quick, false, {} },
+        { "malformed, a letter after the process id", own + QStringLiteral("x/") + quick, false, {} },
+        { "malformed, size", QStringLiteral("9000x40@25:%1/").arg(QCoreApplication::applicationPid()) + quick, false, {} },
+        { "malformed, empty filter", own + QStringLiteral("/"), false, {} },
+        { "foreign parent, process 1", QStringLiteral("48x40@25:1/") + quick, false, {} },
+        { "foreign parent, one further up", QStringLiteral("48x40@25:%1/").arg(parentProcessId()) + quick, false, {} },
+        { "right parent, no filter", own, false, {} },
+        { "right parent, one test", own + QStringLiteral("/") + quick, true, { quick } },
+        { "right parent, both tests", own + QStringLiteral("/") + quick + QStringLiteral(":") + other, true, { quick, other } },
+        { "right parent, no such test", own + QStringLiteral("/") + QString::fromLatin1(kNoSuchTest), true, {} },
+        { "right parent, a test the selector leaves out", own + QStringLiteral("/BatchRunnerCli.RenderFailureRefusesTheExport"), true, {} } };
+    int wrong = 0;
+    for( const QStringList &selected : { QStringList{ quick, other }, QStringList{ quick } } )
+    {
+        for( const Row &row : rows )
+        {
+            QStringList expected;
+            for( const QString &test : selected )
+                if( !row.narrows || row.allowed.contains(test) ) expected << test;
+            const ChildRun run = runChild(row.mark, QString::fromLatin1(kNoSuchTest),
+                                          QStringList(QStringLiteral("--gtest_filter=") + selected.join(QLatin1Char(':'))));
+            QStringList ran = run.passed;
+            ran.sort();
+            expected.sort();
+            const bool saysSo = run.output.count("[NARROWED] ") == 1;
+            const bool right = ran == expected && saysSo == row.narrows && run.exitCode == (expected.isEmpty() ? 6 : 0) && run.files == 0;
+            std::printf("[RENDER-FAILURE] selector of %d, %s: exit=%d ran=%d of %d says_so=%d right=%d\n", static_cast<int>(selected.size()),
+                        row.what, run.exitCode, static_cast<int>(ran.size()), static_cast<int>(expected.size()), saysSo ? 1 : 0, right ? 1 : 0);
+            if( !right ) ++wrong;
+        }
+    }
+    ASSERT_EQ(0, wrong);
 }
 
 /* sol r5, TEST-ENCODER-STANDIN-DIMENSION-BOUNDS-1: a size over 8192 is no mark, so the frame size never overflows. */
