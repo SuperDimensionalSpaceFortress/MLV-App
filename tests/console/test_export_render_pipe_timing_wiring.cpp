@@ -184,9 +184,14 @@ TEST(ExportRenderPipeTimingWiring, EveryBatchExportNoteGoesThroughTheGuardedHelp
 // a block of its own between the clock start and the export_scale note, so that the join in the pool's destructor
 // (platform/qt/avir/ThreadPool.h) was timed. That rule is gone because its reason is gone: the runner no longer makes and
 // joins a pool on every frame. One pool, one vars object and one resizer serve the whole clip, so there is no join inside
-// the loop to time. The rule is now: exactly one of each, declared at the function's own depth after the guard object
-// `stageTiming` and before the frame loop, none made or replaced inside the loop; and in the loop the clock starts before
+// the loop to time. The rule is now: exactly one of each, held at the function's own depth after the guard object
+// `stageTiming` and before the frame loop, and none replaced inside the loop; and in the loop the clock starts before
 // the only resizeImage call and the note follows that call.
+// r5 (sol r2 2, fable r2 B1): r2 made the three before the loop, so a pool that could not start pre-empted the exits a
+// frame takes before its scale step, with an uncaught exception. They are made at the first frame that is really scaled:
+// once behind a test that the holder is empty, only when the export is scaled, after the frame's own checks, the pool
+// before it is handed to the vars, inside a guard whose handler leaves through the loop's failure exit, before the clock.
+// What the runner does then is tested in tests/pipeline/test_batch_runner_cli.cpp (BatchRunnerCli.ScalePoolStart_*).
 namespace
 {
 
@@ -238,15 +243,31 @@ int braceDepth(const QString & text, int from, int to)
     return depth;
 }
 
+// The block in braces that opens at or after `from`: its first and last index, or { -1, -1 }.
+struct Block { int open; int close; bool holds(int at) const { return at > open && at < close; } };
+
+Block blockFrom(const QString & text, int from)
+{
+    const int open = from < 0 ? -1 : static_cast<int>(text.indexOf(QLatin1Char('{'), from));
+    if (open < 0) return { -1, -1 };
+    int depth = 0;
+    for (int i = open; i < text.size(); ++i) {
+        if (text.at(i) == QLatin1Char('{')) ++depth;
+        else if (text.at(i) == QLatin1Char('}') && --depth == 0) return { open, i };
+    }
+    return { -1, -1 };
+}
+
 // The first rule of the contract that `source` (the text of BatchRunner.cpp) breaks, or "" when it keeps all of them.
 std::string brokenScaleRule(const QString & source)
 {
     const QString code = codeOnly(source);
 
-    // exactly one of each in the whole file: one holder and one construction (the vars object is its own holder)
+    // exactly one of each in the whole file: one holder and one construction
     if (matchCount(code, QStringLiteral("\\bavir_scale_thread_pool\\b")) != 2
         || matchCount(code, QStringLiteral("\\bmake_unique\\s*<\\s*avir_scale_thread_pool\\s*>")) != 1) return "one-pool";
-    if (matchCount(code, QStringLiteral("\\bCImageResizerVars\\b")) != 1) return "one-vars";
+    if (matchCount(code, QStringLiteral("\\bCImageResizerVars\\b")) != 2
+        || matchCount(code, QStringLiteral("\\bmake_unique\\s*<\\s*avir\\s*::\\s*CImageResizerVars\\s*>")) != 1) return "one-vars";
     if (matchCount(code, QStringLiteral("\\bCImageResizer\\s*<")) != 2
         || matchCount(code, QStringLiteral("\\bmake_unique\\s*<\\s*avir\\s*::\\s*CImageResizer\\s*<")) != 1) return "one-resizer";
     if (matchCount(code, QStringLiteral("\\bresizeImage\\s*\\(")) != 1) return "one-resize-call";
@@ -254,18 +275,12 @@ std::string brokenScaleRule(const QString & source)
     const int guard = code.indexOf(QStringLiteral("const BatchRenderStageTiming stageTiming;"));
     const int loop = code.indexOf(QStringLiteral("for( uint32_t frameIndex = cutIn - 1; frameIndex < cutOut; frameIndex++ )"));
     if (guard < 0 || loop < guard) return "guard-before-loop";
-    const int loopOpen = code.indexOf(QLatin1Char('{'), loop);
-    if (loopOpen < 0) return "loop-body";
-    int loopClose = loopOpen;
-    for (int depth = 0; loopClose < code.size(); ++loopClose) {
-        if (code.at(loopClose) == QLatin1Char('{')) ++depth;
-        else if (code.at(loopClose) == QLatin1Char('}') && --depth == 0) break;
-    }
-    if (loopClose >= code.size()) return "loop-body";
+    const Block loopBlock = blockFrom(code, loop);
+    if (loopBlock.open < 0) return "loop-body";
 
     // the three holders: after the guard, before the loop, at the guard's own depth (so they live until the function returns)
     const int pool = code.indexOf(QStringLiteral("std::unique_ptr<avir_scale_thread_pool> scalingPool;"));
-    const int vars = code.indexOf(QStringLiteral("avir::CImageResizerVars scalingVars;"));
+    const int vars = code.indexOf(QStringLiteral("std::unique_ptr<avir::CImageResizerVars> scalingVars;"));
     const int resizer = code.indexOf(QStringLiteral("std::unique_ptr<avir::CImageResizer<>> scalingResizer;"));
     for (const int at : { pool, vars, resizer }) {
         if (at < guard || at > loop) return "holders-between-guard-and-loop";
@@ -274,21 +289,58 @@ std::string brokenScaleRule(const QString & source)
     // destroyed in reverse: the resizer and the vars go before the pool they point at
     if (!(pool < vars && vars < resizer)) return "pool-declared-first";
 
-    // the constructions and the hand-over, once each, before the loop
+    const QString body = code.mid(loopBlock.open, loopBlock.close - loopBlock.open);
+
+    // the making: the one block behind the test that the holder is empty, directly in the loop's one `if( scaled )` block
+    const QString emptyTest = QStringLiteral("if( !scalingResizer )");
+    if (countOccurrences(code, emptyTest) != 1 || body.indexOf(emptyTest) < 0) return "made-behind-the-empty-test";
+    const Block making = blockFrom(body, body.indexOf(emptyTest));
+    const QString scaledTest = QStringLiteral("if( scaled )");
+    const Block scaledBlock = blockFrom(body, body.indexOf(scaledTest));
+    if (countOccurrences(body, scaledTest) != 1 || !scaledBlock.holds(body.indexOf(emptyTest))
+        || braceDepth(body, scaledBlock.open, body.indexOf(emptyTest)) != 1) return "made-only-when-scaled";
+
+    // the constructions and the hand-over, once each, in that block and in this order: the pool before it is handed over, and
+    // the resizer, whose holder is the one tested, last
+    int previous = making.open;
     for (const QString & text : { QStringLiteral("scalingPool = std::make_unique<avir_scale_thread_pool>();"),
-                                  QStringLiteral("scalingVars.ThreadPool = scalingPool.get();"),
+                                  QStringLiteral("scalingVars = std::make_unique<avir::CImageResizerVars>();"),
+                                  QStringLiteral("scalingVars->ThreadPool = scalingPool.get();"),
                                   QStringLiteral("scalingResizer = std::make_unique<avir::CImageResizer<>>( 16, 0, roptions );") }) {
-        const int at = code.indexOf(text);
-        if (countOccurrences(code, text) != 1 || at < resizer || at > loop) return "made-between-guard-and-loop";
+        const int at = body.indexOf(text);
+        if (countOccurrences(code, text) != 1 || !making.holds(at)) return "made-behind-the-empty-test";
+        if (at < previous) return "pool-made-before-hand-over";
+        previous = at;
     }
 
-    // the loop only uses them: no reset, no assignment, one call
-    const QString body = code.mid(loopOpen, loopClose - loopOpen);
-    if (matchCount(body, QStringLiteral("\\bscalingPool\\b")) != 0
-        || matchCount(body, QStringLiteral("\\bscalingVars\\b")) != 1
-        || matchCount(body, QStringLiteral("\\bscalingResizer\\b")) != 1
-        || !QRegularExpression(QStringLiteral("scalingResizer->resizeImage\\(")).match(body).hasMatch()
-        || !QRegularExpression(QStringLiteral(",\\s*&scalingVars\\s*\\);")).match(body).hasMatch()) return "loop-only-uses-them";
+    // after every check that can end the frame before its scale step
+    for (const QString & check : { QStringLiteral("if( BatchRenderCancelScope::cancelled() ) break;"),
+                                   QStringLiteral("if( action == FORCED_HQ_FRAME_STOP )"),
+                                   QStringLiteral("if( receiptRejectDecodeEvidence( evidenceMode, mlvLastRenderDecodeFailed(), warnUnreadableFrame ) )"),
+                                   QStringLiteral("if( frameHash.size() != 64 || rawHash.isEmpty() )") }) {
+        if (body.indexOf(check) < 0 || body.indexOf(check) > scaledBlock.open) return "made-after-the-frame-checks";
+    }
+
+    // guarded: every construction inside the try block, and a handler for any exception that says so and leaves the loop as a failed frame
+    const Block tried = blockFrom(body, body.indexOf(QRegularExpression(QStringLiteral("\\btry\\b")), making.open));
+    const int handler = tried.close < 0 ? -1 : static_cast<int>(body.indexOf(QStringLiteral("catch( ... )"), tried.close));
+    const Block handled = blockFrom(body, handler);
+    if (!making.holds(tried.open) || !tried.holds(body.indexOf(QStringLiteral("scalingPool = "))) || !tried.holds(previous)
+        || !making.holds(handled.close) || !body.mid(tried.close + 1, handler - tried.close - 1).trimmed().isEmpty()) return "making-is-guarded";
+    const QString handlerText = body.mid(handled.open, handled.close - handled.open);
+    if (countOccurrences(handlerText, QStringLiteral("BatchLogger::err(")) != 1
+        || !QRegularExpression(QStringLiteral("writeFailed = true;\\s*break;\\s*$")).match(handlerText).hasMatch()) return "handler-leaves-as-a-failed-frame";
+
+    // the loop only uses them: no reset, no other assignment, one call
+    const QString outside = body.left(body.indexOf(emptyTest)) + body.mid(making.close + 1);
+    const QString inside = body.mid(making.open, making.close - making.open);
+    if (matchCount(inside, QStringLiteral("\\bscalingPool\\b")) != 2 || matchCount(inside, QStringLiteral("\\bscalingVars\\b")) != 2
+        || matchCount(inside, QStringLiteral("\\bscalingResizer\\b")) != 1
+        || matchCount(outside, QStringLiteral("\\bscalingPool\\b")) != 0
+        || matchCount(outside, QStringLiteral("\\bscalingVars\\b")) != 1
+        || matchCount(outside, QStringLiteral("\\bscalingResizer\\b")) != 1
+        || !QRegularExpression(QStringLiteral("scalingResizer->resizeImage\\(")).match(outside).hasMatch()
+        || !QRegularExpression(QStringLiteral(",\\s*scalingVars\\.get\\(\\)\\s*\\);")).match(outside).hasMatch()) return "loop-only-uses-them";
 
     // the clock around the only call, in one block of the loop
     const QString startText = QStringLiteral("const double scaleStart = stageTiming.start();");
@@ -298,6 +350,7 @@ std::string brokenScaleRule(const QString & source)
     const int call = body.indexOf(QStringLiteral("resizeImage("));
     const int note = body.indexOf(noteText);
     if (start < 0 || call < 0 || note < 0) return "stamp-in-loop";
+    if (start < making.close) return "clock-after-making";   // the start of the pool's threads is not export_scale's
     if (start > call) return "clock-before-call";
     if (note < call) return "note-after-call";
     if (braceDepth(body, start, call) != 0 || braceDepth(body, call, note) != 0) return "stamp-in-one-block";
@@ -320,20 +373,32 @@ TEST(ExportRenderPipeTimingWiring, EveryClauseOfThePoolContractIsRedOnItsMutant)
 
     const QString guard = QStringLiteral("    const BatchRenderStageTiming stageTiming;\n");
     const QString poolHolder = QStringLiteral("    std::unique_ptr<avir_scale_thread_pool> scalingPool;\n");
-    const QString varsHolder = QStringLiteral("    avir::CImageResizerVars scalingVars;\n");
+    const QString varsHolder = QStringLiteral("    std::unique_ptr<avir::CImageResizerVars> scalingVars;\n");
     const QString resizerHolder = QStringLiteral("    std::unique_ptr<avir::CImageResizer<>> scalingResizer;\n");
-    const QString poolMake = QStringLiteral("        scalingPool = std::make_unique<avir_scale_thread_pool>();\n");
-    const QString handOver = QStringLiteral("        scalingVars.ThreadPool = scalingPool.get();\n");
-    const QString resizerMake = QStringLiteral("        scalingResizer = std::make_unique<avir::CImageResizer<>>( 16, 0, roptions );\n");
+    const QString poolMake = QStringLiteral("                    scalingPool = std::make_unique<avir_scale_thread_pool>();\n");
+    const QString varsMake = QStringLiteral("                    scalingVars = std::make_unique<avir::CImageResizerVars>();\n");
+    const QString handOver = QStringLiteral("                    scalingVars->ThreadPool = scalingPool.get();\n");
+    const QString options = QStringLiteral("                    avir::CImageResizerParamsUltra roptions;\n");
+    const QString resizerMake = QStringLiteral("                    scalingResizer = std::make_unique<avir::CImageResizer<>>( 16, 0, roptions );\n");
+    const QString scaledHead = QStringLiteral("        if( scaled )\n        {\n");
+    const QString emptyHead = QStringLiteral("            if( !scalingResizer )\n            {\n");
+    const QString tryHead = QStringLiteral("                try\n                {\n");
+    const QString catchHead = QStringLiteral("                catch( ... )\n                {\n");
+    const QString handlerEnd = QStringLiteral("                    writeFailed = true;\n                    break;\n                }\n            }\n");
     const QString loopHead = QStringLiteral("    for( uint32_t frameIndex = cutIn - 1; frameIndex < cutOut; frameIndex++ )\n    {\n");
     const QString clock = QStringLiteral("            const double scaleStart = stageTiming.start();\n");
     const QString note = QStringLiteral("            stageTiming.note( MLV_STAGE_EXPORT_SCALE, frameIndex, scaleStart );\n");
     const int callAt = runner.indexOf(QStringLiteral("            scalingResizer->resizeImage("));
     ASSERT_TRUE(callAt > 0);
     const QString call = runner.mid(callAt, runner.indexOf(QStringLiteral(";\n"), callAt) + 2 - callAt);
-    for (const QString & text : { guard, poolHolder, varsHolder, resizerHolder, poolMake, handOver, resizerMake, loopHead, clock, note, call }) {
+    for (const QString & text : { guard, poolHolder, varsHolder, resizerHolder, poolMake, varsMake, handOver, options, resizerMake, scaledHead, emptyHead,
+                                  tryHead, catchHead, handlerEnd, loopHead, clock, note, call }) {
         ASSERT_EQ(1, countOccurrences(runner, text));
     }
+    // the whole making block, as text, so a mutant can put it somewhere else
+    const int makingAt = runner.indexOf(emptyHead);
+    const QString making = runner.mid(makingAt, runner.indexOf(handlerEnd) + handlerEnd.size() - makingAt);
+    ASSERT_TRUE(making.contains(poolMake) && making.contains(resizerMake) && !making.contains(clock));
 
     struct Edit { QString from; QString to; };
     struct Mutant { const char * name; const char * rule; QList<Edit> edits; };
@@ -347,8 +412,7 @@ TEST(ExportRenderPipeTimingWiring, EveryClauseOfThePoolContractIsRedOnItsMutant)
         "            }\n");
     const QList<Mutant> mutants = {
         { "a pool, vars and resizer per frame, as before the hoist", "one-pool",
-          { { poolHolder, QString() }, { varsHolder, QString() }, { resizerHolder, QString() }, { poolMake, QString() },
-            { handOver, QString() }, { resizerMake, QString() }, { call, oldBlock } } },
+          { { poolHolder, QString() }, { varsHolder, QString() }, { resizerHolder, QString() }, { making, QString() }, { call, oldBlock } } },
         { "a second pool in the loop", "one-pool", { { clock, clock + QStringLiteral("            avir_scale_thread_pool second;\n") } } },
         { "a second pool before the loop", "one-pool", { { poolHolder, poolHolder + QStringLiteral("    avir_scale_thread_pool second;\n") } } },
         { "a second vars object in the loop", "one-vars", { { clock, clock + QStringLiteral("            avir::CImageResizerVars second;\n") } } },
@@ -363,12 +427,44 @@ TEST(ExportRenderPipeTimingWiring, EveryClauseOfThePoolContractIsRedOnItsMutant)
         { "the resizer's holder in the loop", "holders-between-guard-and-loop", { { resizerHolder, QString() }, { loopHead, loopHead + resizerHolder } } },
         { "a holder in a block of its own", "holders-at-function-depth", { { varsHolder, QStringLiteral("    {\n") + varsHolder + QStringLiteral("    }\n") } } },
         { "the pool declared last, so destroyed first", "pool-declared-first", { { poolHolder, QString() }, { resizerHolder, resizerHolder + poolHolder } } },
-        { "the pool made in the loop", "made-between-guard-and-loop", { { poolMake, QString() }, { clock, clock + poolMake } } },
-        { "the resizer made in the loop", "made-between-guard-and-loop", { { resizerMake, QString() }, { clock, clock + resizerMake } } },
-        { "the pool never handed to the vars", "made-between-guard-and-loop", { { handOver, QString() } } },
-        { "the hand-over only in a comment", "made-between-guard-and-loop", { { handOver, QStringLiteral("        // scalingVars.ThreadPool = scalingPool.get();\n") } } },
+        { "the three made before the loop, as in r2", "made-behind-the-empty-test",
+          { { making, QString() }, { loopHead, QStringLiteral("    if( scaled )\n    {\n") + making + QStringLiteral("    }\n") + loopHead } } },
+        { "the pool made on every frame", "made-behind-the-empty-test", { { poolMake, QString() }, { clock, clock + poolMake } } },
+        { "the vars made on every frame", "made-behind-the-empty-test", { { varsMake, QString() }, { clock, clock + varsMake } } },
+        { "the resizer made on every frame", "made-behind-the-empty-test", { { resizerMake, QString() }, { clock, clock + resizerMake } } },
+        { "no test that the holder is empty", "made-behind-the-empty-test", { { emptyHead, QStringLiteral("            {\n") } } },
+        { "the pool never handed to the vars", "made-behind-the-empty-test", { { handOver, QString() } } },
+        { "the hand-over only in a comment", "made-behind-the-empty-test",
+          { { handOver, QStringLiteral("                    // scalingVars->ThreadPool = scalingPool.get();\n") } } },
+        { "made for an unscaled export too", "made-only-when-scaled", { { scaledHead, QStringLiteral("        if( true )\n        {\n") } } },
+        { "made in front of the scaled block", "made-only-when-scaled", { { making, QString() }, { scaledHead, making + scaledHead } } },
+        { "made under a second condition", "made-only-when-scaled",
+          { { making, QStringLiteral("            if( frameIndex > 0 )\n            {\n") + making + QStringLiteral("            }\n") } } },
+        { "the pool handed over before it is made", "pool-made-before-hand-over", { { poolMake, QString() }, { handOver, handOver + poolMake } } },
+        { "the resizer, whose holder is tested, made first", "pool-made-before-hand-over",
+          { { options, QString() }, { resizerMake, QString() }, { poolMake, options + resizerMake + poolMake } } },
+        { "the scale step in front of the cancel check", "made-after-the-frame-checks",
+          { { QStringLiteral("        if( BatchRenderCancelScope::cancelled() ) break;\n"), QString() },
+            { note, note + QStringLiteral("        if( BatchRenderCancelScope::cancelled() ) break;\n") } } },
+        { "the scale step in front of the forced-quality check", "made-after-the-frame-checks",
+          { { QStringLiteral("if( action == FORCED_HQ_FRAME_STOP )"), QStringLiteral("if( false )") },
+            { note, note + QStringLiteral("            if( action == FORCED_HQ_FRAME_STOP ) break;\n") } } },
+        { "no decode check", "made-after-the-frame-checks",
+          { { QStringLiteral("if( receiptRejectDecodeEvidence( evidenceMode, mlvLastRenderDecodeFailed(), warnUnreadableFrame ) )"), QStringLiteral("if( false )") } } },
+        { "no evidence check", "made-after-the-frame-checks",
+          { { QStringLiteral("if( frameHash.size() != 64 || rawHash.isEmpty() )"), QStringLiteral("if( false )") } } },
+        { "no guard", "making-is-guarded", { { tryHead, QStringLiteral("                {\n") }, { catchHead, QStringLiteral("                if( false )\n                {\n") } } },
+        { "the pool made in front of the guard", "making-is-guarded", { { poolMake, QString() }, { tryHead, poolMake + tryHead } } },
+        { "a handler for one kind of exception only", "making-is-guarded",
+          { { catchHead, QStringLiteral("                catch( const std::bad_alloc & )\n                {\n") } } },
+        { "a handler that goes on with the frame", "handler-leaves-as-a-failed-frame",
+          { { handlerEnd, QStringLiteral("                    writeFailed = true;\n                }\n            }\n") } } },
+        { "a handler that leaves without the failure", "handler-leaves-as-a-failed-frame",
+          { { handlerEnd, QStringLiteral("                    break;\n                }\n            }\n") } } },
         { "the pool reset in the loop", "loop-only-uses-them", { { note, note + QStringLiteral("            scalingPool.reset();\n") } } },
-        { "the call without the shared vars", "loop-only-uses-them", { { QStringLiteral("3, 0, &scalingVars );"), QStringLiteral("3, 0 );") } } },
+        { "the pool replaced behind the guard", "loop-only-uses-them", { { resizerMake, resizerMake + QStringLiteral("                    scalingPool.reset();\n") } } },
+        { "the call without the shared vars", "loop-only-uses-them", { { QStringLiteral("3, 0, scalingVars.get() );"), QStringLiteral("3, 0 );") } } },
+        { "the clock in front of the making", "clock-after-making", { { clock, QString() }, { emptyHead, clock + emptyHead } } },
         { "no clock", "one-stamp", { { clock, QStringLiteral("            const double scaleStart = 0.0;\n") } } },
         { "a second note", "one-stamp", { { note, note + note } } },
         { "the clock before the loop", "stamp-in-loop", { { clock, QString() }, { loopHead, clock + loopHead } } },

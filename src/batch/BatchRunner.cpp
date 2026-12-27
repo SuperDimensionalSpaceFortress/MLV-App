@@ -1441,18 +1441,13 @@ int BatchRunner::exportRenderedVideoFile(
             lookAssistApplied, receipt, &renderedDynamicCurve );
     ReceiptApplier::DynamicLookAssistFrameState renderedDynamicState;
 
-    // Hoist the AVIR worker thread pool and resizer out of the per-frame loop so scaled exports
-    // reuse one pool across the clip instead of spawning/joining worker threads on every frame.
+    /* BATCH-SCALE-POOL-HOIST-1: one AVIR worker pool, vars object and resizer serve every scaled frame of the clip. The
+     * holders live here, so the pool's threads join once, when this function returns; the first frame that is really
+     * scaled fills them (r5), so every exit a frame takes before its scale step is taken with no pool made. */
     std::unique_ptr<avir_scale_thread_pool> scalingPool;
-    avir::CImageResizerVars scalingVars;
+    std::unique_ptr<avir::CImageResizerVars> scalingVars;
     std::unique_ptr<avir::CImageResizer<>> scalingResizer;
-    if( scaled )
-    {
-        scalingPool = std::make_unique<avir_scale_thread_pool>();
-        scalingVars.ThreadPool = scalingPool.get();
-        avir::CImageResizerParamsUltra roptions;
-        scalingResizer = std::make_unique<avir::CImageResizer<>>( 16, 0, roptions );
-    }
+    if( s_exportLoopMlvMutatorForTests ) s_exportLoopMlvMutatorForTests( mlvObject, -1 );
 
     for( uint32_t frameIndex = cutIn - 1; frameIndex < cutOut; frameIndex++ )
     {
@@ -1515,14 +1510,36 @@ int BatchRunner::exportRenderedVideoFile(
 
         if( scaled )
         {
+            if( !scalingResizer )
+            {
+                /* A thread that cannot start or a failed allocation is a failed frame of this clip: the typed line, then
+                 * the loop's failure exit (encoder ended, partial removed, exit 4), never an exception out of the runner. */
+                try
+                {
+                    if( s_exportLoopMlvMutatorForTests ) s_exportLoopMlvMutatorForTests( mlvObject, static_cast<int>( framesWritten ) );
+                    scalingPool = std::make_unique<avir_scale_thread_pool>();
+                    scalingVars = std::make_unique<avir::CImageResizerVars>();
+                    scalingVars->ThreadPool = scalingPool.get();
+                    avir::CImageResizerParamsUltra roptions;
+                    scalingResizer = std::make_unique<avir::CImageResizer<>>( 16, 0, roptions );
+                }
+                catch( ... )
+                {
+                    BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not start the rendered-video scale pool. clip=%1 source=%2x%3 output=%4x%5.\n")
+                        .arg(baseName, QString::number(srcWidth), QString::number(srcHeight),
+                             QString::number(outWidth), QString::number(outHeight)));
+                    writeFailed = true;
+                    break;
+                }
+            }
             const double scaleStart = stageTiming.start();
             scalingResizer->resizeImage( frameBuffer,
                                          srcWidth, srcHeight, 0,
                                          scaledBuffer,
                                          outWidth, outHeight,
-                                         3, 0, &scalingVars );
-            /* export_scale holds the resize call only. The pool's threads start before the loop and join when this
-             * function returns, so its figures cannot be compared with a build that made a pool per frame. */
+                                         3, 0, scalingVars.get() );
+            /* export_scale holds the resize call only. The pool's threads start before the first frame's clock and join when
+             * this function returns, so its figures cannot be compared with a build that made a pool per frame. */
             stageTiming.note( MLV_STAGE_EXPORT_SCALE, frameIndex, scaleStart );
         }
 

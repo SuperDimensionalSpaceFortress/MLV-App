@@ -34,10 +34,12 @@ extern "C" {
 #include <QStringList>
 #include <QTemporaryDir>
 
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <random>
 #include <string>
+#include <system_error>
 
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -2687,4 +2689,161 @@ TEST(BatchRunnerCli, R19_LookAssistExportAndResumePreserveFrozenLevels)
                                                     QStringLiteral("levels"), mlvObj, 1, 2, true, oracleBlack, oracleWhite, 2));
     ASSERT_TRUE(BatchRunner::postExportDngLevelsOk(out, QStringLiteral("levels"), mlvObj, 1, 2, true, oracleBlack, oracleWhite));
     freeMlvObject(mlvObj);
+}
+
+/* BATCH-SCALE-POOL-HOIST-1 r5 (sol r2 2, fable r2 B1): the rendered export makes a scaled clip's worker pool, vars and
+ * resizer at the first frame it really scales. r2 made them before the frame loop with no handler, so a worker thread that
+ * could not start ended the batch with an uncaught exception, also where the clip was already cancelled or its first frame
+ * was refused. The hook stands for that failure. The encoder is a stand-in that reads its input, writes no file and
+ * reports a failure, so a run whose frames were all written ends there and never starts the stand-in as a decode probe
+ * (which leaves its input open, so it would read for ever). */
+namespace {
+
+enum class BeforeLoop { Nothing, Cancel, FirstFrameBad };
+BeforeLoop s_scaleBeforeLoop = BeforeLoop::Nothing;
+bool s_scaleMakeThrows = false;
+int s_scaleLoops = 0;
+int s_scaleMakes = 0;
+
+void scalePoolHook(mlvObject_t *mlvObject, int framesWritten)
+{
+    if( framesWritten < 0 ) /* the encoder runs, the frame loop has not started */
+    {
+        ++s_scaleLoops;
+        if( s_scaleBeforeLoop == BeforeLoop::Cancel ) std::raise(SIGINT);
+        if( s_scaleBeforeLoop == BeforeLoop::FirstFrameBad ) mlvMarkFrameBad(mlvObject, 0);
+        return;
+    }
+    ++s_scaleMakes;
+    if( s_scaleMakeThrows )
+        throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again), "a scale worker thread cannot start");
+}
+
+/* MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT=1 (evidence mode: a frame that does not decode fails the export), restored on exit */
+struct EvidenceModeScope
+{
+    const bool wasSet = qEnvironmentVariableIsSet("MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT");
+    const QByteArray before = qgetenv("MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT");
+    explicit EvidenceModeScope(bool on) { if( on ) qputenv("MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT", "1"); }
+    ~EvidenceModeScope()
+    {
+        if( wasSet ) qputenv("MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT", before);
+        else qunsetenv("MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT");
+    }
+};
+
+QString writeStandInEncoder(const QTemporaryDir &dir)
+{
+#ifdef Q_OS_WIN
+    const QString path = QDir(dir.path()).filePath(QStringLiteral("encoder.cmd"));
+    const QByteArray text = "@findstr.exe /c:mlvapp-no-such-line\r\n@exit /b 1\r\n";
+#else
+    const QString path = QDir(dir.path()).filePath(QStringLiteral("encoder.sh"));
+    const QByteArray text = "#!/bin/sh\ncat >/dev/null\nexit 1\n";
+#endif
+    QFile f(path);
+    if( !f.open(QIODevice::WriteOnly) || f.write(text) != text.size() ) return QString();
+    f.close();
+    return f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner) ? path : QString();
+}
+
+struct ScalePoolRun
+{
+    int exitCode = -1;
+    QString log;
+    int filesLeft = -1; /* under the output folder, the reserved partial included */
+};
+
+/* One H.264 job of the two-frame fixture clip; width 0 keeps the source's size (an unscaled export). */
+ScalePoolRun runWithScalePoolHook(int width, BeforeLoop beforeLoop, bool makeThrows, bool evidence = false)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString encoder = writeStandInEncoder(dir);
+    ASSERT_TRUE(!encoder.isEmpty());
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    ASSERT_TRUE(QDir().mkpath(out));
+    const QString logPath = QDir(dir.path()).filePath(QStringLiteral("run.log"));
+    s_scaleBeforeLoop = beforeLoop;
+    s_scaleMakeThrows = makeThrows;
+    s_scaleLoops = 0;
+    s_scaleMakes = 0;
+    ScalePoolRun run;
+    {
+        EvidenceModeScope evidenceMode(evidence);
+        BatchCliScope scope(logPath);
+        ExportLoopMutatorScope hook(&scalePoolHook);
+        useRenderedH264(encoder);
+        BatchContext::setReceiptPath(tinyReceipt());
+        if( width > 0 )
+            BatchContext::setRenderedVideoRenderSettings(batchRenderedVideoRenderSettingsFromExplicitResize(true, width, 0, true));
+        run.exitCode = BatchRunner::run(tinyClip(), out);
+    }
+    run.log = readText(logPath);
+    run.filesLeft = 0;
+    QDirIterator it(out, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
+    while( it.hasNext() ) { it.next(); ++run.filesLeft; }
+    ASSERT_EQ(1, s_scaleLoops); /* the encoder started and the run reached its frame loop */
+    ASSERT_EQ(1, run.log.count(width > 0 ? QStringLiteral(" scaled=true ") : QStringLiteral(" scaled=false ")));
+    return run;
+}
+
+const QString kScalePoolError = QStringLiteral("[BATCH] ERROR: BatchRunner could not start the rendered-video scale pool. ");
+
+QString tinyClipName() { return QFileInfo(tinyClip()).completeBaseName(); }
+
+}
+
+TEST(BatchRunnerCli, ScalePoolStart_ACancelBeforeTheFirstFrameKeepsItsTypedExit)
+{
+    const ScalePoolRun run = runWithScalePoolHook(64, BeforeLoop::Cancel, true);
+    ASSERT_EQ(4, run.exitCode);
+    ASSERT_EQ(0, s_scaleMakes);
+    const QStringList cancelled = linesStartingWith(run.log, QStringLiteral("[BATCH] RENDER_CANCELLED ") + tinyClipName()
+                                                             + QStringLiteral(" frames=0/2 partial_removed="));
+    ASSERT_EQ(1, cancelled.size());
+    ASSERT_TRUE(cancelled.first().contains(QStringLiteral("mlvapp-partial"))); /* the partial is named as removed */
+    ASSERT_EQ(0, linesStartingWith(run.log, kScalePoolError).size());
+    ASSERT_EQ(0, run.filesLeft);
+}
+
+TEST(BatchRunnerCli, ScalePoolStart_AFirstFrameThatDoesNotDecodeKeepsItsTypedExit)
+{
+    const ScalePoolRun run = runWithScalePoolHook(64, BeforeLoop::FirstFrameBad, true, true);
+    ASSERT_EQ(4, run.exitCode);
+    ASSERT_EQ(0, s_scaleMakes);
+    ASSERT_EQ(1, linesStartingWith(run.log, QStringLiteral("[BATCH] ERROR: Frame decode failed at 0")).size());
+    ASSERT_EQ(0, linesStartingWith(run.log, kScalePoolError).size());
+    ASSERT_EQ(0, run.filesLeft);
+}
+
+TEST(BatchRunnerCli, ScalePoolStart_AFailedStartIsAFailedClipNotAnException)
+{
+    const ScalePoolRun run = runWithScalePoolHook(64, BeforeLoop::Nothing, true);
+    ASSERT_EQ(4, run.exitCode);
+    ASSERT_EQ(1, s_scaleMakes); /* no second try on the next frame */
+    const QStringList typed = linesStartingWith(run.log, kScalePoolError);
+    ASSERT_EQ(1, typed.size());
+    ASSERT_TRUE(typed.first().startsWith(kScalePoolError + QStringLiteral("clip=") + tinyClipName() + QStringLiteral(" source=")));
+    ASSERT_TRUE(typed.first().contains(QStringLiteral(" output=64x")));
+    ASSERT_EQ(1, linesStartingWith(run.log, QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video encode failed. clip=") + tinyClipName()
+                                            + QStringLiteral(" frames=0/2 write_failed=true ")).size());
+    ASSERT_EQ(1, linesStartingWith(run.log, QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")).size());
+    ASSERT_EQ(0, run.filesLeft);
+}
+
+TEST(BatchRunnerCli, ScalePoolStart_AnUnscaledExportMakesNoPool)
+{
+    const ScalePoolRun run = runWithScalePoolHook(0, BeforeLoop::Nothing, true);
+    ASSERT_EQ(0, s_scaleMakes);
+    ASSERT_EQ(1, linesStartingWith(run.log, QStringLiteral("[BATCH] RENDER_PROGRESS ") + tinyClipName() + QStringLiteral(" frames=2/2 ")).size());
+    ASSERT_EQ(0, linesStartingWith(run.log, kScalePoolError).size());
+}
+
+TEST(BatchRunnerCli, ScalePoolStart_TwoScaledFramesShareOnePool)
+{
+    const ScalePoolRun run = runWithScalePoolHook(64, BeforeLoop::Nothing, false);
+    ASSERT_EQ(1, s_scaleMakes);
+    ASSERT_EQ(1, linesStartingWith(run.log, QStringLiteral("[BATCH] RENDER_PROGRESS ") + tinyClipName() + QStringLiteral(" frames=2/2 ")).size());
+    ASSERT_EQ(0, linesStartingWith(run.log, kScalePoolError).size());
 }
