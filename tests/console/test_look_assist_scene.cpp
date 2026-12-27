@@ -7566,6 +7566,10 @@ TEST(LookAssistScene, AutoplayHookAsksTheWaitPolicyForTheSolveAndTheSampler)
         "if( const auto retry = pendingStart.lock() ) "
         "QTimer::singleShot( pause, Qt::PreciseTimer, this, [retry]() { (*retry)(); } ); return; }" ) );
     ASSERT_TRUE( ask > 0 );
+    // The arguments once more on their own lines: the leading space tells a negated one from the original in the raw text.
+    ASSERT_TRUE( hook.contains( QStringLiteral(" lookOn, !automatedLookBudgetAvailable() || !settleFits,") ) );
+    ASSERT_TRUE( hook.contains( QStringLiteral(" m_lookAssistPump.sessionOpen(), m_dynamicLookAssistSampler.isSamplingInFlight() );") ) );
+    ASSERT_TRUE( hook.contains( QStringLiteral("automaticPlayRetryMs( lookOn, autoplayClock.nsecsElapsed() );") ) );
     ASSERT_TRUE( gate.lastIndexOf( QStringLiteral("const bool lookOn = timedLook || automatedLookTarget().enabled;"), ask ) > 0 );
     // The clock is the one started before the clip opened, not one per retry.
     ASSERT_TRUE( gate.contains( QStringLiteral("resumeBudget( m_automatedLookWaitTimer, autoplayClock );") ) );
