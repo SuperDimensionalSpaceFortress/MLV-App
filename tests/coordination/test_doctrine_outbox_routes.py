@@ -1738,15 +1738,23 @@ def real_git(argv: list[str], clone: Path, env: dict[str, str] | None = None) ->
     return subprocess.run(argv, cwd=str(clone), env=ob.route_exercise_env() if env is None else env, capture_output=True, text=True, timeout=60)
 
 
+def textconv_control_skip(code: int, driver: str) -> str:
+    """Why a control run that started no driver proves nothing. Only a control that ended with 0 says something about this git: that
+    text is a row of tools/repo_hygiene/hosted_windows_skips.py, which fails a Windows CI job for the missing capability."""
+    if code != 0:
+        return f"the control command ended with code {code} and started no driver, so this run cannot show anything ({driver})"
+    return f"the control run did not start the {driver} driver on this git, so 'absent' would prove nothing"
+
+
 def test_r4_a_committed_bare_layout_never_runs_its_textconv_driver(tmp_path):
     """opus r3 blocker: `git -C fx log -p` with a textconv driver in fx/config and `* diff=x` in fx/info/attributes."""
     clone = make_clone(tmp_path)
     marker = planted_bare_layout(tmp_path, clone)
     git_bin = shutil.which("git")
     assert git_bin is not None
-    real_git([git_bin, "-C", "fx", "log", "-p"], clone)                          # control: the plain command does run the driver
+    control = real_git([git_bin, "-C", "fx", "log", "-p"], clone)                # control: the plain command does run the driver
     if not marker.exists():
-        pytest.skip("the control run did not start the planted driver on this git, so 'absent' would prove nothing")
+        pytest.skip(textconv_control_skip(control.returncode, "planted"))
     marker.unlink()
     real_git(ob.route_git_command(git_bin, ["git", "-C", "fx", "log", "-p"], clone), clone)
     assert not marker.exists(), "safe.bareRepository=explicit did not stop git opening the committed bare layout"
@@ -2213,9 +2221,9 @@ def test_r5_a_driver_in_global_or_system_config_never_runs(tmp_path, monkeypatch
         monkeypatch.setenv("GIT_CONFIG_VALUE_0", driver.split("textconv = ", 1)[1].strip().replace('\\"', '"'))
     git_bin = shutil.which("git")
     assert git_bin is not None
-    subprocess.run([git_bin, "show", "HEAD"], cwd=str(repo), env=dict(os.environ, GIT_TERMINAL_PROMPT="0"), capture_output=True, timeout=60)
+    control = subprocess.run([git_bin, "show", "HEAD"], cwd=str(repo), env=dict(os.environ, GIT_TERMINAL_PROMPT="0"), capture_output=True, timeout=60)
     if not marker.exists():
-        pytest.skip(f"the control run did not start the {where} driver on this git, so 'absent' would prove nothing")
+        pytest.skip(textconv_control_skip(control.returncode, where))
     marker.unlink()
     status, detail = ob.exercise_route("git show HEAD", repo, 30, {})
     assert status in ("ROUTE_OK", "ROUTE_FAILED"), (status, detail)

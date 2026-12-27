@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import configparser
 import contextlib
 import importlib.util
 import io
@@ -57,7 +58,7 @@ HOSTED_SKIPS = (
 VERDICT_SKIPS = (
     "EXIT_HOLD_INCONCLUSIVE: no child-side exit time (x)",
     "PRECONDITION_UNMET the injected stall site was never reached",
-    "local ultra-magnus-agent.ps1 double did not start in time",
+    "-agent.ps1 double did not start in time",
     "this host failed the TEST-NET UNC stat fast; no resolution timeout happened",
     "too close to the top of the hour for a deterministic window",
 )
@@ -73,7 +74,7 @@ NO_PWSH_SKIPS = (
     "named pipes and pwsh are Windows-only here",
     "a read-only attribute blocks File.Delete only on Windows; on POSIX the delete succeeds and nothing is left behind",
     "the step's sort order is pinned on Windows, where it runs",
-    "the venue stage chain stages Windows builds (Bachelor, Ultra-Magnus); its sibling chain tests",
+    "the venue stage chain stages Windows builds",
 )
 
 
@@ -206,28 +207,136 @@ NARROWED_RUNS = (
 )
 
 
-def handed_down_problems(workflow_text: str) -> tuple[set[str], list[str]]:
-    """The movable jobs that run Python tests, and where one of them lets a handed-down variable through."""
+# r6 (fable r5): what no runner machine may hand to a job that calls qmake and make, and the value the job sets instead.
+# Measured with Qt 6.10.2 and MinGW 13.1: each of these made qmake and make end with 0 without the program the job needs.
+# An empty MAKE does that too, so it names the program. -nocache also covers the .qmake.conf, .qmake.cache and
+# .qmake.super files that qmake looks for in every folder above the project.
+BUILD_VALUES = {
+    "MAKEFLAGS": "",
+    "GNUMAKEFLAGS": "",
+    "MAKEFILES": "",
+    "MAKE": "mingw32-make",
+    "QMAKEFLAGS": "-nocache",
+    "QMAKEFEATURES": "",
+    "QMAKEPATH": "",
+    "QMAKESPEC": "",
+    "XQMAKESPEC": "",
+}
+CALLS_PYTHON_TESTS = r"-m (?:pytest|unittest|tools\.repo_hygiene\.ci_unittest_shard)\b"
+CALLS_MAKE = r"make(?:\.exe)?\b"
+
+
+def movable_jobs(workflow_text: str) -> dict[str, str]:
+    """Each job that can move to a self-hosted machine, with its text without comments."""
     workflow = re.sub(r"(?m)^[ \t]*#.*\n", "", workflow_text.replace("\r\n", "\n"))
-    checked: set[str] = set()
+    blocks = re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:$)", workflow[workflow.index("\njobs:\n") :])[1:]
+    return {block.split(":", 1)[0]: block for block in blocks if "vars.CI_MQ_SELF_HOSTED" in block}
+
+
+def handed_down_problems(workflow_text: str, calls: str, values: dict[str, str]) -> tuple[set[str], list[str]]:
+    """The movable jobs whose text matches ``calls``, and where one of them lets a handed-down variable through."""
+    checked = {job: block for job, block in movable_jobs(workflow_text).items() if re.search(calls, block)}
     problems: list[str] = []
-    for block in re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:$)", workflow[workflow.index("\njobs:\n") :])[1:]:
-        job = block.split(":", 1)[0]
-        if "vars.CI_MQ_SELF_HOSTED" not in block or not re.search(r"-m (?:pytest|unittest|tools\.repo_hygiene\.ci_unittest_shard)\b", block):
-            continue
-        checked.add(job)
+    for job, block in checked.items():
         found = re.search(r"(?m)^    env:\n((?:      .*\n)+)", block)
         env = [line.strip() for line in found.group(1).splitlines()] if found else []
-        for variable in HANDED_DOWN:
-            if [line for line in env if line.startswith(f"{variable}:")] != [f'{variable}: ""']:
-                problems.append(f"{job}: the job env does not set {variable} to an empty value")
+        for variable, value in values.items():
+            if [line for line in env if line.startswith(f"{variable}:")] != [f'{variable}: "{value}"']:
+                problems.append(f'{job}: the job env does not set {variable} to "{value}"')
             if re.search(rf"(?m)^ {{8,}}{variable}:|\$env:{variable}\b", block):
                 problems.append(f"{job}: a step sets {variable} again")
-    return checked, problems
+    return set(checked), problems
+
+
+# r6 (CI-integrity sol r5): the addopts of a pytest.ini above the checkout, and what two passing tests then print when the
+# checkout has no settings file of its own.
+OUTSIDE_SETTINGS = (
+    ("--markers", "@pytest.mark.skipif"),
+    ("-k test_one", "1 passed, 1 deselected"),
+    ("--noconftest --collect-only", "2 tests collected"),
+)
+TEXTCONV_CONTROLS = (
+    "tests/coordination/test_doctrine_outbox_routes.py::test_r4_a_committed_bare_layout_never_runs_its_textconv_driver",
+    "tests/coordination/test_doctrine_outbox_routes.py::test_r5_a_driver_in_global_or_system_config_never_runs",
+)
+# r6 (sol r5): stands in for git in the control command of those tests only: it runs no driver and ends with a set code.
+CONTROL_STAND_IN = """\
+import os, subprocess
+real_run = subprocess.run
+def run(argv, *args, **kwargs):
+    if isinstance(argv, list) and argv[1:] in (["-C", "fx", "log", "-p"], ["show", "HEAD"]):
+        return subprocess.CompletedProcess(argv, int(os.environ["CONTROL_CODE"]), "", "")
+    return real_run(argv, *args, **kwargs)
+subprocess.run = run
+"""
 
 
 class PytestJobTests(unittest.TestCase):
     """The real conftest.py of each pytest directory, in a scratch copy of the tree with one probe module."""
+
+    def run_below_outside_settings(self, row: tuple[str, bool]) -> tuple[int, str]:
+        """Two passing tests in a CI job, in a checkout below a folder whose pytest.ini holds ``addopts``."""
+        addopts, root_file = row
+        with tempfile.TemporaryDirectory(prefix="outside-settings-") as td:
+            (Path(td) / "pytest.ini").write_text(f"[pytest]\naddopts = {addopts}\n", encoding="utf-8")
+            root = Path(td) / "work" / "checkout"
+            names = ["tests/coordination/conftest.py", "tools/coordination/fast_git_path.py", "tools/repo_hygiene/hosted_windows_skips.py"]
+            for name in names + ["pytest.ini"] * (root_file and (ROOT / "pytest.ini").exists()):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / name, root / name)
+            (root / "tests/coordination/test_probe.py").write_text("def test_one(): pass\ndef test_runs(): pass\n", encoding="utf-8")
+            env = {**os.environ, "GITHUB_ACTIONS": "true", **dict.fromkeys(HANDED_DOWN, "")}
+            done = subprocess.run(
+                [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "tests/coordination"],
+                cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+            )
+        return done.returncode, done.stdout + done.stderr
+
+    def test_a_settings_file_above_the_checkout_cannot_narrow_a_run(self) -> None:
+        rows = [(addopts, root_file) for addopts, _without in OUTSIDE_SETTINGS for root_file in (False, True)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results = dict(zip(rows, pool.map(self.run_below_outside_settings, rows), strict=True))
+        for addopts, without in OUTSIDE_SETTINGS:
+            with self.subTest(addopts=addopts, root_file=False):
+                code, out = results[addopts, False]
+                self.assertEqual(code, 0, out)
+                self.assertIn(without, out)
+                self.assertNotIn("2 passed", out)
+            with self.subTest(addopts=addopts, root_file=True):
+                code, out = results[addopts, True]
+                self.assertEqual(code, 0, out)
+                self.assertIn("2 passed", out)
+
+    def test_the_root_pytest_ini_sets_nothing(self) -> None:
+        settings = configparser.ConfigParser()
+        self.assertEqual(settings.read(ROOT / "pytest.ini", encoding="utf-8"), [str(ROOT / "pytest.ini")])
+        self.assertEqual({name: dict(settings[name]) for name in settings.sections()}, {"pytest": {}})
+
+    def run_textconv_controls(self, control_code: int) -> tuple[int, str]:
+        with tempfile.TemporaryDirectory(prefix="textconv-controls-") as td:
+            (Path(td) / "control_stand_in.py").write_text(CONTROL_STAND_IN, encoding="utf-8")
+            env = {**os.environ, "GITHUB_ACTIONS": "true", **dict.fromkeys(HANDED_DOWN, ""), "PYTHONPATH": td, "CONTROL_CODE": str(control_code)}
+            done = subprocess.run(
+                [sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", "-p", "control_stand_in", *TEXTCONV_CONTROLS],
+                cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
+            )
+        return done.returncode, done.stdout + done.stderr
+
+    def test_a_failed_textconv_control_is_not_reported_as_a_missing_git_capability(self) -> None:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            (failed_code, failed), (quiet_code, quiet) = pool.map(self.run_textconv_controls, (128, 0))
+        with self.subTest("the control command failed: the test is skipped and names the code"):
+            self.assertEqual((failed_code, skips.MARKER in failed), (0, False), failed)
+            self.assertRegex(failed, r"(?m)^6 skipped")
+            self.assertEqual(failed.count("the control command ended with code 128"), 6, failed)
+        with self.subTest("the control ended with 0 and ran no driver: refused in a Windows job, a skip elsewhere"):
+            if sys.platform == "win32":
+                self.assertEqual(quiet_code, 1, quiet)
+                self.assertRegex(quiet, r"(?m)^6 failed")
+                self.assertIn("the runner needs a git that starts a configured textconv driver", quiet)
+            else:
+                self.assertEqual(quiet_code, 0, quiet)
+                self.assertRegex(quiet, r"(?m)^6 skipped")
 
     def run_narrowed(self, folder: str, ci: bool, rows: tuple) -> list[tuple[int, str]]:
         """Each row's (exit code, output) from the folder's real conftest.py over a module of two passing tests."""
@@ -280,14 +389,29 @@ class PytestJobTests(unittest.TestCase):
 
     def test_every_movable_python_test_job_empties_what_the_machine_hands_down(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
-        self.assertEqual(handed_down_problems(workflow), (PYTHON_TEST_JOBS, []))
-        for job in sorted(PYTHON_TEST_JOBS):
-            for variable in HANDED_DOWN:
-                line = f'      {variable}: ""\n'
+        empty = dict.fromkeys(HANDED_DOWN, "")
+        self.assertEqual(handed_down_problems(workflow, CALLS_PYTHON_TESTS, empty), (PYTHON_TEST_JOBS, []))
+        self.assert_every_mutant_is_refused(workflow, CALLS_PYTHON_TESTS, empty)
+
+    def test_every_movable_job_that_calls_make_sets_the_build_values(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        checked, problems = handed_down_problems(workflow, CALLS_MAKE, BUILD_VALUES)
+        self.assertEqual(problems, [])
+        # Every movable job is of one kind or the other, so no job drops out of both checks without a sound.
+        self.assertEqual(checked | handed_down_problems(workflow, CALLS_PYTHON_TESTS, {})[0], set(movable_jobs(workflow)))
+        self.assertTrue(checked)
+        self.assert_every_mutant_is_refused(workflow, CALLS_MAKE, BUILD_VALUES)
+        added = '  extra-build:\n    runs-on: ${{ vars.CI_MQ_SELF_HOSTED }}\n    steps:\n      - run: mingw32-make -j4\n'
+        self.assertEqual(len(handed_down_problems(workflow + added, CALLS_MAKE, BUILD_VALUES)[1]), len(BUILD_VALUES))
+
+    def assert_every_mutant_is_refused(self, workflow: str, calls: str, values: dict[str, str]) -> None:
+        for job in sorted(handed_down_problems(workflow, calls, values)[0]):
+            for variable, value in values.items():
+                line = f'      {variable}: "{value}"\n'
                 at = workflow.index(line, workflow.index(f"\n  {job}:\n"))
-                for label, new in (("dropped", ""), ("given a value", f'      {variable}: "1"\n')):
+                for label, new in (("dropped", ""), ("given another value", f'      {variable}: "1"\n')):
                     with self.subTest(job=job, variable=variable, mutant=label):
-                        problems = handed_down_problems(workflow[:at] + new + workflow[at + len(line) :])[1]
+                        problems = handed_down_problems(workflow[:at] + new + workflow[at + len(line) :], calls, values)[1]
                         self.assertEqual([p.split(":")[0] for p in problems], [job])
 
     PROBE = (

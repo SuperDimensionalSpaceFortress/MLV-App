@@ -659,10 +659,23 @@ jobs:
       run:
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ". '{0}'"
 
+    # CI-MQ-SELF-HOSTED-RUNNERS-1 r6: what a self-hosted machine hands down must not let qmake or make end with
+    # 0 and build nothing (MAKEFLAGS=n does). An empty value reads as unset. Two need a value: an empty MAKE
+    # breaks the sub-make call, and -nocache keeps qmake from reading a .qmake.conf or .qmake.cache in a folder
+    # above the checkout. Every job that can move and calls make carries these.
     env:
       QT_VERSION: 6.10.2
       QT_OUTPUT_DIR: ${{ github.workspace }}\qt
       EXPECTED_ROUTE_HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      MAKEFLAGS: ""
+      GNUMAKEFLAGS: ""
+      MAKEFILES: ""
+      MAKE: "mingw32-make"
+      QMAKEFLAGS: "-nocache"
+      QMAKEFEATURES: ""
+      QMAKEPATH: ""
+      QMAKESPEC: ""
+      XQMAKESPEC: ""
 
     steps:
       - name: Fail closed on unavailable product route
@@ -1266,10 +1279,20 @@ jobs:
       run:
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ". '{0}'"
 
+    # r6: see the product oracle job.
     env:
       QT_VERSION: 6.10.2
       QT_OUTPUT_DIR: ${{ github.workspace }}\qt
       EXPECTED_ROUTE_HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+      MAKEFLAGS: ""
+      GNUMAKEFLAGS: ""
+      MAKEFILES: ""
+      MAKE: "mingw32-make"
+      QMAKEFLAGS: "-nocache"
+      QMAKEFEATURES: ""
+      QMAKEPATH: ""
+      QMAKESPEC: ""
+      XQMAKESPEC: ""
 
     steps:
       - name: Fail closed on unavailable GUI route
@@ -1413,9 +1436,19 @@ jobs:
       run:
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ". '{0}'"
 
+    # r6: see the product oracle job.
     env:
       QT_VERSION: 6.10.2
       QT_OUTPUT_DIR: ${{ github.workspace }}\qt
+      MAKEFLAGS: ""
+      GNUMAKEFLAGS: ""
+      MAKEFILES: ""
+      MAKE: "mingw32-make"
+      QMAKEFLAGS: "-nocache"
+      QMAKEFEATURES: ""
+      QMAKEPATH: ""
+      QMAKESPEC: ""
+      XQMAKESPEC: ""
 
     steps:
       - name: Require the Windows dispatch gate to have succeeded

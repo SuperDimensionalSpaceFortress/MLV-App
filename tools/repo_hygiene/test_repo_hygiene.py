@@ -357,7 +357,12 @@ CANCEL_ONLY_SKIP_REQUIRED_JOBS = {"windows-gui-pilot"}
 # The shell and job-level env a required job's guard steps may run under: Batch Compile's own defaults
 # and Qt variables. The aggregates set neither.
 ALLOWED_GUARD_JOB_SHELL = "pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \". '{0}'\""
-ALLOWED_GUARD_JOB_ENV = {"QT_VERSION", "QT_OUTPUT_DIR"}
+# CI-MQ-SELF-HOSTED-RUNNERS-1 r6: the nine build variables are read by qmake and make only, never by the guard step's
+# shell; test_hosted_windows_skips.BUILD_VALUES pins their values.
+ALLOWED_GUARD_JOB_ENV = {
+    "QT_VERSION", "QT_OUTPUT_DIR", "MAKEFLAGS", "GNUMAKEFLAGS", "MAKEFILES", "MAKE",
+    "QMAKEFLAGS", "QMAKEFEATURES", "QMAKEPATH", "QMAKESPEC", "XQMAKESPEC",
+}
 # A guard step's env and run bodies sit ten spaces in, under the step's own eight-space keys.
 GUARD_STEP_BODY_INDENT = " " * 10
 
