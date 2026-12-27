@@ -1998,7 +1998,9 @@ bool GpuDisplayWindow::setPresentedAmazePostWbTexture(
         if ( swapTelemetryEnabled() )
         {
             noteSwapCall(swapCallMs);
-            noteRealSwapAt(m_lastPresentTailTiming.swap_return_stage_time);
+            // The time of the return only for the hand-off record. Without it the clock is read here, as it was before the record
+            if ( playback_frame_handoff::requested() ) noteRealSwapAt(m_lastPresentTailTiming.swap_return_stage_time);
+            else noteRealSwap();
         }
         paintedSynchronously = true;
     }
@@ -2690,7 +2692,9 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
         if ( swapTelemetryEnabled() )
         {
             noteSwapCall(swapCallMs);
-            noteRealSwapAt(m_lastPresentTailTiming.swap_return_stage_time);
+            // The time of the return only for the hand-off record. Without it the clock is read here, as it was before the record
+            if ( playback_frame_handoff::requested() ) noteRealSwapAt(m_lastPresentTailTiming.swap_return_stage_time);
+            else noteRealSwap();
         }
         paintedSynchronously = true;
     }
@@ -3003,7 +3007,12 @@ void GpuDisplayWindow::swapOutsidePaintEventAndRecord(GpuDisplayWindow *win, QOp
     // NOT fire for it -- record it explicitly so swap telemetry covers every real swap.
     // PLAYBACK-CPU-VISUAL-CAPTURE-TIMING-2 r2: the screenshot grab and the visual-capture
     // forced paint both swap HERE, once per frame they paint, never inline.
-    if ( swapTelemetryEnabled() ) win->noteRealSwapAt( mlv_stage_timing_now() );
+    // Only the hand-off record marks this reading as the swap's return. A closed session reads no clock either way.
+    if ( swapTelemetryEnabled() )
+    {
+        if ( !playback_frame_handoff::requested() ) win->noteRealSwap();
+        else if ( g_swapTelemetrySessionActive ) win->noteRealSwapAt( mlv_stage_timing_now() );
+    }
     // PLAYBACK-PRESENT-TAIL-TIMING-1: a path-2 swap inside the tail window (gated like the recorder above)
     if ( swapTelemetryEnabled() ) win->m_tailWindow.grabSwap();
 }

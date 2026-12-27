@@ -393,10 +393,11 @@ private:
     // overwritten (ring index = swapSerial % capacity); the running aggregates below (not
     // a ring scan) answer the session-summary questions (count/fps/max gap).
     static const int kSwapTelemetryRingCapacity = 2048;
-    /* The frameSwapped() slot. Qt gives no time at its swap's return, so this one is read here, after it, and marked so. */
+    /* The frameSwapped() slot. Qt gives no time at its swap's return, so this one is read here, after it, and marked so.
+     * With the hand-off record off every swap is recorded here, the app's own ones too. */
     void noteRealSwap(void);
-    /* The same record for a swap whose return was already read on the stage clock (seconds): paint-per-submit reads it
-     * right after swapBuffers(), and the tail bookkeeping between must not move the row. */
+    /* The same for the hand-off record, with the swap's return already read on the stage clock (seconds): paint-per-submit
+     * reads it right after swapBuffers(), and the tail bookkeeping between must not move the row. */
     void noteRealSwapAt(double stageTime, bool atReturn = true);
     /* The ONE manual swap site (real swap path 2 of 3): swaps a frame painted outside Qt's paint-event cycle
      * (grabPresentedFramebufferIfActive, paintPendingNowIfActive) and records it. Context already current. */

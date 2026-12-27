@@ -249,15 +249,58 @@ class HandoffLinesOfTheCurrentSource(unittest.TestCase):
         self.assertIn("    noteRealSwapAt( mlv_stage_timing_now(), false );\n}\n", slot[:slot.index("\n}\n") + 3])
         self.assertEqual(sorted(re.findall(r"noteRealSwap(?:At)?\([^\n]*\);", WINDOW)), sorted([
             "noteRealSwapAt( mlv_stage_timing_now(), false );", "noteRealSwapAt( mlv_stage_timing_now() );",
-            *["noteRealSwapAt(m_lastPresentTailTiming.swap_return_stage_time);"] * 2]))
-        capture = WINDOW[WINDOW.index("glContext->swapBuffers(win);"):]
-        code = [line.strip() for line in capture.split("\n")[1:12] if line.strip() and not line.strip().startswith("//")]
-        self.assertEqual(code[0], "if ( swapTelemetryEnabled() ) win->noteRealSwapAt( mlv_stage_timing_now() );")
+            *["noteRealSwapAt(m_lastPresentTailTiming.swap_return_stage_time);"] * 2, *["noteRealSwap();"] * 3]))
+        self.assertEqual(self.code_from("glContext->swapBuffers(win);")[1:6], [
+            "if ( swapTelemetryEnabled() )", "{", "if ( !playback_frame_handoff::requested() ) win->noteRealSwap();",
+            "else if ( g_swapTelemetrySessionActive ) win->noteRealSwapAt( mlv_stage_timing_now() );", "}"])
         # Both log forms print the mark of the record itself.
         self.assertEqual(WINDOW.count("record.atReturn = atReturn;"), 1)
         self.assertEqual(WINDOW.count(".arg( record.atReturn ? 1 : 0 )"), 1)
         self.assertEqual(WINDOW.count(".arg( r.atReturn ? 1 : 0 );"), 1)
         self.assertIn('data << QStringLiteral( "%1,%2,%3,%4,%5" )', WINDOW)
+
+    @staticmethod
+    def code_from(text, at=0):
+        """The lines of the window's source from this text on, without blank lines and comment lines."""
+        lines = (line.strip() for line in WINDOW[WINDOW.index(text, at):].split("\n"))
+        return [line for line in lines if line and not line.startswith("//")]
+
+    def swap_clock(self, call, active, wait):
+        """The clock reading noteRealSwap() records for a swap that returned at 0 and whose noteSwapCall() takes `wait`, with
+        the record off, and how often a clock was read after the swap. The calls and their order come from the source."""
+        slot = WINDOW[WINDOW.index("void GpuDisplayWindow::noteRealSwap()\n"):]
+        slot = [line.strip() for line in slot[:slot.index("\n}\n")].split("\n")]
+        clock, reads = 0, 0
+        for line in call:
+            if line.startswith("noteSwapCall("):
+                clock += wait
+            elif re.match(r"(?:if \( !playback_frame_handoff::requested\(\) \) win->|else )noteRealSwap\(\);", line):
+                for step in slot:
+                    if step == "if ( !g_swapTelemetrySessionActive ) return;" and not active:
+                        return None, reads
+                    if "mlv_stage_timing_now()" in step:
+                        return clock, reads + 1
+            elif "noteRealSwap" in line and "requested() ) noteRealSwapAt(" not in line and not line.startswith("else if"):
+                # A call with no condition on the record is made with the record off too, with the argument it was given.
+                return (0 if active else None), reads + line.count("mlv_stage_timing_now()")
+        return None, reads
+
+    def test_with_the_record_off_every_swap_is_dated_as_before_the_record(self):
+        # sol's second finding on f16607dc. The merge base read the clock in noteRealSwap(), after noteSwapCall(), and for a closed
+        # session not at all.
+        routes = []
+        for route in ("setPresentedAmazePostWbTexture(", "setPresentedGpuPlaybackReconAmazePostWbTexture("):
+            at = WINDOW.index("bool GpuDisplayWindow::" + route)
+            code = self.code_from("const double swapCallMs = elapsedMs() - swapCallStartMs;", at)
+            routes.append((route, code[:code.index("paintedSynchronously = true;")], True))
+        capture = self.code_from("glContext->swapBuffers(win);")
+        routes.append(("capture", capture[1:capture.index("if ( swapTelemetryEnabled() ) win->m_tailWindow.grabSwap();")], False))
+        for route, code, timed in routes:
+            self.assertEqual(sum(line == "noteSwapCall(swapCallMs);" for line in code), timed)
+            for wait in (0, 1, 2, 50):
+                with self.subTest(route=route, wait=wait):
+                    self.assertEqual(self.swap_clock(code, True, wait), (wait if timed else 0, 1))
+                    self.assertEqual(self.swap_clock(code, False, wait), (None, 0))
 
     def test_without_the_record_the_swap_line_keeps_the_form_it_had(self):
         # Review finding A4 of 51d54655. The first text is the one of master, and only the switch of the record adds the mark.
@@ -738,9 +781,39 @@ class ARecordCountsOnlyWhenItIsWhole(unittest.TestCase):
             for nonce in (NONCE.upper(), "n" + NONCE, "none"):
                 with self.subTest(nonce=nonce, options=options):
                     self.assertEqual(PreparationLinesOfTheCurrentSource().verify(ending(nonce), nonce, **options), expected)
-            for nonce in ("", "0", "n", "non", NONCE[:8], NONCE[:31], NONCE + "0", "n" + NONCE[:31], "g" + NONCE[1:]):
+            for nonce in ("", "0", "n", "non", NONCE[:8], NONCE[:31], NONCE + "0", "n" + NONCE[:31], "g" + NONCE[1:], NONCE.upper()):
                 with self.subTest(nonce=nonce, options=options), self.assertRaisesRegex(ValueError, "went on and ended"):
                     PreparationLinesOfTheCurrentSource().verify(ending(nonce), **options)
+
+    def test_a_nonce_in_another_letter_case_is_another_run(self):
+        # sol's first finding on f16607dc. The app keeps the letter case of MLVAPP_RUN_NONCE.
+        import random
+        import string
+        lines = TheReadersTakeTheLinesAsTheAppFramesThem().bound()
+        def read(end, written, asked, options):
+            raw = (end.join([*lines, next_line(lines)]) + end).replace("run_nonce=" + NONCE, "run_nonce=" + written).encode()
+            return preparation.verify(raw, hashlib.sha256(raw).hexdigest(), nonce=asked, **options)
+        cases = [("PrepRun123", "PrepRun123"), ("PrepRun123", "preprun123"), ("preprun123", "PrepRun123"), ("PREPRUN123", "PrepRun123")]
+        # The oracle: the log counts for the very nonce asked for, and for no other.
+        rng = random.Random(1185)
+        for _ in range(100):
+            written = "".join(rng.choices(string.ascii_letters + string.digits, k=rng.randint(8, 64)))
+            cases += [(written, written), (written, "".join(rng.choice((c, c.swapcase())) for c in written))]
+        for options in self.MODES:
+            expected = PreparationLinesOfTheCurrentSource().verify(lines, **options)
+            for end in ("\n", "\r\n"):
+                for written, asked in cases:
+                    with self.subTest(written=written, asked=asked, end=end, options=options):
+                        if written == asked:
+                            self.assertEqual(read(end, written, asked, options), expected)
+                        else:
+                            with self.assertRaisesRegex(ValueError, "wrong run"):
+                                read(end, written, asked, options)
+        self.assertGreater(sum(a != b and a.lower() == b.lower() for a, b in cases), 90)
+        # What the app keeps is the value itself.
+        rule = source("PlaybackFrameRange.h")
+        keep = rule[rule.index("sanitizeRunNonce("):]
+        self.assertNotRegex(keep[:keep.index("\n}\n")], r"toLower|toUpper|toCaseFolded|tolower|toupper")
 
     def test_a_nonce_cut_to_another_one_is_another_run(self):
         # sol's second finding on 3b10003d: 33 digits cut to 32. Fable's further input: none1234 cut to none.

@@ -16,9 +16,9 @@ playback_smoke.summary, of at least two frames. A log cut off before that is
 refused. That record is also where Play ends for the checks below. A stop that
 only begins, or the line of a trigger alone, does not end it.
 The summary counts only whole: its line ends, something follows it, and its last
-field, run_nonce, is the nonce the launcher gave the app (--nonce), in full. For
-an app that ran without one that is "none". Another nonce, one cut short or a
-log without that field is refused.
+field, run_nonce, is the nonce the launcher gave the app (--nonce), in full and
+in the same letter case. For an app that ran without one that is "none". Another
+nonce, one cut short or a log without that field is refused.
 A printed curve must follow the app's own rules for each keyframe and lie inside
 the cut, in every mode. With the measured checks, these logged grade changes
 during Play refuse the run: the smoke exposure step, a look applied, a Look
@@ -169,7 +169,8 @@ def verify(raw, digest, *, nonce, require_measured=False, require_play_scale=Fal
     require(len(rows) >= len(order) - 1, "incomplete preparation or missing Play")
     # A summary in the last line may be cut short, and then it does not count.
     require(len(rows) == len(order) and whole, "the log does not show that the measured Play went on and ended")
-    require(rows[-1].get("run_nonce", "").lower() == nonce.lower(), "wrong run or a nonce cut short: not shown that this Play went on and ended")
+    # The app keeps the letter case of its nonce, so two that differ only in it are two runs.
+    require(rows[-1].get("run_nonce") == nonce, "wrong run or a nonce cut short: not shown that this Play went on and ended")
     sampling, done, initial, settle, measured, reserved, play, timed, ended = (
         row for name, row in zip(order, rows) if name in ORDER)
 
