@@ -101,6 +101,19 @@ elif mode == "nullfile": a["files"].append(None)
 elif mode == "neglength": a["files"][1]["length"] = -1
 elif mode == "manifestname": a["manifest"]["name"] = "playback-attr-3-cuda-000000000000-build.json"
 elif mode == "nolast": a["manifestLast"] = None
+elif mode in ("onecheck", "joinedcheck"):   # one record whose state is the text of all of them: an object, or a list of one
+    one = {"at": a["busyChecks"][0]["at"], "state": " ".join(f'{c["at"]}={c["state"]}' for c in a["busyChecks"]).split("=", 1)[1]}
+    a["busyChecks"] = one if mode == "onecheck" else [one]
+elif mode == "missingcheck": del a["busyChecks"][2]
+elif mode == "extracheck": a["busyChecks"].append(dict(a["busyChecks"][-1]))
+elif mode == "repeatcheck": a["busyChecks"][2] = dict(a["busyChecks"][1])
+elif mode == "swappedcheck": a["busyChecks"][1:3] = a["busyChecks"][2:0:-1]
+elif mode == "busycheck": a["busyChecks"][3]["state"] = "busy"
+elif mode == "manifeststate": a["manifest"]["state"] = "READY"
+elif mode == "laststate": a["manifestLast"]["state"] = "READY"
+elif mode == "filestate": a["files"][1]["state"] = "READY"
+elif mode == "missingfiles":   # says the manifest is missing, with the idle proof of such an answer, and still names files
+    a["manifest"]["state"], a["busyChecks"] = "MISSING", [a["busyChecks"][0], a["busyChecks"][-1]]
 elif mode != "twolines": sys.exit("unknown mode " + mode)
 print(TAG + json.dumps(a))
 if mode == "twolines": print(TAG + json.dumps(a))
@@ -159,7 +172,8 @@ $check = Resolve-VenueBuildCheckRoute -Venue bachelor -SeamPath $c.seam
     function script:Get-VenueBuildCheckSec { param($Clock) $script:tSec }
     function script:Invoke-VenueBuildCheckSsh { param($Check, $SourceCommit, $ManifestName, $AllowLeaseId, $Clock, $EndSec)
         $script:tSec = $script:tEnd + $script:tCase.answered
-        [pscustomobject]@{ state = 'OK'; kind = 'ok'; detail = ''; answer = $script:tCase.answer; bytes = [Convert]::FromBase64String($script:tCase.bytes); wallMs = 1L; endSec = $script:tEnd } }
+        $b = $null; if ($script:tCase.bytes) { $b = [Convert]::FromBase64String($script:tCase.bytes) }   # no bytes: the manifest is missing
+        [pscustomobject]@{ state = 'OK'; kind = 'ok'; detail = ''; answer = $script:tCase.answer; bytes = $b; wallMs = 1L; endSec = $script:tEnd } }
     # the last step of the comparison moves the clock, so a look at it taken before that step still reads on time
     $script:tProblem = ${function:Get-VenueArtifactProblem}
     function script:Get-VenueArtifactProblem { param($Missing, $Differs, $CacheDir) $script:tSec = $script:tEnd + $script:tCase.later; & $script:tProblem -Missing $Missing -Differs $Differs -CacheDir $CacheDir }
@@ -384,6 +398,37 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
             with self.subTest(mode):
                 self.assert_no_answer(self.call(mode), kind)
 
+    def test_a10_the_idle_proof_is_one_record_per_busy_test_in_order(self) -> None:
+        for mode in ("onecheck", "joinedcheck", "missingcheck", "extracheck", "repeatcheck", "swappedcheck", "busycheck"):
+            with self.subTest(mode):
+                self.assert_no_answer(self.call(mode), "busy-unknown")
+        self.manifest.unlink()   # a missing manifest has two busy tests, and each is its own record too
+        for mode in ("onecheck", "joinedcheck"):
+            with self.subTest(f"missing manifest, {mode}"):
+                self.assert_no_answer(self.call(mode), "busy-unknown")
+        self.assertEqual(self.call()["state"], "NOT_STAGED")
+
+    def test_a7_a_state_that_is_not_ok_or_missing_is_refused_and_each_row_turns_red_without_its_check(self) -> None:
+        tree = self.case / "tree" / "profiling"
+        shutil.copytree(DV.parent, tree)
+        mutant = tree / "dual-venue" / MODULE.name
+        text = mutant.read_text(encoding="utf-8")
+        accepts = " -cnotin @('OK', 'MISSING')"
+        looser = " -cnotin @('OK', 'MISSING', 'READY')"
+        rows = {"manifeststate": ("[string]$a.manifest.state" + accepts, "[string]$a.manifest.state" + looser),
+                "laststate": ("[string]$a.manifestLast.state" + accepts, "[string]$a.manifestLast.state" + looser),
+                "filestate": ("[string]$e[0].state" + accepts, "[string]$e[0].state" + looser),
+                "missingfiles": ("if ($files.Count) {", "if ($false) {")}
+        for mode, (old, new) in rows.items():
+            with self.subTest(mode):
+                self.assert_no_answer(self.call(mode), "file-entry")
+                self.assertEqual(text.count(old), 1, old)
+                mutant.write_text(text.replace(old, new), encoding="utf-8")
+                (self.case / "ssh-calls.jsonl").unlink()
+                got = self.call(mode, module=mutant)
+                self.assertIn(got["state"], ("STAGED", "NOT_STAGED"), "without its check the row is not refused")
+                (self.case / "ssh-calls.jsonl").unlink()
+
     def test_a8_the_remote_script_itself_refuses_a_request_for_another_host(self) -> None:
         got = self.call(seam=write_seam(self.case, self.root, expectedHost="SOME-OTHER-PC"))
         self.assert_no_answer(got, "wrong-host")
@@ -502,6 +547,9 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
             return {"how": how, "end": end, "answered": late if how == "content" else -1.0, "later": late, "bytes": base64.b64encode(body).decode(), "answer": answer}
 
         points = [point(how, end, late) for how in ("match", "differs", "content") for end in (40.0, 90.0) for late in (-0.5, -0.25, 0.0, 0.25, 10.0, 300.0)]
+        # a missing manifest too: the answer was judged on time, and the absence is said `late` s past the call's end
+        points += [{"how": "missing", "end": end, "answered": late, "later": late, "bytes": None, "answer": {"files": [], "manifestLast": None}}
+                   for end in (40.0, 90.0) for late in (-0.5, -0.25, 0.0, 0.25, 10.0, 300.0)]
         p = self.case / "late-case.json"
         p.write_text(json.dumps({"seam": str(write_seam(self.case, self.root)), "commit": self.commit, "share": str(self.case / "no-share"), "points": points}), encoding="utf-8")
         rows = self.run_caller("late-caller", MODULE, p)
@@ -511,7 +559,7 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
                 if q["later"] > 0:
                     self.assertEqual((r["state"], r["kind"], r["sha256"]), ("BUILD_CHECK_NO_ANSWER", "timeout", None), r)
                     continue
-                self.assertEqual(r["state"], "STAGED", r)
+                self.assertEqual(r["state"], "NOT_STAGED" if q["how"] == "missing" else "STAGED", r)
                 self.assertEqual(bool(r["contentProblem"]), q["how"] == "content", r)
                 self.assertEqual((r["artifactProblem"] or "").startswith("BUILD_ARTIFACT_MISMATCH "), q["how"] == "differs", r)
 
@@ -582,6 +630,7 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
         cases = {
             "active job marker": (lambda: (self.root / "running" / "j1.started.json").write_text("{}", encoding="utf-8"), {}, "active job marker j1.started.json"),
             "unresolved marker tmp": (lambda: (self.root / "running" / f"j1.started.json.{'a' * 32}.tmp").write_text("{}", encoding="utf-8"), {}, f"active job marker j1.started.json.{'a' * 32}.tmp"),
+            "legacy marker tmp": (lambda: (self.root / "running" / "j1.started.json.tmp").write_text("{}", encoding="utf-8"), {}, "active job marker j1.started.json.tmp"),
             "foreign lease": (lambda: lease_record(self.root, "lease-x", me, start), {}, "active lease lease-x.lease.json"),
             "matching process": (lambda: None, {"busyProcessNames": [Path(sys.executable).stem + "*"]}, "running process "),
         }
@@ -606,7 +655,7 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
         lease_record(self.root, "lease-gone", gone.pid, start)
         lease_record(self.root, "lease-own", me, start)
         # markers the agent has set aside are resolved, as the quiet gate reads them
-        for name in (f"j1.started.json.{'a' * 32}.tmp.stale-638000000000000000", "j2.started.json.corrupt-638000000000000000"):
+        for name in (f"j1.started.json.{'a' * 32}.tmp.stale-638000000000000000", "j2.started.json.corrupt-638000000000000000", "j3.started.json.tmp.stale-638000000000000000"):
             (self.root / "running" / name).write_text("{}", encoding="utf-8")
         self.assertEqual(self.call(allowLeaseId="lease-own")["state"], "STAGED")
         self.assertEqual(self.call(allowLeaseId="lease-other")["state"], "VENUE_BUSY")
@@ -701,10 +750,32 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
                   "foreach ($a in @(@{Venue='bachelor'}, @{Venue='bachelor';AgentShare='\\\\BACHELOR\\mlv-agent\\'}, @{Venue='bachelor';AgentShare='C:\\x'}, @{Venue='ultra-magnus'})) {\n"
                   "$r = Resolve-VenueBuildCheckRoute @a; \"ROW $($r.venue)|$($r.route)|$($r.reason)|$($r.sshHost)|$($r.sshArgs -join ' ')\" }")
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
-        # UpdateHostKeys=no: the check never writes known_hosts. StrictHostKeyChecking stays unset, so BatchMode refuses a host whose key is not known
-        ssh = "bachelor|-o BatchMode=yes -o ConnectTimeout=10 -o UpdateHostKeys=no bachelor pwsh -NoProfile -Command -"
+        # the check never writes known_hosts, whatever the user's ssh config says: an unknown key is refused, and no address or further key is added
+        ssh = "bachelor|-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o CheckHostIP=no -o UpdateHostKeys=no bachelor pwsh -NoProfile -Command -"
         self.assertEqual([l[4:] for l in r.stdout.splitlines() if l.startswith("ROW ")],
                          [f"bachelor|ssh|venue-setting|{ssh}", f"bachelor|ssh|venue-setting|{ssh}", f"bachelor|share|agent-share-override|{ssh}", "ultra-magnus|share|venue-setting||"], r.stdout + r.stderr)
+
+    def test_a17_the_built_arguments_beat_a_user_config_that_would_save_a_new_host_key(self) -> None:
+        # `ssh -G` prints what a connection would use and connects to nothing
+        config = self.case / "ssh_config"
+        config.write_text("Host bachelor\n  HostName venue-host.invalid\n  StrictHostKeyChecking accept-new\n  CheckHostIP yes\n  UpdateHostKeys yes\n", encoding="utf-8")
+        script = (f"Import-Module '{vlb.psq(MODULE)}' -Force -DisableNameChecking\n"
+                  "$r = Resolve-VenueBuildCheckRoute -Venue bachelor\n"
+                  "'ROW ' + (ConvertTo-Json -Compress -InputObject @(@($r.sshExe) + @($r.sshArgs)))")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        exe, *args = json.loads(next(l for l in r.stdout.splitlines() if l.startswith("ROW "))[4:])
+        self.assertEqual(args[-2:], ["bachelor", "pwsh -NoProfile -Command -"], args)
+
+        def effective(options: list[str]) -> dict[str, str]:
+            g = subprocess.run([exe, "-G", "-F", str(config), *options, "bachelor"], capture_output=True, text=True, timeout=60)
+            self.assertEqual(g.returncode, 0, g.stdout + g.stderr)
+            return dict(l.split(" ", 1) for l in g.stdout.splitlines() if " " in l)
+
+        without, built = effective([]), effective(args[:-2])
+        self.assertEqual(without["stricthostkeychecking"], "accept-new", "the config above was read")
+        self.assertIn(built["stricthostkeychecking"], ("true", "yes"))
+        self.assertIn(built["checkhostip"], ("no", "false"))
+        self.assertIn(built["updatehostkeys"], ("no", "false"))
 
     def test_a17_the_share_route_reads_the_share_as_before_and_makes_no_ssh_call(self) -> None:
         for label, spoil in (("good", None), ("wrong exe", "exe")):

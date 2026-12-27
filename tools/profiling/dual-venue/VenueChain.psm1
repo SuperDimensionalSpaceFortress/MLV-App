@@ -1006,8 +1006,9 @@ function Resolve-VenueBuildCheckRoute {
             # the host is an argument of ssh: a plain name only, so it can never be read as an option
             if ($setting.sshHost -isnot [string] -or $setting.sshHost -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}\z') { & $bad 'the ssh route needs a plain sshHost' }
             $out.sshHost = [string]$setting.sshHost; $out.sshExe = $script:VenueBuildCheckSshExe
-            # UpdateHostKeys=no: a read-only check writes no known_hosts. StrictHostKeyChecking is left alone: in BatchMode a host whose key is not known is refused.
-            $out.sshArgs = [string[]]@('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'UpdateHostKeys=no', $out.sshHost, 'pwsh -NoProfile -Command -')
+            # A read-only check writes no known_hosts, and these say so on the command line, over whatever the user's ssh config says (accept-new would save an unknown key, BatchMode or not):
+            # StrictHostKeyChecking=yes refuses a host whose key is not known, CheckHostIP=no adds no address entry, UpdateHostKeys=no adds no further key of a known host.
+            $out.sshArgs = [string[]]@('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes', '-o', 'CheckHostIP=no', '-o', 'UpdateHostKeys=no', $out.sshHost, 'pwsh -NoProfile -Command -')
         }
     }
     if (-not $SeamPath -and $AgentShare) {
@@ -1149,8 +1150,11 @@ function Invoke-VenueBuildCheckSsh {
         default { return (& $no 'unparsable' "the answer's state '$($a.state)' is not one this hub knows") }
     }
     # an idle claim is taken only from the tests themselves: every one of them is there, in its order, and read idle
-    $wantChecks = $(if ([string]$a.manifest.state -ceq 'MISSING') { 'before=idle end=idle' } else { 'before=idle manifest=idle packageZip=idle exe=idle dll=idle end=idle' })
-    if ((@($a.busyChecks | ForEach-Object { "$($_.at)=$($_.state)" }) -join ' ') -cne $wantChecks) { return (& $no 'busy-unknown' 'the answer does not show an idle venue at every busy test') }
+    # one record per test: a list of exactly that many, each naming its own test (one record that holds the text of all of them proves one test)
+    $wantAt = @(if ([string]$a.manifest.state -ceq 'MISSING') { 'before', 'end' } else { 'before', 'manifest', 'packageZip', 'exe', 'dll', 'end' })
+    $idle = $a.busyChecks -is [array] -and $a.busyChecks.Count -eq $wantAt.Count
+    for ($i = 0; $idle -and $i -lt $wantAt.Count; $i++) { $c = $a.busyChecks[$i]; $idle = $c.at -is [string] -and $c.at -ceq $wantAt[$i] -and $c.state -is [string] -and $c.state -ceq 'idle' }
+    if (-not $idle) { return (& $no 'busy-unknown' 'the answer does not show an idle venue at every busy test') }
     if ([string]$a.manifest.name -cne $ManifestName -or [string]$a.manifest.state -cnotin @('OK', 'MISSING')) { return (& $no 'file-entry' "the manifest entry is not one of $ManifestName") }
     $files = @($a.files)
     $r =& $end 'OK' 'ok' ''; if ($r.state -cne 'OK') { return $r }; $r.answer = $a
@@ -1265,10 +1269,10 @@ function Get-VenueStagedBuildManifest {
     $path = Get-VenueBuildManifestPath -AgentShare $AgentShare -SourceCommit $SourceCommit
     # VENUE-PLAN-CHECK-HASH-WAITER-REDESIGN-1: the ssh route. Its answer stands in for both share reads below (the manifest bytes, then the digests); every content rule is the same code.
     $ssh = $null; $silentState = 'UNREACHABLE'
-    # asked last, right before a STAGED answer is given: one compared only after the ssh call's own limit is no answer in time
+    # asked last, right before the ssh route says what is staged (or that nothing is): a verdict reached only after the ssh call's own limit is no answer in time
     $sshLate = {
         if ($null -ne $ssh -and (Get-VenueBuildCheckSec -Clock $callClock) -gt [double]$ssh.endSec) {
-            [pscustomobject]@{ state = 'BUILD_CHECK_NO_ANSWER'; sha256 = $null; path = $path; error = "kind=timeout the staged build was only compared after the ssh call's limit ($([Math]::Round([double]$ssh.endSec, 2)) s into the check)"; contentProblem = $null; artifactProblem = $null; kind = 'timeout'; remote = $null; wallMs = $ssh.wallMs }
+            [pscustomobject]@{ state = 'BUILD_CHECK_NO_ANSWER'; sha256 = $null; path = $path; error = "kind=timeout the staged build was only judged after the ssh call's limit ($([Math]::Round([double]$ssh.endSec, 2)) s into the check)"; contentProblem = $null; artifactProblem = $null; kind = 'timeout'; remote = $null; wallMs = $ssh.wallMs }
         }
     }
     if ($VerifyArtifacts -and $null -ne $BuildCheck -and [string]$BuildCheck.route -ceq 'ssh') {
@@ -1279,7 +1283,10 @@ function Get-VenueStagedBuildManifest {
         if ($ssh.state -cne 'OK') { return [pscustomobject]@{ state = $ssh.state; sha256 = $null; path = $path; error = $ssh.detail; contentProblem = $null; artifactProblem = $null; kind = $ssh.kind; remote = $null; wallMs = $ssh.wallMs } }
         # what is left to do with the answer ends at the ssh call's own limit, not at the caller's longer budget
         $TimeoutSec = [Math]::Min([double]$TimeoutSec, [double]$ssh.endSec)
-        if ($null -eq $ssh.bytes) { return [pscustomobject]@{ state = 'NOT_STAGED'; sha256 = $null; path = $path; error = $null; contentProblem = $null; artifactProblem = $null; kind = $ssh.kind; remote = $ssh.answer; wallMs = $ssh.wallMs } }
+        if ($null -eq $ssh.bytes) {
+            if ($late = & $sshLate) { return $late }
+            return [pscustomobject]@{ state = 'NOT_STAGED'; sha256 = $null; path = $path; error = $null; contentProblem = $null; artifactProblem = $null; kind = $ssh.kind; remote = $ssh.answer; wallMs = $ssh.wallMs }
+        }
     }
     # -ProbeScript is the offline test seam for a read that never answers; production passes none.
     $read = $(if ($null -ne $ProbeScript) { $ProbeScript } else {
