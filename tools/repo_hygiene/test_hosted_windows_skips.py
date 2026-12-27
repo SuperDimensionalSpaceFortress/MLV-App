@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import importlib.util
 import io
@@ -177,8 +178,117 @@ class ShardRunnerTests(unittest.TestCase):
         self.assertEqual((code, skips.MARKER in log), (0, False), log)
 
 
+# r5 (CI-integrity sol r4): what no runner machine may hand to a Python test job. An empty value reads as unset.
+# PYTHONINSPECT: with stdin on NUL a failing run can end with code 0. PYTHONOPTIMIZE: a helper's assert is dropped.
+# PYTHONPATH: another folder's modules in front of the installed ones.
+HANDED_DOWN = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONINSPECT", "PYTHONOPTIMIZE", "PYTHONPATH")
+# The jobs that can move to a self-hosted machine and run Python tests.
+PYTHON_TEST_JOBS = {
+    "repo-hygiene-python-windows-shard",
+    "repo-hygiene-python-windows-containment",
+    "repo-hygiene-python-windows-coordination-heavy",
+    "repo-hygiene-python-windows-slot-heavy",
+    "repo-hygiene-python-windows-guardrails-heavy",
+    "repo-hygiene-python-windows-unittest-heavy",
+}
+PYTEST_FOLDERS = ("tests/coordination", "tests/docs", "tools/coordination")
+# A run of two passing tests that was narrowed: label, handed-down environment, command line, what the refusal
+# names, and what the same run prints on a developer machine. {probe} is the probe module's path.
+NARROWED_RUNS = (
+    ("collect-only handed down", {"PYTEST_ADDOPTS": "--collect-only"}, (), "PYTEST_ADDOPTS", "2 tests collected"),
+    ("deselect handed down", {"PYTEST_ADDOPTS": "--deselect={probe}::test_runs"}, (), "PYTEST_ADDOPTS", "1 passed, 1 deselected"),
+    ("plugin handed down", {"PYTEST_PLUGINS": "drop_plugin"}, (), "PYTEST_PLUGINS", "1 passed"),
+    ("collect-only typed", {}, ("--collect-only",), "--collect-only", "2 tests collected"),
+    ("setup-only typed", {}, ("--setup-only",), "--setup-only", "no tests ran"),
+    ("setup-plan typed", {}, ("--setup-plan",), "--setup-plan", "no tests ran"),
+    ("fixtures typed", {}, ("--fixtures",), "--fixtures", "no tests ran"),
+    ("fixtures-per-test typed", {}, ("--fixtures-per-test",), "--fixtures-per-test", "no tests ran"),
+)
+
+
+def handed_down_problems(workflow_text: str) -> tuple[set[str], list[str]]:
+    """The movable jobs that run Python tests, and where one of them lets a handed-down variable through."""
+    workflow = re.sub(r"(?m)^[ \t]*#.*\n", "", workflow_text.replace("\r\n", "\n"))
+    checked: set[str] = set()
+    problems: list[str] = []
+    for block in re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:$)", workflow[workflow.index("\njobs:\n") :])[1:]:
+        job = block.split(":", 1)[0]
+        if "vars.CI_MQ_SELF_HOSTED" not in block or not re.search(r"-m (?:pytest|unittest|tools\.repo_hygiene\.ci_unittest_shard)\b", block):
+            continue
+        checked.add(job)
+        found = re.search(r"(?m)^    env:\n((?:      .*\n)+)", block)
+        env = [line.strip() for line in found.group(1).splitlines()] if found else []
+        for variable in HANDED_DOWN:
+            if [line for line in env if line.startswith(f"{variable}:")] != [f'{variable}: ""']:
+                problems.append(f"{job}: the job env does not set {variable} to an empty value")
+            if re.search(rf"(?m)^ {{8,}}{variable}:|\$env:{variable}\b", block):
+                problems.append(f"{job}: a step sets {variable} again")
+    return checked, problems
+
+
 class PytestJobTests(unittest.TestCase):
     """The real conftest.py of each pytest directory, in a scratch copy of the tree with one probe module."""
+
+    def run_narrowed(self, folder: str, ci: bool, rows: tuple) -> list[tuple[int, str]]:
+        """Each row's (exit code, output) from the folder's real conftest.py over a module of two passing tests."""
+        with tempfile.TemporaryDirectory(prefix="narrowed-run-") as td:
+            root = Path(td)
+            for name in (f"{folder}/conftest.py", "tools/coordination/fast_git_path.py", "tools/repo_hygiene/hosted_windows_skips.py"):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / name, root / name)
+            (root / folder / "test_probe.py").write_text("def test_one(): pass\ndef test_runs(): pass\n", encoding="utf-8")
+            (root / "drop_plugin.py").write_text("def pytest_collection_modifyitems(items): del items[1:]\n", encoding="utf-8")
+            base = {k: v for k, v in os.environ.items() if k not in ("GITHUB_ACTIONS", *HANDED_DOWN)}
+            if ci:
+                base["GITHUB_ACTIONS"] = "true"
+            probe = f"{folder}/test_probe.py"
+
+            def run(row: tuple) -> tuple[int, str]:
+                _label, extra, options, _named, _local = row
+                env = {**base, **{k: v.format(probe=probe) for k, v in extra.items()}}
+                done = subprocess.run(
+                    [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "--rootdir", str(root), probe, *options],
+                    cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+                )
+                return done.returncode, done.stdout + done.stderr
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                return list(pool.map(run, rows))
+
+    def test_a_narrowed_run_is_refused_in_a_ci_job_with_the_reason_named(self) -> None:
+        for folder in PYTEST_FOLDERS:
+            for row, (code, out) in zip(NARROWED_RUNS, self.run_narrowed(folder, True, NARROWED_RUNS), strict=True):
+                with self.subTest(folder=folder, run=row[0]):
+                    self.assertNotEqual(code, 0, out)
+                    self.assertRegex(out, rf"CI_PYTEST_RUN_REFUSED: [^\n]*{re.escape(row[3])}")
+                    self.assertNotIn(" passed", out)
+
+    def test_the_same_runs_are_unchanged_outside_a_ci_job(self) -> None:
+        for folder in PYTEST_FOLDERS:
+            for row, (code, out) in zip(NARROWED_RUNS, self.run_narrowed(folder, False, NARROWED_RUNS), strict=True):
+                with self.subTest(folder=folder, run=row[0]):
+                    self.assertNotIn("CI_PYTEST_RUN_REFUSED", out)
+                    self.assertIn(row[4], out)
+
+    def test_the_empty_values_the_workflow_sets_run_every_test_in_ci(self) -> None:
+        empty = (("empty values", {name: "" for name in HANDED_DOWN}, (), "", ""),)
+        for folder in PYTEST_FOLDERS:
+            with self.subTest(folder=folder):
+                code, out = self.run_narrowed(folder, True, empty)[0]
+                self.assertEqual(code, 0, out)
+                self.assertIn("2 passed", out)
+
+    def test_every_movable_python_test_job_empties_what_the_machine_hands_down(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertEqual(handed_down_problems(workflow), (PYTHON_TEST_JOBS, []))
+        for job in sorted(PYTHON_TEST_JOBS):
+            for variable in HANDED_DOWN:
+                line = f'      {variable}: ""\n'
+                at = workflow.index(line, workflow.index(f"\n  {job}:\n"))
+                for label, new in (("dropped", ""), ("given a value", f'      {variable}: "1"\n')):
+                    with self.subTest(job=job, variable=variable, mutant=label):
+                        problems = handed_down_problems(workflow[:at] + new + workflow[at + len(line) :])[1]
+                        self.assertEqual([p.split(":")[0] for p in problems], [job])
 
     PROBE = (
         "import unittest\n"

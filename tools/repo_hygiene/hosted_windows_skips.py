@@ -14,6 +14,9 @@ Everywhere else (a developer machine, a lane, the ubuntu jobs) it stays a skip.
 Two readers: ``ci_unittest_shard.ClassTimingResult`` for the unittest shards and parts, and the
 conftest.py files of tests/coordination, tests/docs and tools/coordination for the pytest jobs.
 
+r5: those conftest.py files also refuse, in GitHub Actions on any OS, a run that a handed-down variable
+narrows or that runs no test (``run_refusal``).
+
 Not listed, on purpose: a skip that also happens on a hosted runner (Pillow, the doctrine bus, POSIX
 rows), and a skip that is a timing or network verdict (EXIT_HOLD_INCONCLUSIVE, PRECONDITION_UNMET, an
 agent double that started late), which is not certain to run on any machine.
@@ -139,6 +142,37 @@ def refusal(reason: str, environ: Mapping[str, str] | None = None, platform: str
         f"{MARKER}: this runner would skip the test: {reason} -- the runner needs {need}. A hosted Windows runner "
         "runs this test, so a skip here would hide it from a required check. Fix the runner "
         "(tools/repo_hygiene/hosted_windows_skips.py)."
+    )
+
+
+RUN_MARKER = "CI_PYTEST_RUN_REFUSED"
+# r5: what a runner machine can hand down to narrow or empty a pytest run.
+HANDED_DOWN_PYTEST = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
+# (pytest option attribute, flag): with each of these pytest can end with code 0 without running a test.
+NO_TEST_OPTIONS = (
+    ("collectonly", "--collect-only"),
+    ("setuponly", "--setup-only"),
+    ("setupplan", "--setup-plan"),
+    ("showfixtures", "--fixtures"),
+    ("show_fixtures_per_test", "--fixtures-per-test"),
+)
+
+
+def run_refusal(option: object, environ: Mapping[str, str] | None = None) -> str | None:
+    """Why a pytest run in a GitHub Actions job cannot count as the job's tests, else ``None``.
+
+    ``option`` is pytest's ``config.option``. Variable names only, never values: the log is public.
+    """
+    env = os.environ if environ is None else environ
+    if env.get("GITHUB_ACTIONS") != "true":
+        return None
+    why = [f"{name} has a value" for name in HANDED_DOWN_PYTEST if env.get(name)]
+    why += [f"{flag} runs no test" for attribute, flag in NO_TEST_OPTIONS if getattr(option, attribute, False)]
+    if not why:
+        return None
+    return (
+        f"{RUN_MARKER}: {'; '.join(why)}. A CI job runs every test its command names; clear the setting on the "
+        "runner (tools/repo_hygiene/hosted_windows_skips.py)."
     )
 
 
