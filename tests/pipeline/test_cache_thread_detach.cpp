@@ -232,7 +232,7 @@ struct ChildRow : std::enable_shared_from_this<ChildRow>
     Handle let_go = CreateEventW(nullptr, TRUE, FALSE, nullptr);    // ends a hold of the launcher
     Handle process;                   // the launcher sets it before created
     std::atomic<int> state{ Waiting };
-    int creations = 0, resumes = 0;   // calls that the launcher made
+    int creations = 0, resumes = 0, questions = 0;   // calls that the launcher made, and its questions to the clock (may)
     std::function<std::chrono::nanoseconds()> clock;   // of a test, instead of the real one
     std::wstring command, environment;
     DWORD exit_code = 0;
@@ -255,7 +255,7 @@ struct ChildRow : std::enable_shared_from_this<ChildRow>
         ends_with_us.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         if (job && !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &ends_with_us, sizeof ends_with_us)) job = nullptr;
 
-        allocate(NoMemoryInSetup);
+        if (job) allocate(NoMemoryInSetup);   // there is a view, a section and a job to release
         command = L"\"" + QDir::toNativeSeparators(QCoreApplication::applicationFilePath()).toStdWString() + L"\" --gtest_filter="
                   + QString::fromLatin1(row).toStdWString();
         QProcessEnvironment variables = QProcessEnvironment::systemEnvironment();
@@ -278,8 +278,8 @@ struct ChildRow : std::enable_shared_from_this<ChildRow>
     int run()
     {
         gone = true;
-        text = "the channel or the job of the child was not created";
-        if (!channel || !job) return SeamFailed;
+        text = "the channel, the job or an event of the child was not created";
+        if (!channel || !job || !created || !let_go) return SeamFailed;
         if (fault != EndTimeMissing) channel->ends_check = (channel->ends = (begin + limit).time_since_epoch().count()) ^ static_cast<long long>(token.a);
         if (fault == EndTimeDamaged) channel->ends += kRowLimit.count();
         std::unique_ptr<std::shared_ptr<ChildRow>> argument(new std::shared_ptr<ChildRow>(shared_from_this()));
@@ -325,9 +325,14 @@ private:
         WaitForSingleObject(let_go, 2 * kWaitMs);
     }
 
-    void allocate(Fault here) const { if (fault == here) throw std::bad_alloc(); }   // the next allocation fails
+    void allocate(Fault here) const   // the next allocation fails
+    {
+        if (fault != here) return;
+        InterlockedExchange(&channel->at_fault, 1);
+        throw std::bad_alloc();
+    }
     // Asked right before a call: whether, at this question, the limit had not passed and the row had not given up.
-    bool may(int from, int to) { return elapsed() < limit && state.compare_exchange_strong(from, to); }
+    bool may(int from, int to) { ++questions; return elapsed() < limit && state.compare_exchange_strong(from, to); }
     bool held(Fault here) { hold(here); return true; }
 
     void launch()
@@ -406,6 +411,15 @@ enum FailingCall { NoCall, AttrInit, AttrSetDetached, Create };
 std::atomic<LeavingThread *> g_hold_next{ nullptr };
 thread_local FailingCall t_failing_call = NoCall;
 thread_local int t_started = 0;        // threads that this thread started while a call was set to fail
+thread_local int t_refused = 0;        // calls of this thread that a wrap let fail
+
+// True when this is the call that is set to fail on this thread; the refusal is counted.
+bool refuses(FailingCall call)
+{
+    if (t_failing_call != call) return false;
+    ++t_refused;
+    return true;
+}
 
 void WINAPI onLeave(void * value)
 {
@@ -443,6 +457,8 @@ template <typename Start>
     LeavingThread leaving;
     leaving.fls = FlsAlloc(onLeave);
     if (leaving.fls == FLS_OUT_OF_INDEXES) endProcess(SeamFailed, "no fiber-local-storage slot");
+    // Without look the leaving thread would not wait for the next one, and the answer would read as not shared.
+    if (!leaving.leaving || !leaving.look || !leaving.looked) endProcess(SeamFailed, "an event of the leaving thread was not created");
     g_hold_next = &leaving;
     start();
     if (g_hold_next.exchange(nullptr)) endProcess(SeamFailed, "no thread was created through the wrap");
@@ -504,11 +520,13 @@ DWORD WINAPI tellWhenPaused(void *)
     for (const FailingCall call : calls)
     {
         mlvObject_t * video = activeObjectWithoutFrames();
-        t_started = 0;
+        t_started = t_refused = 0;
         t_failing_call = call;
         add_mlv_cache_thread(video);
         t_failing_call = NoCall;
         const int count = mlvCacheWorkerCount(video);
+        // A start that never made the call (a clip that takes no thread, a wrap that is not linked) can leave 0 and 0 as well.
+        if (t_refused != 1) endProcess(SeamFailed, "failing_call=" + std::to_string(call) + " was not made once: refused=" + std::to_string(t_refused));
         if (t_started != 0 || count != 0)
         {
             endProcess(NotKept, "failing_call=" + std::to_string(call) + " started=" + std::to_string(t_started) + " count=" + std::to_string(count));
@@ -522,7 +540,7 @@ DWORD WINAPI tellWhenPaused(void *)
 
 extern "C" int __wrap_pthread_create(pthread_t * thread, const pthread_attr_t * attr, void * (*body)(void *), void * argument)
 {
-    if (t_failing_call == Create) return EAGAIN;
+    if (refuses(Create)) return EAGAIN;
     if (t_failing_call != NoCall) ++t_started;
     LeavingThread * leaving = g_hold_next.exchange(nullptr);
     if (!leaving) return __real_pthread_create(thread, attr, body, argument);
@@ -535,12 +553,12 @@ extern "C" int __wrap_pthread_create(pthread_t * thread, const pthread_attr_t * 
 
 extern "C" int __wrap_pthread_attr_init(pthread_attr_t * attr)
 {
-    return t_failing_call == AttrInit ? ENOMEM : __real_pthread_attr_init(attr);
+    return refuses(AttrInit) ? ENOMEM : __real_pthread_attr_init(attr);
 }
 
 extern "C" int __wrap_pthread_attr_setdetachstate(pthread_attr_t * attr, int state)
 {
-    return t_failing_call == AttrSetDetached ? EINVAL : __real_pthread_attr_setdetachstate(attr, state);
+    return refuses(AttrSetDetached) ? EINVAL : __real_pthread_attr_setdetachstate(attr, state);
 }
 
 #define FAIL_WITH(EXPRESSION, DETAILS) ::minitest::fail(__FILE__, __LINE__, (EXPRESSION), (DETAILS))
@@ -633,6 +651,13 @@ TEST(CacheThreadDetach, ARowKeepsItsLimitForEveryEndAndEveryPause)
 
 namespace
 {
+// A test reads the channel of a row through this: a row whose channel was not created or mapped has none, and its test fails by name.
+const Channel & channelOf(const ChildRow & child)
+{
+    if (!child.channel) FAIL_WITH("the channel of the row was not created", child.text);
+    return *child.channel;
+}
+
 // True when the launcher thread has ended and no process of the row is left. let_go is set first: a held launcher goes on, late.
 bool leavesNothing(ChildRow & child, DWORD wait_ms = kWaitMs)
 {
@@ -646,7 +671,8 @@ struct Setting   // of this process, until the end of the scope
     const char * name;
     const bool was_set;
     const QByteArray before;
-    Setting(const char * variable, const QByteArray & value) : name(variable), was_set(qEnvironmentVariableIsSet(variable)), before(qgetenv(variable)) { qputenv(name, value); }
+    // A value that did not take would give the empty result that a test expects of it.
+    Setting(const char * variable, const QByteArray & value) : name(variable), was_set(qEnvironmentVariableIsSet(variable)), before(qgetenv(variable)) { ASSERT_TRUE(qputenv(name, value) && qgetenv(name) == value); }
     ~Setting() { if (was_set) qputenv(name, before); else qunsetenv(name); }
 };
 } // namespace
@@ -659,12 +685,13 @@ TEST(CacheThreadDetach, AChildThatStartsLateOrStallsNeverOutlivesItsRow)
         if (fault == HoldInStart) child->cleanup_ms = 100;   // the one place where the row cannot prove the end: the start has not returned
         const int verdict = child->run();
         ASSERT_EQ(static_cast<int>(SeamFailed), verdict);
-        ASSERT_EQ(1, child->channel->at_fault);
+        ASSERT_EQ(1, channelOf(*child).at_fault);
         ASSERT_EQ(fault != HoldInStart, child->gone);
         ASSERT_TRUE(leavesNothing(*child));
+        ASSERT_EQ(fault == HoldBeforeStart ? 1 : 2, child->questions);   // 2: its creation gave a process
         ASSERT_EQ(fault == HoldBeforeStart ? 0 : 1, child->creations);
         ASSERT_EQ(fault == StallInSetup || fault == LifecyclePauseLeftOn ? 1 : 0, child->resumes);
-        ASSERT_EQ(fault == StallInSetup || fault == LifecyclePauseLeftOn, child->channel->entered == 1);
+        ASSERT_EQ(fault == StallInSetup || fault == LifecyclePauseLeftOn, channelOf(*child).entered == 1);
     }
     // Without a fault: a limit that passes at any point of the start or of the body.
     for (const int limit_ms : { 0, 5, 20, 80, 320 })
@@ -674,6 +701,7 @@ TEST(CacheThreadDetach, AChildThatStartsLateOrStallsNeverOutlivesItsRow)
         const int verdict = child->run();
         ASSERT_TRUE(verdict == Kept || verdict == SeamFailed);
         ASSERT_TRUE(leavesNothing(*child));
+        ASSERT_TRUE(child->questions >= 1);   // the launcher got as far as its check
     }
 }
 
@@ -690,11 +718,14 @@ void checkLauncherFirst(std::chrono::nanoseconds limit, std::chrono::nanoseconds
         return readings == 1 ? at_creation : at_resume;
     };
     ASSERT_EQ(static_cast<int>(SeamFailed), child->run());
+    const Channel & channel = channelOf(*child);
     if (slow) FAIL_WITH("the launcher had not ended: it did not run first", child->text);
     const int creations = at_creation < limit && gives_up_at != 1, resumes = creations && at_resume < limit && gives_up_at != 2;
+    // One question before the creation, and one before the resume of a process that it gave. Else the zeros below prove nothing.
+    if (child->questions != 1 + creations) FAIL_WITH("the launcher did not run, or did not ask its clock before each of its calls", child->text);
     ASSERT_EQ(creations, child->creations);
     ASSERT_EQ(resumes, child->resumes);
-    ASSERT_TRUE(child->gone && child->channel->entered <= resumes);
+    ASSERT_TRUE(child->gone && channel.entered <= resumes);
 }
 
 TEST(CacheThreadDetach, NothingIsCreatedOrResumedPastTheLimitWhoeverRunsFirst)
@@ -725,8 +756,8 @@ TEST(CacheThreadDetach, ALateChildRunsNoBodyWhereverItsLauncherWasHeld)
                     return leavesNothing(*row, 6 * kWaitMs) ? nanoseconds(0) : row->limit;   // a late child may be slow to start
                 };
                 ASSERT_EQ(static_cast<int>(SeamFailed), child->run());
-                ASSERT_TRUE(child->channel->at_fault == 1 && child->creations == 1 && child->resumes == yes - 1);
-                ASSERT_EQ(0, child->channel->entered);
+                ASSERT_TRUE(channelOf(*child).at_fault == 1 && child->creations == 1 && child->resumes == yes - 1);
+                ASSERT_EQ(0, channelOf(*child).entered);
                 ASSERT_EQ(static_cast<DWORD>(yes == 1 ? SeamFailed : LateStart), child->exit_code);
             }
 }
@@ -778,7 +809,7 @@ TEST(CacheThreadDetach, AChildNeedsAReadableEndTimeThatIsStillAhead)
     {
         const auto child = std::make_shared<ChildRow>(kFailedStartRow, fault);
         ASSERT_EQ(static_cast<int>(SeamFailed), child->run());
-        ASSERT_TRUE(child->gone && child->channel->entered == 0 && child->exit_code == NoEndTime);
+        ASSERT_TRUE(child->gone && channelOf(*child).entered == 0 && child->exit_code == NoEndTime);
     }
 }
 
@@ -795,6 +826,7 @@ TEST(CacheThreadDetach, AFailedAllocationLeaksNoHandleAndEndsNothing)
             {
                 const auto child = std::make_shared<ChildRow>(kFailedStartRow, fault);
                 ASSERT_TRUE(fault == NoMemoryInLauncher && child->run() == SeamFailed && child->gone && child->creations == 0 && leavesNothing(*child));
+                if (channelOf(*child).at_fault != 1) FAIL_WITH("the launcher did not reach the allocation that has to fail", child->text);
             }
             catch (const std::bad_alloc &) { ASSERT_TRUE(fault == NoMemoryInSetup); }
             ASSERT_TRUE(GetProcessHandleCount(GetCurrentProcess(), &after));
@@ -820,6 +852,7 @@ TEST(CacheThreadDetach, OnlyTheChildOfARowEntersChildMode)
     }
     const QByteArray old_name = QByteArray(kRecordRow) + ".foreign";   // the name of a live event was enough before
     const Handle foreign = CreateEventA(nullptr, TRUE, FALSE, old_name.constData());
+    ASSERT_TRUE(foreign != nullptr);   // else the setting that names its handle names nothing
     const Token other = { child.token.a, child.token.b + 1 };
     const unsigned long long section = reinterpret_cast<UINT_PTR>(child.section.raw);
     for (const QByteArray & value : { QByteArray("1"), QByteArray(kRecordRow), old_name, QByteArray("0.0.0"), settingOf(section, other), settingOf(~0ull, child.token),
