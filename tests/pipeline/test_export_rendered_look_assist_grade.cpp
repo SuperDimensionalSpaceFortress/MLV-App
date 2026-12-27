@@ -25,6 +25,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace
@@ -484,4 +485,257 @@ TEST(ExportRenderedLookAssistGrade, VibranceIsBoundedToTheSliderRange)
     ASSERT_TRUE( std::isfinite( processingGetVibrance( processing ) ) );
     ASSERT_NEAR( 0.0, processingGetVibrance( processing ), 1e-12 );
     freeProcessingObject( processing );
+}
+
+// ---- LOOK-ASSIST-GUI-BATCH-ANCHOR-FRAME-1 ---------------------------------------------------------------------------
+// A Cut In frame that cannot be decoded reads as black. The batch solve grades from the frame the player shows for it.
+// Tracked fixture only, and no clip file is written: a frame is lost in the open clip's index in memory (an encoded size
+// no frame can have), so the solve's own first read refuses the frame as bad data, before any disk read, and marks it.
+namespace
+{
+
+const char *const kAnchorClip = "tests/fixtures/clips/large_dual_iso.mlv";
+
+bool openAnchorClip( MlvPipelineFixture &fixture, const std::vector<uint64_t> &lostFrames )
+{
+    QString error_message;
+    if( !fixture.openClipFile( repo_file_path( QString::fromLatin1( kAnchorClip ) ), &error_message ) ) return false;
+    if( !fixture.applyReceipt( &error_message ) ) return false;
+    ReceiptSettings &receipt = fixture.receipt();
+    receipt.setLookAssistEnabled( true );
+    receipt.setLookAssistBaselineValid( false );
+    receipt.setExposure( 0 );
+    receipt.setTemperature( -1 );
+    receipt.setTint( 0 );
+    mlvObject_t *video = fixture.video();
+    mlvCancelPreviewPrefetch( video );
+    if( !( video->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92 ) ) return false;   // only an encoded frame has a size to refuse
+    for( uint64_t frame : lostFrames )
+    {
+        if( frame >= getMlvFrames( video ) ) return false;
+        video->video_index[frame].frame_size = UINT32_MAX;
+    }
+    // A fresh registry: nothing is known bad before the solve reads it.
+    if( mlvFrameHealthInit( video ) != 0 ) return false;
+    resetMlvCache( video );
+    resetMlvCachedFrame( video );
+    return mlvBadFrameCount( video ) == 0 && !ReceiptApplier::useManualDualIsoAnchor( video );
+}
+
+std::vector<uint64_t> allFrames( mlvObject_t *video )
+{
+    std::vector<uint64_t> frames;
+    for( uint64_t frame = 0; frame < getMlvFrames( video ); ++frame ) frames.push_back( frame );
+    return frames;
+}
+
+uint32_t frameReads( mlvObject_t *video )
+{
+    uint32_t reads = 0;
+    for( uint64_t frame : allFrames( video ) ) reads += mlvRawUint16DecodeCountForTesting( frame );
+    return reads;
+}
+
+struct AnchorSolve
+{
+    bool applied = false;
+    std::vector<int> sliders;   // exposure, contrast, pivot, temperature, tint, vibrance, shadows, highlights, chroma smooth
+    QString curve, keyframes, log, appliedLine;
+    int receiptBlack = 0, receiptWhite = 0, clipBlack = 0, clipWhite = 0;
+};
+
+AnchorSolve solveAt( MlvPipelineFixture &fixture, uint32_t anchor, const std::function<bool()> &expired = {} )
+{
+    AnchorSolve out;
+    ReceiptSettings &receipt = fixture.receipt();
+    QTemporaryDir temporary_dir;
+    const QString log_path = temporary_dir.filePath( QStringLiteral( "anchor.log" ) );
+    BatchLogger::init( log_path );
+    out.applied = ReceiptApplier::applyHeadlessLookAssist(
+        &receipt, fixture.video(), fixture.processing(), anchor, false, nullptr, QString(), expired );
+    BatchLogger::shutdown();
+    QFile log_file( log_path );
+    if( log_file.open( QIODevice::ReadOnly | QIODevice::Text ) ) out.log = QString::fromUtf8( log_file.readAll() );
+    log_file.close();
+    for( const QString &line : out.log.split( QLatin1Char( '\n' ) ) )
+        if( line.contains( QLatin1String( "LOOK_ASSIST applied " ) ) ) out.appliedLine = line.trimmed();
+    out.sliders = { receipt.exposure(), receipt.contrast(), receipt.pivot(), receipt.temperature(), receipt.tint(),
+                    receipt.vibrance(), receipt.shadows(), receipt.highlights(), receipt.chromaSmooth() };
+    out.curve = receipt.gradationCurve();
+    out.keyframes = receipt.lookAssistKeyframes();
+    out.receiptBlack = receipt.rawBlack();
+    out.receiptWhite = receipt.rawWhite();
+    out.clipBlack = static_cast<int>( getMlvBlackLevel( fixture.video() ) );
+    out.clipWhite = static_cast<int>( getMlvWhiteLevel( fixture.video() ) );
+    return out;
+}
+
+} // namespace
+
+// T1, with the Dynamic look off and on.
+TEST(ExportRenderedLookAssistGrade, ADamagedCutInFrameGradesFromTheFrameThePlayerShows)
+{
+    for( int dynamic = 0; dynamic < 2; ++dynamic )
+    {
+        MlvPipelineFixture damaged;
+        ASSERT_TRUE( openAnchorClip( damaged, { 0 } ) );
+        damaged.receipt().setLookAssistDynamic( dynamic != 0 );
+        const AnchorSolve stepped = solveAt( damaged, 0 );
+        ASSERT_TRUE( stepped.applied );
+        ASSERT_EQ( 1, mlvFrameIsKnownBad( damaged.video(), 0 ) );   // the solve itself found it
+        ASSERT_TRUE( stepped.log.contains( QLatin1String( "anchor_frame requested=0 used=1 reason=unreadable_frame" ) ) );
+        ASSERT_TRUE( stepped.appliedLine.contains( QLatin1String( "LOOK_ASSIST applied frame=1 " ) ) );
+
+        MlvPipelineFixture reference;
+        ASSERT_TRUE( openAnchorClip( reference, { 0 } ) );
+        reference.receipt().setLookAssistDynamic( dynamic != 0 );
+        const AnchorSolve direct = solveAt( reference, 1 );
+        ASSERT_TRUE( direct.applied );
+        ASSERT_FALSE( direct.log.contains( QLatin1String( "anchor_frame" ) ) );
+
+        ASSERT_TRUE( stepped.sliders == direct.sliders );
+        ASSERT_TRUE( stepped.curve == direct.curve );
+        ASSERT_TRUE( stepped.keyframes == direct.keyframes );
+        ASSERT_EQ( dynamic != 0, !stepped.keyframes.isEmpty() );
+        ASSERT_EQ( direct.receiptBlack, stepped.receiptBlack );
+        ASSERT_EQ( direct.receiptWhite, stepped.receiptWhite );
+        ASSERT_EQ( direct.clipBlack, stepped.clipBlack );
+        ASSERT_EQ( direct.clipWhite, stepped.clipWhite );
+        ASSERT_TRUE( stepped.appliedLine == direct.appliedLine );
+    }
+}
+
+// T2: frame 7 is not known bad when frame 8 steps back to it, so one step is not enough.
+TEST(ExportRenderedLookAssistGrade, ARunOfDamagedFramesStepsToTheFirstGoodOne)
+{
+    MlvPipelineFixture damaged;
+    ASSERT_TRUE( openAnchorClip( damaged, { 7, 8 } ) );
+    const AnchorSolve stepped = solveAt( damaged, 8 );
+    ASSERT_TRUE( stepped.applied );
+    ASSERT_TRUE( stepped.log.contains( QLatin1String( "anchor_frame requested=8 used=6 reason=unreadable_frame" ) ) );
+
+    MlvPipelineFixture reference;
+    ASSERT_TRUE( openAnchorClip( reference, { 7, 8 } ) );
+    const AnchorSolve direct = solveAt( reference, 6 );
+    ASSERT_TRUE( direct.applied );
+    ASSERT_TRUE( stepped.sliders == direct.sliders );
+    ASSERT_TRUE( stepped.curve == direct.curve );
+    ASSERT_EQ( direct.clipBlack, stepped.clipBlack );
+    ASSERT_EQ( direct.clipWhite, stepped.clipWhite );
+    ASSERT_TRUE( stepped.appliedLine == direct.appliedLine );
+}
+
+// T3: every frame is already marked bad. Skipped as before, with the raw levels of the entry.
+TEST(ExportRenderedLookAssistGrade, AClipWithNoGoodFrameIsSkippedAsBefore)
+{
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE( openAnchorClip( fixture, {} ) );
+    mlvObject_t *video = fixture.video();
+    for( uint64_t frame : allFrames( video ) ) ASSERT_EQ( 1, mlvMarkFrameBad( video, frame ) );
+    const int receiptBlack = fixture.receipt().rawBlack();
+    const int receiptWhite = fixture.receipt().rawWhite();
+    const int clipBlack = static_cast<int>( getMlvBlackLevel( video ) );
+    const int clipWhite = static_cast<int>( getMlvWhiteLevel( video ) );
+    const AnchorSolve solve = solveAt( fixture, 0 );
+    ASSERT_FALSE( solve.applied );
+    ASSERT_TRUE( solve.log.contains( QLatin1String( "empty analysis stats frame=0 " ) ) );
+    ASSERT_FALSE( solve.log.contains( QLatin1String( "anchor_frame" ) ) );
+    ASSERT_EQ( receiptBlack, solve.receiptBlack );
+    ASSERT_EQ( receiptWhite, solve.receiptWhite );
+    ASSERT_EQ( clipBlack, solve.clipBlack );
+    ASSERT_EQ( clipWhite, solve.clipWhite );
+}
+
+// T5
+TEST(ExportRenderedLookAssistGrade, AGoodCutInFrameIsNeverMoved)
+{
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE( openAnchorClip( fixture, {} ) );
+    const AnchorSolve solve = solveAt( fixture, 0 );
+    ASSERT_TRUE( solve.applied );
+    ASSERT_TRUE( solve.appliedLine.contains( QLatin1String( "LOOK_ASSIST applied frame=0 " ) ) );
+    ASSERT_FALSE( solve.log.contains( QLatin1String( "anchor_frame" ) ) );
+}
+
+// A frame that reads as black but is not marked bad is not stepped over. The read is refused for the clip's geometry (a
+// bit depth no raw frame has, for the call only), which is no property of the frame's bytes and marks nothing.
+TEST(ExportRenderedLookAssistGrade, ABlackFrameThatIsNotMarkedBadIsSkippedAsBefore)
+{
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE( openAnchorClip( fixture, {} ) );
+    mlvObject_t *video = fixture.video();
+    const int bits = video->RAWI.raw_info.bits_per_pixel;
+    int polls = 0;
+    video->RAWI.raw_info.bits_per_pixel = 17;
+    const AnchorSolve solve = solveAt( fixture, 0, [&]() { return ++polls > 50; } );   // a search that never ends fails here
+    video->RAWI.raw_info.bits_per_pixel = bits;
+    ASSERT_FALSE( solve.applied );
+    ASSERT_EQ( static_cast<int64_t>( 0 ), mlvBadFrameCount( video ) );
+    ASSERT_TRUE( solve.log.contains( QLatin1String( "empty analysis stats frame=0 " ) ) );
+    ASSERT_FALSE( solve.log.contains( QLatin1String( "anchor_frame" ) ) );
+}
+
+// The search ends. No frame can be read and none is known bad yet, so every turn finds one more bad frame: the longest
+// search there is. Each frame is read once, then the clip is skipped.
+TEST(ExportRenderedLookAssistGrade, TheSearchForAGoodFrameEndsWhenEveryFrameUpToCutOutIsBad)
+{
+    MlvPipelineFixture probe;
+    ASSERT_TRUE( openAnchorClip( probe, {} ) );
+    const std::vector<uint64_t> frames = allFrames( probe.video() );
+    ASSERT_TRUE( frames.size() > 9 );
+
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE( openAnchorClip( fixture, frames ) );
+    fixture.receipt().setCutIn( 5 );
+    fixture.receipt().setCutOut( static_cast<uint32_t>( frames.size() ) );
+    mlvResetRawUint16DecodeCountsForTesting( 1 );
+    const AnchorSolve solve = solveAt( fixture, 4 );
+    std::vector<uint32_t> reads;
+    for( uint64_t frame : frames ) reads.push_back( mlvRawUint16DecodeCountForTesting( frame ) );
+    mlvResetRawUint16DecodeCountsForTesting( 0 );
+    ASSERT_FALSE( solve.applied );
+    ASSERT_TRUE( solve.log.contains( QLatin1String( "empty analysis stats" ) ) );
+    ASSERT_TRUE( reads == std::vector<uint32_t>( frames.size(), 1u ) );
+    ASSERT_EQ( static_cast<int64_t>( frames.size() ), mlvBadFrameCount( fixture.video() ) );
+
+    // Cut Out before the end of the clip: every frame up to it is marked bad and a good one follows. The search ends on
+    // that one, as mlvResolveDisplayFrame gives it to the player.
+    MlvPipelineFixture shortCut;
+    ASSERT_TRUE( openAnchorClip( shortCut, {} ) );
+    shortCut.receipt().setCutIn( 1 );
+    shortCut.receipt().setCutOut( 8 );
+    for( uint64_t frame = 0; frame < 8; ++frame ) ASSERT_EQ( 1, mlvMarkFrameBad( shortCut.video(), frame ) );
+    ASSERT_EQ( static_cast<int64_t>( 8 ), mlvResolveDisplayFrame( shortCut.video(), 0 ) );
+    const AnchorSolve after = solveAt( shortCut, 0 );
+    ASSERT_TRUE( after.applied );
+    ASSERT_TRUE( after.log.contains( QLatin1String( "anchor_frame requested=0 used=8 reason=unreadable_frame" ) ) );
+}
+
+// The search keeps the caller's deadline. The clock is the number of frame reads times the cost of one, so no time
+// passes: a budget swept from zero to past the whole search allows exactly the reads that start inside it.
+TEST(ExportRenderedLookAssistGrade, TheSearchForAGoodFrameStopsAtTheDeadline)
+{
+    MlvPipelineFixture probe;
+    ASSERT_TRUE( openAnchorClip( probe, {} ) );
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE( openAnchorClip( fixture, allFrames( probe.video() ) ) );
+    mlvObject_t *video = fixture.video();
+    const uint32_t frames = static_cast<uint32_t>( getMlvFrames( video ) );
+    const uint32_t costs[] = { 1, 3 };
+    for( uint32_t cost : costs )
+    {
+        for( uint32_t budget = 0; budget <= cost * frames + 2; ++budget )
+        {
+            ASSERT_EQ( 0, mlvFrameHealthInit( video ) );
+            mlvResetRawUint16DecodeCountsForTesting( 1 );
+            const AnchorSolve solve = solveAt( fixture, 0, [&]() { return frameReads( video ) * cost >= budget; } );
+            const uint32_t reads = frameReads( video );
+            mlvResetRawUint16DecodeCountsForTesting( 0 );
+            const uint32_t startedInside = ( budget + cost - 1 ) / cost;
+            ASSERT_FALSE( solve.applied );
+            ASSERT_EQ( startedInside < frames ? startedInside : frames, reads );
+            // Only a finished search says that the clip has no usable frame.
+            ASSERT_EQ( startedInside >= frames, solve.log.contains( QLatin1String( "empty analysis stats" ) ) );
+        }
+    }
 }

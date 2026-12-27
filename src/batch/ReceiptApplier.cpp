@@ -1638,9 +1638,9 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         BatchLogger::err( QStringLiteral("[BATCH] WARNING LOOK_ASSIST skipped: clip has no frames\n") );
         return false;
     }
-    const int frameIndex = qBound( 0,
-                                   static_cast<int>( analysisFrame ),
-                                   totalFrames - 1 );
+    int frameIndex = qBound( 0,
+                             static_cast<int>( analysisFrame ),
+                             totalFrames - 1 );
 
     // The receipt's raw levels as they were on entry, before the baseline restore below rewrites them: a skip gives these
     // back, so the receipt agrees with the live levels it restores (adversary A4 on 16d54744).
@@ -1715,6 +1715,32 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         reinterpret_cast<const unsigned char *>( thumbnail.constData() ),
         width,
         height );
+    // LOOK-ASSIST-GUI-BATCH-ANCHOR-FRAME-1: a frame that does not decode reads as black and is marked bad. Grade from
+    // the frame the player shows for it. A frame that decodes keeps today's result. Manual-lens Dual ISO keeps Cut In:
+    // there an empty anchor is a decision. Each turn leaves one more frame marked bad, so the loop ends.
+    const int requestedFrame = frameIndex;
+    while( stats.median <= 0.0 && !useManualDualIsoAnchor( mlvObject )
+           && mlvFrameIsKnownBad( mlvObject, static_cast<uint64_t>( frameIndex ) ) )
+    {
+        const int64_t source = mlvResolveDisplayFrame( mlvObject, static_cast<uint64_t>( frameIndex ) );
+        if( source < 0 ) break;   // every frame is bad: today's skip below
+        frameIndex = static_cast<int>( source );
+        if( timedOut() ) return false;
+        get_area_average_downscale_raw_thumnail(
+            mlvObject,
+            frameIndex,
+            downscaleFactor,
+            reinterpret_cast<unsigned char *>( thumbnail.data() ) );
+        stats = analyzeLookAssistThumbnail(
+            reinterpret_cast<const unsigned char *>( thumbnail.constData() ),
+            width,
+            height );
+    }
+    if( frameIndex != requestedFrame && !masterScenePass )
+        BatchLogger::out( QStringLiteral(
+            "[BATCH] LOOK_ASSIST anchor_frame requested=%1 used=%2 reason=unreadable_frame\n" )
+            .arg( requestedFrame )
+            .arg( frameIndex ) );
     if( stats.median <= 0.0 )
     {
         receipt->setLookAssistBaselineValid( false );
