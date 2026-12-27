@@ -218,7 +218,7 @@ inline NeutralWbResult solveNeutralSurfaceWbFloat(
                     sumG += g;
                     sumB += b;
                     sumY += luma;
-                    sumY2 += luma * luma;
+                    sumY2 += static_cast<double>(luma) * static_cast<double>(luma);
                     if (cfg.excludeSkinTones && detail::isLikelySkinYCbCr(r, g, b)) {
                         ++skinCount;
                     }
