@@ -7451,7 +7451,8 @@ TEST(LookAssistScene, AutomaticPlayWaitsForTheSamplerOnlyWhileTheBudgetLasts)
     {
         for( const bool sampling : { false, true } )
         {
-            ASSERT_TRUE( automaticPlayStep( true, true, solving, sampling ) == Step::Refuse );
+            // A spent budget refuses open work only. A finished look goes on to programmaticPlay, which decides.
+            ASSERT_TRUE( automaticPlayStep( true, true, solving, sampling ) == ( solving || sampling ? Step::Refuse : Step::Play ) );
             ASSERT_TRUE( automaticPlayStep( true, false, solving, sampling )
                          == ( solving || sampling ? Step::Wait : Step::Play ) );
             // Look Assist off: nothing limits a wait here, so only the open solve holds Play, as before.
@@ -7459,88 +7460,238 @@ TEST(LookAssistScene, AutomaticPlayWaitsForTheSamplerOnlyWhileTheBudgetLasts)
                 ASSERT_TRUE( automaticPlayStep( false, spent, solving, sampling ) == ( solving ? Step::Wait : Step::Play ) );
         }
     }
-    ASSERT_EQ( 50, automaticPlayRetryMs( true, 0 ) );
-    ASSERT_EQ( 50, automaticPlayRetryMs( true, 179950000000LL ) );
-    ASSERT_EQ( 49, automaticPlayRetryMs( true, 179950000001LL ) );
+    ASSERT_EQ( 5, automatedLookPauseMs );
+    ASSERT_EQ( 5, automaticPlayRetryMs( true, 0 ) );
+    ASSERT_EQ( 5, automaticPlayRetryMs( true, 179995000000LL ) );
+    ASSERT_EQ( 4, automaticPlayRetryMs( true, 179995000001LL ) );
     ASSERT_EQ( 0, automaticPlayRetryMs( true, 180000000000LL ) );
     ASSERT_EQ( 50, automaticPlayRetryMs( false, 180000000000LL ) );
 }
 
-// The same loop on a fake clock: every end of the sampler around the limit, "never" included, against every settle
-// delay, solve, time spent opening and lateness of the event loop.
-TEST(LookAssistScene, AutomaticPlayEndsWithinTheLimitWheneverTheSamplerEnds)
+namespace
+{
+
+// The two ways to the automatic Play on a fake clock. hook() is this app: the hook waits for the solve and the
+// sampler, then asks programmaticPlay. master() is the app before it: the hook waits for the solve alone, every
+// 50 ms, and programmaticPlay waits for the sampler. Both end in the same sharedWait().
+struct AutomaticPlayModel
+{
+    enum class End { Play, Refuse, Endless };
+    struct Run { End end; qint64 atNs; };
+    static constexpr qint64 msNs = 1000000;
+    static constexpr qint64 limitNs = qint64( look_assist_lifecycle::automatedLookTimeoutMs ) * msNs;
+    static constexpr int maxTurns = 10000; // stops a loop that has no end
+
+    bool lookOn;
+    qint64 openNs;
+    int settleMs;
+    qint64 solveEndNs, sampleEndNs, lateNs;
+
+    int left() const { return look_assist_lifecycle::wholeLookBudgetMs( openNs ); }
+    bool settleFits() const { return look_assist_lifecycle::mayStartLookWork( left(), settleMs, settleMs ); }
+    qint64 firstNs() const { return openNs + ( lookOn ? qMin( settleMs, left() ) : settleMs ) * msNs + lateNs; }
+
+    // The next look that can see a change. Looks before it see the same state and, 100 ms or more before the
+    // limit, take the same pause, so they are passed over.
+    qint64 nextLook( qint64 now, qint64 stepNs ) const
+    {
+        qint64 until = lookOn ? limitNs - 100 * msNs : std::numeric_limits<qint64>::max();
+        for( const qint64 eventNs : { solveEndNs, sampleEndNs } )
+            if( eventNs > now ) until = qMin( until, eventNs );
+        const qint64 looks = stepNs > 0 && until > now ? ( until - now - 1 ) / stepNs + 1 : 1;
+        return now + looks * stepNs;
+    }
+
+    // programmaticPlay with waitForAutomatedLookAssist. cutNs shortens the first pause: the phase of its polling.
+    // An idle event pump returns at once, so the pause alone is its shortest way from one look to the next.
+    Run sharedWait( qint64 now, qint64 cutNs = 0 ) const
+    {
+        using namespace look_assist_lifecycle;
+        if( !lookOn ) return { End::Play, now };
+        for( int turn = 0; turn < maxTurns; ++turn )
+        {
+            AutomatedLook look;
+            look.enabled = look.needsCurve = true;
+            look.gradeLanded = now >= solveEndNs;
+            look.curveApplied = now >= sampleEndNs;
+            look.busy = !look.gradeLanded || !look.curveApplied;
+            if( look.refusal( true, now / msNs, false ) ) return { End::Refuse, now };
+            if( look.ready() ) return { mayStartLookWork( wholeLookBudgetMs( now ), 1, 1 ) ? End::Play : End::Refuse, now };
+            // In the last millisecond the loop spins; a turn still takes some time.
+            const qint64 step = qMax( qMin( automatedLookPauseMs, wholeLookBudgetMs( now ) ) * msNs + lateNs, msNs / 10 );
+            now = cutNs ? now + qMax( qint64( 0 ), step - cutNs ) : nextLook( now, step );
+            cutNs = 0;
+        }
+        return { End::Endless, now };
+    }
+
+    Run hook() const
+    {
+        using namespace look_assist_lifecycle;
+        qint64 now = firstNs();
+        for( int turn = 0; turn < maxTurns; ++turn )
+        {
+            const auto step = automaticPlayStep( lookOn, wholeLookBudgetMs( now ) < 1, now < solveEndNs, now < sampleEndNs );
+            if( step == AutomaticPlayStep::Refuse || ( lookOn && !settleFits() ) ) return { End::Refuse, now };
+            if( step == AutomaticPlayStep::Play ) return sharedWait( now );
+            now = nextLook( now, automaticPlayRetryMs( lookOn, now ) * msNs + lateNs );
+        }
+        return { End::Endless, now };
+    }
+
+    Run master( qint64 cutNs ) const
+    {
+        using namespace look_assist_lifecycle;
+        qint64 now = firstNs();
+        for( int turn = 0; turn < maxTurns; ++turn )
+        {
+            if( lookOn && ( wholeLookBudgetMs( now ) < 1 || !settleFits() ) ) return { End::Refuse, now };
+            if( now >= solveEndNs ) return sharedWait( now, cutNs );
+            const qint64 step = ( lookOn ? qMin( 50, wholeLookBudgetMs( now ) ) : 50 ) * msNs + lateNs;
+            now = cutNs ? now + qMax( qint64( 0 ), step - cutNs ) : nextLook( now, step );
+            cutNs = 0;
+        }
+        return { End::Endless, now };
+    }
+};
+
+} // namespace
+
+// sol r2: the look was ready at 179960 ms, the last look of the hook at 179950 ms, and the next one was at the limit.
+TEST(LookAssistScene, AutomaticPlaySeesALookThatIsReadyInTheLastPauseBeforeTheLimit)
+{
+    using Model = AutomaticPlayModel;
+    constexpr qint64 msNs = Model::msNs;
+    for( int phase = 0; phase < 5; ++phase )
+    {
+        const Model late{ true, ( 177450 + phase ) * msNs, 2500, 0, 179960 * msNs, 0 };
+        ASSERT_TRUE( late.firstNs() == ( 179950 + phase ) * msNs );
+        ASSERT_TRUE( late.master( 0 ).end == Model::End::Play );
+        ASSERT_TRUE( late.hook().end == Model::End::Play );
+        ASSERT_TRUE( late.hook().atNs >= 179960 * msNs && late.hook().atNs < 179965 * msNs );
+    }
+}
+
+// The hook hands a finished look to programmaticPlay even after the limit, and programmaticPlay refuses it then.
+TEST(LookAssistScene, ProgrammaticPlayRefusesAFinishedLookAfterTheLimit)
 {
     using namespace look_assist_lifecycle;
-    constexpr qint64 msNs = 1000000;
-    constexpr qint64 never = std::numeric_limits<qint64>::max();
-    struct Run { AutomaticPlayStep end; qint64 atNs; qint64 firstNs; bool settleFits; };
-    const auto run = []( bool lookOn, qint64 openNs, int settleMs, qint64 solveEndNs, qint64 sampleEndNs, qint64 lateNs )
+    using Model = AutomaticPlayModel;
+    AutomatedLook look;
+    look.enabled = look.needsCurve = look.gradeLanded = look.curveApplied = true;
+    ASSERT_TRUE( look.ready() );
+    ASSERT_TRUE( look.refusal( true, 179999, false ) == nullptr );
+    ASSERT_TRUE( QString::fromLatin1( look.refusal( true, 180000, false ) ) == QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+    ASSERT_TRUE( mayStartLookWork( wholeLookBudgetMs( 179999000000LL ), 1, 1 ) );
+    ASSERT_FALSE( mayStartLookWork( wholeLookBudgetMs( 179999000001LL ), 1, 1 ) );
+    // The look is ready since 100 s; only the callback comes too late.
+    ASSERT_TRUE( automaticPlayStep( true, true, false, false ) == AutomaticPlayStep::Play );
+    for( const int firstMs : { 179999, 180000, 180001, 200000 } )
     {
-        const int left = wholeLookBudgetMs( openNs );
-        const bool settleFits = mayStartLookWork( left, settleMs, settleMs );
-        qint64 now = openNs + ( lookOn ? qMin( settleMs, left ) : settleMs ) * msNs + lateNs;
-        const qint64 first = now;
-        // A wait of 50 ms at most ends 180 s after 3601 turns; the bound only stops a loop that has no end.
-        for( int turn = 0; turn < 10000; ++turn )
-        {
-            const auto step = automaticPlayStep( lookOn, wholeLookBudgetMs( now ) < 1 || !settleFits,
-                                                 now < solveEndNs, now < sampleEndNs );
-            if( step != AutomaticPlayStep::Wait ) return Run{ step, now, first, settleFits };
-            now += automaticPlayRetryMs( lookOn, now ) * msNs + lateNs;
-        }
-        return Run{ AutomaticPlayStep::Wait, now, first, settleFits };
-    };
+        const Model run{ true, 0, 2500, 0, 100000 * Model::msNs, ( firstMs - 2500 ) * Model::msNs };
+        ASSERT_TRUE( run.firstNs() == firstMs * Model::msNs );
+        ASSERT_TRUE( run.hook().end == ( firstMs < 180000 ? Model::End::Play : Model::End::Refuse ) );
+    }
+
+    // The same two checks in the app: after the wait, and once more right before the Play itself.
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int wait = src.indexOf( QStringLiteral("bool MainWindow::waitForAutomatedLookAssist(") );
+    const int waitEnd = src.indexOf( QStringLiteral("\n}"), wait );
+    ASSERT_TRUE( wait > 0 && waitEnd > wait );
+    const QString shared = src.mid( wait, waitEnd - wait ).simplified();
+    ASSERT_TRUE( shared.contains( QStringLiteral(
+        "reason = state.refusal( sameTarget, timer.elapsed(), ui->actionPlay->isChecked() ); if( reason || state.ready() ) break;" ) ) );
+    ASSERT_TRUE( shared.contains( QStringLiteral(
+        "if( !reason && !automatedLookBudgetAvailable() ) reason = \"LOOK_ASSIST_TIMEOUT\";" ) ) );
+    const int play = src.indexOf( QStringLiteral("bool MainWindow::programmaticPlay(") );
+    const int trigger = src.indexOf( QStringLiteral("ui->actionPlay->trigger();"), play );
+    ASSERT_TRUE( play > 0 && trigger > play );
+    const QString admit = src.mid( play, trigger - play ).simplified();
+    ASSERT_TRUE( admit.contains( QStringLiteral( "if( lookReady && !automatedLookBudgetAvailable() )" ) ) );
+    ASSERT_TRUE( admit.contains( QStringLiteral( "if( !automatedLookBudgetAvailable() ) { --m_programmaticPlayLedger.admitted; "
+        "recordAutomatedLookRefusal( site, QStringLiteral(\"LOOK_ASSIST_TIMEOUT\") ); return false; }" ) ) );
+}
+
+// Every end of the sampler around the limit, "never" included, against every settle delay, solve, time spent opening
+// and lateness of the event loop. The judge is master at every phase of its own polling: what master plays at each
+// phase plays, what master refuses at each phase is refused.
+TEST(LookAssistScene, AutomaticPlayEndsWithinTheLimitWheneverTheSamplerEnds)
+{
+    using Model = AutomaticPlayModel;
+    using End = Model::End;
+    constexpr qint64 msNs = Model::msNs;
+    constexpr qint64 limitNs = Model::limitNs;
+    constexpr qint64 never = std::numeric_limits<qint64>::max();
 
     std::vector<qint64> sampleEnds{ 0, never };
     for( qint64 ms = 1000; ms <= 178000; ms += 1000 ) sampleEnds.push_back( ms * msNs );
     for( qint64 ms = 178025; ms <= 182000; ms += 25 ) sampleEnds.push_back( ms * msNs );
     for( qint64 ms = 179940; ms <= 180060; ++ms ) sampleEnds.push_back( ms * msNs );
 
-    constexpr qint64 limitNs = qint64( automatedLookTimeoutMs ) * msNs;
-    int points = 0, early = 0, endless = 0, late = 0, wrongRefusal = 0, missedPlay = 0, heldWithLookOff = 0;
-    int plays = 0, refusals = 0;
-    for( const qint64 openNs : { qint64( 0 ), qint64( 1500400000 ), qint64( 30 ) * 1000 * msNs } )
+    int points = 0, early = 0, endless = 0, late = 0, wrongRefusal = 0, missedPlay = 0, extraPlay = 0, heldWithLookOff = 0;
+    int plays = 0, refusals = 0, phaseDecides = 0, wideDifference = 0;
+    for( const qint64 openNs : { qint64( 0 ), qint64( 1500400000 ), 30000 * msNs } )
     for( const int settleMs : { 1, 500, 2500, 149999, 150000, 150001, 180000, 200000 } )
-    for( const qint64 solveEndNs : { qint64( 0 ), qint64( 5 ) * 1000 * msNs } )
+    for( const qint64 solveEndNs : { qint64( 0 ), 5000 * msNs, 179950 * msNs } )
     for( const qint64 lateNs : { qint64( 0 ), msNs, 51 * msNs, 1000 * msNs } )
     for( const qint64 sampleEndNs : sampleEnds )
     {
         ++points;
         const qint64 readyNs = qMax( solveEndNs, sampleEndNs );
-        const Run on = run( true, openNs, settleMs, solveEndNs, sampleEndNs, lateNs );
-        if( on.end == AutomaticPlayStep::Wait ) ++endless;
-        if( on.end == AutomaticPlayStep::Play )
+        const Model model{ true, openNs, settleMs, solveEndNs, sampleEndNs, lateNs };
+        const Model::Run on = model.hook();
+        if( on.end == End::Endless ) ++endless;
+        if( on.end == End::Play )
         {
             ++plays;
             if( on.atNs < readyNs ) ++early;
         }
-        if( on.end == AutomaticPlayStep::Refuse )
+        if( on.end == End::Refuse )
         {
             ++refusals;
             // One wait never crosses the limit, so only the lateness of one callback can.
             if( on.atNs > limitNs + lateNs ) ++late;
             // Less than one whole millisecond left, or a settle delay that never fitted.
-            if( on.settleFits && on.atNs <= limitNs - msNs ) ++wrongRefusal;
-            const qint64 askedNs = qMax( on.firstNs, readyNs < limitNs ? readyNs + 50 * msNs + lateNs : limitNs );
-            if( on.settleFits && askedNs <= limitNs - msNs ) ++missedPlay;
+            if( model.settleFits() && on.atNs <= limitNs - msNs ) ++wrongRefusal;
         }
-        // Look Assist off: Play goes at the first look at it after the solve, whatever the sampler does.
-        const Run off = run( false, openNs, settleMs, solveEndNs, sampleEndNs, lateNs );
-        const Run idle = run( false, openNs, settleMs, solveEndNs, 0, lateNs );
-        if( off.end != AutomaticPlayStep::Play || off.atNs != idle.atNs ) ++heldWithLookOff;
+
+        // Every phase of the first wait of master, in steps of 1 ms. Without a wait there is one phase.
+        const qint64 firstNs = model.firstNs();
+        const qint64 turnNs = ( firstNs < solveEndNs ? 50 : 5 ) * msNs + lateNs;
+        int phases = 0, phasesThatPlay = 0;
+        for( qint64 cutNs = 0; cutNs < ( firstNs < readyNs ? turnNs : msNs ); cutNs += msNs )
+        {
+            const Model::Run old = model.master( cutNs );
+            if( old.end == End::Endless ) ++endless;
+            ++phases;
+            if( old.end == End::Play ) ++phasesThatPlay;
+            if( phasesThatPlay && phasesThatPlay < phases ) break;
+        }
+        if( phasesThatPlay == phases && on.end != End::Play ) ++missedPlay;
+        if( !phasesThatPlay && on.end == End::Play ) ++extraPlay;
+        // Where the phase decides on master too, the hook may refuse only a look that is ready in the last pause of
+        // the shared wait (and the lateness of its callback) before the limit.
+        if( phasesThatPlay && phasesThatPlay < phases ) ++phaseDecides;
+        if( phasesThatPlay && on.end != End::Play && readyNs + 5 * msNs + lateNs <= limitNs - msNs ) ++wideDifference;
+
+        // Look Assist off: Play goes when it goes on master, whatever the sampler does.
+        const Model offModel{ false, openNs, settleMs, solveEndNs, sampleEndNs, lateNs };
+        const Model::Run off = offModel.hook();
+        if( off.end != End::Play || off.atNs != offModel.master( 0 ).atNs ) ++heldWithLookOff;
     }
-    std::printf( "[AUTOPLAY-WAIT-SWEEP] points=%d plays=%d refusals=%d early=%d endless=%d late=%d wrong_refusal=%d missed_play=%d look_off_held=%d\n",
-                 points, plays, refusals, early, endless, late, wrongRefusal, missedPlay, heldWithLookOff );
+    std::printf( "[AUTOPLAY-WAIT-SWEEP] points=%d plays=%d refusals=%d early=%d endless=%d late=%d wrong_refusal=%d missed_play=%d extra_play=%d phase_decides=%d wide_difference=%d look_off_held=%d\n",
+                 points, plays, refusals, early, endless, late, wrongRefusal, missedPlay, extraPlay, phaseDecides, wideDifference, heldWithLookOff );
     ASSERT_EQ( 0, early );
     ASSERT_EQ( 0, endless );
     ASSERT_EQ( 0, late );
     ASSERT_EQ( 0, wrongRefusal );
     ASSERT_EQ( 0, missedPlay );
+    ASSERT_EQ( 0, extraPlay );
+    ASSERT_EQ( 0, wideDifference );
     ASSERT_EQ( 0, heldWithLookOff );
-    ASSERT_TRUE( plays > 0 && refusals > 0 );
-    // A sampler that takes 100 s after a 30 s open and the default settle delay still plays (97 s is the longest one measured).
-    ASSERT_TRUE( run( true, qint64( 30 ) * 1000 * msNs, 2500, 0, qint64( 130 ) * 1000 * msNs, msNs ).end
-                 == AutomaticPlayStep::Play );
+    ASSERT_TRUE( plays > 0 && refusals > 0 && phaseDecides > 0 );
+    // A sampler that takes 100 s after a 30 s open and the default settle delay still plays.
+    ASSERT_TRUE( ( Model{ true, 30000 * msNs, 2500, 0, 130000 * msNs, msNs }.hook().end == End::Play ) );
 }
 
 // A source row: the hook is a lambda in the window's constructor. It hands the policy both waits and the budget,
@@ -7557,9 +7708,9 @@ TEST(LookAssistScene, AutoplayHookAsksTheWaitPolicyForTheSolveAndTheSampler)
     const QString gate = hook.left( play ).simplified();
     ASSERT_TRUE( gate.contains( QStringLiteral("m_dynamicLookAssistSampler.isSamplingInFlight()") ) );
     const int ask = gate.indexOf( QStringLiteral(
-        "const auto step = look_assist_lifecycle::automaticPlayStep( lookOn, !automatedLookBudgetAvailable() || !settleFits, "
+        "const auto step = look_assist_lifecycle::automaticPlayStep( lookOn, !automatedLookBudgetAvailable(), "
         "m_lookAssistPump.sessionOpen(), m_dynamicLookAssistSampler.isSamplingInFlight() ); "
-        "if( step == AutomaticPlayStep::Refuse ) { "
+        "if( step == AutomaticPlayStep::Refuse || ( lookOn && !settleFits ) ) { "
         "recordAutomatedLookRefusal( \"autoplay\", QStringLiteral(\"LOOK_ASSIST_TIMEOUT\") ); refuseAutoplay(); return; } "
         "if( step == AutomaticPlayStep::Wait ) { "
         "const int pause = look_assist_lifecycle::automaticPlayRetryMs( lookOn, autoplayClock.nsecsElapsed() ); "
@@ -7567,12 +7718,25 @@ TEST(LookAssistScene, AutoplayHookAsksTheWaitPolicyForTheSolveAndTheSampler)
         "QTimer::singleShot( pause, Qt::PreciseTimer, this, [retry]() { (*retry)(); } ); return; }" ) );
     ASSERT_TRUE( ask > 0 );
     // The arguments once more on their own lines: the leading space tells a negated one from the original in the raw text.
-    ASSERT_TRUE( hook.contains( QStringLiteral(" lookOn, !automatedLookBudgetAvailable() || !settleFits,") ) );
+    ASSERT_TRUE( hook.contains( QStringLiteral(" lookOn, !automatedLookBudgetAvailable(),") ) );
     ASSERT_TRUE( hook.contains( QStringLiteral(" m_lookAssistPump.sessionOpen(), m_dynamicLookAssistSampler.isSamplingInFlight() );") ) );
     ASSERT_TRUE( hook.contains( QStringLiteral("automaticPlayRetryMs( lookOn, autoplayClock.nsecsElapsed() );") ) );
     ASSERT_TRUE( gate.lastIndexOf( QStringLiteral("const bool lookOn = timedLook || automatedLookTarget().enabled;"), ask ) > 0 );
-    // The clock is the one started before the clip opened, not one per retry.
+    // One clock for every look, not one per retry.
     ASSERT_TRUE( gate.contains( QStringLiteral("resumeBudget( m_automatedLookWaitTimer, autoplayClock );") ) );
+    // It is the one started before the clip opens, so the opening counts against the limit.
+    const int entry = src.lastIndexOf( QStringLiteral("startupBudget( m_automatedLookWaitTimer );"), begin );
+    ASSERT_TRUE( entry > 0 );
+    const QString setup = src.mid( entry, begin - entry );
+    const int start = setup.indexOf( QStringLiteral("m_automatedLookWaitTimer.start();") );
+    const int open = setup.indexOf( QStringLiteral("openMlvSet( startupFiles );") );
+    const int copy = setup.indexOf( QStringLiteral("const auto autoplayClock = m_automatedLookWaitTimer;") );
+    ASSERT_TRUE( start > 0 && open > start && copy > open );
+    ASSERT_EQ( 1, setup.count( QStringLiteral("start();") ) );
+    // The shared wait takes its pause from the constant that the retry uses.
+    ASSERT_TRUE( src.contains( QStringLiteral(
+        "const int sleepMs = qMin( look_assist_lifecycle::automatedLookPauseMs,\n"
+        "                                  look_assist_lifecycle::wholeLookBudgetMs( timer.nsecsElapsed() ) );" ) ) );
 }
 
 TEST(LookAssistScene, AutoNextCleanupPreservesGpuFallbackAndReplacementNotices)

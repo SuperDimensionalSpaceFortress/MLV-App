@@ -3109,10 +3109,11 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                     }
                     using look_assist_lifecycle::AutomaticPlayStep;
                     const bool lookOn = timedLook || automatedLookTarget().enabled;
+                    // A settle delay that never fitted the budget refuses even with a finished look.
                     const auto step = look_assist_lifecycle::automaticPlayStep(
-                        lookOn, !automatedLookBudgetAvailable() || !settleFits,
+                        lookOn, !automatedLookBudgetAvailable(),
                         m_lookAssistPump.sessionOpen(), m_dynamicLookAssistSampler.isSamplingInFlight() );
-                    if( step == AutomaticPlayStep::Refuse )
+                    if( step == AutomaticPlayStep::Refuse || ( lookOn && !settleFits ) )
                     {
                         recordAutomatedLookRefusal( "autoplay", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
                         refuseAutoplay();
@@ -11881,7 +11882,8 @@ bool MainWindow::waitForAutomatedLookAssist( const char *site, int *waitMs, bool
         }
         const int pumpMs = qMin( 20, look_assist_lifecycle::wholeLookBudgetMs( timer.nsecsElapsed() ) );
         if( pumpMs ) qApp->processEvents( QEventLoop::ExcludeUserInputEvents, pumpMs );
-        const int sleepMs = qMin( 5, look_assist_lifecycle::wholeLookBudgetMs( timer.nsecsElapsed() ) );
+        const int sleepMs = qMin( look_assist_lifecycle::automatedLookPauseMs,
+                                  look_assist_lifecycle::wholeLookBudgetMs( timer.nsecsElapsed() ) );
         if( sleepMs ) sleepGuiThreadForSmokeRunner( sleepMs );
     }
     const int elapsed = static_cast<int>( timer.elapsed() );
