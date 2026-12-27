@@ -33,6 +33,7 @@
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QStorageInfo>
+#include <memory>
 #include <QList>
 #include <QCryptographicHash>
 #include <QLockFile>
@@ -1440,6 +1441,19 @@ int BatchRunner::exportRenderedVideoFile(
             lookAssistApplied, receipt, &renderedDynamicCurve );
     ReceiptApplier::DynamicLookAssistFrameState renderedDynamicState;
 
+    // Hoist the AVIR worker thread pool and resizer out of the per-frame loop so scaled exports
+    // reuse one pool across the clip instead of spawning/joining worker threads on every frame.
+    std::unique_ptr<avir_scale_thread_pool> scalingPool;
+    avir::CImageResizerVars scalingVars;
+    std::unique_ptr<avir::CImageResizer<>> scalingResizer;
+    if( scaled )
+    {
+        scalingPool = std::make_unique<avir_scale_thread_pool>();
+        scalingVars.ThreadPool = scalingPool.get();
+        avir::CImageResizerParamsUltra roptions;
+        scalingResizer = std::make_unique<avir::CImageResizer<>>( 16, 0, roptions );
+    }
+
     for( uint32_t frameIndex = cutIn - 1; frameIndex < cutOut; frameIndex++ )
     {
         if( BatchRenderCancelScope::cancelled() ) break;
@@ -1502,19 +1516,11 @@ int BatchRunner::exportRenderedVideoFile(
         if( scaled )
         {
             const double scaleStart = stageTiming.start();
-            /* The resizer's own scope: its worker pool joins in the destructor
-             * (ThreadPool.h), so the note after the closing brace times that join too. */
-            {
-                avir_scale_thread_pool scaling_pool;
-                avir::CImageResizerVars vars; vars.ThreadPool = &scaling_pool;
-                avir::CImageResizerParamsUltra roptions;
-                avir::CImageResizer<> image_resizer( 16, 0, roptions );
-                image_resizer.resizeImage( frameBuffer,
-                                           srcWidth, srcHeight, 0,
-                                           scaledBuffer,
-                                           outWidth, outHeight,
-                                           3, 0, &vars );
-            }
+            scalingResizer->resizeImage( frameBuffer,
+                                         srcWidth, srcHeight, 0,
+                                         scaledBuffer,
+                                         outWidth, outHeight,
+                                         3, 0, &scalingVars );
             stageTiming.note( MLV_STAGE_EXPORT_SCALE, frameIndex, scaleStart );
         }
 
