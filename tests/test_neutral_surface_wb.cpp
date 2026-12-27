@@ -1,3 +1,4 @@
+// No project builds this file: its cases run in tests/console/test_look_assist_neutral_surface_wb.cpp (console_tests).
 #include "../src/processing/LookAssistNeutralSurfaceWb.h"
 
 #include <cassert>
