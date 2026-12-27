@@ -8365,13 +8365,18 @@ static void mlv_compute_desired_processing_bw_levels(mlvObject_t * video,
     *desired_white_level = llrpHQDualIso(video)
         ? video->llrawproc->dng_white_level
         : getMlvWhiteLevel(video);
-    const int bits_shift = 16 - *desired_bit_depth;
+    int bits_shift = 16 - *desired_bit_depth;
+    if (bits_shift < 0) bits_shift = 0;
+    if (bits_shift > 16) bits_shift = 16;
+    const double scale = (double)(1u << (unsigned)bits_shift);
     *expected_black_level =
         (*desired_black_level > 0.0f)
-            ? (int)(*desired_black_level * pow(2.0, bits_shift))
+            ? (int)((double)*desired_black_level * scale)
             : 0;
-    *expected_white_level =
-        (int)((double)(*desired_white_level << bits_shift) * 0.993);
+    const double raw_white_scaled = (double)((int64_t)*desired_white_level << bits_shift);
+    *expected_white_level = (*desired_white_level > 0)
+        ? (int)(raw_white_scaled * 0.993)
+        : 0;
 }
 
 static void mlv_sync_black_white_levels_into(mlvObject_t * video, processingObject_t * target)

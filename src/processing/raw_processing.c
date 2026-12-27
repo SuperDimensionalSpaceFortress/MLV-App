@@ -5833,18 +5833,21 @@ void processingSet3WayCorrection( processingObject_t * processing,
 void processingSetBlackAndWhiteLevel(processingObject_t * processing,
                                       float mlvBlackLevel, int mlvWhiteLevel, int mlvBitDepth )
 {
-    /* Convert levels to 16bit */
+    /* Convert levels to 16bit (clamp shift so out-of-range bit depth is never UB). */
     int bits_shift = 16 - mlvBitDepth;
+    if( bits_shift < 0 ) bits_shift = 0;
+    if( bits_shift > 16 ) bits_shift = 16;
+    const double scale = (double)(1u << (unsigned)bits_shift);
     if( mlvBlackLevel >= 0 )
     {
-        if(mlvBlackLevel) processing->black_level = mlvBlackLevel * pow( 2, bits_shift );
+        if(mlvBlackLevel) processing->black_level = (float)((double)mlvBlackLevel * scale);
         else processing->black_level = 0;
     }
     if( mlvWhiteLevel >= 0 )
     {
-        processing->white_level = mlvWhiteLevel << bits_shift;
-        /* Lowering white level a bit avoids pink grain in highlihgt reconstruction */
-        processing->white_level = (int)((double)(mlvWhiteLevel << bits_shift) * 0.993);
+        /* Lowering white level a bit avoids pink grain in highlight reconstruction. */
+        const double raw_white_scaled = (double)((int64_t)mlvWhiteLevel << bits_shift);
+        processing->white_level = (int)(raw_white_scaled * 0.993);
     }
 
     /* How much it needs to be stretched (preserve float subtraction for bit-exact golden parity) */
