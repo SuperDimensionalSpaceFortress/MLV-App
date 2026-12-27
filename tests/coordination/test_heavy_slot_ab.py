@@ -1745,11 +1745,12 @@ def test_a_log_that_copies_the_schedule_is_red_however_long_a_poll_stalls():
 
 def test_the_attempts_seam_writes_once_after_the_retry_loop_and_never_changes_its_outcome(tmp_path):
     # sol r1 B4: a diagnostic inside the retry loop can block (an undrained pipe) past the budget and turn a success into a give-up. Set-Switch
-    # is cut out of the driver; stderr takes 1.5 s a line (budget 1 s) and the seam's file write stalls, then throws.
+    # is cut out of the driver; a diagnostic (a stderr line, the seam's file write, which then throws) is swept from 0 to twice the 1 s budget.
+    delays = range(0, 2001, 250)
     out = _driver_cut(tmp_path, "\n".join([
         ". ([scriptblock]::Create((Get-DriverFunction 'Set-Switch')))",
         ". ([scriptblock]::Create((Get-DriverFunction 'Get-IsoUtc')))",
-        "Add-Type -TypeDefinition 'public class SlowWriter : System.IO.TextWriter { public override System.Text.Encoding Encoding { get { return System.Text.Encoding.UTF8; } } public override void WriteLine(string s) { System.Threading.Thread.Sleep(1500); } }'",
+        "Add-Type -TypeDefinition 'public class SlowWriter : System.IO.TextWriter { public static int Ms; public override System.Text.Encoding Encoding { get { return System.Text.Encoding.UTF8; } } public override void WriteLine(string s) { System.Threading.Thread.Sleep(Ms); } }'",
         "[Console]::SetError([SlowWriter]::new())",
         "$inv = [Globalization.CultureInfo]::InvariantCulture",
         "$SwitchRetrySeconds = 1.0; $SwitchPath = 'unused'; $SwitchAttemptsFile = 'unused'; $ReportSwitchRefusals = $true; $script:blockSec = 0",
@@ -1757,20 +1758,25 @@ def test_the_attempts_seam_writes_once_after_the_retry_loop_and_never_changes_it
         "function Write-AtomicText([string]$Path, [string]$Text) { $script:writes++; if ($script:writes -le $script:refuse) { throw 'a reader holds the switch' } }",
         "function Write-HeavySlotAbFile([string]$Path, [string]$Text, [switch]$Append) {",
         "    $script:seam += ('[{0} writes, {1} rows]' -f $script:writes, @($Text.TrimEnd([char]10).Split([char]10)).Count)",
-        "    Start-Sleep -Milliseconds 1500; throw 'the diagnostic disk is gone'",
+        "    Start-Sleep -Milliseconds $script:delay; throw 'the diagnostic disk is gone'",
         "}",
-        "foreach ($n in 3, 100000) {",
-        "    $script:refuse = $n; $script:writes = 0; $script:seam = ''",
-        "    try { Set-Switch 'REVERTED' 1 -1; $r = 'returned' } catch { $r = 'threw ' + $_.Exception.Message }",
-        "    Write-Output ('{0}|{1}|{2}' -f $r, $script:writes, $script:seam)",
+        "foreach ($d in " + ", ".join(str(d) for d in delays) + ") {",
+        "    $script:delay = $d; [SlowWriter]::Ms = $d",
+        "    foreach ($n in 3, 100000) {",
+        "        $script:refuse = $n; $script:writes = 0; $script:seam = ''",
+        "        try { Set-Switch 'REVERTED' 1 -1; $r = 'returned' } catch { $r = 'threw ' + $_.Exception.Message }",
+        "        Write-Output ('{0}|{1}|{2}' -f $r, $script:writes, $script:seam)",
+        "    }",
         "}",
     ]))
     assert out.returncode == 0, out.stdout + out.stderr
-    won, lost = out.stdout.strip().splitlines()
-    assert won == "returned|4|[4 writes, 4 rows]", out.stdout + out.stderr
-    # given up: the switch write's own error comes out, and the one diagnostic write comes after the last attempt, with one row per attempt
-    result, writes, seam = lost.split("|")
-    assert result == "threw a reader holds the switch" and seam == f"[{writes} writes, {writes} rows]", out.stdout + out.stderr
+    lines = out.stdout.strip().splitlines()
+    assert len(lines) == 2 * len(delays), out.stdout + out.stderr
+    for delay, won, lost in zip(delays, lines[::2], lines[1::2]):
+        assert won == "returned|4|[4 writes, 4 rows]", (delay, out.stdout, out.stderr)
+        # given up: the switch write's own error comes out, and the one diagnostic write comes after the last attempt, with one row per attempt
+        result, writes, seam = lost.split("|")
+        assert result == "threw a reader holds the switch" and seam == f"[{writes} writes, {writes} rows]", (delay, out.stdout, out.stderr)
 
 
 def test_r4b_A1_a_blocks_start_is_the_attempt_that_landed_not_the_start_of_a_retry_loop(tmp_path, me):
