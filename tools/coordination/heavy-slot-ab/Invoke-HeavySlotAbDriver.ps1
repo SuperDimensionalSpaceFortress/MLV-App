@@ -83,7 +83,7 @@ param(
     [double]$WindowClaimDelaySeconds = 0,     # test seam: pause between the unused-directory check and the claim, to make the race certain
     [double]$PostSwitchDelaySeconds = 0,      # test seam: pause right after a switch write (a descheduled driver)
     [double]$DiskProbeBytes = -1,             # test seam: C: available bytes (>= 0 replaces the drive query)
-    [string]$SwitchAttemptsFile = ''          # test seam: one json line per switch rewrite attempt, appended once after its retry loop; empty = off
+    [string]$SwitchAttemptsFile = ''          # test seam: one json line per switch rewrite attempt, kept in memory, appended once as the driver ends; empty = off
 )
 
 $ErrorActionPreference = 'Stop'
@@ -275,6 +275,7 @@ $script:blockSec = 0.0
 $script:appliedBlock = -1
 $script:appliedState = ''
 $script:appliedCount = 1
+$script:switchAttempts = if ($SwitchAttemptsFile) { New-Object System.Collections.Generic.List[object] } else { $null }
 function New-SwitchText([string]$State, [int]$Count, [int]$Block) {
     $o = [ordered]@{
         schema = 'heavy-slot-ab.v1'; count = $Count; state = $State
@@ -294,51 +295,52 @@ function Set-Switch([string]$State, [int]$Count, [int]$Block) {
     $lastError = $null
     $giveUp = [DateTime]::UtcNow.AddSeconds($SwitchRetrySeconds)
     $jitter = New-Object System.Random
-    # test seam: the attempts stay in memory while the loop runs (no diagnostic I/O may spend the retry budget) and are written after it
-    $attempts = if ($SwitchAttemptsFile) { New-Object System.Collections.Generic.List[object] } else { $null }
+    while ($true) {
+        $dueRead = $null
+        if ($State -cne 'REVERTED' -and $Block -ge 0 -and $script:blockSec -gt 0) {
+            $dueRead = [DateTime]::UtcNow
+            $dueNow = [int][Math]::Floor(($dueRead - $script:windowStart).TotalSeconds / $script:blockSec)
+            if ($dueNow -gt $Block) { $Block = $dueNow; $State = if ($Block % 2 -eq 0) { 'A' } else { 'B' }; $Count = if ($State -ceq 'B') { 2 } else { 1 } }
+        }
+        $script:appliedBlock = $Block; $script:appliedState = $State; $script:appliedCount = $Count
+        $script:switchAttemptStart = [DateTime]::UtcNow    # the start of the attempt that finally lands is the block's real start (adversary r4 A1)
+        try {
+            Write-AtomicText $SwitchPath (New-SwitchText $State $Count $Block)
+            # test seam: MEMORY only. No diagnostic I/O happens here or in the polling loop; Write-SwitchAttempts runs when the driver ends.
+            if ($null -ne $script:switchAttempts) { $script:switchAttempts.Add(@{ due = $dueRead; block = $Block; state = $State; start = $script:switchAttemptStart; end = [DateTime]::UtcNow; result = 'landed' }) }
+            return
+        }
+        catch {
+            $lastError = $_
+            if ($null -ne $script:switchAttempts) { $script:switchAttempts.Add(@{ due = $dueRead; block = $Block; state = $State; start = $script:switchAttemptStart; end = [DateTime]::UtcNow; result = 'refused' }) }
+        }
+        # r6 (c), the A6 rule: a retry may not START after the budget minus its maximum jitter (40 ms), so no attempt starts past the budget
+        if (-not (Test-HeavySlotAbRetryMayStart -Now ([DateTime]::UtcNow) -GiveUp $giveUp -MaxJitterMs 40)) { break }
+        Start-Sleep -Milliseconds (10 + $jitter.Next(0, 30))
+        # r9 B3: the sleep is a request, not a bound (the host may resume this thread late). The prediction above is made BEFORE the sleep, so
+        # the clock is read again AFTER it: an attempt whose start is already past the shared deadline is never made.
+        if (-not (Test-HeavySlotAbRetryMayStart -Now ([DateTime]::UtcNow) -GiveUp $giveUp -MaxJitterMs 0)) { break }
+    }
+    throw $lastError
+}
+
+function Write-SwitchAttempts {
+    # test seam: the ONLY write of -SwitchAttemptsFile, made once, after the window verdict is fixed and the switch is reverted, so no
+    # diagnostic I/O can move a stamp, a poll or a verdict. One line per attempt: block, due reading (dueTicks = the same reading in exact
+    # ticks since the window start, both null when no block was chosen), start, end, result. A failed write is swallowed.
+    if ($null -eq $script:switchAttempts -or $script:switchAttempts.Count -eq 0) { return }
     try {
-        while ($true) {
-            $dueRead = $null
-            if ($State -cne 'REVERTED' -and $Block -ge 0 -and $script:blockSec -gt 0) {
-                $dueRead = [DateTime]::UtcNow
-                $dueNow = [int][Math]::Floor(($dueRead - $script:windowStart).TotalSeconds / $script:blockSec)
-                if ($dueNow -gt $Block) { $Block = $dueNow; $State = if ($Block % 2 -eq 0) { 'A' } else { 'B' }; $Count = if ($State -ceq 'B') { 2 } else { 1 } }
-            }
-            $script:appliedBlock = $Block; $script:appliedState = $State; $script:appliedCount = $Count
-            $script:switchAttemptStart = [DateTime]::UtcNow    # the start of the attempt that finally lands is the block's real start (adversary r4 A1)
-            try {
-                Write-AtomicText $SwitchPath (New-SwitchText $State $Count $Block)
-                if ($null -ne $attempts) { $attempts.Add(@{ due = $dueRead; block = $Block; state = $State; start = $script:switchAttemptStart; refused = $null }) }
-                return
-            }
-            catch {
-                $lastError = $_
-                if ($null -ne $attempts) { $attempts.Add(@{ due = $dueRead; block = $Block; state = $State; start = $script:switchAttemptStart; refused = [DateTime]::UtcNow }) }
-            }
-            # r6 (c), the A6 rule: a retry may not START after the budget minus its maximum jitter (40 ms), so no attempt starts past the budget
-            if (-not (Test-HeavySlotAbRetryMayStart -Now ([DateTime]::UtcNow) -GiveUp $giveUp -MaxJitterMs 40)) { break }
-            Start-Sleep -Milliseconds (10 + $jitter.Next(0, 30))
-            # r9 B3: the sleep is a request, not a bound (the host may resume this thread late). The prediction above is made BEFORE the sleep, so
-            # the clock is read again AFTER it: an attempt whose start is already past the shared deadline is never made.
-            if (-not (Test-HeavySlotAbRetryMayStart -Now ([DateTime]::UtcNow) -GiveUp $giveUp -MaxJitterMs 0)) { break }
+        $lines = foreach ($a in $script:switchAttempts) {
+            [ordered]@{
+                block = $a.block; state = $a.state
+                dueUtc = $(if ($null -ne $a.due) { Get-IsoUtc $a.due } else { $null })
+                dueTicks = $(if ($null -ne $a.due) { ($a.due - $script:windowStart).Ticks } else { $null })
+                startUtc = (Get-IsoUtc $a.start); endUtc = (Get-IsoUtc $a.end); result = $a.result
+            } | ConvertTo-Json -Compress
         }
-        throw $lastError
+        Write-HeavySlotAbFile -Path $SwitchAttemptsFile -Text ((@($lines) -join "`n") + "`n") -Append
     }
-    finally {
-        if ($null -ne $attempts -and $attempts.Count -gt 0) {
-            # a failed diagnostic write is swallowed: it changes no verdict, exit code or receipt
-            try {
-                $lines = foreach ($a in $attempts) {
-                    [ordered]@{
-                        dueUtc = $(if ($null -ne $a.due) { Get-IsoUtc $a.due } else { $null }); block = $a.block; state = $a.state
-                        startUtc = (Get-IsoUtc $a.start); refusedUtc = $(if ($null -ne $a.refused) { Get-IsoUtc $a.refused } else { $null })
-                    } | ConvertTo-Json -Compress
-                }
-                Write-HeavySlotAbFile -Path $SwitchAttemptsFile -Text ((@($lines) -join "`n") + "`n") -Append
-            }
-            catch { }
-        }
-    }
+    catch { }
 }
 
 function Get-FullPathSafe([string]$p) { try { return (Resolve-HeavySlotAbRealPath $p) } catch { return $p } }
@@ -808,6 +810,7 @@ finally {
     }
     if ($final -and -not $receiptFailed) { Write-Output ("AB_{0} reason={1}" -f $(if ($final.state -eq 'DONE') { 'DONE' } else { 'ABORT' }), $final.reason) }
     elseif ($final -and $final.state -ne 'DONE') { Write-Output ("AB_ABORT reason={0}" -f $final.reason) }
+    Write-SwitchAttempts     # every way out that made an attempt passes here (an `exit` in the window try runs this finally)
     if ($mutex) { try { $mutex.ReleaseMutex() } catch { }; $mutex.Dispose() }
     if ($script:switchLock) { $script:switchLock.Dispose() }
     if ($script:windowLock) { $script:windowLock.Dispose() }

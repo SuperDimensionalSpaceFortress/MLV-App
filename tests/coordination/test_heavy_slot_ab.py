@@ -1152,29 +1152,44 @@ def test_r2_A2_the_blocks_log_is_the_state_really_applied_when_the_host_is_slow(
     try:
         # 21.6 s window, 4.2 s blocks, every poll stalls 5 s, longer than a block: block 1 was SCHEDULED before the poll of block 0 that
         # it is APPLIED after, so a log that copies the schedule is red. Each row is built 0.2 s after its switch write returned.
-        proc = w.start(0.006, 0.07, ["-ProbeDelaySeconds", "5.0", "-PostSwitchDelaySeconds", "0.2"])
+        attempts_file = w.root / "attempts.jsonl"
+        proc = w.start(0.006, 0.07, ["-ProbeDelaySeconds", "5.0", "-PostSwitchDelaySeconds", "0.2", "-SwitchAttemptsFile", str(attempts_file)])
         assert proc.wait(timeout=120) == 0, w.text()
         rows = w.blocks()
         assert len(rows) >= 3, rows
-        _assert_applied_log(rows, w.samples(), 4.2)
+        _assert_applied_log(rows, w.samples(), 4.2, _switch_attempts(attempts_file))
     finally:
         w.close()
 
 
-def _assert_blocks_fit_their_stamps(rows, block_s):
-    """Every row holds the block due when it was stamped. The due block is read just before the stamp, in the adjacent statements, so no row
-    is ahead of its stamp; the lower bound allows a single edge between the two (a stall of a whole block right there)."""
+def _landed(attempts, block):
+    """The one attempt of the window that landed `block` (the revert that ends the window is not a block)."""
+    hits = [a for a in attempts if a["result"] == "landed" and a["state"] != "REVERTED" and a["block"] == block]
+    assert len(hits) == 1, ("one landed attempt per block row", block, attempts)
+    return hits[0]
+
+
+def _due_block(attempt, block_s):
+    """The block that was due at the attempt's DUE reading: whole 100 ns ticks, so a reading on an edge is judged exactly."""
+    return attempt["dueTicks"] // round(block_s * 10_000_000)
+
+
+def _assert_blocks_fit_their_stamps(rows, block_s, attempts):
+    """Every row holds the block of the DUE reading of the attempt that landed it, exactly (the driver's own record: a pause between that
+    reading and the stamp is the host's right), and no row is ahead of its own stamp (CLOCK_STEP covers a clock stepped back)."""
     start = _parse_iso(rows[0]["windowStartUtc"])
     idx = lambda t: int((t - start).total_seconds() // block_s)
     for r in rows:
         applied = _parse_iso(r["startUtc"])
-        assert idx(applied) - 1 <= r["block"] <= idx(applied + CLOCK_STEP), f"block {r['block']} was applied when block {idx(applied)} was due: {r}"
+        due = _due_block(_landed(attempts, r["block"]), block_s)
+        assert r["block"] == due, f"block {r['block']} was applied when block {due} was due: {r}"
+        assert r["block"] <= idx(applied + CLOCK_STEP), f"block {r['block']} is ahead of its own stamp: {r}"
         assert r["state"] == "AB"[r["block"] % 2] and r["count"] == 1 + r["block"] % 2, r
     assert [r["block"] for r in rows] == sorted({r["block"] for r in rows}), rows
 
 
-def _assert_applied_log(rows, samples, block_s):
-    _assert_blocks_fit_their_stamps(rows, block_s)
+def _assert_applied_log(rows, samples, block_s, attempts):
+    _assert_blocks_fit_their_stamps(rows, block_s, attempts)
     start = _parse_iso(rows[0]["windowStartUtc"])
     for r in rows:
         assert _in_order(_parse_iso(r["startUtc"]), _parse_iso(r["switchWrittenUtc"])), f"startUtc was stamped after the switch was written: {r}"
@@ -1184,10 +1199,10 @@ def _assert_applied_log(rows, samples, block_s):
         # the next state cannot have been applied before the last poll of the one before it, and it is the block due after that poll
         assert _in_order(max(polled), _parse_iso(r["startUtc"])), f"startUtc predates a poll that still ran under block {prev['block']}: {r}"
         assert r["block"] >= int((max(polled) - CLOCK_STEP - start).total_seconds() // block_s), r
-    # a log that copies the schedule passes every order check above if the polls stall long enough; a real one is never on schedule in every
-    # later row (a row differs when it is more than the millisecond cut away from window start + block * block length)
-    assert any(abs(_parse_iso(r["startUtc"]) - start - timedelta(seconds=r["block"] * block_s)) > MS for r in rows[1:]), (
-        "every later block's startUtc is its scheduled start: the log copies the schedule", rows)
+    # a log that copies the schedule passes every order check above if the polls stall long enough. The driver's record says when each landed
+    # attempt started, and the row must say the same, to the stored precision: a real start in a scheduled millisecond is as good as any.
+    assert [r["startUtc"] for r in rows] == [_landed(attempts, r["block"])["startUtc"] for r in rows], (
+        "a startUtc is not the start of its landed attempt (a log that copies the schedule, or a stamp taken elsewhere)", rows, attempts)
 
 
 def test_r2_A2_the_evaluator_attributes_by_when_a_block_was_applied_not_by_the_schedule(tmp_path):
@@ -1663,7 +1678,15 @@ def _switch_attempts(path: Path) -> list:
 
 
 def _refusals(attempts: list) -> list:
-    return [_parse_iso(a["refusedUtc"]) for a in attempts if a["refusedUtc"]]
+    return [_parse_iso(a["endUtc"]) for a in attempts if a["result"] == "refused"]
+
+
+def _assert_row_is_the_landed_attempt(row, attempts, released):
+    """A row's startUtc is the start of the attempt that LANDED, to the stored precision, and not a start from before the holder let go."""
+    landed = _landed(attempts, row["block"])
+    assert row["startUtc"] == landed["startUtc"], f"startUtc {row['startUtc']} is not the start of the landed attempt {landed}: {row}"
+    assert _parse_iso(row["startUtc"]) >= released - timedelta(milliseconds=150), (
+        f"startUtc {row['startUtc']} predates the release {released}: tickets run under A would be attributed to B")
 
 
 def _assert_landed_after_refusals(row, refusals):
@@ -1675,24 +1698,26 @@ def _assert_landed_after_refusals(row, refusals):
 
 
 def _assert_landed_blocks(rows, attempts, block_s):
-    """Each row holds the block that was due when the attempt that landed it READ the clock (not when it was stamped: a pause between the
-    two is the host's right), and that reading is later than every attempt refused before it."""
-    start = _parse_iso(rows[0]["windowStartUtc"])
-    idx = lambda t: int((t - start).total_seconds() // block_s)
+    """Each row holds the block that was due, exactly, when the attempt that landed it READ the clock (not when it was stamped: a pause
+    between the two is the host's right), and that reading is later than every attempt refused before it."""
     for r in rows:
-        hits = [i for i, a in enumerate(attempts) if a["refusedUtc"] is None and a["state"] != "REVERTED" and a["block"] == r["block"]]
+        hits = [i for i, a in enumerate(attempts) if a["result"] == "landed" and a["state"] != "REVERTED" and a["block"] == r["block"]]
         assert len(hits) == 1 and attempts[hits[0]]["dueUtc"], ("one landed attempt with a due reading per row", r, attempts)
         due = _parse_iso(attempts[hits[0]]["dueUtc"])
-        assert idx(due - CLOCK_STEP) <= r["block"] <= idx(due + CLOCK_STEP), f"block {r['block']} landed when block {idx(due)} was due: {r}"
+        block = _due_block(attempts[hits[0]], block_s)
+        assert r["block"] == block, f"block {r['block']} landed when block {block} was due: {r}"
         refused = _refusals(attempts[:hits[0]])
         assert not refused or _in_order(refused[-1], due), f"the due reading {due} predates an attempt refused at {refused[-1]}: {r}"
         assert r["state"] == "AB"[r["block"] % 2] and r["count"] == 1 + r["block"] % 2, r
     assert [r["block"] for r in rows] == sorted({r["block"] for r in rows}), rows
 
 
-def _attempt(block, due_s, refused_s=None):
+def _attempt(block, due_s, refused_s=None, start_s=None):
+    """One made line of -SwitchAttemptsFile, its instants in seconds from the window start."""
     at = lambda s: iso(T0 + timedelta(seconds=s))
-    return {"dueUtc": at(due_s), "block": block, "state": "AB"[block % 2], "startUtc": at(due_s), "refusedUtc": None if refused_s is None else at(refused_s)}
+    start = due_s if start_s is None else start_s
+    return {"block": block, "state": "AB"[block % 2], "dueUtc": at(due_s), "dueTicks": round(due_s * 10_000_000), "startUtc": at(start),
+            "endUtc": at(start if refused_s is None else refused_s), "result": "landed" if refused_s is None else "refused"}
 
 
 def test_the_landed_block_oracle_judges_the_due_reading_not_the_attempt_stamp():
@@ -1715,7 +1740,8 @@ def _log_row(block, applied_s, written_s=None):
 def test_applied_stamp_oracles_reject_a_stale_arm_and_a_refused_attempts_stamp():
     at = lambda s: T0 + timedelta(seconds=s)
     with pytest.raises(AssertionError, match="was applied when"):    # block 1 applied at +4.81 s, when block 4 was due
-        _assert_blocks_fit_their_stamps([_log_row(0, 0.01), _log_row(1, 4.81), _log_row(6, 7.41)], 1.2)
+        _assert_blocks_fit_their_stamps([_log_row(0, 0.01), _log_row(1, 4.81), _log_row(6, 7.41)], 1.2,
+                                        [_attempt(0, 0.01), _attempt(1, 4.81), _attempt(6, 7.41)])
     with pytest.raises(AssertionError, match="predates an attempt refused"):    # +6.70 s is the start of a retry loop still refused at +7.70 s
         _assert_landed_after_refusals(_log_row(1, 6.70, 7.725), [at(6.71), at(7.21), at(7.70)])
     assert _assert_landed_after_refusals(_log_row(3, 3.70), [at(1.90), at(1.94), at(3.66)]) == at(3.66)
@@ -1724,14 +1750,15 @@ def test_applied_stamp_oracles_reject_a_stale_arm_and_a_refused_attempts_stamp()
 def test_applied_stamp_oracle_accepts_one_start_in_the_same_millisecond_as_the_schedule():
     rows = [_log_row(0, 0.01), _log_row(2, 2.4), _log_row(4, 4.81)]
     samples = [{"block": 0, "utc": iso(T0 + timedelta(seconds=2.23))}, {"block": 2, "utc": iso(T0 + timedelta(seconds=4.62))}]
-    _assert_applied_log(rows, samples, 1.2)
+    _assert_applied_log(rows, samples, 1.2, [_attempt(0, 0.01), _attempt(2, 2.4), _attempt(4, 4.81)])
 
 
 def test_a_clock_step_back_of_a_few_ms_does_not_fail_an_in_order_write():
     # sol r1 B1: the host may step its UTC clock back (time sync) between two stamps of an in-order write. 2 ms of it, at each order check.
     rows = [_log_row(0, 0.010, 0.008), _log_row(1, 2.400, 2.410), _log_row(2, 3.000, 3.010)]    # row 0: written reads before start
     samples = [{"block": 0, "utc": iso(T0 + timedelta(seconds=2.402))}, {"block": 1, "utc": iso(T0 + timedelta(seconds=2.900))}]    # poll after next start
-    _assert_applied_log(rows, samples, 1.2)
+    record = [_attempt(0, 0.009, start_s=0.010), _attempt(1, 2.399, start_s=2.400), _attempt(2, 2.999, start_s=3.000)]
+    _assert_applied_log(rows, samples, 1.2, record)
     _assert_landed_after_refusals(_log_row(1, 3.050, 3.055), [T0 + timedelta(seconds=3.052)])    # refusal reads after the landing's start
 
 
@@ -1739,17 +1766,95 @@ def test_a_log_that_copies_the_schedule_is_red_however_long_a_poll_stalls():
     # sol r1 B2: blocks 0, 2, 4 of 4.2 s, startUtc copied from the schedule; a 3.7 s stall after each poll's stamp keeps every order check true.
     rows = [_log_row(0, 0.0, 0.030), _log_row(2, 8.4, 8.970), _log_row(4, 16.8, 17.920)]
     samples = [{"block": 0, "utc": iso(T0 + timedelta(seconds=5.230))}, {"block": 2, "utc": iso(T0 + timedelta(seconds=14.170))}]
+    record = [_attempt(0, 0.020, start_s=0.030), _attempt(2, 8.500, start_s=8.960), _attempt(4, 16.900, start_s=17.910)]
     with pytest.raises(AssertionError, match="copies the schedule"):
-        _assert_applied_log(rows, samples, 4.2)
+        _assert_applied_log(rows, samples, 4.2, record)
+
+
+def test_the_applied_stamp_oracles_judge_by_the_drivers_record_not_by_a_distance_in_time():
+    # sol r4 INV-1, 4.2 s blocks: block 2 was due when read at 12.599, and the thread stalled until 16.803 before it stamped the attempt
+    _assert_blocks_fit_their_stamps([_log_row(2, 16.803)], 4.2, [_attempt(2, 12.599, start_s=16.803)])
+    # sol r4 INV-1: genuine starts that fall in the scheduled milliseconds are starts like any other
+    rows = [_log_row(0, 0.020, 0.030), _log_row(2, 8.400, 8.410), _log_row(4, 16.800, 16.810)]
+    samples = [{"block": 0, "utc": iso(T0 + timedelta(seconds=5.230))}, {"block": 2, "utc": iso(T0 + timedelta(seconds=13.620))}]
+    _assert_applied_log(rows, samples, 4.2, [_attempt(0, 0.020), _attempt(2, 8.400), _attempt(4, 16.800)])
+    # sol r4 INV-2, 0.6 s blocks: a stale block 20 that landed when block 21 was due, 35 ms past the edge
+    stale = [_attempt(20, 12.550, 12.575), _attempt(20, 12.635)]
+    with pytest.raises(AssertionError, match="landed when block 21"):
+        _assert_landed_blocks([_log_row(20, 12.635, 12.645)], stale, 0.6)
+    with pytest.raises(AssertionError, match="was applied when block 21"):
+        _assert_blocks_fit_their_stamps([_log_row(20, 12.635, 12.645)], 0.6, stale)
+    # sol r4 INV-2: block 21 read due at 12.601, then the clock stepped back 3 ms before the attempt was stamped at 12.598
+    stepped = [_attempt(21, 12.601, start_s=12.598)]
+    _assert_landed_blocks([_log_row(21, 12.598, 12.610)], stepped, 0.6)
+    _assert_blocks_fit_their_stamps([_log_row(21, 12.598, 12.610)], 0.6, stepped)
+    # sol r4 INV-2: the holder lets go at 14.200; the last refused attempt started at 13.970, the one that landed at 14.205
+    released = T0 + timedelta(seconds=14.200)
+    retried = [_attempt(1, 13.969, 13.974, start_s=13.970), _attempt(1, 14.205)]
+    with pytest.raises(AssertionError, match="is not the start of the landed attempt"):
+        _assert_row_is_the_landed_attempt(_log_row(1, 13.970, 14.270), retried, released)
+    with pytest.raises(AssertionError, match="predates the release"):
+        _assert_row_is_the_landed_attempt(_log_row(1, 13.970, 14.270), [_attempt(1, 13.970)], released)
+    _assert_row_is_the_landed_attempt(_log_row(1, 14.205, 14.270), retried, released)
+
+
+# A stand-in for the module's writer, appended to a COPY of the module: a write of the attempts file blocks for 2 s. What the window looks
+# like when the write begins is noted first, and the memory probe turns healthy while it blocks (a dip that ends during the write).
+_BLOCKING_ATTEMPTS_WRITER = r"""
+$script:realWriter = ${function:Write-HeavySlotAbFile}
+function Write-HeavySlotAbFile {
+    param([string]$Path, [string]$Text, [switch]$Append)
+    if ($Path -like '*attempts.jsonl') {
+        $dir = Split-Path -Parent $Path
+        $samples = Join-Path $dir 'window\ab-samples.jsonl'
+        $seen = @{ utc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ'); samples = $(if (Test-Path $samples) { @(Get-Content $samples).Count } else { 0 })
+                   receipt = (Test-Path (Join-Path $dir 'window\ab-receipt.json')); state = (Get-Content (Join-Path $dir 'switch.json') -Raw | ConvertFrom-Json).state }
+        [IO.File]::AppendAllText((Join-Path $dir 'writer.jsonl'), (($seen | ConvertTo-Json -Compress) + "`n"))
+        Start-Sleep -Seconds 2
+        [IO.File]::WriteAllText((Join-Path $dir 'memory.json'), '{"freeCommitGB": 70, "freePhysGB": 60}')
+    }
+    & $script:realWriter -Path $Path -Text $Text -Append:$Append
+}
+Export-ModuleMember -Function Write-HeavySlotAbFile
+"""
+
+
+def test_an_attempts_writer_that_blocks_changes_no_stamp_no_poll_and_no_verdict(tmp_path, me):
+    # sol r4 INV-3: the write sat inside Set-Switch, so a slow disk moved switchWrittenUtc and the first poll past a short memory dip, and
+    # an abort became DONE. Low memory is there from the start and ends only while the writer blocks: the verdict must be the abort.
+    w = World(tmp_path, "slowwriter", me)
+    try:
+        standin = w.root / "standin"
+        standin.mkdir()
+        shutil.copyfile(DRIVER, standin / DRIVER.name)
+        (standin / MODULE.name).write_text(MODULE.read_text(encoding="ascii") + _BLOCKING_ATTEMPTS_WRITER, encoding="ascii")
+        w.set_memory(70.0, 1.0)    # physical memory under the floor; free commit stays above the preflight floor
+        attempts_file = w.root / "attempts.jsonl"
+        args = w.args(0.01, 0.07, ["-SwitchAttemptsFile", str(attempts_file)])
+        args = [str(standin / DRIVER.name) if a == str(DRIVER) else a for a in args]
+        out = subprocess.run(args, capture_output=True, text=True, timeout=120)
+        assert out.returncode == 3, (out.returncode, out.stdout, out.stderr)
+        assert w.receipt()["reason"].startswith("low-memory"), (w.receipt(), out.stdout)
+        calls = [json.loads(line) for line in (w.root / "writer.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert len(calls) == 1, ("the attempts file is written once, as the driver ends", calls)
+        assert calls[0]["receipt"] is True and calls[0]["state"] == "REVERTED", ("written before the verdict and the revert", calls)
+        assert calls[0]["samples"] == len(w.samples()) == 2, ("a poll ran after the write", calls, w.samples())
+        assert all(_in_order(_parse_iso(r["switchWrittenUtc"]), _parse_iso(calls[0]["utc"])) for r in w.blocks()), (w.blocks(), calls)
+        assert [a["result"] for a in _switch_attempts(attempts_file)] == ["landed", "landed"], _switch_attempts(attempts_file)
+    finally:
+        w.close()
 
 
 def test_the_attempts_seam_writes_once_after_the_retry_loop_and_never_changes_its_outcome(tmp_path):
     # sol r1 B4: a diagnostic inside the retry loop can block (an undrained pipe) past the budget and turn a success into a give-up. Set-Switch
-    # is cut out of the driver; a diagnostic (a stderr line, the seam's file write, which then throws) is swept from 0 to twice the 1 s budget.
+    # and its attempts writer are cut out of the driver; a diagnostic (a stderr line, the seam's file write, which then throws) is swept from
+    # 0 to twice the 1 s budget. sol r4: the module's retry rule is replaced by a count of writes, so no expected number rests on a live clock.
     delays = range(0, 2001, 250)
     out = _driver_cut(tmp_path, "\n".join([
         ". ([scriptblock]::Create((Get-DriverFunction 'Set-Switch')))",
+        ". ([scriptblock]::Create((Get-DriverFunction 'Write-SwitchAttempts')))",
         ". ([scriptblock]::Create((Get-DriverFunction 'Get-IsoUtc')))",
+        "function Test-HeavySlotAbRetryMayStart([DateTime]$Now, [DateTime]$GiveUp, [double]$MaxJitterMs) { return $script:writes -lt 8 }",
         "Add-Type -TypeDefinition 'public class SlowWriter : System.IO.TextWriter { public static int Ms; public override System.Text.Encoding Encoding { get { return System.Text.Encoding.UTF8; } } public override void WriteLine(string s) { System.Threading.Thread.Sleep(Ms); } }'",
         "[Console]::SetError([SlowWriter]::new())",
         "$inv = [Globalization.CultureInfo]::InvariantCulture",
@@ -1763,9 +1868,10 @@ def test_the_attempts_seam_writes_once_after_the_retry_loop_and_never_changes_it
         "foreach ($d in " + ", ".join(str(d) for d in delays) + ") {",
         "    $script:delay = $d; [SlowWriter]::Ms = $d",
         "    foreach ($n in 3, 100000) {",
-        "        $script:refuse = $n; $script:writes = 0; $script:seam = ''",
+        "        $script:refuse = $n; $script:writes = 0; $script:seam = ''; $script:switchAttempts = New-Object System.Collections.Generic.List[object]",
         "        try { Set-Switch 'REVERTED' 1 -1; $r = 'returned' } catch { $r = 'threw ' + $_.Exception.Message }",
-        "        Write-Output ('{0}|{1}|{2}' -f $r, $script:writes, $script:seam)",
+        "        $inside = $script:seam; Write-SwitchAttempts",
+        "        Write-Output ('{0}|{1}|{2}|{3}' -f $r, $script:writes, $inside, $script:seam)",
         "    }",
         "}",
     ]))
@@ -1773,10 +1879,11 @@ def test_the_attempts_seam_writes_once_after_the_retry_loop_and_never_changes_it
     lines = out.stdout.strip().splitlines()
     assert len(lines) == 2 * len(delays), out.stdout + out.stderr
     for delay, won, lost in zip(delays, lines[::2], lines[1::2]):
-        assert won == "returned|4|[4 writes, 4 rows]", (delay, out.stdout, out.stderr)
+        assert won == "returned|4||[4 writes, 4 rows]", (delay, out.stdout, out.stderr)    # nothing is written inside Set-Switch
         # given up: the switch write's own error comes out, and the one diagnostic write comes after the last attempt, with one row per attempt
-        result, writes, seam = lost.split("|")
-        assert result == "threw a reader holds the switch" and seam == f"[{writes} writes, {writes} rows]", (delay, out.stdout, out.stderr)
+        result, writes, inside, seam = lost.split("|")
+        assert result == "threw a reader holds the switch" and writes == "8" and inside == "", (delay, out.stdout, out.stderr)
+        assert seam == f"[{writes} writes, {writes} rows]", (delay, out.stdout, out.stderr)
 
 
 def test_r4b_A1_a_blocks_start_is_the_attempt_that_landed_not_the_start_of_a_retry_loop(tmp_path, me):
@@ -1798,11 +1905,13 @@ def test_r4b_A1_a_blocks_start_is_the_attempt_that_landed_not_the_start_of_a_ret
         holder.close()
         holder = None
         assert proc.wait(timeout=120) == 0, w.text()
-        refusals = _refusals(_switch_attempts(attempts_file))
+        attempts = _switch_attempts(attempts_file)
+        refusals = _refusals(attempts)
         during = [t for t in refusals if _in_order(opened, t) and _in_order(t, closed)]
         assert len(during) >= 3, ("no retry loop was really running during the hold", opened, closed, refusals)
         row = next(r for r in w.blocks() if r["block"] > held["block"])
         _assert_landed_after_refusals(row, refusals)
+        _assert_row_is_the_landed_attempt(row, attempts, closed)
     finally:
         if holder:
             holder.close()
@@ -2109,12 +2218,13 @@ def test_r5_A8_a_retry_that_outlasts_block_edges_lands_the_block_due_now_not_an_
         assert row["block"] >= idx(refused - MS), f"block {row['block']} was applied after block {idx(refused)} was due: {row}"
         _assert_landed_blocks(rows, attempts, 0.6)
         # the block due at the reading the landing attempt chose it from: a later stamp is no guess of it (a pause between is the host's right)
-        read_at = {a["block"]: _parse_iso(a["dueUtc"]) for a in attempts if a["refusedUtc"] is None and a["dueUtc"]}
+        read_at = {a["block"]: _due_block(a, 0.6) for a in attempts if a["result"] == "landed" and a["dueUtc"]}
         for r in rows:
             start = _parse_iso(r["startUtc"])
             due = read_at[r["block"]]
-            assert r["block"] <= idx(start + MS), f"block {r['block']} was applied when block {idx(start)} was due: {r}"
-            assert idx(due - CLOCK_STEP) <= r["block"], f"block {r['block']} is obsolete: block {idx(due)} was due: {r}"
+            assert r["block"] <= idx(start + CLOCK_STEP), f"block {r['block']} was applied when block {idx(start)} was due: {r}"
+            assert due <= r["block"], f"block {r['block']} is obsolete: block {due} was due: {r}"
+            assert r["block"] == due, f"block {r['block']} is not the block {due} of its due reading: {r}"
             assert r["state"] == "AB"[r["block"] % 2] and r["count"] == 1 + r["block"] % 2, r
         assert [r["block"] for r in rows] == sorted({r["block"] for r in rows}), rows
     finally:
