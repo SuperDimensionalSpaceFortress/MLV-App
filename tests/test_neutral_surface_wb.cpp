@@ -31,7 +31,7 @@ static void fillRect(std::vector<float>& buf, int w, int x0, int y0, int x1, int
 
 static void testGymConcreteWithOrangeCourt() {
     const int w = 120, h = 80;
-    // Upper half: slightly warm concrete wall (like Australia Dec 2026 shoot)
+    // Upper half: slightly warm concrete wall (as in an indoor sports hall)
     auto buf = makeFrame(w, h, 0.56f, 0.50f, 0.43f);
     // Bottom 45%: saturated orange basketball court
     fillRect(buf, w, 0, 44, w, h, 0.85f, 0.32f, 0.14f);

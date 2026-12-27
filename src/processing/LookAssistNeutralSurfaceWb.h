@@ -33,11 +33,14 @@ inline const char* neutralWbDecisionReason(NeutralWbDecision d) {
 
 // Why a clip ended as PreservedLowNeutralCoverage, measured on the clip itself. Only LittleNeutralSurface may take a
 // session anchor: in every other case the anchor would recolour a clip that another guard protects.
+// A clip that shows only paint-like tiles counts as LittleNeutralSurface although by colour alone a deep red light and an
+// orange court are the same thing: whoever wires this solver into the app has to settle that case first.
 enum class LowCoverageCause {
     NotLowCoverage,         // the decision is another one
     LittleNeutralSurface,   // ordinary light or painted surfaces (an orange court), just too little wall
-    SkinTones,              // skin fills a large enough part of what the clip shows
-    LightOutsideLimits,     // the clip's own light is outside minEstimatedKelvin..maxEstimatedKelvin
+    SkinTones,              // skin fills a large enough part of what the clip shows; at half of it, whatever the wall share
+    LightOutsideLimits,     // the clip's own light, or that of enough of its tiles, is outside the Kelvin limits
+    MixedLight,             // the tiles that show light do not agree on its colour
     NoUsableEstimate        // too dark or too bright to measure any light
 };
 
@@ -45,6 +48,7 @@ inline const char* lowCoverageReason(LowCoverageCause c) {
     switch (c) {
         case LowCoverageCause::SkinTones:            return "low-neutral-coverage-skin";
         case LowCoverageCause::LightOutsideLimits:   return "low-neutral-coverage-creative-light";
+        case LowCoverageCause::MixedLight:           return "low-neutral-coverage-mixed-light";
         case LowCoverageCause::NoUsableEstimate:     return "low-neutral-coverage-no-light-estimate";
         case LowCoverageCause::LittleNeutralSurface:
         case LowCoverageCause::NotLowCoverage:       break;
@@ -98,8 +102,8 @@ struct NeutralWbResult {
     float meanNeutralR = 0.0f;
     float meanNeutralG = 0.0f;
     float meanNeutralB = 0.0f;
-    int qualifyingTiles = 0;
-    int totalTiles = 0;
+    int64_t qualifyingTiles = 0;
+    int64_t totalTiles = 0;
 
     const char* reason() const {
         return decision == NeutralWbDecision::PreservedLowNeutralCoverage
@@ -176,10 +180,33 @@ inline bool isPaintNotLight(const NeutralWbTile& t) {
         && t.meanG * t.meanG < t.meanR * t.meanB;
 }
 
+// Tile-to-tile chromaticity spread. The one measure of mixed light, for the wall tiles of the direct lock and for every tile
+// that shows light when there is too little wall. Compared with NeutralWbConfig::maxSpread. `tiles` must not be empty.
+inline float chromaticitySpread(const std::vector<NeutralWbTile>& tiles) {
+    double sumCr = 0.0, sumCb = 0.0, varCr = 0.0, varCb = 0.0;
+    std::vector<float> chromR, chromB;
+    for (const auto& t : tiles) {
+        const float s = std::max(t.meanR + t.meanG + t.meanB, 1e-5f);
+        chromR.push_back(t.meanR / s);
+        chromB.push_back(t.meanB / s);
+        sumCr += chromR.back();
+        sumCb += chromB.back();
+    }
+    const float meanCr = static_cast<float>(sumCr / tiles.size());
+    const float meanCb = static_cast<float>(sumCb / tiles.size());
+    for (size_t i = 0; i < tiles.size(); ++i) {
+        const double dr = chromR[i] - meanCr;
+        const double db = chromB[i] - meanCb;
+        varCr += dr * dr;
+        varCb += db * db;
+    }
+    return std::sqrt(static_cast<float>((varCr + varCb) / tiles.size()));
+}
+
 inline NeutralWbResult finalizeFromRgb(
     float nr, float ng, float nb,
     float coverage, float spread,
-    int qualTiles, int totalTiles,
+    int64_t qualTiles, int64_t totalTiles,
     const NeutralWbConfig& cfg,
     NeutralWbDecision applyKind)
 {
@@ -212,33 +239,42 @@ inline NeutralWbResult finalizeFromRgb(
 }
 
 // Says why a clip has too few neutral tiles. `visible` holds the tiles in the luma range plus every skin-like tile.
-// minCoverage is the one share used throughout: of the frame that must be visible, and of the visible part that must be skin.
-// ownKelvin is set when the clip shows any light colour.
+// minCoverage is the one share used throughout: of the frame that must be visible, and of the visible part that must be skin
+// or show light outside the Kelvin limits. The median alone is not enough: candlelight beside a blue-hour window has an
+// ordinary median that no tile shows. ownKelvin (from that median) and spread are set when the clip shows any light colour.
 inline LowCoverageCause explainLowCoverage(
     const std::vector<NeutralWbTile>& visible,
-    int totalTiles,
+    int64_t totalTiles,
     const NeutralWbConfig& cfg,
-    float& ownKelvin)
+    float& ownKelvin,
+    float& spread)
 {
     if (visible.empty()
         || static_cast<float>(visible.size()) / static_cast<float>(totalTiles) < cfg.minCoverage) {
         return LowCoverageCause::NoUsableEstimate;
     }
 
+    const auto outsideLimits = [&cfg](float k) { return k < cfg.minEstimatedKelvin || k > cfg.maxEstimatedKelvin; };
+    std::vector<NeutralWbTile> light;
     std::vector<float> rs, gs, bs;
-    size_t skinTiles = 0;
+    size_t skinTiles = 0, outsideTiles = 0;
     for (const auto& t : visible) {
         if (t.isSkinLike) ++skinTiles;
         if (isPaintNotLight(t)) continue;
+        if (outsideLimits(estimateOwnLightKelvin(t.meanR, t.meanG, t.meanB))) ++outsideTiles;
+        light.push_back(t);
         rs.push_back(t.meanR);
         gs.push_back(t.meanG);
         bs.push_back(t.meanB);
     }
-    if (!rs.empty()) {
+    if (!light.empty()) {
         ownKelvin = estimateOwnLightKelvin(medianOf(rs), medianOf(gs), medianOf(bs));
-        if (ownKelvin < cfg.minEstimatedKelvin || ownKelvin > cfg.maxEstimatedKelvin) {
+        spread = chromaticitySpread(light);
+        if (outsideLimits(ownKelvin) || (outsideTiles > 0
+            && static_cast<float>(outsideTiles) / static_cast<float>(visible.size()) >= cfg.minCoverage)) {
             return LowCoverageCause::LightOutsideLimits;
         }
+        if (spread > cfg.maxSpread) return LowCoverageCause::MixedLight;
     }
     if (skinTiles > 0
         && static_cast<float>(skinTiles) / static_cast<float>(visible.size()) >= cfg.minCoverage) {
@@ -267,7 +303,7 @@ inline NeutralWbResult solveNeutralSurfaceWbFloat(
         return res;
     }
 
-    const int totalTiles = cfg.gridCols * cfg.gridRows;
+    const int64_t totalTiles = static_cast<int64_t>(cfg.gridCols) * cfg.gridRows;
     res.totalTiles = totalTiles;
 
     std::vector<NeutralWbTile> qualifying;
@@ -275,22 +311,25 @@ inline NeutralWbResult solveNeutralSurfaceWbFloat(
     std::vector<NeutralWbTile> visible;
     visible.reserve(totalTiles);
 
-    for (int ty = 0; ty < cfg.gridRows; ++ty) {
-        const int y0 = (ty * height) / cfg.gridRows;
-        const int y1 = ((ty + 1) * height) / cfg.gridRows;
-        for (int tx = 0; tx < cfg.gridCols; ++tx) {
-            const int x0 = (tx * width) / cfg.gridCols;
-            const int x1 = ((tx + 1) * width) / cfg.gridCols;
+    // 64 bit throughout: tile index times frame size passes INT_MAX from a 50000 pixel side with as many tiles.
+    for (int64_t ty = 0; ty < cfg.gridRows; ++ty) {
+        const int64_t y0 = (ty * height) / cfg.gridRows;
+        const int64_t y1 = ((ty + 1) * height) / cfg.gridRows;
+        for (int64_t tx = 0; tx < cfg.gridCols; ++tx) {
+            const int64_t x0 = (tx * width) / cfg.gridCols;
+            const int64_t x1 = ((tx + 1) * width) / cfg.gridCols;
 
             double sumR = 0.0, sumG = 0.0, sumB = 0.0;
             double sumY = 0.0, sumY2 = 0.0;
-            int count = 0;
-            int skinCount = 0;
+            int64_t count = 0;
+            int64_t skinCount = 0;
+            bool finite = true;
 
-            for (int y = y0; y < y1; ++y) {
+            for (int64_t y = y0; y < y1; ++y) {
                 const size_t rowBase = static_cast<size_t>(y) * static_cast<size_t>(width) * 3u;
-                for (int x = x0; x < x1; ++x) {
+                for (int64_t x = x0; x < x1; ++x) {
                     const size_t idx = rowBase + static_cast<size_t>(x) * 3u;
+                    finite = finite && std::isfinite(rgb[idx]) && std::isfinite(rgb[idx + 1]) && std::isfinite(rgb[idx + 2]);
                     const float r = detail::clampf(rgb[idx + 0], 0.0f, 1.0f);
                     const float g = detail::clampf(rgb[idx + 1], 0.0f, 1.0f);
                     const float b = detail::clampf(rgb[idx + 2], 0.0f, 1.0f);
@@ -307,7 +346,8 @@ inline NeutralWbResult solveNeutralSurfaceWbFloat(
                     ++count;
                 }
             }
-            if (count <= 0) continue;
+            // One sample that is not finite says that the tile was not measured: it is neither visible nor neutral.
+            if (count <= 0 || !finite) continue;
 
             NeutralWbTile tile;
             tile.meanR = static_cast<float>(sumR / count);
@@ -319,7 +359,7 @@ inline NeutralWbResult solveNeutralSurfaceWbFloat(
             const float mx = std::max({tile.meanR, tile.meanG, tile.meanB});
             const float mn = std::min({tile.meanR, tile.meanG, tile.meanB});
             tile.saturation = (mx > 1e-5f) ? ((mx - mn) / mx) : 0.0f;
-            tile.isSkinLike = (skinCount > count / 2);
+            tile.isSkinLike = (skinCount * 2 >= count); // exactly half is skin
 
             const bool okLuma = (tile.meanLuma >= cfg.minLuma && tile.meanLuma <= cfg.maxLuma);
             const bool okSat = (tile.saturation <= cfg.maxSaturation);
@@ -336,46 +376,34 @@ inline NeutralWbResult solveNeutralSurfaceWbFloat(
         }
     }
 
-    res.qualifyingTiles = static_cast<int>(qualifying.size());
+    res.qualifyingTiles = static_cast<int64_t>(qualifying.size());
     res.coverage = static_cast<float>(qualifying.size()) / static_cast<float>(totalTiles);
     if (qualifying.empty() || res.coverage < cfg.minCoverage) {
         res.decision = NeutralWbDecision::PreservedLowNeutralCoverage;
-        res.lowCoverageCause = detail::explainLowCoverage(visible, totalTiles, cfg, res.estimatedKelvin);
+        res.lowCoverageCause = detail::explainLowCoverage(visible, totalTiles, cfg, res.estimatedKelvin, res.illuminantSpread);
         return res;
     }
 
-    // Measure chromaticity uniformity across qualifying tiles (rejects mixed lighting).
-    std::vector<float> chromR, chromB, rs, gs, bs;
-    chromR.reserve(qualifying.size());
-    chromB.reserve(qualifying.size());
+    // A skin close-up beside enough wall is still a skin close-up: no lock when at least half of what the clip shows is skin.
+    const auto skinTiles = std::count_if(visible.begin(), visible.end(), [](const NeutralWbTile& t) { return t.isSkinLike; });
+    if (static_cast<size_t>(skinTiles) * 2u >= visible.size()) {
+        res.decision = NeutralWbDecision::PreservedLowNeutralCoverage;
+        res.lowCoverageCause = LowCoverageCause::SkinTones;
+        return res;
+    }
+
+    std::vector<float> rs, gs, bs;
     rs.reserve(qualifying.size());
     gs.reserve(qualifying.size());
     bs.reserve(qualifying.size());
-
-    double sumCr = 0.0, sumCb = 0.0;
     for (const auto& t : qualifying) {
-        const float s = std::max(t.meanR + t.meanG + t.meanB, 1e-5f);
-        const float cr = t.meanR / s;
-        const float cb = t.meanB / s;
-        chromR.push_back(cr);
-        chromB.push_back(cb);
-        sumCr += cr;
-        sumCb += cb;
         rs.push_back(t.meanR);
         gs.push_back(t.meanG);
         bs.push_back(t.meanB);
     }
 
-    const float meanCr = static_cast<float>(sumCr / qualifying.size());
-    const float meanCb = static_cast<float>(sumCb / qualifying.size());
-    double varCr = 0.0, varCb = 0.0;
-    for (size_t i = 0; i < qualifying.size(); ++i) {
-        const double dr = chromR[i] - meanCr;
-        const double db = chromB[i] - meanCb;
-        varCr += dr * dr;
-        varCb += db * db;
-    }
-    const float spread = std::sqrt(static_cast<float>((varCr + varCb) / qualifying.size()));
+    // Measure chromaticity uniformity across qualifying tiles (rejects mixed lighting).
+    const float spread = detail::chromaticitySpread(qualifying);
     res.illuminantSpread = spread;
 
     if (spread > cfg.maxSpread) {
@@ -404,7 +432,8 @@ inline NeutralWbResult solveNeutralSurfaceWbRgb8(
     const NeutralWbConfig& cfg = NeutralWbConfig())
 {
     NeutralWbResult res;
-    if (!rgb8 || width <= 0 || height <= 0) {
+    // The override comes before the float copy: a frame that is not measured needs no buffer.
+    if (cfg.manualOverride || !rgb8 || width <= 0 || height <= 0) {
         res.decision = cfg.manualOverride
             ? NeutralWbDecision::PreservedManualOverride
             : NeutralWbDecision::PreservedInvalidInput;
@@ -441,7 +470,7 @@ inline SessionNeutralAnchor solveSessionNeutralAnchor(
     const float mg = detail::medianOf(gs);
     const float mb = detail::medianOf(bs);
     const NeutralWbResult solved = detail::finalizeFromRgb(
-        mr, mg, mb, 1.0f, 0.0f, static_cast<int>(rs.size()), static_cast<int>(clipResults.size()),
+        mr, mg, mb, 1.0f, 0.0f, static_cast<int64_t>(rs.size()), static_cast<int64_t>(clipResults.size()),
         cfg, NeutralWbDecision::AppliedSessionAnchor);
     if (!solved.applied) {
         return anchor;
