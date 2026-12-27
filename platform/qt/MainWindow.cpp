@@ -21,6 +21,7 @@
 #include "ExportReceiptClone.h"
 #include "LookAssistLifecyclePolicy.h"
 #include <QScopedValueRollback>
+#include <QScopeGuard>
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/LookAssistRecoveryModel.h"
 #include "../../src/batch/RawLevelsValidator.h"
@@ -2376,6 +2377,14 @@ static QString mlvAppUpdateReleasesUrl()
     return QStringLiteral("https://api.github.com/repos/ilia3101/MLV-App/releases");
 }
 
+// The day is the one on which the answer arrived: a dialog can hold its result back past midnight.
+static void recordUpdateCheck( const QDate &day )
+{
+    auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
+    if( StartupUpdateCheck::recordsDay( day, set.value( "lastUpdateCheck" ).toString(), QDate::currentDate() ) )
+        set.setValue( "lastUpdateCheck", day.toString() );
+}
+
 #define FACTOR_DS       22.5
 #define FACTOR_LS       11.2
 #define FACTOR_LIGHTEN  0.6
@@ -3207,7 +3216,8 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     QString date = set.value( "lastUpdateCheck", QString( "" ) ).toString();
     if( ui->actionAutoCheckForUpdates->isChecked() && date != QDate::currentDate().toString() )
     {
-        QTimer::singleShot( 1000, this, SLOT( updateCheck() ) );
+        m_startupCheck.schedule();
+        armStartupUpdateCheck();
     }
 
     //Temp invisible
@@ -3238,6 +3248,11 @@ MainWindow::~MainWindow()
     // HFR-NATIVE-M16-1457-GUI-PRESENT-CADENCE-1 r2: join the due wake's wait thread and drop its window and native
     // filter first, while every object its callback touches is still alive
     m_playbackDueWake.reset();
+    if( m_pUpdateChecker )
+    {
+        m_pUpdateChecker->cancel();
+        m_pUpdateChecker = nullptr;
+    }
     // LOOK-ASSIST-DYNAMIC-1: stop and join the dynamic Look Assist sampler before tearing down MainWindow/receipts.
     m_dynamicLookAssistSampler.stopAndJoin();
     m_sessionThumbnailLookAssistWorker.shutdown();
@@ -4320,6 +4335,9 @@ void MainWindow::openMlvSet( QStringList list )
 //App shall close -> hammer method, we shot on the main class... for making the app close and killing everything in background
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    // The stop of an audio clip below runs the event loop: no prompt that comes by itself opens over the close.
+    const ClosingHold closing( m_closing, *event );
+
     // Close frees the clip, and that waits on the analysis's barrier borrower. A window-system close stays queued through
     // the pump, but qApp->quit() sends this event directly (Qt 6), so the event is held here on either path.
     if( m_lookAssistPump.sessionOpen() )
@@ -18981,7 +18999,8 @@ ClipInformation *MainWindow::addFileToSession(QString fileName)
 
     //Update App
     listViewSessionUpdate();
-    qApp->processEvents();
+    // Held here and not by the callers: a FileOpen event imports without m_inOpeningProcess, and a nested import clears it.
+    pumpInsideWork( m_workPumping, []() { qApp->processEvents(); } );
     return clipInfo;
 }
 
@@ -28192,8 +28211,8 @@ void MainWindow::clearPresentationForClipOpen( const char *reason )
             m_pScene->setSceneRect( 0, 0, 10, 10 );
         }
         ui->graphicsView->viewport()->update();
-        qApp->processEvents( QEventLoop::ExcludeUserInputEvents
-                           | QEventLoop::ExcludeSocketNotifiers );
+        pumpInsideWork( m_workPumping, []() { qApp->processEvents( QEventLoop::ExcludeUserInputEvents
+                                                                 | QEventLoop::ExcludeSocketNotifiers ); } );
     }
 }
 
@@ -47277,32 +47296,100 @@ void MainWindow::on_lineEditDarkFrameFile_textChanged(const QString &arg1)
 //Check if there is an update availlable
 void MainWindow::on_actionCheckForUpdates_triggered( void )
 {
+    showUpdateDialog( Updater::ChangeLog(), QString() );
+}
+
+void MainWindow::showUpdateDialog( const Updater::ChangeLog &found, const QString &downloadUrl )
+{
+    if( m_startupCheck.dialogOpen() ) return;
+    // Cancel any in-flight automatic startup check so its completion cannot stack a second modal
+    // updater or focus-pixel prompt on top of the manual dialog.
+    if( m_pUpdateChecker )
+    {
+        Updater *checker = m_pUpdateChecker;
+        m_pUpdateChecker = nullptr;
+        checker->cancel();
+        checker->deleteLater();
+    }
+    m_startupCheck.dialogOpened();
     CUpdaterDialog dialog( this, mlvAppUpdateReleasesUrl(), GITVERSION, false );
+    dialog.setFinishedResult( found, downloadUrl );
     dialog.exec();
+    if( m_startupCheck.dialogClosed( dialog.checkSucceeded() ) ) recordUpdateCheck( dialog.answeredOn() );
 
-    auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
-    set.setValue( "lastUpdateCheck", QDate::currentDate().toString() );
+    // After a result that came by itself this check starts by itself too, so it waits like that result, and a manual check
+    // made meanwhile drops it.
+    const quint64 ticket = m_startupCheck.ticket();
+    if( found.empty() ) checkFocusPixelUpdate();
+    else m_promptGates.run( [this, ticket]() { if( ticket == m_startupCheck.ticket() ) checkFocusPixelUpdate(); } );
 
-    checkFocusPixelUpdate();
+    // The dialog superseded a startup check and did not answer in its place. After the focus-pixel prompt, so the two
+    // cannot come up over each other.
+    if( m_startupCheck.owed() ) armStartupUpdateCheck();
+}
+
+void MainWindow::armStartupUpdateCheck( void )
+{
+    const quint64 ticket = m_startupCheck.ticket();
+    QTimer::singleShot( 1000, this, [this, ticket]() {
+        if( m_startupCheck.mayRun( ticket ) ) updateCheck();
+    } );
+}
+
+// Whether a prompt that opens by itself would stop work that is running now: an export with its preparation and its final
+// reopen, an import or a session being opened, one clip being replaced by another, the close of the window, the MAPP run (it
+// disables the window), any dialog, menu or native file dialog, and any wait in an event loop of its own.
+bool MainWindow::automaticPromptWouldInterrupt( void ) const
+{
+    return m_exportInProgress || m_inOpeningProcess || m_workPumping || m_closing || !isEnabled()
+        || QApplication::activeModalWidget() || QApplication::activePopupWidget()
+        || QThread::currentThread()->loopLevel() > 1;
 }
 
 //Autocheck for updates told there is an update
 void MainWindow::updateCheck(void)
 {
-    // The startup timer can fire during a Look Assist analysis, and the check runs an event loop of its own.
-    if( m_lookAssistPump.pumping() )
+    // The preference is read again: it can be switched off between arming and running.
+    if( m_startupCheck.dialogOpen() || !ui->actionAutoCheckForUpdates->isChecked() )
     {
-        m_lookAssistPump.hold( [this]() { updateCheck(); } );
         return;
     }
 
-    Updater *pUpdater = new Updater(this, mlvAppUpdateReleasesUrl(), GITVERSION);
-    if( pUpdater->isUpdateAvailable() ) on_actionCheckForUpdates_triggered();
-    else checkFocusPixelUpdate();
-    delete pUpdater;
+    const quint64 ticket = m_startupCheck.ticket();
+    if( m_lookAssistPump.pumping() )
+    {
+        m_lookAssistPump.hold( [this, ticket]() {
+            if( m_startupCheck.mayRun( ticket ) ) updateCheck();
+        } );
+        return;
+    }
 
-    auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
-    set.setValue( "lastUpdateCheck", QDate::currentDate().toString() );
+    if( m_pUpdateChecker )
+    {
+        return;
+    }
+
+    m_pUpdateChecker = new Updater(this, mlvAppUpdateReleasesUrl(), GITVERSION);
+    connect(m_pUpdateChecker, &Updater::checkFinished, this, [this, ticket](bool available, bool success) {
+        // The answer comes on whatever event loop is running, also one inside an export or a dialog. All of it waits until
+        // that work is done, or its prompts would stop the work until the user closes them.
+        m_promptGates.run( [this, ticket, available, success]() {
+            // Before the checker is taken: a dialog opened since has cancelled this one, and a newer check may be running.
+            if( !m_startupCheck.mayRun( ticket ) ) return;
+            Updater *checker = m_pUpdateChecker;
+            m_pUpdateChecker = nullptr;
+            const Updater::ChangeLog found = checker ? checker->getUpdateChangelog() : Updater::ChangeLog();
+            const QString downloadUrl = checker ? checker->getDownloadUrl() : QString();
+            const QDate day = checker ? checker->answeredOn() : QDate();
+            if( checker ) checker->deleteLater();
+
+            // Before the prompts: a manual check made while one of them is up can be a day newer.
+            if( m_startupCheck.answered( success ) ) recordUpdateCheck( day );
+            if( available ) showUpdateDialog( found, downloadUrl );
+            else checkFocusPixelUpdate();
+        } );
+    });
+    m_pUpdateChecker->checkForUpdatesAsync();
 }
 
 //Load Lut button pressed
@@ -47903,6 +47990,10 @@ void MainWindow::on_actionShowInstalledBadPixelMaps_triggered()
 void MainWindow::on_actionTranscodeAndImport_triggered()
 {
     TranscodeDialog *pTranscode = new TranscodeDialog( this );
+    m_modalPromptHold.begin();
+    const auto releasePrompts = qScopeGuard( [this]() {
+        for( const auto &work : m_modalPromptHold.end() ) work();
+    } );
     pTranscode->exec();
     QStringList list = pTranscode->importList();
     openMlvSet( list );
