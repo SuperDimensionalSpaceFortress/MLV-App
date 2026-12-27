@@ -247,7 +247,8 @@ class VenueClaimFifoTests(unittest.TestCase):
     def leg_starts(self) -> list[str]:
         if not self.leg_log.exists():
             return []
-        return [l.split()[2] for l in self.leg_log.read_text(encoding="utf-8").splitlines() if l.startswith("START ")]
+        whole = self.leg_log.read_text(encoding="utf-8").split("\n")[:-1]   # a leg may be half-way through its append: only a line that has its newline is read
+        return [f[2] for f in (l.split() for l in whole) if len(f) > 2 and f[0] == "START"]
 
     # ---------------------------------------------------------------- (a) first come, first served
     A_FIRST = """
@@ -482,6 +483,16 @@ $plain = Request-VenueClaim -Venue bachelor -RunDir 'run-L2' -ClaimDir $d
         self.leg_starts = held   # type: ignore[assignment, method-assign]
         with self.assertRaisesRegex(AssertionError, r"(?s)a chain did not finish.*legs=\(the log was not read"):
             self.run_kept_head_scenario(None)
+
+    def test_a_leg_log_read_mid_append_names_only_its_whole_lines(self) -> None:
+        # sol r5 (hardening) on e40d2879: a leg log that ended in "START " raised IndexError, in a poll and in place of the chain timeout. Every cut of a log, against the lines whole at that cut
+        lines = ["START 639000000000000001 fx-c.json 11", "END 639000000000000002 fx-c.json 11", "START 639000000000000003 fx-a.json cuda bbbbbbbb"]
+        text = "".join(l + "\r\n" for l in lines)
+        for cut in range(len(text) + 1):
+            self.leg_log.write_bytes(text[:cut].encode("utf-8"))
+            want = [l.split()[2] for l in lines[:text[:cut].count("\r")] if l.startswith("START ")]
+            with self.subTest(cut=cut, tail=text[:cut][-12:]):
+                self.assertEqual(self.leg_starts(), want)
 
     # ---------------------------------------------------------------- r2: a kept place is bounded, a probe window is derived, equal ticks have a tie-break
     def mutant_runner(self, old: str, new: str) -> Path:
@@ -2331,13 +2342,38 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
         f = Path(p.run_dir) / "batch.log"   # type: ignore[attr-defined]
         return read_past_a_hold(lambda: f.read_text(encoding="utf-8", errors="replace")) if f.exists() else ""
 
+    # THE BATCH SAYS A LINE IN TWO PLACES: it appends to batch.log and writes to stdout, and when the append is refused (a sharing violation) the line is on stdout only (LogBest).
+    # So a check that an event HAPPENED asks both. A check that nothing was WRITTEN into -RunDir asks batch_log alone.
+    @staticmethod
+    def capture(p: subprocess.Popen) -> str:
+        out = getattr(p, "out_path", None)
+        if out is None or not Path(out).exists():
+            return ""
+        return read_past_a_hold(lambda: Path(out).read_text(encoding="utf-8", errors="replace"))
+
+    def said(self, p: subprocess.Popen) -> str:
+        """batch.log, then the stdout capture: a line that is in both is there twice."""
+        return self.batch_log(p) + "\n" + self.capture(p)
+
+    def said_by(self, p: subprocess.Popen, pattern: str) -> bool:
+        """For a wait: either sink is enough, and a hold on one never hides what the other says."""
+        for read in (self.capture, self.batch_log):
+            try:
+                if re.search(pattern, read(p)):
+                    return True
+            except PermissionError as exc:
+                if not a_hold(exc):
+                    raise
+        return False
+
     def wait_for(self, predicate, what: str, timeout: float = 90.0) -> None:
         if not wait_until(predicate, timeout):
             self.fail(f"timed out waiting for {what}")
 
     def claim_taken_utc(self, p: subprocess.Popen) -> datetime:
         import re
-        m = re.search(r"CLAIM_TAKEN batch=1 nonce=\S+ expiresUtc=(\S+)", self.batch_log(p))
+        taken = r"CLAIM_TAKEN batch=1 nonce=\S+ expiresUtc=(\S+)"
+        m = re.search(taken, self.batch_log(p)) or re.search(taken, self.capture(p))
         if m is None:   # an assert's message argument is built even when it passes: the live files are read on a failure only
             self.fail(f"no CLAIM_TAKEN line:\n{quoted(lambda: self.batch_log(p))}\n{quoted(lambda: Path(p.out_path).read_text(encoding='utf-8', errors='replace'))}")   # type: ignore[attr-defined]
         return datetime.fromisoformat(m.group(1).replace("Z", "+00:00")[:26] + "+00:00" if "+" not in m.group(1)[-6:] else m.group(1))
@@ -2350,9 +2386,9 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
                           "[pscustomobject]@{ granted = [bool]$r.granted; nonce = $r.claim.nonce } | ConvertTo-Json -Compress")
         self.assertTrue(foreign["granted"])
         pa = self.start_batch("A", claim_poll=5)      # arrives first, polls its turn every 5 s
-        self.wait_for(lambda: "CLAIM_HELD" in self.batch_log(pa), "A waiting behind the foreign claim")
+        self.wait_for(lambda: self.said_by(pa, "CLAIM_HELD"), "A waiting behind the foreign claim")
         pb = self.start_batch("B", claim_poll=1)      # arrives later, polls every second
-        self.wait_for(lambda: "CLAIM_HELD" in self.batch_log(pb), "B waiting behind the foreign claim")
+        self.wait_for(lambda: self.said_by(pb, "CLAIM_HELD"), "B waiting behind the foreign claim")
         rel = self.ps(f"[pscustomobject]@{{ rel = (Release-VenueClaim -Venue bachelor -Nonce '{foreign['nonce']}' -ClaimDir $d) }} | ConvertTo-Json -Compress")
         self.assertEqual(rel["rel"], "RELEASED")
         for p in (pa, pb):
@@ -2362,7 +2398,7 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
         self.assertLess(self.claim_taken_utc(pa), self.claim_taken_utc(pb), "B, the later arrival, polled faster and took the claim first: the lease batch is not first-come-first-served")
         self.assertFalse(self.claim_path.exists(), "a claim was left behind")
         self.assertEqual(list(self.ticket_dir.glob("*.ticket.json")) if self.ticket_dir.exists() else [], [], "a ticket was left behind")
-        self.assertIn("TICKET_TAKEN", self.batch_log(pa))
+        self.assertIn("TICKET_TAKEN", self.said(pa))
 
     READY_FIRST = """
 $A = New-VenueTicket -Venue bachelor -RunDir 'run-A' -ClaimDir $d -Phase cooldown -StaleAfterSec 600
@@ -2412,38 +2448,35 @@ $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B
     def wait_for_cooldown_ticket(self, p: subprocess.Popen) -> None:
         # BATCH_WAIT is logged BEFORE the ticket is taken (the ticket call is a bounded read on its own thread), so wait for the TICKET_TAKEN line: the ticket file exists once it is logged
         try:
-            self.wait_for(lambda: re.search(self.COOLDOWN_TICKET_TAKEN, self.batch_log(p)), "batch 2's cooldown ticket taken")
+            self.wait_for(lambda: self.said_by(p, self.COOLDOWN_TICKET_TAKEN), "batch 2's cooldown ticket taken")
         except AssertionError as exc:
             self.fail(f"{exc}\n{quoted(lambda: self.batch_log(p))}")
 
     def test_a_slow_ticket_worker_leaves_no_ticket_at_batch_wait_and_the_helper_waits_for_ticket_taken(self) -> None:
         # Grok CoS G2(b) (#878): the r4 race was a heartbeat test that waited for BATCH_WAIT, logged before the cooldown ticket is taken. The ticket worker is made SLOW here (a copy of
         # the module whose New-VenueTicket sleeps 2.5 s, inside Invoke-BatchTicketCall's 5 s bound): at BATCH_WAIT there is no ticket yet, and wait_for_cooldown_ticket (the wait the heartbeat
-        # test uses) returns only once the ticket file exists. A helper that waited for BATCH_WAIT would find none here.
+        # test uses) returns only once the ticket file exists. A helper that waited for BATCH_WAIT would find no take logged here.
+        # sol r5 (hardening) on e40d2879: that the folder is still empty is said by the slow worker itself, before its sleep. An observer that looked at BATCH_WAIT lost to the sleep when it stalled.
         text = MODULE.read_text(encoding="utf-8")
         anchor = "    New-Item -ItemType Directory -Force -Path $dir | Out-Null\n    $ownerStart = Get-VenueProcessStartUtc $OwnerPid"
         self.assertEqual(text.count(anchor), 1, "slow-worker anchor moved")
         runner = copy_with_siblings(LEASE_RUNNER, Path(tempfile.mkdtemp(prefix="slow-", dir=self.case)))
-        (runner.parent / MODULE.name).write_text(text.replace(anchor, "    Start-Sleep -Milliseconds 2500\n" + anchor), encoding="utf-8")
+        witness = self.case / "slow-worker-witness.txt"
+        seam = ("    if ($Phase -ceq 'cooldown') { [IO.File]::WriteAllText($env:SEAM_WITNESS, [string]@(Get-ChildItem -LiteralPath $dir -Filter '*.ticket.json' -ErrorAction SilentlyContinue).Count) }\n"
+                "    Start-Sleep -Milliseconds 2500\n")
+        (runner.parent / MODULE.name).write_text(text.replace(anchor, seam + anchor), encoding="utf-8")
         import shutil   # the runner reads the agent's own script at ..\bachelor\ultra-magnus-agent.ps1 for the liveness read-back
         (runner.parent.parent / "bachelor").mkdir(exist_ok=True)
         shutil.copy2(DV.parent / "bachelor" / "ultra-magnus-agent.ps1", runner.parent.parent / "bachelor" / "ultra-magnus-agent.ps1")
         spec_b = self.tmp / "fx-b.json"
         spec_b.write_text(json.dumps({"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": "fx-b", "backends": ["cpu", "cuda"], "scaleFactor": 1}), encoding="utf-8")
-        p = self.start_batch("S", claim_poll=1, specs=f"{self.spec},{spec_b}", extra=("-TicketBeatSec", "1"), cooldown="14", runner=runner, FAKE_LEASE_REMAIN="70,2700", FAKE_LEG_REMAIN="50,2600")
-        def tickets() -> list:
-            return list(self.ticket_dir.glob("*.ticket.json")) if self.ticket_dir.exists() else []
-        try:
-            self.wait_for(lambda: "BATCH_WAIT batch=2" in self.batch_log(p), "batch 2's BATCH_WAIT line")
-        except AssertionError as exc:
-            self.fail(f"{exc}\n{quoted(lambda: self.batch_log(p))}")
-        early = tickets()
-        if early:
-            self.fail(f"a ticket exists at BATCH_WAIT although the worker is slow: the slow-worker seam did not bite: {early}\n{quoted(lambda: self.batch_log(p))}")
+        p = self.start_batch("S", claim_poll=1, specs=f"{self.spec},{spec_b}", extra=("-TicketBeatSec", "1"), cooldown="14", runner=runner, FAKE_LEASE_REMAIN="70,2700", FAKE_LEG_REMAIN="50,2600", SEAM_WITNESS=str(witness))
         self.wait_for_cooldown_ticket(p)
         self.assert_the_taken_ticket_is_there(p)
-        log = self.batch_log(p)
-        self.assertLess(log.index("BATCH_WAIT batch=2"), log.index("TICKET_TAKEN batch=2"))
+        self.assertTrue(witness.exists(), "the slow-worker seam did not run")
+        self.assertEqual(witness.read_text(encoding="utf-8"), "0", "a ticket was there before the slow worker slept: the seam did not bite")
+        said = self.capture(p)   # stdout has every line in the order the batch said it
+        self.assertLess(said.index("BATCH_WAIT batch=2"), said.index("TICKET_TAKEN batch=2"))
         self.assert_the_finished_run_took_no_ticket_anew(p)
 
     ATOMIC_PHASE = """
@@ -2496,15 +2529,26 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         name = self.taken_ticket_name(p)
         if there != [name]:   # the log is read again for the message only, so only on a failure
             self.fail(f"TICKET_TAKEN is logged but the ticket file it names is not there: named {name}, found {there}\n{quoted(lambda: self.batch_log(p))}")
+        if getattr(p, "pid", None) is not None:   # a real batch process: the file that has the name must be the batch's own too
+            self.assert_the_body_is_the_batchs(p, read_one_ticket(self.ticket_dir, context=lambda: self.batch_log(p), name=name))
+
+    def assert_the_body_is_the_batchs(self, p: subprocess.Popen, ticket: dict) -> None:
+        """The pid and the run dir say which run, the purpose says which of its batches (no -Purpose is given here, so it is the batch's default)."""
+        def whole(path: object) -> str:
+            return os.path.realpath(str(path))   # not case-folded: realpath gives an existing path its on-disk spelling; a temp root can have an 8.3 spelling
+        self.assertEqual((ticket.get("ownerPid"), whole(ticket.get("runDir")), ticket.get("purpose")),
+                         (p.pid, whole(p.run_dir), f"Invoke-VenueLeaseBatch {Path(p.run_dir).name} batch 2"), "the ticket's body is not the batch's own (ownerPid, run dir, purpose)")
 
     def taken_ticket_name(self, p: subprocess.Popen) -> str:
-        log = self.batch_log(p)   # one read: the message quotes what was searched
-        names = re.findall(self.COOLDOWN_TICKET_TAKEN, log)
-        self.assertEqual(len(names), 1, f"the log names no one ticket taken for batch 2's cooldown\n{log}")
-        out = getattr(p, "out_path", None)   # a line whose append to batch.log was refused is on stdout only
+        log = self.batch_log(p)   # one read of each sink: the message quotes what was searched
+        out = getattr(p, "out_path", None)
         if out is not None and not Path(out).exists():
             self.fail(f"the batch's stdout capture is gone, so a retake logged to stdout only cannot be ruled out: {out}")
-        said = log if out is None else log + "\n" + read_past_a_hold(lambda: Path(out).read_text(encoding="utf-8", errors="replace"))
+        sinks = [log] if out is None else [log, self.capture(p)]   # the take, or a retake, whose append to batch.log was refused is on stdout only
+        said = "\n".join(sinks)
+        found = [re.findall(self.COOLDOWN_TICKET_TAKEN, s) for s in sinks]
+        names = sorted({n for f in found for n in f})
+        self.assertTrue(len(names) == 1 and max(map(len, found)) == 1, f"the log names no one ticket taken for batch 2's cooldown\n{said}")
         # CLAIM_HELD (runDir, purpose) and CLAIM_STALE_BROKEN (runDir; on stderr with no stamp) print another holder's text as it is: after one, no line is known to be an event
         self.assertNotRegex(said, r"(?m)^(?:\S+ )?(?:CLAIM_HELD batch=\d+ state=\S+ holder pid=|CLAIM_STALE_BROKEN )", "the log prints another holder's text, so no ticket is read from it")
         self.assertNotRegex(said, r"(?m)^\S+ TICKET_RETAKEN batch=2 ", "batch 2's ticket was taken anew: the one there now is not the one it took for its cooldown")
@@ -2513,11 +2557,8 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
     def taken_ticket(self, p: subprocess.Popen) -> dict:
         """The ticket batch 2 took for its cooldown, which it replaces every second for its heartbeat. One taken anew after a loss is a failure, never read as this one."""
         ticket = read_one_ticket(self.ticket_dir, context=lambda: self.batch_log(p), name=self.taken_ticket_name(p))
-        pid = getattr(p, "pid", None)
-        if pid is not None:   # a real batch process: the body must be its own too, not only the file's name (the whole run dir, resolved: a temp root can have an 8.3 spelling)
-            def whole(path: object) -> str:
-                return os.path.realpath(str(path))   # not case-folded: realpath gives an existing path its on-disk spelling
-            self.assertEqual((ticket.get("ownerPid"), whole(ticket.get("runDir"))), (pid, whole(p.run_dir)), "the ticket's body is not the batch's own (ownerPid, run dir)")
+        if getattr(p, "pid", None) is not None:   # a real batch process: the body must be its own too, not only the file's name
+            self.assert_the_body_is_the_batchs(p, ticket)
         return ticket
 
     def assert_the_wait_beat(self, t1: dict, t2: dict) -> None:
@@ -2966,7 +3007,7 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         run_dir.mkdir()
         p = SimpleNamespace(run_dir=run_dir, pid=4242)
         (run_dir / "batch.log").write_text(f"T TICKET_TAKEN batch=2 ticket={name}.ticket.json phase=cooldown (before the wait)\n", encoding="utf-8")
-        self.a_ticket_file(json.dumps({"phase": "cooldown", "nonce": "a", "ownerPid": 4242, "runDir": str(self.case / "run-w")}), name=name)
+        self.a_ticket_file(json.dumps({"phase": "cooldown", "nonce": "a", "ownerPid": 4242, "runDir": str(self.case / "run-w"), "purpose": "Invoke-VenueLeaseBatch run-W batch 2"}), name=name)   # the run dir alone differs
         with mock.patch.object(os.path, "realpath", lambda path: str(path)), self.assertRaisesRegex(AssertionError, "not the batch's own"):
             self.taken_ticket(p)
 
@@ -3020,14 +3061,96 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         run_dir.mkdir()
         p = SimpleNamespace(run_dir=run_dir, pid=4242)
         (run_dir / "batch.log").write_text(f"T TICKET_TAKEN batch=2 ticket={name}.ticket.json phase=cooldown (before the wait)\n", encoding="utf-8")
-        own = {"phase": "cooldown", "nonce": "a", "ownerPid": 4242, "runDir": str(run_dir)}
+        own = {"phase": "cooldown", "nonce": "a", "ownerPid": 4242, "runDir": str(run_dir), "purpose": "Invoke-VenueLeaseBatch run-W batch 2"}
         self.a_ticket_file(json.dumps(own), name=name)
         self.assertEqual(self.taken_ticket(p), own)
+        self.assert_the_taken_ticket_is_there(p)
+        # sol r5 B2 on e40d2879: the batches of one run share the pid and the run dir, only the purpose names the batch; and the there-check (the slow-worker path) read no body at all
         for what, other in (("another pid", {"ownerPid": 99}), ("another run dir", {"runDir": str(self.case / "run-B")}), ("another case's run dir", {"runDir": "C:\\elsewhere\\run-W"}),
-                            ("the same last two parts under another root", {"runDir": f"D:\\foreign\\{self.case.name}\\run-W"})):
+                            ("the same last two parts under another root", {"runDir": f"D:\\foreign\\{self.case.name}\\run-W"}), ("batch 1's ticket", {"purpose": "Invoke-VenueLeaseBatch run-W batch 1"}),
+                            ("batch 20's ticket", {"purpose": "Invoke-VenueLeaseBatch run-W batch 20"}), ("no purpose", {"purpose": None})):
             self.a_ticket_file(json.dumps({**own, **other}), name=name)
-            with self.subTest(what), self.assertRaisesRegex(AssertionError, "not the batch's own"):
-                self.taken_ticket(p)
+            for check in (self.taken_ticket, self.assert_the_taken_ticket_is_there):
+                with self.subTest(what, check=check.__name__), self.assertRaisesRegex(AssertionError, "not the batch's own"):
+                    check(p)
+
+    def test_a_claim_take_whose_log_append_was_refused_is_timed_from_stdout(self) -> None:
+        # sol r5 B1, the sibling reader: CLAIM_TAKEN was read from batch.log alone too
+        from types import SimpleNamespace
+        out = self.case / "stdout-x.txt"
+        (self.case / "batch.log").write_text("T X\n", encoding="utf-8")
+        out.write_text("T CLAIM_TAKEN batch=1 nonce=n expiresUtc=2026-12-26T20:00:00.0000000Z\n", encoding="utf-8")
+        self.assertEqual(self.claim_taken_utc(SimpleNamespace(run_dir=self.case, out_path=out)), datetime(2026, 12, 26, 20, 0, 0, tzinfo=timezone.utc))
+
+    def test_the_cooldown_take_is_seen_in_either_sink_within_the_waits_own_deadline(self) -> None:
+        # sol r5 B1 on e40d2879: a refused batch.log append leaves the take on the stdout capture only (LogBest in the batch), and the readiness wait read batch.log alone.
+        # TB-01 sweep of that wait's own predicate, a fake clock in whole ms: the take shows in one sink or both, either sink is held, every read and sleep time.
+        from types import SimpleNamespace
+        from unittest import mock
+        now, times = [0], {}
+        take = "T TICKET_TAKEN batch=2 ticket=0000000000000000101-p1-1.ticket.json phase=cooldown (before the wait)\n"
+        out = self.case / "stdout-x.txt"
+        for f in (self.case / "batch.log", out):
+            f.write_text("", encoding="utf-8")
+        p = SimpleNamespace(run_dir=self.case, out_path=out)
+        def read(path: Path, *args: object, **kwargs: object) -> str:
+            sink, started = ("capture" if path.name == out.name else "log"), now[0]
+            now[0] += times["read"]
+            if started < times["held"][sink]:
+                raise PermissionError(13, "held")
+            return "T BATCH_WAIT batch=2 reason=COOLDOWN\n" + (take if sink in times["sinks"] and started >= times["shows"] else "")
+        def clock() -> float:
+            return now[0] / 1000
+        def sleep(sec: float) -> None:
+            now[0] += round(sec * 1000) + times["late"]
+        grabbed: list = []
+        self.wait_for = lambda predicate, what, timeout=0: grabbed.append(predicate)   # type: ignore[assignment, method-assign]
+        self.wait_for_cooldown_ticket(p)
+        del self.wait_for
+        points = 0
+        with mock.patch.object(Path, "read_text", read), mock.patch.object(time, "monotonic", clock), mock.patch.object(time, "sleep", sleep):
+            for limit in (1000, 9000):
+                around = sorted({*range(0, 1601, 100), 6000, 10**9} if limit == 1000 else {0, limit - 2000, limit - 201, limit - 1, limit, limit + 1, limit + 6000, 10**9})
+                for sinks in (("log",), ("capture",), ("log", "capture")):
+                    for shows, held_log, held_capture in [(at, 0, 0) for at in around] + [(0, at, 0) for at in around] + [(0, 0, at) for at in around]:
+                        for read_ms, late_ms in ((r, s) for r in (0, 10, 500, 750) for s in (0, 50, 2000)):
+                            held = {"log": held_log, "capture": held_capture}
+                            times.update(sinks=sinks, shows=shows, held=held, read=read_ms, late=late_ms)
+                            now[0], points = 0, points + 1
+                            try:
+                                self.wait_for(grabbed[0], "the take", timeout=limit / 1000)
+                                got: object = "passed"
+                            except (AssertionError, PermissionError) as exc:
+                                got = exc
+                            case = f"limit={limit} sinks={sinks} shows={shows} held={held} read={read_ms} late={late_ms} got={got!r} end={now[0]}"
+                            self.assertNotIsInstance(got, PermissionError, case)
+                            self.assertLessEqual(now[0], limit + 2 * read_ms + late_ms, case)   # one poll in flight (one read of each sink), no sleep past the deadline
+                            seen_from = min(max(shows, held[s]) for s in sinks)   # a hold on the other sink hides nothing
+                            if seen_from + 3 * read_ms + 200 + late_ms <= limit:
+                                self.assertEqual(got, "passed", case)
+                            if got == "passed":
+                                self.assertLessEqual(now[0], limit, case)
+                                self.assertLess(shows, 10**9, f"BATCH_WAIT alone satisfied the wait for the ticket take: {case}")
+        self.assertGreater(points, 2000)
+
+    def test_a_take_whose_log_append_was_refused_is_seen_on_stdout(self) -> None:
+        # sol r5 B1's input on a real batch: a copy of the runner refuses the batch.log append of batch 2's take and nothing else, so the line is on the stdout capture only
+        import shutil
+        text = LEASE_RUNNER.read_text(encoding="utf-8")
+        anchor = "try { Add-Content -LiteralPath $batchLog -Value $line } catch"
+        self.assertEqual(text.count(anchor), 1, "refused-append seam anchor moved")
+        runner = copy_with_siblings(LEASE_RUNNER, Path(tempfile.mkdtemp(prefix="deaf-", dir=self.case)))
+        runner.write_text(text.replace(anchor, "try { if ($line -match ' TICKET_TAKEN batch=2 ') { throw 'seam: the append is refused' }; Add-Content -LiteralPath $batchLog -Value $line } catch"), encoding="utf-8")
+        (runner.parent.parent / "bachelor").mkdir(exist_ok=True)   # the runner reads the agent's own script at ..\bachelor\ultra-magnus-agent.ps1 for the liveness read-back
+        shutil.copy2(DV.parent / "bachelor" / "ultra-magnus-agent.ps1", runner.parent.parent / "bachelor" / "ultra-magnus-agent.ps1")
+        spec_b = self.tmp / "fx-b.json"
+        spec_b.write_text(json.dumps({"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": "fx-b", "backends": ["cpu", "cuda"], "scaleFactor": 1}), encoding="utf-8")
+        p = self.start_batch("R", claim_poll=1, specs=f"{self.spec},{spec_b}", extra=("-TicketBeatSec", "1"), cooldown="14", runner=runner, FAKE_LEASE_REMAIN="70,2700", FAKE_LEG_REMAIN="50,2600")
+        self.wait_for_cooldown_ticket(p)
+        self.assert_the_taken_ticket_is_there(p)
+        self.assertNotRegex(self.batch_log(p), self.COOLDOWN_TICKET_TAKEN, "the seam did not bite: the take reached batch.log")
+        self.assert_the_finished_run_took_no_ticket_anew(p)
+
 
     def test_a_thread_held_between_the_clock_sample_and_its_open_adds_one_refused_open_past_the_limit_and_no_more(self) -> None:
         # sol r3 on 41be8575 (A3, both helpers): no sample can tell when the open it precedes starts. The clock here jumps by gap right after every sample, the case sol drove.
@@ -3525,10 +3648,10 @@ foreach ($shape in @('null', 'missing', 'trailing-space', 'other', 'array', 'sof
         spec_b.write_text(json.dumps({"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": "fx-b", "backends": ["cpu", "cuda"], "scaleFactor": 1}), encoding="utf-8")
         p = self.start_batch("G", claim_poll=1, specs=f"{self.spec},{spec_b}", extra=("-TicketBeatSec", "1"), cooldown="22", runner=runner, FAKE_LEASE_REMAIN="70,2700", FAKE_LEG_REMAIN="50,2600", SEAM_SLOW_COOLDOWN_TICKET="1")
         try:
-            self.wait_for(lambda: "CLAIM_TAKEN batch=2" in self.batch_log(p), "batch 2's claim", timeout=170)
+            self.wait_for(lambda: self.said_by(p, "CLAIM_TAKEN batch=2"), "batch 2's claim", timeout=170)
         except AssertionError as exc:
             self.fail(f"{exc}\n{quoted(lambda: self.batch_log(p))}")
-        log = self.batch_log(p)
+        log = self.said(p)
         self.assertIn("TICKET_UNAVAILABLE batch=2", log, f"the slow-creation seam did not bite\n{log}")
         def at(pattern: str) -> datetime:
             m = re.search(pattern, log)
@@ -4070,7 +4193,7 @@ $hold.Dispose()
             self.assertEqual(holder.returncode, 0, f"the claim-file holder failed:\n{holder.stdout}\n{holder.stderr}")
         p.wait(timeout=150)
         out = Path(p.out_path).read_text(encoding="utf-8", errors="replace")   # type: ignore[attr-defined]
-        r = {"log": self.batch_log(p), "out": out, "deadline": deadline, "claimLeft": self.claim_path.exists(), "exit": p.returncode,
+        r = {"log": self.said(p), "out": out,"deadline": deadline, "claimLeft": self.claim_path.exists(), "exit": p.returncode,
              "releaseCalls": [l for l in Path(env["SEAM_RELEASE_LOG"]).read_text(encoding="utf-8").splitlines() if l.strip()] if "SEAM_RELEASE_LOG" in env and Path(env["SEAM_RELEASE_LOG"]).exists() else []}
         if holder is not None:
             r["holder"] = json.loads([l for l in holder.stdout.splitlines() if l.strip()][-1])
