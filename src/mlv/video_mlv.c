@@ -3823,6 +3823,15 @@ void mlvFrameIndexSortForTesting(frame_index_t * frame_index, uint32_t entries)
     frame_index_sort(frame_index, entries);
 }
 
+static MLV_THREAD_LOCAL uint64_t g_placeholders_made = 0;   /* test hook: every placeholder that this thread wrote */
+
+uint64_t mlvTakePlaceholdersMadeForTesting(void)
+{
+    const uint64_t made = g_placeholders_made;
+    g_placeholders_made = 0;
+    return made;
+}
+
 /* The places of the frames that empty companion files took. One decision after the walk, because frames need not be in order
  * on disk: every number that no file holds, between the lowest frame (0 when no frame lies before the first empty file) and
  * the highest frame after that file, gets one placeholder with a time between its neighbours. Holes above that frame stay as
@@ -3904,6 +3913,7 @@ static int mlv_index_place_lost_frames(mlvObject_t * video, uint64_t * frames, i
             {
                 const uint64_t to_entry = lost + 1u - g;
                 frame_index_t * ph = &out[out_count++];
+                ++g_placeholders_made;
                 *ph = *from;
                 ph->frame_number = entry.frame_number - (uint32_t)to_entry;
                 ph->frame_size = 0;   /* no data: decodes as a DATA failure (BAD) */
@@ -13875,6 +13885,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                                 ph->frame_time = prev.frame_time
                                     + (uint64_t)((actual * (double)g) / (double)(number_gap + 1u));
                                 ++video_frames;
+                                ++g_placeholders_made;
                                 ++video->index_placeholder_frames;
                             }
                         }
@@ -13911,6 +13922,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                         ph->frame_time = (double)video->VIDF.timestamp > back
                             ? (uint64_t)((double)video->VIDF.timestamp - back) : (uint64_t)g;
                         ++video_frames;
+                        ++g_placeholders_made;
                         ++video->index_placeholder_frames;
                     }
                 }
@@ -14238,6 +14250,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                 ph->frame_time = (g == lost) ? walk_retag_hdr.timestamp
                     : prev.frame_time + (uint64_t)((actual * (double)g) / (double)lost);
                 ++video_frames;
+                ++g_placeholders_made;
                 ++video->index_placeholder_frames;
             }
         }

@@ -1192,7 +1192,7 @@ TEST(UpstreamSyncHardening, IndexSortKeepsTheOrderOfEqualTimesInBoundedSteps)
 namespace {
 
 struct SoundFormat { uint16_t channels; uint16_t bits; uint32_t rate; };
-struct SoundPart { uint32_t number; uint64_t time; QByteArray sound; bool hasFrame = true; };
+struct SoundPart { uint32_t number; uint64_t time; QByteArray sound; bool hasFrame = true; bool damageBefore = false; };
 
 QByteArray soundOf(int16_t value, int samples)
 {
@@ -1234,6 +1234,7 @@ bool writeSoundFiles(const QTemporaryDir & dir, const SoundFormat & format, cons
         }
         for (const SoundPart & part : files[f])
         {
+            if (part.damageBefore) bytes += kDamage;
             if (part.hasFrame)
                 bytes += syntheticVidfBlock(QByteArray(static_cast<int>(kSyntheticPackedSize), '\x00'), part.number, part.time);
             if (part.sound.isEmpty()) continue;
@@ -1481,12 +1482,49 @@ TEST(UpstreamSyncHardening, GeneratedRecordingsKeepTheSoundBeforeTheFirstEmptyFi
     ASSERT_TRUE(compared > 8);
 }
 
+/* Round r6, point 2: old damage doubles the frames 3 and 4 of this clip. The empty last file takes the doubles away, and the
+ * sound is cut to the length of the picture, so it is as long as in the healthy clip with the same frames and sound. */
+TEST(UpstreamSyncHardening, SoundOfADamagedClipWithAnEmptyLastFileIsAsLongAsInTheHealthyClip)
+{
+    struct Row { const char * name; std::vector<uint32_t> numbers; bool damaged; bool emptyLast; int frames; int samples; };
+    const std::vector<Row> rows = { { "healthy", { 0, 1, 2, 3, 4, 5, 6 }, false, false, 7, 14336 },
+                                    { "damaged", { 0, 1, 5, 2, 6 }, true, false, 9, 17280 },
+                                    { "healthy, empty last file", { 0, 1, 2, 3, 4, 5, 6 }, false, true, 7, 14336 },
+                                    { "damaged, empty last file", { 0, 1, 5, 2, 6 }, true, true, 7, 14336 } };
+    QByteArray whole;
+    for (int block = 0; block < 9; ++block) whole += soundOf(static_cast<int16_t>(1000 + block), 1920);
+    for (const Row & row : rows)
+    {
+        std::vector<std::vector<SoundPart>> files(1);
+        for (const uint32_t number : row.numbers)
+            files[0].push_back({ number, sequenceFrameTime(number), {}, true, row.damaged && number >= 5u });
+        for (uint32_t block = 0; block < 9u; ++block)
+            files[0].push_back({ block, sequenceFrameTime(block), whole.mid(static_cast<int>(block) * 3840, 3840), false });
+        if (row.emptyLast) files.push_back({});
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        ASSERT_TRUE(writeSoundFiles(dir, kMono16, files));
+        SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+        ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+        const QByteArray sound = loadedSound(clip);
+        const int samples = static_cast<int>(std::min(sound.size(), whole.size())) / 2;   /* the rest is no sound of the clip */
+        std::fprintf(stderr, "%s: %d frames, %d usable samples\n", row.name, static_cast<int>(getMlvFrames(clip.video())), samples);
+        ASSERT_EQ(row.frames, static_cast<int>(getMlvFrames(clip.video())));
+        ASSERT_EQ(row.samples, samples);
+        ASSERT_TRUE(sound.left(2 * samples) == whole.left(2 * samples));
+    }
+}
+
 /* Round r3, point 2: one limit of 65536 placeholders for a clip with an empty file, whoever puts them there. A gap is filled
- * whole or not at all. */
+ * whole or not at all. Round r6, point 1: the limit holds for the entries that are made, so each one that is made is kept. */
 TEST(UpstreamSyncHardening, PlaceholdersOfTheWalkCountAgainstTheLimitOfTheClip)
 {
     QByteArray retagged = numberedFrame(80002);
     retagged.replace(0, 4, "VIDX");   /* a last frame whose type is damaged: the end of the walk places it */
+    QByteArray retagged65538 = numberedFrame(65538);
+    retagged65538.replace(0, 4, "VIDX");
+    QByteArray retagged65537 = numberedFrame(65537);
+    retagged65537.replace(0, 4, "VIDX");
     const QByteArray header = syntheticMlviBlock(MLV_VIDEO_CLASS_RAW, 2);
     struct Row { const char * name; QByteArray main; QByteArray last; int placeholders; };
     const std::vector<Row> rows = {
@@ -1496,7 +1534,13 @@ TEST(UpstreamSyncHardening, PlaceholdersOfTheWalkCountAgainstTheLimitOfTheClip)
         { "damage first, at the limit", kDamage + numberedFrame(200), numberedFrame(200 + 65336 + 1), 65536 },
         { "damage first, one over", kDamage + numberedFrame(200), numberedFrame(200 + 65337 + 1), 200 },
         { "two gaps, at the limit", numberedFrame(0), numberedFrame(40001) + kDamage + numberedFrame(65538), 65536 },
-        { "two gaps, one over", numberedFrame(0), numberedFrame(40001) + kDamage + numberedFrame(65539), 40000 } };
+        { "two gaps, one over", numberedFrame(0), numberedFrame(40001) + kDamage + numberedFrame(65539), 40000 },
+        { "sol 1/40002/80003", numberedFrame(0),
+          numberedFrame(1) + kDamage + numberedFrame(40002) + kDamage + numberedFrame(80003), 40000 },
+        { "sol 1/retagged 65538", numberedFrame(0), numberedFrame(1) + retagged65538, 0 },
+        { "1/retagged 65537, at the limit", numberedFrame(0), numberedFrame(1) + retagged65537, 65536 },
+        { "both gaps before the empty file",
+          numberedFrame(0) + kDamage + numberedFrame(40001) + kDamage + numberedFrame(80002), QByteArray(), 40000 } };
     int wrong = 0;
     for (const Row & row : rows)
     {
@@ -1505,20 +1549,159 @@ TEST(UpstreamSyncHardening, PlaceholdersOfTheWalkCountAgainstTheLimitOfTheClip)
         ASSERT_TRUE(writeDamagedClip(dir, row.main));
         ASSERT_TRUE(writeSyntheticClip(sequenceFilePath(dir, 0), QByteArray()));
         ASSERT_TRUE(writeSyntheticClip(sequenceFilePath(dir, 1), header + row.last));
+        mlvTakePlaceholdersMadeForTesting();
         SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+        const int made = static_cast<int>(mlvTakePlaceholdersMadeForTesting());
         ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
         const int placeholders = static_cast<int>(clip.video()->index_placeholder_frames);
         int without_data = 0;
         for (uint64_t f = 0; f < clip.video()->frames; ++f)
             without_data += clip.indexedFrameSize(static_cast<std::size_t>(f)) == 0 ? 1 : 0;
-        if (placeholders != row.placeholders || without_data != row.placeholders)
+        if (placeholders != row.placeholders || without_data != row.placeholders || made != row.placeholders)
         {
             ++wrong;
-            std::fprintf(stderr, "%s: %d placeholders (%d entries without data), expected %d\n", row.name, placeholders,
-                         without_data, row.placeholders);
+            std::fprintf(stderr, "%s: %d placeholders made, %d kept (%d entries without data), expected %d\n", row.name, made,
+                         placeholders, without_data, row.placeholders);
         }
     }
     ASSERT_EQ(0, wrong);
+}
+
+/* The guard of the same point: with no empty file each gap has its own limit, as on the merge base. */
+TEST(UpstreamSyncHardening, DamagedClipWithoutAnEmptyFileKeepsItsLimitForEachGap)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeDamagedClip(dir, numberedFrame(0) + kDamage + numberedFrame(40001) + kDamage + numberedFrame(80002)));
+    SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    int placeholders = -1;
+    const std::vector<uint32_t> numbers = indexedNumbers(clip, &placeholders);
+    ASSERT_EQ(80000, placeholders);
+    ASSERT_EQ(80003, static_cast<int>(numbers.size()));
+    for (uint32_t index = 0; index < 80003u; ++index)
+        if (numbers[index] != index) ASSERT_EQ(index, numbers[index]);
+}
+
+/* Made-up clips with an empty file, damage, lost frames (also many in one gap), neighbours swapped on disk and a retagged last
+ * frame, against an oracle in set arithmetic: which numbers the index holds, and that no more entries are made than it holds. */
+TEST(UpstreamSyncHardening, GeneratedDamagedClipsMakeOnlyThePlaceholdersThatTheyKeep)
+{
+    const uint64_t kLimit = 65536u;
+    struct DiskFrame { uint32_t number; bool damaged; };
+    std::mt19937 random(65536u);
+    int wrong_index = 0;
+    int wrong_made = 0;
+    int left_out = 0;
+    int with_runs = 0;
+    for (int round = 0; round < 48; ++round)
+    {
+        std::vector<DiskFrame> frames;
+        uint32_t number = random() % 3u;
+        const std::size_t count = 3u + random() % 7u;
+        for (std::size_t f = 0; f < count; ++f)
+        {
+            frames.push_back({ number, false });
+            number += 1u + (random() % 3u == 0u ? random() % 5u : 0u);
+            if (random() % 3u == 0u) number += 20000u + random() % 30000u;
+        }
+        for (std::size_t f = 0; f + 1u < count; ++f)
+            if (random() % 5u == 0u) std::swap(frames[f], frames[f + 1u]);
+        for (std::size_t f = 0; f < count; ++f)   /* a frame between two damages is read only when it continues the clip */
+            frames[f].damaged = random() % 2u == 0u && (f == 0 || !frames[f - 1u].damaged);
+        std::vector<std::vector<DiskFrame>> files(1);
+        for (const DiskFrame & frame : frames)
+        {
+            if (random() % 4u == 0u) files.emplace_back();
+            files.back().push_back(frame);
+        }
+        const std::size_t first_empty = 1u + random() % files.size();
+        files.insert(files.begin() + static_cast<std::ptrdiff_t>(first_empty), std::vector<DiskFrame>());
+        const DiskFrame last = frames.back();
+        const uint32_t retag = !last.damaged && !files.back().empty() && random() % 2u == 0u
+            ? last.number + 1u + random() % (random() % 2u ? 4u : 65537u) : 0u;   /* 0 = none */
+
+        /* the runs that the walk finds */
+        std::set<uint32_t> found;
+        const auto find = [&found](uint32_t from, uint32_t to) { for (uint32_t n = from; n < to; ++n) found.insert(found.end(), n); };
+        for (std::size_t f = 0; f < count; ++f)
+        {
+            if (!frames[f].damaged) continue;
+            if (f == 0) { if (frames[f].number <= 256u) find(0, frames[f].number); }
+            else if (frames[f].number > frames[f - 1u].number + 1u
+                     && frames[f].number - frames[f - 1u].number - 1u <= kLimit) find(frames[f - 1u].number + 1u, frames[f].number);
+        }
+        if (retag) find(last.number + 1u, retag + 1u);
+        with_runs += found.empty() ? 0 : 1;
+
+        /* the index: hole by hole from the lowest frame up, whole or not at all, one limit */
+        std::set<uint32_t> held;
+        bool before = false;
+        bool after = false;
+        uint32_t top = 0;
+        for (std::size_t file = 0; file < files.size(); ++file)
+            for (const DiskFrame & frame : files[file])
+            {
+                held.insert(frame.number);
+                if (file < first_empty) before = true;
+                else { after = true; top = std::max(top, frame.number); }
+            }
+        std::set<uint32_t> expected = held;
+        uint64_t budget = kLimit;
+        const auto keep = [&](const std::vector<uint32_t> & numbers) {
+            if (numbers.size() > budget) { ++left_out; return false; }
+            budget -= numbers.size();
+            expected.insert(numbers.begin(), numbers.end());
+            return !numbers.empty();
+        };
+        uint32_t low = 0;
+        for (const uint32_t high : held)
+        {
+            std::vector<uint32_t> all;
+            if (after && high <= top && (low > 0 || high == 0 || !before)) for (uint32_t n = low; n < high; ++n) all.push_back(n);
+            if (!keep(all)) keep(std::vector<uint32_t>(found.lower_bound(low), found.lower_bound(high)));
+            low = high + 1u;
+        }
+        keep(std::vector<uint32_t>(found.lower_bound(low), found.end()));
+
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        for (std::size_t file = 0; file < files.size(); ++file)
+        {
+            QByteArray blocks;
+            for (const DiskFrame & frame : files[file]) blocks += (frame.damaged ? kDamage : QByteArray()) + numberedFrame(frame.number);
+            if (retag && file + 1u == files.size()) blocks += numberedFrame(retag).replace(0, 4, "VIDX");
+            if (file == 0) ASSERT_TRUE(writeDamagedClip(dir, blocks));
+            else ASSERT_TRUE(writeSyntheticClip(sequenceFilePath(dir, static_cast<int>(file) - 1),
+                                                files[file].empty() ? QByteArray() : syntheticMlviBlock(MLV_VIDEO_CLASS_RAW, 1) + blocks));
+        }
+        mlvTakePlaceholdersMadeForTesting();
+        SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+        const int made = static_cast<int>(mlvTakePlaceholdersMadeForTesting());
+        ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+        int placeholders = -1;
+        const std::vector<uint32_t> actual = indexedNumbers(clip, &placeholders);
+        const int wanted = static_cast<int>(expected.size() - held.size());
+        const bool index_ok = placeholders == wanted && actual == std::vector<uint32_t>(expected.begin(), expected.end());
+        wrong_index += index_ok ? 0 : 1;
+        wrong_made += made == wanted ? 0 : 1;
+        if (index_ok && made == wanted) continue;
+        std::string disk;
+        for (const auto & file : files)
+        {
+            disk += "{ ";
+            for (const DiskFrame & frame : file) disk += (frame.damaged ? "! " : "") + std::to_string(frame.number) + " ";
+            disk += "} ";
+        }
+        std::fprintf(stderr, "round %d on disk %sretagged %u: %d made, %d kept, expected %d%s\n", round, disk.c_str(), retag, made,
+                     placeholders, wanted, index_ok ? "" : ", WRONG INDEX");
+    }
+    std::fprintf(stderr, "clips with runs: %d, runs left out: %d, wrong index: %d, wrong count made: %d\n", with_runs, left_out,
+                 wrong_index, wrong_made);
+    ASSERT_TRUE(with_runs > 16);
+    ASSERT_TRUE(left_out > 4);
+    ASSERT_EQ(0, wrong_index);
+    ASSERT_EQ(0, wrong_made);
 }
 
 /* Round r3, point 5: no memory for the sort. The object still knows every file, so freeing it closes the last one too. */
