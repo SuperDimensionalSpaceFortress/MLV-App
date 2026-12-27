@@ -62,7 +62,7 @@ TICKET_READ_LIMIT_SEC = 5.0
 
 # the log event words the checks here search for: a new check for a new event adds it (test_the_temp_root_guard_knows_every_event_word_these_checks_spell)
 EVENT_WORDS = ("TICKET_TAKEN", "TICKET_KEPT", "TICKET_DROPPED", "TICKET_ENDED", "TICKET_STALE_REMOVED", "TICKET_RETAKEN", "TICKET_UNAVAILABLE", "TICKET_QUEUE", "TICKET_PHASE_", "TICKET_DUMP",
-               "CLAIM_HELD", "CLAIM_TAKEN", "CLAIM_RELEASED", "CLAIM_STATUS", "CLAIM_LATE_GRANT", "BATCH_WAIT", "BATCH_RUN_START", "BATCH_END", "CHAIN_START",
+               "CLAIM_HELD", "CLAIM_TAKEN", "CLAIM_RELEASED", "CLAIM_STATUS", "CLAIM_LATE_GRANT", "CLAIM_STALE_BROKEN", "BATCH_WAIT", "BATCH_RUN_START", "BATCH_END", "CHAIN_START",
                "GATE_BUSY", "GATE_CUTOFF", "GATE_UNREADABLE", "GATE_READ_RETRY")
 
 READ_ONCE: list = []   # non-empty inside read_once()
@@ -841,9 +841,11 @@ exit $LASTEXITCODE
         """True when the gate logged the busy read within timeout seconds; it stops waiting once the gate process has ended."""
         seen: list = []
         def poll() -> bool:
+            if p.poll() is not None:   # asked first (adversary A4 on 07dd3074): a held log must not keep a dead gate waited for
+                return True
             if log.exists() and "queued=1 running=0" in log.read_text(encoding="utf-8", errors="replace"):
                 seen.append(1)
-            return bool(seen) or p.poll() is not None
+            return bool(seen)
         return wait_until(poll, timeout) and bool(seen)
 
     @staticmethod
@@ -2442,8 +2444,7 @@ $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B
         self.assert_the_taken_ticket_is_there(p)
         log = self.batch_log(p)
         self.assertLess(log.index("BATCH_WAIT batch=2"), log.index("TICKET_TAKEN batch=2"))
-        p.wait(timeout=180)
-        self.taken_ticket_name(p)   # no retake in the finished run either
+        self.assert_the_finished_run_took_no_ticket_anew(p)
 
     ATOMIC_PHASE = """
 $A = New-VenueTicket -Venue bachelor -RunDir 'run-A' -ClaimDir $d
@@ -2482,8 +2483,13 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         time.sleep(4.0)
         t2 = self.taken_ticket(p)
         self.assert_the_wait_beat(t1, t2)
+        self.assert_the_finished_run_took_no_ticket_anew(p)   # a retake's file is there before its log line, so the finished log is asked once more
+
+    def assert_the_finished_run_took_no_ticket_anew(self, p: subprocess.Popen) -> None:
+        """Only a run that ended well has written the retake lines it queued: a refusal at the input guard ends it first."""
         p.wait(timeout=180)
-        self.taken_ticket_name(p)   # a retake's file is there before its log line, so the finished log is asked once more
+        self.assertEqual(p.returncode, 0, f"the batch exited {p.returncode}, so a queued TICKET_RETAKEN may never have been written\n{quoted(lambda: self.batch_log(p))}")
+        self.taken_ticket_name(p)
 
     def assert_the_taken_ticket_is_there(self, p: subprocess.Popen) -> None:
         there = [f.name for f in self.ticket_dir.glob("*.ticket.json")]
@@ -2499,8 +2505,8 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         if out is not None and not Path(out).exists():
             self.fail(f"the batch's stdout capture is gone, so a retake logged to stdout only cannot be ruled out: {out}")
         said = log if out is None else log + "\n" + read_past_a_hold(lambda: Path(out).read_text(encoding="utf-8", errors="replace"))
-        # CLAIM_HELD is the one batch line that prints another holder's text (runDir, purpose) as it is: after it, no line is known to be an event
-        self.assertNotRegex(said, r"(?m)^\S+ CLAIM_HELD batch=\d+ state=\S+ holder pid=", "the log prints another holder's text, so no ticket is read from it")
+        # CLAIM_HELD (runDir, purpose) and CLAIM_STALE_BROKEN (runDir; on stderr with no stamp) print another holder's text as it is: after one, no line is known to be an event
+        self.assertNotRegex(said, r"(?m)^(?:\S+ )?(?:CLAIM_HELD batch=\d+ state=\S+ holder pid=|CLAIM_STALE_BROKEN )", "the log prints another holder's text, so no ticket is read from it")
         self.assertNotRegex(said, r"(?m)^\S+ TICKET_RETAKEN batch=2 ", "batch 2's ticket was taken anew: the one there now is not the one it took for its cooldown")
         return names[0]
 
@@ -2510,14 +2516,14 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         pid = getattr(p, "pid", None)
         if pid is not None:   # a real batch process: the body must be its own too, not only the file's name (the whole run dir, resolved: a temp root can have an 8.3 spelling)
             def whole(path: object) -> str:
-                return os.path.normcase(os.path.realpath(str(path)))
+                return os.path.realpath(str(path))   # not case-folded: realpath gives an existing path its on-disk spelling
             self.assertEqual((ticket.get("ownerPid"), whole(ticket.get("runDir"))), (pid, whole(p.run_dir)), "the ticket's body is not the batch's own (ownerPid, run dir)")
         return ticket
 
     def assert_the_wait_beat(self, t1: dict, t2: dict) -> None:
         self.assertTrue(t1["nonce"], "the ticket has no nonce, so nothing says the second read is the same one")
         self.assertEqual((t2["phase"], t2["nonce"]), ("cooldown", t1["nonce"]), "the second read is not the same ticket still in its cooldown: its heartbeatUtc says nothing about the wait's heartbeat")
-        self.assertLess(t1["heartbeatUtc"], t2["heartbeatUtc"], "the wait refreshed no heartbeat: a long cooldown outlives its ticket")   # the writer's fixed-width 'o' stamps sort as text
+        self.assertNotEqual(t1["heartbeatUtc"], t2["heartbeatUtc"], "the wait refreshed no heartbeat: a long cooldown outlives its ticket")   # not ordered: the stamp is wall time, which can step back
 
     # ---- CI-FLAKE-VENUE-FIFO-TICKET-READ-SHARING-1: the reader of a ticket that its live owner replaces (hosted job 159515497237: PermissionError on the test above's one read) ----
 
@@ -2566,9 +2572,10 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         t1 = {"phase": "cooldown", "heartbeatUtc": "2026-12-26T20:00:00Z", "nonce": "a"}
         self.assert_the_wait_beat(t1, {**t1, "heartbeatUtc": "2026-12-26T20:00:01Z"})
         for name, t2 in (("no beat", t1), ("the flip to waiting", {**t1, "phase": "waiting", "heartbeatUtc": "2026-12-26T20:00:14Z"}), ("a new ticket", {**t1, "nonce": "b", "heartbeatUtc": "2026-12-26T20:00:05Z"}),
-                         ("an earlier heartbeat", {**t1, "heartbeatUtc": "2026-12-26T19:59:59Z"})):
+                         ):
             with self.subTest(name), self.assertRaises(AssertionError):
                 self.assert_the_wait_beat(t1, t2)
+        self.assert_the_wait_beat(t1, {**t1, "heartbeatUtc": "2026-12-26T19:59:59Z"})   # adversary A7 on 07dd3074: a wall clock stepped back between two real beats is still a beat
         with self.subTest("no nonce"), self.assertRaises(AssertionError):   # adversary A7 on bed51520: two bodies with no nonce compared equal
             self.assert_the_wait_beat({**t1, "nonce": None}, {**t1, "nonce": None, "heartbeatUtc": "2026-12-26T20:00:01Z"})
 
@@ -2927,6 +2934,42 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         (self.case / "batch.log").write_text(f"T CLAIM_HELD batch=2 state=BUSY holder BUSY -> wait\nT TICKET_TAKEN batch=2 ticket={name} phase=cooldown (before the wait)\n", encoding="utf-8")
         self.assertEqual(self.taken_ticket_name(p), name)   # a hold with no holder to print carries no text
 
+    def test_a_broken_stale_claims_text_names_no_ticket_either(self) -> None:
+        # adversary A1 on 07dd3074: CLAIM_STALE_BROKEN prints the broken holder's runDir as it is too (batch.log with a stamp, stderr without one)
+        from types import SimpleNamespace
+        name, p = "0000000000000000101-p1-1.ticket.json", SimpleNamespace(run_dir=self.case)
+        self.a_ticket_file(name=name.removesuffix(".ticket.json"))
+        for stamp in ("T ", ""):
+            (self.case / "batch.log").write_text(f"{stamp}CLAIM_STALE_BROKEN venue=bachelor reason=dead-pid ownerPid=9 runDir=run-old\n"
+                                                 f"T TICKET_TAKEN batch=2 ticket={name} phase=cooldown (foreign text)\ntrailer expiresUtc=x\n", encoding="utf-8")
+            with self.subTest(stamp=stamp), self.assertRaisesRegex(AssertionError, "another holder's text"):
+                self.taken_ticket_name(p)
+
+    def test_a_heartbeat_run_that_ends_in_an_error_has_not_ruled_out_a_retake(self) -> None:
+        # adversary A3 on 07dd3074: a retake's line is queued until the input guard answers, and a refusal ends the run without writing it
+        from types import SimpleNamespace
+        from unittest import mock
+        p = SimpleNamespace(wait=lambda timeout=None: 2, returncode=2, run_dir=self.case)
+        beats = [{"phase": "cooldown", "nonce": "a", "staleAfterSec": 90, "heartbeatUtc": f"2026-12-26T20:00:0{i}Z"} for i in (0, 1)]
+        self.start_batch = lambda *a, **k: p   # type: ignore[assignment, method-assign]
+        self.wait_for_cooldown_ticket = lambda p: None   # type: ignore[assignment, method-assign]
+        self.taken_ticket = lambda p: beats.pop(0)   # type: ignore[assignment, method-assign]
+        self.taken_ticket_name = lambda p: "n"   # type: ignore[assignment, method-assign]
+        with mock.patch.object(time, "sleep", lambda sec: None), self.assertRaisesRegex(AssertionError, "the batch exited 2"):
+            self.test_a_cooldown_ticket_is_kept_alive_by_a_heartbeat_not_a_lifetime_as_long_as_the_wait()
+
+    def test_a_run_dir_that_differs_in_case_only_is_not_taken_for_the_batchs(self) -> None:
+        # adversary A5 on 07dd3074: folding case calls two children of a case-sensitive directory one. realpath gives an existing path its on-disk spelling, so nothing else has to fold.
+        from types import SimpleNamespace
+        from unittest import mock
+        name, run_dir = "0000000000000000101-p1-1", self.case / "run-W"
+        run_dir.mkdir()
+        p = SimpleNamespace(run_dir=run_dir, pid=4242)
+        (run_dir / "batch.log").write_text(f"T TICKET_TAKEN batch=2 ticket={name}.ticket.json phase=cooldown (before the wait)\n", encoding="utf-8")
+        self.a_ticket_file(json.dumps({"phase": "cooldown", "nonce": "a", "ownerPid": 4242, "runDir": str(self.case / "run-w")}), name=name)
+        with mock.patch.object(os.path, "realpath", lambda path: str(path)), self.assertRaisesRegex(AssertionError, "not the batch's own"):
+            self.taken_ticket(p)
+
     def test_a_stdout_capture_that_is_gone_rules_out_no_retake(self) -> None:
         # adversary A4 on bed51520: a retake whose log append was refused is on stdout only; a missing capture was skipped as if it said nothing
         from types import SimpleNamespace
@@ -3188,7 +3231,8 @@ $phase = (Get-Content -LiteralPath $A.path -Raw | ConvertFrom-Json).phase
             f.unlink(missing_ok=True)
         stop = threading.Event()
         def holder() -> None:
-            wait_until(ready.exists, 60)
+            if not wait_until(ready.exists, 60):
+                return
             path = ready.read_text(encoding="utf-8").strip()
             fh = open(path, "rb")
             try:
