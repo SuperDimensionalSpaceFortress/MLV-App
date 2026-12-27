@@ -138,7 +138,7 @@ jobs:
       - name: Fetch the full history under a stall watchdog
         # CI-CHECKOUT-STALL-BOUND-1: the same step in all seven full-history jobs; test_repo_hygiene pins its text.
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
-        timeout-minutes: 20
+        timeout-minutes: 25
         # Fixed here: a step's own value wins over the job, the workflow and what an earlier step put in GITHUB_ENV.
         env:
           PREFETCH_STALL_SECONDS: "120"
@@ -148,10 +148,10 @@ jobs:
           # Fills .git before the checkout action runs, so the action's own fetch finds every object
           # present. A try is cut only when for PREFETCH_STALL_SECONDS nothing moves: no new bytes under
           # .git/objects, no new progress text from git, no process started or ended and no CPU used in
-          # the tree of the fetch, and nothing moves while its evidence is read either. A slow fetch that
-          # still moves is never cut here. The bound is the step limit of 20 minutes, inside the job limit:
-          # it holds one cut and then the slowest good fetch measured, not always two. Only when each try
-          # stalls at its start does the script end by itself before that. Three tries. A fetch that ends
+          # the tree of the fetch, and that stays so up to the next look after its evidence was read. A slow
+          # fetch that still moves is never cut here. The bound is the step limit of 25 minutes, inside the
+          # job limit: it holds two tries that stall at their start and then the slowest good fetch measured.
+          # When all three stall at their start, the script ends by itself before that. A fetch that ends
           # well while its evidence is read has fetched. When a try was cut or a process cannot be stopped,
           # and no try fetched, the step fails. When all three ended by themselves with an error, the step
           # warns and leaves the fetch to the checkout action, whose own failure still fails the job. No
@@ -215,8 +215,9 @@ jobs:
           function Step-PrefetchQuiet([hashtable]$State, [string]$Mark, [double]$Cpu, [double]$Before, [double]$After) {
             # Seconds without movement, never more than the real ones: counted from the END of the look that
             # last saw movement to the START of this one. CPU counts from 1 % of one core since the last look,
-            # so that the few wake-ups of a waiting git do not pass for work.
-            if ($Mark -ne $State.Mark -or ($Cpu - $State.Cpu) -gt 10 * ($Before - $State.Seen)) { $State.Moved = $After }
+            # so that the few wake-ups of a waiting git do not pass for work. Only the reading after a short
+            # evidence comes sooner than one poll; it is measured as a whole poll.
+            if ($Mark -ne $State.Mark -or ($Cpu - $State.Cpu) -gt 10 * [Math]::Max($Before - $State.Seen, $poll)) { $State.Moved = $After }
             $State.Mark = $Mark; $State.Cpu = $Cpu; $State.Seen = $Before
             return [Math]::Max(0.0, $Before - $State.Moved)
           }
@@ -245,13 +246,12 @@ jobs:
             try {
               if ($IsLinux) {
                 # One line for each connection; it names its owners: users:(("git-remote-http",pid=12,fd=5)). A
-                # shared one has more. Only owners in the tree are printed; a line in any other form is left out.
+                # shared one has more. It is printed only when all of them are in the tree of the fetch.
                 $owner = '\("[^"]*",pid=(?<pid>[0-9]{1,10}),fd=[0-9]+\)'
                 foreach ($line in (ss -HOtnpi state established '( dport = :443 )')) {
-                  if ($line -notmatch "^(?<head>[^`"]*)users:\((?<owners>$owner(?:,$owner)*)\)(?<tail>[^`"]*)$") { continue }
-                  $head = $Matches.head; $tail = $Matches.tail
-                  $mine = @([regex]::Matches($Matches.owners, $owner) | Where-Object { $ids -contains [long]$_.Groups['pid'].Value })
-                  if ($mine) { Write-Host "tcp: ${head}users:($($mine.Value -join ','))$tail" }
+                  if ($line -notmatch "^[^`"]*users:\((?<owners>$owner(?:,$owner)*)\)[^`"]*$") { continue }
+                  $foreign = @([regex]::Matches($Matches.owners, $owner) | Where-Object { $ids -notcontains [long]$_.Groups['pid'].Value })
+                  if ($foreign.Count -eq 0) { Write-Host "tcp: $line" }
                 }
               }
               if ($IsWindows) {
@@ -302,20 +302,21 @@ jobs:
               $before = $clock.Elapsed.TotalSeconds
               $look = Get-PrefetchLook $err
               $quiet = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
-              if ($quiet -lt $stall) { continue }
               if ($git.HasExited) { break }
+              if ($quiet -lt $stall) {
+                if ($stood) { Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it is not cut" }
+                $stood = $false
+                continue
+              }
+              if ($stood) { $stop = $true; break }
               $stood = $true
               Write-Host "checkout prefetch: try $try stands still: nothing moved for $([int]$quiet) s, $([int]$clock.Elapsed.TotalSeconds) s after its start"
               Write-PrefetchEvidence $try $err
-              if ($git.HasExited) { break }
-              # The evidence took time. A fetch that moved meanwhile goes on, and its stall time starts anew.
+              # The evidence took time. This reading takes in what moved meanwhile, and the next look, one poll
+              # later as always, decides: a fetch that moved goes on, and its stall time starts anew.
               $before = $clock.Elapsed.TotalSeconds
               $look = Get-PrefetchLook $err
-              $quiet = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
-              if ($git.HasExited) { break }
-              if ($quiet -ge $stall) { $stop = $true; break }
-              $stood = $false
-              Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it is not cut"
+              $null = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
             }
             # It may have ended while the evidence was read, or just before it was stopped: its own exit code counts.
             if ($stop) {
@@ -451,7 +452,7 @@ jobs:
       - name: Fetch the full history under a stall watchdog
         # CI-CHECKOUT-STALL-BOUND-1: the same step in all seven full-history jobs; test_repo_hygiene pins its text.
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
-        timeout-minutes: 20
+        timeout-minutes: 25
         # Fixed here: a step's own value wins over the job, the workflow and what an earlier step put in GITHUB_ENV.
         env:
           PREFETCH_STALL_SECONDS: "120"
@@ -461,10 +462,10 @@ jobs:
           # Fills .git before the checkout action runs, so the action's own fetch finds every object
           # present. A try is cut only when for PREFETCH_STALL_SECONDS nothing moves: no new bytes under
           # .git/objects, no new progress text from git, no process started or ended and no CPU used in
-          # the tree of the fetch, and nothing moves while its evidence is read either. A slow fetch that
-          # still moves is never cut here. The bound is the step limit of 20 minutes, inside the job limit:
-          # it holds one cut and then the slowest good fetch measured, not always two. Only when each try
-          # stalls at its start does the script end by itself before that. Three tries. A fetch that ends
+          # the tree of the fetch, and that stays so up to the next look after its evidence was read. A slow
+          # fetch that still moves is never cut here. The bound is the step limit of 25 minutes, inside the
+          # job limit: it holds two tries that stall at their start and then the slowest good fetch measured.
+          # When all three stall at their start, the script ends by itself before that. A fetch that ends
           # well while its evidence is read has fetched. When a try was cut or a process cannot be stopped,
           # and no try fetched, the step fails. When all three ended by themselves with an error, the step
           # warns and leaves the fetch to the checkout action, whose own failure still fails the job. No
@@ -528,8 +529,9 @@ jobs:
           function Step-PrefetchQuiet([hashtable]$State, [string]$Mark, [double]$Cpu, [double]$Before, [double]$After) {
             # Seconds without movement, never more than the real ones: counted from the END of the look that
             # last saw movement to the START of this one. CPU counts from 1 % of one core since the last look,
-            # so that the few wake-ups of a waiting git do not pass for work.
-            if ($Mark -ne $State.Mark -or ($Cpu - $State.Cpu) -gt 10 * ($Before - $State.Seen)) { $State.Moved = $After }
+            # so that the few wake-ups of a waiting git do not pass for work. Only the reading after a short
+            # evidence comes sooner than one poll; it is measured as a whole poll.
+            if ($Mark -ne $State.Mark -or ($Cpu - $State.Cpu) -gt 10 * [Math]::Max($Before - $State.Seen, $poll)) { $State.Moved = $After }
             $State.Mark = $Mark; $State.Cpu = $Cpu; $State.Seen = $Before
             return [Math]::Max(0.0, $Before - $State.Moved)
           }
@@ -558,13 +560,12 @@ jobs:
             try {
               if ($IsLinux) {
                 # One line for each connection; it names its owners: users:(("git-remote-http",pid=12,fd=5)). A
-                # shared one has more. Only owners in the tree are printed; a line in any other form is left out.
+                # shared one has more. It is printed only when all of them are in the tree of the fetch.
                 $owner = '\("[^"]*",pid=(?<pid>[0-9]{1,10}),fd=[0-9]+\)'
                 foreach ($line in (ss -HOtnpi state established '( dport = :443 )')) {
-                  if ($line -notmatch "^(?<head>[^`"]*)users:\((?<owners>$owner(?:,$owner)*)\)(?<tail>[^`"]*)$") { continue }
-                  $head = $Matches.head; $tail = $Matches.tail
-                  $mine = @([regex]::Matches($Matches.owners, $owner) | Where-Object { $ids -contains [long]$_.Groups['pid'].Value })
-                  if ($mine) { Write-Host "tcp: ${head}users:($($mine.Value -join ','))$tail" }
+                  if ($line -notmatch "^[^`"]*users:\((?<owners>$owner(?:,$owner)*)\)[^`"]*$") { continue }
+                  $foreign = @([regex]::Matches($Matches.owners, $owner) | Where-Object { $ids -notcontains [long]$_.Groups['pid'].Value })
+                  if ($foreign.Count -eq 0) { Write-Host "tcp: $line" }
                 }
               }
               if ($IsWindows) {
@@ -615,20 +616,21 @@ jobs:
               $before = $clock.Elapsed.TotalSeconds
               $look = Get-PrefetchLook $err
               $quiet = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
-              if ($quiet -lt $stall) { continue }
               if ($git.HasExited) { break }
+              if ($quiet -lt $stall) {
+                if ($stood) { Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it is not cut" }
+                $stood = $false
+                continue
+              }
+              if ($stood) { $stop = $true; break }
               $stood = $true
               Write-Host "checkout prefetch: try $try stands still: nothing moved for $([int]$quiet) s, $([int]$clock.Elapsed.TotalSeconds) s after its start"
               Write-PrefetchEvidence $try $err
-              if ($git.HasExited) { break }
-              # The evidence took time. A fetch that moved meanwhile goes on, and its stall time starts anew.
+              # The evidence took time. This reading takes in what moved meanwhile, and the next look, one poll
+              # later as always, decides: a fetch that moved goes on, and its stall time starts anew.
               $before = $clock.Elapsed.TotalSeconds
               $look = Get-PrefetchLook $err
-              $quiet = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
-              if ($git.HasExited) { break }
-              if ($quiet -ge $stall) { $stop = $true; break }
-              $stood = $false
-              Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it is not cut"
+              $null = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
             }
             # It may have ended while the evidence was read, or just before it was stopped: its own exit code counts.
             if ($stop) {
@@ -763,7 +765,7 @@ jobs:
       - name: Fetch the full history under a stall watchdog
         # CI-CHECKOUT-STALL-BOUND-1: the same step in all seven full-history jobs; test_repo_hygiene pins its text.
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
-        timeout-minutes: 20
+        timeout-minutes: 25
         # Fixed here: a step's own value wins over the job, the workflow and what an earlier step put in GITHUB_ENV.
         env:
           PREFETCH_STALL_SECONDS: "120"
@@ -773,10 +775,10 @@ jobs:
           # Fills .git before the checkout action runs, so the action's own fetch finds every object
           # present. A try is cut only when for PREFETCH_STALL_SECONDS nothing moves: no new bytes under
           # .git/objects, no new progress text from git, no process started or ended and no CPU used in
-          # the tree of the fetch, and nothing moves while its evidence is read either. A slow fetch that
-          # still moves is never cut here. The bound is the step limit of 20 minutes, inside the job limit:
-          # it holds one cut and then the slowest good fetch measured, not always two. Only when each try
-          # stalls at its start does the script end by itself before that. Three tries. A fetch that ends
+          # the tree of the fetch, and that stays so up to the next look after its evidence was read. A slow
+          # fetch that still moves is never cut here. The bound is the step limit of 25 minutes, inside the
+          # job limit: it holds two tries that stall at their start and then the slowest good fetch measured.
+          # When all three stall at their start, the script ends by itself before that. A fetch that ends
           # well while its evidence is read has fetched. When a try was cut or a process cannot be stopped,
           # and no try fetched, the step fails. When all three ended by themselves with an error, the step
           # warns and leaves the fetch to the checkout action, whose own failure still fails the job. No
@@ -840,8 +842,9 @@ jobs:
           function Step-PrefetchQuiet([hashtable]$State, [string]$Mark, [double]$Cpu, [double]$Before, [double]$After) {
             # Seconds without movement, never more than the real ones: counted from the END of the look that
             # last saw movement to the START of this one. CPU counts from 1 % of one core since the last look,
-            # so that the few wake-ups of a waiting git do not pass for work.
-            if ($Mark -ne $State.Mark -or ($Cpu - $State.Cpu) -gt 10 * ($Before - $State.Seen)) { $State.Moved = $After }
+            # so that the few wake-ups of a waiting git do not pass for work. Only the reading after a short
+            # evidence comes sooner than one poll; it is measured as a whole poll.
+            if ($Mark -ne $State.Mark -or ($Cpu - $State.Cpu) -gt 10 * [Math]::Max($Before - $State.Seen, $poll)) { $State.Moved = $After }
             $State.Mark = $Mark; $State.Cpu = $Cpu; $State.Seen = $Before
             return [Math]::Max(0.0, $Before - $State.Moved)
           }
@@ -870,13 +873,12 @@ jobs:
             try {
               if ($IsLinux) {
                 # One line for each connection; it names its owners: users:(("git-remote-http",pid=12,fd=5)). A
-                # shared one has more. Only owners in the tree are printed; a line in any other form is left out.
+                # shared one has more. It is printed only when all of them are in the tree of the fetch.
                 $owner = '\("[^"]*",pid=(?<pid>[0-9]{1,10}),fd=[0-9]+\)'
                 foreach ($line in (ss -HOtnpi state established '( dport = :443 )')) {
-                  if ($line -notmatch "^(?<head>[^`"]*)users:\((?<owners>$owner(?:,$owner)*)\)(?<tail>[^`"]*)$") { continue }
-                  $head = $Matches.head; $tail = $Matches.tail
-                  $mine = @([regex]::Matches($Matches.owners, $owner) | Where-Object { $ids -contains [long]$_.Groups['pid'].Value })
-                  if ($mine) { Write-Host "tcp: ${head}users:($($mine.Value -join ','))$tail" }
+                  if ($line -notmatch "^[^`"]*users:\((?<owners>$owner(?:,$owner)*)\)[^`"]*$") { continue }
+                  $foreign = @([regex]::Matches($Matches.owners, $owner) | Where-Object { $ids -notcontains [long]$_.Groups['pid'].Value })
+                  if ($foreign.Count -eq 0) { Write-Host "tcp: $line" }
                 }
               }
               if ($IsWindows) {
@@ -927,20 +929,21 @@ jobs:
               $before = $clock.Elapsed.TotalSeconds
               $look = Get-PrefetchLook $err
               $quiet = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
-              if ($quiet -lt $stall) { continue }
               if ($git.HasExited) { break }
+              if ($quiet -lt $stall) {
+                if ($stood) { Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it is not cut" }
+                $stood = $false
+                continue
+              }
+              if ($stood) { $stop = $true; break }
               $stood = $true
               Write-Host "checkout prefetch: try $try stands still: nothing moved for $([int]$quiet) s, $([int]$clock.Elapsed.TotalSeconds) s after its start"
               Write-PrefetchEvidence $try $err
-              if ($git.HasExited) { break }
-              # The evidence took time. A fetch that moved meanwhile goes on, and its stall time starts anew.
+              # The evidence took time. This reading takes in what moved meanwhile, and the next look, one poll
+              # later as always, decides: a fetch that moved goes on, and its stall time starts anew.
               $before = $clock.Elapsed.TotalSeconds
               $look = Get-PrefetchLook $err
-              $quiet = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
-              if ($git.HasExited) { break }
-              if ($quiet -ge $stall) { $stop = $true; break }
-              $stood = $false
-              Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it is not cut"
+              $null = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
             }
             # It may have ended while the evidence was read, or just before it was stopped: its own exit code counts.
             if ($stop) {
@@ -1027,7 +1030,7 @@ jobs:
       - name: Fetch the full history under a stall watchdog
         # CI-CHECKOUT-STALL-BOUND-1: the same step in all seven full-history jobs; test_repo_hygiene pins its text.
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
-        timeout-minutes: 20
+        timeout-minutes: 25
         # Fixed here: a step's own value wins over the job, the workflow and what an earlier step put in GITHUB_ENV.
         env:
           PREFETCH_STALL_SECONDS: "120"
@@ -1037,10 +1040,10 @@ jobs:
           # Fills .git before the checkout action runs, so the action's own fetch finds every object
           # present. A try is cut only when for PREFETCH_STALL_SECONDS nothing moves: no new bytes under
           # .git/objects, no new progress text from git, no process started or ended and no CPU used in
-          # the tree of the fetch, and nothing moves while its evidence is read either. A slow fetch that
-          # still moves is never cut here. The bound is the step limit of 20 minutes, inside the job limit:
-          # it holds one cut and then the slowest good fetch measured, not always two. Only when each try
-          # stalls at its start does the script end by itself before that. Three tries. A fetch that ends
+          # the tree of the fetch, and that stays so up to the next look after its evidence was read. A slow
+          # fetch that still moves is never cut here. The bound is the step limit of 25 minutes, inside the
+          # job limit: it holds two tries that stall at their start and then the slowest good fetch measured.
+          # When all three stall at their start, the script ends by itself before that. A fetch that ends
           # well while its evidence is read has fetched. When a try was cut or a process cannot be stopped,
           # and no try fetched, the step fails. When all three ended by themselves with an error, the step
           # warns and leaves the fetch to the checkout action, whose own failure still fails the job. No
@@ -1104,8 +1107,9 @@ jobs:
           function Step-PrefetchQuiet([hashtable]$State, [string]$Mark, [double]$Cpu, [double]$Before, [double]$After) {
             # Seconds without movement, never more than the real ones: counted from the END of the look that
             # last saw movement to the START of this one. CPU counts from 1 % of one core since the last look,
-            # so that the few wake-ups of a waiting git do not pass for work.
-            if ($Mark -ne $State.Mark -or ($Cpu - $State.Cpu) -gt 10 * ($Before - $State.Seen)) { $State.Moved = $After }
+            # so that the few wake-ups of a waiting git do not pass for work. Only the reading after a short
+            # evidence comes sooner than one poll; it is measured as a whole poll.
+            if ($Mark -ne $State.Mark -or ($Cpu - $State.Cpu) -gt 10 * [Math]::Max($Before - $State.Seen, $poll)) { $State.Moved = $After }
             $State.Mark = $Mark; $State.Cpu = $Cpu; $State.Seen = $Before
             return [Math]::Max(0.0, $Before - $State.Moved)
           }
@@ -1134,13 +1138,12 @@ jobs:
             try {
               if ($IsLinux) {
                 # One line for each connection; it names its owners: users:(("git-remote-http",pid=12,fd=5)). A
-                # shared one has more. Only owners in the tree are printed; a line in any other form is left out.
+                # shared one has more. It is printed only when all of them are in the tree of the fetch.
                 $owner = '\("[^"]*",pid=(?<pid>[0-9]{1,10}),fd=[0-9]+\)'
                 foreach ($line in (ss -HOtnpi state established '( dport = :443 )')) {
-                  if ($line -notmatch "^(?<head>[^`"]*)users:\((?<owners>$owner(?:,$owner)*)\)(?<tail>[^`"]*)$") { continue }
-                  $head = $Matches.head; $tail = $Matches.tail
-                  $mine = @([regex]::Matches($Matches.owners, $owner) | Where-Object { $ids -contains [long]$_.Groups['pid'].Value })
-                  if ($mine) { Write-Host "tcp: ${head}users:($($mine.Value -join ','))$tail" }
+                  if ($line -notmatch "^[^`"]*users:\((?<owners>$owner(?:,$owner)*)\)[^`"]*$") { continue }
+                  $foreign = @([regex]::Matches($Matches.owners, $owner) | Where-Object { $ids -notcontains [long]$_.Groups['pid'].Value })
+                  if ($foreign.Count -eq 0) { Write-Host "tcp: $line" }
                 }
               }
               if ($IsWindows) {
@@ -1191,20 +1194,21 @@ jobs:
               $before = $clock.Elapsed.TotalSeconds
               $look = Get-PrefetchLook $err
               $quiet = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
-              if ($quiet -lt $stall) { continue }
               if ($git.HasExited) { break }
+              if ($quiet -lt $stall) {
+                if ($stood) { Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it is not cut" }
+                $stood = $false
+                continue
+              }
+              if ($stood) { $stop = $true; break }
               $stood = $true
               Write-Host "checkout prefetch: try $try stands still: nothing moved for $([int]$quiet) s, $([int]$clock.Elapsed.TotalSeconds) s after its start"
               Write-PrefetchEvidence $try $err
-              if ($git.HasExited) { break }
-              # The evidence took time. A fetch that moved meanwhile goes on, and its stall time starts anew.
+              # The evidence took time. This reading takes in what moved meanwhile, and the next look, one poll
+              # later as always, decides: a fetch that moved goes on, and its stall time starts anew.
               $before = $clock.Elapsed.TotalSeconds
               $look = Get-PrefetchLook $err
-              $quiet = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
-              if ($git.HasExited) { break }
-              if ($quiet -ge $stall) { $stop = $true; break }
-              $stood = $false
-              Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it is not cut"
+              $null = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
             }
             # It may have ended while the evidence was read, or just before it was stopped: its own exit code counts.
             if ($stop) {
@@ -1302,7 +1306,7 @@ jobs:
       - name: Fetch the full history under a stall watchdog
         # CI-CHECKOUT-STALL-BOUND-1: the same step in all seven full-history jobs; test_repo_hygiene pins its text.
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
-        timeout-minutes: 20
+        timeout-minutes: 25
         # Fixed here: a step's own value wins over the job, the workflow and what an earlier step put in GITHUB_ENV.
         env:
           PREFETCH_STALL_SECONDS: "120"
@@ -1312,10 +1316,10 @@ jobs:
           # Fills .git before the checkout action runs, so the action's own fetch finds every object
           # present. A try is cut only when for PREFETCH_STALL_SECONDS nothing moves: no new bytes under
           # .git/objects, no new progress text from git, no process started or ended and no CPU used in
-          # the tree of the fetch, and nothing moves while its evidence is read either. A slow fetch that
-          # still moves is never cut here. The bound is the step limit of 20 minutes, inside the job limit:
-          # it holds one cut and then the slowest good fetch measured, not always two. Only when each try
-          # stalls at its start does the script end by itself before that. Three tries. A fetch that ends
+          # the tree of the fetch, and that stays so up to the next look after its evidence was read. A slow
+          # fetch that still moves is never cut here. The bound is the step limit of 25 minutes, inside the
+          # job limit: it holds two tries that stall at their start and then the slowest good fetch measured.
+          # When all three stall at their start, the script ends by itself before that. A fetch that ends
           # well while its evidence is read has fetched. When a try was cut or a process cannot be stopped,
           # and no try fetched, the step fails. When all three ended by themselves with an error, the step
           # warns and leaves the fetch to the checkout action, whose own failure still fails the job. No
@@ -1379,8 +1383,9 @@ jobs:
           function Step-PrefetchQuiet([hashtable]$State, [string]$Mark, [double]$Cpu, [double]$Before, [double]$After) {
             # Seconds without movement, never more than the real ones: counted from the END of the look that
             # last saw movement to the START of this one. CPU counts from 1 % of one core since the last look,
-            # so that the few wake-ups of a waiting git do not pass for work.
-            if ($Mark -ne $State.Mark -or ($Cpu - $State.Cpu) -gt 10 * ($Before - $State.Seen)) { $State.Moved = $After }
+            # so that the few wake-ups of a waiting git do not pass for work. Only the reading after a short
+            # evidence comes sooner than one poll; it is measured as a whole poll.
+            if ($Mark -ne $State.Mark -or ($Cpu - $State.Cpu) -gt 10 * [Math]::Max($Before - $State.Seen, $poll)) { $State.Moved = $After }
             $State.Mark = $Mark; $State.Cpu = $Cpu; $State.Seen = $Before
             return [Math]::Max(0.0, $Before - $State.Moved)
           }
@@ -1409,13 +1414,12 @@ jobs:
             try {
               if ($IsLinux) {
                 # One line for each connection; it names its owners: users:(("git-remote-http",pid=12,fd=5)). A
-                # shared one has more. Only owners in the tree are printed; a line in any other form is left out.
+                # shared one has more. It is printed only when all of them are in the tree of the fetch.
                 $owner = '\("[^"]*",pid=(?<pid>[0-9]{1,10}),fd=[0-9]+\)'
                 foreach ($line in (ss -HOtnpi state established '( dport = :443 )')) {
-                  if ($line -notmatch "^(?<head>[^`"]*)users:\((?<owners>$owner(?:,$owner)*)\)(?<tail>[^`"]*)$") { continue }
-                  $head = $Matches.head; $tail = $Matches.tail
-                  $mine = @([regex]::Matches($Matches.owners, $owner) | Where-Object { $ids -contains [long]$_.Groups['pid'].Value })
-                  if ($mine) { Write-Host "tcp: ${head}users:($($mine.Value -join ','))$tail" }
+                  if ($line -notmatch "^[^`"]*users:\((?<owners>$owner(?:,$owner)*)\)[^`"]*$") { continue }
+                  $foreign = @([regex]::Matches($Matches.owners, $owner) | Where-Object { $ids -notcontains [long]$_.Groups['pid'].Value })
+                  if ($foreign.Count -eq 0) { Write-Host "tcp: $line" }
                 }
               }
               if ($IsWindows) {
@@ -1466,20 +1470,21 @@ jobs:
               $before = $clock.Elapsed.TotalSeconds
               $look = Get-PrefetchLook $err
               $quiet = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
-              if ($quiet -lt $stall) { continue }
               if ($git.HasExited) { break }
+              if ($quiet -lt $stall) {
+                if ($stood) { Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it is not cut" }
+                $stood = $false
+                continue
+              }
+              if ($stood) { $stop = $true; break }
               $stood = $true
               Write-Host "checkout prefetch: try $try stands still: nothing moved for $([int]$quiet) s, $([int]$clock.Elapsed.TotalSeconds) s after its start"
               Write-PrefetchEvidence $try $err
-              if ($git.HasExited) { break }
-              # The evidence took time. A fetch that moved meanwhile goes on, and its stall time starts anew.
+              # The evidence took time. This reading takes in what moved meanwhile, and the next look, one poll
+              # later as always, decides: a fetch that moved goes on, and its stall time starts anew.
               $before = $clock.Elapsed.TotalSeconds
               $look = Get-PrefetchLook $err
-              $quiet = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
-              if ($git.HasExited) { break }
-              if ($quiet -ge $stall) { $stop = $true; break }
-              $stood = $false
-              Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it is not cut"
+              $null = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
             }
             # It may have ended while the evidence was read, or just before it was stopped: its own exit code counts.
             if ($stop) {
@@ -1572,7 +1577,7 @@ jobs:
       - name: Fetch the full history under a stall watchdog
         # CI-CHECKOUT-STALL-BOUND-1: the same step in all seven full-history jobs; test_repo_hygiene pins its text.
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
-        timeout-minutes: 20
+        timeout-minutes: 25
         # Fixed here: a step's own value wins over the job, the workflow and what an earlier step put in GITHUB_ENV.
         env:
           PREFETCH_STALL_SECONDS: "120"
@@ -1582,10 +1587,10 @@ jobs:
           # Fills .git before the checkout action runs, so the action's own fetch finds every object
           # present. A try is cut only when for PREFETCH_STALL_SECONDS nothing moves: no new bytes under
           # .git/objects, no new progress text from git, no process started or ended and no CPU used in
-          # the tree of the fetch, and nothing moves while its evidence is read either. A slow fetch that
-          # still moves is never cut here. The bound is the step limit of 20 minutes, inside the job limit:
-          # it holds one cut and then the slowest good fetch measured, not always two. Only when each try
-          # stalls at its start does the script end by itself before that. Three tries. A fetch that ends
+          # the tree of the fetch, and that stays so up to the next look after its evidence was read. A slow
+          # fetch that still moves is never cut here. The bound is the step limit of 25 minutes, inside the
+          # job limit: it holds two tries that stall at their start and then the slowest good fetch measured.
+          # When all three stall at their start, the script ends by itself before that. A fetch that ends
           # well while its evidence is read has fetched. When a try was cut or a process cannot be stopped,
           # and no try fetched, the step fails. When all three ended by themselves with an error, the step
           # warns and leaves the fetch to the checkout action, whose own failure still fails the job. No
@@ -1649,8 +1654,9 @@ jobs:
           function Step-PrefetchQuiet([hashtable]$State, [string]$Mark, [double]$Cpu, [double]$Before, [double]$After) {
             # Seconds without movement, never more than the real ones: counted from the END of the look that
             # last saw movement to the START of this one. CPU counts from 1 % of one core since the last look,
-            # so that the few wake-ups of a waiting git do not pass for work.
-            if ($Mark -ne $State.Mark -or ($Cpu - $State.Cpu) -gt 10 * ($Before - $State.Seen)) { $State.Moved = $After }
+            # so that the few wake-ups of a waiting git do not pass for work. Only the reading after a short
+            # evidence comes sooner than one poll; it is measured as a whole poll.
+            if ($Mark -ne $State.Mark -or ($Cpu - $State.Cpu) -gt 10 * [Math]::Max($Before - $State.Seen, $poll)) { $State.Moved = $After }
             $State.Mark = $Mark; $State.Cpu = $Cpu; $State.Seen = $Before
             return [Math]::Max(0.0, $Before - $State.Moved)
           }
@@ -1679,13 +1685,12 @@ jobs:
             try {
               if ($IsLinux) {
                 # One line for each connection; it names its owners: users:(("git-remote-http",pid=12,fd=5)). A
-                # shared one has more. Only owners in the tree are printed; a line in any other form is left out.
+                # shared one has more. It is printed only when all of them are in the tree of the fetch.
                 $owner = '\("[^"]*",pid=(?<pid>[0-9]{1,10}),fd=[0-9]+\)'
                 foreach ($line in (ss -HOtnpi state established '( dport = :443 )')) {
-                  if ($line -notmatch "^(?<head>[^`"]*)users:\((?<owners>$owner(?:,$owner)*)\)(?<tail>[^`"]*)$") { continue }
-                  $head = $Matches.head; $tail = $Matches.tail
-                  $mine = @([regex]::Matches($Matches.owners, $owner) | Where-Object { $ids -contains [long]$_.Groups['pid'].Value })
-                  if ($mine) { Write-Host "tcp: ${head}users:($($mine.Value -join ','))$tail" }
+                  if ($line -notmatch "^[^`"]*users:\((?<owners>$owner(?:,$owner)*)\)[^`"]*$") { continue }
+                  $foreign = @([regex]::Matches($Matches.owners, $owner) | Where-Object { $ids -notcontains [long]$_.Groups['pid'].Value })
+                  if ($foreign.Count -eq 0) { Write-Host "tcp: $line" }
                 }
               }
               if ($IsWindows) {
@@ -1736,20 +1741,21 @@ jobs:
               $before = $clock.Elapsed.TotalSeconds
               $look = Get-PrefetchLook $err
               $quiet = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
-              if ($quiet -lt $stall) { continue }
               if ($git.HasExited) { break }
+              if ($quiet -lt $stall) {
+                if ($stood) { Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it is not cut" }
+                $stood = $false
+                continue
+              }
+              if ($stood) { $stop = $true; break }
               $stood = $true
               Write-Host "checkout prefetch: try $try stands still: nothing moved for $([int]$quiet) s, $([int]$clock.Elapsed.TotalSeconds) s after its start"
               Write-PrefetchEvidence $try $err
-              if ($git.HasExited) { break }
-              # The evidence took time. A fetch that moved meanwhile goes on, and its stall time starts anew.
+              # The evidence took time. This reading takes in what moved meanwhile, and the next look, one poll
+              # later as always, decides: a fetch that moved goes on, and its stall time starts anew.
               $before = $clock.Elapsed.TotalSeconds
               $look = Get-PrefetchLook $err
-              $quiet = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
-              if ($git.HasExited) { break }
-              if ($quiet -ge $stall) { $stop = $true; break }
-              $stood = $false
-              Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it is not cut"
+              $null = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
             }
             # It may have ended while the evidence was read, or just before it was stopped: its own exit code counts.
             if ($stop) {
@@ -1862,7 +1868,7 @@ jobs:
       - name: Fetch the full history under a stall watchdog
         # CI-CHECKOUT-STALL-BOUND-1: the same step in all seven full-history jobs; test_repo_hygiene pins its text.
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
-        timeout-minutes: 20
+        timeout-minutes: 25
         # Fixed here: a step's own value wins over the job, the workflow and what an earlier step put in GITHUB_ENV.
         env:
           PREFETCH_STALL_SECONDS: "120"
@@ -1872,10 +1878,10 @@ jobs:
           # Fills .git before the checkout action runs, so the action's own fetch finds every object
           # present. A try is cut only when for PREFETCH_STALL_SECONDS nothing moves: no new bytes under
           # .git/objects, no new progress text from git, no process started or ended and no CPU used in
-          # the tree of the fetch, and nothing moves while its evidence is read either. A slow fetch that
-          # still moves is never cut here. The bound is the step limit of 20 minutes, inside the job limit:
-          # it holds one cut and then the slowest good fetch measured, not always two. Only when each try
-          # stalls at its start does the script end by itself before that. Three tries. A fetch that ends
+          # the tree of the fetch, and that stays so up to the next look after its evidence was read. A slow
+          # fetch that still moves is never cut here. The bound is the step limit of 25 minutes, inside the
+          # job limit: it holds two tries that stall at their start and then the slowest good fetch measured.
+          # When all three stall at their start, the script ends by itself before that. A fetch that ends
           # well while its evidence is read has fetched. When a try was cut or a process cannot be stopped,
           # and no try fetched, the step fails. When all three ended by themselves with an error, the step
           # warns and leaves the fetch to the checkout action, whose own failure still fails the job. No
@@ -1939,8 +1945,9 @@ jobs:
           function Step-PrefetchQuiet([hashtable]$State, [string]$Mark, [double]$Cpu, [double]$Before, [double]$After) {
             # Seconds without movement, never more than the real ones: counted from the END of the look that
             # last saw movement to the START of this one. CPU counts from 1 % of one core since the last look,
-            # so that the few wake-ups of a waiting git do not pass for work.
-            if ($Mark -ne $State.Mark -or ($Cpu - $State.Cpu) -gt 10 * ($Before - $State.Seen)) { $State.Moved = $After }
+            # so that the few wake-ups of a waiting git do not pass for work. Only the reading after a short
+            # evidence comes sooner than one poll; it is measured as a whole poll.
+            if ($Mark -ne $State.Mark -or ($Cpu - $State.Cpu) -gt 10 * [Math]::Max($Before - $State.Seen, $poll)) { $State.Moved = $After }
             $State.Mark = $Mark; $State.Cpu = $Cpu; $State.Seen = $Before
             return [Math]::Max(0.0, $Before - $State.Moved)
           }
@@ -1969,13 +1976,12 @@ jobs:
             try {
               if ($IsLinux) {
                 # One line for each connection; it names its owners: users:(("git-remote-http",pid=12,fd=5)). A
-                # shared one has more. Only owners in the tree are printed; a line in any other form is left out.
+                # shared one has more. It is printed only when all of them are in the tree of the fetch.
                 $owner = '\("[^"]*",pid=(?<pid>[0-9]{1,10}),fd=[0-9]+\)'
                 foreach ($line in (ss -HOtnpi state established '( dport = :443 )')) {
-                  if ($line -notmatch "^(?<head>[^`"]*)users:\((?<owners>$owner(?:,$owner)*)\)(?<tail>[^`"]*)$") { continue }
-                  $head = $Matches.head; $tail = $Matches.tail
-                  $mine = @([regex]::Matches($Matches.owners, $owner) | Where-Object { $ids -contains [long]$_.Groups['pid'].Value })
-                  if ($mine) { Write-Host "tcp: ${head}users:($($mine.Value -join ','))$tail" }
+                  if ($line -notmatch "^[^`"]*users:\((?<owners>$owner(?:,$owner)*)\)[^`"]*$") { continue }
+                  $foreign = @([regex]::Matches($Matches.owners, $owner) | Where-Object { $ids -notcontains [long]$_.Groups['pid'].Value })
+                  if ($foreign.Count -eq 0) { Write-Host "tcp: $line" }
                 }
               }
               if ($IsWindows) {
@@ -2026,20 +2032,21 @@ jobs:
               $before = $clock.Elapsed.TotalSeconds
               $look = Get-PrefetchLook $err
               $quiet = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
-              if ($quiet -lt $stall) { continue }
               if ($git.HasExited) { break }
+              if ($quiet -lt $stall) {
+                if ($stood) { Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it is not cut" }
+                $stood = $false
+                continue
+              }
+              if ($stood) { $stop = $true; break }
               $stood = $true
               Write-Host "checkout prefetch: try $try stands still: nothing moved for $([int]$quiet) s, $([int]$clock.Elapsed.TotalSeconds) s after its start"
               Write-PrefetchEvidence $try $err
-              if ($git.HasExited) { break }
-              # The evidence took time. A fetch that moved meanwhile goes on, and its stall time starts anew.
+              # The evidence took time. This reading takes in what moved meanwhile, and the next look, one poll
+              # later as always, decides: a fetch that moved goes on, and its stall time starts anew.
               $before = $clock.Elapsed.TotalSeconds
               $look = Get-PrefetchLook $err
-              $quiet = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
-              if ($git.HasExited) { break }
-              if ($quiet -ge $stall) { $stop = $true; break }
-              $stood = $false
-              Write-Host "checkout prefetch: try $try moves again, $([int]$clock.Elapsed.TotalSeconds) s after its start; it is not cut"
+              $null = Step-PrefetchQuiet $state $look.Mark $look.Cpu $before $clock.Elapsed.TotalSeconds
             }
             # It may have ended while the evidence was read, or just before it was stopped: its own exit code counts.
             if ($stop) {

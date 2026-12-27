@@ -226,7 +226,7 @@ CHECKOUT_STEP_FORM = re.compile(
     r"env:\n" + "".join(f'  {name}: "{value}"\n' for name, value in CHECKOUT_STALL_ENV.items())
 )
 # A full-history checkout needs the watchdog step directly before it. The one exception: the router
-# job as a whole may take 10 minutes, which is less than the watchdog's own 20 minutes.
+# job as a whole may take 10 minutes, which is less than the watchdog's own 25 minutes.
 CHECKOUT_UNWATCHED_JOB = "protected-check-route"
 
 
@@ -238,7 +238,9 @@ PREFETCH_STALL_SECONDS = 120
 PREFETCH_POLL_SECONDS = 5
 PREFETCH_PAUSE_SECONDS = 15
 PREFETCH_TRIES = 3
-PREFETCH_STEP_MINUTES = 20
+# r10: the same limit as a checkout. With 20 minutes a fetch that worked for 200 s, failed by itself and
+# then took 1015 s was cut, although it got through on master.
+PREFETCH_STEP_MINUTES = CHECKOUT_STEP_MINUTES
 # Allowances, not settings of the script: one look at the tree, and evidence plus stop and clean-up.
 PREFETCH_LOOK_SECONDS = 1
 PREFETCH_EVIDENCE_SECONDS = 30
@@ -259,7 +261,7 @@ PREFETCH_ENV = {
 }
 # r8: the text of the step, from its name to the end of `run`, with LF line ends. One edit of all seven
 # copies would pass a comparison of the copies.
-PREFETCH_STEP_SHA256 = "1a548a7ae6295de44335ee5cabf084f0ea0f38d262569757eae6d34d928b6445"
+PREFETCH_STEP_SHA256 = "5cd2f6d8c2f6f967500eb3aff55e751286ea6995db98865ad0b5bf12bd574c81"
 
 # r8: the inputs of every checkout step that the guard covers, by workflow and job. Another `ref`
 # tests another commit than the one the job reports on.
@@ -299,8 +301,17 @@ def checkout_input_problems(workflow_name: str, workflow_text: str) -> list[str]
 
 
 def prefetch_cut_bound(stall: float, poll: float, look: float) -> float:
-    """The longest time from the last movement of a fetch to the end of the look that cuts it."""
+    """The longest time from the last movement of a fetch to the end of the look that finds it still."""
     return stall + 2 * poll + 4 * look
+
+
+def prefetch_cut_seconds() -> int:
+    """The longest time that a try takes when it stalls at its start and is cut.
+
+    r10: after the evidence there is one reading and then one ordinary look, a whole poll later.
+    """
+    still = prefetch_cut_bound(PREFETCH_STALL_SECONDS, PREFETCH_POLL_SECONDS, PREFETCH_LOOK_SECONDS)
+    return int(still) + PREFETCH_EVIDENCE_SECONDS + PREFETCH_POLL_SECONDS + 2 * PREFETCH_LOOK_SECONDS
 
 
 def prefetch_steps(workflow_text: str) -> dict[str, list[str]]:
@@ -3219,18 +3230,24 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertGreaterEqual(sites, 17)
 
     def test_the_checkout_guard_pins_the_inputs_of_every_step(self) -> None:
-        # Each change keeps the accepted form, so only the pin can see it.
+        # The first changes keep the accepted form, so only the pin can see them. The credential input is
+        # held by both.
         router = "          fetch-depth: 0\n          ref: ${{ env.ROUTER_HEAD }}\n"
-        gui = "\n  windows-gui-pilot:\n"
+        gui ="\n  windows-gui-pilot:\n"
         plain = "        persist-credentials: false\n"
         shallow = "          fetch-depth: 1\n        timeout-minutes: 25\n"
-        for label, name, after, old, new in (
-            ("the router checks the base out", "tests.yml", "", router, router.replace("ROUTER_HEAD", "ROUTER_BASE")),
-            ("the router checks the default ref out", "tests.yml", "", router, "          fetch-depth: 0\n"),
-            ("an added ref", "tests.yml", "", shallow, shallow.replace("        t", "          ref: ${{ env.OTHER }}\n        t")),
-            ("an added ref in a release", "macOS-Intel.yml", "", plain, plain + "        ref: ${{ env.OTHER }}\n"),
-            ("a removed ref", "tests.yml", gui, "          ref: ${{ env.EXPECTED_ROUTE_HEAD }}\n", ""),
-            ("a removed depth", "tests.yml", "", shallow, "        timeout-minutes: 25\n"),
+        signed = "          persist-credentials: false\n          fetch-depth: 0\n        timeout-minutes: 25\n"
+        for label, name, after, old, new, formed in (
+            ("the router checks the base out", "tests.yml", "", router, router.replace("ROUTER_HEAD", "ROUTER_BASE"), True),
+            ("the router checks the default ref out", "tests.yml", "", router, "          fetch-depth: 0\n", True),
+            ("an added ref", "tests.yml", "", shallow, shallow.replace("        t", "          ref: ${{ env.OTHER }}\n        t"), True),
+            ("an added ref in a release", "macOS-Intel.yml", "", plain, plain + "        ref: ${{ env.OTHER }}\n", True),
+            ("a removed ref", "tests.yml", gui, "          ref: ${{ env.EXPECTED_ROUTE_HEAD }}\n", "", True),
+            ("a removed depth", "tests.yml", "", shallow, "        timeout-minutes: 25\n", True),
+            ("the credentials stay", "tests.yml", "", signed, signed.replace("false", "true"), False),
+            ("the credentials stay by default", "tests.yml", "", signed, signed.partition("\n")[2], False),
+            ("the credentials stay in a release", "macOS-Intel.yml", "", plain, plain.replace("false", "true"), False),
+            ("the credentials stay in a release by default", "macOS-Intel.yml", "", plain, "", False),
         ):
             with self.subTest(label=label):
                 workflow = (ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
@@ -3238,7 +3255,7 @@ class RepoHygieneTests(unittest.TestCase):
                 head, mark, tail = workflow.partition(after) if after else ("", "", workflow)
                 self.assertIn(old, tail)
                 changed = head + mark + tail.replace(old, new, 1)
-                self.assertEqual(checkout_bound_problems(changed), [])
+                self.assertEqual(checkout_bound_problems(changed) == [], formed)
                 self.assertNotEqual(checkout_input_problems(name, changed), [])
 
     def test_the_checkout_guard_refuses_full_history_without_the_watchdog(self) -> None:
@@ -3567,13 +3584,17 @@ class RepoHygieneTests(unittest.TestCase):
         first = "        run: |\n          # Fills .git before"
         leave = "          if ($env:GITHUB_EVENT_NAME -eq 'merge_group') { exit 0 }\n"
         poll = '          PREFETCH_POLL_SECONDS: "5"\n'
+        stall, pause = '          PREFETCH_STALL_SECONDS: "120"\n', '          PREFETCH_PAUSE_SECONDS: "15"\n'
+        limit = "        timeout-minutes: 25\n        # Fixed here"
         jobs = len(PREFETCH_JOBS)
         text, keys, outside = "not the pinned one", "has other keys", "outside the step"
         for label, old, new, count, reason in (
             ("the shell line ends before the script", '-Command "$ErrorActionPreference', '-Command "exit 0; $ErrorActionPreference', None, text),
             ("the script ends at its first line", first, first.replace("          #", leave + "          #"), jobs, text),
             ("the script is retuned", "          $done = $false;", "          $stall = 9999; $done = $false;", jobs, text),
-            ("another value in the mapping", poll, poll.replace("5", "9999"), jobs, keys),
+            ("another stall time in the mapping", stall, stall.replace("120", "9999"), jobs, keys),
+            ("another poll time in the mapping", poll, poll.replace("5", "9999"), jobs, keys),
+            ("no pause in the mapping", pause, pause.replace("15", "0"), jobs, keys),
             ("a value missing in the mapping", poll, "", jobs, keys),
             ("one more value in the mapping", poll, poll + '          OTHER: "x"\n', jobs, keys),
             ("`if` on all seven steps", name, name + skip, jobs, keys),
@@ -3584,7 +3605,7 @@ class RepoHygieneTests(unittest.TestCase):
             ("space before the colon, on the job", "\n    steps:\n", '\n    env:\n      PREFETCH_POLL_SECONDS : "9"\n    steps:\n', None, outside),
             ("set by an earlier step", "\n    steps:\n", "\n    steps:\n      - run: echo prefetch_stall_seconds=0 >> $GITHUB_ENV\n", None, outside),
             ("set in the script", "          $done = $false", "          $env:PREFETCH_STALL_SECONDS = 0\n          $done = $false", jobs, "sets a setting"),
-            ("another limit on all seven", "        timeout-minutes: 20\n", "        timeout-minutes: 21\n", jobs, keys),
+            ("another limit on all seven", limit, limit.replace("25", "26"), jobs, keys),
             ("one copy that differs", "$stall = 120;", "$stall = 121;", 1, "not the same in every job"),
             ("one copy that is missing", step, "", 1, "does not stand once in each"),
         ):
@@ -3596,29 +3617,63 @@ class RepoHygieneTests(unittest.TestCase):
     def test_the_prefetch_step_limit_holds_one_cut_and_the_slowest_good_checkout(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
         self.assertTrue(prefetch_script(workflow))
-        cut = int(prefetch_cut_bound(PREFETCH_STALL_SECONDS, PREFETCH_POLL_SECONDS, PREFETCH_LOOK_SECONDS))
+        cut = prefetch_cut_seconds()
+        self.assertEqual(cut, 171)
         limit = PREFETCH_STEP_MINUTES * 60
-        # One failed try of any length up to the cut, its evidence and the look after it, the pause, then
-        # a good fetch.
-        spent = PREFETCH_EVIDENCE_SECONDS + PREFETCH_LOOK_SECONDS
-        worst = max(
-            lost + evidence + PREFETCH_PAUSE_SECONDS + good
-            for lost in range(0, cut + 1)
-            for evidence in range(0, spent + 1)
-            for good in (1, 36, CHECKOUT_SLOWEST_GOOD_SECONDS)
-        )
-        self.assertEqual(worst, 1195)
-        self.assertLess(worst, limit)
+        # Lost tries of any length up to the cut, each with its pause, then a good fetch.
+        worst = {
+            cuts: max(
+                sum(lost) + cuts * PREFETCH_PAUSE_SECONDS + good
+                for lost in itertools.product(range(0, cut + 1), repeat=cuts)
+                for good in (1, 36, CHECKOUT_SLOWEST_GOOD_SECONDS)
+            )
+            for cuts in range(PREFETCH_TRIES)
+        }
+        self.assertEqual(worst, {0: 1015, 1: 1201, 2: 1387})
+        self.assertLess(max(worst.values()), limit)
         # Only when each try stalls at its START does the script end the step by itself within this time.
         # A try that moves before it stalls takes longer; then the step limit is the bound.
-        all_cut = PREFETCH_TRIES * (cut + spent) + (PREFETCH_TRIES - 1) * PREFETCH_PAUSE_SECONDS
-        self.assertEqual(all_cut, 525)
+        all_cut = PREFETCH_TRIES * cut + (PREFETCH_TRIES - 1) * PREFETCH_PAUSE_SECONDS
+        self.assertEqual(all_cut, 543)
         self.assertLess(all_cut, limit)
-        # The limit holds one cut before the slowest good fetch, not two. Past it the step ends red.
-        self.assertGreater(2 * (cut + spent + PREFETCH_PAUSE_SECONDS) + CHECKOUT_SLOWEST_GOOD_SECONDS, limit)
         limits = workflow_job_timeouts(workflow)
         for job in PREFETCH_JOBS:
             self.assertLess(PREFETCH_STEP_MINUTES, limits[job], job)
+
+    def test_the_prefetch_step_limit_holds_a_fetch_that_fails_and_is_tried_again(self) -> None:
+        # r10. No stall: a lost try works, ends by itself with an error, and the next one starts. What the
+        # checkout action got through on master must get through here.
+        limit = PREFETCH_STEP_MINUTES * 60
+
+        def here(lost: tuple[int, ...], good: int) -> int:
+            # Each try can end during a look, and each lost one has its evidence and the pause.
+            each = PREFETCH_EVIDENCE_SECONDS + PREFETCH_PAUSE_SECONDS
+            return sum(lost) + len(lost) * each + good + (len(lost) + 1) * PREFETCH_LOOK_SECONDS
+
+        def on_master(lost: tuple[int, ...], good: int) -> int:
+            return sum(lost) + len(lost) * 10 + good  # the action's shortest pause
+
+        # The path of the CI integrity key on 7bfe1b51. The limit was 1200 s.
+        self.assertEqual((on_master((200,), 1015), here((200,), 1015)), (1225, 1262))
+        self.assertLess(here((200,), 1015), limit)
+        # At most this much longer than on master, so every path up to `sure` seconds there fits.
+        lost_most = PREFETCH_TRIES - 1
+        sure = limit - 1 - (here((0,) * lost_most, 0) - on_master((0,) * lost_most, 0))
+        self.assertEqual(sure, 1426)
+        paths = [
+            (lost, good)
+            for failed in range(PREFETCH_TRIES)
+            for lost in itertools.product(range(0, 1500, 25), repeat=failed)
+            for good in (1, 36, 200, 600, CHECKOUT_SLOWEST_GOOD_SECONDS)
+        ]
+        late = [path for path in paths if here(*path) >= limit]
+        self.assertGreater(min(on_master(*path) for path in late), sure)
+        self.assertGreater(sum(on_master(*path) <= sure for path in paths), 4000)
+        # An Ubuntu shard has 30 minutes and about 687 s of tests, so master gets no longer path through.
+        # A Windows job of 45 or 50 minutes could hold one: it is cut here, as a checkout of more than 25
+        # minutes is by the limit of the checkout steps.
+        limits = workflow_job_timeouts((ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8"))
+        self.assertLess(limits["repo-hygiene-python-ubuntu-shard"] * 60 - 687, sure)
 
     def require_pwsh(self) -> None:
         for tool in ("pwsh", "git"):
@@ -3706,6 +3761,14 @@ class RepoHygieneTests(unittest.TestCase):
               static [double]$KilledAfter = 0
               [int]$Id = 7; [int]$Handle = 1; [double]$EndsAt; [int]$OwnCode; [double]$DiesAfter
               [double]$Began; [double[]]$Moves; [double]$KilledAt = [double]::PositiveInfinity
+              [hashtable]$Work
+              [double]Cpu() {
+                # In ms: $Rate each second between $From and $Until, and one clock tick of 10 ms each $Every seconds.
+                if (-not $this.Work) { return 0.0 }
+                $w = $this.Work; $t = [Fetch]::Now - $this.Began
+                if ($w.Every) { return 10 * [Math]::Floor(($t + $w.Phase) / $w.Every) }
+                return $w.Rate * [Math]::Max(0.0, [Math]::Min($t, $w.Until) - $w.From)
+              }
               [double]Until() { return [Math]::Min($this.EndsAt, $this.KilledAt + $this.DiesAfter) }
               [bool]WaitForExit([int]$Ms) {
                 $limit = [Fetch]::Now + $Ms / 1000
@@ -3723,20 +3786,20 @@ class RepoHygieneTests(unittest.TestCase):
             $clock = [pscustomobject]@{ Zero = 0.0 }
             $clock | Add-Member ScriptMethod Restart { $this.Zero = [Fetch]::Now }
             $clock | Add-Member ScriptProperty Elapsed { [timespan]::FromSeconds([Fetch]::Now - $this.Zero) }
-            # A plan: its own end, its exit code, how long it lasts once killed, and when its bytes grow.
+            # A plan: its own end, its exit code, how long it lasts once killed, when its bytes grow, its CPU.
             function Start-Process {
               $p = $plan[$try - 1]
-              [Fetch]@{ Began = [Fetch]::Now; EndsAt = [Fetch]::Now + $p[0]; OwnCode = $p[1]; DiesAfter = $p[2]; Moves = $p[3] }
+              [Fetch]@{ Began = [Fetch]::Now; EndsAt = [Fetch]::Now + $p[0]; OwnCode = $p[1]; DiesAfter = $p[2]; Moves = $p[3]; Work = $p[4] }
             }
             function Start-Sleep([double]$Seconds, [double]$Milliseconds) { [Fetch]::Now += $Seconds + $Milliseconds / 1000 }
             function Get-PrefetchTree { if (-not $git.HasExited) { $git } }
-            # A look sees what has grown when it begins, and takes $lookTime s.
+            # A look sees what has grown when it begins, takes $lookTime s and reads the CPU at its end.
             $lookTime = 0.0
             function Get-PrefetchLook {
               $grown = 0
               foreach ($at in $git.Moves) { if ($git.Began + $at -le [Fetch]::Now) { $grown++ } }
               [Fetch]::Now += $lookTime
-              @{ Mark = "$grown"; Cpu = 0.0 }
+              @{ Mark = "$grown"; Cpu = $git.Cpu() }
             }
             function Write-PrefetchEvidence { $script:evidence++; [Fetch]::Now += $evidenceTime }
             function Get-ChildItem { }
@@ -3762,10 +3825,11 @@ class RepoHygieneTests(unittest.TestCase):
               if ($WantEvidence -ge 0 -and ($got -ne $Want -or $evidence -ne $WantEvidence)) { $wrong.Add("${Name}: got $got evidence=$evidence, want $Want evidence=$WantEvidence") }
             }
             $good = @(1.0, 0, 0.0)
-            # 1. One try against the clock. The watchdog decides at 120 s, the evidence takes $e s, and a
-            # killed fetch lasts $d s more. Its own end counts up to the moment it would have died.
-            foreach ($e in 0, 5, 30) { foreach ($d in 0, 0.5, 9.5) { foreach ($at in @(0, 60) + @(46..66 | ForEach-Object { $_ * 2.5 })) { foreach ($code in 0, 128) {
-              $own = $at -le 120 + $e + $d
+            # 1. One try against the clock. It stands still at 120 s, the evidence takes $e s, the look that
+            # decides comes 5 s later, and a killed fetch lasts $d s more. Its own end counts up to the
+            # moment it would have died.
+            foreach ($e in 0, 5, 30) { foreach ($d in 0, 0.5, 9.5) { foreach ($at in @(0, 60) + @(46..68 | ForEach-Object { $_ * 2.5 })) { foreach ($code in 0, 128) {
+              $own = $at -le 125 + $e + $d
               $first = if (-not $own) { 'cut fetched' } elseif ($code) { 'failed fetched' } else { 'fetched' }
               $seen = if ($at -gt 120 -or $code) { 1 } else { 0 }
               Test-Point "end $at code $code evidence $e dies $d" @(@($at, $code, $d), $good) $e "$first green checkouts=1" $seen
@@ -3791,22 +3855,25 @@ class RepoHygieneTests(unittest.TestCase):
               Test-Point "$a $b $c" @($ways[$a][0], $ways[$b][0], $ways[$c][0]) 5 "$($said -join ' ') $end" $seen
             } } }
             Show-Group 'three tries'
-            # 4. The decision falls at 120 s and the evidence takes 5 s. First the three plain cases.
+            # 4. It stands still at 120 s and the evidence takes 5 s. The look at 130 s decides. First the
+            # three plain cases.
             Test-Point 'grows and ends well' @(@(200.0, 0, 0.0, @(121.0)), $good) 5 'moves fetched green checkouts=1' 1
             if ([Fetch]::KilledAfter -ne $never) { $wrong.Add("a fetch that moved was killed after $([Fetch]::KilledAfter)") }
             Test-Point 'does not grow' @(@(200.0, 0, 0.0, @()), $good) 5 'cut fetched green checkouts=1' 1
-            if ([Fetch]::KilledAfter -ne 125) { $wrong.Add("a still fetch was killed after $([Fetch]::KilledAfter)") }
-            # Seen at 125 s. Still for 120 s at 245 s, and the evidence of that takes 5 s again.
+            if ([Fetch]::KilledAfter -ne 130) { $wrong.Add("a still fetch was killed after $([Fetch]::KilledAfter)") }
+            # Seen at 125 s. Still for 120 s at 245 s, and evidence and one more look take 10 s again.
             Test-Point 'grows and stops for good' @(@($never, 0, 0.0, @(121.0)), $good) 5 'moves cut fetched green checkouts=1' 2
-            if ([Fetch]::KilledAfter -ne 250) { $wrong.Add("a fetch that stopped for good was killed after $([Fetch]::KilledAfter)") }
-            # It ends at 100 s after it grew inside the evidence: never cut, and a failure has its own evidence.
-            foreach ($e in 5, 30) { foreach ($n in 1..10) { foreach ($code in 0, 128) {
-              $at = 120 + $e * $n / 10
+            if ([Fetch]::KilledAfter -ne 255) { $wrong.Add("a fetch that stopped for good was killed after $([Fetch]::KilledAfter)") }
+            # It ends at 100 s after it grew inside the evidence or the 5 s after it: never cut, and a failure
+            # has its own evidence.
+            foreach ($e in 0, 0.5, 5, 30) { foreach ($half in 1..(2 * $e + 10)) { foreach ($code in 0, 128) {
+              $at = 120 + $half / 2
               $want = if ($code) { 'moves failed fetched' } else { 'moves fetched' }
               Test-Point "grows at $at, code $code, evidence $e" @(@(($at + 100), $code, 0.0, @($at)), $good) $e "$want green checkouts=1" $(if ($code) { 2 } else { 1 })
             } } }
             # It grows once or twice and then never again. Whatever the times: it is cut, but not before it was
-            # still for the stall time, and no later than the bound of one cut with two evidences and looks.
+            # still for the stall time, and no later than the bound of one cut with two evidences, each with
+            # the reading after it and one ordinary look.
             foreach ($lookTime in 0.0, 1.0) { foreach ($e in 0, 5, 30) { foreach ($at in 0, 60, 115, 119, 120, 120.5, 121, 124, 125, 126, 131, 150, 151, 152, 160) {
               foreach ($gap in 0, 3, 60, 121, 126) {
                 $at2 = $at + $gap
@@ -3815,11 +3882,39 @@ class RepoHygieneTests(unittest.TestCase):
                 $last = 0.0
                 foreach ($m in $at, $at2) { if ($m -le $end - $lookTime) { $last = $m } }
                 if ($end -lt $last + $stall) { $wrong.Add("moves at $at and ${at2}, evidence $e, look ${lookTime}: killed after $end") }
-                if ($end -gt $last + $stall + 2 * $poll + 4 * $lookTime + 2 * ($e + $lookTime)) { $wrong.Add("moves at $at and ${at2}, evidence $e, look ${lookTime}: killed only after $end") }
+                if ($end -gt $last + $stall + 2 * $poll + 4 * $lookTime + 2 * ($e + $poll + 2 * $lookTime)) { $wrong.Add("moves at $at and ${at2}, evidence $e, look ${lookTime}: killed only after $end") }
               }
             } } }
             $lookTime = 0.0
             Show-Group 'moves again'
+            # 5. CPU alone, no byte and no text. More than 1 % of a core over a poll is work, as in every look:
+            # 50 ms in 5 s. First 250 ms at the end of a long evidence and one clock tick in a short one.
+            Test-Point 'works from 149.75 s' @(@(400.0, 0, 0.0, @(), @{ From = 149.75; Until = $never; Rate = 1000 }), $good) 30 'moves fetched green checkouts=1' 1
+            Test-Point 'one tick at 120.25 s' @(@($never, 0, 0.0, @(), @{ Every = 5; Phase = 4.75 }), $good) 0.5 'cut fetched green checkouts=1' 1
+            # It works for 3 s while the evidence is read, and never again.
+            Test-Point 'works from 122 to 125 s' @(@($never, 0, 0.0, @(), @{ From = 122; Until = 125; Rate = 1000 }), $good) 30 'moves cut fetched green checkouts=1' 2
+            # It begins to work at each point of the evidence and goes on: never cut above 1 %, cut at or below it.
+            foreach ($e in 0, 0.5, 5, 30) { foreach ($half in 0..(2 * $e)) { foreach ($rate in 0, 9.9, 11, 1000) {
+              $from = 120 + $half / 2; $works = $rate -gt 10
+              $work = @{ From = $from; Until = $never; Rate = $rate }
+              $want = if ($works) { 'moves fetched' } else { 'cut fetched' }
+              Test-Point "works from $from at $rate, evidence $e" @(@(($from + 200), 0, 0.0, @(), $work), $good) $e "$want green checkouts=1" 1
+              $end = [Fetch]::KilledAfter
+              if ($end -ne $(if ($works) { $never } else { 125 + $e })) { $wrong.Add("works from $from at $rate, evidence ${e}: killed after $end") }
+              if ($works) {
+                $lookTime = 1.0
+                Test-Point 'slow looks' @(@(($from + 200), 0, 0.0, @(), $work), $good) $e '' -1
+                if ([Fetch]::KilledAfter -ne $never) { $wrong.Add("works from $from at $rate, evidence $e, slow looks: killed after $([Fetch]::KilledAfter)") }
+                $lookTime = 0.0
+              }
+            } } }
+            # A waiting git: one or four clock ticks in each 5 s, from every phase. It is cut on time.
+            foreach ($e in 0, 0.5, 5, 30) { foreach ($every in 5, 1.25) { foreach ($quarter in 0..19) {
+              $idle = @{ Every = $every; Phase = $quarter / 4 }
+              Test-Point "a tick each $every s, phase $($idle.Phase), evidence $e" @(@($never, 0, 0.0, @(), $idle), $good) $e 'cut fetched green checkouts=1' 1
+              if ([Fetch]::KilledAfter -ne 125 + $e) { $wrong.Add("a tick each $every s, phase $($idle.Phase), evidence ${e}: killed after $([Fetch]::KilledAfter)") }
+            } } }
+            Show-Group 'works by CPU'
             """
         output = self.run_with_stand_ins(
             ("Step-PrefetchQuiet", "Stop-PrefetchTree"), stand_ins, script[script.index("$done = $false") :]
@@ -3827,10 +3922,11 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertEqual(
             output.splitlines(),
             [
-                "own end points=414 wrong=0",
+                "own end points=450 wrong=0",
                 "after a kill points=50 wrong=0",
                 "three tries points=125 wrong=0",
-                "moves again points=493 wrong=0",
+                "moves again points=675 wrong=0",
+                "works by CPU points=613 wrong=0",
             ],
         )
 
@@ -3893,10 +3989,10 @@ class RepoHygieneTests(unittest.TestCase):
         for count in (1, 2, 3):
             for owners in itertools.product(ours + foreign + unclear, repeat=count):
                 lines.append(f"{head}users:({','.join(owners)}){tail}")
-                mine = [owner for owner in owners if owner in ours]
-                if mine and not set(owners) & set(unclear):
-                    printed.append(f"tcp: {head}users:({','.join(mine)}){tail}")
-        self.assertEqual((len(lines), len(printed)), (584, 174))
+                # r10: one owner outside the fetch, and the whole connection is left out.
+                if set(owners) <= set(ours):
+                    printed.append(f"tcp: {lines[-1]}")
+        self.assertEqual((len(lines), len(printed)), (584, 14))
         # No owner, a cut line, and one with something after its list that may name a process.
         whole = f"{head}users:({ours[0]})"
         lines += ["", head + tail, whole[:-1], whole[:-9], f"{whole} users:({foreign[0]})", foreign[0] + whole]
