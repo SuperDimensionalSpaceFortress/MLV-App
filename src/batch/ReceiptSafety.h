@@ -19,13 +19,6 @@ static inline bool receiptSanitizeClipLocalDualIsoState( ReceiptSettings *receip
 
     if( detectedValidity == DISO_VALID )
     {
-        /* Preserve explicit forced overrides (dualIsoForced == DISO_FORCED) used to
-         * rescue clips whose auto-calibration produces black or striped frames. */
-        if( receipt->dualIsoForced() == DISO_FORCED )
-        {
-            return false;
-        }
-
         if( receipt->dualIsoForced() != DISO_VALID )
         {
             receipt->setDualIsoForced( DISO_VALID );
