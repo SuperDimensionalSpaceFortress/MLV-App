@@ -14,8 +14,7 @@
 
 /* Curves::setConfiguration / HueVsDiagram::setConfiguration, without the widget: the string holds up to
  * maxLines lines, each "x;y;x;y;..." and lines separated by '?'. An empty string, or one that runs out
- * before maxLines, leaves the remaining lines out (the widget keeps whatever it already had; the headless
- * processing object keeps its defaults). */
+ * before maxLines, leaves the remaining lines out. applyGrade decides which texts are usable before it applies one. */
 QList<QVector<float>> ReceiptGradeApplier::parseCurveConfiguration(const QString &configIn, int maxLines)
 {
     QList<QVector<float>> lines;
@@ -113,8 +112,8 @@ static void applyGradationCurve( processingObject_t *processing, const QString &
 static void applyHueVsCurve( processingObject_t *processing, const QString &config, uint8_t channel )
 {
     /* HueVsDiagram.cpp: HueVsHue 0, HueVsSaturation 1, HueVsLuminance 2, LuminanceVsSaturation 3.
-     * An empty string never reaches here (applyGrade refuses it: the widget keeps its curve); any other string
-     * clears the widget's line first, so a line without points resets the channel (r2, adversary a423ff7f A4). */
+     * Only a text that ReceiptSettings::usableHueCurve took reaches here, so the line has two points or more, as in
+     * the widget. A line without points would reset the channel (r2, adversary a423ff7f A4). */
     const QList<QVector<float>> lines = ReceiptGradeApplier::parseCurveConfiguration( config, 1 );
     std::vector<float> xs, ys;
     if( !lines.isEmpty() ) splitPoints( lines.first(), &xs, &ys );
@@ -299,8 +298,8 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
     processingSetHighlights( processing, highlights( receipt->highlights() ) );
 
     /* ---- Curves ---- */
-    /* sol r4b A3: Curves::setConfiguration returns before it applies anything when the text runs out before
-     * the fourth line, so the GUI keeps whatever curve it had. That curve is not in the receipt; report it. */
+    /* sol r4b A3: a text that runs out before the fourth line is broken. The widget shows the default curve for it,
+     * which is not the user's grade; report it. An empty text is the default curve already (setGradationCurve). */
     const QList<QVector<float>> gradationLines = ReceiptGradeApplier::parseCurveConfiguration( receipt->gradationCurve(), 4 );
     if( gradationLines.size() < 4 )
         result.unsupported << QStringLiteral("gradation-curve-incomplete");
@@ -323,17 +322,17 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
         if( invalid.isEmpty() ) applyGradationCurve( processing, receipt->gradationCurve() );
         else result.unsupported << invalid;
     }
-    /* sol r5 A4: HueVsDiagram::setConfiguration returns at once on an empty string, so the GUI keeps the curve
-     * it had, which the receipt does not carry; report it rather than leave the default in place. */
+    /* CURVE-WIDGETS-KEEP-PREVIOUS-CLIP-CURVE-1: the same check as HueVsDiagram::setConfiguration. The widget shows the
+     * default curve for a broken text; that is not the user's grade, so the batch refuses it and sends nothing. */
     {
-        const QString hueCurves[4] = { receipt->hueVsHue(), receipt->hueVsSaturation(),
-                                       receipt->hueVsLuminance(), receipt->lumaVsSaturation() };
+        QString hueCurves[4] = { receipt->hueVsHue(), receipt->hueVsSaturation(),
+                                 receipt->hueVsLuminance(), receipt->lumaVsSaturation() };
         for( int channel = 0; channel < 4; channel++ )
         {
-            if( hueCurves[channel].isEmpty() )
-                result.unsupported << QStringLiteral("hue-curve-empty:%1").arg( channel );
-            else
+            if( ReceiptSettings::usableHueCurve( hueCurves[channel] ) )
                 applyHueVsCurve( processing, hueCurves[channel], static_cast<uint8_t>( channel ) );
+            else
+                result.unsupported << QStringLiteral("hue-curve-invalid:%1").arg( channel );
         }
     }
 

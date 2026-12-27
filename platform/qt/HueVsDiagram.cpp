@@ -6,6 +6,7 @@
  */
 
 #include "HueVsDiagram.h"
+#include "ReceiptSettings.h"
 #include <QPainter>
 #include <QDebug>
 #include <QMouseEvent>
@@ -174,7 +175,8 @@ void HueVsDiagram::resetLineDefaultPoints()
 //Load configuration string to settings
 void HueVsDiagram::setConfiguration(QString config)
 {
-    if( config.size() <= 0 ) return;
+    // A text without a usable curve becomes the default curve and loads like any other (see Curves::setConfiguration).
+    ReceiptSettings::usableHueCurve( config );
     QVector<QPointF> *line;
     line = &m_whiteLine;
 

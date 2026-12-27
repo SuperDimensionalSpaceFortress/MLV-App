@@ -70,16 +70,40 @@ public:
             curve.append( QLatin1Char('?') );
         return true;
     }
+    // CURVE-WIDGETS-KEEP-PREVIOUS-CLIP-CURVE-1: the one check of a curve text, for the widgets of the player and for the
+    // batch. An empty text is the default curve. False = broken: the text becomes the default curve, so a widget never
+    // keeps the curve of another clip, and the batch refuses the receipt.
+    static bool usableGradation( QString &curve )
+    {
+        const bool empty = curve.trimmed().isEmpty();
+        if( !empty && normalizeGradation( curve ) ) return true;
+        curve = ReceiptSettings().gradationCurve();
+        return empty;
+    }
+    // Only the text before the first '?' counts. Fewer than two points (four numbers) are no curve: the default.
+    static bool usableHueCurve( QString &curve )
+    {
+        const QString line = curve.section( QLatin1Char('?'), 0, 0 ).trimmed();
+        const bool usable = validGradationChannel( line );   // an empty line is valid
+        curve = usable && line.count( QLatin1Char(';') ) > 2 ? line : ReceiptSettings().hueVsHue();
+        return usable;
+    }
     void setGradationCurve( QString curve )
     {
-        if( curve.endsWith( QLatin1Char('?') ) && curve.count( QLatin1Char('?') ) == 3 )
+        if( curve.trimmed().isEmpty() ) usableGradation( curve );
+        else if( curve.endsWith( QLatin1Char('?') ) && curve.count( QLatin1Char('?') ) == 3 )
             normalizeGradation( curve );
         m_gradationCurve = curve;
     }
-    void setHueVsHue( QString curve ){m_hueVsHue = curve;}
-    void setHueVsSaturation( QString curve ){m_hueVsSat = curve;}
-    void setHueVsLuminance( QString curve ){m_hueVsLuma = curve;}
-    void setLumaVsSaturation( QString curve ){m_lumaVsSat = curve;}
+    // An empty text is the default curve. A broken one stays as it is, so the batch can refuse it.
+    static QString hueCurveOrDefault( const QString &curve )
+    {
+        return curve.trimmed().isEmpty() ? ReceiptSettings().hueVsHue() : curve;
+    }
+    void setHueVsHue( QString curve ){m_hueVsHue = hueCurveOrDefault( curve );}
+    void setHueVsSaturation( QString curve ){m_hueVsSat = hueCurveOrDefault( curve );}
+    void setHueVsLuminance( QString curve ){m_hueVsLuma = hueCurveOrDefault( curve );}
+    void setLumaVsSaturation( QString curve ){m_lumaVsSat = hueCurveOrDefault( curve );}
 
     void setGradientEnabled( bool on ){m_isGradientEnabled = on;}
     void setGradientExposure( int value ){m_gradientExposure = value;}

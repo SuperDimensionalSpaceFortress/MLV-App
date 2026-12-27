@@ -387,9 +387,9 @@ TEST(ReceiptGradeEngine, OutOfRangeSlidersGradeAsTheSliderEnd)
     ASSERT_EQ(0, countDifferentSamples(headless.renderFrame16(0), gui.renderFrame16(0)));
 }
 
-/* sol r4b A3: a gradation curve with fewer than four lines is never applied by Curves::setConfiguration (it
- * returns before painting), so the GUI keeps an earlier curve the receipt does not carry. Headless reports it
- * and leaves the curve alone instead of applying the partial text. */
+/* sol r4b A3: a gradation curve with fewer than four lines is broken: Curves::setConfiguration shows the default
+ * curve for it, which is not the user's grade. Headless reports it and leaves the curve alone instead of applying the
+ * partial text. An empty text is the default curve in both (CURVE-WIDGETS-KEEP-PREVIOUS-CLIP-CURVE-1). */
 TEST(ReceiptGradeEngine, IncompleteGradationCurveIsUnsupported)
 {
     MlvPipelineFixture partial;
@@ -403,7 +403,8 @@ TEST(ReceiptGradeEngine, IncompleteGradationCurveIsUnsupported)
     const ReceiptGradeResult r2 =
         ReceiptGradeApplier::applyGrade(&none.receipt(), none.video(), none.processing());
     ASSERT_TRUE(r1.unsupported.contains(QStringLiteral("gradation-curve-incomplete")));
-    ASSERT_TRUE(r2.unsupported.contains(QStringLiteral("gradation-curve-incomplete")));
+    ASSERT_TRUE(none.receipt().gradationCurve() == ReceiptSettings().gradationCurve());
+    ASSERT_TRUE(r2.unsupported.isEmpty());
     ASSERT_EQ(ReceiptGradeApplier::gradeFingerprint(none.processing()).toStdString(),
               ReceiptGradeApplier::gradeFingerprint(partial.processing()).toStdString());
 
@@ -701,16 +702,17 @@ TEST(ReceiptGradeEngine, RejectedExternalDarkFrameIsUnsupported)
     ASSERT_EQ(!hasInternal, reported(r3, "dark-frame-internal-missing"));
 }
 
-/* sol r5 A4: HueVsDiagram::setConfiguration ignores an empty string and keeps its earlier curve, so an empty
- * hue curve is reported, never graded as the default. */
-TEST(ReceiptGradeEngine, EmptyHueCurveIsUnsupported)
+/* CURVE-WIDGETS-KEEP-PREVIOUS-CLIP-CURVE-1: an empty hue text is the default curve, in the widget and here. It was
+ * refused (sol r5 A4) while HueVsDiagram::setConfiguration still kept its earlier curve for it. */
+TEST(ReceiptGradeEngine, EmptyHueCurveIsTheDefaultCurve)
 {
     MlvPipelineFixture f;
     ASSERT_TRUE(openGraded(&f));
     f.receipt().setHueVsHue(QString());
+    ASSERT_TRUE(f.receipt().hueVsHue() == ReceiptSettings().hueVsHue());
     const ReceiptGradeResult r = ReceiptGradeApplier::applyGrade(&f.receipt(), f.video(), f.processing());
-    ASSERT_TRUE(r.unsupported.contains(QStringLiteral("hue-curve-empty:0")));
-    ASSERT_FALSE(r.unsupported.contains(QStringLiteral("hue-curve-empty:1")));
+    ASSERT_TRUE(r.unsupported.isEmpty());
+    ASSERT_EQ(0, (int)f.processing()->hue_vs_hue_used);
 }
 
 /* INAPP-BATCH-SPLIT-A-ENGINE-1 r1, sol r8b adversary A4 (ReceiptGradeApplier.cpp:224): a receipt value that

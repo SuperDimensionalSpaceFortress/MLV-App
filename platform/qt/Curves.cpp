@@ -163,10 +163,11 @@ void Curves::setConfiguration(QString config)
 {
     // A saved Look Assist baseline can be restored directly to the
     // widget without first passing through ReceiptSettings.
-    if( !ReceiptSettings::normalizeGradation( config ) ) return;
+    // A text without a usable curve becomes the default curve here and loads
+    // like any other: a return kept the curve of the clip before.
+    ReceiptSettings::usableGradation( config );
     for( int i = 0; i < 4; i++ )
     {
-        if( config.size() <= 0 ) return;
         QVector<QPointF> *line;
         if( i == 0 ) line = &m_whiteLine;
         else if( i == 1 ) line = &m_redLine;
