@@ -739,23 +739,50 @@ int mr_decoder_parse(mr_ctx_t *ctx)
 }
 
 //-----------------------------------------------------------------------------
+static int packet_allocation_fails = 0;
+
+void mrSetPacketAllocationFailureForTesting(int enabled)
+{
+    packet_allocation_fails = enabled != 0;
+}
+
+//-----------------------------------------------------------------------------
 static uint8_t* packet_resize(mr_packet_t *pkt, uint32_t size)
 {
     if (size > pkt->allocated)
     {
-        pkt->allocated = size + (size >> 2);
+        size_t allocated = (size_t)size + (size >> 2);
+        if (allocated < size) allocated = size;   // 32-bit size_t: no spare room
 
-        if (pkt->data != NULL) {
-            pkt->data = realloc(pkt->data, pkt->allocated);
-        }
-        else {
-            pkt->data = malloc(pkt->allocated);
-        }
+        uint8_t *data = packet_allocation_fails ? NULL : realloc(pkt->data, allocated);
+        if (data == NULL) return NULL;            // the packet keeps its old block
+
+        pkt->data = data;
+        pkt->allocated = allocated;
     }
 
     pkt->size = size;
 
     return pkt->data;
+}
+
+//-----------------------------------------------------------------------------
+// The size comes from the file. An item whose last byte is not there cannot be
+// read, so it is refused before anything is allocated for it.
+static int packet_read(mr_packet_t *pkt, uint32_t size, FILE *fd)
+{
+    uint8_t last;
+
+    if (size == 0
+        || mr_fseek(fd, (uint64_t)size - 1, SEEK_CUR) != 0
+        || mr_read(&last, 1, 1, fd) != 1
+        || mr_fseek(fd, (uint64_t)(-(int64_t)size), SEEK_CUR) != 0
+        || packet_resize(pkt, size) == NULL
+        || mr_read(pkt->data, pkt->size, 1, fd) != 1) {
+        return kMrErrorRead;
+    }
+
+    return 0;
 }
 
 //-----------------------------------------------------------------------------
@@ -772,9 +799,7 @@ int mr_read_audio_packet(FILE *fd, int64_t offset, mr_packet_t *pkt)
         return kMrErrorRead;
     }
 
-    packet_resize(pkt, item.size);
-
-    if (mr_read(pkt->data, pkt->size, 1, fd) != 1) {
+    if (packet_read(pkt, item.size, fd) != 0) {
         return kMrErrorRead;
     }
 
@@ -807,9 +832,7 @@ int mr_read_video_frame(FILE *fd, int64_t offset, mr_packet_t *pkt)
         return kMrErrorRead;
     }
 
-    packet_resize(pkt, item.size);
-
-    if (mr_read(pkt->data, pkt->size, 1, fd) != 1) {
+    if (packet_read(pkt, item.size, fd) != 0) {
         return kMrErrorRead;
     }
 
@@ -829,9 +852,7 @@ int mr_read_frame_metadata(FILE *fd, mr_frame_data_t *frame_data)
     int res = 0;
     mr_packet_t pkt = {};
 
-    packet_resize(&pkt, item.size);
-
-    if (mr_read(pkt.data, pkt.size, 1, fd) == 1)
+    if (packet_read(&pkt, item.size, fd) == 0)
     {
         cJSON *metadata = cJSON_ParseWithLength((const char *)pkt.data, pkt.size);
         const char *pixel_format = NULL;
