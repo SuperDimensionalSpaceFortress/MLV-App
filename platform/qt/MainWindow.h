@@ -2650,6 +2650,7 @@ private:
     int  effectivePlaybackScaleFactorForRequest( void ) const;
     int  gpuReducedReconHonouredSessionScale( void ) const;
     int  playbackScaleFactorPolicyDecision( void ) const;
+    bool playbackScalePolicyPinsX8( int envScale ) const;
     bool gpuPlaybackReconTextureRouteEligibleAtScaleOne( void ) const;
     bool hasNextVisibleClipInSession( void ) const;
     void scheduleAutoPlayNextClip( void );

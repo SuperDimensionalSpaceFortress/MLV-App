@@ -1047,6 +1047,42 @@ private:
     int m_lastUpgradedTargetScale = 0;
 };
 
+/* True when the CPU auto-scale controller, and not the Auto sampler, sets the
+ * active playback scale. */
+inline bool playbackCpuAutoScaleControllerOwnsScale( bool playing,
+                                                     bool cudaReconUsable,
+                                                     PlaybackQualityMode qualityMode,
+                                                     int envScaleOverride,
+                                                     int guiScaleOverride,
+                                                     bool policyPinsX8,
+                                                     bool autoDiagnosticActive )
+{
+    (void)policyPinsX8;
+    (void)autoDiagnosticActive;
+    return playing
+        && !cudaReconUsable
+        && qualityMode != PlaybackQualityMode::Auto
+        && envScaleOverride == 0
+        && guiScaleOverride == 0;
+}
+
+/* The Auto sampler's decision as the present path applies it. While the CPU
+ * auto-scale controller owns the scale, the sampler still reports its reason
+ * and averages, but the active scale and HQ choice stay as they are. */
+inline PlaybackQualityAutoSampler::Decision playbackAutoDecisionForScaleOwner(
+    PlaybackQualityAutoSampler::Decision decision,
+    bool controllerOwnsScale,
+    int activeScale,
+    bool activeHq )
+{
+    if ( controllerOwnsScale )
+    {
+        decision.scaleFactor = activeScale;
+        decision.useHqMean23 = activeHq;
+    }
+    return decision;
+}
+
 struct PlaybackQualityAutoCapabilityTracker
 {
     bool notePresentedPipeline( bool gpuTextureNoReadbackActive,

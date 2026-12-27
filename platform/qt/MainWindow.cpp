@@ -31836,6 +31836,24 @@ int MainWindow::effectivePlaybackScaleFactorForRequest( void ) const
     return effectiveScale;
 }
 
+/* True when the policy fixes an automatic scale at x8: Fast, or Auto with the
+ * aggressive preview, on a Dual ISO clip. A fixed env scale is never pinned. */
+bool MainWindow::playbackScalePolicyPinsX8( int envScale ) const
+{
+    if ( envScale == 1 || envScale == 2 || envScale == 4 || envScale == 8 )
+    {
+        return false;
+    }
+    const bool scalePolicyAuto = ( envScale == -1 || m_playbackScaleFactorOverride == 0 );
+    return scalePolicyAuto
+        && ( m_playbackQualityMode == static_cast<int>( PlaybackQualityMode::Fast )
+          || ( m_playbackQualityMode == static_cast<int>( PlaybackQualityMode::Auto )
+            && mlvPlaybackAggressivePreviewMode() != 0 ) )
+        && m_fileLoaded
+        && m_pMlvObject
+        && llrpGetDualIsoMode( m_pMlvObject );
+}
+
 int MainWindow::playbackScaleFactorPolicyDecision( void ) const
 {
     const int envScale = playback_scale_factor_env_override();
@@ -31843,14 +31861,7 @@ int MainWindow::playbackScaleFactorPolicyDecision( void ) const
     {
         return envScale;
     }
-    const bool scalePolicyAuto = ( envScale == -1 || m_playbackScaleFactorOverride == 0 );
-    if( scalePolicyAuto
-     && ( m_playbackQualityMode == static_cast<int>( PlaybackQualityMode::Fast )
-       || ( m_playbackQualityMode == static_cast<int>( PlaybackQualityMode::Auto )
-         && mlvPlaybackAggressivePreviewMode() != 0 ) )
-     && m_fileLoaded
-     && m_pMlvObject
-     && llrpGetDualIsoMode( m_pMlvObject ) )
+    if( playbackScalePolicyPinsX8( envScale ) )
     {
         return 8;
     }
@@ -44813,6 +44824,25 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
     {
         m_phase3LastPresentedStageTime = 0.0;
     }
+    /* Exactly one owner sets the active scale of this presented frame: the CPU
+     * auto-scale controller or the Auto sampler. Worked out once for both. */
+    bool cpuAutoScaleOwnsScale = false;
+    if( ui->actionPlay->isChecked() )
+    {
+        const int envScaleOverride = playback_scale_factor_env_override();
+        const bool autoDiagnosticActive =
+            m_playbackQualityMode == static_cast<int>( PlaybackQualityMode::Auto )
+            && playback_auto_fast_path_diag_mode()
+                   != PlaybackAutoFastPathDiagnosticMode::Normal;
+        cpuAutoScaleOwnsScale = playbackCpuAutoScaleControllerOwnsScale(
+            true,
+            cudaPlaybackReconBackendUsable(),
+            playbackQualityModeFromInt( m_playbackQualityMode ),
+            envScaleOverride,
+            m_playbackScaleFactorOverride,
+            playbackScalePolicyPinsX8( envScaleOverride ),
+            autoDiagnosticActive );
+    }
     if( ui->actionPlay->isChecked() && m_playbackQualityMode == 2 )
     {
         const PlaybackAutoFastPathDiagnosticMode fastDiagMode =
@@ -44895,6 +44925,13 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                         decision.reason = PlaybackQualityAutoDecisionReason::SteadyHq;
                         fastDecisionSuppressed = true;
                     }
+                    /* The sampler keeps running for its reason (Look Assist
+                     * waits on WarmupHq); it only loses the scale. */
+                    decision = playbackAutoDecisionForScaleOwner(
+                        decision,
+                        cpuAutoScaleOwnsScale,
+                        m_playbackQualityActiveScale,
+                        m_playbackQualityActiveHq );
                     effectiveQualityChanged =
                         decision.scaleFactor != m_playbackQualityActiveScale
                      || decision.useHqMean23 != m_playbackQualityActiveHq;
@@ -44984,11 +45021,7 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
     {
         m_playbackQualityLastPresentedTime = 0.0;
     }
-    if( ui->actionPlay->isChecked()
-     && m_playbackQualityMode != static_cast<int>( PlaybackQualityMode::Auto )
-     && m_playbackScaleFactorOverride == 0
-     && playback_scale_factor_env_override() == 0
-     && !cudaPlaybackReconBackendUsable() )
+    if( cpuAutoScaleOwnsScale )
     {
         const double presentIntervalMs =
             ( m_cpuAutoScaleLastPresentTime > 0.0 && displayStart >= m_cpuAutoScaleLastPresentTime )
