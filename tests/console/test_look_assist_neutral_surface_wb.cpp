@@ -6,8 +6,11 @@
 
 #include "../../src/processing/LookAssistNeutralSurfaceWb.h"
 
+#include <climits>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -367,4 +370,285 @@ TEST( LookAssistNeutralSurfaceWb, KelvinEstimateMatchesItsComment )
     ASSERT_TRUE( detail::estimateKelvinFromRgb( 0.858f, 1.0f, 1.0f ) < cfg.maxEstimatedKelvin );
     ASSERT_TRUE( detail::estimateKelvinFromRgb( 1.82f, 1.0f, 1.0f ) > cfg.minEstimatedKelvin );
     ASSERT_TRUE( detail::estimateKelvinFromRgb( 1.84f, 1.0f, 1.0f ) < cfg.minEstimatedKelvin );
+}
+
+// ---- r4: two lights, skin on the direct lock, 64 bit tiles, the 8 bit override, samples that are not finite ----
+
+namespace
+{
+
+const Rgb kStrongCandle = { 0.80f, 0.48f, 0.20f };
+const Rgb kBlueHourWindow = { 0.30f, 0.35f, 0.45f };
+
+// `first` tiles of colour a, then `second` tiles of colour b, and concrete in the rest of the 96.
+std::vector<float> twoColours( int first, const Rgb &a, int second, const Rgb &b )
+{
+    std::vector<float> buf = makeFrame( kConcrete );
+    fillTiles( buf, 0, first, a );
+    fillTiles( buf, first, second, b );
+    return buf;
+}
+
+// The first `skinPixels` pixels of every tile are skin, the rest is gray.
+std::vector<float> partlySkinTiles( int skinPixels )
+{
+    std::vector<float> buf = makeFrame( { 0.5f, 0.5f, 0.5f } );
+    for( int y = 0; y < kHeight; ++y )
+    {
+        for( int x = 0; x < kWidth; ++x )
+        {
+            if( ( y % kTileSize ) * kTileSize + x % kTileSize < skinPixels )
+            {
+                fillRect( buf, x, y, x + 1, y + 1, kSkin );
+            }
+        }
+    }
+    return buf;
+}
+
+// A concrete frame of any size with one tile of its grid painted orange. It lies in the middle of a buffer three times its
+// size whose other parts are orange, so a tile bound that leaves the frame changes the count and does not crash.
+NeutralWbResult solveWithOnePaintedTile( int width, int height, int cols, int rows, int paintedCol, int paintedRow )
+{
+    const size_t samples = static_cast<size_t>( width ) * static_cast<size_t>( height ) * 3u;
+    const float court[3] = { kOrangeCourt.r, kOrangeCourt.g, kOrangeCourt.b };
+    const float wall[3] = { kConcrete.r, kConcrete.g, kConcrete.b };
+    std::vector<float> buf( samples * 3u );
+    for( size_t i = 0; i < buf.size(); ++i )
+    {
+        buf[i] = ( i >= samples && i < 2u * samples ) ? wall[i % 3u] : court[i % 3u];
+    }
+    const uint64_t x0 = uint64_t( paintedCol ) * uint64_t( width ) / uint64_t( cols );
+    const uint64_t x1 = ( uint64_t( paintedCol ) + 1u ) * uint64_t( width ) / uint64_t( cols );
+    const uint64_t y0 = uint64_t( paintedRow ) * uint64_t( height ) / uint64_t( rows );
+    const uint64_t y1 = ( uint64_t( paintedRow ) + 1u ) * uint64_t( height ) / uint64_t( rows );
+    for( uint64_t y = y0; y < y1; ++y )
+    {
+        for( uint64_t x = x0; x < x1; ++x )
+        {
+            for( uint64_t c = 0; c < 3u; ++c )
+            {
+                buf[static_cast<size_t>( samples + ( y * uint64_t( width ) + x ) * 3u + c )] = court[c];
+            }
+        }
+    }
+    NeutralWbConfig cfg;
+    cfg.gridCols = cols;
+    cfg.gridRows = rows;
+    return solveNeutralSurfaceWbFloat( buf.data() + samples, width, height, cfg );
+}
+
+} // namespace
+
+// Each of these clips has an ordinary median that no tile shows: candlelight beside a blue-hour window, with and without a
+// little wall, and three other pairs of a warm and a cool light.
+TEST( LookAssistNeutralSurfaceWb, AnchorLeavesTwoLightsInOneClipAlone )
+{
+    std::vector<float> withWall = makeFrame( kConcrete );
+    fillTiles( withWall, 0, 47, kStrongCandle );
+    fillTiles( withWall, 61, 35, kBlueHourWindow );
+    ASSERT_EQ( 14, solve( withWall ).qualifyingTiles );
+
+    const std::vector<std::vector<float>> clips = {
+        withWall,
+        twoColours( 48, kStrongCandle, 48, kBlueHourWindow ),
+        twoColours( 56, { 0.62f, 0.56f, 0.42f }, 40, { 0.42f, 0.56f, 0.62f } ),
+        twoColours( 48, { 0.78f, 0.40f, 0.28f }, 48, { 0.28f, 0.40f, 0.78f } ) };
+    const SessionNeutralAnchor anchor = gymAnchor();
+    int refused = 0;
+    for( const std::vector<float> &clip : clips )
+    {
+        const NeutralWbResult own = solve( clip );
+        ASSERT_FALSE( own.applied );
+        if( !applySessionAnchorFallback( own, anchor ).applied
+            && std::string( own.reason() ) == "low-neutral-coverage-creative-light" )
+        {
+            ++refused;
+        }
+    }
+    ASSERT_EQ( 4, refused ); // the message shows how many of the four are left alone
+    for( const std::vector<float> &clip : clips )
+    {
+        assertAnchorLeavesAlone( solve( clip ), anchor );
+    }
+}
+
+// The class of the defect: every mix of two lights that are each outside the limits, beside 0 to 14 wall tiles.
+TEST( LookAssistNeutralSurfaceWb, AnchorNeverRecoloursAMixOfTwoLightsOutsideTheLimits )
+{
+    const Rgb pairs[][2] = { { kStrongCandle, kBlueHourWindow },
+                             { { 0.78f, 0.40f, 0.28f }, { 0.28f, 0.40f, 0.78f } },
+                             { kCandlelight, { 0.30f, 0.42f, 0.65f } } };
+    const NeutralWbConfig cfg;
+    const SessionNeutralAnchor anchor = gymAnchor();
+    int frames = 0;
+    for( const Rgb( &pair )[2] : pairs )
+    {
+        ASSERT_TRUE( detail::estimateOwnLightKelvin( pair[0].r, pair[0].g, pair[0].b ) < cfg.minEstimatedKelvin );
+        ASSERT_TRUE( detail::estimateOwnLightKelvin( pair[1].r, pair[1].g, pair[1].b ) > cfg.maxEstimatedKelvin );
+        for( int wall = 0; wall <= 14; ++wall )
+        {
+            const int lit = kTotalTiles - wall;
+            for( int warm = 0; warm <= lit; ++warm )
+            {
+                const NeutralWbResult own = solve( twoColours( warm, pair[0], lit - warm, pair[1] ) );
+                ASSERT_EQ( wall, own.qualifyingTiles );
+                assertAnchorLeavesAlone( own, anchor );
+                ++frames;
+            }
+        }
+    }
+    ASSERT_EQ( 3 * 1350, frames );
+}
+
+// Two lights that are both inside the limits: each one alone takes the anchor, half and half they are mixed light.
+TEST( LookAssistNeutralSurfaceWb, AnchorLeavesTilesThatDisagreeAlone )
+{
+    const Rgb warm = { 0.66f, 0.66f, 0.38f };
+    const Rgb cool = { 0.46f, 0.70f, 0.50f };
+    assertTakesAnchor( solve( makeFrame( warm ) ), gymAnchor() );
+    assertTakesAnchor( solve( makeFrame( cool ) ), gymAnchor() );
+
+    const NeutralWbResult own = solve( twoColours( 48, warm, 48, cool ) );
+    ASSERT_EQ( 0, own.qualifyingTiles );
+    assertAnchorLeavesAlone( own, gymAnchor() );
+    ASSERT_EQ( std::string( "low-neutral-coverage-mixed-light" ), std::string( own.reason() ) );
+    ASSERT_TRUE( own.illuminantSpread > NeutralWbConfig().maxSpread );
+}
+
+// Tiles just outside the limits, too close to the others to count as mixed light: 15 of 96 protect the clip, 14 do not.
+TEST( LookAssistNeutralSurfaceWb, TilesOutsideTheLimitsAreJudgedAtTheCoverageLimit )
+{
+    const Rgb inside = { 0.68f, 0.68f, 0.40f };
+    const Rgb outside = { 0.68f, 0.68f, 0.355f };
+    assertTakesAnchor( solve( twoColours( 14, outside, 82, inside ) ), gymAnchor() );
+    const NeutralWbResult at = solve( twoColours( 15, outside, 81, inside ) );
+    assertAnchorLeavesAlone( at, gymAnchor() );
+    ASSERT_EQ( std::string( "low-neutral-coverage-creative-light" ), std::string( at.reason() ) );
+}
+
+// Enough wall for a lock of its own, but at least half of what the clip shows is a person.
+TEST( LookAssistNeutralSurfaceWb, SkinCloseUpBesideAWallIsNotBalanced )
+{
+    for( const int skinTiles : { 70, 48 } )
+    {
+        const NeutralWbResult own = solve( twoColours( skinTiles, kSkin, 0, kSkin ) );
+        ASSERT_EQ( kTotalTiles - skinTiles, own.qualifyingTiles );
+        assertAnchorLeavesAlone( own, gymAnchor() );
+        ASSERT_EQ( std::string( "low-neutral-coverage-skin" ), std::string( own.reason() ) );
+    }
+
+    // One skin tile less than half: the wall balances the clip as before.
+    const NeutralWbResult below = solve( twoColours( 47, kSkin, 0, kSkin ) );
+    ASSERT_TRUE( below.decision == NeutralWbDecision::AppliedNeutralSurfaceLock );
+    ASSERT_EQ( gymAnchor().gainR, below.gainR );
+    ASSERT_EQ( gymAnchor().gainB, below.gainB );
+}
+
+// A tile with exactly half skin pixels is a skin tile. With one pixel less it is a wall tile, as before.
+TEST( LookAssistNeutralSurfaceWb, TileOfHalfSkinCountsAsSkin )
+{
+    const NeutralWbResult below = solve( partlySkinTiles( 49 ) );
+    ASSERT_EQ( kTotalTiles, below.qualifyingTiles );
+    ASSERT_TRUE( below.applied );
+
+    const NeutralWbResult half = solve( partlySkinTiles( 50 ) );
+    ASSERT_EQ( 0, half.qualifyingTiles );
+    assertAnchorLeavesAlone( half, gymAnchor() );
+    ASSERT_EQ( std::string( "low-neutral-coverage-skin" ), std::string( half.reason() ) );
+}
+
+// Dark skin is below the luma limit and still counts as visible, so 15 such tiles beside a court protect the clip.
+TEST( LookAssistNeutralSurfaceWb, AnchorLeavesDarkSkinBesideACourtAlone )
+{
+    std::vector<float> buf = makeFrame( kOrangeCourt );
+    fillTiles( buf, 0, 15, { 0.28f, 0.19f, 0.145f } );
+    assertAnchorLeavesAlone( solve( buf ), gymAnchor() );
+}
+
+// A frame of 50000 x 8 pixels with one tile per pixel, and its transpose. Tile index times frame size passes INT_MAX there.
+TEST( LookAssistNeutralSurfaceWb, WideGridMeasuresEveryTile )
+{
+    const NeutralWbResult wide = solveWithOnePaintedTile( 50000, 8, 50000, 8, 0, 0 );
+    ASSERT_EQ( 400000, wide.totalTiles );
+    ASSERT_EQ( 399999, wide.qualifyingTiles );
+    ASSERT_TRUE( wide.applied );
+    ASSERT_NEAR( gymAnchor().gainR, wide.gainR, 1e-5f );
+
+    const NeutralWbResult tall = solveWithOnePaintedTile( 8, 50000, 8, 50000, 0, 0 );
+    ASSERT_EQ( 400000, tall.totalTiles );
+    ASSERT_EQ( 399999, tall.qualifyingTiles );
+    ASSERT_TRUE( tall.applied );
+    ASSERT_NEAR( gymAnchor().gainR, tall.gainR, 1e-5f );
+}
+
+// Generated sizes on both sides of INT_MAX (46340 squared is below it, 46341 squared is above). The painted tile is placed with
+// unsigned 64 bit arithmetic, so exactly one tile is lost only when the solver finds the same bounds.
+TEST( LookAssistNeutralSurfaceWb, TileBoundsMatchExactArithmetic )
+{
+    int solves = 0;
+    for( const int side : { 46340, 46341, 50000, 65536 } )
+    {
+        for( const int tiles : { side, side / 2 + 1 } )
+        {
+            for( const int painted : { 0, tiles / 2, tiles - 1 } )
+            {
+                ASSERT_EQ( tiles * 8 - 1, solveWithOnePaintedTile( side, 8, tiles, 8, painted, 3 ).qualifyingTiles );
+                ASSERT_EQ( tiles * 8 - 1, solveWithOnePaintedTile( 8, side, 8, tiles, 3, painted ).qualifyingTiles );
+                solves += 2;
+            }
+        }
+    }
+    ASSERT_EQ( 48, solves );
+}
+
+// The size asks for more floats than a vector can hold, so making the conversion buffer would throw. Only one pixel exists, so
+// the pixels are not read either.
+TEST( LookAssistNeutralSurfaceWb, Rgb8ManualOverrideMakesNoBuffer )
+{
+    const uint8_t pixel[3] = { 143, 128, 110 };
+    NeutralWbConfig manual;
+    manual.manualOverride = true;
+    const NeutralWbResult res = solveNeutralSurfaceWbRgb8( pixel, INT_MAX, INT_MAX, manual );
+    ASSERT_TRUE( res.decision == NeutralWbDecision::PreservedManualOverride );
+    ASSERT_FALSE( res.applied );
+    ASSERT_EQ( 1.0f, res.gainR );
+    ASSERT_EQ( 1.0f, res.gainG );
+    ASSERT_EQ( 1.0f, res.gainB );
+}
+
+// A sample that is not finite is no measurement. It used to be clamped to 1 or 0 and then judged as a colour.
+TEST( LookAssistNeutralSurfaceWb, SamplesThatAreNotFiniteAreNotMeasured )
+{
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    for( const float bad : { nan, inf, -inf } )
+    {
+        // one bad sample, in each channel, takes exactly its own tile out of the count
+        for( size_t channel = 0; channel < 3u; ++channel )
+        {
+            std::vector<float> one = makeFrame( kConcrete );
+            one[( static_cast<size_t>( 25 ) * kWidth + 57u ) * 3u + channel] = bad;
+            ASSERT_EQ( kTotalTiles - 1, solve( one ).qualifyingTiles );
+        }
+
+        const NeutralWbResult own = solve( makeFrame( { bad, 0.5f, 0.8f } ) );
+        assertAnchorLeavesAlone( own, gymAnchor() );
+        ASSERT_EQ( std::string( "low-neutral-coverage-no-light-estimate" ), std::string( own.reason() ) );
+    }
+}
+
+// The direct lock now shares its spread measure with the anchor path. Its numbers are the ones it had before.
+TEST( LookAssistNeutralSurfaceWb, DirectLockKeepsItsNumbers )
+{
+    const NeutralWbResult gym = solve( gymFrame() );
+    ASSERT_EQ( 48, gym.qualifyingTiles );
+    ASSERT_NEAR( 0.0f, gym.illuminantSpread, 1e-6f );
+    ASSERT_NEAR( 0.909524f, gym.gainR, 1e-5f );
+    ASSERT_NEAR( 0.994667f, gym.gainG, 1e-5f );
+    ASSERT_NEAR( 1.124031f, gym.gainB, 1e-5f );
+
+    const NeutralWbResult mixed = solve( twoColours( 48, { 0.58f, 0.50f, 0.43f }, 48, { 0.43f, 0.50f, 0.58f } ) );
+    ASSERT_TRUE( mixed.decision == NeutralWbDecision::PreservedMixedLighting );
+    ASSERT_NEAR( 0.070242f, mixed.illuminantSpread, 1e-5f );
 }
