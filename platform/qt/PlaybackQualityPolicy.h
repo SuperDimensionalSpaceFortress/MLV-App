@@ -21,7 +21,9 @@
  *   target, fall back to Fast for the next slot in Sharp/Smooth. Aggressive
  *   Dual ISO starts at HQ scale=8 so the preview keeps early Bayer-domain
  *   reduction ahead of LLRawProc/debayer from the first playback window.
- *   Re-evaluates every kAutoSlidingWindow frames.
+ *   Re-evaluates every kAutoSlidingWindow frames. Without CUDA recon the
+ *   scale and the HQ choice are not the sampler's: see
+ *   playbackCpuAutoScaleControllerOwnsScale().
  * - Phase3Fast/Phase3HQ: experimental Phase 3 dispatch labels; hidden until
  *   the dogfood gate or personal rollout tier permits them, and inactive until
  *   the one-time acknowledgement is accepted.
@@ -922,13 +924,21 @@ private:
  * actual CPU render/present work time vs. the clip's frame budget so:
  *  - weaker CPUs step down (1 -> 2 -> 4 -> 8) until real-time holds,
  *  - faster/future CPUs or lighter clips step up (8 -> 4 -> 2 -> 1) toward Full,
- *  - failed upgrades lock m_minAllowedScale for the play session to prevent oscillation. */
+ *    but not while the presented cadence misses its budget,
+ *  - a plain step down locks nothing: after a passing overload the scale comes
+ *    back in the same play session, kUpgradeCooldownFrames later at the earliest,
+ *  - an upgrade that is left again within kUpgradeProbationFrames has failed and
+ *    raises m_minAllowedScale for the play session,
+ *  - every upgrade that is left again, failed or not, doubles the wait before the
+ *    next one, up to kMaxUpgradeCooldownFrames, so the scale does not oscillate. */
 struct PlaybackQualityCpuAutoScaleController
 {
     static constexpr size_t kDowngradeWindow = 10;
     static constexpr size_t kUpgradeWindow = 24;
     static constexpr int kWarmupFrames = 4;
     static constexpr int kUpgradeCooldownFrames = 48;
+    static constexpr int kUpgradeProbationFrames = 48;
+    static constexpr int kMaxUpgradeCooldownFrames = 384;
 
     void reset( int initialScale = 2 )
     {
@@ -937,8 +947,10 @@ struct PlaybackQualityCpuAutoScaleController
         m_presentWindow.clear();
         m_warmupRemaining = kWarmupFrames;
         m_upgradeCooldown = 0;
+        m_nextUpgradeCooldown = kUpgradeCooldownFrames;
         m_minAllowedScale = 1;
         m_lastUpgradedTargetScale = 0;
+        m_framesSinceUpgrade = -1;
     }
 
     int recordFrameAndDecide( int currentScale,
@@ -951,6 +963,10 @@ struct PlaybackQualityCpuAutoScaleController
           || workMs <= 0.0 )
         {
             return currentScale;
+        }
+        if ( m_framesSinceUpgrade >= 0 )
+        {
+            ++m_framesSinceUpgrade;
         }
         if ( m_warmupRemaining > 0 )
         {
@@ -976,6 +992,8 @@ struct PlaybackQualityCpuAutoScaleController
         }
 
         const size_t workCount = m_workWindow.size();
+        /* An unknown cadence (0) misses nothing. */
+        const bool cadenceMissesBudget = recentPresentIntervalMs() > budgetMs * 1.10;
         if ( workCount >= kDowngradeWindow && currentScale < 8 )
         {
             double workSum = 0.0;
@@ -985,36 +1003,37 @@ struct PlaybackQualityCpuAutoScaleController
                 workSum += m_workWindow[i];
             }
             const double avgWorkMs = workSum / static_cast<double>( tailCount );
-            double avgPresentMs = 0.0;
-            if ( m_presentWindow.size() >= tailCount )
-            {
-                double presentSum = 0.0;
-                const size_t pCount = m_presentWindow.size();
-                for ( size_t i = pCount - tailCount; i < pCount; ++i )
-                {
-                    presentSum += m_presentWindow[i];
-                }
-                avgPresentMs = presentSum / static_cast<double>( tailCount );
-            }
-            if ( avgWorkMs > budgetMs * 0.95
-              || ( avgPresentMs > 0.0 && avgPresentMs > budgetMs * 1.10 ) )
+            if ( avgWorkMs > budgetMs * 0.95 || cadenceMissesBudget )
             {
                 const int nextScale = currentScale * 2;
-                if ( nextScale > m_minAllowedScale )
+                const bool fromUpgradedRung =
+                    m_framesSinceUpgrade >= 0 && m_lastUpgradedTargetScale == currentScale;
+                const bool failedUpgrade =
+                    fromUpgradedRung && m_framesSinceUpgrade <= kUpgradeProbationFrames;
+                if ( failedUpgrade && nextScale > m_minAllowedScale )
                 {
                     m_minAllowedScale = nextScale;
+                }
+                if ( fromUpgradedRung )
+                {
+                    m_nextUpgradeCooldown = m_nextUpgradeCooldown * 2 < kMaxUpgradeCooldownFrames
+                        ? m_nextUpgradeCooldown * 2
+                        : kMaxUpgradeCooldownFrames;
                 }
                 m_workWindow.clear();
                 m_presentWindow.clear();
                 m_warmupRemaining = kWarmupFrames;
-                m_upgradeCooldown = kUpgradeCooldownFrames;
+                m_upgradeCooldown = m_nextUpgradeCooldown;
+                m_framesSinceUpgrade = -1;
+                m_lastUpgradedTargetScale = 0;
                 return nextScale;
             }
         }
 
         if ( workCount >= kUpgradeWindow
           && m_upgradeCooldown == 0
-          && currentScale > m_minAllowedScale )
+          && currentScale > m_minAllowedScale
+          && !cadenceMissesBudget )
         {
             double workSum = 0.0;
             for ( const double v : m_workWindow )
@@ -1029,6 +1048,7 @@ struct PlaybackQualityCpuAutoScaleController
                 m_presentWindow.clear();
                 m_warmupRemaining = kWarmupFrames;
                 m_lastUpgradedTargetScale = nextScale;
+                m_framesSinceUpgrade = 0;
                 return nextScale;
             }
         }
@@ -1039,16 +1059,34 @@ struct PlaybackQualityCpuAutoScaleController
     int minAllowedScale() const { return m_minAllowedScale; }
 
 private:
+    /* Mean of the last kDowngradeWindow present intervals, 0 when there are fewer. */
+    double recentPresentIntervalMs() const
+    {
+        const size_t count = m_presentWindow.size();
+        if ( count < kDowngradeWindow ) return 0.0;
+        double sum = 0.0;
+        for ( size_t i = count - kDowngradeWindow; i < count; ++i )
+        {
+            sum += m_presentWindow[i];
+        }
+        return sum / static_cast<double>( kDowngradeWindow );
+    }
+
     std::deque<double> m_workWindow;
     std::deque<double> m_presentWindow;
     int m_warmupRemaining = kWarmupFrames;
     int m_upgradeCooldown = 0;
+    int m_nextUpgradeCooldown = kUpgradeCooldownFrames;
     int m_minAllowedScale = 1;
     int m_lastUpgradedTargetScale = 0;
+    int m_framesSinceUpgrade = -1; /* -1: no upgrade to judge */
 };
 
 /* True when the CPU auto-scale controller, and not the Auto sampler, sets the
- * active playback scale. */
+ * active playback scale: playing without CUDA recon on an automatic scale, in
+ * every quality mode. Automatic is MLVAPP_PLAYBACK_SCALE_FACTOR=auto (-1), or no
+ * env scale (0) with the GUI scale on Auto (0). The policy keeps the scales that
+ * it pins at x8, and an Auto diagnostic keeps the scale that it forces. */
 inline bool playbackCpuAutoScaleControllerOwnsScale( bool playing,
                                                      bool cudaReconUsable,
                                                      PlaybackQualityMode qualityMode,
@@ -1057,13 +1095,14 @@ inline bool playbackCpuAutoScaleControllerOwnsScale( bool playing,
                                                      bool policyPinsX8,
                                                      bool autoDiagnosticActive )
 {
-    (void)policyPinsX8;
-    (void)autoDiagnosticActive;
+    (void)qualityMode; /* no quality mode is an exception */
+    const bool automaticScale =
+        envScaleOverride == -1 || ( envScaleOverride == 0 && guiScaleOverride == 0 );
     return playing
         && !cudaReconUsable
-        && qualityMode != PlaybackQualityMode::Auto
-        && envScaleOverride == 0
-        && guiScaleOverride == 0;
+        && automaticScale
+        && !policyPinsX8
+        && !autoDiagnosticActive;
 }
 
 /* The Auto sampler's decision as the present path applies it. While the CPU

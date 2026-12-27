@@ -495,16 +495,6 @@
       ]
     },
     {
-      "path": "platform/qt/PlaybackQualityPolicy.h",
-      "anchor": "|| ( avgPresentMs > 0.0 && avgPresentMs > budgetMs * 1.10 ) )",
-      "class": "value_fallback_select",
-      "clock": "other",
-      "justification": "PlaybackQualityCpuAutoScaleController::recordFrame() only applies the present-interval downgrade check when valid present-interval samples have been collected (>0.0).",
-      "lines": [
-        1000
-      ]
-    },
-    {
       "path": "platform/qt/RenderFrameThread.cpp",
       "anchor": "if ( ! std :: isfinite ( ms ) || ms <= 0.0 ) return 0 ;",
       "class": "display_or_format",
