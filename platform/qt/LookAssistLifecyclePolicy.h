@@ -460,13 +460,32 @@ inline bool calibrationRefreshMayStart( quint64 waitGeneration, quint64 currentG
     return waitGeneration == currentGeneration && calibrationWaitLeftMs( waitedMs, boundMs ) > 0;
 }
 
+// The controls that a grade sets and that its baseline puts back. As long as they read the same as when it landed, nobody has edited it.
+// RAW black and white have an owner of their own (rawlevels::levelsOwnership), and so has the tone curve: neither is put back over an edit.
+inline QString gradeControls( int exposure, int contrast, int pivot, int temperature, int tint, int vibrance, int shadows, int highlights,
+                              int chromaSmooth )
+{
+    QString state;
+    for( const int value : { exposure, contrast, pivot, temperature, tint, vibrance, shadows, highlights, chromaSmooth } )
+        state += QString::number( value ) + QLatin1Char( '/' );
+    return state;
+}
+
+// Whether a click on Dynamic makes the grade again: one that is still being made, or one that depends on the mode (landed holds its
+// controls, else it is empty) and has not been edited.
+inline bool dynamicClickRegrades( bool lookAssistEnabled, bool analysing, const QString &landed, const QString &now )
+{
+    return lookAssistEnabled && ( analysing || landed == now );
+}
+
 // A click on Dynamic changes the mode and the grade together, or neither. A grade that depends on the mode is made again, which can
 // start only when no render is running, and a click to off resets the processing, which needs the same. So for both that render is
-// waited for first, and a click that cannot have it is taken back.
+// waited for first. A click to on that samples the clip for the grade on screen needs the RAW state of the clip, which another thread
+// can hold, so it reads that first. A click that cannot have what it needs is taken back.
 template<class RenderIdle, class TakeBack, class Change, class Regrade>
-inline bool applyDynamicClick( bool regradeNeeded, bool dynamicOn, RenderIdle renderIdle, TakeBack takeBack, Change change, Regrade regrade )
+inline bool applyDynamicClick( bool regradeNeeded, bool dynamicOn, bool samples, RenderIdle renderIdle, TakeBack takeBack, Change change, Regrade regrade )
 {
-    if( ( regradeNeeded || !dynamicOn ) && !renderIdle() )
+    if( ( regradeNeeded || !dynamicOn || samples ) && !renderIdle() )
     {
         takeBack();
         return false;
@@ -485,16 +504,18 @@ struct DynamicClickWork
     bool prep = false;         // the preparation of a frame for the screen
     bool prepQueued = false;
     bool analysis = false;     // an analysis of the initial look on a thread of its own; only a new grade waits for those
+    bool rawState = false;     // another thread holds the RAW state; only a click to on that samples without a new grade reads it
 
     bool busy( bool regradeNeeded ) const
     {
-        return render || warmQueued || prep || prepQueued || ( regradeNeeded && analysis );
+        return render || warmQueued || prep || prepQueued || rawState || ( regradeNeeded && analysis );
     }
 };
 
 // Everything that such a click waits for, before it changes anything: true once nothing is left, never at the limit or later. lastWait is
 // the window's own wait, which also lets go of the prefetch. It finds nothing running, but takes a while, so the work and the clock are
-// looked at once more after it.
+// looked at once more after it. The limit is not a promise for the length of the click: lastWait itself has none. It can end late by the
+// decode that the prefetch is busy with, and such a click is taken back late.
 template<class ElapsedMs, class SleepMs, class Work, class LastWait>
 inline bool waitForDynamicClick( int boundMs, bool regradeNeeded, ElapsedMs elapsedMs, SleepMs sleepMs, Work work, LastWait lastWait, int *waitedMs )
 {

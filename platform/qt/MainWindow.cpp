@@ -21613,11 +21613,12 @@ lookassist::LookAssistAnalysisCacheKey MainWindow::buildLookAssistAnalysisCacheK
 
 QString MainWindow::lookAssistSliderState() const
 {
-    return QStringLiteral("%1/%2/%3/%4/%5/%6/%7/%8")
-        .arg( ui->horizontalSliderExposure->value() ).arg( ui->horizontalSliderContrast->value() )
-        .arg( ui->horizontalSliderPivot->value() ).arg( ui->horizontalSliderTemperature->value() )
-        .arg( ui->horizontalSliderTint->value() ).arg( ui->horizontalSliderVibrance->value() )
-        .arg( ui->horizontalSliderShadows->value() ).arg( ui->horizontalSliderHighlights->value() );
+    return look_assist_lifecycle::gradeControls(
+        ui->horizontalSliderExposure->value(), ui->horizontalSliderContrast->value(),
+        ui->horizontalSliderPivot->value(), ui->horizontalSliderTemperature->value(),
+        ui->horizontalSliderTint->value(), ui->horizontalSliderVibrance->value(),
+        ui->horizontalSliderShadows->value(), ui->horizontalSliderHighlights->value(),
+        toolButtonChromaSmoothCurrentIndex() );
 }
 
 void MainWindow::storeLookAssistAnalysisCache( ReceiptSettings *receipt, int requestedFrame, int representativeFrame, bool safetyFallback, int baseTemp, int baseTint )
@@ -28895,7 +28896,7 @@ int MainWindow::toolButtonBadPixelsIntMethodCurrentIndex()
 }
 
 //Get toolbutton index of chroma smooth
-int MainWindow::toolButtonChromaSmoothCurrentIndex()
+int MainWindow::toolButtonChromaSmoothCurrentIndex() const
 {
     if( ui->toolButtonChromaOff->isChecked() ) return 0;
     else if( ui->toolButtonChroma2x2->isChecked() ) return 1;
@@ -42451,6 +42452,10 @@ void MainWindow::toolButtonBadPixelsIntMethodChanged( void )
 //Chroma Smooth changed
 void MainWindow::toolButtonChromaSmoothChanged( void )
 {
+    // The new grade of a click on Dynamic would put the baseline over this choice: it is not made, as after a slider edit.
+    if( m_fileLoaded && SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 && ACTIVE_RECEIPT
+     && ACTIVE_RECEIPT == m_dynamicRegradeReceipt && ACTIVE_RECEIPT->lookAssistRegradePending() )
+        invalidateLookAssistAsyncOnManualEdit( "chroma_smooth" );
     drainLookAssistWorkers( "chroma_smooth_edit" );
     switch( toolButtonChromaSmoothCurrentIndex() )
     {
@@ -43558,6 +43563,7 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
     m_lookAssistFallbackRetryQueues.remove( ACTIVE_RECEIPT );
     if( !checked ) ACTIVE_RECEIPT->setLookAssistGradeLanded( false );
     ACTIVE_RECEIPT->setLookAssistRegradePending( checked );   // until the new grade lands
+    m_dynamicRegradeReceipt = m_lookToggleRenderIdle ? ACTIVE_RECEIPT : nullptr;
     ++m_lookAssistDeferredGeneration;
     clearLookAssistPendingAfterPlay();
     ++m_lookLabelSlidersApplied;   // r18 (adversary r17 dc21c1c9 A1): the switch regrades, so the kept label reads the click (sameGrade)
@@ -43840,15 +43846,27 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
 
     // A grade that a Dynamic-only step shapes, landed and not edited since, or one still being made: again for this mode, on the
     // path of a flavor change. An edited grade stays as the user left it.
-    const bool dependsOnMode = ACTIVE_RECEIPT->lookAssistEnabled()
-        && ( m_lookAssistAsyncTarget == ACTIVE_RECEIPT
-             || m_lookAssistDependsOnDynamic.value( ACTIVE_RECEIPT ) == lookAssistSliderState() );
+    const bool dependsOnMode = look_assist_lifecycle::dynamicClickRegrades(
+        ACTIVE_RECEIPT->lookAssistEnabled(), m_lookAssistAsyncTarget == ACTIVE_RECEIPT,
+        m_lookAssistDependsOnDynamic.value( ACTIVE_RECEIPT ), lookAssistSliderState() );
+    // To on without a new grade: the clip is sampled for the grade on screen, if at all.
+    const bool samples = !dependsOnMode && export_receipt::shouldStartDynamicLookAssistOnToggle(
+        checked,
+        ACTIVE_RECEIPT->lookAssistEnabled(),
+        m_lookAssistSafetyFallbackReceipts.contains( ACTIVE_RECEIPT ),
+        export_receipt::isLookAssistDisabledByEnv() );
     constexpr int kToggleDrainBoundMs = 2000;   // as for the Look Assist check box
     int waitedMs = 0;
+    DynamicLookAssistSampler::RawRead raw;
     // The preparation first: one that ends can still hand the render thread something.
-    const auto work = [this]()
+    const auto work = [this, samples, &raw]()
     {
         look_assist_lifecycle::DynamicClickWork now;
+        if( samples )   // this read is all that such a click needs, and the sampler below gets it: nothing after the change takes the lock
+        {
+            now.rawState = !raw.take( m_pMlvObject );
+            return now;
+        }
         {
             std::unique_lock<std::mutex> lk( m_playbackPrepMutex, std::try_to_lock );
             now.prep = !lk.owns_lock() || m_playbackPrepInFlight.inFlightLocked();
@@ -43858,8 +43876,9 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
         now.analysis = m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0;
         return now;
     };
-    const auto lastWait = [this, checked]()
+    const auto lastWait = [this, checked, samples]()
     {
+        if( samples ) return;
         waitForRenderThreadIdleBeforeCoreMutation( checked ? "look-assist-dynamic-on" : "look-assist-dynamic-off" );
     };
     const auto renderIdle = [&]()   // only a new grade uses the time of an automated preparation
@@ -43914,20 +43933,13 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
         const QScopedValueRollback<bool> idle( m_lookToggleRenderIdle, true );
         on_checkBoxLookAssistEnable_clicked( true );
     };
-    if( !look_assist_lifecycle::applyDynamicClick( dependsOnMode, checked, renderIdle, takeBack, change, regrade )
-     || dependsOnMode || !checked ) return;
-
-    if( !export_receipt::shouldStartDynamicLookAssistOnToggle(
-            checked,
-            ACTIVE_RECEIPT->lookAssistEnabled(),
-            m_lookAssistSafetyFallbackReceipts.contains( ACTIVE_RECEIPT ),
-            export_receipt::isLookAssistDisabledByEnv() ) )
-        return;
+    if( !look_assist_lifecycle::applyDynamicClick( dependsOnMode, checked, samples, renderIdle, takeBack, change, regrade )
+     || !samples ) return;
 
     // Until now the pattern control could show another pattern than the one the decoder found (drawFrameReady).
-    llrawproc_runtime_state_t live{};
-    if( m_pendingDualIsoPattern < 0 && toolButtonDualIsoCurrentIndex() > 0
-     && llrpGetSharedRuntimeState( m_pMlvObject, &live ) && live.diso_pattern < 0 )
+    const DynamicLookAssistSampler::RawRead::Use use( raw );
+    const llrawproc_runtime_state_t &live = raw.state();
+    if( m_pendingDualIsoPattern < 0 && toolButtonDualIsoCurrentIndex() > 0 && live.diso_pattern < 0 )
     {
         const QSignalBlocker blocker( ui->DualIsoPatternComboBox );
         ui->DualIsoPatternComboBox->setCurrentIndex( dualIsoUiPatternIndexFromCorePattern( live.diso_pattern ) );

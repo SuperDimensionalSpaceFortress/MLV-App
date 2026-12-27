@@ -27,13 +27,16 @@ default, says that Dynamic is on.
 With Dynamic off, a grade has the values and the number of renders it had before Dynamic existed, in the GUI and in
 batch. Three steps of the initial look run only with Dynamic on: the night shadow protection of Cinematic (below), the
 warmer second try after a tungsten solve that came out slightly too blue, and the check of the original white balance
-(see Reporting). A click on Dynamic makes the grade again when one of these steps matters for it and the sliders are as
-the grade left them. That click, and every click that switches Dynamic off, first waits up to two seconds for renders and
-frame preparations, running or queued, and for the warm-up of the playback route. A grade that is made again also waits
-for an analysis on another thread. If any of these is still busy then, the check box goes back and nothing has changed:
-mode, keyframes and sliders always change together. An edited grade, or one that came with a session file, keeps its
-sliders. A session saved before a clip has its first grade, or while a click has the grade made again, holds the clip as
-not graded yet. It is graded when the session is opened, and until then every later save says the same.
+(see Reporting). A click on Dynamic makes the grade again when one of these steps matters for it and the sliders and the
+chroma smoothing are as the grade left them. That click, and every click that switches Dynamic off, first waits up to two
+seconds for renders and frame preparations, running or queued, and for the warm-up of the playback route. A grade that is
+made again also waits for an analysis on another thread. A click that switches Dynamic on and keeps the grade waits as
+long at most for one thing, the RAW state of the clip, which the load of a dark frame can hold. If any of these is still
+busy then, the check box goes back and nothing has changed: mode, keyframes and sliders always change together. The
+answer can come later than two seconds by the one frame that the prefetch is decoding. An edited grade, or one that came
+with a session file, keeps its sliders and its chroma smoothing. A session saved before a clip has its first grade, or
+while a click has the grade made again, holds the clip as not graded yet. It is graded when the session is opened, and
+until then every later save says the same.
 
 Two repairs count for both modes. With Fast Dual ISO and rows picked by hand, the analysis reads the picture with those
 rows, as shown. A row pattern that is picked while a frame is drawing reaches the decoder when that render ends. The

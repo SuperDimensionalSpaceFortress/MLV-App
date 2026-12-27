@@ -99,15 +99,61 @@ public:
     static QByteArray darkFrameId( mlvObject_t *clip )
     {
         if( !clip || !clip->llrawproc ) return {};
-        QByteArray id;
+        if( const RawRead *read = RawRead::inUse( clip ) ) return read->m_darkFrame;
         pthread_mutex_lock( &clip->llrawproc_mutex );
-        const auto *raw = clip->llrawproc;
-        if( raw->dark_frame_loaded_mode == 1 /* DF_EXT */ && raw->dark_frame_data && raw->dark_frame_size )
-            id = QByteArray::number( raw->dark_frame_size ) + '/' + QByteArray::number( raw->dark_frame_hdr.black_level )
-                + '/' + QByteArray::number( qulonglong( qHashBits( raw->dark_frame_data, raw->dark_frame_size, 1 ) ) );
+        const QByteArray id = lockedDarkFrameId( clip );
         pthread_mutex_unlock( &clip->llrawproc_mutex );
         return id;
     }
+
+    static QByteArray lockedDarkFrameId( const mlvObject_t *clip )
+    {
+        const auto *raw = clip->llrawproc;
+        if( raw->dark_frame_loaded_mode != 1 /* DF_EXT */ || !raw->dark_frame_data || !raw->dark_frame_size ) return {};
+        return QByteArray::number( raw->dark_frame_size ) + '/' + QByteArray::number( raw->dark_frame_hdr.black_level )
+            + '/' + QByteArray::number( qulonglong( qHashBits( raw->dark_frame_data, raw->dark_frame_size, 1 ) ) );
+    }
+
+    // What darkFrameId() and captureCalibration() read under the lock of the RAW state, in one read that never waits for it. While a Use
+    // of it lives, both answer its thread from it and take no lock. For a click that may not wait any more once it has changed something.
+    class RawRead
+    {
+    public:
+        // False when another thread holds the lock: then nothing is known.
+        bool take( mlvObject_t *clip )
+        {
+            m_clip = nullptr;
+            if( !clip || !clip->llrawproc || pthread_mutex_trylock( &clip->llrawproc_mutex ) != 0 ) return false;
+            const auto *raw = clip->llrawproc;
+            m_state = { raw->diso_pattern, raw->diso_auto_correction, raw->diso_ev_correction, raw->diso_black_delta, 0, 0, 0 };
+            m_darkFrame = lockedDarkFrameId( clip );
+            pthread_mutex_unlock( &clip->llrawproc_mutex );
+            m_clip = clip;
+            return true;
+        }
+        const llrawproc_runtime_state_t &state() const { return m_state; }
+        static const RawRead *inUse( const mlvObject_t *clip )
+        {
+            const RawRead *read = current();
+            return read && read->m_clip && read->m_clip == clip ? read : nullptr;
+        }
+        class Use
+        {
+        public:
+            explicit Use( const RawRead &read ) : m_before( current() ) { current() = &read; }
+            ~Use() { current() = m_before; }
+            Use( const Use & ) = delete;
+            Use &operator=( const Use & ) = delete;
+        private:
+            const RawRead *m_before;
+        };
+    private:
+        friend class DynamicLookAssistSampler;
+        static const RawRead *&current() { static thread_local const RawRead *read = nullptr; return read; }
+        const mlvObject_t *m_clip = nullptr;
+        llrawproc_runtime_state_t m_state{};
+        QByteArray m_darkFrame;
+    };
 
     struct Job
     {
@@ -157,14 +203,16 @@ public:
         out = {};
         if( !receipt.rawFixesEnabled() || receipt.dualIso() < 1 ) return true;
         llrawproc_runtime_state_t live{};
+        const RawRead *read = RawRead::inUse( clip );
+        if( read ) live = read->state();
         if( receipt.dualIso() != 1 )
         {
             // Fast is sampled with the pattern of the controls. An edit that has not reached the decoder is no grade on screen.
             return !llrpGetDualIsoValidity( clip )
-                || ( llrpGetSharedRuntimeState( clip, &live )
+                || ( ( read || llrpGetSharedRuntimeState( clip, &live ) )
                      && dualIsoPatternIsLive( receipt.dualIsoPattern(), live.diso_pattern ) );
         }
-        if( !llrpGetSharedRuntimeState( clip, &live ) || !llrpHQDualIso( clip ) ) return false;
+        if( !( read || llrpGetSharedRuntimeState( clip, &live ) ) || !llrpHQDualIso( clip ) ) return false;
         // Keep the signed pattern (auto-detected vs fixed), matching method,
         // and unrounded manual values. Mutable per-frame DNG levels are unrelated.
         if( !usableCalibration( live ) ) return false;

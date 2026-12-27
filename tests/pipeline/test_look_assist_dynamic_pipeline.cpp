@@ -17,11 +17,15 @@
 #include <QTemporaryDir>
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 using namespace lookassist;
@@ -313,6 +317,91 @@ TEST(LookAssistDynamicPipeline, FastToHqAndRecalibrationUseDecoderInsteadOfStale
     ASSERT_FALSE(Sampler::captureCalibration(clip, sliders, automatic));
     freeMlvObject(clip);
     processingFreeClone(proc);
+}
+
+// A click to on reads the RAW state first. Another thread then takes its lock and keeps it, as the load of a dark frame does. Both reads
+// of the sampler's start still answer, with the values of that first read. A first read that finds the lock taken knows nothing.
+TEST(LookAssistDynamicPipeline, AReadBeforeTheClickAnswersWhileAnotherThreadHoldsTheRawState)
+{
+    using Sampler = DynamicLookAssistSampler;
+    auto *clip = Sampler::openPrivateClipForSampling(repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv")));
+    auto *other = Sampler::openPrivateClipForSampling(repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv")));
+    ASSERT_TRUE(clip != nullptr && other != nullptr);
+    auto *raw = clip->llrawproc;
+    raw->diso_validity = DISO_VALID;
+    llrpSetFixRawMode(clip, 1);
+    llrpSetDualIsoMode(clip, 1);
+    raw->diso_pattern = -2;
+    raw->diso_auto_correction = -1;
+    raw->diso_ev_correction = -2.0;
+    raw->diso_black_delta = 64;
+    raw->dark_frame_size = 64;
+    raw->dark_frame_data = static_cast<uint16_t *>(calloc(raw->dark_frame_size + 4, 1));
+    ASSERT_TRUE(raw->dark_frame_data != nullptr);
+    raw->dark_frame_loaded_mode = 1;
+    ReceiptSettings hq;
+    hq.setRawFixesEnabled(true);
+    hq.setDualIso(1);
+    ReceiptSettings fast = hq;
+    fast.setDualIso(2);
+    fast.setDualIsoPattern(dualIsoUiPatternIndexFromCorePattern(-2));
+
+    llrawproc_runtime_state_t plain{};
+    ASSERT_TRUE(Sampler::captureCalibration(clip, hq, plain));
+    const QByteArray plainDark = Sampler::darkFrameId(clip);
+    ASSERT_FALSE(plainDark.isEmpty());
+    Sampler::RawRead read, late;
+    ASSERT_TRUE(read.take(clip));
+    ASSERT_EQ(-2, read.state().diso_pattern);
+
+    // The holder lets go when it is told to. When a read waits for the lock, nobody tells it, and it lets go after 3000 ms.
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool held = false, release = false, waitedFor = false;
+    std::thread holder([&] {
+        pthread_mutex_lock(&clip->llrawproc_mutex);
+        std::unique_lock<std::mutex> lock(mutex);
+        held = true;
+        changed.notify_all();
+        waitedFor = !changed.wait_for(lock, std::chrono::milliseconds(3000), [&] { return release; });
+        pthread_mutex_unlock(&clip->llrawproc_mutex);
+    });
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait(lock, [&] { return held; });
+    }
+    const bool tookLate = late.take(clip);
+    llrawproc_runtime_state_t inHq{}, inFast{};
+    bool hqKnown = false, fastKnown = false, otherIsOther = false;
+    QByteArray dark;
+    {
+        const Sampler::RawRead::Use use(read);
+        hqKnown = Sampler::captureCalibration(clip, hq, inHq);
+        fastKnown = Sampler::captureCalibration(clip, fast, inFast);
+        dark = Sampler::darkFrameId(clip);
+        otherIsOther = Sampler::darkFrameId(other).isEmpty();   // another clip is read as always
+    }
+    const bool ended = Sampler::RawRead::inUse(clip) == nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        release = true;
+    }
+    changed.notify_all();
+    holder.join();
+    ASSERT_FALSE(waitedFor);
+    ASSERT_FALSE(tookLate);
+    ASSERT_TRUE(hqKnown && fastKnown && otherIsOther && ended);
+    ASSERT_TRUE(Sampler::calibrationId(plain) == Sampler::calibrationId(inHq));
+    ASSERT_TRUE(dark == plainDark);
+
+    // With the lock free again the state is read anew, and one that is not in use changes no answer.
+    raw->diso_pattern = 3;
+    ASSERT_TRUE(late.take(clip));
+    ASSERT_EQ(3, late.state().diso_pattern);
+    ASSERT_TRUE(Sampler::captureCalibration(clip, hq, inHq));
+    ASSERT_EQ(3, inHq.diso_pattern);
+    freeMlvObject(other);
+    freeMlvObject(clip);
 }
 
 TEST(LookAssistDynamicPipeline, LiveDualIsoOffSurvivesPrivateSetupAndMissingInternalDarkFails)

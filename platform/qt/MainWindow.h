@@ -1412,6 +1412,7 @@ private:
     QHash<const void *, QString> m_lookAssistDependsOnDynamic;
     bool m_lastLookAssistDependsOnDynamic = false;
     bool m_lookToggleRenderIdle = false;   // only during the regrade of a click on Dynamic, which has waited for the render already
+    const void *m_dynamicRegradeReceipt = nullptr;   // whose grade the last such regrade asked for; compared only
     bool activeLookIsDynamic() const;
     QString lookAssistSliderState() const;
     QSet<const void *> m_lookAssistFallbackRetryAttemptedReceipts;
@@ -2816,7 +2817,7 @@ private:
     int toolButtonBadPixelsCurrentIndex( void );
     int toolButtonBadPixelsSearchMethodCurrentIndex( void );
     int toolButtonBadPixelsIntMethodCurrentIndex( void );
-    int toolButtonChromaSmoothCurrentIndex( void );
+    int toolButtonChromaSmoothCurrentIndex( void ) const;
     int toolButtonPatternNoiseCurrentIndex( void );
     int toolButtonUpsideDownCurrentIndex( void );
     int toolButtonVerticalStripesCurrentIndex( void );

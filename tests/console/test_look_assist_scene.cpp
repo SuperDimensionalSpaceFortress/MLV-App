@@ -6641,7 +6641,7 @@ TEST(LookAssistScene, ACalibrationRefreshOfAWaitThatIsOverDrawsNothing)
 
 // A click on Dynamic whose grade has to be made again, or that switches Dynamic off, while a render runs for each of these times: at
 // 2000 ms and later the click is taken back and nothing has changed; before that the mode and the grade change together. A click to on
-// that needs no new grade waits for nothing.
+// that keeps the grade and samples the clip has the same way back. One that does neither waits for nothing.
 TEST(LookAssistScene, ADynamicClickChangesTheModeAndTheGradeTogetherOrNeither)
 {
     struct Window
@@ -6653,14 +6653,16 @@ TEST(LookAssistScene, ADynamicClickChangesTheModeAndTheGradeTogetherOrNeither)
     };
     int refused = 0, regraded = 0;
     for( const bool checked : { false, true } )
-        for( const bool dependsOnMode : { false, true } )
+        for( const int kind : { 0, 1, 2 } )   // the grade stays, is made again, or stays and the clip is sampled for it
             for( int busyMs : { 0, 1, 100, 1999, 2000, 2001, 60000 } )
             {
+                const bool dependsOnMode = kind == 1, samples = kind == 2;
+                if( samples && !checked ) continue;
                 Window w;
                 w.flag = w.gradeOf = !checked;
                 w.box = checked;   // the click has already moved it
                 int waits = 0, unbounded = 0;
-                const bool applied = look_assist_lifecycle::applyDynamicClick( dependsOnMode, checked,
+                const bool applied = look_assist_lifecycle::applyDynamicClick( dependsOnMode, checked, samples,
                     [&] { ++waits; return busyMs < 2000; },
                     [&] { w.box = w.flag; },
                     [&] {
@@ -6670,10 +6672,10 @@ TEST(LookAssistScene, ADynamicClickChangesTheModeAndTheGradeTogetherOrNeither)
                         if( !checked ) { unbounded += busyMs >= 2000; w.processing = w.slider; ++w.refreshes; }
                     },
                     [&] { w.marker = false; w.slider = checked ? 60 : 50; w.gradeOf = checked; ++w.refreshes; } );
-                const bool mayRefuse = ( dependsOnMode || !checked ) && busyMs >= 2000;
+                const bool mayRefuse = ( dependsOnMode || !checked || samples ) && busyMs >= 2000;
                 ASSERT_EQ( 0, unbounded );
                 ASSERT_EQ( !mayRefuse, applied );
-                ASSERT_EQ( dependsOnMode || !checked ? 1 : 0, waits );
+                ASSERT_EQ( dependsOnMode || !checked || samples ? 1 : 0, waits );
                 ASSERT_EQ( w.flag, w.box );
                 ASSERT_EQ( mayRefuse ? !checked : checked, w.flag );
                 if( dependsOnMode ) ASSERT_EQ( w.flag, w.gradeOf );   // no session can hold one mode with the grade of the other
@@ -6684,7 +6686,7 @@ TEST(LookAssistScene, ADynamicClickChangesTheModeAndTheGradeTogetherOrNeither)
                 refused += mayRefuse;
                 regraded += dependsOnMode && applied;
             }
-    ASSERT_TRUE( refused == 9 && regraded == 8 );
+    ASSERT_TRUE( refused == 12 && regraded == 8 );
 
     // Read only, because the window cannot be run here: what it puts into those four steps.
     const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
@@ -6704,9 +6706,9 @@ TEST(LookAssistScene, ADynamicClickChangesTheModeAndTheGradeTogetherOrNeither)
     const int change = click.indexOf( QStringLiteral("const auto change = [this, checked]() { m_dynamicLookAssistSampler.cancel();") );
     const int regrade = click.indexOf( QStringLiteral("const auto regrade = [this]() {") );
     const int decided = click.indexOf( QStringLiteral(
-        "if( !look_assist_lifecycle::applyDynamicClick( dependsOnMode, checked, renderIdle, takeBack, change, regrade ) "
-        "|| dependsOnMode || !checked ) return;") );
-    ASSERT_EQ( 1, src.count( QStringLiteral("look_assist_lifecycle::applyDynamicClick( dependsOnMode, checked, renderIdle, takeBack, change, regrade )") ) );
+        "if( !look_assist_lifecycle::applyDynamicClick( dependsOnMode, checked, samples, renderIdle, takeBack, change, regrade ) "
+        "|| !samples ) return;") );
+    ASSERT_EQ( 1, src.count( QStringLiteral("look_assist_lifecycle::applyDynamicClick( dependsOnMode, checked, samples, renderIdle, takeBack, change, regrade )") ) );
     ASSERT_TRUE( takeBack > 0 && change > takeBack && regrade > change && decided > regrade );
     const QString before = click.left( change ), changes = click.mid( change, regrade - change );
     for( const char *step : { "setLookAssistDynamic(", "keyframes.clear()", ".cancel();", "flavorChanged(", "setLookAssistKeyframes(" } )
@@ -6775,7 +6777,7 @@ TEST(LookAssistScene, ADynamicClickHasNothingLeftToWaitForWhenItChangesTheFirstT
         w.box = checked;   // the click has already moved it
         int waitedMs = -1, unlimited = 0, changedAt = -1;
         const bool waits = regrade || !checked;
-        const bool applied = look_assist_lifecycle::applyDynamicClick( regrade, checked,
+        const bool applied = look_assist_lifecycle::applyDynamicClick( regrade, checked, false,
             [&] {
                 return look_assist_lifecycle::waitForDynamicClick( 2000, regrade, [&] { return qint64( world.now ); },
                     [&]( int step ) { world.sleep( step ); },
@@ -6883,7 +6885,7 @@ TEST(LookAssistScene, ADynamicClickHasNothingLeftToWaitForWhenItChangesTheFirstT
     ASSERT_TRUE( from > 0 && to > from );
     const QString click = src.mid( from, to - from );
     const QString lastWait = QStringLiteral(
-        "const auto lastWait = [this, checked]() { "
+        "const auto lastWait = [this, checked, samples]() { if( samples ) return; "
         "waitForRenderThreadIdleBeforeCoreMutation( checked ? \"look-assist-dynamic-on\" : \"look-assist-dynamic-off\" ); };");
     const int firstChange = click.indexOf( QStringLiteral("const auto change =") );
     ASSERT_TRUE( click.indexOf( lastWait ) > 0 && click.indexOf( lastWait ) < firstChange );
@@ -6917,7 +6919,7 @@ TEST(LookAssistScene, AClickToOffNeverWaitsPastTheLimit)
             for( int busyMs = 1500; busyMs <= 2500; ++busyMs )
             {
                 int now = 0, takenBack = 0, changes = 0, regrades = 0;
-                const bool applied = look_assist_lifecycle::applyDynamicClick( dependsOnMode, checked,
+                const bool applied = look_assist_lifecycle::applyDynamicClick( dependsOnMode, checked, false,
                     [&] { now = qMin( busyMs, 2000 ); return busyMs < 2000; },
                     [&] { ++takenBack; },
                     [&] { ++changes; if( !checked ) now = qMax( now, busyMs ); },
@@ -6939,12 +6941,179 @@ TEST(LookAssistScene, AClickToOffNeverWaitsPastTheLimit)
     for( const int busyMs : { 60000, 100 } )
     {
         int unbounded = 0, changes = 0, regrades = 0;
-        look_assist_lifecycle::applyDynamicClick( false, false, [&] { return busyMs < 2000; }, [] {},
+        look_assist_lifecycle::applyDynamicClick( false, false, false, [&] { return busyMs < 2000; }, [] {},
                                                   [&] { ++changes; unbounded += busyMs >= 2000; }, [&] { ++regrades; } );
         ASSERT_EQ( busyMs == 100 ? 1 : 0, changes );
         ASSERT_EQ( 0, unbounded );
         ASSERT_EQ( 0, regrades );
     }
+}
+
+// A click to on that keeps the grade samples the clip for it, with the RAW state of the clip. Another thread can hold the lock of that
+// state: the load of a dark frame, or a cache worker, which nothing keeps from taking it at any moment. The click changed the receipt and
+// then waited for the lock without a limit. On a clock, for each start and length of such a hold and each delay of the thread: the state is
+// read before the first change or the click is taken back within its limit, and no sampler starts without that state.
+TEST(LookAssistScene, AClickToOnThatKeepsTheGradeNeverWaitsForTheRawStateAfterTheFirstChange)
+{
+    using namespace look_assist_lifecycle;
+    int points = 0, refused = 0, sampled = 0, latest = 0;
+    const auto click = [&]( int from, int held, int delay ) {
+        int now = 0, waitedMs = -1, changedAt = -1, lockWait = 0, sleeps = 0;
+        bool known = false, box = true, flag = false, sampler = false;   // the click has already moved the box
+        QString curve = QStringLiteral("0:20:5400:0");
+        const auto locked = [&] { return now >= from && now < from + held; };
+        const bool applied = applyDynamicClick( false, true, true,
+            [&] {
+                return waitForDynamicClick( 2000, false, [&] { return qint64( now ); }, [&]( int ms ) { ++sleeps; now += qMax( 1, ms ) + delay; },
+                    [&] {
+                        DynamicClickWork work;
+                        known = !locked();
+                        work.rawState = !known;
+                        return work;
+                    },
+                    [&] { now += delay; }, &waitedMs );
+            },
+            [&] { box = flag; },
+            [&] { changedAt = now; flag = true; curve.clear(); },
+            [] {} );
+        if( applied )
+        {
+            now += delay;   // a cache worker can have the lock by now
+            if( !known && locked() ) { lockWait = from + held - now; now = from + held; }
+            sampler = true;
+        }
+        ASSERT_EQ( 0, lockWait );
+        ASSERT_EQ( applied, sampler );
+        if( applied )
+        {
+            ASSERT_TRUE( changedAt < 2000 && flag && box && curve.isEmpty() );
+            latest = qMax( latest, changedAt );
+        }
+        else
+        {
+            ASSERT_TRUE( changedAt == -1 && !flag && !box && !curve.isEmpty() && waitedMs >= 2000 && waitedMs <= 2000 + 4 + 2 * delay );
+            ASSERT_TRUE( held > 0 && from + held + 2 * ( 4 + 2 * delay ) >= 2000 );   // the lock was not free in time
+        }
+        if( held == 0 || from > 2 * delay ) ASSERT_TRUE( applied && sleeps == 0 );   // free when the click comes: as before
+        ++points;
+        refused += !applied;
+        sampled += sampler;
+        return applied;
+    };
+    // The finding: a dark frame is being loaded for 3000 ms. And one of 100 ms, and a free lock.
+    ASSERT_FALSE( click( 0, 3000, 0 ) );
+    ASSERT_TRUE( click( 0, 100, 0 ) && click( 0, 0, 0 ) );
+    const QVector<int> moments{ 0, 1, 2, 3, 5, 40, 1500, 1990, 1995, 1996, 1997, 1998, 1999, 2000, 2001, 2004, 2500 };
+    for( const int from : moments )
+        for( const int held : moments + QVector<int>{ 3000, 60000 } )
+            for( const int delay : { 0, 1, 3, 15 } )
+                click( from, held, delay );
+    ASSERT_TRUE( points == 3 + 17 * 19 * 4 && refused > 50 && sampled > 500 && latest >= 1990 );
+
+    // Read only, because the window cannot be run here. The read stands before the first change, and between that change and the start of
+    // the sampler the handler takes only what was read.
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
+    const auto between = [&]( const char *from, const char *to ) {
+        const int begin = src.indexOf( QString::fromLatin1( from ) );
+        const int end = src.indexOf( QString::fromLatin1( to ), begin );
+        ASSERT_TRUE( begin > 0 && end > begin );
+        return src.mid( begin, end - begin );
+    };
+    const QString handler = between( "void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )", "void MainWindow::on_checkBoxLutEnable_clicked(" );
+    const QString start = between( "void MainWindow::startDynamicLookAssistSamplingForReceipt(", "DynamicLookAssistSampler::IsolatedSampler childSampler;" );
+    const int read = handler.indexOf( QStringLiteral("now.rawState = !raw.take( m_pMlvObject ); return now; }") );
+    const int change = handler.indexOf( QStringLiteral("const auto change =") );
+    const int decided = handler.indexOf( QStringLiteral("look_assist_lifecycle::applyDynamicClick( dependsOnMode, checked, samples,") );
+    const int used = handler.indexOf( QStringLiteral("RawRead::Use use( raw );") );
+    const int shown = handler.indexOf( QStringLiteral("toolButtonDualIsoCurrentIndex() > 0 && live.diso_pattern < 0 )") );
+    const int started = handler.indexOf( QStringLiteral("startDynamicLookAssistSamplingForReceipt(") );
+    ASSERT_TRUE( read > 0 && change > read && decided > change && used > decided && shown > used && started > shown );
+    ASSERT_TRUE( handler.contains( QStringLiteral("const llrawproc_runtime_state_t &live = raw.state();") ) );
+    ASSERT_TRUE( handler.contains( QStringLiteral(
+        "const bool samples = !dependsOnMode && export_receipt::shouldStartDynamicLookAssistOnToggle( checked, ACTIVE_RECEIPT->lookAssistEnabled(), "
+        "m_lookAssistSafetyFallbackReceipts.contains( ACTIVE_RECEIPT ), export_receipt::isLookAssistDisabledByEnv() );") ) );
+    for( const QString &text : { handler, start } )
+        ASSERT_FALSE( text.contains( QStringLiteral("llrpGetSharedRuntimeState(") ) || text.contains( QStringLiteral("llrawproc_mutex") ) );
+    // The two readers that the start of the sampler uses take what the click has read, before they would take the lock.
+    const QString sampler = readRepoFile( QStringLiteral("platform/qt/DynamicLookAssistSampler.h") ).simplified();
+    ASSERT_EQ( 2, sampler.count( QStringLiteral("llrpGetSharedRuntimeState(") ) );
+    ASSERT_EQ( 2, sampler.count( QStringLiteral("( read || llrpGetSharedRuntimeState( clip, &live ) )") ) );
+    ASSERT_EQ( 1, sampler.count( QStringLiteral("pthread_mutex_lock(") ) );
+    ASSERT_EQ( 1, sampler.count( QStringLiteral(
+        "if( const RawRead *read = RawRead::inUse( clip ) ) return read->m_darkFrame; pthread_mutex_lock( &clip->llrawproc_mutex );") ) );
+}
+
+// A grade that depends on the mode has landed, from a measurement or from the cache. One control is then set to another value. That is an
+// edit whatever the control is, so a click on Dynamic makes no new grade and the value stays. With nothing edited the grade is made again.
+TEST(LookAssistScene, EveryControlThatTheBaselinePutsBackCountsAsAnEditOfTheGrade)
+{
+    using namespace look_assist_lifecycle;
+    using Controls = QVector<int>;   // exposure, contrast, pivot, temperature, tint, vibrance, shadows, highlights, chroma smoothing
+    const Controls baseline{ 0, 0, 50, 6000, 0, 0, 0, 0, 0 };
+    const auto state = []( const Controls &c ) { return gradeControls( c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8] ); };
+    for( const Controls &grade : { Controls{ 40, 12, 55, 5400, -3, 10, 15, -20, 0 }, Controls{ 40, 12, 55, 5400, -3, 10, 15, -20, 1 } } )
+        for( const bool cached : { false, true } )
+            for( int edited = -1; edited < baseline.size(); ++edited )
+            {
+                Controls window = baseline;
+                const Controls entry = grade;   // the cache holds the values that landed the first time
+                for( int k = 0; k < window.size(); ++k ) window[k] = cached ? entry[k] : grade[k];
+                const QString landed = state( window );
+                if( edited == 8 ) window[8] = 3;   // 5x5
+                else if( edited >= 0 ) window[edited] += 7;
+                const Controls chosen = window;
+                const bool regrades = dynamicClickRegrades( true, false, landed, state( window ) );
+                if( regrades ) window = baseline;   // what the handler does first
+                ASSERT_EQ( edited < 0, regrades );
+                if( edited >= 0 ) ASSERT_TRUE( window == chosen );
+                ASSERT_TRUE( dynamicClickRegrades( true, true, landed, state( window ) ) );        // one that is still being made
+                ASSERT_FALSE( dynamicClickRegrades( false, true, landed, state( window ) ) );      // Look Assist is off
+                ASSERT_FALSE( dynamicClickRegrades( true, false, QString(), state( window ) ) );   // the grade does not depend on the mode
+            }
+    ASSERT_TRUE( state( { 1, 11, 0, 0, 0, 0, 0, 0, 0 } ) != state( { 11, 1, 0, 0, 0, 0, 0, 0, 0 } ) );
+
+    // Read only, because the window cannot be run here. Each control that the restore writes is in that state. The two RAW levels go back
+    // only while no user owns them, and the curve has its own rule.
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
+    const auto between = [&]( const char *from, const char *to ) {
+        const int begin = src.indexOf( QString::fromLatin1( from ) );
+        const int end = src.indexOf( QString::fromLatin1( to ), begin + 1 );
+        ASSERT_TRUE( begin > 0 && end > begin );
+        return src.mid( begin, end - begin );
+    };
+    const QString restore = between( "void MainWindow::restoreLookAssistBaseline( ReceiptSettings *receipt )", "void MainWindow::restoreLookAssistBaselineGradationCurve(" );
+    const QString compared = between( "QString MainWindow::lookAssistSliderState() const", "void MainWindow::storeLookAssistAnalysisCache(" );
+    int written = 0;
+    QRegularExpressionMatchIterator writes = QRegularExpression( QStringLiteral(
+        "(if\\( !owned\\.(?:black|white) \\) )?receipt->set(\\w+)\\( (?:qBound\\( 0, )?receipt->lookAssistBaseline(\\w+)\\(\\)") ).globalMatch( restore );
+    while( writes.hasNext() )
+    {
+        const QRegularExpressionMatch write = writes.next();
+        const QString name = write.captured( 2 );
+        ++written;
+        ASSERT_TRUE( name == write.captured( 3 ) );
+        if( name == QStringLiteral("RawBlack") || name == QStringLiteral("RawWhite") ) ASSERT_FALSE( write.captured( 1 ).isEmpty() );
+        else if( name == QStringLiteral("ChromaSmooth") ) ASSERT_TRUE( compared.contains( QStringLiteral("toolButtonChromaSmoothCurrentIndex()") ) );
+        else ASSERT_TRUE( compared.contains( QStringLiteral("ui->horizontalSlider%1->value()").arg( name ) ) );
+    }
+    ASSERT_EQ( 11, written );
+    ASSERT_EQ( restore.count( QStringLiteral("receipt->set") ), written + restore.count( QStringLiteral("receipt->setLookAssist") ) );
+    ASSERT_TRUE( compared.contains( QStringLiteral(
+        "return look_assist_lifecycle::gradeControls( ui->horizontalSliderExposure->value(), ui->horizontalSliderContrast->value(), "
+        "ui->horizontalSliderPivot->value(), ui->horizontalSliderTemperature->value(), ui->horizontalSliderTint->value(), "
+        "ui->horizontalSliderVibrance->value(), ui->horizontalSliderShadows->value(), ui->horizontalSliderHighlights->value(), "
+        "toolButtonChromaSmoothCurrentIndex() ); }") ) );
+    // Both ways in which a grade lands keep that state, and the click compares it.
+    for( const char *use : { "m_lookAssistDependsOnDynamic.insert( receipt, m_lastLookAssistDependsOnDynamic ? lookAssistSliderState() : QString() );",
+                             "m_lookAssistDependsOnDynamic.insert( receipt, cached.dependsOnDynamic ? lookAssistSliderState() : QString() );",
+                             "look_assist_lifecycle::dynamicClickRegrades( ACTIVE_RECEIPT->lookAssistEnabled(), m_lookAssistAsyncTarget == ACTIVE_RECEIPT, "
+                             "m_lookAssistDependsOnDynamic.value( ACTIVE_RECEIPT ), lookAssistSliderState() );" } )
+        ASSERT_EQ( 1, src.count( QString::fromLatin1( use ) ) );
+    // Chroma smoothing that is chosen after such a click, before its new grade is there, ends that grade as a slider does. Only such a grade.
+    ASSERT_EQ( 1, src.count( QStringLiteral(
+        "&& ACTIVE_RECEIPT == m_dynamicRegradeReceipt && ACTIVE_RECEIPT->lookAssistRegradePending() ) "
+        "invalidateLookAssistAsyncOnManualEdit( \"chroma_smooth\" ); drainLookAssistWorkers( \"chroma_smooth_edit\" );") ) );
+    ASSERT_EQ( 1, src.count( QStringLiteral( "m_dynamicRegradeReceipt = m_lookToggleRenderIdle ? ACTIVE_RECEIPT : nullptr;" ) ) );
 }
 
 // The time of an automated start ends between two measurements after the look. The merge base left the first one and its flag in place,
