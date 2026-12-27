@@ -527,7 +527,32 @@ int processingFindWhiteBalanceForAutoPatch(processingObject_t * processing,
                                             int *wbTemp, int *wbTint, int mode);
 
 
-/* Black/white level set */
+/* RAW-LEVELS-BIT-DEPTH-SCALE-1: the one rule that brings a clip's black and white level to the 16-bit domain. The setter
+ * below and the per-render check in video_mlv.c (mlv_compute_desired_processing_bw_levels) both use it, so the check expects
+ * exactly what the setter stores. Any bit depth gives a shift of 0..16, and a scaled level above the limit saturates. The
+ * limit is the largest float below 2^31, because black_level is a float that is also read as an int. The caller handles a
+ * level below 0. */
+#define PROCESSING_SCALED_LEVEL_MAX 2147483520
+static inline double processingLevelScaleTo16Bit(int mlvBitDepth)
+{
+    const int bits_shift = (mlvBitDepth >= 16) ? 0 : (mlvBitDepth <= 0) ? 16 : 16 - mlvBitDepth;
+    return (double)(1u << bits_shift);
+}
+static inline double processingSaturateScaledLevel(double level)
+{
+    return (level < (double)PROCESSING_SCALED_LEVEL_MAX) ? level : (double)PROCESSING_SCALED_LEVEL_MAX;
+}
+static inline double processingScaledBlackLevel(float mlvBlackLevel, int mlvBitDepth)
+{
+    return processingSaturateScaledLevel((double)mlvBlackLevel * processingLevelScaleTo16Bit(mlvBitDepth));
+}
+static inline int processingScaledWhiteLevel(int mlvWhiteLevel, int mlvBitDepth)
+{
+    /* Lowering white level a bit avoids pink grain in highlight reconstruction */
+    return (int)processingSaturateScaledLevel((double)mlvWhiteLevel * processingLevelScaleTo16Bit(mlvBitDepth) * 0.993);
+}
+
+/* Black/white level set. A level below 0 leaves the stored one as it is. */
 void processingSetBlackLevel(processingObject_t * processing, float mlvBlackLevel, int mlvBitDepth);
 void processingSetWhiteLevel(processingObject_t * processing, int mlvWhiteLevel, int mlvBitDepth);
 void processingSetBlackAndWhiteLevel(processingObject_t * processing,

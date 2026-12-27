@@ -8365,18 +8365,26 @@ static void mlv_compute_desired_processing_bw_levels(mlvObject_t * video,
     *desired_white_level = llrpHQDualIso(video)
         ? video->llrawproc->dng_white_level
         : getMlvWhiteLevel(video);
-    int bits_shift = 16 - *desired_bit_depth;
-    if (bits_shift < 0) bits_shift = 0;
-    if (bits_shift > 16) bits_shift = 16;
-    const double scale = (double)(1u << (unsigned)bits_shift);
     *expected_black_level =
         (*desired_black_level > 0.0f)
-            ? (int)((double)*desired_black_level * scale)
+            ? (int)processingScaledBlackLevel(*desired_black_level, *desired_bit_depth)
             : 0;
-    const double raw_white_scaled = (double)((int64_t)*desired_white_level << bits_shift);
-    *expected_white_level = (*desired_white_level > 0)
-        ? (int)(raw_white_scaled * 0.993)
-        : 0;
+    *expected_white_level =
+        (*desired_white_level > 0)
+            ? processingScaledWhiteLevel(*desired_white_level, *desired_bit_depth)
+            : 0;
+}
+
+/* processingSetBlackAndWhiteLevel leaves a stored level as it is when the clip's level is below 0, so such a level is never
+ * out of sync. Compared, it would stay out of sync for ever, and every render would rebuild the level table. */
+static int mlv_bw_levels_out_of_sync(const processingObject_t * target,
+                                     float desired_black_level,
+                                     int desired_white_level,
+                                     int expected_black_level,
+                                     int expected_white_level)
+{
+    return (desired_black_level >= 0.0f && (int)target->black_level != expected_black_level)
+        || (desired_white_level >= 0 && target->white_level != expected_white_level);
 }
 
 static void mlv_sync_black_white_levels_into(mlvObject_t * video, processingObject_t * target)
@@ -8393,8 +8401,8 @@ static void mlv_sync_black_white_levels_into(mlvObject_t * video, processingObje
                                              &expected_black_level,
                                              &expected_white_level);
 
-    if ((int)target->black_level != expected_black_level
-     || target->white_level != expected_white_level)
+    if (mlv_bw_levels_out_of_sync(target, desired_black_level, desired_white_level,
+                                  expected_black_level, expected_white_level))
     {
         processingSetBlackAndWhiteLevel(target,
                                         desired_black_level,
@@ -8432,8 +8440,8 @@ int mlvProcessingDualIsoBlackWhiteLevelsOutOfSync(mlvObject_t * video)
                                              &desired_bit_depth,
                                              &expected_black_level,
                                              &expected_white_level);
-    return ((int)video->processing->black_level != expected_black_level)
-        || (video->processing->white_level != expected_white_level);
+    return mlv_bw_levels_out_of_sync(video->processing, desired_black_level, desired_white_level,
+                                     expected_black_level, expected_white_level);
 }
 
 void mlvSyncProcessingDualIsoBlackWhiteLevels(mlvObject_t * video)
