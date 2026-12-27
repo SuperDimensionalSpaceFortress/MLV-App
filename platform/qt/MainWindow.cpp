@@ -2821,13 +2821,20 @@ private:
     QObject * m_watched = nullptr;
     QObject * m_filter = nullptr;
 };
+
+// Posts an open request whose turn has come. It is no lambda in the constructor's initialiser list, because
+// tools/repo_hygiene/app_play_scan.py takes the first brace after a signature for the body.
+std::function<void( QEvent * )> postTo( QObject *receiver )
+{
+    return [receiver]( QEvent *request ) { QCoreApplication::postEvent( receiver, request ); };
+}
 }
 
 //Constructor
 MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     QMainWindow(parent),
     ui(new Ui::MainWindow),
-    m_openRequests( [this]( QEvent *request ) { QCoreApplication::postEvent( this, request ); } )
+    m_openRequests( postTo( this ) )
 {
     //Change working directory for C part
     chdir( QCoreApplication::applicationDirPath().toLatin1().data() );

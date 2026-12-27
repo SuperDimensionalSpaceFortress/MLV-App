@@ -1611,8 +1611,9 @@ TEST(ExportClipHoldWiring, EveryPathToTheClipWaitsForTheExport)
         "m_lookAssistPump.hold( [this]() { m_openRequests.postNext(); } ); return true; } "
         "const export_clip_hold::OpenRequests::Turn turn( m_openRequests, openEvent ); if( !turn.granted() ) return true; "
         "if( QFile(fileName).exists() &&" ) ) );
+    ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral( "m_openRequests( postTo( this ) )" ) ) ) );
     ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral(
-        "m_openRequests( [this]( QEvent *request ) { QCoreApplication::postEvent( this, request ); } )" ) ) ) );
+        "return [receiver]( QEvent *request ) { QCoreApplication::postEvent( receiver, request ); };" ) ) ) );
     ASSERT_EQ( 4, static_cast<int>( source.count( QStringLiteral( "m_openRequests" ) ) ) );
     const QString close = codeOnly( functionBody( source, "void MainWindow::closeEvent(" ) );
     ASSERT_TRUE( close.startsWith( QStringLiteral( "void MainWindow::closeEvent(QCloseEvent *event) { if( m_exportInProgress ||" ) ) );
