@@ -15,6 +15,7 @@ import base64
 import hashlib
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -70,6 +71,9 @@ if mode == "noline":
 TAG = "VENUE_STAGED_BUILD_REMOTE "
 if mode == "garbage":
     print(TAG + "{not json")
+    sys.exit(0)
+if mode == "literal":   # the test's own text, character for character, with this request's nonce put in
+    print(TAG + open(log + ".reply", encoding="utf-8").read().replace("@NONCE@", req["nonce"]))
     sys.exit(0)
 if mode == "requestlist":
     line = re.sub(r"-Request '[^']+'", "-Request '" + base64.b64encode(json.dumps([req]).encode()).decode() + "'", line)
@@ -208,6 +212,35 @@ $rows = foreach ($q in $c.points) {
 Complete-VenueProcess -ExitCode 0
 """
 
+# Get-VenueStagedBuildManifest once per reply text, each handed over by the stub (mode "literal") as it is.
+REPLY_CALLER = r"""
+param([string]$Module, [string]$CasePath)
+$ErrorActionPreference = 'Stop'
+Import-Module $Module -Force -DisableNameChecking
+$c = [IO.File]::ReadAllText($CasePath) | ConvertFrom-Json
+$check = Resolve-VenueBuildCheckRoute -Venue bachelor -SeamPath $c.seam
+$rows = foreach ($text in $c.replies) {
+    [IO.File]::WriteAllText($c.replyFile, $text)
+    $r = Get-VenueStagedBuildManifest -AgentShare $c.share -SourceCommit $c.commit -TimeoutSec 60 -VerifyArtifacts -BuildCheck $check
+    [ordered]@{ state = $r.state; kind = $r.kind; sha256 = $r.sha256; error = $r.error; contentProblem = $r.contentProblem; artifactProblem = $r.artifactProblem }
+}
+'CASE_RESULT=' + (ConvertTo-Json -InputObject @($rows) -Compress)
+Complete-VenueProcess -ExitCode 0
+"""
+
+# Two healthy replies and a build manifest as TEXT, not objects that are serialized: only text can name a member twice.
+ABSENT_REPLY = (r'{"schema":"mlv-app/venue-staged-build-remote/v1","nonce":"@NONCE@","host":"@HOST@","state":"OK","reason":"","error":"","errorFile":"",'
+                r'"manifest":{"state":"MISSING","name":"@MANIFEST@"},"manifestLast":null,"files":[],"busyChecks":[{"at":"before","state":"idle"},{"at":"end","state":"idle"}],"elapsedMs":5}')
+WHOLE_REPLY = (r'{"schema":"mlv-app/venue-staged-build-remote/v1","nonce":"@NONCE@","host":"@HOST@","state":"OK","reason":"","error":"","errorFile":"",'
+               r'"manifest":{"state":"OK","name":"@MANIFEST@","length":@LENGTH@,"mtimeUtc":"2026-12-26T00:00:00.0000000Z","sha256":"@SHA@","bytesBase64":"@BYTES@"},"manifestLast":{"state":"OK","sha256":"@SHA@"},'
+               r'"files":[{"label":"packageZip","name":"@packageZip@","state":"OK","length":1,"mtimeUtc":"2026-12-26T00:00:00.0000000Z","sha256":"@packageZip-sha@"},'
+               r'{"label":"exe","name":"@exe@","state":"OK","length":1,"mtimeUtc":"2026-12-26T00:00:00.0000000Z","sha256":"@exe-sha@"},'
+               r'{"label":"dll","name":"@dll@","state":"OK","length":1,"mtimeUtc":"2026-12-26T00:00:00.0000000Z","sha256":"@dll-sha@"}],'
+               r'"busyChecks":[{"at":"before","state":"idle"},{"at":"manifest","state":"idle"},{"at":"packageZip","state":"idle"},{"at":"exe","state":"idle"},{"at":"dll","state":"idle"},{"at":"end","state":"idle"}],'
+               r'"elapsedMs":5}')
+MANIFEST_TEXT = (r'{"sourceCommit":"@COMMIT@","dllPairManifestSha256":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","pendingSymbolPresence":false,'
+                 r'"packageZip":{"sha256":"@packageZip-sha@"},"exe":{"sha256":"@exe-sha@"},"dll":{"sha256":"@dll-sha@"}}')
+
 # Get-VenueClaimForCheck over a claim whose first N reads say nothing, with its waits counted and not slept.
 CLAIM_CALLER = r"""
 param([string]$Module)
@@ -314,7 +347,7 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.tmp = Path(tempfile.mkdtemp(prefix="venue-build-check-"))
-        for name, text in (("caller", CALLER), ("clock-caller", CLOCK_CALLER), ("claim-caller", CLAIM_CALLER), ("late-caller", LATE_CALLER)):
+        for name, text in (("caller", CALLER), ("clock-caller", CLOCK_CALLER), ("claim-caller", CLAIM_CALLER), ("late-caller", LATE_CALLER), ("reply-caller", REPLY_CALLER)):
             (cls.tmp / f"{name}.ps1").write_text(text, encoding="utf-8")
 
     @classmethod
@@ -459,6 +492,147 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
         for mode in ("gone", "gonelastmissing"):
             with self.subTest(mode):
                 self.assertEqual(self.call(mode)["state"], "NOT_STAGED")
+
+    def replies(self, texts: list[str], module: Path = MODULE, manifest: str = MANIFEST_TEXT) -> list[dict]:
+        """One public check per reply TEXT; the placeholders are filled in by plain text replacement."""
+        fills = {"@HOST@": HOST, "@MANIFEST@": self.manifest.name, "@COMMIT@": self.commit}
+        for label, name in self.names().items():
+            fills |= {f"@{label}@": name, f"@{label}-sha@": hashlib.sha256((self.cache / name).read_bytes()).hexdigest()}
+
+        def fill(text: str) -> str:
+            for k, v in fills.items():
+                text = text.replace(k, v)
+            return text
+        body = fill(manifest).encode("utf-8")
+        fills |= {"@LENGTH@": str(len(body)), "@SHA@": hashlib.sha256(body).hexdigest(), "@BYTES@": base64.b64encode(body).decode()}
+        p = self.case / "reply-case.json"
+        p.write_text(json.dumps({"seam": str(write_seam(self.case, self.root, "literal")), "commit": self.commit, "share": str(self.case / "no-share"),
+                                 "replyFile": str(self.case / "ssh-calls.jsonl.reply"), "replies": [fill(t) for t in texts]}), encoding="utf-8")
+        rows = self.run_caller("reply-caller", module, p)
+        self.assertEqual(len(rows), len(texts))
+        return rows
+
+    def mutant_tree(self, name: str, old: str, new: str) -> Path:
+        """A copy of the tools with ONE text of ONE file replaced; returns its module."""
+        tree = self.case / "tree" / "profiling"
+        shutil.copytree(DV.parent, tree)
+        p = tree / "dual-venue" / name
+        text = p.read_text(encoding="utf-8")
+        self.assertEqual(text.count(old), 1, old)
+        p.write_text(text.replace(old, new), encoding="utf-8")
+        return tree / "dual-venue" / MODULE.name
+
+    def test_a7_a_reply_that_names_a_member_twice_is_refused_and_each_row_turns_red_without_the_check(self) -> None:
+        # The parser keeps the last value and says nothing, so what stands first is gone before any check sees it. (reply, its healthy text, that text with the member twice, what the last value reads as)
+        a64 = "a" * 64
+        rows = {
+            "a busy last test": (ABSENT_REPLY, '{"at":"end","state":"idle"}', '{"at":"end","state":"busy","state":"idle"}', "NOT_STAGED"),
+            "a present last manifest read": (ABSENT_REPLY, '"manifestLast":null', '"manifestLast":{"state":"OK","sha256":"' + a64 + '"},"manifestLast":null', "NOT_STAGED"),
+            "an error": (ABSENT_REPLY, '"error":""', '"error":"read failed","error":""', "NOT_STAGED"),
+            "the outer state": (ABSENT_REPLY, '"state":"OK"', '"state":"BUSY","state":"OK"', "NOT_STAGED"),
+            "written with an escape": (ABSENT_REPLY, '{"at":"end","state":"idle"}', r'{"at":"end","\u0073tate":"busy","state":"idle"}', "NOT_STAGED"),
+            "deep in a member nobody reads": (ABSENT_REPLY, '"elapsedMs":5', '"elapsedMs":5,"extra":{"a":[[{"b":1,"b":1}]]}', "NOT_STAGED"),
+            "a whole reply, a busy test": (WHOLE_REPLY, '{"at":"exe","state":"idle"}', '{"at":"exe","state":"busy","state":"idle"}', "STAGED"),
+            "a whole reply, a missing file": (WHOLE_REPLY, '"name":"@exe@","state":"OK"', '"name":"@exe@","state":"MISSING","state":"OK"', "STAGED"),
+            "a whole reply, a file's digest": (WHOLE_REPLY, '"sha256":"@exe-sha@"', '"sha256":"' + a64 + '","sha256":"@exe-sha@"', "STAGED"),
+        }
+        # (the parser itself refuses two names that differ in case, so this row has no mutant that accepts it; the reason is the check's all the same)
+        case_row = (ABSENT_REPLY, '{"at":"end","state":"idle"}', '{"at":"end","State":"busy","state":"idle"}', "")
+        controls = {"the healthy whole reply": (WHOLE_REPLY, "STAGED"), "the healthy absence reply": (ABSENT_REPLY, "NOT_STAGED"),
+                    "one name in different objects": (ABSENT_REPLY.replace('"elapsedMs":5', '"elapsedMs":5,"extra":{"a":{"a":1},"b":[{"a":1},{"a":2}]}'), "NOT_STAGED")}
+
+        def twice(reply: str, once: str, repeated: str, _: str) -> str:
+            self.assertEqual(reply.count(once), 1, once)
+            return reply.replace(once, repeated)
+        texts = [twice(*r) for r in rows.values()]
+        got = self.replies([*texts, twice(*case_row), *(t for t, _ in controls.values())])
+        for label, r in zip((*rows, "in another letter case"), got):
+            with self.subTest(label):
+                self.assert_no_answer(r, "unparsable")
+                self.assertRegex(r["error"], r"the answer names the member \$\.\S+ twice")
+        for (label, (_, state)), r in zip(controls.items(), got[len(rows) + 1:]):
+            with self.subTest(label):
+                self.assertEqual((r["state"], r["contentProblem"] or "", r["artifactProblem"] or ""), (state, "", ""), r)
+        mutant = self.mutant_tree(MODULE.name, "$twice = Find-VenueJsonDuplicateMember -Text $json -All; ", "")
+        for (label, row), r in zip(rows.items(), self.replies(texts, module=mutant)):
+            with self.subTest(label, mutant=True):
+                self.assertEqual(r["state"], row[3], "without its check the row is not refused")
+
+    def test_a7_a_reply_is_refused_exactly_when_an_independent_reader_finds_a_name_twice(self) -> None:
+        # generated texts against Python's own reader, which hands over every pair: names with and without escapes and in both cases, at any depth
+        rng = random.Random(20261227)
+
+        def name() -> str:
+            n = rng.choice(("a", "b", "c", "d", "state", "at"))
+            n = n.upper() if rng.random() < 0.15 else n
+            return "".join(f"\\u{ord(ch):04x}" if rng.random() < 0.25 else ch for ch in n)
+
+        def value(depth: int) -> str:
+            kind = rng.random()
+            if depth == 0 or kind < 0.4:
+                return rng.choice(("1", "null", "true", '"a"', r'"\"a\":1,\"a\":2"', "[]", "{}"))
+            if kind < 0.6:
+                return "[" + ",".join(value(depth - 1) for _ in range(rng.randint(1, 3))) + "]"
+            return obj(depth - 1)
+
+        def obj(depth: int) -> str:
+            return "{" + ",".join(f'"{name()}":{value(depth)}' for _ in range(rng.randint(1, 3))) + "}"
+
+        def names_one_twice(text: str) -> bool:
+            found = []
+
+            def pairs(items: list) -> dict:
+                names = [k.lower() for k, _ in items]
+                found.append(len(set(names)) != len(names))
+                return dict(items)
+            json.loads(text, object_pairs_hook=pairs)
+            return any(found)
+        texts = [ABSENT_REPLY.replace('"elapsedMs":5', '"elapsedMs":5,"extra":' + obj(3)) for _ in range(40)]
+        want = [names_one_twice(t) for t in texts]
+        self.assertGreater(min(want.count(True), want.count(False)), 9, "both answers are tried")
+        for text, twice, r in zip(texts, want, self.replies(texts)):
+            with self.subTest(text[text.index('"extra"'):]):
+                self.assertEqual((r["state"], r["kind"]), ("BUILD_CHECK_NO_ANSWER", "unparsable") if twice else ("NOT_STAGED", "ok"), r)
+
+    def test_a7_a_build_manifest_that_names_a_member_twice_is_no_sound_build(self) -> None:
+        zeros = "0" * 40
+        rows = {"the commit": ('"sourceCommit":"@COMMIT@"', f'"sourceCommit":"{zeros}","sourceCommit":"@COMMIT@"'),
+                "a file's digest": ('"exe":{"sha256":"@exe-sha@"}', '"exe":{"sha256":"","sha256":"@exe-sha@"}'),
+                "the commit, in text only a lenient reader takes": ('"sourceCommit":"@COMMIT@"', f'"sourceCommit":"{zeros}",/**/"sourceCommit":"@COMMIT@"')}
+        texts = {label: MANIFEST_TEXT.replace(once, repeated) for label, (once, repeated) in rows.items()}
+        for label, text in texts.items():
+            with self.subTest(label):
+                self.assertNotEqual(text, MANIFEST_TEXT)
+                [r] = self.replies([WHOLE_REPLY], manifest=text)
+                self.assertTrue((r["contentProblem"] or "").startswith("ATTRCUDA_BUILD_MANIFEST_UNPARSEABLE "), r)
+        mutant = self.mutant_tree(MODULE.name, " -or $p.unsound", "")
+        for label, text in texts.items():
+            with self.subTest(label, mutant=True):
+                [r] = self.replies([WHOLE_REPLY], module=mutant, manifest=text)
+                self.assertEqual((r["state"], r["contentProblem"], r["artifactProblem"]), ("STAGED", "", ""), r)
+
+    def test_a10_a_lease_record_that_names_a_member_twice_is_unknown_never_idle(self) -> None:
+        me, start, dead = os.getpid(), process_start_ms(os.getpid()), 2147483647
+        records = {"lease-pid": f'{{"id":"lease-pid","pid":{me},"pid":{dead},"startEpochMs":{start}}}',
+                   "lease-escape": f'{{"id":"lease-escape","\\u0070id":{me},"pid":{dead},"startEpochMs":{start}}}',
+                   "lease-start": f'{{"id":"lease-start","pid":{me},"startEpochMs":{start},"startEpochMs":{start - 60000}}}',
+                   "lease-own": f'{{"id":"lease-other","id":"lease-own","pid":{me},"startEpochMs":{start}}}'}
+        put = lambda name, text: (self.root / "slot-holders" / f"{name}.lease.json").write_text(text, encoding="utf-8")
+        for name, text in records.items():
+            with self.subTest(name):
+                self.fresh()
+                put(name, text)
+                got = self.call(allowLeaseId="lease-own")
+                self.assert_no_answer(got, "busy-unknown")
+                self.assertIn(f"lease record {name}.lease.json is not one JSON object that names each member once", got["error"])
+        self.fresh()
+        for name in ("lease-a", "lease-b"):   # the same names in two records, and one of them again in an object inside
+            put(name, f'{{"id":"{name}","pid":{dead},"startEpochMs":1,"more":{{"pid":{me}}}}}')
+        self.assertEqual(self.call()["state"], "STAGED")
+        for name, text in records.items():
+            put(name, text)
+        mutant = self.mutant_tree(REMOTE.name, "if ($twice.Count) { $rec = $null }", "")
+        self.assertEqual(self.call(allowLeaseId="lease-own", module=mutant)["state"], "STAGED", "without the check every one of the records reads idle")
 
     def test_a8_the_remote_script_itself_refuses_a_request_for_another_host(self) -> None:
         got = self.call(seam=write_seam(self.case, self.root, expectedHost="SOME-OTHER-PC"))

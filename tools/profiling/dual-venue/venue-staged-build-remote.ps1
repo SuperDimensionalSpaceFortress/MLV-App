@@ -54,8 +54,14 @@ $testBusy = {
                 } catch [IO.FileNotFoundException] { continue   # the lease ended between the listing and this read
                 } catch { $unknown = "lease record $leaf could not be read: $(& $oneLine $_.Exception.Message)"; continue }
                 $rec = $null
-                try { $rec = $text | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { $rec = $null }
-                if ($rec -isnot [Management.Automation.PSCustomObject]) { $unknown = "lease record $leaf is not one JSON object"; continue }
+                # (the parser keeps the last of a repeated member: the pid or the start time of the live lease could be the one it dropped)
+                try {
+                    $rec = $text | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+                    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                    $twice = @([Text.Json.JsonDocument]::Parse($text).RootElement.EnumerateObject() | Where-Object { -not $seen.Add($_.Name) })
+                    if ($twice.Count) { $rec = $null }
+                } catch { $rec = $null }
+                if ($rec -isnot [Management.Automation.PSCustomObject]) { $unknown = "lease record $leaf is not one JSON object that names each member once"; continue }
                 # the caller's own lease: the agent names the file by the id it writes inside, so both must say so (a record of another name is never exempt for what it claims to be)
                 if ($allowLeaseId -and $rec.id -is [string] -and [string]::Equals($rec.id, $allowLeaseId, [StringComparison]::Ordinal) -and [string]::Equals($leaf, "$allowLeaseId.lease.json", [StringComparison]::OrdinalIgnoreCase)) { continue }
                 if (-not ($rec.pid -is [int] -or $rec.pid -is [long]) -or $rec.pid -le 0 -or $rec.pid -gt [int]::MaxValue) { $unknown = "lease record $leaf names no usable pid"; continue }

@@ -756,6 +756,9 @@ connections and forwarding. The configuration is still read, because the plain h
 - A `Match exec` line in that configuration runs while it is read.
 - That configuration still names the known-hosts files.
 
+An answer in which any object names the same member twice (escapes read, letter case ignored) is refused as `BUILD_CHECK_NO_ANSWER kind=unparsable`: the parser would keep the last value and drop
+the first without a word. On this route a lease record that does so makes the busy test unknown, and a build manifest that does so is `ATTRCUDA_BUILD_MANIFEST_UNPARSEABLE`.
+
 A job marker in the venue's `running\` that is never cleared (locked, malformed, or a tmp name the agent does not reconcile) keeps every check `VENUE_BUSY`, as it keeps the quiet
 gate busy. The refusal names the file; no age clears it, so an operator removes it after proving that no job runs.
 Accepted limits:

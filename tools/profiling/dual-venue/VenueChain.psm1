@@ -1138,8 +1138,10 @@ function Invoke-VenueBuildCheckSsh {
     $tagged = @($text -split "`r?`n" | Where-Object { $_.StartsWith($tag, [StringComparison]::Ordinal) })
     if ($tagged.Count -eq 0) { return (& $no 'no-line' 'the answer carries no VENUE_STAGED_BUILD_REMOTE line') }
     if ($tagged.Count -gt 1) { return (& $no 'two-lines' "the answer carries $($tagged.Count) VENUE_STAGED_BUILD_REMOTE lines") }
-    $a = $null
-    try { $a = $tagged[0].Substring($tag.Length) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { $a = $null }
+    $a = $null; $twice = $null; $json = $tagged[0].Substring($tag.Length)
+    # looked for in the raw text, before any value is used: the parser keeps the last of a repeated member and says nothing, so a busy record, a last read or an error would be gone already
+    try { $twice = Find-VenueJsonDuplicateMember -Text $json -All; $a = $json | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { $a = $null }
+    if ($twice) { return (& $no 'unparsable' "the answer names the member $twice twice") }
     if ($a -isnot [System.Management.Automation.PSCustomObject] -or $a.schema -isnot [string] -or $a.schema -cne 'mlv-app/venue-staged-build-remote/v1') { return (& $no 'unparsable' 'the VENUE_STAGED_BUILD_REMOTE line is not the answer object') }
     # (only files and busyChecks are lists: a cast would read any other field that is a one-element list as its element)
     foreach ($o in @($a; $a.manifest; $a.manifestLast; $a.files; $a.busyChecks)) { foreach ($f in $(if ($null -ne $o) { $o.PSObject.Properties })) { if ($f.Value -is [array] -and $f.Name -cnotin @('files', 'busyChecks')) { return (& $no 'unparsable' "the answer's $($f.Name) is a list") } } }
@@ -1319,7 +1321,7 @@ function Get-VenueStagedBuildManifest {
                 try { ([BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '').ToLowerInvariant() } finally { $sha.Dispose() }
                 # r6 (adversary A1): decoded exactly as Assert-AttrCudaBuildManifest's own file read does (UTF-8 default, ONE BOM consumed, UTF-16/32 by BOM), from the bytes already hashed
                 $m = try { [IO.StreamReader]::new([IO.MemoryStream]::new($bytes), [Text.Encoding]::UTF8, $true).ReadToEnd() | ConvertFrom-Json } catch { $null }
-                if ($null -eq $m) { 'UNPARSEABLE'; return }
+                if ($null -eq $m -or $p.unsound) { 'UNPARSEABLE'; return }
                 $c = $m.PSObject.Properties['sourceCommit']; 'C:' + $(if ($null -eq $c) { '' } else { [string]$c.Value })
                 $d = $m.PSObject.Properties['dllPairManifestSha256']; 'D:' + $(if ($null -eq $d) { '' } else { ([string]$d.Value).ToLowerInvariant() })
                 $s = $m.PSObject.Properties['pendingSymbolPresence']; 'S:' + $(if ($null -ne $s -and $s.Value -is [bool]) { 'bool' } else { 'bad' })
@@ -1349,6 +1351,8 @@ function Get-VenueStagedBuildManifest {
     # r6 fix iteration (adversary A2 on 424df284): -CallCapSec bounds the WHOLE call, the manifest read too (it bounded only the hash, so a read stuck past the cap
     # answered NOT_STAGED after it). Under 1 s of it (the least a read can be given) there is no read: UNREACHABLE.
     if ($TestPreReadDelayMs -gt 0) { [Threading.Thread]::Sleep($TestPreReadDelayMs) }
+    # the ssh route's manifest bytes: a repeated member hides its first value from every rule below, and text the scan cannot read is not the strict JSON the stager writes
+    $unsound = $null -ne $ssh -and $(try { [bool](Find-VenueJsonDuplicateMember -Text (ConvertFrom-VenueBomBytes $ssh.bytes) -All) } catch { $true })
     # r12 (adversary A1 on 7754d16e, sibling :695): the read's end is fixed ONCE on the call clock, when its budget is taken, and the bounded wait ends at it (-Clock/-EndSec):
     # a remainder handed over as a number was counted again from the wait's own later start
     $readStartSec = $callClock.Elapsed.TotalSeconds
@@ -1372,7 +1376,7 @@ function Get-VenueStagedBuildManifest {
     # r16 (Grok G22 on #814): the read's end is the bound's OWN end unless -CallCapSec lowered it under -TimeoutSec; only then did something cut the bound short
     # (-EndIsBoundEnd off), so a plain timeout carries no clause
     $readCapped = ($CallCapSec -gt 0 -and $CallCapSec -lt $TimeoutSec)
-    $r = Invoke-VenueBoundedRead -ScriptText $readText -Argument $(if ($null -ne $ssh) { @{ bytes = $ssh.bytes } } else { $path }) -TimeoutSec $TimeoutSec -Clock $callClock -EndSec $boundEndSec -EndIsBoundEnd:(-not $readCapped)
+    $r = Invoke-VenueBoundedRead -ScriptText $readText -Argument $(if ($null -ne $ssh) { @{ bytes = $ssh.bytes; unsound = $unsound } } else { $path }) -TimeoutSec $TimeoutSec -Clock $callClock -EndSec $boundEndSec -EndIsBoundEnd:(-not $readCapped)
     if (-not $r.answered) { return [pscustomobject]@{ state = $silentState; sha256 = $null; path = $path; error = "$(if ($null -ne $ssh) { 'kind=timeout ' })$($r.error)"; contentProblem = $null; kind = $(if ($null -ne $ssh) { 'timeout' }) } }
     if ($null -eq $ProbeScript -and $r.value.Count -gt 0 -and ([string]$r.value[0]).StartsWith('VENUE_PREDICATE_REFUSED:', [StringComparison]::Ordinal)) { throw ([string]$r.value[0]).Substring('VENUE_PREDICATE_REFUSED:'.Length) }
     $sha = $(if ($r.value.Count -gt 0) { [string]$r.value[0] } else { '' })
@@ -1383,7 +1387,7 @@ function Get-VenueStagedBuildManifest {
             $commit = @($facts | Where-Object { $_.StartsWith('C:') }) | Select-Object -First 1
             $dll = @($facts | Where-Object { $_.StartsWith('D:') }) | Select-Object -First 1
             $sym = @($facts | Where-Object { $_.StartsWith('S:') }) | Select-Object -First 1
-            $problem = $(if ($facts -contains 'UNPARSEABLE') { 'ATTRCUDA_BUILD_MANIFEST_UNPARSEABLE the staged manifest is not JSON' }
+            $problem = $(if ($facts -contains 'UNPARSEABLE') { "ATTRCUDA_BUILD_MANIFEST_UNPARSEABLE the staged manifest is not JSON$(if ($unsound) { ' that names each member once' })" }
                 elseif (-not [string]::Equals($commit.Substring(2), $SourceCommit, [StringComparison]::OrdinalIgnoreCase)) { "ATTRCUDA_BUILD_MANIFEST_COMMIT_MISMATCH the staged manifest declares '$($commit.Substring(2))', expected '$SourceCommit'" }
                 elseif ($dll.Substring(2) -notmatch '^[0-9a-f]{64}$') { "ATTRCUDA_BUILD_MANIFEST_DLLPAIR_UNBOUND the staged manifest carries no well-formed dllPairManifestSha256 (got '$($dll.Substring(2))')" }
                 elseif ($sym -ne 'S:bool') { 'ATTRCUDA_BUILD_MANIFEST_SYMBOL_PRESENCE_INVALID the staged manifest pendingSymbolPresence is not a boolean' }
