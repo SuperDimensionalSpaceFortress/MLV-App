@@ -1288,6 +1288,94 @@ def test_the_stop_hook_says_on_stderr_that_an_unreadable_range_was_not_checked(t
     assert len(lines) == 1 and rev_range in lines[0] and "did NOT run" in lines[0], said.err
 
 
+# Every character `str.splitlines` breaks a line on (git and subprocess take all of them in an argument), and CR LF.
+_LINE_BREAKS = ["\n", "\r", "\r\n", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
+
+
+@pytest.mark.parametrize("line_break", _LINE_BREAKS, ids=repr)
+def test_the_unchecked_range_line_stays_one_line_whatever_the_range_holds(tmp_path, monkeypatch, capsys, line_break):
+    src, _ = _range_repo(tmp_path)
+    rev_range = f"missing-base{line_break}..HEAD"
+    monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO("{}"))
+    assert ob.cmd_stop(src, rev_range, []) == 0
+    said = capsys.readouterr()
+    assert said.out == ""
+    lines = said.err.splitlines()
+    assert len(lines) == 1 and "did NOT run" in lines[0] and repr(rev_range) in lines[0], said.err
+
+
+class _BrokenStderr:
+    encoding = "utf-8"
+
+    def __init__(self, error):
+        self.error = error
+
+    def write(self, _text):
+        raise self.error
+
+    def flush(self):
+        raise self.error
+
+
+@pytest.mark.parametrize("stream", [_BrokenStderr(BrokenPipeError(32, "broken pipe")), _BrokenStderr(OSError(22, "invalid")),
+                                    _BrokenStderr(ValueError("I/O operation on closed file")), None],
+                         ids=["broken-pipe", "oserror", "closed-file", "no-stderr"])
+def test_an_unwritable_stderr_does_not_change_the_outcome_of_an_unchecked_range(tmp_path, monkeypatch, capsys, stream):
+    """`sys.stderr` is None when the process starts without it, and `print(file=None)` then writes to stdout."""
+    src, _ = _range_repo(tmp_path)
+    monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO("{}"))
+    monkeypatch.setattr(ob.sys, "stderr", stream)
+    assert ob.cmd_stop(src, "missing-base..HEAD", []) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_a_card_renamed_in_range_from_before_the_range_counts_as_added_under_its_new_name(tmp_path, monkeypatch, capsys):
+    """Accepted limit (DOCTRINE-OUTBOX-PRE-RANGE-RENAME-1): the rule binds the name, not the bytes, as it does for a copy
+    of an older card. This pins the answer; it is not a claim that the card is new."""
+    src, _ = _range_repo(tmp_path)
+    old = "doctrine-outbox/20260929-old-name.md"
+    base = _commit(src, {old: item_text()}, "the card lands before the range")
+    git(src, "mv", old, SIDE_ITEM)
+    git(src, "commit", "-m", "renames the card")
+    _commit(src, {"agents/a.md": "a\n"}, "cites the new name\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    assert ob.range_added_items(src, f"{base}..HEAD") == {SIDE_ITEM}
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+    assert _stop_output(src, f"{base}..HEAD", monkeypatch, capsys) == ""
+
+
+def test_a_citation_made_after_the_sibling_merge_of_an_older_card_is_refused_too(tmp_path):
+    src, base, before = _same_name_other_card_repo(tmp_path)
+    after = _commit(src, {"agents/b.md": "b\n"}, "cites it after the merge\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    refused = [f"DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE: {SIDE_ITEM}"]
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {before: refused, after: refused}
+
+
+def test_a_git_failure_in_a_later_read_of_stop_is_raised_not_passed(tmp_path, monkeypatch, capsys):
+    """main() turns the GitError into exit 2 with the failing command named."""
+    src, base = _range_repo(tmp_path)
+    _commit(src, {"agents/a.md": "a\n"}, "no trailer")
+
+    def fail(*_args):
+        raise ob.GitError("git log failed")
+
+    monkeypatch.setattr(ob, "range_added_items", fail)
+    with pytest.raises(ob.GitError):
+        _stop_output(src, f"{base}..HEAD", monkeypatch, capsys)
+
+
+def test_a_renamed_card_is_listed_and_citable_with_log_follow_on(tmp_path, monkeypatch, capsys):
+    src, base = _range_repo(tmp_path)
+    git(src, "config", "log.follow", "true")
+    old = "doctrine-outbox/20260929-old-name.md"
+    _commit(src, {old: item_text()}, "adds the card")
+    git(src, "mv", old, SIDE_ITEM)
+    git(src, "commit", "-m", "renames the card")
+    _commit(src, {"agents/a.md": "a\n"}, "cites the new name\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    assert ob.range_added_items(src, f"{base}..HEAD") == {old, SIDE_ITEM}
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+    assert _stop_output(src, f"{base}..HEAD", monkeypatch, capsys) == ""
+
+
 def test_an_unresolvable_range_is_unknown_not_a_pass(tmp_path, capsys):
     src = init_source(tmp_path)
     assert ob.main(["--repo", str(src), "check-commits"]) == 2  # default refs/remotes/fork/master absent

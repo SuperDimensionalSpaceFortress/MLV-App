@@ -2923,8 +2923,8 @@ def cmd_stop(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str, str
     since = int(time.time()) - HOOK_STOP_WINDOW_S
     rc, out, _err = git_try(repo, "rev-list", "--no-merges", f"--since={since}", rev_range)
     if rc != 0:
-        print(f"[doctrine-outbox] stop: the trailer check did NOT run: git could not read the range {rev_range}",
-              file=sys.stderr)
+        if sys.stderr is not None:  # None: the line would go to stdout, which the hook's caller reads as the answer
+            _say_failure(f"[doctrine-outbox] stop: the trailer check did NOT run: git could not read the range {rev_range!r}")
         return 0
     # The window picks the commits judged. What the range added is read over the whole range, as pre-push reads it.
     added = range_added_items(repo, rev_range)
