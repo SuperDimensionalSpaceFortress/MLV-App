@@ -750,6 +750,12 @@ pwsh -NoProfile -File tools\profiling\dual-venue\Invoke-VenueStageNightly.ps1 [-
 A venue whose `venues.json` `stagedBuildCheck.route` is `ssh` hashes the staged build on the venue in one bounded, read-only call
 (`venue-staged-build-remote.ps1`); the hub compares the digests. A check that cannot be made is a refusal, never a share read.
 The call writes no `known_hosts` (`StrictHostKeyChecking=yes`): a host whose key is not known is refused (`BUILD_CHECK_NO_ANSWER kind=exit`) until an operator has added the key.
+Its command line also switches off, whatever the user's ssh configuration says: local and known-hosts commands, DNS and localhost key trust, jump hosts and proxies, shared
+connections and forwarding. The configuration is still read, because the plain host name takes its address, user and key file from it. Two things stay with it:
+
+- A `Match exec` line in that configuration runs while it is read.
+- That configuration still names the known-hosts files.
+
 A job marker in the venue's `running\` that is never cleared (locked, malformed, or a tmp name the agent does not reconcile) keeps every check `VENUE_BUSY`, as it keeps the quiet
 gate busy. The refusal names the file; no age clears it, so an operator removes it after proving that no job runs.
 Accepted limits:

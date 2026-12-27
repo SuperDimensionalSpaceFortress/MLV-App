@@ -1008,7 +1008,12 @@ function Resolve-VenueBuildCheckRoute {
             $out.sshHost = [string]$setting.sshHost; $out.sshExe = $script:VenueBuildCheckSshExe
             # A read-only check writes no known_hosts, and these say so on the command line, over whatever the user's ssh config says (accept-new would save an unknown key, BatchMode or not):
             # StrictHostKeyChecking=yes refuses a host whose key is not known, CheckHostIP=no adds no address entry, UpdateHostKeys=no adds no further key of a known host.
-            $out.sshArgs = [string[]]@('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes', '-o', 'CheckHostIP=no', '-o', 'UpdateHostKeys=no', $out.sshHost, 'pwsh -NoProfile -Command -')
+            # The rest keeps the config from doing anything else on the hub for this call, or from trusting a host some other way: no local command, no known-hosts command, no DNS or localhost
+            # trust, no jump host or proxy, no shared connection, no forwarding. Not -F none: the plain host name takes its address, user and key file from that config, and with them the config
+            # still names the known-hosts files and still runs a Match exec line while it is read.
+            $out.sshArgs = [string[]]@('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=yes', '-o', 'CheckHostIP=no', '-o', 'UpdateHostKeys=no',
+                '-o', 'PermitLocalCommand=no', '-o', 'KnownHostsCommand=none', '-o', 'VerifyHostKeyDNS=no', '-o', 'NoHostAuthenticationForLocalhost=no', '-o', 'ProxyJump=none', '-o', 'ProxyCommand=none',
+                '-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'ClearAllForwardings=yes', '-o', 'ForwardAgent=no', $out.sshHost, 'pwsh -NoProfile -Command -')
         }
     }
     if (-not $SeamPath -and $AgentShare) {
@@ -1141,7 +1146,7 @@ function Invoke-VenueBuildCheckSsh {
     if (-not [string]::Equals([string]$a.nonce, $nonce, [StringComparison]::Ordinal)) { return (& $no 'wrong-nonce' 'the answer is not the answer to this request') }
     if (-not [string]::Equals([string]$a.host, [string]$Check.expectedHost, [StringComparison]::OrdinalIgnoreCase)) { return (& $no 'wrong-host' "host '$($a.host)' answered, not '$($Check.expectedHost)'") }
     switch -CaseSensitive ([string]$a.state) {
-        'OK' { }
+        'OK' { if ($a.reason -or $a.error -or $a.errorFile) { return (& $no 'unparsable' 'an OK answer names a reason or an error') } }
         'BUSY' { return (& $end 'VENUE_BUSY' 'busy' $a.reason) }
         'UNKNOWN' { return (& $no 'busy-unknown' $a.reason) }
         'TIME_LIMIT' { return (& $no 'remote-time-limit' $a.error) }
@@ -1157,9 +1162,12 @@ function Invoke-VenueBuildCheckSsh {
     if (-not $idle) { return (& $no 'busy-unknown' 'the answer does not show an idle venue at every busy test') }
     if ([string]$a.manifest.name -cne $ManifestName -or [string]$a.manifest.state -cnotin @('OK', 'MISSING')) { return (& $no 'file-entry' "the manifest entry is not one of $ManifestName") }
     $files = @($a.files)
+    # an entry that says MISSING carries no digest, length or bytes of what it says is not there
+    foreach ($e in @($a.manifest; $a.manifestLast; $files)) { if ([string]$e.state -ceq 'MISSING' -and @('sha256', 'length', 'bytesBase64' | Where-Object { $null -ne $e.PSObject.Properties[$_] }).Count) { return (& $no 'file-entry' 'an entry that says missing carries facts of a file') } }
     $r =& $end 'OK' 'ok' ''; if ($r.state -cne 'OK') { return $r }; $r.answer = $a
     if ([string]$a.manifest.state -ceq 'MISSING') {
         if ($files.Count) { return (& $no 'file-entry' 'the answer names files of a build whose manifest is missing') }
+        if ($null -ne $a.manifestLast -and [string]$a.manifestLast.state -cne 'MISSING') { return (& $no 'file-entry' 'the answer carries a last read of a manifest it says is missing') }
         return $r
     }
     $sha64 = '^[0-9a-f]{64}\z'
@@ -1167,6 +1175,7 @@ function Invoke-VenueBuildCheckSsh {
     if ($null -eq $bytes) { return (& $no 'unparsable' 'the manifest bytes are not base64') }
     $h = [Security.Cryptography.SHA256]::Create(); try { $own = ([BitConverter]::ToString($h.ComputeHash([byte[]]$bytes)) -replace '-', '').ToLowerInvariant() } finally { $h.Dispose() }
     if ([string]$a.manifest.sha256 -cne $own) { return (& $no 'manifest-digest' "the manifest bytes hash to $own, not to the $($a.manifest.sha256) the venue named") }
+    if ($a.manifest.length -ne $bytes.Length) { return (& $no 'file-entry' "the manifest entry's length is not that of its $($bytes.Length) bytes") }
     if ([string]$a.manifestLast.state -cnotin @('OK', 'MISSING') -or ([string]$a.manifestLast.state -ceq 'OK' -and [string]$a.manifestLast.sha256 -cnotmatch $sha64)) { return (& $no 'file-entry' 'the last manifest read is absent') }
     foreach ($k in 'packageZip', 'exe', 'dll') {
         $e = @($files | Where-Object { [string]$_.label -ceq $k })
@@ -1269,7 +1278,7 @@ function Get-VenueStagedBuildManifest {
     $path = Get-VenueBuildManifestPath -AgentShare $AgentShare -SourceCommit $SourceCommit
     # VENUE-PLAN-CHECK-HASH-WAITER-REDESIGN-1: the ssh route. Its answer stands in for both share reads below (the manifest bytes, then the digests); every content rule is the same code.
     $ssh = $null; $silentState = 'UNREACHABLE'
-    # asked last, right before the ssh route says what is staged (or that nothing is): a verdict reached only after the ssh call's own limit is no answer in time
+    # asked last, right before the ssh route hands out any verdict (busy, not staged, staged): one that leaves only after the ssh call's own limit is no answer in time
     $sshLate = {
         if ($null -ne $ssh -and (Get-VenueBuildCheckSec -Clock $callClock) -gt [double]$ssh.endSec) {
             [pscustomobject]@{ state = 'BUILD_CHECK_NO_ANSWER'; sha256 = $null; path = $path; error = "kind=timeout the staged build was only judged after the ssh call's limit ($([Math]::Round([double]$ssh.endSec, 2)) s into the check)"; contentProblem = $null; artifactProblem = $null; kind = 'timeout'; remote = $null; wallMs = $ssh.wallMs }
@@ -1280,7 +1289,11 @@ function Get-VenueStagedBuildManifest {
         # the caller's whole budget: both phases' bounds, inside its cap
         $TimeoutSec = [Math]::Min(600.0, $TimeoutSec + [double]$ArtifactTimeoutSec)
         $ssh = Invoke-VenueBuildCheckSsh -Check $BuildCheck -SourceCommit $SourceCommit -ManifestName ([IO.Path]::GetFileName($path)) -AllowLeaseId $AllowLeaseId -Clock $callClock -EndSec $(if ($CallCapSec -gt 0) { [Math]::Min($TimeoutSec, $CallCapSec) } else { $TimeoutSec })
-        if ($ssh.state -cne 'OK') { return [pscustomobject]@{ state = $ssh.state; sha256 = $null; path = $path; error = $ssh.detail; contentProblem = $null; artifactProblem = $null; kind = $ssh.kind; remote = $null; wallMs = $ssh.wallMs } }
+        if ($ssh.state -cne 'OK') {
+            # (an answer that already is no answer keeps its own kind)
+            if ($ssh.state -cne 'BUILD_CHECK_NO_ANSWER' -and ($late = & $sshLate)) { return $late }
+            return [pscustomobject]@{ state = $ssh.state; sha256 = $null; path = $path; error = $ssh.detail; contentProblem = $null; artifactProblem = $null; kind = $ssh.kind; remote = $null; wallMs = $ssh.wallMs }
+        }
         # what is left to do with the answer ends at the ssh call's own limit, not at the caller's longer budget
         $TimeoutSec = [Math]::Min([double]$TimeoutSec, [double]$ssh.endSec)
         if ($null -eq $ssh.bytes) {
@@ -1477,6 +1490,7 @@ function Get-VenueStagedBuildManifest {
         if ($late = & $sshLate) { return $late }   # (the ssh route comes here with an unsound manifest: nothing was compared)
         return [pscustomobject]@{ state = 'STAGED'; sha256 = $sha; path = $path; error = $null; contentProblem = $problem; artifactProblem = $artifactProblem }
     }
+    if ($late = & $sshLate) { return $late }
     [pscustomobject]@{ state = 'NOT_STAGED'; sha256 = $null; path = $path; error = $null; contentProblem = $null; artifactProblem = $null }
 }
 

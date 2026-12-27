@@ -112,8 +112,19 @@ elif mode == "busycheck": a["busyChecks"][3]["state"] = "busy"
 elif mode == "manifeststate": a["manifest"]["state"] = "READY"
 elif mode == "laststate": a["manifestLast"]["state"] = "READY"
 elif mode == "filestate": a["files"][1]["state"] = "READY"
-elif mode == "missingfiles":   # says the manifest is missing, with the idle proof of such an answer, and still names files
-    a["manifest"]["state"], a["busyChecks"] = "MISSING", [a["busyChecks"][0], a["busyChecks"][-1]]
+elif mode.startswith("gone"):   # says the manifest is missing, in the whole shape of such an answer, plus at most ONE thing that contradicts it
+    was = dict(a)
+    a["manifest"] = {"state": "MISSING", "name": was["manifest"]["name"]}
+    a["busyChecks"], a["manifestLast"], a["files"] = [was["busyChecks"][0], was["busyChecks"][-1]], None, []
+    if mode == "gonefiles": a["files"] = was["files"]
+    elif mode == "gonelast": a["manifestLast"] = was["manifestLast"]
+    elif mode == "gonelastmissing": a["manifestLast"] = {"state": "MISSING"}
+    elif mode == "gonedigest": a["manifest"]["sha256"] = was["manifest"]["sha256"]
+    elif mode != "gone": sys.exit("unknown mode " + mode)
+elif mode == "lastgonedigest": a["manifestLast"]["state"] = "MISSING"
+elif mode == "filegonedigest": a["files"][1]["state"] = "MISSING"
+elif mode == "manifestlength": a["manifest"]["length"] += 1
+elif mode in ("okreason", "okerror", "okerrorfile"): a[{"okreason": "reason", "okerror": "error", "okerrorfile": "errorFile"}[mode]] = "exe"
 elif mode != "twolines": sys.exit("unknown mode " + mode)
 print(TAG + json.dumps(a))
 if mode == "twolines": print(TAG + json.dumps(a))
@@ -170,7 +181,17 @@ $c = [IO.File]::ReadAllText($CasePath) | ConvertFrom-Json
 $check = Resolve-VenueBuildCheckRoute -Venue bachelor -SeamPath $c.seam
 & (Get-Module VenueChain) {
     function script:Get-VenueBuildCheckSec { param($Clock) $script:tSec }
+    # 'nohash': a facts read that answers with no digest, the one way to the last return of the public check
+    $script:tRead = ${function:Invoke-VenueBoundedRead}
+    function script:Invoke-VenueBoundedRead { param($ScriptText, $Argument, $TimeoutSec, $Clock, $EndSec, [switch]$EndIsBoundEnd)
+        if ($script:tCase.how -ceq 'nohash') { $script:tSec = $script:tEnd + $script:tCase.later; return [pscustomobject]@{ answered = $true; value = @(); error = '' } }
+        & $script:tRead @PSBoundParameters }
     function script:Invoke-VenueBuildCheckSsh { param($Check, $SourceCommit, $ManifestName, $AllowLeaseId, $Clock, $EndSec)
+        if ($script:tCase.how -cin 'busy', 'none') {
+            # the call judged this on time; the thread is then held until `later` s past the call's end, before the public check returns it
+            $script:tSec = $script:tEnd + $script:tCase.later
+            $state, $kind = $(if ($script:tCase.how -ceq 'busy') { 'VENUE_BUSY', 'busy' } else { 'BUILD_CHECK_NO_ANSWER', 'exit' })
+            return [pscustomobject]@{ state = $state; kind = $kind; detail = "kind=$kind"; answer = $null; bytes = $null; wallMs = 1L; endSec = $script:tEnd } }
         $script:tSec = $script:tEnd + $script:tCase.answered
         $b = $null; if ($script:tCase.bytes) { $b = [Convert]::FromBase64String($script:tCase.bytes) }   # no bytes: the manifest is missing
         [pscustomobject]@{ state = 'OK'; kind = 'ok'; detail = ''; answer = $script:tCase.answer; bytes = $b; wallMs = 1L; endSec = $script:tEnd } }
@@ -408,26 +429,36 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
                 self.assert_no_answer(self.call(mode), "busy-unknown")
         self.assertEqual(self.call()["state"], "NOT_STAGED")
 
-    def test_a7_a_state_that_is_not_ok_or_missing_is_refused_and_each_row_turns_red_without_its_check(self) -> None:
+    def test_a7_an_answer_that_contradicts_itself_is_refused_and_each_row_turns_red_without_its_check(self) -> None:
         tree = self.case / "tree" / "profiling"
         shutil.copytree(DV.parent, tree)
         mutant = tree / "dual-venue" / MODULE.name
         text = mutant.read_text(encoding="utf-8")
         accepts = " -cnotin @('OK', 'MISSING')"
         looser = " -cnotin @('OK', 'MISSING', 'READY')"
-        rows = {"manifeststate": ("[string]$a.manifest.state" + accepts, "[string]$a.manifest.state" + looser),
-                "laststate": ("[string]$a.manifestLast.state" + accepts, "[string]$a.manifestLast.state" + looser),
-                "filestate": ("[string]$e[0].state" + accepts, "[string]$e[0].state" + looser),
-                "missingfiles": ("if ($files.Count) {", "if ($false) {")}
-        for mode, (old, new) in rows.items():
+        facts = ("if ([string]$e.state -ceq 'MISSING' -and", "if ($false -and")
+        named = ("if ($a.reason -or $a.error -or $a.errorFile) {", "if ($false) {")
+        rows = {"manifeststate": ("[string]$a.manifest.state" + accepts, "[string]$a.manifest.state" + looser, "file-entry"),
+                "laststate": ("[string]$a.manifestLast.state" + accepts, "[string]$a.manifestLast.state" + looser, "file-entry"),
+                "filestate": ("[string]$e[0].state" + accepts, "[string]$e[0].state" + looser, "file-entry"),
+                "gonefiles": ("if ($files.Count) {", "if ($false) {", "file-entry"),
+                "gonelast": ("if ($null -ne $a.manifestLast -and", "if ($false -and", "file-entry"),
+                "gonedigest": (*facts, "file-entry"), "lastgonedigest": (*facts, "file-entry"), "filegonedigest": (*facts, "file-entry"),
+                "manifestlength": ("if ($a.manifest.length -ne $bytes.Length) {", "if ($false) {", "file-entry"),
+                "okreason": (*named, "unparsable"), "okerror": (*named, "unparsable"), "okerrorfile": (*named, "unparsable")}
+        for mode, (old, new, kind) in rows.items():
             with self.subTest(mode):
-                self.assert_no_answer(self.call(mode), "file-entry")
+                self.assert_no_answer(self.call(mode), kind)
                 self.assertEqual(text.count(old), 1, old)
                 mutant.write_text(text.replace(old, new), encoding="utf-8")
                 (self.case / "ssh-calls.jsonl").unlink()
                 got = self.call(mode, module=mutant)
                 self.assertIn(got["state"], ("STAGED", "NOT_STAGED"), "without its check the row is not refused")
                 (self.case / "ssh-calls.jsonl").unlink()
+        # (the shape the "gone" rows start from is itself a whole answer, and a last read that says MISSING contradicts nothing)
+        for mode in ("gone", "gonelastmissing"):
+            with self.subTest(mode):
+                self.assertEqual(self.call(mode)["state"], "NOT_STAGED")
 
     def test_a8_the_remote_script_itself_refuses_a_request_for_another_host(self) -> None:
         got = self.call(seam=write_seam(self.case, self.root, expectedHost="SOME-OTHER-PC"))
@@ -562,6 +593,23 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
                 self.assertEqual(r["state"], "NOT_STAGED" if q["how"] == "missing" else "STAGED", r)
                 self.assertEqual(bool(r["contentProblem"]), q["how"] == "content", r)
                 self.assertEqual((r["artifactProblem"] or "").startswith("BUILD_ARTIFACT_MISMATCH "), q["how"] == "differs", r)
+
+    def test_a1_every_verdict_of_the_ssh_branch_is_judged_against_the_call_end_right_before_it_is_returned(self) -> None:
+        # busy, and the last return (a facts read with no digest): late is a timeout. An answer that already is no answer keeps its own kind, however late.
+        points = [{"how": how, "end": end, "answered": -1.0, "later": later, "bytes": base64.b64encode(self.manifest.read_bytes()).decode() if how == "nohash" else None,
+                   "answer": {"files": [], "manifestLast": None}}
+                  for how in ("busy", "none", "nohash") for end in (40.0, 90.0) for later in (-0.5, -0.25, 0.0, 0.25, 10.0, 300.0) if how != "nohash" or later > 0]
+        p = self.case / "late-case.json"
+        p.write_text(json.dumps({"seam": str(write_seam(self.case, self.root)), "commit": self.commit, "share": str(self.case / "no-share"), "points": points}), encoding="utf-8")
+        rows = self.run_caller("late-caller", MODULE, p)
+        self.assertEqual(len(rows), len(points))
+        for q, r in zip(points, rows):
+            with self.subTest(q["how"], end=q["end"], late=q["later"]):
+                if q["how"] == "none":
+                    want = ("BUILD_CHECK_NO_ANSWER", "exit")
+                else:
+                    want = ("BUILD_CHECK_NO_ANSWER", "timeout") if q["later"] > 0 else ("VENUE_BUSY", "busy")
+                self.assertEqual((r["state"], r["kind"], r["sha256"]), (*want, None), r)
 
     def test_a12_the_remote_hard_end_counts_from_the_scripts_start_and_needs_no_reader_of_stderr(self) -> None:
         # a limit of 5 s, so a hard end at 7 s however late the timer is set, or at once when it is set after that; 1 s later when the report blocks. The script says when it started.
@@ -751,7 +799,9 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
                   "$r = Resolve-VenueBuildCheckRoute @a; \"ROW $($r.venue)|$($r.route)|$($r.reason)|$($r.sshHost)|$($r.sshArgs -join ' ')\" }")
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
         # the check never writes known_hosts, whatever the user's ssh config says: an unknown key is refused, and no address or further key is added
-        ssh = "bachelor|-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o CheckHostIP=no -o UpdateHostKeys=no bachelor pwsh -NoProfile -Command -"
+        ssh = ("bachelor|-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o CheckHostIP=no -o UpdateHostKeys=no -o PermitLocalCommand=no -o KnownHostsCommand=none "
+               "-o VerifyHostKeyDNS=no -o NoHostAuthenticationForLocalhost=no -o ProxyJump=none -o ProxyCommand=none -o ControlMaster=no -o ControlPath=none -o ClearAllForwardings=yes "
+               "-o ForwardAgent=no bachelor pwsh -NoProfile -Command -")
         self.assertEqual([l[4:] for l in r.stdout.splitlines() if l.startswith("ROW ")],
                          [f"bachelor|ssh|venue-setting|{ssh}", f"bachelor|ssh|venue-setting|{ssh}", f"bachelor|share|agent-share-override|{ssh}", "ultra-magnus|share|venue-setting||"], r.stdout + r.stderr)
 
@@ -776,6 +826,34 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
         self.assertIn(built["stricthostkeychecking"], ("true", "yes"))
         self.assertIn(built["checkhostip"], ("no", "false"))
         self.assertIn(built["updatehostkeys"], ("no", "false"))
+
+    def test_a17_the_built_arguments_beat_a_user_config_in_every_setting_the_check_decides(self) -> None:
+        # `ssh -G` only. A proxy jump and a proxy command shut each other out, so each has its own config; everything else is in both.
+        script = (f"Import-Module '{vlb.psq(MODULE)}' -Force -DisableNameChecking\n"
+                  "$r = Resolve-VenueBuildCheckRoute -Venue bachelor\n"
+                  "'ROW ' + (ConvertTo-Json -Compress -InputObject @(@($r.sshExe) + @($r.sshArgs)))")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        exe, *args = json.loads(next(l for l in r.stdout.splitlines() if l.startswith("ROW "))[4:])
+        opposite = ["Host bachelor", "  HostName venue-host.invalid", "  PermitLocalCommand yes", "  LocalCommand echo local", "  KnownHostsCommand /opt/khc %H", "  VerifyHostKeyDNS yes",
+                    "  NoHostAuthenticationForLocalhost yes", "  ControlMaster auto", "  ControlPath /tmp/cm-%h", "  ClearAllForwardings no", "  LocalForward 10001 venue-host.invalid:80", "  ForwardAgent yes"]
+        # key -> (what the config above makes it, what the built arguments make it); None = `ssh -G` prints no line for it
+        keys = {"permitlocalcommand": (("yes",), ("no",)), "knownhostscommand": (("/opt/khc %H",), (None, "none")), "verifyhostkeydns": (("yes", "true"), ("no", "false")),
+                "nohostauthenticationforlocalhost": (("yes",), ("no",)), "controlmaster": (("auto",), ("no", "false")), "controlpath": (("/tmp/cm-venue-host.invalid",), (None, "none")),
+                "clearallforwardings": (("no",), ("yes",)), "localforward": (("10001 [venue-host.invalid]:80",), (None,)), "forwardagent": (("yes",), ("no",))}
+        for proxy, line, value in (("proxyjump", "ProxyJump jump.invalid", "jump.invalid"), ("proxycommand", "ProxyCommand C:/proxy.exe %h %p", "C:/proxy.exe %h %p")):
+            config = self.case / f"ssh_config-{proxy}"
+            config.write_text("\n".join([*opposite, "  " + line]) + "\n", encoding="utf-8")
+
+            def effective(options: list[str]) -> dict[str, str]:
+                g = subprocess.run([exe, "-G", "-F", str(config), *options, "bachelor"], capture_output=True, text=True, timeout=60)
+                self.assertEqual(g.returncode, 0, g.stdout + g.stderr)
+                return dict(l.split(" ", 1) for l in g.stdout.splitlines() if " " in l)
+
+            without, built = effective([]), effective(args[:-2])
+            for key, (was, now) in {**keys, proxy: ((value,), (None, "none"))}.items():
+                with self.subTest(key, config=proxy):
+                    self.assertIn(without.get(key), was, "the config above was read")
+                    self.assertIn(built.get(key), now)
 
     def test_a17_the_share_route_reads_the_share_as_before_and_makes_no_ssh_call(self) -> None:
         for label, spoil in (("good", None), ("wrong exe", "exe")):
