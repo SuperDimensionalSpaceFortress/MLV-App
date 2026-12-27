@@ -112,7 +112,8 @@ enum
     kMrOk            = 0,
     kMrErrorSeek     = -2,
     kMrErrorRead     = -3,
-    kMrErrorMetadata = -4
+    kMrErrorMetadata = -4,
+    kMrErrorCancelled = -5
 };
 
 typedef struct

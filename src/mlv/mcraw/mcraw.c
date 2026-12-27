@@ -548,14 +548,20 @@ static int mr_read_audio_offset(mr_ctx_t *ctx)
         {
             mr_audio_index_t index = {};
 
-            if (mr_read(&index, sizeof(mr_audio_index_t), 1, ctx->fd) != 1 || !index.numOffsets) break;
+            if (mr_read(&index, sizeof(mr_audio_index_t), 1, ctx->fd) != 1
+                || index.numOffsets <= 0 || index.numOffsets > UINT32_MAX
+                || (uint64_t)index.numOffsets > SIZE_MAX / sizeof(mr_buffer_offset_t)) break;
 
-            // Read all audio offsets
-            ctx->audio_offsets    = calloc(index.numOffsets, sizeof(mr_buffer_offset_t));
-
-            if (!ctx->audio_offsets || mr_read(ctx->audio_offsets, sizeof(mr_buffer_offset_t), index.numOffsets, ctx->fd) != index.numOffsets)
-                return mr_set_error(ctx, kMrErrorRead, "Failed to read audio offsets");
-            ctx->nb_audio_offsets = index.numOffsets;
+            // Audio is optional. Publish only a complete table, so a short
+            // read neither hides the video nor exposes half-filled offsets.
+            const size_t count = (size_t)index.numOffsets;
+            mr_buffer_offset_t *audio = calloc(count, sizeof(*audio));
+            if (!audio || mr_read(audio, sizeof(*audio), count, ctx->fd) != count) {
+                free(audio);
+                break;
+            }
+            ctx->audio_offsets = audio;
+            ctx->nb_audio_offsets = count;
 
             break;
         }
@@ -674,8 +680,12 @@ static int mr_read_index(mr_ctx_t *ctx)
 //-----------------------------------------------------------------------------
 int mr_decoder_open(mr_ctx_t *ctx, const char *filename)
 {
-    if (mlvAnalysisStopped()) return -1;
+    if (mlvAnalysisStopped()) return kMrErrorCancelled;
     ctx->fd = fopen(filename, "rb");
+    if (mlvAnalysisStopped()) {
+        mr_decoder_close(ctx);
+        return kMrErrorCancelled;
+    }
 
     if (!ctx->fd)
     {
@@ -687,7 +697,7 @@ int mr_decoder_open(mr_ctx_t *ctx, const char *filename)
 }
 
 //-----------------------------------------------------------------------------
-int mr_decoder_parse(mr_ctx_t *ctx)
+static int mr_parse_container(mr_ctx_t *ctx)
 {
     mr_hdr_t file_hdr;
 
@@ -702,8 +712,20 @@ int mr_decoder_parse(mr_ctx_t *ctx)
     int res = mr_read_file_metadata(ctx);
     if (!res && !mlvAnalysisStopped()) res = mr_read_index(ctx);
     if (!res && !mlvAnalysisStopped()) res = mr_read_audio_offset(ctx);
-    if (!res && !mlvAnalysisStopped()) res = read_first_frame(ctx);
-    return mlvAnalysisStopped() ? kMrErrorRead : res;
+    if (!res && !mlvAnalysisStopped()) {
+        // Preserve the container parser's ordinary first-frame policy.
+        // Only a recorded decoder error was fatal for this metadata probe.
+        (void)read_first_frame(ctx);
+        res = ctx->last_error;
+    }
+    return res;
+}
+
+int mr_decoder_parse(mr_ctx_t *ctx)
+{
+    // Even a best-effort metadata probe must propagate cancellation.
+    int result = mr_parse_container(ctx);
+    return mlvAnalysisStopped() ? kMrErrorCancelled : result;
 }
 
 //-----------------------------------------------------------------------------
