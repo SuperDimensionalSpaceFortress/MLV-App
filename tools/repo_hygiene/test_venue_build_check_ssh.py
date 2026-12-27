@@ -241,6 +241,28 @@ WHOLE_REPLY = (r'{"schema":"mlv-app/venue-staged-build-remote/v1","nonce":"@NONC
 MANIFEST_TEXT = (r'{"sourceCommit":"@COMMIT@","dllPairManifestSha256":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","pendingSymbolPresence":false,'
                  r'"packageZip":{"sha256":"@packageZip-sha@"},"exe":{"sha256":"@exe-sha@"},"dll":{"sha256":"@dll-sha@"}}')
 
+# The remote script's own busy test (taken out of the file -Module names, not copied here) once per lease record text, with nothing else on the "venue". Each row is idle, or what its end says.
+LEASE_CALLER = r"""
+param([string]$Module, [string]$CasePath)
+$ErrorActionPreference = 'Stop'
+$c = [IO.File]::ReadAllText($CasePath) | ConvertFrom-Json
+$parts = @{}
+foreach ($n in [Management.Automation.Language.Parser]::ParseFile($Module, [ref]$null, [ref]$null).EndBlock.Statements) {
+    if ($n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -cin '$testBusy', '$oneLine') { $parts[$n.Left.Extent.Text] = $n.Right.Expression.ScriptBlock.GetScriptBlock() }
+}
+$testBusy = $parts['$testBusy']; $oneLine = $parts['$oneLine']
+$agentRoot = $c.root; $allowLeaseId = ''; $busyProcessNames = @($c.idleName)
+$stage = [Text.StringBuilder]::new(); $busyChecks = [Collections.Generic.List[object]]::new()
+$stop = { param($State, $Reason, $ErrorFile) $script:said = "$State $Reason"; throw 'VENUE_REMOTE_STOP' }
+$rows = foreach ($text in $c.records) {
+    [IO.File]::WriteAllText("$agentRoot\slot-holders\lease-x.lease.json", $text)
+    $said = 'idle'
+    try { & $testBusy 'before' } catch { if ($_.Exception.Message -cne 'VENUE_REMOTE_STOP') { throw } }
+    $said
+}
+'CASE_RESULT=' + (ConvertTo-Json -InputObject @($rows) -Compress)
+"""
+
 # Get-VenueClaimForCheck over a claim whose first N reads say nothing, with its waits counted and not slept.
 CLAIM_CALLER = r"""
 param([string]$Module)
@@ -338,6 +360,38 @@ def hollow_file(path: Path, size: int) -> None:
         raise
 
 
+def generated_object(rng: random.Random, depth: int) -> str:
+    """JSON text of an object: names with and without escapes and in both cases, some of them twice, at any depth down to `depth`."""
+    def name() -> str:
+        n = rng.choice(("a", "b", "c", "d", "state", "at"))
+        n = n.upper() if rng.random() < 0.15 else n
+        return "".join(f"\\u{ord(ch):04x}" if rng.random() < 0.25 else ch for ch in n)
+
+    def value(depth: int) -> str:
+        kind = rng.random()
+        if depth == 0 or kind < 0.4:
+            return rng.choice(("1", "null", "true", '"a"', r'"\"a\":1,\"a\":2"', "[]", "{}"))
+        if kind < 0.6:
+            return "[" + ",".join(value(depth - 1) for _ in range(rng.randint(1, 3))) + "]"
+        return obj(depth - 1)
+
+    def obj(depth: int) -> str:
+        return "{" + ",".join(f'"{name()}":{value(depth)}' for _ in range(rng.randint(1, 3))) + "}"
+    return obj(depth)
+
+
+def names_one_twice(text: str) -> bool:
+    """Whether any object of the text names a member twice, by Python's own reader, which hands over every pair."""
+    found = []
+
+    def pairs(items: list) -> dict:
+        names = [k.lower() for k, _ in items]
+        found.append(len(set(names)) != len(names))
+        return dict(items)
+    json.loads(text, object_pairs_hook=pairs)
+    return any(found)
+
+
 @vlb.requires_windows_pwsh
 class VenueBuildCheckModuleTests(unittest.TestCase):
     """Get-VenueStagedBuildManifest -BuildCheck and Resolve-VenueBuildCheckRoute, one call each."""
@@ -347,7 +401,7 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.tmp = Path(tempfile.mkdtemp(prefix="venue-build-check-"))
-        for name, text in (("caller", CALLER), ("clock-caller", CLOCK_CALLER), ("claim-caller", CLAIM_CALLER), ("late-caller", LATE_CALLER), ("reply-caller", REPLY_CALLER)):
+        for name, text in (("caller", CALLER), ("clock-caller", CLOCK_CALLER), ("claim-caller", CLAIM_CALLER), ("late-caller", LATE_CALLER), ("reply-caller", REPLY_CALLER), ("lease-caller", LEASE_CALLER)):
             (cls.tmp / f"{name}.ps1").write_text(text, encoding="utf-8")
 
     @classmethod
@@ -559,35 +613,8 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
                 self.assertEqual(r["state"], row[3], "without its check the row is not refused")
 
     def test_a7_a_reply_is_refused_exactly_when_an_independent_reader_finds_a_name_twice(self) -> None:
-        # generated texts against Python's own reader, which hands over every pair: names with and without escapes and in both cases, at any depth
         rng = random.Random(20261227)
-
-        def name() -> str:
-            n = rng.choice(("a", "b", "c", "d", "state", "at"))
-            n = n.upper() if rng.random() < 0.15 else n
-            return "".join(f"\\u{ord(ch):04x}" if rng.random() < 0.25 else ch for ch in n)
-
-        def value(depth: int) -> str:
-            kind = rng.random()
-            if depth == 0 or kind < 0.4:
-                return rng.choice(("1", "null", "true", '"a"', r'"\"a\":1,\"a\":2"', "[]", "{}"))
-            if kind < 0.6:
-                return "[" + ",".join(value(depth - 1) for _ in range(rng.randint(1, 3))) + "]"
-            return obj(depth - 1)
-
-        def obj(depth: int) -> str:
-            return "{" + ",".join(f'"{name()}":{value(depth)}' for _ in range(rng.randint(1, 3))) + "}"
-
-        def names_one_twice(text: str) -> bool:
-            found = []
-
-            def pairs(items: list) -> dict:
-                names = [k.lower() for k, _ in items]
-                found.append(len(set(names)) != len(names))
-                return dict(items)
-            json.loads(text, object_pairs_hook=pairs)
-            return any(found)
-        texts = [ABSENT_REPLY.replace('"elapsedMs":5', '"elapsedMs":5,"extra":' + obj(3)) for _ in range(40)]
+        texts = [ABSENT_REPLY.replace('"elapsedMs":5', '"elapsedMs":5,"extra":' + generated_object(rng, 3)) for _ in range(40)]
         want = [names_one_twice(t) for t in texts]
         self.assertGreater(min(want.count(True), want.count(False)), 9, "both answers are tried")
         for text, twice, r in zip(texts, want, self.replies(texts)):
@@ -631,8 +658,77 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
         self.assertEqual(self.call()["state"], "STAGED")
         for name, text in records.items():
             put(name, text)
-        mutant = self.mutant_tree(REMOTE.name, "if ($twice.Count) { $rec = $null }", "")
+        mutant = self.mutant_tree(REMOTE.name, "if (-not $seen.Add($m.Name)) { throw 'twice' }", "")
         self.assertEqual(self.call(allowLeaseId="lease-own", module=mutant)["state"], "STAGED", "without the check every one of the records reads idle")
+
+    def busy_tests(self, records: list[str], old: str = "", new: str = "") -> list[str]:
+        """What the remote script's own busy test says of each lease record text alone; `old` -> `new` makes a mutant of the script first."""
+        text = REMOTE.read_text(encoding="utf-8")
+        if old:
+            self.assertEqual(text.count(old), 1, old)
+        script, case = self.case / "remote-under-test.ps1", self.case / "lease-case.json"
+        script.write_text(text.replace(old, new) if old else text, encoding="utf-8")
+        case.write_text(json.dumps({"root": str(self.root), "idleName": IDLE_NAME, "records": records}), encoding="utf-8")
+        rows = self.run_caller("lease-caller", script, case)
+        self.assertEqual(len(rows), len(records))
+        return rows
+
+    # a lease whose process is gone, so the record reads idle unless the search refuses it
+    LEASE_WITH = '{"id":"lease-x","pid":2147483647,"startEpochMs":1,"more":%s}'
+    LEASE_UNKNOWN = "UNKNOWN lease record lease-x.lease.json is not one JSON object that names each member once (at the before test)"
+
+    def test_a10_a_lease_record_is_searched_as_deep_as_the_parser_reads_it(self) -> None:
+        def deep(levels: int, inner: str = "") -> str:   # a record of `levels` levels, itself the first, in lists and in objects
+            n = levels - 1
+            return self.LEASE_WITH % ("[" * n + inner + "]" * n)
+
+        def deep_objects(levels: int) -> str:
+            n = levels - 1
+            return self.LEASE_WITH % ('{"a":' * n + "1" + "}" * n)
+        clean = {f"{how.__name__} {n}": how(n) for how in (deep, deep_objects) for n in (64, 65, 1024)}
+        for (label, _), said in zip(clean.items(), self.busy_tests(list(clean.values()))):
+            with self.subTest(label):
+                self.assertEqual(said, "idle")
+        refused = {"65 levels, a name twice at the bottom": deep(64, '{"b":1,"b":2}'), "1024 levels, a name twice at the bottom": deep(1023, '{"b":1,"b":2}'), "1025 levels, more than the parser reads": deep(1025)}
+        for label, said in zip(refused, self.busy_tests(list(refused.values()))):
+            with self.subTest(label):
+                self.assertEqual(said, self.LEASE_UNKNOWN)
+        self.assertEqual(self.busy_tests([deep(64), deep(65), deep_objects(65)], ", [Text.Json.JsonDocumentOptions]@{ MaxDepth = 1024 }", ""), ["idle", self.LEASE_UNKNOWN, self.LEASE_UNKNOWN],
+                         "without the option a sound record of 65 levels is unknown")
+
+    def test_a10_a_lease_record_that_names_a_member_twice_inside_is_unknown_never_idle(self) -> None:
+        rows = {"in an object inside": '{"b":1,"b":2}', "in an object inside a list": '[1,{"b":1,"b":2}]', "in a list in a list": '[[],[{"c":{}},{"b":1,"\\u0062":2}]]',
+                "after an object that names it once": '[{"b":1},{"b":1,"b":2}]', "in the first of two": '{"p":{"b":1,"b":2},"q":{"b":1}}'}
+        healthy = {"one name in two objects of a list": '[{"b":1},{"b":2}]', "one name in an object and in the one inside": '{"b":{"b":{"b":1}}}', "the record's own names inside": '{"id":"y","pid":1,"startEpochMs":2}'}
+        texts = [self.LEASE_WITH % inner for inner in (*rows.values(), *healthy.values())]
+        got = self.busy_tests(texts)
+        for label, said in zip((*rows, *healthy), got):
+            with self.subTest(label):
+                self.assertEqual(said, self.LEASE_UNKNOWN if label in rows else "idle")
+        # the whole public check says the same
+        lease = self.root / "slot-holders" / "lease-x.lease.json"
+        for label in ("in an object inside", "in an object inside a list"):
+            with self.subTest(label, check="public"):
+                lease.write_text(self.LEASE_WITH % rows[label], encoding="utf-8")
+                got = self.call()
+                self.assert_no_answer(got, "busy-unknown")
+                self.assertIn(self.LEASE_UNKNOWN.removeprefix("UNKNOWN "), got["error"])
+        lease.write_text(self.LEASE_WITH % ("[" * 64 + "]" * 64), encoding="utf-8")
+        with self.subTest("65 levels, no name twice", check="public"):
+            self.assertEqual(self.call()["state"], "STAGED")
+        idle = ["idle"] * len(texts)
+        self.assertEqual(self.busy_tests(texts, "; $open.Push($m.Value) }", " }"), idle, "a search of the root object alone reads every one of them idle")
+        self.assertEqual(self.busy_tests([self.LEASE_WITH % rows[k] for k in ("in an object inside", "in an object inside a list")], "foreach ($x in $e.EnumerateArray()) { $open.Push($x) }", ""),
+                         [self.LEASE_UNKNOWN, "idle"], "a search that skips lists")
+
+    def test_a10_a_lease_record_is_unknown_exactly_when_an_independent_reader_finds_a_name_twice(self) -> None:
+        rng = random.Random(20261228)
+        texts = [self.LEASE_WITH % generated_object(rng, 4) for _ in range(200)]
+        want = [names_one_twice(t) for t in texts]
+        self.assertGreater(min(want.count(True), want.count(False)), 49, "both answers are tried")
+        for text, twice, said in zip(texts, want, self.busy_tests(texts)):
+            with self.subTest(text):
+                self.assertEqual(said, self.LEASE_UNKNOWN if twice else "idle")
 
     def test_a8_the_remote_script_itself_refuses_a_request_for_another_host(self) -> None:
         got = self.call(seam=write_seam(self.case, self.root, expectedHost="SOME-OTHER-PC"))

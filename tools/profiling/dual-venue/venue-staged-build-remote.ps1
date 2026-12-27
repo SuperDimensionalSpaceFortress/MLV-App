@@ -53,14 +53,21 @@ $testBusy = {
                     try { $sr = [IO.StreamReader]::new($fs, [Text.UTF8Encoding]::new($false)); $text = $sr.ReadToEnd() } finally { $fs.Dispose() }
                 } catch [IO.FileNotFoundException] { continue   # the lease ended between the listing and this read
                 } catch { $unknown = "lease record $leaf could not be read: $(& $oneLine $_.Exception.Message)"; continue }
-                $rec = $null
-                # (the parser keeps the last of a repeated member: the pid or the start time of the live lease could be the one it dropped)
+                $rec = $null; $doc = $null
+                # The parser keeps the last of a repeated member: the pid or the start time of the live lease could be the one it dropped. So every object of the record is looked through, as
+                # the hub looks through the reply (Find-VenueJsonDuplicateMember -All; the module is not on the venue), as deep as the parser reads (1024; the default of 64 would refuse a sound record).
                 try {
                     $rec = $text | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
-                    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-                    $twice = @([Text.Json.JsonDocument]::Parse($text).RootElement.EnumerateObject() | Where-Object { -not $seen.Add($_.Name) })
-                    if ($twice.Count) { $rec = $null }
-                } catch { $rec = $null }
+                    $doc = [Text.Json.JsonDocument]::Parse($text, [Text.Json.JsonDocumentOptions]@{ MaxDepth = 1024 })
+                    $open = [Collections.Generic.Stack[Text.Json.JsonElement]]::new(); $open.Push($doc.RootElement)
+                    while ($open.Count) {
+                        $e = $open.Pop()
+                        if ($e.ValueKind -eq [Text.Json.JsonValueKind]::Object) {
+                            $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                            foreach ($m in $e.EnumerateObject()) { if (-not $seen.Add($m.Name)) { throw 'twice' }; $open.Push($m.Value) }
+                        } elseif ($e.ValueKind -eq [Text.Json.JsonValueKind]::Array) { foreach ($x in $e.EnumerateArray()) { $open.Push($x) } }
+                    }
+                } catch { $rec = $null } finally { if ($null -ne $doc) { $doc.Dispose() } }
                 if ($rec -isnot [Management.Automation.PSCustomObject]) { $unknown = "lease record $leaf is not one JSON object that names each member once"; continue }
                 # the caller's own lease: the agent names the file by the id it writes inside, so both must say so (a record of another name is never exempt for what it claims to be)
                 if ($allowLeaseId -and $rec.id -is [string] -and [string]::Equals($rec.id, $allowLeaseId, [StringComparison]::Ordinal) -and [string]::Equals($leaf, "$allowLeaseId.lease.json", [StringComparison]::OrdinalIgnoreCase)) { continue }
