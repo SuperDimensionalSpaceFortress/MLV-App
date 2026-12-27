@@ -8011,6 +8011,31 @@ int mlvRenderScaledRgb16ForTesting(mlvObject_t * video, uint64_t frameIndex,
     return mlv_render_scaled_rgb16(video, frameIndex, outputFrame, scaleFactor, threads);
 }
 
+/* The raw scratch of a full-size decode. The clip keeps one from decode to decode. A decode takes it out and puts it back, so
+ * another caller that decodes meanwhile finds none and makes its own: two decodes never write one buffer, and none waits for
+ * the other. Both are called with g_mutexFind held. */
+static float * mlv_take_raw_scratch_locked(mlvObject_t * video, uint64_t * pixels)
+{
+    float * scratch = video->raw_debayer_temp_frame;
+    *pixels = scratch ? video->raw_debayer_temp_frame_pixels : 0;
+    video->raw_debayer_temp_frame = NULL;
+    video->raw_debayer_temp_frame_pixels = 0;
+    return scratch;
+}
+
+static void mlv_put_raw_scratch_back_locked(mlvObject_t * video, float * scratch, uint64_t pixels)
+{
+    if (video->raw_debayer_temp_frame)
+    {
+        free(scratch);
+        return;
+    }
+    video->raw_debayer_temp_frame = scratch;
+    video->raw_debayer_temp_frame_pixels = pixels;
+}
+
+/* Two threads can be in here at once with one clip, the render and the white balance picker for example. So a frame is decoded
+ * into the caller's own buffer, and the clip's kept frame is only written and read with g_mutexFind held. */
 static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int *out_decoded_fresh)
 {
     if (out_decoded_fresh) *out_decoded_fresh = 0;
@@ -8054,6 +8079,8 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
     mlv_cache_ensure_window(video, frameIndex);
     int copied_from_cache = 0;
     int cache_state = MLV_FRAME_NOT_CACHED;
+    float * raw_scratch = NULL;
+    uint64_t raw_scratch_pixels = 0;
     pthread_mutex_lock(&video->g_mutexFind);
     int cache_window_active = mlv_frame_in_cache_window(video, frameIndex);
     cache_state = video->cached_frames[frameIndex];
@@ -8082,6 +8109,7 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
         }
         if (cache_state == MLV_FRAME_NOT_CACHED && cache_window_active)
             video->cache_next = frameIndex;
+        raw_scratch = mlv_take_raw_scratch_locked(video, &raw_scratch_pixels);
     }
     pthread_mutex_unlock(&video->g_mutexFind);
     if (copied_from_cache) return 1;
@@ -8102,6 +8130,7 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
                        video->rgb_raw_frames[mlv_cache_slot_for_frame(video, frameIndex)],
                        frame_size);
                 copied_from_cache = 1;
+                mlv_put_raw_scratch_back_locked(video, raw_scratch, raw_scratch_pixels);
             }
             pthread_mutex_unlock(&video->g_mutexFind);
             if (copied_from_cache) return 1;
@@ -8109,16 +8138,11 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
         }
     }
 
-    float * raw_frame = mlv_ensure_float_buffer(&video->raw_debayer_temp_frame,
-                                                &video->raw_debayer_temp_frame_pixels,
-                                                pixels_count);
-    uint16_t * current_frame = mlv_ensure_u16_buffer(&video->rgb_raw_current_frame,
-                                                     &video->rgb_raw_current_frame_words,
-                                                     pixels_count * 3);
-    if (!raw_frame || !current_frame)
+    if (!mlv_ensure_float_buffer(&raw_scratch, &raw_scratch_pixels, pixels_count))
     {
         memset(outputFrame, 0, frame_size);
         pthread_mutex_lock(&video->g_mutexFind);
+        mlv_put_raw_scratch_back_locked(video, raw_scratch, raw_scratch_pixels);
         video->current_cached_frame_active = 0;
         pthread_mutex_unlock(&video->g_mutexFind);
         return 0;
@@ -8130,25 +8154,30 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
     const uint64_t entry_fix_changes = mlv_receipt_fix_flag_changes(video);
     MLV_RENDER_OVERLAP_SEAM(video, "debayered-decode");
     const int decoded = get_mlv_raw_frame_debayered_with_status(
-        video, frameIndex, raw_frame, current_frame, doesMlvAlwaysUseAmaze(video));
+        video, frameIndex, raw_scratch, outputFrame, doesMlvAlwaysUseAmaze(video));
     g_mlv_last_debayered_frame_ms = (mlv_stage_timing_now() - debayer_start) * 1000.0;
     if (out_decoded_fresh) *out_decoded_fresh = 1;
     if (!decoded)
     {
         memset(outputFrame, 0, frame_size);
         pthread_mutex_lock(&video->g_mutexFind);
+        mlv_put_raw_scratch_back_locked(video, raw_scratch, raw_scratch_pixels);
         video->current_cached_frame_active = 0;
         pthread_mutex_unlock(&video->g_mutexFind);
         return 0;
     }
     MLV_RENDER_OVERLAP_SEAM(video, "before-debayered-store");
     pthread_mutex_lock(&video->g_mutexFind);
-    memcpy(outputFrame, video->rgb_raw_current_frame, frame_size);
+    mlv_put_raw_scratch_back_locked(video, raw_scratch, raw_scratch_pixels);
+    uint16_t * kept_frame = mlv_ensure_u16_buffer(&video->rgb_raw_current_frame,
+                                                  &video->rgb_raw_current_frame_words,
+                                                  pixels_count * 3);
+    if (kept_frame) memcpy(kept_frame, outputFrame, frame_size);
     video->current_cached_frame = frameIndex;
     video->current_cached_frame_fix_flag_changes = entry_fix_changes;
     /* An edit since the count was sampled may be in this picture or not: the caller gets it, but it is not kept. */
     mlv_lock_fix_flags_to_keep(video, "lock-debayered-store");
-    video->current_cached_frame_active = mlv_receipt_fix_flag_changes(video) == entry_fix_changes;
+    video->current_cached_frame_active = kept_frame && mlv_receipt_fix_flag_changes(video) == entry_fix_changes;
     pthread_mutex_unlock(&video->fix_flags_mutex);
     pthread_mutex_unlock(&video->g_mutexFind);
     MLV_RENDER_OVERLAP_SEAM(video, "after-debayered-store");
