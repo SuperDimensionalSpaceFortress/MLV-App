@@ -79,22 +79,30 @@ const ProcessLimits kLimits = { 10000, 130000, 140000, 10000, 30000 };
 const uint32_t kUntilTheChildEndsMs = static_cast<uint32_t>(kLimits.child_ms);
 
 // The parent's clock for the child starts at about the time the child's process does, so the child counts from there too.
-const auto kProcessStart = std::chrono::steady_clock::now();
+using SteadyTime = std::chrono::steady_clock::time_point;
+const SteadyTime kProcessStart = std::chrono::steady_clock::now();
 
-int childTimeLeftMs(long long since_process_start_ms)
+// What the test of ChildDeadline puts in place of the clock and of the start of its thread.
+struct DeadlineClock
 {
-    return static_cast<int>(std::max<long long>(0, kLimits.child_ms - since_process_start_ms));
-}
+    std::function<SteadyTime()> now = [] { return std::chrono::steady_clock::now(); };
+    std::function<void()> thread_starts = [] {};
+};
 
-// Calls `expired` unless it is destroyed within `limit`. A thread whose render never returns is joined without a limit, so
+// Calls `expired` unless it is destroyed before `end`. A thread whose render never returns is joined without a limit, so
 // without this the child would stand there until the parent kills it, and print nothing.
+// `end` is a point in time and the clock is read again and again, so it does not matter when this object is made, when its
+// thread first runs or how long a wait of it takes. The one who destroys it says when that was, or a thread that first runs
+// after rows that ended too late would let them pass.
 class ChildDeadline
 {
 public:
-    ChildDeadline(std::chrono::milliseconds limit, std::function<void()> expired)
-        : m_thread([this, limit, expired] {
+    ChildDeadline(SteadyTime end, std::function<void()> expired, DeadlineClock clock = DeadlineClock())
+        : m_end(end), m_clock(std::move(clock)), m_thread([this, expired] {
+              m_clock.thread_starts();
               std::unique_lock<std::mutex> lock(m_mutex);
-              if (!m_cv.wait_for(lock, limit, [this] { return m_done; })) expired();
+              while (!m_done && m_clock.now() < m_end) m_cv.wait_for(lock, std::chrono::milliseconds(20));
+              if (!m_done || m_done_at >= m_end) expired();
           })
     {
     }
@@ -102,6 +110,7 @@ public:
     {
         {
             std::lock_guard<std::mutex> lock(m_mutex);
+            m_done_at = m_clock.now();
             m_done = true;
         }
         m_cv.notify_all();
@@ -109,9 +118,12 @@ public:
     }
 
 private:
+    const SteadyTime m_end;
+    const DeadlineClock m_clock;
     std::mutex m_mutex;
     std::condition_variable m_cv;
     bool m_done = false;
+    SteadyTime m_done_at;
     std::thread m_thread;   // last, so it starts when the others are there
 };
 
@@ -1531,6 +1543,77 @@ void rowTwoCallersGetTheirOwnFrames(MlvPipelineFixture & fixture, int row, bool 
            "cases=" + std::to_string(cases) + " all_differ=" + std::to_string(all_differ ? 1 : 0) + " wrong=[" + wrong + "]");
 }
 
+// Row 47: a full-size 16-bit render of frame 0 stands still at one place. Meanwhile a render of frame 1 of the same clip, reduced
+// or not, runs to its end. Each has to get its own picture, and so has everybody who asks for frame 0 later: also for the
+// debayered frame, which the clip keeps from the first render. After a render, also one that failed, the clip has its buffer
+// back; without that every later picture of a playback would need a new one.
+void rowARenderWritesIntoNoOtherRender(MlvPipelineFixture & fixture, int row)
+{
+    mlvObject_t * video = fixture.video();
+    const auto picture = [&](uint64_t frame, int scale) { return renderThroughEntry(fixture, Entry::Rgb16, frame, scale).pixels; };
+    const auto debayered = [&](uint64_t frame) { return fixture.renderDebayeredFrame16(frame); };
+    const auto taken = [&] { return __atomic_load_n(&video->rgb_processed_temp_frame_taken, __ATOMIC_ACQUIRE) != 0; };
+    const std::array<int, 3> scales = { 4, 2, 1 };
+    writeFlags(video, { 1, 0, 0, 0 });
+    resetMlvCache(video);
+    const std::vector<uint16_t> fresh0 = picture(0, 1);
+    const uint16_t * const clips_buffer = video->rgb_processed_temp_frame;
+    resetMlvCache(video);
+    const std::vector<uint16_t> fresh_debayered0 = debayered(0);
+    std::array<std::vector<uint16_t>, 3> fresh1;
+    for (std::size_t i = 0; i < scales.size(); ++i)
+    {
+        resetMlvCache(video);
+        fresh1[i] = picture(1, scales[i]);
+    }
+    const bool differ = fresh0 != fresh1[2] && fresh_debayered0 != debayered(1);
+
+    int cases = 0;
+    std::string wrong;
+    for (const char * const where : { "debayered-decode", "before-debayered-store", "after-debayered-store" })
+    {
+        for (std::size_t i = 0; i < scales.size(); ++i)
+        {
+            resetMlvCache(video);
+            StandingRequest first(where, [&] {
+                Picture got;
+                got.pixels = picture(0, 1);
+                return got;
+            });
+            const std::vector<uint16_t> second_got = picture(1, scales[i]);
+            const std::vector<uint16_t> first_got = first.finish().pixels;
+            std::string bad;
+            if (!first.stood()) bad += "did-not-stand ";
+            if (first_got != fresh0) bad += "first ";
+            if (second_got != fresh1[i]) bad += "second ";
+            if (debayered(0) != fresh_debayered0) bad += "later-debayered-0 ";
+            if (picture(0, 1) != fresh0) bad += "later-frame-0 ";
+            if (taken()) bad += "buffer-not-back ";
+            if (!bad.empty()) wrong += std::string(where) + "/second=x" + std::to_string(scales[i]) + ": " + bad + "; ";
+            ++cases;
+        }
+    }
+
+    // Two renders that get no frame: the reduced one ends early, the full-size one goes on with a black picture.
+    std::string failed;
+    for (const int scale : { 4, 1 })
+    {
+        resetMlvCache(video);
+        uint8_t & health = video->frame_health[1];
+        const uint8_t healthy = health;
+        health = MLV_FRAME_HEALTH_BAD;
+        const bool made_a_picture = picture(1, scale) == fresh1[scale == 4 ? 0 : 2];
+        health = healthy;
+        if (made_a_picture) failed += "x" + std::to_string(scale) + "-did-not-fail ";
+        if (taken()) failed += "x" + std::to_string(scale) + "-buffer-not-back ";
+    }
+    resetMlvCache(video);
+    const bool one_buffer = clips_buffer && video->rgb_processed_temp_frame == clips_buffer;
+    report(row, 1, differ && cases == 9 && wrong.empty() && failed.empty() && one_buffer,
+           "cases=" + std::to_string(cases) + " differ=" + std::to_string(differ ? 1 : 0) + " one_buffer="
+               + std::to_string(one_buffer ? 1 : 0) + " failed_renders=[" + failed + "] wrong=[" + wrong + "]");
+}
+
 // The test entry point refuses what the reduced renderer does not make. The clip is not opened a second time for this.
 void rowUnsupportedScales(MlvPipelineFixture & fixture)
 {
@@ -1694,8 +1777,7 @@ TEST(Processed8RenderOverlap, ChildRunsTheRowsUnderTheReExec)
     if (roleOfThisProcess() == Role::Parent) return;
     ASSERT_TRUE(roleOfThisProcess() == Role::Child);
     ASSERT_TRUE(mlv_stage_timing_enabled());
-    const auto since_start = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - kProcessStart);
-    const ChildDeadline deadline(std::chrono::milliseconds(childTimeLeftMs(since_start.count())), [] {
+    const ChildDeadline deadline(kProcessStart + std::chrono::milliseconds(kLimits.child_ms), [] {
         std::printf("[OVERLAP] the child ran out of time in the row after the last one above\n");
         std::fflush(stdout);
         std::_Exit(3);
@@ -1786,7 +1868,7 @@ TEST(Processed8RenderOverlap, ChildRunsTheRowsUnderTheReExec)
     rowTheSignatureIsOfOneReceipt(fixture, 39, 2, Entry::Rgb16);
     rowUnsupportedScales(fixture);
 
-    // Rows 34 to 37, 44 and 45 make the picture at full size. The half-size preview is on, and with a repair on it is not used. Row 34 is
+    // Rows 34 to 37, 44, 45 and 47 make the picture at full size. The half-size preview is on, and with a repair on it is not used. Row 34 is
     // the HQ Dual ISO picture, with the faster of its two interpolations. The rest is an ordinary clip.
     llrpSetDualIsoInterpolationMethod(fixture.video(), 1);
     rowNoEditIsHiddenByTheFullSizeFrame(fixture, 34, { 0, 1, 0, 0 }, 0, false);
@@ -1795,9 +1877,10 @@ TEST(Processed8RenderOverlap, ChildRunsTheRowsUnderTheReExec)
     rowNoEditIsHiddenByTheFullSizeFrame(fixture, 35, { 1, 0, 0, 0 }, 1, true);
     rowARequestBeforeTheCachesAreEmptied(fixture, 36);
     rowAnUneditedFrameIsDecodedOnce(fixture, 37);
-    setMlvDontAlwaysUseAmaze(fixture.video());   // the fastest debayer: these two rows decode often
+    setMlvDontAlwaysUseAmaze(fixture.video());   // the fastest debayer: these three rows decode often
     rowTwoCallersGetTheirOwnFrames(fixture, 44, false);
     rowTwoCallersGetTheirOwnFrames(fixture, 45, true);
+    rowARenderWritesIntoNoOtherRender(fixture, 47);
 }
 
 // Row 1: inside a render the shared flags hold the receipt's values.
@@ -2014,9 +2097,15 @@ TEST(Processed8RenderOverlap, TwoCallersGetTheirOwnFramesAcrossAnEdit)
     assertRowIsGreen(45, { 1 });
 }
 
+// Row 47: a render writes into no picture that another render of the clip still works on, or keeps.
+TEST(Processed8RenderOverlap, ARenderWritesIntoNoOtherRender)
+{
+    assertRowIsGreen(47, { 1 });
+}
+
 // A hook that is taken away while a thread is inside it: the one who takes it away waits, and the next call finds nothing. The
 // thread inside stays there until it sees that wait, or sees that detach() has returned without one. One of the two always
-// comes, so no speed of a thread changes the verdict.
+// comes, so no speed of a thread changes the verdict. A detach() that says it waits and does not wait still says so afterwards.
 TEST(Processed8RenderOverlap, AHookIsTakenAwayWhenNobodyIsInside)
 {
     std::atomic<bool> inside{ false };
@@ -2031,12 +2120,14 @@ TEST(Processed8RenderOverlap, AHookIsTakenAwayWhenNobodyIsInside)
     std::thread worker([] { SeamGate::enter(nullptr, "test"); });
     while (!inside) std::this_thread::yield();
     SeamGate::detach();
+    const bool still_waits_at_return = SeamGate::detachWaits();
     taken_away = true;
     const int calls_at_return = SeamGate::calls();
     SeamGate::enter(nullptr, "test");
     const int calls_after = SeamGate::calls();
     worker.join();
     ASSERT_TRUE(!taken_away_too_early);
+    ASSERT_TRUE(!still_waits_at_return);
     ASSERT_EQ(calls + 1, calls_at_return);
     ASSERT_EQ(calls + 1, calls_after);
 }
@@ -2174,12 +2265,129 @@ TEST(Processed8RenderOverlap, TheDeadlineEndsAChildThatHangs)
         cv.notify_all();
     };
     {
-        const ChildDeadline deadline(std::chrono::hours(1), end);
+        const ChildDeadline deadline(std::chrono::steady_clock::now() + std::chrono::hours(1), end);
     }
     ASSERT_TRUE(!ended);
-    const ChildDeadline deadline(std::chrono::milliseconds(0), end);
+    const ChildDeadline deadline(std::chrono::steady_clock::now(), end);
     std::unique_lock<std::mutex> lock(m);
     ASSERT_TRUE(cv.wait_for(lock, std::chrono::milliseconds(kLimits.child_ms), [&] { return ended; }));
+}
+
+// A made-up clock for ChildDeadline, in ms since the child's process started. The thread of the deadline first runs at
+// `thread_starts_ms`, also when that is after the rows ended.
+class MadeUpChildTime
+{
+public:
+    MadeUpChildTime(int now_ms, int thread_starts_ms) : m_now_ms(now_ms), m_thread_starts_ms(thread_starts_ms) {}
+
+    static SteadyTime at(int ms) { return kProcessStart + std::chrono::milliseconds(ms); }
+    DeadlineClock clock()
+    {
+        DeadlineClock clock;
+        clock.now = [this] {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            const SteadyTime now = at(m_now_ms);
+            // The rows have ended and say when. If the thread has not run until now, its time comes after that.
+            if (m_rows_end) m_now_ms = std::max(m_now_ms, m_thread_starts_ms);
+            ++m_looks;
+            m_cv.notify_all();
+            return now;
+        };
+        clock.thread_starts = [this] {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_cv.wait(lock, [this] { return m_now_ms >= m_thread_starts_ms; });
+        };
+        return clock;
+    }
+    void goTo(int ms)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_now_ms = ms;
+        m_looks = 0;
+        m_cv.notify_all();
+    }
+    void rowsEnd()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_rows_end = true;
+    }
+    void expire()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_expired = true;
+        m_cv.notify_all();
+    }
+    bool expired()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_expired;
+    }
+    // The answer for the time that goTo() has set: there is a second look at it only when the first one has led to nothing.
+    bool expiredAfterALook()
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        m_cv.wait(lock, [this] { return m_expired || m_looks >= 2; });
+        return m_expired;
+    }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    int m_now_ms;
+    const int m_thread_starts_ms;
+    int m_looks = 0;
+    bool m_rows_end = false;
+    bool m_expired = false;
+};
+
+// The deadline is one point in time: rows that end before it pass and rows that end at it or later do not, whenever the
+// deadline was set, and however late its thread first runs. That can be before the rows end, after that, and after the limit.
+TEST(Processed8RenderOverlap, ALateWatchdogCountsToTheSamePointInTime)
+{
+    const int limit = kLimits.child_ms;
+    std::string wrong;
+    int points = 0;
+    for (const int set_ms : { 0, 2000, limit - 1 })
+    {
+        for (const int thread_ms : { set_ms, set_ms + 1, set_ms + 2000, limit - 1, limit, limit + 1, limit + 4000 })
+        {
+            for (const int rows_end_ms : { set_ms, limit - 1000, limit - 1, limit, limit + 1, limit + 1000, limit + 2000 })
+            {
+                if (rows_end_ms < set_ms || thread_ms < set_ms) continue;
+                MadeUpChildTime time(set_ms, thread_ms);
+                {
+                    const ChildDeadline deadline(MadeUpChildTime::at(limit), [&] { time.expire(); }, time.clock());
+                    time.goTo(rows_end_ms);
+                    time.rowsEnd();
+                }
+                if (time.expired() != (rows_end_ms >= limit))
+                {
+                    wrong += "set=" + std::to_string(set_ms) + " thread=" + std::to_string(thread_ms) + " rows_end="
+                           + std::to_string(rows_end_ms) + "; ";
+                }
+                ++points;
+            }
+        }
+        // Rows that never end: the thread runs, and the time goes on across the limit.
+        for (const int late_ms : { 0, 2000 })
+        {
+            MadeUpChildTime time(set_ms, set_ms + late_ms);
+            const ChildDeadline deadline(MadeUpChildTime::at(limit), [&] { time.expire(); }, time.clock());
+            for (const int now_ms : { set_ms + late_ms, limit - 1, limit, limit + 1000 })
+            {
+                if (now_ms < set_ms + late_ms) continue;
+                time.goTo(now_ms);
+                if (time.expiredAfterALook() != (now_ms >= limit))
+                {
+                    wrong += "set=" + std::to_string(set_ms) + " thread=" + std::to_string(set_ms + late_ms) + " hangs_at="
+                           + std::to_string(now_ms) + "; ";
+                }
+                ++points;
+            }
+        }
+    }
+    std::cout << "points=" << points << "\n";
+    ASSERT_EQ(std::string(), wrong);
 }
 
 // The hold and the cleanup in every order around the cleanup's limit, on a made-up clock. After the cleanup nothing may be
@@ -2222,13 +2430,6 @@ TEST(Processed8RenderOverlap, TheChildEndsBeforeTheShardLimit)
         if (!ends_itself || parent_ms >= kAllLimitsMs) late += std::to_string(rows_ms) + " ";
     }
     ASSERT_EQ(std::string(), late);
-    // the same however long the child takes to open its clip before it sets its deadline
-    std::string late_setup;
-    for (int setup_ms = 0; setup_ms <= kLimits.child_ms; setup_ms += 1000)
-    {
-        if (setup_ms + childTimeLeftMs(setup_ms) >= kLimits.finish_ms) late_setup += std::to_string(setup_ms) + " ";
-    }
-    ASSERT_EQ(std::string(), late_setup);
     ASSERT_TRUE(kLimits.kill_ms > 0);
     ASSERT_TRUE(kLimits.total() < kAllLimitsMs);
 }
@@ -2240,7 +2441,7 @@ TEST(Processed8RenderOverlap, NoWaitGivesUpBeforeTheChildDoes)
     std::string gave_up;
     for (int gone_ms = 0; gone_ms < kLimits.child_ms; gone_ms += 1000)
     {
-        const int left_ms = childTimeLeftMs(gone_ms);
+        const int left_ms = kLimits.child_ms - gone_ms;
         for (const int late_ms : { 0, 1, 3499, 3500, 3501, 7000, 7001, left_ms - 1 })
         {
             const bool child_runs = late_ms < left_ms;

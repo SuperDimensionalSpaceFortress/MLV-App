@@ -234,6 +234,7 @@ typedef struct {
     uint64_t raw_debayer_temp_frame_pixels;
     uint16_t * rgb_processed_temp_frame;
     uint64_t rgb_processed_temp_frame_words;
+    int rgb_processed_temp_frame_taken; /* atomic: 1 while a render has that buffer, and only that render may touch it */
 
     /* A single processed frame cache for the exact frame + thread-count path */
     int current_processed_frame_active;

@@ -8035,7 +8035,8 @@ static void mlv_put_raw_scratch_back_locked(mlvObject_t * video, float * scratch
 }
 
 /* Two threads can be in here at once with one clip, the render and the white balance picker for example. So a frame is decoded
- * into the caller's own buffer, and the clip's kept frame is only written and read with g_mutexFind held. */
+ * into the caller's own buffer, and the clip's kept frame is only written and read with g_mutexFind held.
+ * outputFrame has to be memory that no other thread writes until this returns: what stands in it is what the clip keeps. */
 static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int *out_decoded_fresh)
 {
     if (out_decoded_fresh) *out_decoded_fresh = 0;
@@ -9180,6 +9181,31 @@ static int mlv_render_processed_frame8_direct_with_processing_from_reconned_raw(
     return 1;
 }
 
+/* The unprocessed picture of a 16-bit render, at any scale. The clip keeps one buffer for it from render to render. The render
+ * that finds it free has it alone until it puts it back; one that comes meanwhile makes its own and frees it. So a render never
+ * writes into the picture that another one is about to process, or to keep as the clip's full-size frame. Nobody waits here.
+ * getMlvProcessedFrame16_with_scale puts the buffer back, so the render itself may end at any place. */
+typedef struct
+{
+    uint16_t * own_frame;
+    uint64_t own_words;
+    int is_the_clips;
+} mlv_unprocessed_frame_t;
+
+static uint16_t * mlv_take_unprocessed_frame(mlvObject_t * video, uint64_t words, mlv_unprocessed_frame_t * taken)
+{
+    taken->is_the_clips = !__atomic_exchange_n(&video->rgb_processed_temp_frame_taken, 1, __ATOMIC_ACQUIRE);
+    return taken->is_the_clips
+        ? mlv_ensure_u16_buffer(&video->rgb_processed_temp_frame, &video->rgb_processed_temp_frame_words, words)
+        : mlv_ensure_u16_buffer(&taken->own_frame, &taken->own_words, words);
+}
+
+static void mlv_put_unprocessed_frame_back(mlvObject_t * video, mlv_unprocessed_frame_t * taken)
+{
+    if (taken->is_the_clips) __atomic_store_n(&video->rgb_processed_temp_frame_taken, 0, __ATOMIC_RELEASE);
+    free(taken->own_frame);
+}
+
 /* Get a processed frame in 16 bit, only use more than one thread for preview as
  * it may have minor artifacts (though I haven't found them yet) */
 static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
@@ -9189,7 +9215,8 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
                                                    int scaleFactor,
                                                    int store_processed16_cache,
                                                    uint64_t precomputed_signature,
-                                                   uint64_t precomputed_fix_changes)
+                                                   uint64_t precomputed_fix_changes,
+                                                   mlv_unprocessed_frame_t * taken)
 {
     const double total_start = mlv_stage_timing_now();
     g_mlv_phase4bv2_path_taken = 0;
@@ -9309,9 +9336,7 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
     }
 
     /* Unprocessed debayered frame (RGB) */
-    uint16_t * unprocessed_frame = mlv_ensure_u16_buffer(&video->rgb_processed_temp_frame,
-                                                         &video->rgb_processed_temp_frame_words,
-                                                         rgb_frame_size);
+    uint16_t * unprocessed_frame = mlv_take_unprocessed_frame(video, rgb_frame_size, taken);
     if (!unprocessed_frame)
     {
         memset(outputFrame, 0, (size_t)rgb_frame_size * sizeof(uint16_t));
@@ -9593,8 +9618,10 @@ static void getMlvProcessedFrame16_with_scale(mlvObject_t * video,
         prev_override = mlvSetThreadLocalProcessingOverride(dng_override);
         precomputed_signature = 0;
     }
+    mlv_unprocessed_frame_t taken = { NULL, 0, 0 };
     getMlvProcessedFrame16_with_scale_impl(video, frameIndex, outputFrame, threads, scaleFactor,
-                                           store_processed16_cache, precomputed_signature, precomputed_fix_changes);
+                                           store_processed16_cache, precomputed_signature, precomputed_fix_changes, &taken);
+    mlv_put_unprocessed_frame_back(video, &taken);
     if (dng_override)
     {
         mlvSetThreadLocalProcessingOverride(prev_override);
