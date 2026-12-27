@@ -33,6 +33,7 @@ from .closeout import (
     validate_transaction_apply,
 )
 from .core import (
+    apply_generated_prune,
     IMPLEMENTED_CANDIDATE_KINDS,
     IMPLEMENTED_CLOSEOUT_ACTION_IDS,
     IMPLEMENTED_CLOSEOUT_CANDIDATE_KINDS,
@@ -4128,6 +4129,111 @@ class RepoHygieneTests(unittest.TestCase):
             expected_evidence_hash=candidate["evidence_hash"],
         )
         self.assertEqual(result["result"]["status"], "applied")
+        self.assertFalse(old_run.exists())
+
+    def test_generated_report_apply_ignores_the_clock_and_refuses_real_changes(self) -> None:
+        # Resolved: the patched open and scandir below compare paths, and TEMP can be an 8.3 short name.
+        repo = self.init_repo().resolve()
+        config_path = repo / "tools" / "repo-hygiene" / "hygiene.config.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["thresholds"].update(generated_run_retention_days=0, generated_run_keep_latest=0)
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        old_run = repo / ".claude-state" / "repo-hygiene" / "runs" / "old-run"
+        report = old_run / "sub" / "facts.json"
+        stamp = time.time_ns() - 3600 * 10**9
+
+        def put_times_back(*paths: Path) -> None:
+            for path in paths:
+                os.utime(path, ns=(stamp, stamp))
+
+        def listed() -> dict:
+            shutil.rmtree(old_run, ignore_errors=True)
+            report.parent.mkdir(parents=True)
+            report.write_bytes(b"old\n")
+            (report.parent / "z.json").write_bytes(b"z\n")
+            put_times_back(report, report.parent / "z.json", report.parent, old_run)
+            with patch("time.time", return_value=stamp / 1e9 + 43.0):
+                found = run_scan(repo)["plan"]["candidates"]
+            return next(c for c in found if c.get("path") == str(old_run.resolve()))
+
+        def apply(candidate: dict, candidate_id: str = "") -> dict:
+            # 0.4 s later the age rounded to three places has moved from 0.000 to 0.001 days.
+            with patch("time.time", return_value=stamp / 1e9 + 43.4):
+                return run_apply(
+                    repo,
+                    candidate_id=candidate_id or candidate["id"],
+                    action_id="repo_hygiene_prune_old_runs",
+                    expected_evidence_hash=candidate["evidence_hash"],
+                )
+
+        def another_file() -> None:
+            twin = repo / "twin.json"
+            twin.write_bytes(b"new\n")
+            put_times_back(twin)
+            os.replace(twin, report)
+
+        changes = {
+            "same-size content": lambda: (report.write_bytes(b"new\n"), put_times_back(report)),
+            "size": lambda: (report.write_bytes(b"longer\n"), put_times_back(report)),
+            "file mtime": lambda: os.utime(report, ns=(stamp, stamp - 10**9)),
+            "report mtime": lambda: os.utime(old_run, ns=(stamp, stamp - 10**9)),
+            "another file at the same path": another_file,
+        }
+        for label, change in changes.items():
+            with self.subTest(change=label):
+                candidate = listed()
+                change()
+                if label != "report mtime":
+                    put_times_back(report.parent, old_run)
+                with self.assertRaisesRegex(HygieneError, "evidence hash changed before apply"):
+                    apply(candidate)
+        def denied(real, blocked: Path):
+            def call(target, *args, **kwargs):
+                if Path(target) == blocked:
+                    raise PermissionError(str(blocked))
+                return real(target, *args, **kwargs)
+
+            return call
+
+        # A report with a part that cannot be read is not offered for pruning.
+        for owner, name, blocked in ((Path, "open", report), (os, "scandir", report.parent)):
+            with self.subTest(unreadable=name):
+                listed()
+                with patch.object(owner, name, denied(getattr(owner, name), blocked)):
+                    found = run_scan(repo)["plan"]["candidates"]
+                self.assertNotIn(str(old_run.resolve()), [c.get("path") for c in found])
+        with self.subTest("no whole-file read"), patch.object(Path, "read_bytes", side_effect=MemoryError):
+            listed()
+
+        real_open = Path.open
+        # Apply reads z.json twice: for its plan (1) and for the final digest (2). facts.json is already read by then.
+        for reading, written in ((1, report), (2, report), (2, report.parent / "late.json")):
+            seen = []
+
+            def write_while_reading_the_next(target, *args, **kwargs):
+                if target == report.parent / "z.json":
+                    seen.append(target)
+                    if len(seen) == reading:
+                        written.write_bytes(b"new\n")
+                return real_open(target, *args, **kwargs)
+
+            with self.subTest(written=written.name, reading=reading):
+                candidate = listed()
+                # A write under the plan's digest drops the candidate; one under the final digest changes the hash.
+                refusal = "candidate not found" if reading == 1 else "evidence hash changed before apply"
+                with patch.object(Path, "open", write_while_reading_the_next):
+                    with self.assertRaisesRegex(HygieneError, refusal):
+                        apply(candidate)
+        with self.subTest("an unreadable report never matches"):
+            listed()
+            unread = {"path": str(old_run), "evidence": {"files_digest": None}}
+            with patch.object(Path, "open", denied(Path.open, report)):
+                with self.assertRaisesRegex(HygieneError, "evidence hash changed before apply"):
+                    apply_generated_prune(repo, load_config(repo), unread)
+        candidate = listed()
+        with self.assertRaisesRegex(HygieneError, "candidate not found"):
+            apply(candidate, "generated-report:none")
+        self.assertEqual(apply(candidate)["result"]["status"], "applied")
         self.assertFalse(old_run.exists())
 
     def test_apply_mutex_blocks_concurrent_mutation(self) -> None:

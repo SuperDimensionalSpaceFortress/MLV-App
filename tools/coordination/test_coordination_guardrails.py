@@ -2701,6 +2701,344 @@ def test_codex_fence_closes_only_on_the_same_character_and_at_least_the_opening_
     assert done(prose + inner)["workCompleted"] is False, "the object is example text inside an md block"
 
 
+# KEY-PUBLISH-GLUED-FENCE-1 r1 (ledger QUEUED 2026-12-19T06:31:22Z): two codex keys ended with the closing fence GLUED to the last json line
+# ('}```', nothing after it): #1127 luna r5 (review-pr1127-luna-r5-20261219T0548Z, an APPROVE) and #891 luna r4 (2026-11-23). Both were booked
+# codex-no-verdict. The fixture is the #1127 key's luna-001.last.txt byte for byte (LF; receipt outputSha256 40ae4962...).
+GLUED_FENCE_FIXTURE = ROOT / "tools" / "coordination" / "testdata" / "glued-fence-pr1127-luna-r5.last.txt"
+GLUED_FENCE_FIXTURE_SHA256 = "40ae49626daf027814e6fd80ceded9767860fbc5479869319cd6158ba6e72e15"
+
+
+def _psq(path):
+    """A path for a PowerShell SINGLE-QUOTED literal: an embedded apostrophe is doubled (adversary r1 pass 2 A4). PowerShell also ends a
+    single-quoted literal on U+2018, U+2019, U+201A and U+201B, so each of those is doubled the same way (adversary r2 dad77639 A2)."""
+    s = str(path)
+    for q in ("'", "‘", "’", "‚", "‛"):
+        s = s.replace(q, q + q)
+    return s
+
+
+# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r10 (sol r9): an unbounded wait on a stalled pwsh child held the hosted check until the 45 minute job
+# limit. The three glued-fence harnesses share this bound. Slowest child measured on the lane host: 1.8 s; 180 s leaves room for a loaded one.
+_PWSH_HARNESS_TIMEOUT_S = 180
+
+
+def _run_pwsh_harness(harness, args, **kwargs):
+    bound = _PWSH_HARNESS_TIMEOUT_S
+    try:
+        return subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", *args], capture_output=True, timeout=bound, **kwargs)
+    except subprocess.TimeoutExpired:
+        # subprocess.run has already killed and reaped the child
+        pytest.fail(f"{harness}: the pwsh child did not exit within {bound} s and was killed", pytrace=False)
+
+
+def _glued_fence_eval(tmp_path, answer):
+    """(workCompleted, reason, final verdict or None) for a codex key answer, written as exact UTF-8 bytes (no newline translation)."""
+    asrc = tmp_path / "gf-answer.txt"
+    asrc.write_bytes(answer.encode("utf-8"))
+    cmd = (
+        f". '{_psq(REFUSAL_HELPER)}'; "
+        f"$a = [Text.UTF8Encoding]::new($false).GetString([IO.File]::ReadAllBytes('{_psq(asrc)}')); "
+        "$w = Get-LaneWorkEvidence -Engine 'codex' -Answer $a -ExitCode 0 -PromptChars 600 -RequireVerdict; "
+        "$o = Get-LaneFinalJsonObject -Answer $a; "
+        "$v = if ($null -ne $o -and $o.ContainsKey('verdict') -and $o['verdict'] -is [string]) { $o['verdict'] } else { $null }; "
+        "[ordered]@{ workCompleted = $w.workCompleted; reason = $w.reason; verdict = $v; text = $a } | ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii"
+    )
+    out = _run_pwsh_harness("_glued_fence_eval", ["-Command", cmd], text=True)
+    assert out.returncode == 0, out.stderr
+    r = json.loads(out.stdout.strip().splitlines()[-1])
+    # the harness judges the EXACT text it was given: a leading U+FEFF is text here, not a BOM to strip (adversary 5562bd44 A4)
+    assert r["text"] == answer, ("harness read back a different text", answer[:8], (r["text"] or "")[:8])
+    return r["workCompleted"], r["reason"], r["verdict"]
+
+
+def test_codex_key_closing_fence_glued_to_the_last_json_line_is_read_only_when_it_ends_the_answer(tmp_path):
+    # exact raw bytes: .gitattributes pins this file to eol=lf, so a CRLF copy is a different file and must fail the pin (adversary A5, r1)
+    raw = GLUED_FENCE_FIXTURE.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == GLUED_FENCE_FIXTURE_SHA256, "fixture is not the #1127 luna r5 last.txt"
+    fx = raw.decode("utf-8")
+    assert fx.endswith("[]}```"), "the fixture must end with the glued fence and nothing after it"
+    prose = "x" * 130 + "\n\n"
+    a = '{"verdict":"APPROVE","reviewer":"luna","subject_sha":"' + "a" * 40 + '","pr":1127,"findings":[]}'
+    c = '{"verdict":"CHANGES_REQUESTED","reviewer":"luna","subject_sha":"' + "a" * 40 + '","pr":1127,"findings":[{"severity":"blocker"}]}'
+    nov = ("codex-no-verdict",)
+    # (a) the lost APPROVE reads APPROVE and completes; CRLF and a trailing JSON-whitespace tail do not change that
+    assert _glued_fence_eval(tmp_path, fx) == (True, None, "APPROVE")
+    assert _glued_fence_eval(tmp_path, fx.replace("\n", "\r\n") + " \t\r\n\r\n") == (True, None, "APPROVE")
+    # (b) anything but JSON whitespace after the glued fence keeps it refused: prose, U+00A0, words on the same line
+    for tail in ("\nThanks for reading.\n", " ", " done"):
+        w, why, _ = _glued_fence_eval(tmp_path, fx + tail)
+        assert w is False and why in nov, (tail, why)
+    # (c) json that does not parse whole, or carries no verdict, stays refused
+    for body in (a + "}", a[:-1] + ",}", '{"reviewer":"luna"}'):
+        w, why, _ = _glued_fence_eval(tmp_path, prose + "```json\n" + body + "```")
+        assert w is False and why in nov, (body, why)
+    # (d) two blocks, the FIRST glued: today's rule unchanged. A glued run is not a close, so the first block runs on to the second
+    # block's own-line close; that body does not parse and NEITHER block wins (refused). Both glued: the first never closes; refused.
+    w, why, v = _glued_fence_eval(tmp_path, prose + "```json\n" + a + "```\n\nMore prose.\n\n```json\n" + c + "\n```\n")
+    assert (w, why, v) == (False, "codex-no-verdict", None)
+    w, why, v = _glued_fence_eval(tmp_path, prose + "```json\n" + c + "```\n\nMore prose.\n\n```json\n" + a + "```")
+    assert (w, why, v) == (False, "codex-no-verdict", None)
+    # (e) a normal own-line closing fence is unchanged; two own-line blocks: the LAST decides
+    assert _glued_fence_eval(tmp_path, fx[:-3] + "\n```\n") == (True, None, "APPROVE")
+    assert _glued_fence_eval(tmp_path, prose + "```json\n" + a + "\n```\n\n```json\n" + c + "\n```\n") == (True, None, "CHANGES_REQUESTED")
+    # (f) an own-line block then a FINAL glued block: the final block decides
+    assert _glued_fence_eval(tmp_path, prose + "```json\n" + c + "\n```\n\nRevised.\n\n```json\n" + a + "```") == (True, None, "APPROVE")
+    # (g) the glued run must be the opening character and at least the opening length
+    assert _glued_fence_eval(tmp_path, prose + "````json\n" + a + "```")[1] in nov
+    assert _glued_fence_eval(tmp_path, prose + "```json\n" + a + "~~~")[1] in nov
+    assert _glued_fence_eval(tmp_path, prose + "````json\n" + a + "`````") == (True, None, "APPROVE")
+    # r2/r3 (fable r1 B1): grammar G5 -- a TILDE final fence is never a verdict block, whatever its info string (the publisher refuses it too)
+    assert _glued_fence_eval(tmp_path, prose + "~~~json\n" + a + "~~~") == (False, "codex-no-verdict", None)
+    # (h) a glued fence in the MIDDLE of the answer (another fenced block after it) stays refused
+    assert _glued_fence_eval(tmp_path, prose + "```json\n" + a + "```\n\nNotes:\n\n```text\nx\n```\n")[1] in nov
+
+
+# KEY-PUBLISH-GLUED-FENCE-1 r2/r3 (keys luna B1, opus B1, fable B1 on r1: the receipt reader and hub-tools publish_review_leg.py did not share one
+# fence grammar). ONE grammar G (G0-G7, see Get-LaneGluedFenceScan) lives in ONE table, byte-identical to the hub-tools copy
+# test_publish_review_leg_p1.glued-fence-grammar.json that publish_review_leg.py glued_fence_scan is tested against (same sha256 pin there).
+# Every case's (state, reason, verdict) is HAND-SET. Both readers answering the same table the same way IS the cross-reader parity row.
+GLUED_FENCE_GRAMMAR = ROOT / "tools" / "coordination" / "testdata" / "glued-fence-grammar.json"
+GLUED_FENCE_GRAMMAR_SHA256 = "8d93fba3428009140c60b9eef4794df510be9fd6d1124b5b65d43e460aaff550"  # r5: + rule R0 and the G7 body-digit-run clause; r9: + cases acc-digit-run-4300, ref-body-digit-run
+
+
+def _glued_fence_scan_texts(tmp_path, texts, name="gf-table"):
+    """For each text, written as exact UTF-8 bytes: [scan state, scan reason, scan verdict, final verdict, workCompleted, work reason, the text
+    the harness judged]. The last field lets every caller prove the harness judged the exact text it was given (adversary 5562bd44 A4)."""
+    d = tmp_path / name
+    d.mkdir()
+    for i, t in enumerate(texts):
+        (d / ("%03d.txt" % i)).write_bytes(t.encode("utf-8"))
+    cmd = (
+        f". '{_psq(REFUSAL_HELPER)}'; "
+        f"foreach ($f in (Get-ChildItem -LiteralPath '{_psq(d)}' -Filter '*.txt' | Sort-Object Name)) {{ "
+        # a failed read ends the batch here: PowerShell would otherwise go on and judge this row on the previous row's $a
+        "try { $a = [Text.UTF8Encoding]::new($false).GetString([IO.File]::ReadAllBytes($f.FullName)) } "
+        "catch { [Console]::Error.WriteLine('glued-fence batch: cannot read ' + $f.Name + ': ' + $_.Exception.Message); exit 3 }; "
+        "$s = Get-LaneGluedFenceScan -Answer $a; $sv = $null; "
+        "if ($s.state -eq 'accept') { $o = ConvertFrom-LaneJsonObject -Text $s.body; if ($null -ne $o -and $o.ContainsKey('verdict') -and $o['verdict'] -is [string]) { $sv = $o['verdict'] } }; "
+        "$w = Get-LaneWorkEvidence -Engine 'codex' -Answer $a -ExitCode 0 -PromptChars 600 -RequireVerdict; "
+        "$fo = Get-LaneFinalJsonObject -Answer $a; "
+        "$fv = if ($null -ne $fo -and $fo.ContainsKey('verdict') -and $fo['verdict'] -is [string]) { $fo['verdict'] } else { $null }; "
+        "[Console]::Out.WriteLine($f.BaseName + [char]9 + (@($s.state, $s.reason, $sv, $fv, $w.workCompleted, $w.reason, $a) | ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii)) }"
+    )
+    out = _run_pwsh_harness("_glued_fence_scan_texts", ["-Command", cmd], text=True, encoding="utf-8")
+    assert out.returncode == 0, out.stderr
+    got = {}
+    for ln in out.stdout.splitlines():
+        if "\t" in ln:
+            k, v = ln.split("\t", 1)
+            got[int(k)] = json.loads(v)
+    assert sorted(got) == list(range(len(texts))), sorted(got)
+    return [got[i] for i in range(len(texts))]
+
+
+def test_codex_receipt_reader_glued_fence_grammar_matches_the_shared_table(tmp_path):
+    # exact raw bytes: .gitattributes pins this file to eol=lf (an autocrlf checkout no longer rewrites it), so a CRLF copy must fail the pin (adversary A5, r1)
+    raw = GLUED_FENCE_GRAMMAR.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == GLUED_FENCE_GRAMMAR_SHA256, "the grammar table is not the pinned shared table"
+    cases = json.loads(raw.decode("ascii"))["cases"]
+    assert len(cases) >= 40
+    got = _glued_fence_scan_texts(tmp_path, [c["text"] for c in cases])
+    assert [g[6] for g in got] == [c["text"] for c in cases], "the harness judged a different text than the table holds"
+    bad_scan = [c["id"] for i, c in enumerate(cases) if got[i][:3] != [c["state"], c["reason"], c["verdict"]]]
+    assert not bad_scan, bad_scan
+    # every text that ends glued: the final verdict is the accepted block's, else None, and a refuse books codex-no-verdict (a refuse is final)
+    bad_final = [c["id"] for i, c in enumerate(cases) if c["state"] != "not_glued" and got[i][3] != c["verdict"]]
+    assert not bad_final, bad_final
+    # (a short table text can meet the answer floor first, codex-answer-too-short; either way the receipt is never complete)
+    bad_refuse = [c["id"] for i, c in enumerate(cases) if c["state"] == "refuse" and not (got[i][4] is False and got[i][5] in ("codex-no-verdict", "codex-answer-too-short"))]
+    assert not bad_refuse, bad_refuse
+    ids = {c["id"]: i for i, c in enumerate(cases)}
+    # the three r1 key blockers and the no-open-fence row: the receipt is never complete and no verdict stands in
+    for k in ("ref-luna-outer-4backtick-text", "ref-opus-outer-tilde-unclosed", "ref-fable-tilde-glued-after-approve", "ref-no-open-fence-after-block"):
+        assert got[ids[k]][3:6] == [None, False, "codex-no-verdict"], (k, got[ids[k]])
+
+
+def test_glued_fence_harnesses_judge_the_exact_text_a_leading_u_feff_included(tmp_path):
+    # adversary 5562bd44 A4: both harnesses read their input file with ReadAllText, which drops a leading EF BB BF, so a text that BEGINS with
+    # U+FEFF was judged without it. U+FEFF before a fence opener is not a U+0020 indent, so G refuses it (fence-indent) and no verdict stands.
+    obj = '{"verdict":"CHANGES_REQUESTED","notes":"' + "n" * 130 + '"}'
+    literal = "﻿```json\n" + obj + "```"
+    assert _glued_fence_eval(tmp_path, literal) == (False, "codex-no-verdict", None)
+    row = _glued_fence_scan_texts(tmp_path, [literal], name="gf-a4")[0]
+    assert row[:2] == ["refuse", "fence-indent"] and row[3:6] == [None, False, "codex-no-verdict"], row
+    # generated texts, exact oracle: the text the harness judged IS the Python string written (code point for code point)
+    import random
+    rnd = random.Random(20261221)
+    leads = ["", "﻿", "﻿﻿", " ", "﻿ ", " ﻿", " ", "﻿x" * 3 + "\n"]
+    shapes = ["```json\n" + obj + "```", "```json\n" + obj + "\n```\n", "x" * 130 + "\n\n```json\n" + obj + "```", "plain prose " * 12]
+    texts = [rnd.choice(leads) + rnd.choice(shapes) + rnd.choice(["", "\n", "﻿", " \t\r\n"]) for _ in range(60)]
+    texts += [literal, "﻿", "﻿﻿", "﻿A", ""]
+    got = _glued_fence_scan_texts(tmp_path, texts, name="gf-a4-gen")
+    bad = [(i, texts[i][:6], g[6][:6] if g[6] else g[6]) for i, g in enumerate(got) if (g[6] or "") != texts[i]]
+    assert not bad, bad[:4]
+    # a text that begins U+FEFF and then a fence opener is refused fence-indent, whatever follows
+    feff_fence = [g for t, g in zip(texts, got) if t.startswith("﻿```")]
+    assert feff_fence and all(g[:2] == ["refuse", "fence-indent"] for g in feff_fence if g[0] != "not_glued"), feff_fence[:2]
+
+
+def test_glued_fence_single_answer_harness_keeps_the_json_kind_of_the_verdict(tmp_path):
+    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r8 (sol r7): _glued_fence_eval cast the verdict with [string], so {"verdict":true} read back as
+    # "True" while the receipt refuses the Boolean. Oracle over every JSON kind: only a JSON string is a verdict, every other kind reads None.
+    kinds = {type(None): None, bool: "Boolean", int: "Number", float: "Number", list: "Array", dict: "Object"}
+    for value in ("APPROVE", True, False, None, 0, 7, 1.5, [], ["APPROVE"], {}, {"verdict": "APPROVE"}):
+        answer = "```json\n" + json.dumps({"verdict": value, "notes": "n" * 130}) + "```"
+        if isinstance(value, str):
+            want = (True, None, value)
+        elif value is None:
+            want = (False, "codex-no-verdict", None)
+        else:
+            want = (False, "codex-verdict-wrong-kind-" + kinds[type(value)], None)
+        assert _glued_fence_eval(tmp_path, answer) == want, value
+
+
+# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r7 (adversary 527e0d56 A3, introduced major): r2-r6 read the codex key file by rule R0 (UTF-8 only, one
+# EF BB BF dropped), so a substantive key led by a UTF-16 BOM read as U+FFFD U+FFFD and NUL-split bytes with no substance: on a timeout the runner
+# replaced the file with the stderr diagnostics, and a recovered stderr error line became a provider refusal (exit 125). The base Get-Content -Raw
+# read, restored in r7, decodes the file by its BOM. These rows drive the REAL code of Invoke-Lane.ps1: the K4-ANSWER block and the codex branch of
+# the answer selection (from `$final = $codexAnswerEvidence` to the LANE-MODEL-CURRENCY-1 round 2 comment), extracted from the file.
+def _codex_bom_answer_rows(tmp_path, cases):
+    body = LANE_RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
+    k4 = _sentinel_block(body, "K4-ANSWER")
+    m = re.search(r"\n(    \$final = \$codexAnswerEvidence\n.*?)\n    # LANE-MODEL-CURRENCY-1 round 2 \(sol blocker 2\)", body, re.S)
+    assert m, "Invoke-Lane.ps1's codex answer branch lost its anchors"
+    helpers = "\n".join(re.search(rf"(?ms)^function {n}\b.*?^\}}", body).group(0) for n in ("Write-Utf8NoBom", "Get-Sha256"))
+    d = tmp_path / "a3"
+    d.mkdir()
+    manifest = []
+    for name, c in cases.items():
+        (d / (name + ".last.txt")).write_bytes(c["key"])
+        (d / (name + ".stderr.txt")).write_bytes(c["stderr"].encode("utf-8"))
+        manifest.append({"name": name, "path": str(d / (name + ".last.txt")), "stderrPath": str(d / (name + ".stderr.txt")), "timedOut": c["timedOut"]})
+    (tmp_path / "a3-manifest.json").write_text(json.dumps(manifest), encoding="ascii")
+    (tmp_path / "a3-k4.ps1").write_text(k4, encoding="utf-8")
+    (tmp_path / "a3-branch.ps1").write_text(m.group(1) + "\n", encoding="utf-8")
+    script = (
+        "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'\n"
+        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
+        f". '{_psq(REFUSAL_HELPER)}'\n"
+        + helpers + "\n"
+        f"foreach ($c in @([IO.File]::ReadAllText('{_psq(tmp_path / 'a3-manifest.json')}') | ConvertFrom-Json)) {{\n"
+        "    $cfg = @{ engine = 'codex' }; $lastPath = [string]$c.path; $stdout = ''; $Prompt = 'Return the sample label.'; $timedOut = [bool]$c.timedOut\n"
+        "    $stderrText = [IO.File]::ReadAllText([string]$c.stderrPath)\n"
+        "    $exitCode = if ($timedOut) { -1 } else { 0 }\n"
+        # the next two lines only let this same harness run on the r6 head 527e0d56 (the RED proof), whose branch reads these variables
+        "    $codexAnswerEvidence = ''; $lastMessage = $null; $final = ''; $failure = $null; $outputFileBytes = $null\n"
+        "    $script:LaneAnswerFileWriteError = $null; $script:LaneAnswerFileBytesUnknown = $false\n"
+        f"    . '{_psq(tmp_path / 'a3-k4.ps1')}'\n"
+        f"    . '{_psq(tmp_path / 'a3-branch.ps1')}'\n"
+        "    $r = [ordered]@{ answer = [string]$codexAnswerEvidence; final = [string]$final; refused = ($null -ne $providerRefusal); after = [Convert]::ToHexString([IO.File]::ReadAllBytes($lastPath)) }\n"
+        "    [Console]::Out.WriteLine([string]$c.name + [char]9 + (ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii -InputObject $r))\n"
+        "}\n"
+    )
+    (tmp_path / "a3.ps1").write_text(script, encoding="utf-8")
+    out = _run_pwsh_harness("_codex_bom_answer_rows", ["-File", str(tmp_path / "a3.ps1")])
+    assert out.returncode == 0, out.stderr.decode("utf-8", "replace")
+    got = {}
+    for ln in (x.rstrip("\r") for x in out.stdout.decode("utf-8").split("\n")):
+        if "\t" in ln:
+            k, v = ln.split("\t", 1)
+            got[k] = json.loads(v)
+    assert set(got) == set(cases), sorted(set(cases) - set(got))
+    return got
+
+
+def test_codex_receipt_keeps_a_bom_led_substantive_key_answer_on_timeout_and_never_reads_it_as_a_refusal(tmp_path):
+    utf16 = b"\xff\xfe\x00\x01\x01\x01\x0a\x00"  # A3's literal input: UTF-16LE BOM + U+0100 U+0101 LF
+    text16 = "Āā\n"
+    text8 = "Sample label: " + "x" * 40 + "\n"
+    cases = {
+        "utf16-timeout": {"key": utf16, "timedOut": True, "stderr": "diagnostic\n"},  # A3 case 1
+        "utf16-recovered-stderr": {"key": utf16, "timedOut": False, "stderr": "ERROR: upstream probe returned 429; recovered\n"},  # A3 case 2
+        "utf8bom-timeout": {"key": b"\xef\xbb\xbf" + text8.encode("utf-8"), "timedOut": True, "stderr": "diagnostic\n"},
+    }
+    got = _codex_bom_answer_rows(tmp_path, cases)
+    for name, want in (("utf16-timeout", text16), ("utf16-recovered-stderr", text16), ("utf8bom-timeout", text8)):
+        r = got[name]
+        assert r["answer"] == want, (name, "the BOM-decoded key text is the codex answer", r["answer"])
+        assert r["final"] == want, (name, "a stderr diagnostic never replaces a substantive file-only answer", r["final"])
+        assert r["refused"] is False, (name, "a recovered stderr error never overrides a real file-only answer")
+        after = bytes.fromhex(r["after"])
+        assert b"diagnostic" not in after, (name, "the key file is never replaced by the stderr diagnostics", after)
+        assert after.decode("utf-16" if after[:2] == b"\xff\xfe" else "utf-8-sig") == want, (name, after)
+
+
+# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r10 (sol r9): the harness bound and the batch read, as tests.
+def _glued_fence_harness_calls():
+    return (
+        ("_glued_fence_eval", lambda d: _glued_fence_eval(d, "x")),
+        ("_glued_fence_scan_texts", lambda d: _glued_fence_scan_texts(d, ["x"])),
+        ("_codex_bom_answer_rows", lambda d: _codex_bom_answer_rows(d, {"one": {"key": b"x", "timedOut": False, "stderr": ""}})),
+    )
+
+
+def test_glued_fence_harness_bound_holds_for_every_child_duration_on_both_sides(tmp_path, monkeypatch):
+    # a fake child clock, no process and no sleep: a child that needs `duration` seconds either finishes under the wait it was given or times out
+    class Finished(Exception):
+        pass
+
+    def fake_run(args, *, timeout=None, **kwargs):
+        if timeout is None or duration <= timeout:
+            raise Finished
+        raise subprocess.TimeoutExpired(args, timeout)
+
+    bound = globals().get("_PWSH_HARNESS_TIMEOUT_S", 180)
+    assert 120 <= bound <= 540, "room for a loaded host, and five stalled tests still end inside the 45 minute job limit"
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    durations = (0, 1.8, 119, bound - 0.001, bound, bound + 0.001, bound + 1, 45 * 60, float("inf"))
+    for i, duration in enumerate(durations):
+        for name, call in _glued_fence_harness_calls():
+            d = tmp_path / f"{i}-{name}"
+            d.mkdir()
+            if duration <= bound:
+                with pytest.raises(Finished):
+                    call(d)
+            else:
+                with pytest.raises(pytest.fail.Exception, match=f"{name}: .* within {bound} s"):
+                    call(d)
+
+
+def test_glued_fence_harnesses_kill_a_stalled_pwsh_child_and_fail_by_name(tmp_path, monkeypatch):
+    # real children: every harness dot-sources REFUSAL_HELPER, so a helper that sleeps far past a short bound is a stalled child
+    stall = tmp_path / "stall.ps1"
+    stall.write_text("Start-Sleep -Seconds 40\n", encoding="utf-8")
+    started = []
+
+    class Recorded(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            started.append(self)
+
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "REFUSAL_HELPER", stall)
+    monkeypatch.setattr(module, "_PWSH_HARNESS_TIMEOUT_S", 5, raising=False)
+    monkeypatch.setattr(subprocess, "Popen", Recorded)
+    for name, call in _glued_fence_harness_calls():
+        d = tmp_path / name
+        d.mkdir()
+        with pytest.raises(pytest.fail.Exception, match=f"{name}: .* within 5 s"):
+            call(d)
+    assert len(started) == 3 and all(p.poll() is not None for p in started), [p.poll() for p in started]
+
+
+def test_glued_fence_batch_harness_ends_at_once_when_a_fixture_read_fails(tmp_path, monkeypatch):
+    # the second fixture is removed after the listing and before its read. The two rows are identical, so judging the second row on the first
+    # row's text would pass every check the callers make.
+    text = "```json\n" + json.dumps({"verdict": "APPROVE", "notes": "n" * 130}) + "```"
+    victim = tmp_path / "gf-table" / "001.txt"
+    wrapper = tmp_path / "remove-next.ps1"
+    wrapper.write_text(
+        f". '{_psq(REFUSAL_HELPER)}'\n"
+        "$script:realScan = ${function:Get-LaneGluedFenceScan}\n"
+        "function Get-LaneGluedFenceScan { param([string]$Answer) "
+        f"[IO.File]::Delete('{_psq(victim)}'); & $script:realScan -Answer $Answer }}\n",
+        encoding="utf-8-sig",
+    )
+    monkeypatch.setattr(sys.modules[__name__], "REFUSAL_HELPER", wrapper)
+    with pytest.raises(AssertionError, match="glued-fence batch: cannot read 001.txt"):
+        _glued_fence_scan_texts(tmp_path, [text, text])
+
+
 def test_invoke_lane_wiring_unrelated_recovered_stderr_never_overturns_an_error_framed_answer(tmp_path):
     # r3 sol B1 / Dot item 2: the prompt asked for the literal text `ERROR: ...`; the run answered it; stderr
     # narrates an unrelated error the run recovered from. The answer must stand. Both delivery shapes.
