@@ -1228,6 +1228,7 @@ private:
     int m_lookAssistForceSyncDepth = 0;
     uint64_t m_lookAssistManualEditSerial = 0;
     uint64_t m_lookAssistDeferredGeneration = 0;
+    uint64_t m_cutInLookPending = 0;
     ReceiptSettings *m_lookAssistPendingAfterPlayReceipt = nullptr;
     // The GUI thread owns these checks. A Stop, held callback or modal edit
     // must not give an old automated preparation a fresh clock.
@@ -1363,6 +1364,8 @@ private:
     lookassist::LookAssistAnalysisCacheKey buildLookAssistAnalysisCacheKey( ReceiptSettings *receipt, int analysisFrame );
     void storeLookAssistAnalysisCache( ReceiptSettings *receipt, int requestedFrame, int representativeFrame, bool safetyFallback, int baseTemp, int baseTint );
     bool tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysisFrame );
+    void applyLookAssistEntry( ReceiptSettings *receipt, int analysisFrame,
+                               const lookassist::LookAssistAnalysisCacheEntry &cached );
     bool m_autoPlayNextWaitingForLookAssist = false;
     look_assist_lifecycle::NextClipAdmission m_nextClipAdmission;
     look_assist_lifecycle::LookTarget m_nextClipTarget;
@@ -2297,6 +2300,8 @@ private:
     bool m_gpuPlaybackReconPolicyLibraryReady = false;
     bool m_headlessPlaybackProfileUsePlaybackPolicy = false;
     bool m_headlessPlaybackProfileActive = false;
+    // Only this window's receipt verification import bypasses cached metadata.
+    bool m_receiptParityScan = false;
     /* INAPP-BATCH-SPLIT-C-GUI-1 r6 (adversary b5b3d699 A1): set while an automation run opens a clip or applies a receipt.
      * reportUnattended then writes the message to stderr instead of a dialog (true = handled), keeping each error here. */
     QStringList *m_unattendedProblems = nullptr;

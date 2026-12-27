@@ -183,6 +183,24 @@ inline void applyDynamicPendingTrimToReceipt( ReceiptSettings *receipt,
     receipt->setTint( qBound( -100, receipt->tint() + trim.dTint, 100 ) );
 }
 
+/*! Consume only a completed solve. The regular sampler owns unsolved jobs.
+ *  A single key is static, so both the controls and its saved key need the trim. */
+inline bool applyPendingTrimToSampledGrade( QString &keys, int &exposure, int &temperature,
+                                           int &tint, const DynamicPendingTrimDelta &trim )
+{
+    lookassist::LookAssistKeyframeCurve curve;
+    if( !trim.active || !lookassist::LookAssistKeyframeCurve::parse( keys, &curve ) ) return false;
+    curve.applyManualOffset( trim.dExp, trim.dTemp, trim.dTint );
+    keys = curve.serialize();
+    if( !curve.isDynamic() )
+    {
+        exposure = qBound( -400, exposure + trim.dExp, 400 );
+        temperature = qBound( 2000, (temperature < 0 ? 6000 : temperature) + trim.dTemp, 10000 );
+        tint = qBound( -100, tint + trim.dTint, 100 );
+    }
+    return true;
+}
+
 /*! Copy-mask bits for the slider/setting groups owned by Look Assist during
  *  receipt paste (MainWindow::replaceReceipt). */
 struct LookAssistPasteMask

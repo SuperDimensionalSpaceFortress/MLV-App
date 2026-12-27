@@ -9,6 +9,7 @@
 
 #include "audio_mlv.h"
 #include "video_mlv.h"
+#include "analysis_io.h"
 
 #include "mcraw/mcraw.h"
 
@@ -107,6 +108,7 @@ typedef struct {
 
 static uint64_t file_set_pos(FILE *stream, uint64_t offset, int whence)
 {
+    if (mlvAnalysisStopped()) return (uint64_t)-1;
 #if defined(__WIN32)
     return fseeko64(stream, offset, whence);
 #else
@@ -412,13 +414,14 @@ void readMlvAudioData(mlvObject_t * video)
 
         for (uint32_t i = 0; i < video->audios; ++i)
         {
+            if (mlvAnalysisStopped()) { fread_err = 0; break; }
             pthread_mutex_lock(video->main_file_mutex + video->audio_index[i].chunk_num);
 
             /* Go to audio block position */
             file_set_pos(video->file[0], video->audio_index[i].block_offset, SEEK_SET);
 
             /* Read data header */
-            const size_t header_read = fread(&hdr_item, sizeof(mr_item_t), 1, video->file[0]);
+            const size_t header_read = mlvAnalysisRead(&hdr_item, sizeof(mr_item_t), 1, video->file[0]);
             fread_err &= header_read;
             if (header_read != 1u) {
                 pthread_mutex_unlock(video->main_file_mutex + video->audio_index[i].chunk_num);
@@ -455,12 +458,12 @@ void readMlvAudioData(mlvObject_t * video)
             }
 
             /* Read to location of audio */
-            fread_err &= fread(mlv_audio_buffer + mlv_audio_size, hdr_item.size, 1, video->file[0]);
+            fread_err &= mlvAnalysisRead(mlv_audio_buffer + mlv_audio_size, hdr_item.size, 1, video->file[0]);
 
             if (i == 0)
             {
                 mr_audio_metadata_t metadata = {};
-                if (fread(&metadata, sizeof(mr_audio_metadata_t), 1, video->file[0]) == 1)
+                if (mlvAnalysisRead(&metadata, sizeof(mr_audio_metadata_t), 1, video->file[0]) == 1)
                 {
                     if (metadata.item.type == AUDIO_DATA_METADATA) {
                         video->audio_index[i].frame_time = metadata.timestampNs / 1000000;
@@ -482,6 +485,7 @@ void readMlvAudioData(mlvObject_t * video)
     {
         for (uint32_t i = 0; i < video->audios; ++i)
         {
+            if (mlvAnalysisStopped()) { fread_err = 0; break; }
             const uint64_t silence = mlv_audio_buffer
                 ? mlv_audio_silence_before(video, i, audio_sample_size, mlv_audio_buffer_offset) : 0;
             if (silence) memset(mlv_audio_buffer + mlv_audio_buffer_offset, silence_byte, (size_t)silence);
@@ -490,7 +494,7 @@ void readMlvAudioData(mlvObject_t * video)
             /* Go to audio block position */
             file_set_pos(video->file[video->audio_index[i].chunk_num], video->audio_index[i].frame_offset, SEEK_SET);
             /* Read to location of audio */
-            fread_err &= fread(mlv_audio_buffer + mlv_audio_buffer_offset, video->audio_index[i].frame_size, 1, video->file[video->audio_index[i].chunk_num]);
+            fread_err &= mlvAnalysisRead(mlv_audio_buffer + mlv_audio_buffer_offset, video->audio_index[i].frame_size, 1, video->file[video->audio_index[i].chunk_num]);
             pthread_mutex_unlock(video->main_file_mutex + video->audio_index[i].chunk_num);
             /* New audio position */
             mlv_audio_buffer_offset += video->audio_index[i].frame_size;
