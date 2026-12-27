@@ -1,4 +1,5 @@
 #include <cstdint>
+#include "../../src/mlv/analysis_io.h"
 #include <cstdlib>
 
 #include "../../src/mlv_include.h"
@@ -14,6 +15,20 @@ extern "C" {
 #include <cstring>
 
 extern "C" {
+
+static thread_local mlvAnalysisBudget_t analysisBudget{};
+
+int mlvAnalysisStopped(void)
+{
+    return analysisBudget.stop && analysisBudget.stop(analysisBudget.context);
+}
+
+mlvAnalysisBudget_t mlvSwapAnalysisBudget(mlvAnalysisBudget_t next)
+{
+    const auto prior = analysisBudget;
+    analysisBudget = next;
+    return prior;
+}
 
 int llrpDetectFocusDotFixMode(mlvObject_t * video)
 {
@@ -97,6 +112,12 @@ void llrpFreeDarkFrameExtFileName(mlvObject_t * video)
         video->llrawproc->dark_frame_filename = nullptr;
     }
 }
+// Console fixtures provide the in-memory calibration, never open owner media.
+extern "C" int df_init(mlvObject_t * video)
+{
+    return video->llrawproc->dark_frame_data && video->llrawproc->dark_frame_size ? 0 : 1;
+}
+
 int llrpGetDarkFrameMode(mlvObject_t * video) { return video->llrawproc->dark_frame; }
 void llrpSetDarkFrameMode(mlvObject_t * video, int value) { video->llrawproc->dark_frame = value; }
 int llrpGetDarkFrameExtStatus(mlvObject_t * video) { return video->llrawproc->dark_frame_filename ? 1 : 0; }

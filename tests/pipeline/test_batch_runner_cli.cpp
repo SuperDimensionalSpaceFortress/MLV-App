@@ -3377,6 +3377,42 @@ TEST(BatchRunnerCli, RenderFailureRefusesTheFrameThatFailed)
     assertRefusedAt(exportPlainClip(3), 2);
 }
 
+/* r9, the join with PR 1167: its evidence run refuses a failed decode too, with a line of its own. A failed render fails both
+ * checks and gives one report, this one; a frame known to be unreadable is no failed render and gets the evidence line. */
+TEST(BatchRunnerCli, RenderFailureInAnEvidenceRunIsReportedOnce)
+{
+    struct EvidenceScope
+    {
+        const QByteArray before = qgetenv("MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT");
+        EvidenceScope() { qputenv("MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT", "1"); }
+        ~EvidenceScope()
+        {
+            if( before.isNull() ) qunsetenv("MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT");
+            else qputenv("MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT", before);
+        }
+    } evidence;
+    ASSERT_EQ(1, mlvLookAssistEvidenceEnabled());
+    const QString decodeLine = QStringLiteral("[BATCH] ERROR: Frame decode failed at");
+    const QString encodeLine = QStringLiteral("rendered-video encode failed");
+
+    const PlainExport clean = exportPlainClip(0);
+    ASSERT_EQ(0, clean.exitCode);
+    ASSERT_EQ(1, clean.finals);
+    ASSERT_TRUE(clean.log.contains(QStringLiteral("[BATCH] LOOK_ASSIST render "))); /* the evidence run was on */
+
+    const PlainExport failed = exportPlainClip(2);
+    assertRefusedAt(failed, 1);
+    ASSERT_FALSE(failed.log.contains(decodeLine));
+    ASSERT_FALSE(failed.log.contains(encodeLine));
+
+    const PlainExport unreadable = exportPlainClip(0, 1);
+    ASSERT_EQ(4, unreadable.exitCode);
+    ASSERT_EQ(0, unreadable.finals);
+    ASSERT_EQ(0, unreadable.partials);
+    ASSERT_EQ(1, static_cast<int>(unreadable.log.count(decodeLine)));
+    ASSERT_FALSE(unreadable.log.contains(QStringLiteral("RENDER_FRAME_FAILED")));
+}
+
 /* sol r4 blocker 1: another program has the partial open when the failed export removes it, and lets go 300 ms later. The one
  * removal attempt left the file behind; both exits that name the removal (the failure's and the cancel's) try again. */
 TEST(BatchRunnerCli, RenderFailureRemovesAPartialThatIsHeldForAMoment)

@@ -5,6 +5,9 @@
  * so we must include the full header (forward declaration won't work). */
 #include "../../src/mlv_include.h"
 #include "LookAssistAnalysis.h"
+#include "../mlv/analysis_io.h"
+#include <functional>
+#include <utility>
 
 class ReceiptSettings;
 namespace rawlevels { struct Policy; }
@@ -18,6 +21,29 @@ namespace rawlevels { struct Policy; }
 class ReceiptApplier
 {
 public:
+    // Each sampler thread installs its own callback. Keep the earlier budget
+    // active inside nested helpers, and restore it even on an early return.
+    class AnalysisIoScope
+    {
+        std::function<bool()> stop;
+        mlvAnalysisBudget_t previous;
+        static int stopped(const void *ctx)
+        {
+            const auto &scope = *static_cast<const AnalysisIoScope *>(ctx);
+            return (scope.previous.stop && scope.previous.stop(scope.previous.context))
+                || (scope.stop && scope.stop());
+        }
+    public:
+        explicit AnalysisIoScope(std::function<bool()> check)
+            : stop(std::move(check)), previous{}
+        {
+            if (stop) previous = mlvSwapAnalysisBudget({stopped, this});
+        }
+        ~AnalysisIoScope() { if (stop) mlvSwapAnalysisBudget(previous); }
+        AnalysisIoScope(const AnalysisIoScope &) = delete;
+        AnalysisIoScope &operator=(const AnalysisIoScope &) = delete;
+    };
+
     /* Apply all CDNG-relevant receipt settings to the MLV pipeline.
      * receipt is non-const because the GUI logic mutates certain fields
      * (e.g. dualIsoForced, dualIso) during application. */
@@ -26,13 +52,48 @@ public:
      * applyToMlv and ReceiptGradeApplier::applyGrade; idempotent. */
     static void clampToGuiRanges(ReceiptSettings *receipt);
 
+    // Shared only by the opt-in, single-export parity diagnostic.
+    static QString sourceDigest(mlvObject_t *video);
+    static QString rawFingerprint(mlvObject_t *clip);
+    static bool floorRecoveryBlocked(ReceiptSettings &grade);
+    static void applyReceiptExrMode(bool checked, processingObject_t *processing);
+
+    // Preliminary measurements for manual-lens floor recovery use the
+    // receipt's EXR mode. Ordinary receipt application and unrelated looks
+    // retain their original pipeline state, including on failed probes.
+    class RecoveryMeterExr
+    {
+    public:
+        RecoveryMeterExr( processingObject_t *p, bool candidate, bool checked )
+            : stage( candidate ? p : nullptr ), previous( stage ? stage->exr_mode : 0 )
+        {
+            if( stage ) applyReceiptExrMode( checked, stage );
+        }
+        void restore()
+        {
+            if( stage ) stage->exr_mode = previous;
+            stage = nullptr;
+        }
+        ~RecoveryMeterExr() { restore(); }
+        RecoveryMeterExr( const RecoveryMeterExr & ) = delete;
+        RecoveryMeterExr &operator=( const RecoveryMeterExr & ) = delete;
+    private:
+        processingObject_t *stage;
+        int previous;
+    };
+    static QString lookAssistMetadataDigest(const mlvObject_t *clip);
+    static QString lookAssistVideoIndexDigest(const frame_index_t *index, size_t count);
+    static QString frameDigest(const uint16_t *rgb, size_t samples);
+    static QString gradationDigest(const processingObject_t *processing);
+
     /* rawLevels (RAW-LEVELS-AUTO-DETECT-1): when given, the RAW levels are validated and fixed into the receipt by
      * rawlevels::resolveReceiptRawLevels right after the dual-ISO sanitizer (as setSliders does) and logged as
      * "[BATCH] RAW_LEVELS ..."; nullptr = no validation. */
     static void applyToMlv(ReceiptSettings *receipt,
                             mlvObject_t *mlvObject,
                             processingObject_t *processingObject,
-                            const rawlevels::Policy *rawLevels = nullptr);
+                            const rawlevels::Policy *rawLevels = nullptr,
+                            const std::function<bool()> &expired = {});
 
     /* Canonical raw black/white level application from receipt to mlvObject + llrawproc + processingObject
      * (native-range clamp, black/white pair clamp, 16-bit processing bit-depth scaling, DNG level reset).
@@ -61,6 +122,23 @@ public:
                                         uint32_t analysisFrame,
                                         bool masterScenePass = false);
 
+    // Returned only after the final safety pass, including a possible master-scene retry.
+    struct AnalysisResult
+    {
+        lookassist::LookAssistStats raw, balance;
+        lookassist::LookAssistWhiteBalanceBounds bounds;
+        QString scene, wbSource, wbDecision, warning;
+        int baseTemperature = 6000, baseTint = 0;
+        bool processed = false, wbValid = false, autoChroma = false, fallback = false;
+        // Valid only for a fresh, fully measured dynamic cut. Saved keys are not measurements.
+        int measuredFirst = -1, measuredLast = -1, measuredAnchor = -1;
+    };
+    static bool applyHeadlessLookAssist(ReceiptSettings *receipt, mlvObject_t *video,
+                                        processingObject_t *processing, uint32_t frame,
+                                        bool masterScenePass, AnalysisResult *result,
+                                        const QString &evidenceId = QString(),
+                                        const std::function<bool()> &expired = {});
+
     /* Pushes the grade applyHeadlessLookAssist wrote into the receipt (exposure, contrast, pivot, vibrance, shadows,
      * highlights and, when it is not the default, the gradation curve) into the processing object, mapped the way the
      * app's slider handlers map them (MainWindow.cpp on_horizontalSlider*_valueChanged; curve channels Y = 0, R = 1,
@@ -79,9 +157,25 @@ public:
      * only in WB_CUSTOM (DNG sequences), presets mapped to their kelvin, default 6000 K. The ONE
      * decoder: MainWindow::setWhiteBalanceFromMlv calls it, and Look Assist (GUI and headless) uses it
      * as the fallback prior when no neutral patch can be trusted. */
+    static void resolveLookAssistBaselineWhiteBalance(ReceiptSettings *receipt, mlvObject_t *clip);
     static bool asShotWhiteBalanceControls(mlvObject_t *mlvObject,
                                            int *temperature,
                                            int *tint);
+
+    static bool useManualDualIsoAnchor(mlvObject_t *video);
+    static bool manualDaytime(mlvObject_t *video, const lookassist::LookAssistStats &raw);
+    static bool checkMixedLight(lookassist::LookAssistWhiteBalanceRequest &request,
+                                const lookassist::LookAssistStats &meter);
+    // Probe only private processing clones. The caller supplies a copy of the restored receipt.
+    // Empty means no loaded, validated external calibration could be proven.
+    static QByteArray loadedDarkFrameDigest(mlvObject_t *video, bool loadIfNeeded = false);
+    static bool snapshotLiveDarkFrame(ReceiptSettings &copy, mlvObject_t *video, const QString &path);
+    static bool matchesDarkFrame(ReceiptSettings &receipt, mlvObject_t *video);
+    static bool recoverLookAssistFloor(
+        ReceiptSettings &grade, mlvObject_t *video, processingObject_t *processing, int frame,
+        int scale, int width, int height, const lookassist::LookAssistStats &raw,
+        const lookassist::LookAssistStats &meter, const lookassist::LookAssistPostSafetyInput &input,
+        const QString &warning, bool mixedLight, const std::function<bool()> &expired = {});
 
     /* The dual-ISO recovery ISO Look Assist credits against the aperture-bounded EV100: the second ISO llrawproc
      * decoded from the DISO block at clip open (its isoValue is an encoding, not an ISO), and only for a clip whose
@@ -98,7 +192,8 @@ public:
                                              int downscaleFactor,
                                              int cpuCores,
                                              double exposureStops,
-                                             unsigned char *outBuffer);
+                                             unsigned char *outBuffer,
+                                            const std::function<bool()> &expired = {});
 
     /* The display-space exposure meter: the robust (median of three) display-referred statistics of the clip,
      * rendered at 15 / 50 / 85 % of its frames through the cache-free processed-thumbnail primitive with the
@@ -114,7 +209,8 @@ public:
                                        int cpuCores,
                                        lookassist::LookAssistStats *out,
                                        int *validSamples = nullptr,
-                                       const std::function<void(int completed, int total)> &progressCallback = nullptr);
+                                       const std::function<void(int completed, int total)> &progressCallback = nullptr,
+                                       const std::function<bool()> &cancelled = {});
 
     /* The same processed thumbnail at an explicit exposure AND white balance (temperature in K, tint in
      * receipt units), through a private clone: the exposure at the PLANNED stops (the preset's, without the
@@ -133,7 +229,8 @@ public:
                                             int tint,
                                             bool isolated,
                                             unsigned char *outBuffer,
-                                            bool displayLevels = false);
+                                            bool displayLevels = false,
+                                            const std::function<bool()> &expired = {});
 
     /* processedThumbnailAtBalance + analyzeLookAssistThumbnail as the callback the shared white-balance
      * resolution asks about the picture. */
@@ -144,7 +241,8 @@ public:
                                                                      int thumbHeight,
                                                                      int cpuCores,
                                                                      bool isolated,
-                                                                     bool displayLevels = false);
+                                                                     bool displayLevels = false,
+                                            const std::function<bool()> &expired = {});
 
     /* The renderer for a MEASURE-ONLY check (the window-lit verification in both consumers): the isolated,
      * read-only render above, so measuring cannot change any shared processing or low-level raw state. */
@@ -153,7 +251,8 @@ public:
                                                                          int downscaleFactor,
                                                                          int thumbWidth,
                                                                          int thumbHeight,
-                                                                         int cpuCores);
+                                                                         int cpuCores,
+                                            const std::function<bool()> &expired = {});
 
     /* The same measure-only render at the DISPLAY's levels (MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS): the window-lit
      * check's last question, whether the balance it applies is neutral where the display shows the surface
@@ -163,7 +262,8 @@ public:
                                                                                 int downscaleFactor,
                                                                                 int thumbWidth,
                                                                                 int thumbHeight,
-                                                                                int cpuCores);
+                                                                                int cpuCores,
+                                            const std::function<bool()> &expired = {});
 
     /* 8-bit raw-thumbnail white ceiling (85% linear headroom below the thumbnail's actual output white level:
      * HQ Dual-ISO dng output levels when llrpHQDualIso is active, otherwise unscaled RAWI levels). */
