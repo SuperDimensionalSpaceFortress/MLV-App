@@ -3,6 +3,7 @@
 
 #include "../../src/batch/LookAssistAnalysis.h"
 
+#include <QList>
 #include <QString>
 #include <list>
 
@@ -12,10 +13,13 @@ struct LookAssistAnalysisCacheKey
 {
     const void *receiptIdentity = nullptr;
     QString clipFileName;
+    QString sourceIdentity;
     int analysisFrame = 0;
     int dualIsoMode = 0;
     int flavorId = 0;
     bool dynamicEnabled = false;
+    bool recoveryBlocked = false;
+    QList<int> probeInputs;
     int rawLevelsSource = 0;
     int rawBlack = -1;
     int rawWhite = -1;
@@ -34,15 +38,19 @@ struct LookAssistAnalysisCacheKey
     double baselineStretchX = 1.0;
     double baselineStretchY = 1.0;
     QString baselineGradationCurve;
+    QString inputCurve;
 
     bool operator==( const LookAssistAnalysisCacheKey &other ) const
     {
         return receiptIdentity == other.receiptIdentity
             && clipFileName == other.clipFileName
+            && sourceIdentity == other.sourceIdentity
             && analysisFrame == other.analysisFrame
             && dualIsoMode == other.dualIsoMode
             && flavorId == other.flavorId
             && dynamicEnabled == other.dynamicEnabled
+            && recoveryBlocked == other.recoveryBlocked
+            && probeInputs == other.probeInputs
             && rawLevelsSource == other.rawLevelsSource
             && rawBlack == other.rawBlack
             && rawWhite == other.rawWhite
@@ -60,7 +68,8 @@ struct LookAssistAnalysisCacheKey
             && baselineChromaSmooth == other.baselineChromaSmooth
             && baselineStretchX == other.baselineStretchX
             && baselineStretchY == other.baselineStretchY
-            && baselineGradationCurve == other.baselineGradationCurve;
+            && baselineGradationCurve == other.baselineGradationCurve
+            && inputCurve == other.inputCurve;
     }
 };
 
@@ -69,6 +78,7 @@ struct LookAssistAnalysisCacheEntry
     LookAssistAnalysisCacheKey key;
     int representativeFrame = -1;
     bool safetyFallback = false;
+    QString warning;
     QString sceneName;
     int sceneId = 0;
     QString appliedFlavorName;
@@ -86,6 +96,7 @@ struct LookAssistAnalysisCacheEntry
     int chromaSmooth = 0;
     bool chromaSmoothAutoApplied = false;
     QString gradationCurve;
+    QString restoreCurve;
     QString keyframesSerialized;
     LookAssistWhiteBalanceBounds wbBounds;
     int baseTemperature = 6000;
@@ -152,6 +163,10 @@ public:
                 break;
             }
         }
+        // Floor recovery may consult the optional model on each solve.
+        // Evict an older decision for this receipt, but never replay a
+        // fallback across model installation, removal or replacement.
+        if( entry.safetyFallback ) return;
         m_entries.push_front( entry );
         while( static_cast<int>( m_entries.size() ) > m_capacity )
         {

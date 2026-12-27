@@ -354,21 +354,31 @@ bool analysisIsWiredUnconditionally(const QString & body)
     // nothing else sits between the catch and the verdict-guarded push.
     const QString catchHead = QStringLiteral(
         ";}catch(...){freeMlvObject(mlvObject);freeProcessingObject(processingObject);returnrenderedPreEncodeExit(");
-    const QString pushHead = QStringLiteral(");}if(lookAssistApplied){ReceiptApplier::");
+    const QString pushHead = QStringLiteral(");}if(lookAssistApplied){if(!ReceiptApplier::");
+    const int gradeEnd = callEnd(body, grade);
+    if (gradeEnd < 0 || !collapseSpaces(body.mid(gradeEnd)).startsWith(
+        QStringLiteral("){freeMlvObject(mlvObject);freeProcessingObject(processingObject);returnrenderedPreEncodeExit(")))
+        return false;
     const QString afterAnalysis = collapseSpaces(body.mid(lookAssistEnd, grade - lookAssistEnd));
     if (!afterAnalysis.startsWith(catchHead) || !afterAnalysis.endsWith(pushHead)) return false;
     const QString exitArguments = afterAnalysis.mid(catchHead.size(), afterAnalysis.size() - catchHead.size() - pushHead.size());
     if (exitArguments.contains(QLatin1Char(';')) || exitArguments.contains(QLatin1Char('{')) || exitArguments.contains(QLatin1Char('}')))
         return false;
     return collapseSpaces(body.mid(applyEnd, lookAssist - applyEnd))
-               // Only an invalid forced HQ request may stop here. All admitted clips still take the same analysis path.
-               == QStringLiteral(";if(requireForcedHq&&!receiptPrepareForcedHqRender(receipt,mlvObject)){"
+               // Pin the two input checks. All admitted clips take the same analysis path.
+               == QStringLiteral(";if(!ReceiptApplier::matchesDarkFrame(*receipt,mlvObject)){"
+                                 "freeMlvObject(mlvObject);freeProcessingObject(processingObject);"
+                                 "BatchLogger::err(QStringLiteral(\"[BATCH]ERROR:externaldarkframechangedorunavailable.\\n\"));return4;}"
+                                 "if(requireForcedHq&&!receiptPrepareForcedHqRender(receipt,mlvObject)){"
                                  "BatchLogger::err(QStringLiteral(\"[BATCH]ERROR:RENDER_DUAL_ISO_INVALIDclip=%1"
                                  "forcedHQrequiresrawfixesandvalidorautomaticcalibration.\\n\").arg(baseName));"
                                  "freeMlvObject(mlvObject);freeProcessingObject(processingObject);return4;}"
-                                 "BatchRenderCancelScopecancelScope;boollookAssistApplied=false;try{lookAssistApplied=")
+                                 "BatchRenderCancelScopecancelScope;"
+                                 "constboolevidenceMode=mlvLookAssistEvidenceEnabled();"
+                                 "constQStringevidenceId=evidenceMode?QUuid::createUuid().toString(QUuid::Id128):QString();"
+                                 "boollookAssistApplied=false;try{lookAssistApplied=")
         && collapseSpaces(callArguments(body, lookAssist))
-               == QStringLiteral("receipt,mlvObject,processingObject,CdngSequenceExport::lookAssistAnalysisFrameIndex(cutIn,cutIn)");
+               == QStringLiteral("receipt,mlvObject,processingObject,CdngSequenceExport::lookAssistAnalysisFrameIndex(cutIn,cutIn),false,nullptr,evidenceId");
 }
 
 const QString kCancelCheck = QStringLiteral("BatchRenderCancelScope::cancelled()");
@@ -451,6 +461,10 @@ TEST(ExportRenderedLookAssistWiring, RenderedAnalysisIsWiredUnconditionally)
 {
     const QString body = renderedBody();
     ASSERT_TRUE(analysisIsWiredUnconditionally(body));
+    QString unbound = body;
+    unbound.replace(QStringLiteral("false, nullptr, evidenceId"), QStringLiteral("false, nullptr, QString()"));
+    ASSERT_TRUE(unbound != body);
+    ASSERT_FALSE(analysisIsWiredUnconditionally(unbound));
     QString rejectAll = body;
     rejectAll.replace(QStringLiteral("if( requireForcedHq && !receiptPrepareForcedHqRender("),
                       QStringLiteral("if( true || !receiptPrepareForcedHqRender("));
@@ -475,6 +489,10 @@ TEST(ExportRenderedLookAssistWiring, RenderedAnalysisIsWiredUnconditionally)
     zeroAnchor.replace(QStringLiteral("lookAssistAnalysisFrameIndex( cutIn, cutIn )"),
                        QStringLiteral("lookAssistAnalysisFrameIndex( cutIn, cutIn ) * 0u"));
     ASSERT_FALSE(analysisIsWiredUnconditionally(zeroAnchor));
+    QString ignoredCurveFailure = body;
+    ignoredCurveFailure.replace(QStringLiteral("if( !ReceiptApplier::applyLookAssistGradeToProcessing("),
+                                QStringLiteral("if( false && !ReceiptApplier::applyLookAssistGradeToProcessing("));
+    ASSERT_FALSE(analysisIsWiredUnconditionally(ignoredCurveFailure));
     QString deadPush = body;
     deadPush.replace(QStringLiteral("if( lookAssistApplied )"), QStringLiteral("if( lookAssistApplied && false )"));
     ASSERT_FALSE(analysisIsWiredUnconditionally(deadPush));
@@ -539,10 +557,10 @@ TEST(ExportRenderedLookAssistWiring, APreEncodeFailureSamplesTheFlagAfterItsLine
     const QString helper = batchRunnerFunction(QStringLiteral("int renderedPreEncodeExit("));
     ASSERT_FALSE(helper.isEmpty());
     ASSERT_TRUE(preEncodeExitSamplesAroundTheLine(helper));
-    // Every failure exit between the analysis and the frame loop goes through it (six: an analysis exception (r6
+    // Every failure exit between the analysis and the frame loop goes through it (seven: a curve failure, an analysis exception (r6
     // adversary A3), an unsupported receipt grade stage (INAPP-BATCH-SPLIT-B-RUNNER-1 r7), plan, partial reservation or
     // invocation, spawn, buffers).
-    ASSERT_EQ(6, countOccurrences(renderedBody(), QStringLiteral("return renderedPreEncodeExit(")));
+    ASSERT_EQ(7, countOccurrences(renderedBody(), QStringLiteral("return renderedPreEncodeExit(")));
     // The predicate catches the r2 shape (one sample, before the line) and a dead second sample.
     QString oneSample = helper;
     oneSample.replace(QStringLiteral("BatchLogger::err( failureLine );"), QStringLiteral("BatchLogger::err( failureLine ); return failureCode;"));
@@ -773,7 +791,7 @@ QString receiptApplierSource()
 TEST(ExportRenderedLookAssistWiring, MastersPassStartsFromTheEntryLevels)
 {
     const QString source = receiptApplierSource();
-    const QString tail = QStringLiteral("return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true );");
+    const QString tail = QStringLiteral("return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true, result, evidenceId, expired );");
     ASSERT_EQ(1, countOccurrences(source, tail));
     const int tailAt = source.indexOf(tail);
     const int state = source.lastIndexOf(QStringLiteral("daylight_fallback_state"), tailAt);
