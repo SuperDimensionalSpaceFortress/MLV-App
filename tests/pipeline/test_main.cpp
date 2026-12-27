@@ -349,6 +349,8 @@ static int run_all_with_playback_path_reset(int * selected)
 int renderFailureEncoderStandIn(int argc, char ** argv);
 // The only tests this run may execute, when the test that started it says so in that mark, else "".
 std::string renderFailureFilterFromTheParentTest();
+// The exit code of such a narrowed run when its tests pass: it never ends with 0, so only the parent test takes it for a pass.
+extern const int renderFailureNarrowedRunPassed;
 
 int main(int argc, char ** argv)
 {
@@ -472,5 +474,8 @@ int main(int argc, char ** argv)
         }
     }
 
-    return failed == 0 ? 0 : 1;
+    if (failed != 0) {
+        return 1;
+    }
+    return parent_filter.empty() ? 0 : renderFailureNarrowedRunPassed;
 }

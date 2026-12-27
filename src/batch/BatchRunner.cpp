@@ -181,13 +181,14 @@ const qint64 kPartialRemovalStepMs = 50;
  * RENDER-DEBAYER-FAILURE-BLACK-FRAME-1 (sol r4): on Windows a program that has the file open without delete sharing (a virus
  * scanner) makes the removal fail for as long as it does, usually a moment. So a failed removal is tried again every 50 ms.
  * The first try does not wait and has no condition. The clock is read after every failed try and again after every wait, and
- * once it says that 2 s have passed since the first try, no further removal starts (sol r5: a wait can end late). It is read in
- * whole milliseconds, rounded down, so the difference of two readings is less than 1 ms off: stopping at the bound itself never
- * starts a removal after it, and may give up up to 1 ms early (sol r6). So the last try is aimed at 1 ms before the bound. A
- * removal or an existence check that is already running then cannot be interrupted and finishes. The path is looked at once more
- * before the warning, also after the bound: the program that held the file may have removed it during the last wait. Accepted
- * limit: a file that another program puts at this path between two tries, after it moved this run's own partial away, is removed
- * like the partial. */
+ * once a reading says that 2 s have passed since the first try, no further removal is tried (sol r5: a wait can end late). A try
+ * that follows an earlier reading may begin later than that, by the time the machine needs between the two statements (sol r7).
+ * The clock is read in whole milliseconds, rounded down, so the difference of two readings is less than 1 ms off, and the loop
+ * stops at the bound itself (sol r6). The last try is aimed at 1 ms before it. Accepted limit: a file that is let go in the last
+ * step before the bound can stay behind, and is then named in the RENDER_PARTIAL_KEPT line. A removal or an existence check that
+ * is already running cannot be interrupted and finishes. The path is looked at once more before the warning, also after the
+ * bound: the program that held the file may have removed it during the last wait. Accepted limit: a file that another program
+ * puts at this path between two tries, after it moved this run's own partial away, is removed like the partial. */
 QString removeRenderedPartial(const QString &partialPath, bool stalePartialRemoved = false)
 {
     if( partialPath.isEmpty() ) return QString();

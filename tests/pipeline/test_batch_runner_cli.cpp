@@ -2755,6 +2755,11 @@ static bool readEncoderMark(EncoderMark *mark)
     return mark->width > 0 && mark->width <= 8192 && mark->height > 0 && mark->height <= 8192 && mark->fps > 0 && mark->startedBy > 0;
 }
 
+/* The exit code of a run that a mark narrowed when its tests pass: it never ends with 0, so only the parent test takes it for a pass
+ * and a CI shard whose mark names its parent by chance is red (sol r7 blocker 2). Nothing else in this program ends with 90. */
+extern const int renderFailureNarrowedRunPassed;
+const int renderFailureNarrowedRunPassed = 90;
+
 /* Called in test_main.cpp's main(): the only tests this run may execute when the test that started it said so in its mark, else "".
  * Nothing else in the environment narrows a test run: a GTEST_FILTER left in a shell or a CI job is not read (sol r6 blocker 4). */
 std::string renderFailureFilterFromTheParentTest()
@@ -3012,7 +3017,8 @@ int standInAnswerTo(const QStringList &arguments)
     return renderFailureEncoderStandIn(static_cast<int>(words.size()), argv.data());
 }
 
-/* This executable started again, in an empty folder and with nothing to read. mark: the stand-in's variable, not set when null. */
+/* This executable started again, in an empty folder and with nothing to read. mark: the stand-in's variable, not set when null.
+ * noTemp: its folder for temporary files does not exist, so every test that needs one fails. */
 struct ChildRun
 {
     int exitCode = -1;
@@ -3021,7 +3027,7 @@ struct ChildRun
     int files = 0;      /* in its folder, afterwards */
 };
 
-ChildRun runChild(const QString &mark, const QString &gtestFilter, const QStringList &arguments)
+ChildRun runChild(const QString &mark, const QString &gtestFilter, const QStringList &arguments, bool noTemp = false)
 {
     ChildRun run;
     QTemporaryDir cwd;
@@ -3031,6 +3037,9 @@ ChildRun runChild(const QString &mark, const QString &gtestFilter, const QString
     env.remove(QStringLiteral("GTEST_FILTER"));
     if( !mark.isNull() ) env.insert(QString::fromLatin1(kEncoderStandInVar), mark);
     if( !gtestFilter.isNull() ) env.insert(QStringLiteral("GTEST_FILTER"), gtestFilter);
+    if( noTemp )
+        for( const char *name : { "TMP", "TEMP", "TMPDIR" } )
+            env.insert(QString::fromLatin1(name), QDir::toNativeSeparators(QDir(cwd.path()).filePath(QStringLiteral("none"))));
     QProcess child;
     child.setProcessEnvironment(env);
     child.setWorkingDirectory(cwd.path());
@@ -3127,17 +3136,33 @@ struct FakeRemoval
 FakeRemoval *s_fakeRemoval = nullptr;
 
 /* The same clock in tenths of a millisecond; the product reads whole ones, rounded down, as QElapsedTimer gives them. A try takes no
- * time, the first wait ends at wakeAt, every later one on time, and the file is let go at releaseAt. */
+ * time, but starts gap after the reading before it. The first wait ends at wakeAt, every later one on time, and the file is let go at
+ * releaseAt. */
 struct FakeRemovalInTenths
 {
     qint64 now = 0;
     qint64 wakeAt = 0;
     qint64 releaseAt = 0;
-    qint64 lastTryAt = 0;
+    qint64 gap = 0;
+    qint64 firstReading = 0; /* as the product got it, and so is guardReading */
+    qint64 guardReading = 0; /* the first one, or one after a wait: the loop tries next, or stops */
+    qint64 guardAt = 0;      /* the true time of that reading */
+    qint64 triedAfter = 0;   /* guardAt of the last try */
+    int triesAfterBound = 0; /* tries that follow a reading of 2000 ms or more */
     int clockReads = 0;
     int waits = 0;
     bool waited = false; /* since the last read */
     RemovalBlock block;
+    void advanceTo(qint64 at)
+    {
+        now = at;
+        if( now >= releaseAt ) block.release();
+    }
+    void tried()
+    {
+        triedAfter = guardAt;
+        if( guardReading - firstReading >= 2000 ) ++triesAfterBound;
+    }
 };
 FakeRemovalInTenths *s_fakeTenths = nullptr;
 
@@ -3403,8 +3428,9 @@ TEST(BatchRunnerCli, RenderFailureNamesAPartialThatStaysHeld)
 }
 
 /* TIMING_SWEEP: the removal alone, over how long the file is held (0 to 2500 ms and for good), how long one try takes, and how
- * late a wait ends (sol r5: asked for 1 ms at 1999 ms, awake at 2015 ms). No try starts later than 2000 ms after the first: the
- * loop does not know when the file is let go, so a try after the bound would remove the file that is let go at 2001 ms. */
+ * late a wait ends (sol r5: asked for 1 ms at 1999 ms, awake at 2015 ms). Here a try starts at the reading before it, so none starts
+ * later than 2000 ms after the first: the loop does not know when the file is let go, so a try after the bound would remove the file
+ * that is let go at 2001 ms. */
 TEST(BatchRunnerCli, PartialRemovalKeepsItsBound)
 {
     if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
@@ -3468,7 +3494,9 @@ TEST(BatchRunnerCli, PartialRemovalKeepsItsBound)
 
 /* TIMING_SWEEP, sol r6 blocker 1: started at 100000.1 ms and awake at 102000.8 ms, the clock reads 100000 and 102000, and a removal
  * started 0.7 ms after the bound. Here in 0.1 ms steps: where in its millisecond the first try starts, when the file is let go, and
- * when the wait ends. No try starts after 2000.0 ms of true time, and a wait that ends 1 ms or more before that is followed by one. */
+ * when the wait ends. And, on a coarser grid of the first two, the time between a reading and the try after it, 0 to 5 ms (sol r7): no
+ * program can close that gap, so a try may start later than the bound by it. The promise is about the readings: no try follows one of
+ * 2000 ms or more, a wait that ends 1 ms or more before the bound is followed by one, and a kept file is named, once. */
 TEST(BatchRunnerCli, PartialRemovalKeepsItsBoundBetweenTwoMilliseconds)
 {
     if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
@@ -3477,65 +3505,87 @@ TEST(BatchRunnerCli, PartialRemovalKeepsItsBoundBetweenTwoMilliseconds)
     ASSERT_TRUE(dir.isValid());
     const QString folder = QDir(dir.path()).filePath(QStringLiteral("out"));
     ASSERT_TRUE(QDir().mkpath(folder));
-    const QString path = QDir(folder).filePath(QStringLiteral("held.mlvapp-partial-1-1.mp4"));
-    BatchCliScope log(QDir(dir.path()).filePath(QStringLiteral("tenths.log")));
+    const QString logPath = QDir(dir.path()).filePath(QStringLiteral("tenths.log"));
     struct ClockScope
     {
         BatchRunner::PartialRemovalClock clock;
         ClockScope()
         {
             clock.nowMs = []() -> qint64 {
-                if( s_fakeTenths->clockReads++ > 0 && !s_fakeTenths->waited ) s_fakeTenths->lastTryAt = s_fakeTenths->now;
-                s_fakeTenths->waited = false;
-                return s_fakeTenths->now / 10;
+                FakeRemovalInTenths &f = *s_fakeTenths;
+                const qint64 reading = f.now / 10;
+                const bool first = f.clockReads++ == 0;
+                if( first ) f.firstReading = reading;
+                if( first || f.waited )
+                {
+                    f.guardReading = reading;
+                    f.guardAt = f.now;
+                    f.advanceTo(f.now + f.gap);
+                }
+                else f.tried(); /* this reading follows a try that failed */
+                f.waited = false;
+                return reading;
             };
             clock.sleepMs = [](int ms) {
                 s_fakeTenths->waited = true;
-                s_fakeTenths->now = s_fakeTenths->waits++ == 0 ? s_fakeTenths->wakeAt : s_fakeTenths->now + ms * 10;
-                if( s_fakeTenths->now >= s_fakeTenths->releaseAt ) s_fakeTenths->block.release();
+                s_fakeTenths->advanceTo(s_fakeTenths->waits++ == 0 ? s_fakeTenths->wakeAt : s_fakeTenths->now + ms * 10);
             };
             BatchRunner::setPartialRemovalClockForTests(&clock);
         }
         ~ClockScope() { BatchRunner::setPartialRemovalClockForTests(nullptr); }
     };
-    int points = 0, removedPoints = 0, wrong = 0, afterBound = 0, gaveUpEarly = 0;
-    for( qint64 start = 1000000; start < 1000010; ++start )
-    for( qint64 release = bound - 10; release <= bound + 10; ++release )
-    for( qint64 wake = bound - 20; wake <= bound + 10; ++wake )
+    QStringList keptNames, goneNames;
+    int points = 0, wrong = 0, afterBound = 0, gaveUpEarly = 0, beganLater = 0;
     {
-        QFile f(path);
-        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
-        f.close();
-        FakeRemovalInTenths removal;
-        removal.now = start;
-        removal.lastTryAt = start;
-        removal.wakeAt = start + wake;
-        removal.releaseAt = start + release;
-        ASSERT_TRUE(removal.block.hold(path));
-        s_fakeTenths = &removal;
-        QString answer;
+        BatchCliScope log(logPath);
+        for( qint64 gap = 0; gap <= 50; gap += 10 )
+        for( qint64 start = 1000000; start < 1000010; start += gap == 0 ? 1 : 3 )
+        for( qint64 release = bound - 10; release <= bound + gap + 10; release += gap == 0 ? 1 : 10 )
+        for( qint64 wake = bound - 20; wake <= bound + 10; ++wake )
         {
-            ClockScope clock;
-            answer = BatchRunner::removeRenderedPartialForTests(path);
+            const QString name = QStringLiteral("held-%1.mlvapp-partial-1-1.mp4").arg(points);
+            const QString path = QDir(folder).filePath(name);
+            QFile f(path);
+            ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+            f.close();
+            FakeRemovalInTenths removal;
+            removal.now = start;
+            removal.wakeAt = start + wake;
+            removal.releaseAt = start + release;
+            removal.gap = gap;
+            ASSERT_TRUE(removal.block.hold(path));
+            s_fakeTenths = &removal;
+            QString answer;
+            {
+                ClockScope clock;
+                answer = BatchRunner::removeRenderedPartialForTests(path);
+            }
+            s_fakeTenths = nullptr;
+            const bool gone = !QFileInfo::exists(path);
+            if( gone ) removal.tried(); /* the try that removed it; the clock is not read after it */
+            const bool late = removal.triesAfterBound > 0;
+            const bool early = wake <= bound - 10 && removal.triedAfter - start < wake;
+            if( late ) ++afterBound;
+            if( early ) ++gaveUpEarly;
+            if( !late && removal.triedAfter + gap - start > bound ) ++beganLater; /* what the gap allows */
+            if( late || early || (gone ? answer != path : !answer.isEmpty()) ) ++wrong;
+            (gone ? goneNames : keptNames) << name;
+            ++points;
+            removal.block.release();
+            ASSERT_TRUE(gone || QFile::remove(path));
         }
-        s_fakeTenths = nullptr;
-        const bool gone = !QFileInfo::exists(path);
-        if( gone ) removal.lastTryAt = removal.now; /* the try that removed it; the clock is not read after it */
-        const bool late = removal.lastTryAt - start > bound;
-        const bool early = wake <= bound - 10 && removal.lastTryAt - start < wake;
-        if( late ) ++afterBound;
-        if( early ) ++gaveUpEarly;
-        if( late || early || (gone ? answer != path : !answer.isEmpty()) ) ++wrong;
-        if( gone ) ++removedPoints;
-        ++points;
-        removal.block.release();
-        ASSERT_TRUE(gone || QFile::remove(path));
     }
-    std::printf("[RENDER-FAILURE] removal sweep in 0.1 ms: points=%d removed=%d wrong=%d tries_after_bound=%d gave_up_early=%d\n", points,
-                removedPoints, wrong, afterBound, gaveUpEarly);
-    ASSERT_EQ(6510, points);
-    ASSERT_TRUE(removedPoints > 0);
+    QStringList named;
+    for( const QString &line : linesStartingWith(readText(logPath), QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path=")) )
+        named << line.section(QLatin1Char('/'), -1).section(QLatin1Char(' '), 0, 0);
+    const bool namedOnce = named == keptNames; /* every kept file, once, in this order, and no other */
+    std::printf("[RENDER-FAILURE] removal sweep in 0.1 ms: points=%d removed=%d wrong=%d tries_after_bound=%d gave_up_early=%d "
+                "began_later_by_the_gap=%d kept=%d kept_lines=%d named_once=%d\n", points, static_cast<int>(goneNames.size()), wrong,
+                afterBound, gaveUpEarly, beganLater, static_cast<int>(keptNames.size()), static_cast<int>(named.size()), namedOnce ? 1 : 0);
+    ASSERT_EQ(10230, points);
+    ASSERT_TRUE(!goneNames.isEmpty() && !keptNames.isEmpty() && beganLater > 0);
     ASSERT_EQ(0, wrong);
+    ASSERT_TRUE(namedOnce);
 }
 
 /* sol r6 blocker 2: seen at 1999 ms, removed by its holder at 2001 ms, awake at 2015 ms, and the log said the file was kept. What the
@@ -3712,7 +3762,7 @@ TEST(BatchRunnerCli, OnlyAnEncoderCallMakesTheStandIn)
         const QByteArray output = child.readAll();
         const bool ran = output.contains("[PASS] " + quick.toUtf8()) && output.count("[PASS] ") == 1;
         const int files = static_cast<int>(QDir(cwd.path()).entryList(QDir::Files | QDir::Hidden).size());
-        const bool right = row.testRun ? ran && child.exitCode() == 0 && files == 0
+        const bool right = row.testRun ? ran && child.exitCode() == renderFailureNarrowedRunPassed && files == 0
                                        : !ran && child.exitCode() == 1 && output.contains(QByteArray(row.size) + " [SAR 1:1");
         std::printf("[RENDER-FAILURE] own mark %s args=[%s]: exit=%d ran=%d files=%d right=%d\n", row.size,
                     row.arguments.join(QLatin1Char(' ')).toUtf8().constData(), child.exitCode(), ran ? 1 : 0, files, right ? 1 : 0);
@@ -3790,7 +3840,8 @@ TEST(BatchRunnerCli, AGtestArgumentAlwaysMeansATestRun)
 }
 
 /* sol r6 blocker 4 and fable r6: what a child may run stands in the mark of the test that started it, and nowhere else. GTEST_FILTER
- * names no test in every row and changes nothing. A run that the mark narrowed says so, and fails when it leaves no test. */
+ * names no test in every row and changes nothing. A run that the mark narrowed says so, never ends with 0 (sol r7 blocker 2: a mark
+ * that names the parent by chance left a CI shard green with a test missing), and fails when it leaves no test. */
 TEST(BatchRunnerCli, OnlyTheMarkOfTheParentNarrowsATestRun)
 {
     const QString quick = QString::fromLatin1(kQuickTest);
@@ -3806,6 +3857,9 @@ TEST(BatchRunnerCli, OnlyTheMarkOfTheParentNarrowsATestRun)
         { "foreign parent, process 1", QStringLiteral("48x40@25:1/") + quick, false, {} },
         { "foreign parent, one further up", QStringLiteral("48x40@25:%1/").arg(parentProcessId()) + quick, false, {} },
         { "right parent, no filter", own, false, {} },
+        { "sol r7: right parent, all but one test", own + QStringLiteral("/*-") + other, true, { quick } },
+        { "the same, no process id", QStringLiteral("48x40@25/*-") + other, false, {} },
+        { "the same, foreign parent", QStringLiteral("48x40@25:1/*-") + other, false, {} },
         { "right parent, one test", own + QStringLiteral("/") + quick, true, { quick } },
         { "right parent, both tests", own + QStringLiteral("/") + quick + QStringLiteral(":") + other, true, { quick, other } },
         { "right parent, no such test", own + QStringLiteral("/") + QString::fromLatin1(kNoSuchTest), true, {} },
@@ -3824,11 +3878,25 @@ TEST(BatchRunnerCli, OnlyTheMarkOfTheParentNarrowsATestRun)
             ran.sort();
             expected.sort();
             const bool saysSo = run.output.count("[NARROWED] ") == 1;
-            const bool right = ran == expected && saysSo == row.narrows && run.exitCode == (expected.isEmpty() ? 6 : 0) && run.files == 0;
+            const int passed = row.narrows ? renderFailureNarrowedRunPassed : 0;
+            const bool right = ran == expected && saysSo == row.narrows && run.exitCode == (expected.isEmpty() ? 6 : passed) && run.files == 0;
             std::printf("[RENDER-FAILURE] selector of %d, %s: exit=%d ran=%d of %d says_so=%d right=%d\n", static_cast<int>(selected.size()),
                         row.what, run.exitCode, static_cast<int>(ran.size()), static_cast<int>(expected.size()), saysSo ? 1 : 0, right ? 1 : 0);
             if( !right ) ++wrong;
         }
+    }
+    ASSERT_EQ(0, wrong);
+
+    /* A failed test keeps 1, narrowed or not, alone or beside one that passes: other needs a temporary folder, quick does not. */
+    for( const QString &filter : { QString(), QStringLiteral("/") + other, QStringLiteral("/") + quick + QStringLiteral(":") + other } )
+    {
+        const ChildRun run = runChild(own + filter, QString(), QStringList(QStringLiteral("--gtest_filter=") + quick + QLatin1Char(':') + other), true);
+        const bool quickRuns = filter != QStringLiteral("/") + other;
+        const bool right = run.exitCode == 1 && run.output.contains("[FAIL] " + other.toLatin1()) &&
+                           run.passed == (quickRuns ? QStringList(quick) : QStringList());
+        std::printf("[RENDER-FAILURE] one test fails, mark filter [%s]: exit=%d passed=%d right=%d\n", filter.toUtf8().constData(),
+                    run.exitCode, static_cast<int>(run.passed.size()), right ? 1 : 0);
+        if( !right ) ++wrong;
     }
     ASSERT_EQ(0, wrong);
 }
