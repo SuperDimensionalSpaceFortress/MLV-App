@@ -240,7 +240,13 @@ PREFETCH_PAUSE_SECONDS = 15
 PREFETCH_TRIES = 3
 # r10: the same limit as a checkout. With 20 minutes a fetch that worked for 200 s, failed by itself and
 # then took 1015 s was cut, although it got through on master.
+# r13: this describes the step limit alone. One run of the script now has a limit of 600 s, so that path is
+# cut again, by the limit of its run.
 PREFETCH_STEP_MINUTES = CHECKOUT_STEP_MINUTES
+# r13: all three tries stand in one run, a child process of the step's script, and there are at most two.
+# Job 161314054012 stood in the step for its 25 minutes and printed nothing.
+PREFETCH_RUN_SECONDS = 600
+PREFETCH_RUNS = 2
 # Allowances, not settings of the script: one look at the tree, and evidence plus stop and clean-up.
 PREFETCH_LOOK_SECONDS = 1
 PREFETCH_EVIDENCE_SECONDS = 30
@@ -258,10 +264,11 @@ PREFETCH_ENV = {
     "PREFETCH_STALL_SECONDS": PREFETCH_STALL_SECONDS,
     "PREFETCH_POLL_SECONDS": PREFETCH_POLL_SECONDS,
     "PREFETCH_PAUSE_SECONDS": PREFETCH_PAUSE_SECONDS,
+    "PREFETCH_RUN_SECONDS": PREFETCH_RUN_SECONDS,
 }
 # r8: the text of the step, from its name to the end of `run`, with LF line ends. One edit of all seven
 # copies would pass a comparison of the copies.
-PREFETCH_STEP_SHA256 = "5cd2f6d8c2f6f967500eb3aff55e751286ea6995db98865ad0b5bf12bd574c81"
+PREFETCH_STEP_SHA256 = "90eda568208f3250213b99b0b3a1bbbeb4866012bca7477bc647cb15cb5762b5"
 
 # r8: the inputs of every checkout step that the guard covers, by workflow and job. Another `ref`
 # tests another commit than the one the job reports on.
@@ -325,6 +332,12 @@ def prefetch_script(workflow_text: str) -> str:
     """The run body of the first job's prefetch step as YAML reads it, or "" when there is none."""
     found = prefetch_steps(workflow_text).get(PREFETCH_JOBS[0])
     return textwrap.dedent(found[0].split("\n        run: |\n", 1)[1]) if found else ""
+
+
+def prefetch_parent(script: str) -> str:
+    """The part of the script that starts and bounds the runs, without its `if`, or "" when there is none."""
+    found = re.search(r"(?ms)^if \(\$args\[0\] -ne 'run'\) \{\n(.*?)^\}\n", script)
+    return found.group(1) if found else ""
 
 
 # r7: the step in its one accepted form. It has exactly these keys and settings, so the same `if` or
@@ -3618,6 +3631,7 @@ class RepoHygieneTests(unittest.TestCase):
                 self.assertIn(reason, "\n".join(problems))
 
     def test_the_prefetch_step_limit_holds_one_cut_and_the_slowest_good_checkout(self) -> None:
+        # r13: the step limit alone. A good fetch of 1015 s no longer gets through: one run has 600 s.
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
         self.assertTrue(prefetch_script(workflow))
         cut = prefetch_cut_seconds()
@@ -3646,6 +3660,8 @@ class RepoHygieneTests(unittest.TestCase):
     def test_the_prefetch_step_limit_holds_a_fetch_that_fails_and_is_tried_again(self) -> None:
         # r10. No stall: a lost try works, ends by itself with an error, and the next one starts. What the
         # checkout action got through on master must get through here.
+        # r13: that holds for the step limit alone. A run that is over its 600 s is stopped, so a path that
+        # needs more than that in all is cut, the one with 200 s and 1015 s among them.
         limit = PREFETCH_STEP_MINUTES * 60
 
         def here(lost: tuple[int, ...], good: int) -> int:
@@ -4227,6 +4243,311 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertEqual([number for number, _ in fetched], ["1"], output)
             self.assertGreater(int(fetched[0][1]), 3 * 3, "the fetch must outlast three stall windows")
             self.assert_prefetched(root, workspace)
+
+    def test_the_two_prefetch_runs_fit_into_the_step_limit(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+        parent = prefetch_parent(prefetch_script(workflow))
+        self.assertTrue(parent, "the script has no part that bounds a run")
+        numbers = [
+            re.findall(pattern, parent)
+            for pattern in (r"\$most = (\d+)\n", r"\$clear\.WaitForExit\((\d+)\)", r"\$run\.WaitForExit\((\d+)\)", r"in (1, 2)\) \{\n")
+        ]
+        self.assertEqual(numbers, [["600"], ["60000"], ["10000"], ["1, 2"]])
+        most, clear, end = int(numbers[0][0]), int(numbers[1][0]) // 1000, int(numbers[2][0]) // 1000
+        self.assertEqual(most, PREFETCH_RUN_SECONDS)
+        self.assertEqual(PREFETCH_RUNS * (most + clear + end), 1340)
+        self.assertLess(PREFETCH_RUNS * (most + clear + end), PREFETCH_STEP_MINUTES * 60)
+        # Three tries that stall at their start end inside one run, so its own judgement comes first.
+        stalled = PREFETCH_TRIES * prefetch_cut_seconds() + (PREFETCH_TRIES - 1) * PREFETCH_PAUSE_SECONDS
+        self.assertEqual(stalled, 543)
+        self.assertGreater(most, stalled)
+        # What can hang stands in the children, never in the parent.
+        code = re.sub(r"(?m)^ *#.*\n", "", parent)
+        self.assertNotRegex(code, r"(?i)Get-Process|Get-ChildItem|Get-Item|Get-Content|Remove-Item|Test-Path|\bgit\b|Kill\([^)]")
+        for value in ("9999", "0"):
+            retuned = workflow.replace('PREFETCH_RUN_SECONDS: "600"', f'PREFETCH_RUN_SECONDS: "{value}"')
+            self.assertIn("has other keys", "\n".join(prefetch_wiring_problems(retuned)))
+
+    def test_the_prefetch_parent_stops_a_run_at_its_limit_and_starts_at_most_one_more(self) -> None:
+        # The parent's own text on a fake clock. The first plan is run 1, the second one run 2: how long it
+        # lasts, its exit code, how long `clear` takes, its exit code, and when the run dies after `clear` began.
+        script = prefetch_script((ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8"))
+        parent = prefetch_parent(script)
+        self.assertTrue(parent, "the script has no part that bounds a run")
+        broken = {
+            "right": ("", ""),
+            "no look at a run that survives": (" -or -not $run.WaitForExit(10000)", ""),
+            "no look at the code of clear": (" -or $clear.ExitCode -ne 0", ""),
+            "a longer wait for clear": ("WaitForExit(60000)", "WaitForExit(61000)"),
+            "a run that failed is repeated": ("if ($run.HasExited) {", "if ($run.HasExited -and $run.ExitCode -eq 0) {"),
+            "its code is not read": ("if ($run.ExitCode -ne 0)", "if ($false)"),
+            "no line for more than 60 s": ("[Math]::Min($left, 60)", "$left"),
+            "a wait of 0": ("$left -le 0 -or ", ""),
+            "a third run": ("in 1, 2)", "in 1, 2, 3)"),
+            "a run that is left alive": ("$p.Kill()", "$null"),
+        }
+        for old, _ in list(broken.values())[1:]:
+            self.assertEqual(parent.count(old), 1, old)
+        bodies = "\n".join(f"'{name}' = {{\n{parent.replace(*change) if change[0] else parent}}}" for name, change in broken.items())
+        stand_ins = """
+            $ErrorActionPreference = 'Stop'
+            $never = [double]::PositiveInfinity
+            class Child {
+              static [double]$Now = 0
+              [int]$Id; [int]$Handle = 1; [string]$Part; [double]$EndsAt; [int]$ExitCode; [bool]$Stubborn; [int]$Kills
+              [bool]WaitForExit([int]$Ms) {
+                if ($Ms -le 0) { throw "a wait of $Ms ms" }
+                [Child]::Now = [Math]::Max([Child]::Now, [Math]::Min([Child]::Now + $Ms / 1000, $this.EndsAt))
+                return $this.EndsAt -le [Child]::Now
+              }
+              [void]Kill() { $this.Kills++; if ($this.Stubborn) { throw 'not allowed' } }
+            }
+            Update-TypeData -TypeName Child -MemberType ScriptProperty -MemberName HasExited -Value { $this.EndsAt -le [Child]::Now }
+            $clock = [pscustomobject]@{ Zero = 0.0 }
+            $clock | Add-Member ScriptMethod Restart { $this.Zero = [Child]::Now }
+            $clock | Add-Member ScriptProperty Elapsed { [timespan]::FromSeconds([Child]::Now - $this.Zero) }
+            $form = '^-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "\\$ErrorActionPreference = ''Stop''; ' +
+              '\\$PSNativeCommandUseErrorActionPreference = \\$true; \\. ''' + [regex]::Escape($PSCommandPath) + ''' (?<part>run|clear) ?(?<id>[0-9]*)"$'
+            function Start-Process([string]$FilePath, [string]$ArgumentList, [switch]$NoNewWindow, [switch]$PassThru) {
+              if ($FilePath -ne 'pwsh' -or $ArgumentList -notmatch $form -or -not $NoNewWindow -or -not $PassThru) { throw "started $FilePath $ArgumentList" }
+              $child = [Child]@{ Id = 100 + $children.Count; Part = $Matches.part }
+              $runs = @($children | Where-Object Part -eq 'run')
+              if ($child.Part -eq 'run') {
+                if (@($children | Where-Object HasExited -eq $false).Count) { throw 'a run beside a live process' }
+                if ($runs.Count -ge 2) { throw 'a third run' }
+                $p = $plan[$runs.Count]
+                $child.EndsAt = [Child]::Now + $p[0]; $child.ExitCode = $p[1]; $child.Stubborn = $p[4] -eq $never
+              } else {
+                $p = $plan[$runs.Count - 1]; $run = $runs[-1]
+                if ([int]$Matches.id -ne $run.Id) { throw "clears $($Matches.id), not $($run.Id)" }
+                $child.EndsAt = [Child]::Now + $p[2]; $child.ExitCode = $p[3]
+                $run.EndsAt = [Math]::Min($run.EndsAt, [Child]::Now + $p[4])
+              }
+              $children.Add($child)
+              return $child
+            }
+            function Write-Host([string]$Text) { $said.Add(@([Child]::Now, $Text)) }
+            $parents = [ordered]@{
+            BODY
+            }
+            function Test-Point([scriptblock]$Parent, [double]$Most, $Plan) {
+              # What the rules want, from the plan alone.
+              $want = 'both runs over'; $started = 0
+              foreach ($p in $Plan) {
+                $started++
+                if ($p[0] -le $Most) { $want = "ended $($p[1])"; break }
+                $dead = [Math]::Min($p[0] - $Most, $p[4])
+                if ($p[2] -gt 60 -or $p[3] -ne 0 -or $dead -gt $p[2] + 10) { $want = 'not cleared'; break }
+              }
+              $env:PREFETCH_RUN_SECONDS = "$Most"
+              $children = [System.Collections.Generic.List[object]]::new(); $said = [System.Collections.Generic.List[object]]::new()
+              [Child]::Now = 0
+              try { $null = & $Parent; $got = 'ended 0' } catch {
+                $got = switch -Regex ("$_") {
+                  'run [12] ended with code ([0-9]+)$' { "ended $($Matches[1])" }
+                  'run [12] was not stopped and cleared$' { 'not cleared' }
+                  'both runs went over their limit' { 'both runs over' }
+                  default { $_ }
+                }
+              }
+              if ($got -ne $want) { return "got $got, want $want" }
+              if (@($children | Where-Object Part -eq 'run').Count -ne $started) { return 'another number of runs' }
+              if ([Child]::Now -gt 2 * ($Most + 70) + 0.01) { return "took $([Child]::Now) s" }
+              # At most 60 s between two lines while a run lasts; none is due while `clear` works.
+              for ($i = 0; $i -lt $said.Count; $i++) {
+                $next = if ($i + 1 -lt $said.Count) { $said[$i + 1][0] } else { [Child]::Now }
+                if ($said[$i][1] -notmatch 'is stopped$' -and $next - $said[$i][0] -gt 60.01) { return "no line for $($next - $said[$i][0]) s" }
+              }
+              $last = @($children | Select-Object -Last 2)
+              if ($got -eq 'not cleared' -and (($last.Kills -join ',') -ne '1,1')) { return "killed $($last.Kills -join ',')" }
+            }
+            $good = @(1.0, 0, 0.5, 0, 0.0)
+            $points = foreach ($most in 3, 60, 61, 600) {
+              # It ends by itself, up to its limit.
+              foreach ($lasts in @(0.5, 59.5, 60, 60.5, ($most / 2), ($most - 0.5), $most | Where-Object { $_ -le $most } | Sort-Object -Unique)) { foreach ($code in 0, 1, 137) {
+                , @($most, @(@($lasts, $code, 0.5, 0, 0.0), $good))
+                , @($most, @(@($never, 0, 0.5, 0, 0.0), @($lasts, $code, 0.5, 0, 0.0)))
+              } }
+              # It goes over its limit.
+              foreach ($lasts in ($most + 0.5), $never) { foreach ($clear in 0.5, 59.5, 60, 60.5, $never) { foreach ($code in 0, 1) {
+                foreach ($dies in 0, 5, 10.5, 69.5, 70, 70.5, $never) {
+                  $over = @($lasts, 0, $clear, $code, $dies)
+                  , @($most, @($over, $good))
+                  , @($most, @(@($never, 0, 0.5, 0, 0.0), $over))
+                }
+              } } }
+            }
+            foreach ($name in $parents.Keys) {
+              $wrong = [System.Collections.Generic.List[string]]::new(); $seen = 0
+              foreach ($point in $points) {
+                $seen++
+                $fault = Test-Point $parents[$name] $point[0] $point[1]
+                if ($fault) { $wrong.Add("$($point | ConvertTo-Json -Compress -Depth 4): $fault") }
+                if ($fault -and $name -ne 'right') { break }
+              }
+              if ($name -eq 'right') { "right points=$seen wrong=$($wrong.Count) $($wrong | Select-Object -First 3)".Trim() } else { "$name wrong=$($wrong.Count)" }
+            }
+            """
+        output = self.run_with_stand_ins((), stand_ins, bodies)
+        self.assertEqual(
+            output.splitlines(),
+            ["right points=1246 wrong=0", *(f"{name} wrong=1" for name in list(broken)[1:])],
+        )
+
+    def test_the_prefetch_step_says_each_minute_what_a_moving_fetch_does(self) -> None:
+        # The script's own loop on a fake clock, with a fetch that moves at every look. When only the parent
+        # still writes lines, the script stood still; when both do, these numbers show what moved.
+        script = prefetch_script((ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8"))
+        stand_ins = """
+            $ErrorActionPreference = 'Stop'
+            class Busy {
+              static [double]$Now = 0
+              [int]$Id = 7; [int]$Handle = 1; [double]$Began; [double]$EndsAt; [int]$ExitCode
+              [bool]WaitForExit([int]$Ms) {
+                [Busy]::Now = [Math]::Max([Busy]::Now, [Math]::Min([Busy]::Now + $Ms / 1000, $this.EndsAt))
+                return $this.EndsAt -le [Busy]::Now
+              }
+            }
+            Update-TypeData -TypeName Busy -MemberType ScriptProperty -MemberName HasExited -Value { $this.EndsAt -le [Busy]::Now }
+            $clock = [pscustomobject]@{ Zero = 0.0 }
+            $clock | Add-Member ScriptMethod Restart { $this.Zero = [Busy]::Now }
+            $clock | Add-Member ScriptProperty Elapsed { [timespan]::FromSeconds([Busy]::Now - $this.Zero) }
+            function Start-Process { [Busy]@{ Began = [Busy]::Now; EndsAt = [Busy]::Now + $lasts; ExitCode = $(if ($try -eq 1) { 128 } else { 0 }) } }
+            function Start-Sleep([double]$Seconds, [double]$Milliseconds) { [Busy]::Now += $Seconds + $Milliseconds / 1000 }
+            function Get-PrefetchLook {
+              $age = [Busy]::Now - $git.Began; [Busy]::Now += $lookTime
+              @{ Mark = "$([long](1000 * $age))/5/7"; Cpu = 10 * $age }
+            }
+            function Get-PrefetchTree { }
+            function Write-PrefetchEvidence { }
+            function Get-ChildItem { }
+            function git { }
+            function Write-Host([string]$Text) { $log.Add($Text) }
+            $ws = $tmp = $objects = [System.IO.Path]::GetTempPath()
+            $stall = 120; $poll = 5; $pause = 15; $tries = 3; $tree = @{}
+            $loop = {
+            BODY
+            }
+            $points = 0; $lines = 0; $wrong = [System.Collections.Generic.List[string]]::new()
+            foreach ($lookTime in 0, 1, 7, 61) { foreach ($lasts in 30, 60, 61, 65.5, 121, 299, 601, 1499) {
+              $points++; $log = [System.Collections.Generic.List[string]]::new()
+              . $loop
+              # The first look that begins in each full minute, in both tries: the first one fails, the second is good.
+              $due = @(); $minute = 0
+              for ($at = $lookTime + $poll; $at -lt $lasts; $at += $poll + $lookTime) {
+                if ([Math]::Floor($at / 60) -gt $minute) {
+                  $minute = [Math]::Floor($at / 60)
+                  $due += "is $at s old: bytes/text bytes/pids $(1000 * $at)/5/7, cpu_ms $(10 * $at), quiet for 0 s"
+                }
+              }
+              $want = @(foreach ($n in 1, 2) { foreach ($text in $due) { "checkout prefetch: try $n $text" } })
+              $got = @($log | Where-Object { $_ -match ' s old: ' })
+              $lines += $got.Count
+              if (($got -join '|') -cne ($want -join '|')) { $wrong.Add("lasts $lasts, look ${lookTime}: got $($got -join '|'), want $($want -join '|')") }
+              foreach ($n in 1, 2) {
+                foreach ($text in "try $n starts", "try $n runs as pid 7, the first look is done") {
+                  if (@($log | Where-Object { $_ -ceq "checkout prefetch: $text" }).Count -ne 1) { $wrong.Add("lasts $lasts, look ${lookTime}: not once: $text") }
+                }
+              }
+            } }
+            "points=$points lines=$lines wrong=$($wrong.Count) $($wrong | Select-Object -First 2)".Trim()
+            """
+        output = self.run_with_stand_ins(
+            ("Step-PrefetchQuiet", "Stop-PrefetchTree"), stand_ins, script[script.index("$done = $false") :]
+        )
+        self.assertEqual(output, "points=32 lines=324 wrong=0")
+
+    def run_prefetch_like_the_runner(
+        self, root: Path, upload_pack: str = "", first_look: str = "", **changes: str
+    ) -> tuple[int, str, Path]:
+        """run_prefetch with the first and the last line that the hosted runner puts around a pwsh script."""
+        real = prefetch_script
+
+        def written(workflow_text: str) -> str:
+            script = real(workflow_text)
+            line = "function Get-PrefetchLook([string]$ErrFile) {\n"
+            self.assertEqual(script.count(line), 1)
+            return (
+                "$ErrorActionPreference = 'stop'\n"
+                + script.replace(line, line + first_look)
+                + "\nif ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) { exit $LASTEXITCODE }\n"
+            )
+
+        with patch(f"{__name__}.prefetch_script", written):
+            return self.run_prefetch(root, upload_pack, **changes)
+
+    def test_the_prefetch_step_recovers_when_the_first_run_stands_still(self) -> None:
+        # The first look of the first run does not come back within the limit, whatever git does.
+        hang = (
+            "  if (-not (Test-Path -LiteralPath \"$tmp/hung\")) {\n"
+            "    $null = New-Item -Path \"$tmp/hung\" -ItemType File\n"
+            "    Start-Sleep -Seconds 60\n"
+            "  }\n"
+        )
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp).resolve()
+            code, output, workspace = self.run_prefetch_like_the_runner(root, first_look=hang, PREFETCH_RUN_SECONDS="20")
+            self.assertEqual(code, 0, output)
+            self.assertRegex(
+                output,
+                r"(?s)run 1 starts, .*try 1 starts.*run 1 is over its limit of 20 s and is stopped.*run 2 starts, .*try 1 fetched in ",
+            )
+            self.assertNotIn("run 2 is over its limit", output)
+            self.assert_prefetched(root, workspace)
+
+    def test_the_prefetch_step_stops_a_run_whose_fetch_moves_without_end(self) -> None:
+        # The server holds a connection to this test and writes a little text for 45 s, more than a run has.
+        # Were it to end by itself, it would say so over the connection.
+        talk = """
+            import pathlib, socket, subprocess, sys, time
+            hung = pathlib.Path(__file__).parent / "hung"
+            if EVERY or not hung.exists():
+                hung.touch()
+                held = socket.create_connection(("127.0.0.1", PORT))
+                for _ in range(450):
+                    print("busy", file=sys.stderr, flush=True)
+                    time.sleep(0.1)
+                held.sendall(b"x")
+                sys.exit(1)
+            sys.exit(subprocess.call(["git", "upload-pack", sys.argv[-1]]))
+            """
+        for every, seconds in ((False, "20"), (True, "3")):
+            with (
+                self.subTest(every=every),
+                tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp,
+                socket.create_server(("127.0.0.1", 0)) as listener,
+            ):
+                root = Path(tmp).resolve()
+                server = talk.replace("EVERY", str(every)).replace("PORT", str(listener.getsockname()[1]))
+                code, output, workspace = self.run_prefetch_like_the_runner(root, server, PREFETCH_RUN_SECONDS=seconds)
+                self.assertIn(f"run 1 is over its limit of {seconds} s and is stopped", output)
+                self.assertNotIn("::warning::", output)
+                if every:
+                    self.assertNotEqual(code, 0, output)
+                    self.assertIn("both runs went over their limit of 3 s", output)
+                else:
+                    self.assertEqual(code, 0, output)
+                    self.assertRegex(output, r"(?s)run 2 starts, .*try 1 fetched in ")
+                    self.assertNotIn("run 2 is over its limit", output)
+                    self.assert_prefetched(root, workspace)
+                # On a slow machine a run of 3 s can end before its server is up; one of 20 s cannot.
+                listener.settimeout(1)
+                servers = 0
+                while True:
+                    try:
+                        held = listener.accept()[0]
+                    except TimeoutError:
+                        break
+                    servers += 1
+                    with held:
+                        held.settimeout(10)
+                        try:
+                            self.assertEqual(held.recv(1), b"", "a server of a stopped run ended by itself")
+                        except ConnectionResetError:
+                            pass  # it was stopped
+                self.assertLessEqual(servers, PREFETCH_RUNS)
+                if not every:
+                    self.assertEqual(servers, 1)
 
     def test_linuxdeploy_downloads_are_fixed_and_checksum_verified(self) -> None:
         workflow_dir = ROOT / ".github" / "workflows"
