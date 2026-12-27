@@ -73,6 +73,8 @@ inline const std::vector<Case> &hue()
         { "bluetonewedding-saturation", "0;0;0.430894;-0.00555556;0.552846;0.216667;0.707317;0;1;0;",
           "0;0;0.430894;-0.00555556;0.552846;0.216667;0.707317;0;1;0;", false },
         { "no-semicolon-at-the-end", "0;0;0.5;0.3;1;0", "0;0;0.5;0.3;1;0;", false },
+        /* adversary r1 A1: the spline of the gradation needs growing x values, the hue interpolation does not */
+        { "x-that-does-not-grow", "0;0.25;1;0.5;32;0;32;0;", "0;0.25;1;0.5;32;0;32;0;", false },
         { "empty", "", nullptr, false },
         { "white-space", " \t\n ", nullptr, false },
         { "question-mark", "?", nullptr, false },

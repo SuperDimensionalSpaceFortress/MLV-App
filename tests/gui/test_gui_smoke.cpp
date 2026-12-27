@@ -670,6 +670,7 @@ private slots:
     void curveText_hueWidgetNeverKeepsTheOtherClip_data();
     void curveText_hueWidgetNeverKeepsTheOtherClip();
     void curveText_hueWidgetIsNeverWithoutPoints();
+    void curveText_theFlatHueCurveNeedsNoMemory();
     void curveText_healthyTextsSurviveTheWidgets();
     void playerShortcutMap_tableIsTheStandardMap();
     void playerShortcutMap_uiActionsExist();
@@ -8151,6 +8152,34 @@ void GuiSmokeTest::curveText_hueWidgetIsNeverWithoutPoints()
     }
 }
 
+/* Adversary r1 A2: the engine leaves a curve as it is when it finds no memory for the interpolation. The flat curve needs
+ * none, so the curve of the clip before goes even then, for every text without a curve of its own. */
+void GuiSmokeTest::curveText_theFlatHueCurveNeedsNoMemory()
+{
+    const auto restore = qScopeGuard([]() { curve_engine_recorder::clear(); });
+    const std::unique_ptr<processingObject_t> processing(new processingObject_t{});
+    QStringList kept;
+    for( int type = 0; type < 4; ++type )
+        for( const curve_text_cases::Case &c : curve_text_cases::hue() )
+        {
+            if( curve_text_cases::expected(c, curve_text_cases::kDefaultHue)
+                != QString::fromLatin1(curve_text_cases::kDefaultHue) ) continue;
+            curve_engine_recorder::clear();
+            QWidget parent;
+            HueVsDiagram widget(&parent);
+            widget.setDiagramType(static_cast<HueVsDiagram::DiagramType>(type));
+            widget.setProcessingObject(processing.get());
+            widget.setConfiguration(QString::fromLatin1(curve_text_cases::kOtherClipHue));
+            QCOMPARE(curve_engine_recorder::hue[type].points.size(), 4);
+
+            curve_engine_recorder::outOfMemory = true;
+            widget.setConfiguration(curve_text_cases::text(c));
+            if( !curve_engine_recorder::hue[type].points.isEmpty() )
+                kept << QStringLiteral("%1:%2").arg(type).arg(QLatin1String(c.name));
+        }
+    QCOMPARE(kept.join(QLatin1Char(' ')), QString());
+}
+
 /* Control: a healthy text is loaded as it is, and what the widget writes loads again without a change. */
 void GuiSmokeTest::curveText_healthyTextsSurviveTheWidgets()
 {
@@ -8178,7 +8207,7 @@ void GuiSmokeTest::curveText_healthyTextsSurviveTheWidgets()
         widget.setConfiguration(written);
         QCOMPARE(widget.configuration(), written);
     }
-    QCOMPARE(healthy, 10);
+    QCOMPARE(healthy, 11);
 }
 
 int main(int argc, char ** argv)

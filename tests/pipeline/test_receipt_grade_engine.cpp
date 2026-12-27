@@ -1474,6 +1474,23 @@ TEST(ReceiptGradeEngine, ABrokenHueCurveIsRefusedAndSendsNothing)
     ASSERT_EQ(std::string(), wrong);
 }
 
+/* Adversary r1 A2: processingSetHueVsCurves leaves the curve as it is when an allocation fails, and allocates nothing for
+ * fewer than two points. The flat default must take that second path, so an earlier curve goes even then. The failure
+ * cannot be provoked in the real engine, so this pins the source; the two paths give equal tables (the row above). */
+TEST(ReceiptGradeEngine, TheFlatHueCurveIsSentWithoutPoints)
+{
+    QFile file(repo_file_path(QStringLiteral("src/batch/ReceiptGradeApplier.cpp")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString source = QString::fromUtf8(file.readAll());
+    const int at = source.indexOf(QStringLiteral("static void applyHueVsCurve("));
+    ASSERT_TRUE(at >= 0);
+    const QString body = source.mid(at, source.indexOf(QStringLiteral("\n}"), at) - at);
+    const int guard = body.indexOf(QStringLiteral("if( config != ReceiptSettings().hueVsHue() )"));
+    ASSERT_TRUE(guard >= 0);
+    ASSERT_TRUE(body.indexOf(QStringLiteral("splitPoints(")) > guard);
+    ASSERT_TRUE(body.indexOf(QStringLiteral("processingSetHueVsCurves(")) > guard);
+}
+
 namespace {
 /* An independent statement of when raw_processing.c's compile_ternary returns its error sentinel (char*)1, which
  * processingSetTransferFunction hands to te_compile as a string: the '?', ':' and comparison counts differ, or the
