@@ -2286,11 +2286,15 @@ $dualIsoSummaryLine = $recentLines |
 $dualIsoMixChromaSummaryLine = $recentLines |
     Where-Object { $_ -like "*playback_smoke.dual_iso_mix_chroma_summary*" } |
     Select-Object -Last 1
+# LOOK-ASSIST-SMOKE-GRADE-1 r2 (sol r1 B1/B2): the Look Assist records below are chosen by their OWN event, read where the app writes it
+# (`[utc] [LEVEL] [0xthread] interaction_trace event=NAME`). The same text inside another record (the command line in run_metadata, a path,
+# a clip name) selects nothing.
+$ownEvent = '^(?:\[[^\]]*\] ){0,3}interaction_trace event='
 $lookAssistSettleLine = $recentLines |
-    Where-Object { $_ -like "*gui_smoke.look_assist_settle*" } |
+    Where-Object { $_ -cmatch ($ownEvent + 'gui_smoke\.look_assist_settle(?!\S)') } |
     Select-Object -Last 1
 $lookAssistApplyLine = $recentLines |
-    Where-Object { $_ -like "*look_assist.apply.result*" } |
+    Where-Object { $_ -cmatch ($ownEvent + 'look_assist\.apply\.result(?!\S)') } |
     Select-Object -Last 1
 # Since the async Look Assist apply (master 8ddddce2), the default path finishes with
 # look_assist.apply.auto_wb_async_applied and never emits look_assist.apply.result
@@ -2298,7 +2302,7 @@ $lookAssistApplyLine = $recentLines |
 # evidence; the scene then comes from the settle line, which fires only after the
 # diagnostics turned valid.
 $lookAssistAsyncApplyLine = $recentLines |
-    Where-Object { $_ -like "*look_assist.apply.auto_wb_async_applied*" } |
+    Where-Object { $_ -cmatch ($ownEvent + 'look_assist\.apply\.auto_wb_async_applied(?!\S)') } |
     Select-Object -Last 1
 # RULE 2026-06-27: attribute the safety guard to the MEASURED ANALYSIS apply (the one that produced
 # visual_state), NOT a later frame=0 PLAYBACK reapply. The Look Assist analysis runs before playback
@@ -2308,16 +2312,16 @@ $lookAssistAsyncApplyLine = $recentLines |
 # (codex.md SEQ182 / claude.md SEQ37).
 $playStartIdx = -1
 for ($i = 0; $i -lt $recentLines.Count; $i++) {
-    if ($recentLines[$i] -like "*play.toggled.begin*") { $playStartIdx = $i; break }
+    if ($recentLines[$i] -cmatch ($ownEvent + 'play\.toggled\.begin(?!\S)')) { $playStartIdx = $i; break }
 }
 $safetyScanLines = if ($playStartIdx -gt 0) { $recentLines[0..($playStartIdx - 1)] }
                    elseif ($playStartIdx -eq 0) { @() }
                    else { $recentLines }
 $lookAssistSafetyFallbackLine = $safetyScanLines |
-    Where-Object { $_ -like "*look_assist.apply.safety_fallback*" } |
+    Where-Object { $_ -cmatch ($ownEvent + 'look_assist\.apply\.safety_fallback(?!\S)') } |
     Select-Object -Last 1
 $visualStateLine = $recentLines |
-    Where-Object { $_ -like "*gui_smoke.visual_state*" } |
+    Where-Object { $_ -cmatch ($ownEvent + 'gui_smoke\.visual_state(?!\S)') } |
     Select-Object -Last 1
 $playbackPolicyLine = $recentLines |
     Where-Object { $_ -like "*gui_smoke.playback_policy*" } |
@@ -2386,12 +2390,27 @@ $visualState = if ($visualStateLine) { Convert-PlaybackLogLineToReadableObject $
 $lookAssistGrade = $null
 $gradeMatched = $false
 $beforePlay = @($safetyScanLines)
-$gradeLine = $beforePlay | Where-Object { $_ -like "*event=look_assist.grade.applied*" } | Select-Object -Last 1
-if ($gradeLine -and $lookAssistSettle -and $visualState) {
+$settledAt = [array]::LastIndexOf($beforePlay, $lookAssistSettleLine)
+# r2 (sol r1 B3): a grade counts only while it stands. The app logs look_assist.setSliders.begin whenever a clip is opened or replaced and a
+# receipt is loaded, pasted or reset, look_assist.toggle.begin on the switch, and (tracing on) clip_lifecycle.free. Each one before Play ends
+# the credit of every earlier look. An older apply event after the last grade is the look on screen, so it still counts on its own.
+$gradeAt = $takenBackAt = $olderApplyAt = -1
+for ($i = 0; $i -lt $beforePlay.Count; $i++) {
+    if ($beforePlay[$i] -cnotmatch ($ownEvent + '(?<name>\S+)')) { continue }
+    switch -CaseSensitive -Regex ($Matches['name']) {
+        '^look_assist\.grade\.applied$' { $gradeAt = $i }
+        '^(look_assist\.(setSliders|toggle)\.begin|clip_lifecycle\.free)$' { $takenBackAt = $i }
+        '^look_assist\.apply\.(result|auto_wb_async_applied|safety_fallback)$' { if ($i -lt $settledAt) { $olderApplyAt = $i } }
+    }
+}
+$gradeLine = if ($gradeAt -ge 0) { $beforePlay[$gradeAt] } else { $null }
+$olderApplyStands = $gradeAt -ge 0 -and $olderApplyAt -gt $gradeAt -and $olderApplyAt -gt $takenBackAt -and
+    (Test-GuiSmokeLogRecordReadable -Line $beforePlay[$olderApplyAt]) -and
+    $null -ne $lookAssistSettle -and -not [string]::IsNullOrWhiteSpace([string]$lookAssistSettle.scene)
+if ($gradeLine -and -not $olderApplyStands -and $lookAssistSettle -and $visualState) {
     $grade = Convert-PlaybackLogLineToReadableObject $gradeLine
-    $settledAt = [array]::LastIndexOf($beforePlay, $lookAssistSettleLine)
     $gradeMatched = $null -ne $grade -and
-        [array]::LastIndexOf($beforePlay, $gradeLine) -lt $settledAt -and
+        $gradeAt -gt $takenBackAt -and $gradeAt -lt $settledAt -and
         $settledAt -lt [array]::LastIndexOf($beforePlay, $visualStateLine) -and
         $grade.event -ceq 'look_assist.grade.applied' -and
         $grade.frame -is [long] -and $grade.frame -ge 0 -and
@@ -2524,7 +2543,7 @@ $lookAssistApplied =
     ($null -ne $lookAssistSettle) -and
     ($lookAssistSettle.enabled -eq 1) -and
     ($lookAssistSettle.diagnostics_valid -eq 1) -and
-    ( $gradeMatched -or (-not $gradeLine -and ( ( ($null -ne $lookAssistApply) -and
+    ( $gradeMatched -or $olderApplyStands -or (-not $gradeLine -and ( ( ($null -ne $lookAssistApply) -and
         (-not [string]::IsNullOrWhiteSpace([string]$lookAssistApply.scene)) ) -or
       ( ($null -ne $lookAssistAsyncApply) -and
         (-not [string]::IsNullOrWhiteSpace([string]$lookAssistSettle.scene)) ) -or

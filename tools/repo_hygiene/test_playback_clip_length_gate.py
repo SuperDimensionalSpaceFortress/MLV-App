@@ -2129,7 +2129,7 @@ class LogRecordBodyParityTests(unittest.TestCase):
             f". {_q(GATE)}; $ErrorActionPreference='Stop'; "
             f"$cases = ConvertFrom-Json {_q(json.dumps(rows))}; "
             "foreach ($recentLines in $cases) {\n"
-            + src_slice(src, "$lookAssistSettleLine = ", "$playbackPolicyLine = ")
+            + src_slice(src, "$ownEvent = ", "$playbackPolicyLine = ")
             + src_slice(src, "$lookAssistSettle = if", "$playbackPolicy = if")
             + src_slice(src, "$lookAssistApplied =", "$scaleRequestStart =")
             + "Write-Output ([int]$lookAssistApplied)\n}")
