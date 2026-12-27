@@ -6697,6 +6697,7 @@ TEST(LookAssistScene, ADynamicClickChangesTheModeAndTheGradeTogetherOrNeither)
         "&& look_assist_lifecycle::waitForDynamicClick( kToggleDrainBoundMs, dependsOnMode, "
         "[&clock]() { return clock.elapsed(); }, []( int ms ) { QThread::msleep( ms ); }, work, lastWait, &waitedMs ) "
         "&& ( !dependsOnMode || automatedLookBudgetAvailable() ); };") ) );
+    ASSERT_EQ( 1, src.count( QStringLiteral("look_assist_lifecycle::waitForDynamicClick( kToggleDrainBoundMs, dependsOnMode,") ) );
     const int takeBack = click.indexOf( QStringLiteral(
         "const QSignalBlocker blocker( ui->checkBoxLookAssistDynamic ); "
         "ui->checkBoxLookAssistDynamic->setChecked( ACTIVE_RECEIPT->lookAssistDynamic() );") );
