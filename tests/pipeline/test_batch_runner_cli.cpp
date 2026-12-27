@@ -2754,11 +2754,25 @@ struct ScalePoolRun
     int filesLeft = -1; /* under the output folder, the reserved partial included */
 };
 
-/* One H.264 job of the two-frame fixture clip; width 0 keeps the source's size (an unscaled export). */
+/* One H.264 job of the two-frame fixture clip; width 0 is an unscaled export. The fixture's pixels are 3:1, so its export is
+ * always stretched; the unscaled job reads a copy whose sensor block says square pixels (binning and skipping 1, 0, 1, 0). */
 ScalePoolRun runWithScalePoolHook(int width, BeforeLoop beforeLoop, bool makeThrows, bool evidence = false)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
+    QString clip = tinyClip();
+    if( width == 0 )
+    {
+        QFile source(clip);
+        ASSERT_TRUE(source.open(QIODevice::ReadOnly));
+        QByteArray bytes = source.readAll();
+        const qsizetype rawc = bytes.indexOf("RAWC");
+        ASSERT_TRUE(rawc > 0 && bytes.mid(rawc + 4, 4) == QByteArray("\x20\0\0\0", 4)); /* mlv_rawc_hdr_t: 32 bytes */
+        bytes.replace(rawc + 24, 4, QByteArray("\x01\0\x01\0", 4));
+        clip = QDir(dir.path()).filePath(QFileInfo(clip).fileName());
+        QFile copy(clip);
+        ASSERT_TRUE(copy.open(QIODevice::WriteOnly) && copy.write(bytes) == bytes.size());
+    }
     const QString encoder = writeStandInEncoder(dir);
     ASSERT_TRUE(!encoder.isEmpty());
     const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
@@ -2777,7 +2791,7 @@ ScalePoolRun runWithScalePoolHook(int width, BeforeLoop beforeLoop, bool makeThr
         BatchContext::setReceiptPath(tinyReceipt());
         if( width > 0 )
             BatchContext::setRenderedVideoRenderSettings(batchRenderedVideoRenderSettingsFromExplicitResize(true, width, 0, true));
-        run.exitCode = BatchRunner::run(tinyClip(), out);
+        run.exitCode = BatchRunner::run(clip, out);
     }
     run.log = readText(logPath);
     run.filesLeft = 0;
