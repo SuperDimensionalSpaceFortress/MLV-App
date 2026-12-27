@@ -2107,13 +2107,126 @@ class LogRecordBodyParityTests(unittest.TestCase):
             self.assertRegex(convert, rf"\${name} = if \(\${name}Line\) {{ Convert-PlaybackLogLineToReadableObject \${name}Line }} else {{ \$null }}")
         self.assertIn("Convert-PlaybackLogLineToReadableObject $_", src_slice(RUNNER.read_text(encoding="utf-8"), "$glProbeObjects = ", "$glProbeActiveObjects"))
 
-    def test_current_grade_requires_matching_preplay_evidence(self) -> None:
+    # LOOK-ASSIST-SMOKE-GRADE-1: the records of one run in the app's own format. No row names a clip: the rule is about the record's own event.
+    GRADE = "interaction_trace event=look_assist.grade.applied frame=0 flavor=classic fallback=0 exp=380 temp=6370 tint=18 keyframes=0"
+    SETTLE = "interaction_trace event=gui_smoke.look_assist_settle enabled=1 diagnostics_valid=1 wait_ms=13418 position=0 scene=night"
+    VISUAL = ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 look_assist_diagnostics_valid=1 "
+              "look_assist_scene=night exposure=380 temperature=6370 tint=18")
+    PLAY = "interaction_trace event=play.toggled.begin checked=1"
+    APPLY = "interaction_trace event=look_assist.apply.result scene=night"
+    ASYNC = "interaction_trace event=look_assist.apply.auto_wb_async_applied generation=1 valid=1"
+    SAFETY = "interaction_trace event=look_assist.apply.safety_fallback generation=1 warning=green"
+    TAKE_BACK = ("interaction_trace event=look_assist.setSliders.begin enabled=1 file_loaded=1 baseline_valid=1 frame=0",
+                 "interaction_trace event=look_assist.toggle.begin checked=1 baseline_valid=1 frame=0",
+                 "interaction_trace event=clip_lifecycle.free stage=begin")
+
+    @staticmethod
+    def _note(record: str) -> str:
+        """A status record whose plain text holds the words of another record."""
+        return "interaction_trace event=status.note text= " + record.removeprefix("interaction_trace ")
+
+    def _look_verdicts(self, rows: list[list[str]]) -> list[tuple]:
+        """(applied, a grade was credited, safetyFallback) of each log, by the runner's own source sections."""
         src = RUNNER.read_text(encoding="utf-8")
-        grade = "interaction_trace event=look_assist.grade.applied frame=0 flavor=classic fallback=0 exp=380 temp=6370 tint=18 keyframes=0"
-        settle = "interaction_trace event=gui_smoke.look_assist_settle enabled=1 diagnostics_valid=1 wait_ms=13418 position=0 scene=night"
-        visual = ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 look_assist_diagnostics_valid=1 "
-                  "look_assist_scene=night exposure=380 temperature=6370 tint=18")
-        play = "interaction_trace event=play.toggled.begin checked=1"
+        with tempfile.TemporaryDirectory(prefix="look-verdict-") as tmp:
+            table = Path(tmp) / "rows.json"
+            table.write_text(json.dumps(rows), encoding="utf-8")
+            got = _pwsh(
+                f". {_q(GATE)}; $ErrorActionPreference='Stop'; $cases = Get-Content -Raw -LiteralPath {_q(table)} | ConvertFrom-Json; "
+                "$out = foreach ($recentLines in $cases) {\n"
+                + src_slice(src, "$dualIsoMixChromaSummaryLine = ", "$playbackPolicyLine = ")
+                + src_slice(src, "$lookAssistSettle = if", "$playbackPolicy = if")
+                + src_slice(src, "$lookAssistApplied =", "$scaleRequestStart =")
+                + "$fields = [pscustomobject]@{\n" + src_slice(src, "safetyFallback = ", "safetyWarning = ") + "}\n"
+                ", @([bool]$lookAssistApplied, ($null -ne $lookAssistGrade), $fields.safetyFallback)\n}\nConvertTo-Json -Compress -InputObject @($out)")
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        verdicts = [tuple(row) for row in json.loads(got.stdout)]
+        self.assertEqual(len(verdicts), len(rows))
+        return verdicts
+
+    def _assert_look_verdicts(self, table: list[tuple]) -> None:
+        for (name, want, _), got in zip(table, self._look_verdicts([row for _, _, row in table])):
+            with self.subTest(row=name):
+                self.assertEqual(got, want)
+
+    def test_text_in_another_record_is_no_look_evidence(self) -> None:
+        """sol r1 B1/B2 by rule: a record that only HOLDS the words of a look record selects nothing, gives no field and switches nothing off."""
+        end, none = [self.SETTLE, self.VISUAL, self.PLAY], (False, False, False)
+        older, graded = (True, False, False), (True, True, False)
+        self._assert_look_verdicts([
+            ("all fields of a grade beside a healthy older apply", older,
+             [self._note(self.GRADE.replace("fallback=0", "fallback=1")), self.APPLY] + end),
+            ("the grade event name beside a healthy older apply", older, [self._note("event=look_assist.grade.applied"), self.APPLY] + end),
+            ("words of a grade alone", none, [self._note(self.GRADE)] + end),
+            ("words of an apply alone", none, [self._note(self.APPLY)] + end),
+            ("words of an async apply alone", none, [self._note(self.ASYNC)] + end),
+            ("words of a safety fallback alone", none, [self._note(self.SAFETY)] + end),
+            ("words of a safety fallback beside a grade", graded, [self._note(self.SAFETY), self.GRADE] + end),
+            ("words of a settle", graded, [self.GRADE, self.SETTLE, self._note(self.SETTLE.replace("=1", "=0")), self.VISUAL, self.PLAY]),
+            ("words of a visual state", graded, [self.GRADE, self.SETTLE, self.VISUAL, self._note(self.VISUAL.replace("380", "1")), self.PLAY]),
+            ("words of the first Play", graded, [self._note(self.PLAY), self.GRADE] + end),
+            ("words of a take-back", graded, [self.GRADE] + [self._note(t) for t in self.TAKE_BACK] + end),
+            ("the log writer's own prefix", graded,
+             ["[2026-12-27T10:00:00.000Z] [INFO] [0x1a2b] " + r for r in [self.TAKE_BACK[0], self.GRADE] + end])])
+
+    def test_a_grade_that_was_taken_back_is_no_evidence(self) -> None:
+        """sol r1 B3: each line that ends a grade's credit, with the healthy order beside it."""
+        end = [self.SETTLE, self.VISUAL, self.PLAY]
+        self._assert_look_verdicts([row for line in self.TAKE_BACK for row in (
+            ("taken back: " + line, (False, False, False), [self.GRADE, line] + end),
+            ("healthy order: " + line, (True, True, False), [line, self.GRADE] + end),
+            ("graded again: " + line, (True, True, False), [self.GRADE, line, self.GRADE] + end))])
+
+    def test_the_healthy_ways_to_a_look_stay_accepted(self) -> None:
+        load, end = self.TAKE_BACK[0], [self.SETTLE, self.VISUAL, self.PLAY]
+        older, graded = (True, False, False), (True, True, False)
+        self._assert_look_verdicts([
+            ("classic, sync", older, [load, self.APPLY] + end),
+            ("neutral white balance, async", older, [load, self.ASYNC] + end),
+            ("cache hit", graded, [load, "interaction_trace event=look_assist.cache.hit frame=0", self.GRADE] + end),
+            ("stored look loaded after a first grade", older, [load, self.GRADE.replace("exp=380", "exp=120"), load, self.ASYNC] + end),
+            ("manual Dual ISO", graded, [load, self.GRADE, self.SETTLE, self.VISUAL + " dual_iso_mode=1 dual_iso_interp=0", self.PLAY]),
+            ("fallback, grade line", (True, True, True), [load, self.GRADE.replace("fallback=0", "fallback=1")] + end),
+            ("fallback, older line", (True, False, True), [load, self.SAFETY] + end)])
+
+    def test_generated_logs_agree_with_a_model_that_reads_no_text(self) -> None:
+        """The model knows each record's kind from the generator, so no text match can mislead it."""
+        text = {"G": self.GRADE, "X": self.GRADE.replace("exp=380", "exp=379"), "A": self.APPLY, "Y": self.ASYNC, "F": self.SAFETY,
+                "S": self.SETTLE, "V": self.VISUAL, "P": self.PLAY, "1": self.TAKE_BACK[0], "2": self.TAKE_BACK[1], "3": self.TAKE_BACK[2]}
+        rng, kinds = random.Random(1210), []
+        for _ in range(400):
+            before = rng.choices("GGGGXAYF123N", k=rng.randint(0, 4))
+            kinds.append(before + ["S"] + rng.choices("N123GAYF", [12, 1, 1, 1, 1, 1, 1, 1], k=rng.randint(0, 1))
+                         + ["V"] + rng.choices("NN1", k=rng.randint(0, 1)) + ["P"] + rng.choices("GXAYF123N", k=rng.randint(0, 2)))
+        rows = [[self._note(text[rng.choice("GXAYFSVP123")]) if k == "N" else text[k] for k in log] for log in kinds]
+        want = []
+        for log in kinds:
+            before = log[:log.index("P")]
+            last = lambda names, part: max((i for i, k in enumerate(part) if k in names), default=-1)
+            settle, grade, back, older = before.index("S"), last("GX", before), last("123", before), last("AYF", before[:before.index("S")])
+            fallback, applied, credited = "F" in before, False, False
+            if grade < 0:
+                applied = bool({"A", "Y"} & set(log)) or fallback
+            elif older > max(grade, back):
+                applied = True
+            elif before[grade] == "G" and back < grade < settle:
+                applied, credited, fallback = True, True, False
+            want.append((applied, credited, fallback))
+        self.assertGreater(min(sum(w[0] and w[1] for w in want), sum(w[0] and not w[1] for w in want), sum(not w[0] for w in want)), 40)
+        for log, expected, got in zip(kinds, want, self._look_verdicts(rows)):
+            with self.subTest(log="".join(log)):
+                self.assertEqual(got, expected)
+
+    def test_the_look_verdict_is_assigned_only_by_the_rule(self) -> None:
+        """sol r1 hardening: the rows above run source sections, so a later assignment would escape them."""
+        src = RUNNER.read_text(encoding="utf-8")
+        rule = src_slice(src, "$lookAssistGrade = $null", "$playbackPolicy = if") + src_slice(src, "$lookAssistApplied =", "$scaleRequestStart =")
+        for name in ("lookAssistApplied", "gradeMatched", "olderApplyStands", "lookAssistGrade"):
+            assigned = rf"(?i)\${name}\s*=(?!=)"
+            self.assertEqual(len(re.findall(assigned, src)), len(re.findall(assigned, rule)), name)
+
+    def test_current_grade_requires_matching_preplay_evidence(self) -> None:
+        grade, settle, visual, play = self.GRADE, self.SETTLE, self.VISUAL, self.PLAY
         rows = [[grade, settle, visual, play], [settle, visual, play],
                 [settle, visual, play, grade], [settle, grade, visual, play],
                 [grade, settle, visual.replace("6370", "6000"), play],
@@ -2125,16 +2238,7 @@ class LogRecordBodyParityTests(unittest.TestCase):
                 ["interaction_trace event=look_assist.apply.result scene=night",
                  grade.replace("exp=380", "exp=379"), settle, visual, play],
                 [grade.replace("fallback=0", "fallback=1"), settle, visual, play]]
-        got = _pwsh(
-            f". {_q(GATE)}; $ErrorActionPreference='Stop'; "
-            f"$cases = ConvertFrom-Json {_q(json.dumps(rows))}; "
-            "foreach ($recentLines in $cases) {\n"
-            + src_slice(src, "$ownEvent = ", "$playbackPolicyLine = ")
-            + src_slice(src, "$lookAssistSettle = if", "$playbackPolicy = if")
-            + src_slice(src, "$lookAssistApplied =", "$scaleRequestStart =")
-            + "Write-Output ([int]$lookAssistApplied)\n}")
-        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
-        self.assertEqual(got.stdout.split(), ["1"] + ["0"] * 10 + ["1"])
+        self.assertEqual([applied for applied, _, _ in self._look_verdicts(rows)], [True] + [False] * 10 + [True])
 
     def test_red_b2_an_unreadable_look_assist_record_sets_no_positive_flag(self) -> None:
         """sol r1 B2, its inputs: an unreadable auto_wb_async_applied / safety_fallback line set applied=true; an unreadable visual_state passed
