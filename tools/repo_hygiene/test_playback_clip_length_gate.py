@@ -85,9 +85,9 @@ class _RowTimeout(subprocess.TimeoutExpired):
     """A row's time-out. No clean-up here can prove that everything the row started has ended: the row runs before it joins
     its job, a child can leave its process group, and the tree stop drops a killpg error. So the text always says that,
     with whatever was seen to fail. A hung row settles by its own limit plus the clean-up's, and the text names both, and
-    what they leave out: the OS calls that start or end a process have no limit here (the limit's clock runs while a row
-    starts, but cannot cut the start), and without a job subprocess.run limits taskkill only between its start and its
-    overrun."""
+    what they leave out: the OS calls that start a process, put it in its job or end it have no limit here (the limit's
+    clock runs while a row starts, but cannot cut the start), and without a job subprocess.run limits taskkill only
+    between its start and its overrun."""
 
     def __init__(self, cmd, timeout: float, clean_up_s: float, unended: str, job_refused: bool = False) -> None:
         super().__init__(cmd, timeout)
@@ -95,7 +95,7 @@ class _RowTimeout(subprocess.TimeoutExpired):
 
     def __str__(self) -> str:
         seen = f"its process tree was NOT ended: {self.unended}" if self.unended else "a child it started may still run"
-        outside = "the OS calls that start or end a process"
+        outside = "the OS calls that start a process, put it in its job or end it"
         if self.clean_up_s != _ROW_CLEANUP_S:
             outside += ", starting taskkill, or ending one that overruns"
         return (f"{super().__str__()}, then at most {self.clean_up_s} s of clean-up (not counting {outside}); "
@@ -162,7 +162,8 @@ def _run(argv: list[str], *, timeout: float, **options) -> subprocess.CompletedP
     job = _row_job(proc)
     try:
         out, err = proc.communicate(timeout=max(0, timeout - (time.monotonic() - begun)))
-        late = time.monotonic() - begun > timeout   # the wait can hand over a result that it saw only after the limit
+        if time.monotonic() - begun > timeout:   # the wait can hand over a result that it saw only after the limit
+            raise subprocess.TimeoutExpired(proc.args, timeout)   # then it is a time-out like any other: the tree stop runs
     except subprocess.TimeoutExpired as expired:
         raise _RowTimeout(proc.args, timeout, _clean_up_limit(job), _end_row_tree(proc, job),
                           getattr(proc, "job_refused", False)) from expired
@@ -171,8 +172,6 @@ def _run(argv: list[str], *, timeout: float, **options) -> subprocess.CompletedP
         raise
     if job is not None:
         job.close()
-    if late:
-        raise _RowTimeout(proc.args, timeout, _clean_up_limit(job), "")
     return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
 
 
@@ -1332,7 +1331,10 @@ $reports = foreach ($path in $Gate) {
     $file = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
     $refused = [System.Collections.Generic.List[string]]::new()
     if ($errors.Count) { $refused.Add("<file>: the source does not parse: $($errors[0].Message)") }
-    $everything = Read-Source $file
+    # The row statement runs in every row too: it is bound by the same naming and binding rules as the file.
+    $call = [System.Management.Automation.Language.Parser]::ParseInput($Statement, [ref]$tokens, [ref]$errors)
+    if ($errors.Count) { $refused.Add("<statement>: the statement does not parse: $($errors[0].Message)") }
+    $everything = @(Read-Source $file) + @(Read-Source $call)
     $functions = @{}
     foreach ($n in $everything) {
         if ($n -isnot "$L.FunctionDefinitionAst") { continue }
@@ -1369,8 +1371,6 @@ $reports = foreach ($path in $Gate) {
             $n.TypeName.FullName -match '(^|\.)Alias(Attribute)?$') { $bad = 'a function alias' }
         if ($bad) { $refused.Add("<file>: ${bad}: $($n.Parent.Extent.Text)") }
     }
-    $call = [System.Management.Automation.Language.Parser]::ParseInput($Statement, [ref]$tokens, [ref]$errors)
-    if ($errors.Count) { $refused.Add("<statement>: the statement does not parse: $($errors[0].Message)") }
     $roots = @(foreach ($n in (Read-Source $call)) {
             if ($n -is "$L.CommandAst" -and $n.GetCommandName() -and $functions.ContainsKey($n.GetCommandName())) { $n.GetCommandName() } })
     $queue = [System.Collections.Generic.Queue[object]]::new()
@@ -1947,7 +1947,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
             def kill(self):
                 pass
 
-        for job in (True, False):
+        for job, assign in itertools.product((True, False), (0, 25)):   # adversary A3 on f73c1d27: the job is made too
             for start in (0, 1, 13):
                 for end in (0, 2):
                     for count in (0, 9, 100):
@@ -1962,15 +1962,18 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
 
                             clock.clear()
                             with mock.patch.object(subprocess, "Popen", Popen), \
-                                    mock.patch(f"{__name__}._row_job", lambda _proc: Job() if job else None), \
+                                    mock.patch(f"{__name__}._row_job",
+                                               lambda _proc: clock.append(assign) or (Job() if job else None)), \
                                     mock.patch.object(doctrine_outbox, "_kill_route_tree",
                                                       lambda _proc, held: held and held.kill_and_wait(10)), \
                                     mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: sum(clock))):
                                 _proc, error = _settled(lambda: _pwsh(str(start), timeout=limit))
-                            inputs = (job, start, end, count, limit)
+                            inputs = (job, assign, start, end, count, limit)
                             self.assertIsInstance(error, subprocess.TimeoutExpired, (inputs, error))
-                            self.assertLessEqual(sum(clock), max(limit, start) + _ROW_CLEANUP_S + end + 1e-9, inputs)
-                            self.assertIn("not counting the OS calls that start or end a process", str(error), inputs)
+                            self.assertLessEqual(sum(clock), max(limit, start + assign) + _ROW_CLEANUP_S + end + 1e-9,
+                                                 inputs)
+                            self.assertIn("not counting the OS calls that start a process, put it in its job or end it",
+                                          str(error), inputs)
 
     def test_the_reads_and_waits_on_nothing_check_reads_the_statement_too(self) -> None:
         # adversary A4 on 2bab308e: the check read only the gate's functions, so a statement that read a shared file
@@ -1978,7 +1981,10 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         statement = _verdict_statement(_summary_line(), 24, require_window_stop=True)
         for added in ("if (Test-Path -LiteralPath fixture.ready) { Start-Sleep -Seconds 5 }; ",
                       "'x' > fixture.ready; ", "[Threading.Thread]::Sleep(5000); ",
-                      "$null = [IO.File]::ReadAllText('fixture.ready'); "):
+                      "$null = [IO.File]::ReadAllText('fixture.ready'); ",
+                      # adversary A2 on f73c1d27: a called block the statement binds again, as the gate file may not.
+                      "$probe = { $false }; foreach ($probe in @('Test-Path')) { }; "
+                      "$null = & $probe -LiteralPath fixture.ready; "):
             with self.subTest(added):
                 (report,) = self._shared_state_reports([GATE], added + statement)
                 self.assertTrue(report["refused"], f"a statement with '{added}' passed the check")
@@ -2179,6 +2185,34 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                     for said in ("clean-up not confirmed", "after 5 seconds", f"at most {clean_up} s"):
                         self.assertIn(said, text)
 
+    def test_a_late_result_gets_the_tree_stop_and_carries_its_refusal(self) -> None:
+        # adversary A1 on f73c1d27: a result seen after the limit raised the time-out with no tree stop, so a child that
+        # had let go of the pipes lived on where no job held it, and the time-out did not say the job was refused.
+        clock, stopped = [0.0], []
+
+        class Popen:
+            pid = 0
+
+            def __init__(self, args, **_options):
+                self.args, self.returncode, self.stdout, self.stderr = args, 0, object(), object()
+
+            def communicate(self, input=None, timeout=None):
+                clock[0] = 5.01
+                return "", ""
+
+            def wait(self, timeout=None):
+                return 0
+
+        def no_job(_pid):
+            raise OSError("job refused")
+
+        with mock.patch.object(subprocess, "Popen", Popen), mock.patch.object(doctrine_outbox, "_WinJob", no_job), \
+                mock.patch.object(doctrine_outbox, "_kill_route_tree", lambda proc, _job: stopped.append(proc)), \
+                mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: clock[0])):
+            _proc, error = _settled(lambda: _pwsh("x", timeout=5))
+        self.assertIsInstance(error, subprocess.TimeoutExpired, error)
+        self.assertEqual((len(stopped), error.job_refused), (1, os.name == "nt"))
+
     def test_a_late_result_is_a_time_out_and_the_clean_up_has_one_limit(self) -> None:
         # sol r4 B2, swept: a result first seen after the limit is a time-out, and a hung row settles by its limit plus ONE
         # clean-up limit, not one each for the stop, the reap and the drain.
@@ -2196,7 +2230,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                                 passed += error is None
                                 if (error is None) != (ends + late <= limit):
                                     late_passed.append(inputs)
-                                if settled_at > min(ends, limit) + late + (clean_up if ends > limit else 0) + 1e-6:
+                                if settled_at > min(ends, limit) + late + (clean_up if ends + late > limit else 0) + 1e-6:
                                     too_long.append((settled_at, *inputs))
             with self.subTest(name, check="a late result"):
                 self.assertEqual((late_passed[:3], passed > 0), ([], True))
