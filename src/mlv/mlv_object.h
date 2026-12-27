@@ -215,6 +215,7 @@ typedef struct {
     /* Open-time index damage (resilient walk): damaged regions resynced over, placeholder entries inserted. */
     uint32_t index_damage_regions;
     uint32_t index_placeholder_frames;
+    uint32_t index_empty_chunks;   /* companion files with no bytes, skipped by the open */
     uint16_t ** rgb_raw_frames; /* Pointers to 16bit cached RGB frames */
 
     /* A single cached frame, speeds up when asking for the same (non-cached) frame over and over again */

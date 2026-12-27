@@ -93,14 +93,14 @@ QByteArray syntheticRawiBlock(uint16_t xRes, uint16_t yRes, int32_t bitsPerPixel
     return QByteArray(reinterpret_cast<const char *>(&rawi), sizeof rawi);
 }
 
-QByteArray syntheticVidfBlock(const QByteArray & payload, uint32_t frameNumber)
+QByteArray syntheticVidfBlock(const QByteArray & payload, uint32_t frameNumber, uint64_t timestamp = 2000u)
 {
     mlv_vidf_hdr_t vidf;
     std::memset(&vidf, 0, sizeof vidf);
     std::memcpy(vidf.blockType, "VIDF", 4);
     vidf.blockSize = static_cast<uint32_t>(sizeof(mlv_vidf_hdr_t))
         + static_cast<uint32_t>(payload.size());
-    vidf.timestamp = 2000;
+    vidf.timestamp = timestamp;
     vidf.frameNumber = frameNumber;
     vidf.frameSpace = 0;
     QByteArray block(reinterpret_cast<const char *>(&vidf), sizeof vidf);
@@ -497,4 +497,211 @@ TEST(UpstreamSyncHardening, CompressedExportBranchesUseTheCodecNeutralReader)
     /* Both arms belong to the same export loop, ahead of its pass-through
      * fallback, so neither match can have come from another export mode. */
     ASSERT_TRUE(averagedAt < decompressAt);
+}
+
+/* CLIP-RECOVERY-ZERO-BYTE-AND-DUALISO-1: a recording that spans several files, one or more of them empty (a copy that
+ * stopped). The reader looks for companion files only beside a main file with the real type, so sequenceFilePath()
+ * builds those types from single characters; no other line of this file may name one. */
+namespace {
+
+const int kMainFile = -1;
+const uint32_t kFramesPerFile = 2u;
+const uint64_t kFramePeriodUs = 40000u;   /* 25 frames per second, as syntheticMlviBlock() says */
+
+/* `file` is kMainFile, or the number of a companion file: 0, 1, ... */
+QString sequenceFilePath(const QTemporaryDir & dir, int file)
+{
+    const QChar first('M');
+    const QChar second = file == kMainFile ? QChar('L') : QChar('0' + file / 10);
+    const QChar third = file == kMainFile ? QChar('V') : QChar('0' + file % 10);
+    return dir.filePath(QStringLiteral("take") + QChar('.') + first + second + third);
+}
+
+uint64_t sequenceFrameTime(uint32_t frame)
+{
+    return 2000u + kFramePeriodUs * frame;
+}
+
+/* The bytes of one file of the recording: two frames each, numbered on through the files. */
+QByteArray sequenceFileBytes(int file)
+{
+    QByteArray bytes = syntheticMlviBlock(MLV_VIDEO_CLASS_RAW, kFramesPerFile);
+    if (file == kMainFile)
+    {
+        bytes.append(syntheticRawiBlock(static_cast<uint16_t>(kSyntheticWidth),
+                                        static_cast<uint16_t>(kSyntheticHeight),
+                                        kSyntheticBitdepth));
+    }
+    const uint32_t firstFrame = static_cast<uint32_t>(file + 1) * kFramesPerFile;
+    for (uint32_t frame = firstFrame; frame < firstFrame + kFramesPerFile; ++frame)
+    {
+        bytes.append(syntheticVidfBlock(
+            QByteArray(static_cast<int>(kSyntheticPackedSize), '\x00'), frame, sequenceFrameTime(frame)));
+    }
+    return bytes;
+}
+
+/* Writes the main file and `companions` companion files; the files named in `empty` get no bytes. */
+bool writeSequence(const QTemporaryDir & dir, int companions, const std::vector<int> & empty)
+{
+    for (int file = kMainFile; file < companions; ++file)
+    {
+        const bool isEmpty = std::find(empty.begin(), empty.end(), file) != empty.end();
+        if (!writeSyntheticClip(sequenceFilePath(dir, file), isEmpty ? QByteArray() : sequenceFileBytes(file)))
+            return false;
+    }
+    return true;
+}
+
+int filesIn(const QTemporaryDir & dir)
+{
+    return static_cast<int>(QDir(dir.path()).entryList(QDir::Files).size());
+}
+
+/* Index entry `index` is frame `frame` of the recording, with its data, in file `file`. */
+void assertIndexedFrame(const SyntheticClip & clip, std::size_t index, uint32_t frame, int file)
+{
+    const uint32_t number = clip.video()->video_index[index].frame_number;
+    const uint64_t time = clip.video()->video_index[index].frame_time;
+    const int chunk = static_cast<int>(clip.video()->video_index[index].chunk_num);
+    ASSERT_EQ(frame, number);
+    ASSERT_EQ(sequenceFrameTime(frame), time);
+    ASSERT_EQ(file + 1, chunk);   /* the main file is number 0 in the list */
+    ASSERT_EQ(kSyntheticPackedSize, clip.indexedFrameSize(index));
+}
+
+} // namespace
+
+TEST(UpstreamSyncHardening, EmptyLastCompanionFileKeepsEveryFrameOfTheOthers)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeSequence(dir, 2, { 1 }));
+
+    SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    ASSERT_EQ(4, static_cast<int>(getMlvFrames(clip.video())));
+    for (uint32_t frame = 0; frame < 4u; ++frame)
+        assertIndexedFrame(clip, frame, frame, static_cast<int>(frame / kFramesPerFile) - 1);
+    ASSERT_EQ(3, static_cast<int>(clip.video()->filenum));   /* the empty file keeps its place in the list */
+}
+
+TEST(UpstreamSyncHardening, EmptyMiddleCompanionFileKeepsLaterFramesInTheirPlace)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeSequence(dir, 2, { 0 }));
+
+    SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    ASSERT_EQ(6, static_cast<int>(getMlvFrames(clip.video())));
+    assertIndexedFrame(clip, 0, 0, kMainFile);
+    assertIndexedFrame(clip, 1, 1, kMainFile);
+    for (std::size_t lost = 2; lost < 4; ++lost)
+    {
+        const uint32_t number = clip.video()->video_index[lost].frame_number;
+        ASSERT_EQ(static_cast<uint32_t>(lost), number);
+        ASSERT_EQ(0u, clip.indexedFrameSize(lost));
+        ASSERT_TRUE(mlvFrameIsKnownBad(clip.video(), lost) != 0);
+    }
+    assertIndexedFrame(clip, 4, 4, 1);
+    assertIndexedFrame(clip, 5, 5, 1);
+    ASSERT_EQ(2, static_cast<int>(clip.video()->index_placeholder_frames));
+}
+
+TEST(UpstreamSyncHardening, AllCompanionFilesEmptyOpensTheMainFile)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeSequence(dir, 3, { 0, 1, 2 }));
+
+    SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    ASSERT_EQ(2, static_cast<int>(getMlvFrames(clip.video())));
+    assertIndexedFrame(clip, 0, 0, kMainFile);
+    assertIndexedFrame(clip, 1, 1, kMainFile);
+}
+
+/* A saved index of the short clip would be used again after the user has finished the copy. */
+TEST(UpstreamSyncHardening, EmptyCompanionFileSavesNoShortIndex)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeSequence(dir, 2, { 1 }));
+    {
+        SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_MAPP);
+        ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+        ASSERT_EQ(4, static_cast<int>(getMlvFrames(clip.video())));
+    }
+    const int filesAfterTheShortOpen = filesIn(dir);
+
+    ASSERT_TRUE(writeSyntheticClip(sequenceFilePath(dir, 1), sequenceFileBytes(1)));
+    SyntheticClip finished(sequenceFilePath(dir, kMainFile), MLV_OPEN_MAPP);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), finished.err());
+    ASSERT_EQ(6, static_cast<int>(getMlvFrames(finished.video())));
+    ASSERT_EQ(3, filesAfterTheShortOpen);   /* the recording's own files and nothing else */
+}
+
+TEST(UpstreamSyncHardening, EmptyMainFileIsStillRefused)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeSequence(dir, 1, { kMainFile }));
+    for (const int mode : { MLV_OPEN_FULL, MLV_OPEN_MAPP, MLV_OPEN_PREVIEW })
+    {
+        SyntheticClip clip(sequenceFilePath(dir, kMainFile), mode);
+        ASSERT_EQ(static_cast<int>(MLV_ERR_INVALID), clip.err());
+        ASSERT_TRUE(std::string(clip.message()).find("Zero byte size file") != std::string::npos);
+    }
+    ASSERT_EQ(2, filesIn(dir));
+}
+
+TEST(UpstreamSyncHardening, PreviewOpenWorksWithAnEmptyCompanionFile)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeSequence(dir, 2, { 0 }));
+    SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_PREVIEW);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    ASSERT_EQ(1, static_cast<int>(getMlvFrames(clip.video())));
+    assertIndexedFrame(clip, 0, 0, kMainFile);
+}
+
+TEST(UpstreamSyncHardening, HealthyCompanionFilesStillSaveTheIndexAndOpenFromIt)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeSequence(dir, 2, {}));
+    {
+        SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_MAPP);
+        ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+        ASSERT_EQ(6, static_cast<int>(getMlvFrames(clip.video())));
+    }
+    ASSERT_EQ(4, filesIn(dir));   /* three files of the recording and the saved index */
+
+    /* The last file now holds only zeros, at its old size: reading its blocks again would refuse the clip, so a clip
+     * that opens with all frames was opened from the saved index. */
+    ASSERT_TRUE(writeSyntheticClip(sequenceFilePath(dir, 1), QByteArray(sequenceFileBytes(1).size(), '\x00')));
+    SyntheticClip again(sequenceFilePath(dir, kMainFile), MLV_OPEN_MAPP);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), again.err());
+    ASSERT_EQ(6, static_cast<int>(getMlvFrames(again.video())));
+    for (uint32_t frame = 0; frame < 6u; ++frame)
+        assertIndexedFrame(again, frame, frame, static_cast<int>(frame / kFramesPerFile) - 1);
+}
+
+/* The open counts the empty companion files, for the messages to the user. */
+TEST(UpstreamSyncHardening, EmptyCompanionFilesAreCounted)
+{
+    struct Row { int companions; std::vector<int> empty; uint32_t count; };
+    const std::vector<Row> rows = { { 2, { 1 }, 1u }, { 2, { 0 }, 1u }, { 3, { 0, 1, 2 }, 3u }, { 2, {}, 0u } };
+    for (const Row & row : rows)
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        ASSERT_TRUE(writeSequence(dir, row.companions, row.empty));
+        SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+        ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+        const uint32_t counted = clip.video()->index_empty_chunks;
+        ASSERT_EQ(row.count, counted);
+    }
 }

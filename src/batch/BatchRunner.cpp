@@ -991,6 +991,16 @@ static bool resumeSweepFolderIsShared( const QString &folder )
                                                       QStorageInfo( folder ).fileSystemType(), remoteDrive );
 }
 
+/* Tells the user that the open skipped companion files with no bytes: the clip is short, or has frames with no picture.
+ * One arg() call, as for every line that carries a clip name (adversary 4c5834af A1). */
+static void warnEmptyCompanionFiles( const mlvObject_t *mlvObject, const QString &baseName )
+{
+    if( mlvObject->index_empty_chunks == 0 ) return;
+    BatchLogger::err(QStringLiteral("[BATCH] WARNING: EMPTY_COMPANION clip=%1 empty_files=%2 these companion files are empty "
+                                    "and were skipped; check that the clip was copied completely\n")
+        .arg( baseName, QString::number( mlvObject->index_empty_chunks ) ));
+}
+
 void BatchRunner::logClipFailure( const QString &clip, const ProcessResult &res )
 {
     /* adversary 86382f40 A1: the error text can name a path in a form nobody registered (the absolute clip path the
@@ -1098,6 +1108,7 @@ int BatchRunner::exportRenderedVideoFile(
      * forge an event. */
     BatchLogger::out(QStringLiteral("[BATCH] FILE %1 frames=%2\n")
         .arg( baseName, QString::number( totalFrames ) ));
+    warnEmptyCompanionFiles( mlvObject, baseName );
 
     /* ---- Frame range, identical rules to the CDNG runner ---------------- */
     uint32_t cutIn  = receipt->cutIn();
@@ -2543,6 +2554,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
     uint32_t totalFrames = getMlvFrames( mlvObject );
     BatchProgressJson::setCurrentClip( baseName ); /* sol A8 */
     BatchLogger::out(QStringLiteral("[BATCH] FILE %1 frames=%2\n").arg( baseName, QString::number( totalFrames ) )); /* A1 */
+    warnEmptyCompanionFiles( mlvObject, baseName );
 
     /* ---- Derive export parameters from receipt ----
      * cutIn/cutOut: use receipt values if set, else export all frames.

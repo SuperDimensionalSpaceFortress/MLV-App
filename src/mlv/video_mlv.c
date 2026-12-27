@@ -10352,8 +10352,8 @@ static int mlv_dualiso_preview_scale_recon_plan_internal(mlvObject_t * video,
     }
     if (fixes && video->RAWI.raw_info.bits_per_pixel < 14)
     {
-        /* The full-res fix pass leaves the buffer lifted to 14 bit; the scaled
-         * subset would lift it again. */
+        /* The fix pass gives the frame back in the clip's own bit depth, but this
+         * plan stays closed to clips below 14 bit. */
         plan->reason = "full-res raw fixes on a clip below 14 bit";
         return 0;
     }
@@ -13391,6 +13391,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
     int walk_io_failed = 0;   /* r8 (sol A1 on 9272f19b): a validator read failed (mlv_walk_read) */
     video->index_damage_regions = 0;
     video->index_placeholder_frames = 0;
+    video->index_empty_chunks = 0;
 
     /* RAW-LEVELS-AUTO-DETECT-1: RAWI trace starts empty for every open */
     video->rawi_block_count = 0;
@@ -13406,8 +13407,12 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
         {
             if ( i > 0 )
             {
-                /* Skip empty/stub trailing companion chunks (e.g. 0-byte .M00) rather than aborting the whole clip. */
-                DEBUG( printf("\nSkipping zero byte companion chunk %d: %s\n", i, video->path); )
+                /* An empty companion file (a copy that stopped) does not stop the open. Its frames are lost, so the walk
+                 * treats it as damage: the next frame's number places the later frames and fills the gap. The file keeps
+                 * its place in the list, because later readers name files by their position. */
+                DEBUG( printf("\nSkipping empty companion file %d of %s\n", i, video->path); )
+                ++video->index_empty_chunks;
+                walk_damage_since_vidf = 1;
                 continue;
             }
             sprintf(error_message, "Zero byte size file:  %s", video->path);
@@ -14045,8 +14050,9 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
      * aligned usable audio data size (video->audio_size) */
     readMlvAudioData(video);
 
-    /* Save mapp file if this feature is on */
-    if(open_mode == MLV_OPEN_MAPP) save_mapp(video);
+    /* Save mapp file if this feature is on. Not for a clip with an empty companion file: when the user finishes the copy
+     * later, a saved short index would keep the clip short. */
+    if(open_mode == MLV_OPEN_MAPP && video->index_empty_chunks == 0) save_mapp(video);
 
 short_cut:
 

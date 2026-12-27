@@ -7306,6 +7306,19 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
 
     if (stop_before_dual_iso)
     {
+        /* The caller hands this frame to a second run, which lifts it to 14 bit itself, so it goes back in the clip's own
+         * bit depth. A fix can end above the lifted maximum and undo_14bit rounds up: cap both. */
+        if (original_bits_per_pixel < 14)
+        {
+            const uint16_t sample_max = (uint16_t)((1u << original_bits_per_pixel) - 1u);
+            const size_t sample_count = raw_image_size / sizeof(uint16_t);
+            undo_14bit(raw_image_buff, raw_image_size, original_bits_per_pixel);
+            #pragma omp parallel for
+            for (size_t i = 0; i < sample_count; ++i)
+            {
+                if (raw_image_buff[i] > sample_max) raw_image_buff[i] = sample_max;
+            }
+        }
         g_llrawproc_last_pre_dualiso_fix_ms = (mlv_stage_timing_now() - apply_start) * 1000.0;
         g_llrawproc_last_total_ms = g_llrawproc_last_pre_dualiso_fix_ms;
         g_llrawproc_last_pre_dualiso_fix_completed = 1;

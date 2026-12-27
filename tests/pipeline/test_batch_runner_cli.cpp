@@ -1145,6 +1145,61 @@ TEST(BatchRunnerCli, AClipNameHoldingAPlaceholderIsPrintedAsItself)
 #endif
 }
 
+/* CLIP-RECOVERY-ZERO-BYTE-AND-DUALISO-1 R12: both runners say, right after the FILE line, that the open skipped empty
+ * companion files. The clip name holds "%2", so a chained arg() would print the count in its place. */
+TEST(BatchRunnerCli, BothRunnersWarnAboutEmptyCompanionFiles)
+{
+    for( const bool rendered : { false, true } )
+    {
+        for( const int empty : { 0, 2 } )
+        {
+            QTemporaryDir dir;
+            ASSERT_TRUE(dir.isValid());
+            const QString clip = fixtureCopyNamed(dir, QStringLiteral("A%2_x"));
+            ASSERT_TRUE(!clip.isEmpty());
+            for( int i = 0; i < empty; ++i )
+            {
+                /* a companion file: the main file's type with its last two characters replaced by its number */
+                QFile companion(clip.chopped(2) + QStringLiteral("0") + QString::number(i));
+                ASSERT_TRUE(companion.open(QIODevice::WriteOnly));
+            }
+            const QString logPath = QDir(dir.path()).filePath(QStringLiteral("run.log"));
+            {
+                BatchCliScope scope(logPath);
+                BatchLogger::setProgressSink(&captureEvents, &captureRecord);
+                BatchContext::setMaxFrames(1);
+                BatchContext::setReceiptPath(tinyReceipt());
+                /* no real encoder: the rendered run says what it opened, then fails when the encoder does not start */
+                if( rendered ) useRenderedH264(tinyReceipt());
+                const int exitCode = BatchRunner::run(clip, QDir(dir.path()).filePath(
+                    rendered ? QStringLiteral("out.mp4") : QStringLiteral("out")));
+                if( !rendered ) ASSERT_EQ(0, exitCode);
+            }
+            const QStringList lines = readText(logPath).split(QLatin1Char('\n'));
+            int file = -1;
+            for( int i = 0; i < lines.size(); ++i )
+                if( lines.at(i).startsWith(QStringLiteral("[BATCH] FILE A%2_x frames=")) ) file = i;
+            ASSERT_TRUE(file >= 0 && file + 1 < lines.size());
+            const QString warning = QStringLiteral("[BATCH] WARNING: EMPTY_COMPANION");
+            const int warnings = linesStartingWith(lines.join(QLatin1Char('\n')), warning).size();
+            if( warnings != (empty > 0 ? 1 : 0) )
+                std::fprintf(stderr, "rendered=%d empty=%d warnings=%d\n", rendered ? 1 : 0, empty, warnings);
+            ASSERT_EQ(empty > 0 ? 1 : 0, warnings);
+            int warningEvents = 0;
+            for( const QJsonObject &o : s_events )
+                if( o.value(QStringLiteral("event")).toString() == QStringLiteral("warning")
+                    && o.value(QStringLiteral("message")).toString().startsWith(QStringLiteral("EMPTY_COMPANION")) )
+                    ++warningEvents;
+            ASSERT_EQ(warnings, warningEvents);
+            if( empty == 0 ) continue;
+            const QString line = lines.at(file + 1).trimmed();
+            ASSERT_TRUE(line.startsWith(warning + QStringLiteral(" clip=A%2_x empty_files=2 ")));
+            ASSERT_TRUE(line.contains(QStringLiteral("empty and were skipped")));
+            ASSERT_TRUE(line.contains(QStringLiteral("check that the clip was copied completely")));
+        }
+    }
+}
+
 /* adversary 4c5834af A4: only the first --job is loaded, so a second one (either spelling) is refused with exit 2
  * instead of being accepted and never read. One --job still expands. */
 TEST(BatchRunnerCli, ASecondJobIsRefused)

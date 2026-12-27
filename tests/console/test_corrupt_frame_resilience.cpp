@@ -1002,6 +1002,24 @@ TEST(CorruptFrameResilience, R5_A1_ForeignNoticeOutlivesTheIndicatorAcrossASweep
     ASSERT_EQ( 0, failed );
 }
 
+// CLIP-RECOVERY-ZERO-BYTE-AND-DUALISO-1 R12: the player's log says when the open skipped empty companion files, also when
+// the walk found no other damage. MainWindow.cpp needs the GUI build, so the event is pinned in its source text; the older
+// fields keep their order.
+TEST(CorruptFrameResilience, PlayerLogNamesEmptyCompanionFiles)
+{
+    const QString src = stripCppComments( readRepoSource( QStringLiteral( "platform/qt/MainWindow.cpp" ) ) ).simplified();
+    const int event = src.indexOf( QStringLiteral( "\"clip.index_damage\"" ) );
+    ASSERT_TRUE( event >= 0 );
+    const int condition = src.lastIndexOf( QStringLiteral( "if( " ), event );
+    ASSERT_TRUE( condition >= 0 );
+    ASSERT_TRUE( src.mid( condition, event - condition ).contains( QStringLiteral( "|| m_pMlvObject->index_empty_chunks > 0 )" ) ) );
+    const QString call = src.mid( event, src.indexOf( QLatin1Char( ';' ), event ) - event );
+    ASSERT_TRUE( call.contains( QStringLiteral( "\"regions=%1 placeholders=%2 frames=%3 empty_chunks=%4\"" ) ) );
+    ASSERT_TRUE( call.contains( QStringLiteral(
+        ".arg( m_pMlvObject->index_damage_regions ) .arg( m_pMlvObject->index_placeholder_frames ) "
+        ".arg( static_cast<qulonglong>( getMlvFrames( m_pMlvObject ) ) ) .arg( m_pMlvObject->index_empty_chunks )" ) ) );
+}
+
 namespace
 {
 

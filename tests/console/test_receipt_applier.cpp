@@ -370,6 +370,102 @@ TEST(ReceiptApplier, ValidDualIsoClipIgnoresCopiedCorrectionState)
     destroy_runtime_objects(video.get());
 }
 
+// CLIP-RECOVERY-ZERO-BYTE-AND-DUALISO-1 R9..R11: 0 and DISO_FORCED are the defaults of a receipt that never mentions
+// Dual ISO, so on a clip with a detected ISO pair they are no user choice. The merge runs, and values that were copied
+// from another clip are reset.
+static void seed_detected_dual_iso_clip(mlvObject_t * video,
+                                        llrawprocObject_t * llrawproc,
+                                        processingObject_t * processing)
+{
+    seed_runtime_objects(video, llrawproc, processing);
+    llrawproc->diso_validity = DISO_VALID;
+    llrawproc->diso1 = 100;
+    llrawproc->diso2 = 1600;
+    llrawproc->diso_auto_correction = -1;
+}
+
+TEST(ReceiptApplier, ReceiptWithoutDualIsoElementsKeepsTheMergeOnADetectedClip)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    QFile file(dir.filePath(QStringLiteral("no-dual-iso.marxml")));
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    const QByteArray xml("<receipt version=\"4\"><exposure>0</exposure></receipt>");
+    ASSERT_EQ(xml.size(), file.write(xml));
+    file.close();
+
+    ReceiptSettings receipt;
+    QString error;
+    ASSERT_TRUE(ReceiptLoader::loadFromFile(file.fileName(), &receipt, &error));
+
+    auto video = std::make_unique<mlvObject_t>();
+    auto raw = std::make_unique<llrawprocObject_t>();
+    auto processing = std::make_unique<processingObject_t>();
+    seed_detected_dual_iso_clip(video.get(), raw.get(), processing.get());
+    ReceiptApplier::applyToMlv(&receipt, video.get(), processing.get());
+    const int mode = raw->dual_iso;
+    const int autoCorrected = receipt.dualIsoAutoCorrected();
+    destroy_runtime_objects(video.get());
+
+    ASSERT_EQ(DISO_20BIT, mode);
+    ASSERT_EQ(0, autoCorrected);
+}
+
+TEST(ReceiptApplier, ForcedFlagWithModeZeroKeepsTheMergeOnADetectedClip)
+{
+    ReceiptSettings receipt;
+    receipt.setRawFixesEnabled(true);
+    receipt.setDualIsoForced(DISO_FORCED);
+    receipt.setDualIso(0);
+    receipt.setDualIsoAutoCorrected(0);
+
+    auto video = std::make_unique<mlvObject_t>();
+    auto raw = std::make_unique<llrawprocObject_t>();
+    auto processing = std::make_unique<processingObject_t>();
+    seed_detected_dual_iso_clip(video.get(), raw.get(), processing.get());
+    ReceiptApplier::applyToMlv(&receipt, video.get(), processing.get());
+    const int mode = raw->dual_iso;
+    destroy_runtime_objects(video.get());
+
+    ASSERT_EQ(DISO_20BIT, mode);
+}
+
+TEST(ReceiptApplier, ForcedFlagWithForeignCorrectionIsResetOnADetectedClip)
+{
+    ReceiptSettings receipt;
+    receipt.setRawFixesEnabled(true);
+    receipt.setDualIsoForced(DISO_FORCED);
+    receipt.setDualIso(1);
+    receipt.setDualIsoAutoCorrected(1);
+    receipt.setDualIsoPattern(2);
+    receipt.setDualIsoEvCorrection(-300);
+    receipt.setDualIsoBlackDelta(37);
+    receipt.setRawLevelsSource(0);
+    receipt.setRawBlack(12340);
+    receipt.setRawWhite(9000);
+
+    auto video = std::make_unique<mlvObject_t>();
+    auto raw = std::make_unique<llrawprocObject_t>();
+    auto processing = std::make_unique<processingObject_t>();
+    seed_detected_dual_iso_clip(video.get(), raw.get(), processing.get());
+    ReceiptApplier::applyToMlv(&receipt, video.get(), processing.get());
+    const int mode = raw->dual_iso;
+    const int pattern = raw->diso_pattern;
+    const double ev = raw->diso_ev_correction;
+    const int blackDelta = raw->diso_black_delta;
+    const int black = video->RAWI.raw_info.black_level;
+    const int white = video->RAWI.raw_info.white_level;
+    destroy_runtime_objects(video.get());
+
+    ASSERT_EQ(DISO_20BIT, mode);
+    ASSERT_EQ(0, receipt.dualIsoAutoCorrected());
+    ASSERT_EQ(0, pattern);
+    ASSERT_EQ(1.0, ev);
+    ASSERT_EQ(-1, blackDelta);
+    ASSERT_EQ(2048, black);
+    ASSERT_EQ(15000, white);
+}
+
 TEST(ReceiptApplier, NonDualIsoClipDoesNotInheritValidDualIsoReceipt)
 {
     ReceiptSettings receipt;
