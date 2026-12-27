@@ -48,6 +48,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <omp.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1406,7 +1407,9 @@ public:
         : m_where(where),
           m_window([](void * opaque) { static_cast<StandingRequest *>(opaque)->reach("raw-repaired"); }, this),
           m_gate([this](mlvObject_t *, const char * at) { reach(at); }),
-          m_thread([this, render] {
+          m_thread([this, render, team = omp_get_max_threads()] {
+              // A new thread has a team of its own size, and the bytes of the bad pixel repair depend on the size of the team.
+              omp_set_num_threads(team);
               {
                   std::lock_guard<std::mutex> lock(m_mutex);
                   m_owner = std::this_thread::get_id();
