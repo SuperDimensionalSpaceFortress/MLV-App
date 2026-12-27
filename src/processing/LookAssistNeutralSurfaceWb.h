@@ -31,6 +31,27 @@ inline const char* neutralWbDecisionReason(NeutralWbDecision d) {
     return "unknown";
 }
 
+// Why a clip ended as PreservedLowNeutralCoverage, measured on the clip itself. Only LittleNeutralSurface may take a
+// session anchor: in every other case the anchor would recolour a clip that another guard protects.
+enum class LowCoverageCause {
+    NotLowCoverage,         // the decision is another one
+    LittleNeutralSurface,   // ordinary light or painted surfaces (an orange court), just too little wall
+    SkinTones,              // skin fills a large enough part of what the clip shows
+    LightOutsideLimits,     // the clip's own light is outside minEstimatedKelvin..maxEstimatedKelvin
+    NoUsableEstimate        // too dark or too bright to measure any light
+};
+
+inline const char* lowCoverageReason(LowCoverageCause c) {
+    switch (c) {
+        case LowCoverageCause::SkinTones:            return "low-neutral-coverage-skin";
+        case LowCoverageCause::LightOutsideLimits:   return "low-neutral-coverage-creative-light";
+        case LowCoverageCause::NoUsableEstimate:     return "low-neutral-coverage-no-light-estimate";
+        case LowCoverageCause::LittleNeutralSurface:
+        case LowCoverageCause::NotLowCoverage:       break;
+    }
+    return neutralWbDecisionReason(NeutralWbDecision::PreservedLowNeutralCoverage);
+}
+
 struct NeutralWbConfig {
     int gridCols = 12;
     int gridRows = 8;
@@ -66,6 +87,7 @@ struct NeutralWbTile {
 
 struct NeutralWbResult {
     NeutralWbDecision decision = NeutralWbDecision::PreservedInvalidInput;
+    LowCoverageCause lowCoverageCause = LowCoverageCause::NotLowCoverage;
     bool applied = false;
     float gainR = 1.0f;
     float gainG = 1.0f;
@@ -79,7 +101,11 @@ struct NeutralWbResult {
     int qualifyingTiles = 0;
     int totalTiles = 0;
 
-    const char* reason() const { return neutralWbDecisionReason(decision); }
+    const char* reason() const {
+        return decision == NeutralWbDecision::PreservedLowNeutralCoverage
+            ? lowCoverageReason(lowCoverageCause)
+            : neutralWbDecisionReason(decision);
+    }
 };
 
 struct SessionNeutralAnchor {
@@ -119,17 +145,35 @@ inline bool isLikelySkinYCbCr(float r, float g, float b) {
     return (cb >= 77.0f && cb <= 122.0f && cr >= 140.0f && cr <= 173.0f);
 }
 
+constexpr float kWarmestEstimateKelvin = 1500.0f; // the estimate is clamped here, at a red/blue ratio of about 4.7
+
 // Fast monotonic R/B ratio -> approximate correlated color temperature (Kelvin).
 // Calibrated for neutral indoor/daylight drift gating (not a spectral colorimeter).
 inline float estimateKelvinFromRgb(float r, float g, float b) {
     (void)g;
     if (r <= 1e-5f || b <= 1e-5f) return 5500.0f;
     const float ratio = r / b;
-    // ratio ~ 2.2 -> ~2300K, ratio ~ 1.5 -> ~3400K, ratio ~ 1.0 -> ~5500K, ratio ~ 0.7 -> ~8500K
+    // ratio 2.2 -> ~2335K, 1.5 -> ~3240K, 1.0 -> 5500K, 0.85 -> ~7630K, 0.7 -> ~14200K.
+    // The creative limits of NeutralWbConfig sit at ratio ~1.83 (2700K) and ~0.856 (7500K).
+    // KelvinEstimateMatchesItsComment in the console suite pins these numbers.
     const float logRatio = std::log(ratio);
     const float invT = (1.0f / 5500.0f) + logRatio * (1.0f / 3200.0f);
     if (invT <= 1e-6f) return 12000.0f;
-    return clampf(1.0f / invT, 1500.0f, 15000.0f);
+    return clampf(1.0f / invT, kWarmestEstimateKelvin, 15000.0f);
+}
+
+// The estimate for a tile of any colour. A channel that is clipped to zero counts as a very small one: deep tungsten with no
+// blue left is very warm, not the 5500K that estimateKelvinFromRgb() returns when it cannot form the ratio.
+inline float estimateOwnLightKelvin(float r, float g, float b) {
+    return estimateKelvinFromRgb(std::max(r, 1e-4f), g, std::max(b, 1e-4f));
+}
+
+// A painted surface (an orange court, a red mat) says nothing about the light. It counts as paint only when it is redder than
+// any light the estimate can describe AND has less green than the geometric mean of its red and blue, where warm light has
+// more. Every other colour counts as light, so a doubtful clip is left as it is.
+inline bool isPaintNotLight(const NeutralWbTile& t) {
+    return estimateOwnLightKelvin(t.meanR, t.meanG, t.meanB) <= kWarmestEstimateKelvin
+        && t.meanG * t.meanG < t.meanR * t.meanB;
 }
 
 inline NeutralWbResult finalizeFromRgb(
@@ -167,6 +211,42 @@ inline NeutralWbResult finalizeFromRgb(
     return out;
 }
 
+// Says why a clip has too few neutral tiles. `visible` holds the tiles in the luma range plus every skin-like tile.
+// minCoverage is the one share used throughout: of the frame that must be visible, and of the visible part that must be skin.
+// ownKelvin is set when the clip shows any light colour.
+inline LowCoverageCause explainLowCoverage(
+    const std::vector<NeutralWbTile>& visible,
+    int totalTiles,
+    const NeutralWbConfig& cfg,
+    float& ownKelvin)
+{
+    if (visible.empty()
+        || static_cast<float>(visible.size()) / static_cast<float>(totalTiles) < cfg.minCoverage) {
+        return LowCoverageCause::NoUsableEstimate;
+    }
+
+    std::vector<float> rs, gs, bs;
+    size_t skinTiles = 0;
+    for (const auto& t : visible) {
+        if (t.isSkinLike) ++skinTiles;
+        if (isPaintNotLight(t)) continue;
+        rs.push_back(t.meanR);
+        gs.push_back(t.meanG);
+        bs.push_back(t.meanB);
+    }
+    if (!rs.empty()) {
+        ownKelvin = estimateOwnLightKelvin(medianOf(rs), medianOf(gs), medianOf(bs));
+        if (ownKelvin < cfg.minEstimatedKelvin || ownKelvin > cfg.maxEstimatedKelvin) {
+            return LowCoverageCause::LightOutsideLimits;
+        }
+    }
+    if (skinTiles > 0
+        && static_cast<float>(skinTiles) / static_cast<float>(visible.size()) >= cfg.minCoverage) {
+        return LowCoverageCause::SkinTones;
+    }
+    return LowCoverageCause::LittleNeutralSurface;
+}
+
 } // namespace detail
 
 // Solves neutral-surface white balance from normalized RGB float pixels [0..1]
@@ -192,6 +272,8 @@ inline NeutralWbResult solveNeutralSurfaceWbFloat(
 
     std::vector<NeutralWbTile> qualifying;
     qualifying.reserve(totalTiles);
+    std::vector<NeutralWbTile> visible;
+    visible.reserve(totalTiles);
 
     for (int ty = 0; ty < cfg.gridRows; ++ty) {
         const int y0 = (ty * height) / cfg.gridRows;
@@ -206,9 +288,9 @@ inline NeutralWbResult solveNeutralSurfaceWbFloat(
             int skinCount = 0;
 
             for (int y = y0; y < y1; ++y) {
-                const int rowBase = y * width * 3;
+                const size_t rowBase = static_cast<size_t>(y) * static_cast<size_t>(width) * 3u;
                 for (int x = x0; x < x1; ++x) {
-                    const int idx = rowBase + x * 3;
+                    const size_t idx = rowBase + static_cast<size_t>(x) * 3u;
                     const float r = detail::clampf(rgb[idx + 0], 0.0f, 1.0f);
                     const float g = detail::clampf(rgb[idx + 1], 0.0f, 1.0f);
                     const float b = detail::clampf(rgb[idx + 2], 0.0f, 1.0f);
@@ -244,6 +326,9 @@ inline NeutralWbResult solveNeutralSurfaceWbFloat(
             const bool okFlat = (tile.lumaStd <= cfg.maxTextureStd);
             const bool okSkin = (!cfg.excludeSkinTones || !tile.isSkinLike);
 
+            if (okLuma || tile.isSkinLike) {
+                visible.push_back(tile);
+            }
             if (okLuma && okSat && okFlat && okSkin) {
                 tile.valid = true;
                 qualifying.push_back(tile);
@@ -255,6 +340,7 @@ inline NeutralWbResult solveNeutralSurfaceWbFloat(
     res.coverage = static_cast<float>(qualifying.size()) / static_cast<float>(totalTiles);
     if (qualifying.empty() || res.coverage < cfg.minCoverage) {
         res.decision = NeutralWbDecision::PreservedLowNeutralCoverage;
+        res.lowCoverageCause = detail::explainLowCoverage(visible, totalTiles, cfg, res.estimatedKelvin);
         return res;
     }
 
@@ -372,8 +458,10 @@ inline SessionNeutralAnchor solveSessionNeutralAnchor(
     return anchor;
 }
 
-// Applies a valid session anchor to a clip whose own frame lacked sufficient
-// neutral wall coverage (e.g. orange court filling 75% of the frame).
+// Applies a valid session anchor to a clip whose own frame merely showed too little
+// neutral wall (e.g. orange court filling 75% of the frame). A clip that was refused for
+// its skin tones, for its own creative light, or because it has no usable light estimate
+// keeps its own result: the solver decided that from the clip alone, never from the anchor.
 inline NeutralWbResult applySessionAnchorFallback(
     const NeutralWbResult& clipResult,
     const SessionNeutralAnchor& anchor,
@@ -384,6 +472,7 @@ inline NeutralWbResult applySessionAnchorFallback(
     }
     if (!clipResult.applied
         && clipResult.decision == NeutralWbDecision::PreservedLowNeutralCoverage
+        && clipResult.lowCoverageCause == LowCoverageCause::LittleNeutralSurface
         && anchor.valid)
     {
         NeutralWbResult out = clipResult;
