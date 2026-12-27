@@ -764,6 +764,9 @@ void mlvSetResyncFailureForTesting(int mode);
  * error; 0 = off. Pending returns the reads still to go (0 once it fired, or when off). */
 void mlvSetWalkReadFailureForTesting(int64_t nth);
 int64_t mlvWalkReadFailurePendingForTesting(void);
+/* The sort of the frame index by time, and the comparisons this thread made in it since the last call. */
+void mlvFrameIndexSortForTesting(frame_index_t * frame_index, uint32_t entries);
+uint64_t mlvTakeFrameIndexSortStepsForTesting(void);
 
 /* OLD DEPRACTEDFSDJKHJKLAJSKDLJ KLSDJKL AJSD LKSAJDLKSAJDLK DKJS */
 void cache_mlv_frames(mlvObject_t * video);

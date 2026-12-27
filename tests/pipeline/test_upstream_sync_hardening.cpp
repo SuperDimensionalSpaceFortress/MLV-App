@@ -23,6 +23,8 @@
 #include "ojph_decoder_test_stub.h"
 
 extern "C" {
+#include "../../src/dng/dng.h"
+#include "../../src/mlv/llrawproc/llrawproc.h"
 #include "../../src/mlv/video_mlv.h"
 }
 
@@ -35,7 +37,10 @@ extern "C" {
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -626,7 +631,7 @@ TEST(UpstreamSyncHardening, AllCompanionFilesEmptyOpensTheMainFile)
  * order; no frames = an empty file. */
 namespace {
 
-struct TimedFrame { uint32_t number; uint64_t time; };
+struct TimedFrame { uint32_t number; uint64_t time; bool hasData = true; };
 
 bool writeFrameFiles(const QTemporaryDir & dir, const std::vector<std::vector<TimedFrame>> & files)
 {
@@ -644,7 +649,8 @@ bool writeFrameFiles(const QTemporaryDir & dir, const std::vector<std::vector<Ti
             }
         }
         for (const TimedFrame & frame : files[f])
-            bytes.append(syntheticVidfBlock(QByteArray(static_cast<int>(kSyntheticPackedSize), '\x00'), frame.number, frame.time));
+            bytes.append(syntheticVidfBlock(QByteArray(frame.hasData ? static_cast<int>(kSyntheticPackedSize) : 0, '\x00'),
+                                            frame.number, frame.time));
         if (!writeSyntheticClip(sequenceFilePath(dir, file), bytes)) return false;
     }
     return true;
@@ -653,7 +659,7 @@ bool writeFrameFiles(const QTemporaryDir & dir, const std::vector<std::vector<Ti
 std::vector<TimedFrame> onTime(const std::vector<uint32_t> & numbers)
 {
     std::vector<TimedFrame> frames;
-    for (const uint32_t number : numbers) frames.push_back({ number, sequenceFrameTime(number) });
+    for (const uint32_t number : numbers) frames.push_back({ number, sequenceFrameTime(number), true });
     return frames;
 }
 
@@ -915,4 +921,496 @@ TEST(UpstreamSyncHardening, EmptyCompanionFilesAreCounted)
         const uint32_t counted = clip.video()->index_empty_chunks;
         ASSERT_EQ(row.count, counted);
     }
+}
+
+/* Round r2, B: one decision after the walk. Every number missing below the highest frame after the first empty file gets a
+ * placeholder, in whatever order the frames lie on disk. */
+TEST(UpstreamSyncHardening, EmptyCompanionFileBeforeFramesOutOfOrderKeepsEveryPlace)
+{
+    assertEveryFrameInItsPlace({ onTime({ 0, 1 }), {}, onTime({ 2, 4, 5 }) }, 6, 1);
+}
+
+TEST(UpstreamSyncHardening, LostFrameKeepsItsPlaceWhenOnlyALowerFrameFollowsTheEmptyFile)
+{
+    assertEveryFrameInItsPlace({ onTime({ 0, 1, 4 }), {}, onTime({ 3 }) }, 5, 1);
+}
+
+TEST(UpstreamSyncHardening, SecondLostFrameAfterTheEmptyFileKeepsItsPlace)
+{
+    assertEveryFrameInItsPlace({ onTime({ 0, 1 }), {}, onTime({ 4, 5, 7 }) }, 8, 3);
+}
+
+namespace {
+
+/* The frame numbers of the clip in index order; `placeholders` receives the count that the open reports. */
+std::vector<uint32_t> indexedNumbers(const SyntheticClip & clip, int * placeholders = nullptr)
+{
+    std::vector<uint32_t> numbers;
+    for (uint64_t index = 0; index < clip.video()->frames; ++index)
+    {
+        const uint32_t number = clip.video()->video_index[index].frame_number;
+        numbers.push_back(number);
+    }
+    if (placeholders) *placeholders = static_cast<int>(clip.video()->index_placeholder_frames);
+    return numbers;
+}
+
+std::string listed(const std::vector<uint32_t> & numbers)
+{
+    std::string text;
+    for (const uint32_t number : numbers) text += std::to_string(number) + " ";
+    return text;
+}
+
+} // namespace
+
+/* A limit, not a wish: a hole with no higher frame behind an empty file stays unfilled. */
+TEST(UpstreamSyncHardening, HoleWithNoHigherFrameAfterTheEmptyFileStaysUnfilled)
+{
+    struct Row { std::vector<std::vector<TimedFrame>> files; std::vector<uint32_t> index; };
+    const std::vector<Row> rows = { { { onTime({ 0, 2, 4 }), {} }, { 0, 2, 4 } },
+                                    { { onTime({ 0, 1, 3, 5 }), {}, onTime({ 2 }) }, { 0, 1, 2, 3, 5 } } };
+    for (const Row & row : rows)
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        ASSERT_TRUE(writeFrameFiles(dir, row.files));
+        SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+        ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+        ASSERT_EQ(listed(row.index), listed(indexedNumbers(clip)));
+    }
+}
+
+/* B and C against an oracle in set arithmetic: made-up recordings with lost frames, frames without data, neighbours swapped on
+ * disk (also over a file boundary) and up to two empty companion files. */
+TEST(UpstreamSyncHardening, GeneratedRecordingsGetExactlyThePlaceholdersTheRuleNames)
+{
+    std::mt19937 random(20261227u);
+    int with_empty = 0;
+    int with_placeholders = 0;
+    for (int round = 0; round < 250; ++round)
+    {
+        std::vector<TimedFrame> frames;
+        const uint32_t count = 3u + random() % 12u;
+        for (uint32_t number = 0; number < count; ++number)
+        {
+            if (random() % 6u != 0u) frames.push_back({ number, sequenceFrameTime(number), random() % 8u != 0u });
+        }
+        for (std::size_t f = 0; f + 1u < frames.size(); ++f)
+            if (random() % 4u == 0u) std::swap(frames[f], frames[f + 1u]);
+        std::vector<std::vector<TimedFrame>> files(1);
+        for (const TimedFrame & frame : frames)
+        {
+            if (random() % 3u == 0u) files.emplace_back();
+            files.back().push_back(frame);
+        }
+        if (files.size() > 1u)
+            for (int e = static_cast<int>(random() % 3u); e > 0; --e) files[1u + random() % (files.size() - 1u)].clear();
+
+        std::size_t first_empty = files.size();
+        std::set<uint32_t> held;
+        std::set<uint32_t> after;
+        bool before = false;
+        for (std::size_t file = 0; file < files.size(); ++file)
+        {
+            if (file > 0 && files[file].empty() && first_empty == files.size()) first_empty = file;
+            for (const TimedFrame & frame : files[file])
+            {
+                held.insert(frame.number);
+                if (file > first_empty) after.insert(frame.number); else before = true;
+            }
+        }
+        if (held.empty()) continue;
+        std::set<uint32_t> expected = held;
+        if (!after.empty())
+            for (uint32_t number = before ? *held.begin() : 0u; number < *after.rbegin(); ++number) expected.insert(number);
+        with_empty += first_empty < files.size() ? 1 : 0;
+        with_placeholders += expected.size() > held.size() ? 1 : 0;
+
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        ASSERT_TRUE(writeFrameFiles(dir, files));
+        SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+        ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+        int placeholders = -1;
+        const std::string actual = listed(indexedNumbers(clip, &placeholders));
+        const std::string wanted = listed(std::vector<uint32_t>(expected.begin(), expected.end()));
+        if (actual != wanted)
+        {
+            std::string disk;
+            for (const auto & file : files)
+            {
+                std::vector<uint32_t> numbers;
+                for (const TimedFrame & frame : file) numbers.push_back(frame.number);
+                disk += "{ " + listed(numbers) + "} ";
+            }
+            std::fprintf(stderr, "round %d on disk %s\n", round, disk.c_str());
+        }
+        ASSERT_EQ(wanted, actual);
+        ASSERT_EQ(static_cast<int>(expected.size() - held.size()), placeholders);
+    }
+    ASSERT_TRUE(with_empty > 50);
+    ASSERT_TRUE(with_placeholders > 20);
+}
+
+/* C. No file of these clips is empty, so the open gives the index that it gave before this PR. */
+namespace {
+
+const QByteArray kDamage(40, '\xff');   /* no block: the walk goes on at the next VIDF */
+
+QByteArray numberedFrame(uint32_t number, bool hasData = true)
+{
+    return syntheticVidfBlock(hasData ? QByteArray(static_cast<int>(kSyntheticPackedSize), '\x00') : QByteArray(), number,
+                              sequenceFrameTime(number));
+}
+
+bool writeDamagedClip(const QTemporaryDir & dir, const QByteArray & blocks)
+{
+    return writeSyntheticClip(sequenceFilePath(dir, kMainFile),
+                              syntheticMlviBlock(MLV_VIDEO_CLASS_RAW, 1)
+                                  + syntheticRawiBlock(static_cast<uint16_t>(kSyntheticWidth),
+                                                       static_cast<uint16_t>(kSyntheticHeight), kSyntheticBitdepth) + blocks);
+}
+
+} // namespace
+
+TEST(UpstreamSyncHardening, DamagedClipWithoutAnEmptyFileKeepsBothFramesWithoutData)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeDamagedClip(dir, numberedFrame(0) + numberedFrame(1) + kDamage + numberedFrame(3)
+                                          + numberedFrame(4, false) + numberedFrame(4, false)));
+    SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    int placeholders = -1;
+    ASSERT_EQ(std::string("0 1 2 3 4 4 "), listed(indexedNumbers(clip, &placeholders)));
+    ASSERT_EQ(1, placeholders);
+}
+
+TEST(UpstreamSyncHardening, DamagedClipWithoutAnEmptyFileKeepsItsPlaceholdersOfTwoGaps)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeDamagedClip(dir, numberedFrame(0) + numberedFrame(1) + kDamage + numberedFrame(5) + numberedFrame(2)
+                                          + kDamage + numberedFrame(6)));
+    SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    ASSERT_EQ(std::string("0 1 2 3 3 4 4 5 6 "), listed(indexedNumbers(clip)));
+}
+
+TEST(UpstreamSyncHardening, DamagedClipWithoutAnEmptyFileKeepsItsPreview)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeDamagedClip(dir, kDamage + numberedFrame(2)));
+    SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_PREVIEW);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    ASSERT_EQ(std::string("0 1 2 "), listed(indexedNumbers(clip)));
+}
+
+/* D. Steps are comparisons of the sort by time. n log2 n is the work of a merge sort. */
+namespace {
+
+uint64_t sortStepLimit(uint64_t entries)
+{
+    uint64_t rounds = 1;
+    while ((uint64_t(1) << rounds) < entries) ++rounds;
+    return entries * (rounds + 1u);
+}
+
+} // namespace
+
+TEST(UpstreamSyncHardening, OneDamagedFrameNumberDoesNotMakeTheIndexSortQuadratic)
+{
+    /* The largest gap that is filled: once with a frame that is late in time order and once with one far too early. */
+    const std::vector<std::vector<std::vector<TimedFrame>>> clips = {
+        { { { 0, 2000 }, { 1, 42000 } }, {}, { { 65538, 202000 }, { 2, 82000 } } },
+        { { { 0, 2000 }, { 1, 42000 } }, {}, { { 65538, 202000 }, { 65539, 10000 } } } };
+    for (const auto & files : clips)
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        ASSERT_TRUE(writeFrameFiles(dir, files));
+        mlvTakeFrameIndexSortStepsForTesting();
+        SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+        const uint64_t steps = mlvTakeFrameIndexSortStepsForTesting();
+        ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+        const uint64_t frames = clip.video()->frames;
+        std::fprintf(stderr, "frames=%llu steps=%llu limit=%llu\n", static_cast<unsigned long long>(frames),
+                     static_cast<unsigned long long>(steps), static_cast<unsigned long long>(sortStepLimit(frames)));
+        ASSERT_TRUE(frames > 65536u);   /* the gap was filled */
+        ASSERT_TRUE(steps <= sortStepLimit(frames));
+        for (uint64_t f = 1; f < frames; ++f)
+            if (clip.video()->video_index[f - 1u].frame_time > clip.video()->video_index[f].frame_time) ASSERT_TRUE(false);
+    }
+}
+
+TEST(UpstreamSyncHardening, IndexSortKeepsTheOrderOfEqualTimesInBoundedSteps)
+{
+    std::mt19937 random(4u);
+    for (const int shape : { 0, 1, 2, 3, 4, 5 })
+    {
+        uint64_t previous = 0;
+        for (const uint32_t entries : { 0u, 1u, 2u, 3u, 5u, 17u, 1000u, 2000u, 4000u })
+        {
+            std::vector<frame_index_t> index(entries);
+            for (uint32_t e = 0; e < entries; ++e)
+            {
+                std::memset(&index[e], 0, sizeof index[e]);
+                index[e].frame_number = e;   /* the order before the sort */
+                index[e].frame_time = shape == 0 ? e                                  /* in order */
+                    : shape == 1 ? entries - e                                        /* backwards */
+                    : shape == 2 ? random() % (entries / 4u + 1u)                     /* many equal times */
+                    : shape == 3 ? (e + 1u == entries ? 0u : e + 1u)                  /* the last one belongs to the front */
+                    : shape == 4 ? (e == 0 ? entries : e)                             /* the first one belongs to the end */
+                    : 7u;                                                             /* all equal */
+            }
+            std::vector<frame_index_t> expected = index;
+            std::stable_sort(expected.begin(), expected.end(), [](const frame_index_t & a, const frame_index_t & b) {
+                return a.frame_time < b.frame_time;
+            });
+            mlvTakeFrameIndexSortStepsForTesting();
+            mlvFrameIndexSortForTesting(index.data(), entries);
+            const uint64_t steps = mlvTakeFrameIndexSortStepsForTesting();
+            for (uint32_t e = 0; e < entries; ++e)
+            {
+                const uint32_t wanted = expected[e].frame_number;
+                const uint32_t actual = index[e].frame_number;
+                if (wanted != actual) ASSERT_EQ(wanted, actual);
+            }
+            if (steps > sortStepLimit(entries))
+                std::fprintf(stderr, "shape=%d entries=%u steps=%llu\n", shape, entries, static_cast<unsigned long long>(steps));
+            ASSERT_TRUE(steps <= sortStepLimit(entries));
+            if (entries > 1000u) ASSERT_TRUE(steps <= previous * 5u / 2u);   /* twice the entries: far below 4 times the steps */
+            previous = steps;
+        }
+    }
+}
+
+/* E, F and G. One file of a recording with sound: each part is a frame, with its sound block at the same time. */
+namespace {
+
+struct SoundFormat { uint16_t channels; uint16_t bits; uint32_t rate; };
+struct SoundPart { uint32_t number; uint64_t time; QByteArray sound; };
+
+QByteArray soundOf(int16_t value, int samples)
+{
+    const std::vector<int16_t> data(static_cast<std::size_t>(samples), value);
+    return QByteArray(reinterpret_cast<const char *>(data.data()), samples * static_cast<int>(sizeof data[0]));
+}
+
+bool writeSoundFiles(const QTemporaryDir & dir, const SoundFormat & format, const std::vector<std::vector<SoundPart>> & files,
+                     uint32_t fpsNom = 25000, uint32_t fpsDenom = 1000)
+{
+    for (std::size_t f = 0; f < files.size(); ++f)
+    {
+        const int file = static_cast<int>(f) - 1;
+        QByteArray bytes;
+        if (file == kMainFile || !files[f].empty())
+        {
+            bytes = syntheticMlviBlock(MLV_VIDEO_CLASS_RAW, static_cast<uint32_t>(files[f].size()));
+            const uint16_t wav = 1;   /* audioClass of the file header */
+            std::memcpy(bytes.data() + offsetof(mlv_file_hdr_t, audioClass), &wav, sizeof wav);
+            std::memcpy(bytes.data() + offsetof(mlv_file_hdr_t, sourceFpsNom), &fpsNom, sizeof fpsNom);
+            std::memcpy(bytes.data() + offsetof(mlv_file_hdr_t, sourceFpsDenom), &fpsDenom, sizeof fpsDenom);
+        }
+        if (file == kMainFile)
+        {
+            mlv_wavi_hdr_t wavi;
+            std::memset(&wavi, 0, sizeof wavi);
+            std::memcpy(wavi.blockType, "WAVI", 4);
+            wavi.blockSize = static_cast<uint32_t>(sizeof wavi);
+            wavi.timestamp = 1100;
+            wavi.format = 1;
+            wavi.channels = format.channels;
+            wavi.samplingRate = format.rate;
+            wavi.blockAlign = static_cast<uint16_t>(format.channels * format.bits / 8);
+            wavi.bytesPerSecond = format.rate * wavi.blockAlign;
+            wavi.bitsPerSample = format.bits;
+            bytes += syntheticRawiBlock(static_cast<uint16_t>(kSyntheticWidth), static_cast<uint16_t>(kSyntheticHeight),
+                                        kSyntheticBitdepth);
+            bytes += QByteArray(reinterpret_cast<const char *>(&wavi), sizeof wavi);
+        }
+        for (const SoundPart & part : files[f])
+        {
+            bytes += syntheticVidfBlock(QByteArray(static_cast<int>(kSyntheticPackedSize), '\x00'), part.number, part.time);
+            if (part.sound.isEmpty()) continue;
+            mlv_audf_hdr_t audf;
+            std::memset(&audf, 0, sizeof audf);
+            std::memcpy(audf.blockType, "AUDF", 4);
+            audf.blockSize = static_cast<uint32_t>(sizeof audf) + static_cast<uint32_t>(part.sound.size());
+            audf.timestamp = part.time;
+            audf.frameNumber = part.number;
+            bytes += QByteArray(reinterpret_cast<const char *>(&audf), sizeof audf) + part.sound;
+        }
+        if (!writeSyntheticClip(sequenceFilePath(dir, file), bytes)) return false;
+    }
+    return true;
+}
+
+/* The usable sound of the clip. */
+QByteArray loadedSound(const SyntheticClip & clip)
+{
+    if (!clip.video()->audio_data) return QByteArray();
+    return QByteArray(reinterpret_cast<const char *>(clip.video()->audio_data), static_cast<int>(clip.video()->audio_size));
+}
+
+const SoundFormat kMono16 = { 1, 16, 48000 };   /* 1920 samples a frame at 25 frames per second */
+
+} // namespace
+
+TEST(UpstreamSyncHardening, SilenceOfUnsigned8BitSoundIsItsMiddleValue)
+{
+    /* Frame 1 is lost with its file. */
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeSoundFiles(dir, { 1, 8, 48000 }, { { { 0, 2000, QByteArray(1920, '\x90') } }, {},
+                                                        { { 2, 82000, QByteArray(1920, '\xa0') } } }));
+    SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    const QByteArray sound = loadedSound(clip);
+    ASSERT_TRUE(sound.size() >= 5760);
+    ASSERT_TRUE(sound.mid(0, 1920) == QByteArray(1920, '\x90'));
+    ASSERT_EQ(0x80, static_cast<int>(static_cast<unsigned char>(sound[1920])));
+    ASSERT_TRUE(sound.mid(1920, 1920) == QByteArray(1920, '\x80'));
+    ASSERT_TRUE(sound.mid(3840, 1920) == QByteArray(1920, '\xa0'));
+    ASSERT_TRUE(sound.mid(5760) == QByteArray(sound.size() - 5760, '\x80'));   /* the rest of the last block */
+}
+
+TEST(UpstreamSyncHardening, SoundAfterAnEmptyFileStaysWithItsFrameWhenTheFrameTimesAreUneven)
+{
+    /* Frame 2 comes 120 ms after frame 0, not 80 ms: its place in the clip is still the third. */
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeSoundFiles(dir, kMono16, { { { 0, 2000, soundOf(1000, 1920) } }, {}, { { 2, 122000, soundOf(2000, 1920) } },
+                                                {}, { { 4, 302000, soundOf(3000, 1920) } } }));
+    SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    ASSERT_EQ(5, static_cast<int>(getMlvFrames(clip.video())));
+    const QByteArray sound = loadedSound(clip);
+    ASSERT_TRUE(sound.size() >= 5 * 3840);
+    for (int frame = 0; frame < 5; ++frame)
+    {
+        const int16_t value = static_cast<int16_t>(frame % 2 ? 0 : 1000 + 500 * frame);
+        if (sound.mid(frame * 3840, 3840) != soundOf(value, 1920)) std::fprintf(stderr, "the sound of frame %d is wrong\n", frame);
+        ASSERT_TRUE(sound.mid(frame * 3840, 3840) == soundOf(value, 1920));
+    }
+}
+
+TEST(UpstreamSyncHardening, FirstSoundAfterAnEmptyFileStaysWithItsFrameWhenTheFrameTimesAreUneven)
+{
+    /* No sound before the empty file. */
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeSoundFiles(dir, kMono16, { { { 0, 2000, {} }, { 1, 42000, {} } }, {},
+                                                { { 3, 202000, soundOf(2000, 1920) } } }));
+    SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    ASSERT_EQ(4, static_cast<int>(getMlvFrames(clip.video())));
+    const QByteArray sound = loadedSound(clip);
+    ASSERT_TRUE(sound.size() >= 4 * 3840);
+    ASSERT_TRUE(sound.mid(0, 3 * 3840) == soundOf(0, 3 * 1920));
+    ASSERT_TRUE(sound.mid(3 * 3840, 3840) == soundOf(2000, 1920));
+}
+
+TEST(UpstreamSyncHardening, SoundOfAClipWithoutAnEmptyFileStaysUnmoved)
+{
+    /* The same uneven times with no empty file: the blocks follow each other, as before this PR. */
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeSoundFiles(dir, kMono16, { { { 0, 2000, soundOf(1000, 1920) } }, { { 1, 122000, soundOf(2000, 1920) } },
+                                                { { 2, 162000, soundOf(3000, 1920) } } }));
+    SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    ASSERT_TRUE(loadedSound(clip).left(3 * 3840) == soundOf(1000, 1920) + soundOf(2000, 1920) + soundOf(3000, 1920));
+}
+
+TEST(UpstreamSyncHardening, DamagedTimeAfterAnEmptyFileDoesNotWrapTheSizeOfTheSilence)
+{
+    /* The time between the blocks times the rate times 32 bytes a sample is a little more than 2^64. */
+    const uint64_t far = 2000u + 1501199875790300000u;
+    const QByteArray first(64 * 32, '\x11');
+    const QByteArray second(64 * 32, '\x22');
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeSoundFiles(dir, { 8, 32, 384000 }, { { { 0, 2000, first } }, {}, { { 2, far, second } } }));
+    SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    ASSERT_EQ(3, static_cast<int>(getMlvFrames(clip.video())));
+    const QByteArray sound = loadedSound(clip);
+    const int place = 2 * 384000 / 25 * 32;
+    ASSERT_TRUE(sound.size() >= place + second.size());
+    ASSERT_TRUE(sound.left(first.size()) == first);
+    ASSERT_EQ(place, static_cast<int>(sound.indexOf(second)));
+}
+
+TEST(UpstreamSyncHardening, SilenceThatNoSizeCanHoldIsRefused)
+{
+    /* One frame in 2^32 - 1 seconds: 400 of them hold more than 2^64 bytes of sound. */
+    const QByteArray block(64 * 32, '\x11');
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeSoundFiles(dir, { 8, 32, 384000 }, { { { 0, 2000, block } }, {}, { { 400, 16002000, block } } }, 1u,
+                                0xffffffffu));
+    SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    ASSERT_EQ(401, static_cast<int>(getMlvFrames(clip.video())));
+    ASSERT_TRUE(clip.video()->audio_data == nullptr);
+    ASSERT_EQ(0, static_cast<int>(clip.video()->audio_size));
+}
+
+/* H. */
+TEST(UpstreamSyncHardening, PreviewOpenPastAnEmptyCompanionFileSkipsAFrameWithoutData)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeFrameFiles(dir, { {}, {}, { { 1, 42000, false }, { 2, 82000, false } }, onTime({ 4, 5 }) }));
+    SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_PREVIEW);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    ASSERT_EQ(kSyntheticPackedSize, clip.indexedFrameSize(0));
+    ASSERT_EQ(std::string("4 "), listed(indexedNumbers(clip)));
+    ASSERT_EQ(3, static_cast<int>(clip.video()->video_index[0].chunk_num));
+}
+
+TEST(UpstreamSyncHardening, PreviewOpenWithNoPictureAtAllStillOpens)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeFrameFiles(dir, { {}, {}, { { 1, 42000, false }, { 2, 82000, false } } }));
+    SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_PREVIEW);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    ASSERT_EQ(1, static_cast<int>(getMlvFrames(clip.video())));
+}
+
+/* I. The dark recording's main file holds no frame; its first frame lies in the companion file. The clip has 14 bit, so nothing
+ * is lifted: 3000 - 600 + 512 = 2912. Sample 1 is far below its dark sample and ends at 0. */
+TEST(UpstreamSyncHardening, ExternalDarkFrameInACompanionFileIsSubtractedFrom14Bit)
+{
+    const std::size_t pixels = static_cast<std::size_t>(kSyntheticWidth) * kSyntheticHeight;
+    std::vector<uint16_t> dark(pixels, 600);
+    dark[1] = 5000;
+    std::vector<uint16_t> packed(kSyntheticPackedSize / 2u);
+    dng_pack_image_bits(packed.data(), dark.data(), kSyntheticWidth, kSyntheticHeight, kSyntheticBitdepth, 0);
+    QTemporaryDir darkDir;
+    QTemporaryDir dir;
+    ASSERT_TRUE(darkDir.isValid() && dir.isValid());
+    ASSERT_TRUE(writeFrameFiles(darkDir, { {}, onTime({ 0 }) }));
+    ASSERT_TRUE(writeSyntheticClip(sequenceFilePath(darkDir, 0),
+                                   syntheticMlviBlock(MLV_VIDEO_CLASS_RAW, 1)
+                                       + syntheticVidfBlock(QByteArray(reinterpret_cast<const char *>(packed.data()),
+                                                                       static_cast<int>(kSyntheticPackedSize)), 0)));
+    ASSERT_TRUE(writeFrameFiles(dir, { onTime({ 0 }) }));
+    SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    QByteArray darkPath = QDir::toNativeSeparators(sequenceFilePath(darkDir, kMainFile)).toLocal8Bit();
+    llrpSetFixRawMode(clip.video(), 1);
+    llrpSetFocusPixelMode(clip.video(), 0);
+    llrpSetBadPixelMode(clip.video(), 0);
+    llrpInitDarkFrameExtFileName(clip.video(), darkPath.data());
+    llrpSetDarkFrameMode(clip.video(), 1);   /* DF_EXT */
+    std::vector<uint16_t> frame(pixels, 3000);
+    applyLLRawProcObject(clip.video(), frame.data(), frame.size() * sizeof(frame[0]));
+    ASSERT_EQ(2912, static_cast<int>(frame[0]));
+    ASSERT_EQ(0, static_cast<int>(frame[1]));
+    ASSERT_EQ(2912, static_cast<int>(frame[pixels - 1u]));
 }

@@ -33,6 +33,7 @@ static void runStageTimingHookOnce(void (*&hook)())
 #include "playback_path_test_state.h"
 
 #include "../../src/debug/StageTiming.h"
+#include "../../src/dng/dng_reader.h"
 #include "../../src/mlv/llrawproc/llrawproc.h"
 
 #include <QByteArray>
@@ -645,10 +646,10 @@ void append_block(QByteArray & bytes, const Block & block)
     bytes.append(reinterpret_cast<const char *>(&block), static_cast<int>(sizeof block));
 }
 
-std::vector<uint16_t> route_rows()
+std::vector<uint16_t> route_rows(int bits = 12)
 {
     // 12 bit, black 128. Dark rows 128 + 10..50, bright rows 128 + 80..400. Lifted twice, the brightest sample is
-    // 528 * 16 = 8448, still a 14 bit number, so the bug reading is not cut off at white.
+    // 528 * 16 = 8448, still a 14 bit number, so the bug reading is not cut off at white. 10 bit: a quarter of each.
     std::vector<uint16_t> rows(static_cast<std::size_t>(kRoutePicture) * kRoutePicture);
     for (int y = 0; y < kRoutePicture; ++y)
     {
@@ -656,14 +657,16 @@ std::vector<uint16_t> route_rows()
         {
             const int signal = 10 + (40 * x) / (kRoutePicture - 1);
             rows[static_cast<std::size_t>(y) * kRoutePicture + x] =
-                static_cast<uint16_t>(128 + ((y % 4 < 2) ? signal : 8 * signal));
+                static_cast<uint16_t>((128 + ((y % 4 < 2) ? signal : 8 * signal)) >> (12 - bits));
         }
     }
     return rows;
 }
 
-bool write_route_clip(const QString & path)
+bool write_route_clip(const QString & path, int bits = 12, bool smaller_than_sensor = true)
 {
+    const int sensor_width = smaller_than_sensor ? 288 : kRoutePicture;
+    const int sensor_height = smaller_than_sensor ? 264 : kRoutePicture;
     mlv_file_hdr_t header = {};
     std::memcpy(header.fileMagic, "MLVI", 4);
     header.blockSize = sizeof header;
@@ -681,13 +684,13 @@ bool write_route_clip(const QString & path)
     rawi.xRes = kRoutePicture;
     rawi.yRes = kRoutePicture;
     rawi.raw_info.api_version = 1;
-    rawi.raw_info.width = 288;
-    rawi.raw_info.height = 264;
-    rawi.raw_info.pitch = 288 * 12 / 8;
-    rawi.raw_info.frame_size = 288 * 264 * 12 / 8;
-    rawi.raw_info.bits_per_pixel = 12;
-    rawi.raw_info.black_level = 128;
-    rawi.raw_info.white_level = 3750;
+    rawi.raw_info.width = sensor_width;
+    rawi.raw_info.height = sensor_height;
+    rawi.raw_info.pitch = sensor_width * bits / 8;
+    rawi.raw_info.frame_size = sensor_width * sensor_height * bits / 8;
+    rawi.raw_info.bits_per_pixel = bits;
+    rawi.raw_info.black_level = 128 >> (12 - bits);
+    rawi.raw_info.white_level = 3750 >> (12 - bits);
     rawi.raw_info.cfa_pattern = 0x02010100;
     rawi.raw_info.calibration_illuminant1 = 21;
     // The camera is unknown, so the colour matrix comes from here. All zero would be 0 / 0 and a white picture.
@@ -698,9 +701,9 @@ bool write_route_clip(const QString & path)
         rawi.raw_info.color_matrix1[2 * i + 1] = 10000;
     }
 
-    std::vector<uint16_t> rows = route_rows();
-    std::vector<uint16_t> packed(rows.size() * 12u / 16u);
-    dng_pack_image_bits(packed.data(), rows.data(), kRoutePicture, kRoutePicture, 12, 0);
+    std::vector<uint16_t> rows = route_rows(bits);
+    std::vector<uint16_t> packed(rows.size() * static_cast<std::size_t>(bits) / 16u);
+    dng_pack_image_bits(packed.data(), rows.data(), kRoutePicture, kRoutePicture, static_cast<uint32_t>(bits), 0);
     mlv_vidf_hdr_t vidf = {};
     std::memcpy(vidf.blockType, "VIDF", 4);
     vidf.blockSize = static_cast<uint32_t>(sizeof vidf + packed.size() * sizeof(packed[0]));
@@ -784,6 +787,247 @@ TEST(DualIsoAppliedOutcome, ReducedSizeRouteIsAsBrightWithARawFixThatFindsNothin
         ASSERT_TRUE(without_fix < 65535.0 / 1.55);   // room for the bug reading: a white picture could not show it
         ASSERT_TRUE(ratio < kLimit);
         ASSERT_TRUE(ratio > 1.0 / kLimit);
+    }
+}
+
+// Round r2, A. A run that ends in the clip's own bit depth also ends at the clip's own levels: the samples and the levels go up
+// to 14 bit together and come back together.
+namespace
+{
+
+struct Levels { int bits, black, white; };
+
+// What the thread's last run reports and what the clip object holds afterwards must both be `expected`.
+void assert_levels(const char * where, mlvObject_t * video, const Levels & expected)
+{
+    Levels last = {};
+    ASSERT_EQ(1, llrpLastOutputLevelsForCurrentThread(video, &last.bits, &last.black, &last.white));
+    const Levels held = { video->llrawproc->dng_bit_depth, video->llrawproc->dng_black_level, video->llrawproc->dng_white_level };
+    for (const Levels & levels : { last, held })
+    {
+        if (levels.bits != expected.bits || levels.black != expected.black || levels.white != expected.white)
+        {
+            std::fprintf(stderr, "%s: levels %d/%d/%d, expected %d/%d/%d\n", where, levels.bits, levels.black, levels.white,
+                         expected.bits, expected.black, expected.white);
+        }
+        ASSERT_EQ(expected.bits, levels.bits);
+        ASSERT_EQ(expected.black, levels.black);
+        ASSERT_EQ(expected.white, levels.white);
+    }
+}
+
+std::string clip_label(int bits, bool smaller, bool with_dims)
+{
+    return "bits=" + std::to_string(bits) + (smaller ? " cropped" : " full size") + (with_dims ? " with_dims" : "");
+}
+
+} // namespace
+
+TEST(DualIsoAppliedOutcome, RunWithoutAMergeEndsAtTheClipsOwnLevelsBelow14Bit)
+{
+    for (const int bits : { 10, 12 })
+    {
+        for (const bool smaller : { true, false })
+        {
+            for (const bool with_dims : { false, true })
+            {
+                const std::vector<uint16_t> source = interleaved_rows(bits);
+                SmallPictureClip clip(bits, smaller);
+                mlvObject_t * video = clip.fixture.video();
+                llrpSetDualIsoMode(video, 0);
+                std::vector<uint16_t> out;
+                run_dual_iso_outcome(clip.fixture, with_dims, source, out);
+                ASSERT_TRUE(out == source);
+                assert_levels(clip_label(bits, smaller, with_dims).c_str(), video,
+                              { bits, 2048 >> (14 - bits), 15000 >> (14 - bits) });
+            }
+        }
+    }
+}
+
+// The full mode is on, but the clip has no Dual ISO data, so there is no merge and nothing stays at 14 bit.
+TEST(DualIsoAppliedOutcome, FullModeOnAClipWithoutDualIsoDataReturnsTheInputBelow14Bit)
+{
+    for (const int bits : { 10, 12 })
+    {
+        for (const bool smaller : { true, false })
+        {
+            for (const bool with_dims : { false, true })
+            {
+                const std::vector<uint16_t> source = interleaved_rows(bits);
+                SmallPictureClip clip(bits, smaller);
+                mlvObject_t * video = clip.fixture.video();
+                llrpSetDualIsoMode(video, 1);
+                video->llrawproc->diso_validity = DISO_INVALID;
+                std::vector<uint16_t> out;
+                run_dual_iso_outcome(clip.fixture, with_dims, source, out);
+                const std::string label = clip_label(bits, smaller, with_dims);
+                if (out != source) std::fprintf(stderr, "%s: sample 0 was %d, is %d\n", label.c_str(), source[0], out[0]);
+                ASSERT_TRUE(out == source);
+                assert_levels(label.c_str(), video, { bits, 2048 >> (14 - bits), 15000 >> (14 - bits) });
+            }
+        }
+    }
+}
+
+// The preview mode stretches a restricted lossless range: 14 bit 2048..4092 becomes 2048..16352, so 12 bit 512..4088. These
+// levels, not the clip's 512..1023, belong to the samples of this run.
+TEST(DualIsoAppliedOutcome, PreviewModeKeepsTheStretchedRangeInTheClipsOwnBitDepth)
+{
+    std::vector<uint16_t> source = interleaved_rows(12);
+    for (uint16_t & sample : source) sample = static_cast<uint16_t>(std::min(1023, 512 + (sample - 512) / 5));
+    SmallPictureClip clip(12, true);
+    mlvObject_t * video = clip.fixture.video();
+    video->MLVI.videoClass |= MLV_VIDEO_CLASS_FLAG_LJ92;
+    video->RAWI.raw_info.white_level = 1023;
+    llrpResetDngBWLevels(video);
+    llrpSetDualIsoMode(video, 2);
+    std::vector<uint16_t> out;
+    run_dual_iso_outcome(clip.fixture, false, source, out);
+    ASSERT_TRUE(*std::max_element(out.begin(), out.end()) <= 4095);
+    assert_levels("preview", video, { 12, 512, 4088 });
+}
+
+// The file that a CinemaDNG export writes: tags 258, 50714 and 50717 are the clip's, and its strip holds the clip's samples.
+TEST(DualIsoAppliedOutcome, DngExportBelow14BitHasTheBitDepthAndTheLevelsOfItsSamples)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    int wrong = 0;
+    for (const int bits : { 10, 12 })
+    {
+        const std::vector<uint16_t> source = route_rows(bits);
+        for (const bool smaller : { true, false })
+        {
+            const QString clip_path = dir.filePath(QStringLiteral("levels-%1-%2.testclip").arg(bits).arg(smaller ? 1 : 0));
+            ASSERT_TRUE(write_route_clip(clip_path, bits, smaller));
+            for (const bool full_mode_without_data : { false, true })
+            {
+                for (const int raw_state : { UNCOMPRESSED_RAW, COMPRESSED_RAW })
+                {
+                    MlvPipelineFixture fixture;
+                    QString error_message;
+                    ASSERT_TRUE(fixture.openClipFile(clip_path, &error_message));
+                    mlvObject_t * video = fixture.video();
+                    llrpSetFixRawMode(video, 1);
+                    video->llrawproc->diso_validity = DISO_INVALID;
+                    llrpSetDualIsoMode(video, full_mode_without_data ? 1 : 0);
+                    llrpSetFocusPixelMode(video, 0);
+                    llrpSetBadPixelMode(video, 0);
+                    llrpSetVerticalStripeMode(video, 0);
+                    llrpSetPatternNoiseMode(video, 0);
+
+                    QByteArray dng_path = dir.filePath(QStringLiteral("frame.dng")).toLocal8Bit();
+                    int32_t par[4] = { 1, 1, 1, 1 };
+                    dngObject_t * dng = initDngObject(video, raw_state, 25.0, par);
+                    ASSERT_TRUE(dng != nullptr);
+                    const int saved = saveDngFrame(video, dng, 0, dng_path.data(), nullptr);
+                    freeDngObject(dng);
+                    ASSERT_EQ(0, saved);
+
+                    dng_frame_info_t info = {};
+                    ASSERT_EQ(0, dng_reader_parse_file(dng_path.constData(), &info));
+                    ASSERT_EQ(static_cast<uint32_t>(kRoutePicture), info.width);
+                    ASSERT_EQ(static_cast<uint32_t>(kRoutePicture), info.height);
+                    QFile file(QString::fromLocal8Bit(dng_path));
+                    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+                    ASSERT_TRUE(file.seek(static_cast<qint64>(info.strip_offset)));
+                    const QByteArray strip = file.read(static_cast<qint64>(info.strip_byte_count));
+                    // the strip is read at the clip's bit depth: that is how it was packed
+                    dng_frame_info_t own = info;
+                    own.bits_per_sample = static_cast<uint16_t>(bits);
+                    std::vector<uint16_t> decoded(source.size());
+                    const int read = dng_reader_decode_strip(&own, reinterpret_cast<const uint8_t *>(strip.constData()),
+                                                             static_cast<std::size_t>(strip.size()), decoded.data());
+                    const bool samples_ok = read == 0 && decoded == source;
+                    const int black = 128 >> (12 - bits);
+                    const int white = 3750 >> (12 - bits);
+                    if (info.bits_per_sample != bits || info.black_level != black || info.white_level != white || !samples_ok)
+                    {
+                        ++wrong;
+                        std::fprintf(stderr, "bits=%d %s %s full mode=%d: tags 258=%d 50714=%d 50717=%d, expected %d %d %d; "
+                                     "samples %s\n", bits, smaller ? "cropped" : "full size",
+                                     raw_state == COMPRESSED_RAW ? "compressed" : "uncompressed", full_mode_without_data ? 1 : 0,
+                                     info.bits_per_sample, info.black_level, info.white_level, bits, black, white,
+                                     samples_ok ? "equal" : "differ");
+                    }
+                }
+            }
+        }
+    }
+    ASSERT_EQ(0, wrong);
+}
+
+// The scaled entry refuses a dark frame of another size. A refused frame is still the caller's, so it goes back as it came.
+TEST(DualIsoAppliedOutcome, RefusedDarkFrameSizeReturnsTheInputBelow14Bit)
+{
+    for (const int bits : { 10, 12 })
+    {
+        const std::vector<uint16_t> source = interleaved_rows(bits);
+        SmallPictureClip clip(bits, false);
+        llrawprocObject_t * raw = clip.fixture.video()->llrawproc;
+        raw->dark_frame_size = 64;
+        raw->dark_frame_data = static_cast<uint16_t *>(std::calloc(raw->dark_frame_size + 4u, 1));   // freed with the clip
+        ASSERT_TRUE(raw->dark_frame_data != nullptr);
+        raw->dark_frame_hdr.bits_per_pixel = static_cast<uint32_t>(bits);
+        raw->dark_frame_loaded_mode = 2;   // DF_INT (darkframe.h)
+        raw->dark_frame = 2;
+        raw->dark_frame_version++;
+        std::vector<uint16_t> out;
+        int rc = -1;
+        run_dual_iso_outcome(clip.fixture, true, source, out, &rc);
+        ASSERT_EQ(0, rc);
+        if (out != source) std::fprintf(stderr, "bits=%d: sample 0 was %d, is %d\n", bits, source[0], out[0]);
+        ASSERT_TRUE(out == source);
+    }
+}
+
+// sol 9. The raw fixes are switched off between the lift and the second look at the switch: the frame goes back as it came.
+// The test holds the lock that the run needs for its second look, so the order does not depend on time.
+TEST(DualIsoAppliedOutcome, RawFixSwitchedOffDuringTheRunReturnsTheInputBelow14Bit)
+{
+    for (const int bits : { 10, 12 })
+    {
+        for (const bool with_dims : { false, true })
+        {
+            const std::vector<uint16_t> source = interleaved_rows(bits);
+            SmallPictureClip clip(bits, false);
+            mlvObject_t * video = clip.fixture.video();
+            std::vector<uint16_t> out = source;
+            std::vector<uint16_t> lifted = source;
+            for (uint16_t & sample : lifted) sample = static_cast<uint16_t>(sample << (14 - bits));
+            const std::size_t bytes = out.size() * sizeof(out[0]);
+            llrawprocWorkerState_t worker;   // the run's own, so that it takes no lock before the lift
+            llrpInitWorkerState(&worker);
+            pthread_mutex_lock(&video->llrawproc_mutex);
+            std::thread run([&] {
+                if (with_dims)
+                    applyLLRawProcObjectWorker_with_dims(video, out.data(), bytes, kPicture, kPicture, &worker, 0);
+                else
+                    applyLLRawProcObjectWorker(video, out.data(), bytes, &worker, 0);
+            });
+            // The run stops at the lock. The last sample is lifted last or by another thread of the lift, so all are looked at.
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);   // a bound for a hang only
+            const auto all_lifted = [&] {
+                for (std::size_t i = 0; i < out.size(); ++i)
+                    if (__atomic_load_n(&out[i], __ATOMIC_ACQUIRE) != lifted[i]) return false;
+                return true;
+            };
+            bool seen = all_lifted();
+            while (!seen && std::chrono::steady_clock::now() < deadline)
+            {
+                std::this_thread::yield();
+                seen = all_lifted();
+            }
+            video->llrawproc->fix_raw = 0;
+            pthread_mutex_unlock(&video->llrawproc_mutex);
+            run.join();
+            llrpFreeWorkerState(&worker);
+            ASSERT_TRUE(seen);
+            if (out != source)
+                std::fprintf(stderr, "bits=%d with_dims=%d: sample 0 was %d, is %d\n", bits, with_dims ? 1 : 0, source[0], out[0]);
+            ASSERT_TRUE(out == source);
+        }
     }
 }
 

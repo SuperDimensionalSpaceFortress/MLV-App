@@ -6663,6 +6663,24 @@ static void undo_14bit(uint16_t * raw_image_buff, size_t raw_image_size, uint32_
     }
 }
 
+/* The end of a run on a clip below 14 bit: the samples go back to the clip's own bit depth, and the levels that the run
+ * reports (the tags of a CinemaDNG file) go back with them. */
+static void llrawproc_return_to_own_depth(llrawprocWorkerState_t * worker,
+                                          struct raw_info * raw_info,
+                                          uint16_t * raw_image_buff,
+                                          size_t raw_image_size,
+                                          uint32_t bpp)
+{
+    const int bits_shift = 14 - (int)bpp;
+    const int rounding = 1 << (bits_shift - 1);
+    const int level_max = (1 << bpp) - 1;
+    undo_14bit(raw_image_buff, raw_image_size, bpp);
+    raw_info->black_level = MIN((raw_info->black_level + rounding) >> bits_shift, level_max);
+    raw_info->white_level = MIN((raw_info->white_level + rounding) >> bits_shift, level_max);
+    raw_info->bits_per_pixel = (int)bpp;
+    llrawproc_worker_reset_dng_bw_levels(worker, raw_info);
+}
+
 /* rescale restricted to imaginary 10-12bit levels of lossless raw data to about real 14bit range */
 static int scale_restricted_range(struct raw_info * raw_info,
                                   uint16_t * image_data,
@@ -6995,6 +7013,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
     if (!shared->fix_raw)
     {
         pthread_mutex_unlock(&video->llrawproc_mutex);
+        if (original_bits_per_pixel < 14) undo_14bit(raw_image_buff, raw_image_size, original_bits_per_pixel);
         g_llrawproc_last_shared_lock_ms = (mlv_stage_timing_now() - shared_lock_start) * 1000.0;
         g_llrawproc_last_total_ms = (mlv_stage_timing_now() - apply_start) * 1000.0;
         if (using_stack_worker) llrawproc_free_worker_state(worker);
@@ -8171,9 +8190,10 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         chroma_smooth_ms += (mlv_stage_timing_now() - chroma_smooth_start) * 1000.0;
     }
 
-    if (original_bits_per_pixel < 14 && dual_iso_mode != 1)
+    /* The full Dual ISO merge ends in 16 bit. In that mode a clip without Dual ISO data is not merged. */
+    if (original_bits_per_pixel < 14 && !(diso_validity && dual_iso_mode == 1))
     {
-        undo_14bit(raw_image_buff, raw_image_size, video->RAWI.raw_info.bits_per_pixel);
+        llrawproc_return_to_own_depth(worker, &raw_info, raw_image_buff, raw_image_size, original_bits_per_pixel);
     }
 
     {
@@ -8712,6 +8732,7 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
     if (!shared->fix_raw)
     {
         pthread_mutex_unlock(&video->llrawproc_mutex);
+        if (original_bits_per_pixel < 14) undo_14bit(raw_image_buff, raw_image_size, original_bits_per_pixel);
         g_llrawproc_last_shared_lock_ms = (mlv_stage_timing_now() - shared_lock_start) * 1000.0;
         g_llrawproc_last_total_ms = (mlv_stage_timing_now() - apply_start) * 1000.0;
         if (using_stack_worker) llrawproc_free_worker_state(worker);
@@ -8736,6 +8757,7 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
         else if (worker->dark_frame_size != 0)
         {
             pthread_mutex_unlock(&video->llrawproc_mutex);
+            if (original_bits_per_pixel < 14) undo_14bit(raw_image_buff, raw_image_size, original_bits_per_pixel);
             g_llrawproc_last_shared_lock_ms = (mlv_stage_timing_now() - shared_lock_start) * 1000.0;
             g_llrawproc_last_total_ms = (mlv_stage_timing_now() - apply_start) * 1000.0;
             if (using_stack_worker) llrawproc_free_worker_state(worker);
@@ -9014,10 +9036,10 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
         chroma_smooth_ms += (mlv_stage_timing_now() - chroma_smooth_start) * 1000.0;
     }
 
-    if (original_bits_per_pixel < 14 && dual_iso_mode != 1)
+    if (original_bits_per_pixel < 14 && !(diso_validity && dual_iso_mode == 1))
     {
         const double undo_14bit_start = mlv_stage_timing_now();
-        undo_14bit(raw_image_buff, raw_image_size, video->RAWI.raw_info.bits_per_pixel);
+        llrawproc_return_to_own_depth(worker, &raw_info, raw_image_buff, raw_image_size, original_bits_per_pixel);
         g_llrawproc_last_residual.make_14bit_ms += (mlv_stage_timing_now() - undo_14bit_start) * 1000.0;
     }
 
