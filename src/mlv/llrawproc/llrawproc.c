@@ -6925,7 +6925,9 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
     }
 
     struct raw_info raw_info = video->RAWI.raw_info;
-    const int original_bits_per_pixel = video->RAWI.raw_info.bits_per_pixel;
+    const int original_bits_per_pixel = raw_info.bits_per_pixel;
+    const int original_black_level = raw_info.black_level;
+    const int original_white_level = raw_info.white_level;
     const int x_res = video->RAWI.xRes;
     const int y_res = video->RAWI.yRes;
     const int camera_id = video->IDNT.cameraModel;
@@ -7386,8 +7388,8 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                     undo_14bit(raw_image_buff,
                                raw_image_size,
                                original_bits_per_pixel);
-                    raw_info.black_level = video->RAWI.raw_info.black_level;
-                    raw_info.white_level = video->RAWI.raw_info.white_level;
+                    raw_info.black_level = original_black_level;
+                    raw_info.white_level = original_white_level;
                     raw_info.bits_per_pixel = original_bits_per_pixel;
                     llrawproc_worker_reset_dng_bw_levels(worker, &raw_info);
                 }
@@ -7408,6 +7410,10 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                         undo_14bit(raw_image_buff,
                                    raw_image_size,
                                    original_bits_per_pixel);
+                        raw_info.black_level = original_black_level;
+                        raw_info.white_level = original_white_level;
+                        raw_info.bits_per_pixel = original_bits_per_pixel;
+                        llrawproc_worker_reset_dng_bw_levels(worker, &raw_info);
                     }
                     if (using_stack_worker) llrawproc_free_worker_state(worker);
                     return;
@@ -7431,8 +7437,8 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                     undo_14bit(raw_image_buff,
                                raw_image_size,
                                original_bits_per_pixel);
-                    raw_info.black_level = video->RAWI.raw_info.black_level;
-                    raw_info.white_level = video->RAWI.raw_info.white_level;
+                    raw_info.black_level = original_black_level;
+                    raw_info.white_level = original_white_level;
                     raw_info.bits_per_pixel = original_bits_per_pixel;
                     llrawproc_worker_reset_dng_bw_levels(worker, &raw_info);
                 }
@@ -7915,19 +7921,19 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                 {
                     memcpy(raw_image_buff, dual_iso_failure_backup, raw_image_size);
                 }
+                llrawproc_restore_worker_runtime_state(
+                    worker,
+                    &worker->seeded_runtime_state);
                 if (original_bits_per_pixel < 14)
                 {
                     undo_14bit(raw_image_buff,
                                raw_image_size,
                                original_bits_per_pixel);
-                    raw_info.black_level = video->RAWI.raw_info.black_level;
-                    raw_info.white_level = video->RAWI.raw_info.white_level;
+                    raw_info.black_level = original_black_level;
+                    raw_info.white_level = original_white_level;
                     raw_info.bits_per_pixel = original_bits_per_pixel;
                     llrawproc_worker_reset_dng_bw_levels(worker, &raw_info);
                 }
-                llrawproc_restore_worker_runtime_state(
-                    worker,
-                    &worker->seeded_runtime_state);
             }
             else
             {
@@ -8658,7 +8664,9 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
     /* Build a local raw_info with the override dimensions. The dual ISO
      * recon reads raw_info.width/height/pitch + active_area. */
     struct raw_info raw_info = video->RAWI.raw_info;
-    const int original_bits_per_pixel = video->RAWI.raw_info.bits_per_pixel;
+    const int original_bits_per_pixel = raw_info.bits_per_pixel;
+    const int original_black_level = raw_info.black_level;
+    const int original_white_level = raw_info.white_level;
 
     raw_info.width = override_w;
     raw_info.height = override_h;
@@ -8834,8 +8842,8 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
                     undo_14bit(raw_image_buff,
                                raw_image_size,
                                original_bits_per_pixel);
-                    raw_info.black_level = video->RAWI.raw_info.black_level;
-                    raw_info.white_level = video->RAWI.raw_info.white_level;
+                    raw_info.black_level = original_black_level;
+                    raw_info.white_level = original_white_level;
                     raw_info.bits_per_pixel = original_bits_per_pixel;
                     llrawproc_worker_reset_dng_bw_levels(worker, &raw_info);
                 }
@@ -8853,19 +8861,19 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
                                         low_iso,
                                         high_iso))
             {
+                llrawproc_restore_worker_runtime_state(
+                    worker,
+                    &worker->seeded_runtime_state);
                 if (original_bits_per_pixel < 14)
                 {
                     undo_14bit(raw_image_buff,
                                raw_image_size,
                                original_bits_per_pixel);
-                    raw_info.black_level = video->RAWI.raw_info.black_level;
-                    raw_info.white_level = video->RAWI.raw_info.white_level;
+                    raw_info.black_level = original_black_level;
+                    raw_info.white_level = original_white_level;
                     raw_info.bits_per_pixel = original_bits_per_pixel;
                     llrawproc_worker_reset_dng_bw_levels(worker, &raw_info);
                 }
-                llrawproc_restore_worker_runtime_state(
-                    worker,
-                    &worker->seeded_runtime_state);
                 if (using_stack_worker) llrawproc_free_worker_state(worker);
                 return 0;
             }
@@ -8969,15 +8977,19 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
             {
                 memcpy(raw_image_buff, dual_iso_failure_backup, raw_image_size);
             }
+            llrawproc_restore_worker_runtime_state(
+                worker,
+                &worker->seeded_runtime_state);
             if (original_bits_per_pixel < 14)
             {
                 undo_14bit(raw_image_buff,
                            raw_image_size,
                            original_bits_per_pixel);
+                raw_info.black_level = original_black_level;
+                raw_info.white_level = original_white_level;
+                raw_info.bits_per_pixel = original_bits_per_pixel;
+                llrawproc_worker_reset_dng_bw_levels(worker, &raw_info);
             }
-            llrawproc_restore_worker_runtime_state(
-                worker,
-                &worker->seeded_runtime_state);
             g_llrawproc_last_dual_iso_ms = dual_iso_ms;
             g_llrawproc_last_total_ms =
                 (mlv_stage_timing_now() - apply_start) * 1000.0;

@@ -537,9 +537,9 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
     const int requestedDualIsoMode = receipt->dualIso();
     if( !receipt->dualIsoAutoCorrected() )
     {
-        if( requestedDualIsoMode != 2 && requestedDualIsoMode != 0 && receipt->dualIsoForced() == DISO_VALID )
+        if( requestedDualIsoMode != 2 && receipt->dualIsoForced() == DISO_VALID )
         {
-            /* Enable dual ISO if the two ISO levels actually differ (unless receipt explicitly requested off). */
+            /* Enable dual ISO if the two ISO levels actually differ */
             if( mlvObject->llrawproc->diso1 != mlvObject->llrawproc->diso2 )
             {
                 receipt->setDualIso( 1 );
