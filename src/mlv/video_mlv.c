@@ -3758,6 +3758,7 @@ static void close_all_chunks(FILE ** files, int entries)
 }
 
 static MLV_THREAD_LOCAL uint64_t g_frame_index_sort_steps = 0;   /* test hook: comparisons made by this thread */
+static MLV_THREAD_LOCAL int g_frame_index_sort_fails = 0;        /* test hook: this thread's next sort gets no memory */
 
 /* Sorts by time and keeps the order of equal times. A merge sort: at most n * (log2(n) + 1) comparisons, so one damaged
  * frame cannot make it slow. Returns 0 when there is no memory for it. */
@@ -3772,7 +3773,8 @@ static int frame_index_sort(frame_index_t *frame_index, uint32_t entries)
     }
     if (in_order >= entries) return 1;
 
-    frame_index_t * buffer = (frame_index_t *)malloc((size_t)entries * sizeof(frame_index_t));
+    frame_index_t * buffer = g_frame_index_sort_fails ? NULL : (frame_index_t *)malloc((size_t)entries * sizeof(frame_index_t));
+    g_frame_index_sort_fails = 0;
     if (!buffer) return 0;
     frame_index_t * from = frame_index;
     frame_index_t * to = buffer;
@@ -3809,6 +3811,11 @@ uint64_t mlvTakeFrameIndexSortStepsForTesting(void)
     const uint64_t steps = g_frame_index_sort_steps;
     g_frame_index_sort_steps = 0;
     return steps;
+}
+
+void mlvFailNextFrameIndexSortForTesting(void)
+{
+    g_frame_index_sort_fails = 1;
 }
 
 void mlvFrameIndexSortForTesting(frame_index_t * frame_index, uint32_t entries)

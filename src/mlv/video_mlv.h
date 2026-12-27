@@ -777,6 +777,8 @@ int64_t mlvWalkReadFailurePendingForTesting(void);
 /* The sort of the frame index by time, and the comparisons this thread made in it since the last call. */
 void mlvFrameIndexSortForTesting(frame_index_t * frame_index, uint32_t entries);
 uint64_t mlvTakeFrameIndexSortStepsForTesting(void);
+/* The next sort of this thread that needs a buffer gets none, once. */
+void mlvFailNextFrameIndexSortForTesting(void);
 
 /* OLD DEPRACTEDFSDJKHJKLAJSKDLJ KLSDJKL AJSD LKSAJDLKSAJDLK DKJS */
 void cache_mlv_frames(mlvObject_t * video);

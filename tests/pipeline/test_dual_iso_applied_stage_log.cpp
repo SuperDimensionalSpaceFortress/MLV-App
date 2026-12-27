@@ -35,6 +35,7 @@ static void runStageTimingHookOnce(void (*&hook)())
 #include "../../src/debug/StageTiming.h"
 #include "../../src/dng/dng_reader.h"
 #include "../../src/mlv/llrawproc/llrawproc.h"
+#include "../../src/mlv/mcraw/mcraw.h"
 
 #include <QByteArray>
 #include <QCoreApplication>
@@ -58,6 +59,7 @@ static void runStageTimingHookOnce(void (*&hook)())
 #include <filesystem>
 #include <initializer_list>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -961,6 +963,174 @@ TEST(DualIsoAppliedOutcome, DngExportBelow14BitHasTheBitDepthAndTheLevelsOfItsSa
         }
     }
     ASSERT_EQ(0, wrong);
+}
+
+// Round r3, point 3. A folder of 12 bit DNG files and a 12 bit McRAW file, both without a sensor size in the header, exported
+// again with a forced merge and without one.
+namespace
+{
+
+// One frame of route_rows() in the older McRAW layout: 16 even and 16 odd samples in turn, each group with a head that says
+// 16 bit big endian, reference 0.
+bool write_route_mcraw(const QString & path)
+{
+    const std::vector<uint16_t> rows = route_rows();
+    QByteArray frame;
+    for (std::size_t start = 0; start < rows.size(); start += 32)
+    {
+        for (std::size_t odd = 0; odd < 2; ++odd)
+        {
+            frame.append('\xf0').append('\x00');
+            for (std::size_t x = odd; x < 32; x += 2)
+                frame.append(static_cast<char>(rows[start + x] >> 8)).append(static_cast<char>(rows[start + x] & 0xff));
+        }
+    }
+    frame.append(QByteArray(4, '\x00'));
+    const QByteArray file_data = R"({"whiteLevel":3750,"blackLevel":128,"sensorArrangement":"rggb"})";
+    const QByteArray frame_data = R"({"width":256,"height":256,"pixelFormat":"raw16","compressionType":6,"iso":100})";
+    mr_hdr_t header = {};
+    std::memcpy(header.ident, MCRAW_CONTAINER_ID, 7);
+    header.version = MCRAW_CONTAINER_VERSION;
+    QByteArray bytes;
+    append_block(bytes, header);
+    append_block(bytes, mr_item_t{ METADATA, static_cast<uint32_t>(file_data.size()) });
+    bytes += file_data;
+    const mr_buffer_offset_t entry = { static_cast<int64_t>(bytes.size()), 0 };
+    append_block(bytes, mr_item_t{ BUFFER, static_cast<uint32_t>(frame.size()) });
+    bytes += frame;
+    append_block(bytes, mr_item_t{ METADATA, static_cast<uint32_t>(frame_data.size()) });
+    bytes += frame_data;
+    const int64_t index = bytes.size();
+    append_block(bytes, entry);
+    append_block(bytes, mr_item_t{ BUFFER_INDEX, sizeof(mr_buffer_index_t) });
+    append_block(bytes, mr_buffer_index_t{ static_cast<int32_t>(MCRAW_INDEX_MAGIC_NUMBER), 1, index });
+    QFile file(path);
+    return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size();
+}
+
+using VideoPtr = std::unique_ptr<mlvObject_t, decltype(&freeMlvObject)>;
+
+VideoPtr open_reexport_clip(const QString & path, bool folder, bool merge)
+{
+    VideoPtr video(initMlvObject(), freeMlvObject);
+    disableMlvCaching(video.get());
+    QByteArray name = path.toLocal8Bit();
+    char error[1024] = {};
+    const int opened = folder ? openDngFolderClip(video.get(), name.data(), MLV_OPEN_FULL, error)
+                              : openMcrawClip(video.get(), name.data(), MLV_OPEN_FULL, error);
+    if (opened != MLV_ERR_NONE) std::fprintf(stderr, "%s\n", error);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), opened);
+    ASSERT_EQ(12, static_cast<int>(getMlvBitdepth(video.get())));
+    std::memcpy(video->IDNT.cameraName, "Test Camera", sizeof "Test Camera");
+    llrpSetFixRawMode(video.get(), 1);
+    llrpSetFocusPixelMode(video.get(), 0);
+    llrpSetBadPixelMode(video.get(), 0);
+    llrpSetVerticalStripeMode(video.get(), 0);
+    llrpSetPatternNoiseMode(video.get(), 0);
+    llrpSetDualIsoMode(video.get(), merge ? 1 : 0);
+    if (merge)
+    {
+        llrpSetDualIsoValidity(video.get(), 1);   // the user's "force" switch
+        llrpSetDualIsoInterpolationMethod(video.get(), 1);
+        video->llrawproc->diso1 = 100;
+        video->llrawproc->diso2 = 800;
+        video->llrawproc->diso_auto_correction = -1;
+        video->llrawproc->diso_ev_correction = 1;
+        video->llrawproc->diso_black_delta = -1;
+    }
+    return video;
+}
+
+// Saves frame 0 and reads it back; the strip is read at the bit depth `bits`. False = the strip is not `bits` wide.
+bool export_and_read(mlvObject_t * video, int raw_state, const QString & path, int bits, dng_frame_info_t & info,
+                     std::vector<uint16_t> & samples)
+{
+    QByteArray name = path.toLocal8Bit();
+    int32_t par[4] = { 1, 1, 1, 1 };
+    dngObject_t * dng = initDngObject(video, raw_state, 25.0, par);
+    ASSERT_TRUE(dng != nullptr);
+    const int saved = saveDngFrame(video, dng, 0, name.data(), nullptr);
+    freeDngObject(dng);
+    ASSERT_EQ(0, saved);
+    ASSERT_EQ(0, dng_reader_parse_file(name.constData(), &info));
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    ASSERT_TRUE(file.seek(static_cast<qint64>(info.strip_offset)));
+    const QByteArray strip = file.read(static_cast<qint64>(info.strip_byte_count));
+    samples.assign(static_cast<std::size_t>(kRoutePicture) * kRoutePicture, 0);
+    if (raw_state == UNCOMPRESSED_RAW && strip.size() != static_cast<qint64>(samples.size()) * bits / 8) return false;
+    dng_frame_info_t own = info;
+    own.bits_per_sample = static_cast<uint16_t>(bits);
+    return dng_reader_decode_strip(&own, reinterpret_cast<const uint8_t *>(strip.constData()),
+                                   static_cast<std::size_t>(strip.size()), samples.data()) == 0;
+}
+
+} // namespace
+
+TEST(DualIsoAppliedOutcome, ReexportOfADngFolderAndOfMcrawTakesStripAndTagsFromTheSameRun)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString folder_path = dir.filePath(QStringLiteral("folder"));
+    ASSERT_TRUE(QDir().mkpath(folder_path));
+    const QString mcraw_path = dir.filePath(QStringLiteral("route.mcraw"));
+    ASSERT_TRUE(write_route_mcraw(mcraw_path));
+    dng_frame_info_t info = {};
+    std::vector<uint16_t> samples;
+    {
+        const QString clip_path = dir.filePath(QStringLiteral("source.testclip"));
+        ASSERT_TRUE(write_route_clip(clip_path));
+        MlvPipelineFixture fixture;
+        QString error_message;
+        ASSERT_TRUE(fixture.openClipFile(clip_path, &error_message));
+        mlvObject_t * video = fixture.video();
+        std::memcpy(video->IDNT.cameraName, "Test Camera", sizeof "Test Camera");
+        video->WBAL.wb_mode = 6;
+        video->WBAL.wbgain_r = video->WBAL.wbgain_g = video->WBAL.wbgain_b = 1024;
+        video->EXPO.isoValue = 100;
+        llrpSetFixRawMode(video, 0);
+        ASSERT_TRUE(export_and_read(video, UNCOMPRESSED_RAW, folder_path + QStringLiteral("/frame_000000.dng"), 12, info, samples));
+        ASSERT_TRUE(samples == route_rows());
+    }
+
+    int wrong = 0;
+    int not_merged = 0;
+    for (const bool folder : { true, false })
+    {
+        for (const bool merge : { false, true })
+        {
+            // The finished run: its samples and its levels are what the file must hold.
+            const VideoPtr reference = open_reexport_clip(folder ? folder_path : mcraw_path, folder, merge);
+            std::vector<uint16_t> expected(static_cast<std::size_t>(kRoutePicture) * kRoutePicture);
+            ASSERT_EQ(0, getMlvRawFrameUint16(reference.get(), 0, expected.data()));
+            ASSERT_TRUE(expected == route_rows());
+            llrpResetLastRunTimingForCurrentThread();
+            applyLLRawProcObject(reference.get(), expected.data(), expected.size() * sizeof(expected[0]));
+            const bool merged = llrpGetLastDualIsoOutcome() == LLRP_DUAL_ISO_OUTCOME_APPLIED;
+            Levels run = {};
+            ASSERT_EQ(1, llrpLastOutputLevelsForCurrentThread(reference.get(), &run.bits, &run.black, &run.white));
+            if (merged != merge) ++not_merged;
+            if (!merge) ASSERT_TRUE(expected == route_rows());
+            ASSERT_EQ(merged ? 16 : 12, run.bits);
+
+            for (const int raw_state : { UNCOMPRESSED_RAW, COMPRESSED_RAW })
+            {
+                const VideoPtr video = open_reexport_clip(folder ? folder_path : mcraw_path, folder, merge);
+                const bool readable = export_and_read(video.get(), raw_state, dir.filePath(QStringLiteral("again.dng")), run.bits,
+                                                      info, samples);
+                const bool samples_ok = readable && samples == expected;
+                const bool tags_ok = info.bits_per_sample == run.bits && info.black_level == run.black && info.white_level == run.white;
+                if (!samples_ok || !tags_ok) ++wrong;
+                std::fprintf(stderr, "%s %s forced merge=%d applied=%d: tags 258=%d 50714=%d 50717=%d, the run %d %d %d; strip %llu "
+                             "bytes, samples %s\n", folder ? "folder" : "mcraw",
+                             raw_state == COMPRESSED_RAW ? "compressed" : "uncompressed", merge ? 1 : 0, merged ? 1 : 0,
+                             info.bits_per_sample, info.black_level, info.white_level, run.bits, run.black, run.white,
+                             static_cast<unsigned long long>(info.strip_byte_count), samples_ok ? "equal" : "differ");
+            }
+        }
+    }
+    ASSERT_EQ(0, wrong);
+    ASSERT_EQ(0, not_merged);
 }
 
 // The scaled entry refuses a dark frame of another size. A refused frame is still the caller's, so it goes back as it came.

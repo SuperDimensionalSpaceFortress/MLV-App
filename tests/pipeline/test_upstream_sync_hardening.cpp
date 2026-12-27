@@ -1192,7 +1192,7 @@ TEST(UpstreamSyncHardening, IndexSortKeepsTheOrderOfEqualTimesInBoundedSteps)
 namespace {
 
 struct SoundFormat { uint16_t channels; uint16_t bits; uint32_t rate; };
-struct SoundPart { uint32_t number; uint64_t time; QByteArray sound; };
+struct SoundPart { uint32_t number; uint64_t time; QByteArray sound; bool hasFrame = true; };
 
 QByteArray soundOf(int16_t value, int samples)
 {
@@ -1234,7 +1234,8 @@ bool writeSoundFiles(const QTemporaryDir & dir, const SoundFormat & format, cons
         }
         for (const SoundPart & part : files[f])
         {
-            bytes += syntheticVidfBlock(QByteArray(static_cast<int>(kSyntheticPackedSize), '\x00'), part.number, part.time);
+            if (part.hasFrame)
+                bytes += syntheticVidfBlock(QByteArray(static_cast<int>(kSyntheticPackedSize), '\x00'), part.number, part.time);
             if (part.sound.isEmpty()) continue;
             mlv_audf_hdr_t audf;
             std::memset(&audf, 0, sizeof audf);
@@ -1358,6 +1359,199 @@ TEST(UpstreamSyncHardening, SilenceThatNoSizeCanHoldIsRefused)
     ASSERT_EQ(401, static_cast<int>(getMlvFrames(clip.video())));
     ASSERT_TRUE(clip.video()->audio_data == nullptr);
     ASSERT_EQ(0, static_cast<int>(clip.video()->audio_size));
+}
+
+/* Round r3, point 1: an empty file moves only the sound that lies behind it. The first sound comes 40 ms after the first frame,
+ * so it starts at sample 1920, although the second frame is 80 ms away and half a frame would be sample 960. */
+TEST(UpstreamSyncHardening, SoundBeforeTheFirstEmptyFileStartsAsInTheClipWithoutIt)
+{
+    for (const int bits : { 16, 8 })
+    {
+        const QByteArray block = bits == 16 ? soundOf(1000, 1920) : QByteArray(1920, '\x90');
+        QByteArray without;
+        for (const bool emptyLast : { false, true })
+        {
+            std::vector<std::vector<SoundPart>> files = {
+                { { 0, 2000, {} }, { 0, 42000, block, false }, { 1, 82000, {} }, { 2, 122000, {} } } };
+            if (emptyLast) files.push_back({});
+            QTemporaryDir dir;
+            ASSERT_TRUE(dir.isValid());
+            ASSERT_TRUE(writeSoundFiles(dir, { 1, static_cast<uint16_t>(bits), 48000 }, files));
+            SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+            ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+            const QByteArray sound = loadedSound(clip).left(2 * block.size());   /* the lead and the block */
+            std::fprintf(stderr, "bits=%d empty last file=%d: the first sound starts at sample %d\n", bits, emptyLast ? 1 : 0,
+                         static_cast<int>(sound.indexOf(block)) * 8 / bits);
+            ASSERT_EQ(block.size(), sound.indexOf(block));
+            if (!emptyLast) without = sound;
+            ASSERT_TRUE(sound == without);
+        }
+    }
+}
+
+/* The second file has no sound, and it is not empty: the block of the third file follows the first one, as without the empty
+ * file at the end. */
+TEST(UpstreamSyncHardening, FileWithoutSoundIsNoGapWhenTheEmptyFileLiesElsewhere)
+{
+    for (const bool emptyLast : { false, true })
+    {
+        std::vector<std::vector<SoundPart>> files = { { { 0, 2000, soundOf(1000, 1920) } }, { { 1, 42000, {} } },
+                                                      { { 2, 82000, soundOf(2000, 1920) } } };
+        if (emptyLast) files.push_back({});
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        ASSERT_TRUE(writeSoundFiles(dir, kMono16, files));
+        SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+        ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+        ASSERT_TRUE(loadedSound(clip).left(2 * 3840) == soundOf(1000, 1920) + soundOf(2000, 1920));
+    }
+}
+
+/* Both rules in one clip: the first sound stays where its time puts it, also when it starts before the first frame, and the
+ * sound behind the empty file starts with its own frame. */
+TEST(UpstreamSyncHardening, SoundOnBothSidesOfAnEmptyFileFollowsTheRuleOfItsSide)
+{
+    struct Row { uint64_t firstTime; int firstSample; int cut; };   /* 1 ms before the first frame: 48 samples are cut off */
+    for (const Row & row : { Row{ 42000, 1920, 0 }, Row{ 1000, 0, 48 } })
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        ASSERT_TRUE(writeSoundFiles(dir, kMono16, { { { 0, 2000, {} }, { 0, row.firstTime, soundOf(1000, 1920), false },
+                                                      { 1, 82000, {} }, { 2, 122000, {} } }, {},
+                                                    { { 4, 252000, soundOf(2000, 1920) } } }));
+        SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+        ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+        ASSERT_EQ(5, static_cast<int>(getMlvFrames(clip.video())));
+        const QByteArray sound = loadedSound(clip);
+        const QByteArray expected = soundOf(0, row.firstSample) + soundOf(1000, 1920 - row.cut)
+            + soundOf(0, 4 * 1920 - row.firstSample - 1920 + row.cut) + soundOf(2000, 1920);
+        ASSERT_TRUE(sound.size() >= expected.size());
+        ASSERT_TRUE(sound.left(expected.size()) == expected);
+    }
+}
+
+/* Made-up recordings with uneven times: the sound of the files before the first empty one is the sound of a clip that ends
+ * there. The clip that ends there has no empty file, so it is read as on the merge base. */
+TEST(UpstreamSyncHardening, GeneratedRecordingsKeepTheSoundBeforeTheFirstEmptyFile)
+{
+    std::mt19937 random(1206u);
+    int compared = 0;
+    for (int round = 0; round < 16; ++round)
+    {
+        std::vector<std::vector<SoundPart>> files;
+        uint64_t time = 2000;
+        uint32_t number = 0;
+        const std::size_t firstEmpty = 1u + random() % 3u;
+        const std::size_t count = firstEmpty + 1u + random() % 3u;
+        for (std::size_t file = 0; file < count; ++file)
+        {
+            files.emplace_back();
+            if (file == firstEmpty) { number += 2u; time += 80000u; continue; }
+            const bool withSound = random() % 4u != 0u;
+            for (int part = 0; part < 2; ++part)
+            {
+                files.back().push_back({ number, time, {} });
+                if (withSound)
+                    files.back().push_back({ number, time + random() % 30000u,
+                                             soundOf(static_cast<int16_t>(1000u + 100u * number), 1500 + static_cast<int>(random() % 420u)),
+                                             false });
+                ++number;
+                time += 40000u + random() % 50000u;
+            }
+        }
+        QByteArray sounds[2];
+        for (const bool whole : { false, true })
+        {
+            QTemporaryDir dir;
+            ASSERT_TRUE(dir.isValid());
+            ASSERT_TRUE(writeSoundFiles(dir, kMono16, whole ? files
+                : std::vector<std::vector<SoundPart>>(files.begin(), files.begin() + static_cast<std::ptrdiff_t>(firstEmpty))));
+            SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+            ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+            sounds[whole ? 1 : 0] = loadedSound(clip);
+        }
+        if (sounds[0].isEmpty()) continue;
+        ++compared;
+        const auto length = sounds[0].size() - 2;   /* the reader ends a clip with one empty sample */
+        ASSERT_TRUE(sounds[1].size() >= length);
+        if (sounds[1].left(length) != sounds[0].left(length)) std::fprintf(stderr, "round %d: the sound moved\n", round);
+        ASSERT_TRUE(sounds[1].left(length) == sounds[0].left(length));
+    }
+    std::fprintf(stderr, "recordings compared: %d\n", compared);
+    ASSERT_TRUE(compared > 8);
+}
+
+/* Round r3, point 2: one limit of 65536 placeholders for a clip with an empty file, whoever puts them there. A gap is filled
+ * whole or not at all. */
+TEST(UpstreamSyncHardening, PlaceholdersOfTheWalkCountAgainstTheLimitOfTheClip)
+{
+    QByteArray retagged = numberedFrame(80002);
+    retagged.replace(0, 4, "VIDX");   /* a last frame whose type is damaged: the end of the walk places it */
+    const QByteArray header = syntheticMlviBlock(MLV_VIDEO_CLASS_RAW, 2);
+    struct Row { const char * name; QByteArray main; QByteArray last; int placeholders; };
+    const std::vector<Row> rows = {
+        { "the damage alone", numberedFrame(0), numberedFrame(1) + kDamage + numberedFrame(40002), 40000 },
+        { "sol 0/40001/80002", numberedFrame(0), numberedFrame(40001) + kDamage + numberedFrame(80002), 40000 },
+        { "damage at the end", numberedFrame(0), numberedFrame(40001) + retagged, 40000 },
+        { "damage first, at the limit", kDamage + numberedFrame(200), numberedFrame(200 + 65336 + 1), 65536 },
+        { "damage first, one over", kDamage + numberedFrame(200), numberedFrame(200 + 65337 + 1), 200 },
+        { "two gaps, at the limit", numberedFrame(0), numberedFrame(40001) + kDamage + numberedFrame(65538), 65536 },
+        { "two gaps, one over", numberedFrame(0), numberedFrame(40001) + kDamage + numberedFrame(65539), 40000 } };
+    int wrong = 0;
+    for (const Row & row : rows)
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        ASSERT_TRUE(writeDamagedClip(dir, row.main));
+        ASSERT_TRUE(writeSyntheticClip(sequenceFilePath(dir, 0), QByteArray()));
+        ASSERT_TRUE(writeSyntheticClip(sequenceFilePath(dir, 1), header + row.last));
+        SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+        ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+        const int placeholders = static_cast<int>(clip.video()->index_placeholder_frames);
+        int without_data = 0;
+        for (uint64_t f = 0; f < clip.video()->frames; ++f)
+            without_data += clip.indexedFrameSize(static_cast<std::size_t>(f)) == 0 ? 1 : 0;
+        if (placeholders != row.placeholders || without_data != row.placeholders)
+        {
+            ++wrong;
+            std::fprintf(stderr, "%s: %d placeholders (%d entries without data), expected %d\n", row.name, placeholders,
+                         without_data, row.placeholders);
+        }
+    }
+    ASSERT_EQ(0, wrong);
+}
+
+/* Round r3, point 5: no memory for the sort. The object still knows every file, so freeing it closes the last one too. */
+TEST(UpstreamSyncHardening, FailedIndexSortLeavesNoFileOpen)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeFrameFiles(dir, { { { 0, 42000 }, { 1, 2000 } }, onTime({ 2 }) }));   /* out of order: needs the buffer */
+    {
+        mlvFailNextFrameIndexSortForTesting();
+        SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+        ASSERT_EQ(static_cast<int>(MLV_ERR_IO), clip.err());
+        ASSERT_TRUE(std::string(clip.message()).find("Out of memory") != std::string::npos);
+        ASSERT_EQ(2, static_cast<int>(clip.video()->filenum));
+    }
+    ASSERT_TRUE(QFile::remove(sequenceFilePath(dir, 0)));   /* Windows removes no file that is still open */
+}
+
+/* Round r3, point 4, a limit: the first frame behind the empty file has bytes, but they are no picture. The preview takes
+ * the first frame with bytes. Before this PR no clip with an empty companion file opened at all. */
+TEST(UpstreamSyncHardening, PreviewOpenPastAnEmptyCompanionFileTakesTheFirstFrameWithBytes)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeFrameFiles(dir, { {}, {}, onTime({ 2 }) }));
+    ASSERT_TRUE(writeSyntheticClip(sequenceFilePath(dir, 1),
+                                   syntheticMlviBlock(MLV_VIDEO_CLASS_RAW, 2)
+                                       + syntheticVidfBlock(QByteArray(3, '\x55'), 2, sequenceFrameTime(2)) + numberedFrame(3)));
+    SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_PREVIEW);
+    std::fprintf(stderr, "preview open: error=%d frames=%d message=%s\n", clip.err(), static_cast<int>(clip.video()->frames),
+                 clip.message());
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    ASSERT_EQ(std::string("2 "), listed(indexedNumbers(clip)));
 }
 
 /* H. */
