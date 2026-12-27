@@ -19,39 +19,23 @@
 #include <limits>
 #include <random>
 #include <string>
-#include <thread>
-#include <vector>
 
 namespace {
 
 constexpr int kLevelMax = 2147483520;  // the largest float below 2^31
 const int kHealthyBitDepths[] = {10, 12, 14, 16};
 
-struct Processing
-{
-    processingObject_t * p = initProcessingObject();
-    Processing() = default;
-    Processing(const Processing &) = delete;
-    Processing & operator=(const Processing &) = delete;
-    ~Processing() { freeProcessingObject(p); }
-};
-
-// A clip with no file: the level code reads only the RAWI block and the Dual ISO state.
+// A clip with no file: the level code reads only the RAWI block and the Dual ISO state. A processing object takes half a
+// second or more to make, so the cases share one clip (sharedClip); each case sets the levels it depends on.
 struct Clip
 {
-    Processing processing;
+    processingObject_t * p = initProcessingObject();
     mlvObject_t * video = initMlvObject();
-    Clip() { video->processing = processing.p; }
-    Clip(const Clip &) = delete;
-    Clip & operator=(const Clip &) = delete;
-    ~Clip()
-    {
-        video->processing = nullptr;
-        freeMlvObject(video);
-    }
+    Clip() { video->processing = p; }
 
     void setRaw(int black, int white, int bitDepth)
     {
+        video->llrawproc->dual_iso = 0;
         video->RAWI.raw_info.black_level = black;
         video->RAWI.raw_info.white_level = white;
         video->RAWI.raw_info.bits_per_pixel = bitDepth;
@@ -67,18 +51,23 @@ struct Clip
     }
     void store(float black, int white)
     {
-        processing.p->black_level = black;
-        processing.p->white_level = white;
+        p->black_level = black;
+        p->white_level = white;
     }
     int outOfSync() { return mlvProcessingDualIsoBlackWhiteLevelsOutOfSync(video); }
     void sync() { mlvSyncProcessingDualIsoBlackWhiteLevels(video); }
 };
 
+Clip & sharedClip()
+{
+    static Clip * const clip = new Clip;  // kept until the process ends
+    return *clip;
+}
+
 // The clip place expects exactly these levels (both above 0): it accepts them, it refuses each neighbour, and a sync stores
 // them.
 void assertClipExpects(Clip & clip, int black, int white)
 {
-    processingObject_t * p = clip.processing.p;
     clip.store(static_cast<float>(black), white);
     ASSERT_EQ(0, clip.outOfSync());
     clip.store(static_cast<float>(black), white - 1);
@@ -88,20 +77,20 @@ void assertClipExpects(Clip & clip, int black, int white)
 
     clip.store(1.0f, 1);
     clip.sync();
-    ASSERT_EQ(static_cast<float>(black), p->black_level);
-    ASSERT_EQ(white, p->white_level);
+    ASSERT_EQ(static_cast<float>(black), clip.p->black_level);
+    ASSERT_EQ(white, clip.p->white_level);
     ASSERT_EQ(0, clip.outOfSync());
 }
 
 // One input in both places.
 void assertBothPlaces(int rawBlack, int rawWhite, int bitDepth, int black, int white)
 {
-    Processing direct;
-    processingSetBlackAndWhiteLevel(direct.p, static_cast<float>(rawBlack), rawWhite, bitDepth);
-    ASSERT_EQ(static_cast<float>(black), direct.p->black_level);
-    ASSERT_EQ(white, direct.p->white_level);
+    Clip & clip = sharedClip();
+    clip.store(1.0f, 1);
+    processingSetBlackAndWhiteLevel(clip.p, static_cast<float>(rawBlack), rawWhite, bitDepth);
+    ASSERT_EQ(static_cast<float>(black), clip.p->black_level);
+    ASSERT_EQ(white, clip.p->white_level);
 
-    Clip clip;
     clip.setRaw(rawBlack, rawWhite, bitDepth);
     assertClipExpects(clip, black, white);
 }
@@ -129,30 +118,17 @@ std::string describe(const char * place, int bitDepth, double input, double expe
     return text;
 }
 
-// Each setter call rebuilds a table of 65536 entries, so the setter sweeps over 0..65535 run on threads, each with its own
-// object, and the suite takes every 17th input: 65535 is 17 * 3855, so both ends are in. MLVAPP_BW_LEVEL_FULL_SWEEP=1 takes
-// every input. The result is the difference with the lowest input, or an empty string.
+// The first difference of a setter sweep over 0..65535, or an empty string. Each setter call rebuilds a table of 65536
+// entries, so the suite takes every 17th input: 65535 is 17 * 3855, so both ends are in. MLVAPP_BW_LEVEL_FULL_SWEEP=1 takes
+// every input.
 template <typename Check>
 std::string firstSetterDifference(Check check)
 {
     const char * full = std::getenv("MLVAPP_BW_LEVEL_FULL_SWEEP");
     const int stride = (full && std::string(full) == "1") ? 1 : 17;
-    const int count = 65535 / stride + 1;
-    const int workers = 8;
-    std::vector<Processing> objects(workers);
-    std::vector<std::string> found(workers);
-    std::vector<std::thread> threads;
-    for (int w = 0; w < workers; ++w)
-    {
-        threads.emplace_back([&, w] {
-            const int last = count * (w + 1) / workers;
-            for (int i = count * w / workers; i < last && found[w].empty(); ++i) found[w] = check(objects[w].p, i * stride);
-        });
-    }
-    for (std::thread & thread : threads) thread.join();
-    for (const std::string & text : found)
-        if (!text.empty()) return text;
-    return std::string();
+    std::string difference;
+    for (int i = 0; i <= 65535 && difference.empty(); i += stride) difference = check(sharedClip().p, i);
+    return difference;
 }
 
 // Exact oracles: integer arithmetic only, no product code and no floating point multiply.
@@ -210,7 +186,7 @@ TEST(BwLevelInvariants, RestrictedRange14BitDualIsoPostScale)
 {
     assertBothPlaces(2047, 13896, 14, 8188, 55194);
     // The clip place reads these levels from the Dual ISO state, not from RAWI, once the frame is merged.
-    Clip clip;
+    Clip & clip = sharedClip();
     clip.setRaw(2047, 6000, 14);
     clip.setMerged(2047, 13896, 14);
     assertClipExpects(clip, 8188, 55194);
@@ -232,34 +208,34 @@ TEST(BwLevelInvariants, BitDepthOutsideTheRangeIsClamped)
 // A level below 0 is "not given". The setter leaves the stored level as it is, and the clip place agrees that nothing is owed.
 TEST(BwLevelInvariants, ALevelBelowZeroLeavesTheStoredLevel)
 {
-    Processing direct;
-    direct.p->white_level = 0;
-    processingSetBlackAndWhiteLevel(direct.p, 2047.0f, -1, 14);
-    ASSERT_EQ(8188.0f, direct.p->black_level);
-    ASSERT_EQ(0, direct.p->white_level);
-    direct.p->white_level = 59580;
-    processingSetBlackAndWhiteLevel(direct.p, 2047.0f, -1, 14);
-    ASSERT_EQ(59580, direct.p->white_level);
-    processingSetBlackAndWhiteLevel(direct.p, -5.0f, 16200, 14);
-    ASSERT_EQ(8188.0f, direct.p->black_level);
-    ASSERT_EQ(64346, direct.p->white_level);
+    Clip & clip = sharedClip();
+    clip.store(1.0f, 0);
+    processingSetBlackAndWhiteLevel(clip.p, 2047.0f, -1, 14);
+    ASSERT_EQ(8188.0f, clip.p->black_level);
+    ASSERT_EQ(0, clip.p->white_level);
+    clip.store(1.0f, 59580);
+    processingSetBlackAndWhiteLevel(clip.p, 2047.0f, -1, 14);
+    ASSERT_EQ(8188.0f, clip.p->black_level);
+    ASSERT_EQ(59580, clip.p->white_level);
+    processingSetBlackAndWhiteLevel(clip.p, -5.0f, 16200, 14);
+    ASSERT_EQ(8188.0f, clip.p->black_level);
+    ASSERT_EQ(64346, clip.p->white_level);
 
     for (const int below : {-1, -16200, INT_MIN})
     {
-        Clip clip;
         clip.store(8192.0f, 59580);  // what a new processing object holds
         clip.setRaw(2047, below, 14);
         ASSERT_EQ(1, clip.outOfSync());  // the black level is owed
         clip.sync();
-        ASSERT_EQ(8188.0f, clip.processing.p->black_level);
-        ASSERT_EQ(59580, clip.processing.p->white_level);
+        ASSERT_EQ(8188.0f, clip.p->black_level);
+        ASSERT_EQ(59580, clip.p->white_level);
         ASSERT_EQ(0, clip.outOfSync());
 
         clip.setRaw(below, 16200, 14);
         ASSERT_EQ(1, clip.outOfSync());  // the white level is owed
         clip.sync();
-        ASSERT_EQ(8188.0f, clip.processing.p->black_level);
-        ASSERT_EQ(64346, clip.processing.p->white_level);
+        ASSERT_EQ(8188.0f, clip.p->black_level);
+        ASSERT_EQ(64346, clip.p->white_level);
         ASSERT_EQ(0, clip.outOfSync());
 
         clip.setRaw(below, below, 14);
@@ -267,14 +243,13 @@ TEST(BwLevelInvariants, ALevelBelowZeroLeavesTheStoredLevel)
     }
 
     // A level of 0 is given: both places store it.
-    Clip zero;
-    zero.store(8192.0f, 59580);
-    zero.setRaw(0, 0, 14);
-    ASSERT_EQ(1, zero.outOfSync());
-    zero.sync();
-    ASSERT_EQ(0.0f, zero.processing.p->black_level);
-    ASSERT_EQ(0, zero.processing.p->white_level);
-    ASSERT_EQ(0, zero.outOfSync());
+    clip.store(8192.0f, 59580);
+    clip.setRaw(0, 0, 14);
+    ASSERT_EQ(1, clip.outOfSync());
+    clip.sync();
+    ASSERT_EQ(0.0f, clip.p->black_level);
+    ASSERT_EQ(0, clip.p->white_level);
+    ASSERT_EQ(0, clip.outOfSync());
 }
 
 // The scaled level is bounded, not only the shift: bit depth 0 with white level 65535 is a product of about 4.26e9.
@@ -297,17 +272,18 @@ TEST(BwLevelInvariants, AScaledLevelNeverLeavesTheRangeOfInt)
     assertBothPlaces(INT_MAX, INT_MAX, 0, kLevelMax, kLevelMax);
 
     // black levels that only the setter can take
-    Processing direct;
+    processingObject_t * p = sharedClip().p;
     const float lastBelow = std::nextafter(32768.0f, 0.0f);
-    processingSetBlackAndWhiteLevel(direct.p, std::nextafter(lastBelow, 0.0f), -1, 0);
-    ASSERT_EQ(2147483392.0f, direct.p->black_level);
-    processingSetBlackAndWhiteLevel(direct.p, lastBelow, -1, 0);
-    ASSERT_EQ(static_cast<float>(kLevelMax), direct.p->black_level);
+    processingSetBlackAndWhiteLevel(p, std::nextafter(lastBelow, 0.0f), -1, 0);
+    ASSERT_EQ(2147483392.0f, p->black_level);
+    processingSetBlackAndWhiteLevel(p, lastBelow, -1, 0);
+    ASSERT_EQ(static_cast<float>(kLevelMax), p->black_level);
     for (const float above : {32768.0f, std::numeric_limits<float>::max(), std::numeric_limits<float>::infinity()})
     {
-        processingSetBlackAndWhiteLevel(direct.p, above, -1, 0);
-        ASSERT_EQ(static_cast<float>(kLevelMax), direct.p->black_level);
-        ASSERT_EQ(kLevelMax, static_cast<int>(direct.p->black_level));
+        p->black_level = 1.0f;
+        processingSetBlackAndWhiteLevel(p, above, -1, 0);
+        ASSERT_EQ(static_cast<float>(kLevelMax), p->black_level);
+        ASSERT_EQ(kLevelMax, static_cast<int>(p->black_level));
     }
 }
 
@@ -348,7 +324,7 @@ TEST(BwLevelInvariants, HealthyBlackLevelsKeepTheirValueInTheSetter)
 // The same for the clip place, over every level. It takes whole levels only (RAWI and the Dual ISO state hold integers).
 TEST(BwLevelInvariants, HealthyLevelsKeepTheirValueInTheClip)
 {
-    Clip clip;
+    Clip & clip = sharedClip();
     for (const bool merged : {false, true})
     {
         for (const int bitDepth : kHealthyBitDepths)
@@ -382,18 +358,18 @@ TEST(BwLevelInvariants, HealthyLevelsKeepTheLevelTable)
         {512.0f, 4095, 12}, {511.7f, 3000, 12}, {128.0f, 1023, 10}, {127.3f, 1023, 10}, {0.0f, 65535, 16}, {0.9f, 65535, 16},
         {8188.0f, 63000, 16}, {4096.0f, 2048, 14}, {256.0f, 256, 14},
     };
-    Processing direct;
+    processingObject_t * p = sharedClip().p;
     for (const Row & row : rows)
     {
-        processingSetBlackAndWhiteLevel(direct.p, row.black, row.white, row.bitDepth);
+        processingSetBlackAndWhiteLevel(p, row.black, row.white, row.bitDepth);
         const float black = oldBlack(row.black, row.bitDepth);
         const int white = oldWhite(row.white, row.bitDepth);
         std::string difference;
         for (int i = 0; i < 65536 && difference.empty(); ++i)
         {
             const uint16_t expected = oldTableEntry(i, black, white);
-            if (direct.p->pre_calc_levels[i] != expected)
-                difference = describe("table", row.bitDepth, i, expected, direct.p->pre_calc_levels[i]);
+            if (p->pre_calc_levels[i] != expected)
+                difference = describe("table", row.bitDepth, i, expected, p->pre_calc_levels[i]);
         }
         ASSERT_EQ(std::string(), difference);
     }
@@ -406,8 +382,7 @@ TEST(BwLevelInvariants, GeneratedLevelsMatchTheExactOracle)
     ASSERT_EQ(8188.0f, exactBlack(2047.0f, 14));
 
     std::mt19937 random(20261227u);
-    Clip clip;
-    Processing direct;
+    Clip & clip = sharedClip();
     for (int i = 0; i < 4000; ++i)
     {
         const int bitDepth = static_cast<int>(random() % 41u) - 12;
@@ -420,11 +395,11 @@ TEST(BwLevelInvariants, GeneratedLevelsMatchTheExactOracle)
 
         const int whiteLevel = exactWhite(white, bitDepth);
         const float blackLevel = exactBlack(black, bitDepth);
-        processingSetBlackAndWhiteLevel(direct.p, black, white, bitDepth);
-        if (direct.p->white_level != whiteLevel)
-            ASSERT_EQ(std::string(), describe("setter white", bitDepth, white, whiteLevel, direct.p->white_level));
-        if (direct.p->black_level != blackLevel)
-            ASSERT_EQ(std::string(), describe("setter black", bitDepth, black, blackLevel, direct.p->black_level));
+        processingSetBlackAndWhiteLevel(clip.p, black, white, bitDepth);
+        if (clip.p->white_level != whiteLevel)
+            ASSERT_EQ(std::string(), describe("setter white", bitDepth, white, whiteLevel, clip.p->white_level));
+        if (clip.p->black_level != blackLevel)
+            ASSERT_EQ(std::string(), describe("setter black", bitDepth, black, blackLevel, clip.p->black_level));
 
         const uint32_t rawBlackBits = random() & 0x7fffffffu;
         const int rawBlack = static_cast<int>(rawBlackBits >> (random() % 31u));
@@ -442,23 +417,21 @@ TEST(BwLevelInvariants, GeneratedLevelsMatchTheExactOracle)
 // merge and one without look alike.
 TEST(BwLevelInvariants, TenAndTwelveBitDualIsoLevelsAgreeWithTheClipsOwn)
 {
-    Clip merged;
-    Clip own;
+    Clip & clip = sharedClip();
     for (const int bitDepth : {10, 12})
     {
         const int top = (1 << bitDepth) - 1;
         for (int white = 1; white <= top; ++white)
         {
             const int black = white / 8;
-            merged.setMerged(black << (16 - bitDepth), white << (16 - bitDepth), 16);
-            own.setRaw(black, white, bitDepth);
-            merged.store(1.0f, -1);
-            merged.sync();
-            own.store(merged.processing.p->black_level, merged.processing.p->white_level);
-            if (own.outOfSync())
-                ASSERT_EQ(std::string(), describe("clip's own against merged", bitDepth, white, merged.processing.p->black_level,
-                                                  merged.processing.p->white_level));
+            clip.setMerged(black << (16 - bitDepth), white << (16 - bitDepth), 16);
+            clip.store(1.0f, -1);
+            clip.sync();
+            clip.setRaw(black, white, bitDepth);  // the same clip without a merge must have nothing to change
+            if (clip.outOfSync())
+                ASSERT_EQ(std::string(), describe("clip's own against merged", bitDepth, white, clip.p->black_level,
+                                                  clip.p->white_level));
         }
-        ASSERT_EQ(oldWhite(top, bitDepth), merged.processing.p->white_level);
+        ASSERT_EQ(oldWhite(top, bitDepth), clip.p->white_level);
     }
 }
