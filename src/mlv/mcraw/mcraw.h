@@ -186,6 +186,9 @@ int32_t mr_get_audio_channels(mr_ctx_t *ctx);
 
 void mr_packet_free(mr_packet_t *pkt);
 
+/* Test-only fault injection for the packet buffer allocation. */
+void mrSetPacketAllocationFailureForTesting(int enabled);
+
 #ifdef __cplusplus
 }
 #endif

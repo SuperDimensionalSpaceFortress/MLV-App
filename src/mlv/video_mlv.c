@@ -12938,7 +12938,10 @@ int openMcrawClip(mlvObject_t * video, char * mcrawPath, int open_mode, char * e
 
     time_t t = mr_get_timestamp(ctx) / 1000;
     mr_decoder_free(ctx);
-    struct tm tm = *localtime(&t);
+    /* A damaged time stamp has no local time: the clip then has no date, like a DNG folder. */
+    struct tm tm = {0};
+    const struct tm *local = localtime(&t);
+    if (local) tm = *local;
 
     memcpy(&video->RTCI.blockType, "RTCI", 4);
     video->RTCI.blockSize        = sizeof(mlv_rtci_hdr_t);
