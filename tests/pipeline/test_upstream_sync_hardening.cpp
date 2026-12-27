@@ -622,6 +622,96 @@ TEST(UpstreamSyncHardening, AllCompanionFilesEmptyOpensTheMainFile)
     assertIndexedFrame(clip, 1, 1, kMainFile);
 }
 
+/* Adversary pass 1, A1 and A2. A file of the recording is given by its frames, as number and time in microseconds, in disk
+ * order; no frames = an empty file. */
+namespace {
+
+struct TimedFrame { uint32_t number; uint64_t time; };
+
+bool writeFrameFiles(const QTemporaryDir & dir, const std::vector<std::vector<TimedFrame>> & files)
+{
+    for (std::size_t f = 0; f < files.size(); ++f)
+    {
+        const int file = static_cast<int>(f) - 1;   /* the main file is kMainFile */
+        QByteArray bytes;
+        if (file == kMainFile || !files[f].empty())
+        {
+            bytes = syntheticMlviBlock(MLV_VIDEO_CLASS_RAW, static_cast<uint32_t>(files[f].size()));
+            if (file == kMainFile)
+            {
+                bytes.append(syntheticRawiBlock(static_cast<uint16_t>(kSyntheticWidth),
+                                                static_cast<uint16_t>(kSyntheticHeight), kSyntheticBitdepth));
+            }
+        }
+        for (const TimedFrame & frame : files[f])
+            bytes.append(syntheticVidfBlock(QByteArray(static_cast<int>(kSyntheticPackedSize), '\x00'), frame.number, frame.time));
+        if (!writeSyntheticClip(sequenceFilePath(dir, file), bytes)) return false;
+    }
+    return true;
+}
+
+std::vector<TimedFrame> onTime(const std::vector<uint32_t> & numbers)
+{
+    std::vector<TimedFrame> frames;
+    for (const uint32_t number : numbers) frames.push_back({ number, sequenceFrameTime(number) });
+    return frames;
+}
+
+/* Every index entry holds the frame of its own number: `frames` entries, of which `lost` have no data. */
+void assertEveryFrameInItsPlace(const std::vector<std::vector<TimedFrame>> & files, int frames, int lost)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeFrameFiles(dir, files));
+    for (const int mode : { MLV_OPEN_FULL, MLV_OPEN_MAPP })
+    {
+        SyntheticClip clip(sequenceFilePath(dir, kMainFile), mode);
+        ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+        ASSERT_EQ(frames, static_cast<int>(getMlvFrames(clip.video())));
+        int withoutData = 0;
+        for (int index = 0; index < frames; ++index)
+        {
+            const uint32_t number = clip.video()->video_index[index].frame_number;
+            ASSERT_EQ(static_cast<uint32_t>(index), number);
+            withoutData += clip.indexedFrameSize(static_cast<std::size_t>(index)) == 0 ? 1 : 0;
+        }
+        ASSERT_EQ(lost, withoutData);
+        ASSERT_EQ(lost, static_cast<int>(clip.video()->index_placeholder_frames));
+    }
+}
+
+} // namespace
+
+/* The time between the frames around the empty file is 160000 where the frame rate says 120000. */
+TEST(UpstreamSyncHardening, EmptyCompanionFileWithUnevenFrameTimesKeepsFramesInPlace)
+{
+    assertEveryFrameInItsPlace({ onTime({ 0, 1 }), {}, { { 4, 202000 }, { 5, 242000 } } }, 6, 2);
+}
+
+/* Frame 2 comes after frame 3 on disk, on the other side of the empty file: it does not close the gap before frame 6. */
+TEST(UpstreamSyncHardening, EmptyCompanionFileBeforeAFrameOutOfOrderKeepsFramesInPlace)
+{
+    assertEveryFrameInItsPlace({ onTime({ 0, 1, 3 }), {}, onTime({ 2, 6, 7 }) }, 8, 2);
+}
+
+/* Both gaps span the lost frames 3 and 4; each gets one placeholder. */
+TEST(UpstreamSyncHardening, TwoEmptyCompanionFilesFillEachLostFrameOnce)
+{
+    assertEveryFrameInItsPlace({ onTime({ 0, 1 }), {}, onTime({ 5, 2 }), {}, onTime({ 6, 7 }) }, 8, 2);
+}
+
+/* Adversary pass 1, A3: a preview open has one frame, and that one must be a picture. */
+TEST(UpstreamSyncHardening, PreviewOpenPastAnEmptyCompanionFileShowsAFrameWithData)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(writeFrameFiles(dir, { {}, {}, onTime({ 1 }) }));
+    SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_PREVIEW);
+    ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+    ASSERT_EQ(kSyntheticPackedSize, clip.indexedFrameSize(0));
+    ASSERT_EQ(1, static_cast<int>(getMlvFrames(clip.video())));
+}
+
 /* A saved index of the short clip would be used again after the user has finished the copy. */
 TEST(UpstreamSyncHardening, EmptyCompanionFileSavesNoShortIndex)
 {

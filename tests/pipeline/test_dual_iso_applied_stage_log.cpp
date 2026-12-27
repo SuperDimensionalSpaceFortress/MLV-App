@@ -52,6 +52,7 @@ static void runStageTimingHookOnce(void (*&hook)())
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <initializer_list>
@@ -481,6 +482,50 @@ TEST(DualIsoAppliedOutcome, PictureSmallerThanTheSensorGetsItsRawFixesBelow14Bit
         ASSERT_FALSE(out[0] == source);
         ASSERT_TRUE(out[0] == out[1]);
         ASSERT_EQ(3072 >> shift, static_cast<int>(out[0][hot]));
+    }
+}
+
+// Adversary pass 1, A4. The dark frame has the clip's own bit depth, and the frame is lifted to 14 bit when it is subtracted.
+// 12 bit: 1000 - 640 + 512 = 872; unlifted dark samples gave (4000 - 640 + 512) / 4 = 968. Sample 0 is far below its dark
+// sample and must end at 0, not at white.
+TEST(DualIsoAppliedOutcome, DarkFrameIsSubtractedInTheScaleOfTheFrameBelow14Bit)
+{
+    for (const int bits : { 10, 12 })
+    {
+        const int shift = 12 - bits;
+        std::vector<uint16_t> source(static_cast<std::size_t>(kPicture) * kPicture, static_cast<uint16_t>(1000 >> shift));
+        source[0] = static_cast<uint16_t>(512 >> shift);
+        for (const bool smaller : { true, false })
+        {
+            for (const bool with_dims : { false, true })
+            {
+                SmallPictureClip clip(bits, smaller);
+                mlvObject_t * video = clip.fixture.video();
+                llrpSetDualIsoMode(video, 0);
+                video->llrawproc->diso_validity = DISO_INVALID;
+                llrawprocObject_t * raw = video->llrawproc;
+                raw->dark_frame_size = static_cast<uint32_t>(source.size() * sizeof(source[0]));
+                raw->dark_frame_data = static_cast<uint16_t *>(std::calloc(raw->dark_frame_size + 4u, 1));   // freed with the clip
+                ASSERT_TRUE(raw->dark_frame_data != nullptr);
+                std::fill_n(raw->dark_frame_data, source.size(), static_cast<uint16_t>(640 >> shift));
+                raw->dark_frame_data[0] = static_cast<uint16_t>(2048 >> shift);
+                raw->dark_frame_hdr.bits_per_pixel = static_cast<uint32_t>(bits);
+                raw->dark_frame_hdr.black_level = static_cast<uint32_t>(512 >> shift);
+                raw->dark_frame_loaded_mode = 2;   // DF_INT (darkframe.h)
+                raw->dark_frame = 2;
+                raw->dark_frame_version++;
+                std::vector<uint16_t> out;
+                run_dual_iso_outcome(clip.fixture, with_dims, source, out);
+                const int sample = out[100];
+                if (sample != 872 >> shift || out[0] != 0)
+                {
+                    std::fprintf(stderr, "bits=%d smaller=%d with_dims=%d: sample %d, expected %d; dark pixel %d\n", bits,
+                                 smaller ? 1 : 0, with_dims ? 1 : 0, sample, 872 >> shift, out[0]);
+                }
+                ASSERT_EQ(872 >> shift, sample);
+                ASSERT_EQ(0, static_cast<int>(out[0]));
+            }
+        }
     }
 }
 

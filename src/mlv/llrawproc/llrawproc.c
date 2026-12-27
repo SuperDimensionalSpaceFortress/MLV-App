@@ -6960,6 +6960,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
     const uint16_t * dark_frame_data_for_subtraction = NULL;
     uint32_t dark_frame_size_for_subtraction = 0;
     uint32_t dark_frame_black_level = 0;
+    int dark_frame_lift = 0;
     const pixel_map * focus_map_for_interpolation = NULL;
     const pixel_map * bad_map_for_interpolation = NULL;
     int focus_status_snapshot = 0;
@@ -7020,6 +7021,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
             dark_frame_data_for_subtraction = worker->dark_frame_data_copy;
             dark_frame_size_for_subtraction = worker->dark_frame_size;
             dark_frame_black_level = worker->dark_frame_hdr_copy.black_level;
+            dark_frame_lift = df_lift_for_clip(original_bits_per_pixel, worker->dark_frame_hdr_copy.bits_per_pixel);
         }
         else
         {
@@ -7232,6 +7234,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         df_subtract_snapshot(dark_frame_data_for_subtraction,
                              dark_frame_size_for_subtraction,
                              dark_frame_black_level,
+                             dark_frame_lift,
                              raw_info.bits_per_pixel,
                              raw_image_buff,
                              raw_image_size);
@@ -8689,6 +8692,7 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
     const uint16_t * dark_frame_data_for_subtraction = NULL;
     uint32_t dark_frame_size_for_subtraction = 0;
     uint32_t dark_frame_black_level = 0;
+    int dark_frame_lift = 0;
 
     const double make_14bit_start = mlv_stage_timing_now();
     g_llrawproc_last_residual.setup_ms = (make_14bit_start - apply_start) * 1000.0;
@@ -8729,6 +8733,7 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
             dark_frame_data_for_subtraction = worker->dark_frame_data_copy;
             dark_frame_size_for_subtraction = worker->dark_frame_size;
             dark_frame_black_level = worker->dark_frame_hdr_copy.black_level;
+            dark_frame_lift = df_lift_for_clip(original_bits_per_pixel, worker->dark_frame_hdr_copy.bits_per_pixel);
         }
         /* If the dark frame size doesn't match the scaled buffer, we
          * can't apply it at scale — bail and let the caller fall back. */
@@ -8804,6 +8809,7 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
         df_subtract_snapshot(dark_frame_data_for_subtraction,
                              dark_frame_size_for_subtraction,
                              dark_frame_black_level,
+                             dark_frame_lift,
                              raw_info.bits_per_pixel,
                              raw_image_buff,
                              raw_image_size);

@@ -204,8 +204,9 @@ static int df_load_ext(mlvObject_t * video, char * error_message)
         return 1;
     }
     /* Load dark frame data to the allocated buffer */
-    file_set_pos(df_mlv.file[0], df_mlv.video_index[0].frame_offset, SEEK_SET);
-    if ( fread(df_packed_buf, df_mlv.video_index[0].frame_size, 1, df_mlv.file[0]) != 1 )
+    FILE * df_file = df_mlv.file[df_mlv.video_index[0].chunk_num];   /* the first frame can lie in a companion file */
+    file_set_pos(df_file, df_mlv.video_index[0].frame_offset, SEEK_SET);
+    if ( fread(df_packed_buf, df_mlv.video_index[0].frame_size, 1, df_file) != 1 )
     {
         sprintf(err_msg, "Could not read dark frame from the file:\n\n%s", video->llrawproc->dark_frame_filename);
 #ifndef STDOUT_SILENT
@@ -319,7 +320,12 @@ void df_free_filename(mlvObject_t * video)
     video->llrawproc->dark_frame_filename = NULL;
 }
 
-/* subtract dark frame from the current frame */
+int df_lift_for_clip(uint32_t clip_bits, uint32_t dark_bits)
+{
+    return (clip_bits < 14 && dark_bits > 0 && dark_bits < 14) ? (int)(14 - dark_bits) : 0;
+}
+
+/* subtract dark frame from the current frame (lifted to 14 bit when the clip is below that) */
 void df_subtract(mlvObject_t * video, uint16_t * raw_image_buff, size_t raw_image_size)
 {
     if( !video->llrawproc->dark_frame_data || (raw_image_size != video->llrawproc->dark_frame_size) )
@@ -332,10 +338,12 @@ void df_subtract(mlvObject_t * video, uint16_t * raw_image_buff, size_t raw_imag
 #ifndef STDOUT_SILENT
     printf("Subtracting dark frame...'\n\n");
 #endif
+    const uint32_t clip_bits = video->RAWI.raw_info.bits_per_pixel;
     df_subtract_snapshot(video->llrawproc->dark_frame_data,
                          video->llrawproc->dark_frame_size,
                          video->llrawproc->dark_frame_hdr.black_level,
-                         video->RAWI.raw_info.bits_per_pixel,
+                         df_lift_for_clip(clip_bits, video->llrawproc->dark_frame_hdr.bits_per_pixel),
+                         MAX(clip_bits, 14),
                          raw_image_buff,
                          raw_image_size);
 }
@@ -343,6 +351,7 @@ void df_subtract(mlvObject_t * video, uint16_t * raw_image_buff, size_t raw_imag
 void df_subtract_snapshot(const uint16_t * dark_frame_data,
                           uint32_t dark_frame_size,
                           uint32_t dark_frame_black_level,
+                          int dark_frame_lift,
                           uint32_t raw_bits_per_pixel,
                           uint16_t * raw_image_buff,
                           size_t raw_image_size)
@@ -357,16 +366,17 @@ void df_subtract_snapshot(const uint16_t * dark_frame_data,
 #ifndef STDOUT_SILENT
     printf("Subtracting dark frame...'\n\n");
 #endif
-    uint16_t white_level = (1 << raw_bits_per_pixel) - 1;
+    int32_t white_level = (1 << raw_bits_per_pixel) - 1;
+    int32_t black_level = (int32_t)(dark_frame_black_level << dark_frame_lift);   /* signed: a dark sample can win */
 
     uint32_t pixel_count = raw_image_size / 2;
 #pragma omp parallel for
     for(uint32_t i = 0; i < pixel_count; i++)
     {
         int32_t orig_val = raw_image_buff[i];
-        int32_t dark_val = dark_frame_data[i];
+        int32_t dark_val = (int32_t)dark_frame_data[i] << dark_frame_lift;
 
-        raw_image_buff[i] = COERCE( orig_val - dark_val + dark_frame_black_level, 0, white_level );
+        raw_image_buff[i] = COERCE( orig_val - dark_val + black_level, 0, white_level );
     }
 }
 

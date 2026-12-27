@@ -3300,10 +3300,10 @@ static float * mlv_ensure_thread_float_buffer(uint64_t required_pixels)
 }
 
 /* r8 (sol A3 on 9272f19b): qsort/bsearch order of frame numbers. */
-static int mlv_compare_frame_numbers(const void * a, const void * b)
+static int mlv_compare_sweep_keys(const void * a, const void * b)
 {
-    const uint32_t x = *(const uint32_t *)a;
-    const uint32_t y = *(const uint32_t *)b;
+    const uint64_t x = *(const uint64_t *)a;
+    const uint64_t y = *(const uint64_t *)b;
     return (x > y) - (x < y);
 }
 
@@ -13377,8 +13377,9 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
     int curv_read = 0; /* Flips to 1 if 1st CURV block was read */
     int fread_err = 1;
     /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 resilient-walk state */
-    int walk_damage_since_vidf = 0;      /* a damaged region since the last indexed VIDF */
+    int walk_damage_since_vidf = 0;      /* a damaged region since the last indexed VIDF; 2 = an empty companion file */
     int walk_last_vidf_valid = 0;
+    uint64_t walk_top_vidf_entry = 0;    /* video_index entry of the indexed VIDF with the highest frame number */
     uint64_t walk_last_vidf_entry = 0;   /* video_index entry of the last indexed VIDF (walk order) */
     uint64_t walk_last_vidf_next_block = 0;
     int64_t walk_repair_entry = -1;      /* that VIDF, when its blockSize pointed straight at the damage */
@@ -13409,10 +13410,11 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
             {
                 /* An empty companion file (a copy that stopped) does not stop the open. Its frames are lost, so the walk
                  * treats it as damage: the next frame's number places the later frames and fills the gap. The file keeps
-                 * its place in the list, because later readers name files by their position. */
+                 * its place in the list, because later readers name files by their position. The value 2 says that the
+                 * next file starts with undamaged blocks, so its frame number needs no second proof from the time. */
                 DEBUG( printf("\nSkipping empty companion file %d of %s\n", i, video->path); )
                 ++video->index_empty_chunks;
-                walk_damage_since_vidf = 1;
+                walk_damage_since_vidf = 2;
                 continue;
             }
             sprintf(error_message, "Zero byte size file:  %s", video->path);
@@ -13587,9 +13589,12 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                 }
 
                 /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: first VIDF after a damaged region. */
+                const int walk_after_empty_file = walk_damage_since_vidf == 2;
                 if (walk_damage_since_vidf && walk_last_vidf_valid)
                 {
-                    const frame_index_t prev = video->video_index[walk_last_vidf_entry];
+                    /* Frames need not be in order on disk, so the gap an empty file leaves starts at the highest frame. */
+                    const frame_index_t prev = video->video_index[walk_after_empty_file ? walk_top_vidf_entry
+                                                                                        : walk_last_vidf_entry];
                     const uint64_t number_gap = (video->VIDF.frameNumber > prev.frame_number)
                         ? (uint64_t)video->VIDF.frameNumber - prev.frame_number - 1u : UINT64_MAX;
                     /* The repaired size stays within what the decoder admits for one encoded frame
@@ -13610,12 +13615,13 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                              && video->MLVI.sourceFpsNom > 0 && video->MLVI.sourceFpsDenom > 0)
                     {
                         /* Frames whose blocks were lost: placeholders keep index == frame position, so the
-                         * timeline, timecode and audio do not drift. Only when the timestamp gap agrees (+-25%). */
+                         * timeline, timecode and audio do not drift. Only when the timestamp gap agrees (+-25%), or
+                         * after an empty file. */
                         const double period_us = 1000000.0 * (double)video->MLVI.sourceFpsDenom
                                                  / (double)video->MLVI.sourceFpsNom;
                         const double expected = period_us * (double)(number_gap + 1u);
                         const double actual = (double)(video->VIDF.timestamp - prev.frame_time);
-                        if (actual >= expected * 0.75 && actual <= expected * 1.25)
+                        if (walk_after_empty_file || (actual >= expected * 0.75 && actual <= expected * 1.25))
                         {
                             if (!mlv_walk_index_reserve(&video->video_index, &video_index_max, video_frames + number_gap + 2u))
                             {
@@ -13642,7 +13648,9 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                     }
                 }
                 else if (walk_damage_since_vidf && !walk_last_vidf_valid && video_frames == 0
-                         && video->VIDF.frameNumber >= 1 && video->VIDF.frameNumber <= 256
+                         && open_mode != MLV_OPEN_PREVIEW   /* a preview has one frame, and it must have a picture */
+                         && video->VIDF.frameNumber >= 1
+                         && video->VIDF.frameNumber <= (walk_after_empty_file ? MLV_WALK_MAX_PLACEHOLDER_GAP : 256u)
                          && video->MLVI.sourceFpsNom > 0 && video->MLVI.sourceFpsDenom > 0)
                 {
                     /* r1 adversary A2: damage BEFORE the first surviving VIDF (a recording's frames are numbered
@@ -13674,7 +13682,10 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                         ++video->index_placeholder_frames;
                     }
                 }
-                walk_damage_since_vidf = 0;
+                /* A frame out of order on disk (numbered below the highest) does not close the gap of an empty file. */
+                const int walk_new_top = !walk_last_vidf_valid
+                    || video->VIDF.frameNumber > video->video_index[walk_top_vidf_entry].frame_number;
+                if (!walk_after_empty_file || walk_new_top) walk_damage_since_vidf = 0;
                 walk_repair_entry = -1;
                 if (!mlv_walk_index_reserve(&video->video_index, &video_index_max, video_frames + 2u))
                 {
@@ -13684,6 +13695,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                 }
 
                 /* Fill frame index */
+                if (walk_new_top) walk_top_vidf_entry = video_frames;
                 walk_last_vidf_entry = video_frames;
                 walk_last_vidf_valid = 1;
                 walk_last_vidf_next_block = next_block;
@@ -13982,35 +13994,42 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
      * placement measures from the walk's LAST VIDF, but a recording's VIDFs need not be in frame order on disk
      * (0..12,14,13,...), so a gap measured from frame 13 also "filled" frame 14, which is indexed. A placeholder
      * (frame_size 0) whose frame number an indexed frame with data holds is dropped, wherever it was placed, so the
-     * placeholders that stay are frames that were lost. */
+     * placeholders that stay are frames that were lost. Two fills can also name the same lost frame (0,1,[gap],5,2,
+     * [gap],6): it keeps one placeholder. */
     if (video->index_placeholder_frames > 0 && video_frames > 0)
     {
-        uint32_t * held = (uint32_t *)malloc((size_t)video_frames * sizeof(uint32_t));
-        if (!held)
+        /* frame number, then data before placeholder, then walk position (below 2^31: the index is in memory) */
+        const uint64_t placeholder_bit = (uint64_t)1 << 31;
+        uint64_t * keys = (uint64_t *)malloc((size_t)video_frames * sizeof(uint64_t));
+        if (!keys)
         {
             if (error_message) snprintf(error_message, 256, "Out of memory indexing:  %.220s", video->path);
             --video->filenum;
             return MLV_ERR_IO;
         }
-        size_t held_count = 0;
         for (uint64_t f = 0; f < video_frames; ++f)
         {
-            if (video->video_index[f].frame_size != 0) held[held_count++] = video->video_index[f].frame_number;
+            keys[f] = ((uint64_t)video->video_index[f].frame_number << 32)
+                | (video->video_index[f].frame_size == 0 ? placeholder_bit : 0u) | f;
         }
-        qsort(held, held_count, sizeof(uint32_t), mlv_compare_frame_numbers);
+        qsort(keys, (size_t)video_frames, sizeof(uint64_t), mlv_compare_sweep_keys);
+        for (uint64_t k = 1; k < video_frames; ++k)
+        {
+            if ((keys[k] & placeholder_bit) && (keys[k] >> 32) == (keys[k - 1] >> 32))
+                video->video_index[keys[k] & (placeholder_bit - 1u)].frame_type = 0;   /* dropped below */
+        }
         uint64_t kept = 0;
         for (uint64_t f = 0; f < video_frames; ++f)
         {
             const frame_index_t entry = video->video_index[f];
-            if (entry.frame_size == 0 && held_count > 0
-                && bsearch(&entry.frame_number, held, held_count, sizeof(uint32_t), mlv_compare_frame_numbers))
+            if (entry.frame_type == 0)
             {
                 if (video->index_placeholder_frames > 0) --video->index_placeholder_frames;
                 continue;
             }
             video->video_index[kept++] = entry;
         }
-        free(held);
+        free(keys);
         video_frames = kept;
     }
 
