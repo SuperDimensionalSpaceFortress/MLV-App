@@ -65,13 +65,16 @@ EVENT_WORDS = ("TICKET_TAKEN", "TICKET_KEPT", "TICKET_DROPPED", "TICKET_ENDED", 
                "CLAIM_HELD", "CLAIM_TAKEN", "CLAIM_RELEASED", "CLAIM_STATUS", "CLAIM_LATE_GRANT", "CLAIM_STALE_BROKEN", "BATCH_WAIT", "BATCH_RUN_START", "BATCH_END", "CHAIN_START",
                "GATE_BUSY", "GATE_CUTOFF", "GATE_UNREADABLE", "GATE_READ_RETRY")
 
-READ_ONCE: list = []   # non-empty inside read_once()
+READ_ONCE: list = []   # non-empty inside read_once(); the entry is the enclosing wait's deadline, or None outside a wait
+
+# CLAIM_HELD (runDir, purpose) and CLAIM_STALE_BROKEN (runDir; on stderr with no stamp) print another holder's text as it is: after one, no line is known to be an event
+ANOTHER_HOLDERS_TEXT = r"(?m)^(?:\S+ )?(?:CLAIM_HELD batch=\d+ state=\S+ holder pid=|CLAIM_STALE_BROKEN )"
 
 
 @contextmanager
-def read_once():
-    """Inside, read_past_a_hold reads once: in a poll the next poll is the retry, and a failure message takes what it can get."""
-    READ_ONCE.append(None)
+def read_once(end: float | None = None):
+    """Inside, read_past_a_hold reads once: in a poll the next poll is the retry, and a failure message takes what it can get. With a wait's deadline it starts no read once that is spent."""
+    READ_ONCE.append(end)
     try:
         yield
     finally:
@@ -101,7 +104,9 @@ def refuse_event_words(case_dir: Path) -> None:
 def read_past_a_hold(read, limit_sec: float = TICKET_READ_LIMIT_SEC, clock=time.monotonic, sleep=time.sleep):
     """read(), again every 50 ms while Windows refuses it for a sharing violation, so another process's hold on a live log does not fail a check; it gives up with that error once a read whose start was
     sampled at or past limit_sec was refused. A thread held between that sample and its open can add one refused open past the limit, never more: no sample tells when the open after it starts.
-    Everything else is raised at once. Inside read_once() the limit is zero."""
+    Everything else is raised at once. Inside read_once() the limit is zero, and in a wait whose deadline is spent no read is made: it is refused like a held one ("not yet")."""
+    if READ_ONCE and READ_ONCE[-1] is not None and time.monotonic() >= READ_ONCE[-1]:
+        raise PermissionError(13, "the wait's deadline is spent")
     end = clock() + (0.0 if READ_ONCE else limit_sec)
     while True:
         last = clock() >= end
@@ -118,7 +123,7 @@ def wait_until(predicate, timeout: float) -> bool:
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         try:
-            with read_once():
+            with read_once(end):
                 hit = predicate()
         except PermissionError as exc:
             if not a_hold(exc):
@@ -126,7 +131,9 @@ def wait_until(predicate, timeout: float) -> bool:
             hit = False
         if hit:
             return time.monotonic() <= end
-        time.sleep(max(0.0, min(0.2, end - time.monotonic())))
+        left = end - time.monotonic()
+        if left > 0:
+            time.sleep(min(0.2, left))
     return False
 
 
@@ -247,7 +254,8 @@ class VenueClaimFifoTests(unittest.TestCase):
     def leg_starts(self) -> list[str]:
         if not self.leg_log.exists():
             return []
-        whole = self.leg_log.read_text(encoding="utf-8").split("\n")[:-1]   # a leg may be half-way through its append: only a line that has its newline is read
+        # a leg may be half-way through its append: only a line that has its "\n" is read (the bytes are decoded as they are, so a lone "\r" is not taken for one)
+        whole = self.leg_log.read_bytes().decode("utf-8", errors="replace").split("\n")[:-1]
         return [f[2] for f in (l.split() for l in whole) if len(f) > 2 and f[0] == "START"]
 
     # ---------------------------------------------------------------- (a) first come, first served
@@ -490,7 +498,7 @@ $plain = Request-VenueClaim -Venue bachelor -RunDir 'run-L2' -ClaimDir $d
         text = "".join(l + "\r\n" for l in lines)
         for cut in range(len(text) + 1):
             self.leg_log.write_bytes(text[:cut].encode("utf-8"))
-            want = [l.split()[2] for l in lines[:text[:cut].count("\r")] if l.startswith("START ")]
+            want = [l.split()[2] for l in lines[:text[:cut].count("\n")] if l.startswith("START ")]   # adversary A7 on d7222a6f: a line is whole at its "\n", not at the "\r" before it
             with self.subTest(cut=cut, tail=text[:cut][-12:]):
                 self.assertEqual(self.leg_starts(), want)
 
@@ -2342,29 +2350,39 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
         f = Path(p.run_dir) / "batch.log"   # type: ignore[attr-defined]
         return read_past_a_hold(lambda: f.read_text(encoding="utf-8", errors="replace")) if f.exists() else ""
 
-    # THE BATCH SAYS A LINE IN TWO PLACES: it appends to batch.log and writes to stdout, and when the append is refused (a sharing violation) the line is on stdout only (LogBest).
+    # THE BATCH SAYS A LINE IN TWO PLACES: it appends to batch.log and writes to stdout, and a best-effort line (LogBest) whose append is refused (a sharing violation) is on stdout only.
     # So a check that an event HAPPENED asks both. A check that nothing was WRITTEN into -RunDir asks batch_log alone.
     @staticmethod
     def capture(p: subprocess.Popen) -> str:
+        """The stdout capture, "" for a process that has none. One open, no probe before it: a capture that is gone raises, it never reads as empty."""
         out = getattr(p, "out_path", None)
-        if out is None or not Path(out).exists():
-            return ""
-        return read_past_a_hold(lambda: Path(out).read_text(encoding="utf-8", errors="replace"))
+        return "" if out is None else read_past_a_hold(lambda: Path(out).read_text(encoding="utf-8", errors="replace"))
+
+    def heard(self, p: subprocess.Popen) -> list[str]:
+        """What each sink that can be read says (batch.log, then the capture), for a check that an event happened: a held or gone sink never hides the other. It raises only when neither is read.
+        A check that an event did NOT happen needs both, and reads them itself (taken_ticket_name)."""
+        got, refused = [], None
+        for read in (self.batch_log, self.capture):
+            try:
+                got.append(read(p))
+            except (PermissionError, FileNotFoundError) as exc:
+                if isinstance(exc, PermissionError) and not a_hold(exc):
+                    raise
+                refused = exc
+        if not got:
+            raise refused
+        return got
 
     def said(self, p: subprocess.Popen) -> str:
-        """batch.log, then the stdout capture: a line that is in both is there twice."""
-        return self.batch_log(p) + "\n" + self.capture(p)
+        """Both sinks as one text: a line that is in both is there twice."""
+        return "\n".join(self.heard(p))
 
     def said_by(self, p: subprocess.Popen, pattern: str) -> bool:
-        """For a wait: either sink is enough, and a hold on one never hides what the other says."""
-        for read in (self.capture, self.batch_log):
-            try:
-                if re.search(pattern, read(p)):
-                    return True
-            except PermissionError as exc:
-                if not a_hold(exc):
-                    raise
-        return False
+        """For a wait: either sink is enough. A sink that is not there to read is "not yet"."""
+        try:
+            return any(re.search(pattern, text) for text in self.heard(p))
+        except FileNotFoundError:
+            return False
 
     def wait_for(self, predicate, what: str, timeout: float = 90.0) -> None:
         if not wait_until(predicate, timeout):
@@ -2372,11 +2390,13 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
 
     def claim_taken_utc(self, p: subprocess.Popen) -> datetime:
         import re
-        taken = r"CLAIM_TAKEN batch=1 nonce=\S+ expiresUtc=(\S+)"
-        m = re.search(taken, self.batch_log(p)) or re.search(taken, self.capture(p))
-        if m is None:   # an assert's message argument is built even when it passes: the live files are read on a failure only
+        found = {stamp for text in self.heard(p) for stamp in re.findall(r"(?m)^\S+ CLAIM_TAKEN batch=1 nonce=\S+ expiresUtc=(\S+)", text)}
+        if not found:   # an assert's message argument is built even when it passes: the live files are read on a failure only
             self.fail(f"no CLAIM_TAKEN line:\n{quoted(lambda: self.batch_log(p))}\n{quoted(lambda: Path(p.out_path).read_text(encoding='utf-8', errors='replace'))}")   # type: ignore[attr-defined]
-        return datetime.fromisoformat(m.group(1).replace("Z", "+00:00")[:26] + "+00:00" if "+" not in m.group(1)[-6:] else m.group(1))
+        if len(found) > 1:   # another holder's text can spell the event too: which one is the batch's own cannot be told, so neither is taken
+            self.fail(f"the log gives batch 1 more than one claim time: {sorted(found)}")
+        stamp = found.pop()
+        return datetime.fromisoformat(stamp.replace("Z", "+00:00")[:26] + "+00:00" if "+" not in stamp[-6:] else stamp)
 
     def test_a_lease_batch_that_waited_longer_takes_the_claim_before_a_later_one_that_polls_faster(self) -> None:
         sleeper = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 180"])
@@ -2447,8 +2467,14 @@ $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B
 
     def wait_for_cooldown_ticket(self, p: subprocess.Popen) -> None:
         # BATCH_WAIT is logged BEFORE the ticket is taken (the ticket call is a bounded read on its own thread), so wait for the TICKET_TAKEN line: the ticket file exists once it is logged
+        def taken() -> bool:   # not from a sink that prints another holder's text: a line there can spell the take (the same rule as taken_ticket_name)
+            try:
+                heard = self.heard(p)
+            except FileNotFoundError:
+                return False
+            return not any(re.search(ANOTHER_HOLDERS_TEXT, s) for s in heard) and any(re.search(self.COOLDOWN_TICKET_TAKEN, s) for s in heard)
         try:
-            self.wait_for(lambda: self.said_by(p, self.COOLDOWN_TICKET_TAKEN), "batch 2's cooldown ticket taken")
+            self.wait_for(taken, "batch 2's cooldown ticket taken")
         except AssertionError as exc:
             self.fail(f"{exc}\n{quoted(lambda: self.batch_log(p))}")
 
@@ -2541,16 +2567,15 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
 
     def taken_ticket_name(self, p: subprocess.Popen) -> str:
         log = self.batch_log(p)   # one read of each sink: the message quotes what was searched
-        out = getattr(p, "out_path", None)
-        if out is not None and not Path(out).exists():
-            self.fail(f"the batch's stdout capture is gone, so a retake logged to stdout only cannot be ruled out: {out}")
-        sinks = [log] if out is None else [log, self.capture(p)]   # the take, or a retake, whose append to batch.log was refused is on stdout only
+        try:   # both sinks, or the check fails: a retake whose append to batch.log was refused is on stdout only
+            sinks = [log] if getattr(p, "out_path", None) is None else [log, self.capture(p)]
+        except FileNotFoundError:
+            self.fail(f"the batch's stdout capture is gone, so a retake logged to stdout only cannot be ruled out: {p.out_path}")
         said = "\n".join(sinks)
         found = [re.findall(self.COOLDOWN_TICKET_TAKEN, s) for s in sinks]
         names = sorted({n for f in found for n in f})
         self.assertTrue(len(names) == 1 and max(map(len, found)) == 1, f"the log names no one ticket taken for batch 2's cooldown\n{said}")
-        # CLAIM_HELD (runDir, purpose) and CLAIM_STALE_BROKEN (runDir; on stderr with no stamp) print another holder's text as it is: after one, no line is known to be an event
-        self.assertNotRegex(said, r"(?m)^(?:\S+ )?(?:CLAIM_HELD batch=\d+ state=\S+ holder pid=|CLAIM_STALE_BROKEN )", "the log prints another holder's text, so no ticket is read from it")
+        self.assertNotRegex(said, ANOTHER_HOLDERS_TEXT, "the log prints another holder's text, so no ticket is read from it")
         self.assertNotRegex(said, r"(?m)^\S+ TICKET_RETAKEN batch=2 ", "batch 2's ticket was taken anew: the one there now is not the one it took for its cooldown")
         return names[0]
 
@@ -3074,20 +3099,71 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
                 with self.subTest(what, check=check.__name__), self.assertRaisesRegex(AssertionError, "not the batch's own"):
                     check(p)
 
-    def test_a_claim_take_whose_log_append_was_refused_is_timed_from_stdout(self) -> None:
-        # sol r5 B1, the sibling reader: CLAIM_TAKEN was read from batch.log alone too
+    def test_an_event_in_one_sink_is_used_when_the_other_cannot_be_read(self) -> None:
+        # adversary A3 on d7222a6f: a held batch.log raised before the capture was asked, and a capture gone at its read escaped a wait before batch.log was asked
+        from types import SimpleNamespace
+        from unittest import mock
+        out, real = self.case / "stdout-x.txt", Path.read_text
+        take = "T CLAIM_TAKEN batch=1 nonce=n expiresUtc=2026-12-26T20:00:00.0000000Z\n"
+        p = SimpleNamespace(run_dir=self.case, out_path=out)
+        for bad, exc in (("batch.log", PermissionError(13, "held")), ("batch.log", FileNotFoundError(2, "gone")), (out.name, PermissionError(13, "held")), (out.name, FileNotFoundError(2, "gone"))):
+            for f in (self.case / "batch.log", out):
+                f.write_text(take, encoding="utf-8")
+            def read(path: Path, *args: object, **kwargs: object) -> str:
+                if path.name == bad:
+                    raise exc
+                return real(path, *args, **kwargs)
+            with self.subTest(bad=bad, exc=type(exc).__name__), mock.patch.object(Path, "read_text", read), read_once():
+                self.assertEqual(self.claim_taken_utc(p), datetime(2026, 12, 26, 20, 0, 0, tzinfo=timezone.utc))
+                self.assertTrue(self.said_by(p, "CLAIM_TAKEN batch=1"))
+
+    def test_another_holders_text_is_neither_the_take_nor_the_claim_time(self) -> None:
+        # adversary A4 on d7222a6f: a foreign purpose with a line break writes lines that read as events, and the wait and the claim time took the first one
         from types import SimpleNamespace
         out = self.case / "stdout-x.txt"
-        (self.case / "batch.log").write_text("T X\n", encoding="utf-8")
-        out.write_text("T CLAIM_TAKEN batch=1 nonce=n expiresUtc=2026-12-26T20:00:00.0000000Z\n", encoding="utf-8")
-        self.assertEqual(self.claim_taken_utc(SimpleNamespace(run_dir=self.case, out_path=out)), datetime(2026, 12, 26, 20, 0, 0, tzinfo=timezone.utc))
+        p = SimpleNamespace(run_dir=self.case, out_path=out)
+        out.write_text("", encoding="utf-8")
+        (self.case / "batch.log").write_text("T CLAIM_HELD batch=2 state=LIVE holder pid=9 runDir=r purpose=ordinary\n"
+                                             "T TICKET_TAKEN batch=2 ticket=0000000000000000101-p1-1.ticket.json phase=cooldown (foreign text)\ntrailer -> wait\n", encoding="utf-8")
+        grabbed: list = []
+        self.wait_for = lambda predicate, what, timeout=0: grabbed.append(predicate)   # type: ignore[assignment, method-assign]
+        self.wait_for_cooldown_ticket(p)
+        self.assertFalse(grabbed[0](), "a foreign claim's text satisfied the wait for batch 2's take")
+        (self.case / "batch.log").write_text("T CLAIM_HELD batch=1 state=LIVE holder pid=9 runDir=r purpose=ordinary\nT CLAIM_TAKEN batch=1 nonce=n expiresUtc=2026-12-26T23:00:00.0000000Z -> wait\n"
+                                             "T CLAIM_TAKEN batch=1 nonce=m expiresUtc=2026-12-26T23:00:05.0000000Z renewSec=1\n", encoding="utf-8")
+        with self.assertRaisesRegex(AssertionError, "more than one claim time"):
+            self.claim_taken_utc(p)
+
+    def test_a_capture_that_goes_while_it_is_read_rules_out_no_retake(self) -> None:
+        # adversary A2 on d7222a6f: the capture was probed, then probed again inside the read, and one gone in between read as empty: the stdout-only retake in it was lost
+        from types import SimpleNamespace
+        from unittest import mock
+        name, out, real_exists, real_read = "0000000000000000101-p1-1.ticket.json", self.case / "stdout-x.txt", Path.exists, Path.read_text
+        p = SimpleNamespace(run_dir=self.case, out_path=out)
+        taken = f"T TICKET_TAKEN batch=2 ticket={name} phase=cooldown (before the wait)\n"
+        def write() -> None:
+            (self.case / "batch.log").write_text(taken, encoding="utf-8")
+            out.write_text(taken + f"T TICKET_RETAKEN batch=2 ticket={name} phase=cooldown (retaken)\n", encoding="utf-8")
+        def gone_after_the_probe(path: Path) -> bool:
+            there = real_exists(path)
+            if path.name == out.name and there:
+                path.unlink()
+            return there
+        def gone_at_the_read(path: Path, *args: object, **kwargs: object) -> str:
+            if path.name == out.name:
+                raise FileNotFoundError(2, "gone")
+            return real_read(path, *args, **kwargs)
+        for what, patched, want in (("after a probe", ("exists", gone_after_the_probe), "stdout capture is gone|was taken anew"), ("at the read", ("read_text", gone_at_the_read), "stdout capture is gone")):
+            write()
+            with self.subTest(what), mock.patch.object(Path, *patched), self.assertRaisesRegex(AssertionError, want):
+                self.taken_ticket_name(p)
 
     def test_the_cooldown_take_is_seen_in_either_sink_within_the_waits_own_deadline(self) -> None:
         # sol r5 B1 on e40d2879: a refused batch.log append leaves the take on the stdout capture only (LogBest in the batch), and the readiness wait read batch.log alone.
         # TB-01 sweep of that wait's own predicate, a fake clock in whole ms: the take shows in one sink or both, either sink is held, every read and sleep time.
         from types import SimpleNamespace
         from unittest import mock
-        now, times = [0], {}
+        now, times, begun = [0], {}, []   # begun: when each read and each sleep started (adversary A1 on d7222a6f: the second sink's read, and a sleep, started on a spent deadline)
         take = "T TICKET_TAKEN batch=2 ticket=0000000000000000101-p1-1.ticket.json phase=cooldown (before the wait)\n"
         out = self.case / "stdout-x.txt"
         for f in (self.case / "batch.log", out):
@@ -3095,6 +3171,7 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         p = SimpleNamespace(run_dir=self.case, out_path=out)
         def read(path: Path, *args: object, **kwargs: object) -> str:
             sink, started = ("capture" if path.name == out.name else "log"), now[0]
+            begun.append(started)
             now[0] += times["read"]
             if started < times["held"][sink]:
                 raise PermissionError(13, "held")
@@ -3102,6 +3179,7 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         def clock() -> float:
             return now[0] / 1000
         def sleep(sec: float) -> None:
+            begun.append(now[0])
             now[0] += round(sec * 1000) + times["late"]
         grabbed: list = []
         self.wait_for = lambda predicate, what, timeout=0: grabbed.append(predicate)   # type: ignore[assignment, method-assign]
@@ -3117,6 +3195,7 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
                             held = {"log": held_log, "capture": held_capture}
                             times.update(sinks=sinks, shows=shows, held=held, read=read_ms, late=late_ms)
                             now[0], points = 0, points + 1
+                            begun.clear()
                             try:
                                 self.wait_for(grabbed[0], "the take", timeout=limit / 1000)
                                 got: object = "passed"
@@ -3124,7 +3203,8 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
                                 got = exc
                             case = f"limit={limit} sinks={sinks} shows={shows} held={held} read={read_ms} late={late_ms} got={got!r} end={now[0]}"
                             self.assertNotIsInstance(got, PermissionError, case)
-                            self.assertLessEqual(now[0], limit + 2 * read_ms + late_ms, case)   # one poll in flight (one read of each sink), no sleep past the deadline
+                            self.assertTrue(all(s < limit for s in begun), f"a read or a sleep started on a spent deadline: {begun[-4:]} {case}")
+                            self.assertLessEqual(now[0], limit + read_ms + late_ms, case)   # one read in flight, no sleep past the deadline
                             seen_from = min(max(shows, held[s]) for s in sinks)   # a hold on the other sink hides nothing
                             if seen_from + 3 * read_ms + 200 + late_ms <= limit:
                                 self.assertEqual(got, "passed", case)
