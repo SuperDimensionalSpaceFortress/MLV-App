@@ -14323,7 +14323,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
 
     /* Save mapp file if this feature is on. Not for a clip with an empty companion file: when the user finishes the copy
      * later, a saved short index would keep the clip short. */
-    if(open_mode == MLV_OPEN_MAPP && video->index_empty_chunks == 0 && !mlvLookAssistEvidenceEnabled()) save_mapp(video);
+    if(open_mode == MLV_OPEN_MAPP && !mlvLookAssistEvidenceEnabled() && video->index_empty_chunks == 0) save_mapp(video);
 
 short_cut:
     if (mlvAnalysisStopped()) return MLV_ERR_IO;

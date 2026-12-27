@@ -988,7 +988,7 @@ TEST(UpstreamSyncHardening, GeneratedRecordingsGetExactlyThePlaceholdersTheRuleN
     std::mt19937 random(20261227u);
     int with_empty = 0;
     int with_placeholders = 0;
-    for (int round = 0; round < 250; ++round)
+    for (int round = 0; round < 40; ++round)   /* each open costs most of a second */
     {
         std::vector<TimedFrame> frames;
         const uint32_t count = 3u + random() % 12u;
@@ -1049,8 +1049,9 @@ TEST(UpstreamSyncHardening, GeneratedRecordingsGetExactlyThePlaceholdersTheRuleN
         ASSERT_EQ(wanted, actual);
         ASSERT_EQ(static_cast<int>(expected.size() - held.size()), placeholders);
     }
-    ASSERT_TRUE(with_empty > 50);
-    ASSERT_TRUE(with_placeholders > 20);
+    std::fprintf(stderr, "recordings with an empty file: %d, with placeholders: %d\n", with_empty, with_placeholders);
+    ASSERT_TRUE(with_empty > 8);
+    ASSERT_TRUE(with_placeholders > 3);
 }
 
 /* C. No file of these clips is empty, so the open gives the index that it gave before this PR. */
