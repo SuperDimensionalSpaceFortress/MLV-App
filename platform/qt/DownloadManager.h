@@ -46,6 +46,7 @@
 #include <QCoreApplication>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QList>
 #include <QNetworkAccessManager>
 #include <QNetworkRequest>
@@ -55,7 +56,6 @@
 #include <QTimer>
 #include <QUrl>
 #include <functional>
-#include <memory>
 
 class DownloadManager : public QObject
 {
@@ -76,7 +76,12 @@ class DownloadManager : public QObject
     QByteArray m_body;
     std::function<qint64()> m_now;
     std::function<void(int, std::function<void()>)> m_later;
-    void endWhenIdle(const QPointer<QNetworkReply> &reply, const std::shared_ptr<qint64> &lastSign);
+    // For each running request that is kept in memory: when it last gave a
+    // sign of life. Empty for file downloads.
+    QHash<QNetworkReply *, qint64> m_lastSign;
+    bool idleLimitOver(QNetworkReply *reply, qint64 now) const;
+    bool signOfLife(QNetworkReply *reply);
+    void endWhenIdle(const QPointer<QNetworkReply> &reply);
 
 public:
     // externalManager: optional, not owned by DownloadManager -- purely for
@@ -85,9 +90,10 @@ public:
     // constructor's behaviour) creates and owns one internally.
     // keepInMemory (the Updater): no file is written, and body() holds what
     // the last successful request received. Such a request fails after 30 s
-    // without a byte or a redirect, over 8 MiB, and with any final HTTP status
-    // but 2xx. Otherwise the download is the file saveFileName(url) in CWD,
-    // with none of these limits, and body() stays empty.
+    // without a byte or a redirect, also when its answer comes before the
+    // timer does, over 8 MiB, and with any final HTTP status but 2xx.
+    // Otherwise the download is the file saveFileName(url) in CWD, with none of
+    // these limits, and body() stays empty.
     explicit DownloadManager(QNetworkAccessManager *externalManager = nullptr, QObject *parent = nullptr, bool keepInMemory = false);
     // Runs a callback once on the event loop after that many milliseconds.
     using Later = std::function<void(int ms, std::function<void()> wake)>;

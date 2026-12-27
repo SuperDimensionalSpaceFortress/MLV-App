@@ -156,6 +156,7 @@ public:
     }
 
     QVector<UpdaterFakeReply *> replies;
+    std::function<void(UpdaterFakeReply &)> beforeItIsReturned;
 
 protected:
     QNetworkReply *createRequest(Operation op,
@@ -166,6 +167,7 @@ protected:
         Q_UNUSED(outgoingData);
         auto *reply = new UpdaterFakeReply(request, this);
         replies.append(reply);
+        if (beforeItIsReturned) beforeItIsReturned(*reply);
         return reply;
     }
 };
@@ -707,18 +709,18 @@ namespace {
 
 // A clock that only the test moves, and the timers set on it. Each timer comes this much too early or too late.
 struct VirtualTime {
-    explicit VirtualTime(int offPercent = 0) : off(offPercent) {}
+    explicit VirtualTime(int offPercent = 0, int lateMs = 0) : off(offPercent), late(lateMs) {}
     void later(int ms, std::function<void()> wake)
     {
-        timers.push_back({now + ms + ms * off / 100, std::move(wake)});
+        timers.push_back({now + ms + ms * off / 100 + late, std::move(wake)});
         most = qMax(most, static_cast<int>(timers.size()));
     }
-    // Runs the timers that are due up to then, and stands at that time.
-    void moveTo(qint64 then)
+    // Runs the timers that are due up to then, and stands at that time. A timer due just then can be left for later.
+    void moveTo(qint64 then, bool alsoDueThen = true)
     {
         while (!timers.empty()) {
             const auto next = std::min_element(timers.begin(), timers.end(), [](const Timer &a, const Timer &b) { return a.due < b.due; });
-            if (next->due > then) break;
+            if (next->due > then || (next->due == then && !alsoDueThen)) break;
             const Timer timer = *next;
             timers.erase(next);
             now = timer.due;
@@ -729,6 +731,7 @@ struct VirtualTime {
     }
     struct Timer { qint64 due; std::function<void()> wake; };
     const int off;
+    const int late;
     qint64 now = 0;
     std::vector<Timer> timers;
     int most = 0;
@@ -739,18 +742,30 @@ enum class Sign { Byte, Header, Redirect };
 struct Step { int gap; Sign sign; };
 struct IdleRun {
     UpdaterSignalResult signal;
-    qint64 lastSign = 0;    // the last one before the end
+    qint64 lastSign = 0;    // the last one that came in time
+    qint64 tooLateAt = -1;  // the first sign or end of the answer that came after 30 s of silence
     qint64 endedAt = -1;
     int signs = 0;
     int mostTimers = 0;
     int fired = 0;
+
+    // Worked out from the times alone: one result, a good one exactly when nothing came too late, and otherwise a failed
+    // check that comes neither before the 30 s are over nor after the first thing that came too late. Only when nothing
+    // comes any more does the end wait for the timer, however late that one is.
+    bool isRight(bool answered, int timerLateMs) const
+    {
+        if (signal.count != 1 || signal.lastAvailable || mostTimers > 1) return false;
+        if (signal.lastSuccess != (answered && tooLateAt < 0)) return false;
+        return signal.lastSuccess || (endedAt >= lastSign + 30000 && endedAt <= lastSign + 30000 + timerLateMs && (tooLateAt < 0 || endedAt <= tooLateAt));
+    }
 };
 
-// One check whose answer sends these signs of life, each so long after the one before, and then either ends well just
-// inside the limit or stays silent for good.
-IdleRun runIdle(const std::vector<Step> &steps, bool answered, int offPercent = 0)
+// One check whose answer sends these signs of life, each so long after the one before, and then ends well so long after
+// the last of them, or stays silent for good.
+constexpr int kSilent = -1;
+IdleRun runIdle(const std::vector<Step> &steps, int answerAfter, int offPercent = 0, int lateMs = 0, bool timerFirst = true)
 {
-    VirtualTime time(offPercent);
+    VirtualTime time(offPercent, lateMs);
     UpdaterFakeNetworkManager nam;
     Updater updater(nullptr, QUrl(QStringLiteral("https://example.invalid/releases")), QStringLiteral("QTv1.16"), &nam);
     updater.setIdleClock([&time]() { return time.now; }, [&time](int ms, std::function<void()> wake) { time.later(ms, std::move(wake)); });
@@ -768,18 +783,24 @@ IdleRun runIdle(const std::vector<Step> &steps, bool answered, int offPercent = 
     // only bytes start it again.
     const int qtLimit = reply.request().transferTimeout();
     qint64 qtDue = qtLimit > 0 ? qtLimit : -1;
-    const auto moveTo = [&](qint64 then) {
+    const auto moveTo = [&](qint64 then, bool alsoDueThen = true) {
         if (qtDue >= 0 && qtDue <= then && run.signal.count == 0) {
             time.moveTo(qtDue);
             reply.failWith(QNetworkReply::TimeoutError);
         }
-        time.moveTo(then);
+        time.moveTo(then, alsoDueThen);
+    };
+    // Something comes after this time. Whether that is in time is judged here from the times, whatever the code thinks.
+    const auto comesAfter = [&](int gap) {
+        moveTo(time.now + gap, timerFirst);
+        if (run.tooLateAt >= 0) return;
+        if (time.now - run.lastSign >= 30000) run.tooLateAt = time.now;
+        else run.lastSign = time.now;
     };
 
     for (const Step &step : steps) {
-        moveTo(time.now + step.gap);
+        comesAfter(step.gap);
         if (run.signal.count > 0) break;
-        run.lastSign = time.now;
         ++run.signs;
         if (step.sign == Sign::Byte) {
             reply.receive(" ");
@@ -791,8 +812,8 @@ IdleRun runIdle(const std::vector<Step> &steps, bool answered, int offPercent = 
             qtDue = -1;
         }
     }
-    if (answered) {
-        moveTo(time.now + 28000);
+    if (answerAfter != kSilent) {
+        comesAfter(answerAfter);
         reply.finishNow(true, "[]");
     }
     moveTo(time.now + 3600000);
@@ -829,8 +850,8 @@ TEST(UpdaterAsync, TheReleaseRequestEndsAsAFailedCheckAfter30SecondsWithoutAByte
     };
     int faults = 0;
     for (size_t i = 0; i < rows.size(); ++i) {
-        const IdleRun silent = runIdle(rows[i].steps, false);
-        const IdleRun answered = runIdle(rows[i].steps, true);
+        const IdleRun silent = runIdle(rows[i].steps, kSilent);
+        const IdleRun answered = runIdle(rows[i].steps, 28000);
         const bool good = silent.signal.count == 1 && !silent.signal.lastSuccess && silent.endedAt == rows[i].end
                        && answered.signal.count == 1 && answered.signal.lastSuccess && !answered.signal.lastAvailable;
         if (good) continue;
@@ -841,8 +862,49 @@ TEST(UpdaterAsync, TheReleaseRequestEndsAsAFailedCheckAfter30SecondsWithoutAByte
     ASSERT_EQ(faults, 0);
 }
 
-// Up to two signs of each kind, at every distance around the limit, with timers that come on time, 5 % early and 5 % late
-// (Qt's coarse timers may be off by that much).
+// The first answer comes after 31 s and the timer only after 31.5 s: at once, or as its header, its bytes and its end.
+TEST(UpdaterAsync, AnAnswerAfter31SecondsOfSilenceIsAFailedCheckAlsoWhenTheTimerIsLater)
+{
+    const std::vector<std::vector<Step>> deliveries = {{}, {{31000, Sign::Header}}, {{31000, Sign::Byte}}, {{31000, Sign::Redirect}},
+                                                       {{31000, Sign::Header}, {0, Sign::Byte}}};
+    int faults = 0;
+    for (const std::vector<Step> &delivery : deliveries) {
+        const IdleRun run = runIdle(delivery, delivery.empty() ? 31000 : 0, 0, 1500);
+        if (run.signal.count != 1 || run.signal.lastSuccess || run.signal.lastAvailable || run.endedAt != 31000) ++faults;
+    }
+    std::cout << "[idle-limit] answers after 31 s=" << deliveries.size() << " faults=" << faults << "\n";
+    ASSERT_EQ(faults, 0);
+}
+
+// Just before, at and just after the limit comes a sign, or the end of the answer. The timer is served before it, at the
+// same time on either side of it, or up to 1.5 s after it. Only the time decides.
+TEST(UpdaterAsync, TheTimeAndNotTheOrderOfTheCallbacksDecidesAboutTheIdleLimit)
+{
+    struct Timing { int offPercent; int lateMs; };
+    const std::vector<std::vector<Step>> before = {{}, {{1000, Sign::Byte}}, {{29000, Sign::Header}}, {{29000, Sign::Redirect}}};
+    int points = 0, faults = 0;
+    for (const std::vector<Step> &earlier : before) {
+        for (const int gap : {29999, 30000, 30001}) {
+            for (const int kind : {0, 1, 2, 3}) {
+                std::vector<Step> steps = earlier;
+                if (kind < 3) steps.push_back({gap, static_cast<Sign>(kind)});
+                for (const Timing &timer : std::vector<Timing>{{-5, 0}, {0, 0}, {0, 1}, {0, 500}, {0, 1000}, {0, 1499}, {0, 1500}}) {
+                    for (const bool timerFirst : {true, false}) {
+                        const IdleRun run = runIdle(steps, kind < 3 ? 28000 : gap, timer.offPercent, timer.lateMs, timerFirst);
+                        ++points;
+                        if (!run.isRight(true, timer.lateMs) || run.signal.lastSuccess != (gap < 30000)) ++faults;
+                    }
+                }
+            }
+        }
+    }
+    std::cout << "[idle-limit] order points=" << points << " faults=" << faults << "\n";
+    ASSERT_EQ(points, 4 * 3 * 4 * 7 * 2);
+    ASSERT_EQ(faults, 0);
+}
+
+// Up to two signs of each kind, at every distance around the limit, and then silence or the end of the answer, with timers
+// that come on time, 5 % early and 5 % late (Qt's coarse timers may be off by that much).
 TEST(UpdaterAsync, TheIdleLimitHoldsOnBothSidesOf30SecondsAndIsNeverEarly)
 {
     std::vector<Step> single;
@@ -856,17 +918,15 @@ TEST(UpdaterAsync, TheIdleLimitHoldsOnBothSidesOf30SecondsAndIsNeverEarly)
     int points = 0, faults = 0;
     for (const int off : {-5, 0, 5}) {
         for (const auto &steps : sequences) {
-            const IdleRun run = runIdle(steps, false, off);
-            ++points;
-            const qint64 idle = run.endedAt - run.lastSign;
-            // On time: exactly 30 s after the last sign. A late timer adds its own lateness and nothing else.
-            const bool good = run.signal.count == 1 && !run.signal.lastSuccess && idle >= 30000 && idle <= 30000 + (off > 0 ? 1500 : 0)
-                           && run.mostTimers <= 1;
-            if (!good) ++faults;
+            for (const int answerAfter : {kSilent, 0, 29999, 30000, 30001, 31500}) {
+                const IdleRun run = runIdle(steps, answerAfter, off);
+                ++points;
+                if (!run.isRight(answerAfter != kSilent, off > 0 ? 1500 : 0)) ++faults;
+            }
         }
     }
     std::cout << "[idle-limit] points=" << points << " faults=" << faults << "\n";
-    ASSERT_EQ(points, 3 * (1 + 24 + 24 * 24));
+    ASSERT_EQ(points, 3 * (1 + 24 + 24 * 24) * 6);
     ASSERT_EQ(faults, 0);
 }
 
@@ -875,12 +935,12 @@ TEST(UpdaterAsync, TheIdleLimitKeepsOneTimerHoweverManyPiecesArrive)
 {
     for (const Sign sign : {Sign::Byte, Sign::Header, Sign::Redirect}) {
         for (const int pieces : {500, 1000, 2000}) {
-            const IdleRun close = runIdle(std::vector<Step>(static_cast<size_t>(pieces), {1, sign}), false);
+            const IdleRun close = runIdle(std::vector<Step>(static_cast<size_t>(pieces), {1, sign}), kSilent);
             ASSERT_EQ(close.signs, pieces);
             ASSERT_EQ(close.endedAt, static_cast<qint64>(pieces + 30000));
             ASSERT_TRUE(close.mostTimers <= 1);
             ASSERT_TRUE(close.fired <= 2);
-            const IdleRun apart = runIdle(std::vector<Step>(static_cast<size_t>(pieces), {29000, sign}), false);
+            const IdleRun apart = runIdle(std::vector<Step>(static_cast<size_t>(pieces), {29000, sign}), kSilent);
             ASSERT_EQ(apart.endedAt, static_cast<qint64>(pieces) * 29000 + 30000);
             ASSERT_TRUE(apart.mostTimers <= 1);
             ASSERT_TRUE(apart.fired <= pieces + 1);
@@ -904,6 +964,100 @@ TEST(UpdaterAsync, TheTimerOfAnEndedCheckDoesNotTouchTheNextOne)
         time.moveTo(3600000);
         ASSERT_TRUE(ended == std::vector<qint64>({restartAt + 30000}));
         ASSERT_TRUE(time.timers.empty());
+    }
+}
+
+// The reply is finished before the request is even registered, well or badly. One result, and nothing more from its timer.
+TEST(UpdaterAsync, ARequestThatIsFinishedAtOnceHasOneResult)
+{
+    for (const bool ok : {true, false}) {
+        VirtualTime time;
+        UpdaterFakeNetworkManager nam;
+        nam.beforeItIsReturned = [ok](UpdaterFakeReply &reply) { reply.finishNow(ok, "[]"); };
+        Updater updater(nullptr, QUrl(QStringLiteral("https://example.invalid/releases")), QStringLiteral("QTv1.16"), &nam);
+        updater.setIdleClock([&time]() { return time.now; }, [&time](int ms, std::function<void()> wake) { time.later(ms, std::move(wake)); });
+        std::vector<bool> results;
+        QObject::connect(&updater, &Updater::checkFinished, &updater, [&](bool, bool success) { results.push_back(success); });
+        updater.checkForUpdatesAsync();
+        time.moveTo(3600000);
+        nam.replies.last()->answerLate("[]");
+        ASSERT_TRUE(results == std::vector<bool>({ok}));
+        ASSERT_TRUE(time.timers.empty());
+    }
+}
+
+// A user cancel before, at and after the limit, while the timer is late. The cancelled check has no result, its request
+// ends once, and the next check has its own.
+TEST(UpdaterAsync, ACancelAroundTheIdleLimitEndsTheRequestOnceAndTheNextCheckStandsAlone)
+{
+    for (const int cancelAt : {0, 15000, 29999, 30000, 30001, 31499}) {
+        VirtualTime time(0, 1500);
+        UpdaterFakeNetworkManager nam;
+        const auto now = [&time]() { return time.now; };
+        const auto later = [&time](int ms, std::function<void()> wake) { time.later(ms, std::move(wake)); };
+
+        DownloadManager manager(&nam, nullptr, true);
+        manager.setIdleClock(now, later);
+        std::vector<bool> ends;
+        QObject::connect(&manager, &DownloadManager::downloadsFinished, &manager, [&](bool success) { ends.push_back(success); });
+        Updater updater(nullptr, QUrl(QStringLiteral("https://example.invalid/releases")), QStringLiteral("QTv1.16"), &nam);
+        updater.setIdleClock(now, later);
+        std::vector<bool> results;
+        QObject::connect(&updater, &Updater::checkFinished, &updater, [&](bool, bool success) { results.push_back(success); });
+
+        manager.doDownload(QUrl(QStringLiteral("https://example.invalid/releases")));
+        updater.checkForUpdatesAsync();
+        time.moveTo(cancelAt);
+        manager.abortDownloads();
+        updater.cancel();
+        nam.replies[0]->answerLate("[]");
+        nam.replies[1]->answerLate("[]");
+        ASSERT_TRUE(ends == std::vector<bool>({false}));
+        ASSERT_TRUE(results.empty());
+
+        updater.checkForUpdatesAsync();
+        time.moveTo(cancelAt + 28000);
+        nam.replies.last()->finishNow(true, "[]");
+        time.moveTo(3600000);
+        ASSERT_TRUE(ends == std::vector<bool>({false}));
+        ASSERT_TRUE(results == std::vector<bool>({true}));
+    }
+}
+
+// A check that failed, in each way, leaves nothing to the next one. What the old reply still says does not keep the next
+// request alive.
+TEST(UpdaterAsync, ACheckAfterAFailedOneHasItsOwnResultAndItsOwnLimit)
+{
+    enum class Failure { Network, Timer, LateByte, LateHeader, LateRedirect, LateAnswer };
+    for (const Failure failure : {Failure::Network, Failure::Timer, Failure::LateByte, Failure::LateHeader, Failure::LateRedirect, Failure::LateAnswer}) {
+        for (const bool answered : {true, false}) {
+            VirtualTime time(0, 1500);
+            UpdaterFakeNetworkManager nam;
+            Updater updater(nullptr, QUrl(QStringLiteral("https://example.invalid/releases")), QStringLiteral("QTv1.16"), &nam);
+            updater.setIdleClock([&time]() { return time.now; }, [&time](int ms, std::function<void()> wake) { time.later(ms, std::move(wake)); });
+            std::vector<bool> results;
+            qint64 endedAt = -1;
+            QObject::connect(&updater, &Updater::checkFinished, &updater, [&](bool, bool success) { results.push_back(success); endedAt = time.now; });
+            updater.checkForUpdatesAsync();
+            UpdaterFakeReply &old = *nam.replies.last();
+            time.moveTo(failure == Failure::Timer ? 31500 : 31000);
+            if (failure == Failure::Network) old.finishNow(false, QByteArray());
+            else if (failure == Failure::LateByte) old.receive("[]");
+            else if (failure == Failure::LateHeader) old.headerArrives();
+            else if (failure == Failure::LateRedirect) old.followRedirect(QUrl(QStringLiteral("https://example.invalid/moved")));
+            else if (failure == Failure::LateAnswer) old.finishNow(true, "[]");
+            ASSERT_TRUE(results == std::vector<bool>({false}));
+
+            const qint64 again = time.now;
+            updater.checkForUpdatesAsync();
+            time.moveTo(again + 28000);
+            old.answerLate("[]");
+            ASSERT_EQ(static_cast<int>(results.size()), 1);
+            if (answered) nam.replies.last()->finishNow(true, "[]");
+            time.moveTo(again + 3600000);
+            ASSERT_TRUE(results == std::vector<bool>({false, answered}));
+            ASSERT_EQ(endedAt, again + (answered ? 28000 : 31500));
+        }
     }
 }
 

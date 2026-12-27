@@ -85,17 +85,15 @@ void DownloadManager::doDownload(const QUrl &url)
     if (m_keepInMemory) {
         // Not Qt's transfer timeout: a followed redirect stops that one, and it
         // starts again only with the first byte of the new answer.
-        const auto lastSign = std::make_shared<qint64>(m_now());
-        const auto sign = [this, lastSign]() { *lastSign = m_now(); };
-        connect(reply, &QNetworkReply::redirected, this, sign);
-        connect(reply, &QNetworkReply::metaDataChanged, this, sign);   // the header of the answer
+        m_lastSign.insert(reply, m_now());
+        connect(reply, &QNetworkReply::redirected, this, [this, reply]() { signOfLife(reply); });
+        connect(reply, &QNetworkReply::metaDataChanged, this, [this, reply]() { signOfLife(reply); });   // the header of the answer
         // What has arrived is counted, so the length need not be named. The
         // abort ends in downloadFinished() as a failed request.
-        connect(reply, &QIODevice::readyRead, this, [reply, sign]() {
-            sign();
-            if (reply->bytesAvailable() > kInMemoryMaxBytes) reply->abort();
+        connect(reply, &QIODevice::readyRead, this, [this, reply]() {
+            if (signOfLife(reply) && reply->bytesAvailable() > kInMemoryMaxBytes) reply->abort();
         });
-        endWhenIdle(reply, lastSign);
+        endWhenIdle(reply);
     }
 
     if (reply->isFinished()) {
@@ -117,18 +115,43 @@ void DownloadManager::setIdleClock(std::function<qint64()> now, Later later)
     m_later = std::move(later);
 }
 
+// The timer, each sign of life and the end of the request all ask this, because
+// a timer may come late: the time that has passed decides, not the callback
+// that runs first. It is the time at which the event loop hands something over,
+// so when the window itself stands still for 30 s, an answer that came in time
+// counts as late too: a failed check, which the next check repeats.
+bool DownloadManager::idleLimitOver(QNetworkReply *reply, qint64 now) const
+{
+    const auto lastSign = m_lastSign.constFind(reply);
+    return lastSign != m_lastSign.constEnd() && now - *lastSign >= kInMemoryIdleMs;
+}
+
+// False when the request has ended, or ends here because the sign is too late.
+bool DownloadManager::signOfLife(QNetworkReply *reply)
+{
+    if (!m_lastSign.contains(reply)) return false;
+    const qint64 now = m_now();
+    if (idleLimitOver(reply, now)) {
+        reply->abort();
+        return false;
+    }
+    m_lastSign[reply] = now;
+    return true;
+}
+
 // Looks at the request when its limit would be over, and again after what is
 // left when something has arrived since. So there is one timer at a time,
 // however many pieces the answer comes in.
-void DownloadManager::endWhenIdle(const QPointer<QNetworkReply> &reply, const std::shared_ptr<qint64> &lastSign)
+void DownloadManager::endWhenIdle(const QPointer<QNetworkReply> &reply)
 {
-    if (!reply || !currentDownloads.contains(reply.data())) return;
-    const qint64 left = *lastSign + kInMemoryIdleMs - m_now();
-    if (left <= 0) {
+    if (!reply || !m_lastSign.contains(reply.data())) return;
+    const qint64 now = m_now();
+    if (idleLimitOver(reply.data(), now)) {
         reply->abort();
         return;
     }
-    m_later(static_cast<int>(left), [this, reply, lastSign]() { endWhenIdle(reply, lastSign); });
+    const qint64 left = m_lastSign.value(reply.data()) + kInMemoryIdleMs - now;
+    m_later(static_cast<int>(left), [this, reply]() { endWhenIdle(reply); });
 }
 
 void DownloadManager::abortDownloads()
@@ -141,6 +164,7 @@ void DownloadManager::abortDownloads()
         return;
     }
     currentDownloads.clear();
+    m_lastSign.clear();
     m_operationFailed = true;
     // Aggregate failure sticks even if an earlier reply in this operation
     // had already succeeded -- do not leave a stale success getter behind.
@@ -215,10 +239,15 @@ void DownloadManager::downloadFinished(QNetworkReply *reply)
         return;
     }
     currentDownloads.removeAll(reply);
+    const bool tooLate = m_keepInMemory && idleLimitOver(reply, m_now());
+    m_lastSign.remove(reply);
 
     m_downloadSucess = false;
     QUrl url = reply->url();
-    if (reply->error()) {
+    if (tooLate) {
+        fprintf(stderr, "Download of %s failed: nothing came for %d s\n",
+                url.toEncoded().constData(), kInMemoryIdleMs / 1000);
+    } else if (reply->error()) {
         fprintf(stderr, "Download of %s failed: %s\n",
                 url.toEncoded().constData(),
                 qPrintable(reply->errorString()));
