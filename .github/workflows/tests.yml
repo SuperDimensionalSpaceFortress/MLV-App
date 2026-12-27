@@ -676,6 +676,7 @@ jobs:
       QMAKEPATH: ""
       QMAKESPEC: ""
       XQMAKESPEC: ""
+      OMP_NUM_THREADS: ""
 
     steps:
       - name: Fail closed on unavailable product route
@@ -797,6 +798,7 @@ jobs:
       - name: Run console_tests --check-golden
         if: needs.protected-check-route.outputs.product == 'true' && matrix.part == 1
         run: |
+          Remove-Item Env:OMP_NUM_THREADS -ErrorAction SilentlyContinue
           $env:PATH = "$env:QT_ROOT_DIR\bin;$env:MINGW_ROOT\bin;$env:PATH"
           & "tests\build-ci-console\release\console_tests.exe" --check-golden
 
@@ -1293,6 +1295,7 @@ jobs:
       QMAKEPATH: ""
       QMAKESPEC: ""
       XQMAKESPEC: ""
+      OMP_NUM_THREADS: ""
 
     steps:
       - name: Fail closed on unavailable GUI route
@@ -1449,6 +1452,7 @@ jobs:
       QMAKEPATH: ""
       QMAKESPEC: ""
       XQMAKESPEC: ""
+      OMP_NUM_THREADS: ""
 
     steps:
       - name: Require the Windows dispatch gate to have succeeded
