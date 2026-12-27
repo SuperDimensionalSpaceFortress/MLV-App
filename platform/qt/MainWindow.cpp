@@ -3107,7 +3107,8 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                         refuseAutoplay();
                         return;
                     }
-                    const bool waiting = m_lookAssistPump.sessionOpen();
+                    const bool waiting = m_lookAssistPump.sessionOpen()
+                                      || m_dynamicLookAssistSampler.isSamplingInFlight();
                     if( ( timedLook || automatedLookTarget().enabled )
                         && ( !automatedLookBudgetAvailable() || !settleFits ) )
                     {
