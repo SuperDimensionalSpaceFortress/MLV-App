@@ -603,7 +603,8 @@ _PREPROCESSOR_RESPELL = re.compile(r"%:|\?\?[=/'()!<>\-]|\\[ \t\r]*$|[\x00-\x08\
 _EVENT_POST = re.compile(r"\b(postEvent|sendEvent|sendSpontaneousEvent|notify)\b")
 # The event dispatches that exist today: MyApplication's event filter forwarding to the main window, and the two
 # Look Assist analysis holds, which re-post at landing a clone of an event the user or the OS already delivered
-# (LookAssistAnalysisPump.h: held input; MainWindow.cpp: a held FileOpen). Neither makes up an event.
+# (LookAssistAnalysisPump.h: held input; MainWindow.cpp: a held FileOpen, made again from its file name). Neither makes up a
+# request that nobody made.
 # r3: the two local std::function callables NAMED notify are mentions too, pinned by file and count (reviewed: neither
 # dispatches a QEvent): FocusPixelMapManager.cpp's download-ready callback (parameter, capture, call) and
 # SyncDownloadWaiter.h's resolve callable (declaration, hand-off to connectReady).

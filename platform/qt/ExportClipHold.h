@@ -10,7 +10,9 @@
 
 #include <QCoreApplication>
 #include <QFile>
+#include <QFileOpenEvent>
 #include <QObject>
+#include <QString>
 #include <QTimer>
 #include <QVector>
 
@@ -93,6 +95,80 @@ inline void runWhenClipIsFree( look_assist_pump::AnalysisPump &pump, const bool 
     else pump.hold( [&pump, &exportInProgress, work]() { runWhenClipIsFree( pump, exportInProgress, work ); } );
 }
 
+// The files that the system asks the app to open, one at a time and in the order they arrived. A request waits while an export or
+// an analysis has the clip, while an earlier one is still being handled (a session load shows dialogs, and their event loop
+// delivers the next request), and behind those that wait already. Only its file name is kept, and a new request made from the
+// name is posted when its turn comes: that works in Qt 5 too, where an event cannot be copied.
+class OpenRequests
+{
+public:
+    explicit OpenRequests( std::function<void( QEvent * )> post ) : m_post( std::move( post ) ) {}
+    OpenRequests( const OpenRequests & ) = delete;
+    OpenRequests &operator=( const OpenRequests & ) = delete;
+
+    // Keeps the request. The one that postNext made is still the first of those that wait.
+    void wait( const QFileOpenEvent *request )
+    {
+        if( request == m_posted ) m_posted = nullptr;
+        else m_waiting.append( request->file() );
+    }
+
+    // Posts the first one that waits, unless one is on its way or being handled: the end of that one posts the next.
+    void postNext()
+    {
+        if( m_handling || m_posted || m_waiting.isEmpty() ) return;
+        QFileOpenEvent *const next = new QFileOpenEvent( m_waiting.first() );
+        m_post( next );
+        m_posted = next;
+    }
+
+    // Around the handling of one request. It ends on every way out of the handler, an early return and an exception too.
+    class Turn
+    {
+    public:
+        Turn( OpenRequests &requests, const QFileOpenEvent *request ) : m_requests( requests ), m_granted( requests.begin( request ) ) {}
+        ~Turn() { if( m_granted ) m_requests.end(); }
+        Turn( const Turn & ) = delete;
+        Turn &operator=( const Turn & ) = delete;
+        bool granted() const { return m_granted; }   // false: the request waits
+
+    private:
+        OpenRequests &m_requests;
+        const bool m_granted;
+    };
+
+private:
+    bool begin( const QFileOpenEvent *request )
+    {
+        const bool wasPosted = request == m_posted;
+        if( m_handling || ( !wasPosted && !m_waiting.isEmpty() ) )
+        {
+            wait( request );
+            postNext();
+            return false;
+        }
+        if( wasPosted )
+        {
+            m_posted = nullptr;
+            m_waiting.removeFirst();
+        }
+        m_handling = true;
+        return true;
+    }
+
+    void end()
+    {
+        m_handling = false;
+        try { postNext(); }
+        catch( ... ) {}   // no memory: the next request that arrives posts it
+    }
+
+    std::function<void( QEvent * )> m_post;
+    QVector<QString> m_waiting;
+    const QFileOpenEvent *m_posted = nullptr;   // made from m_waiting.first() and not delivered yet
+    bool m_handling = false;
+};
+
 // The jobs of an aborted batch. The queue owned them, but the job that runs may still read its own, so the abort only takes
 // them out and the next step of the batch destroys them.
 template <typename Job>
@@ -101,7 +177,8 @@ class AbandonedJobs
 public:
     void take( QVector<Job *> &queue )
     {
-        for( Job *job : std::as_const( queue ) ) m_jobs.emplace_back( job );
+        const QVector<Job *> &jobs = queue;   // no std::as_const: a Qt 5 kit builds this as C++14 or C++11
+        for( Job *job : jobs ) m_jobs.emplace_back( job );
         queue.clear();
     }
     void destroy() { m_jobs.clear(); }

@@ -2826,7 +2826,8 @@ private:
 //Constructor
 MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     QMainWindow(parent),
-    ui(new Ui::MainWindow)
+    ui(new Ui::MainWindow),
+    m_openRequests( [this]( QEvent *request ) { QCoreApplication::postEvent( this, request ); } )
 {
     //Change working directory for C part
     chdir( QCoreApplication::applicationDirPath().toLatin1().data() );
@@ -4086,13 +4087,16 @@ bool MainWindow::event(QEvent *event)
         // r4 (adversary A4 class): a FileOpen event is delivered during an export's event pump (a disabled GUI
         // does not stop it); importing or opening a session there would free the clip the export holds.
         // Importing can also replace the clip under the analysis (the barrier wait would never return from a pump turn). The
-        // request is posted again once, after the export (single frame or batch) or at landing, and asks this again.
+        // request is made again from its file name, after the export (single frame or batch) or at landing, and asks this again.
         if( m_exportInProgress || m_lookAssistPump.clipIsHeld() )
         {
-            QEvent *const heldOpen = look_assist_pump::heldCopy( event );
-            if( heldOpen ) m_lookAssistPump.hold( [this, heldOpen]() { QCoreApplication::postEvent( this, heldOpen ); } );
+            m_openRequests.wait( openEvent );
+            m_lookAssistPump.hold( [this]() { m_openRequests.postNext(); } );
             return true;
         }
+        // One at a time: a dialog of a session load delivers the next request, which would open its clips into this session.
+        const export_clip_hold::OpenRequests::Turn turn( m_openRequests, openEvent );
+        if( !turn.granted() ) return true;
         if( QFile(fileName).exists() && fileName.endsWith( ".mlv", Qt::CaseInsensitive ) )
         {
             ImportBatchOutcome imports;

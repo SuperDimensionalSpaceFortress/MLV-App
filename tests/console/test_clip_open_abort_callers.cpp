@@ -671,7 +671,7 @@ TEST(ClipOpenAbortR4Wiring, DeferredReopenChecksGenerationAndExportBeforeShowing
     ASSERT_TRUE(cleared > finalReopen);
     ASSERT_TRUE(handler.indexOf(QStringLiteral("m_exportInProgress = true;")) >= 0);
     // the other deferred entry that reaches a clip open (macOS FileOpen) opens nothing during an export
-    // ASYNC-SINGLEFRAME-1141-1 r21: it waits for the end of the export (test_export_clip_hold.cpp)
+    // ASYNC-SINGLEFRAME-1141-1 r21, r23: it waits for the end of the export, by its file name (test_export_clip_hold.cpp)
     const QString fileOpen = bodyBetween(source, QStringLiteral("bool MainWindow::event(QEvent *event)"),
                                          QStringLiteral("imports.note( importNewMlv( fileName ) );"));
     ASSERT_TRUE(fileOpen.contains(QStringLiteral("if( m_exportInProgress || m_lookAssistPump.clipIsHeld() )")));

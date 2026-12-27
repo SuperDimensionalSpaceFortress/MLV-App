@@ -32,8 +32,9 @@
 
 namespace look_assist_pump {
 
-// A held event comes back as a copy, and only Qt 6 can copy any QEvent. A Qt 5 build (still a documented kit) analyses
-// inline as before this card, so no session opens there and it never asks for a copy.
+// A held input event comes back as a copy, and only Qt 6 can copy any QEvent. A Qt 5 build (still a documented kit) analyses
+// inline as before this card, so no session opens there and it never asks for a copy. A file-open request can wait in either
+// build: it is made again from its file name (ExportClipHold.h, OpenRequests).
 #if QT_VERSION >= QT_VERSION_CHECK( 6, 0, 0 )
 constexpr bool kWorkerRouteAvailable = true;
 inline QEvent *heldCopy( const QEvent *event ) { return event->clone(); }

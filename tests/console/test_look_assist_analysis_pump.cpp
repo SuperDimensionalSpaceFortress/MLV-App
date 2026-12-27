@@ -765,8 +765,8 @@ TEST(LookAssistAnalysisPumpWiring, EverySiteAPumpTurnCanReachHoldsItself)
         { "void MainWindow::timerEvent(", "m_fileLoaded && !m_lookAssistPump.sessionOpen()" },
         { "void MainWindow::resizeEvent(", "m_lookAssistPump.sessionOpen()" },
         { "void MainWindow::updateCheck(", "m_lookAssistPump.arrivedWhileClipIsHeld()" },
-        // Adversary A2: the request comes back at landing, it is not dropped.
-        { "bool MainWindow::event(", "QEvent *const heldOpen = look_assist_pump::heldCopy( event );" },
+        // Adversary A2: the request comes back at landing, it is not dropped. ASYNC-SINGLEFRAME-1141-1 r23: by its file name.
+        { "bool MainWindow::event(", "m_lookAssistPump.hold( [this]() { m_openRequests.postNext(); } );" },
         { "void MainWindow::dropEvent(", "m_lookAssistPump.arrivedWhileClipIsHeld()" },
         { "void MainWindow::openMlvSet(", "m_lookAssistPump.arrivedWhileClipIsHeld()" },
         { "void MainWindow::onPlaybackPrepResultReady(", "m_lookAssistPump.holdsPresentation()" },
