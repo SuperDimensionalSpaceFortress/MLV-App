@@ -98,6 +98,7 @@ struct Channel
 };
 
 Channel * g_channel = nullptr;   // set in a child only
+thread_local int t_injected_throws = 0;   // allocations that ChildRow::allocate failed on this thread
 
 QByteArray settingOf(unsigned long long section, const Token & token)
 {
@@ -329,6 +330,7 @@ private:
     {
         if (fault != here) return;
         InterlockedExchange(&channel->at_fault, 1);
+        ++t_injected_throws;   // outlives a construction that fails here, which the channel does not
         throw std::bad_alloc();
     }
     // Asked right before a call: whether, at this question, the limit had not passed and the row had not given up.
@@ -822,13 +824,19 @@ TEST(CacheThreadDetach, AFailedAllocationLeaksNoHandleAndEndsNothing)
         for (int i = 0; i < 10 && before != after; ++i)
         {
             ASSERT_TRUE(GetProcessHandleCount(GetCurrentProcess(), &before));
+            const int throws_before = t_injected_throws;
             try
             {
                 const auto child = std::make_shared<ChildRow>(kFailedStartRow, fault);
                 ASSERT_TRUE(fault == NoMemoryInLauncher && child->run() == SeamFailed && child->gone && child->creations == 0 && leavesNothing(*child));
                 if (channelOf(*child).at_fault != 1) FAIL_WITH("the launcher did not reach the allocation that has to fail", child->text);
             }
-            catch (const std::bad_alloc &) { ASSERT_TRUE(fault == NoMemoryInSetup); }
+            catch (const std::bad_alloc &)
+            {
+                ASSERT_TRUE(fault == NoMemoryInSetup);
+                // Another allocation can fail first, and then the row never held what this test is about.
+                if (t_injected_throws != throws_before + 1) FAIL_WITH("the setup did not reach the allocation that has to fail", "");
+            }
             ASSERT_TRUE(GetProcessHandleCount(GetCurrentProcess(), &after));
         }
         ASSERT_EQ(before, after);
