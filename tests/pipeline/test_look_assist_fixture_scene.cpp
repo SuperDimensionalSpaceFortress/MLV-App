@@ -222,6 +222,148 @@ TEST(LookAssistFixtureScene, SingleDngExportKeepsLookAssistSourceIdentity)
     ASSERT_EQ(0, dng_sequence_get_bayer16(&seq, 0, pixels.data()));
 }
 
+TEST(LookAssistFixtureScene, MotionCamVideoSurvivesAnIncompleteOptionalAudioIndex)
+{
+    QTemporaryDir tmp;
+    ASSERT_TRUE(tmp.isValid());
+    const auto dispose = [](mr_ctx_t *ctx) { mr_decoder_close(ctx); mr_decoder_free(ctx); };
+    enum Case { ShortAudio, MissingFirst, MissingSecond, MissingByte, ShortHeader,
+                BadMetadata, Intact, NoAudio, BrokenFooter };
+    for (Case variant : {MissingFirst, MissingSecond, MissingByte, ShortHeader,
+                         ShortAudio, BadMetadata, Intact, NoAudio, BrokenFooter})
+    {
+        const bool shortAudio = variant == ShortAudio || variant == MissingFirst
+            || variant == MissingSecond || variant == MissingByte || variant == ShortHeader;
+        const bool badMetadata = variant == BadMetadata;
+        const bool hasAudio = !shortAudio && variant != NoAudio;
+        const bool writeEntry = hasAudio || variant == MissingSecond || variant == MissingByte;
+        QByteArray bytes;
+        const auto append = [&](const auto &value) {
+            bytes.append(reinterpret_cast<const char *>(&value), int(sizeof(value)));
+        };
+        const auto item = [&](mr_item_type type, const QByteArray &payload) {
+            append(mr_item_t{type, uint32_t(payload.size())});
+            bytes.append(payload);
+        };
+        mr_hdr_t header{};
+        memcpy(header.ident, MCRAW_CONTAINER_ID, 7);
+        header.version = MCRAW_CONTAINER_VERSION;
+        append(header);
+        item(METADATA, R"({"whiteLevel":4095,"blackLevel":64,"sensorArrangement":"rggb","extraData":{"audioChannels":2,"audioSampleRate":48000}})");
+        mr_buffer_offset_t frames[2]{};
+        for (int i = 0; i < 2; ++i)
+        {
+            frames[i] = {int64_t(bytes.size()), int64_t(i) * 40000000};
+            item(BUFFER, QByteArray(32 * 16 * 2, char(1 + i)));
+            item(METADATA, badMetadata && !i ? "[" : R"({"width":32,"height":16,"pixelFormat":"raw16"})");
+        }
+        const auto audioOffset = bytes.size();
+        if (writeEntry) item(AUDIO_DATA, "pcm0");
+        if (variant != NoAudio)
+        {
+            append(mr_item_t{AUDIO_INDEX, sizeof(mr_audio_index_t)});
+            append(mr_audio_index_t{variant == ShortAudio ? 4 : variant == MissingSecond ? 2 : 1, 0});
+            if (variant == ShortHeader) bytes.chop(1);
+        }
+        // The first video offset looks just like an audio entry to fread.
+        // Even a single missing byte must discard the entire optional table.
+        const auto audioStart = bytes.size();
+        if (writeEntry) append(mr_buffer_offset_t{int64_t(audioOffset), 0});
+        if (variant == MissingByte) bytes.chop(1);
+        const auto indexStart = bytes.size();
+        append(frames);
+        append(mr_item_t{BUFFER_INDEX, sizeof(mr_buffer_index_t)});
+        append(mr_buffer_index_t{variant == BrokenFooter ? 0 : int32_t(MCRAW_INDEX_MAGIC_NUMBER),
+                                 2, int64_t(indexStart)});
+        QFile file(tmp.filePath(QString::number(variant) + ".mcraw"));
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+        ASSERT_EQ(qint64(bytes.size()), file.write(bytes));
+        file.close();
+        const auto path = QFile::encodeName(file.fileName());
+        std::unique_ptr<mr_ctx_t, decltype(dispose)> ctx(mr_decoder_new(0), dispose);
+        ASSERT_TRUE(bool(ctx));
+        ASSERT_EQ(0, mr_decoder_open(ctx.get(), path.constData()));
+        if (variant == BrokenFooter)
+        {
+            ASSERT_TRUE(mr_decoder_parse(ctx.get()) != 0);
+            continue;
+        }
+        ASSERT_EQ(0, mr_decoder_parse(ctx.get()));
+        ASSERT_EQ(2u, mr_get_frame_count(ctx.get()));
+        for (int i = 0; i < 2; ++i)
+        {
+            mr_packet_t packet{};
+            const auto read = mr_read_video_frame(mr_get_file_handle(ctx.get()), mr_get_index(ctx.get())[i].offset, &packet);
+            const bool matches = read == 0 && packet.size == 1024 && packet.data
+                && memcmp(packet.data, QByteArray(1024, char(1 + i)).constData(), 1024) == 0;
+            mr_packet_free(&packet);
+            ASSERT_TRUE(matches);
+        }
+        if (hasAudio)
+        {
+            ASSERT_TRUE(bool(mr_get_audio_index(ctx.get())));
+            ASSERT_EQ(int64_t(audioOffset), mr_get_audio_index(ctx.get())[0].offset);
+        }
+        ASSERT_EQ(hasAudio ? 1u : 0u, mr_get_audio_packet_count(ctx.get()));
+        if (!badMetadata) ASSERT_EQ(32, mr_get_width(ctx.get()));
+        if (shortAudio) ASSERT_TRUE(!mr_get_audio_index(ctx.get()));
+        // Run the same parse with a live budget, then expire it at every
+        // callback. No seek or read can advance past the stopping position.
+        ctx.reset(mr_decoder_new(0));
+        ASSERT_TRUE(bool(ctx));
+        ASSERT_EQ(0, mr_decoder_open(ctx.get(), path.constData()));
+        int boundaries = 0;
+        {
+            ReceiptApplier::AnalysisIoScope count([&] { ++boundaries; return false; });
+            ASSERT_EQ(0, mr_decoder_parse(ctx.get()));
+        }
+        ASSERT_TRUE(boundaries > 10);
+        ASSERT_EQ(hasAudio ? 1u : 0u, mr_get_audio_packet_count(ctx.get()));
+        for (int limit = 1; limit <= boundaries; ++limit)
+        {
+            ctx.reset(mr_decoder_new(0));
+            ASSERT_TRUE(bool(ctx));
+            ASSERT_EQ(0, mr_decoder_open(ctx.get(), path.constData()));
+            FILE *input = mr_get_file_handle(ctx.get());
+            long stoppedAt = -1;
+            int calls = 0;
+            ReceiptApplier::AnalysisIoScope stop([&] {
+                if (++calls == limit) stoppedAt = ftell(input);
+                return calls >= limit;
+            });
+            ASSERT_EQ(int(kMrErrorCancelled), mr_decoder_parse(ctx.get()));
+            ASSERT_TRUE(stoppedAt >= 0);
+            ASSERT_EQ(stoppedAt, ftell(input));
+        }
+        if (variant == Intact)
+        {
+            // Expire as the complete table read returns, before publication.
+            ctx.reset(mr_decoder_new(0));
+            ASSERT_TRUE(bool(ctx));
+            ASSERT_EQ(0, mr_decoder_open(ctx.get(), path.constData()));
+            FILE *stream = mr_get_file_handle(ctx.get());
+            bool readingAudio = false;
+            ReceiptApplier::AnalysisIoScope stop([&] {
+                if (ftell(stream) == audioStart) readingAudio = true;
+                return readingAudio && ftell(stream) > audioStart;
+            });
+            ASSERT_EQ(int(kMrErrorCancelled), mr_decoder_parse(ctx.get()));
+            ASSERT_TRUE(readingAudio);
+            ASSERT_EQ(0u, mr_get_audio_packet_count(ctx.get()));
+            ASSERT_TRUE(!mr_get_audio_index(ctx.get()));
+        }
+        if (!shortAudio) continue;
+        auto name = path;
+        char error[1024] = {};
+        std::unique_ptr<mlvObject_t, decltype(&freeMlvObject)> video(initMlvObject(), freeMlvObject);
+        disableMlvCaching(video.get());
+        ASSERT_EQ(MLV_ERR_NONE, openMcrawClip(video.get(), name.data(), MLV_OPEN_FULL, error));
+        ASSERT_EQ(2u, getMlvFrames(video.get()));
+        ASSERT_EQ(32, int(getMlvWidth(video.get())));
+        ASSERT_EQ(0, int(video->audios));
+    }
+}
+
 TEST(LookAssistFixtureScene, MotionCamDeadlineAfterHeaderLeavesMetadataUnread)
 {
     QTemporaryDir tmp;
@@ -240,7 +382,7 @@ TEST(LookAssistFixtureScene, MotionCamDeadlineAfterHeaderLeavesMetadataUnread)
     ASSERT_EQ(0, mr_decoder_open(ctx.get(), QFile::encodeName(file.fileName()).constData()));
     auto *stream = mr_get_file_handle(ctx.get());
     ReceiptApplier::AnalysisIoScope stop([&] { return ftell(stream) >= long(sizeof(header)); });
-    ASSERT_EQ(int(kMrErrorRead), mr_decoder_parse(ctx.get()));
+    ASSERT_EQ(int(kMrErrorCancelled), mr_decoder_parse(ctx.get()));
     ASSERT_EQ(long(sizeof(header)), ftell(stream));
 }
 
