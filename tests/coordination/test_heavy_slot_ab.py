@@ -2612,6 +2612,7 @@ def test_r10_B4_a_vanished_window_dir_is_a_failed_receipt_never_a_done(tmp_path)
     out = _driver_cut(tmp_path, "\n".join([
         ". ([scriptblock]::Create((Get-DriverFunction 'Get-IsoUtc')))",
         ". ([scriptblock]::Create((Get-DriverFunction 'Write-AtomicText')))",
+        ". ([scriptblock]::Create((Get-DriverFunction 'Write-SwitchAttempts')))",    # the finalizer's last step; off here
         "$inv = [Globalization.CultureInfo]::InvariantCulture",
         "$try = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.TryStatementAst] -and $null -ne $n.Finally -and $n.Finally.Extent.Text.Contains('revertFailed') }, $true)",
         "$body = $try.Finally.Extent.Text; $body = $body.Substring(1, $body.Length - 2)",
