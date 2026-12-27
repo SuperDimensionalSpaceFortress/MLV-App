@@ -25,6 +25,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -542,6 +543,66 @@ TEST(LookAssistDynamicPipeline, FastPatternSurvivesDisabledHqSliders)
     ASSERT_TRUE(other >= 3);   // all but the one that the search finds
 }
 
+// The solve on the export's private clip counts as the measurement of the grade on screen only for the same RAW state.
+TEST(LookAssistDynamicPipeline, ThePrivateSolveProvesOnlyTheRawStateItMeasured)
+{
+    llrawprocObject_t measured{};
+    measured.fix_raw = 1;
+    measured.dual_iso = 1;
+    measured.diso_auto_correction = -1;
+    measured.diso_ev_correction = 1;
+    measured.diso_black_delta = -1;
+    llrawprocObject_t screen = measured;
+    // On screen the automatic match has been worked out from a frame, and the solve may have changed the chroma smoothing.
+    screen.diso_pattern = -3;
+    screen.diso_ev_correction = -2.9;
+    screen.diso_black_delta = 12;
+    screen.chroma_smooth = 3;
+    ASSERT_TRUE(DynamicLookAssistSampler::measuredAsOnScreen(measured, screen));
+
+    const auto refused = [&](const std::function<void(llrawprocObject_t &)> &change) {
+        llrawprocObject_t other = screen;
+        change(other);
+        return !DynamicLookAssistSampler::measuredAsOnScreen(measured, other);
+    };
+    ASSERT_TRUE(refused([](llrawprocObject_t &raw) { raw.diso_pattern = 2; }));            // a pattern set by hand
+    ASSERT_TRUE(refused([](llrawprocObject_t &raw) { raw.diso_auto_correction = 1; }));    // no automatic match
+    ASSERT_TRUE(refused([](llrawprocObject_t &raw) { raw.diso_auto_correction = -2; }));   // the other method
+    ASSERT_TRUE(refused([](llrawprocObject_t &raw) { raw.dual_iso = 2; }));
+    ASSERT_TRUE(refused([](llrawprocObject_t &raw) { raw.dual_iso = 0; }));
+    ASSERT_TRUE(refused([](llrawprocObject_t &raw) { raw.diso_averaging = 1; }));
+    ASSERT_TRUE(refused([](llrawprocObject_t &raw) { raw.diso_alias_map = 1; }));
+    ASSERT_TRUE(refused([](llrawprocObject_t &raw) { raw.diso_frblending = 1; }));
+    ASSERT_TRUE(refused([](llrawprocObject_t &raw) { raw.fix_raw = 0; }));
+    ASSERT_TRUE(refused([](llrawprocObject_t &raw) { raw.vertical_stripes = 1; }));
+    ASSERT_TRUE(refused([](llrawprocObject_t &raw) { raw.focus_pixels = 1; }));
+    ASSERT_TRUE(refused([](llrawprocObject_t &raw) { raw.fpi_method = 1; }));
+    ASSERT_TRUE(refused([](llrawprocObject_t &raw) { raw.bad_pixels = 1; }));
+    ASSERT_TRUE(refused([](llrawprocObject_t &raw) { raw.bps_method = 1; }));
+    ASSERT_TRUE(refused([](llrawprocObject_t &raw) { raw.bpi_method = 1; }));
+    ASSERT_TRUE(refused([](llrawprocObject_t &raw) { raw.pattern_noise = 1; }));
+    ASSERT_TRUE(refused([](llrawprocObject_t &raw) { raw.deflicker_target = 1; }));
+    ASSERT_TRUE(refused([](llrawprocObject_t &raw) { raw.dark_frame = 1; }));
+    // The same mode on both clips does not say that both have the same external picture. An internal one belongs to the clip.
+    measured.dark_frame = screen.dark_frame = 1;
+    ASSERT_FALSE(DynamicLookAssistSampler::measuredAsOnScreen(measured, screen));
+    measured.dark_frame = screen.dark_frame = 2;
+    ASSERT_TRUE(DynamicLookAssistSampler::measuredAsOnScreen(measured, screen));
+    measured.dark_frame = screen.dark_frame = 0;
+
+    // Fast is read with the pattern set by hand. A detected one (negative) and none are both the automatic pattern.
+    measured.dual_iso = screen.dual_iso = 2;
+    ASSERT_TRUE(DynamicLookAssistSampler::measuredAsOnScreen(measured, screen));
+    screen.diso_pattern = 2;
+    ASSERT_FALSE(DynamicLookAssistSampler::measuredAsOnScreen(measured, screen));
+    measured.diso_pattern = 2;
+    ASSERT_TRUE(DynamicLookAssistSampler::measuredAsOnScreen(measured, screen));
+    // With the RAW corrections off on both, none of their settings is in the picture.
+    measured.fix_raw = screen.fix_raw = 0;
+    screen.bad_pixels = 1;
+    ASSERT_TRUE(DynamicLookAssistSampler::measuredAsOnScreen(measured, screen));
+}
+
 TEST(LookAssistDynamicPipeline, MissingSampleCannotPublishAnAnchorOnlyCurve)
 {
     const QString path = repo_file_path(QStringLiteral("tests/fixtures/clips/large_dual_iso.mlv"));
@@ -876,13 +937,15 @@ TEST(LookAssistDynamicPipeline, OnlyTheCountsOfACompleteRunAreAccepted)
 
 // A4 of the same review. The sampler asks directly before each frame it reads. From the first yes on it reads nothing, the anchor
 // that sets the target included, which used to be read before the first question. The file is wound back at the start and at the yes:
-// two reads of one frame end at the same place, so the place alone would not show the second one.
+// two reads of one frame end at the same place, so the place alone would not show the second one. The decoder asks as well, before
+// each of its own reads. The first round answers no throughout and counts the questions; every one of them is then answered yes once.
 TEST(LookAssistDynamicPipeline, NoFrameIsReadOnceTheSamplerIsStopped)
 {
     const QString clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
     if (!QFile::exists(clipPath)) SKIP_TEST("tiny_dual_iso.mlv fixture not available");
     int complete = 0;
-    for (int last = 1; !complete && last < 20; ++last)   // the question that is answered yes
+    std::set<long> places;   // where the file stood at a yes
+    for (int last = 0; last <= complete; ++last)   // the question that is answered yes, 0 for none
     {
         mlvObject_t *mlv = DynamicLookAssistSampler::openPrivateClipForSampling(clipPath);
         ASSERT_TRUE(mlv != nullptr);
@@ -898,7 +961,7 @@ TEST(LookAssistDynamicPipeline, NoFrameIsReadOnceTheSamplerIsStopped)
         const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
             mlv, proc, 0, 1, LookAssistKeyframe{1, 0, 5600, 0}, LookAssistWhiteBalanceBounds{2000, 10000, -100, 100}, 6, 1, cfg, &curve,
             [&]() {
-                if (++asked != last) return asked > last;
+                if (++asked != last) return last && asked > last;
                 stoppedAt = std::ftell(mlv->file[0]);
                 std::rewind(mlv->file[0]);
                 return true;
@@ -906,17 +969,20 @@ TEST(LookAssistDynamicPipeline, NoFrameIsReadOnceTheSamplerIsStopped)
         const long after = std::ftell(mlv->file[0]);
         freeMlvObject(mlv);
         freeProcessingObject(proc);
+        ASSERT_EQ(last == 0, ok);
         ASSERT_EQ(ok, stoppedAt < 0);
         if (ok)
         {
-            complete = last - 1;
+            complete = asked;
             continue;
         }
         ASSERT_TRUE(curve.isEmpty());
-        ASSERT_EQ(last == 1, stoppedAt == 0);   // nothing is read before the first question, and something before each later one
+        if (last == 1) ASSERT_EQ(0L, stoppedAt);   // nothing is read before the first question
         ASSERT_EQ(0L, after);
+        places.insert(stoppedAt);
     }
     ASSERT_TRUE(complete >= 3);   // the anchor and the two samples, at least
+    ASSERT_TRUE(places.size() >= 3);   // before any read, after the anchor and after the other sample
 }
 
 TEST(LookAssistDynamicPipeline, ThreadLocalProcessingOverrideIsolatesSharedProcessing)

@@ -354,6 +354,13 @@ struct LookTarget
         return ( receipt || now.receipt ) && !matches( now );
     }
 
+    // A new cut still needs a solve if Dynamic changed while waiting for
+    // the renderer. The retry uses the current mode on the same visit.
+    bool acceptsCutRefresh( const LookTarget &now ) const
+    {
+        return enabled && now.enabled && sameVisit( now );
+    }
+
     bool matches( const LookTarget &now ) const
     {
         return sameVisit( now ) && enabled == now.enabled && ( !enabled || dynamic == now.dynamic );

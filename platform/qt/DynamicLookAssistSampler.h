@@ -170,6 +170,8 @@ public:
         lookassist::LookAssistDynamicConfig config;
         int downscaleFactor = 8;
         QByteArray expectedSourceStamp;
+        QByteArray expectedDarkFrame;
+        bool requireDarkFrame = false;
         bool requireSourceIdentity = false;
         // Whether the receipt sampled is the RAW state on screen at launch. The player's own fact: it is not sent to a child.
         bool rawStateMatches = true;
@@ -226,6 +228,29 @@ public:
         return QByteArray::number( state.diso_pattern ) + '/' + QByteArray::number( state.diso_auto_correction )
             + '/' + QByteArray::number( state.diso_ev_correction, 'g', 17 )
             + '/' + QByteArray::number( state.diso_black_delta );
+    }
+
+    // Whether the solve on the export's private clip measured the RAW state on screen. That clip matches HQ Dual ISO by itself,
+    // as the export does, so on screen the match has to be the automatic one too: no other method and no pattern set by hand.
+    // Chroma smoothing is left out: the solve can change it, and its value goes on screen with the grade. With an external dark
+    // frame the answer is no: only a delivery of the sampler names the picture that its curve was measured with.
+    static bool measuredAsOnScreen( const llrawprocObject_t &measured, const llrawprocObject_t &screen )
+    {
+        if( measured.fix_raw != screen.fix_raw ) return false;
+        if( !screen.fix_raw ) return true;
+        if( screen.dark_frame == 1 ) return false;
+        if( measured.vertical_stripes != screen.vertical_stripes || measured.focus_pixels != screen.focus_pixels
+            || measured.fpi_method != screen.fpi_method || measured.bad_pixels != screen.bad_pixels
+            || measured.bps_method != screen.bps_method || measured.bpi_method != screen.bpi_method
+            || measured.pattern_noise != screen.pattern_noise || measured.deflicker_target != screen.deflicker_target
+            || measured.dark_frame != screen.dark_frame || measured.dual_iso != screen.dual_iso ) return false;
+        if( !screen.dual_iso ) return true;
+        if( measured.diso_averaging != screen.diso_averaging || measured.diso_alias_map != screen.diso_alias_map
+            || measured.diso_frblending != screen.diso_frblending ) return false;
+        if( screen.dual_iso == 2 )
+            return llrawproc_analysis_seed( &measured ).diso_pattern == llrawproc_analysis_seed( &screen ).diso_pattern;
+        return screen.diso_auto_correction < 0 && measured.diso_auto_correction == screen.diso_auto_correction
+            && screen.diso_pattern <= 0;
     }
 
     static bool installCalibration( mlvObject_t *clip, const llrawproc_runtime_state_t &state )
@@ -582,9 +607,13 @@ private:
     // Each private clip owns separate RAW state. Cloning only the grade would
     // meter uncorrected Bayer rows on some workers and Dual ISO on others.
     // graded (optional): set to whether the whole grade is on the clip.
-    static mlvObject_t *openConfiguredClip( const Job &job, int cores, bool *graded = nullptr )
+    // cancelled: its reads stop with it, and a clip that is ready too late is closed again.
+    static mlvObject_t *openConfiguredClip( const Job &job, int cores, bool *graded,
+                                            const std::function<bool()> &cancelled )
     {
         if( graded ) *graded = false;
+        if( cancelled() ) return nullptr;
+        const ReceiptApplier::AnalysisIoScope io( cancelled );
         mlvObject_t *clip = openPrivateClipForSampling( job.clipPath );
         if( !clip ) return nullptr;
         if( !job.liveLinearisation.isEmpty() && linearisationId( clip ) != job.liveLinearisation )
@@ -608,7 +637,12 @@ private:
         const int requestedEv = receipt.dualIsoEvCorrection();
         const int requestedBlackDelta = receipt.dualIsoBlackDelta();
         const int requestedDark = receipt.darkFrameEnabled();
-        ReceiptApplier::applyToMlv( &receipt, clip, proc, nullptr, ReceiptApplier::DualIsoSelection::LiveControls );
+        ReceiptApplier::applyToMlv( &receipt, clip, proc, nullptr, ReceiptApplier::DualIsoSelection::LiveControls, cancelled );
+        if( cancelled() )
+        {
+            closeConfiguredClip( clip );
+            return nullptr;
+        }
         if( job.calibration.diso_auto_correction )
         {
             if( !installCalibration( clip, job.calibration ) )
@@ -710,7 +744,12 @@ private:
                 Qt::QueuedConnection );
         };
 
-        if( task.isolated )
+        if( task.job.requireDarkFrame && task.job.expectedDarkFrame.isEmpty() )
+        {
+            deliver( task, std::move( result ) );
+            return;
+        }
+        if( task.isolated && !task.job.requireDarkFrame )
         {
             IsolatedOutcome outcome = task.isolated( task.job, isCancelled, forwardProgress );
             if( isCancelled() )
@@ -763,10 +802,12 @@ private:
             reportExpiry();
             return;
         }
-        mlvObject_t *privateMlv = openConfiguredClip( task.job, samplerCores, &graded );
+        mlvObject_t *privateMlv = openConfiguredClip( task.job, samplerCores, &graded, isCancelled );
         if( !privateMlv )
         {
-            deliver( task, std::move( result ) );
+            // An open that the deadline ended is an expiry, not a failed clip.
+            if( isCancelled() ) reportExpiry();
+            else deliver( task, std::move( result ) );
             return;
         }
         if( checkSourceIdentity && !matchesExpectedSource( privateMlv ) )
@@ -794,17 +835,18 @@ private:
         {
             lookassist::LookAssistKeyframeCurve curve;
             // An external dark frame may disappear or change between private
-            // opens. Validate it once on the primary handle, even if that
-            // validation fell back to disabled correction.
+            // opens, and it loads lazily: an idle worker has no pixels to verify.
+            // Validate it once on the primary handle, even if that validation
+            // fell back to disabled correction.
             ReceiptSettings requested = task.job.receipt;
-            const int parallelWorkerCount = requested.darkFrameEnabled() == 1
+            const int parallelWorkerCount = task.job.requireDarkFrame ? 1 : requested.darkFrameEnabled() == 1
                 ? 1 : qBound( 1, task.job.workerCount, 4 );
             std::vector<mlvObject_t *> extraMlvObjects;
             bool sourceMatched = !checkSourceIdentity || matchesExpectedSource( privateMlv );
             for( int w = 1; w < parallelWorkerCount && sourceMatched && !isCancelled(); ++w )
             {
                 bool sameGrade = false;
-                mlvObject_t *extra = openConfiguredClip( task.job, qMax( 1, samplerCores / parallelWorkerCount ), &sameGrade );
+                mlvObject_t *extra = openConfiguredClip( task.job, qMax( 1, samplerCores / parallelWorkerCount ), &sameGrade, isCancelled );
                 if( extra && sameGrade == graded )
                 {
                     if( ( checkSourceIdentity && !matchesExpectedSource( extra ) ) || !readsTheOpenIndex( extra ) )
@@ -841,7 +883,11 @@ private:
                 &result.workersStarted,
                 &result.workersSampled,
                 &result.allSamplesMeasured, &requested );
-            if( ok && checkSourceIdentity )
+            // Only a successful decode can prove which calibration was used.
+            if( ok && task.job.requireDarkFrame )
+                sourceMatched = extraMlvObjects.empty()
+                    && task.job.expectedDarkFrame == ReceiptApplier::loadedDarkFrameDigest( privateMlv );
+            if( ok && sourceMatched && checkSourceIdentity )
             {
                 sourceMatched = matchesExpectedSource( privateMlv );
                 for( const mlvObject_t *extra : extraMlvObjects )
