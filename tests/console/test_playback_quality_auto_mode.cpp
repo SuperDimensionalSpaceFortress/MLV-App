@@ -12,9 +12,16 @@
  *   - reset() clears the window and re-enters optimistic warmup. */
 
 #include "../common/minitest.h"
+#include "../common/repo_paths.h"
+
+#include <QByteArray>
+#include <QFile>
+#include <QString>
 
 #include <cstdlib>
+#include <map>
 #include <string>
+#include <vector>
 
 #include "../../platform/qt/PlaybackQualityPolicy.h"
 
@@ -66,6 +73,170 @@ void clear_preview_mode_env()
     unsetenv( "MLVAPP_PLAYBACK_AGGRESSIVE_PREVIEW" );
     unsetenv( "MLVAPP_PLAYBACK_PREVIEW_MODE" );
 #endif
+}
+
+/* CPU-AUTO-SCALE-RECOVERY-ON-MASTER-1: a 24 fps clip and two loads. */
+constexpr double kCpuBudgetMs = 1000.0 / 24.0;
+
+struct CpuSample
+{
+    double workMs;
+    double presentMs;
+};
+
+constexpr CpuSample kCpuLight = { 10.0, 41.7 };
+constexpr CpuSample kCpuHeavy = { 60.0, 60.0 };
+
+struct CpuScaleRun
+{
+    PlaybackQualityCpuAutoScaleController ctrl;
+    int scale;
+
+    explicit CpuScaleRun( int startScale )
+        : scale( startScale )
+    {
+        ctrl.reset( startScale );
+    }
+
+    int step( const CpuSample & sample )
+    {
+        scale = ctrl.recordFrameAndDecide(
+            scale, sample.workMs, sample.presentMs, kCpuBudgetMs );
+        return scale;
+    }
+
+    void feed( const CpuSample & sample, int count )
+    {
+        for ( int i = 0; i < count; ++i ) step( sample );
+    }
+
+    /* The number of samples until the scale is `target`; -1 when `limit`
+     * samples were not enough. */
+    int samplesUntil( int target, const CpuSample & sample, int limit )
+    {
+        for ( int i = 1; i <= limit; ++i )
+        {
+            if ( step( sample ) == target ) return i;
+        }
+        return -1;
+    }
+};
+
+/* A passing overload of `steps` steps down from full resolution, then a light
+ * load in the same Play. The first step back up comes at light sample 52, each
+ * further one 28 samples (warmup and upgrade window) later. */
+void expect_recovery_after_passing_overload( int steps )
+{
+    CpuScaleRun run( 1 );
+    run.feed( kCpuHeavy, 14 * steps );
+    ASSERT_EQ( 1 << steps, run.scale );
+
+    std::vector<int> stepsUpAt;
+    for ( int sample = 1; sample <= 2000; ++sample )
+    {
+        const int before = run.scale;
+        run.step( kCpuLight );
+        if ( run.scale != before )
+        {
+            ASSERT_EQ( before / 2, run.scale );
+            stepsUpAt.push_back( sample );
+        }
+    }
+    ASSERT_EQ( 1, run.scale );
+    ASSERT_EQ( static_cast<size_t>( steps ), stepsUpAt.size() );
+    for ( int i = 0; i < steps; ++i )
+    {
+        ASSERT_EQ( 52 + 28 * i, stepsUpAt[static_cast<size_t>( i )] );
+    }
+    ASSERT_EQ( 1, run.ctrl.minAllowedScale() );
+}
+
+/* Clears one environment variable for a row and puts it back. */
+struct ScopedClearedEnv
+{
+    explicit ScopedClearedEnv( const char * name )
+        : m_name( name ), m_wasSet( qEnvironmentVariableIsSet( name ) ), m_old( qgetenv( name ) )
+    {
+        qunsetenv( name );
+    }
+    ~ScopedClearedEnv()
+    {
+        if ( m_wasSet ) qputenv( m_name, m_old );
+    }
+    const char * m_name;
+    bool m_wasSet;
+    QByteArray m_old;
+};
+
+bool controller_owns( PlaybackQualityMode mode,
+                      int envScale = 0,
+                      int guiScale = 0,
+                      bool pinnedX8 = false,
+                      bool diagnostic = false,
+                      bool playing = true,
+                      bool cuda = false )
+{
+    return playbackCpuAutoScaleControllerOwnsScale(
+        playing, cuda, mode, envScale, guiScale, pinnedX8, diagnostic );
+}
+
+/* One Play in Auto quality, in the order of MainWindow::finishPresentedFrame:
+ * the ownership, the sampler with both functions, then the controller. */
+struct AutoQualityPlay
+{
+    PlaybackQualityAutoSampler sampler;
+    PlaybackQualityCpuAutoScaleController ctrl;
+    bool cuda;
+    int scale;
+    int startScale;
+    bool hq = true;
+    size_t intervals = 0;
+    PlaybackQualityAutoDecisionReason reason = PlaybackQualityAutoDecisionReason::WarmupHq;
+
+    explicit AutoQualityPlay( bool cudaUsable )
+        : cuda( cudaUsable ),
+          scale( playbackQualityScaleFactorForMode(
+              PlaybackQualityMode::Auto, false, cudaUsable, 3840, 2160 ) ),
+          startScale( scale )
+    {
+        ctrl.reset( scale );
+    }
+
+    void present( const CpuSample & sample )
+    {
+        const bool owns = controller_owns(
+            PlaybackQualityMode::Auto, 0, 0, false, false, true, cuda );
+        sampler.recordFrameMs( sample.presentMs );
+        ++intervals;
+        if ( intervals % kWin == 0 )
+        {
+            const PlaybackQualityAutoSampler::Decision decision =
+                playbackAutoDecisionForScaleOwner(
+                    sampler.decideNextSlot( 24, /*dualIsoActive*/false ), owns, scale, hq );
+            reason = decision.reason;
+            scale = decision.scaleFactor;
+            hq = decision.useHqMean23;
+        }
+        if ( owns )
+        {
+            scale = ctrl.recordFrameAndDecide(
+                scale, sample.workMs, sample.presentMs, kCpuBudgetMs );
+        }
+    }
+};
+
+/* A function body of MainWindow.cpp, from its signature to the closing brace in
+ * column 0, with every run of white space made one space. Empty when absent. */
+QString main_window_function( const QString & signature )
+{
+    QFile file( repo_file_path( QStringLiteral( "platform/qt/MainWindow.cpp" ) ) );
+    if ( !file.open( QIODevice::ReadOnly | QIODevice::Text ) ) return QString();
+    const QString source = QString::fromUtf8( file.readAll() );
+    const int begin = source.indexOf( signature );
+    if ( begin < 0 ) return QString();
+    const int end = source.indexOf( QStringLiteral( "\n}\n" ), begin );
+    if ( end < 0 ) return QString();
+    return source.mid( begin, end - begin ).simplified();
 }
 
 } // namespace
@@ -493,7 +664,8 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleStepsDownOnWeakCpuAndUpOnFastCpu)
     for ( int i = 0; i < 4 + 10; ++i )
         scale = ctrl.recordFrameAndDecide( scale, 50.0, 50.0, budgetMs );
     ASSERT_EQ( 8, scale );
-    ASSERT_EQ( 8, ctrl.minAllowedScale() );
+    /* Plain steps down keep every scale open: only a failed upgrade locks one. */
+    ASSERT_EQ( 1, ctrl.minAllowedScale() );
 
     /* On a fresh fast/future CPU play starting at 8 (no failed rungs), it upgrades 8 -> 4 -> 2 -> 1. */
     ctrl.reset( 8 );
@@ -533,4 +705,322 @@ TEST(PlaybackQualityAutoSampler, CpuAutoScaleLocksMinAllowedScaleAfterFailedUpgr
     for ( int i = 0; i < 120; ++i )
         scale = ctrl.recordFrameAndDecide( scale, 10.0, 41.7, budgetMs );
     ASSERT_EQ( 2, scale );
+}
+
+/* CPU-AUTO-SCALE-RECOVERY-ON-MASTER-1, row 1. */
+TEST(PlaybackQualityCpuAutoScaleRecovery, PassingOverloadOfOneStepRecoversInTheSamePlay)
+{
+    CpuScaleRun run( 1 );
+    run.feed( kCpuHeavy, 14 );
+    ASSERT_EQ( 2, run.scale );
+    ASSERT_EQ( 1, run.ctrl.minAllowedScale() );
+
+    expect_recovery_after_passing_overload( 1 );
+}
+
+TEST(PlaybackQualityCpuAutoScaleRecovery, PassingOverloadOfTwoStepsRecoversInTheSamePlay)
+{
+    expect_recovery_after_passing_overload( 2 );
+}
+
+TEST(PlaybackQualityCpuAutoScaleRecovery, PassingOverloadOfThreeStepsRecoversInTheSamePlay)
+{
+    expect_recovery_after_passing_overload( 3 );
+}
+
+/* Row 2: one present interval of 90 ms is enough for a step down. */
+TEST(PlaybackQualityCpuAutoScaleRecovery, OneLateFrameCostsAtMostSixtySamples)
+{
+    CpuScaleRun run( 1 );
+    run.feed( kCpuLight, 30 );
+    ASSERT_EQ( 1, run.scale );
+    run.step( CpuSample{ 10.0, 90.0 } );
+    ASSERT_EQ( 2, run.scale );
+    const int back = run.samplesUntil( 1, kCpuLight, 60 );
+    ASSERT_EQ( 52, back );
+}
+
+/* Row 4: the age of the upgrade when its scale is left. 48 samples are the
+ * probation; an older upgrade held, so leaving it is a plain step down. */
+TEST(PlaybackQualityCpuAutoScaleRecovery, OnlyAnUpgradeInsideItsProbationLocksTheScale)
+{
+    std::map<int, int> limitByAge;
+    for ( int lightSamples = 0; lightSamples <= 77; ++lightSamples )
+    {
+        CpuScaleRun run( 2 );
+        ASSERT_EQ( 28, run.samplesUntil( 1, kCpuLight, 100 ) );
+        run.feed( kCpuLight, lightSamples );
+        ASSERT_EQ( 1, run.scale );
+        const int heavySamples = run.samplesUntil( 2, kCpuHeavy, 100 );
+        ASSERT_TRUE( heavySamples > 0 );
+        limitByAge[lightSamples + heavySamples] = run.ctrl.minAllowedScale();
+    }
+    for ( int age = 14; age <= 80; ++age )
+    {
+        ASSERT_TRUE( limitByAge.count( age ) == 1 );
+        const std::string limitAtAge = "age " + std::to_string( age ) + " limit "
+            + std::to_string( limitByAge[age] );
+        ASSERT_EQ( "age " + std::to_string( age ) + " limit " + ( age <= 48 ? "2" : "1" ),
+                   limitAtAge );
+    }
+}
+
+/* Row 5: a load that comes and goes. Each upgrade that is left again doubles
+ * the wait for the next one, up to 384 samples, and reset() forgets it. */
+TEST(PlaybackQualityCpuAutoScaleRecovery, RepeatedOverloadsWaitLongerForEachUpgrade)
+{
+    CpuScaleRun run( 1 );
+    const int expected[] = { 52, 100, 196, 388, 388 };
+    for ( const int samples : expected )
+    {
+        run.feed( kCpuLight, 60 );
+        ASSERT_EQ( 1, run.scale );
+        ASSERT_TRUE( run.samplesUntil( 2, kCpuHeavy, 100 ) > 0 );
+        ASSERT_EQ( samples, run.samplesUntil( 1, kCpuLight, 1000 ) );
+    }
+
+    run.ctrl.reset( 1 );
+    run.feed( kCpuHeavy, 14 );
+    ASSERT_EQ( 2, run.scale );
+    ASSERT_EQ( 52, run.samplesUntil( 1, kCpuLight, 1000 ) );
+}
+
+/* Row 6: little work, but the frames still come late. */
+TEST(PlaybackQualityCpuAutoScaleRecovery, NoUpgradeWhileTheCadenceMissesItsBudget)
+{
+    CpuScaleRun run( 8 );
+    for ( int i = 0; i < 200; ++i )
+    {
+        run.step( CpuSample{ 5.0, 60.0 } );
+        ASSERT_EQ( 8, run.scale );
+    }
+}
+
+/* An unknown cadence (no valid present interval yet) does not hold it back. */
+TEST(PlaybackQualityCpuAutoScaleRecovery, UnknownCadenceDoesNotBlockAnUpgrade)
+{
+    CpuScaleRun run( 8 );
+    ASSERT_EQ( 28, run.samplesUntil( 4, CpuSample{ 5.0, 0.0 }, 100 ) );
+}
+
+/* Row 7: a machine that holds the rate only at scale 4. */
+TEST(PlaybackQualityCpuAutoScaleRecovery, SlowMachineSettlesAfterOneFailedTrial)
+{
+    CpuScaleRun run( 1 );
+    std::vector<int> scales;
+    int lastMove = 0;
+    for ( int sample = 1; sample <= 94 + 2000; ++sample )
+    {
+        const int before = run.scale;
+        run.step( before <= 2 ? kCpuHeavy : kCpuLight );
+        if ( run.scale != before )
+        {
+            scales.push_back( run.scale );
+            lastMove = sample;
+        }
+    }
+    ASSERT_EQ( 4u, scales.size() );
+    ASSERT_EQ( 2, scales[0] );
+    ASSERT_EQ( 4, scales[1] );
+    ASSERT_EQ( 2, scales[2] );
+    ASSERT_EQ( 4, scales[3] );
+    ASSERT_EQ( 94, lastMove );
+    ASSERT_EQ( 4, run.ctrl.minAllowedScale() );
+}
+
+/* Row 8: who sets the scale. The three rows before the table name the cases in
+ * which the rule changed. */
+TEST(PlaybackQualityScaleOwner, AutoQualityBelongsToTheControllerWithoutCuda)
+{
+    ASSERT_TRUE( controller_owns( PlaybackQualityMode::Auto ) );
+    ASSERT_FALSE( controller_owns( PlaybackQualityMode::Auto, 0, 0, false, false, true, /*cuda*/true ) );
+    ASSERT_FALSE( controller_owns( PlaybackQualityMode::Auto, 0, 0, false, /*diagnostic*/true ) );
+}
+
+TEST(PlaybackQualityScaleOwner, EnvAutoBelongsToTheControllerWhateverTheGuiSays)
+{
+    ASSERT_TRUE( controller_owns( PlaybackQualityMode::HighQuality, -1, 0 ) );
+    ASSERT_TRUE( controller_owns( PlaybackQualityMode::HighQuality, -1, 4 ) );
+}
+
+TEST(PlaybackQualityScaleOwner, APinnedX8BelongsToThePolicy)
+{
+    ASSERT_FALSE( controller_owns( PlaybackQualityMode::Fast, 0, 0, /*pinnedX8*/true ) );
+}
+
+TEST(PlaybackQualityScaleOwner, TableOfAllInputs)
+{
+    const PlaybackQualityMode modes[] = {
+        PlaybackQualityMode::Fast, PlaybackQualityMode::HighQuality, PlaybackQualityMode::Auto,
+        PlaybackQualityMode::Phase3Fast, PlaybackQualityMode::Phase3HQ };
+    const int envScales[] = { 0, -1, 1, 2, 4, 8 };
+    const int guiScales[] = { 0, 1, 2, 4, 8 };
+    int owned = 0;
+    int ownedInMode[5] = { 0, 0, 0, 0, 0 };
+    for ( const PlaybackQualityMode mode : modes )
+    for ( const int env : envScales )
+    for ( const int gui : guiScales )
+    for ( int bits = 0; bits < 16; ++bits )
+    {
+        const bool playing = ( bits & 1 ) != 0;
+        const bool cuda = ( bits & 2 ) != 0;
+        const bool pinned = ( bits & 4 ) != 0;
+        const bool diagnostic = ( bits & 8 ) != 0;
+        const bool owns = controller_owns( mode, env, gui, pinned, diagnostic, playing, cuda );
+        if ( !playing || cuda || pinned || diagnostic ) ASSERT_FALSE( owns );
+        if ( env > 0 ) ASSERT_FALSE( owns );
+        if ( env == 0 && gui != 0 ) ASSERT_FALSE( owns );
+        if ( owns )
+        {
+            ++owned;
+            ++ownedInMode[static_cast<int>( mode )];
+        }
+    }
+    /* One combination of the four flags, times env auto with any of five GUI
+     * scales plus no env with an automatic GUI scale. */
+    for ( const int count : ownedInMode ) ASSERT_EQ( 6, count );
+    ASSERT_EQ( 30, owned );
+}
+
+/* Row 9: Auto quality on a CPU-only machine. */
+TEST(PlaybackQualityScaleOwner, AutoQualityWithoutCudaIsNeverCoarserThanItsStartOnALightLoad)
+{
+    ScopedClearedEnv scaleEnv( "MLVAPP_PLAYBACK_SCALE_FACTOR" );
+    AutoQualityPlay play( /*cudaUsable*/false );
+    ASSERT_EQ( 2, play.startScale );
+    for ( int i = 0; i < 300; ++i )
+    {
+        play.present( kCpuLight );
+        ASSERT_TRUE( play.scale <= play.startScale );
+        ASSERT_TRUE( play.hq );
+    }
+    ASSERT_EQ( 1, play.scale );
+    /* Look Assist waits while the reason is warmup_hq. */
+    expect_reason( "steady_hq", play.reason );
+}
+
+TEST(PlaybackQualityScaleOwner, AutoQualityWithoutCudaRecoversFromAPassingOverload)
+{
+    ScopedClearedEnv scaleEnv( "MLVAPP_PLAYBACK_SCALE_FACTOR" );
+    AutoQualityPlay play( /*cudaUsable*/false );
+    for ( int i = 0; i < 100; ++i ) play.present( kCpuLight );
+    ASSERT_EQ( 1, play.scale );
+
+    int coarsest = play.scale;
+    for ( int i = 0; i < 20; ++i )
+    {
+        play.present( kCpuHeavy );
+        if ( play.scale > coarsest ) coarsest = play.scale;
+    }
+    ASSERT_EQ( 4, coarsest );
+    ASSERT_EQ( 1, play.ctrl.minAllowedScale() );
+
+    for ( int i = 0; i < 300; ++i ) play.present( kCpuLight );
+    ASSERT_EQ( 1, play.scale );
+    ASSERT_TRUE( play.hq );
+}
+
+/* The HQ choice is the controller's session's own: a missed target of the
+ * sampler (Fast, no HQ) does not take it away. */
+TEST(PlaybackQualityScaleOwner, AMissedTargetKeepsScaleAndHqWhenTheControllerOwnsThem)
+{
+    PlaybackQualityAutoSampler sampler;
+    feed_n( sampler, 80.0, kWin );
+    const PlaybackQualityAutoSampler::Decision raw = sampler.decideNextSlot( 24, false );
+    ASSERT_EQ( 4, raw.scaleFactor );
+    ASSERT_FALSE( raw.useHqMean23 );
+
+    const PlaybackQualityAutoSampler::Decision kept =
+        playbackAutoDecisionForScaleOwner( raw, /*controllerOwnsScale*/true, 2, true );
+    ASSERT_EQ( 2, kept.scaleFactor );
+    ASSERT_TRUE( kept.useHqMean23 );
+    ASSERT_TRUE( raw.reason == kept.reason );
+    ASSERT_EQ( raw.averageFrameMs, kept.averageFrameMs );
+    ASSERT_EQ( raw.frameBudgetMs, kept.frameBudgetMs );
+    ASSERT_EQ( raw.sampleCount, kept.sampleCount );
+    ASSERT_EQ( raw.sharperHeadroomScaleAllowed, kept.sharperHeadroomScaleAllowed );
+}
+
+TEST(PlaybackQualityScaleOwner, ACudaSessionKeepsTheSamplersDecision)
+{
+    const bool owns = controller_owns(
+        PlaybackQualityMode::Auto, 0, 0, false, false, true, /*cuda*/true );
+    ASSERT_FALSE( owns );
+    const double intervals[] = { 15.0, 41.7, 80.0 };
+    for ( const double intervalMs : intervals )
+    for ( int bits = 0; bits < 8; ++bits )
+    for ( const size_t samples : { size_t( 1 ), kWin } )
+    {
+        PlaybackQualityAutoSampler sampler;
+        feed_n( sampler, intervalMs, samples );
+        const PlaybackQualityAutoSampler::Decision raw = sampler.decideNextSlot(
+            24, ( bits & 1 ) != 0, ( bits & 2 ) != 0, ( bits & 4 ) != 0 );
+        /* An active state that no sampler decision has: scale 1 without HQ. */
+        const PlaybackQualityAutoSampler::Decision applied =
+            playbackAutoDecisionForScaleOwner( raw, owns, 1, false );
+        ASSERT_EQ( raw.scaleFactor, applied.scaleFactor );
+        ASSERT_EQ( raw.useHqMean23, applied.useHqMean23 );
+        ASSERT_TRUE( raw.reason == applied.reason );
+        ASSERT_EQ( raw.sharperHeadroomScaleAllowed, applied.sharperHeadroomScaleAllowed );
+        ASSERT_EQ( raw.averageFrameMs, applied.averageFrameMs );
+        ASSERT_EQ( raw.frameBudgetMs, applied.frameBudgetMs );
+        ASSERT_EQ( raw.sampleCount, applied.sampleCount );
+    }
+}
+
+/* Row 10: the call sites in MainWindow. */
+TEST(PlaybackQualityScaleOwner, FinishPresentedFrameAsksOnceAndGatesBothSides)
+{
+    const QString finish = main_window_function(
+        QStringLiteral( "void MainWindow::finishPresentedFrame( uint64_t displayFrame," ) );
+    ASSERT_FALSE( finish.isEmpty() );
+
+    ASSERT_EQ( 1, static_cast<int>( finish.count(
+        QStringLiteral( "playbackCpuAutoScaleControllerOwnsScale(" ) ) ) );
+    ASSERT_EQ( 1, static_cast<int>( finish.count(
+        QStringLiteral( "bool cpuAutoScaleOwnsScale = false;" ) ) ) );
+    ASSERT_EQ( 2, static_cast<int>( finish.count(
+        QStringLiteral( "cpuAutoScaleOwnsScale = " ) ) ) );
+    ASSERT_TRUE( finish.contains(
+        QStringLiteral( "playbackScalePolicyPinsX8( envScaleOverride )" ) ) );
+
+    const int owner = static_cast<int>( finish.indexOf(
+        QStringLiteral( "cpuAutoScaleOwnsScale = playbackCpuAutoScaleControllerOwnsScale(" ) ) );
+    const int autoBlock = static_cast<int>( finish.indexOf(
+        QStringLiteral( "if( ui->actionPlay->isChecked() && m_playbackQualityMode == 2 )" ) ) );
+    const int sampler = static_cast<int>( finish.indexOf(
+        QStringLiteral( "decision = m_playbackQualitySampler.decideNextSlot(" ) ) );
+    const int suppressed = static_cast<int>( finish.indexOf(
+        QStringLiteral( "fastDecisionSuppressed = true;" ) ) );
+    const int applied = static_cast<int>( finish.indexOf( QStringLiteral(
+        "decision = playbackAutoDecisionForScaleOwner( decision, cpuAutoScaleOwnsScale, "
+        "m_playbackQualityActiveScale, m_playbackQualityActiveHq );" ) ) );
+    const int changed = static_cast<int>( finish.indexOf(
+        QStringLiteral( "effectiveQualityChanged = decision.scaleFactor" ) ) );
+    const int gate = static_cast<int>( finish.indexOf(
+        QStringLiteral( "if( cpuAutoScaleOwnsScale ) {" ) ) );
+    const int controller = static_cast<int>( finish.indexOf(
+        QStringLiteral( "m_cpuAutoScaleController.recordFrameAndDecide(" ) ) );
+    ASSERT_TRUE( owner >= 0 );
+    ASSERT_TRUE( autoBlock > owner );
+    ASSERT_TRUE( sampler > autoBlock );
+    ASSERT_TRUE( suppressed > sampler );
+    ASSERT_TRUE( applied > suppressed );
+    ASSERT_TRUE( changed > applied );
+    ASSERT_TRUE( gate > changed );
+    ASSERT_TRUE( controller > gate );
+    /* The sampler runs whoever owns the scale. */
+    ASSERT_FALSE( finish.mid( autoBlock, sampler - autoBlock )
+                      .contains( QStringLiteral( "cpuAutoScaleOwnsScale" ) ) );
+}
+
+TEST(PlaybackQualityScaleOwner, ThePolicyDecisionUsesTheSharedX8Member)
+{
+    const QString policy = main_window_function(
+        QStringLiteral( "int MainWindow::playbackScaleFactorPolicyDecision( void ) const" ) );
+    ASSERT_TRUE( policy.contains( QStringLiteral( "if( playbackScalePolicyPinsX8( envScale ) )" ) ) );
+    ASSERT_FALSE( policy.contains( QStringLiteral( "llrpGetDualIsoMode" ) ) );
+    const QString pins = main_window_function(
+        QStringLiteral( "bool MainWindow::playbackScalePolicyPinsX8( int envScale ) const" ) );
+    ASSERT_TRUE( pins.contains( QStringLiteral( "llrpGetDualIsoMode( m_pMlvObject )" ) ) );
 }
