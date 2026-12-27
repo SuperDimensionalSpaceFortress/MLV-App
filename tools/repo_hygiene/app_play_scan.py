@@ -676,6 +676,7 @@ _NOT_NEWLINE = re.compile(r"[^\n]")
 # CI-UBUNTU-PLAY-GATE-CLASS-COST-1: the result depends on the text alone, so it is kept for the process KEYED ON THE TEXT
 # (never on a path: the tests feed mutated texts under the real paths). A scan reads about 30 distinct texts; the bound
 # leaves room for those and drops the one-off mutants.
+# The key is a plain str, which every reader and test hands in (a str subclass with its own equality is not an input).
 @functools.lru_cache(maxsize=48)
 def strip_cpp(text: str) -> tuple[str, str]:
     """(code with comments removed and string/char literals BLANKED, code with comments removed and literals kept).
@@ -805,6 +806,7 @@ def _group_close(code: str, start: int, brackets: re.Pattern[str], opener: str) 
 
 
 # CI-UBUNTU-PLAY-GATE-CLASS-COST-1: kept for the process, keyed on the blanked text itself (four scans of one text ask for it).
+# A plain str, as for strip_cpp.
 @functools.lru_cache(maxsize=8)
 def _function_spans(blank: str) -> tuple[tuple[int, int, str], ...]:
     spans: list[tuple[int, int, str]] = []

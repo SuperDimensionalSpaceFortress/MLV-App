@@ -84,7 +84,8 @@ _TASKKILL_S = 30      # the tree stop's own limit for taskkill, its way without 
 class _RowTimeout(subprocess.TimeoutExpired):
     """A row's time-out. No clean-up here can prove that everything the row started has ended: the row runs before it joins
     its job, a child can leave its process group, and the tree stop drops a killpg error. So the text always says that,
-    with whatever was seen to fail. A hung row settles by its own limit plus the clean-up's, and the text names both."""
+    with whatever was seen to fail. A hung row settles by its own limit plus the clean-up's, and the text names both, and
+    what the second leaves out: without a job, subprocess.run limits taskkill only between its start and its overrun."""
 
     def __init__(self, cmd, timeout: float, clean_up_s: float, unended: str) -> None:
         super().__init__(cmd, timeout)
@@ -92,7 +93,8 @@ class _RowTimeout(subprocess.TimeoutExpired):
 
     def __str__(self) -> str:
         seen = f"its process tree was NOT ended: {self.unended}" if self.unended else "a child it started may still run"
-        return f"{super().__str__()}, then at most {self.clean_up_s} s of clean-up; clean-up not confirmed: {seen}"
+        outside = "" if self.clean_up_s == _ROW_CLEANUP_S else " (not counting starting taskkill, or ending one that overruns)"
+        return f"{super().__str__()}, then at most {self.clean_up_s} s of clean-up{outside}; clean-up not confirmed: {seen}"
 
     def __repr__(self) -> str:
         return f"TimeoutExpired({str(self)!r})"
@@ -1660,9 +1662,17 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         # kept them open for as long as it lived, so no row of the table was reported before then.
         holder = (f"Start-Process -NoNewWindow -Wait -FilePath {_q(PWSH)} -ArgumentList "
                   "'-NoLogo','-NoProfile','-NonInteractive','-Command','\"Start-Sleep -Seconds 60\"'")
-        started = time.monotonic()
-        rows = _pwsh_each([holder, "1"], timeout=10)
-        self.assertLess(time.monotonic() - started, 45)
+        started, took = time.monotonic(), []
+
+        def held() -> subprocess.CompletedProcess:
+            try:
+                return _pwsh(holder, timeout=10)
+            finally:
+                took.append(time.monotonic() - started)
+
+        # The healthy row beside it has a limit of its own: how long pwsh takes to start is not what this row is about.
+        rows = _each_row([held, lambda: _pwsh("1", timeout=_ROW_LIMIT_S)])
+        self.assertLess(took[0], 45)
         self.assertIsInstance(rows[0][1], subprocess.TimeoutExpired, rows[0])
         self.assertEqual(rows[1][0].stdout.strip(), "1", rows[1])
 
@@ -1918,7 +1928,8 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
     def _stand_in_row(self, host: str, job: bool, killpg=None):
         """Yields run(limit, ends, late, stop, reap, drain) -> (the clock when the row settled, its error or None): one _pwsh
         row on a stand-in clock. Its output ends at `ends` and that is seen `late` seconds later; the tree stop, the reap
-        and the drain each need that long. No process, no sleep; the real _run, clean-up and _kill_route_tree run."""
+        and the drain each need that long. taskkill (the tree stop without a job) also needs `launch` to start, and `kill`
+        to be ended once its own limit has passed. No process, no sleep; the real _run, clean-up and _kill_route_tree run."""
         now, needs = [0.0], {}
 
         def takes(step: str, timeout: float) -> bool:
@@ -1960,13 +1971,15 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                 pass
 
         def taskkill(args, **options):
+            now[0] += needs["launch"]   # subprocess.run starts the clock of its timeout only once the process runs
             if not takes("stop", options["timeout"]):
+                now[0] += needs["kill"]   # and after the timeout it kills and reads the process with no limit
                 raise subprocess.TimeoutExpired(args, options["timeout"])
             return subprocess.CompletedProcess(args, 0)
 
-        def run(limit, ends, late=0, stop=0, reap=0, drain=0):
+        def run(limit, ends, late=0, stop=0, reap=0, drain=0, launch=0, kill=0):
             now[0] = 0.0
-            needs.update(ends=ends, late=late, stop=stop, reap=reap, drain=drain)
+            needs.update(ends=ends, late=late, stop=stop, reap=reap, drain=drain, launch=launch, kill=kill)
             _proc, error = _settled(lambda: _pwsh("x", timeout=limit))
             return now[0], error
 
@@ -2019,6 +2032,52 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                 self.assertEqual((late_passed[:3], passed > 0), ([], True))
             with self.subTest(name, check="one clean-up limit"):
                 self.assertEqual(too_long[:3], [])
+
+    def test_the_named_clean_up_limit_holds_however_long_taskkill_takes_to_start(self) -> None:
+        # sol r6 B2, swept: starting taskkill, and ending one that overruns, are outside every limit here, so the time-out
+        # has to say so wherever taskkill is the tree stop; the number it names holds for the rest of the clean-up.
+        forever = float("inf")
+        for name, (host, _clean_up) in self._stand_in_hosts().items():
+            over, told = [], set()
+            with self._stand_in_row(*host) as run:
+                for launch, kill in itertools.product((0, 1, 10, 10.001, 11, 30, 120), (0, 0.5, 30)):
+                    for stop, reap, drain in itertools.product((0, 4, 10, 30, forever), repeat=3):
+                        settled_at, error = run(5, forever, 0, stop, reap, drain, launch=launch, kill=kill)
+                        says = "starting taskkill" in str(error)
+                        told.add(says)
+                        named = float(re.search(r"at most (\d+) s", str(error))[1])
+                        outside = launch + (kill if stop > 30 else 0) if says else 0
+                        if settled_at - 5 - outside > named + 1e-6:
+                            over.append((settled_at, named, launch, kill, stop, reap, drain))
+            with self.subTest(name, check="the named number holds"):
+                self.assertEqual(over[:3], [])
+            with self.subTest(name, check="what it leaves out is said where taskkill stops the tree"):
+                self.assertEqual(told, {name == "no job"})
+
+    def test_a_slow_healthy_control_does_not_decide_the_held_open_row(self) -> None:
+        # sol r6 B3, swept on a stand-in clock: how long the healthy control takes to start and answer x when the hung
+        # row settles. The control has its own limit, the most a row may have, and only the hung row is timed. The two
+        # rows run side by side, so the clock is at the later of them; one worker, so the hung row is read first.
+        now, wrong = [0.0], []
+        for control in (0, 9.999, 10, 10.001, 10.1, 30, 45, 119.999, 120, 120.001):
+            for settles in (10, 20, 44.999, 45, 61):
+                def stand_in(script: str, *, timeout: float) -> subprocess.CompletedProcess:
+                    if script != "1":
+                        now[0] += settles
+                        raise subprocess.TimeoutExpired("pwsh", timeout)
+                    now[0] = max(now[0], min(control, timeout))
+                    if control > timeout:
+                        raise subprocess.TimeoutExpired("pwsh", timeout)
+                    return subprocess.CompletedProcess([], 0, "1\n", "")
+
+                now[0] = 0.0
+                result = unittest.TestResult()
+                with mock.patch(f"{__name__}._pwsh", stand_in), mock.patch(f"{__name__}._ROW_WORKERS", 1), \
+                        mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: now[0])):
+                    type(self)("test_a_timed_out_row_is_not_held_open_by_a_child_it_started").run(result)
+                if result.wasSuccessful() != (settles < 45 and control <= _ROW_LIMIT_S):
+                    wrong.append((control, settles, result.wasSuccessful()))
+        self.assertEqual(wrong[:3], [])
 
     def test_only_the_children_of_one_attempt_are_judged(self) -> None:
         # sol r4 B4: one attempt left only the first pid file and the next only the second, and the two made one pass.
