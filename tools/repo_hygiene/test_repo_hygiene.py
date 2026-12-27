@@ -3230,8 +3230,8 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertGreaterEqual(sites, 17)
 
     def test_the_checkout_guard_pins_the_inputs_of_every_step(self) -> None:
-        # The first changes keep the accepted form, so only the pin can see them. The credential input is
-        # held by both.
+        # The first changes keep the accepted form, so only the pin can see them. The last ones are refused
+        # by both.
         router = "          fetch-depth: 0\n          ref: ${{ env.ROUTER_HEAD }}\n"
         gui ="\n  windows-gui-pilot:\n"
         plain = "        persist-credentials: false\n"
@@ -3244,7 +3244,8 @@ class RepoHygieneTests(unittest.TestCase):
             ("an added ref in a release", "macOS-Intel.yml", "", plain, plain + "        ref: ${{ env.OTHER }}\n", True),
             ("a removed ref", "tests.yml", gui, "          ref: ${{ env.EXPECTED_ROUTE_HEAD }}\n", "", True),
             ("a removed depth", "tests.yml", "", shallow, "        timeout-minutes: 25\n", True),
-            ("the credentials stay", "tests.yml", "", signed, signed.replace("false", "true"), False),
+            ("a ref written out", "tests.yml", "", router, "          fetch-depth: 0\n          ref: master\n", False),
+            ("the credentials stay", "tests.yml", "", signed,signed.replace("false", "true"), False),
             ("the credentials stay by default", "tests.yml", "", signed, signed.partition("\n")[2], False),
             ("the credentials stay in a release", "macOS-Intel.yml", "", plain, plain.replace("false", "true"), False),
             ("the credentials stay in a release by default", "macOS-Intel.yml", "", plain, "", False),
@@ -3343,6 +3344,7 @@ class RepoHygieneTests(unittest.TestCase):
             # Second pass A5: over SSH the two HTTP variables do nothing.
             ("ssh transfer", "          persist-credentials: false\n", "          persist-credentials: false\n          ssh-key: k\n"),
             ("skipped checkout", "        env:\n", "        if: false\n        env:\n"),
+            ("action named by a tag", "@" + "a" * 40 + " # v5", "@v5"),
             ("quoted hidden failure", "        env:\n", '        "continue-on-error": true\n        env:\n'),
             ("limit git cannot represent", '_LIMIT: "1000"', '_LIMIT: "9223372036854775808"'),
             ("limit too low to see a stall", '_LIMIT: "1000"', '_LIMIT: "1"'),
@@ -3590,6 +3592,7 @@ class RepoHygieneTests(unittest.TestCase):
         text, keys, outside = "not the pinned one", "has other keys", "outside the step"
         for label, old, new, count, reason in (
             ("the shell line ends before the script", '-Command "$ErrorActionPreference', '-Command "exit 0; $ErrorActionPreference', None, text),
+            ("an error does not end the script", "$ErrorActionPreference = 'Stop'; ", "", None, keys),
             ("the script ends at its first line", first, first.replace("          #", leave + "          #"), jobs, text),
             ("the script is retuned", "          $done = $false;", "          $stall = 9999; $done = $false;", jobs, text),
             ("another stall time in the mapping", stall, stall.replace("120", "9999"), jobs, keys),
