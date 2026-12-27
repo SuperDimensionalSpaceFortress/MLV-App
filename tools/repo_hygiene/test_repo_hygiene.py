@@ -267,6 +267,40 @@ def prefetch_script(workflow_text: str) -> str:
     return textwrap.dedent(found[0].split("\n        run: |\n", 1)[1]) if found else ""
 
 
+# r7: the step in its one accepted form. It has exactly these four keys, so the same `if` or `env`
+# in all seven jobs is refused too, in whatever place and spelling it is written.
+PREFETCH_STEP_FORM = re.compile(
+    r"      - name: " + re.escape(PREFETCH_STEP_NAME) + r"\n"
+    r"(        #[^\n]*\n)*"
+    r"        shell: pwsh [^\n]*\$ErrorActionPreference = 'Stop'; \$PSNativeCommandUseErrorActionPreference = \$true;[^\n]*\n"
+    rf"        timeout-minutes: {PREFETCH_STEP_MINUTES}\n"
+    r"        run: \|\n"
+    r"(          [^\n]*\n)+"
+)
+
+
+def prefetch_wiring_problems(workflow_text: str) -> list[str]:
+    """Why the seven prefetch steps are not the one accepted step, each once in each full-history job."""
+    steps = prefetch_steps(workflow_text)
+    if {job: len(found) for job, found in steps.items() if found} != dict.fromkeys(PREFETCH_JOBS, 1):
+        return ["the step does not stand once in each full-history job and nowhere else"]
+    problems = []
+    texts = sorted({steps[job][0] for job in PREFETCH_JOBS})
+    if len(texts) != 1:
+        problems.append("the step is not the same in every job")
+    rest = workflow_text
+    for text in texts:
+        rest = rest.replace(text, "")
+        if not PREFETCH_STEP_FORM.fullmatch(text):
+            problems.append("the step has other keys than name, shell, timeout-minutes and run")
+        # The settings are for the tests of the script. Windows reads their names in any case.
+        if re.search(r"(?i)PREFETCH_[A-Z_]+[\"']?\s*[:=]", text):
+            problems.append("the step sets a setting of its script")
+    if "PREFETCH_" in rest.upper():
+        problems.append("a setting of the script stands outside the step")
+    return problems
+
+
 YAML_QUOTE_END = {'"': re.compile(r'(?:[^"\\]|\\.)*"'), "'": re.compile(r"(?:[^']|'')*'(?!')")}
 # A plain scalar ends at `: ` or ` #`; inside a flow collection also at a flow indicator.
 YAML_PLAIN = (
@@ -3374,18 +3408,11 @@ class RepoHygieneTests(unittest.TestCase):
             f"        timeout-minutes: {CHECKOUT_STEP_MINUTES}\n"
             "        env:\n"
         )
-        steps = prefetch_steps(workflow)
-        self.assertEqual({job: len(found) for job, found in steps.items() if found}, dict.fromkeys(PREFETCH_JOBS, 1))
-        texts = {steps[job][0] for job in PREFETCH_JOBS}
-        self.assertEqual(len(texts), 1, "the step must be the same in every job")
-        step = texts.pop()
+        self.assertEqual(prefetch_wiring_problems(workflow), [])
+        step = prefetch_steps(workflow)[PREFETCH_JOBS[0]][0]
         self.assertEqual(workflow.count(step + checkout), len(PREFETCH_JOBS))
         # Only the 10 minute router job checks the full history out without it.
         self.assertEqual(workflow.count("          fetch-depth: 0\n"), len(PREFETCH_JOBS) + 1)
-        self.assertIn(f"\n        timeout-minutes: {PREFETCH_STEP_MINUTES}\n", step)
-        self.assertIn("$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true;", step)
-        # The settings are for the tests below; no workflow sets one.
-        self.assertIsNone(re.search(r"PREFETCH_[A-Z_]+\"?:|PREFETCH_[A-Z_]+ *=", workflow))
 
         script = prefetch_script(workflow)
         self.assertIn(
@@ -3398,6 +3425,30 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertNotIn(word, script.lower())
         self.assertEqual(checkout_bound_problems(workflow), [])
         self.assertEqual(yaml_reuse_lines(workflow), [])
+
+    def test_the_watchdog_wiring_refuses_a_step_that_is_skipped_or_retuned(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+        self.assertEqual(prefetch_wiring_problems(workflow), [])
+        step = prefetch_steps(workflow)[PREFETCH_JOBS[0]][0]
+        name = f"      - name: {PREFETCH_STEP_NAME}\n"
+        skip = "        if: github.event_name != 'merge_group'\n"
+        jobs = len(PREFETCH_JOBS)
+        for label, old, new, count in (
+            ("`if` on all seven steps", name, name + skip, jobs),
+            ("`if` after the script on all seven", step, step + skip, jobs),
+            ("env mapping", name, name + '        env:\n          PREFETCH_STALL_SECONDS: "0"\n', jobs),
+            ("env mapping after the script", step, step + "        env:\n          OTHER: x\n", jobs),
+            ("space before the colon", name, name + '        env:\n          PREFETCH_STALL_SECONDS : "0"\n', jobs),
+            ("space before the colon, on the job", "\n    steps:\n", '\n    env:\n      PREFETCH_POLL_SECONDS : "9"\n    steps:\n', None),
+            ("set by an earlier step", "\n    steps:\n", "\n    steps:\n      - run: echo prefetch_stall_seconds=0 >> $GITHUB_ENV\n", None),
+            ("set in the script", "          $done = $false", "          $env:PREFETCH_STALL_SECONDS = 0\n          $done = $false", jobs),
+            ("another limit on all seven", "        timeout-minutes: 20\n", "        timeout-minutes: 21\n", jobs),
+            ("one copy that differs", "$stall = 120;", "$stall = 121;", 1),
+            ("one copy that is missing", step, "", 1),
+        ):
+            with self.subTest(label=label):
+                self.assertGreaterEqual(workflow.count(old), jobs)
+                self.assertNotEqual(prefetch_wiring_problems(workflow.replace(old, new, -1 if count is None else count)), [])
 
     def test_the_prefetch_step_limit_holds_one_cut_and_the_slowest_good_checkout(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
@@ -3413,9 +3464,13 @@ class RepoHygieneTests(unittest.TestCase):
         )
         self.assertEqual(worst, 1194)
         self.assertLess(worst, limit)
-        # When every try is cut, the script itself ends the step and says so.
+        # Only when each try stalls at its START does the script end the step by itself within this time.
+        # A try that moves before it stalls takes longer; then the step limit is the bound.
         all_cut = PREFETCH_TRIES * (cut + PREFETCH_EVIDENCE_SECONDS) + (PREFETCH_TRIES - 1) * PREFETCH_PAUSE_SECONDS
+        self.assertEqual(all_cut, 522)
         self.assertLess(all_cut, limit)
+        # The limit holds one cut before the slowest good fetch, not two. Past it the step ends red.
+        self.assertGreater(2 * (cut + PREFETCH_EVIDENCE_SECONDS + PREFETCH_PAUSE_SECONDS) + CHECKOUT_SLOWEST_GOOD_SECONDS, limit)
         limits = workflow_job_timeouts(workflow)
         for job in PREFETCH_JOBS:
             self.assertLess(PREFETCH_STEP_MINUTES, limits[job], job)
@@ -3476,6 +3531,167 @@ class RepoHygieneTests(unittest.TestCase):
                 results.append(done.stdout.strip())
         self.assertEqual(results[0], "points=2052 early=0 late=0")
         self.assertRegex(results[1], r"^points=2052 early=[1-9][0-9]* late=0$")
+
+    def run_with_stand_ins(self, functions: tuple[str, ...], stand_ins: str, body: str = "") -> str:
+        """Run ``stand_ins`` with the named functions of the script; BODY in it is the text ``body``."""
+        self.require_pwsh()
+        script = prefetch_script((ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8"))
+        texts = [re.search(rf"(?ms)^function {name}\b.*?^\}}\n", script) for name in functions]
+        self.assertTrue(all(texts), functions)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "stand-ins.ps1"
+            path.write_text(
+                "".join(found.group(0) for found in texts) + textwrap.dedent(stand_ins).replace("BODY", body), encoding="utf-8"
+            )
+            done = subprocess.run(
+                ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(path)], text=True, capture_output=True, timeout=300
+            )
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return done.stdout.strip()
+
+    def test_the_prefetch_step_takes_each_try_by_how_it_ended(self) -> None:
+        # The script's own loop and Stop-PrefetchTree on a fake clock. The stand-in for the fetch ends by
+        # itself at one time and, once killed, after a delay; whichever comes first gives its exit code.
+        script = prefetch_script((ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8"))
+        stand_ins = """
+            $ErrorActionPreference = 'Stop'
+            $never = [double]::PositiveInfinity
+            class Fetch {
+              static [double]$Now = 0
+              [int]$Id = 7; [int]$Handle = 1; [double]$EndsAt; [int]$OwnCode; [double]$DiesAfter
+              [double]$KilledAt = [double]::PositiveInfinity
+              [double]Until() { return [Math]::Min($this.EndsAt, $this.KilledAt + $this.DiesAfter) }
+              [bool]WaitForExit([int]$Ms) {
+                $limit = [Fetch]::Now + $Ms / 1000
+                [Fetch]::Now = [Math]::Max([Fetch]::Now, [Math]::Min($limit, $this.Until()))
+                return $this.Until() -le [Fetch]::Now
+              }
+              [void]Kill() { if ($this.KilledAt -gt [Fetch]::Now) { $this.KilledAt = [Fetch]::Now } }
+            }
+            Update-TypeData -TypeName Fetch -MemberType ScriptProperty -MemberName HasExited -Value { $this.Until() -le [Fetch]::Now }
+            Update-TypeData -TypeName Fetch -MemberType ScriptProperty -MemberName ExitCode -Value {
+              if ($this.EndsAt -le $this.KilledAt + $this.DiesAfter) { $this.OwnCode } elseif ($IsWindows) { -1 } else { 137 }
+            }
+            $clock = [pscustomobject]@{ Zero = 0.0 }
+            $clock | Add-Member ScriptMethod Restart { $this.Zero = [Fetch]::Now }
+            $clock | Add-Member ScriptProperty Elapsed { [timespan]::FromSeconds([Fetch]::Now - $this.Zero) }
+            function Start-Process { $p = $plan[$try - 1]; [Fetch]@{ EndsAt = [Fetch]::Now + $p[0]; OwnCode = $p[1]; DiesAfter = $p[2] } }
+            function Start-Sleep([double]$Seconds, [double]$Milliseconds) { [Fetch]::Now += $Seconds + $Milliseconds / 1000 }
+            function Get-PrefetchTree { if (-not $git.HasExited) { $git } }
+            function Get-PrefetchLook { @{ Mark = 'still'; Cpu = 0.0 } }
+            function Write-PrefetchEvidence { $script:evidence++; [Fetch]::Now += $evidenceTime }
+            function Get-ChildItem { }
+            function git { $script:checkouts++ }
+            function Write-Host([string]$Text) { $log.Add($Text) }
+            $ws = $tmp = $objects = [System.IO.Path]::GetTempPath()
+            $stall = 120; $poll = 5; $pause = 15; $tries = 3; $tree = @{}
+            $loop = {
+            BODY
+            }
+            $points = 0; $wrong = [System.Collections.Generic.List[string]]::new()
+            function Show-Group([string]$Name) { "$Name points=$points wrong=$($wrong.Count) $($wrong | Select-Object -First 3)".Trim(); $script:points = 0; $wrong.Clear() }
+            # $want: how each try is reported, in order, and how the step ends.
+            function Test-Point([string]$Name, $Plan, [double]$EvidenceTime, [string]$Want, [int]$WantEvidence) {
+              $script:points++; $script:evidence = 0; $script:checkouts = 0
+              $log = [System.Collections.Generic.List[string]]::new()
+              try { . $loop; $end = 'green' } catch { $end = if ("$_" -match 'still running after 20 rounds') { 'survivor' } else { 'red' } }
+              $said = foreach ($line in $log) {
+                if ($line -match '^checkout prefetch: try [0-9] (fetched|failed|cut)') { $Matches[1] }
+                if ($line.StartsWith('::warning::')) { 'warning' }
+              }
+              $got = "$($said -join ' ') $end checkouts=$checkouts"
+              if ($got -ne $Want -or $evidence -ne $WantEvidence) { $wrong.Add("${Name}: got $got evidence=$evidence, want $Want evidence=$WantEvidence") }
+            }
+            $good = @(1.0, 0, 0.0)
+            # 1. One try against the clock. The watchdog decides at 120 s, the evidence takes $e s, and a
+            # killed fetch lasts $d s more. Its own end counts up to the moment it would have died.
+            foreach ($e in 0, 5, 30) { foreach ($d in 0, 0.5, 9.5) { foreach ($at in @(0, 60) + @(46..66 | ForEach-Object { $_ * 2.5 })) { foreach ($code in 0, 128) {
+              $own = $at -le 120 + $e + $d
+              $first = if (-not $own) { 'cut fetched' } elseif ($code) { 'failed fetched' } else { 'fetched' }
+              $seen = if ($at -gt 120 -or $code) { 1 } else { 0 }
+              Test-Point "end $at code $code evidence $e dies $d" @(@($at, $code, $d), $good) $e "$first green checkouts=1" $seen
+            } } } }
+            Show-Group 'own end'
+            # 2. A killed fetch that lasts: 20 rounds of 0.5 s and one more look.
+            foreach ($quarter in 0..48) {
+              $d = $quarter / 4
+              $want = if ($d -le 10) { 'cut fetched green checkouts=1' } else { ' survivor checkouts=0' }
+              Test-Point "dies after $d" @(@($never, 0, $d), $good) 0 $want 1
+            }
+            Test-Point 'never dies' @(@($never, 0, $never), $good) 0 ' survivor checkouts=0' 1
+            Show-Group 'after a kill'
+            # 3. Every row of three tries. Each way to end: plan, what is said, evidence printed.
+            $ways = @{
+              ok = @($good, 'fetched', 0); error = @(@(1.0, 128, 0.0), 'failed', 1); hang = @(@($never, 0, 0.0), 'cut', 1)
+              lateok = @(@(121.0, 0, 0.0), 'fetched', 1); lateerror = @(@(121.0, 128, 0.0), 'failed', 1)
+            }
+            foreach ($a in $ways.Keys) { foreach ($b in $ways.Keys) { foreach ($c in $ways.Keys) {
+              $said = @(); $seen = 0
+              foreach ($way in $a, $b, $c) { $said += $ways[$way][1]; $seen += $ways[$way][2]; if ($way -like '*ok') { break } }
+              $end = if ($said -contains 'fetched') { 'green checkouts=1' } elseif ($said -contains 'cut') { 'red checkouts=0' } else { 'warning green checkouts=0' }
+              Test-Point "$a $b $c" @($ways[$a][0], $ways[$b][0], $ways[$c][0]) 5 "$($said -join ' ') $end" $seen
+            } } }
+            Show-Group 'three tries'
+            """
+        output = self.run_with_stand_ins(
+            ("Step-PrefetchQuiet", "Stop-PrefetchTree"), stand_ins, script[script.index("$done = $false") :]
+        )
+        self.assertEqual(
+            output.splitlines(),
+            ["own end points=414 wrong=0", "after a kill points=50 wrong=0", "three tries points=125 wrong=0"],
+        )
+
+    def test_the_prefetch_tree_holds_only_the_processes_of_the_fetch(self) -> None:
+        tree = """
+            $ErrorActionPreference = 'Stop'
+            $zero = [datetime]'2026-12-27T00:00:00'
+            function Row([int]$Id, [double]$Start, [int]$Parent) {
+              [pscustomobject]@{ Id = $Id; StartTime = $zero.AddSeconds($Start); Parent = $(if ($Parent) { [pscustomobject]@{ Id = $Parent } }) }
+            }
+            function Get-Process { $rows }
+            $tree = @{}; $git = [pscustomobject]@{ Id = 10; HasExited = $false }
+            # 12 is older than the fetch whose pid it names as parent, so its real parent had that pid before.
+            $rows = @((Row 10 100 1), (Row 11 101 10), (Row 12 95 10), (Row 13 102 11), (Row 14 100 1))
+            "first: $((Get-PrefetchTree).Id -join ',')"
+            # The fetch and 11 have ended. Another process has the pid 11 now, 30 ms from the old start.
+            $git.HasExited = $true
+            $rows = @((Row 11 101.03 1), (Row 13 102 0), (Row 14 100 1), (Row 15 103 11), (Row 16 104 13))
+            "then: $((Get-PrefetchTree).Id -join ',')"
+            Remove-Item function:Get-Process
+            # On this platform one process has the same start time in every listing.
+            $reads = foreach ($n in 1..5) { foreach ($p in Get-Process) { if ($p.Id -eq $PID) { $p.StartTime.Ticks; $p.Parent.StartTime.Ticks } } }
+            "reads: $($reads.Count) starts: $(@($reads | Sort-Object -Unique).Count)"
+            """
+        self.assertEqual(
+            self.run_with_stand_ins(("Get-PrefetchTree",), tree).splitlines(),
+            ["first: 10,11,13", "then: 13,16", "reads: 10 starts: 2"],
+        )
+
+    def test_the_prefetch_evidence_shows_only_the_connections_of_the_fetch(self) -> None:
+        # The Linux branch, with a stand-in for `ss`: one line for each connection.
+        connections = """
+            $ErrorActionPreference = 'Stop'
+            $evidence = ${function:Write-PrefetchEvidence}.ToString().Replace('$IsLinux', '$true').Replace('$IsWindows', '$false')
+            $objects = $env:GIT_TRACE2_PERF = $env:GIT_TRACE_CURL = [System.IO.Path]::GetTempFileName()
+            function Get-PrefetchTree { foreach ($id in $fetch) { [pscustomobject]@{ Id = $id; ProcessName = 'git'; TotalProcessorTime = [timespan]0; StartTime = [datetime]::UtcNow } } }
+            function ss {
+              'mine 0 0 10.0.0.4:5000 192.0.2.1:443 users:(("git-remote-http",pid=2147480012,fd=5)) cubic'
+              'other 0 0 10.0.0.4:5001 192.0.2.1:443 users:(("agent",pid=2147480099,fd=5)) cubic'
+              'longer 0 0 10.0.0.4:5002 192.0.2.1:443 users:(("agent",pid=21474800,fd=2147480012)) cubic'
+              'shared 0 0 10.0.0.4:5003 192.0.2.1:443 users:(("agent",pid=2147480099,fd=5),("git",pid=2147480040,fd=5)) cubic'
+              'nobody 0 0 10.0.0.4:5004 192.0.2.1:443 cubic'
+            }
+            function Write-Host([string]$Text) { if ($Text -match '^tcp: ([a-z]+) ') { $seen.Add($Matches[1]) } }
+            foreach ($fetch in @(2147480012, 2147480040), @()) {
+              $seen = [System.Collections.Generic.List[string]]::new()
+              & ([scriptblock]::Create($evidence)) 1 $objects
+              "tcp: $($seen.Count) $($seen -join ',')".Trim()
+            }
+            Remove-Item -LiteralPath $objects
+            """
+        self.assertEqual(
+            self.run_with_stand_ins(("Write-PrefetchEvidence",), connections).splitlines(), ["tcp: 2 mine,shared", "tcp: 0"]
+        )
 
     def run_prefetch(self, root: Path, upload_pack: str = "", **changes: str) -> tuple[int, str, Path]:
         """Run the workflow's own step on a small repository. ``upload_pack`` is Python that serves it."""
@@ -3561,20 +3777,44 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertNotIn("evidence", output)
             self.assert_prefetched(root, workspace)
 
-    def test_a_prefetch_that_fetched_nothing_fails_the_step(self) -> None:
+    def test_a_prefetch_whose_tries_all_fail_leaves_the_fetch_to_the_checkout_action(self) -> None:
         refuse = "import sys\nsys.exit(1)\n"
-        no_try = "no try of 3 fetched the history"
-        for label, upload_pack, changes, failed_tries, reason in (
-            ("the server refuses", refuse, {}, PREFETCH_TRIES, no_try),
-            ("the commit does not exist", "", {"GITHUB_SHA": "1" * 40}, PREFETCH_TRIES, no_try),
-            # The branches arrive, but there is nothing to check out.
-            ("no commit is named", "", {"GITHUB_SHA": ""}, 0, "non-zero exit code"),
+        for label, upload_pack, changes in (
+            ("the server refuses", refuse, {}),
+            ("the commit does not exist", "", {"GITHUB_SHA": "1" * 40}),
         ):
             with self.subTest(label=label), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-                code, output, _ = self.run_prefetch(Path(tmp).resolve(), upload_pack, **changes)
-                self.assertNotEqual(code, 0, output)
-                self.assertIn(reason, output)
-                self.assertEqual(len(re.findall(r"try \d failed with code [1-9]", output)), failed_tries, output)
+                root = Path(tmp).resolve()
+                code, output, workspace = self.run_prefetch(root, upload_pack, **changes)
+                self.assertEqual(code, 0, output)
+                self.assertRegex(output, r"(?m)^::warning::checkout prefetch: no try of 3 fetched the history")
+                self.assertEqual(len(re.findall(r"try \d failed with code [1-9]", output)), PREFETCH_TRIES, output)
+                self.assertNotIn(" cut after ", output)
+                # What the pinned action does with such a folder (prepareExistingDirectory): the URL is its
+                # own, so it goes on to the reset. That fails, because HEAD names no commit, and a failed
+                # reset makes it empty the folder and begin anew.
+                url = "https://prefetch.invalid/o/r"
+                self.assertEqual(git(workspace, "config", "--local", "--get", "remote.origin.url").stdout, url + "\n")
+                for command in (("rev-parse", "--symbolic-full-name", "--branches"), ("submodule", "status"), ("clean", "-ffdx")):
+                    git(workspace, *command)
+                self.assertNotEqual(git(workspace, "reset", "--hard", "HEAD", check=False).returncode, 0)
+                self.assertEqual([path.name for path in workspace.iterdir()], [".git"])
+                shutil.rmtree(workspace / ".git")
+                git(workspace, "init")
+                git(workspace, "remote", "add", "origin", url)
+                signed_in = ("-c", f"url.{(root / 'bare.git').as_uri()}.insteadOf={url}", "-c", "protocol.version=2")
+                refs = ("+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*")
+                git(workspace, *signed_in, "fetch", "--prune", "--no-recurse-submodules", "origin", *refs)
+                git(workspace, "checkout", "--progress", "--force", "refs/remotes/origin/master")
+                self.assert_prefetched(root, workspace)
+
+    def test_a_prefetch_that_cannot_check_the_commit_out_fails_the_step(self) -> None:
+        # The branches arrive, but there is nothing to check out.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            code, output, _ = self.run_prefetch(Path(tmp).resolve(), GITHUB_SHA="")
+            self.assertNotEqual(code, 0, output)
+            self.assertIn("non-zero exit code", output)
+            self.assertNotIn("::warning::", output)
 
     def test_the_prefetch_step_cuts_a_hung_fetch_and_leaves_other_git_processes_alone(self) -> None:
         # Each hung server holds a connection to this test, so its end is seen here. The other git is
@@ -3647,7 +3887,11 @@ class RepoHygieneTests(unittest.TestCase):
             root = Path(tmp).resolve()
             code, output, workspace = self.run_prefetch(root, serve_second)
             self.assertEqual(code, 0, output)
-            self.assertRegex(output, r"(?s)try 1 cut after \d+ s, nothing moved for .*process: pid .*try 2 fetched in ")
+            # The evidence is read while the fetch still runs; it is called cut once it has been stopped.
+            self.assertRegex(
+                output,
+                r"(?s)try 1 stands still: nothing moved for .*process: pid .*try 1 cut after \d+ s, nothing moved for .*try 2 fetched in ",
+            )
             self.assertRegex(output, r"pack file: tmp_pack_left 1 bytes")
             self.assertEqual(list((workspace / ".git" / "objects").rglob("tmp_*")), [])
             self.assert_prefetched(root, workspace)
