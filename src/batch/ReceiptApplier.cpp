@@ -1095,6 +1095,13 @@ QByteArray ReceiptApplier::loadedDarkFrameDigest( mlvObject_t *video, bool loadI
     if( !raw->fix_raw || raw->dark_frame != 1 || !raw->dark_frame_filename ) return {};
     // As in llrawproc, load once under its mutex. Never open a file in the GUI delivery check.
     if( loadIfNeeded && df_init( video ) ) return {};
+    return lockedDarkFrameDigest( video );
+}
+
+QByteArray ReceiptApplier::lockedDarkFrameDigest( const mlvObject_t *video )
+{
+    const auto *raw = video->llrawproc;
+    if( !raw->fix_raw || raw->dark_frame != 1 ) return {};
     if( raw->dark_frame_loaded_mode != 1
      || !raw->dark_frame_filename || !raw->dark_frame_loaded_filename
      || std::strcmp( raw->dark_frame_filename, raw->dark_frame_loaded_filename ) != 0

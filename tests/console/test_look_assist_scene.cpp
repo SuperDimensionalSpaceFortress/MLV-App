@@ -8086,6 +8086,15 @@ TEST(LookAssistScene, AClickToOnThatKeepsTheGradeNeverWaitsForTheRawStateAfterTh
     ASSERT_EQ( 1, sampler.count( QStringLiteral("pthread_mutex_lock(") ) );
     ASSERT_EQ( 1, sampler.count( QStringLiteral(
         "if( const RawRead *read = RawRead::inUse( clip ) ) return read->m_darkFrame; pthread_mutex_lock( &clip->llrawproc_mutex );") ) );
+    // The digest of the dark frame comes from a try-lock. One that is refused after the change left the click without a curve and without
+    // a second try, so the start and the controls it copies take the digest that the click has read.
+    const QString controls = between( "void MainWindow::captureReceiptControls( ReceiptSettings *receipt )", "receipt->setDarkFrameEnabled(" );
+    for( const QString &text : { handler, start, controls } )
+        ASSERT_FALSE( text.contains( QStringLiteral("ReceiptApplier::loadedDarkFrameDigest(") ) );
+    for( const QString &text : { start, controls } )
+        ASSERT_EQ( 1, text.count( QStringLiteral("DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject )") ) );
+    ASSERT_EQ( 1, sampler.count( QStringLiteral(
+        "if( const RawRead *read = RawRead::inUse( clip ) ) return read->m_darkFrameDigest; return ReceiptApplier::loadedDarkFrameDigest( clip );") ) );
 }
 
 // A grade that depends on the mode has landed, from a measurement or from the cache. One control is then set to another value. That is an

@@ -173,6 +173,8 @@ public:
     // Probe only private processing clones. The caller supplies a copy of the restored receipt.
     // Empty means no loaded, validated external calibration could be proven.
     static QByteArray loadedDarkFrameDigest(mlvObject_t *video, bool loadIfNeeded = false);
+    // The same for a caller that holds the lock of the RAW state. It loads nothing.
+    static QByteArray lockedDarkFrameDigest(const mlvObject_t *video);
     static bool snapshotLiveDarkFrame(ReceiptSettings &copy, mlvObject_t *video, const QString &path);
     static bool matchesDarkFrame(ReceiptSettings &receipt, mlvObject_t *video);
     static bool recoverLookAssistFloor(

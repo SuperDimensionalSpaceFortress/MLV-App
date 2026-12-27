@@ -26063,7 +26063,7 @@ void MainWindow::captureReceiptControls( ReceiptSettings *receipt )
     receipt->setDualIsoFrBlending( toolButtonDualIsoFullresBlendingCurrentIndex() );
     if( privateLookNeedsExternalDarkFrame( m_pMlvObject ) )
     {
-        const auto digest = ReceiptApplier::loadedDarkFrameDigest( m_pMlvObject );
+        const auto digest = DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject );
         if( !digest.isEmpty() ) receipt->setDarkFrameDigest( QString::fromLatin1( digest.toHex() ) );
         else if( receipt->darkFrameFileName() != ui->lineEditDarkFrameFile->text() )
             receipt->setDarkFrameDigest( QString() );
@@ -28519,7 +28519,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     job.requireDarkFrame = ReceiptApplier::snapshotLiveDarkFrame( job.receipt, m_pMlvObject, ui->lineEditDarkFrameFile->text() );
     if( job.requireDarkFrame )
     {
-        job.expectedDarkFrame = ReceiptApplier::loadedDarkFrameDigest( m_pMlvObject );
+        job.expectedDarkFrame = DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject );
         if( !job.receipt.darkFrameDigest().isEmpty()
             && job.receipt.darkFrameDigest() != QString::fromLatin1( job.expectedDarkFrame.toHex() ) )
             job.expectedDarkFrame.clear();

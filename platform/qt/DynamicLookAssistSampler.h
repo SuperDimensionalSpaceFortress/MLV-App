@@ -114,8 +114,16 @@ public:
             + '/' + QByteArray::number( qulonglong( qHashBits( raw->dark_frame_data, raw->dark_frame_size, 1 ) ) );
     }
 
-    // What darkFrameId() and captureCalibration() read under the lock of the RAW state, in one read that never waits for it. While a Use
-    // of it lives, both answer its thread from it and take no lock. For a click that may not wait any more once it has changed something.
+    // ReceiptApplier::loadedDarkFrameDigest(), which is empty also while another thread holds the lock.
+    static QByteArray darkFrameDigest( mlvObject_t *clip )
+    {
+        if( const RawRead *read = RawRead::inUse( clip ) ) return read->m_darkFrameDigest;
+        return ReceiptApplier::loadedDarkFrameDigest( clip );
+    }
+
+    // What darkFrameId(), darkFrameDigest() and captureCalibration() read under the lock of the RAW state, in one read that never waits
+    // for it. While a Use of it lives, they answer its thread from it and take no lock: another thread that has the lock by then changes
+    // nothing. For a click that may not wait any more once it has changed something.
     class RawRead
     {
     public:
@@ -127,6 +135,7 @@ public:
             const auto *raw = clip->llrawproc;
             m_state = { raw->diso_pattern, raw->diso_auto_correction, raw->diso_ev_correction, raw->diso_black_delta, 0, 0, 0 };
             m_darkFrame = lockedDarkFrameId( clip );
+            m_darkFrameDigest = ReceiptApplier::lockedDarkFrameDigest( clip );
             pthread_mutex_unlock( &clip->llrawproc_mutex );
             m_clip = clip;
             return true;
@@ -153,6 +162,7 @@ public:
         const mlvObject_t *m_clip = nullptr;
         llrawproc_runtime_state_t m_state{};
         QByteArray m_darkFrame;
+        QByteArray m_darkFrameDigest;
     };
 
     struct Job
