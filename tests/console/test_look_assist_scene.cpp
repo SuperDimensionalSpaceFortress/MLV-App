@@ -8134,6 +8134,72 @@ TEST(LookAssistScene, TheRestartAfterTheWaitForTheMatchKeepsTheDarkFrameOfItsReq
     ASSERT_FALSE( handler.contains( QStringLiteral("darkFrameId(") ) );   // it takes the lock when no read is in use
 }
 
+// Read only, because the window cannot be run here. The steps that the sweep in the pipeline tests runs on a fake clock stand in the window
+// in the same order: the clock of the wait starts before its first read, it is asked before each read, a read that finds the lock taken
+// starts the timer of the wait for another look, and that timer looks again before it waits for the rest of the time or refuses.
+TEST(LookAssistScene, TheWaitForTheMatchAsksItsClockBeforeEachReadAndLooksAgainAtAHeldLock)
+{
+    // Without the comments, so that they can change.
+    QString src;
+    for( const QString &line : readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).split( QLatin1Char('\n') ) )
+    {
+        const QString code = line.trimmed();
+        if( !code.startsWith( QStringLiteral("//") ) ) src += code.section( QStringLiteral("   // "), 0, 0 ) + QLatin1Char(' ');
+    }
+    src = src.simplified();
+    const int setUp = src.indexOf( QStringLiteral("constexpr int kAutoCalibrationWaitBoundMs = 5000;") );
+    const int from = src.indexOf( QStringLiteral("auto onFrameReady = [this, receipt, anchorFrame, wbBounds, isCalibrationSettled,"), setUp );
+    const int to = src.indexOf( QStringLiteral("m_dynamicAutoCalibrationReadyConnection = connect("), from );
+    const int end = src.indexOf( QStringLiteral("const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );"), to );
+    ASSERT_TRUE( setUp > 0 && from > setUp && to > from && end > to );
+    const QString before = src.mid( setUp, from - setUp ), handler = src.mid( from, to - from ), timer = src.mid( to, end - to );
+
+    // The set-up: no read before the clock runs, and no read outside the one that never waits.
+    const int clock = before.indexOf( QStringLiteral("const auto waited = [waitStart]() -> qint64 {") );
+    const int own = before.indexOf( QStringLiteral(
+        "if( !DynamicLookAssistSampler::RawRead::inUse( m_pMlvObject ) ) ownUse.emplace( ownRead.takeOrUnknown( "
+        "m_pMlvObject, look_assist_lifecycle::calibrationReadDelayMs( waited, waitBoundMs, false ) == 0 ) ); "
+        "const auto *clickRead = DynamicLookAssistSampler::RawRead::inUse( m_pMlvObject ); "
+        "const QByteArray darkFrameAtDefer = DynamicLookAssistSampler::darkFrameId( m_pMlvObject ); "
+        "const QByteArray darkDigestAtDefer = clickRead ? clickRead->darkFrameDigest() : QByteArray(); "
+        "ownUse.reset(); "
+        "const QString darkSelectionAtDefer = QString::number( job.receipt.darkFrameEnabled() ) + job.receipt.darkFrameFileName();") );
+    ASSERT_TRUE( clock > 0 && own > clock );
+    ASSERT_FALSE( before.left( clock ).contains( QStringLiteral("RawRead") ) || before.left( clock ).contains( QStringLiteral("darkFrameId(") ) );
+    ASSERT_EQ( 1, before.count( QStringLiteral("darkFrameId(") ) );
+
+    // The handler: the clock, one read, and nothing else read when the lock was taken. The controls come from the same read.
+    const int asked = handler.indexOf( QStringLiteral(
+        "if( look_assist_lifecycle::calibrationReadDelayMs( waited, waitBoundMs, false ) < 0 ) return; *previewsSeen -= *lookAgain; "
+        "DynamicLookAssistSampler::RawRead raw; const bool known = raw.take( m_pMlvObject );") );
+    const int missed = handler.indexOf( QStringLiteral(
+        "*lookAgain = !known; if( !known ) { ++(*previewsSeen); m_dynamicAutoCalibrationTimeoutTimer->start( "
+        "qMax( 1, look_assist_lifecycle::calibrationReadDelayMs( waited, waitBoundMs, true ) ) ); return; } "
+        "ReceiptSettings liveCheck = *ACTIVE_RECEIPT; "
+        "{ const DynamicLookAssistSampler::RawRead::Use use( raw ); captureReceiptControls( &liveCheck ); } "
+        "if( darkFrameAtDefer == DynamicLookAssistSampler::RawRead::unknownDarkFrame() "
+        "&& QString::number( liveCheck.darkFrameEnabled() ) + liveCheck.darkFrameFileName() != darkSelectionAtDefer ) "
+        "{ cancelWait( \"dark_frame_changed\" ); return; } llrawproc_runtime_state_t cal{};") );
+    ASSERT_TRUE( asked > 0 && missed > asked );
+    ASSERT_EQ( 1, handler.count( QStringLiteral("captureReceiptControls(") ) );
+    ASSERT_EQ( 1, handler.count( QStringLiteral(".take(") ) );
+    ASSERT_EQ( 2, handler.count( QStringLiteral("calibrationReadDelayMs(") ) );
+    ASSERT_FALSE( handler.left( asked ).contains( QStringLiteral("RawRead") ) || handler.contains( QStringLiteral("darkFrameDigest(") ) );
+
+    // The timer: the same handler again, after the questions whether the wait is still wanted.
+    ASSERT_EQ( 1, timer.count( QStringLiteral(
+        "if( m_lookAssistManualEditSerial != manualEditSerialAtDefer ) { cancelWait( \"manual_edit\" ); return; } "
+        "if( *lookAgain ) onFrameReady(); if( *finished || waitTimeoutTimer->isActive() ) return; "
+        "const qint64 waitedMs = waited(); "
+        "if( !look_assist_lifecycle::dualIsoAutoCalibrationWaitExpired( waitedMs, waitBoundMs ) ) {") ) );
+    ASSERT_EQ( 1, timer.count( QStringLiteral("onFrameReady();") ) );
+    ASSERT_EQ( 1, timer.count( QStringLiteral("waitTimeoutTimer->setSingleShot( true );") ) );
+    // Whatever ends the wait stops that timer.
+    const QString header = readRepoFile( QStringLiteral("platform/qt/MainWindow.h") ).simplified();
+    ASSERT_EQ( 1, header.count( QStringLiteral(
+        "if( QTimer *timer = m_dynamicAutoCalibrationTimeoutTimer ) { m_dynamicAutoCalibrationTimeoutTimer = nullptr; timer->stop(); timer->deleteLater(); }") ) );
+}
+
 // Read only too. The answer for the private solve is worked out under the lock of the RAW state, with the match it is for, and the bind
 // that follows takes one read that has to show that same match.
 TEST(LookAssistScene, TheCreditOfThePrivateSolveIsReadUnderTheLockAndBoundToThatMatch)

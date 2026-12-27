@@ -126,6 +126,7 @@ extern "C" {
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <unistd.h>
 #include <math.h>
 #include <sys/stat.h>
@@ -28230,10 +28231,6 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
         const quint64 expectedClipOpenGen = m_clipOpenGeneration;
         const uint64_t manualEditSerialAtDefer = m_lookAssistManualEditSerial;
         const int expectedAutoCorrection = liveCalibration.diso_auto_correction;
-        // The external dark frame that this request is for. A click has read it already, id and digest in one read.
-        const auto *clickRead = DynamicLookAssistSampler::RawRead::inUse( m_pMlvObject );
-        const QByteArray darkFrameAtDefer = DynamicLookAssistSampler::darkFrameId( m_pMlvObject );
-        const QByteArray darkDigestAtDefer = clickRead ? clickRead->darkFrameDigest() : QByteArray();
         // An automated start is refused at its own deadline. The wait may not outlive it, so its limit and every later reading
         // count from this one moment.
         const auto waitStart = std::chrono::steady_clock::now();
@@ -28243,6 +28240,18 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
         const auto waited = [waitStart]() -> qint64 {
             return look_assist_lifecycle::calibrationWaitedMs( waitStart, std::chrono::steady_clock::now() );
         };
+        // The external dark frame that this request is for, id and digest in one read. A click has made that read already. Any other start
+        // makes it here, on the clock above and without waiting for the lock. While another thread has it, only the selection is known.
+        DynamicLookAssistSampler::RawRead ownRead;
+        std::optional<DynamicLookAssistSampler::RawRead::Use> ownUse;
+        if( !DynamicLookAssistSampler::RawRead::inUse( m_pMlvObject ) ) ownUse.emplace( ownRead.takeOrUnknown(
+            m_pMlvObject, look_assist_lifecycle::calibrationReadDelayMs( waited, waitBoundMs, false ) == 0 ) );
+        const auto *clickRead = DynamicLookAssistSampler::RawRead::inUse( m_pMlvObject );
+        const QByteArray darkFrameAtDefer = DynamicLookAssistSampler::darkFrameId( m_pMlvObject );
+        const QByteArray darkDigestAtDefer = clickRead ? clickRead->darkFrameDigest() : QByteArray();
+        ownUse.reset();
+        const QString darkSelectionAtDefer = QString::number( job.receipt.darkFrameEnabled() ) + job.receipt.darkFrameFileName();
+        const auto lookAgain = std::make_shared<bool>( false );   // the last preview found the lock taken
         const auto finished = std::make_shared<bool>( false );
         const auto previewsSeen = std::make_shared<int>( 0 );
         const auto lastPending = std::make_shared<bool>( calibrationPending );
@@ -28274,7 +28283,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
 
         auto onFrameReady = [this, receipt, anchorFrame, wbBounds, isCalibrationSettled,
                              waitGen, expectedSamplerGen, expectedClipOpenGen,
-                             manualEditSerialAtDefer, expectedAutoCorrection, darkFrameAtDefer, darkDigestAtDefer,
+                             manualEditSerialAtDefer, expectedAutoCorrection, darkFrameAtDefer, darkDigestAtDefer, darkSelectionAtDefer, lookAgain,
                              waited, waitDeadline, waitBoundMs, finished, previewsSeen, lastPending, cancelWait]()
         {
             if( *finished ) return;
@@ -28310,8 +28319,11 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 cancelWait( "preparation_ended" );
                 return;
             }
-            // One read that never waits, for the dark frame, the match and the start below. While another thread has the lock, this is
-            // one more preview that restarts nothing.
+            // The clock is asked before the read, which hashes a whole dark frame. At the limit nothing is read any more, and the timeout
+            // below answers the request.
+            if( look_assist_lifecycle::calibrationReadDelayMs( waited, waitBoundMs, false ) < 0 ) return;
+            *previewsSeen -= *lookAgain;   // the same preview once more
+            // One read that never waits, for the dark frame, the match and the start below.
             DynamicLookAssistSampler::RawRead raw;
             const bool known = raw.take( m_pMlvObject );
             if( known && !raw.sameDarkFrame( darkFrameAtDefer, darkDigestAtDefer ) )
@@ -28319,8 +28331,20 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 cancelWait( "dark_frame_changed" );
                 return;
             }
+            // Another thread has the lock. A paused clip may give no other preview than this one, so the timer of the wait looks at it
+            // again. Whatever ends the wait stops that timer.
+            *lookAgain = !known;
+            if( !known )
+            {
+                ++(*previewsSeen);
+                m_dynamicAutoCalibrationTimeoutTimer->start( qMax( 1, look_assist_lifecycle::calibrationReadDelayMs( waited, waitBoundMs, true ) ) );
+                return;
+            }
             ReceiptSettings liveCheck = *ACTIVE_RECEIPT;
-            captureReceiptControls( &liveCheck );
+            { const DynamicLookAssistSampler::RawRead::Use use( raw ); captureReceiptControls( &liveCheck ); }   // no second hash
+            if( darkFrameAtDefer == DynamicLookAssistSampler::RawRead::unknownDarkFrame()
+             && QString::number( liveCheck.darkFrameEnabled() ) + liveCheck.darkFrameFileName() != darkSelectionAtDefer )
+            { cancelWait( "dark_frame_changed" ); return; }
             llrawproc_runtime_state_t cal{};
             const auto captured = [&]() {
                 const DynamicLookAssistSampler::RawRead::Use use( raw );
@@ -28376,7 +28400,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
         m_dynamicAutoCalibrationTimeoutTimer = waitTimeoutTimer;
         connect( waitTimeoutTimer, &QTimer::timeout, this,
             [this, receipt, waitGen, expectedSamplerGen, expectedClipOpenGen,
-             manualEditSerialAtDefer, waited, waitTimeoutTimer, waitBoundMs, finished, previewsSeen, lastPending, cancelWait]()
+             manualEditSerialAtDefer, waited, waitTimeoutTimer, waitBoundMs, finished, previewsSeen, lastPending, cancelWait, lookAgain, onFrameReady]()
         {
             if( *finished ) return;
             if( m_dynamicAutoCalibrationWaitGeneration != waitGen )
@@ -28404,6 +28428,10 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 cancelWait( "manual_edit" );
                 return;
             }
+            // The preview that found the lock taken, with every question of its handler asked anew. It ends the wait, or starts this timer
+            // for the next look, or leaves it to the lines below to wait for the rest of the time or to time out.
+            if( *lookAgain ) onFrameReady();
+            if( *finished || waitTimeoutTimer->isActive() ) return;
             const qint64 waitedMs = waited();
             if( !look_assist_lifecycle::dualIsoAutoCalibrationWaitExpired( waitedMs, waitBoundMs ) )
             {
@@ -28511,7 +28539,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
 
     logInteractionEvent(
         QStringLiteral("look_assist.dynamic.sample_start"),
-        QStringLiteral("cut_in=%1 cut_out=%2 anchor=%3 exp=%4 temp=%5 tint=%6 raw_fixes_enabled=%7 inputs_sha256=%8")
+        QStringLiteral("cut_in=%1 cut_out=%2 anchor=%3 exp=%4 temp=%5 tint=%6 raw_fixes_enabled=%7 inputs_sha256=%8 "
+                       "dual_iso_mode=%9 dual_iso_interp=%10 dual_iso_alias_map=%11 dual_iso_fullres=%12")
             .arg( cutIn0 )
             .arg( cutOut0 )
             .arg( job.anchorKeyframe.frameIndex )
@@ -28519,7 +28548,9 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             .arg( job.anchorKeyframe.temperature )
             .arg( job.anchorKeyframe.tint )
             .arg( bool01( job.receipt.rawFixesEnabled() ) )
-            .arg( inputsDigest ) );
+            .arg( inputsDigest )
+            .arg( job.receipt.dualIso() ).arg( job.receipt.dualIsoInterpolation() )
+            .arg( job.receipt.dualIsoAliasMap() ).arg( job.receipt.dualIsoFrBlending() ) );
 
     const int launchExp = job.anchorKeyframe.exposure;
     const int launchTemp = job.anchorKeyframe.temperature;

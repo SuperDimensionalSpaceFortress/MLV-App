@@ -694,6 +694,192 @@ TEST(LookAssistDynamicPipeline, AWaitForTheMatchNeverRestartsWithAnotherDarkFram
     ASSERT_TRUE(restarts > 100 && changed > 100 && timeouts > 100);
 }
 
+// A paused clip: one preview before the match, and one only settled preview after it. The same steps again, with the timer of the wait, the
+// real lock and the real reads, on a clock that the test sets and that each read moves on by the time of its hash. Swept over both sides of
+// the limit: the time of the settled preview, the time at which the other thread lets go of the lock, the time of a hash, a window thread
+// that is busy across the limit (then the preview is handed over late and before the overdue timer), a cancel, and a changed dark frame.
+// No read starts at the limit or after it, no look follows a cancel, the wait always ends once, and a preview that could be read in time
+// gives its one curve.
+TEST(LookAssistDynamicPipeline, TheOnlySettledPreviewIsReadAgainUntilTheLimitAndNeverAfterIt)
+{
+    using Sampler = DynamicLookAssistSampler;
+    using namespace look_assist_lifecycle;
+    constexpr int bound = 5000, never = 1000000, step = 10;
+    RawStateOnly state;
+    mlvObject_t *clip = state.clip.get();
+    int points = 0, curves = 0, curvesAfterAMiss = 0, timeouts = 0, cancels = 0, changes = 0;
+    int lateReads = 0, looksAfterCancel = 0, lost = 0, madeUp = 0, endedWrong = 0, wrongReason = 0, tooMany = 0;
+    for (const int settled : {100, 4800, 4980, 4989, 4990, 4991, 4998, 4999, 5000, 5001})
+        for (const int release : {-1, 0, 1, 9, 10, 11, 200, never})   // after the settled preview; -1: nobody holds the lock then
+            for (const int heldFrom : {0, settled - 1})
+                for (const int hash : {0, 3, 40})
+                    for (const int busyUntil : {0, bound, bound + 1, bound + 40})   // busy from 4990 on
+                        for (const int cancelAfter : {-1, 5, 100})
+                            for (const bool changed : {false, true})
+                            {
+                                const int heldUntil = release < 0 ? -1 : release == never ? never : settled + release;
+                                const int cancelAt = cancelAfter < 0 ? never : settled + cancelAfter;
+                                state.load(1);
+                                Sampler::RawRead request;
+                                ASSERT_TRUE(request.take(clip));
+                                const QByteArray id = Sampler::darkFrameId(clip);
+                                const QByteArray digest = request.darkFrameDigest();
+                                int now = 0, looks = 0, curve = 0, curveAt = -1, misses = 0;
+                                bool finished = false, again = false, cancelled = false, timedOut = false, darkChanged = false;
+                                bool lateChange = false;
+                                int timerAt = bound;
+                                const auto waited = [&now]() -> qint64 { return now; };
+                                const auto look = [&] {   // onFrameReady
+                                    if (finished) return;
+                                    if (calibrationReadDelayMs(waited, bound, false) < 0) return;
+                                    ++looks;
+                                    lateReads += now >= bound;
+                                    looksAfterCancel += now >= cancelAt;
+                                    const bool isLate = now >= bound;
+                                    const bool isSettled = now >= settled;
+                                    const bool held = now >= heldFrom && now < heldUntil;
+                                    state.load(changed && isSettled ? 2 : 1);
+                                    if (held) pthread_mutex_lock(&clip->llrawproc_mutex);
+                                    Sampler::RawRead raw;
+                                    const bool known = raw.take(clip);
+                                    if (held) pthread_mutex_unlock(&clip->llrawproc_mutex);
+                                    if (known) now += hash;
+                                    if (known && !raw.sameDarkFrame(id, digest))
+                                    {
+                                        finished = darkChanged = true;
+                                        lateChange = isLate;
+                                        return;
+                                    }
+                                    again = !known;
+                                    if (!known)
+                                    {
+                                        ++misses;
+                                        timerAt = now + qMax(1, calibrationReadDelayMs(waited, bound, true));
+                                        return;
+                                    }
+                                    if (!isSettled) return;
+                                    if (!takeCalibrationPreview(finished, now, bound)) return;
+                                    ++curve;
+                                    curveAt = now;
+                                };
+                                const int previews[] = {20, settled};
+                                int next = 0;
+                                for (int turns = 0; !finished && turns < 3000; ++turns)
+                                {
+                                    const int previewAt = next < 2 ? previews[next] : 2 * never;
+                                    int due = qMin(qMin(previewAt, timerAt), cancelAt);
+                                    if (busyUntil && due >= 4990 && due < busyUntil) due = busyUntil;
+                                    now = qMax(now, due);
+                                    if (cancelAt <= now) { finished = cancelled = true; break; }   // it stops the timer
+                                    if (previewAt <= now) { ++next; look(); continue; }
+                                    timerAt = 2 * never;
+                                    if (again) look();
+                                    if (finished || timerAt < 2 * never) continue;
+                                    if (!dualIsoAutoCalibrationWaitExpired(now, bound)) timerAt = now + qMax(1, bound - now);
+                                    else finished = timedOut = true;
+                                }
+                                ++points;
+                                endedWrong += curve + cancelled + timedOut + darkChanged != 1;
+                                wrongReason += lateChange;
+                                madeUp += curve && (curveAt >= bound || curveAt >= cancelAt + hash || changed || heldUntil == never);
+                                tooMany += looks > (bound - settled) / step + (settled - 20) / step + 6;
+                                // The first look that finds the lock free. With a busy thread its time is not known this exactly.
+                                int first = settled;
+                                while (first < heldUntil && first < bound) first += step;
+                                if (!busyUntil && !changed)
+                                {
+                                    const bool inTime = first < bound && first + hash < bound && first < cancelAt;
+                                    lost += inTime && !curve;
+                                    madeUp += !inTime && curve;
+                                }
+                                curves += curve;
+                                curvesAfterAMiss += curve && misses;
+                                cancels += cancelled;
+                                timeouts += timedOut;
+                                changes += darkChanged;
+                            }
+    ASSERT_EQ(10 * 8 * 2 * 3 * 4 * 3 * 2, points);
+    ASSERT_EQ(0, lateReads);
+    ASSERT_EQ(0, wrongReason);
+    ASSERT_EQ(0, lost);
+    ASSERT_EQ(0, madeUp);
+    ASSERT_EQ(0, looksAfterCancel);
+    ASSERT_EQ(0, endedWrong);
+    ASSERT_EQ(0, tooMany);
+    ASSERT_TRUE(curves > 100 && curvesAfterAMiss > 100 && timeouts > 100 && cancels > 100 && changes > 100);
+
+    // The decision alone, for every millisecond around the limit and for limits down to none: a look again never comes after the limit.
+    for (const int limit : {0, 1, 5, 10, 11, 5000})
+        for (int at = qMax(0, limit - 30); at <= limit + 30; ++at)
+        {
+            const auto clock = [at]() -> qint64 { return at; };
+            const int read = calibrationReadDelayMs(clock, limit, false), later = calibrationReadDelayMs(clock, limit, true);
+            ASSERT_EQ(at < limit ? 0 : -1, read);
+            ASSERT_TRUE(at < limit ? later >= 1 && later <= step && at + later <= limit : later == -1);
+        }
+}
+
+// A start that is not a click, while another thread holds the lock from before it. The request reads its dark frame without waiting: it is
+// not known then, and a later read cannot find it changed (the window compares the selection of the file instead). With no time left the
+// lock is not even tried.
+TEST(LookAssistDynamicPipeline, AStartThatIsNoClickNeverWaitsForTheRawState)
+{
+    using Sampler = DynamicLookAssistSampler;
+    RawStateOnly state;
+    mlvObject_t *clip = state.clip.get();
+    state.load(3);
+    const QByteArray plain = Sampler::darkFrameId(clip);
+    struct Request { QByteArray id, digest; };
+    const auto request = [&](bool mayRead) {   // the lines of the window
+        Sampler::RawRead own;
+        const Sampler::RawRead::Use use(own.takeOrUnknown(clip, mayRead));
+        const QByteArray id = Sampler::darkFrameId(clip);
+        const auto *read = Sampler::RawRead::inUse(clip);
+        return Request{id, read ? read->darkFrameDigest() : QByteArray()};
+    };
+
+    // When a read waits for the lock, nobody tells the holder to let go, and it does so after 3000 ms.
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool held = false, release = false, waitedFor = false;
+    std::thread holder([&] {
+        pthread_mutex_lock(&clip->llrawproc_mutex);
+        std::unique_lock<std::mutex> lock(mutex);
+        held = true;
+        changed.notify_all();
+        waitedFor = !changed.wait_for(lock, std::chrono::milliseconds(3000), [&] { return release; });
+        pthread_mutex_unlock(&clip->llrawproc_mutex);
+    });
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait(lock, [&] { return held; });
+    }
+    const Request refused = request(true);
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        release = true;
+    }
+    changed.notify_all();
+    holder.join();
+    ASSERT_FALSE(waitedFor);
+    ASSERT_TRUE(refused.id == Sampler::RawRead::unknownDarkFrame() && refused.digest.isEmpty());
+
+    // Free again: known, id and digest. With no time left: not known, although the lock is free.
+    const Request known = request(true), late = request(false);
+    ASSERT_TRUE(known.id == plain && !known.digest.isEmpty());
+    ASSERT_TRUE(late.id == Sampler::RawRead::unknownDarkFrame() && late.digest.isEmpty());
+    ASSERT_TRUE(Sampler::RawRead::inUse(clip) == nullptr && Sampler::darkFrameId(clip) == plain);
+    for (const uint16_t value : {0, 3, 4})
+    {
+        state.load(value);
+        Sampler::RawRead later;
+        ASSERT_TRUE(later.take(clip));
+        ASSERT_TRUE(Sampler::darkFrameId(clip) != Sampler::RawRead::unknownDarkFrame());
+        ASSERT_TRUE(later.sameDarkFrame(refused.id, refused.digest));
+        ASSERT_EQ(value == 3, later.sameDarkFrame(known.id, known.digest));
+    }
+}
+
 // The credit of the private solve and the match that it is for come from one read under the lock. While another thread holds that lock,
 // for example half way through writing a match, there is no credit and no wait.
 TEST(LookAssistDynamicPipeline, ThePrivateSolveGetsNoCreditWhileAnotherThreadHoldsTheRawState)

@@ -447,17 +447,77 @@ class DynamicCompletionTests(unittest.TestCase):
                     self.assertIsNotNone(refused(sampled, self._play_of(*sampled), *stop, shown, play))
         self.assertEqual(len(choices), accepted)
 
-    def test_a_sample_with_no_selection_shown_before_it_takes_the_next_one(self):
-        analysis = line("09.000", "0x1", "look_assist.setSliders.frame_ready_apply", "analysis_frame=0")
+    # An analysis forgets the selection shown before it. A smoke run writes its selection after the look has settled, so after the sample.
+    analysis = line("09.000", "0x1", "look_assist.setSliders.frame_ready_apply", "analysis_frame=0")
+    analysed = line("09.050", "0x1", "look_assist.apply.result", result())
+
+    def test_a_sample_with_no_selection_shown_before_it_is_not_bound_by_the_next_one(self):
         hq, fast = (1, 0, 0, 1), (2, 0, 0, 1)
-        sampled = analysis, self.start, self.done, self.refresh
+        sampled = self.analysis, self.start, self.done, self.refresh
 
         def refused(*events):
             return compare.dynamic_replay(compare.parse_log(self.trace(*sampled, *events)), "arm")[1]
 
         for chosen in (hq, fast):
-            self.assertIsNone(refused(self._shown(*chosen), self._play_of(*chosen)))
-        self.assertIn("the Dual ISO selection changed at line", refused(self._shown(*hq), self._shown(*fast), self._play_of(*fast)))
+            self.assertIn("no Dual ISO selection is known for the sample", refused(self._shown(*chosen), self._play_of(*chosen)) or "")
+        self.assertIn("no Dual ISO selection is known for the sample",
+                      refused(self._shown(*hq), self._shown(*fast), self._play_of(*fast)) or "")
+
+    def _recorded(self, *chosen):
+        """The request of a sample that records its own Dual ISO selection."""
+        return self.start + " " + self._selection(*chosen)
+
+    def test_a_selection_first_shown_after_the_sample_never_gives_identical(self):
+        # Both literal inputs of the review of 2316e99f, Fast and Off, and HQ: Play agrees with the late row and repeats the binding.
+        for chosen in ((2, 0, 0, 1), (0, 0, 0, 1), (1, 0, 0, 1)):
+            with self.subTest(chosen=chosen):
+                log = self.trace(self.analysis, self.analysed, self.start, self.done, self.refresh, self._shown(*chosen), self._play_of(*chosen))
+                report = compare.run(log, log, require_dynamic=True)
+                self.assertNotEqual("identical", report["verdict"])
+                self.assertTrue(any("no Dual ISO selection is known for the sample" in text for text in report["failures"]), report["failures"])
+
+    def test_the_selection_recorded_with_the_sample_decides_for_every_pair(self):
+        # Every pair of a recorded and a shown selection, in the order of a real smoke run. Only the recorded one may play.
+        choices = list(itertools.product(range(3), (0, 1), (0, 1), (0, 1)))
+        accepted = 0
+        for sampled, shown in itertools.product(choices, choices):
+            chain = self._recorded(*sampled), self.done, self.refresh
+            late = self.trace(self.analysis, self.analysed, *chain, self._shown(*shown), self._play_of(*shown))
+            # The same with the row before the sample only: a change that no row shows, but that the request records.
+            early = self.trace(self.analysis, self.analysed, self._shown(*shown), *chain, self._play_of(*shown))
+            with self.subTest(sampled=sampled, shown=shown):
+                for log in (late, early):
+                    failure = compare.dynamic_replay(compare.parse_log(log), "arm")[1]
+                    self.assertEqual(sampled == shown, failure is None, failure)
+                    accepted += failure is None
+        self.assertEqual(2 * len(choices), accepted)
+        healthy = self.trace(self.analysis, self.analysed, self._recorded(1, 0, 0, 1), self.done, self.refresh, self._shown(1, 0, 0, 1), self.play)
+        report = compare.run(healthy, healthy, require_dynamic=True)
+        self.assertEqual(("identical", []), (report["verdict"], report["failures"]))
+
+    def test_a_partial_or_invalid_recorded_selection_is_refused(self):
+        tokens = self._selection(1, 0, 0, 1).split()
+        for at, token in enumerate(tokens):
+            name = token.split("=")[0]
+            for text in ("", name + "=", name + "=3", name + "=-1", name + "=01", name + "=x", token + " " + token):
+                with self.subTest(field=name, text=text):
+                    request = self.start + " " + " ".join(tokens[:at] + [text] * bool(text) + tokens[at + 1:])
+                    self.assertTrue(self._failures(request, self.done, self.refresh, self._shown(1, 0, 0, 1), self.play))
+
+    def test_the_player_records_the_selection_that_it_samples(self):
+        with open(os.path.join(_ROOT, "platform", "qt", "MainWindow.cpp"), encoding="utf-8") as stream:
+            source = " ".join(stream.read().split())
+        record = source.split('QStringLiteral("look_assist.dynamic.sample_start"),', 1)[1].split("const int launchExp", 1)[0]
+        self.assertIn('"dual_iso_mode=%9 dual_iso_interp=%10 dual_iso_alias_map=%11 dual_iso_fullres=%12")', record)
+        self.assertTrue(record.strip().endswith(
+            ".arg( inputsDigest ) .arg( job.receipt.dualIso() ).arg( job.receipt.dualIsoInterpolation() ) "
+            ".arg( job.receipt.dualIsoAliasMap() ).arg( job.receipt.dualIsoFrBlending() ) );"), record)
+        self.assertEqual(12, record.count(".arg("))
+        # The same controls that gui_smoke.visual_state writes, copied to the receipt of the job before the sample.
+        controls = source.split("void MainWindow::captureReceiptControls( ReceiptSettings *receipt )", 1)[1][:12000]
+        for setter, control in (("DualIso", "DualIso"), ("DualIsoInterpolation", "DualIsoInterpolation"),
+                                ("DualIsoAliasMap", "DualIsoAliasMap"), ("DualIsoFrBlending", "DualIsoFullresBlending")):
+            self.assertIn(f"receipt->set{setter}( toolButton{control}CurrentIndex() );", controls)
 
     def test_alias_controls_follow_the_scale_at_each_play(self):
         good = self.trace(self.start, self.done, self.refresh, self.play)

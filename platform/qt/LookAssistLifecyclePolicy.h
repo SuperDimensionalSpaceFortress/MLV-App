@@ -451,6 +451,16 @@ inline int calibrationWaitLeftMs( qint64 waitedMs, int boundMs )
     return static_cast<int>( qBound( qint64( 0 ), boundMs - waitedMs, qint64( boundMs ) ) );
 }
 
+// When that wait may read the RAW state, on the clock's answer at this moment. 0: now. Below 0: never again, the limit is here and the
+// timeout answers. Above 0: another thread had the lock ("missed"), so ask again after that many milliseconds. That ends at the limit at
+// the latest, and the question asked there says never again.
+template<class Clock> int calibrationReadDelayMs( const Clock &waited, int boundMs, bool missed )
+{
+    const int leftMs = calibrationWaitLeftMs( waited(), boundMs );
+    if( leftMs <= 0 ) return -1;
+    return missed ? qMin( 10, leftMs ) : 0;
+}
+
 // A refresh that may only start for so long, looked at in its callback and in each retry. Until it draws it has marked nothing, so
 // one that is dropped takes nothing away from a refresh that someone else asked for.
 enum class RefreshStep { Drop, Wait, Draw };

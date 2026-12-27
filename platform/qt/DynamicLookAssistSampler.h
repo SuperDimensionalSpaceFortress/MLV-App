@@ -140,10 +140,22 @@ public:
             m_clip = clip;
             return true;
         }
+        // take(), for a request that goes on without it: while another thread has the lock, or when there is no time left to read, the
+        // dark frame of the clip is "not known". While this read is in use, darkFrameId() does not wait for the lock either.
+        const RawRead &takeOrUnknown( mlvObject_t *clip, bool mayRead )
+        {
+            if( mayRead && take( clip ) ) return *this;
+            m_clip = clip;
+            m_darkFrame = unknownDarkFrame();
+            m_darkFrameDigest = QByteArray();
+            return *this;
+        }
+        static QByteArray unknownDarkFrame() { return QByteArrayLiteral( "?" ); }
         const llrawproc_runtime_state_t &state() const { return m_state; }
-        // Whether this read has the same external dark frame as an earlier one. The digest was not known when it is empty.
+        // Whether this read has the same external dark frame as an earlier one. The digest was not known when it is empty. One that was not
+        // known at all cannot differ: its owner compares the selection of the file instead.
         bool sameDarkFrame( const QByteArray &id, const QByteArray &digest ) const
-        { return m_darkFrame == id && ( digest.isEmpty() || m_darkFrameDigest == digest ); }
+        { return id == unknownDarkFrame() || ( m_darkFrame == id && ( digest.isEmpty() || m_darkFrameDigest == digest ) ); }
         const QByteArray &darkFrameDigest() const { return m_darkFrameDigest; }
         // take(), and the Dual ISO match is still the given one.
         bool takeUnchanged( mlvObject_t *clip, const llrawproc_runtime_state_t &before )
