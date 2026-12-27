@@ -525,12 +525,12 @@ DWORD WINAPI tellWhenPaused(void *)
         add_mlv_cache_thread(video);
         t_failing_call = NoCall;
         const int count = mlvCacheWorkerCount(video);
-        // A start that never made the call (a clip that takes no thread, a wrap that is not linked) can leave 0 and 0 as well.
-        if (t_refused != 1) endProcess(SeamFailed, "failing_call=" + std::to_string(call) + " was not made once: refused=" + std::to_string(t_refused));
         if (t_started != 0 || count != 0)
         {
             endProcess(NotKept, "failing_call=" + std::to_string(call) + " started=" + std::to_string(t_started) + " count=" + std::to_string(count));
         }
+        // A start that never made the call (a clip that takes no thread, a wrap that is not linked) can leave 0 and 0 as well.
+        if (t_refused != 1) endProcess(SeamFailed, "failing_call=" + std::to_string(call) + " was not made once: refused=" + std::to_string(t_refused));
         disableMlvCaching(video);
         freeMlvObject(video);
     }
