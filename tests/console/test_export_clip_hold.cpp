@@ -14,11 +14,15 @@
 #include <QEvent>
 #include <QEventLoop>
 #include <QFile>
+#include <QFileOpenEvent>
 #include <QMetaObject>
 #include <QObject>
+#include <QProcess>
 #include <QRegularExpression>
 #include <QSemaphore>
+#include <QStandardPaths>
 #include <QString>
+#include <QStringList>
 #include <QTemporaryDir>
 #include <QTextStream>
 #include <QTimer>
@@ -55,6 +59,16 @@ QString functionBody( const QString &source, const char *signature )
     if( at < 0 ) return QString();
     const int end = source.indexOf( QStringLiteral( "\n}\n" ), at );
     return end > at ? source.mid( at, end - at ) : QString();
+}
+
+// The class of ExportClipHold.h whose definition starts at the text, with its closing brace at column 0.
+QString classText( const char *start )
+{
+    const QString end = QStringLiteral( "\n};\n" );
+    const QString source = readSource( "platform/qt/ExportClipHold.h" );
+    const int from = source.indexOf( QString::fromLatin1( start ) );
+    const int to = from < 0 ? -1 : source.indexOf( end, from );
+    return to > from ? source.mid( from, to - from ) + end : QString();
 }
 
 bool pumpEventsUntil( const std::function<bool()> &done, int timeoutMs )
@@ -1114,45 +1128,33 @@ TEST(ExportClipHold, ABatchWithAFailedJobNeverSaysReady)
     }
 }
 
-#if QT_VERSION >= QT_VERSION_CHECK( 6, 0, 0 )   // only Qt 6 can copy an event (look_assist_pump::heldCopy)
 namespace
 {
 
-// A request to open something, as the system posts it. It carries a number and nothing else.
-class OpenRequest : public QEvent
-{
-public:
-    static QEvent::Type kind()
-    {
-        static const QEvent::Type type = static_cast<QEvent::Type>( QEvent::registerEventType() );
-        return type;
-    }
-    explicit OpenRequest( int theNumber ) : QEvent( kind() ), number( theNumber ) {}
-    OpenRequest *clone() const override { return new OpenRequest( *this ); }
-    const int number;
-};
-
 enum class OnArrival
 {
-    Waits,        // MainWindow::event: a copy waits in the pump and is posted again
+    Waits,        // MainWindow::event: its file name waits and a new request is posted
     IsDropped,    // control: what an export did to it up to e59b8a90
     IsReposted    // control: posted again at once, so it comes back while the export is still open
 };
 
-// MainWindow::event for an open request, with the real pump, copy and event loop. It is a model: the real one needs the window.
-// EveryPathToTheClipWaitsForTheExport reads the same guard and hold from the source.
+// MainWindow::event for an open request, with the real pump, the real requests and their queue, and the real event loop. It is a
+// model: the real one needs the window. EveryPathToTheClipWaitsForTheExport reads the same steps from the source.
 class OpenRequestModel : public QObject
 {
 public:
     static constexpr int kLoopStopsAt = 50;   // bounds the control that loops
 
-    OpenRequestModel( AnalysisPump &pump, const bool &exportInProgress, OnArrival onArrival )
-        : m_pump( pump ), m_exportInProgress( exportInProgress ), m_onArrival( onArrival ) {}
+    OpenRequestModel( AnalysisPump &pump, const bool &exportInProgress, OnArrival onArrival = OnArrival::Waits )
+        : m_pump( pump ), m_exportInProgress( exportInProgress ), m_onArrival( onArrival ),
+          m_requests( [this]( QEvent *request ) { QCoreApplication::postEvent( this, request ); } ) {}
 
     int arrivals = 0;
-    std::vector<int> opened;
+    QStringList opened;
+    QStringList steps;                                       // "a(" when the handling of a starts and "a)" when it has ended
+    std::function<bool( const QString & )> handler;          // what the opening does; false is an early return
 
-    void request( int number ) { QCoreApplication::postEvent( this, new OpenRequest( number ) ); }
+    void request( const QString &fileName ) { QCoreApplication::postEvent( this, new QFileOpenEvent( fileName ) ); }
     // Delivers until that many requests have arrived, and then whatever is still posted.
     bool deliver( int expectedArrivals )
     {
@@ -1165,24 +1167,48 @@ public:
 protected:
     bool event( QEvent *event ) override
     {
-        if( event->type() != OpenRequest::kind() ) return QObject::event( event );
+        if( event->type() != QEvent::FileOpen ) return QObject::event( event );
         ++arrivals;
-        if( m_exportInProgress || m_pump.clipIsHeld() )
-        {
-            if( m_onArrival == OnArrival::IsDropped || arrivals >= kLoopStopsAt ) return true;
-            QEvent *const heldOpen = look_assist_pump::heldCopy( event );
-            if( heldOpen && m_onArrival == OnArrival::IsReposted ) QCoreApplication::postEvent( this, heldOpen );
-            else if( heldOpen ) m_pump.hold( [this, heldOpen]() { QCoreApplication::postEvent( this, heldOpen ); } );
-            return true;
-        }
-        opened.push_back( static_cast<OpenRequest *>( event )->number );
-        return true;
+        try { return open( static_cast<QFileOpenEvent *>( event ) ); }
+        catch( const std::runtime_error & ) { return true; }   // the handler's own; Qt's event loop must not meet it
     }
 
 private:
+    bool open( const QFileOpenEvent *openEvent )
+    {
+        const QString fileName = openEvent->file();
+        if( m_exportInProgress || m_pump.clipIsHeld() )
+        {
+            if( m_onArrival == OnArrival::IsDropped || arrivals >= kLoopStopsAt ) return true;
+            if( m_onArrival == OnArrival::IsReposted )
+            {
+                request( fileName );
+                return true;
+            }
+            m_requests.wait( openEvent );
+            m_pump.hold( [this]() { m_requests.postNext(); } );
+            return true;
+        }
+        const export_clip_hold::OpenRequests::Turn turn( m_requests, openEvent );
+        if( !turn.granted() ) return true;
+        opened << fileName;
+        const Step step( steps, fileName );
+        if( handler && !handler( fileName ) ) return false;
+        return true;
+    }
+
+    struct Step
+    {
+        Step( QStringList &theSteps, const QString &fileName ) : steps( theSteps ), name( fileName ) { steps << name + QLatin1Char( '(' ); }
+        ~Step() { steps << name + QLatin1Char( ')' ); }
+        QStringList &steps;
+        const QString name;
+    };
+
     AnalysisPump &m_pump;
     const bool &m_exportInProgress;
     const OnArrival m_onArrival;
+    export_clip_hold::OpenRequests m_requests;
 };
 
 // One export of either kind. A dialog sets the flag and the pump's hold, a batch only the flag.
@@ -1214,10 +1240,10 @@ bool openRequestsWaitForTheExport( ExportKind kind, OnArrival onArrival )
     bool exportInProgress = false;
     OpenRequestModel window( pump, exportInProgress, onArrival );
     OpenExport openExport( pump, exportInProgress, kind );
-    window.request( 1 );
-    window.request( 2 );
+    window.request( QStringLiteral( "a" ) );
+    window.request( QStringLiteral( "b" ) );
     window.deliver( 2 );
-    window.request( 3 );
+    window.request( QStringLiteral( "c" ) );
     window.deliver( 3 );
     const int openedDuring = static_cast<int>( window.opened.size() );
     const int arrivedDuring = window.arrivals;
@@ -1226,7 +1252,7 @@ bool openRequestsWaitForTheExport( ExportKind kind, OnArrival onArrival )
     std::printf( "[open-request] export=%s arrival=%d opened_during=%d arrived_during=%d arrived=%d opened=%d\n",
                  kind == ExportKind::Dialog ? "single-frame" : "batch", static_cast<int>( onArrival ), openedDuring, arrivedDuring,
                  window.arrivals, static_cast<int>( window.opened.size() ) );
-    return openedDuring == 0 && arrivedDuring == 3 && window.arrivals == 6 && window.opened == std::vector<int>{ 1, 2, 3 }
+    return openedDuring == 0 && arrivedDuring == 3 && window.arrivals == 6 && window.opened.join( QLatin1Char( ' ' ) ) == QStringLiteral( "a b c" )
            && pump.releaseExternalHold().isEmpty();
 }
 
@@ -1252,9 +1278,9 @@ TEST(ExportClipHold, AnOpenRequestThatComesBackIntoAnotherExportOpensOnce)
             AnalysisWorker worker;
             AnalysisPump pump;
             bool exportInProgress = false;
-            OpenRequestModel window( pump, exportInProgress, OnArrival::Waits );
+            OpenRequestModel window( pump, exportInProgress );
             pump.beginSession( &worker );
-            window.request( 1 );
+            window.request( QStringLiteral( "a" ) );
             ASSERT_TRUE( window.deliver( 1 ) );
             export_clip_hold::runHeld( pump.endSession() );   // posted again, and an export opens before it is delivered
             OpenExport firstExport( pump, exportInProgress, first );
@@ -1262,18 +1288,210 @@ TEST(ExportClipHold, AnOpenRequestThatComesBackIntoAnotherExportOpensOnce)
             firstExport.end();
             OpenExport secondExport( pump, exportInProgress, second );
             ASSERT_TRUE( window.deliver( 3 ) );
-            window.request( 2 );
+            window.request( QStringLiteral( "b" ) );
             ASSERT_TRUE( window.deliver( 4 ) );
-            ASSERT_TRUE( window.opened.empty() );
+            ASSERT_TRUE( window.opened.isEmpty() );
             ASSERT_EQ( 4, window.arrivals );
             secondExport.end();
             ASSERT_TRUE( window.deliver( 6 ) );
             ASSERT_EQ( 6, window.arrivals );
-            ASSERT_TRUE( ( window.opened == std::vector<int>{ 1, 2 } ) );
+            ASSERT_TRUE( window.opened.join( QLatin1Char( ' ' ) ) == QStringLiteral( "a b" ) );
             ASSERT_TRUE( pump.releaseExternalHold().isEmpty() );
         }
 }
-#endif
+
+// r24 (sol key on f0d1601d, point 1): only the file name waits, and the request that comes back is a new one made from it. That is
+// the one way in Qt 5 and in Qt 6, so this row runs what a Qt 5 build does.
+TEST(ExportClipHold, AnOpenRequestIsMadeAgainFromItsFileName)
+{
+    const QStringList names{ QStringLiteral( "a" ), QStringLiteral( "a b" ), QStringLiteral( "\u00e4" ), QStringLiteral( "a%20b" ) };
+    const int count = static_cast<int>( names.size() );
+    for( const ExportKind kind : { ExportKind::Dialog, ExportKind::Batch } )
+    {
+        AnalysisPump pump;
+        bool exportInProgress = false;
+        OpenRequestModel window( pump, exportInProgress );
+        OpenExport openExport( pump, exportInProgress, kind );
+        for( const QString &name : names ) window.request( name );
+        ASSERT_TRUE( window.deliver( count ) );   // here the first requests end, and Qt destroys them
+        ASSERT_TRUE( window.opened.isEmpty() );
+        openExport.end();
+        window.deliver( 2 * count );
+        std::printf( "[open-request] names sent=%d opened=%d equal=%d\n", count, static_cast<int>( window.opened.size() ),
+                     window.opened == names ? 1 : 0 );
+        ASSERT_TRUE( window.opened == names );
+        ASSERT_EQ( 2 * count, window.arrivals );
+    }
+}
+
+namespace
+{
+
+// Where the requests b and c come from while a, which waited for the export, is still to be handled or is being handled.
+enum class NextArrive
+{
+    DuringTheExport,
+    InItsDialog,       // the event loop of a dialog that the handling of a shows
+    InItsAnalysis      // the pump of an analysis that the handling of a starts
+};
+
+enum class FirstEnds
+{
+    Normally,
+    ByAnEarlyReturn,
+    ByAnException
+};
+
+// A dialog of the app, such as the one for a missing file: an event loop inside the handling. It delivers what is posted.
+void showDialog()
+{
+    QEventLoop dialog;
+    QTimer::singleShot( 20, &dialog, &QEventLoop::quit );
+    dialog.exec();
+}
+
+// The order in which the handling of a, b and c starts and ends.
+QString openRequestSteps( ExportKind kind, NextArrive arrive, FirstEnds firstEnds )
+{
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    bool exportInProgress = false;
+    OpenRequestModel window( pump, exportInProgress );
+    const auto requestTheNext = [&window]()
+    {
+        window.request( QStringLiteral( "b" ) );
+        window.request( QStringLiteral( "c" ) );
+    };
+    window.handler = [&]( const QString &fileName )
+    {
+        const bool isFirst = fileName == QStringLiteral( "a" );
+        if( isFirst && arrive == NextArrive::InItsDialog ) requestTheNext();
+        if( isFirst && arrive == NextArrive::InItsAnalysis )
+        {
+            pump.beginSession( &worker );
+            requestTheNext();
+            showDialog();
+            export_clip_hold::runHeld( pump.endSession() );
+        }
+        showDialog();
+        if( isFirst && firstEnds == FirstEnds::ByAnException ) throw std::runtime_error( "the load failed" );
+        return !isFirst || firstEnds == FirstEnds::Normally;
+    };
+    OpenExport openExport( pump, exportInProgress, kind );
+    window.request( QStringLiteral( "a" ) );
+    if( arrive == NextArrive::DuringTheExport ) requestTheNext();
+    window.deliver( arrive == NextArrive::DuringTheExport ? 3 : 1 );
+    openExport.end();
+    window.deliver( 6 );   // each of the three arrives twice: it waits once
+    const QString steps = window.steps.join( QLatin1Char( ' ' ) );
+    std::printf( "[open-request] export=%s next=%d first_ends=%d arrived=%d steps=%s\n", kind == ExportKind::Dialog ? "single-frame" : "batch",
+                 static_cast<int>( arrive ), static_cast<int>( firstEnds ), window.arrivals, qPrintable( steps ) );
+    return steps;
+}
+
+int wrongOpenRequestOrders( FirstEnds firstEnds )
+{
+    int wrong = 0;
+    for( const ExportKind kind : { ExportKind::Dialog, ExportKind::Batch } )
+        for( const NextArrive arrive : { NextArrive::DuringTheExport, NextArrive::InItsDialog, NextArrive::InItsAnalysis } )
+            if( openRequestSteps( kind, arrive, firstEnds ) != QStringLiteral( "a( a) b( b) c( c)" ) ) ++wrong;
+    return wrong;
+}
+
+} // namespace
+
+// r24 (sol key on f0d1601d, point 3): a session load shows dialogs, and their event loop delivers the next request. That one starts
+// only after the load has ended, whenever it came, so the clips of two sessions cannot mix. Each one runs once, in order.
+TEST(ExportClipHold, AnOpenRequestStartsOnlyAfterTheEarlierOneHasEnded)
+{
+    ASSERT_EQ( 0, wrongOpenRequestOrders( FirstEnds::Normally ) );
+}
+
+TEST(ExportClipHold, AnOpenRequestThatEndsEarlyLetsTheNextOneRun)
+{
+    ASSERT_EQ( 0, wrongOpenRequestOrders( FirstEnds::ByAnEarlyReturn ) );
+    ASSERT_EQ( 0, wrongOpenRequestOrders( FirstEnds::ByAnException ) );
+}
+
+// r24: the turn of a request comes while an analysis has the clip. It waits again, keeps its place before c, and opens once.
+TEST(ExportClipHold, AnOpenRequestWhoseTurnComesDuringAnAnalysisWaitsAgain)
+{
+    for( const ExportKind kind : { ExportKind::Dialog, ExportKind::Batch } )
+    {
+        AnalysisWorker worker;
+        AnalysisPump pump;
+        bool exportInProgress = false;
+        OpenRequestModel window( pump, exportInProgress );
+        window.handler = [&]( const QString &fileName )
+        {
+            showDialog();
+            if( fileName == QStringLiteral( "a" ) ) pump.beginSession( &worker );   // still open when a has ended
+            return true;
+        };
+        OpenExport openExport( pump, exportInProgress, kind );
+        for( const char *name : { "a", "b", "c" } ) window.request( QString::fromLatin1( name ) );
+        ASSERT_TRUE( window.deliver( 3 ) );
+        openExport.end();
+        window.deliver( 5 );   // a, and b into the analysis
+        const QString during = window.steps.join( QLatin1Char( ' ' ) );
+        const bool sessionWasOpen = pump.sessionOpen();
+        export_clip_hold::runHeld( pump.endSession() );
+        window.deliver( 7 );   // b, then c
+        const QString after = window.steps.join( QLatin1Char( ' ' ) );
+        std::printf( "[open-request] turn in an analysis: export=%s during=%s after=%s arrived=%d\n",
+                     kind == ExportKind::Dialog ? "single-frame" : "batch", qPrintable( during ), qPrintable( after ), window.arrivals );
+        ASSERT_TRUE( sessionWasOpen );
+        ASSERT_TRUE( during == QStringLiteral( "a( a)" ) );
+        ASSERT_TRUE( after == QStringLiteral( "a( a) b( b) c( c)" ) );
+        ASSERT_EQ( 7, window.arrivals );
+        ASSERT_TRUE( pump.releaseExternalHold().isEmpty() );
+    }
+}
+
+// r24 (sol key on f0d1601d, point 2): the text of the abort helper goes through the compiler as C++11 and C++14, which MLVApp.pro
+// gives to Qt 5 kits, and as C++17. A small stand-in takes the place of QVector. The line that the key refused is the check that
+// this row can fail: it passes only as C++17.
+TEST(ExportClipHold, TheAbortHelperCompilesAsCpp14)
+{
+    const QString name = QStringLiteral( "g++" );
+    QString compiler = QStandardPaths::findExecutable( name );
+    if( compiler.isEmpty() ) compiler = QStandardPaths::findExecutable( name, { QStringLiteral( "C:/Qt/Tools/mingw1310_64/bin" ) } );
+    if( compiler.isEmpty() ) SKIP_TEST( "no g++ on this host" );
+    QTemporaryDir folder;
+    ASSERT_TRUE( folder.isValid() );
+    const auto compiles = [&]( const QString &helper, const char *standard )
+    {
+        const QString path = folder.filePath( QStringLiteral( "helper.cpp" ) );
+        QFile file( path );
+        if( !file.open( QIODevice::WriteOnly | QIODevice::Truncate ) ) return false;
+        file.write( "#include <memory>\n#include <utility>\n#include <vector>\n"
+                    "template <typename T> class QVector : public std::vector<T> {};\n" );
+        file.write( helper.toUtf8() );
+        file.write( "struct Receipt {};\n"
+                    "void abortTwice( QVector<Receipt *> &queue )\n"
+                    "{ AbandonedJobs<Receipt> jobs; jobs.take( queue ); jobs.take( queue ); jobs.destroy(); }\n" );
+        file.close();
+        QProcess process;
+        process.setProcessChannelMode( QProcess::MergedChannels );
+        process.start( compiler, { QStringLiteral( "-fsyntax-only" ), QStringLiteral( "-pedantic-errors" ),
+                                   QStringLiteral( "-std=%1" ).arg( QString::fromLatin1( standard ) ), path } );
+        const bool ended = process.waitForFinished( 60000 );
+        const bool passed = ended && process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0;
+        std::printf( "[abort-helper] %s ended=%d passed=%d %s\n", standard, ended ? 1 : 0, passed ? 1 : 0,
+                     qPrintable( QString::fromLocal8Bit( process.readAll() ).section( QStringLiteral( "error:" ), 1, 1 ).section( QLatin1Char( '\n' ), 0, 0 ) ) );
+        return passed;
+    };
+    const QString helper = classText( "template <typename Job>\nclass AbandonedJobs\n" );
+    ASSERT_TRUE( !helper.isEmpty() );
+    ASSERT_TRUE( compiles( helper, "c++17" ) );
+    ASSERT_TRUE( compiles( helper, "c++14" ) );
+    ASSERT_TRUE( compiles( helper, "c++11" ) );
+    const QString refused = QString( helper ).replace( QStringLiteral( "for( Job *job : jobs )" ),
+                                                       QStringLiteral( "for( Job *job : std::as_const( queue ) )" ) );
+    ASSERT_TRUE( refused != helper );
+    ASSERT_TRUE( compiles( refused, "c++17" ) );
+    ASSERT_FALSE( compiles( refused, "c++14" ) );
+}
 
 // ---- From here on the tests read source text only: they show that MainWindow and the dialog use the code tested above. ----
 
@@ -1373,9 +1591,9 @@ TEST(ExportClipHoldWiring, EveryPathToTheClipWaitsForTheExport)
         { "void MainWindow::postPlaybackReconWarm(", "if( m_exportInProgress || m_lookAssistPump.pumping() )\n    {\n"
           "        m_lookAssistPump.hold( [this, clipGeneration]() { postPlaybackReconWarm( clipGeneration ); } );", 1 },
         { "void MainWindow::scheduleClipReopenRetry(", "const bool clipHeld = m_exportInProgress", 1 },
-        // r21 (sol key, point 6): the copy of an open request goes to the pump and is posted again from there, nowhere else.
-        { "bool MainWindow::event(",
-          "if( heldOpen ) m_lookAssistPump.hold( [this, heldOpen]() { QCoreApplication::postEvent( this, heldOpen ); } );", 1 },
+        // r23: the file name of an open request waits, and the pump hands back the word to post the next one.
+        { "bool MainWindow::event(", "m_openRequests.wait( openEvent );\n"
+          "            m_lookAssistPump.hold( [this]() { m_openRequests.postNext(); } );\n            return true;", 1 },
     };
     for( const Site &site : sites )
     {
@@ -1384,11 +1602,18 @@ TEST(ExportClipHoldWiring, EveryPathToTheClipWaitsForTheExport)
         ASSERT_TRUE( !body.isEmpty() );
         ASSERT_EQ( site.count, static_cast<int>( body.count( QString::fromLatin1( site.guard ) ) ) );
     }
-    // Nothing before the guard of an open request returns or opens anything.
+    // Nothing before the guard of an open request returns or opens anything. r23: its turn is the next question, and the turn lasts
+    // as long as the block that opens the file.
     const QString open = codeOnly( functionBody( source, "bool MainWindow::event(" ) );
     ASSERT_TRUE( open.startsWith( QStringLiteral( "bool MainWindow::event(QEvent *event) { if (event->type() == QEvent::FileOpen) { "
         "QFileOpenEvent *openEvent = static_cast<QFileOpenEvent *>(event); QString fileName = openEvent->file(); "
-        "if( m_exportInProgress || m_lookAssistPump.clipIsHeld() ) {" ) ) );
+        "if( m_exportInProgress || m_lookAssistPump.clipIsHeld() ) { m_openRequests.wait( openEvent ); "
+        "m_lookAssistPump.hold( [this]() { m_openRequests.postNext(); } ); return true; } "
+        "const export_clip_hold::OpenRequests::Turn turn( m_openRequests, openEvent ); if( !turn.granted() ) return true; "
+        "if( QFile(fileName).exists() &&" ) ) );
+    ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral(
+        "m_openRequests( [this]( QEvent *request ) { QCoreApplication::postEvent( this, request ); } )" ) ) ) );
+    ASSERT_EQ( 4, static_cast<int>( source.count( QStringLiteral( "m_openRequests" ) ) ) );
     const QString close = codeOnly( functionBody( source, "void MainWindow::closeEvent(" ) );
     ASSERT_TRUE( close.startsWith( QStringLiteral( "void MainWindow::closeEvent(QCloseEvent *event) { if( m_exportInProgress ||" ) ) );
     // r20 (sol key, point 3): the redraw after the GL fallback has no way round the hold.
@@ -1406,6 +1631,23 @@ TEST(ExportClipHoldWiring, EveryPathToTheClipWaitsForTheExport)
     ASSERT_TRUE( autoplay > 0 && autoplayWait > autoplay );
     ASSERT_TRUE( source.indexOf( QStringLiteral( "if( !programmaticPlay( \"autoplay\", autoplaySeconds ) )" ) ) > autoplayWait );
     ASSERT_EQ( 0, static_cast<int>( source.count( QStringLiteral( "setExternalHold(" ) ) ) );
+}
+
+// r23 (sol key on f0d1601d, points 1 and 2), source text only: what the open requests and the abort helper do needs neither Qt 6
+// nor C++17, and MainWindow copies no event for an open request.
+TEST(ExportClipHoldWiring, TheOpenRequestsNeedNoQt6Call)
+{
+    const QString requests = codeOnly( classText( "class OpenRequests\n" ) );
+    ASSERT_TRUE( requests.contains( QStringLiteral( "new QFileOpenEvent( m_waiting.first() );" ) ) );
+    for( const char *absent : { "clone", "heldCopy", "QT_VERSION" } ) ASSERT_FALSE( requests.contains( QString::fromLatin1( absent ) ) );
+    ASSERT_EQ( 0, static_cast<int>( readSource( "platform/qt/MainWindow.cpp" ).count( QStringLiteral( "heldCopy" ) ) ) );
+}
+
+TEST(ExportClipHoldWiring, TheAbortHelperNamesNoCpp17Call)
+{
+    const QString helper = codeOnly( classText( "template <typename Job>\nclass AbandonedJobs\n" ) );
+    ASSERT_TRUE( helper.contains( QStringLiteral( "const QVector<Job *> &jobs = queue;" ) ) );
+    ASSERT_FALSE( codeOnly( readSource( "platform/qt/ExportClipHold.h" ) ).contains( QStringLiteral( "as_const" ) ) );
 }
 
 // Adversary 78fd1e8f A1: the paused recon warm waits for the export and is not lost. Its repost timer still runs during one, and
