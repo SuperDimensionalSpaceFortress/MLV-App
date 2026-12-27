@@ -845,9 +845,10 @@ class KilledSuiteCaptureTests(unittest.TestCase):
     BOUND_SEC = 25  # long enough for the stand-in to start its holder on a loaded runner; the kill always lands after that
     SLACK_SEC = 30  # pwsh start, the capture type's compile and the taskkill on a loaded runner
 
-    # The holder opens the suite's process handle, then outlives the suite by argv[2] seconds. It inherited the suite's two redirect
-    # handles, and its parent has already ended, so `taskkill /T` (a walk over live parent links) does not list it.
-    HOLDER = ("import ctypes, os, pathlib, sys, time\n"
+    # The holder opens the suite's process handle, then outlives the suite by argv[2] seconds (or until the `stop` file appears). It
+    # inherited the suite's two redirect handles, and its parent has already ended, so `taskkill /T` (a walk over live parent links) does
+    # not list it.
+    HOLDER = ("import ctypes, pathlib, sys, time\n"
               "from ctypes import wintypes\n"
               "work = pathlib.Path(__file__).parent\n"
               "kernel32 = ctypes.WinDLL('kernel32')\n"
@@ -855,11 +856,12 @@ class KilledSuiteCaptureTests(unittest.TestCase):
               "kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]\n"
               "kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]\n"
               "suite = kernel32.OpenProcess(0x00100000, False, int(sys.argv[1]))  # SYNCHRONIZE\n"
-              "(work / 'holder.pid').write_text(str(os.getpid()))\n"
               "(work / 'ready').write_text('')\n"
               "if suite:\n"
               "    kernel32.WaitForSingleObject(suite, 180000)\n"
-              "time.sleep(float(sys.argv[2]))\n")
+              "end = time.monotonic() + float(sys.argv[2])\n"
+              "while time.monotonic() < end and not (work / 'stop').exists():\n"
+              "    time.sleep(0.1)\n")
     STARTER = ("import pathlib, subprocess, sys, time\n"
                "work = pathlib.Path(__file__).parent\n"
                "subprocess.Popen([sys.executable, str(work / 'holder.py'), *sys.argv[1:]], stdin=subprocess.DEVNULL,\n"
@@ -878,12 +880,21 @@ class KilledSuiteCaptureTests(unittest.TestCase):
         self.addCleanup(self._end_holder)  # runs first (last added): a holder that is still alive keeps the captures in place
 
     def _end_holder(self) -> None:
-        pid_file = self.work / "holder.pid"
-        if not pid_file.exists():
-            return
-        with contextlib.suppress(OSError):
-            os.kill(int(pid_file.read_text()), 9)  # TerminateProcess on Windows; an already ended holder raises OSError
-        time.sleep(1)
+        # The holder is ASKED to end, never killed by a recorded pid (Windows may have given it to another process). It has ended once
+        # the captures it inherited can be removed.
+        (self.work / "stop").write_text("")
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                for capture in (self.work / "tmp").glob("*.tmp"):
+                    capture.unlink()
+                return
+            except OSError:
+                time.sleep(0.1)
+
+    def _ceiling_ms(self) -> int:
+        """The suite bound, the 60 s the taskkill and the release wait share, its 1 s grace, and slack for a loaded runner."""
+        return (self.BOUND_SEC + TASKKILL_BOUND_SEC + 1 + self.SLACK_SEC) * 1000
 
     def _held_suite(self, hold_sec: int) -> str:
         (self.work / "holder.py").write_text(self.HOLDER, encoding="utf-8")
@@ -923,7 +934,7 @@ class KilledSuiteCaptureTests(unittest.TestCase):
     def test_captures_released_shortly_after_the_kill_are_read_and_the_last_step_is_named(self) -> None:
         hold = 4
         verdict, elapsed_ms, stderr = self._run_suite(self._held_suite(hold), "killed-suite-released-late")
-        self.assertTrue((self.work / "holder.pid").exists(), "the stand-in never started its holder: " + verdict)
+        self.assertTrue((self.work / "ready").exists(), "the stand-in never started its holder: " + verdict)
         self.assertIn("standin cases (", verdict)
         self.assertIn(f"exceeded its {self.BOUND_SEC} s bound", verdict)
         self.assertRegex(verdict, r"output so far: .*partial stdout of the stand-in.*SUITE-PROGRESS standin case=held elapsedMs=2")
@@ -932,19 +943,26 @@ class KilledSuiteCaptureTests(unittest.TestCase):
         for absent in ("read failed", "captures still held", "capture cleanup"):
             self.assertNotIn(absent, verdict)
         self.assertGreaterEqual(elapsed_ms, (self.BOUND_SEC + hold) * 1000, "the holder kept the files this long after the bound")
-        self.assertLess(elapsed_ms, (self.BOUND_SEC + 11 + self.SLACK_SEC) * 1000)
+        self.assertLess(elapsed_ms, self._ceiling_ms())
         self.assertEqual(list((self.work / "tmp").glob("*.tmp")), [], "both capture files were removed")
 
     def test_captures_that_stay_held_past_the_release_bound_are_a_named_failure_inside_it(self) -> None:
         verdict, elapsed_ms, _ = self._run_suite(self._held_suite(150), "killed-suite-stays-held")
-        self.assertTrue((self.work / "holder.pid").exists(), "the stand-in never started its holder: " + verdict)
+        self.assertTrue((self.work / "ready").exists(), "the stand-in never started its holder: " + verdict)
         self.assertIn("FAIL: standin cases (", verdict)
         self.assertIn(f"exceeded its {self.BOUND_SEC} s bound", verdict)
-        self.assertRegex(verdict, r"output so far: <read failed: .+?> \| <read failed: .+?>")
-        self.assertRegex(verdict, r"; captures still held 10 s after the kill: .+\.tmp, .+\.tmp")
+        # A survivor can outlive any bound (seen once on a loaded host with the real suite), so the files that are still held are read as
+        # they stand, shared with their writer: the last step is not lost, and the held files are still named.
+        self.assertRegex(verdict, r"output so far: partial stdout of the stand-in \| .*SUITE-PROGRESS standin case=held elapsedMs=2")
+        self.assertRegex(verdict, r"(?m)^last step: SUITE-PROGRESS standin case=held elapsedMs=2")
+        self.assertNotIn("read failed", verdict)
+        # The release bound is 10 s, or what a slow taskkill left of its 60 s; the note names the bound that was used.
+        held = re.search(r"; captures still held ([0-9.]+) s after the kill: .+\.tmp, .+\.tmp", verdict)
+        self.assertIsNotNone(held, verdict)
+        self.assertLessEqual(float(held.group(1)), 10)
         self.assertIn("capture cleanup incomplete: still present: ", verdict)
-        self.assertGreaterEqual(elapsed_ms, (self.BOUND_SEC + 10) * 1000, "the release wait ran to its bound")
-        self.assertLess(elapsed_ms, (self.BOUND_SEC + 11 + self.SLACK_SEC) * 1000, "and no further")
+        self.assertGreaterEqual(elapsed_ms, (self.BOUND_SEC + float(held.group(1))) * 1000, "the release wait ran to its bound")
+        self.assertLess(elapsed_ms, self._ceiling_ms(), "and no further: the holder would have kept the files far longer")
 
     def test_a_finished_suite_keeps_its_exit_code_json_and_text(self) -> None:
         suite = ("param([string]$RepoRoot, [string]$AgentScript)\n"
@@ -956,6 +974,25 @@ class KilledSuiteCaptureTests(unittest.TestCase):
         self.assertEqual(json.loads(verdict[len("RESULT:"):]),
                          {"exit": 3, "json": "{\n  \"a\": 1\n}", "text": "{ |   \"a\": 1 | } | SUITE-PROGRESS standin case=only elapsedMs=1"})
 
+    def test_fixture_cleanup_never_kills_a_process_by_a_recorded_pid(self) -> None:
+        # adversary A4 (62dd3ce0): a holder that already ended frees its pid, and Windows may give it to another process before cleanup.
+        bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(bystander.wait, 30)
+        self.addCleanup(bystander.kill)  # cleanups run last-added first: killed, then reaped
+        (self.work / "holder.pid").write_text(str(bystander.pid))
+        self._end_holder()
+        with self.assertRaises(subprocess.TimeoutExpired, msg="the unrelated process was terminated"):
+            bystander.wait(timeout=1)
+
+    def test_neither_release_poll_sleeps_past_its_deadline(self) -> None:
+        # adversary A3 (62dd3ce0): a whole 50 ms sleep before the deadline check let one more probe or delete run after the bound.
+        region = _fifo_capture_io_region(FIFO_TEST.read_text(encoding="ascii"))
+        for name in ("DeleteDirectory(string dir", "AwaitReadable(string[] paths"):
+            body = region[region.index(name):]
+            body = body[:body.index("\n        }\n")]
+            self.assertRegex(body, r"System\.Threading\.Thread\.Sleep\(\(int\)Math\.Min\(50L, (?:left|remaining)\)\);", name)
+            self.assertNotIn("Thread.Sleep(50)", body, name)
+
     def test_a_capture_worker_scratch_directory_held_briefly_after_the_kill_is_still_removed(self) -> None:
         # The sibling of the same shape: Stop-CaptureWorker kills the worker's tree and then removes the directory that holds its redirect
         # files, once. A process still ending keeps a file for a moment, and the directory was left behind.
@@ -963,14 +1000,18 @@ class KilledSuiteCaptureTests(unittest.TestCase):
         holder.write_text("import pathlib, sys, time\n"
                           "handle = open(sys.argv[1], 'w')\n"
                           "pathlib.Path(sys.argv[2]).write_text('')\n"
-                          "time.sleep(2)\n", encoding="utf-8")
-        scratch, ready = self.work / "scratch", self.work / "ready"
+                          "deadline = time.monotonic() + 120\n"
+                          "while not pathlib.Path(sys.argv[3]).exists() and time.monotonic() < deadline:\n"
+                          "    time.sleep(0.01)\n"
+                          "time.sleep(2)\n", encoding="utf-8")  # the 2 s start at 'go', just before the removal
+        scratch, ready, go = self.work / "scratch", self.work / "ready", self.work / "go"
         scratch.mkdir()
-        args = ", ".join(self._quoted('"' + str(p) + '"') for p in (holder, scratch / "stdout.txt", ready))
+        args = ", ".join(self._quoted('"' + str(p) + '"') for p in (holder, scratch / "stdout.txt", ready, go))
         script = (_fifo_capture_io_region(FIFO_TEST.read_text(encoding="ascii")) + "\n"
                   "Initialize-BoundedCaptureIo\n"
                   f"$null = Start-Process -FilePath {self._quoted(sys.executable)} -ArgumentList {args} -NoNewWindow -PassThru\n"
                   f"while (-not [IO.File]::Exists({self._quoted(ready)})) {{ Start-Sleep -Milliseconds 10 }}\n"
+                  f"[IO.File]::WriteAllText({self._quoted(go)}, '')\n"
                   f"$note = Stop-CaptureWorker ([pscustomobject]@{{ Dir = {self._quoted(scratch)}; Process = $null; Group = $null; Job = $null }})\n"
                   "Write-Output ('NOTE|[' + $note + ']')\n")
         proc = _run_pwsh_script(script)

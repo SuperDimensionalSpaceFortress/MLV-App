@@ -496,7 +496,8 @@ $results.unit = $unit
 # ABANDONED and named in the verdict, never awaited. Only plain .NET runs on those threads (a PowerShell scriptblock needs a runspace).
 # The worst case after the wait and the kill is 2 x $ReadBoundMs + $CaptureCleanupBoundMs; a Python pin sums it into the outer guard.
 # CI-FLAKE-KILLED-SUITE-CAPTURE-READ-1: after a kill the reads also wait for the captures to be let go of (Wait-CaptureRelease), for at most
-# $KillReleaseBoundMs. That time comes out of the 60 s taskkill allowance, so it adds only $KillReleaseGraceMs to the worst case.
+# $KillReleaseBoundMs. That time comes out of the 60 s taskkill allowance, so it adds only $KillReleaseGraceMs to the worst case (and, when
+# the taskkill used all 60 s, the 1 ms floor of one last probe).
 # adversary r14 A1: this region must be SELF-CONTAINED (every test dot-sources only it), so the quoting function it and Invoke-BoundedSuite
 # both call lives inside it; a Python pin fails if the region calls any function the script defines outside it.
 function ConvertTo-CommandLineArg([string]$Value) {
@@ -518,6 +519,14 @@ function Initialize-BoundedCaptureIo {
     using System.Threading.Tasks;
     public static class BoundedCaptureIo {
         public static Task<string> ReadAllText(string path) { return Task.Run(() => File.ReadAllText(path)); }
+        // CI-FLAKE-KILLED-SUITE-CAPTURE-READ-1: what the file holds now, shared with a writer that is still alive. Only for a killed suite whose
+        // captures were still held when the release wait ended.
+        public static Task<string> ReadAllTextShared(string path) {
+            return Task.Run(() => {
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var reader = new StreamReader(stream)) { return reader.ReadToEnd(); }
+            });
+        }
         // null when the file is not there (a capture worker that ended without writing its answer).
         public static Task<string> ReadIfPresent(string path) { return Task.Run(() => File.Exists(path) ? File.ReadAllText(path) : null); }
         // Writes a temporary file and renames it, so a reader that polls for the path never sees half of it.
@@ -593,8 +602,9 @@ function Initialize-BoundedCaptureIo {
                     catch (FileNotFoundException) { return ""; }
                     catch (DirectoryNotFoundException) { return ""; }
                     catch (Exception e) { left = "removal not confirmed: " + dir + " (" + e.GetType().Name + ": " + e.Message + ")"; }
-                    if (clock.ElapsedMilliseconds >= retryMs) { return left; }
-                    System.Threading.Thread.Sleep(50);
+                    long remaining = retryMs - clock.ElapsedMilliseconds;
+                    if (remaining <= 0) { return left; }
+                    System.Threading.Thread.Sleep((int)Math.Min(50L, remaining));
                 }
             });
         }
@@ -611,8 +621,9 @@ function Initialize-BoundedCaptureIo {
                         catch (IOException e) { int code = e.HResult & 0xFFFF; return code != 32 && code != 33; }
                         catch (Exception) { return true; }
                     });
-                    if (held.Count == 0 || clock.ElapsedMilliseconds >= boundMs) { return held.ToArray(); }
-                    System.Threading.Thread.Sleep(50);
+                    long left = boundMs - clock.ElapsedMilliseconds;
+                    if (held.Count == 0 || left <= 0) { return held.ToArray(); }
+                    System.Threading.Thread.Sleep((int)Math.Min(50L, left));
                 }
             });
         }
@@ -939,7 +950,7 @@ function Wait-CaptureRelease($Process, [string[]]$Paths, [int]$BoundMs = $KillRe
     }
     catch { return "capture release wait failed: $($_.Exception.Message)" }
 }
-function Read-CapturedResult([string]$Path, [int]$BoundMs = $ReadBoundMs, [scriptblock]$Start = $null) {
+function Read-CapturedResult([string]$Path, [int]$BoundMs = $ReadBoundMs, [scriptblock]$Start = $null, [switch]$Shared) {
     Assert-CaptureIoBound 'captured-output read' $BoundMs
     $name = [IO.Path]::GetFileName($Path)
     $worker = $null
@@ -952,7 +963,8 @@ function Read-CapturedResult([string]$Path, [int]$BoundMs = $ReadBoundMs, [scrip
         # sol r9 B1: the deadline is measured from the call's start. A factory that spent the whole bound is a timeout even when the task it
         # handed back has already completed. adversary r10 A1 / sol r11 B2: turning the result into text is part of the step (it runs in the
         # same worker as the factory), so the elapsed check is the LAST thing before a success.
-        $text = Get-CaptureStepText $worker $Start $Path { param($a) [BoundedCaptureIo]::ReadAllText($a) } $clock $BoundMs
+        $open = if ($Shared) { { param($a) [BoundedCaptureIo]::ReadAllTextShared($a) } } else { { param($a) [BoundedCaptureIo]::ReadAllText($a) } }
+        $text = Get-CaptureStepText $worker $Start $Path $open $clock $BoundMs
         if ($null -eq $text -or $clock.Elapsed.TotalMilliseconds -ge $BoundMs) { return [pscustomobject]@{ Ok = $false; Text = "<read timed out: $name not readable within $BoundMs ms>" } }
         return [pscustomobject]@{ Ok = $true; Text = $text }
     }
@@ -1035,8 +1047,10 @@ function Invoke-BoundedSuite([string]$Name, [string]$Script, [int]$TimeoutSec) {
             $heldNote = Wait-CaptureRelease $p @($outF, $errF) ([Math]::Max(1, [Math]::Min($KillReleaseBoundMs, 60000 - [int]$killClock.ElapsedMilliseconds)))
         }
         # Each file is opened and read ONCE, under the bound (sol r6 B1): the same text feeds the diagnostic and, for a finished suite, the JSON.
-        $outR = Read-CapturedResult $outF
-        $errR = Read-CapturedResult $errF
+        # Captures still held after the release wait (a survivor can outlive any bound) are read as they stand, so the last step is not lost.
+        # $heldNote is empty for a finished suite: its read is unchanged.
+        $outR = Read-CapturedResult $outF -Shared:([bool]$heldNote)
+        $errR = Read-CapturedResult $errF -Shared:([bool]$heldNote)
         $text = (@((Get-DiagnosticTail $outR.Text), (Get-DiagnosticTail $errR.Text)) | ForEach-Object { $_ -split '\r?\n' } | Where-Object { $_ }) -join ' | '
         if (-not $finished) {
             $fail = "$Name ($Script) exceeded its $TimeoutSec s bound${waitNote} (ran $ranSec s) and $killNote; output so far: $text"
