@@ -113,10 +113,14 @@ static void applyHueVsCurve( processingObject_t *processing, const QString &conf
 {
     /* HueVsDiagram.cpp: HueVsHue 0, HueVsSaturation 1, HueVsLuminance 2, LuminanceVsSaturation 3.
      * Only a text that ReceiptSettings::usableHueCurve took reaches here, so the line has two points or more, as in
-     * the widget. A line without points would reset the channel (r2, adversary a423ff7f A4). */
-    const QList<QVector<float>> lines = ReceiptGradeApplier::parseCurveConfiguration( config, 1 );
+     * the widget. The flat default goes without points: the same table, and the engine resets the channel (r2,
+     * adversary a423ff7f A4) without an allocation that could fail and keep an earlier curve. */
     std::vector<float> xs, ys;
-    if( !lines.isEmpty() ) splitPoints( lines.first(), &xs, &ys );
+    if( config != ReceiptSettings().hueVsHue() )
+    {
+        const QList<QVector<float>> lines = ReceiptGradeApplier::parseCurveConfiguration( config, 1 );
+        if( !lines.isEmpty() ) splitPoints( lines.first(), &xs, &ys );
+    }
     float none = 0.0f;
     processingSetHueVsCurves( processing, static_cast<int>( xs.size() ), xs.empty() ? &none : xs.data(),
                               ys.empty() ? &none : ys.data(), channel );

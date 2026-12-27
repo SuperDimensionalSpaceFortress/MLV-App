@@ -81,11 +81,16 @@ public:
         return empty;
     }
     // Only the text before the first '?' counts. Fewer than two points (four numbers) are no curve: the default.
+    // Each point is judged alone: the rule that x values grow belongs to the gradation's spline, not to a hue curve.
     static bool usableHueCurve( QString &curve )
     {
         const QString line = curve.section( QLatin1Char('?'), 0, 0 ).trimmed();
-        const bool usable = validGradationChannel( line );   // an empty line is valid
-        curve = usable && line.count( QLatin1Char(';') ) > 2 ? line : ReceiptSettings().hueVsHue();
+        QStringList numbers = line.split( QLatin1Char(';') );
+        if( numbers.last().isEmpty() ) numbers.removeLast();   // the ';' at the end, or an empty line
+        bool usable = numbers.size() % 2 == 0;
+        for( int i = 0; usable && i < numbers.size(); i += 2 )
+            usable = validGradationChannel( numbers.at( i ) + QLatin1Char(';') + numbers.at( i + 1 ) + QLatin1Char(';') );
+        curve = usable && numbers.size() > 2 ? line : ReceiptSettings().hueVsHue();
         return usable;
     }
     void setGradationCurve( QString curve )
