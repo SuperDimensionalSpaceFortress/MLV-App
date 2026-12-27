@@ -2113,9 +2113,16 @@ class LogRecordBodyParityTests(unittest.TestCase):
     VISUAL = ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 look_assist_diagnostics_valid=1 "
               "look_assist_scene=night exposure=380 temperature=6370 tint=18")
     PLAY = "interaction_trace event=play.toggled.begin checked=1"
-    APPLY = "interaction_trace event=look_assist.apply.result scene=night"
-    ASYNC = "interaction_trace event=look_assist.apply.auto_wb_async_applied generation=1 valid=1"
-    SAFETY = "interaction_trace event=look_assist.apply.safety_fallback generation=1 warning=green"
+    # r6: the three older records with every field that the app writes, in its order, so a row can cut one where a writer could stop
+    APPLY = ("interaction_trace event=look_assist.apply.result analysis=raw scene=night median=0.021 p05=0.004 p95=0.310 p99=0.620 clip_low=0.000000 "
+             "clip_high=0.000100 balance_samples=900 preset_exp=380 preset_contrast=15 preset_pivot=55 preset_shadows=12 preset_highlights=-28 "
+             "preset_vibrance=8 preset_temp_delta=870 preset_tint_delta=18 final_temp=6370 final_tint=18 thumb=240x135 downscale=8 color_thumb=240x135 "
+             "color_downscale=8 frame=0 last_serial=4 last_frame=0 next_serial=5 flavor=classic")
+    ASYNC = ("interaction_trace event=look_assist.apply.auto_wb_async_applied generation=1 valid=1 source=patch decision=applied damping=1.000 "
+             "awb_temp=6400 awb_tint=17 final_temp=6370 final_tint=18 preset_exp=380 frame=0")
+    SAFETY = ("interaction_trace event=look_assist.apply.safety_fallback generation=1 warning=green decision=rejected frame=7 chroma_smooth=1 "
+              "chroma_auto=0 green_ratio=0.010000 green_axis=0.500 visible_green_axis=12.250")
+    DISPATCH = "interaction_trace event=look_assist.apply.async_dispatch generation=1 frame=0 scene=night floor_lifted=0 flavor=classic"
     TAKE_BACK = ("interaction_trace event=look_assist.setSliders.begin enabled=1 file_loaded=1 baseline_valid=1 frame=0",
                  "interaction_trace event=look_assist.toggle.begin checked=1 baseline_valid=1 frame=0",
                  "interaction_trace event=clip_lifecycle.free stage=begin")
@@ -2125,27 +2132,31 @@ class LogRecordBodyParityTests(unittest.TestCase):
         """A status record whose plain text holds the words of another record."""
         return "interaction_trace event=status.note text= " + record.removeprefix("interaction_trace ")
 
-    def _look_verdicts(self, rows: list[list[str]]) -> list[tuple]:
-        """(applied, a grade was credited, safetyFallback) of each log, by the runner's own source sections."""
+    def _look_verdicts(self, rows: list[list[str]], width: int = 3) -> list[tuple]:
+        """(applied, a grade was credited, safetyFallback[, safetyWarning, safetyDecision, safetyFrame, asyncApplied, scene]) of each log, by the
+        runner's own source sections."""
         src = RUNNER.read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory(prefix="look-verdict-") as tmp:
             table = Path(tmp) / "rows.json"
             table.write_text(json.dumps(rows), encoding="utf-8")
             got = _pwsh(
                 f". {_q(GATE)}; $ErrorActionPreference='Stop'; $cases = Get-Content -Raw -LiteralPath {_q(table)} | ConvertFrom-Json; "
+                + src_slice(src, "function Get-ObjectPropertyValue {", "\nfunction ", 1) + "\n"
                 "$out = foreach ($recentLines in $cases) {\n"
                 + src_slice(src, "$dualIsoMixChromaSummaryLine = ", "$playbackPolicyLine = ")
                 + src_slice(src, "$lookAssistSettle = if", "$playbackPolicy = if")
                 + src_slice(src, "$lookAssistApplied =", "$scaleRequestStart =")
-                + "$fields = [pscustomobject]@{\n" + src_slice(src, "safetyFallback = ", "safetyWarning = ") + "}\n"
-                ", @([bool]$lookAssistApplied, ($null -ne $lookAssistGrade), $fields.safetyFallback)\n}\nConvertTo-Json -Compress -InputObject @($out)")
+                + "$fields = [pscustomobject]@{\n" + src_slice(src, "asyncApplied = ", "safetyChromaSmooth = ")
+                + src_slice(src, 'scene = Get-ObjectPropertyValue $lookAssistApply "scene"', "median = ") + "}\n"
+                ", @([bool]$lookAssistApplied, ($null -ne $lookAssistGrade), $fields.safetyFallback, $fields.safetyWarning, $fields.safetyDecision, "
+                "$fields.safetyFrame, $fields.asyncApplied, $fields.scene)\n}\nConvertTo-Json -Compress -InputObject @($out)")
         self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
-        verdicts = [tuple(row) for row in json.loads(got.stdout)]
+        verdicts = [tuple(row[:width]) for row in json.loads(got.stdout)]
         self.assertEqual(len(verdicts), len(rows))
         return verdicts
 
     def _assert_look_verdicts(self, table: list[tuple]) -> None:
-        for (name, want, _), got in zip(table, self._look_verdicts([row for _, _, row in table])):
+        for (name, want, _), got in zip(table, self._look_verdicts([row for _, _, row in table], len(table[0][1]))):
             with self.subTest(row=name):
                 self.assertEqual(got, want)
 
@@ -2189,6 +2200,100 @@ class LogRecordBodyParityTests(unittest.TestCase):
             ("fallback, grade line", (True, True, True), [load, self.GRADE.replace("fallback=0", "fallback=1")] + end),
             ("fallback, older line", (True, False, True), [load, self.SAFETY] + end)])
 
+    NOTHING = (False, False, False, None, None, None, False, None)
+
+    def test_red_sol_r5_1_a_cut_look_record_is_no_apply(self) -> None:
+        """sol r5 blocker 1: every look record, cut at each character from the end of its event name to the start of its last value, after a complete
+        grade that was taken back (the literal input is the bare name of the sync apply), and cut at each field end without a grade. A cut INSIDE
+        the last value keeps every field, so only its unreadable forms are refused."""
+        load, end, rows = self.TAKE_BACK[0], [self.SETTLE, self.VISUAL, self.PLAY], []
+        for record in (self.APPLY, self.ASYNC, self.SAFETY, self.GRADE):
+            for at in range(record.index(" ", record.index("event=")), record.rindex("=") + 2):
+                rows.append(("after a grade that was taken back: " + record[:at], self.NOTHING, [self.GRADE, load, record[:at]] + end))
+                if record[at] == " ":
+                    rows.append(("alone: " + record[:at], self.NOTHING, [load, record[:at]] + end))
+        for value in ("-", ".", "none"):
+            cut = self.SAFETY.replace("visible_green_axis=12.250", "visible_green_axis=" + value)
+            rows.append(("alone: " + cut, self.NOTHING, [load, cut] + end))
+        self._assert_look_verdicts(rows)
+
+    def test_red_sol_r5_2_a_look_logged_after_play_is_no_proof(self) -> None:
+        """sol r5 blocker 2: the literal input, each other look record at that place, and the records of the settled state behind Play."""
+        settle, visual, play = self.SETTLE, self.VISUAL, self.PLAY
+        self._assert_look_verdicts(
+            [("the literal input", self.NOTHING, [settle, visual, play, "interaction_trace event=look_assist.apply.result scene=night"])]
+            + [("behind Play: " + record, self.NOTHING, [settle, visual, play, record]) for record in (self.APPLY, self.ASYNC, self.SAFETY, self.GRADE)]
+            + [("behind the settle line: " + record, self.NOTHING, [settle, record, visual, play])
+               for record in (self.APPLY, self.ASYNC, self.SAFETY, self.GRADE)]
+            + [("settled only behind Play: " + record, self.NOTHING, [record, visual, play, settle]) for record in (self.APPLY, self.GRADE)]
+            + [("visual state only behind Play", self.NOTHING, [self.GRADE, settle, play, visual])])
+
+    def test_red_sol_r5_3_the_receipt_describes_the_look_that_counts(self) -> None:
+        """sol r5 blocker 3: fallback, warning, decision, frame, async and scene come from the one record that proves the look, never from an
+        earlier one. The literal input writes the later async apply without its last fields, so that line is a cut one and proves nothing."""
+        load, end, second = self.TAKE_BACK[0], [self.SETTLE, self.VISUAL, self.PLAY], self.ASYNC.replace("generation=1", "generation=2")
+        fallback_grade = self.GRADE.replace("fallback=0", "fallback=1")
+        by_sync, by_async = (True, False, False, None, None, None, False, "night"), (True, False, False, None, None, None, True, None)
+        by_grade, by_fallback = (True, True, False, None, None, None, False, None), (True, False, True, "green", "rejected", 7, False, None)
+        self._assert_look_verdicts([
+            ("fallback, grade, load, async apply", by_async, [self.SAFETY, self.GRADE, load, second] + end),
+            ("the literal input", self.NOTHING,
+             [self.SAFETY, self.GRADE, load, "interaction_trace event=look_assist.apply.auto_wb_async_applied generation=2 valid=1"] + end),
+            ("fallback, load, sync apply", by_sync, [self.SAFETY, load, self.APPLY] + end),
+            ("fallback, load, async apply", by_async, [self.SAFETY, load, second] + end),
+            ("fallback, load, grade", by_grade, [self.SAFETY, load, self.GRADE] + end),
+            ("fallback, load, grade of a fallback", (True, True, True, None, None, 0, False, None), [self.SAFETY, load, fallback_grade] + end),
+            ("sync apply, load, fallback", by_fallback, [self.APPLY, load, self.SAFETY] + end),
+            ("sync apply, load, grade", by_grade, [self.APPLY, load, self.GRADE] + end),
+            ("async apply, load, sync apply", by_sync, [self.ASYNC, load, self.APPLY] + end),
+            ("a fallback that was taken back", self.NOTHING, [self.SAFETY, load] + end),
+            ("a sync apply that was taken back", self.NOTHING, [self.APPLY, load] + end),
+            ("an async apply that was taken back", self.NOTHING, [self.ASYNC, load] + end)])
+
+    def test_red_sol_r5_the_look_belongs_to_the_newest_generation(self) -> None:
+        """An analysis that started later ends the look before it, and an async record counts only with the number of the newest one."""
+        end, two = [self.SETTLE, self.VISUAL, self.PLAY], lambda record: record.replace("generation=1", "generation=2")
+        invalid = "interaction_trace event=look_assist.async_invalidated reason=switch generation=2"
+        yes, no, back = (True, False, False), (False, False, False), (True, False, True)
+        self._assert_look_verdicts([
+            ("dispatch 1, apply 1", yes, [self.DISPATCH, self.ASYNC] + end),
+            ("dispatch 1, fallback 1", back, [self.DISPATCH, self.SAFETY] + end),
+            ("apply 1, dispatch 2, apply 2", yes, [self.DISPATCH, self.ASYNC, two(self.DISPATCH), two(self.ASYNC)] + end),
+            ("fallback 1, dispatch 2, apply 2", yes, [self.DISPATCH, self.SAFETY, two(self.DISPATCH), two(self.ASYNC)] + end),
+            ("dispatch, then a sync apply without a number", yes, [self.DISPATCH, self.APPLY] + end),
+            ("apply 1, dispatch 2", no, [self.DISPATCH, self.ASYNC, two(self.DISPATCH)] + end),
+            ("grade, dispatch 1", no, [self.GRADE, self.DISPATCH] + end),
+            ("dispatch 2, late apply 1", no, [self.DISPATCH, two(self.DISPATCH), self.ASYNC] + end),
+            ("dispatch 2, late fallback 1", no, [self.DISPATCH, two(self.DISPATCH), self.SAFETY] + end),
+            ("invalidated, late apply 1", no, [self.DISPATCH, invalid, self.ASYNC] + end)])
+
+    def test_an_unreadable_look_record_still_fails_a_run_that_another_look_proves(self) -> None:
+        src, load = RUNNER.read_text(encoding="utf-8"), self.TAKE_BACK[0]
+        for name, record, want in (("unreadable", self.APPLY + " (C:/b/M.cpp:", True), ("readable", self.APPLY + " (C:/b/M.cpp:7)", False)):
+            log = ", ".join(_q(line) for line in (record, load, self.GRADE, self.SETTLE, self.VISUAL, self.PLAY))
+            got = _pwsh(
+                f". {_q(GATE)}; $ErrorActionPreference='Stop'; $RequireLookAssist = $true; $validationFailures = @(); $recentLines = @({log})\n"
+                + src_slice(src, "$dualIsoMixChromaSummaryLine = ", "$playbackPolicyLine = ")
+                + src_slice(src, "$lookAssistSettle = if", "$playbackPolicy = if") + src_slice(src, "$lookAssistApplied =", "$scaleRequestStart =")
+                + src_slice(src, "if ($visualStateLine -and $null -eq $visualState)", "if ($RequireLookAssist -and\n")
+                + "ConvertTo-Json -Compress -InputObject @([bool]$lookAssistApplied, ($validationFailures -join '|'))")
+            self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+            applied, failures = json.loads(got.stdout)
+            with self.subTest(record=name):
+                self.assertTrue(applied)
+                self.assertEqual("A Look Assist record was unreadable" in failures, want, failures)
+
+    def test_red_the_cpu_settle_record_is_read_before_play(self) -> None:
+        """The sweep of sol r5 blocker 2: "CPU did not settle before playback" is decided on this record."""
+        src = RUNNER.read_text(encoding="utf-8")
+        early, late = ("interaction_trace event=gui_smoke.cpu_settle requested=1 settled=%d" % n for n in (0, 1))
+        for name, log, want in (("only behind Play", [self.PLAY, late], ""), ("on both sides", [early, self.PLAY, late], early),
+                                ("before Play", [late, self.PLAY], late)):
+            got = _pwsh(f"$recentLines = @({', '.join(_q(line) for line in log)})\n"
+                        + src_slice(src, "$dualIsoMixChromaSummaryLine = ", "$clipLifecycleStressLine = ") + "[string]$cpuSettleLine")
+            with self.subTest(log=name):
+                self.assertEqual((got.returncode, got.stdout.strip()), (0, want), got.stderr)
+
     def test_generated_logs_agree_with_a_model_that_reads_no_text(self) -> None:
         """The model knows each record's kind from the generator, so no text match can mislead it."""
         text = {"G": self.GRADE, "X": self.GRADE.replace("exp=380", "exp=379"), "A": self.APPLY, "Y": self.ASYNC, "F": self.SAFETY,
@@ -2201,17 +2306,13 @@ class LogRecordBodyParityTests(unittest.TestCase):
         rows = [[self._note(text[rng.choice("GXAYFSVP123")]) if k == "N" else text[k] for k in log] for log in kinds]
         want = []
         for log in kinds:
+            # r6 (sol r5): one record proves the look, the newest one before Play. It counts when it stands (newer than the last line that ends a
+            # look), was there when the app settled, and names the measured controls (X does not). The fallback is that record's own.
             before = log[:log.index("P")]
-            last = lambda names, part: max((i for i, k in enumerate(part) if k in names), default=-1)
-            settle, grade, back, older = before.index("S"), last("GX", before), last("123", before), last("AYF", before[:before.index("S")])
-            fallback, applied, credited = "F" in before, False, False
-            if grade < 0:
-                applied = bool({"A", "Y"} & set(log)) or fallback
-            elif older > max(grade, back):
-                applied = True
-            elif before[grade] == "G" and back < grade < settle:
-                applied, credited, fallback = True, True, False
-            want.append((applied, credited, fallback))
+            last = lambda names: max((i for i, k in enumerate(before) if k in names), default=-1)
+            look = last("GXAYF")
+            applied = last("123") < look < before.index("S") and before[look] != "X"
+            want.append((applied, applied and before[look] == "G", applied and before[look] == "F"))
         self.assertGreater(min(sum(w[0] and w[1] for w in want), sum(w[0] and not w[1] for w in want), sum(not w[0] for w in want)), 40)
         for log, expected, got in zip(kinds, want, self._look_verdicts(rows)):
             with self.subTest(log="".join(log)):
@@ -2220,8 +2321,9 @@ class LogRecordBodyParityTests(unittest.TestCase):
     def test_the_look_verdict_is_assigned_only_by_the_rule(self) -> None:
         """sol r1 hardening: the rows above run source sections, so a later assignment would escape them."""
         src = RUNNER.read_text(encoding="utf-8")
-        rule = src_slice(src, "$lookAssistGrade = $null", "$playbackPolicy = if") + src_slice(src, "$lookAssistApplied =", "$scaleRequestStart =")
-        for name in ("lookAssistApplied", "gradeMatched", "olderApplyStands", "lookAssistGrade"):
+        rule = src_slice(src, "$lookAssistSettle = if", "$playbackPolicy = if") + src_slice(src, "$lookAssistApplied =", "$scaleRequestStart =")
+        for name in ("lookAssistApplied", "lookStands", "lookAssistGrade", "lookAssistFallback", "lookAssistApply", "lookAssistAsyncApply",
+                     "lookAssistSafetyFallback"):
             assigned = rf"(?i)\${name}\s*=(?!=)"
             self.assertEqual(len(re.findall(assigned, src)), len(re.findall(assigned, rule)), name)
 
@@ -2245,19 +2347,13 @@ class LogRecordBodyParityTests(unittest.TestCase):
         -DisableLookAssist."""
         src = RUNNER.read_text(encoding="utf-8")
         settle = "interaction_trace event=gui_smoke.look_assist_settle enabled=1 diagnostics_valid=1 scene=daytime (C:/b/M.cpp:1)"
-        for tail in ("interaction_trace event=look_assist.apply.auto_wb_async_applied generation=1 valid=1 (C:/b/M.cpp:",
-                     "interaction_trace event=look_assist.apply.safety_fallback generation=1 (C:/b/M.cpp:",
-                     "interaction_trace event=look_assist.apply.auto_wb_async_applied generation=1 valid=1 (C:/b/M.cpp:7)"):
+        for tail in (self.ASYNC + " (C:/b/M.cpp:", self.SAFETY + " (C:/b/M.cpp:", self.ASYNC + " (C:/b/M.cpp:7)"):
             with self.subTest(line=tail):
-                async_line = tail if "async_applied" in tail else "$null"
-                safety_line = tail if "safety_fallback" in tail else "$null"
+                visual = "interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 (C:/b/MainWindow.cpp:"
                 got = _pwsh(
-                    f". {_q(GATE)}; "
-                    f"$lookAssistSettleLine = {_q(settle)}; $lookAssistApplyLine = $null; "
-                    f"$lookAssistAsyncApplyLine = {async_line if async_line == '$null' else _q(async_line)}; "
-                    f"$lookAssistSafetyFallbackLine = {safety_line if safety_line == '$null' else _q(safety_line)}; "
-                    f"$visualStateLine = {_q('interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 (C:/b/MainWindow.cpp:')}; "
-                    + src_slice(RUNNER.read_text(encoding="utf-8"), "$lookAssistSettle = if", "$playbackPolicy = if") + src_slice(src, "$lookAssistApplied =", "$scaleRequestStart =") +
+                    f". {_q(GATE)}; $recentLines = @({_q(tail)}, {_q(settle)}, {_q(visual)}); "
+                    + src_slice(src, "$dualIsoMixChromaSummaryLine = ", "$playbackPolicyLine = ")
+                    + src_slice(src, "$lookAssistSettle = if", "$playbackPolicy = if") + src_slice(src, "$lookAssistApplied =", "$scaleRequestStart =") +
                     "[pscustomobject]@{ applied = [bool]$lookAssistApplied; visualNull = ($null -eq $visualState) } | ConvertTo-Json -Compress")
                 self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
                 result = json.loads(got.stdout)
