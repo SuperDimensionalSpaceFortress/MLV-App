@@ -3826,7 +3826,9 @@ void mlvFrameIndexSortForTesting(frame_index_t * frame_index, uint32_t entries)
 /* The places of the frames that empty companion files took. One decision after the walk, because frames need not be in order
  * on disk: every number that no file holds, between the lowest frame (0 when no frame lies before the first empty file) and
  * the highest frame after that file, gets one placeholder with a time between its neighbours. Holes above that frame stay as
- * the walk left them. Every entry that came from a file stays. The new index is in frame order. 0 = out of memory. */
+ * the walk left them. Every entry that came from a file stays. The new index is in frame order. 0 = out of memory.
+ * The clip gets at most MLV_WALK_MAX_PLACEHOLDER_GAP placeholders, those of the walk included: from the lowest frame up,
+ * a run of them that no longer fits is left out whole. */
 static int mlv_index_place_lost_frames(mlvObject_t * video, uint64_t * frames, int first_empty)
 {
     const uint64_t count = *frames;
@@ -3854,7 +3856,6 @@ static int mlv_index_place_lost_frames(mlvObject_t * video, uint64_t * frames, i
     frame_index_t * out = NULL;
     uint64_t capacity = 0;
     uint64_t out_count = 0;
-    uint64_t placeholders = 0;
     uint64_t budget = MLV_WALK_MAX_PLACEHOLDER_GAP;   /* one damaged number must not fill the memory */
     int have_prev = 0;
     uint64_t run_start = 0;      /* out entry after prev: the placeholders of the walk that follow it */
@@ -3885,6 +3886,11 @@ static int mlv_index_place_lost_frames(mlvObject_t * video, uint64_t * frames, i
             }
             if (lost > budget) lost = 0;
         }
+        if (!placeholder)
+        {
+            if (lost || out_count - run_start > budget) out_count = run_start;   /* the walk's run is replaced, or too long */
+            budget -= lost + (out_count - run_start);
+        }
         if (!mlv_walk_index_reserve(&out, &capacity, out_count + lost + 1u))
         {
             free(out);
@@ -3894,8 +3900,6 @@ static int mlv_index_place_lost_frames(mlvObject_t * video, uint64_t * frames, i
         if (lost)
         {
             const frame_index_t * from = have_prev ? &prev : &entry;
-            placeholders -= out_count - run_start;
-            out_count = run_start;
             for (uint64_t g = 1; g <= lost; ++g)
             {
                 const uint64_t to_entry = lost + 1u - g;
@@ -3906,14 +3910,8 @@ static int mlv_index_place_lost_frames(mlvObject_t * video, uint64_t * frames, i
                 ph->frame_time = have_prev ? prev.frame_time + (uint64_t)(step * (double)g)
                     : entry.frame_time - MIN((uint64_t)(step * (double)to_entry), entry.frame_time);
             }
-            placeholders += lost;
-            budget -= lost;
         }
-        if (placeholder)
-        {
-            if (out_count && out[out_count - 1u].frame_number == entry.frame_number) continue;
-            ++placeholders;
-        }
+        if (placeholder && out_count && out[out_count - 1u].frame_number == entry.frame_number) continue;
         out[out_count++] = entry;
         if (!placeholder)
         {
@@ -3923,10 +3921,12 @@ static int mlv_index_place_lost_frames(mlvObject_t * video, uint64_t * frames, i
         }
     }
     free(keys);
+    if (out_count - run_start > budget) out_count = run_start;   /* the walk's run at the end of the clip */
+    budget -= out_count - run_start;
     for (uint64_t f = 0; f < out_count; ++f) out[f].frame_type = 1;
     free(video->video_index);
     video->video_index = out;
-    video->index_placeholder_frames = (uint32_t)placeholders;
+    video->index_placeholder_frames = (uint32_t)(MLV_WALK_MAX_PLACEHOLDER_GAP - budget);
     *frames = out_count;
     return 1;
 }
@@ -13625,6 +13625,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
     video->index_damage_regions = 0;
     video->index_placeholder_frames = 0;
     video->index_empty_chunks = 0;
+    memset(video->index_empty_chunk_bits, 0, sizeof(video->index_empty_chunk_bits));
 
     /* RAW-LEVELS-AUTO-DETECT-1: RAWI trace starts empty for every open */
     video->rawi_block_count = 0;
@@ -13647,6 +13648,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
                 DEBUG( printf("\nSkipping empty companion file %d of %s\n", i, video->path); )
                 if (!walk_first_empty) walk_first_empty = i;
                 ++video->index_empty_chunks;
+                if (i < 128) video->index_empty_chunk_bits[i / 64] |= UINT64_C(1) << (i % 64);
                 continue;
             }
             sprintf(error_message, "Zero byte size file:  %s", video->path);
@@ -14251,8 +14253,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
         if (!mlv_index_place_lost_frames(video, &video_frames, walk_first_empty))
         {
             if (error_message) snprintf(error_message, 256, "Out of memory indexing:  %.220s", video->path);
-            if (!mlvAnalysisStopped()) --video->filenum;
-            return MLV_ERR_IO;
+            return MLV_ERR_IO;   /* every file is still open: filenum keeps counting them for freeMlvObject */
         }
     }
     else if (video->index_placeholder_frames > 0 && video_frames > 0)
@@ -14312,8 +14313,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
     if (!frame_index_sort(video->video_index, video_frames) || !frame_index_sort(video->audio_index, audio_frames))
     {
         if (error_message) snprintf(error_message, 256, "Out of memory indexing:  %.220s", video->path);
-        if (!mlvAnalysisStopped()) --video->filenum;
-        return MLV_ERR_IO;
+        return MLV_ERR_IO;   /* every file is still open: filenum keeps counting them for freeMlvObject */
     }
 
     /* Set frame count in video object */

@@ -344,18 +344,51 @@ static double mlv_audio_nominal_sample(const mlvObject_t * video, uint64_t time)
     return ((double)low + part) * rate / fps;
 }
 
+/* 1 when an empty companion file lies between the files `before` and `after`. An empty file moves only the sound behind it. */
+static int mlv_audio_empty_file_between(const mlvObject_t * video, uint32_t before, uint32_t after)
+{
+    for (uint32_t file = before + 1u; file < after && file < 128u; ++file)
+    {
+        if ((video->index_empty_chunk_bits[file / 64u] >> (file % 64u)) & 1u) return 1;
+    }
+    return 0;
+}
+
+/* Where the first audio block starts: `positive` bytes after the first video frame, or `negative` bytes before it. By the two
+ * times; by frames, like the silence, when an empty file lies before the block. 0 = further away than any buffer holds. */
+static int mlv_audio_sync_offsets(const mlvObject_t * video, uint64_t audio_sample_size, uint64_t * negative, uint64_t * positive)
+{
+    double raw_sync = ( (double)video->video_index[0].frame_time - (double)video->audio_index[0].frame_time )
+                    * ( (double)getMlvSampleRate(video) * (double)audio_sample_size / 1000000.0 );
+    if (mlv_audio_empty_file_between(video, 0, video->audio_index[0].chunk_num))
+    {
+        raw_sync = -floor(mlv_audio_nominal_sample(video, video->audio_index[0].frame_time) + 0.5) * (double)audio_sample_size;
+    }
+    /* Bound magnitude strictly below 2^53 (exact in IEEE-754 double, well below INT64_MAX and 64-bit SIZE_MAX)
+     * and below SIZE_MAX before converting to unsigned uint64_t so +/-2^63 can never invoke UB or INT64_MIN negation. */
+    const double max_sync_mag = 9007199254740992.0; /* 2^53 */
+    const double raw_mag = fabs(raw_sync);
+    if (!isfinite(raw_sync) || raw_mag >= max_sync_mag || raw_mag >= (double)SIZE_MAX) return 0;
+    const uint64_t sync_mag = (uint64_t)raw_mag;
+    const uint64_t aligned_mag = sync_mag - (sync_mag % audio_sample_size);
+    *negative = raw_sync >= 0.0 ? aligned_mag : 0;
+    *positive = raw_sync >= 0.0 ? 0 : aligned_mag;
+    return 1;
+}
+
 /* The bytes of silence that belong before audio block i when `placed` bytes lie before it: the sound that a skipped empty
  * companion file took, or 0. Without it all later sound would play too early. UINT64_MAX = more than any buffer holds. */
 static uint64_t mlv_audio_silence_before(const mlvObject_t * video, uint32_t i, uint64_t audio_sample_size, uint64_t placed)
 {
-    if (i == 0 || video->index_empty_chunks == 0
-     || video->audio_index[i].chunk_num <= video->audio_index[i - 1u].chunk_num + 1) return 0;
-    const double samples = mlv_audio_nominal_sample(video, video->audio_index[i].frame_time)
-                         - mlv_audio_nominal_sample(video, video->audio_index[0].frame_time);
+    if (i == 0 || !mlv_audio_empty_file_between(video, video->audio_index[i - 1u].chunk_num, video->audio_index[i].chunk_num)) return 0;
+    uint64_t negative = 0;
+    uint64_t positive = 0;
+    if (!mlv_audio_sync_offsets(video, audio_sample_size, &negative, &positive)) return UINT64_MAX;
+    const double samples = mlv_audio_nominal_sample(video, video->audio_index[i].frame_time);
     if (!(samples > 0.0)) return 0;
     if (samples >= 9007199254740992.0 / (double)audio_sample_size) return UINT64_MAX;   /* 2^53: exact in a double */
-    const uint64_t place = (uint64_t)(samples + 0.5) * audio_sample_size;
-    return place > placed ? place - placed : 0;
+    const uint64_t place = (uint64_t)(samples + 0.5) * audio_sample_size + negative;   /* counted from the first block */
+    return place > positive && place - positive > placed ? place - positive - placed : 0;
 }
 
 void readMlvAudioData(mlvObject_t * video)
@@ -516,17 +549,7 @@ void readMlvAudioData(mlvObject_t * video)
     /* Get time difference of first video and audio frames and calculate the sync offset */
     uint64_t negative_offset = 0;
     uint64_t positive_offset = 0;
-    double raw_sync = ( (double)video->video_index[0].frame_time - (double)video->audio_index[0].frame_time )
-                    * ( (double)getMlvSampleRate(video) * (double)audio_sample_size / 1000000.0 );
-    if (video->index_empty_chunks > 0)   /* the first sound can lie behind the empty file: by frames, like the silence */
-    {
-        raw_sync = -floor(mlv_audio_nominal_sample(video, video->audio_index[0].frame_time) + 0.5) * (double)audio_sample_size;
-    }
-    /* Bound magnitude strictly below 2^53 (exact in IEEE-754 double, well below INT64_MAX and 64-bit SIZE_MAX)
-     * and below SIZE_MAX before converting to unsigned uint64_t so +/-2^63 can never invoke UB or INT64_MIN negation. */
-    const double max_sync_mag = 9007199254740992.0; /* 2^53 */
-    const double raw_mag = fabs(raw_sync);
-    if (!isfinite(raw_sync) || raw_mag >= max_sync_mag || raw_mag >= (double)SIZE_MAX)
+    if (!mlv_audio_sync_offsets(video, audio_sample_size, &negative_offset, &positive_offset))
     {
         free(mlv_audio_buffer);
         video->audio_data = NULL;
@@ -534,10 +557,6 @@ void readMlvAudioData(mlvObject_t * video)
         video->audio_buffer_size = 0;
         return;
     }
-    const uint64_t sync_mag = (uint64_t)raw_mag;
-    const uint64_t aligned_mag = sync_mag - (sync_mag % audio_sample_size);
-    if (raw_sync >= 0.0) negative_offset = aligned_mag;
-    else positive_offset = aligned_mag;
 
     if (negative_offset >= mlv_audio_size || positive_offset > (uint64_t)SIZE_MAX - mlv_audio_size)
     {
@@ -576,7 +595,9 @@ void readMlvAudioData(mlvObject_t * video)
 
     if (silence_byte && video->index_empty_chunks > 0)
     {
-        memset(video->audio_data, silence_byte, (size_t)synced_audio_size_aligned);
+        /* The lead before the first block stays 0, as in a clip without an empty file, unless one lies before that block. */
+        const uint64_t lead = mlv_audio_empty_file_between(video, 0, video->audio_index[0].chunk_num) ? 0 : positive_offset;
+        memset(video->audio_data + lead, silence_byte, (size_t)(synced_audio_size_aligned - lead));
     }
 
     /* Copy cut/shifted audio data to the synced audio buffer */

@@ -2729,6 +2729,13 @@ static int dng_prepare_compressed_frame(mlvObject_t * mlv_data,
     return ret;
 }
 
+/* 1 when the finished run left 16 bit samples of a Dual ISO merge in a DNG folder or McRAW clip of fewer bits. The strip must
+ * follow the same levels that dng_fill_header writes into the tags. */
+static int dng_frame_is_merged_to_16bit(const mlvObject_t * mlv_data)
+{
+    return mlv_data->llrawproc->dng_bit_depth == 16 && mlv_data->RAWI.raw_info.bits_per_pixel != 16;
+}
+
 /* build whole DNG frame (header + image), process image if needed and put to the dng struct ready to save */
 static int dng_get_frame(mlvObject_t * mlv_data,
                          dngObject_t * dng_data,
@@ -2768,25 +2775,27 @@ static int dng_get_frame(mlvObject_t * mlv_data,
                                  profile_stage_start);
         export_profile_note_llrawproc_breakdown(profile_frame);
         export_profile_note_gpu_export_telemetry(profile_frame);
+        const int merged = dng_frame_is_merged_to_16bit(mlv_data);
 
         if(dng_data->raw_output_state == COMPRESSED_RAW
            || dng_data->raw_output_state == COMPRESSED_ORIG)
         {
             ret = dng_prepare_compressed_frame(
                 mlv_data, dng_data, frame_index,
-                mlv_data->RAWI.raw_info.bits_per_pixel,
+                merged ? 16 : mlv_data->RAWI.raw_info.bits_per_pixel,
                 defer_compress_to_payload, profile_frame);
             if(ret != 0) return ret;
         }
         else
         {
             dng_data->image_size = dng_get_image_size(
-                mlv_data, IMG_SIZE_PACKED, frame_index);
+                mlv_data, merged ? IMG_SIZE_UNPACKED : IMG_SIZE_PACKED, frame_index);
             if(dng_data->image_size == 0
                || dng_data->image_size > dng_data->image_capacity)
                 return LJ92_ERROR_CORRUPT;
             profile_stage_start = export_profile_stage_begin(profile_frame);
-            dng_pack_image_bits(dng_data->image_buf,
+            if(merged) memcpy(dng_data->image_buf, dng_data->image_buf_unpacked, dng_data->image_size);
+            else dng_pack_image_bits(dng_data->image_buf,
                                 dng_data->image_buf_unpacked,
                                 mlv_data->RAWI.xRes,
                                 mlv_data->RAWI.yRes,
@@ -2866,25 +2875,27 @@ static int dng_get_frame(mlvObject_t * mlv_data,
         export_profile_stage_end(profile_frame, EXPORT_PROFILE_LLRAWPROC, profile_stage_start);
         export_profile_note_llrawproc_breakdown(profile_frame);
         export_profile_note_gpu_export_telemetry(profile_frame);
+        const int merged = dng_frame_is_merged_to_16bit(mlv_data);
 
         if (dng_data->raw_output_state == COMPRESSED_RAW || dng_data->raw_output_state == COMPRESSED_ORIG)
         {
             ret = dng_prepare_compressed_frame(mlv_data,
                                                dng_data,
                                                frame_index,
-                                               mlv_data->RAWI.raw_info.bits_per_pixel,
+                                               merged ? 16 : mlv_data->RAWI.raw_info.bits_per_pixel,
                                                defer_compress_to_payload,
                                                profile_frame);
         }
         else   // uncompressed and fast pass
         {
             dng_data->image_size = dng_get_image_size(
-                mlv_data, IMG_SIZE_PACKED, frame_index);
+                mlv_data, merged ? IMG_SIZE_UNPACKED : IMG_SIZE_PACKED, frame_index);
             if(dng_data->image_size == 0
                 || dng_data->image_size > dng_data->image_capacity)
                 return LJ92_ERROR_CORRUPT;
             profile_stage_start = export_profile_stage_begin(profile_frame);
-            dng_pack_image_bits(dng_data->image_buf,
+            if(merged) memcpy(dng_data->image_buf, dng_data->image_buf_unpacked, dng_data->image_size);
+            else dng_pack_image_bits(dng_data->image_buf,
                                 dng_data->image_buf_unpacked,
                                 mlv_data->RAWI.xRes,
                                 mlv_data->RAWI.yRes,
