@@ -1363,6 +1363,57 @@ def test_a_git_failure_in_a_later_read_of_stop_is_raised_not_passed(tmp_path, mo
         _stop_output(src, f"{base}..HEAD", monkeypatch, capsys)
 
 
+# The tool as its own process: `later-read` fails Stop's whole-range rev-list (the first read goes through git_try, not git),
+# and `none` is a process whose sys.stderr is None.
+_FAILING_CHILD = """\
+import importlib.util, sys
+tool, fault, stderr = sys.argv[1:4]
+spec = importlib.util.spec_from_file_location("doctrine_outbox", tool)
+ob = sys.modules["doctrine_outbox"] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ob)
+if fault == "later-read":
+    real = ob.git
+    def git(repo, *args, **kwargs):
+        if args[0] == "rev-list":
+            raise ob.GitError("whole-range rev-list failed")
+        return real(repo, *args, **kwargs)
+    ob.git = git
+if stderr == "none":
+    sys.stderr = None
+sys.exit(ob.main(sys.argv[4:]))
+"""
+
+
+@pytest.mark.parametrize("stderr", ["works", "pipe-closed", "none"])
+@pytest.mark.parametrize("fault,code,said", [("first-read", 0, "did NOT run"), ("later-read", 2, "whole-range rev-list failed"),
+                                             ("check-commits", 2, "RANGE_UNRESOLVED")])
+def test_a_diagnostic_that_cannot_be_written_changes_neither_the_exit_code_nor_stdout(tmp_path, fault, code, said, stderr):
+    """A child process, because a stand-in stream in this process never reaches the interpreter's flush at exit, which is
+    what turned the exit code into 120. A pipe with no reader raises BrokenPipeError on Linux and OSError(EINVAL) on
+    Windows; both leave the line buffered, and every row has the same answer on both. `check-commits` is a second caller."""
+    src, base = _range_repo(tmp_path)
+    _commit(src, {"agents/a.md": "a\n"}, "no trailer")
+    if fault == "check-commits":
+        args = ["check-commits", str(src), "missing-base..HEAD"]
+    else:
+        args = ["stop", str(src), "--ref", "missing-base" if fault == "first-read" else base]
+    env = {name: value for name, value in os.environ.items() if name != "PYTHONUNBUFFERED"}  # unbuffered hides the fault
+    sink = subprocess.PIPE
+    if stderr == "pipe-closed":
+        reader, sink = os.pipe()
+        os.close(reader)
+    try:
+        proc = subprocess.run([sys.executable, "-c", _FAILING_CHILD, str(REPO_ROOT / "tools" / "coordination" / "doctrine_outbox.py"),
+                               fault, stderr, *args], input=b"{}", stdout=subprocess.PIPE, stderr=sink, env=env, timeout=120)
+    finally:
+        if stderr == "pipe-closed":
+            os.close(sink)
+    assert (proc.returncode, proc.stdout) == (code, b""), proc.stderr
+    if stderr != "pipe-closed":
+        lines = proc.stderr.decode("utf-8", errors="replace").splitlines()
+        assert [said in line for line in lines] == ([True] if stderr == "works" else []), lines
+
+
 def test_a_renamed_card_is_listed_and_citable_with_log_follow_on(tmp_path, monkeypatch, capsys):
     src, base = _range_repo(tmp_path)
     git(src, "config", "log.follow", "true")

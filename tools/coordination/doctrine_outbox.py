@@ -2923,8 +2923,7 @@ def cmd_stop(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str, str
     since = int(time.time()) - HOOK_STOP_WINDOW_S
     rc, out, _err = git_try(repo, "rev-list", "--no-merges", f"--since={since}", rev_range)
     if rc != 0:
-        if sys.stderr is not None:  # None: the line would go to stdout, which the hook's caller reads as the answer
-            _say_failure(f"[doctrine-outbox] stop: the trailer check did NOT run: git could not read the range {rev_range!r}")
+        _say_failure(f"[doctrine-outbox] stop: the trailer check did NOT run: git could not read the range {rev_range!r}")
         return 0
     # The window picks the commits judged. What the range added is read over the whole range, as pre-push reads it.
     added = range_added_items(repo, rev_range)
@@ -5062,12 +5061,14 @@ def _route_say(line: str, stream=None) -> None:
 
 def _say_failure(line: str) -> None:
     """THE one way a diagnostic is written on a failure or cleanup path: to stderr, and a stderr that cannot be written (a closed
-    or broken pipe: BrokenPipeError 32, ValueError on a closed file, any OSError) is ignored, so the write can never replace the
-    exception or the typed outcome it reports."""
+    or broken pipe: BrokenPipeError 32, ValueError on a closed file, any OSError) or is missing is ignored, so the write never
+    changes the exception or typed outcome it reports, the exit code or stdout."""
+    if sys.stderr is None:  # print(file=None) writes to stdout, which a hook's caller reads as the answer
+        return
     try:
         _route_say(line, sys.stderr)
-    except (OSError, ValueError):
-        pass
+    except (OSError, ValueError):  # the unsent line stays buffered, and the flush of sys.stderr at exit would fail: exit 120
+        sys.stderr = open(os.devnull, "w", encoding="utf-8", errors="replace")
 
 
 def bus_commits_behind_origin(bus: pathlib.Path, git_bin: str, clone: str | os.PathLike) -> int:
