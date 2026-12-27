@@ -404,6 +404,11 @@ class Preparation(unittest.TestCase):
         self.assertEqual(dict(keyframes=13, preparation_ms=9010, final_precheck_ms=10322,
                               position=0), check(trace()))
 
+    def test_a_whole_log_with_another_digest_is_refused(self):
+        # The bytes of test_bad_evidence are no log and are refused without the digest too. These are a healthy log.
+        with self.assertRaisesRegex(ValueError, "receipt log digest mismatch"):
+            verify(written(trace()), "0" * 64, nonce=NONCE)
+
     def test_the_command_line_wants_the_nonce_of_the_launch(self):
         raw = written(trace())
         with tempfile.TemporaryDirectory() as folder:
