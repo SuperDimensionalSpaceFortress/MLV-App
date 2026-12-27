@@ -3107,19 +3107,20 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                         refuseAutoplay();
                         return;
                     }
-                    const bool waiting = m_lookAssistPump.sessionOpen()
-                                      || m_dynamicLookAssistSampler.isSamplingInFlight();
-                    if( ( timedLook || automatedLookTarget().enabled )
-                        && ( !automatedLookBudgetAvailable() || !settleFits ) )
+                    using look_assist_lifecycle::AutomaticPlayStep;
+                    const bool lookOn = timedLook || automatedLookTarget().enabled;
+                    const auto step = look_assist_lifecycle::automaticPlayStep(
+                        lookOn, !automatedLookBudgetAvailable() || !settleFits,
+                        m_lookAssistPump.sessionOpen(), m_dynamicLookAssistSampler.isSamplingInFlight() );
+                    if( step == AutomaticPlayStep::Refuse )
                     {
                         recordAutomatedLookRefusal( "autoplay", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
                         refuseAutoplay();
                         return;
                     }
-                    if( waiting )
+                    if( step == AutomaticPlayStep::Wait )
                     {
-                        const int pause = timedLook || automatedLookTarget().enabled
-                            ? qMin( 50, look_assist_lifecycle::wholeLookBudgetMs( autoplayClock.nsecsElapsed() ) ) : 50;
+                        const int pause = look_assist_lifecycle::automaticPlayRetryMs( lookOn, autoplayClock.nsecsElapsed() );
                         if( const auto retry = pendingStart.lock() )
                             QTimer::singleShot( pause, Qt::PreciseTimer, this, [retry]() { (*retry)(); } );
                         return;

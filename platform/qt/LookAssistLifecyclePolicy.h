@@ -94,6 +94,22 @@ inline int wholeLookBudgetMs( qint64 elapsedNs )
     return elapsedNs < 0 || elapsedNs >= budgetNs ? 0 : int( ( budgetNs - elapsedNs ) / 1000000 );
 }
 
+// The automatic Play (MLVAPP_AUTOPLAY_SECONDS) asks this until it plays or refuses. A spent budget is
+// checked before the wait, so a sampler that never ends cannot hold it past the limit. With Look Assist
+// off there is no limit here, so the sampler is not waited for.
+enum class AutomaticPlayStep { Wait, Refuse, Play };
+inline AutomaticPlayStep automaticPlayStep( bool lookEnabled, bool budgetSpent, bool solving, bool sampling )
+{
+    if( lookEnabled && budgetSpent ) return AutomaticPlayStep::Refuse;
+    return solving || ( lookEnabled && sampling ) ? AutomaticPlayStep::Wait : AutomaticPlayStep::Play;
+}
+
+// The pause before it asks again, never past the limit.
+inline int automaticPlayRetryMs( bool lookEnabled, qint64 elapsedNs )
+{
+    return lookEnabled ? qMin( 50, wholeLookBudgetMs( elapsedNs ) ) : 50;
+}
+
 // A shared preparation can be constrained by both clocks. Negative
 // remaining time is never treated as an unlimited budget.
 inline bool mayStartLookWork( qint64 available, int transitionRemaining, int required )
