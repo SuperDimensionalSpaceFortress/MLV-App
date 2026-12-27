@@ -21176,8 +21176,8 @@ void MainWindow::captureLookAssistBaseline( ReceiptSettings *receipt )
         receipt->setLookAssistBaselineRawWhite( -1 );
 
     receipt->setLookAssistBaselineChromaSmooth( toolButtonChromaSmoothCurrentIndex() );
-    receipt->setLookAssistBaselineValid( true );
     receipt->setLookAssistGradeLanded( false );
+    look_assist_lifecycle::baselineCaptured( *receipt );
 }
 
 void MainWindow::restoreLookAssistBaseline( ReceiptSettings *receipt )
@@ -43845,10 +43845,30 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
              || m_lookAssistDependsOnDynamic.value( ACTIVE_RECEIPT ) == lookAssistSliderState() );
     constexpr int kToggleDrainBoundMs = 2000;   // as for the Look Assist check box
     int waitedMs = 0;
+    // The preparation first: one that ends can still hand the render thread something.
+    const auto work = [this]()
+    {
+        look_assist_lifecycle::DynamicClickWork now;
+        {
+            std::unique_lock<std::mutex> lk( m_playbackPrepMutex, std::try_to_lock );
+            now.prep = !lk.owns_lock() || m_playbackPrepInFlight.inFlightLocked();
+            now.prepQueued = !lk.owns_lock() || m_playbackPrepPendingValid;
+        }
+        now.render = m_pRenderThread && !m_pRenderThread->isIdleNoWaitWithWarms( &now.warmQueued );
+        now.analysis = m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0;
+        return now;
+    };
+    const auto lastWait = [this, checked]()
+    {
+        waitForRenderThreadIdleBeforeCoreMutation( checked ? "look-assist-dynamic-on" : "look-assist-dynamic-off" );
+    };
     const auto renderIdle = [&]()   // only a new grade uses the time of an automated preparation
     {
+        QElapsedTimer clock;
+        clock.start();
         return ( !dependsOnMode || automatedLookBudgetAvailable( kToggleDrainBoundMs ) )
-            && drainRenderAndPrepBoundedNoPump( kToggleDrainBoundMs, &waitedMs )
+            && look_assist_lifecycle::waitForDynamicClick( kToggleDrainBoundMs, dependsOnMode,
+                   [&clock]() { return clock.elapsed(); }, []( int ms ) { QThread::msleep( ms ); }, work, lastWait, &waitedMs )
             && ( !dependsOnMode || automatedLookBudgetAvailable() );
     };
     const auto takeBack = [&]()
@@ -43875,7 +43895,6 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
         m_activeDynamicLookCurve.keyframes.clear();
         m_activeDynamicLookReceipt = nullptr;
         if( checked ) return;
-        waitForRenderThreadIdleBeforeCoreMutation( "look-assist-dynamic-off" );
         if( m_pProcessingObject )
         {
             processingSetExposureStops( m_pProcessingObject,
