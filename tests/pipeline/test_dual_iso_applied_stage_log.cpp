@@ -916,6 +916,11 @@ TEST(DualIsoAppliedOutcome, DngExportBelow14BitHasTheBitDepthAndTheLevelsOfItsSa
                     llrpSetBadPixelMode(video, 0);
                     llrpSetVerticalStripeMode(video, 0);
                     llrpSetPatternNoiseMode(video, 0);
+                    // The DNG reader refuses a file without a camera name, a white balance or an ISO value.
+                    std::memcpy(video->IDNT.cameraName, "Test Camera", sizeof "Test Camera");
+                    video->WBAL.wb_mode = 6;   // WB_CUSTOM: the gains are the white balance
+                    video->WBAL.wbgain_r = video->WBAL.wbgain_g = video->WBAL.wbgain_b = 1024;
+                    video->EXPO.isoValue = 100;
 
                     QByteArray dng_path = dir.filePath(QStringLiteral("frame.dng")).toLocal8Bit();
                     int32_t par[4] = { 1, 1, 1, 1 };
