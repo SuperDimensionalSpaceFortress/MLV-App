@@ -316,6 +316,10 @@ def _runtime_matches_selection(selected, runtime):
     return actual == authored or (mode == "1" and scale != "2" and actual == (authored[0], "0", authored[2]))
 
 
+def _dual_iso(selection):
+    return tuple(selection[key] for key in ("dual_iso_mode", "dual_iso_interp", "dual_iso_alias_map", "dual_iso_fullres"))
+
+
 def dynamic_replay(rows, arm):
     """Validate the sampling -> refresh request -> Play chain and return its comparable fields.
 
@@ -326,6 +330,7 @@ def dynamic_replay(rows, arm):
     binding = generation = None
     cut_in = cut_out = None
     selected = play_selection = None
+    sampled_iso = changed_at = None     # the Dual ISO selection sampled, and the line of the first one shown after it that differs
     launch_raw = launch_inputs = sampler_digest = None
     launch = {}
     landed = {}
@@ -385,9 +390,14 @@ def dynamic_replay(rows, arm):
             # Black is recorded in tenths of a RAW unit. White uses whole units.
             if int(fields["raw_black"]) >= 10 * int(fields["raw_white"]):
                 return events, f"{arm}: invalid RAW level order at line {number}"
+            sampled_iso = sampled_iso or _dual_iso(selected)
+            if changed_at is None and _dual_iso(selected) != sampled_iso:
+                changed_at = number
         elif event == "look_assist.dynamic.sample_rejected":
             continue
         elif event == "look_assist.dynamic.sample_start":
+            # With no selection shown since the last analysis, the next one shown is taken as the one sampled.
+            sampled_iso, changed_at = selected and _dual_iso(selected), None
             launch_raw = fields.get("raw_fixes_enabled")
             launch_inputs = fields.get("inputs_sha256")
             keys =("cut_in", "cut_out", "anchor", "exp", "temp", "tint", "raw_fixes_enabled", "inputs_sha256")
@@ -477,6 +487,9 @@ def dynamic_replay(rows, arm):
                 return events, f"{arm}: Play at line {number} preceded dynamic completion or refresh request"
             if playing:
                 return events, f"{arm}: Play at line {number} without a Stop after the one before"
+            # The binding names the selection that was sampled. Repeating it proves nothing for another one, also when that is undone.
+            if changed_at is not None:
+                return events, f"{arm}: the Dual ISO selection changed at line {changed_at}, with no new sample before Play at line {number}"
             playing = True
             position = _int_or_none(fields.get("position"))
             if (fields.get("file_loaded") != "1" or fields.get("cut_in") != str(cut_in + 1)

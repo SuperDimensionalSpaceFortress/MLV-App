@@ -383,6 +383,82 @@ class DynamicCompletionTests(unittest.TestCase):
         rescued = good.replace("dual_iso_alias_map=0", "dual_iso_alias_map=1")
         self.assertFalse(compare.run(rescued, rescued, require_dynamic=True)["failures"])
 
+    @staticmethod
+    def _selection(mode, interp, alias, fullres):
+        return (f"dual_iso_mode={mode} dual_iso_interp={interp} dual_iso_alias_map={alias} dual_iso_fullres={fullres}")
+
+    def _shown(self, *chosen):
+        """The selection on screen after the sample, as the smoke run logs it."""
+        text = visual().replace(self._selection(1, 0, 0, 1), self._selection(*chosen))
+        self.assertIn(self._selection(*chosen), text)
+        return line("10.960", "0x1", "gui_smoke.visual_state", text)
+
+    def _play_of(self, mode, interp, alias, fullres):
+        """A Play whose runtime agrees with this selection and that repeats the binding of the sample."""
+        interp, alias, fullres = (1, 0, 0) if mode == 2 else (interp, alias, fullres)
+        before = "play_iso=1 play_interp=0 play_alias=0 play_fullres=1 play_force_mean=1"
+        self.assertIn(before, self.play)
+        return self.play.replace(before, f"play_iso={mode} play_interp={interp} play_alias={alias} play_fullres={fullres}"
+                                         f" play_force_mean={int(mode == 1)}")
+
+    def test_a_dual_iso_selection_changed_after_the_sample_is_refused_with_its_reason(self):
+        # Both literal inputs of the review of 259b9370: an HQ sample, then Fast or Off, and Play repeats the binding of the sample.
+        fast = self.play.replace("play_iso=1 play_interp=0 play_alias=0 play_fullres=1 play_force_mean=1",
+                                 "play_iso=2 play_interp=1 play_alias=0 play_fullres=0 play_force_mean=0")
+        off = self.play.replace("play_iso=1", "play_iso=0").replace("play_force_mean=1", "play_force_mean=0")
+        for mode, play in ((2, fast), (0, off)):
+            with self.subTest(mode=mode):
+                self.assertNotEqual(self.play, play)
+                trace = self.trace(self.start, self.done, self.refresh, self._shown(mode, 0, 0, 1), play)
+                report = compare.run(trace, trace, require_dynamic=True)
+                self.assertNotEqual("identical", report["verdict"])
+                self.assertTrue(any("the Dual ISO selection changed at line" in text for text in report["failures"]), report["failures"])
+        # The healthy HQ row, with and without the same selection shown once more.
+        for shown in ((), (self._shown(1, 0, 0, 1),)):
+            trace = self.trace(self.start, self.done, self.refresh, *shown, self.play)
+            report = compare.run(trace, trace, require_dynamic=True)
+            self.assertEqual("identical", report["verdict"])
+            self.assertEqual([], report["failures"])
+
+    def test_play_after_any_other_dual_iso_selection_needs_a_new_sample(self):
+        # Every pair of a sampled and a later selection. The answer is known: only the sampled selection may play.
+        choices = list(itertools.product(range(3), (0, 1), (0, 1), (0, 1)))
+        parts = self.toggle, self.toggled, self.trigger, self.triggered
+        stop = [event.replace("checked=1", "checked=0") for event in parts]
+
+        def refused(sampled, *events):
+            log = self.trace(self.start, self.done, self.refresh, *events).replace(
+                self._selection(1, 0, 0, 1), self._selection(*sampled), 1)
+            return compare.dynamic_replay(compare.parse_log(log), "arm")[1]
+
+        accepted = 0
+        for sampled, later in itertools.product(choices, choices):
+            with self.subTest(sampled=sampled, later=later):
+                shown, play = self._shown(*later), self._play_of(*later)
+                failure = refused(sampled, shown, play)
+                self.assertEqual(sampled == later, failure is None, failure)
+                accepted += failure is None
+                # A new sample and its binding after the change are the evidence that was missing.
+                self.assertIsNone(refused(sampled, shown, self.start, self.done, self.refresh, play))
+                if sampled != later:
+                    self.assertIn("the Dual ISO selection changed at line", failure)
+                    # A change that is undone, and one made between two Plays.
+                    self.assertIsNotNone(refused(sampled, shown, self._shown(*sampled), self._play_of(*sampled)))
+                    self.assertIsNotNone(refused(sampled, self._play_of(*sampled), *stop, shown, play))
+        self.assertEqual(len(choices), accepted)
+
+    def test_a_sample_with_no_selection_shown_before_it_takes_the_next_one(self):
+        analysis = line("09.000", "0x1", "look_assist.setSliders.frame_ready_apply", "analysis_frame=0")
+        hq, fast = (1, 0, 0, 1), (2, 0, 0, 1)
+        sampled = analysis, self.start, self.done, self.refresh
+
+        def refused(*events):
+            return compare.dynamic_replay(compare.parse_log(self.trace(*sampled, *events)), "arm")[1]
+
+        for chosen in (hq, fast):
+            self.assertIsNone(refused(self._shown(*chosen), self._play_of(*chosen)))
+        self.assertIn("the Dual ISO selection changed at line", refused(self._shown(*hq), self._shown(*fast), self._play_of(*fast)))
+
     def test_alias_controls_follow_the_scale_at_each_play(self):
         good = self.trace(self.start, self.done, self.refresh, self.play)
         for scale in (1, 2, 4, 8):
