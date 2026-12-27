@@ -227,12 +227,16 @@ TEST(LookAssistFixtureScene, MotionCamVideoSurvivesAnIncompleteOptionalAudioInde
     QTemporaryDir tmp;
     ASSERT_TRUE(tmp.isValid());
     const auto dispose = [](mr_ctx_t *ctx) { mr_decoder_close(ctx); mr_decoder_free(ctx); };
-    enum Case { ShortAudio, BadMetadata, Intact, NoAudio, BrokenFooter };
-    for (Case variant : {ShortAudio, BadMetadata, Intact, NoAudio, BrokenFooter})
+    enum Case { ShortAudio, MissingFirst, MissingSecond, MissingByte, ShortHeader,
+                BadMetadata, Intact, NoAudio, BrokenFooter };
+    for (Case variant : {MissingFirst, MissingSecond, MissingByte, ShortHeader,
+                         ShortAudio, BadMetadata, Intact, NoAudio, BrokenFooter})
     {
-        const bool shortAudio = variant == ShortAudio;
+        const bool shortAudio = variant == ShortAudio || variant == MissingFirst
+            || variant == MissingSecond || variant == MissingByte || variant == ShortHeader;
         const bool badMetadata = variant == BadMetadata;
         const bool hasAudio = !shortAudio && variant != NoAudio;
+        const bool writeEntry = hasAudio || variant == MissingSecond || variant == MissingByte;
         QByteArray bytes;
         const auto append = [&](const auto &value) {
             bytes.append(reinterpret_cast<const char *>(&value), int(sizeof(value)));
@@ -245,7 +249,7 @@ TEST(LookAssistFixtureScene, MotionCamVideoSurvivesAnIncompleteOptionalAudioInde
         memcpy(header.ident, MCRAW_CONTAINER_ID, 7);
         header.version = MCRAW_CONTAINER_VERSION;
         append(header);
-        item(METADATA, R"({"whiteLevel":4095,"blackLevel":64,"sensorArrangement":"rggb"})");
+        item(METADATA, R"({"whiteLevel":4095,"blackLevel":64,"sensorArrangement":"rggb","extraData":{"audioChannels":2,"audioSampleRate":48000}})");
         mr_buffer_offset_t frames[2]{};
         for (int i = 0; i < 2; ++i)
         {
@@ -254,16 +258,18 @@ TEST(LookAssistFixtureScene, MotionCamVideoSurvivesAnIncompleteOptionalAudioInde
             item(METADATA, badMetadata && !i ? "[" : R"({"width":32,"height":16,"pixelFormat":"raw16"})");
         }
         const auto audioOffset = bytes.size();
-        if (hasAudio) item(AUDIO_DATA, "pcm");
+        if (writeEntry) item(AUDIO_DATA, "pcm0");
         if (variant != NoAudio)
         {
             append(mr_item_t{AUDIO_INDEX, sizeof(mr_audio_index_t)});
-            append(mr_audio_index_t{shortAudio ? 4 : 1, 0});
+            append(mr_audio_index_t{variant == ShortAudio ? 4 : variant == MissingSecond ? 2 : 1, 0});
+            if (variant == ShortHeader) bytes.chop(1);
         }
-        // On the short leg only 56 bytes of video index and footer follow,
-        // fewer than the 64 bytes requested by the optional audio table.
+        // The first video offset looks just like an audio entry to fread.
+        // Even a single missing byte must discard the entire optional table.
         const auto audioStart = bytes.size();
-        if (hasAudio) append(mr_buffer_offset_t{int64_t(audioOffset), 0});
+        if (writeEntry) append(mr_buffer_offset_t{int64_t(audioOffset), 0});
+        if (variant == MissingByte) bytes.chop(1);
         const auto indexStart = bytes.size();
         append(frames);
         append(mr_item_t{BUFFER_INDEX, sizeof(mr_buffer_index_t)});
@@ -329,6 +335,23 @@ TEST(LookAssistFixtureScene, MotionCamVideoSurvivesAnIncompleteOptionalAudioInde
             ASSERT_TRUE(stoppedAt >= 0);
             ASSERT_EQ(stoppedAt, ftell(input));
         }
+        if (variant == Intact)
+        {
+            // Expire as the complete table read returns, before publication.
+            ctx.reset(mr_decoder_new(0));
+            ASSERT_TRUE(bool(ctx));
+            ASSERT_EQ(0, mr_decoder_open(ctx.get(), path.constData()));
+            FILE *stream = mr_get_file_handle(ctx.get());
+            bool readingAudio = false;
+            ReceiptApplier::AnalysisIoScope stop([&] {
+                if (ftell(stream) == audioStart) readingAudio = true;
+                return readingAudio && ftell(stream) > audioStart;
+            });
+            ASSERT_EQ(int(kMrErrorCancelled), mr_decoder_parse(ctx.get()));
+            ASSERT_TRUE(readingAudio);
+            ASSERT_EQ(0u, mr_get_audio_packet_count(ctx.get()));
+            ASSERT_TRUE(!mr_get_audio_index(ctx.get()));
+        }
         if (!shortAudio) continue;
         auto name = path;
         char error[1024] = {};
@@ -338,18 +361,6 @@ TEST(LookAssistFixtureScene, MotionCamVideoSurvivesAnIncompleteOptionalAudioInde
         ASSERT_EQ(2u, getMlvFrames(video.get()));
         ASSERT_EQ(32, int(getMlvWidth(video.get())));
         ASSERT_EQ(0, int(video->audios));
-        ctx.reset(mr_decoder_new(0));
-        ASSERT_TRUE(bool(ctx));
-        ASSERT_EQ(0, mr_decoder_open(ctx.get(), path.constData()));
-        FILE *stream = mr_get_file_handle(ctx.get());
-        bool readingAudio = false;
-        ReceiptApplier::AnalysisIoScope stop([&] {
-            if (ftell(stream) == audioStart) readingAudio = true;
-            return readingAudio && ftell(stream) > audioStart;
-        });
-        ASSERT_EQ(int(kMrErrorCancelled), mr_decoder_parse(ctx.get()));
-        ASSERT_TRUE(readingAudio);
-        ASSERT_EQ(0u, mr_get_audio_packet_count(ctx.get()));
     }
 }
 

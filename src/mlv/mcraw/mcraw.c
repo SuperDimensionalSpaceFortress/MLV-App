@@ -526,11 +526,16 @@ static int mr_read_audio_offset(mr_ctx_t *ctx)
         return mr_set_error(ctx, kMrErrorSeek, "Failed to seek to audio index");
     }
 
-    while (1)
+    // The mandatory video index follows the optional audio data. Its
+    // entries have the same layout, so a full fread can cross the boundary.
+    if (curOffset < 0 || curOffset >= ctx->index_data_offset) return 0;
+    uint64_t remaining = (uint64_t)(ctx->index_data_offset - curOffset);
+    while (remaining >= sizeof(mr_item_t))
     {
         mr_item_t item = {};
 
         if (mr_read(&item, sizeof(mr_item_t), 1, ctx->fd) != 1) break;
+        remaining -= sizeof(item);
 
         // Skip things we don't need
         if (item.type == BUFFER ||
@@ -538,6 +543,8 @@ static int mr_read_audio_offset(mr_ctx_t *ctx)
             item.type == AUDIO_DATA ||
             item.type == AUDIO_DATA_METADATA)
         {
+            if (item.size > remaining) break;
+            remaining -= item.size;
             res = mr_fseek(ctx->fd, item.size, SEEK_CUR);
 
             if (res != 0) {
@@ -548,9 +555,12 @@ static int mr_read_audio_offset(mr_ctx_t *ctx)
         {
             mr_audio_index_t index = {};
 
-            if (mr_read(&index, sizeof(mr_audio_index_t), 1, ctx->fd) != 1
+            if (remaining < sizeof(index)
+                || mr_read(&index, sizeof(mr_audio_index_t), 1, ctx->fd) != 1
                 || index.numOffsets <= 0 || index.numOffsets > UINT32_MAX
                 || (uint64_t)index.numOffsets > SIZE_MAX / sizeof(mr_buffer_offset_t)) break;
+            remaining -= sizeof(index);
+            if ((uint64_t)index.numOffsets > remaining / sizeof(mr_buffer_offset_t)) break;
 
             // Audio is optional. Publish only a complete table, so a short
             // read neither hides the video nor exposes half-filled offsets.
