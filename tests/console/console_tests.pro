@@ -22,6 +22,7 @@ SOURCES += \
     $$REPO_ROOT/tests/common/repo_paths.cpp \
     $$REPO_ROOT/platform/qt/ReceiptSettings.cpp \
     $$REPO_ROOT/platform/qt/DownloadManager.cpp \
+    $$REPO_ROOT/tests/console/test_transcode_runner.cpp \
     $$REPO_ROOT/src/mlv/frame_caching.c \
     $$REPO_ROOT/src/mlv/pipeline_stage_capture.c \
     $$REPO_ROOT/src/batch/BatchContext.cpp \
@@ -69,6 +70,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_playback_quality_auto_mode.cpp \
     $$REPO_ROOT/tests/console/test_receipt_loader.cpp \
     $$REPO_ROOT/tests/console/test_receipt_applier.cpp \
+    $$REPO_ROOT/tests/console/test_thumbnail_look_assist_worker.cpp \
     $$REPO_ROOT/tests/console/test_look_assist_scene.cpp \
     $$REPO_ROOT/tests/console/test_look_assist_flavors.cpp \
     $$REPO_ROOT/tests/console/test_look_assist_dynamic.cpp \
@@ -191,6 +193,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/AtomicFileReplace.h \
     $$REPO_ROOT/platform/qt/SyncDownloadWaiter.h \
     $$REPO_ROOT/platform/qt/DownloadManager.h \
+    $$REPO_ROOT/platform/qt/TranscodeJobRunner.h \
     $$REPO_ROOT/platform/qt/GpuExportProof.h \
     $$REPO_ROOT/platform/qt/BatchWorkerPool.h \
     $$REPO_ROOT/platform/qt/BatchManager.h \

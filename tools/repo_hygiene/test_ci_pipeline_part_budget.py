@@ -845,6 +845,78 @@ class PipelinePartBudgetTests(unittest.TestCase):
         self.assertIn(group, solo_pattern)
         self.assertGreater(worst_seconds(solo_pattern.replace(group, "", 1)), SHARD_BOUND_SECONDS)
 
+    def test_the_four_heavy_sampler_process_tests_each_run_alone(self) -> None:
+        # CI-FLAKE-PIPELINE-SHARD-SAMPLER-BUDGET-1: job 159790962487 killed shard exact-82 (12 LookAssistSamplerProcess tests) at 240 s
+        # (exit 124). These four are about 130 s of its 138 s on a median runner.
+        for name in SAMPLER_PROCESS_SOLOS:
+            with self.subTest(test=name):
+                self.assertIn(name, self.test_names)
+                owners = [shard for shard in self.shards if name in shard.tests]
+                self.assertEqual([shard.tests for shard in owners], [(name,)])
+                self.assertIn("-solo", owners[0].name)
+        # Only those four leave their windows; the class's other tests stay in shared shards, each in exactly one.
+        alone = {shard.tests[0] for shard in self.shards if "-solo" in shard.name}
+        self.assertEqual({name for name in alone if name.startswith("LookAssistSamplerProcess.")}, set(SAMPLER_PROCESS_SOLOS))
+        self.assertEqual(sorted(name for shard in self.shards for name in shard.tests), sorted(self.test_names))
+
+    def test_a_later_sampler_process_test_that_starts_with_a_solo_name_stays_shared(self) -> None:
+        # Whatever follows a solo name makes another test, so the names the pattern spells for this class are read whole: exactly the
+        # four, each between ^ and $, and no open prefix that a later name of the class could start with.
+        solo_pattern = _solo_pattern(self.part_job)
+        suite = "lookassistsamplerprocess."
+
+        def spelled(pattern: str) -> set[str]:
+            found = set()
+            for spelling in _solo_spellings(pattern):
+                literal = spelling.strip("^$").lower()
+                if literal.startswith(suite) or (not spelling.endswith("$") and suite.startswith(literal)) or not spelling.startswith("^"):
+                    found.add(spelling)
+            return found
+
+        four = {"^" + name + "$" for name in SAMPLER_PROCESS_SOLOS}
+        self.assertEqual(spelled(solo_pattern), four)
+        for added in ("^LookAssistSamplerProcess\\.EachFailed", "^LookAssistS", "ExactlyOnce$", "^LookAssistSamplerProcess\\.AHeldClipKeepsItsName$"):
+            with self.subTest(added=added):
+                self.assertNotEqual(spelled(solo_pattern + "|" + added), four)
+        # The same in the plan: every test, the later ones included, is in exactly one shard, and only an open end makes one solo.
+        group = "^LookAssistSamplerProcess\\.(" + "|".join(name.split(".", 1)[1] for name in SAMPLER_PROCESS_SOLOS) + ")$"
+        self.assertIn(group, solo_pattern)
+        later = {name + end for name in SAMPLER_PROCESS_SOLOS for end in ("Lite", "_Smoke", "2")}
+        names = sorted(set(self.test_names) | later)
+
+        def made_solo(pattern: str) -> set[str]:
+            shards = plan.build_shards(names, _tests_per_shard(self.part_job), pattern)
+            self.assertEqual(sorted(name for shard in shards for name in shard.tests), names)
+            return {name for shard in shards if "-solo" in shard.name for name in shard.tests} & later
+
+        self.assertEqual(made_solo(solo_pattern), set())
+        for name in SAMPLER_PROCESS_SOLOS:
+            with self.subTest(unanchored=name):
+                kept = [other.split(".", 1)[1] for other in SAMPLER_PROCESS_SOLOS if other != name]
+                open_ended = "^LookAssistSamplerProcess\\.(" + "|".join(kept) + ")$|^" + name.replace(".", "\\.")
+                self.assertEqual(made_solo(solo_pattern.replace(group, open_ended, 1)), {name + end for end in ("Lite", "_Smoke", "2")})
+
+    def test_no_cut_of_the_windows_brings_a_sampler_process_group_near_the_bound(self) -> None:
+        # A test added earlier in the alphabet moves every later window by one name, so the groups are priced for each of the 12
+        # ways the windows can fall on the class, on the slowest job measured.
+        width = _tests_per_shard(self.part_job)
+
+        def worst_seconds(pattern: str) -> float:
+            worst = 0
+            for shift in range(width):
+                names = [f"AAA.Pad{number:02d}" for number in range(shift)] + self.test_names
+                for shard in plan.build_shards(names, width, pattern):
+                    if any(name.startswith("LookAssistSamplerProcess.") for name in shard.tests):
+                        worst = max(worst, plan.shard_millis(shard, self.weights))
+            return worst / 1000 * SLOWEST_SAMPLER_WEEK_JOB
+
+        solo_pattern = _solo_pattern(self.part_job)
+        self.assertLess(worst_seconds(solo_pattern), SHARD_BOUND_SECONDS)
+        # The same weights with the four tests back in their windows are over it, so the check above can fail.
+        group = "|^LookAssistSamplerProcess\\.(" + "|".join(name.split(".", 1)[1] for name in SAMPLER_PROCESS_SOLOS) + ")$"
+        self.assertIn(group, solo_pattern)
+        self.assertGreater(worst_seconds(solo_pattern.replace(group, "", 1)), SHARD_BOUND_SECONDS)
+
     def test_the_raw_levels_look_assist_tests_each_run_alone(self) -> None:
         # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1: merge_group runs 50014137357 and 50030892010 killed shard exact-94 (the 12
         # RawLevelsPipeline tests P5..R6A5) at 240 s (exit 124); six green runs took 97-184 s. Six of its tests run headless Look
@@ -1063,6 +1135,17 @@ THREAD_IDENTITY_SOLOS = (
 # The bound on one shard's process, and the slowest of 784 green part jobs (2026-12-17..24) against the median job.
 SHARD_BOUND_SECONDS = 240
 SLOWEST_MEASURED_JOB = 1.91
+
+# The four heavy LookAssistSamplerProcess tests that run alone, in the order $soloPattern names them
+# (CI-FLAKE-PIPELINE-SHARD-SAMPLER-BUDGET-1).
+SAMPLER_PROCESS_SOLOS = (
+    "LookAssistSamplerProcess.ChildCurveEqualsTheInProcessCurve",
+    "LookAssistSamplerProcess.ChildNeverWritesPlayerCaptureOrTimingOutputs",
+    "LookAssistSamplerProcess.EachFailedChildFallsBackExactlyOnce",
+    "LookAssistSamplerProcess.EveryWorkerCountGivesTheSameCurve",
+)
+# The slowest of 960 green part jobs (2026-12-22..25) against the median job.
+SLOWEST_SAMPLER_WEEK_JOB = 1.93
 
 # The six Look Assist RawLevelsPipeline tests that run alone (CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1).
 RAW_LEVELS_LOOK_ASSIST_SOLOS = (

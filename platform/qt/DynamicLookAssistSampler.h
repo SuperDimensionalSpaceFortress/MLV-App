@@ -58,6 +58,8 @@ public:
         lookassist::LookAssistDynamicConfig config;
         int downscaleFactor = 8;
         QByteArray expectedSourceStamp;
+        QByteArray expectedDarkFrame;
+        bool requireDarkFrame = false;
         bool requireSourceIdentity = false;
         std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
         // Private clips metered in parallel. Part of the job, so that a child process uses the player's count.
@@ -356,8 +358,11 @@ private:
     /* A private clip ready to be metered. The receipt sets raw corrections on the clip itself and levels on its processing
      * object, so every worker's clip gets both; without them it would meter another picture than the first clip does.
      * graded: whether the whole grade is on it. A malformed curve is laid on none, and memory can run out for one of them. */
-    static mlvObject_t *openGradedClip( const Job &job, int cores, bool *graded )
+    static mlvObject_t *openGradedClip( const Job &job, int cores, bool *graded,
+                                        const std::function<bool()> &cancelled )
     {
+        if( cancelled() ) return nullptr;
+        const ReceiptApplier::AnalysisIoScope io( cancelled );
         mlvObject_t *clip = openPrivateClipForSampling( job.clipPath );
         processingObject_t *proc = clip ? initProcessingObject() : nullptr;
         if( !proc )
@@ -370,7 +375,12 @@ private:
         setMlvCpuCores( clip, cores );
 
         ReceiptSettings receiptCopy = job.receipt;
-        ReceiptApplier::applyToMlv( &receiptCopy, clip, proc );
+        ReceiptApplier::applyToMlv( &receiptCopy, clip, proc, nullptr, cancelled );
+        if( cancelled() )
+        {
+            closeGradedClip( clip );
+            return nullptr;
+        }
         *graded = ReceiptApplier::applyLookAssistGradeToProcessing( &receiptCopy, proc );
         processingSetExposureStops( proc, receipt_grade::exposureStops( job.anchorKeyframe.exposure ) );
         processingSetWhiteBalance( proc, job.anchorKeyframe.temperature, receipt_grade::tint( job.anchorKeyframe.tint ) );
@@ -437,7 +447,12 @@ private:
                 Qt::QueuedConnection );
         };
 
-        if( task.isolated )
+        if( task.job.requireDarkFrame && task.job.expectedDarkFrame.isEmpty() )
+        {
+            deliver( task, std::move( result ) );
+            return;
+        }
+        if( task.isolated && !task.job.requireDarkFrame )
         {
             IsolatedOutcome outcome = task.isolated( task.job, isCancelled, forwardProgress );
             if( isCancelled() )
@@ -469,7 +484,7 @@ private:
 
         const int samplerCores = qBound( 1, QThread::idealThreadCount() / 2, 8 );
         bool graded = false;
-        mlvObject_t *privateMlv = openGradedClip( task.job, samplerCores, &graded );
+        mlvObject_t *privateMlv = openGradedClip( task.job, samplerCores, &graded, isCancelled );
         if( !privateMlv )
         {
             deliver( task, std::move( result ) );
@@ -484,13 +499,15 @@ private:
         if( !isCancelled() )
         {
             lookassist::LookAssistKeyframeCurve curve;
-            const int parallelWorkerCount = qBound( 1, task.job.workerCount, 4 );
+            // External dark frames load lazily. An idle worker has no pixels
+            // to verify, so keep the calibrated cut on one checked decoder.
+            const int parallelWorkerCount = task.job.requireDarkFrame ? 1 : qBound( 1, task.job.workerCount, 4 );
             std::vector<mlvObject_t *> extraMlvObjects;
             bool sourceMatched = !checkSourceIdentity || matchesExpectedSource( privateMlv );
             for( int w = 1; w < parallelWorkerCount && sourceMatched && !isCancelled(); ++w )
             {
                 bool sameGrade = false;
-                mlvObject_t *extra = openGradedClip( task.job, qMax( 1, samplerCores / parallelWorkerCount ), &sameGrade );
+                mlvObject_t *extra = openGradedClip( task.job, qMax( 1, samplerCores / parallelWorkerCount ), &sameGrade, isCancelled );
                 if( extra && sameGrade == graded )
                 {
                     if( checkSourceIdentity && !matchesExpectedSource( extra ) )
@@ -525,7 +542,11 @@ private:
                 forwardProgress,
                 extraMlvObjects,
                 &result.allSamplesMeasured );
-            if( ok && checkSourceIdentity )
+            // Only a successful decode can prove which calibration was used.
+            if( ok && task.job.requireDarkFrame )
+                sourceMatched = extraMlvObjects.empty()
+                    && task.job.expectedDarkFrame == ReceiptApplier::loadedDarkFrameDigest( privateMlv );
+            if( ok && sourceMatched && checkSourceIdentity )
             {
                 sourceMatched = matchesExpectedSource( privateMlv );
                 for( const mlvObject_t *extra : extraMlvObjects )

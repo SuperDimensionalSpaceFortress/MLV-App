@@ -29,6 +29,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tools.repo_hygiene import test_dual_venue_evidence as dve
 from tools.repo_hygiene.synthetic_mlv import FRAMES_30S_AT_23976, write_synthetic_mlv
@@ -44,9 +45,18 @@ from tools.repo_hygiene.test_dual_venue_evidence import (
     git,
     lf,
     requires_windows_pwsh,
-    run_pwsh,
     run_pwsh_many,
 )
+
+# CORE-PARTITION-R10-B1-ENDPOINT-GAP-1 r3 (sol r2): a fixture knob is set by the test that wants it and by nothing else. An inherited one reached runs
+# that never asked: the B1 exit sweep re-runs the prelude at 292 points, so an inherited 2500 ms host pause was 730 s of real sleeps there. Each is set
+# empty (every reader tests the value) in every pwsh this file starts through run_pwsh; env_extra overrides.
+FIXTURE_KNOBS = ("CP_SETUP_DELAY_MS", "CP_ENUM_DELAY_MS", "CP_LOAD_STARVE_MS", "CP_LOAD_JOIN_HOLD_MS", "CP_TEARDOWN_DELAY_MS", "CP_HOST_PAUSE",
+                 "CP_WALL_STALL_MS", "CP_FIXTURE_NOW_UTC")
+
+
+def run_pwsh(args: list[str], env_extra: dict | None = None, timeout: int = 600) -> subprocess.CompletedProcess:
+    return dve.run_pwsh(args, {**dict.fromkeys(FIXTURE_KNOBS, ""), **(env_extra or {})}, timeout)
 
 # The generator's one core-partition seam, and the line a copy of the generator gets instead to turn every core-partition emission off.
 SEAM_ON = re.compile(r"(?m)^\$corePartitionEmit = \[bool\]\$CorePartitionTelemetry(?=\r?$)")
@@ -836,6 +846,34 @@ class CorePartitionGeneratorTests(unittest.TestCase):
         proc = self.proc[key]
         self.assertEqual(proc.returncode, 0, f"{key}: {proc.stdout[-2000:]}{proc.stderr[-2000:]}")
         return self.out[key].read_text(encoding="utf-8")
+
+    def test_the_helper_the_job_runs_is_the_one_b1_lifts_and_pins(self) -> None:
+        """CORE-PARTITION-R10-B1-ENDPOINT-GAP-1 r3 (adversary 28934e80 A1): B1 lifts the helper from the generator's source by its first assignment and
+        each function's definition, so a later rewrite of either (before or inside the splice) would reach the job and not B1 or its digest pin. The
+        helper the generated job runs must tokenize as the lifted text does, through the generator's own line filter. The mutant, first: the lifted text
+        with its poll rewritten, or a culture-ignorable character inside a string, must not match, so the comparison can fail. Every partition arm carries the
+        same payload and launches it as emitted (adversary 03aa2d05 A1, A2): a job that rebinds it before the launch is refused."""
+        jobs = {key: self.job(key) for key in ("a", "b1", "b2", "cuda-b2")}
+        blobs = {key: re.findall(r"(?m)^\$CorePartitionHelperEncoded = '([A-Za-z0-9+/=]+)'$", text) for key, text in jobs.items()}
+        self.assertEqual([len(found) for found in blobs.values()], [1] * len(jobs), "a job does not carry exactly one encoded helper")
+        self.assertEqual(len({found[0] for found in blobs.values()}), 1, "the arms carry different helpers")
+        for key, text in jobs.items():
+            with self.subTest(job=key):
+                self.assertEqual(helper_launch_faults(text), [])
+                for planted in ("$CorePartitionHelperEncoded = 'x'", "$corepartitionhelperencoded += 'x'", "$cpPsi.Arguments = 'x'", "$cpPsi = $other",
+                                # sol r3 (81a1c34c): a braced, a scoped and an aliased receiver, another letter case, a backtick inside the name
+                                "${cpPsi}.Arguments = $other", "$script:cpPsi.Arguments = $other", "$launchInfo = $cpPsi",
+                                "${CPPSI}.ARGUMENTS = $other", "${cp`Psi}.Arguments = $other"):
+                    self.assertNotEqual(helper_launch_faults(text.replace(HELPER_LAUNCH, planted + "\n" + HELPER_LAUNCH)), [], planted)
+        emitted = self.tmp / "emitted-helper.ps1"
+        emitted.write_bytes(base64.b64decode(blobs["a"][0]).decode("utf-16-le").encode("utf-8"))
+        script = self.tmp / "emitted-helper-check.ps1"
+        script.write_text(EMITTED_HELPER_CHECK, encoding="utf-8")
+        proc = run_pwsh(["-File", str(script)], env_extra={"CP_GEN": str(GENERATOR), "CP_EMITTED": str(emitted)})
+        self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
+        got = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertGreater(got["tokens"], 1000, got)
+        self.assertEqual([got["mutants"], got["accepted"], got["emitted"]], [5, 0, True], f"the job's helper is not the text B1 pins: {got}")
 
     def test_unset_arguments_emit_the_job_the_generator_emits_with_its_core_partition_seam_off(self) -> None:
         """r6 (BACHELOR-CUDA-PRESENTMON-CSV-MISSING-1): the no-feature job comes from this tree's own generator, so an edit elsewhere in the
@@ -2935,6 +2973,74 @@ $fn = @{}; foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Aut
 $hb = ($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$corePartitionHelperBody' }, $true) | Select-Object -First 1).Right.Expression.Value
 """
 
+# CORE-PARTITION-R10-B1-ENDPOINT-GAP-1 r3: the lifted text (the three functions, then the body, as the generator splices them) against the helper a generated
+# job runs (CP_EMITTED). The lifted side gets the generator's line filter (indentation, blank and whole-line comment lines dropped); the spaces it drops
+# around '=' do not change a token.
+EMITTED_HELPER_CHECK = HELPER_SOURCE + r"""
+function Get-CpTokens([string]$Text) {
+    $t = $null; $e = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$t, [ref]$e)
+    if (@($e).Count) { throw "$(@($e).Count) parse error(s)" }
+    @($t | ForEach-Object { if ($_.Kind -eq 'NewLine') { 'NewLine' } else { "$($_.Kind) $($_.Text.Replace("`r`n", "`n"))" } })
+}
+$lifted = (@('Format-CorePartitionMask', 'Get-CorePartitionTopology', 'Test-CorePartitionMaskClass') | ForEach-Object { $fn[$_] }) -join "`n"
+$lifted = $lifted + "`n" + $hb
+$lifted = @($lifted -split "\r?\n" | ForEach-Object { $_.TrimStart() } | Where-Object { $_ -ne '' -and -not $_.StartsWith('#') }) -join "`n"
+foreach ($a in 'Start-Sleep -m 200', "'OrdinalIgnoreCase'") { if (-not $lifted.Contains($a)) { throw "the helper changed shape (the mutant anchor $a)" } }
+$want = (Get-CpTokens $lifted) -join "`n"
+$got = Get-CpTokens ([IO.File]::ReadAllText($env:CP_EMITTED))
+# Ordinal, never -ceq: that is a culture comparison, which ignores a soft hyphen or a zero-width character inside a string.
+function Test-CpSame($Tokens) { [string]::Equals(($Tokens -join "`n"), $want, [StringComparison]::Ordinal) }
+$mutants = @($lifted.Replace('Start-Sleep -m 200', 'Start-Sleep -m 2e3'))
+foreach ($c in 0x00AD, 0x200B, 0x200D, 0xFEFF) { $mutants += $lifted.Replace("'OrdinalIgnoreCase'", "'Ordinal" + [char]$c + "IgnoreCase'") }
+[ordered]@{ tokens = @($got).Count; emitted = (Test-CpSame $got); mutants = $mutants.Count
+    accepted = @($mutants | Where-Object { Test-CpSame (Get-CpTokens $_) }).Count } | ConvertTo-Json -Compress
+"""
+
+# The one line of a generated job that hands the helper its payload (adversary 03aa2d05 A1).
+HELPER_LAUNCH = ('$cpPsi = [Diagnostics.ProcessStartInfo]::new("$env:ProgramFiles\\PowerShell\\7\\pwsh.exe", "-NoLogo -NoProfile -NonInteractive '
+                 '-ExecutionPolicy Bypass -EncodedCommand $CorePartitionHelperEncoded")')
+
+
+# Every line of a generated job that names the start info, in order, as the generator emits them: the same for every partition arm.
+HELPER_START_INFO_LINES = [
+    HELPER_LAUNCH,
+    "$cpPsi.UseShellExecute = $false",
+    "$cpPsi.CreateNoWindow = $true",
+    "$cpPsi.Environment['MLV_CP_EXE'] = $exePath",
+    "$cpPsi.Environment['MLV_CP_STOP'] = $corePartitionStopFile",
+    "$cpPsi.Environment['MLV_CP_READY'] = $corePartitionReadyFile",
+    "$cpPsi.Environment['MLV_CP_LAUNCH'] = $corePartitionLaunchFile",
+    "$cpPsi.Environment['MLV_CP_MEASURED'] = $corePartitionMeasuredFile",
+    "$cpPsi.Environment['MLV_CP_OUT'] = $corePartitionHelperOut",
+    "$cpPsi.Environment['MLV_CP_BENCH'] = [string]$CorePartitionBenchMask",
+    "$cpPsi.Environment['MLV_CP_LOAD'] = [string]$CorePartitionLoadMask",
+    "$cpPsi.Environment['MLV_CP_HELPER'] = [string]$CorePartitionHelperAffinity",
+    "$cpPsi.Environment['MLV_CP_THREADS'] = [string]$CorePartitionLoadThreads",
+    "$cpPsi.Environment['MLV_CP_NONCE'] = $corePartitionHelperNonce",
+    "$cpPsi.Environment['MLV_CP_DEADLINE_MS'] = [string][int64](30000 + [double]$SmokeProcessTimeoutMs + 60000)",
+    "$corePartitionHelper = [Diagnostics.Process]::Start($cpPsi)",
+]
+
+
+def helper_launch_faults(job: str) -> list[str]:
+    """Why a generated job may not hand its helper the payload it was emitted with. An allow-list (sol r3 on 81a1c34c: a list of refused rewrites
+    always has one more spelling): the lines naming the payload variable, and the lines naming the start info (any letter case; backticks are dropped
+    to ask that question only), must be exactly the emitted ones, in order, compared as written but for leading and trailing blanks.
+    A line that reaches either without writing its name out (one built at run time, Get-Variable ('cp' + 'Psi'), or a wildcard) stays outside."""
+    def naming(name: str) -> list[str]:
+        return [line.strip(" \t") for line in job.split("\n") if name in line.replace("`", "").casefold()]
+
+    faults = []
+    # The literal's value is the payload itself, which the caller compares with the lifted helper.
+    payload = [re.sub(r"^(\$CorePartitionHelperEncoded = )'[A-Za-z0-9+/=]+'$", r"\1<payload>", line) for line in naming("corepartitionhelperencoded")]
+    if payload != ["$CorePartitionHelperEncoded = <payload>", HELPER_LAUNCH]:
+        faults.append("the lines that name the payload variable changed")
+    if naming("cppsi") != HELPER_START_INFO_LINES:
+        faults.append("the lines that name the start info changed")
+    return faults
+
+
 # r10 B1 (sol r9 B1), the real helper body with a process double for the measured app (never MLVApp) and a stub counter category (the counters are not
 # under test; a real read can take hundreds of ms inside a poll). 2.5 s after its first sighting the double's affinity read, which the helper makes after
 # the liveness query that saw it alive, either returns at once (tight: the control) or stalls 1500 ms (delayed: a descheduled helper); the app exits
@@ -2943,6 +3049,29 @@ B1_DRIVER = HELPER_SOURCE + r"""
 $cat = "[Diagnostics.PerformanceCounterCategory]::new('Processor Information')"
 if (-not $hb.Contains($cat)) { throw 'the helper no longer reads the Processor Information category (the stub anchor)' }
 $hb = $hb.Replace($cat, '$cpFakeCat')
+# CORE-PARTITION-R10-B1-ENDPOINT-GAP-1: the helper runs on a counted clock (New-CpWatch and Get-CpNow in the prelude), which only a Start-Sleep moves, by
+# exactly what it asked for: the helper's own poll sleep and the pauses this fixture injects. So its stamps and its verdict are the polls and stalls it
+# decided on, and time the host takes from it is in neither.
+# A clock read or wait the counted clock does not count would let uncounted time back in, and a list of refused ones always has one more spelling (a quoted
+# .'Join'(), a second stopwatch, the poll sleep inside a loop, a busy loop with no call at all: adversary 27cdb2ef A1-A3). So the helper's generator text,
+# the three spliced functions (one of them could redefine Start-Sleep) and the body, is allowed only as it is: it must hash to the pin below, and it is
+# checked before any fixture-only hold is added. Only CRLF is read as LF: a lone CR ends a PowerShell line, so it stays in the text (adversary ea7fcedd
+# A1, A3). A change to any of the four is refused here: check that every wait and clock read it adds is one the counted clock counts, then pin the digest
+# the refusal prints.
+# $cpCounted $false leaves the helper on the host's clocks, for a test of those clocks themselves (R11_HELPER_BASE_DRIVER).
+$cpCounted = $true
+$cpFns = (@('Format-CorePartitionMask', 'Get-CorePartitionTopology', 'Test-CorePartitionMaskClass') | ForEach-Object { $fn[$_] }) -join "`n"
+if ($cpCounted) {
+    $hbSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($cpFns + "`n" + $hb).Replace("`r`n", "`n"))))
+    if ($hbSha -cne 'C76B82AD388FBE82877A3F1EADF09DF6EE8FE5CAC5EE2604E78B5F0B6CBAF279') { throw "the helper body is not the pinned one (sha256 $hbSha)" }
+    $hb = ($hb -replace '\[DateTime\]::UtcNow|\$dt::UtcNow', '(Get-CpNow)').Replace('$cw = [Diagnostics.Stopwatch]::StartNew()', '$cw = New-CpWatch')
+    if ($hb -match 'UtcNow|::Now\b|StartNew|Get-Date|TickCount' -or [regex]::Matches($hb, 'GetTimestamp').Count -ne 1 -or -not $hb.Contains('$cw = New-CpWatch')) { throw 'the helper reads a clock the counted clock does not replace' }
+}
+# The load worker is a real thread. How long the host takes to let it end is not under test here (B4_DRIVER holds one past the 5000 ms join), so the join
+# waits for it; a worker that never ends is this driver's own 90 s kill.
+$lj = 't.Join(5000)'
+if (-not $hb.Contains($lj)) { throw 'the helper no longer joins its load workers (the join anchor)' }
+$hb = $hb.Replace($lj, 't.Join(-1)')
 # CORE-PARTITION-R14B-A1A-TIMING-1 r2: the knob (CP_LOAD_STARVE_MS, default none) holds the real load worker off its first pass for that long, as a host that
 # gives a BelowNormal thread no CPU does, so the fixture is proven independent of how soon the worker's first pass completes. The hold is a 5 ms sleep loop
 # that ends at the stop flag, so Halt() joins it at once, as it joins a starved worker that gets CPU again (the hold is not a second, join-time mechanism).
@@ -2951,18 +3080,35 @@ if ($env:CP_LOAD_STARVE_MS) {
     if (-not $hb.Contains($lp)) { throw 'the helper no longer has the load worker loop (the starve anchor)' }
     $hb = $hb.Replace($lp, "for (int sl = 0; sl < $([int]$env:CP_LOAD_STARVE_MS) && !stop; sl += 5) { System.Threading.Thread.Sleep(5); } " + $lp)
 }
+# CORE-PARTITION-R10-B1-ENDPOINT-GAP-1: the knob (CP_LOAD_JOIN_HOLD_MS, default none) keeps the worker from ending for that long after the stop flag.
+if ($env:CP_LOAD_JOIN_HOLD_MS) {
+    $lt = 'Interlocked.Add(ref total, (long)b.Length * 8); }'
+    if (-not $hb.Contains($lt)) { throw 'the helper no longer has the load worker loop (the join-hold anchor)' }
+    $hb = $hb.Replace($lt, "$lt System.Threading.Thread.Sleep($([int]$env:CP_LOAD_JOIN_HOLD_MS));")
+}
 $prelude = @'
 $cpFakeCat = [pscustomobject]@{}; $cpFakeCat | Add-Member -MemberType ScriptMethod -Name ReadCategory -Value { @{} }
-$global:cpF = @{ sw = [Diagnostics.Stopwatch]::StartNew(); firstAt = $null; exitAt = [long]::MaxValue; stalled = $false; stopped = $false; start = $null; loadSeen = $false }
+# CORE-PARTITION-R10-B1-ENDPOINT-GAP-1: the counted clock, in ms since $cpEpoch (the driver's launch instant is 1 s before it). Start-Sleep really sleeps too: the load worker is real.
+$global:cpMs = [long]0; $global:cpEpoch = [DateTime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+function global:Start-Sleep([int]$Milliseconds) { [Threading.Thread]::Sleep($Milliseconds); $global:cpMs += $Milliseconds }
+function global:Get-CpNow { $global:cpEpoch.AddMilliseconds($global:cpMs) }
+function global:New-CpWatch { $w = [pscustomobject]@{ from = $global:cpMs }
+    $w | Add-Member -MemberType ScriptProperty -Name ElapsedMilliseconds -Value { [long]($global:cpMs - $this.from) }
+    $w | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromMilliseconds([double]($global:cpMs - $this.from)) }
+    $w }
+$global:cpF = @{ sw = New-CpWatch; firstAt = $null; exitAt = [long]::MaxValue; stalled = $false; stopped = $false; start = $null; loadSeen = $false }
+# CORE-PARTITION-R10-B1-ENDPOINT-GAP-1: a paused host. CP_HOST_PAUSE ('point=ms,point=ms', default none) holds this process once at each named point: enum
+# (the first enumeration), birth (the StartTime read), alive-read (the last read that saw the double alive), gone-read (the first one that sees it gone).
+# It is host time, so it does not move the counted clock; the CP_*_DELAY_MS knobs and the delayed case's stall are the helper's own time and do.
+function global:Wait-CpHost([string]$At) { foreach ($hp in @([string]$env:CP_HOST_PAUSE -split ',')) { $n, $v = $hp -split '='; if ($n -eq $At -and -not $global:cpF["paused-$At"]) { $global:cpF["paused-$At"] = $true; [Threading.Thread]::Sleep([int]$v) } } }
 # CORE-PARTITION-B1-RECUR-1: a slow host (hosted Windows: the helper's Add-Type compile and topology read before its first poll) spends real time between this
 # prelude and the helper's first sighting; the knob injects that time (CP_SETUP_DELAY_MS, default none) so the fixture is proven independent of it.
 if ($env:CP_SETUP_DELAY_MS) { Start-Sleep -Milliseconds ([int]$env:CP_SETUP_DELAY_MS) }
 # CORE-PARTITION-HELPER-PID-REUSE-1: its handle opens, as a real app's does (the helper refuses a measured app it could not pin with a held handle)
 # CORE-PARTITION-B1-RECUR-1 (r3): the birth stamp is taken at the last read the helper makes before it stamps first sight, the StartTime getter (Get-CpBirth,
 # first read stamps), never at prelude time (r1) and never in the enumeration (r2 finding): the host time the helper spends on its own setup, or paused
-# between the enumeration and its first sighting (CP_ENUM_DELAY_MS), cannot push the first sighting past the runner-launch tolerance. Residual: the few
-# statements between that read and the first-sight stamp have no pause point.
-function global:Get-CpBirth { if ($null -eq $global:cpF.start) { $global:cpF.start = [DateTime]::UtcNow }; $global:cpF.start }
+# between the enumeration and its first sighting (CP_ENUM_DELAY_MS), cannot push the first sighting past the runner-launch tolerance.
+function global:Get-CpBirth { if ($null -eq $global:cpF.start) { $global:cpF.start = Get-CpNow; Wait-CpHost 'birth' }; $global:cpF.start }
 # CORE-PARTITION-R14B-A1A-TIMING-1 r2: the double's life is tied to the load it is asserted against, never to the wall clock alone. The helper's one load
 # worker (BelowNormal) adds to its byte total only after a full pass, and the helper keeps the count read at its last alive poll, so a host that starves the
 # worker for the double's whole life leaves loadBytes 0 and partitionLoadApplied false. The double therefore exits only after a poll has read the worker's
@@ -2976,23 +3122,23 @@ $global:cpP | Add-Member -MemberType ScriptProperty -Name StartTime -Value { Get
 $global:cpP | Add-Member -MemberType ScriptMethod -Name Refresh -Value { }
 $global:cpP | Add-Member -MemberType ScriptProperty -Name HasExited -Value {
     $e = $global:cpF.sw.ElapsedMilliseconds -ge $global:cpF.exitAt
-    if ($e -and -not $global:cpF.stopped) { $global:cpF.stopped = $true; [IO.File]::WriteAllText($env:MLV_CP_MEASURED, '5000'); [IO.File]::WriteAllText($env:MLV_CP_STOP, 'stop') }
+    if ($e -and -not $global:cpF.stopped) { $global:cpF.stopped = $true; [IO.File]::WriteAllText($env:MLV_CP_MEASURED, '5000'); [IO.File]::WriteAllText($env:MLV_CP_STOP, [string](Get-CpNow).Ticks); Wait-CpHost 'gone-read' }
     $e }
 $global:cpP | Add-Member -MemberType ScriptProperty -Name ProcessorAffinity -Value {
     $t = $global:cpF.sw.ElapsedMilliseconds
     if ($null -eq $global:cpF.firstAt) { $global:cpF.firstAt = $t }
-    elseif (-not $global:cpF.stalled -and (Test-CpExitDue $t $global:cpF.firstAt (Test-CpLoadRan))) { $global:cpF.stalled = $true; $global:cpF.exitAt = $t + 100; if ($env:CP_MODE -eq 'delayed') { Start-Sleep -Milliseconds 1500 } }
+    elseif (-not $global:cpF.stalled -and (Test-CpExitDue $t $global:cpF.firstAt (Test-CpLoadRan))) { $global:cpF.stalled = $true; $global:cpF.exitAt = $t + 100; if ($env:CP_MODE -eq 'delayed') { Start-Sleep -Milliseconds 1500 }; Wait-CpHost 'alive-read' }
     [int64]4095 }
-function Get-Process { [CmdletBinding()] param([string]$Name, [int]$Id) if ($PSBoundParameters.ContainsKey('Id')) { return (@($global:cpP, $global:cpQ) | Where-Object { $null -ne $_ -and $_.Id -eq $Id }) }; if (-not $global:cpF.stopped -and $global:cpF.sw.ElapsedMilliseconds -lt $global:cpF.exitAt) { if ($env:CP_ENUM_DELAY_MS -and -not $global:cpF.enumDelayed) { $global:cpF.enumDelayed = $true; Start-Sleep -Milliseconds ([int]$env:CP_ENUM_DELAY_MS) }; $global:cpP } }
+function Get-Process { [CmdletBinding()] param([string]$Name, [int]$Id) if ($PSBoundParameters.ContainsKey('Id')) { return (@($global:cpP, $global:cpQ) | Where-Object { $null -ne $_ -and $_.Id -eq $Id }) }; if (-not $global:cpF.stopped -and $global:cpF.sw.ElapsedMilliseconds -lt $global:cpF.exitAt) { if ($env:CP_ENUM_DELAY_MS -and -not $global:cpF.enumDelayed) { $global:cpF.enumDelayed = $true; Start-Sleep -Milliseconds ([int]$env:CP_ENUM_DELAY_MS) }; Wait-CpHost 'enum'; $global:cpP } }
 '@
-$src = $prelude + "`n" + ((@('Format-CorePartitionMask', 'Get-CorePartitionTopology', 'Test-CorePartitionMaskClass') | ForEach-Object { $fn[$_] }) -join "`n")
+$src = $prelude + "`n" + $cpFns
 $src = $src + "`n" + $hb
 $out = [ordered]@{}
 foreach ($mode in @('delayed', 'tight')) {
     $dir = Join-Path $env:CP_DIR $mode
     [void](New-Item -ItemType Directory -Path $dir)
     $hp = Join-Path $dir 'helper.ps1'; [IO.File]::WriteAllText($hp, $src)
-    $launch = [DateTime]::UtcNow.AddSeconds(-1).Ticks
+    $launch = [DateTime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc).AddSeconds(-1).Ticks
     [IO.File]::WriteAllText((Join-Path $dir 'launch'), [string]$launch)
     $psi = [Diagnostics.ProcessStartInfo]::new("$env:ProgramFiles\PowerShell\7\pwsh.exe", "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$hp`"")
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
@@ -3013,10 +3159,11 @@ foreach ($mode in @('delayed', 'tight')) {
     if ($env:CP_TEARDOWN_DELAY_MS) { Start-Sleep -Milliseconds ([int]$env:CP_TEARDOWN_DELAY_MS) }
     $end = [DateTime]::UtcNow.Ticks
     # CORE-PARTITION-R14B-A1A-TIMING-1: the runner's exit is the moment the double's exit was first read, which is when the job writes the stop: the
-    # stop file's own write time (no extra write in the double's exit path, which runs before the helper stamps the app gone, adversary 6006172f A1).
+    # counted time the double writes into the stop file (the helper only looks for the file; no extra write in the double's exit path, which runs before
+    # the helper stamps the app gone, adversary 6006172f A1).
     # The helper's own teardown and this driver's wait come after it and are no part of the runner's window (the PREDECESSOR-CLOCK-STEP-1 reading
     # of the late-read driver, which stamps its end at the stop poll).
-    $end = ([IO.FileInfo](Join-Path $dir 'stop')).LastWriteTimeUtc.Ticks
+    $end = [int64][IO.File]::ReadAllText((Join-Path $dir 'stop'))
     $rec = [IO.File]::ReadAllText((Join-Path $dir 'helper.json')) | ConvertFrom-Json
     $i = @($rec.instances | Where-Object { $_.pid -eq 5000 })[0]
     $start = [int64]$i.startUtcTicks
@@ -3093,7 +3240,7 @@ def _r14b_unidentified_driver() -> str:
                       "$global:cpQ | Add-Member -MemberType ScriptMethod -Name Refresh -Value { }\n"
                       "$global:cpQ | Add-Member -MemberType ScriptProperty -Name Path -Value { if ($env:CP_MODE -eq 'unreadable-path') { throw [ComponentModel.Win32Exception]::new(5) }; $env:MLV_CP_EXE }\n"
                       "$global:cpQ | Add-Member -MemberType ScriptProperty -Name StartTime -Value { if ($env:CP_MODE -eq 'unreadable-start') { throw [ComponentModel.Win32Exception]::new(5) }; (Get-CpBirth).AddSeconds(-5) }\n"),
-                     ("$global:cpP } }\n'@", "$global:cpP }; if ($env:CP_MODE -like 'unreadable-*') { $global:cpQ } }\n'@"),
+                     ("Wait-CpHost 'enum'; $global:cpP } }\n'@", "Wait-CpHost 'enum'; $global:cpP }; if ($env:CP_MODE -like 'unreadable-*') { $global:cpQ } }\n'@"),
                      ("foreach ($mode in @('delayed', 'tight')) {", "foreach ($mode in @('unreadable-path', 'unreadable-start', 'tight')) {"),
                      ("    $out[$mode] = [ordered]@{ endedBy = $rec.endedBy;",
                       "    $out[$mode] = [ordered]@{ vwhy = [string]$v.why; unidentified = @(@($rec.others) | Where-Object { $null -ne $_ -and $null -ne $_.unidentified }).Count; endedBy = $rec.endedBy;")):
@@ -3553,20 +3700,20 @@ class CorePartitionR10Tests(unittest.TestCase):
         """CORE-PARTITION-B1-RECUR-1 r3 (sol r1 on 1706fb2d, blocker): the r1 fix stamped the double's birth inside Get-Process, so a pause between that
         enumeration and the helper's first-sighting stamp (the helper reads Handle, Path and StartTime in between) still pushed the first sighting past
         the runner-launch tolerance. 2000 ms injected right after the enumeration must change nothing: the birth is stamped at the last read the helper
-        makes before it stamps first sight (the StartTime getter). Residual: the few statements between that read and the first-sight stamp have no
-        pause point."""
+        makes before it stamps first sight (the StartTime getter)."""
         self.check_b1(self.drive("b1-enum-pause", B1_DRIVER, True, {"CP_ENUM_DELAY_MS": "2000"}))
 
     def test_the_b1_doubles_exit_path_does_no_io_beyond_the_jobs_own_two_writes(self) -> None:
         """CORE-PARTITION-R14B-A1A-TIMING-1 (adversary 6006172f A1, major): the double's HasExited getter runs before the helper stamps the app gone,
-        so every write in it is host time added to the endpoint bound (goneMs - aliveMs, 1000 ms) of a control the fixture must leave accepted. The
-        exit path writes what the job's stop writes (the measured pid and the stop file) and nothing else; the runner's end is read back from the
-        stop file's own write time."""
+        so every write in it delays that stamp. The exit path writes what the job's stop writes (the measured pid and the stop file, which carries the
+        runner's end) and nothing else."""
         m = re.search(r"-Name HasExited -Value \{(.*?)\n    \$e \}", B1_DRIVER, re.S)
         self.assertIsNotNone(m, "the B1 double's HasExited getter changed shape")
         self.assertEqual(m.group(1).count("WriteAllText"), 2, f"the double's exit path writes more than the job's measured pid and stop file: {m.group(1)}")
 
     def check_b1(self, got: dict) -> None:
+        """The stamps are counted, not timed (CORE-PARTITION-R10-B1-ENDPOINT-GAP-1): the tight gap is the helper's own poll sleep and the delayed one is
+        that plus the whole 1500 ms stall, on any host."""
         delayed, tight = got["delayed"], got["tight"]
         for case in (delayed, tight):
             self.assertEqual(case["endedBy"], "stop-file", got)
@@ -3576,6 +3723,7 @@ class CorePartitionR10Tests(unittest.TestCase):
         self.assertIn("appAffinityObserved=coverage-endpoint-gap", delayed["why"])
         self.assertIn("partitionLoadGBps=coverage-endpoint-gap", delayed["why"])
         self.assertLessEqual(tight["endpointMs"], 1000, tight)
+        self.assertEqual((delayed["goneMs"] - delayed["aliveMs"]) - (tight["goneMs"] - tight["aliveMs"]), 1500, f"the endpoint gap is not the counted stall, or host time is in it: {got}")
         self.assertEqual([tight["bench"], tight["load"]], [True, True], f"a tight-poll exit was refused: {tight}")
 
     def test_r14b_a1_a_same_name_process_the_helper_cannot_identify_refuses_the_overlap_verdict(self) -> None:
@@ -3609,6 +3757,85 @@ class CorePartitionR10Tests(unittest.TestCase):
         and tight cases exactly as check_b1 pins them (the delayed case is refused for its endpoint gap whether or not the load ran)."""
         self.check_b1(self.drive("b1-starved-load", B1_DRIVER, True, {"CP_LOAD_STARVE_MS": "6000"}))
 
+    def test_b1_a_host_pause_between_the_last_alive_read_and_the_gone_read_is_not_the_helpers_endpoint_gap(self) -> None:
+        """CORE-PARTITION-R10-B1-ENDPOINT-GAP-1 (merge_group run 46856620660, heavy shard 4/23: endpointMs 7493, aliveMs 4993, goneMs 12486): a 7493 ms
+        gap was observed between the tight control's last alive poll and the poll that saw it gone, its cause was not isolated, and the helper,
+        correctly, refused the gap it had measured on the host's clock. 7000 ms of host time injected there must change nothing."""
+        self.check_b1(self.drive("b1-host-pause", B1_DRIVER, True, {"CP_HOST_PAUSE": "alive-read=7000"}))
+
+    def test_b1_a_host_pause_at_any_other_read_of_the_double_changes_nothing(self) -> None:
+        """CORE-PARTITION-R10-B1-ENDPOINT-GAP-1, the class: 2500 ms of host time (over every tolerance the verdict applies) at each other read of the
+        double (its enumeration, its birth, its exit), and a load worker the host does not let end for 6000 ms after the stop flag."""
+        self.check_b1(self.drive("b1-host-pause-elsewhere", B1_DRIVER, True, {"CP_HOST_PAUSE": "enum=2500,birth=2500,gone-read=2500", "CP_LOAD_JOIN_HOLD_MS": "6000"}))
+
+    def test_r14b_a1_a_host_pause_is_not_the_helpers_endpoint_gap(self) -> None:
+        """CORE-PARTITION-R10-B1-ENDPOINT-GAP-1, the driver built on the B1 one: its control is refused for the same host pause."""
+        self.check_r14b_a1(self.drive("r14b-a1-host-pause", R14B_UNIDENTIFIED_DRIVER, True, {"CP_HOST_PAUSE": "birth=2500,alive-read=2500"}))
+
+    def test_b1_rejects_an_uncounted_wait_in_the_helper_body(self) -> None:
+        """CORE-PARTITION-R10-B1-ENDPOINT-GAP-1 r2 (sol r1 blocker, catalogue 'explicit helper wait bypasses counted time'; adversary 27cdb2ef A1-A3 and
+        ea7fcedd A1, A3): a wait the counted clock does not count, a second real clock, the poll sleep run more than once a poll or cut short by a lone
+        CR, or a changed spliced function would let B1 accept a tight case that master catches. The driver's own guard block, sliced out of B1_DRIVER,
+        judges each in one process with no helper launched; the unchanged text, first, is the control it must accept."""
+        start = "$cpCounted = $true\n"
+        end = "# The load worker is a real thread."
+        self.assertEqual((B1_DRIVER.count(start), B1_DRIVER.count(end)), (1, 1), "B1_DRIVER changed shape around its guard block")
+        head, tail = B1_DRIVER.split(start)
+        judge = r"""
+$base = $hb; $baseFns = $fn.Clone()
+foreach ($m in ([IO.File]::ReadAllText($env:CP_MUTANTS) | ConvertFrom-Json)) {
+    $hb = $base; $fn = $baseFns.Clone()
+    if ($m.at) {
+        $text = if ($m.target) { [string]$fn[$m.target] } else { $hb }
+        if ([regex]::Matches($text, [regex]::Escape($m.at)).Count -ne 1) { throw "the wait-mutant anchor changed: $($m.at)" }
+        $text = $text.Replace($m.at, $m.becomes)
+        if ($m.target) { $fn[$m.target] = $text } else { $hb = $text }
+    }
+    try {
+""" + start + tail.split(end)[0] + r"""
+        'accepted'
+    } catch { ([string]$_.Exception.Message -split "`n")[0] }
+}
+"""
+        script = self.tmp / "b1-uncounted-wait.ps1"
+        script.write_text(LIFT + head + judge, encoding="utf-8")
+        gone = "$q.r.goneUtcTicks = & $clk"
+        waits = (
+            "[Threading.Thread]::Sleep(1200); ",
+            "[System.Threading.Thread]::Sleep(1200); ",
+            "[Threading.Tasks.Task]::Delay(1200).Wait(); ",
+            "[Threading.Thread]::SpinWait(1000); ",
+            "[Threading.Thread]::CurrentThread.Join(1200); ",
+            "[void][System.Threading.Thread]::CurrentThread.'Join'(1200); ",
+            "[void][System.Threading.Thread]::CurrentThread.$('Jo'+'in')(1200); ",
+            "foreach ($unused in 1..3000000) { }; ",
+            "Start-Sleep -Milliseconds 1200; ",
+            "\n        Start-Sleep -m 200\n        ",
+        )
+        clock = "$cw = [Diagnostics.Stopwatch]::StartNew(); $ms = { $cw.ElapsedMilliseconds }"
+        second = "$cw = [Diagnostics.Stopwatch]::StartNew(); $other = [Diagnostics.Stopwatch]::new(); $other.Start(); $ms = { $other.ElapsedMilliseconds }"
+        poll = "Start-Sleep -m 200"
+        mutants = [(gone, wait + gone) for wait in waits]
+        mutants.append((clock, second))
+        mutants += [(poll, f"foreach ($unused in 1..{n}) {{\n            {poll}\n        }}") for n in range(2, 7)]
+        mutants.append((poll, "Start-Sleep -m 999"))
+        # a lone CR at every position of the poll statement: PowerShell ends the line there
+        mutants += [(poll, poll[:at] + "\r" + poll[at:]) for at in range(len(poll))]
+        rows = [{"at": "", "becomes": "", "target": ""}] + [{"at": at, "becomes": becomes, "target": ""} for at, becomes in mutants]
+        for name in ("Format-CorePartitionMask", "Get-CorePartitionTopology", "Test-CorePartitionMaskClass"):
+            rows.append({"at": f"function {name}", "becomes": f"[Threading.Thread]::Sleep(1200); function {name}", "target": name})
+        override = "function global:Start-Sleep([int]$Milliseconds) { [Threading.Thread]::Sleep($Milliseconds + 1200) }\n"
+        rows.append({"at": "function Get-CorePartitionTopology", "becomes": override + "function Get-CorePartitionTopology", "target": "Get-CorePartitionTopology"})
+        listed = self.tmp / "b1-uncounted-wait.json"
+        listed.write_text(json.dumps(rows), encoding="utf-8")
+        proc = run_pwsh(["-File", str(script)], env_extra={"CP_GEN": str(GENERATOR), "CP_DIR": str(self.tmp), "CP_MUTANTS": str(listed)})
+        said = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual((proc.returncode, len(said)), (0, len(rows)), f"the guard did not judge every row: {proc.stdout[-1500:]}{proc.stderr[-1500:]}")
+        self.assertEqual(said[0], "accepted", "the unchanged helper text was refused")
+        for row, verdict in zip(rows[1:], said[1:]):
+            with self.subTest(target=row["target"] or "body", becomes=row["becomes"].strip()):
+                self.assertTrue(verdict.startswith("the helper body is not the pinned one"), f"uncounted wait was not refused by the pin: {verdict}")
+
     def test_the_b1_doubles_exit_waits_for_the_load_worker_across_every_worker_delay_and_poll_phase(self) -> None:
         """CORE-PARTITION-R14B-A1A-TIMING-1 r2, TIMING_SWEEP over the double's exit gate on a fake clock: the worker's first-pass delay 0..36000 ms (500 ms
         steps, both sides of the 2500 ms minimum life and the 30000 ms cap) against four poll phases. At every point the double lives at least 2500 ms
@@ -3628,6 +3855,24 @@ class CorePartitionR10Tests(unittest.TestCase):
             if gone_at is None or gone_at < minimum or gone_at > bound or (first_byte + 2 * poll_ms <= cap and kept <= 0):
                 bad.append((phase, starve, gone_at, kept, bound))
         self.assertEqual(bad, [], f"{len(bad)} of {len(rows)} points left the gate's bound or kept no load bytes (phase, worker delay, gone at, bytes kept, bound): {bad[:12]}")
+
+    def test_no_inherited_fixture_knob_reaches_a_run_that_did_not_ask_for_it(self) -> None:
+        """CORE-PARTITION-R10-B1-ENDPOINT-GAP-1 r3 (sol r2 blocker, catalogue 'inherited host pause reaches fake-clock exit sweep'): a CP_HOST_PAUSE or
+        CP_SETUP_DELAY_MS already in the caller's environment reached the sweep, which re-runs the prelude at each of its 292 points, so one 2500 ms pause
+        became 730 s of real sleeps against a 600 s subprocess timeout. Every knob is set here the way a shell would leave it behind: a run that asks for
+        none sees none, and a run that asks for one sees that one and no other. The names (CP_*_MS, CP_*_UTC, CP_HOST_PAUSE) are read from this file, so a new
+        knob of those shapes that FIXTURE_KNOBS misses fails here."""
+        source = Path(__file__).read_text(encoding="utf-8")
+        knobs = sorted(set(re.findall(r"\$env:(CP_(?:[A-Z0-9_]*_(?:MS|UTC)|HOST_PAUSE))\b", source)))
+        self.assertIn("CP_HOST_PAUSE", knobs, "the knob scan no longer finds the host pause")
+        self.assertGreaterEqual(len(knobs), 8, knobs)
+        echo = "$o = [ordered]@{}\nforeach ($n in ($env:CP_KNOB_NAMES -split ',')) { $o[$n] = [string][Environment]::GetEnvironmentVariable($n) }\n$o | ConvertTo-Json -Compress\n"
+        names = {"CP_KNOB_NAMES": ",".join(knobs)}
+        with mock.patch.dict(os.environ, {k: f"inherited-{k}" for k in knobs}):
+            self.assertEqual(self.drive("knobs-none", echo, False, names), dict.fromkeys(knobs, ""))
+            for i, knob in enumerate(knobs):
+                with self.subTest(asked=knob):
+                    self.assertEqual(self.drive(f"knobs-{i}", echo, False, {**names, knob: "7"}), {**dict.fromkeys(knobs, ""), knob: "7"})
 
     def check_r14b_a1(self, got: dict) -> None:
         for mode in ("unreadable-path", "unreadable-start", "tight"):
@@ -4336,6 +4581,7 @@ def _r11_helper_base_driver() -> str:
     shared monotonic clock before the helper starts (t0) and after it exits (t1)."""
     d = B1_DRIVER
     for old, new in (("foreach ($mode in @('delayed', 'tight')) {", "foreach ($mode in @('tight')) {"),
+                     ("$cpCounted = $true\n", "$cpCounted = $false\n"),  # the clock under test is the helper's real one
                      ("    $sw = [Diagnostics.Stopwatch]::StartNew()\n    $h = [Diagnostics.Process]::Start($psi)\n",
                       "    $t0 = [Diagnostics.Stopwatch]::GetTimestamp() / [double][Diagnostics.Stopwatch]::Frequency * 1000\n"
                       "    $sw = [Diagnostics.Stopwatch]::StartNew()\n    $h = [Diagnostics.Process]::Start($psi)\n"),
@@ -5474,9 +5720,14 @@ class PlaybackWorkerThreadsEvidenceTests(unittest.TestCase):
             with self.subTest(case=name):
                 v = self.verdict(self.CAPPED, self.log(self.start("8") + tail), self.PROOF)
                 self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
-                self.assertIn("DUPLICATE_START_FIELD", v["reason"])
+                # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r7 (HUB RULING 20261214T0259Z; adversary pass 8 A3 on c9c6c02d): a bare `|` token is not the
+                # app's exact line shape, so the folded line is START_RECORD_NOT_EXACT (still refused), not a duplicate of one exact record
+                self.assertIn("START_RECORD_NOT_EXACT" if "|" in tail else "DUPLICATE_START_FIELD", v["reason"])
         v = self.verdict(self.CAPPED, self.log(self.start("12") + " env_force_singlethread=0 worker_threads=8"), self.PROOF)
-        self.assertEqual((v["observed"], v["verdict"]), (12, "HONOURED"), "a value with a Unicode space stays inside its own field")
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r3 (hub ruling (a) on r2 pass 4 A4): the line above holds a U+00A0 between the two fields, so the
+        # record is UNREADABLE whole, never split one way or the other: the worker count is refused, not read as the first value
+        self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+        self.assertIn("START_RECORD_UNREADABLE_CHARACTER", v["reason"])
 
     def test_an_empty_valued_duplicate_is_refused_in_either_order_and_case(self) -> None:
         # r3 (sol ADV-A2 on #726, CR 6538542792): `worker_threads=12 worker_threads=` returned duplicates=[] and HONOURED because the reader skipped an empty
@@ -5484,13 +5735,20 @@ class PlaybackWorkerThreadsEvidenceTests(unittest.TestCase):
         for name, line in (("empty after", self.start("12") + " worker_threads="), ("empty before", self.start("12").replace("worker_threads=12", "worker_threads= worker_threads=12")),
                            ("empty upper case after", self.start("12") + " WORKER_THREADS="),
                            ("empty upper case before", self.start("12").replace("worker_threads=12", "WORKER_THREADS= worker_threads=12")),
-                           ("empty before a location suffix", self.start("12") + " worker_threads= (C:/build (x)/MainWindow.cpp:25848)")):
+                           ("empty before a location suffix", self.start("12") + " worker_threads= (C:/build x/MainWindow.cpp:25848)")):
             with self.subTest(case=name):
                 v = self.verdict(self.CAPPED, self.log(line), self.PROOF)
                 self.assertEqual((v["observed"], v["verdict"], v["blocks"]), (None, "NOT_HONOURED", True), v)
                 self.assertIn("DUPLICATE_START_FIELD", v["reason"])
-        v = self.verdict(self.CAPPED, self.log("[2026-10-31T00:00:00.000Z] [INFO] [0x1] " + self.start("12") + " (C:/build (x)/MainWindow.cpp:25848)"), self.PROOF)
+        v = self.verdict(self.CAPPED, self.log("[2026-10-31T00:00:00.000Z] [INFO] [0x1] " + self.start("12") + " (C:/build x/MainWindow.cpp:25848)"), self.PROOF)
         self.assertEqual((v["observed"], v["verdict"]), (12, "HONOURED"), "one genuine count with a location suffix still honours")
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r8 (forced companion of r7 pass 8 A4 on c9c6c02d: a location path holds no second ` (`, so body text can
+        # never pass as the path): the same rows with a `(x)` directory read START_RECORD_NOT_EXACT, refused, never HONOURED
+        for line in (self.start("12") + " worker_threads= (C:/build (x)/MainWindow.cpp:25848)", self.start("12") + " (C:/build (x)/MainWindow.cpp:25848)"):
+            with self.subTest(case=line[-40:]):
+                v = self.verdict(self.CAPPED, self.log(line), self.PROOF)
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), (None, "NOT_HONOURED", True), v)
+                self.assertIn("START_RECORD_NOT_EXACT", v["reason"])
 
     def test_only_a_recognised_failure_terminal_may_omit_the_proof(self) -> None:
         # adversary r1 A1 (2166f68a): a summary with no result, or a result that is not exactly a capture or a known failure terminal, skipped the proof
