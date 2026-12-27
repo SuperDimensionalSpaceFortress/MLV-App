@@ -85,16 +85,21 @@ class _RowTimeout(subprocess.TimeoutExpired):
     """A row's time-out. No clean-up here can prove that everything the row started has ended: the row runs before it joins
     its job, a child can leave its process group, and the tree stop drops a killpg error. So the text always says that,
     with whatever was seen to fail. A hung row settles by its own limit plus the clean-up's, and the text names both, and
-    what the second leaves out: without a job, subprocess.run limits taskkill only between its start and its overrun."""
+    what they leave out: the OS calls that start or end a process have no limit here (the limit's clock runs while a row
+    starts, but cannot cut the start), and without a job subprocess.run limits taskkill only between its start and its
+    overrun."""
 
-    def __init__(self, cmd, timeout: float, clean_up_s: float, unended: str) -> None:
+    def __init__(self, cmd, timeout: float, clean_up_s: float, unended: str, job_refused: bool = False) -> None:
         super().__init__(cmd, timeout)
-        self.clean_up_s, self.unended = clean_up_s, unended
+        self.clean_up_s, self.unended, self.job_refused = clean_up_s, unended, job_refused
 
     def __str__(self) -> str:
         seen = f"its process tree was NOT ended: {self.unended}" if self.unended else "a child it started may still run"
-        outside = "" if self.clean_up_s == _ROW_CLEANUP_S else " (not counting starting taskkill, or ending one that overruns)"
-        return f"{super().__str__()}, then at most {self.clean_up_s} s of clean-up{outside}; clean-up not confirmed: {seen}"
+        outside = "the OS calls that start or end a process"
+        if self.clean_up_s != _ROW_CLEANUP_S:
+            outside += ", starting taskkill, or ending one that overruns"
+        return (f"{super().__str__()}, then at most {self.clean_up_s} s of clean-up (not counting {outside}); "
+                f"clean-up not confirmed: {seen}")
 
     def __repr__(self) -> str:
         return f"TimeoutExpired({str(self)!r})"
@@ -107,6 +112,7 @@ def _row_job(proc: subprocess.Popen):
     try:
         return doctrine_outbox._WinJob(proc.pid)
     except OSError:
+        proc.job_refused = True   # this row's own refusal, for its time-out to carry
         return None   # the tree stop falls back to taskkill /T
 
 
@@ -158,7 +164,8 @@ def _run(argv: list[str], *, timeout: float, **options) -> subprocess.CompletedP
         out, err = proc.communicate(timeout=max(0, timeout - (time.monotonic() - begun)))
         late = time.monotonic() - begun > timeout   # the wait can hand over a result that it saw only after the limit
     except subprocess.TimeoutExpired as expired:
-        raise _RowTimeout(proc.args, timeout, _clean_up_limit(job), _end_row_tree(proc, job)) from expired
+        raise _RowTimeout(proc.args, timeout, _clean_up_limit(job), _end_row_tree(proc, job),
+                          getattr(proc, "job_refused", False)) from expired
     except BaseException:
         _end_row_tree(proc, job)
         raise
@@ -1363,11 +1370,13 @@ $reports = foreach ($path in $Gate) {
         if ($bad) { $refused.Add("<file>: ${bad}: $($n.Parent.Extent.Text)") }
     }
     $call = [System.Management.Automation.Language.Parser]::ParseInput($Statement, [ref]$tokens, [ref]$errors)
+    if ($errors.Count) { $refused.Add("<statement>: the statement does not parse: $($errors[0].Message)") }
     $roots = @(foreach ($n in (Read-Source $call)) {
             if ($n -is "$L.CommandAst" -and $n.GetCommandName() -and $functions.ContainsKey($n.GetCommandName())) { $n.GetCommandName() } })
     $queue = [System.Collections.Generic.Queue[object]]::new()
     $seen = [ordered]@{}
     foreach ($name in $roots) { $seen[$name] = $true; $queue.Enqueue(@($name, $functions[$name])) }
+    $queue.Enqueue(@('<statement>', $call))   # the statement runs in every row too: the same rules
     foreach ($s in $file.EndBlock.Statements) { if ($s -isnot "$L.FunctionDefinitionAst") { $queue.Enqueue(@('<top level>', $s)) } }
     foreach ($s in $file.EndBlock.Traps) { $queue.Enqueue(@('<top level>', $s)) }
     if ($file.UsingStatements.Count -gt 0 -or $file.ParamBlock -or $file.BeginBlock -or $file.ProcessBlock -or $file.DynamicParamBlock -or
@@ -1396,6 +1405,7 @@ $reports = foreach ($path in $Gate) {
                             $blocks[$target.VariablePath.UserPath])) { $bad = 'call' }
                 } elseif ($functions.ContainsKey($command)) {
                     if (-not $seen.Contains($command)) { $seen[$command] = $true; $queue.Enqueue(@($command, $functions[$command])) }
+                } elseif ($where -eq '<statement>' -and $command -eq 'ConvertTo-Json') {   # it writes the verdict out
                 } elseif ($command -eq 'New-Object') {
                     if ($n.CommandElements.Count -ne 2 -or $newObjects -notcontains $n.CommandElements[1].Extent.Text) { $bad = 'new object' }
                 } elseif ($cmdlets -notcontains $command) { $bad = 'command' }
@@ -1450,25 +1460,27 @@ def _gone_within(pid: int, seconds: float) -> bool:
         time.sleep(min(0.05, deadline - now))
 
 
+def _child_wait(alive: Path, seconds: int) -> str:
+    """What a fixture's child does: it waits while `alive` exists, at most `seconds`."""
+    return (f"for ($i = 0; $i -lt {seconds * 10} -and [IO.File]::Exists({_q(alive)}); $i++) "
+            "{ Start-Sleep -Milliseconds 100 }")
+
+
 def _child_row(record: Path, seconds: int, tail: str) -> str:
-    """A row that starts a child which holds its pipes for `seconds`, records it for _end_own_child, then runs `tail`."""
+    """A row that starts a child which holds its pipes until _let_go(record), at most `seconds`; the row then records the
+    child's pid, all or nothing, and runs `tail`. The tree stop cannot always reach the child (no job, or taskkill
+    refused), so the test that started it lets it go itself: that needs no record and can end no other process."""
+    alive, part = record.with_suffix(".run"), record.with_suffix(".part")
+    alive.write_text("", encoding="utf-8")
+    child = base64.b64encode(_child_wait(alive, seconds).encode("utf-16-le")).decode("ascii")
     return (f"$p = Start-Process -NoNewWindow -PassThru -FilePath {_q(PWSH)} -ArgumentList "
-            f"'-NoLogo','-NoProfile','-NonInteractive','-Command','\"Start-Sleep -Seconds {seconds}\"'; "
-            f"[IO.File]::WriteAllText({_q(record)}, \"$($p.Id) $($p.StartTime.ToFileTimeUtc())\"){tail}")
+            f"'-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand','{child}'; "
+            f"[IO.File]::WriteAllText({_q(part)}, [string]$p.Id); [IO.File]::Move({_q(part)}, {_q(record)}){tail}")
 
 
-def _end_own_child(record: Path) -> None:
-    """End the child a _child_row recorded, if it still runs. The tree stop cannot always reach it (no job, or taskkill
-    refused), so the test that started it does not rely on that. The start time keeps a later process that took the pid
-    from being ended; a record that is missing or half written names nothing."""
-    words = record.read_text(encoding="utf-8").split() if record.is_file() else []
-    if len(words) != 2:
-        return
-    pid, started = (int(word) for word in words)
-    # `exit 0`: a child already gone leaves $? false, which would read as a failed clean-up. A kill that throws still does.
-    proc = _pwsh(f"$ErrorActionPreference = 'Stop'; $p = Get-Process -Id {pid} -ErrorAction Ignore; "
-                 f"if ($p) {{ $null = $p.Handle; if ($p.StartTime.ToFileTimeUtc() -eq {started}) {{ $p.Kill() }} }}; exit 0")
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+def _let_go(record: Path) -> None:
+    """The child of _child_row(record, ...) leaves, whether or not the row got as far as recording it."""
+    record.with_suffix(".run").unlink(missing_ok=True)
 
 
 @requires_pwsh
@@ -1490,12 +1502,12 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                 verdict = _row_value(row)
                 self.assertEqual(verdict["invalid"], expected, verdict)
 
-    def _shared_state_reports(self, gates: list[Path]) -> list[dict]:
+    def _shared_state_reports(self, gates: list[Path], statement: str = "") -> list[dict]:
         tmp = tempfile.TemporaryDirectory(prefix="gate-static-")
         self.addCleanup(tmp.cleanup)
         check = Path(tmp.name) / "shares-nothing.ps1"
         check.write_text(_SHARES_NOTHING_CHECK, encoding="utf-8")
-        statement = _verdict_statement(_summary_line(), 24, require_window_stop=True)
+        statement = statement or _verdict_statement(_summary_line(), 24, require_window_stop=True)
         proc = _pwsh(f"& {_q(check)} -Gate {','.join(_q(gate) for gate in gates)} -Statement {_q(statement)}")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         return json.loads(proc.stdout)
@@ -1684,7 +1696,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(prefix="gate-holder-")
         self.addCleanup(tmp.cleanup)
         record = Path(tmp.name) / "child.pid"
-        self.addCleanup(_end_own_child, record)
+        self.addCleanup(_let_go, record)
         holder = _child_row(record, 60, "; $p.WaitForExit()")
         started, took = time.monotonic(), []
 
@@ -1818,36 +1830,25 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(prefix="gate-tree-")
         self.addCleanup(tmp.cleanup)
         # sol r7: where Windows refuses a row its Job Object, the tree stop has only taskkill, which cannot reach the child
-        # of a row that has exited. Such a row has to say so, and the child is then ended here. Only a refusal that was
-        # really seen excuses it: a helper that stopped asking for jobs still fails.
-        refused, make_job = [], doctrine_outbox._WinJob
-
-        def noted_job(pid: int):
-            try:
-                return make_job(pid)
-            except OSError:
-                refused.append(pid)
-                raise
-
+        # of a row that has exited. Such a row has to say so, and the child is then let go here. Only that row's own
+        # refusal excuses it: a helper that stopped asking for a row's job still fails.
         # A row has to have started its child before its limit cuts it. A slow machine that had not is given the longer
         # limits in turn, up to the most a row may have; only a run with both children started is judged.
         for attempt, limit in enumerate((15, 60, _ROW_LIMIT_S), start=1):
             rows = {}
             for name, tail in (("the row waits for its child", "; Start-Sleep -Seconds 120"), ("the row has exited", "")):
                 pidfile = Path(tmp.name) / f"attempt-{attempt}-{len(rows)}.pid"
-                self.addCleanup(_end_own_child, pidfile)   # whatever this test finds, its children do not outlive it
+                self.addCleanup(_let_go, pidfile)   # whatever this test finds, its children do not outlive it
                 rows[name] = (pidfile, _child_row(pidfile, 120, tail))
-            refused.clear()
-            with mock.patch.object(doctrine_outbox, "_WinJob", noted_job):
-                settled = _pwsh_each([script for _pidfile, script in rows.values()], timeout=limit)
+            settled = _pwsh_each([script for _pidfile, script in rows.values()], timeout=limit)
             if all(pidfile.is_file() and pidfile.read_text(encoding="utf-8") for pidfile, _script in rows.values()):
                 break
         for (name, (pidfile, _script)), (_proc, error) in zip(rows.items(), settled, strict=True):
             with self.subTest(name):
                 self.assertIsInstance(error, subprocess.TimeoutExpired, (_proc, error))
-                pid = int(pidfile.read_text(encoding="utf-8").split()[0])
-                if refused and error.clean_up_s != _ROW_CLEANUP_S and "NOT ended" in str(error):
-                    _end_own_child(pidfile)
+                pid = int(pidfile.read_text(encoding="utf-8"))
+                if "NOT ended" in str(error) and error.job_refused:
+                    _let_go(pidfile)
                 else:
                     self.assertNotIn("NOT ended", str(error))
                 self.assertTrue(_gone_within(pid, 30), f"the row's child {pid} outlived the row")
@@ -1872,22 +1873,115 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         self.assertTrue(result.wasSuccessful() and not result.skipped, reported)
         self.assertEqual(len(set(seen)), 2, seen)
 
-        # The other way round: a row with no job and no refusal is a fault in the helper. The fixture must still fail
-        # on it, and must still end the child it started.
-        ended, end = [], _end_own_child
+        # The other way round: a row with no job and no refusal of its own is a fault in the helper, also when the row
+        # beside it was refused. The fixture must still fail on it, and must still end the child it started.
+        ended, end, ask = [], _let_go, _row_job
 
         def watched_end(record: Path) -> None:
             if record.is_file():
-                ended.append(int(record.read_text(encoding="utf-8").split()[0]))
+                ended.append(int(record.read_text(encoding="utf-8")))
             end(record)
 
+        def only_the_waiting_row_asks(proc):
+            return ask(proc) if "Start-Sleep -Seconds 120" in proc.args[-1] else None
+
         result = unittest.TestResult()
-        with mock.patch(f"{__name__}._row_job", lambda _proc: None), mock.patch(f"{__name__}._end_own_child", watched_end):
+        with mock.patch.object(doctrine_outbox, "_WinJob", refused), mock.patch(f"{__name__}._let_go", watched_end), \
+                mock.patch(f"{__name__}._row_job", only_the_waiting_row_asks):
             type(self)("test_a_timed_out_row_leaves_no_process_behind").run(result)
         self.assertIn("NOT ended", "\n".join(text for _test, text in result.failures))
         self.assertGreaterEqual(len(set(ended)), 2, ended)   # a slow machine's retry starts more
         for pid in set(ended):
             self.assertTrue(gone(pid, 30), f"the child {pid} outlived a failed run of the fixture")
+
+    def test_the_fixture_child_waits_until_it_is_let_go_and_no_longer(self) -> None:
+        # The timing sweep of the fixture child's wait: when it is let go x how long it may wait, in one pwsh on a
+        # stand-in Start-Sleep that advances a clock. No real sleep.
+        tmp = tempfile.TemporaryDirectory(prefix="gate-wait-")
+        self.addCleanup(tmp.cleanup)
+        alive = Path(tmp.name) / "child.run"
+        cases = [(seconds, release) for seconds, step in ((1, 50), (2, 50), (60, 997))
+                 for release in [*range(0, seconds * 1000 + 301, step), 10**9]]
+        waits = "; ".join(f"$wait{seconds} = {{ {_child_wait(alive, seconds)} }}" for seconds in (1, 2, 60))
+        runs = ",".join(f"@({seconds},{release})" for seconds, release in cases)
+        script = (
+            f"{waits}; $alive = {_q(alive)}; "
+            "function Start-Sleep { param([int]$Milliseconds) $script:now += $Milliseconds; "
+            "if ($script:now -ge $script:release) { [IO.File]::Delete($alive) } }; "
+            f"foreach ($case in @({runs})) {{ $seconds, $release = $case; $script:now = 0; $script:release = $release; "
+            "[IO.File]::WriteAllText($alive, ''); if ($release -le 0) { [IO.File]::Delete($alive) }; "
+            "& (Get-Variable \"wait$seconds\" -ValueOnly); [Console]::Out.WriteLine($script:now) }")
+        proc = _pwsh(script)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        expected = [min(math.ceil(release / 100) * 100, seconds * 1000) for seconds, release in cases]
+        self.assertEqual([int(line) for line in proc.stdout.split()], expected)
+
+    def test_the_time_out_says_what_its_clean_up_bound_leaves_out(self) -> None:
+        # adversary A3 on 2bab308e: starting a process and the OS calls that end it have no limit here, so a row can
+        # settle after "limit + clean-up". Swept over each of those on a stand-in clock: the time is within the limit
+        # (or the start, if longer) + the clean-up + the unlimited calls, and the message names what it leaves out.
+        clock = []
+
+        class Popen:
+            pid = 0
+
+            def __init__(self, args, **_options):
+                clock.append(float(args[-1]))
+                self.args, self.returncode, self.stdout, self.stderr = args, 0, object(), object()
+                self.timed_out = False
+
+            def communicate(self, input=None, timeout=None):
+                assert timeout is not None, "a drain with no limit"
+                if self.timed_out:
+                    return "", ""
+                self.timed_out = True
+                clock.append(timeout)
+                raise subprocess.TimeoutExpired(self.args, timeout)
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+        for job in (True, False):
+            for start in (0, 1, 13):
+                for end in (0, 2):
+                    for count in (0, 9, 100):
+                        for limit in (0.001, 5, 120):
+                            class Job:
+                                def kill_and_wait(self, timeout):
+                                    clock.extend((end, min(count, timeout)))
+                                    return 0
+
+                                def close(self):
+                                    pass
+
+                            clock.clear()
+                            with mock.patch.object(subprocess, "Popen", Popen), \
+                                    mock.patch(f"{__name__}._row_job", lambda _proc: Job() if job else None), \
+                                    mock.patch.object(doctrine_outbox, "_kill_route_tree",
+                                                      lambda _proc, held: held and held.kill_and_wait(10)), \
+                                    mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: sum(clock))):
+                                _proc, error = _settled(lambda: _pwsh(str(start), timeout=limit))
+                            inputs = (job, start, end, count, limit)
+                            self.assertIsInstance(error, subprocess.TimeoutExpired, (inputs, error))
+                            self.assertLessEqual(sum(clock), max(limit, start) + _ROW_CLEANUP_S + end + 1e-9, inputs)
+                            self.assertIn("not counting the OS calls that start or end a process", str(error), inputs)
+
+    def test_the_reads_and_waits_on_nothing_check_reads_the_statement_too(self) -> None:
+        # adversary A4 on 2bab308e: the check read only the gate's functions, so a statement that read a shared file
+        # before calling one passed.
+        statement = _verdict_statement(_summary_line(), 24, require_window_stop=True)
+        for added in ("if (Test-Path -LiteralPath fixture.ready) { Start-Sleep -Seconds 5 }; ",
+                      "'x' > fixture.ready; ", "[Threading.Thread]::Sleep(5000); ",
+                      "$null = [IO.File]::ReadAllText('fixture.ready'); "):
+            with self.subTest(added):
+                (report,) = self._shared_state_reports([GATE], added + statement)
+                self.assertTrue(report["refused"], f"a statement with '{added}' passed the check")
 
     def test_a_tree_that_cannot_be_ended_fails_the_row_and_says_so(self) -> None:
         # sol r3 B1: a kill that raised replaced the time-out, and the wait after it had no limit. No process runs here.
@@ -2165,7 +2259,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                 attempts.append(timeout)
                 for index, script in enumerate(scripts):
                     if pattern[len(attempts) - 1] >> index & 1:
-                        pidfile = re.search(r"WriteAllText\('([^']+\.pid)'", script)[1]
+                        pidfile = re.search(r"\[IO\.File\]::Move\('[^']+', '([^']+\.pid)'\)", script)[1]
                         Path(pidfile).write_text(str(100 * len(attempts) + index), encoding="utf-8")
                 return [(None, subprocess.TimeoutExpired("pwsh", timeout)) for _script in scripts]
 
