@@ -3864,48 +3864,106 @@ static uint64_t mlv_walk_run_time(const mlvObject_t * video, uint64_t entries, c
     return before + (uint64_t)(((double)(run->frame_time - before) * (double)part) / (double)parts);
 }
 
-/* The numbers from `low` up to, but not including, `high` that noted runs cover, each once: counts them, and makes their
- * placeholders in `out` when it is given. `keys` are the runs that start in this hole, by their first number. *reach is the
- * run that reaches furthest of all that started so far; it covers what follows. */
-static uint64_t mlv_walk_runs_in_hole(const mlvObject_t * video, uint64_t entries, const uint64_t * keys, uint64_t key_count,
-                                      uint64_t low, uint64_t high, const frame_index_t ** reach, frame_index_t * out)
+/* How many numbers from `low` up to, but not including, `high` the noted runs cover, each once. `keys` are the runs that start
+ * in this hole, by their first number. *reached is the end of the run that reaches furthest of all that started so far. */
+static uint64_t mlv_walk_count_lost(const mlvObject_t * video, const uint64_t * keys, uint64_t key_count, uint64_t low,
+                                    uint64_t high, uint64_t * reached)
 {
     uint64_t covered = 0;
     for (uint64_t k = 0; k <= key_count; ++k)
     {
         const frame_index_t * next = k < key_count ? &video->video_index[keys[k] & INT32_MAX] : NULL;
         const uint64_t stop = next ? MIN((uint64_t)next->frame_number, high) : high;
-        const uint64_t reached = *reach ? (uint64_t)(*reach)->frame_number + (*reach)->frame_size : 0;
-        const uint64_t end = MIN(reached, stop);
-        for (uint64_t number = low; out && number < end; ++number)
-        {
-            frame_index_t * ph = &out[covered + number - low];
-            ++g_placeholders_made;
-            *ph = **reach;
-            ph->frame_type = 1;
-            ph->frame_number = (uint32_t)number;
-            ph->frame_size = 0;   /* no data: decodes as a DATA failure (BAD) */
-            ph->frame_time = mlv_walk_run_time(video, entries, *reach, (uint32_t)number);
-        }
+        const uint64_t end = MIN(*reached, stop);
         if (end > low) covered += end - low;
         if (!next) break;
         low = MAX(low, stop);
-        if ((uint64_t)next->frame_number + next->frame_size > reached) *reach = next;
+        const uint64_t next_end = (uint64_t)next->frame_number + next->frame_size;
+        *reached = MAX(*reached, next_end);
     }
     return covered;
+}
+
+/* The noted runs that started, by their entry in the walk's index. A heap: the one that the walk noted first is runs[0]. */
+typedef struct
+{
+    uint64_t * runs;
+    uint64_t count;
+} mlv_walk_runs_t;
+
+static void mlv_walk_runs_add(mlv_walk_runs_t * started, uint64_t run)
+{
+    uint64_t at = started->count++;
+    for (; at > 0 && started->runs[(at - 1u) / 2u] > run; at = (at - 1u) / 2u) started->runs[at] = started->runs[(at - 1u) / 2u];
+    started->runs[at] = run;
+}
+
+static void mlv_walk_runs_drop_first(mlv_walk_runs_t * started)
+{
+    const uint64_t last = started->runs[--started->count];
+    uint64_t at = 0;
+    for (uint64_t child = 1; child < started->count; child = 2u * at + 1u)
+    {
+        if (child + 1u < started->count && started->runs[child + 1u] < started->runs[child]) ++child;
+        if (started->runs[child] >= last) break;
+        started->runs[at] = started->runs[child];
+        at = child;
+    }
+    started->runs[at] = last;
+}
+
+/* Makes the `noted` placeholders that mlv_walk_count_lost counted from `low` up, each from the first run of the walk that covers
+ * its number. In a hole whose frames around it are in rising time order (`in_order`), no time is before `earliest`, behind
+ * `latest`, or before that of the placeholder before it: the index is sorted by time, and it stays in frame order. */
+static void mlv_walk_make_lost(const mlvObject_t * video, uint64_t entries, const uint64_t * keys, uint64_t key_count,
+                               mlv_walk_runs_t * started, uint64_t low, uint64_t noted, int in_order, uint64_t earliest,
+                               uint64_t latest, frame_index_t * out)
+{
+    uint64_t k = 0;
+    uint64_t number = low;
+    for (uint64_t made = 0; made < noted;)
+    {
+        for (; k < key_count && video->video_index[keys[k] & INT32_MAX].frame_number <= number; ++k)
+            mlv_walk_runs_add(started, keys[k] & INT32_MAX);
+        while (started->count
+               && (uint64_t)video->video_index[started->runs[0]].frame_number + video->video_index[started->runs[0]].frame_size <= number)
+            mlv_walk_runs_drop_first(started);
+        if (!started->count)
+        {
+            if (k == key_count) break;   /* never: a run is left for every number that was counted */
+            number = video->video_index[keys[k] & INT32_MAX].frame_number;
+            continue;
+        }
+        const frame_index_t * run = &video->video_index[started->runs[0]];
+        uint64_t time = mlv_walk_run_time(video, entries, run, (uint32_t)number);
+        if (in_order)
+        {
+            time = MIN(MAX(time, earliest), latest);
+            earliest = time;
+        }
+        frame_index_t * ph = &out[made++];
+        ++g_placeholders_made;
+        *ph = *run;
+        ph->frame_type = 1;
+        ph->frame_number = (uint32_t)number++;
+        ph->frame_size = 0;   /* no data: decodes as a DATA failure (BAD) */
+        ph->frame_time = time;
+    }
+    for (; k < key_count; ++k) mlv_walk_runs_add(started, keys[k] & INT32_MAX);   /* they can reach into later holes */
 }
 
 /* The places of the frames that empty companion files took. One decision after the walk, because frames need not be in order
  * on disk: every number that no file holds, between the lowest frame (0 when no frame lies before the first empty file) and
  * the highest frame after that file, gets one placeholder with a time between its neighbours. In the other holes the runs that
- * the walk noted get theirs. Every entry that came from a file stays. The new index is in frame order. 0 = out of memory.
- * All placeholders of the clip are made here, at most MLV_WALK_MAX_PLACEHOLDER_GAP: hole by hole from the lowest frame up,
- * and those of a hole that no longer fit are left out whole, before one of them is made. */
+ * the walk noted get theirs (mlv_walk_make_lost). Every entry that came from a file stays. The new index is in frame order.
+ * 0 = out of memory. All placeholders of the clip are made here, at most MLV_WALK_MAX_PLACEHOLDER_GAP: hole by hole from the
+ * lowest frame up, and those of a hole that no longer fit are left out whole, before one of them is made. */
 static int mlv_index_place_lost_frames(mlvObject_t * video, uint64_t * frames, int first_empty)
 {
     const uint64_t count = *frames;
-    uint64_t * keys = (uint64_t *)malloc((size_t)count * sizeof(uint64_t));
+    uint64_t * keys = (uint64_t *)malloc((size_t)count * 2u * sizeof(uint64_t));
     if (!keys) return 0;
+    mlv_walk_runs_t started = { keys + count, 0 };
     int any_before = 0;
     int any_after = 0;
     uint32_t top = 0;   /* the highest frame after the first empty file */
@@ -3931,7 +3989,7 @@ static int mlv_index_place_lost_frames(mlvObject_t * video, uint64_t * frames, i
     uint64_t budget = MLV_WALK_MAX_PLACEHOLDER_GAP;   /* one damaged number must not fill the memory */
     int have_prev = 0;
     uint64_t runs = 0;           /* the noted runs that lie directly before keys[k] */
-    const frame_index_t * reach = NULL;
+    uint64_t reached = 0;
     frame_index_t prev;
     memset(&prev, 0, sizeof(prev));
     for (uint64_t k = 0; k <= count; ++k)   /* the last round is the hole behind the highest frame */
@@ -3966,8 +4024,7 @@ static int mlv_index_place_lost_frames(mlvObject_t * video, uint64_t * frames, i
         }
         const uint64_t low = have_prev ? (uint64_t)prev.frame_number + 1u : 0;
         const uint64_t high = at_end ? UINT64_MAX : entry.frame_number;
-        const frame_index_t * reach_after = reach;
-        uint64_t noted = mlv_walk_runs_in_hole(video, count, keys + k - runs, runs, low, high, &reach_after, NULL);
+        uint64_t noted = mlv_walk_count_lost(video, keys + k - runs, runs, low, high, &reached);
         if (lost || noted > budget) noted = 0;   /* the whole hole is filled below, or the runs do not fit */
         budget -= lost + noted;
         if (!mlv_walk_index_reserve(&out, &capacity, out_count + lost + noted + 1u))
@@ -3991,8 +4048,10 @@ static int mlv_index_place_lost_frames(mlvObject_t * video, uint64_t * frames, i
                     : entry.frame_time - MIN((uint64_t)(step * (double)to_entry), entry.frame_time);
             }
         }
-        if (noted) out_count += mlv_walk_runs_in_hole(video, count, keys + k - runs, runs, low, high, &reach, &out[out_count]);
-        reach = reach_after;
+        const int in_order = at_end || !have_prev || entry.frame_time > prev.frame_time;
+        mlv_walk_make_lost(video, count, keys + k - runs, runs, &started, low, noted, in_order, have_prev ? prev.frame_time : 0,
+                           at_end ? UINT64_MAX : entry.frame_time, &out[out_count]);
+        out_count += noted;
         runs = 0;
         if (at_end) break;
         out[out_count++] = entry;
