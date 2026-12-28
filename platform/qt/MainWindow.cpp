@@ -19,6 +19,7 @@
 #include "ExportDimensions.h"
 #include "ExportProcess.h"
 #include "ExportReceiptClone.h"
+#include "HdrClipProbe.h"
 #include "LookAssistLifecyclePolicy.h"
 #include <QScopedValueRollback>
 #include <QScopeGuard>
@@ -17369,39 +17370,8 @@ void MainWindow::startExportPipe(QString fileName)
     }
 
     //HDR detection check
-    bool isHdrClip = false;
-    if( m_hdrExport && ( getMlvFrames( m_pMlvObject ) >= 2 ) )
-    {
-        //Buffer
-        uint32_t frameSize = getMlvWidth( m_pMlvObject ) * getMlvHeight( m_pMlvObject ) * 3;
-        uint16_t * imgBuffer;
-        imgBuffer = ( uint16_t* )malloc( frameSize * sizeof( uint16_t ) );
-
-        //Take 2 pics from the middle of the clip
-        uint8_t frameNum = getMlvFrames( m_pMlvObject ) / 2 - 1;
-
-        //Get 1st picture, and lock render thread... there can only be one!
-        m_pRenderThread->lock();
-        getMlvProcessedFrame16( m_pMlvObject, frameNum, imgBuffer, QThread::idealThreadCount() );
-        m_pRenderThread->unlock();
-        double average1 = 0;
-        for( uint32_t i = 0; i < frameSize; i++ ) average1 += imgBuffer[i];
-
-        //Get 2nd picture, and lock render thread... there can only be one!
-        m_pRenderThread->lock();
-        getMlvProcessedFrame16( m_pMlvObject, frameNum+1, imgBuffer, QThread::idealThreadCount() );
-        m_pRenderThread->unlock();
-        double average2 = 0;
-        for( uint32_t i = 0; i < frameSize; i++ ) average2 += imgBuffer[i];
-
-        //Compare pictures
-        if( average2 == 0 ) average2 = 1;
-        double quot = average1 / average2;
-        if( quot > 1.3 || quot < 0.7 ) isHdrClip = true;
-        //qDebug() << average1 << average2 << quot;
-
-        free( imgBuffer );
-    }
+    const bool isHdrClip = m_hdrExport
+        && hdr_clip_probe::clipIsHdr( m_pMlvObject, *m_pRenderThread, QThread::idealThreadCount() );
 
     //Solving the . and , problem at fps in the command
     QLocale locale = QLocale(QLocale::English, QLocale::UnitedKingdom);
