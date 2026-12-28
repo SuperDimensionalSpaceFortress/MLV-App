@@ -284,7 +284,7 @@ function New-SwitchText([string]$State, [int]$Count, [int]$Block) {
     }
     return (($o | ConvertTo-Json -Compress) + "`n")
 }
-function Set-Switch([string]$State, [int]$Count, [int]$Block) {
+function Set-Switch([string]$State, [int]$Count, [int]$Block, $ChoseRead = $null) {
     # A reader that has the file open without delete sharing makes one rewrite fail with "access denied" until it lets go. Retry against a
     # TIME budget (SwitchRetrySeconds, short jittered pauses) rather than a fixed attempt count: a busy or slow host (CI run 44251460414)
     # keeps the handle open longer than ~1 s, and a passing reader must never end a 24 h window. Only a reader that holds the file past
@@ -292,6 +292,8 @@ function Set-Switch([string]$State, [int]$Count, [int]$Block) {
     # The block written is the block due at the moment of EACH attempt: a retry loop that outlasts a block edge must not land an obsolete
     # block (a B written while an A is due would enable count 2 in the wrong arm); the caller reads back what was really applied through
     # $script:appliedBlock / appliedState / appliedCount (adversary r5 A8).
+    # $ChoseRead is the clock reading $Block was chosen on (the caller's, or the due reading that moved the block on). Diagnostic only: a
+    # clock stepped back between the two readings leaves the block where it is, and only this reading then explains it.
     $lastError = $null
     $giveUp = [DateTime]::UtcNow.AddSeconds($SwitchRetrySeconds)
     $jitter = New-Object System.Random
@@ -300,19 +302,19 @@ function Set-Switch([string]$State, [int]$Count, [int]$Block) {
         if ($State -cne 'REVERTED' -and $Block -ge 0 -and $script:blockSec -gt 0) {
             $dueRead = [DateTime]::UtcNow
             $dueNow = [int][Math]::Floor(($dueRead - $script:windowStart).TotalSeconds / $script:blockSec)
-            if ($dueNow -gt $Block) { $Block = $dueNow; $State = if ($Block % 2 -eq 0) { 'A' } else { 'B' }; $Count = if ($State -ceq 'B') { 2 } else { 1 } }
+            if ($dueNow -gt $Block) { $Block = $dueNow; $ChoseRead = $dueRead; $State = if ($Block % 2 -eq 0) { 'A' } else { 'B' }; $Count = if ($State -ceq 'B') { 2 } else { 1 } }
         }
         $script:appliedBlock = $Block; $script:appliedState = $State; $script:appliedCount = $Count
         $script:switchAttemptStart = [DateTime]::UtcNow    # the start of the attempt that finally lands is the block's real start (adversary r4 A1)
         try {
             Write-AtomicText $SwitchPath (New-SwitchText $State $Count $Block)
             # test seam: MEMORY only. No diagnostic I/O happens here or in the polling loop; Write-SwitchAttempts runs when the driver ends.
-            if ($null -ne $script:switchAttempts) { $script:switchAttempts.Add(@{ due = $dueRead; block = $Block; state = $State; start = $script:switchAttemptStart; end = [DateTime]::UtcNow; result = 'landed' }) }
+            if ($null -ne $script:switchAttempts) { $script:switchAttempts.Add(@{ chose = $ChoseRead; due = $dueRead; block = $Block; state = $State; start = $script:switchAttemptStart; end = [DateTime]::UtcNow; result = 'landed' }) }
             return
         }
         catch {
             $lastError = $_
-            if ($null -ne $script:switchAttempts) { $script:switchAttempts.Add(@{ due = $dueRead; block = $Block; state = $State; start = $script:switchAttemptStart; end = [DateTime]::UtcNow; result = 'refused' }) }
+            if ($null -ne $script:switchAttempts) { $script:switchAttempts.Add(@{ chose = $ChoseRead; due = $dueRead; block = $Block; state = $State; start = $script:switchAttemptStart; end = [DateTime]::UtcNow; result = 'refused' }) }
         }
         # r6 (c), the A6 rule: a retry may not START after the budget minus its maximum jitter (40 ms), so no attempt starts past the budget
         if (-not (Test-HeavySlotAbRetryMayStart -Now ([DateTime]::UtcNow) -GiveUp $giveUp -MaxJitterMs 40)) { break }
@@ -326,13 +328,17 @@ function Set-Switch([string]$State, [int]$Count, [int]$Block) {
 
 function Write-SwitchAttempts {
     # test seam: the ONLY write of -SwitchAttemptsFile, made once, after the window verdict is fixed and the switch is reverted, so no
-    # diagnostic I/O can move a stamp, a poll or a verdict. One line per attempt: block, due reading (dueTicks = the same reading in exact
-    # ticks since the window start, both null when no block was chosen), start, end, result. A failed write is swallowed.
+    # diagnostic I/O can move a stamp, a poll or a verdict. One line per attempt: block, the reading the block was chosen on, the due reading
+    # of this attempt, start, end, result. Each reading has two forms of ONE value (null when no block was chosen): *Ticks is exact, in ticks
+    # since the window start; *Utc is the reading cut to the millisecond, as windowStartUtc is. So *Utc - windowStartUtc is always less than
+    # 1 ms away from *Ticks. A failed write is swallowed.
     if ($null -eq $script:switchAttempts -or $script:switchAttempts.Count -eq 0) { return }
     try {
         $lines = foreach ($a in $script:switchAttempts) {
             [ordered]@{
                 block = $a.block; state = $a.state
+                choseUtc = $(if ($null -ne $a.chose) { Get-IsoUtc $a.chose } else { $null })
+                choseTicks = $(if ($null -ne $a.chose) { ($a.chose - $script:windowStart).Ticks } else { $null })
                 dueUtc = $(if ($null -ne $a.due) { Get-IsoUtc $a.due } else { $null })
                 dueTicks = $(if ($null -ne $a.due) { ($a.due - $script:windowStart).Ticks } else { $null })
                 startUtc = (Get-IsoUtc $a.start); endUtc = (Get-IsoUtc $a.end); result = $a.result
@@ -638,7 +644,7 @@ try {
             # startUtc is taken BEFORE the write (adversary r3 A10): a reader can see the new state from the instant the file is replaced, so a
             # driver that is descheduled after the write must not log a start later than the state a ticket actually read. The row also
             # carries switchWrittenUtc, the moment the write returned.
-            Set-Switch $blockState $cnt $blockIndex
+            Set-Switch $blockState $cnt $blockIndex $now
             $blockIndex = $script:appliedBlock; $blockState = $script:appliedState; $cnt = $script:appliedCount    # what the landing attempt really wrote
             $startedAt = $script:switchAttemptStart   # taken just before the attempt that landed, not before a retry loop that may have run for seconds
             $writtenAt = [DateTime]::UtcNow
