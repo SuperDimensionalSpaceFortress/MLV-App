@@ -2360,7 +2360,10 @@ class LogRecordBodyParityTests(unittest.TestCase):
             [(f"{line} then {record}", self.NOT_APPLIED, [line, record] + end) for line in unknown for record in (self.ASYNC, self.SAFETY)]
             + [("no number to carry: " + record, want, [cut, record] + end)
                for record, want in ((self.APPLY, older), (self.SYNC_SAFETY, fallback), (self.GRADE, graded))]
-            + [("a readable dispatch makes it known again", older, [cut, two, self.ASYNC.replace("generation=1", "generation=2")] + end)])
+            + [("a readable dispatch makes it known again", older, [cut, two, self.ASYNC.replace("generation=1", "generation=2")] + end)]
+            # an invalidation takes a number that no analysis is dispatched with, and writes it last: 12 cut to 1 must not admit apply 1
+            + [(f"invalidated, number {number!r}", self.NOT_APPLIED, [self.DISPATCH, invalid + number, self.ASYNC] + end)
+               for number in ("1", "2", "12")])
 
     def test_cut_fixture_lines_are_credited_only_where_the_rule_reads_whole_fields(self) -> None:
         """Every fixture line, cut at every character. The oracle is a position in the whole line: a cut counts only at or after `keeps`

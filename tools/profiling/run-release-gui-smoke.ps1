@@ -2332,10 +2332,11 @@ for ($i = 0; $i -lt $beforePlay.Count; $i++) {
     elseif ($eventName -cmatch '^(look_assist\.(setSliders|toggle)\.begin|clip_lifecycle\.free)$') { $takenBackAt = $i }
     elseif ($eventName -cmatch '^look_assist\.(apply\.async_dispatch|async_invalidated)$') {
         $takenBackAt = $i
-        # '' is a number that cannot be read, so no async result can carry it; $null stays "no such line in the window". The dispatch writes
-        # frame= after its number, so a cut inside the number is seen there.
-        $numbered = if ($eventName -clike '*dispatch') { ' generation=(\d+) frame=' } else { ' generation=(\d+)(?!\S)' }
-        $newestGeneration = if ((Test-GuiSmokeLogRecordReadable -Line $beforePlay[$i]) -and $beforePlay[$i] -cmatch $numbered) { $Matches[1] } else { '' }
+        # '' is a generation that no async result can carry; $null stays "no such line in the window". Only a readable dispatch gives a number, and
+        # it writes frame= after it, so a cut inside the number shows. An invalidation gives none: it takes a number that no analysis is dispatched
+        # with (MainWindow.cpp, ++m_lookAssistAsyncGeneration) and writes it last, where a cut would not show.
+        $newestGeneration = if ($eventName -clike '*dispatch' -and (Test-GuiSmokeLogRecordReadable -Line $beforePlay[$i]) -and
+            $beforePlay[$i] -cmatch ' generation=(\d+) frame=') { $Matches[1] } else { '' }
     }
 }
 $lookAssistSettleLine = if ($settledAt -ge 0) { $beforePlay[$settledAt] } else { $null }
