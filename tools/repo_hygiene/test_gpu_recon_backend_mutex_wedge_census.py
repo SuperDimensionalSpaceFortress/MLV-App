@@ -449,7 +449,7 @@ DEFINE_RE = re.compile(r"[ \t]*#[ \t]*define[ \t]+(\w+)(?:\(([^)\n]*)\))?")
 NOT_A_TYPE = frozenset("return delete throw case goto else new co_return co_await co_yield sizeof operator using typedef "
                        "namespace auto class struct union enum public private protected".split())
 SPECIFIERS = frozenset("static const constexpr mutable volatile thread_local extern inline struct class typename unsigned signed".split())
-ELEMENT_OF = frozenset("back front at get value load begin end rbegin".split())
+ELEMENT_OF = frozenset("back front at get value load begin end rbegin data emplace emplace_back".split())
 
 
 class ThreadNames:
@@ -1530,6 +1530,8 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
                      "    try { worker->detach(); } catch( const std::system_error & ) { return false; }\n}\n",
                      "using Worker = std::thread;\nWorker w;\nvoid f() { w.detach(); }\n",
                      "void f() { std::thread * all = new std::thread[ 4 ]; all[ 1 ].detach(); }\n",
+                     "std::vector<std::thread> v;\nvoid f() { v.emplace_back( w ).detach(); }\n",
+                     "std::vector<std::thread> v;\nvoid f() { v.data()[ 0 ].detach(); }\n",
                      "std::pair<std::thread, int> p;\nvoid f() { p.first.detach(); }\n",
                      "#define LET_GO worker->detach()\nvoid f( std::thread * worker ) { LET_GO; }\n"):
             with self.subTest(late=late):
