@@ -5028,7 +5028,7 @@ def test_codex_lane_of_five_seconds_keeps_three_quarters_of_them(fixture_tree):
 # A clock, a child and its output pipe that only move $script:now, in ms. The functions under test run unchanged except for
 # the calls that would read the real clock or start a real process.
 FAKE_TIME_PS1 = r'''$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
-$script:now=0.0; $script:touched=0; $script:answerMs=0; $script:holdMs=0
+$script:now=0.0; $script:touched=0; $script:answerMs=0; $script:holdMs=0; $script:startMs=0; $script:readMs=0; $script:fault=''
 function New-FakeClock([bool]$Run=$false) {
   $c=[pscustomobject]@{Acc=0.0;At=$(if($Run){$script:now}else{$null})}
   $c | Add-Member ScriptMethod Start {if($null -eq $this.At){$this.At=$script:now}}
@@ -5038,13 +5038,16 @@ function New-FakeClock([bool]$Run=$false) {
   $c }
 function Get-FakeTicks {[int64]($script:now*[System.Diagnostics.Stopwatch]::Frequency/1000.0)}
 function New-FakeChild {
+  $script:now+=$script:startMs
+  if($script:fault -match 'start'){throw [ComponentModel.Win32Exception]::new(5,'start-was-denied')}
   $task=[pscustomobject]@{}
   $task | Add-Member ScriptMethod Wait {param($ms) $script:now+=[math]::Min($script:holdMs,$ms); $script:holdMs -le $ms}
-  $task | Add-Member ScriptProperty Result {if($script:holdMs -gt 0 -and -not $script:bounded){$script:now+=$script:holdMs}; "codex-cli 1.0.0`n"}
-  $pipe=[pscustomobject]@{Task=$task}; $pipe | Add-Member ScriptMethod ReadToEndAsync {$this.Task}; $pipe | Add-Member ScriptMethod Close {}
+  $task | Add-Member ScriptProperty Result {$script:now+=$script:readMs; if($script:holdMs -gt 0 -and -not $script:bounded){$script:now+=$script:holdMs}; "codex-cli 1.0.0`n"}
+  $pipe=[pscustomobject]@{Task=$task}; $pipe | Add-Member ScriptMethod Close {}
+  $pipe | Add-Member ScriptMethod ReadToEndAsync {if($script:fault -match 'open'){throw [IO.IOException]::new('output-was-not-opened')}; $this.Task}
   $p=[pscustomobject]@{StandardInput=$pipe;StandardOutput=$pipe;StandardError=$pipe;ExitCode=0}
   $p | Add-Member ScriptMethod WaitForExit {param($ms) if($null -eq $ms){return $true}; $script:now+=[math]::Min($script:answerMs,$ms); $script:answerMs -le $ms}
-  $p | Add-Member ScriptMethod Kill {param($tree)}; $p | Add-Member ScriptMethod Dispose {}
+  $p | Add-Member ScriptMethod Kill {param($tree) $script:killed=$tree; if($script:fault -match 'kill'){throw [ComponentModel.Win32Exception]::new(5,'kill-was-denied')}}; $p | Add-Member ScriptMethod Dispose {}
   $p }
 function Test-Path {param($LiteralPath,$PathType) $script:touched++; $true}
 '''
@@ -5095,7 +5098,8 @@ def test_codex_version_probes_together_never_outlive_their_limit(tmp_path):
             left = limit - spent
             if k and lane_left >= 0: left = min(left, lane_left if k == 1 else lane_left - got[1][1])
             need = (first + hold, second, 100)[k]
-            want = [int(left > 0 and need <= left), max(0, min(left, need)), int(left > 0)]
+            # r26: an answer that takes all the time there is counts as late.
+            want = [int(left > 0 and need < left), max(0, min(left, need)), int(left > 0)]
             assert [answered, took, touched] == want, (case, k, got)
             spent += took
         assert spent <= limit, (case, got)
@@ -5112,8 +5116,117 @@ def test_workstation_version_check_never_outlives_its_limit(tmp_path):
             "  $r=Get-CodexCmdVersion -Exe 'x' -TimeoutSec $c[0]; ,@($r.Version,[int][bool]$r.Unverified,$script:now)\n}\n"
             "[IO.File]::WriteAllText($args[1], (ConvertTo-Json -InputObject @($out) -Depth 4 -Compress))\n")
     for (limit, answer, hold), got in zip(cases, _run_fake_time(tmp_path, body, cases)):
-        in_time = answer + hold <= limit * 1000
+        in_time = answer + hold < limit * 1000  # r26: an answer that takes all the time there is counts as late
         assert got == ["1.0.0" if in_time else "", int(not in_time), min(answer + hold, limit * 1000)], (limit, answer, hold, got)
+
+
+def _late_answers(limit):
+    # Where the time goes: the start, the child, its open output, the read. Every total around the limit, in every split over two of them.
+    marks = [0, 1, limit // 2, limit - 1, limit, limit + 1, limit * 3]
+    rows = {tuple(a if i == k else b if i == m else 0 for i in range(4)) for a in marks for b in (0, 1, limit // 2, limit - limit // 2)
+            for k in range(4) for m in range(4) if k != m}
+    return sorted(rows)
+
+
+def _late_answer_want(limit, start, answer, hold, read):
+    took = start; reached = True
+    for wait in (answer, hold):
+        left = max(0, limit - took); took += min(wait, left)
+        if wait > left: reached = False; break
+    if reached: took += read
+    return reached and took < limit, took
+
+
+def _launcher_probe_driver(per_case):
+    launcher = ROOT / "tools" / "coordination" / "Invoke-Lane.ps1"
+    declared = [l for l in launcher.read_text(encoding="utf-8").splitlines() if l.startswith("$CODEX_VERSION_PROBE = ")]
+    assert len(declared) == 1
+    return (_fake_time("".join(_ps_function(launcher, n) for n in ("Get-CodexShimDeadline", "Get-CodexCliVersion", "Get-CodexVersionProbeNote")))
+            + "function Resolve-CodexShimLaunch {param($Exe) 'x'}\nfunction Set-CodexLaunchStartInfo {param($Psi,$Launch,$Argv)}\n$script:bounded=$true\n"
+            "$out=foreach($c in (Get-Content -LiteralPath $args[0] -Raw | ConvertFrom-Json)){\n"
+            "  $TimeoutSec=$c[0]; $script:CodexShimDeadline=$null; $script:now=0.0; $script:killed=$null\n  " + _fake_time(declared[0]) + "\n"
+            + per_case + "}\n[IO.File]::WriteAllText($args[1], (ConvertTo-Json -InputObject @($out) -Depth 4 -Compress))\n")
+
+
+def test_codex_version_probe_drops_an_answer_that_is_read_too_late(tmp_path):
+    # r26 (sol 1): after a start of 1251 ms both waits of 0 ms said "done", and a lane with 1250 ms took the version.
+    cases = [[sec, *row] for sec in (5, 40, 900) for row in _late_answers(min(10000, sec * 250))]
+    assert [5, 1251, 0, 0, 0] in cases
+    body = _launcher_probe_driver("  $script:startMs=$c[1]; $script:answerMs=$c[2]; $script:holdMs=$c[3]; $script:readMs=$c[4]\n"
+                                  "  $v=Get-CodexCliVersion -CodexExe 'x'; ,@([string]$v,$script:now,(Get-CodexVersionProbeNote))\n")
+    for (sec, *row), got in zip(cases, _run_fake_time(tmp_path, body, cases)):
+        limit = min(10000, sec * 250); in_time, took = _late_answer_want(limit, *row)
+        assert got[:2] == ["1.0.0" if in_time else "", took], (sec, row, got)
+        assert ("ran out of time (limit for all probes of this launch: %d ms)" % limit in got[2]) is not in_time, (sec, row, got)
+
+
+def test_workstation_version_check_drops_an_answer_that_is_read_too_late(tmp_path):
+    # r26 (sol 2): the first wait got a fresh 30 s after a start of 250 ms, and an answer at 30.1 s was taken.
+    cases = [[sec, *row] for sec in (1, 10, 30) for row in _late_answers(sec * 1000)] + [[30, 250, 29850, 0, 0]]
+    body = ("$script:bounded=$true\nfunction Invoke-GitTraceScrubbed {param($b) & $b}\n" + _fake_time(_ps_function(SETUP_SCRIPT, "Get-CodexCmdVersion"))
+            + "$out=foreach($c in (Get-Content -LiteralPath $args[0] -Raw | ConvertFrom-Json)){\n"
+            "  $script:now=0.0; $script:startMs=$c[1]; $script:answerMs=$c[2]; $script:holdMs=$c[3]; $script:readMs=$c[4]\n"
+            "  $r=Get-CodexCmdVersion -Exe 'codex.cmd' -TimeoutSec $c[0]; ,@($r.Version,$r.Unverified,$script:now)\n}\n"
+            "[IO.File]::WriteAllText($args[1], (ConvertTo-Json -InputObject @($out) -Depth 4 -Compress))\n")
+    for (sec, *row), got in zip(cases, _run_fake_time(tmp_path, body, cases)):
+        in_time, took = _late_answer_want(sec * 1000, *row)
+        assert got == ["1.0.0" if in_time else "", "" if in_time else "codex.cmd --version gave no answer within %d s" % sec, took], (sec, row, got)
+
+
+# r26 (sol 4): what goes wrong in the check itself, and what must be read about it afterwards. never: the child does not answer in time.
+CHECK_FAULTS = {"start": ["start-was-denied"], "open": ["output-was-not-opened"], "open+kill": ["output-was-not-opened", "kill-was-denied"],
+                "never+kill": ["kill-was-denied"]}
+
+
+@pytest.mark.parametrize("fault", sorted(CHECK_FAULTS))
+def test_codex_version_probe_that_fails_says_why_in_the_receipt(tmp_path, fault):
+    body = _launcher_probe_driver("  $script:fault=$c[1]; $script:answerMs=$c[2]\n"
+                                  "  $v=Get-CodexCliVersion -CodexExe 'x'; ,@([string]$v,(Get-CodexVersionProbeNote),[int][bool]$script:killed)\n")
+    healthy, (version, note, killed) = _run_fake_time(tmp_path, body, [[40, "", 0], [40, fault, 99999 if "never" in fault else 0]])
+    assert healthy == ["1.0.0", "", 0], healthy
+    assert version == "" and all(text in note for text in CHECK_FAULTS[fault]), note
+    assert ("ran out of time" in note) is ("never" in fault), note
+    assert killed == int(fault != "start"), "a child that was started and not seen to end is ended"
+
+
+@pytest.mark.parametrize("fault", sorted(CHECK_FAULTS))
+def test_workstation_check_that_fails_is_not_a_missing_install(tmp_path, fault):
+    (tmp_path / "codex-pin.json").write_text(json.dumps(GOOD_PIN), encoding="utf-8")
+    body = _fake_time(_packages_pin_lines() + _setup_pin_code()) + _report_call("(Join-Path $MlvTmp 'codex-pin.json')", "$MlvTmp")
+    driver = tmp_path / "driver.ps1"
+    driver.write_text(FAKE_TIME_PS1 + "$script:bounded=$true; $script:fault='%s'; $script:answerMs=%d\n" % (fault, 99999 if "never" in fault else 0)
+                      + body + "\"REPORT $($r.Installed) $($r.Line)\"\n", encoding="utf-8")
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(driver), str(tmp_path)], text=True, capture_output=True, timeout=60)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "NPM" not in r.stdout, "nothing may be installed over a codex that could not be checked: " + r.stdout
+    lines = [l for l in r.stdout.splitlines() if l.startswith(("LOG codex pin 2.0.0 NOT VERIFIED", "LOG codex lane pin 2.0.0 : NOT VERIFIED", "REPORT False "))]
+    assert len(lines) == 3 and all(text in l and "NOT VERIFIED" in l for l in lines for text in CHECK_FAULTS[fault]), r.stdout
+
+
+def test_codex_pin_promoter_records_a_kill_that_failed_when_the_child_ended_by_itself(tmp_path):
+    # r26 (sol 4): Get-ExeVersion returns no run, so the text of the failed kill was gone.
+    code = _ps_function(PROMOTER, "Invoke-Bounded")
+    recorders = "".join(re.search(r"(?ms)^function %s\(.*?^\}\n" % n, PROMOTER.read_text(encoding="utf-8")).group(0) for n in ("Get-Tail", "Add-Step"))
+    assert code.count("$p.Kill($true)") == 1
+    driver = tmp_path / "driver.ps1"
+    driver.write_text("$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest; $CLEANUP_BUDGET_SEC=60\n"
+                      "$evidence=@{steps=[System.Collections.Generic.List[object]]::new()}\n"
+                      + code.replace("$p.Kill($true)", "throw 'kill-was-denied'") + recorders
+                      + "function Stop-Promotion($c,$w){throw $w}\n"
+                      "$r=Invoke-Bounded -Step 'version-check' -Exe 'pwsh.exe' -ArgList @('-NoProfile','-Command','Start-Sleep -Seconds 4') -Cwd $PSScriptRoot -TimeoutSec 1\n"
+                      "'STEPS ' + (ConvertTo-Json -InputObject @($evidence.steps) -Depth 4 -Compress)\n", encoding="utf-8")
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(driver)], text=True, capture_output=True, timeout=120)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    steps = json.loads(next(l for l in r.stdout.splitlines() if l.startswith("STEPS "))[6:])
+    assert [s["name"] for s in steps] == ["version-check-kill"] and steps[0]["killError"] == "kill-was-denied" and "kill-was-denied" in steps[0]["outcome"], steps
+
+
+def test_codex_pin_names_its_evidence_without_a_path_of_this_machine(tmp_path):
+    pin = json.loads((ROOT / "tools" / "coordination" / "codex-pin.json").read_text(encoding="utf-8"))
+    assert re.fullmatch(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*/promotion\.json", pin["promotionEvidence"]), pin["promotionEvidence"]
+    code, log, ev, step, written, _ = _promote(tmp_path, "deny")
+    assert code == 0, log
+    assert json.loads(written.read_text(encoding="utf-8"))["promotionEvidence"] == "evidence/promotion.json"
 
 
 def test_codex_pin_tracked_pin_keeps_the_entry_it_replaced():
@@ -5225,20 +5338,42 @@ SETUP_SCRIPT = ROOT / "tools" / "workstation" / "Setup-MlvWorkstation.ps1"
 # r24 (A2): what the installed file does when asked for its version.
 CODEX_CMD_ANSWERS = {"installed": "@echo codex-cli 2.0.0\r\n", "older-version-in-the-folder": "@echo codex-cli 1.0.0\r\n",
                      "no-answer": "@echo off\r\n", "fails": "@echo codex-cli 2.0.0\r\n@exit /b 3\r\n"}
+# r26 (sol 3): a pin that lanes run: a codex.cmd they can start, and a list that holds the model of the lane.
+LANE_MODEL = "gpt-6.2-sol"
+GOOD_PIN = {"version": "2.0.0", "windowsSandbox": "elevated", "probedModels": [LANE_MODEL]}
+
+
+def _launchable_codex(folder):
+    # The text of a codex.cmd that says 2.0.0 and that the launcher starts.
+    child = folder / "says-2.0.0.ps1"; child.write_text("[Console]::Out.Write(\"codex-cli 2.0.0`n\"); exit 0\n", encoding="ascii")
+    return f'@echo off\r\n"{PWSH}" -NoProfile -NonInteractive -File "{child}" %*\r\n'
+
+
+def _setup_pin_code():
+    lines = SETUP_SCRIPT.read_text(encoding="utf-8").splitlines()
+    names = ("Invoke-GitTraceScrubbed", "Get-CodexCmdVersion", "Get-CodexShimRefusal", "Get-CodexLanePinReport")
+    return ("".join(_ps_function(SETUP_SCRIPT, n) for n in names if "function %s {" % n in lines)
+            + "".join(l + "\n" for l in lines if l.startswith("$CodexNpmShimPattern = ")))
+
+
+def _report_call(pin, root, models=None):
+    # -> $r. A Verify that takes no models is asked as well, so that it fails on its answer.
+    known = ";".join("%s=[pscustomobject]@{Version='%s';Unverified=''}" % m for m in (models or {"sol": LANE_MODEL}).items())
+    return ("$m=if((Get-Command Get-CodexLanePinReport).Parameters.ContainsKey('Models')){@{Models=[ordered]@{%s}}}else{@{}}\n"
+            "$r=Get-CodexLanePinReport -PinFile %s -LanePinRoot %s @m\n" % (known, pin, root))
 
 
 @pytest.mark.parametrize("case", ["installed", "older-version-in-the-folder", "no-answer", "fails", "only-previous-installed", "unreadable-pin"])
 def test_workstation_verify_reports_the_tracked_lane_pin(tmp_path, case):
     root = tmp_path / "lane-pins"
     exe = root / ("2.0.0" if case in CODEX_CMD_ANSWERS else "1.0.0") / "node_modules" / ".bin" / "codex.cmd"
-    exe.parent.mkdir(parents=True); exe.write_text(CODEX_CMD_ANSWERS.get(case, "@echo codex-cli 1.0.0\r\n"), encoding="ascii")
+    text = _launchable_codex(tmp_path) if case == "installed" else CODEX_CMD_ANSWERS.get(case, "@echo codex-cli 1.0.0\r\n")
+    exe.parent.mkdir(parents=True); exe.write_text(text, encoding="ascii")
     pin = tmp_path / "codex-pin.json"
-    pin.write_text("{broken" if case == "unreadable-pin" else json.dumps({"version": "2.0.0", "windowsSandbox": "elevated"}), encoding="utf-8")
+    pin.write_text("{broken" if case == "unreadable-pin" else json.dumps(GOOD_PIN), encoding="utf-8")
     driver = tmp_path / "driver.ps1"
-    driver.write_text("$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest\n"
-                      + "".join(_ps_function(SETUP_SCRIPT, name) for name in ("Invoke-GitTraceScrubbed", "Get-CodexCmdVersion", "Get-CodexLanePinReport")
-                                if "function %s {" % name in SETUP_SCRIPT.read_text(encoding="utf-8").splitlines())
-                      + "Get-CodexLanePinReport -PinFile $args[0] -LanePinRoot $args[1] | ConvertTo-Json -Compress\n", encoding="ascii")
+    driver.write_text("$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest\n" + _setup_pin_code()
+                      + _report_call("$args[0]", "$args[1]") + "$r | ConvertTo-Json -Compress\n", encoding="ascii")
     r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(driver), str(pin), str(root)],
                        text=True, capture_output=True, timeout=60)
     assert r.returncode == 0, (r.stdout, r.stderr)
@@ -5251,45 +5386,181 @@ def test_workstation_verify_reports_the_tracked_lane_pin(tmp_path, case):
 
 def _pin_table():
     # Pins as text. The folder holds a codex 2.0.0 that says so.
-    good = {"version": "2.0.0", "windowsSandbox": "elevated"}
+    good = dict(GOOD_PIN); probed = {"probedModels": [LANE_MODEL]}
     sandboxes = ["elevated", "unelevated", "Elevated", "ELEVATED", "UnElevated", " elevated", "elevated\n", "danger-full-access", "", None, 1, True, ["elevated"], ["elevated", "unelevated"]]
     versions = ["2.0.0", " 2.0.0", "2.0.0 ", "2.0.0\n", "v2.0.0", "2.0", "2.0.0.0", "2.0.0-", "2.0.1", "..\\2.0.0", "", None, 2, ["2.0.0"]]
-    table = [json.dumps({"version": v, "windowsSandbox": s}) for v in versions for s in sandboxes]
-    table += [json.dumps({"version": "2.0.0"}), json.dumps({"windowsSandbox": "elevated"}), json.dumps([good]), json.dumps([good, good]), json.dumps([good, {}]),
-              '{"VERSION":"2.0.0","WindowsSandbox":"elevated"}', '{"version":"2.0.0","windowsSandbox":"Elevated","WindowsSandbox":"elevated"}',
-              '{"version":"2.0.0","windowsSandbox":"Elevated","windowsSandbox":"elevated"}', "{}", "[]", "null", '"2.0.0"', "{broken", ""]
-    return table
+    table = [json.dumps({"version": v, "windowsSandbox": s, **probed}) for v in versions for s in sandboxes]
+    tail = ',"probedModels":["%s"]}' % LANE_MODEL
+    table += [json.dumps({"version": "2.0.0", **probed}), json.dumps({"windowsSandbox": "elevated", **probed}), json.dumps([good]), json.dumps([good, good]), json.dumps([good, {}]),
+              '{"VERSION":"2.0.0","WindowsSandbox":"elevated"' + tail, '{"version":"2.0.0","windowsSandbox":"Elevated","WindowsSandbox":"elevated"' + tail,
+              '{"version":"2.0.0","windowsSandbox":"Elevated","windowsSandbox":"elevated"' + tail, "{}", "[]", "null", '"2.0.0"', "{broken", ""]
+    # r26: what the pin says it probed.
+    table += [json.dumps(dict(good, probedModels=m)) for m in ([], None, "", LANE_MODEL, [[LANE_MODEL]], [LANE_MODEL.upper()], [LANE_MODEL + "-mini"], ["gpt-6-luna"],
+                                                               ["gpt-6-luna", LANE_MODEL], [None, 1, LANE_MODEL], {"a": LANE_MODEL}, 6.2, True)]
+    return table + [json.dumps({"version": "2.0.0", "windowsSandbox": "elevated"})]
+
+
+def _lane_and_verify(tmp_path, cases):
+    # [[pin file, pin root, PATH or "", PATHEXT or ""]] -> [[pin state, does a sol lane run on the pin, Verify's Installed, Verify's line]].
+    # Both sides are the real functions on real files; the launcher's version probe really starts what it finds.
+    launcher = ROOT / "tools" / "coordination" / "Invoke-Lane.ps1"; text = launcher.read_text(encoding="utf-8")
+    constants = [l for l in text.splitlines() if re.match(r"\$CODEX_(PIN_(EXE_RELATIVE|VERSION_PATTERN|WINDOWS_SANDBOXES|IN_FORCE_STATES)|VERSION_PROBE) = ", l)]
+    assert len(constants) == 5
+    names = ("Get-CodexCliVersion", "Use-PreviousCodexPin", "Resolve-CodexExe", "Get-CodexVersionProbeNote", "Test-PinModelUnprobed")
+    (tmp_path / "cases.json").write_text(json.dumps(cases), encoding="utf-8")
+    driver = tmp_path / "driver.ps1"
+    driver.write_text("$TimeoutSec=120\n" + text[text.index("# BEGIN Assert-CodexCommandLineFits"):text.index("# END Assert-CodexCommandLineFits")]
+                      + "\n" + "".join(_ps_function(launcher, n) for n in names) + _setup_pin_code()
+                      + "$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest; $path=$env:PATH; $ext=$env:PATHEXT\n"
+                      "$out=foreach($c in (Get-Content -LiteralPath $args[0] -Raw | ConvertFrom-Json)){\n" + "\n".join(constants) + "\n"
+                      "  $env:PATH=if($c[2]){$c[2]}else{$path}; $env:PATHEXT=if($c[3]){$c[3]}else{$ext}\n"
+                      "  $lane=Resolve-CodexExe -ConfiguredExe 'g' -RealExe 'g' -ReadLane $true -PinFile $c[0] -PinRoot $c[1] -Clock ([Diagnostics.Stopwatch]::new()) -BudgetMs 60000\n"
+                      "  $runs=$CODEX_PIN_IN_FORCE_STATES -ccontains $lane.pinState -and -not (Test-PinModelUnprobed -ExeStamp $lane -Model '" + LANE_MODEL + "')\n  "
+                      + _report_call("$c[0]", "$c[1]").replace("\n", "\n  ")
+                      + ",@($lane.pinState,$runs,$r.Installed,$r.Line,$lane.detail) }\n"
+                      "[IO.File]::WriteAllText($args[1], (ConvertTo-Json -InputObject @($out) -Depth 3))\n", encoding="utf-8")
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(driver), str(tmp_path / "cases.json"), str(tmp_path / "out.json")],
+                       text=True, capture_output=True, timeout=500)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    got = json.loads((tmp_path / "out.json").read_text(encoding="utf-8-sig"))
+    assert len(got) == len(cases)
+    return got
 
 
 def test_workstation_verify_and_the_launcher_agree_on_every_pin(tmp_path):
     # r25 (sol 3): Verify said OK for windowsSandbox "Elevated", which the launcher refuses. Both real functions read the same files.
-    launcher = ROOT / "tools" / "coordination" / "Invoke-Lane.ps1"
+    # r26: the launcher's real version probe runs too, and a pin that did not probe the lane's model is not in use for that lane.
     exe = tmp_path / "root" / "2.0.0" / "node_modules" / ".bin" / "codex.cmd"
-    exe.parent.mkdir(parents=True); exe.write_text("@echo codex-cli 2.0.0\r\n", encoding="ascii")
+    exe.parent.mkdir(parents=True); exe.write_text(_launchable_codex(tmp_path), encoding="ascii")
     table = _pin_table()
     for i, text in enumerate(table): (tmp_path / ("pin-%d.json" % i)).write_text(text, encoding="utf-8")
-    constants = [l for l in launcher.read_text(encoding="utf-8").splitlines() if re.match(r"\$CODEX_PIN_(EXE_RELATIVE|VERSION_PATTERN|WINDOWS_SANDBOXES) = ", l)]
-    assert len(constants) == 3
-    driver = tmp_path / "driver.ps1"
-    driver.write_text("$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest\n" + "\n".join(constants) + "\n"
-                      + _ps_function(launcher, "Resolve-CodexExe")
-                      + "function Get-CodexCliVersion {param($CodexExe) '2.0.0'}\nfunction Use-PreviousCodexPin {$null}\nfunction Get-CodexVersionProbeNote {''}\n"
-                      + "".join(_ps_function(SETUP_SCRIPT, n) for n in ("Invoke-GitTraceScrubbed", "Get-CodexCmdVersion", "Get-CodexLanePinReport"))
-                      + "$out=foreach($i in 0..%d){ $f=Join-Path $args[0] \"pin-$i.json\"\n" % (len(table) - 1)
-                      + "  $lane=Resolve-CodexExe -ConfiguredExe 'g' -RealExe 'g' -ReadLane $true -PinFile $f -PinRoot $args[1] -Clock 'none' -BudgetMs 1\n"
-                      "  $report=Get-CodexLanePinReport -PinFile $f -LanePinRoot $args[1]\n"
-                      "  ,@($lane.pinState,$report.Installed,$report.Line) }\n"
-                      "[IO.File]::WriteAllText($args[2], (ConvertTo-Json -InputObject @($out) -Depth 3))\n", encoding="ascii")
-    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(driver), str(tmp_path), str(tmp_path / "root"), str(tmp_path / "out.json")],
-                       text=True, capture_output=True, timeout=180)
-    assert r.returncode == 0, (r.stdout, r.stderr)
-    got = json.loads((tmp_path / "out.json").read_text(encoding="utf-8-sig"))
-    assert len(got) == len(table)
-    wrong = [(text, row) for text, row in zip(table, got) if row[1] is not (row[0] == "PINNED")]
+    got = _lane_and_verify(tmp_path, [[str(tmp_path / ("pin-%d.json" % i)), str(tmp_path / "root"), "", ""] for i in range(len(table))])
+    wrong = [(text, row) for text, row in zip(table, got) if row[2] is not row[1]]
     assert not wrong, wrong[:5]
     assert {row[0] for row in got} == {"PINNED", "PIN_INVALID", "PIN_EXE_MISSING"}
-    line = got[table.index(json.dumps({"version": "2.0.0", "windowsSandbox": "Elevated"}))][2]
+    line = got[table.index(json.dumps(dict(GOOD_PIN, windowsSandbox="Elevated")))][3]
     assert "INVALID" in line and "windowsSandbox is 'Elevated'" in line, line
+    state, runs, installed, line = got[table.index(json.dumps(dict(GOOD_PIN, probedModels=[])))][:4]
+    assert state == "PINNED" and not runs and "did not probe " + LANE_MODEL in line, line
+
+
+def test_workstation_verify_and_the_launcher_agree_on_every_codex_cmd(tmp_path):
+    # r26 (sol 3): "@echo codex-cli 0.168.0" was OK in Verify, but the launcher starts only a native program that gets the arguments.
+    good = _launchable_codex(tmp_path); line = good.split("\r\n")[1]; child = line.split('"')[3]
+    js = tmp_path / "says-2.0.0.js"; js.write_text("console.log('codex-cli 2.0.0')\n", encoding="ascii")
+    npm = _NPM_SHIM.replace("node_modules\\@openai\\codex\\bin\\codex.js", "codex.js"); assert npm != _NPM_SHIM
+    batch = tmp_path / "batch-node"; batch.mkdir(); (batch / "node.cmd").write_text("@echo codex-cli 2.0.0\r\n", encoding="ascii")
+    path = os.environ["PATH"]
+    rows = {"good": good, "no-echo-line": line, "upper-case": good.replace("@echo off", "@ECHO OFF"), "blank-lines": "\r\n" + good + "\r\n\r\n", "line-feeds": good.replace("\r\n", "\n"),
+            "bare-program": good.replace(f'"{PWSH}"', PWSH), "full-path": good.replace(PWSH, shutil.which(PWSH)), "npm": npm, "npm-line-feeds": npm.replace("\r\n", "\n"),
+            "node-line": f'@echo off\r\nnode.exe "{js}" %*\r\n',
+            "sol": "@echo codex-cli 2.0.0\r\n", "no-arguments": good.replace(" %*", ""), "quoted-arguments": good.replace("%*", '"%*"'), "arguments-twice": good.replace("%*", "%* %*"),
+            "first-argument": good.replace("%*", "%1"), "second-command": good.replace("%*", "%* & rem"), "second-line": good + "@rem\r\n", "setlocal": "@setlocal\r\n" + good,
+            "batch-program": f'@echo off\r\ncmd.exe /d /c "{batch / "node.cmd"}" %*\r\n', "command-text": f"@echo off\r\n{PWSH} -NoProfile -Command \"& '{child}'\" %*\r\n",
+            "argument-after-the-script": good.replace(" %*", " -Extra %*"), "variable": good.replace("-NoProfile", "%NOTHING% -NoProfile"), "caret": good.replace("-NoProfile", "^-NoProfile"),
+            "at-sign": "@" + line, "not-ascii": "@rem \u00e9\r\n" + good, "npm-no-script": _NPM_SHIM, "npm-extra-line": npm + "@rem\r\n"}
+    cases = []
+    (tmp_path / "pin.json").write_text(json.dumps(GOOD_PIN), encoding="utf-8")
+    todo = [(name, text, "", "") for name, text in rows.items()] + [("npm-batch-node-first", npm, f"{batch};{path}", ""), ("npm-relative-entry", npm, f"rel;;{path}", ""),
+                                                                   ("npm-odd-pathext", npm, "", ".EXE;\\..\\cmd.exe"), ("npm-no-node", npm, str(tmp_path), "")]
+    for i, (name, text, use_path, ext) in enumerate(todo):
+        exe = tmp_path / ("root-%d" % i) / "2.0.0" / "node_modules" / ".bin" / "codex.cmd"
+        exe.parent.mkdir(parents=True); exe.write_bytes(text.encode("cp1252")); (exe.parent / "codex.js").write_bytes(js.read_bytes())
+        cases.append([str(tmp_path / "pin.json"), str(tmp_path / ("root-%d" % i)), use_path, ext])
+    # sol's literal input.
+    exe = tmp_path / "root-sol" / "0.168.0" / "node_modules" / ".bin" / "codex.cmd"; exe.parent.mkdir(parents=True); exe.write_bytes(b"@echo codex-cli 0.168.0")
+    (tmp_path / "pin-sol.json").write_text(json.dumps(dict(GOOD_PIN, version="0.168.0")), encoding="utf-8")
+    todo.append(("sol-literal",)); cases.append([str(tmp_path / "pin-sol.json"), str(tmp_path / "root-sol"), "", ""])
+    got = {name: row for (name, *_), row in zip(todo, _lane_and_verify(tmp_path, cases))}
+    assert not got["sol-literal"][1] and got["sol-literal"][0] == "PIN_VERSION_MISMATCH", got["sol-literal"]
+    wrong = {name: row for name, row in got.items() if row[2] is not row[1]}
+    assert not wrong, wrong
+    in_use = {name for name, row in got.items() if row[1]}
+    assert {"good", "no-echo-line", "upper-case", "blank-lines", "line-feeds", "bare-program", "full-path"} <= in_use, got
+    assert not shutil.which("node") or {"npm", "npm-line-feeds", "node-line", "npm-relative-entry"} <= in_use, got
+    assert "sol" not in in_use and "is neither npm's shim nor one line" in got["sol"][3] and "does not end in exactly one unquoted '%*'" in got["sol"][4], got["sol"]
+
+
+def test_workstation_shim_rule_is_never_looser_than_the_launchers(tmp_path):
+    # Generated codex.cmd texts through both real rules; nothing is started. Verify may refuse one that the launcher takes, never the reverse.
+    native = tmp_path / "native"; native.mkdir(); batch = tmp_path / "batch"; batch.mkdir(); (batch / "node.cmd").write_text("", encoding="ascii")
+    for name in ("codex.exe", "node.exe", "pwsh.exe", "powershell.exe", "cmd.exe", "codex.com", "x.js"): (native / name).write_bytes(b"MZ")
+    rng = random.Random(26); full = str(native) + "\\"
+    heads = ["@echo off\r\n"] * 4 + ["", "", "@ECHO  OFF \r\n", "\r\n", "@setlocal\r\n", "@echo on\r\n", "@echo off & rem\r\n", "@echo off\r\n@echo off\r\n", "echo off\r\n"]
+    programs = [q % (p + n) for q in ('"%s"', "%s") for p in (full, full, "", full.replace("\\", "/"), "native\\", "C:", "\\", "@", "%~dp0") for n in ("codex.exe", "node.exe", "pwsh.exe", "PowerShell.EXE")]
+    programs += ["cmd.exe", "codex.com", "codex", "codex.cmd", full + "absent\\codex.exe", '"%scodex.exe"x' % full, '""', "echo", ""]
+    words = ["-File", "-File", "-NoProfile", "-NonInteractive", "-nologo", "x.js", "x.js", '"x y.js"', '"-File"', "-Command", "-e", '""', '"a\\"', "a\\", "a,b", '"a,b"', "a=b", "%1", '"%PATH%"', "!x!", 'a"b"', "a^b", '"a&b"', "(", "\u00e9", "\t"]
+    ends = [" %*\r\n"] * 8 + [" %*", " %* \r\n\r\n", "\t%*\n", " %*\r", " %*\r\n@echo off\r\n", "%*\r\n", ' "%*"\r\n', " %* %*\r\n", "\r\n", " %* x\r\n", " %* | more\r\n", " %*\r\n@rem\r\n"]
+    usual = [("codex.exe", []), ("codex.exe", ["-x", '"a b"']), ("node.exe", ["x.js"]), ("pwsh.exe", ["-NoProfile", "-File", "x.js"]), ("powershell.exe", ["-File", '"x y.js"'])]
+    texts = []
+    for i in range(3000):
+        # None to three parts leave a text that both take, so that a single wrong part decides most rows.
+        program, args = rng.choice(usual); args = list(args); head, end, program = "@echo off\r\n", " %*\r\n", rng.choice(['"%s"', "%s"]) % (rng.choice([full, ""]) + program)
+        for part in rng.sample(["head", "program", "word", "word", "end"], rng.choice([0, 1, 1, 2, 3])):
+            if part == "head": head = rng.choice(heads)
+            elif part == "program": program = rng.choice(programs)
+            elif part == "end": end = rng.choice(ends)
+            elif args and rng.random() < 0.3: args.pop(rng.randrange(len(args)))
+            else: args.insert(rng.randint(0, len(args)), rng.choice(words))
+        texts.append(head + program + "".join(rng.choice([" ", " ", "  "]) + a for a in args) + end)
+    script = "node_modules\\@openai\\codex\\bin\\codex.js"
+    for rel in ("codex.js", "..\\codex.js", "\\codex.js", "absent.js", "C:\\codex.js", "codex.js:x", "a%b.js"): texts += [_NPM_SHIM.replace(script, rel), _NPM_SHIM.replace(script, rel).replace("\r\n", "\n"), _NPM_SHIM.replace(script, rel) + " "]
+    paths = [str(native), str(batch) + ";" + str(native), "native;" + str(native), '"%s"; ' % native, "native", str(native) + "\\."]
+    cases = [[t, paths[i % len(paths)] if t.startswith("@ECHO off\r\nGOTO") or i % 5 == 0 else paths[0]] for i, t in enumerate(texts)]
+    cases += [[_NPM_SHIM.replace(script, "codex.js"), p] for p in paths]
+    (tmp_path / "bin").mkdir(); (tmp_path / "codex.js").write_text("", encoding="ascii"); (tmp_path / "bin" / "codex.js").write_text("", encoding="ascii")
+    (tmp_path / "bin" / "codex.exe").write_bytes(b"MZ")
+    (tmp_path / "cases.json").write_text(json.dumps(cases), encoding="utf-8")
+    r = _cmdline_harness(tmp_path, _setup_pin_code() + f"""
+$exe='{tmp_path / "bin" / "codex.cmd"}'; $env:PATHEXT='.COM;.EXE;.BAT;.CMD'; Set-Location -LiteralPath '{tmp_path}'
+$cases=Get-Content -LiteralPath '{tmp_path / "cases.json"}' -Raw | ConvertFrom-Json
+$out=foreach($c in $cases) {{
+  [IO.File]::WriteAllText($exe, $c[0], [Text.Encoding]::Latin1); $env:PATH=$c[1]
+  $lane=try {{ [void](Resolve-CodexShimLaunch -Exe $exe); '' }} catch {{ $_.Exception.Message }}
+  ,@($lane, (Get-CodexShimRefusal -Exe $exe)) }}
+[IO.File]::WriteAllText('{tmp_path / "out.json"}', (ConvertTo-Json -InputObject @($out) -Depth 3))
+""")
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    got = json.loads((tmp_path / "out.json").read_text(encoding="utf-8-sig"))
+    assert len(got) == len(cases)
+    looser = [(c, lane) for c, (lane, verify) in zip(cases, got) if lane and not verify]
+    assert not looser, looser[:5]
+    both = sum(not lane and not verify for lane, verify in got); refused = sum(bool(lane) for lane, _ in got)
+    stricter = [c for c, (lane, verify) in zip(cases, got) if verify and not lane]
+    assert both > 700 and refused > 700 and len(stricter) < both / 4,(both, refused, len(stricter), stricter[:10])
+
+
+def test_workstation_reads_the_npm_shim_with_the_launchers_pattern():
+    literals = [re.findall(r"(?m)^\$%s = ('.*')$" % name, path.read_text(encoding="utf-8"))
+                for name, path in (("NPM_CMD_SHIM_PATTERN", CANDIDATE), ("CodexNpmShimPattern", SETUP_SCRIPT))]
+    assert len(literals[0]) == 1 and literals[0] == literals[1]
+
+
+def test_workstation_verify_asks_for_the_model_of_every_codex_lane(tmp_path):
+    launcher = CANDIDATE.read_text(encoding="utf-8"); setup = SETUP_SCRIPT.read_text(encoding="utf-8")
+    tiers = set(re.findall(r"engine = 'codex';\s+tier = '([a-z]+)'", launcher))
+    assert "-Models $laneModels" in setup and "$laneModels = Get-CodexLaneModels -Python $hookPy -Resolver (Join-Path $Repo 'tools\\coordination\\resolve-codex-tier.py')" in setup
+    slugs = ("gpt-6.1-sol", "gpt-6.2-sol", "gpt-6-luna", "gpt-6.3-astra", "gpt-6.4-terra")
+    cache = tmp_path / "models_cache.json"; write_codex_models_cache(cache, slugs)
+    pin = tmp_path / "pin.json"; pin.write_text(json.dumps(dict(GOOD_PIN, probedModels=["gpt-6.2-sol", "gpt-6-luna", "gpt-6.3-astra"])), encoding="utf-8")
+    exe = tmp_path / "2.0.0" / "node_modules" / ".bin" / "codex.cmd"; exe.parent.mkdir(parents=True); exe.write_text(_launchable_codex(tmp_path), encoding="ascii")
+    driver = tmp_path / "driver.ps1"
+    driver.write_text("$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest\n" + _setup_pin_code() + _ps_function(SETUP_SCRIPT, "Get-CodexLaneModels")
+                      + "$m=Get-CodexLaneModels -Python $args[0] -Resolver $args[1]; $r=Get-CodexLanePinReport -PinFile $args[2] -LanePinRoot $PSScriptRoot -Models $m\n"
+                      "ConvertTo-Json -Compress -Depth 4 @{models=$m; report=$r}\n", encoding="utf-8")
+    def ask():
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(driver), sys.executable, str(ROOT / "tools" / "coordination" / "resolve-codex-tier.py"), str(pin)],
+                           env=dict(os.environ, MLV_CODEX_MODELS_CACHE=str(cache)), text=True, capture_output=True, timeout=120)
+        assert r.returncode == 0, (r.stdout, r.stderr)
+        return json.loads(r.stdout)
+    got = ask()
+    assert set(got["models"]) == tiers and {k: v["Version"] for k, v in got["models"].items()} == {"sol": "gpt-6.2-sol", "luna": "gpt-6-luna", "terra": "gpt-6.4-terra", "astra": "gpt-6.3-astra"}
+    line = got["report"]["Line"]
+    assert got["report"]["Installed"] is False and "used by [sol, luna, astra], not used by [terra (global codex, because the pin did not probe gpt-6.4-terra)]" in line, line
+    write_codex_models_cache(cache, slugs[:-1] + ("gpt-6-other",)); got = ask()["report"]
+    assert got["Installed"] is False and "terra (current model not resolved)" in got["Line"], got
+    pin.write_text(json.dumps(dict(GOOD_PIN, probedModels=list(slugs))), encoding="utf-8"); write_codex_models_cache(cache, slugs); got = ask()["report"]
+    assert got["Installed"] is True and "used by [sol, luna, terra, astra], not used by []" in got["Line"], got
 
 
 @pytest.mark.parametrize("case", sorted(VERSION_CHILD))
@@ -5301,9 +5572,9 @@ def test_workstation_never_takes_a_missing_answer_for_a_missing_install(tmp_path
     exe = tmp_path / "codex-pin" / "2.0.0" / "node_modules" / ".bin" / "codex.cmd"
     exe.parent.mkdir(parents=True); exe.write_text(f'@"{PWSH}" -NoProfile -NonInteractive -File "{child}"\r\n', encoding="ascii")
     if phase == "tracked-pin-line":
-        (tmp_path / "codex-pin.json").write_text(json.dumps({"version": "2.0.0", "windowsSandbox": "elevated"}), encoding="utf-8")
-        body = "".join(_ps_function(SETUP_SCRIPT, n) for n in ("Invoke-GitTraceScrubbed", "Get-CodexCmdVersion", "Get-CodexLanePinReport"))
-        body += "$r=Get-CodexLanePinReport -PinFile (Join-Path $args[0] 'codex-pin.json') -LanePinRoot (Join-Path $args[0] 'codex-pin'); \"$($r.Installed) $($r.Line)\"\n"
+        (tmp_path / "codex-pin.json").write_text(json.dumps(GOOD_PIN), encoding="utf-8")
+        body = _setup_pin_code().replace("-TimeoutSec 10 ", "-TimeoutSec 6 ")
+        body += _report_call("(Join-Path $args[0] 'codex-pin.json')", "(Join-Path $args[0] 'codex-pin')") + "\"$($r.Installed) $($r.Line)\"\n"
     else:
         body = _packages_pin_lines()
     driver = tmp_path / "driver.ps1"

@@ -552,8 +552,8 @@ $CODEX_PIN_WINDOWS_SANDBOXES = @('elevated', 'unelevated')
 $CODEX_PIN_IN_FORCE_STATES = @('PINNED', 'PINNED_PREVIOUS')
 
 # All version probes of one launch share this limit and this clock: a quarter of the lane's own limit, at most 10 s. What
-# a slow answer used up is gone for the next probe, and once nothing is left no probe starts. RanOut goes into the receipt.
-$CODEX_VERSION_PROBE = @{ Clock = [System.Diagnostics.Stopwatch]::new(); LimitMs = [math]::Min(10000.0, $TimeoutSec * 250.0); RanOut = $false }
+# a slow answer used up is gone for the next probe, and once nothing is left no probe starts. RanOut and Faults go into the receipt.
+$CODEX_VERSION_PROBE = @{ Clock = [System.Diagnostics.Stopwatch]::new(); LimitMs = [math]::Min(10000.0, $TimeoutSec * 250.0); RanOut = $false; Faults = @() }
 
 # `<exe> --version` -> the version string ('codex-cli 0.160.1' -> '0.160.1'), or $null on any
 # failure (missing exe, non-zero exit, timeout, unparseable output). Bounded; never throws.
@@ -563,7 +563,7 @@ function Get-CodexCliVersion {
         [int]$TimeoutMs = 15000
     )
     $outerShimDeadline = $script:CodexShimDeadline
-    $answer = $null
+    $answer = $null; $vProc = $null; $vEnded = $false
     # One deadline for everything below: the shim reads, the wait for the child and the read of its output. The earliest of
     # the caller's own limit, what is left for all probes, and the lane's deadline once that is set.
     $script:CodexShimDeadline = Get-CodexShimDeadline -Ms ([math]::Min([double]$TimeoutMs, $CODEX_VERSION_PROBE.LimitMs - $CODEX_VERSION_PROBE.Clock.Elapsed.TotalMilliseconds))
@@ -587,19 +587,22 @@ function Get-CodexCliVersion {
         $vProc.StandardInput.Close()
         $vOut = $vProc.StandardOutput.ReadToEndAsync()
         $vErr = $vProc.StandardError.ReadToEndAsync()
-        if (-not $vProc.WaitForExit((& $vLeftMs))) {
-            $CODEX_VERSION_PROBE.RanOut = $true
-            try { $vProc.Kill($true) } catch { }
-            return $null
-        }
+        $vEnded = $vProc.WaitForExit((& $vLeftMs))
+        if (-not $vEnded) { $CODEX_VERSION_PROBE.RanOut = $true; return $null }
         if ($vProc.ExitCode -ne 0) { return $null }
         # A process the child started can hold the pipe open after the child has ended.
         if (-not $vOut.Wait((& $vLeftMs))) { $CODEX_VERSION_PROBE.RanOut = $true; return $null }
-        if ($vOut.Result -match '(?m)^codex-cli\s+(\S+)\s*$') { $answer = $Matches[1] }
+        # The start and the read take time too: an answer counts only if there is time left after it was read.
+        if ($vOut.Result -match '(?m)^codex-cli\s+(\S+)\s*$' -and (& $vLeftMs) -gt 0) { $answer = $Matches[1] }
         return $answer
     } catch {
+        $vFault = $_.Exception.GetBaseException()
+        if ($vFault -isnot [TimeoutException]) { $CODEX_VERSION_PROBE.Faults += "a codex --version probe failed: $($vFault.Message)" }
         return $null
     } finally {
+        if ($null -ne $vProc -and -not $vEnded) {
+            try { $vProc.Kill($true) } catch { $CODEX_VERSION_PROBE.Faults += "the processes of a codex --version probe could not be ended: $($_.Exception.GetBaseException().Message)" }
+        }
         $CODEX_VERSION_PROBE.Clock.Stop()
         if ($null -eq $answer -and (& $vLeftMs) -eq 0) { $CODEX_VERSION_PROBE.RanOut = $true }
         # r14 (Dot B4): the narrowing lasts as long as this probe. Left in place, the lane's own deadline (Get-CodexShimDeadline keeps the earlier of the two) inherited this
@@ -687,7 +690,8 @@ function Resolve-CodexExe {
             # [IO.Path]::Combine, not Join-Path: Join-Path throws for a drive PowerShell does not
             # know, and this function must never throw.
             $candidate = [System.IO.Path]::Combine($PinRoot, $pinVersion, $CODEX_PIN_EXE_RELATIVE)
-            if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            $CODEX_VERSION_PROBE.Clock.Start(); $installed = Test-Path -LiteralPath $candidate -PathType Leaf; $CODEX_VERSION_PROBE.Clock.Stop()
+            if (-not $installed) {
                 $r.pinState = 'PIN_EXE_MISSING'; $r.detail = "pinned exe absent: $candidate"
             } else {
                 $actual = Get-CodexCliVersion -CodexExe $candidate
@@ -713,10 +717,11 @@ function Resolve-CodexExe {
     return $r
 }
 
-# What the receipt says when a version probe got no answer in time; '' otherwise.
+# What the receipt says when a version probe got no answer in time or failed; '' otherwise.
 function Get-CodexVersionProbeNote {
-    if (-not $CODEX_VERSION_PROBE.RanOut) { return '' }
-    return "; a codex --version probe ran out of time (limit for all probes of this launch: $([int]$CODEX_VERSION_PROBE.LimitMs) ms)"
+    $notes = @($CODEX_VERSION_PROBE.Faults)
+    if ($CODEX_VERSION_PROBE.RanOut) { $notes = @("a codex --version probe ran out of time (limit for all probes of this launch: $([int]$CODEX_VERSION_PROBE.LimitMs) ms)") + $notes }
+    return (-join ($notes | ForEach-Object { "; $_" }))
 }
 
 # MODEL-POSTURE-R16-1: true when the pinned CLI never exec-probed $Model. Case-exact, whole-slug

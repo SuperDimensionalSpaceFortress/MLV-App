@@ -754,24 +754,27 @@ function Install-WingetPackage {
 }
 
 # The version an installed codex.cmd reports itself; the folder name and the file prove none. Version is '' when the file is absent or its
-# answer names no version. No answer in time is not that: Unverified then holds the reason, and nothing may be installed over the file.
+# answer names no version. When it could not be started or read, or was too late, Unverified holds the reason, and nothing may be installed
+# over the file. -Arguments and -Pattern ask another program in the same way.
 function Get-CodexCmdVersion {
-    param([Parameter(Mandatory = $true)][string]$Exe, [int]$TimeoutSec = 30)
+    param([Parameter(Mandatory = $true)][string]$Exe, [int]$TimeoutSec = 30, [string[]]$Arguments = '--version', [string]$Pattern = '(?m)^codex-cli\s+(\S+)\s*$')
     $r = [pscustomobject]@{ Version = ''; Unverified = '' }
     if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { return $r }
-    $child = $null
+    $child = $null; $asked = "$(Split-Path -Leaf $Exe) $Arguments"
+    # One limit from before the start until after the read. A process the child started can hold the pipe open after the child has ended.
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $leftMs = { [int][Math]::Max(0, $TimeoutSec * 1000 - $clock.ElapsedMilliseconds) }
     try {
-        $psi = [System.Diagnostics.ProcessStartInfo]::new($Exe, '--version')
+        $psi = [System.Diagnostics.ProcessStartInfo]::new($Exe); foreach ($a in $Arguments) { $psi.ArgumentList.Add($a) }
         $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
-        $clock = [System.Diagnostics.Stopwatch]::StartNew()
         $child = Invoke-GitTraceScrubbed { [System.Diagnostics.Process]::Start($psi) }
         $out = $child.StandardOutput.ReadToEndAsync(); [void]$child.StandardError.ReadToEndAsync()
-        # One limit for both waits: a process the child started can hold the pipe open after the child has ended.
-        if (-not $child.WaitForExit($TimeoutSec * 1000) -or -not $out.Wait([int][Math]::Max(0, $TimeoutSec * 1000 - $clock.ElapsedMilliseconds))) {
-            $r.Unverified = "codex.cmd --version gave no answer within $TimeoutSec s"
-            $child.Kill($true)
-        } elseif ($child.ExitCode -eq 0 -and $out.Result -match '(?m)^codex-cli\s+(\S+)\s*$') { $r.Version = $Matches[1] }
-    } catch { } finally { if ($child) { $child.Dispose() } }
+        $done = $child.WaitForExit((& $leftMs)) -and $out.Wait((& $leftMs))
+        $version = if ($done -and $child.ExitCode -eq 0 -and $out.Result -match $Pattern) { $Matches[1] } else { '' }
+        if ($done -and (& $leftMs) -gt 0) { $r.Version = $version } else { $r.Unverified = "$asked gave no answer within $TimeoutSec s" }
+    } catch { $r.Unverified = "$asked could not be started or read: $($_.Exception.GetBaseException().Message)" }
+    if ($child -and $r.Unverified) { try { $child.Kill($true) } catch { $r.Unverified += "; its processes could not be ended: $($_.Exception.GetBaseException().Message)" } }
+    if ($child) { $child.Dispose() }
     return $r
 }
 
@@ -4398,18 +4401,55 @@ function Invoke-MeterInstalls {
 # ---------------------------------------------------------------------------------------------
 # Phase: Verify (read-only report, plus the share preflight and the two meter installs)
 # ---------------------------------------------------------------------------------------------
+# Why lanes would not start this codex.cmd, '' when they would. They start the native program that the file names, not the file itself. Never
+# looser than Resolve-CodexShimLaunch in Invoke-Lane.ps1; a test holds the two against each other on real files.
+$CodexNpmShimPattern = '\A@ECHO off\nGOTO start\n:find_dp0\nSET dp0=%~dp0\nEXIT /b\n:start\nSETLOCAL\nCALL :find_dp0\n\nIF EXIST "%dp0%\\node\.exe" \(\n  SET "_prog=%dp0%\\node\.exe"\n\) ELSE \(\n  SET "_prog=node"\n  SET PATHEXT=%PATHEXT:;\.JS;=;%\n\)\n\nendLocal & goto #_undefined_# 2>NUL \|\| title %COMSPEC% & "%_prog%"  "%dp0%\\[^"%!^&|<>\n]+" %\*\n?\z'
+function Get-CodexShimRefusal {
+    param([Parameter(Mandatory = $true)][string]$Exe)
+    $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($Exe)) -replace '\r\n', "`n"
+    if ($text.Length -gt 32768 -or $text -match '[^\t\n\r\x20-\x7E]') { return 'is too large or not plain ASCII' }
+    if ([regex]::IsMatch($text, $CodexNpmShimPattern)) {
+        $js = "$(Split-Path -Parent $Exe)\" + [regex]::Match($text, '"%dp0%\\([^"%]+)" %\*\n?\z').Groups[1].Value
+        if ($js.LastIndexOf(':') -gt 1 -or -not [IO.File]::Exists($js)) { return "names the script $js, which does not exist" }
+        if ([IO.File]::Exists("$(Split-Path -Parent $Exe)\node.exe")) { return '' }
+        $names = @($(if ($env:PATHEXT) { $env:PATHEXT } else { '.COM;.EXE;.BAT;.CMD' }) -split ';' | Where-Object { $_ -and $_ -notmatch '[\\/:]|\.\.|\s\z|\.\z' } | ForEach-Object { "node$_" })
+    } else {
+        $word = '"[^"%!^&|<>()\n]*[^"%!^&|<>()\n\\]"|[^\s"%!^&|<>(),;=]+'
+        $line = [regex]::Match($text, "(?i)\A(?:\s*@echo[ \t]+off[ \t\r]*\n)?\s*(?:(?<w>$word)[ \t\r]+)+%\*\s*\z")
+        $words = @($line.Groups['w'].Captures | ForEach-Object { $_.Value.Trim('"') })
+        if (($words -join "`n") -notmatch '(?s)\A([^\n]*[\\/:])?(codex\.exe(\n.*)?|node\.exe\n[^-\n][^\n]*|(pwsh|powershell)\.exe\n(-(NoProfile|NonInteractive|NoLogo)\n)*-File\n[^-\n][^\n]*)\z') {
+            return "is neither npm's shim nor one line '<codex.exe, node.exe or pwsh.exe> <arguments> %*'"
+        }
+        if ($words[0] -match '[\\/:]') { return $(if ([IO.Path]::IsPathFullyQualified($words[0]) -and [IO.File]::Exists($words[0])) { '' } else { "runs $($words[0]), which is not the full path of a program" }) }
+        $names = @($words[0])
+    }
+    foreach ($dir in ("$env:PATH" -split ';' | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { [IO.Path]::IsPathFullyQualified($_) })) {
+        foreach ($n in $names) { if ([IO.File]::Exists([IO.Path]::Combine($dir, $n))) { return $(if ($n -match '\.(exe|com)\z') { '' } else { "needs a native node.exe, but $dir has $n first" }) } }
+    }
+    return "needs a program that is not on PATH ($($names -join ', '))"
+}
+
+# The model that each Codex lane tier runs now, asked of the lanes' own resolver.
+function Get-CodexLaneModels {
+    param([Parameter(Mandatory = $true)][string]$Python, [Parameter(Mandatory = $true)][string]$Resolver)
+    $cache = @(if ($env:MLV_CODEX_MODELS_CACHE) { '--cache', $env:MLV_CODEX_MODELS_CACHE }); $models = [ordered]@{}
+    foreach ($tier in 'sol', 'luna', 'terra', 'astra') { $models[$tier] = Get-CodexCmdVersion -Exe $Python -Arguments (@($Resolver, '--tier', $tier) + $cache) -Pattern "`"resolvedModel`": `"(gpt-[0-9.]+-$tier)`"" }
+    return $models
+}
+
 # The lanes' own pin: the version the tracked file names, at the folder lanes look in (Invoke-Lane.ps1's
-# -CodexPinRoot default). -CodexPinVersion and -MlvTmp only say what Packages installs.
+# -CodexPinRoot default). -CodexPinVersion and -MlvTmp only say what Packages installs. Installed means: for every tier in $Models.
 function Get-CodexLanePinReport {
     param(
         [Parameter(Mandatory = $true)][string]$PinFile,
-        [string]$LanePinRoot = 'C:\mlvtmp\codex-pin'
+        [string]$LanePinRoot = 'C:\mlvtmp\codex-pin',
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Models
     )
-    # The same two rules as Resolve-CodexExe in Invoke-Lane.ps1; a test holds the two functions against each other.
-    $version = ''; $sandbox = ''
+    # The same rules as Resolve-CodexExe and Test-PinModelUnprobed in Invoke-Lane.ps1; a test holds the functions against each other.
+    $version = ''; $sandbox = ''; $probed = @()
     try {
         $pin = Get-Content -LiteralPath $PinFile -Raw -ErrorAction Stop | ConvertFrom-Json
-        if ($pin -is [System.Management.Automation.PSCustomObject]) { $version = [string]$pin.version; $sandbox = [string]$pin.windowsSandbox }
+        if ($pin -is [System.Management.Automation.PSCustomObject]) { $version = [string]$pin.version; $sandbox = [string]$pin.windowsSandbox; $probed = @($pin.probedModels | Where-Object { $_ -is [string] -and $_ }) }
     } catch { }
     if ($version -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?\z') {
         return [pscustomobject]@{ Installed = $false; Line = "tracked codex lane pin: unreadable ($PinFile)" }
@@ -4418,10 +4458,14 @@ function Get-CodexLanePinReport {
         return [pscustomobject]@{ Installed = $false; Line = "tracked codex lane pin $version : INVALID, lanes use the global codex  [windowsSandbox is '$sandbox', not elevated or unelevated, in $PinFile]" }
     }
     $exe = [System.IO.Path]::Combine($LanePinRoot, $version, 'node_modules\.bin\codex.cmd')
-    $found = Get-CodexCmdVersion -Exe $exe
-    if ($found.Unverified) { return [pscustomobject]@{ Installed = $false; Line = "tracked codex lane pin $version (lanes use this) : NOT VERIFIED  [${exe}: $($found.Unverified)]" } }
-    $installed = $found.Version -ceq $version
-    return [pscustomobject]@{ Installed = $installed; Line = "tracked codex lane pin $version (lanes use this) : $installed  [$exe reports '$($found.Version)']" }
+    $found = Get-CodexCmdVersion -Exe $exe -TimeoutSec 10   # the most a lane waits for it
+    if ($found.Unverified) { return [pscustomobject]@{ Installed = $false; Line = "tracked codex lane pin $version : NOT VERIFIED  [${exe}: $($found.Unverified)]" } }
+    $refusal = if ($found.Version -cne $version) { "reports '$($found.Version)'" } else { try { Get-CodexShimRefusal -Exe $exe } catch { "could not be read: $($_.Exception.GetBaseException().Message)" } }
+    if ($refusal) { return [pscustomobject]@{ Installed = $false; Line = "tracked codex lane pin $version : False, lanes do not use it  [$exe $refusal]" } }
+    $uses = @($Models.Keys | Where-Object { $probed -ccontains $Models[$_].Version })
+    $not = @($Models.Keys | Where-Object { $uses -cnotcontains $_ } | ForEach-Object {
+        if ($Models[$_].Version) { "$_ (global codex, because the pin did not probe $($Models[$_].Version))" } else { "$_ (current model not resolved) $($Models[$_].Unverified)".Trim() } })
+    return [pscustomobject]@{ Installed = $uses.Count -gt 0 -and $not.Count -eq 0; Line = "tracked codex lane pin $version : used by [$($uses -join ', ')], not used by [$($not -join ', ')]  [$exe]" }
 }
 
 function Invoke-PhaseVerify {
@@ -4438,7 +4482,8 @@ function Invoke-PhaseVerify {
     Write-Log "hook python $hookPy : $(if (Test-Path -LiteralPath $hookPy) { 'present' } else { 'MISSING (user + project hooks call this exact path)' })" $(if (Test-Path -LiteralPath $hookPy) { 'OK' } else { 'WARN' })
     Write-Log "qmake  $(Test-Path (Join-Path $QtRoot "$QtVersion\mingw_64\bin\qmake.exe"))   mingw32-make $(Test-Path (Join-Path $MingwDir 'bin\mingw32-make.exe'))"
     Write-Log "codex lane pin $CodexPinVersion : $(Get-CodexCmdVersion -Exe (Join-Path $MlvTmp "codex-pin\$CodexPinVersion\node_modules\.bin\codex.cmd") | ForEach-Object { if ($_.Unverified) { "NOT VERIFIED ($($_.Unverified))" } else { $_.Version -ceq $CodexPinVersion } })"
-    $lanePin = Get-CodexLanePinReport -PinFile (Join-Path $Repo 'tools\coordination\codex-pin.json')
+    $laneModels = Get-CodexLaneModels -Python $hookPy -Resolver (Join-Path $Repo 'tools\coordination\resolve-codex-tier.py')
+    $lanePin = Get-CodexLanePinReport -PinFile (Join-Path $Repo 'tools\coordination\codex-pin.json') -Models $laneModels
     Write-Log $lanePin.Line $(if ($lanePin.Installed) { 'OK' } else { 'WARN' })
     Write-Log '--- host'
     $sshd = Get-Service sshd -ErrorAction SilentlyContinue

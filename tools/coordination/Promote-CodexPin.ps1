@@ -201,6 +201,8 @@ function Invoke-Bounded {
         Add-Step $Step "FAILED: cleanup $failure" $run
         Stop-Promotion 20 ("{0}: {1} after {2} (cleanup budget {3}s){4}" -f $Step, $failure, $after, $CLEANUP_BUDGET_SEC, $killNote)
     }
+    # The child then ended by itself; not every caller records its run, so the failed kill is recorded here.
+    if ($killError) { Add-Step "$Step-kill" "FAILED after a ${TimeoutSec}s timeout: $killError" $run }
     $run
 }
 
@@ -475,7 +477,7 @@ $pin = [ordered]@{
     windowsSandbox    = $chosen
     installPrefix     = "<Invoke-Lane -CodexPinRoot, default $PinRoot>\$Version (exe $CODEX_PIN_EXE_RELATIVE); written by Promote-CodexPin.ps1"
     promotedAt        = [DateTime]::UtcNow.ToString('o')
-    promotionEvidence = $evidencePath
+    promotionEvidence = "$(Split-Path -Leaf $EvidenceDir)/promotion.json"  # the pin is public: no path of this machine
     # MODEL-POSTURE-R16-1: the slugs exec-probed EXEC_OK on this version. Invoke-Lane runs a pinned
     # read-only lane on the pin only when its resolved model is listed here; any other model runs on
     # the global CLI (pinState PIN_MODEL_UNPROBED). probedTiers records which lane tier each slug was
