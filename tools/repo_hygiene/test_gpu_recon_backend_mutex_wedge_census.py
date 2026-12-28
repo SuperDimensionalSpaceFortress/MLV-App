@@ -276,7 +276,7 @@ def arrival_to_lock_statements(source: str):
     return [" ".join(s.split()) for s in region.split(";") if s.strip()]
 
 
-SPLICE_RE = re.compile(r"\\[ \t]*\n")
+SPLICE_RE = re.compile(r"\\[ \t\f\v]*\n")
 RAW_LITERAL_RE = re.compile(r'(?<!\w)(?:u8|[uUL])?R"[^()\\\s"]*\(')
 NOT_CODE_RE = re.compile(r"(?P<comment>//[^\n]*|/\*.*?(?:\*/|\Z))"
                          r'|(?P<literal>(?:u8|[uUL])?R"(?P<mark>[^()\\\s"]*)\(.*?\)(?P=mark)"'
@@ -290,13 +290,14 @@ def tokens(code: str) -> str:
     return " ".join(re.findall(r"\w+|[^\w\s]", code))
 
 
-def hides_from_live_code(text: str, is_c: bool = False) -> bool:
+def hides_from_live_code(text: str, is_cpp: bool = True) -> bool:
     """True for a construct live_code does not model: the trigraphs for a backslash and a #, the digraph for a #, a raw literal in
-    a file with split lines (a raw literal keeps them) or in C (where it need not be one), a comment sign in an #include <>.
-    The callers then trust nothing that live_code blanks (adversary 38c5e8b2:A1)."""
-    raw = RAW_LITERAL_RE.search(SPLICE_RE.sub("", text)) is not None
-    return (raw and (is_c or SPLICE_RE.search(text) is not None)
-            or re.search(r"\?\?[/=]|%:|\binclude\s*<[^>\n]*/[/*]", text) is not None)
+    a file with split lines (a raw literal keeps them) or outside C++ (where it need not be one), a comment sign inside the <>
+    of a directive. The callers then trust nothing that live_code blanks (adversary 38c5e8b2:A1)."""
+    joined = SPLICE_RE.sub("", text)
+    raw = RAW_LITERAL_RE.search(joined) is not None
+    return (raw and (not is_cpp or joined != text)
+            or re.search(r"\?\?[/=]|%:|^[ \t\f\v]*#[^\n]*<[^>\n]*/[/*]", joined, re.MULTILINE) is not None)
 
 
 def joined_lines(text: str):
@@ -304,7 +305,7 @@ def joined_lines(text: str):
     where line k of code starts."""
     joined, lines = [], [1]
     for number, line in enumerate(text.split("\n"), 2):
-        cut = line.rstrip(" \t")
+        cut = line.rstrip(" \t\f\v")
         if cut.endswith("\\"):
             joined.append(cut[:-1])
         else:
@@ -408,7 +409,8 @@ def detach_seam_passed(rel: str, text: str) -> bool:
 # around it: this scan cannot tell a thread from another type, so a detach() of something else needs a row below. It does not
 # see a name that a macro pastes together (de ## tach).
 LATE_DETACH_RE = re.compile(r"\b(?:pthread_|thrd_)?detach\b")
-LATE_DETACH_DOCUMENTS = (".md", ".htm", ".html")   # every other text file counts: C also includes .inc files (38c5e8b2:A3)
+# Every other file is read, whatever its name is: C also includes .inc files (38c5e8b2:A3).
+LATE_DETACH_NO_SOURCE = (".md", ".htm", ".html", ".blend", ".gif", ".icns", ".ico", ".png", ".ttf", ".xz", ".zip")
 # Each row covers one thread (adversary c96ab451:A3, 38c5e8b2:A2): the conditions around the statement, how it starts, how it
 # ends, the reason. Tokens count, the layout does not.
 LATE_DETACH_EXCEPTIONS = {
@@ -437,14 +439,14 @@ def statement_start(code: str, at: int) -> int:
     return i
 
 
-def late_detach_sites(text: str, is_c: bool = False):
+def late_detach_sites(text: str, is_cpp: bool = True):
     """[(line, conditions, tokens of the statement up to the name)] for each detach of a started thread. winpthreads recycles the
     record of a thread that is detached after its function has ended, while the thread is still leaving: the next thread then
     shares it. In a file that hides_from_live_code nothing is blanked: a name in a comment counts too."""
     text = text.replace("\r\n", "\n")
     if "detach" not in SPLICE_RE.sub("", text.replace("??/", "\\")):   # before any blanking: that makes a scan of the tree slow
         return []
-    if hides_from_live_code(text, is_c):
+    if hides_from_live_code(text, is_cpp):
         code, lines = joined_lines(text.replace("??/", "\\"))
         return [(lines[code.count("\n", 0, m.start())], ("a construct that can hide code",), m.group())
                 for m in LATE_DETACH_RE.finditer(code)]
@@ -459,7 +461,7 @@ def late_detach_sites(text: str, is_c: bool = False):
 def late_detach_faults(rel: str, text: str):
     """Each late detach in the file that no exception covers, and each exception that covers none. A row covers one site."""
     rows, faults = list(LATE_DETACH_EXCEPTIONS.get(rel, ())), []
-    for line, conditions, statement in late_detach_sites(text, rel.endswith(".c")):
+    for line, conditions, statement in late_detach_sites(text, rel.endswith((".cc", ".cpp"))):
         row = next((r for r in rows if r[0] == conditions and statement.startswith(tokens(r[1])) and statement.endswith(tokens(r[2]))), None)
         if row:
             rows.remove(row)
@@ -1062,13 +1064,10 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         faults, seen = [], set()
         for folder in ("platform/qt", "src"):
             for path in sorted((REPO_ROOT / folder).rglob("*")):
-                if path.suffix.lower() in LATE_DETACH_DOCUMENTS or not path.is_file():
-                    continue
-                data = path.read_bytes()
-                if b"\0" not in data[:8192]:   # an image or an archive is no source
+                if path.suffix.lower() not in LATE_DETACH_NO_SOURCE and path.is_file():
                     rel = path.relative_to(REPO_ROOT).as_posix()
                     seen.add(rel)
-                    faults += late_detach_faults(rel, data.decode("utf-8", errors="replace"))
+                    faults += late_detach_faults(rel, path.read_text(encoding="utf-8", errors="replace"))
         self.assertEqual([], faults, "create the thread detached (platform/qt/DetachedThread.h, add_mlv_cache_thread)")
         self.assertLessEqual(set(LATE_DETACH_EXCEPTIONS) | {"src/processing/raw_processing_8bit_kernel.inc"}, seen)
 
@@ -1077,7 +1076,7 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         for late in ("std::thread( work ).detach();", "worker->detach();", "worker -> detach ( );", "t\n    .detach();",
                      "(*worker).detach();", "pthread_detach(thread);", "(pthread_detach)(thread);", "(void)pthread_detach( pthread_self() );",
                      "std::for_each(a, b, std::mem_fn(&std::thread::detach));", "thrd_detach(thread);", "t. /* now */ detach();",
-                     "if( started ) pthread_de\\\ntach(thread);", "t.de\\\ntach();", "t.de\\  \ntach();", "print(\"//\"); t.detach();",
+                     "if( started ) pthread_de\\\ntach(thread);", "t.de\\\ntach();", "t.de\\ \f\v \ntach();", "print(\"//\"); t.detach();",
                      "wait(1'000); t.detach(); wait(2'000);"):
             with self.subTest(late=late):
                 self.assertEqual(1, len(late_detach_sites("void f()\n{\n    " + late + "\n}\n")))
@@ -1093,13 +1092,13 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         late = "t.detach();\n"
         for hiding in ("#if 0\n%:else\n" + late + "#endif\n", "#if 0\n??=else\n" + late + "#endif\n", "t.de??/\ntach();\n",
                        'static const char s[] = R"x(\n)x\\\n" /* still in the raw literal\n)x";\n' + late + "// */\n",
-                       "#include <a/*b>\n" + late + "/* */\n"):
+                       "#include <a/*b>\n" + late + "/* */\n", "#if __has_include( <a/\\\n*b> )\n" + late + "#endif /* */\n"):
             for text in (hiding, hiding.replace("\n", "\r\n")):
                 with self.subTest(hiding=text):
                     self.assertEqual(1, len(late_detach_sites(text)))
                     self.assertFalse(detach_seam_passed("platform/qt/GpuCardIdentity.cpp", text))
         in_c = 'f(R"(");\n' + late + 'f(")");\n'   # two plain literals after a macro R in C, one raw literal in C++
-        self.assertEqual((1, []), (len(late_detach_sites(in_c, True)), late_detach_sites(in_c)))
+        self.assertEqual((1, []), (len(late_detach_sites(in_c, False)), late_detach_sites(in_c)))
 
     def test_a_detach_that_never_runs_is_no_late_detach(self) -> None:
         # adversary c96ab451:A2: text in a literal, and a branch behind #elif 0, read as calls
