@@ -2117,7 +2117,9 @@ class LogRecordBodyParityTests(unittest.TestCase):
     APPLY = ("interaction_trace event=look_assist.apply.result analysis=raw scene=night median=0.021 p05=0.004 p95=0.310 p99=0.620 clip_low=0.000000 "
              "clip_high=0.000100 balance_samples=900 preset_exp=380 preset_contrast=15 preset_pivot=55 preset_shadows=12 preset_highlights=-28 "
              "preset_vibrance=8 preset_temp_delta=870 preset_tint_delta=18 final_temp=6370 final_tint=18 thumb=240x135 downscale=8 color_thumb=240x135 "
-             "color_downscale=8 frame=0 last_serial=4 last_frame=0 next_serial=5 flavor=classic")
+             "color_downscale=8 frame=0 last_serial=4 last_frame=0 next_serial=5 has_ev100=0 ev100=NA daylight_gate=exposure post_walk_ran=1 "
+             "post_walk_branch=cleanup post_walk_recovery=NA display_meter_ran=0 playback_scale=NA ev100_bound=4.321 ev100_source=aperture_bound "
+             "surface_search=not-run surface_search_balance=NA flavor=classic")
     ASYNC = ("interaction_trace event=look_assist.apply.auto_wb_async_applied generation=1 valid=1 source=patch decision=applied damping=1.000 "
              "awb_temp=6400 awb_tint=17 final_temp=6370 final_tint=18 preset_exp=380 frame=0")
     SAFETY = ("interaction_trace event=look_assist.apply.safety_fallback generation=1 warning=green decision=rejected frame=7 chroma_smooth=1 "
@@ -2396,6 +2398,155 @@ class LogRecordBodyParityTests(unittest.TestCase):
         wrong = [(label, expected) for label, expected, applied in zip(labels, want, got) if applied != expected]
         print(f"\ncut-sweep: rows={len(rows)} credited={sum(got)} expected={sum(want)} wrong={len(wrong)}")
         self.assertEqual(len(wrong), 0, wrong[:12])
+
+    # r9 (sol r8): a look record counts only when it is exactly what the app writes. Per kind: a whole record, then every field that its writer always
+    # writes, in the writer's order, with the form of the value (`?`: only one of two writers has it). The writers at this head:
+    #   look_assist.grade.applied                 platform/qt/MainWindow.cpp:22010
+    #   look_assist.apply.result                  platform/qt/MainWindow.cpp:25717, its %29 is src/batch/LookAssistAnalysis.cpp:419, grade= is :25714
+    #   look_assist.apply.auto_wb_async_applied   platform/qt/MainWindow.cpp:24270
+    #   look_assist.apply.safety_fallback         platform/qt/MainWindow.cpp:24084 and :24192 (async, with generation=), :25554 (sync, without it)
+    #   look_assist.apply.async_dispatch          platform/qt/MainWindow.cpp:23081, grade= is :23077
+    #   look_assist.async_invalidated             platform/qt/MainWindow.cpp:21567 and :21592
+    INVALIDATED = "interaction_trace event=look_assist.async_invalidated reason=toggle_off generation=2"
+    APPLY_FORMS = ("analysis:word scene:word median:decimal p05:decimal p95:decimal p99:decimal clip_low:decimal clip_high:decimal balance_samples:count "
+                   "preset_exp:int preset_contrast:int preset_pivot:int preset_shadows:int preset_highlights:int preset_vibrance:int "
+                   "preset_temp_delta:int preset_tint_delta:int final_temp:count final_tint:int thumb:size downscale:count color_thumb:size "
+                   "color_downscale:count frame:count last_serial:count last_frame:int next_serial:count has_ev100:flag ev100:word "
+                   "daylight_gate:word post_walk_ran:flag post_walk_branch:word post_walk_recovery:word display_meter_ran:flag playback_scale:word "
+                   "ev100_bound:decimal ev100_source:word surface_search:word surface_search_balance:word flavor:word")
+    FALLBACK_FORMS = ("warning:word decision:word frame:count chroma_smooth:int chroma_auto:flag green_ratio:decimal green_axis:decimal "
+                      "visible_green_axis:decimal")
+    DISPATCH_FORMS = "generation:count frame:count scene:word floor_lifted:flag flavor:word"
+    WRITTEN = (
+        (GRADE, "frame:count flavor:word fallback:flag exp:int temp:count tint:int keyframes:count"),
+        (APPLY, APPLY_FORMS),
+        (FILM, APPLY_FORMS + " grade:word"),
+        (ASYNC, "generation:count valid:flag source:word decision:word damping:decimal awb_temp:int awb_tint:int final_temp:count final_tint:int "
+                "preset_exp:int frame:count"),
+        (SAFETY, "generation:count? " + FALLBACK_FORMS),
+        (SYNC_SAFETY, FALLBACK_FORMS),
+        (DISPATCH, DISPATCH_FORMS),
+        (DISPATCH.replace("flavor=classic", "flavor=alexa grade=alexa-v1"), DISPATCH_FORMS + " grade:word"),
+        (INVALIDATED, "reason:word generation:count"))
+
+    def _look_gate(self, logs: list[list[str]]) -> list[tuple[bool, str]]:
+        """(applied, what the gate says about records it cannot read) of each log, by the runner's own source sections."""
+        src = RUNNER.read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory(prefix="look-gate-") as tmp:
+            table = Path(tmp) / "rows.json"
+            table.write_text(json.dumps(logs), encoding="utf-8")
+            got = _pwsh(
+                f". {_q(GATE)}; $ErrorActionPreference='Stop'; $RequireLookAssist = $true; "
+                f"$cases = Get-Content -Raw -LiteralPath {_q(table)} | ConvertFrom-Json\n"
+                "$out = foreach ($recentLines in $cases) { $validationFailures = @()\n"
+                + src_slice(src, "$dualIsoMixChromaSummaryLine = ", "$playbackPolicyLine = ")
+                + src_slice(src, "$lookAssistSettle = if", "$playbackPolicy = if") + src_slice(src, "$lookAssistApplied =", "$scaleRequestStart =")
+                + src_slice(src, "if ($visualStateLine -and $null -eq $visualState)", "if ($RequireLookAssist -and\n")
+                + ", @([bool]$lookAssistApplied, [string]($validationFailures -join '|')) }\nConvertTo-Json -Compress -InputObject @($out)")
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        verdicts = [tuple(row) for row in json.loads(got.stdout)]
+        self.assertEqual(len(verdicts), len(logs))
+        return verdicts
+
+    @staticmethod
+    def _kind(record: str) -> str:
+        return record.split()[1].removeprefix("event=")
+
+    def _look_log(self, record: str) -> list[str]:
+        """A log whose look stands or falls with `record`: a dispatch or an invalidation is followed by the async result it decides on."""
+        decides = self._kind(record).rsplit(".", 1)[-1].startswith("async_")
+        return [record] + [self.ASYNC] * decides + [self.SETTLE, self.VISUAL, self.PLAY]
+
+    def _assert_look_gate(self, rows: list[tuple[str, list[str], bool, str]]) -> None:
+        """rows: (name, log, applied, `kind (field)` that the gate must name, or '' for no complaint)."""
+        wrong = []
+        for (name, log, applied, fault), (got, said) in zip(rows, self._look_gate([row[1] for row in rows])):
+            if got != applied or (fault not in said if fault else said != ""):
+                wrong.append((name, applied, fault, got, said[-160:]))
+        print(f"\nlook-gate: rows={len(rows)} to_credit={sum(row[2] for row in rows)} wrong={len(wrong)} wrongly_credited={sum(w[3] and not w[1] for w in wrong)}")
+        self.assertEqual(len(wrong), 0, wrong[:12])
+
+    def test_red_sol_r8_1_a_record_with_a_missing_or_reshaped_field_is_no_apply(self) -> None:
+        short = "interaction_trace event=look_assist.apply.safety_fallback frame=0 visible_green_axis=12.250"
+        self._assert_look_gate([(record, self._look_log(record), False, f"{self._kind(record)} ({fields})") for record, fields in (
+            (short, "warning, decision, chroma_smooth, chroma_auto, green_ratio, green_axis"),
+            (self.APPLY.replace(" analysis=raw", "").replace(" median=0.021", ""), "analysis, median"),
+            (self.ASYNC.replace(" decision=applied", ""), "decision"),
+            (self.GRADE.replace("fallback=0", "fallback=01"), "fallback"))])
+
+    def test_red_sol_r8_2_a_source_location_supplies_no_field(self) -> None:
+        located = self.DISPATCH.replace("generation=1", "generation=2").split(" frame=")[0] + " (C:/b generation=1 frame=x/M.cpp:7)"
+        cut = self.SAFETY.replace("12.250", "12.2") + " (C:/b visible_green_axis=12.250 bin/M.cpp:7)"
+        self._assert_look_gate([
+            ("dispatch", self._look_log(located), False, self._kind(self.DISPATCH) + " (frame, scene, floor_lifted, flavor)"),
+            ("fallback", self._look_log(cut), False, self._kind(self.SAFETY) + " (visible_green_axis)")])
+
+    def test_red_sol_r8_3_an_unreadable_generation_is_not_a_sync_record(self) -> None:
+        end = [self.SETTLE, self.VISUAL, self.PLAY]
+        self._assert_look_gate([(f"{before} {record} {value!r}", before + [record.replace("generation=1", "generation=" + value)] + end, False,
+                                 self._kind(record) + " (generation)")
+                                for record in (self.SAFETY, self.ASYNC) for value in ("", "-1", "+1", "01", "1.0")
+                                for before in ([], [self.INVALIDATED], [self.DISPATCH])])
+
+    def test_the_four_writer_routes_are_credited_and_a_later_field_is_allowed(self) -> None:
+        end, rows = [self.SETTLE, self.VISUAL, self.PLAY], []
+        for record in (self.GRADE, self.APPLY, self.FILM, self.ASYNC, self.SAFETY, self.SYNC_SAFETY):
+            for more in ("", " later=1", ' later="two words (x)" last=-0.5'):
+                for location in ("", " (C:/src/MainWindow.cpp:7)", " (C:/b generation=9 fallback=01 frame=x/M.cpp:7)"):
+                    rows.append((record + more + location, [self.TAKE_BACK[0], record + more + location] + end, True, ""))
+        for was, now in (("color_thumb=240x135", "color_thumb=0x0"), ("ev100=NA", "ev100=-1.500"), ("post_walk_recovery=NA", "post_walk_recovery=-300/0"),
+                         ("playback_scale=NA", "playback_scale=2"), ("daylight_gate=exposure", "daylight_gate=n/a"), ("last_frame=0", "last_frame=-1")):
+            rows.append((now, [self.APPLY.replace(was, now)] + end, True, ""))
+        rows.append(("dispatch and its result", [self.DISPATCH, self.ASYNC] + end, True, ""))
+        rows.append(("an invalidation before a sync apply", [self.INVALIDATED, self.APPLY] + end, True, ""))
+        self._assert_look_gate(rows)
+
+    def test_generated_every_field_of_every_look_record_must_be_what_the_app_writes(self) -> None:
+        """Each field of WRITTEN, missing, empty, given twice, signed, with a leading zero, with a space, quoted, in another spelling of its name, and
+        present only in the source location. The expected answer is read from WRITTEN alone."""
+        seen_as, rows = {"exp": "exposure", "tint": "tint"}, []
+        for record, forms in self.WRITTEN:
+            kind, whole = self._kind(record), self._kind(record) != self._kind(self.INVALIDATED)
+            for name, _, form in (entry.partition(":") for entry in forms.split()):
+                optional, form = form.endswith("?"), form.rstrip("?")
+                (value,) = re.findall(rf" {name}=(\S+)", record)
+                text = f" {name}={value}"
+                other = {"flag": "1" if value == "0" else "0", "count": "7", "int": "7", "decimal": value.replace(".", "7.", 1), "size": "7x7", "word": "other"}[form]
+                bad = {"empty": f" {name}=", "twice": text + f" {name}={other}", "twice, the other first": f" {name}={other}" + text,
+                       "plus": f" {name}=+{value}", "leading zero": f" {name}=0{value}", "space before": f" {name}= {value}",
+                       "space inside": text + " 1", "quoted": f' {name}="{value}"', "name in capitals": f" {name.upper()}={value}",
+                       "second name in capitals": text + f" {name.upper()}={other}", "two equal signs": f" {name}=={value}"}
+                if form not in ("int", "decimal"):
+                    bad["minus"] = f" {name}=-{value}"
+                if re.search(r"[0-9]", value):
+                    bad["digits of another script"] = f" {name}=" + re.sub(r"[0-9]", lambda m: chr(0xFF10 + int(m.group())), value)
+                rows += [(f"{how}: {record}", self._look_log(record.replace(text, now, 1)), False, f"{kind} ({name})") for how, now in bad.items()]
+                missing = record.replace(text, "", 1)
+                for how, line in (("missing", missing), ("only in the source location", f"{missing} (C:/b {name}={value} x/M.cpp:7)")):
+                    rows.append((f"{how}: {name} {record}", self._look_log(line), optional, "" if optional else f"{kind} ({name})"))
+                if form in ("int", "decimal"):
+                    below_zero = "-7" if form == "int" and record != self.GRADE else "-" + value
+                    log = self._look_log(record.replace(text, f" {name}={below_zero}", 1))
+                    if record == self.GRADE:
+                        log[-2] = log[-2].replace(f" {seen_as[name]}={value}", f" {seen_as[name]}=-{value}")
+                    rows.append((f"negative: {name} {record}", log, True, ""))
+            rows.append(("whole: " + record, self._look_log(record), whole, ""))
+        self._assert_look_gate(rows)
+
+    def test_the_written_table_names_the_fields_of_the_writers(self) -> None:
+        """Each field of WRITTEN stands in every writer of its kind, in that order. A writer may add a field."""
+        app = MAIN_WINDOW.read_text(encoding="utf-8")
+        shared = (ROOT / "src" / "batch" / "LookAssistAnalysis.cpp").read_text(encoding="utf-8")
+        decision = src_slice(shared, 'return QStringLiteral("has_ev100=', ".arg(")
+        for record, forms in self.WRITTEN:
+            names = [entry.partition(":")[0] for entry in forms.split() if not entry.endswith("?")]
+            writers = [m.end() for m in re.finditer(rf'QStringLiteral\("{re.escape(self._kind(record))}"\)', app)]
+            self.assertTrue(writers, record)
+            for at in writers:
+                text = app[at:app.index(".arg(", at)].replace("%29", decision) + (" grade=" if "GradeLogTail" in app[at:app.index(".arg(", at)] else "")
+                written = [name for name in re.findall(r"(\w+)=", text) if name in names]
+                with self.subTest(kind=self._kind(record), line=app.count("\n", 0, at) + 1):
+                    self.assertEqual(written, names)
 
     def test_an_unreadable_look_record_still_fails_a_run_that_another_look_proves(self) -> None:
         src, load = RUNNER.read_text(encoding="utf-8"), self.TAKE_BACK[0]

@@ -2302,42 +2302,74 @@ for ($i = 0; $i -lt $recentLines.Count; $i++) {
 $beforePlay = @(if ($playStartIdx -lt 0) { $recentLines } elseif ($playStartIdx -gt 0) { $recentLines[0..($playStartIdx - 1)] })
 # r6 (sol r5): ONE record proves the look, the newest look record before Play. The app writes look_assist.grade.applied only for a cache hit and for
 # manual Dual ISO. The sync apply, the async apply and both safety fallbacks write only the older records, so those stay evidence too.
-# A record is whole when it holds the fields below: the app writes them in one fixed order and the last one here is the last it always writes (film,
-# vision50d and alexa add grade= after flavor= on the sync apply). A field with a closed set of words must be one of them, spelled exactly; the
-# words are those of lookAssistFlavorName, lookAssistSceneName and the grade ids (src/batch/LookAssistAnalysis.cpp) and bool01 (MainWindow.cpp).
-$lookWords = @{
-    flavor = 'classic', 'cinematic', 'film', 'vision50d', 'alexa'
-    scene = 'night', 'artificial-lights', 'shade', 'bright-sun'
-    fallback = '0', '1'
-    valid = '0', '1'
-    grade = 'film-v3', 'vision50d-v1', 'alexa-v1', 'skipped_user_curve', 'none'
+# r9 (sol r8): a look record counts only when it is exactly what the app writes. One row per kind names every field that its writer always writes, as
+# name:form, and Get-LookRecordFaults is the only reader of the rows. Fields that a row does not name are allowed. `?` is a field of one writer only:
+# generation= stands on the async fallback and not on the sync one, grade= only beside the flavors that lay a curve (there it must stand).
+$lookForms = @{
+    flag = '[01]'; count = '(?:0|[1-9][0-9]*)'; int = '(?:0|-?[1-9][0-9]*)'; word = '[a-z][a-z0-9_/-]*'; size = '(?:0|[1-9][0-9]*)x(?:0|[1-9][0-9]*)'
+    dec3 = '-?(?:0|[1-9][0-9]*)\.[0-9]{3}'; dec6 = '-?(?:0|[1-9][0-9]*)\.[0-9]{6}'; dec3na = 'NA|-?(?:0|[1-9][0-9]*)\.[0-9]{3}'
+    countna = 'NA|[1-9][0-9]*'; pairna = 'NA|(?:0|-?[1-9][0-9]*)/(?:0|-?[1-9][0-9]*)'; flavor = 'classic|cinematic|film|vision50d|alexa'
+    scene = 'night|artificial-lights|shade|bright-sun'; grade = 'film-v3|vision50d-v1|alexa-v1|skipped_user_curve|none'
 }
-$lookFields = @{
-    'look_assist.grade.applied' = 'flavor', 'fallback', 'exp', 'temp', 'tint', 'keyframes'
-    'look_assist.apply.result' = 'scene', 'preset_exp', 'final_temp', 'final_tint', 'flavor'
-    'look_assist.apply.auto_wb_async_applied' = 'generation', 'valid', 'final_temp', 'final_tint', 'preset_exp', 'frame'
-    'look_assist.apply.safety_fallback' = 'frame', 'visible_green_axis'
+$lookRecords = @{
+    'look_assist.grade.applied' = 'frame:count flavor:flavor fallback:flag exp:int temp:count tint:int keyframes:count'
+    'look_assist.apply.result' = 'analysis:word scene:scene median:dec3 p05:dec3 p95:dec3 p99:dec3 clip_low:dec6 clip_high:dec6 balance_samples:count ' +
+        'preset_exp:int preset_contrast:int preset_pivot:int preset_shadows:int preset_highlights:int preset_vibrance:int preset_temp_delta:int ' +
+        'preset_tint_delta:int final_temp:count final_tint:int thumb:size downscale:count color_thumb:size color_downscale:count frame:count ' +
+        'last_serial:count last_frame:int next_serial:count has_ev100:flag ev100:dec3na daylight_gate:word post_walk_ran:flag post_walk_branch:word ' +
+        'post_walk_recovery:pairna display_meter_ran:flag playback_scale:countna ev100_bound:dec3na ev100_source:word surface_search:word ' +
+        'surface_search_balance:pairna flavor:flavor grade?:grade'
+    'look_assist.apply.auto_wb_async_applied' = 'generation:count valid:flag source:word decision:word damping:dec3 awb_temp:int awb_tint:int ' +
+        'final_temp:count final_tint:int preset_exp:int frame:count'
+    'look_assist.apply.safety_fallback' = 'generation?:count warning:word decision:word frame:count chroma_smooth:int chroma_auto:flag ' +
+        'green_ratio:dec6 green_axis:dec3 visible_green_axis:dec3'
+    'look_assist.apply.async_dispatch' = 'generation:count frame:count scene:scene floor_lifted:flag flavor:flavor grade?:grade'
+    'look_assist.async_invalidated' = 'reason:word generation:count'
+}
+function Get-LookRecordFaults {
+    # The fields of one record that are missing, given twice or not in the writer's form; nothing for a whole record. It reads the raw text of the
+    # record body: the shared converter drops an empty value and turns 01 into 1, and the Qt source location is no part of the record.
+    param([string]$Kind, [string]$Line)
+    if (-not (Test-GuiSmokeLogRecordReadable -Line $Line)) { return 'source location' }
+    $text = (Get-GuiSmokeLogRecordBody -Line $Line) -creplace ($ownEvent + '\S+'), ''
+    # a value ends where the next ` name=` starts, so a stray word or space spoils the field that it follows
+    $read = [regex]::Match($text, '^(?: (?<key>[A-Za-z0-9_]+)=(?<value>"[^"]*"(?= |\z)|[^ ]*(?: (?![A-Za-z0-9_]+=)[^ ]*)*))*\z')
+    $keys = @($read.Groups['key'].Captures | ForEach-Object { $_.Value })
+    $values = @($read.Groups['value'].Captures | ForEach-Object { $_.Value })
+    foreach ($field in $lookRecords[$Kind] -split ' ') {
+        $name, $form = $field -split ':'
+        $optional = $name.EndsWith('?') -and -not ($name -ceq 'grade?' -and $text -cmatch ' flavor=(?:film|vision50d|alexa)(?!\S)')
+        $name = $name.TrimEnd('?')
+        $at = @(for ($k = 0; $k -lt $keys.Count; $k++) { if ($keys[$k] -eq $name) { $k } })   # -eq: the converter reads FRAME= as frame=
+        if ($at.Count -eq 0 -and $optional) { continue }
+        if ($at.Count -ne 1 -or $keys[$at[0]] -cne $name -or $values[$at[0]] -cnotmatch "^(?:$($lookForms[$form]))\z") { $name }
+    }
 }
 # A look stands until one of these lines: a clip opened or replaced or a receipt loaded, pasted or reset (setSliders), the switch (toggle), the clip
 # freed (logged only with tracing on), or an async analysis that started or was called off later (those two carry the newest generation number).
 $settledAt = $visualAt = $lookAt = $takenBackAt = -1
 $lookName = ''
 $newestGeneration = $null
+$lookFaults = @{}   # line index -> `kind (field, field)` of each look record before Play that is not what the app writes
 for ($i = 0; $i -lt $beforePlay.Count; $i++) {
     if ($beforePlay[$i] -cnotmatch ($ownEvent + '(?<name>\S+)')) { continue }
     $eventName = $Matches['name']
+    if ($lookRecords.Keys -ccontains $eventName) {
+        $faults = @(Get-LookRecordFaults -Kind $eventName -Line $beforePlay[$i])
+        if ($faults.Count) { $lookFaults[$i] = "$eventName ($($faults -join ', '))" }
+    }
     if ($eventName -ceq 'gui_smoke.look_assist_settle') { $settledAt = $i }
     elseif ($eventName -ceq 'gui_smoke.visual_state') { $visualAt = $i }
-    elseif ($lookFields.Keys -ccontains $eventName) { $lookAt = $i; $lookName = $eventName }
     elseif ($eventName -cmatch '^(look_assist\.(setSliders|toggle)\.begin|clip_lifecycle\.free)$') { $takenBackAt = $i }
     elseif ($eventName -cmatch '^look_assist\.(apply\.async_dispatch|async_invalidated)$') {
         $takenBackAt = $i
-        # '' is a generation that no async result can carry; $null stays "no such line in the window". Only a readable dispatch gives a number, and
-        # it writes frame= after it, so a cut inside the number shows. An invalidation gives none: it takes a number that no analysis is dispatched
-        # with (MainWindow.cpp, ++m_lookAssistAsyncGeneration) and writes it last, where a cut would not show.
-        $newestGeneration = if ($eventName -clike '*dispatch' -and (Test-GuiSmokeLogRecordReadable -Line $beforePlay[$i]) -and
-            $beforePlay[$i] -cmatch ' generation=(\d+) frame=') { $Matches[1] } else { '' }
+        # '' is a generation that no async result can carry; $null stays "no such line in the window". Only a whole dispatch gives a number. An
+        # invalidation gives none: it takes a number that no analysis is dispatched with (MainWindow.cpp, ++m_lookAssistAsyncGeneration) and writes
+        # it last, where a cut would not show.
+        $newestGeneration = if ($eventName -clike '*dispatch' -and -not $lookFaults.ContainsKey($i)) {
+            [string](Convert-PlaybackLogLineToObject $beforePlay[$i]).generation } else { '' }
     }
+    elseif ($lookRecords.Keys -ccontains $eventName) { $lookAt = $i; $lookName = $eventName }
 }
 $lookAssistSettleLine = if ($settledAt -ge 0) { $beforePlay[$settledAt] } else { $null }
 $visualStateLine = if ($visualAt -ge 0) { $beforePlay[$visualAt] } else { $null }
@@ -2345,9 +2377,6 @@ $lookAssistGradeLine = if ($lookName -ceq 'look_assist.grade.applied') { $before
 $lookAssistApplyLine = if ($lookName -ceq 'look_assist.apply.result') { $beforePlay[$lookAt] } else { $null }
 $lookAssistAsyncApplyLine = if ($lookName -ceq 'look_assist.apply.auto_wb_async_applied') { $beforePlay[$lookAt] } else { $null }
 $lookAssistSafetyFallbackLine = if ($lookName -ceq 'look_assist.apply.safety_fallback') { $beforePlay[$lookAt] } else { $null }
-$unreadableLook = @($beforePlay | Where-Object {
-    $_ -cmatch ($ownEvent + '(?<name>look_assist\.\S+)') -and $lookFields.Keys -ccontains $Matches['name'] -and -not (Test-GuiSmokeLogRecordReadable -Line $_)
-}).Count -gt 0
 $playbackPolicyLine = $recentLines |
     Where-Object { $_ -like "*gui_smoke.playback_policy*" } |
     Select-Object -Last 1
@@ -2414,22 +2443,16 @@ $lookAssistGrade = if ($lookAssistGradeLine) { Convert-PlaybackLogLineToReadable
 $look = foreach ($record in $lookAssistGrade, $lookAssistApply, $lookAssistAsyncApply, $lookAssistSafetyFallback) { if ($null -ne $record) { $record } }
 # The look counts when its record is whole, newer than the last line that ends a look, from the newest generation, was there when the app settled,
 # and names the one scene of settle and visual state. A sync record has no generation; an async one counts only under the newest number.
-$lookStands = $playStartIdx -ge 0 -and $null -ne $look -and $lookAt -gt $takenBackAt -and $lookAt -lt $settledAt -and $settledAt -lt $visualAt -and
-    $look.frame -is [long] -and $look.frame -ge 0 -and
-    @($lookFields[$lookName] | Where-Object {
-        if ($lookWords.ContainsKey($_)) { $lookWords[$_] -cnotcontains [string]$look.$_ } else { $look.$_ -isnot [long] -and $look.$_ -isnot [double] }
-    }).Count -eq 0 -and
-    ($lookName -cne 'look_assist.apply.result' -or $look.flavor -cin 'classic', 'cinematic' -or $lookWords.grade -ccontains $look.grade) -and
-    ($lookName -cne 'look_assist.apply.safety_fallback' -or $beforePlay[$lookAt] -cmatch ' visible_green_axis=-?\d+\.\d{3}(?!\S)') -and
+$lookStands = $playStartIdx -ge 0 -and $null -ne $look -and -not $lookFaults.ContainsKey($lookAt) -and
+    $lookAt -gt $takenBackAt -and $lookAt -lt $settledAt -and $settledAt -lt $visualAt -and
     ($null -eq $look.generation -or $null -eq $newestGeneration -or [string]$look.generation -ceq $newestGeneration) -and
     $null -ne $lookAssistSettle -and $lookAssistSettle.enabled -eq 1 -and $lookAssistSettle.diagnostics_valid -eq 1 -and
-    $lookWords.scene -ccontains $lookAssistSettle.scene -and
+    $lookAssistSettle.scene -cmatch "^(?:$($lookForms.scene))\z" -and
     $null -ne $visualState -and $visualState.look_assist_scene -ceq $lookAssistSettle.scene -and
     ($null -eq $look.scene -or $look.scene -ceq $lookAssistSettle.scene)
 if ($lookStands -and $lookAssistGrade) {
     # the grade line names its controls, so they must be the ones that Play starts with
-    $lookStands = $look.keyframes -is [long] -and
-        $look.exp -is [long] -and $visualState.exposure -is [long] -and $look.exp -eq $visualState.exposure -and
+    $lookStands = $look.exp -is [long] -and $visualState.exposure -is [long] -and $look.exp -eq $visualState.exposure -and
         $look.temp -is [long] -and $visualState.temperature -is [long] -and $look.temp -eq $visualState.temperature -and
         $look.tint -is [long] -and $visualState.tint -is [long] -and $look.tint -eq $visualState.tint -and
         $visualState.look_assist_enabled -eq 1 -and $visualState.look_assist_diagnostics_valid -eq 1
@@ -2672,8 +2695,9 @@ if ($null -eq $visualState -and -not $visualStateLine) {
 if ($visualStateLine -and $null -eq $visualState) {
     $validationFailures += "GUI visual state record was unreadable (the gate could not read the record body: an unparsable Qt location, a parenthesised group it does not know, or an ambiguous raw reason): it supplies no evidence."
 }
-if ($RequireLookAssist -and ($unreadableLook -or ($lookAssistSettleLine -and $null -eq $lookAssistSettle))) {
-    $validationFailures += "A Look Assist record was unreadable (the gate could not read the record body: an unparsable Qt location, a parenthesised group it does not know, or an ambiguous raw reason): it supplies no evidence."
+if ($RequireLookAssist -and ($lookFaults.Count -or ($lookAssistSettleLine -and $null -eq $lookAssistSettle))) {
+    $validationFailures += "A Look Assist record was unreadable (the gate could not read the record body: an unparsable Qt location, a parenthesised group it does not know, or an ambiguous raw reason): it supplies no evidence." +
+        $(if ($lookFaults.Count) { " Not what the app writes: $(@($lookFaults.Keys | Sort-Object | ForEach-Object { $lookFaults[$_] }) -join '; ')." })
 }
 if ($RequireLookAssist -and
     $null -ne $visualState -and
