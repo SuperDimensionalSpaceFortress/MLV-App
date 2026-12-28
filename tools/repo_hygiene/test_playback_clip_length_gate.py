@@ -73,8 +73,11 @@ EXIT_UNKNOWN = 42
 EXIT_PASS_THROUGH = 44
 
 
+_QUOTES = "['\u2018\u2019\u201a\u201b]"   # PowerShell ends a single-quoted string at any of these; a doubled one is itself
+
+
 def _q(value: object) -> str:
-    return "'" + str(value).replace("'", "''") + "'"
+    return "'" + re.sub(f"({_QUOTES})", r"\1\1", str(value)) + "'"
 
 
 _ROW_CLEANUP_S = 10   # one limit for the whole clean-up of a timed-out row: the tree stop, the reap and the drain together
@@ -1461,8 +1464,9 @@ def _gone_within(pid: int, seconds: float) -> bool:
 
 
 def _child_wait(alive: Path, seconds: int) -> str:
-    """What a fixture's child does: it waits while `alive` exists, at most `seconds`."""
-    return (f"for ($i = 0; $i -lt {seconds * 10} -and [IO.File]::Exists({_q(alive)}); $i++) "
+    """What a fixture's child does: it waits while `alive` exists and no `.stop` file does, at most `seconds`."""
+    return (f"for ($i = 0; $i -lt {seconds * 10} -and [IO.File]::Exists({_q(alive)}) -and "
+            f"-not [IO.File]::Exists({_q(alive.with_suffix('.stop'))}); $i++) "
             "{ Start-Sleep -Milliseconds 100 }")
 
 
@@ -1480,7 +1484,16 @@ def _child_row(record: Path, seconds: int, tail: str) -> str:
 
 def _let_go(record: Path) -> None:
     """The child of _child_row(record, ...) leaves, whether or not the row got as far as recording it."""
-    record.with_suffix(".run").unlink(missing_ok=True)
+    try:
+        record.with_suffix(".stop").touch()   # needs no delete, which a reader that shares no delete would refuse
+    finally:
+        record.with_suffix(".run").unlink(missing_ok=True)
+
+
+def _record_of(script: str) -> str:
+    """The pid record that a script of _child_row moves into place, read back out of the form _q writes."""
+    literal = f"'((?:{_QUOTES}{{2}}|(?!{_QUOTES}).)*)'"
+    return re.sub(f"{_QUOTES}({_QUOTES})", r"\1", re.search(rf"\[IO\.File\]::Move\({literal}, {literal}\)", script)[2])
 
 
 @requires_pwsh
@@ -1685,10 +1698,11 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         needle = "function Get-GuiSmokeLoopVerdict {"
         self.assertEqual(source.count(needle), 1)
         mutated = self.tmp_gate(source.replace(needle, "[Threading.Thread]::Sleep(60000)\n" + needle, 1))
-        started = time.monotonic()
+        started, limit = time.monotonic(), 5
         with self.assertRaises(subprocess.TimeoutExpired):
-            _loop_verdicts([dict(line=_summary_line(), window=24)], mutated, row_timeout=5)
-        self.assertLess(time.monotonic() - started, 40)
+            _loop_verdicts([dict(line=_summary_line(), window=24)], mutated, row_timeout=limit)
+        # the most it may take: its limit and the longest clean-up, the one without a job
+        self.assertLessEqual(time.monotonic() - started, limit + _ROW_CLEANUP_S + _TASKKILL_S)
 
     def test_a_timed_out_row_is_not_held_open_by_a_child_it_started(self) -> None:
         # sol A3 on a45015fcc: on a timeout Windows read the row's pipes to their end, and a child the row had started
@@ -1698,17 +1712,18 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         record = Path(tmp.name) / "child.pid"
         self.addCleanup(_let_go, record)
         holder = _child_row(record, 60, "; $p.WaitForExit()")
-        started, took = time.monotonic(), []
+        started, took, limit = time.monotonic(), [], 10
 
         def held() -> subprocess.CompletedProcess:
             try:
-                return _pwsh(holder, timeout=10)
+                return _pwsh(holder, timeout=limit)
             finally:
                 took.append(time.monotonic() - started)
 
         # The healthy row beside it has a limit of its own: how long pwsh takes to start is not what this row is about.
         rows = _each_row([held, lambda: _pwsh("1", timeout=_ROW_LIMIT_S)])
-        self.assertLess(took[0], 45)
+        # the most it may take: its limit and the longest clean-up, the one without a job; the child lives 60 s
+        self.assertLessEqual(took[0], limit + _ROW_CLEANUP_S + _TASKKILL_S)
         self.assertIsInstance(rows[0][1], subprocess.TimeoutExpired, rows[0])
         self.assertEqual(rows[1][0].stdout.strip(), "1", rows[1])
 
@@ -1878,9 +1893,9 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         ended, end, ask = [], _let_go, _row_job
 
         def watched_end(record: Path) -> None:
+            end(record)   # first: a record that cannot be read must not keep the child
             if record.is_file():
                 ended.append(int(record.read_text(encoding="utf-8")))
-            end(record)
 
         def only_the_waiting_row_asks(proc):
             return ask(proc) if "Start-Sleep -Seconds 120" in proc.args[-1] else None
@@ -1900,20 +1915,24 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(prefix="gate-wait-")
         self.addCleanup(tmp.cleanup)
         alive = Path(tmp.name) / "child.run"
-        cases = [(seconds, release) for seconds, step in ((1, 50), (2, 50), (60, 997))
-                 for release in [*range(0, seconds * 1000 + 301, step), 10**9]]
+        # by_stop: how it is let go, by the flag's delete (0) or by the stop file, which needs no delete (1).
+        cases = [(seconds, release, by_stop) for seconds, step in ((1, 50), (2, 50), (60, 997))
+                 for release in [*range(0, seconds * 1000 + 301, step), 10**9] for by_stop in (0, 1)]
         waits = "; ".join(f"$wait{seconds} = {{ {_child_wait(alive, seconds)} }}" for seconds in (1, 2, 60))
-        runs = ",".join(f"@({seconds},{release})" for seconds, release in cases)
+        runs = ",".join(f"@({seconds},{release},{by_stop})" for seconds, release, by_stop in cases)
         script = (
-            f"{waits}; $alive = {_q(alive)}; "
+            f"{waits}; $alive = {_q(alive)}; $stop = {_q(alive.with_suffix('.stop'))}; "
+            "function Exit-Wait { if ($script:by) { [IO.File]::WriteAllText($stop, '') } "
+            "else { [IO.File]::Delete($alive) } }; "
             "function Start-Sleep { param([int]$Milliseconds) $script:now += $Milliseconds; "
-            "if ($script:now -ge $script:release) { [IO.File]::Delete($alive) } }; "
-            f"foreach ($case in @({runs})) {{ $seconds, $release = $case; $script:now = 0; $script:release = $release; "
-            "[IO.File]::WriteAllText($alive, ''); if ($release -le 0) { [IO.File]::Delete($alive) }; "
+            "if ($script:now -ge $script:release) { Exit-Wait } }; "
+            f"foreach ($case in @({runs})) {{ $seconds, $release, $script:by = $case; $script:now = 0; "
+            "$script:release = $release; [IO.File]::Delete($stop); [IO.File]::WriteAllText($alive, ''); "
+            "if ($release -le 0) { Exit-Wait }; "
             "& (Get-Variable \"wait$seconds\" -ValueOnly); [Console]::Out.WriteLine($script:now) }")
         proc = _pwsh(script)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        expected = [min(math.ceil(release / 100) * 100, seconds * 1000) for seconds, release in cases]
+        expected = [min(math.ceil(release / 100) * 100, seconds * 1000) for seconds, release, _by_stop in cases]
         self.assertEqual([int(line) for line in proc.stdout.split()], expected)
 
     def test_the_time_out_says_what_its_clean_up_bound_leaves_out(self) -> None:
@@ -2262,11 +2281,12 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         # sol r6 B3, swept on a stand-in clock: how long the healthy control takes to start and answer x when the hung
         # row settles. The control has its own limit, the most a row may have, and only the hung row is timed. The two
         # rows run side by side, so the clock is at the later of them; one worker, so the hung row is read first.
-        now, wrong = [0.0], []
+        now, asked, wrong = [0.0], [], []
         for control in (0, 9.999, 10, 10.001, 10.1, 30, 45, 119.999, 120, 120.001):
-            for settles in (10, 20, 44.999, 45, 61):
+            for settles in (10, 20, 44.999, 45, 45.001, 49.999, 50, 50.001, 61):
                 def stand_in(script: str, *, timeout: float) -> subprocess.CompletedProcess:
                     if script != "1":
+                        asked.append(timeout)
                         now[0] += settles
                         raise subprocess.TimeoutExpired("pwsh", timeout)
                     now[0] = max(now[0], min(control, timeout))
@@ -2279,7 +2299,9 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                 with mock.patch(f"{__name__}._pwsh", stand_in), mock.patch(f"{__name__}._ROW_WORKERS", 1), \
                         mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: now[0])):
                     type(self)("test_a_timed_out_row_is_not_held_open_by_a_child_it_started").run(result)
-                if result.wasSuccessful() != (settles < 45 and control <= _ROW_LIMIT_S):
+                # the hung row's bound is its own limit and the longest clean-up, the fallback's without a job
+                bound = asked[-1] + _ROW_CLEANUP_S + _TASKKILL_S
+                if result.wasSuccessful() != (settles <= bound and control <= _ROW_LIMIT_S):
                     wrong.append((control, settles, result.wasSuccessful()))
         self.assertEqual(wrong[:3], [])
 
@@ -2293,7 +2315,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                 attempts.append(timeout)
                 for index, script in enumerate(scripts):
                     if pattern[len(attempts) - 1] >> index & 1:
-                        pidfile = re.search(r"\[IO\.File\]::Move\('[^']+', '([^']+\.pid)'\)", script)[1]
+                        pidfile = _record_of(script)
                         Path(pidfile).write_text(str(100 * len(attempts) + index), encoding="utf-8")
                 return [(None, subprocess.TimeoutExpired("pwsh", timeout)) for _script in scripts]
 
@@ -2306,6 +2328,85 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                 self.assertEqual(result.wasSuccessful(), whole is not None)
                 if whole:
                     self.assertEqual(judged, [100 * whole, 100 * whole + 1])
+
+    def test_the_retry_sweep_holds_under_a_temporary_folder_with_an_apostrophe(self) -> None:
+        # sol r9 2: a script doubles the apostrophe of such a folder, and the sweep could not read the path back.
+        tmp = tempfile.TemporaryDirectory(prefix="gate-quote-")
+        self.addCleanup(tmp.cleanup)
+        folder = Path(tmp.name) / "ci's-cache"
+        folder.mkdir()
+        result = unittest.TestResult()
+        with mock.patch.object(tempfile, "tempdir", str(folder)):
+            type(self)("test_only_the_children_of_one_attempt_are_judged").run(result)
+        self.assertTrue(result.wasSuccessful() and not result.skipped, (result.errors + result.failures)[:2])
+
+    def test_a_path_in_a_row_script_reads_back_as_written(self) -> None:
+        # sol r9 2, the class: generated folder names over every character that ends a single-quoted PowerShell string.
+        # The oracle is the name itself: PowerShell must read the literal as it, and so must _record_of.
+        rng = random.Random(10)
+        alphabet = "ab .$`&()'\u2018\u2019\u201a\u201b"
+        names = ["ci's-cache"] + ["".join(rng.choice(alphabet) for _ in range(rng.randint(1, 8))) for _ in range(60)]
+        read_back = []
+        with mock.patch.object(Path, "write_text", lambda *_args, **_options: 0):
+            for name in names:
+                record = Path("fixture") / name / "child.pid"
+                script, error = _settled(lambda: _record_of(_child_row(record, 1, "")))
+                read_back.append((name, error is None and script == str(record)))
+        self.assertEqual([name for name, same in read_back if not same][:5], [])
+        proc = _pwsh(f"foreach ($name in @({','.join(_q(name) for name in names)})) "
+                     "{ [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($name)) }")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual([base64.b64decode(line).decode("utf-8") for line in proc.stdout.split()], names)
+
+    def test_a_child_is_let_go_when_the_test_throws_before_it_is_recorded(self) -> None:
+        # sol r9 hardening 2: the release must not ask for the pid record, which a test can throw before.
+        released, end = [], _let_go
+
+        def watched_end(record: Path) -> None:
+            end(record)
+            released.append((record.is_file(), record.with_suffix(".run").exists(), record.with_suffix(".stop").exists()))
+
+        def thrown(*_rows, **_options):
+            raise RuntimeError("thrown before any record")
+
+        for method, rows, children in (("test_a_timed_out_row_leaves_no_process_behind", "_pwsh_each", 2),
+                                       ("test_a_timed_out_row_is_not_held_open_by_a_child_it_started", "_each_row", 1)):
+            with self.subTest(method):
+                released.clear()
+                result = unittest.TestResult()
+                with mock.patch(f"{__name__}._let_go", watched_end), mock.patch(f"{__name__}.{rows}", thrown):
+                    type(self)(method).run(result)
+                self.assertIn("thrown before any record", "".join(text for _test, text in result.errors))
+                self.assertEqual(released, [(False, False, True)] * children, result.errors)
+
+    def test_the_release_reaches_the_child_when_its_flag_cannot_be_deleted(self) -> None:
+        # sol r9 1: a program that holds the flag without delete sharing must not be able to keep the child.
+        tmp = tempfile.TemporaryDirectory(prefix="gate-held-")
+        self.addCleanup(tmp.cleanup)
+        record = Path(tmp.name) / "child.pid"
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError("held")):
+            _verdict, error = _settled(lambda: _let_go(record))
+        self.assertIsInstance(error, PermissionError)   # the delete's failure is still reported
+        self.assertTrue(record.with_suffix(".stop").exists())
+
+    def test_a_row_that_blocks_may_take_every_supported_clean_up(self) -> None:
+        # sol r9 hardening 1, the same fault in the row beside it: a typed bound below the fallback's own time. Swept on a
+        # stand-in clock over how long the blocked row takes to settle.
+        now, asked, wrong = [0.0], [], []
+        for settles in (5, 15, 39.999, 40, 40.001, 44.999, 45, 45.001, 60):
+            def stand_in(script: str, *, timeout: float) -> subprocess.CompletedProcess:
+                asked.append(timeout)
+                now[0] += settles
+                raise subprocess.TimeoutExpired("pwsh", timeout)
+
+            now[0] = 0.0
+            result = unittest.TestResult()
+            with mock.patch(f"{__name__}._pwsh", stand_in), \
+                    mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: now[0])):
+                type(self)("test_a_row_that_blocks_past_its_limit_is_cut").run(result)
+            if result.wasSuccessful() != (settles <= asked[-1] + _ROW_CLEANUP_S + _TASKKILL_S):
+                wrong.append((settles, result.wasSuccessful()))
+        self.assertEqual(wrong, [])
 
     def test_an_end_first_seen_after_the_limit_does_not_count(self) -> None:
         # sol r4 B4, swept on a stand-in clock: limit x how long one look takes x when the process ends x how it shows.
