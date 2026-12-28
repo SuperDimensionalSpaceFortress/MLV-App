@@ -46,10 +46,21 @@ FrameResult renderedSum( mlvObject_t *video, RenderLock &renderLock, int threads
     return FrameResult::Picture;
 }
 
-/* Compares two neighbouring pictures from the middle of the clip; an HDR clip alternates light and dark frames. Only two
- * real pictures decide: a pair with an unreadable frame or a failed render is passed over for the next one outwards. The
- * pairs lie two frames apart, so each has the light and dark order of the middle pair (1.3 and 0.7 are not mirror images).
- * No answer within the bounds is "not HDR".
+/* May the pair at `first` stand in for the middle pair? It must be two frames recorded one after the other, in the light and
+ * dark order of the middle pair (1.3 and 0.7 are not mirror images). The recorded number tells both: after a frame that the
+ * recording lacks, the place in the clip does not. */
+inline bool pairReplacesMiddle( mlvObject_t *video, uint64_t middle, uint64_t first )
+{
+    const uint32_t number = video->video_index[first].frame_number;
+    return video->video_index[first + 1].frame_number == number + 1u
+        && ( ( number ^ video->video_index[middle].frame_number ) & 1u ) == 0;
+}
+
+/* Compares two neighbouring pictures from the middle of the clip; an HDR clip alternates light and dark frames. Only real
+ * pictures decide: a pair with an unreadable frame or a failed render is passed over for the next one outwards. The middle
+ * pair decides alone. A replacement pair decides alone when its pictures are alike; when they differ, the next good pair has
+ * to differ the same way, because one change of the light in a normal clip looks the same in a single pair.
+ * No good pair within the bounds is "not HDR".
  * RenderLock has lock() and unlock(): the render thread in the app, a counting lock in the tests. */
 template <typename RenderLock>
 bool clipIsHdr( mlvObject_t *video, RenderLock &renderLock, int threads )
@@ -64,16 +75,18 @@ bool clipIsHdr( mlvObject_t *video, RenderLock &renderLock, int threads )
     const uint64_t middle = frames / 2 - 1;
     int renderedPairs = 0;
     int wastedRenders = 0;
-    for( uint64_t distance = 0; distance <= middle || middle + distance + 1 < frames; distance += 2 )
+    int unconfirmed = 0; /* what a replacement pair said: 1 light first, -1 dark first, 0 none yet */
+    for( uint64_t distance = 0; distance <= middle || middle + distance + 1 < frames; distance++ )
     {
         for( const bool after : { false, true } )
         {
             if( after ? ( distance == 0 || middle + distance + 1 >= frames ) : distance > middle ) continue;
             const uint64_t first = after ? middle + distance : middle - distance;
+            if( distance != 0 && !pairReplacesMiddle( video, middle, first ) ) continue;
             if( mlvFrameIsKnownBad( video, first ) || mlvFrameIsKnownBad( video, first + 1 ) ) continue;
 
-            /* A pair can waste both of its renders. */
-            if( renderedPairs >= kMaxRenderedPairs || wastedRenders + 2 > kMaxWastedRenders ) return false;
+            /* No pair starts once a bound is reached. */
+            if( renderedPairs >= kMaxRenderedPairs || wastedRenders >= kMaxWastedRenders ) return unconfirmed != 0;
             ++renderedPairs;
 
             double average1 = 0;
@@ -94,10 +107,13 @@ bool clipIsHdr( mlvObject_t *video, RenderLock &renderLock, int threads )
             //Compare pictures
             if( average2 == 0 ) average2 = 1;
             const double quot = average1 / average2;
-            return quot > 1.3 || quot < 0.7;
+            const int differs = quot > 1.3 ? 1 : ( quot < 0.7 ? -1 : 0 );
+            if( distance == 0 || differs == 0 ) return differs != 0;
+            if( unconfirmed != 0 ) return differs == unconfirmed;
+            unconfirmed = differs;
         }
     }
-    return false;
+    return unconfirmed != 0;
 }
 
 } // namespace hdr_clip_probe

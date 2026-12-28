@@ -1038,6 +1038,7 @@ TEST(ExportRenderFailureWiring, ThePipeExportAsksTheHdrProbeOnce)
 {
     const QString pipe = exportPipeBody();
     ASSERT_EQ(1, countOccurrences(pipe, QStringLiteral("hdr_clip_probe::clipIsHdr(")));
+    ASSERT_EQ(1, countOccurrences(pipe, QStringLiteral("isHdrClip="))); // no second answer beside a disabled call
     ASSERT_EQ(1, countOccurrences(pipe, QStringLiteral(
         "constboolisHdrClip=m_hdrExport&&hdr_clip_probe::clipIsHdr(m_pMlvObject,*m_pRenderThread,QThread::idealThreadCount());")));
     ASSERT_EQ(1, countOccurrences(pipe, QStringLiteral("if(m_hdrExport&&isHdrClip)hdrString=QString(\",tblend=all_mode=average\");")));

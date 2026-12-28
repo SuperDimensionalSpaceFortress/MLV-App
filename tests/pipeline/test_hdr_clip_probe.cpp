@@ -1,6 +1,6 @@
 // GUI-HDR-PROBE-RENDER-STATUS-1: the HDR question of the pipe export (platform/qt/HdrClipProbe.h) on real clips. A yes adds
-// tblend=all_mode=average to the whole file, so a black frame that is no picture (a failed render, an unreadable frame) must
-// not decide it. Every row opens its own clip and fixture, because processed pictures are cached.
+// tblend=all_mode=average to the whole file (TIFF averaging replaces it), so a black frame that is no picture (a failed render,
+// an unreadable frame) must not decide it. Every row opens its own clip and fixture, because processed pictures are cached.
 #include "../common/minitest.h"
 #include "../../platform/qt/HdrClipProbe.h"
 #include "corrupt_clip_fixture.h"
@@ -53,9 +53,10 @@ QByteArray flatPayload( int level )
     return payload;
 }
 
-/* One flat frame per level. A frame in withoutPayload has a VIDF and no picture: the open marks it known bad. The model is
- * writePlainClip in test_batch_runner_cli.cpp. */
-bool writeFlatClip( const QString &path, const std::vector<int> &levels, const std::set<int> &withoutPayload )
+/* One flat frame per level. A frame in withoutPayload has a VIDF and no picture: the open marks it known bad. `numbers`
+ * holds the recorded frame numbers (empty: 0, 1, 2 and so on). The model is writePlainClip in test_batch_runner_cli.cpp. */
+bool writeFlatClip( const QString &path, const std::vector<int> &levels, const std::set<int> &withoutPayload,
+                    const std::vector<int> &numbers )
 {
     mlv_file_hdr_t mlvi;
     std::memset( &mlvi, 0, sizeof mlvi );
@@ -104,12 +105,13 @@ bool writeFlatClip( const QString &path, const std::vector<int> &levels, const s
     for( int frame = 0; frame < static_cast<int>( levels.size() ); ++frame )
     {
         const QByteArray payload = withoutPayload.count( frame ) ? QByteArray() : flatPayload( levels[static_cast<size_t>( frame )] );
+        const uint32_t number = static_cast<uint32_t>( numbers.empty() ? frame : numbers.at( static_cast<size_t>( frame ) ) );
         mlv_vidf_hdr_t vidf;
         std::memset( &vidf, 0, sizeof vidf );
         std::memcpy( vidf.blockType, "VIDF", 4 );
         vidf.blockSize = static_cast<uint32_t>( sizeof vidf + payload.size() );
-        vidf.timestamp = 2000u + static_cast<uint32_t>( frame ) * 1000u;
-        vidf.frameNumber = static_cast<uint32_t>( frame );
+        vidf.timestamp = 2000u + number * 1000u;
+        vidf.frameNumber = number;
         bytes.append( reinterpret_cast<const char *>( &vidf ), sizeof vidf );
         bytes.append( payload );
     }
@@ -173,11 +175,12 @@ const int kDefaultProfile = -1; /* what initProcessingObject() sets */
 class FlatClip
 {
 public:
-    FlatClip( const std::vector<int> &levels, const std::set<int> &withoutPayload = {}, int profile = kDefaultProfile )
+    FlatClip( const std::vector<int> &levels, const std::set<int> &withoutPayload = {}, int profile = kDefaultProfile,
+              const std::vector<int> &numbers = {} )
     {
         ASSERT_TRUE( m_dir.isValid() );
         const QString path = QDir( m_dir.path() ).filePath( QStringLiteral( "probe.plainbin" ) );
-        ASSERT_TRUE( writeFlatClip( path, levels, withoutPayload ) );
+        ASSERT_TRUE( writeFlatClip( path, levels, withoutPayload, numbers ) );
         QString error;
         ASSERT_TRUE( m_fixture.openClipFile( path, &error ) );
         ASSERT_EQ( static_cast<uint64_t>( levels.size() ), static_cast<uint64_t>( getMlvFrames( video() ) ) );
@@ -188,6 +191,19 @@ public:
         if( profile != kDefaultProfile ) processingSetImageProfile( m_fixture.processing(), profile );
     }
     mlvObject_t *video() { return m_fixture.video(); }
+    /* The index places these frames past the end of the file, as after a cut copy, and the registry does not know it: only a
+     * render finds each one unreadable. */
+    void loseSilently( const std::set<int> &frames )
+    {
+        mlvCancelPreviewPrefetch( video() );
+        for( int frame : frames )
+        {
+            video()->video_index[frame].block_offset = 1u << 30;
+            video()->video_index[frame].frame_offset = ( 1u << 30 ) + 32u;
+        }
+        ASSERT_EQ( 0, mlvFrameHealthInit( video() ) );
+        ASSERT_EQ( static_cast<int64_t>( 0 ), mlvBadFrameCount( video() ) );
+    }
     double average( uint64_t frame ) { return averageOf( m_fixture.renderFrame16( frame, 1 ) ); }
 
 private:
@@ -381,18 +397,13 @@ TEST(HdrClipProbe, R8_WhenEveryRenderFailsTheAnswerIsNoAfterAFewRenders)
     ASSERT_TRUE( a.locks <= 4 );
 }
 
-/* R10: the bound on pairs. The index places every frame around the middle past the end of the file, as after a cut copy, and
- * the registry does not know it: only a render finds each one unreadable. */
+/* R10: the bound on pairs. */
 TEST(HdrClipProbe, R10_ALongUnreadableMiddleEndsAfterThirtyTwoPairs)
 {
     FlatClip clip( steady( 100 ) );
-    mlvCancelPreviewPrefetch( clip.video() );
-    for( int i = 10; i <= 90; ++i )
-    {
-        clip.video()->video_index[i].block_offset = 1u << 30;
-        clip.video()->video_index[i].frame_offset = ( 1u << 30 ) + 32u;
-    }
-    ASSERT_EQ( 0, mlvFrameHealthInit( clip.video() ) );
+    std::set<int> lost;
+    for( int i = 10; i <= 90; ++i ) lost.insert( i );
+    clip.loseSilently( lost );
     const double picture = clip.average( 10 );
     std::printf( "[HDR-PROBE] R10 frame 10 averages %.1f, known bad after its render %d\n", picture,
                  mlvFrameIsKnownBad( clip.video(), 10 ) );
@@ -404,22 +415,26 @@ TEST(HdrClipProbe, R10_ALongUnreadableMiddleEndsAfterThirtyTwoPairs)
     ASSERT_EQ( 32, a.locks );
 }
 
+/* A raw level whose picture is 1.34 to 1.39 times as bright as kDark's: light / dark is above 1.3, dark / light above 0.7. */
+static int slightlyBrighterThanDark()
+{
+    std::vector<int> ramp;
+    for( int level = kDark; level <= kNormal; level += 20 ) ramp.push_back( level );
+    FlatClip clip( ramp );
+    const double base = clip.average( 0 );
+    for( size_t i = 1; i < ramp.size(); ++i )
+    {
+        const double ratio = clip.average( i ) / base;
+        if( ratio > 1.34 && ratio < 1.39 ) return ramp[i];
+    }
+    return 0;
+}
+
 /* R11 (guard): 1.3 and 0.7 are not mirror images, so the pair that replaces the middle one keeps its light and dark order.
  * Here light / dark is above 1.3 and dark / light is above 0.7: the answer depends on the order alone. */
 TEST(HdrClipProbe, R11_TheReplacementPairKeepsTheOrderOfTheMiddlePair)
 {
-    std::vector<int> ramp;
-    for( int level = kDark; level <= kNormal; level += 20 ) ramp.push_back( level );
-    int brighter = 0;
-    {
-        FlatClip clip( ramp );
-        const double base = clip.average( 0 );
-        for( size_t i = 1; i < ramp.size() && !brighter; ++i )
-        {
-            const double ratio = clip.average( i ) / base;
-            if( ratio > 1.34 && ratio < 1.39 ) brighter = ramp[i];
-        }
-    }
+    const int brighter = slightlyBrighterThanDark();
     ASSERT_TRUE( brighter > kDark );
     const std::vector<int> lightFirst = alternating( kFrames, kDark, brighter ); /* the middle pair starts at an odd frame */
     const std::vector<int> darkFirst = alternating( kFrames, brighter, kDark );
@@ -433,4 +448,55 @@ TEST(HdrClipProbe, R11_TheReplacementPairKeepsTheOrderOfTheMiddlePair)
     }
     FlatClip dark( darkFirst );
     ASSERT_FALSE( probe( "R11 dark first", dark.video() ).hdr );
+}
+
+/* R12 (adversary 76b3e24c A1): three pairs each lose their first, good render to an unreadable second frame. That is three of
+ * the four renders the probe may waste, so the next pair is still tried. */
+TEST(HdrClipProbe, R12_ThreeWastedRendersLeaveRoomForAnotherPair)
+{
+    FlatClip clip( alternating( kFrames, kLight, kDark ) );
+    clip.loseSilently( { 6, 8, 10 } );
+    const Answer a = probe( "R12", clip.video() );
+    ASSERT_EQ( static_cast<int64_t>( 3 ), mlvBadFrameCount( clip.video() ) );
+    ASSERT_TRUE( a.hdr );
+}
+
+/* R13 (adversary 76b3e24c A2): the recording lacks frame 8, so from there on a place in the clip has the other light and dark
+ * order. The middle pair is 6 and 7, light first; 5 and 7 are unreadable. */
+TEST(HdrClipProbe, R13_AMissingFrameDoesNotTurnTheOrderOfTheReplacementPair)
+{
+    const int brighter = slightlyBrighterThanDark();
+    ASSERT_TRUE( brighter > kDark );
+    std::vector<int> numbers;
+    std::vector<int> levels;
+    for( int number = 0; number < 16; ++number )
+    {
+        if( number == 8 ) continue;
+        numbers.push_back( number );
+        levels.push_back( number % 2 ? kDark : brighter );
+    }
+    FlatClip clip( levels, { 5, 7 }, kDefaultProfile, numbers );
+    ASSERT_EQ( 9u, clip.video()->video_index[8].frame_number );
+    ASSERT_TRUE( probe( "R13", clip.video() ).hdr );
+}
+
+/* R14 (adversary 76b3e24c A3): one change of the light beside an unreadable middle is not an HDR clip, in either direction and
+ * on either side of the middle. */
+TEST(HdrClipProbe, R14_OneChangeOfTheLightBesideAnUnreadableMiddleIsNotHdr)
+{
+    int wrong = 0;
+    for( int profile : { kDefaultProfile, PROFILE_ALEXA_LOG } )
+    {
+        for( int change : { 6, 10 } )
+        {
+            for( bool darker : { true, false } )
+            {
+                std::vector<int> levels = steady( kFrames, darker ? kLight : kDark );
+                for( size_t i = static_cast<size_t>( change ); i < levels.size(); ++i ) levels[i] = darker ? kDark : kLight;
+                FlatClip clip( levels, { 7, 8 }, profile );
+                if( probe( "R14", clip.video() ).hdr ) ++wrong;
+            }
+        }
+    }
+    ASSERT_EQ( 0, wrong );
 }
