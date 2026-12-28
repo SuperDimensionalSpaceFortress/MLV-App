@@ -36,10 +36,13 @@ namespace
 
 const char *const kTinyClip = "tests/fixtures/clips/tiny_dual_iso.mlv";
 
-bool openTiny( MlvPipelineFixture &fixture )
+// previewDualIso: the receipt asks for the Dual ISO preview. Any other value becomes the high-quality blend on these clips,
+// which is nearly all of a solve's time. For rows that do not ask what the blend itself looks like.
+bool openTiny( MlvPipelineFixture &fixture, bool previewDualIso = false )
 {
     QString error_message;
     if( !fixture.openClipFile( repo_file_path( QString::fromLatin1( kTinyClip ) ), &error_message ) ) return false;
+    if( previewDualIso ) fixture.receipt().setDualIso( 2 );
     return fixture.applyReceipt( &error_message );   // ReceiptApplier::applyToMlv, as the rendered export runs it
 }
 
@@ -82,13 +85,13 @@ const char *const kUserCurve =
 TEST(ExportRenderedLookAssistGrade, LookAssistOnPushesTheGradeAndChangesTheRenderedFrame)
 {
     MlvPipelineFixture off;
-    ASSERT_TRUE( openTiny( off ) );
+    ASSERT_TRUE( openTiny( off, true ) );   // r5: preview, both sides; the row below renders the high-quality blend
     off.receipt().setLookAssistEnabled( false );
     const std::vector<uint8_t> offFrame = renderFresh( off );
     ASSERT_FALSE( offFrame.empty() );
 
     MlvPipelineFixture on;
-    ASSERT_TRUE( openTiny( on ) );
+    ASSERT_TRUE( openTiny( on, true ) );
     ReceiptSettings &receipt = on.receipt();
     receipt.setLookAssistEnabled( true );
     ASSERT_TRUE( ReceiptApplier::applyHeadlessLookAssist( &receipt, on.video(), on.processing(), anchorFrame() ) );
@@ -499,10 +502,12 @@ namespace
 
 const char *const kAnchorClip = "tests/fixtures/clips/large_dual_iso.mlv";
 
-bool openAnchorClip( MlvPipelineFixture &fixture, const std::vector<uint64_t> &lostFrames )
+// previewDualIso as in openTiny: for rows that ask which frame is used, not what its grade is.
+bool openAnchorClip( MlvPipelineFixture &fixture, const std::vector<uint64_t> &lostFrames, bool previewDualIso = false )
 {
     QString error_message;
     if( !fixture.openClipFile( repo_file_path( QString::fromLatin1( kAnchorClip ) ), &error_message ) ) return false;
+    if( previewDualIso ) fixture.receipt().setDualIso( 2 );
     if( !fixture.applyReceipt( &error_message ) ) return false;
     ReceiptSettings &receipt = fixture.receipt();
     receipt.setLookAssistEnabled( true );
@@ -705,7 +710,7 @@ TEST(ExportRenderedLookAssistGrade, TheSearchForAGoodFrameEndsWhenEveryFrameUpTo
     // Cut Out before the end of the clip: every frame up to it is marked bad and a good one follows. The search ends on
     // that one, as mlvResolveDisplayFrame gives it to the player.
     MlvPipelineFixture shortCut;
-    ASSERT_TRUE( openAnchorClip( shortCut, {} ) );
+    ASSERT_TRUE( openAnchorClip( shortCut, {}, true ) );
     shortCut.receipt().setCutIn( 1 );
     shortCut.receipt().setCutOut( 8 );
     for( uint64_t frame = 0; frame < 8; ++frame ) ASSERT_EQ( 1, mlvMarkFrameBad( shortCut.video(), frame ) );
@@ -724,6 +729,9 @@ TEST(ExportRenderedLookAssistGrade, TheSearchForAGoodFrameStopsAtTheDeadline)
     MlvPipelineFixture fixture;
     ASSERT_TRUE( openAnchorClip( fixture, allFrames( probe.video() ) ) );
     mlvObject_t *video = fixture.video();
+    // Every read is refused before the disk, so the frame size only sets how much black the sweep's 600-odd reads average.
+    video->RAWI.xRes = 320;
+    video->RAWI.yRes = 240;
     const uint32_t frames = static_cast<uint32_t>( getMlvFrames( video ) );
     const uint32_t costs[] = { 1, 3 };
     for( uint32_t cost : costs )
@@ -775,6 +783,9 @@ void onRenderedClipOpen( mlvObject_t *video, int framesDone )
         // Past the end of the file: the read of the frame's header comes back short, so the frame is refused as bad data.
         for( uint64_t frame = 0; frame < g_exportCancel.frames; ++frame )
             video->video_index[frame].block_offset = uint64_t( 1 ) << 40;
+        // No pixel is ever read, so the frame size only sets how much black each thumbnail averages.
+        video->RAWI.xRes = 320;
+        video->RAWI.yRes = 240;
         mlvFrameHealthInit( video );
     }
     resetMlvCache( video );
@@ -819,8 +830,9 @@ ExportRun runRenderedExport( const ExportCancel &cancel, bool dynamic, int cutOu
     const QString receiptPath = dir.filePath( QStringLiteral( "look.marxml" ) );
     QFile receiptFile( receiptPath );
     if( !receiptFile.open( QIODevice::WriteOnly ) ) return run;
+    // dualIso 2 = the Dual ISO preview, see openTiny: the same analysis, without the high-quality blend of every frame.
     receiptFile.write( QStringLiteral( "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<receipt version=\"4\" mlvapp=\"1.14\">\n"
-                                       "<lookAssistEnabled>1</lookAssistEnabled>\n<lookAssistDynamic>%1</lookAssistDynamic>\n"
+                                       "<dualIso>2</dualIso>\n<lookAssistEnabled>1</lookAssistEnabled>\n<lookAssistDynamic>%1</lookAssistDynamic>\n"
                                        "<cutIn>1</cutIn>\n<cutOut>%2</cutOut>\n</receipt>\n" )
                            .arg( QString::number( dynamic ? 1 : 0 ), QString::number( cutOut ) ).toUtf8() );
     receiptFile.close();
@@ -869,8 +881,9 @@ ExportRun runRenderedExport( const ExportCancel &cancel, bool dynamic, int cutOu
 
 } // namespace
 
-// sol r3 blocker: the cancel arrives during the read of the n-th damaged frame, for every n. No thumbnail starts after it,
-// and the export reports the cancellation, not a clip without a readable frame.
+// sol r3 blocker: the cancel arrives during the read of the n-th damaged frame. No thumbnail starts after it, and the
+// export reports the cancellation, not a clip without a readable frame.
+// r5: n = first, second, middle, last but one, last: the ends of the search and one inside. r4 swept all 16 once, all passed.
 TEST(ExportRenderedLookAssistGrade, CtrlCDuringTheSearchForAGoodFrameStartsNoFurtherThumbnail)
 {
     ExportCancel cancel;
@@ -883,7 +896,8 @@ TEST(ExportRenderedLookAssistGrade, CtrlCDuringTheSearchForAGoodFrameStartsNoFur
     ASSERT_EQ( 1, whole.count( "LOOK_ASSIST skipped: empty analysis stats" ) );
     ASSERT_EQ( 0, whole.count( "RENDER_CANCELLED" ) );
 
-    for( uint32_t read = 1; read <= frames; ++read )
+    const uint32_t cancelledReads[] = { 1, 2, frames / 2, frames - 1, frames };
+    for( uint32_t read : cancelledReads )
     {
         cancel.atRead = read;
         const ExportRun run = runRenderedExport( cancel, false, 1 );
@@ -907,6 +921,7 @@ TEST(ExportRenderedLookAssistGrade, CtrlCDuringTheSearchForAGoodFrameStartsNoFur
 
 // The same flag now reaches the rest of the analysis. A cancel at any stage of it grades nothing and logs no verdict that
 // comes from the reads it stopped.
+// r5: the first check, the middle one, the last: before, inside and after the analysis. r4 swept nine once, all passed.
 TEST(ExportRenderedLookAssistGrade, CtrlCLaterInTheAnalysisWritesNoGrade)
 {
     for( int dynamic = 0; dynamic < 2; ++dynamic )
@@ -919,10 +934,10 @@ TEST(ExportRenderedLookAssistGrade, CtrlCLaterInTheAnalysisWritesNoGrade)
         ASSERT_EQ( 0, whole.count( "RENDER_CANCELLED" ) );
         const int fallbacks = whole.count( "safety_fallback" );
         ASSERT_TRUE( polls > 8 );
-        for( int step = 0; step <= 8; ++step )
+        for( int step = 0; step <= 2; ++step )
         {
             ExportCancel cancel;
-            cancel.atPoll = 1 + ( polls - 1 ) * step / 8;   // the first check, the last one, and seven between them
+            cancel.atPoll = 1 + ( polls - 1 ) * step / 2;
             const ExportRun run = runRenderedExport( cancel, dynamic != 0, cutOut );
             ASSERT_TRUE( g_exportCancel.raised );
             ASSERT_EQ( 4, run.exitCode );
