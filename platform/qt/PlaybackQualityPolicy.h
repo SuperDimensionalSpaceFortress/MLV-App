@@ -939,7 +939,8 @@ struct PlaybackQualityCpuAutoScaleController
     static constexpr int kWarmupFrames = 4;
     static constexpr int kUpgradeCooldownFrames = 48;
     static constexpr int kUpgradeProbationFrames = 48;
-    static constexpr int kMaxUpgradeCooldownFrames = 384;
+    /* About 8.5 minutes at 24 fps: an overload that keeps coming back settles. */
+    static constexpr int kMaxUpgradeCooldownFrames = 12288;
 
     void reset( int initialScale = 2 )
     {
@@ -983,7 +984,10 @@ struct PlaybackQualityCpuAutoScaleController
         {
             m_workWindow.pop_front();
         }
-        if ( presentIntervalMs > 0.0 && presentIntervalMs <= 500.0 )
+        /* A gap longer than 500 ms and than four frames is a pause, not a late frame.
+         * Only a clip below 8 fps has four frames longer than 500 ms. */
+        if ( presentIntervalMs > 0.0
+          && ( presentIntervalMs <= 500.0 || presentIntervalMs <= budgetMs * 4.0 ) )
         {
             m_presentWindow.push_back( presentIntervalMs );
             if ( m_presentWindow.size() > kUpgradeWindow )
@@ -1091,10 +1095,12 @@ inline double playbackCpuAutoScaleBudgetMs( double playbackFps )
 }
 
 /* True when the CPU auto-scale controller, and not the Auto sampler, sets the
- * active playback scale: playing without CUDA recon on an automatic scale, in
- * every quality mode. Automatic is MLVAPP_PLAYBACK_SCALE_FACTOR=auto (-1), or no
- * env scale (0) with the GUI scale on Auto (0). The policy keeps the scales that
- * it pins at x8, and an Auto diagnostic keeps the scale that it forces. */
+ * active playback scale: playing without GPU recon on an automatic scale, in
+ * every quality mode. GPU recon is there when it is usable and requested: with
+ * MLVAPP_GPU_PLAYBACK_RECON=0 a usable backend is not used. Automatic is
+ * MLVAPP_PLAYBACK_SCALE_FACTOR=auto (-1), or no env scale (0) with the GUI scale
+ * on Auto (0). The policy keeps the scales that it pins at x8, and an Auto
+ * diagnostic keeps the scale that it forces. */
 inline bool playbackCpuAutoScaleControllerOwnsScale( bool playing,
                                                      bool cudaReconUsable,
                                                      bool reconRequested,
@@ -1105,11 +1111,10 @@ inline bool playbackCpuAutoScaleControllerOwnsScale( bool playing,
                                                      bool autoDiagnosticActive )
 {
     (void)qualityMode; /* no quality mode is an exception */
-    (void)reconRequested;
     const bool automaticScale =
         envScaleOverride == -1 || ( envScaleOverride == 0 && guiScaleOverride == 0 );
     return playing
-        && !cudaReconUsable
+        && !( cudaReconUsable && reconRequested )
         && automaticScale
         && !policyPinsX8
         && !autoDiagnosticActive;
@@ -1133,14 +1138,17 @@ inline PlaybackQualityAutoSampler::Decision playbackAutoDecisionForScaleOwner(
 }
 
 /* The active scale after a reset of the Auto run state. The controller starts
- * again from the seeded scale. */
+ * again from the seeded scale, unless it keeps its scale: then its limit and its
+ * wait stay too. */
 inline int playbackScaleAfterAutoRunReset( PlaybackQualityCpuAutoScaleController & controller,
                                            int activeScale,
                                            int seededScale,
                                            bool controllerKeepsScale )
 {
-    (void)activeScale;
-    (void)controllerKeepsScale;
+    if ( controllerKeepsScale )
+    {
+        return activeScale;
+    }
     controller.reset( seededScale );
     return seededScale;
 }

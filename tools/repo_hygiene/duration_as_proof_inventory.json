@@ -486,12 +486,12 @@
     },
     {
       "path": "platform/qt/PlaybackQualityPolicy.h",
-      "anchor": "if ( presentIntervalMs > 0.0 && presentIntervalMs <= 500.0 )",
+      "anchor": "if ( presentIntervalMs > 0.0",
       "class": "value_fallback_select",
       "clock": "other",
-      "justification": "PlaybackQualityCpuAutoScaleController::recordFrame() filters out non-positive or >500ms pause/seek gaps from the rolling present-interval window.",
+      "justification": "PlaybackQualityCpuAutoScaleController::recordFrameAndDecide() filters non-positive intervals and pause/seek gaps (longer than 500 ms and than four frame budgets) out of the rolling present-interval window.",
       "lines": [
-        969
+        989
       ]
     },
     {

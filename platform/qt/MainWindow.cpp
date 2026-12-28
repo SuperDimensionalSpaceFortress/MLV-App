@@ -30958,7 +30958,10 @@ void MainWindow::resetPlaybackQualityAutoRunState( bool controllerKeepsScale )
     m_playbackQualitySampler.reset();
     m_playbackQualityActiveScale = playbackScaleAfterAutoRunReset(
         m_cpuAutoScaleController, activeScale, m_playbackQualityActiveScale, controllerKeepsScale );
-    m_cpuAutoScaleLastPresentTime = 0.0;
+    if( !controllerKeepsScale )
+    {
+        m_cpuAutoScaleLastPresentTime = 0.0;
+    }
     m_playbackQualityAutoCapabilityTracker.reset();
     m_playbackQualityAutoDecisionBudgetMs =
         1000.0 / static_cast<double>( m_playbackAutoTargetFps > 0
@@ -31164,7 +31167,8 @@ void MainWindow::applyPlaybackAutoTargetFps( int targetFps, bool persist )
         targetFps = 30;
     }
     m_playbackAutoTargetFps = targetFps;
-    resetPlaybackQualityAutoRunState();
+    /* The target is the sampler's. A scale that the CPU controller owns stays. */
+    resetPlaybackQualityAutoRunState( cpuAutoScaleControllerOwnsScale() );
     if ( ui->actionPlaybackAutoTarget24 )
         ui->actionPlaybackAutoTarget24->setChecked( targetFps == 24 );
     if ( ui->actionPlaybackAutoTarget30 )
