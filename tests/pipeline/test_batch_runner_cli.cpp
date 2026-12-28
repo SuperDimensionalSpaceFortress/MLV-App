@@ -4279,7 +4279,12 @@ TEST(BatchRunnerCli, ARawFloatReadWithoutAFrameSaysSo)
         return std::make_pair(blank ? 1 : 0, mlvLastFrameRenderFailed());
     };
     ASSERT_TRUE(read(0) == std::make_pair(0, 0));
-    ASSERT_TRUE(read(getMlvFrames(fixture.video())) == std::make_pair(1, 1)); /* past the clip: no such frame, and none known bad */
+    /* No picture has 0 bits per pixel: the read is refused before the frame's data, and the frame is not marked bad for it. */
+    const auto bitsOfTheClip = fixture.video()->RAWI.raw_info.bits_per_pixel;
+    fixture.video()->RAWI.raw_info.bits_per_pixel = 0;
+    const std::pair<int, int> refused = read(1);
+    fixture.video()->RAWI.raw_info.bits_per_pixel = bitsOfTheClip;
+    ASSERT_TRUE(refused == std::make_pair(1, 1));
     ASSERT_TRUE(read(1) == std::make_pair(0, 0));
     ASSERT_EQ(1, mlvMarkFrameBad(fixture.video(), 2));
     ASSERT_TRUE(read(2) == std::make_pair(1, 0));
