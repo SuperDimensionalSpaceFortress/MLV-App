@@ -166,6 +166,10 @@ void Curves::setConfiguration(QString config)
     // A text without a usable curve becomes the default curve here and loads
     // like any other: a return kept the curve of the clip before.
     ReceiptSettings::usableGradation( config );
+    // The engine keeps its table when it finds no memory for a new one. The straight line needs none, so it goes in
+    // first, and a default that fails leaves it instead of the curve of the clip before. An empty element of a receipt
+    // is loaded as this same text.
+    if( config == ReceiptSettings().gradationCurve() ) resetLines();
     for( int i = 0; i < 4; i++ )
     {
         QVector<QPointF> *line;
