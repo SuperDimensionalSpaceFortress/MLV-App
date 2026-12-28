@@ -736,7 +736,6 @@ int processingGetGamutCount(void)
 processing_buffer_t * new_image_buffer()
 {
     processing_buffer_t * buffer = (processing_buffer_t *)calloc(sizeof(processing_buffer_t),1);
-    buffer->image = NULL;
     return buffer;
 }
 void buffer_set_size(processing_buffer_t * buffer, int width, int height)
@@ -756,6 +755,7 @@ uint16_t * get_buffer(processing_buffer_t * buffer)
 }
 void free_image_buffer(processing_buffer_t * buffer)
 {
+    if (!buffer) return;
     if (buffer->image != NULL) free(buffer->image);
     free(buffer);
 }
@@ -1105,9 +1105,12 @@ static processingObject_t * alloc_processing_object_buffers(void)
 {
     processingObject_t * processing = calloc( 1, sizeof(processingObject_t) );
 
+    if (!processing) return NULL;
     processing->filter = initFilterObject();
+    if (!processing->filter) goto failed;
 
     processing->lut = init_lut();
+    if (!processing->lut) goto failed;
     processing->lut_on = 0;
 
     /* For precalculated matrix values */
@@ -1115,6 +1118,7 @@ static processingObject_t * alloc_processing_object_buffers(void)
     {
         processing->pre_calc_matrix[i] = malloc( 65536 * sizeof(int32_t) );
         processing->pre_calc_matrix_gradient[i] = malloc( 65536 * sizeof(int32_t) );
+        if (!processing->pre_calc_matrix[i] || !processing->pre_calc_matrix_gradient[i]) goto failed;
     }
 
     /* A nothing matrix */
@@ -1130,9 +1134,15 @@ static processingObject_t * alloc_processing_object_buffers(void)
     processing->shadows_highlights.blur_image = new_image_buffer();
     processing->shadows_highlights.blur_image_half_in = new_image_buffer();
     processing->shadows_highlights.blur_image_half_out = new_image_buffer();
+    if (!processing->shadows_highlights.blur_image ||
+        !processing->shadows_highlights.blur_image_half_in ||
+        !processing->shadows_highlights.blur_image_half_out) goto failed;
     buffer_set_size(processing->shadows_highlights.blur_image, 2, 2); /* Fix craxh */
     buffer_set_size(processing->shadows_highlights.blur_image_half_in, 2, 2);
     buffer_set_size(processing->shadows_highlights.blur_image_half_out, 2, 2);
+    if (!processing->shadows_highlights.blur_image->image ||
+        !processing->shadows_highlights.blur_image_half_in->image ||
+        !processing->shadows_highlights.blur_image_half_out->image) goto failed;
     processing->shadows_highlights.blur_generation = 0;
 
     double rgb_to_YCbCr[7] = {  0.299000,  0.587000,  0.114000,
@@ -1145,6 +1155,7 @@ static processingObject_t * alloc_processing_object_buffers(void)
     for (int i = 0; i < 7; ++i)
     {
         processing->cs_zone.pre_calc_rgb_to_YCbCr[i] = malloc( 65536 * sizeof(int32_t) );
+        if (!processing->cs_zone.pre_calc_rgb_to_YCbCr[i]) goto failed;
         for (int j = 0; j < 65536; ++j)
         {
             processing->cs_zone.pre_calc_rgb_to_YCbCr[i][j] = (double)j * rgb_to_YCbCr[i];
@@ -1153,6 +1164,7 @@ static processingObject_t * alloc_processing_object_buffers(void)
     for (int i = 0; i < 4; ++i)
     {
         processing->cs_zone.pre_calc_YCbCr_to_rgb[i] = malloc( 65536 * sizeof(int32_t) );
+        if (!processing->cs_zone.pre_calc_YCbCr_to_rgb[i]) goto failed;
         for (int j = 0; j < 65536; ++j)
         {
             processing->cs_zone.pre_calc_YCbCr_to_rgb[i][j] = (double)(j-32768) * YCbCr_to_rgb[i];
@@ -1167,6 +1179,11 @@ static processingObject_t * alloc_processing_object_buffers(void)
     processing->x_variable.context = 0;
 
     return processing;
+
+failed:
+    // The root is zero-filled. The normal destructor tolerates partial ownership.
+    freeProcessingObject(processing);
+    return NULL;
 }
 
 
@@ -1174,6 +1191,7 @@ processingObject_t * initProcessingObject()
 {
     __atomic_fetch_add(&g_processing_full_init_count, 1, __ATOMIC_RELAXED);
     processingObject_t * processing = alloc_processing_object_buffers();
+    if (!processing) return NULL;
 
     processing->exr_mode = 0;
     processing->AgX = 1;
@@ -5887,6 +5905,7 @@ void processingSetTransformation(processingObject_t * processing, int transforma
 /* Decomissions a processing object completely(I hope) */
 void freeProcessingObject(processingObject_t * processing)
 {
+    if (!processing) return;
     if(processing->gradient_mask) free(processing->gradient_mask);
     if(processing->vignette_mask) free(processing->vignette_mask);
     if(processing->sharpen_mask_gray) free(processing->sharpen_mask_gray);

@@ -1323,6 +1323,27 @@ struct LookAssistPostSafetyInput
     LookAssistFlavor flavor = LookAssistFlavor::Classic;
 };
 
+// A clock is only corroborating evidence. Require a short exposure, a Dual ISO floor
+// and a lit picture before overriding a night classification with a missing aperture.
+bool hasRecoverableFloorSignal( const LookAssistStats &raw, const LookAssistStats &meter );
+bool lookAssistManualDaytimeCandidate( const LookAssistStats &raw, int captureHour );
+bool lookAssistDaytimeMixedLight( const LookAssistStats &raw, const LookAssistStats &meter,
+                                  const LookAssistRenderedPicture &picture );
+LookAssistScene lookAssistResolveNightWithDaylightPatch(
+    LookAssistStats &raw, const LookAssistStats &meter,
+    const LookAssistWhiteBalanceResolution &wb, const LookAssistStats &post );
+
+// Called only after reverting the entire rejected grade. Probe the restored grade
+// at bounded exposure settings, leaving raw levels, WB and the dynamic curve alone.
+bool lookAssistFloorBalanceImproves( const LookAssistStats &before, const LookAssistStats &after,
+                                     int minSamples, int temperature );
+bool lookAssistFloorToneImproves( const LookAssistStats &before, const LookAssistStats &after,
+                                   int minSamples, int temperature );
+int lookAssistRecoverFloorExposure( const LookAssistStats &raw, const LookAssistStats &meter,
+                                    const LookAssistPostSafetyInput &input, const QString &warning,
+                                    int baseline, int minSamples,
+                                    const std::function<bool( int, LookAssistStats * )> &render );
+
 struct LookAssistPostSafetyDecision
 {
     QString warning = QStringLiteral("none");

@@ -1186,7 +1186,7 @@ TEST(PlaybackInfoLabel, R13B1CachedDirect8FrameReplaysRouteZeroNotAnOlderProxy)
     // (2) the direct-8 render clears it in its scale-1 branch, before the full-resolution debayer (the prefetch worker stores
     // its own thread's tag after calling it, so the entry reset alone would not cover the worker)
     const QString direct = definitionBody(engine, QStringLiteral("static int mlv_render_processed_frame8_direct_with_processing(mlvObject_t * video,"));
-    const int scale1At = direct.indexOf(QStringLiteral("get_mlv_raw_frame_debayered(video,"));
+    const int scale1At = direct.indexOf(QStringLiteral("get_mlv_raw_frame_debayered_with_status(video,"));
     ASSERT_TRUE(scale1At >= 0);
     const int elseAt = direct.lastIndexOf(QStringLiteral("else\n    {"), scale1At);
     ASSERT_TRUE(elseAt >= 0);

@@ -23,6 +23,7 @@ public:
     void setExportDir( QString dir );
     void setMlvFileNames( QStringList mlvFileNames );
     void setNextScriptInputTiff(float fps , QString folderName);
+    void resetNextScriptInputTiff( void ) { m_isTiff = false; } //RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: for a batch that ran no script
     QString postExportScriptName( void );
     uint16_t postExportScriptIndex( void );
     void executePostExportScript( void );

@@ -105,9 +105,13 @@ class RawLevelsSourcePins(unittest.TestCase):
     def test_apply_to_mlv_resolves_right_after_the_sanitizer(self):
         body = _function_body(_read("src", "batch", "ReceiptApplier.cpp"), "void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,")
         sanitizer = body.index("receiptSanitizeClipLocalDualIsoState( receipt, mlvObject );")
-        resolver = body.index("rawlevels::resolveReceiptRawLevels( receipt, mlvObject, *rawLevels )")
+        reader = body.index("read = rawlevels::defaultReader( mlvObject )")
+        guard = body.index("return !expired() && read( frame, pixels );", reader)
+        resolver = body.index("rawlevels::resolveReceiptRawLevels( receipt, mlvObject, *rawLevels, reader )")
         levels = body.index("/* ---- Raw black / white levels ----")
-        self.assertLess(sanitizer, resolver)
+        self.assertLess(sanitizer, reader)
+        self.assertLess(reader, guard)
+        self.assertLess(guard, resolver)
         self.assertLess(resolver, levels)
         self.assertIn('"[BATCH] RAW_LEVELS %1\\n"', body)
 
