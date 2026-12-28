@@ -12828,4 +12828,17 @@ TEST(LookAssistScene, EttrSkyProtectedGateHandlesUnderexposedSkyWithoutRegressin
     ASSERT_FALSE( lookAssistIsEttrSkyProtectedScene( LookAssistScene::Shade, ettr, nullptr, true, false, false ) );
     ASSERT_FALSE( lookAssistIsEttrSkyProtectedScene( LookAssistScene::Shade, ettr, nullptr, false, true, false ) );
     ASSERT_FALSE( lookAssistIsEttrSkyProtectedScene( LookAssistScene::Shade, ettr, nullptr, false, false, true ) );
+
+    // 6. Manual-lens bright daylight underexposed to protect highlights (ISO 100, ~1/2150s, ev100_bound=11.07,
+    //    display median=17, p95=60, p99=105, zero clipping) even when legacy scene fell through to Night.
+    LookAssistStats manualDayRaw = makeStats( 36.0, 39.0, 55.0, 0.0, 0.0, 0.0 );
+    manualDayRaw.hasSceneEv100Bound = true;
+    manualDayRaw.sceneEv100Bound = 11.07;
+    const LookAssistStats manualDayDisplay = makeStats( 17.0, 60.0, 105.0, 0.0, 0.0, 0.0 );
+    ASSERT_TRUE( lookAssistIsEttrSkyProtectedScene( LookAssistScene::Night, manualDayRaw, &manualDayDisplay ) );
+    ASSERT_TRUE( lookAssistComputeEttrSkyRecovery( LookAssistScene::Night, manualDayRaw, &manualDayDisplay ).applied );
+
+    // Same dark display WITHOUT daylight EV proof -> stays OFF (true night scene never triggers).
+    LookAssistStats trueNightRaw = makeStats( 36.0, 39.0, 55.0, 0.0, 0.0, 0.0 );
+    ASSERT_FALSE( lookAssistIsEttrSkyProtectedScene( LookAssistScene::Night, trueNightRaw, &manualDayDisplay ) );
 }

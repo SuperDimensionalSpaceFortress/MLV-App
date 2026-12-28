@@ -327,21 +327,32 @@ bool lookAssistIsEttrSkyProtectedScene( LookAssistScene scene,
                                         bool highKeyScene )
 {
     if( highKeyScene || floorLiftedNight || flatNoiseFloor ) return false;
-    if( scene == LookAssistScene::Night ) return false;
 
     const LookAssistStats &luma = ( displayStats && displayStats->median > 0.0 ) ? *displayStats : stats;
     if( !std::isfinite( luma.median ) || !std::isfinite( luma.p95 ) || !std::isfinite( luma.p99 ) )
         return false;
 
-    // Dark midtones (underexposed foreground / white buildings) paired with broad, bright, unclipped highlights.
-    if( luma.median <= 16.0 || luma.median > 72.0 ) return false;
-    if( luma.p95 < 140.0 || luma.p99 < 190.0 || luma.p99 > 245.0 ) return false;
-    if( luma.p95 - luma.median < 80.0 ) return false;
-
     // Never push already-clipping highlights or severe channel clipping.
     if( stats.clipHigh > 0.002 || luma.clipHigh > 0.002 ) return false;
     if( stats.aboveVideoWhite > 0.002 || luma.aboveVideoWhite > 0.002 ) return false;
     if( stats.channelClipHigh > 0.005 || luma.channelClipHigh > 0.005 ) return false;
+
+    // Case A: Proven daylight lower bound on a manual lens (aperture=0, e.g., ISO 100, 1/2150 s => ev100_bound >= 10)
+    // intentionally underexposed to protect highlights, even if legacy classification fell through to Night.
+    const bool provenDaylightUnderexposed =
+        ( ( stats.hasSceneEv100 && stats.sceneEv100 >= 11.0 )
+       || ( stats.hasSceneEv100Bound && stats.sceneEv100Bound >= 10.0 ) )
+        && luma.median >= 8.0 && luma.median <= 40.0
+        && luma.p99 >= 75.0 && luma.p99 <= 245.0
+        && ( luma.p99 - luma.median ) >= 60.0;
+    if( provenDaylightUnderexposed )
+        return true;
+
+    // Case B: Non-night dark midtones paired with broad, bright, unclipped highlights (sky / white facades).
+    if( scene == LookAssistScene::Night ) return false;
+    if( luma.median <= 16.0 || luma.median > 72.0 ) return false;
+    if( luma.p95 < 140.0 || luma.p99 < 190.0 || luma.p99 > 245.0 ) return false;
+    if( luma.p95 - luma.median < 80.0 ) return false;
 
     return true;
 }
