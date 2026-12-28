@@ -343,9 +343,9 @@ bool lookAssistIsEttrSkyProtectedScene( LookAssistScene scene,
     const bool provenDaylightUnderexposed =
         ( ( stats.hasSceneEv100 && stats.sceneEv100 >= 11.0 )
        || ( stats.hasSceneEv100Bound && stats.sceneEv100Bound >= 10.0 ) )
-        && luma.median >= 6.0 && luma.median <= 40.0
-        && luma.p99 >= 60.0 && luma.p99 <= 245.0
-        && ( luma.p99 - luma.median ) >= 50.0;
+        && luma.median >= 3.0 && luma.median <= 40.0
+        && luma.p99 >= 48.0 && luma.p99 <= 245.0
+        && ( luma.p99 - luma.median ) >= 40.0;
     if( provenDaylightUnderexposed )
         return true;
 
