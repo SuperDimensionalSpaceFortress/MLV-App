@@ -21,6 +21,7 @@
 #include "ExportReceiptClone.h"
 #include "LookAssistLifecyclePolicy.h"
 #include <QScopedValueRollback>
+#include <QScopeGuard>
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/LookAssistRecoveryModel.h"
 #include "../../src/batch/RawLevelsValidator.h"
@@ -2376,6 +2377,14 @@ static QString mlvAppUpdateReleasesUrl()
     return QStringLiteral("https://api.github.com/repos/ilia3101/MLV-App/releases");
 }
 
+// The day is the one on which the answer arrived: a dialog can hold its result back past midnight.
+static void recordUpdateCheck( const QDate &day )
+{
+    auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
+    if( StartupUpdateCheck::recordsDay( day, set.value( "lastUpdateCheck" ).toString(), QDate::currentDate() ) )
+        set.setValue( "lastUpdateCheck", day.toString() );
+}
+
 #define FACTOR_DS       22.5
 #define FACTOR_LS       11.2
 #define FACTOR_LIGHTEN  0.6
@@ -3207,7 +3216,8 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     QString date = set.value( "lastUpdateCheck", QString( "" ) ).toString();
     if( ui->actionAutoCheckForUpdates->isChecked() && date != QDate::currentDate().toString() )
     {
-        QTimer::singleShot( 1000, this, SLOT( updateCheck() ) );
+        m_startupCheck.schedule();
+        armStartupUpdateCheck();
     }
 
     //Temp invisible
@@ -3238,6 +3248,11 @@ MainWindow::~MainWindow()
     // HFR-NATIVE-M16-1457-GUI-PRESENT-CADENCE-1 r2: join the due wake's wait thread and drop its window and native
     // filter first, while every object its callback touches is still alive
     m_playbackDueWake.reset();
+    if( m_pUpdateChecker )
+    {
+        m_pUpdateChecker->cancel();
+        m_pUpdateChecker = nullptr;
+    }
     // LOOK-ASSIST-DYNAMIC-1: stop and join the dynamic Look Assist sampler before tearing down MainWindow/receipts.
     m_dynamicLookAssistSampler.stopAndJoin();
     m_sessionThumbnailLookAssistWorker.shutdown();
@@ -4320,6 +4335,9 @@ void MainWindow::openMlvSet( QStringList list )
 //App shall close -> hammer method, we shot on the main class... for making the app close and killing everything in background
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    // The stop of an audio clip below runs the event loop: no prompt that comes by itself opens over the close.
+    const ClosingHold closing( m_closing, *event );
+
     // Close frees the clip, and that waits on the analysis's barrier borrower. A window-system close stays queued through
     // the pump, but qApp->quit() sends this event directly (Qt 6), so the event is held here on either path.
     if( m_lookAssistPump.sessionOpen() )
@@ -9809,6 +9827,8 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     std::vector<uint16_t> guiFrame( (size_t)width * (size_t)height * 3u );
     const QString guiRawBefore = ReceiptApplier::rawFingerprint( m_pMlvObject );
     getMlvProcessedFrame16( m_pMlvObject, frameIndex, guiFrame.data(), cores );
+    /* RENDER-DEBAYER-FAILURE-BLACK-FRAME-1 (adversary 8ce50938 A4): two failed renders are equal black frames, not parity. */
+    bool renderFailed = mlvLastFrameRenderFailed() != 0;
     const bool guiDecoded = !mlvLastRenderDecodeFailed()
         && ReceiptApplier::matchesDarkFrame( guiReceipt, m_pMlvObject );
     const QString guiRaw = ReceiptApplier::rawFingerprint( m_pMlvObject );
@@ -9842,6 +9862,7 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     const bool sameGeometry = (int)getMlvWidth( video ) == width && (int)getMlvHeight( video ) == height;
     const QString headlessRawBefore = ReceiptApplier::rawFingerprint( video );
     if( sameGeometry ) getMlvProcessedFrame16( video, frameIndex, headlessFrame.data(), cores );
+    if( sameGeometry && mlvLastFrameRenderFailed() ) renderFailed = true;
     const bool headlessDecoded = sameGeometry && !mlvLastRenderDecodeFailed()
         && ReceiptApplier::matchesDarkFrame( headlessReceipt, video );
     const QString headlessRaw = ReceiptApplier::rawFingerprint( video );
@@ -9874,7 +9895,8 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     // A pair of entirely black buffers cannot establish a successful decode.
     bool pass = ( !evidenceMode || ( !guiSource.isEmpty() && guiSource == headlessSource
                          && !guiGradation.isEmpty() && guiGradation == headlessGradation ) )
-                   && guiDecoded && headlessDecoded && sameGeometry && hasSignal && mismatched == 0 && grade.unsupported.isEmpty();
+                   && guiDecoded && headlessDecoded && sameGeometry && hasSignal && mismatched == 0 && grade.unsupported.isEmpty()
+                   && !renderFailed;
 
     QJsonObject report;
     report.insert( QStringLiteral("schema"), QStringLiteral("mlvapp.receipt-parity/1") );
@@ -9911,14 +9933,18 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
             ReceiptApplier::ScopedDynamicExportOverride overrideGrade( true, m_pProcessingObject );
             resetMlvCachedFrame( m_pMlvObject );
             getMlvProcessedFrame16( m_pMlvObject, frameIndex, guiFrame.data(), cores );
+            if( mlvLastFrameRenderFailed() ) renderFailed = true;
             exportDecoded = !mlvLastRenderDecodeFailed();
         }
         report.insert( QStringLiteral("dynamicExport"), dynamicExport );
         const QString exportDigest = exportDecoded
             ? ReceiptApplier::frameDigest( guiFrame.data(), guiFrame.size() ) : QString();
-        pass = pass && exportDecoded && !exportDigest.isEmpty();
+        pass = pass && exportDecoded && !exportDigest.isEmpty() && !renderFailed;
         report.insert( QStringLiteral("exportRgbSha256"), exportDigest );
     }
+    /* After the last render, so that a failure in any of the three is reported, and once. */
+    if( renderFailed ) err << "[PARITY] ERROR: frame " << frameIndex << " could not be rendered (out of memory?)\n";
+    report.insert( QStringLiteral("renderFailed"), renderFailed );
     report.insert( QStringLiteral("guiRawBefore"), guiRawBefore );
     report.insert( QStringLiteral("headlessRawBefore"), headlessRawBefore );
     report.insert( QStringLiteral("guiRaw"), guiRaw );
@@ -17588,6 +17614,7 @@ void MainWindow::startExportPipe(QString fileName)
 
         export_process::StreamingPipeline stabPipeline;
         bool stabWriteFailed = false;
+        qint64 stabRenderFailedFrame = -1; //RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: 0-based, -1 = every render worked
         if( !stabPipeline.start( stabStages ) )
         {
             QMessageBox::critical( this, tr( "File export failed" ), tr( "Could not export with ffmpeg." ) );
@@ -17641,8 +17668,10 @@ void MainWindow::startExportPipe(QString fileName)
                         ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                             stabDynamicActive, m_pProcessingObject );
                         getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                        if( mlvLastFrameRenderFailed() ) stabRenderFailedFrame = i;
                     }
                     m_pRenderThread->unlock();
+                    if( stabRenderFailedFrame >= 0 ) { stabWriteFailed = true; break; }
 
                     avir_scale_thread_pool scaling_pool;
                     avir::CImageResizerVars vars; vars.ThreadPool = &scaling_pool;
@@ -17675,8 +17704,10 @@ void MainWindow::startExportPipe(QString fileName)
                         ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                             stabDynamicActive, m_pProcessingObject );
                         getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                        if( mlvLastFrameRenderFailed() ) stabRenderFailedFrame = i;
                     }
                     m_pRenderThread->unlock();
+                    if( stabRenderFailedFrame >= 0 ) { stabWriteFailed = true; break; }
 
                     //Write to pipe
                     if( !stabPipeline.writeAll(
@@ -17713,10 +17744,14 @@ void MainWindow::startExportPipe(QString fileName)
             if( !stabFinished && !m_exportAbortPressed )
             {
                 staberr = true;
+                if( stabRenderFailedFrame >= 0 ) m_exportRenderFailed = true;
                 QMessageBox::critical(
                     this, tr( "File export failed" ),
-                    tr( "FFmpeg closed unexpectedly during stabilization.\n\nFile %1 was not exported completely.\n\nFFmpeg diagnostics:\n%2" )
-                        .arg( fileName, stabPipeline.diagnostics().trimmed() ) );
+                    stabRenderFailedFrame >= 0
+                        ? tr( "Frame %1 could not be rendered (out of memory?). File %2 was not exported completely." )
+                              .arg( QString::number( stabRenderFailedFrame + 1 ), fileName )
+                        : tr( "FFmpeg closed unexpectedly during stabilization.\n\nFile %1 was not exported completely.\n\nFFmpeg diagnostics:\n%2" )
+                              .arg( fileName, stabPipeline.diagnostics().trimmed() ) );
             }
             free( imgBufferScaled );
             free( imgBuffer );
@@ -18215,6 +18250,7 @@ void MainWindow::startExportPipe(QString fileName)
         exportStages << finalInvocation;
         bool processStarted = false;
         bool streamWriteFailed = false;
+        qint64 streamRenderFailedFrame = -1; //RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: 0-based, -1 = every render worked
         processStarted = exportPipeline.start( exportStages );
         if( !processStarted )
         {
@@ -18274,8 +18310,10 @@ void MainWindow::startExportPipe(QString fileName)
                         ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                             pipeDynamicActive, m_pProcessingObject );
                         getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                        if( mlvLastFrameRenderFailed() ) streamRenderFailedFrame = i;
                     }
                     m_pRenderThread->unlock();
+                    if( streamRenderFailedFrame >= 0 ) { streamWriteFailed = true; break; }
 
                     avir_scale_thread_pool scaling_pool;
                     avir::CImageResizerVars vars; vars.ThreadPool = &scaling_pool;
@@ -18305,8 +18343,10 @@ void MainWindow::startExportPipe(QString fileName)
                         ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                             pipeDynamicActive, m_pProcessingObject );
                         getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                        if( mlvLastFrameRenderFailed() ) streamRenderFailedFrame = i;
                     }
                     m_pRenderThread->unlock();
+                    if( streamRenderFailedFrame >= 0 ) { streamWriteFailed = true; break; }
 
                     //Write to pipe
                     if( !writeFrame( imgBuffer, frameSize ) ) streamWriteFailed = true;
@@ -18359,14 +18399,18 @@ void MainWindow::startExportPipe(QString fileName)
             if( !processFinished && !m_exportAbortPressed )
             {
                 const QString diagnostics = exportPipeline.diagnostics().trimmed();
+                if( streamRenderFailedFrame >= 0 ) m_exportRenderFailed = true;
                 QMessageBox::critical(
                     this,
                     tr( "File export failed" ),
-                    tr( "FFmpeg closed unexpectedly during export.\n\nFile %1 was not exported completely.%2" )
-                        .arg( fileName,
-                              diagnostics.isEmpty()
-                                  ? QString()
-                                  : tr( "\n\nFFmpeg diagnostics:\n%1" ).arg( diagnostics ) ) );
+                    streamRenderFailedFrame >= 0
+                        ? tr( "Frame %1 could not be rendered (out of memory?). File %2 was not exported completely." )
+                              .arg( QString::number( streamRenderFailedFrame + 1 ), fileName )
+                        : tr( "FFmpeg closed unexpectedly during export.\n\nFile %1 was not exported completely.%2" )
+                              .arg( fileName,
+                                    diagnostics.isEmpty()
+                                        ? QString()
+                                        : tr( "\n\nFFmpeg diagnostics:\n%1" ).arg( diagnostics ) ) );
             }
             free( imgBufferScaled );
             free( imgBuffer );
@@ -18812,6 +18856,7 @@ void MainWindow::startExportAVFoundation(QString fileName)
                m_exportQueue.first()->lookAssistKeyframes(), &avfDynamicCurve )
         && avfDynamicCurve.isDynamic();
     ReceiptApplier::DynamicLookAssistFrameState avfDynamicState;
+    qint64 avfRenderFailedFrame = -1; //RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: 0-based, -1 = every render worked
 
     //Encoder frames
     for( uint64_t frame = ( m_exportQueue.first()->cutIn() - 1 ); frame < m_exportQueue.first()->cutOut(); frame++ )
@@ -18828,7 +18873,9 @@ void MainWindow::startExportAVFoundation(QString fileName)
                 ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                     avfDynamicActive, m_pProcessingObject );
                 getMlvProcessedFrame8( m_pMlvObject, frame, m_pRawImage, QThread::idealThreadCount() );
+                if( mlvLastFrameRenderFailed() ) avfRenderFailedFrame = static_cast<qint64>( frame );
             }
+            if( avfRenderFailedFrame >= 0 ) break;
             if( scaled )
             {
                 avir_scale_thread_pool scaling_pool;
@@ -18855,7 +18902,9 @@ void MainWindow::startExportAVFoundation(QString fileName)
                 ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                     avfDynamicActive, m_pProcessingObject );
                 getMlvProcessedFrame16( m_pMlvObject, frame, imgBuffer, QThread::idealThreadCount() );
+                if( mlvLastFrameRenderFailed() ) avfRenderFailedFrame = static_cast<qint64>( frame );
             }
+            if( avfRenderFailedFrame >= 0 ) break;
             if( scaled )
             {
                 avir_scale_thread_pool scaling_pool;
@@ -18895,9 +18944,16 @@ void MainWindow::startExportAVFoundation(QString fileName)
     free( imgBuffer );
     endWritingVideoFile(encoder);
     freeAVEncoder(encoder);
+    if( avfRenderFailedFrame >= 0 )
+    {
+        m_exportRenderFailed = true;
+        QMessageBox::critical( this, tr( "File export failed" ),
+                               tr( "Frame %1 could not be rendered (out of memory?). File %2 was not exported completely." )
+                                   .arg( QString::number( avfRenderFailedFrame + 1 ), fileName ) );
+    }
 
     //Audio
-    if( m_audioExportEnabled && doesMlvHaveAudio( m_pMlvObject ) && !m_exportAbortPressed )
+    if( m_audioExportEnabled && doesMlvHaveAudio( m_pMlvObject ) && !m_exportAbortPressed && avfRenderFailedFrame < 0 )
     {
         QString wavFileName = QString( "%1.wav" ).arg( fileName.left( fileName.lastIndexOf( "." ) ) );
         writeMlvAudioToWaveCut( m_pMlvObject, wavFileName.toUtf8().data(), m_exportQueue.first()->cutIn(), m_exportQueue.first()->cutOut() );
@@ -18981,7 +19037,8 @@ ClipInformation *MainWindow::addFileToSession(QString fileName)
 
     //Update App
     listViewSessionUpdate();
-    qApp->processEvents();
+    // Held here and not by the callers: a FileOpen event imports without m_inOpeningProcess, and a nested import clears it.
+    pumpInsideWork( m_workPumping, []() { qApp->processEvents(); } );
     return clipInfo;
 }
 
@@ -28192,8 +28249,8 @@ void MainWindow::clearPresentationForClipOpen( const char *reason )
             m_pScene->setSceneRect( 0, 0, 10, 10 );
         }
         ui->graphicsView->viewport()->update();
-        qApp->processEvents( QEventLoop::ExcludeUserInputEvents
-                           | QEventLoop::ExcludeSocketNotifiers );
+        pumpInsideWork( m_workPumping, []() { qApp->processEvents( QEventLoop::ExcludeUserInputEvents
+                                                                 | QEventLoop::ExcludeSocketNotifiers ); } );
     }
 }
 
@@ -35001,6 +35058,8 @@ void MainWindow::exportHandler( void )
         //If not running save number of jobs
         numberOfJobs = m_exportQueue.size();
         m_exportAbortPressed = false;
+        m_exportRenderFailed = false;
+        m_pScripting->resetNextScriptInputTiff(); //a failed or aborted batch ran no script, which is what clears it otherwise
         jobNumber = 0;
         // r4 (adversary A3/A4): a new batch starts with a full retry budget, and no earlier batch's retry
         // timer drives it; the export holds a clip until its final reopen.
@@ -35218,7 +35277,13 @@ void MainWindow::exportHandler( void )
         resetExportOpenAbortRetries();
         m_exportInProgress = false;
 
-        if( !m_exportAbortPressed )
+        if( m_exportRenderFailed && !m_exportAbortPressed )
+        {
+            //RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a file of this batch is incomplete (already reported): no post-export script
+            if( ui->actionNotificationExportFinished->isChecked() )
+                QMessageBox::warning( this, tr( "Export" ), tr( "Not every file was exported completely." ) );
+        }
+        else if( !m_exportAbortPressed )
         {
             //Start export script when ready
             m_pScripting->executePostExportScript();
@@ -47277,32 +47342,100 @@ void MainWindow::on_lineEditDarkFrameFile_textChanged(const QString &arg1)
 //Check if there is an update availlable
 void MainWindow::on_actionCheckForUpdates_triggered( void )
 {
+    showUpdateDialog( Updater::ChangeLog(), QString() );
+}
+
+void MainWindow::showUpdateDialog( const Updater::ChangeLog &found, const QString &downloadUrl )
+{
+    if( m_startupCheck.dialogOpen() ) return;
+    // Cancel any in-flight automatic startup check so its completion cannot stack a second modal
+    // updater or focus-pixel prompt on top of the manual dialog.
+    if( m_pUpdateChecker )
+    {
+        Updater *checker = m_pUpdateChecker;
+        m_pUpdateChecker = nullptr;
+        checker->cancel();
+        checker->deleteLater();
+    }
+    m_startupCheck.dialogOpened();
     CUpdaterDialog dialog( this, mlvAppUpdateReleasesUrl(), GITVERSION, false );
+    dialog.setFinishedResult( found, downloadUrl );
     dialog.exec();
+    if( m_startupCheck.dialogClosed( dialog.checkSucceeded() ) ) recordUpdateCheck( dialog.answeredOn() );
 
-    auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
-    set.setValue( "lastUpdateCheck", QDate::currentDate().toString() );
+    // After a result that came by itself this check starts by itself too, so it waits like that result, and a manual check
+    // made meanwhile drops it.
+    const quint64 ticket = m_startupCheck.ticket();
+    if( found.empty() ) checkFocusPixelUpdate();
+    else m_promptGates.run( [this, ticket]() { if( ticket == m_startupCheck.ticket() ) checkFocusPixelUpdate(); } );
 
-    checkFocusPixelUpdate();
+    // The dialog superseded a startup check and did not answer in its place. After the focus-pixel prompt, so the two
+    // cannot come up over each other.
+    if( m_startupCheck.owed() ) armStartupUpdateCheck();
+}
+
+void MainWindow::armStartupUpdateCheck( void )
+{
+    const quint64 ticket = m_startupCheck.ticket();
+    QTimer::singleShot( 1000, this, [this, ticket]() {
+        if( m_startupCheck.mayRun( ticket ) ) updateCheck();
+    } );
+}
+
+// Whether a prompt that opens by itself would stop work that is running now: an export with its preparation and its final
+// reopen, an import or a session being opened, one clip being replaced by another, the close of the window, the MAPP run (it
+// disables the window), any dialog, menu or native file dialog, and any wait in an event loop of its own.
+bool MainWindow::automaticPromptWouldInterrupt( void ) const
+{
+    return m_exportInProgress || m_inOpeningProcess || m_workPumping || m_closing || !isEnabled()
+        || QApplication::activeModalWidget() || QApplication::activePopupWidget()
+        || QThread::currentThread()->loopLevel() > 1;
 }
 
 //Autocheck for updates told there is an update
 void MainWindow::updateCheck(void)
 {
-    // The startup timer can fire during a Look Assist analysis, and the check runs an event loop of its own.
-    if( m_lookAssistPump.pumping() )
+    // The preference is read again: it can be switched off between arming and running.
+    if( m_startupCheck.dialogOpen() || !ui->actionAutoCheckForUpdates->isChecked() )
     {
-        m_lookAssistPump.hold( [this]() { updateCheck(); } );
         return;
     }
 
-    Updater *pUpdater = new Updater(this, mlvAppUpdateReleasesUrl(), GITVERSION);
-    if( pUpdater->isUpdateAvailable() ) on_actionCheckForUpdates_triggered();
-    else checkFocusPixelUpdate();
-    delete pUpdater;
+    const quint64 ticket = m_startupCheck.ticket();
+    if( m_lookAssistPump.pumping() )
+    {
+        m_lookAssistPump.hold( [this, ticket]() {
+            if( m_startupCheck.mayRun( ticket ) ) updateCheck();
+        } );
+        return;
+    }
 
-    auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
-    set.setValue( "lastUpdateCheck", QDate::currentDate().toString() );
+    if( m_pUpdateChecker )
+    {
+        return;
+    }
+
+    m_pUpdateChecker = new Updater(this, mlvAppUpdateReleasesUrl(), GITVERSION);
+    connect(m_pUpdateChecker, &Updater::checkFinished, this, [this, ticket](bool available, bool success) {
+        // The answer comes on whatever event loop is running, also one inside an export or a dialog. All of it waits until
+        // that work is done, or its prompts would stop the work until the user closes them.
+        m_promptGates.run( [this, ticket, available, success]() {
+            // Before the checker is taken: a dialog opened since has cancelled this one, and a newer check may be running.
+            if( !m_startupCheck.mayRun( ticket ) ) return;
+            Updater *checker = m_pUpdateChecker;
+            m_pUpdateChecker = nullptr;
+            const Updater::ChangeLog found = checker ? checker->getUpdateChangelog() : Updater::ChangeLog();
+            const QString downloadUrl = checker ? checker->getDownloadUrl() : QString();
+            const QDate day = checker ? checker->answeredOn() : QDate();
+            if( checker ) checker->deleteLater();
+
+            // Before the prompts: a manual check made while one of them is up can be a day newer.
+            if( m_startupCheck.answered( success ) ) recordUpdateCheck( day );
+            if( available ) showUpdateDialog( found, downloadUrl );
+            else checkFocusPixelUpdate();
+        } );
+    });
+    m_pUpdateChecker->checkForUpdatesAsync();
 }
 
 //Load Lut button pressed
@@ -47903,6 +48036,10 @@ void MainWindow::on_actionShowInstalledBadPixelMaps_triggered()
 void MainWindow::on_actionTranscodeAndImport_triggered()
 {
     TranscodeDialog *pTranscode = new TranscodeDialog( this );
+    m_modalPromptHold.begin();
+    const auto releasePrompts = qScopeGuard( [this]() {
+        for( const auto &work : m_modalPromptHold.end() ) work();
+    } );
     pTranscode->exec();
     QStringList list = pTranscode->importList();
     openMlvSet( list );
