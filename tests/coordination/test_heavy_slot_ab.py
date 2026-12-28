@@ -11,6 +11,7 @@ import concurrent.futures
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -35,7 +36,6 @@ pytestmark = pytest.mark.skipif(os.name != "nt" or not PWSH, reason="the heavy-s
 
 POLL = 0.3
 UTC = timezone.utc
-MS = timedelta(milliseconds=1)    # the resolution of the driver's recorded stamps (Get-IsoUtc cuts them to the millisecond)
 # The one allowance for "a is not later than b" between two UTC stamps: the host may step its UTC clock back a little between them (time
 # sync), which reorders an in-order write. It also covers the millisecond cut, and stays far under the 0.5 s a stamp mutant is made late by.
 CLOCK_STEP = timedelta(milliseconds=50)
@@ -1149,41 +1149,95 @@ def test_r2_A2_the_blocks_log_is_the_state_really_applied_when_the_host_is_slow(
     # CI run 51334939503: a slow runner put 0.465 s between a row's two stamps and a 0.3 s bound turned it red. Judged by ORDER only:
     # the driver is one thread, so how long any step takes changes no order below (CLOCK_STEP covers a clock stepped back).
     w = World(tmp_path, "slowhost", me)
+    proc = None
     try:
-        # 21.6 s window, 4.2 s blocks, every poll stalls 5 s, longer than a block: block 1 was SCHEDULED before the poll of block 0 that
-        # it is APPLIED after, so a log that copies the schedule is red. Each row is built 0.2 s after its switch write returned.
+        # The window runs until the rows are there and the test then stops it, so no pause of the host can leave too few. The window (1 h)
+        # outlasts every limit of this test: the rows (300 s from the launch) and the exit (120 s from the stop).
         attempts_file = w.root / "attempts.jsonl"
-        proc = w.start(0.006, 0.07, ["-ProbeDelaySeconds", "5.0", "-PostSwitchDelaySeconds", "0.2", "-SwitchAttemptsFile", str(attempts_file)])
-        assert proc.wait(timeout=120) == 0, w.text()
-        rows = w.blocks()
-        assert len(rows) >= 3, rows
-        _assert_applied_log(rows, w.samples(), 4.2, _switch_attempts(attempts_file))
+        proc = w.start(SLOW_HOST["hours"], SLOW_HOST["block_minutes"], ["-ProbeDelaySeconds", str(SLOW_HOST["probe"]),
+                       "-PostSwitchDelaySeconds", str(SLOW_HOST["post"]), "-SwitchAttemptsFile", str(attempts_file)])
+        assert _wait(lambda: w.text().count("AB_BLOCK ") >= SLOW_HOST_ROWS or proc.poll() is not None, SLOW_HOST_LIMIT), w.text()
+        (w.window / "ab-stop").write_text("stop", encoding="ascii")
+        assert proc.wait(timeout=120) == 3 and w.receipt()["reason"] == "stop-file", w.text()
+        _assert_slow_host(w.blocks(), w.samples(), _switch_attempts(attempts_file))
     finally:
+        if proc and proc.poll() is None:
+            proc.kill()
         w.close()
 
 
+# 4.2 s blocks, every poll stalls 5 s, longer than a block: block 1 was SCHEDULED before the poll of block 0 that it is APPLIED after, so a
+# log that copies the schedule is red. Each row is built 0.2 s after its switch write returned. One row after the first shows that point.
+SLOW_HOST = {"hours": 1.0,"block_minutes": 0.07, "probe": 5.0, "post": 0.2}
+SLOW_HOST_ROWS = 2
+SLOW_HOST_LIMIT = 300
+
+
+def _assert_slow_host(rows, samples, attempts):
+    assert len(rows) >= SLOW_HOST_ROWS, rows
+    _assert_applied_log(rows, samples, SLOW_HOST["block_minutes"] * 60, attempts)
+
+
+def _landed_at(attempts, block):
+    """Where in the record the one attempt stands that landed `block` (the revert that ends the window is not a block)."""
+    hits = [i for i, a in enumerate(attempts) if a["result"] == "landed" and a["state"] != "REVERTED" and a["block"] == block]
+    assert len(hits) == 1, ("one landed attempt per block row", block, attempts)
+    return hits[0]
+
+
 def _landed(attempts, block):
-    """The one attempt of the window that landed `block` (the revert that ends the window is not a block)."""
+    """The one attempt of the window that landed `block`."""
     hits = [a for a in attempts if a["result"] == "landed" and a["state"] != "REVERTED" and a["block"] == block]
     assert len(hits) == 1, ("one landed attempt per block row", block, attempts)
     return hits[0]
 
 
-def _due_block(attempt, block_s):
-    """The block that was due at the attempt's DUE reading: whole 100 ns ticks, so a reading on an edge is judged exactly."""
-    return attempt["dueTicks"] // round(block_s * 10_000_000)
+def _block_at(instant, start, block_s):
+    """The block an instant falls in, in whole microseconds (a float quotient is one block off on some edges)."""
+    return (instant - start) // timedelta(seconds=block_s)
+
+
+TICK_MS = 10_000    # 100 ns ticks in a millisecond
+
+
+def _reading(attempt, name, start):
+    """One reading of an attempt (`chose` or `due`), in exact ticks since the window start.
+
+    The rule for its two forms: the text is the CUT of the reading to the millisecond, and `start` (windowStartUtc) is the cut of the window
+    start. So text - start is less than 1 ms from the ticks, on either side; at 1 ms or more the record holds two different readings."""
+    text, ticks = attempt[name + "Utc"], attempt[name + "Ticks"]
+    told = (_parse_iso(text) - start) // timedelta(milliseconds=1) * TICK_MS
+    assert -TICK_MS < told - ticks < TICK_MS, f"{name}Utc={text} and {name}Ticks={ticks} are not one reading: {attempt}"
+    return ticks
+
+
+def _blocks_read(row, attempt, block_s):
+    """(the block of the attempt's CHOOSING reading, the block of its DUE reading), judged in whole ticks, so a reading on an edge is exact."""
+    start, width = _parse_iso(row["windowStartUtc"]), round(block_s * 1000) * TICK_MS
+    return _reading(attempt, "chose", start) // width, _reading(attempt, "due", start) // width
+
+
+def _assert_block_of_its_readings(row, attempt, block_s):
+    """The row holds the block of the reading it was CHOSEN on, and it was not stale at the attempt's own DUE reading. Equal blocks are not
+    asked of the due reading: a clock stepped back across an edge between the two leaves the driver, rightly, on the later block. That step
+    is bounded by CLOCK_STEP; forwards the two may lie any time apart (a pause is the host's right)."""
+    start = _parse_iso(row["windowStartUtc"])
+    chose, due = _blocks_read(row, attempt, block_s)
+    back = _reading(attempt, "chose", start) - _reading(attempt, "due", start)
+    assert due <= row["block"], f"block {row['block']} landed when block {due} was due: {row} {attempt}"
+    assert row["block"] == chose, f"block {row['block']} was chosen on a reading in block {chose}: {row} {attempt}"
+    assert back <= CLOCK_STEP // timedelta(milliseconds=1) * TICK_MS, f"the due reading lies too far before the choosing one: {row} {attempt}"
 
 
 def _assert_blocks_fit_their_stamps(rows, block_s, attempts):
-    """Every row holds the block of the DUE reading of the attempt that landed it, exactly (the driver's own record: a pause between that
-    reading and the stamp is the host's right), and no row is ahead of its own stamp (CLOCK_STEP covers a clock stepped back)."""
-    start = _parse_iso(rows[0]["windowStartUtc"])
-    idx = lambda t: int((t - start).total_seconds() // block_s)
+    """Every row holds the block its landed attempt read (_assert_block_of_its_readings), and no row is ahead of its own stamp."""
     for r in rows:
-        applied = _parse_iso(r["startUtc"])
-        due = _due_block(_landed(attempts, r["block"]), block_s)
-        assert r["block"] == due, f"block {r['block']} was applied when block {due} was due: {r}"
-        assert r["block"] <= idx(applied + CLOCK_STEP), f"block {r['block']} is ahead of its own stamp: {r}"
+        landed = _landed(attempts, r["block"])
+        _assert_block_of_its_readings(r, landed, block_s)
+        chose, _due = _blocks_read(r, landed, block_s)
+        assert r["block"] == chose, f"block {r['block']} was applied when block {chose} was chosen: {r}"
+        stamped = _block_at(_parse_iso(r["startUtc"]) + CLOCK_STEP, _parse_iso(r["windowStartUtc"]), block_s)
+        assert r["block"] <= stamped, f"block {r['block']} is ahead of its own stamp: {r}"
         assert r["state"] == "AB"[r["block"] % 2] and r["count"] == 1 + r["block"] % 2, r
     assert [r["block"] for r in rows] == sorted({r["block"] for r in rows}), rows
 
@@ -1193,12 +1247,14 @@ def _assert_applied_log(rows, samples, block_s, attempts):
     start = _parse_iso(rows[0]["windowStartUtc"])
     for r in rows:
         assert _in_order(_parse_iso(r["startUtc"]), _parse_iso(r["switchWrittenUtc"])), f"startUtc was stamped after the switch was written: {r}"
+        # the driver writes one instant into both fields, so they are equal on a host of any speed
+        assert _parse_iso(r["utc"]) == _parse_iso(r["switchWrittenUtc"]), f"utc is not when the switch was written: {r}"
     for prev, r in zip(rows, rows[1:]):
         polled = [_parse_iso(s["utc"]) for s in samples if s["block"] == prev["block"]]
         assert polled, ("no poll saw the block before this one", prev, samples)
         # the next state cannot have been applied before the last poll of the one before it, and it is the block due after that poll
         assert _in_order(max(polled), _parse_iso(r["startUtc"])), f"startUtc predates a poll that still ran under block {prev['block']}: {r}"
-        assert r["block"] >= int((max(polled) - CLOCK_STEP - start).total_seconds() // block_s), r
+        assert r["block"] >= _block_at(max(polled) - CLOCK_STEP, start, block_s), r
     # a log that copies the schedule passes every order check above if the polls stall long enough. The driver's record says when each landed
     # attempt started, and the row must say the same, to the stored precision: a real start in a scheduled millisecond is as good as any.
     assert [r["startUtc"] for r in rows] == [_landed(attempts, r["block"])["startUtc"] for r in rows], (
@@ -1373,6 +1429,7 @@ def test_r2_A10_a_second_driver_with_another_mutex_name_but_the_same_switch_is_r
 # round r4 (head bd40d96d): the CI red, adversary pass 2 (ten majors) and the Dot advisory, each fed its own input
 # ---------------------------------------------------------------------------------------------------------------------------
 def _parse_iso(s: str) -> datetime:
+    assert re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z", s), f"not a stamp of the driver (Get-IsoUtc): {s!r}"
     return datetime.strptime(s, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
 
 
@@ -1674,7 +1731,12 @@ def test_r4_B1_a_frozen_future_row_cannot_hide_a_stalled_feed(tmp_path, me):
 # ---------------------------------------------------------------------------------------------------------------------------
 def _switch_attempts(path: Path) -> list:
     """Every switch rewrite attempt of a finished driver, in order (its -SwitchAttemptsFile). Read strictly: each line is one attempt."""
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    return _attempt_lines(path.read_bytes().decode("ascii"))
+
+
+def _attempt_lines(text: str) -> list:
+    assert re.fullmatch(r"(\{[ -~]*\}\n)+", text), ("not the attempts writer's lines", text)
+    return [json.loads(line) for line in text[:-1].split("\n")]
 
 
 def _refusals(attempts: list) -> list:
@@ -1689,35 +1751,39 @@ def _assert_row_is_the_landed_attempt(row, attempts, released):
         f"startUtc {row['startUtc']} predates the release {released}: tickets run under A would be attributed to B")
 
 
-def _assert_landed_after_refusals(row, refusals):
-    """A row's startUtc belongs to the attempt that LANDED: no earlier than the last refusal before its write returned. Returns it."""
-    before = [t for t in refusals if _in_order(t, _parse_iso(row["switchWrittenUtc"]))]
-    assert before, ("no refusal before this row's write", row, refusals)
+def _assert_landed_after_refusals(row, attempts):
+    """A row's startUtc belongs to the attempt that LANDED: no earlier than the last refusal that stands BEFORE that attempt in the record (a
+    refusal after it belongs to a later block, whatever its stamps say). Returns that refusal."""
+    before = _refusals(attempts[:_landed_at(attempts, row["block"])])
+    assert before, ("no refusal before this row's attempt", row, attempts)
     assert _in_order(before[-1], _parse_iso(row["startUtc"])), f"startUtc {row['startUtc']} predates an attempt refused at {before[-1]}: tickets run under A would be attributed to B"
     return before[-1]
 
 
 def _assert_landed_blocks(rows, attempts, block_s):
-    """Each row holds the block that was due, exactly, when the attempt that landed it READ the clock (not when it was stamped: a pause
-    between the two is the host's right), and that reading is later than every attempt refused before it."""
+    """Each row holds the block its landed attempt READ (_assert_block_of_its_readings; not the block of its stamp: a pause between the two is
+    the host's right), and that attempt's due reading is no earlier than any attempt refused before it."""
     for r in rows:
         hits = [i for i, a in enumerate(attempts) if a["result"] == "landed" and a["state"] != "REVERTED" and a["block"] == r["block"]]
         assert len(hits) == 1 and attempts[hits[0]]["dueUtc"], ("one landed attempt with a due reading per row", r, attempts)
         due = _parse_iso(attempts[hits[0]]["dueUtc"])
-        block = _due_block(attempts[hits[0]], block_s)
-        assert r["block"] == block, f"block {r['block']} landed when block {block} was due: {r}"
+        _assert_block_of_its_readings(r, attempts[hits[0]], block_s)
+        block, _due = _blocks_read(r, attempts[hits[0]], block_s)
+        assert r["block"] == block, f"block {r['block']} landed when block {block} was chosen: {r}"
         refused = _refusals(attempts[:hits[0]])
         assert not refused or _in_order(refused[-1], due), f"the due reading {due} predates an attempt refused at {refused[-1]}: {r}"
         assert r["state"] == "AB"[r["block"] % 2] and r["count"] == 1 + r["block"] % 2, r
     assert [r["block"] for r in rows] == sorted({r["block"] for r in rows}), rows
 
 
-def _attempt(block, due_s, refused_s=None, start_s=None):
-    """One made line of -SwitchAttemptsFile, its instants in seconds from the window start."""
+def _attempt(block, due_s, refused_s=None, start_s=None, chose_s=None):
+    """One made line of -SwitchAttemptsFile, its instants in seconds from the window start. Without chose_s the block was chosen on its due
+    reading."""
     at = lambda s: iso(T0 + timedelta(seconds=s))
     start = due_s if start_s is None else start_s
-    return {"block": block, "state": "AB"[block % 2], "dueUtc": at(due_s), "dueTicks": round(due_s * 10_000_000), "startUtc": at(start),
-            "endUtc": at(start if refused_s is None else refused_s), "result": "landed" if refused_s is None else "refused"}
+    chose = due_s if chose_s is None else chose_s
+    return {"block": block, "state": "AB"[block % 2], "choseUtc": at(chose), "choseTicks": round(chose * 10_000_000),
+            "dueUtc": at(due_s), "dueTicks": round(due_s * 10_000_000), "startUtc": at(start), "endUtc": at(start if refused_s is None else refused_s), "result": "landed" if refused_s is None else "refused"}
 
 
 def test_the_landed_block_oracle_judges_the_due_reading_not_the_attempt_stamp():
@@ -1733,18 +1799,19 @@ def test_the_landed_block_oracle_judges_the_due_reading_not_the_attempt_stamp():
 
 def _log_row(block, applied_s, written_s=None):
     at = lambda s: iso(T0 + timedelta(seconds=s))
-    return {"block": block, "state": "AB"[block % 2], "count": 1 + block % 2, "windowStartUtc": at(0), "startUtc": at(applied_s),
-            "switchWrittenUtc": at(applied_s + 0.005 if written_s is None else written_s), "scheduledStartUtc": at(block * 1.2)}
+    written = at(applied_s + 0.005 if written_s is None else written_s)
+    return {"utc": written, "block": block, "state": "AB"[block % 2], "count": 1 + block % 2, "windowStartUtc": at(0), "startUtc": at(applied_s),
+            "switchWrittenUtc": written, "scheduledStartUtc": at(block * 1.2)}
 
 
 def test_applied_stamp_oracles_reject_a_stale_arm_and_a_refused_attempts_stamp():
-    at = lambda s: T0 + timedelta(seconds=s)
-    with pytest.raises(AssertionError, match="was applied when"):    # block 1 applied at +4.81 s, when block 4 was due
+    with pytest.raises(AssertionError, match="landed when block 4"):    # block 1 applied at +4.81 s, when block 4 was due
         _assert_blocks_fit_their_stamps([_log_row(0, 0.01), _log_row(1, 4.81), _log_row(6, 7.41)], 1.2,
                                         [_attempt(0, 0.01), _attempt(1, 4.81), _attempt(6, 7.41)])
     with pytest.raises(AssertionError, match="predates an attempt refused"):    # +6.70 s is the start of a retry loop still refused at +7.70 s
-        _assert_landed_after_refusals(_log_row(1, 6.70, 7.725), [at(6.71), at(7.21), at(7.70)])
-    assert _assert_landed_after_refusals(_log_row(3, 3.70), [at(1.90), at(1.94), at(3.66)]) == at(3.66)
+        _assert_landed_after_refusals(_log_row(1, 6.70, 7.725), [_attempt(1, 6.70, 6.71), _attempt(1, 7.20, 7.21), _attempt(1, 7.69, 7.70), _attempt(1, 7.72)])
+    retried = [_attempt(1, 1.89, 1.90), _attempt(1, 1.93, 1.94), _attempt(3, 3.65, 3.66), _attempt(3, 3.70)]
+    assert _assert_landed_after_refusals(_log_row(3, 3.70), retried) == T0 + timedelta(seconds=3.66)
 
 
 def test_applied_stamp_oracle_accepts_one_start_in_the_same_millisecond_as_the_schedule():
@@ -1759,7 +1826,7 @@ def test_a_clock_step_back_of_a_few_ms_does_not_fail_an_in_order_write():
     samples = [{"block": 0, "utc": iso(T0 + timedelta(seconds=2.402))}, {"block": 1, "utc": iso(T0 + timedelta(seconds=2.900))}]    # poll after next start
     record = [_attempt(0, 0.009, start_s=0.010), _attempt(1, 2.399, start_s=2.400), _attempt(2, 2.999, start_s=3.000)]
     _assert_applied_log(rows, samples, 1.2, record)
-    _assert_landed_after_refusals(_log_row(1, 3.050, 3.055), [T0 + timedelta(seconds=3.052)])    # refusal reads after the landing's start
+    _assert_landed_after_refusals(_log_row(1, 3.050, 3.055), [_attempt(1, 3.040, 3.052), _attempt(1, 3.050)])    # refusal reads after the landing's start
 
 
 def test_a_log_that_copies_the_schedule_is_red_however_long_a_poll_stalls():
@@ -1782,7 +1849,7 @@ def test_the_applied_stamp_oracles_judge_by_the_drivers_record_not_by_a_distance
     stale = [_attempt(20, 12.550, 12.575), _attempt(20, 12.635)]
     with pytest.raises(AssertionError, match="landed when block 21"):
         _assert_landed_blocks([_log_row(20, 12.635, 12.645)], stale, 0.6)
-    with pytest.raises(AssertionError, match="was applied when block 21"):
+    with pytest.raises(AssertionError, match="landed when block 21"):
         _assert_blocks_fit_their_stamps([_log_row(20, 12.635, 12.645)], 0.6, stale)
     # sol r4 INV-2: block 21 read due at 12.601, then the clock stepped back 3 ms before the attempt was stamped at 12.598
     stepped = [_attempt(21, 12.601, start_s=12.598)]
@@ -1796,6 +1863,80 @@ def test_the_applied_stamp_oracles_judge_by_the_drivers_record_not_by_a_distance
     with pytest.raises(AssertionError, match="predates the release"):
         _assert_row_is_the_landed_attempt(_log_row(1, 13.970, 14.270), [_attempt(1, 13.970)], released)
     _assert_row_is_the_landed_attempt(_log_row(1, 14.205, 14.270), retried, released)
+
+
+def test_a_clock_stepped_back_inside_the_allowance_fails_no_oracle_and_hides_no_stale_block():
+    # sol r5 INV-1, 0.6 s blocks: the polling loop reads 12.601 and picks block 21; the clock steps back 3 ms before the due reading at 12.598
+    stepped, row = [_attempt(21, 12.598, chose_s=12.601)], _log_row(21, 12.598, 12.610)
+    _assert_landed_blocks([row], stepped, 0.6)
+    _assert_blocks_fit_their_stamps([row], 0.6, stepped)
+    # sol r5 INV-1: refused until 12.607, then 25 ms back during the 10 ms retry sleep: block 20 is due, and lands, at 12.592
+    retried, row = [_attempt(20, 12.597, 12.607), _attempt(20, 12.592)], _log_row(20, 12.592)
+    refused = _assert_landed_after_refusals(row, retried)
+    assert row["block"] >= _block_at(refused - CLOCK_STEP, T0, 0.6), (refused, row)
+    _assert_landed_blocks([row], retried, 0.6)
+    # sol r5 INV-2: a refusal that ends at 12.610, 15 ms after the write at 12.595 but behind the landed attempt in the record, is no earlier evidence
+    later = [_attempt(20, 12.470, 12.480), _attempt(20, 12.500), _attempt(21, 12.605, 12.610)]
+    assert _assert_landed_after_refusals(_log_row(20, 12.500, 12.595), later) == T0 + timedelta(seconds=12.480)
+    # the allowance is CLOCK_STEP to the tick: 50 ms back passes, one tick more does not
+    edge = _attempt(21, 12.551, chose_s=12.601)
+    _assert_landed_blocks([_log_row(21, 12.551)], [edge], 0.6)
+    for oracle in (lambda r, a: _assert_landed_blocks([r], [a], 0.6), lambda r, a: _assert_blocks_fit_their_stamps([r], 0.6, [a])):
+        with pytest.raises(AssertionError, match="lies too far before the choosing one"):
+            oracle(_log_row(21, 12.551), {**edge, "choseTicks": edge["choseTicks"] + 1})
+        with pytest.raises(AssertionError, match="landed when block 21"):    # a retry that never moved on: chosen in block 20, landed past the edge
+            oracle(_log_row(20, 12.635), _attempt(20, 12.635, chose_s=12.550))
+        with pytest.raises(AssertionError, match="was chosen on a reading in block 20"):    # no reading of the attempt lies in block 21
+            oracle(_log_row(21, 12.598), _attempt(21, 12.590, chose_s=12.598))
+
+
+@pytest.mark.parametrize("name", ["due", "chose"])
+def test_an_attempt_whose_two_forms_of_one_reading_differ_is_refused_and_both_are_named(name):
+    # sol r5 LR-01: the text says 12.635 (block 21), the ticks say 12.599 (block 20): one of them hides a stale block
+    lying = {**_attempt(20, 12.599), name + "Utc": iso(T0 + timedelta(seconds=12.635))}
+    both = f"{name}Utc=2026-01-05T00:00:12.635Z and {name}Ticks=125990000 are not one reading"
+    with pytest.raises(AssertionError, match=re.escape(both)):
+        _assert_landed_blocks([_log_row(20, 12.599)], [lying], 0.6)
+    with pytest.raises(AssertionError, match=re.escape(both)):
+        _assert_blocks_fit_their_stamps([_log_row(20, 12.599)], 0.6, [lying])
+
+
+def test_the_two_forms_of_a_reading_agree_exactly_when_some_window_start_gives_both():
+    # Property, whole numbers only. The driver cuts window start and reading to the millisecond; the record keeps the cut start, not the part
+    # under 1 ms it lost. So a text n ms after the start fits t ticks exactly when some lost part 0..9999 gives it: t // MS <= n <= (t + 9999) // MS.
+    rng, width = random.Random(1195), 6_000_000    # 0.6 s blocks
+    near = [block * width + d for block in (1, 20, 21, 35) for d in (-10_001, -10_000, -9_999, -1, 0, 1, 9_999, 10_000, 10_001)]
+    for ticks in near + [rng.randrange(1, 40 * width) for _ in range(400)]:
+        for lost in (0, 1, 9_999, rng.randrange(10_000)):
+            told = (lost + ticks) // TICK_MS
+            for n in range(told - 3, told + 4):
+                made = {"dueUtc": iso(T0 + timedelta(milliseconds=n)), "dueTicks": ticks}
+                fits = ticks // TICK_MS <= n <= (ticks + 9_999) // TICK_MS
+                assert fits or n != told, (ticks, lost, n)    # what the driver writes always fits
+                if fits:
+                    assert _reading(made, "due", T0) == ticks, (ticks, lost, n)
+                    continue
+                with pytest.raises(AssertionError, match="are not one reading"):
+                    _reading(made, "due", T0)
+
+
+def test_a_row_whose_utc_is_not_the_written_instant_is_refused():
+    # sol r5: started 9.000, written 9.010, while `utc` holds the scheduled 8.400
+    row, record = _log_row(2, 9.000, 9.010), [_attempt(2, 9.000)]
+    _assert_applied_log([row], [], 4.2, record)
+    with pytest.raises(AssertionError, match="utc is not when the switch was written"):
+        _assert_applied_log([{**row, "utc": iso(T0 + timedelta(seconds=8.400))}], [], 4.2, record)
+
+
+def test_the_attempts_reader_takes_only_the_stamps_and_the_line_ends_the_driver_writes():
+    line = json.dumps(_attempt(20, 12.599))
+    assert _attempt_lines(line + "\n" + line + "\n") == [_attempt(20, 12.599)] * 2
+    for text in (line + "\x0b" + line + "\n", line + "\r\n", line, line + "\n\n", ""):
+        with pytest.raises(AssertionError, match="not the attempts writer's lines"):
+            _attempt_lines(text)
+    for stamp in ("2026-01-05T00:00:12.599000Z", "2026-01-05T00:00:12Z", "2026-01-05T00:00:12.599", "2026-01-05T00:00:12.599Z\n"):
+        with pytest.raises(AssertionError, match="not a stamp of the driver"):
+            _parse_iso(stamp)
 
 
 # A stand-in for the module's writer, appended to a COPY of the module: a write of the attempts file blocks for 2 s. What the window looks
@@ -1910,7 +2051,7 @@ def test_r4b_A1_a_blocks_start_is_the_attempt_that_landed_not_the_start_of_a_ret
         during = [t for t in refusals if _in_order(opened, t) and _in_order(t, closed)]
         assert len(during) >= 3, ("no retry loop was really running during the hold", opened, closed, refusals)
         row = next(r for r in w.blocks() if r["block"] > held["block"])
-        _assert_landed_after_refusals(row, refusals)
+        _assert_landed_after_refusals(row, attempts)
         _assert_row_is_the_landed_attempt(row, attempts, closed)
     finally:
         if holder:
@@ -2198,9 +2339,7 @@ def test_r5_A8_a_retry_that_outlasts_block_edges_lands_the_block_due_now_not_an_
         assert _wait(lambda: (w.switch_doc() or {}).get("state") == "A", 60), w.text()
         holder = open(w.switch, "rb")    # not delete-shared: every rewrite fails until this is closed, across several block edges
         held = json.loads(holder.read())
-        ws = _parse_iso(held["windowStartUtc"])
-        idx = lambda t: int((t - ws).total_seconds() // 0.6)
-        far = ws + timedelta(seconds=0.6 * (held["block"] + 3))    # an attempt must be refused at least three blocks on
+        far = _parse_iso(held["windowStartUtc"]) + timedelta(seconds=0.6 * (held["block"] + 3))    # an attempt must be refused at least three blocks on
         # Held past `far` and at least 12 s, by the test's own clock: the attempts are written only after the retry loop. The driver
         # rewrites at the next 0.6 s edge, so only a poll stalling for about 11 s could leave the hold untried.
         _sleep_until(max(far, datetime.now(UTC) + timedelta(seconds=12)))
@@ -2212,19 +2351,19 @@ def test_r5_A8_a_retry_that_outlasts_block_edges_lands_the_block_due_now_not_an_
         attempts = _switch_attempts(attempts_file)
         refusals = _refusals(attempts)
         assert any(t >= far for t in refusals), ("no attempt was refused three blocks on", far, refusals)
-        # the landing attempt began after `refused`, so it owes at least the block due then; no row is ahead of its own stamp
+        # the landing attempt began after `refused` (a clock stepped back within CLOCK_STEP aside), so it owes at least the block due then
         row = next(r for r in rows if r["block"] > held["block"])
-        refused = _assert_landed_after_refusals(row, refusals)
-        assert row["block"] >= idx(refused - MS), f"block {row['block']} was applied after block {idx(refused)} was due: {row}"
+        refused = _assert_landed_after_refusals(row, attempts)
+        owed = _block_at(refused - CLOCK_STEP, _parse_iso(row["windowStartUtc"]), 0.6)
+        assert row["block"] >= owed, f"block {row['block']} was applied after block {owed} was due: {row}"
         _assert_landed_blocks(rows, attempts, 0.6)
-        # the block due at the reading the landing attempt chose it from: a later stamp is no guess of it (a pause between is the host's right)
-        read_at = {a["block"]: _due_block(a, 0.6) for a in attempts if a["result"] == "landed" and a["dueUtc"]}
+        # the block of the reading the landing attempt chose it on: a later stamp is no guess of it (a pause between is the host's right)
         for r in rows:
-            start = _parse_iso(r["startUtc"])
-            due = read_at[r["block"]]
-            assert r["block"] <= idx(start + CLOCK_STEP), f"block {r['block']} was applied when block {idx(start)} was due: {r}"
+            chose, due = _blocks_read(r, _landed(attempts, r["block"]), 0.6)
+            stamped = _block_at(_parse_iso(r["startUtc"]) + CLOCK_STEP, _parse_iso(r["windowStartUtc"]), 0.6)
+            assert r["block"] <= stamped, f"block {r['block']} is ahead of its own stamp, block {stamped}: {r}"
             assert due <= r["block"], f"block {r['block']} is obsolete: block {due} was due: {r}"
-            assert r["block"] == due, f"block {r['block']} is not the block {due} of its due reading: {r}"
+            assert r["block"] == chose, f"block {r['block']} is not the block {chose} of its choosing reading: {r}"
             assert r["state"] == "AB"[r["block"] % 2] and r["count"] == 1 + r["block"] % 2, r
         assert [r["block"] for r in rows] == sorted({r["block"] for r in rows}), rows
     finally:
@@ -2680,3 +2819,137 @@ def test_r10_B5_sibling_the_evaluator_reads_a_whitespace_heavy_ledger_field_as_u
         fh.write(json.dumps({"at": " " * 64, "event": "reaped", "kind": "held", "ticket": "t030", "pid": 1}) + "\n")
     v, _ = evaluate(tmp_path, "r10evalws", win, hs)
     assert v["verdict"] == "INCONCLUSIVE" and "unknown evidence" in v["reason"], v
+
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# round r8 (sol r5 on 6f792d35): the driver's own window loop on a simulated clock. The parser cuts its functions, its settings and the
+# window part of its main `try` out of the script; only the clock ([DateTime]::UtcNow), the jitter's seed and the I/O are replaced. No sleep is
+# real, so a pause or a clock step can be put at every point of a window. Each case is one window; its times are ms from the window start.
+# ---------------------------------------------------------------------------------------------------------------------------
+_SIM_CLOCK = " ".join([
+    "using System; public static class Sim {",
+    "public static long True, Offset, PerRead, PauseAt, PauseFor, Step, HoldFrom, HoldTo; public static int Reads, StepRead;",
+    "public static System.Collections.Generic.List<double> Naps = new System.Collections.Generic.List<double>();",
+    "static readonly long Zero = new DateTime(2026, 1, 5, 0, 0, 0, DateTimeKind.Utc).Ticks + 1234;",    # the start has a part under 1 ms
+    # the host pauses the driver once: work that crosses the instant ends later by the pause, a sleep ends no earlier than the pause does
+    "static void Go(long d, bool nap) { long end = True + d; if (PauseFor > 0 && True <= PauseAt && end > PauseAt) {",
+    "end = nap ? Math.Max(end, PauseAt + PauseFor) : end + PauseFor; PauseFor = 0; } True = end; }",
+    "public static void Work(long d) { Go(d, false); }",
+    "public static void Nap(double ms) { Naps.Add(ms); Go((long)(ms * 10000), true); }",
+    "public static bool Held() { return True >= HoldFrom && True < HoldTo; }",
+    "public static DateTime Read() { Reads++; if (Reads == StepRead) Offset -= Step;",
+    "DateTime t = new DateTime(Zero + True + Offset, DateTimeKind.Utc); Go(PerRead, false); return t; } }",
+])
+_SIM_BODY = r"""
+Add-Type -TypeDefinition '@CLOCK@'
+function Get-SimText($Node) { return $Node.Extent.Text.Replace('[DateTime]::UtcNow', '[Sim]::Read()').Replace('New-Object System.Random', '[System.Random]::new(7)') }
+$language = 'System.Management.Automation.Language.'
+$top = @($ast.EndBlock.Statements)
+. ([scriptblock]::Create((@($top | Where-Object { $_ -is ($language + 'FunctionDefinitionAst' -as [type]) } | ForEach-Object { Get-SimText $_ }) -join "`n")))
+$defaults = [scriptblock]::Create((@($ast.ParamBlock.Parameters | Where-Object { $null -ne $_.DefaultValue } | ForEach-Object { $_.Name.Extent.Text + ' = ' + $_.DefaultValue.Extent.Text }) -join "`n"))
+$settings = [scriptblock]::Create((@($top | Where-Object { $_ -is ($language + 'AssignmentStatementAst' -as [type]) } | ForEach-Object { Get-SimText $_ }) -join "`n"))
+$main = @($top | Where-Object { $_ -is ($language + 'TryStatementAst' -as [type]) -and $null -ne $_.Finally -and $_.Finally.Extent.Text.Contains('revertFailed') })[0]
+$inside = @($main.Body.Statements | ForEach-Object { Get-SimText $_ })
+$from = 0; while (-not $inside[$from].StartsWith('$script:windowStart = [Sim]::Read()')) { $from++ }
+$to = $from; while (-not $inside[$to].StartsWith('while (')) { $to++ }
+$window = [scriptblock]::Create($inside[$from..$to] -join "`n")
+
+function Start-Sleep([int]$Milliseconds) { [Sim]::Nap($Milliseconds) }
+function Write-AtomicText([string]$Path, [string]$Text) { [Sim]::Work(20000); if ([Sim]::Held()) { throw 'a reader holds the switch' }; $script:simTexts.Add($Text) }
+function Add-JsonLine([string]$Path, $Obj) { if ($Path -like '*ab-blocks.jsonl') { $script:simRows.Add($Obj) } else { $script:simSamples.Add($Obj) } }
+function Write-HeavySlotAbFile([string]$Path, [string]$Text, [switch]$Append) { $script:attemptText += $Text }
+function Test-Path($LiteralPath, $PathType) { return ($script:stopRows -gt 0 -and $script:simRows.Count -ge $script:stopRows) }    # the stop file
+function Read-Feed { $script:feedRows++; return [pscustomobject]@{ utc = $script:windowStart.AddMilliseconds($script:feedRows); cpu = 20.0; temp = 60.0; watts = 40.0 } }
+function Get-LiveHolders { }
+function Get-MemoryProbe { return [pscustomobject]@{ commit = 70.0; phys = 60.0 } }
+function Get-DiskProbe { return 500.0 }
+function Get-PerfProbe { return [pscustomobject]@{ perf = $null; freq = $null } }
+function Get-EventCount { return 0 }
+function Get-LedgerFinding { }
+function Get-ReceiptFinding { }
+
+foreach ($case in @(Get-Content -LiteralPath '@CASES@' -Raw | ConvertFrom-Json)) {
+    . $defaults
+    $WindowDir = 'unused'
+    foreach ($p in $case.params.PSObject.Properties) { Set-Variable -Name $p.Name -Value $p.Value }
+    . $settings
+    # sim* names: the window part runs in this same scope and has variables of its own ($rows, $sample, $step)
+    $script:simRows = New-Object System.Collections.Generic.List[object]; $script:simSamples = New-Object System.Collections.Generic.List[object]
+    $script:simTexts = New-Object System.Collections.Generic.List[string]; $script:attemptText = ''; $script:feedRows = 0; $script:feedUnknown = 0
+    $script:stopRows = $case.stopRows
+    [Sim]::True = 0; [Sim]::Offset = 0; [Sim]::Reads = 0; [Sim]::Naps.Clear(); [Sim]::PerRead = $case.perReadTicks
+    [Sim]::PauseAt = 10000 * $case.pauseAt; [Sim]::PauseFor = 10000 * $case.pauseFor; [Sim]::HoldFrom = 10000 * $case.holdFrom; [Sim]::HoldTo = 10000 * $case.holdTo
+    [Sim]::StepRead = $case.stepRead; [Sim]::Step = 10000 * $case.step
+    $problem = ''; $said = @()
+    try { $said = @(. $window) } catch { $problem = $_.Exception.Message }
+    $reads = [Sim]::Reads
+    if ($null -ne (Get-Command Write-SwitchAttempts -ErrorAction SilentlyContinue)) { Write-SwitchAttempts }
+    [ordered]@{ rows = $script:simRows; samples = $script:simSamples; attempts = $script:attemptText; texts = $script:simTexts; said = $said; naps = [Sim]::Naps; reads = $reads
+                problem = $problem; reason = $(if ($final) { $final.reason } else { '' }) } | ConvertTo-Json -Depth 8 -Compress
+}
+"""
+
+
+def _simulate(tmp_path: Path, cases: list) -> list:
+    """One window of the driver's own loop per case, on the simulated clock."""
+    none = {"stopRows": 0, "perReadTicks": 1357, "pauseAt": 0, "pauseFor": 0, "holdFrom": 0, "holdTo": 0, "stepRead": 0, "step": 0}
+    path = tmp_path / "sim-cases.json"
+    path.write_text(json.dumps([{**none, **c} for c in cases]), encoding="ascii")
+    out = _driver_cut(tmp_path, _SIM_BODY.replace("@CLOCK@", _SIM_CLOCK).replace("@CASES@", str(path)))
+    assert out.returncode == 0, out.stdout + out.stderr
+    results = [json.loads(line) for line in out.stdout.splitlines()]
+    assert len(results) == len(cases), out.stdout + out.stderr
+    return results
+
+
+def test_the_slow_host_window_has_its_rows_wherever_the_host_pauses(tmp_path):
+    # sol r5 INV-2: a pause from 10.6 s to 21.8 s left the 21.6 s window of the slow-host test with two rows where it asked for three. The same
+    # window as that test, stopped by the same rows, with one pause of 1 to 25 s at every half second (the loop's sleeps and its work alike).
+    params = {"Hours": SLOW_HOST["hours"], "BlockMinutes": SLOW_HOST["block_minutes"], "PollSeconds": POLL, "ProbeDelaySeconds": SLOW_HOST["probe"],
+              "PostSwitchDelaySeconds": SLOW_HOST["post"], "SwitchAttemptsFile": "unused"}
+    # The last part of a pause is the work between two clock readings, in ticks: 20 ms puts the second probe across 10.6 s, as on the slow host.
+    pauses = [(0, 0, 1357), (10_600, 11_200, 200_000)] + [(at, length, 1357) for at in range(0, 22_000, 500) for length in (1_000, 5_000, 12_000, 25_000)]
+    runs = _simulate(tmp_path, [{"params": params, "stopRows": SLOW_HOST_ROWS, "pauseAt": at, "pauseFor": length, "perReadTicks": work} for at, length, work in pauses])
+    for pause, run in zip(pauses, runs):
+        assert run["problem"] == "" and run["reason"] == "stop-file", (pause, run)
+        _assert_slow_host(run["rows"], run["samples"], _attempt_lines(run["attempts"]))
+    assert len({run["rows"][1]["block"] for run in runs}) > 3, "no pause moved the second row"
+
+
+def test_a_clock_step_at_any_reading_of_a_window_fails_no_oracle_of_the_retry_tests(tmp_path):
+    # sol r5 INV-1: the clock steps back 3, 25 or 49 ms (CLOCK_STEP also covers the stamps' millisecond cut) at each reading of a window of 0.12 s
+    # blocks whose switch is held over two block edges, or lets go just past the second. Judged as test_r5_A8 judges its live window.
+    block_s = 0.12
+    params = {"Hours": 0.45 / 3600, "BlockMinutes": block_s / 60, "PollSeconds": POLL, "SwitchAttemptsFile": "unused"}
+    holds = [{"params": params, "holdFrom": 60, "holdTo": to} for to in (236, 241, 246, 256)]
+    cases = [{**hold, "stepRead": at, "step": ms} for hold, whole in zip(holds, _simulate(tmp_path, holds)) for at in range(2, whole["reads"] + 1) for ms in (3, 25, 49)]
+    chose_later = refused_later = 0
+    for case, run in zip(cases, _simulate(tmp_path, cases)):
+        rows, attempts = run["rows"], _attempt_lines(run["attempts"])
+        assert run["problem"] == "" and len(rows) >= 2, (case, run)
+        row = next(r for r in rows if r["block"] > 0)
+        refused = _assert_landed_after_refusals(row, attempts)
+        owed = _block_at(refused - CLOCK_STEP, _parse_iso(row["windowStartUtc"]), block_s)
+        assert row["block"] >= owed, f"block {row['block']} was applied after block {owed} was due: {case} {row}"
+        _assert_landed_blocks(rows, attempts, block_s)
+        _assert_blocks_fit_their_stamps(rows, block_s, attempts)
+        chose_later += any(a["choseTicks"] // 1_200_000 > a["dueTicks"] // 1_200_000 for a in attempts if a["result"] == "landed")
+        refused_later += refused > _parse_iso(_landed(attempts, row["block"])["dueUtc"])
+    assert chose_later and refused_later, ("the sweep never put a step across a block edge, or never between a refusal and its retry", chose_later, refused_later)
+
+
+def test_the_attempts_seam_changes_no_reading_sleep_row_or_switch_text_of_the_window(tmp_path):
+    # The driver with and without -SwitchAttemptsFile, on a clock that only sleeps and writes move: everything the window does is equal, and the
+    # seam's only extra readings are the ends of its attempts.
+    slow = {"Hours": 20 / 3600, "BlockMinutes": 0.07, "PollSeconds": POLL, "ProbeDelaySeconds": 5.0, "PostSwitchDelaySeconds": 0.2}
+    short = {"Hours": 3 / 3600, "BlockMinutes": 0.01, "PollSeconds": POLL}
+    cases = [{"params": short}, {"params": slow}, {"params": slow, "pauseAt": 10_600, "pauseFor": 11_200}, {"params": short, "holdFrom": 100, "holdTo": 1_900},
+             {"params": {**short, "SwitchRetrySeconds": 0.5}, "holdFrom": 100, "holdTo": 60_000}]    # the last one gives up
+    cases = [{**c, "perReadTicks": 0} for c in cases]
+    runs = _simulate(tmp_path, cases + [{**c, "params": {**c["params"], "SwitchAttemptsFile": "unused"}} for c in cases])
+    for case, off, on in zip(cases, runs, runs[len(cases):]):
+        assert off["attempts"] == "" and off["reads"] > 0 and off["naps"] and off["rows"] and off["texts"], (case, off)
+        assert on["reads"] == off["reads"] + len(_attempt_lines(on["attempts"])), (case, off["reads"], on["reads"])
+        same = [{k: v for k, v in run.items() if k not in ("reads", "attempts")} for run in (off, on)]
+        assert same[0] == same[1], (case, same)
+    assert [run["problem"] for run in runs[:len(cases)]] == ["", "", "", "", "a reader holds the switch"], [run["problem"] for run in runs]
