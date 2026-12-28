@@ -30949,13 +30949,15 @@ void MainWindow::seedPlaybackQualityActiveStateForCurrentContext( void )
         std::memory_order_release );
 }
 
-void MainWindow::resetPlaybackQualityAutoRunState( void )
+void MainWindow::resetPlaybackQualityAutoRunState( bool controllerKeepsScale )
 {
+    const int activeScale = m_playbackQualityActiveScale;
     seedPlaybackQualityActiveStateForCurrentContext();
     m_playbackQualityFrameCounter = 0;
     m_playbackQualityLastPresentedTime = 0.0;
     m_playbackQualitySampler.reset();
-    m_cpuAutoScaleController.reset( m_playbackQualityActiveScale );
+    m_playbackQualityActiveScale = playbackScaleAfterAutoRunReset(
+        m_cpuAutoScaleController, activeScale, m_playbackQualityActiveScale, controllerKeepsScale );
     m_cpuAutoScaleLastPresentTime = 0.0;
     m_playbackQualityAutoCapabilityTracker.reset();
     m_playbackQualityAutoDecisionBudgetMs =
@@ -31852,6 +31854,30 @@ bool MainWindow::playbackScalePolicyPinsX8( int envScale ) const
         && m_fileLoaded
         && m_pMlvObject
         && llrpGetDualIsoMode( m_pMlvObject );
+}
+
+/* True when the CPU auto-scale controller, and not the Auto sampler, sets the
+ * active scale of this Play. */
+bool MainWindow::cpuAutoScaleControllerOwnsScale( void ) const
+{
+    if( !ui->actionPlay->isChecked() )
+    {
+        return false;
+    }
+    const int envScaleOverride = playback_scale_factor_env_override();
+    const bool autoDiagnosticActive =
+        m_playbackQualityMode == static_cast<int>( PlaybackQualityMode::Auto )
+        && playback_auto_fast_path_diag_mode()
+               != PlaybackAutoFastPathDiagnosticMode::Normal;
+    return playbackCpuAutoScaleControllerOwnsScale(
+        true,
+        cudaPlaybackReconBackendUsable(),
+        playback_recon_requested_by_environment(),
+        playbackQualityModeFromInt( m_playbackQualityMode ),
+        envScaleOverride,
+        m_playbackScaleFactorOverride,
+        playbackScalePolicyPinsX8( envScaleOverride ),
+        autoDiagnosticActive );
 }
 
 int MainWindow::playbackScaleFactorPolicyDecision( void ) const
@@ -44826,23 +44852,7 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
     }
     /* Exactly one owner sets the active scale of this presented frame: the CPU
      * auto-scale controller or the Auto sampler. Worked out once for both. */
-    bool cpuAutoScaleOwnsScale = false;
-    if( ui->actionPlay->isChecked() )
-    {
-        const int envScaleOverride = playback_scale_factor_env_override();
-        const bool autoDiagnosticActive =
-            m_playbackQualityMode == static_cast<int>( PlaybackQualityMode::Auto )
-            && playback_auto_fast_path_diag_mode()
-                   != PlaybackAutoFastPathDiagnosticMode::Normal;
-        cpuAutoScaleOwnsScale = playbackCpuAutoScaleControllerOwnsScale(
-            true,
-            cudaPlaybackReconBackendUsable(),
-            playbackQualityModeFromInt( m_playbackQualityMode ),
-            envScaleOverride,
-            m_playbackScaleFactorOverride,
-            playbackScalePolicyPinsX8( envScaleOverride ),
-            autoDiagnosticActive );
-    }
+    const bool cpuAutoScaleOwnsScale = cpuAutoScaleControllerOwnsScale();
     if( ui->actionPlay->isChecked() && m_playbackQualityMode == 2 )
     {
         const PlaybackAutoFastPathDiagnosticMode fastDiagMode =

@@ -174,10 +174,11 @@ bool controller_owns( PlaybackQualityMode mode,
                       bool pinnedX8 = false,
                       bool diagnostic = false,
                       bool playing = true,
-                      bool cuda = false )
+                      bool cuda = false,
+                      bool reconRequested = true )
 {
     return playbackCpuAutoScaleControllerOwnsScale(
-        playing, cuda, mode, envScale, guiScale, pinnedX8, diagnostic );
+        playing, cuda, reconRequested, mode, envScale, guiScale, pinnedX8, diagnostic );
 }
 
 /* One Play in Auto quality, in the order of MainWindow::finishPresentedFrame:
@@ -1032,16 +1033,23 @@ TEST(PlaybackQualityScaleOwner, FinishPresentedFrameAsksOnceAndGatesBothSides)
     ASSERT_FALSE( finish.isEmpty() );
 
     ASSERT_EQ( 1, static_cast<int>( finish.count(
-        QStringLiteral( "playbackCpuAutoScaleControllerOwnsScale(" ) ) ) );
+        QStringLiteral( "cpuAutoScaleControllerOwnsScale(" ) ) ) );
     ASSERT_EQ( 1, static_cast<int>( finish.count(
-        QStringLiteral( "bool cpuAutoScaleOwnsScale = false;" ) ) ) );
-    ASSERT_EQ( 2, static_cast<int>( finish.count(
         QStringLiteral( "cpuAutoScaleOwnsScale = " ) ) ) );
-    ASSERT_TRUE( finish.contains(
-        QStringLiteral( "playbackScalePolicyPinsX8( envScaleOverride )" ) ) );
 
-    const int owner = static_cast<int>( finish.indexOf(
-        QStringLiteral( "cpuAutoScaleOwnsScale = playbackCpuAutoScaleControllerOwnsScale(" ) ) );
+    const QString owns = main_window_function(
+        QStringLiteral( "bool MainWindow::cpuAutoScaleControllerOwnsScale( void ) const" ) );
+    ASSERT_TRUE( owns.contains(
+        QStringLiteral( "{ if( !ui->actionPlay->isChecked() ) { return false; }" ) ) );
+    ASSERT_TRUE( owns.contains( QStringLiteral(
+        "return playbackCpuAutoScaleControllerOwnsScale( true, cudaPlaybackReconBackendUsable(), "
+        "playback_recon_requested_by_environment(), "
+        "playbackQualityModeFromInt( m_playbackQualityMode ), envScaleOverride, "
+        "m_playbackScaleFactorOverride, playbackScalePolicyPinsX8( envScaleOverride ), "
+        "autoDiagnosticActive );" ) ) );
+
+    const int owner = static_cast<int>( finish.indexOf( QStringLiteral(
+        "const bool cpuAutoScaleOwnsScale = cpuAutoScaleControllerOwnsScale();" ) ) );
     const int autoBlock = static_cast<int>( finish.indexOf(
         QStringLiteral( "if( ui->actionPlay->isChecked() && m_playbackQualityMode == 2 )" ) ) );
     const int sampler = static_cast<int>( finish.indexOf(

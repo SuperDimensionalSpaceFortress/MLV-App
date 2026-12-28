@@ -1097,6 +1097,7 @@ inline double playbackCpuAutoScaleBudgetMs( double playbackFps )
  * it pins at x8, and an Auto diagnostic keeps the scale that it forces. */
 inline bool playbackCpuAutoScaleControllerOwnsScale( bool playing,
                                                      bool cudaReconUsable,
+                                                     bool reconRequested,
                                                      PlaybackQualityMode qualityMode,
                                                      int envScaleOverride,
                                                      int guiScaleOverride,
@@ -1104,6 +1105,7 @@ inline bool playbackCpuAutoScaleControllerOwnsScale( bool playing,
                                                      bool autoDiagnosticActive )
 {
     (void)qualityMode; /* no quality mode is an exception */
+    (void)reconRequested;
     const bool automaticScale =
         envScaleOverride == -1 || ( envScaleOverride == 0 && guiScaleOverride == 0 );
     return playing
@@ -1128,6 +1130,19 @@ inline PlaybackQualityAutoSampler::Decision playbackAutoDecisionForScaleOwner(
         decision.useHqMean23 = activeHq;
     }
     return decision;
+}
+
+/* The active scale after a reset of the Auto run state. The controller starts
+ * again from the seeded scale. */
+inline int playbackScaleAfterAutoRunReset( PlaybackQualityCpuAutoScaleController & controller,
+                                           int activeScale,
+                                           int seededScale,
+                                           bool controllerKeepsScale )
+{
+    (void)activeScale;
+    (void)controllerKeepsScale;
+    controller.reset( seededScale );
+    return seededScale;
 }
 
 struct PlaybackQualityAutoCapabilityTracker
