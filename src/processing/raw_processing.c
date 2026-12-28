@@ -735,7 +735,8 @@ int processingGetGamutCount(void)
 /* Easy way to deal with storing blurred images/stuff that takes ages to calculate */
 processing_buffer_t * new_image_buffer()
 {
-    return (processing_buffer_t *)calloc(sizeof(processing_buffer_t),1);
+    processing_buffer_t * buffer = (processing_buffer_t *)calloc(sizeof(processing_buffer_t),1);
+    return buffer;
 }
 void buffer_set_size(processing_buffer_t * buffer, int width, int height)
 {
@@ -754,7 +755,7 @@ uint16_t * get_buffer(processing_buffer_t * buffer)
 }
 void free_image_buffer(processing_buffer_t * buffer)
 {
-    if (buffer == NULL) return;
+    if (!buffer) return;
     if (buffer->image != NULL) free(buffer->image);
     free(buffer);
 }
@@ -1100,18 +1101,17 @@ static int ensure_sharpen_mask_scratch(processingObject_t * processing, size_t p
 /* Allocation half of initProcessingObject: the object and every buffer it owns,
  * without the default setters. processingCloneForAnalysisOnce uses it alone,
  * because it overwrites all the setter output from its source anyway.
- * NULL when one of them gets no memory; the others are freed then. A film net or a first
- * blur image may be missing, as before: the app starts without it, a clone does not. */
+ * NULL when one of them gets no memory; the others are freed then. */
 static processingObject_t * alloc_processing_object_buffers(void)
 {
     processingObject_t * processing = calloc( 1, sizeof(processingObject_t) );
-    if (!processing) return NULL;
 
+    if (!processing) return NULL;
     processing->filter = initFilterObject();
-    if (!processing->filter) goto no_memory;
+    if (!processing->filter) goto failed;
 
     processing->lut = init_lut();
-    if (!processing->lut) goto no_memory;
+    if (!processing->lut) goto failed;
     processing->lut_on = 0;
 
     /* For precalculated matrix values */
@@ -1119,7 +1119,7 @@ static processingObject_t * alloc_processing_object_buffers(void)
     {
         processing->pre_calc_matrix[i] = malloc( 65536 * sizeof(int32_t) );
         processing->pre_calc_matrix_gradient[i] = malloc( 65536 * sizeof(int32_t) );
-        if (!processing->pre_calc_matrix[i] || !processing->pre_calc_matrix_gradient[i]) goto no_memory;
+        if (!processing->pre_calc_matrix[i] || !processing->pre_calc_matrix_gradient[i]) goto failed;
     }
 
     /* A nothing matrix */
@@ -1135,11 +1135,15 @@ static processingObject_t * alloc_processing_object_buffers(void)
     processing->shadows_highlights.blur_image = new_image_buffer();
     processing->shadows_highlights.blur_image_half_in = new_image_buffer();
     processing->shadows_highlights.blur_image_half_out = new_image_buffer();
-    if (!processing->shadows_highlights.blur_image || !processing->shadows_highlights.blur_image_half_in
-        || !processing->shadows_highlights.blur_image_half_out) goto no_memory;
+    if (!processing->shadows_highlights.blur_image ||
+        !processing->shadows_highlights.blur_image_half_in ||
+        !processing->shadows_highlights.blur_image_half_out) goto failed;
     buffer_set_size(processing->shadows_highlights.blur_image, 2, 2); /* Fix craxh */
     buffer_set_size(processing->shadows_highlights.blur_image_half_in, 2, 2);
     buffer_set_size(processing->shadows_highlights.blur_image_half_out, 2, 2);
+    if (!processing->shadows_highlights.blur_image->image ||
+        !processing->shadows_highlights.blur_image_half_in->image ||
+        !processing->shadows_highlights.blur_image_half_out->image) goto failed;
     processing->shadows_highlights.blur_generation = 0;
 
     double rgb_to_YCbCr[7] = {  0.299000,  0.587000,  0.114000,
@@ -1152,7 +1156,7 @@ static processingObject_t * alloc_processing_object_buffers(void)
     for (int i = 0; i < 7; ++i)
     {
         processing->cs_zone.pre_calc_rgb_to_YCbCr[i] = malloc( 65536 * sizeof(int32_t) );
-        if (!processing->cs_zone.pre_calc_rgb_to_YCbCr[i]) goto no_memory;
+        if (!processing->cs_zone.pre_calc_rgb_to_YCbCr[i]) goto failed;
         for (int j = 0; j < 65536; ++j)
         {
             processing->cs_zone.pre_calc_rgb_to_YCbCr[i][j] = (double)j * rgb_to_YCbCr[i];
@@ -1161,7 +1165,7 @@ static processingObject_t * alloc_processing_object_buffers(void)
     for (int i = 0; i < 4; ++i)
     {
         processing->cs_zone.pre_calc_YCbCr_to_rgb[i] = malloc( 65536 * sizeof(int32_t) );
-        if (!processing->cs_zone.pre_calc_YCbCr_to_rgb[i]) goto no_memory;
+        if (!processing->cs_zone.pre_calc_YCbCr_to_rgb[i]) goto failed;
         for (int j = 0; j < 65536; ++j)
         {
             processing->cs_zone.pre_calc_YCbCr_to_rgb[i][j] = (double)(j-32768) * YCbCr_to_rgb[i];
@@ -1177,7 +1181,8 @@ static processingObject_t * alloc_processing_object_buffers(void)
 
     return processing;
 
-no_memory:
+failed:
+    // The root is zero-filled. The normal destructor tolerates partial ownership.
     freeProcessingObject(processing);
     return NULL;
 }
@@ -5901,6 +5906,7 @@ void processingSetTransformation(processingObject_t * processing, int transforma
 /* Decomissions a processing object completely(I hope) */
 void freeProcessingObject(processingObject_t * processing)
 {
+    if (!processing) return;
     if(processing->gradient_mask) free(processing->gradient_mask);
     if(processing->vignette_mask) free(processing->vignette_mask);
     if(processing->sharpen_mask_gray) free(processing->sharpen_mask_gray);
@@ -6124,15 +6130,6 @@ static uint64_t processing_analysis_source_fingerprint(const processingObject_t 
     return hash;
 }
 
-static int has_every_net_and_blur_image(const processingObject_t * processing)
-{
-    const filterObject_t * f = processing->filter;
-    return f->net_fj && f->net_vis3 && f->net_p400 && f->net_kodak_ektar && f->net_toyc && f->net_sepia && f->net_cine1
-        && f->net_cine2 && f->net_cine3 && get_buffer(processing->shadows_highlights.blur_image)
-        && get_buffer(processing->shadows_highlights.blur_image_half_in)
-        && get_buffer(processing->shadows_highlights.blur_image_half_out);
-}
-
 static processingObject_t * processingCloneForAnalysisOnce(const processingObject_t * src)
 {
     /* init always installs a transfer function: a source without one got no memory for it */
@@ -6144,9 +6141,8 @@ static processingObject_t * processingCloneForAnalysisOnce(const processingObjec
     /* The default setters in initProcessingObject (about 15 tinyexpr gamma-table
      * builds) are overwritten below by *clone = *src, so only allocate. */
     processingObject_t * clone = alloc_processing_object_buffers();
-    if (!clone || !has_every_net_and_blur_image(clone))
+    if (!clone)
     {
-        processingFreeClone(clone);
         return NULL;
     }
 

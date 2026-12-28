@@ -22,6 +22,8 @@ public:
     static bool loadFromFile(const QString &receiptPath,
                              ReceiptSettings *receipt,
                              QString *errorMsg);
+    static bool loadFromFile(const QString &receiptPath, ReceiptSettings *receipt,
+                             QString *errorMsg, QString *parsedSha256);
 
     /* Parse an owned in-memory receipt using the file reader's version and
      * opt-out rules. On failure the caller's settings remain unchanged. */
@@ -46,7 +48,7 @@ private:
     static bool parseReceipt(QByteArray &receiptBytes,
                              const QString &receiptPath,
                              ReceiptSettings *receipt,
-                             QString *errorMsg);
+                             QString *errorMsg, QString *parsedSha256 = nullptr);
 
     /* Internal XML element parser — copied from
      * MainWindow::readXmlElementsFromFile() to avoid MainWindow

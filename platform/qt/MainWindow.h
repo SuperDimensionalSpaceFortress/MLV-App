@@ -34,6 +34,10 @@
 #include "../../src/batch/RawLevelsValidator.h"   // rawlevels::Policy (RAW-LEVELS-AUTO-DETECT-1)
 #include "LookAssistAnalysisPump.h"
 #include "LookAssistLifecyclePolicy.h"
+#include "ModalPromptHold.h"
+#include "PromptGates.h"
+#include "Updater/StartupUpdateCheck.h"
+#include "Updater/Updater.h"
 #include "DynamicLookAssistSampler.h"
 #include "DynamicLookSet.h"
 #include "DynamicLookBaseKey.h"
@@ -1082,6 +1086,8 @@ private:
     bool m_fullscreenBarSawMove = false;
     bool m_fullscreenBarSummaryEmitted = false;
     bool m_inOpeningProcess;
+    bool m_workPumping = false;   // ASYNC-UPDATER-1138-1: in the event pump of an import, or between the old clip and the new one
+    bool m_closing = false;       // ASYNC-UPDATER-1138-1: in closeEvent(), and for good after a close that was not cancelled
     bool m_setSliders;
     int m_timerId;
     int m_timerCacheId;
@@ -1097,6 +1103,7 @@ private:
     bool m_audioExportEnabled;
     bool m_hdrExport;
     bool m_exportAbortPressed;
+    bool m_exportRenderFailed = false; // RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a frame of this batch could not be rendered
     // r3: an export job whose open a busy prep task refused is retried, not dropped.
     bool m_exportRetryHeadJob = false;
     int m_exportOpenAbortRetries = 0;
@@ -1225,6 +1232,14 @@ private:
     int m_lookAssistApplyTimingDepth = 0;
     // A session is open while a first-frame analysis runs with the GUI thread pumping.
     look_assist_pump::AnalysisPump m_lookAssistPump;
+    // Open while the Transcode and Import dialog runs: prompts that arrive by themselves wait for its import.
+    ModalPromptHold m_modalPromptHold;
+    // Those prompts go through here: they wait for that import, for an analysis and for any other running work.
+    PromptGates<look_assist_pump::AnalysisPump> m_promptGates{ m_modalPromptHold, m_lookAssistPump,
+        [this]() { return automaticPromptWouldInterrupt(); },
+        [this]( int ms, std::function<void()> wake ) { QTimer::singleShot( ms, this, std::move( wake ) ); } };
+    Updater *m_pUpdateChecker = nullptr;
+    StartupUpdateCheck m_startupCheck;
     bool m_lookAssistResizeHeld = false;
     bool m_lastLookAssistFrameReadyAborted = false;
     bool m_lastLookAssistSyncGradeApplied = false;
@@ -1232,6 +1247,7 @@ private:
     int m_lookAssistForceSyncDepth = 0;
     uint64_t m_lookAssistManualEditSerial = 0;
     uint64_t m_lookAssistDeferredGeneration = 0;
+    uint64_t m_cutInLookPending = 0;
     ReceiptSettings *m_lookAssistPendingAfterPlayReceipt = nullptr;
     // The GUI thread owns these checks. A Stop, held callback or modal edit
     // must not give an old automated preparation a fresh clock.
@@ -1367,6 +1383,8 @@ private:
     lookassist::LookAssistAnalysisCacheKey buildLookAssistAnalysisCacheKey( ReceiptSettings *receipt, int analysisFrame );
     void storeLookAssistAnalysisCache( ReceiptSettings *receipt, int requestedFrame, int representativeFrame, bool safetyFallback, int baseTemp, int baseTint );
     bool tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysisFrame );
+    void applyLookAssistEntry( ReceiptSettings *receipt, int analysisFrame,
+                               const lookassist::LookAssistAnalysisCacheEntry &cached );
     bool m_autoPlayNextWaitingForLookAssist = false;
     look_assist_lifecycle::NextClipAdmission m_nextClipAdmission;
     look_assist_lifecycle::LookTarget m_nextClipTarget;
@@ -2300,6 +2318,8 @@ private:
     bool m_gpuPlaybackReconPolicyLibraryReady = false;
     bool m_headlessPlaybackProfileUsePlaybackPolicy = false;
     bool m_headlessPlaybackProfileActive = false;
+    // Only this window's receipt verification import bypasses cached metadata.
+    bool m_receiptParityScan = false;
     /* INAPP-BATCH-SPLIT-C-GUI-1 r6 (adversary b5b3d699 A1): set while an automation run opens a clip or applies a receipt.
      * reportUnattended then writes the message to stderr instead of a dialog (true = handled), keeping each error here. */
     QStringList *m_unattendedProblems = nullptr;
@@ -2920,6 +2940,10 @@ private:
     bool isExportSequence( void );
     void setMarkColor(int clipNr , uint8_t mark);
     void focusPixelCheckAndInstallation( void );
+    // An empty changelog lets the dialog make its own request.
+    void showUpdateDialog( const Updater::ChangeLog &found, const QString &downloadUrl );
+    void armStartupUpdateCheck( void );
+    bool automaticPromptWouldInterrupt( void ) const;
     void checkFocusPixelUpdate( void );
     QModelIndexList selectedClipsList( void );
     //IN-APP-BATCH-QUEUE-1: the Batch Queue dock (created on first use).

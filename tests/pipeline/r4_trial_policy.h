@@ -33,17 +33,24 @@ inline double stallReadingMs( double readingMs, double callMs )
     return callMs + ( excess < kProbeAllowanceMs ? excess : kProbeAllowanceMs );
 }
 
+// The most clean renders a GOOD frame's wait may take (CI-FLAKE-CORRUPT-FRAME-R4-FIXED-LIMIT-1, a hub ruling). Healthy waits
+// read up to 2.55 hosted and 4.06 on 2 CPUs; the 2 of before failed 2 of 11 hosted jobs without any defect. The cost: a real
+// wait between 2 and 5 renders is not caught, and no live R4 row injects a held cache worker. A DAMAGED frame's limits did not move.
+const double kGoodFrameRenders = 5.0;
+
 // R4 on one bad frame: the first visit costs at most one clean render (the failed decode), the second visit is no
 // decode and no cache wait, and a good frame behind it is a cache hit or one wait on a worker that may be mid-frame.
 inline bool entryBoundsHold( double refMs, double badFirstMs, double badSecondMs, double worstGoodMs )
 {
-    return badFirstMs <= refMs + kSlackMs && badSecondMs <= kSlackMs && worstGoodMs <= 2.0 * refMs + kSlackMs;
+    return badFirstMs <= refMs + kSlackMs && badSecondMs <= kSlackMs && worstGoodMs <= kGoodFrameRenders * refMs + kSlackMs;
 }
 
-// R4 on a damaged span: every call into the span and the seek past it cost at most two clean renders.
-inline bool spanBoundsHold( double refMs, double worstSpanMs, double seekMs )
+// R4 on a damaged span: a damaged visit costs at most two clean renders; the good frame before the span (in worstSpanMs, the
+// worst call of all) and the seek past it at most kGoodFrameRenders.
+inline bool spanBoundsHold( double refMs, double worstSpanMs, double worstDamagedMs, double seekMs )
 {
-    return worstSpanMs <= 2.0 * refMs + kSlackMs && seekMs <= 2.0 * refMs + kSlackMs;
+    const double goodMs = kGoodFrameRenders * refMs + kSlackMs;
+    return worstDamagedMs <= 2.0 * refMs + kSlackMs && worstSpanMs <= goodMs && seekMs <= goodMs;
 }
 
 // The clean reference a trial is held to: the lowest clean render of this trial and every earlier one. A retry can only
@@ -544,7 +551,7 @@ Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t 
         if( !ops.knownBad( i ) ) return Outcome::SpanNotKnownBad;
     if( s.cachedGood == 0 ) return Outcome::NoCache;   // A2 sibling: no good visit was served by a cache worker
     if( !comparable ) return Outcome::NotComparable;   // pass-4 A4
-    return spanBoundsHold( s.refMs, s.worstSpanMs, s.seekMs ) ? Outcome::Held : Outcome::OutOfBounds;
+    return spanBoundsHold( s.refMs, s.worstSpanMs, s.worstDamagedMs, s.seekMs ) ? Outcome::Held : Outcome::OutOfBounds;
 }
 
 // R4 on the draw path (R4_G7): every draw of the redraw walk, the damaged frames included, costs at most two clean draws

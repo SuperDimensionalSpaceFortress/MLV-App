@@ -169,18 +169,15 @@ TEST(LookAssistClone, ACloneWithoutMemoryAtAnyAllocationIsNullAndLeavesNothing)
     }
 }
 
-TEST(LookAssistClone, TheAppStillStartsWithoutAFilmNetOrAFirstBlurImage)
+TEST(LookAssistClone, AFullInitWithoutAFilmNetOrAFirstBlurImageIsNullAndLeavesNothing)
 {
     // The order of the full init: the object, the filter, its 9 nets (3 to 11), the LUT, 18 tables, 3 buffers, their images (34 to 36).
     for( const int n : { 3, 4, 5, 6, 7, 8, 9, 10, 11, 34, 35, 36 } )
     {
         processingObject_t * made = madeWithFailureAt(n, []() { return initProcessingObject(); });
-        ASSERT_TRUE(made != nullptr);
-        ASSERT_TRUE(made->transfer_function != nullptr);
-        processingObject_t * clone = processingCloneForRenderOverride(made); // has what the source is missing
-        ASSERT_TRUE(clone != nullptr);
-        processingFreeClone(clone);
-        freeProcessingObject(made);
+        ASSERT_TRUE(made == nullptr);
+        ASSERT_TRUE(g_seam.calls >= n); // the failure did happen
+        ASSERT_EQ(0, alive());
     }
 }
 
