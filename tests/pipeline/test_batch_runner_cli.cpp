@@ -3703,23 +3703,20 @@ TEST(BatchRunnerCli, ScalePoolStart_AFailedStartNamesAPartialThatStaysHeld)
     ASSERT_EQ(2000, static_cast<int>(removal.now)); /* it tried up to the bound, and no longer */
 }
 
-/* TIMING_SWEEP of that exit, on both sides of the bound, with quick tries and with slow ones whose waits end late. The removal
- * alone is swept on a finer grid in PartialRemovalKeepsItsBound. */
+/* TIMING_SWEEP of that exit, on both sides of the bound, with quick tries and with a slow one whose wait ends late. Few points,
+ * because each is a whole export of about 6 s: the removal alone is swept on a fine grid in PartialRemovalKeepsItsBound. */
 TEST(BatchRunnerCli, ScalePoolStart_AFailedStartKeepsTheRemovalsBound)
 {
     if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
-    struct Pace { qint64 tryMs; qint64 overshootMs; qint64 surelyGone; }; /* let go by then, it is removed */
-    for( const Pace &pace : { Pace{ 0, 0, 1999 }, Pace{ 680, 15, 1255 } } )
-    for( const qint64 releaseAt : { 25, 500, 1255, 1999, 2001, 2500, -1 } )
+    struct Point { qint64 tryMs; qint64 overshootMs; qint64 releaseAt; int left; };
+    for( const Point &p : { Point{ 0, 0, 1999, 0 }, Point{ 0, 0, 2001, 1 }, Point{ 680, 15, 1255, 0 }, Point{ 680, 15, 2001, 1 } } )
     {
         FakeRemoval removal;
-        removal.tryMs = pace.tryMs;
-        removal.overshootMs = pace.overshootMs;
-        removal.releaseAt = releaseAt;
-        const int left = failedScalePoolStartWith(removal).filesLeft;
-        if( releaseAt > 0 && releaseAt <= pace.surelyGone ) ASSERT_EQ(0, left);
-        if( releaseAt < 0 || releaseAt > 2000 ) ASSERT_EQ(1, left);
-        ASSERT_TRUE(removal.now <= 2000 + pace.tryMs);
+        removal.tryMs = p.tryMs;
+        removal.overshootMs = p.overshootMs;
+        removal.releaseAt = p.releaseAt;
+        ASSERT_EQ(p.left, failedScalePoolStartWith(removal).filesLeft);
+        ASSERT_TRUE(removal.now <= 2000 + p.tryMs);
     }
 }
 
