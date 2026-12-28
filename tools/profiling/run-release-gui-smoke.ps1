@@ -2291,16 +2291,27 @@ $dualIsoMixChromaSummaryLine = $recentLines |
 # a clip name) selects nothing.
 $ownEvent = '^(?:\[[^\]]*\] ){0,3}interaction_trace event='
 # RULE 2026-06-27: the measured look is the one of the analysis BEFORE playback, never a later frame=0 PLAYBACK reapply, so every record of the
-# settled state is read from the lines before the first play.toggled.begin (codex.md SEQ182 / claude.md SEQ37).
+# settled state is read from the lines before the first start of playback (codex.md SEQ182 / claude.md SEQ37).
+# r7 (sol r6): that start is the Play toggle with checked=1 or playback_smoke.start, whichever stands first (checked=0 stops playback). Every scan
+# that proves a look, refuses it or calls its record unreadable reads this one window, and a snapshot without a start line proves no look.
+$startLine = $ownEvent + 'play\.toggled\.begin checked=1(?!\S)|^(?:\[[^\]]*\] ){0,3}playback_smoke\.start(?!\S)'
 $playStartIdx = -1
 for ($i = 0; $i -lt $recentLines.Count; $i++) {
-    if ($recentLines[$i] -cmatch ($ownEvent + 'play\.toggled\.begin(?!\S)')) { $playStartIdx = $i; break }
+    if ($recentLines[$i] -cmatch $startLine) { $playStartIdx = $i; break }
 }
 $beforePlay = @(if ($playStartIdx -lt 0) { $recentLines } elseif ($playStartIdx -gt 0) { $recentLines[0..($playStartIdx - 1)] })
 # r6 (sol r5): ONE record proves the look, the newest look record before Play. The app writes look_assist.grade.applied only for a cache hit and for
 # manual Dual ISO. The sync apply, the async apply and both safety fallbacks write only the older records, so those stay evidence too.
-# A record is whole when it holds the fields below, scene and flavor as words and the others as numbers: the app writes them in one fixed order and
-# the last one here is the last it always writes, so a cut line has lost it.
+# A record is whole when it holds the fields below: the app writes them in one fixed order and the last one here is the last it always writes (film,
+# vision50d and alexa add grade= after flavor= on the sync apply). A field with a closed set of words must be one of them, spelled exactly; the
+# words are those of lookAssistFlavorName, lookAssistSceneName and the grade ids (src/batch/LookAssistAnalysis.cpp) and bool01 (MainWindow.cpp).
+$lookWords = @{
+    flavor = 'classic', 'cinematic', 'film', 'vision50d', 'alexa'
+    scene = 'night', 'artificial-lights', 'shade', 'bright-sun'
+    fallback = '0', '1'
+    valid = '0', '1'
+    grade = 'film-v3', 'vision50d-v1', 'alexa-v1', 'skipped_user_curve', 'none'
+}
 $lookFields = @{
     'look_assist.grade.applied' = 'flavor', 'fallback', 'exp', 'temp', 'tint', 'keyframes'
     'look_assist.apply.result' = 'scene', 'preset_exp', 'final_temp', 'final_tint', 'flavor'
@@ -2321,7 +2332,10 @@ for ($i = 0; $i -lt $beforePlay.Count; $i++) {
     elseif ($eventName -cmatch '^(look_assist\.(setSliders|toggle)\.begin|clip_lifecycle\.free)$') { $takenBackAt = $i }
     elseif ($eventName -cmatch '^look_assist\.(apply\.async_dispatch|async_invalidated)$') {
         $takenBackAt = $i
-        $newestGeneration = if ($beforePlay[$i] -cmatch ' generation=(\d+)(?!\S)') { $Matches[1] } else { $null }
+        # '' is a number that cannot be read, so no async result can carry it; $null stays "no such line in the window". The dispatch writes
+        # frame= after its number, so a cut inside the number is seen there.
+        $numbered = if ($eventName -clike '*dispatch') { ' generation=(\d+) frame=' } else { ' generation=(\d+)(?!\S)' }
+        $newestGeneration = if ((Test-GuiSmokeLogRecordReadable -Line $beforePlay[$i]) -and $beforePlay[$i] -cmatch $numbered) { $Matches[1] } else { '' }
     }
 }
 $lookAssistSettleLine = if ($settledAt -ge 0) { $beforePlay[$settledAt] } else { $null }
@@ -2330,7 +2344,7 @@ $lookAssistGradeLine = if ($lookName -ceq 'look_assist.grade.applied') { $before
 $lookAssistApplyLine = if ($lookName -ceq 'look_assist.apply.result') { $beforePlay[$lookAt] } else { $null }
 $lookAssistAsyncApplyLine = if ($lookName -ceq 'look_assist.apply.auto_wb_async_applied') { $beforePlay[$lookAt] } else { $null }
 $lookAssistSafetyFallbackLine = if ($lookName -ceq 'look_assist.apply.safety_fallback') { $beforePlay[$lookAt] } else { $null }
-$unreadableLook = @($recentLines | Where-Object {
+$unreadableLook = @($beforePlay | Where-Object {
     $_ -cmatch ($ownEvent + '(?<name>look_assist\.\S+)') -and $lookFields.Keys -ccontains $Matches['name'] -and -not (Test-GuiSmokeLogRecordReadable -Line $_)
 }).Count -gt 0
 $playbackPolicyLine = $recentLines |
@@ -2397,24 +2411,27 @@ $lookAssistSafetyFallback = if ($lookAssistSafetyFallbackLine) { Convert-Playbac
 $visualState = if ($visualStateLine) { Convert-PlaybackLogLineToReadableObject $visualStateLine } else { $null }
 $lookAssistGrade = if ($lookAssistGradeLine) { Convert-PlaybackLogLineToReadableObject $lookAssistGradeLine } else { $null }
 $look = foreach ($record in $lookAssistGrade, $lookAssistApply, $lookAssistAsyncApply, $lookAssistSafetyFallback) { if ($null -ne $record) { $record } }
-# The look counts when its record is whole, newer than the last line that ends a look, from the newest generation, and was there when the app settled.
-$lookStands = $null -ne $look -and $lookAt -gt $takenBackAt -and $lookAt -lt $settledAt -and
+# The look counts when its record is whole, newer than the last line that ends a look, from the newest generation, was there when the app settled,
+# and names the one scene of settle and visual state. A sync record has no generation; an async one counts only under the newest number.
+$lookStands = $playStartIdx -ge 0 -and $null -ne $look -and $lookAt -gt $takenBackAt -and $lookAt -lt $settledAt -and $settledAt -lt $visualAt -and
     $look.frame -is [long] -and $look.frame -ge 0 -and
     @($lookFields[$lookName] | Where-Object {
-        if ($_ -in 'scene', 'flavor') { [string]::IsNullOrWhiteSpace([string]$look.$_) } else { $look.$_ -isnot [long] -and $look.$_ -isnot [double] }
+        if ($lookWords.ContainsKey($_)) { $lookWords[$_] -cnotcontains [string]$look.$_ } else { $look.$_ -isnot [long] -and $look.$_ -isnot [double] }
     }).Count -eq 0 -and
+    ($lookName -cne 'look_assist.apply.result' -or $look.flavor -cin 'classic', 'cinematic' -or $lookWords.grade -ccontains $look.grade) -and
+    ($lookName -cne 'look_assist.apply.safety_fallback' -or $beforePlay[$lookAt] -cmatch ' visible_green_axis=-?\d+\.\d{3}(?!\S)') -and
     ($null -eq $look.generation -or $null -eq $newestGeneration -or [string]$look.generation -ceq $newestGeneration) -and
     $null -ne $lookAssistSettle -and $lookAssistSettle.enabled -eq 1 -and $lookAssistSettle.diagnostics_valid -eq 1 -and
-    -not [string]::IsNullOrWhiteSpace([string]$lookAssistSettle.scene)
+    $lookWords.scene -ccontains $lookAssistSettle.scene -and
+    $null -ne $visualState -and $visualState.look_assist_scene -ceq $lookAssistSettle.scene -and
+    ($null -eq $look.scene -or $look.scene -ceq $lookAssistSettle.scene)
 if ($lookStands -and $lookAssistGrade) {
     # the grade line names its controls, so they must be the ones that Play starts with
-    $lookStands = $settledAt -lt $visualAt -and $null -ne $visualState -and
-        $look.fallback -is [long] -and $look.fallback -in 0,1 -and $look.keyframes -is [long] -and
+    $lookStands = $look.keyframes -is [long] -and
         $look.exp -is [long] -and $visualState.exposure -is [long] -and $look.exp -eq $visualState.exposure -and
         $look.temp -is [long] -and $visualState.temperature -is [long] -and $look.temp -eq $visualState.temperature -and
         $look.tint -is [long] -and $visualState.tint -is [long] -and $look.tint -eq $visualState.tint -and
-        $visualState.look_assist_enabled -eq 1 -and $visualState.look_assist_diagnostics_valid -eq 1 -and
-        $visualState.look_assist_scene -ceq $lookAssistSettle.scene
+        $visualState.look_assist_enabled -eq 1 -and $visualState.look_assist_diagnostics_valid -eq 1
 }
 # The receipt describes the look that counts and no other one.
 if (-not $lookStands) { $lookAssistGrade = $lookAssistApply = $lookAssistAsyncApply = $lookAssistSafetyFallback = $null }

@@ -2267,6 +2267,133 @@ class LogRecordBodyParityTests(unittest.TestCase):
             ("dispatch 2, late fallback 1", no, [self.DISPATCH, two(self.DISPATCH), self.SAFETY] + end),
             ("invalidated, late apply 1", no, [self.DISPATCH, invalid, self.ASYNC] + end)])
 
+    # r7 (sol r6): one evidence window, a whole record, an unknown generation is not "no generation", and one scene.
+    START = "playback_smoke.start session=1 position=0 cut_in=1 cut_out=300"
+    SYNC_SAFETY = SAFETY.replace(" generation=1", "")
+    # film, vision50d and alexa write grade= after flavor= (MainWindow.cpp, filmGradeLogTail on look_assist.apply.result)
+    FILM = APPLY.replace("flavor=classic", "flavor=film grade=film-v3")
+    NOT_APPLIED = (False, False, False)
+
+    def test_red_sol_r6_1_a_cut_last_value_is_no_apply(self) -> None:
+        """The literal input is flavor=c. The words come from lookAssistFlavorName and lookAssistSceneName (src/batch/LookAssistAnalysis.cpp),
+        the grade ids from lookAssistGradeIdForFlavor and lookAssistGradeDecision there, 0 and 1 from bool01 (MainWindow.cpp), and
+        visible_green_axis is written with three decimals (MainWindow.cpp, look_assist.apply.safety_fallback)."""
+        end, older, graded = [self.SETTLE, self.VISUAL, self.PLAY], (True, False, False), (True, True, False)
+        bad = [self.APPLY.replace("flavor=classic", "flavor=c"), self.APPLY.replace("flavor=classic", "flavor=Classic"),
+               self.GRADE.replace("flavor=classic", "flavor=c"), self.ASYNC.replace("valid=1", "valid=2"),
+               self.SAFETY.replace("12.250", "12.2"), self.SYNC_SAFETY.replace("12.250", "12.25"),
+               self.FILM.replace(" grade=film-v3", ""), self.FILM.replace("grade=film-v3", "grade=film-v")]
+        good = [(self.FILM, older), (self.FILM.replace("film grade=film-v3", "vision50d grade=vision50d-v1"), older),
+                (self.FILM.replace("film grade=film-v3", "alexa grade=skipped_user_curve"), older),
+                (self.APPLY.replace("flavor=classic", "flavor=cinematic"), older), (self.ASYNC.replace("valid=1", "valid=0"), older),
+                (self.GRADE.replace("flavor=classic", "flavor=alexa"), graded), (self.SYNC_SAFETY, (True, False, True))]
+        self._assert_look_verdicts([("cut: " + record, self.NOT_APPLIED, [record] + end) for record in bad]
+                                   + [("whole: " + record, want, [record] + end) for record, want in good])
+
+    def test_red_sol_r6_2_the_window_ends_at_the_first_start_of_playback(self) -> None:
+        """The literal input is playback_smoke.start with no toggle line kept. A toggle with checked=0 is no start, and no start proves nothing."""
+        settle, visual, play, stop = self.SETTLE, self.VISUAL, self.PLAY, self.PLAY.replace("checked=1", "checked=0")
+        older, graded = (True, False, False), (True, True, False)
+        rows = []
+        for record, want in ((self.APPLY, older), (self.ASYNC, older), (self.SAFETY, (True, False, True)), (self.GRADE, graded)):
+            proof = [record, settle, visual]
+            rows += [("after the start line: " + record, self.NOT_APPLIED, [self.START] + proof),
+                     ("no start line: " + record, self.NOT_APPLIED, proof),
+                     ("only a stop: " + record, self.NOT_APPLIED, proof + [stop]),
+                     ("settled after the start line: " + record, self.NOT_APPLIED, [record, self.START, settle, visual, play]),
+                     ("a stop before the look: " + record, want, [stop] + proof + [play]),
+                     ("the start line alone ends the window: " + record, want, proof + [self.START])]
+        self._assert_look_verdicts(rows)
+
+    def test_red_sol_r6_3_an_unreadable_record_after_play_rejects_nothing(self) -> None:
+        """The literal input is APPLY, SETTLE, VISUAL, PLAY, SAFETY with an unreadable location. The same record before Play still fails."""
+        src, tail = RUNNER.read_text(encoding="utf-8"), " (C:/b/M.cpp:"
+        proof, logs, want = [self.APPLY, self.SETTLE, self.VISUAL], [], []
+        for record in (self.SAFETY, self.APPLY, self.ASYNC, self.GRADE):
+            logs += [proof + [self.PLAY, record + tail], proof + [self.START, record + tail], [record + tail] + proof + [self.PLAY]]
+            want += [[True, False], [True, False], [True, True]]
+        with tempfile.TemporaryDirectory(prefix="look-unreadable-") as tmp:
+            table = Path(tmp) / "rows.json"
+            table.write_text(json.dumps(logs), encoding="utf-8")
+            got = _pwsh(
+                f". {_q(GATE)}; $ErrorActionPreference='Stop'; $RequireLookAssist = $true; "
+                f"$cases = Get-Content -Raw -LiteralPath {_q(table)} | ConvertFrom-Json\n"
+                "$out = foreach ($recentLines in $cases) { $validationFailures = @()\n"
+                + src_slice(src, "$dualIsoMixChromaSummaryLine = ", "$playbackPolicyLine = ")
+                + src_slice(src, "$lookAssistSettle = if", "$playbackPolicy = if") + src_slice(src, "$lookAssistApplied =", "$scaleRequestStart =")
+                + src_slice(src, "if ($visualStateLine -and $null -eq $visualState)", "if ($RequireLookAssist -and\n")
+                + ", @([bool]$lookAssistApplied, (($validationFailures -join '|') -like '*A Look Assist record was unreadable*')) }\n"
+                "ConvertTo-Json -Compress -InputObject @($out)")
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        for log, expected, verdict in zip(logs, want, json.loads(got.stdout)):
+            with self.subTest(log=log):
+                self.assertEqual(verdict, expected)
+
+    def test_red_sol_r6_4_the_scene_is_one_scene_on_every_route(self) -> None:
+        """The literal input is a sync apply with scene=day beside a night settle and visual state."""
+        settle, visual, play = self.SETTLE, self.VISUAL, self.PLAY
+        other = lambda line: line.replace("scene=night", "scene=shade")
+        rows = [("the literal input", self.NOT_APPLIED, [self.APPLY.replace("scene=night", "scene=day"), settle, visual, play]),
+                ("another scene on the apply", self.NOT_APPLIED, [other(self.APPLY), settle, visual, play])]
+        for record, want in ((self.APPLY, (True, False, False)), (self.ASYNC, (True, False, False)),
+                             (self.SAFETY, (True, False, True)), (self.GRADE, (True, True, False))):
+            rows += [("visual state differs: " + record, self.NOT_APPLIED, [record, settle, other(visual), play]),
+                     ("settle differs: " + record, self.NOT_APPLIED, [record, other(settle), visual, play]),
+                     ("no visual state: " + record, self.NOT_APPLIED, [record, settle, play]),
+                     ("visual state before settle: " + record, self.NOT_APPLIED, [record, visual, settle, play]),
+                     ("no scene the writer has: " + record, self.NOT_APPLIED,
+                      [record.replace("scene=night", "scene=daytime"), settle.replace("scene=night", "scene=daytime"),
+                       visual.replace("scene=night", "scene=daytime"), play]),
+                     ("one scene: " + record, want, [other(record), other(settle), other(visual), play])]
+        self._assert_look_verdicts(rows)
+
+    def test_red_sol_r6_5_an_unknown_generation_admits_no_async_result(self) -> None:
+        """The literal input is a dispatch cut right after `generation=`, then the complete generation-1 async apply."""
+        end = [self.SETTLE, self.VISUAL, self.PLAY]
+        two = self.DISPATCH.replace("generation=1", "generation=2")
+        cut = two[:two.index("generation=") + len("generation=")]
+        invalid = "interaction_trace event=look_assist.async_invalidated reason=switch generation="
+        unknown = [cut, two[:two.index("generation=")].rstrip(), two + " (C:/b/M.cpp:", invalid,
+                   self.DISPATCH[:self.DISPATCH.index("generation=1") + len("generation=1")]]
+        older, fallback, graded = (True, False, False), (True, False, True), (True, True, False)
+        self._assert_look_verdicts(
+            [(f"{line} then {record}", self.NOT_APPLIED, [line, record] + end) for line in unknown for record in (self.ASYNC, self.SAFETY)]
+            + [("no number to carry: " + record, want, [cut, record] + end)
+               for record, want in ((self.APPLY, older), (self.SYNC_SAFETY, fallback), (self.GRADE, graded))]
+            + [("a readable dispatch makes it known again", older, [cut, two, self.ASYNC.replace("generation=1", "generation=2")] + end)])
+
+    def test_cut_fixture_lines_are_credited_only_where_the_rule_reads_whole_fields(self) -> None:
+        """Every fixture line, cut at every character. The oracle is a position in the whole line: a cut counts only at or after `keeps`
+        (None: never). Lines that only take a look back are unread once their event name is cut away, so the look then stands."""
+        load, settle, visual, play = self.TAKE_BACK[0], self.SETTLE, self.VISUAL, self.PLAY
+        end = [settle, visual, play]
+        after = lambda line, text: line.index(text) + len(text)
+        two = self.DISPATCH.replace("generation=1", "generation=2")
+        invalid = "interaction_trace event=look_assist.async_invalidated reason=switch generation=2"
+        sweeps = [(line, lambda cut: [load, cut] + end, None)
+                  for line in (self.GRADE, self.APPLY, self.FILM, self.ASYNC, self.SAFETY, self.SYNC_SAFETY)]
+        sweeps += [
+            (settle, lambda cut: [self.APPLY, cut, visual, play], None),
+            (visual, lambda cut: [self.APPLY, settle, cut, play], after(visual, "look_assist_scene=night")),
+            (visual, lambda cut: [self.GRADE, settle, cut, play], None),
+            (play, lambda cut: [self.APPLY, settle, visual, cut], None),
+            (self.START, lambda cut: [self.APPLY, settle, visual, cut], after(self.START, "playback_smoke.start"))]
+        unread = [(two, lambda cut: [cut, self.ASYNC] + end, after(two, "look_assist.apply.async_dispatch")),
+                  (invalid, lambda cut: [self.DISPATCH, cut, self.ASYNC] + end, after(invalid, "look_assist.async_invalidated"))]
+        unread += [(line, lambda cut, line=line: [self.APPLY, cut] + end, after(line, line.split()[1].removeprefix("event=")))
+                   for line in self.TAKE_BACK]
+        rows, want, labels = [], [], []
+        for line, log, keeps in sweeps + unread:
+            stands_when_unread = (line, log, keeps) in unread
+            for at in range(len(line)):
+                rows.append(log(line[:at]))
+                want.append((at < keeps) if stands_when_unread else (keeps is not None and at >= keeps))
+                labels.append(line[:at])
+        got = [applied for (applied,) in self._look_verdicts(rows, 1)]
+        wrong = [(label, expected) for label, expected, applied in zip(labels, want, got) if applied != expected]
+        print(f"\ncut-sweep: rows={len(rows)} credited={sum(got)} expected={sum(want)} wrong={len(wrong)}")
+        self.assertEqual(len(wrong), 0, wrong[:12])
+
     def test_an_unreadable_look_record_still_fails_a_run_that_another_look_proves(self) -> None:
         src, load = RUNNER.read_text(encoding="utf-8"), self.TAKE_BACK[0]
         for name, record, want in (("unreadable", self.APPLY + " (C:/b/M.cpp:", True), ("readable", self.APPLY + " (C:/b/M.cpp:7)", False)):
@@ -2346,19 +2473,22 @@ class LogRecordBodyParityTests(unittest.TestCase):
         """sol r1 B2, its inputs: an unreadable auto_wb_async_applied / safety_fallback line set applied=true; an unreadable visual_state passed
         -DisableLookAssist."""
         src = RUNNER.read_text(encoding="utf-8")
-        settle = "interaction_trace event=gui_smoke.look_assist_settle enabled=1 diagnostics_valid=1 scene=daytime (C:/b/M.cpp:1)"
+        settle = self.SETTLE + " (C:/b/M.cpp:1)"
+        unreadable = "interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 (C:/b/MainWindow.cpp:"
         for tail in (self.ASYNC + " (C:/b/M.cpp:", self.SAFETY + " (C:/b/M.cpp:", self.ASYNC + " (C:/b/M.cpp:7)"):
-            with self.subTest(line=tail):
-                visual = "interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 (C:/b/MainWindow.cpp:"
-                got = _pwsh(
-                    f". {_q(GATE)}; $recentLines = @({_q(tail)}, {_q(settle)}, {_q(visual)}); "
-                    + src_slice(src, "$dualIsoMixChromaSummaryLine = ", "$playbackPolicyLine = ")
-                    + src_slice(src, "$lookAssistSettle = if", "$playbackPolicy = if") + src_slice(src, "$lookAssistApplied =", "$scaleRequestStart =") +
-                    "[pscustomobject]@{ applied = [bool]$lookAssistApplied; visualNull = ($null -eq $visualState) } | ConvertTo-Json -Compress")
-                self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
-                result = json.loads(got.stdout)
-                self.assertTrue(result["visualNull"], result)
-                self.assertEqual(result["applied"], tail.endswith(":7)"), result)
+            # r7 (sol r6): a look needs a start of playback and one scene, so an unreadable visual state (scene unknown) credits no look
+            for visual, readable in ((unreadable, False), (self.VISUAL, True)):
+                with self.subTest(line=tail, visual=visual):
+                    got = _pwsh(
+                        f". {_q(GATE)}; $recentLines = @({_q(tail)}, {_q(settle)}, {_q(visual)}, {_q(self.PLAY)}); "
+                        + src_slice(src, "$dualIsoMixChromaSummaryLine = ", "$playbackPolicyLine = ")
+                        + src_slice(src, "$lookAssistSettle = if", "$playbackPolicy = if")
+                        + src_slice(src, "$lookAssistApplied =", "$scaleRequestStart =")
+                        + "[pscustomobject]@{ applied = [bool]$lookAssistApplied; visualNull = ($null -eq $visualState) } | ConvertTo-Json -Compress")
+                    self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+                    result = json.loads(got.stdout)
+                    self.assertEqual(result["visualNull"], not readable, result)
+                    self.assertEqual(result["applied"], readable and tail.endswith(":7)"), result)
         self.assertIn('if ($visualStateLine -and $null -eq $visualState)', src)
         self.assertIn("unreadable", src_slice(src, 'if ($visualStateLine -and $null -eq $visualState)', "if ($RequireCpuSettled"))
 
