@@ -1409,6 +1409,229 @@ def test_the_stop_write_gives_an_unread_stream_up_at_its_bound(monkeypatch, boun
     assert done.wait(30) and got == [f"one line{os.linesep}".encode("utf-8")]
 
 
+# The tool as a process, entered the way the script is. `pending` leaves a partial line in stderr's buffer before the run.
+_PROCESS_CHILD = """\
+import importlib.util, sys
+tool, fault, pending = sys.argv[1:4]
+spec = importlib.util.spec_from_file_location("doctrine_outbox", tool)
+ob = sys.modules["doctrine_outbox"] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ob)
+if fault == "later-read":
+    real = ob.git
+    def git(repo, *args, **kwargs):
+        if args[0] == "rev-list":
+            raise ob.GitError("whole-range rev-list failed")
+        return real(repo, *args, **kwargs)
+    ob.git = git
+if fault == "uncaught":
+    def raising(*_args):
+        raise KeyError("whole-range read raised")
+    ob.range_added_items = raising
+if pending == "pending":
+    sys.stderr.write("earlier partial diagnostic")
+sys.argv = [tool, *sys.argv[4:]]
+getattr(ob, "entry_point", lambda: sys.exit(ob.main()))()
+"""
+
+# (fault, arguments, exit code, what stderr says). {src} is the fixture repository, {base} its first commit.
+_STOP_FAILURES = {
+    "first-read": (["stop", "{src}", "--ref", "missing-base"], 0, "did NOT run"),
+    "later-read": (["stop", "{src}", "--ref", "{base}"], 2, "whole-range rev-list failed"),
+    "uncaught": (["stop", "{src}", "--ref", "{base}"], 1, "whole-range read raised"),
+    "startup-refusal": (["--config", "{src}/review-missing-config.json", "stop", "{src}"], 1, "review-missing-config.json"),
+    "usage-error": (["stop", "{src}", "--no-such-flag"], 2, "--no-such-flag"),
+}
+
+
+def _fill_pipe(writer: int) -> None:
+    os.set_blocking(writer, False)
+    for size in (512, 1):
+        while True:
+            try:
+                if not os.write(writer, b"x" * size):
+                    break
+            except BlockingIOError:
+                break
+    os.set_blocking(writer, True)
+
+
+@pytest.mark.parametrize("pending", ["clean", "pending"])
+@pytest.mark.parametrize("pipe", ["reading", "closed", "full"])
+@pytest.mark.parametrize("fault", list(_STOP_FAILURES))
+def test_every_stop_failure_keeps_its_exit_code_and_ends_whatever_stderr_is(tmp_path, fault, pipe, pending):
+    """A child process: only a real one reaches the interpreter's flush at exit, which hangs on a full pipe and turns the
+    exit code into 120 on a closed one."""
+    if pipe == "full" and os.name == "nt" and sys.version_info < (3, 12):
+        pytest.skip("os.set_blocking takes a pipe on Windows from 3.12")
+    src, base = _range_repo(tmp_path)
+    _commit(src, {"agents/a.md": "a\n"}, "no trailer")
+    template, code, said = _STOP_FAILURES[fault]
+    args = [word.format(src=src, base=base) for word in template]
+    env = {name: value for name, value in os.environ.items() if name != "PYTHONUNBUFFERED"}  # unbuffered hides the fault
+    reader, sink, proc = None, subprocess.PIPE, None
+    if pipe != "reading":
+        reader, sink = os.pipe()
+    try:
+        if pipe == "closed":
+            os.close(reader)
+            reader = None
+        elif pipe == "full":
+            _fill_pipe(sink)
+        proc = subprocess.Popen([sys.executable, "-c", _PROCESS_CHILD, str(REPO_ROOT / "tools" / "coordination" / "doctrine_outbox.py"),
+                                 fault, pending, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=sink, env=env)
+        if pipe == "reading":
+            out, err = proc.communicate(timeout=60)
+        else:
+            proc.wait(timeout=30)
+            out, err = proc.stdout.read(), b""
+    finally:
+        if proc is not None:
+            proc.kill()
+            proc.communicate()
+        for end in (reader, sink):
+            if isinstance(end, int) and end >= 0:
+                os.close(end)
+    assert (proc.returncode, out) == (code, b""), err
+    if pipe == "reading":
+        text = err.decode("utf-8", errors="replace")
+        assert said in text, text
+        if pending == "pending":
+            assert text.index("earlier partial diagnostic") < text.index(said), text
+
+
+class _FakeClock:
+    """Stands in for `threading` and for stderr: the flush and the write spend simulated seconds, a thread's work is
+    charged to the thread, and only a join (up to its timeout) or work outside a thread costs the caller time."""
+
+    def __init__(self, flush_s: float, write_s: float):
+        self.flush_s, self.write_s = flush_s, write_s
+        self.caller = self.work = 0.0
+        self.threaded, self.joins = False, []
+        clock = self
+
+        class Thread:
+            def __init__(self, target, args=(), daemon=None):
+                self.target, self.args = target, args
+
+            def start(self):
+                clock.threaded, clock.work = True, 0.0
+                self.target(*self.args)
+                clock.threaded = False
+
+            def join(self, timeout=None):
+                clock.joins.append(timeout)
+                clock.caller += clock.work if timeout is None else min(timeout, clock.work)
+
+            def is_alive(self):
+                return clock.work > clock.joins[-1]
+
+        class Raw:
+            def write(self, data):
+                clock.spend(clock.write_s)
+                return len(data)
+
+        class Stream:
+            encoding = "utf-8"
+            buffer = type("B", (), {"raw": Raw()})()
+
+            def flush(self):
+                clock.spend(clock.flush_s)
+
+        self.Thread, self.stream = Thread, Stream()
+
+    def spend(self, seconds: float) -> None:
+        if self.threaded:
+            self.work += seconds
+        else:
+            self.caller += seconds
+
+
+@pytest.mark.parametrize("bound", [0.0, 0.001, 0.05, 1.0, 2.0])
+def test_the_stop_wait_covers_the_flush_and_the_write_together(monkeypatch, bound):
+    """Every pair of flush and write durations on both sides of the bound: the caller spends at most the bound, and the
+    answer is True only when both finished inside it."""
+    durations = sorted({0.0, bound / 2, bound, bound + 0.001, bound * 10, 1e9})
+    monkeypatch.setattr(ob, "STOP_WRITE_WAIT_S", bound)
+    for flush_s, write_s in itertools.product(durations, durations):
+        clock = _FakeClock(flush_s, write_s)
+        monkeypatch.setattr(ob, "threading", clock)
+        monkeypatch.setattr(ob.sys, "stderr", clock.stream)
+        answer = ob._say_failure("one line", wait=False)
+        assert clock.caller <= bound and clock.joins == [bound], (flush_s, write_s, clock.caller, clock.joins)
+        assert answer is (flush_s + write_s <= bound), (flush_s, write_s, answer)
+
+
+@pytest.mark.parametrize("fault", ["first-read", "startup-refusal", "usage-error"])
+def test_a_whole_stop_run_waits_on_stderr_once_and_at_most_its_bound(tmp_path, monkeypatch, capsys, fault):
+    src, base = _range_repo(tmp_path)
+    template, code, _said = _STOP_FAILURES[fault]
+    clock = _FakeClock(1e9, 1e9)
+    monkeypatch.setattr(ob, "threading", clock)
+    monkeypatch.setattr(ob.sys, "stderr", clock.stream)
+    monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO("{}"))
+    try:
+        got = ob.main([word.format(src=src, base=base) for word in template])
+    except SystemExit as usage:
+        got = usage.code
+    assert got == code
+    assert (clock.joins, clock.caller) == ([ob.STOP_WRITE_WAIT_S], ob.STOP_WRITE_WAIT_S)
+
+
+@pytest.mark.parametrize("appears_after,moves_after", [(a, m) for m in range(2, 8) for a in range(1, m)])
+def test_a_base_ref_that_appears_and_then_moves_never_mixes_two_bases_in_stop(tmp_path, monkeypatch, capsys,
+                                                                              appears_after, moves_after):
+    """The ref is absent when Stop pins the range. One commit adds and cites the card, so the range from either of the
+    ref's two values passes on its own; reading the name again for each step blocked it."""
+    src, before = _range_repo(tmp_path)
+    _commit(src, {"agents/a.md": "a\n", SIDE_ITEM: item_text()}, "adds and cites\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    real, calls = ob._run_git, []
+
+    def run_then_move(*args, **kwargs):
+        done = real(*args, **kwargs)
+        calls.append(args)
+        if len(calls) == appears_after:
+            git(src, "branch", "moving", before)
+        if len(calls) == moves_after:
+            git(src, "branch", "-f", "moving", "HEAD")
+        return done
+
+    monkeypatch.setattr(ob, "_run_git", run_then_move)
+    assert _stop_output(src, "moving..HEAD", monkeypatch, capsys) == ""
+
+
+@pytest.mark.parametrize("rev_range", ["HEAD..@", "@..HEAD", "@..", "..@", "@..@"])
+def test_at_and_head_are_one_end_of_a_pinned_range(tmp_path, monkeypatch, rev_range):
+    """`@` is git's alias of HEAD: the two spellings are one name, read once, so the range stays empty."""
+    src, _ = _range_repo(tmp_path)
+    real, asked = ob._run_git, []
+
+    def recording(repo, args, *rest, **kwargs):
+        asked.append(list(args))
+        return real(repo, args, *rest, **kwargs)
+
+    monkeypatch.setattr(ob, "_run_git", recording)
+    head = git(src, "rev-parse", "HEAD")
+    assert ob.pin_range(src, rev_range) == f"{head}..{head}"
+    assert asked == [["rev-parse", "HEAD^{commit}"]]
+
+
+def test_the_stop_command_is_recognised_exactly_as_the_parser_reads_it(capsys):
+    """Differential against argparse over every short command line of these words that it accepts."""
+    parser = ob.build_parser()
+    words = ["stop", "check-commits", "validate", "--config", "--repo", "--conf", "--r", "--config=x", "--repo=stop", "x", "--ref"]
+    compared = 0
+    for length in range(1, 5):
+        for argv in itertools.product(words, repeat=length):
+            try:
+                command = parser.parse_args(list(argv)).cmd
+            except SystemExit:
+                continue
+            compared += 1
+            assert ob._is_stop_command(list(argv)) is (command == "stop"), argv
+    capsys.readouterr()
+    assert compared > 100
+
+
 def test_a_text_only_stderr_gets_the_bounded_line_too(monkeypatch):
     stream = __import__("io").StringIO()
     monkeypatch.setattr(ob.sys, "stderr", stream)
