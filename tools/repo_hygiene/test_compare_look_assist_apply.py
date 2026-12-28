@@ -503,6 +503,19 @@ class DynamicCompletionTests(unittest.TestCase):
                 with self.subTest(field=name, text=text):
                     request = self.start + " " + " ".join(tokens[:at] + [text] * bool(text) + tokens[at + 1:])
                     self.assertTrue(self._failures(request, self.done, self.refresh, self._shown(1, 0, 0, 1), self.play))
+                    if not text.endswith("=01"):    # the same number in another text, refused by the comparison with the row shown
+                        self.assertEqual([name], self._named(request))
+
+    def _named(self, request):
+        """What strict replay names in its refusal of this sample record, behind an earlier healthy HQ row. None when it is accepted."""
+        log = self.trace(request, self.done, self.refresh, self._shown(1, 0, 0, 1), self.play)
+        report = compare.run(log, log, require_dynamic=True)
+        self.assertEqual("differs" if report["failures"] else "identical", report["verdict"])
+        if not report["failures"]:
+            return None
+        at_fault, = {text.split(": ", 1)[1] for text in report["failures"]}     # both arms give the same reason
+        self.assertIn("look_assist.dynamic.sample_start", at_fault)
+        return at_fault.rsplit(": ", 1)[1].split(", ")
 
     @staticmethod
     def _spellings(name):
@@ -518,9 +531,7 @@ class DynamicCompletionTests(unittest.TestCase):
         # row. With the value of that row or with another one, it is a record that is wrong and never an older log without a record.
         values = dict(token.split("=") for token in self._selection(1, 0, 0, 1).split())
         others = dict(token.split("=") for token in self._selection(2, 1, 1, 0).split())
-        chain = self.done, self.refresh, self._shown(1, 0, 0, 1), self.play
-        healthy = self.trace(self.start, *chain)
-        self.assertEqual("identical", compare.run(healthy, healthy, require_dynamic=True)["verdict"])
+        self.assertIsNone(self._named(self.start))
         points = 0
         for name in values:
             for spelling in self._spellings(name):
@@ -531,15 +542,97 @@ class DynamicCompletionTests(unittest.TestCase):
                     for request in (alone, f"{alone} {rest}", f"{alone} {rest} {name}={values[name]}"):
                         with self.subTest(request=request[len(self.start):]):
                             self.assertNotEqual(name, spelling)
-                            log = self.trace(request, *chain)
-                            report = compare.run(log, log, require_dynamic=True)
-                            self.assertEqual("differs", report["verdict"])
-                            named = [text for text in report["failures"] if "misspelled Dual ISO field" in text and spelling in text]
-                            twice = [text for text in report["failures"] if "ambiguous look_assist.dynamic.sample_start" in text]
-                            # Only a name that is there twice but for its case is refused before that, as one given twice.
-                            self.assertTrue(named or (twice and name in request.split(spelling, 1)[1]), report["failures"])
+                            # A name with marks that no field has is quoted whole. One that is there twice but for its case is named twice.
+                            named = [spelling if spelling.isidentifier() else f"'{spelling}={value}'"]
+                            if spelling.casefold() == name and f" {name}=" in request:
+                                named.append(name)
+                            self.assertEqual(named, self._named(request))
                             points += 1
         self.assertEqual(4 * 14 * 2 * 3, points)
+
+    def test_the_sample_record_is_read_by_a_closed_list_of_names(self):
+        # The four literal inputs of the review of 42c65cba, each alone on the sample behind an earlier healthy HQ row. Then text that is
+        # no field at all, and a name that has nothing to do with Dual ISO.
+        recorded = self._recorded(1, 0, 0, 1)
+        for text, named in (("dual_iso_mdoe=2", ["dual_iso_mdoe"]), ("dual_iso_inter=1", ["dual_iso_inter"]),
+                            ("dual_iso_alis_map=1", ["dual_iso_alis_map"]), ("dual_iso_fulres=0", ["dual_iso_fulres"]),
+                            ("lens=50", ["lens"]), ("lens=", ["lens"]), ("2", ["'2'"]), ("dual_iso_mode 2", ["'dual_iso_mode'", "'2'"]),
+                            ("dual_iso_mode =2", ["'dual_iso_mode'", "'=2'"]), ("=dual_iso_mode=2", ["'=dual_iso_mode=2'"]),
+                            ("dual_iso=mode=2", ["dual_iso"]), ("dual_iso_mode:2", ["'dual_iso_mode:2'"]), ("exp", ["'exp'"]),
+                            ("dual_\u0131so_mode=2", ["'dual_\\u0131so_mode=2'"]), ("dual_iso_mode\u200b=2", ["'dual_iso_mode\\u200b=2'"])):
+            for request in (f"{self.start} {text}", f"{recorded} {text}", self.start.replace("cut_in=0", f"{text} cut_in=0")):
+                with self.subTest(request=ascii(request.split("sample_start ")[1])):
+                    self.assertEqual(named, self._named(request))
+        names = [token.split("=")[0] for token in self._selection(1, 0, 0, 1).split()]
+        self.assertEqual([name.upper() for name in names], self._named(self.start + " " + self._selection(1, 0, 0, 1).upper()))
+        # The four stand there together or not at all.
+        for count in range(5):
+            for kept in itertools.combinations(self._selection(1, 0, 0, 1).split(), count):
+                with self.subTest(kept=kept):
+                    missing = [name for name in names if name not in [token.split("=")[0] for token in kept]]
+                    self.assertEqual(None if count in (0, 4) else missing, self._named(" ".join((self.start,) + kept)))
+        # An older log, which has none of them, is judged by the selection shown before it, and refused when there is none.
+        self.assertIsNone(compare.dynamic_replay(compare.parse_log(self.trace(self.start, self.done, self.refresh, self.play)), "arm")[1])
+        unknown = self.trace(self.analysis, self.analysed, self.start, self.done, self.refresh, self._shown(1, 0, 0, 1), self.play)
+        self.assertIn("no Dual ISO selection is known", compare.dynamic_replay(compare.parse_log(unknown), "arm")[1] or "")
+
+    def test_a_name_with_one_letter_changed_is_refused_every_time(self):
+        # The oracle is the change itself. The first form is a whole record. The second is an older log with this one field after it.
+        rng = random.Random(1089)
+        whole = self._recorded(1, 0, 0, 1)
+        fields = [token.split("=", 1) for token in whole.split("sample_start ")[1].split()]
+        self.assertEqual(12, len(fields))
+        self.assertIsNone(self._named(whole))
+        changes = {"swap": lambda text, at: text[:at] + text[at + 1:at + 2] + text[at] + text[at + 2:],
+                   "drop": lambda text, at: text[:at] + text[at + 1:], "double": lambda text, at: text[:at + 1] + text[at:],
+                   "case": lambda text, at: text[:at] + text[at].swapcase() + text[at + 1:]}
+        seen = dict.fromkeys(itertools.product([name for name, _value in fields], changes), 0)
+        for number in range(1500):
+            name, value = rng.choice(fields)
+            kind = rng.choice(list(changes))
+            changed = changes[kind](name, rng.randrange(len(name)))
+            if changed == name:         # a mark has no case, and the last or an equal letter has no swap
+                continue
+            seen[name, kind] += 1
+            with self.subTest(number=number, name=name, changed=changed):
+                self.assertEqual([changed], self._named(whole.replace(f" {name}=", f" {changed}=", 1)))
+                other = [changed, name] if changed.casefold() == name and f" {name}=" in self.start else [changed]
+                self.assertEqual(sorted(other), sorted(self._named(f"{self.start} {changed}={value}")))
+        self.assertGreater(min(seen.values()), 3)
+
+    def test_the_source_place_of_a_line_is_no_part_of_its_record(self):
+        # A build that knows its source place adds it to every line. Two builds then differ in the line numbers only.
+        def placed(log, *place):
+            return "\n".join(f"{text} ({place[0]}:{int(place[1]) + at})" if "interaction_trace" in text else text
+                             for at, text in enumerate(log.split("\n")))
+
+        good = self.trace(self._recorded(1, 0, 0, 1), self.done, self.refresh, self.play)
+        for path in ("MainWindow.cpp", "../../platform/qt/MainWindow.cpp", "..\\..\\platform\\qt\\MainWindow.cpp", "C:/a b/qt/MainWindow.cpp"):
+            for end in ("\n", "\r\n"):
+                with self.subTest(path=path, end=end):
+                    log = placed(good, path, 28545).replace("\n", end)
+                    self.assertIn(f"({path}:", log)
+                    for other in (good, log, placed(good, path, 30000)):
+                        report = compare.run(log, other, require_dynamic=True)
+                        self.assertEqual(("identical", [], []), (report["verdict"], report["failures"], report["differences"]))
+        for text in ("(Other.cpp:5)", "(MainWindow.cpp)", "(MainWindow.cpp:0)", "(xMainWindow.cpp:5)", "(MainWindow.cpp:5) 2",
+                     "(dual_iso_mode=2/MainWindow.cpp:5)", "(a) dual_iso_mode 2/MainWindow.cpp:5)"):
+            with self.subTest(text=text):
+                self.assertTrue(self._named(f"{self.start} {text}"))
+
+    def test_text_that_is_no_field_is_compared_in_strict_replay(self):
+        # The other events: a part that the reader takes for no field was left out of the comparison, so two arms that differ there agreed.
+        good = self.trace(self._recorded(1, 0, 0, 1), self.done, self.refresh, self.play)
+        for event in compare.COMPARED_EVENTS:
+            with_text = {text: "\n".join(f"{row} {text}" if f"event={event} " in row else row for row in good.split("\n"))
+                         for text in ("post-delta=768", "post-delta=769", "768", "=768")}
+            self.assertNotIn(good, with_text.values())
+            for (left, control), (right, treatment) in itertools.product({"": good, **with_text}.items(), repeat=2):
+                with self.subTest(event=event, left=left, right=right):
+                    report = compare.run(control, treatment, require_dynamic=True)
+                    self.assertEqual([], report["failures"])
+                    self.assertEqual("identical" if left == right else "differs", report["verdict"])
+                    self.assertEqual("identical", compare.run(control, treatment)["verdict"])
 
     def test_a_missing_field_means_an_older_log_for_the_dual_iso_record_only(self):
         # Every other field that the strict reader takes from its events: in another case it is missing, and missing is refused.
@@ -570,8 +663,19 @@ class DynamicCompletionTests(unittest.TestCase):
     def test_the_player_records_the_selection_that_it_samples(self):
         with open(os.path.join(_ROOT, "platform", "qt", "MainWindow.cpp"), encoding="utf-8") as stream:
             source = " ".join(stream.read().split())
+        self.assertEqual(1, source.count('"look_assist.dynamic.sample_start"'))
         record = source.split('QStringLiteral("look_assist.dynamic.sample_start"),', 1)[1].split("const int launchExp", 1)[0]
-        self.assertIn('"dual_iso_mode=%9 dual_iso_interp=%10 dual_iso_alias_map=%11 dual_iso_fullres=%12")', record)
+        # The closed list of the reader is what the player writes, in its order and with nothing else between: a new field turns this red.
+        self.assertEqual(" ".join(f"{name}=%{at}" for at, name in enumerate(compare._SAMPLE_FIELDS + compare._DUAL_ISO, 1)),
+                         "".join(re.findall(r'"([^"]*)"', record)))
+        # What the trace writer and the log sink put around it: one space before, and the source place after it.
+        self.assertIn('QString message = QStringLiteral("interaction_trace event=%1").arg( event ); '
+                      "if( !details.isEmpty() ) message += QLatin1Char(' ') + details; qInfo().noquote() << message;", source)
+        for name, text in (("CrashForensics.cpp", "log_line_field::recordLine(timestamp, levelTag(type), thread, sanitized, location);"),
+                           ("LogLineField.h", 'QStringLiteral( "[%1] [%2] [%3] %4%5\\n" ).arg( timestamp, level, thread, message, location );'),
+                           ("LogLineField.h", 'QStringLiteral( " (%1:%2)" ).arg( QString::fromLocal8Bit( file ), QString::number( line ) );')):
+            with open(os.path.join(_ROOT, "platform", "qt", name), encoding="utf-8") as stream:
+                self.assertIn(text, stream.read())
         self.assertTrue(record.strip().endswith(
             ".arg( inputsDigest ) .arg( job.receipt.dualIso() ).arg( job.receipt.dualIsoInterpolation() ) "
             ".arg( job.receipt.dualIsoAliasMap() ).arg( job.receipt.dualIsoFrBlending() ) );"), record)
@@ -1226,7 +1330,9 @@ class DynamicCompletionTests(unittest.TestCase):
                     with self.subTest(doubled=doubled):
                         bad = good.replace(" " + field, " " + doubled)
                         self.assertNotEqual(good, bad)
-                        self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+                        failures = compare.run(bad, bad, require_dynamic=True)["failures"]
+                        named = [set(text.rsplit(": ", 1)[1].split(", ")) for text in failures if " ambiguous " in text]
+                        self.assertEqual([{name, other}] * 2, named, failures)
         selector = good.replace("reason=look-assist-dynamic-ready", "Event=other reason=look-assist-dynamic-ready")
         self.assertTrue(compare.run(selector, selector, require_dynamic=True)["failures"])
         # A route field of the visual state is no input of the look.

@@ -60,8 +60,8 @@ _LINE_RX = re.compile(
     r"^\[(?P<stamp>[^\]]+)\]\s+\[[^\]]+\]\s+\[[^\]]+\]\s+interaction_trace\s+event=(?P<event>\S+)\s*(?P<body>.*)$"
 )
 _FIELD_RX = re.compile(r"(?<!\S)(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>\S*)")
-# Every name=value, also one whose name is no field name. For the one record where a missing field has a meaning of its own.
-_ANY_FIELD_RX = re.compile(r"(?<!\S)(?P<key>[^\s=]+)=(?P<value>\S*)")
+# What the log sink adds to a line of a build that knows its source place (log_line_field::locationSuffix): " (<file>:<line>)".
+_LOCATION_RX = re.compile(r" \((?:[^()=]*[/\\])?MainWindow\.cpp:[1-9][0-9]*\)\s*$")
 
 
 DYNAMIC_INPUT_FIELDS = (
@@ -135,6 +135,11 @@ def _trimmed(keys, trim):
             for key in keys]
 
 
+def _unread_parts(body):
+    """The parts of a record that _FIELD_RX takes for no field, each in quotes, so that none can be taken for a name."""
+    return [ascii(part) for part in _LOCATION_RX.sub("", body).split() if not _FIELD_RX.fullmatch(part)]
+
+
 def parse_log(text, *, strict_inputs=False):
     """Keep trace fields and clock-only rows from the same timestamped log."""
     rows = []
@@ -147,18 +152,22 @@ def parse_log(text, *, strict_inputs=False):
             continue
         fields = {}
         seen = set()
-        reader = _ANY_FIELD_RX if match.group("event") == "look_assist.dynamic.sample_start" else _FIELD_RX
-        for key, value in reader.findall(match.group("body")):
+        event, body = match.group("event"), match.group("body")
+        pairs = _FIELD_RX.findall(body)
+        if event == "look_assist.dynamic.sample_start":
+            pairs += [(part, "") for part in _unread_parts(body)]       # dynamic_replay refuses each name that it does not know
+        for key, value in pairs:
             # A duplicate, in whatever case it is spelled, cannot establish which RAW setting was applied.
             name = key.casefold()
             if strict_inputs and name in seen:
-                event = match.group("event")
                 if (event in _DYNAMIC_EVENTS or event in COMPARED_EVENTS
                         or (event == VISUAL_STATE_EVENT and name in DYNAMIC_INPUT_FIELDS + LOOK_STATE_FIELDS)):
                     value = None
             seen.add(name)
             fields[key] = value
-        rows.append((number, match.group("stamp"), match.group("event"), fields))
+        if strict_inputs and event in COMPARED_EVENTS and _unread_parts(body):
+            fields["(other text)"] = " ".join(_unread_parts(body))      # compared like a field: arms that differ there are not identical
+        rows.append((number, match.group("stamp"), event, fields))
     return rows
 
 
@@ -319,17 +328,13 @@ def _runtime_matches_selection(selected, runtime):
     return actual == authored or (mode == "1" and scale != "2" and actual == (authored[0], "0", authored[2]))
 
 
+# Every name that the player writes in look_assist.dynamic.sample_start. Logs of older builds have the first group only.
+_SAMPLE_FIELDS = ("cut_in", "cut_out", "anchor", "exp", "temp", "tint", "raw_fixes_enabled", "inputs_sha256")
 _DUAL_ISO = ("dual_iso_mode", "dual_iso_interp", "dual_iso_alias_map", "dual_iso_fullres")
 
 
 def _dual_iso(selection):
     return tuple(selection[key] for key in _DUAL_ISO)
-
-
-def _names_dual_iso(key):
-    """Whether this is one of the four names, in any case and with any other marks between or around its letters."""
-    letters = re.sub(r"[^a-z]", "", key.casefold())
-    return any(name.replace("_", "") in letters for name in _DUAL_ISO)
 
 
 def dynamic_replay(rows, arm):
@@ -351,9 +356,11 @@ def dynamic_replay(rows, arm):
     state = "idle"
     for number, _stamp, event, fields in rows:
         # Reject ambiguous selectors BEFORE filtering for Play or a ready refresh.
-        if any(key.casefold() == "event" for key in fields) or (event in _DYNAMIC_EVENTS + COMPARED_EVENTS + (VISUAL_STATE_EVENT,)
-                                 and None in fields.values()):
-            return events, f"{arm}: ambiguous {event} at line {number}"
+        # parse_log gives a name that stands twice no value. Its other spelling is named too.
+        doubled = {"event"} | {key.casefold() for key, value in fields.items() if value is None}
+        ambiguous = [key for key in fields if key.casefold() in doubled]
+        if ambiguous:
+            return events, f"{arm}: ambiguous {event} at line {number}: {', '.join(ambiguous)}"
         if event in _PLAY_EVENTS:
             if fields.get("checked") not in ("0", "1"):
                 return events, f"{arm}: invalid {event}.checked at line {number}"
@@ -409,17 +416,21 @@ def dynamic_replay(rows, arm):
         elif event == "look_assist.dynamic.sample_start":
             # The selection sampled is the one that the request itself records, and in an older log the one shown before it. One that is
             # first shown later proves nothing about this sample.
-            # A name in another spelling is a record too, and a wrong one: it must not read as an older log.
-            recorded = [key for key in fields if _names_dual_iso(key)]
-            misspelled = [key for key in recorded if key not in _DUAL_ISO]
-            if misspelled:
-                return events, f"{arm}: {event} at line {number} has a misspelled Dual ISO field: {', '.join(misspelled)}"
-            if recorded and any(_int_or_none(fields.get(key)) not in _INPUT_CHOICES[key] for key in _DUAL_ISO):
-                return events, f"{arm}: invalid Dual ISO selection in {event} at line {number}"
-            sampled_iso, changed_at = _dual_iso(fields) if recorded else selected and _dual_iso(selected), None
+            # An older log is one with no other text at all: whatever the player does not write here may be a damaged record of the selection.
+            unknown = [key for key in fields if key not in _SAMPLE_FIELDS + _DUAL_ISO]
+            if unknown:
+                return events, f"{arm}: {event} at line {number} has text that is none of its fields: {', '.join(unknown)}"
+            missing = [key for key in _DUAL_ISO if key not in fields]
+            older = len(missing) == len(_DUAL_ISO)
+            if missing and not older:
+                return events, f"{arm}: {event} at line {number} records only a part of the Dual ISO selection, missing: {', '.join(missing)}"
+            invalid = [key for key in _DUAL_ISO if not older and _int_or_none(fields[key]) not in _INPUT_CHOICES[key]]
+            if invalid:
+                return events, f"{arm}: invalid Dual ISO selection in {event} at line {number}: {', '.join(invalid)}"
+            sampled_iso, changed_at = selected and _dual_iso(selected) if older else _dual_iso(fields), None
             launch_raw = fields.get("raw_fixes_enabled")
             launch_inputs = fields.get("inputs_sha256")
-            keys =("cut_in", "cut_out", "anchor", "exp", "temp", "tint", "raw_fixes_enabled", "inputs_sha256")
+            keys = _SAMPLE_FIELDS
             if fields.get("raw_fixes_enabled") not in ("0", "1"):
                 return events, f"{arm}: missing or invalid RAW correction status at line {number}"
             cut_in, anchor, cut_out = (_int_or_none(fields.get(k)) for k in ("cut_in", "anchor", "cut_out"))
