@@ -929,8 +929,9 @@ private:
  *    back in the same play session, kUpgradeCooldownFrames later at the earliest,
  *  - an upgrade that is left again within kUpgradeProbationFrames has failed and
  *    raises m_minAllowedScale for the play session,
- *  - every upgrade that is left again, failed or not, doubles the wait before the
- *    next one, up to kMaxUpgradeCooldownFrames, so the scale does not oscillate. */
+ *  - a step down from the scale of the latest upgrade, failed or not, doubles the
+ *    wait before the next upgrade, up to kMaxUpgradeCooldownFrames, so the scale
+ *    does not oscillate. Further steps of the same overload do not double it again. */
 struct PlaybackQualityCpuAutoScaleController
 {
     static constexpr size_t kDowngradeWindow = 10;
@@ -964,9 +965,9 @@ struct PlaybackQualityCpuAutoScaleController
         {
             return currentScale;
         }
-        if ( m_framesSinceUpgrade >= 0 )
+        if ( m_framesSinceUpgrade >= 0 && m_framesSinceUpgrade <= kUpgradeProbationFrames )
         {
-            ++m_framesSinceUpgrade;
+            ++m_framesSinceUpgrade; /* stops one past the probation */
         }
         if ( m_warmupRemaining > 0 )
         {
@@ -1083,10 +1084,10 @@ private:
 };
 
 /* The frame budget that the CPU auto-scale controller judges by: one frame of the
- * playback timeline. */
+ * playback timeline, 24 fps when its rate is not usable. */
 inline double playbackCpuAutoScaleBudgetMs( double playbackFps )
 {
-    return 1000.0 / ( playbackFps > 1.0 ? playbackFps : 24.0 );
+    return 1000.0 / ( playbackFps > 0.0 ? playbackFps : 24.0 );
 }
 
 /* True when the CPU auto-scale controller, and not the Auto sampler, sets the
