@@ -1251,7 +1251,7 @@ class PipelineStepBodyPinTests(unittest.TestCase):
             ("A1 second shard loop at the end of the step", _insert_before(self.part_job, "& tools\\testing\\check-expected-failures.ps1", second_loop)),
             ("A1 exit before the expected-failure check", _insert_before(self.part_job, "& tools\\testing\\check-expected-failures.ps1", "exit 0")),
             ("A2 if: limited to workflow_dispatch", self.part_job.replace(header, header + " && github.event_name == 'workflow_dispatch'", 1)),
-            ("A2 if: removed", self.part_job.replace("\n        if: needs.protected-check-route.outputs.product == 'true'\n        run: |\n          $env:PATH", "\n        run: |\n          $env:PATH", 1)),
+            ("A2 if: removed", self.part_job.replace("\n        if: needs.protected-check-route.outputs.product == 'true'\n        run: |\n          Remove-Item Env:OMP_NUM_THREADS, Env:OMP_NUM_THREADS_ALL, Env:OMP_THREAD_LIMIT -ErrorAction SilentlyContinue", "\n        run: |\n          Remove-Item Env:OMP_NUM_THREADS, Env:OMP_NUM_THREADS_ALL, Env:OMP_THREAD_LIMIT -ErrorAction SilentlyContinue", 1)),
             ("A2 continue-on-error added", self.part_job.replace(header, header + "\n        continue-on-error: true", 1)),
             ("golden producer count changed", self.part_job.replace("-ne 7", "-ne 8", 1)),
             ("stress batches changed", self.part_job.replace("$stressBatchCount = 4", "$stressBatchCount = 1", 1)),
