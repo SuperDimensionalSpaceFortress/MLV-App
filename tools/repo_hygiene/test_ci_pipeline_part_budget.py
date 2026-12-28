@@ -102,7 +102,7 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "- name: Run pipeline_tests --check-golden (bounded shards)",
     "if: needs.protected-check-route.outputs.product == 'true'",
     "run: |",
-    "Remove-Item Env:OMP_NUM_THREADS, Env:OMP_NUM_THREADS_ALL, Env:OMP_THREAD_LIMIT -ErrorAction SilentlyContinue",
+    "Remove-Item Env:OMP_NUM_THREADS, Env:OMP_NUM_THREADS_ALL, Env:OMP_THREAD_LIMIT, Env:OMP_MAX_ACTIVE_LEVELS, Env:MLVAPP_DISABLE_AVX2 -ErrorAction SilentlyContinue",
     "$env:PATH = \"$env:QT_ROOT_DIR\\bin;$env:MINGW_ROOT\\bin;$env:PATH\"",
     "$env:MLVAPP_CRASH_FORENSICS_AUTOINSTALL = \"1\"",
     "$env:MLVAPP_CRASH_FORENSICS_LOG_DIR = Join-Path $env:RUNNER_TEMP \"pipeline-crash-forensics\"",
@@ -1251,7 +1251,7 @@ class PipelineStepBodyPinTests(unittest.TestCase):
             ("A1 second shard loop at the end of the step", _insert_before(self.part_job, "& tools\\testing\\check-expected-failures.ps1", second_loop)),
             ("A1 exit before the expected-failure check", _insert_before(self.part_job, "& tools\\testing\\check-expected-failures.ps1", "exit 0")),
             ("A2 if: limited to workflow_dispatch", self.part_job.replace(header, header + " && github.event_name == 'workflow_dispatch'", 1)),
-            ("A2 if: removed", self.part_job.replace("\n        if: needs.protected-check-route.outputs.product == 'true'\n        run: |\n          Remove-Item Env:OMP_NUM_THREADS, Env:OMP_NUM_THREADS_ALL, Env:OMP_THREAD_LIMIT -ErrorAction SilentlyContinue", "\n        run: |\n          Remove-Item Env:OMP_NUM_THREADS, Env:OMP_NUM_THREADS_ALL, Env:OMP_THREAD_LIMIT -ErrorAction SilentlyContinue", 1)),
+            ("A2 if: removed", self.part_job.replace("\n        if: needs.protected-check-route.outputs.product == 'true'\n        run: |\n          Remove-Item Env:OMP_NUM_THREADS, Env:OMP_NUM_THREADS_ALL, Env:OMP_THREAD_LIMIT, Env:OMP_MAX_ACTIVE_LEVELS, Env:MLVAPP_DISABLE_AVX2 -ErrorAction SilentlyContinue", "\n        run: |\n          Remove-Item Env:OMP_NUM_THREADS, Env:OMP_NUM_THREADS_ALL, Env:OMP_THREAD_LIMIT, Env:OMP_MAX_ACTIVE_LEVELS, Env:MLVAPP_DISABLE_AVX2 -ErrorAction SilentlyContinue", 1)),
             ("A2 continue-on-error added", self.part_job.replace(header, header + "\n        continue-on-error: true", 1)),
             ("golden producer count changed", self.part_job.replace("-ne 7", "-ne 8", 1)),
             ("stress batches changed", self.part_job.replace("$stressBatchCount = 4", "$stressBatchCount = 1", 1)),
@@ -1413,7 +1413,7 @@ PWSH = shutil.which("pwsh")
 # outside the pipeline step (pinned line by line in EXPECTED_STEP_BODY) is pinned by fingerprint:
 # non-blank lines with their indentation, line comments dropped. A change here is a decision to
 # re-measure the seeds when it adds work, then re-pin.
-PART_JOB_SHA256 = "0fa1c72669b19baffebfc5d718ab487205bee7e744cdd583a4e2089c790e6e21"
+PART_JOB_SHA256 = "8eeae35033a99b8731f642d0ae58e637b7fd93439c2f9ed6b36fdb67705e819c"
 
 
 def _part_job_fingerprint(part_job: str) -> str:

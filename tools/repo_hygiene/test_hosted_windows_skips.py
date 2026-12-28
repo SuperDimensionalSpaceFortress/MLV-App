@@ -471,9 +471,16 @@ class PytestJobTests(unittest.TestCase):
 
     def test_oracle_steps_clear_omp_thread_controls(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
-        required_vars = ("OMP_NUM_THREADS", "OMP_NUM_THREADS_ALL", "OMP_THREAD_LIMIT")
+        required_vars = (
+            "OMP_NUM_THREADS",
+            "OMP_NUM_THREADS_ALL",
+            "OMP_THREAD_LIMIT",
+            "OMP_MAX_ACTIVE_LEVELS",
+            "MLVAPP_DISABLE_AVX2",
+        )
         expected_clear = (
-            "Remove-Item Env:OMP_NUM_THREADS, Env:OMP_NUM_THREADS_ALL, Env:OMP_THREAD_LIMIT "
+            "Remove-Item Env:OMP_NUM_THREADS, Env:OMP_NUM_THREADS_ALL, Env:OMP_THREAD_LIMIT, "
+            "Env:OMP_MAX_ACTIVE_LEVELS, Env:MLVAPP_DISABLE_AVX2 "
             "-ErrorAction SilentlyContinue"
         )
         for step_name in (
