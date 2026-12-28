@@ -45031,9 +45031,7 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
         const double workMs =
             readyFrame.stageTimingTelemetry.value( QStringLiteral("render_thread_work_ms") ).toDouble()
             + m_lastDrawFrameReadyTotalMs;
-        const double paceFps =
-            getPlaybackFramerate() > 1.0 ? static_cast<double>( getPlaybackFramerate() ) : 24.0;
-        const double budgetMs = 1000.0 / paceFps;
+        const double budgetMs = playbackCpuAutoScaleBudgetMs( getPlaybackFramerate() );
         const int previousScale = m_playbackQualityActiveScale;
         const int nextScale =
             m_cpuAutoScaleController.recordFrameAndDecide(

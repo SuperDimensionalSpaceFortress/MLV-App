@@ -187,14 +187,16 @@ struct AutoQualityPlay
     PlaybackQualityAutoSampler sampler;
     PlaybackQualityCpuAutoScaleController ctrl;
     bool cuda;
+    int targetFps;
     int scale;
     int startScale;
     bool hq = true;
     size_t intervals = 0;
     PlaybackQualityAutoDecisionReason reason = PlaybackQualityAutoDecisionReason::WarmupHq;
 
-    explicit AutoQualityPlay( bool cudaUsable )
+    explicit AutoQualityPlay( bool cudaUsable, int autoTargetFps = 24 )
         : cuda( cudaUsable ),
+          targetFps( autoTargetFps ),
           scale( playbackQualityScaleFactorForMode(
               PlaybackQualityMode::Auto, false, cudaUsable, 3840, 2160 ) ),
           startScale( scale )
@@ -212,7 +214,7 @@ struct AutoQualityPlay
         {
             const PlaybackQualityAutoSampler::Decision decision =
                 playbackAutoDecisionForScaleOwner(
-                    sampler.decideNextSlot( 24, /*dualIsoActive*/false ), owns, scale, hq );
+                    sampler.decideNextSlot( targetFps, /*dualIsoActive*/false ), owns, scale, hq );
             reason = decision.reason;
             scale = decision.scaleFactor;
             hq = decision.useHqMean23;
@@ -796,11 +798,49 @@ TEST(PlaybackQualityCpuAutoScaleRecovery, NoUpgradeWhileTheCadenceMissesItsBudge
     }
 }
 
-/* An unknown cadence (no valid present interval yet) does not hold it back. */
+/* An unknown cadence does not hold it back: no interval yet, or only gaps longer
+ * than the 500 ms filter lets in. */
 TEST(PlaybackQualityCpuAutoScaleRecovery, UnknownCadenceDoesNotBlockAnUpgrade)
 {
     CpuScaleRun run( 8 );
     ASSERT_EQ( 28, run.samplesUntil( 4, CpuSample{ 5.0, 0.0 }, 100 ) );
+    CpuScaleRun gaps( 2 );
+    ASSERT_EQ( 28, gaps.samplesUntil( 1, CpuSample{ 5.0, 501.0 }, 100 ) );
+}
+
+/* One overload doubles the wait once, however many scales it steps through: only
+ * the first of its steps leaves the scale of the latest upgrade. */
+TEST(PlaybackQualityCpuAutoScaleRecovery, OneOverloadOfTwoStepsDoublesTheWaitOnce)
+{
+    CpuScaleRun run( 8 );
+    run.feed( kCpuLight, 56 );
+    ASSERT_EQ( 2, run.scale );
+    run.feed( kCpuHeavy, 28 );
+    ASSERT_EQ( 8, run.scale );
+    ASSERT_EQ( 100, run.samplesUntil( 4, kCpuLight, 1000 ) );
+}
+
+/* The budget is one frame of the clip, at any positive rate. A clip of 1 fps that
+ * is on time does not step down for 60 ms of work. */
+TEST(PlaybackQualityCpuAutoScaleRecovery, TheBudgetFollowsAVerySlowClip)
+{
+    ASSERT_NEAR( 1000.0 / 24.0, playbackCpuAutoScaleBudgetMs( 24.0 ), 1e-9 );
+    ASSERT_NEAR( 1000.0 / 60.0, playbackCpuAutoScaleBudgetMs( 60.0 ), 1e-9 );
+    ASSERT_NEAR( 1000.0, playbackCpuAutoScaleBudgetMs( 1.0 ), 1e-9 );
+    ASSERT_NEAR( 2000.0, playbackCpuAutoScaleBudgetMs( 0.5 ), 1e-9 );
+    /* No usable rate: 24 fps. */
+    ASSERT_NEAR( 1000.0 / 24.0, playbackCpuAutoScaleBudgetMs( 0.0 ), 1e-9 );
+    ASSERT_NEAR( 1000.0 / 24.0, playbackCpuAutoScaleBudgetMs( -1.0 ), 1e-9 );
+
+    PlaybackQualityCpuAutoScaleController ctrl;
+    ctrl.reset( 2 );
+    int scale = 2;
+    for ( int i = 0; i < 28; ++i )
+    {
+        scale = ctrl.recordFrameAndDecide(
+            scale, 60.0, 1000.0, playbackCpuAutoScaleBudgetMs( 1.0 ) );
+        ASSERT_TRUE( scale <= 2 );
+    }
 }
 
 /* Row 7: a machine that holds the rate only at scale 4. */
@@ -897,6 +937,22 @@ TEST(PlaybackQualityScaleOwner, AutoQualityWithoutCudaIsNeverCoarserThanItsStart
     ASSERT_EQ( 1, play.scale );
     /* Look Assist waits while the reason is warmup_hq. */
     expect_reason( "steady_hq", play.reason );
+}
+
+/* The default Auto target is 30 fps. A 24 fps clip never reaches it, so the
+ * sampler always reports a missed target; that must not cost scale or HQ. */
+TEST(PlaybackQualityScaleOwner, TheAutoTargetDoesNotCoarsenAClipThatHoldsItsRate)
+{
+    ScopedClearedEnv scaleEnv( "MLVAPP_PLAYBACK_SCALE_FACTOR" );
+    AutoQualityPlay play( /*cudaUsable*/false, PlaybackQualitySettings::kDefaultAutoTargetFps() );
+    for ( int i = 0; i < 300; ++i )
+    {
+        play.present( kCpuLight );
+        ASSERT_TRUE( play.scale <= play.startScale );
+        ASSERT_TRUE( play.hq );
+    }
+    ASSERT_EQ( 1, play.scale );
+    expect_reason( "missed_target_fast", play.reason );
 }
 
 TEST(PlaybackQualityScaleOwner, AutoQualityWithoutCudaRecoversFromAPassingOverload)
@@ -1012,13 +1068,22 @@ TEST(PlaybackQualityScaleOwner, FinishPresentedFrameAsksOnceAndGatesBothSides)
     /* The sampler runs whoever owns the scale. */
     ASSERT_FALSE( finish.mid( autoBlock, sampler - autoBlock )
                       .contains( QStringLiteral( "cpuAutoScaleOwnsScale" ) ) );
+    /* Nothing between the gate and the controller asks again or leaves. */
+    const QString gated = finish.mid( gate, controller - gate );
+    ASSERT_FALSE( gated.contains( QStringLiteral( "m_playbackQualityMode" ) ) );
+    ASSERT_FALSE( gated.contains( QStringLiteral( "return" ) ) );
+    ASSERT_EQ( 1, static_cast<int>( gated.count( QStringLiteral( "if(" ) ) ) );
+    ASSERT_TRUE( gated.contains( QStringLiteral(
+        "const double budgetMs = playbackCpuAutoScaleBudgetMs( getPlaybackFramerate() );" ) ) );
 }
 
 TEST(PlaybackQualityScaleOwner, ThePolicyDecisionUsesTheSharedX8Member)
 {
     const QString policy = main_window_function(
         QStringLiteral( "int MainWindow::playbackScaleFactorPolicyDecision( void ) const" ) );
-    ASSERT_TRUE( policy.contains( QStringLiteral( "if( playbackScalePolicyPinsX8( envScale ) )" ) ) );
+    /* The pin comes right after the fixed env scale, before any other return. */
+    ASSERT_TRUE( policy.contains( QStringLiteral(
+        "{ return envScale; } if( playbackScalePolicyPinsX8( envScale ) ) { return 8; }" ) ) );
     ASSERT_FALSE( policy.contains( QStringLiteral( "llrpGetDualIsoMode" ) ) );
     const QString pins = main_window_function(
         QStringLiteral( "bool MainWindow::playbackScalePolicyPinsX8( int envScale ) const" ) );

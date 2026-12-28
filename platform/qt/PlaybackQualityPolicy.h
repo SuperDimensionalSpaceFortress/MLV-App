@@ -1082,6 +1082,13 @@ private:
     int m_framesSinceUpgrade = -1; /* -1: no upgrade to judge */
 };
 
+/* The frame budget that the CPU auto-scale controller judges by: one frame of the
+ * playback timeline. */
+inline double playbackCpuAutoScaleBudgetMs( double playbackFps )
+{
+    return 1000.0 / ( playbackFps > 1.0 ? playbackFps : 24.0 );
+}
+
 /* True when the CPU auto-scale controller, and not the Auto sampler, sets the
  * active playback scale: playing without CUDA recon on an automatic scale, in
  * every quality mode. Automatic is MLVAPP_PLAYBACK_SCALE_FACTOR=auto (-1), or no
