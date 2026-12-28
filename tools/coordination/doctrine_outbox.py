@@ -5062,13 +5062,29 @@ def _route_say(line: str, stream=None) -> None:
 def _say_failure(line: str) -> None:
     """THE one way a diagnostic is written on a failure or cleanup path: to stderr, and a stderr that cannot be written (a closed
     or broken pipe: BrokenPipeError 32, ValueError on a closed file, any OSError) or is missing is ignored, so the write never
-    changes the exception or typed outcome it reports, the exit code or stdout."""
-    if sys.stderr is None:  # print(file=None) writes to stdout, which a hook's caller reads as the answer
+    changes the exception or typed outcome it reports, the exit code or stdout.
+
+    The bytes go past the stream's buffer, to the raw file: an unsent line left buffered fails the flush at exit (exit 120).
+    Nothing is opened or replaced, so it needs no free descriptor and a later diagnostic tries the same stderr again."""
+    stream = sys.stderr
+    if stream is None:  # print(file=None) writes to stdout, which a hook's caller reads as the answer
         return
     try:
-        _route_say(line, sys.stderr)
-    except (OSError, ValueError):  # the unsent line stays buffered, and the flush of sys.stderr at exit would fail: exit 120
-        sys.stderr = open(os.devnull, "w", encoding="utf-8", errors="replace")
+        buffer = getattr(stream, "buffer", None)
+        if buffer is None:  # a text-only stand-in: there is no buffer to go past
+            _route_say(line, stream)
+            return
+        stream.flush()  # what was printed before stays before
+        raw = getattr(buffer, "raw", buffer)  # under -u the buffer already is the raw file
+        text = (line + "\n").replace("\n", os.linesep)
+        data = text.encode(getattr(stream, "encoding", None) or "utf-8", errors="replace")
+        while data:
+            sent = raw.write(data)
+            if not sent:  # a full nonblocking pipe: the rest of this line is dropped
+                return
+            data = data[sent:]
+    except (OSError, ValueError):
+        pass
 
 
 def bus_commits_behind_origin(bus: pathlib.Path, git_bin: str, clone: str | os.PathLike) -> int:

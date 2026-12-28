@@ -1364,11 +1364,19 @@ def test_a_git_failure_in_a_later_read_of_stop_is_raised_not_passed(tmp_path, mo
 
 
 # The tool as its own process: `later-read` fails Stop's whole-range rev-list (the first read goes through git_try, not git),
-# and `none` is a process whose sys.stderr is None.
+# `none` is a process whose sys.stderr is None, and `pipe-closed-no-null-device` also cannot open the null device (no free
+# file descriptor), so whatever handles the failed write may not need a new one.
 _FAILING_CHILD = """\
-import importlib.util, sys
+import builtins, importlib.util, os, sys
 tool, fault, stderr = sys.argv[1:4]
-spec = importlib.util.spec_from_file_location("doctrine_outbox", tool)
+if stderr == "pipe-closed-no-null-device":
+    real_open = builtins.open
+    def open_without_null_device(path, *args, **kwargs):
+        if path == os.devnull:
+            raise OSError(24, "Too many open files")
+        return real_open(path, *args, **kwargs)
+    builtins.open = open_without_null_device
+spec =importlib.util.spec_from_file_location("doctrine_outbox", tool)
 ob = sys.modules["doctrine_outbox"] = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ob)
 if fault == "later-read":
@@ -1384,7 +1392,7 @@ sys.exit(ob.main(sys.argv[4:]))
 """
 
 
-@pytest.mark.parametrize("stderr", ["works", "pipe-closed", "none"])
+@pytest.mark.parametrize("stderr", ["works", "pipe-closed", "pipe-closed-no-null-device", "none"])
 @pytest.mark.parametrize("fault,code,said", [("first-read", 0, "did NOT run"), ("later-read", 2, "whole-range rev-list failed"),
                                              ("check-commits", 2, "RANGE_UNRESOLVED")])
 def test_a_diagnostic_that_cannot_be_written_changes_neither_the_exit_code_nor_stdout(tmp_path, fault, code, said, stderr):
@@ -1399,19 +1407,101 @@ def test_a_diagnostic_that_cannot_be_written_changes_neither_the_exit_code_nor_s
         args = ["stop", str(src), "--ref", "missing-base" if fault == "first-read" else base]
     env = {name: value for name, value in os.environ.items() if name != "PYTHONUNBUFFERED"}  # unbuffered hides the fault
     sink = subprocess.PIPE
-    if stderr == "pipe-closed":
+    closed = stderr.startswith("pipe-closed")
+    if closed:
         reader, sink = os.pipe()
         os.close(reader)
     try:
         proc = subprocess.run([sys.executable, "-c", _FAILING_CHILD, str(REPO_ROOT / "tools" / "coordination" / "doctrine_outbox.py"),
                                fault, stderr, *args], input=b"{}", stdout=subprocess.PIPE, stderr=sink, env=env, timeout=120)
     finally:
-        if stderr == "pipe-closed":
+        if closed:
             os.close(sink)
     assert (proc.returncode, proc.stdout) == (code, b""), proc.stderr
-    if stderr != "pipe-closed":
+    if not closed:
         lines = proc.stderr.decode("utf-8", errors="replace").splitlines()
         assert [said in line for line in lines] == ([True] if stderr == "works" else []), lines
+
+
+# `validate` of two badly named files with fd 2 on a real nonblocking pipe: full for the first refusal, drained before the
+# second. The child reports what reached the pipe on stdout, so the second refusal is read from the descriptor itself.
+_DRAINED_PIPE_CHILD = """\
+import importlib.util, os, sys
+tool = sys.argv[1]
+spec = importlib.util.spec_from_file_location("doctrine_outbox", tool)
+ob = sys.modules["doctrine_outbox"] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ob)
+reader, writer = os.pipe()
+os.dup2(writer, 2)
+os.set_blocking(2, False)
+os.set_blocking(reader, False)
+def drain():
+    got = b""
+    while True:
+        try:
+            chunk = os.read(reader, 65536)
+        except OSError:
+            return got
+        if not chunk:
+            return got
+        got += chunk
+def fill():
+    for size in (4096, 1):
+        while True:
+            try:
+                if not os.write(2, b"x" * size):
+                    break
+            except OSError:
+                break
+real, calls = ob._say_failure, []
+def staged(line):
+    drain() if calls else fill()
+    calls.append(line)
+    real(line)
+ob._say_failure = staged
+code = ob.main(sys.argv[2:])
+sys.stdout.buffer.write(drain())
+sys.exit(code)
+"""
+
+
+@pytest.mark.skipif(os.name == "nt" and sys.version_info < (3, 12), reason="os.set_blocking takes a pipe on Windows from 3.12")
+def test_a_refusal_after_a_transient_stderr_failure_is_still_written(tmp_path):
+    src = init_source(tmp_path)
+    env = {name: value for name, value in os.environ.items() if name != "PYTHONUNBUFFERED"}
+    proc = subprocess.run([sys.executable, "-c", _DRAINED_PIPE_CHILD, str(REPO_ROOT / "tools" / "coordination" / "doctrine_outbox.py"),
+                           "--repo", str(src), "validate", str(tmp_path / "first-bad.md"), str(tmp_path / "second-bad.md")],
+                          capture_output=True, env=env, timeout=120)
+    assert proc.returncode == 1, (proc.returncode, proc.stdout, proc.stderr)
+    said = proc.stdout.decode("utf-8", errors="replace")
+    assert "second-bad.md" in said and "ITEM_BAD_FILENAME" in said and "first-bad.md" not in said, said
+
+
+class _ShortWrites:
+    """A raw stream that takes `step` bytes a call; `step` of None or 0 is a full nonblocking pipe."""
+
+    def __init__(self, step, room=10_000):
+        self.step, self.room, self.got, self.calls = step, room, b"", 0
+
+    def write(self, data):
+        self.calls += 1
+        if not self.step or len(self.got) >= self.room:
+            return self.step and None
+        sent = bytes(data[:min(self.step, self.room - len(self.got))])
+        self.got += sent
+        return len(sent)
+
+
+@pytest.mark.parametrize("step,room", [(1, 10_000), (3, 10_000), (7, 10_000), (10_000, 10_000), (5, 12), (None, 0), (0, 0)])
+def test_a_diagnostic_survives_short_writes_and_stops_at_a_full_stream(monkeypatch, step, room):
+    raw = _ShortWrites(step, room)
+    stream = type("S", (), {"encoding": "utf-8", "flush": lambda self: None, "buffer": type("B", (), {"raw": raw})()})()
+    monkeypatch.setattr(ob.sys, "stderr", stream)
+    ob._say_failure("caf\u00e9 one\ntwo")
+    whole = f"caf\u00e9 one{os.linesep}two{os.linesep}".encode("utf-8")
+    assert raw.got == whole[:min(room, len(whole))]
+    assert raw.calls <= len(whole) + 1
+    assert ob.sys.stderr is stream
 
 
 def test_a_renamed_card_is_listed_and_citable_with_log_follow_on(tmp_path, monkeypatch, capsys):
