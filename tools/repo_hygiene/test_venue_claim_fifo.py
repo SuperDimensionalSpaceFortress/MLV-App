@@ -130,6 +130,22 @@ def whole_records(text: str) -> str:
     return text[: text.rfind("\n") + 1]
 
 
+# A CLAIM_HELD record is one line ending " -> wait". One whose first line has no such end had a line break in the holder's text: from there to the line that ends it are the holder's words, not events.
+BROKEN_HOLDER_RECORD = (r"(?m)^(?:\S+ )?CLAIM_HELD batch=\d+ state=\S+ holder pid=(?!.* -> wait(?: position=\d+/\d+)?$).*\n"
+                        r"(?:(?:.*\n)*?.* -> wait(?: position=\d+/\d+)?\n|(?:.*\n)*)")
+
+
+def own_words(text: str) -> str:
+    return re.sub(BROKEN_HOLDER_RECORD, "", text)
+
+
+def may_be_a_second_take(text: str) -> bool:
+    """True when the line still being written could become batch 2's take or retake: cut anywhere, its stamp included."""
+    tail = text[len(whole_records(text)):]
+    words = tail.partition(" ")[2]
+    return bool(tail) and any(line.startswith(words) or words.startswith(line) for line in ("TICKET_TAKEN batch=2 ", "TICKET_RETAKEN batch=2 "))
+
+
 def wait_until(predicate, timeout: float, every: float = 0.2) -> bool:
     """True when predicate() is seen true at or before timeout seconds. A log read inside is made once and a refused one is "not yet", so no read adds a budget of its own to the wait."""
     end = time.monotonic() + timeout
@@ -874,7 +890,7 @@ exit $LASTEXITCODE
         def poll() -> bool:
             if p.poll() is not None:   # asked first (adversary A4 on 07dd3074): a held log must not keep a dead gate waited for
                 return True
-            if log.exists() and "queued=1 running=0" in whole_records(read_log(log)):
+            if log.exists() and "queued=1 running=0" in whole_records(read_past_a_hold(lambda: read_log(log))):   # which begins no read once the bound is spent
                 seen.append(1)
             return bool(seen)
         wait_until(poll, timeout, every=0.1)
@@ -2382,7 +2398,7 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
                 refused = exc
                 continue
             got = True
-            yield whole_records(text)
+            yield own_words(whole_records(text))
         if not got:
             raise refused
 
@@ -2583,19 +2599,27 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
                          ("cooldown", p.pid, whole(p.run_dir), f"Invoke-VenueLeaseBatch {Path(p.run_dir).name} batch 2"), "the ticket's body is not the batch's own cooldown ticket (phase, ownerPid, run dir, purpose)")
 
     def taken_ticket_name(self, p: subprocess.Popen) -> str:
-        log = self.batch_log(p)   # one read of each sink: the message quotes what was searched
-        self.assertTrue(log, "batch.log is gone or empty: a retake cannot be ruled out without it")
-        try:   # both sinks, or the check fails: a retake whose append to batch.log was refused is on stdout only
-            sinks = [log] if getattr(p, "out_path", None) is None else [log, self.capture(p)]
-        except FileNotFoundError:
-            self.fail(f"the batch's stdout capture is gone, so a retake logged to stdout only cannot be ruled out: {p.out_path}")
-        said = "\n".join(sinks)
+        end = time.monotonic() + TICKET_READ_LIMIT_SEC
+        while True:
+            log = self.batch_log(p)   # one read of each sink: the message quotes what was searched
+            self.assertTrue(log, "batch.log is gone or empty: a retake cannot be ruled out without it")
+            try:   # both sinks, or the check fails: a retake whose append to batch.log was refused is on stdout only
+                sinks = [log] if getattr(p, "out_path", None) is None else [log, self.capture(p)]
+            except FileNotFoundError:
+                self.fail(f"the batch's stdout capture is gone, so a retake logged to stdout only cannot be ruled out: {p.out_path}")
+            said = "\n".join(sinks)
+            unfinished = any(may_be_a_second_take(s) for s in sinks)
+            # stdout runs a moment behind batch.log: beside a whole take, a line that could be a second one is read again until it is finished
+            if not (unfinished and any(re.search(self.COOLDOWN_TICKET_TAKEN, whole_records(s)) for s in sinks)) or time.monotonic() >= end:
+                break
+            time.sleep(0.05)
         found = [re.findall(self.COOLDOWN_TICKET_TAKEN, s) for s in sinks]   # as read: a second take rules the name out even half-written
         names = sorted({n for f in found for n in f})
         there = any(re.search(self.COOLDOWN_TICKET_TAKEN, whole_records(s)) for s in sinks)   # the name itself needs a whole record
         self.assertTrue(there and len(names) == 1 and max(map(len, found)) == 1, f"the log names no one ticket taken for batch 2's cooldown\n{said}")
         self.assertNotRegex(said, ANOTHER_HOLDERS_TEXT, "the log prints another holder's text, so no ticket is read from it")
         self.assertNotRegex(said, r"(?m)^\S+ TICKET_RETAKEN batch=2 ", "batch 2's ticket was taken anew: the one there now is not the one it took for its cooldown")
+        self.assertFalse(unfinished, f"a line that may be a second take of batch 2's ticket is still half-written\n{said}")
         return names[0]
 
     def taken_ticket(self, p: subprocess.Popen) -> dict:
@@ -3151,6 +3175,10 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         self.assertFalse(grabbed[0](), "a foreign claim's text satisfied the wait for batch 2's take")
         (self.case / "batch.log").write_text("T CLAIM_HELD batch=1 state=LIVE holder pid=9 runDir=r purpose=ordinary\nT CLAIM_TAKEN batch=1 nonce=n expiresUtc=2026-12-26T23:00:00.0000000Z renewSec=600 ttlSec=10800\ntrailer -> wait\n"
                                              "T CLAIM_TAKEN batch=1 nonce=m expiresUtc=2026-12-26T23:00:05.0000000Z renewSec=600 ttlSec=10800\n", encoding="utf-8")
+        # the holder's line is inside its own record, so the batch's own claim is the one read; two claim lines outside any holder's record are still refused
+        self.assertEqual(self.claim_taken_utc(p), datetime(2026, 12, 26, 23, 0, 5, tzinfo=timezone.utc))
+        (self.case / "batch.log").write_text("T CLAIM_TAKEN batch=1 nonce=n expiresUtc=2026-12-26T23:00:00.0000000Z renewSec=600 ttlSec=10800\n"
+                                             "T CLAIM_TAKEN batch=1 nonce=m expiresUtc=2026-12-26T23:00:05.0000000Z renewSec=600 ttlSec=10800\n", encoding="utf-8")
         with self.assertRaisesRegex(AssertionError, "more than one claim time"):
             self.claim_taken_utc(p)
 
@@ -3360,6 +3388,45 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
                             missed.append((bound, shows, read_ms, late_ms))
         self.assertGreater(points, 3000)
         self.assertEqual(missed[:5], [], f"{len(missed)} of {points} points (bound s, shows ms, read ms, late ms) seen by the 100 ms loop and missed now")
+
+    def test_a_holders_lines_a_late_gate_read_and_a_cut_retake_are_none_of_them_evidence(self) -> None:
+        # adversary pass on f6bf7f08. A1: a holder's purpose with line breaks wrote a whole claim line inside the CLAIM_HELD record. A2: a gate read began after its bound when exists() was slow.
+        # A3: a retake cut before its trailing space passed for no retake.
+        from types import SimpleNamespace
+        from unittest import mock
+        out, batch = self.case / "stdout-x.txt", self.case / "batch.log"
+        p = SimpleNamespace(run_dir=self.case, out_path=out)
+        claim = "T CLAIM_TAKEN batch=1 nonce=%s expiresUtc=2026-12-26T23:00:0%d.0000000Z renewSec=600 ttlSec=10800\n"
+        out.write_text("T CLAIM_HELD batch=1 state=LIVE holder pid=9 runDir=r purpose=ordinary\n" + claim % ("foreign", 1) + "trailer -> wait position=2/2\n", encoding="utf-8")
+        batch.write_text("T BATCH_WAIT batch=1\n", encoding="utf-8")
+        with self.subTest("A1 before the batch's own claim"):
+            self.assertFalse(self.said_by(p, self.CLAIM_TAKEN_LINE % 1), "a holder's text passed for the claim")
+        with self.subTest("A1 beside the batch's own claim"):
+            batch.write_text(claim % ("own", 5), encoding="utf-8")
+            self.assertEqual(self.claim_taken_utc(p), datetime(2026, 12, 26, 23, 0, 5, tzinfo=timezone.utc))
+        with self.subTest("A2"):
+            now, begun = [0.0], []
+            class Log:
+                def exists(self) -> bool:
+                    now[0] = 9.01
+                    return True
+                def read_text(self, **kwargs: object) -> str:
+                    begun.append(now[0])
+                    return "GATE quiet-probe bachelor queued=1 running=0 \n"
+            with mock.patch.object(time, "monotonic", lambda: now[0]), mock.patch.object(time, "sleep", lambda sec: now.__setitem__(0, now[0] + sec)):
+                self.assertFalse(VenueClaimFifoTests.saw_busy_read(SimpleNamespace(poll=lambda: None), Log(), 9))   # type: ignore[arg-type]
+            self.assertEqual(begun, [], "a read began after the bound")
+        take = "T TICKET_TAKEN batch=2 ticket=0000000000000000101-p1-1.ticket.json phase=cooldown (before the wait)\n"
+        out.write_text(take, encoding="utf-8")
+        for line in ("T TICKET_RETAKEN batch=2 ticket=0000000000000000101-p1-1.ticket.json phase=cooldown (retaken)", take.rstrip("\n")):
+            for cut in range(1, len(line) + 1):   # every cut of a second take or a retake, held half-written: the name is never given
+                batch.write_bytes((take + line[:cut]).encode("utf-8"))
+                with self.subTest("A3", line=line[2:16], cut=cut), mock.patch.dict(globals(), {"TICKET_READ_LIMIT_SEC": 0.0}), self.assertRaises(AssertionError):
+                    self.taken_ticket_name(p)
+        with self.subTest("a line that is finished a moment later"):
+            batch.write_bytes((take + "T TICKET_").encode("utf-8"))
+            with mock.patch.object(time, "sleep", lambda sec: batch.write_bytes((take + "T TICKET_KEPT batch=2\n").encode("utf-8"))):
+                self.assertEqual(self.taken_ticket_name(p), "0000000000000000101-p1-1.ticket.json")
 
     def test_a_take_whose_log_append_was_refused_is_seen_on_stdout(self) -> None:
         # sol r5 B1's input on a real batch: a copy of the runner refuses the batch.log append of batch 2's take and nothing else, so the line is on the stdout capture only
