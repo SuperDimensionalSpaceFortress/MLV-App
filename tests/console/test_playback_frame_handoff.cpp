@@ -4,8 +4,11 @@
 #include <algorithm>
 #include "../common/repo_paths.h"
 #include <QFile>
+#include <QRegularExpression>
 #include <memory>
 #include <thread>
+#include <utility>
+#include <vector>
 #include "../../src/mlv_include.h"
 
 namespace {
@@ -26,9 +29,9 @@ TEST(PlaybackFrameHandoff, RetainsRequestedAndSelectedInputsAndBothSizes)
     Recorder trace;
     trace.begin( true );
     trace.note( held );
-    trace.note( { 18, 52, 53, -1, 0, 0, 0, 0, 0, 0, -1, Presenter::None, 3, 1234567890123, true } );
+    trace.note( { 18, 52, 53, -1, 0, 0, 0, 0, 0, 0, -1, Presenter::None, 3, 1234567890123, true, true } );
     ASSERT_EQ( 2u, trace.seen() );
-    ASSERT_EQ( std::string("17,51,51,48,1808,2268,904,1134,2,4,-1,1,0,0,0;18,52,53,-1,0,0,0,0,0,0,-1,0,3,1234567890123,1"), trace.batch( 0 ) );
+    ASSERT_EQ( std::string("17,51,51,48,1808,2268,904,1134,2,4,-1,1,0,0,0,0;18,52,53,-1,0,0,0,0,0,0,-1,0,3,1234567890123,1,1"), trace.batch( 0 ) );
     ASSERT_TRUE( trace.batch( 2 ).empty() );
     // One value for each column that the header line names.
     const std::string columns = Recorder::columns(), first = trace.batch( 1 );
@@ -183,7 +186,7 @@ TEST(PlaybackFrameHandoff, BoundedBatchesKeepLargeSerialsAndExposeOverflow)
     const auto first = trace.batch( 0 );
     ASSERT_TRUE( first.find( "18446744073709551615," ) == 0 );
     ASSERT_EQ( 7, std::count( first.begin(), first.end(), ';' ) );
-    ASSERT_EQ( std::string("17,51,51,48,1808,2268,904,1134,2,4,-1,1,0,0,0"), trace.batch( Recorder::limit - 1 ) );
+    ASSERT_EQ( std::string("17,51,51,48,1808,2268,904,1134,2,4,-1,1,0,0,0,0"), trace.batch( Recorder::limit - 1 ) );
     ASSERT_TRUE( trace.batch( Recorder::limit ).empty() );
 }
 
@@ -351,6 +354,100 @@ TEST(PlaybackFrameHandoff, RendererKeepsTheFinalSelectionAndResetsReusedSlots)
     ASSERT_TRUE(reserve >= 0 && reserve < start && start < count && count < note && note < stop && stop < dump);
     ASSERT_EQ(1, gui.count(QStringLiteral("m_playbackHandoffs.note(")));
     ASSERT_TRUE(gui.contains(QStringLiteral("readyFrame.requestSerial, displayFrame, readyFrame.frameNumber, readyFrame.renderInputFrame,")));
+}
+
+// r25: a failed picture is recorded as one. The engine's status belongs to the thread and to its last render, so it is read directly
+// after each render call whose picture can be published, and only with the switch on. The renderer is not linked here, so its source
+// is read: a render call that is added without a read changes the list below.
+TEST(PlaybackFrameHandoff, EveryPublishedPictureBringsItsOwnRenderStatusToItsRow)
+{
+    auto source = [](const QString &name) {
+        QFile file(repo_file_path(QStringLiteral("platform/qt/") + name));
+        ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+        return QString::fromUtf8(file.readAll());
+    };
+    const QString renderer = source(QStringLiteral("RenderFrameThread.cpp"));
+    const int label = renderer.indexOf(QStringLiteral("\nbad_frame_redraw:\n"));
+    const int close = renderer.indexOf(QStringLiteral("mlvEndCpuDebayerObservation()"));
+    ASSERT_TRUE(label >= 0 && label < close);
+    QString attempt = renderer.mid(label, close - label);
+    attempt.remove(QRegularExpression(QStringLiteral("/\\*.*?\\*/|//[^\\n]*"), QRegularExpression::DotMatchesEverythingOption));
+    attempt = attempt.simplified();
+
+    const QString now = QStringLiteral("renderFailed = renderFailedNow();");
+    // An entry with an empty read returns whether it made a picture. A refusal goes on to a call that has the status.
+    const std::vector<std::pair<QString, QString>> expected = {
+        { QStringLiteral("getMlvProcessedFrame16Scaled"), now },
+        { QStringLiteral("getMlvRawFrameFloat"), QStringLiteral("const bool rawFloatFailed = renderFailedNow();") },
+        { QStringLiteral("getMlvRawFrameFloat"), now },
+        { QStringLiteral("renderDebayered16FromSlot"),
+          QStringLiteral("if( phase3ReconReuseOutcome != Debayered16ReconRefusal::None ) renderFailed = renderFailedNow();") },
+        { QStringLiteral("getMlvProcessedFrame8ScaledFromReducedReconnedRaw16"), QString() },
+        { QStringLiteral("getMlvProcessedFrame8ScaledFromReconnedRaw16"), QString() },
+        { QStringLiteral("getMlvProcessedFrame8ScaledFromRaw16"), QString() },
+        { QStringLiteral("getMlvProcessedFrame8Scaled"), now } };
+    size_t found = 0;
+    auto calls = QRegularExpression(QStringLiteral("\\b(getMlvProcessedFrame\\w*|getMlvRawFrame\\w*|renderDebayered16FromSlot)\\("))
+                     .globalMatch(attempt);
+    while (calls.hasNext())
+    {
+        const auto call = calls.next();
+        ASSERT_TRUE(found < expected.size());
+        ASSERT_EQ(expected[found].first.toStdString(), call.captured(1).toStdString());
+        const QString after = attempt.mid(attempt.indexOf(QLatin1Char(';'), call.capturedEnd()) + 1).trimmed();
+        ASSERT_TRUE(after.startsWith(expected[found].second));
+        ++found;
+    }
+    ASSERT_EQ(expected.size(), found);
+    // Each attempt starts clean and asks only for the record. The raw floats count when the GPU made the picture out of them. The
+    // no-readback texture is made without a render here and has the status of the decode it was made from.
+    ASSERT_EQ(1, attempt.count(QStringLiteral("bool renderFailed = false;")));
+    ASSERT_EQ(1, attempt.count(QStringLiteral(
+        "const auto renderFailedNow = []() { return playback_frame_handoff::requested() && mlvLastFrameRenderFailed() != 0; };")));
+    ASSERT_EQ(1, renderer.count(QStringLiteral("mlvLastFrameRenderFailed(")));
+    ASSERT_EQ(1, attempt.count(QStringLiteral("if ( usedGpuAmazeDebayer ) { renderFailed = rawFloatFailed;")));
+    ASSERT_EQ(1, attempt.count(QStringLiteral(
+        "const bool textureDecodeFailed = playback_frame_handoff::requested() && !reconProvenance.acquisitionSucceeded "
+        "&& !mlvFrameIsKnownBad( m_pMlvObject, frameNumber );")));
+    ASSERT_EQ(1, attempt.count(QStringLiteral("if( skipCpuDebayerForGpuTextureNoReadback ) { renderFailed = textureDecodeFailed;")));
+    // Both travel with the frame: slot, ready frame, row. A reused slot starts clean. The row takes the one of the picture shown.
+    const QString metadata = source(QStringLiteral("RenderFrameThread.h"));
+    const QString reset = metadata.mid(metadata.indexOf(QStringLiteral("void resetMetadata( void )")));
+    for (const QString &name : { QStringLiteral("renderFailed"), QStringLiteral("textureDecodeFailed") })
+    {
+        ASSERT_TRUE(attempt.contains(QStringLiteral("slot.%1 = %1;").arg(name)));
+        ASSERT_TRUE(renderer.contains(QStringLiteral("frame->%1 = slot.%1;").arg(name)));
+        ASSERT_EQ(2, metadata.count(QStringLiteral("bool %1 = false;").arg(name)));
+        ASSERT_TRUE(reset.contains(QStringLiteral(" %1 = false;").arg(name)));
+    }
+    const QString gui = source(QStringLiteral("MainWindow.cpp"));
+    const QString note = gui.mid(gui.indexOf(QStringLiteral("m_playbackHandoffs.note("))).simplified();
+    ASSERT_TRUE(note.left(note.indexOf(QStringLiteral("} );"))).contains(QStringLiteral(
+        ", gpuPlaybackReconTexturePresentNoReadbackActive ? readyFrame.textureDecodeFailed : readyFrame.renderFailed ")));
+}
+
+// The tick of a frame's own finish can stop Play. The stop then writes the row, from the same frame, with the same mark.
+TEST(PlaybackFrameHandoff, TheRowThatAStopWritesCarriesTheMarkOfItsFrame)
+{
+    struct Frame { std::uint64_t serial; bool renderFailed; };
+    for( const bool failed : { false, true } )
+    {
+        Recorder trace;
+        trace.begin( true );
+        playback_frame_handoff::Unrecorded<Frame, int> unrecorded;
+        const Frame frame { 17, failed };
+        const int context = 0;
+        unrecorded.hold( 51, frame, context );
+        unrecorded.writeTo( [&]( std::uint64_t display, const Frame &f, const int & ) {
+            Row row = held;
+            row.serial = f.serial;
+            row.display = display;
+            row.renderFailed = f.renderFailed;
+            trace.note( row );
+        } );
+        unrecorded.drop();
+        ASSERT_EQ( std::string("17,51,51,48,1808,2268,904,1134,2,4,-1,1,0,0,0,") + ( failed ? "1" : "0" ), trace.batch( 0 ) );
+    }
 }
 
 // The console target stubs the pixel kernels. This exercises the actual

@@ -65,9 +65,10 @@ def event(name, which=0, **values):
     return PREFIX + "interaction_trace event=" + name + " " + fill(events(name)[which], values)
 
 
-def run(rows=9, pipeline="cpu", observations=None, unpaced=True, handed=None):
+def run(rows=9, pipeline="cpu", observations=None, unpaced=True, handed=None, failed=()):
     """A whole measured session, in the order finishPlaybackSmokeTelemetry() and the swap summary write it. Frame i is counted
-    at 100 + 41 i ms on the Play clock and handed over then too, unless handed holds the hand-over times in microseconds."""
+    at 100 + 41 i ms on the Play clock and handed over then too, unless handed holds the hand-over times in microseconds. failed holds
+    the rows whose render failed."""
     handed = handed or [100_000 + 41_000 * i for i in range(rows)]
     tag = {p: 0 for p in handoffs.PIPELINES}
     tag[pipeline] = rows
@@ -94,7 +95,7 @@ def run(rows=9, pipeline="cpu", observations=None, unpaced=True, handed=None):
     texture = pipeline == handoffs.PIPELINES[4]
     observations = observations or [2] * rows
     data = [f"{14 + i},{i},{i},{i},1808,2268,{'1808,2268' if texture else '0,0'},1,{handoffs.PIPELINES.index(pipeline)},1,"
-            f"{int(texture)},{0 if texture else observations[i]},{handed[i]},{int(texture)}" for i in range(rows)]
+            f"{int(texture)},{0 if texture else observations[i]},{handed[i]},{int(texture)},{int(i in failed)}" for i in range(rows)]
     out += [smoke("handoff_batch", first=i, data=";".join(data[i:i + 8])) for i in range(0, rows, 8)]
     if unpaced:
         header = joined(re.search(r'\*header\(\)\s*\{\s*return ((?:"[^"]*"\s*)+);', source("PlaybackPresentTrace.h"))[1])
@@ -133,6 +134,18 @@ class HandoffLinesOfTheCurrentSource(unittest.TestCase):
         self.assertEqual(result["issue_counts"], {})
         self.assertEqual(result["cpu_observations"], {"amaze": 9})
         self.assertTrue(result["timing_ids_checked"])
+
+    def test_a_failed_render_is_an_issue_of_its_frame_and_no_delivery(self):
+        texture = handoffs.PIPELINES[4]
+        gpu = dict(pipeline=texture, presenter="cuda_amaze", pace="paced", require_swap_trace=True, require_stop_clock=True)
+        for failed in ([0], [4], [8], [2, 6]):
+            with self.subTest(failed=failed):
+                result = audit(run(failed=failed), **self.CPU)
+                self.assertEqual((result["issue_counts"], result["render_failed_frames"], result["rows"]),
+                                 ({"render_failed": len(failed)}, failed, 9))
+                result = audit(run(pipeline=texture, unpaced=False, failed=failed), **gpu)
+                self.assertEqual((result["issue_counts"], result["render_failed_frames"]), ({"render_failed": len(failed)}, failed))
+                self.assertEqual(result["window_swap_trace"]["between_frames_fps"], round((8 - len(failed)) * 1000 / 328, 3))
 
     def test_a_paced_gpu_run_joins_its_swaps(self):
         texture = handoffs.PIPELINES[4]
@@ -378,7 +391,7 @@ class RecordsOfOnePlayAgree(unittest.TestCase):
         app = audit(lines, pace="paced", require_stop_clock=True)["presentation_window"]
         self.assertEqual([app[k] for k in self.DATED], [13, 200, "play_stop", 4, 20, None])
         for unpaced in (False, True):
-            older = [re.sub(r",\d{6},[01](?=;|$)", "", line).replace(",handoff_us,handoff_at_swap", "") if "handoff" in line else line
+            older = [re.sub(r",\d{6},[01],[01](?=;|$)", "", line).replace(",handoff_us,handoff_at_swap,render_failed", "") if "handoff" in line else line
                      for line in run(unpaced=unpaced)]
             app = audit(older, pace="unpaced" if unpaced else "paced", require_stop_clock=True)["presentation_window"]
             with self.subTest(unpaced=unpaced):
@@ -474,7 +487,8 @@ class RecordsOfOnePlayAgree(unittest.TestCase):
         # The row takes the stamp of the hand-over itself. No clock is read for it.
         # The kind of that stamp comes from the frame's own swap, which every presentation clears first.
         self.assertRegex(MAIN, r"playback_frame_handoff::microseconds\( m_lastPlaybackPresentEndStageTime \),[^\n]*\n\s*playback_frame_handoff::"
-                               r"isSwapReturn\( m_lastPlaybackPresentEndStageTime, m_lastPresentTailTiming\.swap_return_stage_time \)\n\s*\} \);")
+                               r"isSwapReturn\( m_lastPlaybackPresentEndStageTime, m_lastPresentTailTiming\.swap_return_stage_time \),\n\s*gpuPlaybackReconTexturePresentNoReadbackActive \? "
+                               r"readyFrame\.textureDecodeFailed : readyFrame\.renderFailed[^\n]*\n\s*\} \);")
         present = MAIN[:MAIN.index("double presentHandOffStageTime = 0.0;")]
         self.assertIn("    m_lastPresentTailTiming = GpuPresentTailTiming();", present[present.rindex("\n}\n"):])
 

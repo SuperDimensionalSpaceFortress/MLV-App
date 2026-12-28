@@ -1,12 +1,19 @@
 """Synthetic receipts only. No device, GPU, media or launch required."""
+import contextlib
 import hashlib
+import io
+import json
 from pathlib import Path
+import sys
+import tempfile
 import unittest
+from unittest import mock
 
 from tools.profiling.playback_handoffs import COLUMNS, CPU_COLUMNS, KIND_COLUMNS, PIPELINES, TIMED_COLUMNS, audit
 
 
 NONCE = "abc3" * 8
+RENDER_COLUMNS = KIND_COLUMNS + ",render_failed"     # what the app writes now
 TEXTURE = "gpu_texture_no_readback"
 
 
@@ -37,22 +44,40 @@ def log(n=9, pipeline=TEXTURE):
     return "".join(f"[2026-12-23T00:44:57.705Z] [INFO] [0x28288] playback_smoke.{t}\r\n" for t in tags)
 
 
-def dated(text, handed=None, stop=427, closed=427, start=86, kinds=None):
+def dated(text, handed=None, stop=427, closed=427, start=86, kinds=None, failed=()):
     """The log with what the app adds to it: the Play clock from 86 ms, cut-in at the close, and when each frame was handed
     over, in microseconds. log() counts frame i at 99 + 41 i ms; by default it was handed over 2 ms before that. kinds holds the
-    handoff_at_swap of each frame, all 1 by default; False writes the log of an app that does not say it."""
+    handoff_at_swap of each frame, all 1 by default; False writes the log of an app that does not say it. failed holds the rows whose render
+    failed, and False writes the log of an app that says the kind but not that."""
     times = iter(handed or [97_000 + 41_000 * i for i in range(9)])
     marks = iter([] if kinds is False else kinds or [1] * 9)
+    renders = iter([] if kinds is False or failed is False else [int(i in failed) for i in range(9)])
+    columns = TIMED_COLUMNS if kinds is False else KIND_COLUMNS if failed is False else RENDER_COLUMNS
     out = []
-    for line in text.replace(COLUMNS, TIMED_COLUMNS if kinds is False else KIND_COLUMNS).splitlines(keepends=True):
+    for line in text.replace(COLUMNS, columns).splitlines(keepends=True):
         if "handoff_batch" in line:
             head, data = line.rstrip("\r\n").split(" data=")
-            line = head + " data=" + ";".join(f"{row},0,{next(times)}" + ("" if kinds is False else f",{next(marks)}")
-                                              for row in data.split(";")) + "\r\n"
+            line = head + " data=" + ";".join(",".join([row, "0", str(next(times)), *(str(next(more)) for more in (marks, renders)[
+                :columns.count(",") - TIMED_COLUMNS.count(",")])]) for row in data.split(";")) + "\r\n"
         if "playback_smoke.handoffs " in line:
             out.append(line.split("playback_smoke.")[0] + "playback_smoke.slip_summary session=1 startup_catchup_after_first=0\r\n")
         out.append(line.replace("handoffs session=1 ", f"handoffs session=1 start_qpc_ms={start}.000 stop_qpc_ms={stop}.000 "
                                                        f"closed_qpc_ms={closed}.000 closed_cut_in=1 cut_in_moved=0 "))
+    return "".join(out)
+
+
+def full(text, failed=()):
+    """A log() with a Play clock, with all the columns the app writes now. Its frames are handed over one after the other from the Play
+    start, a microsecond apart. failed holds the rows whose render failed."""
+    start = int(text.split(" start_qpc_ms=", 1)[1].split(" ", 1)[0].replace(".", ""))
+    out, row = [], 0
+    for line in text.replace(COLUMNS, RENDER_COLUMNS).splitlines(keepends=True):
+        if "handoff_batch" in line:
+            head, data = line.rstrip("\r\n").split(" data=")
+            rows = data.split(";")
+            line = head + " data=" + ";".join(f"{text},0,{start + i},1,{int(i in failed)}" for i, text in enumerate(rows, row)) + "\r\n"
+            row += len(rows)
+        out.append(line)
     return "".join(out)
 
 
@@ -66,12 +91,16 @@ def retime(text, elapsed, frames=2):
             .replace("timeline_fps=" + old, f"timeline_fps={1000 * frames / elapsed:.3f}"))
 
 
-def inspect(text, **kwargs):
+def ended(text):
     if text.endswith("\n"):
         # The app goes on to write after the last record; a log that ends at one is cut off.
         tag = "gpu_window_swap_calls" if "playback_smoke.gpu_window_swaps " in text.splitlines()[-1] else "cpu_summary"
         text += f"[2026-12-23T00:44:57.705Z] [INFO] [0x28288] playback_smoke.{tag} session=1\r\n"
-    raw = text.encode("utf-8")
+    return text
+
+
+def inspect(text, **kwargs):
+    raw = ended(text).encode("utf-8")
     options = dict(sha256=hashlib.sha256(raw).hexdigest(), nonce=NONCE, width=1808,
                    height=2268, pipeline=TEXTURE, engine_mode=1, pace="paced", presenter="cuda_amaze")
     return audit(raw, **{**options, **kwargs})
@@ -100,17 +129,22 @@ def verbose(base):
     return first + "\r\n" + swaps + rest + totals
 
 
-def compact(n, count=None):
+def compact(n, count=None, clock=False):
+    """n frames in count swaps, 1 ms apart from 100 ms on, or from 9000 ms on with a Play clock that ends 1 ms after the last swap."""
     base = log(n)
     count = n if count is None else count
+    at = 9000 if clock else 100
+    if clock:
+        base = full(base.replace("handoffs session=1 ", f"handoffs session=1 start_qpc_ms={at + count - 13 - 41 * (n - 1)}.000 "
+                                                        f"stop_qpc_ms={at + count}.000 closed_qpc_ms={at + count}.000 "))
     prefix = base.split("start session=", 1)[0]
-    rows = [f"{i+1},{100+i}.000,{14+min(i, n-1)},1,1" for i in range(count)]
+    rows = [f"{i+1},{at+i}.000,{14+min(i, n-1)},1,1" for i in range(count)]
     tags = [f"swap_ring session=1 seen={count} rows={count} cols=serial,qpc_ms,presented_serial,valid,at_return"]
     for first in range(0, count, 8):
         tags.append(f"swap_batch session=1 first={first} data=" + ";".join(rows[first:first+8]))
     tags.append("gpu_window_swaps session=1 window_active=1 telemetry_enabled=1 "
                 f"swaps={count} max_gap_ms=1.000 max_gap_before_serial=1 max_gap_after_serial=2 "
-                f"frames_presented={n} swaps_minus_frames_presented={count-n} head_gap_ms=60.000 tail_gap_ms=1.000 "
+                f"frames_presented={n} swaps_minus_frames_presented={count-n} head_gap_ms={at if clock else 60}.000 tail_gap_ms=1.000 "
                 f"swap_fps=1000.000 new_frame_swap_fps={n*1000/count:.3f} "
                 f"new_frame_p95_gap_ms={count-n+1 if n < 20 else 1}.000 "
                 f"superseded_before_paint=0 new_frame_swaps={n} new_frame_max_gap_ms={count-n+1}.000")
@@ -159,8 +193,8 @@ class PlaybackHandoffTests(unittest.TestCase):
         original = verbose(log(2))
         # Last new frame at 150 ms, repaint at 156, Play stops at 160.
         # The delayed summary arrives at 216. Its 66 ms tail is not a stall.
-        sample = (retime(original, 74)
-                  .replace("handoffs session=1 ", "handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms=160.000 closed_qpc_ms=160.000 "))
+        sample = full(retime(original, 74)
+                      .replace("handoffs session=1 ", "handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms=160.000 closed_qpc_ms=160.000 "))
         info = inspect(sample, require_swap_trace=True, require_stop_clock=True)
         self.assertEqual(info["window_swap_trace"]["max_including_stop_ms"], 66)
         self.assertEqual(info["window_swap_trace"]["playback_window"], dict(
@@ -450,10 +484,12 @@ class PlaybackHandoffTests(unittest.TestCase):
         self.assertFalse(info["timing_ids_checked"])
         self.assertEqual(info["window_swap_trace"], dict(
             swaps=4, repaints=2, max_swap_gap_ms=30, max_between_frames_ms=50,
-            swap_fps=53.571, new_frame_fps_including_stop=17.241, between_frames_fps=20,
+            swap_fps=53.571, new_frame_fps_including_stop=None, between_frames_fps=None,     # the log does not say which renders failed
             p95_including_stop_ms=66, p95_between_frames_ms=50,
             last_new_frame_to_gate_ms=66, worst_interval_fps_equivalent=20,
             before_request=14, after_request=15, max_including_stop_ms=66, before_source=0, after_source=1))
+        trace = inspect(painted([(100, 14), (120, 14), (150, 15), (156, 15)], False), require_swap_trace=True)["window_swap_trace"]
+        self.assertEqual((trace["swap_fps"], trace["new_frame_fps_including_stop"], trace["between_frames_fps"]), (53.571, 17.241, 20))
         self.assertEqual(info["kernel_execution"], "unverified")
         self.assertEqual(info["display_swaps"], "unverified")
         changed = inspect(sample.replace("15,1,1,1,", "15,1,1,0,"), require_swap_trace=True)
@@ -467,7 +503,7 @@ class PlaybackHandoffTests(unittest.TestCase):
 
     def test_stop_tail_percentile_rank_and_independent_rates(self):
         for n, expected in [(19, 11), (20, 1), (21, 1)]:
-            trace = inspect(compact(n, n + 10), require_swap_trace=True)["window_swap_trace"]
+            trace = inspect(compact(n, n + 10, clock=True), require_swap_trace=True)["window_swap_trace"]
             self.assertEqual(trace["p95_including_stop_ms"], expected)
             self.assertEqual(trace["p95_between_frames_ms"], 1)
             self.assertEqual(trace["between_frames_fps"], 1000)
@@ -702,7 +738,7 @@ class PlaybackHandoffTests(unittest.TestCase):
         self.assertIn("task.gpuPresentationOptions.presentationSerial = task.requestSerial;", main)
         self.assertIn("playback_smoke.gpu_window_swaps session=%1", main)
         header = (root / "PlaybackFrameHandoff.h").read_text(encoding="utf-8")
-        self.assertIn('return "' + KIND_COLUMNS + '";', header)
+        self.assertIn('return "' + RENDER_COLUMNS + '";', header)
         self.assertIn("None = 0, CudaDirect, CudaRetained, CudaBridge, GlCompute, Bilinear, Unknown, AmazeTexture }", header)
         self.assertIn("batchSize = 8;", header)
         self.assertIn("limit = 4096;", header)
@@ -819,13 +855,15 @@ class LogsOfTheRealApp(unittest.TestCase):
                     record_fields(line, 3)
 
 
-def painted(swaps, ring, stop=160, gate=216, returned=None):
+def painted(swaps, ring, stop=160, gate=216, returned=None, failed=()):
     """A Play of the frames 14 and 15 from 86 ms, with these swaps (ms, serial) and the totals the app derives from them: a swap
     is a new frame when its serial is above every one before it (GpuWindowSwapTelemetryPolicy::isNewFrameSwap). returned holds
-    the at_return of each swap, all 1 by default; False writes the log of an app that does not say it."""
+    the at_return of each swap, all 1 by default; False writes the log of an app that does not say it. failed holds the rows whose render
+    failed, and False writes the log of an app that does not say that either."""
     marks = [""] * len(swaps) if returned is False else [str(int(mark)) for mark in returned or [1] * len(swaps)]
     base = retime(log(2), stop - 86).replace(
         "handoffs session=1 ", f"handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms={stop}.000 closed_qpc_ms={stop}.000 ")
+    base = base if failed is False else full(base, failed)
     prefix = base.split("playback_smoke.", 1)[0]
     times = [t for t, _ in swaps]
     fresh = [t for i, (t, s) in enumerate(swaps) if all(s > old for _, old in swaps[:i])]
@@ -998,6 +1036,118 @@ class AHandOverTimeSaysWhichMomentItIs(unittest.TestCase):
         header = (Path(__file__).resolve().parents[2] / "platform" / "qt" / "PlaybackFrameHandoff.h").read_text(encoding="utf-8")
         self.assertIn("when the swap returned if the app painted at the submission, else when the presenter returned",
                       " ".join(header.replace("//", " ").split()))
+
+
+class ARenderThatFailedIsNoDelivery(unittest.TestCase):
+    """PLAYBACK-FRAME-HANDOFF-LAND-1 r25, blocker of sol's review of a20384cd. The app shows black for a frame whose render failed and
+    hands it over like any other. Its row says so."""
+
+    SWAPS = dict(require_swap_trace=True, require_stop_clock=True)
+
+    def command(self, text):
+        """(exit code, printed report) of the reader as it is started by hand, with no option beyond the required ones."""
+        from tools.profiling import playback_handoffs
+        raw = ended(text).encode("utf-8")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "run.log"
+            path.write_bytes(raw)
+            arguments = ["playback_handoffs", str(path), "--sha256", hashlib.sha256(raw).hexdigest(), "--nonce", NONCE, "--width", "1808",
+                         "--height", "2268", "--engine-mode", "1", "--pace", "paced", "--presenter", "cuda_amaze", "--pipeline", TEXTURE]
+            out = io.StringIO()
+            with mock.patch.object(sys, "argv", arguments), contextlib.redirect_stdout(out):
+                code = playback_handoffs.main()
+        return code, json.loads(out.getvalue())
+
+    def test_the_input_of_the_review(self):
+        # Nine frames from 97 ms to the stop at 427 ms. One failed at the first, a middle or the last frame, or two in one run.
+        for failed in ([0], [4], [8], [0, 8], [3, 4]):
+            with self.subTest(failed=failed):
+                code, result = self.command(dated(log(), failed=failed))
+                self.assertEqual(code, 1)
+                self.assertEqual(result["issue_counts"], {"render_failed": len(failed)})
+                self.assertEqual(result["first_issue_index"], {"render_failed": failed[0]})
+                self.assertEqual((result["render_failed_frames"], result["rows"]), (failed, 9))
+                self.assertEqual(result["presentation_window"]["presented_fps_after_first_present"], round((8 - len(failed)) * 1000 / 330, 3))
+                self.assertEqual(result["presentation_window"]["submitted_after_play_stop"], 0)
+
+    def test_nine_good_frames_read_as_before(self):
+        code, result = self.command(dated(log()))
+        self.assertEqual((code, result["issue_counts"], result["render_failed_frames"]), (0, {}, []))
+        self.assertEqual(result["presentation_window"]["presented_fps_after_first_present"], 24.242)
+        self.assertNotIn("unknown_render_status", result)
+
+    def test_the_frame_is_named_and_not_its_row(self):
+        text = dated(log(), failed=[8]).replace("22,8,8,8,", "22,20,20,20,").replace("last_presented_frame=8", "last_presented_frame=20")
+        result = inspect(text)
+        self.assertEqual((result["render_failed_frames"], result["first_issue_index"]), ([20], {"render_failed": 8}))
+
+    def test_a_log_that_does_not_say_it_is_no_clean_bill(self):
+        clock = "handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms=427.000 closed_qpc_ms=427.000 "
+        plain = log().replace("handoffs session=1 ", clock)
+        cpu = "\r\n".join(line.replace(";", ",0;") + ",0" if "handoff_batch" in line else line for line in plain.split("\r\n"))
+        for name, text in dict(kinds=dated(log(), failed=False), times=dated(log(), kinds=False), plain=plain,
+                               cpu=cpu.replace(COLUMNS, CPU_COLUMNS)).items():
+            with self.subTest(name=name):
+                code, result = self.command(text)
+                self.assertEqual((code, result["issue_counts"]), (0, {}))      # as for every other column an older log lacks
+                self.assertIsNone(result["render_failed_frames"])
+                self.assertIn("does not say", result["unknown_render_status"])
+                self.assertIsNone(result["presentation_window"]["presented_fps_after_first_present"])
+        old, new = (inspect(dated(log(), failed=failed))["presentation_window"] for failed in (False, ()))
+        self.assertEqual({**new, "presented_fps_after_first_present": None}, old)
+        for ring in (False, True):
+            old, new = (inspect(painted([(100, 14), (150, 15)], ring, failed=failed), **self.SWAPS)["window_swap_trace"] for failed in (False, ()))
+            for trace, rates in ((old, [None] * 3), (new, [17.241, 20, 33.333])):
+                self.assertEqual([trace.pop("new_frame_fps_including_stop"), trace.pop("between_frames_fps"),
+                                  trace["playback_window"].pop("frames_per_second")], rates)
+            self.assertEqual(old, new)
+
+    def test_the_rates_count_the_good_frames_whatever_failed(self):
+        # The oracle counts the good frames itself. Everything that is no rate of delivered frames stays what it is without a failure.
+        from fractions import Fraction
+        import random
+        rng = random.Random(1185)
+        def rate(frames, us):
+            return round(float(Fraction(max(0, frames) * 10**6, us)), 3)
+        for _ in range(300):
+            failed = [i for i in range(9) if rng.random() < rng.choice((.1, .5, 1))]
+            handed = sorted(rng.sample(range(97_000, 427_000, 3), 9))
+            stop = rng.randint(handed[0] // 1000 + 1, 427)
+            if any(stop * 1000 <= t <= stop * 1000 + 1 for t in handed):
+                continue
+            with self.subTest(failed=failed, handed=handed, stop=stop):
+                app, clean = (inspect(dated(log(), handed, stop, failed=bad), require_stop_clock=True)["presentation_window"] for bad in (failed, ()))
+                good = sum(t <= stop * 1000 and i not in failed for i, t in enumerate(handed))
+                self.assertEqual(app["presented_fps_after_first_present"], rate(good - 1, stop * 1000 - handed[0]))
+                self.assertEqual({**clean, "presented_fps_after_first_present": app["presented_fps_after_first_present"]}, app)
+        for failed in ((), (0,), (1,), (0, 1)):
+            for ring in (False, True):
+                for early in ([], [(92, 13)]):
+                    for stop in (130, 160):
+                        with self.subTest(failed=failed, ring=ring, early=early, stop=stop):
+                            trace, clean = (inspect(painted([*early, (100, 14), (150, 15)], ring, 160, failed=bad).replace(
+                                "stop_qpc_ms=160.000", f"stop_qpc_ms={stop}.000"), **self.SWAPS)["window_swap_trace"] for bad in (failed, ()))
+                            by_stop = sum(i not in failed for i in range(1 if stop == 130 else 2))
+                            rates = [rate(2 - len(failed), 116_000), rate(1 - len(failed), 50_000), rate(by_stop, (stop - 100) * 1000)]
+                            for got in (trace, clean):
+                                got["rates"] = [got.pop("new_frame_fps_including_stop"), got.pop("between_frames_fps"),
+                                                got["playback_window"].pop("frames_per_second")]
+                            self.assertEqual(trace.pop("rates"), rates)
+                            clean.pop("rates")
+                            self.assertEqual(trace, clean)
+
+    def test_every_row_says_it_in_one_digit(self):
+        good = dated(log(2), [97_000, 138_000], 140, 140)
+        self.assertEqual(inspect(good)["render_failed_frames"], [])
+        for bad in ("2", "", "-1", "01", "0,0", "x"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                inspect(good.replace("97000,1,0", "97000,1," + bad))
+
+    def test_the_help_states_it(self):
+        from tools.profiling import playback_handoffs
+        text = " ".join(playback_handoffs.__doc__.split())
+        for part in ("render_failed_frames names the frame", "unknown_render_status gives the reason", "That is not a run without failures"):
+            self.assertIn(part, text)
 
 
 class ARepaintOfTheFrameFromBeforePlay(unittest.TestCase):
