@@ -221,6 +221,7 @@ BUILD_VALUES = {
     "QMAKEPATH": "",
     "QMAKESPEC": "",
     "XQMAKESPEC": "",
+    "OMP_NUM_THREADS": "",
 }
 CALLS_PYTHON_TESTS = r"-m (?:pytest|unittest|tools\.repo_hygiene\.ci_unittest_shard)\b"
 CALLS_MAKE = r"make(?:\.exe)?\b"

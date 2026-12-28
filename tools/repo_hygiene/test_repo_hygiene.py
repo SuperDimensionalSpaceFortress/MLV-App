@@ -361,7 +361,7 @@ ALLOWED_GUARD_JOB_SHELL = "pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPol
 # shell; test_hosted_windows_skips.BUILD_VALUES pins their values.
 ALLOWED_GUARD_JOB_ENV = {
     "QT_VERSION", "QT_OUTPUT_DIR", "MAKEFLAGS", "GNUMAKEFLAGS", "MAKEFILES", "MAKE",
-    "QMAKEFLAGS", "QMAKEFEATURES", "QMAKEPATH", "QMAKESPEC", "XQMAKESPEC",
+    "QMAKEFLAGS", "QMAKEFEATURES", "QMAKEPATH", "QMAKESPEC", "XQMAKESPEC", "OMP_NUM_THREADS",
 }
 # A guard step's env and run bodies sit ten spaces in, under the step's own eight-space keys.
 GUARD_STEP_BODY_INDENT = " " * 10
