@@ -783,9 +783,6 @@ void onRenderedClipOpen( mlvObject_t *video, int framesDone )
         // Past the end of the file: the read of the frame's header comes back short, so the frame is refused as bad data.
         for( uint64_t frame = 0; frame < g_exportCancel.frames; ++frame )
             video->video_index[frame].block_offset = uint64_t( 1 ) << 40;
-        // No pixel is ever read, so the frame size only sets how much black each thumbnail averages.
-        video->RAWI.xRes = 320;
-        video->RAWI.yRes = 240;
         mlvFrameHealthInit( video );
     }
     resetMlvCache( video );
