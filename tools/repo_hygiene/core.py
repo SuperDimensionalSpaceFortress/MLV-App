@@ -245,6 +245,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "tools/gpu/recon-parity-build-run.ps1",
         "tools/gpu/recon-probe-build-run.ps1",
         "tools/gpu/smoke-build-run.ps1",
+        "tools/profiling/dual-venue/venue-staged-build-remote.ps1",
+        "tools/repo_hygiene/test_venue_build_check_ssh.py",
     ],
     "required_ignore_samples": {
         "must_be_ignored": [
