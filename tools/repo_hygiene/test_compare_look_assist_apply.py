@@ -504,6 +504,69 @@ class DynamicCompletionTests(unittest.TestCase):
                     request = self.start + " " + " ".join(tokens[:at] + [text] * bool(text) + tokens[at + 1:])
                     self.assertTrue(self._failures(request, self.done, self.refresh, self._shown(1, 0, 0, 1), self.play))
 
+    @staticmethod
+    def _spellings(name):
+        """Every way of another case or other marks that these tests know for one field name. The exact name is not among them."""
+        words = name.split("_")
+        camel = words[0] + "".join(word.capitalize() for word in words[1:])
+        return (name.upper(), name.capitalize(), name.title(), name[:-1] + name[-1].upper(), "_".join([words[0].upper()] + words[1:]),
+                camel, camel[0].upper() + camel[1:], name.replace("_", ""), name.replace("_", "-"), name.replace("_", "."),
+                name + "_", "_" + name, "x." + name, "!" + name)
+
+    def test_a_recorded_selection_in_another_spelling_is_refused_by_its_name(self):
+        # The literal inputs of the review of 492d3525 are the first spelling: one field alone on the sample, behind an earlier healthy HQ
+        # row. With the value of that row or with another one, it is a record that is wrong and never an older log without a record.
+        values = dict(token.split("=") for token in self._selection(1, 0, 0, 1).split())
+        others = dict(token.split("=") for token in self._selection(2, 1, 1, 0).split())
+        chain = self.done, self.refresh, self._shown(1, 0, 0, 1), self.play
+        healthy = self.trace(self.start, *chain)
+        self.assertEqual("identical", compare.run(healthy, healthy, require_dynamic=True)["verdict"])
+        points = 0
+        for name in values:
+            for spelling in self._spellings(name):
+                for value in (values[name], others[name]):
+                    alone = self.start + f" {spelling}={value}"
+                    # The same field in a record whose three others are exact, and beside its exact name.
+                    rest = " ".join(f"{key}={spelt}" for key, spelt in values.items() if key != name)
+                    for request in (alone, f"{alone} {rest}", f"{alone} {rest} {name}={values[name]}"):
+                        with self.subTest(request=request[len(self.start):]):
+                            self.assertNotEqual(name, spelling)
+                            log = self.trace(request, *chain)
+                            report = compare.run(log, log, require_dynamic=True)
+                            self.assertEqual("differs", report["verdict"])
+                            named = [text for text in report["failures"] if "misspelled Dual ISO field" in text and spelling in text]
+                            twice = [text for text in report["failures"] if "ambiguous look_assist.dynamic.sample_start" in text]
+                            # Only a name that is there twice but for its case is refused before that, as one given twice.
+                            self.assertTrue(named or (twice and name in request.split(spelling, 1)[1]), report["failures"])
+                            points += 1
+        self.assertEqual(4 * 14 * 2 * 3, points)
+
+    def test_a_missing_field_means_an_older_log_for_the_dual_iso_record_only(self):
+        # Every other field that the strict reader takes from its events: in another case it is missing, and missing is refused.
+        good = self.trace(self._recorded(1, 0, 0, 1), self.done, self.refresh, self._shown(1, 0, 0, 1), self.play)
+        self.assertEqual([], compare.run(good, good, require_dynamic=True)["failures"])
+        fields = {
+            "look_assist.dynamic.sample_start": ("cut_in", "cut_out", "anchor", "exp", "temp", "tint", "raw_fixes_enabled", "inputs_sha256",
+                                                 *compare._DUAL_ISO),
+            "look_assist.dynamic.sampler": ("mode", "fallback", "elapsed_ms", "curve_sha256"),
+            "look_assist.dynamic.sample_complete": (
+                "keyframes", "dynamic", "curve_source", "measured_keyframes", "measured_dynamic", "trim_exp", "trim_temp", "trim_tint", "keys",
+                "measured_keys", "curve_sha256", "measured", "binding_sha256", "open_generation", "inputs_sha256", "raw_black", "raw_white", "chroma_smooth"),
+            "frame_refresh.request": ("reason", "reset_current", "file_loaded", "play_checked", "position"),
+            "gui_smoke.visual_state": compare.LOOK_STATE_FIELDS + compare.DYNAMIC_INPUT_FIELDS,
+            "play.toggled.begin": ("checked", "file_loaded", "position", "cut_in", "cut_out"),
+            "play.toggled.end": ("checked", "position"),
+            "play.triggered.begin": ("checked", "action_checked", "file_loaded", "position", "cut_in", "cut_out"),
+            "play.triggered.end": ("checked", "action_checked", "position", "binding_sha256", "open_generation",
+                                   *compare._PLAY_RUNTIME, *compare._PLAY_CONTROLS)}
+        for event, names in fields.items():
+            for name in names:
+                with self.subTest(event=event, name=name):
+                    lines = [text.replace(f" {name}=", f" {name.upper()}=", 1) if f"event={event} " in text else text for text in good.split("\n")]
+                    bad = "\n".join(lines)
+                    self.assertNotEqual(good, bad)
+                    self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+
     def test_the_player_records_the_selection_that_it_samples(self):
         with open(os.path.join(_ROOT, "platform", "qt", "MainWindow.cpp"), encoding="utf-8") as stream:
             source = " ".join(stream.read().split())

@@ -28323,9 +28323,11 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             // below answers the request.
             if( look_assist_lifecycle::calibrationReadDelayMs( waited, waitBoundMs, false ) < 0 ) return;
             *previewsSeen -= *lookAgain;   // the same preview once more
-            // One read that never waits, for the dark frame, the match and the start below.
+            // One read that never waits, for the dark frame, the match and the start below. Its hash takes time, so the clock is asked again
+            // before anything that it found is used, and once more before each other reason that could end the wait here.
             DynamicLookAssistSampler::RawRead raw;
             const bool known = raw.take( m_pMlvObject );
+            if( look_assist_lifecycle::calibrationReadTooLate( waited, waitBoundMs, *previewsSeen ) ) return;
             if( known && !raw.sameDarkFrame( darkFrameAtDefer, darkDigestAtDefer ) )
             {
                 cancelWait( "dark_frame_changed" );
@@ -28342,6 +28344,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             }
             ReceiptSettings liveCheck = *ACTIVE_RECEIPT;
             { const DynamicLookAssistSampler::RawRead::Use use( raw ); captureReceiptControls( &liveCheck ); }   // no second hash
+            if( look_assist_lifecycle::calibrationReadTooLate( waited, waitBoundMs, *previewsSeen ) ) return;
             if( darkFrameAtDefer == DynamicLookAssistSampler::RawRead::unknownDarkFrame()
              && QString::number( liveCheck.darkFrameEnabled() ) + liveCheck.darkFrameFileName() != darkSelectionAtDefer )
             { cancelWait( "dark_frame_changed" ); return; }
@@ -28355,6 +28358,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 ++(*previewsSeen);
                 return;
             }
+            if( look_assist_lifecycle::calibrationReadTooLate( waited, waitBoundMs, *previewsSeen ) ) return;
             if( cal.diso_auto_correction != expectedAutoCorrection )
             {
                 cancelWait( "calibration_mode_changed" );

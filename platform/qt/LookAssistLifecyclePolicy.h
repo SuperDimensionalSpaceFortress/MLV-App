@@ -461,6 +461,15 @@ template<class Clock> int calibrationReadDelayMs( const Clock &waited, int bound
     return missed ? qMin( 10, leftMs ) : 0;
 }
 
+// Asked when a read of that wait is back. It can start in time and end at the limit or after it: then nothing that it found counts, and
+// the timeout answers the request. Its preview still counts as seen, because the timeout names its reason by that.
+template<class Clock> bool calibrationReadTooLate( const Clock &waited, int boundMs, int &previewsSeen )
+{
+    const bool late = dualIsoAutoCalibrationWaitExpired( waited(), boundMs );
+    previewsSeen += late;
+    return late;
+}
+
 // A refresh that may only start for so long, looked at in its callback and in each retry. Until it draws it has marked nothing, so
 // one that is dropped takes nothing away from a refresh that someone else asked for.
 enum class RefreshStep { Drop, Wait, Draw };

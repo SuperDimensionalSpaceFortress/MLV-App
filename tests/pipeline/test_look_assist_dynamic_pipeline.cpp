@@ -724,7 +724,7 @@ TEST(LookAssistDynamicPipeline, TheOnlySettledPreviewIsReadAgainUntilTheLimitAnd
                                 ASSERT_TRUE(request.take(clip));
                                 const QByteArray id = Sampler::darkFrameId(clip);
                                 const QByteArray digest = request.darkFrameDigest();
-                                int now = 0, looks = 0, curve = 0, curveAt = -1, misses = 0;
+                                int now = 0, looks = 0, curve = 0, curveAt = -1, misses = 0, seen = 0;
                                 bool finished = false, again = false, cancelled = false, timedOut = false, darkChanged = false;
                                 bool lateChange = false;
                                 int timerAt = bound;
@@ -735,7 +735,6 @@ TEST(LookAssistDynamicPipeline, TheOnlySettledPreviewIsReadAgainUntilTheLimitAnd
                                     ++looks;
                                     lateReads += now >= bound;
                                     looksAfterCancel += now >= cancelAt;
-                                    const bool isLate = now >= bound;
                                     const bool isSettled = now >= settled;
                                     const bool held = now >= heldFrom && now < heldUntil;
                                     state.load(changed && isSettled ? 2 : 1);
@@ -744,10 +743,11 @@ TEST(LookAssistDynamicPipeline, TheOnlySettledPreviewIsReadAgainUntilTheLimitAnd
                                     const bool known = raw.take(clip);
                                     if (held) pthread_mutex_unlock(&clip->llrawproc_mutex);
                                     if (known) now += hash;
+                                    if (calibrationReadTooLate(waited, bound, seen)) return;
                                     if (known && !raw.sameDarkFrame(id, digest))
                                     {
                                         finished = darkChanged = true;
-                                        lateChange = isLate;
+                                        lateChange = now >= bound;   // by the end of the read, not by its start
                                         return;
                                     }
                                     again = !known;
@@ -816,6 +816,95 @@ TEST(LookAssistDynamicPipeline, TheOnlySettledPreviewIsReadAgainUntilTheLimitAnd
             const int read = calibrationReadDelayMs(clock, limit, false), later = calibrationReadDelayMs(clock, limit, true);
             ASSERT_EQ(at < limit ? 0 : -1, read);
             ASSERT_TRUE(at < limit ? later >= 1 && later <= step && at + later <= limit : later == -1);
+        }
+}
+
+// A read that starts inside the limit and is back inside it, on it or after it. The steps of the handler once more, with the real read, the
+// real capture and a clock that the test moves: by the hash of the read, by the copy of the controls and by the capture of the match. The
+// request ends by what the read found when the clock says so at that step, and else by the timeout, which has seen the preview. Swept: the
+// start of the read, the three durations, what has changed, and whether the preview is looked at again after a held lock.
+TEST(LookAssistDynamicPipeline, WhatAReadFindsCountsOnlyWhenItIsBackInsideTheLimit)
+{
+    using Sampler = DynamicLookAssistSampler;
+    using namespace look_assist_lifecycle;
+    enum Change { Nothing, Picture, Selection, Mode, Changes };
+    constexpr int bound = 5000;
+    RawStateOnly state;
+    mlvObject_t *clip = state.clip.get();
+    ReceiptSettings receipt;
+    receipt.setRawFixesEnabled(true);
+    receipt.setDualIso(1);
+    int points = 0, wrong = 0, uncounted = 0, onLimit = 0, late = 0, ended[Changes] = {};
+    for (const int change : {Nothing, Picture, Selection, Mode})
+        for (const int start : {4900, 4959, 4960, 4961, 4995, 4998, 4999, 5000})
+            for (const int hash : {0, 1, 2, 5, 39, 40, 41, 100})
+                for (const int controls : {0, 1, 40})
+                    for (const int capture : {0, 1, 40})
+                        for (const bool again : {false, true})
+                        {
+                            state.load(1);
+                            state.raw.diso_auto_correction = -1;
+                            Sampler::RawRead request;
+                            ASSERT_TRUE(request.take(clip));
+                            // A changed selection decides only for a request whose dark frame was not known.
+                            const QByteArray id = change == Selection ? Sampler::RawRead::unknownDarkFrame() : Sampler::darkFrameId(clip);
+                            const QByteArray digest = change == Selection ? QByteArray() : request.darkFrameDigest();
+                            if (change == Picture) state.load(2);
+                            if (change == Mode) state.raw.diso_auto_correction = -2;
+
+                            int now = start, seen = again ? 1 : 0;
+                            bool finished = false;
+                            std::string answer;
+                            const auto waited = [&now]() -> qint64 { return now; };
+                            const auto look = [&] {   // onFrameReady
+                                if (calibrationReadDelayMs(waited, bound, false) < 0) return;
+                                seen -= again;
+                                Sampler::RawRead raw;
+                                const bool known = raw.take(clip);
+                                now += hash;
+                                if (calibrationReadTooLate(waited, bound, seen)) return;
+                                if (known && !raw.sameDarkFrame(id, digest)) { finished = true; answer = "dark_frame_changed"; return; }
+                                now += controls;
+                                if (calibrationReadTooLate(waited, bound, seen)) return;
+                                if (id == Sampler::RawRead::unknownDarkFrame() && change == Selection) { finished = true; answer = "dark_frame_changed"; return; }
+                                llrawproc_runtime_state_t cal{};
+                                const Sampler::RawRead::Use use(raw);
+                                const bool captured = known && Sampler::captureCalibration(clip, receipt, cal);
+                                now += capture;
+                                if (!captured) { answer = "not captured"; return; }
+                                if (calibrationReadTooLate(waited, bound, seen)) return;
+                                if (cal.diso_auto_correction != -1) { finished = true; answer = "calibration_mode_changed"; return; }
+                                if (takeCalibrationPreview(finished, now, bound)) answer = "restart";
+                            };
+                            look();
+                            if (!finished && answer.empty()) answer = dualIsoAutoCalibrationTimeoutReason(seen, false);
+
+                            // The answer that the numbers give. A look that is not allowed to read has not seen a new preview.
+                            const int decidedAt = start + hash + (change == Picture ? 0 : controls) + (change == Picture || change == Selection ? 0 : capture);
+                            const char *const found[Changes] = {"restart", "dark_frame_changed", "dark_frame_changed", "calibration_mode_changed"};
+                            const bool inTime = decidedAt < bound;
+                            const bool counted = start < bound || again;
+                            const std::string expected = inTime ? found[change] : counted ? "ui_unsynced" : "no_preview";
+                            wrong += answer != expected;
+                            uncounted += !inTime && seen != int(counted);
+                            ++points;
+                            onLimit += decidedAt == bound && start < bound;
+                            late += decidedAt > bound && start < bound;
+                            ended[change] += inTime;
+                        }
+    ASSERT_EQ(4 * 8 * 8 * 3 * 3 * 2, points);
+    ASSERT_EQ(0, wrong);
+    ASSERT_EQ(0, uncounted);
+    ASSERT_TRUE(onLimit > 50 && late > 500);
+    for (const int inTime : ended) ASSERT_TRUE(inTime > 100);
+
+    // The question alone, on both sides of limits down to none.
+    for (const int limit : {0, 1, 5, 10, 5000})
+        for (int at = qMax(0, limit - 3); at <= limit + 3; ++at)
+        {
+            int seen = 4;
+            ASSERT_EQ(at >= limit, calibrationReadTooLate([at]() -> qint64 { return at; }, limit, seen));
+            ASSERT_EQ(at >= limit ? 5 : 4, seen);
         }
 }
 

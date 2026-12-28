@@ -60,6 +60,8 @@ _LINE_RX = re.compile(
     r"^\[(?P<stamp>[^\]]+)\]\s+\[[^\]]+\]\s+\[[^\]]+\]\s+interaction_trace\s+event=(?P<event>\S+)\s*(?P<body>.*)$"
 )
 _FIELD_RX = re.compile(r"(?<!\S)(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>\S*)")
+# Every name=value, also one whose name is no field name. For the one record where a missing field has a meaning of its own.
+_ANY_FIELD_RX = re.compile(r"(?<!\S)(?P<key>[^\s=]+)=(?P<value>\S*)")
 
 
 DYNAMIC_INPUT_FIELDS = (
@@ -145,7 +147,8 @@ def parse_log(text, *, strict_inputs=False):
             continue
         fields = {}
         seen = set()
-        for key, value in _FIELD_RX.findall(match.group("body")):
+        reader = _ANY_FIELD_RX if match.group("event") == "look_assist.dynamic.sample_start" else _FIELD_RX
+        for key, value in reader.findall(match.group("body")):
             # A duplicate, in whatever case it is spelled, cannot establish which RAW setting was applied.
             name = key.casefold()
             if strict_inputs and name in seen:
@@ -323,6 +326,12 @@ def _dual_iso(selection):
     return tuple(selection[key] for key in _DUAL_ISO)
 
 
+def _names_dual_iso(key):
+    """Whether this is one of the four names, in any case and with any other marks between or around its letters."""
+    letters = re.sub(r"[^a-z]", "", key.casefold())
+    return any(name.replace("_", "") in letters for name in _DUAL_ISO)
+
+
 def dynamic_replay(rows, arm):
     """Validate the sampling -> refresh request -> Play chain and return its comparable fields.
 
@@ -400,7 +409,11 @@ def dynamic_replay(rows, arm):
         elif event == "look_assist.dynamic.sample_start":
             # The selection sampled is the one that the request itself records, and in an older log the one shown before it. One that is
             # first shown later proves nothing about this sample.
-            recorded = any(key in fields for key in _DUAL_ISO)
+            # A name in another spelling is a record too, and a wrong one: it must not read as an older log.
+            recorded = [key for key in fields if _names_dual_iso(key)]
+            misspelled = [key for key in recorded if key not in _DUAL_ISO]
+            if misspelled:
+                return events, f"{arm}: {event} at line {number} has a misspelled Dual ISO field: {', '.join(misspelled)}"
             if recorded and any(_int_or_none(fields.get(key)) not in _INPUT_CHOICES[key] for key in _DUAL_ISO):
                 return events, f"{arm}: invalid Dual ISO selection in {event} at line {number}"
             sampled_iso, changed_at = _dual_iso(fields) if recorded else selected and _dual_iso(selected), None

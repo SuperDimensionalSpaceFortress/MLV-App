@@ -8115,6 +8115,7 @@ TEST(LookAssistScene, TheRestartAfterTheWaitForTheMatchKeepsTheDarkFrameOfItsReq
     for( const char *step : {
              "cancelWait( \"preparation_ended\" ); return; }",
              "DynamicLookAssistSampler::RawRead raw; const bool known = raw.take( m_pMlvObject ); "
+             "if( look_assist_lifecycle::calibrationReadTooLate( waited, waitBoundMs, *previewsSeen ) ) return; "
              "if( known && !raw.sameDarkFrame( darkFrameAtDefer, darkDigestAtDefer ) ) { cancelWait( \"dark_frame_changed\" ); return; }",
              "const auto captured = [&]() { const DynamicLookAssistSampler::RawRead::Use use( raw ); "
              "return DynamicLookAssistSampler::captureCalibration( m_pMlvObject, liveCheck, cal ); }; "
@@ -8177,6 +8178,7 @@ TEST(LookAssistScene, TheWaitForTheMatchAsksItsClockBeforeEachReadAndLooksAgainA
         "qMax( 1, look_assist_lifecycle::calibrationReadDelayMs( waited, waitBoundMs, true ) ) ); return; } "
         "ReceiptSettings liveCheck = *ACTIVE_RECEIPT; "
         "{ const DynamicLookAssistSampler::RawRead::Use use( raw ); captureReceiptControls( &liveCheck ); } "
+        "if( look_assist_lifecycle::calibrationReadTooLate( waited, waitBoundMs, *previewsSeen ) ) return; "
         "if( darkFrameAtDefer == DynamicLookAssistSampler::RawRead::unknownDarkFrame() "
         "&& QString::number( liveCheck.darkFrameEnabled() ) + liveCheck.darkFrameFileName() != darkSelectionAtDefer ) "
         "{ cancelWait( \"dark_frame_changed\" ); return; } llrawproc_runtime_state_t cal{};") );
@@ -8198,6 +8200,29 @@ TEST(LookAssistScene, TheWaitForTheMatchAsksItsClockBeforeEachReadAndLooksAgainA
     const QString header = readRepoFile( QStringLiteral("platform/qt/MainWindow.h") ).simplified();
     ASSERT_EQ( 1, header.count( QStringLiteral(
         "if( QTimer *timer = m_dynamicAutoCalibrationTimeoutTimer ) { m_dynamicAutoCalibrationTimeoutTimer = nullptr; timer->stop(); timer->deleteLater(); }") ) );
+}
+
+// Read only, because the window cannot be run here. The sweeps in the pipeline tests move the clock while a read is on its way. The handler of
+// the window asks that clock at the same places: directly after the read, after the copy of the controls and after the capture of the match,
+// each time before the reason that could end the wait there.
+TEST(LookAssistScene, TheWaitForTheMatchAsksItsClockAgainWhenAReadIsBack)
+{
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
+    const int from = src.indexOf( QStringLiteral("auto onFrameReady = [this, receipt, anchorFrame, wbBounds, isCalibrationSettled,") );
+    const int to = src.indexOf( QStringLiteral("m_dynamicAutoCalibrationReadyConnection = connect("), from );
+    ASSERT_TRUE( from > 0 && to > from );
+    const QString handler = src.mid( from, to - from );
+    const QString asked = QStringLiteral("if( look_assist_lifecycle::calibrationReadTooLate( waited, waitBoundMs, *previewsSeen ) ) return; ");
+    ASSERT_EQ( 3, handler.count( asked ) );
+    ASSERT_EQ( 3, src.count( QStringLiteral("calibrationReadTooLate(") ) );
+    const int read = handler.indexOf( QStringLiteral("const bool known = raw.take( m_pMlvObject ); ") + asked
+                                      + QStringLiteral("if( known && !raw.sameDarkFrame(") );
+    const int controls = handler.indexOf( asked + QStringLiteral("if( darkFrameAtDefer == DynamicLookAssistSampler::RawRead::unknownDarkFrame()") );
+    const int captured = handler.indexOf( QStringLiteral("if( !known || !captured() ) { ++(*previewsSeen); return; } ") + asked
+                                          + QStringLiteral("if( cal.diso_auto_correction != expectedAutoCorrection ) { cancelWait( \"calibration_mode_changed\" );") );
+    ASSERT_TRUE( read > 0 && controls > read && captured > controls );
+    // Those are all the reasons that the handler takes from what it has read.
+    ASSERT_EQ( 3, handler.mid( read ).count( QStringLiteral("cancelWait(") ) );
 }
 
 // Read only too. The answer for the private solve is worked out under the lock of the RAW state, with the match it is for, and the bind
