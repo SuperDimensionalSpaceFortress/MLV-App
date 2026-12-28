@@ -3688,9 +3688,12 @@ TEST(LookAssistScene, TheApertureBoundIsEv100AtF1OnlyWhenTheApertureIsMissing)
     ASSERT_NEAR( 10.406, m16.sceneEv100Bound, 0.001 );
     ASSERT_NEAR( 0.0, m16.sceneRecoveryStops, 1e-12 );
     ASSERT_TRUE( lookAssistExposureBoundExcludesNight( m16 ) );
-    // A bound is never a recorded exposure: it never opens the daylight gate, however high it is.
+    // An f/1.0 lower bound below 11.0 (like 10.406) stays closed. A bound >= 11.0 mathematically proves the true
+    // exposure is at least 11.0 (any real aperture only raises EV100), so it opens the exposure gate for
+    // picture-evidence corroboration; night moon shots still fail daylightPictureEvidence.
     ASSERT_FALSE( lookAssistExposureIsDaylightBright( m16 ) );
-    ASSERT_FALSE( lookAssistExposureIsDaylightBright( withBound( fixtureRawStats(), 100, 100 ) ) );   // bound 13.3
+    ASSERT_TRUE( lookAssistExposureIsDaylightBright( withBound( fixtureRawStats(), 100, 100 ) ) );    // bound 13.3
+    ASSERT_TRUE( lookAssistExposureIsDaylightBright( withBound( fixtureRawStats(), 100, 465 ) ) );    // bound 11.07
     ASSERT_TRUE( lookAssistDaylightGate( m16, LookAssistScene::Night ) == LookAssistDaylightGate::Exposure );
 
     // It is the recorded formula at f/1.0, and every real aperture (f/1.0 and slower) gives at least the bound.

@@ -221,7 +221,8 @@ static const double kLookAssistDaylightEv100 = 11.0;
 
 bool lookAssistExposureIsDaylightBright( const LookAssistStats &stats )
 {
-    return stats.hasSceneEv100 && stats.sceneEv100 >= kLookAssistDaylightEv100;
+    return ( stats.hasSceneEv100 && stats.sceneEv100 >= kLookAssistDaylightEv100 )
+        || ( stats.hasSceneEv100Bound && stats.sceneEv100Bound >= kLookAssistDaylightEv100 );
 }
 
 bool lookAssistSceneIsDaylight( const LookAssistStats &stats )
