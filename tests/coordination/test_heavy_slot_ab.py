@@ -1168,7 +1168,7 @@ def test_r2_A2_the_blocks_log_is_the_state_really_applied_when_the_host_is_slow(
 
 # 4.2 s blocks, every poll stalls 5 s, longer than a block: block 1 was SCHEDULED before the poll of block 0 that it is APPLIED after, so a
 # log that copies the schedule is red. Each row is built 0.2 s after its switch write returned. One row after the first shows that point.
-SLOW_HOST = {"hours": 1.0,"block_minutes": 0.07, "probe": 5.0, "post": 0.2}
+SLOW_HOST = {"hours": 1.0, "block_minutes": 0.07, "probe": 5.0, "post": 0.2}
 SLOW_HOST_ROWS = 2
 SLOW_HOST_LIMIT = 300
 
@@ -1783,7 +1783,8 @@ def _attempt(block, due_s, refused_s=None, start_s=None, chose_s=None):
     start = due_s if start_s is None else start_s
     chose = due_s if chose_s is None else chose_s
     return {"block": block, "state": "AB"[block % 2], "choseUtc": at(chose), "choseTicks": round(chose * 10_000_000),
-            "dueUtc": at(due_s), "dueTicks": round(due_s * 10_000_000), "startUtc": at(start), "endUtc": at(start if refused_s is None else refused_s), "result": "landed" if refused_s is None else "refused"}
+            "dueUtc": at(due_s), "dueTicks": round(due_s * 10_000_000), "startUtc": at(start),
+            "endUtc": at(start if refused_s is None else refused_s), "result": "landed" if refused_s is None else "refused"}
 
 
 def test_the_landed_block_oracle_judges_the_due_reading_not_the_attempt_stamp():
