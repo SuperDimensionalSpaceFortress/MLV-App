@@ -1656,19 +1656,140 @@ def test_a_git_that_times_out_or_will_not_start_on_the_first_reads_is_an_uncheck
     assert said.out == "" and "did NOT run" in said.err, said
 
 
+@pytest.mark.parametrize("follow", [None, "true", "false"])
 @pytest.mark.parametrize("renames", [None, "true", "copies", "false"])
-def test_a_card_moved_out_of_a_directory_of_its_own_name_is_still_an_add(tmp_path, monkeypatch, capsys, renames):
-    """The one-file log of `name.md` also matches `name.md/...`, so both ends of that move are in it and it reads as a rename."""
+def test_a_card_moved_out_of_a_directory_of_its_own_name_is_still_an_add(tmp_path, monkeypatch, capsys, renames, follow):
+    """The one-file log of `name.md` also matches `name.md/...`, so both ends of that move are in it and it reads as a rename.
+    Both gates count the move as an add; the publication key stays that of the commit that first added the card."""
     src, _ = _range_repo(tmp_path)
-    if renames is not None:
-        git(src, "config", "diff.renames", renames)
+    for key, value in (("diff.renames", renames), ("log.follow", follow)):
+        if value is not None:
+            git(src, "config", key, value)
     held = f"{SIDE_ITEM}/20260928-held-item.md"
     base = _commit(src, {held: item_text()}, "the card sits under a directory of its final name")
     git(src, "rm", "-q", held)
     _commit(src, {SIDE_ITEM: item_text(), "agents/a.md": "a\n"}, "moves it up\n\nDoctrine-Export: outbox 20260929-side-item.md")
     assert ob.check_commits(src, f"{base}..HEAD", []) == {}
-    assert ob.added_in(src, "HEAD", SIDE_ITEM) == git(src, "rev-parse", "HEAD")
+    assert ob.added_in(src, "HEAD", SIDE_ITEM) == base
+    assert [i["source_commit"] for i in ob.load_outbox_items(src, "HEAD") if i["path"] == SIDE_ITEM] == [base]
     assert _stop_output(src, f"{base}..HEAD", monkeypatch, capsys) == ""
+
+
+@pytest.mark.parametrize("follow", [None, "true", "false"])
+@pytest.mark.parametrize("renames", [None, "true", "copies", "false"])
+def test_the_add_of_a_card_moved_between_directories_is_the_move_whatever_git_is_set_to(tmp_path, renames, follow):
+    src, _ = _range_repo(tmp_path)
+    for key, value in (("diff.renames", renames), ("log.follow", follow)):
+        if value is not None:
+            git(src, "config", key, value)
+    held = "doctrine-outbox/held/20260929-side-item.md"
+    _commit(src, {held: item_text()}, "adds it in a directory")
+    git(src, "mv", held, SIDE_ITEM)
+    git(src, "commit", "-m", "moves it up")
+    assert ob.added_in(src, "HEAD", SIDE_ITEM) == git(src, "rev-parse", "HEAD")
+
+
+def _drop_tree(src, rev):
+    """Take the root tree of `rev` out of the object store, as a tree-filtered partial clone lacks it."""
+    oid = git(src, "rev-parse", f"{rev}^{{tree}}")
+    loose = src / ".git" / "objects" / oid[:2] / oid[2:]
+    loose.chmod(0o600)
+    loose.unlink()
+
+
+def _range_behind_a_tree_of_its_own(tmp_path):
+    """Q -> P -> B -> C, where only P holds P's root tree and C adds and cites a card."""
+    src, _ = _range_repo(tmp_path)
+    p = _commit(src, {"src/p-only.txt": "p\n"}, "P")
+    git(src, "rm", "-q", "src/p-only.txt")
+    git(src, "commit", "-m", "B")
+    b = git(src, "rev-parse", "HEAD")
+    _commit(src, {SIDE_ITEM: item_text(), "agents/a.md": "a\n"}, "C\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    return src, p, b
+
+
+@pytest.mark.parametrize("dots", ["..", "..."])
+def test_a_tree_missing_outside_the_range_does_not_stop_a_citation(tmp_path, monkeypatch, capsys, dots):
+    src, p, b = _range_behind_a_tree_of_its_own(tmp_path)
+    _drop_tree(src, p)
+    assert ob.check_commits(src, f"{b}{dots}HEAD", []) == {}
+    assert _stop_output(src, f"{b}{dots}HEAD", monkeypatch, capsys) == ""
+
+
+@pytest.mark.parametrize("command", ["check-commits", "stop"])
+def test_a_tree_missing_inside_the_range_is_not_checked(tmp_path, monkeypatch, capsys, command):
+    src, base = _range_repo(tmp_path)
+    mid = _commit(src, {"src/mid-only.txt": "m\n"}, "mid")
+    git(src, "rm", "-q", "src/mid-only.txt")
+    git(src, "commit", "-m", "takes it out again")
+    _commit(src, {SIDE_ITEM: item_text(), "agents/a.md": "a\n"}, "cites\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    _drop_tree(src, mid)
+    monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO("{}"))
+    argv = [command, str(src), f"{base}..HEAD"] if command == "check-commits" else [command, str(src), "--ref", base]
+    assert ob.main(argv) == 2
+    said = capsys.readouterr()
+    assert said.out == "" and "[doctrine-outbox]" in said.err and "Traceback" not in said.err, said
+
+
+@pytest.mark.parametrize("merged_into", ["the-range-base", "an-older-commit"])
+def test_a_merge_that_takes_the_cited_card_from_outside_the_range_does_not_count_the_other_sides_add(
+        tmp_path, monkeypatch, capsys, merged_into):
+    """The limit of the one-file walk must not change which side of a merge git follows: the other side, in the range,
+    deleted the card, added a different one under its name and restored it."""
+    src, _ = _range_repo(tmp_path)
+    old = _commit(src, {SIDE_ITEM: item_text()}, "the card lands before the range")
+    base = old
+    if merged_into == "an-older-commit":
+        base = _commit(src, {"src/m.cpp": "m\n"}, "the range base")
+        git(src, "checkout", "-q", "-b", "older", old)
+    git(src, "checkout", "-q", "-b", "sibling", old)
+    git(src, "rm", "-q", SIDE_ITEM)
+    git(src, "commit", "-m", "sibling deletes it")
+    _commit(src, {SIDE_ITEM: item_text(kind="typo")}, "sibling adds a different card")
+    _commit(src, {SIDE_ITEM: item_text()}, "sibling restores the first card")
+    git(src, "checkout", "-q", "master" if merged_into == "the-range-base" else "older")
+    git(src, "merge", "--no-ff", "sibling", "-m", "Merge pull request #5 from sibling")
+    citing = _commit(src, {"agents/a.md": "a\n"}, "cites the older card\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    refused = f"DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE: {SIDE_ITEM}"
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {citing: [refused]}
+    assert refused in json.loads(_stop_output(src, f"{base}..HEAD", monkeypatch, capsys))["reason"]
+
+
+@pytest.mark.parametrize("error", [subprocess.TimeoutExpired("git", 120), OSError(8, "cannot start")], ids=["timeout", "oserror"])
+@pytest.mark.parametrize("mode", ["default", "bare"])
+def test_a_git_that_times_out_or_will_not_start_on_a_later_read_of_stop_exits_2(tmp_path, monkeypatch, capsys, mode, error):
+    """Every Git call of one whole Stop run is failed in turn. The pin and the first history read end 0 with the
+    unchecked-range line; every read after them ends 2."""
+    if mode == "bare":
+        monkeypatch.setattr(ob, "TRAILER_MODE", "bare")
+    src, base = _range_repo(tmp_path)
+    trailer = "Doctrine-Export: outbox" + ("" if mode == "bare" else " 20260929-side-item.md")
+    _commit(src, {SIDE_ITEM: item_text(), "agents/a.md": "a\n"}, f"adds and cites\n\n{trailer}")
+    real = ob.subprocess.run
+
+    def stop(fail_at):
+        calls = []
+
+        def run(argv, *args, **kwargs):
+            calls.append(argv)
+            if len(calls) == fail_at:
+                raise error
+            return real(argv, *args, **kwargs)
+
+        monkeypatch.setattr(ob.subprocess, "run", run)
+        monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO("{}"))
+        code = ob.main(["stop", str(src), "--ref", base])
+        monkeypatch.setattr(ob.subprocess, "run", real)
+        return code, calls, capsys.readouterr()
+
+    code, calls, said = stop(0)
+    assert (code, said.out, said.err) == (0, "", "")
+    first_read = next(n for n, argv in enumerate(calls, 1) if any(a.startswith("--since=") for a in argv))
+    assert len(calls) - first_read >= 5, calls
+    for at in range(1, len(calls) + 1):
+        code, _, said = stop(at)
+        assert (code, said.out) == (0 if at <= first_read else 2, ""), (at, calls[at - 1], said.err)
+        assert "did NOT run" in said.err and "Traceback" not in said.err, (at, calls[at - 1], said.err)
 
 
 def test_stop_reads_nothing_more_when_no_commit_in_the_range_is_recent(tmp_path, monkeypatch, capsys):

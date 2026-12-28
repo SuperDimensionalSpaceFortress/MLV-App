@@ -1173,8 +1173,10 @@ def require_tool_at_ref(repo: pathlib.Path, ref: str) -> None:
 
 
 def added_in(repo: pathlib.Path, ref: str, path: str) -> str | None:
-    """The commit that ADDED this path on `ref`, or None if it cannot be found."""
-    out = git(repo, "log", "--no-renames", "--diff-filter=A", "--format=%H", "-n", "1", ref, "--", path)
+    """The commit that ADDED this path on `ref`, or None if it cannot be found. It names a card's publication key, so it
+    answers as git does with its default settings: `log.follow` and `diff.renames` are set for this one call."""
+    out = git(repo, "-c", "log.follow=false", "-c", "diff.renames=true", "log", "--diff-filter=A", "--format=%H", "-n", "1",
+              ref, "--", path)
     return out or None
 
 
@@ -2459,13 +2461,25 @@ def range_added_items(repo: pathlib.Path, rev_range: str) -> set[str]:
                          "--name-only", "--format=", rev_range, "--", OUTBOX_DIR))
 
 
-def added_in_range_from(repo: pathlib.Path, sha: str, path: str, in_range: set[str]) -> bool:
+def range_commits(repo: pathlib.Path, pinned: str) -> tuple[list[str], list[str]]:
+    """(the non-merge commits of the range, oldest first; the commits just outside it that a commit of it has as a parent)."""
+    rows = [line.split() for line in git(repo, "rev-list", "--parents", "--reverse", pinned).splitlines()]
+    inside = {row[0] for row in rows}
+    return ([row[0] for row in rows if len(row) <= 2],
+            list(dict.fromkeys(parent for row in rows for parent in row[1:] if parent not in inside)))
+
+
+def added_in_range_from(repo: pathlib.Path, sha: str, path: str, in_range: set[str], below: Iterable[str] = ()) -> bool:
     """True when a one-file log of `path` from `sha` (no `--full-history`) finds an add by a commit of `in_range`.
     It matches the name, not the card's bytes. An add on a sibling branch that git simplifies away does not count.
     Two accepted limits: a merge that differs from both parents walks both, so an add of another card under this
     name counts; of two independent adds of identical bytes git follows one, so the in-range one can be missed.
-    `log.follow` off: on, a one-file log reads a copied card as a copy, not an add."""
-    adds = git(repo, "-c", "log.follow=false", "log", "--no-merges", "--no-renames", "--diff-filter=A", "--format=%H", sha, "--", path)
+    `log.follow` off: on, a one-file log reads a copied card as a copy, not an add.
+    `below` (range_commits) ends the walk at the start of the range, so no tree further back is needed. Each is named as
+    an exclusion of its own: git still follows a merge to a parent named that way, so it picks the same side of every
+    merge as an unlimited walk would."""
+    adds = git(repo, "-c", "log.follow=false", "log", "--no-merges", "--no-renames", "--diff-filter=A", "--format=%H", sha,
+               "--stdin", "--", path, input_text="".join(f"^{commit}\n" for commit in below))
     return not in_range.isdisjoint(adds.split())
 
 
@@ -2510,9 +2524,9 @@ def check_commit_bare(repo: pathlib.Path, sha: str, deny_terms: list[tuple[str, 
 
 
 def check_commit(repo: pathlib.Path, sha: str, added_items: set[str], in_range: set[str],
-                 deny_terms: list[tuple[str, str]]) -> list[str]:
-    """Problems with one commit's `Doctrine-Export:` trailers; empty means it passes. `added_items` and `in_range` are
-    the outbox paths the range adds and its non-merge commits."""
+                 deny_terms: list[tuple[str, str]], below: Iterable[str] = ()) -> list[str]:
+    """Problems with one commit's `Doctrine-Export:` trailers; empty means it passes. `added_items`, `in_range` and `below`
+    are the outbox paths the range adds, its non-merge commits and the commits just outside it (range_commits)."""
     if TRAILER_MODE == "bare":
         return check_commit_bare(repo, sha, deny_terms)
     files = git_paths(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha)
@@ -2544,7 +2558,7 @@ def check_commit(repo: pathlib.Path, sha: str, added_items: set[str], in_range: 
         if rc != 0:
             problems.append(f"DOCTRINE_EXPORT_OUTBOX_ITEM_MISSING_AT_COMMIT: {norm}")
             continue
-        if not added_in_range_from(repo, sha, norm, in_range):  # the name is in the range; the card held here must be too
+        if not added_in_range_from(repo, sha, norm, in_range, below):  # the name is in the range; the card held here must be too
             problems.append(f"DOCTRINE_EXPORT_OUTBOX_ITEM_NOT_ADDED_IN_RANGE: {norm}")
             continue
         try:
@@ -2685,7 +2699,7 @@ def check_commits(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str
     pinned = pin_range(repo, rev_range)
     if pinned is None:
         raise Unknown("RANGE_UNRESOLVED", rev_range)
-    shas = git(repo, "rev-list", "--no-merges", "--reverse", pinned).split()
+    shas, below = range_commits(repo, pinned)
     added = range_added_items(repo, pinned)
     found =find_sent_ledger(repo, ledger)
     sent_keys: set[str] | None = None
@@ -2697,7 +2711,7 @@ def check_commits(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str
     failures: dict[str, list[str]] = {}
     in_range = set(shas)
     for sha in shas:
-        problems = check_commit(repo, sha, added, in_range, deny_terms)
+        problems = check_commit(repo, sha, added, in_range, deny_terms, below)
         if sent_keys:
             problems += check_sent_item_edits(repo, sha, sent_keys)
         if problems:
@@ -2948,7 +2962,8 @@ def cmd_stop(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str, str
     is never judged. CONSTRAINT: a project must therefore set `default_range` (or pass `--ref`) to a
     base that exists locally; an unresolvable range is no nudge, because a Stop hook never wedges a
     session. It is not silent: when the range cannot be pinned or the first history read fails, one
-    stderr line names the range and says the check did not run."""
+    stderr line names the range and says the check did not run. A git failure on any later read, a time-out
+    or a git that does not start included, raises GitError, which main() ends with exit 2."""
     try:
         data = json.load(sys.stdin)
     except Exception:  # noqa: BLE001 -- no or malformed hook JSON is "not active"
@@ -2971,11 +2986,15 @@ def cmd_stop(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str, str
     if not out:  # no recent commit to judge, so nothing else is read
         return 0
     # The window picks the commits judged. What the range added is read over the whole range, as pre-push reads it.
-    added = range_added_items(repo, pinned)
-    in_range = set(git(repo, "rev-list", "--no-merges", pinned).split())
     problems: list[str] = []
-    for sha in out.split():
-        problems.extend(check_commit(repo, sha, added, in_range, deny_terms))
+    try:
+        added = range_added_items(repo, pinned)
+        shas, below = range_commits(repo, pinned)
+        in_range = set(shas)
+        for sha in out.split():
+            problems.extend(check_commit(repo, sha, added, in_range, deny_terms, below))
+    except (OSError, subprocess.SubprocessError) as e:  # git timed out or did not start: main() ends 2, as on a git error
+        raise GitError(f"stop: the trailer check did NOT run: {e}") from None
     if not problems:
         return 0
     print(json.dumps({"decision": "block",
