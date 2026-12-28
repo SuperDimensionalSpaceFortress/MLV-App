@@ -16,7 +16,8 @@ namespace hdr_clip_probe
 {
 
 /* The probe runs on the GUI thread, so its work is bounded: pairs with a render, and renders spent on pairs that were given
- * up. A render that only finds its frame unreadable counts for the first bound, not for the second. */
+ * up. A render that only finds its frame known bad counts for the first bound, not for the second. A damaged file of a DNG
+ * folder is not known bad, only a failed render, so it counts for both. */
 const int kMaxRenderedPairs = 32;
 const int kMaxWastedRenders = 4;
 
@@ -48,7 +49,8 @@ FrameResult renderedSum( mlvObject_t *video, RenderLock &renderLock, int threads
 
 /* May the pair at `first` stand in for the middle pair? It must be two frames recorded one after the other, in the light and
  * dark order of the middle pair (1.3 and 0.7 are not mirror images). The recorded number tells both: after a frame that the
- * recording lacks, the place in the clip does not. */
+ * recording lacks, the place in the clip does not. A DNG folder and an MCRAW clip are numbered by place when they are opened,
+ * so a gap in them stays unseen here and is left to the vote. */
 inline bool pairReplacesMiddle( mlvObject_t *video, uint64_t middle, uint64_t first )
 {
     const uint32_t number = video->video_index[first].frame_number;
@@ -58,9 +60,9 @@ inline bool pairReplacesMiddle( mlvObject_t *video, uint64_t middle, uint64_t fi
 
 /* Compares two neighbouring pictures from the middle of the clip; an HDR clip alternates light and dark frames. Only real
  * pictures decide: a pair with an unreadable frame or a failed render is passed over for the next one outwards. The middle
- * pair decides alone. A replacement pair decides alone when its pictures are alike; when they differ, the next good pair has
- * to differ the same way, because one change of the light in a normal clip looks the same in a single pair.
- * No good pair within the bounds is "not HDR".
+ * pair decides alone. Without it the replacement pairs vote, and the first answer with two votes wins: in a single pair one
+ * change of the light in a normal clip looks like HDR, and one gap that the numbers do not show looks like no HDR.
+ * No answer within the bounds is "not HDR", also for an HDR clip too short or too damaged for two good pairs.
  * RenderLock has lock() and unlock(): the render thread in the app, a counting lock in the tests. */
 template <typename RenderLock>
 bool clipIsHdr( mlvObject_t *video, RenderLock &renderLock, int threads )
@@ -75,7 +77,7 @@ bool clipIsHdr( mlvObject_t *video, RenderLock &renderLock, int threads )
     const uint64_t middle = frames / 2 - 1;
     int renderedPairs = 0;
     int wastedRenders = 0;
-    int unconfirmed = 0; /* what a replacement pair said: 1 light first, -1 dark first, 0 none yet */
+    int votes[3] = { 0, 0, 0 }; /* of the replacement pairs: alike, light first, dark first */
     for( uint64_t distance = 0; distance <= middle || middle + distance + 1 < frames; distance++ )
     {
         for( const bool after : { false, true } )
@@ -85,8 +87,8 @@ bool clipIsHdr( mlvObject_t *video, RenderLock &renderLock, int threads )
             if( distance != 0 && !pairReplacesMiddle( video, middle, first ) ) continue;
             if( mlvFrameIsKnownBad( video, first ) || mlvFrameIsKnownBad( video, first + 1 ) ) continue;
 
-            /* No pair starts once a bound is reached. */
-            if( renderedPairs >= kMaxRenderedPairs || wastedRenders >= kMaxWastedRenders ) return unconfirmed != 0;
+            /* No pair starts that could pass a bound. A pair can waste two renders: a good first one and a failed second one. */
+            if( renderedPairs >= kMaxRenderedPairs || wastedRenders + 2 > kMaxWastedRenders ) return false;
             ++renderedPairs;
 
             double average1 = 0;
@@ -107,13 +109,11 @@ bool clipIsHdr( mlvObject_t *video, RenderLock &renderLock, int threads )
             //Compare pictures
             if( average2 == 0 ) average2 = 1;
             const double quot = average1 / average2;
-            const int differs = quot > 1.3 ? 1 : ( quot < 0.7 ? -1 : 0 );
-            if( distance == 0 || differs == 0 ) return differs != 0;
-            if( unconfirmed != 0 ) return differs == unconfirmed;
-            unconfirmed = differs;
+            const int answer = quot > 1.3 ? 1 : ( quot < 0.7 ? 2 : 0 );
+            if( distance == 0 || ++votes[answer] == 2 ) return answer != 0;
         }
     }
-    return unconfirmed != 0;
+    return false;
 }
 
 } // namespace hdr_clip_probe

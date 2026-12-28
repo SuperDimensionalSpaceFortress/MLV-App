@@ -450,15 +450,14 @@ TEST(HdrClipProbe, R11_TheReplacementPairKeepsTheOrderOfTheMiddlePair)
     ASSERT_FALSE( probe( "R11 dark first", dark.video() ).hdr );
 }
 
-/* R12 (adversary 76b3e24c A1): three pairs each lose their first, good render to an unreadable second frame. That is three of
- * the four renders the probe may waste, so the next pair is still tried. */
-TEST(HdrClipProbe, R12_ThreeWastedRendersLeaveRoomForAnotherPair)
+/* R12 (adversary cd513bbf A2): at most four renders go to pairs that are given up. After three, a pair with a good first and a
+ * failed second render would make it five, so no pair starts. */
+TEST(HdrClipProbe, R12_AGoodFirstRenderBesideAFailedOneCountsAsWasted)
 {
-    FlatClip clip( alternating( kFrames, kLight, kDark ) );
-    clip.loseSilently( { 6, 8, 10 } );
-    const Answer a = probe( "R12", clip.video() );
-    ASSERT_EQ( static_cast<int64_t>( 3 ), mlvBadFrameCount( clip.video() ) );
-    ASSERT_TRUE( a.hdr );
+    FlatClip clip( steady( kFrames ) );
+    const Answer a = probe( "R12", clip.video(), []( int n ) { return n <= 3 || n == 5; } );
+    ASSERT_FALSE( a.hdr );
+    ASSERT_TRUE( a.locks <= 4 );
 }
 
 /* R13 (adversary 76b3e24c A2): the recording lacks frame 8, so from there on a place in the clip has the other light and dark
@@ -499,4 +498,52 @@ TEST(HdrClipProbe, R14_OneChangeOfTheLightBesideAnUnreadableMiddleIsNotHdr)
         }
     }
     ASSERT_EQ( 0, wrong );
+}
+
+/* R15 (adversary cd513bbf A1): the clip or a bound ends before a second pair confirms one change of the light. */
+TEST(HdrClipProbe, R15_OneUnconfirmedReplacementPairIsNotHdr)
+{
+    const auto step = []( int frames, int change ) {
+        std::vector<int> levels = steady( frames, kDark );
+        for( size_t i = static_cast<size_t>( change ); i < levels.size(); ++i ) levels[i] = kLight;
+        return levels;
+    };
+    int wrong = 0;
+    {
+        FlatClip clip( step( 5, 4 ), { 1 } );
+        if( probe( "R15 end of the clip", clip.video() ).hdr ) ++wrong;
+    }
+    {
+        FlatClip clip( step( kFrames, 6 ), { 7, 8 } );
+        if( probe( "R15 bound on wasted renders", clip.video(), []( int n ) { return n >= 3 && n <= 6; } ).hdr ) ++wrong;
+    }
+    {
+        FlatClip clip( step( 128, 32 ) );
+        std::set<int> lost = { 63 };
+        for( int away = 2; away <= 30; away += 2 )
+        {
+            lost.insert( 63 - away );
+            lost.insert( 63 + away );
+        }
+        clip.loseSilently( lost );
+        const Answer a = probe( "R15 bound on pairs", clip.video() );
+        ASSERT_EQ( 33, a.locks ); /* 31 unreadable first frames and the pair 31, 32 */
+        if( a.hdr ) ++wrong;
+    }
+    ASSERT_EQ( 0, wrong );
+}
+
+/* R16 (adversary cd513bbf A3): the folder lacks picture 8, but its frames are numbered by place, as in a DNG folder. The middle
+ * pair is 6 and 7, light first; 6 is unreadable. The pair 8 and 9 is dark first and looks alike to the limits. */
+TEST(HdrClipProbe, R16_AGapThatTheNumbersDoNotShowDoesNotHideAnHdrClip)
+{
+    const int brighter = slightlyBrighterThanDark();
+    ASSERT_TRUE( brighter > kDark );
+    std::vector<int> levels;
+    for( int picture = 0; picture < 16; ++picture )
+        if( picture != 8 ) levels.push_back( picture % 2 ? kDark : brighter );
+    ASSERT_TRUE( printedRatio( "R16 before the gap", levels, 4 ) > 1.33 );
+    ASSERT_TRUE( printedRatio( "R16 after the gap", levels, 8 ) > 0.71 );
+    FlatClip clip( levels, { 6 } );
+    ASSERT_TRUE( probe( "R16", clip.video() ).hdr );
 }
