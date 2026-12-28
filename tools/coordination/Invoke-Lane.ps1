@@ -868,7 +868,11 @@ function Complete-BoundedOutputDrain {
         [Parameter(Mandatory = $true)][int]$GraceMs
     )
     $both = [System.Threading.Tasks.Task[]]@($OutTask, $ErrTask)
-    try { [void][System.Threading.Tasks.Task]::WaitAll($both, $GraceMs) } catch { }
+    # PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1 r9 (review pass r8b A4): the RESULT of the wait decides. A pipe that closed after the
+    # grace ran out, but before the tasks were looked at below, read as a clean drain. A wait that throws has seen both copies end
+    # (one of them faulted, which `faulted` reports).
+    $drained = $false
+    try { $drained = [System.Threading.Tasks.Task]::WaitAll($both, $GraceMs) } catch { $drained = $OutTask.IsCompleted -and $ErrTask.IsCompleted }
     $outOpen = -not $OutTask.IsCompleted
     $errOpen = -not $ErrTask.IsCompleted
     if ($outOpen -or $errOpen) {
@@ -884,7 +888,7 @@ function Complete-BoundedOutputDrain {
     $outText = try { $strict.GetString($OutBuf.ToArray()) } catch { $lossy = $true; try { $enc.GetString($OutBuf.ToArray()) } catch { '' } }
     $errText = try { $strict.GetString($ErrBuf.ToArray()) } catch { $lossy = $true; try { $enc.GetString($ErrBuf.ToArray()) } catch { '' } }
     $faulted = [bool]($OutTask.IsFaulted -or $OutTask.IsCanceled -or $ErrTask.IsFaulted -or $ErrTask.IsCanceled)
-    return [ordered]@{ stdout = $outText; stderr = $errText; timedOut = ($outOpen -or $errOpen); stdoutOpen = $outOpen; stderrOpen = $errOpen; faulted = $faulted; lossy = $lossy }
+    return [ordered]@{ stdout = $outText; stderr = $errText; timedOut = (-not $drained -or $outOpen -or $errOpen); stdoutOpen = $outOpen; stderrOpen = $errOpen; faulted = $faulted; lossy = $lossy }
 }
 
 function Write-Utf8NoBom([string]$Path, [string]$Content) {
@@ -2966,8 +2970,9 @@ $line=[Console]::In.ReadLine(); if([string]::IsNullOrWhiteSpace($line)){throw 'p
 $frame=$line|ConvertFrom-Json; if([string]$frame.schema -ne 'mlv-lane-prompt/v1'){throw 'prompt-frame-schema'}
 $prompt=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$frame.promptBase64))
 $child.StandardInput.Write($prompt); $child.StandardInput.Close(); $child.WaitForExit()
-$both=[Threading.Tasks.Task[]]@($ot,$et); try{[void][Threading.Tasks.Task]::WaitAll($both,[int]$launch.drainGraceMs)}catch{}
-if(-not($ot.IsCompleted -and $et.IsCompleted)){
+$both=[Threading.Tasks.Task[]]@($ot,$et); $drained=$false
+try{$drained=[Threading.Tasks.Task]::WaitAll($both,[int]$launch.drainGraceMs)}catch{$drained=$ot.IsCompleted -and $et.IsCompleted}
+if(-not $drained){
   $drain=[ordered]@{schema='mlv-lane-drain/v1';stdoutOpen=(-not $ot.IsCompleted);stderrOpen=(-not $et.IsCompleted);graceMs=[int]$launch.drainGraceMs}|ConvertTo-Json -Compress
   $tmp=[string]$launch.drainPath+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
   [IO.File]::WriteAllText($tmp,$drain,[Text.UTF8Encoding]::new($false)); [IO.File]::Move($tmp,[string]$launch.drainPath)

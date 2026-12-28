@@ -2505,7 +2505,7 @@ def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_c
         day = sessions / datetime.now().strftime("%Y") / datetime.now().strftime("%m") / datetime.now().strftime("%d")
         day.mkdir(parents=True)
         rf = day / f"rollout-{datetime.now().strftime('%Y-%m-%dT%H-%M-%S')}-{sid}.jsonl"
-        rf.write_text(text, encoding="utf-8", newline="")
+        rf.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
         if rollout_mtime_offset_s is not None:  # a wall clock stepped back: the file's mtime lands before the run's start
             t = datetime.now().timestamp() + rollout_mtime_offset_s
             os.utime(rf, (t, t))
@@ -2875,6 +2875,8 @@ REAL_CODEX_CONTENT_FILTER_STDERR = (
     + REAL_CODEX_CONTENT_FILTER_LINE + "\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n113,715\n"
 )
 REAL_CODEX_CONTENT_FILTER_SID = "01a1fd53-87c0-7263-acef-538460993546"
+CONTENT_FILTER_REMEDY = ("stop: the provider declined this content; do not retry, reword or send it to another seat or provider; "
+                         "park it until a hub ruling reopens it; no rotation implied")
 
 
 # r2 (adversary A1, HUB RULING): the non-text signal. The codex session rollout of the refused run, shaped verbatim from
@@ -2916,9 +2918,9 @@ def test_content_filter_the_real_pr880_codex_stderr_is_a_provider_content_filter
         assert r["kind"] == "provider-content-filter", r
         assert r["engine"] == "codex" and r["retryAfter"] is None, r
         assert "flagged for possible cybersecurity risk" in r["match"], r
-        # HUB ruling 2026-12-22T04:51:30Z: declined work is parked until a hub ruling reopens it, never sent again.
-        assert "unclassified" not in r["remedy"] and "hub ruling" in r["remedy"], r
-        assert "re-dispatch" not in r["remedy"], r
+        # HUB ruling 2026-12-22T04:51:30Z: declined work is parked until a hub ruling reopens it, never sent again. r9 (A8): the
+        # whole text is compared, because a remedy that allows a retry can hold every word a word check looks for.
+        assert r["remedy"] == CONTENT_FILTER_REMEDY, r
 
 
 def test_content_filter_line_names_exactly_one_kind(tmp_path):
@@ -4639,6 +4641,334 @@ def test_content_filter_r5b_a2_only_codexs_own_leading_header_names_this_runs_se
     # control: codex's real header (verbatim shape) is still read, LF and CRLF
     assert _rollout_event_kind(tmp_path, REAL_CODEX_CONTENT_FILTER_STDERR, root) == "provider-content-filter"
     assert _rollout_event_kind(tmp_path, REAL_CODEX_CONTENT_FILTER_STDERR.replace("\n", "\r\n"), root) == "provider-content-filter"
+
+
+# ---- r9, review pass r8b on c35f86d6 (sol, A1 to A5, A7, A8) ----
+_R9_TERMINAL_EVENT = (b'{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":null,'
+                      b'"error":{"codex_error_info":"cyber_policy"}}}\n')
+
+
+def _r9_window_rollout(timestamp, bad=b"\xff"):
+    # A1's literal file: the last 1048576 bytes are one complete line holding `bad`, then the terminal event; the byte before
+    # that window is the LF of the "{}" line.
+    head = json.dumps({"type": "session_meta", "payload": {"id": REAL_CODEX_CONTENT_FILTER_SID, "timestamp": timestamp}})
+    window = b'{"x":"' + bad + b" " * 1048440 + b'"}\n' + _R9_TERMINAL_EVENT
+    assert len(_R9_TERMINAL_EVENT) == 126 and len(window) == 1048576, (len(_R9_TERMINAL_EVENT), len(window))
+    return head.encode("ascii") + b"\n{}\n" + window
+
+
+def test_nr1_r9_a1_a_complete_line_at_the_window_edge_is_decoded_strictly(tmp_path):
+    # A1: the byte before the window was read only when the LAST line was the window's first, so a complete first line of the
+    # window was skipped as if it were cut, and its raw 0xFF passed. The literal file, through the lookup and the wiring.
+    started = datetime(2026, 12, 23, 12, 0, 0, tzinfo=timezone.utc)
+    day = started.astimezone()
+    nb = "[datetime]::Parse('2026-12-23T12:00:00Z').ToUniversalTime()"
+    for label, bad, want in (("control", b" ", "provider-content-filter"), ("literal", b"\xff", None)):
+        d = tmp_path / ("r9-a1-" + label) / day.strftime("%Y") / day.strftime("%m") / day.strftime("%d")
+        d.mkdir(parents=True)
+        (d / f"rollout-x-{REAL_CODEX_CONTENT_FILTER_SID}.jsonl").write_bytes(_r9_window_rollout("2026-12-23T12:00:00Z", bad))
+        got = _rollout_event_kind(tmp_path, REAL_CODEX_CONTENT_FILTER_STDERR, tmp_path / ("r9-a1-" + label), not_before=nb)
+        assert got == want, (label, got)
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for bad, state, code in ((b" ", "refused", 125), (b"\xff", "ended-incomplete", 1)):
+        w = _run_invoke_lane_codex_wiring(tmp_path, None, "", REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880", exit_code=1,
+                                          receipt=True, rollout=(REAL_CODEX_CONTENT_FILTER_SID, _r9_window_rollout(now, bad)))
+        assert w["state"] == state and w["exit"] == code, (bad, w)
+
+
+def _r9_end_lines_oracle(data, cap):
+    # exact oracle for Read-LaneFileEndLines: (first, last) or None (null and a throw are both "no evidence" to the lookup).
+    # A complete line is one whose first byte is the file's first byte or follows an LF; every complete line that starts in
+    # the tail window is decoded strictly, and only a line that starts before the window is skipped.
+    nl = data.find(b"\n", 0, cap)
+    if nl < 0:
+        return None
+    start = max(nl + 1, len(data) - cap)
+    if start >= len(data):
+        return None
+    if data[start - 1:start] != b"\n":
+        cut = data.find(b"\n", start)
+        if cut < 0:
+            return None
+        start = cut + 1
+    try:
+        first, tail = data[:nl].decode("utf-8", "strict"), data[start:].decode("utf-8", "strict")
+    except UnicodeDecodeError:
+        return None
+    lines = [l for l in re.split("\r?\n", tail) if l.strip()]
+    return (first.rstrip("\r"), lines[-1]) if lines else None
+
+
+def test_nr1_r9_a1_the_tail_reader_matches_the_exact_oracle(tmp_path):
+    # A1, differential: generated files (valid and invalid bytes, multi-byte characters, LF and CRLF, blank lines) against the
+    # oracle above, with a 48-byte window so its first byte falls on a line start, inside a line and inside a character.
+    import base64
+    import random
+    rng = random.Random(20261228)
+    cap = 48
+    named = {
+        "window starts on a line, bad byte in it": b'{"h":1}\n{}\n' + b'{"x":"\xff' + b" " * 26 + b'"}\n' + b'{"t":"end"}\n',
+        "window starts inside a character": b'{"h":1}\n{"p":"' + "\u5b9f".encode() * 6 + b'"}\n' + b'{"q":"' + b"y" * 22 + b'"}\n' + b'{"t":"end"}\n',
+        "file shorter than the window": b'{"h":1}\n{"x":"ok"}\n{"t":"end"}\n',
+        "file shorter than the window, bad byte": b'{"h":1}\n{"x":"\xff"}\n{"t":"end"}\n',
+        "bad byte only in the cut line": b'{"h":1}\n{"p":"\xff' + b"z" * 60 + b'"}\n' + b'{"t":"end"}\n',
+    }
+    pieces = [b"a", b"{}", b" ", b"xyz", "\u00e9".encode(), "\u5b9f".encode(), "\U0001F600".encode(), b"0123456789"]
+    cases = list(named.values())
+    assert cases[0][-cap - 1:-cap] == b"\n" and cases[1][-cap] & 0xC0 == 0x80 and max(len(cases[2]), len(cases[3])) < cap
+    for _ in range(900):
+        rows = [b"".join(rng.choice(pieces) for _ in range(rng.randint(0, 7))) for _ in range(rng.randint(1, 7))]
+        if rng.random() < 0.4:
+            k = rng.randrange(len(rows))
+            at = rng.randint(0, len(rows[k]))
+            rows[k] = rows[k][:at] + rng.choice([b"\xff", b"\xe5\xae", b"\x80"]) + rows[k][at:]
+        cases.append(b"".join(r + rng.choice([b"\n", b"\n", b"\r\n"]) for r in rows) + (b"tail" if rng.random() < 0.2 else b""))
+    edge = [c for c in cases if len(c) > cap and c[len(c) - cap - 1:len(c) - cap] == b"\n" and c.find(b"\n") + 1 < len(c) - cap]
+    inside = [c for c in cases if len(c) > cap and c[len(c) - cap] & 0xC0 == 0x80]
+    assert len(edge) >= 20 and len(inside) >= 20, (len(edge), len(inside))
+    data = tmp_path / "r9-a1-cases.txt"
+    data.write_text("\n".join(base64.b64encode(c).decode() for c in cases), encoding="ascii")
+    got = json.loads(_nr1_pwsh(tmp_path, "r9-a1.ps1", (
+        f". '{REFUSAL_HELPER}'\n$f = '{tmp_path / 'r9-a1-one.bin'}'\n"
+        "$b = { param($s) [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$s)) }\n"
+        f"$o = foreach ($c in [IO.File]::ReadAllLines('{data}')) {{\n"
+        "  [IO.File]::WriteAllBytes($f, [Convert]::FromBase64String($c))\n"
+        f"  $e = try {{ Read-LaneFileEndLines -Path $f -Cap {cap} }} catch {{ $null }}\n"
+        "  if ($null -eq $e) { '-' } else { (& $b $e.first) + '/' + (& $b $e.last) } }\n"
+        "ConvertTo-Json -Compress -InputObject @($o)\n")))
+    assert len(got) == len(cases)
+    enc = lambda s: base64.b64encode(s.encode("utf-8")).decode()
+    want = ["-" if o is None else enc(o[0]) + "/" + enc(o[1]) for o in (_r9_end_lines_oracle(c, cap) for c in cases)]
+    bad = [(c, g, w) for c, g, w in zip(cases, got, want) if g != w]
+    assert not bad, (len(bad), bad[:4])
+    by = dict(zip(named, want))
+    assert [by[k] == "-" for k in named] == [True, False, False, True, False], by
+    assert sum(w == "-" for w in want) >= 100 and sum(w != "-" for w in want) >= 100
+
+
+_R9_KILL_CUTOFF_PS = r"""
+. 'HELPER'
+# Fake clocks: a stopped Stopwatch whose elapsed ticks are set, so the worker threads read the same frozen instant. A Process
+# that was never started stands in for the child: Kill raises on it, so a faulted worker is a worker that acted.
+$fld = [Diagnostics.Stopwatch].GetField('_elapsed', [Reflection.BindingFlags]'NonPublic,Instance')
+if ($null -eq $fld) { throw 'Stopwatch._elapsed is gone: the frozen clock needs another route' }
+function Set-Frozen($Sw, [double]$Ms) { $Sw.Stop(); $fld.SetValue($Sw, [long]($Ms * [Diagnostics.Stopwatch]::Frequency / 1000)) }
+$real = ${function:Start-LaneBoundedChildKill}
+function Start-LaneBoundedChildKill {
+    param([Parameter(Mandatory)]$Process, [Parameter(Mandatory)][bool]$Tree, [Diagnostics.Stopwatch]$Stopwatch = $null,
+        [double]$UntilMs = [double]::PositiveInfinity, [Diagnostics.Stopwatch]$Clock = $null, [double]$BoundMs = [double]::NaN)
+    if ($Tree) { return (& $real @PSBoundParameters) }
+    # the fallback kill was queued at $queueAt; its worker is scheduled at $workerAt
+    Set-Frozen $script:clk $script:workerAt; Set-Frozen $Stopwatch ($script:workerAt - $script:resumeAt)
+    $script:single = & $real @PSBoundParameters
+    return $script:single
+}
+$script:LANE_BOUNDED_CHILD_AFTER_ENTRY_HOOK = { Set-Frozen $script:clk $script:resumeAt }
+$script:LANE_BOUNDED_CHILD_GRACE_CLOCK_HOOK = { param($realMs, $point)
+    $now = if ($point -ceq 'tree' -or $point -ceq 'tree-reap') { $script:resumeAt } elseif ($point -ceq 'single') { $script:queueAt } else { $script:workerAt }
+    Set-Frozen $script:clk $now
+    return ($now - $script:resumeAt) }
+$out = foreach ($r in @(Get-Content -Raw 'ROWS' | ConvertFrom-Json)) {
+    $script:resumeAt = [double]$r.resume; $script:queueAt = [double]$r.queue; $script:workerAt = [double]$r.worker
+    $script:clk = [Diagnostics.Stopwatch]::new(); Set-Frozen $script:clk 3000
+    $script:single = $null
+    [AppDomain]::CurrentDomain.SetData('r9-single', $null)
+    $script:LANE_BOUNDED_CHILD_KILL_HOOK = if ($r.seam) { { param($p, $tree) if (-not $tree) { [AppDomain]::CurrentDomain.SetData('r9-single', 1) }; throw 'Access is denied' } } else { $null }
+    $null = Stop-LaneBoundedChild -Process ([Diagnostics.Process]::new()) -Context 'r9-a2' -GraceMs $r.grace -Clock $script:clk -BoundMs $r.bound 3>$null
+    $k = $script:single
+    if ($null -eq $k) { 'not-queued'; continue }
+    $w = [Diagnostics.Stopwatch]::StartNew()
+    $h = if ($r.seam) { $k.Async } else { $k.Task }
+    while (-not $h.IsCompleted) { if ($w.ElapsedMilliseconds -gt 20000) { throw 'the kill worker never ran' }; $null = [Threading.Thread]::Yield() }
+    $acted = if ($r.seam) { $null -ne [AppDomain]::CurrentDomain.GetData('r9-single') } else { $k.Task.IsFaulted }
+    if ($acted) { 'kill' } else { 'nothing' }
+}
+$out -join ','
+"""
+
+
+def test_nr1_r9_a2_the_fallback_kill_worker_checks_the_same_cutoff_as_the_queueing_side(tmp_path):
+    # A2 + TIMING_SWEEP: cleanup is entered at 3000 ms on the caller's clock; the caller resumes at `resume`, where the grace
+    # clock starts; the fallback is queued at `queue` and its worker runs at `worker`. The worker acts iff it runs before the
+    # EARLIER of the caller's bound and the end of the local grace. Swept over both orders of the two cutoffs, on both sides of
+    # each, for the compiled worker and the test-seam worker. Fake clocks, no sleep.
+    rows = [dict(resume=3400, grace=2000, bound=5000, queue=4400, worker=5100, seam=s) for s in (False, True)]   # the literal input
+    for seam in (False, True):
+        for pause in (0, 1, 400, 1999):
+            for grace in (500, 2000):
+                for bound in (4000, 5000):
+                    resume = 3000 + pause
+                    local = resume + min(grace, bound - 3000)
+                    cutoff = min(bound, local)
+                    if resume >= cutoff:
+                        continue
+                    queue = max(resume, cutoff - 300)
+                    for at in sorted({x + d for x in (cutoff, bound, local) for d in (-250, -1, -0.25, 0, 0.25, 1, 100, 1000)}):
+                        if at >= queue:
+                            rows.append(dict(resume=resume, grace=grace, bound=bound, queue=queue, worker=at, seam=seam))
+    f = tmp_path / "r9-a2-rows.json"
+    f.write_text(json.dumps(rows), encoding="utf-8")
+    got = _nr1_pwsh(tmp_path, "r9-a2.ps1", _R9_KILL_CUTOFF_PS.replace("HELPER", str(REFUSAL_HELPER)).replace("ROWS", str(f))).split(",")
+    assert len(got) == len(rows) > 200, (len(got), len(rows))
+    want = ["kill" if r["worker"] < min(r["bound"], r["resume"] + min(r["grace"], r["bound"] - 3000)) else "nothing" for r in rows]
+    bad = [(r, g, w) for r, g, w in zip(rows, got, want) if g != w]
+    assert not bad, (len(bad), bad[:4])
+    assert want[:2] == ["nothing", "nothing"] and want.count("kill") >= 50 and want.count("nothing") >= 50
+
+
+# A stand-in for Task.WaitAll on a fake clock. One pipe (Src) reaches EOF at Eof; the first wait returns to a caller that is
+# suspended until ResumeAt. As in the runtime, the result is false when the EOF came after the wait's own end, and the task
+# reads completed as soon as the clock has passed the EOF. A task other than Src is the real pipe copy of an exited child.
+_R9_FAKE_WAIT_PS = r"""
+Add-Type -TypeDefinition @'
+using System; using System.Threading.Tasks;
+public static class R9FakeWait {
+  public static double Now, Eof, ResumeAt; static bool paused; public static TaskCompletionSource<string> Src;
+  public static void Arm(double now, double eof, double resumeAt) {
+    Now = now; Eof = eof; ResumeAt = resumeAt; paused = false; Src = new TaskCompletionSource<string>(); }
+  public static bool WaitAll(Task[] tasks, int ms) {
+    foreach (Task t in tasks) if (t != Src.Task && !t.Wait(30000)) throw new TimeoutException("the real pipe copy did not end");
+    double end = Now + ms; bool closed = Eof <= end;
+    Now = closed ? Math.Max(Now, Eof) : end;
+    if (!paused) { paused = true; if (ResumeAt > Now) Now = ResumeAt; }
+    if (Eof <= Now) Src.TrySetResult("");
+    return closed; }
+}
+'@
+"""
+
+_R9_LOOKUP_OUTPUT_PS = _R9_FAKE_WAIT_PS + r"""
+. 'HELPER'
+$script:LANE_BOUNDED_CHILD_CLOCK_HOOK = { param($realMs, $point)
+    if ($point -cin @('start', 'start-wait', 'started', 'write', 'stdin', 'stdin-done', 'exit')) { return 0.0 }
+    if ($point -ceq 'exited') { [R9FakeWait]::Now = $script:exitAt }
+    return [R9FakeWait]::Now }
+$out = foreach ($r in @(Get-Content -Raw 'ROWS' | ConvertFrom-Json)) {
+    $script:exitAt = [double]$r.exit
+    [R9FakeWait]::Arm(0, [double]$r.eof, [double]$r.resume)
+    $script:LANE_BOUNDED_CHILD_UNCONFIRMED.Clear()
+    $v = Invoke-LaneBoundedChild -Exe $env:ComSpec -ArgumentList @('/d', '/c', 'set /p x= & echo ok& exit 0') -StdinText '' -TimeoutMs 15000 3>$null
+    '{0}:{1}' -f $(if ($null -eq $v) { 'null' } else { $v.Trim() }), (@($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray() | ForEach-Object { $_.Reason }) -join '+')
+}
+$out -join ','
+"""
+
+
+def _r9_patched(text, swaps):
+    for old, new in swaps:
+        assert text.count(old) == 1, (old, text.count(old))
+        text = text.replace(old, new)
+    return text
+
+
+def test_nr1_r9_a3_an_eof_after_the_fixed_end_of_the_output_grace_never_counts(tmp_path):
+    # A3 + TIMING_SWEEP: the output grace ends 2000 ms after the child's exit was seen, once. The exit, the EOF of stderr and the
+    # instant a suspended caller comes back are swept across that end and across the 15000 ms deadline. The output is taken iff
+    # the EOF was SEEN by the end of the grace and by the deadline. Fake clock; the child is a real cmd that exits at once.
+    helper = tmp_path / "r9-a3-helper.ps1"
+    helper.write_text(_r9_patched(REFUSAL_HELPER.read_text(encoding="utf-8"), (
+        ("$p.StandardError.ReadToEndAsync()", "[R9FakeWait]::Src.Task"),
+        ("[System.Threading.Tasks.Task]::WaitAll(", "[R9FakeWait]::WaitAll("))), encoding="utf-8")
+    rows = [dict(exit=500, eof=5200, resume=5000)]   # the literal input
+    rows += [dict(exit=x, eof=x + e, resume=(x + s if s else 0)) for x in (500, 12999, 13001, 15000)
+             for e in (0, 1, 249, 250, 1999, 2000, 2001, 2250, 4700) for s in (0, 1000, 2000, 2001, 4500)]
+    f = tmp_path / "r9-a3-rows.json"
+    f.write_text(json.dumps(rows), encoding="utf-8")
+    got = _nr1_pwsh(tmp_path, "r9-a3.ps1", _R9_LOOKUP_OUTPUT_PS.replace("HELPER", str(helper)).replace("ROWS", str(f))).split(",")
+    assert len(got) == len(rows), (len(got), len(rows))
+    seen = [max(r["eof"], r["resume"]) for r in rows]
+    want = ["ok" if s <= r["exit"] + 2000 and s <= 15000 else "null" for r, s in zip(rows, seen)]
+    bad = [(r, g, w) for r, g, w in zip(rows, got, want) if g.split(":")[0] != w]
+    assert not bad, (len(bad), bad[:4])
+    assert want.count("ok") >= 20 and want.count("null") >= 100
+    # an output that is refused for its lateness is named for the receipt; one that is taken names nothing
+    late = [(r, g) for r, g, s in zip(rows, got, seen) if (s > r["exit"] + 2000) != ("output-" in g)]
+    assert not late, late[:4]
+
+
+_R9_DRAIN_ROWS = [(eof, resume) for eof in (0, 1, 5000, 9999, 10000, 10001, 10010, 11999, 12000, 15000, 10 ** 9)
+                  for resume in (0, 10000, 10001, 10020, 20000)]
+
+
+def test_nr1_r9_a4_a_drain_wait_that_expired_is_incomplete_whatever_the_tasks_say_later(tmp_path):
+    # A4 + TIMING_SWEEP: WaitAll returned false at the 10000 ms grace, the pipe closed at 10010 ms, and the runner looked at
+    # IsCompleted at 10020 ms: a clean drain. The result of the wait decides now. The EOF and the instant the runner comes back
+    # are swept across the grace, for each pipe, in the runner's drain and in the contained Claude host's.
+    src = (COORD / "Invoke-Lane.ps1").read_text(encoding="utf-8")
+    m = re.search(r"(?ms)^function Complete-BoundedOutputDrain \{.*?^\}\r?\n", src)
+    gate = [l for l in src.splitlines() if l.startswith(("$outputDrainTimedOut = [bool]", "$outputEvidenceIncomplete = [bool]"))]
+    assert m and len(gate) == 2, gate
+    host = src.split("$hostSource = @'", 1)[1].split("\n'@", 1)[0]
+    host = host[host.index("$both="):host.index("$enc=")]
+    assert host.count("::WaitAll(") == 2 and m.group(0).count("::WaitAll(") == 2
+    want = [[int(eof > 10000)] * 2 for eof, _ in _R9_DRAIN_ROWS for _pipe in (0, 1)]
+    runner = m.group(0).replace("[System.Threading.Tasks.Task]::WaitAll(", "[R9FakeWait]::WaitAll(")
+    got = json.loads(_nr1_pwsh(tmp_path, "r9-a4-runner.ps1", _R9_FAKE_WAIT_PS + runner + (
+        "\nSet-StrictMode -Version Latest\n$o = foreach ($r in @(" + ", ".join(f"@({e}, {r})" for e, r in _R9_DRAIN_ROWS) + ")) { foreach ($pipe in 0, 1) {\n"
+        "  [R9FakeWait]::Arm(0, $r[0], $r[1]); $t = @([R9FakeWait]::Src.Task, [Threading.Tasks.Task]::CompletedTask)\n"
+        "  $a = [IO.MemoryStream]::new(); $b = [IO.MemoryStream]::new(); $hostDrain = $null\n"
+        "  $drain = Complete-BoundedOutputDrain -OutTask $t[$pipe] -ErrTask $t[1 - $pipe] -OutBuf $a -ErrBuf $b -OutStream $a -ErrStream $b -GraceMs 10000\n"
+        "  " + "\n  ".join(gate) + "\n"
+        "  , @([int]$outputDrainTimedOut, [int]$outputEvidenceIncomplete) } }\n"
+        "ConvertTo-Json -Compress -InputObject @($o)\n")))
+    pairs = [(e, r, p) for e, r in _R9_DRAIN_ROWS for p in (0, 1)]
+    bad = [(k, g, w) for k, g, w in zip(pairs, got, want) if g != w]
+    assert len(got) == len(want) and not bad, (len(bad), bad[:4])
+    marker = tmp_path / "r9-a4-host-drain.json"
+    got = json.loads(_nr1_pwsh(tmp_path, "r9-a4-host.ps1", _R9_FAKE_WAIT_PS + (
+        "Set-StrictMode -Version Latest\n$ErrorActionPreference = 'Stop'\n"
+        f"$launch = [pscustomobject]@{{ drainGraceMs = 10000; drainPath = '{marker}' }}\n"
+        "$o = foreach ($r in @(" + ", ".join(f"@({e}, {r})" for e, r in _R9_DRAIN_ROWS) + ")) { foreach ($pipe in 0, 1) {\n"
+        "  if (Test-Path -LiteralPath $launch.drainPath) { Remove-Item -LiteralPath $launch.drainPath }\n"
+        "  [R9FakeWait]::Arm(0, $r[0], $r[1]); $t = @([R9FakeWait]::Src.Task, [Threading.Tasks.Task]::CompletedTask)\n"
+        "  $ot = $t[$pipe]; $et = $t[1 - $pipe]; $os = [IO.MemoryStream]::new(); $es = [IO.MemoryStream]::new()\n"
+        + host.replace("[Threading.Tasks.Task]::WaitAll(", "[R9FakeWait]::WaitAll(") + "\n"
+        "  [int](Test-Path -LiteralPath $launch.drainPath) } }\n"
+        "ConvertTo-Json -Compress -InputObject @($o)\n")))
+    bad = [(k, g, w[0]) for k, g, w in zip(pairs, got, want) if g != w[0]]
+    assert len(got) == len(want) and not bad, (len(bad), bad[:4])
+
+
+def test_nr1_r9_a5_a_parked_refusal_carries_no_retry_interval(tmp_path):
+    # A5: the first terminal line ended with " Try again in 60 seconds.", and the receipt that parks the card also said
+    # retryAfter "60 seconds". The other kinds keep the interval the provider names.
+    line = REAL_CODEX_CONTENT_FILTER_LINE
+    for suffix in (" Try again in 60 seconds.", " try again at 5 PM.", " Please try again after 3 hours"):
+        stderr = REAL_CODEX_CONTENT_FILTER_STDERR.replace(line, line + suffix, 1)
+        r = _classify(tmp_path, stderr, "codex", prompt="Review PR #880", answer="", provider_event="provider-content-filter")
+        assert r["kind"] == "provider-content-filter" and suffix.strip() in r["match"], r
+        assert r["retryAfter"] is None and r["remedy"] == CONTENT_FILTER_REMEDY, (suffix, r)
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", REAL_CODEX_CONTENT_FILTER_STDERR.replace(line, line + " Try again in 60 seconds.", 1),
+                                      "Review PR #880", exit_code=1, receipt=True, rollout=_content_filter_rollout())
+    assert w["state"] == "refused" and w["exit"] == 125 and w["refusal"]["retryAfter"] is None, w
+    for text, kind in (("ERROR: rate limited. Try again in 60 seconds.\n", None),
+                       ("ERROR: HTTP 429. Try again in 60 seconds.\n", "provider-rate-limit"),
+                       ("ERROR: You've hit your usage limit. Try again in 60 seconds.\n", "provider-usage-limit"),
+                       ("ERROR: not logged in. Try again in 60 seconds.\n", "provider-auth")):
+        r = _classify(tmp_path, text, "codex", prompt="Review", answer="")
+        assert r["retryAfter"] == "60 seconds" and (kind is None or r["kind"] == kind), (text, r)
+
+
+def test_nr1_r9_a7_the_content_filter_kind_is_read_for_the_codex_engine_only(tmp_path):
+    # A7: the proof is a codex session event; a direct caller with another engine got the kind with engine=gemini
+    for engine, want in (("codex", "provider-content-filter"), ("gemini", None), ("unknown", None), ("claude", None)):
+        r = _classify(tmp_path, REAL_CODEX_CONTENT_FILTER_STDERR, engine, prompt="Review PR #880", answer="",
+                      provider_event="provider-content-filter")
+        assert (r["kind"] if r else None) == want, (engine, r)
+    # another engine keeps the legacy kinds it always had
+    assert _classify(tmp_path, "ERROR: HTTP 429\n", "gemini", answer="")["kind"] == "provider-rate-limit"
+
+
+def test_nr1_r9_a8_the_remedy_check_refuses_a_text_that_allows_a_retry(tmp_path, monkeypatch):
+    # A8: "Retry immediately. Notify the hub ruling owner." passed every word check. The remedy is compared as a whole text;
+    # this row runs the remedy test itself against a helper that carries that mutation, and it must fail.
+    text = REFUSAL_HELPER.read_text(encoding="utf-8")
+    assert text.count("'" + CONTENT_FILTER_REMEDY + "'") == 1
+    mutant = tmp_path / "r9-a8-helper.ps1"
+    mutant.write_text(text.replace(CONTENT_FILTER_REMEDY, "Retry immediately. Notify the hub ruling owner."), encoding="utf-8")
+    monkeypatch.setitem(globals(), "REFUSAL_HELPER", mutant)
+    with pytest.raises(AssertionError, match="Retry immediately"):
+        test_content_filter_the_real_pr880_codex_stderr_is_a_provider_content_filter_refusal(tmp_path)
 
 
 _BOUNDED_CHILD_LATE_RESULT_PS = r"""

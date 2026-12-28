@@ -96,7 +96,9 @@ function Get-RefusalKind {
 function New-RefusalRecord {
     param([string]$Kind, [string]$Engine, [string]$Match)
     $retry = $null
-    if ($Match -imatch 'try again (at|after|in) ([^."]+)') { $retry = $Matches[2].Trim() }
+    # r9 (review pass r8b A5): a parked refusal carries no retry interval, whatever the provider's own line says: a reader that
+    # acts on retryAfter would send declined content again, against the remedy beside it.
+    if ($script:LANE_NO_ANSWER_REFUSAL_KINDS -cnotcontains $Kind -and $Match -imatch 'try again (at|after|in) ([^."]+)') { $retry = $Matches[2].Trim() }
     $remedy = switch ($Kind) {
         'provider-usage-limit' { 'owner rotates the provider account; re-dispatch the same prompt after a probe' }
         'provider-rate-limit'  { 'wait and re-dispatch the same prompt; no rotation implied' }
@@ -900,8 +902,10 @@ function Read-LaneFileEndLines {
         # the last line must start inside the window: at the window's first byte only when that is a line start
         # r2 (adversary pass on c998a5d6 A5): the window's first byte also starts a line when the byte just before it is
         # an LF (a last line exactly the window's size); that one byte is read to tell, so such a line is not "cut"
+        # r9 (review pass r8b A1): it is read whichever line is the last one, because it also decides whether the window's first
+        # line is a complete line, which is decoded strictly below like every other
         $startsLine = ($tailStart -eq ($nl + 1))
-        if (-not $startsLine -and $i -eq 0) {
+        if (-not $startsLine) {
             [void]$fs.Seek($tailStart - 1, [System.IO.SeekOrigin]::Begin)
             $startsLine = ($fs.ReadByte() -eq 10)
         }
@@ -909,7 +913,7 @@ function Read-LaneFileEndLines {
         # every COMPLETE line of the window is validated strictly (a window cut inside a multi-byte character is only cut in its
         # first, partial line, which is skipped here and is never the last line)
         $validFrom = 0
-        if (-not ($tailStart -eq ($nl + 1) -or ($i -eq 0 -and $startsLine))) {
+        if (-not $startsLine) {
             $firstLf = [Array]::IndexOf($tail, [byte]10, 0, $got)
             $validFrom = if ($firstLf -lt 0) { $got } else { $firstLf + 1 }
         }
@@ -1140,21 +1144,28 @@ function Get-LaneGraceLeftMs {
 # r2 adversary pass 1 A1: a queued kill can BEGIN late (its pool thread unscheduled until after the grace). With
 # -Stopwatch/-UntilMs the kill re-reads that clock when it actually begins and does nothing once UntilMs has passed, so
 # no kill starts after the grace. The tree kill passes no limit: it is the one cleanup that must always happen.
+# r9 (review pass r8b A2): with -Clock/-BoundMs it also re-reads the CALLER's clock, so the worker checks the same cutoff as the
+# queueing side (Get-LaneGraceLeftMs): the earlier of the two. The rule is ONE compiled delegate that both workers call.
 function Start-LaneBoundedChildKill {
     param([Parameter(Mandatory)]$Process, [Parameter(Mandatory)][bool]$Tree,
-        [System.Diagnostics.Stopwatch]$Stopwatch = $null, [double]$UntilMs = [double]::PositiveInfinity)
+        [System.Diagnostics.Stopwatch]$Stopwatch = $null, [double]$UntilMs = [double]::PositiveInfinity,
+        [System.Diagnostics.Stopwatch]$Clock = $null, [double]$BoundMs = [double]::NaN)
     $sw = if ($null -ne $Stopwatch) { $Stopwatch } else { [System.Diagnostics.Stopwatch]::StartNew() }
+    $x = [System.Linq.Expressions.Expression]
+    $rule = $x::LessThan($x::Property($x::Property($x::Constant($sw), 'Elapsed'), 'TotalMilliseconds'), $x::Constant($UntilMs))
+    if ($null -ne $Clock -and -not [double]::IsNaN($BoundMs)) {
+        $rule = $x::AndAlso($rule, $x::LessThan($x::Property($x::Property($x::Constant($Clock), 'Elapsed'), 'TotalMilliseconds'), $x::Constant($BoundMs)))
+    }
+    $inTime = $x::Lambda([Func[bool]], $rule).Compile()
     $hook = $script:LANE_BOUNDED_CHILD_KILL_HOOK
     if ($null -ne $hook) {
         $ps = [powershell]::Create()
-        $null = $ps.AddScript('param($p, $tree, $sw, $until, $body) if ($sw.Elapsed.TotalMilliseconds -lt $until) { & ([scriptblock]::Create($body)) $p $tree }')
-        $null = $ps.AddArgument($Process).AddArgument($Tree).AddArgument($sw).AddArgument($UntilMs).AddArgument([string]$hook)
+        $null = $ps.AddScript('param($p, $tree, $inTime, $body) if ($inTime.Invoke()) { & ([scriptblock]::Create($body)) $p $tree }')
+        $null = $ps.AddArgument($Process).AddArgument($Tree).AddArgument($inTime).AddArgument([string]$hook)
         return [pscustomobject]@{ Task = $null; Ps = $ps; Async = $ps.BeginInvoke() }
     }
-    $x = [System.Linq.Expressions.Expression]
     $call = $x::Call($x::Constant($Process), [System.Diagnostics.Process].GetMethod('Kill', [Type[]]@([bool])), $x::Constant($Tree))
-    $now = $x::Property($x::Property($x::Constant($sw), 'Elapsed'), 'TotalMilliseconds')
-    $gated = $x::IfThen($x::LessThan($now, $x::Constant($UntilMs)), $call)
+    $gated = $x::IfThen($x::Call($x::Constant($inTime), [Func[bool]].GetMethod('Invoke')), $call)
     $action = $x::Lambda([Action], $gated).Compile()
     return [pscustomobject]@{ Task = [System.Threading.Tasks.Task]::Run($action); Ps = $null; Async = $null }
 }
@@ -1249,7 +1260,7 @@ function Stop-LaneBoundedChild {
     if (-not $gone) {
         if ((Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $grace -Point 'single' @capArgs) -gt 0) {
             try {
-                $kill = Start-LaneBoundedChildKill -Process $Process -Tree $false -Stopwatch $gsw -UntilMs $grace
+                $kill = Start-LaneBoundedChildKill -Process $Process -Tree $false -Stopwatch $gsw -UntilMs $grace @capArgs
                 $singleError = Wait-LaneBoundedChildKill -Kill $kill -LeftMs { Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $grace -Point 'single-wait' @capArgs }
             } catch { $singleError = [string]$_.Exception.Message }
             try { $gone = [bool](Invoke-LaneSlicedWait -LeftMs { Get-LaneGraceLeftMs -Stopwatch $gsw -BudgetMs $grace -Point 'single-reap' @capArgs } -WaitOnce { param($w) $Process.WaitForExit([int]$w) }) } catch { $gone = $false }
@@ -1419,7 +1430,8 @@ function Invoke-LaneBoundedChild {
             $exited = Invoke-LaneSlicedWait -LeftMs { Get-LaneBoundedChildLeftMs -Stopwatch $sw -TimeoutMs $TimeoutMs -Point 'exit' } `
                 -WaitOnce { param($w) $p.WaitForExit([int]$w) }
         }
-        if (-not $exited -or (Get-LaneBoundedChildElapsedMs -Stopwatch $sw -Point 'exited') -gt $TimeoutMs) {
+        $exitedMs = Get-LaneBoundedChildElapsedMs -Stopwatch $sw -Point 'exited'
+        if (-not $exited -or $exitedMs -gt $TimeoutMs) {
             # r2 adversary pass 1 A2: a stale exit grant spent late must not open a fresh full grace: cleanup gets only
             # what is left of TimeoutMs + grace on this call's clock
             if (-not (Stop-LaneBoundedChild -Process $p -Context 'timeout' -Clock $sw -BoundMs ([double]$TimeoutMs + $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS))) { $keep = $true }
@@ -1430,9 +1442,11 @@ function Invoke-LaneBoundedChild {
         # not provably gone, and that is reported rather than read as an ordinary null.
         # NARROWED-1 r6: BOTH pipes are waited for (a descendant can hold stderr while stdout is closed), in slices that re-read
         # the clock (through the seam, point 'output'), so a pause here cannot renew the grace either.
+        # r9 (review pass r8b A3): the grace ends ONCE, a fixed time after the child's exit was seen, and every slice gets what is
+        # left of that; measured against TimeoutMs + grace, a caller that came back late was granted another full grace.
         $pipes = [System.Threading.Tasks.Task[]]@($out, $errTask)
-        $outLeftBlock = { [int][Math]::Ceiling([Math]::Max(0.0, [Math]::Min([double]$script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS,
-            [double]$TimeoutMs + $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS - (Get-LaneBoundedChildElapsedMs -Stopwatch $sw -Point 'output')))) }
+        $outEndMs = $exitedMs + $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS
+        $outLeftBlock = { [int][Math]::Ceiling([Math]::Max(0.0, $outEndMs - (Get-LaneBoundedChildElapsedMs -Stopwatch $sw -Point 'output'))) }
         $pipesClosed = Invoke-LaneSlicedWait -LeftMs $outLeftBlock -WaitOnce {
             param($w)
             try { [void][System.Threading.Tasks.Task]::WaitAll($pipes, [int]$w) } catch { }
@@ -1441,6 +1455,13 @@ function Invoke-LaneBoundedChild {
             $heldPipe = if (-not $out.IsCompleted) { 'stdout' } else { 'stderr' }
             Register-LaneUnconfirmedChild -ProcessId $p.Id -Process $null -Reason 'output-held-open' `
                 -Detail ('the child exited but a descendant still holds its {0} open; the tree cannot be proven gone' -f $heldPipe)
+            return $null
+        }
+        # r9 (A3): the clock is read AFTER both pipes were seen closed, so passing here proves they closed inside the grace. A
+        # caller that comes back later cannot tell when they closed: that is no evidence, and it is named.
+        if ((Get-LaneBoundedChildElapsedMs -Stopwatch $sw -Point 'output-done') -gt $outEndMs) {
+            Register-LaneUnconfirmedChild -ProcessId $p.Id -Process $null -Reason 'output-closed-late' `
+                -Detail ('the output pipes were seen closed only after the {0} ms output grace; the output is not taken' -f $script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS)
             return $null
         }
         # adversary A5: a COMPLETED task is not a clean EOF -- a copy that faulted or was cancelled completed too. Either pipe
@@ -1814,7 +1835,8 @@ function Get-ProviderRefusal {
     # NARROWED-1 r1 (adversary A1): a NO-ANSWER kind a provider EVENT proved (and whose ERROR line is the run's terminal
     # output) outranks every earlier legacy line: a recovered "ERROR: upstream probe returned 429" earlier in the run, or
     # " HTTP 429" on the refusal line itself, must not turn a proven content-filter refusal into a wait-and-retry.
-    if (-not $TimedOut -and -not $OutputIncomplete -and $null -eq $answerKinds -and $script:LANE_NO_ANSWER_REFUSAL_KINDS -ccontains $ProviderEventKind) {
+    # r9 (review pass r8b A7): and only for the codex engine: the event is a codex session event, so no other engine can have one.
+    if ((Test-LaneOrdinalEq $Engine 'codex') -and -not $TimedOut -and -not $OutputIncomplete -and $null -eq $answerKinds -and $script:LANE_NO_ANSWER_REFUSAL_KINDS -ccontains $ProviderEventKind) {
         $proved = Get-LaneNoAnswerTerminalLine -Lines $scanLines -Kind $ProviderEventKind
         if ($null -ne $proved) { return New-RefusalRecord -Kind $ProviderEventKind -Engine $Engine -Match $proved }
     }
