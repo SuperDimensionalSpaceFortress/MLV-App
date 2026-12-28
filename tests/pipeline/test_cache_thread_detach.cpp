@@ -6,9 +6,14 @@
 // add_mlv_cache_thread's own create call comes through here. The wrap keeps the starter inside that call until the new thread is in
 // its fiber-local-storage callback, which Windows runs at the start of thread exit. Events hold both threads there, never a delay.
 //
+// THREAD-DETACH-AND-UNBOUNDED-WAITS-1188-1: the two threads that the app starts before its window exists (the CUDA probe and the
+// card read) had the same defect. The probe row holds them through the two test hooks of PlaybackBackend, not through the wrap.
+//
 // Every row that can block runs its body in a child process (ChildRow): the pool of thread records is small there, a broken record
 // harms no other row, and a body that stalls is ended with its process.
 #include "../common/minitest.h"
+#include "../../platform/qt/GpuCardIdentity.h"
+#include "../../platform/qt/PlaybackBackend.h"
 #include "../../src/mlv_include.h"
 
 #include <QtGlobal>
@@ -56,6 +61,9 @@ const char kRecordRow[] = "CacheThreadDetach.ALeavingCacheThreadNeverSharesItsRe
 const char kControlRow[] = "CacheThreadDetach.ControlAPlainThreadDetachedAfterItsStartSharesItsRecord";
 const char kFailedStartRow[] = "CacheThreadDetach.AFailedThreadStartLowersTheCountAndDisableReturns";
 const char kAttributeRow[] = "CacheThreadDetach.AThreadThatCannotBeCreatedDetachedIsNotStarted";
+const char kProbeRow[] = "CacheThreadDetach.ALeavingProbeThreadNeverSharesItsRecordWithTheNextThread";
+const char kCardReadRow[] = "CacheThreadDetach.ALeavingCardReadThreadNeverSharesItsRecordWithTheNextThread";
+const char kRefusedStartRow[] = "CacheThreadDetach.AStartupReadWhoseThreadCannotStartDetachedStartsNone";
 
 using Clock = std::chrono::steady_clock;   // reads the performance counter, which all processes of the machine share
 
@@ -411,6 +419,7 @@ struct NextThread
 enum FailingCall { NoCall, AttrInit, AttrSetDetached, Create };
 
 std::atomic<LeavingThread *> g_hold_next{ nullptr };
+std::atomic<void (*)()> g_after_next_create{ nullptr };   // runs on the starter, inside the next create call that succeeds
 thread_local FailingCall t_failing_call = NoCall;
 thread_local int t_started = 0;        // threads that this thread started while a call was set to fail
 thread_local int t_refused = 0;        // calls of this thread that a wrap let fail
@@ -452,18 +461,17 @@ void * nextBody(void * opaque)
     return nullptr;
 }
 
-// Runs start(), which must create one thread, and reports whether that thread still used its record after the next thread got it.
-template <typename Start>
-[[noreturn]] void reportSharedRecord(Start start)
+void prepareLeaving(LeavingThread & leaving)
 {
-    LeavingThread leaving;
     leaving.fls = FlsAlloc(onLeave);
     if (leaving.fls == FLS_OUT_OF_INDEXES) endProcess(SeamFailed, "no fiber-local-storage slot");
     // Without look the leaving thread would not wait for the next one, and the answer would read as not shared.
     if (!leaving.leaving || !leaving.look || !leaving.looked) endProcess(SeamFailed, "an event of the leaving thread was not created");
-    g_hold_next = &leaving;
-    start();
-    if (g_hold_next.exchange(nullptr)) endProcess(SeamFailed, "no thread was created through the wrap");
+}
+
+// The thread is held at its exit and its starter is done with it: reports whether it still used its record after the next thread got it.
+[[noreturn]] void reportHeldThread(LeavingThread & leaving)
+{
     if (!leaving.held) endProcess(SeamFailed, "the thread did not reach its exit within the limit");
 
     static NextThread next[kMaxNextThreads];
@@ -490,6 +498,95 @@ template <typename Start>
                    + " leaving_thread_id=" + std::to_string(static_cast<unsigned long long>(leaving.id_while_leaving))
                    + " next_thread_id=" + std::to_string(static_cast<unsigned long long>(next[last].id))
                    + " shared=" + (shared ? "1" : "0"));
+}
+
+// Runs start(), which must create one thread, and reports whether that thread still used its record after the next thread got it.
+template <typename Start>
+[[noreturn]] void reportSharedRecord(Start start)
+{
+    LeavingThread leaving;
+    prepareLeaving(leaving);
+    g_hold_next = &leaving;
+    start();
+    if (g_hold_next.exchange(nullptr)) endProcess(SeamFailed, "no thread was created through the wrap");
+    reportHeldThread(leaving);
+}
+
+LeavingThread * g_probe_thread = nullptr;   // set before the probe thread is started
+std::atomic<int> g_install_checks{ 0 };
+
+int installCheckThatIsCounted()   // on the probe thread; 0: not installed, so this check is all that the thread does
+{
+    ++g_install_checks;
+    return 0;
+}
+
+int installCheckOfTheLeavingThread()
+{
+    g_probe_thread->record = pthread_getclean();
+    FlsSetValue(g_probe_thread->fls, g_probe_thread);
+    return installCheckThatIsCounted();
+}
+
+void waitUntilTheProbeThreadLeaves()   // on the starter, right after the start
+{
+    g_probe_thread->held = WaitForSingleObject(g_probe_thread->leaving, kWaitMs) == WAIT_OBJECT_0;
+}
+
+void waitInsideTheCreate()
+{
+    WaitForSingleObject(g_probe_thread->leaving, kWaitMs);   // only the hook after the start says whether it got there
+}
+
+// The preset turned on in a fresh process observes CUDA once and reads neither the settings nor the display adapters. The starter is held
+// twice: by the hook, and before that inside the create call when it comes through the wrap. A std::thread does not. The second hold
+// shows a detach that follows the create at once, before the hook runs.
+[[noreturn]] void reportProbeThread()
+{
+    LeavingThread leaving;
+    prepareLeaving(leaving);
+    g_probe_thread = &leaving;
+    playback_backend::setInstalledCheckForTesting(installCheckOfTheLeavingThread);
+    playback_backend::setBeforeDetachForTesting(waitUntilTheProbeThreadLeaves);
+    g_after_next_create = waitInsideTheCreate;
+    playback_backend::profilingPresetChanged(true);
+    g_after_next_create = nullptr;
+    if (g_install_checks != 1) endProcess(SeamFailed, "the install check did not run once: " + std::to_string(g_install_checks));
+    if (!leaving.held) endProcess(SeamFailed, "the hook after the start did not run, or the probe thread did not reach its exit within the limit");
+    if (!leaving.record) endProcess(SeamFailed, "the probe thread stored no record");
+    const int installed = playback_backend::sessionProbe().installed;
+    if (installed != 0) endProcess(SeamFailed, "the session did not take the answer of the probe thread: installed=" + std::to_string(installed));
+    reportHeldThread(leaving);
+}
+
+// Runs read() on a thread that cannot be started detached because of call. The install check is looked at first: it runs only on a
+// started probe thread, and it also sees a thread that did not come through the wrap.
+template <typename Read>
+void refuseStart(FailingCall call, Read read)
+{
+    t_started = t_refused = 0;
+    t_failing_call = call;
+    read();
+    t_failing_call = NoCall;
+    const std::string at = "failing_call=" + std::to_string(call);
+    if (g_install_checks != 0 || t_started != 0)
+        endProcess(NotKept, at + " install_checks=" + std::to_string(g_install_checks) + " started=" + std::to_string(t_started));
+    if (t_refused != 1) endProcess(SeamFailed, at + " was not made once: refused=" + std::to_string(t_refused));
+}
+
+[[noreturn]] void reportRefusedStartupReads()
+{
+    playback_backend::setInstalledCheckForTesting(installCheckThatIsCounted);
+    for (const FailingCall call : { AttrInit, AttrSetDetached, Create })
+    {
+        refuseStart(call, []() { playback_backend::profilingPresetChanged(true); });
+        const QString reason = playback_backend::sessionProbe().reason;
+        if (reason != QStringLiteral("probe thread not started")) endProcess(SeamFailed, "the reason of the probe is: " + reason.toStdString());
+        bool complete = true;
+        refuseStart(call, [&complete]() { complete = GpuCardIdentity::readNvidiaCardInventory(2000).complete; });
+        if (complete) endProcess(SeamFailed, "a card read without a thread reads complete");
+    }
+    endProcess(Kept, "");
 }
 
 mlvObject_t * activeObjectWithoutFrames()
@@ -545,7 +642,13 @@ extern "C" int __wrap_pthread_create(pthread_t * thread, const pthread_attr_t * 
     if (refuses(Create)) return EAGAIN;
     if (t_failing_call != NoCall) ++t_started;
     LeavingThread * leaving = g_hold_next.exchange(nullptr);
-    if (!leaving) return __real_pthread_create(thread, attr, body, argument);
+    if (!leaving)
+    {
+        const int created = __real_pthread_create(thread, attr, body, argument);
+        void (*const after)() = created == 0 ? g_after_next_create.exchange(nullptr) : nullptr;
+        if (after) after();
+        return created;
+    }
     leaving->body = body;
     leaving->argument = argument;
     const int result = __real_pthread_create(thread, attr, leavingBody, leaving);
@@ -606,6 +709,39 @@ TEST(CacheThreadDetach, AThreadThatCannotBeCreatedDetachedIsNotStarted)
     const auto child = std::make_shared<ChildRow>(kAttributeRow);
     minitest::note_assertion();
     if (child->run() != Kept) FAIL_WITH("a thread was started without the detached attribute, or the count stays raised", child->text);
+}
+
+// THREAD-DETACH-AND-UNBOUNDED-WAITS-1188-1: the CUDA probe thread can be a file check only and end before its starter goes on.
+TEST(CacheThreadDetach, ALeavingProbeThreadNeverSharesItsRecordWithTheNextThread)
+{
+    if (isChildOf(kProbeRow)) reportProbeThread();
+    const auto child = std::make_shared<ChildRow>(kProbeRow);
+    const int verdict = child->run();
+    minitest::note_assertion();
+    if (verdict == Shared) FAIL_WITH("two live threads share one thread record", child->text);
+    if (verdict != Separate) FAIL_WITH("the seam did not work", child->text);
+}
+
+// A limit of 0 ms: the thread ends without a read. This row holds it through the wrap, so it says nothing about a std::thread, which
+// is created inside libstdc++ and never comes through the wrap ("the seam did not work").
+TEST(CacheThreadDetach, ALeavingCardReadThreadNeverSharesItsRecordWithTheNextThread)
+{
+    if (isChildOf(kCardReadRow)) reportSharedRecord([]() { (void)GpuCardIdentity::readNvidiaCards(0); });
+    const auto child = std::make_shared<ChildRow>(kCardReadRow);
+    const int verdict = child->run();
+    minitest::note_assertion();
+    if (verdict == Shared) FAIL_WITH("two live threads share one thread record", child->text);
+    if (verdict != Separate) FAIL_WITH("the seam did not work", child->text);
+}
+
+TEST(CacheThreadDetach, AStartupReadWhoseThreadCannotStartDetachedStartsNone)
+{
+    if (isChildOf(kRefusedStartRow)) reportRefusedStartupReads();
+    const auto child = std::make_shared<ChildRow>(kRefusedStartRow);
+    const int verdict = child->run();
+    minitest::note_assertion();
+    if (verdict == NotKept) FAIL_WITH("a thread was started although it could not be created detached", child->text);
+    if (verdict != Kept) FAIL_WITH("a start that was refused does not read as one, or the seam did not work", child->text);
 }
 
 // The rest checks ChildRow itself: the limit of a row, the end of its child, and who may be a child and give a result.
@@ -915,6 +1051,9 @@ TEST(CacheThreadDetach, ALeavingCacheThreadNeverSharesItsRecordWithTheNextThread
 TEST(CacheThreadDetach, ControlAPlainThreadDetachedAfterItsStartSharesItsRecord) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, AFailedThreadStartLowersTheCountAndDisableReturns) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, AThreadThatCannotBeCreatedDetachedIsNotStarted) { SKIP_TEST("winpthreads only"); }
+TEST(CacheThreadDetach, ALeavingProbeThreadNeverSharesItsRecordWithTheNextThread) { SKIP_TEST("winpthreads only"); }
+TEST(CacheThreadDetach, ALeavingCardReadThreadNeverSharesItsRecordWithTheNextThread) { SKIP_TEST("winpthreads only"); }
+TEST(CacheThreadDetach, AStartupReadWhoseThreadCannotStartDetachedStartsNone) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, ARowKeepsItsLimitForEveryEndAndEveryPause) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, AChildThatStartsLateOrStallsNeverOutlivesItsRow) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, NothingIsCreatedOrResumedPastTheLimitWhoeverRunsFirst) { SKIP_TEST("winpthreads only"); }
