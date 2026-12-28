@@ -3754,6 +3754,30 @@ class ExportRunnerTests(RunnerHarness, unittest.TestCase):
                     self.assertEqual(got["status"], "VERIFIED_OFFLINE_TEST" if believed else "INVALID", got)
                     self.assertEqual(any("OUTCOME_DETAIL_UNREADABLE_NOTE_NOT_DERIVED" in r for r in got["reasons"]), not believed, got)
 
+    def test_the_marker_inside_an_export_criterion_is_no_note(self) -> None:
+        """CORE-PARTITION-NULL-METRIC-OUTCOME-1 r5 (sol r4 B2): the export validator takes the marker in a measured miss, or in a metric name, for the ordinary text it is."""
+        note = " [METRICS_UNREADABLE (could not be measured, which is no missed target): {}]".format
+        marker = "[METRICS_UNREADABLE]"
+        doc = json.loads(self.export_spec(maxframes=30).read_text(encoding="utf-8"))
+        for role in ("acceptance", "supplementary"):
+            doc["criteria"][role]["cpu"] += [{"metric": "largestStage", "op": "eq", "value": marker}, {"metric": f"m {marker}", "op": "gt", "value": 0}]
+        spec = self.tmp / "export-marker.json"
+        spec.write_text(json.dumps(doc), encoding="utf-8")
+        self.write_export_artifacts(30)
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+        missed = f"largestStage eq {marker} failed (actual {receipt['metrics']['largestStage']})"
+        derived = note('"m \\u005bMETRICS_UNREADABLE\\u005d"')
+        written = f"{missed}; m (METRICS_UNREADABLE]: metric absent{derived}"
+        with self.subTest(case="the writer keeps the measured miss as it is"):
+            self.assertIn(written, receipt["outcomeDetail"])
+        old = f"EXPORT_CAPTURED: {missed}; m {marker}: metric absent"
+        for label, detail, believed in (("as written", f"EXPORT_CAPTURED: {written}", True), ("a receipt from before the note", old, True), ("a claimed note on it", old + note("exportFps"), False)):
+            with self.subTest(case=label):
+                got = self.validate(dict(receipt, outcomeDetail=detail), spec)
+                self.assertEqual(got["status"], "VERIFIED_OFFLINE_TEST" if believed else "INVALID", got)
+                self.assertEqual(any("OUTCOME_DETAIL_UNREADABLE_NOTE_NOT_DERIVED" in r for r in got["reasons"]), not believed, got)
+
     def test_no_failure_token_ends_pass(self) -> None:
         spec = self.export_spec(maxframes=30)
         for token, exit_code, want in (("EXPORT_TIMEOUT", 40, "FAIL"), ("EXPORT_NO_FRAMES", 41, "FAIL"), ("EXPORT_PROFILE_ABSENT", 43, "INVALID"),
