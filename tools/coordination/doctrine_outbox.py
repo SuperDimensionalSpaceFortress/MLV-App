@@ -161,6 +161,7 @@ import threading
 import time
 import traceback
 import unicodedata
+import warnings
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from typing import NamedTuple
@@ -495,7 +496,10 @@ def _autoconfigure() -> None:
     try:
         found = find_config(pathlib.Path(__file__).resolve().parent)
         if found is not None:
-            configure(load_config(found), found)
+            # Silent: `re` warns about some config patterns, and a write here precedes every bound on stderr.
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                configure(load_config(found), found)
     except Refusal as e:
         CONFIG_ERROR = e
 
@@ -2640,20 +2644,30 @@ def check_sent_item_edits(repo: pathlib.Path, sha: str, sent_keys: set[str]) -> 
     return problems
 
 
+PIN_READS = 3  # reads of a two-name range: one may straddle a commit, then two must agree
+
+
 def pin_range(repo: pathlib.Path, rev_range: str) -> str | None:
     """`rev_range` with each end replaced by the commit it names now (an empty side of `..` is HEAD), so every read of one
-    check sees the same commits when a ref moves under it. The ends are read by ONE git call, a repeated name once (`@` is
-    HEAD), so `HEAD..HEAD` stays empty. None when an end does not name a commit."""
+    check sees the same commits when a ref moves under it. A repeated name is read once, so `HEAD..HEAD` stays empty.
+    git reads two names one after the other even in one call, and two spellings can be one ref (`@`, `HEAD^0`, the branch
+    name), so two names are read until two reads agree: each value then held at one shared instant. None when an end does
+    not name a commit, or no two of PIN_READS reads agree."""
     parts = re.split(r"(\.{2,3})", rev_range)
-    ends = ["HEAD" if end == "@" or (not end and len(parts) > 1) else end for end in parts[::2]]
+    ends = [end or ("HEAD" if len(parts) > 1 else "") for end in parts[::2]]
     names = list(dict.fromkeys(ends))
-    rc, out, _err = git_try(repo, "rev-parse", *[f"{name}^{{commit}}" for name in names])
-    shas = out.split()
-    if rc != 0 or len(shas) != len(names) or not all(re.fullmatch(r"[0-9a-f]{40,64}", sha) for sha in shas):
-        return None
-    named = dict(zip(names, shas))
-    parts[::2] = [named[end] for end in ends]
-    return "".join(parts)
+    previous: list[str] | None = None
+    for _attempt in range(PIN_READS):
+        rc, out, _err = git_try(repo, "rev-parse", *[f"{name}^{{commit}}" for name in names])
+        shas = out.split()
+        if rc != 0 or len(shas) != len(names) or not all(re.fullmatch(r"[0-9a-f]{40,64}", sha) for sha in shas):
+            return None
+        if len(names) == 1 or shas == previous:
+            named = dict(zip(names, shas))
+            parts[::2] = [named[end] for end in ends]
+            return "".join(parts)
+        previous = shas
+    return None
 
 
 def check_commits(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str, str]],
@@ -2943,10 +2957,13 @@ def cmd_stop(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str, str
     if active is True or (isinstance(active, str) and active.lower() == "true"):
         return 0
     since = int(time.time()) - HOOK_STOP_WINDOW_S
-    pinned = pin_range(repo, rev_range)  # one snapshot for the three reads; a range that cannot be pinned is never read by name
     rc, out = 1, ""
-    if pinned is not None:
-        rc, out, _err = git_try(repo, "rev-list", "--no-merges", f"--since={since}", pinned)
+    try:
+        pinned = pin_range(repo, rev_range)  # one snapshot for the three reads; a range that cannot be pinned is never read by name
+        if pinned is not None:
+            rc, out, _err = git_try(repo, "rev-list", "--no-merges", f"--since={since}", pinned)
+    except (OSError, subprocess.SubprocessError):  # git timed out or did not start
+        rc = 1
     if rc != 0:
         _say_failure(f"[doctrine-outbox] stop: the trailer check did NOT run: git could not read the range {rev_range!r}")
         return 0
@@ -5113,17 +5130,18 @@ def _say_failure(line: str, wait: bool = True) -> bool:
             data = (data[:2400].decode(encoding, "ignore") + " [... cut ...] " +
                     data[-900:].decode(encoding, "ignore")).encode(encoding, errors="replace")
         buffer = getattr(stream, "buffer", None)
-        if buffer is None:  # a text-only stand-in: there is no buffer to go past
-            if data:
-                _route_say(data.decode(encoding, "replace").replace(os.linesep, "\n").rstrip("\n"), stream)
-            return True
-        raw = getattr(buffer, "raw", buffer)  # under -u the buffer already is the raw file
+        raw = getattr(buffer, "raw", buffer)  # under -u the buffer already is the raw file; None for a text-only stand-in
 
         def send() -> None:  # never raises: on the Stop thread an escaped error would be printed to the same stderr
             try:
                 stream.flush()  # what was printed before stays before
+                if raw is not None:
+                    flushed.append(True)
+                    _write_raw(raw, data)
+                    return
+                if data:  # a text-only stand-in: there is no buffer to go past
+                    _route_say(data.decode(encoding, "replace").replace(os.linesep, "\n").rstrip("\n"), stream)
                 flushed.append(True)
-                _write_raw(raw, data)
             except (OSError, ValueError, RuntimeError):
                 pass
 

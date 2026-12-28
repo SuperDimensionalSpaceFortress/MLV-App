@@ -1599,20 +1599,111 @@ def test_a_base_ref_that_appears_and_then_moves_never_mixes_two_bases_in_stop(tm
     assert _stop_output(src, "moving..HEAD", monkeypatch, capsys) == ""
 
 
-@pytest.mark.parametrize("rev_range", ["HEAD..@", "@..HEAD", "@..", "..@", "@..@"])
-def test_at_and_head_are_one_end_of_a_pinned_range(tmp_path, monkeypatch, rev_range):
-    """`@` is git's alias of HEAD: the two spellings are one name, read once, so the range stays empty."""
+@pytest.mark.parametrize("rev_range", ["HEAD..@", "@..HEAD", "HEAD^0..HEAD", "HEAD..HEAD^0", "master..HEAD", "HEAD...master~0"])
+def test_two_spellings_of_one_commit_are_never_pinned_from_a_torn_read(tmp_path, monkeypatch, rev_range):
+    """git reads each spelling on its own, so a commit landing inside one `rev-parse` answers with two ids for one ref.
+    The first answer is staged that way; only an answer that two reads agree on may pin the range."""
     src, _ = _range_repo(tmp_path)
-    real, asked = ob._run_git, []
+    old = git(src, "rev-parse", "HEAD")
+    new = _commit(src, {"agents/a.md": "a\n"}, "no trailer")
+    real, reads = ob._run_git, []
 
-    def recording(repo, args, *rest, **kwargs):
-        asked.append(list(args))
+    def torn_once(repo, args, *rest, **kwargs):
+        done = real(repo, args, *rest, **kwargs)
+        if args[0] == "rev-parse":
+            reads.append(args)
+            if len(reads) == 1:
+                done.stdout = f"{old}\n{new}\n"
+        return done
+
+    monkeypatch.setattr(ob, "_run_git", torn_once)
+    dots = "..." if "..." in rev_range else ".."
+    assert ob.pin_range(src, rev_range) == f"{new}{dots}{new}"
+    assert len(reads) == 3
+
+
+def test_a_range_that_never_reads_the_same_twice_is_not_pinned(tmp_path, monkeypatch):
+    src, _ = _range_repo(tmp_path)
+    real, reads = ob._run_git, []
+
+    def always_moving(repo, args, *rest, **kwargs):
+        done = real(repo, args, *rest, **kwargs)
+        reads.append(args)
+        done.stdout = f"{len(reads):040x}\n{len(reads):040x}\n"
+        return done
+
+    monkeypatch.setattr(ob, "_run_git", always_moving)
+    assert ob.pin_range(src, "master..HEAD") is None and len(reads) == 3
+
+
+@pytest.mark.parametrize("error", [subprocess.TimeoutExpired("git", 120), OSError(8, "cannot start")], ids=["timeout", "oserror"])
+@pytest.mark.parametrize("command", ["rev-parse", "rev-list"])
+def test_a_git_that_times_out_or_will_not_start_on_the_first_reads_is_an_unchecked_range(tmp_path, monkeypatch, capsys,
+                                                                                         command, error):
+    src, base = _range_repo(tmp_path)
+    _commit(src, {"agents/a.md": "a\n"}, "no trailer")
+    real = ob._run_git
+
+    def failing(repo, args, *rest, **kwargs):
+        if args[0] == command:
+            raise error
         return real(repo, args, *rest, **kwargs)
 
-    monkeypatch.setattr(ob, "_run_git", recording)
-    head = git(src, "rev-parse", "HEAD")
-    assert ob.pin_range(src, rev_range) == f"{head}..{head}"
-    assert asked == [["rev-parse", "HEAD^{commit}"]]
+    monkeypatch.setattr(ob, "_run_git", failing)
+    monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO("{}"))
+    assert ob.cmd_stop(src, f"{base}..HEAD", []) == 0
+    said = capsys.readouterr()
+    assert said.out == "" and "did NOT run" in said.err, said
+
+
+@pytest.mark.parametrize("pipe", ["reading", "full"])
+def test_a_warning_from_the_configs_own_patterns_at_import_does_not_hold_stop(tmp_path, pipe):
+    """The config found at import is compiled before any command runs. `[a&&b]` makes `re` warn."""
+    if pipe == "full" and os.name == "nt" and sys.version_info < (3, 12):
+        pytest.skip("os.set_blocking takes a pipe on Windows from 3.12")
+    src, _ = _range_repo(tmp_path)
+    config = tmp_path / "warns.json"
+    config.write_text(json.dumps({"schema": ob.CONFIG_SCHEMA, "project": "x", "tool_rel": "t.py", "default_ref": "master",
+                                  "state_dir": ".s", "finding_path_regexes": ["[a&&b]"],
+                                  "law4_extra": [{"name": "n", "pattern": "[c||d]"}]}), encoding="utf-8")
+    env = {**os.environ, ob.CONFIG_ENV: str(config), "PYTHONWARNINGS": "always::FutureWarning"}
+    reader, sink, proc = None, subprocess.PIPE, None
+    if pipe == "full":
+        reader, sink = os.pipe()
+    try:
+        if pipe == "full":
+            _fill_pipe(sink)
+        proc = subprocess.Popen([sys.executable, str(REPO_ROOT / "tools" / "coordination" / "doctrine_outbox.py"), "stop",
+                                 str(src), "--ref", "missing-base"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=sink, env=env)
+        if pipe == "reading":
+            out, err = proc.communicate(timeout=60)
+            assert b"did NOT run" in err and b"FutureWarning" not in err, err
+        else:
+            proc.wait(timeout=30)
+            out = proc.stdout.read()
+    finally:
+        if proc is not None:
+            proc.kill()
+            proc.communicate()
+        for end in (reader, sink):
+            if isinstance(end, int) and end >= 0:
+                os.close(end)
+    assert (proc.returncode, out) == (0, b"")
+
+
+@pytest.mark.parametrize("bound", [0.0, 0.05, 2.0])
+def test_the_stop_wait_covers_a_text_only_stderr_too(monkeypatch, bound):
+    monkeypatch.setattr(ob, "STOP_WRITE_WAIT_S", bound)
+    for write_s in sorted({0.0, bound / 2, bound, bound + 0.001, 1e9}):
+        clock = _FakeClock(0.0, write_s)
+        stream = type("Text", (), {"encoding": "utf-8", "flush": lambda self: None,
+                                   "write": lambda self, text, c=clock: c.spend(c.write_s / 2)})()  # line, then newline
+        monkeypatch.setattr(ob, "threading", clock)
+        monkeypatch.setattr(ob.sys, "stderr", stream)
+        answer = ob._say_failure("one line", wait=False)
+        assert clock.caller <= bound, (write_s, clock.caller)
+        assert answer is (write_s <= bound), (write_s, answer)
 
 
 def test_the_stop_command_is_recognised_exactly_as_the_parser_reads_it(capsys):
