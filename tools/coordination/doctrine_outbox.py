@@ -526,9 +526,11 @@ def git_version_text() -> str:
 def _git_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     """The environment of the tool's git reads: the caller's with every GIT_TRACE* set to 0, then `extra_env`. A trace
     destination is a file every git call appends to. It is 0 and not removed: git config can name a Trace2 target too,
-    and only the variable turns that off."""
-    env = dict(os.environ)
-    named = [name for name in env if name.upper().startswith("GIT_TRACE")]
+    and only the variable turns that off. GIT_*_PATHSPECS are removed: under GIT_ICASE_PATHSPECS a card that differs only
+    in case answers for the cited one."""
+    env = {name: value for name, value in os.environ.items()
+           if not (name.upper().startswith("GIT_") and name.upper().endswith("_PATHSPECS"))}
+    named =[name for name in env if name.upper().startswith("GIT_TRACE")]
     env.update(dict.fromkeys(["GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", *named], "0"))
     env.update(extra_env or {})
     return env
@@ -2638,14 +2640,17 @@ def check_sent_item_edits(repo: pathlib.Path, sha: str, sent_keys: set[str]) -> 
 
 def pin_range(repo: pathlib.Path, rev_range: str) -> str | None:
     """`rev_range` with each end replaced by the commit it names now (an empty side of `..` is HEAD), so every read of one
-    check sees the same commits when a ref moves under it. None when an end does not name a commit."""
+    check sees the same commits when a ref moves under it. The ends are read by ONE git call, a repeated name once, so
+    `HEAD..HEAD` stays empty. None when an end does not name a commit."""
     parts = re.split(r"(\.{2,3})", rev_range)
-    for i in range(0, len(parts), 2):
-        end = parts[i] or ("HEAD" if len(parts) > 1 else "")
-        rc, sha, _err = git_try(repo, "rev-parse", "--verify", "--quiet", f"{end}^{{commit}}")
-        if rc != 0:
-            return None
-        parts[i] = sha
+    ends = [end or ("HEAD" if len(parts) > 1 else "") for end in parts[::2]]
+    names = list(dict.fromkeys(ends))
+    rc, out, _err = git_try(repo, "rev-parse", *[f"{name}^{{commit}}" for name in names])
+    shas = out.split()
+    if rc != 0 or len(shas) != len(names) or not all(re.fullmatch(r"[0-9a-f]{40,64}", sha) for sha in shas):
+        return None
+    named = dict(zip(names, shas))
+    parts[::2] = [named[end] for end in ends]
     return "".join(parts)
 
 
@@ -2939,7 +2944,8 @@ def cmd_stop(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str, str
     pinned = pin_range(repo, rev_range) or rev_range  # one snapshot for the three reads; other forms git takes pass as given
     rc, out, _err = git_try(repo, "rev-list", "--no-merges", f"--since={since}", pinned)
     if rc != 0:
-        _say_failure(f"[doctrine-outbox] stop: the trailer check did NOT run: git could not read the range {rev_range!r}")
+        _say_failure(f"[doctrine-outbox] stop: the trailer check did NOT run: git could not read the range {rev_range!r}",
+                     wait=False)
         return 0
     # The window picks the commits judged. What the range added is read over the whole range, as pre-push reads it.
     added = range_added_items(repo, pinned)
@@ -5075,31 +5081,50 @@ def _route_say(line: str, stream=None) -> None:
     print(line.encode(encoding, errors="replace").decode(encoding), file=stream)
 
 
-DIAGNOSTIC_MAX_BYTES = 3500  # under the 4096 an unread Windows pipe holds, so one diagnostic never blocks a hook
+DIAGNOSTIC_MAX_BYTES = 3500  # under the 4096 an unread Windows pipe holds, so one diagnostic fits an empty one
+STOP_WRITE_WAIT_S = 2.0      # how long the Stop hook waits for a reader before it gives its diagnostic up
 
 
-def _say_failure(line: str) -> None:
+def _say_failure(line: str, wait: bool = True) -> None:
     """THE one way a diagnostic is written on a failure or cleanup path: to stderr, and a stderr that cannot be written (a closed
     or broken pipe: BrokenPipeError 32, ValueError on a closed file, any OSError) or is missing is ignored, so the write never
     changes the exception or typed outcome it reports, the exit code or stdout.
 
     The bytes go past the stream's buffer, to the raw file: an unsent line left buffered fails the flush at exit (exit 120).
-    Nothing is opened or replaced, so it needs no free descriptor and a later diagnostic tries the same stderr again."""
+    Nothing is opened or replaced, so it needs no free descriptor and a later diagnostic tries the same stderr again.
+
+    `wait=False` is the Stop hook: it waits STOP_WRITE_WAIT_S for a reader, then leaves the write to a daemon thread that
+    the process exit drops. Windows cannot switch a pipe that holds data to nonblocking (WinError 231), hence the thread.
+    Other commands wait as long as the reader takes, so a slow reader loses no refusal."""
     stream = sys.stderr
     if stream is None:  # print(file=None) writes to stdout, which a hook's caller reads as the answer
         return
     try:
-        buffer = getattr(stream, "buffer", None)
-        if buffer is None:  # a text-only stand-in: there is no buffer to go past
-            _route_say(line, stream)
-            return
-        stream.flush()  # what was printed before stays before
-        raw = getattr(buffer, "raw", buffer)  # under -u the buffer already is the raw file
         encoding = getattr(stream, "encoding", None) or "utf-8"
         data = (line + "\n").replace("\n", os.linesep).encode(encoding, errors="replace")
         if len(data) > DIAGNOSTIC_MAX_BYTES:  # keep the start (the code) and the end (git's reason)
             data = (data[:2400].decode(encoding, "ignore") + " [... cut ...] " +
                     data[-900:].decode(encoding, "ignore")).encode(encoding, errors="replace")
+        buffer = getattr(stream, "buffer", None)
+        if buffer is None:  # a text-only stand-in: there is no buffer to go past
+            _route_say(data.decode(encoding, "replace").replace(os.linesep, "\n").rstrip("\n"), stream)
+            return
+        stream.flush()  # what was printed before stays before
+        raw = getattr(buffer, "raw", buffer)  # under -u the buffer already is the raw file
+        if wait:
+            _write_raw(raw, data)
+        else:
+            writer = threading.Thread(target=_write_raw, args=(raw, data), daemon=True)
+            writer.start()
+            writer.join(STOP_WRITE_WAIT_S)
+    except (OSError, ValueError, RuntimeError):  # RuntimeError: no thread can be started, so the line is dropped
+        pass
+
+
+def _write_raw(raw, data: bytes) -> None:
+    """Write all of `data` to the raw file, or as much as it takes. It never raises: on the Stop thread an escaped error
+    would be printed to the same stderr."""
+    try:
         while data:
             sent = raw.write(data)
             if not sent:  # a full nonblocking pipe: the rest of this line is dropped
@@ -5697,13 +5722,13 @@ def main(argv: list[str] | None = None) -> int:
             print(install_pre_push(repo))
             return 0
     except Refusal as e:
-        _say_failure(f"[doctrine-outbox] {e}")                         # a broken stderr never replaces the typed exit code
+        _say_failure(f"[doctrine-outbox] {e}", wait=args.cmd != "stop")  # a broken stderr never replaces the typed exit code
         return 1
     except Unknown as e:
-        _say_failure(f"[doctrine-outbox] UNKNOWN {e}")
+        _say_failure(f"[doctrine-outbox] UNKNOWN {e}", wait=args.cmd != "stop")
         return 2
     except GitError as e:
-        _say_failure(f"[doctrine-outbox] {e}")
+        _say_failure(f"[doctrine-outbox] {e}", wait=args.cmd != "stop")
         return 2
     print(f"[doctrine-outbox] unknown command {args.cmd}", file=sys.stderr)
     return 2

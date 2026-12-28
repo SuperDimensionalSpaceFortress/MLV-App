@@ -1309,6 +1309,113 @@ def test_stop_ends_before_its_long_unchecked_range_line_is_read(tmp_path, char, 
     assert len(err) <= 4096 and len(err.decode("utf-8").splitlines()) == 1 and b"did NOT run" in err, (len(err), err[:200])
 
 
+@pytest.mark.parametrize("moves_after", range(12))
+@pytest.mark.parametrize("check", ["stop", "check-commits"])
+def test_a_tip_that_moves_between_two_reads_of_an_empty_range_judges_nothing(tmp_path, monkeypatch, capsys, check, moves_after):
+    """`HEAD..HEAD` is empty at every instant, so both ends have to come from one look at HEAD."""
+    src, _ = _range_repo(tmp_path)
+    old = git(src, "rev-parse", "HEAD")
+    new = _commit(src, {"agents/a.md": "a\n"}, "no trailer")
+    git(src, "reset", "-q", "--hard", old)
+    real, calls = ob._run_git, []
+
+    def run_then_move(*args, **kwargs):
+        done = real(*args, **kwargs)
+        calls.append(args)
+        if len(calls) == moves_after:
+            git(src, "reset", "-q", "--hard", new)
+        return done
+
+    monkeypatch.setattr(ob, "_run_git", run_then_move)
+    if check == "stop":
+        assert _stop_output(src, "HEAD..HEAD", monkeypatch, capsys) == ""
+    else:
+        assert ob.check_commits(src, "HEAD..HEAD", []) == {}
+
+
+@pytest.mark.parametrize("variable", ["GIT_ICASE_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_LITERAL_PATHSPECS"])
+def test_an_inherited_pathspec_mode_does_not_reach_the_tools_git_reads(tmp_path, monkeypatch, variable):
+    """With GIT_ICASE_PATHSPECS a card that differs only in case answered for the cited one."""
+    src, _ = _range_repo(tmp_path)
+    added = _commit(src, {"doctrine-outbox/20260929-Side-item.md": "other\n"}, "a name that differs in case")
+    monkeypatch.setenv(variable, "1")
+    assert variable not in ob._git_env()
+    assert not ob.added_in_range_from(src, added, SIDE_ITEM, {added})
+
+
+@pytest.mark.skipif(os.name == "nt" and sys.version_info < (3, 12), reason="os.set_blocking takes a pipe on Windows from 3.12")
+@pytest.mark.parametrize("prefill", [0, 1000, 3000, None], ids=["empty", "1000", "3000", "full"])
+@pytest.mark.parametrize("fault,code", [("first-read", 0), ("later-read", 2)])
+def test_stop_ends_whatever_an_unread_stderr_pipe_already_holds(tmp_path, fault, code, prefill):
+    src, base = _range_repo(tmp_path)
+    _commit(src, {"agents/a.md": "a\n"}, "no trailer")
+    ref = "x" * 12000 if fault == "first-read" else base
+    reader, writer = os.pipe()
+    proc = None
+    try:
+        os.set_blocking(writer, False)
+        held = 0
+        for size in (512, 1):
+            while prefill is None or held < prefill:
+                try:
+                    sent = os.write(writer, b"x" * (size if prefill is None else min(size, prefill - held)))
+                except BlockingIOError:
+                    break
+                if not sent:
+                    break
+                held += sent
+        os.set_blocking(writer, True)
+        proc = subprocess.Popen([sys.executable, "-c", _FAILING_CHILD, str(REPO_ROOT / "tools" / "coordination" / "doctrine_outbox.py"),
+                                 fault, "works", "stop", str(src), "--ref", ref], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=writer)
+        assert proc.wait(timeout=60) == code
+        assert proc.stdout.read() == b""
+    finally:
+        if proc is not None:
+            proc.kill()
+            proc.wait()
+            proc.stdout.close()
+        os.close(reader)
+        os.close(writer)
+
+
+@pytest.mark.parametrize("bound", [0.0, 0.001, 0.01, 0.05, 0.25])
+@pytest.mark.parametrize("reader", ["reading", "never"])
+def test_the_stop_write_gives_an_unread_stream_up_at_its_bound(monkeypatch, bound, reader):
+    """The raw write blocks until the reader is there. With no reader the call still returns, with the write unfinished;
+    with one the whole line arrives. The events stand in for the reader, so no assertion reads a clock."""
+    threading = __import__("threading")
+    release, done = threading.Event(), threading.Event()
+    got = []
+
+    class Raw:
+        def write(self, data):
+            release.wait(30)
+            got.append(bytes(data))
+            done.set()
+            return len(data)
+
+    stream = type("S", (), {"encoding": "utf-8", "flush": lambda self: None, "buffer": type("B", (), {"raw": Raw()})()})()
+    monkeypatch.setattr(ob.sys, "stderr", stream)
+    monkeypatch.setattr(ob, "STOP_WRITE_WAIT_S", bound)
+    if reader == "reading":
+        release.set()
+    try:
+        ob._say_failure("one line", wait=False)
+        if reader == "never":
+            assert got == [] and not done.is_set()
+    finally:
+        release.set()
+    assert done.wait(30) and got == [f"one line{os.linesep}".encode("utf-8")]
+
+
+def test_a_text_only_stderr_gets_the_bounded_line_too(monkeypatch):
+    stream = __import__("io").StringIO()
+    monkeypatch.setattr(ob.sys, "stderr", stream)
+    ob._say_failure("x" * 12000)
+    assert len(stream.getvalue()) <= ob.DIAGNOSTIC_MAX_BYTES and "[... cut ...]" in stream.getvalue()
+
+
 @pytest.mark.parametrize("renames", [None, "true", "copies", "false"])
 def test_a_card_renamed_inside_the_outbox_in_range_is_added_under_its_new_name(tmp_path, monkeypatch, capsys, renames):
     """With `diff.renames` on, the range scan read the rename as R and `--diff-filter=A` dropped the new name."""
