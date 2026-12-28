@@ -39,6 +39,7 @@ extern "C" {
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <random>
 #include <set>
 #include <string>
@@ -1583,30 +1584,118 @@ TEST(UpstreamSyncHardening, DamagedClipWithoutAnEmptyFileKeepsItsLimitForEachGap
         if (numbers[index] != index) ASSERT_EQ(index, numbers[index]);
 }
 
+/* Round r7: the time of a lost frame lies between the frames around its hole, when those are in rising order themselves. So the
+ * index, which is sorted by time, is in frame order. The first run that the walk found gives the time inside that limit, and
+ * alone when the frames around the hole are not in rising order. */
+TEST(UpstreamSyncHardening, LostFrameNeverLandsBehindTheFrameThatFollowsIt)
+{
+    struct DiskFrame { uint32_t number; uint64_t time; bool damageBefore = false; bool retagged = false; };
+    struct Row { const char * name; std::vector<DiskFrame> main; std::vector<DiskFrame> last; std::vector<TimedFrame> index; };
+    const std::vector<Row> rows = {
+        { "two runs, the second reaches behind the next frame",
+          { { 0, 2000 }, { 4, 162000, true }, { 1, 72000 }, { 5, 268000, true } }, {},
+          { { 0, 2000 }, { 1, 72000 }, { 2, 82000 }, { 3, 122000 }, { 4, 162000 }, { 5, 268000 } } },
+        { "two runs, the first reaches before the frame before",
+          { { 0, 2000 }, { 4, 162000, true }, { 1, 100000 }, { 5, 268000, true } }, {},
+          { { 0, 2000 }, { 1, 100000 }, { 2, 100000 }, { 3, 122000 }, { 4, 162000 }, { 5, 268000 } } },
+        { "a lost start and a run",
+          { { 3, 122000, true }, { 1, 80000 }, { 5, 280000, true } }, {},
+          { { 0, 2000 }, { 1, 80000 }, { 2, 82000 }, { 3, 122000 }, { 4, 230000 }, { 5, 280000 } } },
+        { "a lost start behind the first frame",
+          { { 3, 122000, true }, { 1, 1000 } }, {}, { { 0, 1000 }, { 1, 1000 }, { 2, 82000 }, { 3, 122000 } } },
+        { "a lost start with no room for its times",
+          { { 3, 1, true } }, {}, { { 0, 0 }, { 1, 1 }, { 2, 1 }, { 3, 1 } } },
+        { "a run and a retagged last frame",
+          { { 0, 2000 }, { 4, 162000, true }, { 1, 72000 }, { 5, 260000, false, true } }, {},
+          { { 0, 2000 }, { 1, 72000 }, { 2, 82000 }, { 3, 122000 }, { 4, 162000 }, { 5, 260000 } } },
+        { "a retagged last frame, its run begins before the highest frame",
+          { { 0, 2000 }, { 1, 42000 }, { 2, 82000 }, { 4, 230000 }, { 3, 122000 }, { 6, 242000, false, true } }, {},
+          { { 0, 2000 }, { 1, 42000 }, { 2, 82000 }, { 3, 122000 }, { 4, 230000 }, { 5, 230000 }, { 6, 242000 } } },
+        { "no damage, the frames of the empty file",
+          { { 0, 2000 }, { 1, 42000 } }, { { 4, 202000 } },
+          { { 0, 2000 }, { 1, 42000 }, { 2, 95333 }, { 3, 148666 }, { 4, 202000 } } },
+        { "a limit: frame 1 is later than frame 4, the first run gives the times",
+          { { 0, 2000 }, { 4, 162000, true }, { 1, 170000 }, { 5, 330000, true } }, {},
+          { { 0, 2000 }, { 2, 82000 }, { 3, 122000 }, { 4, 162000 }, { 1, 170000 }, { 5, 330000 } } },
+        { "a limit: frame 1 has the time of frame 4, the first run gives the times",
+          { { 0, 2000 }, { 4, 162000, true }, { 1, 162000 }, { 5, 322000, true } }, {},
+          { { 0, 2000 }, { 2, 82000 }, { 3, 122000 }, { 1, 162000 }, { 4, 162000 }, { 5, 322000 } } } };
+    const QByteArray payload(static_cast<int>(kSyntheticPackedSize), '\x00');
+    const auto blocksOf = [&payload](const std::vector<DiskFrame> & frames) {
+        QByteArray blocks;
+        for (const DiskFrame & frame : frames)
+        {
+            QByteArray block = syntheticVidfBlock(payload, frame.number, frame.time);
+            if (frame.retagged) block.replace(0, 4, "VIDX");
+            blocks += (frame.damageBefore ? kDamage : QByteArray()) + block;
+        }
+        return blocks;
+    };
+    const auto listedTimes = [](const std::vector<TimedFrame> & index) {
+        std::string text;
+        for (const TimedFrame & entry : index) text += std::to_string(entry.number) + "@" + std::to_string(entry.time) + " ";
+        return text;
+    };
+    int wrong = 0;
+    for (const Row & row : rows)
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        ASSERT_TRUE(writeDamagedClip(dir, blocksOf(row.main)));
+        ASSERT_TRUE(writeSyntheticClip(sequenceFilePath(dir, 0), QByteArray()));
+        if (!row.last.empty())
+            ASSERT_TRUE(writeSyntheticClip(sequenceFilePath(dir, 1), syntheticMlviBlock(MLV_VIDEO_CLASS_RAW, 1) + blocksOf(row.last)));
+        SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+        ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+        std::vector<TimedFrame> index;
+        for (uint64_t f = 0; f < clip.video()->frames; ++f)
+            index.push_back({ clip.video()->video_index[f].frame_number, clip.video()->video_index[f].frame_time });
+        if (listedTimes(index) == listedTimes(row.index)) continue;
+        ++wrong;
+        std::fprintf(stderr, "%s:\n  expected %s\n  actual   %s\n", row.name, listedTimes(row.index).c_str(), listedTimes(index).c_str());
+    }
+    ASSERT_EQ(0, wrong);
+}
+
 /* Made-up clips with an empty file, damage, lost frames (also many in one gap), neighbours swapped on disk and a retagged last
- * frame, against an oracle in set arithmetic: which numbers the index holds, and that no more entries are made than it holds. */
+ * frame, against an oracle in set arithmetic: which numbers the index holds, and that no more entries are made than it holds.
+ * Round r7: the frame times are uneven, within what the walk accepts, and the times of the lost frames are checked too. The
+ * rounds from 48 on have short clips with much disorder and mostly an empty last file, so that runs overlap. */
 TEST(UpstreamSyncHardening, GeneratedDamagedClipsMakeOnlyThePlaceholdersThatTheyKeep)
 {
     const uint64_t kLimit = 65536u;
-    struct DiskFrame { uint32_t number; bool damaged; };
+    struct DiskFrame { uint32_t number; bool damaged; uint64_t time; };
     std::mt19937 random(65536u);
+    std::mt19937 clock(1206u);   /* the times have their own numbers, so the clips stay as they were */
     int wrong_index = 0;
     int wrong_made = 0;
+    int wrong_times = 0;
     int left_out = 0;
     int with_runs = 0;
-    for (int round = 0; round < 48; ++round)
+    int in_frame_order = 0;    /* clips whose frames all have rising times */
+    int rising_holes = 0;
+    int overlapped_holes = 0;  /* rising holes with a lost frame that two runs hold */
+    int other_holes = 0;
+    for (int round = 0; round < 112; ++round)
     {
+        const bool tangled = round >= 48;
         std::vector<DiskFrame> frames;
         uint32_t number = random() % 3u;
         const std::size_t count = 3u + random() % 7u;
         for (std::size_t f = 0; f < count; ++f)
         {
-            frames.push_back({ number, false });
+            frames.push_back({ number, false, 0 });
+            if (tangled)
+            {
+                number += 1u + random() % 3u;
+                continue;
+            }
             number += 1u + (random() % 3u == 0u ? random() % 5u : 0u);
             if (random() % 3u == 0u) number += 20000u + random() % 30000u;
         }
-        for (std::size_t f = 0; f + 1u < count; ++f)
-            if (random() % 5u == 0u) std::swap(frames[f], frames[f + 1u]);
+        for (int pass = 0; pass < (tangled ? 3 : 1); ++pass)
+            for (std::size_t f = 0; f + 1u < count; ++f)
+                if (random() % (tangled ? 2u : 5u) == 0u) std::swap(frames[f], frames[f + 1u]);
         for (std::size_t f = 0; f < count; ++f)   /* a frame between two damages is read only when it continues the clip */
             frames[f].damaged = random() % 2u == 0u && (f == 0 || !frames[f - 1u].damaged);
         std::vector<std::vector<DiskFrame>> files(1);
@@ -1615,62 +1704,123 @@ TEST(UpstreamSyncHardening, GeneratedDamagedClipsMakeOnlyThePlaceholdersThatThey
             if (random() % 4u == 0u) files.emplace_back();
             files.back().push_back(frame);
         }
-        const std::size_t first_empty = 1u + random() % files.size();
+        const std::size_t first_empty = tangled && random() % 4u != 0u ? files.size() : 1u + random() % files.size();
         files.insert(files.begin() + static_cast<std::ptrdiff_t>(first_empty), std::vector<DiskFrame>());
+        const std::size_t last_file = files.size() - (files.back().empty() ? 2u : 1u);   /* the last one with frames */
         const DiskFrame last = frames.back();
-        const uint32_t retag = !last.damaged && !files.back().empty() && random() % 2u == 0u
+        const uint32_t retag = !last.damaged && (tangled || !files.back().empty()) && random() % 2u == 0u
             ? last.number + 1u + random() % (random() % 2u ? 4u : 65537u) : 0u;   /* 0 = none */
 
-        /* the runs that the walk finds */
-        std::set<uint32_t> found;
-        const auto find = [&found](uint32_t from, uint32_t to) { for (uint32_t n = from; n < to; ++n) found.insert(found.end(), n); };
+        /* The times. A frame behind damage comes 76 to 124 percent of the even time after the one before it on disk (the walk
+         * accepts 75 to 125). Any other frame lies up to one frame off its even place, or 2.5 frames in a tangled clip. */
+        const auto after_damage = [&clock](uint64_t from, uint64_t numbers) {
+            return from + numbers * kFramePeriodUs * (76u + clock() % 49u) / 100u;
+        };
+        frames[0].time = clock() % 4u ? sequenceFrameTime(frames[0].number) + clock() % 40000u : clock() % 60000u;
+        for (std::size_t f = 1; f < count; ++f)
+        {
+            const DiskFrame & before = frames[f - 1u];
+            const int64_t numbers = static_cast<int64_t>(frames[f].number) - before.number;
+            const int64_t even = static_cast<int64_t>(before.time) + numbers * static_cast<int64_t>(kFramePeriodUs)
+                + static_cast<int64_t>(clock() % (tangled ? 200001u : 80001u)) - (tangled ? 100000 : 40000);
+            frames[f].time = frames[f].damaged && numbers > 0 ? after_damage(before.time, static_cast<uint64_t>(numbers))
+                                                              : static_cast<uint64_t>(std::max<int64_t>(even, 0));
+        }
+        const uint64_t retag_time = retag ? after_damage(frames.back().time, retag - last.number) : 0;
+        std::size_t place = 0;
+        for (auto & file : files)
+            for (DiskFrame & frame : file) frame.time = frames[place++].time;
+
+        /* The runs that the walk finds, and the time that each gives a lost frame. The first run on disk decides. */
+        std::map<uint32_t, uint64_t> found;
+        std::set<uint32_t> found_twice;
+        const auto find = [&](uint32_t lost, uint64_t time) {
+            const auto next = found.lower_bound(lost);
+            if (next != found.end() && next->first == lost) found_twice.insert(lost);
+            else found.emplace_hint(next, lost, time);
+        };
         for (std::size_t f = 0; f < count; ++f)
         {
             if (!frames[f].damaged) continue;
-            if (f == 0) { if (frames[f].number <= 256u) find(0, frames[f].number); }
-            else if (frames[f].number > frames[f - 1u].number + 1u
-                     && frames[f].number - frames[f - 1u].number - 1u <= kLimit) find(frames[f - 1u].number + 1u, frames[f].number);
+            if (f == 0)
+            {
+                for (uint32_t n = 0; frames[f].number <= 256u && n < frames[f].number; ++n)
+                {
+                    const uint64_t back = (frames[f].number - n) * kFramePeriodUs;
+                    find(n, frames[f].time > back ? frames[f].time - back : n);
+                }
+                continue;
+            }
+            const DiskFrame & before = frames[f - 1u];
+            if (frames[f].number <= before.number || frames[f].number - before.number - 1u > kLimit) continue;
+            for (uint32_t n = before.number + 1u; n < frames[f].number; ++n)
+                find(n, before.time + (frames[f].time - before.time) * (n - before.number) / (frames[f].number - before.number));
         }
-        if (retag) find(last.number + 1u, retag + 1u);
+        for (uint32_t n = last.number + 1u; n <= retag; ++n)
+            find(n, frames.back().time + (retag_time - frames.back().time) * (n - last.number) / (retag - last.number));
         with_runs += found.empty() ? 0 : 1;
 
         /* the index: hole by hole from the lowest frame up, whole or not at all, one limit */
-        std::set<uint32_t> held;
+        std::map<uint32_t, uint64_t> held;   /* number and time */
         bool before = false;
         bool after = false;
         uint32_t top = 0;
         for (std::size_t file = 0; file < files.size(); ++file)
             for (const DiskFrame & frame : files[file])
             {
-                held.insert(frame.number);
+                held[frame.number] = frame.time;
                 if (file < first_empty) before = true;
                 else { after = true; top = std::max(top, frame.number); }
             }
-        std::set<uint32_t> expected = held;
+        /* A hole: the lost frames that get a place, and the times between which they lie when `rising`. */
+        struct Hole { std::vector<uint32_t> numbers; bool rising; uint64_t earliest; uint64_t latest; };
+        std::vector<Hole> holes;
+        std::set<uint32_t> expected;
+        for (const auto & frame : held) expected.insert(frame.first);
         uint64_t budget = kLimit;
         const auto keep = [&](const std::vector<uint32_t> & numbers) {
             if (numbers.size() > budget) { ++left_out; return false; }
             budget -= numbers.size();
             expected.insert(numbers.begin(), numbers.end());
+            holes.back().numbers = numbers;
             return !numbers.empty();
         };
+        const auto found_in = [&found](uint32_t from, uint64_t to) {
+            std::vector<uint32_t> numbers;
+            for (auto n = found.lower_bound(from); n != found.end() && n->first < to; ++n) numbers.push_back(n->first);
+            return numbers;
+        };
         uint32_t low = 0;
-        for (const uint32_t high : held)
+        uint64_t low_time = 0;   /* the time of the frame before the hole */
+        bool all_rising = true;
+        for (const auto & frame : held)
         {
+            const uint32_t high = frame.first;
+            const bool first = high == held.begin()->first;
+            const bool rising = first || frame.second > low_time;
+            all_rising = all_rising && rising;
+            holes.push_back({ {}, rising, low_time, frame.second });
             std::vector<uint32_t> all;
-            if (after && high <= top && (low > 0 || high == 0 || !before)) for (uint32_t n = low; n < high; ++n) all.push_back(n);
-            if (!keep(all)) keep(std::vector<uint32_t>(found.lower_bound(low), found.lower_bound(high)));
+            if (after && high <= top && (first ? !before : rising)) for (uint32_t n = low; n < high; ++n) all.push_back(n);
+            if (!keep(all) && keep(found_in(low, high)) && rising)
+                overlapped_holes += std::any_of(holes.back().numbers.begin(), holes.back().numbers.end(),
+                                                [&found_twice](uint32_t n) { return found_twice.count(n) != 0; }) ? 1 : 0;
             low = high + 1u;
+            low_time = frame.second;
         }
-        keep(std::vector<uint32_t>(found.lower_bound(low), found.end()));
+        holes.push_back({ {}, true, low_time, UINT64_MAX });
+        keep(found_in(low, UINT64_MAX));
+        in_frame_order += all_rising ? 1 : 0;
 
         QTemporaryDir dir;
         ASSERT_TRUE(dir.isValid());
         for (std::size_t file = 0; file < files.size(); ++file)
         {
             QByteArray blocks;
-            for (const DiskFrame & frame : files[file]) blocks += (frame.damaged ? kDamage : QByteArray()) + numberedFrame(frame.number);
-            if (retag && file + 1u == files.size()) blocks += numberedFrame(retag).replace(0, 4, "VIDX");
+            const QByteArray payload(static_cast<int>(kSyntheticPackedSize), '\x00');
+            for (const DiskFrame & frame : files[file])
+                blocks += (frame.damaged ? kDamage : QByteArray()) + syntheticVidfBlock(payload, frame.number, frame.time);
+            if (retag && file == last_file) blocks += syntheticVidfBlock(payload, retag, retag_time).replace(0, 4, "VIDX");
             if (file == 0) ASSERT_TRUE(writeDamagedClip(dir, blocks));
             else ASSERT_TRUE(writeSyntheticClip(sequenceFilePath(dir, static_cast<int>(file) - 1),
                                                 files[file].empty() ? QByteArray() : syntheticMlviBlock(MLV_VIDEO_CLASS_RAW, 1) + blocks));
@@ -1680,28 +1830,58 @@ TEST(UpstreamSyncHardening, GeneratedDamagedClipsMakeOnlyThePlaceholdersThatThey
         const int made = static_cast<int>(mlvTakePlaceholdersMadeForTesting());
         ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
         int placeholders = -1;
-        const std::vector<uint32_t> actual = indexedNumbers(clip, &placeholders);
+        std::vector<uint32_t> actual = indexedNumbers(clip, &placeholders);
+        std::map<uint32_t, uint64_t> times;
+        for (std::size_t f = 0; f < actual.size(); ++f) times[actual[f]] = clip.video()->video_index[f].frame_time;
         const int wanted = static_cast<int>(expected.size() - held.size());
-        const bool index_ok = placeholders == wanted && actual == std::vector<uint32_t>(expected.begin(), expected.end());
+        const std::vector<uint32_t> in_order(expected.begin(), expected.end());
+        /* With rising frames the index is in frame order. Else only which numbers it holds is compared here. */
+        if (!all_rising) std::sort(actual.begin(), actual.end());
+        const bool index_ok = placeholders == wanted && actual == in_order;
+        std::string late;   /* the first lost frame of the clip that has a wrong time */
+        for (const Hole & hole : holes)
+        {
+            if (hole.numbers.empty()) continue;
+            ++(hole.rising ? rising_holes : other_holes);
+            uint64_t earliest = hole.earliest;
+            for (const uint32_t n : hole.numbers)
+            {
+                const auto entry = times.find(n);
+                if (entry == times.end()) break;   /* a wrong index, counted above */
+                const uint64_t time = entry->second;
+                const bool ok = hole.rising ? time >= earliest && time <= hole.latest : time == found.at(n);
+                if (!ok && late.empty())
+                    late = ", WRONG TIME " + std::to_string(n) + "@" + std::to_string(time) + " in a hole from "
+                        + std::to_string(hole.earliest) + " to " + std::to_string(hole.latest);
+                earliest = time;
+            }
+        }
         wrong_index += index_ok ? 0 : 1;
         wrong_made += made == wanted ? 0 : 1;
-        if (index_ok && made == wanted) continue;
+        wrong_times += late.empty() ? 0 : 1;
+        if (index_ok && made == wanted && late.empty()) continue;
         std::string disk;
         for (const auto & file : files)
         {
             disk += "{ ";
-            for (const DiskFrame & frame : file) disk += (frame.damaged ? "! " : "") + std::to_string(frame.number) + " ";
+            for (const DiskFrame & frame : file)
+                disk += (frame.damaged ? "! " : "") + std::to_string(frame.number) + "@" + std::to_string(frame.time) + " ";
             disk += "} ";
         }
-        std::fprintf(stderr, "round %d on disk %sretagged %u: %d made, %d kept, expected %d%s\n", round, disk.c_str(), retag, made,
-                     placeholders, wanted, index_ok ? "" : ", WRONG INDEX");
+        std::fprintf(stderr, "round %d on disk %sretagged %u: %d made, %d kept, expected %d%s%s\n", round, disk.c_str(), retag, made,
+                     placeholders, wanted, index_ok ? "" : ", WRONG INDEX", late.c_str());
     }
-    std::fprintf(stderr, "clips with runs: %d, runs left out: %d, wrong index: %d, wrong count made: %d\n", with_runs, left_out,
-                 wrong_index, wrong_made);
+    std::fprintf(stderr, "clips with runs: %d, runs left out: %d, clips in frame order: %d, holes: %d rising (%d with two runs), %d other\n",
+                 with_runs, left_out, in_frame_order, rising_holes, overlapped_holes, other_holes);
+    std::fprintf(stderr, "wrong index: %d, wrong count made: %d, clips with a wrong time: %d\n", wrong_index, wrong_made, wrong_times);
     ASSERT_TRUE(with_runs > 16);
     ASSERT_TRUE(left_out > 4);
+    ASSERT_TRUE(in_frame_order > 16);
+    ASSERT_TRUE(overlapped_holes > 8);
+    ASSERT_TRUE(other_holes > 4);
     ASSERT_EQ(0, wrong_index);
     ASSERT_EQ(0, wrong_made);
+    ASSERT_EQ(0, wrong_times);
 }
 
 /* Round r3, point 5: no memory for the sort. The object still knows every file, so freeing it closes the last one too. */
