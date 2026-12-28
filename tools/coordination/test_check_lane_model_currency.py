@@ -4,9 +4,11 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1429,13 +1431,15 @@ class CacheTests(CurrencyFixture):
         self.addCleanup(shutil.rmtree, str(self.aux), True)
         self.cache = self.aux / "currency.cache"
 
-    def cli(self, *args, spy=None):
-        """-> (exit code, stdout, names of the run dirs whose receipt was opened)."""
+    def cli(self, *args, spy=None, deny=None):
+        """-> (exit code, stdout, names of the run dirs whose receipt was opened); `deny` refuses that dir's receipt."""
         opened, real_open, real_evaluate = [], open, check.evaluate
 
         def counting_open(path, *a, **k):
-            if str(path).endswith(".receipt.json"):
+            if str(path).endswith(".receipt.json") and a[:1] != ("rb",):     # "rb" is the cache guard, not a read
                 opened.append(Path(path).parent.name)
+                if deny == opened[-1]:
+                    raise PermissionError("data access denied")
                 if spy:
                     spy(len(opened))
             return real_open(path, *a, **k)
@@ -1562,6 +1566,7 @@ class CacheTests(CurrencyFixture):
             "another tool's json": b'{"version": 1, "entries": {}}',
             "payload edited": header + b"\n" + payload.replace(b'"high"', b'"low"'),
         }
+        spoiled["zeros after a crash"] = b"\0" * 64
         for label, blob in spoiled.items():
             with self.subTest(label):
                 self.assertNotEqual(blob, good)
@@ -1569,7 +1574,94 @@ class CacheTests(CurrencyFixture):
                 code, out, opened = self.cached("--json")
                 self.assertEqual(opened, every)
                 self.assertEqual((code, out), self.cli("--json")[:2])
-                self.assertEqual(self.cached()[2], running)
+                if label in ("noise", "another tool's json"):    # not a cache: never written over
+                    self.assertEqual(self.cache.read_bytes(), blob)
+                    self.assertEqual(self.cached()[2], every)
+                else:
+                    self.assertEqual(self.cached()[2], running)
+
+    # --- adversary pass 1 (sol, head 01564223): A1-A6 --------------------------------------------------------------
+    def test_a1_a_rewrite_that_puts_the_old_modification_time_back_is_still_read(self):
+        self.put("fin", startedUtc=_ts(10))
+        path = self.put("two", effort="high")
+        for body in (dict(effort="slow"), dict(state="running", effort="high")):
+            with self.subTest(body=body):
+                self.put("two", effort="high")
+                self.cached()
+                before = path.stat()
+                time.sleep(0.05)                                    # past one tick of the file system clock
+                self.put("two", **body)
+                text = path.read_text(encoding="utf-8")
+                path.write_text(text + " " * (before.st_size - len(text)), encoding="utf-8")
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                self.assertEqual((path.stat().st_size, path.stat().st_mtime_ns), (before.st_size, before.st_mtime_ns))
+                self.assertEqual(self.assert_same_as_without(), ["two"])
+
+    def test_a2_a_permission_change_sends_the_cached_receipt_back_to_the_disk(self):
+        path = self.put("one")
+        self.cached()
+        time.sleep(0.05)
+        os.chmod(path, stat.S_IREAD)                                # size and modification time stay
+        self.addCleanup(os.chmod, path, stat.S_IWRITE | stat.S_IREAD)
+        code, out, opened = self.cached("--json", deny="one")
+        self.assertEqual(opened, ["one"])
+        self.assertEqual((code, out), self.cli("--json", deny="one")[:2])
+        self.assertEqual(json.loads(out)["unreadableReceipts"], 1)
+
+    def test_a3_a_cache_path_that_is_not_a_cache_is_never_written_over(self):
+        self.put("a")
+        receipt = self.put("b", effort="slow")
+        notes = self.aux / "notes.txt"
+        notes.write_text("keep me", encoding="utf-8")
+        new_name = self.runs / "a" / "new-001.receipt.json"
+        for target in (receipt, notes, new_name):
+            with self.subTest(target=target.name):
+                before = target.read_bytes() if target.exists() else None
+                self.assert_same_as_without(target)
+                self.assert_same_as_without(target)
+                self.assertEqual(target.read_bytes() if target.exists() else None, before)
+
+    def test_a4_a_cache_value_that_is_not_a_string_or_null_is_a_miss(self):
+        self.put("one")
+        self.cached()
+        payload = self.cache.read_bytes().partition(b"\n")[2]
+        for old, new in ((b'"high"', b'["high"]'), (b'"complete"', b'"running"')):
+            with self.subTest(new=new):
+                edited = payload.replace(old, new)
+                self.assertNotEqual(edited, payload)
+                self.cache.write_bytes(check.cache_header(edited) + b"\n" + edited)
+                self.assertEqual(self.assert_same_as_without(), ["one"])
+
+    def test_a5_a_slower_run_does_not_drop_what_a_faster_one_cached(self):
+        self.put("a")
+        real_open, inner = open, []
+
+        def open_and_let_another_run_in(path, *a, **k):
+            if str(path).endswith(".receipt.json") and not inner:
+                inner.append(True)
+                self.put("b")                                        # listed by the second run only
+                check.load_receipts(str(self.runs), str(self.cache))
+            return real_open(path, *a, **k)
+
+        with mock.patch.object(check, "open", open_and_let_another_run_in, create=True):
+            check.load_receipts(str(self.runs), str(self.cache))
+        self.assertEqual(self.cached()[2], [])
+
+    def test_a6_interrupted_writes_leave_at_most_one_temporary_file_and_the_next_write_takes_it(self):
+        self.put("one")
+        with mock.patch.object(check.os, "replace", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.cached()
+        self.assertEqual(list(self.aux.iterdir()), [])
+        for _ in range(2):                                           # a hard kill: neither rename nor clean-up runs
+            with mock.patch.object(check.os, "replace"), mock.patch.object(check.os, "remove"):
+                self.cached()
+        self.assertEqual(len(list(self.aux.iterdir())), 1)
+        leftover = next(self.aux.iterdir())
+        leftover.write_bytes(leftover.read_bytes()[:17])
+        self.cached()
+        self.assertEqual([p.name for p in self.aux.iterdir()], [self.cache.name])
+        self.assertEqual(self.cached()[2], [])
 
     def test_a_whole_cache_with_a_foreign_shape_inside_is_a_full_read(self):
         every, _ = self.mixed_tree()

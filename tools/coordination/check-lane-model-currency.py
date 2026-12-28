@@ -112,15 +112,17 @@ unreadable. The `role` string value in $LANES is not judged: a guardrail test pi
 legacy receipt label, not routing authority.
 
 --cache FILE (HUB-METER-LANE-MODEL-CURRENCY-20261228) changes the time a run takes, never what it prints: a receipt
-that is not running is opened only when it is new or its size or modification time changed. Every receipt is still
-listed and stat'ed, running receipts are always read, and a receipt that is gone leaves the cache. A cache that cannot
-be read (missing, damaged, another version) means a full read; one that cannot be written stays as it was.
+that is not running is opened only when it is new or its size, modification time or change time differs. Every
+receipt is still listed and stat'ed, running receipts are always read, and a receipt that is gone leaves the cache. A
+cache that cannot be read (missing, damaged, another version) means a full read; one that cannot be written stays as
+it was, and FILE is written over only when it is absent or already a cache.
 
 Usage: python check-lane-model-currency.py [--runs-dir DIR] [--since-hours N] [--newest FAMILY=ID]... [--json]
                                            [--cache FILE]
        python check-lane-model-currency.py --posture [--repo-root DIR]
 """
 import argparse
+import ctypes
 import datetime
 import decimal
 import fractions
@@ -159,6 +161,17 @@ CACHE_MAGIC = "lane-model-currency-cache 1"
 # What --cache keeps of a receipt that is not running: every key the check reads from such a receipt.
 CACHE_FIELDS = ("lane", "startedUtc", "state", "effort", "resolvedModel")
 CACHE_CHECKPOINT = 2000             # newly read receipts between two writes of a cache that is still filling
+CACHE_PREFIX = b"lane-model-currency-cache "        # how a cache of any version starts
+_KERNEL32 = None
+if os.name == "nt":
+    from ctypes import wintypes
+
+    _KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _KERNEL32.CreateFileW.restype = wintypes.HANDLE
+    _KERNEL32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                      wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    _KERNEL32.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    _KERNEL32.CloseHandle.argtypes = [wintypes.HANDLE]
 TIERING_REL = "agents/orchestration-tiering.md"
 INVOKE_LANE_REL = "tools/coordination/Invoke-Lane.ps1"
 ASTRA_ROW_MARKERS = ("optional", "never a default", "never a gate", "astra: diversity")
@@ -318,8 +331,54 @@ def cache_header(payload):
     return ("%s %s %s" % (CACHE_MAGIC, ",".join(CACHE_FIELDS), hashlib.sha256(payload).hexdigest())).encode("ascii")
 
 
+def change_time(path, info):
+    """The file's change time: it moves on every write and every change of the timestamps or permissions, and putting
+    an old modification time back moves it too. os.stat does not give it on Windows, so ask the handle there."""
+    if _KERNEL32 is None:
+        return info.st_ctime_ns
+    # FILE_READ_ATTRIBUTES, share everything, OPEN_EXISTING: no access to the data, so no sharing conflict
+    handle = _KERNEL32.CreateFileW(os.fspath(path), 0x80, 7, None, 3, 0x02000000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        basic = (ctypes.c_longlong * 5)()       # FILE_BASIC_INFO: created, accessed, written, CHANGED, attributes
+        if not _KERNEL32.GetFileInformationByHandleEx(handle, 0, basic, ctypes.sizeof(basic)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return basic[3]
+    finally:
+        _KERNEL32.CloseHandle(handle)
+
+
+def file_stamp(path):
+    """What a cached receipt is bound to, beside its path."""
+    info = os.stat(path)
+    return [info.st_size, info.st_mtime_ns, change_time(path, info)]
+
+
+def usable_entry(entry, stamp):
+    """A cache entry counts only with this stamp, string-or-null values and a state that is not running."""
+    if not (stamp and isinstance(entry, list) and len(entry) == len(stamp) + len(CACHE_FIELDS)):
+        return False
+    values = entry[len(stamp):]
+    return (entry[:len(stamp)] == stamp and all(value is None or isinstance(value, str) for value in values)
+            and values[CACHE_FIELDS.index("state")] != "running")
+
+
+def replaceable(path):
+    """True when writing over `path` can lose nothing: it is absent, or holds a cache of any version or the start of
+    one (a killed write; zero bytes after a crash). Anything else, a receipt named by mistake included, is left."""
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(len(CACHE_PREFIX))
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return CACHE_PREFIX.startswith(head.rstrip(b"\0"))
+
+
 def read_cache(cache_path):
-    """-> {absolute receipt path: [size, mtime_ns, *CACHE_FIELDS]}; {} for anything that is not a whole cache."""
+    """-> {absolute receipt path: [*file_stamp, *CACHE_FIELDS]}; {} for anything that is not a whole cache."""
     try:
         with open(cache_path, "rb") as handle:
             header, _, payload = handle.read().partition(b"\n")
@@ -332,26 +391,43 @@ def read_cache(cache_path):
 
 
 def write_cache(cache_path, entries):
-    """Write beside the cache under a temporary name, then rename. A failure is silent: the cache only saves time."""
+    """Write <cache>.tmp, then rename it over the cache. A failure is silent: the cache only saves time.
+
+    The temporary name is fixed, so a killed run leaves at most one file and the next write takes it over. Two runs
+    writing it at once can spoil it; the digest then makes that cache read as empty."""
+    temp = cache_path + ".tmp"
+    if not (replaceable(cache_path) and replaceable(temp)):
+        return
     payload = json.dumps(entries, separators=(",", ":")).encode("ascii")
-    # Not tempfile.mkstemp: on Windows it can retry for a very long time in a folder that denies the write.
-    temp = "%s.%d.%s.tmp" % (cache_path, os.getpid(), os.urandom(4).hex())
+    renamed = False
     try:
-        with open(temp, "xb") as handle:
+        with open(temp, "wb") as handle:
             handle.write(cache_header(payload) + b"\n" + payload)
         os.replace(temp, cache_path)
+        renamed = True
     except OSError:
-        try:
-            os.remove(temp)
-        except OSError:
-            pass
+        pass
+    finally:                                    # an interrupt too
+        if not renamed:
+            try:
+                os.remove(temp)
+            except OSError:
+                pass
+
+
+def save_cache(cache_path, entries, known):
+    """write_cache, keeping what another run has added to the file since this one read `known` from it."""
+    others = {key: value for key, value in read_cache(cache_path).items() if key not in known}
+    write_cache(cache_path, {**others, **entries})
 
 
 def load_receipts(runs_dir, cache_path=None):
     """-> list of normalized dicts, oldest first. Unreadable receipts are counted, not fatal.
 
-    With `cache_path`, a receipt that is not `running` is opened only when its size or modification time changed."""
+    With `cache_path`, a receipt that is not `running` is opened only when its file_stamp changed."""
     receipts, unreadable = [], 0
+    if cache_path and cache_path.lower().endswith(".receipt.json"):
+        cache_path = None               # a cache under a receipt's name would be listed as a receipt
     known = read_cache(cache_path) if cache_path else {}
     kept, added = {}, 0
     for path in glob.glob(os.path.join(runs_dir, RECEIPT_GLOB)):
@@ -359,14 +435,13 @@ def load_receipts(runs_dir, cache_path=None):
         if cache_path:
             key = os.path.abspath(path)
             try:
-                info = os.stat(path)        # BEFORE the read: a change made during the read shows on the next run
-                stamp = [info.st_size, info.st_mtime_ns]
+                stamp = file_stamp(path)    # BEFORE the read: a change made during the read shows on the next run
             except OSError:
                 pass
             entry = known.get(key)
-            if stamp and isinstance(entry, list) and len(entry) == 2 + len(CACHE_FIELDS) and entry[:2] == stamp:
+            if usable_entry(entry, stamp):
                 kept[key] = entry
-                data = dict(zip(CACHE_FIELDS, entry[2:]))
+                data = dict(zip(CACHE_FIELDS, entry[len(stamp):]))
         if data is None:
             try:
                 with open(path, "r", encoding="utf-8-sig") as handle:
@@ -381,14 +456,14 @@ def load_receipts(runs_dir, cache_path=None):
                 kept[key] = stamp + [value if isinstance(value, str) else None for value in values]
                 added += 1
                 if added % CACHE_CHECKPOINT == 0:       # a run that is killed for time keeps what it has read
-                    write_cache(cache_path, dict(known, **kept))
+                    save_cache(cache_path, {**known, **kept}, known)
         receipt = normalize_receipt(path, data)
         if receipt is None:
             unreadable += 1
         else:
             receipts.append(receipt)
     if cache_path and kept != known:                    # `kept` holds no receipt that is gone
-        write_cache(cache_path, kept)
+        save_cache(cache_path, kept, known)
     receipts.sort(key=lambda r: r["order"])
     return receipts, unreadable
 
