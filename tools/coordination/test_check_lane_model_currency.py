@@ -1419,6 +1419,195 @@ class LoadAndCliTests(CurrencyFixture):
         self.assertIn("STALE-MODEL", result.stdout)
 
 
+class CacheTests(CurrencyFixture):
+    """HUB-METER-LANE-MODEL-CURRENCY-20261228: --cache changes which files are opened, never what is printed. Every
+    run is main() in this process on the fixed clock, so two outputs over one tree can be compared byte for byte."""
+
+    def setUp(self):
+        super().setUp()
+        self.aux = Path(tempfile.mkdtemp(prefix="lane-currency-cache-"))
+        self.addCleanup(shutil.rmtree, str(self.aux), True)
+        self.cache = self.aux / "currency.cache"
+
+    def cli(self, *args, spy=None):
+        """-> (exit code, stdout, names of the run dirs whose receipt was opened)."""
+        opened, real_open, real_evaluate = [], open, check.evaluate
+
+        def counting_open(path, *a, **k):
+            if str(path).endswith(".receipt.json"):
+                opened.append(Path(path).parent.name)
+                if spy:
+                    spy(len(opened))
+            return real_open(path, *a, **k)
+
+        out = io.StringIO()
+        with mock.patch.object(check, "open", counting_open, create=True), \
+                mock.patch.object(check, "evaluate", lambda *a, **k: real_evaluate(*a, now=NOW, **k)), \
+                mock.patch("sys.stdout", out):
+            code = check.main(["--runs-dir", str(self.runs), *args])
+        return code, out.getvalue(), sorted(opened)
+
+    def cached(self, *args, **kwargs):
+        return self.cli("--cache", str(self.cache), *args, **kwargs)
+
+    def assert_same_as_without(self, cache=None):
+        """-> the run dirs the cached --json run opened; table and --json output and exit codes are compared."""
+        cache = str(cache or self.cache)
+        opened = self.cli("--json", "--cache", cache)
+        self.assertEqual(opened[:2], self.cli("--json")[:2])
+        self.assertEqual(self.cli("--cache", cache)[:2], self.cli()[:2])
+        return opened[2]
+
+    def put(self, name, lane="sol", **fields):
+        run = self.runs / name
+        run.mkdir(exist_ok=True)
+        body = dict({"lane": lane, "state": "complete", "effort": "high", "resolvedModel": "gpt-6.1-sol",
+                     "startedUtc": _ts(2)}, **fields)
+        path = run / ("%s-001.receipt.json" % lane)
+        path.write_text(json.dumps(body), encoding="utf-8")
+        return path
+
+    def mixed_tree(self):
+        """-> (every run dir name, the running ones)."""
+        self.put("a-done", startedUtc=_ts(30), resolvedModel="gpt-6-sol")
+        self.put("b-done", startedUtc=_ts(20), resolvedModel="gpt-6-sol", effort="xhigh")
+        self.put("c-failed", lane="luna", state="failed", resolvedModel=None)
+        self.put("d-odd", lane="opus", state=5, effort=7, resolvedModel=["x"])
+        self.put("e-nan", lane="fable", resolvedModel="claude-fable-5-1", effort=float("nan"),
+                 timeoutSec=float("inf"), card={"deep": [1.5, {"surrogate": "\ud800"}]})
+        self.put("f-stamp", startedUtc="2026-10-12T19:00:00,5Z")
+        self.put("g-nolane", startedUtc=_ts(1))
+        (self.runs / "g-nolane" / "sol-001.receipt.json").write_text(json.dumps({"startedUtc": _ts(1)}), "utf-8")
+        self.put("h-live", state="running", resolvedModel=None, timeoutSec=7200, startedUtc=_ts(1))
+        self.put("i-dead", lane="luna", state="running", timeoutSec=1, startedUtc=_ts(50))
+        self.put("j-tie", startedUtc="2026-10-12T17:00:00.1234567Z")
+        self.put("k-tie", startedUtc="2026-10-12T17:00:00.1234567Z", effort="low")
+        return sorted(p.name for p in self.runs.iterdir()), ["h-live", "i-dead"]
+
+    def test_the_output_is_the_same_cold_and_warm_and_the_second_run_opens_no_final_receipt(self):
+        every, running = self.mixed_tree()
+        self.assertEqual(self.cached("--json")[2], every)
+        self.assertEqual(self.assert_same_as_without(), running)
+        self.assertEqual(self.cached()[2], running)
+        self.put("z-new", startedUtc=_ts(0.5))
+        self.assertEqual(self.assert_same_as_without(), sorted(running + ["z-new"]))
+        self.assertEqual(self.cached()[2], running)
+
+    def test_the_cached_dicts_agree_on_every_key_read_from_a_finished_run(self):
+        self.mixed_tree()
+        fresh, unreadable = check.load_receipts(str(self.runs))
+        check.load_receipts(str(self.runs), str(self.cache))
+        warm, warm_unreadable = check.load_receipts(str(self.runs), str(self.cache))
+        self.assertEqual(warm_unreadable, unreadable)
+        keys = ("path", "lane", "started", "order", "subus", "parsed", "resolvedModel")
+        self.assertEqual([[r[k] for k in keys] for r in warm], [[r[k] for k in keys] for r in fresh])
+        for old, new in zip(fresh, warm):
+            for key in ("state", "effort"):
+                self.assertEqual(new[key], old[key] if isinstance(old[key], str) else None, old["path"])
+
+    def test_a_changed_receipt_is_read_again_on_a_new_size_or_a_new_time_alone(self):
+        self.put("one", lane="opus", resolvedModel="claude-opus-5-5")
+        path = self.put("two", lane="opus", resolvedModel="claude-opus-5-5", startedUtc=_ts(1))
+        self.cached()
+        before = path.stat()
+        self.put("two", lane="opus", resolvedModel="claude-opus-5-5", effort="xhigh", startedUtc=_ts(1))
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))          # the size alone differs
+        self.assertEqual(self.assert_same_as_without(), ["two"])
+        before = path.stat()
+        self.put("two", lane="opus", resolvedModel="claude-opus-5-5", effort="xlow_", startedUtc=_ts(1))
+        self.assertEqual(path.stat().st_size, before.st_size)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 10 ** 9))  # the time alone differs
+        self.assertEqual(self.assert_same_as_without(), ["two"])
+        self.assertIn("xlow_", self.cached("--json")[1])
+
+    def test_a_receipt_that_went_from_running_to_complete_is_read_once_more_and_then_kept(self):
+        self.put("fin", startedUtc=_ts(10))
+        self.put("run", state="running", resolvedModel=None, timeoutSec=7200, startedUtc=_ts(1))
+        self.assertIn("IN-FLIGHT", self.cached()[1])
+        self.put("run", startedUtc=_ts(1), effort="low")
+        self.assertEqual(self.assert_same_as_without(), ["run"])
+        code, out, opened = self.cached()
+        self.assertEqual((code, opened), (1, []))
+        self.assertIn("BAD-EFFORT", out)
+
+    def test_a_deleted_receipt_leaves_the_cache(self):
+        self.put("stays", startedUtc=_ts(10))
+        self.put("goes", effort="low")
+        self.assertEqual(self.cached()[0], 1)
+        self.assertIn(b"goes", self.cache.read_bytes())
+        shutil.rmtree(str(self.runs / "goes"))
+        self.assertEqual(self.assert_same_as_without(), [])
+        self.assertNotIn(b"goes", self.cache.read_bytes())
+        self.assertEqual(self.cached()[0], 0)
+
+    def test_an_old_receipt_that_alone_holds_the_newest_id_still_counts_from_the_cache(self):
+        self.put("old", lane="peer", startedUtc=_ts(5000))
+        self.put("a", resolvedModel="gpt-6-sol", startedUtc=_ts(20))
+        self.put("b", resolvedModel="gpt-6-sol", startedUtc=_ts(10))
+        self.cached()
+        code, out, opened = self.cached("--json")
+        self.assertEqual((code, opened), (1, []))
+        self.assertEqual(json.loads(out)["familyNewest"]["sol"], "gpt-6.1-sol")
+        self.assert_same_as_without()
+
+    def test_a_damaged_or_foreign_cache_means_a_full_read_and_is_replaced(self):
+        every, running = self.mixed_tree()
+        self.cached()
+        good = self.cache.read_bytes()
+        header, _, payload = good.partition(b"\n")
+        spoiled = {
+            "empty": b"", "noise": b"\x00\xff not a cache", "cut short": good[:-7],
+            "another version": good.replace(b"cache 1 ", b"cache 2 ", 1),
+            "other fields": good.replace(b"lane,startedUtc", b"lane,started", 1),
+            "another tool's json": b'{"version": 1, "entries": {}}',
+            "payload edited": header + b"\n" + payload.replace(b'"high"', b'"low"'),
+        }
+        for label, blob in spoiled.items():
+            with self.subTest(label):
+                self.assertNotEqual(blob, good)
+                self.cache.write_bytes(blob)
+                code, out, opened = self.cached("--json")
+                self.assertEqual(opened, every)
+                self.assertEqual((code, out), self.cli("--json")[:2])
+                self.assertEqual(self.cached()[2], running)
+
+    def test_a_whole_cache_with_a_foreign_shape_inside_is_a_full_read(self):
+        every, _ = self.mixed_tree()
+        for payload in (b"[1,2]", b"null", json.dumps({str(self.runs / "a-done" / "sol-001.receipt.json"): 7}).encode()):
+            with self.subTest(payload=payload):
+                self.cache.write_bytes(check.cache_header(payload) + b"\n" + payload)
+                code, out, opened = self.cached("--json")
+                self.assertEqual(opened, every)
+                self.assertEqual((code, out), self.cli("--json")[:2])
+
+    def test_a_cache_that_cannot_be_written_changes_nothing(self):
+        every, _ = self.mixed_tree()
+        blocker = self.aux / "a-file"
+        blocker.write_text("not a folder", encoding="utf-8")
+        for label, cache in (("parent is a file", blocker / "currency.cache"), ("is a folder", self.aux),
+                             ("no such folder", self.aux / "missing" / "currency.cache")):
+            with self.subTest(label):
+                self.assertEqual(self.assert_same_as_without(cache), every)
+                self.assertEqual(self.assert_same_as_without(cache), every)
+        with mock.patch.object(check.os, "replace", side_effect=PermissionError("held open")):
+            self.assertEqual(self.assert_same_as_without(), every)
+        self.assertEqual(sorted(p.name for p in self.aux.iterdir()), ["a-file"])     # no temporary file is left
+        self.assertEqual(list(self.aux.parent.glob(self.aux.name + ".*.tmp")), [])
+
+    def test_a_run_killed_while_filling_the_cache_keeps_what_it_read(self):
+        every, _ = self.mixed_tree()
+
+        def kill(count):
+            if count == 7:
+                raise KeyboardInterrupt
+
+        with mock.patch.object(check, "CACHE_CHECKPOINT", 2, create=True):
+            with self.assertRaises(KeyboardInterrupt):
+                self.cached(spy=kill)
+        self.assertTrue(self.cache.exists())
+        self.assertLess(len(self.assert_same_as_without()), len(every))
+
+
 REPO_ROOT = ROOT.parent.parent
 
 # The pre-MODEL-POSTURE-R19-ADOPT-1 shapes (fork/master 13d65263): Astra named as THE model of the

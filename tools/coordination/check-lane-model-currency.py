@@ -111,7 +111,13 @@ block, still passes; the tests pin both as known limits. Exit 0 clean, 1 a viola
 unreadable. The `role` string value in $LANES is not judged: a guardrail test pins it, and it is a
 legacy receipt label, not routing authority.
 
+--cache FILE (HUB-METER-LANE-MODEL-CURRENCY-20261228) changes the time a run takes, never what it prints: a receipt
+that is not running is opened only when it is new or its size or modification time changed. Every receipt is still
+listed and stat'ed, running receipts are always read, and a receipt that is gone leaves the cache. A cache that cannot
+be read (missing, damaged, another version) means a full read; one that cannot be written stays as it was.
+
 Usage: python check-lane-model-currency.py [--runs-dir DIR] [--since-hours N] [--newest FAMILY=ID]... [--json]
+                                           [--cache FILE]
        python check-lane-model-currency.py --posture [--repo-root DIR]
 """
 import argparse
@@ -119,6 +125,7 @@ import datetime
 import decimal
 import fractions
 import glob
+import hashlib
 import json
 import math
 import os
@@ -148,6 +155,10 @@ LIVE_START_RE = re.compile(r"(?P<head>[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[
 MAX_TIMEOUT_SIGNIFICANT_DIGITS = 15  # a decimal this short survives the trip through a binary float unchanged
 MAX_TIMEOUT_EXPONENT = 30            # |decimal exponent of the leading digit|; keeps Fraction() cheap on a hostile token
 RECEIPT_GLOB = "*/*-001.receipt.json"
+CACHE_MAGIC = "lane-model-currency-cache 1"
+# What --cache keeps of a receipt that is not running: every key the check reads from such a receipt.
+CACHE_FIELDS = ("lane", "startedUtc", "state", "effort", "resolvedModel")
+CACHE_CHECKPOINT = 2000             # newly read receipts between two writes of a cache that is still filling
 TIERING_REL = "agents/orchestration-tiering.md"
 INVOKE_LANE_REL = "tools/coordination/Invoke-Lane.ps1"
 ASTRA_ROW_MARKERS = ("optional", "never a default", "never a gate", "astra: diversity")
@@ -273,42 +284,111 @@ def default_runs_dir():
     return os.path.join(root, ".claude-state", "fleet-runs")
 
 
-def load_receipts(runs_dir):
-    """-> list of normalized dicts, oldest first. Unreadable receipts are counted, not fatal."""
-    receipts, unreadable = [], 0
-    for path in glob.glob(os.path.join(runs_dir, RECEIPT_GLOB)):
+def normalize_receipt(path, data):
+    """The normalized dict of one parsed receipt, or None for one that is unreadable."""
+    if not isinstance(data, dict) or not isinstance(data.get("lane"), str):
+        return None
+    started = parse_utc(data.get("startedUtc"))
+    if started is None:
+        return None
+    # parse_utc keeps microseconds; Invoke-Lane writes 7 fractional digits (100 ns ticks) and the one readable
+    # shape allows up to 9. The 0-3 digits it drops are kept here (`subus`) as a string with trailing zeros
+    # removed, which compares in the numeric order of the fraction ('09' < '1', '12' < '123', equal fractions
+    # equal). `order` ties only on a true tie; `subus` also feeds the exact liveness test.
+    subus = sub_microsecond_digits(data.get("startedUtc"))
+    order = (started, subus)
+    resolved = data.get("resolvedModel")
+    timeout = data.get("timeoutSec")
+    return {
+        "path": path, "lane": data["lane"], "started": started, "order": order, "subus": subus,
+        "state": data.get("state"),
+        "ended": data.get("endedUtc"),
+        "timeoutSec": timeout if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) else None,
+        # the exact timeout a live candidate needs, decided once here on the RAW token (r3)
+        "timeoutExact": exact_timeout(timeout),
+        "card": data.get("card"), "effort": data.get("effort"),
+        "resolvedModel": resolved if isinstance(resolved, str) else None,
+        "parsed": parse_model_id(resolved),
+    }
+
+
+def cache_header(payload):
+    """The first line of a cache file: format version, the cached field names and the digest of what follows. A file
+    that does not start with exactly this line (damaged, cut short, another version, not a cache) is not read."""
+    return ("%s %s %s" % (CACHE_MAGIC, ",".join(CACHE_FIELDS), hashlib.sha256(payload).hexdigest())).encode("ascii")
+
+
+def read_cache(cache_path):
+    """-> {absolute receipt path: [size, mtime_ns, *CACHE_FIELDS]}; {} for anything that is not a whole cache."""
+    try:
+        with open(cache_path, "rb") as handle:
+            header, _, payload = handle.read().partition(b"\n")
+        if header != cache_header(payload):
+            return {}
+        entries = json.loads(payload)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return entries if isinstance(entries, dict) else {}
+
+
+def write_cache(cache_path, entries):
+    """Write beside the cache under a temporary name, then rename. A failure is silent: the cache only saves time."""
+    payload = json.dumps(entries, separators=(",", ":")).encode("ascii")
+    # Not tempfile.mkstemp: on Windows it can retry for a very long time in a folder that denies the write.
+    temp = "%s.%d.%s.tmp" % (cache_path, os.getpid(), os.urandom(4).hex())
+    try:
+        with open(temp, "xb") as handle:
+            handle.write(cache_header(payload) + b"\n" + payload)
+        os.replace(temp, cache_path)
+    except OSError:
         try:
-            with open(path, "r", encoding="utf-8-sig") as handle:
-                data = json.load(handle, parse_float=_raw_float, parse_int=_raw_int)
-        except (OSError, ValueError):
+            os.remove(temp)
+        except OSError:
+            pass
+
+
+def load_receipts(runs_dir, cache_path=None):
+    """-> list of normalized dicts, oldest first. Unreadable receipts are counted, not fatal.
+
+    With `cache_path`, a receipt that is not `running` is opened only when its size or modification time changed."""
+    receipts, unreadable = [], 0
+    known = read_cache(cache_path) if cache_path else {}
+    kept, added = {}, 0
+    for path in glob.glob(os.path.join(runs_dir, RECEIPT_GLOB)):
+        key = stamp = data = None
+        if cache_path:
+            key = os.path.abspath(path)
+            try:
+                info = os.stat(path)        # BEFORE the read: a change made during the read shows on the next run
+                stamp = [info.st_size, info.st_mtime_ns]
+            except OSError:
+                pass
+            entry = known.get(key)
+            if stamp and isinstance(entry, list) and len(entry) == 2 + len(CACHE_FIELDS) and entry[:2] == stamp:
+                kept[key] = entry
+                data = dict(zip(CACHE_FIELDS, entry[2:]))
+        if data is None:
+            try:
+                with open(path, "r", encoding="utf-8-sig") as handle:
+                    data = json.load(handle, parse_float=_raw_float, parse_int=_raw_int)
+            except (OSError, ValueError):
+                unreadable += 1
+                continue
+            # A running receipt is never cached. The check reads nothing but CACHE_FIELDS from any other one, and
+            # only their string values (every other JSON type counts the same as null).
+            if stamp and isinstance(data, dict) and data.get("state") != "running":
+                values = [data.get(field) for field in CACHE_FIELDS]
+                kept[key] = stamp + [value if isinstance(value, str) else None for value in values]
+                added += 1
+                if added % CACHE_CHECKPOINT == 0:       # a run that is killed for time keeps what it has read
+                    write_cache(cache_path, dict(known, **kept))
+        receipt = normalize_receipt(path, data)
+        if receipt is None:
             unreadable += 1
-            continue
-        if not isinstance(data, dict) or not isinstance(data.get("lane"), str):
-            unreadable += 1
-            continue
-        started = parse_utc(data.get("startedUtc"))
-        if started is None:
-            unreadable += 1
-            continue
-        # parse_utc keeps microseconds; Invoke-Lane writes 7 fractional digits (100 ns ticks) and the one readable
-        # shape allows up to 9. The 0-3 digits it drops are kept here (`subus`) as a string with trailing zeros
-        # removed, which compares in the numeric order of the fraction ('09' < '1', '12' < '123', equal fractions
-        # equal). `order` ties only on a true tie; `subus` also feeds the exact liveness test.
-        subus = sub_microsecond_digits(data.get("startedUtc"))
-        order = (started, subus)
-        resolved = data.get("resolvedModel")
-        timeout = data.get("timeoutSec")
-        receipts.append({
-            "path": path, "lane": data["lane"], "started": started, "order": order, "subus": subus,
-            "state": data.get("state"),
-            "ended": data.get("endedUtc"),
-            "timeoutSec": timeout if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) else None,
-            # the exact timeout a live candidate needs, decided once here on the RAW token (r3)
-            "timeoutExact": exact_timeout(timeout),
-            "card": data.get("card"), "effort": data.get("effort"),
-            "resolvedModel": resolved if isinstance(resolved, str) else None,
-            "parsed": parse_model_id(resolved),
-        })
+        else:
+            receipts.append(receipt)
+    if cache_path and kept != known:                    # `kept` holds no receipt that is gone
+        write_cache(cache_path, kept)
     receipts.sort(key=lambda r: r["order"])
     return receipts, unreadable
 
@@ -530,6 +610,7 @@ def main(argv=None):
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--posture", action="store_true")
     parser.add_argument("--repo-root", default=None)
+    parser.add_argument("--cache", default=None, help="file that keeps finished receipts between runs; same output")
     args = parser.parse_args(argv)
 
     if args.posture:
@@ -550,7 +631,7 @@ def main(argv=None):
     except ValueError as exc:
         print(json.dumps({"ok": False, "error": "bad-newest:%s" % exc}))
         return 2
-    receipts, unreadable = load_receipts(runs_dir)
+    receipts, unreadable = load_receipts(runs_dir, args.cache)
     result = evaluate(receipts, args.since_hours, overrides=overrides)
     result["ok"] = True
     result["runsDir"] = runs_dir
