@@ -586,7 +586,7 @@ TEST(ExportRenderedLookAssistGrade, ADamagedCutInFrameGradesFromTheFrameThePlaye
     for( int dynamic = 0; dynamic < 2; ++dynamic )
     {
         MlvPipelineFixture damaged;
-        ASSERT_TRUE( openAnchorClip( damaged, { 0 } ) );
+        ASSERT_TRUE( openAnchorClip( damaged, { 0 }, true ) );
         damaged.receipt().setLookAssistDynamic( dynamic != 0 );
         const AnchorSolve stepped = solveAt( damaged, 0 );
         ASSERT_TRUE( stepped.applied );
@@ -595,7 +595,7 @@ TEST(ExportRenderedLookAssistGrade, ADamagedCutInFrameGradesFromTheFrameThePlaye
         ASSERT_TRUE( stepped.appliedLine.contains( QLatin1String( "LOOK_ASSIST applied frame=1 " ) ) );
 
         MlvPipelineFixture reference;
-        ASSERT_TRUE( openAnchorClip( reference, { 0 } ) );
+        ASSERT_TRUE( openAnchorClip( reference, { 0 }, true ) );
         reference.receipt().setLookAssistDynamic( dynamic != 0 );
         const AnchorSolve direct = solveAt( reference, 1 );
         ASSERT_TRUE( direct.applied );
@@ -617,13 +617,13 @@ TEST(ExportRenderedLookAssistGrade, ADamagedCutInFrameGradesFromTheFrameThePlaye
 TEST(ExportRenderedLookAssistGrade, ARunOfDamagedFramesStepsToTheFirstGoodOne)
 {
     MlvPipelineFixture damaged;
-    ASSERT_TRUE( openAnchorClip( damaged, { 7, 8 } ) );
+    ASSERT_TRUE( openAnchorClip( damaged, { 7, 8 }, true ) );
     const AnchorSolve stepped = solveAt( damaged, 8 );
     ASSERT_TRUE( stepped.applied );
     ASSERT_TRUE( stepped.log.contains( QLatin1String( "anchor_frame requested=8 used=6 reason=unreadable_frame" ) ) );
 
     MlvPipelineFixture reference;
-    ASSERT_TRUE( openAnchorClip( reference, { 7, 8 } ) );
+    ASSERT_TRUE( openAnchorClip( reference, { 7, 8 }, true ) );
     const AnchorSolve direct = solveAt( reference, 6 );
     ASSERT_TRUE( direct.applied );
     ASSERT_TRUE( stepped.sliders == direct.sliders );
@@ -654,7 +654,7 @@ TEST(ExportRenderedLookAssistGrade, AClipWithNoGoodFrameIsSkippedAsBefore)
     ASSERT_EQ( clipWhite, solve.clipWhite );
 }
 
-// T5
+// T5. The one solve of this group that keeps the high-quality Dual ISO blend.
 TEST(ExportRenderedLookAssistGrade, AGoodCutInFrameIsNeverMoved)
 {
     MlvPipelineFixture fixture;
