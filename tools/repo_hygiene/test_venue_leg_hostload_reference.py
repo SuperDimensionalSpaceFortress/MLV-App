@@ -61,10 +61,11 @@ def run_ps(body: str, timeout: int = 120) -> subprocess.CompletedProcess:
 
 
 # A child that moves the clocks may take as long as what is inside it is allowed, so its limit is derived from that and never sits inside it: the start-up, the hook's whole hold for each
-# held worker, and the whole read budget for each other call (PR #1194 r6 adversary A1: twelve held workers under one 120 s limit).
+# held worker, and the whole read budget for each other call (PR #1194 r6 adversary A1: twelve held workers under one 120 s limit). The read budget is small enough that every limit stays
+# under the hosted job caps, so a hung child is named by its test (the next pass, on a 600 s budget: limits of 3720 s); it is still 120 times the 1 s bound that failed on a slow runner.
 CHILD_START_SEC = 120
 HOOK_WAIT_SEC = 60
-READ_BUDGET_SEC = 600
+READ_BUDGET_SEC = 120
 
 
 def child_limit(held: int = 0, reads: int = 0) -> int:
@@ -97,7 +98,7 @@ CLOCK_HOOKS = (
     "function Set-Hook($at, $clock, $sec, $budget = $null) { & (Get-Module VenueChain) { param($a, $c, $s, $b) "
     "$script:hookAt = $a; $script:hookClock = $c; $script:hookSec = $s; $script:hookBudget = $b; $script:hookReads = @(); $script:VenueTestUtcStepSec = 0 } $at $clock $sec $budget }; "
 )
-# No read in those tests can time out (every read has 600 s and an end an hour out, and child_limit covers them all); a moved clock of 7200 s is past both.
+# No read in those tests can time out short of two minutes (every read has READ_BUDGET_SEC and an end an hour out, and child_limit covers them all); a moved clock of 7200 s is past both.
 FAR_BUDGET = f"-ReadTimeoutSec {READ_BUDGET_SEC}"
 FAR_END = "-CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(3600))"
 
@@ -996,11 +997,11 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
     def test_the_end_checks_after_a_read_refuse_only_past_their_own_end(self) -> None:
         # The three end checks the tests above drive, each swept to both sides of its end on the module's own clocks (no sleep): the standing is kept up to the end and refused past it.
         # The UTC points freeze the module's wall clock, so the seconds left are exactly 3600 less the step: nothing left is already past. The stopwatch points are (read budget,
-        # elapsed): the budget itself is still inside, 1 ms more is not, at the 600 s of the reads and at a short 1.5 s (no grace period, no floor under a short budget).
+        # elapsed): the budget itself is still inside, 1 ms more is not, at a long budget near the reads' own and at a short 1.5 s (no grace period, no floor under a short budget).
         # One process per check. The long budget is the call's own -ReadTimeoutSec, with a fraction, so a budget rounded where it is first taken is caught; the short one is moved in.
         import hashlib
         utc_points = tuple((None, step, past) for step, past in ((0, False), (3599.999, False), (3600, True), (3600.001, True), (3600.25, True), (7200, True)))
-        watch_points = ((None, 0, False), (None, 599.5, False), (None, 599.501, True), (1.5, 1.5, False), (1.5, 1.501, True), (1.5, 2.2, True))
+        watch_points = ((None, 0, False), (None, 119.5, False), (None, 119.501, True), (1.5, 1.5, False), (1.5, 1.501, True), (1.5, 2.2, True))
         freeze = ("$now = [DateTime]::UtcNow; & (Get-Module VenueChain) { param($n) $script:frozenNow = $n; "
                   "$script:VenueTestUtcNowScript = { $script:frozenNow } } $now; ")
         file_reason = "an answer seen after the caller's absolute end"
@@ -1017,23 +1018,24 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
             paths = {"playback": self.write_leg(Path(d), rid, {"receiptId": rid, "outcome": "PASS", "evidence": {"resultJsonSha256": sha}}, {"hostLoad": QUIET}),
                      "export": self.write_leg(Path(d), "realexp-4", REAL_EXPORT_RECEIPT, None)}
             for at, clock, leg, points, reason in checks:
-                body, expected = [CLOCK_HOOKS, freeze if clock == "utc" else ""], {}
-                end = "-CallDeadlineUtc ($now.AddSeconds(3600))" if clock == "utc" else ""
-                for budget, sec, past in points:
-                    key = f"{at}/{clock}/{budget}/{sec}"
-                    expected[key] = ("unknown", reason) if past else ("quiet" if leg == "playback" else "not-applicable", "")
-                    given = "$null" if budget is None else budget
-                    read_budget = FAR_BUDGET if clock == "utc" else "-ReadTimeoutSec 599.5"
-                    body.append(f"Set-Hook '{at}' '{clock}' {sec} {given}; $s = Get-VenueLegHostLoad -ReceiptPath '{paths[leg]}' -PlannedLegType '{leg}' {read_budget} {end}; "
-                                f"Write-Output ('{key}=' + $s.state + '|' + $s.reason); ")
-                p = run_ps("".join(body), timeout=child_limit(reads=len(points)))
-                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-                got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
-                self.assertEqual(sorted(got), sorted(expected), p.stdout)
-                for key, (state, why) in expected.items():
-                    with self.subTest(point=key):
-                        self.assertEqual(got[key].split("|", 1)[0], state, got[key])
-                        self.assertIn(why, got[key], got[key])
+                with self.subTest(check=at, clock=clock):
+                    body, expected = [CLOCK_HOOKS, freeze if clock == "utc" else ""], {}
+                    end = "-CallDeadlineUtc ($now.AddSeconds(3600))" if clock == "utc" else ""
+                    for budget, sec, past in points:
+                        key = f"{at}/{clock}/{budget}/{sec}"
+                        expected[key] = ("unknown", reason) if past else ("quiet" if leg == "playback" else "not-applicable", "")
+                        given = "$null" if budget is None else budget
+                        read_budget = FAR_BUDGET if clock == "utc" else "-ReadTimeoutSec 119.5"
+                        body.append(f"Set-Hook '{at}' '{clock}' {sec} {given}; $s = Get-VenueLegHostLoad -ReceiptPath '{paths[leg]}' -PlannedLegType '{leg}' {read_budget} {end}; "
+                                    f"Write-Output ('{key}=' + $s.state + '|' + $s.reason); ")
+                    p = run_ps("".join(body), timeout=child_limit(reads=len(points)))
+                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                    got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
+                    self.assertEqual(sorted(got), sorted(expected), p.stdout)
+                    for key, (state, why) in expected.items():
+                        with self.subTest(point=key):
+                            self.assertEqual(got[key].split("|", 1)[0], state, got[key])
+                            self.assertIn(why, got[key], got[key])
 
     def test_r2_pass2_a5_a7_a13_the_matrix_refuses_a_replaced_receipt_the_planner_refuses_a_duplicated_legtype_the_verdict_keeps_a_list(self) -> None:
         # adversary-b3d61554.json A5: the matrix drops the receipt whose bytes are not the ones the child published (as the baseline refuses them), so a replacement's outcome and
@@ -1537,7 +1539,7 @@ class HostLoadWaitHonoursUtcDeadlineTests(unittest.TestCase):
         # adversary-9bc903a3.json ADVISORY A2 (the no-clock path, closed by the A1 fix): Get-VenueJobResult -TimeoutSec 1 reads a result.json that is there at once, but the caller stalls
         # after the wait's sample. RED on 48578eab: FOUND, acted on past its own bound. It reads UNKNOWN, typed.
         # The late answer is made, not waited for: LATE_LOOK_HOOK holds the caller until the module's own read has finished, then the read's clock shows 16 s. The control, with the
-        # clock left alone, has the longest bound the call takes, and shows that the fixture was decoded: FOUND alone does not (a read of no file reads FOUND with no result).
+        # clock left alone, has a long bound, and shows that the fixture was decoded: FOUND alone does not (a read of no file reads FOUND with no result).
         with tempfile.TemporaryDirectory() as d:
             share = Path(d) / "share"
             (share / "outbox").mkdir(parents=True)
@@ -1553,7 +1555,7 @@ class HostLoadWaitHonoursUtcDeadlineTests(unittest.TestCase):
                 "Write-Output ('HOOK=' + $global:lateLook); Write-Output ('STATE=' + $r.state); Write-Output ('ERR=' + $r.error); "
                 "Write-Output ('LATEGOT=' + $global:lateGot); "
                 "$global:lateSec = 0; "
-                f"$c = Get-VenueJobResult -AgentShare '{share}' -JobId 'job1' -TimeoutSec 600; "
+                f"$c = Get-VenueJobResult -AgentShare '{share}' -JobId 'job1' -TimeoutSec {READ_BUDGET_SEC}; "
                 "Write-Output ('CONTROL=' + $c.state); Write-Output ('CONTROLSTATUS=' + $c.result.status); Write-Output ('CONTROLERR=' + ($c.error -replace '\\s+', ' ')); "
                 "Complete-VenueProcess -ExitCode 0", timeout=child_limit(held=1, reads=1))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -1592,19 +1594,23 @@ class ChildLimitTests(unittest.TestCase):
                  for name in unittest.TestLoader().getTestCaseNames(cls)
                  if re.search(r"\b(CLOCK_HOOKS|LATE_LOOK_HOOK)\b", inspect.getsource(getattr(cls, name)))]
         self.assertEqual(len(moved), 7, moved)
+        children = 0
         for cls, name in moved:
             with self.subTest(test=name):
                 recorded.clear()
                 with mock.patch.dict(globals(), {"run_ps": record}):
                     cls(name).run(unittest.TestResult())
                 self.assertTrue(recorded, "the test started no child")
+                children += len(recorded)
                 for body, limit in recorded:
+                    self.assertLess(limit, 1800, "a hung child must be named by its test before the hosted job cap cancels the run")
                     reads = body.count("Get-VenueLegHostLoad -ReceiptPath")
                     jobs = body.count("Get-VenueJobResult -AgentShare")
                     held = body.count("Invoke-VenueBoundedRead -ScriptText") + min(jobs, 1)
-                    allowed = held * 60 + (reads + max(jobs - 1, 0)) * 600
+                    allowed = held * 60 + (reads + max(jobs - 1, 0)) * 120
                     self.assertGreater(allowed, 0, "no read was counted")
                     self.assertGreater(limit, allowed, f"{held} held workers and {reads + max(jobs - 1, 0)} other reads under a {limit} s child limit")
+        self.assertEqual(children, 16, "a child the recorder did not see is a child nobody checked")
 
 
 if __name__ == "__main__":
