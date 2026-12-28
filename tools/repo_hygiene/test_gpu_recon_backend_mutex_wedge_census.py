@@ -276,16 +276,67 @@ def arrival_to_lock_statements(source: str):
     return [" ".join(s.split()) for s in region.split(";") if s.strip()]
 
 
+def matching_close(code: str, open_at: int) -> int:
+    """The offset of the bracket that closes the one at open_at (string and character literals skipped), or -1."""
+    left = code[open_at]
+    right = {"(": ")", "{": "}"}[left]
+    depth, i = 0, open_at
+    while i < len(code):
+        c = code[i]
+        if c in "\"'":
+            i += 1
+            while i < len(code) and code[i] != c:
+                i += 2 if code[i] == "\\" else 1
+        elif c == left:
+            depth += 1
+        elif c == right:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+REFUSED_START_RE = re.compile(r"\bif\s*(\()\s*!\s*startDetached\s*\(\s*\[")
+HOOK_AFTER_START_RE = re.compile(r"\s*if\s*\(\s*void\s*\(\s*\*\s*(\w+)\s*\)\s*\(\s*void\s*\)\s*=\s*"
+                                 r"g_beforeDetachForTesting\s*\.\s*load\s*\(\s*\)\s*\)\s*\1\s*\(\s*\)\s*;")
+
+
 def detach_seam_passed(text: str) -> bool:
-    """The file's one bounded-wait worker detaches through detachOrKeep with its test seam passed (r15 Grok G9), as a
-    statement whose result is discarded: the caller waits on its shared state whether the worker was detached or kept
-    (r15 adversary pass 27 A10: a caller that returned early on a kept worker dropped its answer). r15 A10 too: #if 0
-    is blanked, and the file holds no other detachOrKeep(worker ...) call, so a live call without the seam beside a dead
-    one with it is RED."""
+    """THREAD-DETACH-AND-UNBOUNDED-WAITS-1188-1: the file starts its one bounded-wait worker with one startDetached( call, as
+    the condition of an `if( !startDetached( ... ) )` whose braces return (a caller that ignored the false would wait out its
+    whole deadline for a thread that was never started), and the next statement runs the test hook. The hook is what holds
+    the starter in the shared-record row, so without it that row proves nothing. Comments and #if 0 are blanked, and any
+    other startDetached in the file is RED, so a live call without the hook beside a dead one with it is RED."""
     code = blank_if0(blank_comments(text))
-    seamed = re.findall(r"\(\s*void\s*\)\s*detachOrKeep\s*\(\s*worker\s*,\s*g_beforeDetachForTesting\s*\.\s*load\s*\("
-                        r"\s*\)\s*\)\s*;", code)
-    return len(seamed) == 1 and len(re.findall(r"\bdetachOrKeep\b", code)) == 1
+    start = REFUSED_START_RE.search(code)
+    if start is None or len(re.findall(r"\bstartDetached\b", code)) != 1:
+        return False
+    condition_end = matching_close(code, start.start(1))
+    brace = re.compile(r"\s*\{").match(code, condition_end + 1) if condition_end >= 0 else None
+    if brace is None or not guard_leaves(code, condition_end + 1):
+        return False
+    block_end = matching_close(code, brace.end() - 1)
+    return block_end >= 0 and HOOK_AFTER_START_RE.match(code, block_end + 1) is not None
+
+
+# THREAD-DETACH-AND-UNBOUNDED-WAITS-1188-1: a detach after the start, in any spelling. Each detach() without arguments counts,
+# whatever its object is: this scan cannot tell a thread from another type, so a new detach() that is not one needs a row below.
+LATE_DETACH_RE = re.compile(r"(?:\.|->)\s*detach" + CALLEE_CLOSE + r"\(\s*\)|::\s*detach\b|\bpthread_detach\b")
+LATE_DETACH_SUFFIXES = (".c", ".cc", ".cpp", ".h")
+LATE_DETACH_EXCEPTIONS = {
+    "platform/qt/main.cpp": (1, "Unix only (the winpthreads record is a Windows matter), and the thread's function never returns"),
+    "platform/qt/MainWindow.cpp": (1, "the Look Assist worker, own card LOOK-ASSIST-WORKER-DETACHED-START-1"),
+}
+
+
+def late_detach_lines(text: str):
+    """The lines that detach a thread after its start. winpthreads recycles the record of a thread that is detached after its
+    function has ended, while the thread is still leaving: the next thread then shares it."""
+    if "detach" not in text:   # before any blanking: that is what makes a scan of the whole tree slow
+        return []
+    code = blank_if0(blank_comments(text))
+    return [code.count("\n", 0, m.start()) + 1 for m in LATE_DETACH_RE.finditer(code)]
 
 
 def loader_steps_missing_a_wedge_read(llrawproc: str):
@@ -823,26 +874,24 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
             "    Session &s = session();\n", "    CrashForensics::applyCudaPlaybackProfilingEnvironment( presetOn );\n    Session &s = session();\n", 1)
         self.assertNotEqual([], preset_on_observes_after_its_environment(old))
 
-    def test_no_bounded_wait_worker_detaches_a_temporary_thread(self) -> None:
-        # r14 (adversary pass 25 A1 on 471437e3): the probe (whose stuck create holds this mutex) and the card read ran on
-        # `std::thread(...).detach()`. A detach that threw left the temporary joinable, and its destructor called std::terminate
-        # in the unwind before the catch. Each worker is now a heap handle passed to detachOrKeep, which keeps it on a failure.
+    def test_each_bounded_wait_worker_is_created_detached_by_the_one_helper(self) -> None:
+        # THREAD-DETACH-AND-UNBOUNDED-WAITS-1188-1: the probe and the card read were started as a std::thread and detached
+        # afterwards. A worker that had ended by then shared its thread record with the next thread.
         for rel in ("platform/qt/PlaybackBackend.cpp", "platform/qt/GpuCardIdentity.cpp"):
             with self.subTest(file=rel):
-                text = blank_comments((REPO_ROOT / rel).read_text(encoding="utf-8"))
-                self.assertIsNone(re.search(r"\)\s*\.\s*detach\s*\(\s*\)", text))
-                self.assertEqual(1, len(re.findall(r"=\s*new\s+std::thread\s*\(", text)))
-                self.assertEqual(1, len(re.findall(r"\bdetachOrKeep\s*\(\s*worker\b", text)))
-        helper = blank_comments((REPO_ROOT / "platform" / "qt" / "DetachedThread.h").read_text(encoding="utf-8"))
-        caught = helper.index("catch( const std::system_error & )")
-        self.assertLess(helper.index("worker->detach();"), caught)
-        self.assertLess(caught, helper.index("return false;"))
-        self.assertLess(helper.index("return false;"), helper.index("delete worker;"))
+                code = blank_if0(blank_comments((REPO_ROOT / rel).read_text(encoding="utf-8")))
+                self.assertIsNone(re.search(r"\bstd\s*::\s*j?thread\b|\bpthread_create\b", code))
+                self.assertEqual(1, len(re.findall(r"\bstartDetached\s*\(", code)))
+        helper = blank_if0(blank_comments((REPO_ROOT / "platform" / "qt" / "DetachedThread.h").read_text(encoding="utf-8")))
+        at = helper.index("bool startDetached(")
+        body = " ".join(helper[at: helper.index("\n}\n", at)].split())
+        self.assertIn("const bool started = pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_DETACHED ) == 0 "
+                      "&& pthread_create( &thread, &attr, detachedThreadEntry<Body>, owned.get() ) == 0;", body)
+        self.assertEqual(1, len(re.findall(r"\bpthread_create\b", helper)))
 
-    def test_each_bounded_wait_worker_passes_its_failed_detach_seam(self) -> None:
-        # r15 (Grok G9 on 457da1a1): the behavioral rows (AProbeThreadWhoseDetachFailsStillAnswersTheStart and
-        # ACardReadWhoseDetachFailsStillAnswersAndItsSeamFired) count the seam's calls; this pins the call shape too, so a
-        # site that drops the seam reads RED here before any build.
+    def test_each_bounded_wait_worker_handles_a_refused_start_and_runs_its_hook(self) -> None:
+        # The rows in tests/pipeline/test_cache_thread_detach.cpp show the behaviour; this pins the call shape too, so a site
+        # that drops the hook or ignores a refused start reads RED here before any build.
         for rel in ("platform/qt/PlaybackBackend.cpp", "platform/qt/GpuCardIdentity.cpp"):
             with self.subTest(file=rel):
                 text = (REPO_ROOT / rel).read_text(encoding="utf-8")
@@ -850,22 +899,54 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
                 self.assertIn("void setBeforeDetachForTesting(", " ".join(text.replace("( ", "(").split()))
 
     def test_a_dropped_or_commented_detach_seam_is_reported(self) -> None:
-        for rel, call in (("platform/qt/PlaybackBackend.cpp", "detachOrKeep( worker, g_beforeDetachForTesting.load() )"),
-                          ("platform/qt/GpuCardIdentity.cpp", "detachOrKeep(worker, g_beforeDetachForTesting.load())")):
+        for rel, hook, start, end, leave in (
+                ("platform/qt/PlaybackBackend.cpp", "    if( void ( *hook )( void ) = g_beforeDetachForTesting.load() ) hook();\n",
+                 "    if( !startDetached( [", "        } ) )\n    {\n",
+                 '        probe.reason = QStringLiteral( "probe thread not started" );\n        return probe;\n'),
+                ("platform/qt/GpuCardIdentity.cpp", "    if (void (*hook)(void) = g_beforeDetachForTesting.load()) hook();\n",
+                 "    if (!startDetached([", "        }))\n    {\n", "        return BoundedDxgiRead();   // no thread: unknown\n")):
             text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-            self.assertEqual(1, text.count(call), rel)
-            # r15 (adversary pass 27 A10 on aa73021f): a live call without the seam beside a dead one with it, and a kept
-            # worker whose caller returns instead of waiting on its answer
-            live_and_dead = text.replace("(void)" + call, "(void)detachOrKeep(worker);\n#if 0\n    (void)" + call + ";\n#endif\n")
-            returns_early = text.replace("(void)" + call, "if( !" + call + " ) return {}")
-            self.assertNotEqual(text, live_and_dead, rel)
-            for name, mutated in (("dropped", text.replace(call, "detachOrKeep(worker)")),
-                                  ("nullptr", text.replace(call, "detachOrKeep(worker, nullptr)")),
-                                  ("commented", text.replace(call, "detachOrKeep(worker /* , g_beforeDetachForTesting.load() */)")),
-                                  ("live beside #if 0", live_and_dead),
-                                  ("returns on a kept worker", returns_early)):
+            for part in (hook, start, end, leave):
+                self.assertEqual(1, text.count(part), (rel, part))
+            ignored = text.replace(start, start.replace("if( !", "(void)( ").replace("if (!", "(void)(")).replace(end, end.replace("    {\n", "    ;\n    {\n"))
+            for name, mutated in (("hook dropped", text.replace(hook, "")),
+                                  ("hook only in a comment", text.replace(hook, "    // " + hook.strip() + "\n")),
+                                  ("hook only in #if 0", text.replace(hook, "#if 0\n" + hook + "#endif\n")),
+                                  ("hook loaded, never run", text.replace(hook, hook.replace(" hook();", " (void)hook;"))),
+                                  ("a second start", text.replace(hook, hook + "    (void)startDetached( []() {} );\n")),
+                                  ("a live start beside one in #if 0",
+                                   text.replace(hook, "    (void)startDetached( []() {} );\n#if 0\n" + hook + "#endif\n")),
+                                  ("false ignored", ignored),
+                                  ("false seen, goes on", text.replace(leave, "        ;\n"))):
                 with self.subTest(file=rel, mutant=name):
+                    self.assertNotEqual(text, mutated)
                     self.assertFalse(detach_seam_passed(mutated))
+
+    def test_no_product_source_detaches_a_thread_after_its_start(self) -> None:
+        found = {}
+        for folder in ("platform/qt", "src"):
+            for path in sorted((REPO_ROOT / folder).rglob("*")):
+                if path.suffix.lower() in LATE_DETACH_SUFFIXES and path.is_file():
+                    lines = late_detach_lines(path.read_text(encoding="utf-8", errors="replace"))
+                    if lines:
+                        found[path.relative_to(REPO_ROOT).as_posix()] = lines
+        wrong = {rel: lines for rel, lines in found.items() if len(lines) != LATE_DETACH_EXCEPTIONS.get(rel, (0, ""))[0]}
+        self.assertEqual({}, wrong, "create the thread detached (platform/qt/DetachedThread.h, add_mlv_cache_thread)")
+        self.assertEqual(set(LATE_DETACH_EXCEPTIONS), set(found), "a stale exception")
+        for rel, (_, reason) in LATE_DETACH_EXCEPTIONS.items():
+            self.assertTrue(reason.strip(), rel)
+
+    def test_a_late_detach_is_found_in_every_spelling(self) -> None:
+        for late in ("std::thread( work ).detach();", "worker->detach();", "worker -> detach ( );", "t\n    .detach();",
+                     "(*worker).detach();", "pthread_detach(thread);", "(pthread_detach)(thread);", "(void)pthread_detach( pthread_self() );",
+                     "std::for_each(a, b, std::mem_fn(&std::thread::detach));"):
+            with self.subTest(late=late):
+                self.assertEqual(1, len(late_detach_lines("void f()\n{\n    " + late + "\n}\n")))
+                self.assertEqual([], late_detach_lines("/* " + late + " */\n#if 0\n" + late + "\n#endif\n"))
+        for other in ("pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);", "m_pRenderThread->detachClipBeforeFree();",
+                      "plan.detachSliders = true;", "startDetached( work );"):
+            with self.subTest(other=other):
+                self.assertEqual([], late_detach_lines(other))
 
     def test_each_bounded_wait_worker_is_waited_for_on_the_steady_clock_only(self) -> None:
         # r16 (adversary pass 28 A1 on 62bcf2f0, card PLAYBACK-BACKEND-PROBE-WAIT-WALL-CLOCK-1): the probe and the card read
