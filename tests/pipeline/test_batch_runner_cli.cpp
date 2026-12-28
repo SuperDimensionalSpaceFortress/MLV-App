@@ -2722,6 +2722,12 @@ bool s_scaleMakeThrows = false;
 int s_scaleLoops = 0;
 int s_scaleMakes = 0;
 
+struct FakeRemoval; /* below: another program that holds the partial, and the clock of the partial's removal */
+void holdThePartialIn(const QString &folder, FakeRemoval &removal);
+void endTheHold(FakeRemoval &removal);
+FakeRemoval *s_scaleHold = nullptr;
+QString s_scaleOut;
+
 void scalePoolHook(mlvObject_t *mlvObject, int framesWritten)
 {
     if( framesWritten < 0 ) /* the encoder runs, the frame loop has not started */
@@ -2732,6 +2738,7 @@ void scalePoolHook(mlvObject_t *mlvObject, int framesWritten)
         return;
     }
     ++s_scaleMakes;
+    if( s_scaleHold ) holdThePartialIn(s_scaleOut, *s_scaleHold);
     if( s_scaleMakeThrows )
         throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again), "a scale worker thread cannot start");
 }
@@ -2772,8 +2779,9 @@ struct ScalePoolRun
 };
 
 /* One H.264 job of the two-frame fixture clip; width 0 is an unscaled export. The fixture's pixels are 3:1, so its export is
- * always stretched; the unscaled job reads a copy whose sensor block says square pixels (binning and skipping 1, 0, 1, 0). */
-ScalePoolRun runWithScalePoolHook(int width, BeforeLoop beforeLoop, bool makeThrows, bool evidence = false)
+ * always stretched; the unscaled job reads a copy whose sensor block says square pixels (binning and skipping 1, 0, 1, 0).
+ * hold: another program opens the partial right before the pool is made. */
+ScalePoolRun runWithScalePoolHook(int width, BeforeLoop beforeLoop, bool makeThrows, bool evidence = false, FakeRemoval *hold = nullptr)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
@@ -2799,6 +2807,8 @@ ScalePoolRun runWithScalePoolHook(int width, BeforeLoop beforeLoop, bool makeThr
     s_scaleMakeThrows = makeThrows;
     s_scaleLoops = 0;
     s_scaleMakes = 0;
+    s_scaleHold = hold;
+    s_scaleOut = out;
     ScalePoolRun run;
     {
         EvidenceModeScope evidenceMode(evidence);
@@ -2814,6 +2824,8 @@ ScalePoolRun runWithScalePoolHook(int width, BeforeLoop beforeLoop, bool makeThr
     run.filesLeft = 0;
     QDirIterator it(out, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
     while( it.hasNext() ) { it.next(); ++run.filesLeft; }
+    s_scaleHold = nullptr;
+    if( hold ) endTheHold(*hold); /* so the folder can be removed */
     ASSERT_EQ(1, s_scaleLoops); /* the encoder started and the run reached its frame loop */
     ASSERT_EQ(1, run.log.count(width > 0 ? QStringLiteral(" scaled=true ") : QStringLiteral(" scaled=false ")));
     return run;
@@ -3359,6 +3371,39 @@ struct FakeRemovalScope
     ~FakeRemovalScope() { BatchRunner::setPartialRemovalClockForTests(nullptr); }
 };
 
+void holdThePartialIn(const QString &folder, FakeRemoval &removal)
+{
+    if( removal.releaseAt == 0 ) return; /* it never held it */
+    const QFileInfoList partials = QDir(folder).entryInfoList(QStringList() << QStringLiteral("*mlvapp-partial*"), QDir::Files);
+    if( partials.size() == 1 && removal.block.hold(partials.first().absoluteFilePath()) )
+        removal.heldPath = partials.first().absoluteFilePath();
+}
+
+void endTheHold(FakeRemoval &removal) { removal.block.release(); }
+
+/* A scaled export whose pool cannot start while another program has the partial open. What holds for every such run: the typed
+ * line, exit 4, and a partial that stays is named as kept, once, and one that is gone never. */
+ScalePoolRun failedScalePoolStartWith(FakeRemoval &removal)
+{
+    ScalePoolRun run;
+    {
+        FakeRemovalScope clock(&removal);
+        run = runWithScalePoolHook(64, BeforeLoop::Nothing, true, false, &removal);
+    }
+    const QStringList kept = linesStartingWith(run.log, QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path="));
+    std::printf("[SCALE-POOL] failed start: let go at %lld ms, one try %lld ms, waits end %lld ms late: held=%d exit=%d files_left=%d "
+                "kept_lines=%d waits=%d fake_ms=%lld\n", static_cast<long long>(removal.releaseAt), static_cast<long long>(removal.tryMs),
+                static_cast<long long>(removal.overshootMs), removal.heldPath.isEmpty() ? 0 : 1, run.exitCode, run.filesLeft,
+                static_cast<int>(kept.size()), removal.waits, static_cast<long long>(removal.now));
+    ASSERT_EQ(removal.releaseAt == 0, removal.heldPath.isEmpty());
+    ASSERT_EQ(4, run.exitCode);
+    ASSERT_EQ(1, static_cast<int>(linesStartingWith(run.log, kScalePoolError).size()));
+    ASSERT_EQ(1, static_cast<int>(linesStartingWith(run.log, QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")).size()));
+    ASSERT_EQ(run.filesLeft, static_cast<int>(kept.size()));
+    ASSERT_TRUE(kept.isEmpty() || kept.first().contains(QFileInfo(removal.heldPath).fileName()));
+    return run;
+}
+
 struct PlainExport
 {
     int exitCode = -1;
@@ -3633,6 +3678,49 @@ TEST(BatchRunnerCli, RenderFailureNamesAPartialThatStaysHeld)
     ASSERT_EQ(0, static_cast<int>(r.log.count(QStringLiteral("RENDER_VERIFIED"))));
     ASSERT_TRUE(r.log.contains(QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")));
     ASSERT_EQ(2000, static_cast<int>(removal.now)); /* it tried up to the bound, and no longer */
+}
+
+/* BATCH-SCALE-POOL-HOIST-1 r7 (sol r6 2): the exit of a scale pool that cannot start tried to remove the partial once and ignored
+ * the answer. It takes the same bounded removal now; without another program at the file nothing waits, as before. */
+TEST(BatchRunnerCli, ScalePoolStart_AFailedStartRemovesAPartialThatIsHeldForAMoment)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    FakeRemoval notHeld;
+    ASSERT_EQ(0, failedScalePoolStartWith(notHeld).filesLeft);
+    ASSERT_EQ(0, notHeld.waits);
+    FakeRemoval removal;
+    removal.releaseAt = 300;
+    ASSERT_EQ(0, failedScalePoolStartWith(removal).filesLeft);
+    ASSERT_TRUE(removal.now >= 300 && removal.now <= 350);
+}
+
+TEST(BatchRunnerCli, ScalePoolStart_AFailedStartNamesAPartialThatStaysHeld)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    FakeRemoval removal;
+    removal.releaseAt = -1;
+    ASSERT_EQ(1, failedScalePoolStartWith(removal).filesLeft); /* and named once, see there */
+    ASSERT_EQ(2000, static_cast<int>(removal.now)); /* it tried up to the bound, and no longer */
+}
+
+/* TIMING_SWEEP of that exit, on both sides of the bound, with quick tries and with slow ones whose waits end late. The removal
+ * alone is swept on a finer grid in PartialRemovalKeepsItsBound. */
+TEST(BatchRunnerCli, ScalePoolStart_AFailedStartKeepsTheRemovalsBound)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    struct Pace { qint64 tryMs; qint64 overshootMs; qint64 surelyGone; }; /* let go by then, it is removed */
+    for( const Pace &pace : { Pace{ 0, 0, 1999 }, Pace{ 680, 15, 1255 } } )
+    for( const qint64 releaseAt : { 25, 500, 1255, 1999, 2001, 2500, -1 } )
+    {
+        FakeRemoval removal;
+        removal.tryMs = pace.tryMs;
+        removal.overshootMs = pace.overshootMs;
+        removal.releaseAt = releaseAt;
+        const int left = failedScalePoolStartWith(removal).filesLeft;
+        if( releaseAt > 0 && releaseAt <= pace.surelyGone ) ASSERT_EQ(0, left);
+        if( releaseAt < 0 || releaseAt > 2000 ) ASSERT_EQ(1, left);
+        ASSERT_TRUE(removal.now <= 2000 + pace.tryMs);
+    }
 }
 
 /* TIMING_SWEEP: the removal alone, over how long the file is held (0 to 2500 ms and for good), how long one try takes, and how

@@ -1467,6 +1467,7 @@ int BatchRunner::exportRenderedVideoFile(
 
     const int workerThreads = mlvappEffectiveWorkerThreadCount();
     bool writeFailed = false;
+    bool scalePoolFailed = false;
     bool reconstructionFailed = false;
     uint32_t framesWritten = 0;
     /* EXPORT-RENDER-PIPE-TIMING-1: under MLVAPP_STAGE_TIMING only (the flag read once, here), export_scale and
@@ -1570,7 +1571,8 @@ int BatchRunner::exportRenderedVideoFile(
             if( !scalingResizer )
             {
                 /* A thread that cannot start or a failed allocation is a failed frame of this clip: the typed line, then
-                 * the loop's failure exit (encoder ended, partial removed, exit 4), never an exception out of the runner. */
+                 * the loop's failure exit (encoder ended, partial removed or named as kept, exit 4), never an exception out of
+                 * the runner. */
                 try
                 {
                     if( s_exportLoopMlvMutatorForTests ) s_exportLoopMlvMutatorForTests( mlvObject, static_cast<int>( framesWritten ) );
@@ -1585,6 +1587,7 @@ int BatchRunner::exportRenderedVideoFile(
                     BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not start the rendered-video scale pool. clip=%1 source=%2x%3 output=%4x%5.\n")
                         .arg(baseName, QString::number(srcWidth), QString::number(srcHeight),
                              QString::number(outWidth), QString::number(outHeight)));
+                    scalePoolFailed = true;
                     writeFailed = true;
                     break;
                 }
@@ -1673,7 +1676,9 @@ int BatchRunner::exportRenderedVideoFile(
 
     if( writeFailed || !encoded )
     {
-        QFile::remove( partialPath );
+        /* A pool that could not start removes the partial as the cancel and the reconstruction exit do (sol r6 2). */
+        if( scalePoolFailed ) removeRenderedPartial( partialPath );
+        else QFile::remove( partialPath );
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video encode failed. clip=%1 frames=%2/%3 write_failed=%4 ffmpeg=%5\n")
             .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
                  writeFailed ? QStringLiteral("true") : QStringLiteral("false"),

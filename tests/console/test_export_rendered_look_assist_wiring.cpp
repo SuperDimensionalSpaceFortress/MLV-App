@@ -649,7 +649,12 @@ TEST(ExportRenderedLookAssistWiring, NoExitNamesThePartialFromTheEarlierRemovalA
     // No exit helper receives a removal result (8ce2e6ee). Both post-encoder exits that name a removal must
     // sample it immediately before their own receipt line, never before a potentially blocking failure line.
     ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("framesToExport,partialRemoved)")));
-    ASSERT_EQ(2, countOccurrences(collapsed, QStringLiteral("removeRenderedPartial(")));
+    // BATCH-SCALE-POOL-HOIST-1 r7: the third call is the exit of a scale pool that cannot start. It names no removal: its
+    // answer is dropped, and a file that stays is named by the helper's own warning.
+    ASSERT_EQ(3, countOccurrences(collapsed, QStringLiteral("removeRenderedPartial(")));
+    ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral(
+        "if(scalePoolFailed)removeRenderedPartial(partialPath);elseQFile::remove(partialPath);"
+        "BatchLogger::err(QStringLiteral(\"[BATCH]ERROR:BatchRunnerrendered-videoencodefailed.")));
     ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral(
         "if(reconstructionFailed){constQStringremoved=removeRenderedPartial(partialPath);"
         "BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_DUAL_ISO_ABORTED")));
