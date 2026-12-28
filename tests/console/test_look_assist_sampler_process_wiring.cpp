@@ -119,7 +119,7 @@ TEST(LookAssistSamplerProcessWiring, TheSamplerRecordIsLoggedAtTheTopOfTheComple
     const int record = body.indexOf(QStringLiteral("QStringLiteral(\"look_assist.dynamic.sampler\")"));
     const int firstReturn = body.indexOf(QStringLiteral("return;"), lambda);
     // CPU-S1-FS-PLAY-FREEZE-940MS-2: the landing starts the grade-set worker where it built the grades itself.
-    const int gradeSet = body.indexOf(QStringLiteral("startDynamicLookSet( identity );"));
+    const int gradeSet = body.indexOf(QStringLiteral("prepareDynamicLookSet();"));
     ASSERT_TRUE(lambda > 0 && record > lambda);
     ASSERT_TRUE(firstReturn > record && gradeSet > record);
     ASSERT_EQ(1, static_cast<int>(body.count(QStringLiteral("look_assist.dynamic.sampler\""))));

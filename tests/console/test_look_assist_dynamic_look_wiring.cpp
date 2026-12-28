@@ -363,10 +363,15 @@ TEST(LookAssistDynamicSetWiring, TheSetStartsFromAPlayingLookupAndAPausedLanding
     // The landing: the key is built inside the guard, and what follows (progress cleanup, the paused refresh) is outside it. A frame
     // that Play holds gets one more draw, whose lookup starts the set.
     ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
-        "redrawHeldFrameForDynamicLook\\(\\);\\s*"
-        "if\\( landedCurve\\.isDynamic\\(\\) && m_pProcessingObject && !ui->actionPlay->isChecked\\(\\) \\) try\\s*"
-        "\\{\\s*const dynamic_look::Identity identity = dynamicLookIdentity\\(\\);[^{}]*startDynamicLookSet\\( identity \\);\\s*\\}\\s*"
-        "catch\\( const std::bad_alloc & \\)\\s*\\{\\s*\\}\\s*logInteractionEvent\\([^{}]*clearLookAssistProgress\\(\\);\\s*requestFrameRefresh\\("))));
+        "redrawHeldFrameForDynamicLook\\(\\);\\s*prepareDynamicLookSet\\(\\);\\s*"
+        "logInteractionEvent\\([^{}]*clearLookAssistProgress\\(\\);\\s*requestFrameRefresh\\("))));
+    ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
+        "void MainWindow::prepareDynamicLookSet\\( void \\)\\s*try\\s*\\{\\s*"
+        "if\\( ui->actionPlay->isChecked\\(\\) \\|\\| !m_pProcessingObject \\|\\| !dynamicLookCurveActive\\(\\) \\) return;\\s*"
+        "const dynamic_look::Identity identity = dynamicLookIdentity\\(\\);\\s*m_dynamicLook\\.keepOnly\\( identity \\);\\s*"
+        "if\\( !m_dynamicLook\\.hasJob \\) startDynamicLookSet\\( identity \\);\\s*\\}\\s*"
+        "catch\\( const std::bad_alloc & \\)\\s*\\{\\s*\\}"))));
+    ASSERT_EQ(3, static_cast<int>(source.count(QStringLiteral("prepareDynamicLookSet(")))); // the definition and two landings
     // The reopened-CinemaDNG grade is built synchronously; the curve is not.
     const QString frame = functionCode(source, QStringLiteral("MainWindow::dynamicLookOverrideForFrame( int frameIndex )"));
     ASSERT_EQ(1, static_cast<int>(frame.count(QStringLiteral("dynamicOverrideCacheEntry( wanted, false )"))));
@@ -672,12 +677,35 @@ TEST(LookAssistDynamicSetWiring, AutomatedPlayWaitsWhileTheGradeSetIsBuilding)
     ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_dynamicLook.builder.building()"))));
     // The set the wait is for: the landing starts it before it lets Auto Play Next go on, and that asks for the state and keeps its timer.
     const QString landing = functionCode(source, QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt("));
-    const int starts = landing.indexOf(QStringLiteral("startDynamicLookSet( identity );"));
+    const int starts = landing.indexOf(QStringLiteral("prepareDynamicLookSet();"));
     ASSERT_TRUE(starts > 0 && landing.indexOf(QStringLiteral("maybeResumeAutoPlayNextAfterLookAssist( ACTIVE_RECEIPT );")) > starts);
     ASSERT_TRUE(functionCode(source, QStringLiteral("void MainWindow::scheduleAutoPlayNextSafetyTimeout( const ReceiptSettings *pendingReceipt, quint64 ticket )"))
         .contains(QRegularExpression(QStringLiteral(
             "&& !state\\.failed && !state\\.ready\\(\\);\\s*if\\( lookAssistStillBusy && m_nextClipAdmission\\.remainingMs\\(\\) > 0 \\)\\s*\\{\\s*"
             "scheduleAutoPlayNextSafetyTimeout\\( pendingReceipt, ticket \\);\\s*return;"))));
+}
+
+// A curve that comes whole, with no sampler run: the private solve of a manual Dual ISO clip at the export anchor, or a cache hit. Both land
+// in applyLookAssistEntry, and the solve's readings count as measured, so automated Play may start right behind it.
+static bool aWholeCurveStartsItsSetBeforeAutomatedPlay(const QString & entry)
+{
+    return entry.contains(QRegularExpression(QStringLiteral(
+        "syncLookAssistDerivedUiToReceipt\\( receipt \\);\\s*if\\( !dynamicSamplingStartedAsync \\)\\s*\\{\\s*"
+        "if\\( !m_exportInProgress \\)\\s*\\{\\s*invalidateGpuPreviewProcessingConfigCache\\(\\);\\s*prepareDynamicLookSet\\(\\);\\s*\\}\\s*"
+        "clearLookAssistProgress\\(\\);\\s*maybeResumeAutoPlayNextAfterLookAssist\\( receipt \\);\\s*\\}")));
+}
+
+TEST(LookAssistDynamicSetWiring, ACurveThatLandsWithoutASamplerStartsItsSetBeforeAutomatedPlayGoesOn)
+{
+    const QString source = mainWindowCode();
+    const QString entry = functionCode(source, QStringLiteral("void MainWindow::applyLookAssistEntry( ReceiptSettings *receipt, int analysisFrame,"));
+    ASSERT_FALSE(entry.isEmpty());
+    ASSERT_TRUE(aWholeCurveStartsItsSetBeforeAutomatedPlay(entry));
+    ASSERT_FALSE(aWholeCurveStartsItsSetBeforeAutomatedPlay(QString(entry).replace(QStringLiteral("prepareDynamicLookSet();"), QString())));
+    // Both ways in, and nothing else, go through it.
+    ASSERT_EQ(3, static_cast<int>(source.count(QStringLiteral("applyLookAssistEntry("))));
+    ASSERT_TRUE(functionCode(source, QStringLiteral("bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysisFrame )"))
+        .contains(QStringLiteral("applyLookAssistEntry( receipt, analysisFrame, cached );")));
 }
 
 TEST(LookAssistDynamicSetWiring, OnlyAnIsolatedAutomationRunCanHoldPlayWithoutADraw)

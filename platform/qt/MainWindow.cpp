@@ -22068,6 +22068,11 @@ void MainWindow::applyLookAssistEntry( ReceiptSettings *receipt, int analysisFra
     syncLookAssistDerivedUiToReceipt( receipt );
     if( !dynamicSamplingStartedAsync )
     {
+        if( !m_exportInProgress )
+        {
+            invalidateGpuPreviewProcessingConfigCache(); // the settings above are the set's base
+            prepareDynamicLookSet();
+        }
         clearLookAssistProgress();
         maybeResumeAutoPlayNextAfterLookAssist( receipt );
     }
@@ -28008,6 +28013,20 @@ catch( const std::bad_alloc & )
 {
 }
 
+// A curve landed (its sampler, or an entry solved or cached whole). Paused, its set starts now, so Play finds it built and automated Play
+// waits for it. While playing the lookup of the next draw starts it.
+void MainWindow::prepareDynamicLookSet( void )
+try
+{
+    if( ui->actionPlay->isChecked() || !m_pProcessingObject || !dynamicLookCurveActive() ) return;
+    const dynamic_look::Identity identity = dynamicLookIdentity();
+    m_dynamicLook.keepOnly( identity );
+    if( !m_dynamicLook.hasJob ) startDynamicLookSet( identity );
+}
+catch( const std::bad_alloc & ) // no memory for the key: no job, and the landing goes on
+{
+}
+
 // GUI thread, one queued call per publication. Held while a Look Assist analysis pumps the event loop: the install reads the processing
 // object the analysis changes. Held work comes back here and asks again. Without memory to hold it the set stays in the outbox, and the
 // next playing tick takes it; no exception leaves a Qt callback.
@@ -28274,17 +28293,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 m_completedLookSample = { sampledTarget, result.generation, cutIn0, cutOut0,
                                           sampledAnchor, measuredKeys, acceptedDeliveredKeys };
             invalidateGpuPreviewProcessingConfigCache();
-            // Paused, the set starts now, so Play finds it built. While playing the lookup of the next draw starts it.
             redrawHeldFrameForDynamicLook();
-            if( landedCurve.isDynamic() && m_pProcessingObject && !ui->actionPlay->isChecked() ) try
-            {
-                const dynamic_look::Identity identity = dynamicLookIdentity();
-                m_dynamicLook.keepOnly( identity );
-                if( !m_dynamicLook.hasJob ) startDynamicLookSet( identity );
-            }
-            catch( const std::bad_alloc & ) // no memory for the key: no job, and the landing goes on
-            {
-            }
+            prepareDynamicLookSet();
             logInteractionEvent(
                 QStringLiteral("look_assist.dynamic.sample_complete"),
                 QStringLiteral("keyframes=%1 dynamic=%2 curve_source=%3 measured_keyframes=%4 measured_dynamic=%5 trim_exp=%6 trim_temp=%7 trim_tint=%8 keys=%9 measured_keys=%10")
