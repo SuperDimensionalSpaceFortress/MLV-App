@@ -102,6 +102,7 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "- name: Run pipeline_tests --check-golden (bounded shards)",
     "if: needs.protected-check-route.outputs.product == 'true'",
     "run: |",
+    "Remove-Item Env:OMP_NUM_THREADS, Env:OMP_NUM_THREADS_ALL, Env:OMP_THREAD_LIMIT -ErrorAction SilentlyContinue",
     "$env:PATH = \"$env:QT_ROOT_DIR\\bin;$env:MINGW_ROOT\\bin;$env:PATH\"",
     "$env:MLVAPP_CRASH_FORENSICS_AUTOINSTALL = \"1\"",
     "$env:MLVAPP_CRASH_FORENSICS_LOG_DIR = Join-Path $env:RUNNER_TEMP \"pipeline-crash-forensics\"",
@@ -1412,7 +1413,7 @@ PWSH = shutil.which("pwsh")
 # outside the pipeline step (pinned line by line in EXPECTED_STEP_BODY) is pinned by fingerprint:
 # non-blank lines with their indentation, line comments dropped. A change here is a decision to
 # re-measure the seeds when it adds work, then re-pin.
-PART_JOB_SHA256 = "eaa7b27686d716af2b2bf4ca7c0f42bfacce831d5be61a15ad1ea3ba3eb6217d"
+PART_JOB_SHA256 = "0fa1c72669b19baffebfc5d718ab487205bee7e744cdd583a4e2089c790e6e21"
 
 
 def _part_job_fingerprint(part_job: str) -> str:

@@ -797,7 +797,7 @@ jobs:
       - name: Run console_tests --check-golden
         if: needs.protected-check-route.outputs.product == 'true' && matrix.part == 1
         run: |
-          Remove-Item Env:OMP_NUM_THREADS, Env:OMP_NUM_THREADS_ALL -ErrorAction SilentlyContinue
+          Remove-Item Env:OMP_NUM_THREADS, Env:OMP_NUM_THREADS_ALL, Env:OMP_THREAD_LIMIT -ErrorAction SilentlyContinue
           $env:PATH = "$env:QT_ROOT_DIR\bin;$env:MINGW_ROOT\bin;$env:PATH"
           & "tests\build-ci-console\release\console_tests.exe" --check-golden
 
@@ -897,6 +897,7 @@ jobs:
       - name: Run pipeline_tests --check-golden (bounded shards)
         if: needs.protected-check-route.outputs.product == 'true'
         run: |
+          Remove-Item Env:OMP_NUM_THREADS, Env:OMP_NUM_THREADS_ALL, Env:OMP_THREAD_LIMIT -ErrorAction SilentlyContinue
           $env:PATH = "$env:QT_ROOT_DIR\bin;$env:MINGW_ROOT\bin;$env:PATH"
           $env:MLVAPP_CRASH_FORENSICS_AUTOINSTALL = "1"
           $env:MLVAPP_CRASH_FORENSICS_LOG_DIR = Join-Path $env:RUNNER_TEMP "pipeline-crash-forensics"

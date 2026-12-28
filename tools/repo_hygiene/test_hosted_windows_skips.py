@@ -469,6 +469,28 @@ class PytestJobTests(unittest.TestCase):
                                  (5, 1, 1, 1), out)
                 self.assertIn(f"{skips.MARKER}: this runner would skip the test: pwsh is not on PATH, so the installed heavy-slot", out)
 
+    def test_oracle_steps_clear_omp_thread_controls(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        required_vars = ("OMP_NUM_THREADS", "OMP_NUM_THREADS_ALL", "OMP_THREAD_LIMIT")
+        expected_clear = (
+            "Remove-Item Env:OMP_NUM_THREADS, Env:OMP_NUM_THREADS_ALL, Env:OMP_THREAD_LIMIT "
+            "-ErrorAction SilentlyContinue"
+        )
+        for step_name in (
+            "Run console_tests --check-golden",
+            "Run pipeline_tests --check-golden (bounded shards)",
+        ):
+            with self.subTest(step=step_name):
+                marker = f"- name: {step_name}\n"
+                start = workflow.find(marker)
+                self.assertNotEqual(start, -1, f"missing step {step_name}")
+                run_idx = workflow.find("run: |", start)
+                self.assertNotEqual(run_idx, -1, f"missing run block in {step_name}")
+                first_cmd_line = workflow[run_idx:].splitlines()[1].strip()
+                self.assertEqual(first_cmd_line, expected_clear)
+                for var in required_vars:
+                    self.assertIn(f"Env:{var}", first_cmd_line)
+
 
 if __name__ == "__main__":
     unittest.main()
