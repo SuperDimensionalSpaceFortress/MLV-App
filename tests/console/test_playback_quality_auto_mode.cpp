@@ -91,9 +91,10 @@ struct CpuScaleRun
 {
     PlaybackQualityCpuAutoScaleController ctrl;
     int scale;
+    double budgetMs;
 
-    explicit CpuScaleRun( int startScale )
-        : scale( startScale )
+    explicit CpuScaleRun( int startScale, double frameBudgetMs = kCpuBudgetMs )
+        : scale( startScale ), budgetMs( frameBudgetMs )
     {
         ctrl.reset( startScale );
     }
@@ -101,7 +102,7 @@ struct CpuScaleRun
     int step( const CpuSample & sample )
     {
         scale = ctrl.recordFrameAndDecide(
-            scale, sample.workMs, sample.presentMs, kCpuBudgetMs );
+            scale, sample.workMs, sample.presentMs, budgetMs );
         return scale;
     }
 
@@ -149,6 +150,47 @@ void expect_recovery_after_passing_overload( int steps )
         ASSERT_EQ( 52 + 28 * i, stepsUpAt[static_cast<size_t>( i )] );
     }
     ASSERT_EQ( 1, run.ctrl.minAllowedScale() );
+}
+
+/* The most changes of scale that `samples` samples from full resolution can hold,
+ * whatever the load does. A step down starts a wait of 48 samples (and 4 of
+ * warmup) before the next step up, and each wait is twice the one before, up to
+ * 12288. One wait allows at most three steps up, and there are at most three more
+ * steps down than up. */
+int most_scale_changes( int samples )
+{
+    int waits = 0;
+    int wait = 48;
+    for ( int used = wait + 4; used <= samples; used += wait + 4 )
+    {
+        ++waits;
+        wait = wait * 2 < 12288 ? wait * 2 : 12288;
+    }
+    return 3 + 6 * waits;
+}
+
+/* Repeats `light` light samples, `heavy` heavy ones and `light2` light ones, and
+ * returns the number of changes of scale after each of `marks` samples. */
+std::vector<int> scale_changes_of_a_loop( int light, int heavy, int light2, const std::vector<int> & marks )
+{
+    CpuScaleRun run( 1 );
+    std::vector<int> changesAt;
+    int changes = 0;
+    const int lap = light + heavy + light2;
+    for ( int sample = 0; changesAt.size() < marks.size(); ++sample )
+    {
+        if ( sample == marks[changesAt.size()] )
+        {
+            changesAt.push_back( changes );
+        }
+        const int at = sample % lap;
+        const int before = run.scale;
+        if ( run.step( at >= light && at < light + heavy ? kCpuHeavy : kCpuLight ) != before )
+        {
+            ++changes;
+        }
+    }
+    return changesAt;
 }
 
 /* Clears one environment variable for a row and puts it back. */
@@ -225,6 +267,19 @@ struct AutoQualityPlay
             scale = ctrl.recordFrameAndDecide(
                 scale, sample.workMs, sample.presentMs, kCpuBudgetMs );
         }
+    }
+
+    /* MainWindow::applyPlaybackAutoTargetFps during this Play. */
+    void changeAutoTarget( int autoTargetFps )
+    {
+        const bool owns = controller_owns(
+            PlaybackQualityMode::Auto, 0, 0, false, false, true, cuda );
+        targetFps = autoTargetFps;
+        sampler.reset();
+        intervals = 0;
+        reason = PlaybackQualityAutoDecisionReason::WarmupHq;
+        hq = true;
+        scale = playbackScaleAfterAutoRunReset( ctrl, scale, startScale, owns );
     }
 };
 
@@ -769,23 +824,130 @@ TEST(PlaybackQualityCpuAutoScaleRecovery, OnlyAnUpgradeInsideItsProbationLocksTh
 }
 
 /* Row 5: a load that comes and goes. Each upgrade that is left again doubles
- * the wait for the next one, up to 384 samples, and reset() forgets it. */
+ * the wait for the next one, up to 12288 samples, and reset() forgets it. */
 TEST(PlaybackQualityCpuAutoScaleRecovery, RepeatedOverloadsWaitLongerForEachUpgrade)
 {
     CpuScaleRun run( 1 );
-    const int expected[] = { 52, 100, 196, 388, 388 };
+    const int expected[] = { 52, 100, 196, 388, 772, 1540, 3076, 6148, 12292, 12292 };
     for ( const int samples : expected )
     {
         run.feed( kCpuLight, 60 );
         ASSERT_EQ( 1, run.scale );
         ASSERT_TRUE( run.samplesUntil( 2, kCpuHeavy, 100 ) > 0 );
-        ASSERT_EQ( samples, run.samplesUntil( 1, kCpuLight, 1000 ) );
+        ASSERT_EQ( samples, run.samplesUntil( 1, kCpuLight, 20000 ) );
     }
 
     run.ctrl.reset( 1 );
     run.feed( kCpuHeavy, 14 );
     ASSERT_EQ( 2, run.scale );
     ASSERT_EQ( 52, run.samplesUntil( 1, kCpuLight, 1000 ) );
+}
+
+/* r2, sol 1: a short overload that comes back every 451 samples. With a wait that
+ * stops growing at 384 samples the scale changed in every lap, for ever. */
+TEST(PlaybackQualityCpuAutoScaleRecovery, AnOverloadThatKeepsComingBackSettles)
+{
+    ASSERT_EQ( 69, most_scale_changes( 60000 ) );
+    const int changes = scale_changes_of_a_loop( 60, 3, 388, { 60000 } )[0];
+    ASSERT_TRUE( changes >= 2 );
+    ASSERT_TRUE( changes <= 69 );
+}
+
+/* The same bound for every period of the overload and at several lengths of Play,
+ * so that no period keeps the scale moving. */
+TEST(PlaybackQualityCpuAutoScaleRecovery, NoPeriodOfAnOverloadKeepsTheScaleMoving)
+{
+    const std::vector<int> marks = { 7500, 15000, 30000, 60000 };
+    std::string worst;
+    for ( const int heavy : { 3, 14, 28, 60 } )
+    for ( int light = 20; light <= 2000; light += 90 )
+    {
+        const std::vector<int> changes = scale_changes_of_a_loop( light, heavy, 0, marks );
+        for ( size_t i = 0; i < marks.size(); ++i )
+        {
+            if ( changes[i] > most_scale_changes( marks[i] ) && worst.empty() )
+            {
+                worst = "light " + std::to_string( light ) + " heavy " + std::to_string( heavy )
+                    + ": " + std::to_string( changes[i] ) + " changes in "
+                    + std::to_string( marks[i] ) + " samples";
+            }
+        }
+    }
+    ASSERT_EQ( std::string(), worst );
+}
+
+/* r2, luna 1 and sol 2: a clip slower than 2 fps has intervals above 500 ms all the
+ * time. A late one is a late frame there, not a pause. */
+TEST(PlaybackQualityCpuAutoScaleRecovery, ALateSlowClipIsNotSharpened)
+{
+    CpuScaleRun twoAndAHalf( 8, playbackCpuAutoScaleBudgetMs( 2.5 ) );
+    twoAndAHalf.feed( CpuSample{ 5.0, 501.0 }, 28 );
+    ASSERT_EQ( 8, twoAndAHalf.scale );
+    CpuScaleRun justInside( 8, playbackCpuAutoScaleBudgetMs( 2.5 ) );
+    justInside.feed( CpuSample{ 5.0, 500.0 }, 28 );
+    ASSERT_EQ( 8, justInside.scale );
+
+    CpuScaleRun one( 2, playbackCpuAutoScaleBudgetMs( 1.0 ) );
+    for ( int i = 0; i < 28; ++i )
+    {
+        one.step( CpuSample{ 60.0, 1250.0 } );
+        ASSERT_TRUE( one.scale >= 2 );
+    }
+}
+
+TEST(PlaybackQualityCpuAutoScaleRecovery, ASlowClipOnTimeIsSharpenedAsBefore)
+{
+    CpuScaleRun twoAndAHalf( 8, playbackCpuAutoScaleBudgetMs( 2.5 ) );
+    ASSERT_EQ( 28, twoAndAHalf.samplesUntil( 4, CpuSample{ 5.0, 400.0 }, 100 ) );
+    CpuScaleRun one( 2, playbackCpuAutoScaleBudgetMs( 1.0 ) );
+    ASSERT_EQ( 28, one.samplesUntil( 1, CpuSample{ 60.0, 1000.0 }, 100 ) );
+}
+
+/* One pause in a clip of 1 fps that is on time: a gap of four frames counts, a
+ * longer one does not. */
+TEST(PlaybackQualityCpuAutoScaleRecovery, AGapOfMoreThanFourFramesIsAPause)
+{
+    CpuScaleRun late( 1, playbackCpuAutoScaleBudgetMs( 1.0 ) );
+    late.feed( CpuSample{ 60.0, 1000.0 }, 30 );
+    late.step( CpuSample{ 60.0, 4000.0 } );
+    ASSERT_EQ( 2, late.scale );
+
+    CpuScaleRun paused( 1, playbackCpuAutoScaleBudgetMs( 1.0 ) );
+    paused.feed( CpuSample{ 60.0, 1000.0 }, 30 );
+    paused.step( CpuSample{ 60.0, 4001.0 } );
+    paused.feed( CpuSample{ 60.0, 1000.0 }, 60 );
+    ASSERT_EQ( 1, paused.scale );
+}
+
+/* Which intervals count, for every rate from 1 to 120 fps: with little work the
+ * scale steps down if and only if the interval counts and is late. All limits are
+ * whole numbers here: 1.10 frames is 11000 / fps tenths of a millisecond. */
+TEST(PlaybackQualityCpuAutoScaleRecovery, OnlyClipsBelowEightFpsCountLongerIntervals)
+{
+    std::string wrong;
+    int newlyCounted = 0;
+    for ( int fps = 1; fps <= 120; ++fps )
+    {
+        std::vector<int> intervals = { 499, 500, 501, 4000 / fps, 4000 / fps + 1 };
+        for ( int ms = 1; ms <= 4600; ms += 13 ) intervals.push_back( ms );
+        for ( const int ms : intervals )
+        {
+            if ( ms * fps * 10 == 11000 ) continue; /* on the limit itself */
+            const bool late = ms * fps * 10 > 11000;
+            const bool oldRule = ms <= 500;
+            const bool counts = oldRule || ms * fps <= 4000;
+            if ( fps >= 8 ) ASSERT_EQ( oldRule, counts );
+            if ( counts && !oldRule ) ++newlyCounted;
+            CpuScaleRun run( 1, playbackCpuAutoScaleBudgetMs( fps ) );
+            run.feed( CpuSample{ 0.5, static_cast<double>( ms ) }, 14 );
+            if ( ( run.scale == 2 ) != ( counts && late ) && wrong.empty() )
+            {
+                wrong = std::to_string( fps ) + " fps, " + std::to_string( ms ) + " ms";
+            }
+        }
+    }
+    ASSERT_TRUE( newlyCounted > 100 );
+    ASSERT_EQ( std::string(), wrong );
 }
 
 /* Row 6: little work, but the frames still come late. */
@@ -889,6 +1051,16 @@ TEST(PlaybackQualityScaleOwner, APinnedX8BelongsToThePolicy)
     ASSERT_FALSE( controller_owns( PlaybackQualityMode::Fast, 0, 0, /*pinnedX8*/true ) );
 }
 
+/* r2, luna 3 and sol 4: a display that can run OpenGL compute reads as usable
+ * reconstruction, also when MLVAPP_GPU_PLAYBACK_RECON=0 switches it off. */
+TEST(PlaybackQualityScaleOwner, ReconstructionThatIsSwitchedOffOwnsNoScale)
+{
+    ASSERT_TRUE( controller_owns( PlaybackQualityMode::Auto, 0, 0, false, false, true,
+                                  /*cuda*/true, /*reconRequested*/false ) );
+    ASSERT_FALSE( controller_owns( PlaybackQualityMode::Auto, 0, 0, false, false, true,
+                                   /*cuda*/true, /*reconRequested*/true ) );
+}
+
 TEST(PlaybackQualityScaleOwner, TableOfAllInputs)
 {
     const PlaybackQualityMode modes[] = {
@@ -901,14 +1073,16 @@ TEST(PlaybackQualityScaleOwner, TableOfAllInputs)
     for ( const PlaybackQualityMode mode : modes )
     for ( const int env : envScales )
     for ( const int gui : guiScales )
-    for ( int bits = 0; bits < 16; ++bits )
+    for ( int bits = 0; bits < 32; ++bits )
     {
         const bool playing = ( bits & 1 ) != 0;
         const bool cuda = ( bits & 2 ) != 0;
         const bool pinned = ( bits & 4 ) != 0;
         const bool diagnostic = ( bits & 8 ) != 0;
-        const bool owns = controller_owns( mode, env, gui, pinned, diagnostic, playing, cuda );
-        if ( !playing || cuda || pinned || diagnostic ) ASSERT_FALSE( owns );
+        const bool recon = ( bits & 16 ) != 0;
+        const bool owns =
+            controller_owns( mode, env, gui, pinned, diagnostic, playing, cuda, recon );
+        if ( !playing || ( cuda && recon ) || pinned || diagnostic ) ASSERT_FALSE( owns );
         if ( env > 0 ) ASSERT_FALSE( owns );
         if ( env == 0 && gui != 0 ) ASSERT_FALSE( owns );
         if ( owns )
@@ -917,10 +1091,11 @@ TEST(PlaybackQualityScaleOwner, TableOfAllInputs)
             ++ownedInMode[static_cast<int>( mode )];
         }
     }
-    /* One combination of the four flags, times env auto with any of five GUI
-     * scales plus no env with an automatic GUI scale. */
-    for ( const int count : ownedInMode ) ASSERT_EQ( 6, count );
-    ASSERT_EQ( 30, owned );
+    /* Three combinations of the five flags (usable and requested reconstruction are
+     * not both on), times env auto with any of five GUI scales plus no env with an
+     * automatic GUI scale. */
+    for ( const int count : ownedInMode ) ASSERT_EQ( 18, count );
+    ASSERT_EQ( 90, owned );
 }
 
 /* Row 9: Auto quality on a CPU-only machine. */
@@ -975,6 +1150,81 @@ TEST(PlaybackQualityScaleOwner, AutoQualityWithoutCudaRecoversFromAPassingOverlo
     for ( int i = 0; i < 300; ++i ) play.present( kCpuLight );
     ASSERT_EQ( 1, play.scale );
     ASSERT_TRUE( play.hq );
+}
+
+/* r2, luna 2 and sol 3: the Auto Target menu during Play. It is the sampler's
+ * target, so a scale of the controller stays, with its limit and its wait. */
+TEST(PlaybackQualityScaleOwner, ANewAutoTargetKeepsTheControllersScale)
+{
+    ScopedClearedEnv scaleEnv( "MLVAPP_PLAYBACK_SCALE_FACTOR" );
+    AutoQualityPlay play( /*cudaUsable*/false );
+    ASSERT_EQ( 2, play.startScale );
+    for ( int i = 0; i < 100; ++i ) play.present( kCpuLight );
+    ASSERT_EQ( 1, play.scale );
+
+    play.changeAutoTarget( 60 );
+    ASSERT_EQ( 1, play.scale );
+    ASSERT_EQ( 1, play.ctrl.minAllowedScale() );
+    expect_reason( "warmup_hq", play.reason );
+    for ( int i = 0; i < 300; ++i )
+    {
+        play.present( kCpuLight );
+        ASSERT_EQ( 1, play.scale );
+    }
+    /* The sampler goes on with the new target. */
+    expect_reason( "missed_target_fast", play.reason );
+}
+
+TEST(PlaybackQualityScaleOwner, ANewAutoTargetKeepsTheControllersLimit)
+{
+    ScopedClearedEnv scaleEnv( "MLVAPP_PLAYBACK_SCALE_FACTOR" );
+    AutoQualityPlay play( /*cudaUsable*/false );
+    for ( int i = 0; i < 200; ++i ) play.present( play.scale <= 2 ? kCpuHeavy : kCpuLight );
+    ASSERT_EQ( 4, play.scale );
+    ASSERT_EQ( 4, play.ctrl.minAllowedScale() );
+
+    play.changeAutoTarget( 60 );
+    ASSERT_EQ( 4, play.scale );
+    ASSERT_EQ( 4, play.ctrl.minAllowedScale() );
+    for ( int i = 0; i < 2000; ++i )
+    {
+        play.present( play.scale <= 2 ? kCpuHeavy : kCpuLight );
+        ASSERT_EQ( 4, play.scale );
+    }
+}
+
+TEST(PlaybackQualityScaleOwner, ANewAutoTargetKeepsTheControllersWait)
+{
+    ScopedClearedEnv scaleEnv( "MLVAPP_PLAYBACK_SCALE_FACTOR" );
+    /* The menu is used at every point of a doubled wait of 100 samples. */
+    for ( int changeAt = 0; changeAt < 100; ++changeAt )
+    {
+        AutoQualityPlay play( /*cudaUsable*/false );
+        for ( int i = 0; i < 100; ++i ) play.present( kCpuLight );
+        ASSERT_EQ( 1, play.scale );
+        for ( int i = 0; i < 14 && play.scale == 1; ++i ) play.present( kCpuHeavy );
+        ASSERT_EQ( 2, play.scale );
+        int back = 0;
+        for ( int i = 0; i < 200 && play.scale == 2; ++i )
+        {
+            if ( i == changeAt ) play.changeAutoTarget( 60 );
+            play.present( kCpuLight );
+            ++back;
+        }
+        ASSERT_EQ( 100, back );
+    }
+}
+
+/* As on master: the sampler's scale starts again with the new target. */
+TEST(PlaybackQualityScaleOwner, ANewAutoTargetResetsACudaSession)
+{
+    ScopedClearedEnv scaleEnv( "MLVAPP_PLAYBACK_SCALE_FACTOR" );
+    AutoQualityPlay play( /*cudaUsable*/true );
+    ASSERT_EQ( 4, play.startScale );
+    play.scale = 2;
+    play.changeAutoTarget( 60 );
+    ASSERT_EQ( 4, play.scale );
+    ASSERT_EQ( 1, play.ctrl.minAllowedScale() );
 }
 
 /* The HQ choice is the controller's session's own: a missed target of the
@@ -1083,6 +1333,38 @@ TEST(PlaybackQualityScaleOwner, FinishPresentedFrameAsksOnceAndGatesBothSides)
     ASSERT_EQ( 1, static_cast<int>( gated.count( QStringLiteral( "if(" ) ) ) );
     ASSERT_TRUE( gated.contains( QStringLiteral(
         "const double budgetMs = playbackCpuAutoScaleBudgetMs( getPlaybackFramerate() );" ) ) );
+}
+
+/* Only the Auto Target menu may keep the controller's scale. Its question is asked
+ * before the reset, which clears a part of the answer. */
+TEST(PlaybackQualityScaleOwner, OnlyTheAutoTargetMenuKeepsTheControllersScale)
+{
+    const QString target = main_window_function(
+        QStringLiteral( "void MainWindow::applyPlaybackAutoTargetFps( int targetFps, bool persist )" ) );
+    ASSERT_EQ( 1, static_cast<int>( target.count( QStringLiteral(
+        "resetPlaybackQualityAutoRunState( cpuAutoScaleControllerOwnsScale() );" ) ) ) );
+
+    const QString reset = main_window_function( QStringLiteral(
+        "void MainWindow::resetPlaybackQualityAutoRunState( bool controllerKeepsScale )" ) );
+    ASSERT_TRUE( reset.contains( QStringLiteral(
+        "{ const int activeScale = m_playbackQualityActiveScale; "
+        "seedPlaybackQualityActiveStateForCurrentContext();" ) ) );
+    ASSERT_TRUE( reset.contains( QStringLiteral(
+        "m_playbackQualityActiveScale = playbackScaleAfterAutoRunReset( m_cpuAutoScaleController, "
+        "activeScale, m_playbackQualityActiveScale, controllerKeepsScale );" ) ) );
+    ASSERT_TRUE( reset.contains( QStringLiteral(
+        "if( !controllerKeepsScale ) { m_cpuAutoScaleLastPresentTime = 0.0; }" ) ) );
+    ASSERT_FALSE( reset.contains( QStringLiteral( "m_cpuAutoScaleController.reset(" ) ) );
+
+    QFile file( repo_file_path( QStringLiteral( "platform/qt/MainWindow.cpp" ) ) );
+    ASSERT_TRUE( file.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    const QString source = QString::fromUtf8( file.readAll() );
+    const int all = static_cast<int>( source.count(
+        QStringLiteral( " resetPlaybackQualityAutoRunState(" ) ) );
+    const int plain = static_cast<int>( source.count(
+        QStringLiteral( " resetPlaybackQualityAutoRunState();" ) ) );
+    ASSERT_TRUE( plain > 0 );
+    ASSERT_EQ( plain + 1, all );
 }
 
 TEST(PlaybackQualityScaleOwner, ThePolicyDecisionUsesTheSharedX8Member)

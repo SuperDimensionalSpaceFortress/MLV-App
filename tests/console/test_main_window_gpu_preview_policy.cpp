@@ -4,6 +4,7 @@
 #include "../common/repo_paths.h"
 
 #include "../../platform/qt/MainWindowGpuPreviewPolicy.h"
+#include "../../platform/qt/PlaybackQualityPolicy.h"
 #include "../../src/processing/processing_object.h"
 
 #include <QFile>
@@ -406,6 +407,33 @@ TEST(MainWindowGpuPreviewPolicy, OpenGlComputeCannotOverrideSuppressionOrLoss)
     in.sessionDeviceLost = true;
     ASSERT_FALSE(mainWindowCanSeedR16AmazeTextureAdmission(state, in));
     ASSERT_FALSE(mainWindowCudaPlaybackReconBackendUsable(false, true, true, false, false, false, true));
+}
+
+/* CPU-AUTO-SCALE-RECOVERY-ON-MASTER-1 r2: an OpenGL 4.3 display without CUDA, with
+ * MLVAPP_GPU_PLAYBACK_RECON=0. The shared answer stays "usable" for its other
+ * callers; only the owner of the scale asks whether reconstruction is on. */
+TEST(MainWindowGpuPreviewPolicy, OpenGlComputeWithReconSwitchedOffLeavesTheScaleToTheCpuController)
+{
+    const bool usable = mainWindowCudaPlaybackReconBackendUsable(
+        /*cudaSuppressed*/ false, /*sessionDeviceLost*/ false, /*backendDecisionManaged*/ false,
+        /*backendDecisionEffectiveCuda*/ false, /*backendProbeCudaUsable*/ false,
+        /*observedCudaPlaybackReconInSession*/ false, /*openGlComputePlaybackActive*/ true);
+    ASSERT_TRUE(usable);
+    for (const bool reconRequested : {false, true})
+    {
+        ASSERT_EQ(!reconRequested, playbackCpuAutoScaleControllerOwnsScale(
+            /*playing*/ true, usable, reconRequested, PlaybackQualityMode::Auto,
+            /*envScaleOverride*/ 0, /*guiScaleOverride*/ 0,
+            /*policyPinsX8*/ false, /*autoDiagnosticActive*/ false));
+    }
+
+    // The reader that answers the question in MainWindow.
+    const QString reader = functionBodyToBrace(
+        readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp")),
+        QStringLiteral("static bool playback_recon_requested_by_environment()"));
+    ASSERT_TRUE(reader.contains(QStringLiteral(
+        "qEnvironmentVariable(\"MLVAPP_GPU_PLAYBACK_RECON\").trimmed();")));
+    ASSERT_TRUE(reader.contains(QStringLiteral("return value != QStringLiteral(\"0\")")));
 }
 
 TEST(MainWindowGpuPreviewPolicy, R16AdmissionSeedStateMachineRetriesAfterPlayAndHandlesUnmanagedLaunch)
