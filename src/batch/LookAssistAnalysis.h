@@ -262,6 +262,34 @@ bool lookAssistIsHighKeyScene( const LookAssistStats &stats,
                                const LookAssistStats *colorStats = nullptr,
                                const LookAssistStats *displayStats = nullptr );
 
+/* True for an intentionally underexposed high-DR / ETTR scene (e.g., dark buildings under a bright,
+ * unclipped sky): dark midtones with broad, bright, unclipped highlights (not night, not already blown out,
+ * not flat noise floor, and not high-key). Pure additive gate: normal daylight, night, tungsten, and
+ * clipped-highlight scenes return false. */
+bool lookAssistIsEttrSkyProtectedScene( LookAssistScene scene,
+                                        const LookAssistStats &stats,
+                                        const LookAssistStats *displayStats = nullptr,
+                                        bool floorLiftedNight = false,
+                                        bool flatNoiseFloor = false,
+                                        bool highKeyScene = false );
+
+struct LookAssistEttrSkyRecovery
+{
+    bool applied = false;
+    int targetHighlights = 0;
+    int targetShadows = 0;
+    int maxExposureLift = 0;
+};
+
+/* Computes the conservative highlight-protect + shadow-lift adjustment for an ETTR sky-protected frame.
+ * Never alters normal, night, high-key, or already-clipped frames (returns applied=false). */
+LookAssistEttrSkyRecovery lookAssistComputeEttrSkyRecovery( LookAssistScene scene,
+                                                            const LookAssistStats &stats,
+                                                            const LookAssistStats *displayStats = nullptr,
+                                                            bool floorLiftedNight = false,
+                                                            bool flatNoiseFloor = false,
+                                                            bool highKeyScene = false );
+
 /* Render the processed thumbnail at an absolute exposure (stops) and return its statistics. */
 typedef std::function<bool( double exposureStops, LookAssistStats *processedStats )> LookAssistRenderFn;
 

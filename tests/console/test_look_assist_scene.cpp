@@ -12785,3 +12785,47 @@ TEST(LookAssistScene, AutoSessionSmokeLogsAndEnforcesSourceFramesConsumed)
     ASSERT_TRUE( window.contains( QStringLiteral("zero_source_frames=%7") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("autoSessionSmokeSummaryExitCode( st->zeroSourceFrameCount )") ) );
 }
+
+TEST(LookAssistScene, EttrSkyProtectedGateHandlesUnderexposedSkyWithoutRegressingOthers)
+{
+    auto makeStats = []( double median, double p95, double p99, double clipHigh, double aboveWhite, double chClip ) {
+        LookAssistStats s;
+        s.median = median;
+        s.p95 = p95;
+        s.p99 = p99;
+        s.clipHigh = clipHigh;
+        s.aboveVideoWhite = aboveWhite;
+        s.channelClipHigh = chClip;
+        return s;
+    };
+
+    // 1. Intentionally underexposed sky + white buildings: dark midtones, broad bright unclipped highlights.
+    const LookAssistStats ettr = makeStats( 42.0, 178.0, 224.0, 0.0005, 0.0, 0.001 );
+    ASSERT_TRUE( lookAssistIsEttrSkyProtectedScene( LookAssistScene::Shade, ettr ) );
+    ASSERT_TRUE( lookAssistIsEttrSkyProtectedScene( LookAssistScene::BrightSun, ettr ) );
+    const LookAssistEttrSkyRecovery rec = lookAssistComputeEttrSkyRecovery( LookAssistScene::Shade, ettr );
+    ASSERT_TRUE( rec.applied );
+    ASSERT_TRUE( rec.targetHighlights <= -35 && rec.targetHighlights >= -50 );
+    ASSERT_TRUE( rec.targetShadows >= 16 && rec.targetShadows <= 30 );
+    ASSERT_TRUE( rec.maxExposureLift >= 45 && rec.maxExposureLift <= 100 );
+
+    // 2. Normal daylight: median is not dark -> gate stays OFF.
+    const LookAssistStats normalDay = makeStats( 118.0, 195.0, 232.0, 0.0, 0.0, 0.0 );
+    ASSERT_FALSE( lookAssistIsEttrSkyProtectedScene( LookAssistScene::Shade, normalDay ) );
+    ASSERT_FALSE( lookAssistComputeEttrSkyRecovery( LookAssistScene::Shade, normalDay ).applied );
+
+    // 3. Night scene -> gate stays OFF.
+    ASSERT_FALSE( lookAssistIsEttrSkyProtectedScene( LookAssistScene::Night, ettr ) );
+
+    // 4. Already-clipped sky / blown highlights -> gate stays OFF.
+    const LookAssistStats clipped = makeStats( 42.0, 210.0, 248.0, 0.01, 0.0, 0.01 );
+    ASSERT_FALSE( lookAssistIsEttrSkyProtectedScene( LookAssistScene::BrightSun, clipped ) );
+
+    const LookAssistStats overWhite = makeStats( 42.0, 200.0, 236.0, 0.0, 0.01, 0.0 );
+    ASSERT_FALSE( lookAssistIsEttrSkyProtectedScene( LookAssistScene::Shade, overWhite ) );
+
+    // 5. High-key, floor-lifted night, and flat noise floor -> gate stays OFF.
+    ASSERT_FALSE( lookAssistIsEttrSkyProtectedScene( LookAssistScene::Shade, ettr, nullptr, true, false, false ) );
+    ASSERT_FALSE( lookAssistIsEttrSkyProtectedScene( LookAssistScene::Shade, ettr, nullptr, false, true, false ) );
+    ASSERT_FALSE( lookAssistIsEttrSkyProtectedScene( LookAssistScene::Shade, ettr, nullptr, false, false, true ) );
+}

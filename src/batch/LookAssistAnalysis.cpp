@@ -319,6 +319,55 @@ bool lookAssistIsHighKeyScene( const LookAssistStats &stats,
     return false;
 }
 
+bool lookAssistIsEttrSkyProtectedScene( LookAssistScene scene,
+                                        const LookAssistStats &stats,
+                                        const LookAssistStats *displayStats,
+                                        bool floorLiftedNight,
+                                        bool flatNoiseFloor,
+                                        bool highKeyScene )
+{
+    if( highKeyScene || floorLiftedNight || flatNoiseFloor ) return false;
+    if( scene == LookAssistScene::Night ) return false;
+
+    const LookAssistStats &luma = ( displayStats && displayStats->median > 0.0 ) ? *displayStats : stats;
+    if( !std::isfinite( luma.median ) || !std::isfinite( luma.p95 ) || !std::isfinite( luma.p99 ) )
+        return false;
+
+    // Dark midtones (underexposed foreground / white buildings) paired with broad, bright, unclipped highlights.
+    if( luma.median <= 16.0 || luma.median > 72.0 ) return false;
+    if( luma.p95 < 140.0 || luma.p99 < 190.0 || luma.p99 > 245.0 ) return false;
+    if( luma.p95 - luma.median < 80.0 ) return false;
+
+    // Never push already-clipping highlights or severe channel clipping.
+    if( stats.clipHigh > 0.002 || luma.clipHigh > 0.002 ) return false;
+    if( stats.aboveVideoWhite > 0.002 || luma.aboveVideoWhite > 0.002 ) return false;
+    if( stats.channelClipHigh > 0.005 || luma.channelClipHigh > 0.005 ) return false;
+
+    return true;
+}
+
+LookAssistEttrSkyRecovery lookAssistComputeEttrSkyRecovery( LookAssistScene scene,
+                                                            const LookAssistStats &stats,
+                                                            const LookAssistStats *displayStats,
+                                                            bool floorLiftedNight,
+                                                            bool flatNoiseFloor,
+                                                            bool highKeyScene )
+{
+    LookAssistEttrSkyRecovery out;
+    if( !lookAssistIsEttrSkyProtectedScene( scene, stats, displayStats, floorLiftedNight, flatNoiseFloor, highKeyScene ) )
+        return out;
+
+    const LookAssistStats &luma = ( displayStats && displayStats->median > 0.0 ) ? *displayStats : stats;
+    const double midDeficit = qBound( 0.0, ( 76.0 - luma.median ) / 56.0, 1.0 );
+    out.applied = true;
+    // Pull highlights down to protect the sky and white facades, lift shadows gently without washing out blacks,
+    // and allow only a bounded midtone exposure lift that scales with the underexposure deficit.
+    out.targetHighlights = -35 - qRound( 15.0 * midDeficit );
+    out.targetShadows = 16 + qRound( 14.0 * midDeficit );
+    out.maxExposureLift = 45 + qRound( 55.0 * midDeficit );
+    return out;
+}
+
 LookAssistScene classifyLookAssistScene( const LookAssistStats &stats )
 {
     if( ( stats.p95 >= 220.0 || stats.clipHigh > 0.015 ) && !lookAssistIsHighKeyScene( stats ) )
@@ -4960,6 +5009,18 @@ LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
         preset.contrast = qMin( preset.contrast, 8 );
         preset.shadows = qMax( preset.shadows, 4 );
         preset.highlights = -12;
+    }
+    const LookAssistEttrSkyRecovery ettrSkyRecovery =
+        lookAssistComputeEttrSkyRecovery( scene,
+                                          stats,
+                                          displayStats,
+                                          floorLiftedNightThumbnail,
+                                          flatNoiseFloorThumbnail,
+                                          highKeyScene );
+    if( ettrSkyRecovery.applied )
+    {
+        preset.highlights = qMin( preset.highlights, ettrSkyRecovery.targetHighlights );
+        preset.shadows = qMax( preset.shadows, ettrSkyRecovery.targetShadows );
     }
     const double sourceMedian = floorLiftedNightThumbnail
         ? qMax( 2.0, ( stats.median - stats.p05 ) + 2.0 )
