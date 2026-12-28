@@ -15,8 +15,15 @@ struct Channel
     QVector<QPointF> points;
 };
 
+struct Call
+{
+    int channel;
+    QVector<QPointF> points;
+};
+
 extern Channel gradation[4];
 extern Channel hue[4];
+extern QVector<Call> gradationCalls;   // every call since the last clear(), in order, with the refused ones
 
 /* true = the engine finds no memory: as in raw_processing.c, a call with two points or more then changes nothing, and a
  * call with fewer still resets the channel, because it allocates nothing. */

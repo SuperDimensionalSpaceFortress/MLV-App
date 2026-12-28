@@ -19,6 +19,7 @@
 #include "../common/curve_text_cases.h"
 #include "../common/repo_paths.h"
 
+#include "curve_engine_faults.h"
 #include "mlv_pipeline_fixture.h"
 
 #include "../../platform/qt/ReceiptSettings.h"
@@ -33,8 +34,10 @@
 #include <QFile>
 #include <QTemporaryDir>
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <vector>
@@ -1474,22 +1477,231 @@ TEST(ReceiptGradeEngine, ABrokenHueCurveIsRefusedAndSendsNothing)
     ASSERT_EQ(std::string(), wrong);
 }
 
-/* Adversary r1 A2: processingSetHueVsCurves leaves the curve as it is when an allocation fails, and allocates nothing for
- * fewer than two points. The flat default must take that second path, so an earlier curve goes even then. The failure
- * cannot be provoked in the real engine, so this pins the source; the two paths give equal tables (the row above). */
+#ifdef _WIN32   // the seam of curve_engine_faults.cpp
+/* Adversary r1 A2, sol r2: processingSetHueVsCurves leaves the curve as it is when an allocation fails, and allocates
+ * nothing for fewer than two points. The flat default must take that second path, so an earlier curve goes even then.
+ * This reads the calls the batch makes into the engine: one per channel, without points for the default curve and with
+ * all of its points for any other. */
 TEST(ReceiptGradeEngine, TheFlatHueCurveIsSentWithoutPoints)
 {
-    QFile file(repo_file_path(QStringLiteral("src/batch/ReceiptGradeApplier.cpp")));
-    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
-    const QString source = QString::fromUtf8(file.readAll());
-    const int at = source.indexOf(QStringLiteral("static void applyHueVsCurve("));
-    ASSERT_TRUE(at >= 0);
-    const QString body = source.mid(at, source.indexOf(QStringLiteral("\n}"), at) - at);
-    const int guard = body.indexOf(QStringLiteral("if( config != ReceiptSettings().hueVsHue() )"));
-    ASSERT_TRUE(guard >= 0);
-    ASSERT_TRUE(body.indexOf(QStringLiteral("splitPoints(")) > guard);
-    ASSERT_TRUE(body.indexOf(QStringLiteral("processingSetHueVsCurves(")) > guard);
+    using namespace curve_text_cases;
+    MlvPipelineFixture f;
+    ASSERT_TRUE(openGraded(&f));
+    f.receipt().setTransferFunction(QStringLiteral("x"));
+    std::string wrong;
+    int flat = 0, curved = 0;
+    for( const Case &c : hue() )
+    {
+        if( c.refused ) continue;
+        const QString held = expected(c, kDefaultHue);
+        const bool isFlat = held == QString::fromLatin1(kDefaultHue);
+        const int points = isFlat ? 0 : static_cast<int>(curve_text_cases::points(held).size());
+        ++( isFlat ? flat : curved );
+        const QString texts[4] = { text(c), text(c), text(c), text(c) };
+        curve_engine_faults::HueCallRecorder recorder;
+        gradeCurves(f, QString::fromLatin1(kDefaultGradation), texts);
+        ASSERT_EQ(4, (int)recorder.calls.size());
+        for( int channel = 0; channel < 4; channel++ )
+        {
+            ASSERT_EQ(channel, recorder.calls[channel].channel);
+            if( recorder.calls[channel].points != points )
+                wrong += std::string(c.name) + ":" + std::to_string(channel) + " sent "
+                         + std::to_string(recorder.calls[channel].points) + " points; ";
+        }
+    }
+    ASSERT_EQ(5, flat);
+    ASSERT_EQ(4, curved);
+    ASSERT_EQ(std::string(), wrong);
 }
+
+namespace {
+constexpr size_t kGradationScratch = 65536 * sizeof(float);   // each of the two buffers of processingSetGCurve
+constexpr size_t kHueScratch = 36000 * sizeof(float);         // the same for processingSetHueVsCurves
+
+struct NativeProcessing
+{
+    processingObject_t *p = initProcessingObject();
+    ~NativeProcessing() { freeProcessingObject(p); }
+};
+
+struct NativePoints
+{
+    std::vector<float> xs, ys;
+    explicit NativePoints(const QVector<QPointF> &points)
+    {
+        for( const QPointF &point : points )
+        {
+            xs.push_back(static_cast<float>(point.x()));
+            ys.push_back(static_cast<float>(point.y()));
+        }
+    }
+};
+
+int installGradation(processingObject_t *p, int channel, const QVector<QPointF> &points)
+{
+    NativePoints n(points);
+    return processingSetGCurve(p, static_cast<int>(n.xs.size()), n.xs.data(), n.ys.data(), static_cast<uint8_t>(channel));
+}
+
+void openTheOtherClip(processingObject_t *p)
+{
+    const QString other = QString::fromLatin1(curve_text_cases::kOtherClipGradation);
+    for( int channel = 0; channel < 4; channel++ )
+        ASSERT_EQ(0, installGradation(p, channel,
+                                      curve_text_cases::points(other.section(QLatin1Char('?'), channel, channel))));
+}
+
+struct Failure
+{
+    std::string name;
+    curve_engine_faults::MemoryRefusal::Kind kind;
+    int ordinal;
+};
+
+/* The calls of the gradation widget, where each install of a curve runs into the failure. */
+void makeTheCalls(processingObject_t *p, const std::vector<curve_text_cases::GradationCall> &calls, const Failure &failure)
+{
+    for( const curve_text_cases::GradationCall &call : calls )
+    {
+        NativePoints n(call.points());
+        const int count = static_cast<int>(n.xs.size());
+        const uint8_t channel = static_cast<uint8_t>(call.channel);
+        int answer = 0;
+        bool refused = false;
+        {
+            curve_engine_faults::MemoryRefusal refusal(failure.kind, failure.ordinal, kGradationScratch);
+            answer = processingSetGCurve(p, count, n.xs.data(), n.ys.data(), channel);
+            refused = refusal.refused();
+        }
+        ASSERT_EQ(!call.straightLine, refused);           // the straight line asks for no memory at all
+        ASSERT_EQ(call.straightLine ? 0 : 1, answer);
+    }
+}
+
+/* The two scratch buffers, and every allocation inside the spline: how many there are is found by refusing one after
+ * the other until an install succeeds. */
+std::vector<Failure> everyFailureOfAnInstall()
+{
+    using curve_engine_faults::MemoryRefusal;
+    std::vector<Failure> failures = { { "first scratch buffer", MemoryRefusal::ScratchBuffer, 1 },
+                                      { "second scratch buffer", MemoryRefusal::ScratchBuffer, 2 } };
+    NativeProcessing native;
+    for( int ordinal = 1; ordinal < 1000; ordinal++ )
+    {
+        NativePoints n(curve_text_cases::defaultGradationPoints(0));
+        int answer = 0;
+        {
+            MemoryRefusal refusal(MemoryRefusal::OperatorNew, ordinal);
+            answer = processingSetGCurve(native.p, 2, n.xs.data(), n.ys.data(), 0);
+        }
+        if( answer == 0 ) return failures;
+        failures.push_back({ "spline allocation " + std::to_string(ordinal), MemoryRefusal::OperatorNew, ordinal });
+    }
+    ASSERT_TRUE(!"the spline never ran out of allocations to refuse");
+    return failures;
+}
+} // namespace
+
+/* sol r2 blocker: clip B has a gradation text without a usable curve, and the install of the default curve fails. The
+ * engine then keeps the table it has (another caller relies on that), so the widget goes to the straight line first.
+ * This makes the widget's own list of calls (curve_text_cases.h; gui_tests pins it) on the real engine, with each
+ * failure an install can have, in all four channels. The last check is what the picture kept before that repair. */
+TEST(ReceiptGradeEngine, AFailedDefaultGradationLeavesTheStraightLine)
+{
+    using namespace curve_text_cases;
+    const std::vector<Failure> failures = everyFailureOfAnInstall();
+    ASSERT_TRUE(failures.size() > 2);
+
+    std::vector<GradationCall> onlyTheInstalls;
+    for( const GradationCall &call : defaultGradationCalls() )
+        if( !call.straightLine ) onlyTheInstalls.push_back(call);
+    ASSERT_EQ(4, (int)onlyTheInstalls.size());
+
+    NativeProcessing native;
+    openTheOtherClip(native.p);
+    const CurveTables otherClip = curveTables(native.p);
+    std::vector<uint16_t> straight(65536);
+    for( size_t i = 0; i < straight.size(); i++ ) straight[i] = static_cast<uint16_t>(i);
+    for( int channel = 0; channel < 4; channel++ ) ASSERT_TRUE(otherClip.gradation[channel] != straight);
+
+    std::string wrong;
+    for( const Failure &failure : failures )
+    {
+        openTheOtherClip(native.p);
+        makeTheCalls(native.p, defaultGradationCalls(), failure);
+        const CurveTables after = curveTables(native.p);
+        for( int channel = 0; channel < 4; channel++ )
+            if( after.gradation[channel] != straight ) wrong += failure.name + ":" + std::to_string(channel) + "; ";
+
+        openTheOtherClip(native.p);
+        makeTheCalls(native.p, onlyTheInstalls, failure);
+        ASSERT_TRUE(sameGradation(curveTables(native.p), otherClip));
+    }
+    ASSERT_EQ(std::string(), wrong);
+}
+
+/* Control: with no failure the straight line leaves no trace. The tables are byte for byte those of the default curve
+ * installed alone, on a new processing object and over the curve of the other clip. The straight line that a failure
+ * leaves is close to them: at most 6 of 65535 codes away, at the dark end, and 1 code elsewhere. */
+TEST(ReceiptGradeEngine, TheDefaultGradationOverTheStraightLineIsTheDefaultGradation)
+{
+    using namespace curve_text_cases;
+    NativeProcessing alone, widget;
+    for( int channel = 0; channel < 4; channel++ )
+        ASSERT_EQ(0, installGradation(alone.p, channel, defaultGradationPoints(channel)));
+    const CurveTables expectedTables = curveTables(alone.p);
+
+    openTheOtherClip(widget.p);
+    for( const GradationCall &call : defaultGradationCalls() )
+        ASSERT_EQ(0, installGradation(widget.p, call.channel, call.points()));
+    ASSERT_TRUE(sameGradation(curveTables(widget.p), expectedTables));
+
+    openTheOtherClip(alone.p);
+    for( int channel = 0; channel < 4; channel++ )
+        ASSERT_EQ(0, installGradation(alone.p, channel, defaultGradationPoints(channel)));
+    ASSERT_TRUE(sameGradation(curveTables(alone.p), expectedTables));
+
+    int largest = 0, largestAboveTheDarkEnd = 0;
+    for( int i = 0; i < 65536; i++ )
+    {
+        const int distance = std::abs(static_cast<int>(expectedTables.gradation[0][i]) - i);
+        largest = std::max(largest, distance);
+        if( i >= 8 ) largestAboveTheDarkEnd = std::max(largestAboveTheDarkEnd, distance);
+    }
+    ASSERT_EQ(6, largest);
+    ASSERT_EQ(1, largestAboveTheDarkEnd);
+}
+
+/* The hue widget clears its table before it loads the flat default (r1 A2; gui_tests pins that call). The same on the
+ * real engine: after the reset, a load that finds no memory leaves an unused table of zeros in every channel. */
+TEST(ReceiptGradeEngine, AFailedFlatHueCurveLeavesNoCurve)
+{
+    using namespace curve_text_cases;
+    using curve_engine_faults::MemoryRefusal;
+    const std::vector<float> zeros(36000, 0.0f);
+    for( int channel = 0; channel < 4; channel++ )
+        for( int ordinal = 1; ordinal <= 2; ordinal++ )
+        {
+            NativeProcessing native;
+            NativePoints other(points(QString::fromLatin1(kOtherClipHue)));
+            NativePoints flat(points(QString::fromLatin1(kDefaultHue)));
+            const uint8_t c = static_cast<uint8_t>(channel);
+            processingSetHueVsCurves(native.p, static_cast<int>(other.xs.size()), other.xs.data(), other.ys.data(), c);
+            ASSERT_EQ(1, curveTables(native.p).hueUsed[channel]);
+            processingSetHueVsCurves(native.p, 0, nullptr, nullptr, c);
+            bool refused = false;
+            {
+                MemoryRefusal refusal(MemoryRefusal::ScratchBuffer, ordinal, kHueScratch);
+                processingSetHueVsCurves(native.p, static_cast<int>(flat.xs.size()), flat.xs.data(), flat.ys.data(), c);
+                refused = refusal.refused();
+            }
+            ASSERT_TRUE(refused);
+            const CurveTables after = curveTables(native.p);
+            ASSERT_TRUE(after.hue[channel] == zeros);
+            ASSERT_EQ(0, after.hueUsed[channel]);
+        }
+}
+#endif // _WIN32
 
 namespace {
 /* An independent statement of when raw_processing.c's compile_ternary returns its error sentinel (char*)1, which

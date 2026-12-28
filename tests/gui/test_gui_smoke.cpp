@@ -1,6 +1,7 @@
 #include "../../platform/qt/ColorToolButton.h"
 #include "../../platform/qt/Curves.h"
 #include "../../platform/qt/HueVsDiagram.h"
+#include "../../platform/qt/ReceiptSettings.h"
 #include "../../platform/qt/Debayered16ReconReusePolicy.h"
 #include "../../platform/qt/DualIsoPlaybackPolicy.h"
 #include "../../platform/qt/DualIsoPatternMapping.h"
@@ -671,6 +672,9 @@ private slots:
     void curveText_hueWidgetNeverKeepsTheOtherClip();
     void curveText_hueWidgetIsNeverWithoutPoints();
     void curveText_theFlatHueCurveNeedsNoMemory();
+    void curveText_aFailedDefaultGradationNeverKeepsTheOtherClip();
+    void curveText_theDefaultGradationGoesOverAStraightLine();
+    void curveText_aUsableGradationKeepsTheLastGoodCurveOnAFailure();
     void curveText_healthyTextsSurviveTheWidgets();
     void playerShortcutMap_tableIsTheStandardMap();
     void playerShortcutMap_uiActionsExist();
@@ -8178,6 +8182,120 @@ void GuiSmokeTest::curveText_theFlatHueCurveNeedsNoMemory()
                 kept << QStringLiteral("%1:%2").arg(type).arg(QLatin1String(c.name));
         }
     QCOMPARE(kept.join(QLatin1Char(' ')), QString());
+}
+
+/* sol r2: the gradation texts for which the widget puts the default curve: every text without a usable curve, and the
+ * text of ReceiptSettings, which is what an empty <gradationCurve/> of a receipt is loaded as. */
+static std::vector<curve_text_cases::Case> gradationTextsThatBecomeTheDefault()
+{
+    std::vector<curve_text_cases::Case> cases;
+    for( const curve_text_cases::Case &c : curve_text_cases::gradation() )
+        if( !c.healthy() || curve_text_cases::text(c) == ReceiptSettings().gradationCurve() ) cases.push_back(c);
+    return cases;
+}
+
+/* sol r2: the engine keeps a gradation channel as it is when an install fails. Clip A has a curve in all four channels,
+ * and every install of clip B's default fails. Each channel must then hold the straight line (no points), never the
+ * curve of clip A, whichever line of the widget is active. The three failures of the real engine (its two scratch
+ * allocations and the spline) are in ReceiptGradeEngine.AFailedDefaultGradationLeavesTheStraightLine. */
+void GuiSmokeTest::curveText_aFailedDefaultGradationNeverKeepsTheOtherClip()
+{
+    const auto restore = qScopeGuard([]() { curve_engine_recorder::clear(); });
+    const std::unique_ptr<processingObject_t> processing(new processingObject_t{});
+    const std::vector<curve_text_cases::Case> cases = gradationTextsThatBecomeTheDefault();
+    QCOMPARE(int(cases.size()), 10);
+    QStringList kept;
+    for( int activeLine = 0; activeLine < 4; ++activeLine )
+        for( const curve_text_cases::Case &c : cases )
+        {
+            curve_engine_recorder::clear();
+            Curves widget;
+            widget.setActiveLine(uint8_t(activeLine));
+            widget.setProcessingObject(processing.get());
+            widget.setConfiguration(QString::fromLatin1(curve_text_cases::kOtherClipGradation));
+            for( int channel = 0; channel < 4; ++channel )
+                QVERIFY(curve_engine_recorder::gradation[channel].points.size() >= 2);
+
+            curve_engine_recorder::outOfMemory = true;
+            widget.setConfiguration(curve_text_cases::text(c));
+            QCOMPARE(widget.configuration(), QString::fromLatin1(curve_text_cases::kDefaultGradation));
+            for( int channel = 0; channel < 4; ++channel )
+                if( !curve_engine_recorder::gradation[channel].points.isEmpty() )
+                    kept << QStringLiteral("%1:%2:%3").arg(activeLine).arg(QLatin1String(c.name)).arg(channel);
+        }
+    QCOMPARE(kept.join(QLatin1Char(' ')), QString());
+}
+
+/* The exact calls behind the row above. The pipeline row makes the same list of calls on the real engine. */
+void GuiSmokeTest::curveText_theDefaultGradationGoesOverAStraightLine()
+{
+    const auto restore = qScopeGuard([]() { curve_engine_recorder::clear(); });
+    const std::unique_ptr<processingObject_t> processing(new processingObject_t{});
+    const std::vector<curve_text_cases::GradationCall> &expected = curve_text_cases::defaultGradationCalls();
+    for( const curve_text_cases::Case &c : gradationTextsThatBecomeTheDefault() )
+    {
+        Curves widget;
+        widget.setProcessingObject(processing.get());
+        widget.setConfiguration(QString::fromLatin1(curve_text_cases::kOtherClipGradation));
+        curve_engine_recorder::clear();
+        widget.setConfiguration(curve_text_cases::text(c));
+        const auto &calls = curve_engine_recorder::gradationCalls;
+        QVERIFY2(calls.size() == int(expected.size()), c.name);
+        for( int i = 0; i < calls.size(); ++i )
+        {
+            QCOMPARE(calls.at(i).channel, expected[size_t(i)].channel);
+            QCOMPARE(calls.at(i).points, expected[size_t(i)].points());
+        }
+    }
+}
+
+/* Control: a usable text and an edit by hand install the curve once and clear nothing first, so a failure there keeps
+ * the last good curve. (A line without points is a straight line by itself.) */
+void GuiSmokeTest::curveText_aUsableGradationKeepsTheLastGoodCurveOnAFailure()
+{
+    const auto restore = qScopeGuard([]() { curve_engine_recorder::clear(); });
+    const std::unique_ptr<processingObject_t> processing(new processingObject_t{});
+    const QString clipA = QString::fromLatin1(curve_text_cases::kOtherClipGradation);
+    int usable = 0;
+    for( const curve_text_cases::Case &c : curve_text_cases::gradation() )
+    {
+        if( !c.healthy() || curve_text_cases::text(c) == ReceiptSettings().gradationCurve() ) continue;
+        ++usable;
+        Curves widget;
+        widget.setProcessingObject(processing.get());
+        curve_engine_recorder::clear();
+        widget.setConfiguration(clipA);
+        curve_engine_recorder::gradationCalls.clear();
+        curve_engine_recorder::outOfMemory = true;
+        widget.setConfiguration(curve_text_cases::text(c));
+        QCOMPARE(int(curve_engine_recorder::gradationCalls.size()), 4);
+        for( int channel = 0; channel < 4; ++channel )
+        {
+            const auto own = curve_text_cases::points(QString::fromLatin1(c.holds).section(QLatin1Char('?'), channel, channel));
+            const auto other = curve_text_cases::points(clipA.section(QLatin1Char('?'), channel, channel));
+            QCOMPARE(curve_engine_recorder::gradation[channel].points, own.isEmpty() ? own : other);
+        }
+    }
+    QCOMPARE(usable, 5);
+
+    QWidget parent;
+    Curves widget(&parent);
+    widget.setProcessingObject(processing.get());
+    curve_engine_recorder::clear();
+    widget.setConfiguration(clipA);
+    curve_engine_recorder::gradationCalls.clear();
+    curve_engine_recorder::outOfMemory = true;
+    const QPointF position(30, 20);   // on no point of the white line
+    for( const QEvent::Type type : { QEvent::MouseButtonPress, QEvent::MouseButtonRelease } )
+    {
+        QMouseEvent event(type, position, widget.mapToGlobal(position), Qt::LeftButton,
+                          type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(&widget, &event);
+    }
+    QCOMPARE(int(curve_engine_recorder::gradationCalls.size()), 1);
+    QCOMPARE(int(curve_engine_recorder::gradationCalls.first().points.size()), 4);
+    QCOMPARE(curve_engine_recorder::gradation[0].points,
+             curve_text_cases::points(clipA.section(QLatin1Char('?'), 0, 0)));
 }
 
 /* Control: a healthy text is loaded as it is, and what the widget writes loads again without a change. */

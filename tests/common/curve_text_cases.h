@@ -103,6 +103,34 @@ inline QVector<QPointF> points(const QString &line)
     return result;
 }
 
+/* The points of the default curve in one gradation channel. */
+inline QVector<QPointF> defaultGradationPoints(int channel)
+{
+    return points(QString::fromLatin1(kDefaultGradation).section(QLatin1Char('?'), channel, channel));
+}
+
+/* The calls the gradation widget makes into the engine when it puts the default curve in place of a text: each channel
+ * first goes to the straight line, which needs no memory, then gets the default. The engine keeps its old table when it
+ * finds no memory for a new one, so without the first four calls the curve of the clip before stays in the picture.
+ * gui_tests pins that the widget makes exactly these calls. pipeline_tests makes them on the real engine while each
+ * allocation of an install fails, and compares the tables. The order of the last four is that of the paint. */
+struct GradationCall
+{
+    int channel;
+    bool straightLine;   // no points; else the points of the default curve
+
+    QVector<QPointF> points() const { return straightLine ? QVector<QPointF>() : defaultGradationPoints(channel); }
+};
+
+inline const std::vector<GradationCall> &defaultGradationCalls()
+{
+    static const std::vector<GradationCall> calls = {
+        { 0, true }, { 1, true }, { 2, true }, { 3, true },
+        { 3, false }, { 2, false }, { 1, false }, { 0, false },
+    };
+    return calls;
+}
+
 } // namespace curve_text_cases
 
 #endif // MLV_APP_CURVE_TEXT_CASES_H
