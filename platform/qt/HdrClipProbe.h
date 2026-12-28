@@ -6,6 +6,7 @@
 
 #include "../../src/mlv_include.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -47,10 +48,10 @@ FrameResult renderedSum( mlvObject_t *video, RenderLock &renderLock, int threads
     return FrameResult::Picture;
 }
 
-/* May the pair at `first` stand in for the middle pair? It must be two frames recorded one after the other, in the light and
- * dark order of the middle pair (1.3 and 0.7 are not mirror images). The recorded number tells both: after a frame that the
- * recording lacks, the place in the clip does not. A DNG folder and an MCRAW clip are numbered by place when they are opened,
- * so a gap in them stays unseen here and is left to the vote. */
+/* May the pair at `first` decide, as the middle pair or in its place? It must be two frames recorded one after the other, in
+ * the light and dark order of the middle pair (1.3 and 0.7 are not mirror images). The recorded number tells both: after a frame
+ * that the recording lacks, the place in the clip does not. A DNG folder and an MCRAW clip are numbered by place when they are
+ * opened, so a gap in them stays unseen here and is left to the vote. */
 inline bool pairReplacesMiddle( mlvObject_t *video, uint64_t middle, uint64_t first )
 {
     const uint32_t number = video->video_index[first].frame_number;
@@ -60,9 +61,14 @@ inline bool pairReplacesMiddle( mlvObject_t *video, uint64_t middle, uint64_t fi
 
 /* Compares two neighbouring pictures from the middle of the clip; an HDR clip alternates light and dark frames. Only real
  * pictures decide: a pair with an unreadable frame or a failed render is passed over for the next one outwards. The middle
- * pair decides alone. Without it the replacement pairs vote, and the first answer with two votes wins: in a single pair one
- * change of the light in a normal clip looks like HDR, and one gap that the numbers do not show looks like no HDR.
+ * pair decides alone, unless the numbers show a gap inside it. Without it the replacement pairs vote, and the first answer with
+ * two votes wins: in a single pair one change of the light in a normal clip looks like HDR, and one gap that the numbers do not
+ * show looks like no HDR. A copy of a recorded pair does not vote again. A clip in which the numbers allow no pair at all (they
+ * never follow each other) keeps the answer of its middle pair.
  * No answer within the bounds is "not HDR", also for an HDR clip too short or too damaged for two good pairs.
+ * Accepted limit: a clip that is numbered by place lacks a picture shortly before its middle, and its middle picture is
+ * unreadable too. Behind the gap light and dark have changed places, so two pairs before it can both look alike to the limits
+ * when light and dark differ by little (about 1.35). The answer is then "not HDR", and the HDR clip is exported unblended.
  * RenderLock has lock() and unlock(): the render thread in the app, a counting lock in the tests. */
 template <typename RenderLock>
 bool clipIsHdr( mlvObject_t *video, RenderLock &renderLock, int threads )
@@ -78,13 +84,19 @@ bool clipIsHdr( mlvObject_t *video, RenderLock &renderLock, int threads )
     int renderedPairs = 0;
     int wastedRenders = 0;
     int votes[3] = { 0, 0, 0 }; /* of the replacement pairs: alike, light first, dark first */
+    uint32_t voted[3] = { 0, 0, 0 }; /* their recorded numbers: a fourth vote always decides */
+    int voters = 0;
+    bool numbered = false; /* false: no pair has usable numbers, so only the middle pair is asked */
+    for( uint64_t first = 0; !numbered && first + 1 < frames; first++ ) numbered = pairReplacesMiddle( video, middle, first );
     for( uint64_t distance = 0; distance <= middle || middle + distance + 1 < frames; distance++ )
     {
         for( const bool after : { false, true } )
         {
             if( after ? ( distance == 0 || middle + distance + 1 >= frames ) : distance > middle ) continue;
             const uint64_t first = after ? middle + distance : middle - distance;
-            if( distance != 0 && !pairReplacesMiddle( video, middle, first ) ) continue;
+            if( numbered ? !pairReplacesMiddle( video, middle, first ) : distance != 0 ) continue;
+            const uint32_t number = video->video_index[first].frame_number;
+            if( std::find( voted, voted + voters, number ) != voted + voters ) continue;
             if( mlvFrameIsKnownBad( video, first ) || mlvFrameIsKnownBad( video, first + 1 ) ) continue;
 
             /* No pair starts that could pass a bound. A pair can waste two renders: a good first one and a failed second one. */
@@ -111,6 +123,7 @@ bool clipIsHdr( mlvObject_t *video, RenderLock &renderLock, int threads )
             const double quot = average1 / average2;
             const int answer = quot > 1.3 ? 1 : ( quot < 0.7 ? 2 : 0 );
             if( distance == 0 || ++votes[answer] == 2 ) return answer != 0;
+            voted[voters++] = number;
         }
     }
     return false;

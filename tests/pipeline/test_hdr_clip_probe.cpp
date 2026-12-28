@@ -110,7 +110,7 @@ bool writeFlatClip( const QString &path, const std::vector<int> &levels, const s
         std::memset( &vidf, 0, sizeof vidf );
         std::memcpy( vidf.blockType, "VIDF", 4 );
         vidf.blockSize = static_cast<uint32_t>( sizeof vidf + payload.size() );
-        vidf.timestamp = 2000u + number * 1000u;
+        vidf.timestamp = 2000u + static_cast<uint32_t>( frame ) * 1000u; /* the open sorts by time: a copied number keeps its place */
         vidf.frameNumber = number;
         bytes.append( reinterpret_cast<const char *>( &vidf ), sizeof vidf );
         bytes.append( payload );
@@ -546,4 +546,66 @@ TEST(HdrClipProbe, R16_AGapThatTheNumbersDoNotShowDoesNotHideAnHdrClip)
     ASSERT_TRUE( printedRatio( "R16 after the gap", levels, 8 ) > 0.71 );
     FlatClip clip( levels, { 6 } );
     ASSERT_TRUE( probe( "R16", clip.video() ).hdr );
+}
+
+/* R17 (adversary 283dc582 A3): the recording lacks frame 260, between the two middle places. Both middle pictures are dark and
+ * say nothing about neighbours; the pairs 257, 258 and 261, 262 do. */
+TEST(HdrClipProbe, R17_AMissingFrameInsideTheMiddlePairDoesNotHideAnHdrClip)
+{
+    std::vector<int> numbers;
+    std::vector<int> levels;
+    for( int place = 0; place < 520; ++place )
+    {
+        numbers.push_back( place < 260 ? place : place + 1 );
+        levels.push_back( numbers.back() % 2 ? kDark : kLight );
+    }
+    {
+        FlatClip clip( levels, {}, kDefaultProfile, numbers );
+        ASSERT_EQ( 259u, clip.video()->video_index[259].frame_number );
+        ASSERT_EQ( 261u, clip.video()->video_index[260].frame_number );
+        const Answer a = probe( "R17 alternating", clip.video() );
+        ASSERT_TRUE( a.hdr );
+        ASSERT_EQ( 4, a.locks );
+    }
+    FlatClip normal( steady( 520 ), {}, kDefaultProfile, numbers );
+    const Answer a = probe( "R17 normal", normal.video() );
+    ASSERT_FALSE( a.hdr );
+    ASSERT_EQ( 4, a.locks );
+}
+
+/* R18 (guard): where the numbers allow no pair, the middle pair still answers, with two renders. They never follow each other,
+ * or the only two that do (0 and 1) have the other light and dark order than the middle pair. */
+TEST(HdrClipProbe, R18_AClipWhoseNumbersNeverFollowEachOtherKeepsTheAnswerOfItsMiddlePair)
+{
+    std::vector<int> apart;
+    std::vector<int> onePairOfTheOtherOrder = { 0 };
+    for( int place = 0; place < kFrames; ++place )
+    {
+        apart.push_back( place * 3 );
+        if( place > 0 ) onePairOfTheOtherOrder.push_back( place * 2 - 1 );
+    }
+    for( const std::vector<int> &numbers : { apart, onePairOfTheOtherOrder } )
+    {
+        FlatClip hdr( alternating( kFrames, kLight, kDark ), {}, kDefaultProfile, numbers );
+        ASSERT_EQ( static_cast<uint32_t>( numbers[8] ), hdr.video()->video_index[8].frame_number );
+        const Answer yes = probe( "R18 alternating", hdr.video() );
+        ASSERT_TRUE( yes.hdr );
+        ASSERT_EQ( 2, yes.locks );
+        FlatClip normal( steady( kFrames ), {}, kDefaultProfile, numbers );
+        const Answer no = probe( "R18 normal", normal.video() );
+        ASSERT_FALSE( no.hdr );
+        ASSERT_EQ( 2, no.locks );
+    }
+}
+
+/* R19 (adversary 283dc582 A1): the last two frames are copies of the first two, so both pairs around the unreadable middle are
+ * the recorded pair 1, 2. One change of the light seen twice is still one change. */
+TEST(HdrClipProbe, R19_ACopyOfARecordedPairDoesNotVoteAgain)
+{
+    FlatClip clip( { kLight, kDark, kNormal, kDark, kLight, kDark }, { 2 }, kDefaultProfile, { 1, 2, 3, 4, 1, 2 } );
+    ASSERT_EQ( 1u, clip.video()->video_index[0].frame_number );
+    ASSERT_EQ( 1u, clip.video()->video_index[4].frame_number );
+    const Answer a = probe( "R19", clip.video() );
+    ASSERT_FALSE( a.hdr );
+    ASSERT_EQ( 2, a.locks );
 }
