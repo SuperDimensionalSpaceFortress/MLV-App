@@ -21,7 +21,6 @@ compare fails: an arm with no analysis, or with Look Assist off, can never read 
 import argparse
 import hashlib
 import json
-import os
 import re
 import sys
 from datetime import datetime
@@ -61,8 +60,6 @@ _LINE_RX = re.compile(
     r"^\[(?P<stamp>[^\]]+)\]\s+\[[^\]]+\]\s+\[[^\]]+\]\s+interaction_trace\s+event=(?P<event>\S+)\s*(?P<body>.*)$"
 )
 _FIELD_RX = re.compile(r"(?<!\S)(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>\S*)")
-# The end of a trace line that may be a source place. Where that place begins is learned from the whole log: _without_source_place.
-_PLACED_RX = re.compile(r"(?P<head>.*)MainWindow\.cpp:[1-9][0-9]*\)\r?")
 
 
 DYNAMIC_INPUT_FIELDS = (
@@ -141,34 +138,39 @@ def _unread_parts(body):
     return [ascii(part) for part in body.split() if not _FIELD_RX.fullmatch(part)]
 
 
-def _without_source_place(lines):
-    """The lines of one log, with the source place taken off its trace lines, or as they are when the log shows no such place.
+def _without_source_place(text, place):
+    """The text of one log with the given source place taken off its trace lines, and what is wrong with that place, or None.
 
-    logInteractionEvent in MainWindow.cpp writes every trace line. The log sink ends each line of a build that knows its source
-    places with " (<file>:<line>)" (log_line_field::locationSuffix), and writes the path as the compiler has it, so it can hold any
-    mark. Its shape is therefore not judged: the place is the longest ending from " (" on that all trace lines share. Only the line
-    number may differ. When one trace line ends in another way, nothing is taken off any line.
-    Two trace lines of different events are the smallest log that tells. With one event alone, its own text can be the shared part.
+    The log sink ends each line of a build that knows its source places with " (<file>:<line>)" (log_line_field::locationSuffix).
+    logInteractionEvent in MainWindow.cpp writes every trace line, so one log has one such place. The caller says what it is, and
+    exactly that ending goes. The log is never asked: damage that repeats on every line looks the same there as a place.
+    A trace line that does not end with it stays whole.
     """
-    traced = [(at, match["event"], _PLACED_RX.fullmatch(line))
-              for at, line in enumerate(lines) for match in (_LINE_RX.match(line),) if match]
-    if len({event for _at, event, _placed in traced}) < 2 or not all(placed for _at, _event, placed in traced):
-        return lines
-    shared = os.path.commonprefix([placed["head"][::-1] for _at, _event, placed in traced])[::-1]
-    if " (" not in shared:
-        return lines
-    path = len(shared) - shared.index(" (")
-    lines = list(lines)
-    for at, _event, placed in traced:
-        lines[at] = placed["head"][:-path]
-    return lines
+    if place is None:
+        return text, None
+    if not place:
+        return text, "the source place given is empty"
+    ending = f" ({place})"
+    lines = text.split("\n")
+    others = []
+    for at, line in enumerate(lines):
+        match = _LINE_RX.match(line)
+        if not match:
+            continue
+        record = line.removesuffix("\r")
+        if record.endswith(ending):
+            lines[at] = record.removesuffix(ending) + line[len(record):]
+        else:
+            others.append(f"{match['event']} at line {at + 1}")
+    if others:
+        return "\n".join(lines), f"{len(others)} trace line(s) do not end with the source place given, the first is {others[0]}"
+    return "\n".join(lines), None
 
 
 def parse_log(text, *, strict_inputs=False):
     """Keep trace fields and clock-only rows from the same timestamped log."""
     rows = []
-    lines = text.split("\n")
-    for number, line in enumerate(_without_source_place(lines) if strict_inputs else lines, 1):
+    for number, line in enumerate(text.split("\n"), 1):
         match = _LINE_RX.match(line)
         if not match:
             stamp = _STAMP_RX.match(line)
@@ -653,14 +655,19 @@ def measures(rows):
     return out
 
 
-def run(control_text, treatment_text, require_walk=False, require_surface_search=False, require_dynamic=False):
-    control = parse_log(control_text, strict_inputs=require_dynamic)
-    treatment = parse_log(treatment_text, strict_inputs=require_dynamic)
+def run(control_text, treatment_text, require_walk=False, require_surface_search=False, require_dynamic=False,
+        control_place=None, treatment_place=None):
     failures = []
     replays = {}
-    for role, text in (("control", control_text), ("treatment", treatment_text)):
+    parsed = []
+    for role, text, place in (("control", control_text, control_place), ("treatment", treatment_text, treatment_place)):
+        text, refusal = _without_source_place(text, place)
+        if refusal:
+            failures.append(f"{role}: {refusal}")
         if re.search(r"\r(?!\n)|[\v\f\x1c-\x1e\x85\u2028\u2029]", text):
             failures.append(f"{role}: unsupported log record separator")
+        parsed.append(parse_log(text, strict_inputs=require_dynamic))
+    control, treatment = parsed
     for rows, arm in ((control, "control"), (treatment, "treatment")):
         failures.extend(requirement_failures(rows, arm, require_walk, require_surface_search))
         if require_dynamic:
@@ -689,6 +696,11 @@ def main(argv=None):
     parser.add_argument("--require-walk", action="store_true", help="fail if either arm has post_walk_ran=0")
     parser.add_argument("--require-surface-search", action="store_true", help="fail unless both arms have surface_search=converged")
     parser.add_argument("--require-dynamic", action="store_true", help="compare sampling inputs, keyframe summaries and positions, require a refresh request before Play")
+    for role in ("control", "treatment"):
+        parser.add_argument(f"--{role}-place", metavar="FILE:LINE",
+                            help=f"the source place that the build of the {role} arm writes in brackets behind each trace line, for example "
+                                 "../../platform/qt/MainWindow.cpp:1760. Take it from that build, not from the log. Without it nothing is "
+                                 "taken off a line, which is right for a release build: it writes no place")
     parser.add_argument("--json", action="store_true", help="print the whole report as JSON")
     args = parser.parse_args(argv)
     try:
@@ -699,7 +711,8 @@ def main(argv=None):
     except OSError as error:
         print("UNREADABLE %s" % error, file=sys.stderr)
         return 2
-    report = run(control_text, treatment_text, args.require_walk, args.require_surface_search, args.require_dynamic)
+    report = run(control_text, treatment_text, args.require_walk, args.require_surface_search, args.require_dynamic,
+                 args.control_place, args.treatment_place)
     if args.json:
         print(json.dumps(report, indent=1, sort_keys=True))
     else:
