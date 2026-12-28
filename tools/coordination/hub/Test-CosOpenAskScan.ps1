@@ -604,6 +604,101 @@ CheckV1 'g2 SG-17 the REST inline review-comments read fails with EMPTY stderr: 
 $t17c = Sg17Run $fakeC 332
 CheckV1 'g3 SG-17 control: every read succeeds (no ask anywhere): NOASK, so the fake gh itself works' ($t17c -match '(?m)^NOASK pr=332 verdict=merge-when-ci-green$') $t17c
 
+# 20. Advisory agents: pr-<N>.md and pr-<N>-<agent>.md map to the same PR and keep separate source attribution.
+$agentAsk = "Reply ACK: <plan or ETA>.`n"
+$agentIgnored = @('README.md', 'pr-abc.md', 'pr-601-.md', 'pr-604-Grok.md', 'pr-601-grok_x.md', 'pr-abc-grok.md', 'pr-601-grok.md.bak', 'pr-601-grok.txt')
+$agentFiles = @{
+    'pr-601.md' = (Feedback 601 'not-merge-ready' $agentAsk)
+    'pr-601-grok.md' = (Feedback 601 'not-merge-ready' $agentAsk '2026-10-15T10:00:00Z')
+    'pr-601-muse.md' = (Feedback 601 'not-merge-ready' $agentAsk '2026-10-15T11:00:00Z')
+    'pr-602-other-agent2.md' = (Feedback 602 'merge-when-ci-green' "Looks good.`n")
+    'pr-603-grok.md' = (Feedback 999 'not-merge-ready' $agentAsk)
+    '601.state.txt' = 'OPEN'
+    '601.comments.json' = '[]'
+}
+foreach ($name in $agentIgnored) { $agentFiles[$name] = (Feedback 777 'not-merge-ready' $agentAsk) }
+$r = Run-Dir 'agents-open' $agentFiles
+Check 'agents: original pr-601.md row is unchanged' (Has $r '^UNANSWERED pr=601 head=01234567 ask_utc=2026-10-15T08:12:00Z deadline=2026-10-16T08:12:00Z verdict=not-merge-ready ask_src=header$') $r.text
+Check 'agents: grok file maps to PR 601 and names grok and its source' (Has $r '^UNANSWERED pr=601 .* agent=grok source=pr-601-grok\.md$') $r.text
+Check 'agents: muse file maps to PR 601 and names muse and its source' (Has $r '^UNANSWERED pr=601 .* agent=muse source=pr-601-muse\.md$') $r.text
+Check 'agents: another agent with hyphen and digits is read' (Has $r '^NOASK pr=602 verdict=merge-when-ci-green agent=other-agent2 source=pr-602-other-agent2\.md$') $r.text
+Check 'agents: mismatched header on a suffixed file is UNKNOWN with its source' (Has $r '^UNKNOWN pr=603 reason=header-pr-mismatch header_pr=999 agent=grok source=pr-603-grok\.md$') $r.text
+Check 'agents: non-matching filenames are ignored' ((Has $r '^SCAN .* files=5$') -and -not (Has $r 'pr=777')) $r.text
+Check 'agents: OutFile keeps agent attribution' (([IO.File]::ReadAllText($r.outFile)) -match '(?m)^UNANSWERED pr=601 .* agent=muse source=pr-601-muse\.md$') $r.text
+
+$agentDir = Join-Path $WorkRoot 'agents-open'
+function Set-AgentComments([string]$Dir, [int]$Pr, $Comments) {
+    [IO.File]::WriteAllText((Join-Path $Dir "$Pr.comments.json"), (ConvertTo-Json -InputObject @($Comments) -Depth 6), $utf8)
+}
+# An early ACK, an outside account and a non-ACK comment do not close any ask.
+Set-AgentComments $agentDir 601 @((Comment 9800 '2026-10-15T08:00:00Z' 'ACK: too early'), (Comment 9801 '2026-10-15T12:00:00Z' 'ACK: outside' 'someone-else'), (Comment 9802 '2026-10-15T12:01:00Z' 'Pushed a fix'))
+$r = Run-Scan -Dir $agentDir -Name 'agents-invalid-close'
+Check 'agents: early, non-owner and non-ACK replies leave all three asks open' ((Has $r '^COS_OPEN_ASKS unanswered=3 answered=0 skipped=0 unknown=1$') -and $r.exit -eq 20) $r.text
+
+# Remove the unrelated malformed case so the remaining scans exercise closing logic alone.
+Remove-Item -LiteralPath (Join-Path $agentDir 'pr-603-grok.md')
+Set-AgentComments $agentDir 601 @((Comment 9803 '2026-10-15T10:30:00Z' 'ACK: plan for Dot and Grok'))
+$r = Run-Scan -Dir $agentDir -Name 'agents-partial-close'
+Check 'agents: ACK closes earlier Dot and Grok asks' ((Has $r '^ANSWERED pr=601 by=9803 .* ask_src=header$') -and (Has $r '^ANSWERED pr=601 by=9803 .* agent=grok source=pr-601-grok\.md$')) $r.text
+Check 'agents: later Muse ask remains open after an earlier ACK' ((Has $r '^UNANSWERED pr=601 .* agent=muse source=pr-601-muse\.md$') -and (Has $r '^COS_OPEN_ASKS unanswered=1 answered=2 skipped=0 unknown=0$') -and $r.exit -eq 10) $r.text
+
+Set-AgentComments $agentDir 601 @((Comment 9803 '2026-10-15T10:30:00Z' 'ACK: plan for Dot and Grok'), (Comment 9804 '2026-10-15T11:30:00Z' 'DISTINGUISH: Muse ask concerns another head'))
+for ($repeat = 1; $repeat -le 2; $repeat++) {
+    $r = Run-Scan -Dir $agentDir -Name "agents-closed-$repeat"
+    Check "agents: answered or distinguished asks are not re-flagged (scan $repeat)" ((Has $r '^ANSWERED pr=601 by=9804 .* kind=DISTINGUISH .* agent=muse source=pr-601-muse\.md$') -and -not (Has $r '^UNANSWERED ') -and (Has $r '^COS_OPEN_ASKS unanswered=0 answered=3 skipped=0 unknown=0$') -and $r.exit -eq 0) $r.text
+}
+[IO.File]::WriteAllText((Join-Path $agentDir 'pr-601-grok.md'), (Feedback 601 'merge-when-ci-green' "Resolved.`n"), $utf8)
+$r = Run-Scan -Dir $agentDir -Name 'agents-marked-closed'
+Check 'agents: suffixed file updated to green with no ask is NOASK' ((Has $r '^NOASK pr=601 verdict=merge-when-ci-green agent=grok source=pr-601-grok\.md$') -and $r.exit -eq 0) $r.text
+[IO.File]::WriteAllText((Join-Path $agentDir 'pr-601-grok.md'), (Feedback 601 'not-merge-ready' $agentAsk '2026-10-15T12:30:00Z'), $utf8)
+$r = Run-Scan -Dir $agentDir -Name 'agents-reopened'
+Check 'agents: a newer suffixed ask reopens only that agent row' ((Has $r '^UNANSWERED pr=601 .* agent=grok source=pr-601-grok\.md$') -and (Has $r '^COS_OPEN_ASKS unanswered=1 answered=2 skipped=0 unknown=0$') -and $r.exit -eq 10) $r.text
+
+# Git path: each suffixed file is dated by its own bus commit.
+$agentBus = Join-Path $WorkRoot 'agents-bus'
+$agentBusDir = [IO.Path]::Combine($agentBus, 'cos-feedback', 'mlv-app')
+New-Item -ItemType Directory -Path $agentBusDir -Force | Out-Null
+& git -C $agentBus init -q -b master 2>&1 | Out-Null
+$agentGh = Join-Path $WorkRoot 'agents-gh'
+New-Item -ItemType Directory -Path $agentGh -Force | Out-Null
+$agentStates = Join-Path $WorkRoot 'agents-states.json'
+[IO.File]::WriteAllText($agentStates, '[{"number":601,"state":"OPEN"},{"number":602,"state":"MERGED"}]', $utf8)
+[IO.File]::WriteAllText((Join-Path $agentGh '601.view.json'), '{"state":"OPEN"}', $utf8)
+[IO.File]::WriteAllText((Join-Path $agentGh '602.view.json'), '{"state":"MERGED"}', $utf8)
+$agentJson = ConvertTo-Json -InputObject @((Comment 9810 '2026-10-15T12:00:00Z' 'ACK: plan')) -Depth 6 -Compress
+[IO.File]::WriteAllText((Join-Path $agentGh '601.api.json'), ('[' + $agentJson + ']'), $utf8)
+[IO.File]::WriteAllText((Join-Path $agentGh '602.api.json'), ('[' + $agentJson + ']'), $utf8)
+
+function Save-AgentCommit([string]$When) {
+    $oldA = $env:GIT_AUTHOR_DATE; $oldC = $env:GIT_COMMITTER_DATE
+    try {
+        $env:GIT_AUTHOR_DATE = $When; $env:GIT_COMMITTER_DATE = $When
+        & git -C $agentBus add -A 2>&1 | Out-Null
+        & git -C $agentBus -c user.name=t -c user.email=t@example.invalid commit -q -m 'agent fixture' 2>&1 | Out-Null
+    } finally { $env:GIT_AUTHOR_DATE = $oldA; $env:GIT_COMMITTER_DATE = $oldC }
+}
+function Run-AgentBus {
+    $ls = & pwsh -NoProfile -NonInteractive -File $Script -BusRoot $agentBus -Ref master -OutFile '' -Repo $repo -OwnerLogin layibabalola -PrStateFile $agentStates -GhDataDir $agentGh -FeedbackPath cos-feedback/mlv-app -RepoAlias layibabalola/MLV-App 2>&1
+    return @{ exit = $LASTEXITCODE; lines = @($ls | ForEach-Object { "$_" }); text = (@($ls) -join "`n") }
+}
+[IO.File]::WriteAllText((Join-Path $agentBusDir 'pr-601.md'), (Feedback 601 'not-merge-ready' $agentAsk), $utf8)
+[IO.File]::WriteAllText((Join-Path $agentBusDir 'pr-601-grok.md'), (Feedback 601 'not-merge-ready' $agentAsk), $utf8)
+[IO.File]::WriteAllText((Join-Path $agentBusDir 'pr-602-muse.md'), ((Feedback 602 'not-merge-ready' $agentAsk) -replace '(?m)^reviewed_utc: .*\r?\n', ''), $utf8)
+foreach ($name in $agentIgnored) { [IO.File]::WriteAllText((Join-Path $agentBusDir $name), (Feedback 777 'not-merge-ready' $agentAsk), $utf8) }
+Save-AgentCommit '2026-10-15T10:00:00Z'
+$r = Run-AgentBus
+Check 'agents git: Dot, Grok and Muse files are read and answered asks stay closed' ((Has $r '^ANSWERED pr=601 by=9810 .* ask_src=bus-commit-latest$') -and (Has $r '^ANSWERED pr=601 by=9810 .* agent=grok source=cos-feedback/mlv-app/pr-601-grok\.md$') -and (Has $r '^ANSWERED pr=602 by=9810 .* state=MERGED ask_src=bus-commit agent=muse source=cos-feedback/mlv-app/pr-602-muse\.md$') -and (Has $r '^COS_OPEN_ASKS unanswered=0 answered=3 skipped=0 unknown=0$') -and $r.exit -eq 0) $r.text
+Check 'agents git: non-matching filenames are ignored' ((Has $r '^SCAN .* files=3$') -and -not (Has $r 'pr=777')) $r.text
+
+[IO.File]::WriteAllText((Join-Path $agentBusDir 'pr-601-grok.md'), (Feedback 601 'not-merge-ready' ($agentAsk + "Follow-up question.`n")), $utf8)
+Save-AgentCommit '2026-10-15T13:00:00Z'
+$r = Run-AgentBus
+Check 'agents git: changing only the Grok file reopens only Grok' ((Has $r '^UNANSWERED pr=601 .* ask_utc=2026-10-15T13:00:00Z .* ask_src=bus-commit-latest agent=grok source=cos-feedback/mlv-app/pr-601-grok\.md$') -and (Has $r '^COS_OPEN_ASKS unanswered=1 answered=2 skipped=0 unknown=0$') -and $r.exit -eq 10) $r.text
+[IO.File]::WriteAllText((Join-Path $agentGh '601.api.json'), ('[' + (ConvertTo-Json -InputObject @((Comment 9811 '2026-10-15T14:00:00Z' 'ACK: follow-up plan')) -Depth 6 -Compress) + ']'), $utf8)
+$r = Run-AgentBus
+Check 'agents git: newer ACK closes the follow-up suffixed ask' ((Has $r '^COS_OPEN_ASKS unanswered=0 answered=3 skipped=0 unknown=0$') -and $r.exit -eq 0) $r.text
+
+
 Write-Output "TESTS passed=$pass failed=$fail"
 Write-Output "V1_ROWS total=$v1Total failed=$v1Fail"
 Write-Output "U1_ROWS total=$u1Total failed=$u1Fail"

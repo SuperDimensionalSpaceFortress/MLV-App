@@ -307,5 +307,127 @@ class LiveBriefProvenanceTests(unittest.TestCase):
         self.assertNotIn("fixture", brief.split("### RULINGS.md")[0])
 
 
+class AdvisoryAgentCosFeedbackTests(unittest.TestCase):
+    """Every advisory agent's per-PR feedback file is surfaced with its PR and agent."""
+
+    VALID = {
+        "pr-601.md": "Content from Dot.",
+        "pr-601-grok.md": "Content from Grok.",
+        "pr-601-muse.md": "Content from Muse.",
+        "pr-602-other-agent2.md": "Content from another agent.",
+    }
+    IGNORED = (
+        "README.md", "pr-abc.md", "pr-601-.md", "pr-604-Grok.md",
+        "pr-601-grok_x.md", "pr-abc-grok.md", "pr-601-grok.md.bak", "pr-601-grok.txt",
+    )
+
+    def _module(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_gdb_agents_under_test", str(SCRIPT))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def _files(self):
+        files = dict(self.VALID)
+        for name in self.IGNORED:
+            files[name] = "IGNORED-CONTENT"
+        return files
+
+    def _live(self, files):
+        import base64
+
+        mod = self._module()
+        fetched = []
+
+        def blob(text):
+            return {"encoding": "base64", "content": base64.b64encode(text.encode()).decode()}
+
+        def fake_gh_api(path):
+            if "/git/ref/heads/" in path:
+                return {"object": {"sha": "c" * 40}}
+            if "/contents/RULINGS.md" in path:
+                return blob("# Rulings\n")
+            if "/contents/specs/mlv-app.md" in path:
+                return blob("# spec\n")
+            if "/contents/ruling-candidates?" in path:
+                return []
+            if "/contents/cos-feedback/mlv-app?" in path:
+                return [{"name": name} for name in files]
+            prefix = "/contents/cos-feedback/mlv-app/"
+            if prefix in path:
+                name = path.split(prefix, 1)[1].split("?", 1)[0]
+                fetched.append(name)
+                return blob(files[name])
+            raise RuntimeError("gh-api-failed: %s" % path)
+
+        mod._gh_api = fake_gh_api
+        brief = mod.build_brief("example/doctrine", "master", include_candidate_zero_fallback=False)
+        return brief, fetched, mod
+
+    def _section(self, brief):
+        if "### CoS feedback" not in brief:
+            return ""
+        return brief.split("### CoS feedback", 1)[1].split("### Lane obligations", 1)[0]
+
+    def _assert_agents(self, brief):
+        import re
+        section = self._section(brief)
+        q = "`"
+        self.assertRegex(
+            section,
+            "- " + q + r"cos-feedback/mlv-app/pr-601\.md" + q + r" \(sourceRef=[^)]*\)\n",
+        )
+        for name, pr, agent in (
+            ("pr-601-grok.md", 601, "grok"),
+            ("pr-601-muse.md", 601, "muse"),
+            ("pr-602-other-agent2.md", 602, "other-agent2"),
+        ):
+            rows = [line for line in section.splitlines() if line.startswith("- " + q + "cos-feedback/mlv-app/" + name + q)]
+            self.assertEqual(len(rows), 1, section)
+            self.assertIn(", pr=%d, agent=%s%s%s)" % (pr, q, agent, q), rows[0])
+        for text in self.VALID.values():
+            self.assertIn(text, section)
+        self.assertNotIn("IGNORED-CONTENT", section)
+        # Numeric PR order: a suffixed higher PR must not fall behind lower ones.
+        self.assertLess(section.index("pr-602-other-agent2.md"), section.index("/pr-601.md"))
+        self.assertEqual(len(re.findall(r"^- " + q + "cos-feedback/", section, re.M)), 4)
+
+    def test_fixture_reads_all_advisory_agents(self):
+        with _fixture_tmp() as tmp:
+            root = _write_fixture(Path(tmp))
+            cos = root / "cos-feedback" / "mlv-app"
+            cos.mkdir(parents=True)
+            for name, text in self._files().items():
+                (cos / name).write_text(text, encoding="utf-8")
+            result = _run("--fixture-root", str(root))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self._assert_agents(result.stdout)
+            # The brief is a data snapshot; removing a retired suffixed note removes it on the next brief.
+            (cos / "pr-601-grok.md").unlink()
+            again = _run("--fixture-root", str(root))
+            self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+            self.assertNotIn("Content from Grok.", again.stdout)
+            self.assertIn("Content from Muse.", again.stdout)
+
+    def test_live_reads_all_advisory_agents(self):
+        brief, fetched, _ = self._live(self._files())
+        self._assert_agents(brief)
+        self.assertEqual(sorted(fetched), sorted(self.VALID))
+
+    def test_only_non_matching_names_are_not_fetched(self):
+        brief, fetched, mod = self._live({name: "IGNORED-CONTENT" for name in self.IGNORED})
+        self.assertEqual(fetched, [])
+        self.assertNotIn("### CoS feedback", brief)
+        self.assertFalse(mod._is_cos_feedback_name("pr-601-grok.md\n"))
+
+    def test_suffixed_files_keep_eight_file_limit_by_pr_number(self):
+        files = {}
+        for n in range(90, 100):
+            files["pr-%d-grok.md" % n] = "agent note %d" % n
+        _, fetched, _ = self._live(files)
+        self.assertEqual(fetched, ["pr-%d-grok.md" % n for n in range(99, 91, -1)])
+
+
 if __name__ == "__main__":
     unittest.main()
