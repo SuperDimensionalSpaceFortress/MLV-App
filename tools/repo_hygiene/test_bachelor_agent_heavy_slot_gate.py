@@ -1059,10 +1059,10 @@ class KilledSuiteCaptureTests(unittest.TestCase):
         body = fifo[start:fifo.index("\n}\n", fifo.index("function Invoke-BoundedSuite")) + 3]
         if hung:
             wait = "try { $finished = $p.WaitForExit($waitMs) }"
+            announced = self._quoted(self.work / "announced")
             body = _swapped(body, wait,
                             "try { $limit = [Diagnostics.Stopwatch]::StartNew()\n"
-                            f"            while (-not [IO.File]::Exists({self._quoted(self.work / 'announced')}) -and -not $p.HasExited -and "
-                            "$limit.ElapsedMilliseconds -lt 180000) { Start-Sleep -Milliseconds 20 }\n"
+                            f"            while (-not [IO.File]::Exists({announced}) -and $limit.ElapsedMilliseconds -lt 180000 -and -not $p.HasExited) {{ Start-Sleep -Milliseconds 20 }}\n"
                             "            $sw.Restart(); $finished = $p.WaitForExit($waitMs) }", 1)
             # How long taskkill took is the runner's business: the release bound is the one for a taskkill that took no time.
             body = _swapped(body, "$killClock = [Diagnostics.Stopwatch]::StartNew()",
