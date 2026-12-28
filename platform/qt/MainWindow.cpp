@@ -37832,7 +37832,8 @@ void MainWindow::notePlaybackSmokePresentedFrame(
                 timing.value( QStringLiteral("gpu_playback_recon_texture_present_handoff_mode") ).toString() ),
             readyFrame.cpuDebayerObservation,
             playback_frame_handoff::microseconds( m_lastPlaybackPresentEndStageTime ),   // this frame's own hand-over, stamped before its finish
-            playback_frame_handoff::isSwapReturn( m_lastPlaybackPresentEndStageTime, m_lastPresentTailTiming.swap_return_stage_time )
+            playback_frame_handoff::isSwapReturn( m_lastPlaybackPresentEndStageTime, m_lastPresentTailTiming.swap_return_stage_time ),
+            gpuPlaybackReconTexturePresentNoReadbackActive ? readyFrame.textureDecodeFailed : readyFrame.renderFailed   // of the picture shown
         } );
     }
     m_playbackSmokeGpuPreviewPaints.noteHandOff(

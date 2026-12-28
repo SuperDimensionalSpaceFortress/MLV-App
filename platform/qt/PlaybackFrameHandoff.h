@@ -80,6 +80,9 @@ struct Row
     // presenter returned. handoffAtSwap says which. The two are different moments, so no rate may mix them.
     std::int64_t handoffUs = 0;
     bool handoffAtSwap = false;
+    // The render of this frame made no picture (mlvLastFrameRenderFailed, read directly after that render on its own thread). What was
+    // handed over is then blank, so the row is no successful delivery.
+    bool renderFailed = false;
 };
 
 // Whether a hand-over time is the return of this frame's own swap. The app takes over that very value, and keeps 0 for no swap.
@@ -165,7 +168,7 @@ public:
     // sequence of batch offsets and independently matched run/session binding.
     static const char *columns()
     {
-        return "serial,display,request,render_input,image_w,image_h,recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter,cpu_observation,handoff_us,handoff_at_swap";
+        return "serial,display,request,render_input,image_w,image_h,recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter,cpu_observation,handoff_us,handoff_at_swap,render_failed";
     }
 
     std::string batch( std::size_t first ) const
@@ -183,7 +186,7 @@ public:
                   + ',' + std::to_string( r.engineMode )
                   + ',' + std::to_string( static_cast<int>( r.texturePresenter ) )
                   + ',' + std::to_string( r.cpuObservation ) + ',' + std::to_string( r.handoffUs )
-                  + ( r.handoffAtSwap ? ",1" : ",0" );
+                  + ( r.handoffAtSwap ? ",1" : ",0" ) + ( r.renderFailed ? ",1" : ",0" );
         }
         return data;
     }

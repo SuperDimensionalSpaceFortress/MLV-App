@@ -5938,6 +5938,7 @@ int getMlvRawFrameProcessedUint16(mlvObject_t * video,
 void getMlvRawFrameFloat(mlvObject_t * video, uint64_t frameIndex, float * outputFrame)
 {
     const double total_start = mlv_stage_timing_now();
+    g_mlv_last_frame_render_failed = 0;
     mlv_reset_last_raw_stage_telemetry();
     g_mlv_last_llrawproc_ms = 0.0;
     g_mlv_last_raw_float_convert_ms = 0.0;
@@ -5945,6 +5946,7 @@ void getMlvRawFrameFloat(mlvObject_t * video, uint64_t frameIndex, float * outpu
     uint16_t * unpacked_frame = mlv_ensure_thread_u16_buffer((uint64_t)pixels_count);
     if (!unpacked_frame)
     {
+        mlv_note_frame_render_failed(video, frameIndex);
         memset(outputFrame, 0, pixels_count * sizeof(float));
         mlv_stage_timing_note("raw_float_total", frameIndex, total_start);
         return;
@@ -5953,6 +5955,7 @@ void getMlvRawFrameFloat(mlvObject_t * video, uint64_t frameIndex, float * outpu
     int shift_val = 0;
     if(getMlvRawFrameProcessedUint16(video, frameIndex, unpacked_frame, &shift_val))
     {
+        mlv_note_frame_render_failed(video, frameIndex);
         memset(outputFrame, 0, pixels_count * sizeof(float));
         mlv_stage_timing_note("raw_float_total", frameIndex, total_start);
         return;
@@ -8190,6 +8193,7 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
 
 void getMlvRawFrameDebayered(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame)
 {
+    g_mlv_last_frame_render_failed = 0;
     g_mlv_last_debayered_frame_ms = 0.0;
     g_mlv_last_processing_ms = 0.0;
     const double debayer_start = mlv_stage_timing_now();

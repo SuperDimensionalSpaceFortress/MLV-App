@@ -14,6 +14,7 @@
 #include "GpuDisplayWindow.h"
 #include "Phase3Breadcrumbs.h"
 #include "PlaybackBackend.h"
+#include "PlaybackFrameHandoff.h"
 #include "PlaybackFrameRange.h"
 #include "GpuPreviewHostRoute.h"
 #include "PlaybackQualityPolicy.h"
@@ -1938,6 +1939,8 @@ bool RenderFrameThread::acquireReadySlotLocked( ReadyFrame *frame,
             slot.playbackScaledImage8.empty() ? nullptr : slot.playbackScaledImage8.data();
         frame->frameNumber = slot.frameNumber;
         frame->renderInputFrame = slot.renderInputFrame;
+        frame->renderFailed = slot.renderFailed;
+        frame->textureDecodeFailed = slot.textureDecodeFailed;
         frame->cpuDebayerObservation = slot.cpuDebayerObservation;
         frame->requestSerial = slot.requestSerial;
         frame->outputMode = slot.outputMode;
@@ -4976,6 +4979,13 @@ void RenderFrameThread::drawFrame( int slotIndex,
 bad_frame_redraw:
     const uint32_t frameNumber = resolvedSourceFrame;
     mlvBeginCpuDebayerObservation( m_pMlvObject, frameNumber );
+    /* PLAYBACK-FRAME-HANDOFF-LAND-1 r25: whether the picture this attempt publishes is no picture. The engine keeps that status for
+     * this thread's last render only, so it is read directly after each render call below, for the hand-off record alone. */
+    bool renderFailed = false;
+    const auto renderFailedNow = []() { return playback_frame_handoff::requested() && mlvLastFrameRenderFailed() != 0; };
+    /* The no-readback recon texture is not made here but from the worker's decode, which is zeros when it failed. */
+    const bool textureDecodeFailed = playback_frame_handoff::requested() && !reconProvenance.acquisitionSucceeded
+        && !mlvFrameIsKnownBad( m_pMlvObject, frameNumber );
     /* r1 adversary A4: the worker's raw is consumed only when it decoded successfully AND from this very source
      * frame; otherwise this draw renders the source itself (no zeroed or foreign pixels under a good frame's key).
      * Check the pre-resetMetadata() snapshot `reconProvenance` (resetMetadata() already cleared the slot copy). */
@@ -5531,6 +5541,7 @@ bad_frame_redraw:
     bool renderConsumedWorkerRecon = false;
     if( skipCpuDebayerForGpuTextureNoReadback )
     {
+        renderFailed = textureDecodeFailed;   // the texture is the only picture of this frame
         renderConsumedWorkerRecon = decodedRawFrameAlreadyReconned;
         slot.usedGpuAmazeDebayer = true;
         slot.gpuAmazeFallbackReason.clear();
@@ -5568,6 +5579,7 @@ bad_frame_redraw:
                                       slot.rawImage16.data(),
                                       workerThreads,
                                       playbackScaleFactor );
+        renderFailed = renderFailedNow();
         slot.dualIsoPreviewHistogramMs = llrpGetLastDualIsoPreviewHistogramMilliseconds();
         slot.dualIsoPreviewRegressionMs = llrpGetLastDualIsoPreviewRegressionMilliseconds();
         slot.dualIsoPreviewRowscaleMs = llrpGetLastDualIsoPreviewRowscaleMilliseconds();
@@ -5593,6 +5605,7 @@ bad_frame_redraw:
             getMlvRawFrameFloat( m_pMlvObject,
                                  frameNumber,
                                  m_gpuAmazeDebayerRawFrame.data() );
+            const bool rawFloatFailed = renderFailedNow();
 
             QString gpuReason;
             QString rendererDescription;
@@ -5689,6 +5702,7 @@ bad_frame_redraw:
 
             if ( usedGpuAmazeDebayer )
             {
+                renderFailed = rawFloatFailed;
                 renderedDebayeredFrame = true;
                 slot.usedGpuAmazeDebayer = true;
                 slot.gpuAmazeFallbackReason.clear();
@@ -5730,6 +5744,7 @@ bad_frame_redraw:
             getMlvRawFrameFloat( m_pMlvObject,
                                  frameNumber,
                                  m_gpuBilinearDebayerRawFrame.data() );
+            renderFailed = renderFailedNow();   // the GPU and its CPU fallback below both draw these floats
             const double gpuBilinearRawFloatMs = ( mlv_stage_timing_now() - gpuBilinearFrameStart ) * 1000.0;
 
             QString gpuReason;
@@ -5919,6 +5934,8 @@ bad_frame_redraw:
                                            nullptr,
                                            nullptr,
                                            &debayered16Dims );
+            /* With None the picture is the worker's reconstruction, which has no such status. Otherwise a full render ran last. */
+            if( phase3ReconReuseOutcome != Debayered16ReconRefusal::None ) renderFailed = renderFailedNow();
         }
         else
         {
@@ -6145,6 +6162,7 @@ bad_frame_redraw:
                                          slot.rawImage8.data(),
                                          workerThreads,
                                          playbackScaleFactor );
+            renderFailed = renderFailedNow();
         }
         slot.stageTimingTelemetry.insert(
             QStringLiteral("phase3_decoded_raw_consumed"),
@@ -6194,6 +6212,8 @@ bad_frame_redraw:
         // Record the last source passed to the renderer, after all redraws.
         // Keep the requested index used for transport and presentation intact.
         slot.renderInputFrame = static_cast<int64_t>( frameNumber );
+        slot.renderFailed = renderFailed;
+        slot.textureDecodeFailed = textureDecodeFailed;
         slot.cpuDebayerObservation = mlvEndCpuDebayerObservation();
     }
 

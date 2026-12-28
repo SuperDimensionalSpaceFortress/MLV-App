@@ -41,6 +41,12 @@ paced_elapsed_ms and rates run from the time a frame was counted, which is later
 submitted_after_play_stop counts frames handed over after the stop, which the rate leaves out. When a hand-over falls in the
 microsecond of the stop or the next one, the log does not say which came first, and that count and both rates are null.
 A log without handoff_us gives null for all of these, whatever other times it holds.
+A frame whose render failed was handed over without a picture. render_failed of its row says so (1 or 0). Such a row is the issue
+render_failed, render_failed_frames names the frame, and it is no delivery: presented_fps_after_first_present counts the good
+hand-overs of the window less one, wherever the failed ones stand, and the rates of new frames in window_swap_trace count the good
+ones only. The window itself, the gaps and the counts of swaps and rows still hold every hand-over. An older log does not say
+which renders failed. That is not a run without failures: render_failed_frames and these rates are then null, and
+unknown_render_status gives the reason. A frame the app already knows to be unreadable is not counted as a failed render.
 timeline_fps_after_first_present is slider travel from the first count to the stop, because the app measures the travel of
 the first wait at that count. Travel that repays that wait after the first count is in it. The app leaves it out of its own figure
 of this name and adds it to first_present_catchup_frames; slip_summary says how much it was. The figure is null where the travel,
@@ -101,6 +107,7 @@ COLUMNS = ("serial,display,request,render_input,image_w,image_h,"
 CPU_COLUMNS = COLUMNS + ",cpu_observation"
 TIMED_COLUMNS = CPU_COLUMNS + ",handoff_us"
 KIND_COLUMNS = TIMED_COLUMNS + ",handoff_at_swap"
+RENDER_COLUMNS = KIND_COLUMNS + ",render_failed"
 HANDOFF_TIMES = ("presenter_return", "swap_return")     # by handoff_at_swap
 SWAP_COLUMNS = "serial,qpc_ms,presented_serial,valid"
 CPU_OBSERVATIONS = ("unobserved", "bilinear", "amaze", "cache", "ambiguous")
@@ -234,14 +241,14 @@ def travel_fps(value, frames, span_us):
     return 0.0
 
 
-def presentation_window(summary, timing, n, clock, handed, kinds, cut_in, repaid):
+def presentation_window(summary, timing, n, clock, handed, kinds, failed, cut_in, repaid):
     """Audit the application's first-present clock separately from GPU swaps.
 
     The app's own paced span and rates start where the first frame was counted and run to the close of the session, after
     the work that stopping does. They are only checked. What is reported runs from the first hand-over to Play stop. handed
     holds the hand-over times on the Play clock, and is empty for a log without them. kinds holds the handoff_at_swap of each, and is
-    empty for a log that does not say it. cut_in is the first source frame of the
-    cut, from 0, or None when it moved or the log does not say. repaid is the part of the app's catch-up made after the first count,
+    empty for a log that does not say it. failed says of each row whether its render failed, and is None for a log
+    that does not say it. cut_in is the first source frame of the cut, from 0, or None when it moved or the log does not say. repaid is the part of the app's catch-up made after the first count,
     or None when the log does not say. A figure the log cannot date is None, never a guess."""
     elapsed = thousandths(summary.get("elapsed_ms", ""))
     first = thousandths(timing.get("first_present_ms", ""))
@@ -271,7 +278,9 @@ def presentation_window(summary, timing, n, clock, handed, kinds, cut_in, repaid
         near = any(stop <= t <= stop + 1 for t in handed)
         if not near:
             after = sum(t > stop for t in handed)
-            presented = round((n - after - 1) * 1_000_000 / window, 3)
+            if failed is not None:
+                good = sum(t <= stop and not bad for t, bad in zip(handed, failed))
+                presented = round(max(0, good - 1) * 1_000_000 / window, 3)
         # The travel is read when the session closes, after the stop. In the app one unbroken call leads from the stop to
         # that read. Only the toolbar Stop moves the slider, to cut-in, just before it switches Play off. A slider that
         # stands there says nothing.
@@ -371,7 +380,7 @@ def source_jump_timing(sources, intervals, native_mfps):
                 skipped_elsewhere=elsewhere, unknown_transitions=unknown, largest_jump=largest)
 
 
-def swap_trace(events, totals, serials, sources, compact, clock, native_mfps, floor):
+def swap_trace(events, totals, serials, sources, failed, compact, clock, native_mfps, floor):
     require(totals.get("window_active") == totals.get("telemetry_enabled") == "1",
             "inactive swap telemetry")
     count = len(events)
@@ -444,6 +453,13 @@ def swap_trace(events, totals, serials, sources, compact, clock, native_mfps, fl
         maximum, gated, gated_p95 = max(gaps), max(intervals + [tail]), p95(intervals + [tail])
         swap_rate = round((count - 1) * 1_000_000 / (times[-1] - times[0]), 3)
         gated_rate = round(len(frames) * 1_000_000 / (times[-1] + last_to_gate - times[0]), 3)
+
+    def delivered_rate(shown, less, span_us):
+        """The rate of the first `shown` frames without the ones whose render failed. None when the log does not say which failed."""
+        return None if failed is None else round(max(0, shown - sum(failed[:shown]) - less) * 1_000_000 / span_us, 3)
+
+    if failed is None or any(failed):
+        gated_rate = delivered_rate(len(frames), 0, times[-1] + last_to_gate - times[0])
     worst = max(intervals)
     idx = intervals.index(worst)
 
@@ -492,7 +508,7 @@ def swap_trace(events, totals, serials, sources, compact, clock, native_mfps, fl
                              after_source=None if terminal else sources[first + 1],
                              native_periods=round(longest * native_mfps / 1_000_000_000, 3),
                              occurrences=play_gaps.count(longest)),
-            frames_per_second=round(painted * 1_000_000 / (stop - times[0]), 3),
+            frames_per_second=delivered_rate(painted, 0, stop - times[0]),
             painted_after_play_stop=len(frames) - painted), ordered))
     if reasons:
         extra["unknown_swap_times"] = "; ".join(reasons)
@@ -501,7 +517,7 @@ def swap_trace(events, totals, serials, sources, compact, clock, native_mfps, fl
                 **known(dict(
                     new_frame_fps_including_stop=gated_rate,
                     p95_including_stop_ms=gated_p95 / 1000, p95_between_frames_ms=p95(intervals) / 1000,
-                    between_frames_fps=round(len(intervals) * 1_000_000 / interior, 3),
+                    between_frames_fps=delivered_rate(len(frames), 1, interior),
                     last_new_frame_to_gate_ms=tail / 1000,
                     worst_interval_fps_equivalent=round(1_000_000 / worst, 3) if worst else None,
                     max_between_frames_ms=worst / 1000, before_request=serials[idx],
@@ -604,8 +620,9 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
     require(0 <= low <= high < number(summary.get("total_frames", "")), "invalid cut")
     n = number(summary.get("presented_frames", ""), 4096)
     require(n >= 2 and str(n) == header.get("rows") == header.get("seen"), "missing or capped rows")
-    require(header.get("cols") in (COLUMNS, CPU_COLUMNS, TIMED_COLUMNS, KIND_COLUMNS), "unknown columns")
-    observed, timed = header["cols"] != COLUMNS, header["cols"] in (TIMED_COLUMNS, KIND_COLUMNS)
+    require(header.get("cols") in (COLUMNS, CPU_COLUMNS, TIMED_COLUMNS, KIND_COLUMNS, RENDER_COLUMNS), "unknown columns")
+    observed, timed = header["cols"] != COLUMNS, header["cols"] in (TIMED_COLUMNS, KIND_COLUMNS, RENDER_COLUMNS)
+    failed = [] if header["cols"] == RENDER_COLUMNS else None
     cpu = collections.Counter()
     expected_cpu = {0: "bilinear", 1: "amaze"}.get(engine_mode)
     if require_cpu_observations:
@@ -648,7 +665,9 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
         for row in rows:
             parts = row.split(",")
             require(len(parts) == header["cols"].count(",") + 1, "row shape")
-            if header["cols"] == KIND_COLUMNS:
+            if failed is not None:
+                failed.append(number(parts.pop(), 1) == 1)
+            if header["cols"] in (KIND_COLUMNS, RENDER_COLUMNS):
                 kinds.append(number(parts.pop(), 1))
             if timed:
                 handed.append(number(parts.pop()))
@@ -683,6 +702,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
                 "pipeline": PIPELINES[route] != pipeline,
                 "engine_setting": mode != engine_mode,
                 "presenter": selected not in EXPECTED[presenter] or (route == 4) != (selected != 0),
+                "render_failed": failed is not None and failed[-1],
             }
             if observed and pipeline == "cpu":
                 checks["cpu_observation"] = observation == "ambiguous" or (
@@ -740,17 +760,20 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
         extra["trace_source"] = "post_stop_ring" if compact else "verbose"
         require(pipeline == "gpu_texture_no_readback" and tag == "gpu_window_swaps", "missing GPU swap trace")
         extra["window_swap_trace"] = swap_trace(
-            events, trace, serials, sources, compact, clock, thousandths(summary["native_fps"]), floor)
+            events, trace, serials, sources, failed, compact, clock, thousandths(summary["native_fps"]), floor)
         tag, trace = next(stream, (None, None))
     require(tag is None, "extra evidence")
     repaid = check_side_records(side, shown, summary)
-    extra["presentation_window"] = presentation_window(summary, timing_summary, n, clock, handed, kinds, cut_in, repaid)
+    extra["presentation_window"] = presentation_window(summary, timing_summary, n, clock, handed, kinds, failed, cut_in, repaid)
     for label in PIPELINES:
         require(counts[label] == number(gpu.get(label + "_frames", ""), n), "pipeline totals disagree")
+    if failed is None:
+        extra["unknown_render_status"] = "the log does not say whether the render of a frame failed"
     # One name only when every row carries it. A cached, ambiguous or unobserved row among fresh kernels makes it mixed.
     cpu_run = (next(iter(cpu)) if len(cpu) == 1 else "mixed") if observed and pipeline == "cpu" else None
     return dict(cpu_run=cpu_run, cpu_observations=dict(cpu), rows=n, pace=pace, timing_ids_checked=timing_checked, pipeline_counts=dict(counts), issue_counts=dict(issues),
-                presenter_counts=dict(presenters), first_issue_index=first, skipped_input_indices=jumps,
+                presenter_counts=dict(presenters), first_issue_index=first,
+                render_failed_frames=None if failed is None else [display for display, bad in zip(displays, failed) if bad], skipped_input_indices=jumps,
                 repeated_inputs=repeats, backwards_inputs=backwards,
                 kernel_execution="unverified", image_buffers="unverified", display_swaps="unverified", **extra)
 
