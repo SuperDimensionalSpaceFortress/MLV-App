@@ -564,6 +564,16 @@ void waitInsideTheCreate()
     reportHeldThread(leaving);
 }
 
+int g_card_hook_runs = 0;
+
+// A limit of 0 ms: the thread ends without a read. The hook of the card read is checked here because no other row uses it.
+void readCardsAndCheckTheHook()
+{
+    GpuCardIdentity::setBeforeDetachForTesting([]() { ++g_card_hook_runs; });
+    (void)GpuCardIdentity::readNvidiaCards(0);
+    if (g_card_hook_runs != 1) endProcess(SeamFailed, "the hook after the start did not run once: " + std::to_string(g_card_hook_runs));
+}
+
 // Runs read() on a thread that cannot be started detached because of call. The install check is looked at first: it runs only on a
 // started probe thread, and it also sees a thread that did not come through the wrap.
 template <typename Read>
@@ -727,11 +737,11 @@ TEST(CacheThreadDetach, ALeavingProbeThreadNeverSharesItsRecordWithTheNextThread
     if (verdict != Separate) FAIL_WITH("the seam did not work", child->text);
 }
 
-// A limit of 0 ms: the thread ends without a read. This row holds it through the wrap, so it says nothing about a std::thread, which
-// is created inside libstdc++ and never comes through the wrap ("the seam did not work").
+// This row holds the thread through the wrap, so it says nothing about a std::thread, which is created inside libstdc++ and never
+// comes through the wrap ("the seam did not work").
 TEST(CacheThreadDetach, ALeavingCardReadThreadNeverSharesItsRecordWithTheNextThread)
 {
-    if (isChildOf(kCardReadRow)) reportSharedRecord([]() { (void)GpuCardIdentity::readNvidiaCards(0); });
+    if (isChildOf(kCardReadRow)) reportSharedRecord(readCardsAndCheckTheHook);
     const auto child = std::make_shared<ChildRow>(kCardReadRow);
     const int verdict = child->run();
     minitest::note_assertion();
