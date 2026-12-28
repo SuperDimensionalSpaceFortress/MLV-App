@@ -40,6 +40,11 @@ struct OjphStubPlan {
      * (tests/pipeline/ojph_real_codec.cpp, the product wrapper under ojph_real_* names) and the fields above are
      * ignored; the counters still count. Off by default, so every other test keeps the stub. */
     bool real_codec = false;
+    /* OPENJPH-ENCODER-EXCEPTIONS-INTO-C-1: with real_codec, encoder number `limited_encoder` (0 to 3, in the order of
+     * creation since the last reset; -1 = none) is offered at most `limited_capacity` bytes of the caller's output
+     * buffer, so the real codec's own error happens inside the export's real OpenMP region. */
+    int limited_encoder = -1;
+    size_t limited_capacity = 0;
 };
 
 /* r9: the real codec for the lifetime of the scope (installs a real_codec plan). r10 (adversary r9 pass 3 A2): on exit it
@@ -62,5 +67,8 @@ void ojphStubReset(const OjphStubPlan & plan);
 int ojphStubDecoderNewCount();
 int ojphStubProbeCount();
 int ojphStubDecodeCount();
+/* Real encoders created and freed since the last reset (the default stub creates none). */
+int ojphStubEncoderNewCount();
+int ojphStubEncoderFreeCount();
 
 #endif // MLV_APP_OJPH_DECODER_TEST_STUB_H

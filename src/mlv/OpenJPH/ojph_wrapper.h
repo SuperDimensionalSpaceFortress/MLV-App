@@ -7,6 +7,9 @@ extern "C" {
 #include <stddef.h>
 #include <stdint.h>
 
+/* No C++ exception leaves the encoder functions. ojph_encoder_new returns NULL and
+ * ojph_encoder_encode_into returns 0 on any failure, a buffer that is too small included.
+ * After a 0 the encoder may only be freed. */
 void* ojph_encoder_new();
 void  ojph_encoder_set_image(void* e, uint32_t w, uint32_t h,
                              uint32_t num_comps, uint32_t bit_depth,

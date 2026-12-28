@@ -12,18 +12,21 @@ class fixed_mem_outfile : public ojph::outfile_base {
     uint8_t *buf;
     size_t   cap;
     size_t   len;
+    bool     refused;
 
 public:
-    fixed_mem_outfile() : buf(nullptr), cap(0), len(0) {}
+    fixed_mem_outfile() : buf(nullptr), cap(0), len(0), refused(false) {}
 
     void open(uint8_t *buffer, size_t capacity) {
         buf = buffer;
         cap = capacity;
         len = 0;
+        refused = false;
     }
 
     size_t write(const void *ptr, size_t size) override {
-        if (len + size > cap) return 0;
+        // OpenJPH ignores the result of its block writes, so a refused write must be remembered here.
+        if (size > cap - len) { refused = true; return 0; }
         memcpy(buf + len, ptr, size);
         len += size;
         return size;
@@ -34,6 +37,8 @@ public:
     void close() override { buf = nullptr; cap = 0; len = 0; }
 
     size_t written() const { return len; }
+
+    bool write_refused() const { return refused; }
 };
 
 struct Encoder {
@@ -79,7 +84,8 @@ struct Decoder {
 extern "C" {
 
 void* ojph_encoder_new() {
-    return new (std::nothrow) Encoder();
+    try { return new (std::nothrow) Encoder(); }
+    catch (...) { return nullptr; }   // the codestream's constructor allocates with plain new
 }
 
 void ojph_encoder_set_image(void* e, uint32_t w, uint32_t h,
@@ -97,31 +103,35 @@ void ojph_encoder_set_quantization(void* e, float q)       { static_cast<Encoder
 size_t ojph_encoder_encode_into(void* e, const int32_t* pixels,
                                 uint8_t* out_buf, size_t out_buf_size) {
     auto* enc = static_cast<Encoder*>(e);
+    size_t written = 0;
 
-    enc->cs.restart();
-    enc->configure();
+    try {
+        enc->cs.restart();
+        enc->configure();
 
-    enc->out.close();
-    enc->out.open(out_buf, out_buf_size);
+        enc->out.close();
+        enc->out.open(out_buf, out_buf_size);
 
-    enc->cs.write_headers(&enc->out);
+        enc->cs.write_headers(&enc->out);
 
-    uint32_t w = enc->w, h = enc->h, nc = enc->num_comps;
-    ojph::ui32 next_comp;
-    ojph::line_buf* line = enc->cs.exchange(nullptr, next_comp);
+        uint32_t w = enc->w, h = enc->h, nc = enc->num_comps;
+        ojph::ui32 next_comp;
+        ojph::line_buf* line = enc->cs.exchange(nullptr, next_comp);
 
-    for (uint32_t y = 0; y < h; ++y) {
-        for (uint32_t c = 0; c < nc; ++c) {
-            ojph::si32* dp = line->i32;
-            for (uint32_t x = 0; x < w; ++x)
-                dp[x] = pixels[(y * w + x) * nc + c];
-            line = enc->cs.exchange(line, next_comp);
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t c = 0; c < nc; ++c) {
+                ojph::si32* dp = line->i32;
+                for (uint32_t x = 0; x < w; ++x)
+                    dp[x] = pixels[(y * w + x) * nc + c];
+                line = enc->cs.exchange(line, next_comp);
+            }
         }
-    }
 
-    enc->cs.flush();
+        enc->cs.flush();
 
-    size_t written = enc->out.written();
+        if (!enc->out.write_refused()) written = enc->out.written();
+    } catch (...) { written = 0; }   // the callers are C code and an OpenMP region
+
     enc->out.close();
     return written;
 }
