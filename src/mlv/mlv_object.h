@@ -53,6 +53,10 @@ typedef struct
     uint64_t duplicate_publishes;
 } mlvRawUint16PrefetchStats_t;
 
+/* frame_type of a placeholder for a lost frame while the clip is opened; the open ends by making it a video frame (1). In a clip
+ * with an empty companion file it is a whole run of them during the walk (mlv_walk_note_run), and the sound is read by it. */
+#define MLV_WALK_PLACEHOLDER 4u
+
 /* Struct of index of video and audio frames for quick access */
 typedef struct
 {

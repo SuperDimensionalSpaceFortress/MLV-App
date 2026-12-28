@@ -323,31 +323,69 @@ void writeMlvAudioToWave(mlvObject_t * video, char * path)
     fclose(wave_file);
 }
 
-/* The sample at which `time` belongs, counted from the first frame. Playback, the size limit and the export cut count frames
+/* The last index entry that is not later than `time`; the first entry when all are later. */
+static uint32_t mlv_audio_entry_at(const mlvObject_t * video, uint64_t time)
+{
+    uint32_t low = 0;
+    uint32_t high = video->frames;
+    while (high - low > 1u)
+    {
+        const uint32_t middle = low + (high - low) / 2u;
+        if (video->video_index[middle].frame_time <= time) low = middle; else high = middle;
+    }
+    return low;
+}
+
+/* Several entries can share one time. *first and *last are the first and the last frame that is still there among the entries
+ * with the time of `entry`; placeholders of lost frames count only when there are no others. 1 = both kinds share the time. */
+static int mlv_audio_frames_at(const mlvObject_t * video, uint32_t entry, uint32_t * first, uint32_t * last)
+{
+    const frame_index_t * frames = video->video_index;
+    uint32_t from = entry;
+    uint32_t to = entry;
+    while (from > 0 && frames[from - 1u].frame_time == frames[entry].frame_time) --from;
+    while (to + 1u < video->frames && frames[to + 1u].frame_time == frames[entry].frame_time) ++to;
+    uint32_t there = 0;
+    *first = from;
+    *last = to;
+    for (uint32_t f = from; f <= to; ++f)
+    {
+        if (frames[f].frame_type == MLV_WALK_PLACEHOLDER) continue;
+        if (!there++) *first = f;
+        *last = f;
+    }
+    return there > 0 && there <= to - from;
+}
+
+/* The sample at which `time` belongs, counted from the first entry. Playback, the size limit and the export cut count frames
  * at the nominal rate, so a time between two frames gets the place between their places, however uneven the times are. */
 static double mlv_audio_nominal_sample(const mlvObject_t * video, uint64_t time)
 {
     const frame_index_t * frames = video->video_index;
     const double rate = (double)getMlvSampleRate(video);
     const double fps = getMlvFramerateOrig(video);
-    if (time <= frames[0].frame_time) return -((double)(frames[0].frame_time - time) * rate / 1000000.0);
-    uint32_t low = 0;   /* the last frame that is not later than `time` */
-    uint32_t high = video->frames;
-    while (high - low > 1u)
+    const uint32_t entry = mlv_audio_entry_at(video, time);
+    uint32_t first = 0;
+    uint32_t last = 0;
+    if (time <= frames[0].frame_time)
     {
-        const uint32_t middle = low + (high - low) / 2u;
-        if (frames[middle].frame_time <= time) low = middle; else high = middle;
+        mlv_audio_frames_at(video, 0, &first, &last);
+        return (double)first * rate / fps - (double)(frames[0].frame_time - time) * rate / 1000000.0;
     }
-    const double since = (double)(time - frames[low].frame_time);
-    const double part = high < video->frames ? since / (double)(frames[high].frame_time - frames[low].frame_time)
-                                             : MIN(since * fps / 1000000.0, 1.0);
-    return ((double)low + part) * rate / fps;
+    mlv_audio_frames_at(video, entry, &first, &last);
+    const uint32_t place = last;
+    const double since = (double)(time - frames[entry].frame_time);
+    if (entry + 1u == video->frames) return ((double)place + MIN(since * fps / 1000000.0, (double)(video->frames - place))) * rate / fps;
+    mlv_audio_frames_at(video, entry + 1u, &first, &last);
+    const double part = since / (double)(frames[entry + 1u].frame_time - frames[entry].frame_time);
+    return ((double)place + part * (double)(first - place)) * rate / fps;
 }
 
-/* 1 when an empty companion file lies between the files `before` and `after`. An empty file moves only the sound behind it. */
-static int mlv_audio_empty_file_between(const mlvObject_t * video, uint32_t before, uint32_t after)
+/* 1 when an empty companion file lies between the files `one` and `other`, in either order: frames need not be in order on disk. */
+static int mlv_audio_empty_file_between(const mlvObject_t * video, uint32_t one, uint32_t other)
 {
-    for (uint32_t file = before + 1u; file < after && file < 128u; ++file)
+    const uint32_t after = one < other ? other : one;
+    for (uint32_t file = MIN(one, other) + 1u; file < after && file < 128u; ++file)
     {
         if ((video->index_empty_chunk_bits[file / 64u] >> (file % 64u)) & 1u) return 1;
     }
@@ -355,12 +393,17 @@ static int mlv_audio_empty_file_between(const mlvObject_t * video, uint32_t befo
 }
 
 /* Where the first audio block starts: `positive` bytes after the first video frame, or `negative` bytes before it. By the two
- * times; by frames, like the silence, when an empty file lies before the block. 0 = further away than any buffer holds. */
+ * times; by frames, like the silence, when an empty file lies before the block, or when the frame of the block shares its time
+ * with a placeholder: the times do not tell the two apart. 0 = further away than any buffer holds. */
 static int mlv_audio_sync_offsets(const mlvObject_t * video, uint64_t audio_sample_size, uint64_t * negative, uint64_t * positive)
 {
     double raw_sync = ( (double)video->video_index[0].frame_time - (double)video->audio_index[0].frame_time )
                     * ( (double)getMlvSampleRate(video) * (double)audio_sample_size / 1000000.0 );
-    if (mlv_audio_empty_file_between(video, 0, video->audio_index[0].chunk_num))
+    uint32_t first = 0;
+    uint32_t last = 0;
+    if (video->index_empty_chunks > 0
+        && (mlv_audio_empty_file_between(video, 0, video->audio_index[0].chunk_num)
+            || mlv_audio_frames_at(video, mlv_audio_entry_at(video, video->audio_index[0].frame_time), &first, &last)))
     {
         raw_sync = -floor(mlv_audio_nominal_sample(video, video->audio_index[0].frame_time) + 0.5) * (double)audio_sample_size;
     }

@@ -3337,10 +3337,6 @@ static int mlv_compare_place_keys(const void * a, const void * b)
     return (x > y) - (x < y);
 }
 
-/* frame_type of a placeholder while the walk runs; its end makes it a video frame (1). In a clip with an empty companion file
- * it is a whole run of them (mlv_walk_note_run). */
-#define MLV_WALK_PLACEHOLDER 4u
-
 /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: grows the walk's frame index to hold `needed` entries (1 = ok). */
 static int mlv_walk_index_reserve(frame_index_t ** index, uint64_t * capacity, uint64_t needed)
 {
@@ -3943,8 +3939,7 @@ static void mlv_walk_make_lost(const mlvObject_t * video, uint64_t entries, cons
         }
         frame_index_t * ph = &out[made++];
         ++g_placeholders_made;
-        *ph = *run;
-        ph->frame_type = 1;
+        *ph = *run;           /* keeps MLV_WALK_PLACEHOLDER until the sound is read */
         ph->frame_number = (uint32_t)number++;
         ph->frame_size = 0;   /* no data: decodes as a DATA failure (BAD) */
         ph->frame_time = time;
@@ -4042,6 +4037,7 @@ static int mlv_index_place_lost_frames(mlvObject_t * video, uint64_t * frames, i
                 frame_index_t * ph = &out[out_count++];
                 ++g_placeholders_made;
                 *ph = *from;
+                ph->frame_type = MLV_WALK_PLACEHOLDER;   /* until the sound is read */
                 ph->frame_number = entry.frame_number - (uint32_t)to_entry;
                 ph->frame_size = 0;   /* no data: decodes as a DATA failure (BAD) */
                 ph->frame_time = have_prev ? prev.frame_time + (uint64_t)(step * (double)g)
@@ -14496,6 +14492,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
      * set full audio buffer size (video->audio_buffer_size) and
      * aligned usable audio data size (video->audio_size) */
     readMlvAudioData(video);
+    for (uint64_t f = 0; walk_first_empty && f < video_frames; ++f) video->video_index[f].frame_type = 1;
 
     /* Save mapp file if this feature is on. Not for a clip with an empty companion file: when the user finishes the copy
      * later, a saved short index would keep the clip short. */
