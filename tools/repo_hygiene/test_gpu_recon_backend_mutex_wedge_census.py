@@ -276,6 +276,58 @@ def arrival_to_lock_statements(source: str):
     return [" ".join(s.split()) for s in region.split(";") if s.strip()]
 
 
+SPLICE_RE = re.compile(r"\\[ \t]*\n")
+NOT_CODE_RE = re.compile(r"(?P<comment>//[^\n]*|/\*.*?(?:\*/|\Z))"
+                         r'|(?P<literal>(?:u8|[uUL])?R"(?P<mark>[^()\\\s"]*)\(.*?\)(?P=mark)"'
+                         r'|(?:u8|[uUL])?"(?:\\.|[^"\\\n])*"' r"|(?:u8|[uUL])?'(?:\\.|[^'\\\n])*')"
+                         r"|\d[\w.']*|[A-Za-z_]\w*", re.DOTALL)   # numbers and names whole: 1'000 opens no literal
+CONDITIONAL_RE = re.compile(r"\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)")
+LITERAL_CONDITIONS = {"0": False, "false": False, "1": True, "true": True}
+
+
+def live_code(text: str):
+    """THREAD-DETACH-AND-UNBOUNDED-WAITS-1188-1 (adversary c96ab451:A1, A2): (code, lines, conditions). code is the text as the
+    compiler reads it: a line that ends in a backslash is joined with the next one, and comments, the inside of literals,
+    branches that a literal condition turns off (#if 0, #elif 0, the #else of #if 1) and the conditional directives themselves
+    are blank. lines[k] is the line of text where line k of code starts, conditions[k] the conditions around it. A condition
+    that is not a literal counts as on."""
+    joined, lines = [], [1]
+    for number, line in enumerate(text.split("\n"), 2):
+        cut = line.rstrip(" \t")
+        if cut.endswith("\\"):
+            joined.append(cut[:-1])
+        else:
+            joined.append(line + "\n")
+            lines.append(number)
+
+    def blank(match):
+        found = match.group()
+        if match.group("comment"):
+            return re.sub(r"[^\n]", " ", found)
+        if match.group("literal"):
+            quote = min(found.index(q) for q in "\"'" if q in found) + 1
+            return found[:quote] + re.sub(r"[^\n]", " ", found[quote:-1]) + found[-1]
+        return found
+
+    out, conditions, groups = [], [], []   # a group is one open #if: [its label, may be on, an earlier branch is surely on]
+    for line in NOT_CODE_RE.sub(blank, "".join(joined)).split("\n"):
+        directive = CONDITIONAL_RE.match(line)
+        if directive:
+            word, condition = directive.group(1), " ".join(directive.group(2).split())
+            value = LITERAL_CONDITIONS.get(condition.strip("( )")) if word in ("if", "elif") else None
+            if word in ("if", "ifdef", "ifndef"):
+                groups.append([f"{word} {condition}", value is not False, value is True])
+            elif word == "endif":
+                del groups[-1:]
+            elif groups:
+                label, _, taken = groups[-1]
+                groups[-1] = [f"{label} / {word} {condition}".rstrip(), not taken and value is not False, taken or value is True]
+        live = not directive and all(on for _, on, _ in groups)
+        out.append(line if live else " " * len(line))
+        conditions.append(tuple(label for label, _, _ in groups))
+    return "\n".join(out), lines, conditions
+
+
 def matching_close(code: str, open_at: int) -> int:
     """The offset of the bracket that closes the one at open_at (string and character literals skipped), or -1."""
     left = code[open_at]
@@ -306,9 +358,10 @@ def detach_seam_passed(text: str) -> bool:
     """THREAD-DETACH-AND-UNBOUNDED-WAITS-1188-1: the file starts its one bounded-wait worker with one startDetached( call, as
     the condition of an `if( !startDetached( ... ) )` whose braces return (a caller that ignored the false would wait out its
     whole deadline for a thread that was never started), and the next statement runs the test hook. The hook is what holds
-    the starter in the shared-record row, so without it that row proves nothing. Comments and #if 0 are blanked, and any
-    other startDetached in the file is RED, so a live call without the hook beside a dead one with it is RED."""
-    code = blank_if0(blank_comments(text))
+    the starter in the shared-record row, so without it that row proves nothing. Only live code counts, and any other
+    startDetached in it is RED, so a live call without the hook beside a dead one with it is RED. A goto in the braces is RED
+    too (adversary c96ab451:A4): it could jump past the return."""
+    code = live_code(text)[0]
     start = REFUSED_START_RE.search(code)
     if start is None or len(re.findall(r"\bstartDetached\b", code)) != 1:
         return False
@@ -317,26 +370,64 @@ def detach_seam_passed(text: str) -> bool:
     if brace is None or not guard_leaves(code, condition_end + 1):
         return False
     block_end = matching_close(code, brace.end() - 1)
-    return block_end >= 0 and HOOK_AFTER_START_RE.match(code, block_end + 1) is not None
+    if block_end < 0 or re.search(r"\bgoto\b", code[brace.end(): block_end]):
+        return False
+    return HOOK_AFTER_START_RE.match(code, block_end + 1) is not None
 
 
-# THREAD-DETACH-AND-UNBOUNDED-WAITS-1188-1: a detach after the start, in any spelling. Each detach() without arguments counts,
-# whatever its object is: this scan cannot tell a thread from another type, so a new detach() that is not one needs a row below.
-LATE_DETACH_RE = re.compile(r"(?:\.|->)\s*detach" + CALLEE_CLOSE + r"\(\s*\)|::\s*detach\b|\bpthread_detach\b")
+# THREAD-DETACH-AND-UNBOUNDED-WAITS-1188-1: a detach after the start. Each of these names in live code counts, whatever stands
+# around it: this scan cannot tell a thread from another type, so a detach() of something else needs a row below. It does not
+# see a name that a macro pastes together (de ## tach).
+LATE_DETACH_RE = re.compile(r"\b(?:pthread_|thrd_)?detach\b")
 LATE_DETACH_SUFFIXES = (".c", ".cc", ".cpp", ".h")
+# Each row covers one thread (adversary c96ab451:A3): the conditions around the statement, how the statement starts, the reason.
 LATE_DETACH_EXCEPTIONS = {
-    "platform/qt/main.cpp": (1, "Unix only (the winpthreads record is a Windows matter), and the thread's function never returns"),
-    "platform/qt/MainWindow.cpp": (1, "the Look Assist worker, own card LOOK-ASSIST-WORKER-DETACHED-START-1"),
+    "platform/qt/main.cpp": [(
+        ("ifdef Q_OS_UNIX",),
+        "std::thread( [parent]() { for( ;; ) { if( static_cast<qint64>( ::getppid() ) != parent ) { ::kill( 0, SIGKILL ); "
+        "::_exit( 130 ); } std::this_thread::sleep_for( std::chrono::milliseconds( 250 ) ); } } ).detach",
+        "Unix only (the winpthreads record is a Windows matter), and the thread's function never returns")],
+    "platform/qt/MainWindow.cpp": [(
+        (), "std::thread([this, workDeadline = automatedLookWorkDeadline(), mlvObj, thumbCopy, processedThumbCopy, statsCopy,",
+        "the Look Assist worker, own card LOOK-ASSIST-WORKER-DETACHED-START-1")],
 }
 
 
-def late_detach_lines(text: str):
-    """The lines that detach a thread after its start. winpthreads recycles the record of a thread that is detached after its
-    function has ended, while the thread is still leaving: the next thread then shares it."""
-    if "detach" not in text:   # before any blanking: that is what makes a scan of the whole tree slow
+def statement_start(code: str, at: int) -> int:
+    """The offset where the statement that holds offset at starts (code comes from live_code, so no literal holds a bracket)."""
+    depth, i = 0, at
+    while i > 0:
+        c = code[i - 1]
+        if depth == 0 and (c in ";([{" or (c == "}" and not re.match(r"\s*(?:\.|->)", code[i: i + 200]))):
+            break
+        depth += (c in ")]}") - (c in "([{")
+        i -= 1
+    return i
+
+
+def late_detach_sites(text: str):
+    """[(line, conditions, statement up to the name)] for each detach of a started thread. winpthreads recycles the record of a
+    thread that is detached after its function has ended, while the thread is still leaving: the next thread then shares it."""
+    if "detach" not in SPLICE_RE.sub("", text):   # before any blanking: that is what makes a scan of the whole tree slow
         return []
-    code = blank_if0(blank_comments(text))
-    return [code.count("\n", 0, m.start()) + 1 for m in LATE_DETACH_RE.finditer(code)]
+    code, lines, conditions = live_code(text)
+    sites = []
+    for m in LATE_DETACH_RE.finditer(code):
+        k = code.count("\n", 0, m.start())
+        sites.append((lines[k], conditions[k], " ".join(code[statement_start(code, m.start()): m.end()].split())))
+    return sites
+
+
+def late_detach_faults(rel: str, text: str):
+    """Each late detach in the file that no exception covers, and each exception that covers none. A row covers one site."""
+    rows, faults = list(LATE_DETACH_EXCEPTIONS.get(rel, ())), []
+    for line, conditions, statement in late_detach_sites(text):
+        row = next((r for r in rows if r[0] == conditions and statement.startswith(r[1])), None)
+        if row:
+            rows.remove(row)
+        else:
+            faults.append(f"{rel}:{line} {statement[:120]}")
+    return faults + [f"{rel}: stale exception, {reason}" for _, _, reason in rows]
 
 
 def loader_steps_missing_a_wedge_read(llrawproc: str):
@@ -879,10 +970,10 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         # afterwards. A worker that had ended by then shared its thread record with the next thread.
         for rel in ("platform/qt/PlaybackBackend.cpp", "platform/qt/GpuCardIdentity.cpp"):
             with self.subTest(file=rel):
-                code = blank_if0(blank_comments((REPO_ROOT / rel).read_text(encoding="utf-8")))
+                code = live_code((REPO_ROOT / rel).read_text(encoding="utf-8"))[0]
                 self.assertIsNone(re.search(r"\bstd\s*::\s*j?thread\b|\bpthread_create\b", code))
                 self.assertEqual(1, len(re.findall(r"\bstartDetached\s*\(", code)))
-        helper = blank_if0(blank_comments((REPO_ROOT / "platform" / "qt" / "DetachedThread.h").read_text(encoding="utf-8")))
+        helper = live_code((REPO_ROOT / "platform" / "qt" / "DetachedThread.h").read_text(encoding="utf-8"))[0]
         at = helper.index("bool startDetached(")
         body = " ".join(helper[at: helper.index("\n}\n", at)].split())
         self.assertIn("const bool started = pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_DETACHED ) == 0 "
@@ -916,6 +1007,9 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
                                   ("a second start", text.replace(hook, hook + "    (void)startDetached( []() {} );\n")),
                                   ("a live start beside one in #if 0",
                                    text.replace(hook, "    (void)startDetached( []() {} );\n#if 0\n" + hook + "#endif\n")),
+                                  ("a hook that only an #elif 0 holds", text.replace(hook, "#if 0\n#elif 0\n" + hook + "#endif\n")),
+                                  ("a jump past the return",
+                                   text.replace(leave, "        goto afterRefusal;\n" + leave).replace(hook, hook + "afterRefusal:\n")),
                                   ("false ignored", ignored),
                                   ("false seen, goes on", text.replace(leave, "        ;\n"))):
                 with self.subTest(file=rel, mutant=name):
@@ -923,30 +1017,63 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
                     self.assertFalse(detach_seam_passed(mutated))
 
     def test_no_product_source_detaches_a_thread_after_its_start(self) -> None:
-        found = {}
+        faults, seen = [], set()
         for folder in ("platform/qt", "src"):
             for path in sorted((REPO_ROOT / folder).rglob("*")):
                 if path.suffix.lower() in LATE_DETACH_SUFFIXES and path.is_file():
-                    lines = late_detach_lines(path.read_text(encoding="utf-8", errors="replace"))
-                    if lines:
-                        found[path.relative_to(REPO_ROOT).as_posix()] = lines
-        wrong = {rel: lines for rel, lines in found.items() if len(lines) != LATE_DETACH_EXCEPTIONS.get(rel, (0, ""))[0]}
-        self.assertEqual({}, wrong, "create the thread detached (platform/qt/DetachedThread.h, add_mlv_cache_thread)")
-        self.assertEqual(set(LATE_DETACH_EXCEPTIONS), set(found), "a stale exception")
-        for rel, (_, reason) in LATE_DETACH_EXCEPTIONS.items():
-            self.assertTrue(reason.strip(), rel)
+                    rel = path.relative_to(REPO_ROOT).as_posix()
+                    seen.add(rel)
+                    faults += late_detach_faults(rel, path.read_text(encoding="utf-8", errors="replace"))
+        self.assertEqual([], faults, "create the thread detached (platform/qt/DetachedThread.h, add_mlv_cache_thread)")
+        self.assertLessEqual(set(LATE_DETACH_EXCEPTIONS), seen)
 
     def test_a_late_detach_is_found_in_every_spelling(self) -> None:
+        # the two split ones: adversary c96ab451:A1
         for late in ("std::thread( work ).detach();", "worker->detach();", "worker -> detach ( );", "t\n    .detach();",
                      "(*worker).detach();", "pthread_detach(thread);", "(pthread_detach)(thread);", "(void)pthread_detach( pthread_self() );",
-                     "std::for_each(a, b, std::mem_fn(&std::thread::detach));"):
+                     "std::for_each(a, b, std::mem_fn(&std::thread::detach));", "thrd_detach(thread);", "t. /* now */ detach();",
+                     "if( started ) pthread_de\\\ntach(thread);", "t.de\\\ntach();", "t.de\\  \ntach();", "print(\"//\"); t.detach();",
+                     "wait(1'000); t.detach(); wait(2'000);"):
             with self.subTest(late=late):
-                self.assertEqual(1, len(late_detach_lines("void f()\n{\n    " + late + "\n}\n")))
-                self.assertEqual([], late_detach_lines("/* " + late + " */\n#if 0\n" + late + "\n#endif\n"))
-        for other in ("pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);", "m_pRenderThread->detachClipBeforeFree();",
-                      "plan.detachSliders = true;", "startDetached( work );"):
-            with self.subTest(other=other):
-                self.assertEqual([], late_detach_lines(other))
+                self.assertEqual(1, len(late_detach_sites("void f()\n{\n    " + late + "\n}\n")))
+        self.assertEqual([1, 5], [line for line, _, _ in late_detach_sites("#define LET_GO( t ) t.detach()\nint a = \\\n1;\n\nt.detach();\n")])
+        for start, end in (("#if 0\n#else\n", "#endif\n"), ("#if 0\n#elif A\n", "#endif\n"), ("#if A\n#else\n", "#endif\n"), ("#if 1\n", "#else\n#endif\n"),
+                           ("#if 0\n#if A\n#endif\n#endif\n", "")):
+            with self.subTest(live=start):
+                self.assertEqual([start.count("\n") + 1], [line for line, _, _ in late_detach_sites(start + "t.detach();\n" + end)])
+
+    def test_a_detach_that_never_runs_is_no_late_detach(self) -> None:
+        # adversary c96ab451:A2: text in a literal, and a branch behind #elif 0, read as calls
+        for dead in ("// t.detach();\n", "/* t.detach();\n t.detach(); */\n", "// a comment \\\nt.detach();\n",
+                     'static constexpr char kThreadExample[] = "worker.detach()";\n', 'auto a = R"x(t.detach(); ")" )x";\n',
+                     'auto a = u8"\\"t.detach()";\n', "#if 0\nt.detach();\n#endif\n", "#if 0\nint a;\n#elif 0\nt.detach();\n#endif\n",
+                     "#if ( 0 )\n#if A\n#else\nt.detach();\n#endif\n#endif\n", "#if 1\n#else\nt.detach();\n#endif\n",
+                     "#if 1\n#elif A\nt.detach();\n#endif\n", "pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);",
+                     "m_pRenderThread->detachClipBeforeFree();", "plan.detachSliders = true;", "startDetached( work );"):
+            with self.subTest(dead=dead):
+                self.assertEqual([], late_detach_sites(dead))
+
+    def test_an_exception_covers_only_its_own_thread(self) -> None:
+        # adversary c96ab451:A3: a count per file let a new late detach take the place of the excepted one
+        other = "    std::thread([] {}).detach();\n"
+        for rel, start, end in (("platform/qt/main.cpp", "    std::thread( [parent]() {\n", "    } ).detach();\n"),
+                                ("platform/qt/MainWindow.cpp", "        std::thread([this,\n                     workDeadline = ",
+                                 "        }).detach();\n")):
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            for part in (start, end):
+                self.assertEqual(1, text.count(part), (rel, part))
+            self.assertEqual([], late_detach_faults(rel, text))
+            new_end = end.replace(".detach()", "")
+            repaired = text.replace(start, start.replace("std::thread(", "startDetached(")).replace(end, new_end)
+            self.assertEqual(1, len(late_detach_faults(rel, repaired)))
+            self.assertIn("stale exception", late_detach_faults(rel, repaired)[0])
+            for name, mutated in (("a second one beside it", text.replace(end, end + other)),
+                                  ("another one in its place", repaired.replace(new_end, new_end + other)),
+                                  ("another one on Windows", other.join(("#ifdef Q_OS_WIN\n", "#endif\n")) + repaired),
+                                  ("the same one under another condition",
+                                   text.replace(start, "#ifdef OTHER\n" + start).replace(end, end + "#endif\n"))):
+                with self.subTest(file=rel, mutant=name):
+                    self.assertEqual(1, len([f for f in late_detach_faults(rel, mutated) if "stale exception" not in f]))
 
     def test_each_bounded_wait_worker_is_waited_for_on_the_steady_clock_only(self) -> None:
         # r16 (adversary pass 28 A1 on 62bcf2f0, card PLAYBACK-BACKEND-PROBE-WAIT-WALL-CLOCK-1): the probe and the card read

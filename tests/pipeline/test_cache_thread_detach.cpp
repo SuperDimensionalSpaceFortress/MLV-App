@@ -533,9 +533,13 @@ void waitUntilTheProbeThreadLeaves()   // on the starter, right after the start
     g_probe_thread->held = WaitForSingleObject(g_probe_thread->leaving, kWaitMs) == WAIT_OBJECT_0;
 }
 
+bool g_probe_missed_the_create = false;
+
+// Without this result a slow probe thread could reach its exit between the two holds: a detach right after the create would then have
+// come before the exit, and the row would read as separate although it never tried the fault.
 void waitInsideTheCreate()
 {
-    WaitForSingleObject(g_probe_thread->leaving, kWaitMs);   // only the hook after the start says whether it got there
+    g_probe_missed_the_create = WaitForSingleObject(g_probe_thread->leaving, kWaitMs) != WAIT_OBJECT_0;
 }
 
 // The preset turned on in a fresh process observes CUDA once and reads neither the settings nor the display adapters. The starter is held
@@ -552,6 +556,7 @@ void waitInsideTheCreate()
     playback_backend::profilingPresetChanged(true);
     g_after_next_create = nullptr;
     if (g_install_checks != 1) endProcess(SeamFailed, "the install check did not run once: " + std::to_string(g_install_checks));
+    if (g_probe_missed_the_create) endProcess(SeamFailed, "the probe thread did not reach its exit while the create call was held");
     if (!leaving.held) endProcess(SeamFailed, "the hook after the start did not run, or the probe thread did not reach its exit within the limit");
     if (!leaving.record) endProcess(SeamFailed, "the probe thread stored no record");
     const int installed = playback_backend::sessionProbe().installed;
