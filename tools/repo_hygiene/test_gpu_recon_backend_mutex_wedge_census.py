@@ -17,6 +17,7 @@ the test seams there is no blocking acquisition at all: every app site takes the
 llrawproc_gpu_recon_lock_unless_wedged (timed slices that read the wedge between them) and refuses when it answers 0.
 """
 
+import functools
 import re
 import unittest
 from pathlib import Path
@@ -291,13 +292,14 @@ def tokens(code: str) -> str:
 
 
 def hides_from_live_code(text: str, is_cpp: bool = True) -> bool:
-    """True for a construct live_code does not model: the trigraphs for a backslash and a #, the digraph for a #, a raw literal in
+    """True for a construct live_code does not model: the trigraphs for a backslash and a #, the digraph for a # where it can
+    start a directive (first on its line, or after a comment: the same two signs in a format string are text), a raw literal in
     a file with split lines (a raw literal keeps them) or outside C++ (where it need not be one), a comment sign inside the <>
     of a directive. The callers then trust nothing that live_code blanks (adversary 38c5e8b2:A1)."""
     joined = SPLICE_RE.sub("", text)
     raw = RAW_LITERAL_RE.search(joined) is not None
     return (raw and (not is_cpp or joined != text)
-            or re.search(r"\?\?[/=]|%:|^[ \t\f\v]*#[^\n]*<[^>\n]*/[/*]", joined, re.MULTILINE) is not None)
+            or re.search(r"\?\?[/=]|(?:^|\*/)[ \t\f\v]*%:|^[ \t\f\v]*#[^\n]*<[^>\n]*/[/*]", joined, re.MULTILINE) is not None)
 
 
 def joined_lines(text: str):
@@ -314,10 +316,23 @@ def joined_lines(text: str):
     return "".join(joined), lines
 
 
+INTEGER_LITERAL_RE = re.compile(r"(0[xX][0-9a-fA-F](?:'?[0-9a-fA-F])*|0[bB][01](?:'?[01])*|0(?:'?[0-7])*|[1-9](?:'?[0-9])*)"
+                                r"(?:[uU](?:ll|LL|[lLzZ])?|(?:ll|LL|[lLzZ])[uU]?)?")
+
+
+def literal_truth(condition: str):
+    """False or True for a condition that is one integer literal (any base, suffix, digit separator, parentheses), else None."""
+    match = INTEGER_LITERAL_RE.fullmatch(condition.strip("() \t\f\v"))
+    if match is None:
+        return None
+    digits = match.group(1).replace("'", "")
+    return int(digits, 0 if digits[:2].lower() in ("0x", "0b") else 8 if digits[0] == "0" else 10) != 0
+
+
 def live_code(text: str):
     """THREAD-DETACH-AND-UNBOUNDED-WAITS-1188-1 (adversary c96ab451:A1, A2): (code, lines, conditions). code is the text with
-    split lines joined, and comments, the inside of literals, branches behind a plain 0 (#if 0, #elif 0) or after a plain 1, and
-    the conditional directives themselves blank. lines[k] is the line of text where line k of code starts, conditions[k] the
+    split lines joined, and comments, the inside of literals, branches behind a zero literal (#if 0, #elif 0L) or after a
+    nonzero one, and the conditional directives themselves blank. lines[k] is the line of text where line k of code starts, conditions[k] the
     conditions around it. Every other condition counts as on. hides_from_live_code names what this does not model."""
     def blank(match):
         found = match.group()
@@ -334,7 +349,10 @@ def live_code(text: str):
         directive = CONDITIONAL_RE.match(line)
         if directive:
             word, condition = directive.group(1), tokens(directive.group(2)).strip("( )")
-            value = {"0": False, "1": True}.get(condition) if word in ("if", "elif") else None
+            value = literal_truth(directive.group(2)) if word in ("if", "elif") else None
+            defined = re.fullmatch(r"(! )?defined (?:\( (\w+) \)|(\w+))", tokens(directive.group(2)))
+            if word == "if" and defined:   # `#if defined( X )` is the same condition as `#ifdef X`
+                word, condition = "ifndef" if defined.group(1) else "ifdef", defined.group(2) or defined.group(3)
             if word in ("if", "ifdef", "ifndef"):
                 groups.append([f"{word} {condition}", value is not False, value is True])
             elif word == "endif":
@@ -383,6 +401,12 @@ REFUSED_START_BLOCKS = {
 }
 
 
+def helper_starts(code: str):
+    """The places that name the helper startDetached: not a member or a class function of that name (QProcess::startDetached)."""
+    return [m for m in re.finditer(r"\bstartDetached\b", code)
+            if not re.search(r"(?:\.|->|\w\s*::)\s*$", code[max(0, m.start() - 200): m.start()])]
+
+
 def detach_seam_passed(rel: str, text: str) -> bool:
     """THREAD-DETACH-AND-UNBOUNDED-WAITS-1188-1: the file starts its one bounded-wait worker with one startDetached( call, as
     the condition of an `if( !startDetached( ... ) )` whose braces hold exactly the block above, and the next statement, under
@@ -391,9 +415,12 @@ def detach_seam_passed(rel: str, text: str) -> bool:
     beside a dead one with it is RED."""
     code, _, conditions = live_code(text)
     start = REFUSED_START_RE.search(code)
-    if hides_from_live_code(text) or start is None or len(re.findall(r"\bstartDetached\b", code)) != 1:
+    if hides_from_live_code(text) or start is None or len(helper_starts(code)) != 1:
         return False
     condition_end = matching_close(code, start.start(1))
+    call_end = matching_close(code, code.index("(", code.index("startDetached", start.start())))
+    if call_end < 0 or code[call_end + 1: condition_end].strip():   # the call is the whole condition
+        return False
     brace = re.compile(r"\s*\{").match(code, condition_end + 1) if condition_end >= 0 else None
     block_end = matching_close(code, brace.end() - 1) if brace else -1
     if block_end < 0 or tokens(code[brace.end(): block_end]) != tokens(live_code(REFUSED_START_BLOCKS[rel])[0]):
@@ -405,10 +432,348 @@ def detach_seam_passed(rel: str, text: str) -> bool:
     return set(conditions[first: last + 1]) == {conditions[code.count("\n", 0, start.start())]}
 
 
-# THREAD-DETACH-AND-UNBOUNDED-WAITS-1188-1: a detach after the start. Each of these names in live code counts, whatever stands
-# around it: this scan cannot tell a thread from another type, so a detach() of something else needs a row below. It does not
-# see a name that a macro pastes together (de ## tach).
+# THREAD-DETACH-AND-UNBOUNDED-WAITS-1188-1: a detach after the start. pthread_detach, thrd_detach and std::thread::detach count
+# wherever they stand. A plain detach counts where the text shows that the receiver is a std::thread or std::jthread: many Qt
+# value classes have a detach() of their own. What the text cannot decide is green. Limits: a template or generic-lambda
+# parameter; an expression with no declaration to read; a member of a header that is reached only through another header;
+# member declarations of one name that disagree; a header that is not found beside the file; a macro whose definition a use
+# reaches only through another header; a bare detach() inside a class derived from std::thread; a name that a macro pastes
+# together (de ## tach).
 LATE_DETACH_RE = re.compile(r"\b(?:pthread_|thrd_)?detach\b")
+CODE_TOKEN_RE = re.compile(r"""\d(?:'?\w)*|"[^"\n]*"|'[^'\n]*'|\w+|->|::|&&|\S""")
+THREAD_ALIAS_RE = re.compile(r"\busing\s+(\w+)\s*=\s*(?:::\s*)?std\s*::\s*j?thread\s*;|\btypedef\s+(?:::\s*)?std\s*::\s*j?thread\s+(\w+)\s*;")
+BARE_THREAD_RE = re.compile(r"\busing\s+(?:namespace\s+std|std\s*::\s*j?thread)\s*;")
+INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"\n]+)"', re.MULTILINE)
+DEFINE_RE = re.compile(r"[ \t]*#[ \t]*define[ \t]+(\w+)(?:\(([^)\n]*)\))?")
+# words that are no type, and words that may stand before one
+NOT_A_TYPE = frozenset("return delete throw case goto else new co_return co_await co_yield sizeof operator using typedef "
+                       "namespace auto class struct union enum public private protected".split())
+SPECIFIERS = frozenset("static const constexpr mutable volatile thread_local extern inline struct class typename unsigned signed".split())
+ELEMENT_OF = frozenset("back front at get value load begin end rbegin".split())
+
+
+class ThreadNames:
+    """What the live code of one file says about its names: "thread" (a std::thread, or a reference or pointer to one),
+    "holder" (a container, array or smart pointer of them) or "other"."""
+
+    def __init__(self, code: str, aliases=frozenset()):
+        found = list(CODE_TOKEN_RE.finditer(code))
+        self.words = [m.group() for m in found]
+        self.at = {m.start(): i for i, m in enumerate(found)}
+        self.starts = [m.start() for m in found]
+        self.aliases = set(aliases) | {a or b for a, b in THREAD_ALIAS_RE.findall(code)}
+        if BARE_THREAD_RE.search(code):
+            self.aliases |= {"thread", "jthread"}
+        self.locals, self.members = {}, {}   # name -> [(token, last token of its scope, kind)], name -> {kinds}
+        self.pair, opened = {}, []
+        for i, word in enumerate(self.words):
+            if word in ("(", "[", "{"):
+                opened.append(i)
+            elif word in (")", "]", "}") and opened:
+                self.pair[i] = opened[-1]
+                self.pair[opened.pop()] = i
+        self._declared = False   # read at the first name that is asked for: a temporary needs none, and a big file takes time
+
+    def declare(self):
+        if not self._declared:
+            self._declared = True
+            self._declare_all()
+
+    def word(self, i: int) -> str:
+        return self.words[i] if 0 <= i < len(self.words) else ""
+
+    def is_name(self, i: int) -> bool:
+        return re.fullmatch(r"[A-Za-z_]\w*", self.word(i)) is not None
+
+    def is_thread_type(self, i: int) -> bool:
+        return self.is_thread_name(i) and self.word(i + 1) != "::"   # std::thread::id is another type
+
+    def is_thread_name(self, i: int) -> bool:
+        if self.word(i) in ("thread", "jthread") and self.word(i - 1) == "::":
+            return self.word(i - 2) == "std"
+        return self.word(i) in self.aliases and self.word(i - 1) not in ("::", ".", "->")
+
+    def _skip(self, i: int) -> int:
+        while self.word(i) in ("*", "&", "&&", "const"):
+            i += 1
+        return i
+
+    def _end_of_expression(self, i: int) -> int:
+        while i < len(self.words) and self.words[i] not in (";", ",", ")", "]", "}"):
+            i = self.pair.get(i, i) + 1
+        return i
+
+    def _declare_all(self):
+        # the written types first: an auto may take its type from a member that the class names further down
+        for inferred in (False, True):
+            opened = []
+            for i, word in enumerate(self.words):
+                if word in ("(", "[", "{"):
+                    opened.append(i)
+                    if inferred and word == "[":
+                        self._declare_captures(i, opened)
+                elif word in (")", "]", "}"):
+                    del opened[-1:]
+                elif inferred:
+                    if word == "auto":
+                        self._declare_auto(i, opened)
+                elif self.is_thread_type(i):
+                    self._declare_thread(i, opened)
+                elif self.is_name(i) and word not in NOT_A_TYPE:
+                    self._declare_other(i, opened)
+
+    def _declare_thread(self, i: int, opened):
+        k, depth = i - 1, 0
+        while k >= 0 and self.words[k] not in (";", "{", "}", "(", ")"):
+            depth += {"<": 1, ">": -1}.get(self.words[k], 0)
+            k -= 1
+        kind, p = "thread", i + 1
+        if depth > 0:   # a template argument: the name stands after the outermost >
+            kind = "holder"
+            while depth > 0 and self.word(p) not in ("", ";", "{", "}"):
+                depth += {"<": 1, ">": -1}.get(self.word(p), 0)
+                p += 1
+        p = self._skip(p)
+        while self.is_name(p) and self.word(p + 1) == "::":
+            p += 2
+        in_brackets = bool(opened) and self.words[opened[-1]] != "{"
+        while self.is_name(p):
+            self._declare(p, "holder" if self.word(p + 1) == "[" else kind, opened)
+            q = p + 1
+            if self.word(q) in ("(", "[", "{"):
+                q = self.pair.get(q, q) + 1
+            if self.word(q) == "=":
+                q = self._end_of_expression(q + 1)
+            if in_brackets or self.word(q) != ",":
+                break
+            p = self._skip(q + 1)
+
+    def _declare_other(self, i: int, opened):
+        k = i - 1
+        while self.word(k) == "::" or self.word(k + 1) == "::" or self.word(k) in SPECIFIERS:
+            k -= 1
+        if self.word(k) not in ("", ";", "{", "}", "(", ",", "[", ":"):
+            return
+        p = i + 1
+        if self.word(p) == "<":
+            depth = 0
+            while self.word(p) not in ("", ";", "{", "}"):
+                depth += {"<": 1, ">": -1}.get(self.word(p), 0)
+                p += 1
+                if depth == 0:
+                    break
+            if any(self.is_thread_type(n) for n in range(i + 1, p)):
+                return   # a holder of threads: _declare_thread names it
+        if self.word(p) == "&&":
+            return
+        p = self._skip(p)
+        if self.is_name(p) and self.word(p) not in NOT_A_TYPE and self.word(p + 1) in (";", "=", ",", ")", "[", "(", "{", ":"):
+            self._declare(p, "other", opened)
+
+    def _declare_auto(self, i: int, opened):
+        p = self._skip(i + 1)
+        if not self.is_name(p):
+            return
+        sign = self.word(p + 1)
+        if sign in ("=", ":"):
+            kind = self.kind_of(self._end_of_expression(p + 2) - 1, p)
+            if sign == ":":
+                kind = "thread" if kind == "holder" else None
+        elif sign in ("(", "{") and p + 1 in self.pair:
+            kind = self.kind_of(self.pair[p + 1] - 1, p)
+        else:
+            return
+        self._declare(p, kind or "other", opened)
+
+    def _declare_captures(self, i: int, opened):
+        close = self.pair.get(i)
+        if close is None or self.word(close + 1) not in ("(", "{"):
+            return
+        p = i + 1
+        while p < close:
+            p = self._skip(p)
+            if self.is_name(p) and self.word(p + 1) == "=":
+                self._declare(p, self.kind_of(self._end_of_expression(p + 2) - 1, p) or "other", opened)
+            p = self._end_of_expression(p) + 1
+
+    def _brace(self, i: int) -> str:
+        k, head = i - 1, []
+        while k >= 0 and self.words[k] not in (";", "{", "}"):
+            head.append(self.words[k])
+            k -= 1
+        if "(" not in head and ("namespace" in head or "extern" in head):
+            return "transparent"
+        return "class" if {"class", "struct", "union"} & set(head) and not {"(", "="} & set(head) else "block"
+
+    def _declare(self, p: int, kind: str, opened):
+        end = len(self.words)
+        if opened and self.words[opened[-1]] != "{":   # a parameter, a for or a capture: to the end of the body after it
+            k = self.pair.get(opened[-1], end) + 1
+            initializers = False
+            while k < len(self.words) and self.words[k] not in (";", "}"):
+                initializers = initializers or self.words[k] == ":"
+                if self.words[k] == "{" and not (initializers and (self.is_name(k - 1) or self.word(k - 1) == ">")):
+                    break
+                k = max(self.pair.get(k, k), k) + 1   # never backwards: a ) of an outer group has its pair behind it
+            end = self.pair.get(k, k) if self.word(k) == "{" else k
+        else:
+            for brace in reversed([o for o in opened if self.words[o] == "{"]):
+                what = self._brace(brace)
+                if what == "class":
+                    self.members.setdefault(self.words[p], set()).add(kind)
+                    return
+                if what == "block":
+                    end = self.pair.get(brace, end)
+                    break
+        rows = self.locals.setdefault(self.words[p], [])
+        if not (kind == "other" and rows and rows[-1][0] == p):
+            rows.append((p, end, kind))
+
+    def include(self, header):
+        """The members and the file-scope names of a header that this file includes."""
+        header.declare()
+        for name, kinds in header.members.items():
+            self.members.setdefault(name, set()).update(kinds)
+        for name, rows in header.locals.items():
+            for _, end, kind in rows:
+                if end == len(header.words):
+                    self.members.setdefault(name, set()).add(kind)
+
+    def lookup(self, name: str, use: int, through_member: bool = False):
+        self.declare()
+        if not through_member:
+            seen = [(p, kind) for p, end, kind in self.locals.get(name, ()) if p <= use <= end]
+            if seen:
+                return max(seen, key=lambda row: row[0])[1]
+        kinds = self.members.get(name, set())
+        return next(iter(kinds)) if len(kinds) == 1 else None
+
+    def kind_of(self, j: int, use: int):
+        """The kind of the expression that ends at token j, or None where the text does not say."""
+        word = self.word(j)
+        if word in (")", "]", "}"):
+            opener = self.pair.get(j)
+            if opener is None:
+                return None
+            before = opener - 1
+            if word == "]":   # an element of a container or an array, also of new std::thread[ n ]
+                return "thread" if self.kind_of(before, use) in ("holder", "thread") else None
+            if self.word(before) == ">":   # make_unique<std::thread>( ... ), static_cast<std::thread &&>( ... )
+                depth, k = 0, before
+                while k >= 0:
+                    depth += {">": 1, "<": -1}.get(self.words[k], 0)
+                    if depth == 0:
+                        break
+                    k -= 1
+                return "thread" if any(self.is_thread_type(n) for n in range(k, before)) else None
+            if self.is_name(before) and self.word(before) not in NOT_A_TYPE | {"if", "while", "for", "switch"}:
+                name = self.word(before)
+                if self.is_thread_type(before):
+                    return "thread"
+                if word == "}":
+                    return None
+                if name in ("move", "forward"):
+                    return self.kind_of(j - 1, use)
+                if name in ELEMENT_OF and self.word(before - 1) in (".", "->"):
+                    return "thread" if self.kind_of(before - 2, use) == "holder" else None
+                return self.lookup(name, use, self.word(before - 1) in (".", "->"))   # a function that returns a thread
+            if word != ")":
+                return None
+            kind = self.kind_of(j - 1, use)
+            if kind == "holder" and self.word(opener + 1) == "*":
+                return "thread"
+            return kind
+        if not self.is_name(j):
+            return None
+        if self.is_thread_type(j):
+            return "thread"   # new std::thread
+        member = self.word(j - 1) in (".", "->", "::")
+        if member and word in ("first", "second") and self.kind_of(j - 2, use) in ("thread", "holder"):
+            return "thread"   # a pair that holds a thread, also the entry of a map of threads
+        return self.lookup(word, use, member)
+
+    def is_late_detach(self, i: int) -> bool:
+        if self.word(i) != "detach":
+            return True   # pthread_detach, thrd_detach
+        sign = self.word(i - 1)
+        if sign == "::":
+            return self.is_thread_name(i - 2)
+        if sign not in (".", "->"):
+            return False
+        kind = self.kind_of(i - 2, i)
+        return kind == "thread" or (kind == "holder" and sign == "->")
+
+    def arguments(self, opener: int):
+        """The last token of each argument of the call that opens at token opener."""
+        close, k, last = self.pair.get(opener, opener), opener + 1, []
+        while k < close:
+            k = self._end_of_expression(k)
+            last.append(k - 1)
+            k += 1
+        return last
+
+
+def defined_macro(code: str, at: int):
+    """(name, parameters) of the #define whose line holds offset at, or None."""
+    match = DEFINE_RE.match(code, code.rfind("\n", 0, at) + 1)
+    if match is None:
+        return None
+    return match.group(1), [p.strip() for p in (match.group(2) or "").split(",")]
+
+
+def macro_uses_on_threads(names, macro, receiver: str):
+    """The tokens of the file at which the macro is used with a std::thread as the receiver of its detach."""
+    name, parameters = macro
+    uses = []
+    for u, word in enumerate(names.words):
+        if word != name or names.word(u - 1) == "define":
+            continue
+        if receiver in parameters:
+            given = names.arguments(u + 1) if names.word(u + 1) == "(" else []
+            index = parameters.index(receiver)
+            kind = names.kind_of(given[index], u) if index < len(given) else None
+        else:
+            kind = names.lookup(receiver, u)
+        if kind in ("thread", "holder"):
+            uses.append(u)
+    return uses
+
+
+@functools.lru_cache(maxsize=None)
+def header_code(text: str) -> str:
+    """live_code of a header, kept: many files include the same one, and MainWindow.cpp's are read once for each of its mutants."""
+    return live_code(text)[0]
+
+
+def late_detaches_in_live_code(code: str, text: str, folder):
+    """The offsets in code at which a std::thread is detached after its start."""
+    headers = []
+    if folder is not None:
+        for name in INCLUDE_RE.findall(text.replace("\r\n", "\n")):
+            path = folder / name
+            if path.is_file():
+                headers.append(header_code(path.read_text(encoding="utf-8", errors="replace")))
+    aliases = frozenset(a or b for header in headers for a, b in THREAD_ALIAS_RE.findall(header))
+    names = ThreadNames(code, aliases)
+    for header in headers:
+        names.include(ThreadNames(header, aliases))
+    found = []
+    for m in LATE_DETACH_RE.finditer(code):
+        i = names.at.get(m.start())
+        if i is None:
+            continue
+        if names.is_late_detach(i):
+            found.append(m.start())
+        else:
+            macro = defined_macro(code, m.start())
+            if macro and names.word(i - 1) in (".", "->") and macro_uses_on_threads(names, macro, names.word(i - 2)):
+                found.append(m.start())
+    for header in headers:   # a macro of an included header, used here on a thread: reported where it is used
+        for m in re.finditer(r"(\w+)\s*(?:\.|->)\s*detach\b", header):
+            macro = defined_macro(header, m.start())
+            if macro:
+                found += [names.starts[u] for u in macro_uses_on_threads(names, macro, m.group(1))]
+    return sorted(set(found))
 # Every other file is read, whatever its name is: C also includes .inc files (38c5e8b2:A3).
 LATE_DETACH_NO_SOURCE = (".md", ".htm", ".html", ".blend", ".gif", ".icns", ".ico", ".png", ".ttf", ".xz", ".zip")
 # Each row covers one thread (adversary c96ab451:A3, 38c5e8b2:A2): the conditions around the statement, how it starts, how it
@@ -439,10 +804,11 @@ def statement_start(code: str, at: int) -> int:
     return i
 
 
-def late_detach_sites(text: str, is_cpp: bool = True):
+def late_detach_sites(text: str, is_cpp: bool = True, folder=None):
     """[(line, conditions, tokens of the statement up to the name)] for each detach of a started thread. winpthreads recycles the
     record of a thread that is detached after its function has ended, while the thread is still leaving: the next thread then
-    shares it. In a file that hides_from_live_code nothing is blanked: a name in a comment counts too."""
+    shares it. folder is where the quoted includes of the text are read. In a file that hides_from_live_code nothing is blanked
+    and no receiver is judged: a name in a comment counts too."""
     text = text.replace("\r\n", "\n")
     if "detach" not in SPLICE_RE.sub("", text.replace("??/", "\\")):   # before any blanking: that makes a scan of the tree slow
         return []
@@ -452,16 +818,18 @@ def late_detach_sites(text: str, is_cpp: bool = True):
                 for m in LATE_DETACH_RE.finditer(code)]
     code, lines, conditions = live_code(text)
     sites = []
-    for m in LATE_DETACH_RE.finditer(code):
-        k = code.count("\n", 0, m.start())
-        sites.append((lines[k], conditions[k], tokens(code[statement_start(code, m.start()): m.end()])))
+    for at in late_detaches_in_live_code(code, text, folder):
+        k = code.count("\n", 0, at)
+        m = LATE_DETACH_RE.search(code, at)
+        end = m.end() if m and m.start() == at else code.find("\n", at)   # a macro of a header, at its use
+        sites.append((lines[k], conditions[k], tokens(code[statement_start(code, at): end])))
     return sites
 
 
 def late_detach_faults(rel: str, text: str):
     """Each late detach in the file that no exception covers, and each exception that covers none. A row covers one site."""
     rows, faults = list(LATE_DETACH_EXCEPTIONS.get(rel, ())), []
-    for line, conditions, statement in late_detach_sites(text, rel.endswith((".cc", ".cpp"))):
+    for line, conditions, statement in late_detach_sites(text, rel.endswith((".cc", ".cpp")), (REPO_ROOT / rel).parent):
         row = next((r for r in rows if r[0] == conditions and statement.startswith(tokens(r[1])) and statement.endswith(tokens(r[2]))), None)
         if row:
             rows.remove(row)
@@ -781,6 +1149,57 @@ def preupload_missing_a_wedge_read(source: str):
     return missing
 
 
+LAYOUT_TOKEN_RE = re.compile(r"""(?P<skip>//[^\n]*|/\*.*?\*/|\s+)|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|\w+|->|::|&&|\|\||[=!<>+\-]=|\+\+|--|.""",
+                             re.DOTALL)
+# (name, what stands between two tokens): sol r1 blocker 2, a layout change in healthy product code fails no fixture
+LAYOUTS = (("tight", ""), ("one blank", " "), ("one token on each line", "\n            "), ("a comment between two tokens", " /* c */ "))
+
+
+def source_tokens(text: str):
+    return [(m.group(), m.start(), m.end()) for m in LAYOUT_TOKEN_RE.finditer(text) if not m.group("skip")]
+
+
+def part_spans(text: str, parts):
+    """The (start, end) offsets of each part in text, found by tokens with comments skipped. A part stands there once, or it
+    is the first of its places after the part named before it (the end of a condition follows its start)."""
+    have = source_tokens(text)
+    words = [word for word, _, _ in have]
+    spans = []
+    for part in parts:
+        want = [word for word, _, _ in source_tokens(part)]
+        found = [(have[i][1], have[i + len(want) - 1][2]) for i, word in enumerate(words)
+                 if word == want[0] and words[i: i + len(want)] == want]
+        if len(found) > 1 and spans:
+            found = [span for span in found if span[0] >= spans[-1][1]][:1]
+        if len(found) != 1:
+            raise AssertionError(f"{len(found)} places for {part!r}")
+        spans.append(found[0])
+    return spans
+
+
+def with_canonical(text: str, parts):
+    """The text with the place of each part replaced by the part as written here, so that a mutant can be built from it."""
+    for (start, end), part in sorted(zip(part_spans(text, parts), parts), reverse=True):
+        while start > 0 and text[start - 1] in " \t":
+            start -= 1
+        if part.endswith("\n"):
+            end = re.compile(r"(?:[ \t]*(?://[^\n]*)?\n)?").match(text, end).end()
+        lead = "" if start == 0 or text[start - 1] == "\n" else "\n"
+        text = text[:start] + lead + part + text[end:]
+    return text
+
+
+def laid_out(text: str, parts, separator: str):
+    """The text with the tokens of each part's place joined by separator (a blank keeps two words apart)."""
+    for start, end in sorted(part_spans(text, parts), reverse=True):
+        words = [word for word, _, _ in source_tokens(text[start:end])]
+        joined = words[0]
+        for word in words[1:]:
+            joined += (separator or (" " if re.match(r"\w\w", joined[-1] + word[0]) else "")) + word
+        text = text[:start] + joined + text[end:]
+    return text
+
+
 class BackendMutexWedgeCensusTests(unittest.TestCase):
     def test_r18_no_bounded_worker_starts_a_stage_after_its_deadline(self) -> None:
         # r18 (adversary 383db220:A6): see bounded_worker_stages_missing_a_deadline_read. Behavioral row:
@@ -1011,13 +1430,13 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         for rel in ("platform/qt/PlaybackBackend.cpp", "platform/qt/GpuCardIdentity.cpp"):
             with self.subTest(file=rel):
                 code = live_code((REPO_ROOT / rel).read_text(encoding="utf-8"))[0]
-                self.assertIsNone(re.search(r"\bstd\s*::\s*j?thread\b|\bpthread_create\b", code))
-                self.assertEqual(1, len(re.findall(r"\bstartDetached\s*\(", code)))
+                self.assertIsNone(re.search(r"\bstd\s*::\s*j?thread\b(?!\s*::)|\bpthread_create\b", code))
+                self.assertEqual(1, len(helper_starts(code)))
         helper = live_code((REPO_ROOT / "platform" / "qt" / "DetachedThread.h").read_text(encoding="utf-8"))[0]
-        at = helper.index("bool startDetached(")
-        body = " ".join(helper[at: helper.index("\n}\n", at)].split())
-        self.assertIn("const bool started = pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_DETACHED ) == 0 "
-                      "&& pthread_create( &thread, &attr, detachedThreadEntry<Body>, owned.get() ) == 0;", body)
+        at = re.search(r"\bbool\s+startDetached\s*\(", helper).start()
+        body = tokens(helper[at: matching_close(helper, helper.index("{", at))])
+        self.assertIn(tokens("const bool started = pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_DETACHED ) == 0 "
+                             "&& pthread_create( &thread, &attr, detachedThreadEntry<Body>, owned.get() ) == 0;"), body)
         self.assertEqual(1, len(re.findall(r"\bpthread_create\b", helper)))
 
     def test_each_bounded_wait_worker_handles_a_refused_start_and_runs_its_hook(self) -> None:
@@ -1027,7 +1446,7 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
             with self.subTest(file=rel):
                 text = (REPO_ROOT / rel).read_text(encoding="utf-8")
                 self.assertTrue(detach_seam_passed(rel, text))
-                self.assertIn("void setBeforeDetachForTesting(", " ".join(text.replace("( ", "(").split()))
+                self.assertRegex(text, r"\bvoid\s+setBeforeDetachForTesting\s*\(")
 
     def test_a_dropped_or_commented_detach_seam_is_reported(self) -> None:
         for rel, hook, start, end, leave in (
@@ -1036,11 +1455,20 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
                  '        probe.reason = QStringLiteral( "probe thread not started" );\n        return probe;\n'),
                 ("platform/qt/GpuCardIdentity.cpp", "    if (void (*hook)(void) = g_beforeDetachForTesting.load()) hook();\n",
                  "    if (!startDetached([", "        }))\n    {\n", "        return BoundedDxgiRead();   // no thread: unknown\n")):
-            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-            for part in (hook, start, end, leave):
-                self.assertEqual(1, text.count(part), (rel, part))
+            real = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            parts = (hook, start, end, leave)
+            # healthy code in another layout stays green, and what is built from it stays red
+            for layout, separator in (("as it is", None),) + LAYOUTS:
+                healthy = real if separator is None else laid_out(real, parts, separator)
+                with self.subTest(file=rel, healthy=layout):
+                    self.assertTrue(detach_seam_passed(rel, healthy))
+                    self._assert_the_seam_mutants_are_red(rel, layout, with_canonical(healthy, parts), *parts)
+
+    def _assert_the_seam_mutants_are_red(self, rel, layout, text, hook, start, end, leave) -> None:
+            self.assertTrue(detach_seam_passed(rel, text))
             ignored = text.replace(start, start.replace("if( !", "(void)( ").replace("if (!", "(void)(")).replace(end, end.replace("    {\n", "    ;\n    {\n"))
             for name, mutated in (("hook dropped", text.replace(hook, "")),
+                                  ("an added condition", text.replace(end, end.replace(")\n    {", " && skip )\n    {"))),
                                   ("hook only in a comment", text.replace(hook, "    // " + hook.strip() + "\n")),
                                   ("hook only in #if 0", text.replace(hook, "#if 0\n" + hook + "#endif\n")),
                                   ("hook loaded, never run", text.replace(hook, hook.replace(" hook();", " (void)hook;"))),
@@ -1056,7 +1484,7 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
                                   ("hook under a condition that is off", text.replace(hook, "#ifdef TEST_HOOK_IS_OFF\n" + hook + "#endif\n")),
                                   ("false ignored", ignored),
                                   ("false seen, goes on", text.replace(leave, "        ;\n"))):
-                with self.subTest(file=rel, mutant=name):
+                with self.subTest(file=rel, layout=layout, mutant=name):
                     self.assertNotEqual(text, mutated)
                     self.assertFalse(detach_seam_passed(rel, mutated))
 
@@ -1079,13 +1507,86 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
                      "if( started ) pthread_de\\\ntach(thread);", "t.de\\\ntach();", "t.de\\ \f\v \ntach();", "print(\"//\"); t.detach();",
                      "wait(1'000); t.detach(); wait(2'000);"):
             with self.subTest(late=late):
-                self.assertEqual(1, len(late_detach_sites("void f()\n{\n    " + late + "\n}\n")))
-        self.assertEqual([1, 5], [line for line, _, _ in late_detach_sites("#define LET_GO( t ) t.detach()\nint a = \\\n1;\n\nt.detach();\n")])
+                self.assertEqual(1, len(late_detach_sites("void f( std::thread t, std::thread * worker, pthread_t thread )\n{\n    "
+                                                          + late + "\n}\n")))
+        self.assertEqual([1, 5], [line for line, _, _ in late_detach_sites(
+            "#define LET_GO( t ) t.detach()\nint a = \\\n1;\nstd::thread t;\nt.detach();\nvoid g() { LET_GO( t ); }\n")])
         for start, end in (("#if 0\n#else\n", "#endif\n"), ("#if 0\n#elif A\n", "#endif\n"), ("#if A\n#else\n", "#endif\n"), ("#if 1\n", "#else\n#endif\n"),
                            ("#if 0\n#if A\n#endif\n#endif\n", ""), ("#if 0\n#elifdef A\n", "#endif\n"),
                            ("#undef true\n#if true\n#else\n", "#endif\n")):
             with self.subTest(live=start):
-                self.assertEqual([start.count("\n") + 1], [line for line, _, _ in late_detach_sites(start + "t.detach();\n" + end)])
+                self.assertEqual([start.count("\n") + 2], [line for line, _, _ in late_detach_sites("std::thread t;\n" + start + "t.detach();\n" + end)])
+
+    def test_a_late_detach_is_judged_by_its_receiver(self) -> None:
+        # sol r1 blocker 1 on 58b40031: a detach() of a Qt value class is no detach of a thread
+        for healthy in ("void f( const QByteArray &bytes )\n{\n    QByteArray copy = bytes; copy.detach();\n}\n",
+                        "void f()\n{\n    m_image.detach();\n}\n", "std::thread t;\nvoid f() { QImage t; t.detach(); }\n",
+                        "QVector<std::thread *> v;\nvoid f() { v.detach(); }\n", "QString::detach();\n",
+                        "std::map<std::thread::id, QImage> images;\nvoid f() { images[ id ].detach(); }\n"):
+            with self.subTest(healthy=healthy):
+                self.assertEqual([], late_detach_sites(healthy))
+        for late in (  # the helper as it was before the repair
+                     "inline bool detachOrKeep( std::thread * worker, void ( *beforeDetach )( void ) = nullptr )\n{\n"
+                     "    try { worker->detach(); } catch( const std::system_error & ) { return false; }\n}\n",
+                     "using Worker = std::thread;\nWorker w;\nvoid f() { w.detach(); }\n",
+                     "void f() { std::thread * all = new std::thread[ 4 ]; all[ 1 ].detach(); }\n",
+                     "std::pair<std::thread, int> p;\nvoid f() { p.first.detach(); }\n",
+                     "#define LET_GO worker->detach()\nvoid f( std::thread * worker ) { LET_GO; }\n"):
+            with self.subTest(late=late):
+                self.assertEqual(1, len(late_detach_sites(late)))
+        # a member that only the header declares, and the receivers that the product has today
+        member = '#include "MainWindow.h"\nvoid MainWindow::f() { m_playbackPrepThread.detach(); }\n'
+        self.assertEqual(1, len(late_detach_faults("platform/qt/Other.cpp", member)))
+        for rel, anchor, late in (("platform/qt/avir/ThreadPool.h", "for(std::thread &worker: workers)", " worker.detach();"),
+                                  ("src/batch/ReceiptApplier.cpp", "std::vector<std::thread> threads;", " threads[ 0 ].detach();"),
+                                  ("src/batch/ReceiptApplier.cpp", "std::vector<std::thread> threads;", " for( auto & t : threads ) t.detach();")):
+            with self.subTest(rel=rel, late=late):
+                text = (REPO_ROOT / rel).read_text(encoding="utf-8", errors="replace")
+                self.assertEqual([], late_detach_faults(rel, text))
+                after = text.index(anchor) + len(anchor)
+                after = text.index("{", after) + 1 if anchor.startswith("for") else after
+                self.assertEqual(1, len(late_detach_faults(rel, text[:after] + late + text[after:])))
+
+    def test_generated_receivers_and_literals_answer_as_their_types_and_values_do(self) -> None:
+        # the oracle is exact: a site exactly for a std::thread or std::jthread, and code exactly under a nonzero literal
+        forms = (  # (declaration of x, the detach), {T} is the type
+            ("{T} x;", "x.detach();"), ("{T} a, x;", "x.detach();"), ("{T} x( w );", "x.detach();"), ("{T} * x = nullptr;", "x->detach();"),
+            ("{T} * x = nullptr;", "(*x).detach();"), ("{T} & x = y;", "x.detach();"), ("{T} && x = y;", "std::move( x ).detach();"),
+            ("std::vector<{T}> x;", "x[ 0 ].detach();"), ("std::vector<{T}> x;", "x.back().detach();"),
+            ("std::vector<{T}> x;", "x.front().detach();"), ("std::vector<{T}> x;", "x.at( 0 ).detach();"),
+            ("std::vector<{T}> x;", "for( auto & e : x ) e.detach();"), ("std::vector<{T}> x;", "for( {T} & e : x ) e.detach();"),
+            ("std::vector<{T} *> x;", "for( auto * e : x ) e->detach();"), ("std::array<{T}, 4> x;", "x[ 1 ].detach();"),
+            ("{T} x[ 4 ];", "x[ 1 ].detach();"), ("std::map<int, {T}> x;", "for( auto & e : x ) e.second.detach();"),
+            ("std::unique_ptr<{T}> x;", "x->detach();"), ("std::unique_ptr<{T}> x;", "(*x).detach();"),
+            ("auto x = std::make_unique<{T}>( w );", "x->detach();"), ("{T} s; auto x = std::move( s );", "x.detach();"),
+            ("auto x = {T}( w );", "x.detach();"), ("auto * x = new {T}( w );", "x->detach();"),
+            ("{T} s;", "auto g = [ x = std::move( s ) ]() mutable { x.detach(); };"), ("{T} x;", "auto g = [ &x ]() { x.detach(); };"),
+            ("", "{T}( w ).detach();"), ("", "{T}{ w }.detach();"), ("", "( {T}( w ) ).detach();"))
+        scopes = ("void f()\n{{\n    {0}\n    {1}\n}}\n", "struct A {{ void f() {{ {1} }} {0} }};\n",
+                  "struct A {{ {0} void f(); }};\nvoid A::f() {{ {1} }}\n")
+        for kind, late in (("std::thread", 1), ("std::jthread", 1), ("QByteArray", 0), ("QImage", 0), ("QString", 0)):
+            for declaration, use in forms:
+                declaration, use = declaration.replace("{T}", kind), use.replace("{T}", kind)
+                for scope in scopes:
+                    if scope is not scopes[0] and ("=" in declaration or "(" in declaration or not declaration or "s;" in declaration):
+                        continue   # no member declaration
+                    text = scope.format(declaration, use)
+                    with self.subTest(text=text):
+                        self.assertEqual(late, len(late_detach_sites(text)))
+            parameter = f"void f( {kind} & x ) {{ x.detach(); }}\nvoid g() {{ x.detach(); }}\n"
+            with self.subTest(text=parameter):
+                self.assertEqual(late, len(late_detach_sites(parameter)))
+        suffixes = ("", "u", "U", "l", "L", "ll", "LL", "z", "uz", "ul", "uL", "Ull", "ULL", "lu", "LLu")
+        for value in (0, 1, 8, 10, 255):
+            spellings = [str(value), "0" + format(value, "o"), "0x" + format(value, "X"), "0X0" + format(value, "x"), "0b" + format(value, "b")]
+            if value == 0:
+                spellings += ["0x0'0", "00'0", "0B0'0"]
+            for number in spellings:
+                for suffix in suffixes:
+                    for condition in (number + suffix, f"( {number}{suffix} )"):
+                        text = f"std::thread t;\n#if {condition}\nt.detach();\n#else\n\nt.detach();\n#endif\n"
+                        with self.subTest(condition=condition):
+                            self.assertEqual([3 if value else 6], [line for line, _, _ in late_detach_sites(text)])
 
     def test_a_construct_that_can_hide_code_makes_every_name_count(self) -> None:
         # adversary 38c5e8b2:A1: a reader that blanks code by its own rules must not be trusted where the compiler has others
@@ -1097,7 +1598,7 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
                 with self.subTest(hiding=text):
                     self.assertEqual(1, len(late_detach_sites(text)))
                     self.assertFalse(detach_seam_passed("platform/qt/GpuCardIdentity.cpp", text))
-        in_c = 'f(R"(");\n' + late + 'f(")");\n'   # two plain literals after a macro R in C, one raw literal in C++
+        in_c = 'std::thread t;\nf(R"(");\n' + late + 'f(")");\n'   # two plain literals after a macro R in C, one raw literal in C++
         self.assertEqual((1, []), (len(late_detach_sites(in_c, False)), late_detach_sites(in_c)))
 
     def test_a_detach_that_never_runs_is_no_late_detach(self) -> None:
@@ -1109,7 +1610,7 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
                      "#if 1\n#elif A\nt.detach();\n#endif\n", "pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);",
                      "m_pRenderThread->detachClipBeforeFree();", "plan.detachSliders = true;", "startDetached( work );"):
             with self.subTest(dead=dead):
-                self.assertEqual([], late_detach_sites(dead))
+                self.assertEqual([], late_detach_sites("std::thread t, worker;\n" + dead))   # declared: only the deadness answers
 
     def test_an_exception_covers_only_its_own_thread(self) -> None:
         # adversary c96ab451:A3: a count per file let a new late detach take the place of the excepted one
@@ -1117,9 +1618,13 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         for rel, start, end in (("platform/qt/main.cpp", "    std::thread( [parent]() {\n", "    } ).detach();\n"),
                                 ("platform/qt/MainWindow.cpp", "        std::thread([this,\n                     workDeadline = ",
                                  "        }).detach();\n")):
-            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-            for part in (start, end):
-                self.assertEqual(1, text.count(part), (rel, part))
+            real = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            for layout, separator in LAYOUTS:
+                with self.subTest(file=rel, healthy=layout):
+                    relaid = laid_out(real, (start, end), separator)
+                    self.assertNotEqual(real, relaid)
+                    self.assertEqual([], late_detach_faults(rel, relaid))
+            text = with_canonical(real, (start, end))
             self.assertEqual([], late_detach_faults(rel, text))
             new_end = end.replace(".detach()", "")
             repaired = text.replace(start, start.replace("std::thread(", "startDetached(")).replace(end, new_end)
