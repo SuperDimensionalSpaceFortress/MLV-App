@@ -89,13 +89,16 @@ FAR_END = "-CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(3600))"
 
 # A row about what the caller does with a FINISHED worker has to know it finished before the caller looks, however slow the runner. Invoke-VenueBoundedRead calls no function between
 # its wait's sample and its look on the no-clock path, so the point is a variable breakpoint on the write of $done there (set from the module's scope, so it sees the wait's locals;
-# the module has no seam for it). It acts once: it waits for the worker's handle, at most 60 s, and then, with lateSec set, makes the read's own wait clock show that many seconds.
+# the module has no seam for it). It acts once: it waits for the worker's handle, at most 60 s, and then, with lateSec set, makes the read's own wait clock show that many seconds;
+# with lateCallers set too, the caller's two ends move by the same seconds (-EndSec comes down, the wall clock steps forward), as they would had the hold really lasted that long.
 # The script prints $global:lateLook: 'True' = the worker had finished; 'False' = still running after 60 s (the host); 'not-run' = the point was never reached.
 LATE_LOOK_HOOK = (
-    "$global:lateSec = 0; $global:lateLook = 'not-run'; "
+    "$global:lateSec = 0; $global:lateCallers = $false; $global:lateLook = 'not-run'; "
     "& (Get-Module VenueChain) { param($m) $null = Set-PSBreakpoint -Script $m -Variable done -Mode Write -Action { "
     "if ($global:lateLook -eq 'not-run' -and $null -ne $async) { $global:lateLook = [string]$async.AsyncWaitHandle.WaitOne(60000); "
-    "if ($global:lateSec -gt 0) { Set-Variable -Scope 1 -Name waitClock -Value ([pscustomobject]@{ Elapsed = [TimeSpan]::FromSeconds($global:lateSec) }) } } } "
+    "if ($global:lateSec -gt 0) { Set-Variable -Scope 1 -Name waitClock -Value ([pscustomobject]@{ Elapsed = [TimeSpan]::FromSeconds($global:lateSec) }); "
+    "if ($global:lateCallers) { Set-Variable -Scope 1 -Name EndSec -Value ($EndSec - $global:lateSec); "
+    "& (Get-Module VenueChain) { param($s) $script:VenueTestUtcStepSec = $s } $global:lateSec } } } } "
     f"}} '{MODULE}'; "
 )
 NOT_LOOKED_AFTER_THE_WORKER = "not a product result: the worker was still running 60 s after the wait's sample (a slow host), or the test's hook never ran"
@@ -1449,23 +1452,37 @@ class HostLoadWaitHonoursUtcDeadlineTests(unittest.TestCase):
         # that steps back, or one throw/null read that then recovers). RED on 9bc903a3: the loop saw the end passed, but WaitOne(0) found the answer, the recovered clock passed the
         # answer check, and 42 was returned as answered. An end once seen passed is final: no answer.
         # "The worker has answered before the loop looks" is waited for (LATE_LOOK_HOOK), never assumed from a 500 ms stall.
-        for label, third in (("step", "[DateTime]::UtcNow.AddSeconds(120)"), ("throw", "throw 'no wall clock'"), ("null", "$null")):
+        # That hold can last the hook's whole 60 s and every live end of the row runs through it, so none may fall inside it (PR #1194 sol r5: with 20 s stopwatch ends a worker that took
+        # 21 s was refused by the read's own bound instead; and with a 60 s UTC end a 60 s hold passes this row even without the latch). The input's ends are therefore far longer here.
+        # Swept: the caller is held t seconds (all three clocks moved by t, nothing sleeps), up to past the hook's limit; held past the read's own bound, that bound refuses first.
+        bound, utc_end, stepped = 600, 3600, 7200
+        held = (0, 0.2, 19.999, 20, 20.001, 21, 30, 59.999, 60, 90)
+        past_the_bound = (600.001, 3600)
+        utc_refusal = "an answer seen after the caller's absolute end is never acted on"
+        for label, third in (("step", f"[DateTime]::UtcNow.AddSeconds({stepped})"), ("throw", "throw 'no wall clock'"), ("null", "$null")):
             with self.subTest(third_read=label):
-                body = (
-                    LATE_LOOK_HOOK +
-                    "$vc = Get-Module VenueChain; "
-                    f"& $vc {{ $script:n = 0; $script:VenueTestUtcNowScript = {{ $script:n++; if ($script:n -eq 3) {{ {third} }} else {{ [DateTime]::UtcNow }} }} }}; "
-                    "$r = & $vc { $sw = [Diagnostics.Stopwatch]::StartNew(); Invoke-VenueBoundedRead -ScriptText 'param($a) 42' -Argument 0 -TimeoutSec 20 -Clock $sw -EndSec 20 -EndUtc ([DateTime]::UtcNow.AddSeconds(60)) }; "
-                    "Write-Output ('HOOK=' + $global:lateLook); "
-                    "Write-Output ('ANSWERED=' + $r.answered); Write-Output ('VALUE=' + (@($r.value) -join ',')); Write-Output ('ERR=' + $r.error); Write-Output ('READS=' + (& $vc { $script:n })); "
-                    "Complete-VenueProcess -ExitCode 0")
-                p = run_ps(body)
+                body = [
+                    LATE_LOOK_HOOK,
+                    "$global:lateCallers = $true; $vc = Get-Module VenueChain; ",
+                    f"& $vc {{ $script:VenueTestUtcNowScript = {{ $script:n++; if ($script:n -eq 3) {{ {third} }} else {{ [DateTime]::UtcNow }} }} }}; ",
+                ]
+                for t in held + past_the_bound:
+                    body.append(
+                        f"$global:lateLook = 'not-run'; $global:lateSec = {t}; & $vc {{ $script:n = 0; $script:VenueTestUtcStepSec = 0 }}; "
+                        f"$r = & $vc {{ $sw = [Diagnostics.Stopwatch]::StartNew(); Invoke-VenueBoundedRead -ScriptText 'param($a) 42' -Argument 0 -TimeoutSec {bound} -Clock $sw -EndSec {bound} -EndUtc ([DateTime]::UtcNow.AddSeconds({utc_end})) }}; "
+                        f"Write-Output ('{t}=' + $global:lateLook + '|' + $r.answered + '|' + (@($r.value) -join ',') + '|' + $r.error); ")
+                body.append("Complete-VenueProcess -ExitCode 0")
+                p = run_ps("".join(body))
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
-                self.assertEqual(got["HOOK"], "True", f"{NOT_LOOKED_AFTER_THE_WORKER}: {got}")
-                self.assertEqual(got["ANSWERED"], "False", f"an answer seen after the wait saw the UTC end passed was acted on: {got}")
-                self.assertEqual(got["VALUE"], "", got)
-                self.assertIn("absolute end", got["ERR"], got)
+                self.assertEqual(sorted(got), sorted(str(t) for t in held + past_the_bound), p.stdout)
+                for t in held + past_the_bound:
+                    with self.subTest(held_sec=t):
+                        hook, answered, value, error = got[str(t)].split("|", 3)
+                        self.assertEqual(hook, "True", f"{NOT_LOOKED_AFTER_THE_WORKER}: {got[str(t)]}")
+                        self.assertEqual(answered, "False", f"an answer seen after the wait saw the UTC end passed was acted on: {got[str(t)]}")
+                        self.assertEqual(value, "", got[str(t)])
+                        self.assertIn("after the read's own bound" if t in past_the_bound else utc_refusal, error, got[str(t)])
 
     def test_adv3_a1_an_answer_seen_after_the_reads_own_bound_is_never_acted_on(self) -> None:
         # adversary-48578eab.json A1 (introduced), its input: the caller stalls right after the wait's sample, a worker that answers 42 after 1.1 s, -TimeoutSec 1, a running -Clock,
