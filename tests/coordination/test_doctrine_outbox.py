@@ -1656,6 +1656,35 @@ def test_a_git_that_times_out_or_will_not_start_on_the_first_reads_is_an_uncheck
     assert said.out == "" and "did NOT run" in said.err, said
 
 
+@pytest.mark.parametrize("renames", [None, "true", "copies", "false"])
+def test_a_card_moved_out_of_a_directory_of_its_own_name_is_still_an_add(tmp_path, monkeypatch, capsys, renames):
+    """The one-file log of `name.md` also matches `name.md/...`, so both ends of that move are in it and it reads as a rename."""
+    src, _ = _range_repo(tmp_path)
+    if renames is not None:
+        git(src, "config", "diff.renames", renames)
+    held = f"{SIDE_ITEM}/20260928-held-item.md"
+    base = _commit(src, {held: item_text()}, "the card sits under a directory of its final name")
+    git(src, "rm", "-q", held)
+    _commit(src, {SIDE_ITEM: item_text(), "agents/a.md": "a\n"}, "moves it up\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+    assert ob.added_in(src, "HEAD", SIDE_ITEM) == git(src, "rev-parse", "HEAD")
+    assert _stop_output(src, f"{base}..HEAD", monkeypatch, capsys) == ""
+
+
+def test_stop_reads_nothing_more_when_no_commit_in_the_range_is_recent(tmp_path, monkeypatch, capsys):
+    src, base = _range_repo(tmp_path)
+    (src / "agents").mkdir(exist_ok=True)
+    (src / "agents" / "a.md").write_text("a\n", encoding="utf-8")
+    git(src, "add", "agents/a.md")
+    git(src, "commit", "-m", "old, no trailer", env=dated(3 * 86400))
+
+    def unreadable(*_args, **_kwargs):
+        raise ob.GitError("a read nothing needs")
+
+    monkeypatch.setattr(ob, "range_added_items", unreadable)
+    assert _stop_output(src, f"{base}..HEAD", monkeypatch, capsys) == ""
+
+
 @pytest.mark.parametrize("pipe", ["reading", "full"])
 def test_a_warning_from_the_configs_own_patterns_at_import_does_not_hold_stop(tmp_path, pipe):
     """The config found at import is compiled before any command runs. `[a&&b]` makes `re` warn."""

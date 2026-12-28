@@ -1174,7 +1174,7 @@ def require_tool_at_ref(repo: pathlib.Path, ref: str) -> None:
 
 def added_in(repo: pathlib.Path, ref: str, path: str) -> str | None:
     """The commit that ADDED this path on `ref`, or None if it cannot be found."""
-    out = git(repo, "log", "--diff-filter=A", "--format=%H", "-n", "1", ref, "--", path)
+    out = git(repo, "log", "--no-renames", "--diff-filter=A", "--format=%H", "-n", "1", ref, "--", path)
     return out or None
 
 
@@ -2465,7 +2465,7 @@ def added_in_range_from(repo: pathlib.Path, sha: str, path: str, in_range: set[s
     Two accepted limits: a merge that differs from both parents walks both, so an add of another card under this
     name counts; of two independent adds of identical bytes git follows one, so the in-range one can be missed.
     `log.follow` off: on, a one-file log reads a copied card as a copy, not an add."""
-    adds = git(repo, "-c", "log.follow=false", "log", "--no-merges", "--diff-filter=A", "--format=%H", sha, "--", path)
+    adds = git(repo, "-c", "log.follow=false", "log", "--no-merges", "--no-renames", "--diff-filter=A", "--format=%H", sha, "--", path)
     return not in_range.isdisjoint(adds.split())
 
 
@@ -2651,8 +2651,9 @@ def pin_range(repo: pathlib.Path, rev_range: str) -> str | None:
     """`rev_range` with each end replaced by the commit it names now (an empty side of `..` is HEAD), so every read of one
     check sees the same commits when a ref moves under it. A repeated name is read once, so `HEAD..HEAD` stays empty.
     git reads two names one after the other even in one call, and two spellings can be one ref (`@`, `HEAD^0`, the branch
-    name), so two names are read until two reads agree: each value then held at one shared instant. None when an end does
-    not name a commit, or no two of PIN_READS reads agree."""
+    name), so two names are read until two reads in a row agree: each value then held at one shared instant, unless a ref
+    was moved and moved back between those reads, which git offers no read to rule out. None when an end does not name a
+    commit, or no two reads in a row agree within PIN_READS."""
     parts = re.split(r"(\.{2,3})", rev_range)
     ends = [end or ("HEAD" if len(parts) > 1 else "") for end in parts[::2]]
     names = list(dict.fromkeys(ends))
@@ -2966,6 +2967,8 @@ def cmd_stop(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str, str
         rc = 1
     if rc != 0:
         _say_failure(f"[doctrine-outbox] stop: the trailer check did NOT run: git could not read the range {rev_range!r}")
+        return 0
+    if not out:  # no recent commit to judge, so nothing else is read
         return 0
     # The window picks the commits judged. What the range added is read over the whole range, as pre-push reads it.
     added = range_added_items(repo, pinned)
