@@ -652,3 +652,168 @@ TEST( LookAssistNeutralSurfaceWb, DirectLockKeepsItsNumbers )
     ASSERT_TRUE( mixed.decision == NeutralWbDecision::PreservedMixedLighting );
     ASSERT_NEAR( 0.070242f, mixed.illuminantSpread, 1e-5f );
 }
+
+// ---- r6: the wall tiles are asked about the light by themselves, and half a clip of skin keeps its reason ----
+
+namespace
+{
+
+const Rgb kWarmWall = { 0.58f, 0.50f, 0.43f };
+const Rgb kCoolWall = { 0.43f, 0.50f, 0.58f };
+const Rgb kGray = { 0.50f, 0.50f, 0.50f };
+
+// Neutral tiles that are too textured to be wall: half of the pixels are dark gray, half are light gray.
+std::vector<float> texturedGrayFrame()
+{
+    std::vector<float> buf = makeFrame( { 0.30f, 0.30f, 0.30f } );
+    for( int y = 0; y < kHeight; ++y )
+    {
+        for( int x = y % 2; x < kWidth; x += 2 )
+        {
+            fillRect( buf, x, y, x + 1, y + 1, { 0.70f, 0.70f, 0.70f } );
+        }
+    }
+    return buf;
+}
+
+// `count` tiles from tile `first` on whose first `skinPixels` pixels are skin and whose other pixels are `rest`.
+void fillSkinTiles( std::vector<float> &buf, int first, int count, int skinPixels, const Rgb &rest )
+{
+    fillTiles( buf, first, count, rest );
+    for( int tile = first; tile < first + count; ++tile )
+    {
+        const int x0 = ( tile % kTilesPerRow ) * kTileSize;
+        const int y0 = ( tile / kTilesPerRow ) * kTileSize;
+        for( int p = 0; p < skinPixels; ++p )
+        {
+            const int x = x0 + p % kTileSize;
+            const int y = y0 + p / kTileSize;
+            fillRect( buf, x, y, x + 1, y + 1, kSkin );
+        }
+    }
+}
+
+// The spread of n tiles of colour a and m tiles of colour b: the distance of their chromaticities times sqrt( p * ( 1 - p ) ).
+double exactSpread( int n, const Rgb &a, int m, const Rgb &b )
+{
+    const double sa = double( a.r ) + a.g + a.b;
+    const double sb = double( b.r ) + b.g + b.b;
+    const double dr = a.r / sa - b.r / sb;
+    const double db = a.b / sa - b.b / sb;
+    const double p = double( n ) / ( n + m );
+    return std::sqrt( ( dr * dr + db * db ) * p * ( 1.0 - p ) );
+}
+
+} // namespace
+
+// Seven warm and seven cool wall tiles in a frame of textured gray. The gray tiles thin the spread of the whole frame out, but
+// the walls still show two lights, whether the 15th tile is just under, exactly at or just over half skin.
+TEST( LookAssistNeutralSurfaceWb, WallsInTwoLightsAreNotThinnedOutByTexturedTiles )
+{
+    for( const int skinPixels : { 49, 50, 51 } )
+    {
+        std::vector<float> buf = texturedGrayFrame();
+        fillTiles( buf, 0, 7, kWarmWall );
+        fillTiles( buf, 7, 7, kCoolWall );
+        fillSkinTiles( buf, 14, 1, skinPixels, kGray );
+        const NeutralWbResult own = solve( buf );
+        ASSERT_EQ( skinPixels < 50 ? 15 : 14, own.qualifyingTiles );
+        assertAnchorLeavesAlone( own, gymAnchor() );
+        ASSERT_EQ( std::string( skinPixels < 50 ? "mixed-lighting" : "low-neutral-coverage-mixed-light" ),
+                   std::string( own.reason() ) );
+        ASSERT_TRUE( own.illuminantSpread > NeutralWbConfig().maxSpread );
+    }
+}
+
+// The same for one light outside the limits: 14 blue-hour wall tiles are below the share that is judged per tile.
+TEST( LookAssistNeutralSurfaceWb, WallsInBlueHourLightAreNotThinnedOutByTexturedTiles )
+{
+    for( const int skinTiles : { 0, 1 } )
+    {
+        std::vector<float> buf = texturedGrayFrame();
+        fillTiles( buf, 0, 14, { 0.42f, 0.50f, 0.58f } );
+        fillSkinTiles( buf, 14, skinTiles, 50, kGray );
+        const NeutralWbResult own = solve( buf );
+        ASSERT_EQ( 14, own.qualifyingTiles );
+        assertAnchorLeavesAlone( own, gymAnchor() );
+        ASSERT_EQ( std::string( "low-neutral-coverage-creative-light" ), std::string( own.reason() ) );
+        ASSERT_TRUE( own.estimatedKelvin > NeutralWbConfig().maxEstimatedKelvin );
+    }
+}
+
+// Tiles of exactly half skin are no wall, but what lies beside the skin still tells about the light. 15 wall tiles agree here,
+// and the tiles with skin show a second light, or most of them one outside the limits.
+TEST( LookAssistNeutralSurfaceWb, DirectLockHearsTheLightOfHalfSkinTiles )
+{
+    std::vector<float> twoLights = makeFrame( kOrangeCourt );
+    fillTiles( twoLights, 0, 15, { 0.47f, 0.50f, 0.54f } );
+    ASSERT_TRUE( solve( twoLights ).applied );
+    fillSkinTiles( twoLights, 15, 14, 50, { 0.55f, 0.52f, 0.47f } );
+    const NeutralWbResult mixed = solve( twoLights );
+    ASSERT_EQ( 15, mixed.qualifyingTiles );
+    assertAnchorLeavesAlone( mixed, gymAnchor() );
+    ASSERT_TRUE( mixed.decision == NeutralWbDecision::PreservedMixedLighting );
+
+    std::vector<float> blueLight = makeFrame( kOrangeCourt );
+    fillTiles( blueLight, 0, 15, { 0.47f, 0.50f, 0.54f } );
+    fillSkinTiles( blueLight, 15, 20, 50, { 0.25f, 0.50f, 0.85f } );
+    const NeutralWbResult blue = solve( blueLight );
+    ASSERT_EQ( 15, blue.qualifyingTiles );
+    assertAnchorLeavesAlone( blue, gymAnchor() );
+    ASSERT_TRUE( blue.decision == NeutralWbDecision::PreservedCreativeIlluminant );
+}
+
+// The class of the defect, against a formula of its own: 1 to 20 wall tiles in every split of two lights, beside textured gray.
+// When the walls disagree the clip is left alone. When they agree it is balanced, so the guard refuses nothing else.
+TEST( LookAssistNeutralSurfaceWb, WallsAloneDecideAboutMixedLight )
+{
+    const SessionNeutralAnchor anchor = gymAnchor();
+    const double limit = NeutralWbConfig().maxSpread;
+    int refused = 0, balanced = 0;
+    for( int walls = 1; walls <= 20; ++walls )
+    {
+        for( int warm = 0; warm <= walls; ++warm )
+        {
+            // Both are inside the limits, so only their difference counts.
+            const Rgb a = { 0.55f, 0.55f, 0.39f };
+            const Rgb b = { 0.485f, 0.41f, 0.56f };
+            std::vector<float> buf = texturedGrayFrame();
+            fillTiles( buf, 0, warm, a );
+            fillTiles( buf, warm, walls - warm, b );
+            const NeutralWbResult own = solve( buf );
+            ASSERT_EQ( walls, own.qualifyingTiles );
+            if( exactSpread( warm, a, walls - warm, b ) > limit )
+            {
+                assertAnchorLeavesAlone( own, anchor );
+                ++refused;
+            }
+            else
+            {
+                ASSERT_TRUE( applySessionAnchorFallback( own, anchor ).applied );
+                ++balanced;
+            }
+        }
+    }
+    ASSERT_EQ( 230, refused + balanced );
+    ASSERT_TRUE( refused > 20 );
+    ASSERT_TRUE( balanced > 20 );
+}
+
+// Half of what the clip shows is skin, so that is the reason, also when some of the other tiles show blue-hour light.
+// One skin tile less, and the light is the reason.
+TEST( LookAssistNeutralSurfaceWb, HalfAClipOfSkinKeepsTheSkinReason )
+{
+    for( const int blueTiles : { 14, 16 } )
+    {
+        std::vector<float> buf = makeFrame( kOrangeCourt );
+        fillTiles( buf, 0, 48, kSkin );
+        fillTiles( buf, 48, blueTiles, kBlueHourWindow );
+        const NeutralWbResult own = solve( buf );
+        assertAnchorLeavesAlone( own, gymAnchor() );
+        ASSERT_EQ( std::string( "low-neutral-coverage-skin" ), std::string( own.reason() ) );
+    }
+    std::vector<float> below = makeFrame( kOrangeCourt );
+    fillTiles( below, 0, 47, kSkin );
+    fillTiles( below, 47, 16, kBlueHourWindow );
+    ASSERT_EQ( std::string( "low-neutral-coverage-creative-light" ), std::string( solve( below ).reason() ) );
+}
