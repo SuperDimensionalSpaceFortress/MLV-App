@@ -21,6 +21,7 @@ compare fails: an arm with no analysis, or with Look Assist off, can never read 
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 from datetime import datetime
@@ -60,8 +61,8 @@ _LINE_RX = re.compile(
     r"^\[(?P<stamp>[^\]]+)\]\s+\[[^\]]+\]\s+\[[^\]]+\]\s+interaction_trace\s+event=(?P<event>\S+)\s*(?P<body>.*)$"
 )
 _FIELD_RX = re.compile(r"(?<!\S)(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>\S*)")
-# What the log sink adds to a line of a build that knows its source place (log_line_field::locationSuffix): " (<file>:<line>)".
-_LOCATION_RX = re.compile(r" \((?:[^()=]*[/\\])?MainWindow\.cpp:[1-9][0-9]*\)\s*$")
+# The end of a trace line that may be a source place. Where that place begins is learned from the whole log: _without_source_place.
+_PLACED_RX = re.compile(r"(?P<head>.*)MainWindow\.cpp:[1-9][0-9]*\)\r?")
 
 
 DYNAMIC_INPUT_FIELDS = (
@@ -137,13 +138,37 @@ def _trimmed(keys, trim):
 
 def _unread_parts(body):
     """The parts of a record that _FIELD_RX takes for no field, each in quotes, so that none can be taken for a name."""
-    return [ascii(part) for part in _LOCATION_RX.sub("", body).split() if not _FIELD_RX.fullmatch(part)]
+    return [ascii(part) for part in body.split() if not _FIELD_RX.fullmatch(part)]
+
+
+def _without_source_place(lines):
+    """The lines of one log, with the source place taken off its trace lines, or as they are when the log shows no such place.
+
+    logInteractionEvent in MainWindow.cpp writes every trace line. The log sink ends each line of a build that knows its source
+    places with " (<file>:<line>)" (log_line_field::locationSuffix), and writes the path as the compiler has it, so it can hold any
+    mark. Its shape is therefore not judged: the place is the longest ending from " (" on that all trace lines share. Only the line
+    number may differ. When one trace line ends in another way, nothing is taken off any line.
+    Two trace lines of different events are the smallest log that tells. With one event alone, its own text can be the shared part.
+    """
+    traced = [(at, match["event"], _PLACED_RX.fullmatch(line))
+              for at, line in enumerate(lines) for match in (_LINE_RX.match(line),) if match]
+    if len({event for _at, event, _placed in traced}) < 2 or not all(placed for _at, _event, placed in traced):
+        return lines
+    shared = os.path.commonprefix([placed["head"][::-1] for _at, _event, placed in traced])[::-1]
+    if " (" not in shared:
+        return lines
+    path = len(shared) - shared.index(" (")
+    lines = list(lines)
+    for at, _event, placed in traced:
+        lines[at] = placed["head"][:-path]
+    return lines
 
 
 def parse_log(text, *, strict_inputs=False):
     """Keep trace fields and clock-only rows from the same timestamped log."""
     rows = []
-    for number, line in enumerate(text.split("\n"), 1):
+    lines = text.split("\n")
+    for number, line in enumerate(_without_source_place(lines) if strict_inputs else lines, 1):
         match = _LINE_RX.match(line)
         if not match:
             stamp = _STAMP_RX.match(line)
