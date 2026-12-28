@@ -12844,4 +12844,15 @@ TEST(LookAssistScene, EttrSkyProtectedGateHandlesUnderexposedSkyWithoutRegressin
     // Same dark display WITHOUT daylight EV proof -> stays OFF (true night scene never triggers).
     LookAssistStats trueNightRaw = makeStats( 36.0, 39.0, 55.0, 0.0, 0.0, 0.0 );
     ASSERT_FALSE( lookAssistIsEttrSkyProtectedScene( LookAssistScene::Night, trueNightRaw, &manualDayDisplay ) );
+
+    // 7. Severely underexposed manual-lens daylight (ev100_bound=11.07, display median=8, p95=49, p99=67, zero clip).
+    LookAssistStats severeDayRaw = makeStats( 32.0, 35.0, 40.0, 0.0, 0.0, 0.0 );
+    severeDayRaw.hasSceneEv100Bound = true;
+    severeDayRaw.sceneEv100Bound = 11.07;
+    const LookAssistStats severeDayDisplay = makeStats( 8.0, 49.0, 67.0, 0.0, 0.0, 0.0 );
+    ASSERT_TRUE( lookAssistIsEttrSkyProtectedScene( LookAssistScene::Night, severeDayRaw, &severeDayDisplay ) );
+    ASSERT_TRUE( lookAssistComputeEttrSkyRecovery( LookAssistScene::Night, severeDayRaw, &severeDayDisplay ).applied );
+    // Without daylight EV proof, stays OFF.
+    LookAssistStats severeNightRaw = makeStats( 32.0, 35.0, 40.0, 0.0, 0.0, 0.0 );
+    ASSERT_FALSE( lookAssistIsEttrSkyProtectedScene( LookAssistScene::Night, severeNightRaw, &severeDayDisplay ) );
 }
