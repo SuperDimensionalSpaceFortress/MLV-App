@@ -524,9 +524,12 @@ def git_version_text() -> str:
 
 
 def _git_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
-    """The environment of the tool's git reads: the caller's without GIT_TRACE*, then `extra_env`. An inherited trace
-    destination is a file every git call appends to."""
-    env = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_TRACE")}
+    """The environment of the tool's git reads: the caller's with every GIT_TRACE* set to 0, then `extra_env`. A trace
+    destination is a file every git call appends to. It is 0 and not removed: git config can name a Trace2 target too,
+    and only the variable turns that off."""
+    env = dict(os.environ)
+    named = [name for name in env if name.upper().startswith("GIT_TRACE")]
+    env.update(dict.fromkeys(["GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", *named], "0"))
     env.update(extra_env or {})
     return env
 
@@ -2633,6 +2636,19 @@ def check_sent_item_edits(repo: pathlib.Path, sha: str, sent_keys: set[str]) -> 
     return problems
 
 
+def pin_range(repo: pathlib.Path, rev_range: str) -> str | None:
+    """`rev_range` with each end replaced by the commit it names now (an empty side of `..` is HEAD), so every read of one
+    check sees the same commits when a ref moves under it. None when an end does not name a commit."""
+    parts = re.split(r"(\.{2,3})", rev_range)
+    for i in range(0, len(parts), 2):
+        end = parts[i] or ("HEAD" if len(parts) > 1 else "")
+        rc, sha, _err = git_try(repo, "rev-parse", "--verify", "--quiet", f"{end}^{{commit}}")
+        if rc != 0:
+            return None
+        parts[i] = sha
+    return "".join(parts)
+
+
 def check_commits(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str, str]],
                   ledger: pathlib.Path | None = None, skips: list[str] | None = None) -> dict[str, list[str]]:
     """{sha: problems} for every non-merge commit in `rev_range` that fails. Raises Unknown
@@ -2644,13 +2660,12 @@ def check_commits(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str
     that is not a JSON object carrying a well-formed `key` raises Unknown(`sent-ledger-partial`, "<path>: N of M ..."):
     the guard would otherwise run on a partial key set without saying so. Both fail closed (exit 2; pre-push refuses)."""
     require_configured()
-    for end in [e for e in re.split(r"\.{2,3}", rev_range) if e]:
-        rc, _out, _err = git_try(repo, "rev-parse", "--verify", "--quiet", f"{end}^{{commit}}")
-        if rc != 0:
-            raise Unknown("RANGE_UNRESOLVED", rev_range)
-    shas = git(repo, "rev-list", "--no-merges", "--reverse", rev_range).split()
-    added = range_added_items(repo, rev_range)
-    found = find_sent_ledger(repo, ledger)
+    pinned = pin_range(repo, rev_range)
+    if pinned is None:
+        raise Unknown("RANGE_UNRESOLVED", rev_range)
+    shas = git(repo, "rev-list", "--no-merges", "--reverse", pinned).split()
+    added = range_added_items(repo, pinned)
+    found =find_sent_ledger(repo, ledger)
     sent_keys: set[str] | None = None
     if found is not None:
         sent_keys, _rows = read_sent_ledger(found)
@@ -2921,13 +2936,14 @@ def cmd_stop(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str, str
     if active is True or (isinstance(active, str) and active.lower() == "true"):
         return 0
     since = int(time.time()) - HOOK_STOP_WINDOW_S
-    rc, out, _err = git_try(repo, "rev-list", "--no-merges", f"--since={since}", rev_range)
+    pinned = pin_range(repo, rev_range) or rev_range  # one snapshot for the three reads; other forms git takes pass as given
+    rc, out, _err = git_try(repo, "rev-list", "--no-merges", f"--since={since}", pinned)
     if rc != 0:
         _say_failure(f"[doctrine-outbox] stop: the trailer check did NOT run: git could not read the range {rev_range!r}")
         return 0
     # The window picks the commits judged. What the range added is read over the whole range, as pre-push reads it.
-    added = range_added_items(repo, rev_range)
-    in_range = set(git(repo, "rev-list", "--no-merges", rev_range).split())
+    added = range_added_items(repo, pinned)
+    in_range = set(git(repo, "rev-list", "--no-merges", pinned).split())
     problems: list[str] = []
     for sha in out.split():
         problems.extend(check_commit(repo, sha, added, in_range, deny_terms))
@@ -5059,6 +5075,9 @@ def _route_say(line: str, stream=None) -> None:
     print(line.encode(encoding, errors="replace").decode(encoding), file=stream)
 
 
+DIAGNOSTIC_MAX_BYTES = 3500  # under the 4096 an unread Windows pipe holds, so one diagnostic never blocks a hook
+
+
 def _say_failure(line: str) -> None:
     """THE one way a diagnostic is written on a failure or cleanup path: to stderr, and a stderr that cannot be written (a closed
     or broken pipe: BrokenPipeError 32, ValueError on a closed file, any OSError) or is missing is ignored, so the write never
@@ -5076,8 +5095,11 @@ def _say_failure(line: str) -> None:
             return
         stream.flush()  # what was printed before stays before
         raw = getattr(buffer, "raw", buffer)  # under -u the buffer already is the raw file
-        text = (line + "\n").replace("\n", os.linesep)
-        data = text.encode(getattr(stream, "encoding", None) or "utf-8", errors="replace")
+        encoding = getattr(stream, "encoding", None) or "utf-8"
+        data = (line + "\n").replace("\n", os.linesep).encode(encoding, errors="replace")
+        if len(data) > DIAGNOSTIC_MAX_BYTES:  # keep the start (the code) and the end (git's reason)
+            data = (data[:2400].decode(encoding, "ignore") + " [... cut ...] " +
+                    data[-900:].decode(encoding, "ignore")).encode(encoding, errors="replace")
         while data:
             sent = raw.write(data)
             if not sent:  # a full nonblocking pipe: the rest of this line is dropped

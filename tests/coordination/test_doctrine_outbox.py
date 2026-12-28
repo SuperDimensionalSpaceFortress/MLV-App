@@ -1227,6 +1227,88 @@ def test_an_inherited_git_trace_destination_is_not_written_by_the_tools_git_read
     assert wrote == []
 
 
+@pytest.mark.parametrize("caller", [None, "0"], ids=["unset", "caller-disabled"])
+@pytest.mark.parametrize("key,variable", [("normalTarget", "GIT_TRACE2"), ("perfTarget", "GIT_TRACE2_PERF"),
+                                          ("eventTarget", "GIT_TRACE2_EVENT")])
+def test_a_configured_trace2_target_is_not_written_by_the_tools_git_reads(tmp_path, monkeypatch, key, variable, caller):
+    """Git config can name the target too, and only the variable set to 0 turns that off: dropping it turns it back on."""
+    src = init_source(tmp_path)
+    sink = tmp_path / "configured-trace.log"
+    config = tmp_path / "trace.cfg"
+    config.write_text(f"[trace2]\n\t{key} = {sink.as_posix()}\n", encoding="utf-8")
+    monkeypatch.delenv(variable, raising=False) if caller is None else monkeypatch.setenv(variable, caller)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    ob.git(src, "rev-parse", "HEAD")
+    ob.git_show_item_text(src, "HEAD:absent.md")
+    ob.cat_file_blob(src, "HEAD", "absent.md")
+    ob.git_version_text.__wrapped__()
+    assert not sink.exists(), sink.read_text(encoding="utf-8", errors="replace")[:400]
+
+
+def test_the_bridge_pin_check_turns_git_trace_off_rather_than_dropping_it(monkeypatch):
+    spec = importlib.util.spec_from_file_location("check_bridge_native_pin",
+                                                  REPO_ROOT / "tools" / "coordination" / "check_bridge_native_pin.py")
+    pin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pin)
+    seen = {}
+
+    def capture(*_args, env=None, **_kwargs):
+        seen.update(env or {})
+        raise LookupError("stop before the archive is read")
+
+    monkeypatch.setenv("GIT_TRACE_PACKET", "somewhere.log")
+    monkeypatch.setattr(pin.subprocess, "check_output", capture)
+    with pytest.raises(LookupError):
+        pin._parent("HEAD", None, None)
+    names = ("GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", "GIT_TRACE_PACKET")
+    assert {name: seen.get(name) for name in names} == dict.fromkeys(names, "0")
+
+
+@pytest.mark.parametrize("moves_after", range(14))
+@pytest.mark.parametrize("check", ["stop", "check-commits"])
+def test_a_base_ref_that_moves_between_two_reads_changes_no_verdict(tmp_path, monkeypatch, capsys, check, moves_after):
+    """The base catches up with HEAD after the n-th git call of one check. Every read must see one snapshot."""
+    src, base = _range_repo(tmp_path)
+    _commit(src, {SIDE_ITEM: item_text()}, "adds the card")
+    _commit(src, {"agents/a.md": "a\n"}, "cites it\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    git(src, "branch", "moving", base)
+    real, calls = ob._run_git, []
+
+    def run_then_move(*args, **kwargs):
+        done = real(*args, **kwargs)
+        calls.append(args)
+        if len(calls) == moves_after:
+            git(src, "branch", "-f", "moving", "HEAD")
+        return done
+
+    monkeypatch.setattr(ob, "_run_git", run_then_move)
+    if check == "stop":
+        assert _stop_output(src, "moving..HEAD", monkeypatch, capsys) == ""
+    else:
+        assert ob.check_commits(src, "moving..HEAD", []) == {}
+
+
+@pytest.mark.parametrize("char,length", [("x", 12000), ("\u20ac", 6000), ("\U0001f600", 6000)], ids=["ascii", "3-byte", "4-byte"])
+def test_stop_ends_before_its_long_unchecked_range_line_is_read(tmp_path, char, length):
+    """A hook's caller may wait for the exit before it reads stderr, and a Windows pipe holds 4096 bytes."""
+    src, _ = _range_repo(tmp_path)
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    proc = subprocess.Popen([sys.executable, str(REPO_ROOT / "tools" / "coordination" / "doctrine_outbox.py"), "stop", str(src),
+                             "--ref", char * length], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    try:
+        proc.stdin.write(b"{}")
+        proc.stdin.close()
+        code = proc.wait(timeout=60)
+        out, err = proc.stdout.read(), proc.stderr.read()
+    finally:
+        proc.kill()
+        proc.wait()
+        proc.stdout.close()
+        proc.stderr.close()
+    assert (code, out) == (0, b"")
+    assert len(err) <= 4096 and len(err.decode("utf-8").splitlines()) == 1 and b"did NOT run" in err, (len(err), err[:200])
+
+
 @pytest.mark.parametrize("renames", [None, "true", "copies", "false"])
 def test_a_card_renamed_inside_the_outbox_in_range_is_added_under_its_new_name(tmp_path, monkeypatch, capsys, renames):
     """With `diff.renames` on, the range scan read the rename as R and `--diff-filter=A` dropped the new name."""
