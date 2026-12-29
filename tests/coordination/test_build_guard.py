@@ -6526,3 +6526,89 @@ def test_r6_sol_b3_a_missing_shim_trusts_an_inherited_holder_only_when_the_guard
         if stranger:
             stranger.kill()
             stranger.wait()
+
+
+# --- BUILD-SLOT-SCALE-TO-HOST-1 r7: the reason for the card, end to end on the stub ---------------------------------------------
+# 2026-12-29: 29 tickets waited while heavy slots 1 and 2 were idle, because master's guard strips HEAVY_SLOT_COUNT and so asks heavy-slot
+# for slot 0 only, while a test batch asks for any of 3. Three real contenders here: a test batch and a build hold two of the three slots,
+# and a second build asks. The stub's `slots` mode is heavy-slot's rule (any one free slot below the caller's own count), on files.
+
+
+def _wait_for(path: Path, procs: list, seconds: float = 90) -> None:
+    deadline = time.monotonic() + seconds
+    while not path.exists():
+        ended = [p.communicate(timeout=30) for p in procs if p.poll() is not None]
+        assert not ended, (path.name, ended)
+        assert time.monotonic() < deadline, f"{path.name} was not written within {seconds} s"
+        time.sleep(0.05)
+
+
+def _hold_until(entered: Path, release: Path) -> str:
+    return (f"Set-Content -LiteralPath '{entered}' -Value ok -Encoding ascii; $d = (Get-Date).AddSeconds(200); "
+            f"while (-not (Test-Path -LiteralPath '{release}') -and (Get-Date) -lt $d) {{ Start-Sleep -Milliseconds 50 }}")
+
+
+@pytest.mark.parametrize("free, commit, refused", [
+    (40, 60, ""),                       # both builds plan -j5 (12.5 GB each): 25 GB fits 40 GB free and 60 GB commit
+    (13, 60, "memory-committed"),       # 12.5 GB planned by the first plus 5 GB (-j2) for this one, against 13 GB free
+    (40, 20, "memory-committed"),       # 25 GB planned against 20 GB of free commit
+    (5.9, 60, "BUILD_MEM_REFUSED"),     # below the memory floor on its own
+], ids=["admitted", "physical-committed", "commit-committed", "below-floor"])
+def test_r7_a_second_build_enters_beside_a_test_batch_and_a_build_at_a_host_count_of_3_unless_memory_says_no(box, free, commit, refused) -> None:
+    d = box["dir"]
+    mutex = f"Local\\MLV-BuildGuardTest-r7-{os.getpid()}-{time.time_ns()}"
+    table = _write_json(d / "table.json", [])
+    big = _write_json(d / "memory-1.json", [{"freePhysGB": 46, "freeCommitGB": 60}])
+    second_mem = _write_json(d / "memory-2.json", [{"freePhysGB": free, "freeCommitGB": commit}])
+    stub_env = {**_reg(user="3"), "MLV_BUILD_SLOTS": None, "MLV_HEAVY_SLOT_CMD": str(HEAVY_STUB), "STUB_HEAVY_SLOT_MODE": "slots",
+                "STUB_HEAVY_SLOT_DIR": str(d), "STUB_HEAVY_SLOT_LOG": str(d / "stub.log"), "HEAVY_SLOT_COUNT": "3"}
+    # Master's list of accepted pins (HEAVY-SLOT-BUILD-GUARD-DUAL-PIN-1) and the slot count meet in one launch: the stub's sha is the second pin.
+    opts = ["-HeavySlotSha256", f"{'0' * 64},{_stub_sha()}", "-HeavySlotWaitMinutes", "0.5"]
+    procs = []
+    try:
+        batch = subprocess.Popen(
+            [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(HEAVY_STUB_DIR / "heavy-slot.ps1"), "run", "--class", "shared",
+             "--label", "mlv:batch:pytest", "--wait", "1m", "--exit-file", str(d / "batch.exit.json"), "--",
+             PWSH, "-NoProfile", "-NonInteractive", "-Command", _hold_until(d / "batch-in.txt", d / "batch-out.txt")],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=_env(extra=stub_env))
+        procs.append(batch)
+        _wait_for(d / "batch-in.txt", procs)
+        first = _start_guard(box, _hold_until(d / "first-in.txt", d / "first-out.txt"), mutex, big, table, ["-DeadlineMinutes", "1", *opts], stub_env)
+        procs.append(first)
+        _wait_for(d / "first-in.txt", procs)
+        assert _slot_lock(box, 1).exists()
+        second = _start_guard(box, _hold_until(d / "second-in.txt", d / "second-out.txt"), mutex, second_mem, table,
+                              ["-DeadlineMinutes", "0.1" if refused else "1", *opts], stub_env)
+        if refused:
+            out, err = second.communicate(timeout=120)
+            assert second.returncode == 3 and refused in out, out + err
+            assert not (d / "second-in.txt").exists(), "the refused build never ran"
+        else:
+            procs.append(second)
+            _wait_for(d / "second-in.txt", procs)
+            assert _slot_lock(box, 1).exists() and _slot_lock(box, 2).exists(), "two builds at once, each in its own build slot"
+            (d / "second-out.txt").write_text("go", encoding="ascii")
+            out, err = second.communicate(timeout=120)
+            assert second.returncode == 0, out + err
+            assert " slots=3 slotBasis=heavy-slot-count:3:user+computed slotIndex=2" in err, err
+        # The second build gave both of its holds back while the first build and the batch still run.
+        assert batch.poll() is None and first.poll() is None
+        assert _slot_lock(box, 1).exists() and not _slot_lock(box, 2).exists()
+        with open(d / "slot-2.lock", "r+b"):
+            pass
+        (d / "first-out.txt").write_text("go", encoding="ascii")
+        out, err = first.communicate(timeout=120)
+        assert first.returncode == 0, out + err
+        (d / "batch-out.txt").write_text("go", encoding="ascii")
+        out, err = batch.communicate(timeout=120)
+        assert batch.returncode == 0, out + err
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+    calls = _stub_calls(box)
+    assert {(c["argv"][c["argv"].index("--label") + 1].split(":")[-1], c["slot"]) for c in calls} == {("pytest", 0), ("build", 1), ("build", 2)}, calls
+    builds = [c for c in calls if c["slot"] > 0]
+    assert all(c["slotEnv"]["count"] == "3" and c["expectSha"] == _stub_sha() for c in builds), builds
+    assert not _slot_lock(box, 1).exists() and not box["lock"].exists()

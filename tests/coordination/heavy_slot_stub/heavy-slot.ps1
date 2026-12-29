@@ -16,6 +16,10 @@
 #   queued     a scripted queue with NO real time passing: STUB_HEAVY_SLOT_QUEUE_MIN is how many minutes of other work stand ahead of this
 #              ticket. A --wait of at least that many minutes is admitted (behaves as run); a shorter one is the timed-out refusal (behaves
 #              as marked75). Each call is a NEW ticket, as in the real CLI, so a refused caller that retries starts at the back.
+#   slots      the real CLI's rule for a shared ticket, on plain files (no mutex): this run waits up to --wait for ANY ONE free slot k below
+#              its own HEAVY_SLOT_COUNT (unset or not a number: 1), a slot being the file STUB_HEAVY_SLOT_DIR\slot-<k>.lock held open with
+#              no sharing. Admitted, it behaves as run and gives the slot back when it ends (its log line names the slot); else marked75.
+#              The queue order of the real CLI is not modelled.
 #   readyorphan  a holder child writes the ready file and ends (after STUB_HEAVY_SLOT_CHILD_S seconds, default 0), while
 #              heavy-slot itself stays up STUB_HEAVY_SLOT_HOLD_S
 #              seconds (its release work after the child), then exits STUB_HEAVY_SLOT_CODE (default 0).
@@ -62,11 +66,27 @@ function Get-StubReadyPath {
     $holder = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
     if ($holder -match "(?m)^Set-Content -LiteralPath '((?:[^']|'')+)'") { return ($Matches[1] -replace "''", "'") }
 }
-if ($mode -eq 'queued') {
-    $waitMin = 0.0
-    for ($i = 0; $i -lt $argv.Count; $i++) {
-        if ($argv[$i] -eq '--wait' -and $argv[$i + 1] -match '^(\d+(\.\d+)?)m$') { $waitMin = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture) }
+$waitMin = 0.0
+for ($i = 0; $i -lt $argv.Count; $i++) {
+    if ($argv[$i] -eq '--') { break }
+    if ($argv[$i] -eq '--wait' -and $argv[$i + 1] -match '^(\d+(\.\d+)?)m$') { $waitMin = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture) }
+}
+$slotFile = $null
+if ($mode -eq 'slots') {
+    $slotCount = 0
+    if (-not [int]::TryParse([string]$env:HEAVY_SLOT_COUNT, [ref]$slotCount) -or $slotCount -lt 1) { $slotCount = 1 }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        for ($k = 0; $k -lt $slotCount -and -not $slotFile; $k++) {
+            try { $slotFile = [IO.File]::Open((Join-Path $env:STUB_HEAVY_SLOT_DIR "slot-$k.lock"), 'OpenOrCreate', 'ReadWrite', 'None'); $record.slot = $k } catch [IO.IOException] { }
+        }
+        if ($slotFile -or $clock.Elapsed.TotalMinutes -ge $waitMin) { break }
+        Start-Sleep -Milliseconds 100
     }
+    $mode = if ($slotFile) { 'run' } else { 'marked75' }
+    $record.mode = "slots->$mode"
+}
+if ($mode -eq 'queued') {
     $mode = if ($waitMin -ge [double]::Parse($env:STUB_HEAVY_SLOT_QUEUE_MIN, [Globalization.CultureInfo]::InvariantCulture)) { 'run' } else { 'marked75' }
     $record.mode = "queued->$mode"
 }
@@ -135,5 +155,6 @@ switch ($mode) {
         $record.childEnd = [DateTime]::UtcNow.ToString('o')
     }
 }
+if ($slotFile) { $slotFile.Dispose() }
 if ($env:STUB_HEAVY_SLOT_LOG) { Add-Content -LiteralPath $env:STUB_HEAVY_SLOT_LOG -Value ($record | ConvertTo-Json -Compress) -Encoding ascii }
 exit $code
