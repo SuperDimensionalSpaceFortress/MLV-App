@@ -2714,7 +2714,7 @@ TEST(LookAssistSamplerProcess, AChildThatStartsTooLateIsNotTaken)
     }
 }
 
-// ---- LOOK-ASSIST-SAMPLER-YIELDS-TO-PLAY-1: while Play is on, the child runs below the normal class
+// ---- LOOK-ASSIST-SAMPLER-YIELDS-TO-PLAY-1: while Play is on, the child runs below the normal class, unless it is silent for long
 
 namespace {
 
@@ -3301,8 +3301,9 @@ int lookAssistSamplerTestChild(int argc, char **argv)
     if (mode == "own class")   // logs its class once it has the whole request, and goes on as a stalled one
     {
         char chunk[4096];
-        DWORD count = 0;
-        while (ReadFile(GetStdHandle(STD_INPUT_HANDLE), chunk, sizeof(chunk), &count, nullptr) && count) {}
+        DWORD count = 0, total = 0;
+        while (ReadFile(GetStdHandle(STD_INPUT_HANDLE), chunk, sizeof(chunk), &count, nullptr) && count) total += count;
+        if (!total) return 20;   // the end of the input without a request is none
         writeFile(QString::fromLocal8Bit(qgetenv(childLogName)),
                   QByteArray::number(qulonglong(GetPriorityClass(GetCurrentProcess()))) + '\n', QIODevice::Append);
     }

@@ -11,7 +11,8 @@
  * same job and sends the curve back, so the curve is the in-process one. Anything the child cannot take, or any failure,
  * is reported as a reason and the caller samples in-process, once. Cancellation is not a failure.
  *
- * LOOK-ASSIST-SAMPLER-YIELDS-TO-PLAY-1: while Play is on, the child runs below the normal priority class (ChildPriority). */
+ * LOOK-ASSIST-SAMPLER-YIELDS-TO-PLAY-1: while Play is on, the child runs below the normal priority class, unless it has been
+ * silent for half of its limit (ChildPriority). */
 
 #include "DynamicLookAssistDelivery.h"
 
