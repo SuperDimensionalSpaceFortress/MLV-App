@@ -167,6 +167,7 @@ class Feed:
         stamp = now.strftime("%d.%m.%Y,%H:%M:%S.") + f"{now.microsecond // 1000:03d}"
         with open(self.path, "a", encoding="ascii") as fh:
             fh.write(f"{stamp},20.0,{self.temp},40.0,No,No\n")
+        self.moved = time.monotonic()     # when the last row was written, by its writer
 
     def _run(self):
         while not self._stop.wait(0.2):
@@ -214,8 +215,9 @@ class World:
         self.stdout = self.root / "driver.out.txt"
         self.stderr = self.root / "driver.err.txt"
 
-    def feed_bytes(self):
-        return self.feed_path.stat().st_size
+    def feed_moved_at(self):
+        """When the feed last got a row, on time.monotonic()'s clock: the writer's stamp, not the time somebody saw the row."""
+        return self.feed.moved
 
     def set_memory(self, commit, phys):
         self.memory.write_text(json.dumps({"freeCommitGB": commit, "freePhysGB": phys}), encoding="ascii")
@@ -280,13 +282,16 @@ class World:
 
 
 def _wait(pred, timeout, step=0.05):
+    """The first truthy value of `pred`. The look that gives up starts at or after the deadline, so what happened before it is seen."""
     end = time.monotonic() + timeout
-    while time.monotonic() < end:
+    while True:
+        late = time.monotonic() >= end
         value = pred()
         if value:
             return value
+        if late:
+            return None
         time.sleep(step)
-    return None
 
 
 def _sleep_until(when: datetime):
@@ -1185,18 +1190,18 @@ def _await_second_row(w, proc):
     second row is there), "ended" (the child has ended), "polled-on" (a second poll without a second row), and at SLOW_HOST_LIMIT either
     "feed-still" or "host-too-slow" (alive on a moving feed, which includes a child that stopped polling: the text counts its polls and gives
     the age of the last one). What one look reads counts, when ever the look began or ended: the rows are judged afterwards, by their own
-    stamps."""
+    stamps. The last two findings come only from a look that STARTED at or after the limit, so no read they rest on is older than the limit;
+    their ages are counted back from that start."""
     began = time.monotonic()
-    feed, moved = w.feed_bytes(), began
     polls_before, polled = 0, began
     while True:
-        # polls before rows: the driver writes a block's row before the sample of the poll that applied it, so the rows read are no older
-        polls, rows, ended = len(w.samples()), w.text().count("AB_BLOCK "), proc.poll() is not None
-        size, now = w.feed_bytes(), time.monotonic()
-        if size != feed:
-            feed, moved = size, now
+        now = time.monotonic()     # before every read of this look
+        polls = len(w.samples())
         if polls != polls_before:
-            polls_before, polled = polls, now
+            polls_before, polled = polls, time.monotonic()     # first seen when that read returned, not after the reads that follow it
+        # polls before rows: the driver writes a block's row before the sample of the poll that applied it, so the rows read are no older
+        rows, ended = w.text().count("AB_BLOCK "), proc.poll() is not None
+        moved = w.feed_moved_at()     # the writer's own stamp: a change seen late is not a late change
         if rows >= SLOW_HOST_ROWS:
             return "rows", w.text()
         if ended:
@@ -1205,9 +1210,10 @@ def _await_second_row(w, proc):
         if polls >= SLOW_HOST_ROWS:
             return "polled-on", f"the driver polled {polls} times and wrote {rows} row(s): {w.text()}"
         if now - began >= SLOW_HOST_LIMIT:
-            last = f"the last poll first seen {now - polled:.3f} s before" if polls else "no poll seen"
-            seen = f"{rows} row(s) seen in {now - began:.3f} s, {polls} poll(s), the feed last moved {now - moved:.3f} s before, {last}"
-            if now - moved >= SLOW_HOST_STILL:
+            last = f"the last poll first seen {max(0.0, now - polled):.3f} s before" if polls else "no poll seen"
+            still = max(0.0, now - moved)
+            seen = f"{rows} row(s) seen in {now - began:.3f} s, {polls} poll(s), the feed last moved {still:.3f} s before, {last}"
+            if still >= SLOW_HOST_STILL:
                 return "feed-still", f"the driver is alive and its feed stands still: {seen}: {w.text()}"
             return "host-too-slow", seen
         time.sleep(0.05)
@@ -1231,13 +1237,16 @@ class _SlowDriver:
     """The World of the slow-host test and its driver process, in memory. The driver has one row and one poll from the start; the second row
     is there from `second_ms` on (None: never). `first_poll_ms` delays the first poll, `polls_ms` makes it poll on, `ends_ms` ends it,
     `look_ms` is the time one look of the parent takes, and a look that starts at 299.990 s ends at 300.010 s when the clock was told to
-    stop there."""
+    stop there. With `last_read_to_ms` it is the LAST read of that look (the feed's) that ends late instead, after every status was read.
+    `looks` holds the start of every look and `first_seen` when a look first read a poll."""
 
-    def __init__(self, root: Path, clock: _Clock, second_ms=None, polls_ms=None, feed_stops_ms=None, ends_ms=None, look_ms=0, first_poll_ms=0):
+    def __init__(self, root: Path, clock: _Clock, second_ms=None, polls_ms=None, feed_stops_ms=None, ends_ms=None, look_ms=0, first_poll_ms=0,
+                 last_read_to_ms=None):
         self.root, self.window, self.clock = root, root / "window", clock
         self.window.mkdir(parents=True)
         self.second_ms, self.polls_ms, self.feed_stops_ms, self.ends_ms, self.look_ms = second_ms, polls_ms, feed_stops_ms, ends_ms, look_ms
-        self.first_poll_ms = first_poll_ms
+        self.first_poll_ms, self.last_read_to_ms = first_poll_ms, last_read_to_ms
+        self.looks, self.first_seen = [], None
 
     def start(self, hours, block_minutes, extra=(), poll=POLL):
         return self
@@ -1260,7 +1269,7 @@ class _SlowDriver:
         return 2 if self.second_ms is not None and self.clock.ms >= self.second_ms else 1
 
     def _straddle(self):
-        if self.clock.stop_at is not None and self.clock.ms == self.clock.stop_at:
+        if self.last_read_to_ms is None and self.clock.stop_at is not None and self.clock.ms == self.clock.stop_at:
             self.clock.ms = 300_010
 
     def text(self):
@@ -1271,15 +1280,20 @@ class _SlowDriver:
         return [_log_row(0, 0.010), _log_row(1, 5.500)][:self._rows()]
 
     def samples(self):
+        self.looks.append(self.clock.ms)
         self.clock.ms += self.look_ms
         self._straddle()
         polls = 1 if self.polls_ms is None else 1 + self.clock.ms // self.polls_ms
         if self.clock.ms < self.first_poll_ms:
             polls = 0
+        if polls and self.first_seen is None:
+            self.first_seen = self.clock.ms
         return [{"block": 0, "utc": iso(T0 + timedelta(seconds=5.200))}] * polls
 
-    def feed_bytes(self):
-        return (self.clock.ms if self.feed_stops_ms is None else min(self.clock.ms, self.feed_stops_ms)) // 200
+    def feed_moved_at(self):
+        if self.last_read_to_ms is not None and self.clock.ms == self.clock.stop_at:
+            self.clock.ms = self.last_read_to_ms
+        return (self.clock.ms if self.feed_stops_ms is None else min(self.clock.ms, self.feed_stops_ms)) / 1000
 
     def receipt(self):
         return {"reason": "stop-file"}
@@ -1355,6 +1369,97 @@ def test_the_wait_for_the_second_row_fails_no_slow_driver_and_passes_no_still_fe
         assert outcome(polls_ms=every) == "fail", every
     for ends in (0, 60_000, 299_950, 300_000):
         assert outcome(ends_ms=ends) == "ended", ends
+
+
+@pytest.mark.parametrize("driver,told", [
+    ({"feed_stops_ms": 285_000, "look_ms": 40_000}, "its feed stands still"),     # sol r10: stopped before the look that sees the last row of it
+])
+def test_a_feed_that_stopped_is_not_credited_as_moving_when_a_long_look_first_sees_it(tmp_path, monkeypatch, driver, told):
+    with pytest.raises(AssertionError, match=told):
+        _live_row(tmp_path, monkeypatch, **driver)
+
+
+# sol r10: a look starts at 299.990 s, reads every status, and its last read returns at 300.010 s; the fault is at 300.001 s
+@pytest.mark.parametrize("driver,told", [
+    ({"ends_ms": 300_001}, "AB_BLOCK"),
+    ({"polls_ms": 300_001}, "polled 2 times and wrote 1 row"),
+])
+def test_a_fault_that_arrives_during_the_last_read_before_the_limit_is_not_skipped(tmp_path, monkeypatch, driver, told):
+    with pytest.raises(AssertionError, match=told):
+        _live_row(tmp_path, monkeypatch, stop_at=299_990, last_read_to_ms=300_010, **driver)
+
+
+def test_the_age_of_the_last_poll_is_counted_from_the_read_that_first_saw_it(tmp_path, monkeypatch):
+    # sol r10: the samples read first returns a poll at 270.000 s and a later read of the same look returns at 300.000 s
+    with pytest.raises(pytest.skip.Exception) as skipped:
+        _live_row(tmp_path, monkeypatch, first_poll_ms=270_000, stop_at=270_000, last_read_to_ms=300_000)
+    assert "the last poll first seen 30.050 s before" in str(skipped.value), str(skipped.value)
+
+
+def test_no_skip_rests_on_a_read_older_than_the_limit_wherever_the_faults_and_the_looks_fall(tmp_path, monkeypatch):
+    """Exact oracle over the simulated driver's own event times. A skip comes from a look that started at or after the limit, at which
+    start none of the faults (ended, second poll, second row, feed still for SLOW_HOST_STILL) had happened, and its ages are exact."""
+    limit, budget = SLOW_HOST_LIMIT * 1000, SLOW_HOST_STILL * 1000
+    skips = []
+
+    def check(**driver):
+        clock = _Clock(driver.pop("stop_at", None))
+        fake = _SlowDriver(tmp_path / uuid.uuid4().hex[:8], clock, **driver)
+        monkeypatch.setattr(sys.modules[__name__], "time", clock)
+        finding, told = _await_second_row(fake, fake)
+        start, stops = fake.looks[-1], fake.feed_stops_ms
+        still = 0 if stops is None else max(0, start - stops)
+        if finding == "feed-still":
+            assert still >= budget, (driver, told)
+        if finding != "host-too-slow":
+            return
+        skips.append(driver)
+        assert start >= limit, (driver, start, told)
+        for event in (fake.ends_ms, fake.polls_ms, fake.second_ms):
+            assert event is None or event > start, (driver, start, told)
+        assert still < budget, (driver, start, told)
+        age = "no poll seen" if fake.first_seen is None else f"the last poll first seen {max(0, start - fake.first_seen) / 1000:.3f} s before"
+        assert told.endswith(f"the feed last moved {still / 1000:.3f} s before, {age}"), (driver, start, told)
+        assert f" seen in {start / 1000:.3f} s, " in told, (driver, start, told)
+
+    stops = (None, 0, 269_999, 270_000, 270_050, 285_000, 299_999, 300_001, 330_000)
+    ends = (None, 60_000, 299_999, 300_000, 300_001, 300_011, 400_000)
+    polls = (None, 5_000, 299_999, 300_001, 400_000)
+    for look in (5_000, 40_000, 400_000):     # every fault against every other one, with long looks
+        for stop in stops:
+            for end in ends:
+                for every in polls:
+                    check(look_ms=look, feed_stops_ms=stop, ends_ms=end, polls_ms=every)
+    for straddle in ({}, {"stop_at": 299_990, "last_read_to_ms": 300_010}):     # one fault each, with looks of the loop's own 0.05 s
+        for fault in [{"feed_stops_ms": s} for s in stops] + [{"ends_ms": e} for e in ends] + [{"polls_ms": p} for p in polls]:
+            check(**fault, **straddle)
+    for first in (0, 270_000, 299_950):     # the first poll against the read after it
+        for to in (300_000, 300_010, 330_000):
+            check(first_poll_ms=first, stop_at=first or 299_950, last_read_to_ms=to)
+    assert len(skips) > 50, len(skips)     # the oracle really judged skips
+
+
+@pytest.mark.parametrize("step", [0.05, 0.3, 0.7, 2.0])
+def test_a_wait_sees_what_happened_before_its_deadline(monkeypatch, step):
+    for event_ms in range(0, 1_001, 25):
+        clock = _Clock()
+        monkeypatch.setattr(sys.modules[__name__], "time", clock)
+        assert _wait(lambda: clock.ms >= event_ms, 1.0, step), (step, event_ms)
+        assert clock.ms < 1_000 + 2 * step * 1000, (step, event_ms, clock.ms)
+    clock = _Clock()
+    monkeypatch.setattr(sys.modules[__name__], "time", clock)
+    assert _wait(lambda: False, 1.0, step) is None and 1_000 <= clock.ms < 1_000 + step * 1000 + 1, (step, clock.ms)
+
+
+def test_an_attempts_line_that_holds_a_field_twice_is_refused_by_its_name():
+    good = _attempt(0, 0.010)
+    line = json.dumps(good)
+    assert _attempt_lines(line + "\n") == [good]
+    for name, value in good.items():
+        other = json.dumps({name: value if value is None else 125999999.9 if name.endswith("Ticks") else "x"})[1:-1]
+        for text in ("{" + other + ", " + line[1:], line[:-1] + ", " + other + "}"):     # before the real one and after it
+            with pytest.raises(AssertionError, match=f"stands twice in one attempts line: {name}"):
+                _attempt_lines(text + "\n")
 
 
 def _assert_slow_host(rows, samples, attempts):
@@ -1942,9 +2047,17 @@ def _switch_attempts(path: Path) -> list:
     return _attempt_lines(path.read_bytes().decode("ascii"))
 
 
+def _one_of_each(pairs):
+    """A JSON object's fields; a name that stands twice is refused (json.loads would keep the last one without a word)."""
+    names = [name for name, _ in pairs]
+    twice = sorted({name for name in names if names.count(name) > 1})
+    assert not twice, f"a field stands twice in one attempts line: {', '.join(twice)}"
+    return dict(pairs)
+
+
 def _attempt_lines(text: str) -> list:
     assert re.fullmatch(r"(\{[ -~]*\}\n)+", text), ("not the attempts writer's lines", text)
-    attempts = [json.loads(line) for line in text[:-1].split("\n")]
+    attempts = [json.loads(line, object_pairs_hook=_one_of_each) for line in text[:-1].split("\n")]
     for attempt in attempts:
         _whole_ticks(attempt, "chose"), _whole_ticks(attempt, "due")
     return attempts
