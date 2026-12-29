@@ -75,6 +75,10 @@ inline const std::vector<Case> &hue()
         { "no-semicolon-at-the-end", "0;0;0.5;0.3;1;0", "0;0;0.5;0.3;1;0;", false },
         /* adversary r1 A1: the spline of the gradation needs growing x values, the hue interpolation does not */
         { "x-that-does-not-grow", "0;0.25;1;0.5;32;0;32;0;", "0;0.25;1;0.5;32;0;32;0;", false },
+        /* sol r3: a reader takes a blank behind the last ';' as one more point (0,0), and such a curve was always drawn so */
+        { "blank-at-the-end", "0;0.1;0.5;0.25; ", "0;0.1;0.5;0.25;0;0;", false },
+        { "tab-at-the-end", "0;0.1;0.5;0.25;\t", "0;0.1;0.5;0.25;0;0;", false },
+        { "one-point-and-a-blank", "0;0.1; ", "0;0.1;0;0;", false },
         { "empty", "", nullptr, false },
         { "white-space", " \t\n ", nullptr, false },
         { "question-mark", "?", nullptr, false },
@@ -109,11 +113,13 @@ inline QVector<QPointF> defaultGradationPoints(int channel)
     return points(QString::fromLatin1(kDefaultGradation).section(QLatin1Char('?'), channel, channel));
 }
 
-/* The calls the gradation widget makes into the engine when it puts the default curve in place of a text: each channel
- * first goes to the straight line, which needs no memory, then gets the default. The engine keeps its old table when it
- * finds no memory for a new one, so without the first four calls the curve of the clip before stays in the picture.
+/* The calls the gradation widget makes into the engine when it puts the default curve in place of a text, with the white
+ * line active: one install per channel, in the order of the paint. The engine keeps its old table when an install fails,
+ * so that channel then goes to the straight line, which needs no memory; else the curve of the clip before would stay in
+ * the picture. A straight line before an install, or after one that succeeds, is wrong: a render that runs at the same
+ * time reads it (sol r3). failing: bit n = the install of channel n fails.
  * gui_tests pins that the widget makes exactly these calls. pipeline_tests makes them on the real engine while each
- * allocation of an install fails, and compares the tables. The order of the last four is that of the paint. */
+ * allocation of an install fails, and compares the tables. */
 struct GradationCall
 {
     int channel;
@@ -122,12 +128,14 @@ struct GradationCall
     QVector<QPointF> points() const { return straightLine ? QVector<QPointF>() : defaultGradationPoints(channel); }
 };
 
-inline const std::vector<GradationCall> &defaultGradationCalls()
+inline std::vector<GradationCall> defaultGradationCalls(unsigned failing)
 {
-    static const std::vector<GradationCall> calls = {
-        { 0, true }, { 1, true }, { 2, true }, { 3, true },
-        { 3, false }, { 2, false }, { 1, false }, { 0, false },
-    };
+    std::vector<GradationCall> calls;
+    for( const int channel : { 3, 2, 1, 0 } )
+    {
+        calls.push_back({ channel, false });
+        if( failing & ( 1u << channel ) ) calls.push_back({ channel, true });
+    }
     return calls;
 }
 

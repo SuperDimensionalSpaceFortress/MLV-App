@@ -673,8 +673,10 @@ private slots:
     void curveText_hueWidgetIsNeverWithoutPoints();
     void curveText_theFlatHueCurveNeedsNoMemory();
     void curveText_aFailedDefaultGradationNeverKeepsTheOtherClip();
-    void curveText_theDefaultGradationGoesOverAStraightLine();
+    void curveText_aLoadedDefaultGradationNeverShowsAStraightLine();
+    void curveText_theStraightLineComesOnlyAfterAFailedInstall();
     void curveText_aUsableGradationKeepsTheLastGoodCurveOnAFailure();
+    void curveText_aUsableHueTextIsDrawnPointByPoint();
     void curveText_healthyTextsSurviveTheWidgets();
     void playerShortcutMap_tableIsTheStandardMap();
     void playerShortcutMap_uiActionsExist();
@@ -8226,30 +8228,63 @@ void GuiSmokeTest::curveText_aFailedDefaultGradationNeverKeepsTheOtherClip()
     QCOMPARE(kept.join(QLatin1Char(' ')), QString());
 }
 
-/* The exact calls behind the row above. The pipeline row makes the same list of calls on the real engine. */
-void GuiSmokeTest::curveText_theDefaultGradationGoesOverAStraightLine()
+/* sol r3: a render that runs at the same time reads the tables while the widget loads. So a load that succeeds, over a
+ * curve of another clip and over the default itself, makes the four installs of the default and no call with fewer than
+ * two points. The pipeline row makes the same list of calls on the real engine. */
+void GuiSmokeTest::curveText_aLoadedDefaultGradationNeverShowsAStraightLine()
 {
     const auto restore = qScopeGuard([]() { curve_engine_recorder::clear(); });
     const std::unique_ptr<processingObject_t> processing(new processingObject_t{});
-    const std::vector<curve_text_cases::GradationCall> &expected = curve_text_cases::defaultGradationCalls();
-    for( const curve_text_cases::Case &c : gradationTextsThatBecomeTheDefault() )
-    {
-        Curves widget;
-        widget.setProcessingObject(processing.get());
-        widget.setConfiguration(QString::fromLatin1(curve_text_cases::kOtherClipGradation));
-        curve_engine_recorder::clear();
-        widget.setConfiguration(curve_text_cases::text(c));
-        const auto &calls = curve_engine_recorder::gradationCalls;
-        QVERIFY2(calls.size() == int(expected.size()), c.name);
-        for( int i = 0; i < calls.size(); ++i )
+    const std::vector<curve_text_cases::GradationCall> expected = curve_text_cases::defaultGradationCalls(0);
+    for( const char *before : { curve_text_cases::kOtherClipGradation, curve_text_cases::kDefaultGradation } )
+        for( const curve_text_cases::Case &c : gradationTextsThatBecomeTheDefault() )
         {
-            QCOMPARE(calls.at(i).channel, expected[size_t(i)].channel);
-            QCOMPARE(calls.at(i).points, expected[size_t(i)].points());
+            Curves widget;
+            widget.setProcessingObject(processing.get());
+            widget.setConfiguration(QString::fromLatin1(before));
+            curve_engine_recorder::clear();
+            widget.setConfiguration(curve_text_cases::text(c));
+            const auto &calls = curve_engine_recorder::gradationCalls;
+            QVERIFY2(calls.size() == int(expected.size()), c.name);
+            for( int i = 0; i < calls.size(); ++i )
+            {
+                QCOMPARE(calls.at(i).channel, expected[size_t(i)].channel);
+                QCOMPARE(calls.at(i).points, expected[size_t(i)].points());
+            }
+        }
+}
+
+/* The other half: the installs of one channel, or of all four, are refused. Each refused install is followed by exactly
+ * one call without points, for that channel, and no other channel gets one. */
+void GuiSmokeTest::curveText_theStraightLineComesOnlyAfterAFailedInstall()
+{
+    const auto restore = qScopeGuard([]() { curve_engine_recorder::clear(); });
+    const std::unique_ptr<processingObject_t> processing(new processingObject_t{});
+    for( const unsigned failing : { 1u, 2u, 4u, 8u, 15u } )
+    {
+        const std::vector<curve_text_cases::GradationCall> expected = curve_text_cases::defaultGradationCalls(failing);
+        QCOMPARE(int(expected.size()), failing == 15u ? 8 : 5);
+        for( const curve_text_cases::Case &c : gradationTextsThatBecomeTheDefault() )
+        {
+            Curves widget;
+            widget.setProcessingObject(processing.get());
+            curve_engine_recorder::clear();
+            widget.setConfiguration(QString::fromLatin1(curve_text_cases::kOtherClipGradation));
+            curve_engine_recorder::clear();
+            curve_engine_recorder::failingGradation = failing;
+            widget.setConfiguration(curve_text_cases::text(c));
+            const auto &calls = curve_engine_recorder::gradationCalls;
+            QVERIFY2(calls.size() == int(expected.size()), c.name);
+            for( int i = 0; i < calls.size(); ++i )
+            {
+                QCOMPARE(calls.at(i).channel, expected[size_t(i)].channel);
+                QCOMPARE(calls.at(i).points, expected[size_t(i)].points());
+            }
         }
     }
 }
 
-/* Control: a usable text and an edit by hand install the curve once and clear nothing first, so a failure there keeps
+/* Control: a usable text and an edit by hand install the curve once and clear nothing, so a failure there keeps
  * the last good curve. (A line without points is a straight line by itself.) */
 void GuiSmokeTest::curveText_aUsableGradationKeepsTheLastGoodCurveOnAFailure()
 {
@@ -8298,6 +8333,67 @@ void GuiSmokeTest::curveText_aUsableGradationKeepsTheLastGoodCurveOnAFailure()
              curve_text_cases::points(clipA.section(QLatin1Char('?'), 0, 0)));
 }
 
+/* sol r3: the check of a hue text may only decide whether the text is damaged; it may not change the points of one that
+ * is not. Every text of up to four tokens and one of the ends below, against a statement of the old reading that shares
+ * no code with the reader: the tokens before the first '?' in pairs, where a missing token or one without a number is 0.
+ * Damaged = a token that is no finite number, or an x without a y. A blank behind the last ';' is neither: it is the
+ * point (0,0). A damaged text, and one with fewer than two points, gives the default curve. */
+void GuiSmokeTest::curveText_aUsableHueTextIsDrawnPointByPoint()
+{
+    const QStringList tokens = { QStringLiteral("0.5"), QStringLiteral(" 0.25"), QStringLiteral(" "), QString(), QStringLiteral("oops") };
+    const QStringList ends = { QString(), QStringLiteral(" "), QStringLiteral(";"), QStringLiteral("; "), QStringLiteral(";\t"),
+                               QStringLiteral("; ?0;1;"), QStringLiteral(";?") };
+    QStringList heads = { QString() };
+    for( int first = 0, length = 1; length <= 4; ++length )
+    {
+        const int last = heads.size();
+        for( ; first < last; ++first )
+            for( const QString &token : tokens )
+                heads << ( length == 1 ? token : heads.at(first) + QLatin1Char(';') + token );
+    }
+    QCOMPARE(int(heads.size()), 1 + 5 + 25 + 125 + 625);
+
+    QWidget parent;
+    HueVsDiagram widget(&parent);
+    int drawn = 0, drawnWithABlank = 0, defaults = 0;
+    for( const QString &head : heads )
+        for( const QString &end : ends )
+        {
+            const QString text = head + end;
+            const int mark = text.indexOf(QLatin1Char('?'));
+            QStringList line = ( mark < 0 ? text : text.left(mark) ).split(QLatin1Char(';'));
+            const bool blankAtTheEnd = !line.last().isEmpty() && line.last().trimmed().isEmpty();
+            if( line.last().trimmed().isEmpty() ) line.removeLast();
+            bool damaged = line.size() % 2 != 0;
+            QString points;
+            int count = 0;
+            for( int i = 0; i + 1 < line.size(); i += 2, ++count )
+            {
+                float value[2];
+                for( int j = 0; j < 2; ++j )
+                {
+                    bool number = false;
+                    value[j] = line.at(i + j).toFloat(&number);
+                    if( !number || !qIsFinite(value[j]) ) damaged = true;
+                }
+                points += QStringLiteral("%1;%2;").arg(value[0]).arg(value[1]);
+            }
+            if( blankAtTheEnd )
+            {
+                points += QStringLiteral("0;0;");
+                ++count;
+            }
+            const bool isDrawn = !damaged && count >= 2;
+            ++( isDrawn ? drawn : defaults );
+            if( isDrawn && blankAtTheEnd ) ++drawnWithABlank;
+            const QString expected = isDrawn ? points : QString::fromLatin1(curve_text_cases::kDefaultHue);
+            widget.setConfiguration(text);
+            QVERIFY2(widget.configuration() == expected,
+                     qPrintable(QStringLiteral("\"%1\" gives %2 instead of %3").arg(text, widget.configuration(), expected)));
+        }
+    QVERIFY(drawn > 0 && drawnWithABlank > 0 && defaults > 0);
+}
+
 /* Control: a healthy text is loaded as it is, and what the widget writes loads again without a change. */
 void GuiSmokeTest::curveText_healthyTextsSurviveTheWidgets()
 {
@@ -8325,7 +8421,7 @@ void GuiSmokeTest::curveText_healthyTextsSurviveTheWidgets()
         widget.setConfiguration(written);
         QCOMPARE(widget.configuration(), written);
     }
-    QCOMPARE(healthy, 11);
+    QCOMPARE(healthy, 14);
 }
 
 int main(int argc, char ** argv)

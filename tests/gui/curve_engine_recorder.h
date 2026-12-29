@@ -28,8 +28,9 @@ extern QVector<Call> gradationCalls;   // every call since the last clear(), in 
 /* true = the engine finds no memory: as in raw_processing.c, a call with two points or more then changes nothing, and a
  * call with fewer still resets the channel, because it allocates nothing. */
 extern bool outOfMemory;
+extern unsigned failingGradation;   // the same for some gradation channels only: bit n = channel n
 
-void clear();   // forgets every call and ends outOfMemory
+void clear();   // forgets every call and ends the two failures
 
 } // namespace curve_engine_recorder
 

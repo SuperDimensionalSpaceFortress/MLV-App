@@ -8,10 +8,12 @@ Channel gradation[4];
 Channel hue[4];
 QVector<Call> gradationCalls;
 bool outOfMemory = false;
+unsigned failingGradation = 0;
 
 void clear()
 {
     outOfMemory = false;
+    failingGradation = 0;
     gradationCalls.clear();
     for( Channel &channel : gradation ) channel = Channel();
     for( Channel &channel : hue ) channel = Channel();
@@ -39,6 +41,7 @@ extern "C" int processingSetGCurve(processingObject_t *, int num, float *pXin, f
 {
     using namespace curve_engine_recorder;
     gradationCalls.append({ channel, pointsOf(num, pXin, pYin) });
+    if( num >= 2 && ( failingGradation & ( 1u << channel ) ) ) return 1;
     return record(gradation, num, pXin, pYin, channel) ? 0 : 1;
 }
 

@@ -39,6 +39,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -1510,7 +1511,7 @@ TEST(ReceiptGradeEngine, TheFlatHueCurveIsSentWithoutPoints)
         }
     }
     ASSERT_EQ(5, flat);
-    ASSERT_EQ(4, curved);
+    ASSERT_EQ(7, curved);
     ASSERT_EQ(std::string(), wrong);
 }
 
@@ -1558,23 +1559,27 @@ struct Failure
     int ordinal;
 };
 
-/* The calls of the gradation widget, where each install of a curve runs into the failure. */
-void makeTheCalls(processingObject_t *p, const std::vector<curve_text_cases::GradationCall> &calls, const Failure &failure)
+/* The calls of the gradation widget, where each install into a failing channel (bit n = channel n) runs into the failure.
+ * The straight line is made under the same failure: it asks for no memory at all. */
+void makeTheCalls(processingObject_t *p, const std::vector<curve_text_cases::GradationCall> &calls, const Failure &failure,
+                  unsigned failing)
 {
     for( const curve_text_cases::GradationCall &call : calls )
     {
         NativePoints n(call.points());
         const int count = static_cast<int>(n.xs.size());
         const uint8_t channel = static_cast<uint8_t>(call.channel);
+        const bool channelFails = ( failing & ( 1u << call.channel ) ) != 0;
         int answer = 0;
         bool refused = false;
         {
-            curve_engine_faults::MemoryRefusal refusal(failure.kind, failure.ordinal, kGradationScratch);
+            std::optional<curve_engine_faults::MemoryRefusal> refusal;
+            if( channelFails ) refusal.emplace(failure.kind, failure.ordinal, kGradationScratch);
             answer = processingSetGCurve(p, count, n.xs.data(), n.ys.data(), channel);
-            refused = refusal.refused();
+            refused = refusal && refusal->refused();
         }
-        ASSERT_EQ(!call.straightLine, refused);           // the straight line asks for no memory at all
-        ASSERT_EQ(call.straightLine ? 0 : 1, answer);
+        ASSERT_EQ(channelFails && !call.straightLine, refused);
+        ASSERT_EQ(channelFails && !call.straightLine ? 1 : 0, answer);
     }
 }
 
@@ -1603,9 +1608,10 @@ std::vector<Failure> everyFailureOfAnInstall()
 } // namespace
 
 /* sol r2 blocker: clip B has a gradation text without a usable curve, and the install of the default curve fails. The
- * engine then keeps the table it has (another caller relies on that), so the widget goes to the straight line first.
- * This makes the widget's own list of calls (curve_text_cases.h; gui_tests pins it) on the real engine, with each
- * failure an install can have, in all four channels. The last check is what the picture kept before that repair. */
+ * engine then keeps the table it has (another caller relies on that), so the widget sends that channel to the straight
+ * line after it. This makes the widget's own list of calls (curve_text_cases.h; gui_tests pins it) on the real engine,
+ * with each failure an install can have, in one channel at a time and in all four. A channel that does not fail holds the
+ * default curve. The last check is what the picture kept before that repair. */
 TEST(ReceiptGradeEngine, AFailedDefaultGradationLeavesTheStraightLine)
 {
     using namespace curve_text_cases;
@@ -1613,9 +1619,13 @@ TEST(ReceiptGradeEngine, AFailedDefaultGradationLeavesTheStraightLine)
     ASSERT_TRUE(failures.size() > 2);
 
     std::vector<GradationCall> onlyTheInstalls;
-    for( const GradationCall &call : defaultGradationCalls() )
+    for( const GradationCall &call : defaultGradationCalls(15) )
         if( !call.straightLine ) onlyTheInstalls.push_back(call);
     ASSERT_EQ(4, (int)onlyTheInstalls.size());
+    NativeProcessing fresh;
+    for( int channel = 0; channel < 4; channel++ )
+        ASSERT_EQ(0, installGradation(fresh.p, channel, defaultGradationPoints(channel)));
+    const CurveTables theDefault = curveTables(fresh.p);
 
     NativeProcessing native;
     openTheOtherClip(native.p);
@@ -1627,23 +1637,28 @@ TEST(ReceiptGradeEngine, AFailedDefaultGradationLeavesTheStraightLine)
     std::string wrong;
     for( const Failure &failure : failures )
     {
-        openTheOtherClip(native.p);
-        makeTheCalls(native.p, defaultGradationCalls(), failure);
-        const CurveTables after = curveTables(native.p);
-        for( int channel = 0; channel < 4; channel++ )
-            if( after.gradation[channel] != straight ) wrong += failure.name + ":" + std::to_string(channel) + "; ";
+        for( const unsigned failing : { 1u, 2u, 4u, 8u, 15u } )
+        {
+            openTheOtherClip(native.p);
+            makeTheCalls(native.p, defaultGradationCalls(failing), failure, failing);
+            const CurveTables after = curveTables(native.p);
+            for( int channel = 0; channel < 4; channel++ )
+                if( after.gradation[channel] != ( failing & ( 1u << channel ) ? straight : theDefault.gradation[channel] ) )
+                    wrong += failure.name + ":" + std::to_string(failing) + ":" + std::to_string(channel) + "; ";
+        }
 
         openTheOtherClip(native.p);
-        makeTheCalls(native.p, onlyTheInstalls, failure);
+        makeTheCalls(native.p, onlyTheInstalls, failure, 15);
         ASSERT_TRUE(sameGradation(curveTables(native.p), otherClip));
     }
     ASSERT_EQ(std::string(), wrong);
 }
 
-/* Control: with no failure the straight line leaves no trace. The tables are byte for byte those of the default curve
- * installed alone, on a new processing object and over the curve of the other clip. The straight line that a failure
- * leaves is close to them: at most 6 of 65535 codes away, at the dark end, and 1 code elsewhere. */
-TEST(ReceiptGradeEngine, TheDefaultGradationOverTheStraightLineIsTheDefaultGradation)
+/* sol r3: with no failure the widget's calls never put the straight line into a table, where a render that runs at the
+ * same time would read it. Over the default itself no table changes at any call: entry 0 stays 6, never 0. Over the
+ * curve of the other clip the tables are byte for byte those of the default installed alone. The straight line that a
+ * failure leaves is close to them: at most 6 of 65535 codes away, at the dark end, and 1 code elsewhere. */
+TEST(ReceiptGradeEngine, ALoadedDefaultGradationNeverPassesTheStraightLine)
 {
     using namespace curve_text_cases;
     NativeProcessing alone, widget;
@@ -1652,9 +1667,15 @@ TEST(ReceiptGradeEngine, TheDefaultGradationOverTheStraightLineIsTheDefaultGrada
     const CurveTables expectedTables = curveTables(alone.p);
 
     openTheOtherClip(widget.p);
-    for( const GradationCall &call : defaultGradationCalls() )
+    for( const GradationCall &call : defaultGradationCalls(0) )
         ASSERT_EQ(0, installGradation(widget.p, call.channel, call.points()));
     ASSERT_TRUE(sameGradation(curveTables(widget.p), expectedTables));
+    for( const GradationCall &call : defaultGradationCalls(0) )
+    {
+        ASSERT_EQ(0, installGradation(widget.p, call.channel, call.points()));
+        ASSERT_TRUE(sameGradation(curveTables(widget.p), expectedTables));
+    }
+    for( int channel = 0; channel < 4; channel++ ) ASSERT_EQ(6, (int)expectedTables.gradation[channel][0]);
 
     openTheOtherClip(alone.p);
     for( int channel = 0; channel < 4; channel++ )
@@ -1702,6 +1723,60 @@ TEST(ReceiptGradeEngine, AFailedFlatHueCurveLeavesNoCurve)
         }
 }
 #endif // _WIN32
+
+/* The hue widget sends its reset before the flat default. That is no state of its own: over an earlier curve the reset
+ * and the flat default give the same table and the same used flag in each channel, so a render that runs in between
+ * reads what it reads after the load. */
+TEST(ReceiptGradeEngine, TheHueResetIsTheFlatDefault)
+{
+    using namespace curve_text_cases;
+    const auto send = []( processingObject_t *p, const QVector<QPointF> &points, int channel ) {
+        std::vector<float> xs, ys;
+        for( const QPointF &point : points )
+        {
+            xs.push_back(static_cast<float>(point.x()));
+            ys.push_back(static_cast<float>(point.y()));
+        }
+        processingSetHueVsCurves(p, static_cast<int>(xs.size()), xs.data(), ys.data(), static_cast<uint8_t>(channel));
+    };
+    processingObject_t *p = initProcessingObject();
+    for( int channel = 0; channel < 4; channel++ )
+    {
+        send(p, points(QString::fromLatin1(kOtherClipHue)), channel);
+        const CurveTables other = curveTables(p);
+        send(p, points(QString::fromLatin1(kDefaultHue)), channel);
+        const CurveTables flat = curveTables(p);
+        send(p, points(QString::fromLatin1(kOtherClipHue)), channel);
+        send(p, QVector<QPointF>(), channel);
+        const CurveTables reset = curveTables(p);
+        ASSERT_FALSE(sameHue(other, flat, channel));
+        ASSERT_TRUE(sameHue(reset, flat, channel));
+    }
+    freeProcessingObject(p);
+}
+
+/* sol r3: the check of a hue text took the blank off the end of a usable one, and with it the point (0,0) that the
+ * readers always took from it. At entry 27000 of the table (x = 0.75, half way from the second point back to that one)
+ * the curve is 0.125; without the point it is 0.175. */
+TEST(ReceiptGradeEngine, ABlankAtTheEndOfAHueCurveIsStillItsLastPoint)
+{
+    for( const char *text : { "0;0.1;0.5;0.25; ", "0;0.1;0.5;0.25;\t" } )
+    {
+        MlvPipelineFixture f;
+        ASSERT_TRUE(openGraded(&f));
+        f.receipt().setTransferFunction(QStringLiteral("x"));
+        const QString hue = QString::fromLatin1(text);
+        const QString hues[4] = { hue, hue, hue, hue };
+        const ReceiptGradeResult r = gradeCurves(f, QString::fromLatin1(curve_text_cases::kDefaultGradation), hues);
+        ASSERT_TRUE(!hasTokenPrefix(r, QStringLiteral("hue-curve")));
+        const CurveTables tables = curveTables(f.processing());
+        for( int channel = 0; channel < 4; channel++ )
+        {
+            ASSERT_NEAR(0.125, tables.hue[channel][27000], 1e-5);
+            ASSERT_EQ(1, tables.hueUsed[channel]);
+        }
+    }
+}
 
 namespace {
 /* An independent statement of when raw_processing.c's compile_ternary returns its error sentinel (char*)1, which
