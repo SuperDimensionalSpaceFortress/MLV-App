@@ -10,6 +10,7 @@ um-ssh.ps1 for the repo root: each case copies the script into <tmp>\\root\\tool
 $PSScriptRoot-derived repo root is <tmp>\\root and the real repo's .claude-state is never read or written. The key
 files are placeholders written by the test, never real keys.
 """
+import json
 import os
 import shutil
 import subprocess
@@ -1086,9 +1087,9 @@ $nt = [System.Threading.Tasks.Task]::Run($newer.Write)
         # RED side: each mutant breaks the protocol in one place and must be seen, so the check is not vacuous.
         source = UM_SSH.read_text(encoding="ascii")
         for name, old, new in (("the open truncates the receipt itself",
-                                "@($newName,\n        $X::Constant([System.IO.FileMode]::CreateNew)",
+                                "@($stageName,\n        $X::Constant([System.IO.FileMode]::Create)",
                                 "@($receiptName,\n        $X::Constant([System.IO.FileMode]::Create)"),
-                               ("the write ignores the claim", "$X::IfThen($claim, $place)", "$place"),
+                               ("the write ignores the claim", "$X::IfThen($claim, $publish)", "$publish"),
                                ("the abandon never wins", "$X::Constant(2), $X::Constant(0)", "$X::Constant(2), $X::Constant(5)")):
             with self.subTest(mutant=name):
                 self.assertEqual(source.count(old), 1, "mutant site moved: " + old)
@@ -1908,12 +1909,12 @@ foreach ($s in 0, 1000, 1900, 2000, 2100) { foreach ($c in 0, 50, 100, 200, 1000
                     folder, receipt = self._receipt_folder(older)
                     inner = (
                         "& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath '%s'; $rc = $LASTEXITCODE; "
-                        "function New-Files { @(Get-ChildItem -LiteralPath '%s' -Filter 'um-ssh-*.tmp').Count }; "
+                        "function New-Files { @(Get-ChildItem -LiteralPath '%s' -Filter '*.um-ssh-tmp').Count }; "
                         "function Show-Name([string]$Tag) { $f = '%s'; if (Test-Path -LiteralPath $f) { $Tag + '|' + [System.IO.File]::ReadAllText($f) } else { $Tag + '|ABSENT' } }; "
-                        "$end = [DateTime]::UtcNow.AddSeconds(30); while ((New-Files) -eq 0 -and [DateTime]::UtcNow -lt $end) { Start-Sleep -Milliseconds 50 }; "
-                        "'NEW|' + (New-Files); Show-Name 'HALF'; "
-                        "$end = [DateTime]::UtcNow.AddSeconds(30); while ((New-Files) -ne 0 -and [DateTime]::UtcNow -lt $end) { Start-Sleep -Milliseconds 50 }; "
-                        "'NEW|' + (New-Files); Show-Name 'AFTER'; exit $rc") % (
+                        "$end = [DateTime]::UtcNow.AddSeconds(30); while (($n = New-Files) -eq 0 -and [DateTime]::UtcNow -lt $end) { Start-Sleep -Milliseconds 50 }; "
+                        "'NEW|' + $n; Show-Name 'HALF'; "
+                        "$end = [DateTime]::UtcNow.AddSeconds(30); while (($n = New-Files) -ne 0 -and [DateTime]::UtcNow -lt $end) { Start-Sleep -Milliseconds 50 }; "
+                        "'NEW|' + $n; Show-Name 'AFTER'; exit $rc") % (
                         str(self.script).replace("'", "''"), str(self._hung_ssh()).replace("'", "''"),
                         str(self.explicit_key).replace("'", "''"), str(receipt).replace("'", "''"),
                         str(folder).replace("'", "''"), str(receipt).replace("'", "''"))
@@ -1948,8 +1949,58 @@ foreach ($s in 0, 1000, 1900, 2000, 2100) { foreach ($c in 0, 50, 100, 200, 1000
                 self.assertIn("timeout receipt not written", text)
                 abandoned = "timeout receipt not written within" in text
                 others = [p.name for p in folder.iterdir() if p.name != receipt.name
-                          and not (abandoned and p.name.startswith("um-ssh-") and p.name.endswith(".tmp"))]
+                          and not (abandoned and p.name == receipt.name + ".um-ssh-tmp")]
                 self.assertEqual(others, [], text)
+
+    def test_R12_an_older_writer_held_after_its_claim_never_replaces_a_newer_receipt(self):
+        """Call 1 is held between its claim and the move (seam receipt-place) in a long-lived host, and call 2 runs
+        meanwhile. Call 2 cannot take the one new-file name, so it says its record was not written; it never reports a
+        record that call 1 then replaces. Call 1's whole record lands, and no other file is left."""
+        self._place(self.explicit_key)
+        for label, shell in self._shells():
+            with self.subTest(shell=label):
+                folder, receipt = self._receipt_folder(False)
+                call = "& '%s' -Command x -SshPath '%s' -TimeoutSeconds %%d -KeyPath '%s' -ReceiptPath '%s'" % (
+                    str(self.script).replace("'", "''"), str(self._hung_ssh()).replace("'", "''"),
+                    str(self.explicit_key).replace("'", "''"), str(receipt).replace("'", "''"))
+                inner = ("$env:MLV_UM_SSH_TEST_STALL = 'receipt-place=20000'; " + (call % 2) + "; "
+                         "$env:MLV_UM_SSH_TEST_STALL = $null; " + (call % 3) + "; "
+                         "$end = [DateTime]::UtcNow.AddSeconds(60); "
+                         "while (@(Get-ChildItem -LiteralPath '%s' -Filter '*.um-ssh-tmp').Count -ne 0 -and [DateTime]::UtcNow -lt $end) "
+                         "{ Start-Sleep -Milliseconds 100 }; exit 0") % str(folder).replace("'", "''")
+                rc, out, text, _ = self._run_inner(inner, shell=shell)
+                self.assertEqual(rc, 0, text)
+                self.assertIn("a late write may still land", text)
+                self.assertIn("timeout receipt not written: ", text, "call 2 did not report its failed write\n" + text)
+                self.assertIn('"timeoutSeconds":', receipt.read_text(encoding="ascii"), text)
+                self.assertEqual(json.loads(receipt.read_text(encoding="ascii"))["timeoutSeconds"], 2, text)
+                self.assertEqual([p.name for p in folder.iterdir()], [receipt.name], text)
+
+    def test_R12_calls_that_end_half_way_leave_at_most_one_new_file(self):
+        """Every call that ends before its writer is done left one more file beside the receipt. There is one new-file
+        name per receipt: three such calls leave at most that one file, and the next call reuses it and removes it."""
+        self._place(self.explicit_key)
+        folder, receipt = self._receipt_folder(True)
+        inner = self._receipt_inner(receipt, 2)
+        for _ in range(3):
+            rc, out, text, _ = self._run_inner(inner, {"MLV_UM_SSH_TEST_STALL": "receipt-write=60000"})
+            self.assertEqual(rc, 124, text)
+        left = sorted(p.name for p in folder.iterdir() if p.name != receipt.name)
+        self.assertIn(left, ([], [receipt.name + ".um-ssh-tmp"]), text)
+        rc, out, text, _ = self._run_inner(inner)
+        self.assertEqual(rc, 124, text)
+        self.assertEqual([p.name for p in folder.iterdir()], [receipt.name], text)
+        self.assertIn('"outcome"', receipt.read_text(encoding="ascii"), self._receipt_seen(receipt, rc, text))
+
+    def test_R12_the_move_into_place_is_one_rename_on_both_hosts(self):
+        """File.Replace on Windows PowerShell 5.1 needed an Exists check first (a receipt moved away in between failed
+        the write) and, with no backup name, a half-way failure (ERROR_UNABLE_TO_MOVE_REPLACEMENT) could lose both
+        files. Neither can be injected, so this is a source pin: the writer asks for no Replace and no Exists."""
+        source = UM_SSH.read_text(encoding="ascii")
+        body = source[source.index("function New-UmSshReceiptJob"):source.index("function ConvertTo-UmSshFileUri")]
+        self.assertNotIn("GetMethod('Replace'", body)
+        self.assertNotIn("GetMethod('Exists'", body)
+        self.assertIn("'MoveFileExW'", body)
 
     def test_H3_a_test_net_receipt_or_temp_share_cannot_hold_exit_124(self):
         """The same two sites with real unreachable input (TEST-NET-1, RFC 5737; no host answers, no real share):
