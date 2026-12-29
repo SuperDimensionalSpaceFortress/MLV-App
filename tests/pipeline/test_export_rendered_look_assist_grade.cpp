@@ -779,11 +779,34 @@ struct ExportCancel
 };
 ExportCancel g_exportCancel;
 
+// r9: an export that nobody stops. The test installs no budget of its own, because any budget turns raw prefetch off. The
+// clip's prefetch counters are read where the analysis logs its result, and again after a control read that the export's
+// own thread makes when the analysis has returned.
+struct HealthyExport
+{
+    mlvObject_t *video = nullptr;   // the export's clip, while it is open
+    bool idleAtStart = false, idleAfterAnalysis = false, idleAfterControl = false;
+    int controlResult = -1;
+    uint64_t analysisReads = 0;                  // decodes that the clip object's readers made in the analysis
+    mlvRawUint16PrefetchStats_t analysis = {};   // from the open clip, with an idle and empty ring, to the applied line
+    mlvRawUint16PrefetchStats_t control = {};    // the control read alone
+};
+HealthyExport *g_healthyExport = nullptr;
+
 void ignoreSignal( int ) {}
 
 void onRenderedClipOpen( mlvObject_t *video, int framesDone )
 {
     if( framesDone != -2 ) return;
+    if( g_healthyExport )
+    {
+        // Opening the clip reads frames through prefetch (its cache threads). The test ends that before the count begins;
+        // the export itself does not.
+        g_healthyExport->video = video;
+        mlvCancelPreviewPrefetch( video );
+        g_healthyExport->idleAtStart = mlvWaitForRawUint16PrefetchIdleForTesting( video, 10000 ) != 0;
+        mlvResetRawUint16PrefetchStats( video );
+    }
     g_exportCancel.frames = getMlvFrames( video );
     if( video->filenum == 1 ) g_exportCancel.file = video->file[0];
     if( g_exportCancel.loseEveryFrame )
@@ -800,7 +823,26 @@ void onRenderedClipOpen( mlvObject_t *video, int framesDone )
 
 void onExportLine( const QString &line )
 {
-    if( line.contains( QLatin1String( "LOOK_ASSIST applied " ) ) ) g_exportCancel.analysisEnded = true;
+    const bool applied = line.contains( QLatin1String( "LOOK_ASSIST applied " ) );
+    if( applied ) g_exportCancel.analysisEnded = true;
+    if( !g_healthyExport || !g_healthyExport->video ) return;
+    HealthyExport &h = *g_healthyExport;
+    if( applied )
+    {
+        h.idleAfterAnalysis = mlvWaitForRawUint16PrefetchIdleForTesting( h.video, 10000 ) != 0;
+        getMlvRawUint16PrefetchStats( h.video, &h.analysis );
+        for( uint64_t frame = 0; frame < g_exportCancel.frames; ++frame )
+            h.analysisReads += mlvRawUint16DecodeCountForTesting( frame );
+    }
+    else if( line.contains( QLatin1String( "RENDER_LOOK applied=true" ) ) )
+    {
+        // The runner logs this line after the analysis has returned, on the same thread and for the same clip.
+        std::vector<uint16_t> pixels( static_cast<size_t>( getMlvWidth( h.video ) ) * getMlvHeight( h.video ) );
+        mlvResetRawUint16PrefetchStats( h.video );
+        h.controlResult = getMlvRawFrameUint16( h.video, 0, pixels.data() );
+        h.idleAfterControl = mlvWaitForRawUint16PrefetchIdleForTesting( h.video, 10000 ) != 0;
+        getMlvRawUint16PrefetchStats( h.video, &h.control );
+    }
 }
 
 // Every frame read asks its thread's analysis budget between its steps. This one never stops a read itself.
@@ -841,7 +883,7 @@ struct ExportRun
     int count( const char *text ) const { return static_cast<int>( log.count( QLatin1String( text ) ) ); }
 };
 
-ExportRun runRenderedExport( const ExportCancel &cancel, bool dynamic, int cutOut )
+ExportRun runRenderedExport( const ExportCancel &cancel, bool dynamic, int cutOut, HealthyExport *healthy = nullptr )
 {
     ExportRun run;
     QTemporaryDir dir;
@@ -874,13 +916,17 @@ ExportRun runRenderedExport( const ExportCancel &cancel, bool dynamic, int cutOu
     BatchLogger::init( logPath );
     BatchLogger::setProgressSink( &onExportLine, nullptr );
     g_exportCancel = cancel;
+    g_healthyExport = healthy;
     BatchRunner::setExportLoopMlvMutatorForTests( &onRenderedClipOpen );
     void ( *const handlerBefore )( int ) = std::signal( SIGINT, ignoreSignal );
     {
-        const ReceiptApplier::AnalysisIoScope io( pollExport );
+        // An empty check installs nothing: a healthy export has only the budget that the runner gives the analysis.
+        const ReceiptApplier::AnalysisIoScope io( healthy ? std::function<bool()>() : std::function<bool()>( pollExport ) );
         g_exportCancel.outerBudget = &io;
         run.exitCode = BatchRunner::run( clip, dir.filePath( QStringLiteral( "out" ) ) );
     }
+    g_healthyExport = nullptr;
+    if( healthy ) healthy->video = nullptr;   // the export has freed it
     if( handlerBefore != SIG_ERR ) std::signal( SIGINT, handlerBefore );
     BatchRunner::setExportLoopMlvMutatorForTests( nullptr );
     BatchLogger::setProgressSink( nullptr, nullptr );
@@ -1002,6 +1048,32 @@ TEST(ExportRenderedLookAssistGrade, AStopBetweenTheCheckAndTheThumbnailReadsNoth
         ASSERT_FALSE( solve.log.contains( QLatin1String( "LOOK_ASSIST skipped" ) ) );
         ASSERT_FALSE( solve.log.contains( QLatin1String( "anchor_frame" ) ) );
     }
+}
+
+// r9, sol r6 blocker: the stop check of the analysis turns raw prefetch off, also when nobody stops the export. So the
+// analysis itself asks for no prefetch. This row proves that and no more; it counts requests and worker decodes.
+// Not proven: opening the clip starts a prefetch of its own, and nothing in the export cancels it. The row cancels it and
+// waits for an idle ring before it counts. In a real export such a worker could still put the header of another frame into
+// the clip when the analysis begins (read from the code, not measured). That each frame is corrected with its own header,
+// in the export and in the player, belongs to card LJ92-PREFETCH-SHARED-VIDF-HEADER-RACE-1.
+TEST(ExportRenderedLookAssistGrade, TheAnalysisOfAHealthyExportAsksForNoRawPrefetch)
+{
+    HealthyExport healthy;
+    const ExportRun run = runRenderedExport( ExportCancel(), false, 1, &healthy );
+    ASSERT_EQ( 1, run.count( "LOOK_ASSIST applied frame=0 " ) );
+    ASSERT_EQ( 1, run.count( "RENDER_LOOK applied=true" ) );
+    ASSERT_EQ( 0, run.count( "RENDER_CANCELLED" ) );
+    ASSERT_TRUE( healthy.idleAtStart );
+    // The control: the same clip, thread and counters, outside the analysis. Without it the zeros below would say nothing.
+    ASSERT_EQ( 0, healthy.controlResult );
+    ASSERT_TRUE( healthy.idleAfterControl );
+    ASSERT_EQ( static_cast<uint64_t>( 1 ), healthy.control.admitted_requests );
+    ASSERT_TRUE( healthy.control.worker_decodes >= 1 );
+
+    ASSERT_TRUE( healthy.analysisReads >= 1 );
+    ASSERT_TRUE( healthy.idleAfterAnalysis );
+    ASSERT_EQ( static_cast<uint64_t>( 0 ), healthy.analysis.admitted_requests );
+    ASSERT_EQ( static_cast<uint64_t>( 0 ), healthy.analysis.worker_decodes );
 }
 
 // The same flag now reaches the rest of the analysis. A cancel at any stage of it grades nothing and logs no verdict that
