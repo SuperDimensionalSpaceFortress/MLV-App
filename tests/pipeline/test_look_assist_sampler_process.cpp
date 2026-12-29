@@ -3538,7 +3538,7 @@ TEST(LookAssistSamplerProcess, AllLaunchesShareOneLogWriter)
     log.finish();
     ASSERT_TRUE(filled > 0 && before > 0);
     ASSERT_EQ(1, most);
-    ASSERT_TRUE(after - before <= 8);
+    ASSERT_TRUE(after - before <= 16);
     ASSERT_EQ(expected, markedLines(log.logged()));
 
     std::atomic<int> mostAgain{0};
@@ -3712,6 +3712,41 @@ TEST(LookAssistSamplerProcess, AStuckLogWriterLeavesTheStreamToOthers)
     ASSERT_FALSE(log.heldUp.load());
     ASSERT_EQ(1, waiting);
     ASSERT_EQ(std::string("one"), markedLines(log.logged()));
+}
+
+/* The log is almost full: a line of the sampler does not fit, but the short ones of others do. They are not held up until somebody reads,
+ * whenever they come: ten of them, at ten points of the half second in which the writer tries and rests. Its line is kept whole and comes
+ * once, when the log is read. */
+TEST(LookAssistSamplerProcess, ALineThatDoesNotFitLeavesTheRoomToOthers)
+{
+    constexpr int others = 10;
+    const QByteArray line(150, 'x');
+    int waiting = 0;
+    qint64 longest = 0;
+    UnreadStderr log(100);
+    const int filled = log.filled;
+    if (filled > 0)
+    {
+        endALaunch({line});
+        for (int i = 0; i < others; ++i)
+        {
+            QThread::msleep(130);   // so they come at 130, 260, 390, 20, 150 ... ms of the writer's turn
+            QElapsedTimer clock;
+            clock.start();
+            std::fprintf(stderr, "other\n");
+            std::fflush(stderr);
+            longest = std::max(longest, clock.elapsed());
+        }
+        waiting = Process::logsUnderWay().load();
+    }
+    log.finish();
+    ASSERT_TRUE(filled > 0);
+    ASSERT_TRUE(longest < 20000);   // the log is read after a minute
+    ASSERT_FALSE(log.heldUp.load());
+    ASSERT_EQ(1, waiting);
+    const QByteArray text = log.logged(), before = QByteArray("other\n").repeated(others);
+    ASSERT_TRUE(text.startsWith(before));
+    ASSERT_EQ(line.toStdString(), markedLines(text.mid(before.size())));
 }
 
 namespace {

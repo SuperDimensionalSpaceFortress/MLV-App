@@ -233,6 +233,8 @@ private:
      * there only while there is something to write. What cannot be kept or written is lost and counted: when maxLogLines wait already, when
      * there is no memory or no thread for it, or when stderr does not take it. The count is told after the lines that were kept, and again
      * with a later launch when stderr does not take the count. A player that ends before leaves the rest out.
+     * A write that waits has the descriptor of stderr, so another part of the player that prints would wait as well, also where its own
+     * text still fits. So no write waits for long (Patience): it is given up, and the same line is tried again after a rest.
      * The tag of the lines is not the player's, so that no reader of the player's records counts them. */
     class LogWriter
     {
@@ -298,9 +300,65 @@ private:
             return all;
         }
 
+        /* Gives up what the thread that made it writes, when that takes longer than writeMs. Only another thread can do that: a timer of the
+         * pool that Windows keeps for this process, which has a thread only while there is something for it. Without a timer, nothing is
+         * written. */
+        class Patience
+        {
+        public:
+            Patience() noexcept
+            {
+                if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &m_writer, 0, FALSE, DUPLICATE_SAME_ACCESS))
+                    m_timer = CreateThreadpoolTimer(giveUp, this, nullptr);
+            }
+            Patience(const Patience &) = delete;
+            Patience &operator=(const Patience &) = delete;
+            ~Patience()
+            {
+                if (m_timer) CloseThreadpoolTimer(m_timer);
+                if (m_writer) CloseHandle(m_writer);
+            }
+
+            // Whether stderr took all of it. It asks until stderr does or refuses. One call each time, so no other record lands inside it.
+            // Not through the C stream: this thread would have its lock too, and would leave there what was given up.
+            bool write(const char *text, int size) noexcept
+            {
+                while (m_timer)
+                {
+                    m_gaveUp = false;
+                    LARGE_INTEGER due;
+                    due.QuadPart = -10000LL * writeMs;
+                    FILETIME first{due.LowPart, DWORD(due.HighPart)};
+                    SetThreadpoolTimer(m_timer, &first, writeMs, 0);   // again and again: the write may not have begun at the first
+                    const int file = _fileno(stderr);
+                    const int written = file >= 0 ? _write(file, text, unsigned(size)) : -1;
+                    SetThreadpoolTimer(m_timer, nullptr, 0, 0);
+                    WaitForThreadpoolTimerCallbacks(m_timer, TRUE);   // so that it gives up nothing later
+                    if (written == size) return true;
+                    if (!m_gaveUp || written > 0) return false;
+                    Sleep(restMs);
+                }
+                return false;
+            }
+
+        private:
+            static constexpr DWORD writeMs = 100, restMs = 400;
+
+            static VOID CALLBACK giveUp(PTP_CALLBACK_INSTANCE, PVOID self, PTP_TIMER) noexcept
+            {
+                auto &patience = *static_cast<Patience *>(self);
+                if (CancelSynchronousIo(patience.m_writer)) patience.m_gaveUp = true;
+            }
+
+            HANDLE m_writer = nullptr;
+            PTP_TIMER m_timer = nullptr;
+            std::atomic<bool> m_gaveUp{false};
+        };
+
         static void writeAll() noexcept
         {
             Shared &all = shared();
+            Patience patience;
             quint64 unwritten = 0;   // lines that the last write has lost
             bool told = true;        // false: stderr did not take the last count, nor any line since
             for (;;)
@@ -320,24 +378,16 @@ private:
                 }
                 if (!line.empty())
                 {
-                    const bool written = write(line.front().constData(), int(line.front().size()));
+                    const bool written = patience.write(line.front().constData(), int(line.front().size()));
                     unwritten = written ? 0 : 1;
                     told = told || written;
                     continue;
                 }
                 char text[80];
-                told = write(text, std::snprintf(text, sizeof(text), "[look-assist-sampler-timing] lines_lost count=%llu\n",
-                                                 static_cast<unsigned long long>(lost)));
+                told = patience.write(text, std::snprintf(text, sizeof(text), "[look-assist-sampler-timing] lines_lost count=%llu\n",
+                                                          static_cast<unsigned long long>(lost)));
                 unwritten = told ? 0 : lost;
             }
-        }
-
-        // Whether stderr took all of it. One call, so no other record lands inside it. Not through the C stream: this thread would have
-        // its lock for as long as nobody reads, and every other part of the player that prints would wait for that, flush or not.
-        static bool write(const char *text, int size)
-        {
-            const int file = _fileno(stderr);
-            return file >= 0 && _write(file, text, unsigned(size)) == size;
         }
     };
 
