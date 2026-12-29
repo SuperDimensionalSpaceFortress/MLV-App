@@ -17,6 +17,7 @@
 // Changed:
 // - Add c API function mr_decode_video_frame(...)
 
+#include <cerrno>
 #include <cstdint>
 #include <vector>
 #include <cstring>
@@ -741,8 +742,9 @@ namespace motioncam {
     }
 }}
 
-// 0: the data is bad. -1: the decoder threw, which is a lack of memory and says nothing about the data. The callers are C code that
-// holds a buffer and claims on the frame, so no exception may leave this function.
+// 0 is a failure. With errno ENOMEM the decoder threw, which is a lack of memory and says nothing about the data. The callers are C
+// code that holds a buffer and claims on the frame, so no exception may leave this function. They keep the answer in an int64_t, and a
+// size_t(-1) of 32 bits is a large picture there, not a failure.
 extern "C" size_t mr_decode_video_frame(uint8_t *dstData, uint8_t *srcData, uint32_t srcSize, int width, int height, int compression_type)
 try
 {
@@ -754,5 +756,6 @@ try
 }
 catch (...)
 {
-    return static_cast<size_t>(-1);
+    errno = ENOMEM;
+    return 0;
 }

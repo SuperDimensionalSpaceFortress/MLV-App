@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -332,6 +333,35 @@ TEST(McrawDecoderThrow, AFrameWithoutMemoryIsAskedForAgainAndIsNotBad)
     }
 }
 
+// Both callers keep the answer in an int64_t and take more than 0 as a picture. So it has to be a failure also where size_t has 32 bits.
+TEST(McrawDecoderThrow, TheAnswerAfterAThrowIsAFailureInEveryWidth)
+{
+    for( const int compression : { int( MOTIONCAM_COMPRESSION_TYPE ), int( MOTIONCAM_COMPRESSION_TYPE_LEGACY ) } )
+    {
+        QByteArray frame = flatFrame( compression, 128, 64 );
+        const uint32_t size = static_cast<uint32_t>( frame.size() );
+        frame.append( QByteArray( 64, '\0' ) );   // the slack behind a frame that the reader of a clip adds
+        std::vector<uint16_t> picture( 128 * 64 );
+        const auto decode = [&]()
+        {
+            return mr_decode_video_frame( reinterpret_cast<uint8_t *>( picture.data() ), reinterpret_cast<uint8_t *>( frame.data() ),
+                                          size, 128, 64, compression );
+        };
+        ASSERT_TRUE( decode() > 0 && isFlat( picture ) );
+        size_t answer = 1;
+        int reason = 0;
+        {
+            const FailingAllocation fails( 1 );
+            errno = 0;
+            answer = decode();
+            reason = errno;
+            ASSERT_TRUE( fails.thrown() );
+        }
+        ASSERT_EQ( int64_t( 0 ), static_cast<int64_t>( static_cast<uint32_t>( answer ) ) );
+        ASSERT_EQ( ENOMEM, reason );
+    }
+}
+
 // Bytes that the decoder refuses are still the frame's fault.
 TEST(McrawDecoderThrow, ControlAFrameThatTheDecoderRefusesIsBad)
 {
@@ -513,6 +543,7 @@ TEST(LookAssistThrowOwnership, ABatchAnalysisThatThrowsFreesItsCopiesOfTheSettin
 #else
 
 TEST(McrawDecoderThrow, AFrameWithoutMemoryIsAskedForAgainAndIsNotBad) { SKIP_TEST("the seams are in the Windows build only"); }
+TEST(McrawDecoderThrow, TheAnswerAfterAThrowIsAFailureInEveryWidth) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, ControlAFrameThatTheDecoderRefusesIsBad) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, AFailedReadKeepsNoPackedFrame) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, AFailedReadOfPlaybackLeavesNoClaimToWaitFor) { SKIP_TEST("the seams are in the Windows build only"); }

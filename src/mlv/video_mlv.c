@@ -4922,7 +4922,9 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
 
         const double decompress_start = mlv_stage_timing_now();
         if (mlvAnalysisStopped()) { free(raw_frame); return MLV_RAW_DECODE_RESOURCE_FAILURE; }
+        errno = 0;
         int64_t ret = mr_decode_video_frame((uint8_t*)unpackedFrame, raw_frame, frame_size, width, height, video->compression_type);
+        const int decode_error = errno;
         g_mlv_last_raw_uint16_decompress_execute_ms = (mlv_stage_timing_now() - decompress_start) * 1000.0;
         g_mlv_last_raw_uint16_decompress_ms = g_mlv_last_raw_uint16_decompress_execute_ms;
 
@@ -4930,7 +4932,7 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
         {
             DEBUG( printf("mcraw decoder: Failed with error code (%d)\n", ret); )
             free(raw_frame);
-            return ret < 0 ? MLV_RAW_DECODE_RESOURCE_FAILURE : MLV_RAW_DECODE_DATA_FAILURE;
+            return decode_error == ENOMEM ? MLV_RAW_DECODE_RESOURCE_FAILURE : MLV_RAW_DECODE_DATA_FAILURE;
         }
 
         if (video->RAWI.raw_info.cfa_pattern == 0x01000201)   // gbrg
