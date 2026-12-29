@@ -4999,7 +4999,8 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
     else
     {
         const double disk_read_start = mlv_stage_timing_now();
-        if (mlvAnalysisRead(&video->VIDF, sizeof(mlv_vidf_hdr_t), 1, file) != 1)
+        mlv_vidf_hdr_t vidf_header;
+        if (mlvAnalysisRead(&vidf_header, sizeof(mlv_vidf_hdr_t), 1, file) != 1)
         {
             DEBUG( printf("Frame header read error\n"); )
             free(raw_frame);
@@ -5007,6 +5008,8 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
             pthread_mutex_unlock(video->main_file_mutex + chunk);
             return read_status;
         }
+        mlvRecordFramePanOffset(video, frameIndex, vidf_header.panPosX, vidf_header.panPosY);
+        video->VIDF = vidf_header;
 
         file_set_pos(file, frame_offset, SEEK_SET);
 
@@ -5606,6 +5609,39 @@ int getMlvFrameSourceHash64(mlvObject_t * video, uint64_t frameIndex, uint64_t *
     return 0;
 }
 
+/* LJ92-PREFETCH-SHARED-VIDF-HEADER-RACE-1: see video_mlv.h. */
+void mlvFramePanOffset(mlvObject_t * video, uint64_t frameIndex, int * panX, int * panY)
+{
+    if (mlvRecordedFramePanOffset(video, frameIndex, panX, panY)) return;
+    *panX = 0;
+    *panY = 0;
+    if ((isMcrawLoaded(video)) || (isDngFolderLoaded(video))) return;
+
+    if (frameIndex < (uint64_t)getMlvFrames(video) && video->video_index
+        && video->video_index[frameIndex].frame_size != 0)
+    {
+        const frame_index_t * entry = &video->video_index[frameIndex];
+        const int chunk = (int)entry->chunk_num;
+        if (chunk >= 0 && chunk < video->filenum && video->file && video->file[chunk] && video->main_file_mutex)
+        {
+            mlv_vidf_hdr_t vidf_header;
+            pthread_mutex_lock(video->main_file_mutex + chunk);
+            const int headerRead = file_set_pos(video->file[chunk], entry->block_offset, SEEK_SET) == 0
+                && mlvAnalysisRead(&vidf_header, sizeof(mlv_vidf_hdr_t), 1, video->file[chunk]) == 1;
+            pthread_mutex_unlock(video->main_file_mutex + chunk);
+            if (headerRead)
+            {
+                mlvRecordFramePanOffset(video, frameIndex, vidf_header.panPosX, vidf_header.panPosY);
+                *panX = vidf_header.panPosX;
+                *panY = vidf_header.panPosY;
+                return;
+            }
+        }
+    }
+    *panX = video->VIDF.panPosX;
+    *panY = video->VIDF.panPosY;
+}
+
 int getMlvRawFrameUint16(mlvObject_t * video, uint64_t frameIndex, uint16_t * unpackedFrame)
 {
     const int compressedRaw = isMcrawLoaded(video)
@@ -5747,21 +5783,23 @@ static int getMlvRawFrameProcessedUint16DirectImpl(mlvObject_t * video,
     mlv_pipeline_capture_set_current_frame(frameIndex);
     if (chroma_smooth_override_enabled)
     {
-        applyLLRawProcObjectWorkerIsolatedAnalysisWithChromaSmooth(
+        applyLLRawProcObjectWorkerIsolatedAnalysisWithChromaSmoothForFrame(
             video,
             outputFrame,
             output_frame_size,
             &analysis_worker,
             0,
-            chroma_smooth_method);
+            chroma_smooth_method,
+            frameIndex);
     }
     else
     {
-        applyLLRawProcObjectWorkerIsolatedAnalysis(video,
-                                                   outputFrame,
-                                                   output_frame_size,
-                                                   &analysis_worker,
-                                                   0);
+        applyLLRawProcObjectWorkerIsolatedAnalysisForFrame(video,
+                                                           outputFrame,
+                                                           output_frame_size,
+                                                           &analysis_worker,
+                                                           0,
+                                                           frameIndex);
     }
     llrpFreeWorkerState(&analysis_worker);
     const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
@@ -5919,7 +5957,7 @@ int getMlvRawFrameProcessedUint16(mlvObject_t * video,
     /* Make the frame index available to S1/S2 capture hooks inside
      * applyLLRawProcObject (which doesn't otherwise carry one). */
     mlv_pipeline_capture_set_current_frame(frameIndex);
-    applyLLRawProcObject(video, outputFrame, output_frame_size);
+    applyLLRawProcObjectForFrame(video, outputFrame, output_frame_size, frameIndex);
     const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
     mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
@@ -7219,7 +7257,7 @@ static int mlv_render_scaled_rgb16_v2(mlvObject_t * video,
                 {
                     g_mlv_last_raw_uint16_ms = (mlv_stage_timing_now() - raw_start) * 1000.0;
                     mlv_stage_timing_note_elapsed("raw_uint16", frameIndex, g_mlv_last_raw_uint16_ms);
-                    applyLLRawProcObjectPreDualIsoFixes(video, x2_fix_buffer, full_bytes);
+                    applyLLRawProcObjectPreDualIsoFixesForFrame(video, x2_fix_buffer, full_bytes, frameIndex);
                     mlv_phase4bv2_clear_coordinate_sensitive_receipt_flags(video->llrawproc,
                                                                            &x2_receipt_flags_snapshot);
                     if (mlv_render_scaled_rgb16_x2_full_xy_from_raw(video,
@@ -7307,7 +7345,7 @@ static int mlv_render_scaled_rgb16_v2(mlvObject_t * video,
         g_mlv_last_raw_uint16_ms = (mlv_stage_timing_now() - raw_start) * 1000.0;
         mlv_stage_timing_note_elapsed("raw_uint16", frameIndex, g_mlv_last_raw_uint16_ms);
 
-        applyLLRawProcObjectPreDualIsoFixes(video, x4_fix_buffer, full_bytes);
+        applyLLRawProcObjectPreDualIsoFixesForFrame(video, x4_fix_buffer, full_bytes, frameIndex);
         x4_source = x4_fix_buffer;
         mlv_phase4bv2_set_fallback_reason("none");
     }
@@ -7706,7 +7744,7 @@ static int mlv_render_scaled_rgb16_from_raw(mlvObject_t * video,
                     {
                         g_mlv_last_raw_uint16_ms = (mlv_stage_timing_now() - raw_start) * 1000.0;
                         mlv_stage_timing_note_elapsed("raw_uint16", frameIndex, g_mlv_last_raw_uint16_ms);
-                        applyLLRawProcObjectPreDualIsoFixes(video, x2_fix_buffer, full_bytes);
+                        applyLLRawProcObjectPreDualIsoFixesForFrame(video, x2_fix_buffer, full_bytes, frameIndex);
                         mlv_phase4bv2_clear_coordinate_sensitive_receipt_flags(video->llrawproc,
                                                                                &x2_receipt_flags_snapshot);
                         if (mlv_render_scaled_rgb16_x2_full_xy_from_raw(video,
@@ -7738,7 +7776,7 @@ static int mlv_render_scaled_rgb16_from_raw(mlvObject_t * video,
                     if (x2_fix_buffer)
                     {
                         memcpy(x2_fix_buffer, decodedRawFrame, full_bytes);
-                        applyLLRawProcObjectPreDualIsoFixes(video, x2_fix_buffer, full_bytes);
+                        applyLLRawProcObjectPreDualIsoFixesForFrame(video, x2_fix_buffer, full_bytes, frameIndex);
                         x2_quarter_source = x2_fix_buffer;
                     }
                 }
@@ -7797,7 +7835,7 @@ static int mlv_render_scaled_rgb16_from_raw(mlvObject_t * video,
                 else
                 {
                     memcpy(x4_fix_buffer, decodedRawFrame, full_bytes);
-                    applyLLRawProcObjectPreDualIsoFixes(video, x4_fix_buffer, full_bytes);
+                    applyLLRawProcObjectPreDualIsoFixesForFrame(video, x4_fix_buffer, full_bytes, frameIndex);
                     x4_source = x4_fix_buffer;
                     mlv_phase4bv2_set_fallback_reason("none");
                     x4FixesApplied = 1;
@@ -7938,7 +7976,7 @@ static int mlv_render_scaled_rgb16_from_raw(mlvObject_t * video,
     int bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
     const double llraw_start = mlv_stage_timing_now();
     mlv_pipeline_capture_set_current_frame(frameIndex);
-    applyLLRawProcObject(video, unpacked, (size_t)in_pixels * sizeof(uint16_t));
+    applyLLRawProcObjectForFrame(video, unpacked, (size_t)in_pixels * sizeof(uint16_t), frameIndex);
     g_mlv_last_llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
     mlv_note_llrawproc_stage_group(frameIndex, g_mlv_last_llrawproc_ms);
 
@@ -10558,7 +10596,8 @@ int mlvDualIsoPreviewScaleReconShrink(mlvObject_t * video,
     if (plan->fullResFixes)
     {
         const double fixes_start = mlv_stage_timing_now();
-        applyLLRawProcObjectWorker(video, fullRaw, full_bytes, worker, 1);
+        applyLLRawProcObjectWorkerForFrame(video, fullRaw, full_bytes, worker, 1,
+                                           plan->hasSourceFrame ? plan->sourceFrame : LLRP_SOURCE_FRAME_UNKNOWN);
         mutated = 1;
         if (fullResFixesMs) *fullResFixesMs = (mlv_stage_timing_now() - fixes_start) * 1000.0;
     }

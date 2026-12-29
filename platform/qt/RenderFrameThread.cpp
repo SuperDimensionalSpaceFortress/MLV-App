@@ -2727,6 +2727,8 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                 }
                 if( reducedBufferReady )
                 {
+                    gpuPlan.hasSourceFrame = 1;
+                    gpuPlan.sourceFrame = slot.rawImage16SourceFrame;
                     const int reducedRc = mlvDualIsoGpuPreviewScaleReconRun(
                         m_pMlvObject,
                         &gpuPlan,
@@ -2824,6 +2826,8 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                 if( reducedBufferReady )
                 {
                     mlv_pipeline_capture_set_current_frame( entry.request.frameNumber );
+                    reducedPlan.hasSourceFrame = 1;
+                    reducedPlan.sourceFrame = slot.rawImage16SourceFrame;
                     const int reducedRc = mlvDualIsoPreviewScaleReconRun(
                         m_pMlvObject,
                         &reducedPlan,
@@ -2863,11 +2867,12 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
         }
         if( slot.reducedReconScale <= 1 )
         {
-            applyLLRawProcObjectWorker( m_pMlvObject,
-                                        slot.rawImage16.data(),
-                                        rawPixelCount * sizeof(uint16_t),
-                                        workerState,
-                                        0 );
+            applyLLRawProcObjectWorkerForFrame( m_pMlvObject,
+                                                slot.rawImage16.data(),
+                                                rawPixelCount * sizeof(uint16_t),
+                                                workerState,
+                                                0,
+                                                slot.rawImage16SourceFrame );
         }
         stampReconStage( "phase3_recon_after_apply_llrawproc_stage_time" );
         insertLlrawprocReconTimingTelemetry( slot.stageTimingTelemetry );

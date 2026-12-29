@@ -212,6 +212,10 @@ typedef struct {
     uint8_t * frame_health;
     uint64_t frame_health_frames;
     int64_t frame_health_bad_count;
+    /* LJ92-PREFETCH-SHARED-VIDF-HEADER-RACE-1: the crop offset each frame's own VIDF block names, one 64-bit entry per
+     * frame (frame_health_frames of them): 0 = not read yet, else a known bit with panPosX and panPosY, so one atomic
+     * load or store moves a whole entry. Allocated and freed with frame_health; see mlvFramePanOffset. */
+    uint64_t * frame_pan_offsets;
     /* Open-time index damage (resilient walk): damaged regions resynced over, placeholder entries inserted. */
     uint32_t index_damage_regions;
     uint32_t index_placeholder_frames;

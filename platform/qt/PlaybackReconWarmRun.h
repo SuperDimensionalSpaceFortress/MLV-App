@@ -184,12 +184,14 @@ inline Outcome run( mlvObject_t *video,
             mlv_pipeline_capture_set_current_frame( frame );
             if( scale != 1 )
             {
+                plan.hasSourceFrame = 1;
+                plan.sourceFrame = frame;
                 (void)mlvDualIsoGpuPreviewScaleReconRun( video, &plan, raw.data(), reduced.data(), worker,
                                                          threads > 0 ? threads : 1, nullptr, nullptr );
             }
             else
             {
-                applyLLRawProcObjectWorker( video, raw.data(), words * sizeof( uint16_t ), worker, 0 );
+                applyLLRawProcObjectWorkerForFrame( video, raw.data(), words * sizeof( uint16_t ), worker, 0, frame );
             }
         }
         out.runMs += ( mlv_stage_timing_now() - runStart ) * 1000.0;

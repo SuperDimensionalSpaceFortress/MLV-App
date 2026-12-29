@@ -110,11 +110,13 @@ TEST(Debayered16HonourScaleWiring, Processed8ReducedPlanAndRunBlockIsUnchanged)
     // (cpuReducedReconPlanScale, which keeps the playback scale for processed8: the block's processed8
     // behaviour is unchanged; WorkerPlansTheReducedReconAtTheScaleItsConsumerAccepts pins the call and
     // CpuDualIsoPreviewScale.EveryReducedScalePlansTheReconScaleEachConsumerAccepts drives it).
+    // Re-pinned by LJ92-PREFETCH-SHARED-VIDF-HEADER-RACE-1: two lines before the run give the plan the slot's source
+    // frame (hasSourceFrame / sourceFrame), whose crop offset places the full-resolution fixes.
     const QByteArray digest =
         QCryptographicHash::hash(block.toUtf8(), QCryptographicHash::Sha256).toHex();
-    ASSERT_EQ(std::string("c179bf6e83e40d3116a22bef9ae41f03899215e569cd1be6217fb8ada0d608b0"),
+    ASSERT_EQ(std::string("f763188894d32e5f57b1fe28833dfe338680d13ad2f9e7809e3117f784d295d9"),
               std::string(digest.constData()));
-    ASSERT_EQ(3345, static_cast<int>(block.size()));
+    ASSERT_EQ(3471, static_cast<int>(block.size()));
 }
 
 TEST(Debayered16HonourScaleWiring, RenderConsumesAReducedSlotOnlyForAnAdmittedRequestAtItsScale)

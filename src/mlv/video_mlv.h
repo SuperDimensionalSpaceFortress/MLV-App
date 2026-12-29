@@ -416,6 +416,8 @@ typedef struct
     const char * reason;    /* "none" when reduced, otherwise why full resolution */
     int phaseTentShrink;    /* 1: shrink with pl_downsample_bayer_to_bayer_phase_tent (both
                              * plans, x2/x4); 0: the Phase 4B decimator (x8) */
+    int hasSourceFrame;     /* 1: the caller set sourceFrame after planning; the plan functions leave it 0 */
+    uint64_t sourceFrame;   /* the frame `fullRaw` was decoded from (its crop offset places the full-res fixes) */
 } mlvDualIsoPreviewScaleRecon_t;
 
 /* Process-wide counters of the phase-tent shrink (successful shrinks and their summed
@@ -771,6 +773,16 @@ void mlvFrameHealthFree(mlvObject_t * video);
 int mlvFrameIsKnownBad(mlvObject_t * video, uint64_t frameIndex);
 int mlvMarkFrameBad(mlvObject_t * video, uint64_t frameIndex);   /* 1 only when this call newly marked it */
 int64_t mlvBadFrameCount(mlvObject_t * video);
+/* LJ92-PREFETCH-SHARED-VIDF-HEADER-RACE-1: the crop offset (panPosX/panPosY) of a frame, from its OWN VIDF block. The raw
+ * corrections find and repair sensor places, so they need the offset of the frame the samples came from; video->VIDF is
+ * the header of the last frame any reader (a prefetch worker too) read. The frame reader records every header it reads. */
+void mlvRecordFramePanOffset(mlvObject_t * video, uint64_t frameIndex, uint16_t panX, uint16_t panY);
+int mlvRecordedFramePanOffset(mlvObject_t * video, uint64_t frameIndex, int * panX, int * panY);  /* 1 = recorded */
+/* Resolves the offset: the recorded one (no file access); else 0,0 for MCRAW and CinemaDNG-folder clips, which have no
+ * VIDF block; else the frame's header is read from the file and recorded. A frame that cannot be resolved
+ * (LLRP_SOURCE_FRAME_UNKNOWN, no index, a placeholder, a failed read) gets video->VIDF's offset and nothing is recorded.
+ * It may take main_file_mutex: call it with neither a main_file_mutex nor the llrawproc_mutex held. */
+void mlvFramePanOffset(mlvObject_t * video, uint64_t frameIndex, int * panX, int * panY);
 int mlvCopyBadFrames(mlvObject_t * video, uint64_t * out, int capacity);  /* ascending; returns the number written */
 /* The frame to show for `requested`: itself when not known bad, else the previous good frame, else (a leading bad run)
  * the first good frame after it; -1 when every frame is bad. Registry and index only: it never decodes. */

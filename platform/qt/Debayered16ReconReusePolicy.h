@@ -681,6 +681,8 @@ inline Debayered16InlineReducedRecon debayered16RunInlineReducedRecon( mlvObject
         return recon;
     }
     mlv_pipeline_capture_set_current_frame( frameNumber );
+    plan.hasSourceFrame = 1;
+    plan.sourceFrame = frameNumber;
     if( mlvDualIsoPreviewScaleReconRun( video, &plan, rawBuffer, reducedBayer.data(), nullptr, threads,
                                         &recon.fullResFixesMs, &recon.downsampleMs ) != 1 )
     {
