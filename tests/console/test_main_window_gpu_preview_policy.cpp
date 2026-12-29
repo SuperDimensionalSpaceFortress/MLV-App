@@ -4,6 +4,7 @@
 #include "../common/repo_paths.h"
 
 #include "../../platform/qt/MainWindowGpuPreviewPolicy.h"
+#include "../../platform/qt/PlaybackBackendPolicy.h"
 #include "../../platform/qt/PlaybackQualityPolicy.h"
 #include "../../src/processing/processing_object.h"
 
@@ -422,7 +423,7 @@ TEST(MainWindowGpuPreviewPolicy, OpenGlComputeWithReconSwitchedOffLeavesTheScale
     for (const bool reconRequested : {false, true})
     {
         ASSERT_EQ(!reconRequested, playbackCpuAutoScaleControllerOwnsScale(
-            /*playing*/ true, usable, reconRequested, PlaybackQualityMode::Auto,
+            /*playing*/ true, usable, reconRequested, /*cudaReconSeen*/ false, PlaybackQualityMode::Auto,
             /*envScaleOverride*/ 0, /*guiScaleOverride*/ 0,
             /*policyPinsX8*/ false, /*autoDiagnosticActive*/ false));
     }
@@ -434,6 +435,33 @@ TEST(MainWindowGpuPreviewPolicy, OpenGlComputeWithReconSwitchedOffLeavesTheScale
     ASSERT_TRUE(reader.contains(QStringLiteral(
         "qEnvironmentVariable(\"MLVAPP_GPU_PLAYBACK_RECON\").trimmed();")));
     ASSERT_TRUE(reader.contains(QStringLiteral("return value != QStringLiteral(\"0\")")));
+}
+
+/* r4, sol 2: MLVAPP_GPU_PLAYBACK_RECON=' 0' with the space, a hand-started session. The
+ * worker reads it as on, the window as off. Once the worker has shown a frame that CUDA
+ * reconstructed, the CPU controller stays out. */
+TEST(MainWindowGpuPreviewPolicy, ACudaFrameKeepsTheScaleWhateverTheWindowReads)
+{
+    for (const char *text : {" 0", "0 ", "\t0", " false", "false ", "faLse"})
+    {
+        const QByteArray raw(text);
+        ASSERT_TRUE(playback_backend::llrawprocEnvTruthy(raw));
+        const QString trimmed = QString::fromLatin1(raw).trimmed();
+        const bool windowReadsOn = trimmed != QStringLiteral("0")
+            && trimmed.compare(QStringLiteral("false"), Qt::CaseInsensitive) != 0;
+        ASSERT_FALSE(windowReadsOn);
+        for (const bool cudaFrameSeen : {false, true})
+        {
+            const bool usable = mainWindowCudaPlaybackReconBackendUsable(
+                /*cudaSuppressed*/ false, /*sessionDeviceLost*/ false, /*backendDecisionManaged*/ false,
+                /*backendDecisionEffectiveCuda*/ false, /*backendProbeCudaUsable*/ false,
+                /*observedCudaPlaybackReconInSession*/ cudaFrameSeen);
+            ASSERT_EQ(!cudaFrameSeen, playbackCpuAutoScaleControllerOwnsScale(
+                /*playing*/ true, usable, windowReadsOn, cudaFrameSeen, PlaybackQualityMode::Auto,
+                /*envScaleOverride*/ 0, /*guiScaleOverride*/ 0,
+                /*policyPinsX8*/ false, /*autoDiagnosticActive*/ false));
+        }
+    }
 }
 
 TEST(MainWindowGpuPreviewPolicy, R16AdmissionSeedStateMachineRetriesAfterPlayAndHandlesUnmanagedLaunch)

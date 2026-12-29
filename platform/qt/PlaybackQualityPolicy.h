@@ -1104,6 +1104,7 @@ inline double playbackCpuAutoScaleBudgetMs( double playbackFps )
 inline bool playbackCpuAutoScaleControllerOwnsScale( bool playing,
                                                      bool cudaReconUsable,
                                                      bool reconRequested,
+                                                     bool cudaReconSeen,
                                                      PlaybackQualityMode qualityMode,
                                                      int envScaleOverride,
                                                      int guiScaleOverride,
@@ -1111,6 +1112,7 @@ inline bool playbackCpuAutoScaleControllerOwnsScale( bool playing,
                                                      bool autoDiagnosticActive )
 {
     (void)qualityMode; /* no quality mode is an exception */
+    (void)cudaReconSeen;
     const bool automaticScale =
         envScaleOverride == -1 || ( envScaleOverride == 0 && guiScaleOverride == 0 );
     return playing

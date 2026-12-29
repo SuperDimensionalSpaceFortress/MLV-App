@@ -1210,6 +1210,7 @@ private:
     PlaybackQualityAutoSampler m_playbackQualitySampler;
     PlaybackQualityCpuAutoScaleController m_cpuAutoScaleController;
     double m_cpuAutoScaleLastPresentTime = 0.0;
+    bool m_cudaReconSeenInThisPlay = false; // a presented frame of this Play was reconstructed by CUDA
     // LOOK-ASSIST-CLIP-OPEN-GUI-BLOCK-1: writes look_assist.apply.timing when the outermost apply returns.
     class LookAssistApplyTimingScope
     {

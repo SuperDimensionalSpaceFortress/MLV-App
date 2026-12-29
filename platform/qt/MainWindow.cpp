@@ -31877,6 +31877,7 @@ bool MainWindow::cpuAutoScaleControllerOwnsScale( void ) const
         true,
         cudaPlaybackReconBackendUsable(),
         playback_recon_requested_by_environment(),
+        m_cudaReconSeenInThisPlay,
         playbackQualityModeFromInt( m_playbackQualityMode ),
         envScaleOverride,
         m_playbackScaleFactorOverride,
@@ -42014,6 +42015,7 @@ void MainWindow::on_actionPlay_toggled(bool checked)
         m_playbackDisplayRequiredAcquired = setPlaybackDisplayRequiredExecutionState( true );
         m_playbackDisplayRequiredActive = true;
         m_playbackScreensaverBlockedCount = 0;
+        m_cudaReconSeenInThisPlay = false;
         resetPlaybackQualityAutoRunState();
         // B2: contact-sheet state never gates this. The capture used to restart Play after the
         // measured interval and had to suppress the session; it now grabs during the measured
@@ -44268,6 +44270,7 @@ void MainWindow::recordPresentedFrame( const RenderFrameThread::ReadyFrame &read
     if( gpuPlaybackReconUsedForAdmission || gpuPlaybackReconTexForAdmission )
     {
         m_r16AdmissionSeedState.observedCudaRecon = true;
+        m_cudaReconSeenInThisPlay = true;
     }
     mainWindowRecordPresentedR16AmazeTextureAdmission(
         m_r16AdmissionSeedState,
