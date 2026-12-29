@@ -1413,7 +1413,7 @@ PWSH = shutil.which("pwsh")
 # outside the pipeline step (pinned line by line in EXPECTED_STEP_BODY) is pinned by fingerprint:
 # non-blank lines with their indentation, line comments dropped. A change here is a decision to
 # re-measure the seeds when it adds work, then re-pin.
-PART_JOB_SHA256 = "8eeae35033a99b8731f642d0ae58e637b7fd93439c2f9ed6b36fdb67705e819c"
+PART_JOB_SHA256 = "46b15a933d69bcf5dfa8f3281625a72b59cde9e3c8269bc3900bd29d23ac887d"
 
 
 def _part_job_fingerprint(part_job: str) -> str:

@@ -486,6 +486,7 @@ class PytestJobTests(unittest.TestCase):
         for step_name in (
             "Run console_tests --check-golden",
             "Run pipeline_tests --check-golden (bounded shards)",
+            "Display parity (software GL required, never skipped)",
         ):
             with self.subTest(step=step_name):
                 marker = f"- name: {step_name}\n"
