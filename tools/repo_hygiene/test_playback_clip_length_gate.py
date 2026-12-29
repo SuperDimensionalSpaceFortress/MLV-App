@@ -1367,7 +1367,7 @@ $reports = foreach ($path in $Gate) {
         if ($n -is "$L.VariableExpressionAst") {
             $name = $n.VariablePath.UserPath -replace '^.*:'
             if ($n.Splatted) { $bad = 'splatting' }
-            elseif (@('ExecutionContext', 'PSCmdlet', 'PSDefaultParameterValues') -contains $name) { $bad = 'engine variable' }
+            elseif (@('ExecutionContext', 'Host', 'PSCmdlet', 'PSDefaultParameterValues') -contains $name) { $bad = 'engine variable' }
             elseif ($called.ContainsKey($name)) {
                 $parent = $n.Parent
                 $isDefinition = $parent -is "$L.AssignmentStatementAst" -and $parent.Left -eq $n -and $parent.Operator -eq 'Equals' -and
@@ -1582,6 +1582,9 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
             "a wait on a handle": (verdict, "$null = $Summary.WaitOne(5000)"),
             "a process start": (verdict, "Start-Process cmd"),
             "a native command": (verdict, "& 'cmd.exe' /c exit"),
+            # adversary A2 on 44f994ef: rows of a table share one console, and its title carries from row to row.
+            "the console title": (verdict, "$Host.UI.RawUI.WindowTitle = 'gate-row'"),
+            "the console title read": (verdict, "$seen = $host.UI.RawUI.WindowTitle"),
             "a built script block": (verdict, "& ([scriptblock]::Create('1'))"),
             "a top-level read": ("\nfunction Get-GuiSmokeLoopVerdict {", "$script:seen = Get-Content fixture.ready"),
         }
