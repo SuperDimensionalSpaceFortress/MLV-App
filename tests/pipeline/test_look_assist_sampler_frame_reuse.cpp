@@ -1,0 +1,368 @@
+// LOOK-ASSIST-SAMPLER-FINISH-TIME-1: the dynamic Look Assist sampler repairs each sampled Dual ISO frame once. The white balance
+// patch of that frame reads the repaired Bayer frame that the thumbnail was made from (video_mlv.h, mlvAnalysisFrameReuseBegin).
+
+#include "../common/minitest.h"
+#include "../common/repo_paths.h"
+
+#include "../../platform/qt/DynamicLookAssistSampler.h"
+#include "../../platform/qt/ReceiptSettings.h"
+#include "../../src/batch/LookAssistAnalysis.h"
+#include "../../src/batch/ReceiptApplier.h"
+#include "../../src/mlv_include.h"
+
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <memory>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+using namespace lookassist;
+
+namespace {
+
+using Sampler = DynamicLookAssistSampler;
+
+const char *const tinyFixture = "tests/fixtures/clips/tiny_dual_iso.mlv";
+const char *const largeFixture = "tests/fixtures/clips/large_dual_iso.mlv";
+
+struct ReuseMode
+{
+    explicit ReuseMode(int mode) { mlvSetAnalysisFrameReuseModeForTest(mode); }
+    ~ReuseMode() { mlvSetAnalysisFrameReuseModeForTest(MLV_ANALYSIS_FRAME_REUSE_ON); }
+    ReuseMode(const ReuseMode &) = delete;
+    ReuseMode &operator=(const ReuseMode &) = delete;
+};
+
+struct Armed
+{
+    Armed(const mlvObject_t *clip, uint64_t frame) { mlvAnalysisFrameReuseBegin(clip, frame); }
+    ~Armed() { mlvAnalysisFrameReuseEnd(); }
+    Armed(const Armed &) = delete;
+    Armed &operator=(const Armed &) = delete;
+};
+
+// One private clip with HQ Dual ISO on, as the sampler opens one.
+struct DualIsoClip
+{
+    mlvObject_t *clip = nullptr;
+    processingObject_t *proc = nullptr;
+
+    explicit DualIsoClip(const char *fixture)
+    {
+        clip = Sampler::openPrivateClipForSampling(repo_file_path(QString::fromLatin1(fixture)));
+        if (!clip) return;
+        proc = initProcessingObject();
+        setMlvProcessing(clip, proc);
+        disableMlvCaching(clip);
+        setMlvCpuCores(clip, 1);
+        clip->llrawproc->diso_validity = DISO_VALID;
+        clip->llrawproc->diso1 = 100;
+        clip->llrawproc->diso2 = 800;
+        ReceiptSettings receipt;
+        receipt.setRawFixesEnabled(true);
+        receipt.setDualIsoForced(DISO_VALID);
+        receipt.setDualIso(1);
+        receipt.setDarkFrameEnabled(0);
+        ReceiptApplier::applyToMlv(&receipt, clip, proc);
+    }
+    DualIsoClip(const DualIsoClip &) = delete;
+    DualIsoClip &operator=(const DualIsoClip &) = delete;
+    ~DualIsoClip()
+    {
+        if (clip) freeMlvObject(clip);
+        if (proc) processingFreeClone(proc);
+    }
+
+    // An internal dark frame that is loaded already, so that no file is read. Its values are not all the same.
+    void loadDarkFrame()
+    {
+        llrpSetDarkFrameMode(clip, 2);
+        auto *raw = clip->llrawproc;
+        const size_t pixels = size_t(clip->RAWI.xRes) * clip->RAWI.yRes;
+        raw->dark_frame_size = uint32_t(pixels * sizeof(uint16_t));
+        raw->dark_frame_data = static_cast<uint16_t *>(calloc(raw->dark_frame_size + 4, 1));
+        ASSERT_TRUE(raw->dark_frame_data != nullptr);
+        for (size_t i = 0; i < pixels; ++i) raw->dark_frame_data[i] = uint16_t(i % 7);
+        raw->dark_frame_loaded_mode = 2;
+        raw->dark_frame_hdr.black_level = 0;
+    }
+};
+
+// One serial run over the frames 0 (the anchor) and 1, on this thread. repairs: the raw correction runs of frame 1 alone.
+struct OneFrame
+{
+    bool ok = false;
+    uint64_t repairs = 0;
+    LookAssistKeyframeCurve curve;
+};
+
+const LookAssistKeyframe patchAnchor{0, 0, 5600, 0};       // frame 1 gets a white balance patch
+const LookAssistKeyframe noPatchAnchor{0, 140, 5600, 0};   // and here it gets none
+
+OneFrame sampleOneFrame(DualIsoClip &dual, const LookAssistKeyframe &anchor,
+                        const std::function<bool()> &cancelled = std::function<bool()>())
+{
+    OneFrame run;
+    LookAssistDynamicConfig config;
+    config.sampleIntervalSeconds = 0.01;
+    run.ok = ReceiptApplier::sampleDynamicLookAssistCurve(
+        dual.clip, dual.proc, 0, 1, anchor, LookAssistWhiteBalanceBounds{}, 4, 1, config, &run.curve, cancelled,
+        [](int completed, int) { if (completed == 1) llrpResetDebugRunCount(); });   // after the anchor
+    run.repairs = llrpGetDebugRunCount();
+    return run;
+}
+
+// One decode through the entry that the thumbnail and the patch solve both use, with everything it tells its caller.
+struct Decode
+{
+    int failed = 1;
+    int bitShift = -1;
+    uint64_t repairs = 0;
+    int levelsKnown = 0, bitDepth = 0, black = 0, white = 0;
+    int dark = 0, outcome = 0;
+    std::vector<uint16_t> bayer;
+
+    bool sameFrame(const Decode &other) const
+    {
+        return std::tie(failed, bitShift, levelsKnown, bitDepth, black, white, dark, outcome, bayer)
+            == std::tie(other.failed, other.bitShift, other.levelsKnown, other.bitDepth, other.black, other.white, other.dark,
+                        other.outcome, other.bayer);
+    }
+};
+
+// As both callers do it: they clear the levels first.
+Decode decode(mlvObject_t *clip, uint64_t frame)
+{
+    Decode d;
+    d.bayer.assign(size_t(clip->RAWI.xRes) * clip->RAWI.yRes, 0xABCD);
+    llrpResetLastOutputLevelsForCurrentThread();
+    const uint64_t before = llrpGetDebugRunCount();
+    d.failed = getMlvRawFrameProcessedUint16Direct(clip, frame, d.bayer.data(), &d.bitShift);
+    d.repairs = llrpGetDebugRunCount() - before;
+    d.levelsKnown = llrpLastOutputLevelsForCurrentThread(clip, &d.bitDepth, &d.black, &d.white);
+    d.dark = llrpDarkFrameAppliedForCurrentThread(clip);
+    d.outcome = llrpGetLastDualIsoOutcome();
+    return d;
+}
+
+std::string digestOf(const LookAssistKeyframeCurve &curve)
+{
+    Sampler::Result result;
+    result.curve = curve;
+    return result.recordFields().section(QStringLiteral("curve_sha256="), 1).section(QLatin1Char(' '), 0, 0).toStdString();
+}
+
+} // namespace
+
+// RED on 7b2e2883e: the count is 2.
+TEST(LookAssistSamplerFrameReuse, OneSampledFrameIsRepairedOnceWithAPatchAndWithoutOne)
+{
+    DualIsoClip dual(tinyFixture);
+    ASSERT_TRUE(dual.clip != nullptr);
+    struct Case { LookAssistKeyframe anchor; uint64_t without; };
+    for (const Case &c : {Case{patchAnchor, 2}, Case{noPatchAnchor, 1}})
+    {
+        const OneFrame kept = sampleOneFrame(dual, c.anchor);
+        const ReuseMode off(MLV_ANALYSIS_FRAME_REUSE_OFF);
+        const OneFrame twice = sampleOneFrame(dual, c.anchor);
+        ASSERT_TRUE(kept.ok && twice.ok);
+        ASSERT_EQ(c.without, twice.repairs);   // the second repair is the one of the patch solve, so there was a patch or none
+        ASSERT_EQ(uint64_t(1), kept.repairs);
+        ASSERT_EQ(twice.curve.serialize().toStdString(), kept.curve.serialize().toStdString());
+    }
+    // No memory for the copy: the frame is decoded again, and the curve is the same.
+    const ReuseMode noMemory(MLV_ANALYSIS_FRAME_REUSE_NO_MEMORY);
+    const OneFrame again = sampleOneFrame(dual, patchAnchor);
+    ASSERT_TRUE(again.ok);
+    ASSERT_EQ(uint64_t(2), again.repairs);
+}
+
+// Four frames, with the store off, and on with one worker and with four. The repairs of all threads are counted, so
+// that the case proves that it had patches to solve. The digest is the one of the sampler's record. A child against this process
+// is ChildCurveEqualsTheInProcessCurve in test_look_assist_sampler_process.cpp.
+TEST(LookAssistSamplerFrameReuse, TheCurveAndItsDigestAreTheSameWithTheStoreOnAndOff)
+{
+    std::vector<std::unique_ptr<DualIsoClip>> clips;
+    std::vector<mlvObject_t *> others;
+    for (int i = 0; i < 4; ++i)
+    {
+        clips.push_back(std::make_unique<DualIsoClip>(largeFixture));
+        ASSERT_TRUE(clips.back()->clip != nullptr);
+        if (i > 0) others.push_back(clips.back()->clip);
+    }
+    struct Run { uint64_t repairs = 0; int samples = 0, workers = 0; bool measured = false; LookAssistKeyframeCurve curve; };
+    const auto sample = [&](int mode, const std::vector<mlvObject_t *> &parallel, int downscale, int temperature) {
+        const ReuseMode set(mode);
+        Run run;
+        std::atomic<uint64_t> repairs{0};
+        std::atomic<int> samples{0};
+        LookAssistDynamicConfig config;
+        config.sampleIntervalSeconds = 0.06;
+        llrpResetDebugRunCount();
+        const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
+            clips[0]->clip, clips[0]->proc, 0, 3, LookAssistKeyframe{0, 0, temperature, 0}, LookAssistWhiteBalanceBounds{}, downscale, 1,
+            config, &run.curve, std::function<bool()>(),
+            [&](int, int) { repairs += llrpGetDebugRunCount(); llrpResetDebugRunCount(); ++samples; },   // on each sampling thread
+            parallel, &run.workers, nullptr, &run.measured);
+        ASSERT_TRUE(ok && run.measured);
+        run.repairs = repairs + llrpGetDebugRunCount();
+        run.samples = samples;
+        return run;
+    };
+    // Which picture has a patch follows from the thumbnail, so the first of these settings that gives one is taken.
+    bool hadPatches = false;
+    for (const auto &[downscale, temperature] : {std::pair(2, 5600), std::pair(4, 5600), std::pair(2, 3000), std::pair(4, 8000)})
+    {
+        const Run off = sample(MLV_ANALYSIS_FRAME_REUSE_OFF, {}, downscale, temperature);
+        ASSERT_TRUE(off.samples >= 4);   // enough for the extra workers
+        if (off.repairs == uint64_t(off.samples)) continue;   // one for each frame, the anchor's among them: no patch
+        hadPatches = true;
+        for (const auto &parallel : {std::vector<mlvObject_t *>(), others})
+        {
+            const Run on = sample(MLV_ANALYSIS_FRAME_REUSE_ON, parallel, downscale, temperature);
+            ASSERT_EQ(int(parallel.size()) + 1, on.workers);
+            ASSERT_EQ(uint64_t(on.samples), on.repairs);
+            ASSERT_EQ(off.curve.serialize().toStdString(), on.curve.serialize().toStdString());
+            ASSERT_EQ(digestOf(off.curve), digestOf(on.curve));
+        }
+        break;
+    }
+    ASSERT_TRUE(hadPatches);
+}
+// The copy says everything about its frame that the frame's own run said, and the solve on it gives the balance of a fresh decode.
+TEST(LookAssistSamplerFrameReuse, ACopyWithADarkFrameTellsWhatItsOwnRunTold)
+{
+    DualIsoClip dual(tinyFixture);
+    ASSERT_TRUE(dual.clip != nullptr);
+    dual.loadDarkFrame();
+    const Decode fresh = decode(dual.clip, 1);
+    ASSERT_EQ(0, fresh.failed);
+    ASSERT_TRUE(fresh.levelsKnown && fresh.dark);
+    ASSERT_EQ(int(LLRP_DUAL_ISO_OUTCOME_APPLIED), fresh.outcome);
+
+    const int x = getMlvWidth(dual.clip) / 2, y = getMlvHeight(dual.clip) / 2;
+    const auto solve = [&](int &temperature, int &tint) {
+        llrpResetDebugRunCount();
+        temperature = tint = -12345;
+        return findMlvWhiteBalanceIsolated(dual.clip, 1, x, y, &temperature, &tint, 0);
+    };
+    int freshTemperature = 0, freshTint = 0;
+    const int freshSolved = solve(freshTemperature, freshTint);
+    ASSERT_EQ(uint64_t(1), llrpGetDebugRunCount());
+    {
+        const Armed armed(dual.clip, 1);
+        const Decode first = decode(dual.clip, 1);
+        ASSERT_EQ(uint64_t(1), first.repairs);
+        ASSERT_TRUE(first.sameFrame(fresh));
+        const Decode copy = decode(dual.clip, 1);
+        ASSERT_EQ(uint64_t(0), copy.repairs);
+        ASSERT_TRUE(copy.sameFrame(fresh));
+        int temperature = 0, tint = 0;
+        const int solved = solve(temperature, tint);
+        ASSERT_EQ(uint64_t(0), llrpGetDebugRunCount());
+        ASSERT_EQ(freshSolved, solved);
+        ASSERT_EQ(freshTemperature, temperature);
+        ASSERT_EQ(freshTint, tint);
+        ASSERT_TRUE(llrpDarkFrameAppliedForCurrentThread(dual.clip));
+        // The solve debayers over its input. The next copy is still the frame.
+        ASSERT_TRUE(decode(dual.clip, 1).sameFrame(fresh));
+    }
+    // The sampler accepts the sample after the copy: its check asks for the dark frame and for the reconstruction.
+    const OneFrame kept = sampleOneFrame(dual, patchAnchor);
+    ASSERT_TRUE(kept.ok);
+    ASSERT_EQ(uint64_t(1), kept.repairs);
+    const ReuseMode off(MLV_ANALYSIS_FRAME_REUSE_OFF);
+    const OneFrame twice = sampleOneFrame(dual, patchAnchor);
+    ASSERT_TRUE(twice.ok);
+    ASSERT_EQ(uint64_t(2), twice.repairs);
+    ASSERT_EQ(twice.curve.serialize().toStdString(), kept.curve.serialize().toStdString());
+}
+
+TEST(LookAssistSamplerFrameReuse, NothingElseGetsTheStoredFrame)
+{
+    DualIsoClip dual(tinyFixture), other(tinyFixture);
+    ASSERT_TRUE(dual.clip != nullptr && other.clip != nullptr);
+    const Decode zero = decode(dual.clip, 0);
+    const Decode one = decode(dual.clip, 1);
+    ASSERT_TRUE(zero.failed == 0 && one.failed == 0);
+    ASSERT_FALSE(zero.bayer == one.bayer);
+    {
+        const Armed armed(dual.clip, 1);
+        ASSERT_EQ(uint64_t(1), decode(dual.clip, 1).repairs);
+        // Another frame, before and after the copy. It is not stored either.
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            const Decode another = decode(dual.clip, 0);
+            ASSERT_EQ(uint64_t(1), another.repairs);
+            ASSERT_TRUE(another.sameFrame(zero));
+            ASSERT_EQ(uint64_t(0), decode(dual.clip, 1).repairs);
+        }
+        ASSERT_EQ(uint64_t(1), decode(other.clip, 1).repairs);   // another clip, of the same file
+        // Another thread, which counts its own runs.
+        Decode there;
+        std::thread([&] { there = decode(dual.clip, 1); }).join();
+        ASSERT_EQ(uint64_t(1), there.repairs);
+        ASSERT_TRUE(there.sameFrame(one));
+        // The chroma smooth override asks for another picture.
+        llrpResetDebugRunCount();
+        std::vector<uint16_t> smooth(one.bayer.size());
+        int shift = 0;
+        ASSERT_EQ(0, getMlvRawFrameProcessedUint16DirectWithChromaSmooth(dual.clip, 1, smooth.data(), &shift, CS_OFF));
+        ASSERT_EQ(uint64_t(1), llrpGetDebugRunCount());
+        // A caller that was stopped gets no copy: its decode is refused, as without the store.
+        {
+            const ReceiptApplier::AnalysisIoScope stopped([] { return true; });
+            ASSERT_TRUE(decode(dual.clip, 1).failed != 0);
+        }
+    }
+    ASSERT_EQ(uint64_t(1), decode(dual.clip, 1).repairs);   // after the end
+
+    // A decode that failed leaves nothing, and the next one is a real one. (Its reads were stopped, which marks no frame as bad.)
+    const Armed armed(dual.clip, 1);
+    {
+        const ReceiptApplier::AnalysisIoScope stopped([] { return true; });
+        ASSERT_TRUE(decode(dual.clip, 1).failed != 0);
+    }
+    const Decode after = decode(dual.clip, 1);
+    ASSERT_EQ(uint64_t(1), after.repairs);
+    ASSERT_TRUE(after.sameFrame(one));
+}
+
+// A reconstruction that failed is not kept: the next caller tries it again, as without the store.
+TEST(LookAssistSamplerFrameReuse, AFrameWhoseRepairFailedIsNotKept)
+{
+    DualIsoClip dual(tinyFixture);
+    ASSERT_TRUE(dual.clip != nullptr);
+    dual.clip->llrawproc->analysis_calibration = {1, -1, 0.0, 0, 0, 0, 0};   // no reconstruction can use this match
+    const Armed armed(dual.clip, 1);
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        const Decode failed = decode(dual.clip, 1);
+        ASSERT_EQ(int(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED), failed.outcome);
+        ASSERT_EQ(uint64_t(1), failed.repairs);
+    }
+}
+
+// A sample that ends early, between its thumbnail and its patch solve, leaves nothing armed on the thread.
+TEST(LookAssistSamplerFrameReuse, ASampleThatEndsEarlyLeavesNothingBehind)
+{
+    DualIsoClip dual(tinyFixture);
+    ASSERT_TRUE(dual.clip != nullptr);
+    bool anchorDone = false;
+    llrpResetDebugRunCount();
+    LookAssistDynamicConfig config;
+    config.sampleIntervalSeconds = 0.01;
+    LookAssistKeyframeCurve curve;
+    const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
+        dual.clip, dual.proc, 0, 1, patchAnchor, LookAssistWhiteBalanceBounds{}, 4, 1, config, &curve,
+        [&] { return anchorDone && llrpGetDebugRunCount() > 0; },
+        [&](int completed, int) { if (completed == 1) { llrpResetDebugRunCount(); anchorDone = true; } });
+    ASSERT_FALSE(ok);
+    ASSERT_EQ(uint64_t(1), llrpGetDebugRunCount());   // the thumbnail's repair was made, the patch solve was not started
+    ASSERT_EQ(uint64_t(1), decode(dual.clip, 1).repairs);
+}

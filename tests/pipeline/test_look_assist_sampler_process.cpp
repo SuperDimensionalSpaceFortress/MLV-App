@@ -886,6 +886,10 @@ Sampler::IsolatedOutcome outcomeOf(const Sampler::IsolatedSampler &child, Sample
     return outcome;
 }
 
+// The end of a record that no child gave the curve for.
+const QString noChildTimes = QStringLiteral(
+    " launch_ms=-1 first_sample_ms=-1 last_sample_ms=-1 samples=-1 child_cpu_ms=-1 child_read_mb=-1");
+
 // A failed child: the in-process sampler ran once, gave the in-process curve, and says why it had to.
 void assertFellBackOnce(const Arm &arm, const Arm &reference, const char *reason, int launches, int childProgress = 0)
 {
@@ -900,6 +904,7 @@ void assertFellBackOnce(const Arm &arm, const Arm &reference, const char *reason
     ASSERT_TRUE(arm.childrenGone());
     ASSERT_TRUE(arm.result.recordFields().startsWith(
         QStringLiteral("mode=inprocess fallback=%1 elapsed_ms=").arg(QLatin1String(reason))));
+    ASSERT_TRUE(arm.result.recordFields().endsWith(noChildTimes));
 }
 
 } // namespace
@@ -986,10 +991,27 @@ TEST(LookAssistSamplerProcess, ChildCurveEqualsTheInProcessCurve)
     ASSERT_TRUE(here.progress == child.progress);  // "Keyframing Look (n/m)" counts the same
     ASSERT_TRUE(child.progress.size() > 1);
     // The records differ in mode and time only.
-    const auto digest = [](const Arm &arm) { return arm.result.recordFields().section(QStringLiteral("curve_sha256="), 1); };
+    const auto digest = [](const Arm &arm) {
+        return arm.result.recordFields().section(QStringLiteral("curve_sha256="), 1).section(QLatin1Char(' '), 0, 0);
+    };
     ASSERT_EQ(64, static_cast<int>(digest(child).size()));
     ASSERT_EQ(digest(here).toStdString(), digest(child).toStdString());
     ASSERT_TRUE(child.result.recordFields().startsWith(QStringLiteral("mode=child fallback=none elapsed_ms=")));
+    // Where the child's time went: behind the older fields, in this order.
+    QStringList names;
+    for (const QString &field : child.result.recordFields().split(QLatin1Char(' '))) names << field.section(QLatin1Char('='), 0, 0);
+    ASSERT_EQ(std::string("mode fallback elapsed_ms curve_sha256 launch_ms first_sample_ms last_sample_ms samples child_cpu_ms child_read_mb"),
+              names.join(QLatin1Char(' ')).toStdString());
+    const Sampler::ChildTimes &times = child.result.child;
+    ASSERT_TRUE(times.launchMs != -1 && times.launchMs <= times.firstSampleMs && times.firstSampleMs <= times.lastSampleMs
+                && times.lastSampleMs <= child.result.elapsedMs);
+    ASSERT_EQ(qint64(child.progress.size()), times.samples);
+    ASSERT_TRUE(times.cpuMs >= 1);    // it repaired several frames
+    ASSERT_TRUE(times.readMb > 0);   // and it read them from a clip of several MB
+    ASSERT_TRUE(child.result.recordFields().endsWith(
+        QStringLiteral(" launch_ms=%1 first_sample_ms=%2 last_sample_ms=%3 samples=%4 child_cpu_ms=%5 child_read_mb=%6")
+            .arg(times.launchMs).arg(times.firstSampleMs).arg(times.lastSampleMs).arg(times.samples).arg(times.cpuMs).arg(times.readMb)));
+    ASSERT_TRUE(here.result.recordFields().endsWith(noChildTimes));
 }
 
 // The player's usual count. The child's reply is refused unless it opened all four private clips.
@@ -2202,6 +2224,7 @@ TEST(LookAssistSamplerProcess, TheSwitchKeepsSamplingInProcess)
     ASSERT_EQ(size_t(0), arm.childPids.size());
     ASSERT_TRUE(arm.result.success && !arm.result.sampledInChild);
     ASSERT_TRUE(arm.result.recordFields().startsWith(QStringLiteral("mode=inprocess fallback=none elapsed_ms=")));
+    ASSERT_TRUE(arm.result.recordFields().endsWith(noChildTimes));
 }
 
 TEST(LookAssistSamplerProcess, TheChildIsNeverRunFromTheGuiThread)
@@ -2692,6 +2715,9 @@ TEST(LookAssistSamplerProcess, AChildThatStartsTooLateIsNotTaken)
     for (const bool late : {false, true})
     {
         LookAssistTempFolderTestAccess::JobObject job;
+        Sampler::ChildTimes times;
+        job.readUse(times);   // there is no job yet: what cannot be read stays unknown
+        ASSERT_TRUE(times.cpuMs == -1 && times.readMb == -1);
         QProcess child;
         child.setProgram(QStringLiteral("cmd.exe"));
         child.setArguments({QStringLiteral("/c"), QStringLiteral("pause")});   // until its input is closed or it is ended

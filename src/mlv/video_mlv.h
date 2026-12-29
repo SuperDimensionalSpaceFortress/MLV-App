@@ -694,6 +694,21 @@ int getMlvRawFrameProcessedUint16Direct(mlvObject_t * video,
                                         uint64_t frameIndex,
                                         uint16_t * outputFrame,
                                         int * bit_shift);
+/* LOOK-ASSIST-SAMPLER-FINISH-TIME-1: keeps ONE decoded and corrected Bayer frame, for the calling thread only, so that the
+ * dynamic Look Assist sampler does not repair a Dual ISO frame again for its white balance patch. Between Begin and End the
+ * first successful getMlvRawFrameProcessedUint16Direct() of exactly this clip and frame on this thread is copied, and each
+ * later one gets that copy, with the bit shift, output levels, dark-frame mark and Dual ISO outcome of the frame's own run
+ * (llrpSetLastRunResultForCurrentThread). Every other clip, frame, thread and entry, the chroma smooth override included,
+ * decodes as always, and so does this one when the decode or a correction failed or there was no memory for the copy (one
+ * uint16 per pixel, freed by End).
+ * Only for a caller that changes no raw setting of the clip between the two. Begin again replaces the frame. */
+void mlvAnalysisFrameReuseBegin(const mlvObject_t * video, uint64_t frameIndex);
+void mlvAnalysisFrameReuseEnd(void);
+/* TEST SEAM ONLY, for the whole process: OFF arms nothing, NO_MEMORY fails the copy. */
+#define MLV_ANALYSIS_FRAME_REUSE_ON 0
+#define MLV_ANALYSIS_FRAME_REUSE_OFF 1
+#define MLV_ANALYSIS_FRAME_REUSE_NO_MEMORY 2
+void mlvSetAnalysisFrameReuseModeForTest(int mode);
 int getMlvRawFrameProcessedUint16DirectWithChromaSmooth(mlvObject_t * video,
                                                         uint64_t frameIndex,
                                                         uint16_t * outputFrame,

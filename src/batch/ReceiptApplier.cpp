@@ -2643,6 +2643,19 @@ mlv_processed_thumbnail_settings_t ReceiptApplier::dynamicLookAssistMeterSetting
     return settings;
 }
 
+namespace {
+
+// Arms the one-frame store of this thread (video_mlv.h) for one sampled frame, and always disarms it.
+struct AnalysisFrameReuse
+{
+    AnalysisFrameReuse( const mlvObject_t *clip, uint64_t frame ) { mlvAnalysisFrameReuseBegin( clip, frame ); }
+    ~AnalysisFrameReuse() { mlvAnalysisFrameReuseEnd(); }
+    AnalysisFrameReuse( const AnalysisFrameReuse & ) = delete;
+    AnalysisFrameReuse &operator=( const AnalysisFrameReuse & ) = delete;
+};
+
+} // namespace
+
 bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                   const processingObject_t *baseProcessing,
                                                   int cutIn0,
@@ -2799,6 +2812,8 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         }
 
         if( isCancelled && isCancelled() ) return sample;
+        // The patch solve below reads the frame that this thumbnail is made from. Ends with this sample, whatever way it ends.
+        const AnalysisFrameReuse reuse( workerMlv, static_cast<uint64_t>( frame ) );
         if( !get_area_average_downscale_thumnail_with_processing_cachefree(
                 workerMlv, frame, ds, workerCores, workerProc, &settings, workerThumb.data() ) )
         {
@@ -2833,7 +2848,8 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         }
         sample.exposure = qBound( kLookAssistExposureMin, anchorKeyframe.exposure + dExp, kLookAssistExposureMax );
 
-        // The isolated patch solve decodes and reconstructs this frame again.
+        // The isolated patch solve debayers this frame at full size. Its decode and
+        // reconstruction are the thumbnail's own (AnalysisFrameReuse above).
         // Only skip the patch when both frames have broad neutral midtones.
         // A rejected patch still needs the graded reference for the residual.
         const auto pair = lookAssistDynamicNeutralPair(

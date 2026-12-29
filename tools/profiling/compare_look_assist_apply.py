@@ -90,6 +90,8 @@ _DYNAMIC_EVENTS = ("look_assist.dynamic.sample_rejected", "look_assist.dynamic.s
 # sample_start is not here: dynamic_replay knows its whole list.
 _NAMED_EVENTS = tuple(event for event in _DYNAMIC_EVENTS if event != "look_assist.dynamic.sample_start") + ANALYSIS_START_EVENTS + (
     "look_assist.setSliders.begin", "look_assist.setSliders.end", "look_assist.apply.timing", "gui_smoke.look_assist_settle")
+# Where the time of a sampler child went, at the end of the player's sampler record. A player from before them writes none of them.
+_SAMPLER_TIMES = ("launch_ms", "first_sample_ms", "last_sample_ms", "samples", "child_cpu_ms", "child_read_mb")
 _SLIDER_LIMITS = {"exp": (-400, 400), "temp": (2000, 10000), "tint": (-100, 100)}
 _MAX_EXPOSURE_EXCURSION = 200     # LookAssistDynamicConfig::maxExposureExcursion, which GUI jobs leave at its default
 _CURVE_KEY_RX = re.compile(r"(0|[1-9][0-9]{0,9})" + r":(0|-?[1-9][0-9]{0,9})" * 3)
@@ -166,12 +168,16 @@ def _names_by_event(text):
 
 
 def _name_differences(control_text, treatment_text):
-    """What stands in the rows of one arm only. Which rows there are, and how many, can differ between healthy arms."""
+    """What stands in the rows of one arm only. Which rows there are, and how many, can differ between healthy arms.
+
+    So can the times of the sampler child: one arm can be a player from before them. dynamic_replay wants all of them or none.
+    """
     arms = {"control": _names_by_event(control_text), "treatment": _names_by_event(treatment_text)}
     return [f"{event}: {name} at line {number} is in the {arm} only"
             for arm, other in (("control", "treatment"), ("treatment", "control"))
             for event, names in arms[arm].items() if event in arms[other]
-            for name, number in names.items() if name not in arms[other][event]]
+            for name, number in names.items() if name not in arms[other][event]
+            and not (event == "look_assist.dynamic.sampler" and name in _SAMPLER_TIMES)]
 
 
 def parse_log(text, *, strict_inputs=False):
@@ -484,6 +490,10 @@ def dynamic_replay(rows, arm):
                     or int(fields["elapsed_ms"]) >= 2**63
                     or not re.fullmatch(r"none|[a-f0-9]{64}", sampler_digest or "")):
                 return events, f"{arm}: invalid sampler record at line {number}"
+            times = [fields[key] or "" for key in _SAMPLER_TIMES if key in fields]
+            if times and (len(times) != len(_SAMPLER_TIMES)
+                          or not all(re.fullmatch(r"-1|0|[1-9][0-9]{0,18}", value) and int(value) < 2**63 for value in times)):
+                return events, f"{arm}: invalid times of the sampler child at line {number}"
             if state == "sampling":
                 state = "sampled"
             continue

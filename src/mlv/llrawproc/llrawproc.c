@@ -6276,6 +6276,34 @@ int llrpLastOutputLevelsForCurrentThread(const mlvObject_t * video, int * bit_de
     return 1;
 }
 
+int llrpGetLastRunResultForCurrentThread(const mlvObject_t * video, llrpLastRunResult_t * result)
+{
+    if (!video || !video->llrawproc || !result) return 0;
+    memset(result, 0, sizeof(*result));
+    result->levels_known = llrpLastOutputLevelsForCurrentThread(video,
+                                                                &result->bit_depth,
+                                                                &result->black_level,
+                                                                &result->white_level);
+    result->dark_frame_applied = llrpDarkFrameAppliedForCurrentThread(video);
+    result->dual_iso_outcome = g_llrawproc_last_dual_iso_outcome;
+    if (!video->llrawproc->fix_raw) return 1;
+    return result->levels_known
+        && (!video->llrawproc->dark_frame || result->dark_frame_applied)
+        && result->dual_iso_outcome != LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED;
+}
+
+void llrpSetLastRunResultForCurrentThread(const mlvObject_t * video, const llrpLastRunResult_t * result)
+{
+    if (!video || !result) return;
+    llrpResetLastRunTimingForCurrentThread();
+    g_llrawproc_last_dual_iso_outcome = result->dual_iso_outcome;
+    g_llrawproc_subtracted_video = result->dark_frame_applied ? video : NULL;
+    g_llrawproc_last_output_levels_video = result->levels_known ? video : NULL;
+    g_llrawproc_last_output_bit_depth = result->bit_depth;
+    g_llrawproc_last_output_black_level = result->black_level;
+    g_llrawproc_last_output_white_level = result->white_level;
+}
+
 /* HFR-NATIVE-M16-1457-RECON-LUT-KEEP-1: the runtime levels only. The worker's
  * raw2ev/ev2raw LUTs are left alone: they are a pure function of the black level
  * they were built for (get_raw2ev/get_ev2raw read nothing else but the

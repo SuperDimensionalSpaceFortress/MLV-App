@@ -723,6 +723,37 @@ class DynamicCompletionTests(unittest.TestCase):
             self.assertEqual(("identical", [], []), self._strict(good, treatment))
             self.assertEqual(("identical", [], []), self._strict(treatment, good))
 
+    def test_a_sampler_record_with_the_times_of_the_child_is_read_as_before(self):
+        # LOOK-ASSIST-SAMPLER-FINISH-TIME-1: the player writes six more fields at the end of the record. They say where the time went,
+        # so they may differ between the arms, and a log from before them still compares with one that has them.
+        good = self._healthy()
+        written = re.search(r"mode=child fallback=none elapsed_ms=1840 curve_sha256=[a-f0-9]{64}", good).group(0)
+        child = " launch_ms=41 first_sample_ms=900 last_sample_ms=1790 samples=31 child_cpu_ms=6400 child_read_mb=212"
+        unread = " launch_ms=-1 first_sample_ms=-1 last_sample_ms=-1 samples=-1 child_cpu_ms=-1 child_read_mb=-1"
+        with open(os.path.join(_ROOT, "platform", "qt", "DynamicLookAssistSampler.h"), encoding="utf-8") as stream:
+            source = "".join(re.findall(r'"([^"]*)"', stream.read().split("QString recordFields() const", 1)[1].split("ProgressCallback", 1)[0]))
+        self.assertIn(re.sub(r"=-?\d+", "=", unread), re.sub(r"=%\d+", "=", source))   # the names and the order that the player writes
+        logs = [good] + [good.replace(written, written + more) for more in (child, unread)]
+        logs.append(good.replace(written, written.replace("mode=child", "mode=inprocess") + unread))
+        self.assertEqual(4, len(set(logs)))
+        for control, treatment in itertools.product(logs, repeat=2):
+            self.assertEqual(("identical", [], []), self._strict(control, treatment))
+        for old, new in (("mode=child", "mode=other"), ("fallback=none", "fallback=late"), ("elapsed_ms=1840", "elapsed_ms=-1"),
+                         ("curve_sha256=", "curve_sha256=0")):
+            with self.subTest(field=old):
+                bad = logs[1].replace(written, written.replace(old, new))
+                self.assertNotEqual(logs[1], bad)
+                self.assertEqual("differs", self._strict(bad, bad)[0])
+        # All six or none, and each a number that the player can write. Any other name in one arm is still a difference.
+        for old, new in [(part, "") for part in re.findall(r" \w+=\d+", child)] + [
+                ("launch_ms=41", "launch_ms="), ("samples=31", "samples=-2"), ("child_cpu_ms=6400", "child_cpu_ms=6400.5"),
+                ("child_read_mb=212", "child_read_mb=" + "9" * 19), (child, child + " launch=1"), (child, child + " 7"), (child, child + " samples=31")]:
+            with self.subTest(old=old, new=new):
+                bad = good.replace(written, written + child.replace(old, new))
+                self.assertNotEqual(logs[1], bad)
+                self.assertEqual("differs", self._strict(good, bad)[0])
+                self.assertEqual("differs", self._strict(bad, good)[0])
+
     def test_every_event_that_a_healthy_replay_needs_is_needed(self):
         good = self._healthy()
         for event in ("look_assist.apply.result", "look_assist.dynamic.sample_start", "look_assist.dynamic.sampler",

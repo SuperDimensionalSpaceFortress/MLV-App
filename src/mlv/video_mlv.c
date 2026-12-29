@@ -5709,6 +5709,72 @@ int getMlvRawFrameUint16Uncached(mlvObject_t * video, uint64_t frameIndex, uint1
     return getMlvRawFrameUint16Direct(video, frameIndex, unpackedFrame);
 }
 
+/* LOOK-ASSIST-SAMPLER-FINISH-TIME-1: the one frame of mlvAnalysisFrameReuseBegin (contract in video_mlv.h). */
+typedef struct
+{
+    const mlvObject_t * video;      /* NULL: not armed */
+    uint64_t frame_index;
+    uint16_t * bayer;               /* NULL: nothing stored yet */
+    size_t bytes;
+    int bit_shift;
+    llrpLastRunResult_t run;
+} mlv_analysis_frame_reuse_t;
+static MLV_THREAD_LOCAL mlv_analysis_frame_reuse_t g_mlv_analysis_frame_reuse;
+static int g_mlv_analysis_frame_reuse_test_mode = MLV_ANALYSIS_FRAME_REUSE_ON;
+
+void mlvSetAnalysisFrameReuseModeForTest(int mode)
+{
+    __atomic_store_n(&g_mlv_analysis_frame_reuse_test_mode, mode, __ATOMIC_RELEASE);
+}
+
+static int mlv_analysis_frame_reuse_test_mode(void)
+{
+    return __atomic_load_n(&g_mlv_analysis_frame_reuse_test_mode, __ATOMIC_ACQUIRE);
+}
+
+void mlvAnalysisFrameReuseEnd(void)
+{
+    free(g_mlv_analysis_frame_reuse.bayer);
+    memset(&g_mlv_analysis_frame_reuse, 0, sizeof(g_mlv_analysis_frame_reuse));
+}
+
+void mlvAnalysisFrameReuseBegin(const mlvObject_t * video, uint64_t frameIndex)
+{
+    mlvAnalysisFrameReuseEnd();
+    if (mlv_analysis_frame_reuse_test_mode() == MLV_ANALYSIS_FRAME_REUSE_OFF) return;
+    g_mlv_analysis_frame_reuse.video = video;
+    g_mlv_analysis_frame_reuse.frame_index = frameIndex;
+}
+
+static int mlv_analysis_frame_reuse_armed_for(const mlvObject_t * video, uint64_t frameIndex)
+{
+    return video && g_mlv_analysis_frame_reuse.video == video && g_mlv_analysis_frame_reuse.frame_index == frameIndex;
+}
+
+/* 1: outputFrame holds the stored frame. A caller that was stopped goes on to the decode, which refuses it as always. */
+static int mlv_analysis_frame_reuse_copy_out(uint16_t * outputFrame, size_t bytes, int * bit_shift)
+{
+    const mlv_analysis_frame_reuse_t * const kept = &g_mlv_analysis_frame_reuse;
+    if (!kept->bayer || kept->bytes != bytes || mlvAnalysisStopped()) return 0;
+    memcpy(outputFrame, kept->bayer, bytes);
+    if (bit_shift) *bit_shift = kept->bit_shift;
+    llrpSetLastRunResultForCurrentThread(kept->video, &kept->run);
+    return 1;
+}
+
+static void mlv_analysis_frame_reuse_store(const uint16_t * frame, size_t bytes, int bit_shift)
+{
+    mlv_analysis_frame_reuse_t * const kept = &g_mlv_analysis_frame_reuse;
+    free(kept->bayer);
+    kept->bayer = NULL;
+    if (!llrpGetLastRunResultForCurrentThread(kept->video, &kept->run)) return;
+    if (mlv_analysis_frame_reuse_test_mode() != MLV_ANALYSIS_FRAME_REUSE_NO_MEMORY) kept->bayer = malloc(bytes);
+    if (!kept->bayer) return;
+    memcpy(kept->bayer, frame, bytes);
+    kept->bytes = bytes;
+    kept->bit_shift = bit_shift;
+}
+
 static int getMlvRawFrameProcessedUint16DirectImpl(mlvObject_t * video,
                                                    uint64_t frameIndex,
                                                    uint16_t * outputFrame,
@@ -5722,6 +5788,13 @@ static int getMlvRawFrameProcessedUint16DirectImpl(mlvObject_t * video,
     mlv_reset_last_raw_stage_telemetry();
     g_mlv_last_llrawproc_ms = 0.0;
     g_mlv_last_raw_float_convert_ms = 0.0;
+
+    const int reuse = !chroma_smooth_override_enabled && mlv_analysis_frame_reuse_armed_for(video, frameIndex);
+    if (reuse)
+    {
+        if (mlv_analysis_frame_reuse_copy_out(outputFrame, output_frame_size, bit_shift)) return 0;
+        llrpResetLastOutputLevelsForCurrentThread();    /* the levels stored below are then this run's or none */
+    }
 
     const double unpack_start = mlv_stage_timing_now();
     if(getMlvRawFrameUint16Direct(video, frameIndex, outputFrame))
@@ -5768,10 +5841,12 @@ static int getMlvRawFrameProcessedUint16DirectImpl(mlvObject_t * video,
     mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
 
+    const int frame_bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
     if (bit_shift)
     {
-        *bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
+        *bit_shift = frame_bit_shift;
     }
+    if (reuse) mlv_analysis_frame_reuse_store(outputFrame, output_frame_size, frame_bit_shift);
 
     return 0;
 }

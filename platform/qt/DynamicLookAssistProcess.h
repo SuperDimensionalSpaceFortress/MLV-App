@@ -26,6 +26,7 @@
 #include <QUuid>
 
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -646,6 +647,7 @@ private:
     static Outcome run(const Sampler::Job &job, const OpenClip &open, Request::Writer writer, const Options &options,
                        const std::function<bool()> &cancelled, const Sampler::ProgressCallback &progress)
     {
+        const auto calledAt = std::chrono::steady_clock::now();
         const QByteArray &openStamp = open.stamp;
         const auto *app = QCoreApplication::instance();
         if (!app || QThread::currentThread() == app->thread()) return fallback(QStringLiteral("wrong_thread"));
@@ -734,6 +736,16 @@ private:
         bool stopped = false;
         if (!jobObject.start(child, cancelled, stopped)) return stopped ? Outcome() : fallback(QStringLiteral("launch_failed"));
         const qint64 pid = child.processId();
+        Sampler::ChildTimes times;
+        const auto sinceCall = [calledAt]() -> qint64 {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - calledAt).count();
+        };
+        times.launchMs = sinceCall();
+        const auto noteProgress = [&](int completed, int total) {
+            times.lastSampleMs = sinceCall();
+            if (times.firstSampleMs == -1) times.firstSampleMs = times.lastSampleMs;
+            progress(completed, total);
+        };
 
         if (child.write(packet) != packet.size()) return fallback(QStringLiteral("request_not_sent"));
         child.closeWriteChannel();
@@ -748,11 +760,13 @@ private:
             const qint64 now = clock.elapsed();
             const QString late = silence.late(now);
             if (!late.isEmpty()) return fallback(late);
-            if (!frames.feed(bytes, progress)) return fallback(QStringLiteral("bad_reply"));
+            if (!frames.feed(bytes, noteProgress)) return fallback(QStringLiteral("bad_reply"));
             silence.seen(now, frames.records());
             if (ended) break;
         }
         if (cancelled()) return {};
+        times.samples = frames.records();
+        jobObject.readUse(times);   // the child has ended, and its job still counts it
         if (child.exitStatus() != QProcess::NormalExit) return fallback(QStringLiteral("child_crashed"));
         if (child.exitCode() != 0) return fallback(QStringLiteral("child_exit_%1").arg(child.exitCode()));
         if (!frames.complete()) return fallback(QStringLiteral("bad_reply"));
@@ -782,6 +796,7 @@ private:
         outcome.allSamplesMeasured = measurement.allSamplesMeasured;
         outcome.sourceIdentityMatched = !openStamp.isEmpty()
             && (job.expectedSourceStamp.isEmpty() || openStamp == job.expectedSourceStamp);
+        outcome.times = times;
         return outcome;
     }
 
@@ -831,6 +846,16 @@ private:
         {
             if (handle) CloseHandle(handle);
             handle = nullptr;
+        }
+
+        // The CPU time and the bytes read of every process that was in this job. What Windows does not tell stays -1.
+        void readUse(Sampler::ChildTimes &times) const
+        {
+            JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION use = {};
+            if (!handle || !QueryInformationJobObject(handle, JobObjectBasicAndIoAccountingInformation, &use, sizeof(use), nullptr))
+                return;
+            times.cpuMs = (use.BasicInfo.TotalUserTime.QuadPart + use.BasicInfo.TotalKernelTime.QuadPart) / 10000;   // from 100 ns
+            times.readMb = qint64((use.IoInfo.ReadTransferCount + 500000) / 1000000);
         }
 
         template <typename UpdateFn>
