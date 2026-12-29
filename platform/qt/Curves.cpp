@@ -33,6 +33,7 @@ Curves::Curves(QWidget *parent)
     m_pProcessing = NULL;
     m_pFrameChanged = NULL;
     m_LoadAll = false;
+    m_loadDefault = false;
     m_drawOnly = false;
     resetLines();
 }
@@ -166,10 +167,8 @@ void Curves::setConfiguration(QString config)
     // A text without a usable curve becomes the default curve here and loads
     // like any other: a return kept the curve of the clip before.
     ReceiptSettings::usableGradation( config );
-    // The engine keeps its table when it finds no memory for a new one. The straight line needs none, so it goes in
-    // first, and a default that fails leaves it instead of the curve of the clip before. An empty element of a receipt
-    // is loaded as this same text.
-    if( config == ReceiptSettings().gradationCurve() ) resetLines();
+    // See paintLine for the default. An empty element of a receipt is loaded as this same text.
+    m_loadDefault = config == ReceiptSettings::defaultGradationCurve();
     for( int i = 0; i < 4; i++ )
     {
         QVector<QPointF> *line;
@@ -207,6 +206,7 @@ void Curves::setConfiguration(QString config)
     m_LoadAll = true;
     paintElement();
     m_LoadAll = false;
+    m_loadDefault = false;
 }
 
 //Get a configuration string to save settings
@@ -395,7 +395,11 @@ void Curves::paintLine(QVector<QPointF> line, QPainter *pPainter, QColor color, 
     //Set Procesing Element if available
     if( !m_drawOnly && ( active || m_LoadAll ) )
     {
-        if( m_pProcessing != NULL ) processingSetGCurve( m_pProcessing, numIn, pXin, pYin, channel );
+        // The engine keeps its table when an install fails. A default that fails must not leave the curve of the clip
+        // before, so that channel then goes to the straight line, which needs no memory. Never before the install: a
+        // render that runs at the same time would read it.
+        if( m_pProcessing != NULL && processingSetGCurve( m_pProcessing, numIn, pXin, pYin, channel ) != 0 && m_loadDefault )
+            processingSetGCurve( m_pProcessing, 0, NULL, NULL, channel );
         if( m_pFrameChanged != NULL ) *m_pFrameChanged = true;
     }
 

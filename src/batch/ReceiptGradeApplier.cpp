@@ -116,7 +116,7 @@ static void applyHueVsCurve( processingObject_t *processing, const QString &conf
      * the widget. The flat default goes without points: the same table, and the engine resets the channel (r2,
      * adversary a423ff7f A4) without an allocation that could fail and keep an earlier curve. */
     std::vector<float> xs, ys;
-    if( config != ReceiptSettings().hueVsHue() )
+    if( config != ReceiptSettings::defaultHueCurve() )
     {
         const QList<QVector<float>> lines = ReceiptGradeApplier::parseCurveConfiguration( config, 1 );
         if( !lines.isEmpty() ) splitPoints( lines.first(), &xs, &ys );

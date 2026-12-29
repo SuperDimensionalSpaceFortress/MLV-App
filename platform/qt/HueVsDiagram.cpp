@@ -179,7 +179,7 @@ void HueVsDiagram::setConfiguration(QString config)
     ReceiptSettings::usableHueCurve( config );
     // The default is flat. Without points the engine resets the channel and allocates nothing, so an earlier curve goes
     // even when the load below finds no memory. The diagram types have the numbers of the engine's channels.
-    if( m_pProcessing != NULL && config == ReceiptSettings().hueVsHue() )
+    if( m_pProcessing != NULL && config == ReceiptSettings::defaultHueCurve() )
         processingSetHueVsCurves( m_pProcessing, 0, NULL, NULL, m_diagramType );
     QVector<QPointF> *line;
     line = &m_whiteLine;
