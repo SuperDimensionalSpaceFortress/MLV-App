@@ -5215,16 +5215,6 @@ LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
         preset.contrast = qMin( preset.contrast, 8 );
     }
 
-    // After every adjustment above, so the recovery sets a slider only where the scene's own preset does not already
-    // pull harder, and nothing is added on top of its range.
-    const LookAssistEttrSkyRecovery ettrSkyRecovery = lookAssistComputeEttrSkyRecovery(
-        scene, stats, displayStats, floorLiftedNightThumbnail, flatNoiseFloorThumbnail, highKeyScene );
-    if( ettrSkyRecovery.applied )
-    {
-        preset.highlights = qMin( preset.highlights, ettrSkyRecovery.targetHighlights );
-        preset.shadows = qMax( preset.shadows, ettrSkyRecovery.targetShadows );
-    }
-
     if( scene == LookAssistScene::BrightSun )
     {
         preset.shadows = qMin( preset.shadows, 6 );
@@ -5296,6 +5286,18 @@ LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
     // The only flavor code in this function: Classic never enters it. Tone sliders only; exposure and the white
     // balance deltas above are left exactly as the analysis made them.
     lookAssistApplyFlavorDeltas( &preset, scene, flavor );
+
+    // After every adjustment above (including flavor deltas), so recovery sets a slider only where the scene's own
+    // preset and flavor do not already pull harder, and nothing is added on top of its range.
+    const LookAssistEttrSkyRecovery ettrSkyRecovery = lookAssistComputeEttrSkyRecovery(
+        scene, stats, displayStats, floorLiftedNightThumbnail, flatNoiseFloorThumbnail, highKeyScene );
+    if( ettrSkyRecovery.applied )
+    {
+        preset.highlights = qMin( preset.highlights, ettrSkyRecovery.targetHighlights );
+        preset.shadows = qMax( preset.shadows, ettrSkyRecovery.targetShadows );
+        if( scene == LookAssistScene::BrightSun )
+            preset.shadows = qMin( preset.shadows, 6 );
+    }
 
     preset.contrast = qBound( -100, preset.contrast, 100 );
     preset.pivot = qBound( 0, preset.pivot, 100 );

@@ -13074,3 +13074,29 @@ TEST(LookAssistScene, EttrSkyMovesOnlyTwoSlidersAndStaysInItsRange)
     ASSERT_EQ( 0, opened[(int)LookAssistScene::ArtificialLights] );
     ASSERT_TRUE( opened[(int)LookAssistScene::Shade] > 0 && opened[(int)LookAssistScene::BrightSun] > 0 );
 }
+
+TEST(LookAssistScene, EttrSkyRecoveryAppliesAfterFlavorDeltas)
+{
+    LookAssistStats s = ettrLuma( 20.0, 110.0, 200.0 );
+    s.p05 = 10.0;
+    s.dynamicRange = 100.0;
+    s.hasSceneEv100 = true;
+    s.sceneEv100 = 16.0;
+    s.daylightPictureEvidence = true;
+
+    const LookAssistEttrSkyRecovery r = lookAssistComputeEttrSkyRecovery( LookAssistScene::Shade, s, nullptr );
+    ASSERT_TRUE( r.applied );
+    ASSERT_EQ( -50, r.targetHighlights );
+    ASSERT_EQ( 30, r.targetShadows );
+
+    for( const LookAssistFlavor flavor : { LookAssistFlavor::Classic,
+                                           LookAssistFlavor::Cinematic,
+                                           LookAssistFlavor::Film,
+                                           LookAssistFlavor::Vision50d,
+                                           LookAssistFlavor::Alexa } )
+    {
+        const LookAssistPreset p = presetForLookAssistScene( LookAssistScene::Shade, s, nullptr, nullptr, flavor );
+        ASSERT_TRUE( p.highlights <= r.targetHighlights );
+        ASSERT_TRUE( p.shadows >= r.targetShadows );
+    }
+}
