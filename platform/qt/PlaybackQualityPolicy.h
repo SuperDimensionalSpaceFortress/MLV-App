@@ -924,9 +924,11 @@ private:
  * actual CPU render/present work time vs. the clip's frame budget so:
  *  - weaker CPUs step down (1 -> 2 -> 4 -> 8) until real-time holds,
  *  - faster/future CPUs or lighter clips step up (8 -> 4 -> 2 -> 1) toward Full,
- *    but not while the presented cadence misses its budget,
+ *    but not while the mean of the last kDowngradeWindow present intervals is
+ *    above 110 percent of the budget,
  *  - a plain step down locks nothing: after a passing overload the scale comes
- *    back in the same play session, kUpgradeCooldownFrames later at the earliest,
+ *    back in the same play session, at the earliest when the warmup and the wait
+ *    that its last step down started are over,
  *  - a step down from the scale of the latest upgrade is a failed trial of that scale.
  *    It doubles the wait before the next upgrade, up to kMaxUpgradeCooldownFrames.
  *    Further steps of the same overload do not double it again,
@@ -943,7 +945,8 @@ struct PlaybackQualityCpuAutoScaleController
     /* About 8.5 minutes at 24 fps. */
     static constexpr int kMaxUpgradeCooldownFrames = 12288;
     /* The waits have nine values, 48 to 12288, and three scales can be tried (1, 2
-     * and 4). With three trials each, every wait is used at most once. */
+     * and 4). With three trials each, the length reaches the last value and no
+     * failed trial leaves it as it was. Every step down starts the wait again. */
     static constexpr int kMaxFailedTrialsPerScale = 3;
     static_assert( ( kUpgradeCooldownFrames << ( 3 * kMaxFailedTrialsPerScale - 1 ) )
                        == kMaxUpgradeCooldownFrames,
@@ -1133,16 +1136,16 @@ inline bool playbackCpuAutoScaleControllerOwnsScale( bool playing,
         && !autoDiagnosticActive;
 }
 
-/* What the owner rule above takes as "usable". */
+/* What the owner rule above takes as "usable". backendUsable answers for playback
+ * reconstruction, as the session decided it. A frame of this Play that CUDA rebuilt,
+ * by whatever route, shows that the backend works, until the device is lost or CUDA
+ * is suppressed. */
 inline bool playbackCudaReconUsableForScaleOwner( bool backendUsable,
                                                   bool cudaReconSeen,
                                                   bool cudaSuppressed,
                                                   bool sessionDeviceLost )
 {
-    (void)cudaReconSeen;
-    (void)cudaSuppressed;
-    (void)sessionDeviceLost;
-    return backendUsable;
+    return backendUsable || ( cudaReconSeen && !cudaSuppressed && !sessionDeviceLost );
 }
 
 /* The Auto sampler's decision as the present path applies it. While the CPU

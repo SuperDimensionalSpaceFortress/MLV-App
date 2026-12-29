@@ -638,11 +638,19 @@ struct MainWindowCudaReconOfFrame
 
 inline MainWindowCudaReconOfFrame mainWindowCudaReconOfPresentedFrame(const QJsonObject &telemetry)
 {
+    // The texture route also presents a Bayer that OpenGL compute or the CPU rebuilt.
+    const bool cudaTexture =
+        telemetry.value(QStringLiteral("gpu_playback_recon_texture_present_active")).toBool()
+        && telemetry.value(QStringLiteral("gpu_playback_recon_texture_present_handoff_mode")).toString()
+               != QStringLiteral("gl_compute_r16_zero_readback")
+        && !telemetry.value(QStringLiteral("gpu_playback_recon_texture_present_source")).toString()
+               .startsWith(QStringLiteral("cpu16_"));
     MainWindowCudaReconOfFrame frame;
     frame.playbackRecon =
-        telemetry.value(QStringLiteral("gpu_playback_recon_used")).toBool()
-        || telemetry.value(QStringLiteral("gpu_playback_recon_texture_present_active")).toBool();
-    frame.anyRecon = frame.playbackRecon;
+        telemetry.value(QStringLiteral("gpu_playback_recon_used")).toBool() || cudaTexture;
+    // The trusted export route, and a cached frame of any route, say so only here.
+    frame.anyRecon = frame.playbackRecon
+        || telemetry.value(QStringLiteral("picture_rebuilt_by_cuda")).toBool();
     return frame;
 }
 

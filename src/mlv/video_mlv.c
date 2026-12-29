@@ -2492,7 +2492,8 @@ static void mlv_store_processed_frame_8bit_cache_locked_with_scale(mlvObject_t *
                                                                    int prefetched,
                                                                    int scaleFactor,
                                                                    int phase4bPath,
-                                                                   int phase4bYCropRows)
+                                                                   int phase4bYCropRows,
+                                                                   int cudaRebuilt)
 {
     uint8_t * cache = mlv_prepare_processed_frame_8bit_cache_locked(video, rgb_frame_size);
     if (!cache)
@@ -2533,6 +2534,7 @@ static void mlv_store_processed_frame_8bit_cache_locked_with_scale(mlvObject_t *
     video->processed_8bit_cache_phase4b_y_crop_rows[slot] = phase4bYCropRows;
     video->processed_8bit_cache_state[slot] = MLV_PROCESSED_8BIT_PREFETCH_READY;
     video->processed_8bit_cache_prefetched[slot] = prefetched != 0;
+    video->processed_8bit_cache_cuda_rebuilt[slot] = cudaRebuilt != 0;
     video->processed_8bit_cache_generation[slot] = video->processed8_prefetch_generation;
 
     if (update_current_entry)
@@ -2562,6 +2564,7 @@ static void mlv_store_processed_frame_8bit_cache_locked(mlvObject_t * video,
                                                            update_current_entry,
                                                            prefetched,
                                                            1,
+                                                           0,
                                                            0,
                                                            0);
 }
@@ -2597,7 +2600,8 @@ static void mlv_store_processed_frame_8bit_cache_with_scale(mlvObject_t * video,
                                                             int prefetched,
                                                             int scaleFactor,
                                                             int phase4bPath,
-                                                            int phase4bYCropRows)
+                                                            int phase4bYCropRows,
+                                                            int cudaRebuilt)
 {
     /* Aggressive x1/x2/x4 playback is the hot sequential lane now. When the
      * foreground render is not already serving the direct8 path, the cache
@@ -2634,7 +2638,8 @@ static void mlv_store_processed_frame_8bit_cache_with_scale(mlvObject_t * video,
                                                            prefetched,
                                                            scaleFactor,
                                                            phase4bPath,
-                                                           phase4bYCropRows);
+                                                           phase4bYCropRows,
+                                                           cudaRebuilt);
     pthread_mutex_unlock(&video->processed8_prefetch_mutex);
     g_mlv_last_processed8_cache_store_ms += (mlv_stage_timing_now() - store_start) * 1000.0;
     mlv_stage_timing_note_elapsed("processed8_cache_store",
@@ -2779,6 +2784,10 @@ static int mlv_processed_frame_8bit_cache_try_copy(mlvObject_t * video,
             if (phase4bYCropRows)
             {
                 *phase4bYCropRows = video->processed_8bit_cache_phase4b_y_crop_rows[slot];
+            }
+            if (video->processed_8bit_cache_cuda_rebuilt[slot])
+            {
+                llrpNoteCudaRebuiltPictureForCurrentThread();
             }
             hit = 1;
 
@@ -3073,6 +3082,7 @@ static void mlv_processed8_prefetch_execute_task(const mlv_processed8_prefetch_t
 
         /* The task-level preview-policy envelope (set before the gate above)
          * is active here, matching what the foreground render uses. */
+        const uint64_t cudaRebuiltBefore = llrpGetCudaRebuiltPictureCountForCurrentThread();
         int renderOk = direct8Compatible
             ? mlv_render_processed_frame8_direct_with_processing(
                   task->video,
@@ -3129,7 +3139,9 @@ static void mlv_processed8_prefetch_execute_task(const mlv_processed8_prefetch_t
                                                                    1,
                                                                    task->scaleFactor,
                                                                    phase4bPath,
-                                                                   phase4bYCropRows);
+                                                                   phase4bYCropRows,
+                                                                   llrpGetCudaRebuiltPictureCountForCurrentThread()
+                                                                       != cudaRebuiltBefore);
             debugStored = 1;
         }
         pthread_mutex_unlock(&task->video->processed8_prefetch_mutex);
@@ -8065,16 +8077,17 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
         memcpy(outputFrame, video->rgb_raw_current_frame, frame_size);
         copied_from_cache = 1;
     }
-    else if (cache_state == MLV_FRAME_IS_CACHED && cache_window_active)
+    else if (MLV_FRAME_HAS_CACHED_PICTURE(cache_state) && cache_window_active)
     {
         memcpy(outputFrame,
                video->rgb_raw_frames[mlv_cache_slot_for_frame(video, frameIndex)],
                frame_size);
         copied_from_cache = 1;
+        if (cache_state == MLV_FRAME_IS_CACHED_CUDA) llrpNoteCudaRebuiltPictureForCurrentThread();
     }
     else
     {
-        if (cache_state == MLV_FRAME_IS_CACHED)
+        if (MLV_FRAME_HAS_CACHED_PICTURE(cache_state))
         {
             video->cached_frames[frameIndex] = MLV_FRAME_NOT_CACHED;
             cache_state = MLV_FRAME_NOT_CACHED;
@@ -8095,12 +8108,13 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
             pthread_mutex_lock(&video->g_mutexFind);
             cache_window_active = mlv_frame_in_cache_window(video, frameIndex);
             cache_state = video->cached_frames[frameIndex];
-            if (cache_state == MLV_FRAME_IS_CACHED && cache_window_active)
+            if (MLV_FRAME_HAS_CACHED_PICTURE(cache_state) && cache_window_active)
             {
                 memcpy(outputFrame,
                        video->rgb_raw_frames[mlv_cache_slot_for_frame(video, frameIndex)],
                        frame_size);
                 copied_from_cache = 1;
+                if (cache_state == MLV_FRAME_IS_CACHED_CUDA) llrpNoteCudaRebuiltPictureForCurrentThread();
             }
             pthread_mutex_unlock(&video->g_mutexFind);
             if (copied_from_cache) return 1;
@@ -9621,6 +9635,7 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
      * resets), so clear the thread-local pre-dual-ISO telemetry here too --
      * otherwise a cache-served frame reports the previous frame's "fix ran". */
     llrpResetLastPreDualIsoFixTelemetry();
+    const uint64_t cudaRebuiltBefore = llrpGetCudaRebuiltPictureCountForCurrentThread();
     /* Keep the playback-preview policy visible on the main render thread so
      * the direct8 gate sees the same state as the prefetch worker.
      * Round-4 item 0b: ONLY for playback callers (getMlvProcessedFrame8Scaled).
@@ -9811,7 +9826,9 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
                                                         0,
                                                         normalizedScale,
                                                         stored_phase4b_path,
-                                                        stored_phase4b_y_crop_rows);
+                                                        stored_phase4b_y_crop_rows,
+                                                        llrpGetCudaRebuiltPictureCountForCurrentThread()
+                                                            != cudaRebuiltBefore);
 
         /* S5_processed8 capture (direct8 fast path) */
         if (mlv_pipeline_capture_should_capture_frame(frameIndex))
@@ -9941,7 +9958,8 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
             0,
             normalizedScale,
             mlv_phase4bv2_last_path_taken(),
-            mlv_phase4bv3_last_y_crop_rows());
+            mlv_phase4bv3_last_y_crop_rows(),
+            llrpGetCudaRebuiltPictureCountForCurrentThread() != cudaRebuiltBefore);
     }
 
     g_mlv_last_processed8_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
@@ -10065,6 +10083,7 @@ int getMlvProcessedFrame8ScaledFromRaw16(mlvObject_t * video,
     const int skip_processed8_main_cache =
         mlvPlaybackAggressivePreviewMode() && normalizedScale >= 2;
 
+    const uint64_t cudaRebuiltBefore = llrpGetCudaRebuiltPictureCountForCurrentThread();
     if (!mlv_render_processed_frame8_direct_with_processing_from_raw(video,
                                                                       mlv_effective_processing(video),
                                                                       0,
@@ -10102,7 +10121,9 @@ int getMlvProcessedFrame8ScaledFromRaw16(mlvObject_t * video,
                                                         0,
                                                         normalizedScale,
                                                         stored_phase4b_path,
-                                                        stored_phase4b_y_crop_rows);
+                                                        stored_phase4b_y_crop_rows,
+                                                        llrpGetCudaRebuiltPictureCountForCurrentThread()
+                                                            != cudaRebuiltBefore);
     }
 
     g_mlv_last_processed8_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
@@ -10217,7 +10238,8 @@ int getMlvProcessedFrame8ScaledFromReconnedRaw16(mlvObject_t * video,
                                                         0,
                                                         normalizedScale,
                                                         stored_phase4b_path,
-                                                        stored_phase4b_y_crop_rows);
+                                                        stored_phase4b_y_crop_rows,
+                                                        0); /* the caller reconstructed, and it reports that */
     }
 
     g_mlv_last_processed8_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;

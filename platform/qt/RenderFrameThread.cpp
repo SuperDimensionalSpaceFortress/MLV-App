@@ -2671,6 +2671,7 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
         stampReconStage( "phase3_recon_before_capture_set_frame_stage_time" );
         mlv_pipeline_capture_set_current_frame( entry.request.frameNumber );
         stampReconStage( "phase3_recon_after_capture_set_frame_stage_time" );
+        const uint64_t cudaRebuiltBeforeRecon = llrpGetCudaRebuiltPictureCountForCurrentThread();
         stampReconStage( "phase3_recon_before_apply_llrawproc_stage_time" );
         /* CPU-DUALISO-AT-PREVIEW-SCALE-1: during CPU playback at preview scale
          * 2/4/8, reconstruct the Phase-4B-shrunk Bayer instead of the full
@@ -2897,6 +2898,9 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                                          : reducedReconFallbackReason );
         }
         insertGpuPlaybackReconRunTelemetry( slot.stageTimingTelemetry );
+        slot.stageTimingTelemetry.insert(
+            QStringLiteral("picture_rebuilt_by_cuda"),
+            llrpGetCudaRebuiltPictureCountForCurrentThread() != cudaRebuiltBeforeRecon );
         stampReconStage( "phase3_recon_after_timing_capture_stage_time" );
         bool gpuPlaybackReconTextureBayerSnapshotCopied = false;
         stampReconStage( "phase3_recon_before_no_readback_state_stage_time" );
@@ -4313,6 +4317,11 @@ void RenderFrameThread::drawFrame( int slotIndex,
      * published below describes this frame's run only (ReconWorkerSplit.h). */
     const quint64 llrpRunGenerationAtDrawFrameEntry =
         static_cast<quint64>( llrpGetRunGenerationForCurrentThread() );
+    /* CPU-AUTO-SCALE-RECOVERY-ON-MASTER-1 r5: the same for pictures that CUDA rebuilt; the recon
+     * worker's answer for this frame is read before resetMetadata clears it. */
+    const uint64_t cudaRebuiltBeforeDraw = llrpGetCudaRebuiltPictureCountForCurrentThread();
+    const bool workerRebuiltByCuda = slot.stageTimingTelemetry
+        .value( QStringLiteral("picture_rebuilt_by_cuda") ).toBool();
     const bool detailedTimelineTelemetry =
         playbackSmokeTimelineTelemetryEnabled();
     const bool requestStateTelemetry =
@@ -6253,6 +6262,10 @@ bad_frame_redraw:
     }
 
     insertGpuPlaybackReconRunTelemetry( slot.stageTimingTelemetry );
+    slot.stageTimingTelemetry.insert(
+        QStringLiteral("picture_rebuilt_by_cuda"),
+        ( decodedRawFrameAlreadyReconned && workerRebuiltByCuda )
+            || llrpGetCudaRebuiltPictureCountForCurrentThread() != cudaRebuiltBeforeDraw );
     {
         const size_t fullResPixelCount =
             static_cast<size_t>( qMax( 0, m_imageWidth ) )

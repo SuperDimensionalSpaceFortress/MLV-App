@@ -17,6 +17,7 @@
 #endif
 
 #include "video_mlv.h"
+#include "llrawproc/llrawproc.h"
 #include "../debayer/debayer.h"
 #include "../ca_correct/CA_correct_RT.h"
 #include "../debayer/wb_conversion.h"
@@ -1169,6 +1170,7 @@ static void run_mlv_cache_thread(mlvObject_t * video, int counter_already_claime
         /* Use the same checked raw-processing, WB, CA and debayer path as the
          * foreground reader.  The historical cache-local approximation
          * skipped WB/CA and left a different RGB result in shared storage. */
+        const uint64_t cuda_rebuilt_before = llrpGetCudaRebuiltPictureCountForCurrentThread();
         const int demosaic_succeeded =
             get_mlv_raw_frame_debayered_checked(video,
                                                 cache_frame,
@@ -1213,7 +1215,9 @@ static void run_mlv_cache_thread(mlvObject_t * video, int counter_already_claime
             memcpy(video->rgb_raw_frames[cache_slot],
                    publish_frame,
                    publish_words * sizeof(uint16_t));
-            video->cached_frames[cache_frame] = MLV_FRAME_IS_CACHED;
+            video->cached_frames[cache_frame] =
+                llrpGetCudaRebuiltPictureCountForCurrentThread() != cuda_rebuilt_before
+                    ? MLV_FRAME_IS_CACHED_CUDA : MLV_FRAME_IS_CACHED;
         }
         else if (!stale_generation
                  && video->cached_frames[cache_frame] == MLV_FRAME_BEING_CACHED)
@@ -1513,7 +1517,7 @@ int mlvRawDebayerCacheMayServeFrame( mlvObject_t * video, uint64_t frame_index )
     const int cache_sized = video->cache_limit_frames > 0;
     const int frame_cached = frame_index < getMlvFrames(video)
         && video->cached_frames
-        && video->cached_frames[frame_index] == MLV_FRAME_IS_CACHED;
+        && MLV_FRAME_HAS_CACHED_PICTURE(video->cached_frames[frame_index]);
     pthread_mutex_unlock(&video->g_mutexFind);
     return (cache_running && cache_sized) || frame_cached;
 }

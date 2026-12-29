@@ -5023,6 +5023,7 @@ static int llrawproc_gpu_export_try_trusted(const dualiso_gpu_recon_state_t * st
     {
         g_llrawproc_gpu_export_last_replaced = 1;
         g_llrawproc_gpu_export_last_trusted = 1;
+        g_llrawproc_cuda_rebuilt_picture_count++;
         return 1;
     }
     /* DUALISO-GPU-AMAZE-RECON-CUDA-1 r2 adversary 92af8544 A1: a backend can write its output into
@@ -5092,6 +5093,7 @@ static int llrawproc_gpu_playback_try_reconstruct(const dualiso_gpu_recon_state_
         free(gpu_recon_output);
         g_llrawproc_gpu_playback_last_run_rc = rc;
         g_llrawproc_gpu_playback_last_used = 1;
+        g_llrawproc_cuda_rebuilt_picture_count++;
         return 1;
     }
 
@@ -7671,6 +7673,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                                     retained_device;
                                 g_llrawproc_gpu_playback_last_run_rc = retained_rc;
                                 g_llrawproc_gpu_playback_last_used = 1;
+                                g_llrawproc_cuda_rebuilt_picture_count++;
                             }
                             else
                             {
@@ -8505,6 +8508,7 @@ static int llrawproc_with_dims_gpu_playback_texture(mlvObject_t * video,
         }
         g_llrawproc_gpu_playback_last_retained_device_bayer16 = retained_device;
         g_llrawproc_gpu_playback_last_used = 1;
+        g_llrawproc_cuda_rebuilt_picture_count++;
     }
     else
     {

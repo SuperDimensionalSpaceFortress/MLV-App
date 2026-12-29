@@ -19,6 +19,10 @@
 /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: the frame's source data failed to decode (frame-health registry says BAD).
  * Terminal for the debayer cache: no worker picks it again and no reset turns it back into NOT_CACHED. */
 #define MLV_FRAME_BAD 3
+/* CPU-AUTO-SCALE-RECOVERY-ON-MASTER-1 r5: cached, and CUDA made its Dual ISO reconstruction. */
+#define MLV_FRAME_IS_CACHED_CUDA 4
+#define MLV_FRAME_HAS_CACHED_PICTURE(state) \
+    ((state) == MLV_FRAME_IS_CACHED || (state) == MLV_FRAME_IS_CACHED_CUDA)
 
 /* Frame-health registry states (mlvObject_t.frame_health) */
 #define MLV_FRAME_HEALTH_UNKNOWN 0
@@ -270,6 +274,7 @@ typedef struct {
     int processed_8bit_cache_phase4b_y_crop_rows[MLV_PROCESSED_8BIT_CACHE_SLOTS];
     uint8_t processed_8bit_cache_state[MLV_PROCESSED_8BIT_CACHE_SLOTS];
     uint8_t processed_8bit_cache_prefetched[MLV_PROCESSED_8BIT_CACHE_SLOTS];
+    uint8_t processed_8bit_cache_cuda_rebuilt[MLV_PROCESSED_8BIT_CACHE_SLOTS]; /* written by every store */
     uint32_t processed_8bit_cache_generation[MLV_PROCESSED_8BIT_CACHE_SLOTS];
     uint32_t processed_8bit_cache_next_slot;
     /* Phase 4B: rgb_frame_size that the slot offsets were laid out for.
