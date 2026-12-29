@@ -103,7 +103,7 @@ function ConvertTo-DvCanonicalJson {
     if ($null -eq $Value) { return 'null' }
     if ($Value -is [bool]) { return $(if ($Value) { 'true' } else { 'false' }) }
     if ($Value -is [string]) { return (ConvertTo-DvJsonString $Value) }
-    if ($Value -is [System.ValueType] -and $Value -isnot [System.Enum] -and ($Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal] -or $Value -is [single] -or $Value -is [int16] -or $Value -is [byte] -or $Value -is [uint32] -or $Value -is [uint64])) {
+    if (Test-DvNumber $Value) {
         return [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0}', $Value)
     }
     if ($Value -is [System.Collections.IDictionary]) {
@@ -2381,7 +2381,7 @@ function Get-DvWindowToggleCriteriaGap {
         foreach ($role in $set.PSObject.Properties) {
             $rows = @($role.Value)
             foreach ($need in $required) {
-                $bound = @($rows | Where-Object { $null -ne $_ -and [string](Get-DvProp $_ 'metric') -ceq $need[0] -and [string](Get-DvProp $_ 'op') -ceq 'eq' -and $(if ($need[1] -ceq 'ok') { (Get-DvProp $_ 'value') -is [string] } else { (Get-DvProp $_ 'value') -is [int] -or (Get-DvProp $_ 'value') -is [long] -or (Get-DvProp $_ 'value') -is [double] }) -and [string](Get-DvProp $_ 'value') -ceq $need[1] })
+                $bound = @($rows | Where-Object { $null -ne $_ -and [string](Get-DvProp $_ 'metric') -ceq $need[0] -and [string](Get-DvProp $_ 'op') -ceq 'eq' -and $(if ($need[1] -ceq 'ok') { (Get-DvProp $_ 'value') -is [string] } else { Test-DvNumber (Get-DvProp $_ 'value') }) -and [string](Get-DvProp $_ 'value') -ceq $need[1] })
                 if ($bound.Count -lt 1) { return "criteria.$setName.$($role.Name) does not bind $($need[0]) eq $($need[1])" }
             }
         }
@@ -3755,7 +3755,11 @@ function Get-DvStoredPlaybackFieldProblems {
 }
 
 function Test-DvNumber($Value) {
-    ($Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal] -or $Value -is [single] -or $Value -is [int16] -or $Value -is [byte] -or $Value -is [uint32] -or $Value -is [uint64])
+    # CORE-PARTITION-NULL-METRIC-OUTCOME-1 r7 (sol r6): THE test for "is a number type" of this file. A list of its own left out [uint16] and [sbyte], so a readable
+    # metric of those types read as unreadable. Not a number: a boolean, a character, a text, a date, an enum. (A reader that takes only a JSON integer, [int] or [long],
+    # asks another question and says so where it reads.)
+    ($Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal] -or $Value -is [single] -or $Value -is [bigint] -or
+     $Value -is [sbyte] -or $Value -is [byte] -or $Value -is [int16] -or $Value -is [uint16] -or $Value -is [uint32] -or $Value -is [uint64])
 }
 
 function Get-DvKeys($Object) {
@@ -3768,6 +3772,7 @@ function Test-DvJsonEquivalent {
     # case-sensitively, objects by key set and member, arrays by order. $null equals only $null.
     param($A, $B)
     if ($null -eq $A -or $null -eq $B) { return ($null -eq $A -and $null -eq $B) }
+    if ($A -is [bigint] -and $B -is [bigint]) { return ($A -eq $B) }   # exactly: two integers past Int64 can round to one double
     if (Test-DvNumber $A) { return ((Test-DvNumber $B) -and ([double]$A -eq [double]$B)) }
     if ($A -is [bool]) { return (($B -is [bool]) -and $A -eq $B) }
     if ($A -is [string]) { return (($B -is [string]) -and $A -ceq $B) }
@@ -4013,7 +4018,7 @@ function Get-DvExportShapeRefusal {
             # adversary r2 pass 2 A6: the threshold the generator casts to a double is a number in (0, 100] here, never an object / bool / string the cast would throw on later
             if ($p.Name -ceq 'cpuQuiescenceThresholdPercent') {
                 $tv = $p.Value
-                if (-not (($tv -is [int] -or $tv -is [long] -or $tv -is [double] -or $tv -is [decimal]) -and [double]::IsFinite([double]$tv) -and [double]$tv -gt 0 -and [double]$tv -le 100)) {
+                if (-not ((Test-DvNumber $tv) -and [double]::IsFinite([double]$tv) -and [double]$tv -gt 0 -and [double]$tv -le 100)) {
                     return 'generatorArgs.cpuQuiescenceThresholdPercent must be a number greater than 0 and at most 100'
                 }
             }
@@ -5996,7 +6001,7 @@ function Get-DvExportTimingProblem {
     # $null when $Value is a conforming timing, else the reason it is not. Never throws, whatever the value is.
     param($Value)
     if ($null -eq $Value) { return 'is JSON null' }
-    if (-not ($Value -is [double] -or $Value -is [int] -or $Value -is [long] -or $Value -is [decimal])) { return "is a $(Get-DvTypeName $Value), not a JSON number" }
+    if (-not (Test-DvNumber $Value)) { return "is a $(Get-DvTypeName $Value), not a JSON number" }
     $d = [double]$Value
     if (-not [double]::IsFinite($d)) { return 'is not finite' }
     if ($d -lt 0) { return 'is negative' }
@@ -7063,7 +7068,7 @@ function Get-DvExportOutcome {
     $gatesTheWindow = @(@($Criteria) | Where-Object {
         if ($null -eq $_ -or [string](Get-DvProp $_ 'metric') -cne 'framesExported' -or [string](Get-DvProp $_ 'op') -cne 'eq') { return $false }
         $want = Get-DvProp $_ 'value'
-        ($want -is [int] -or $want -is [long] -or $want -is [double]) -and $null -ne $requested -and [double]$want -eq [double]$requested }).Count -gt 0
+        (Test-DvNumber $want) -and $null -ne $requested -and [double]$want -eq [double]$requested }).Count -gt 0
     if (-not $gatesTheWindow -and $null -ne $requested -and ($null -eq $exported -or [int64]$exported -ne [int64]$requested)) {
         return [pscustomobject]@{ outcome = 'INVALID'; detail = "EXPORT_FRAMES_MISMATCH: the batch exported $(if ($null -eq $exported) { 'no countable number of' } else { $exported }) of the $requested requested frame(s) yet the job reported EXPORT_CAPTURED, and no criterion of the leg sets another expectation"; criteria = $null }
     }
@@ -8219,7 +8224,7 @@ function ConvertTo-DvFiniteNumber($Value) {
     # (sign, digits, point, exponent; invariant culture). Never a coercion: PowerShell's own [double] cast reads '' as 0, $true as 1, '1kb' as 1024 and '1,000' as 1000.
     $finiteNumber = $null
     if ($Value -is [string]) { $finiteNumber = ConvertTo-DvDouble $Value }
-    elseif ((Test-DvNumber $Value) -or $Value -is [bigint]) { $finiteNumber = [double]$Value }
+    elseif (Test-DvNumber $Value) { $finiteNumber = [double]$Value }
     if ($null -ne $finiteNumber -and [double]::IsFinite($finiteNumber)) { $finiteNumber }
 }
 
@@ -8268,12 +8273,16 @@ function Test-DvCriteria {
             continue
         }
         $actual = $prop.Value
+        # r7: with a [bigint] on the left PowerShell turns the wanted number, or its text, into an integer first ([bigint]3 -eq 3.5 is true), so there `eq` holds only
+        # when it holds both ways round. $wantNumber stays $null for every other metric and for a wanted text that is no number.
+        $wantNumber = $null
+        if ($actual -is [bigint]) { $wantNumber = $(if ($want -is [string]) { ConvertTo-DvFiniteNumber $want } elseif (Test-DvNumber $want) { $want }) }
         switch ([string]$c.op) {
             # PLAYBACK-LOOK-ASSIST-ONOFF-AB-1 (adversary A1 on 2180ebe6): a criterion whose value is a boolean is met only by a real boolean. PowerShell's coercive
             # `0 -eq $false` / `'false' -eq $false` made a summary lookAssistForced of 0 or "false" pass the Look-Assist-OFF arm (and `1`/"True" the ON arm); every
             # caller (Invoke-VenueLeg, the export outcome, Test-DvReceiptValid) shares this evaluator. Numeric and string criteria compare as before.
-            'eq' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -eq $want) } else { $actual -eq $want }) }
-            'ne' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -ne $want) } else { $actual -ne $want }) }
+            'eq' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -eq $want) } elseif ($null -ne $wantNumber) { ($actual -eq $want) -and ($wantNumber -eq $actual) } else { $actual -eq $want }) }
+            'ne' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -ne $want) } elseif ($null -ne $wantNumber) { ($actual -ne $want) -or ($wantNumber -ne $actual) } else { $actual -ne $want }) }
             'gt' { $ok = ($metricNumber -gt [double]$want) }
             'ge' { $ok = ($metricNumber -ge [double]$want) }
             'lt' { $ok = ($metricNumber -lt [double]$want) }
@@ -8374,12 +8383,12 @@ function Get-DvPresentMonGapVerdict {
     })
     if ($null -ne $atAppStall -and -not ($atAppStall -is [bool])) { $untyped += "presentMonTemporalOverBoundGapAtAppStall is a $(Get-DvTypeName $atAppStall) ('$atAppStall'), not a Boolean" }
     $gap = $null
-    if ($rawGap -is [double] -or $rawGap -is [int] -or $rawGap -is [long] -or $rawGap -is [decimal]) {
+    if (Test-DvNumber $rawGap) {
         $d = [double]$rawGap
         if (-not [double]::IsNaN($d) -and -not [double]::IsInfinity($d) -and $d -ge 0) { $gap = $d }
     }
     $appGap = $null
-    if ($rawAppGap -is [double] -or $rawAppGap -is [int] -or $rawAppGap -is [long] -or $rawAppGap -is [decimal]) {
+    if (Test-DvNumber $rawAppGap) {
         $d = [double]$rawAppGap
         if (-not [double]::IsNaN($d) -and -not [double]::IsInfinity($d) -and $d -ge 0) { $appGap = $d }
     }
@@ -8430,7 +8439,7 @@ function Get-DvVerbatimMetrics {
     if ($null -ne $Summary) {
         foreach ($p in $Summary.PSObject.Properties) {
             $v = $p.Value
-            if ($null -eq $v -or $v -is [string] -or $v -is [bool] -or $v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) { $m[$p.Name] = $v }
+            if ($null -eq $v -or $v -is [string] -or $v -is [bool] -or (Test-DvNumber $v)) { $m[$p.Name] = $v }
         }
     }
     if ($null -ne $EvidenceManifest -and $null -ne $EvidenceManifest.PSObject.Properties['presentMonStats']) {
@@ -8517,8 +8526,7 @@ function Get-DvJsonTypeWord {
     if ($null -eq $Value) { return 'null' }
     if (($Value -is [string]) -or ($Value -is [datetime]) -or ($Value -is [datetimeoffset])) { return 'string' }
     if ($Value -is [bool]) { return 'boolean' }
-    if (($Value -is [int]) -or ($Value -is [long]) -or ($Value -is [double]) -or ($Value -is [decimal]) -or ($Value -is [single]) -or ($Value -is [System.Numerics.BigInteger]) -or
-        ($Value -is [int16]) -or ($Value -is [uint16]) -or ($Value -is [uint32]) -or ($Value -is [uint64]) -or ($Value -is [byte]) -or ($Value -is [sbyte])) { return 'number' }
+    if (Test-DvNumber $Value) { return 'number' }
     if ($Value -is [array]) { return 'array' }
     return 'object'
 }
