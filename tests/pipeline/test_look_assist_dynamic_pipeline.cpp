@@ -13,8 +13,13 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QObject>
 #include <QTemporaryDir>
+
+#ifdef Q_OS_WIN
+#include <QtCore/private/qabstractfileengine_p.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -25,6 +30,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <thread>
 #include <vector>
@@ -968,6 +974,192 @@ TEST(LookAssistDynamicPipeline, AStartThatIsNoClickNeverWaitsForTheRawState)
         ASSERT_EQ(value == 3, later.sameDarkFrame(known.id, known.digest));
     }
 }
+
+#ifdef Q_OS_WIN   // the suite links the private Qt header only here
+namespace {
+
+// Another thread has the lock of the RAW state from here until letGo(). It only tries for the lock, and lets go by itself after 10 s, so
+// nothing here can hang. ok(): it had the lock for all of that time.
+class HeldRawState
+{
+public:
+    explicit HeldRawState(mlvObject_t *clip)
+        : m_thread([this, clip] {
+              const bool got = pthread_mutex_trylock(&clip->llrawproc_mutex) == 0;
+              std::unique_lock<std::mutex> lock(m_mutex);
+              m_tried = true;
+              m_got = got;
+              m_changed.notify_all();
+              if (!got) return;
+              m_told = m_changed.wait_for(lock, std::chrono::seconds(10), [this] { return m_release; });
+              pthread_mutex_unlock(&clip->llrawproc_mutex);
+          })
+    {
+        std::unique_lock<std::mutex> lock(m_mutex);
+        m_changed.wait_for(lock, std::chrono::seconds(10), [this] { return m_tried; });
+    }
+    ~HeldRawState() { letGo(); }
+    void letGo()
+    {
+        if (!m_thread.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_release = true;
+        }
+        m_changed.notify_all();
+        m_thread.join();
+    }
+    bool ok() const { return m_got && m_told; }   // after letGo()
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_changed;
+    bool m_tried = false, m_got = false, m_told = false, m_release = false;
+    std::thread m_thread;
+};
+
+// Counts how often this process looks for one name through Qt, on whatever thread, and changes nothing.
+struct NameWatch : QAbstractFileEngineHandler
+{
+    const QString name;
+    mutable std::atomic<int> seen{0};
+    explicit NameWatch(const QString &watched) : name(watched) {}
+    std::unique_ptr<QAbstractFileEngine> create(const QString &asked) const override
+    {
+        if (asked == name) ++seen;
+        return nullptr;
+    }
+};
+
+struct StartedLook
+{
+    bool required = false;      // the job needs the external dark frame
+    QByteArray expected;        // the digest that the job carries
+    int answers = 0;            // of the sampler
+    bool opened = false;        // the sampler took the job and went on to open its clip; it does not for a job without the digest it needs
+};
+
+// The lines with which the window copies its controls and starts the sampler, on a made-up RAW state, and then the real sampler. The clip of
+// the job is a name that no file has, so the sampler can only try to open it. read: what the click or the restart has read, null for none.
+// held: another thread has the lock during these lines.
+StartedLook startLook(RawStateOnly &state, const DynamicLookAssistSampler::RawRead *read, bool held)
+{
+    using Sampler = DynamicLookAssistSampler;
+    mlvObject_t *clip = state.clip.get();
+    const QString dark = QString::fromLatin1(state.selected.data());
+    const NameWatch watch(QDir::tempPath() + QStringLiteral("/no such folder/start.testclip"));
+    ASSERT_FALSE(QFileInfo::exists(watch.name));
+    watch.seen = 0;
+    StartedLook out;
+    Sampler::Job job;
+    job.clipPath = watch.name;
+    job.cutOut0 = 1;
+    Sampler sampler;
+    QObject receiver;
+    std::unique_ptr<HeldRawState> holder;
+    if (held) holder = std::make_unique<HeldRawState>(clip);
+    {
+        std::optional<Sampler::RawRead::Use> use;
+        if (read) use.emplace(*read);
+        const QByteArray shown = Sampler::darkFrameDigest(clip);                      // captureReceiptControls()
+        job.receipt.setDarkFrameDigest(QString::fromLatin1(shown.toHex()));
+        job.receipt.setDarkFrameFileName(dark);
+        job.requireDarkFrame = ReceiptApplier::snapshotLiveDarkFrame(job.receipt, clip, dark);
+        if (job.requireDarkFrame)                                                     // startDynamicLookAssistSamplingForReceipt()
+        {
+            job.expectedDarkFrame = Sampler::darkFrameDigest(clip);
+            if (!job.receipt.darkFrameDigest().isEmpty()
+                && job.receipt.darkFrameDigest() != QString::fromLatin1(job.expectedDarkFrame.toHex()))
+                job.expectedDarkFrame.clear();
+        }
+        out.required = job.requireDarkFrame;
+        out.expected = job.expectedDarkFrame;
+        sampler.start(job, &receiver, [&](const Sampler::Result &) { ++out.answers; });
+    }
+    if (holder)
+    {
+        holder->letGo();
+        ASSERT_TRUE(holder->ok());
+    }
+    ASSERT_TRUE(sampler.waitForIdle(30000));
+    QCoreApplication::processEvents();
+    out.opened = watch.seen > 0;
+    return out;
+}
+
+} // namespace
+
+// The click reads the RAW state before its first change. Then another thread takes the lock, and the sampler starts all the same, with the
+// digest that the click has read. Without that read a held lock leaves the job with no digest, and the sampler refuses it.
+TEST(LookAssistDynamicPipeline, TheStartHasTheDarkFrameDigestOfTheClickWhileAnotherThreadHoldsTheRawState)
+{
+    using Sampler = DynamicLookAssistSampler;
+    for (const uint16_t picture : {0, 3})   // 0: no dark frame is loaded
+        for (const bool held : {false, true})
+        {
+            RawStateOnly state;
+            state.load(picture);
+            const QByteArray shown = ReceiptApplier::loadedDarkFrameDigest(state.clip.get());
+            ASSERT_EQ(picture == 0, shown.isEmpty());
+            Sampler::RawRead click;
+            ASSERT_TRUE(click.take(state.clip.get()));
+            const StartedLook look = startLook(state, &click, held);
+            ASSERT_EQ(picture != 0, look.required);
+            ASSERT_EQ(shown.toHex().toStdString(), look.expected.toHex().toStdString());
+            ASSERT_TRUE(look.opened);
+            ASSERT_EQ(1, look.answers);
+
+            const StartedLook noClick = startLook(state, nullptr, held);
+            ASSERT_EQ(picture != 0, noClick.required);
+            ASSERT_EQ(picture != 0 && !held, !noClick.expected.isEmpty());
+            ASSERT_EQ(picture == 0 || !held, noClick.opened);
+            ASSERT_EQ(1, noClick.answers);
+        }
+}
+
+// The dark frame changes between the click and the start. A start that had to wait makes a read of its own, which is not the same dark frame
+// as that of the click, so the wait ends without a start. A start at once still carries the digest of the click. That is not the digest of
+// the dark frame on screen any more, and the window compares the two when the curve arrives.
+TEST(LookAssistDynamicPipeline, TheStartNeverTakesAChangedDarkFrameForTheOneOfTheClick)
+{
+    using Sampler = DynamicLookAssistSampler;
+    int restarts = 0, refusals = 0;
+    for (const uint16_t later : {3, 4, 0})   // the same picture, another one, none
+        for (const bool held : {false, true})
+        {
+            RawStateOnly state;
+            mlvObject_t *clip = state.clip.get();
+            state.load(3);
+            Sampler::RawRead click, restart;
+            ASSERT_TRUE(click.take(clip));
+            const QByteArray id = Sampler::darkFrameId(clip);
+            const QByteArray digest = click.darkFrameDigest();
+            ASSERT_FALSE(digest.isEmpty());
+            state.load(later);
+            const QByteArray shown = ReceiptApplier::loadedDarkFrameDigest(clip);
+            ASSERT_EQ(later == 3, shown == digest);
+
+            ASSERT_TRUE(restart.take(clip));
+            const bool same = restart.sameDarkFrame(id, digest);
+            ASSERT_EQ(later == 3, same);
+            if (same)
+            {
+                const StartedLook look = startLook(state, &restart, held);
+                ASSERT_TRUE(look.required && look.opened && look.expected == digest);
+                ++restarts;
+            }
+            else ++refusals;
+
+            if (later)   // with subtraction off no start asks for a digest
+            {
+                const StartedLook atOnce = startLook(state, &click, held);
+                ASSERT_TRUE(atOnce.required && atOnce.opened && atOnce.expected == digest);
+                ASSERT_EQ(later == 3, atOnce.expected == shown);
+            }
+        }
+    ASSERT_TRUE(restarts == 2 && refusals == 4);
+}
+#endif
 
 // The credit of the private solve and the match that it is for come from one read under the lock. While another thread holds that lock,
 // for example half way through writing a match, there is no credit and no wait.
