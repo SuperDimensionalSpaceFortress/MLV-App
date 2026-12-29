@@ -96,6 +96,7 @@ void * llrp_step_realloc(void * memory, size_t bytes)
     return step_allocation_noted(step_allocation_refused() ? NULL : realloc(memory, bytes));
 }
 
+void llrp_step_note_failure(void) { g_step_allocation_failed = 1; }
 int llrp_step_allocation_failed(void) { return g_step_allocation_failed; }
 void llrp_step_allocation_clear(void) { g_step_allocation_failed = 0; }
 

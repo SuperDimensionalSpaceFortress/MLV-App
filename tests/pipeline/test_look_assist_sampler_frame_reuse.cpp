@@ -13,6 +13,9 @@ extern "C" {
 #include "../../src/mlv/llrawproc/step_alloc.h"
 }
 
+#include <QDir>
+#include <QTemporaryDir>
+
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -336,6 +339,11 @@ TEST(LookAssistSamplerFrameReuse, NothingElseGetsTheStoredFrame)
     const Decode after = decode(dual.clip, 1);
     ASSERT_EQ(uint64_t(1), after.repairs);
     ASSERT_TRUE(after.sameFrame(one));
+    // The question whether to stop is the caller's code. When it ends the store, nothing of the store is read any more.
+    const ReceiptApplier::AnalysisIoScope ends([] { mlvAnalysisFrameReuseEnd(); return false; });
+    const Decode ended = decode(dual.clip, 1);
+    ASSERT_EQ(uint64_t(1), ended.repairs);
+    ASSERT_TRUE(ended.sameFrame(one));
 }
 
 // A reconstruction that failed is not kept: the next caller tries it again, as without the store.
@@ -419,6 +427,33 @@ void failEachStepAllocationOnce(int dualIso)
 TEST(LookAssistSamplerFrameReuse, AFrameWithALeftOutStepIsNotKeptHq) { failEachStepAllocationOnce(DISO_20BIT); }
 TEST(LookAssistSamplerFrameReuse, AFrameWithALeftOutStepIsNotKeptFast) { failEachStepAllocationOnce(DISO_FAST); }
 TEST(LookAssistSamplerFrameReuse, AFrameWithALeftOutStepIsNotKeptWithoutDualIso) { failEachStepAllocationOnce(DISO_OFF); }
+
+// A pixel map file that is there and cannot be read may be read the next time. A clip that has no such file is the usual case.
+TEST(LookAssistSamplerFrameReuse, AFrameWithoutItsPixelMapFileIsNotKept)
+{
+    DualIsoClip dual(tinyFixture);
+    ASSERT_TRUE(dual.clip != nullptr);
+    dual.clip->llrawproc->dual_iso = DISO_FAST;
+    dual.clip->llrawproc->bad_pixels = 3;   // the map file, which is looked for in the current folder
+    const QTemporaryDir folder;
+    ASSERT_TRUE(folder.isValid());
+    struct CurrentFolder
+    {
+        const QString before = QDir::currentPath();
+        ~CurrentFolder() { QDir::setCurrent(before); }
+    } restore;
+    ASSERT_TRUE(QDir::setCurrent(folder.path()));
+    for (const int unreadable : {0, 1})
+    {
+        if (unreadable)   // a folder of that name: it is there, and no program can read it as a file
+            ASSERT_TRUE(QDir().mkdir(QString::asprintf("%x_%ix%i.bpm", dual.clip->IDNT.cameraModel,
+                                                       dual.clip->RAWI.raw_info.width, dual.clip->RAWI.raw_info.height)));
+        llrpResetBpmStatus(dual.clip);
+        const Armed armed(dual.clip, 1);
+        ASSERT_EQ(uint64_t(1), decode(dual.clip, 1).repairs);
+        ASSERT_EQ(uint64_t(unreadable), decode(dual.clip, 1).repairs);
+    }
+}
 
 // No run took place for a copy, so it has none of the times of a Fast Dual ISO run either.
 TEST(LookAssistSamplerFrameReuse, ACopyHasNoFastDualIsoTimesOfTheRunBefore)

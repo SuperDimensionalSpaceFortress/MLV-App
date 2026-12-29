@@ -5755,7 +5755,8 @@ static int mlv_analysis_frame_reuse_armed_for(const mlvObject_t * video, uint64_
 static int mlv_analysis_frame_reuse_copy_out(uint16_t * outputFrame, size_t bytes, int * bit_shift)
 {
     const mlv_analysis_frame_reuse_t * const kept = &g_mlv_analysis_frame_reuse;
-    if (!kept->bayer || kept->bytes != bytes || mlvAnalysisStopped()) return 0;
+    /* Asked first: the question is a callback of the caller, which may end the store. */
+    if (mlvAnalysisStopped() || !kept->bayer || kept->bytes != bytes) return 0;
     memcpy(outputFrame, kept->bayer, bytes);
     if (bit_shift) *bit_shift = kept->bit_shift;
     llrpSetLastRunResultForCurrentThread(kept->video, &kept->run);

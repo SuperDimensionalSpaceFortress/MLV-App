@@ -483,8 +483,12 @@ static int load_pixel_map(pixel_map * map, uint32_t camera_id, int raw_width, in
     char file_name[1024];
     sprintf(file_name, "%x_%ix%i%s", camera_id, raw_width, raw_height, file_ext);
     FILE* f = fopen(file_name, "r");
-    if(!f) return 0;
-    
+    if(!f)
+    {
+        if(errno != ENOENT) llrp_step_note_failure(); // there is a file, and it may open the next time
+        return 0;
+    }
+
     uint32_t cam_id = 0x0;
     if(fscanf(f, "#FPM%*[ ]%X%*[^\n]", &cam_id) != 1)
     {
@@ -503,6 +507,7 @@ static int load_pixel_map(pixel_map * map, uint32_t camera_id, int raw_width, in
             return 0; //malloc error
         }
     }
+    if(ferror(f)) llrp_step_note_failure(); // a part of the map is missing
 
 #ifndef STDOUT_SILENT
     printf("\nUsing %s pixel map: '%s'\n"FMT_SIZE" pixels loaded\n", map_type, file_name, map->count);

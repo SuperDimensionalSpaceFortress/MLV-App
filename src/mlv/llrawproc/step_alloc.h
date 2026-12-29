@@ -11,7 +11,10 @@ void * llrp_step_malloc(size_t bytes);
 void * llrp_step_calloc(size_t count, size_t size);
 void * llrp_step_realloc(void * memory, size_t bytes);
 
-/* 1 when a call above failed on this thread since the last clear. Each run clears it when it starts. */
+/* The same note for a pixel map file that is there and could not be opened or read to its end. */
+void llrp_step_note_failure(void);
+
+/* 1 when a call above failed, or noted a failure, on this thread since the last clear. Each run clears it when it starts. */
 int llrp_step_allocation_failed(void);
 void llrp_step_allocation_clear(void);
 

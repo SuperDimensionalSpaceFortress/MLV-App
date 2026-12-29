@@ -277,7 +277,7 @@
   "LookAssistSamplerFrameReuse.AFrameWithALeftOutStepIsNotKeptHq": 21000,
   "LookAssistSamplerFrameReuse.AFrameWithALeftOutStepIsNotKeptWithoutDualIso": 2000,
   "LookAssistSamplerFrameReuse.ASampleThatEndsEarlyLeavesNothingBehind": 3200,
-  "LookAssistSamplerFrameReuse.NothingElseGetsTheStoredFrame": 8600,
+  "LookAssistSamplerFrameReuse.NothingElseGetsTheStoredFrame": 9900,
   "LookAssistSamplerFrameReuse.OneSampledFrameIsRepairedOnceWithAPatchAndWithoutOne": 10400,
   "LookAssistSamplerFrameReuse.TheCurveAndItsDigestAreTheSameWithTheStoreOnAndOff": 21000,
   "LookAssistSamplerProcess.AChangedClipFallsBackExactlyOnce": 11700,

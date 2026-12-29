@@ -24,6 +24,7 @@ compare fails: an arm with no analysis, or with Look Assist off, can never read 
 import argparse
 import hashlib
 import json
+import math
 import re
 import sys
 from datetime import datetime
@@ -92,6 +93,11 @@ _NAMED_EVENTS = tuple(event for event in _DYNAMIC_EVENTS if event != "look_assis
     "look_assist.setSliders.begin", "look_assist.setSliders.end", "look_assist.apply.timing", "gui_smoke.look_assist_settle")
 # Where the time of a sampler child went, at the end of the player's sampler record. A player from before them writes none of them.
 _SAMPLER_TIMES = ("launch_ms", "first_sample_ms", "last_sample_ms", "samples", "child_cpu_ms", "child_read_mb")
+_SAMPLER_FIELDS = ("mode", "fallback", "elapsed_ms", "curve_sha256") + _SAMPLER_TIMES
+_MAX_SAMPLES = 48                 # LookAssistDynamicConfig::maxKeyframes, which GUI jobs leave at its default
+# The writer divides a signed 64-bit count of 100 ns, and an unsigned one of bytes.
+_MAX_CHILD_CPU_MS = (2**63 - 1) // 10000
+_MAX_CHILD_READ_MB = (2**64 - 1) // 1000000
 _SLIDER_LIMITS = {"exp": (-400, 400), "temp": (2000, 10000), "tint": (-100, 100)}
 _MAX_EXPOSURE_EXCURSION = 200     # LookAssistDynamicConfig::maxExposureExcursion, which GUI jobs leave at its default
 _CURVE_KEY_RX = re.compile(r"(0|[1-9][0-9]{0,9})" + r":(0|-?[1-9][0-9]{0,9})" * 3)
@@ -128,6 +134,28 @@ def _fits_cut(keys, first, last, anchor, anchor_exposure):
     if any(abs(key[1] - anchor_exposure) > _MAX_EXPOSURE_EXCURSION for key in keys):
         return False
     return keys[0][0] == first and keys[-1][0] == last and len({key[1:] for key in keys}) > 1
+
+
+def _schedule_has(span, samples, frames=()):
+    """Mirrors lookAssistDynamicSampleFrames: some step gives a cut of span + 1 frames this many samples, `frames` among them.
+
+    Every frame counts from the start of the cut. The step is not in the log, because it follows from the frame rate of the clip.
+    """
+    inner = [frame for frame in frames if 0 < frame < span]
+    if not 2 <= samples <= min(_MAX_SAMPLES, span + 1):
+        return False
+    # start, start + step, ... and the end: the steps from `low` to `high` give this number of samples.
+    low = -(-span // (samples - 1))
+    high = -(-span // (samples - 2)) - 1 if samples > 2 else span
+    if low <= high:
+        whole = math.gcd(*inner)      # a step that meets every inner frame divides this, and fits into it at most samples - 1 times
+        if not inner or any(whole % times == 0 and low <= whole // times <= high for times in range(1, samples)):
+            return True
+    # A step that would give more samples than the cap: the cap spread evenly over the cut, each to the nearest frame (never a tie).
+    if samples != _MAX_SAMPLES or span < _MAX_SAMPLES:
+        return False
+    gaps = _MAX_SAMPLES - 1
+    return set(inner) <= {(2 * at * span + gaps) // (2 * gaps) for at in range(_MAX_SAMPLES)}
 
 
 def _curve_sha256(text):
@@ -194,7 +222,7 @@ def parse_log(text, *, strict_inputs=False):
         seen = set()
         event, body = match.group("event"), match.group("body")
         pairs = _FIELD_RX.findall(body)
-        if event == "look_assist.dynamic.sample_start":
+        if event in ("look_assist.dynamic.sample_start", "look_assist.dynamic.sampler"):
             pairs += [(part, "") for part in _unread_parts(body)]       # dynamic_replay refuses each name that it does not know
         for key, value in pairs:
             # A duplicate, in whatever case it is spelled, cannot establish which RAW setting was applied.
@@ -388,7 +416,7 @@ def dynamic_replay(rows, arm):
     cut_in = cut_out = None
     selected = play_selection = None
     sampled_iso = changed_at = None     # the Dual ISO selection sampled, and the line of the first one shown after it that differs
-    launch_raw = launch_inputs = sampler_digest = None
+    launch_raw = launch_inputs = sampler_digest = samples = None
     launch = {}
     landed = {}
     playing = False     # from the start of a Play to its Stop, whatever happens to the grade meanwhile
@@ -483,7 +511,12 @@ def dynamic_replay(rows, arm):
             # The sampler's own record of the curve it gave. How and how fast it sampled may differ between the arms.
             if state in ("sampled", "completed", "refreshed", "starting", "toggled", "triggering", "played"):
                 return events, f"{arm}: a sampler record without its own request at line {number}"
+            # A time in another spelling would read as a record from before the times, in both arms alike.
+            unknown = [key for key in fields if key not in _SAMPLER_FIELDS]
+            if unknown:
+                return events, f"{arm}: {event} at line {number} has text that is none of its fields: {', '.join(unknown)}"
             sampler_digest = fields.get("curve_sha256")
+            samples = None
             mode, fallback = fields.get("mode"), fields.get("fallback")
             if (mode not in ("child", "inprocess") or not fallback or (mode == "child" and fallback != "none")
                     or not re.fullmatch(r"0|[1-9][0-9]{0,18}", fields.get("elapsed_ms") or "")
@@ -496,12 +529,12 @@ def dynamic_replay(rows, arm):
                 return events, f"{arm}: invalid times of the sampler child at line {number}"
             if times:
                 launched, first, last, samples, cpu, read = map(int, times)
-                # A child reports each frame of its schedule once, both ends of the cut among them, and 48 at most. A sampler that
-                # ran in the player has no child to tell of. The two numbers of the job object are read together or not at all.
-                most = min(48, cut_out - cut_in + 1) if state == "sampling" else 48
+                # A child reports each frame of its schedule once. A sampler that ran in the player has no child to tell of. The two
+                # numbers of the job object are read together or not at all.
+                possible = _schedule_has(cut_out - cut_in, samples) if state == "sampling" else 2 <= samples <= _MAX_SAMPLES
                 if (set(times) != {"-1"} if mode == "inprocess" else
                         not 0 <= launched <= first <= last <= int(fields["elapsed_ms"])
-                        or not 2 <= samples <= most or (cpu == -1) != (read == -1)):
+                        or not possible or (cpu == -1) != (read == -1) or cpu > _MAX_CHILD_CPU_MS or read > _MAX_CHILD_READ_MB):
                     return events, f"{arm}: impossible times of the sampler child at line {number}"
             if state == "sampling":
                 state = "sampled"
@@ -538,6 +571,9 @@ def dynamic_replay(rows, arm):
                 return events, f"{arm}: the measured keys are neither the anchor nor a curve over the cut at line {number}"
             if sampler_digest != _curve_sha256(fields["measured_keys"]):
                 return events, f"{arm}: the sampler record contradicts the measured keys at line {number}"
+            # Each key of a measured curve is one of the frames that were sampled. A single key is the anchor, sampled or not.
+            if (samples or -1) != -1 and len(sampled) > 1 and not _schedule_has(cut_out - cut_in, samples, [key[0] - cut_in for key in sampled]):
+                return events, f"{arm}: {samples} samples of the cut cannot give the measured keys at line {number}"
             if fields.get("curve_sha256") != _curve_sha256(fields["keys"]):
                 return events, f"{arm}: curve_sha256 is not the digest of the keys at line {number}"
             if fields.get("inputs_sha256") != launch_inputs:
