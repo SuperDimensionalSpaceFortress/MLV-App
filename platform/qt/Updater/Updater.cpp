@@ -74,8 +74,16 @@ void Updater::cancel( void )
     m_inFlight = false;
     if( wasInFlight && m_manager )
     {
-        // The answer has come and only its result still waits: it keeps its success and its day, and is not reported.
-        if( m_manager->resultWaits() ) readAnswer( m_manager->downloadSuccess() );
+        // The answer has come and only its result still waits, which is not reported any more. Without an update in it the
+        // answer keeps its success and its day. An update in it was never shown: that check does not count, and nothing
+        // of it is left, so a startup check that is owed stays owed and finds the update again.
+        if( m_manager->resultWaits() && readAnswer( m_manager->downloadSuccess() ) )
+        {
+            m_changelog.clear();
+            m_downloadUrl.clear();
+            m_checkSucceeded = false;
+            m_answeredOn = QDate();
+        }
         m_manager->abortDownloads();
     }
 }

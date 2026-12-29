@@ -44,10 +44,11 @@ public:
     void setFinishedResult( const ChangeLog &changelog, const QString &downloadUrl );
     void cancel( void );
     bool isChecking( void ) const { return m_inFlight; }
-    // The latest check got a usable answer. Stays true when cancel() follows the answer; a handed-over result counts.
+    // The latest check got a usable answer; a handed-over result counts. When cancel() comes before the result of an answer
+    // is reported, it is true only if the answer has no update: one that was found and never shown does not count.
     bool checkSucceeded( void ) const { return m_checkSucceeded; }
-    // The day on which that answer arrived, however long its result waits. Invalid without a usable answer, and for a
-    // handed-over result: the check that found it has recorded its own day.
+    // The day on which that answer arrived, however long its result waits. Invalid when checkSucceeded() is false, and for
+    // a handed-over result: the check that found it has recorded its own day.
     QDate answeredOn( void ) const { return m_answeredOn; }
     // For tests: the clock that answeredOn() is taken from. An empty one is refused.
     void setToday( std::function<QDate()> today ) { m_manager->setToday( std::move( today ) ); }
