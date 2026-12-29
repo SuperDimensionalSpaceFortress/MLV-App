@@ -90,10 +90,12 @@ static inline llrpDualIsoPixelAnswer_t llrpDetectDualIsoRows( const uint16_t * r
 
     const int marginX = (int)( (int64_t)width * LLRP_DISO_DETECT_MARGIN_PERCENT / 100 );
     const int marginY = (int)( (int64_t)height * LLRP_DISO_DETECT_MARGIN_PERCENT / 100 );
-    const int x0 = marginX & ~1;
-    const int y0 = marginY & ~3;
+    /* Up to the next even column and the next fourth row, so nothing of the left and the upper border counts. The bands and
+     * the rows are cut from what is left, so nothing of the right and the lower border counts either. */
+    const int x0 = ( marginX + 1 ) & ~1;
+    const int y0 = ( marginY + 3 ) & ~3;
     /* an even width, so both colours of a row weigh the same */
-    const int bandWidth = ( ( width - 2 * marginX ) / LLRP_DISO_DETECT_BANDS ) & ~1;
+    const int bandWidth = ( ( width - marginX - x0 ) / LLRP_DISO_DETECT_BANDS ) & ~1;
     const int y1 = height - marginY;
     if( bandWidth < 2 ) return LLRP_DISO_PIXELS_UNKNOWN;
 

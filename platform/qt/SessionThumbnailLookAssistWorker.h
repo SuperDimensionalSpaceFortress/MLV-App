@@ -45,6 +45,7 @@
 #include "../src/batch/RawLevelsValidator.h"
 #include "../src/batch/DualIsoPixelCheck.h"
 #include "../src/batch/ReceiptApplier.h"
+#include "../src/batch/ReceiptSafety.h"
 #include "../../src/batch/CdngSequenceExport.h"
 #include "../src/mlv/llrawproc/llrawproc.h"
 #include "../src/mlv/video_mlv.h"
@@ -416,6 +417,8 @@ private:
         processing.reset(proc);
 
         setMlvProcessing(mlv, proc);
+        // The order of setSliders and of a batch export: the sanitizer, the RAW levels, the Dual ISO check, then the receipt.
+        receiptSanitizeClipLocalDualIsoState(&result.gradedReceipt, mlv);
         rawlevels::resolveReceiptRawLevels(&result.gradedReceipt, mlv, job.rawPolicy);
         if (isCancelled()) return result;
         // AUTO-DISO-PIXEL-RESCUE-1: the icon of a clip with unmarked Dual ISO rows is graded as the clip will open.

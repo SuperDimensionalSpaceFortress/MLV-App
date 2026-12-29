@@ -9796,6 +9796,9 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     }
     // Drain import-time debayers before applying the saved RAW settings.
     disableMlvCaching( m_pMlvObject );
+    // AUTO-DISO-PIXEL-RESCUE-1: the import asked the clip with a receipt of its own and may have marked it as forced, which the
+    // sanitizer would take for the clip's state. The receipt under test starts from the header, like the headless open below.
+    llrpSetDualIsoValidity( m_pMlvObject, 0 );
     if( ACTIVE_RECEIPT )
     {
         *ACTIVE_RECEIPT = guiReceipt;
@@ -9860,9 +9863,10 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     setMlvProcessing( video, processing );
     disableMlvCaching( video );
     setMlvCpuCores( video, cores );
-    // AUTO-DISO-PIXEL-RESCUE-1: setSliders asked the clip for the GUI side, and a batch export asks it too.
-    dualisopixels::resolveReceiptDualIso( &headlessReceipt, video );
-    ReceiptApplier::applyToMlv( &headlessReceipt, video, processing );
+    // AUTO-DISO-PIXEL-RESCUE-1: with a policy, as a batch export passes one, applyToMlv sanitizes the receipt, validates the RAW
+    // levels and asks the clip for Dual ISO rows, in the order of setSliders. The policy is the one of the GUI side.
+    const rawlevels::Policy headlessRawLevels = rawLevelsImportPolicy( false );
+    ReceiptApplier::applyToMlv( &headlessReceipt, video, processing, &headlessRawLevels );
     const ReceiptGradeResult grade = ReceiptGradeApplier::applyGrade( &headlessReceipt, video, processing );
     ReceiptGradeApplier::applyDebayer( &headlessReceipt, video );
     std::vector<uint16_t> headlessFrame( (size_t)width * (size_t)height * 3u );
@@ -48421,8 +48425,9 @@ void MainWindow::resolveDualIsoPixelsForReceipt( ReceiptSettings *receipt )
     budget.start();
     const rawlevels::FrameReader reader = [this, &budget, uncached]( uint32_t frame, uint16_t *buf ) -> bool
     {
-        while( m_pRenderThread && !m_pRenderThread->isIdle() && budget.elapsed() < rawlevels::kBudgetMs ) QThread::msleep( 1 );
-        return budget.elapsed() < rawlevels::kBudgetMs && uncached( frame, buf );
+        return dualisopixels::waitForIdleRenderer( m_pRenderThread, [&budget]() { return budget.elapsed(); },
+                                                   []() { QThread::msleep( 1 ); } )
+            && uncached( frame, buf );
     };
     const dualisopixels::Resolution resolution = dualisopixels::resolveReceiptDualIso( receipt, m_pMlvObject, reader );
     if( resolution.asked )

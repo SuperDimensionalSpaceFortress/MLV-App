@@ -175,7 +175,7 @@ QString formatFields( const Resolution &resolution )
         .arg( answers.isEmpty() ? QStringLiteral( "none" ) : answers.join( QLatin1Char( ',' ) ) )
         .arg( resolution.checkBefore )
         .arg( resolution.checkAfter )
-        .arg( resolution.result.ms, 0, 'f', 1 );
+        .arg( std::floor( resolution.result.ms * 10.0 ) / 10.0, 0, 'f', 1 );   /* never rounded up to the budget */
     if( !resolution.result.reason.isEmpty() ) fields += QStringLiteral( " reason=%1" ).arg( resolution.result.reason );
     return fields;
 }

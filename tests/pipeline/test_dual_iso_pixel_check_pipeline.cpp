@@ -104,6 +104,12 @@ public:
         return r;
     }
     dualisopixels::Resolution open( ReceiptSettings &receipt ) { return open( receipt, reader() ); }
+    /* The open clip with the state of the controls, as a Dynamic Look Assist sample applies it. */
+    void applyLive( ReceiptSettings &receipt )
+    {
+        ReceiptApplier::applyToMlv( &receipt, video(), m_fixture.processing(), nullptr,
+                                    ReceiptApplier::DualIsoSelection::LiveControls );
+    }
     /* One llrawproc run on frame f. */
     int run( uint32_t f, std::vector<uint16_t> &out )
     {
@@ -257,6 +263,55 @@ TEST(DualIsoPixelCheckPipeline, ThePatternMayMoveByOneRowPerFrame)
     }
 }
 
+TEST(DualIsoPixelCheckPipeline, ASavedFindStillLooksForThePatternOfEveryFrame)
+{
+    // Showing a frame of a found clip makes the receipt "auto corrected" and writes the row pattern of THAT frame into it: 1 for
+    // frame 0 of this clip. A batch export of the saved receipt once took it for a choice and merged every frame with it.
+    const Scene moving = []( uint32_t f, int x, int y ) { return dualRows( x, y, static_cast<int>( f ) ); };
+    ReceiptSettings saved;
+    {
+        MadeUpClip shown( moving, 5 );
+        ASSERT_TRUE( shown.open( saved ).result.decision == dualisopixels::Decision::Found );
+    }
+    saved.setDualIsoAutoCorrected( 1 );
+    saved.setDualIsoPattern( 1 );
+    saved.setDualIsoEvCorrection( -400 );   // the two sliders after the match: two stops, no black delta
+    saved.setDualIsoBlackDelta( 0 );
+    const auto exported = [&]( int pattern, int check )
+    {
+        MadeUpClip clip( moving, 5 );
+        ReceiptSettings receipt = saved;
+        receipt.setDualIsoPattern( pattern );
+        receipt.setDualIsoPixelCheck( check );
+        clip.open( receipt );
+        ASSERT_EQ( 0, clip.reads() );
+        ASSERT_EQ( 1, llrpGetDualIsoMode( clip.video() ) );
+        std::vector<std::vector<uint16_t>> frames( 5 );
+        for( uint32_t f = 0; f < 5; ++f )
+        {
+            const int outcome = clip.run( f, frames[f] );
+            std::printf( "    receipt pattern %d check %d frame %u outcome=%d\n", pattern, check, f, outcome );
+            if( check == dualisopixels::Found ) ASSERT_EQ( static_cast<int>( LLRP_DUAL_ISO_OUTCOME_APPLIED ), outcome );
+        }
+        return frames;
+    };
+    const auto automatic = exported( 0, dualisopixels::Found );
+    for( int pattern = 1; pattern <= 4; ++pattern ) ASSERT_TRUE( exported( pattern, dualisopixels::Found ) == automatic );
+    // the control: a forced clip that was not found keeps the pattern of its receipt, and that is another picture here
+    ASSERT_TRUE( exported( 1, dualisopixels::Decided )[1] != automatic[1] );
+
+    // "Auto Detect Every Frame" is only ever the user's, and a Dynamic Look Assist sample takes what the controls show
+    MadeUpClip clip( moving, 5 );
+    ReceiptSettings everyFrame = saved;
+    everyFrame.setDualIsoPattern( 5 );
+    clip.open( everyFrame );
+    ASSERT_EQ( 5, clip.video()->llrawproc->diso_pattern );
+    ReceiptSettings live = saved;
+    live.setDualIsoPattern( 3 );
+    clip.applyLive( live );
+    ASSERT_EQ( 3, clip.video()->llrawproc->diso_pattern );
+}
+
 TEST(DualIsoPixelCheckPipeline, AClipIsOneThingFromTheFirstFrameToTheLast)
 {
     // a cut from Dual ISO rows to an ordinary scene: not found, and no frame is treated on its own
@@ -358,6 +413,13 @@ TEST(DualIsoPixelCheckPipeline, BatchAsksOnceAndKeepsAUserOff)
     userOff.setDualIsoPixelCheck( dualisopixels::Decided );
     ASSERT_EQ( 0, open( userOff, true ) );
     ASSERT_EQ( 1, userOff.dualIsoPixelCheck() );
+
+    // the receipt of a marked clip on this one: the sanitizer takes its mode back first, so the clip is asked
+    ReceiptSettings ofAMarkedClip;
+    ofAMarkedClip.setDualIso( 1 );
+    ofAMarkedClip.setDualIsoForced( DISO_VALID );
+    ASSERT_EQ( 1, open( ofAMarkedClip, true ) );
+    ASSERT_EQ( 2, ofAMarkedClip.dualIsoPixelCheck() );
 
     // a clip whose header names it is never asked
     ReceiptSettings marked;

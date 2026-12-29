@@ -70,11 +70,14 @@ struct Resolution
 bool disabledByEnvironment();
 
 /* Asks the clip only when the field is NotAsked, the receipt's Dual ISO is off, raw fixes are on and the header does not
- * already make the clip Dual ISO. Call it right after the RAW levels step and before dualIsoForced is resolved.
+ * already make the clip Dual ISO. Call it after receiptSanitizeClipLocalDualIsoState and then the RAW levels step, and before
+ * dualIsoForced is resolved: an old receipt of a marked clip holds a mode that only the sanitizer takes back.
  *   found      -> dualIso 1, dualIsoForced DISO_FORCED, not auto corrected, pattern 0, EV 1, black delta -1, field Found
  *   not found  -> field Decided, nothing else
  *   incomplete -> nothing (also for a Fast Open preview, which has one frame)
- * No row pattern is stored: some clips move it by one row per frame, and llrawproc finds it for every frame.
+ * No row pattern is stored here: some clips move it by one row per frame, and llrawproc finds it for every frame. The GUI later
+ * writes the pattern of the frame it shows into the receipt (1 to 4). A pattern of 1 to 4 that the user picked looks the same,
+ * so on a found clip neither is taken from a receipt: setSliders and applyToMlv both start at automatic.
  *
  * The answer belongs to the receipt, like every other setting in it: a file replaced at the same path, or a found receipt
  * applied to another clip, is not asked again.
@@ -95,6 +98,16 @@ int checkAfterUserChoice( int check, int mode );
  * too: an Off the user clicked and an Off the check left are the same values in the file. Off on the clip itself stays off;
  * MLVAPP_NO_DUAL_ISO_PIXEL_CHECK=1 is the way to ask no clip at all. */
 void clearForDefaultReceipt( ReceiptSettings *receipt );
+
+/* The GUI's wait before a frame read: the renderer shares the file handles of the clip. True when the renderer is idle (or there
+ * is none) with budget left. isIdleNoWait() reads a held renderer mutex as busy; isIdle() would wait for that mutex, past the
+ * budget. pause() sleeps 1 ms. */
+template<class RenderThread, class ElapsedMs, class Pause>
+bool waitForIdleRenderer( RenderThread *thread, ElapsedMs elapsedMs, Pause pause )
+{
+    while( thread && !thread->isIdleNoWait() && elapsedMs() < rawlevels::kBudgetMs ) pause();
+    return elapsedMs() < rawlevels::kBudgetMs;
+}
 
 /* The one log line's fields, for the GUI log and the batch log. */
 QString formatFields( const Resolution &resolution );

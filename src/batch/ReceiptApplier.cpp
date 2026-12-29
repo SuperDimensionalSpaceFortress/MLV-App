@@ -822,8 +822,13 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
          * mapping used by on_DualIsoPatternComboBox_currentIndexChanged,
          *  on_horizontalSliderDualIsoEvCorrection_valueChanged,
          *  on_horizontalSliderDualIsoBlackDelta_valueChanged) */
+        /* AUTO-DISO-PIXEL-RESCUE-1: on a found clip, 1 to 4 in the receipt is the pattern of the frame the GUI showed last. The
+         * pattern may move from frame to frame, so it is looked for again, as setSliders does (diso_pattern 0). 5 is "Auto
+         * Detect Every Frame", which only the user sets. LiveControls keeps what the controls show. */
+        const bool patternOfOneFrame = selection == DualIsoSelection::ImportedReceipt
+            && receipt->dualIsoPixelCheck() == dualisopixels::Found && receipt->dualIsoPattern() != 5;
         mlvObject->llrawproc->diso_pattern =
-            dualIsoCorePatternFromUiIndex( receipt->dualIsoPattern() );
+            patternOfOneFrame ? 0 : dualIsoCorePatternFromUiIndex( receipt->dualIsoPattern() );
 
         /* EV correction: receipt stores the slider int value.
          * Slider value 1 is special (triggers auto-correct toggle),
