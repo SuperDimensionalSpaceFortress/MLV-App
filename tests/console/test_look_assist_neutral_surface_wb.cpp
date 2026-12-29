@@ -743,12 +743,14 @@ TEST( LookAssistNeutralSurfaceWb, WallsInBlueHourLightAreNotThinnedOutByTextured
 
 // Tiles of exactly half skin are no wall, but what lies beside the skin still tells about the light. 15 wall tiles agree here,
 // and the tiles with skin show a second light, or most of them one outside the limits.
+// r7 changed the colours of both frames: a second light has to show in the pixels beside the skin, and those have to look like
+// wall. What the r6 frames give now is pinned in SkinInATileIsNoSecondLight and HalfSkinTilesThatFailAWallGateAreNotHeard.
 TEST( LookAssistNeutralSurfaceWb, DirectLockHearsTheLightOfHalfSkinTiles )
 {
     std::vector<float> twoLights = makeFrame( kOrangeCourt );
-    fillTiles( twoLights, 0, 15, { 0.47f, 0.50f, 0.54f } );
+    fillTiles( twoLights, 0, 15, { 0.55f, 0.55f, 0.39f } );
     ASSERT_TRUE( solve( twoLights ).applied );
-    fillSkinTiles( twoLights, 15, 14, 50, { 0.55f, 0.52f, 0.47f } );
+    fillSkinTiles( twoLights, 15, 14, 50, { 0.485f, 0.41f, 0.56f } );
     const NeutralWbResult mixed = solve( twoLights );
     ASSERT_EQ( 15, mixed.qualifyingTiles );
     assertAnchorLeavesAlone( mixed, gymAnchor() );
@@ -756,7 +758,7 @@ TEST( LookAssistNeutralSurfaceWb, DirectLockHearsTheLightOfHalfSkinTiles )
 
     std::vector<float> blueLight = makeFrame( kOrangeCourt );
     fillTiles( blueLight, 0, 15, { 0.47f, 0.50f, 0.54f } );
-    fillSkinTiles( blueLight, 15, 20, 50, { 0.25f, 0.50f, 0.85f } );
+    fillSkinTiles( blueLight, 15, 20, 50, { 0.42f, 0.50f, 0.58f } );
     const NeutralWbResult blue = solve( blueLight );
     ASSERT_EQ( 15, blue.qualifyingTiles );
     assertAnchorLeavesAlone( blue, gymAnchor() );
@@ -892,6 +894,14 @@ TEST( LookAssistNeutralSurfaceWb, SkinInATileIsNoSecondLight )
         ASSERT_EQ( 12, own.qualifyingTiles );
         assertTakesAnchor( own, gymAnchor() );
     }
+
+    // Two walls that differ, but by less than the limit. Only the skin made them mixed light in r6.
+    std::vector<float> similar = makeFrame( kOrangeCourt );
+    fillTiles( similar, 0, 15, { 0.47f, 0.50f, 0.54f } );
+    const NeutralWbResult firstWallOnly = solve( similar );
+    fillSkinTiles( similar, 15, 14, 50, { 0.55f, 0.52f, 0.47f } );
+    ASSERT_TRUE( firstWallOnly.decision == NeutralWbDecision::AppliedNeutralSurfaceLock );
+    assertSameOutcome( firstWallOnly, solve( similar ) );
 }
 
 // The class of the first defect: whatever lies beside the skin, no number of such tiles turns a frame that is refused for the
