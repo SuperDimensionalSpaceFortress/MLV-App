@@ -10,6 +10,7 @@
 #include "../../platform/qt/Updater/StartupUpdateCheck.h"
 
 #include <QFile>
+#include <QRegularExpression>
 #include <QString>
 #include <QTextStream>
 
@@ -801,6 +802,17 @@ TEST(ModalPromptHoldWiring, EveryRunThatAScriptStartsIsMarkedBeforeTheWindowIsBu
     const int marked = body.indexOf( QStringLiteral( "if (automationRun || autoSessionSmoke)" ) );
     const int isolated = body.indexOf( QStringLiteral( "automation_settings::isolate(" ) );
     ASSERT_TRUE( marked >= 0 && isolated > marked && body.indexOf( QStringLiteral( "MainWindow w(argc, argv);" ) ) > isolated );
+}
+
+// Qt takes its own options and their values out of argv when the application is built. Read again after that,
+// "-qwindowtitle --receipt-parity" marked the run as automated (no update check) and then opened the ordinary window.
+TEST(ModalPromptHoldWiring, TheModeOfAStartIsNotReadAgainAfterQtHasTakenItsOptions)
+{
+    const QString body = functionText( sourceText( QStringLiteral( "platform/qt/main.cpp" ) ),
+                                       QStringLiteral( "int main(int argc, char *argv[])" ) );
+    const int application = body.indexOf( QStringLiteral( "MyApplication a(argc, argv);" ) );
+    ASSERT_TRUE( application >= 0 );
+    ASSERT_FALSE( body.mid( application ).contains( QRegularExpression( QStringLiteral( "has\\w*Flag\\(" ) ) ) );
 }
 
 TEST(ModalPromptHoldWiring, TheStartupResultIsHandedToTheUpdateDialog)
