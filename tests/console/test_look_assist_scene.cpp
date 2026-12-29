@@ -10393,7 +10393,7 @@ TEST(LookAssistScene, P1ResetReceiptManualEditsFlavorImportPasteAndOwnershipPari
     // clears dedup marker + flavor outcome + relabels, and resets baseline chroma smooth before setSliders.
     const int resetAt = window.indexOf( QStringLiteral("void MainWindow::on_actionResetReceipt_triggered()") );
     ASSERT_TRUE( resetAt > 0 );
-    const QString resetBody = window.mid( resetAt, 3400 );
+    const QString resetBody = window.mid( resetAt, 3600 );
     const int resetChroma = resetBody.indexOf( QStringLiteral("ACTIVE_RECEIPT->setLookAssistBaselineChromaSmooth( receipt->lookAssistBaselineChromaSmooth() );") );
     const int resetAsyncGen = resetBody.indexOf( QStringLiteral("++m_lookAssistAsyncGeneration;") );
     const int resetClearApplied = resetBody.indexOf( QStringLiteral("m_lookAssistApplied.clearIf( ACTIVE_RECEIPT );") );

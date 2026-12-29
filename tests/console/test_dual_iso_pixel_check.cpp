@@ -91,6 +91,9 @@ TEST(DualIsoDetect, TheLiteralsOfTheDesign)
     ASSERT_TRUE( eight != LLRP_DISO_PIXELS_YES );
     // A plain coloured surface: the rows of the two filter pairs differ, the rows of one filter do not.
     ASSERT_ANSWER( NO, ask( rows( { 2000, 700, 2000, 700 } ) ) );
+    // One pair alone differs: that is no Dual ISO, which gives both pairs the same gain.
+    ASSERT_ANSWER( NO, ask( rows( { 1600, 900, 400, 900 } ) ) );
+    ASSERT_ANSWER( NO, ask( rows( { 900, 1600, 900, 400 } ) ) );
     ASSERT_ANSWER( YES, ask( rows( { 150, 9, 9, 150 } ) ) );
     ASSERT_ANSWER( UNKNOWN, ask( rows( { 2, 8, 8, 2 } ) ) );
 }
@@ -127,8 +130,10 @@ TEST(DualIsoDetect, EachLimitIsPinnedOnBothSides)
     // brighter row at least 32 above black
     ASSERT_ANSWER( YES, ask( rows( { 34, 34, 2, 2 } ) ) );
     ASSERT_ANSWER( UNKNOWN, ask( rows( { 30, 30, 2, 2 } ) ) );
-    // difference at least 16: with the signal floor at 32 and the ratio at 1.5 it decides only when the dark row is below
-    // black, so it is pinned on the pair itself
+    // difference at least 16: with the signal floor at 32 and the ratio at 1.5 it decides only for bright rows from 32 to 48.
+    ASSERT_EQ( 1, llrpDualIsoPairState( 47.0, 31.0, 0.0 ) );   // ratio 1.516, difference 16
+    ASSERT_EQ( 0, llrpDualIsoPairState( 46.0, 30.5, 0.0 ) );   // ratio 1.508, difference 15.5
+    // the ratio, the signs and the two "does not count" cases
     ASSERT_EQ( 1, llrpDualIsoPairState( 48.0, 32.0, 0.0 ) );
     ASSERT_EQ( 0, llrpDualIsoPairState( 47.0, 32.0, 0.0 ) );
     ASSERT_EQ( -1, llrpDualIsoPairState( 32.0, 48.0, 0.0 ) );
@@ -149,6 +154,14 @@ TEST(DualIsoDetect, EachLimitIsPinnedOnBothSides)
     // enough counted tiles: at least 32 (8 tile rows x 4 bands); the rest is dark
     ASSERT_ANSWER( YES, ask( flatRows( 39 - 8, 0 ) ) );
     ASSERT_ANSWER( UNKNOWN, ask( flatRows( 39 - 7, 0 ) ) );
+    // the same 32 with two bands lit (the outer ones, 38 wide), so that no band is short of tiles: 2 x 15 and 2 x 16
+    const auto twoBands = [&dual]( int tileRows ) -> Level
+    {
+        return [dual, tileRows]( int x, int y )
+        { return y < 48 + 4 * tileRows && ( x < 50 + 38 || x >= 50 + 3 * 38 ) ? dual( x, y ) : 0.0; };
+    };
+    ASSERT_ANSWER( UNKNOWN, ask( twoBands( 15 ) ) );
+    ASSERT_ANSWER( YES, ask( twoBands( 16 ) ) );
     // and at least one in eight: 1024 lines have 154 tile rows (204 to 819), so 18 are too few and 20 enough
     const auto lit = [&dual]( int tileRows ) -> Level
     {
