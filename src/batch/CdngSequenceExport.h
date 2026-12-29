@@ -100,6 +100,26 @@ public:
      *
      * clipAspectRatio is getMlvAspectRatio() (sampling_y/sampling_x); 0 means the clip
      * carries no RAWC info and is treated as square. */
+    /* Flag unusual RAWC sampling ratios that stretch an already narrow sensor readout
+     * into an extreme portrait output (e.g. sampling_y > sampling_x on a portrait RAWI
+     * block when a horizontal 3x1 readout was expected). Diagnostic-only: never alters
+     * render geometry or rejects a clip. */
+    static bool isSuspiciousRawcAspect( int rawWidth, int rawHeight,
+                                        int samplingX, int samplingY,
+                                        double stretchX, double stretchY )
+    {
+        if( rawWidth <= 0 || rawHeight <= 0 || samplingX <= 0 || samplingY <= 0 )
+            return false;
+        const double rawcRatio = static_cast<double>(samplingY) / static_cast<double>(samplingX);
+        const double rawAr = static_cast<double>(rawWidth) / static_cast<double>(rawHeight);
+        const double effW = static_cast<double>(rawWidth) * (stretchX > 0.0 ? stretchX : 1.0);
+        const double effH = static_cast<double>(rawHeight) * (stretchY > 0.0 ? stretchY : 1.0);
+        if( effH <= 0.0 )
+            return false;
+        const double effAr = effW / effH;
+        return (rawcRatio > 1.25 && rawAr < 1.0 && effAr < 0.65);
+    }
+
     static double effectiveStretchFactorX( double receiptStretchX )
     {
         return receiptStretchX > 0.0 ? receiptStretchX : STRETCH_H_100;

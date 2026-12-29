@@ -371,3 +371,26 @@ TEST( RenderedVideoRunner, UnsetStretchFallsBackToTheClipAspectBands )
     ASSERT_NEAR( 2.0, stretchX, 1e-9 );
     ASSERT_NEAR( 1.75, stretchY, 1e-9 );
 }
+
+TEST( RenderedVideoRunner, FlagsSuspiciousRawcAspectAnomaly )
+{
+    /* Extreme vertical stretch on a narrow sensor readout (3x5 on 1808x2268 -> 1808x3780). */
+    ASSERT_TRUE( CdngSequenceExport::isSuspiciousRawcAspect(
+        1808, 2268, 3, 5, STRETCH_H_100, STRETCH_V_167 ) );
+
+    /* Normal 3x1 binned readout (1808x2268 -> 5424x2268) is clean. */
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect(
+        1808, 2268, 3, 1, STRETCH_H_100, STRETCH_V_033 ) );
+
+    /* Normal 1:1 landscape and portrait readouts are clean. */
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect(
+        1920, 1080, 1, 1, STRETCH_H_100, STRETCH_V_100 ) );
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect(
+        1080, 1920, 1, 1, STRETCH_H_100, STRETCH_V_100 ) );
+
+    /* Guard against zero/invalid inputs. */
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect(
+        0, 2268, 3, 5, STRETCH_H_100, STRETCH_V_167 ) );
+    ASSERT_FALSE( CdngSequenceExport::isSuspiciousRawcAspect(
+        1808, 2268, 0, 5, STRETCH_H_100, STRETCH_V_167 ) );
+}

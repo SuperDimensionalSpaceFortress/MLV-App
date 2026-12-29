@@ -1308,11 +1308,33 @@ int BatchRunner::exportRenderedVideoFile(
                                           receipt->stretchFactorY(),
                                           getMlvAspectRatio( mlvObject ),
                                           &stretchX, &stretchY );
+    const int rawWidthPx = static_cast<int>(getMlvWidth( mlvObject ));
+    const int rawHeightPx = static_cast<int>(getMlvHeight( mlvObject ));
+    if( mlvObject->RAWC.blockType[0] )
+    {
+        const int sx = mlvObject->RAWC.binning_x + mlvObject->RAWC.skipping_x;
+        const int sy = mlvObject->RAWC.binning_y + mlvObject->RAWC.skipping_y;
+        if( CdngSequenceExport::isSuspiciousRawcAspect( rawWidthPx, rawHeightPx, sx, sy, stretchX, stretchY ) )
+        {
+            const double effW = static_cast<double>(rawWidthPx) * (stretchX > 0.0 ? stretchX : 1.0);
+            const double effH = static_cast<double>(rawHeightPx) * (stretchY > 0.0 ? stretchY : 1.0);
+            const double ratio = static_cast<double>(sy) / static_cast<double>(sx);
+            BatchLogger::err(QStringLiteral(
+                "[BATCH] RAWC_ASPECT_ANOMALY %1 raw=%2x%3 sampling=%4x%5 ratio=%6 stretch=%7x%8 eff=%9x%10\n")
+                .arg(baseName)
+                .arg(rawWidthPx).arg(rawHeightPx)
+                .arg(sx).arg(sy)
+                .arg(QString::number(ratio, 'f', 3))
+                .arg(QString::number(stretchX, 'f', 3))
+                .arg(QString::number(stretchY, 'f', 3))
+                .arg(qRound(effW)).arg(qRound(effH)));
+        }
+    }
 
     const BatchRenderedVideoSourceMetadata metadata =
         CdngSequenceExport::renderedVideoSourceMetadataFromClipState(
-            static_cast<int>(getMlvWidth( mlvObject )),
-            static_cast<int>(getMlvHeight( mlvObject )),
+            rawWidthPx,
+            rawHeightPx,
             getMlvFramerate( mlvObject ),
             stretchX,
             stretchY,
@@ -2777,6 +2799,28 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
                                           receipt->stretchFactorY(),
                                           getMlvAspectRatio( mlvObject ),
                                           &stretchX, &stretchY );
+    if( mlvObject->RAWC.blockType[0] )
+    {
+        const int rawWidthPx = static_cast<int>(getMlvWidth( mlvObject ));
+        const int rawHeightPx = static_cast<int>(getMlvHeight( mlvObject ));
+        const int sx = mlvObject->RAWC.binning_x + mlvObject->RAWC.skipping_x;
+        const int sy = mlvObject->RAWC.binning_y + mlvObject->RAWC.skipping_y;
+        if( CdngSequenceExport::isSuspiciousRawcAspect( rawWidthPx, rawHeightPx, sx, sy, stretchX, stretchY ) )
+        {
+            const double effW = static_cast<double>(rawWidthPx) * (stretchX > 0.0 ? stretchX : 1.0);
+            const double effH = static_cast<double>(rawHeightPx) * (stretchY > 0.0 ? stretchY : 1.0);
+            const double ratio = static_cast<double>(sy) / static_cast<double>(sx);
+            BatchLogger::err(QStringLiteral(
+                "[BATCH] RAWC_ASPECT_ANOMALY %1 raw=%2x%3 sampling=%4x%5 ratio=%6 stretch=%7x%8 eff=%9x%10\n")
+                .arg(baseName)
+                .arg(rawWidthPx).arg(rawHeightPx)
+                .arg(sx).arg(sy)
+                .arg(QString::number(ratio, 'f', 3))
+                .arg(QString::number(stretchX, 'f', 3))
+                .arg(QString::number(stretchY, 'f', 3))
+                .arg(qRound(effW)).arg(qRound(effH)));
+        }
+    }
 
     /* r15 (sol r14 B3): one CDNG attempt per clip folder at a time. The levels record is the one gate for every credit,
      * and it is true only while no other attempt writes beside it: A published 6000 and wrote frame 0, B completed a
