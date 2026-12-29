@@ -387,6 +387,7 @@ void ReceiptApplier::applyRawLevelsToRuntime(ReceiptSettings *receipt,
 // Evidence only. Hash each open MLV chunk, including split files, in decoder
 // order. Hash the fixed-size digests together so chunk boundaries count.
 // Never reopen by name: the path may have been replaced since the clip opened.
+// Each block asks the calling thread's stop first. A digest that a stop cut short is empty.
 QString ReceiptApplier::sourceDigest(mlvObject_t *video)
 {
     if( !video || !video->file || !video->main_file_mutex || video->filenum <= 0 ) return {};
@@ -403,7 +404,7 @@ QString ReceiptApplier::sourceDigest(mlvObject_t *video)
         bool any = false;
         while( ok )
         {
-            const size_t n = fread( buffer.data(), 1, size_t(buffer.size()), file );
+            const size_t n = mlvAnalysisRead( buffer.data(), 1, size_t(buffer.size()), file );
             if( n == 0 ) { ok = feof( file ) && !ferror( file ); break; }
             chunk.addData( QByteArray::fromRawData( buffer.constData(), int(n) ) );
             any = true;
@@ -1716,8 +1717,12 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         width,
         height );
     // LOOK-ASSIST-GUI-BATCH-ANCHOR-FRAME-1: a frame that does not decode reads as black and is marked bad. Grade from
-    // the frame the player shows for it. A frame that decodes keeps today's result. Manual-lens Dual ISO keeps Cut In:
-    // there an empty anchor is a decision. Each turn leaves one more frame marked bad, so the loop ends.
+    // the frame the player shows for it. Manual-lens Dual ISO keeps Cut In: there an empty anchor is a decision. Each
+    // turn leaves one more frame marked bad, so the loop ends.
+    // A frame that decodes is graded from itself, but its result can differ from an analysis without a stop check: a stop
+    // check turns raw prefetch off, and an LJ92 prefetch writes the crop offset that all frames of the clip share. So on a
+    // clip whose crop changes from frame to frame, the stop check can change which frame's crop is used, in either
+    // direction, until LJ92-PREFETCH-SHARED-VIDF-HEADER-RACE-1 is on master.
     const int requestedFrame = frameIndex;
     while( stats.median <= 0.0 && !useManualDualIsoAnchor( mlvObject )
            && mlvFrameIsKnownBad( mlvObject, static_cast<uint64_t>( frameIndex ) ) )
@@ -1750,11 +1755,12 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     if( stats.median <= 0.0 )
     {
         receipt->setLookAssistBaselineValid( false );
-        BatchLogger::err( QStringLiteral(
-            "[BATCH] WARNING LOOK_ASSIST skipped: empty analysis stats frame=%1 width=%2 height=%3\n" )
-            .arg( frameIndex )
-            .arg( width )
-            .arg( height ) );
+        if( !timedOut() )   // asked again right before the verdict: a stopped search gives none
+            BatchLogger::err( QStringLiteral(
+                "[BATCH] WARNING LOOK_ASSIST skipped: empty analysis stats frame=%1 width=%2 height=%3\n" )
+                .arg( frameIndex )
+                .arg( width )
+                .arg( height ) );
         restoreHeadlessRawLevels( levelsBeforeAutoFix, receipt, mlvObject, processingObject );
         return false;
     }
@@ -2508,10 +2514,12 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
 #else
         const QString input = QString::fromLatin1( mlvObject->path );
 #endif
+        const QString source = sourceDigest( mlvObject );
+        if( timedOut() ) return false;   // no digest and no grade after a stop
         const QJsonObject controls{
             { "input_clip", QFileInfo( input ).absoluteFilePath() },
             { "run_id", evidenceId },
-            { "source_sha256", sourceDigest( mlvObject ) },
+            { "source_sha256", source },
             { "gradation", receipt->gradationCurve() },
             { "dynamic_enabled", receipt->lookAssistDynamic() },
             { "exposure", receipt->exposure() }, { "contrast", receipt->contrast() },

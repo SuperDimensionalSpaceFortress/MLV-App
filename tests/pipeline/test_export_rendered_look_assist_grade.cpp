@@ -554,7 +554,8 @@ struct AnchorSolve
     int receiptBlack = 0, receiptWhite = 0, clipBlack = 0, clipWhite = 0;
 };
 
-AnchorSolve solveAt( MlvPipelineFixture &fixture, uint32_t anchor, const std::function<bool()> &expired = {} )
+AnchorSolve solveAt( MlvPipelineFixture &fixture, uint32_t anchor, const std::function<bool()> &expired = {},
+                     const QString &evidenceId = QString() )
 {
     AnchorSolve out;
     ReceiptSettings &receipt = fixture.receipt();
@@ -562,7 +563,7 @@ AnchorSolve solveAt( MlvPipelineFixture &fixture, uint32_t anchor, const std::fu
     const QString log_path = temporary_dir.filePath( QStringLiteral( "anchor.log" ) );
     BatchLogger::init( log_path );
     out.applied = ReceiptApplier::applyHeadlessLookAssist(
-        &receipt, fixture.video(), fixture.processing(), anchor, false, nullptr, QString(), expired );
+        &receipt, fixture.video(), fixture.processing(), anchor, false, nullptr, evidenceId, expired );
     BatchLogger::shutdown();
     QFile log_file( log_path );
     if( log_file.open( QIODevice::ReadOnly | QIODevice::Text ) ) out.log = QString::fromUtf8( log_file.readAll() );
@@ -762,11 +763,15 @@ TEST(ExportRenderedLookAssistGrade, TheSearchForAGoodFrameStopsAtTheDeadline)
 namespace
 {
 
+const long kDigestBlock = 1024 * 1024;   // ReceiptApplier::sourceDigest reads the clip in blocks of this size
+
 struct ExportCancel
 {
     bool loseEveryFrame = false;
     uint32_t atRead = 0;    // raise while the n-th frame read since the clip was opened runs; 0 = never
     long atPoll = 0;        // raise at the n-th stop check of the analysis; 0 = never
+    bool inDigest = false;  // r11: raise when the evidence digest has read its first block and asks before the second
+    long previousAt = -1;   // where the clip's file stood at the check before
     uint64_t frames = 0;    // set when the export has opened the clip
     long polls = 0;
     bool analysisEnded = false;
@@ -865,7 +870,11 @@ bool pollExport()
     for( uint64_t frame = 0; frame < c.frames; ++frame ) reads += mlvRawUint16DecodeCountForTesting( frame );
     if( reads == 0 ) return false;   // the first thumbnail has not started
     ++c.polls;
-    if( ( c.atRead && reads >= c.atRead ) || ( c.atPoll && c.polls >= c.atPoll ) )
+    // Only the digest asks at byte 0 and then at the end of the first block: it reads the whole file in blocks of 1 MiB.
+    const long at = c.inDigest && c.file ? std::ftell( c.file ) : -1;
+    const bool secondBlock = c.previousAt == 0 && at == kDigestBlock;
+    c.previousAt = at;
+    if( ( c.atRead && reads >= c.atRead ) || ( c.atPoll && c.polls >= c.atPoll ) || secondBlock )
     {
         c.raised = true;   // once: Windows resets the handler when it runs
         // A read asks first in its seek, before it touches the file, and nothing asks between the search's own check and
@@ -1106,5 +1115,136 @@ TEST(ExportRenderedLookAssistGrade, CtrlCLaterInTheAnalysisWritesNoGrade)
             ASSERT_EQ( 0, run.count( "LOOK_ASSIST skipped" ) );
             ASSERT_TRUE( run.count( "safety_fallback" ) <= fallbacks );
         }
+    }
+}
+
+// ---- r11: the two last checks of the analysis (sol r10, blockers 3 and 4) -------------------------------------------
+// The digest of the evidence mode asks the stop before each block. Swept over every block of the clip: the stop comes when
+// n blocks have been read. The check that meets it stands at the end of block n, and no check follows, so no read does.
+TEST(ExportRenderedLookAssistGrade, AStoppedEvidenceDigestReadsNoFurtherBlock)
+{
+    MlvPipelineFixture fixture;
+    ASSERT_TRUE( openTiny( fixture, true ) );
+    mlvObject_t *video = fixture.video();
+    mlvCancelPreviewPrefetch( video );
+    ASSERT_EQ( 1, static_cast<int>( video->filenum ) );
+    FILE *file = video->file[0];
+    const QString whole = ReceiptApplier::sourceDigest( video );
+    ASSERT_EQ( 64, static_cast<int>( whole.size() ) );
+    const long clipSize = static_cast<long>( QFile( repo_file_path( QString::fromLatin1( kTinyClip ) ) ).size() );
+    const long blocks = ( clipSize + kDigestBlock - 1 ) / kDigestBlock;
+    ASSERT_TRUE( blocks > 2 );
+    ASSERT_TRUE( clipSize % kDigestBlock != 0 );
+    for( long read = 0; read <= blocks + 1; ++read )
+    {
+        long checks = 0;
+        long stoodAt = -1;
+        ASSERT_EQ( 0, std::fseek( file, 7, SEEK_SET ) );
+        QString digest;
+        {
+            const ReceiptApplier::AnalysisIoScope io( [&]() {
+                if( ++checks <= read ) return false;
+                if( stoodAt < 0 ) stoodAt = std::ftell( file );
+                return true;
+            } );
+            digest = ReceiptApplier::sourceDigest( video );
+        }
+        // From the last block on, every byte has been read before the stop, so the digest is the clip's.
+        ASSERT_TRUE( digest == ( read < blocks ? QString() : whole ) );
+        ASSERT_EQ( read <= blocks ? read + 1 : blocks + 1, checks );
+        ASSERT_EQ( read > blocks ? -1L : read == blocks ? clipSize : read * kDigestBlock, stoodAt );
+        ASSERT_EQ( 7L, std::ftell( file ) );   // the decoder's position is put back
+    }
+}
+
+// The same stop in the whole analysis: no digest and no grade are logged. The stop comes directly after the check before
+// the digest, and then during the read of its first block. An analysis without evidence has the same checks up to there.
+TEST(ExportRenderedLookAssistGrade, AStopAtTheEvidenceDigestEndsTheAnalysisWithoutAGrade)
+{
+    const QString evidence = QStringLiteral( "r11-evidence" );
+    long checksBefore = 0;
+    {
+        MlvPipelineFixture probe;
+        ASSERT_TRUE( openAnchorClip( probe, {}, true ) );
+        ASSERT_TRUE( solveAt( probe, 0, [&]() { ++checksBefore; return false; } ).applied );
+    }
+    for( long read = 0; read < 2; ++read )
+    {
+        MlvPipelineFixture fixture;
+        ASSERT_TRUE( openAnchorClip( fixture, {}, true ) );
+        ASSERT_EQ( 1, static_cast<int>( fixture.video()->filenum ) );
+        FILE *file = fixture.video()->file[0];
+        long checks = 0;
+        long stoodAt = -1;
+        const AnchorSolve solve = solveAt( fixture, 0, [&]() {
+            if( ++checks <= checksBefore + read ) return false;
+            if( stoodAt < 0 ) stoodAt = std::ftell( file );
+            return true;
+        }, evidence );
+        ASSERT_FALSE( solve.applied );
+        ASSERT_FALSE( solve.log.contains( QLatin1String( "LOOK_ASSIST applied " ) ) );
+        ASSERT_FALSE( solve.log.contains( QLatin1String( "LOOK_ASSIST controls " ) ) );
+        ASSERT_EQ( read * kDigestBlock, stoodAt );
+        ASSERT_EQ( checksBefore + read + 2, checks );   // the digest's check and the one after the digest
+    }
+
+    // The control: nobody stops it, so the digest and the grade are logged.
+    MlvPipelineFixture healthy;
+    ASSERT_TRUE( openAnchorClip( healthy, {}, true ) );
+    const AnchorSolve solve = solveAt( healthy, 0, []() { return false; }, evidence );
+    ASSERT_TRUE( solve.applied );
+    ASSERT_TRUE( solve.log.contains( QStringLiteral( "\"source_sha256\":\"%1\"" )
+                                         .arg( ReceiptApplier::sourceDigest( healthy.video() ) ) ) );
+
+    // The rendered export in evidence mode, with a real SIGINT while the digest is between its first and second block.
+    ExportCancel cancel;
+    cancel.inDigest = true;
+    const QByteArray modeBefore = qgetenv( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT" );
+    qputenv( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT", "1" );
+    const ExportRun run = runRenderedExport( cancel, false, 1 );
+    if( modeBefore.isEmpty() ) qunsetenv( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT" );
+    else qputenv( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT", modeBefore );
+    ASSERT_TRUE( g_exportCancel.raised );
+    ASSERT_EQ( 4, run.exitCode );
+    ASSERT_EQ( 1, run.count( "[BATCH] RENDER_CANCELLED " ) );
+    ASSERT_EQ( 0, run.count( "LOOK_ASSIST controls " ) );
+    ASSERT_EQ( 0, run.count( "LOOK_ASSIST applied " ) );
+    ASSERT_EQ( 0, run.count( "RENDER_LOOK" ) );
+    ASSERT_EQ( 0, run.outputFiles );
+}
+
+// Two damaged frames and no usable one. The stop comes directly after the check that follows the last read, and before the
+// warning. The first turn is the control: the same search without a stop ends with the warning.
+TEST(ExportRenderedLookAssistGrade, AStopAfterTheLastReadOfTheSearchReportsNoEmptyClip)
+{
+    for( int stop = 0; stop < 2; ++stop )
+    {
+        MlvPipelineFixture fixture;
+        ASSERT_TRUE( openAnchorClip( fixture, { 0, 1 }, true ) );
+        mlvObject_t *video = fixture.video();
+        const int64_t frames = static_cast<int64_t>( getMlvFrames( video ) );
+        for( int64_t frame = 2; frame < frames; ++frame ) ASSERT_EQ( 1, mlvMarkFrameBad( video, static_cast<uint64_t>( frame ) ) );
+        const int receiptBlack = fixture.receipt().rawBlack();
+        const int receiptWhite = fixture.receipt().rawWhite();
+        const int clipBlack = static_cast<int>( getMlvBlackLevel( video ) );
+        const int clipWhite = static_cast<int>( getMlvWhiteLevel( video ) );
+        bool flag = false;
+        mlvResetRawUint16DecodeCountsForTesting( 1 );
+        const AnchorSolve solve = solveAt( fixture, 0, [&]() {
+            const bool answer = flag;
+            if( stop && mlvBadFrameCount( video ) == frames ) flag = true;
+            return answer;
+        } );
+        const uint32_t reads = frameReads( video );
+        mlvResetRawUint16DecodeCountsForTesting( 0 );
+        ASSERT_EQ( 2u, reads );
+        ASSERT_EQ( stop != 0, flag );
+        ASSERT_FALSE( solve.applied );
+        ASSERT_EQ( stop == 0, solve.log.contains( QLatin1String( "LOOK_ASSIST skipped: empty analysis stats" ) ) );
+        ASSERT_FALSE( solve.log.contains( QLatin1String( "anchor_frame" ) ) );
+        ASSERT_EQ( receiptBlack, solve.receiptBlack );
+        ASSERT_EQ( receiptWhite, solve.receiptWhite );
+        ASSERT_EQ( clipBlack, solve.clipBlack );
+        ASSERT_EQ( clipWhite, solve.clipWhite );
     }
 }
