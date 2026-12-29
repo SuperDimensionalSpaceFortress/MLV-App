@@ -134,7 +134,7 @@ TEST(LookLabelWiring, L04LabelReadsTheAppliedOutcomeAndRefreshesWhenAnalysisLand
         const int refresh = mw.indexOf(QStringLiteral("updateLookLabel();"), at);
         ASSERT_TRUE(refresh > at && refresh < bound);
     }
-    ASSERT_EQ(6, landedSites);   // async fail-closed, async post-measure fallback, async applied, sync fallback, sync applied, cache hit
+    ASSERT_EQ(7, landedSites);   // async fail-closed, async post-measure fallback, async applied, sync fallback, sync applied, cache hit, kept edit
 }
 
 // CoS r5: begin() forgets the last outcome, so a label re-derived while the analysis is pending would name the
@@ -1158,8 +1158,12 @@ TEST(LookLabelWiring, A1r17bEveryGradeOfTheActiveSlidersMovesTheKeyFirst)
     const int moved = toggle.indexOf(QStringLiteral("labelFollowsActiveSliders( ACTIVE_RECEIPT );"));
     const int relabel = toggle.indexOf(QStringLiteral("updateLookLabel();"));
     ASSERT_TRUE(write > 0 && moved > write && relabel > moved);
-    // The definition and four calls (sync fallback, sync applied, cache hit, toggle), nothing else.
-    ASSERT_EQ(5, mw.count(QStringLiteral("labelFollowsActiveSliders(")));
+    // A kept grade: the key moves right before its landing too.
+    const QString keep = functionBody(mw, QStringLiteral("void MainWindow::keepEditedLookGrade( ReceiptSettings *receipt )"));
+    ASSERT_TRUE(keep.contains(QStringLiteral(
+        "labelFollowsActiveSliders( receipt );\n    m_lookAssistFlavorOutcome.landed( receipt, flavor, false );")));
+    // The definition and five calls (sync fallback, sync applied, cache hit, toggle, kept edit), nothing else.
+    ASSERT_EQ(6, mw.count(QStringLiteral("labelFollowsActiveSliders(")));
 }
 
 // Adversary r17 (dc21c1c9) A1, introduced by r15's freeze exception for an active owner with attached sliders. Rows A=0 (active,
@@ -1426,8 +1430,8 @@ TEST(LookLabelWiring, A1r18bEveryOutcomeChangeIsFollowedByARelabel)
         }
     }
     printf("[A1r18bW] sites=%d\n", sites);
-    // 12, a manual Dual ISO trim, and a click on Dynamic that makes the grade again: the last two through the switch handler.
-    ASSERT_EQ(14, sites);
+    // 12, a kept edit, a manual Dual ISO trim, and a click on Dynamic that makes the grade again: the last two through the switch handler.
+    ASSERT_EQ(15, sites);
 
     // A manual Dual ISO trim discards the old outcome before re-entering the
     // same baseline restore and relabel path used by a flavor change.
@@ -2751,9 +2755,9 @@ TEST(LookLabelWiring, R10EveryLandingForgetsTheBaselineMarkInTheSameStep)
     ASSERT_TRUE(beginAt >= 0);
     const QString beginBody = header.mid(beginAt, header.indexOf(QStringLiteral("\n    }"), beginAt) - beginAt);
     ASSERT_FALSE(beginBody.contains(QStringLiteral("m_baselineShownReceipt")));   // begin() keeps it: baseline still on screen
-    // Six landing sites in the window, each through landed() (L04 pin counts them); none writes the mark itself.
+    // Seven landing sites in the window, each through landed() (L04 pin counts them); none writes the mark itself.
     const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
-    ASSERT_EQ(6, mw.count(QStringLiteral("m_lookAssistFlavorOutcome.landed(")));
+    ASSERT_EQ(7, mw.count(QStringLiteral("m_lookAssistFlavorOutcome.landed(")));
     ASSERT_EQ(0, mw.count(QStringLiteral("m_baselineShownReceipt")));
 }
 

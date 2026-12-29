@@ -1259,6 +1259,7 @@ private:
     void applyLookAssistFromFrameReady( ReceiptSettings *receipt, int analysisFrame );
     bool drainRenderAndPrepBoundedNoPump( int boundMs, int *waitedMs = nullptr );
     void invalidateLookAssistAsyncOnManualEdit( const char *control );
+    void markLookAssistManualEdit( const char *control );
     void markManualRawLevelsUserOwned();
     void scheduleLookAssistAfterPlay( ReceiptSettings *receipt, uint64_t manualEditSerial, LookAdmission allowed );
     void clearLookAssistPendingAfterPlay();
@@ -1432,6 +1433,7 @@ private:
     bool m_lastLookAssistDependsOnDynamic = false;
     bool m_lookToggleRenderIdle = false;   // only during the regrade of a click on Dynamic, which has waited for the render already
     const void *m_dynamicRegradeReceipt = nullptr;   // whose grade the last such regrade asked for; compared only
+    const void *m_keptEditedGradeReceipt = nullptr;   // whose edited grade this visit took over without a new analysis; compared only
     bool activeLookIsDynamic() const;
     QString lookAssistSliderState() const;
     QSet<const void *> m_lookAssistFallbackRetryAttemptedReceipts;
@@ -2890,6 +2892,7 @@ private:
     void captureLookAssistBaseline( ReceiptSettings *receipt );
     void restoreLookAssistBaseline( ReceiptSettings *receipt );
     void restoreLookAssistBaselineGradationCurve( ReceiptSettings *receipt );
+    void keepEditedLookGrade( ReceiptSettings *receipt );
     QString applyLookAssistFilmGrade( ReceiptSettings *receipt, lookassist::LookAssistScene scene,
                                       lookassist::LookAssistFlavor flavor );
     void applyLookAssistToReceipt( ReceiptSettings *receipt,

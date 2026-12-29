@@ -566,6 +566,42 @@ inline void baselineCaptured( Receipt &r )
 {
     r.setLookAssistBaselineValid( true );
     r.setLookAssistRegradePending( true );
+    r.setLookAssistManualEdit( 0 );
+}
+
+// The controls whose change by hand makes a grade the user's. RAW black and white are not among them: they have an owner of their own.
+inline bool isGradeControl( const char *name )
+{
+    for( const char *control : { "exposure", "contrast", "pivot", "temperature", "tint", "vibrance", "shadows", "highlights", "chroma_smooth" } )
+        if( qstrcmp( name, control ) == 0 ) return true;
+    return false;
+}
+
+// What the user edited by hand is never replaced by opening, switching, renaming or exporting: such a receipt keeps its sliders.
+template<class Receipt>
+inline bool keepsEditedGrade( Receipt &r )
+{
+    return r.lookAssistEnabled() && r.lookAssistBaselineValid() && r.lookAssistManualEdit() == 1;
+}
+
+// A baseline temperature of 0 or less has not been resolved yet, so temperature and tint say nothing.
+template<class Receipt>
+inline bool differsFromBaseline( Receipt &r )
+{
+    return r.exposure() != r.lookAssistBaselineExposure() || r.contrast() != r.lookAssistBaselineContrast()
+        || r.pivot() != r.lookAssistBaselinePivot() || r.vibrance() != r.lookAssistBaselineVibrance()
+        || r.shadows() != r.lookAssistBaselineShadows() || r.highlights() != r.lookAssistBaselineHighlights()
+        || r.chromaSmooth() != qBound( 0, r.lookAssistBaselineChromaSmooth(), 3 )
+        || ( r.lookAssistBaselineTemperature() > 0
+             && ( r.temperature() != r.lookAssistBaselineTemperature() || r.tint() != r.lookAssistBaselineTint() ) );
+}
+
+// A session file that does not say whether its grade was edited: saved values that differ from the baseline stay.
+template<class Receipt>
+inline void resolveSessionManualEdit( Receipt &r )
+{
+    if( r.lookAssistManualEdit() != -1 ) return;
+    r.setLookAssistManualEdit( r.lookAssistEnabled() && r.lookAssistBaselineValid() && differsFromBaseline( r ) ? 1 : 0 );
 }
 
 // What a session file holds for a receipt. A click that makes a grade again puts the baseline on the sliders first. Until the new
@@ -574,7 +610,8 @@ inline void baselineCaptured( Receipt &r )
 template<class Receipt, class Owned>
 inline Receipt sessionReceipt( Receipt r, const Owned &owned )
 {
-    if( r.lookAssistRegradePending() && r.lookAssistEnabled() && r.lookAssistBaselineGradationCurve().isEmpty()
+    if( r.lookAssistRegradePending() && r.lookAssistManualEdit() != 1
+     && r.lookAssistEnabled() && r.lookAssistBaselineGradationCurve().isEmpty()
      && r.exposure() == r.lookAssistBaselineExposure() && r.contrast() == r.lookAssistBaselineContrast()
      && r.pivot() == r.lookAssistBaselinePivot() && r.temperature() == r.lookAssistBaselineTemperature()
      && r.tint() == r.lookAssistBaselineTint() && r.vibrance() == r.lookAssistBaselineVibrance()

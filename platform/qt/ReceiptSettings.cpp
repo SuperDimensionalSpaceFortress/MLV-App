@@ -146,4 +146,5 @@ ReceiptSettings::ReceiptSettings()
     m_mark = 0;
     m_isExportSnapshot = false;
     m_lookAssistGradeLanded = false;
+    m_lookAssistManualEdit = 0;
 }

@@ -206,6 +206,7 @@ public:
     void setExportSnapshot( bool on )         {m_isExportSnapshot = on;}
     void setLookAssistGradeLanded( bool landed ){m_lookAssistGradeLanded = landed; if( landed ) m_lookAssistRegradePending = false;}
     void setLookAssistRegradePending( bool on ){m_lookAssistRegradePending = on;}
+    void setLookAssistManualEdit( int edited ){m_lookAssistManualEdit = edited;}
 
     bool wasNeverLoaded( void ){return m_neverLoaded;}
 
@@ -346,6 +347,7 @@ public:
     bool isExportSnapshot( void ) const {return m_isExportSnapshot;}
     bool lookAssistGradeLanded( void ) const {return m_lookAssistGradeLanded;}
     bool lookAssistRegradePending( void ) const {return m_lookAssistRegradePending;}
+    int lookAssistManualEdit( void ) const {return m_lookAssistManualEdit;}
 
 private:
     bool m_neverLoaded;
@@ -489,6 +491,7 @@ private:
     bool m_isExportSnapshot;
     bool m_lookAssistGradeLanded;
     bool m_lookAssistRegradePending = false;   // a click asked for a grade that has not landed; never saved
+    int m_lookAssistManualEdit;   // the user changed a control of the grade: 1 yes, 0 no, -1 unknown (a file that does not say)
 };
 
 #endif // RECEIPTSETTINGS_H

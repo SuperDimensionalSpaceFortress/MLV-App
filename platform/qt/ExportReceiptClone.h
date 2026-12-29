@@ -298,6 +298,7 @@ inline void copyLookAssistAndRawLevelsForExport( ReceiptSettings *dst,
     dst->setLookAssistBaselineStretchX( src->lookAssistBaselineStretchX() );
     dst->setLookAssistBaselineStretchY( src->lookAssistBaselineStretchY() );
     dst->setLookAssistBaselineGradationCurve( src->lookAssistBaselineGradationCurve() );
+    dst->setLookAssistManualEdit( src->lookAssistManualEdit() );   // an edited grade is kept in a clone that is not frozen, too
 
     dst->setExportSnapshot( freezeLookAssist );
 }

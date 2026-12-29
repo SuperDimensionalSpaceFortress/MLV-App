@@ -907,6 +907,7 @@ TEST(ClipOpenAbortR5Wiring, EveryDirectActiveReceiptWriteConsultsTheOwnershipPre
         {"startDynamicLookAssistSamplingForReceipt", "receiptOwnedByLoadedClip( \"look-assist-dynamic-apply\" )"},
         {"applyDynamicLookAssistManualOffset", "receiptOwnedByLoadedClip( \"look-assist-dynamic-offset\" )"},
         {"markManualRawLevelsUserOwned", "receiptOwnedByLoadedClip( \"raw-levels-manual-slider\" )"},
+        {"markLookAssistManualEdit", "receiptOwnedByLoadedClip( \"look-assist-manual-edit\" )"},
     };
     // write no loaded-clip data: the smoke harness forces Look Assist off; a new row's fresh receipt is marked forced
     const QStringList exempt = {QStringLiteral("runGuiPlaybackSmoke"), QStringLiteral("addFileToSession")};
