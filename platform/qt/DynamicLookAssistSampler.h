@@ -348,7 +348,7 @@ public:
         }
     };
 
-    // Null. Only a test sets it, while no task runs: it is told, on the worker of that sampler, of each job for which it opens the clip.
+    // Null. Only a test sets it, while no task runs: it is told, on the worker of that sampler, of each job that got as far as the open of its clip.
     using JobWatch = void ( * )( const DynamicLookAssistSampler &, const Job & );
     static JobWatch &jobWatchForTest() { static JobWatch watch = nullptr; return watch; }
 
@@ -858,8 +858,8 @@ private:
             reportExpiry();
             return;
         }
-        if( const auto watch = jobWatchForTest() ) watch( *this, task.job );
         mlvObject_t *privateMlv = openConfiguredClip( task.job, samplerCores, &graded, isCancelled );
+        if( const auto watch = jobWatchForTest() ) watch( *this, task.job );
         if( !privateMlv )
         {
             // An open that the deadline ended is an expiry, not a failed clip.

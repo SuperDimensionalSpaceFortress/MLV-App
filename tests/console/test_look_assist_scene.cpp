@@ -8092,8 +8092,9 @@ TEST(LookAssistScene, AClickToOnThatKeepsTheGradeNeverWaitsForTheRawStateAfterTh
     for( const QString &text : { handler, start, controls } )
         ASSERT_FALSE( text.contains( QStringLiteral("ReceiptApplier::loadedDarkFrameDigest(") ) );
     ASSERT_EQ( 1, controls.count( QStringLiteral("DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject )") ) );
-    // The start has it from fillDarkFrame(), which the pipeline tests run. The window calls it on its own job, under no condition, and
-    // changes nothing of what it has filled in.
+    // The start has it from fillDarkFrame(), which the pipeline tests run. What the window does around that call is held by its text only:
+    // the call stands here once, on the job, and nothing else here names the dark frame of the job by these words. Not seen are a change of
+    // the job under another name, a shorter scope of the click's read, and a condition before the restart after the wait for the match.
     ASSERT_EQ( 1, start.count( QStringLiteral(
         "lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &savedCurve ); "
         "DynamicLookAssistSampler::fillDarkFrame( job, m_pMlvObject, ui->lineEditDarkFrameFile->text() ); "
