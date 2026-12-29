@@ -72,12 +72,14 @@ inline bool pairReplacesMiddle( mlvObject_t *video, uint64_t middle, uint64_t fi
 
 /* The middle pair (sums sum1 and sum2) says HDR: does a third picture say so too? One change of the light inside the pair of a
  * normal clip looks the same. In an HDR clip the picture beside the pair is like the far one of the pair, after a change of the
- * light it is like the near one. The picture after the pair is asked first, then the one before it. If neither can be used, the
- * yes stands. Each render counts as a pair of its own in the bounds of clipIsHdr. */
+ * light it is like the near one. The picture after the pair is asked first. When it cannot be used or says no, the one before the
+ * pair is asked too: in an HDR clip that lacks the picture behind its pair the next one is like the near one as well. One yes is
+ * enough. If neither can be used, the yes stands. Each render counts as a pair of its own in the bounds of clipIsHdr. */
 template <typename RenderLock>
 bool thirdPictureConfirms( mlvObject_t *video, RenderLock &renderLock, int threads, uint64_t middle, uint16_t *buffer,
                            size_t words, double sum1, double sum2, int renderedPairs, int wastedRenders )
 {
+    bool confirmed = true;
     for( const bool after : { true, false } )
     {
         if( after ? middle + 2 >= getMlvFrames( video ) : middle == 0 ) continue;
@@ -90,9 +92,10 @@ bool thirdPictureConfirms( mlvObject_t *video, RenderLock &renderLock, int threa
         if( result != FrameResult::Picture ) continue;
         const double toFirst = std::fabs( sum3 - sum1 );
         const double toSecond = std::fabs( sum3 - sum2 );
-        return after ? toFirst < toSecond : toSecond < toFirst;
+        if( after ? toFirst < toSecond : toSecond < toFirst ) return true;
+        confirmed = false;
     }
-    return true;
+    return confirmed;
 }
 
 /* Compares two neighbouring pictures from the middle of the clip; an HDR clip alternates light and dark frames. Only real
@@ -110,6 +113,8 @@ bool thirdPictureConfirms( mlvObject_t *video, RenderLock &renderLock, int threa
  * - Every pair has a gap in its numbers, and the middle pair lacks one picture more than the others: its two pictures are then
  *   both light or both dark.
  * - In the vote a number that is used again after a restart of the counter counts once, so a second good pair can be passed over.
+ * - The light changes so much between the two middle pictures that no picture beside them confirms the pair.
+ * The other way round, a flash on one middle picture alone of a normal clip is HDR: the same four pictures can be an HDR clip.
  * RenderLock has lock() and unlock(): the render thread in the app, a counting lock in the tests. */
 template <typename RenderLock>
 bool clipIsHdr( mlvObject_t *video, RenderLock &renderLock, int threads )

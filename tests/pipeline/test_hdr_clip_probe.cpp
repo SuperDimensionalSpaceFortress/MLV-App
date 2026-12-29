@@ -634,7 +634,7 @@ TEST(HdrClipProbe, R20_OneChangeOfTheLightInsideTheMiddlePairIsNotHdr)
         locks += a.locks;
     }
     ASSERT_EQ( 0, wrong );
-    ASSERT_EQ( 6, locks ); /* three for each clip */
+    ASSERT_EQ( 8, locks ); /* four for each clip: the pictures on both sides are asked, and both say no */
 }
 
 /* R21 (sol 9ae53a43 2): the counter starts again inside the middle pair, 3 then 0. That is no gap. */
@@ -750,4 +750,85 @@ TEST(HdrClipProbe, R26_ABlackClipIsNotHdr)
     printedRatio( "R26", steady( kFrames, 512 ), 7 );
     FlatClip clip( steady( kFrames, 512 ) );
     ASSERT_FALSE( probe( "R26", clip.video() ).hdr );
+}
+
+/* The levels of an alternating clip of 16 places that lacks the picture `missing`. */
+static std::vector<int> alternatingWithout( int missing, int even, int odd )
+{
+    std::vector<int> levels = alternating( kFrames + 1, even, odd );
+    levels.erase( levels.begin() + missing );
+    return levels;
+}
+
+/* R27: an HDR clip numbered by place lacks the picture directly behind its middle pair 7, 8, so the next one is like picture 8,
+ * as after one change of the light. The picture before the pair tells the two apart. The same for the picture before the pair. */
+TEST(HdrClipProbe, R27_AnHdrClipThatLacksThePictureBesideItsMiddlePairStaysHdr)
+{
+    int wrong = 0;
+    int locks = 0;
+    for( const bool lightFirst : { true, false } )
+    {
+        const int even = lightFirst ? kDark : kLight;
+        const int odd = lightFirst ? kLight : kDark;
+        FlatClip behind( alternatingWithout( 9, even, odd ) );
+        const Answer a = probe( lightFirst ? "R27 behind, light first" : "R27 behind, dark first", behind.video() );
+        if( !a.hdr ) ++wrong;
+        locks += a.locks;
+        FlatClip before( alternatingWithout( 7, odd, even ) ); /* places 7 and 8 are the pictures 8 and 9 */
+        const Answer b = probe( lightFirst ? "R27 before, light first" : "R27 before, dark first", before.video() );
+        ASSERT_TRUE( b.hdr );
+        ASSERT_EQ( 3, b.locks );
+        /* where the recorded numbers show that gap and the picture behind is known bad, no neighbour can be used: the yes stands */
+        std::vector<int> numbers;
+        for( int place = 0; place < kFrames; ++place ) numbers.push_back( place < 7 ? place : place + 1 );
+        FlatClip shown( alternatingWithout( 7, odd, even ), { 9 }, kDefaultProfile, numbers );
+        const Answer c = probe( lightFirst ? "R27 shown gap, light first" : "R27 shown gap, dark first", shown.video() );
+        ASSERT_TRUE( c.hdr );
+        ASSERT_EQ( 2, c.locks );
+    }
+    ASSERT_EQ( 0, wrong );
+    ASSERT_EQ( 8, locks ); /* four for each clip that lacks the picture behind */
+}
+
+/* R28 (guard): one change of the light inside the middle pair 7, 8. The picture behind says no and the one before the pair (6) is
+ * no use, or there is none: the no stands. */
+TEST(HdrClipProbe, R28_WhenOnlyThePictureBehindThePairCanBeUsedItsNoStands)
+{
+    std::vector<int> gapBeforeThePair;
+    for( int place = 0; place < kFrames; ++place ) gapBeforeThePair.push_back( place < 7 ? place : place + 1 );
+    for( const bool darker : { true, false } )
+    {
+        const int first = darker ? kLight : kDark;
+        const int second = darker ? kDark : kLight;
+        const std::vector<int> levels = oneChange( kFrames, 8, first, second );
+        {
+            FlatClip clip( levels, { 6 } );
+            const Answer a = probe( "R28 known bad", clip.video() );
+            ASSERT_FALSE( a.hdr );
+            ASSERT_EQ( 3, a.locks );
+        }
+        {
+            FlatClip clip( levels );
+            clip.loseSilently( { 6 } );
+            const Answer a = probe( "R28 found unreadable", clip.video() );
+            ASSERT_FALSE( a.hdr );
+            ASSERT_EQ( 4, a.locks );
+        }
+        {
+            FlatClip clip( levels );
+            const Answer a = probe( "R28 failed render", clip.video(), []( int n ) { return n == 4; } );
+            ASSERT_FALSE( a.hdr );
+            ASSERT_EQ( 4, a.locks );
+        }
+        {
+            FlatClip clip( levels, {}, kDefaultProfile, gapBeforeThePair );
+            const Answer a = probe( "R28 gap", clip.video() );
+            ASSERT_FALSE( a.hdr );
+            ASSERT_EQ( 3, a.locks );
+        }
+        FlatClip clip( oneChange( 3, 1, first, second ) );
+        const Answer a = probe( "R28 no picture before", clip.video() );
+        ASSERT_FALSE( a.hdr );
+        ASSERT_EQ( 3, a.locks );
+    }
 }
