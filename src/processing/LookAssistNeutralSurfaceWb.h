@@ -262,26 +262,83 @@ inline float medianLightKelvin(const std::vector<NeutralWbTile>& tiles) {
     return estimateOwnLightKelvin(m.meanR, m.meanG, m.meanB);
 }
 
-// What the wall tiles alone say about the light: MixedLight, LightOutsideLimits, or LittleNeutralSurface for no objection.
-// Both paths ask them, however few they are, because no other tile of the clip can thin out what a wall shows.
-inline LowCoverageCause judgeWallLight(const std::vector<NeutralWbTile>& wall, const NeutralWbConfig& cfg) {
-    if (wall.empty()) return LowCoverageCause::LittleNeutralSurface;
-    if (chromaticitySpread(wall) > cfg.maxSpread) return LowCoverageCause::MixedLight;
-    return isOutsideLimits(medianLightKelvin(wall), cfg) ? LowCoverageCause::LightOutsideLimits
-                                                         : LowCoverageCause::LittleNeutralSurface;
+// Sums over some of the pixels of a tile, and the tile they give.
+struct TileSums {
+    double r = 0.0, g = 0.0, b = 0.0, y = 0.0, y2 = 0.0;
+    int64_t count = 0;
+
+    void add(float pr, float pg, float pb) {
+        const float luma = 0.2126f * pr + 0.7152f * pg + 0.0722f * pb;
+        r += pr;
+        g += pg;
+        b += pb;
+        y += luma;
+        y2 += static_cast<double>(luma) * static_cast<double>(luma);
+        ++count;
+    }
+
+    // `count` must not be 0.
+    NeutralWbTile tile() const {
+        NeutralWbTile t;
+        t.meanR = static_cast<float>(r / count);
+        t.meanG = static_cast<float>(g / count);
+        t.meanB = static_cast<float>(b / count);
+        t.meanLuma = static_cast<float>(y / count);
+        const float var = std::max(0.0f, static_cast<float>(y2 / count) - t.meanLuma * t.meanLuma);
+        t.lumaStd = std::sqrt(var);
+        const float mx = std::max({t.meanR, t.meanG, t.meanB});
+        const float mn = std::min({t.meanR, t.meanG, t.meanB});
+        t.saturation = (mx > 1e-5f) ? ((mx - mn) / mx) : 0.0f;
+        return t;
+    }
+};
+
+inline bool isInLumaRange(const NeutralWbTile& t, const NeutralWbConfig& cfg) {
+    return t.meanLuma >= cfg.minLuma && t.meanLuma <= cfg.maxLuma;
 }
 
-// Says why a clip has too few neutral tiles. `visible` holds the tiles in the luma range plus every skin-like tile, `wall` the
-// tiles for judgeWallLight().
+// The gates of a wall tile, apart from skin: luma, saturation and texture.
+inline bool looksLikeWall(const NeutralWbTile& t, const NeutralWbConfig& cfg) {
+    return isInLumaRange(t, cfg) && t.saturation <= cfg.maxSaturation && t.lumaStd <= cfg.maxTextureStd;
+}
+
+// What a set of tiles says about the light: MixedLight, LightOutsideLimits, or LittleNeutralSurface for no objection.
+inline LowCoverageCause judgeLight(const std::vector<NeutralWbTile>& tiles, const NeutralWbConfig& cfg) {
+    if (tiles.empty()) return LowCoverageCause::LittleNeutralSurface;
+    if (chromaticitySpread(tiles) > cfg.maxSpread) return LowCoverageCause::MixedLight;
+    return isOutsideLimits(medianLightKelvin(tiles), cfg) ? LowCoverageCause::LightOutsideLimits
+                                                          : LowCoverageCause::LittleNeutralSurface;
+}
+
+// The one place that judges the light of the wall, for the direct lock and for a clip with too little wall. The wall tiles are
+// asked first and by themselves, however few they are. `besideSkin` holds what tiles of exactly half skin show beside the skin.
+// It is heard only when the wall tiles do not object, so it can add an objection and never take one away.
+// `judged` receives the tiles that the answer is about.
+inline LowCoverageCause judgeWallLight(
+    const std::vector<NeutralWbTile>& wall,
+    const std::vector<NeutralWbTile>& besideSkin,
+    const NeutralWbConfig& cfg,
+    std::vector<NeutralWbTile>& judged)
+{
+    judged = wall;
+    const LowCoverageCause wallCause = judgeLight(judged, cfg);
+    if (wallCause != LowCoverageCause::LittleNeutralSurface) return wallCause;
+    judged.insert(judged.end(), besideSkin.begin(), besideSkin.end());
+    return judgeLight(judged, cfg);
+}
+
+// Says why a clip has too few neutral tiles. `visible` holds the tiles in the luma range plus every skin-like tile, `wall` and
+// `besideSkin` the tiles for judgeWallLight().
 // minCoverage is the one share used throughout: of the frame that must be visible, and of the visible part that must be skin
 // or show light outside the Kelvin limits. The median alone is not enough: candlelight beside a blue-hour window has an
 // ordinary median that no tile shows. ownKelvin (from that median) and spread are set when the clip shows any light colour;
-// when the wall tiles decide, they are those of the wall tiles.
+// when the wall tiles decide, they are those of the tiles that judgeWallLight() judged.
 // The order: the median light goes first because candlelight gives other things a skin colour too. Then half a clip of skin is
 // the reason whatever the other tiles show. The wall tiles come last, so they only ever keep an anchor away.
 inline LowCoverageCause explainLowCoverage(
     const std::vector<NeutralWbTile>& visible,
     const std::vector<NeutralWbTile>& wall,
+    const std::vector<NeutralWbTile>& besideSkin,
     int64_t totalTiles,
     const NeutralWbConfig& cfg,
     float& ownKelvin,
@@ -315,10 +372,11 @@ inline LowCoverageCause explainLowCoverage(
         && static_cast<float>(skinTiles) / static_cast<float>(visible.size()) >= cfg.minCoverage) {
         return LowCoverageCause::SkinTones;
     }
-    const LowCoverageCause wallCause = judgeWallLight(wall, cfg);
+    std::vector<NeutralWbTile> judged;
+    const LowCoverageCause wallCause = judgeWallLight(wall, besideSkin, cfg, judged);
     if (wallCause != LowCoverageCause::LittleNeutralSurface) {
-        ownKelvin = medianLightKelvin(wall);
-        spread = chromaticitySpread(wall);
+        ownKelvin = medianLightKelvin(judged);
+        spread = chromaticitySpread(judged);
     }
     return wallCause;
 }
@@ -350,10 +408,9 @@ inline NeutralWbResult solveNeutralSurfaceWbFloat(
     qualifying.reserve(totalTiles);
     std::vector<NeutralWbTile> visible;
     visible.reserve(totalTiles);
-    // The qualifying tiles plus those of exactly half skin. Such a tile is no wall to balance on, but what lies beside the
-    // skin still shows the light, so it counts when the light is judged.
-    std::vector<NeutralWbTile> wallLight;
-    wallLight.reserve(totalTiles);
+    // Tiles of exactly half skin, measured on their other pixels only. Such a tile is no wall to balance on, but when those
+    // pixels look like wall they show the light.
+    std::vector<NeutralWbTile> besideSkin;
 
     // 64 bit throughout: tile index times frame size passes INT_MAX from a 50000 pixel side with as many tiles.
     for (int64_t ty = 0; ty < cfg.gridRows; ++ty) {
@@ -363,10 +420,7 @@ inline NeutralWbResult solveNeutralSurfaceWbFloat(
             const int64_t x0 = (tx * width) / cfg.gridCols;
             const int64_t x1 = ((tx + 1) * width) / cfg.gridCols;
 
-            double sumR = 0.0, sumG = 0.0, sumB = 0.0;
-            double sumY = 0.0, sumY2 = 0.0;
-            int64_t count = 0;
-            int64_t skinCount = 0;
+            detail::TileSums all, notSkin;
             bool finite = true;
 
             for (int64_t y = y0; y < y1; ++y) {
@@ -377,48 +431,32 @@ inline NeutralWbResult solveNeutralSurfaceWbFloat(
                     const float r = detail::clampf(rgb[idx + 0], 0.0f, 1.0f);
                     const float g = detail::clampf(rgb[idx + 1], 0.0f, 1.0f);
                     const float b = detail::clampf(rgb[idx + 2], 0.0f, 1.0f);
-                    const float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-
-                    sumR += r;
-                    sumG += g;
-                    sumB += b;
-                    sumY += luma;
-                    sumY2 += static_cast<double>(luma) * static_cast<double>(luma);
-                    if (cfg.excludeSkinTones && detail::isLikelySkinYCbCr(r, g, b)) {
-                        ++skinCount;
+                    all.add(r, g, b);
+                    if (!cfg.excludeSkinTones || !detail::isLikelySkinYCbCr(r, g, b)) {
+                        notSkin.add(r, g, b);
                     }
-                    ++count;
                 }
             }
             // One sample that is not finite says that the tile was not measured: it is neither visible nor neutral.
-            if (count <= 0 || !finite) continue;
+            if (all.count <= 0 || !finite) continue;
 
-            NeutralWbTile tile;
-            tile.meanR = static_cast<float>(sumR / count);
-            tile.meanG = static_cast<float>(sumG / count);
-            tile.meanB = static_cast<float>(sumB / count);
-            tile.meanLuma = static_cast<float>(sumY / count);
-            const float var = std::max(0.0f, static_cast<float>(sumY2 / count) - tile.meanLuma * tile.meanLuma);
-            tile.lumaStd = std::sqrt(var);
-            const float mx = std::max({tile.meanR, tile.meanG, tile.meanB});
-            const float mn = std::min({tile.meanR, tile.meanG, tile.meanB});
-            tile.saturation = (mx > 1e-5f) ? ((mx - mn) / mx) : 0.0f;
-            tile.isSkinLike = (skinCount * 2 >= count); // exactly half is skin
+            NeutralWbTile tile = all.tile();
+            tile.isSkinLike = (notSkin.count * 2 <= all.count); // exactly half is skin
+            if (notSkin.count * 2 == all.count) {
+                NeutralWbTile beside = notSkin.tile();
+                beside.isSkinLike = true;
+                if (detail::looksLikeWall(beside, cfg)) {
+                    besideSkin.push_back(beside);
+                    tile = beside; // still a skin tile in every share, but the skin is not taken for the colour of the light
+                }
+            }
 
-            const bool okLuma = (tile.meanLuma >= cfg.minLuma && tile.meanLuma <= cfg.maxLuma);
-            const bool okSat = (tile.saturation <= cfg.maxSaturation);
-            const bool okFlat = (tile.lumaStd <= cfg.maxTextureStd);
-            const bool okSkin = (!cfg.excludeSkinTones || !tile.isSkinLike);
-
-            if (okLuma || tile.isSkinLike) {
+            if (detail::isInLumaRange(tile, cfg) || tile.isSkinLike) {
                 visible.push_back(tile);
             }
-            if (okLuma && okSat && okFlat && okSkin) {
+            if (detail::looksLikeWall(tile, cfg) && !tile.isSkinLike) {
                 tile.valid = true;
                 qualifying.push_back(tile);
-            }
-            if (okLuma && okSat && okFlat && skinCount * 2 <= count) {
-                wallLight.push_back(tile);
             }
         }
     }
@@ -427,7 +465,8 @@ inline NeutralWbResult solveNeutralSurfaceWbFloat(
     res.coverage = static_cast<float>(qualifying.size()) / static_cast<float>(totalTiles);
     if (qualifying.empty() || res.coverage < cfg.minCoverage) {
         res.decision = NeutralWbDecision::PreservedLowNeutralCoverage;
-        res.lowCoverageCause = detail::explainLowCoverage(visible, wallLight, totalTiles, cfg, res.estimatedKelvin, res.illuminantSpread);
+        res.lowCoverageCause = detail::explainLowCoverage(
+            visible, qualifying, besideSkin, totalTiles, cfg, res.estimatedKelvin, res.illuminantSpread);
         return res;
     }
 
@@ -440,24 +479,25 @@ inline NeutralWbResult solveNeutralSurfaceWbFloat(
     }
 
     // Measure chromaticity uniformity across the wall tiles (rejects mixed lighting).
-    const LowCoverageCause wallCause = detail::judgeWallLight(wallLight, cfg);
-    res.illuminantSpread = detail::chromaticitySpread(wallLight);
+    std::vector<NeutralWbTile> judged;
+    const LowCoverageCause wallCause = detail::judgeWallLight(qualifying, besideSkin, cfg, judged);
+    res.illuminantSpread = detail::chromaticitySpread(judged);
     if (wallCause == LowCoverageCause::MixedLight) {
         res.decision = NeutralWbDecision::PreservedMixedLighting;
         return res;
     }
 
     if (wallCause == LowCoverageCause::LightOutsideLimits) {
-        const NeutralWbTile own = detail::medianTile(wallLight);
+        const NeutralWbTile own = detail::medianTile(judged);
         res.meanNeutralR = own.meanR;
         res.meanNeutralG = own.meanG;
         res.meanNeutralB = own.meanB;
-        res.estimatedKelvin = detail::medianLightKelvin(wallLight);
+        res.estimatedKelvin = detail::medianLightKelvin(judged);
         res.decision = NeutralWbDecision::PreservedCreativeIlluminant;
         return res;
     }
 
-    // Only real wall tiles set the gains. finalizeFromRgb() still refuses them when their own light is outside the limits.
+    // Only qualifying tiles set the gains.
     const NeutralWbTile med = detail::medianTile(qualifying);
     return detail::finalizeFromRgb(
         med.meanR, med.meanG, med.meanB,
