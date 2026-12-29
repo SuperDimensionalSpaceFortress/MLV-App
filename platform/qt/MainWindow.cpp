@@ -2853,13 +2853,6 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     ui->setupUi(this);
     // HFR-NATIVE-60FPS-FULLRES-1 r29: the display surfaces report each painted serial here (the conform tracker's credit)
     playback_paint_credit::setSink( &MainWindow::playbackPaintCreditSink, this );
-    // LOOK-ASSIST-WORKER-THROW-GUARDS-1: the clip stays open after a measurement that threw.
-    m_lookAssistPump.setAfterFailedCall( [this]()
-    {
-        if( m_pMlvObject )
-            look_assist_lifecycle::releaseFirstDecodeClaims( m_pMlvObject->frame_health, m_pMlvObject->frame_health_frames,
-                                                             MLV_FRAME_HEALTH_PROBING, MLV_FRAME_HEALTH_UNKNOWN );
-    } );
     // LOOK-ASSIST-FLAVOR-TOOLTIPS-1: every item carries its own blurb (what the look does, what it suits, how it differs
     // from Classic); the combo's own tooltip is the short shared one in MainWindow.ui. help.htm uses the same text.
     ui->comboBoxLookAssistFlavor->setItemData( 0, lookAssistFlavorName( LookAssistFlavor::Classic ) );
@@ -22922,7 +22915,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     QByteArray processedThumbnail;
     auto renderProcessed = [&]( double exposureStops, LookAssistStats *out ) -> bool
     {
-        if( colorWidth <= 0 || colorHeight <= 0 ) return false;
+        if( colorWidth <= 0 || colorHeight <= 0 || analysisThrew() ) return false;
         processedThumbnail.resize( colorWidth * colorHeight * 3 );
         bool renderedAtExposure = false;
         if( !automatedLookBudgetAvailable() ) return false;
@@ -24596,13 +24589,14 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     // refinement, asked about the picture through the same renderer the async path and headless use.
     wbRequest.rawWidth = raw_w;
     wbRequest.rawHeight = raw_h;
-    // The shared decisions stay on this thread and call these renderers, each one a heavy call.
-    const auto renderOnAnalysisWorker = [this]( const LookAssistRenderBalanceFn &render ) -> LookAssistRenderBalanceFn
+    // The shared decisions stay on this thread and call these renderers, each one a heavy call. None starts after a throw.
+    const auto renderOnAnalysisWorker = [this, analysisThrew]( const LookAssistRenderBalanceFn &render ) -> LookAssistRenderBalanceFn
     {
         if( !render ) return render;
-        return [this, render]( double exposureStops, int renderTemperature, int renderTint, LookAssistRenderedPicture *picture ) -> bool
+        return [this, analysisThrew, render]( double exposureStops, int renderTemperature, int renderTint, LookAssistRenderedPicture *picture ) -> bool
         {
             bool rendered = false;
+            if( analysisThrew() ) return false;
             if( !automatedLookBudgetAvailable() ) return false;
             if( !m_lookAssistPump.call( automatedLookWorkDeadline(), guardedLookAssistSolve( rendered, [&]() {
                 rendered = render( exposureStops, renderTemperature, renderTint, picture );
@@ -24634,6 +24628,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             // this is the default path now that sync is the default apply. Same decode, solved at the
             // analysis (clip) levels so a render's level sync cannot move it.
             int solved = 0;
+            if( analysisThrew() ) { if( solvedTemperature ) *solvedTemperature = kLookAssistWhiteBalanceRejectedTemp; return; }
             if( !automatedLookBudgetAvailable() ) { if( solvedTemperature ) *solvedTemperature = kLookAssistWhiteBalanceRejectedTemp; return; }
             if( !m_lookAssistPump.call( automatedLookWorkDeadline(), [&]()
             {
@@ -25292,6 +25287,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     };
     auto dumpLivePicture = [&]( const QString &fileName ) -> QString
     {
+        if( analysisThrew() ) return QString();
         QByteArray dumpThumbnail;
         dumpThumbnail.resize( colorWidth * colorHeight * 3 );
         int dumpRendered = 0;
@@ -25329,6 +25325,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                            .split( QLatin1Char(';'), Qt::SkipEmptyParts );
         for( const QString &state : dumpStates )
         {
+            if( analysisThrew() ) break;
             const QString label = state.section( QLatin1Char(':'), 0, 0 );
             const QStringList v = state.section( QLatin1Char(':'), 1 ).split( QLatin1Char(','), Qt::SkipEmptyParts );
             if( !lookAssistPictureDumpStateLabelValid( label ) || v.size() != 8 ) continue;   // r2 adversary A1 (pass 3)
@@ -25821,6 +25818,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     if( analysisThrew() ) return;   // both landings are below
     if( safetyAction == LookAssistSafetyAction::RevertBaseline )
     {
+        dumpFinalPicture( receipt->exposure(), QStringLiteral("revert") );   // 793-F1: the baseline look now shown
+        if( analysisThrew() ) return;   // the dump measures too, so it comes before the landing
         const int safeChromaSmooth = m_lastLookAssistChromaSmooth;
         const bool safeChromaSmoothAuto = m_lastLookAssistChromaSmoothAutoApplied;
         logInteractionEvent(
@@ -25868,12 +25867,12 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         syncLookAssistDerivedUiToReceipt( receipt );
         storeLookAssistAnalysisCache( receipt, requestedFrame, analysisFrame, true, baseTemperature, baseTint );
         if( recoveredFloor ) refreshActiveClipLookAssistThumbnail( receipt );
-        dumpFinalPicture( receipt->exposure(), QStringLiteral("revert") );   // 793-F1: the baseline look now shown
         requestFrameRefresh( true, "look-assist-safety-fallback" );
         maybeResumeAutoPlayNextAfterLookAssist( receipt );
         return;
     }
     dumpFinalPicture( receipt->exposure(), retreatKept ? QStringLiteral("retreat") : QStringLiteral("keep") );   // 793-F1
+    if( analysisThrew() ) return;
 
     m_lookAssistSafetyFallbackReceipts.remove( receipt );
     labelFollowsActiveSliders( receipt );   // r17 (adversary r17 4fcae002 A1): this landing grades the sliders

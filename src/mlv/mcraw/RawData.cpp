@@ -741,11 +741,18 @@ namespace motioncam {
     }
 }}
 
+// 0: the data is bad. -1: the decoder threw, which is a lack of memory and says nothing about the data. The callers are C code that
+// holds a buffer and claims on the frame, so no exception may leave this function.
 extern "C" size_t mr_decode_video_frame(uint8_t *dstData, uint8_t *srcData, uint32_t srcSize, int width, int height, int compression_type)
+try
 {
     if (compression_type == MOTIONCAM_COMPRESSION_TYPE) {
         return motioncam::raw::Decode((uint16_t*)dstData, width, height, srcData, srcSize);
     }
 
     return motioncam::raw::DecodeLegacy((uint16_t*)dstData, width, height, srcData, srcSize);
+}
+catch (...)
+{
+    return static_cast<size_t>(-1);
 }

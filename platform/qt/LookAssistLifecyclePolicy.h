@@ -575,18 +575,6 @@ inline bool undoAfterAnalysisException( bool callFailed, bool gradeLanded, int w
     return callFailed && !gradeLanded && workersInFlight == 0;
 }
 
-// The first decode of a frame claims it, and every other reader of the frame waits until that decode says how it went. A decode
-// that threw never says it, and the clip stays open: without this the next reader waits for ever. A claim that another thread
-// still holds may go as well: its frame is then decoded twice, each time into the reader's own buffer.
-inline void releaseFirstDecodeClaims( unsigned char *frameHealth, unsigned long long frames, unsigned char claimed, unsigned char unknown )
-{
-    for( unsigned long long i = 0; frameHealth && i < frames; ++i )
-    {
-        unsigned char expected = claimed;
-        __atomic_compare_exchange_n( &frameHealth[i], &expected, unknown, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED );
-    }
-}
-
 // What a session file holds for a receipt. A click that makes a grade again puts the baseline on the sliders first. Until the new
 // grade lands, a stored baseline would make the file read as a graded one, so it says that there is none: when it is opened, those
 // sliders are the baseline and the clip is graded. At any other moment, or with a slider moved since, the receipt goes in as it is.

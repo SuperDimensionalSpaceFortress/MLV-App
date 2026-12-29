@@ -246,13 +246,7 @@ public:
     // The calls that threw, over the life of the pump. A call that only ran out of its budget is not one.
     unsigned long long failedCalls() const { return m_failedCalls; }
     // For a throw that the heavy call keeps to itself, too. May run on the worker.
-    void noteFailedCall()
-    {
-        ++m_failedCalls;
-        if( m_afterFailedCall ) m_afterFailedCall();
-    }
-    // Runs after each throw, before the call answers: whatever the throw left half done that outlives the call. It must not throw.
-    void setAfterFailedCall( std::function<void()> work ) { m_afterFailedCall = std::move( work ); }
+    void noteFailedCall() { ++m_failedCalls; }
 
     void hold( std::function<void()> work ) { m_held.push_back( std::move( work ) ); }
 
@@ -490,7 +484,6 @@ private:
     double m_guiBlockMaxMs = 0.0;
     unsigned long long m_ticks = 0;
     std::atomic<unsigned long long> m_failedCalls{ 0 };
-    std::function<void()> m_afterFailedCall;
     int m_pumpDepth = 0;
     bool m_drainingRender = false;
     QVector<std::function<void()>> m_held;
