@@ -111,6 +111,13 @@ public:
         return options;
     }
 
+    // How many launches have their lines on the way to stderr (PriorityLog). Nothing in the player waits for them; the tests do.
+    static std::atomic<int> &logsUnderWay()
+    {
+        static std::atomic<int> count{0};
+        return count;
+    }
+
     // The control arm: MLVAPP_LOOK_ASSIST_SAMPLER=inprocess keeps the sampler in the player. Any other value is the default.
     static const char *modeSwitchName() { return "MLVAPP_LOOK_ASSIST_SAMPLER"; }
 
@@ -659,6 +666,23 @@ private:
         return true;
     }
 
+    // The lines about the class of one launch.
+    struct PriorityLog
+    {
+        const QString launch;
+        std::vector<QByteArray> lines;
+
+        explicit PriorityLog(const QString &name) : launch(name) {}
+        PriorityLog(const PriorityLog &) = delete;
+        PriorityLog &operator=(const PriorityLog &) = delete;
+
+        void add(const QByteArray &line)
+        {
+            lines.push_back(line);
+            tell(launch, line);
+        }
+    };
+
     /* The class at which Windows schedules the child: below normal while Play is on, so that playback gets the processor first, and
      * the class it was started with at any other time. Half of a silence limit without a sample gives that one back too, until the
      * next sample, so the child has the other half at its own class. The limits stay as they are: a frame that needs most of one can
@@ -669,13 +693,13 @@ private:
     {
     public:
         // Directly after the launch, while QProcess holds the child, so that the pid is no other process's.
-        ChildPriority(const QString &launch, qint64 pid, const Options &options)
-            : m_launch(launch), m_playing(options.playing), m_set(options.setPriorityClass)
+        ChildPriority(PriorityLog &log, qint64 pid, const Options &options)
+            : m_log(log), m_playing(options.playing), m_set(options.setPriorityClass)
         {
             if (!m_playing) return;
             m_process = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, DWORD(pid));
             m_own = m_process ? GetPriorityClass(m_process) : 0;
-            if (!m_own) tell(m_launch, "priority_not_set error=" + QByteArray::number(qulonglong(GetLastError())));
+            if (!m_own) m_log.add("priority_not_set error=" + QByteArray::number(qulonglong(GetLastError())));
             m_ownName = higherName(m_own);
         }
         ChildPriority(const ChildPriority &) = delete;
@@ -695,14 +719,20 @@ private:
             if (m_set(m_process, wanted) && GetPriorityClass(m_process) == wanted)
             {
                 m_low = low;
-                tell(m_launch, (low ? QByteArray("priority=below_normal from=") + m_ownName : QByteArray("priority=") + m_ownName)
+                m_log.add((low ? QByteArray("priority=below_normal from=") + m_ownName : QByteArray("priority=") + m_ownName)
                     + " at_ms=" + QByteArray::number(now) + (low ? "" : playing ? " reason=silence" : " reason=play_stopped"));
                 return;
             }
             const QByteArray error = " error=" + QByteArray::number(qulonglong(GetLastError()));
             bool &told = low ? m_refused : m_kept;   // the way down is tried once, the way back at each look
-            if (!told) tell(m_launch, (low ? "priority_not_set" : "priority_not_restored") + error);
+            if (!told) m_log.add((low ? "priority_not_set" : "priority_not_restored") + error);
             told = true;
+        }
+
+        // What a wait brought: the samples that were read by now.
+        void afterWait(qint64 now, DynamicLookAssistSilence &silence, quint32 records)
+        {
+            silence.seen(now, records);
         }
 
     private:
@@ -719,7 +749,7 @@ private:
             }
         }
 
-        const QString m_launch;
+        PriorityLog &m_log;
         const std::shared_ptr<const std::atomic<bool>> m_playing;
         BOOL (WINAPI *const m_set)(HANDLE, DWORD);
         HANDLE m_process = nullptr;
@@ -809,6 +839,7 @@ private:
         auto process = std::make_unique<QProcess>();
         QProcess &child = *process;
         JobObject jobObject;
+        PriorityLog log(launch);
         const Teardown teardown{jobObject, process};
         child.setProcessEnvironment(env);
         child.setWorkingDirectory(settingsPath);
@@ -823,7 +854,7 @@ private:
         if (!jobObject.start(child, cancelled, stopped)) return stopped ? Outcome() : fallback(QStringLiteral("launch_failed"));
         const qint64 pid = child.processId();
         DynamicLookAssistSilence silence(options.firstSampleMs, options.noProgressMs);
-        ChildPriority priority(launch, pid, options);
+        ChildPriority priority(log, pid, options);
         priority.apply(clock.elapsed(), silence);   // before the request: a child has nothing to sample until it has read that
 
         if (child.write(packet) != packet.size()) return fallback(QStringLiteral("request_not_sent"));
@@ -840,8 +871,8 @@ private:
             const QString late = silence.late(now);
             if (!late.isEmpty()) return fallback(late);
             if (!frames.feed(bytes, progress)) return fallback(QStringLiteral("bad_reply"));
-            silence.seen(now, frames.records());
             if (ended) break;
+            priority.afterWait(now, silence, frames.records());
         }
         if (cancelled()) return {};
         if (child.exitStatus() != QProcess::NormalExit) return fallback(QStringLiteral("child_crashed"));
