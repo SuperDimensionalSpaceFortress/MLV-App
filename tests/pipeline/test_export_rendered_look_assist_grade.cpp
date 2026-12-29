@@ -21,6 +21,7 @@
 #include "../../src/batch/CdngSequenceExport.h"
 #include "../../src/batch/ReceiptApplier.h"
 
+#include <QDirIterator>
 #include <QFile>
 #include <QString>
 #include <QTemporaryDir>
@@ -28,6 +29,7 @@
 #include <cmath>
 #include <csignal>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <vector>
 
@@ -769,6 +771,11 @@ struct ExportCancel
     long polls = 0;
     bool analysisEnded = false;
     bool raised = false;
+    // r6, all three from the raise to the end of the analysis:
+    const void *outerBudget = nullptr;   // the test's own budget; any other one on the thread is the analysis's
+    FILE *file = nullptr;                // the clip's file; the raise parks it at byte 0
+    long clipBytes = -1;                 // where the file stands: the bytes that were read from it
+    uint32_t frame0Reads = 0;            // reads of frame 0 that the analysis began, before and after the raise
 };
 ExportCancel g_exportCancel;
 
@@ -778,6 +785,7 @@ void onRenderedClipOpen( mlvObject_t *video, int framesDone )
 {
     if( framesDone != -2 ) return;
     g_exportCancel.frames = getMlvFrames( video );
+    if( video->filenum == 1 ) g_exportCancel.file = video->file[0];
     if( g_exportCancel.loseEveryFrame )
     {
         // Past the end of the file: the read of the frame's header comes back short, so the frame is refused as bad data.
@@ -799,7 +807,16 @@ void onExportLine( const QString &line )
 bool pollExport()
 {
     ExportCancel &c = g_exportCancel;
-    if( c.raised || c.analysisEnded ) return false;
+    if( c.analysisEnded ) return false;
+    if( c.raised )
+    {
+        const mlvAnalysisBudget_t asked = mlvSwapAnalysisBudget( {} );
+        mlvSwapAnalysisBudget( asked );
+        if( c.clipBytes < 0 || asked.context == c.outerBudget ) return false;   // the analysis has ended
+        c.clipBytes = std::ftell( c.file );
+        c.frame0Reads = mlvRawUint16DecodeCountForTesting( 0 );
+        return false;
+    }
     uint32_t reads = 0;
     for( uint64_t frame = 0; frame < c.frames; ++frame ) reads += mlvRawUint16DecodeCountForTesting( frame );
     if( reads == 0 ) return false;   // the first thumbnail has not started
@@ -807,6 +824,9 @@ bool pollExport()
     if( ( c.atRead && reads >= c.atRead ) || ( c.atPoll && c.polls >= c.atPoll ) )
     {
         c.raised = true;   // once: Windows resets the handler when it runs
+        // A read asks first in its seek, before it touches the file, and nothing asks between the search's own check and
+        // that seek. So for atRead the flag comes up where it would between the check and the call.
+        if( c.atRead && c.file && std::fseek( c.file, 0, SEEK_SET ) == 0 ) c.clipBytes = 0;
         std::raise( SIGINT );
     }
     return false;
@@ -817,6 +837,7 @@ struct ExportRun
     int exitCode = -1;
     QString log;
     std::vector<uint32_t> reads;
+    int outputFiles = 0;
     int count( const char *text ) const { return static_cast<int>( log.count( QLatin1String( text ) ) ); }
 };
 
@@ -857,6 +878,7 @@ ExportRun runRenderedExport( const ExportCancel &cancel, bool dynamic, int cutOu
     void ( *const handlerBefore )( int ) = std::signal( SIGINT, ignoreSignal );
     {
         const ReceiptApplier::AnalysisIoScope io( pollExport );
+        g_exportCancel.outerBudget = &io;
         run.exitCode = BatchRunner::run( clip, dir.filePath( QStringLiteral( "out" ) ) );
     }
     if( handlerBefore != SIG_ERR ) std::signal( SIGINT, handlerBefore );
@@ -873,6 +895,8 @@ ExportRun runRenderedExport( const ExportCancel &cancel, bool dynamic, int cutOu
     BatchContext::setBatchMode( batchMode );
     QFile logFile( logPath );
     if( logFile.open( QIODevice::ReadOnly | QIODevice::Text ) ) run.log = QString::fromUtf8( logFile.readAll() );
+    QDirIterator outputs( dir.filePath( QStringLiteral( "out" ) ), QDir::Files | QDir::Hidden, QDirIterator::Subdirectories );
+    for( ; outputs.hasNext(); outputs.next() ) ++run.outputFiles;
     return run;
 }
 
@@ -899,7 +923,13 @@ TEST(ExportRenderedLookAssistGrade, CtrlCDuringTheSearchForAGoodFrameStartsNoFur
         cancel.atRead = read;
         const ExportRun run = runRenderedExport( cancel, false, 1 );
         ASSERT_TRUE( g_exportCancel.raised );
-        // Frame 0 is left out: the debayer advisor asks for it again before the export looks at its flag.
+        // r6: frame 0 is counted too. The analysis begins it once, before the flag or as the flag comes up, and never again.
+        // After the analysis the debayer advisor may ask for it once more, if it was not found bad, before the export looks
+        // at its flag.
+        ASSERT_EQ( 1u, g_exportCancel.frame0Reads );
+        ASSERT_TRUE( run.reads[0] - g_exportCancel.frame0Reads <= ( read == 1 ? 1u : 0u ) );
+        ASSERT_EQ( 0L, g_exportCancel.clipBytes );   // r6: the read that the flag met took nothing from the clip
+        ASSERT_EQ( 0, run.outputFiles );
         uint32_t startedAfter = 0;
         for( uint32_t frame = 1; frame < frames; ++frame )
         {
@@ -913,6 +943,64 @@ TEST(ExportRenderedLookAssistGrade, CtrlCDuringTheSearchForAGoodFrameStartsNoFur
         ASSERT_EQ( 0, run.count( "anchor_frame" ) );
         ASSERT_EQ( 0, run.count( "LOOK_ASSIST applied " ) );
         ASSERT_EQ( 0, run.count( "RENDER_LOOK" ) );
+    }
+}
+
+// r6, luna r5 blocker: the flag comes up directly after a check answered "go on", so the thumbnail call after that check
+// begins with the flag set. That one call begins, takes no byte from the clip, and ends the search. Frame 0 is the first
+// read; frame 1 is the search's read after frame 0 was lost. Both frames are good, so a read that did not ask would succeed.
+// The bytes are counted at the clip's file: it is parked at byte 0 with the flag, so where it stands is what was read.
+TEST(ExportRenderedLookAssistGrade, AStopBetweenTheCheckAndTheThumbnailReadsNothingFromTheClip)
+{
+    for( uint64_t frame = 0; frame < 2; ++frame )
+    {
+        const std::vector<uint64_t> lost( static_cast<size_t>( frame ), 0 );   // none, or frame 0
+        // The check directly before the call is the last one asked while the read of the frame has not begun.
+        long lastCheck = 0;
+        {
+            MlvPipelineFixture probe;
+            ASSERT_TRUE( openAnchorClip( probe, lost, true ) );
+            mlvResetRawUint16DecodeCountsForTesting( 1 );
+            solveAt( probe, 0, [&]() {
+                if( mlvRawUint16DecodeCountForTesting( frame ) != 0 ) return true;
+                ++lastCheck;
+                return false;
+            } );
+            mlvResetRawUint16DecodeCountsForTesting( 0 );
+        }
+
+        MlvPipelineFixture fixture;
+        ASSERT_TRUE( openAnchorClip( fixture, lost, true ) );
+        mlvObject_t *video = fixture.video();
+        ASSERT_EQ( 1, static_cast<int>( video->filenum ) );
+        FILE *file = video->file[0];
+        long checks = 0;
+        bool flag = false;
+        uint32_t readsBefore = 0;
+        mlvResetRawUint16DecodeCountsForTesting( 1 );
+        const AnchorSolve solve = solveAt( fixture, 0, [&]() {
+            const bool answer = flag;
+            if( ++checks == lastCheck )
+            {
+                readsBefore = frameReads( video );
+                flag = std::fseek( file, 0, SEEK_SET ) == 0;
+            }
+            return answer;
+        } );
+        const long clipBytes = std::ftell( file );
+        const uint32_t readsAfter = frameReads( video ) - readsBefore;
+        const uint32_t readsOfFrame = mlvRawUint16DecodeCountForTesting( frame );
+        mlvResetRawUint16DecodeCountsForTesting( 0 );
+        ASSERT_TRUE( flag );
+        ASSERT_EQ( static_cast<uint32_t>( frame ), readsBefore );
+        ASSERT_EQ( 1u, readsAfter );     // the call in the gap, and none after it
+        ASSERT_EQ( 1u, readsOfFrame );
+        ASSERT_EQ( 0L, clipBytes );
+        ASSERT_EQ( 0, mlvFrameIsKnownBad( video, frame ) );
+        ASSERT_FALSE( solve.applied );
+        ASSERT_FALSE( solve.log.contains( QLatin1String( "LOOK_ASSIST applied " ) ) );
+        ASSERT_FALSE( solve.log.contains( QLatin1String( "LOOK_ASSIST skipped" ) ) );
+        ASSERT_FALSE( solve.log.contains( QLatin1String( "anchor_frame" ) ) );
     }
 }
 
