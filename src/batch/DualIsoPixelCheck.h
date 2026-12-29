@@ -74,13 +74,21 @@ bool disabledByEnvironment();
  *   found      -> dualIso 1, dualIsoForced DISO_FORCED, not auto corrected, pattern 0, EV 1, black delta -1, field Found
  *   not found  -> field Decided, nothing else
  *   incomplete -> nothing (also for a Fast Open preview, which has one frame)
- * No row pattern is stored: some clips move it by one row per frame, and llrawproc finds it for every frame. */
+ * No row pattern is stored: some clips move it by one row per frame, and llrawproc finds it for every frame.
+ *
+ * The answer belongs to the receipt, like every other setting in it: a file replaced at the same path, or a found receipt
+ * applied to another clip, is not asked again.
+ * A rendered batch export decides BEFORE this whether a frame that cannot be merged stops it (requireForcedHq in
+ * BatchRunner). A found clip therefore exports such a frame unmerged, as a clip with a Dual ISO header does; only a receipt
+ * that asked for the forced mode itself stops there. */
 Resolution resolveReceiptDualIso( ReceiptSettings *receipt, mlvObject_t *mlvObject,
                                   const rawlevels::FrameReader &reader = rawlevels::FrameReader(),
                                   const rawlevels::Clock &clock = rawlevels::Clock() );
 
 /* A DEFAULT receipt is a template: the check goes back to NotAsked, and a mode that was FOUND on the clip the template was
- * saved from goes back to a new receipt's, so the next clip is asked for itself. */
+ * saved from goes back to a new receipt's, so the next clip is asked for itself. That holds for a template with Dual ISO off
+ * too: an Off the user clicked and an Off the check left are the same values in the file. Off on the clip itself stays off;
+ * MLVAPP_NO_DUAL_ISO_PIXEL_CHECK=1 is the way to ask no clip at all. */
 void clearForDefaultReceipt( ReceiptSettings *receipt );
 
 /* The one log line's fields, for the GUI log and the batch log. */
