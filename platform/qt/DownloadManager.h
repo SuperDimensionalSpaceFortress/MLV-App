@@ -44,6 +44,7 @@
 
 #include <QObject>
 #include <QCoreApplication>
+#include <QDate>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
@@ -56,6 +57,7 @@
 #include <QTimer>
 #include <QUrl>
 #include <functional>
+#include <utility>
 
 class DownloadManager : public QObject
 {
@@ -72,11 +74,15 @@ class DownloadManager : public QObject
     // later request finishing successfully must not flip the aggregate
     // result back to success.
     bool m_operationFailed;
-    // Every request of the operation has ended and its result is still to be sent: see downloadsFinished.
-    bool m_resultWaits = false;
+    // Every request of the operation has ended and its result is still to be sent: see downloadsFinished. This is the
+    // number of the queued call that sends it, or 0 when no result waits.
+    quint64 m_waitingResult = 0;
+    quint64 m_lastResult = 0;
     void sendResultOnNextTurn();
     const bool m_keepInMemory;
     QByteArray m_body;
+    QDate m_bodyDay;
+    std::function<QDate()> m_today = []() { return QDate::currentDate(); };
     std::function<qint64()> m_now;
     std::function<void(int, std::function<void()>)> m_later;
     // For each running request that is kept in memory: when it last gave a
@@ -103,8 +109,12 @@ public:
     // For tests: the clock (in milliseconds) and the timer of the 30 s limit.
     // An empty one is refused.
     void setIdleClock(std::function<qint64()> now, Later later);
+    // For tests: the clock that bodyDay() is taken from. An empty one is refused.
+    void setToday(std::function<QDate()> today) { if (today) m_today = std::move(today); }
     void doDownload(const QUrl &url);
     QByteArray body() const { return m_body; }
+    // The day on which the request that body() is from ended, however long the result waits after that.
+    QDate bodyDay() const { return m_bodyDay; }
     QString saveFileName(const QUrl &url);
     bool saveToDisk(const QString &filename, QIODevice *data);
     // True once the operation's result has been sent, or when there is none.

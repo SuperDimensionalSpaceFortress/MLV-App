@@ -94,8 +94,6 @@ void Updater::onDownloadsFinished( bool success )
         return;
     }
 
-    // Read before the parsing, which can run past midnight.
-    const QDate arrivedOn = m_today();
     bool parsedOk = false;
     const QJsonArray releases = parseReleaseList( m_manager->body(), &parsedOk );
     if( !parsedOk )
@@ -135,7 +133,8 @@ void Updater::onDownloadsFinished( bool success )
     }
 
     m_checkSucceeded = usable;
-    if( usable ) m_answeredOn = arrivedOn;
+    // Not today: midnight can pass while the result waits for its turn, and during the parsing.
+    if( usable ) m_answeredOn = m_manager->bodyDay();
     emit checkFinished( available, usable );
 }
 

@@ -76,6 +76,8 @@ void DownloadManager::doDownload(const QUrl &url)
         // Idle -> starting a fresh operation: reset the sticky failure flag.
         m_operationFailed = false;
     }
+    // A result that waits is not the last word any more: this request joins its operation.
+    m_waitingResult = 0;
     m_downloadSucess = false;
     QNetworkRequest request(url);
 
@@ -163,7 +165,7 @@ void DownloadManager::abortDownloads()
         // so a repeated or idle abort() call is a silent no-op.
         return;
     }
-    m_resultWaits = false;
+    m_waitingResult = 0;
     currentDownloads.clear();
     m_lastSign.clear();
     m_operationFailed = true;
@@ -196,7 +198,7 @@ bool DownloadManager::saveToDisk(const QString &filename, QIODevice *data)
 
 bool DownloadManager::isDownloadReady()
 {
-    return currentDownloads.empty() && !m_resultWaits;
+    return currentDownloads.empty() && m_waitingResult == 0;
 }
 
 bool DownloadManager::downloadSuccess()
@@ -259,6 +261,7 @@ void DownloadManager::downloadFinished(QNetworkReply *reply)
         m_downloadSucess = status >= 200 && status < 300 && reply->bytesAvailable() <= kInMemoryMaxBytes;
         if (m_downloadSucess) {
             m_body = reply->readAll();
+            m_bodyDay = m_today();
         } else {
             fprintf(stderr, "Refused the answer from %s: status %d, %lld bytes\n",
                     url.toEncoded().constData(), status,
@@ -283,14 +286,15 @@ void DownloadManager::downloadFinished(QNetworkReply *reply)
     if (currentDownloads.isEmpty()) sendResultOnNextTurn();
 }
 
-// The flag and not the call says whether a result is due: the call of an operation that was aborted, or that another
-// request has joined, finds nothing to send.
+// A call sends the result that it was queued for and no other: the call of an operation that was aborted, or that another
+// request has joined, finds another number or none, also when the next result waits already.
 void DownloadManager::sendResultOnNextTurn()
 {
-    m_resultWaits = true;
-    QMetaObject::invokeMethod(this, [this]() {
-        if (!m_resultWaits || !currentDownloads.isEmpty()) return;
-        m_resultWaits = false;
+    const quint64 own = ++m_lastResult;
+    m_waitingResult = own;
+    QMetaObject::invokeMethod(this, [this, own]() {
+        if (m_waitingResult != own) return;
+        m_waitingResult = 0;
         // Operation idle: emit exactly once, aggregate failure sticks even
         // if the last reply succeeded. The receiver may delete this object.
         emit downloadsFinished(!m_operationFailed);

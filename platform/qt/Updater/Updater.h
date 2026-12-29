@@ -50,7 +50,7 @@ public:
     // handed-over result: the check that found it has recorded its own day.
     QDate answeredOn( void ) const { return m_answeredOn; }
     // For tests: the clock that answeredOn() is taken from. An empty one is refused.
-    void setToday( std::function<QDate()> today ) { if( today ) m_today = std::move( today ); }
+    void setToday( std::function<QDate()> today ) { m_manager->setToday( std::move( today ) ); }
     // For tests: the clock and the timer of the request's idle limit.
     void setIdleClock( std::function<qint64()> now, DownloadManager::Later later ) { m_manager->setIdleClock( std::move( now ), std::move( later ) ); }
     ChangeLog getUpdateChangelog( void ){ return m_changelog; }
@@ -75,7 +75,6 @@ private:
     bool m_cancelled = false;
     bool m_checkSucceeded = false;
     QDate m_answeredOn;
-    std::function<QDate()> m_today = []() { return QDate::currentDate(); };
 };
 
 #endif // UPDATER_H
