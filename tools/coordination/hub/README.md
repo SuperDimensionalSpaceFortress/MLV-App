@@ -9,7 +9,8 @@ else in a tool names a project.
 
 | File | Role |
 |---|---|
-| `cos-open-ask-scan.ps1` | Reads the Chief-of-Staff feedback files on the bus ref and reports every open ACK ask (exit 0 none, 10 unanswered, 20 blind). |
+| `cos-open-ask-scan.ps1` | Reads the advisors' feedback files (`pr-<N>.md`, `pr-<N>-<agent>.md`) on the bus ref, the threads of open PRs and of PRs merged in the last 14 days with no bus file, and reports every open ACK ask (exit 0 none, 10 unanswered, 20 blind). One ask takes one answer; the rule is in the script header. |
+| `GhPrListGuard.ps1` | The empty-PR-list guard the scanner dot-sources. |
 | `Test-CosOpenAskScan.ps1` + `cos-scan-fixtures-bus/` | Its fixture-driven suite (`TESTS passed=<n> failed=0`). |
 | `hub-profile.json`, `HubProfile.psm1` | The profile and its loader (`Get-HubProfile`). |
 
@@ -35,7 +36,7 @@ JSON, or a root that is not exactly one JSON object: a scalar or an array of any
 | `ownerLogin` | The account whose PR comments answer an ask (the hub posts under it). |
 | `busRoot` | The doctrine bus clone. |
 | `busRef` | The bus ref the feedback files are read from. |
-| `cosFeedbackPath` | The bus folder that holds `pr-<N>.md`. |
+| `cosFeedbackPath` | The bus folder that holds `pr-<N>.md` and `pr-<N>-<agent>.md`. |
 | `cosOpenAsksOutFile` | The scan's markdown view, relative to `boardRoot`. |
 
 A parameter passed on the command line wins over the profile. Bound vs unbound is decided by

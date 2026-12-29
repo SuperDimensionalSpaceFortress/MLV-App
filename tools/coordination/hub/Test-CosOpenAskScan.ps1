@@ -3157,7 +3157,206 @@ Write-Output "E15_ROWS total=$e15Total failed=$e15Fail"
 Write-Output "E16_ROWS total=$e16Total failed=$e16Fail"
 Write-Output "E17_ROWS total=$e17Total failed=$e17Fail"
 
+# 20. Advisory agents: pr-<N>.md and pr-<N>-<agent>.md map to the same PR and keep separate source attribution.
+$agentAsk = "Reply ACK: <plan or ETA>.`n"
+$agentIgnored = @('README.md', 'pr-abc.md', 'pr-601-.md', 'pr-604-Grok.md', 'pr-601-grok_x.md', 'pr-abc-grok.md', 'pr-601-grok.md.bak', 'pr-601-grok.txt')
+$agentFiles = @{
+    'pr-601.md' = (Feedback 601 'not-merge-ready' $agentAsk)
+    'pr-601-grok.md' = (Feedback 601 'not-merge-ready' $agentAsk '2026-10-15T10:00:00Z')
+    'pr-601-muse.md' = (Feedback 601 'not-merge-ready' $agentAsk '2026-10-15T11:00:00Z')
+    'pr-602-other-agent2.md' = (Feedback 602 'merge-when-ci-green' "Looks good.`n")
+    'pr-603-grok.md' = (Feedback 999 'not-merge-ready' $agentAsk)
+    '601.state.txt' = 'OPEN'
+    '601.comments.json' = '[]'
+}
+foreach ($name in $agentIgnored) { $agentFiles[$name] = (Feedback 777 'not-merge-ready' $agentAsk) }
+$r = Run-Dir 'agents-open' $agentFiles
+Check 'agents: original pr-601.md row is unchanged' (Has $r '^UNANSWERED pr=601 head=01234567 ask_utc=2026-10-15T08:12:00Z deadline=2026-10-16T08:12:00Z verdict=not-merge-ready ask_src=header$') $r.text
+Check 'agents: grok file maps to PR 601 and names grok and its source' (Has $r '^UNANSWERED pr=601 .* agent=grok source=pr-601-grok\.md ask_src=header$') $r.text
+Check 'agents: muse file maps to PR 601 and names muse and its source' (Has $r '^UNANSWERED pr=601 .* agent=muse source=pr-601-muse\.md ask_src=header$') $r.text
+Check 'agents: another agent with hyphen and digits is read' (Has $r '^NOASK pr=602 verdict=merge-when-ci-green agent=other-agent2 source=pr-602-other-agent2\.md$') $r.text
+Check 'agents: mismatched header on a suffixed file is UNKNOWN with its source' (Has $r '^UNKNOWN pr=603 reason=header-pr-mismatch header_pr=999 agent=grok source=pr-603-grok\.md$') $r.text
+Check 'agents: non-matching filenames are ignored' ((Has $r '^SCAN .* files=5$') -and -not (Has $r 'pr=777')) $r.text
+Check 'agents: OutFile keeps agent attribution' (([IO.File]::ReadAllText($r.outFile)) -match '(?m)^UNANSWERED pr=601 .* agent=muse source=pr-601-muse\.md ask_src=header$') $r.text
+
+$agentDir = Join-Path $WorkRoot 'agents-open'
+function Set-AgentComments([string]$Dir, [int]$Pr, $Comments) {
+    [IO.File]::WriteAllText((Join-Path $Dir "$Pr.comments.json"), (ConvertTo-Json -InputObject @($Comments) -Depth 6), $utf8)
+}
+# An early ACK, an outside account and a non-ACK comment do not close any ask.
+Set-AgentComments $agentDir 601 @((Comment 9800 '2026-10-15T08:00:00Z' 'ACK: too early'), (Comment 9801 '2026-10-15T12:00:00Z' 'ACK: outside' 'someone-else'), (Comment 9802 '2026-10-15T12:01:00Z' 'Pushed a fix'))
+$r = Run-Scan -Dir $agentDir -Name 'agents-invalid-close'
+Check 'agents: early, non-owner and non-ACK replies leave all three asks open' ((Has $r '^COS_OPEN_ASKS unanswered=3 answered=0 skipped=0 unknown=1$') -and $r.exit -eq 20) $r.text
+
+# Remove the unrelated malformed case so the remaining scans exercise closing logic alone.
+Remove-Item -LiteralPath (Join-Path $agentDir 'pr-603-grok.md')
+Set-AgentComments $agentDir 601 @((Comment 9803 '2026-10-15T10:30:00Z' 'ACK: plan for Dot and Grok'))
+$r = Run-Scan -Dir $agentDir -Name 'agents-partial-close'
+Check 'agents: ACK closes earlier Dot and Grok asks' ((Has $r '^ANSWERED pr=601 by=9803 .* ask_src=header$') -and (Has $r '^ANSWERED pr=601 by=9803 .* agent=grok source=pr-601-grok\.md ask_src=header$')) $r.text
+Check 'agents: later Muse ask remains open after an earlier ACK' ((Has $r '^UNANSWERED pr=601 .* agent=muse source=pr-601-muse\.md ask_src=header$') -and (Has $r '^COS_OPEN_ASKS unanswered=1 answered=2 skipped=0 unknown=0$') -and $r.exit -eq 10) $r.text
+
+Set-AgentComments $agentDir 601 @((Comment 9803 '2026-10-15T10:30:00Z' 'ACK: plan for Dot and Grok'), (Comment 9804 '2026-10-15T11:30:00Z' 'DISTINGUISH: Muse ask concerns another head'))
+for ($repeat = 1; $repeat -le 2; $repeat++) {
+    $r = Run-Scan -Dir $agentDir -Name "agents-closed-$repeat"
+    Check "agents: answered or distinguished asks are not re-flagged (scan $repeat)" ((Has $r '^ANSWERED pr=601 by=9804 .* kind=DISTINGUISH .* agent=muse source=pr-601-muse\.md ask_src=header$') -and -not (Has $r '^UNANSWERED ') -and (Has $r '^COS_OPEN_ASKS unanswered=0 answered=3 skipped=0 unknown=0$') -and $r.exit -eq 0) $r.text
+}
+[IO.File]::WriteAllText((Join-Path $agentDir 'pr-601-grok.md'), (Feedback 601 'merge-when-ci-green' "Resolved.`n"), $utf8)
+$r = Run-Scan -Dir $agentDir -Name 'agents-marked-closed'
+Check 'agents: suffixed file updated to green with no ask is NOASK' ((Has $r '^NOASK pr=601 verdict=merge-when-ci-green agent=grok source=pr-601-grok\.md$') -and $r.exit -eq 0) $r.text
+[IO.File]::WriteAllText((Join-Path $agentDir 'pr-601-grok.md'), (Feedback 601 'not-merge-ready' $agentAsk '2026-10-15T12:30:00Z'), $utf8)
+$r = Run-Scan -Dir $agentDir -Name 'agents-reopened'
+Check 'agents: a newer suffixed ask reopens only that agent row' ((Has $r '^UNANSWERED pr=601 .* agent=grok source=pr-601-grok\.md ask_src=header$') -and (Has $r '^COS_OPEN_ASKS unanswered=1 answered=2 skipped=0 unknown=0$') -and $r.exit -eq 10) $r.text
+
+# Git path: each suffixed file is dated by its own bus commit.
+$agentBus = Join-Path $WorkRoot 'agents-bus'
+$agentBusDir = [IO.Path]::Combine($agentBus, 'cos-feedback', 'mlv-app')
+New-Item -ItemType Directory -Path $agentBusDir -Force | Out-Null
+& git -C $agentBus init -q -b master 2>&1 | Out-Null
+$agentGh = Join-Path $WorkRoot 'agents-gh'
+New-Item -ItemType Directory -Path $agentGh -Force | Out-Null
+$agentStates = Join-Path $WorkRoot 'agents-states.json'
+[IO.File]::WriteAllText($agentStates, '[{"number":601,"state":"OPEN"},{"number":602,"state":"MERGED"}]', $utf8)
+[IO.File]::WriteAllText((Join-Path $agentGh '601.view.json'), '{"state":"OPEN"}', $utf8)
+[IO.File]::WriteAllText((Join-Path $agentGh '602.view.json'), '{"state":"MERGED"}', $utf8)
+$agentJson = ConvertTo-Json -InputObject @((Comment 9810 '2026-10-15T12:00:00Z' 'ACK: plan')) -Depth 6 -Compress
+[IO.File]::WriteAllText((Join-Path $agentGh '601.api.json'), ('[' + $agentJson + ']'), $utf8)
+[IO.File]::WriteAllText((Join-Path $agentGh '602.api.json'), ('[' + $agentJson + ']'), $utf8)
+
+function Save-AgentCommit([string]$When) {
+    $oldA = $env:GIT_AUTHOR_DATE; $oldC = $env:GIT_COMMITTER_DATE
+    try {
+        $env:GIT_AUTHOR_DATE = $When; $env:GIT_COMMITTER_DATE = $When
+        & git -C $agentBus add -A 2>&1 | Out-Null
+        & git -C $agentBus -c user.name=t -c user.email=t@example.invalid commit -q -m 'agent fixture' 2>&1 | Out-Null
+    } finally { $env:GIT_AUTHOR_DATE = $oldA; $env:GIT_COMMITTER_DATE = $oldC }
+}
+function Run-AgentBus {
+    $ls = & pwsh -NoProfile -NonInteractive -File $Script -BusRoot $agentBus -Ref master -OutFile '' -Repo $repo -OwnerLogin layibabalola -PrStateFile $agentStates -GhDataDir $agentGh -FeedbackPath cos-feedback/mlv-app -RepoAlias layibabalola/MLV-App 2>&1
+    return @{ exit = $LASTEXITCODE; lines = @($ls | ForEach-Object { "$_" }); text = (@($ls) -join "`n") }
+}
+[IO.File]::WriteAllText((Join-Path $agentBusDir 'pr-601.md'), (Feedback 601 'not-merge-ready' $agentAsk), $utf8)
+[IO.File]::WriteAllText((Join-Path $agentBusDir 'pr-601-grok.md'), (Feedback 601 'not-merge-ready' $agentAsk), $utf8)
+[IO.File]::WriteAllText((Join-Path $agentBusDir 'pr-602-muse.md'), ((Feedback 602 'not-merge-ready' $agentAsk) -replace '(?m)^reviewed_utc: .*\r?\n', ''), $utf8)
+foreach ($name in $agentIgnored) { [IO.File]::WriteAllText((Join-Path $agentBusDir $name), (Feedback 777 'not-merge-ready' $agentAsk), $utf8) }
+Save-AgentCommit '2026-10-15T10:00:00Z'
+$r = Run-AgentBus
+Check 'agents git: Dot, Grok and Muse files are read and answered asks stay closed' ((Has $r '^ANSWERED pr=601 by=9810 .* ask_src=bus-commit-latest$') -and (Has $r '^ANSWERED pr=601 by=9810 .* agent=grok source=cos-feedback/mlv-app/pr-601-grok\.md ask_src=bus-commit-latest$') -and (Has $r '^ANSWERED pr=602 by=9810 .* state=MERGED agent=muse source=cos-feedback/mlv-app/pr-602-muse\.md ask_src=bus-commit$') -and (Has $r '^COS_OPEN_ASKS unanswered=0 answered=3 skipped=0 unknown=0$') -and $r.exit -eq 0) $r.text
+Check 'agents git: non-matching filenames are ignored' ((Has $r '^SCAN .* files=3$') -and -not (Has $r 'pr=777')) $r.text
+
+[IO.File]::WriteAllText((Join-Path $agentBusDir 'pr-601-grok.md'), (Feedback 601 'not-merge-ready' ($agentAsk + "Follow-up question.`n")), $utf8)
+Save-AgentCommit '2026-10-15T13:00:00Z'
+$r = Run-AgentBus
+Check 'agents git: changing only the Grok file reopens only Grok' ((Has $r '^UNANSWERED pr=601 .* ask_utc=2026-10-15T13:00:00Z .* agent=grok source=cos-feedback/mlv-app/pr-601-grok\.md ask_src=bus-commit-latest$') -and (Has $r '^COS_OPEN_ASKS unanswered=1 answered=2 skipped=0 unknown=0$') -and $r.exit -eq 10) $r.text
+[IO.File]::WriteAllText((Join-Path $agentGh '601.api.json'), ('[' + (ConvertTo-Json -InputObject @((Comment 9811 '2026-10-15T14:00:00Z' 'ACK: follow-up plan')) -Depth 6 -Compress) + ']'), $utf8)
+$r = Run-AgentBus
+Check 'agents git: newer ACK closes the follow-up suffixed ask' ((Has $r '^COS_OPEN_ASKS unanswered=0 answered=3 skipped=0 unknown=0$') -and $r.exit -eq 0) $r.text
+
+# COS-READERS-ALL-ADVISORS-1 r1: one ask, one answer (case 1) and merged PRs with an ask only on the thread (case 2). CheckA1 rows: run with -ScriptPath <the pre-change scanner> for the RED side.
+$a1Total = 0; $a1Fail = 0
+function CheckA1([string]$Name, [bool]$Ok, [string]$Detail = '') {
+    $script:a1Total++
+    if ($Ok) { $script:pass++; Write-Output "PASS [A1] $Name" } else { $script:fail++; $script:a1Fail++; Write-Output "FAIL [A1] $Name :: $Detail" }
+}
+$askA = Comment 8100000001 '2026-11-10T03:00:00Z' "Please ACK or DISTINGUISH: item A.`n"
+$askB = Comment 8100000002 '2026-11-10T03:30:00Z' "Please ACK or DISTINGUISH: item B.`n"
+$urlA = 'https://github.com/o/r/pull/820#issuecomment-8100000001'
+$urlB = 'https://github.com/o/r/pull/820#issuecomment-8100000002'
+function A1Reply([string]$Body, [string]$At = '2026-11-10T04:00:00Z', [long]$Id = 8100000009, [string]$Login = 'layibabalola') { return (Comment $Id $At $Body $Login) }
+function A1Thread([string]$Name, $Comments) { return (Run-Thread $Name @{ 800 = $busGreen800 } @{ 820 = @($Comments) } @(800, 820)) }
+function A1Open($R, [string]$AskId) { return ((Has $R "^UNANSWERED pr=820 head=unknown ask_utc=\S+ deadline=\S+ ask_comment=$AskId ask_src=thread$") -and -not (Has $R '^ANSWERED pr=820 ') -and $R.exit -eq 10) }
+function A1Done($R, [string]$By = '8100000009') { return ((Has $R "^ANSWERED pr=820 by=$By \S+ author=layibabalola kind=(ACK|DISTINGUISH) ask_src=thread$") -and -not (Has $R '^UNANSWERED ') -and $R.exit -eq 0) }
+
+$r = A1Thread 'a1-link-a' @($askA, $askB, (A1Reply "ACK: fixed, see $urlA`n"))
+CheckA1 'two asks, an ACK that links only ask A: ask B stays UNANSWERED' (A1Open $r '8100000002') $r.text
+$r = A1Thread 'a1-id-a' @($askA, $askB, (A1Reply "DISTINGUISH: 8100000001 does not apply`n"))
+CheckA1 'two asks, a DISTINGUISH that names only ask A by its id: ask B stays UNANSWERED' (A1Open $r '8100000002') $r.text
+$r = A1Thread 'a1-link-b' @($askA, $askB, (A1Reply "ACK: see $urlB`n"))
+CheckA1 'two asks, an ACK that links only the NEWER ask B: ask A stays UNANSWERED' (A1Open $r '8100000001') $r.text
+$r = A1Thread 'a1-both' @($askA, $askB, (A1Reply "ACK: $urlA and $urlB fixed`n"))
+CheckA1 'two asks, one reply that names both: ANSWERED' (A1Done $r) $r.text
+$r = A1Thread 'a1-nameless-two' @($askA, $askB, (A1Reply "ACK: on it`n"))
+CheckA1 'two asks, a reply that names none: nothing is cleared, the newest ask is the row' (A1Open $r '8100000002') $r.text
+$r = A1Thread 'a1-nameless-each' @($askA, (A1Reply "ACK: A on it`n" '2026-11-10T03:10:00Z' 8100000008), $askB, (A1Reply "ACK: B on it`n"))
+CheckA1 'a nameless reply while exactly one ask is open answers it (twice in turn): ANSWERED' (A1Done $r) $r.text
+$r = A1Thread 'a1-named-then-nameless' @($askA, $askB, (A1Reply "ACK: see $urlA`n" '2026-11-10T03:45:00Z' 8100000008), (A1Reply "ACK: the other one too`n"))
+CheckA1 'after a reply names ask A, a later nameless reply answers the one ask left open' (A1Done $r '810000000[89]') $r.text   # by= is the first reply newer than the newest ask, as before
+$r = A1Thread 'a1-quoted' @($askA, $askB, (A1Reply "ACK: on it`n> see $urlA`n"))
+CheckA1 'a link in a quoted line does not name an ask: two asks stay open' (A1Open $r '8100000002') $r.text
+$r = A1Thread 'a1-outsider' @($askA, $askB, (A1Reply "ACK: $urlA $urlB`n" -Login 'outsider'))
+CheckA1 'a reply from another account that names both does not count' (A1Open $r '8100000002') $r.text
+$r = A1Thread 'a1-single' @($askA, (A1Reply "ACK: on it`n"))
+CheckA1 'a one-ask PR keeps its ANSWERED row for a nameless reply' ((Has $r '^ANSWERED pr=820 by=8100000009 2026-11-10T04:00:00Z author=layibabalola kind=ACK ask_src=thread$') -and $r.exit -eq 0) $r.text
+
+# case 1 on a bus PR: two owner comment asks, a bus file with no ask of its own
+$busA = Comment 8100000001 '2026-10-15T09:00:00Z' "Reply ACK: <plan or ETA> for item A.`n"
+$busB = Comment 8100000002 '2026-10-15T09:30:00Z' "Reply ACK: <plan or ETA> for item B.`n"
+$r = Run-Case 'a1-bus-link-a' 830 (Feedback 830 'merge-when-ci-green') @($busA, $busB, (A1Reply "ACK: see issuecomment-8100000001`n" '2026-10-15T10:00:00Z'))
+CheckA1 'bus PR, two comment asks, an ACK that names only ask A: UNANSWERED dated by ask B' ((Has $r '^UNANSWERED pr=830 head=01234567 ask_utc=2026-10-15T09:30:00Z .* ask_src=comment$') -and -not (Has $r '^ANSWERED pr=830 ') -and $r.exit -eq 10) "exit=$($r.exit) $($r.text)"
+$r = Run-Case 'a1-bus-both' 831 (Feedback 831 'merge-when-ci-green') @($busA, $busB, (A1Reply "ACK: issuecomment-8100000001 and issuecomment-8100000002`n" '2026-10-15T10:00:00Z'))
+CheckA1 'bus PR, one reply names both comment asks: ANSWERED' ((Has $r '^ANSWERED pr=831 by=8100000009 .* ask_src=comment$') -and $r.exit -eq 0) "exit=$($r.exit) $($r.text)"
+$r = Run-Case 'a1-bus-single' 832 (Feedback 832 'merge-when-ci-green') @($busA, (A1Reply "ACK: plan`n" '2026-10-15T10:00:00Z'))
+CheckA1 'bus PR with one comment ask keeps its ANSWERED row' ((Has $r '^ANSWERED pr=832 by=8100000009 2026-10-15T10:00:00Z author=layibabalola kind=ACK ask_src=comment$') -and $r.exit -eq 0) "exit=$($r.exit) $($r.text)"
+
+# case 2: merged PRs. $Merged = @{ pr = days since the merge }; $Threads = @{ pr = comments }.
+function A1Merged([string]$Name, [hashtable]$Threads, [hashtable]$Merged, [string]$RawMerged = '') {
+    $dir = Join-Path $WorkRoot $Name
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $dir 'pr-800.md'), $busGreen800, $utf8)
+    foreach ($k in $Threads.Keys) { [IO.File]::WriteAllText((Join-Path $dir "$k.comments.json"), (ConvertTo-Json -InputObject @($Threads[$k]) -Depth 6), $utf8) }
+    $rows = @($Merged.Keys | ForEach-Object { [ordered]@{ number = $_; mergedAt = [datetime]::UtcNow.AddDays(-$Merged[$_]).ToString('yyyy-MM-ddTHH:mm:ssZ') } })
+    $mj = if ($RawMerged) { $RawMerged } else { ConvertTo-Json -InputObject $rows -Depth 4 }
+    [IO.File]::WriteAllText((Join-Path $dir 'merged-prs.json'), $mj, $utf8)
+    return Run-Scan -Dir $dir -Name $Name
+}
+$r = A1Merged 'a1-m-ask' @{ 820 = @($askA) } @{ 820 = 2 }
+CheckA1 'a PR merged 2 days ago with no bus file and an ask on its thread: UNANSWERED, exit 10' ((A1Open $r '8100000001') -and (Has $r '^SCAN .* files=2$')) "exit=$($r.exit) $($r.text)"
+$r = A1Merged 'a1-m-answered' @{ 820 = @($askA, (A1Reply "ACK: fixed in a follow-up`n")) } @{ 820 = 2 }
+CheckA1 'the same with an owner reply: ANSWERED' (A1Done $r) $r.text
+$r = A1Merged 'a1-m-two' @{ 820 = @($askA, $askB, (A1Reply "ACK: see $urlA`n")) } @{ 820 = 2 }
+CheckA1 'a merged PR with two asks and a reply naming one: the other stays UNANSWERED' (A1Open $r '8100000002') $r.text
+$r = A1Merged 'a1-m-outsider' @{ 820 = @($askA, (A1Reply "ACK: not mine`n" -Login 'outsider')) } @{ 820 = 2 }
+CheckA1 'a merged PR: a reply from another account does not count' (A1Open $r '8100000001') $r.text
+$r = A1Merged 'a1-m-old' @{ 820 = @($askA) } @{ 820 = 20 }
+CheckA1 'a PR merged 20 days ago is outside the window: no row, exit 0' (-not (Has $r '^\w+ pr=820\b') -and $r.exit -eq 0) "exit=$($r.exit) $($r.text)"
+$r = A1Merged 'a1-m-noask' @{ 820 = @((Comment 8100000003 '2026-11-10T03:00:00Z' "Merged. Thanks all.`n"), (Comment 8100000004 '2026-11-10T03:05:00Z' $pubRound)) } @{ 820 = 2 }
+CheckA1 'a merged PR with no ask adds no row' (-not (Has $r '^\w+ pr=820\b') -and (Has $r '^SCAN .* files=1$') -and $r.exit -eq 0) "exit=$($r.exit) $($r.text)"
+$r = A1Merged 'a1-m-busfile' @{ 800 = @($askA) } @{ 800 = 2 }
+CheckA1 'a merged PR that has a bus file is not read again by the thread pass' (-not (Has $r 'ask_src=thread') -and (Has $r '^SCAN .* files=1$')) $r.text
+$r = A1Merged 'a1-m-badlist' @{} @{} '[{"number":820,"mergedAt":"last week"}]'
+CheckA1 'an unreadable merged list is UNKNOWN, exit 20, never clean' ((Has $r '^UNKNOWN pr=- reason=merged-list-unreadable entries=-$') -and $r.exit -eq 20) "exit=$($r.exit) $($r.text)"
+$r = A1Merged 'a1-m-nocomments' @{} @{ 820 = 2 }
+CheckA1 'a merged PR whose thread cannot be read is UNKNOWN, exit 20' ((Has $r '^UNKNOWN pr=820 reason=thread-comments-missing$') -and $r.exit -eq 20) "exit=$($r.exit) $($r.text)"
+
+# case 2 live (fake gh, GraphQL): the merge time rides in the one PR-state list call
+function A1Live([string]$Name, [string]$FakeDir, [string]$ListJson) {
+    $dir = Join-Path $b1Root $Name; $bus3 = Join-Path $dir 'bus'
+    New-Item -ItemType Directory -Path (Join-Path $bus3 'cos-feedback\mlv-app') -Force | Out-Null
+    & git -C $bus3 init -q -b master 2>&1 | Out-Null
+    [IO.File]::WriteAllText((Join-Path $bus3 'cos-feedback\mlv-app\pr-850.md'), (Feedback 850 'merge-when-ci-green' "Looks good.`n"), $utf8)
+    & git -C $bus3 add cos-feedback 2>&1 | Out-Null
+    & git -C $bus3 -c user.name=t -c user.email=t@example.invalid commit -q -m 'a1 fixture' 2>&1 | Out-Null
+    $list = Join-Path $dir 'list.json'; [IO.File]::WriteAllText($list, $ListJson, $utf8)
+    $env:COS_FAKE_DIR = $FakeDir
+    $lines = & pwsh -NoProfile -NonInteractive -File $Script -BusRoot $bus3 -Ref master -OutFile (Join-Path $dir 'out.md') -Repo $repo -PrStateFile $list -GhExe $fakeCmd 2>&1
+    $code = $LASTEXITCODE
+    $env:COS_FAKE_DIR = ''
+    return @{ exit = $code; lines = @($lines | ForEach-Object { "$_" }); text = (@($lines) -join "`n") }
+}
+$recent = [datetime]::UtcNow.AddDays(-2).ToString('yyyy-MM-ddTHH:mm:ssZ')
+$st850 = '{"mergedAt":null,"number":850,"state":"OPEN"}'
+$fdA = New-FakeDir 'a1-live'; FakeRate $fdA 5000 5000
+FakeStd $fdA 850 @()
+FakeStd $fdA 851 @((GN 8100000001 '2026-11-10T03:00:00Z' "Please ACK or DISTINGUISH: item A.`n")) -State 'MERGED'
+$r = A1Live 'a1l-merged' $fdA ('[' + $st850 + ',{"mergedAt":"' + $recent + '","number":851,"state":"MERGED"}]')
+CheckA1 'live: a recently merged PR with no bus file is read and its ask is UNANSWERED' ((Has $r '^UNANSWERED pr=851 head=unknown ask_utc=2026-11-10T03:00:00Z .* ask_comment=8100000001 ask_src=thread$') -and -not (Has $r '^UNKNOWN ')) "exit=$($r.exit) $($r.text)"
+$r = A1Live 'a1l-nulltime' $fdA ('[' + $st850 + ',{"mergedAt":null,"number":851,"state":"MERGED"}]')
+CheckA1 'live: a merged entry with no merge time is UNKNOWN, exit 20' ((Has $r '^UNKNOWN pr=- reason=merged-list-unreadable entries=1$') -and $r.exit -eq 20) "exit=$($r.exit) $($r.text)"
+$many = @($st850) + @(1001..5999 | ForEach-Object { '{"mergedAt":null,"number":' + $_ + ',"state":"CLOSED"}' })
+$r = A1Live 'a1l-cut' $fdA ('[' + ($many -join ',') + ']')
+CheckA1 'live: a PR list at its 5000 limit is UNKNOWN, exit 20' ((Has $r '^UNKNOWN pr=- reason=merged-list-cut entries=5000 limit=5000$') -and $r.exit -eq 20) "exit=$($r.exit) $($r.text)"
+
 Write-Output "TESTS passed=$pass failed=$fail"
+Write-Output "A1_ROWS total=$a1Total failed=$a1Fail"
 Write-Output "V1_ROWS total=$v1Total failed=$v1Fail"
 Write-Output "U1_ROWS total=$u1Total failed=$u1Fail"
 Write-Output "RED_ROWS total=$redTotal failed=$redFail"
