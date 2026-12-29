@@ -30,6 +30,7 @@
 
 #include "llrawproc.h"
 #include "pixelproc.h"
+#include "step_alloc.h"
 #include "stripes.h"
 #include "patternnoise.h"
 #include "dualiso.h"
@@ -6015,7 +6016,7 @@ static int llrawproc_worker_copy_pixel_map(pixel_map * destination,
 
     if (destination->capacity < source->count)
     {
-        pixel_xy * resized = realloc(destination->pixels, source->count * sizeof(pixel_xy));
+        pixel_xy * resized = llrp_step_realloc(destination->pixels, source->count * sizeof(pixel_xy));
         if (!resized)
         {
             destination->count = 0;
@@ -6047,7 +6048,7 @@ static int llrawproc_worker_ensure_u16_copy(uint16_t ** destination,
 
     if (*capacity_bytes < source_bytes)
     {
-        uint16_t * resized = realloc(*destination, source_bytes);
+        uint16_t * resized = llrp_step_realloc(*destination, source_bytes);
         if (!resized)
         {
             return 0;
@@ -6289,13 +6290,18 @@ int llrpGetLastRunResultForCurrentThread(const mlvObject_t * video, llrpLastRunR
     if (!video->llrawproc->fix_raw) return 1;
     return result->levels_known
         && (!video->llrawproc->dark_frame || result->dark_frame_applied)
-        && result->dual_iso_outcome != LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED;
+        && result->dual_iso_outcome != LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED
+        && !llrp_step_allocation_failed();
 }
 
 void llrpSetLastRunResultForCurrentThread(const mlvObject_t * video, const llrpLastRunResult_t * result)
 {
     if (!video || !result) return;
     llrpResetLastRunTimingForCurrentThread();
+    g_llrawproc_last_preview_histogram_ms = 0.0;    /* not in that reset */
+    g_llrawproc_last_preview_regression_ms = 0.0;
+    g_llrawproc_last_preview_rowscale_ms = 0.0;
+    llrp_step_allocation_clear();                   /* a run with such a failure was not kept */
     g_llrawproc_last_dual_iso_outcome = result->dual_iso_outcome;
     g_llrawproc_subtracted_video = result->dark_frame_applied ? video : NULL;
     g_llrawproc_last_output_levels_video = result->levels_known ? video : NULL;
@@ -6368,8 +6374,8 @@ static int llrawproc_worker_reduced_iso_notch(llrawprocWorkerState_t * worker,
     if (g_llrawproc_reduced_iso_notch_scratch_fail_for_testing) return 0;
     if (worker->reduced_iso_notch_scratch_capacity < samples)
     {
-        uint16_t * resized = (uint16_t *)realloc(worker->reduced_iso_notch_scratch,
-                                                 samples * sizeof(uint16_t));
+        uint16_t * resized = (uint16_t *)llrp_step_realloc(worker->reduced_iso_notch_scratch,
+                                                           samples * sizeof(uint16_t));
         if (!resized) return 0;
         worker->reduced_iso_notch_scratch = resized;
         worker->reduced_iso_notch_scratch_capacity = samples;
@@ -6391,8 +6397,8 @@ static uint16_t * llrawproc_worker_capture_dual_iso_failure_backup(
 
     if (worker->dual_iso_failure_backup_capacity_bytes < source_bytes)
     {
-        uint16_t * resized = (uint16_t *)realloc(worker->dual_iso_failure_backup,
-                                                 source_bytes);
+        uint16_t * resized = (uint16_t *)llrp_step_realloc(worker->dual_iso_failure_backup,
+                                                           source_bytes);
         if (!resized)
         {
             return NULL;
@@ -6927,6 +6933,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
     g_llrawproc_last_preview_regression_ms = 0.0;
     g_llrawproc_last_preview_rowscale_ms = 0.0;
     llrawproc_gpu_playback_reset_last_run_state();
+    llrp_step_allocation_clear();
     g_llrawproc_debug_pixel_map_copy_count = 0;
     g_llrawproc_debug_dark_frame_copy_count = 0;
     if (!video || !shared || !shared->fix_raw)

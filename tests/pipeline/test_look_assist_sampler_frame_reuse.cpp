@@ -9,9 +9,13 @@
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/ReceiptApplier.h"
 #include "../../src/mlv_include.h"
+extern "C" {
+#include "../../src/mlv/llrawproc/step_alloc.h"
+}
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <memory>
@@ -347,6 +351,88 @@ TEST(LookAssistSamplerFrameReuse, AFrameWhoseRepairFailedIsNotKept)
         ASSERT_EQ(int(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED), failed.outcome);
         ASSERT_EQ(uint64_t(1), failed.repairs);
     }
+}
+
+namespace {
+
+// Each scratch allocation of one run fails once. No such run may be kept, and the next caller gets a real decode.
+void failEachStepAllocationOnce(int dualIso)
+{
+    DualIsoClip dual(tinyFixture);
+    ASSERT_TRUE(dual.clip != nullptr);
+    dual.loadDarkFrame();
+    auto *raw = dual.clip->llrawproc;
+    raw->dark_frame_version = 1;   // no worker has it yet, so each run copies it
+    raw->dual_iso = dualIso;
+    if (dualIso == DISO_OFF) raw->diso_validity = DISO_INVALID;   // these two corrections are skipped on a Dual ISO frame
+    raw->pattern_noise = 1;
+    raw->vertical_stripes = 2;
+    raw->chroma_smooth = 2;
+    raw->focus_pixels = 1;
+    raw->focus_pixel_map.pixels = static_cast<pixel_xy *>(calloc(1, sizeof(pixel_xy)));
+    ASSERT_TRUE(raw->focus_pixel_map.pixels != nullptr);
+    raw->focus_pixel_map.pixels[0] = {((dual.clip->VIDF.panPosX + 7) & ~7) + dual.clip->RAWI.xRes / 2,
+                                      (dual.clip->VIDF.panPosY & ~1) + dual.clip->RAWI.yRes / 2};
+    raw->focus_pixel_map.count = raw->focus_pixel_map.capacity = 1;
+    raw->fpm_status = 2;
+    raw->bad_pixels = 1;
+    const auto run = [&] {
+        llrpResetBpmStatus(dual.clip);   // each run searches the bad pixels itself
+        return decode(dual.clip, 1);
+    };
+
+    const Decode fresh = run();
+    ASSERT_EQ(0, fresh.failed);
+    llrp_step_allocation_fail_nth_for_testing(0);
+    ASSERT_TRUE(run().sameFrame(fresh));
+    const int calls = llrp_step_allocation_fail_nth_for_testing(0);
+    int silent = 0, changed = 0;
+    for (int nth = 1; nth <= calls; ++nth)
+    {
+        const Armed armed(dual.clip, 1);
+        llrp_step_allocation_fail_nth_for_testing(nth);
+        const Decode without = run();
+        llrp_step_allocation_fail_nth_for_testing(0);
+        ASSERT_TRUE(llrp_step_allocation_failed());
+        llrpLastRunResult_t result;
+        const int reusable = llrpGetLastRunResultForCurrentThread(dual.clip, &result);
+        if (without.failed == 0 && without.outcome != LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED)
+        {
+            ++silent;
+            // The next caller, once: the store asks nothing but the answer that is checked below for every allocation.
+            if (!without.sameFrame(fresh) && ++changed == 1)
+            {
+                const Decode next = run();
+                ASSERT_EQ(uint64_t(1), next.repairs);
+                ASSERT_TRUE(next.sameFrame(fresh));
+            }
+        }
+        ASSERT_EQ(0, reusable);
+    }
+    printf("step allocations=%d silent=%d changed=%d\n", calls, silent, changed);
+    ASSERT_TRUE(changed > 0);
+}
+
+} // namespace
+
+// RED on 2896920d6 with the counted allocations: the next caller gets the frame that lacks the correction (0 repairs).
+TEST(LookAssistSamplerFrameReuse, AFrameWithALeftOutStepIsNotKeptHq) { failEachStepAllocationOnce(DISO_20BIT); }
+TEST(LookAssistSamplerFrameReuse, AFrameWithALeftOutStepIsNotKeptFast) { failEachStepAllocationOnce(DISO_FAST); }
+TEST(LookAssistSamplerFrameReuse, AFrameWithALeftOutStepIsNotKeptWithoutDualIso) { failEachStepAllocationOnce(DISO_OFF); }
+
+// No run took place for a copy, so it has none of the times of a Fast Dual ISO run either.
+TEST(LookAssistSamplerFrameReuse, ACopyHasNoFastDualIsoTimesOfTheRunBefore)
+{
+    DualIsoClip dual(tinyFixture);
+    ASSERT_TRUE(dual.clip != nullptr);
+    dual.clip->llrawproc->dual_iso = DISO_FAST;
+    const Armed armed(dual.clip, 1);
+    ASSERT_EQ(uint64_t(1), decode(dual.clip, 1).repairs);
+    ASSERT_TRUE(llrpGetLastDualIsoPreviewRowscaleMilliseconds() > 0.0);
+    ASSERT_EQ(uint64_t(0), decode(dual.clip, 1).repairs);
+    ASSERT_EQ(0.0, llrpGetLastDualIsoPreviewHistogramMilliseconds());
+    ASSERT_EQ(0.0, llrpGetLastDualIsoPreviewRegressionMilliseconds());
+    ASSERT_EQ(0.0, llrpGetLastDualIsoPreviewRowscaleMilliseconds());
 }
 
 // A sample that ends early, between its thumbnail and its patch solve, leaves nothing armed on the thread.

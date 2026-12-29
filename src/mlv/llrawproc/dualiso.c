@@ -27,6 +27,7 @@
 #include "dualiso.h"
 #include "opt_med.h"
 #include "wirth.h"
+#include "step_alloc.h"
 #include <pthread.h>
 #ifdef _OPENMP
 #include <omp.h>
@@ -63,6 +64,48 @@
 #else
 #define DUALISO_THREAD_LOCAL __thread
 #endif
+
+/* step_alloc.h */
+static DUALISO_THREAD_LOCAL int g_step_allocation_failed = 0;
+static DUALISO_THREAD_LOCAL int g_step_allocation_calls = 0;
+static DUALISO_THREAD_LOCAL int g_step_allocation_fail_nth = 0;
+
+static int step_allocation_refused(void)
+{
+    return ++g_step_allocation_calls == g_step_allocation_fail_nth;
+}
+
+static void * step_allocation_noted(void * memory)
+{
+    if (!memory) g_step_allocation_failed = 1;
+    return memory;
+}
+
+void * llrp_step_malloc(size_t bytes)
+{
+    return step_allocation_noted(step_allocation_refused() ? NULL : malloc(bytes));
+}
+
+void * llrp_step_calloc(size_t count, size_t size)
+{
+    return step_allocation_noted(step_allocation_refused() ? NULL : calloc(count, size));
+}
+
+void * llrp_step_realloc(void * memory, size_t bytes)
+{
+    return step_allocation_noted(step_allocation_refused() ? NULL : realloc(memory, bytes));
+}
+
+int llrp_step_allocation_failed(void) { return g_step_allocation_failed; }
+void llrp_step_allocation_clear(void) { g_step_allocation_failed = 0; }
+
+int llrp_step_allocation_fail_nth_for_testing(int nth)
+{
+    const int calls = g_step_allocation_calls;
+    g_step_allocation_calls = 0;
+    g_step_allocation_fail_nth = nth;
+    return calls;
+}
 
 static DUALISO_THREAD_LOCAL unsigned long long g_dualiso_hq_amaze_count = 0;
 static DUALISO_THREAD_LOCAL unsigned long long g_dualiso_hq_mean23_count = 0;
@@ -1110,9 +1153,9 @@ static int ensure_preview_scratch_capacity(dualiso_preview_scratch_t * scratch, 
         return 1;
     }
 
-    int * next_data_x = (int *)malloc(data_size * sizeof(scratch->data_x[0]));
-    int * next_data_y = (int *)malloc(data_size * sizeof(scratch->data_y[0]));
-    double * next_data_w = (double *)malloc(data_size * sizeof(scratch->data_w[0]));
+    int * next_data_x = (int *)llrp_step_malloc(data_size * sizeof(scratch->data_x[0]));
+    int * next_data_y = (int *)llrp_step_malloc(data_size * sizeof(scratch->data_y[0]));
+    double * next_data_w = (double *)llrp_step_malloc(data_size * sizeof(scratch->data_w[0]));
 
     if (!next_data_x || !next_data_y || !next_data_w)
     {
@@ -1157,7 +1200,7 @@ static int ensure_reusable_scratch_buffer(void ** buffer,
         return 0;
     }
 
-    void * next = malloc(required_count * element_size);
+    void * next = llrp_step_malloc(required_count * element_size);
     if (!next)
     {
         return 0;
@@ -1240,11 +1283,11 @@ static int ensure_histogram_match_scratch(dualiso_full20bit_scratch_t * scratch,
         return 1;
     }
 
-    int * next_dark = (int *)malloc(pixel_count * sizeof(int));
-    int * next_bright = (int *)malloc(pixel_count * sizeof(int));
-    int * next_tmp = (int *)malloc(sample_count * sizeof(int));
-    int * next_hi_dark = (int *)malloc(highlight_count * sizeof(int));
-    int * next_hi_bright = (int *)malloc(highlight_count * sizeof(int));
+    int * next_dark = (int *)llrp_step_malloc(pixel_count * sizeof(int));
+    int * next_bright = (int *)llrp_step_malloc(pixel_count * sizeof(int));
+    int * next_tmp = (int *)llrp_step_malloc(sample_count * sizeof(int));
+    int * next_hi_dark = (int *)llrp_step_malloc(highlight_count * sizeof(int));
+    int * next_hi_bright = (int *)llrp_step_malloc(highlight_count * sizeof(int));
 
     if (!next_dark || !next_bright || !next_tmp || !next_hi_dark || !next_hi_bright)
     {
@@ -1492,16 +1535,16 @@ static int ensure_full20bit_pixel_capacity(dualiso_full20bit_scratch_t * scratch
         return 1;
     }
 
-    uint32_t * next_raw = (uint32_t *)malloc(pixel_count * sizeof(uint32_t));
-    uint32_t * next_dark = (uint32_t *)malloc(pixel_count * sizeof(uint32_t));
-    uint32_t * next_bright = (uint32_t *)malloc(pixel_count * sizeof(uint32_t));
-    uint32_t * next_fullres = (uint32_t *)malloc(pixel_count * sizeof(uint32_t));
-    uint32_t * next_halfres = (uint32_t *)malloc(pixel_count * sizeof(uint32_t));
-    uint32_t * next_fullres_smooth = (uint32_t *)malloc(pixel_count * sizeof(uint32_t));
-    uint32_t * next_halfres_smooth = (uint32_t *)malloc(pixel_count * sizeof(uint32_t));
-    uint16_t * next_overexposed = (uint16_t *)malloc(pixel_count * sizeof(uint16_t));
-    uint16_t * next_alias_map = (uint16_t *)malloc(pixel_count * sizeof(uint16_t));
-    uint16_t * next_over_aux = (uint16_t *)malloc(pixel_count * sizeof(uint16_t));
+    uint32_t * next_raw = (uint32_t *)llrp_step_malloc(pixel_count * sizeof(uint32_t));
+    uint32_t * next_dark = (uint32_t *)llrp_step_malloc(pixel_count * sizeof(uint32_t));
+    uint32_t * next_bright = (uint32_t *)llrp_step_malloc(pixel_count * sizeof(uint32_t));
+    uint32_t * next_fullres = (uint32_t *)llrp_step_malloc(pixel_count * sizeof(uint32_t));
+    uint32_t * next_halfres = (uint32_t *)llrp_step_malloc(pixel_count * sizeof(uint32_t));
+    uint32_t * next_fullres_smooth = (uint32_t *)llrp_step_malloc(pixel_count * sizeof(uint32_t));
+    uint32_t * next_halfres_smooth = (uint32_t *)llrp_step_malloc(pixel_count * sizeof(uint32_t));
+    uint16_t * next_overexposed = (uint16_t *)llrp_step_malloc(pixel_count * sizeof(uint16_t));
+    uint16_t * next_alias_map = (uint16_t *)llrp_step_malloc(pixel_count * sizeof(uint16_t));
+    uint16_t * next_over_aux = (uint16_t *)llrp_step_malloc(pixel_count * sizeof(uint16_t));
 
     if (!next_raw
         || !next_dark
@@ -1697,9 +1740,9 @@ int diso_get_preview(uint16_t * image_data, uint16_t width, uint16_t height, int
     }
     else
     {
-        data_x = (int *)malloc(data_size * sizeof(data_x[0]));
-        data_y = (int *)malloc(data_size * sizeof(data_y[0]));
-        data_w = (double *)malloc(data_size * sizeof(data_w[0]));
+        data_x = (int *)llrp_step_malloc(data_size * sizeof(data_x[0]));
+        data_y = (int *)llrp_step_malloc(data_size * sizeof(data_y[0]));
+        data_w = (double *)llrp_step_malloc(data_size * sizeof(data_w[0]));
     }
 
     if (!data_x || !data_y || !data_w)
@@ -4448,8 +4491,8 @@ static inline int dualiso_output_dc_mesh_balance(struct raw_info raw_info,
     const int edge_limit = EV_RESOLUTION * 2;
     const int max_row_correction = (EV_RESOLUTION * 3) / 4;
     const int max_col_correction = EV_RESOLUTION / 2;
-    int * row_offset = (int *)calloc((size_t)h, sizeof(int));
-    int * col_offset = (int *)calloc((size_t)w, sizeof(int));
+    int * row_offset = (int *)llrp_step_calloc((size_t)h, sizeof(int));
+    int * col_offset = (int *)llrp_step_calloc((size_t)w, sizeof(int));
 
     if (!row_offset || !col_offset)
     {
@@ -5319,7 +5362,7 @@ static int dualiso_chroma_smooth_2x2_fast_u32(int w,
     }
     else
     {
-        rings = (int *)malloc(thread_ints * (size_t)max_threads * sizeof(int));
+        rings = (int *)llrp_step_malloc(thread_ints * (size_t)max_threads * sizeof(int));
         rings_owned = 1;
     }
     if (!rings)

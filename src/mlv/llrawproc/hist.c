@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "hist.h"
+#include "step_alloc.h"
 
 #define MIN(a,b) (((a)<(b))?(a):(b))
 
@@ -32,7 +33,7 @@
  */
 struct histogram * hist_create(uint16_t white)
 {
-    struct histogram * hist = (struct histogram *)malloc(sizeof(struct histogram));
+    struct histogram * hist = (struct histogram *)llrp_step_malloc(sizeof(struct histogram));
     if(hist != NULL)
     {
         hist->bin_capacity = 0;
@@ -49,7 +50,7 @@ int hist_reset(struct histogram * hist, uint16_t white)
     if(hist == NULL) return 0;
     if(required > hist->bin_capacity)
     {
-        uint16_t * next = (uint16_t *)realloc(hist->data, (size_t)required * sizeof(uint16_t));
+        uint16_t * next = (uint16_t *)llrp_step_realloc(hist->data, (size_t)required * sizeof(uint16_t));
         if(next == NULL) return 0;
         hist->data = next;
         hist->bin_capacity = required;

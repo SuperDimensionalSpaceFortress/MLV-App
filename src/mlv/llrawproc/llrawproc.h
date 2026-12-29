@@ -83,8 +83,8 @@ typedef struct
     int dual_iso_outcome;           /* llrpDualIsoOutcome_t */
 } llrpLastRunResult_t;
 /* Returns 0, and *result is not to be used, when the last run did not finish `video`'s frame: no levels although the raw
- * corrections are on, a dark frame selected and not subtracted, or a Dual ISO reconstruction that failed. Reset the output
- * levels before the run, or an older run's levels answer. */
+ * corrections are on, a dark frame selected and not subtracted, a Dual ISO reconstruction that failed, or a correction that
+ * did not get its memory (step_alloc.h). Reset the output levels before the run, or an older run's levels answer. */
 int llrpGetLastRunResultForCurrentThread(const mlvObject_t * video, llrpLastRunResult_t * result);
 /* For a frame that is copied and not run again: the getters above, and llrpGetLastDualIsoOutcome(), answer as they did right
  * after that frame's own run. Its stage timings read as none, because no run took place. */
