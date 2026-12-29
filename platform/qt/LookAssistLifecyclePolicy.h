@@ -1034,6 +1034,15 @@ inline bool shouldCopyClipLocalBaselineOnPaste( const void *targetReceipt,
         || ( clipboardReceipt != nullptr && targetReceipt == clipboardReceipt );
 }
 
+/*! True when the session icon of a finished thumbnail job may still be painted. `made` is the job's own copy of the clip's
+ *  receipt, `current` the receipt the clip has now. */
+template<class Receipt>
+inline bool keepThumbnailResult( const Receipt &made, Receipt &current )
+{
+    (void)made;
+    return !current.lookAssistGradeLanded();
+}
+
 /*! RAII depth counter marking programmatic Look Assist / initialization slider
  *  updates so valueChanged slots do not mistake internal writes for user edits. */
 struct ProgrammaticSliderScope

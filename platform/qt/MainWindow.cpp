@@ -26787,7 +26787,7 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                 if( !targetClip || !targetClip->getReceipt() || targetRow < 0 ) return;
                 ReceiptSettings *targetReceipt = targetClip->getReceipt();
                 m_preGradedThumbnailClips.insert( result.clipPtrKey );
-                if( targetReceipt->lookAssistGradeLanded() ) return;
+                if( !look_assist_lifecycle::keepThumbnailResult( result.gradedReceipt, *targetReceipt ) ) return;
 
                 const double hStretch = ( result.hStretch > 0.0 ) ? result.hStretch : 1.0;
                 const double vStretch = ( result.vStretch > 0.0 ) ? result.vStretch : 1.0;

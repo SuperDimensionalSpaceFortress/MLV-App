@@ -206,6 +206,9 @@ public:
     void setExportSnapshot( bool on )         {m_isExportSnapshot = on;}
     void setLookAssistGradeLanded( bool landed ){m_lookAssistGradeLanded = landed; if( landed ) m_lookAssistRegradePending = false;}
     void setLookAssistRegradePending( bool on ){m_lookAssistRegradePending = on;}
+    // Every graded session icon that is still being made from this receipt is out of date from now on.
+    void retireLookThumbnails( void )         {}
+    quint64 lookThumbnailSerial( void ) const {return m_lookThumbnailSerial;}
 
     bool wasNeverLoaded( void ){return m_neverLoaded;}
 
@@ -489,6 +492,7 @@ private:
     bool m_isExportSnapshot;
     bool m_lookAssistGradeLanded;
     bool m_lookAssistRegradePending = false;   // a click asked for a grade that has not landed; never saved
+    quint64 m_lookThumbnailSerial = 0;         // a copy carries it, so a job's receipt tells whether its icon is still wanted; never saved
 };
 
 #endif // RECEIPTSETTINGS_H
