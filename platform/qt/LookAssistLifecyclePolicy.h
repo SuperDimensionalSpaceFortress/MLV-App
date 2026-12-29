@@ -584,6 +584,21 @@ inline bool keepsEditedGrade( Receipt &r )
     return r.lookAssistEnabled() && r.lookAssistBaselineValid() && r.lookAssistManualEdit() == 1;
 }
 
+// A kept grade without a curve is exported with the fixed values that the window shows. Only a clip that is still waiting for its
+// curve in the running visit gets one from the export.
+template<class Receipt>
+inline bool exportsFixedGrade( Receipt &r, bool hasCurve, bool curveStillComing )
+{
+    return keepsEditedGrade( r ) && !hasCurve && !curveStillComing;
+}
+
+// What the session file says: 0 not edited, 1 an edited grade, 2 an edit made before any grade landed.
+template<class Receipt>
+inline const char *sessionManualEdit( Receipt &r )
+{
+    return r.lookAssistManualEdit() != 1 ? "0" : r.lookAssistGradeLanded() ? "1" : "2";
+}
+
 // A baseline temperature of 0 or less has not been resolved yet, so temperature and tint say nothing.
 template<class Receipt>
 inline bool differsFromBaseline( Receipt &r )

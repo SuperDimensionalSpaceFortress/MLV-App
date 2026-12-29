@@ -11972,7 +11972,7 @@ look_assist_lifecycle::AutomatedLook MainWindow::automatedLookState()
     auto *receipt = ACTIVE_RECEIPT;
     look.enabled = receipt->lookAssistEnabled() && !export_receipt::isLookAssistDisabledByEnv();
     if( !look.enabled ) return look;
-    look.gradeLanded = receipt->lookAssistGradeLanded();
+    look.gradeLanded = receipt->lookAssistGradeLanded() || m_keptEditedGradeReceipt == receipt;
     look.busy = m_lookAssistPump.sessionOpen()
         || ( m_cutInLookPending && m_cutInLookPending == m_lookAssistDeferredGeneration )
         || m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0
@@ -19303,7 +19303,7 @@ void MainWindow::saveSession(QString fileName)
         writeXmlElementsToFile( &xmlWriter, &saved );
         // Only here: the shared writer also makes the .marxml export and the grade that a sample is bound to.
         if( saved.lookAssistEnabled() && saved.lookAssistBaselineValid() )
-            xmlWriter.writeTextElement( "lookAssistManualEdit", saved.lookAssistManualEdit() == 1 ? "1" : "0" );
+            xmlWriter.writeTextElement( "lookAssistManualEdit", look_assist_lifecycle::sessionManualEdit( saved ) );
         xmlWriter.writeEndElement();
     }
     xmlWriter.writeEndElement();
@@ -19475,6 +19475,7 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
     receipt->setCamMatrixUsed( 0 );
     receipt->setLookAssistGradeLanded( false );
     receipt->setLookAssistManualEdit( -1 );
+    bool editedBeforeGrade = false;
     receipt->setLookAssistFlavor( QString() );
     receipt->setLookAssistDynamic( false );
     receipt->setLookAssistKeyframes( QString() );
@@ -19931,9 +19932,11 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
             receipt->setLookAssistKeyframes( lookassist::canonicalizeLookAssistKeyframes( Rxml->readElementText() ) );
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistManualEdit" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "lookAssistManualEdit" ) )
         {
-            receipt->setLookAssistManualEdit( Rxml->readElementText() == QString( "1" ) ? 1 : 0 );
+            const QString edited = Rxml->readElementText();
+            editedBeforeGrade = edited == QString( "2" );
+            receipt->setLookAssistManualEdit( editedBeforeGrade || edited == QString( "1" ) ? 1 : 0 );
             Rxml->readNext();
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistBaselineValid" ) )
@@ -20172,6 +20175,7 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
     // Leave absent <lookAssistFlavor> empty so effectiveSelectorFlavorForLoadedReceipt decides Classic (graded receipts)
     // vs user's active selector / env override (legacy ungraded Default Receipts).
     receipt->setLookAssistGradeLanded( receipt->lookAssistEnabled() && receipt->lookAssistBaselineValid() );
+    if( editedBeforeGrade ) receipt->setLookAssistGradeLanded( false );
 }
 
 QByteArray MainWindow::lookAssistSamplerReceiptXml( ReceiptSettings receipt )
@@ -21492,8 +21496,8 @@ void MainWindow::restoreLookAssistBaselineGradationCurve( ReceiptSettings *recei
     ui->labelCurves->setConfiguration( curve );
 }
 
-// The sliders already show the receipt's edited grade: record it as the grade that landed, without changing a control. The baseline
-// stays on the receipt, so switching Look Assist off still goes back to it.
+// The sliders already show the receipt's edited grade, so no control changes. The baseline stays on the receipt: switching Look
+// Assist off goes back to it, but only from a grade that landed. An edit made before that has no look under it.
 void MainWindow::keepEditedLookGrade( ReceiptSettings *receipt )
 {
     m_keptEditedGradeReceipt = receipt;
@@ -21501,8 +21505,8 @@ void MainWindow::keepEditedLookGrade( ReceiptSettings *receipt )
     const QString named = receipt->lookAssistFlavor();
     const QString flavor = named.isEmpty() ? lookAssistFlavorName( currentLookAssistFlavor() ) : named;
     labelFollowsActiveSliders( receipt );
-    m_lookAssistFlavorOutcome.landed( receipt, flavor, false );
-    receipt->setLookAssistGradeLanded( true );
+    if( receipt->lookAssistGradeLanded() ) m_lookAssistFlavorOutcome.landed( receipt, flavor, false );
+    else m_lookAssistFlavorOutcome.baselineRestored( receipt );
     m_lookAssistApplied.markApplied( receipt );
     updateLookLabel();
     syncLookAssistDerivedUiToReceipt( receipt );
@@ -26647,6 +26651,10 @@ bool MainWindow::addClipToExportQueue(int row, QString fileName)
             rowReceipt->lookAssistKeyframes(),
             safetyFallbackLanded );
         export_receipt::copyLookAssistAndRawLevelsForExport( receipt, rowReceipt, freezeLookAssist );
+        if( look_assist_lifecycle::exportsFixedGrade(
+                *rowReceipt, !lookassist::canonicalizeLookAssistKeyframes( rowReceipt->lookAssistKeyframes() ).isEmpty(),
+                rowReceipt == ACTIVE_RECEIPT && m_keptEditedGradeReceipt != rowReceipt ) )
+            receipt->setLookAssistDynamic( false );
         if( !freezeLookAssist
          && rowReceipt == ACTIVE_RECEIPT
          && rowReceipt->lookAssistEnabled()

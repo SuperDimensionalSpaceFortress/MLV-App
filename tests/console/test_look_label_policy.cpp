@@ -1161,7 +1161,7 @@ TEST(LookLabelWiring, A1r17bEveryGradeOfTheActiveSlidersMovesTheKeyFirst)
     // A kept grade: the key moves right before its landing too.
     const QString keep = functionBody(mw, QStringLiteral("void MainWindow::keepEditedLookGrade( ReceiptSettings *receipt )"));
     ASSERT_TRUE(keep.contains(QStringLiteral(
-        "labelFollowsActiveSliders( receipt );\n    m_lookAssistFlavorOutcome.landed( receipt, flavor, false );")));
+        "labelFollowsActiveSliders( receipt );\n    if( receipt->lookAssistGradeLanded() ) m_lookAssistFlavorOutcome.landed( receipt, flavor, false );")));
     // The definition and five calls (sync fallback, sync applied, cache hit, toggle, kept edit), nothing else.
     ASSERT_EQ(6, mw.count(QStringLiteral("labelFollowsActiveSliders(")));
 }
@@ -1430,8 +1430,8 @@ TEST(LookLabelWiring, A1r18bEveryOutcomeChangeIsFollowedByARelabel)
         }
     }
     printf("[A1r18bW] sites=%d\n", sites);
-    // 12, a kept edit, a manual Dual ISO trim, and a click on Dynamic that makes the grade again: the last two through the switch handler.
-    ASSERT_EQ(15, sites);
+    // 12, a kept edit (landed or not), a manual Dual ISO trim, and a click on Dynamic that makes the grade again: the last two through the switch handler.
+    ASSERT_EQ(16, sites);
 
     // A manual Dual ISO trim discards the old outcome before re-entering the
     // same baseline restore and relabel path used by a flavor change.
@@ -2625,8 +2625,9 @@ TEST(LookLabelWiring, ABaselineRestoredWithoutARegradeIsLabelledBaseline)
     // saves as the receipt's flavor ("classic" after a fallback must stay "classic").
     ASSERT_FALSE(body.contains(QStringLiteral("m_lookAssistFlavorOutcome.clear();")));
     // Pin count update (r11, key3 r10 L-07; was 1): setSliders and the Look Assist toggle-ON restore/capture
-    // (LookLabelWiring.L07ToggleOnRestoreIsLabelledBaseline pins the second).
-    ASSERT_EQ(2, mw.count(QStringLiteral("m_lookAssistFlavorOutcome.baselineRestored(")));
+    // (LookLabelWiring.L07ToggleOnRestoreIsLabelledBaseline pins the second), and a kept edit that no grade landed under
+    // (LookAssistScene.TheWindowAsksWhetherAGradeWasEdited pins the third).
+    ASSERT_EQ(3, mw.count(QStringLiteral("m_lookAssistFlavorOutcome.baselineRestored(")));
     // Pin count update (was ASSERT_EQ(2, count("m_lookLabelBaselineReceipt = "))): the member and both of its writes (the
     // setSliders mark and the begin() reset) are gone; the mark lives in the outcome, so no landing site can forget it.
     ASSERT_EQ(0, mw.count(QStringLiteral("m_lookLabelBaselineReceipt")));
