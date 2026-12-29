@@ -18,6 +18,7 @@
 
 #ifdef Q_OS_WIN
 #include "AutomationSettings.h"
+#include "DetachedThread.h"
 #include "DynamicLookAssistSource.h"
 
 #include <QDir>
@@ -35,6 +36,8 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 #ifndef NOMINMAX
@@ -666,7 +669,9 @@ private:
         return true;
     }
 
-    // The lines about the class of one launch.
+    /* The lines about the class of one launch, each with its time. They are only kept while the child is there. When it has ended, on
+     * every way out, they are written on a thread that nothing waits for: a stderr that nobody reads must not hold up the request, a
+     * limit, a cancel or the end of the sampler. A player that ends before they are written leaves none. */
     struct PriorityLog
     {
         const QString launch;
@@ -676,10 +681,26 @@ private:
         PriorityLog(const PriorityLog &) = delete;
         PriorityLog &operator=(const PriorityLog &) = delete;
 
-        void add(const QByteArray &line)
+        void add(const QByteArray &line) { lines.push_back(line); }
+
+        ~PriorityLog()
         {
-            lines.push_back(line);
-            tell(launch, line);
+            if (lines.empty()) return;
+            std::thread *writer = nullptr;
+            ++logsUnderWay();
+            try
+            {
+                writer = new std::thread([launch = launch, lines = std::move(lines)] {
+                    for (const QByteArray &line : lines) tell(launch, line);
+                    --logsUnderWay();
+                });
+            }
+            catch (const std::system_error &)   // no thread, no lines
+            {
+                --logsUnderWay();
+                return;
+            }
+            (void)detachOrKeep(writer);
         }
     };
 
@@ -694,7 +715,7 @@ private:
     public:
         // Directly after the launch, while QProcess holds the child, so that the pid is no other process's.
         ChildPriority(PriorityLog &log, qint64 pid, const Options &options)
-            : m_log(log), m_playing(options.playing), m_set(options.setPriorityClass)
+            : m_log(log), m_playing(options.playing), m_set(options.setPriorityClass ? options.setPriorityClass : SetPriorityClass)
         {
             if (!m_playing) return;
             m_process = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, DWORD(pid));
@@ -706,7 +727,8 @@ private:
         ChildPriority &operator=(const ChildPriority &) = delete;
         ~ChildPriority() { if (m_process) CloseHandle(m_process); }
 
-        // now: ms since the launch. Asked again and again; it calls Windows only when the class has to change.
+        // now: ms since the launch, and the time that the line gives: when the change was decided. Asked again and again; it calls
+        // Windows only when the class has to change.
         void apply(qint64 now, const DynamicLookAssistSilence &silence)
         {
             if (!m_ownName) return;
@@ -729,9 +751,11 @@ private:
             told = true;
         }
 
-        // What a wait brought: the samples that were read by now.
+        /* What a wait brought: the samples that were read by now. The silence up to now comes first, so that a sample does not hide
+         * that half of the limit had passed. The child then has its own class until the next look lets it give way again. */
         void afterWait(qint64 now, DynamicLookAssistSilence &silence, quint32 records)
         {
+            apply(now, silence);
             silence.seen(now, records);
         }
 
@@ -839,7 +863,7 @@ private:
         auto process = std::make_unique<QProcess>();
         QProcess &child = *process;
         JobObject jobObject;
-        PriorityLog log(launch);
+        PriorityLog log(launch);   // before the teardown, so that its lines are written when the child has ended
         const Teardown teardown{jobObject, process};
         child.setProcessEnvironment(env);
         child.setWorkingDirectory(settingsPath);
