@@ -745,6 +745,29 @@ pwsh -NoProfile -File tools\profiling\dual-venue\Invoke-VenueStageNightly.ps1 [-
   (`.claude-state\hub-autopilot\disk-floor.ps1`, `host-commit-gate.ps1`): exit 3 with the gate's own text, and a missing gate is
   `GATE_UNAVAILABLE`. It bounds every child by `-MaxTotalSec`. The typed exit table is in the script header.
 
+## The staged-build check over ssh (VENUE-PLAN-CHECK-HASH-WAITER-REDESIGN-1)
+
+A venue whose `venues.json` `stagedBuildCheck.route` is `ssh` hashes the staged build on the venue in one bounded, read-only call
+(`venue-staged-build-remote.ps1`); the hub compares the digests. A check that cannot be made is a refusal, never a share read.
+The call writes no `known_hosts` (`StrictHostKeyChecking=yes`): a host whose key is not known is refused (`BUILD_CHECK_NO_ANSWER kind=exit`) until an operator has added the key.
+Its command line also switches off, whatever the user's ssh configuration says: local and known-hosts commands, DNS and localhost key trust, jump hosts and proxies, shared
+connections and forwarding. The configuration is still read, because the plain host name takes its address, user and key file from it. Two things stay with it:
+
+- A `Match exec` line in that configuration runs while it is read.
+- That configuration still names the known-hosts files.
+
+An answer in which any object names the same member twice (escapes read, letter case ignored) is refused as `BUILD_CHECK_NO_ANSWER kind=unparsable`: the parser would keep the last value and drop
+the first without a word. On this route a lease record that does so makes the busy test unknown, and a build manifest that does so is `ATTRCUDA_BUILD_MANIFEST_UNPARSEABLE`.
+
+A job marker in the venue's `running\` that is never cleared (locked, malformed, or a tmp name the agent does not reconcile) keeps every check `VENUE_BUSY`, as it keeps the quiet
+gate busy. The refusal names the file; no age clears it, so an operator removes it after proving that no job runs.
+Accepted limits:
+
+- A file replaced after its own hash, inside one call, is not seen by that call. The claim guard and the leg's own job hash the build again before it runs.
+- A link, or a name that differs only in case, passes when the bytes are the pinned bytes. The check is about bytes; the leg opens the same path.
+- The test of the remote time limit needs sparse files. On a volume without them it fails with a clear text and removes its file, never a false pass.
+- The kill of a local ssh does not prove that every process of its tree, or the remote script, ended. A refusal whose kill is not proven says the tree may still run.
+
 ## The display-path block (`venue.displayPath`, VENUE-LEG-DISPLAY-PATH-RECEIPT-NARROW-2)
 
 Why it exists: two legs on one venue with a byte-identical exe, clip and spec can still differ, and a receipt that does not say which video
