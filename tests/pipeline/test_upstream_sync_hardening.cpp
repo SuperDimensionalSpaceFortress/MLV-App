@@ -45,6 +45,7 @@ extern "C" {
 #include <random>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -1756,6 +1757,76 @@ TEST(UpstreamSyncHardening, SoundStartsWithItsFrameWhenALostFrameHasTheSameTime)
     ASSERT_EQ(0, wrong);
 }
 
+/* Round r9: a first sound before the empty file with a time of its own starts where that time puts it, also when the frame next
+ * to it shares its time with a lost frame. Only a sound with exactly the shared time goes by frames. One frame is 1920 samples. */
+TEST(UpstreamSyncHardening, FirstSoundWithATimeOfItsOwnGoesByThatTimeNextToASharedOne)
+{
+    struct Start { int16_t value; int sample; int samples; };
+    struct Row { const char * name; std::vector<std::vector<SoundPart>> files; std::string index; std::vector<Start> starts; };
+    const auto lateHole = [](uint64_t soundTime) {
+        return std::vector<SoundPart>{ { 0, 2000, {} }, { 4, 162000, {}, true, true }, { 1, 100000, {} },
+                                       { 1, soundTime, soundOf(2000, 1920), false } };
+    };
+    const auto lostStart = [](uint64_t soundTime) {
+        return std::vector<SoundPart>{ { 3, 122000, {}, true, true }, { 1, 1000, {} }, { 1, soundTime, soundOf(2000, 1920), false } };
+    };
+    const QByteArray c = soundOf(3000, 1920);
+    const std::string lateIndex = "0@2000 1@100000 2@100000 3@122000 4@162000 ";
+    const std::string startIndex = "0@1000 1@1000 2@82000 3@122000 ";
+    const std::vector<Row> rows = {
+        { "11 ms after a shared time", { lateHole(111000), {} }, lateIndex, { { 2000, 5232, 1920 } } },
+        { "1 ms before a shared time at the start", { lostStart(0), {} }, startIndex, { { 2000, 0, 1872 } } },
+        { "1 us before a shared time", { lateHole(99999), {} }, lateIndex, { { 2000, 4703, 1920 } } },
+        { "at a shared time", { lateHole(100000), {} }, lateIndex, { { 2000, 1920, 1920 } } },
+        { "1 us after a shared time", { lateHole(100001), {} }, lateIndex, { { 2000, 4704, 1920 } } },
+        { "1 ms after a shared time at the start", { lostStart(2000), {} }, startIndex, { { 2000, 48, 1920 } } },
+        /* the sound behind the empty file still starts with its frame */
+        { "11 ms after a shared time, more sound behind the empty file", { lateHole(111000), {}, { { 6, 242000, c } } },
+          lateIndex + "5@202000 6@242000 ", { { 2000, 5232, 1920 }, { 3000, 11520, 1920 } } },
+        { "1 ms before a shared time at the start, more sound behind the empty file", { lostStart(0), {}, { { 5, 202000, c } } },
+          startIndex + "4@162000 5@202000 ", { { 2000, 0, 1872 }, { 3000, 9600, 1920 } } } };
+    /* the first sample with the value, and how many follow it */
+    const auto runOf = [](const QByteArray & sound, int16_t value) {
+        std::vector<int16_t> samples(static_cast<std::size_t>(sound.size()) / sizeof(int16_t));
+        std::memcpy(samples.data(), sound.constData(), samples.size() * sizeof(int16_t));
+        const auto from = std::find(samples.begin(), samples.end(), value);
+        const auto to = std::find_if(from, samples.end(), [value](int16_t sample) { return sample != value; });
+        return std::make_pair(from == samples.end() ? -1 : static_cast<int>(from - samples.begin()), static_cast<int>(to - from));
+    };
+    int wrong = 0;
+    for (const Row & row : rows)
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        ASSERT_TRUE(writeSoundFiles(dir, kMono16, row.files));
+        SyntheticClip clip(sequenceFilePath(dir, kMainFile), MLV_OPEN_FULL);
+        ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), clip.err());
+        std::string index;
+        for (uint64_t f = 0; f < clip.video()->frames; ++f)
+            index += std::to_string(clip.video()->video_index[f].frame_number) + "@"
+                + std::to_string(clip.video()->video_index[f].frame_time) + " ";
+        ASSERT_EQ(row.index, index);
+        const QByteArray sound = loadedSound(clip);
+        const QByteArray whole = exportedSound(clip, dir, 1);
+        for (const Start & start : row.starts)
+        {
+            const auto played = runOf(sound, start.value);
+            const auto exported = runOf(whole, start.value);
+            /* a WAV file that is cut in at the frame under which the sound starts */
+            const int frame = start.sample / 1920;
+            const auto cut = runOf(exportedSound(clip, dir, static_cast<uint32_t>(frame) + 1u), start.value);
+            const auto expected = std::make_pair(start.sample, start.samples);
+            if (played == expected && exported == expected
+                && cut == std::make_pair(start.sample - frame * 1920, start.samples)) continue;
+            ++wrong;
+            std::fprintf(stderr, "%s: %d samples from sample %d, in the WAV file %d from %d, in the cut WAV file %d from %d, expected %d from %d\n",
+                         row.name, played.second, played.first, exported.second, exported.first, cut.second, cut.first, start.samples,
+                         start.sample);
+        }
+    }
+    ASSERT_EQ(0, wrong);
+}
+
 /* Two frames that are both there have one time. With no empty file the blocks follow each other, as on the merge base, and an
  * empty last file changes nothing. Behind an empty file the sound starts with the second of the two, as in round r7. */
 TEST(UpstreamSyncHardening, SoundOfTwoFramesWithOneTimeStaysAsItWas)
@@ -1795,11 +1866,17 @@ TEST(UpstreamSyncHardening, GeneratedDamagedClipsMakeOnlyThePlaceholdersThatThey
     std::mt19937 random(65536u);
     std::mt19937 clock(1206u);   /* the times have their own numbers, so the clips stay as they were */
     std::mt19937 noise(8u);      /* so does the sound of round r8 */
+    std::mt19937 stray(9u);      /* and the sound with a time of its own of round r9 */
     const int kFrameSamples = 320;   /* 8 bit, 8000 Hz: a clip can have more than 65536 frames */
     const QByteArray kSounds[2] = { QByteArray(kFrameSamples, '\x11'), QByteArray(kFrameSamples, '\x22') };
     int sounds_checked = 0;
     int sounds_shared = 0;     /* of these: at a time that a lost frame has too */
     int sounds_by_time = 0;
+    int sounds_past_the_end = 0;   /* of these: they start behind the last frame, so none of them is usable */
+    int wrong_by_time = 0;
+    int strays = 0;                /* sounds with a time of their own */
+    int strays_past_the_end = 0;
+    int wrong_strays = 0;
     int sounds_pushed = 0;
     int wrong_sound = 0;
     int wrong_index = 0;
@@ -1959,6 +2036,7 @@ TEST(UpstreamSyncHardening, GeneratedDamagedClipsMakeOnlyThePlaceholdersThatThey
             return after_lost != found.begin() && std::prev(after_lost)->first >= from && std::prev(after_lost)->second >= frame.time;
         };
         const DiskFrame * sounding[2] = { nullptr, nullptr };
+        std::vector<const DiskFrame *> early;   /* the frames before the empty file from which one is taken */
         for (const bool behind : { false, true })
         {
             std::vector<const DiskFrame *> all;
@@ -1971,7 +2049,27 @@ TEST(UpstreamSyncHardening, GeneratedDamagedClipsMakeOnlyThePlaceholdersThatThey
                 }
             const auto & from = chosen.empty() ? all : chosen;
             if (!from.empty() && noise() % 8u) sounding[behind ? 1 : 0] = from[noise() % from.size()];
+            if (!behind) early = from;
         }
+
+        /* Round r9: where a first sound before the empty file starts that goes by its time, in whole numbers. The clip starts with
+         * its earliest frame; a lost start is not later than the first frame that is there. One sample is 125 us. */
+        uint64_t clip_start = UINT64_MAX;
+        for (const auto & frame : held) clip_start = std::min(clip_start, frame.second);
+        for (const uint32_t n : holes.front().numbers)
+            if (found.count(n)) clip_start = std::min(clip_start, found.at(n));
+        struct Heard { bool ok; int start; int samples; };   /* samples = 0: the sound lies behind the last frame */
+        const auto heard_by_time = [&](const QByteArray & sound, uint64_t time) {
+            const uint64_t start = time > clip_start ? (time - clip_start) / 125u : 0u;
+            const int cut = time < clip_start ? static_cast<int>((clip_start - time) / 125u) : 0;
+            const uint64_t end = expected.size() * static_cast<uint64_t>(kFrameSamples) + 1u;   /* a clip ends with one more sample */
+            const int samples = start < end ? static_cast<int>(std::min<uint64_t>(static_cast<uint64_t>(kFrameSamples - cut), end - start)) : 0;
+            const char value = kSounds[0][0];
+            const bool ok = sound.count(value) == samples
+                && (samples == 0 || (sound.indexOf(value) == static_cast<qsizetype>(start)
+                                     && sound.mid(static_cast<qsizetype>(start), samples) == kSounds[0].left(samples)));
+            return Heard{ ok, static_cast<int>(std::min<uint64_t>(start, end)), samples };
+        };
 
         QTemporaryDir dir;
         ASSERT_TRUE(dir.isValid());
@@ -2014,8 +2112,18 @@ TEST(UpstreamSyncHardening, GeneratedDamagedClipsMakeOnlyThePlaceholdersThatThey
             const int start = places[frame.number] * kFrameSamples;
             const bool shared = shares_time(frame);
             const bool first = sound_end == 0.0;
-            const double by_time = static_cast<double>(frame.time - clip.video()->video_index[0].frame_time) * 8000.0 / 1000000.0;
-            if (first && s == 0 && !shared && start > 0) { ++sounds_by_time; sound_end = by_time + kFrameSamples; continue; }
+            if (first && s == 0 && !shared && start > 0)
+            {
+                ++sounds_by_time;
+                sound_end = static_cast<double>(frame.time - clip_start) / 125.0 + kFrameSamples;
+                const Heard heard = heard_by_time(sound, frame.time);
+                sounds_past_the_end += heard.samples == 0 ? 1 : 0;
+                if (heard.ok) continue;
+                ++wrong_by_time;
+                std::fprintf(stderr, "round %d: the sound of frame %u starts at sample %d and not by its time at %d (%d samples)\n", round,
+                             frame.number, static_cast<int>(sound.indexOf(kSounds[0][0])), heard.start, heard.samples);
+                continue;
+            }
             if (static_cast<double>(start) < sound_end - 1.0) { ++sounds_pushed; sound_end += kFrameSamples; continue; }
             sound_end = static_cast<double>(start) + kFrameSamples;
             ++sounds_checked;
@@ -2024,6 +2132,43 @@ TEST(UpstreamSyncHardening, GeneratedDamagedClipsMakeOnlyThePlaceholdersThatThey
             ++wrong_sound;
             std::fprintf(stderr, "round %d: the sound of frame %u at place %d starts at sample %d and not at %d%s\n", round, frame.number,
                          places[frame.number], static_cast<int>(sound.indexOf(kSounds[s])), start, shared ? ", shared time" : "");
+        }
+
+        /* Round r9: the same clip with one sound, up to 30 ms off a frame before the empty file and never at the time of a frame that
+         * is there. It goes by its own time, whatever the frames next to it share. */
+        if (!early.empty())
+        {
+            const DiskFrame * beside = early[stray() % early.size()];
+            const uint64_t off = 1u + stray() % 30000u;
+            uint64_t time = stray() % 2u ? beside->time + off : beside->time > off ? beside->time - off : 0u;
+            while (std::any_of(held.begin(), held.end(), [time](const auto & frame) { return frame.second == time; })) ++time;
+            std::vector<std::vector<SoundPart>> stray_parts(files.size());
+            for (std::size_t file = 0; file < files.size(); ++file)
+            {
+                for (const DiskFrame & frame : files[file])
+                {
+                    stray_parts[file].push_back({ frame.number, frame.time, {}, true, frame.damaged });
+                    if (&frame == beside) stray_parts[file].push_back({ frame.number, time, kSounds[0], false });
+                }
+                if (retag && file == last_file) stray_parts[file].push_back({ retag, retag_time, {}, true, false, true });
+            }
+            QTemporaryDir stray_dir;
+            ASSERT_TRUE(stray_dir.isValid());
+            ASSERT_TRUE(writeSoundFiles(stray_dir, { 1, 8, 8000 }, stray_parts));
+            SyntheticClip stray_clip(sequenceFilePath(stray_dir, kMainFile), MLV_OPEN_FULL);
+            ASSERT_EQ(static_cast<int>(MLV_ERR_NONE), stray_clip.err());
+            ASSERT_TRUE(indexedNumbers(stray_clip) == actual);   /* the sound changes no frame */
+            const QByteArray stray_sound = loadedSound(stray_clip);
+            const Heard heard = heard_by_time(stray_sound, time);
+            ++strays;
+            strays_past_the_end += heard.samples == 0 ? 1 : 0;
+            if (!heard.ok)
+            {
+                ++wrong_strays;
+                std::fprintf(stderr, "round %d: the sound at %s next to frame %u at %s starts at sample %d and not at %d (%d samples)\n",
+                             round, std::to_string(time).c_str(), beside->number, std::to_string(beside->time).c_str(),
+                             static_cast<int>(stray_sound.indexOf(kSounds[0][0])), heard.start, heard.samples);
+            }
         }
         const int wanted = static_cast<int>(expected.size() - held.size());
         const std::vector<uint32_t> in_order(expected.begin(), expected.end());
@@ -2068,6 +2213,8 @@ TEST(UpstreamSyncHardening, GeneratedDamagedClipsMakeOnlyThePlaceholdersThatThey
     std::fprintf(stderr, "wrong index: %d, wrong count made: %d, clips with a wrong time: %d\n", wrong_index, wrong_made, wrong_times);
     std::fprintf(stderr, "sounds checked: %d, at a shared time: %d, by time: %d, pushed: %d, wrong: %d\n", sounds_checked, sounds_shared,
                  sounds_by_time, sounds_pushed, wrong_sound);
+    std::fprintf(stderr, "by time: %d, behind the last frame: %d, wrong: %d; sounds with a time of their own: %d, behind the last frame: %d, wrong: %d\n",
+                 sounds_by_time, sounds_past_the_end, wrong_by_time, strays, strays_past_the_end, wrong_strays);
     ASSERT_TRUE(with_runs > 16);
     ASSERT_TRUE(left_out > 4);
     ASSERT_TRUE(in_frame_order > 16);
@@ -2079,6 +2226,10 @@ TEST(UpstreamSyncHardening, GeneratedDamagedClipsMakeOnlyThePlaceholdersThatThey
     ASSERT_TRUE(sounds_checked > 60);
     ASSERT_TRUE(sounds_shared > 16);
     ASSERT_EQ(0, wrong_sound);
+    ASSERT_TRUE(sounds_by_time - sounds_past_the_end > 16);
+    ASSERT_EQ(0, wrong_by_time);
+    ASSERT_TRUE(strays - strays_past_the_end > 60);
+    ASSERT_EQ(0, wrong_strays);
 }
 
 /* Round r3, point 5: no memory for the sort. The object still knows every file, so freeing it closes the last one too. */
