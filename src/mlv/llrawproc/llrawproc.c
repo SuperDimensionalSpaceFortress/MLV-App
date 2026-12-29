@@ -7395,9 +7395,9 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
             }
             diso1 = iso1;
             diso2 = iso2;
-            fprintf(stderr, "[AUTO-DISO] rescued %s Dual-ISO frame=%d ratio=%.2f consistency=%.2f iso=%d/%d mode=%d\n",
+            fprintf(stderr, "[AUTO-DISO] rescued %s Dual-ISO ratio=%.2f consistency=%.2f iso=%d/%d mode=%d\n",
                     has_diso_stops ? "dualMode=0" : "unlabeled",
-                    (int)frame_index, auto_diso_ratio, auto_diso_cons, diso1, diso2, dual_iso_mode);
+                    auto_diso_ratio, auto_diso_cons, diso1, diso2, dual_iso_mode);
         }
     }
 
