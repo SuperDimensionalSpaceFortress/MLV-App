@@ -1308,10 +1308,19 @@ def _live_row(tmp_path, monkeypatch, stop_at=None, **driver):
     test_r2_A2_the_blocks_log_is_the_state_really_applied_when_the_host_is_slow(tmp_path, None)
 
 
+def _live_row_that_may_not_skip(tmp_path, monkeypatch, **driver):
+    """_live_row for a driver that has to pass or fail. A skip raised inside it would only mark the calling test skipped, which CI counts as
+    green, so a wait that skips a fault (or a row it saw) again would turn no run red."""
+    try:
+        _live_row(tmp_path, monkeypatch, **driver)
+    except pytest.skip.Exception as skipped:
+        pytest.fail(f"skipped, but this driver has to pass or fail: {skipped}")
+
+
 @pytest.mark.parametrize("second_ms,stop_at", [(299_950, None), (300_000, None), (300_010, 299_990)])
 def test_a_second_row_seen_by_a_look_that_reaches_the_limit_is_an_observation(tmp_path, monkeypatch, second_ms, stop_at):
     # sol r8: the last case is a look that starts at 299.990 s and ends at 300.010 s with the second row
-    _live_row(tmp_path, monkeypatch, second_ms=second_ms, stop_at=stop_at)
+    _live_row_that_may_not_skip(tmp_path, monkeypatch, second_ms=second_ms, stop_at=stop_at)
 
 
 def test_a_second_row_after_the_limit_on_a_moving_feed_is_a_host_too_slow_and_not_a_failure(tmp_path, monkeypatch):
@@ -1341,7 +1350,7 @@ def test_a_child_that_stopped_polling_on_a_moving_feed_is_skipped_with_its_polls
 ])
 def test_a_driver_that_never_writes_a_second_row_still_fails(tmp_path, monkeypatch, driver, told):
     with pytest.raises(AssertionError, match=told):
-        _live_row(tmp_path, monkeypatch, **driver)
+        _live_row_that_may_not_skip(tmp_path, monkeypatch, **driver)
 
 
 def test_the_wait_for_the_second_row_fails_no_slow_driver_and_passes_no_still_feed_wherever_the_row_and_the_looks_fall(tmp_path, monkeypatch):
@@ -1376,7 +1385,7 @@ def test_the_wait_for_the_second_row_fails_no_slow_driver_and_passes_no_still_fe
 ])
 def test_a_feed_that_stopped_is_not_credited_as_moving_when_a_long_look_first_sees_it(tmp_path, monkeypatch, driver, told):
     with pytest.raises(AssertionError, match=told):
-        _live_row(tmp_path, monkeypatch, **driver)
+        _live_row_that_may_not_skip(tmp_path, monkeypatch, **driver)
 
 
 # sol r10: a look starts at 299.990 s, reads every status, and its last read returns at 300.010 s; the fault is at 300.001 s
@@ -1386,7 +1395,7 @@ def test_a_feed_that_stopped_is_not_credited_as_moving_when_a_long_look_first_se
 ])
 def test_a_fault_that_arrives_during_the_last_read_before_the_limit_is_not_skipped(tmp_path, monkeypatch, driver, told):
     with pytest.raises(AssertionError, match=told):
-        _live_row(tmp_path, monkeypatch, stop_at=299_990, last_read_to_ms=300_010, **driver)
+        _live_row_that_may_not_skip(tmp_path, monkeypatch, stop_at=299_990, last_read_to_ms=300_010, **driver)
 
 
 def test_the_age_of_the_last_poll_is_counted_from_the_read_that_first_saw_it(tmp_path, monkeypatch):
