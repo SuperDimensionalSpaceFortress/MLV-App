@@ -32,12 +32,14 @@ import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest import mock
 from pathlib import Path
@@ -131,15 +133,19 @@ def _shorten(owner, name: str, left) -> None:
     setattr(owner, name, lambda timeout: wait(min(timeout, left())))
 
 
-def _number_taken(pid: int) -> bool:
-    """True when a process has the number `pid`. Asked only of a row already reaped: whatever has it now is not the row."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except OSError:
-        return True   # one that may not be signalled
-    return True
+_LIVE_ROWS: dict = {}   # each running row's process and its job
+
+
+def _stop_live_rows() -> None:
+    """Signal every running row, so the thread that runs it can settle it. Only signals: that thread reaps and closes."""
+    for proc, job in list(_LIVE_ROWS.items()):
+        with contextlib.suppress(Exception):
+            if job is not None:
+                job.kill_and_wait(_ROW_CLEANUP_S)
+            elif os.name != "nt" and proc.returncode is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
 
 
 def _launches_outside_run(source: str) -> list[int]:
@@ -171,9 +177,9 @@ def _end_row_tree(proc: subprocess.Popen, job) -> str:
     if job is not None:
         _shorten(job, "kill_and_wait", left)
     try:
-        # A reaped row's number is free only once its group is empty: a process under it now is another one, and so may
-        # its group be, so neither is signalled. While the group has members no new process can take the number.
-        if not (os.name != "nt" and proc.returncode is not None and _number_taken(proc.pid)):
+        # A group is signalled by its number, which is the row's only until the row is reaped: after that it may be an
+        # unrelated group's, and no look at it can hold it. The time-out already says a child may still run.
+        if os.name == "nt" or proc.returncode is None:
             doctrine_outbox._kill_route_tree(proc, job)
     except Exception as error:
         problems.append(repr(error))
@@ -194,10 +200,11 @@ def _run(argv: list[str], *, timeout: float, **options) -> subprocess.CompletedP
     if os.name != "nt":
         options["start_new_session"] = True   # its own process group, so the tree can be signalled as one
     begun = time.monotonic()
-    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **options)
-    job = None
-    try:
-        job = _row_job(proc)   # inside the `try`: an interrupt while the row joins its job still ends it
+    proc = job = None
+    try:   # from the start: an interrupt once the process exists, or while it joins its job, still ends it
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **options)
+        job = _row_job(proc)
+        _LIVE_ROWS[proc] = job
         out, err = proc.communicate(timeout=max(0, timeout - (time.monotonic() - begun)))
         if time.monotonic() - begun > timeout:   # the wait can hand over a result that it saw only after the limit
             raise subprocess.TimeoutExpired(proc.args, timeout)   # then it is a time-out like any other: the tree stop runs
@@ -205,8 +212,11 @@ def _run(argv: list[str], *, timeout: float, **options) -> subprocess.CompletedP
         raise _RowTimeout(proc.args, timeout, _clean_up_limit(job), _end_row_tree(proc, job),
                           getattr(proc, "job_refused", False)) from expired
     except BaseException:
-        _end_row_tree(proc, job)
+        if proc is not None:
+            _end_row_tree(proc, job)
         raise
+    finally:
+        _LIVE_ROWS.pop(proc, None)
     if job is not None:
         job.close()
     return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
@@ -1082,7 +1092,12 @@ def _row_values(rows: list[tuple], names: list[str] | None = None) -> list:
 
 def _each_row(calls: list) -> list[tuple]:
     with ThreadPoolExecutor(max_workers=_ROW_WORKERS) as pool:
-        return list(pool.map(_settled, calls))
+        try:
+            return list(pool.map(_settled, calls))
+        except BaseException:   # an interrupt reaches only this thread: end the rows the others are waiting on
+            pool.shutdown(wait=False, cancel_futures=True)
+            _stop_live_rows()
+            raise
 
 
 def _pwsh_each(scripts: list[str], *, timeout: int = _ROW_LIMIT_S) -> list[tuple]:
@@ -1361,6 +1376,7 @@ $ErrorActionPreference = 'Stop'
 $L = 'System.Management.Automation.Language'
 $cmdlets = @('Where-Object')
 $newObjects = @('System.Collections.Generic.List[string]')
+$held = @([powershell]::Create().AddScript('(Get-Variable).Name').Invoke())   # what a session starts with
 $types = @('bool', 'char', 'decimal', 'double', 'int', 'int64', 'long', 'single', 'string', 'string[]', 'void', 'ref', 'ordered',
     'pscustomobject', 'Math', 'regex', 'StringComparison', 'Numerics.BigInteger', 'Globalization.CultureInfo',
     'Globalization.NumberStyles', 'System.Globalization.CultureInfo', 'System.Globalization.NumberStyles',
@@ -1417,7 +1433,8 @@ $reports = foreach ($path in $Gate) {
                 $isDefinition = $parent -is "$L.AssignmentStatementAst" -and $parent.Left -eq $n -and $parent.Operator -eq 'Equals' -and
                     $parent.Right -is "$L.CommandExpressionAst" -and $parent.Right.Expression -is "$L.ScriptBlockExpressionAst"
                 $isCall = $parent -is "$L.CommandAst" -and $parent.InvocationOperator -eq 'Ampersand' -and $parent.CommandElements[0] -eq $n
-                if (@('_', 'args', 'input', 'this', 'matches', 'foreach', 'switch', 'PSItem') -contains $name -or
+                # one the session already holds may refuse the assignment (a read-only one), and then keeps its value
+                if ((@('_', 'args', 'input', 'this', 'matches', 'foreach', 'switch', 'PSItem') + $held) -contains $name -or
                     -not ($isDefinition -or $isCall)) { $bad = 'a called variable used any other way' }
             }
         } elseif ($n -is "$L.CommandParameterAst") {
@@ -1658,6 +1675,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                 verdict, "if ($false) { $PSCommandPath = { $null } }; & $PSCommandPath"),
             "a called block assigned after its call": (verdict, "& $review; $review = { $false }"),
             "a trap calls a block assigned later": (verdict, "trap { & $review; continue }; $review = { $false }"),
+            "a called read-only variable": (verdict, "trap { continue }; $PID = { 1 }; & $PID"),
         })
         mutated_sources = {}
         for name, (needle, added) in mutations.items():
@@ -1971,29 +1989,78 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                     _pwsh("x", timeout=5)
                 self.assertEqual(ended, [None])
 
-    def test_a_reaped_rows_group_is_not_signalled_once_its_number_is_taken(self) -> None:
-        # adversary A2 on d9f8c283: a result seen late has been reaped, so the row's number may name another process by
-        # the time the tree stop signals it. Swept: host x reaped or not x what has the number. A group that still has
-        # members keeps the number from every new process, so it is still signalled.
-        def free(_pid, _signal):
-            raise ProcessLookupError
-
-        def taken(_pid, _signal):
-            pass
-
-        def denied(_pid, _signal):
-            raise PermissionError("access denied")
-
-        for host, returncode, probe in itertools.product(("posix", "nt"), (None, 0, -9), (free, taken, denied)):
+    def test_a_reaped_rows_group_is_never_signalled(self) -> None:
+        # adversary A2 on d9f8c283 and A3 on df5772f7: a result seen late has been reaped, so the row's number may name
+        # another group by the time it is signalled, and no look before the signal holds it. Swept: host x reaped or not.
+        for host, returncode in itertools.product(("posix", "nt"), (None, 0, 1, -9)):
             stopped = []
             proc = SimpleNamespace(pid=4242, returncode=returncode, wait=lambda timeout: 0,
                                    communicate=lambda timeout: ("", ""))
-            with self.subTest(host=host, returncode=returncode, probe=probe.__name__), \
-                    mock.patch(f"{__name__}.os", SimpleNamespace(name=host, kill=probe)), \
+            with self.subTest(host=host, returncode=returncode), \
+                    mock.patch(f"{__name__}.os", SimpleNamespace(name=host)), \
                     mock.patch.object(doctrine_outbox, "_kill_route_tree", lambda held, _job: stopped.append(held.pid)):
                 self.assertEqual(_end_row_tree(proc, None), "")
-                anothers = host == "posix" and returncode is not None and probe is not free
-                self.assertEqual(stopped, [] if anothers else [4242])
+                self.assertEqual(stopped, [] if host == "posix" and returncode is not None else [4242])
+
+    def test_a_row_interrupted_as_soon_as_its_process_exists_is_still_ended(self) -> None:
+        # adversary A2 on df5772f7: the `try` began after the process did. The interrupt lands on the first line of the
+        # launcher that runs once Popen has returned.
+        made, ended = [], []
+
+        class Popen:
+            pid, returncode = 0, None
+
+            def __init__(self, args, **_options):
+                self.args = args
+                made.append(True)
+
+        def interrupt(frame, event, _arg):
+            if frame.f_code is not _run.__code__:
+                return None
+            if event == "line" and made:
+                raise KeyboardInterrupt
+            return interrupt
+
+        before = sys.gettrace()
+        with mock.patch.object(subprocess, "Popen", Popen), mock.patch(f"{__name__}._row_job", lambda _proc: None), \
+                mock.patch(f"{__name__}._end_row_tree", lambda proc, _job: ended.append(proc.args) or ""):
+            try:
+                sys.settrace(interrupt)
+                with self.assertRaises(KeyboardInterrupt):
+                    _run(["x"], timeout=5)
+            finally:
+                sys.settrace(before)
+        self.assertEqual(ended, [["x"]])
+
+    def test_an_interrupted_batch_ends_the_rows_that_are_running(self) -> None:
+        # adversary A1 on df5772f7: the interrupt reaches the thread that waits for the batch, not the rows' threads.
+        running, stopped = threading.Event(), threading.Event()
+
+        class Popen:
+            pid, returncode = 4242, None
+
+            def __init__(self, args, **_options):
+                self.args = args
+
+            def communicate(self, input=None, timeout=None):
+                running.set()
+                stopped.wait(10)
+                return "", ""
+
+            def kill(self):
+                stopped.set()
+
+        def interrupted(_future, timeout=None):
+            running.wait(10)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(subprocess, "Popen", Popen), mock.patch(f"{__name__}._row_job", lambda _proc: None), \
+                mock.patch(f"{__name__}.os", SimpleNamespace(name="nt")), \
+                mock.patch.object(Future, "result", interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                _each_row([lambda: _pwsh("x", timeout=5)])
+        self.assertTrue(stopped.is_set(), "the running row was left to its own limit")
+        self.assertEqual(_LIVE_ROWS, {})
 
     def test_a_timed_out_row_leaves_no_process_behind(self) -> None:
         # sol r3 B1: the time-out killed only the row's own pwsh, and a child it had started lived on. Both shapes: the
@@ -2121,7 +2188,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
 
             def __init__(self, args, **_options):
                 clock.append(float(args[-1]))
-                self.args, self.returncode, self.stdout, self.stderr = args, 0, object(), object()
+                self.args, self.returncode, self.stdout, self.stderr = args, None, object(), object()   # not reaped
                 self.timed_out = False
 
             def communicate(self, input=None, timeout=None):
@@ -2160,7 +2227,6 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                                                lambda _proc: clock.append(assign) or (Job() if job else None)), \
                                     mock.patch.object(doctrine_outbox, "_kill_route_tree",
                                                       lambda _proc, held: held and held.kill_and_wait(10)), \
-                                    mock.patch(f"{__name__}._number_taken", lambda _pid: False), \
                                     mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: sum(clock))):
                                 _proc, error = _settled(lambda: _pwsh(str(start), timeout=limit))
                             inputs = (job, assign, start, end, count, limit)
@@ -2249,7 +2315,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
 
             def __init__(self, args, **_options):
                 takes, held, release = (float(part) for part in args[-1].split())
-                self.args, self.returncode, self.stdout, self.stderr = args, 0, object(), object()
+                self.args, self.returncode, self.stdout, self.stderr = args, None, object(), object()   # not reaped
                 self.left, self.release, self.stopped = max(takes, held), release, False
 
             def communicate(self, input=None, timeout=None):
@@ -2280,7 +2346,6 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         releases = [0, 0.001, 9.999, 10, 10.001, 130, float("inf")]
         with mock.patch.object(subprocess, "Popen", Popen), mock.patch.object(doctrine_outbox, "_WinJob", no_job), \
                 mock.patch.object(doctrine_outbox, "_kill_route_tree", stop), \
-                mock.patch(f"{__name__}._number_taken", lambda _pid: False), \
                 mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: sum(clock))):
             for limit in (0.001, 5, 119.999, 120):
                 for takes in seconds:
@@ -2310,7 +2375,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
             return needs[step] <= timeout
 
         class Popen:
-            pid, returncode = 4242, 0
+            pid, returncode = 4242, None
 
             def __init__(self, args, **_options):
                 self.args, self.step = args, "ends"
@@ -2322,6 +2387,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                 self.step = "drain"
                 if not ended:
                     raise subprocess.TimeoutExpired(self.args, timeout)
+                self.returncode = 0   # reaped once its output has ended
                 return "", ""
 
             def wait(self, timeout=None):
@@ -2359,7 +2425,6 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         system = SimpleNamespace(name=host, killpg=killpg or (lambda _pid, _signal: None))
         with mock.patch.object(subprocess, "Popen", Popen), mock.patch.object(subprocess, "run", taskkill), \
                 mock.patch(f"{__name__}.os", system), mock.patch.object(doctrine_outbox, "os", system), \
-                mock.patch(f"{__name__}._number_taken", lambda _pid: False), \
                 mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: now[0])), \
                 mock.patch.object(doctrine_outbox.signal, "SIGKILL", 9, create=True), \
                 mock.patch.object(doctrine_outbox, "_WinJob", Job):
@@ -2406,11 +2471,11 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
 
         with mock.patch.object(subprocess, "Popen", Popen), mock.patch.object(doctrine_outbox, "_WinJob", no_job), \
                 mock.patch.object(doctrine_outbox, "_kill_route_tree", lambda proc, _job: stopped.append(proc)), \
-                mock.patch(f"{__name__}._number_taken", lambda _pid: False), \
                 mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: clock[0])):
             _proc, error = _settled(lambda: _pwsh("x", timeout=5))
         self.assertIsInstance(error, subprocess.TimeoutExpired, error)
-        self.assertEqual((len(stopped), error.job_refused), (1, os.name == "nt"))
+        # A late result has been reaped: on POSIX its number is no longer its own, so nothing is signalled there.
+        self.assertEqual((len(stopped), error.job_refused), (int(os.name == "nt"), os.name == "nt"))
 
     def test_a_late_result_is_a_time_out_and_the_clean_up_has_one_limit(self) -> None:
         # sol r4 B2, swept: a result first seen after the limit is a time-out, and a hung row settles by its limit plus ONE
@@ -2793,7 +2858,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         script = (
             "import subprocess\n"
             "from unittest import mock\n"
-            f"import {__name__} as gate\n"
+            f"from tools.repo_hygiene import {Path(__file__).stem} as gate\n"   # __name__ is __main__ when run directly
             "for code, text in ((0, '{\"invalid\": true, \"invalid\": false, \"failures\": []}'), (1, "
             "'{\"invalid\": false, \"failures\": []}'), (0, 'null'), (0, '{\"invalid\": true, \"failures\": []}'), "
             "(0, '{\"invalid\": false, \"failures\": []}')):\n"
