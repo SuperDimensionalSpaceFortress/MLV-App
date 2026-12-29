@@ -775,13 +775,14 @@ int mlvMarkFrameBad(mlvObject_t * video, uint64_t frameIndex);   /* 1 only when 
 int64_t mlvBadFrameCount(mlvObject_t * video);
 /* LJ92-PREFETCH-SHARED-VIDF-HEADER-RACE-1: the crop offset (panPosX/panPosY) of a frame, from its OWN VIDF block. The raw
  * corrections find and repair sensor places, so they need the offset of the frame the samples came from; video->VIDF is
- * the header of the last frame any reader (a prefetch worker too) read. The frame reader records every header it reads. */
+ * the header of the last frame any reader (a prefetch worker too) read. The frame reader records every header it reads
+ * that is the frame's own. */
 void mlvRecordFramePanOffset(mlvObject_t * video, uint64_t frameIndex, uint16_t panX, uint16_t panY);
 int mlvRecordedFramePanOffset(mlvObject_t * video, uint64_t frameIndex, int * panX, int * panY);  /* 1 = recorded */
 /* Resolves the offset: the recorded one (no file access); else 0,0 for MCRAW and CinemaDNG-folder clips, which have no
  * VIDF block; else the frame's header is read from the file and recorded. A frame that cannot be resolved
  * (LLRP_SOURCE_FRAME_UNKNOWN, no index, a placeholder, a failed read, an index that points at bytes which are not the
- * frame's own VIDF block) gets video->VIDF's offset and nothing is recorded.
+ * frame's own VIDF block, a block too short for the payload) gets video->VIDF's offset and nothing is recorded.
  * It may take main_file_mutex: call it with neither a main_file_mutex nor the llrawproc_mutex held. */
 void mlvFramePanOffset(mlvObject_t * video, uint64_t frameIndex, int * panX, int * panY);
 int mlvCopyBadFrames(mlvObject_t * video, uint64_t * out, int capacity);  /* ascending; returns the number written */

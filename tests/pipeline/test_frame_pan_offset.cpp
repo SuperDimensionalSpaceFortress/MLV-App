@@ -166,7 +166,7 @@ QByteArray clipBytes( Payload kind, const std::vector<Pan> &pans, Content conten
             mlv_vidf_hdr_t old;
             std::memset( &old, 0, sizeof old );
             std::memcpy( old.blockType, "VIDF", 4 );
-            old.blockSize = static_cast<uint32_t>( sizeof old );
+            old.blockSize = static_cast<uint32_t>( sizeof old + payload.size() ); // long enough for the payload
             old.timestamp = 77;
             old.frameNumber = 77;
             old.panPosX = 32;
@@ -190,9 +190,13 @@ class PanClip
 {
 public:
     PanClip( Payload kind, const std::vector<Pan> &pans, Content content = Content::Flat, bool leftover = false )
+        : PanClip( clipBytes( kind, pans, content, leftover ), pans.size() )
+    {
+    }
+
+    PanClip( const QByteArray &bytes, std::size_t frames )
     {
         if( !m_dir.isValid() ) return;
-        const QByteArray bytes = clipBytes( kind, pans, content, leftover );
         const QString path = m_dir.filePath( "pan.testclip" );
         QFile file( path );
         if( bytes.isEmpty() || !file.open( QIODevice::WriteOnly ) || file.write( bytes ) != bytes.size() ) return;
@@ -222,7 +226,7 @@ public:
         llrpSetPatternNoiseMode( m_video, 0 );
         llrpSetDualIsoMode( m_video, 0 );
         llrpSetBadPixelMode( m_video, 1 );
-        m_ok = getMlvFrames( m_video ) == pans.size();
+        m_ok = getMlvFrames( m_video ) == frames;
     }
 
     ~PanClip()
@@ -605,7 +609,8 @@ TEST(FramePanOffset, R5_BytesThatAreNotTheFramesOwnHeaderAreNotRecorded)
     ASSERT_EQ( std::string( "none" ), recordedOffset( video, 1 ) );
 }
 
-// The payload is where the leftover header says it is, so only the frame number and time tell the two headers apart.
+// The payload is where the leftover header says it is and its block is long enough, so only the frame number and time tell
+// the two headers apart.
 TEST(FramePanOffset, R5_AnOldHeaderInThePaddingIsNotTheFramesOwn)
 {
     PrefetchDecoders decoders( 0 );
@@ -618,6 +623,252 @@ TEST(FramePanOffset, R5_AnOldHeaderInThePaddingIsNotTheFramesOwn)
     ASSERT_EQ( std::string( kColdSensorPlace ), clip.badPixels() );
     ASSERT_EQ( std::string(), defects( samples ) );
     ASSERT_EQ( std::string( "none" ), recordedOffset( video, 1 ) );
+}
+
+namespace
+{
+
+// A header as an earlier recording could have left it in the padding.
+mlv_vidf_hdr_t madeUpHeader( uint32_t blockSize, uint32_t frameSpace, uint32_t number, uint64_t time, const Pan &pan )
+{
+    mlv_vidf_hdr_t header;
+    std::memset( &header, 0, sizeof header );
+    std::memcpy( header.blockType, "VIDF", 4 );
+    header.blockSize = blockSize;
+    header.frameSpace = frameSpace;
+    header.frameNumber = number;
+    header.timestamp = time;
+    header.panPosX = pan.x;
+    header.panPosY = pan.y;
+    return header;
+}
+
+// Where frame `frame` of a packed clip starts in clipBytes().
+int packedBlockPlace( int frame, bool leftover )
+{
+    return static_cast<int>( sizeof( mlv_file_hdr_t ) + sizeof( mlv_rawi_hdr_t )
+        + frame * ( sizeof( mlv_vidf_hdr_t ) + ( leftover ? 64 : 0 ) + kPackedBytes ) );
+}
+
+// What one of the two places that record an offset leaves in an empty registry: the frame reader, or the resolver.
+enum class Path { Resolver, Reader };
+
+std::string recordedBy( Path path, mlvObject_t *video, uint64_t frame )
+{
+    if( mlvFrameHealthInit( video ) != 0 ) return "no registry";
+    std::vector<uint16_t> raw( kFrameWords );
+    if( path == Path::Reader ) getMlvRawFrameUint16Uncached( video, frame, raw.data() );
+    else resolvedOffset( video, frame );
+    return recordedOffset( video, frame );
+}
+
+// A made-up header and the index entry that points at it.
+struct HeaderCase
+{
+    mlv_vidf_hdr_t header;
+    uint32_t frameSize;
+    uint64_t placeError; // added to the payload place that the header gives
+    uint32_t entryNumber;
+    uint64_t entryTime;
+    bool own;
+};
+
+// Puts every header into one NULL block behind the frames (the walk skips it) and points frame 1's entry at each of them.
+// Returns the cases where either path did something else than `own` says.
+std::string wrongCases( const std::vector<HeaderCase> &cases )
+{
+    QByteArray bytes = clipBytes( Payload::Packed, kFixedCrop, Content::Flat, false );
+    mlv_hdr_t null;
+    std::memset( &null, 0, sizeof null );
+    std::memcpy( null.blockType, "NULL", 4 );
+    null.blockSize = static_cast<uint32_t>( sizeof null + cases.size() * sizeof( mlv_vidf_hdr_t ) );
+    bytes.append( reinterpret_cast<const char *>( &null ), sizeof null );
+    const uint64_t first = static_cast<uint64_t>( bytes.size() );
+    for( const HeaderCase &c : cases ) bytes.append( reinterpret_cast<const char *>( &c.header ), sizeof c.header );
+
+    PanClip clip( bytes, kFixedCrop.size() );
+    if( !clip.ok() ) return "the clip did not open";
+    frame_index_t &entry = clip.video()->video_index[1];
+    std::string text;
+    int wrong = 0;
+    for( std::size_t i = 0; i < cases.size(); ++i )
+    {
+        const HeaderCase &c = cases[i];
+        entry.block_offset = first + i * sizeof( mlv_vidf_hdr_t );
+        entry.frame_offset = entry.block_offset + sizeof( mlv_vidf_hdr_t ) + c.header.frameSpace + c.placeError;
+        entry.frame_size = c.frameSize;
+        entry.frame_number = c.entryNumber;
+        entry.frame_time = c.entryTime;
+        const std::string want = c.own ? std::to_string( c.header.panPosX ) + "," + std::to_string( c.header.panPosY )
+                                       : std::string( "none" );
+        for( const Path path : { Path::Resolver, Path::Reader } )
+        {
+            const std::string got = recordedBy( path, clip.video(), 1 );
+            if( got == want || ++wrong > 4 ) continue;
+            text += ( path == Path::Reader ? "reader" : "resolver" ) + std::string( " case " ) + std::to_string( i ) + " block="
+                + std::to_string( c.header.blockSize ) + " space=" + std::to_string( c.header.frameSpace ) + " size="
+                + std::to_string( c.frameSize ) + " want=" + want + " got=" + got + "; ";
+        }
+    }
+    return wrong ? std::to_string( wrong ) + " wrong: " + text : text;
+}
+
+// The oracle takes the parts away from the block one by one, so it has no sum that could wrap.
+bool blockHolds( uint32_t blockSize, uint32_t frameSpace, uint32_t frameSize )
+{
+    uint32_t left = blockSize;
+    for( const uint32_t part : { static_cast<uint32_t>( sizeof( mlv_vidf_hdr_t ) ), frameSpace, frameSize } )
+    {
+        if( left < part ) return false;
+        left -= part;
+    }
+    return true;
+}
+
+} // namespace
+
+// A header in the padding right before the payload that carries the frame's own number and time, but whose block ends
+// before the payload begins. Frame 0 puts the cold pixel into the map; frame 1 must be repaired at 36,38.
+TEST(FramePanOffset, R5_APaddingHeaderTooShortForThePayloadIsNotTheFramesOwn)
+{
+    PrefetchDecoders decoders( 0 );
+    const std::vector<Pan> pans = { { 24, 2 }, { 24, 2 } };
+    QByteArray bytes = clipBytes( Payload::Packed, pans, Content::Flat, true );
+    const int payload = packedBlockPlace( 1, true ) + static_cast<int>( sizeof( mlv_vidf_hdr_t ) ) + 64;
+    const mlv_vidf_hdr_t old = madeUpHeader( sizeof( mlv_vidf_hdr_t ), 0, 1, 42000, { 16, 0 } );
+    std::memcpy( bytes.data() + payload - sizeof old, &old, sizeof old );
+    std::string got;
+    for( const Path path : { Path::Resolver, Path::Reader } )
+    {
+        PanClip clip( bytes, pans.size() );
+        ASSERT_TRUE( clip.ok() );
+        mlvObject_t *video = clip.video();
+        ASSERT_EQ( static_cast<uint64_t>( payload ), static_cast<uint64_t>( video->video_index[1].frame_offset ) );
+        MovedHeader moved( video, 1, static_cast<uint64_t>( payload ) - sizeof old );
+        std::vector<uint16_t> raw( kFrameWords );
+        int shift = 0;
+        if( path == Path::Reader ) ASSERT_EQ( 0, getMlvRawFrameUint16Uncached( video, 1, raw.data() ) );
+        ASSERT_EQ( 0, getMlvRawFrameProcessedUint16( video, 0, raw.data(), &shift ) );
+        ASSERT_EQ( std::string( kColdSensorPlace ), clip.badPixels() );
+        const std::vector<uint16_t> samples = clip.exportFrame( 1 );
+        ASSERT_EQ( static_cast<std::size_t>( kFrameWords ), samples.size() );
+        got += ( path == Path::Reader ? "reader: " : "resolver: " ) + recordedOffset( video, 1 ) + " [" + defects( samples ) + "] ";
+    }
+    ASSERT_EQ( std::string( "resolver: none [] reader: none [] " ), got );
+}
+
+// Made-up block, padding and payload sizes, up to the largest 32-bit values and around every sum that wraps in 32 bits.
+// Everything else in the header fits the index entry, so only the sizes decide.
+TEST(FramePanOffset, R5_AHeaderIsRecordedOnlyWhenItsBlockHoldsThePayload)
+{
+    PrefetchDecoders decoders( 0 );
+    std::vector<HeaderCase> cases;
+    int holding = 0;
+    const auto add = [&]( uint32_t blockSize, uint32_t frameSpace, uint32_t frameSize ) {
+        const uint16_t i = static_cast<uint16_t>( cases.size() );
+        const bool own = blockHolds( blockSize, frameSpace, frameSize );
+        holding += own;
+        cases.push_back( { madeUpHeader( blockSize, frameSpace, 1, 42000, { static_cast<uint16_t>( i + 1 ), i } ), frameSize, 0,
+                           1, 42000, own } );
+    };
+    for( const uint32_t space : { 0u, 1u, 64u, 0x7fffffffu, 0x80000000u, 0xffffffdfu, 0xffffffe0u, 0xffffffffu } )
+        for( const uint32_t size : { 1u, 64u, static_cast<uint32_t>( kPackedBytes ), 0x7fffffffu, 0x80000000u, 0xffffffdfu,
+                                     0xffffffe0u, 0xffffffffu } )
+        {
+            const uint32_t sum = static_cast<uint32_t>( sizeof( mlv_vidf_hdr_t ) ) + space + size; // may wrap, on purpose
+            for( const uint32_t block : { sum - 1, sum, sum + 1, 0u, 31u, 32u, 32u + space, size, 0xffffffffu } )
+                add( block, space, size );
+        }
+    uint64_t state = 1233;
+    const auto next = [&]() { // splitmix64, cut to a random number of bits
+        state += 0x9e3779b97f4a7c15ull;
+        uint64_t z = ( state ^ ( state >> 30 ) ) * 0xbf58476d1ce4e5b9ull;
+        z = ( z ^ ( z >> 27 ) ) * 0x94d049bb133111ebull;
+        z ^= z >> 31;
+        return static_cast<uint32_t>( z >> 32 ) >> ( z & 31 );
+    };
+    for( int i = 0; i < 400; ++i )
+    {
+        const uint32_t space = next();
+        const uint32_t size = next() | 1u; // 0 is a placeholder entry, which is never read
+        add( i % 2 ? next() : 32u + space + size + next() % 5 - 2, space, size );
+    }
+    ASSERT_TRUE( holding > 150 && holding < static_cast<int>( cases.size() ) - 150 ); // both answers are tested
+    ASSERT_EQ( std::string(), wrongCases( cases ) );
+}
+
+// Each check alone refuses a header that passes all the others.
+TEST(FramePanOffset, R5_EveryCheckOfAHeaderRefusesAlone)
+{
+    PrefetchDecoders decoders( 0 );
+    const uint32_t size = static_cast<uint32_t>( kPackedBytes );
+    std::vector<HeaderCase> cases;
+    for( const uint32_t space : { 0u, 64u } )
+    {
+        const HeaderCase own = { madeUpHeader( 32 + space + size, space, 1, 42000, { 48, 6 } ), size, 0, 1, 42000, true };
+        cases.push_back( own );
+        for( int check = 0; check < 8; ++check )
+        {
+            HeaderCase c = own;
+            c.own = false;
+            switch( check )
+            {
+            case 0: c.header.blockType[3] = 'X'; break;
+            case 1: c.placeError = 1; break;
+            case 2: c.placeError = ~UINT64_C( 0 ); break; // one byte earlier
+            case 3: c.header.blockSize -= 1; break;
+            case 4: c.header.frameNumber = 0; break;
+            case 5: c.header.frameNumber = 2; break;
+            case 6: c.header.timestamp -= 1; break;
+            case 7: c.header.timestamp += UINT64_C( 1 ) << 32; break;
+            }
+            cases.push_back( c );
+        }
+    }
+    ASSERT_EQ( std::string(), wrongCases( cases ) );
+}
+
+// No frame of an undamaged clip is refused: the walk makes the entry's size from the same header.
+TEST(FramePanOffset, R5_EveryFrameOfAnUndamagedClipIsRecordedOnBothPaths)
+{
+    PrefetchDecoders decoders( 0 );
+    std::string got;
+    for( const Payload kind : { Payload::Packed, Payload::Lj92 } )
+        for( const bool padding : { false, true } )
+        {
+            PanClip clip( kind, kMovingCrop, Content::Flat, padding );
+            ASSERT_TRUE( clip.ok() );
+            for( const Path path : { Path::Resolver, Path::Reader } )
+            {
+                for( uint64_t frame = 0; frame < 3; ++frame ) got += recordedBy( path, clip.video(), frame ) + " ";
+                got += "| ";
+            }
+        }
+    std::string want;
+    for( int i = 0; i < 8; ++i ) want += "16,0 24,2 32,0 | ";
+    ASSERT_EQ( want, got );
+}
+
+// The one real frame that the block check refuses: its blockSize was damaged and pointed into its payload, and the walk
+// repaired the entry's size. It decodes, and it gets the last-read header's offset, as before the repair of this card.
+TEST(FramePanOffset, R5_AFrameWhoseBlockSizeWasDamagedIsNotRecorded)
+{
+    PrefetchDecoders decoders( 0 );
+    QByteArray bytes = clipBytes( Payload::Packed, kMovingCrop, Content::Flat, false );
+    const uint32_t damaged = static_cast<uint32_t>( sizeof( mlv_vidf_hdr_t ) ) + 100;
+    std::memcpy( bytes.data() + packedBlockPlace( 1, false ) + offsetof( mlv_vidf_hdr_t, blockSize ), &damaged, sizeof damaged );
+    PanClip clip( bytes, kMovingCrop.size() );
+    ASSERT_TRUE( clip.ok() );
+    mlvObject_t *video = clip.video();
+    ASSERT_EQ( kPackedBytes, static_cast<std::size_t>( video->video_index[1].frame_size ) );
+    for( const Path path : { Path::Resolver, Path::Reader } )
+        ASSERT_EQ( std::string( "16,0 none 32,0" ), recordedBy( path, video, 0 ) + " " + recordedBy( path, video, 1 ) + " "
+                                                        + recordedBy( path, video, 2 ) );
+    std::vector<uint16_t> raw( kFrameWords );
+    ASSERT_EQ( 0, getMlvRawFrameUint16Uncached( video, 1, raw.data() ) );
+    ASSERT_EQ( std::string( "24,2" ), resolvedOffset( video, 1 ) ); // its own header was the last one read
+    ASSERT_EQ( 0, getMlvRawFrameUint16Uncached( video, 2, raw.data() ) );
+    ASSERT_EQ( std::string( "32,0" ), resolvedOffset( video, 1 ) );
 }
 
 // The internal dark frame is read from the clip's own FILE, which the resolver may seek: its read waits for the file lock.
