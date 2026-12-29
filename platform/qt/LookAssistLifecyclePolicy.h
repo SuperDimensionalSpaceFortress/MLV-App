@@ -568,6 +568,13 @@ inline void baselineCaptured( Receipt &r )
     r.setLookAssistRegradePending( true );
 }
 
+// A measurement of this apply threw, and no grade landed: the picture goes back to the baseline. An analysis thread that is still
+// running can land a grade of its own, so then the sliders stay as they are.
+inline bool undoAfterAnalysisException( bool callFailed, bool gradeLanded, int workersInFlight )
+{
+    return callFailed && !gradeLanded && workersInFlight == 0;
+}
+
 // What a session file holds for a receipt. A click that makes a grade again puts the baseline on the sliders first. Until the new
 // grade lands, a stored baseline would make the file read as a graded one, so it says that there is none: when it is opened, those
 // sliders are the baseline and the clip is graded. At any other moment, or with a slider moved since, the receipt goes in as it is.

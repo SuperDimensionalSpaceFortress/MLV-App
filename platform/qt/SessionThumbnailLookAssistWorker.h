@@ -317,6 +317,7 @@ private:
         (void)worker;
 #endif
         while (true)
+        try
         {
             Job job;
             QObject *rawReceiver = nullptr;
@@ -384,6 +385,11 @@ private:
                     },
                     Qt::QueuedConnection);
             }
+        }
+        catch (...)
+        {
+            // An exception that leaves a thread ends the app. This job is over, with no result; the thread takes the next one.
+            // Nothing here may allocate: memory can be what ran out.
         }
     }
 

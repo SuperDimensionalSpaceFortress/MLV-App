@@ -5,6 +5,7 @@
 #include "../common/repo_paths.h"
 
 #include "../../platform/qt/LookAssistAnalysisPump.h"
+#include "../../platform/qt/LookAssistLifecyclePolicy.h"
 #include "../../platform/qt/ReceiptParityPaths.h"
 
 #include <QTemporaryDir>
@@ -548,6 +549,45 @@ TEST(LookAssistAnalysisPump, AThrowLeavesTheWorkerItsOwnThreadCount)
     ASSERT_TRUE( teamOfTheWorker() == before );
 }
 #endif
+
+// Every caller that undoes a failed measurement goes by this count, so a budget that ran out must not be in it.
+TEST(LookAssistAnalysisPump, AThrowIsCountedOnceAndAnExpiredBudgetIsNot)
+{
+    using Clock = std::chrono::steady_clock;
+    const auto forever = Clock::time_point::max();
+    const auto outlast = []( AnalysisPump &pump )
+    {
+        const auto until = Clock::now() + std::chrono::milliseconds( 20 );
+        return pump.call( until, [until]() { while( Clock::now() < until ) {} } );
+    };
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    unsigned long long expected = 0;
+    ASSERT_EQ( expected, pump.failedCalls() );
+    for( const bool session : { false, true } )
+    {
+        if( session ) pump.beginSession( &worker );
+        ASSERT_TRUE( pump.call( forever, []() {} ) );
+        ASSERT_FALSE( pump.call( Clock::now(), []() {} ) );
+        ASSERT_FALSE( outlast( pump ) );
+        ASSERT_EQ( expected, pump.failedCalls() );
+        ASSERT_FALSE( pump.call( forever, []() { throw std::bad_alloc(); } ) );
+        ASSERT_EQ( ++expected, pump.failedCalls() );
+        ASSERT_TRUE( pump.call( forever, []() {} ) );
+        ASSERT_EQ( expected, pump.failedCalls() );
+    }
+    pump.endSession();
+    ASSERT_EQ( expected, pump.failedCalls() );
+}
+
+TEST(LookAssistAnalysisPump, AnApplyIsUndoneOnlyAfterAThrowWithNoGradeAndNoThreadStillRunning)
+{
+    for( const bool failed : { false, true } )
+        for( const bool landed : { false, true } )
+            for( const int inFlight : { 0, 1, 2 } )
+                ASSERT_EQ( failed && !landed && inFlight == 0,
+                           look_assist_lifecycle::undoAfterAnalysisException( failed, landed, inFlight ) );
+}
 
 TEST(LookAssistAnalysisPump, LateIdleIsNeverAccepted)
 {

@@ -1232,6 +1232,8 @@ private:
     int m_lookAssistApplyTimingDepth = 0;
     // A session is open while a first-frame analysis runs with the GUI thread pumping.
     look_assist_pump::AnalysisPump m_lookAssistPump;
+    // The pump's failedCalls() when this apply began, or when its failure was last undone.
+    unsigned long long m_lookAssistFailedCallsSeen = 0;
     // Open while the Transcode and Import dialog runs: prompts that arrive by themselves wait for its import.
     ModalPromptHold m_modalPromptHold;
     // Those prompts go through here: they wait for that import, for an analysis and for any other running work.
@@ -2894,6 +2896,7 @@ private:
                                       lookassist::LookAssistFlavor flavor );
     void applyLookAssistToReceipt( ReceiptSettings *receipt,
                                    int analysisFrame = -1 );
+    void undoLookAssistAfterAnalysisException( ReceiptSettings *receipt );
     void syncLookAssistDerivedUiToReceipt( ReceiptSettings *receipt );
     lookassist::LookAssistFlavor currentLookAssistFlavor();
     void updateLookAssistFlavorSummary( void );

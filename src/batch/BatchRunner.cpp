@@ -2941,16 +2941,29 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
      * clip-wide, so a resumed run must analyze the same anchor as the first run
      * or the remaining DNGs would get different BaselineExposure / AsShotNeutral
      * / raw-level defaults. See CdngSequenceExport::lookAssistAnalysisFrameIndex. */
-    if( s_lookAssistHookForTests ) s_lookAssistHookForTests( mlvPath );
-    const bool lookAssistApplied = ReceiptApplier::applyHeadlessLookAssist(
-        receipt,
-        mlvObject,
-        processingObject,
-        CdngSequenceExport::lookAssistAnalysisFrameIndex( cutIn, effectiveCutIn ) );
+    bool lookAssistApplied = false;
     lookassist::LookAssistKeyframeCurve cdngDynamicCurve;
-    const bool cdngDynamicActive =
-        ReceiptApplier::resolveBatchDynamicLookAssistCurve(
+    bool cdngDynamicActive = false;
+    /* LOOK-ASSIST-WORKER-THROW-GUARDS-1: an exception here fails this clip, as in the rendered export, not the whole batch. */
+    try
+    {
+        if( s_lookAssistHookForTests ) s_lookAssistHookForTests( mlvPath );
+        lookAssistApplied = ReceiptApplier::applyHeadlessLookAssist(
+            receipt,
+            mlvObject,
+            processingObject,
+            CdngSequenceExport::lookAssistAnalysisFrameIndex( cutIn, effectiveCutIn ) );
+        cdngDynamicActive = ReceiptApplier::resolveBatchDynamicLookAssistCurve(
             lookAssistApplied, receipt, &cdngDynamicCurve );
+    }
+    catch( ... )
+    {
+        result.success = false;
+        result.errorMessage = QStringLiteral("Look Assist analysis failed (out of memory or internal error)");
+        freeMlvObject( mlvObject );
+        freeProcessingObject( processingObject );
+        return result;
+    }
 
     /* RAW-LEVELS-AUTO-DETECT-1 r4 (Grok G4 / adversary 877fb79e A4): the frames --resume credits were written with the
      * RAW levels recorded beside them; when this attempt resolved another pair or provenance (e.g. the validator abstained

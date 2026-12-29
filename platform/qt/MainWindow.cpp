@@ -21060,6 +21060,7 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
          && !m_lookAssistApplied.isApplied( receipt ) )
         {
             applyLookAssistToReceipt( receipt );
+            undoLookAssistAfterAnalysisException( receipt );
             m_lookAssistApplied.markApplied( receipt );
         }
         syncLookAssistDerivedUiToReceipt( receipt );
@@ -22243,6 +22244,7 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
         }
         prepareBaselineBeforeApply( receipt );
         applyLookAssistToReceipt( receipt, analysisFrame );
+        undoLookAssistAfterAnalysisException( receipt );
         return;
     }
 
@@ -22331,6 +22333,7 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
     // changes cannot stall in an unbounded render-idle wait and a drain timeout leaves sliders/receipt untouched.
     prepareBaselineBeforeApply( receipt );
     applyLookAssistToReceipt( receipt, analysisFrame );
+    undoLookAssistAfterAnalysisException( receipt );
 
     if( statusBar() && statusBar()->currentMessage() == analyzingMessage )
         m_lookAssistProgressMessage.clear( statusBar() );
@@ -22371,9 +22374,30 @@ MainWindow::LookAssistApplyTimingScope::~LookAssistApplyTimingScope()
     logInteractionEvent( QStringLiteral("look_assist.apply.timing"), timing.logFields() );
 }
 
+// Called right after an apply. A failed measurement leaves the picture as it was and never counts as a landed grade: what the apply
+// moved before its measurement threw goes back, and the clip ends as after reason=empty_stats, with no automatic retry.
+void MainWindow::undoLookAssistAfterAnalysisException( ReceiptSettings *receipt )
+{
+    const unsigned long long failedCalls = m_lookAssistPump.failedCalls();
+    const bool callFailed = std::exchange( m_lookAssistFailedCallsSeen, failedCalls ) != failedCalls;
+    if( !receipt || !look_assist_lifecycle::undoAfterAnalysisException(
+            callFailed, receipt->lookAssistGradeLanded(), m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) ) )
+        return;
+    // Detached sliders take no baseline (captureLookAssistBaseline), so there is none to put back or to mark.
+    if( receipt->lookAssistBaselineValid() )
+    {
+        restoreLookAssistBaseline( receipt );
+        look_assist_lifecycle::baselineCaptured( *receipt );
+    }
+    clearLookAssistProgress();
+    logInteractionEvent( QStringLiteral("look_assist.apply.skip"), QStringLiteral("reason=analysis_exception") );
+}
+
 void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                            int analysisFrame )
 {
+    // Only a throw of this apply counts for its undo. A nested pass belongs to the apply around it.
+    if( m_lookAssistApplyTimingDepth == 0 ) m_lookAssistFailedCallsSeen = m_lookAssistPump.failedCalls();
     m_lastLookAssistDiagnosticsValid = false;
     m_lastLookAssistPostBalanceValid = false;
     m_lastLookAssistPostBalanceR = 0.0;
@@ -22709,6 +22733,9 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     const auto probeExpired = [deadline = automatedLookWorkDeadline()] {
         return std::chrono::steady_clock::now() >= deadline;
     };
+    // The scene and the white balance go on without an answer, which is right for a budget that ran out. After a throw no
+    // grade may land.
+    const auto analysisThrew = [this, before = m_lookAssistPump.failedCalls()]() { return m_lookAssistPump.failedCalls() != before; };
     // Keep the technical raw fix in sync with the auto look.
     const int beforeRawBlack = ui->horizontalSliderRawBlack->value();
     const int beforeRawWhite = ui->horizontalSliderRawWhite->value();
@@ -22931,6 +22958,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         scene = resolveLookAssistScene(
             &stats, s_lookAssistMasterScenePass ? LookAssistRenderFn() : LookAssistRenderFn( renderProcessed ) );
     }
+    if( analysisThrew() ) return;
     const LookAssistFlavor flavor = currentLookAssistFlavor();
     m_lookAssistFlavorOutcome.begin();   // reported (telemetry, receipt) only once this analysis lands
     // r10: begin() keeps a setSliders baseline mark (the baseline stays on screen until this lands); landed() forgets it.
@@ -24624,6 +24652,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         },
         &preset );
     }
+    if( analysisThrew() ) return;
     logLookAssistDaylightRefine( wb, QStringLiteral("sync"), analysisFrame );
     logLookAssistTungstenRefine( wb, QStringLiteral("sync"), analysisFrame );
     if( wb.legacyBalance && !s_lookAssistMasterScenePass )
@@ -24838,9 +24867,10 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         postRender = PostRender::Refused;
         QByteArray postProcessedThumbnail;
         postProcessedThumbnail.resize( colorWidth * colorHeight * 3 );
-        int postRendered = 0;
+        bool postRendered = false;
         if( !automatedLookBudgetAvailable() ) return false;
-        if( !m_lookAssistPump.call( automatedLookWorkDeadline(), [&]()
+        // A render that throws is one that failed, not one that had no time.
+        if( !m_lookAssistPump.call( automatedLookWorkDeadline(), guardedLookAssistSolve( postRendered, [&]()
         {
             processingObject_t *postClone = processingCloneForAnalysis( m_pProcessingObject );
             if( postClone )
@@ -24857,10 +24887,10 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     qMax( 1, mlvappEffectiveWorkerThreadCount() ),
                     postClone,
                     &postSettings,
-                    reinterpret_cast<unsigned char *>( postProcessedThumbnail.data() ) );
+                    reinterpret_cast<unsigned char *>( postProcessedThumbnail.data() ) ) != 0;
                 processingFreeClone( postClone );
             }
-        } ) ) return false;
+        } ) ) ) return false;
         postRender = PostRender::Failed;
         if( !postRendered ) return false;
         *out = analyzeLookAssistThumbnail(
@@ -25691,10 +25721,12 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 m_lastLookAssistWbBounds = lookAssistWhiteBalanceBounds( stats, scene );
             }
         }
+        const auto failedCallsBeforeRetry = m_lookAssistPump.failedCalls();
         if( !recoveredFloor && automatedLookBudgetAvailable() && tryRetryLookAssistOnBrighterProcessedFrame( receipt, analysisFrame ) )
         {
             return;
         }
+        if( m_lookAssistPump.failedCalls() != failedCallsBeforeRetry ) return;   // a probe threw: no other grade may land
         // If all candidate frames failed only because AWB shifted white balance into a green/blue cast risk,
         // try keeping the selected Look flavor at safe as-shot white balance before falling back to Baseline.
         if( !recoveredFloor && automatedLookBudgetAvailable() && ( preset.temperatureDelta != 0 || preset.tintDelta != 0 )
