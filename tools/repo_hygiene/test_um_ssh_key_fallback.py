@@ -2069,7 +2069,7 @@ function Get-Record([string]$Stamp, [string]$Name) {
     if ($Stamp) { '{"atUtc": "' + $Stamp + '", "name": "' + $Name + '"}' } else { 'plain ' + $Name }
 }
 function Start-Writer($Job) { [System.Threading.Tasks.Task]::Run($Job.Write) }
-function Wait-Writer($Task) { try { [void]$Task.Wait(30000); 'ok' } catch { 'refused' } }
+function Wait-Writer($Task) { try { if (-not $Task.Wait(30000)) { return 'pending' }; 'ok' } catch { 'refused' } }
 function Read-Name([string]$Path) { if ([System.IO.File]::Exists($Path)) { [System.IO.File]::ReadAllText($Path) } else { 'ABSENT' } }
 $old = '2020-01-01T00:00:00.0000000Z'; $mid = '2021-01-01T00:00:00.0000000Z'; $new = '2022-01-01T00:00:00.0000000Z'
 # A: the older writer is held before it opens anything; the newer one lands meanwhile. The older must not replace it.
@@ -2101,10 +2101,38 @@ for ($i = 0; $i -lt 120; $i++) {
     foreach ($k in 1..3) {
         $stamp = $pool[$rng.Next(0, $pool.Count)]
         $r = Wait-Writer (Start-Writer (New-UmSshReceiptJob $f $ascii.GetBytes((Get-Record $stamp ('W' + $k))) 0))
-        $steps += '{0}~{1}' -f $stamp, (Read-Name $f)
+        if ($r -ceq 'pending') { throw ('writer {0} of sequence {1} never ended' -f $k, $i) }
+        $steps +='{0}~{1}' -f $stamp, (Read-Name $f)
     }
     'C|{0}|{1}|{2}' -f $i, $(if ($start -lt $pool.Count) { Get-Record $pool[$start] 'S' } else { 'ABSENT' }), ($steps -join '|')
 }
+# D: a newer record that cannot be read (read denied, replace allowed) is not replaced unread.
+$f = Join-Path $Work 'um-r13-unread.json'
+[System.IO.File]::WriteAllText($f, (Get-Record $new 'S'))
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+& icacls.exe $f /deny ('*' + $sid + ':(RD)') | Out-Null
+$dr = Wait-Writer (Start-Writer (New-UmSshReceiptJob $f $ascii.GetBytes((Get-Record $old 'A')) 0))
+& icacls.exe $f /reset | Out-Null
+'D|{0}|{1}' -f $dr, (Read-Name $f)
+# E: the time compared is the top-level atUtc as JSON reads it, however the key is spelled.
+$escaped = '{"outcome":"timeout","\u0061tUtc":"' + $new + '"}'
+$nestedFirst = '{"meta":{"atUtc":"2999-01-01T00:00:00.0000000Z"},"outcome":"timeout","atUtc":"' + $new + '"}'
+$nestedOnly = '{"meta":{"atUtc":"' + $new + '"},"outcome":"timeout"}'
+$k = 0
+foreach ($have in $escaped, $nestedFirst, $nestedOnly) {
+    $f = Join-Path $Work ('um-r13-json-{0}.json' -f $k)
+    [System.IO.File]::WriteAllText($f, $have)
+    $er = Wait-Writer (Start-Writer (New-UmSshReceiptJob $f $ascii.GetBytes((Get-Record $mid 'A')) 0))
+    'E|{0}|{1}|{2}' -f $k, $er, [int]((Read-Name $f) -ceq $have)
+    $k++
+}
+# F: another spelling of the name is another mutex (a case-sensitive folder holds two such files).
+$lower = Join-Path $Work 'um-r13-case.json'
+$at = Start-Writer (New-UmSshReceiptJob $lower $ascii.GetBytes((Get-Record $old 'A')) 0 0 4000)
+[System.Threading.Thread]::Sleep(1000)
+$br = Wait-Writer (Start-Writer (New-UmSshReceiptJob (Join-Path $Work 'UM-R13-CASE.json') $ascii.GetBytes((Get-Record $new 'B')) 0))
+$ar = Wait-Writer $at
+'F|{0}|{1}' -f $br, $ar
 'END'
 """
 
@@ -2150,6 +2178,13 @@ for ($i = 0; $i -lt 120; $i++) {
                             bad.append((row[1], k, have, mine, got))
                         have = got
                 self.assertEqual(bad[:5], [], "%s: %d writes disagree with the oracle" % (label, len(bad)))
+                d = [l for l in lines if l.startswith("D|")][0].split("|", 2)
+                self.assertEqual(d[1], "refused", "a record that could not be read was replaced\n" + text)
+                self.assertIn('"name": "S"', d[2], text)
+                # escaped key and nested-then-top-level: the newer record stays. A nested time alone orders nothing.
+                self.assertEqual([l for l in lines if l.startswith("E|")], ["E|0|refused|1", "E|1|refused|1", "E|2|ok|0"], text)
+                self.assertEqual([l for l in lines if l.startswith("F|")][0].split("|")[1], "ok",
+                                 "a writer of another spelling was refused\n" + text)
                 self.assertEqual([p.name for p in work.iterdir() if p.name.endswith(".um-ssh-tmp")], [], text)
 
     def test_R13_a_receipt_name_close_to_the_component_limit_is_still_written(self):

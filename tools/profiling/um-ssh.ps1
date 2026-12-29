@@ -395,10 +395,13 @@ function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelay
     #   - it is shared with nobody, and the rename is made on the writer's own handle (FileRenameInfo), so what is put in
     #     place is the file that was written, never whatever holds a name at that moment;
     #   - it is marked delete-on-close until just before the rename, so a process that ends half way leaves no file.
+    #     Not closed: no one call both creates and marks it, or unmarks and renames it, so a process that ends between
+    #     two such calls leaves one '<guid>.um-ssh-tmp', which nothing reads as a receipt.
     # Which record stays: one writer of a receipt at a time compares and renames (a named mutex, tried once, never
     # waited for; a second writer says so). It does not replace a record whose atUtc is later than its own and not later
     # than now, so a writer that was held never puts an older timeout over a newer one. Per host and per path spelling.
-    # A receipt name that was a symbolic or hard link is replaced, not written through, and that is said on stderr.
+    # A receipt name that was a symbolic or hard link is replaced, not written through. That is said on stderr when the
+    # link was there as the writer looked, just before the rename; one made between the two is replaced unsaid.
     # Abandon answering 0 means the writer had not claimed, so it never touches the receipt name, however late it runs:
     # an abandoned call cannot replace the receipt of a later call in a long-lived host (adversary pass on 2cb846d9
     # A3). Answering 1 means the writer had started the one step, which may still complete.
@@ -437,6 +440,8 @@ function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelay
     $owned = $X::Variable([bool], 'owned')
     $linked = $X::Variable([bool], 'linked')
     $theirs = $X::Variable([string], 'theirs')
+    $record = $X::Variable([byte[]], 'record')
+    if ($Bytes.Length -eq 0) { throw [System.ArgumentException]::new('an empty record is never written') }
     $invalid = $handleType.GetProperty('IsInvalid')
     $close = [System.Runtime.InteropServices.SafeHandle].GetMethod('Dispose', [Type[]]@())
     $lastError = $X::Call([System.Runtime.InteropServices.Marshal].GetMethod('GetHRForLastWin32Error', [Type[]]@()), [System.Linq.Expressions.Expression[]]@())
@@ -458,18 +463,28 @@ function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelay
     $stampRx = [regex]::new('"atUtc"\s*:\s*"([0-9T:.\-]+Z)"')
     $mine = $stampRx.Match([System.Text.Encoding]::ASCII.GetString($Bytes)).Groups[1].Value
     if ($mine) {
-        $found = $X::Call($X::Constant($stampRx), [regex].GetMethod('Match', [Type[]]@([string])),
-            [System.Linq.Expressions.Expression[]]@($X::Call([System.IO.File].GetMethod('ReadAllText', [Type[]]@([string])), [System.Linq.Expressions.Expression[]]@($receiptName))))
-        $group = $X::Call($X::Property($found, [System.Text.RegularExpressions.Match].GetProperty('Groups')),
-            [System.Text.RegularExpressions.GroupCollection].GetMethod('get_Item', [Type[]]@([int])), [System.Linq.Expressions.Expression[]]@($X::Constant(1)))
-        # No file, or one that cannot be read: nothing to compare with, and the rename below says what is wrong.
-        $step.Add($X::Assign($theirs, $X::TryCatch($X::Property($group, [System.Text.RegularExpressions.Group].GetProperty('Value')),
-            [System.Linq.Expressions.CatchBlock[]]@($X::Catch([System.Exception], $X::Constant(''))))))
+        # No file: nothing to compare with. A file that cannot be read throws here, so it is never replaced unread.
+        $none = $X::Constant([byte[]]@())
+        $step.Add($X::Assign($record, $X::TryCatch($X::Call([System.IO.File].GetMethod('ReadAllBytes', [Type[]]@([string])), [System.Linq.Expressions.Expression[]]@($receiptName)),
+            [System.Linq.Expressions.CatchBlock[]]@($X::Catch([System.IO.FileNotFoundException], $none), $X::Catch([System.IO.DirectoryNotFoundException], $none)))))
+        # The top-level atUtc, read by a JSON reader (an escaped key is that key; a nested one is not). Content that
+        # is not a JSON object with one is no record to compare with.
+        [void][System.Reflection.Assembly]::LoadWithPartialName('System.Runtime.Serialization')
+        $doc = $X::Constant([System.Xml.XmlDocument]::new())
+        $json = $X::Call([System.Runtime.Serialization.Json.JsonReaderWriterFactory].GetMethod('CreateJsonReader', [Type[]]@([byte[]], [System.Xml.XmlDictionaryReaderQuotas])),
+            [System.Linq.Expressions.Expression[]]@($record, $X::Constant([System.Xml.XmlDictionaryReaderQuotas]::Max)))
+        $load = $X::Call($doc, [System.Xml.XmlDocument].GetMethod('Load', [Type[]]@([System.Xml.XmlReader])), [System.Linq.Expressions.Expression[]]@($json))
+        # The reader names a key spelled with an escape as an 'item' element that carries the key in an attribute.
+        $element = $X::Call($doc, [System.Xml.XmlNode].GetMethod('SelectSingleNode', [Type[]]@([string])),
+            [System.Linq.Expressions.Expression[]]@($X::Constant("/root/atUtc | /root/*[@item='atUtc']")))
+        $top = $X::Block([string], [System.Linq.Expressions.Expression[]]@($load, $X::Property($element, [System.Xml.XmlNode].GetProperty('InnerText'))))
+        $step.Add($X::Assign($theirs, $X::TryCatch($top, [System.Linq.Expressions.CatchBlock[]]@($X::Catch([System.Exception], $X::Constant(''))))))
+        $isStamp = $X::Call($X::Constant([regex]::new('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z\z')), [regex].GetMethod('IsMatch', [Type[]]@([string])), [System.Linq.Expressions.Expression[]]@($theirs))
         $ordinal = [string].GetMethod('CompareOrdinal', [Type[]]@([string], [string]))
         $now = $X::Call($X::Property($null, [DateTime].GetProperty('UtcNow')), [DateTime].GetMethod('ToString', [Type[]]@([string])), [System.Linq.Expressions.Expression[]]@($X::Constant('o')))
-        $step.Add($X::IfThen($X::AndAlso(
+        $step.Add($X::IfThen($X::AndAlso($isStamp, $X::AndAlso(
             $X::GreaterThan($X::Call($ordinal, [System.Linq.Expressions.Expression[]]@($theirs, $X::Constant($mine))), $X::Constant(0)),
-            $X::LessThanOrEqual($X::Call($ordinal, [System.Linq.Expressions.Expression[]]@($theirs, $now)), $X::Constant(0))), $newerThere))
+            $X::LessThanOrEqual($X::Call($ordinal, [System.Linq.Expressions.Expression[]]@($theirs, $now)), $X::Constant(0)))), $newerThere))
     }
     # What holds the name now, not followed: a reparse point, or a file with more than one name.
     $info = [byte[]]::new(52)   # BY_HANDLE_FILE_INFORMATION: attributes at 0, number of links at 40
@@ -485,12 +500,15 @@ function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelay
     $step.Add($X::IfThen($X::AndAlso($pending, $X::Not((& $setDisposition 0))), $throwLast))
     $step.Add($X::IfThen($X::Not($X::Call($native.SetFileInformationByHandle, [System.Linq.Expressions.Expression[]]@($file, $X::Constant(3), $X::Constant($rename), $X::Constant($rename.Length)))), $throwLast))
     $step.Add($X::Assign($moved, $X::Constant($true)))
+    # Closed before the mutex is released: the next writer must be able to read the record it compares with.
+    $step.Add($X::Call($file, $close))
     $note = "um-ssh: the receipt name was a link (or other reparse point); the link was replaced by the new record and what it pointed at is unchanged (path=$LocalPath)" -replace '[\p{Cc}\u2028\u2029]', '?'
     $step.Add($X::IfThen($linked, $X::Call($X::Property($null, [Console].GetProperty('Error')),
         [System.IO.TextWriter].GetMethod('WriteLine', [Type[]]@([string])), [System.Linq.Expressions.Expression[]]@($X::Constant($note)))))
 
     $sha = [System.Security.Cryptography.SHA256]::Create()
-    $mutexName = 'Global\um-ssh-receipt-' + [BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($LocalPath.ToUpperInvariant()))).Replace('-', '')
+    # Keyed by the exact spelling: in a case-sensitive folder 'r.json' and 'R.json' are two receipts.
+    $mutexName = 'Global\um-ssh-receipt-' + [BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($LocalPath))).Replace('-', '')
     $mutex = $X::Constant([System.Threading.Mutex]::new($false, $mutexName))
     # A holder that ended without releasing it hands the mutex over, as an exception.
     $take = $X::TryCatch($X::Call($mutex, [System.Threading.WaitHandle].GetMethod('WaitOne', [Type[]]@([int])), [System.Linq.Expressions.Expression[]]@($X::Constant(0))),
@@ -524,7 +542,7 @@ function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelay
             $X::IfThen($X::Not($moved), $X::Block([void], [System.Linq.Expressions.Expression[]]@((& $setDisposition 1)))),
             $X::Call($file, $close)))))
     $steps.Add($state)
-    $body = $X::Block([int], [System.Linq.Expressions.ParameterExpression[]]@($file, $there, $pending, $moved, $owned, $linked, $theirs), $steps.ToArray())
+    $body = $X::Block([int], [System.Linq.Expressions.ParameterExpression[]]@($file, $there, $pending, $moved, $owned, $linked, $theirs, $record), $steps.ToArray())
     $abandon = $X::Call($casMethod, [System.Linq.Expressions.Expression[]]@($state, $X::Constant(2), $X::Constant(0)))
     return @{
         Write   = $X::Lambda([Func[int]], $body, [System.Linq.Expressions.ParameterExpression[]]@()).Compile()
