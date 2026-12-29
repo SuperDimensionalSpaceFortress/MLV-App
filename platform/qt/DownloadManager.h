@@ -119,6 +119,8 @@ public:
     bool saveToDisk(const QString &filename, QIODevice *data);
     // True once the operation's result has been sent, or when there is none.
     bool isDownloadReady();
+    // All requests have ended and downloadsFinished(downloadSuccess()) is still to be sent.
+    bool resultWaits() const { return m_waitingResult != 0; }
     bool downloadSuccess();
     // Aborts all currently-tracked requests for the active operation. Active
     // replies are snapshotted and removed from tracking BEFORE abort() is

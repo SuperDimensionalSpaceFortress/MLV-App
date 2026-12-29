@@ -74,6 +74,8 @@ void Updater::cancel( void )
     m_inFlight = false;
     if( wasInFlight && m_manager )
     {
+        // The answer has come and only its result still waits: it keeps its success and its day, and is not reported.
+        if( m_manager->resultWaits() ) readAnswer( m_manager->downloadSuccess() );
         m_manager->abortDownloads();
     }
 }
@@ -85,27 +87,22 @@ void Updater::onDownloadsFinished( bool success )
         return;
     }
     m_inFlight = false;
+    const bool available = readAnswer( success );
+    emit checkFinished( available, m_checkSucceeded );
+}
 
-    if( !success )
-    {
-        m_changelog.clear();
-        m_downloadUrl.clear();
-        emit checkFinished( false, false );
-        return;
-    }
+// Takes over what the answer says, and returns whether it has an update.
+bool Updater::readAnswer( bool received )
+{
+    m_changelog.clear();
+    m_downloadUrl.clear();
+    m_checkSucceeded = false;
+    if( !received ) return false;
 
     bool parsedOk = false;
     const QJsonArray releases = parseReleaseList( m_manager->body(), &parsedOk );
-    if( !parsedOk )
-    {
-        m_changelog.clear();
-        m_downloadUrl.clear();
-        emit checkFinished( false, false );
-        return;
-    }
+    if( !parsedOk ) return false;
 
-    m_changelog.clear();
-    m_downloadUrl.clear();
     bool available = false;
     // An empty list has nothing to offer. A list without one version in its tags says nothing about the latest one.
     bool usable = releases.isEmpty();
@@ -135,7 +132,7 @@ void Updater::onDownloadsFinished( bool success )
     m_checkSucceeded = usable;
     // Not today: midnight can pass while the result waits for its turn, and during the parsing.
     if( usable ) m_answeredOn = m_manager->bodyDay();
-    emit checkFinished( available, usable );
+    return available;
 }
 
 QJsonArray Updater::parseReleaseList( const QByteArray &answer, bool *ok )

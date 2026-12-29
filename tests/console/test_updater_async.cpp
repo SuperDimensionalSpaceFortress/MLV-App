@@ -1571,6 +1571,71 @@ TEST(StartupUpdateCheck, TheDayIsReadBeforeTheBodyOfTheAnswer)
     ASSERT_TRUE(updater.answeredOn() == day);
 }
 
+// The user closes the update window when the answer has come and only its result still waits for its turn. The closed
+// window reports nothing, but its check has succeeded on the day of the answer, so it stands in for the startup check. An
+// answer that is no good, or has not come, leaves the startup check owed. The next check starts from nothing.
+TEST(StartupUpdateCheck, ACancelAfterTheAnswerKeepsItsSuccessAndItsDay)
+{
+    enum class Answer { None, UpToDate, Update, Unusable, Failed };
+    const QDate day(2026, 12, 29);
+    int faults = 0;
+    for (const Answer answer : {Answer::None, Answer::UpToDate, Answer::Update, Answer::Unusable, Answer::Failed}) {
+        for (const int daysBetween : {0, 1}) {
+            UpdaterFakeNetworkManager nam;
+            Updater updater(nullptr, QUrl(QStringLiteral("https://example.invalid/releases")), QStringLiteral("QTv1.16"), &nam);
+            QDate today = day;
+            updater.setToday([&today]() { return today; });
+            int reports = 0;
+            QObject::connect(&updater, &Updater::checkFinished, &updater, [&](bool, bool) { ++reports; });
+            StartupUpdateCheck startup;
+            startup.schedule();
+            startup.dialogOpened();
+            updater.checkForUpdatesAsync();
+            if (answer == Answer::UpToDate) nam.replies.last()->end(true, "[]");
+            if (answer == Answer::Update) nam.replies.last()->end(true, releaseList(QStringLiteral("QTv1.17")));
+            if (answer == Answer::Unusable) nam.replies.last()->end(true, "{}");
+            if (answer == Answer::Failed) nam.replies.last()->end(false, QByteArray());
+            today = day.addDays(daysBetween);
+            updater.cancel();
+            updater.cancel();
+            const bool standsIn = startup.dialogClosed(updater.checkSucceeded());
+            nextTurn();
+            const bool usable = answer == Answer::UpToDate || answer == Answer::Update;
+            const bool kept = standsIn == usable && startup.owed() == !usable && updater.checkSucceeded() == usable
+                           && updater.answeredOn() == (usable ? day : QDate()) && !updater.isChecking() && reports == 0;
+
+            updater.checkForUpdatesAsync();
+            const bool fresh = !updater.checkSucceeded() && !updater.answeredOn().isValid() && updater.getUpdateChangelog().empty();
+            nam.replies.last()->finishNow(false, QByteArray());
+            if (kept && fresh && !updater.checkSucceeded() && reports == 1) continue;
+            ++faults;
+            std::cout << "[cancel-after-answer] answer=" << static_cast<int>(answer) << " days between=" << daysBetween << " stands in=" << standsIn
+                      << " day=" << updater.answeredOn().toString(Qt::ISODate).toStdString() << " reports=" << reports << " next is fresh=" << fresh << "\n";
+        }
+    }
+    ASSERT_EQ(faults, 0);
+}
+
+// The time that has passed is taken when the reply ends, before the calendar is asked. An answer 1 ms before the limit
+// does not become late because that takes its time, and one at the limit is late however fast it goes.
+TEST(UpdaterAsync, AskingForTheDayDoesNotMakeAnAnswerLate)
+{
+    for (const int answeredAt : {29998, 29999, 30000, 30001}) {
+        for (const int calendarTakes : {0, 1, 2, 30000}) {
+            UpdaterFakeNetworkManager nam;
+            Updater updater(nullptr, QUrl(QStringLiteral("https://example.invalid/releases")), QStringLiteral("QTv1.16"), &nam);
+            qint64 now = 0;
+            updater.setIdleClock([&now]() { return now; }, [](int, std::function<void()>) {});
+            updater.setToday([&now, calendarTakes]() { now += calendarTakes; return QDate(2026, 12, 29); });
+            updater.checkForUpdatesAsync();
+            now = answeredAt;
+            nam.replies.last()->finishNow(true, "[]");
+            if (updater.checkSucceeded() != (answeredAt < 30000)) std::cout << "[idle-limit] answered at " << answeredAt << " ms, the calendar takes " << calendarTakes << " ms: success=" << updater.checkSucceeded() << "\n";
+            ASSERT_EQ(updater.checkSucceeded(), answeredAt < 30000);
+        }
+    }
+}
+
 // The check that found a handed-over update has recorded its day; the dialog that shows it has no day of its own.
 TEST(StartupUpdateCheck, OnlyAnOwnUsableAnswerHasADay)
 {

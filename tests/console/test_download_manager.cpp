@@ -809,6 +809,34 @@ TEST(DownloadManager, ACallThatIsDueWhileAJoinedRequestEndsSendsNothing)
     ASSERT_TRUE(results == std::vector<bool>({false}));
 }
 
+// A has failed, B has joined it, and a third request is made while the end of B is being worked out. It joins too: the
+// operation is not over between the two, and the failure of A stays.
+TEST(DownloadManager, ARequestMadeWhileAJoinedOneEndsJoinsTheSameOperation)
+{
+    FakeNetworkAccessManager net;
+    DownloadManager manager(&net, nullptr, true);
+    bool startAnother = false;
+    manager.setIdleClock([&]() {
+        if (startAnother) {
+            startAnother = false;
+            manager.doDownload(QUrl("https://example.invalid/releases"));
+        }
+        return qint64(0);
+    }, [](int, std::function<void()>) {});
+    std::vector<bool> results;
+    QObject::connect(&manager, &DownloadManager::downloadsFinished, &manager, [&](bool success) { results.push_back(success); });
+    manager.doDownload(QUrl("https://example.invalid/releases"));
+    net.createdReplies.last()->failNow();
+    manager.doDownload(QUrl("https://example.invalid/releases"));
+    startAnother = true;
+    net.createdReplies.last()->succeedNow("[]");
+    ASSERT_EQ(3, net.createdReplies.size());
+    net.createdReplies.last()->succeedNow("[]");
+    nextTurn();
+    std::cout << "[own-result] a request made while a joined one ends: results=" << results.size() << " success=" << manager.downloadSuccess() << "\n";
+    ASSERT_TRUE(results == std::vector<bool>({false}));
+}
+
 // The receiver may delete the manager, as MainWindow does with the checker that owns it. A manager that is gone before its
 // result is due sends none.
 TEST(DownloadManager, TheManagerMayGoBeforeItsResultAndInTheReceiverOfIt)

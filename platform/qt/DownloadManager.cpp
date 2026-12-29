@@ -241,10 +241,12 @@ void DownloadManager::downloadFinished(QNetworkReply *reply)
         // stale file.
         return;
     }
-    // First of all: midnight can pass while the body is read.
+    // Both clocks before anything else, as all of it takes time: the limit
+    // must not pass while the day is looked up, nor midnight while the body
+    // is read. The reply still counts as running, so there is no idle point.
+    const bool tooLate = m_keepInMemory && idleLimitOver(reply, m_now());
     const QDate endedOn = m_keepInMemory ? m_today() : QDate();
     currentDownloads.removeAll(reply);
-    const bool tooLate = m_keepInMemory && idleLimitOver(reply, m_now());
     m_lastSign.remove(reply);
 
     m_downloadSucess = false;

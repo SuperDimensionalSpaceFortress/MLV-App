@@ -63,6 +63,7 @@ private slots:
     void onDownloadsFinished( bool success );
 
 private:
+    bool readAnswer( bool received );
     static QJsonArray parseReleaseList( const QByteArray &answer, bool *ok );
     DownloadManager *m_manager;
     ChangeLog m_changelog;
