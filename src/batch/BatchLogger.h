@@ -17,8 +17,8 @@ public:
     /* Write a line to stdout (and mirror to log file if open). */
     static void out(const QString &line);
 
-    /* Write a line to stderr (and mirror to log file if open). */
-    static void err(const QString &line);
+    /* Write a line to stderr (and mirror to log file if open). progressEvent false: never a --progress-json event. */
+    static void err(const QString &line, bool progressEvent = true);
 
     /* Flush and close the log file. */
     static void shutdown();

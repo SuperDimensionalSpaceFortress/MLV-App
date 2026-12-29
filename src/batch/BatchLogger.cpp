@@ -83,7 +83,7 @@ void BatchLogger::out(const QString &line)
     }
 }
 
-void BatchLogger::err(const QString &line)
+void BatchLogger::err(const QString &line, bool progressEvent)
 {
     QTextStream e(stderr);
     e << line;
@@ -95,7 +95,7 @@ void BatchLogger::err(const QString &line)
      * r9 (adversary 646e6838 A2, card BATCHLOG-CONTROL-CHAR-1): one err() call is ONE record, and it reaches the record
      * sink whole. A line break inside it (a POSIX clip name or path) is the record's own text: it is never cut there, so
      * the record keeps its fields, and never split there, so text after it can never become an event of its own. */
-    if( s_recordSink
+    if( s_recordSink && progressEvent
      && ( line.startsWith( QStringLiteral("[BATCH] ERROR") ) || line.startsWith( QStringLiteral("[BATCH] WARNING") )
        || line.startsWith( QStringLiteral("[BATCH] RENDER_CANCELLED ") )
        || line.startsWith( QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED ") ) ) )

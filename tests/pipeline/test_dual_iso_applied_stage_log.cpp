@@ -833,6 +833,36 @@ TEST(DualIsoAppliedOutcome, IsolatedRunOfAForcedHqClipTakesWhatIsSetAfterALiveRu
     ASSERT_TRUE(as_asked);
 }
 
+// (adversary c2764304 A3) A slider that is moved and set back to the found value before any live run has set that value: it is
+// a request. The sliders write the field and then reset the pixel maps (MainWindow.cpp, the EV and black delta sliders). A
+// reset alone, as every other raw control makes one, sets nothing.
+TEST(DualIsoAppliedOutcome, IsolatedRunOfAForcedHqClipTakesASliderSetBackToTheFoundValue)
+{
+    for (const char * const slider : { "none", "ev", "black" })
+    {
+        ForcedHqMemoryClip clip(kMemoryAutomatic);
+        llrawprocObject_t * shared = clip.video->llrawproc;
+        const MemoryRun automatic = isolatedMemoryRun(clip, 1);
+        ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), liveMemoryRun(clip, 0, false).outcome);
+        const MemoryCalibration found = { "found", shared->diso_auto_correction, shared->diso_ev_correction, shared->diso_black_delta };
+        const bool ev = std::strcmp(slider, "ev") == 0;
+        const bool black = std::strcmp(slider, "black") == 0;
+        for (const bool back : { false, true })
+        {
+            if (ev) shared->diso_ev_correction = back ? found.ev : -3.0;
+            if (black) shared->diso_black_delta = back ? found.black : found.black + 1;
+            llrpResetFpmStatus(clip.video);
+            llrpResetBpmStatus(clip.video);
+        }
+        ForcedHqMemoryClip fresh(found);
+        const MemoryRun expected = ev || black ? isolatedMemoryRun(fresh, 1) : automatic;
+        const MemoryRun run = isolatedMemoryRun(clip, 1);
+        printMemoryRun(slider, "set_back", 1, clip, run, expected);
+        ASSERT_EQ(static_cast<int>(ev || black ? LLRP_DUAL_ISO_OUTCOME_APPLIED : LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED), expected.outcome);
+        ASSERT_TRUE(run == expected);
+    }
+}
+
 namespace
 {
 

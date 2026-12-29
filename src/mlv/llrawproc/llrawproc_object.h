@@ -216,7 +216,8 @@ static inline int llrawproc_shared_calibration_is_found(const llrawprocObject_t 
         && shared->diso_black_delta == shared->diso_found.diso_black_delta;
 }
 
-/* A live run calls this, with llrawproc_mutex held, when it takes the fields and again before it writes its match. */
+/* Called with llrawproc_mutex held: by a live run when it takes the fields and again before it writes its match, and by
+ * llrpResetFpmStatus, which follows every edit. */
 static inline void llrawproc_note_requested_calibration(llrawprocObject_t *shared)
 {
     if (llrawproc_shared_calibration_is_found(shared)) return;

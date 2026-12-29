@@ -9649,6 +9649,9 @@ void llrpResetFpmStatus(mlvObject_t * video)
     pthread_mutex_lock(&video->llrawproc_mutex);
     reset_fpm_status(&(video->llrawproc->focus_pixel_map), &(video->llrawproc->fpm_status));
     llrawproc_bump_focus_map_version(video->llrawproc);
+    /* Every control that edits the dual ISO calibration calls this after its write. Noted here, an edit stays a request
+     * when the next one sets the found value again before any live run. */
+    llrawproc_note_requested_calibration(video->llrawproc);
     pthread_mutex_unlock(&video->llrawproc_mutex);
 }
 

@@ -3818,6 +3818,31 @@ TEST(BatchRunnerCli, RenderFailureNamesAPartialThatStaysHeld)
     ASSERT_EQ(2000, static_cast<int>(removal.now)); /* it tried up to the bound, and no longer */
 }
 
+/* BATCH-FORCED-DUAL-ISO-METER-CALIBRATION-1 r4 (adversary A2): both kinds of stop end in the same exit, but only a refused merge is
+ * a dual ISO stop in the JSON progress. A render that failed is an error event, with dual ISO off and with a forced clip whose raw read
+ * failed before the merge. */
+TEST(BatchRunnerCli, AFailedRenderIsNoDualIsoStopInTheProgress)
+{
+    for( const bool forcedHqRawFailure : { false, true } )
+    {
+        BatchLogger::setProgressSink(&captureEvents, &captureRecord);
+        const PlainExport r = forcedHqRawFailure ? exportPlainClip(0, -1, true) : exportPlainClip(2);
+        int stops = 0;
+        int errors = 0;
+        for( const QJsonObject &o : s_events )
+        {
+            if( o.value(QStringLiteral("stage")).toString() == QStringLiteral("dual_iso_aborted") ) ++stops;
+            for( const QJsonValue &v : o ) if( v.toString().contains(QStringLiteral("RENDER_FRAME_FAILED")) ) { ++errors; break; }
+        }
+        std::printf("[FORCED-EVENTS] forced_raw_failure=%d exit=%d events=%d dual_iso_stops=%d render_errors=%d\n",
+                    forcedHqRawFailure ? 1 : 0, r.exitCode, (int)s_events.size(), stops, errors);
+        ASSERT_EQ(4, r.exitCode);
+        ASSERT_EQ(0, r.finals);
+        ASSERT_EQ(1, errors);
+        ASSERT_EQ(0, stops);
+    }
+}
+
 /* TIMING_SWEEP: the removal alone, over how long the file is held (0 to 2500 ms and for good), how long one try takes, and how
  * late a wait ends (sol r5: asked for 1 ms at 1999 ms, awake at 2015 ms). Here a try starts at the reading before it, so none starts
  * later than 2000 ms after the first: the loop does not know when the file is let go, so a try after the bound would remove the file
