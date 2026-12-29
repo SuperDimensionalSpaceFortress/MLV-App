@@ -171,6 +171,38 @@ TEST(DualIsoDetect, EachLimitIsPinnedOnBothSides)
     ASSERT_ANSWER( YES, ask( lit( 20 ), 256, 1024 ) );
 }
 
+/* "One in eight" against the exact share, for every height from 400 to 1100 in steps of 7 and lit tiles on both sides of the
+ * limit. 32 of 260 tiles is 0.123 and too few; a limit rounded down to whole tiles let it pass. */
+TEST(DualIsoDetect, OneTileInEightIsNotRounded)
+{
+    const Level dual = rows( { 1600, 1600, 400, 400 } );
+    ASSERT_ANSWER( UNKNOWN, ask( [&dual]( int x, int y ) { return y >= 84 && y < 116 ? dual( x, y ) : 0.0; }, 256, 430 ) );
+    int points = 0;
+    int roundedWouldPass = 0;
+    for( int h = 400; h <= 1100; h += 7 )
+    {
+        const int margin = h * 20 / 100;
+        const int y0 = margin / 4 * 4;
+        const int tileRows = ( h - margin - y0 ) / 4;
+        for( int litRows = std::max( 0, tileRows / 8 - 1 ); litRows <= tileRows / 8 + 2; ++litRows )
+        {
+            const int tiles = 4 * tileRows;
+            const int counted = 4 * litRows;
+            const bool enough = counted >= 32 && 8 * counted >= tiles;
+            const llrpDualIsoPixelAnswer_t got =
+                ask( [&dual, y0, litRows]( int x, int y ) { return y >= y0 && y < y0 + 4 * litRows ? dual( x, y ) : 0.0; }, 64, h );
+            if( ( got == LLRP_DISO_PIXELS_YES ) != enough )
+                std::printf( "    %d lines: %d of %d tiles: %s\n", h, counted, tiles, name( got ) );
+            ASSERT_TRUE( got == ( enough ? LLRP_DISO_PIXELS_YES : LLRP_DISO_PIXELS_UNKNOWN ) );
+            ++points;
+            roundedWouldPass += !enough && counted >= 32 && counted >= tiles / 8;
+        }
+    }
+    std::printf( "    one in eight: %d points, %d where a rounded limit differs\n", points, roundedWouldPass );
+    ASSERT_EQ( 404, points );
+    ASSERT_TRUE( roundedWouldPass > 0 );
+}
+
 TEST(DualIsoDetect, EveryBandWithEnoughTilesMustShowThePattern)
 {
     // bands of a 500-pixel frame: 100..174, 174..248, 248..322, 322..396 (74 wide)
@@ -408,6 +440,57 @@ TEST(DualIsoPixelDecision, TheBudgetHoldsForEveryReadTime)
     ASSERT_TRUE( overBudget > 0 && overBudget < rowsRun );
 }
 
+/* TIMING-BOUND-SWEEP: the time a decision reports is the time that was tested. The clock moves by 0 to 406 ms at every
+ * reading (steps of 7) and by 0, 100 or 399 ms in every read, so the budget runs out between any two steps of the check. */
+TEST(DualIsoPixelDecision, ADecisionNeverReportsATimeOverTheBudget)
+{
+    using dualisopixels::Decision;
+    // the readings of a two-frame clip: start, before each read, after the last. A further one would say 2000.
+    FakeClip two;
+    two.letters = "yy";
+    const std::vector<double> readings = { 0.0, 0.0, 1000.0, 1999.0, 2000.0 };
+    size_t at = 0;
+    const dualisopixels::Result last = dualisopixels::checkFrames(
+        two.input(), two.reader(), [&]() { return readings[std::min( at++, readings.size() - 1 )]; } );
+    ASSERT_TRUE( last.decision == Decision::Found );
+    ASSERT_TRUE( last.ms == 1999.0 );
+
+    int points = 0;
+    int decided = 0;
+    for( const char *letters : { "yyyyy", "uuuuu", "yn" } )
+        for( const double readMs : { 0.0, 100.0, 399.0 } )
+            for( int tick = 0; tick <= 406; tick += 7 )
+            {
+                FakeClip clip;
+                clip.letters = letters;
+                clip.readMs = readMs;
+                const dualisopixels::Result r = dualisopixels::checkFrames(
+                    clip.input(), clip.reader(), [&clip, tick]() { const double t = clip.now; clip.now += tick; return t; } );
+                const bool inTime = r.ms < 2000.0;
+                if( ( r.decision != Decision::Incomplete ) != inTime )
+                    std::printf( "    %s read %.0f tick %d: decision=%d ms=%.0f\n", letters, readMs, tick,
+                                 static_cast<int>( r.decision ), r.ms );
+                ASSERT_EQ( inTime, r.decision != Decision::Incomplete );
+                ASSERT_EQ( !inTime, r.reason == QStringLiteral( "budget" ) );
+                ++points;
+                decided += inTime;
+            }
+    std::printf( "    clock sweep: %d points, %d decided in time\n", points, decided );
+    ASSERT_EQ( 531, points );
+    ASSERT_TRUE( decided > 0 && decided < points );
+
+    // a read that fails: "read" inside the budget, "budget" from 2000 ms on
+    for( int readMs = 1900; readMs <= 2100; readMs += 25 )
+    {
+        FakeClip clip;
+        clip.letters = "xyyyy";
+        clip.readMs = readMs;
+        const dualisopixels::Result r = clip.check();
+        ASSERT_TRUE( r.decision == Decision::Incomplete );
+        ASSERT_TRUE( r.reason == QLatin1String( readMs < 2000 ? "read" : "budget" ) );
+    }
+}
+
 TEST(DualIsoPixelDecision, OnlyAnUnaskedReceiptOfAnUnmarkedClipIsAsked)
 {
     const auto run = []( const std::function<void( ReceiptSettings &, FakeVideo & )> &change, uint32_t frames = 5 )
@@ -570,6 +653,25 @@ TEST(DualIsoPixelDecision, TheReceiptTag)
     // nothing a writer writes: left alone as decided
     for( const char *text : { "", " 0", "3", "-1", "bad", "0x0", "99999999999" } )
         ASSERT_EQ( 1, read( QByteArray( "<dualIsoPixelCheck>" ) + text + "</dualIsoPixelCheck>" ) );
+    for( const char *text : { "-0", "00", "000000000", "01", "+0", "0 " } )
+        ASSERT_EQ( 1, read( QByteArray( "<dualIsoPixelCheck>" ) + text + "</dualIsoPixelCheck>" ) );
+    // every text of up to three of these characters: only "0", "1" and "2" are what the writer writes
+    const std::string alphabet = "0123-+ .x";
+    std::vector<std::string> texts = { "" };
+    for( size_t from = 0, length = 1; length <= 3; ++length )
+    {
+        const size_t to = texts.size();
+        for( ; from < to; ++from )
+            for( const char c : alphabet ) texts.push_back( texts[from] + c );
+    }
+    ASSERT_EQ( 1 + 9 + 81 + 729, static_cast<int>( texts.size() ) );
+    for( const std::string &text : texts )
+    {
+        const int want = text == "0" ? 0 : text == "2" ? 2 : 1;
+        const int got = read( QByteArray( "<dualIsoPixelCheck>" ) + text.c_str() + "</dualIsoPixelCheck>" );
+        if( got != want ) std::printf( "    \"%s\" reads as %d, want %d\n", text.c_str(), got, want );
+        ASSERT_EQ( want, got );
+    }
     // another element, and one of an extension
     ASSERT_EQ( -1, read( "<dualIso>0</dualIso>" ) );
     ASSERT_EQ( -1, read( "<x:dualIsoPixelCheck xmlns:x=\"urn:x\">0</x:dualIsoPixelCheck>" ) );
@@ -671,6 +773,9 @@ TEST(DualIsoPixelGuiWiring, TheFieldFollowsTheReceipt)
         { "bool MainWindow::addClipToExportQueue(", "receipt->setDualIsoPixelCheck( GET_RECEIPT( row )->dualIsoPixelCheck() );" },
         { "void MainWindow::on_actionResetReceipt_triggered()",
           "ACTIVE_RECEIPT->setDualIsoPixelCheck( receipt->dualIsoPixelCheck() );" },
+        // both sides of the parity run ask the clip: setSliders for the GUI side, this call for the headless one
+        { "int MainWindow::runReceiptParity(",
+          "dualisopixels::resolveReceiptDualIso( &headlessReceipt, video ); ReceiptApplier::applyToMlv( &headlessReceipt, video, processing );" },
     };
     for( const Row &row : table )
     {

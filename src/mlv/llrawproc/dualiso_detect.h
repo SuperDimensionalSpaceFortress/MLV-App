@@ -133,7 +133,7 @@ static inline llrpDualIsoPixelAnswer_t llrpDetectDualIsoRows( const uint16_t * r
         flat += votes[band][4];
     }
     counted = flat + patternVotes[0] + patternVotes[1] + patternVotes[2] + patternVotes[3];
-    if( counted < LLRP_DISO_DETECT_MIN_TILES || counted < tiles / LLRP_DISO_DETECT_MIN_TILE_DIVISOR )
+    if( counted < LLRP_DISO_DETECT_MIN_TILES || (int64_t)counted * LLRP_DISO_DETECT_MIN_TILE_DIVISOR < tiles )
         return LLRP_DISO_PIXELS_UNKNOWN;
     if( (double)flat > LLRP_DISO_DETECT_NO_SHARE * (double)counted ) return LLRP_DISO_PIXELS_NO;
 

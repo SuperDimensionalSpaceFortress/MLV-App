@@ -26,8 +26,10 @@ inline bool readReceiptXmlElement( QXmlStreamReader *xmlReader, ReceiptSettings 
 {
     if( !xmlReader || !receipt || !xmlReader->isStartElement() ) return false;
     if( !xmlReader->namespaceUri().isEmpty() || xmlReader->name() != QLatin1String( "dualIsoPixelCheck" ) ) return false;
-    const int value = rawlevels::strictReceiptInt( xmlReader->readElementText(), kCheckWithoutTag );
-    receipt->setDualIsoPixelCheck( value >= 0 && value <= 2 ? value : kCheckWithoutTag );
+    /* exactly what writeReceiptXml writes: "-0" or "00" is not a 0, which would let the clip be asked */
+    const QString text = xmlReader->readElementText();
+    const bool written = text == QLatin1String( "0" ) || text == QLatin1String( "1" ) || text == QLatin1String( "2" );
+    receipt->setDualIsoPixelCheck( written ? text.toInt() : kCheckWithoutTag );
     return true;
 }
 

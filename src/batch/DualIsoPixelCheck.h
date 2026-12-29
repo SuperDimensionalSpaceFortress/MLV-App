@@ -6,7 +6,8 @@
  * RECEIPT (the state "Force On" gives), so the renderer, the caches, the exports and Look Assist all read the same mode.
  *
  * Shared by the GUI (MainWindow::setSliders), batch (ReceiptApplier::applyToMlv) and the session thumbnails. The user's
- * own choice wins: the receipt field dualIsoPixelCheck says whether the clip was asked, and it is asked once. */
+ * own choice wins: the receipt field dualIsoPixelCheck says whether the clip was asked, and a clip whose receipt holds an
+ * answer is not asked again. A thumbnail asks on its own copy of the receipt, so the full open still asks for itself. */
 
 #include <vector>
 
@@ -28,8 +29,8 @@ enum Check
     Found = 2
 };
 
-/* A clip is found on this many YES frames and no NO frame. Three of the five sampled frames, so a short passage that looks
- * like Dual ISO does not decide. */
+/* A clip is found on this many YES frames and no NO frame. Three of the five sampled frames, so a passage that covers one or
+ * two of them does not decide. Only the sampled frames are looked at. */
 constexpr int kFramesForFound = 3;
 /* Clips of 2 to 4 frames: every frame says YES, and there are at least this many. */
 constexpr int kFramesForFoundShort = 2;
@@ -50,8 +51,9 @@ struct Result
     double ms = 0.0;
 };
 
-/* The pure core: no clip, no receipt. Reads rawlevels::sampleFrames of the clip inside rawlevels::kBudgetMs and stops at the
- * first NO, so an ordinary clip normally costs one frame read. input.headerBlack / headerWhite are the levels to judge by. */
+/* The pure core: no clip, no receipt. Reads rawlevels::sampleFrames of the clip and stops at the first NO, so an ordinary
+ * clip normally costs one frame read. No read starts once rawlevels::kBudgetMs is spent; a read that blocks is not cut
+ * short, but an answer that comes after the budget decides nothing. input.headerBlack / headerWhite are the levels to judge by. */
 Result checkFrames( const rawlevels::Input &input, const rawlevels::FrameReader &reader,
                     const rawlevels::Clock &clock = rawlevels::Clock() );
 

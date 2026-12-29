@@ -81,7 +81,7 @@ Result checkFrames( const rawlevels::Input &input, const rawlevels::FrameReader 
         for( const uint32_t frame : frames )
         {
             if( now() - start >= rawlevels::kBudgetMs ) return incomplete( "budget" );
-            if( !reader( frame, pixels.data() ) ) return incomplete( "read" );
+            if( !reader( frame, pixels.data() ) ) return incomplete( now() - start >= rawlevels::kBudgetMs ? "budget" : "read" );
             const llrpDualIsoPixelAnswer_t answer = llrpDetectDualIsoRows( pixels.data(), input.width, input.height, input.bpp,
                                                                            input.headerBlack, input.headerWhite );
             result.answers.push_back( answer );
@@ -92,10 +92,11 @@ Result checkFrames( const rawlevels::Input &input, const rawlevels::FrameReader 
     {
         return incomplete( "error" );   /* no memory for the frame, or the reader threw */
     }
-    /* as in the RAW levels step: a decision reached after the budget is not a decision */
-    if( now() - start >= rawlevels::kBudgetMs ) return incomplete( "budget" );
-    result.decision = decide( result.answers, input.frameCount );
+    /* as in the RAW levels step: a decision reached after the budget is not a decision. One clock reading is both tested
+     * and reported, so a decision never carries a time at or over the budget. */
     result.ms = now() - start;
+    if( result.ms >= rawlevels::kBudgetMs ) return incomplete( "budget" );
+    result.decision = decide( result.answers, input.frameCount );
     return result;
 }
 

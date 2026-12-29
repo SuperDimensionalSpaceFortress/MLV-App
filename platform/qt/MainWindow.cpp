@@ -9860,6 +9860,8 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     setMlvProcessing( video, processing );
     disableMlvCaching( video );
     setMlvCpuCores( video, cores );
+    // AUTO-DISO-PIXEL-RESCUE-1: setSliders asked the clip for the GUI side, and a batch export asks it too.
+    dualisopixels::resolveReceiptDualIso( &headlessReceipt, video );
     ReceiptApplier::applyToMlv( &headlessReceipt, video, processing );
     const ReceiptGradeResult grade = ReceiptGradeApplier::applyGrade( &headlessReceipt, video, processing );
     ReceiptGradeApplier::applyDebayer( &headlessReceipt, video );
