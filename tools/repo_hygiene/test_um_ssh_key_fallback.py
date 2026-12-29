@@ -727,7 +727,7 @@ class UmSshKeyFallbackTests(unittest.TestCase):
                     rc, out, text, _ = self._run_inner(inner, shell=shell)
                     self.assertEqual(rc, 124, text)
                     self.assertTrue(receipt.is_file(), "receipt not at the literal path\n" + text)
-                    self.assertIn('"outcome"', receipt.read_text(encoding="ascii"))
+                    self.assertIn('"outcome"', receipt.read_text(encoding="ascii"), self._receipt_seen(receipt, rc, text))
                     receipt.unlink()
                     self.assertFalse((self.tmp / "receiptA.json").exists(), text)
                     self.assertFalse((self.tmp / "receipt.json").exists(), text)
@@ -1002,7 +1002,7 @@ class UmSshKeyFallbackTests(unittest.TestCase):
         rc, out, text, elapsed = self._run_inner(inner)
         self.assertIn("RC|124|124", text)
         self.assertIn("timeout receipt not written within 2 s", text, "call 1's open was not held past the grace\n" + text)
-        self.assertIn("abandoned before it opened the file", text)
+        self.assertIn("abandoned before it replaced the file", text)
         self.assertNotIn("a late write may still land", text, "call 1 claimed a late write may land, but it was abandoned\n" + text)
         self.assertIn("EXCLUSIVE-OK", text)
         self.assertIn('"timeoutSeconds": 3', receipt.read_text(encoding="ascii"),
@@ -1085,8 +1085,10 @@ $nt = [System.Threading.Tasks.Task]::Run($newer.Write)
                 self.assertIn("L|0|2|1|NEWER", lines, "the late open replaced the newer receipt\n" + text)
         # RED side: each mutant breaks the protocol in one place and must be seen, so the check is not vacuous.
         source = UM_SSH.read_text(encoding="ascii")
-        for name, old, new in (("the open truncates (FileMode.Create)", "[System.IO.FileMode]::OpenOrCreate", "[System.IO.FileMode]::Create"),
-                               ("the write ignores the claim", "$X::IfThen($claim, $write)", "$write"),
+        for name, old, new in (("the open truncates the receipt itself",
+                                "@($newName,\n        $X::Constant([System.IO.FileMode]::CreateNew)",
+                                "@($receiptName,\n        $X::Constant([System.IO.FileMode]::Create)"),
+                               ("the write ignores the claim", "$X::IfThen($claim, $place)", "$place"),
                                ("the abandon never wins", "$X::Constant(2), $X::Constant(0)", "$X::Constant(2), $X::Constant(5)")):
             with self.subTest(mutant=name):
                 self.assertEqual(source.count(old), 1, "mutant site moved: " + old)
@@ -1852,6 +1854,102 @@ foreach ($s in 0, 1000, 1900, 2000, 2100) { foreach ($c in 0, 50, 100, 200, 1000
         self.assertFalse(receipt.exists(), text)
         self.assertIn("timeout receipt not written:", text)
         self.assertIn("no-such-folder", text)
+
+    # ---- CI-FLAKE-UM-SSH-RECEIPT-EMPTY-READ-1: the receipt name never holds an empty or cut record ---------
+
+    OLDER = '{"outcome": "older-record"}'
+
+    @staticmethod
+    def _receipt_seen(receipt, rc, text):
+        """What a row saw of a receipt, so that a failure names its cause: exit code, size, file times, output."""
+        try:
+            st = os.stat(receipt)
+            seen = "size=%d created=%.3f modified=%.3f read_at=%.3f" % (st.st_size, st.st_ctime, st.st_mtime, time.time())
+        except OSError as error:
+            seen = "stat failed: %s" % error
+        return "rc=%s %s\n%s" % (rc, seen, text)
+
+    def _shells(self):
+        winps = shutil.which("powershell")
+        return [("pwsh", None)] + ([("powershell 5.1", winps)] if winps else [])
+
+    def _receipt_folder(self, older):
+        folder = self.tmp / ("receipt-%d" % len(list(self.tmp.glob("receipt-*"))))
+        folder.mkdir()
+        receipt = folder / "um-r12.json"
+        if older:
+            receipt.write_text(self.OLDER, encoding="ascii")
+        return folder, receipt
+
+    def test_R12_a_call_that_ends_half_way_through_the_receipt_leaves_no_empty_one(self):
+        """The writer is held between opening its file and writing it (seam receipt-write), the call gives up after
+        the grace and the process ends, as on a loaded host. The receipt name then held a 0-byte file (the hosted
+        failure of test_H5: the file was there and read ''). It must hold nothing, or the older record, whole."""
+        self._place(self.explicit_key)
+        for label, shell in self._shells():
+            for older in (False, True):
+                with self.subTest(shell=label, older=older):
+                    _, receipt = self._receipt_folder(older)
+                    rc, out, text, _ = self._run_inner(self._receipt_inner(receipt, 2),
+                                                       {"MLV_UM_SSH_TEST_STALL": "receipt-write=60000"}, shell=shell)
+                    self.assertEqual(rc, 124, text)
+                    self.assertIn("timeout receipt not written within 2 s", text)
+                    have = receipt.read_text(encoding="ascii") if receipt.exists() else None
+                    self.assertEqual(have, self.OLDER if older else None, self._receipt_seen(receipt, rc, text))
+
+    def test_R12_a_reader_during_the_receipt_write_sees_no_empty_or_cut_record(self):
+        """The same hold in a long-lived host, where the half-way point is observed and not assumed: once the writer's
+        new file is there (bounded poll), the receipt name is absent or holds the older record. When the writer ends
+        it was abandoned: the name is unchanged and the new file is gone."""
+        self._place(self.explicit_key)
+        for label, shell in self._shells():
+            for older in (False, True):
+                with self.subTest(shell=label, older=older):
+                    folder, receipt = self._receipt_folder(older)
+                    inner = (
+                        "& '%s' -Command x -SshPath '%s' -TimeoutSeconds 2 -KeyPath '%s' -ReceiptPath '%s'; $rc = $LASTEXITCODE; "
+                        "function New-Files { @(Get-ChildItem -LiteralPath '%s' -Filter 'um-ssh-*.tmp').Count }; "
+                        "function Show-Name([string]$Tag) { $f = '%s'; if (Test-Path -LiteralPath $f) { $Tag + '|' + [System.IO.File]::ReadAllText($f) } else { $Tag + '|ABSENT' } }; "
+                        "$end = [DateTime]::UtcNow.AddSeconds(30); while ((New-Files) -eq 0 -and [DateTime]::UtcNow -lt $end) { Start-Sleep -Milliseconds 50 }; "
+                        "'NEW|' + (New-Files); Show-Name 'HALF'; "
+                        "$end = [DateTime]::UtcNow.AddSeconds(30); while ((New-Files) -ne 0 -and [DateTime]::UtcNow -lt $end) { Start-Sleep -Milliseconds 50 }; "
+                        "'NEW|' + (New-Files); Show-Name 'AFTER'; exit $rc") % (
+                        str(self.script).replace("'", "''"), str(self._hung_ssh()).replace("'", "''"),
+                        str(self.explicit_key).replace("'", "''"), str(receipt).replace("'", "''"),
+                        str(folder).replace("'", "''"), str(receipt).replace("'", "''"))
+                    rc, out, text, _ = self._run_inner(inner, {"MLV_UM_SSH_TEST_STALL": "receipt-write=8000"}, shell=shell)
+                    self.assertEqual(rc, 124, text)
+                    name = self.OLDER if older else "ABSENT"
+                    self.assertEqual(out.splitlines(), ["NEW|1", "HALF|" + name, "NEW|0", "AFTER|" + name], text)
+                    self.assertIn("abandoned before it replaced the file", text)
+
+    def test_R12_a_receipt_that_cannot_be_written_keeps_the_older_one_whole(self):
+        """A real write failure, no seam: this process holds the older receipt open with a byte-range lock, so it can
+        be neither written into nor replaced. It was emptied first (SetLength 0) and left at 0 bytes. Now it stays
+        whole, the call says so and exits 124, and leaves no other file. A host too slow to finish inside the grace
+        says 'not written within' instead: the older record must still be whole, and only then may the abandoned new
+        file be left (the process ended first). Replacing an older receipt is covered, without a grace, by
+        test_R9_A3_receipt_writer_claim_is_exact_at_every_interleaving."""
+        import msvcrt
+        self._place(self.explicit_key)
+        for label, shell in self._shells():
+            with self.subTest(shell=label):
+                folder, receipt = self._receipt_folder(True)
+                inner = self._receipt_inner(receipt, 2)
+                with open(receipt, "rb") as held:
+                    msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 4096)
+                    try:
+                        rc, out, text, _ = self._run_inner(inner, shell=shell)
+                    finally:
+                        held.seek(0)
+                        msvcrt.locking(held.fileno(), msvcrt.LK_UNLCK, 4096)
+                self.assertEqual(rc, 124, text)
+                self.assertEqual(receipt.read_text(encoding="ascii"), self.OLDER, self._receipt_seen(receipt, rc, text))
+                self.assertIn("timeout receipt not written", text)
+                abandoned = "timeout receipt not written within" in text
+                others = [p.name for p in folder.iterdir() if p.name != receipt.name
+                          and not (abandoned and p.name.startswith("um-ssh-") and p.name.endswith(".tmp"))]
+                self.assertEqual(others, [], text)
 
     def test_H3_a_test_net_receipt_or_temp_share_cannot_hold_exit_124(self):
         """The same two sites with real unreachable input (TEST-NET-1, RFC 5737; no host answers, no real share):

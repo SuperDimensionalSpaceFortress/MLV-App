@@ -204,9 +204,10 @@ function Resolve-UmSshKeyPath([string]$Path, [long]$DeadlineMs = $budgetMs) {
 }
 # Test seam (UM-SSH-FLEET-KEY-FALLBACK-HARDEN-1): MLV_UM_SSH_TEST_STALL='<stage>=<ms>[,...]' makes the bounded
 # wait of that stage also wait for a <ms> delay, as a stalled share would. Stages: session-path, normalize,
-# exists, temp-path, temp-dir, receipt. Two more stall work itself rather than the wait: receipt-cold (the writer's
-# cold start) and receipt-open (the receipt file's open, on the worker). Unset, it changes nothing; no real share is
-# ever needed to test a stall. Only ASCII digits are read ([0-9], not \d, which also matches other scripts' digits: b0ceeff6 A4).
+# exists, temp-path, temp-dir, receipt. Three more stall work itself rather than the wait: receipt-cold (the writer's
+# cold start), receipt-open (before the receipt writer opens its new file, on the worker) and receipt-write (after that
+# open, before the bytes are written). Unset, it changes nothing; no real share is ever needed to test a stall. Only
+# ASCII digits are read ([0-9], not \d, which also matches other scripts' digits: b0ceeff6 A4).
 $stallMs = @{}
 if ($env:MLV_UM_SSH_TEST_STALL) {
     foreach ($pair in ($env:MLV_UM_SSH_TEST_STALL -split ',')) {
@@ -340,39 +341,73 @@ function Stop-UmSshTree([System.Diagnostics.Process]$Proc) {
 # share can delay exit 124 by at most that (adversary r2 pass on 56023fc1 advisory A2; r3 A3, r4 advisory
 # A2). The path is resolved as the key is (~, relative, root-relative and drive-relative spellings as
 # Set-Content took them; another drive's location through the bounded session lookup, HARDEN-1 pass on
-# b0ceeff6 A2). The write is ONE delegate on a worker thread that opens, writes and closes the file itself, so
-# an open that returns after the grace still closes its own handle: no stream is left undisposed holding the
+# b0ceeff6 A2). The write is ONE delegate on a worker thread that opens, writes and closes its file itself, so
+# an open that returns after the grace still closes its own handle: no stream is left undisposed holding a
 # file in a long-lived host (b0ceeff6 A3). A runspace cannot do this: the host waits for it at exit, which held
-# exit 124 for the whole stall. See New-UmSshReceiptJob for how a late open is kept from replacing a newer receipt.
+# exit 124 for the whole stall. The receipt name itself is never opened for writing: the record is written to a
+# new file in the same folder and put in place in one step, so the name holds the older record, the new one or
+# nothing, never an empty or cut one, even when the call ends half way (CI-FLAKE-UM-SSH-RECEIPT-EMPTY-READ-1).
+# See New-UmSshReceiptJob for how a late writer is kept from replacing a newer receipt.
 $receiptGraceMs = 2000
 $receiptOpenMethod = [System.IO.File].GetMethod('Open', [Type[]]@([string], [System.IO.FileMode], [System.IO.FileAccess], [System.IO.FileShare]))
 $casMethod = [System.Threading.Interlocked].GetMethod('CompareExchange', [Type[]]@([int].MakeByRefType(), [int], [int]))
-function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelayMs) {
+function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelayMs, [int]$WriteDelayMs = 0) {
     # The receipt write as two compiled delegates sharing one state cell (0 pending, 1 claimed by the writer, 2 abandoned):
-    #   Write   (worker): open with OpenOrCreate (an open truncates nothing), then CompareExchange(state, 1, 0); only
-    #                     when that claim wins: SetLength(0), write the bytes; always close. Returns the final state.
+    #   Write   (worker): create a new file beside the receipt, write the bytes, close it; then
+    #                     CompareExchange(state, 1, 0); only when that claim wins: put the new file in place under the
+    #                     receipt name in one step. Always remove the new file when it was not put in place.
+    #                     Returns the final state; throws when the record could not be written or put in place.
     #   Abandon (caller, at the end of the grace): CompareExchange(state, 2, 0); returns what it found.
-    # Abandon answering 0 means the writer had not claimed, so it never truncates or writes, however late its open
-    # returns: an abandoned call can no longer replace the receipt of a later call in a long-lived host (adversary
-    # pass on 2cb846d9 A3). Answering 1 means the writer opened in time; it holds the file for writing (FileShare.Read)
-    # until it closes, so a later writer's open fails instead of being overwritten afterwards.
+    # The receipt name is only ever changed by that one step, after the whole record is closed: a failed write, or a
+    # process that ends half way, leaves the older receipt (or none), never an empty or cut one. A process that ends
+    # before the worker is done can leave the um-ssh-*.tmp file beside it.
+    # Abandon answering 0 means the writer had not claimed, so it never touches the receipt name, however late it runs:
+    # an abandoned call cannot replace the receipt of a later call in a long-lived host (adversary pass on 2cb846d9
+    # A3). Answering 1 means the writer had started the one step, which may still complete.
+    # The step is File.Move with overwrite; Windows PowerShell 5.1 has no such overload and uses File.Replace when the
+    # receipt exists. Both refuse a receipt that another process holds open without delete sharing: that is reported.
     # Built with System.Linq.Expressions and compiled to IL: no script block runs on the worker thread, and nothing is
-    # compiled from source (Add-Type). The path is the file: URI's LocalPath, exactly the file WebClient's file: PUT
-    # opened before (FileWebRequest: new FileStream(uri.LocalPath, ...)), so the receipt's destination is unchanged.
-    # Seam: MLV_UM_SSH_TEST_STALL='receipt-open=<ms>' holds the open on the worker, as a stalled share would.
+    # compiled from source (Add-Type). The receipt path is the file: URI's LocalPath, so its destination is unchanged.
+    # Seams: MLV_UM_SSH_TEST_STALL='receipt-open=<ms>' holds the worker before it opens the new file, and
+    # 'receipt-write=<ms>' between that open and the write, as a stalled share would.
     $X = [System.Linq.Expressions.Expression]
+    $sleepMethod = [System.Threading.Thread].GetMethod('Sleep', [Type[]]@([int]))
+    $existsFile = [System.IO.File].GetMethod('Exists', [Type[]]@([string]))
+    # A new name in the receipt's own folder, cut off as a string (ordinal, no normalization), so the step stays on
+    # one volume.
+    $newPath = $LocalPath.Substring(0, $LocalPath.LastIndexOf([char]92) + 1) + 'um-ssh-' + [System.IO.Path]::GetRandomFileName() + '.tmp'
+    $newName = $X::Constant($newPath)
+    $receiptName = $X::Constant($LocalPath)
+    $moveOver = [System.IO.File].GetMethod('Move', [Type[]]@([string], [string], [bool]))
+    $place = if ($moveOver) {
+        $X::Call($moveOver, [System.Linq.Expressions.Expression[]]@($newName, $receiptName, $X::Constant($true)))
+    } else {
+        $X::IfThenElse($X::Call($existsFile, [System.Linq.Expressions.Expression[]]@($receiptName)),
+            $X::Call([System.IO.File].GetMethod('Replace', [Type[]]@([string], [string], [string])),
+                [System.Linq.Expressions.Expression[]]@($newName, $receiptName, $X::Constant($null, [string]))),
+            $X::Call([System.IO.File].GetMethod('Move', [Type[]]@([string], [string])),
+                [System.Linq.Expressions.Expression[]]@($newName, $receiptName)))
+    }
+    # Removing the unused new file is best effort: it must never hide why the write failed.
+    $cleanup = $X::TryCatch($X::Call([System.IO.File].GetMethod('Delete', [Type[]]@([string])), [System.Linq.Expressions.Expression[]]@($newName)),
+        [System.Linq.Expressions.CatchBlock[]]@($X::Catch([System.Exception], $X::Empty())))
     $state = $X::Field($X::Constant([System.Runtime.CompilerServices.StrongBox[int]]::new(0)), 'Value')
     $fs = $X::Variable([System.IO.FileStream], 'fs')
     $steps = [System.Collections.Generic.List[System.Linq.Expressions.Expression]]::new()
-    if ($OpenDelayMs -gt 0) { $steps.Add($X::Call([System.Threading.Thread].GetMethod('Sleep', [Type[]]@([int])), [System.Linq.Expressions.Expression[]]@($X::Constant($OpenDelayMs)))) }
-    $steps.Add($X::Assign($fs, $X::Call($receiptOpenMethod, [System.Linq.Expressions.Expression[]]@($X::Constant($LocalPath),
-        $X::Constant([System.IO.FileMode]::OpenOrCreate), $X::Constant([System.IO.FileAccess]::Write), $X::Constant([System.IO.FileShare]::Read)))))
+    if ($OpenDelayMs -gt 0) { $steps.Add($X::Call($sleepMethod, [System.Linq.Expressions.Expression[]]@($X::Constant($OpenDelayMs)))) }
+    $steps.Add($X::Assign($fs, $X::Call($receiptOpenMethod, [System.Linq.Expressions.Expression[]]@($newName,
+        $X::Constant([System.IO.FileMode]::CreateNew), $X::Constant([System.IO.FileAccess]::Write), $X::Constant([System.IO.FileShare]::None)))))
     $claim = $X::Equal($X::Call($casMethod, [System.Linq.Expressions.Expression[]]@($state, $X::Constant(1), $X::Constant(0))), $X::Constant(0))
-    $write = $X::Block([System.Linq.Expressions.Expression[]]@(
-        $X::Call($fs, [System.IO.Stream].GetMethod('SetLength', [Type[]]@([long])), [System.Linq.Expressions.Expression[]]@($X::Constant([long]0))),
-        $X::Call($fs, [System.IO.Stream].GetMethod('Write', [Type[]]@([byte[]], [int], [int])),
-            [System.Linq.Expressions.Expression[]]@($X::Constant($Bytes), $X::Constant(0), $X::Constant($Bytes.Length)))))
-    $steps.Add($X::TryFinally($X::IfThen($claim, $write), $X::Call($fs, [System.IO.Stream].GetMethod('Dispose', [Type[]]@()))))
+    $fill = [System.Collections.Generic.List[System.Linq.Expressions.Expression]]::new()
+    if ($WriteDelayMs -gt 0) { $fill.Add($X::Call($sleepMethod, [System.Linq.Expressions.Expression[]]@($X::Constant($WriteDelayMs)))) }
+    $fill.Add($X::Call($fs, [System.IO.Stream].GetMethod('Write', [Type[]]@([byte[]], [int], [int])),
+        [System.Linq.Expressions.Expression[]]@($X::Constant($Bytes), $X::Constant(0), $X::Constant($Bytes.Length))))
+    # Dispose flushes: a write that only fails there throws before the claim, and the receipt name is left alone.
+    $steps.Add($X::TryFinally(
+        $X::Block([System.Linq.Expressions.Expression[]]@(
+            $X::TryFinally($X::Block($fill.ToArray()), $X::Call($fs, [System.IO.Stream].GetMethod('Dispose', [Type[]]@()))),
+            $X::IfThen($claim, $place))),
+        $cleanup))
     $steps.Add($state)
     $body = $X::Block([int], [System.Linq.Expressions.ParameterExpression[]]@($fs), $steps.ToArray())
     $abandon = $X::Call($casMethod, [System.Linq.Expressions.Expression[]]@($state, $X::Constant(2), $X::Constant(0)))
@@ -517,13 +552,14 @@ function Write-UmSshReceipt([string]$Path, [string]$Text) {
     catch { [Console]::Error.WriteLine((Format-UmSshOneLine "um-ssh: timeout receipt not written: no file: form for this path (path=$Path)")); return }
     try {
         $openDelayMs = if ($stallMs.ContainsKey('receipt-open')) { $stallMs['receipt-open'] } else { 0 }
+        $writeDelayMs = if ($stallMs.ContainsKey('receipt-write')) { $stallMs['receipt-write'] } else { 0 }
         # ASCII, as Set-Content -Encoding ascii (and WebClient with an ASCII encoding) wrote it.
-        $job = New-UmSshReceiptJob ([System.Uri]::new($uri, [System.UriKind]::Absolute).LocalPath) ([System.Text.Encoding]::ASCII.GetBytes($Text)) $openDelayMs
+        $job = New-UmSshReceiptJob ([System.Uri]::new($uri, [System.UriKind]::Absolute).LocalPath) ([System.Text.Encoding]::ASCII.GetBytes($Text)) $openDelayMs $writeDelayMs
         $write = [System.Threading.Tasks.Task]::Run($job.Write)
         if (-not (Wait-UmSshTask $write 'receipt' $deadline)) {
             $found = $job.Abandon.Invoke()
-            $tail = if ($found -eq 0) { ' (abandoned before it opened the file: this call will never write it)' }
-                    else { ' (it had already opened the file, so a late write may still land; it holds the file until it closes, so it cannot replace a newer receipt)' }
+            $tail = if ($found -eq 0) { ' (abandoned before it replaced the file: this call will never write it)' }
+                    else { ' (it was already putting the whole record in place, so a late write may still land)' }
             [Console]::Error.WriteLine((Format-UmSshOneLine ($stalled + $tail))); return
         }
     } catch {
