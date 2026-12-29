@@ -137,6 +137,10 @@ if (Do-Part 'loss') {
     try { $r = Scan $d $l 40 } finally { $fs.Dispose() }
     & $lossRow 'a list that another process has locked' 'locked' $r
     Check 'loss: header, footer, files= and exit agree on such a run' (GateShape $r) $r.text
+    $t = @{}; foreach ($i in 900..979) { $t[$i] = @($askA) + @(foreach ($j in 1..4) { Cm (8400000000 + $i * 10 + $j) '2026-11-10T03:10:00Z' ("a long line of plain words`n" * 400) }) }
+    $dm = New-Dir 'late' $t @{} (@(800) + @(900..979)); $lm = Join-Path $dm 'list.json'
+    [void](Scan $dm $lm); $r = Scan $dm $lm 0 @('-BudgetSec', '1'); $late = @($r.lines | Where-Object { $_ -cmatch '^UNKNOWN pr=9\d\d reason=listed-ask-unread ids=8100000001 why=budget header_pr=9\d\d$' }).Count
+    Check 'loss: a run that has no time left says which listed asks it did not judge, and keeps all 80' ($late -gt 0 -and $r.exit -eq 20 -and @(Listed $lm).Count -eq 80 -and ($late + @($r.lines | Where-Object { $_ -cmatch '^OPEN_ASK pr=9' }).Count) -eq 80) "late=$late listed=$(@(Listed $lm).Count) $(@($r.lines)[-1])"
     $r = Scan $d (Join-Path $l 'below-a-file.json')
     & $lossRow 'a list that cannot be written' 'unsaved' $r
 
@@ -227,7 +231,7 @@ if (Do-Part 'surface') {
     $f = Join-Path $WorkRoot 'gh'; New-Item -ItemType Directory -Path $f -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $f 'fake.ps1'), @'
 $a = @($args); $n = ''; $q = ''; foreach ($x in $a) { if ($x -like 'n=*') { $n = $x.Substring(2) } elseif ($x -like 'query=*') { $q = $x } }
-$k = if ($a[1] -eq 'rate_limit') { 'rate' } elseif ($q.Contains('timelineItems(')) { "c$n" } elseif ($q.Contains('reviews(first') -and $q.Contains('reviewThreads(first')) { "both$n" } elseif ($q) { "other$n" } else { 'rest' }
+$k = if ($a[1] -eq 'rate_limit') { 'rate' } elseif ($q.Contains(' p821:pullRequest(number:821)')) { 'batch' } elseif ($q.Contains('timelineItems(')) { "c$n" } elseif ($q.Contains('reviews(first') -and $q.Contains('reviewThreads(first')) { "both$n" } elseif ($q) { "other$n" } else { 'rest' }
 [IO.File]::AppendAllText((Join-Path $PSScriptRoot 'calls.log'), "$k`n")
 $t = if ($k -eq 'rest') { '[[]]' } else { [IO.File]::ReadAllText((Join-Path $PSScriptRoot "$k.json")) }
 [Console]::Out.Write($t)
@@ -246,6 +250,21 @@ $t = if ($k -eq 'rest') { '[[]]' } else { [IO.File]::ReadAllText((Join-Path $PSS
     $calls = @([IO.File]::ReadAllLines((Join-Path $f 'calls.log')))
     Check 'surface: live, an inline ask of an open PR with no bus file is found' ((Has $r '^UNANSWERED pr=820 .* ask_comment=8300000002 ask_src=review$') -and $r.exit -eq 10) $r.text
     Check 'surface: live, that took one call for reviews and inline comments together' (@($calls | Where-Object { $_ -ceq 'both820' }).Count -eq 1 -and @($calls | Where-Object { $_ -clike 'other*' }).Count -eq 0) ($calls -join ',')
+
+    # up to 10 PRs in one call: a good answer needs no single call; an answer that is not whole, or none, gives the same asks from the single calls
+    $cA = '{"id":"IC_1","databaseId":8300000005,"author":{"login":"layibabalola"},"createdAt":"2026-11-10T03:00:00Z","lastEditedAt":null,"body":"Please ACK or DISTINGUISH: item C."}'
+    $tl = "`"state`":`"OPEN`",`"timelineItems`":{$pg,`"nodes`":[$cA]}"; $rvs = "`"reviews`":{$pg,`"nodes`":[]},`"reviewThreads`":{$pg,`"nodes`":[]}"
+    $b820 = "`"state`":`"OPEN`",`"timelineItems`":{$pg,`"nodes`":[]}," + ([regex]::Match([IO.File]::ReadAllText((Join-Path $f 'both820.json')), '"pullRequest":\{(.*)\}\}\}\}$').Groups[1].Value)
+    [IO.File]::WriteAllText((Join-Path $f 'c821.json'), "{`"data`":{`"repository`":{`"pullRequest`":{$tl}}}}", $utf8); [IO.File]::WriteAllText((Join-Path $f 'both821.json'), "{`"data`":{`"repository`":{`"pullRequest`":{$rvs}}}}", $utf8)
+    [IO.File]::WriteAllText((Join-Path $f 'prs.json'), '[{"number":800,"state":"CLOSED"},{"number":820,"state":"OPEN"},{"number":821,"state":"OPEN"}]', $utf8)
+    $seenRows = @()
+    foreach ($c in @(@{ n = 'whole'; t = "{`"data`":{`"repository`":{`"p820`":{$b820},`"p821`":{$tl,$rvs}}}}"; single = 0 }, @{ n = 'without one PR''s reviews'; t = "{`"data`":{`"repository`":{`"p820`":{$b820},`"p821`":{$tl}}}}"; single = 2 },
+            @{ n = 'with the PRs in the wrong order'; t = "{`"data`":{`"repository`":{`"p821`":{$tl,$rvs},`"p820`":{$b820}}}}"; single = 4 }, @{ n = 'with an errors list'; t = "{`"data`":{`"repository`":{`"p820`":{$b820},`"p821`":{$tl,$rvs}}},`"errors`":[{`"message`":`"x`"}]}"; single = 4 }, @{ n = 'missing'; t = ''; single = 4 })) {
+        [IO.File]::WriteAllText((Join-Path $f 'calls.log'), '', $utf8); $bf = Join-Path $f 'batch.json'; if ($c.t) { [IO.File]::WriteAllText($bf, $c.t, $utf8) } else { [IO.File]::Delete($bf) }
+        if ($hasList) { $a[$a.IndexOf('-AskListFile') + 1] = Join-Path $f "list-$($seenRows.Count).json" }
+        $o = @(& pwsh @a 2>&1 | ForEach-Object { "$_" }); $x = $LASTEXITCODE; $calls = @([IO.File]::ReadAllLines((Join-Path $f 'calls.log'))); $rows = @($o | Where-Object { $_ -cnotmatch '^SCAN ' }) -join "`n"; $seenRows += $rows
+        Check "surface: many PRs in one call, the answer $($c.n): both asks are found, $($c.single) single calls" ($x -eq 10 -and $rows -ceq $seenRows[0] -and $rows -cmatch '(?m)^OPEN_ASK pr=820 kind=review id=8300000002 ' -and $rows -cmatch '(?m)^OPEN_ASK pr=821 kind=comment id=8300000005 ' -and @($calls | Where-Object { $_ -ceq 'batch' }).Count -eq 1 -and @($calls | Where-Object { $_ -cmatch '^(c|both)\d' }).Count -eq $c.single) "exit=$x calls=$($calls -join ',') $rows"
+    }
 
     # merge times that contradict the state
     foreach ($c in @(@{ n = 'a merge time on a CLOSED PR'; j = '{"mergedAt":"2026-11-27T12:00:00Z","number":820,"state":"CLOSED"}' }, @{ n = 'a merge time in the future'; j = '{"mergedAt":"2099-01-01T00:00:00Z","number":820,"state":"MERGED"}' })) {
@@ -290,7 +309,7 @@ if (Do-Part 'unit') {
     $tok = $null; $er = $null; $ast = [Management.Automation.Language.Parser]::ParseFile($ScriptPath, [ref]$tok, [ref]$er)
     foreach ($fn in 'Remove-FencedBlocks', 'Get-ReplyLinks', 'Test-ReplyNamesAsk') { $fa = $ast.Find({ param($x) $x -is [Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq $fn }, $true); if ($null -ne $fa) { . ([scriptblock]::Create($fa.Extent.Text)) } }
     # Differential: whatever heading the Markdown parser shows at the top level is still in the text after the hidden blocks are taken out (a visible ask is never skipped).
-    $rnd = [Random]::new(20261229); $pieces = @('```', '````', '~~~', '~~~~', '```md', '``` a ` b', '~~~`', '  ```', '   ~~~', '- item', '  text', '- ```', '<!--', '-->', '<!-- x -->', '    code', '> ```', 'text', '', '')
+    $rnd = [Random]::new(20261229); $pieces = @('```', '````', '~~~', '~~~~', '```md', '``` a ` b', '~~~`', '  ```', '   ~~~', '- item', '  text', '- ```', '<!--', '-->', '<!-- x -->', '    code', '> ```', 'text', '', '', '', '<div>', '</details>', '<span>x', '<pre>', '</pre>', '<https://example.invalid>', ' <p>', '1. ```', '   text', '<!')
     $lost = @(); $shown = 0
     for ($i = 0; $i -lt 12000; $i++) {
         $ls = @(foreach ($j in 1..$rnd.Next(3, 14)) { if ($rnd.Next(4) -eq 0) { "## CoS ask $j" } else { $pieces[$rnd.Next($pieces.Count)] } }); $doc = $ls -join "`n"
@@ -299,7 +318,7 @@ if (Do-Part 'unit') {
         foreach ($h in $vis) { if ($kept -cnotcontains $h) { $lost += ($doc -replace "`n", '\n') } }
     }
     Check "unit: 12000 random documents, $shown visible headings: none is taken out with a hidden block" ($lost.Count -eq 0 -and $shown -gt 1000) "lost=$($lost.Count) first=$(@($lost)[0])"
-    foreach ($h in @("<!--`n## Grok CoS ask`n-->`nRelease notes only.", "~~~md`n~~~```n## Grok CoS ask`n~~~")) { Check 'unit: a hidden heading is taken out (1e1ecaac:A6)' (-not (Remove-FencedBlocks $h).Contains('Grok')) $h }
+    foreach ($h in @("<!--`n## Grok CoS ask`n-->`nRelease notes only.", "~~~md`n~~~```n## Grok CoS ask`n~~~", "~~~`n~~`n## Grok CoS ask", "<details>`n`n~~~`n## Grok CoS ask`n~~~")) { Check 'unit: a hidden heading is taken out (1e1ecaac:A6)' (-not (Remove-FencedBlocks $h).Contains('Grok')) $h }
     # Differential: a link names the ask exactly when repository, PR, kind and whole id are all the ask's (expected value by construction)
     $Repo = $slug; $RepoAlias = @('old/name'); $wrong = @(); $cnt = 0
     foreach ($rp in @(@($slug, 1), @($slug.ToLowerInvariant(), 1), @('old/name', 1), @('other/repo', 0))) { foreach ($pn in @(@(820, 1), @(82, 0), @(8200, 0))) { foreach ($mid in '', '/files', '?diff=split') { foreach ($kd in @(@('issuecomment-', 1), @('discussion_r', 0), @('pullrequestreview-', 0))) { foreach ($idv in @(@('8100000001', 1), @('810000000', 0), @('81000000012', 0), @('8100000001x', 0))) { foreach ($wrap in '{0}', '({0})', '[x]({0}).', 'see {0}, ok') {

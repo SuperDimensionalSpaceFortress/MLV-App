@@ -499,7 +499,10 @@ $script:GqlQThreadNode = 'query($id:ID!,$c:String){node(id:$id){... on PullReque
 function Invoke-Gql([string]$Kind, [string]$Query, [hashtable]$Vars) {
     $a = @('api', 'graphql', '-f', "query=$Query")
     foreach ($k in $Vars.Keys) { if ($Vars[$k] -is [int]) { $a += @('-F', "$k=$($Vars[$k])") } else { $a += @('-f', "$k=$($Vars[$k])") } }
-    $r = GhCall $Kind $a
+    # COS-READERS-ALL-ADVISORS-1 r2: a first page that a many-PR call already brought (Read-ThreadsAhead) is used once instead of a call; every check below reads it like a call's answer
+    $ahead = ''; if (-not $Vars.ContainsKey('c') -and $Vars.ContainsKey('n')) { $ahead = if ($Query -ceq $script:GqlQComments) { "comments $($Vars['n'])" } elseif ($Query -ceq $script:GqlQRevBoth) { "revboth $($Vars['n'])" } else { '' } }
+    if ($ahead -and $null -ne $script:gqlAhead -and $script:gqlAhead.ContainsKey($ahead)) { $r = [pscustomobject]@{ ok = $true; out = $script:gqlAhead[$ahead]; err = '' }; $script:gqlAhead.Remove($ahead) }
+    else { $r = GhCall $Kind $a }
     if (-not $r.ok) {
         $e = (([string]$r.err).Trim() -replace '\s+', ' ')
         if (-not $e) { $e = 'no-diagnostic (non-zero exit, empty stderr)' }
@@ -951,9 +954,12 @@ function Test-ThreadPublication([string]$Body) {
 # COS-SCAN-ASK-EDIT-HISTORY-1 r6 (key fable r5 hardening): an ask is looked for in the text as written AND in the text the edit test compares (ConvertTo-EditWsNorm: inner space runs folded), so two
 # versions the edit test calls equal are always classified the same way: a forgiven edit never creates an ask dated before its first detection. The third probe reads a lone CR as a line break.
 # Nothing that was an ask before stops being one: the text as written is still probed first.
+# COS-READERS-ALL-ADVISORS-1 r2: a pure function of the text, asked several times for one comment (bus pass, thread pass, list pass), so its answer is kept for the run (exact text, case included).
 function Get-AskProbes([string]$Body) {
-    $n = ConvertTo-EditWsNorm $Body
-    return @($Body, $n, ($n -replace "`r", "`n"))
+    if (-not (Test-Path -LiteralPath 'variable:script:askProbeMemo')) { $script:askProbeMemo = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal) }
+    $p = $null
+    if (-not $script:askProbeMemo.TryGetValue($Body, [ref]$p)) { $n = ConvertTo-EditWsNorm $Body; $p = @($Body, $n, ($n -replace "`r", "`n")); $script:askProbeMemo[$Body] = $p }
+    return $p
 }
 function Test-ThreadAsk([string]$Body) {
     foreach ($probe in (Get-AskProbes $Body)) { if (Test-ThreadAskText $probe) { return $true } }
@@ -982,7 +988,11 @@ function Test-ThreadAskText([string]$Body) {
 # ---------------------------------------------------------------- COS-READERS-ALL-ADVISORS-1: each ask on a PR thread has its own answer (the rule is in the header)
 # The links to comments and reviews in a reply, outside quoted lines ('>'): @{ links = @( @{ kind; id; here } ); rest = the text without them }. here = the link is on PR $Pr of this repository
 # (-Repo or a -RepoAlias); a link with no address is on the PR it is written on. The identifier is read whole: 'xissuecomment-1' and 'issuecomment-1a' are no links (r2, adversary 1e1ecaac:A1).
+# Every pair of ask and reply asks this again, so the answer is kept for the run, by PR and exact text.
 function Get-ReplyLinks([string]$Reply, [int]$Pr = 0) {
+    if (-not (Test-Path -LiteralPath 'variable:script:replyLinkMemo')) { $script:replyLinkMemo = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal) }
+    $memoKey = "$Pr $Reply"; $memo = $null
+    if ($script:replyLinkMemo.TryGetValue($memoKey, [ref]$memo)) { return $memo }
     $text = @($Reply -split '\r\n|\r|\n' | Where-Object { $_ -notmatch '^\s*>' }) -join "`n"
     $rx = '(?:(?<pre>[^\s()<>\[\]#]*)/(?:pull|issues)/(?<pr>[0-9]+)(?:[/?][^\s()<>\[\]#]*)?#|#|(?<![0-9A-Za-z_]))(?<kind>issuecomment-|discussion_r|pullrequestreview-)(?<id>[0-9]+)(?![0-9A-Za-z_])'
     $links = @(foreach ($m in [regex]::Matches($text, $rx)) {
@@ -994,7 +1004,9 @@ function Get-ReplyLinks([string]$Reply, [int]$Pr = 0) {
             }
             @{ kind = $m.Groups['kind'].Value; id = $m.Groups['id'].Value; here = $here }
         })
-    return @{ links = $links; rest = [regex]::Replace($text, $rx, ' ') }
+    $memo = @{ links = $links; rest = [regex]::Replace($text, $rx, ' ') }
+    $script:replyLinkMemo[$memoKey] = $memo
+    return $memo
 }
 # Does this reply name the ask $Id ($Kind comment | review) of PR $Pr? A link of the ask's own kind on this PR, or the bare id when it has 8 or more digits. A link to anything else is not a bare id.
 function Test-ReplyNamesAsk([string]$Reply, [string]$Id, [string]$Kind = 'comment', [int]$Pr = 0) {
@@ -1041,8 +1053,8 @@ function Test-Reminder([string]$Body) { return ($Body -match '^\s*ADVISORY\s+fol
 $script:headingToThread = $false
 # Fenced code blocks hold examples, not requests.
 # r2 (adversary 1e1ecaac:A6): only a block that is surely hidden is taken out. A backtick fence has no backtick after it on its line; the close is of the open's own character and at least as long;
-# an open that is never closed, or an indented one whose block holds a line indented less (the end of a list item), stays: a doubtful block is read, never skipped. An HTML comment that starts a
-# line shows nothing and goes too, up to its '-->'.
+# an indented open that is never closed, or whose block holds a line indented less (the end of a list item), stays, and so does everything after it: a doubtful block is read, never skipped. An
+# HTML comment that starts a line shows nothing and goes too, up to its '-->'.
 function Remove-FencedBlocks([string]$Body) {
     $res = [Collections.Generic.List[string]]::new(); $ls = @($Body -split '\r\n|\r|\n'); $i = 0
     while ($i -lt $ls.Count) {
@@ -1050,6 +1062,13 @@ function Remove-FencedBlocks([string]$Body) {
         if ($ls[$i].StartsWith('<!--', [StringComparison]::Ordinal) -and $ls[$i] -notmatch '^<!---?>') {
             for ($j = $i; $j -lt $ls.Count; $j++) { $at = $ls[$j].IndexOf('-->', $(if ($j -eq $i) { 4 } else { 0 }), [StringComparison]::Ordinal); if ($at -ge 0) { $end = $j; break } }
             if ($end -ge 0) { $res.Add($ls[$end].Substring($at + 3)); $i = $end + 1; continue }
+        }
+        # an HTML block runs to a blank line and a fence mark inside it is no fence; <pre> and its like, and an open comment, run on past blank lines
+        if ($ls[$i] -match '^ {0,3}<(?:(?<own>[!?]|(?:pre|script|style|textarea)(?![A-Za-z0-9-]))|/?[A-Za-z][A-Za-z0-9-]*(?:[\s/>]|$))') {
+            $own = $Matches.ContainsKey('own'); $j = $i + 1
+            while (-not $own -and $j -lt $ls.Count -and $ls[$j].Trim() -ne '') { if ($ls[$j] -match '^\s*(?:`{3,}|~{3,}|<!--|<(?:pre|script|style|textarea)\b)') { $own = $true }; $j++ }
+            if ($own) { for (; $i -lt $ls.Count; $i++) { $res.Add($ls[$i]) }; break }
+            for (; $i -lt $j; $i++) { $res.Add($ls[$i]) }; continue
         }
         $m = [regex]::Match($ls[$i], '^( {0,3})(?:(`{3,})[^`]*|(~{3,}).*)$')
         if ($m.Success) {
@@ -1059,6 +1078,7 @@ function Remove-FencedBlocks([string]$Body) {
                 if ($ls[$j] -match "^ {0,3}$([regex]::Escape([string]$f[0])){$($f.Length),}[ \t]*$") { $end = $j; break }
             }
             if ($end -ge 0) { $res.Add(''); $i = $end + 1; continue }
+            if ($ind -eq 0) { $res.Add(''); break }   # an open at the line start that nothing closes hides the rest
             for (; $i -lt $ls.Count; $i++) { $res.Add($ls[$i]) }; break   # after a doubtful open nothing can be told apart any more: the rest is read as it is
         }
         $res.Add($ls[$i]); $i++
@@ -1881,6 +1901,39 @@ function Invoke-RestCommentCheck([int]$N) {
 }
 # Submitted reviews and inline review comments of a PR in ONE GraphQL call (further calls only when a connection has more than 100 rows).
 $script:GqlQRevBoth = 'query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){reviews(first:100){pageInfo{hasNextPage endCursor} nodes{databaseId author{login} state submittedAt lastEditedAt body}} reviewThreads(first:100){pageInfo{hasNextPage endCursor} nodes{id comments(first:100){pageInfo{hasNextPage endCursor} nodes{databaseId author{login} createdAt lastEditedAt body}}}}}}}'
+# The threads of up to 10 PRs in one call, so that the thread pass leaves the list pass time to finish (one call per PR took 142 s of the hub's 180 s). Only with the list on. $Order = the PRs that will
+# be read, in that order; PR $N and the next ones not asked for yet go into the call. The answer is cut into the two answers the single calls of a PR give, and Invoke-Gql checks each with its strict
+# schema; more pages are read with the single queries. A PR whose part is not exactly what was asked for is read alone; a call that fails turns this off for the run (the single calls then say why).
+$script:gqlAhead = $null; $script:gqlAsked = @{}; $script:gqlAheadOff = $false
+function Read-ThreadsAhead([int]$N, $Order) {
+    if (-not $script:askListOn -or $FixtureDir -or $GhDataDir -or $script:gqlAheadOff -or $script:gqlAsked.ContainsKey($N) -or (Test-BudgetSpent) -or -not (Test-LiveBudget)) { return }
+    if ($null -eq $script:gqlAhead) { $script:gqlAhead = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal) }
+    $all = @($Order | ForEach-Object { [int]$_ }); $from = [Math]::Max(0, [Array]::IndexOf($all, $N))
+    $take = @(@($N) + @(for ($i = $from; $i -lt $all.Count; $i++) { if ($all[$i] -ne $N -and -not $script:gqlAsked.ContainsKey($all[$i])) { $all[$i] } }) | Select-Object -Unique -First 10)
+    foreach ($t in $take) { $script:gqlAsked[$t] = $true }
+    if ($take.Count -lt 2) { return }
+    $cf = 'author{login} createdAt lastEditedAt body'; $pi = 'pageInfo{hasNextPage endCursor}'
+    $q = 'query($o:String!,$r:String!){repository(owner:$o,name:$r){' + (@($take | ForEach-Object {
+                "p$($_):pullRequest(number:$_){state timelineItems(first:100,itemTypes:[ISSUE_COMMENT]){$pi nodes{... on IssueComment{id databaseId $cf}}} reviews(first:100){$pi nodes{databaseId author{login} state submittedAt lastEditedAt body}} reviewThreads(first:50){$pi nodes{id comments(first:100){$pi nodes{databaseId $cf}}}}}"
+            }) -join ' ') + '}}'
+    $own, $nm = $Repo -split '/', 2
+    $r = GhCall 'batch' @('api', 'graphql', '-f', "query=$q", '-f', "o=$own", '-f', "r=$nm")
+    if (-not $r.ok) { $script:gqlAheadOff = $true; return }
+    $doc = $null
+    try {
+        $doc = [System.Text.Json.JsonDocument]::Parse([string]$r.out)
+        $names = { param($El) (@($El.EnumerateObject() | ForEach-Object { $_.Name }) -join ',') }
+        if ((& $names $doc.RootElement) -cne 'data') { throw 'root' }
+        $d = $doc.RootElement.GetProperty('data'); if ((& $names $d) -cne 'repository') { throw 'data' }
+        $rp = $d.GetProperty('repository'); if ((& $names $rp) -cne (@($take | ForEach-Object { "p$_" }) -join ',')) { throw 'repository' }
+        foreach ($t in $take) {
+            $e = $rp.GetProperty("p$t")
+            if ($e.ValueKind -ne [System.Text.Json.JsonValueKind]::Object -or (& $names $e) -cne 'state,timelineItems,reviews,reviewThreads') { continue }
+            $script:gqlAhead["comments $t"] = '{"data":{"repository":{"pullRequest":{"state":' + $e.GetProperty('state').GetRawText() + ',"timelineItems":' + $e.GetProperty('timelineItems').GetRawText() + '}}}}'
+            $script:gqlAhead["revboth $t"] = '{"data":{"repository":{"pullRequest":{"reviews":' + $e.GetProperty('reviews').GetRawText() + ',"reviewThreads":' + $e.GetProperty('reviewThreads').GetRawText() + '}}}}'
+        }
+    } catch { $script:gqlAheadOff = $true } finally { if ($null -ne $doc) { $doc.Dispose() } }
+}
 function Read-LiveReviews([int]$N) {
     $own, $nm = $Repo -split '/', 2
     $base = @{ o = $own; r = $nm; n = $N }
@@ -3385,6 +3438,7 @@ foreach ($e1 in $files) { $busPrs[[int]$e1.pr] = $true }
 #   was (draft): $script:threadTotal = @($openNums | Where-Object { $null -ne $_ }).Count   (counted an open PR with a bus record twice)
 $threadNums = @(@($openNums | Where-Object { $null -ne $_ } | ForEach-Object { [int]$_ }) + @($mergedRecent | ForEach-Object { [int]$_ } | Where-Object { @($openNums) -notcontains $_ }))   # open PRs first, then the recently merged ones
 $script:threadTotal = @($threadNums | Where-Object { -not $busPrs.ContainsKey([int]$_) }).Count; $script:threadSeen = 0   # COS-SCAN-REST-BUDGET-1 r2: of= / read= of a partial run: the PRs WITHOUT a bus record (a bus PR is counted once, by its bus row)
+$threadOnly = @($threadNums | Where-Object { -not $busPrs.ContainsKey([int]$_) })
 foreach ($n in $threadNums) {
     $isMerged = $mergedRecent -contains $n
     Send-NewRows   # COS-SCAN-REST-BUDGET-1 r2
@@ -3420,6 +3474,7 @@ foreach ($n in $threadNums) {
     } else {
         if (-not (Test-LiveBudget)) { $out.Add("UNKNOWN pr=$n reason=rate-limit"); $counts.unknown++; $threadRows++; continue }
         $own1, $nm1 = $Repo -split '/', 2
+        Read-ThreadsAhead $n $threadOnly   # r2: up to 10 PRs in one call (list on only)
         #   was (r3): $tc1 = Read-GqlConn 'comments' $script:GqlQComments @{ o = $own1; r = $nm1; n = $n } { param($d) $d.repository.pullRequest.comments }
         #   was (r4): $tc1 = Read-GqlConn 'comments' $script:GqlQComments @{ o = $own1; r = $nm1; n = $n } { param($d) $d.repository.pullRequest.comments } $script:GqlFieldsComment   # r4 (sol S2 sibling: the thread pass)
         $tc1 = Read-GqlConn 'comments' $script:GqlQComments @{ o = $own1; r = $nm1; n = $n } { param($d) $d.repository.pullRequest.timelineItems } $script:GqlFieldsComment   # CACHE-NEVER-STORES-1 r2 (thread pass sibling)
@@ -3559,12 +3614,14 @@ if ($script:askListOn) {
     $judge = {
         param([int]$P, [bool]$Must)
         if ($judged.ContainsKey($P)) { return $(if ($Must -and $judged[$P] -ceq 'no-reviews') { 'reviews-not-read' } else { '' }) }
+        # Judging a thread that was read costs no call but some seconds: it may go on for a tenth of the budget (at most 20 s) past its end, so the list is written before the hub stops the process.
+        if ((Get-BudgetLeftSec) -lt -([Math]::Min(20.0, [double]$BudgetSec * 0.1))) { return 'stop' }
         $cs = $null; $rv = $null; $st = ''
         if ($commentCache.ContainsKey($P) -and $null -ne $commentCache[$P]) { $cs = $commentCache[$P] } elseif ($threadGot.ContainsKey($P)) { $cs = $threadGot[$P] }
         if ($reviewCache.ContainsKey($P)) { $rv = $reviewCache[$P]; if ($null -eq $rv) { $rv = @() } }
         $why = ''
         if ($null -eq $cs -or $null -eq $rv) {
-            $t = if ($script:partial) { @{ ok = $false; stop = $true; why = 'budget'; comments = $null; reviews = $null; state = '' } } else { Read-ListThread $P ($null -eq $cs) ($null -eq $rv) }
+            $t = if ($script:partial) { @{ ok = $false; stop = $true; why = 'budget'; comments = $null; reviews = $null; state = '' } } else { Read-ThreadsAhead $P $listOrder; Read-ListThread $P ($null -eq $cs) ($null -eq $rv) }
             if ($null -eq $cs) { $cs = $t.comments }; if ($null -eq $rv) { $rv = $t.reviews }; $st = [string]$t.state
             if (-not $t.ok) { $why = $(if ($t.stop) { 'stop' } else { [string]$t.why }) }
             if ($null -eq $cs -or ($why -and $Must)) { return $why }
@@ -3584,32 +3641,34 @@ if ($script:askListOn) {
         $judged[$P] = $(if ($null -eq $rv) { 'no-reviews' } else { 'yes' })
         return $why
     }
-    # 1. the listed PRs
+    # 1. the listed PRs ($listOrder: the PRs of the step that need a call, for Read-ThreadsAhead)
+    $listOrder = @($listedOf.Keys | Sort-Object | Where-Object { -not ($commentCache.ContainsKey($_) -and $null -ne $commentCache[$_] -and $reviewCache.ContainsKey($_)) })
     foreach ($p in @($listedOf.Keys | Sort-Object)) {
         Send-NewRows
-        $w = & $judge $p $true
+        $w = & $judge $p $true; if ($w -ceq 'stop') { $w = 'budget' }
         if ($w) { & $addUnknown $p "listed-ask-unread ids=$(@($listedOf[$p] | ForEach-Object { $_.id }) -join ',') why=$(($w.Trim() -replace '[^\x21-\x7E]+', '_') -replace '=', ':')" }
     }
     # 2. bus PRs that were read (no call), then the reviews of open PRs with no bus record
-    foreach ($p in @($commentCache.Keys | Sort-Object)) { if ($null -ne $commentCache[$p]) { [void](& $judge $p $false) } }
+    foreach ($p in @($commentCache.Keys | Sort-Object)) { if ($null -ne $commentCache[$p] -and (& $judge $p $false) -ceq 'stop' -and -not $judged.ContainsKey([int]$p)) { & $notCovered $p 'thread' 'budget' } }
     $revStop = $false
     $readReviews = {
         param($Prs)
+        $listOrder = @($Prs | Where-Object { -not $judged.ContainsKey([int]$_) })
         foreach ($p in @($Prs)) {
             if ($judged.ContainsKey([int]$p)) { continue }
             Send-NewRows
             $w = ''
-            if ($revStop) { $w = 'budget' } elseif ($reviewReads -ge $ReviewReadMax) { $w = 'review-read-limit' }
-            else { $reviewReads++; $w = & $judge ([int]$p) $false; if ($w -ceq 'stop') { $revStop = $true; $w = 'budget' } }
-            if (-not $judged.ContainsKey([int]$p) -and $threadGot.ContainsKey([int]$p)) { $reviewCache[[int]$p] = @(); [void](& $judge ([int]$p) $false); $reviewCache.Remove([int]$p); $judged[[int]$p] = 'no-reviews' }   # its comments are judged without the reviews
-            if ($w) { & $notCovered ([int]$p) $(if ($threadGot.ContainsKey([int]$p)) { 'review' } else { 'thread' }) $w }
+            if ($revStop) { $w = 'budget' } elseif ($reviewReads -ge $ReviewReadMax -and -not ($null -ne $script:gqlAhead -and $script:gqlAhead.ContainsKey("revboth $p"))) { $w = 'review-read-limit' }
+            else { if ($null -eq $script:gqlAhead -or -not $script:gqlAhead.ContainsKey("revboth $p")) { $reviewReads++ }; $w = & $judge ([int]$p) $false; if ($w -ceq 'stop') { $revStop = $true; $w = 'budget' } }
+            if (-not $judged.ContainsKey([int]$p) -and $threadGot.ContainsKey([int]$p)) { $reviewCache[[int]$p] = @(); $late = & $judge ([int]$p) $false; $reviewCache.Remove([int]$p); if ($late -cne 'stop') { $judged[[int]$p] = 'no-reviews' } }   # its comments are judged without the reviews
+            if ($w) { & $notCovered ([int]$p) $(if ($judged.ContainsKey([int]$p)) { 'review' } else { 'thread' }) $w }
         }
     }
     . $readReviews @($threadGot.Keys | Where-Object { $openSet.ContainsKey([int]$_) } | Sort-Object -Descending)
     # 3. the recovery pass
     $markAt = [string]$askList.markAt; $markPr = [int]$askList.markPr; $recRead = 0; $recWhy = ''
     $older = @($mergedWhen.Keys | Where-Object { $mergedWhen[$_] -lt $mergedSince } | ForEach-Object { [pscustomobject]@{ pr = [int]$_; at = (Fmt $mergedWhen[$_]) } } | Where-Object { $c = [string]::CompareOrdinal($_.at, $markAt); $c -gt 0 -or ($c -eq 0 -and $_.pr -gt $markPr) } | Sort-Object -Property @{ Expression = { $_.at } }, @{ Expression = { $_.pr } })
-    $ri = 0
+    $ri = 0; $listOrder = @($older | Select-Object -First $RecoveryPerRun | ForEach-Object { $_.pr } | Where-Object { -not $judged.ContainsKey($_) })
     while ($listTrust -and $ri -lt $older.Count -and $recRead -lt $RecoveryPerRun) {
         Send-NewRows
         $w = & $judge $older[$ri].pr $true
@@ -3674,6 +3733,7 @@ if ($script:budget.attempted) {
     $budgetTail = if ($b.read) { ";rest_core=$($b.restRem)/$($b.restLim);graphql=$($b.gqlRem)/$($b.gqlLim);floor=$($b.floor)" } else { ";rest_core=unknown;graphql=unknown;floor=$($b.floor)" }
     $gqlCalls = 0; foreach ($k in @('list', 'comments', 'reviews', 'threads', 'pages', 'edits')) { $gqlCalls += [int]$script:apiCalls[$k] }   # edits: COS-SCAN-ASK-EDIT-HISTORY-1
     $kinds = (@('list', 'comments', 'reviews', 'threads', 'pages') | ForEach-Object { "${_}:$([int]$script:apiCalls[$_])" }) -join ','
+    if ([int]$script:apiCalls['batch'] -gt 0) { $kinds += ",batch:$([int]$script:apiCalls['batch'])"; $gqlCalls += [int]$script:apiCalls['batch'] }   # COS-READERS-ALL-ADVISORS-1 r2: calls that read up to 10 PRs
     if ([int]$script:apiCalls['edits'] -gt 0) { $kinds += ",edits:$([int]$script:apiCalls['edits'])" }   # COS-SCAN-ASK-EDIT-HISTORY-1: only when the scan read an edit history (old header shape otherwise)
     if ($script:editSkipped -gt 0) { $kinds += ",edits_skipped:$($script:editSkipped)" }   # COS-SCAN-ASK-EDIT-HISTORY-1 r2: comments the cap or the breaker left dated by their edit (only when > 0)
     #   was: $budgetTail += ";calls_rest_core=0;calls_graphql=$gqlCalls;calls_by_kind=$kinds;calls_rate_limit=$([int]$script:apiCalls['rate_limit'])"

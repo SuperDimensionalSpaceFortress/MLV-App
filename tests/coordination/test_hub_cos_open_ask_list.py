@@ -17,7 +17,7 @@ HUB = Path(__file__).resolve().parents[2] / 'tools' / 'coordination' / 'hub'
 PWSH = ['pwsh.exe', '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass']
 SCAN = os.environ.get('HUB_COS_SCAN_SCRIPT') or str(HUB / 'cos-open-ask-scan.ps1')
 # part -> the number of rows it must hold at least (a part that stops early is not green)
-PARTS = {'list': 9, 'helper': 9, 'loss': 7, 'recovery': 8, 'rules': 12, 'surface': 7, 'unit': 10}
+PARTS = {'list': 9, 'helper': 9, 'loss': 8, 'recovery': 8, 'rules': 12, 'surface': 12, 'unit': 12}
 ENV = {**os.environ, 'GH_TOKEN': 'invalid-token-hermetic-suite', 'GITHUB_TOKEN': 'invalid-token-hermetic-suite'}
 
 
