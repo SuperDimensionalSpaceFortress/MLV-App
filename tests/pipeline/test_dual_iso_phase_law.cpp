@@ -135,10 +135,13 @@ struct Clip
         video->MLVI.videoClass = MLV_VIDEO_CLASS_RAW;
         setMlvCpuCores(video, 1);
 
+        // The new index is checked and filled before it replaces the one of the last row.
+        frame_index_t * const index = static_cast<frame_index_t *>(calloc(kFrames, sizeof(frame_index_t)));
+        ASSERT_TRUE(index != nullptr);
+        for (uint32_t i = 0; i < kFrames; ++i) index[i].frame_number = i;
         free(video->video_index);
-        video->video_index = static_cast<frame_index_t *>(calloc(kFrames, sizeof(frame_index_t)));
+        video->video_index = index;
         video->frames = kFrames;
-        for (uint32_t i = 0; i < kFrames; ++i) video->video_index[i].frame_number = i;
 
         llrawprocObject_t * l = video->llrawproc;
         l->fix_raw = 1;
@@ -305,10 +308,13 @@ TEST(DualIsoPhaseLaw, Red5CdngExportNamesItsOwnFrameAndNotTheThreadsLastOne)
         FILE * handle;
         SourceFile(mlvObject_t * v, const char * path) : video(v), handle(std::fopen(path, "rb"))
         {
-            video->file = static_cast<FILE **>(calloc(1, sizeof(FILE *)));
-            video->file[0] = handle;
+            FILE ** const files = static_cast<FILE **>(calloc(1, sizeof(FILE *)));
+            char * const name = strdup(path);
+            ASSERT_TRUE(files != nullptr && name != nullptr);
+            files[0] = handle;
+            video->file = files;
             video->filenum = 1;
-            video->path = strdup(path);  // the DNG header names its source
+            video->path = name;  // the DNG header names its source
         }
         ~SourceFile()
         {
