@@ -334,6 +334,10 @@ public:
         }
     };
 
+    // Null. Only a test sets it, while no task runs: it is told, on the worker, of each job that the worker goes on to sample itself.
+    using JobWatch = void ( * )( const Job & );
+    static JobWatch &jobWatchForTest() { static JobWatch watch = nullptr; return watch; }
+
     using CompletionCallback = std::function<void( const Result & )>;
     using ProgressCallback = std::function<void( int completed, int total )>;
 
@@ -833,6 +837,7 @@ private:
         };
         const bool checkSourceIdentity = task.job.requireSourceIdentity || !task.job.expectedSourceStamp.isEmpty();
 
+        if( const auto watch = jobWatchForTest() ) watch( task.job );
         const int samplerCores = qBound( 1, QThread::idealThreadCount() / 2, 8 );
         bool graded = false;
         if( isCancelled() )

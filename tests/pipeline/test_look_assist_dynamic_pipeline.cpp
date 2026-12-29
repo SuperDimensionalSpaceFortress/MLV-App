@@ -13,13 +13,8 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
-#include <QFileInfo>
 #include <QObject>
 #include <QTemporaryDir>
-
-#ifdef Q_OS_WIN
-#include <QtCore/private/qabstractfileengine_p.h>
-#endif
 
 #include <atomic>
 #include <chrono>
@@ -975,11 +970,10 @@ TEST(LookAssistDynamicPipeline, AStartThatIsNoClickNeverWaitsForTheRawState)
     }
 }
 
-#ifdef Q_OS_WIN   // the suite links the private Qt header only here
 namespace {
 
-// Another thread has the lock of the RAW state from here until letGo(). It only tries for the lock, and lets go by itself after 10 s, so
-// nothing here can hang. ok(): it had the lock before the constructor was back, and until it was told to let go.
+// Another thread has the lock of the RAW state from here until letGo(). It only tries for the lock, and lets go by itself after 10 s, so a
+// read that waits for the lock ends too, and ok() is false then. ok(): it had the lock from before the constructor was back until letGo().
 class HeldRawState
 {
 public:
@@ -1018,67 +1012,53 @@ private:
     std::thread m_thread;
 };
 
-// Counts how often another thread than the one of the test looks for one name through Qt, and changes nothing.
-struct NameWatch : QAbstractFileEngineHandler
+// The jobs that a worker goes on with while this lives, as the worker has them.
+struct WorkedJobs
 {
-    const QString name;
-    const Qt::HANDLE test = QThread::currentThreadId();
-    mutable std::atomic<int> seen{0};
-    explicit NameWatch(const QString &watched) : name(watched) {}
-    std::unique_ptr<QAbstractFileEngine> create(const QString &asked) const override
+    static std::vector<DynamicLookAssistSampler::Job> &jobs()
     {
-        if (asked == name && QThread::currentThreadId() != test) ++seen;
-        return nullptr;
+        static std::vector<DynamicLookAssistSampler::Job> all;
+        return all;
     }
+    WorkedJobs()
+    {
+        jobs().clear();
+        DynamicLookAssistSampler::jobWatchForTest() = [](const DynamicLookAssistSampler::Job &job) { jobs().push_back(job); };
+    }
+    ~WorkedJobs() { DynamicLookAssistSampler::jobWatchForTest() = nullptr; }
 };
 
-struct StartedLook
+struct Sampled
 {
-    bool required = false;      // the job needs the external dark frame
-    QByteArray expected;        // the digest that the job carries
-    int answers = 0;            // of the sampler
-    bool opened = false;        // the sampler took the job and went on to open its clip; it does not for a job without the digest it needs
+    QByteArray digest;      // what darkFrameDigest() gave for the job
+    int worked = 0;         // how often the worker went on with the job
+    QByteArray received;    // the digest that the job had then
+    int answers = 0;
+    bool success = false;
 };
 
-// A copy of the lines with which the window copies its controls and starts the sampler, on a made-up RAW state, and then the real sampler.
-// TheWindowStartsTheSamplerWithTheLinesOfTheseRows holds the copy to the window. The clip of the job is a name that no file has, so the
-// sampler can only try to open it. read: what the click or the restart has read, null for none. held: another thread has the lock during
-// these lines.
-StartedLook startLook(RawStateOnly &state, const DynamicLookAssistSampler::RawRead *read, bool held)
+// Asks darkFrameDigest() for the digest of a job, as every start of the sampler has to, and gives the job to the real sampler. It names no
+// clip, so a worker that goes on with it ends at the open, and no file is touched. read: the read that is in use for it, null for none.
+// held: another thread has the lock meanwhile. The window is not run here: that it asks this function, with the read of its click in use,
+// is held by the source checks in tests/console/test_look_assist_scene.cpp alone.
+Sampled sampleWith(RawStateOnly &state, const DynamicLookAssistSampler::RawRead *read, bool held)
 {
     using Sampler = DynamicLookAssistSampler;
     mlvObject_t *clip = state.clip.get();
-    const QString dark = QString::fromLatin1(state.selected.data());
-    const NameWatch watch(QStringLiteral("no such folder/start.testclip"));
-    ASSERT_FALSE(QFileInfo::exists(watch.name));
-    StartedLook out;
-    Sampler::Job job;
-    job.clipPath = watch.name;
-    job.cutOut0 = 1;
-    Sampler sampler;
+    Sampled out;
+    const WorkedJobs worked;
     QObject receiver;
+    Sampler sampler;
     std::unique_ptr<HeldRawState> holder;
     if (held) holder = std::make_unique<HeldRawState>(clip);
     {
         std::optional<Sampler::RawRead::Use> use;
         if (read) use.emplace(*read);
-        if (llrpGetFixRawMode(clip) && llrpGetDarkFrameMode(clip) == 1)               // captureReceiptControls()
-        {
-            const QByteArray shown = Sampler::darkFrameDigest(clip);
-            if (!shown.isEmpty()) job.receipt.setDarkFrameDigest(QString::fromLatin1(shown.toHex()));
-        }
-        job.receipt.setDarkFrameFileName(dark);
-        job.requireDarkFrame = ReceiptApplier::snapshotLiveDarkFrame(job.receipt, clip, dark);
-        if (job.requireDarkFrame)                                                     // startDynamicLookAssistSamplingForReceipt()
-        {
-            job.expectedDarkFrame = Sampler::darkFrameDigest(clip);
-            if (!job.receipt.darkFrameDigest().isEmpty()
-                && job.receipt.darkFrameDigest() != QString::fromLatin1(job.expectedDarkFrame.toHex()))
-                job.expectedDarkFrame.clear();
-        }
-        out.required = job.requireDarkFrame;
-        out.expected = job.expectedDarkFrame;
-        sampler.start(job, &receiver, [&](const Sampler::Result &) { ++out.answers; });
+        Sampler::Job job;
+        job.cutOut0 = 1;
+        job.requireDarkFrame = llrpGetDarkFrameMode(clip) == 1;
+        job.expectedDarkFrame = out.digest = Sampler::darkFrameDigest(clip);
+        sampler.start(job, &receiver, [&](const Sampler::Result &result) { ++out.answers; out.success = result.success; });
     }
     if (holder)
     {
@@ -1086,46 +1066,18 @@ StartedLook startLook(RawStateOnly &state, const DynamicLookAssistSampler::RawRe
         ASSERT_TRUE(holder->ok());
     }
     ASSERT_TRUE(sampler.waitForIdle(30000));
-    out.opened = watch.seen > 0;
     QCoreApplication::processEvents();
+    out.worked = int(WorkedJobs::jobs().size());
+    if (out.worked) out.received = WorkedJobs::jobs().front().expectedDarkFrame;
     return out;
-}
-
-// Whether the window still has the lines that startLook() copies, and those that the rows below follow for a changed dark frame. In its start
-// nothing else touches the digest of the job, or whether it needs one, up to the call that hands the job to the sampler.
-bool windowStartsLikeTheseRows(const QString &window)
-{
-    const auto between = [&](const char *from, const char *to) {
-        const qsizetype begin = window.indexOf(QLatin1String(from));
-        const qsizetype end = begin < 0 ? -1 : window.indexOf(QLatin1String(to), begin);
-        return end < 0 ? QString() : window.mid(begin, end - begin);
-    };
-    const QString controls = between("void MainWindow::captureReceiptControls( ReceiptSettings *receipt )", "receipt->setRawBlack(");
-    const QString start = between("void MainWindow::startDynamicLookAssistSamplingForReceipt(", "std::move( job ), this,");
-    return controls.count(QLatin1String("setDarkFrameDigest(")) == 3
-        && controls.contains(QLatin1String(
-               "if( privateLookNeedsExternalDarkFrame( m_pMlvObject ) ) { "
-               "const auto digest = DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject ); "
-               "if( !digest.isEmpty() ) receipt->setDarkFrameDigest( QString::fromLatin1( digest.toHex() ) );"))
-        && start.count(QLatin1String("job.expectedDarkFrame")) == 4 && start.count(QLatin1String("job.requireDarkFrame")) == 3
-        && start.contains(QLatin1String(
-               "job.requireDarkFrame = ReceiptApplier::snapshotLiveDarkFrame( job.receipt, m_pMlvObject, ui->lineEditDarkFrameFile->text() ); "
-               "if( job.requireDarkFrame ) { job.expectedDarkFrame = DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject ); "
-               "if( !job.receipt.darkFrameDigest().isEmpty() "
-               "&& job.receipt.darkFrameDigest() != QString::fromLatin1( job.expectedDarkFrame.toHex() ) ) job.expectedDarkFrame.clear(); } "
-               "const auto sampledDarkFrame = job.expectedDarkFrame; const bool requireDarkFrame = job.requireDarkFrame;"))
-        && start.contains(QLatin1String(
-               "if( known && !raw.sameDarkFrame( darkFrameAtDefer, darkDigestAtDefer ) ) { cancelWait( \"dark_frame_changed\" ); return; }"))
-        && window.contains(QLatin1String(
-               "|| ( requireDarkFrame && ( sampledDarkFrame.isEmpty() "
-               "|| sampledDarkFrame != ReceiptApplier::loadedDarkFrameDigest( m_pMlvObject ) ) )"));
 }
 
 } // namespace
 
-// The click reads the RAW state before its first change. Then another thread takes the lock, and the sampler starts all the same, with the
-// digest that the click has read. Without that read a held lock leaves the job with no digest, and the sampler refuses it.
-TEST(LookAssistDynamicPipeline, TheStartHasTheDarkFrameDigestOfTheClickWhileAnotherThreadHoldsTheRawState)
+// The click reads the RAW state, and then another thread takes the lock. A job made after that still gets the digest that the click has
+// read, and the worker of the sampler goes on with that same digest. Without the read of the click a held lock leaves the job with none, and
+// the worker refuses a job that needs one.
+TEST(LookAssistDynamicPipeline, TheSamplerGetsTheDarkFrameDigestOfTheClickWhileAnotherThreadHoldsTheRawState)
 {
     using Sampler = DynamicLookAssistSampler;
     for (const uint16_t picture : {0, 3})   // 0: no dark frame is loaded
@@ -1137,27 +1089,27 @@ TEST(LookAssistDynamicPipeline, TheStartHasTheDarkFrameDigestOfTheClickWhileAnot
             ASSERT_EQ(picture == 0, shown.isEmpty());
             Sampler::RawRead click;
             ASSERT_TRUE(click.take(state.clip.get()));
-            const StartedLook look = startLook(state, &click, held);
-            ASSERT_EQ(picture != 0, look.required);
-            ASSERT_EQ(shown.toHex().toStdString(), look.expected.toHex().toStdString());
-            ASSERT_TRUE(look.opened);
-            ASSERT_EQ(1, look.answers);
+            const Sampled look = sampleWith(state, &click, held);
+            ASSERT_TRUE(look.digest == shown);
+            ASSERT_EQ(1, look.worked);
+            ASSERT_TRUE(look.received == shown);
+            ASSERT_TRUE(look.answers == 1 && !look.success);      // there is no clip to open
 
-            const StartedLook noClick = startLook(state, nullptr, held);
-            ASSERT_EQ(picture != 0, noClick.required);
-            ASSERT_EQ(picture != 0 && !held, !noClick.expected.isEmpty());
-            ASSERT_EQ(picture == 0 || !held, noClick.opened);
-            ASSERT_EQ(1, noClick.answers);
+            const bool refused = picture && held;
+            const Sampled noClick = sampleWith(state, nullptr, held);
+            ASSERT_TRUE(noClick.digest == (refused ? QByteArray() : shown));
+            ASSERT_EQ(refused ? 0 : 1, noClick.worked);
+            ASSERT_TRUE(noClick.received == noClick.digest);
+            ASSERT_TRUE(noClick.answers == 1 && !noClick.success);
         }
 }
 
-// The dark frame changes between the click and the start. A start that had to wait makes a read of its own, which is not the same dark frame
-// as that of the click, so the wait ends without a start. A start at once still carries the digest of the click. That is not the digest of
-// the dark frame on screen any more, and the window compares the two when the curve arrives.
-TEST(LookAssistDynamicPipeline, TheStartNeverTakesAChangedDarkFrameForTheOneOfTheClick)
+// The dark frame changes between the click and the start. A later read is not the same dark frame as that of the click, which is what ends
+// the wait for the HQ match without a start. A start at once still gives the sampler the digest of the click, so the job is marked with
+// another digest than that of the dark frame which is loaded by then.
+TEST(LookAssistDynamicPipeline, TheSamplerNeverGetsAChangedDarkFrameForTheOneOfTheClick)
 {
     using Sampler = DynamicLookAssistSampler;
-    int restarts = 0, refusals = 0;
     for (const uint16_t later : {3, 4, 0})   // the same picture, another one, none
         for (const bool held : {false, true})
         {
@@ -1174,49 +1126,15 @@ TEST(LookAssistDynamicPipeline, TheStartNeverTakesAChangedDarkFrameForTheOneOfTh
             ASSERT_EQ(later == 3, shown == digest);
 
             ASSERT_TRUE(restart.take(clip));
-            const bool same = restart.sameDarkFrame(id, digest);
-            ASSERT_EQ(later == 3, same);
-            if (same)
-            {
-                const StartedLook look = startLook(state, &restart, held);
-                ASSERT_TRUE(look.required && look.opened && look.expected == digest);
-                ++restarts;
-            }
-            else ++refusals;
+            ASSERT_EQ(later == 3, restart.sameDarkFrame(id, digest));
+            const Sampled again = sampleWith(state, &restart, held);
+            ASSERT_TRUE(again.worked == 1 && again.digest == shown && again.received == shown);
 
-            if (later)   // with subtraction off no start asks for a digest
-            {
-                const StartedLook atOnce = startLook(state, &click, held);
-                ASSERT_TRUE(atOnce.required && atOnce.opened && atOnce.expected == digest);
-                ASSERT_EQ(later == 3, atOnce.expected == shown);
-            }
+            const Sampled atOnce = sampleWith(state, &click, held);
+            ASSERT_TRUE(atOnce.worked == 1 && atOnce.digest == digest && atOnce.received == digest);
+            ASSERT_EQ(later == 3, atOnce.received == shown);
         }
-    ASSERT_TRUE(restarts == 2 && refusals == 4);
 }
-
-// Read only, because the window cannot be run here: the two rows above run a copy of its lines, and this one says that it is still a copy.
-// Each change below would leave them green, and is made in memory to show that it is seen here. The first is that of the review: the digest
-// is lost directly before the job is handed over.
-TEST(LookAssistDynamicPipeline, TheWindowStartsTheSamplerWithTheLinesOfTheseRows)
-{
-    QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
-    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
-    const QString window = QString::fromUtf8(file.readAll()).simplified();
-    ASSERT_TRUE(windowStartsLikeTheseRows(window));
-    const auto seen = [&](const char *line, const char *changed) {
-        ASSERT_EQ(1, int(window.count(QLatin1String(line))));
-        return !windowStartsLikeTheseRows(QString(window).replace(QLatin1String(line), QLatin1String(changed)));
-    };
-    ASSERT_TRUE(seen("m_dynamicLookAssistSampler.start( std::move( job ), this,",
-                     "job.expectedDarkFrame.clear(); m_dynamicLookAssistSampler.start( std::move( job ), this,"));
-    ASSERT_TRUE(seen("job.expectedDarkFrame = DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject );",
-                     "job.expectedDarkFrame = ReceiptApplier::loadedDarkFrameDigest( m_pMlvObject );"));
-    ASSERT_TRUE(seen("const auto digest = DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject );",
-                     "const auto digest = ReceiptApplier::loadedDarkFrameDigest( m_pMlvObject );"));
-    ASSERT_TRUE(seen("if( known && !raw.sameDarkFrame( darkFrameAtDefer, darkDigestAtDefer ) )", "if( false )"));
-    ASSERT_TRUE(seen("|| sampledDarkFrame != ReceiptApplier::loadedDarkFrameDigest( m_pMlvObject )", ""));
-}
-#endif
 
 // The credit of the private solve and the match that it is for come from one read under the lock. While another thread holds that lock,
 // for example half way through writing a match, there is no credit and no wait.
