@@ -7052,7 +7052,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
     chroma_smooth_mode =
         llrawproc_analysis_chroma_smooth_method(shared->chroma_smooth,
                                                 isolated_analysis);
-    pattern_noise_mode = shared->pattern_noise;
+    pattern_noise_mode = (original_bits_per_pixel > 14) ? 0 : shared->pattern_noise; /* its samples are int16_t */
     diso_validity = shared->diso_validity;
     dual_iso_mode = shared->dual_iso;
     diso1 = shared->diso1;
@@ -7110,7 +7110,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         worker->seeded_runtime_state = analysis_seed;
     }
     dark_frame_mode = shared->dark_frame;
-    vertical_stripes_mode = shared->vertical_stripes;
+    vertical_stripes_mode = (original_bits_per_pixel > 14) ? 0 : shared->vertical_stripes; /* RAW_MUL is 32-bit */
 
     /* LOOK-ASSIST-DUALISO-VSTRIPES-1: no vertical-stripe fix on interleaved ISO rows. The detector (stripes.c) rates the
      * RG row's columns against a green of the next row; with the ISO fields interleaved in row pairs that row can be the

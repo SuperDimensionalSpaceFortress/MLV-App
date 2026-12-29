@@ -656,16 +656,26 @@ std::string unmarkedOffHash(const char * path, const Render & render)
     return hash;
 }
 
+// The render entries report no status, and a failed raw read leaves a uniform placeholder. Two placeholders would compare
+// equal, so a picture without any variation is a failure here.
+template <typename T>
+std::string pictureHash(const std::vector<T> & frame)
+{
+    ASSERT_FALSE(frame.empty());
+    bool varies = false;
+    for (const T v : frame) varies = varies || v != frame[0];
+    ASSERT_TRUE(varies);
+    return sha256_bytes(frame.data(), frame.size() * sizeof(T));
+}
+
 std::string frame16Hash(MlvPipelineFixture & fixture)
 {
-    const std::vector<uint16_t> frame = fixture.renderFrame16(0, 1);
-    return sha256_bytes(frame.data(), frame.size() * sizeof(uint16_t));
+    return pictureHash(fixture.renderFrame16(0, 1));
 }
 
 std::string frame8Hash(MlvPipelineFixture & fixture)
 {
-    const std::vector<uint8_t> frame = fixture.renderFrame8(0, 1);
-    return sha256_bytes(frame.data(), frame.size());
+    return pictureHash(fixture.renderFrame8(0, 1));
 }
 
 Render frame8ScaledHash(int scale)
@@ -673,7 +683,7 @@ Render frame8ScaledHash(int scale)
     return [scale](MlvPipelineFixture & fixture) {
         PreviewEnvelope envelope(scale);
         const std::vector<uint8_t> frame = fixture.renderFrame8Scaled(0, 1, scale);
-        return sha256_bytes(frame.data(), frame.size());
+        return pictureHash(frame); // refuses a uniform placeholder
     };
 }
 
@@ -798,6 +808,51 @@ TEST(DualIsoVerticalStripes, InterleavedRowsSkipBothFixesInTheWorker)
             failures += same ? 0 : 1;
         }
     }
+    ASSERT_EQ(static_cast<size_t>(0), failures);
+}
+
+// A clip deeper than 14 bit (a 16-bit CinemaDNG) gets neither fix: patternnoise.c reads its samples as int16_t, so 40000
+// comes back as 0, and the 32-bit product in stripes.c overflows, so a corrected sample passes the white point.
+TEST(DualIsoVerticalStripes, SixteenBitClipGetsNeitherFix)
+{
+    size_t failures = 0;
+    for (const int validity : { DISO_FORCED, DISO_INVALID })
+        for (const FixCase & c : kFixCases)
+        {
+            MlvPipelineFixture fixture;
+            QString error;
+            ASSERT_TRUE(fixture.openTinyDualIso(&error));
+            mlvObject_t * video = fixture.video();
+            llrawprocObject_t * shared = video->llrawproc;
+            const int width = video->RAWI.xRes;
+            const int height = video->RAWI.yRes;
+            video->RAWI.raw_info.bits_per_pixel = 16;
+            video->RAWI.raw_info.black_level = 1024;
+            video->RAWI.raw_info.white_level = 65535;
+            video->RAWI.raw_info.frame_size = width * height * 2;
+            shared->fix_raw = 1;
+            shared->focus_pixels = 0;
+            shared->bad_pixels = 0;
+            shared->dark_frame = 0;
+            shared->dual_iso = 0;
+            shared->diso_validity = validity;
+            shared->pattern_noise = c.pattern;
+            llrpSetVerticalStripeMode(video, c.stripes);
+            if (c.stripes == 1) llrpComputeStripesOn(video);
+
+            std::vector<uint16_t> input(static_cast<size_t>(width) * static_cast<size_t>(height), 40000);
+            if (c.stripes)
+            {
+                for (size_t i = 0; i < input.size(); ++i) input[i] = (i % width) % 8 == 3 ? 38000 : 42000;
+                input[3] = 43000;
+            }
+            std::vector<uint16_t> output = input;
+            applyLLRawProcObjectPreDualIsoFixes(video, output.data(), output.size() * sizeof(uint16_t));
+            const bool same = output == input;
+            std::printf("[forced-diso] 16 bit, validity %d, %s: %s (sample 3: %d -> %d)\n", validity, c.name,
+                        same ? "left alone" : "CHANGED", static_cast<int>(input[3]), static_cast<int>(output[3]));
+            failures += same ? 0 : 1;
+        }
     ASSERT_EQ(static_cast<size_t>(0), failures);
 }
 
