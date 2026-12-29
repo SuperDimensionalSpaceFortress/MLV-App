@@ -1035,12 +1035,13 @@ inline bool shouldCopyClipLocalBaselineOnPaste( const void *targetReceipt,
 }
 
 /*! True when the session icon of a finished thumbnail job may still be painted. `made` is the job's own copy of the clip's
- *  receipt, `current` the receipt the clip has now. */
+ *  receipt, `current` the receipt the clip has now. A grade that landed in between raised the serial, even if it was cleared
+ *  again, and so did a paste. The settings are not compared: a clip switch rewrites most of them without changing the look. */
 template<class Receipt>
 inline bool keepThumbnailResult( const Receipt &made, Receipt &current )
 {
-    (void)made;
-    return !current.lookAssistGradeLanded();
+    return current.lookAssistEnabled() && !current.lookAssistGradeLanded()
+        && made.lookThumbnailSerial() == current.lookThumbnailSerial();
 }
 
 /*! RAII depth counter marking programmatic Look Assist / initialization slider

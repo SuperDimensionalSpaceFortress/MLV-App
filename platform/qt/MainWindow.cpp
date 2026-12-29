@@ -20435,8 +20435,16 @@ void MainWindow::pasteReceiptFromClipboardTo(int row)
     {
         setReceipt( GET_RECEIPT(row) );
     }
+    const bool hadGrade = GET_RECEIPT(row)->lookAssistGradeLanded();
     //Each selected clip gets the copied receipt
     replaceReceipt( GET_RECEIPT(row), m_pReceiptClipboard, true );
+    // The icon that is being made for a clip that was never graded shows the look of before the paste: make it again.
+    // A clip that had a grade holds that grade on its sliders, not the baseline. The active clip gets its icon from its own grade.
+    if( row != SESSION_ACTIVE_CLIP_ROW && !hadGrade )
+    {
+        GET_RECEIPT(row)->retireLookThumbnails();
+        enqueueSessionThumbnailLookAssist( GET_CLIP( row ) );
+    }
     //If the actual is selected (may have changed since copy action), set sliders and get receipt
     // r4 (adversary A2): while detached, the loaded clip is not this row's; the receipt keeps the paste and the
     // sliders take it when the clip opens, so nothing sanitizes it against another clip now.
@@ -26786,8 +26794,8 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                 }
                 if( !targetClip || !targetClip->getReceipt() || targetRow < 0 ) return;
                 ReceiptSettings *targetReceipt = targetClip->getReceipt();
-                m_preGradedThumbnailClips.insert( result.clipPtrKey );
                 if( !look_assist_lifecycle::keepThumbnailResult( result.gradedReceipt, *targetReceipt ) ) return;
+                m_preGradedThumbnailClips.insert( result.clipPtrKey );
 
                 const double hStretch = ( result.hStretch > 0.0 ) ? result.hStretch : 1.0;
                 const double vStretch = ( result.vStretch > 0.0 ) ? result.vStretch : 1.0;

@@ -204,10 +204,10 @@ public:
     void setDebayer( uint8_t algorithm )      {m_debayer = algorithm;}
     void setMark( uint8_t mark )              {m_mark = mark;}
     void setExportSnapshot( bool on )         {m_isExportSnapshot = on;}
-    void setLookAssistGradeLanded( bool landed ){m_lookAssistGradeLanded = landed; if( landed ) m_lookAssistRegradePending = false;}
+    void setLookAssistGradeLanded( bool landed ){m_lookAssistGradeLanded = landed; if( landed ) { m_lookAssistRegradePending = false; retireLookThumbnails(); }}
     void setLookAssistRegradePending( bool on ){m_lookAssistRegradePending = on;}
     // Every graded session icon that is still being made from this receipt is out of date from now on.
-    void retireLookThumbnails( void )         {}
+    void retireLookThumbnails( void )         {++m_lookThumbnailSerial;}
     quint64 lookThumbnailSerial( void ) const {return m_lookThumbnailSerial;}
 
     bool wasNeverLoaded( void ){return m_neverLoaded;}
