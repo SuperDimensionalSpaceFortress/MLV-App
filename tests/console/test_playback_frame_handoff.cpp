@@ -426,6 +426,79 @@ TEST(PlaybackFrameHandoff, EveryPublishedPictureBringsItsOwnRenderStatusToItsRow
         ", gpuPlaybackReconTexturePresentNoReadbackActive ? readyFrame.textureDecodeFailed : readyFrame.renderFailed ")));
 }
 
+// r26: two routes leave the debayer to the window and the frame's RGB buffer unwritten. When no GPU route made a picture there, the
+// window shows that buffer, as RGB16 or as RGB8. Each row below is one frame of a Play, written through the recorder.
+TEST(PlaybackFrameHandoff, AnRgbBufferNoDebayerWroteIsAFailedPicture)
+{
+    struct Case { const char *name; bool renderFailed, leftToTheGpu, gpuPresented; const char *mark; };
+    const std::vector<Case> cases = {
+        { "texture render good", false, true, true, "0" },
+        { "both GPU renders fail", false, true, false, "1" },
+        { "texture render bad, offscreen good", false, true, true, "0" },
+        { "bilinear or CPU route, RGB buffer shown", false, false, false, "0" },
+        { "recon texture good", false, true, true, "0" },
+        { "raw floats failed, texture render good", true, true, true, "1" },
+        { "raw floats failed, both GPU renders fail", true, true, false, "1" },
+        { "CPU render failed", true, false, false, "1" },
+        { "CPU picture shown by a GPU route", false, false, true, "0" } };
+    for( const bool on : { true, false } )
+    {
+        Recorder trace;
+        trace.begin( on );
+        for( const Case &c : cases )
+        {
+            Row row = held;
+            row.renderFailed = playback_frame_handoff::pictureFailed( c.renderFailed, c.leftToTheGpu, c.gpuPresented );
+            trace.note( row );
+        }
+        ASSERT_EQ( on ? cases.size() : size_t( 0 ), trace.size() );
+        if( !on ) continue;
+        std::string marks, expected;
+        for( std::size_t first = 0; first < trace.size(); first += Recorder::batchSize )
+            for( const QString &row : QString::fromStdString( trace.batch( first ) ).split( QLatin1Char(';') ) )
+                marks += row.section( QLatin1Char(','), -1 ).toStdString();
+        for( const Case &c : cases ) expected += c.mark;
+        ASSERT_EQ( expected, marks );
+    }
+}
+
+// The window is not linked here, so its source is read: the decision stands after the last GPU route and before every use of the RGB
+// buffer (RGB16 shader, prepared image, RGB8 fallback), changes this frame's own copy, and is asked only while rows are written.
+TEST(PlaybackFrameHandoff, TheWindowMarksAnUnwrittenBufferBeforeItShowsIt)
+{
+    auto source = [](const QString &name) {
+        QFile file(repo_file_path(QStringLiteral("platform/qt/") + name));
+        ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+        return QString::fromUtf8(file.readAll()).remove(QRegularExpression(QStringLiteral("//[^\\n]*"))).simplified();
+    };
+    const QString gui = source(QStringLiteral("MainWindow.cpp"));
+    const int begin = gui.indexOf(QStringLiteral("void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result ) {"));
+    const int end = gui.indexOf(QStringLiteral(" finishPresentedFrame( display_frame, readyFrame,"), begin);
+    ASSERT_TRUE(begin >= 0 && end > begin);
+    const QString present = gui.mid(begin, end - begin);
+    const QString mark = QStringLiteral(
+        "if( m_playbackHandoffs.enabled() ) readyFrame.renderFailed = playback_frame_handoff::pictureFailed( readyFrame.renderFailed, "
+        "readyFrame.gpuAmazeTexturePresentCandidate || cpuAmazeSkippedForGpuTextureNoReadback, framePresentedByViewport );");
+    ASSERT_EQ(1, present.count(mark));
+    ASSERT_EQ(1, gui.count(QStringLiteral("pictureFailed(")));
+    ASSERT_EQ(1, present.count(QStringLiteral("RenderFrameThread::ReadyFrame readyFrame = task.readyFrame;")));
+    const int at = present.indexOf(mark);
+    for (const QString &route : { QStringLiteral("presentAmazePostWbTexture"), QStringLiteral("presentGpuPlaybackReconAmazePostWbTexture"),
+                                  QStringLiteral("presentGpuPlaybackReconTexture("), QStringLiteral("gpuAmazeDebayerApplyGpuOffscreenPostWb("),
+                                  QStringLiteral("GpuDisplayViewport::presentBayer16(") })
+    {
+        ASSERT_TRUE(present.contains(route));
+        ASSERT_TRUE(present.lastIndexOf(route) < at);
+    }
+    for (const QString &use : { QStringLiteral("m_pGraphicsItem, rgb16DisplaySource,"), QStringLiteral("displayImage = result.preparedOwnedImage;"),
+                                QStringLiteral("convert_rgb16_to_rgb8( rgb16DisplaySource,"), QStringLiteral("GpuDisplayViewport::presentImage(") })
+        ASSERT_TRUE(present.indexOf(use) > at);
+    // The renderer leaves the buffer unwritten in two places, and each says so in what the window asks.
+    const QString renderer = source(QStringLiteral("RenderFrameThread.cpp"));
+    ASSERT_EQ(1, renderer.count(QStringLiteral("slot.gpuAmazeTexturePresentCandidate = true;")));
+    ASSERT_EQ(1, renderer.count(QStringLiteral("QStringLiteral(\"render_thread_cpu_amaze_debayer_skipped_for_gpu_tex_nr\"), true );")));
+}
+
 // The tick of a frame's own finish can stop Play. The stop then writes the row, from the same frame, with the same mark.
 TEST(PlaybackFrameHandoff, TheRowThatAStopWritesCarriesTheMarkOfItsFrame)
 {
