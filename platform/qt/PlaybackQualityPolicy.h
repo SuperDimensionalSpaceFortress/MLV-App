@@ -1133,6 +1133,18 @@ inline bool playbackCpuAutoScaleControllerOwnsScale( bool playing,
         && !autoDiagnosticActive;
 }
 
+/* What the owner rule above takes as "usable". */
+inline bool playbackCudaReconUsableForScaleOwner( bool backendUsable,
+                                                  bool cudaReconSeen,
+                                                  bool cudaSuppressed,
+                                                  bool sessionDeviceLost )
+{
+    (void)cudaReconSeen;
+    (void)cudaSuppressed;
+    (void)sessionDeviceLost;
+    return backendUsable;
+}
+
 /* The Auto sampler's decision as the present path applies it. While the CPU
  * auto-scale controller owns the scale, the sampler still reports its reason
  * and averages, but the active scale and HQ choice stay as they are. */

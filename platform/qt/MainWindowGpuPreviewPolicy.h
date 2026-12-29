@@ -13,6 +13,7 @@
 #endif
 #include "GpuPlaybackReconScaleEligibilityPolicy.h"
 #include "../../src/batch/RawAspectStretchPolicy.h"
+#include <QJsonObject>
 #include <QSize>
 #include <QString>
 #include <QStringList>
@@ -625,6 +626,24 @@ inline QStringList mainWindowCollectExtraGpuProcessingFallbackReasons(
         extraReasons << QStringLiteral("vignette mask unavailable");
     }
     return extraReasons;
+}
+
+// CPU-AUTO-SCALE-RECOVERY-ON-MASTER-1 r5: what the stage telemetry of a presented
+// frame says about CUDA.
+struct MainWindowCudaReconOfFrame
+{
+    bool playbackRecon = false; // a CUDA playback reconstruction was presented
+    bool anyRecon = false;      // CUDA made the reconstruction, by whatever route
+};
+
+inline MainWindowCudaReconOfFrame mainWindowCudaReconOfPresentedFrame(const QJsonObject &telemetry)
+{
+    MainWindowCudaReconOfFrame frame;
+    frame.playbackRecon =
+        telemetry.value(QStringLiteral("gpu_playback_recon_used")).toBool()
+        || telemetry.value(QStringLiteral("gpu_playback_recon_texture_present_active")).toBool();
+    frame.anyRecon = frame.playbackRecon;
+    return frame;
 }
 
 inline bool mainWindowCudaPlaybackReconBackendUsable(

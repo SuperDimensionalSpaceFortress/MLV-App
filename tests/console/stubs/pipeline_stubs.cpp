@@ -412,6 +412,9 @@ int getMlvLastProcessed8DirectPathActive(void) { return 0; }
  * harness; the real table is pinned by the pipeline tests that link video_mlv.c. */
 const char * getMlvDebayerName(int) { return "unknown"; }
 
+/* llrawproc.c is not linked here either: no console test reconstructs a frame. */
+uint64_t llrpGetCudaRebuiltPictureCountForCurrentThread(void) { return 0; }
+
 /*
  * console_tests links frame_caching.c without the production video_mlv.c
  * implementation. Mirror only the synchronous current/slot bookkeeping that

@@ -31875,7 +31875,10 @@ bool MainWindow::cpuAutoScaleControllerOwnsScale( void ) const
                != PlaybackAutoFastPathDiagnosticMode::Normal;
     return playbackCpuAutoScaleControllerOwnsScale(
         true,
-        cudaPlaybackReconBackendUsable(),
+        playbackCudaReconUsableForScaleOwner( cudaPlaybackReconBackendUsable(),
+                                              m_cudaReconSeenInThisPlay,
+                                              llrpGpuCudaSuppressed() != 0,
+                                              GpuDeviceLossBreaker::sessionLost() ),
         playback_recon_requested_by_environment(),
         m_cudaReconSeenInThisPlay,
         playbackQualityModeFromInt( m_playbackQualityMode ),
@@ -44267,9 +44270,14 @@ void MainWindow::recordPresentedFrame( const RenderFrameThread::ReadyFrame &read
                                 "gpu_playback_recon_texture_present_no_readback_active" ),
             telemetryBoolValue( readyFrame.stageTimingTelemetry,
                                 "gpu_amaze_texture_present_active" ) );
-    if( gpuPlaybackReconUsedForAdmission || gpuPlaybackReconTexForAdmission )
+    const MainWindowCudaReconOfFrame cudaRecon =
+        mainWindowCudaReconOfPresentedFrame( readyFrame.stageTimingTelemetry );
+    if( cudaRecon.playbackRecon )
     {
         m_r16AdmissionSeedState.observedCudaRecon = true;
+    }
+    if( cudaRecon.anyRecon )
+    {
         m_cudaReconSeenInThisPlay = true;
     }
     mainWindowRecordPresentedR16AmazeTextureAdmission(

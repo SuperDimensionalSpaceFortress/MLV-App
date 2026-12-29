@@ -89,6 +89,8 @@ static MLV_THREAD_LOCAL dualiso_full20bit_timing_t g_llrawproc_last_dual_iso_ful
  * the count across one frame knows whether the records describe that frame.
  * Never saved, restored or reset (llrpGetRunGenerationForCurrentThread). */
 static MLV_THREAD_LOCAL uint64_t g_llrawproc_run_generation = 0;
+/* CPU-AUTO-SCALE-RECOVERY-ON-MASTER-1 r5: see llrpGetCudaRebuiltPictureCountForCurrentThread. */
+static MLV_THREAD_LOCAL uint64_t g_llrawproc_cuda_rebuilt_picture_count = 0;
 static MLV_THREAD_LOCAL llrpResidualSubstageTiming_t g_llrawproc_last_residual = {0};
 /* CUDA-RECON-DUALISO-TIMER-SPLIT-1: inside the dual_iso timer (llrawproc.h). */
 static MLV_THREAD_LOCAL llrpDualIsoGpuSplitTiming_t g_llrawproc_last_dual_iso_gpu_split = {0};
@@ -9223,6 +9225,16 @@ void llrpGetLastDualIsoFull20bitTiming(dualiso_full20bit_timing_t * timing)
 uint64_t llrpGetRunGenerationForCurrentThread(void)
 {
     return g_llrawproc_run_generation;
+}
+
+uint64_t llrpGetCudaRebuiltPictureCountForCurrentThread(void)
+{
+    return g_llrawproc_cuda_rebuilt_picture_count;
+}
+
+void llrpNoteCudaRebuiltPictureForCurrentThread(void)
+{
+    g_llrawproc_cuda_rebuilt_picture_count++;
 }
 
 void llrpGetDualIsoFull20bitTimingForRunSince(uint64_t generationAtFrameStart,

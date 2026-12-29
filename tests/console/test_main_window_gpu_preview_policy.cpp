@@ -9,6 +9,7 @@
 #include "../../src/processing/processing_object.h"
 
 #include <QFile>
+#include <QJsonObject>
 #include <QString>
 #include <QStringList>
 #include <QTextStream>
@@ -462,6 +463,187 @@ TEST(MainWindowGpuPreviewPolicy, ACudaFrameKeepsTheScaleWhateverTheWindowReads)
                 /*policyPinsX8*/ false, /*autoDiagnosticActive*/ false));
         }
     }
+}
+
+namespace
+{
+
+/* r5: one presented frame of a Play in Auto, in the order of MainWindow: the telemetry of
+ * the frame, what it says about CUDA, the owner of the scale, then the CPU controller. A
+ * session without a managed backend decision, as with hand-set environment variables. */
+struct UnmanagedPlay
+{
+    PlaybackQualityCpuAutoScaleController ctrl;
+    int scale = 1;
+    bool observed = false;
+    bool seen = false;
+    bool reconRequested = true;
+    bool cudaSuppressed = false;
+    bool deviceLost = false;
+
+    UnmanagedPlay() { ctrl.reset(1); }
+
+    void present(const QJsonObject &telemetry, double workMs, double presentMs)
+    {
+        const MainWindowCudaReconOfFrame cuda = mainWindowCudaReconOfPresentedFrame(telemetry);
+        observed = observed || cuda.playbackRecon;
+        seen = seen || cuda.anyRecon;
+        const bool backendUsable = mainWindowCudaPlaybackReconBackendUsable(
+            cudaSuppressed, deviceLost, /*backendDecisionManaged*/ false,
+            /*backendDecisionEffectiveCuda*/ false, /*backendProbeCudaUsable*/ false, observed);
+        if (playbackCpuAutoScaleControllerOwnsScale(
+                /*playing*/ true,
+                playbackCudaReconUsableForScaleOwner(backendUsable, seen, cudaSuppressed, deviceLost),
+                reconRequested, seen, PlaybackQualityMode::Auto, /*envScaleOverride*/ 0,
+                /*guiScaleOverride*/ 0, /*policyPinsX8*/ false, /*autoDiagnosticActive*/ false))
+        {
+            scale = ctrl.recordFrameAndDecide(scale, workMs, presentMs, playbackCpuAutoScaleBudgetMs(24.0));
+        }
+    }
+};
+
+QJsonObject frameTelemetry(bool playbackReconUsed, bool rebuiltByCuda)
+{
+    QJsonObject telemetry;
+    telemetry.insert(QStringLiteral("gpu_playback_recon_used"), playbackReconUsed);
+    telemetry.insert(QStringLiteral("gpu_playback_recon_texture_present_active"), false);
+    telemetry.insert(QStringLiteral("picture_rebuilt_by_cuda"), rebuiltByCuda);
+    return telemetry;
+}
+
+QJsonObject textureTelemetry(const char *handoffMode, const char *source)
+{
+    QJsonObject telemetry = frameTelemetry(false, false);
+    telemetry.insert(QStringLiteral("gpu_playback_recon_texture_present_active"), true);
+    telemetry.insert(QStringLiteral("gpu_playback_recon_texture_present_handoff_mode"),
+                     QString::fromLatin1(handoffMode));
+    telemetry.insert(QStringLiteral("gpu_playback_recon_texture_present_source"),
+                     QString::fromLatin1(source));
+    return telemetry;
+}
+
+} // namespace
+
+/* r5, sol on b610a91a0, blocker 1: the trusted export route rebuilds the picture with CUDA
+ * and says so in neither of the two playback keys. 14 samples of 60, 60 ms from x1 took the
+ * scale to x2. Not covered here: the route itself, which the pipeline rows run on a fake
+ * backend, and a real CUDA device. */
+TEST(MainWindowGpuPreviewPolicy, AFrameOfTheTrustedExportRouteKeepsTheCpuControllerOut)
+{
+    for (const bool reconRequested : {false, true})
+    {
+        UnmanagedPlay play;
+        play.reconRequested = reconRequested;
+        for (int i = 0; i < 14; ++i) play.present(frameTelemetry(false, true), 60.0, 60.0);
+        ASSERT_EQ(1, play.scale);
+
+        // One such frame is enough for the whole Play.
+        for (int i = 0; i < 200; ++i) play.present(frameTelemetry(false, false), 60.0, 60.0);
+        ASSERT_EQ(1, play.scale);
+
+        // Without the device the CPU makes every further picture: its controller takes over.
+        play.deviceLost = true;
+        for (int i = 0; i < 14; ++i) play.present(frameTelemetry(false, false), 60.0, 60.0);
+        ASSERT_EQ(2, play.scale);
+    }
+}
+
+/* The other side: a Play that CUDA has no part in keeps its controller, whatever way its
+ * pictures reach the screen. */
+TEST(MainWindowGpuPreviewPolicy, FramesWithoutCudaLeaveTheScaleToTheCpuController)
+{
+    const QJsonObject frames[] = {
+        QJsonObject(),
+        frameTelemetry(false, false),
+        textureTelemetry("none", "cpu16_reconstructed_bayer_fallback"),
+        textureTelemetry("gl_compute_r16_zero_readback", "gl_compute_rgba16_amaze_texture"),
+        textureTelemetry("gl_compute_r16_zero_readback", "gpu_window_gl_compute_rgba16_amaze_texture"),
+    };
+    for (const QJsonObject &telemetry : frames)
+    {
+        UnmanagedPlay play;
+        for (int i = 0; i < 14; ++i) play.present(telemetry, 60.0, 60.0);
+        ASSERT_FALSE(play.observed);
+        ASSERT_FALSE(play.seen);
+        ASSERT_EQ(2, play.scale);
+    }
+}
+
+TEST(MainWindowGpuPreviewPolicy, EveryCudaPlaybackRouteIsSeen)
+{
+    const QJsonObject frames[] = {
+        frameTelemetry(true, false),
+        textureTelemetry("retained_device_bayer16", "cuda_retained_device_bayer16_rgba16_amaze_texture"),
+        textureTelemetry("direct_device_bayer16", "gpu_window_cuda_device_bayer16_rgba16_amaze_texture"),
+        textureTelemetry("gl_r16_bilinear_shader", "cuda_gl_r16_texture"),
+        textureTelemetry("none", "cuda_amaze_readback_rgb16_fallback"),
+    };
+    for (const QJsonObject &telemetry : frames)
+    {
+        UnmanagedPlay play;
+        for (int i = 0; i < 14; ++i) play.present(telemetry, 60.0, 60.0);
+        ASSERT_TRUE(play.observed);
+        ASSERT_TRUE(play.seen);
+        ASSERT_EQ(1, play.scale);
+    }
+    // The export route is not a playback route: it opens nothing but the latch.
+    const MainWindowCudaReconOfFrame trusted =
+        mainWindowCudaReconOfPresentedFrame(frameTelemetry(false, true));
+    ASSERT_FALSE(trusted.playbackRecon);
+    ASSERT_TRUE(trusted.anyRecon);
+}
+
+TEST(MainWindowGpuPreviewPolicy, ASeenCudaFrameCountsAsUsableWhileTheDeviceLives)
+{
+    for (int bits = 0; bits < 16; ++bits)
+    {
+        const bool backendUsable = (bits & 1) != 0;
+        const bool seen = (bits & 2) != 0;
+        const bool suppressed = (bits & 4) != 0;
+        const bool lost = (bits & 8) != 0;
+        ASSERT_EQ(backendUsable || (seen && !suppressed && !lost),
+                  playbackCudaReconUsableForScaleOwner(backendUsable, seen, suppressed, lost));
+    }
+}
+
+/* The way of the value: the worker and the render thread each compare the count of their own
+ * thread across their own part of the frame, and the worker's answer outlives the reset of
+ * the slot. */
+TEST(MainWindowGpuPreviewPolicy, ThePictureCarriesThatCudaRebuiltItFromTheWorkerToTheWindow)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/RenderFrameThread.cpp"));
+    const QString worker = functionBodyToBrace(
+        source, QStringLiteral("void RenderFrameThread::reconFrameForWorker(")).simplified();
+    const int workerBefore = worker.indexOf(QStringLiteral(
+        "const uint64_t cudaRebuiltBeforeRecon = llrpGetCudaRebuiltPictureCountForCurrentThread();"));
+    const int workerRuns = worker.indexOf(QStringLiteral("applyLLRawProcObjectWorker("));
+    const int workerGpuRuns = worker.indexOf(QStringLiteral("mlvDualIsoGpuPreviewScaleReconRun("));
+    const int workerNotes = worker.indexOf(QStringLiteral(
+        "slot.stageTimingTelemetry.insert( QStringLiteral(\"picture_rebuilt_by_cuda\"), "
+        "llrpGetCudaRebuiltPictureCountForCurrentThread() != cudaRebuiltBeforeRecon );"));
+    ASSERT_TRUE(workerBefore >= 0);
+    ASSERT_TRUE(workerGpuRuns > workerBefore);
+    ASSERT_TRUE(workerRuns > workerGpuRuns);
+    ASSERT_TRUE(workerNotes > workerRuns);
+
+    const QString draw = functionBodyToBrace(
+        source, QStringLiteral("void RenderFrameThread::drawFrame(")).simplified();
+    const int drawBefore = draw.indexOf(QStringLiteral(
+        "const uint64_t cudaRebuiltBeforeDraw = llrpGetCudaRebuiltPictureCountForCurrentThread();"));
+    const int workerAnswer = draw.indexOf(QStringLiteral(
+        "const bool workerRebuiltByCuda = slot.stageTimingTelemetry .value( "
+        "QStringLiteral(\"picture_rebuilt_by_cuda\") ).toBool();"));
+    const int reset = draw.indexOf(QStringLiteral("slot.resetMetadata();"));
+    const int drawNotes = draw.indexOf(QStringLiteral(
+        "slot.stageTimingTelemetry.insert( QStringLiteral(\"picture_rebuilt_by_cuda\"), "
+        "( decodedRawFrameAlreadyReconned && workerRebuiltByCuda ) || "
+        "llrpGetCudaRebuiltPictureCountForCurrentThread() != cudaRebuiltBeforeDraw );"));
+    ASSERT_TRUE(drawBefore >= 0);
+    ASSERT_TRUE(workerAnswer > drawBefore);
+    ASSERT_TRUE(reset > workerAnswer);
+    ASSERT_TRUE(drawNotes > draw.lastIndexOf(QStringLiteral("getMlvProcessedFrame8Scaled(")));
+    ASSERT_TRUE(drawNotes > draw.lastIndexOf(QStringLiteral("renderDebayered16FromSlot(")));
+    ASSERT_EQ(3, static_cast<int>(source.count(QStringLiteral("\"picture_rebuilt_by_cuda\""))));
 }
 
 TEST(MainWindowGpuPreviewPolicy, R16AdmissionSeedStateMachineRetriesAfterPlayAndHandlesUnmanagedLaunch)

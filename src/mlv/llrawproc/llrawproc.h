@@ -772,6 +772,15 @@ void llrpGetLastDualIsoFull20bitTiming(dualiso_full20bit_timing_t * timing);
  * records). Equal before and after a frame = that frame ran no llrawproc here,
  * so the last-run records above are an earlier frame's. */
 uint64_t llrpGetRunGenerationForCurrentThread(void);
+/* CPU-AUTO-SCALE-RECOVERY-ON-MASTER-1 r5: how many pictures this thread got whose
+ * Dual ISO reconstruction CUDA made: by a playback route, by the trusted export
+ * route, or out of a cache that another thread filled with such a picture (the
+ * cache reader calls the Note function). The verify and replace export routes do
+ * not count: the CPU reconstructs there, and the CUDA output replaces its result
+ * only when it is byte for byte the same. Only ever rises, never saved, restored
+ * or reset, so a difference across one frame describes that frame alone. */
+uint64_t llrpGetCudaRebuiltPictureCountForCurrentThread(void);
+void llrpNoteCudaRebuiltPictureForCurrentThread(void);
 /* DUALISO-FULL20-PUBLISH-FRAME-SCOPED-1 (Dot G1): the frame-scoped read of the
  * full20 last-run record. generationAtFrameStart is
  * llrpGetRunGenerationForCurrentThread() taken when the frame began. If an

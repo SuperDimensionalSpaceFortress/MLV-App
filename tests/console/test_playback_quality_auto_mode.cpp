@@ -853,6 +853,33 @@ TEST(PlaybackQualityCpuAutoScaleRecovery, RepeatedOverloadsWaitLongerForEachUpgr
     }
 }
 
+/* r5: the exact length of each wait. Three trials of each of the scales 1, 2 and 4, each
+ * one left after its probation; the third gives the scale up. The upgrade comes on light
+ * sample wait + 4: the four samples of the warmup do not count down. */
+TEST(PlaybackQualityCpuAutoScaleRecovery, EachWaitIsTwiceTheOneBefore)
+{
+    CpuScaleRun run( 1 );
+    run.feed( kCpuLight, 60 );
+    int wait = 48;
+    for ( const int scale : { 1, 2, 4 } )
+    {
+        ASSERT_EQ( scale, run.scale );
+        ASSERT_TRUE( run.samplesUntil( 2 * scale, kCpuHeavy, 100 ) > 0 );
+        for ( int trial = 0; trial < 3; ++trial )
+        {
+            ASSERT_EQ( wait + 4, run.samplesUntil( scale, kCpuLight, 20000 ) );
+            run.feed( kCpuLight, 60 );
+            ASSERT_EQ( scale, run.scale );
+            ASSERT_TRUE( run.samplesUntil( 2 * scale, kCpuHeavy, 100 ) > 0 );
+            ASSERT_EQ( trial < 2 ? scale : 2 * scale, run.ctrl.minAllowedScale() );
+            wait *= 2;
+        }
+    }
+    ASSERT_EQ( 2 * 12288, wait );
+    ASSERT_EQ( -1, run.samplesUntil( 4, kCpuLight, 3 * kOldScalePeriod ) );
+    ASSERT_EQ( 8, run.scale );
+}
+
 /* r4, sol 1: the literal input of the key, an overload of 3 samples that comes back
  * every 451 samples. The scale went 8, 4, 2, 4, 8 for ever, once in 13079 samples.
  * Now sample 28476 is the last change. This overload costs a step at every scale, so
@@ -1395,7 +1422,10 @@ TEST(PlaybackQualityScaleOwner, FinishPresentedFrameAsksOnceAndGatesBothSides)
     ASSERT_TRUE( owns.contains(
         QStringLiteral( "{ if( !ui->actionPlay->isChecked() ) { return false; }" ) ) );
     ASSERT_TRUE( owns.contains( QStringLiteral(
-        "return playbackCpuAutoScaleControllerOwnsScale( true, cudaPlaybackReconBackendUsable(), "
+        "return playbackCpuAutoScaleControllerOwnsScale( true, "
+        "playbackCudaReconUsableForScaleOwner( cudaPlaybackReconBackendUsable(), "
+        "m_cudaReconSeenInThisPlay, llrpGpuCudaSuppressed() != 0, "
+        "GpuDeviceLossBreaker::sessionLost() ), "
         "playback_recon_requested_by_environment(), m_cudaReconSeenInThisPlay, "
         "playbackQualityModeFromInt( m_playbackQualityMode ), envScaleOverride, "
         "m_playbackScaleFactorOverride, playbackScalePolicyPinsX8( envScaleOverride ), "
@@ -1446,8 +1476,10 @@ TEST(PlaybackQualityScaleOwner, ACudaFrameIsNotedForTheWholePlay)
     const QString record = main_window_function( QStringLiteral(
         "void MainWindow::recordPresentedFrame( const RenderFrameThread::ReadyFrame &readyFrame," ) );
     ASSERT_TRUE( record.contains( QStringLiteral(
-        "if( gpuPlaybackReconUsedForAdmission || gpuPlaybackReconTexForAdmission ) "
-        "{ m_r16AdmissionSeedState.observedCudaRecon = true; m_cudaReconSeenInThisPlay = true; }" ) ) );
+        "const MainWindowCudaReconOfFrame cudaRecon = "
+        "mainWindowCudaReconOfPresentedFrame( readyFrame.stageTimingTelemetry ); "
+        "if( cudaRecon.playbackRecon ) { m_r16AdmissionSeedState.observedCudaRecon = true; } "
+        "if( cudaRecon.anyRecon ) { m_cudaReconSeenInThisPlay = true; }" ) ) );
 
     const QString finish = main_window_function(
         QStringLiteral( "void MainWindow::finishPresentedFrame( uint64_t displayFrame," ) );
@@ -1464,7 +1496,8 @@ TEST(PlaybackQualityScaleOwner, ACudaFrameIsNotedForTheWholePlay)
     QFile file( repo_file_path( QStringLiteral( "platform/qt/MainWindow.cpp" ) ) );
     ASSERT_TRUE( file.open( QIODevice::ReadOnly | QIODevice::Text ) );
     const QString source = QString::fromUtf8( file.readAll() );
-    ASSERT_EQ( 3, static_cast<int>( source.count( QStringLiteral( "m_cudaReconSeenInThisPlay" ) ) ) );
+    /* Cleared at Play, set at one frame, read twice in one ownership call. */
+    ASSERT_EQ( 4, static_cast<int>( source.count( QStringLiteral( "m_cudaReconSeenInThisPlay" ) ) ) );
     ASSERT_EQ( 3, static_cast<int>( source.count(
         QStringLiteral( "cpuAutoScaleControllerOwnsScale(" ) ) ) );
 }
