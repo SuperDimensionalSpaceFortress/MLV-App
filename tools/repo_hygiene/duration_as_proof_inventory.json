@@ -4901,6 +4901,46 @@
       ]
     },
     {
+      "path": "tests/pipeline/test_look_assist_sampler_frame_reuse.cpp",
+      "anchor": "ASSERT_TRUE ( llrpGetLastDualIsoPreviewRowscaleMilliseconds ( ) > 0.0 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "qpc_stage_clock",
+      "justification": "LOOK-ASSIST-SAMPLER-FINISH-TIME-1 ACopyHasNoFastDualIsoTimesOfTheRunBefore: the precondition of the three zero checks below, that there is an old time to clear. That the Fast run took place is proven one line above by the run counter (repairs == 1).",
+      "lines": [
+        466
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_look_assist_sampler_frame_reuse.cpp",
+      "anchor": "ASSERT_EQ ( 0.0 , llrpGetLastDualIsoPreviewHistogramMilliseconds ( ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "qpc_stage_clock",
+      "justification": "LOOK-ASSIST-SAMPLER-FINISH-TIME-1 ACopyHasNoFastDualIsoTimesOfTheRunBefore: the value that llrpSetLastRunResultForCurrentThread writes for a copied frame. That no run took place is proven by the run counter (repairs == 0).",
+      "lines": [
+        468
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_look_assist_sampler_frame_reuse.cpp",
+      "anchor": "ASSERT_EQ ( 0.0 , llrpGetLastDualIsoPreviewRegressionMilliseconds ( ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "qpc_stage_clock",
+      "justification": "LOOK-ASSIST-SAMPLER-FINISH-TIME-1 ACopyHasNoFastDualIsoTimesOfTheRunBefore: as the histogram row above, for the regression time.",
+      "lines": [
+        469
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_look_assist_sampler_frame_reuse.cpp",
+      "anchor": "ASSERT_EQ ( 0.0 , llrpGetLastDualIsoPreviewRowscaleMilliseconds ( ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "qpc_stage_clock",
+      "justification": "LOOK-ASSIST-SAMPLER-FINISH-TIME-1 ACopyHasNoFastDualIsoTimesOfTheRunBefore: as the histogram row above, for the rowscale time.",
+      "lines": [
+        470
+      ]
+    },
+    {
       "path": "tests/pipeline/test_look_assist_sampler_process.cpp",
       "anchor": "ASSERT_EQ ( 0 , longJob . waitMs ( now + 1 , 20 ) ) ;",
       "class": "not_run_proof_structural",
