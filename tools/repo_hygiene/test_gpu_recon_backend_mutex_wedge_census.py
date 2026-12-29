@@ -295,7 +295,7 @@ def hides_code(text: str, is_cpp: bool = True) -> bool:
     joined = SPLICE_RE.sub("", text)
     raw = RAW_LITERAL_RE.search(joined) is not None
     return (raw and (not is_cpp or joined != text)
-            or re.search(r"\?\?/|^[ \t\f\v]*#[^\n]*include[ \t(]*<[^>\n]*/[/*]", joined, re.MULTILINE) is not None)
+            or re.search(r"\?\?/|^[ \t\f\v]*(?:#|%:)[^\n]*include[ \t(]*<[^>\n]*/[/*]", joined, re.MULTILINE) is not None)
 
 
 def joined_lines(text: str):
@@ -389,6 +389,7 @@ def startup_row_holds(rel: str, text: str) -> bool:
 # same text there is not seen.
 LATE_DETACH_RE = re.compile(r"\b(?:pthread_|thrd_)?detach\b")
 CALL_RE = re.compile(CALLEE_CLOSE + r"\(")
+CONDITION_RE = re.compile(r"\b(?:if|while|for|switch)(?:\s+constexpr)?\s*\Z")   # what stands in front of a condition's (
 LATE_DETACH_REASONS = ("qt-container", "worker-handoff", "watchdog", "macro-body")
 LATE_DETACH_ROWS = (   # file, receiver text on the line, count, reason
     ("platform/qt/BatchWorkerPool.cpp", "owed.", 1, "qt-container"),   # a QVector, no thread
@@ -398,6 +399,23 @@ LATE_DETACH_ROWS = (   # file, receiver text on the line, count, reason
 # Every other file is read as C or C++, whatever its name is: C also includes .inc files (38c5e8b2:A3).
 LATE_DETACH_NO_SOURCE = (".md", ".htm", ".html", ".blend", ".gif", ".icns", ".ico", ".png", ".ttf", ".xz", ".zip", ".cmake", ".command",
                          ".desktop", ".fpm", ".json", ".plist", ".pri", ".pro", ".qrc", ".qss", ".sh", ".txt", ".ui", ".user", ".yml")
+
+
+def closes_a_condition(code: str, close_at: int) -> bool:
+    """True when the ) at close_at ends the condition of an if, while, for or switch."""
+    depth = 0
+    for i in range(close_at, -1, -1):
+        depth += code[i] == ")"
+        depth -= code[i] == "("
+        if depth == 0:
+            return CONDITION_RE.search(code[:i]) is not None
+    return False
+
+
+def is_called(code: str, name_end: int) -> bool:
+    """A call follows the name, grouped or not. In `if (detach) (void)0;` the first ) ends the condition: no call."""
+    call = CALL_RE.match(code, name_end)
+    return call is not None and not any(code[i] == ")" and closes_a_condition(code, i) for i in range(name_end, call.end()))
 
 
 def late_detach_sites(text: str, is_cpp: bool = True):
@@ -411,8 +429,8 @@ def late_detach_sites(text: str, is_cpp: bool = True):
     for m in LATE_DETACH_RE.finditer(code):
         start, plain = code.rfind("\n", 0, m.start()) + 1, m.group() == "detach"
         before = code[start: m.start()]
-        if plain and not (CALL_RE.match(code, m.end()) or code[:m.start()].rstrip().endswith("::")
-                          or re.match(r"\s*#\s*define\b", before)):
+        if plain and not (is_called(code, m.end()) or code[:m.start()].rstrip().endswith("::")
+                          or re.match(r"\s*(?:#|%:)\s*define\b", before)):
             continue
         sites.append((lines[code.count("\n", 0, start)], tokens(before if plain else code[m.start():].split("\n", 1)[0])))
     return sites
@@ -1072,7 +1090,11 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         for rel, code in (("src/batch/ReceiptApplier.cpp", "void f( std::thread & t ) { t.detach(); }"),
                           ("platform/qt/DetachedThread.h", "inline void f( std::thread * const volatile p ) { p->detach(); }"),   # sol r3 blocker 2
                           ("platform/qt/DetachedThread.h", "#define LET_GO(t) t.detach()"), ("platform/qt/DetachedThread.h", "#define LET_GO detach"),
-                          ("platform/qt/DetachedThread.h", "#define LET_GO(t) \\\n    pthread_detach(t)")):
+                          ("platform/qt/DetachedThread.h", "#define LET_GO(t) \\\n    pthread_detach(t)"),
+                          # sol r5 blocker 1: the digraph %: is # ; the two #define rows are the controls
+                          ("src/batch/ReceiptApplier.cpp", "#define LET_GO detach\nvoid f(std::thread& t) { t.LET_GO(); }"),
+                          ("src/batch/ReceiptApplier.cpp", "%:define LET_GO detach\nvoid f(std::thread& t) { t.LET_GO(); }"),
+                          ("platform/qt/DetachedThread.h", "%:define LET_GO detach\nvoid f(std::thread& t) { t.LET_GO(); }")):
             with self.subTest(file=rel, new=code):
                 text = (REPO_ROOT / rel).read_text(encoding="utf-8")
                 self.assertEqual([], late_detach_faults(rel, text))
@@ -1112,7 +1134,8 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         late = "t.detach();\n"
         for hiding in ("#if 0\n%:else\n" + late + "#endif\n", "#if 0\n??=else\n" + late + "#endif\n", "t.de??/\ntach();\n",
                        'static const char s[] = R"x(\n)x\\\n" /* still in the raw literal\n)x";\n' + late + "// */\n",
-                       "#include <a/*b>\n" + late + "/* */\n", "#if __has_include( <a/\\\n*b> )\n" + late + "#endif /* */\n"):
+                       "#include <a/*b>\n" + late + "/* */\n", "#if __has_include( <a/\\\n*b> )\n" + late + "#endif /* */\n",
+                       "%:include <a/*b>\n" + late + "/* */\n"):
             for text in (hiding, hiding.replace("\n", "\r\n")):
                 with self.subTest(hiding=text):
                     self.assertEqual(1, len(late_detach_sites(text)))
@@ -1128,6 +1151,37 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
                      "plan.detachSliders = true;", "startDetached( work );", "const bool detach = false; if( !detach ) return;"):
             with self.subTest(dead=dead):
                 self.assertEqual([], late_detach_sites(dead))
+
+    def test_a_condition_bracket_is_no_called_name(self) -> None:
+        # sol r5 blocker 2: the bracket that closes a condition, and the one that opens the statement, are no grouped call
+        for plain in ("void f(bool detach) { if (detach) (void)0; }", "void f(bool detach) { if (!detach) (void)0; }",
+                      "void f(bool detach, int n) { while (detach) (++n); }"):
+            with self.subTest(plain=plain):
+                self.assertEqual([], late_detach_faults("a.cpp", plain, ()))
+        self.assertEqual(1, len(late_detach_sites("void f(std::thread& t) { (t.detach)(); }")))
+
+    def test_generated_conditions_calls_and_definitions_give_the_known_answer(self) -> None:
+        # each input is built from parts, so the number of detach sites in it is known from how it was built
+        heads = ("if( {} )", "if constexpr( {} )", "else if( {} )", "while( {} )", "for( ; ; {} )", "switch( {} )")
+        conditions = ("detach", "!detach", "a && detach", "( detach )", "( a || ( !detach ) )", "g( a ) && detach")
+        statements = (("( void )0;", 0), ("( ++n );", 0), ("{ ( void )0; }", 0), ("( t.detach )();", 1), ("t.detach();", 1))
+        gaps = (" ", "", "\n    ", " /* ) ( */ ")
+        for head in heads:
+            for condition in conditions:
+                for statement, sites in statements:
+                    for gap in gaps:
+                        code = "void f()\n{\n    " + head.format(condition) + gap + statement + "\n}\n"
+                        self.assertEqual(sites, len(late_detach_sites(code)), code)
+        for depth in (1, 2, 3):
+            call = "(" * depth + "t.detach" + ")" * depth + "()"
+            for around in ("{};", "if( x ) {};", "if( {} ) ;", "while( !{} ) ;", "switch( {} ) {{ }}"):
+                code = "void f()\n{\n    " + around.format(call) + "\n}\n"
+                self.assertEqual(1, len(late_detach_sites(code)), code)
+        for hash_ in ("#", "%:"):
+            for before in ("", "    ", "/* c */ "):
+                for after in ("", " ", " /* c */ ", "\\\n"):
+                    code = before + hash_ + after + "define LET_GO detach\nvoid f(std::thread& t) { t.LET_GO(); }\n"
+                    self.assertEqual([1], [line for line, _ in late_detach_sites(code)], code)
 
     def test_each_bounded_wait_worker_is_waited_for_on_the_steady_clock_only(self) -> None:
         # r16 (adversary pass 28 A1 on 62bcf2f0, card PLAYBACK-BACKEND-PROBE-WAIT-WALL-CLOCK-1): the probe and the card read
