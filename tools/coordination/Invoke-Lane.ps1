@@ -567,7 +567,8 @@ function Get-CodexCliVersion {
     # One deadline for everything below: the shim reads, the wait for the child and the read of its output. The earliest of
     # the caller's own limit, what is left for all probes, and the lane's deadline once that is set.
     $script:CodexShimDeadline = Get-CodexShimDeadline -Ms ([math]::Min([double]$TimeoutMs, $CODEX_VERSION_PROBE.LimitMs - $CODEX_VERSION_PROBE.Clock.Elapsed.TotalMilliseconds))
-    $vLeftMs = { [int][math]::Max(0.0, [math]::Floor(($script:CodexShimDeadline - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency)) }
+    # The exact time left, in ms: 0 only at or after the deadline. The waits take whole milliseconds, so they round it up.
+    $vLeftMs = { [math]::Max(0.0, ($script:CodexShimDeadline - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency) }
     $CODEX_VERSION_PROBE.Clock.Start()
     try {
         if ((& $vLeftMs) -eq 0) { return $null }
@@ -587,17 +588,17 @@ function Get-CodexCliVersion {
         $vProc.StandardInput.Close()
         $vOut = $vProc.StandardOutput.ReadToEndAsync()
         $vErr = $vProc.StandardError.ReadToEndAsync()
-        $vEnded = $vProc.WaitForExit((& $vLeftMs))
+        $vEnded = $vProc.WaitForExit([int][math]::Ceiling((& $vLeftMs)))
         if (-not $vEnded) { $CODEX_VERSION_PROBE.RanOut = $true; return $null }
         if ($vProc.ExitCode -ne 0) { return $null }
         # A process the child started can hold the pipe open after the child has ended.
-        if (-not $vOut.Wait((& $vLeftMs))) { $CODEX_VERSION_PROBE.RanOut = $true; return $null }
+        if (-not $vOut.Wait([int][math]::Ceiling((& $vLeftMs)))) { $CODEX_VERSION_PROBE.RanOut = $true; return $null }
         # The start and the read take time too: an answer counts only if there is time left after it was read.
         if ($vOut.Result -match '(?m)^codex-cli\s+(\S+)\s*$' -and (& $vLeftMs) -gt 0) { $answer = $Matches[1] }
         return $answer
     } catch {
         $vFault = $_.Exception.GetBaseException()
-        if ($vFault -isnot [TimeoutException]) { $CODEX_VERSION_PROBE.Faults += "a codex --version probe failed: $($vFault.Message)" }
+        if ($vFault -is [TimeoutException]) { $CODEX_VERSION_PROBE.RanOut = $true } else { $CODEX_VERSION_PROBE.Faults += "a codex --version probe failed: $($vFault.Message)" }
         return $null
     } finally {
         if ($null -ne $vProc -and -not $vEnded) {
@@ -646,6 +647,13 @@ function Use-PreviousCodexPin {
     return $exe
 }
 
+# Whether $Path is a file. A check that throws (for example "Access is denied") counts as "not there", and the receipt gets its text. Never throws.
+function Test-CodexPinPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    try { return (Test-Path -LiteralPath $Path -PathType Leaf) }
+    catch { $CODEX_VERSION_PROBE.Faults += "the check whether $Path is there failed: $($_.Exception.GetBaseException().Message)"; return $false }
+}
+
 function Resolve-CodexExe {
     param(
         [Parameter(Mandatory = $true)][string]$ConfiguredExe,
@@ -665,7 +673,7 @@ function Resolve-CodexExe {
         $r.pinState = 'PIN_NOT_APPLICABLE'; $r.detail = 'producer lane (-AllowEdits) keeps the global codex'
     } elseif ($ConfiguredExe -ne $RealExe) {
         $r.pinState = 'PIN_SKIPPED_EXE_OVERRIDDEN'; $r.detail = "configured exe '$ConfiguredExe' is not the launcher's own '$RealExe'"
-    } elseif (-not (Test-Path -LiteralPath $PinFile -PathType Leaf)) {
+    } elseif (-not (Test-CodexPinPath -Path $PinFile)) {
         $r.pinState = 'PIN_ABSENT'; $r.detail = "no pin file at $PinFile"
     } else {
         $pin = $null
@@ -690,7 +698,7 @@ function Resolve-CodexExe {
             # [IO.Path]::Combine, not Join-Path: Join-Path throws for a drive PowerShell does not
             # know, and this function must never throw.
             $candidate = [System.IO.Path]::Combine($PinRoot, $pinVersion, $CODEX_PIN_EXE_RELATIVE)
-            $CODEX_VERSION_PROBE.Clock.Start(); $installed = Test-Path -LiteralPath $candidate -PathType Leaf; $CODEX_VERSION_PROBE.Clock.Stop()
+            $CODEX_VERSION_PROBE.Clock.Start(); $installed = Test-CodexPinPath -Path $candidate; $CODEX_VERSION_PROBE.Clock.Stop()
             if (-not $installed) {
                 $r.pinState = 'PIN_EXE_MISSING'; $r.detail = "pinned exe absent: $candidate"
             } else {

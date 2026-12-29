@@ -753,27 +753,31 @@ function Install-WingetPackage {
     }
 }
 
-# The version an installed codex.cmd reports itself; the folder name and the file prove none. Version is '' when the file is absent or its
-# answer names no version. When it could not be started or read, or was too late, Unverified holds the reason, and nothing may be installed
-# over the file. -Arguments and -Pattern ask another program in the same way.
+# The version an installed codex.cmd reports itself; the folder name and the file prove none. Only for a file that is not there are both fields
+# ''. When it could not be checked, started or read, was too late, failed, or named no version, Unverified holds the reason, and nothing may be
+# installed over the file. -Arguments and -Pattern ask another program in the same way; with -NoStderr its answer counts only without error text.
 function Get-CodexCmdVersion {
-    param([Parameter(Mandatory = $true)][string]$Exe, [int]$TimeoutSec = 30, [string[]]$Arguments = '--version', [string]$Pattern = '(?m)^codex-cli\s+(\S+)\s*$')
+    param([Parameter(Mandatory = $true)][string]$Exe, [int]$TimeoutSec = 30, [string[]]$Arguments = '--version', [string]$Pattern = '(?m)^codex-cli\s+(\S+)\s*$', [switch]$NoStderr)
     $r = [pscustomobject]@{ Version = ''; Unverified = '' }
-    if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { return $r }
-    $child = $null; $asked = "$(Split-Path -Leaf $Exe) $Arguments"
+    $child = $null; $done = $false; $asked = "$(Split-Path -Leaf $Exe) $Arguments"
     # One limit from before the start until after the read. A process the child started can hold the pipe open after the child has ended.
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     $leftMs = { [int][Math]::Max(0, $TimeoutSec * 1000 - $clock.ElapsedMilliseconds) }
     try {
+        if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { return $r }
         $psi = [System.Diagnostics.ProcessStartInfo]::new($Exe); foreach ($a in $Arguments) { $psi.ArgumentList.Add($a) }
         $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
         $child = Invoke-GitTraceScrubbed { [System.Diagnostics.Process]::Start($psi) }
-        $out = $child.StandardOutput.ReadToEndAsync(); [void]$child.StandardError.ReadToEndAsync()
+        $out = $child.StandardOutput.ReadToEndAsync(); $err = $child.StandardError.ReadToEndAsync()
         $done = $child.WaitForExit((& $leftMs)) -and $out.Wait((& $leftMs))
-        $version = if ($done -and $child.ExitCode -eq 0 -and $out.Result -match $Pattern) { $Matches[1] } else { '' }
-        if ($done -and (& $leftMs) -gt 0) { $r.Version = $version } else { $r.Unverified = "$asked gave no answer within $TimeoutSec s" }
+        $text = if ($done) { $out.Result } else { '' }
+        $version = if ($done -and $child.ExitCode -eq 0 -and $text -match $Pattern) { $Matches[1] } else { '' }
+        $said = if ($done -and ($NoStderr -or -not $version) -and $err.Wait([Math]::Min(1000, (& $leftMs)))) { $err.Result.Trim() } else { '' }
+        if (-not $done -or (& $leftMs) -eq 0) { $r.Unverified = "$asked gave no answer within $TimeoutSec s" }
+        elseif ($version -and -not ($NoStderr -and $said)) { $r.Version = $version }
+        else { $r.Unverified = "$asked gave no usable answer (exit code $($child.ExitCode)) $(("$said $text".Trim() -replace '\s+', ' ') -replace '(?<=\A.{300}).+')".Trim() }
     } catch { $r.Unverified = "$asked could not be started or read: $($_.Exception.GetBaseException().Message)" }
-    if ($child -and $r.Unverified) { try { $child.Kill($true) } catch { $r.Unverified += "; its processes could not be ended: $($_.Exception.GetBaseException().Message)" } }
+    if ($child -and -not $done) { try { $child.Kill($true) } catch { $r.Unverified += "; its processes could not be ended: $($_.Exception.GetBaseException().Message)" } }
     if ($child) { $child.Dispose() }
     return $r
 }
@@ -4429,11 +4433,56 @@ function Get-CodexShimRefusal {
     return "needs a program that is not on PATH ($($names -join ', '))"
 }
 
-# The model that each Codex lane tier runs now, asked of the lanes' own resolver.
+# The launcher's reader of resolve-codex-tier.py's answer, carried unchanged from Invoke-Lane.ps1; a test holds the copies together.
+function ConvertFrom-CodexTierResult {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text,
+        [Parameter(Mandatory = $true)][string]$Tier
+    )
+    $kinds = @{}
+    $strings = @{}
+    $doc = [System.Text.Json.JsonDocument]::Parse($Text)
+    try {
+        if ([string]$doc.RootElement.ValueKind -cne 'Object') { throw 'resolver result is not a JSON object' }
+        foreach ($property in $doc.RootElement.EnumerateObject()) {
+            # @{} compares names without case, so this refuses a second spelling of a key as well as a repeated one.
+            if ($kinds.ContainsKey($property.Name)) { throw "resolver result names '$($property.Name)' more than once" }
+            $kinds[$property.Name] = [string]$property.Value.ValueKind
+            $strings[$property.Name] = if ($kinds[$property.Name] -ceq 'String') { $property.Value.GetString() } else { $null }
+        }
+    } finally {
+        $doc.Dispose()
+    }
+    if ($kinds['ok'] -cne 'True') {
+        return [pscustomobject]@{ Ok = $false; Error = $strings['error']; Model = $null; FetchedAt = $null; ClientVersion = $null }
+    }
+    if ([string]$strings['tier'] -cne $Tier) { throw "resolver answered for tier '$($strings['tier'])', not '$Tier'" }
+    if ([string]$strings['resolvedModel'] -cnotmatch ('\Agpt-[0-9]+(\.[0-9]+)*-' + [regex]::Escape($Tier) + '\z')) {
+        throw "resolvedModel '$($strings['resolvedModel'])' is not a '$Tier' model slug"
+    }
+    foreach ($name in 'fetchedAt', 'clientVersion') {
+        if ($kinds.ContainsKey($name) -and @('String', 'Null') -cnotcontains $kinds[$name]) { throw "$name is a JSON $($kinds[$name]), not text" }
+    }
+    # The resolver's own rule for a stamp (_parse_fetched_at): every field in range, a day that exists. The text is kept as it stands.
+    if ($null -ne $strings['fetchedAt']) {
+        $stamp = [regex]::Match($strings['fetchedAt'], '\A[\s\x1c-\x1f]*(?<day>[0-9]{4}-[0-9]{2}-[0-9]{2})T([01][0-9]|2[0-3])(:[0-5][0-9]){2}(\.[0-9]+)?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])[\s\x1c-\x1f]*\z')
+        if (-not $stamp.Success) { throw "fetchedAt '$($strings['fetchedAt'])' is not a time stamp in range" }
+        [void][datetime]::ParseExact($stamp.Groups['day'].Value, 'yyyy-MM-dd', [cultureinfo]::InvariantCulture)
+    }
+    return [pscustomobject]@{ Ok = $true; Error = $null; Model = $strings['resolvedModel']; FetchedAt = $strings['fetchedAt']; ClientVersion = $strings['clientVersion'] }
+}
+
+# The model that each Codex lane tier runs now, asked of the lanes' own resolver and read as a lane reads it.
 function Get-CodexLaneModels {
     param([Parameter(Mandatory = $true)][string]$Python, [Parameter(Mandatory = $true)][string]$Resolver)
     $cache = @(if ($env:MLV_CODEX_MODELS_CACHE) { '--cache', $env:MLV_CODEX_MODELS_CACHE }); $models = [ordered]@{}
-    foreach ($tier in 'sol', 'luna', 'terra', 'astra') { $models[$tier] = Get-CodexCmdVersion -Exe $Python -Arguments (@($Resolver, '--tier', $tier) + $cache) -Pattern "`"resolvedModel`": `"(gpt-[0-9.]+-$tier)`"" }
+    foreach ($tier in 'sol', 'luna', 'terra', 'astra') {
+        $models[$tier] = $r = Get-CodexCmdVersion -Exe $Python -Arguments (@($Resolver, '--tier', $tier) + $cache) -Pattern '(?s)\A(.+)\z' -NoStderr
+        $text = $r.Version; $r.Version = ''
+        if (-not $text) { if (-not $r.Unverified) { $r.Unverified = "$Python is not there" }; continue }
+        try { $answer = ConvertFrom-CodexTierResult -Text $text -Tier $tier; if ($answer.Ok) { $r.Version = $answer.Model } else { $r.Unverified = "the resolver did not say ok: $($answer.Error)" } }
+        catch { $r.Unverified = "the resolver's answer does not count: $($_.Exception.GetBaseException().Message)" }
+    }
     return $models
 }
 
@@ -4465,7 +4514,7 @@ function Get-CodexLanePinReport {
     $uses = @($Models.Keys | Where-Object { $probed -ccontains $Models[$_].Version })
     $not = @($Models.Keys | Where-Object { $uses -cnotcontains $_ } | ForEach-Object {
         if ($Models[$_].Version) { "$_ (global codex, because the pin did not probe $($Models[$_].Version))" } else { "$_ (current model not resolved) $($Models[$_].Unverified)".Trim() } })
-    return [pscustomobject]@{ Installed = $uses.Count -gt 0 -and $not.Count -eq 0; Line = "tracked codex lane pin $version : used by [$($uses -join ', ')], not used by [$($not -join ', ')]  [$exe]" }
+    return [pscustomobject]@{ Installed = $uses.Count -gt 0 -and $not.Count -eq 0; Line = "tracked codex lane pin $version : used by [$($uses -join ', ')], not used by [$($not -join ', ')]  [$exe answered within 10 s, the limit of a lane of 40 s or more]" }
 }
 
 function Invoke-PhaseVerify {
