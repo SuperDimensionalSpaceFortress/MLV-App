@@ -10,6 +10,18 @@
 class StartupUpdateCheck
 {
 public:
+    // What a launch does about the check of the day.
+    enum class Launch { Due, NotDue, AutomatedRun };
+
+    // The one place that decides it. automationRun is automation_settings::isolated().
+    Launch atLaunch( bool automationRun, bool preferenceOn, const QString &recorded, const QDate &today )
+    {
+        Q_UNUSED( automationRun );
+        if( !preferenceOn || recorded == today.toString() ) return Launch::NotDue;
+        schedule();
+        return Launch::Due;
+    }
+
     void schedule() { m_owed = true; }
     bool owed() const { return m_owed; }
     bool dialogOpen() const { return m_dialogOpen; }

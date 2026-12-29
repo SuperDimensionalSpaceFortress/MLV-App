@@ -768,6 +768,41 @@ TEST(ModalPromptHoldWiring, OnlyACheckThatSucceededRecordsTheDayAndAFailedOneLea
     ASSERT_TRUE( armed.contains( QStringLiteral( "if( m_startupCheck.mayRun( ticket ) ) updateCheck();" ) ) );
 }
 
+// GUI-SMOKE-SKIPS-UPDATE-CHECK-1: StartupUpdateCheck::atLaunch is driven in test_updater_async.cpp. Here: MainWindow
+// asks it, with the flag main() sets, and nothing else arms a check at a start.
+TEST(ModalPromptHoldWiring, OnlyTheLaunchDecisionArmsTheStartupCheckAndAnAutomatedRunSaysSoInTheLog)
+{
+    const QString source = sourceText( QStringLiteral( "platform/qt/MainWindow.cpp" ) );
+    ASSERT_EQ( static_cast<int>( source.count( QStringLiteral( "m_startupCheck.atLaunch( automation_settings::isolated()," ) ) ), 1 );
+    ASSERT_EQ( static_cast<int>( source.count( QStringLiteral( "m_startupCheck.schedule(" ) ) ), 0 );
+    // The launch, and the dialog that superseded a check still owed.
+    ASSERT_EQ( static_cast<int>( source.count( QStringLiteral( "armStartupUpdateCheck();" ) ) ), 2 );
+    ASSERT_TRUE( source.contains( QStringLiteral( "if( launch == StartupUpdateCheck::Launch::Due ) armStartupUpdateCheck();" ) ) );
+    ASSERT_TRUE( source.contains( QStringLiteral( "if( launch == StartupUpdateCheck::Launch::AutomatedRun )\n        qInfo().noquote() << \"startup_update_check.skipped reason=automated_run\";" ) ) );
+    // The menu's check does not ask what kind of run this is.
+    for( const char *function : { "void MainWindow::on_actionCheckForUpdates_triggered(", "void MainWindow::showUpdateDialog(" } )
+    {
+        const QString body = functionText( source, QString::fromLatin1( function ) );
+        ASSERT_TRUE( !body.isEmpty() );
+        ASSERT_FALSE( body.contains( QStringLiteral( "isolated" ) ) );
+        ASSERT_FALSE( body.contains( QStringLiteral( "isAutomationPlaybackSession" ) ) );
+    }
+}
+
+// The runs a script starts, as main() names them. Each gets the run-scoped store, which is what atLaunch reads.
+TEST(ModalPromptHoldWiring, EveryRunThatAScriptStartsIsMarkedBeforeTheWindowIsBuilt)
+{
+    const QString source = sourceText( QStringLiteral( "platform/qt/main.cpp" ) );
+    const QString body = functionText( source, QStringLiteral( "int main(int argc, char *argv[])" ) );
+    ASSERT_TRUE( !body.isEmpty() );
+    for( const char *run : { "hasPlaybackProfileFlag(argc, argv) || hasGuiPlaybackSmokeFlag(argc, argv)", "|| hasReceiptParityFlag(argc, argv)",
+                             "qEnvironmentVariableIntValue(\"MLVAPP_AUTOPLAY_SECONDS\") > 0;", "qEnvironmentVariable(\"MLVAPP_AUTO_SESSION_SMOKE_DIR\")" } )
+        ASSERT_TRUE( body.contains( QString::fromLatin1( run ) ) );
+    const int marked = body.indexOf( QStringLiteral( "if (automationRun || autoSessionSmoke)" ) );
+    const int isolated = body.indexOf( QStringLiteral( "automation_settings::isolate(" ) );
+    ASSERT_TRUE( marked >= 0 && isolated > marked && body.indexOf( QStringLiteral( "MainWindow w(argc, argv);" ) ) > isolated );
+}
+
 TEST(ModalPromptHoldWiring, TheStartupResultIsHandedToTheUpdateDialog)
 {
     const QString source = sourceText( QStringLiteral( "platform/qt/MainWindow.cpp" ) );

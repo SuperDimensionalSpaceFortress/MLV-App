@@ -1699,8 +1699,9 @@ struct ManualOutcome {
 };
 
 // One manual check with the startup check armed, in MainWindow's order of calls. The dialog is stood in for by the
-// checker it owns; closing the dialog cancels that checker, whatever it has reported.
-ManualOutcome runManualCheck(ManualEnd end)
+// checker it owns; closing the dialog cancels that checker, whatever it has reported. In an automated run the launch
+// arms nothing.
+ManualOutcome runManualCheck(ManualEnd end, bool automationRun = false)
 {
     UpdaterFakeNetworkManager nam;
     Updater dialogUpdater(nullptr,
@@ -1708,7 +1709,7 @@ ManualOutcome runManualCheck(ManualEnd end)
                           QStringLiteral("1.0.0"),
                           &nam);
     StartupUpdateCheck startup;
-    startup.schedule();
+    startup.atLaunch(automationRun, true, QString(), QDate(2026, 12, 29));
     const quint64 armed = startup.ticket();
     ManualOutcome outcome;
 
@@ -1742,6 +1743,60 @@ TEST(StartupUpdateCheck, OnlyAManualCheckThatSucceededStandsInForTheStartupCheck
         // The startup check never comes up over the dialog, and the old timer is replaced, not run as well.
         ASSERT_FALSE(outcome.runsOverTheDialog);
         ASSERT_FALSE(outcome.oldTicketRuns);
+    }
+}
+
+// GUI-SMOKE-SKIPS-UPDATE-CHECK-1: an automated run has nobody to answer, and a measured leg must not depend on the
+// network or on the day.
+TEST(StartupUpdateCheck, AnAutomatedRunArmsNoCheckWhateverThePreferenceAndTheStoredDaySay)
+{
+    const QDate today(2026, 12, 29);
+    for (const bool preferenceOn : {true, false}) {
+        for (const QString &recorded : {QString(), today.addDays(-1).toString(), today.toString(),
+                                        today.addDays(1).toString(), QStringLiteral("not a day")}) {
+            StartupUpdateCheck startup;
+            ASSERT_TRUE(startup.atLaunch(true, preferenceOn, recorded, today) == StartupUpdateCheck::Launch::AutomatedRun);
+            ASSERT_FALSE(startup.owed());
+            ASSERT_FALSE(startup.mayRun(startup.ticket()));
+        }
+    }
+}
+
+TEST(StartupUpdateCheck, ANormalStartArmsTheCheckOnce)
+{
+    const QDate today(2026, 12, 29);
+    for (const QString &recorded : {QString(), today.addDays(-1).toString(), today.addDays(1).toString(),
+                                    QStringLiteral("not a day")}) {
+        StartupUpdateCheck startup;
+        ASSERT_TRUE(startup.atLaunch(false, true, recorded, today) == StartupUpdateCheck::Launch::Due);
+        ASSERT_TRUE(startup.mayRun(startup.ticket()));
+        // Once answered it is not owed again, so nothing arms it a second time.
+        startup.answered(true);
+        ASSERT_FALSE(startup.owed());
+    }
+    StartupUpdateCheck checkedToday;
+    ASSERT_TRUE(checkedToday.atLaunch(false, true, today.toString(), today) == StartupUpdateCheck::Launch::NotDue);
+    ASSERT_FALSE(checkedToday.owed());
+}
+
+TEST(StartupUpdateCheck, ThePreferenceSwitchedOffStillWins)
+{
+    const QDate today(2026, 12, 29);
+    StartupUpdateCheck startup;
+    ASSERT_TRUE(startup.atLaunch(false, false, QString(), today) == StartupUpdateCheck::Launch::NotDue);
+    ASSERT_FALSE(startup.owed());
+}
+
+// The menu's check is the user's own: it runs and records its day in every kind of run, and in an automated one it
+// leaves no startup check behind it.
+TEST(StartupUpdateCheck, AManualCheckInAnAutomatedRunWorksAndStartsNoStartupCheck)
+{
+    for (const ManualEnd end : {ManualEnd::Failed, ManualEnd::ClosedEarly, ManualEnd::Succeeded, ManualEnd::UpToDate}) {
+        const bool succeeded = end == ManualEnd::Succeeded || end == ManualEnd::UpToDate;
+        const ManualOutcome outcome = runManualCheck(end, true);
+        ASSERT_EQ(outcome.dayRecorded, succeeded);
+        ASSERT_FALSE(outcome.startupCanStillRun);
+        ASSERT_FALSE(outcome.runsOverTheDialog);
     }
 }
 
