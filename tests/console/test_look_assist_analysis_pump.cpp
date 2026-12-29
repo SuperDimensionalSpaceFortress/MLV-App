@@ -25,6 +25,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <string>
 #include <thread>
 #include <QSemaphore>
@@ -444,6 +446,108 @@ TEST(LookAssistAnalysisPump, DeadlineAndTurnSliceSweepHoldsInvariants)
     }
     pump.endSession();
 }
+
+// LOOK-ASSIST-WORKER-THROW-GUARDS-1: an exception out of a heavy call ended the app: on the worker nothing caught it, and with no
+// session it went up the GUI thread. The call now answers false, and the worker goes on.
+TEST(LookAssistAnalysisPump, AThrowOnTheWorkerAnswersFalseAndTheSameThreadTakesTheNextCall)
+{
+    const auto forever = std::chrono::steady_clock::time_point::max();
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    pump.beginSession( &worker );
+    std::thread::id before, after;
+    ASSERT_TRUE( pump.call( forever, [&]() { before = std::this_thread::get_id(); } ) );
+    ASSERT_FALSE( pump.call( forever, []() { throw std::bad_alloc(); } ) );
+    ASSERT_TRUE( pump.call( forever, [&]() { after = std::this_thread::get_id(); } ) );
+    pump.endSession();
+    ASSERT_TRUE( before != std::this_thread::get_id() );
+    ASSERT_TRUE( before == after );
+}
+
+TEST(LookAssistAnalysisPump, AThrowWithNoSessionAnswersFalseAndDoesNotLeaveTheCall)
+{
+    const auto forever = std::chrono::steady_clock::time_point::max();
+    AnalysisPump pump;
+    ASSERT_FALSE( pump.call( forever, []() { throw std::bad_alloc(); } ) );
+    ASSERT_FALSE( pump.call( forever, []() { throw 1; } ) );
+    ASSERT_TRUE( pump.call( forever, []() {} ) );
+}
+
+TEST(LookAssistAnalysisPump, AThrowBeforeTheHeavyCallAnswersFalseAndTheSameThreadTakesTheNextCall)
+{
+    const auto forever = std::chrono::steady_clock::time_point::max();
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    pump.beginSession( &worker );
+    std::thread::id hookRanOn, after;
+    pump.setBeforeHeavyHookForTest( [&]()
+    {
+        hookRanOn = std::this_thread::get_id();
+        throw std::bad_alloc();
+    } );
+    bool heavyRan = false;
+    ASSERT_FALSE( pump.call( forever, [&]() { heavyRan = true; } ) );
+    pump.setBeforeHeavyHookForTest( nullptr );
+    ASSERT_FALSE( heavyRan );
+    ASSERT_TRUE( pump.call( forever, [&]() { after = std::this_thread::get_id(); } ) );
+    pump.endSession();
+    ASSERT_TRUE( hookRanOn != std::this_thread::get_id() );
+    ASSERT_TRUE( hookRanOn == after );
+}
+
+#ifdef _OPENMP
+TEST(LookAssistAnalysisPump, AThrowLeavesTheWorkerItsOwnThreadCount)
+{
+    struct Team
+    {
+        int threads = omp_get_max_threads();
+        int dynamic = omp_get_dynamic();
+        bool operator==( const Team &o ) const { return threads == o.threads && dynamic == o.dynamic; }
+    };
+    struct RestoreCaller
+    {
+        Team team;
+        ~RestoreCaller()
+        {
+            omp_set_num_threads( team.threads );
+            omp_set_dynamic( team.dynamic );
+        }
+    } restoreCaller;
+
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    // Posted past the pump: what the worker itself is set to, outside every call.
+    const auto teamOfTheWorker = [&worker]()
+    {
+        const auto team = std::make_shared<Team>();
+        const auto read = std::make_shared<QSemaphore>();
+        worker.post( [team, read]()
+        {
+            *team = Team();
+            read->release();
+        } );
+        ASSERT_TRUE( read->tryAcquire( 1, 10000 ) );
+        return *team;
+    };
+    const Team before = teamOfTheWorker();
+    omp_set_num_threads( before.threads + 1 );
+    omp_set_dynamic( !before.dynamic );
+    const Team caller;
+    ASSERT_FALSE( caller == before );
+
+    pump.beginSession( &worker );
+    Team during;
+    const bool ok = pump.call( std::chrono::steady_clock::time_point::max(), [&during]()
+    {
+        during = Team();
+        throw std::bad_alloc();
+    } );
+    pump.endSession();
+    ASSERT_FALSE( ok );
+    ASSERT_TRUE( during == caller );   // the call did change the worker, so there was something to put back
+    ASSERT_TRUE( teamOfTheWorker() == before );
+}
+#endif
 
 TEST(LookAssistAnalysisPump, LateIdleIsNeverAccepted)
 {
@@ -1315,6 +1419,84 @@ TEST(LookAssistAnalysisPumpWiring, EachRendererOfTheAnalysisIsWrapped)
         ASSERT_TRUE( pumpCall >= 0 );
         ASSERT_TRUE( at - pumpCall < 160 );
     }
+}
+
+namespace
+{
+
+// The undo of an apply whose measurement threw, in the simplified text of MainWindow.cpp: it follows the apply at the three
+// places that own one, before the session ends, never at the nested master pass, and it leaves the clip as not graded.
+bool undoIsWired( const QString &source )
+{
+    const auto between = [&source]( const char *from, const char *to )
+    {
+        const int begin = source.indexOf( QString::fromLatin1( from ) );
+        const int end = begin < 0 ? -1 : source.indexOf( QString::fromLatin1( to ), begin );
+        return end > begin ? source.mid( begin, end - begin ) : QString();
+    };
+    const QString undone = QStringLiteral( "undoLookAssistAfterAnalysisException( receipt );" );
+    const QString route = between( "void MainWindow::applyLookAssistFromFrameReady(", "MainWindow::LookAssistApplyTimingScope::LookAssistApplyTimingScope(" );
+    const QString routed = QStringLiteral( "prepareBaselineBeforeApply( receipt ); applyLookAssistToReceipt( receipt, analysisFrame ); " ) + undone;
+    const int inlineAt = route.indexOf( routed + QStringLiteral( " return; }" ) );
+    const int sessionAt = inlineAt < 0 ? -1 : route.indexOf( routed, inlineAt + 1 );
+    if( sessionAt < 0 || route.indexOf( QStringLiteral( "m_lookAssistPump.endSession()" ), sessionAt ) < 0 ) return false;
+    if( !source.contains( QStringLiteral( "applyLookAssistToReceipt( receipt ); " ) + undone + QStringLiteral( " m_lookAssistApplied.markApplied( receipt );" ) ) ) return false;
+    if( source.count( undone ) != 3 ) return false;
+
+    const QString undo = between( "void MainWindow::undoLookAssistAfterAnalysisException(", "void MainWindow::applyLookAssistToReceipt(" );
+    const int decide = undo.indexOf( QStringLiteral( "look_assist_lifecycle::undoAfterAnalysisException(" ) );
+    const int restore = undo.indexOf( QStringLiteral( "restoreLookAssistBaseline( receipt );" ) );
+    const int captured = undo.indexOf( QStringLiteral( "look_assist_lifecycle::baselineCaptured( *receipt );" ) );
+    const int progress = undo.indexOf( QStringLiteral( "clearLookAssistProgress();" ) );
+    const int log = undo.indexOf( QStringLiteral( "\"look_assist.apply.skip\"" ) );
+    return decide > 0 && restore > decide && captured > restore && progress > captured && log > progress
+        && undo.contains( QStringLiteral( "\"reason=analysis_exception\"" ) );
+}
+
+} // namespace
+
+TEST(LookAssistAnalysisPumpWiring, AnApplyWhoseMeasurementThrewIsUndoneAtItsThreeCallers)
+{
+    const QString source = mainWindowSource().simplified();
+    ASSERT_TRUE( undoIsWired( source ) );
+    const int undoAt = source.indexOf( QStringLiteral( "void MainWindow::undoLookAssistAfterAnalysisException(" ) );
+    for( const char *step : { "restoreLookAssistBaseline( receipt );", "look_assist_lifecycle::baselineCaptured( *receipt );", "clearLookAssistProgress();" } )
+    {
+        QString without = source;
+        without.remove( without.indexOf( QString::fromLatin1( step ), undoAt ), static_cast<int>( std::strlen( step ) ) );
+        ASSERT_EQ( source.size() - static_cast<int>( std::strlen( step ) ), without.size() );
+        ASSERT_FALSE( undoIsWired( without ) );
+    }
+}
+
+// With Dynamic off, "no answer" keeps the measurement of an earlier picture, and the grade lands on it. That is for a budget that ran
+// out. A render that threw is a render that failed, so the exception must not reach the pump.
+TEST(LookAssistAnalysisPumpWiring, AThrowInTheMeasurementAfterTheLookIsAFailedRender)
+{
+    const QString apply = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::applyLookAssistToReceipt(" ) ).simplified();
+    const int measure = apply.indexOf( QStringLiteral( "auto measurePostLook = [&]" ) );
+    ASSERT_TRUE( measure > 0 );
+    const QString body = apply.mid( measure, apply.indexOf( QStringLiteral( "auto analyzePostAppliedLook = [&]" ), measure ) - measure );
+    ASSERT_TRUE( body.contains( QStringLiteral( "bool postRendered = false;" ) ) );
+    ASSERT_EQ( 1, static_cast<int>( body.count( QStringLiteral( "m_lookAssistPump.call(" ) ) ) );
+    ASSERT_TRUE( body.contains( QStringLiteral( "m_lookAssistPump.call( automatedLookWorkDeadline(), guardedLookAssistSolve( postRendered, [&]()" ) ) );
+}
+
+// Most calls end the apply when they have no answer. These three go on without one, so after a throw a grade would land on a
+// measurement that was never made: the scene, the white balance, and the search for a brighter frame.
+TEST(LookAssistAnalysisPumpWiring, NoGradeLandsAfterAThrowInACallThatTheApplyGoesOnFrom)
+{
+    const QString apply = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::applyLookAssistToReceipt(" ) ).simplified();
+    ASSERT_TRUE( apply.contains( QStringLiteral(
+        "s_lookAssistMasterScenePass ? LookAssistRenderFn() : LookAssistRenderFn( renderProcessed ) ); } if( analysisThrew() ) return;" ) ) );
+    const int solved = apply.indexOf( QStringLiteral( "wb = resolveLookAssistWhiteBalance(" ) );
+    const int stopped = apply.indexOf( QStringLiteral( "&preset ); } if( analysisThrew() ) return;" ), solved );
+    ASSERT_TRUE( solved > 0 && stopped > solved );
+    ASSERT_TRUE( stopped < apply.indexOf( QStringLiteral( "if( wb.legacyBalance && !s_lookAssistMasterScenePass )" ) ) );
+    const int before = apply.indexOf( QStringLiteral( "const auto failedCallsBeforeRetry = m_lookAssistPump.failedCalls();" ) );
+    const int retry = apply.indexOf( QStringLiteral( "tryRetryLookAssistOnBrighterProcessedFrame( receipt, analysisFrame )" ) );
+    ASSERT_TRUE( before > 0 && retry > before );
+    ASSERT_TRUE( apply.indexOf( QStringLiteral( "if( m_lookAssistPump.failedCalls() != failedCallsBeforeRetry ) return;" ) ) > retry );
 }
 
 // Dot B1 regression pin: the progress callback passed to lookAssistDisplayMeter inside m_lookAssistPump.call

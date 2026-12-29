@@ -971,6 +971,13 @@ void BatchRunner::setExportLoopMlvMutatorForTests( ExportLoopMlvMutatorForTests 
     s_exportLoopMlvMutatorForTests = fn;
 }
 
+static BatchRunner::LookAssistHookForTests s_lookAssistHookForTests = nullptr;
+
+void BatchRunner::setLookAssistHookForTests( LookAssistHookForTests fn )
+{
+    s_lookAssistHookForTests = fn;
+}
+
 void BatchRunner::setExporterCaptureOverrideForTests( bool enabled, int frozenBlack, int frozenWhite )
 {
     s_overrideExporterCaptureForTests = enabled;
@@ -2934,6 +2941,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
      * clip-wide, so a resumed run must analyze the same anchor as the first run
      * or the remaining DNGs would get different BaselineExposure / AsShotNeutral
      * / raw-level defaults. See CdngSequenceExport::lookAssistAnalysisFrameIndex. */
+    if( s_lookAssistHookForTests ) s_lookAssistHookForTests( mlvPath );
     const bool lookAssistApplied = ReceiptApplier::applyHeadlessLookAssist(
         receipt,
         mlvObject,

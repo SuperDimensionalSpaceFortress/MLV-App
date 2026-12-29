@@ -49,6 +49,7 @@ extern "C" {
 #include <future>
 #include <initializer_list>
 #include <memory>
+#include <new>
 #include <random>
 #include <string>
 #include <thread>
@@ -2570,6 +2571,97 @@ bool computeIndependentLookAssistFrame0Oracle(const QString &clipPath,
     freeProcessingObject(procObj);
     return ok;
 }
+}
+
+/* LOOK-ASSIST-WORKER-THROW-GUARDS-1: an exception out of the Look Assist analysis of a DNG export left run() and ended the
+ * whole batch without a FAIL line. The clip now fails alone, as in a rendered export. */
+namespace {
+QStringList s_lookAssistHookClips;
+
+void throwForClipBad(const QString &mlvPath)
+{
+    s_lookAssistHookClips << QFileInfo(mlvPath).completeBaseName();
+    if( s_lookAssistHookClips.last() == QStringLiteral("bad") ) throw std::bad_alloc();
+}
+
+struct LookAssistHookScope
+{
+    LookAssistHookScope()
+    {
+        s_lookAssistHookClips.clear();
+        BatchRunner::setLookAssistHookForTests(&throwForClipBad);
+    }
+    ~LookAssistHookScope() { BatchRunner::setLookAssistHookForTests(nullptr); }
+};
+
+int dngsOf(const QString &out, const QString &clip)
+{
+    return static_cast<int>(QDir(QDir(out).filePath(clip)).entryList(QStringList() << QStringLiteral("*.dng"), QDir::Files).size());
+}
+}
+
+TEST(BatchRunnerCli, AThrowInTheLookAssistAnalysisOfADngClipFailsThatClipAlone)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString bad = fixtureCopyNamed(dir, QStringLiteral("bad"));
+    const QString good = fixtureCopyNamed(dir, QStringLiteral("good"));
+    ASSERT_TRUE(!bad.isEmpty() && !good.isEmpty());
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString logPath = QDir(dir.path()).filePath(QStringLiteral("run.log"));
+    int exitCode = 0;
+    bool threw = false;
+    {
+        BatchCliScope scope(logPath);
+        LookAssistHookScope hook;
+        BatchContext::setSkipErrors(true);
+        BatchContext::setMaxFrames(1);
+        BatchContext::setReceiptPath(tinyReceipt());
+        BatchContext::setJob(jobOf(QStringList() << bad << good, out, tinyReceipt()));
+        try { exitCode = BatchRunner::run(bad, out); }
+        catch( ... ) { threw = true; }
+    }
+    ASSERT_FALSE(threw);
+    ASSERT_EQ(1, exitCode);
+    ASSERT_TRUE((s_lookAssistHookClips == QStringList{QStringLiteral("bad"), QStringLiteral("good")}));
+    const QString text = readText(logPath);
+    const QStringList failed = linesStartingWith(text, QStringLiteral("[BATCH] FAIL "));
+    ASSERT_EQ(1, failed.size());
+    ASSERT_TRUE(failed.first().startsWith(QStringLiteral("[BATCH] FAIL bad ")));
+    ASSERT_TRUE(failed.first().contains(QStringLiteral("Look Assist analysis failed (out of memory or internal error)")));
+    ASSERT_EQ(1, linesStartingWith(text, QStringLiteral("[BATCH] DONE good ")).size());
+    ASSERT_EQ(0, dngsOf(out, QStringLiteral("bad")));
+    ASSERT_EQ(1, dngsOf(out, QStringLiteral("good")));
+}
+
+TEST(BatchRunnerCli, AThrowInTheLookAssistAnalysisOfADngClipStopsARunWithoutSkipErrors)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString bad = fixtureCopyNamed(dir, QStringLiteral("bad"));
+    const QString good = fixtureCopyNamed(dir, QStringLiteral("good"));
+    ASSERT_TRUE(!bad.isEmpty() && !good.isEmpty());
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString logPath = QDir(dir.path()).filePath(QStringLiteral("run.log"));
+    int exitCode = 0;
+    bool threw = false;
+    {
+        BatchCliScope scope(logPath);
+        LookAssistHookScope hook;
+        BatchContext::setMaxFrames(1);
+        BatchContext::setReceiptPath(tinyReceipt());
+        BatchContext::setJob(jobOf(QStringList() << bad << good, out, tinyReceipt()));
+        try { exitCode = BatchRunner::run(bad, out); }
+        catch( ... ) { threw = true; }
+    }
+    ASSERT_FALSE(threw);
+    ASSERT_EQ(4, exitCode);
+    ASSERT_TRUE((s_lookAssistHookClips == QStringList{QStringLiteral("bad")}));
+    const QString text = readText(logPath);
+    ASSERT_EQ(1, linesStartingWith(text, QStringLiteral("[BATCH] FAIL bad ")).size());
+    ASSERT_EQ(0, linesStartingWith(text, QStringLiteral("[BATCH] DONE ")).size());
+    ASSERT_EQ(0, dngsOf(out, QStringLiteral("bad")));
+    ASSERT_EQ(0, dngsOf(out, QStringLiteral("good")));
 }
 
 TEST(BatchRunnerCli, R19_LookAssistExportAndResumePreserveFrozenLevels)

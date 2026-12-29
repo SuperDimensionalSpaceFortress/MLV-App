@@ -1,7 +1,11 @@
 #include "../common/minitest.h"
 #include <QCoreApplication>
+#include <QEventLoop>
 #include <QSemaphore>
+#include <QTimer>
+#include <algorithm>
 #include <chrono>
+#include <new>
 
 #define MLV_THUMBNAIL_JOB_TEST
 #include "../../platform/qt/SessionThumbnailLookAssistWorker.h"
@@ -114,4 +118,75 @@ TEST(ThumbnailLookAssist, BriefPauseRequeuesOnceAndShutdownDiscardsWaitingWork)
     pool.shutdown();
     ASSERT_TRUE(started && sawPause && resumed);
     ASSERT_EQ(2, attempts.load());
+}
+
+// LOOK-ASSIST-WORKER-THROW-GUARDS-1: an exception out of a job ended the app. Each thread loses its job and takes the next one: two jobs
+// that are held at the same time can only be held by both threads.
+TEST(ThumbnailLookAssist, AThrowingJobIsOverAndBothThreadsTakeTheNextOne)
+{
+    QObject receiver;
+    QSemaphore entered, go;
+    std::vector<int> delivered;
+    QEventLoop loop;
+    Pool pool;
+    pool.setCallback(&receiver, [&](const Pool::Result &result)
+    {
+        delivered.push_back(int(result.clipPtrKey));
+        if (delivered.size() == 2) loop.quit();
+    });
+    pool.runJob = [&](const Pool::Job &task, const std::function<bool()> &)
+    {
+        entered.release();
+        go.tryAcquire(1, 10000);
+        if (task.clipPtrKey <= 2) throw std::bad_alloc();
+        Pool::Result result;
+        result.clipPtrKey = task.clipPtrKey;
+        result.success = true;
+        return result;
+    };
+    for (int i = 1; i <= 4; ++i) pool.enqueue(job(i));
+    const bool bothThrow = entered.tryAcquire(2, 5000);
+    go.release(2);
+    const bool bothLive = entered.tryAcquire(2, 5000);
+    go.release(2);
+    QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+    if (delivered.size() < 2) loop.exec();
+    pool.shutdown();
+    std::sort(delivered.begin(), delivered.end());
+    ASSERT_TRUE(bothThrow && bothLive);
+    ASSERT_TRUE((delivered == std::vector<int>{3, 4}));
+}
+
+// A job that a pause ends goes back to the front of the queue. One that threw does not, whatever the pause says.
+TEST(ThumbnailLookAssist, AJobThatThrowsDuringAPauseIsNotRunAgainAfterIt)
+{
+    QSemaphore entered, go;
+    std::atomic<int> throwing{0}, sawPause{0};
+    Pool pool;
+    pool.runJob = [&](const Pool::Job &task, const std::function<bool()> &cancel)
+    {
+        if (task.clipPtrKey == 1) ++throwing;
+        entered.release();
+        go.tryAcquire(1, 10000);
+        if (task.clipPtrKey == 1)
+        {
+            if (cancel()) ++sawPause;
+            throw std::bad_alloc();
+        }
+        return Pool::Result{};
+    };
+    pool.enqueue(job(1));
+    const bool started = entered.tryAcquire(1, 5000);
+    pool.setPaused(true);
+    go.release();
+    pool.enqueue(job(2));
+    pool.enqueue(job(3));
+    pool.setPaused(false);
+    // Both threads hold one of the later jobs, so the thread of job 1 is done with it, and a second run of it would have come first.
+    const bool bothLater = entered.tryAcquire(2, 5000);
+    go.release(2);
+    pool.shutdown();
+    ASSERT_TRUE(started && bothLater);
+    ASSERT_EQ(1, throwing.load());
+    ASSERT_EQ(1, sawPause.load());
 }
