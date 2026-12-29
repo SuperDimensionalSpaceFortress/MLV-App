@@ -388,8 +388,12 @@ def startup_row_holds(rel: str, text: str) -> bool:
 # the text in front of the name on its line (of a C function: the call), so a detach that takes the place of another one with the
 # same text there is not seen.
 LATE_DETACH_RE = re.compile(r"\b(?:pthread_|thrd_)?detach\b")
-CALL_RE = re.compile(CALLEE_CLOSE + r"\(")
-CONDITION_RE = re.compile(r"\b(?:if|while|for|switch)(?:\s+constexpr)?\s*\Z")   # what stands in front of a condition's (
+# The ( behind a name, behind the brackets of a group too. A comment before it hides no call: a file that hides_code keeps
+# its comments (sol r6 blocker 2).
+# THE WRITTEN LIMIT: the ) of a condition reads like the ) of a group, so the plain variable of `if (detach) (void)0;` is
+# reported, a false alarm that costs one look. An exemption for it also hid `(t.detach)();` below `#define IF_ENABLED if`
+# (sol r6 blocker 1), and a missed site costs the guard.
+CALL_RE = re.compile(r"(?:\s|\)|/\*[^*]*\*+(?:[^/*][^*]*\*+)*/|//[^\n]*\n)*\(")
 LATE_DETACH_REASONS = ("qt-container", "worker-handoff", "watchdog", "macro-body")
 LATE_DETACH_ROWS = (   # file, receiver text on the line, count, reason
     ("platform/qt/BatchWorkerPool.cpp", "owed.", 1, "qt-container"),   # a QVector, no thread
@@ -401,21 +405,11 @@ LATE_DETACH_NO_SOURCE = (".md", ".htm", ".html", ".blend", ".gif", ".icns", ".ic
                          ".desktop", ".fpm", ".json", ".plist", ".pri", ".pro", ".qrc", ".qss", ".sh", ".txt", ".ui", ".user", ".yml")
 
 
-def closes_a_condition(code: str, close_at: int) -> bool:
-    """True when the ) at close_at ends the condition of an if, while, for or switch."""
-    depth = 0
-    for i in range(close_at, -1, -1):
-        depth += code[i] == ")"
-        depth -= code[i] == "("
-        if depth == 0:
-            return CONDITION_RE.search(code[:i]) is not None
-    return False
-
-
-def is_called(code: str, name_end: int) -> bool:
-    """A call follows the name, grouped or not. In `if (detach) (void)0;` the first ) ends the condition: no call."""
-    call = CALL_RE.match(code, name_end)
-    return call is not None and not any(code[i] == ")" and closes_a_condition(code, i) for i in range(name_end, call.end()))
+def named_without_a_call(before: str) -> bool:
+    """The text in front of a name makes it a site with no call behind it: it follows :: or it stands in a define. Read as it
+    is and with its comments blank, because a file that hides_code keeps them."""
+    bare = NOT_CODE_RE.sub(lambda m: re.sub(r"[^\n]", " ", m.group()) if m.group("comment") else m.group(), before)
+    return any(t.rstrip().endswith("::") or re.match(r"\s*(?:#|%:)\s*define\b", t[t.rfind("\n") + 1:]) for t in (before, bare))
 
 
 def late_detach_sites(text: str, is_cpp: bool = True):
@@ -429,8 +423,7 @@ def late_detach_sites(text: str, is_cpp: bool = True):
     for m in LATE_DETACH_RE.finditer(code):
         start, plain = code.rfind("\n", 0, m.start()) + 1, m.group() == "detach"
         before = code[start: m.start()]
-        if plain and not (is_called(code, m.end()) or code[:m.start()].rstrip().endswith("::")
-                          or re.match(r"\s*(?:#|%:)\s*define\b", before)):
+        if plain and not (CALL_RE.match(code, m.end()) or named_without_a_call(code[:m.start()])):
             continue
         sites.append((lines[code.count("\n", 0, start)], tokens(before if plain else code[m.start():].split("\n", 1)[0])))
     return sites
@@ -1141,6 +1134,14 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
                     self.assertEqual(1, len(late_detach_sites(text)))
         in_c = 'f(R"(");\n' + late + 'f(")");\n'   # two plain literals after a macro R in C, one raw literal in C++
         self.assertEqual((1, []), (len(late_detach_sites(in_c, False)), late_detach_sites(in_c)))
+        # sol r6 blocker 2: the comments stay in such a file, and one between the name and its bracket hides no call
+        for head in ("%:if __has_include(<a//b>)\n%:endif\n", "#include <a/*b>\n/* */\n"):
+            for call in ("t.detach /* wait */ ();", "t.detach // wait\n();", "t.detach /** two\n * lines **/ ();",
+                         "( t.detach /* a */ ) /* b */ ();", "t.detach /* a */ /* b */ ();"):
+                text = head + "void f(std::thread& t) { " + call + " }"
+                for ends in (text, text.replace("\n", "\r\n")):
+                    with self.subTest(commented=ends):
+                        self.assertEqual([3], [line for line, _ in late_detach_sites(ends)])
 
     def test_a_detach_in_a_comment_or_a_string_does_not_count(self) -> None:
         # adversary c96ab451:A2: text in a literal read as a call
@@ -1152,13 +1153,20 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
             with self.subTest(dead=dead):
                 self.assertEqual([], late_detach_sites(dead))
 
-    def test_a_condition_bracket_is_no_called_name(self) -> None:
-        # sol r5 blocker 2: the bracket that closes a condition, and the one that opens the statement, are no grouped call
+    def test_a_condition_bracket_is_reported_which_is_the_written_limit(self) -> None:
+        # The limit at CALL_RE. The ) of a condition reads like the ) of a grouped callee, so these plain variables are
+        # reported: a false alarm costs one look. An exemption for them hid a real call below a directive (sol r6 blocker 1).
         for plain in ("void f(bool detach) { if (detach) (void)0; }", "void f(bool detach) { if (!detach) (void)0; }",
                       "void f(bool detach, int n) { while (detach) (++n); }"):
             with self.subTest(plain=plain):
-                self.assertEqual([], late_detach_faults("a.cpp", plain, ()))
-        self.assertEqual(1, len(late_detach_sites("void f(std::thread& t) { (t.detach)(); }")))
+                self.assertEqual(1, len(late_detach_faults("a.cpp", plain, ())))
+        # sol r6 blocker 1 on its literal input, for each condition word; then the plain grouped and the plain direct call
+        above = ["#define IF_ENABLED " + word for word in ("if", "if constexpr", "while", "for", "switch")]
+        for directive, call in [(line, "(t.detach)();") for line in above] + [("", "(t.detach)();"), ("", "t.detach();"),
+                                                                             ("%:define OFF 0", "t.detach();")]:
+            code = "void f(std::thread& t) {\n" + directive + "\n" + call + "\n}"
+            with self.subTest(code=code):
+                self.assertEqual([3], [line for line, _ in late_detach_sites(code)])
 
     def test_generated_conditions_calls_and_definitions_give_the_known_answer(self) -> None:
         # each input is built from parts, so the number of detach sites in it is known from how it was built
@@ -1171,7 +1179,8 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
                 for statement, sites in statements:
                     for gap in gaps:
                         code = "void f()\n{\n    " + head.format(condition) + gap + statement + "\n}\n"
-                        self.assertEqual(sites, len(late_detach_sites(code)), code)
+                        # every condition ends in the name detach: a ( behind its bracket reads as a call, the written limit
+                        self.assertEqual(sites + statement.startswith("("), len(late_detach_sites(code)), code)
         for depth in (1, 2, 3):
             call = "(" * depth + "t.detach" + ")" * depth + "()"
             for around in ("{};", "if( x ) {};", "if( {} ) ;", "while( !{} ) ;", "switch( {} ) {{ }}"):
@@ -1182,6 +1191,20 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
                 for after in ("", " ", " /* c */ ", "\\\n"):
                     code = before + hash_ + after + "define LET_GO detach\nvoid f(std::thread& t) { t.LET_GO(); }\n"
                     self.assertEqual([1], [line for line, _ in late_detach_sites(code)], code)
+
+    def test_no_comment_hides_a_site_in_a_file_that_keeps_its_comments(self) -> None:
+        # sol r6 blocker 2: a file that hides_code keeps its comments, and none of them hides a site, wherever it stands
+        for head in ("", "%:if __has_include(<a//b>)\n%:endif\n", "#include <a/*b>\n/* */\n"):
+            for note in ("", "/* c */", "/* ) ( :: # */", "/* a\n b */", "// c\n"):
+                shapes = ["void f(std::thread& t) { t.detach" + note + "(); }",
+                          "void f(std::thread& t) { (t.detach" + note + ")" + note + "(); }",
+                          "auto f = &std::thread::" + note + "detach;",
+                          note + "#define LET_GO detach"]
+                if "\n" not in note:   # inside the directive: a comment on one line (one with a line break is not read)
+                    shapes.append("#" + note + "define LET_GO detach")
+                for shape in shapes:
+                    with self.subTest(code=head + shape):
+                        self.assertEqual(1, len(late_detach_sites(head + shape + "\n")))
 
     def test_each_bounded_wait_worker_is_waited_for_on_the_steady_clock_only(self) -> None:
         # r16 (adversary pass 28 A1 on 62bcf2f0, card PLAYBACK-BACKEND-PROBE-WAIT-WALL-CLOCK-1): the probe and the card read
