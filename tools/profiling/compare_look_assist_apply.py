@@ -494,6 +494,15 @@ def dynamic_replay(rows, arm):
             if times and (len(times) != len(_SAMPLER_TIMES)
                           or not all(re.fullmatch(r"-1|0|[1-9][0-9]{0,18}", value) and int(value) < 2**63 for value in times)):
                 return events, f"{arm}: invalid times of the sampler child at line {number}"
+            if times:
+                launched, first, last, samples, cpu, read = map(int, times)
+                # A child reports each frame of its schedule once, both ends of the cut among them, and 48 at most. A sampler that
+                # ran in the player has no child to tell of. The two numbers of the job object are read together or not at all.
+                most = min(48, cut_out - cut_in + 1) if state == "sampling" else 48
+                if (set(times) != {"-1"} if mode == "inprocess" else
+                        not 0 <= launched <= first <= last <= int(fields["elapsed_ms"])
+                        or not 2 <= samples <= most or (cpu == -1) != (read == -1)):
+                    return events, f"{arm}: impossible times of the sampler child at line {number}"
             if state == "sampling":
                 state = "sampled"
             continue

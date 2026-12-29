@@ -741,10 +741,11 @@ private:
             return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - calledAt).count();
         };
         times.launchMs = sinceCall();
+        qint64 readAt = -1;   // one time for all records of a read: what the caller does with one is not the child's time
         const auto noteProgress = [&](int completed, int total) {
-            times.lastSampleMs = sinceCall();
-            if (times.firstSampleMs == -1) times.firstSampleMs = times.lastSampleMs;
-            progress(completed, total);
+            times.lastSampleMs = readAt;
+            if (times.firstSampleMs == -1) times.firstSampleMs = readAt;
+            if (progress) progress(completed, total);
         };
 
         if (child.write(packet) != packet.size()) return fallback(QStringLiteral("request_not_sent"));
@@ -757,6 +758,7 @@ private:
             if (child.state() != QProcess::NotRunning) child.waitForFinished(silence.waitMs(clock.elapsed(), 20));
             const bool ended = child.state() == QProcess::NotRunning;   // read after this: an ended child has nothing more
             const QByteArray bytes = child.readAllStandardError();
+            readAt = sinceCall();
             const qint64 now = clock.elapsed();
             const QString late = silence.late(now);
             if (!late.isEmpty()) return fallback(late);

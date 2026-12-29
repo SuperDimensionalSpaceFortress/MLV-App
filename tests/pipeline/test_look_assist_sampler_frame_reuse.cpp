@@ -234,6 +234,7 @@ TEST(LookAssistSamplerFrameReuse, TheCurveAndItsDigestAreTheSameWithTheStoreOnAn
     }
     ASSERT_TRUE(hadPatches);
 }
+
 // The copy says everything about its frame that the frame's own run said, and the solve on it gives the balance of a fresh decode.
 TEST(LookAssistSamplerFrameReuse, ACopyWithADarkFrameTellsWhatItsOwnRunTold)
 {

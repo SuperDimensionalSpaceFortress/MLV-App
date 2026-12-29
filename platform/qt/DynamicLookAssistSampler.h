@@ -832,7 +832,8 @@ private:
                     result.allSamplesMeasured = true;
                     result.child = outcome.times;
                     for( qint64 *ms : { &result.child.launchMs, &result.child.firstSampleMs, &result.child.lastSampleMs } )
-                        if( *ms != -1 ) *ms += beforeTheCall;   // the record counts from the start of the task
+                        if( *ms != -1 )   // the record counts from the start of the task
+                            *ms = qMin<qint64>( *ms, INT64_MAX - beforeTheCall ) + beforeTheCall;
                     result.curve = std::move( outcome.curve );
                     deliver( task, std::move( result ) );
                     return;

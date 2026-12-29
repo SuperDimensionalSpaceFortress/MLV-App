@@ -1090,6 +1090,17 @@ TEST(LookAssistSamplerProcess, ChildOutcomeRequiresVerifiedMeasurementCounts)
         ASSERT_EQ(qAbs(exposure) == 200, arm.result.sampledInChild);
     }
 
+    // The times that an outcome tells are moved to the start of the task. The largest one stays the largest, an unknown one unknown.
+    const Arm timed = runArm(job, [&](const Sampler::Job &, const std::function<bool()> &, const Sampler::ProgressCallback &) {
+        Sampler::IsolatedOutcome outcome{reference.result.curve, QString(), 1, 1, true};
+        outcome.times.firstSampleMs = outcome.times.lastSampleMs = INT64_MAX;
+        return outcome;
+    });
+    ASSERT_TRUE(timed.result.sampledInChild);
+    ASSERT_EQ(qint64(-1), timed.result.child.launchMs);
+    ASSERT_EQ(qint64(INT64_MAX), timed.result.child.firstSampleMs);
+    ASSERT_EQ(qint64(INT64_MAX), timed.result.child.lastSampleMs);
+
     // Valid child outcome within workerCount=1 preserves measurement counts and explicit sourceIdentityMatched.
     const Arm verified1 = runChild(job, 1, 1, true);
     ASSERT_TRUE(verified1.result.success && verified1.result.sampledInChild);
@@ -2117,6 +2128,46 @@ TEST(LookAssistSamplerProcess, ALateSampleAndALateReplyAreNotAccepted)
     ASSERT_EQ(inTime, counted);
     ASSERT_TRUE(outcome.curve.isEmpty());
     ASSERT_EQ(std::string("no_progress_timeout"), outcome.fallback.toStdString());
+}
+
+/* LOOK-ASSIST-SAMPLER-FINISH-TIME-1: the player reads all records at once here, and is then held up by the first one. All of them
+ * were there at the same time, so the times of the first and of the last one are the same. A caller without a callback gets its
+ * curve as well. */
+TEST(LookAssistSamplerProcess, WhatThePlayerDoesWithARecordIsNotTheTimeOfTheNext)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const auto child = childFor(path);
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString log = dir.filePath(QStringLiteral("children.txt"));
+    const ScopedEnv logName(childLogName, log.toLocal8Bit());
+    int counted = 0;
+    bool ended = false;
+    const auto outcome = outcomeOf(child, clipJob(path, 2, 1),
+                                   [&] {
+                                       if (ended) return false;
+                                       QFile file(log);
+                                       bool gone = false;
+                                       const HANDLE process = file.open(QIODevice::ReadOnly)
+                                           ? ChildId::fromLine(file.readAll()).open(SYNCHRONIZE, &gone) : nullptr;
+                                       if (!process) return false;
+                                       ended = WaitForSingleObject(process, 60000) == WAIT_OBJECT_0;
+                                       CloseHandle(process);
+                                       return false;
+                                   },
+                                   [&](int, int) { if (++counted == 1) QThread::msleep(300); });
+    ASSERT_TRUE(ended);
+    ASSERT_EQ(std::string(), outcome.fallback.toStdString());
+    ASSERT_TRUE(counted >= 2);
+    ASSERT_EQ(qint64(counted), outcome.times.samples);
+    ASSERT_TRUE(outcome.times.launchMs != -1 && outcome.times.launchMs <= outcome.times.firstSampleMs);
+    ASSERT_EQ(outcome.times.firstSampleMs, outcome.times.lastSampleMs);
+
+    const auto silent = outcomeOf(child, clipJob(path, 2, 1), [] { return false; }, Sampler::ProgressCallback());
+    ASSERT_EQ(std::string(), silent.fallback.toStdString());
+    ASSERT_TRUE(silent.curve.keyframes == outcome.curve.keyframes);
+    ASSERT_EQ(outcome.times.samples, silent.times.samples);
 }
 
 TEST(LookAssistSamplerProcess, ASilentChildEndsAtTheProgressLimits)

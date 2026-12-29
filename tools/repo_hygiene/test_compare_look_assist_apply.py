@@ -733,8 +733,10 @@ class DynamicCompletionTests(unittest.TestCase):
         with open(os.path.join(_ROOT, "platform", "qt", "DynamicLookAssistSampler.h"), encoding="utf-8") as stream:
             source = "".join(re.findall(r'"([^"]*)"', stream.read().split("QString recordFields() const", 1)[1].split("ProgressCallback", 1)[0]))
         self.assertIn(re.sub(r"=-?\d+", "=", unread), re.sub(r"=%\d+", "=", source))   # the names and the order that the player writes
-        logs = [good] + [good.replace(written, written + more) for more in (child, unread)]
-        logs.append(good.replace(written, written.replace("mode=child", "mode=inprocess") + unread))
+        no_use = child.replace("cpu_ms=6400", "cpu_ms=-1").replace("read_mb=212", "read_mb=-1")   # Windows did not tell what the job used
+        logs = [good] + [good.replace(written, written + more) for more in (child, no_use)]
+        inside = written.replace("mode=child", "mode=inprocess")
+        logs.append(good.replace(written, inside + unread))
         self.assertEqual(4, len(set(logs)))
         for control, treatment in itertools.product(logs, repeat=2):
             self.assertEqual(("identical", [], []), self._strict(control, treatment))
@@ -753,6 +755,21 @@ class DynamicCompletionTests(unittest.TestCase):
                 self.assertNotEqual(logs[1], bad)
                 self.assertEqual("differs", self._strict(good, bad)[0])
                 self.assertEqual("differs", self._strict(bad, good)[0])
+        # Numbers that the player can write one by one, and never together: out of order, after the end, more samples than the cut of
+        # 91 frames has or a schedule can hold, one of the two job numbers alone, a child without times, and times without a child.
+        impossible = [(written, child.replace(old, new)) for old, new in [
+            ("launch_ms=41 first_sample_ms=900 last_sample_ms=1790 samples=31", "launch_ms=1841 first_sample_ms=3 last_sample_ms=2 samples=0"),
+            ("launch_ms=41", "launch_ms=901"), ("launch_ms=41", "launch_ms=-1"), ("first_sample_ms=900", "first_sample_ms=1791"),
+            ("first_sample_ms=900", "first_sample_ms=-1"), ("last_sample_ms=1790", "last_sample_ms=1841"),
+            ("samples=31", "samples=9223372036854775807"), ("samples=31", "samples=49"), ("samples=31", "samples=1"),
+            ("samples=31", "samples=-1"), ("child_cpu_ms=6400", "child_cpu_ms=-1"), ("child_read_mb=212", "child_read_mb=-1")]]
+        impossible += [(written, unread), (inside, child), (inside, unread.replace("samples=-1", "samples=31"))]
+        for record, times in impossible:
+            with self.subTest(record=record, times=times):
+                bad = good.replace(written, record + times)
+                self.assertNotIn(bad, logs)
+                self.assertEqual("differs", self._strict(bad, bad)[0])
+                self.assertEqual("differs", self._strict(good, bad)[0])
 
     def test_every_event_that_a_healthy_replay_needs_is_needed(self):
         good = self._healthy()
