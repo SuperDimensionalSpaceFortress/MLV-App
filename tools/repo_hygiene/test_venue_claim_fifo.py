@@ -135,8 +135,22 @@ BROKEN_HOLDER_RECORD = (r"(?m)^(?:\S+ )?CLAIM_HELD batch=\d+ state=\S+ holder pi
                         r"(?:(?:.*\n)*?.* -> wait(?: position=\d+/\d+)?\n|(?:.*\n)*)")
 
 
+# A holder's text can write that end itself. No line of the batch's own ends " -> wait" unless it starts a CLAIM_HELD record, so one that does not is where the record before it really ends.
+HOLDERS_OWN_END = (r"(?m)^(?:\S+ )?CLAIM_HELD .*\n(?:(?!(?:\S+ )?CLAIM_HELD ).*\n)*"
+                   r"(?!(?:\S+ )?CLAIM_HELD ).* -> wait(?: position=\d+/\d+)?\n")
+
+# CLAIM_STALE_BROKEN prints the broken holder's runDir as it is and ends with its expiresUtc field: the only line of the batch's own that ends so (no "=" or ">" after it) starts such a record
+BROKEN_STALE_RECORD = (r"(?m)^(?:\S+ )?CLAIM_STALE_BROKEN (?!.* expiresUtc=[^=>\n]*$).*\n"
+                       r"(?:(?:.*\n)*?(?!(?:\S+ )?CLAIM_STALE_BROKEN ).* expiresUtc=[^=>\n]*\n|(?:.*\n)*)")
+STALE_OWN_END = (r"(?m)^(?:\S+ )?CLAIM_STALE_BROKEN .*\n(?:(?!(?:\S+ )?CLAIM_STALE_BROKEN ).*\n)*"
+                 r"(?!(?:\S+ )?CLAIM_STALE_BROKEN ).* expiresUtc=[^=>\n]*\n")
+
+
 def own_words(text: str) -> str:
-    return re.sub(BROKEN_HOLDER_RECORD, "", text)
+    """text without what another holder wrote into it. A holder that writes a whole record header of its own cannot be told from the batch: the product prints its text raw."""
+    for record in (HOLDERS_OWN_END, STALE_OWN_END, BROKEN_HOLDER_RECORD, BROKEN_STALE_RECORD):
+        text = re.sub(record, "", text)
+    return text
 
 
 def may_be_a_second_take(text: str) -> bool:
@@ -2637,9 +2651,10 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
             # stdout runs a moment behind batch.log: beside a whole take, a line that could be a second one is read again until it is finished
             if sinks is not None and not (any(may_be_a_second_take(s) for s in sinks) and any(re.search(self.COOLDOWN_TICKET_TAKEN, whole_records(s)) for s in sinks)):
                 break
-            if time.monotonic() >= end:
+            left = end - time.monotonic()
+            if left <= 0:
                 break
-            time.sleep(max(0.0, min(0.05, end - time.monotonic())))
+            time.sleep(min(0.05, left))
             guard = end
         if sinks is None:
             raise refused
@@ -3634,6 +3649,44 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
                 wrong.append((in_log, in_capture, got))
         self.assertGreater(points, 500)
         self.assertEqual(wrong[:3], [], f"{len(wrong)} of {points} sink pairs judged wrong (log takes, capture takes, accepted)")
+
+    def test_a_holders_text_that_writes_its_own_record_end_leaves_no_event_and_no_line_of_the_batchs_is_lost(self) -> None:
+        # adversary A1 on 204f8653: a holder's purpose or runDir that spelled its record's own end stopped the stripping there, and the claim line after it was read as the batch's. Generated holder texts
+        # against an exact oracle: the batch's lines around the record survive and nothing the holder wrote reads as a claim or a take. Not covered: a holder that writes a whole record HEADER of its own,
+        # which is byte for byte what the batch logs (the product prints holder text raw, a card of its own).
+        import itertools
+        claim = "T CLAIM_TAKEN batch=1 nonce=%s expiresUtc=2026-12-26T23:00:00.0000000Z renewSec=600 ttlSec=10800"
+        take = "T TICKET_TAKEN batch=2 ticket=%s phase=cooldown (before the wait)"
+        pieces = ("x", " -> wait", " -> wait position=1/1", "\n", " expiresUtc=2026-12-26T23:00:00Z", "\n" + claim % "FORGED", "\n" + take % "FORGED")
+        records = (("held", "T CLAIM_HELD batch=1 state=LIVE holder pid=9 runDir=r purpose=%s -> wait position=2/2"),
+                   ("held chain", "T CLAIM_HELD leg=a state=LIVE holder pid=9 runDir=%s expiresUtc=2026-12-26T23:00:00Z -> wait"),
+                   ("stale", "T CLAIM_STALE_BROKEN venue=bachelor reason=dead-pid ownerPid=9 runDir=%s expiresUtc=12/26/2026 23:00:00"),
+                   ("stale, stderr", "CLAIM_STALE_BROKEN venue=bachelor reason=dead-pid ownerPid=9 runDir=%s expiresUtc=2026-12-26T23:00:00Z"))
+        before, after = "T BATCH_WAIT batch=1\n", claim % "own" + "\n"
+        points, wrong = 0, []
+        for (what, record), n in itertools.product(records, (1, 2, 3)):
+            for parts in itertools.product(pieces, repeat=n):
+                out, points = own_words(before + record % "".join(parts) + "\n" + after), points + 1
+                if not (out.startswith(before) and out.endswith(after)) or re.search(r"(?m)^T (?:CLAIM|TICKET)_TAKEN .*=FORGED .*(?:ttlSec=\S+|before the wait\))$", out):
+                    wrong.append((what, parts, out))
+        self.assertGreater(points, 1500)
+        self.assertEqual(wrong[:3], [], f"{len(wrong)} of {points} holder texts judged wrong")
+        # the other direction: lines the batch itself writes are never taken for a holder's, in any order
+        mine = [before.rstrip("\n"), claim % "own", take % "0000000000000000101-p1-1.ticket.json", *(record % "r" for _, record in records), "T CLAIM_HELD batch=1 state=BUSY holder BUSY -> wait"]
+        for order in itertools.permutations(mine, 4):
+            text = "".join(line + "\n" for line in order)
+            self.assertEqual(own_words(text), text)
+
+    def test_the_name_lookup_sleeps_no_more_once_its_deadline_is_spent(self) -> None:
+        # adversary A3 on 204f8653: the clock moved past the deadline between the check and the sleep, and a sleep(0) was still made
+        from types import SimpleNamespace
+        from unittest import mock
+        name, ticks, naps = "0000000000000000101-p1-1.ticket.json", iter([0.0, 4.999]), []
+        (self.case / "batch.log").write_text(f"T TICKET_TAKEN batch=2 ticket={name} phase=cooldown (before the wait)\nT TICKET_", encoding="utf-8")
+        with mock.patch.object(time, "monotonic", lambda: next(ticks, 5.001)), mock.patch.object(time, "sleep", naps.append), mock.patch.dict(globals(), {"TICKET_READ_LIMIT_SEC": 5.0}), \
+                self.assertRaisesRegex(AssertionError, "half-written"):
+            self.taken_ticket_name(SimpleNamespace(run_dir=self.case))
+        self.assertEqual([nap for nap in naps if nap <= 0], [], "a sleep was made with nothing left of the deadline")
 
     def test_a_leg_start_is_read_at_column_zero_only(self) -> None:
         # sol r8 hardening: the fixture writes START at column zero; a line that merely contains the word after a space is not a leg start
