@@ -67,10 +67,6 @@ EVENT_WORDS = ("TICKET_TAKEN", "TICKET_KEPT", "TICKET_DROPPED", "TICKET_ENDED", 
 
 READ_ONCE: list = []   # non-empty inside read_once(); the entry is the enclosing wait's deadline, or None outside a wait
 
-# CLAIM_HELD (runDir, purpose) and CLAIM_STALE_BROKEN (runDir; on stderr with no stamp) print another holder's text as it is: after one, no line is known to be an event
-ANOTHER_HOLDERS_TEXT = r"(?m)^(?:\S+ )?(?:CLAIM_HELD batch=\d+ state=\S+ holder pid=|CLAIM_STALE_BROKEN )"
-
-
 @contextmanager
 def read_once(end: float | None = None):
     """Inside, read_past_a_hold reads once: in a poll the next poll is the retry, and a failure message takes what it can get. With a wait's deadline it asks the clock before each read and
@@ -130,6 +126,7 @@ def whole_records(text: str) -> str:
     return text[: text.rfind("\n") + 1]
 
 
+# CLAIM_HELD (runDir, purpose) and CLAIM_STALE_BROKEN (runDir; on stderr with no stamp) print another holder's text as it is.
 # A CLAIM_HELD record is one line ending " -> wait". One whose first line has no such end had a line break in the holder's text: from there to the line that ends it are the holder's words, not events.
 BROKEN_HOLDER_RECORD = (r"(?m)^(?:\S+ )?CLAIM_HELD batch=\d+ state=\S+ holder pid=(?!.* -> wait(?: position=\d+/\d+)?$).*\n"
                         r"(?:(?:.*\n)*?.* -> wait(?: position=\d+/\d+)?\n|(?:.*\n)*)")
@@ -148,11 +145,41 @@ STALE_OWN_END = (r"(?m)^(?:\S+ )?CLAIM_STALE_BROKEN .*\n(?:(?!" + A_HOLDER_HEADE
                  r"(?!" + A_HOLDER_HEADER + r").* expiresUtc=[^=>\n]*\n")
 
 
+# (a kind's header, how a whole record line of that kind ends)
+HOLDER_RECORDS = ((r"(?:\S+ )?CLAIM_HELD ", r".* -> wait(?: position=\d+/\d+)?"), (r"(?:\S+ )?CLAIM_STALE_BROKEN ", r".* expiresUtc=[^=>]*"))
+
+
+def a_whole_record(line: str) -> bool:
+    return any(re.match(header, line) and re.fullmatch(end, line) for header, end in HOLDER_RECORDS)
+
+
+def run_over_lines(lines: list[str]) -> set[int]:
+    """A line that ends as a kind of record does but has not its header is the last line of a record whose holder text had a line break. Which header began it cannot be told, for a holder can write headers
+    too (sol r9 B2), so from the first header of that kind to the last such line, every line that is not a whole record of its own is the holder's."""
+    bare = [line.removesuffix("\n") for line in lines]
+    dropped: set[int] = set()
+    for header, end in HOLDER_RECORDS:
+        first = next((i for i, line in enumerate(bare) if re.match(header, line)), len(bare))
+        last = max((i for i in range(first + 1, len(bare)) if re.fullmatch(end, bare[i]) and not re.match(header, bare[i])), default=first)
+        dropped.update(i for i in range(first, min(last + 1, len(bare))) if last > first and not a_whole_record(bare[i]))
+    return dropped
+
+
 def own_words(text: str) -> str:
-    """text without what another holder wrote into it. A holder that writes a whole record header of its own cannot be told from the batch: the product prints its text raw."""
-    for record in (HOLDERS_OWN_END, STALE_OWN_END, BROKEN_HOLDER_RECORD, BROKEN_STALE_RECORD):
-        text = re.sub(record, "", text)
-    return text
+    """text without what another holder wrote into it. A holder whose text ENDS in a whole record line of its own making cannot be told from the batch: the product prints its text raw."""
+    def split(whole: str) -> list[str]:
+        return re.findall(r"[^\n]*\n|[^\n]+\Z", whole)
+    lines = split(text)
+    dropped = run_over_lines(lines)
+    # A header already known to be the holder's starts no record with no end: taken for one, it would run to the end of the log and take the batch's later lines with it. It still bounds the record before
+    # it, so it is left a whole header of its own kind, which no broken-record rule matches.
+    bounds = {"HELD": "CLAIM_HELD . -> wait\n", "STALE_BROKEN": "CLAIM_STALE_BROKEN . expiresUtc=x\n"}
+    heads = [re.match(r"(?:\S+ )?CLAIM_(HELD|STALE_BROKEN) ", line) for line in lines]
+    left = "".join(bounds[head.group(1)] if i in dropped and head else line for i, (line, head) in enumerate(zip(lines, heads)))
+    for record in (HOLDERS_OWN_END, STALE_OWN_END, BROKEN_HOLDER_RECORD, BROKEN_STALE_RECORD):   # each against the same text, so none takes away a header that bounds another's span
+        blanked = re.sub(record, lambda m: "\n" * m.group().count("\n"), left)   # blanked, not cut: line numbers keep
+        dropped |= {i for i, (was, now) in enumerate(zip(split(left), split(blanked))) if was != now}
+    return "".join(line for i, line in enumerate(lines) if i not in dropped)
 
 
 def may_be_a_second_take(text: str) -> bool:
@@ -909,7 +936,9 @@ exit $LASTEXITCODE
         """True when the gate logged the busy read within timeout seconds; it stops waiting once the gate process has ended."""
         seen: list = []
         def poll() -> bool:
-            # the open is the poll's first act: work done before it can spend the bound, and the read refused then had a line published in time (sol r8 B1: a slow exists())
+            # the process is asked, then the log is opened, the order of the loop this replaced, so the open is made when that loop made it: a line published while the process was asked is read
+            # (sol r9 B1), and a gate seen ended has its last lines read. No file check stands before the open (sol r8 B1: a slow exists())
+            ended = p.poll() is not None
             try:
                 if "queued=1 running=0" in whole_records(read_past_a_hold(lambda: read_log(log))):   # which begins no read once the bound is spent
                     seen.append(1)
@@ -918,7 +947,7 @@ exit $LASTEXITCODE
             except PermissionError as exc:
                 if not a_hold(exc):
                     raise
-            return bool(seen) or p.poll() is not None   # asked after every open, a refused one too (adversary A4 on 07dd3074): a held log must not keep a dead gate waited for
+            return bool(seen) or ended   # a held log must not keep a dead gate waited for (adversary A4 on 07dd3074)
         wait_until(poll, timeout, every=0.1)
         return bool(seen)   # a check begun within the bound counts, at 100 ms apart: the observation window of the loop this replaced
 
@@ -2531,9 +2560,9 @@ $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B
 
     def wait_for_cooldown_ticket(self, p: subprocess.Popen) -> None:
         # BATCH_WAIT is logged BEFORE the ticket is taken (the ticket call is a bounded read on its own thread), so wait for the TICKET_TAKEN line: the ticket file exists once it is logged
-        def taken() -> bool:   # not from a sink that prints another holder's text: a line there can spell the take (the same rule as taken_ticket_name)
+        def taken() -> bool:   # heard() leaves out what a holder wrote into its record; an ordinary hold carries nothing else (sol r9 B3)
             try:
-                return any(not re.search(ANOTHER_HOLDERS_TEXT, s) and re.search(self.COOLDOWN_TICKET_TAKEN, s) for s in self.heard(p))
+                return any(re.search(self.COOLDOWN_TICKET_TAKEN, s) for s in self.heard(p))
             except FileNotFoundError:
                 return False
         try:
@@ -2668,7 +2697,8 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         # a second take is one in ANY phase (sol r8 B3: phase=waiting passed): one line at most in each sink, and every whole one in either sink the same words after its stamp
         twice = max(len(re.findall(self.ANY_TICKET_TAKEN, s)) for s in sinks) > 1 or len({t for s in sinks for t in re.findall(self.ANY_TICKET_TAKEN, whole_records(s))}) > 1
         self.assertTrue(there and len(names) == 1 and not twice, f"the log names no one ticket taken for batch 2's cooldown\n{said}")
-        self.assertNotRegex(said, ANOTHER_HOLDERS_TEXT, "the log prints another holder's text, so no ticket is read from it")
+        # a record that ran over its line leaves it unsure which lines are the batch's, so no name is read from that sink; a hold by the book carries nothing else (sol r9 B3)
+        self.assertTrue(all(own_words(whole_records(s)) == whole_records(s) for s in sinks), f"the log prints another holder's text over its record's line, so no ticket is read from it\n{said}")
         self.assertNotRegex(said, r"(?m)^\S+ TICKET_RETAKEN batch=2 ", "batch 2's ticket was taken anew: the one there now is not the one it took for its cooldown")
         self.assertFalse(unfinished, f"a line that may be a second take of batch 2's ticket is still half-written\n{said}")
         return names[0]
@@ -3455,7 +3485,7 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         with self.subTest("A1 beside the batch's own claim"):
             batch.write_text(claim % ("own", 5), encoding="utf-8")
             self.assertEqual(self.claim_taken_utc(p), datetime(2026, 12, 26, 23, 0, 5, tzinfo=timezone.utc))
-        with self.subTest("A2"):   # the open is now the poll's first act (sol r8 B1), so what can spend the bound inside a poll is the process check behind it
+        with self.subTest("A2"):   # the process is asked before the open, as in the replaced loop (sol r9 B1): one that spends the bound gets the open behind it refused, never made late
             now, begun = [0.0], []
             class Log:
                 def read_text(self, **kwargs: object) -> str:
@@ -3465,7 +3495,7 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
                 now[0] = 9.01
             with mock.patch.object(time, "monotonic", lambda: now[0]), mock.patch.object(time, "sleep", lambda sec: now.__setitem__(0, now[0] + sec)):
                 self.assertFalse(VenueClaimFifoTests.saw_busy_read(SimpleNamespace(poll=ask), Log(), 9))   # type: ignore[arg-type]
-            self.assertEqual(begun, [0.0], "a read began after the bound")
+            self.assertEqual(begun, [], "a read began after the bound")
         take = "T TICKET_TAKEN batch=2 ticket=0000000000000000101-p1-1.ticket.json phase=cooldown (before the wait)\n"
         out.write_text(take, encoding="utf-8")
         for line in ("T TICKET_RETAKEN batch=2 ticket=0000000000000000101-p1-1.ticket.json phase=cooldown (retaken)", take.rstrip("\n")):
@@ -3532,8 +3562,140 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
             times.update(shows=8850, read=0, late=0, exists=110, slow_from=8900, poll=0)
             self.assertTrue(VenueClaimFifoTests.saw_busy_read(p, log, 9))   # type: ignore[arg-type]
 
+    def test_the_busy_gate_witness_opens_the_log_when_the_loop_it_replaced_did_however_long_the_process_check_takes(self) -> None:
+        # sol r9 B1 on 31e8e490 (TB-01): the process check ran AFTER the open, so a line published while it ran, before the bound, was not read (the loop this replaced asked first and opened after).
+        # The oracle is that loop's schedule in whole ms: its open made at once (this reader makes no file check), only the opens begun before the bound, and one open after the process is seen ended.
+        import itertools
+        from types import SimpleNamespace
+        from unittest import mock
+        now, times, begun = [0], {}, []
+        def clock() -> float:
+            return now[0] / 1000
+        def sleep(sec: float) -> None:
+            now[0] += round(sec * 1000) + times["late"]
+        class Log:
+            def read_text(self, **kwargs: object) -> str:
+                begun.append(now[0])
+                there = now[0] >= times["shows"]
+                now[0] += times["read"]
+                return "GATE quiet-probe bachelor queued=1 running=0 \n" if there else ""
+        def ask() -> int | None:
+            if now[0] >= times["poll_from"]:
+                now[0] += times["poll"]
+            return 0 if now[0] >= times["dies"] else None
+        def the_replaced_loop(edge: int) -> bool:
+            at = 0
+            while at < edge:
+                opens = at + times["poll"]
+                if opens >= edge:
+                    return False
+                if opens >= times["shows"]:
+                    return True
+                if opens >= times["dies"]:
+                    return False
+                at = opens + times["read"] + 100 + times["late"]
+            return False
+        p, log = SimpleNamespace(poll=ask), Log()
+        wrong, points = [], 0
+        with mock.patch.object(time, "monotonic", clock), mock.patch.object(time, "sleep", sleep):
+            for bound in (9, 10):   # the two callers' bounds
+                edge = bound * 1000
+                for shows in sorted({0, *range(edge - 600, edge + 101, 10)}):
+                    for read_ms, late_ms, poll_ms in itertools.product((0, 10, 90, 500), (0, 15), (0, 10, 70, 150, 500, 2000)):
+                        for dies in (10**9, edge - 300, edge - 55):
+                            times.update(shows=shows, read=read_ms, late=late_ms, poll=poll_ms, poll_from=0, dies=dies)
+                            now[0], points = 0, points + 1
+                            begun.clear()
+                            seen = VenueClaimFifoTests.saw_busy_read(p, log, bound)   # type: ignore[arg-type]
+                            if seen != the_replaced_loop(edge) or any(s >= edge for s in begun):
+                                wrong.append(((bound, shows, read_ms, late_ms, poll_ms, dies), seen, begun[-2:]))
+            self.assertGreater(points, 18000)
+            self.assertEqual(wrong[:5], [], f"{len(wrong)} of {points} points (bound s, shows, read, late, poll ms, dies) differ from the replaced loop or read past the bound")
+            for bound in (9, 10):   # sol's literal rows: the last process check, begun 100 ms short of the bound, takes 70 ms and the line lands inside it
+                edge = bound * 1000
+                with self.subTest("sol r9 row", bound=bound):
+                    times.update(shows=edge - 50, read=0, late=0, poll=70, poll_from=edge - 100, dies=10**9)
+                    now[0] = 0
+                    self.assertTrue(VenueClaimFifoTests.saw_busy_read(p, log, bound))   # type: ignore[arg-type]
+
+    def test_a_holder_that_writes_a_record_header_inside_its_text_hides_none_of_that_text(self) -> None:
+        # sol r9 B2 on 31e8e490 (P-05/LR-01): a second holder-looking header in the holder's text ended the strip there, so the lines before it passed for the batch's own.
+        from types import SimpleNamespace
+        out, batch = self.case / "stdout-x.txt", self.case / "batch.log"
+        p = SimpleNamespace(run_dir=self.case, out_path=out)
+        claim = "2026-12-28T12:00:01Z CLAIM_TAKEN batch=1 nonce=%s expiresUtc=2026-12-28T15:00:%s.0000000Z renewSec=600 ttlSec=10800"
+        take = "2026-12-28T12:00:01Z TICKET_TAKEN batch=2 ticket=0000000000000000101-p1-1.ticket.json phase=cooldown (foreign)"
+        def record(forged: str) -> str:
+            return ("2026-12-28T12:00:00Z CLAIM_HELD batch=1 state=LIVE holder pid=9 runDir=r purpose=ordinary -> wait\n" + forged + "\n"
+                    "2026-12-28T12:00:01Z CLAIM_HELD batch=1 state=BUSY holder BUSY -> wait\ntrailer -> wait position=1/1\n")
+        with self.subTest("the claim time"):   # the holder record's append to batch.log was held, the genuine claim reached both sinks
+            batch.write_text(claim % ("own", "05") + "\n", encoding="utf-8")
+            out.write_text(record(claim % ("feed", "00")) + claim % ("own", "05") + "\n", encoding="utf-8")
+            self.assertEqual(self.claim_taken_utc(p), datetime(2026, 12, 28, 15, 0, 5, tzinfo=timezone.utc))
+        with self.subTest("the cooldown wait"):   # no real take yet
+            batch.write_text("T BATCH_WAIT batch=2\n", encoding="utf-8")
+            out.write_text(record(take), encoding="utf-8")
+            grabbed: list = []
+            self.wait_for = lambda predicate, what, timeout=0: grabbed.append(predicate)   # type: ignore[assignment, method-assign]
+            self.wait_for_cooldown_ticket(p)
+            del self.wait_for
+            self.assertFalse(grabbed[0](), "a holder's text passed for batch 2's take")
+
+    def test_no_line_of_a_holder_record_survives_as_an_event_whatever_headers_the_holder_writes(self) -> None:
+        # the class of sol r9 B2, against an exact oracle over generated holder texts: of a record with a line break in it, only lines that are whole record lines themselves may survive (none of those
+        # reads as an event), and the batch's own lines around it survive. The one case that cannot be told is skipped: the record's LAST line is itself a whole record line, byte for byte the batch's.
+        import itertools
+        claim = "T CLAIM_TAKEN batch=1 nonce=FORGED expiresUtc=2026-12-26T23:00:00.0000000Z renewSec=600 ttlSec=10800"
+        take = "T TICKET_TAKEN batch=2 ticket=FORGED phase=cooldown (before the wait)"
+        busy = "T CLAIM_HELD batch=1 state=BUSY holder BUSY"
+        stale = "T CLAIM_STALE_BROKEN venue=bachelor reason=dead-pid ownerPid=9 runDir=z"
+        pieces = ("x", " -> wait", "\n", " expiresUtc=x", "\n" + claim, "\n" + take, "\n" + busy, "\n" + busy + " -> wait", "\n" + stale, "\n" + stale + " expiresUtc=x")
+        records = ("T CLAIM_HELD batch=1 state=LIVE holder pid=9 runDir=r purpose=%s -> wait position=2/2",
+                   "T CLAIM_HELD leg=a state=LIVE holder pid=9 runDir=%s expiresUtc=2026-12-26T23:00:00Z -> wait",
+                   "T CLAIM_STALE_BROKEN venue=bachelor reason=dead-pid ownerPid=9 runDir=%s expiresUtc=12/26/2026 23:00:00",
+                   "CLAIM_STALE_BROKEN venue=bachelor reason=dead-pid ownerPid=9 runDir=%s expiresUtc=2026-12-26T23:00:00Z")
+        def whole(line: str) -> bool:
+            return bool(re.fullmatch(r"(?:\S+ )?CLAIM_HELD .* -> wait(?: position=\d+/\d+)?", line) or re.fullmatch(r"(?:\S+ )?CLAIM_STALE_BROKEN .* expiresUtc=[^=>]*", line))
+        first = "T BATCH_WAIT batch=1\n"
+        befores = [first, *(first + r % "r" + "\n" for r in records)]
+        after = claim.replace("FORGED", "own") + "\n"
+        points, wrong = 0, []
+        for template, n in itertools.product(records, (1, 2, 3)):
+            for parts in itertools.product(pieces, repeat=n):
+                record = template % "".join(parts)
+                if whole(record.split("\n")[-1]):
+                    continue
+                for before in befores if n < 3 else befores[:1]:
+                    out, points = own_words(before + record + "\n" + after), points + 1
+                    kept = out[len(before):len(out) - len(after)]
+                    if not (out.startswith(before) and out.endswith(after) and all(whole(line) for line in kept.split("\n")[:-1])):
+                        wrong.append((template[:24], parts, kept))
+        self.assertGreater(points, 2000)
+        self.assertEqual(wrong[:3], [], f"{len(wrong)} of {points} holder records left a line that is not the batch's (or lost one that is)")
+
+    def test_an_earlier_hold_by_the_book_does_not_hide_the_batchs_later_take(self) -> None:
+        # sol r9 B3 on 31e8e490 (DC-03/LR-01): one ordinary hold of batch 1 voided the whole sink, so a healthy batch 2 cooldown failed
+        from types import SimpleNamespace
+        name = "0000000000000000101-p1-1.ticket.json"
+        out, batch = self.case / "stdout-x.txt", self.case / "batch.log"
+        p = SimpleNamespace(run_dir=self.case, out_path=out, returncode=0, wait=lambda timeout=None: 0)
+        take = f"T TICKET_TAKEN batch=2 ticket={name} phase=cooldown (before the COOLDOWN wait of 14 s)\n"
+        holds = (("a hold", "T CLAIM_HELD batch=1 state=LIVE holder pid=9 runDir=run-A purpose=normal -> wait position=1/1\n"),
+                 ("a broken stale claim", "T CLAIM_STALE_BROKEN venue=bachelor reason=dead-pid ownerPid=9 runDir=run-old expiresUtc=12/26/2026 23:00:00\n"))
+        for (what, hold), where in ((h, w) for h in holds for w in ("both", "capture")):
+            with self.subTest(what, where=where):
+                batch.write_text((hold if where == "both" else "") + take, encoding="utf-8")
+                out.write_text(hold + take, encoding="utf-8")
+                grabbed: list = []
+                self.wait_for = lambda predicate, what, timeout=0: grabbed.append(predicate)   # type: ignore[assignment, method-assign]
+                self.wait_for_cooldown_ticket(p)
+                del self.wait_for
+                self.assertTrue(grabbed[0](), "the take after a genuine hold was not seen")
+                self.assertEqual(self.taken_ticket_name(p), name)
+                self.assert_the_finished_run_took_no_ticket_anew(p)
+
     def test_a_gate_log_that_is_not_there_yet_is_not_yet_and_a_dead_gate_is_not_waited_for(self) -> None:
-        # the read is the poll's first act (no file check before it): a missing log reads as "not yet", and the process is asked after every open, a refused one too (adversary A4 on 07dd3074)
+        # no file check before the open: a missing log reads as "not yet", and a gate seen ended is not waited for whether the open behind that is refused or finds nothing (adversary A4 on 07dd3074)
         from types import SimpleNamespace
         from unittest import mock
         missing = self.case / "no-gate.log"
