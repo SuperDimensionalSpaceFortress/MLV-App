@@ -765,6 +765,34 @@ TEST(DualIsoAppliedOutcome, IsolatedRunOfAForcedHqClipIsTheSameBeforeAndAfterALi
     ASSERT_TRUE(same);
 }
 
+// (adversary 6af47160 A1) A batch run meters before its first live render. A frame that gives the match nothing to work on is then
+// metered unmerged, while the export merges it with the match of the frames before it. That is so for what the clip asks for and
+// for the match by ISO that every isolated run started from before this card. Each row stands beside what the export makes.
+TEST(DualIsoAppliedOutcome, IsolatedRunOfAForcedHqClipBeforeAnyLiveRunMergesOnlyAFrameWithItsOwnMatch)
+{
+    const MemoryCalibration by_iso = { "match_by_iso", -1, 1.0, -1 };
+    ForcedHqMemoryClip exported(kMemoryAutomatic);
+    MemoryRun live[2];
+    for (const int frame : { 0, 1 })
+    {
+        live[frame] = liveMemoryRun(exported, frame, false);
+        ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), live[frame].outcome);
+    }
+    for (const MemoryCalibration & request : { kMemoryAutomatic, by_iso })
+    {
+        ForcedHqMemoryClip clip(request);
+        MemoryRun run[2];
+        for (const int frame : { 0, 1 })
+        {
+            run[frame] = isolatedMemoryRun(clip, frame);
+            printMemoryRun(request.name, "before_any_live", frame, clip, run[frame], live[frame]);
+        }
+        const bool asked = request.autoCorrection == kMemoryAutomatic.autoCorrection;
+        ASSERT_EQ(static_cast<int>(asked ? LLRP_DUAL_ISO_OUTCOME_APPLIED : LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED), run[0].outcome);
+        ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED), run[1].outcome);
+    }
+}
+
 // The row pattern that the scaled playback path detects ahead of its first render is a detection too, not a request.
 TEST(DualIsoAppliedOutcome, IsolatedRunOfAForcedHqClipIgnoresADetectedRowPattern)
 {
