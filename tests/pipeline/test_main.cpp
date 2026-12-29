@@ -261,6 +261,17 @@ static bool test_matches_filter(const minitest::TestCase & test,
                         });
 }
 
+static void keep_in_registry(const ParsedTestFilter & filter)
+{
+    std::vector<minitest::TestCase> selected;
+    for (const minitest::TestCase & test : minitest::registry()) {
+        if (test_matches_filter(test, filter)) {
+            selected.push_back(test);
+        }
+    }
+    minitest::registry() = selected;
+}
+
 static bool apply_complex_filter_to_registry(const std::string & value)
 {
     const ParsedTestFilter filter = parse_test_filter(value);
@@ -269,18 +280,11 @@ static bool apply_complex_filter_to_registry(const std::string & value)
     if (!needs_registry_filter) {
         return false;
     }
-
-    std::vector<minitest::TestCase> selected;
-    for (const minitest::TestCase & test : minitest::registry()) {
-        if (test_matches_filter(test, filter)) {
-            selected.push_back(test);
-        }
-    }
-    minitest::registry() = selected;
+    keep_in_registry(filter);
     return true;
 }
 
-static int run_all_with_playback_path_reset()
+static int run_all_with_playback_path_reset(int * selected)
 {
     int failed = 0;
     for (const minitest::TestCase & test : minitest::registry()) {
@@ -307,6 +311,7 @@ static int run_all_with_playback_path_reset()
             }
         }
 
+        *selected += 1;
         ScopedPlaybackPathTestState::resetProcessStateForTest();
         try {
             test.fn();
@@ -338,8 +343,21 @@ static int run_all_with_playback_path_reset()
     return failed;
 }
 
+// RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: test_batch_runner_cli.cpp starts this executable as the export's "ffmpeg". The exit
+// code when this process is such a child (the mark of the test that started it, and the whole argument list of such a call),
+// else -1.
+int renderFailureEncoderStandIn(int argc, char ** argv);
+// The only tests this run may execute, when the test that started it says so in that mark, else "".
+std::string renderFailureFilterFromTheParentTest();
+// The exit code of such a narrowed run when its tests pass: it never ends with 0, so only the parent test takes it for a pass.
+extern const int renderFailureNarrowedRunPassed;
+
 int main(int argc, char ** argv)
 {
+    const int encoderStandInExit = renderFailureEncoderStandIn(argc, argv);
+    if (encoderStandInExit >= 0) {
+        return encoderStandInExit;
+    }
     test_runtime::force_single_threaded_pipeline();
     mlvapp_force_singlethread_init();
     test_runtime::prefer_desktop_opengl_on_windows();
@@ -398,6 +416,12 @@ int main(int argc, char ** argv)
         }
     }
 
+    const std::string parent_filter = renderFailureFilterFromTheParentTest();
+    if (!parent_filter.empty()) {
+        keep_in_registry(parse_test_filter(parent_filter));
+        std::cout << "[NARROWED] by the test that started this run: " << parent_filter << "\n";
+    }
+
     if (!test_filter.empty() && !apply_complex_filter_to_registry(test_filter)) {
         minitest::set_filter(test_filter);
     }
@@ -425,8 +449,14 @@ int main(int argc, char ** argv)
         return 4;
     }
 
-    const int failed = run_all_with_playback_path_reset();
+    int selected = 0;
+    const int failed = run_all_with_playback_path_reset(&selected);
     stage_timing_csv_sink_close();
+
+    if (!parent_filter.empty() && selected == 0) {
+        std::cerr << "[ERROR] The narrowed run selected no test\n";
+        return 6;
+    }
 
     if (!hash_output_path.empty()) {
         std::string error_message;
@@ -444,5 +474,8 @@ int main(int argc, char ** argv)
         }
     }
 
-    return failed == 0 ? 0 : 1;
+    if (failed != 0) {
+        return 1;
+    }
+    return parent_filter.empty() ? 0 : renderFailureNarrowedRunPassed;
 }

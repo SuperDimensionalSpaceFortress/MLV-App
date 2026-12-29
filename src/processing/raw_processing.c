@@ -5834,17 +5834,14 @@ void processingSetBlackAndWhiteLevel(processingObject_t * processing,
                                       float mlvBlackLevel, int mlvWhiteLevel, int mlvBitDepth )
 {
     /* Convert levels to 16bit */
-    int bits_shift = 16 - mlvBitDepth;
     if( mlvBlackLevel >= 0 )
     {
-        if(mlvBlackLevel) processing->black_level = mlvBlackLevel * pow( 2, bits_shift );
+        if(mlvBlackLevel) processing->black_level = (float)processingScaledBlackLevel( mlvBlackLevel, mlvBitDepth );
         else processing->black_level = 0;
     }
     if( mlvWhiteLevel >= 0 )
     {
-        processing->white_level = mlvWhiteLevel << bits_shift;
-        /* Lowering white level a bit avoids pink grain in highlihgt reconstruction */
-        processing->white_level = (int)((double)(mlvWhiteLevel << bits_shift) * 0.993);
+        processing->white_level = processingScaledWhiteLevel( mlvWhiteLevel, mlvBitDepth );
     }
 
     /* How much it needs to be stretched (preserve float subtraction for bit-exact golden parity) */

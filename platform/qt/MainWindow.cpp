@@ -21,6 +21,7 @@
 #include "ExportReceiptClone.h"
 #include "LookAssistLifecyclePolicy.h"
 #include <QScopedValueRollback>
+#include <QScopeGuard>
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/LookAssistRecoveryModel.h"
 #include "../../src/batch/RawLevelsValidator.h"
@@ -126,6 +127,7 @@ extern "C" {
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <unistd.h>
 #include <math.h>
 #include <sys/stat.h>
@@ -2376,6 +2378,14 @@ static QString mlvAppUpdateReleasesUrl()
     return QStringLiteral("https://api.github.com/repos/ilia3101/MLV-App/releases");
 }
 
+// The day is the one on which the answer arrived: a dialog can hold its result back past midnight.
+static void recordUpdateCheck( const QDate &day )
+{
+    auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
+    if( StartupUpdateCheck::recordsDay( day, set.value( "lastUpdateCheck" ).toString(), QDate::currentDate() ) )
+        set.setValue( "lastUpdateCheck", day.toString() );
+}
+
 #define FACTOR_DS       22.5
 #define FACTOR_LS       11.2
 #define FACTOR_LIGHTEN  0.6
@@ -3207,7 +3217,8 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     QString date = set.value( "lastUpdateCheck", QString( "" ) ).toString();
     if( ui->actionAutoCheckForUpdates->isChecked() && date != QDate::currentDate().toString() )
     {
-        QTimer::singleShot( 1000, this, SLOT( updateCheck() ) );
+        m_startupCheck.schedule();
+        armStartupUpdateCheck();
     }
 
     //Temp invisible
@@ -3238,6 +3249,11 @@ MainWindow::~MainWindow()
     // HFR-NATIVE-M16-1457-GUI-PRESENT-CADENCE-1 r2: join the due wake's wait thread and drop its window and native
     // filter first, while every object its callback touches is still alive
     m_playbackDueWake.reset();
+    if( m_pUpdateChecker )
+    {
+        m_pUpdateChecker->cancel();
+        m_pUpdateChecker = nullptr;
+    }
     // LOOK-ASSIST-DYNAMIC-1: stop and join the dynamic Look Assist sampler before tearing down MainWindow/receipts.
     m_dynamicLookAssistSampler.stopAndJoin();
     m_sessionThumbnailLookAssistWorker.shutdown();
@@ -3672,6 +3688,7 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
     const bool hadPendingAdvance = m_playbackFrameAdvancePending;
     m_playbackFrameAdvancePending = false;
     if( !m_exportQueue.empty() ) return;
+    applyPendingDualIsoPattern();   // a render that ended with no frame presented
 
     //Time measurement
     QElapsedTimer nowTime = mlvappMonotonicNow();
@@ -4320,6 +4337,9 @@ void MainWindow::openMlvSet( QStringList list )
 //App shall close -> hammer method, we shot on the main class... for making the app close and killing everything in background
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    // The stop of an audio clip below runs the event loop: no prompt that comes by itself opens over the close.
+    const ClosingHold closing( m_closing, *event );
+
     // Close frees the clip, and that waits on the analysis's barrier borrower. A window-system close stays queued through
     // the pump, but qApp->quit() sends this event directly (Qt 6), so the event is held here on either path.
     if( m_lookAssistPump.sessionOpen() )
@@ -5549,6 +5569,7 @@ bool MainWindow::freeActiveMlvObjectAfterLifecycleBarrier( const char *reason )
     // PLAYBACK-STARTUP-WAIT-S1-WARM-RECON-DETERMINISM-1 r3 (U-02): the barrier above does not count a queued recon warm
     if( m_pRenderThread ) m_pRenderThread->detachClipBeforeFree();
     m_dynamicLookAssistSampler.cancel();
+    releaseDynamicAutoCalibrationWaitProgress();
     clearDynamicPendingTrim();
     m_dynamicGpuConfigCache.clear();
 
@@ -9809,6 +9830,8 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     std::vector<uint16_t> guiFrame( (size_t)width * (size_t)height * 3u );
     const QString guiRawBefore = ReceiptApplier::rawFingerprint( m_pMlvObject );
     getMlvProcessedFrame16( m_pMlvObject, frameIndex, guiFrame.data(), cores );
+    /* RENDER-DEBAYER-FAILURE-BLACK-FRAME-1 (adversary 8ce50938 A4): two failed renders are equal black frames, not parity. */
+    bool renderFailed = mlvLastFrameRenderFailed() != 0;
     const bool guiDecoded = !mlvLastRenderDecodeFailed()
         && ReceiptApplier::matchesDarkFrame( guiReceipt, m_pMlvObject );
     const QString guiRaw = ReceiptApplier::rawFingerprint( m_pMlvObject );
@@ -9842,6 +9865,7 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     const bool sameGeometry = (int)getMlvWidth( video ) == width && (int)getMlvHeight( video ) == height;
     const QString headlessRawBefore = ReceiptApplier::rawFingerprint( video );
     if( sameGeometry ) getMlvProcessedFrame16( video, frameIndex, headlessFrame.data(), cores );
+    if( sameGeometry && mlvLastFrameRenderFailed() ) renderFailed = true;
     const bool headlessDecoded = sameGeometry && !mlvLastRenderDecodeFailed()
         && ReceiptApplier::matchesDarkFrame( headlessReceipt, video );
     const QString headlessRaw = ReceiptApplier::rawFingerprint( video );
@@ -9874,7 +9898,8 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     // A pair of entirely black buffers cannot establish a successful decode.
     bool pass = ( !evidenceMode || ( !guiSource.isEmpty() && guiSource == headlessSource
                          && !guiGradation.isEmpty() && guiGradation == headlessGradation ) )
-                   && guiDecoded && headlessDecoded && sameGeometry && hasSignal && mismatched == 0 && grade.unsupported.isEmpty();
+                   && guiDecoded && headlessDecoded && sameGeometry && hasSignal && mismatched == 0 && grade.unsupported.isEmpty()
+                   && !renderFailed;
 
     QJsonObject report;
     report.insert( QStringLiteral("schema"), QStringLiteral("mlvapp.receipt-parity/1") );
@@ -9911,14 +9936,18 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
             ReceiptApplier::ScopedDynamicExportOverride overrideGrade( true, m_pProcessingObject );
             resetMlvCachedFrame( m_pMlvObject );
             getMlvProcessedFrame16( m_pMlvObject, frameIndex, guiFrame.data(), cores );
+            if( mlvLastFrameRenderFailed() ) renderFailed = true;
             exportDecoded = !mlvLastRenderDecodeFailed();
         }
         report.insert( QStringLiteral("dynamicExport"), dynamicExport );
         const QString exportDigest = exportDecoded
             ? ReceiptApplier::frameDigest( guiFrame.data(), guiFrame.size() ) : QString();
-        pass = pass && exportDecoded && !exportDigest.isEmpty();
+        pass = pass && exportDecoded && !exportDigest.isEmpty() && !renderFailed;
         report.insert( QStringLiteral("exportRgbSha256"), exportDigest );
     }
+    /* After the last render, so that a failure in any of the three is reported, and once. */
+    if( renderFailed ) err << "[PARITY] ERROR: frame " << frameIndex << " could not be rendered (out of memory?)\n";
+    report.insert( QStringLiteral("renderFailed"), renderFailed );
     report.insert( QStringLiteral("guiRawBefore"), guiRawBefore );
     report.insert( QStringLiteral("headlessRawBefore"), headlessRawBefore );
     report.insert( QStringLiteral("guiRaw"), guiRaw );
@@ -11854,6 +11883,14 @@ look_assist_lifecycle::LookTarget MainWindow::automatedLookTarget() const
              receipt->lookAssistDynamic() };
 }
 
+// The mode of the active receipt, also while its clip is being opened. Steps that a repair for Dynamic changed ask it: with Dynamic
+// off they do what they did before.
+bool MainWindow::activeLookIsDynamic() const
+{
+    auto *receipt = SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 ? ACTIVE_RECEIPT : nullptr;
+    return receipt && receipt->lookAssistEnabled() && receipt->lookAssistDynamic() && !export_receipt::isLookAssistDisabledByEnv();
+}
+
 QElapsedTimer MainWindow::currentLookTimer() const
 {
     if( !m_automatedLookWaitTimer.isValid() && m_startupLookWaitTimer.isValid()
@@ -11862,20 +11899,38 @@ QElapsedTimer MainWindow::currentLookTimer() const
     return m_automatedLookWaitTimer;
 }
 
-bool MainWindow::hasMeasuredLookCurve( const lookassist::LookAssistKeyframeCurve &curve ) const
+bool MainWindow::hasMeasuredLookCurve( const lookassist::LookAssistKeyframeCurve &curve )
 {
-    if( !m_pMlvObject ) return false;
+    return measuredLookCurveGrade( curve ) == look_assist_lifecycle::SampledGrade::Same;
+}
+
+// Whether the grade on screen is the one this curve was measured on. Unknown for a curve this visit did not measure.
+look_assist_lifecycle::SampledGrade MainWindow::measuredLookCurveGrade( const lookassist::LookAssistKeyframeCurve &curve )
+{
+    using look_assist_lifecycle::SampledGrade;
+    if( !m_pMlvObject || !ACTIVE_RECEIPT ) return SampledGrade::Unknown;
     const int frames = static_cast<int>( getMlvFrames( m_pMlvObject ) );
-    if( frames < 2 ) return false;
+    if( frames < 2 ) return SampledGrade::Unknown;
     const auto cut = playback_frame_range::engineCutRangeForPlay(
         ui->spinBoxCutIn->value(), ui->spinBoxCutOut->value(), frames,
         !f3CutRangeRepairDisabledByEnvironment() );
-    return m_completedLookSample.matches( automatedLookTarget(), m_dynamicLookAssistSampler.generation(),
-                                          curve, frames, cut.cutIn - 1, cut.cutOut - 1,
-                                          m_nextClipAdmission.pending() );
+    if( !m_completedLookSample.matches( automatedLookTarget(), m_dynamicLookAssistSampler.generation(),
+                                        curve, frames, cut.cutIn - 1, cut.cutOut - 1,
+                                        m_nextClipAdmission.pending() ) ) return SampledGrade::Unknown;
+    // The RAW controls can be edited after the delivery, which moves neither the keys nor the sampler's generation.
+    llrawproc_runtime_state_t calibration{};
+    const QByteArray live = look_assist_lifecycle::sampledGrade(
+        dynamicSamplingGrade( &calibration ), curve.keyframes.size(), ui->horizontalSliderExposure->value(),
+        ui->horizontalSliderTemperature->value(), ui->horizontalSliderTint->value() );
+    ReceiptSettings controls = *ACTIVE_RECEIPT;
+    captureReceiptControls( &controls );
+    return look_assist_lifecycle::compareSampledGrade( m_completedLookSample.grade, live,
+        look_assist_lifecycle::dualIsoAutoCalibrationPending(
+            controls.rawFixesEnabled(), controls.dualIso(), calibration.diso_auto_correction,
+            calibration.diso_ev_correction, calibration.diso_black_delta ) );
 }
 
-bool MainWindow::canReuseLookCurve( const lookassist::LookAssistKeyframeCurve &curve ) const
+bool MainWindow::canReuseLookCurve( const lookassist::LookAssistKeyframeCurve &curve )
 {
     // A saved grade is still valid for ordinary editing and export. Only an
     // automated start needs proof of complete readings for this clip visit.
@@ -11921,15 +11976,16 @@ look_assist_lifecycle::AutomatedLook MainWindow::automatedLookState()
     look.busy = m_lookAssistPump.sessionOpen()
         || ( m_cutInLookPending && m_cutInLookPending == m_lookAssistDeferredGeneration )
         || m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0
-        || m_lookAssistFallbackRetryInProgress
-        || m_dynamicLookAssistSampler.isSamplingInFlight();
+        || m_lookAssistFallbackRetryInProgress;
     look.needsCurve = receipt->lookAssistDynamic() && getMlvFrames( m_pMlvObject ) > 1;
     look.safetyFallback = m_lookAssistSafetyFallbackReceipts.contains( receipt );
     look.curveApplied = m_activeDynamicLookReceipt == receipt
         && hasMeasuredLookCurve( m_activeDynamicLookCurve )
         && m_activeDynamicLookCurve.serialize() == lookassist::canonicalizeLookAssistKeyframes( receipt->lookAssistKeyframes() );
-    look.failed = look.needsCurve && !look.safetyFallback && m_failedAutomatedLookGeneration != 0
-        && m_failedAutomatedLookGeneration == m_dynamicLookAssistSampler.generation();
+    look.gradeChanged = !look.curveApplied && m_activeDynamicLookReceipt == receipt
+        && measuredLookCurveGrade( m_activeDynamicLookCurve ) == look_assist_lifecycle::SampledGrade::Changed;
+    look.setDynamicWork( m_dynamicLookAssistSampler.isSamplingInFlight(), isDynamicAutoCalibrationWaitActive(),
+                         m_failedAutomatedLookGeneration, m_dynamicLookAssistSampler.generation() );
     return look;
 }
 
@@ -13686,7 +13742,7 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
     if( !options.windowScreenshotOutputPath.isEmpty() )
     {
         ui->statusBar->show();
-        if( m_pFpsStatus )
+        if( m_pFpsStatus && statusBar()->currentMessage().isEmpty() )
         {
             m_pFpsStatus->show();
             m_pFpsStatus->update();
@@ -16622,7 +16678,7 @@ void MainWindow::initGui( void )
 
     //Phase 4E: Set up playback-quality status indicator. Tooltip-described
     //and toggleable via the Playback menu.
-    m_pPlaybackQualityIndicator = new QLabel( statusBar() );
+    m_pPlaybackQualityIndicator = new PlaybackQualityStatusLabel( statusBar() );
     m_pPlaybackQualityIndicator->setMaximumWidth( 360 );
     m_pPlaybackQualityIndicator->setMinimumWidth( 160 );
     m_pPlaybackQualityIndicator->setText( tr( "Playback: Smooth" ) );
@@ -17588,6 +17644,7 @@ void MainWindow::startExportPipe(QString fileName)
 
         export_process::StreamingPipeline stabPipeline;
         bool stabWriteFailed = false;
+        qint64 stabRenderFailedFrame = -1; //RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: 0-based, -1 = every render worked
         if( !stabPipeline.start( stabStages ) )
         {
             QMessageBox::critical( this, tr( "File export failed" ), tr( "Could not export with ffmpeg." ) );
@@ -17641,8 +17698,10 @@ void MainWindow::startExportPipe(QString fileName)
                         ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                             stabDynamicActive, m_pProcessingObject );
                         getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                        if( mlvLastFrameRenderFailed() ) stabRenderFailedFrame = i;
                     }
                     m_pRenderThread->unlock();
+                    if( stabRenderFailedFrame >= 0 ) { stabWriteFailed = true; break; }
 
                     avir_scale_thread_pool scaling_pool;
                     avir::CImageResizerVars vars; vars.ThreadPool = &scaling_pool;
@@ -17675,8 +17734,10 @@ void MainWindow::startExportPipe(QString fileName)
                         ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                             stabDynamicActive, m_pProcessingObject );
                         getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                        if( mlvLastFrameRenderFailed() ) stabRenderFailedFrame = i;
                     }
                     m_pRenderThread->unlock();
+                    if( stabRenderFailedFrame >= 0 ) { stabWriteFailed = true; break; }
 
                     //Write to pipe
                     if( !stabPipeline.writeAll(
@@ -17713,10 +17774,14 @@ void MainWindow::startExportPipe(QString fileName)
             if( !stabFinished && !m_exportAbortPressed )
             {
                 staberr = true;
+                if( stabRenderFailedFrame >= 0 ) m_exportRenderFailed = true;
                 QMessageBox::critical(
                     this, tr( "File export failed" ),
-                    tr( "FFmpeg closed unexpectedly during stabilization.\n\nFile %1 was not exported completely.\n\nFFmpeg diagnostics:\n%2" )
-                        .arg( fileName, stabPipeline.diagnostics().trimmed() ) );
+                    stabRenderFailedFrame >= 0
+                        ? tr( "Frame %1 could not be rendered (out of memory?). File %2 was not exported completely." )
+                              .arg( QString::number( stabRenderFailedFrame + 1 ), fileName )
+                        : tr( "FFmpeg closed unexpectedly during stabilization.\n\nFile %1 was not exported completely.\n\nFFmpeg diagnostics:\n%2" )
+                              .arg( fileName, stabPipeline.diagnostics().trimmed() ) );
             }
             free( imgBufferScaled );
             free( imgBuffer );
@@ -18215,6 +18280,7 @@ void MainWindow::startExportPipe(QString fileName)
         exportStages << finalInvocation;
         bool processStarted = false;
         bool streamWriteFailed = false;
+        qint64 streamRenderFailedFrame = -1; //RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: 0-based, -1 = every render worked
         processStarted = exportPipeline.start( exportStages );
         if( !processStarted )
         {
@@ -18274,8 +18340,10 @@ void MainWindow::startExportPipe(QString fileName)
                         ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                             pipeDynamicActive, m_pProcessingObject );
                         getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                        if( mlvLastFrameRenderFailed() ) streamRenderFailedFrame = i;
                     }
                     m_pRenderThread->unlock();
+                    if( streamRenderFailedFrame >= 0 ) { streamWriteFailed = true; break; }
 
                     avir_scale_thread_pool scaling_pool;
                     avir::CImageResizerVars vars; vars.ThreadPool = &scaling_pool;
@@ -18305,8 +18373,10 @@ void MainWindow::startExportPipe(QString fileName)
                         ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                             pipeDynamicActive, m_pProcessingObject );
                         getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                        if( mlvLastFrameRenderFailed() ) streamRenderFailedFrame = i;
                     }
                     m_pRenderThread->unlock();
+                    if( streamRenderFailedFrame >= 0 ) { streamWriteFailed = true; break; }
 
                     //Write to pipe
                     if( !writeFrame( imgBuffer, frameSize ) ) streamWriteFailed = true;
@@ -18359,14 +18429,18 @@ void MainWindow::startExportPipe(QString fileName)
             if( !processFinished && !m_exportAbortPressed )
             {
                 const QString diagnostics = exportPipeline.diagnostics().trimmed();
+                if( streamRenderFailedFrame >= 0 ) m_exportRenderFailed = true;
                 QMessageBox::critical(
                     this,
                     tr( "File export failed" ),
-                    tr( "FFmpeg closed unexpectedly during export.\n\nFile %1 was not exported completely.%2" )
-                        .arg( fileName,
-                              diagnostics.isEmpty()
-                                  ? QString()
-                                  : tr( "\n\nFFmpeg diagnostics:\n%1" ).arg( diagnostics ) ) );
+                    streamRenderFailedFrame >= 0
+                        ? tr( "Frame %1 could not be rendered (out of memory?). File %2 was not exported completely." )
+                              .arg( QString::number( streamRenderFailedFrame + 1 ), fileName )
+                        : tr( "FFmpeg closed unexpectedly during export.\n\nFile %1 was not exported completely.%2" )
+                              .arg( fileName,
+                                    diagnostics.isEmpty()
+                                        ? QString()
+                                        : tr( "\n\nFFmpeg diagnostics:\n%1" ).arg( diagnostics ) ) );
             }
             free( imgBufferScaled );
             free( imgBuffer );
@@ -18812,6 +18886,7 @@ void MainWindow::startExportAVFoundation(QString fileName)
                m_exportQueue.first()->lookAssistKeyframes(), &avfDynamicCurve )
         && avfDynamicCurve.isDynamic();
     ReceiptApplier::DynamicLookAssistFrameState avfDynamicState;
+    qint64 avfRenderFailedFrame = -1; //RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: 0-based, -1 = every render worked
 
     //Encoder frames
     for( uint64_t frame = ( m_exportQueue.first()->cutIn() - 1 ); frame < m_exportQueue.first()->cutOut(); frame++ )
@@ -18828,7 +18903,9 @@ void MainWindow::startExportAVFoundation(QString fileName)
                 ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                     avfDynamicActive, m_pProcessingObject );
                 getMlvProcessedFrame8( m_pMlvObject, frame, m_pRawImage, QThread::idealThreadCount() );
+                if( mlvLastFrameRenderFailed() ) avfRenderFailedFrame = static_cast<qint64>( frame );
             }
+            if( avfRenderFailedFrame >= 0 ) break;
             if( scaled )
             {
                 avir_scale_thread_pool scaling_pool;
@@ -18855,7 +18932,9 @@ void MainWindow::startExportAVFoundation(QString fileName)
                 ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                     avfDynamicActive, m_pProcessingObject );
                 getMlvProcessedFrame16( m_pMlvObject, frame, imgBuffer, QThread::idealThreadCount() );
+                if( mlvLastFrameRenderFailed() ) avfRenderFailedFrame = static_cast<qint64>( frame );
             }
+            if( avfRenderFailedFrame >= 0 ) break;
             if( scaled )
             {
                 avir_scale_thread_pool scaling_pool;
@@ -18895,9 +18974,16 @@ void MainWindow::startExportAVFoundation(QString fileName)
     free( imgBuffer );
     endWritingVideoFile(encoder);
     freeAVEncoder(encoder);
+    if( avfRenderFailedFrame >= 0 )
+    {
+        m_exportRenderFailed = true;
+        QMessageBox::critical( this, tr( "File export failed" ),
+                               tr( "Frame %1 could not be rendered (out of memory?). File %2 was not exported completely." )
+                                   .arg( QString::number( avfRenderFailedFrame + 1 ), fileName ) );
+    }
 
     //Audio
-    if( m_audioExportEnabled && doesMlvHaveAudio( m_pMlvObject ) && !m_exportAbortPressed )
+    if( m_audioExportEnabled && doesMlvHaveAudio( m_pMlvObject ) && !m_exportAbortPressed && avfRenderFailedFrame < 0 )
     {
         QString wavFileName = QString( "%1.wav" ).arg( fileName.left( fileName.lastIndexOf( "." ) ) );
         writeMlvAudioToWaveCut( m_pMlvObject, wavFileName.toUtf8().data(), m_exportQueue.first()->cutIn(), m_exportQueue.first()->cutOut() );
@@ -18981,7 +19067,8 @@ ClipInformation *MainWindow::addFileToSession(QString fileName)
 
     //Update App
     listViewSessionUpdate();
-    qApp->processEvents();
+    // Held here and not by the callers: a FileOpen event imports without m_inOpeningProcess, and a nested import clears it.
+    pumpInsideWork( m_workPumping, []() { qApp->processEvents(); } );
     return clipInfo;
 }
 
@@ -19210,7 +19297,8 @@ void MainWindow::saveSession(QString fileName)
         xmlWriter.writeAttribute( "file", GET_CLIP(i)->getPath() );
         xmlWriter.writeAttribute( "relative", QDir( QFileInfo( fileName ).path() ).relativeFilePath( GET_CLIP(i)->getPath() ) );
         xmlWriter.writeAttribute( "mark", QString( "%1" ).arg( GET_RECEIPT(i)->mark() ) );
-        writeXmlElementsToFile( &xmlWriter, GET_RECEIPT(i) );
+        ReceiptSettings saved = look_assist_lifecycle::sessionReceipt( *GET_RECEIPT(i), rawlevels::levelsOwnership( GET_RECEIPT(i) ) );
+        writeXmlElementsToFile( &xmlWriter, &saved );
         xmlWriter.writeEndElement();
     }
     xmlWriter.writeEndElement();
@@ -20306,6 +20394,7 @@ void MainWindow::deleteSession()
     ui->checkBoxLookAssistEnable->setChecked( false );
     ui->checkBoxLookAssistEnable->setEnabled( false );
     m_dynamicLookAssistSampler.cancel();
+    releaseDynamicAutoCalibrationWaitProgress();
     m_activeDynamicLookCurve.keyframes.clear();
     m_activeDynamicLookReceipt = nullptr;
     ui->checkBoxLookAssistDynamic->setChecked( false );
@@ -20624,6 +20713,7 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
         m_pMlvObject->llrawproc->diso_ev_correction = 1;
         m_pMlvObject->llrawproc->diso_black_delta = -1;
     }
+    m_pendingDualIsoPattern = -1;   // an edit of the receipt shown before is not one of this receipt
 
     if( dualIsoWarmupInstrumentationEnabled() )
     {
@@ -20870,6 +20960,7 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
             ui->checkBoxLookAssistDynamic->setChecked( receipt->lookAssistDynamic() );
         }
         m_dynamicLookAssistSampler.cancel();
+        releaseDynamicAutoCalibrationWaitProgress();
         refreshActiveDynamicLookCurveFromReceipt( receipt );
         // r18 (adversary r17 dc21c1c9 A1): the selector now shows this receipt's switch. A relabel inside the work above (a nested
         // open in a dialog's pump) read the old selector at the same count, so this write is a regrade too.
@@ -21325,8 +21416,8 @@ void MainWindow::captureLookAssistBaseline( ReceiptSettings *receipt )
         receipt->setLookAssistBaselineRawWhite( -1 );
 
     receipt->setLookAssistBaselineChromaSmooth( toolButtonChromaSmoothCurrentIndex() );
-    receipt->setLookAssistBaselineValid( true );
     receipt->setLookAssistGradeLanded( false );
+    look_assist_lifecycle::baselineCaptured( *receipt );
 }
 
 void MainWindow::restoreLookAssistBaseline( ReceiptSettings *receipt )
@@ -21487,6 +21578,7 @@ void MainWindow::drainLookAssistWorkers( const char *reason )
     {
         m_lookAssistApplied.clearIf( canceledTarget );
         m_lookAssistAsyncTarget = nullptr;
+        clearLookAssistProgressIfUnowned();
         ReceiptSettings *const activeReceipt =
             ( m_fileLoaded && SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 ) ? ACTIVE_RECEIPT : nullptr;
         if( activeReceipt != nullptr
@@ -21557,6 +21649,7 @@ void MainWindow::invalidateLookAssistAsyncOnDisable( ReceiptSettings *receipt, c
         return;
     const int generation = ++m_lookAssistAsyncGeneration;
     m_lookAssistAsyncTarget = nullptr;
+    clearLookAssistProgressIfUnowned();
     ++m_lookAssistDeferredGeneration;
     clearLookAssistPendingAfterPlay();
     // Adversary r15 (2b8e79d8) A1: the invalidated worker may take its pre-render early-out, which queues nothing, so no
@@ -21588,6 +21681,7 @@ void MainWindow::invalidateLookAssistAsyncOnManualEdit( const char *control )
     m_lookAssistAsyncTarget = nullptr;
     m_lookAssistApplied.clearIf( ACTIVE_RECEIPT );
     m_lookAssistAnalysisCache.invalidateReceipt( ACTIVE_RECEIPT );
+    clearLookAssistProgressIfUnowned();
     logInteractionEvent( QStringLiteral("look_assist.async_invalidated"),
                          QStringLiteral("reason=manual_edit_%1 generation=%2")
                              .arg( QString::fromLatin1( control ) )
@@ -21778,6 +21872,16 @@ lookassist::LookAssistAnalysisCacheKey MainWindow::buildLookAssistAnalysisCacheK
     return key;
 }
 
+QString MainWindow::lookAssistSliderState() const
+{
+    return look_assist_lifecycle::gradeControls(
+        ui->horizontalSliderExposure->value(), ui->horizontalSliderContrast->value(),
+        ui->horizontalSliderPivot->value(), ui->horizontalSliderTemperature->value(),
+        ui->horizontalSliderTint->value(), ui->horizontalSliderVibrance->value(),
+        ui->horizontalSliderShadows->value(), ui->horizontalSliderHighlights->value(),
+        toolButtonChromaSmoothCurrentIndex() );
+}
+
 static void copyLookAssistControls( lookassist::LookAssistAnalysisCacheEntry &entry, ReceiptSettings *receipt )
 {
     entry.exposure = receipt->exposure();
@@ -21805,8 +21909,11 @@ static bool privateLookNeedsExternalDarkFrame( mlvObject_t *video )
 void MainWindow::storeLookAssistAnalysisCache( ReceiptSettings *receipt, int requestedFrame, int representativeFrame, bool safetyFallback, int baseTemp, int baseTint )
 {
     if( !receipt || m_exportInProgress || s_lookAssistMasterScenePass ) return;
+    // Of the grade on screen, also when it may not be stored.
+    m_lookAssistDependsOnDynamic.insert( receipt, m_lastLookAssistDependsOnDynamic ? lookAssistSliderState() : QString() );
     if( privateLookNeedsExternalDarkFrame( m_pMlvObject ) ) return;
     lookassist::LookAssistAnalysisCacheEntry entry;
+    entry.dependsOnDynamic = m_lastLookAssistDependsOnDynamic;
     entry.key = buildLookAssistAnalysisCacheKey( receipt, requestedFrame );
     entry.representativeFrame = representativeFrame;
     entry.safetyFallback = safetyFallback;
@@ -21841,6 +21948,40 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
     logInteractionEvent( QStringLiteral("look_assist.cache.hit"), QStringLiteral("frame=%1").arg( analysisFrame ) );
     applyLookAssistEntry( receipt, analysisFrame, cached );
     return true;
+}
+
+// The curve of the private solve proves the look for the grade that this solve has just put on screen, and for no other. While the
+// Dual ISO match on screen is pending or not on the controls yet there is no such grade: the sampler then waits and measures.
+void MainWindow::bindPrivateLookToGradeOnScreen()
+{
+    // The credit is for the match of that moment. One read answers whether it is still that one, and gives the grade.
+    DynamicLookAssistSampler::RawRead raw;
+    if( !raw.takeUnchanged( m_pMlvObject, m_privateLookRawState ) ) return;
+    const DynamicLookAssistSampler::RawRead::Use use( raw );
+    ReceiptSettings shown = *ACTIVE_RECEIPT;
+    captureReceiptControls( &shown );
+    llrawproc_runtime_state_t cal{};
+    const QByteArray grade = dynamicSamplingGrade( &cal );
+    if( grade.isEmpty() ) return;
+    if( !look_assist_lifecycle::dualIsoAutoCalibrationSettledForSampling(
+            shown.rawFixesEnabled(), shown.dualIso(),
+            cal.diso_pattern, cal.diso_auto_correction, cal.diso_ev_correction, cal.diso_black_delta,
+            shown.dualIsoAutoCorrected() != 0, shown.dualIsoPattern(),
+            cal.diso_pattern < 0 ? dualIsoUiPatternIndexFromCorePattern( cal.diso_pattern ) : -1,
+            ui->DualIsoPatternComboBox->currentIndex(),
+            ui->horizontalSliderDualIsoEvCorrection->value(),
+            look_assist_lifecycle::dualIsoEvSliderValueFromCore(
+                cal.diso_ev_correction,
+                ui->horizontalSliderDualIsoEvCorrection->minimum(),
+                ui->horizontalSliderDualIsoEvCorrection->maximum() ),
+            ui->horizontalSliderDualIsoBlackDelta->value(),
+            qBound( ui->horizontalSliderDualIsoBlackDelta->minimum(), cal.diso_black_delta,
+                    ui->horizontalSliderDualIsoBlackDelta->maximum() ) ) ) return;
+    LookAssistKeyframeCurve curve;
+    if( !LookAssistKeyframeCurve::parse( m_completedLookSample.keys, &curve ) ) return;
+    m_completedLookSample.grade = look_assist_lifecycle::sampledGrade(
+        grade, curve.keyframes.size(), ui->horizontalSliderExposure->value(),
+        ui->horizontalSliderTemperature->value(), ui->horizontalSliderTint->value() );
 }
 
 void MainWindow::applyLookAssistEntry( ReceiptSettings *receipt, int analysisFrame,
@@ -21947,6 +22088,7 @@ void MainWindow::applyLookAssistEntry( ReceiptSettings *receipt, int analysisFra
     m_lastLookAssistWbBounds = cached.wbBounds;
     m_lastLookAssistSafetyFallback = cached.safetyFallback;
     m_lastLookAssistColorCastWarning = cached.warning;
+    m_lookAssistDependsOnDynamic.insert( receipt, cached.dependsOnDynamic ? lookAssistSliderState() : QString() );
 
     const LookAssistFlavor flavor = currentLookAssistFlavor();
     if( cached.safetyFallback )
@@ -21967,6 +22109,7 @@ void MainWindow::applyLookAssistEntry( ReceiptSettings *receipt, int analysisFra
     m_lastSliderTemperatureValue = ui->horizontalSliderTemperature->value();
     m_lastSliderTintValue = ui->horizontalSliderTint->value();
 
+    if( std::exchange( m_privateLookMeasuredAsOnScreen, false ) ) bindPrivateLookToGradeOnScreen();
     bool dynamicSamplingStartedAsync = false;
     if( !cached.safetyFallback && receipt->lookAssistEnabled() && receipt->lookAssistDynamic() )
     {
@@ -21999,7 +22142,7 @@ void MainWindow::applyLookAssistEntry( ReceiptSettings *receipt, int analysisFra
     }
 
     syncLookAssistDerivedUiToReceipt( receipt );
-    if( !dynamicSamplingStartedAsync )
+    if( !dynamicSamplingStartedAsync && !isDynamicAutoCalibrationWaitActive() )
     {
         clearLookAssistProgress();
         maybeResumeAutoPlayNextAfterLookAssist( receipt );
@@ -22189,7 +22332,7 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
     prepareBaselineBeforeApply( receipt );
     applyLookAssistToReceipt( receipt, analysisFrame );
 
-    if( statusBar()->currentMessage() == analyzingMessage )
+    if( statusBar() && statusBar()->currentMessage() == analyzingMessage )
         m_lookAssistProgressMessage.clear( statusBar() );
     const QVector<std::function<void()>> held = m_lookAssistPump.endSession();
     if( !held.isEmpty() )
@@ -22435,6 +22578,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         const auto solveGeneration = m_dynamicLookAssistSampler.generation();
         const auto expectedStamp = m_clipOpenSourceStamp;
         QByteArray measuredStamp;
+        llrawprocObject_t measuredRaw{};   // for its settings only: what it points to is freed with the private clip
         bool solved = false;
         const rawlevels::Policy policy = rawLevelsImportPolicy( false );
         const auto key = buildLookAssistAnalysisCacheKey( receipt, requestedFrame );
@@ -22464,7 +22608,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             // like-for-like before applying any receipt overrides.
             setMlvProcessing( video.get(), processing.get() );
             if( lookAssistOpenIdentity( video.get() ) != sourceIdentity || expired() ) return;
-            ReceiptApplier::applyToMlv( &grade, video.get(), processing.get(), &policy, expired );
+            ReceiptApplier::applyToMlv( &grade, video.get(), processing.get(), &policy,
+                                        ReceiptApplier::DualIsoSelection::ImportedReceipt, expired );
             if( expired() || !ReceiptApplier::matchesDarkFrame( grade, video.get() ) || expired() ) return;
             solved = ReceiptApplier::applyHeadlessLookAssist(
                 &grade, video.get(), processing.get(), analysisFrame, false, &decision, QString(), expired );
@@ -22472,8 +22617,11 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             if( external && expectedDarkFrame != ReceiptApplier::loadedDarkFrameDigest( video.get() ) )
                 solved = false;
             if( solved && decision.measuredAnchor >= 0 )
+            {
                 measuredStamp = visual_capture_source_difference::SourceWriteGuard::openStamp(
                     video->file, video->filenum );
+                measuredRaw = *video->llrawproc;
+            }
         } ) ) ) return;
         // Never substitute a different representative frame when calibration cannot be proved.
         if( external != privateLookNeedsExternalDarkFrame( m_pMlvObject ) ) return;
@@ -22490,6 +22638,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             entry.key = key;
             entry.representativeFrame = analysisFrame;
             entry.safetyFallback = decision.fallback;
+            entry.dependsOnDynamic = decision.dependsOnDynamic;
             entry.warning = decision.warning;
             entry.sceneName = decision.scene;
             entry.appliedFlavorName = grade.lookAssistFlavor();
@@ -22501,7 +22650,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
              && !m_nextClipAdmission.pending() && solveTarget.receipt == receipt
              && solveTarget.matches( automatedLookTarget() )
              && solveGeneration == m_dynamicLookAssistSampler.generation()
-             && !m_dynamicLookAssistSampler.isSamplingInFlight()
+             && !m_dynamicLookAssistSampler.isSamplingInFlight() && !isDynamicAutoCalibrationWaitActive()
              && m_clipOpenSourceStampObject == static_cast<const void *>( m_pMlvObject )
              && m_clipOpenSourceStampGeneration == static_cast<quint64>( m_clipLifecycleBarrier.generation() )
              && expectedStamp == m_clipOpenSourceStamp
@@ -22510,7 +22659,15 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 const auto measuredGeneration = m_dynamicLookAssistSampler.cancel();
                 m_completedLookSample = { solveTarget, measuredGeneration, decision.measuredFirst,
                                           decision.measuredLast, decision.measuredAnchor,
-                                          entry.keyframesSerialized, QString() };
+                                          entry.keyframesSerialized, QString(), QByteArray() };
+                // The cache worker writes the match under the lock of the RAW state. While it has that lock there is no credit, and the
+                // sampler measures.
+                m_privateLookMeasuredAsOnScreen = false;
+                DynamicLookAssistSampler::RawRead::whileStill( m_pMlvObject, [&]( const llrawproc_runtime_state_t &state ) {
+                    m_privateLookRawState = state;
+                    m_privateLookMeasuredAsOnScreen = m_pMlvObject->llrawproc
+                        && DynamicLookAssistSampler::measuredAsOnScreen( measuredRaw, *m_pMlvObject->llrawproc );
+                } );
             }
             entry.chromaSmoothAutoApplied = decision.autoChroma;
             entry.wbBounds = decision.bounds;
@@ -23148,6 +23305,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                      displayStatsUi,
                      displayStatsValidUi,
                      receipt,
+                     dynamicCopy = receipt->lookAssistDynamic(),
                      restoreLookAssistSafetyBaseline,
                      clipBorrower = std::move( clipBorrower )]() mutable
         {
@@ -23220,7 +23378,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                         statsCopy,
                         useProcessedColorStatsCopy ? &processedColorStatsCopy : nullptr,
                         displayStatsValidUi ? &displayStatsUi : nullptr,
-                        flavorCopy );
+                        flavorCopy, dynamicCopy );
 
             // Select thumbnail for WB patch search
             const unsigned char *autoWbThumbnail =
@@ -23409,6 +23567,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             const int autoWhiteBalanceCandidateTint = wb.candidateTint;
             int temperature = wb.temperature;
             int tint = wb.tint;
+            bool manualDaylightApplied = false;
             {
                 LookAssistStats manualDaylightStats = statsCopy;
                 LookAssistScene manualDaylightScene = sceneCopy;
@@ -23422,6 +23581,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     manualDaylightDisplay );
                 if( manualDaylight.applies )
                 {
+                    manualDaylightApplied = true;
                     statsCopy = manualDaylightStats;
                     sceneCopy = manualDaylightScene;
                     preset = manualDaylightPreset;
@@ -23544,7 +23704,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 ? lookAssistGradationCurveForFlavor( r.flavor, r.sceneId )
                 : QString();
 
-            auto renderWorkerPost = [&]( int testExposure, LookAssistStats *outStats ) -> bool
+            auto renderWorkerPost = [&]( int testExposure, int testTemperature, int testTint, LookAssistStats *outStats ) -> bool
             {
                 if( isCancelled() || !outStats || !mlvObj || !workerProcessingSnapshot
                  || colorWidthCopy <= 0 || colorHeightCopy <= 0 )
@@ -23575,7 +23735,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     *outStats = LookAssistStats();
                     return false;
                 }
-                processingSetWhiteBalance( postClone, r.temperature, r.tint / 10.0 );
+                processingSetWhiteBalance( postClone, testTemperature, testTint / 10.0 );
                 mlv_processed_thumbnail_settings_t postSettings;
                 memset( &postSettings, 0, sizeof( postSettings ) );
                 // DISPLAY_LEVELS + KEEP_CLONE_LEVELS matches Sync & Headless 1:1 on both clip classes:
@@ -23626,7 +23786,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 r.workerPostStatsAttempted = true;
                 const bool postRenderedOk =
                     ( colorWidthCopy > 0 && colorHeightCopy > 0 )
-                    && renderWorkerPost( r.preset.exposure, &asyncPostColorStats );
+                    && renderWorkerPost( r.preset.exposure, r.temperature, r.tint, &asyncPostColorStats );
                 asyncPostStatsRendered = postRenderedOk && asyncPostColorStats.visibleSamples >= 32;
                 asyncPostColorStatsValid =
                     postRenderedOk
@@ -23744,6 +23904,28 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             {
                 return;
             }
+            if( !manualDaylightApplied && r.baseTemperature >= tempMin && r.baseTemperature <= tempMax
+             && r.baseTint >= tintMin && r.baseTint <= tintMax
+             && lookAssistTryBaselineWhiteBalance(
+                    r.preset, asyncSafetyInput, r.preset.exposure, asyncBaselineExposure, asyncMinBalanceSamples,
+                    [&]( int temp, int tintValue, LookAssistStats *out ) {
+                        return renderWorkerPost( r.preset.exposure, temp, tintValue, out );
+                    } ) )
+            {
+                r.temperature = asyncSafetyInput.finalTemperature;
+                r.tint = asyncSafetyInput.finalTint;
+                r.preset.temperatureDelta = r.preset.tintDelta = 0;
+                r.autoWhiteBalanceValid = false;
+                r.autoWhiteBalanceDecision = asyncSafetyInput.autoWhiteBalanceDecision;
+                asyncPostColorStats = asyncSafetyInput.postStats;
+                asyncPostStatsRendered = asyncPostColorStatsValid = true;
+                asyncPostVisibleGreenAxis = asyncPostColorStats.visibleMeanG
+                    - ( asyncPostColorStats.visibleMeanR + asyncPostColorStats.visibleMeanB ) * 0.5;
+                asyncPostBlueAmberAxis = asyncPostColorStats.balanceB - asyncPostColorStats.balanceR;
+                asyncPostGreenArtifactRatio = asyncPostColorStats.greenArtifactRatio;
+                asyncPostGreenArtifactMeanAxis = asyncPostColorStats.greenArtifactMeanAxis;
+                asyncSafetyWarning = QStringLiteral("none");
+            }
             int workerProbeExposure = r.preset.exposure;
             r.workerSafetyOutcome = lookAssistResolvePostSafety(
                 asyncSafetyInput,
@@ -23762,7 +23944,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                         return m;
                     }
                     LookAssistStats rungStats;
-                    const bool rungRendered = renderWorkerPost( workerProbeExposure, &rungStats );
+                    const bool rungRendered = renderWorkerPost( workerProbeExposure, r.temperature, r.tint, &rungStats );
                     const bool hasBalance =
                         rungRendered && rungStats.median > 0.0
                         && rungStats.balanceSamples >= asyncMinBalanceSamples;
@@ -23913,6 +24095,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 m_lastLookAssistChromaSmoothAutoApplied = r.chromaSmoothAutoApplied;
                 m_lastLookAssistColorCastWarning        = r.colorCastWarning;
                 m_lastLookAssistSafetyFallback          = false;
+                m_lastLookAssistDependsOnDynamic        = r.preset.dependsOnDynamic;
 
                 // Apply preset values to the active receipt and sliders (UI-thread only).
                 // Guard: only apply to the receipt that was active at dispatch time.
@@ -24304,7 +24487,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     m_activeDynamicLookCurve.keyframes.clear();
                     m_activeDynamicLookReceipt = nullptr;
                 }
-                if( !dynamicSamplingStartedAsync )
+                if( !dynamicSamplingStartedAsync && !isDynamicAutoCalibrationWaitActive() )
                 {
                     clearLookAssistProgress();
                     maybeResumeAutoPlayNextAfterLookAssist( activeReceipt );
@@ -24333,7 +24516,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 stats,
                 useProcessedColorStats ? &processedColorStats : nullptr,
                 displayStatsValidUi ? &displayStatsUi : nullptr,
-                flavorForTheWalk );
+                flavorForTheWalk, receipt->lookAssistDynamic() );
     const int baseTemperature = receipt->temperature() == -1
                               ? ui->horizontalSliderTemperature->value()
                               : receipt->temperature();
@@ -24555,6 +24738,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 .arg( windowLit.displayRoomCastBefore, 0, 'f', 1 )
                 .arg( windowLit.displayRoomCastAfter, 0, 'f', 1 ) );
     }
+    bool manualDaylightApplied = false;
     if( !windowLitApplied && !s_lookAssistMasterScenePass )
     {
         LookAssistStats manualDaylightStats = stats;
@@ -24569,6 +24753,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             manualDaylightDisplay );
         if( manualDaylight.applies )
         {
+            manualDaylightApplied = true;
             stats = manualDaylightStats;
             scene = manualDaylightScene;
             preset = manualDaylightPreset;
@@ -24591,9 +24776,9 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     .arg( analysisFrame ) );
         }
     }
-    const bool autoWhiteBalanceValid = wb.autoValid;
+    bool autoWhiteBalanceValid = wb.autoValid;
     const QString autoWhiteBalanceSource = wb.source;
-    const QString autoWhiteBalanceDecision = wb.decision;
+    QString autoWhiteBalanceDecision = wb.decision;
     const double autoWhiteBalanceDamping = wb.damping;
     const int autoWhiteBalanceTemperature = wb.solvedTemperature;
     const int autoWhiteBalanceTint = wb.solvedTint;
@@ -24644,8 +24829,13 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     // when canAnalyzeProcessedColor holds.
     const int minColorBalanceSamples = qMax( 32, ( colorWidth * colorHeight ) / 100 );
     bool lastPostRendered = false;
-    auto analyzePostAppliedLook = [&]() -> bool
+    using look_assist_lifecycle::PostRender;
+    PostRender postRender = PostRender::Refused;   // what became of the last render that measurePostLook was asked for
+    auto measurePostLook = [&]( int testTemperature, int testTint, LookAssistStats *out ) -> bool
     {
+        // A failed render must never reuse the previous measurement.
+        *out = LookAssistStats();
+        postRender = PostRender::Refused;
         QByteArray postProcessedThumbnail;
         postProcessedThumbnail.resize( colorWidth * colorHeight * 3 );
         int postRendered = 0;
@@ -24655,6 +24845,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             processingObject_t *postClone = processingCloneForAnalysis( m_pProcessingObject );
             if( postClone )
             {
+                if( testTemperature > 0 )
+                    processingSetWhiteBalance( postClone, testTemperature, testTint / 10.0 );
                 mlv_processed_thumbnail_settings_t postSettings;
                 memset( &postSettings, 0, sizeof( postSettings ) );
                 postSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
@@ -24669,18 +24861,20 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 processingFreeClone( postClone );
             }
         } ) ) return false;
-        lastPostRendered = ( postRendered != 0 );
-        // r3 adversary pass 5 A1: an unrendered buffer (allocation failure) holds stale bytes, never a measurement.
-        if( !postRendered )
-        {
-            postColorStats = LookAssistStats();
-            return false;
-        }
-        postColorStats = analyzeLookAssistThumbnail(
+        postRender = PostRender::Failed;
+        if( !postRendered ) return false;
+        *out = analyzeLookAssistThumbnail(
                     reinterpret_cast<const unsigned char *>( postProcessedThumbnail.constData() ),
-                    colorWidth,
-                    colorHeight );
-        return postColorStats.median > 0.0
+                    colorWidth, colorHeight );
+        postRender = PostRender::Done;
+        return true;
+    };
+    auto analyzePostAppliedLook = [&]() -> bool
+    {
+        LookAssistStats fresh;
+        measurePostLook( 0, 0, &fresh );
+        return look_assist_lifecycle::takePostMeasurement( postRender, preset.dynamicLook, fresh, &postColorStats, &lastPostRendered )
+            && postColorStats.median > 0.0
             && postColorStats.balanceSamples >= minColorBalanceSamples;
     };
     if( canAnalyzeProcessedColor )
@@ -25130,6 +25324,58 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         }
     }
 
+    auto postSafetyInputFor = [&]( bool statsValid, const LookAssistStats &shown ) -> LookAssistPostSafetyInput
+    {
+        LookAssistPostSafetyInput safetyInput;
+        safetyInput.scene = scene;
+        safetyInput.floorLiftedNight = floorLiftedNightThumbnail;
+        safetyInput.canAnalyzeProcessedColor = canAnalyzeProcessedColor;
+        safetyInput.useProcessedColorStats = useProcessedColorStats;
+        safetyInput.autoWhiteBalanceValid = autoWhiteBalanceValid;
+        safetyInput.autoWhiteBalanceSource = autoWhiteBalanceSource;
+        safetyInput.autoWhiteBalanceDecision = autoWhiteBalanceDecision;
+        safetyInput.chromaSmoothAutoApplied = m_lastLookAssistChromaSmoothAutoApplied;
+        safetyInput.baseTemperature = baseTemperature;
+        safetyInput.baseTint = baseTint;
+        safetyInput.finalTemperature = temperature;
+        safetyInput.finalTint = tint;
+        safetyInput.rawWhite = receipt->rawWhite() != -1
+                             ? receipt->rawWhite()
+                             : ui->horizontalSliderRawWhite->value();
+        safetyInput.originalRawWhite = m_pMlvObject ? (int)getMlvOriginalWhiteLevel( m_pMlvObject ) : -1;
+        safetyInput.postStatsValid = statsValid;
+        safetyInput.postStatsRendered = lastPostRendered && shown.visibleSamples >= 32;
+        safetyInput.postBalanceVerificationRequired = needsPostBalanceVerification;
+        safetyInput.postStats = shown;
+        safetyInput.allowGreenCastEscalation = allowGreenCastEscalation;
+        safetyInput.flavor = flavor;
+        return safetyInput;
+    };
+    auto retryInput = postSafetyInputFor( postColorStatsValid, postColorStats );
+    if( !manualDaylightApplied && !windowLitApplied && !s_lookAssistMasterScenePass
+     && baseTemperature >= ui->horizontalSliderTemperature->minimum()
+     && baseTemperature <= ui->horizontalSliderTemperature->maximum()
+     && baseTint >= ui->horizontalSliderTint->minimum() && baseTint <= ui->horizontalSliderTint->maximum()
+     && lookAssistTryBaselineWhiteBalance(
+            preset, retryInput, preset.exposure,
+            receipt->lookAssistBaselineValid() ? receipt->lookAssistBaselineExposure() : preset.exposure,
+            minColorBalanceSamples, measurePostLook ) )
+    {
+        temperature = retryInput.finalTemperature;
+        tint = retryInput.finalTint;
+        preset.temperatureDelta = preset.tintDelta = 0;
+        postTemperatureDelta = -initialTemperatureDelta;
+        postTintDelta = -initialTintDelta;
+        autoWhiteBalanceValid = false;
+        autoWhiteBalanceDecision = retryInput.autoWhiteBalanceDecision;
+        postColorStats = retryInput.postStats;
+        postColorStatsValid = lastPostRendered = true;
+        receipt->setTemperature( temperature );
+        receipt->setTint( tint );
+        ui->horizontalSliderTemperature->setValue( temperature );
+        ui->horizontalSliderTint->setValue( tint );
+    }
+
     m_lastLookAssistDiagnosticsValid = true;
     m_lastLookAssistScene = lookAssistSceneName( scene );
     m_lastLookAssistMedian = stats.median;
@@ -25201,29 +25447,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     bool savedFloorSafety = false;
     auto postColorCastWarningOf = [&]( bool statsValid, const LookAssistStats &shown ) -> QString
     {
-        LookAssistPostSafetyInput safetyInput;
-        safetyInput.scene = scene;
-        safetyInput.floorLiftedNight = floorLiftedNightThumbnail;
-        safetyInput.canAnalyzeProcessedColor = canAnalyzeProcessedColor;
-        safetyInput.useProcessedColorStats = useProcessedColorStats;
-        safetyInput.autoWhiteBalanceValid = autoWhiteBalanceValid;
-        safetyInput.autoWhiteBalanceSource = autoWhiteBalanceSource;
-        safetyInput.autoWhiteBalanceDecision = autoWhiteBalanceDecision;
-        safetyInput.chromaSmoothAutoApplied = m_lastLookAssistChromaSmoothAutoApplied;
-        safetyInput.baseTemperature = baseTemperature;
-        safetyInput.baseTint = baseTint;
-        safetyInput.finalTemperature = temperature;
-        safetyInput.finalTint = tint;
-        safetyInput.rawWhite = receipt->rawWhite() != -1
-                             ? receipt->rawWhite()
-                             : ui->horizontalSliderRawWhite->value();
-        safetyInput.originalRawWhite = m_pMlvObject ? (int)getMlvOriginalWhiteLevel( m_pMlvObject ) : -1;
-        safetyInput.postStatsValid = statsValid;
-        safetyInput.postStatsRendered = lastPostRendered && shown.visibleSamples >= 32;
-        safetyInput.postBalanceVerificationRequired = needsPostBalanceVerification;
-        safetyInput.postStats = shown;
-        safetyInput.allowGreenCastEscalation = allowGreenCastEscalation;
-        safetyInput.flavor = flavor;
+        const LookAssistPostSafetyInput safetyInput = postSafetyInputFor( statsValid, shown );
         if( !savedFloorSafety )
         {
             floorSafety = safetyInput;
@@ -25238,6 +25462,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     m_lastLookAssistColorCastWarning =
         postColorCastWarningOf( postColorStatsValid, postColorStats );
     m_lastLookAssistSafetyFallback = false;
+    m_lastLookAssistDependsOnDynamic = preset.dependsOnDynamic;
 
     logInteractionEvent(
         QStringLiteral("look_assist.apply.auto_wb"),
@@ -25415,7 +25640,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             QStringLiteral("look_assist.apply.safety_retreat"),
             lookAssistSafetyRetreatLogFields( firstWarning, appliedExposure, baselineExposure, retreat, analysisFrame ) );
     }
-    if( manualDaytime && scene == LookAssistScene::Night && postColorStatsValid
+    // A patch that was given up for the baseline balance confirms nothing.
+    if( manualDaytime && autoWhiteBalanceValid && scene == LookAssistScene::Night && postColorStatsValid
      && safetyAction == LookAssistSafetyAction::Keep && !retreatKept )
     {
         scene = lookAssistResolveNightWithDaylightPatch( stats, displayStatsUi, wb, postColorStats );
@@ -25641,6 +25867,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             anchorKf.temperature = ui->horizontalSliderTemperature->value();
             anchorKf.tint = ui->horizontalSliderTint->value();
             LookAssistKeyframeCurve sampledCurve;
+            // No question for the time: an export has no deadline, and it needs the whole analysis.
             const bool sampledOk = ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,
                                                                                  m_pProcessingObject,
                                                                                  cutIn0,
@@ -25650,7 +25877,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                                                                  colorDownscaleFactor,
                                                                                  1,
                                                                                  LookAssistDynamicConfig(),
-                                                                                 &sampledCurve )
+                                                                                 &sampledCurve, nullptr, nullptr, {},
+                                                                                 nullptr, nullptr, nullptr, receipt )
                                    && !sampledCurve.isEmpty();
             export_receipt::DynamicPendingTrimDelta pendingTrim;
             const auto pendingTrimIt = m_exportPendingDynamicTrims.find( receipt );
@@ -25694,9 +25922,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         else
         {
             startDynamicLookAssistSamplingForReceipt( receipt, analysisFrame, m_lastLookAssistWbBounds );
-            dynamicSamplingStartedAsync = !export_receipt::isLookAssistDisabledByEnv()
-                                       && m_pMlvObject
-                                       && getMlvFrames( m_pMlvObject ) > 1;
+            dynamicSamplingStartedAsync = m_dynamicLookAssistSampler.isSamplingInFlight();
         }
     }
     else
@@ -25704,7 +25930,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         m_activeDynamicLookCurve.keyframes.clear();
         m_activeDynamicLookReceipt = nullptr;
     }
-    if( !dynamicSamplingStartedAsync )
+    if( !dynamicSamplingStartedAsync && !isDynamicAutoCalibrationWaitActive() )
     {
         clearLookAssistProgress();
         maybeResumeAutoPlayNextAfterLookAssist( receipt );
@@ -25905,7 +26131,7 @@ void MainWindow::captureReceiptControls( ReceiptSettings *receipt )
     receipt->setDualIsoFrBlending( toolButtonDualIsoFullresBlendingCurrentIndex() );
     if( privateLookNeedsExternalDarkFrame( m_pMlvObject ) )
     {
-        const auto digest = ReceiptApplier::loadedDarkFrameDigest( m_pMlvObject );
+        const auto digest = DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject );
         if( !digest.isEmpty() ) receipt->setDarkFrameDigest( QString::fromLatin1( digest.toHex() ) );
         else if( receipt->darkFrameFileName() != ui->lineEditDarkFrameFile->text() )
             receipt->setDarkFrameDigest( QString() );
@@ -27860,6 +28086,116 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( void )
     m_dynamicGpuConfigCachePrewarmedDigest = curveAndBaseDigest != 0 ? curveAndBaseDigest : 1ULL;
 }
 
+// While the worker is away the user can edit the live controls without
+// saving. Only exposure, temperature and tint have a defined curve offset.
+QByteArray MainWindow::dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot )
+{
+    if( m_slidersDetachedFromReceipt || !ACTIVE_RECEIPT ) return {};
+    ReceiptSettings live = *ACTIVE_RECEIPT;
+    captureReceiptControls( &live );
+    live.setExposure( 0 );
+    live.setTemperature( 6000 );
+    live.setTint( 0 );
+    // A manual recut does not change the source pixels already sampled.
+    // The original cut and the current controls remain in the replay proof.
+    live.setCutIn( 0 );
+    live.setCutOut( 0 );
+    live.setLastPlaybackPosition( 0 );
+    // The keys are what sampling produces, never what it reads. A trim of the
+    // saved keys during sampling is kept by deliveryCurve(), not refused here.
+    live.setLookAssistKeyframes( QString() );
+    // Read with a trylock, so a render can leave it out. darkFrameId() below identifies the loaded dark frame.
+    live.setDarkFrameDigest( QString() );
+    look_assist_lifecycle::clearDerivedDualIsoLevels( live );
+    QByteArray bytes;
+    QXmlStreamWriter writer( &bytes );
+    writer.writeStartElement( QStringLiteral("controls") );
+    llrawproc_runtime_state_t calibration{};
+    if( !DynamicLookAssistSampler::captureCalibration( m_pMlvObject, live, calibration ) ) return {};
+    if( snapshot ) *snapshot = calibration;
+    writer.writeAttribute( QStringLiteral("dualIsoSeed"), QString::fromLatin1(
+        DynamicLookAssistSampler::calibrationId( calibration ) ) );
+    writer.writeAttribute( QStringLiteral("linearisation"), QString::fromLatin1(
+        DynamicLookAssistSampler::linearisationId( m_pMlvObject ) ) );
+    // The receipt only names the external dark frame. Selecting the same path again can load another picture.
+    if( live.rawFixesEnabled() && live.darkFrameEnabled() == 1 )
+        writer.writeAttribute( QStringLiteral("darkFrame"), QString::fromLatin1(
+            DynamicLookAssistSampler::darkFrameId( m_pMlvObject ) ) );
+    writer.writeAttribute( QStringLiteral("generation"), QString::number( m_clipOpenGeneration ) );
+    writer.writeAttribute( QStringLiteral("flavor"), lookAssistFlavorName( currentLookAssistFlavor() ) );
+    writeXmlElementsToFile( &writer, &live );
+    writer.writeEndElement();
+    return writer.hasError() ? QByteArray() : QCryptographicHash::hash( bytes, QCryptographicHash::Sha256 );
+}
+
+// Snapshot at curve delivery and after Play has normalized the cut. A receipt
+// reload, a different clip, or an uncommitted slider edit invalidates the replay.
+QString MainWindow::dynamicReplayBinding( const llrawproc_runtime_state_t *sampled )
+{
+    if( m_slidersDetachedFromReceipt || !m_activeDynamicLookReceipt || !receiptOwnedByLoadedClip( "dynamic-replay" )
+        || m_activeDynamicLookReceipt != ACTIVE_RECEIPT || !ACTIVE_RECEIPT->lookAssistEnabled()
+        || !ACTIVE_RECEIPT->lookAssistDynamic() || m_activeDynamicLookCurve.isEmpty()
+        || m_activeDynamicLookCurve.serialize() != ACTIVE_RECEIPT->lookAssistKeyframes() )
+        return QStringLiteral("invalid");
+
+    QByteArray bytes;
+    QXmlStreamWriter writer( &bytes );
+    writer.writeStartElement( QStringLiteral("play") );
+    writer.writeAttribute( QStringLiteral("linearisation"), QString::fromLatin1(
+        DynamicLookAssistSampler::linearisationId( m_pMlvObject ) ) );
+    writer.writeAttribute( QStringLiteral("clip"), QString::number( static_cast<qulonglong>( m_pMlvObject->MLVI.fileGuid ) ) );
+    writer.writeAttribute( QStringLiteral("row"), QString::number( SESSION_ACTIVE_CLIP_ROW ) );
+    writer.writeAttribute( QStringLiteral("scale"), QString::number( effectivePlaybackScaleFactorForRequest() ) );
+    writer.writeAttribute( QStringLiteral("quality"), QString::number( m_playbackQualityMode ) );
+    // Capture unsaved controls without saving them or reading mutable render levels.
+    ReceiptSettings live = *ACTIVE_RECEIPT;
+    captureReceiptControls( &live );
+    // As in dynamicSamplingGrade(): a render can leave the digest out, and the dark frame is compared below.
+    live.setDarkFrameDigest( QString() );
+    ReceiptSettings saved = *ACTIVE_RECEIPT;
+    saved.setDarkFrameDigest( QString() );
+    llrawproc_runtime_state_t calibration{};
+    // Delivery identifies the calibration actually sampled. Play reads
+    // the current decoder independently, so a late publication cannot
+    // retroactively change the identity of an already calculated curve.
+    if( sampled ) calibration = *sampled;
+    else if( !DynamicLookAssistSampler::captureCalibration( m_pMlvObject, live, calibration ) )
+        return QStringLiteral("invalid");
+    // The controls only name the external dark frame. Another picture loaded from that name since the measurement is another
+    // grade. Its id is good in this process only, so it is compared here and stays out of the digest.
+    if( live.rawFixesEnabled() && live.darkFrameEnabled() == 1
+        && DynamicLookAssistSampler::darkFrameId( m_pMlvObject ) != m_sampledDarkFrame )
+        return QStringLiteral("invalid");
+    writer.writeAttribute( QStringLiteral("dualIsoSeed"), QString::fromLatin1(
+        DynamicLookAssistSampler::calibrationId( calibration ) ) );
+    writer.writeStartElement( QStringLiteral("controls") );
+    writeXmlElementsToFile( &writer, &live );
+    writer.writeEndElement();
+    writer.writeTextElement( QStringLiteral("selectedFlavor"), lookAssistFlavorName( currentLookAssistFlavor() ) );
+    writer.writeTextElement( QStringLiteral("appliedFlavor"),
+        m_lookAssistFlavorOutcome.receiptValue( ACTIVE_RECEIPT, ACTIVE_RECEIPT->lookAssistFlavor() ) );
+    for( int value : { ui->horizontalSliderExposure->value(), ui->horizontalSliderContrast->value(),
+                       ui->horizontalSliderPivot->value(), ui->horizontalSliderShadows->value(),
+                       ui->horizontalSliderHighlights->value(), ui->horizontalSliderVibrance->value(),
+                       ui->horizontalSliderTemperature->value(), ui->horizontalSliderTint->value(),
+                       ui->horizontalSliderRawBlack->value(), ui->horizontalSliderRawWhite->value(),
+                       ui->spinBoxCutIn->value(), ui->spinBoxCutOut->value() } )
+        writer.writeTextElement( QStringLiteral("value"), QString::number( value ) );
+    writeXmlElementsToFile( &writer, &saved );
+    writer.writeEndElement();
+    return writer.hasError() ? QStringLiteral("invalid")
+        : QString::fromLatin1( QCryptographicHash::hash( bytes, QCryptographicHash::Sha256 ).toHex() );
+}
+
+// A request that ends without a sample is refused, not pending. The automated
+// wait must then neither start Play nor stay open until its deadline.
+void MainWindow::noteDynamicLookSampleRefused()
+{
+    // An older request that is still working owns the outcome.
+    if( m_dynamicLookAssistSampler.isSamplingInFlight() || isDynamicAutoCalibrationWaitActive() ) return;
+    m_failedAutomatedLookGeneration = m_dynamicLookAssistSampler.generation();
+}
+
 void MainWindow::startDynamicLookAssistSamplingForReceipt(
     ReceiptSettings *receipt,
     int anchorFrame,
@@ -27897,7 +28233,332 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     DynamicLookAssistSampler::Job job;
     job.clipPath = ACTIVE_CLIP->getPath();
     job.receipt = *receipt;
+    job.liveLinearisation = DynamicLookAssistSampler::linearisationId( m_pMlvObject );
+    if( job.liveLinearisation.isEmpty() ) { noteDynamicLookSampleRefused(); return; }
+    // Unsaved RAW edits must reach every private decoder, including parallel workers.
+    captureReceiptControls( &job.receipt );
     job.receiptIdentity = receipt;
+    // Wait for a pending Match Exposures calibration to resolve and mirror onto
+    // the receipt and sliders before locking launchGrade. Leave the landing check
+    // strict so genuine subsequent edits still reject publication.
+    llrawproc_runtime_state_t liveCalibration{};
+    if( !DynamicLookAssistSampler::captureCalibration( m_pMlvObject, job.receipt, liveCalibration ) )
+    {
+        noteDynamicLookSampleRefused();
+        return;
+    }
+    const auto isCalibrationSettled = [this]( ReceiptSettings &liveReceipt,
+                                              const llrawproc_runtime_state_t &cal,
+                                              bool *outPending ) -> bool
+    {
+        const bool pending = look_assist_lifecycle::dualIsoAutoCalibrationPending(
+            liveReceipt.rawFixesEnabled(), liveReceipt.dualIso(),
+            cal.diso_auto_correction, cal.diso_ev_correction, cal.diso_black_delta );
+        if( outPending ) *outPending = pending;
+        const int expectedPatternUi =
+            cal.diso_pattern < 0 ? dualIsoUiPatternIndexFromCorePattern( cal.diso_pattern ) : -1;
+        const int expectedEvSlider = look_assist_lifecycle::dualIsoEvSliderValueFromCore(
+            cal.diso_ev_correction,
+            ui->horizontalSliderDualIsoEvCorrection->minimum(),
+            ui->horizontalSliderDualIsoEvCorrection->maximum() );
+        const int expectedBlackDeltaSlider = qBound(
+            ui->horizontalSliderDualIsoBlackDelta->minimum(),
+            cal.diso_black_delta,
+            ui->horizontalSliderDualIsoBlackDelta->maximum() );
+        return look_assist_lifecycle::dualIsoAutoCalibrationSettledForSampling(
+            liveReceipt.rawFixesEnabled(), liveReceipt.dualIso(),
+            cal.diso_pattern, cal.diso_auto_correction, cal.diso_ev_correction, cal.diso_black_delta,
+            liveReceipt.dualIsoAutoCorrected() != 0,
+            liveReceipt.dualIsoPattern(),
+            expectedPatternUi,
+            ui->DualIsoPatternComboBox->currentIndex(),
+            ui->horizontalSliderDualIsoEvCorrection->value(),
+            expectedEvSlider,
+            ui->horizontalSliderDualIsoBlackDelta->value(),
+            expectedBlackDeltaSlider );
+    };
+    bool calibrationPending = false;
+    if( !isCalibrationSettled( job.receipt, liveCalibration, &calibrationPending ) )
+    {
+        constexpr int kAutoCalibrationWaitBoundMs = 5000;
+        clearDynamicAutoCalibrationWait();
+        const uint64_t expectedSamplerGen = m_dynamicLookAssistSampler.cancel();
+        clearDynamicPendingTrim();
+        const uint64_t waitGen = m_dynamicAutoCalibrationWaitGeneration;
+        const quint64 expectedClipOpenGen = m_clipOpenGeneration;
+        const uint64_t manualEditSerialAtDefer = m_lookAssistManualEditSerial;
+        const int expectedAutoCorrection = liveCalibration.diso_auto_correction;
+        // An automated start is refused at its own deadline. The wait may not outlive it, so its limit and every later reading
+        // count from this one moment.
+        const auto waitStart = std::chrono::steady_clock::now();
+        const auto waitDeadline = automatedLookWorkDeadline();
+        const int waitBoundMs = look_assist_lifecycle::calibrationWaitBoundMs(
+            kAutoCalibrationWaitBoundMs, waitDeadline, waitStart );
+        const auto waited = [waitStart]() -> qint64 {
+            return look_assist_lifecycle::calibrationWaitedMs( waitStart, std::chrono::steady_clock::now() );
+        };
+        // The external dark frame that this request is for, id and digest in one read. A click has made that read already. Any other start
+        // makes it here, on the clock above and without waiting for the lock. While another thread has it, only the selection is known.
+        DynamicLookAssistSampler::RawRead ownRead;
+        std::optional<DynamicLookAssistSampler::RawRead::Use> ownUse;
+        if( !DynamicLookAssistSampler::RawRead::inUse( m_pMlvObject ) ) ownUse.emplace( ownRead.takeOrUnknown(
+            m_pMlvObject, look_assist_lifecycle::calibrationReadDelayMs( waited, waitBoundMs, false ) == 0 ) );
+        const auto *clickRead = DynamicLookAssistSampler::RawRead::inUse( m_pMlvObject );
+        const QByteArray darkFrameAtDefer = DynamicLookAssistSampler::darkFrameId( m_pMlvObject );
+        const QByteArray darkDigestAtDefer = clickRead ? clickRead->darkFrameDigest() : QByteArray();
+        ownUse.reset();
+        const QString darkSelectionAtDefer = QString::number( job.receipt.darkFrameEnabled() ) + job.receipt.darkFrameFileName();
+        const auto lookAgain = std::make_shared<bool>( false );   // the last preview found the lock taken
+        const auto finished = std::make_shared<bool>( false );
+        const auto previewsSeen = std::make_shared<int>( 0 );
+        const auto lastPending = std::make_shared<bool>( calibrationPending );
+        m_dynamicAutoCalibrationWaitActive = true;
+        m_dynamicAutoCalibrationWaitSamplerGeneration = expectedSamplerGen;
+        updateLookAssistProgress( 70, tr( "Waiting for Dual ISO calibration..." ) );
+        logInteractionEvent(
+            QStringLiteral("look_assist.dynamic.auto_calibration_wait"),
+            QStringLiteral("pending=%1 bound_ms=%2 seed=%3 open_generation=%4")
+                .arg( bool01( calibrationPending ) )
+                .arg( waitBoundMs )
+                .arg( QString::fromLatin1( DynamicLookAssistSampler::calibrationId( liveCalibration ) ) )
+                .arg( expectedClipOpenGen ) );
+
+        const auto cancelWait = [this, receipt, finished, expectedSamplerGen]( const char *reason )
+        {
+            *finished = true;
+            clearDynamicAutoCalibrationWait();
+            if( reason && m_dynamicLookAssistSampler.generation() == expectedSamplerGen )
+            {
+                logInteractionEvent(
+                    QStringLiteral("look_assist.dynamic.auto_calibration_wait_cancelled"),
+                    QStringLiteral("reason=%1").arg( QString::fromLatin1( reason ) ) );
+                noteDynamicLookSampleRefused();
+                clearLookAssistProgress();
+                maybeResumeAutoPlayNextAfterLookAssist( receipt );
+            }
+        };
+
+        auto onFrameReady = [this, receipt, anchorFrame, wbBounds, isCalibrationSettled,
+                             waitGen, expectedSamplerGen, expectedClipOpenGen,
+                             manualEditSerialAtDefer, expectedAutoCorrection, darkFrameAtDefer, darkDigestAtDefer, darkSelectionAtDefer, lookAgain,
+                             waited, waitDeadline, waitBoundMs, finished, previewsSeen, lastPending, cancelWait]()
+        {
+            if( *finished ) return;
+            if( m_dynamicAutoCalibrationWaitGeneration != waitGen )
+            {
+                *finished = true;
+                return;
+            }
+            if( m_dynamicLookAssistSampler.generation() != expectedSamplerGen )
+            {
+                *finished = true;
+                releaseDynamicAutoCalibrationWaitProgress();
+                return;
+            }
+            if( !m_fileLoaded || m_clipOpenGeneration != expectedClipOpenGen
+             || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0
+             || ACTIVE_RECEIPT != receipt
+             || !ACTIVE_RECEIPT->lookAssistEnabled()
+             || !ACTIVE_RECEIPT->lookAssistDynamic()
+             || !receiptOwnedByLoadedClip( "look-assist-dynamic-auto-calibration" ) )
+            {
+                cancelWait( "stale" );
+                return;
+            }
+            if( m_lookAssistManualEditSerial != manualEditSerialAtDefer )
+            {
+                cancelWait( "manual_edit" );
+                return;
+            }
+            // Refused before its deadline too, as by a failed Auto Next: a restart now would have no deadline at all.
+            if( look_assist_lifecycle::calibrationWaitOrphaned( waitDeadline, automatedLookWorkDeadline() ) )
+            {
+                cancelWait( "preparation_ended" );
+                return;
+            }
+            // The clock is asked before the read, which hashes a whole dark frame. At the limit nothing is read any more, and the timeout
+            // below answers the request.
+            if( look_assist_lifecycle::calibrationReadDelayMs( waited, waitBoundMs, false ) < 0 ) return;
+            *previewsSeen -= *lookAgain;   // the same preview once more
+            // One read that never waits, for the dark frame, the match and the start below. Its hash takes time, so the clock is asked again
+            // before anything that it found is used, and once more before each other reason that could end the wait here.
+            DynamicLookAssistSampler::RawRead raw;
+            const bool known = raw.take( m_pMlvObject );
+            if( look_assist_lifecycle::calibrationReadTooLate( waited, waitBoundMs, *previewsSeen ) ) return;
+            if( known && !raw.sameDarkFrame( darkFrameAtDefer, darkDigestAtDefer ) )
+            {
+                cancelWait( "dark_frame_changed" );
+                return;
+            }
+            // Another thread has the lock. A paused clip may give no other preview than this one, so the timer of the wait looks at it
+            // again. Whatever ends the wait stops that timer.
+            *lookAgain = !known;
+            if( !known )
+            {
+                ++(*previewsSeen);
+                m_dynamicAutoCalibrationTimeoutTimer->start( qMax( 1, look_assist_lifecycle::calibrationReadDelayMs( waited, waitBoundMs, true ) ) );
+                return;
+            }
+            ReceiptSettings liveCheck = *ACTIVE_RECEIPT;
+            { const DynamicLookAssistSampler::RawRead::Use use( raw ); captureReceiptControls( &liveCheck ); }   // no second hash
+            if( look_assist_lifecycle::calibrationReadTooLate( waited, waitBoundMs, *previewsSeen ) ) return;
+            if( darkFrameAtDefer == DynamicLookAssistSampler::RawRead::unknownDarkFrame()
+             && QString::number( liveCheck.darkFrameEnabled() ) + liveCheck.darkFrameFileName() != darkSelectionAtDefer )
+            { cancelWait( "dark_frame_changed" ); return; }
+            llrawproc_runtime_state_t cal{};
+            const auto captured = [&]() {
+                const DynamicLookAssistSampler::RawRead::Use use( raw );
+                return DynamicLookAssistSampler::captureCalibration( m_pMlvObject, liveCheck, cal );
+            };
+            if( !known || !captured() )
+            {
+                ++(*previewsSeen);
+                return;
+            }
+            if( look_assist_lifecycle::calibrationReadTooLate( waited, waitBoundMs, *previewsSeen ) ) return;
+            if( cal.diso_auto_correction != expectedAutoCorrection )
+            {
+                cancelWait( "calibration_mode_changed" );
+                return;
+            }
+            bool pendingNow = false;
+            if( !isCalibrationSettled( liveCheck, cal, &pendingNow ) )
+            {
+                ++(*previewsSeen);
+                *lastPending = pendingNow;
+                return;
+            }
+            // The queue can hand over this preview after the limit and still before the timeout. Such a late one restarts
+            // nothing: the wait stays open for the timeout below, which refuses the request.
+            const qint64 waitedMs = waited();
+            if( !look_assist_lifecycle::takeCalibrationPreview( *finished, waitedMs, waitBoundMs ) ) return;
+            clearDynamicAutoCalibrationWait();
+            logInteractionEvent(
+                QStringLiteral("look_assist.dynamic.auto_calibration_resolved"),
+                QStringLiteral("waited_ms=%1 previews=%2 seed=%3")
+                    .arg( static_cast<qulonglong>( waitedMs ) )
+                    .arg( *previewsSeen + 1 )
+                    .arg( QString::fromLatin1( DynamicLookAssistSampler::calibrationId( cal ) ) ) );
+            {
+                const DynamicLookAssistSampler::RawRead::Use use( raw );
+                startDynamicLookAssistSamplingForReceipt( receipt, anchorFrame, wbBounds );
+            }
+            // No caller is left to answer the wait when this restart ended without a sample.
+            if( !m_dynamicLookAssistSampler.isSamplingInFlight() && !isDynamicAutoCalibrationWaitActive() )
+            {
+                clearLookAssistProgress();
+                maybeResumeAutoPlayNextAfterLookAssist( receipt );
+            }
+        };
+
+        m_dynamicAutoCalibrationReadyConnection =
+            connect( this, &MainWindow::frameReady, this, onFrameReady );
+
+        // A coarse timer could fire up to 5 % early and lose a preview that still had time.
+        QTimer *waitTimeoutTimer = new QTimer( this );
+        waitTimeoutTimer->setTimerType( Qt::PreciseTimer );
+        waitTimeoutTimer->setSingleShot( true );
+        m_dynamicAutoCalibrationTimeoutTimer = waitTimeoutTimer;
+        connect( waitTimeoutTimer, &QTimer::timeout, this,
+            [this, receipt, waitGen, expectedSamplerGen, expectedClipOpenGen,
+             manualEditSerialAtDefer, waited, waitTimeoutTimer, waitBoundMs, finished, previewsSeen, lastPending, cancelWait, lookAgain, onFrameReady]()
+        {
+            if( *finished ) return;
+            if( m_dynamicAutoCalibrationWaitGeneration != waitGen )
+            {
+                *finished = true;
+                return;
+            }
+            if( m_dynamicLookAssistSampler.generation() != expectedSamplerGen )
+            {
+                *finished = true;
+                releaseDynamicAutoCalibrationWaitProgress();
+                return;
+            }
+            if( !m_fileLoaded || m_clipOpenGeneration != expectedClipOpenGen
+             || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0
+             || ACTIVE_RECEIPT != receipt
+             || !ACTIVE_RECEIPT->lookAssistEnabled()
+             || !ACTIVE_RECEIPT->lookAssistDynamic() )
+            {
+                cancelWait( "stale" );
+                return;
+            }
+            if( m_lookAssistManualEditSerial != manualEditSerialAtDefer )
+            {
+                cancelWait( "manual_edit" );
+                return;
+            }
+            // The preview that found the lock taken, with every question of its handler asked anew. It ends the wait, or starts this timer
+            // for the next look, or leaves it to the lines below to wait for the rest of the time or to time out.
+            if( *lookAgain ) onFrameReady();
+            if( *finished || waitTimeoutTimer->isActive() ) return;
+            const qint64 waitedMs = waited();
+            if( !look_assist_lifecycle::dualIsoAutoCalibrationWaitExpired( waitedMs, waitBoundMs ) )
+            {
+                const int remainingMs = static_cast<int>( waitBoundMs - qMax<qint64>( 0, waitedMs ) );
+                waitTimeoutTimer->start( qMax( 1, remainingMs ) );
+                return;
+            }
+            *finished = true;
+            clearDynamicAutoCalibrationWait();
+            logInteractionEvent(
+                QStringLiteral("look_assist.dynamic.auto_calibration_wait_timeout"),
+                QStringLiteral("reason=%1 waited_ms=%2 bound_ms=%3 previews=%4")
+                    .arg( QString::fromLatin1( look_assist_lifecycle::dualIsoAutoCalibrationTimeoutReason(
+                        *previewsSeen, *lastPending ) ) )
+                    .arg( static_cast<qulonglong>( waitedMs ) )
+                    .arg( waitBoundMs )
+                    .arg( *previewsSeen ) );
+            noteDynamicLookSampleRefused();
+            clearLookAssistProgress();
+            maybeResumeAutoPlayNextAfterLookAssist( receipt );
+        } );
+        // The deadline can pass while the wait is set up. The caller answers for a request that ends here.
+        const int leftMs = look_assist_lifecycle::calibrationWaitLeftMs( waited(), waitBoundMs );
+        if( leftMs <= 0 )
+        {
+            *finished = true;
+            clearDynamicAutoCalibrationWait();
+            logInteractionEvent(
+                QStringLiteral("look_assist.dynamic.auto_calibration_wait_cancelled"),
+                QStringLiteral("reason=no_time_left") );
+            noteDynamicLookSampleRefused();
+            clearLookAssistProgress();
+            return;
+        }
+        waitTimeoutTimer->start( leftMs );
+        // Read again directly before the render. With nothing left none is asked for, and the timeout refuses the request. The queued
+        // refresh asks for the time and for this wait: one that Dynamic off, another clip or its own result has ended draws nothing.
+        if( look_assist_lifecycle::calibrationWaitLeftMs( waited(), waitBoundMs ) > 0 )
+            requestFrameRefresh( calibrationPending, "look-assist-dynamic-auto-calibration", [this, waitGen, waited, waitBoundMs]() {
+                return look_assist_lifecycle::calibrationRefreshMayStart(
+                    waitGen, isDynamicAutoCalibrationWaitActive() ? m_dynamicAutoCalibrationWaitGeneration : 0, waited(), waitBoundMs ); } );
+        return;
+    }
+    const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );
+    if( launchGrade.isEmpty() ) { noteDynamicLookSampleRefused(); return; }
+    const bool rawMatches = job.receipt.rawFixesEnabled() == ui->checkBoxRawFixEnable->isChecked()
+        && ( !job.receipt.rawFixesEnabled()
+             || ( job.receipt.rawBlack() == ui->horizontalSliderRawBlack->value()
+                  && job.receipt.rawWhite() == ui->horizontalSliderRawWhite->value()
+                  && job.receipt.chromaSmooth() == toolButtonChromaSmoothCurrentIndex()
+                  && job.receipt.dualIso() == toolButtonDualIsoCurrentIndex()
+                  && ( job.receipt.dualIso() == 0
+                       || ( job.receipt.dualIsoPattern() == ui->DualIsoPatternComboBox->currentIndex()
+                            && job.receipt.dualIsoEvCorrection() == ui->horizontalSliderDualIsoEvCorrection->value()
+                            && job.receipt.dualIsoBlackDelta() == ui->horizontalSliderDualIsoBlackDelta->value() ) )
+                  && job.receipt.dualIsoInterpolation() == toolButtonDualIsoInterpolationCurrentIndex()
+                  && job.receipt.dualIsoAliasMap() == toolButtonDualIsoAliasMapCurrentIndex()
+                  && job.receipt.dualIsoFrBlending() == toolButtonDualIsoFullresBlendingCurrentIndex() ) );
+    job.rawStateMatches = rawMatches;
+    if( job.receipt.rawFixesEnabled() && job.receipt.darkFrameEnabled() == 1 )
+    {
+        // The sampler opens the external dark frame again by its name, and refuses a sample taken with another one.
+        job.checkDarkFrame = true;
+        job.liveDarkFrame = DynamicLookAssistSampler::darkFrameId( m_pMlvObject );
+        job.rawStateMatches = rawMatches && !job.liveDarkFrame.isEmpty();
+    }
     job.cutIn0 = cutIn0;
     job.cutOut0 = cutOut0;
     job.anchorKeyframe.frameIndex = qBound( cutIn0, anchorFrame, cutOut0 );
@@ -27908,21 +28569,49 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     job.downscaleFactor = ds;
     job.requireSourceIdentity =
         visual_capture_source_difference::SourceWriteGuard::hasFileHandles( m_pMlvObject->file, m_pMlvObject->filenum );
+    // Only a clip with file handles has an index file (.MAPP) that can be replaced under the open clip.
+    if( job.requireSourceIdentity )
+        job.openClip = std::make_shared<const DynamicLookAssistSampler::ClipCopy>( *m_pMlvObject );
     job.expectedSourceStamp =
         ( m_clipOpenSourceStampObject == static_cast<const void *>( m_pMlvObject )
           && m_clipOpenSourceStampGeneration == static_cast<quint64>( m_clipLifecycleBarrier.generation() ) )
         ? m_clipOpenSourceStamp
         : visual_capture_source_difference::SourceWriteGuard::openStamp( m_pMlvObject->file, m_pMlvObject->filenum );
 
+    // Bind smoke comparisons to the private worker snapshot. Hash the receipt
+    // in memory so neither its contents nor external file paths enter the log.
+    QByteArray samplingInputs;
+    QXmlStreamWriter writer( &samplingInputs );
+    writer.writeStartElement( QStringLiteral("sampling") );
+    writer.writeAttribute( QStringLiteral("dualIsoSeed"), QString::fromLatin1(
+        DynamicLookAssistSampler::calibrationId( job.calibration ) ) );
+    writer.writeAttribute( QStringLiteral("linearisation"), QString::fromLatin1( job.liveLinearisation ) );
+    writer.writeAttribute( QStringLiteral("clip"), QString::number( static_cast<qulonglong>( m_pMlvObject->MLVI.fileGuid ) ) );
+    writer.writeAttribute( QStringLiteral("frames"), QString::number( totalFrames ) );
+    writer.writeAttribute( QStringLiteral("downscale"), QString::number( job.downscaleFactor ) );
+    writer.writeAttribute( QStringLiteral("minTemp"), QString::number( job.wbBounds.minTemperature ) );
+    writer.writeAttribute( QStringLiteral("maxTemp"), QString::number( job.wbBounds.maxTemperature ) );
+    writer.writeAttribute( QStringLiteral("minTint"), QString::number( job.wbBounds.minTint ) );
+    writer.writeAttribute( QStringLiteral("maxTint"), QString::number( job.wbBounds.maxTint ) );
+    writeXmlElementsToFile( &writer, &job.receipt );
+    writer.writeEndElement();
+    const QString inputsDigest = writer.hasError() ? QStringLiteral("invalid")
+        : QString::fromLatin1( QCryptographicHash::hash( samplingInputs, QCryptographicHash::Sha256 ).toHex() );
+
     logInteractionEvent(
         QStringLiteral("look_assist.dynamic.sample_start"),
-        QStringLiteral("cut_in=%1 cut_out=%2 anchor=%3 exp=%4 temp=%5 tint=%6")
+        QStringLiteral("cut_in=%1 cut_out=%2 anchor=%3 exp=%4 temp=%5 tint=%6 raw_fixes_enabled=%7 inputs_sha256=%8 "
+                       "dual_iso_mode=%9 dual_iso_interp=%10 dual_iso_alias_map=%11 dual_iso_fullres=%12")
             .arg( cutIn0 )
             .arg( cutOut0 )
             .arg( job.anchorKeyframe.frameIndex )
             .arg( job.anchorKeyframe.exposure )
             .arg( job.anchorKeyframe.temperature )
-            .arg( job.anchorKeyframe.tint ) );
+            .arg( job.anchorKeyframe.tint )
+            .arg( bool01( job.receipt.rawFixesEnabled() ) )
+            .arg( inputsDigest )
+            .arg( job.receipt.dualIso() ).arg( job.receipt.dualIsoInterpolation() )
+            .arg( job.receipt.dualIsoAliasMap() ).arg( job.receipt.dualIsoFrBlending() ) );
 
     const int launchExp = job.anchorKeyframe.exposure;
     const int launchTemp = job.anchorKeyframe.temperature;
@@ -27942,6 +28631,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     job.deadline = automatedLookWorkDeadline();
     const auto sampledDeadline = job.deadline;
     const int sampledAnchor = job.anchorKeyframe.frameIndex;
+    const int sampledExcursion = job.config.maxExposureExcursion;
     const auto sampledTarget = automatedLookTarget();
     // Keep the original key positions to identify edits during sampling.
     const auto sampledTicket = m_nextClipAdmission.pending() ? m_nextClipAdmission.ticket() : 0;
@@ -27951,7 +28641,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     job.requireDarkFrame = ReceiptApplier::snapshotLiveDarkFrame( job.receipt, m_pMlvObject, ui->lineEditDarkFrameFile->text() );
     if( job.requireDarkFrame )
     {
-        job.expectedDarkFrame = ReceiptApplier::loadedDarkFrameDigest( m_pMlvObject );
+        job.expectedDarkFrame = DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject );
         if( !job.receipt.darkFrameDigest().isEmpty()
             && job.receipt.darkFrameDigest() != QString::fromLatin1( job.expectedDarkFrame.toHex() ) )
             job.expectedDarkFrame.clear();
@@ -27961,6 +28651,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     const auto sampledSourceStamp = job.expectedSourceStamp;
     const bool sampledRequireSourceIdentity = job.requireSourceIdentity;
     m_completedLookSample = {};
+    const auto launchCalibration = job.calibration;
+    const auto launchDarkFrame = job.liveDarkFrame;
     // PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: the sampler works in a child process, so that its decoding is not in the process
     // that presents (DynamicLookAssistProcess.h). A clip the child cannot take, and any failure, is sampled here instead.
     DynamicLookAssistSampler::IsolatedSampler childSampler;
@@ -27973,9 +28665,9 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     m_dynamicLookAssistSampler.start(
         std::move( job ),
         this,
-        [this, launchExp, launchTemp, launchTint, cutIn0, cutOut0, sampledDeadline, sampledAnchor, sampledTarget,
-         sampledTicket, savedCurve, totalFrames, sampledSourceStamp, sampledRequireSourceIdentity,
-         requireDarkFrame, sampledDarkFrame]( const DynamicLookAssistSampler::Result &result )
+        [this, launchExp, launchTemp, launchTint, cutIn0, cutOut0, sampledDeadline, sampledAnchor, sampledExcursion, sampledTarget,
+         sampledTicket, savedCurve, totalFrames, sampledSourceStamp, sampledRequireSourceIdentity, requireDarkFrame, sampledDarkFrame,
+         launchGrade, launchCalibration, launchDarkFrame, inputsDigest]( const DynamicLookAssistSampler::Result &result )
         {
             logInteractionEvent( QStringLiteral("look_assist.dynamic.sampler"), result.recordFields() );
             const auto resumeIfWaiting = [this]( const void *identity )
@@ -27999,9 +28691,12 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                     || sampledDarkFrame != ReceiptApplier::loadedDarkFrameDigest( m_pMlvObject ) ) )
                 || ( !sampledSourceStamp.isEmpty() && currentStampMatchesClip && !m_clipOpenSourceStamp.isEmpty()
                      && sampledSourceStamp != m_clipOpenSourceStamp );
-            if( result.cancelled || !result.success || sourceMismatch
-                || std::chrono::steady_clock::now() >= sampledDeadline
+            const auto expired = [sampledDeadline]() { return std::chrono::steady_clock::now() >= sampledDeadline; };
+            if( result.cancelled || !result.success || sourceMismatch || expired()
                 || ( !result.allSamplesMeasured && ( preparing || !result.curve.isDynamic() ) )
+                || ( result.allSamplesMeasured && !look_assist_lifecycle::measuredCurveFitsCut(
+                         result.curve, cutIn0, cutOut0, sampledAnchor ) )
+                || !lookassist::lookAssistCurveWithinExcursion( result.curve, launchExp, sampledExcursion )
                 || ( preparing ? !curveMatchesPlaybackCut( result.curve, cutIn0, cutOut0, sampledAnchor )
                                : !look_assist_lifecycle::savedCurveFitsClip( result.curve, totalFrames ) ) )
             {
@@ -28032,6 +28727,16 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             }
 
             clearDynamicPendingTrim();
+            if( launchGrade.isEmpty() || launchGrade != dynamicSamplingGrade()
+                || !look_assist_lifecycle::curveFitsSource( result.curve, totalFrames ) )
+            {
+                logInteractionEvent( QStringLiteral("look_assist.dynamic.sample_rejected"),
+                                     QStringLiteral("reason=grade_changed") );
+                noteDynamicLookSampleRefused();
+                resumeIfWaiting( result.receiptIdentity );
+                return;
+            }
+            // Preserve any manual exposure / WB trims made by the user while sampling was in flight.
             const int dExp = ui->horizontalSliderExposure->value() - launchExp;
             const int dTemp = ui->horizontalSliderTemperature->value() - launchTemp;
             const int dTint = ui->horizontalSliderTint->value() - launchTint;
@@ -28048,17 +28753,32 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             const QString curveSource = ( deliveredKeys == measuredKeys )
                 ? QStringLiteral("measured")
                 : ( keptSavedEdit ? QStringLiteral("saved_edit") : QStringLiteral("live_trim") );
+            // Reading the grade above can wait for a render that holds the RAW lock. The curve may still not land late.
+            if( expired() )
+            {
+                logInteractionEvent( QStringLiteral("look_assist.dynamic.sample_rejected"),
+                                     QStringLiteral("reason=deadline") );
+                noteDynamicLookSampleRefused();
+                resumeIfWaiting( result.receiptIdentity );
+                return;
+            }
             ACTIVE_RECEIPT->setLookAssistKeyframes( deliveredKeys );
             m_lookAssistAnalysisCache.updateKeyframes( ACTIVE_RECEIPT, ACTIVE_RECEIPT->lookAssistKeyframes() );
             m_activeDynamicLookCurve = landedCurve;
             m_activeDynamicLookReceipt = ACTIVE_RECEIPT;
+            m_sampledDarkFrame = launchDarkFrame;
             if( !result.allSamplesMeasured ) m_failedAutomatedLookGeneration = result.generation;
             const QString acceptedDeliveredKeys = m_nextClipAdmission.current( sampledTicket )
                 ? deliveredKeys
                 : QString();
             if( result.allSamplesMeasured && sourceVerified )
                 m_completedLookSample = { sampledTarget, result.generation, cutIn0, cutOut0,
-                                          sampledAnchor, measuredKeys, acceptedDeliveredKeys };
+                                          sampledAnchor, measuredKeys, acceptedDeliveredKeys,
+                                          look_assist_lifecycle::sampledGrade(
+                                              launchGrade, landedCurve.keyframes.size(),
+                                              ui->horizontalSliderExposure->value(),
+                                              ui->horizontalSliderTemperature->value(),
+                                              ui->horizontalSliderTint->value() ) };
             m_dynamicGpuConfigCachePrewarmedDigest = 0;
             invalidateGpuPreviewProcessingConfigCache();
             if( landedCurve.isDynamic() && m_pMlvObject )
@@ -28067,7 +28787,9 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             }
             logInteractionEvent(
                 QStringLiteral("look_assist.dynamic.sample_complete"),
-                QStringLiteral("keyframes=%1 dynamic=%2 curve_source=%3 measured_keyframes=%4 measured_dynamic=%5 trim_exp=%6 trim_temp=%7 trim_tint=%8 keys=%9 measured_keys=%10")
+                QStringLiteral("keyframes=%1 dynamic=%2 curve_source=%3 measured_keyframes=%4 measured_dynamic=%5 trim_exp=%6 trim_temp=%7 trim_tint=%8 keys=%9 measured_keys=%10"
+                               " curve_sha256=%11 measured=%12 binding_sha256=%13 open_generation=%14 inputs_sha256=%15"
+                               " raw_black=%16 raw_white=%17 chroma_smooth=%18")
                     .arg( static_cast<int>( landedCurve.keyframes.size() ) )
                     .arg( bool01( landedCurve.isDynamic() ) )
                     .arg( curveSource )
@@ -28077,7 +28799,16 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                     .arg( dTemp )
                     .arg( dTint )
                     .arg( deliveredKeys )
-                    .arg( measuredKeys ) );
+                    .arg( measuredKeys )
+                    .arg( QString::fromLatin1( QCryptographicHash::hash(
+                        ACTIVE_RECEIPT->lookAssistKeyframes().toUtf8(), QCryptographicHash::Sha256 ).toHex() ) )
+                    .arg( bool01( result.allSamplesMeasured ) )
+                    .arg( dynamicReplayBinding( &launchCalibration ) )
+                    .arg( m_clipOpenGeneration )
+                    .arg( inputsDigest )
+                    .arg( ui->horizontalSliderRawBlack->value() )
+                    .arg( ui->horizontalSliderRawWhite->value() )
+                    .arg( toolButtonChromaSmoothCurrentIndex() ) );
             clearLookAssistProgress();
             requestFrameRefresh( true, "look-assist-dynamic-ready" );
             maybeResumeAutoPlayNextAfterLookAssist( ACTIVE_RECEIPT );
@@ -28160,6 +28891,7 @@ GpuPreviewProcessingConfig MainWindow::gpuPreviewProcessingConfigForCurrentSetti
 void MainWindow::clearPresentationForClipOpen( const char *reason )
 {
     m_dynamicLookAssistSampler.cancel();
+    releaseDynamicAutoCalibrationWaitProgress();
     m_activeDynamicLookCurve.keyframes.clear();
     m_activeDynamicLookReceipt = nullptr;
     // PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-SETUP-1 Row A: a clip close/open frees the prewarm's staged recon pair
@@ -28192,20 +28924,20 @@ void MainWindow::clearPresentationForClipOpen( const char *reason )
             m_pScene->setSceneRect( 0, 0, 10, 10 );
         }
         ui->graphicsView->viewport()->update();
-        qApp->processEvents( QEventLoop::ExcludeUserInputEvents
-                           | QEventLoop::ExcludeSocketNotifiers );
+        pumpInsideWork( m_workPumping, []() { qApp->processEvents( QEventLoop::ExcludeUserInputEvents
+                                                                 | QEventLoop::ExcludeSocketNotifiers ); } );
     }
 }
 
-void MainWindow::requestFrameRefresh( bool resetCurrentFrameCache, const char *reason )
+void MainWindow::requestFrameRefresh( bool resetCurrentFrameCache, const char *reason, const std::function<bool()> &mayStart )
 {
     // A pump turn must not reset the frame cache under the analysis. The analysis's own GUI-side steps are not a turn.
     if( m_lookAssistPump.pumping() )
     {
         const QByteArray heldReason( reason ? reason : "" );
-        m_lookAssistPump.hold( [this, resetCurrentFrameCache, heldReason]()
+        m_lookAssistPump.hold( [this, resetCurrentFrameCache, heldReason, mayStart]()
         {
-            requestFrameRefresh( resetCurrentFrameCache, heldReason.constData() );
+            requestFrameRefresh( resetCurrentFrameCache, heldReason.constData(), mayStart );
         } );
         return;
     }
@@ -28223,27 +28955,48 @@ void MainWindow::requestFrameRefresh( bool resetCurrentFrameCache, const char *r
             .arg( bool01( ui->actionPlay->isChecked() ) )
             .arg( ui->horizontalSliderPosition->value() ) );
 
-    if( resetCurrentFrameCache && m_pMlvObject )
+    const auto markChanged = [this, resetCurrentFrameCache]()
     {
-        resetMlvCachedFrame( m_pMlvObject );
-    }
+        if( resetCurrentFrameCache && m_pMlvObject )
+        {
+            resetMlvCachedFrame( m_pMlvObject );
+        }
 
-    invalidateDisplayPreviewCache();
-    m_frameChanged = true;
+        invalidateDisplayPreviewCache();
+        m_frameChanged = true;
+    };
+    // With mayStart nothing is marked before the draw, where the frame timer could pick it up after the last moment.
+    if( !mayStart ) markChanged();
 
     if( !m_fileLoaded ) return;
 
     const auto attempts = std::make_shared<int>( 0 );
     const auto retry = std::make_shared<std::function<void()>>();
     const std::weak_ptr<std::function<void()>> weakRetry( retry );
-    *retry = [this, attempts, weakRetry, refreshReason]()
+    *retry = [this, attempts, weakRetry, refreshReason, markChanged, mayStart]()
     {
+        if( mayStart )
+        {
+            // Busy: everything that would make timerFrameEvent() leave the frame marked and undrawn.
+            const bool busy = m_frameStillDrawing || m_lookAssistPump.sessionOpen() || m_dontDraw || m_inOpeningProcess
+                || !m_exportQueue.empty();
+            // The last question before the draw below. A frame that slips through after it is an ordinary picture of the grade as it is:
+            // the wait that asked for it takes no preview once it is over.
+            const auto step = look_assist_lifecycle::boundedRefreshStep( m_fileLoaded, mayStart(), busy );
+            if( step == look_assist_lifecycle::RefreshStep::Drop ) return;
+            if( step == look_assist_lifecycle::RefreshStep::Draw )
+            {
+                markChanged();
+                timerFrameEvent();
+                return;
+            }
+        }
         // Holds off during a Look Assist analysis: m_frameChanged stays set, and the analysis's caller refreshes on landing.
-        if( !m_fileLoaded || !m_frameChanged || m_lookAssistPump.sessionOpen() )
+        else if( !m_fileLoaded || !m_frameChanged || m_lookAssistPump.sessionOpen() )
         {
             return;
         }
-        if( !m_frameStillDrawing )
+        else if( !m_frameStillDrawing )
         {
             timerFrameEvent();
             return;
@@ -28780,7 +29533,7 @@ int MainWindow::toolButtonBadPixelsIntMethodCurrentIndex()
 }
 
 //Get toolbutton index of chroma smooth
-int MainWindow::toolButtonChromaSmoothCurrentIndex()
+int MainWindow::toolButtonChromaSmoothCurrentIndex() const
 {
     if( ui->toolButtonChromaOff->isChecked() ) return 0;
     else if( ui->toolButtonChroma2x2->isChecked() ) return 1;
@@ -29364,7 +30117,8 @@ void MainWindow::on_horizontalSliderDualIsoEvCorrection_valueChanged(int positio
         if( m_frameStillDrawing ) return;
         if( !m_fileLoaded ) return;
         drainLookAssistWorkers( "dual_iso_ev_correction_edit" );
-        m_pMlvObject->llrawproc->diso_auto_correction = -m_pMlvObject->llrawproc->diso_auto_correction;
+        m_pMlvObject->llrawproc->diso_auto_correction =
+            dualIsoMethodForReset( m_pMlvObject->llrawproc->diso_auto_correction, activeLookIsDynamic() );
     }
 
     if( !m_fileLoaded ) return;
@@ -29391,7 +30145,8 @@ void MainWindow::on_horizontalSliderDualIsoBlackDelta_valueChanged(int position)
         if( m_frameStillDrawing ) return;
         if( !m_fileLoaded ) return;
         drainLookAssistWorkers( "dual_iso_black_delta_edit" );
-        m_pMlvObject->llrawproc->diso_auto_correction = -m_pMlvObject->llrawproc->diso_auto_correction;
+        m_pMlvObject->llrawproc->diso_auto_correction =
+            dualIsoMethodForReset( m_pMlvObject->llrawproc->diso_auto_correction, activeLookIsDynamic() );
     }
 
     if( !m_fileLoaded ) return;
@@ -31162,11 +31917,6 @@ void MainWindow::setPlaybackQualityIndicatorVisible( bool visible, bool persist 
     m_playbackQualityIndicatorVisible = visible;
     if ( ui->actionPlaybackShowQualityIndicator )
         ui->actionPlaybackShowQualityIndicator->setChecked( visible );
-    if ( m_pPlaybackQualityIndicator )
-    {
-        if ( visible ) m_pPlaybackQualityIndicator->show();
-        else m_pPlaybackQualityIndicator->hide();
-    }
     if ( persist )
     {
         playbackQualityShowIndicatorWriteToSettings( visible );
@@ -31205,14 +31955,7 @@ void MainWindow::updatePlaybackQualityIndicator( void )
      * visibility/text writes when the indicator is hidden. */
     if ( m_pPlaybackQualityIndicator )
     {
-        if ( m_playbackQualityIndicatorVisible && m_pPlaybackQualityIndicator->isHidden() )
-        {
-            m_pPlaybackQualityIndicator->show();
-        }
-        else if ( !m_playbackQualityIndicatorVisible && !m_pPlaybackQualityIndicator->isHidden() )
-        {
-            m_pPlaybackQualityIndicator->hide();
-        }
+        m_pPlaybackQualityIndicator->setIndicatorVisible( m_playbackQualityIndicatorVisible );
     }
 
     const int envScale = playback_scale_factor_env_override();
@@ -34134,6 +34877,7 @@ void MainWindow::deleteFileFromSession( void )
         if( row < 0 ) continue;
         int delrow = m_pProxyModel->mapFromSource( m_pModel->index( row, 0, QModelIndex() ) ).row();
         //Remove item from Session List & Remove slider memory
+        m_lookAssistDependsOnDynamic.remove( GET_RECEIPT( row ) );
         m_pModel->removeRow( row, QModelIndex() );
         //influences actual loaded clip?
         if( currentRow > delrow ) currentRow--;
@@ -35001,6 +35745,8 @@ void MainWindow::exportHandler( void )
         //If not running save number of jobs
         numberOfJobs = m_exportQueue.size();
         m_exportAbortPressed = false;
+        m_exportRenderFailed = false;
+        m_pScripting->resetNextScriptInputTiff(); //a failed or aborted batch ran no script, which is what clears it otherwise
         jobNumber = 0;
         // r4 (adversary A3/A4): a new batch starts with a full retry budget, and no earlier batch's retry
         // timer drives it; the export holds a clip until its final reopen.
@@ -35102,6 +35848,7 @@ void MainWindow::exportHandler( void )
                 anchorKf.temperature = ui->horizontalSliderTemperature->value();
                 anchorKf.tint = ui->horizontalSliderTint->value();
                 lookassist::LookAssistKeyframeCurve exportCurve;
+                // No question for the time: an export has no deadline, and it needs the whole analysis.
                 const bool sampledOk = ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,
                                                                                      m_pProcessingObject,
                                                                                      cutIn0,
@@ -35111,7 +35858,8 @@ void MainWindow::exportHandler( void )
                                                                                      ds,
                                                                                      1,
                                                                                      lookassist::LookAssistDynamicConfig(),
-                                                                                     &exportCurve )
+                                                                                     &exportCurve, nullptr, nullptr, {},
+                                                                                     nullptr, nullptr, nullptr, m_exportQueue.first() )
                                        && !exportCurve.isEmpty();
                 export_receipt::DynamicPendingTrimDelta pendingTrim;
                 const auto pendingTrimIt = m_exportPendingDynamicTrims.find( m_exportQueue.first() );
@@ -35218,7 +35966,13 @@ void MainWindow::exportHandler( void )
         resetExportOpenAbortRetries();
         m_exportInProgress = false;
 
-        if( !m_exportAbortPressed )
+        if( m_exportRenderFailed && !m_exportAbortPressed )
+        {
+            //RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a file of this batch is incomplete (already reported): no post-export script
+            if( ui->actionNotificationExportFinished->isChecked() )
+                QMessageBox::warning( this, tr( "Export" ), tr( "Not every file was exported completely." ) );
+        }
+        else if( !m_exportAbortPressed )
         {
             //Start export script when ready
             m_pScripting->executePostExportScript();
@@ -35270,6 +36024,26 @@ void MainWindow::on_actionPlay_triggered(bool checked)
     // 22 A1 on 5ae42410): BEFORE the no-audio return, so a Play of a clip with no audio reports none (never the previous Play's)
     if( checked && m_pAudioPlayback ) m_pAudioPlayback->clearStartReport();
 
+    const auto replayEvidence = [this, checked]() -> QString {
+        if( !checked || !m_activeDynamicLookReceipt || !m_pMlvObject || !m_pMlvObject->llrawproc ) return {};
+        // The toggle has applied the runtime policy. Keep overrides separate
+        // from selected controls and from the pre-Play grade binding.
+        return QStringLiteral(" binding_sha256=%1 open_generation=%2 play_raw=%3 play_iso=%4 play_interp=%5"
+                              " play_alias=%6 play_fullres=%7 play_force_mean=%8 play_disable_alias=%9 play_scale=%10"
+                              " play_raw_black=%11 play_raw_white=%12 play_chroma=%13")
+            .arg( dynamicReplayBinding() ).arg( m_clipOpenGeneration )
+            .arg( llrpGetFixRawMode( m_pMlvObject ) )
+            .arg( llrpGetDualIsoMode( m_pMlvObject ) )
+            .arg( llrpGetDualIsoInterpolationMethod( m_pMlvObject ) )
+            .arg( llrpGetDualIsoAliasMapMode( m_pMlvObject ) )
+            .arg( llrpGetDualIsoFullResBlendingMode( m_pMlvObject ) )
+            .arg( llrpGetDualIsoPlaybackForceMean23( m_pMlvObject ) )
+            .arg( llrpGetDualIsoPlaybackForceDisableAliasMap( m_pMlvObject ) )
+            .arg( m_dualIsoPlaybackPolicyScale )
+            .arg( ui->horizontalSliderRawBlack->value() )
+            .arg( ui->horizontalSliderRawWhite->value() )
+            .arg( toolButtonChromaSmoothCurrentIndex() );
+    };
     //If no audio, we have nothing to do here
     if( !doesMlvHaveAudio( m_pMlvObject ) )
     {
@@ -35278,7 +36052,7 @@ void MainWindow::on_actionPlay_triggered(bool checked)
             QStringLiteral("checked=%1 reason=no_audio action_checked=%2 position=%3")
                 .arg( bool01( checked ) )
                 .arg( bool01( ui->actionPlay->isChecked() ) )
-                .arg( ui->horizontalSliderPosition->value() ) );
+                .arg( ui->horizontalSliderPosition->value() ) + replayEvidence() );
         return;
     }
 
@@ -35314,12 +36088,18 @@ void MainWindow::on_actionPlay_triggered(bool checked)
             .arg( bool01( checked ) )
             .arg( bool01( ui->actionPlay->isChecked() ) )
             .arg( ui->horizontalSliderPosition->value() )
-            .arg( bool01( m_tryToSyncAudio ) ) );
+            .arg( bool01( m_tryToSyncAudio ) ) + replayEvidence() );
 }
 
 void MainWindow::applyEffectiveDualIsoPlaybackSettings( void )
 {
+    m_dualIsoPlaybackPolicyScale = 0;
     if( !m_fileLoaded ) return;
+
+    // Record the scale that chose both alias overrides, even if the flags
+    // themselves do not change. Reading it again at trigger time can differ.
+    const int effectiveScale = effectivePlaybackScaleFactorForRequest();
+    m_dualIsoPlaybackPolicyScale = effectiveScale;
 
     const DualIsoPlaybackRuntimeSettings settings = effectiveDualIsoPlaybackRuntimeSettings(
                 playbackPolicyActive(),
@@ -35330,7 +36110,7 @@ void MainWindow::applyEffectiveDualIsoPlaybackSettings( void )
                 toolButtonDualIsoAliasMapCurrentIndex(),
                 toolButtonDualIsoFullresBlendingCurrentIndex(),
                 ui->actionUseFastProcessingForPlayback->isChecked(),
-                effectivePlaybackScaleFactorForRequest() );
+                effectiveScale );
 
     const int mean23OverrideValue = settings.playbackForceMean23 ? 1 : 0;
 
@@ -35338,7 +36118,6 @@ void MainWindow::applyEffectiveDualIsoPlaybackSettings( void )
      * / FR-blending downgrade IF the runtime scale is >= 4". We use the
      * same resolved scale as the render request so the policy decision tracks
      * the actual buffer the worker thread renders. */
-    const int effectiveScale = effectivePlaybackScaleFactorForRequest();
     const bool scaleGate = ( effectiveScale >= 4 );
     const bool dualIsoActive =
         m_fileLoaded
@@ -42318,6 +43097,10 @@ void MainWindow::toolButtonBadPixelsIntMethodChanged( void )
 //Chroma Smooth changed
 void MainWindow::toolButtonChromaSmoothChanged( void )
 {
+    // The new grade of a click on Dynamic would put the baseline over this choice: it is not made, as after a slider edit.
+    if( m_fileLoaded && SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 && ACTIVE_RECEIPT
+     && ACTIVE_RECEIPT == m_dynamicRegradeReceipt && ACTIVE_RECEIPT->lookAssistRegradePending() )
+        invalidateLookAssistAsyncOnManualEdit( "chroma_smooth" );
     drainLookAssistWorkers( "chroma_smooth_edit" );
     switch( toolButtonChromaSmoothCurrentIndex() )
     {
@@ -42443,24 +43226,33 @@ void MainWindow::toolButtonDualIsoChanged( void )
 
 void MainWindow::on_DualIsoPatternComboBox_currentIndexChanged(int index)
 {
+    // An edit made while a frame is drawing waits for the end of that render: the decoder must not keep another pattern than shown.
+    m_pendingDualIsoPattern = m_fileLoaded && m_frameStillDrawing ? index : -1;
     if( !m_fileLoaded || m_frameStillDrawing ) return;
 
     drainLookAssistWorkers( "dual_iso_pattern_edit" );
     m_pMlvObject->llrawproc->diso_pattern =
         dualIsoCorePatternFromUiIndex( index );
 
-    if( m_pMlvObject->llrawproc->diso_validity == DISO_FORCED || m_pMlvObject->llrawproc->diso_auto_correction == 2 )
-    {
-        m_pMlvObject->llrawproc->diso_auto_correction = -2;
-        m_pMlvObject->llrawproc->diso_ev_correction = 1;
-        m_pMlvObject->llrawproc->diso_black_delta = -1;
-    }
+    dualIsoResetForPattern( *m_pMlvObject->llrawproc,
+                            m_pMlvObject->llrawproc->diso_validity == DISO_FORCED, activeLookIsDynamic() );
 
     llrpResetFpmStatus(m_pMlvObject);
     llrpResetBpmStatus(m_pMlvObject);
     resetMlvCache( m_pMlvObject );
     resetMlvCachedFrame( m_pMlvObject );
     m_frameChanged = true;
+}
+
+void MainWindow::applyPendingDualIsoPattern()
+{
+    if( m_pendingDualIsoPattern < 0 || !m_fileLoaded || m_frameStillDrawing ) return;
+    const int index = m_pendingDualIsoPattern;
+    // The frame that was drawing can have put the pattern it detected on the control.
+    ui->DualIsoPatternComboBox->blockSignals( true );
+    ui->DualIsoPatternComboBox->setCurrentIndex( index );
+    ui->DualIsoPatternComboBox->blockSignals( false );
+    on_DualIsoPatternComboBox_currentIndexChanged( index );
 }
 
 void MainWindow::on_toolButtonDualIsoMatchExposures1_clicked()
@@ -42532,12 +43324,7 @@ void MainWindow::toolButtonDarkFrameSubtractionChanged( bool checked )
         ui->toolButtonDarkFrameSubtractionFile->setEnabled( true );
     }
 
-    // Force dual ISO black delta auto correction
-    if( m_pMlvObject->llrawproc->diso_auto_correction > 0 )
-    {
-        m_pMlvObject->llrawproc->diso_auto_correction = -m_pMlvObject->llrawproc->diso_auto_correction;
-        m_pMlvObject->llrawproc->diso_black_delta = -1;
-    }
+    dualIsoResetForDarkFrame( *m_pMlvObject->llrawproc, activeLookIsDynamic() );
 
     //Force bad pixels and stripes calculation b/c dark frame processing happens before
     llrpResetBpmStatus(m_pMlvObject);
@@ -43387,7 +44174,7 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
           && look_assist_lifecycle::shouldRestoreBaselineOnToggleOff(
                  ACTIVE_RECEIPT->lookAssistBaselineValid(),
                  hadLandedGradeBeforeToggle ) );
-    if( needsBaselineRestore )
+    if( needsBaselineRestore && !m_lookToggleRenderIdle )   // idle: already waited
     {
         constexpr int kToggleDrainBoundMs = 2000;
         int toggleWaitMs = 0;
@@ -43406,8 +44193,12 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
     }
     ACTIVE_RECEIPT->setLookAssistEnabled( checked );
     invalidateLookAssistAsyncOnDisable( ACTIVE_RECEIPT, "toggle_off" );   // r15 (sol r14 B1): no-op when checked
+    // Off, on, or a new flavor: an async result dispatched before this no longer describes what the user asked for.
+    ++m_lookAssistAsyncGeneration;
+    if( activeLookIsDynamic() ) m_lookAssistAsyncTarget = nullptr;   // off: kept, as before
     ui->checkBoxLookAssistDynamic->setEnabled( m_fileLoaded && checked );
     m_dynamicLookAssistSampler.cancel();
+    releaseDynamicAutoCalibrationWaitProgress();
     clearDynamicPendingTrim();
     m_activeDynamicLookCurve.keyframes.clear();
     m_activeDynamicLookReceipt = nullptr;
@@ -43416,14 +44207,13 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
     m_lookAssistFallbackRetryAttemptedReceipts.remove( ACTIVE_RECEIPT );
     m_lookAssistFallbackRetryQueues.remove( ACTIVE_RECEIPT );
     if( !checked ) ACTIVE_RECEIPT->setLookAssistGradeLanded( false );
+    ACTIVE_RECEIPT->setLookAssistRegradePending( checked );   // until the new grade lands
+    m_dynamicRegradeReceipt = m_lookToggleRenderIdle ? ACTIVE_RECEIPT : nullptr;
     ++m_lookAssistDeferredGeneration;
     clearLookAssistPendingAfterPlay();
     ++m_lookLabelSlidersApplied;   // r18 (adversary r17 dc21c1c9 A1): the switch regrades, so the kept label reads the click (sameGrade)
     labelFollowsActiveSliders( ACTIVE_RECEIPT );   // r17 (adversary r17 4fcae002 A1): the switch regrades this receipt's sliders
     updateLookLabel();
-
-    // Off, on, or a new flavor: an async result dispatched before this no longer describes what the user asked for.
-    ++m_lookAssistAsyncGeneration;
 
     if( checked )
     {
@@ -43699,22 +44489,76 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
     if( !m_fileLoaded || !ACTIVE_RECEIPT || !receiptOwnedByLoadedClip( "look-assist-dynamic-toggle" ) )
         return;
 
-    m_dynamicLookAssistSampler.cancel();
-    clearDynamicPendingTrim();
-    ACTIVE_RECEIPT->setLookAssistDynamic( checked );
-    logInteractionEvent(
-        QStringLiteral("look_assist.dynamic.toggle"),
-        QStringLiteral("checked=%1 look_assist_enabled=%2 frame=%3")
-            .arg( bool01( checked ) )
-            .arg( bool01( ACTIVE_RECEIPT->lookAssistEnabled() ) )
-            .arg( ui->horizontalSliderPosition->value() ) );
-
-    if( !checked )
+    // A grade that a Dynamic-only step shapes, landed and not edited since, or one still being made: again for this mode, on the
+    // path of a flavor change. An edited grade stays as the user left it.
+    const bool dependsOnMode = look_assist_lifecycle::dynamicClickRegrades(
+        ACTIVE_RECEIPT->lookAssistEnabled(), m_lookAssistAsyncTarget == ACTIVE_RECEIPT,
+        m_lookAssistDependsOnDynamic.value( ACTIVE_RECEIPT ), lookAssistSliderState() );
+    // To on without a new grade: the clip is sampled for the grade on screen, if at all.
+    const bool samples = !dependsOnMode && export_receipt::shouldStartDynamicLookAssistOnToggle(
+        checked,
+        ACTIVE_RECEIPT->lookAssistEnabled(),
+        m_lookAssistSafetyFallbackReceipts.contains( ACTIVE_RECEIPT ),
+        export_receipt::isLookAssistDisabledByEnv() );
+    constexpr int kToggleDrainBoundMs = 2000;   // as for the Look Assist check box
+    int waitedMs = 0;
+    DynamicLookAssistSampler::RawRead raw;
+    // The preparation first: one that ends can still hand the render thread something.
+    const auto work = [this, samples, &raw]()
     {
+        look_assist_lifecycle::DynamicClickWork now;
+        if( samples )   // this read is all that such a click needs, and the sampler below gets it: nothing after the change takes the lock
+        {
+            now.rawState = !raw.take( m_pMlvObject );
+            return now;
+        }
+        {
+            std::unique_lock<std::mutex> lk( m_playbackPrepMutex, std::try_to_lock );
+            now.prep = !lk.owns_lock() || m_playbackPrepInFlight.inFlightLocked();
+            now.prepQueued = !lk.owns_lock() || m_playbackPrepPendingValid;
+        }
+        now.render = m_pRenderThread && !m_pRenderThread->isIdleNoWaitWithWarms( &now.warmQueued );
+        now.analysis = m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0;
+        return now;
+    };
+    const auto lastWait = [this, checked, samples]()
+    {
+        if( samples ) return;
+        waitForRenderThreadIdleBeforeCoreMutation( checked ? "look-assist-dynamic-on" : "look-assist-dynamic-off" );
+    };
+    const auto renderIdle = [&]()   // only a new grade uses the time of an automated preparation
+    {
+        QElapsedTimer clock;
+        clock.start();
+        return ( !dependsOnMode || automatedLookBudgetAvailable( kToggleDrainBoundMs ) )
+            && look_assist_lifecycle::waitForDynamicClick( kToggleDrainBoundMs, dependsOnMode,
+                   [&clock]() { return clock.elapsed(); }, []( int ms ) { QThread::msleep( ms ); }, work, lastWait, &waitedMs )
+            && ( !dependsOnMode || automatedLookBudgetAvailable() );
+    };
+    const auto takeBack = [&]()
+    {
+        const QSignalBlocker blocker( ui->checkBoxLookAssistDynamic );
+        ui->checkBoxLookAssistDynamic->setChecked( ACTIVE_RECEIPT->lookAssistDynamic() );
+        logInteractionEvent(
+            QStringLiteral("look_assist.dynamic.render_wait_timeout_skip"),
+            QStringLiteral("waited_ms=%1 bound_ms=%2").arg( waitedMs ).arg( kToggleDrainBoundMs ) );
+    };
+    const auto change = [this, checked]()
+    {
+        m_dynamicLookAssistSampler.cancel();
+        releaseDynamicAutoCalibrationWaitProgress();
+        clearDynamicPendingTrim();
+        ACTIVE_RECEIPT->setLookAssistDynamic( checked );
+        logInteractionEvent(
+            QStringLiteral("look_assist.dynamic.toggle"),
+            QStringLiteral("checked=%1 look_assist_enabled=%2 frame=%3")
+                .arg( bool01( checked ) )
+                .arg( bool01( ACTIVE_RECEIPT->lookAssistEnabled() ) )
+                .arg( ui->horizontalSliderPosition->value() ) );
         ACTIVE_RECEIPT->setLookAssistKeyframes( QString() );
         m_activeDynamicLookCurve.keyframes.clear();
         m_activeDynamicLookReceipt = nullptr;
-        waitForRenderThreadIdleBeforeCoreMutation( "look-assist-dynamic-off" );
+        if( checked ) return;
         if( m_pProcessingObject )
         {
             processingSetExposureStops( m_pProcessingObject,
@@ -43725,19 +44569,26 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
         }
         invalidateGpuPreviewProcessingConfigCache();
         requestFrameRefresh( true, "look-assist-dynamic-off" );
-        return;
+    };
+    const auto regrade = [this]()
+    {
+        m_lookAssistApplied.flavorChanged( ACTIVE_RECEIPT, true );
+        m_lookAssistAsyncTarget = nullptr;   // the analysis of the other mode, which the handler below ends
+        m_lookAssistFlavorOutcome.clear();
+        const QScopedValueRollback<bool> idle( m_lookToggleRenderIdle, true );
+        on_checkBoxLookAssistEnable_clicked( true );
+    };
+    if( !look_assist_lifecycle::applyDynamicClick( dependsOnMode, checked, samples, renderIdle, takeBack, change, regrade )
+     || !samples ) return;
+
+    // Until now the pattern control could show another pattern than the one the decoder found (drawFrameReady).
+    const DynamicLookAssistSampler::RawRead::Use use( raw );
+    const llrawproc_runtime_state_t &live = raw.state();
+    if( m_pendingDualIsoPattern < 0 && toolButtonDualIsoCurrentIndex() > 0 && live.diso_pattern < 0 )
+    {
+        const QSignalBlocker blocker( ui->DualIsoPatternComboBox );
+        ui->DualIsoPatternComboBox->setCurrentIndex( dualIsoUiPatternIndexFromCorePattern( live.diso_pattern ) );
     }
-
-    ACTIVE_RECEIPT->setLookAssistKeyframes( QString() );
-    m_activeDynamicLookCurve.keyframes.clear();
-    m_activeDynamicLookReceipt = nullptr;
-    if( !export_receipt::shouldStartDynamicLookAssistOnToggle(
-            checked,
-            ACTIVE_RECEIPT->lookAssistEnabled(),
-            m_lookAssistSafetyFallbackReceipts.contains( ACTIVE_RECEIPT ),
-            export_receipt::isLookAssistDisabledByEnv() ) )
-        return;
-
     startDynamicLookAssistSamplingForReceipt(
         ACTIVE_RECEIPT,
         ui->horizontalSliderPosition->value(),
@@ -45014,6 +45865,7 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
     if( m_pRenderThread && !releasePresentedFrameEarly )
         m_pRenderThread->releasePresentedFrameForRequestSerial( readyFrame.requestSerial );
     m_frameStillDrawing = renderThreadBusyForPlaybackAdvance( currentPlaybackAdvanceTarget() );
+    applyPendingDualIsoPattern();   // before the tail advance below starts another render
     m_playbackTailAdvanceMovedFrame = false;   // HFR-NATIVE-M16-1457-GUI-PRESENT-CADENCE-1: read by armPlaybackDueWake()
     if( ui->actionPlay->isChecked() )
     {
@@ -46015,7 +46867,10 @@ void MainWindow::drawFrameReady()
              && m_dualIsoPlaybackUiCache.autoCorrection == readyFrame.dualIsoAutoCorrection
              && m_dualIsoPlaybackUiCache.evCorrection == readyFrame.dualIsoEvCorrection
              && m_dualIsoPlaybackUiCache.blackDelta == readyFrame.dualIsoBlackDelta;
-            if( !dualIsoWidgetCacheHit )
+            // The cache outlives an edit and a change of the clip, so the control can show another pattern on a hit. A Dynamic sample
+            // needs the two to agree (captureCalibration). With Dynamic off the control is set as it always was.
+            if( !dualIsoWidgetCacheHit || ( activeLookIsDynamic()
+                && !dualIsoPatternIsLive( ui->DualIsoPatternComboBox->currentIndex(), readyFrame.dualIsoPattern ) ) )
             {
                 ui->DualIsoPatternComboBox->blockSignals( true );
                 ui->DualIsoPatternComboBox->setCurrentIndex( uiPattern );
@@ -46977,6 +47832,7 @@ void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)
         m_lookAssistAsyncTarget = nullptr;
         clearLookAssistPendingAfterPlay();
         m_dynamicLookAssistSampler.cancel();
+        releaseDynamicAutoCalibrationWaitProgress();
         m_lookAssistApplied.clearIf( ACTIVE_RECEIPT );
         m_cutInLookPending = generation;
         auto *retry = new QTimer( this );
@@ -47279,32 +48135,100 @@ void MainWindow::on_lineEditDarkFrameFile_textChanged(const QString &arg1)
 //Check if there is an update availlable
 void MainWindow::on_actionCheckForUpdates_triggered( void )
 {
+    showUpdateDialog( Updater::ChangeLog(), QString() );
+}
+
+void MainWindow::showUpdateDialog( const Updater::ChangeLog &found, const QString &downloadUrl )
+{
+    if( m_startupCheck.dialogOpen() ) return;
+    // Cancel any in-flight automatic startup check so its completion cannot stack a second modal
+    // updater or focus-pixel prompt on top of the manual dialog.
+    if( m_pUpdateChecker )
+    {
+        Updater *checker = m_pUpdateChecker;
+        m_pUpdateChecker = nullptr;
+        checker->cancel();
+        checker->deleteLater();
+    }
+    m_startupCheck.dialogOpened();
     CUpdaterDialog dialog( this, mlvAppUpdateReleasesUrl(), GITVERSION, false );
+    dialog.setFinishedResult( found, downloadUrl );
     dialog.exec();
+    if( m_startupCheck.dialogClosed( dialog.checkSucceeded() ) ) recordUpdateCheck( dialog.answeredOn() );
 
-    auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
-    set.setValue( "lastUpdateCheck", QDate::currentDate().toString() );
+    // After a result that came by itself this check starts by itself too, so it waits like that result, and a manual check
+    // made meanwhile drops it.
+    const quint64 ticket = m_startupCheck.ticket();
+    if( found.empty() ) checkFocusPixelUpdate();
+    else m_promptGates.run( [this, ticket]() { if( ticket == m_startupCheck.ticket() ) checkFocusPixelUpdate(); } );
 
-    checkFocusPixelUpdate();
+    // The dialog superseded a startup check and did not answer in its place. After the focus-pixel prompt, so the two
+    // cannot come up over each other.
+    if( m_startupCheck.owed() ) armStartupUpdateCheck();
+}
+
+void MainWindow::armStartupUpdateCheck( void )
+{
+    const quint64 ticket = m_startupCheck.ticket();
+    QTimer::singleShot( 1000, this, [this, ticket]() {
+        if( m_startupCheck.mayRun( ticket ) ) updateCheck();
+    } );
+}
+
+// Whether a prompt that opens by itself would stop work that is running now: an export with its preparation and its final
+// reopen, an import or a session being opened, one clip being replaced by another, the close of the window, the MAPP run (it
+// disables the window), any dialog, menu or native file dialog, and any wait in an event loop of its own.
+bool MainWindow::automaticPromptWouldInterrupt( void ) const
+{
+    return m_exportInProgress || m_inOpeningProcess || m_workPumping || m_closing || !isEnabled()
+        || QApplication::activeModalWidget() || QApplication::activePopupWidget()
+        || QThread::currentThread()->loopLevel() > 1;
 }
 
 //Autocheck for updates told there is an update
 void MainWindow::updateCheck(void)
 {
-    // The startup timer can fire during a Look Assist analysis, and the check runs an event loop of its own.
-    if( m_lookAssistPump.pumping() )
+    // The preference is read again: it can be switched off between arming and running.
+    if( m_startupCheck.dialogOpen() || !ui->actionAutoCheckForUpdates->isChecked() )
     {
-        m_lookAssistPump.hold( [this]() { updateCheck(); } );
         return;
     }
 
-    Updater *pUpdater = new Updater(this, mlvAppUpdateReleasesUrl(), GITVERSION);
-    if( pUpdater->isUpdateAvailable() ) on_actionCheckForUpdates_triggered();
-    else checkFocusPixelUpdate();
-    delete pUpdater;
+    const quint64 ticket = m_startupCheck.ticket();
+    if( m_lookAssistPump.pumping() )
+    {
+        m_lookAssistPump.hold( [this, ticket]() {
+            if( m_startupCheck.mayRun( ticket ) ) updateCheck();
+        } );
+        return;
+    }
 
-    auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
-    set.setValue( "lastUpdateCheck", QDate::currentDate().toString() );
+    if( m_pUpdateChecker )
+    {
+        return;
+    }
+
+    m_pUpdateChecker = new Updater(this, mlvAppUpdateReleasesUrl(), GITVERSION);
+    connect(m_pUpdateChecker, &Updater::checkFinished, this, [this, ticket](bool available, bool success) {
+        // The answer comes on whatever event loop is running, also one inside an export or a dialog. All of it waits until
+        // that work is done, or its prompts would stop the work until the user closes them.
+        m_promptGates.run( [this, ticket, available, success]() {
+            // Before the checker is taken: a dialog opened since has cancelled this one, and a newer check may be running.
+            if( !m_startupCheck.mayRun( ticket ) ) return;
+            Updater *checker = m_pUpdateChecker;
+            m_pUpdateChecker = nullptr;
+            const Updater::ChangeLog found = checker ? checker->getUpdateChangelog() : Updater::ChangeLog();
+            const QString downloadUrl = checker ? checker->getDownloadUrl() : QString();
+            const QDate day = checker ? checker->answeredOn() : QDate();
+            if( checker ) checker->deleteLater();
+
+            // Before the prompts: a manual check made while one of them is up can be a day newer.
+            if( m_startupCheck.answered( success ) ) recordUpdateCheck( day );
+            if( available ) showUpdateDialog( found, downloadUrl );
+            else checkFocusPixelUpdate();
+        } );
+    });
+    m_pUpdateChecker->checkForUpdatesAsync();
 }
 
 //Load Lut button pressed
@@ -47905,6 +48829,10 @@ void MainWindow::on_actionShowInstalledBadPixelMaps_triggered()
 void MainWindow::on_actionTranscodeAndImport_triggered()
 {
     TranscodeDialog *pTranscode = new TranscodeDialog( this );
+    m_modalPromptHold.begin();
+    const auto releasePrompts = qScopeGuard( [this]() {
+        for( const auto &work : m_modalPromptHold.end() ) work();
+    } );
     pTranscode->exec();
     QStringList list = pTranscode->importList();
     openMlvSet( list );

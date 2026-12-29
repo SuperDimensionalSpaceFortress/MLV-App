@@ -1242,6 +1242,55 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
     SAMPLE_OUT = ("Write-Output ('{name}=' + $(if ($null -eq $s.mean) {{ '<null>' }} else {{ ([double]$s.mean).ToString([Globalization.CultureInfo]::InvariantCulture) }}) + '|' + "
                   "(Test-VenueLegTerminalSampleCountable -Sample $s -Outcome '{outcome}'))")
 
+    # CI-FLAKE-VENUE-PER-READ-FLOOR-SWEEP-1: the two clocks of Test-VenueLegSummaryBoundByReceipt, moved by the test, so no point depends on how long the host takes
+    # and nothing sleeps. The wall clock is frozen at $frozen (the module's own seams). The helper's read stopwatch is swapped, at its first wall read and before the
+    # budget is formed, for one that shows only what a point gave it. A bounded read keeps its real worker, under a far bound of its own; a read that was handed any
+    # other clock is reported as such. Set-Point: -Pre1 / -After1 are the module's simulated-elapsed seams; -Watch0 is what the stopwatch shows before read 1 and
+    # -Read1Sec what it shows once read 1 answered; -StepAtEntry / -StepAfterRead1 step the wall clock alone at those two places.
+    MOVED_CLOCKS = r"""
+$frozen = [DateTime]::UtcNow
+& (Get-Module VenueChain) {
+    param($now)
+    $script:frozenNow = $now
+    $script:VenueTestUtcNowScript = { $script:frozenNow }
+    $script:realUtcLeft = ${function:Get-VenueUtcLeftSec}
+    $script:realFileRead = ${function:Read-VenueFileBytesBounded}
+    function script:Get-VenueUtcLeftSec {
+        param([DateTime]$DeadlineUtc)
+        $left = & $script:realUtcLeft -DeadlineUtc $DeadlineUtc
+        if ((Get-PSCallStack)[1].FunctionName -ceq 'Test-VenueLegSummaryBoundByReceipt') {
+            Set-Variable -Scope 1 -Name clock -Value $script:watch
+            Set-Variable -Scope 1 -Name sampleSec -Value 0.0
+            $script:VenueTestUtcStepSec = $script:stepAtEntry
+        }
+        $left
+    }
+    function script:Read-VenueFileBytesBounded {
+        param($Path, $TimeoutSec, [switch]$MissingIsNull, $Clock, $EndSec, $EndUtc)
+        $name = $(if ([IO.Path]::GetFileName($Path) -ceq 'um-run.json') { 'um' } else { 'receipt' })
+        if (-not [object]::ReferenceEquals($Clock, $script:watch)) { $name += '-on-a-real-clock' }
+        $script:reads += @($name)
+        $bytes = & $script:realFileRead -Path $Path -TimeoutSec 600 -MissingIsNull:$MissingIsNull
+        if ($script:reads.Count -eq 1) {
+            if ($null -ne $script:read1Sec) { $script:watch.Elapsed = [TimeSpan]::FromSeconds($script:read1Sec) }
+            $script:VenueTestUtcStepSec += $script:stepAfterRead1
+        }
+        if ($null -eq $bytes) { return $null }
+        , $bytes
+    }
+} $frozen
+function Set-Point {
+    param([double]$Pre1 = 0, [double]$After1 = 0, [double]$Watch0 = 0, $Read1Sec = $null, [double]$StepAtEntry = 0, [double]$StepAfterRead1 = 0)
+    & (Get-Module VenueChain) {
+        param($p, $a, $w, $r, $se, $sa)
+        $script:VenueTestBindPreRead1ElapsedSec = $p; $script:VenueTestBindAfterRead1ElapsedSec = $a
+        $script:watch = @{ Elapsed = [TimeSpan]::FromSeconds($w) }; $script:read1Sec = $r
+        $script:stepAtEntry = $se; $script:stepAfterRead1 = $sa; $script:VenueTestUtcStepSec = 0; $script:reads = @()
+    } $Pre1 $After1 $Watch0 $Read1Sec $StepAtEntry $StepAfterRead1
+}
+function Get-PointReads { & (Get-Module VenueChain) { $script:reads -join '+' } }
+"""
+
     def test_r6_the_countable_gate_judges_the_one_sample_the_preload_came_from(self) -> None:
         # Get-VenueLegPreLoadSample + Test-VenueLegTerminalSampleCountable: PASS/FAIL always count; a PRESENTMON_UNAVAILABLE summary (plain, a root array, a wrapped
         # result at any depth) with any other outcome does not; another or no result counts as before; a summary that is gone, empty or unreadable fails closed.
@@ -1394,17 +1443,18 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
     def test_r6_r2_pass2_a2_the_bound_reads_sweep_the_read_budget_and_the_deadline(self) -> None:
         # adversary A2 on 5bd81413: the receipt (and now um-run.json) reads must fit the caller's deadline, like Get-VenueLegHostLoad's (one budget: min(-ReadTimeoutSec,
         # seconds to -CallDeadlineUtc); under 1 s nothing is read and the sample may not count without a verdict). A sweep over BOTH timing inputs, on both sides of the
-        # 1 s bound (kept 0.5 s clear of it so wall-clock jitter cannot flip a point): every point under the bound fails closed, every point over it is the bound answer.
+        # 1 s bound (judged on MOVED_CLOCKS, so a slow host cannot flip a point): every point under the bound fails closed, every point over it is the bound answer.
         # On 5bd81413 there was no budget (the parameters did not exist), so every point read and none was refused.
         captured = json.dumps({"result": "MEASUREMENT_CAPTURED", "cpuQuiescence": {"timeMeanPercent": 12.5}})
         receipt, rsha = self._bound_leg("sweep", captured, "MEASUREMENT_CAPTURED")
         timeouts = [0.0, 0.25, 0.5, 1.5, 2.0, 5.0, 20.0]
         deadlines = [-60.0, -1.0, 0.0, 0.25, 0.5, 2.0, 5.0, 30.0, 300.0]
-        lines, want = [], {}
+        lines, want = [self.MOVED_CLOCKS], {}
         for i, t in enumerate(timeouts):
             for j, d in enumerate(deadlines):
                 name = f"t{i}d{j}"
-                lines += [f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}' -ExpectReceiptSha256 '{rsha}' -ReadTimeoutSec {t} -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds({d}))",
+                lines += ["Set-Point",
+                          f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}' -ExpectReceiptSha256 '{rsha}' -ReadTimeoutSec {t} -CallDeadlineUtc ($frozen.AddSeconds({d}))",
                           self.SAMPLE_OUT.format(name=name, outcome="INVALID")]
                 # (pass 3 A1 on 8c2d9440: with a published sha to verify against, no read time means no verified receipt, so no mean either)
                 want[name] = "12.5|True" if min(t, d) >= 1.0 else "<null>|False"
@@ -1449,37 +1499,46 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
 
     def test_r6_r3_per_read_floor_seam_sweep_covers_both_reads_across_the_bound(self) -> None:
         # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 r3 (r2 summary.md TIMING_SWEEP gap for pass 3 A2): sweep the simulated duration BEFORE read 1 and BETWEEN read 1 and
-        # read 2 across the 1 s floor ($readFloor) against ReadTimeoutSec and CallDeadlineUtc, plus a real-worker VenueTestFileReadDelayMs check.
+        # read 2 across the 1 s floor ($readFloor) against ReadTimeoutSec and CallDeadlineUtc, down to 1 ms on each side of it and on each of the floor's two
+        # clocks alone. Every point is judged on MOVED_CLOCKS, so none depends on how long the host takes. Each point also says which reads started.
         captured = json.dumps({"result": "MEASUREMENT_CAPTURED", "cpuQuiescence": {"timeMeanPercent": 12.5}})
         receipt, rsha = self._bound_leg("floor-sweep", captured, "MEASUREMENT_CAPTURED")
-        lines, want = [], {}
-        # 1) After-read-1 sweep: effective budget is min(timeout, deadline); read 2 starts iff (budget - after1) >= 1.0 (kept >= 0.15 s clear of the bound)
+        lines, want = [self.MOVED_CLOCKS], {}
+        both, first_only, none = ("12.5|True", "receipt+um"), ("12.5|False", "receipt"), ("<null>|False", "")
+
+        def point(name: str, expected: tuple[str, str], timeout: float, deadline: float, **moves: float) -> None:
+            args = " ".join(f"-{k} {v}" for k, v in moves.items())
+            lines.extend([f"Set-Point {args}",
+                          f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}' -ExpectReceiptSha256 '{rsha}' -ReadTimeoutSec {timeout} -CallDeadlineUtc ($frozen.AddSeconds({deadline}))",
+                          self.SAMPLE_OUT.format(name=name, outcome="INVALID"),
+                          f"Write-Output ('{name}.reads=' + (Get-PointReads))"])
+            want[name], want[f"{name}.reads"] = expected
+
+        # 1) After-read-1 sweep: effective budget is min(timeout, deadline); read 2 starts iff (budget - after1) >= 1.0
         for ti, t in enumerate((1.5, 2.0, 5.0)):
             for di, d in enumerate((1.5, 2.0, 60.0)):
-                eff = min(t, d)
                 for ai, a in enumerate((0.0, 0.2, 0.35, 0.65, 0.85, 1.15, 3.85, 4.15)):
-                    name = f"a{ti}_{di}_{ai}"
-                    lines += [f"& (Get-Module VenueChain) {{ $script:VenueTestBindPreRead1ElapsedSec = 0.0; $script:VenueTestBindAfterRead1ElapsedSec = {a} }}",
-                              f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}' -ExpectReceiptSha256 '{rsha}' -ReadTimeoutSec {t} -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds({d}))",
-                              self.SAMPLE_OUT.format(name=name, outcome="INVALID")]
-                    want[name] = "12.5|True" if (eff - a) >= 1.0 else "12.5|False"
+                    point(f"a{ti}_{di}_{ai}", both if (min(t, d) - a) >= 1.0 else first_only, t, d, After1=a)
         # 2) Pre-read-1 sweep (pass 3 A2 first-read variant): read 1 starts iff (min(timeout, deadline) - pre1) >= 1.0
         for di, d in enumerate((1.05, 1.5, 2.0)):
             for pi, p in enumerate((0.0, 0.15, 0.35, 0.65, 1.15)):
-                name = f"p{di}_{pi}"
-                lines += [f"& (Get-Module VenueChain) {{ $script:VenueTestBindPreRead1ElapsedSec = {p}; $script:VenueTestBindAfterRead1ElapsedSec = 0.0 }}",
-                          f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}' -ExpectReceiptSha256 '{rsha}' -ReadTimeoutSec 20.0 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds({d}))",
-                          self.SAMPLE_OUT.format(name=name, outcome="INVALID")]
-                want[name] = "12.5|True" if (d - p) >= 1.0 else "<null>|False"
-        # 3) Real-worker read delay across the 1 s floor (2.0 s budget, 1100 ms worker delay on read 1 -> read 2 sees < 1 s left and does not start)
-        lines += ["& (Get-Module VenueChain) { $script:VenueTestBindPreRead1ElapsedSec = 0.0; $script:VenueTestBindAfterRead1ElapsedSec = 0.0; $script:VenueTestFileReadDelayMs = 1100 }",
-                  f"$s = Get-VenueLegPreLoadSample -ReceiptPath '{psq(receipt)}' -ExpectReceiptSha256 '{rsha}' -ReadTimeoutSec 2.0 -CallDeadlineUtc ([DateTime]::UtcNow.AddMinutes(5))",
-                  self.SAMPLE_OUT.format(name="real-delay-1100", outcome="INVALID"),
-                  "& (Get-Module VenueChain) { $script:VenueTestFileReadDelayMs = 0 }"]
-        want["real-delay-1100"] = "12.5|False"
+                point(f"p{di}_{pi}", both if (d - p) >= 1.0 else none, 20.0, d, Pre1=p)
+        # 3) Time spent INSIDE read 1, on the helper's own stopwatch (2.0 s budget, 1.1 s read -> read 2 sees < 1 s left and does not start)
+        point("slow-read-1100", first_only, 2.0, 300.0, Read1Sec=1.1)
+        # 4) Directly at the bound: what is left is 1 ms below, equal to and 1 ms above 1 s.
+        for tag, spent, ok in (("below", 1.001, False), ("equal", 1.0, True), ("above", 0.999, True)):
+            step = 598.0 + spent  # of a deadline 600 s out, so the wall clock alone leaves 2 s minus $spent
+            point(f"read1-stopwatch-{tag}", both if ok else none, 2.0, 600.0, Watch0=spent)
+            point(f"read1-wall-{tag}", both if ok else none, 20.0, 600.0, StepAtEntry=step)
+            point(f"read2-stopwatch-{tag}", both if ok else first_only, 2.0, 600.0, Read1Sec=spent)
+            point(f"read2-wall-{tag}", both if ok else first_only, 20.0, 600.0, StepAfterRead1=step)
+        # 5) The same 1 ms on the two entry checks (the whole read budget, and the whole time to the deadline)
+        for tag, left, ok in (("below", 0.999, False), ("equal", 1.0, True), ("above", 1.001, True)):
+            point(f"entry-timeout-{tag}", both if ok else none, left, 600.0)
+            point(f"entry-deadline-{tag}", both if ok else none, 20.0, left)
         got = self._run_module(lines)
         self.assertEqual(got, want)
-        self.assertEqual(len(want), 88)
+        self.assertEqual(len(want), 2 * (88 + 12 + 6))
 
     def test_r6_r3_swapped_receipt_provisional_leg_keeps_null_preload_mean(self) -> None:
         # When hostLoad is refused on a <= 30% summary whose receipt verification also failed (e.g. swapped receipt), preLoadMean stays null while class stays HOSTLOAD_PROVISIONAL.
@@ -10243,6 +10302,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # held with FileShare.None does). On 31ba19ee the preflight refused SHARE_UNREACHABLE BEFORE the manifest's run-output guard, and that refusal's log line was appended to
         # batch.log, which is the manifest. The guard now comes first, as it did before the artifact hash existed. The hard-link case (two names, so never appended to) shows the same
         # order on any host: it was refused SHARE_UNREACHABLE, never named as the run output it is; the symbolic-link case needs the privilege to make one (hosted CI has it).
+        # VENUE-PLAN-CHECK-HASH-WAITER-REDESIGN-1: that guard opens the manifest again with no bound, on a share that may just have stopped answering, so a build whose artifacts could
+        # not be hashed is refused SHARE_UNREACHABLE at once, on stderr only. What this case protects is unchanged: the manifest that is batch.log is never appended to.
         import hashlib
         c = "7" * 40
         probe = self.case / "artifact-probe-throws.ps1"
@@ -10266,7 +10327,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                 r = self.run_plan(self.write_plan([self.item(self.specs[0], "A", c, manifest=staged)]), "-ArtifactProbeScript", str(probe))
                 self.assertEqual(hashlib.sha256(log.read_bytes()).hexdigest(), before, "the staged manifest was appended to through batch.log: " + r.stderr)
                 self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-                self.assertIn("LEG_PLAN_REFUSED reason=BUILD_MANIFEST_IS_RUN_OUTPUT item=1 ", r.stderr)
+                self.assertIn("LEG_PLAN_REFUSED reason=SHARE_UNREACHABLE item=1 ", r.stderr)
                 self.assertEqual(self.kinds(), [], "nothing is submitted")
 
     def test_r16_b2_a_temp_on_a_drive_that_does_not_exist_keeps_the_open_s_stop_and_writes_no_job_into_the_run_dir(self) -> None:
