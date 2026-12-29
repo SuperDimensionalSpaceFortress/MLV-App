@@ -16,7 +16,9 @@
 #define LOGLINEFIELD_H
 
 #include <QChar>
+#include <QSize>
 #include <QString>
+#include <QStringList>
 #include <QtGlobal>
 
 namespace log_line_field
@@ -144,6 +146,163 @@ inline QString ompTeamsLine( qulonglong session, int reconRequest, int reconCpuC
         .arg( qMax( 0, maxActiveLevels ) )
         .arg( dynamic ? 1 : 0 )
         .arg( overrideActive ? 1 : 0 );
+}
+
+// PLAYBACK-SUMMARY-SELF-DESCRIBING-1: which backend presented one playback session's frames.
+struct RunBackend
+{
+    const char *name = "none";
+    qint64 frames = 0;       // the named class's frames (mixed: the tied count)
+    qint64 otherFrames = 0;  // every other presented frame
+    const char *source = "counters";  // "request": the engine name is what the process asked for, not what was measured
+};
+
+// r4 (adversary 367bfb49:A1): a GPU surface only stages the frame it takes and draws it at its next paint, so a frame is credited when
+// that paint reports its serial. One frame waits: the next hand-off replaces it, and a frame never painted is never credited.
+struct GpuPreviewPaints
+{
+    int drawn = 0;
+    quint64 waiting = 0;
+    quint64 painted = 0;
+    void credit() { if( waiting != 0 && waiting == painted ) { ++drawn; waiting = 0; } }
+    void noteHandOff( quint64 serial, bool gpuTookPreview ) { waiting = gpuTookPreview ? serial : 0; credit(); }
+    void notePainted( quint64 serial ) { painted = serial; credit(); }
+};
+
+// The five counters of playback_smoke.gpu_summary (each presented frame is in exactly one). The recon and texture classes are one
+// compute backend, named by the engine the process asked for at start. The class with the most frames names the run; a tie is "mixed".
+// r2 (adversary 601449ce:A2): a texture-readback frame can hold a Bayer the CPU reconstructed (output validation with no working recon
+// DLL), and the counter does not say which. A session with any such frame is "recon_unverified", never an engine; an ordinary GPU play
+// has none, because it presents without readback.
+// r4 (adversary 5570ea60:A2): a frame counts as GPU preview once it was ADMITTED for it, also when the GPU present then refused it and
+// the CPU drew it. Only the frames a GPU surface drew (GpuPreviewPaints) name gpu_preview; the rest are "preview_unverified".
+inline RunBackend runBackend( int cpuFrames, int previewFrames, int previewDrawnFrames, int reconReadbackFrames,
+                              int textureReadbackFrames, int textureNoReadbackFrames, bool openGlComputeRequested )
+{
+    if( textureReadbackFrames > 0 )
+        return { "recon_unverified", textureReadbackFrames,
+                 static_cast<qint64>( cpuFrames ) + previewFrames + reconReadbackFrames + textureNoReadbackFrames, "counters" };
+    const int drawn = qBound( 0, previewDrawnFrames, qMax( 0, previewFrames ) );
+    const RunBackend classes[] = {
+        { "cpu", cpuFrames, 0, "counters" },
+        { "gpu_preview", drawn, 0, "counters" },
+        { "preview_unverified", static_cast<qint64>( previewFrames ) - drawn, 0, "counters" },
+        { openGlComputeRequested ? "opengl" : "cuda", static_cast<qint64>( reconReadbackFrames ) + textureNoReadbackFrames, 0, "request" } };
+    RunBackend winner;
+    qint64 total = 0;
+    for( const RunBackend &candidate : classes )
+    {
+        total += candidate.frames;
+        if( candidate.frames <= 0 || candidate.frames < winner.frames ) continue;
+        const bool tie = candidate.frames == winner.frames;
+        winner.name = tie ? "mixed" : candidate.name;
+        winner.source = tie ? "counters" : candidate.source;
+        winner.frames = candidate.frames;
+    }
+    winner.otherFrames = total - winner.frames;
+    return winner;
+}
+
+// The size a frame was presented at. The render thread reports the size it rendered; the CPU prep route then box-reduces that frame by
+// its own factor (PlaybackPrepCpuRoute.cpp: rw = width / factor, rh = height / factor).
+inline QSize presentedRenderSize( int renderedWidth, int renderedHeight, bool prepCpuRouteActive, int prepReducedFactor )
+{
+    if( prepCpuRouteActive && prepReducedFactor > 1 )
+        return QSize( renderedWidth / prepReducedFactor, renderedHeight / prepReducedFactor );
+    return QSize( renderedWidth, renderedHeight );
+}
+
+// The sizes of one session's last presented frame. Opening another clip during Play clears the stored facts before Play stops for it,
+// so the opener keeps them first: `kept` stands in for `current` until a later frame fills the cleared facts again (r3, adversary
+// 09a0f686:A1: a rename during Play reopens the clip and Play goes on). With no frame presented the stored facts are an earlier
+// session's, so both sizes stay empty.
+struct RunSizes
+{
+    QSize render;
+    QSize source;
+};
+inline RunSizes sessionRunSizes( qint64 presentedFrames, const RunSizes &kept, const RunSizes &current )
+{
+    if( presentedFrames <= 0 ) return RunSizes();
+    return current.source.isEmpty() ? kept : current;
+}
+
+// What one playback session measured. A Look Assist value is 1, 0, or -1 when it could not be read ("na", never 0).
+struct RunIdentity
+{
+    qulonglong session = 0;
+    QString host;    // a label (hub_host_playback_guard::recordHostLabel), never the computer name
+    QString build;
+    RunBackend backend;
+    double nativeFps = 0.0;
+    int lookAssistStart = -1;
+    int lookAssist = -1;
+    int lookAssistLanded = -1;
+    int lookAssistDynamic = -1;
+    QString lookAssistFlavor;
+    QSize renderSizeLast;
+    QSize sourceSize;
+    QSize viewSize;
+    bool fullscreen = false;
+};
+
+// A text value of the run identity record. The dual-venue due-wake reader refuses a window whose playback_smoke record names the word
+// `session` twice or holds a ` (` it cannot read as a Qt location, so besides fieldValue() a value keeps neither: `(` is `_`, and a
+// whole word `session` (bounded by any character outside [A-Za-z0-9_], any case) gets a trailing `_`.
+inline QString identityFieldValue( const QString &raw, const char *whenEmpty )
+{
+    QString value = fieldValue( raw );
+    if( value.isEmpty() ) return QString::fromLatin1( whenEmpty );
+    value.replace( QLatin1Char( '(' ), QLatin1Char( '_' ) );
+    const auto isNameChar = []( QChar c )
+    {
+        const ushort u = c.unicode();
+        return ( u >= 'a' && u <= 'z' ) || ( u >= 'A' && u <= 'Z' ) || ( u >= '0' && u <= '9' ) || u == '_';
+    };
+    const QLatin1String word( "session" );
+    for( qsizetype at = value.indexOf( word, 0, Qt::CaseInsensitive ); at >= 0; at = value.indexOf( word, at + 1, Qt::CaseInsensitive ) )
+    {
+        const qsizetype end = at + word.size();
+        if( ( at == 0 || !isNameChar( value.at( at - 1 ) ) ) && ( end == value.size() || !isNameChar( value.at( end ) ) ) )
+            value.insert( end, QLatin1Char( '_' ) );
+    }
+    return value;
+}
+
+// The one record that names what a playback session measured, printed at Stop beside the summary lines. `session=` joins it to them
+// within one app run, as it joins gpu_summary; it restarts at 1 in the next run. The line is built from finished `key=value` items, so no value is ever scanned as an arg marker.
+inline QString runIdentityLine( const RunIdentity &identity )
+{
+    const auto flag = []( int value )
+    {
+        return value == 1 ? QStringLiteral( "1" ) : value == 0 ? QStringLiteral( "0" ) : QStringLiteral( "na" );
+    };
+    const auto size = []( const QSize &value )
+    {
+        return value.width() > 0 && value.height() > 0
+            ? QString::number( value.width() ) + QLatin1Char( 'x' ) + QString::number( value.height() )
+            : QStringLiteral( "na" );
+    };
+    const QStringList items = {
+        QStringLiteral( "playback_smoke.run_identity" ),
+        QStringLiteral( "session=" ) + QString::number( identity.session ),
+        QStringLiteral( "host=" ) + identityFieldValue( identity.host, "unknown" ),
+        QStringLiteral( "build=" ) + identityFieldValue( identity.build, "unknown" ),
+        QStringLiteral( "backend=" ) + identityFieldValue( QString::fromLatin1( identity.backend.name ), "unknown" ),
+        QStringLiteral( "backend_source=" ) + identityFieldValue( QString::fromLatin1( identity.backend.source ), "unknown" ),
+        QStringLiteral( "backend_frames=" ) + QString::number( identity.backend.frames ),
+        QStringLiteral( "backend_other_frames=" ) + QString::number( identity.backend.otherFrames ),
+        QStringLiteral( "native_fps=" ) + QString::number( identity.nativeFps, 'f', 3 ),
+        QStringLiteral( "look_assist_start=" ) + flag( identity.lookAssistStart ),
+        QStringLiteral( "look_assist=" ) + flag( identity.lookAssist ),
+        QStringLiteral( "look_assist_landed=" ) + flag( identity.lookAssistLanded ),
+        QStringLiteral( "look_assist_dynamic=" ) + flag( identity.lookAssistDynamic ),
+        QStringLiteral( "look_assist_flavor=" ) + identityFieldValue( identity.lookAssistFlavor, "none" ),
+        QStringLiteral( "render_size_last=" ) + size( identity.renderSizeLast ),
+        QStringLiteral( "source_size=" ) + size( identity.sourceSize ),
+        QStringLiteral( "view_size=" ) + size( identity.viewSize ),
+        QStringLiteral( "fullscreen=" ) + QString::number( identity.fullscreen ? 1 : 0 ) };
+    return items.join( QLatin1Char( ' ' ) );
 }
 
 } // namespace log_line_field

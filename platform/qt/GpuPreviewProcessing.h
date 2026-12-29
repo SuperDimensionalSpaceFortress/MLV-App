@@ -37,6 +37,23 @@ enum GpuPreviewProcessingLutGroup
 /* Static lower-case group name ("levels", ..., "other_uniforms"); "unknown" out of range. */
 const char * gpuPreviewProcessingLutGroupName(int group);
 
+/* PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: the wall time of each call of the steady blur upload (clock reads around the
+ * existing calls; no GL call is added). A part holds its own call only and stays 0 when that call is not made. bind_ms:
+ * every bind and unbind of the buffer and the texture. client_ms: the whole client-memory upload (setData). route is a
+ * static string: "none", "pbo", "client", or "pbo_then_client" when the buffer failed and client memory did it. */
+struct GpuShBlurUploadLaps
+{
+    double gen_ms = 0.0;
+    double bind_ms = 0.0;
+    double bufferdata_ms = 0.0;
+    double map_ms = 0.0;
+    double pack_ms = 0.0;
+    double unmap_ms = 0.0;
+    double texsub_ms = 0.0;
+    double client_ms = 0.0;
+    const char * route = "none";
+};
+
 /* PLAYBACK-GL-PRESENT-SETUP-STALL-1: where one GUI-thread texture-present setup block
  * (GpuDisplayWindow / GpuDisplayViewport setupMs) spent its wall time. CPU wall time only
  * (QElapsedTimer reads, no GL query or fence). lut_miss is a static string: "none" when
@@ -50,6 +67,8 @@ struct GpuPresentSetupTiming
     const char * lut_miss = "none";
     double blur_drain_ms = 0.0;
     double blur_upload_ms = 0.0;
+    GpuShBlurUploadLaps blur_laps;     // where blur_upload_ms went
+    bool blur_steady_upload = false;   // this setup uploaded the blur into a texture an earlier one allocated
     double blur_check_ms = 0.0;
     double realloc_ms = 0.0;
     double sampling_ms = 0.0;

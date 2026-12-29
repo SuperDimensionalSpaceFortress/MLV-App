@@ -1323,6 +1323,27 @@ struct LookAssistPostSafetyInput
     LookAssistFlavor flavor = LookAssistFlavor::Classic;
 };
 
+// A clock is only corroborating evidence. Require a short exposure, a Dual ISO floor
+// and a lit picture before overriding a night classification with a missing aperture.
+bool hasRecoverableFloorSignal( const LookAssistStats &raw, const LookAssistStats &meter );
+bool lookAssistManualDaytimeCandidate( const LookAssistStats &raw, int captureHour );
+bool lookAssistDaytimeMixedLight( const LookAssistStats &raw, const LookAssistStats &meter,
+                                  const LookAssistRenderedPicture &picture );
+LookAssistScene lookAssistResolveNightWithDaylightPatch(
+    LookAssistStats &raw, const LookAssistStats &meter,
+    const LookAssistWhiteBalanceResolution &wb, const LookAssistStats &post );
+
+// Called only after reverting the entire rejected grade. Probe the restored grade
+// at bounded exposure settings, leaving raw levels, WB and the dynamic curve alone.
+bool lookAssistFloorBalanceImproves( const LookAssistStats &before, const LookAssistStats &after,
+                                     int minSamples, int temperature );
+bool lookAssistFloorToneImproves( const LookAssistStats &before, const LookAssistStats &after,
+                                   int minSamples, int temperature );
+int lookAssistRecoverFloorExposure( const LookAssistStats &raw, const LookAssistStats &meter,
+                                    const LookAssistPostSafetyInput &input, const QString &warning,
+                                    int baseline, int minSamples,
+                                    const std::function<bool( int, LookAssistStats * )> &render );
+
 struct LookAssistPostSafetyDecision
 {
     QString warning = QStringLiteral("none");
@@ -1456,7 +1477,29 @@ struct LookAssistDynamicSample
     int exposure = 0;
     int temperature = 6000;
     int tint = 0;
+    bool exposureFallback = false; // Keep the editable grade without certifying a measurement.
 };
+
+// Match lookAssistExposureForTarget. Its fallback is not a measured zero.
+inline bool usableLookAssistExposure( double median ) { return median > 1.0; }
+
+// A curve can contain just the anchor both for constant lighting and for
+// failed metering. Decide from the scheduled readings before smoothing.
+inline bool measuredLookAssistCut( double anchorMedian, int anchor,
+                                   const std::vector<int> &frames,
+                                   const std::vector<LookAssistDynamicSample> &readings )
+{
+    if( !( anchorMedian >= 8.0 ) || frames.size() < 2 || readings.size() != frames.size() )
+        return false;
+    bool measuredAwayFromAnchor = false;
+    for( std::size_t i = 0; i < frames.size(); ++i )
+    {
+        if( !readings[i].valid || readings[i].exposureFallback
+            || readings[i].frameIndex != frames[i] ) return false;
+        if( frames[i] != anchor ) measuredAwayFromAnchor = true;
+    }
+    return measuredAwayFromAnchor;
+}
 
 static const int kLookAssistExposureMin = -400;
 static const int kLookAssistExposureMax = 400;

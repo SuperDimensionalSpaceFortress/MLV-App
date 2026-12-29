@@ -2,6 +2,8 @@
 #define _video_mlv_
 
 #include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "raw.h"
 #include "mlv.h"
@@ -168,7 +170,7 @@ int mlvDngBaselineExposureToBias(const int32_t baseline[2],
 
 /* return error codes of and open modes of openMlvClip() */
 enum mlv_err { MLV_ERR_NONE, MLV_ERR_OPEN, MLV_ERR_IO, MLV_ERR_CORRUPTED, MLV_ERR_INVALID };
-enum open_mode { MLV_OPEN_FULL, MLV_OPEN_MAPP, MLV_OPEN_PREVIEW };
+enum open_mode { MLV_OPEN_FULL, MLV_OPEN_MAPP, MLV_OPEN_PREVIEW, MLV_OPEN_SCAN };
 
 /* Functions for saving cut or averaged MLV */
 int saveMlvHeaders(mlvObject_t * video, FILE * output_mlv, int export_audio, int export_mode, uint32_t frame_start, uint32_t frame_end, const char * version, char * error_message);
@@ -218,7 +220,25 @@ int findMlvWhiteBalanceIsolatedWithProcessing(mlvObject_t * video, const process
  * only use more than one thread in threads argument for speedier preview, not for export
  * as it may have minor artifacts (though I haven't found them yet) */
 void getMlvProcessedFrame8(mlvObject_t * video, uint64_t frameIndex, uint8_t * outputFrame, int threads);
+/* The documented opt-in is the literal 1. All evidence writers and map gates share it. */
+static inline int mlvLookAssistEvidenceEnabled(void)
+{
+    const char *value = getenv("MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT");
+    return value && strcmp(value, "1") == 0;
+}
+/* Read on the calling thread immediately after getMlvProcessedFrame16. */
+int mlvLastRenderDecodeFailed(void);
 void getMlvProcessedFrame16(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int threads);
+/* RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: valid on the calling thread right after getMlvProcessedFrame8 / 16 or their
+ * Scaled forms (the ...FromRaw16 / ...FromReconnedRaw16 entries never set or reset it), while that clip is still open.
+ * 1 = the output is not a picture (no memory for the debayer or a buffer, or a raw read that failed): do not write or
+ * keep it. 0 for a frame that mlvFrameIsKnownBad() reports by the time this is asked, whoever found it unreadable: ask
+ * that function, after this one, and ask this one once per render. A render that sets it has stored no processed
+ * picture; a raw frame it decoded before it failed may stay in the raw cache. */
+int mlvLastFrameRenderFailed(void);
+/* TEST SEAM ONLY (tests/pipeline/test_batch_runner_cli.cpp): runs on the rendering thread after each failure a render
+ * notes, before the call returns (NULL, the default, runs nothing). */
+void mlvSetFrameRenderFailedHookForTest(void (*hook)(void *), void * context);
 /* EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r12, TEST SEAM ONLY (tests/pipeline/test_dual_iso_applied_stage_log.cpp):
  * the hook runs on the writing thread after each write a llrawproc stage group makes to the stage-timing stream
  * (NULL, the default, runs nothing); the note writes one group (llrawproc, llrawproc_dual_iso, the outcome marker

@@ -129,6 +129,9 @@ public:
      * (a default value when no window is active). GUI-thread only; read it right after
      * presentGpuPlaybackReconAmazePostWbTextureIfActive. */
     static GpuPresentSetupTiming lastPresentSetupTimingIfActive(void);
+    /* PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: the blur fields alone, of the active window's last
+     * presentAmazePostWbTextureIfActive or presentRgb16IfActive call; read it right after one. */
+    static GpuPresentSetupTiming lastBlurUploadTimingIfActive(void);
     /* PLAYBACK-PRESENT-TAIL-TIMING-1: the active window's last recon present tail (default when none is active).
      * GUI-thread only; read it right after presentGpuPlaybackReconAmazePostWbTextureIfActive. */
     static GpuPresentTailTiming lastPresentTailTimingIfActive(void);
@@ -499,6 +502,7 @@ private:
     QOpenGLShaderProgram *m_previewProcessingProgram;
     GpuPreviewProcessingLutTextureSet m_lutSet;
     GpuPresentSetupTiming m_lastPresentSetupTiming;
+    GpuPresentSetupTiming m_lastBlurUploadTiming;   // reset at the start of the two calls that fill it
     /* PLAYBACK-PRESENT-TAIL-TIMING-1: the recon present tail and the window from a path-3 swap return to the next
      * setup start (GpuPresentTailWindow.h; open while m_tailWindow.isOpen()). All on m_tailClock; POD only. */
     QElapsedTimer m_tailClock;

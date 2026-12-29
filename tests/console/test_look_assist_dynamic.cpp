@@ -482,7 +482,9 @@ TEST(LookAssistDynamic, ExportReadinessAndInFlightManualTrimWiring)
     const QString mwSource = QString::fromUtf8(mwFile.readAll());
     ASSERT_TRUE(mwSource.contains(QStringLiteral("m_dynamicLookAssistSampler.stopAndJoin();")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("startDynamicLookAssistSamplingForReceipt( activeReceipt, r.analysisFrame, m_lastLookAssistWbBounds );")));
-    ASSERT_TRUE(mwSource.contains(QStringLiteral("landedCurve.applyManualOffset( dExp, dTemp, dTint );")));
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("look_assist_lifecycle::deliveryCurve(")));
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("dExp, dTemp, dTint, editedCurve, &keptSavedEdit );")));
+    ASSERT_FALSE(mwSource.contains(QStringLiteral("landedCurve.applyManualOffset(")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("export_receipt::shouldFreezeLookAssistWithDynamicReadiness(")));
 
     // Source-pin RenderFrameThread.cpp: must use mlvSetThreadLocalProcessingOverride, never mutate m_pMlvObject->processing.
@@ -501,7 +503,15 @@ TEST(LookAssistDynamic, ExportReadinessAndInFlightManualTrimWiring)
     ASSERT_TRUE(samplerSource.contains(QStringLiteral("MLV_OPEN_FULL")));
     ASSERT_FALSE(samplerSource.contains(QStringLiteral("MLV_OPEN_PREVIEW")));
     ASSERT_TRUE(samplerSource.contains(QStringLiteral("void stopAndJoin()")));
-    ASSERT_TRUE(samplerSource.contains(QStringLiteral("m_thread.join()")));
+    // stopAndJoin() wakes the Qt worker thread, waits for it to end and only then deletes it.
+    ASSERT_TRUE(samplerSource.contains(QStringLiteral("QThread::create(")));
+    ASSERT_TRUE(samplerSource.contains(QStringLiteral("m_thread->start();")));
+    const int stopAt = samplerSource.indexOf(QStringLiteral("void stopAndJoin()"));
+    const int wakeAt = samplerSource.indexOf(QStringLiteral("m_cv.notify_all();"), stopAt);
+    const int joinAt = samplerSource.indexOf(QStringLiteral("m_thread->wait();"), wakeAt);
+    const int deleteAt = samplerSource.indexOf(QStringLiteral("m_thread.reset();"), joinAt);
+    const int stopEnd = samplerSource.indexOf(QStringLiteral("\n    }\n"), stopAt);
+    ASSERT_TRUE(stopAt > 0 && wakeAt > stopAt && joinAt > wakeAt && deleteAt > joinAt && stopEnd > deleteAt);
     ASSERT_TRUE(samplerSource.contains(QStringLiteral("processingFreeClone( privateProc )")));
     ASSERT_TRUE(samplerSource.contains(QStringLiteral("if( stoppedPtr->load( std::memory_order_acquire ) ) return;")));
     ASSERT_TRUE(samplerSource.contains(QStringLiteral("Qt::DirectConnection")));

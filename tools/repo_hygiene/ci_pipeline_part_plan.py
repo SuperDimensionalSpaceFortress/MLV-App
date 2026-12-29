@@ -29,9 +29,9 @@ TEST_DECLARATION = re.compile(r"TEST(?:_[FP])?\(\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-
 
 
 def _powershell_sort_key(name: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    """Order of `Sort-Object` on a gtest name: culture-aware and case-insensitive first.
+    """Order of `Sort-Object -CaseSensitive -Culture en-US` on a gtest name, whatever the runner's own culture is.
 
-    Names hold only letters, digits, `_` and `.`. Punctuation sorts before digits, digits before
+    Letters are compared without case first. Names hold only letters, digits, `_` and `.`. Punctuation sorts before digits, digits before
     letters, `_` before `.`, and a lowercase letter before the same uppercase letter on a tie.
     """
     primary: list[int] = []
@@ -55,7 +55,13 @@ def discover_test_names(tests_dir: Path = PIPELINE_TESTS_DIR) -> list[str]:
         text = source.read_text(encoding="utf-8", errors="replace")
         for match in TEST_DECLARATION.finditer(text):
             names.add(f"{match.group(1).strip()}.{match.group(2).strip()}")
-    return sorted(names, key=_powershell_sort_key)
+    ordered = sorted(names, key=_powershell_sort_key)
+    seen: dict[str, str] = {}
+    for name in ordered:  # names are ASCII, so upper() compares them as the workflow's StringComparer.OrdinalIgnoreCase does
+        first = seen.setdefault(name.upper(), name)
+        if first != name:
+            raise ValueError(f"pipeline test names differ only by letter case: {first} and {name}")
+    return ordered
 
 
 @dataclass(frozen=True)
@@ -98,8 +104,9 @@ def load_weights(path: Path = WEIGHTS_PATH) -> dict:
 
 
 def build_shards(test_names: list[str], tests_per_shard: int, solo_pattern: str) -> list[Shard]:
-    # PowerShell `-match` is case-insensitive; so is this.
-    solo = re.compile(solo_pattern, re.IGNORECASE)
+    # The workflow matches with `-cmatch` / `-cnotmatch`: a gtest name is case-sensitive (the executable selects by exact
+    # case), so a test spelled `rawlevelspipeline.P5_...` is not the solo `RawLevelsPipeline.P5_...`; so is this.
+    solo = re.compile(solo_pattern)
     shards: list[Shard] = []
     for offset in range(0, len(test_names), tests_per_shard):
         window = test_names[offset : offset + tests_per_shard]

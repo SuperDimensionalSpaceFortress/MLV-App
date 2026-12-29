@@ -1186,7 +1186,7 @@ TEST(PlaybackInfoLabel, R13B1CachedDirect8FrameReplaysRouteZeroNotAnOlderProxy)
     // (2) the direct-8 render clears it in its scale-1 branch, before the full-resolution debayer (the prefetch worker stores
     // its own thread's tag after calling it, so the entry reset alone would not cover the worker)
     const QString direct = definitionBody(engine, QStringLiteral("static int mlv_render_processed_frame8_direct_with_processing(mlvObject_t * video,"));
-    const int scale1At = direct.indexOf(QStringLiteral("get_mlv_raw_frame_debayered(video,"));
+    const int scale1At = direct.indexOf(QStringLiteral("get_mlv_raw_frame_debayered_with_status(video,"));
     ASSERT_TRUE(scale1At >= 0);
     const int elseAt = direct.lastIndexOf(QStringLiteral("else\n    {"), scale1At);
     ASSERT_TRUE(elseAt >= 0);
@@ -3397,7 +3397,7 @@ TEST(PlaybackInfoLabel, DfCountMainWindowWiring)
     // a clip load (both open paths) restarts it, armed only while Play stays on (r5 hub ruling, adversary b99b193b A1);
     // the session's clear disarms it
     const QString playingRestart = QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );");
-    const QString open = functionBody(source, QStringLiteral("int MainWindow::openMlv( QString fileName )"));
+    const QString open = functionBody(source, QStringLiteral("int MainWindow::openMlv( QString fileName, quint64 nextTicket )"));
     ASSERT_EQ(1, static_cast<int>(open.count(playingRestart)));
     ASSERT_FALSE(open.contains(QStringLiteral("restartDropFrameRunCount( false );")));
     ASSERT_TRUE(open.indexOf(playingRestart) > open.indexOf(QStringLiteral("ui->horizontalSliderPosition->setValue( 0 );")));
@@ -3901,7 +3901,7 @@ TEST(PlaybackInfoLabel, DfCountR6A1AClipOpenedWhilePlayingKeepsCounting)
     // wiring: each open path restarts the run once, armed by the Play action, never disarmed outright
     const QString source = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
     const QString playingRestart = QStringLiteral("restartDropFrameRunCount( ui->actionPlay->isChecked() );");
-    for ( const QString &signature : { QStringLiteral("int MainWindow::openMlv( QString fileName )"),
+    for ( const QString &signature : { QStringLiteral("int MainWindow::openMlv( QString fileName, quint64 nextTicket )"),
                                        QStringLiteral("int MainWindow::openMlvForPreview(QString fileName)") } )
     {
         const QString body = functionBody(source, signature);

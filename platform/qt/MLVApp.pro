@@ -395,7 +395,14 @@ macx: SOURCES += ../cocoa/avf_lib/avf_lib.m
 
 HEADERS += MainWindow.h \
            ClipLifecycleBarrier.h \
+           DynamicLookAssistDelivery.h \
+           DynamicLookAssistProcess.h \
+           DynamicLookAssistRequest.h \
+           DynamicLookAssistSource.h \
+           PlaybackBlurUploadSplit.h \
            LookAssistAnalysisPump.h \
+           ModalPromptHold.h \
+           PromptGates.h \
            DynamicLookAssistSampler.h \
            SessionThumbnailLookAssistWorker.h \
            CrashForensics.h \
@@ -430,6 +437,7 @@ HEADERS += MainWindow.h \
            WindowsFullscreenBorderPolicy.h \
            LogLineField.h \
            PlaybackWorkerJoin.h \
+           PlaybackRgb16ToRgb8.h \
            PlaybackPrepInFlightGate.h \
            PlaybackPrepOwnership.h \
            ClipOpenAbortPolicy.h \
@@ -561,6 +569,7 @@ HEADERS += MainWindow.h \
     ColorWheel.h \
     ../../src/mlv/audio_mlv.h \
     ../../src/mlv/macros.h \
+    Updater/StartupUpdateCheck.h \
     Updater/updaterUI/cupdaterdialog.h \
     ../../src/processing/blur_threaded.h \
     Scripting.h \
@@ -593,6 +602,7 @@ HEADERS += MainWindow.h \
     NoScrollSpinBox.h \
     NoScrollComboBox.h \
     TranscodeDialog.h \
+    TranscodeJobRunner.h \
     CrossElement.h \
     BadPixelFileHandler.h \
     ../../src/processing/tinyexpr/tinyexpr.h \

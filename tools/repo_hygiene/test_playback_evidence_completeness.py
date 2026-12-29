@@ -863,8 +863,15 @@ class AppVerdictLatchPinTests(unittest.TestCase):
 
     def test_dropping_or_duplicating_a_reviewed_budget_write_is_caught(self) -> None:
         text = self.sources["platform/qt/MainWindow.cpp"]
-        self.assertEqual(text.count("m_playRequestedSeconds = requestedSeconds;"), 2)
-        self.assert_caught(self.mutated("m_playRequestedSeconds = requestedSeconds;", "", count=1), "m_playRequestedSeconds writes")
+        # An existing manual Play is refused. Only a new automated Play
+        # writes a budget, and it must write both values exactly once.
+        for member, value in (("m_playRequestedSeconds", "requestedSeconds"), ("m_playPaceFps", "verdict.paceFps")):
+            write = f"{member} = {value};"
+            self.assertEqual(text.count(write), 1)
+            self.assertEqual(PINNED_BUDGET_WRITES[member][1], {"MainWindow::programmaticPlay": 1})
+            for replacement in ("", write + " " + write):
+                with self.subTest(member=member, replacement=replacement):
+                    self.assert_caught(self.mutated(write, replacement), f"{member} writes")
 
     def test_the_budget_is_not_written_from_anything_but_the_gates_own_value(self) -> None:
         self.assert_caught(self.mutated("m_playRequestedSeconds = requestedSeconds;", "m_playRequestedSeconds = requestedSeconds * 10.0;"),

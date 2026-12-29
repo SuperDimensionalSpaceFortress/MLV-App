@@ -1383,12 +1383,27 @@ TEST(LookLabelPolicy, A1r18bAPasteAfterTheSwitchOffClearedTheOutcomeNeverRelabel
     }
 }
 
+static QString normalizeOutcomeCalls(QString source)
+{
+    // Comments can legally stand in for whitespace around member access.
+    const QRegularExpression call(QStringLiteral(
+        R"(\bm_lookAssistFlavorOutcome(?:\s|/\*[\s\S]*?\*/|//[^\n]*\n)*\.(?:\s|/\*[\s\S]*?\*/|//[^\n]*\n)*(clear|landed|baselineRestored)(?:\s|/\*[\s\S]*?\*/|//[^\n]*\n)*\()"));
+    return source.replace(call, QStringLiteral("m_lookAssistFlavorOutcome.\\1("));
+}
+
+TEST(LookLabelWiring, CountOutcomeCallsWithWhitespace)
+{
+    const auto calls = normalizeOutcomeCalls(QStringLiteral(
+        "m_lookAssistFlavorOutcome .clear(); m_lookAssistFlavorOutcome /*old*/ .\n clear ();"));
+    ASSERT_EQ(2, calls.count(QStringLiteral("m_lookAssistFlavorOutcome.clear(")));
+}
+
 // The class of A1r18b: a relabel records the grade it read, so every change of the outcome (a landing, a baseline mark, a clear)
 // is followed by a relabel in the same step, or by the switch handler, which relabels. begin() is not: shown() keeps what last
 // landed while an analysis is pending, so the grade does not change.
 TEST(LookLabelWiring, A1r18bEveryOutcomeChangeIsFollowedByARelabel)
 {
-    const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString mw = normalizeOutcomeCalls(readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp")));
     int sites = 0;
     for( const char *mutator : { "m_lookAssistFlavorOutcome.clear(", "m_lookAssistFlavorOutcome.landed(",
                                  "m_lookAssistFlavorOutcome.baselineRestored(" } )
@@ -1411,7 +1426,14 @@ TEST(LookLabelWiring, A1r18bEveryOutcomeChangeIsFollowedByARelabel)
         }
     }
     printf("[A1r18bW] sites=%d\n", sites);
-    ASSERT_EQ(12, sites);
+    ASSERT_EQ(13, sites);
+
+    // A manual Dual ISO trim discards the old outcome before re-entering the
+    // same baseline restore and relabel path used by a flavor change.
+    const QString cut = functionBody(mw, QStringLiteral("void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)"));
+    const int reset = cut.indexOf(QStringLiteral("m_lookAssistFlavorOutcome.clear();"));
+    ASSERT_TRUE(reset > 0);
+    ASSERT_TRUE(cut.indexOf(QStringLiteral("on_checkBoxLookAssistEnable_clicked( true );"), reset) > reset);
     // The switch-off branch relabels after its clear.
     const QString toggle = functionBody(mw, QStringLiteral("void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )"));
     const int cleared = toggle.indexOf(QStringLiteral("m_lookAssistFlavorOutcome.clear();   // the baseline is back"));
@@ -1661,7 +1683,7 @@ TEST(LookLabelWiring, A1r13EveryOpenerThatAppliesARowRecordsThatRowFirst)
     const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
     ASSERT_TRUE(functionBody(mw, QStringLiteral("void MainWindow::recordLoadedClipReceipt( const QString &fileName, int openerRow )"))
                     .contains(QStringLiteral("look_label::loadedClipOwnerRow( look_label::openRecordRow( openerRow, SESSION_ACTIVE_CLIP_ROW ), SESSION_CLIP_COUNT,")));
-    const QString show = functionBody(mw, QStringLiteral("int MainWindow::showFileInEditor(int row)"));
+    const QString show = functionBody(mw, QStringLiteral("int MainWindow::showFileInEditor( int row, quint64 nextTicket )"));
     const int rec = show.indexOf(QStringLiteral("recordLoadedClipReceipt( m_loadedClipFileName, row );"));
     ASSERT_TRUE(rec >= 0 && show.indexOf(QStringLiteral("setSliders( GET_RECEIPT( row ), false );")) > rec);
     const QString exp = functionBody(mw, QStringLiteral("void MainWindow::exportHandler( void )"));

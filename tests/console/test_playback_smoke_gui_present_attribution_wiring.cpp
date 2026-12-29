@@ -1256,7 +1256,7 @@ TEST(PlaybackPrepOwnership, PresentingSlotsStayPinnedAndTheOneInitSiteIsDrained)
     for (const QString & file : { QStringLiteral("platform/qt/RenderFrameThread.cpp"), QStringLiteral("platform/qt/GpuDisplayWindow.cpp"),
                                   QStringLiteral("platform/qt/GpuDisplayViewport.cpp") })
         ASSERT_EQ(0, readRepoFile(file).count(QStringLiteral("->init( m_pMlvObject")));
-    const QString open = functionBody(mw, QStringLiteral("int MainWindow::openMlv( QString fileName )"),
+    const QString open = functionBody(mw, QStringLiteral("int MainWindow::openMlv( QString fileName, quint64 nextTicket )"),
                                       QStringLiteral("m_pendingPresentationRequests.clear();"));
     ASSERT_FALSE(open.isEmpty());
     const int quiescentAt = open.indexOf(QStringLiteral("if( !playbackPrepQuiescentBeforeClipReplacement( \"clip-open\" ) )\n    {\n        return kClipOpenAbortedPrepBusy;"));
@@ -1430,7 +1430,7 @@ TEST(CriticalHopSummaryWiring, HooksFeedTheSplitOnlyInsideASmokeSession)
     ASSERT_TRUE(begin.indexOf(QStringLiteral("m_guiHopEmitToRequestIssue.reset();")) < listen);
     // Set inside the synchronous begin (no event is processed in it, so nothing feeds the split before it).
     ASSERT_TRUE(begin.indexOf(QStringLiteral("m_playbackSmokeActive = true;")) < listen);
-    ASSERT_TRUE(listen < begin.indexOf(QStringLiteral("m_playbackSmokeStartTime = mlv_stage_timing_now();")));
+    ASSERT_TRUE(listen < begin.indexOf(QStringLiteral("m_playbackSmokeStartSample = mlv_stage_timing_sample();\n    m_playbackSmokeStartTime = m_playbackSmokeStartSample.seconds;")));
     const QString finish = finishSmokeBody();
     const QString endAnchor = QStringLiteral("    m_playbackSmokeActive = false;\n    m_playbackPresentTrace.end();\n");
     const int inactive = finish.indexOf(endAnchor);
@@ -1648,7 +1648,7 @@ TEST(GuiPresentAttributionWiring, MaxBusyGapStartIsStampedAtOpenOnTheSmokeClock)
     ASSERT_TRUE(close.indexOf(QStringLiteral("gaps.busyMaxAtMs =")) < close.indexOf(QStringLiteral("gaps.busyMaxMs = qMax(")));
     ASSERT_FALSE(close.contains(QStringLiteral("mlv_stage_timing_now()")));
     const QString begin = beginSmokeBody();
-    ASSERT_TRUE(begin.contains(QStringLiteral("m_playbackSmokeStartTime = mlv_stage_timing_now();")));
+    ASSERT_TRUE(begin.contains(QStringLiteral("m_playbackSmokeStartSample = mlv_stage_timing_sample();\n    m_playbackSmokeStartTime = m_playbackSmokeStartSample.seconds;")));
     ASSERT_FALSE(begin.contains(QStringLiteral("m_guiPresentGapClock")));
     const QString h = readRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
     ASSERT_TRUE(h.contains(QStringLiteral("GuiPresentGapClock m_guiPresentGapClock;")));
