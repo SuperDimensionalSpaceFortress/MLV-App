@@ -7115,8 +7115,9 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
     /* LOOK-ASSIST-DUALISO-VSTRIPES-1: no vertical-stripe fix on a dual-ISO frame. The detector (stripes.c) rates the
      * RG row's columns against a green of the next row; with the ISO fields interleaved in row pairs that row can be the
      * other field, so the odd-column coefficients measure the field gap (clamped near 2^+-1) and the apply pass scales
-     * Gr and B by about 1 EV, mostly in the bright field. Pattern noise is skipped the same way below. */
-    if (diso_validity) vertical_stripes_mode = 0;
+     * Gr and B by about 1 EV, mostly in the bright field. Pattern noise is skipped the same way below.
+     * FORCED-DISO-SKIPS-STRIPE-FIX-1: DISO_FORCED with mode 0 is an ordinary clip, so it gets both fixes. */
+    if (llrpRowsAreInterleavedIsoFields(diso_validity, dual_iso_mode)) vertical_stripes_mode = 0;
     if (vertical_stripes_mode)
     {
         stripe_correction_snapshot = shared->stripe_corrections;
@@ -7294,7 +7295,8 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         bad_pixels_ms += (mlv_stage_timing_now() - bad_pixels_start) * 1000.0;
     }
 
-    if (!diso_validity && pattern_noise_mode)
+    /* Skipped on interleaved ISO rows, like the vertical-stripe fix above. */
+    if (pattern_noise_mode && !llrpRowsAreInterleavedIsoFields(diso_validity, dual_iso_mode))
     {
         const double pattern_noise_start = mlv_stage_timing_now();
 #ifndef STDOUT_SILENT
