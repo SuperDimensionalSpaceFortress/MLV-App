@@ -450,6 +450,9 @@ public:
     /* epochOut (optional) receives busyEpoch() inside the same critical section as the idle decision (adversary r4
      * pass 2 A1); it is untouched when the mutex is held (busy). */
     bool isIdleNoWait( uint64_t *epochOut = nullptr );
+    /* The same look, which also says whether a warm run is queued. That is no pipeline work until the worker takes it, which can be
+     * at any moment. *warmQueued is untouched when the mutex is held (busy). */
+    bool isIdleNoWaitWithWarms( bool *warmQueued );
     bool isIdleExceptPlaybackLookaheadNoWait( int activePlaybackTarget,
                                               uint64_t activeGeneration,
                                               uint64_t *epochOut = nullptr );
