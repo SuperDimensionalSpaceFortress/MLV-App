@@ -14925,6 +14925,8 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
     rule( "saveSession writes the mark after the shared writer", save.contains( QStringLiteral(
         "writeXmlElementsToFile( &xmlWriter, &saved ); if( saved.lookAssistEnabled() && saved.lookAssistBaselineValid() ) "
         "xmlWriter.writeTextElement( \"lookAssistManualEdit\", look_assist_lifecycle::sessionManualEdit( saved, m_lookAssistSafetyFallbackReceipts.contains( GET_RECEIPT(i) ) ) ); xmlWriter.writeEndElement();") ) );
+    rule( "saveSession knows that a grade fell back", save.contains( QStringLiteral(
+        "saved, m_lookAssistSafetyFallbackReceipts.contains( GET_RECEIPT(i) ) )") ) );
     const QString read = body( "void MainWindow::readXmlElementsFromFile(", "QByteArray MainWindow::lookAssistSamplerReceiptXml(" );
     rule( "the reader does not know the mark until the element says it", inOrder( read, {
         "receipt->setLookAssistManualEdit( -1 );", "while(",
@@ -14977,6 +14979,8 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
     rule( "a click on Dynamic ends that", click.contains( QStringLiteral(
         "ACTIVE_RECEIPT->setLookAssistDynamic( checked ); m_keptEditedGradeReceipt = nullptr;") ) );
     const QString queue = body( "bool MainWindow::addClipToExportQueue(", "void MainWindow::previewPicture(" );
+    rule( "a kept grade with its own curve is exported with it", queue.contains( QStringLiteral(
+        "*rowReceipt, !lookassist::canonicalizeLookAssistKeyframes( rowReceipt->lookAssistKeyframes() ).isEmpty(),") ) );
     rule( "a kept grade without a curve is exported with fixed values", queue.contains( QStringLiteral(
         "rowReceipt == ACTIVE_RECEIPT && m_keptEditedGradeReceipt != rowReceipt "
         "&& ( m_dynamicPendingTrimReceipt == rowReceipt || isDynamicAutoCalibrationWaitActive() ) ) ) receipt->setLookAssistDynamic( false );") ) );
