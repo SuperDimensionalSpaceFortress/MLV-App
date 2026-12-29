@@ -1,10 +1,13 @@
 // AUTO-DISO-PIXEL-RESCUE-1: the Dual ISO row detector (src/mlv/llrawproc/dualiso_detect.h) on synthetic frames, and the clip
 // decision (src/batch/DualIsoPixelCheck) with a fake reader and a fake clock. No clip is opened.
 #include "../common/minitest.h"
+#include "../common/repo_paths.h"
 
 #include "../../platform/qt/ReceiptSettings.h"
 #include "../../src/batch/DualIsoPixelCheck.h"
 #include "../../src/batch/DualIsoPixelCheckXml.h"
+
+#include <QFile>
 
 #include <algorithm>
 #include <array>
@@ -557,4 +560,109 @@ TEST(DualIsoPixelDecision, TheReceiptTag)
     // another element, and one of an extension
     ASSERT_EQ( -1, read( "<dualIso>0</dualIso>" ) );
     ASSERT_EQ( -1, read( "<x:dualIsoPixelCheck xmlns:x=\"urn:x\">0</x:dualIsoPixelCheck>" ) );
+}
+
+TEST(DualIsoPixelDecision, TheCostWithoutTheDecoder)
+{
+    // Printed, not asserted: the time of the check itself. The frame is in memory, so the decoder's time comes on top of it.
+    struct Size { int w; int h; };
+    for( const Size size : { Size{ 1920, 1080 }, Size{ 5760, 3240 } } )
+    {
+        for( const bool dual : { false, true } )
+        {
+            const std::vector<uint16_t> px = frame( size.w, size.h, dual ? rows( { 1600, 1600, 400, 400 } ) : rows( { 900 } ) );
+            int reads = 0;
+            const rawlevels::FrameReader reader = [&px, &reads]( uint32_t, uint16_t *buf )
+            {
+                ++reads;
+                std::copy( px.begin(), px.end(), buf );
+                return true;
+            };
+            rawlevels::Input in;
+            in.headerBlack = kBlack;
+            in.headerWhite = kWhite;
+            in.frameCount = 100;
+            in.width = size.w;
+            in.height = size.h;
+            std::vector<double> ms;
+            for( int i = 0; i < 9; ++i ) ms.push_back( dualisopixels::checkFrames( in, reader ).ms );
+            std::sort( ms.begin(), ms.end() );
+            ASSERT_EQ( dual ? 45 : 9, reads );
+            std::printf( "    cost %dx%d %s: %d frame(s), median %.2f ms, max %.2f ms\n", size.w, size.h,
+                         dual ? "found" : "ordinary", reads / 9, ms[4], ms[8] );
+        }
+    }
+}
+
+// ---- the GUI call sites ----------------------------------------------------------------------------------------------
+// MainWindow.cpp is not linked into a test program, so these rows read it as text.
+
+namespace
+{
+
+QString mainWindowSource()
+{
+    QFile file( repo_file_path( QStringLiteral( "platform/qt/MainWindow.cpp" ) ) );
+    ASSERT_TRUE( file.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    return QString::fromUtf8( file.readAll() );
+}
+
+/* From the definition `signature` to the next line that is only a closing brace. */
+QString memberBody( const QString &source, const char *signature )
+{
+    const qsizetype at = source.indexOf( QLatin1String( signature ) );
+    ASSERT_TRUE( at >= 0 );
+    const qsizetype end = source.indexOf( QLatin1String( "\n}\n" ), at );
+    ASSERT_TRUE( end > at );
+    return source.mid( at, end - at ).simplified();
+}
+
+}
+
+TEST(DualIsoPixelGuiWiring, OpeningAClipAsksItBeforeTheModeIsResolved)
+{
+    const QString body = memberBody( mainWindowSource(), "void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)" );
+    const qsizetype sanitizer = body.indexOf( QStringLiteral( "receiptSanitizeClipLocalDualIsoState( receipt, m_pMlvObject );" ) );
+    const qsizetype levels = body.indexOf( QStringLiteral( "resolveRawLevelsForReceipt( receipt, false );" ) );
+    const qsizetype pixels = body.indexOf( QStringLiteral( "resolveDualIsoPixelsForReceipt( receipt );" ) );
+    const qsizetype forced = body.indexOf( QStringLiteral( "if( receipt->dualIsoForced() == -1 )" ) );
+    ASSERT_TRUE( sanitizer >= 0 && sanitizer < levels && levels < pixels && pixels < forced );
+    // a found clip keeps mode 1; every other forced clip starts as off, as before
+    ASSERT_TRUE( body.contains( QStringLiteral(
+        "else if( requestedDualIsoMode != 2 && !( requestedDualIsoMode == 1 && receipt->dualIsoPixelCheck() == dualisopixels::Found ) ) "
+        "{ receipt->setDualIso( 0 ); }" ) ) );
+}
+
+TEST(DualIsoPixelGuiWiring, AClickOnADualIsoButtonIsTheUsersDecision)
+{
+    const QString source = mainWindowSource();
+    ASSERT_TRUE( memberBody( source, "void MainWindow::setupRawLevelsActions()" ).contains( QStringLiteral(
+        "{ ui->toolButtonDualIsoOff, ui->toolButtonDualIsoOn, ui->toolButtonDualIsoPreview } ) "
+        "connect( button, &QAbstractButton::clicked, this, [this]() { markDualIsoDecidedByUser(); } );" ) ) );
+    ASSERT_TRUE( memberBody( source, "void MainWindow::markDualIsoDecidedByUser()" ).contains(
+        QStringLiteral( "ACTIVE_RECEIPT->setDualIsoPixelCheck( dualisopixels::Decided );" ) ) );
+}
+
+TEST(DualIsoPixelGuiWiring, TheFieldFollowsTheReceipt)
+{
+    const QString source = mainWindowSource();
+    struct Row { const char *signature; const char *statement; };
+    const Row table[] = {
+        { "void MainWindow::resetReceiptWithDefault( ReceiptSettings *receipt )", "dualisopixels::clearForDefaultReceipt( receipt );" },
+        { "void MainWindow::readXmlElementsFromFile(", "receipt->setDualIsoPixelCheck( dualisopixels::kCheckWithoutTag );" },
+        { "void MainWindow::readXmlElementsFromFile(", "dualisopixels::readReceiptXmlElement( Rxml, receipt )" },
+        { "void MainWindow::writeXmlElementsToFile(", "dualisopixels::writeReceiptXml( xmlWriter, receipt );" },
+        { "void MainWindow::resetSliders( void )", "sliders->setDualIsoPixelCheck( dualisopixels::Decided );" },
+        { "void MainWindow::replaceReceipt(",
+          "if( paste && cdui->checkBoxDualIso->isChecked() ) receiptTarget->setDualIsoPixelCheck( dualisopixels::Decided );" },
+        { "bool MainWindow::addClipToExportQueue(", "receipt->setDualIsoPixelCheck( GET_RECEIPT( row )->dualIsoPixelCheck() );" },
+        { "void MainWindow::on_actionResetReceipt_triggered()",
+          "ACTIVE_RECEIPT->setDualIsoPixelCheck( receipt->dualIsoPixelCheck() );" },
+    };
+    for( const Row &row : table )
+    {
+        const bool there = memberBody( source, row.signature ).contains( QLatin1String( row.statement ) );
+        if( !there ) std::printf( "    not in %s: %s\n", row.signature, row.statement );
+        ASSERT_TRUE( there );
+    }
 }
