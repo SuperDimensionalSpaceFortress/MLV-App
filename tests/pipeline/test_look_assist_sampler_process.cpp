@@ -2365,6 +2365,7 @@ struct LookAssistTempFolderTestAccess
     using TempFolder = DynamicLookAssistProcess::TempFolder;
     using ClipCopy = DynamicLookAssistProcess::ClipCopy;
     using JobObject = DynamicLookAssistProcess::JobObject;
+    using ChildPriority = DynamicLookAssistProcess::ChildPriority;
 };
 
 TEST(LookAssistSamplerProcess, TempFolderRejectsInvalidIdsAndHandlesPathsPastMaxPath)
@@ -2710,6 +2711,443 @@ TEST(LookAssistSamplerProcess, AChildThatStartsTooLateIsNotTaken)
         ASSERT_EQ(2, asked);
         ASSERT_EQ(late, stopped);
         ASSERT_EQ(!late, taken);
+    }
+}
+
+// ---- LOOK-ASSIST-SAMPLER-YIELDS-TO-PLAY-1: while Play is on, the child runs below the normal class
+
+namespace {
+
+using PlayFlag = std::shared_ptr<std::atomic<bool>>;
+
+PlayFlag playFlag(bool on) { return std::make_shared<std::atomic<bool>>(on); }
+
+// The class of this test process, which a child without a class of its own inherits when it is below normal. A scheduled task can
+// have started the tests there.
+struct ScopedOwnClass
+{
+    const DWORD before = GetPriorityClass(GetCurrentProcess());
+    const bool set;
+    explicit ScopedOwnClass(DWORD wanted)
+        : set(SetPriorityClass(GetCurrentProcess(), wanted) && GetPriorityClass(GetCurrentProcess()) == wanted) {}
+    ScopedOwnClass(const ScopedOwnClass &) = delete;
+    ScopedOwnClass &operator=(const ScopedOwnClass &) = delete;
+    ~ScopedOwnClass() { SetPriorityClass(GetCurrentProcess(), before); }
+};
+
+/* One run of a real child that sends one sample and then sleeps. It is watched from the questions that run() asks: the sixth comes
+ * directly after the launch, the seventh is the first of the wait, and each pass of the wait asks one. The class is read from a
+ * handle of that very child. onSample is called once, at the sample. pass is called at each question after it, with the class, until it
+ * says that enough was seen. The number of passes is fixed, so a run that never shows it ends and fails. Nothing is asserted on the
+ * sampler thread. */
+struct ClassWatch
+{
+    DWORD launchClass = 0;                          // given to the child directly after its launch; 0: it keeps what it has
+    std::function<void()> onSample = [] {};
+    std::function<bool(DWORD)> pass;
+
+    DWORD beforeRequest = 0;                        // at the seventh question: the request is sent, and no pass has done anything yet
+    DWORD atSample = 0;
+    bool enough = false;
+    std::string lines;                              // of the launch on this process's stderr, with N for each time
+    Sampler::IsolatedOutcome outcome;
+
+    void run(const QString &path, const Process::Options &options)
+    {
+        QTemporaryDir dir;
+        const QString log = dir.filePath(QStringLiteral("children.txt"));
+        const ScopedEnv mode(childModeName, "stall");
+        const ScopedEnv logName(childLogName, log.toLocal8Bit());
+        struct Child
+        {
+            HANDLE handle = nullptr;
+            ~Child() { if (handle) CloseHandle(handle); }
+        } child;
+        // The child logs itself as it starts. This holds run() until then, so what is read is what run() did before the question.
+        const auto open = [&] {
+            for (int i = 0; !child.handle && i < 1500; ++i)
+            {
+                const QByteArray line = contentOf(log);
+                bool gone = false;
+                if (line.endsWith('\n')) child.handle = ChildId::fromLine(line).open(PROCESS_SET_INFORMATION, &gone);
+                if (!child.handle) QThread::msleep(20);
+            }
+        };
+        const auto classNow = [&]() -> DWORD { return child.handle ? GetPriorityClass(child.handle) : 0; };
+        int questions = 0, passes = 0;
+        bool sampled = false;
+        const auto sampler = childFor(path, options);
+        const QByteArray text = stderrOf([&] {
+            outcome = outcomeOf(sampler, clipJob(path, 2, 1),
+                [&] {
+                    ++questions;
+                    if (questions == 6) open();
+                    if (questions == 6 && launchClass) SetPriorityClass(child.handle, launchClass);
+                    if (questions == 7) beforeRequest = classNow();
+                    if (!sampled) return false;
+                    enough = pass(classNow());
+                    return enough || ++passes >= 500;
+                },
+                [&](int, int) {
+                    if (sampled) return;
+                    sampled = true;
+                    atSample = classNow();
+                    onSample();
+                });
+        });
+        lines = QString::fromStdString(markedLines(text))
+            .replace(QRegularExpression(QStringLiteral("at_ms=\\d+")), QStringLiteral("at_ms=N")).toStdString();
+    }
+};
+
+// Stand-ins for SetPriorityClass. They are asked on the sampler thread.
+std::atomic<int> classCalls{0};
+std::atomic<int> refusalsLeft{0};
+
+BOOL WINAPI countedClass(HANDLE process, DWORD wanted)
+{
+    ++classCalls;
+    return SetPriorityClass(process, wanted);
+}
+
+BOOL WINAPI refusedClass(HANDLE, DWORD)
+{
+    ++classCalls;
+    SetLastError(ERROR_ACCESS_DENIED);
+    return FALSE;
+}
+
+// Lets the child go down, and refuses the way back as often as refusalsLeft says.
+BOOL WINAPI stickyClass(HANDLE process, DWORD wanted)
+{
+    if (wanted == BELOW_NORMAL_PRIORITY_CLASS || refusalsLeft-- <= 0) return countedClass(process, wanted);
+    return refusedClass(process, wanted);
+}
+
+// Says that it worked and changes nothing, as Windows does for a process in a job with a class of its own.
+BOOL WINAPI silentlyIgnoredClass(HANDLE, DWORD)
+{
+    ++classCalls;
+    return TRUE;
+}
+
+// A process that waits until its input is closed. Its class can be anything, because it needs no processor time.
+struct IdleProcess
+{
+    QProcess process;
+    HANDLE handle = nullptr;
+    IdleProcess()
+    {
+        process.start(QStringLiteral("cmd.exe"), {QStringLiteral("/c"), QStringLiteral("pause")});
+        ASSERT_TRUE(process.waitForStarted(30000));
+        handle = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, DWORD(process.processId()));
+        ASSERT_TRUE(handle != nullptr);
+    }
+    ~IdleProcess()
+    {
+        if (handle) CloseHandle(handle);
+        process.kill();
+        process.waitForFinished(30000);
+    }
+    DWORD now() const { return GetPriorityClass(handle); }
+};
+
+// The name of a launch, for the lines of a class that is changed without one.
+QString idleLaunch() { return QStringLiteral("sampler_%1_").arg(QCoreApplication::applicationPid()) + QString(32, QLatin1Char('a')); }
+
+} // namespace
+
+// Row A. The class is there before the child gets its request, so no sample is taken above it during Play.
+TEST(LookAssistSamplerProcess, AChildGivesWayToAPlayThatIsOnBeforeItsLaunch)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const ScopedOwnClass own(NORMAL_PRIORITY_CLASS);
+    ASSERT_TRUE(own.set);
+    ClassWatch watch;
+    watch.pass = [](DWORD) { return true; };
+    watch.run(path, Process::yieldingTo(playFlag(true)));
+    ASSERT_EQ(DWORD(BELOW_NORMAL_PRIORITY_CLASS), watch.beforeRequest);
+    ASSERT_EQ(DWORD(BELOW_NORMAL_PRIORITY_CLASS), watch.atSample);
+    ASSERT_EQ(std::string("priority=below_normal from=normal at_ms=N"), watch.lines);
+}
+
+// Row B, also for a child that was started in a class above normal: it gets that one back, not the normal one.
+TEST(LookAssistSamplerProcess, AChildGetsItsOwnClassBackWhenPlayStops)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const ScopedOwnClass own(NORMAL_PRIORITY_CLASS);
+    ASSERT_TRUE(own.set);
+    struct Launch { DWORD given, expected; const char *lines; };
+    const Launch launches[] = {
+        {0, NORMAL_PRIORITY_CLASS,
+         "priority=below_normal from=normal at_ms=N\npriority=normal at_ms=N reason=play_stopped"},
+        {ABOVE_NORMAL_PRIORITY_CLASS, ABOVE_NORMAL_PRIORITY_CLASS,
+         "priority=below_normal from=above_normal at_ms=N\npriority=above_normal at_ms=N reason=play_stopped"},
+    };
+    for (const Launch &launch : launches)
+    {
+        const PlayFlag playing = playFlag(true);
+        ClassWatch watch;
+        watch.launchClass = launch.given;
+        watch.onSample = [&] { playing->store(false); };
+        watch.pass = [&](DWORD now) { return now == launch.expected; };
+        watch.run(path, Process::yieldingTo(playing));
+        ASSERT_TRUE(watch.enough);
+        ASSERT_EQ(std::string(launch.lines), watch.lines);
+        ASSERT_TRUE(watch.outcome.curve.isEmpty() && watch.outcome.fallback.isEmpty());   // cancelled, and nothing else
+    }
+}
+
+// Row C.
+TEST(LookAssistSamplerProcess, AChildGivesWayToAPlayThatStartsAfterItsLaunch)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const ScopedOwnClass own(NORMAL_PRIORITY_CLASS);
+    ASSERT_TRUE(own.set);
+    const PlayFlag playing = playFlag(false);
+    ClassWatch watch;
+    watch.onSample = [&] { playing->store(true); };
+    watch.pass = [](DWORD now) { return now == BELOW_NORMAL_PRIORITY_CLASS; };
+    watch.run(path, Process::yieldingTo(playing));
+    ASSERT_EQ(DWORD(NORMAL_PRIORITY_CLASS), watch.beforeRequest);
+    ASSERT_EQ(DWORD(NORMAL_PRIORITY_CLASS), watch.atSample);
+    ASSERT_TRUE(watch.enough);
+    ASSERT_EQ(std::string("priority=below_normal from=normal at_ms=N"), watch.lines);
+}
+
+// Row D. Without a Play, and for a caller that names none, nothing is set and nothing is said.
+TEST(LookAssistSamplerProcess, AChildKeepsItsClassWhileNothingPlays)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const ScopedOwnClass own(NORMAL_PRIORITY_CLASS);
+    ASSERT_TRUE(own.set);
+    for (const PlayFlag &playing : {playFlag(false), PlayFlag()})
+    {
+        Process::Options options = Process::yieldingTo(playing);
+        options.setPriorityClass = countedClass;
+        classCalls = 0;
+        int passes = 0, others = 0;
+        ClassWatch watch;
+        watch.pass = [&](DWORD now) { if (now != NORMAL_PRIORITY_CLASS) ++others; return ++passes == 10; };
+        watch.run(path, options);
+        ASSERT_EQ(DWORD(NORMAL_PRIORITY_CLASS), watch.beforeRequest);
+        ASSERT_EQ(DWORD(NORMAL_PRIORITY_CLASS), watch.atSample);
+        ASSERT_TRUE(watch.enough);
+        ASSERT_EQ(0, others);
+        ASSERT_EQ(0, classCalls.load());
+        ASSERT_EQ(std::string(), watch.lines);
+    }
+}
+
+// Row E. A player that runs below normal itself has a child there too. No Play and no end of one raises it.
+TEST(LookAssistSamplerProcess, AChildStartedBelowNormalIsNeverRaised)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const ScopedOwnClass own(BELOW_NORMAL_PRIORITY_CLASS);
+    ASSERT_TRUE(own.set);
+    const PlayFlag playing = playFlag(true);
+    Process::Options options = Process::yieldingTo(playing);
+    options.setPriorityClass = countedClass;
+    classCalls = 0;
+    int passes = 0, others = 0;
+    ClassWatch watch;
+    watch.pass = [&](DWORD now) {
+        if (now != BELOW_NORMAL_PRIORITY_CLASS) ++others;
+        if (++passes == 10) playing->store(false);
+        return passes == 20;
+    };
+    watch.run(path, options);
+    ASSERT_EQ(DWORD(BELOW_NORMAL_PRIORITY_CLASS), watch.beforeRequest);
+    ASSERT_EQ(DWORD(BELOW_NORMAL_PRIORITY_CLASS), watch.atSample);
+    ASSERT_TRUE(watch.enough);
+    ASSERT_EQ(0, others);
+    ASSERT_EQ(0, classCalls.load());
+    ASSERT_EQ(std::string(), watch.lines);
+}
+
+// Row F. The child keeps its class, that is said once, and the sampling is what it is without a Play.
+TEST(LookAssistSamplerProcess, AChildThatCannotGiveWaySaysSoOnceAndSamplesAsBefore)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const ScopedOwnClass own(NORMAL_PRIORITY_CLASS);
+    ASSERT_TRUE(own.set);
+    const Sampler::Job job = clipJob(path, 2, 1);
+    const auto reference = outcomeOf(childFor(path), job);
+    ASSERT_FALSE(reference.curve.isEmpty());
+    Process::Options options = Process::yieldingTo(playFlag(true));
+    options.setPriorityClass = refusedClass;
+    classCalls = 0;
+    const auto child = childFor(path, options);
+    Sampler::IsolatedOutcome outcome;
+    const QByteArray text = stderrOf([&] { outcome = outcomeOf(child, job); });
+    ASSERT_EQ(std::string("priority_not_set error=5"), markedLines(text));
+    ASSERT_EQ(1, classCalls.load());
+    ASSERT_EQ(std::string(), outcome.fallback.toStdString());
+    ASSERT_EQ(reference.curve.serialize().toStdString(), outcome.curve.serialize().toStdString());
+    ASSERT_TRUE(reference.curve.keyframes == outcome.curve.keyframes);
+}
+
+// Row G, on a fake clock: one ms before the half and at it, before the first sample and between two, and the next sample clears it.
+TEST(LookAssistSamplerProcess, HalfOfTheSilenceLimitCountsFromTheLastSample)
+{
+    DynamicLookAssistSilence silence(1200, 600);
+    ASSERT_FALSE(silence.halfPassed(0));
+    ASSERT_FALSE(silence.halfPassed(599));
+    ASSERT_TRUE(silence.halfPassed(600));
+    ASSERT_TRUE(silence.halfPassed(1200));
+    silence.seen(700, 1);
+    ASSERT_FALSE(silence.halfPassed(700));
+    ASSERT_FALSE(silence.halfPassed(999));
+    ASSERT_TRUE(silence.halfPassed(1000));
+    silence.seen(1100, 1);   // a look without a new sample
+    ASSERT_TRUE(silence.halfPassed(1100));
+    silence.seen(1200, 2);
+    ASSERT_FALSE(silence.halfPassed(1499));
+    ASSERT_TRUE(silence.halfPassed(1500));
+
+    const DynamicLookAssistSilence odd(601, 600);
+    ASSERT_FALSE(odd.halfPassed(300));
+    ASSERT_TRUE(odd.halfPassed(301));
+
+    DynamicLookAssistSilence defaults(Process::Options().firstSampleMs, Process::Options().noProgressMs);
+    ASSERT_FALSE(defaults.halfPassed(59999));
+    ASSERT_TRUE(defaults.halfPassed(60000));
+    defaults.seen(60000, 1);
+    ASSERT_FALSE(defaults.halfPassed(89999));
+    ASSERT_TRUE(defaults.halfPassed(90000));
+}
+
+/* The same clock on a real process, which has every class in turn. Giving way ends at half of the limit and begins again with the next
+ * sample. A class at or under below normal is left alone. Each change is one call and one line. */
+TEST(LookAssistSamplerProcess, ASilentChildGetsItsClassBackUntilTheNextSample)
+{
+    using ChildPriority = LookAssistTempFolderTestAccess::ChildPriority;
+    IdleProcess child;
+    struct Case { DWORD own; const char *name; };   // no name: left alone
+    // Without a privilege Windows gives HIGH for REALTIME, so that one is not in the list.
+    for (const Case &one : {Case{IDLE_PRIORITY_CLASS, nullptr}, Case{BELOW_NORMAL_PRIORITY_CLASS, nullptr},
+                            Case{NORMAL_PRIORITY_CLASS, "normal"}, Case{ABOVE_NORMAL_PRIORITY_CLASS, "above_normal"},
+                            Case{HIGH_PRIORITY_CLASS, "high"}})
+    {
+        ASSERT_TRUE(SetPriorityClass(child.handle, one.own) != FALSE);
+        ASSERT_EQ(one.own, child.now());
+        const PlayFlag playing = playFlag(true);
+        Process::Options options = Process::yieldingTo(playing);
+        options.setPriorityClass = countedClass;
+        classCalls = 0;
+        std::vector<DWORD> classes;
+        const QByteArray text = stderrOf([&] {
+            DynamicLookAssistSilence silence(1200, 600);
+            ChildPriority priority(idleLaunch(), child.process.processId(), options);
+            const auto at = [&](qint64 now) { priority.apply(now, silence); classes.push_back(child.now()); };
+            at(0);
+            at(599);
+            at(600);     // half of the first limit
+            at(610);
+            silence.seen(620, 1);
+            at(630);     // a sample, and Play is still on
+            at(919);
+            at(920);     // half of the second one
+            silence.seen(930, 2);
+            at(940);
+            playing->store(false);
+            at(950);
+            at(960);
+        });
+        const DWORD low = one.name ? DWORD(BELOW_NORMAL_PRIORITY_CLASS) : one.own;
+        const std::vector<DWORD> expected = {low, low, one.own, one.own, low, low, one.own, low, one.own, one.own};
+        ASSERT_TRUE(expected == classes);
+        ASSERT_EQ(one.name ? 6 : 0, classCalls.load());
+        const QString lines = one.name ? QStringLiteral(
+            "priority=below_normal from=%1 at_ms=0\npriority=%1 at_ms=600 reason=silence\n"
+            "priority=below_normal from=%1 at_ms=630\npriority=%1 at_ms=920 reason=silence\n"
+            "priority=below_normal from=%1 at_ms=940\npriority=%1 at_ms=950 reason=play_stopped").arg(QLatin1String(one.name)) : QString();
+        ASSERT_EQ(lines.toStdString(), markedLines(text));
+    }
+}
+
+// What fails is said once in a launch. A class that did not go down is not tried again, one that did not come back is.
+TEST(LookAssistSamplerProcess, AClassThatDoesNotChangeIsSaidOnce)
+{
+    using ChildPriority = LookAssistTempFolderTestAccess::ChildPriority;
+    IdleProcess child;
+    const DynamicLookAssistSilence silence(120000, 60000);
+    const auto linesOf = [&](qint64 pid, const Process::Options &options, const std::function<void(ChildPriority &)> &steps) {
+        classCalls = 0;
+        return markedLines(stderrOf([&] {
+            ChildPriority priority(idleLaunch(), pid, options);
+            steps(priority);
+        }));
+    };
+    ASSERT_TRUE(SetPriorityClass(child.handle, NORMAL_PRIORITY_CLASS) != FALSE);
+
+    const PlayFlag playing = playFlag(true);
+    Process::Options options = Process::yieldingTo(playing);
+    options.setPriorityClass = stickyClass;
+    refusalsLeft = 3;
+    ASSERT_EQ(std::string("priority=below_normal from=normal at_ms=1\npriority_not_restored error=5\n"
+                          "priority=normal at_ms=6 reason=play_stopped"),
+              linesOf(child.process.processId(), options, [&](ChildPriority &priority) {
+                  priority.apply(1, silence);
+                  playing->store(false);
+                  for (qint64 now = 3; now < 9; ++now) priority.apply(now, silence);
+              }));
+    ASSERT_EQ(5, classCalls.load());
+    ASSERT_EQ(DWORD(NORMAL_PRIORITY_CLASS), child.now());
+
+    // A refused way down, and one that Windows accepts without doing it: neither is ever reported as below normal.
+    struct Refusal { BOOL (WINAPI *set)(HANDLE, DWORD); const char *line; };
+    for (const Refusal &refusal : {Refusal{refusedClass, "priority_not_set error=5"},
+                                   Refusal{silentlyIgnoredClass, "priority_not_set error=0"}})
+    {
+        options.setPriorityClass = refusal.set;
+        ASSERT_EQ(std::string(refusal.line), linesOf(child.process.processId(), options, [&](ChildPriority &priority) {
+            for (qint64 now = 0; now < 9; ++now)
+            {
+                playing->store(now % 3 != 2);
+                priority.apply(now, silence);
+            }
+        }));
+        ASSERT_EQ(1, classCalls.load());
+        ASSERT_EQ(DWORD(NORMAL_PRIORITY_CLASS), child.now());
+    }
+
+    // No such process: 0 is no pid that can be opened.
+    playing->store(true);
+    options.setPriorityClass = countedClass;
+    ASSERT_EQ(std::string("priority_not_set error=87"), linesOf(0, options, [&](ChildPriority &priority) {
+        for (qint64 now = 0; now < 9; ++now) priority.apply(now, silence);
+    }));
+    ASSERT_EQ(0, classCalls.load());
+}
+
+// Row H. The class decides when a frame is metered, never what is measured.
+TEST(LookAssistSamplerProcess, TheCurveIsTheSameWithAndWithoutAPlay)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const ScopedOwnClass own(NORMAL_PRIORITY_CLASS);
+    ASSERT_TRUE(own.set);
+    Sampler::Job job = clipJob(path, 2, 1);
+    job.receipt.setDualIso(DISO_20BIT);
+    const Arm here = runArm(job, {});
+    ASSERT_TRUE(here.result.success);
+    for (const bool on : {false, true})
+    {
+        const auto child = childFor(path, Process::yieldingTo(playFlag(on)));
+        Arm arm;
+        const QByteArray text = stderrOf([&] { arm = runArm(job, child); });
+        ASSERT_TRUE(arm.result.success && arm.result.sampledInChild);
+        ASSERT_EQ(on, text.contains(" priority=below_normal from=normal "));
+        ASSERT_EQ(here.result.curve.serialize().toStdString(), arm.result.curve.serialize().toStdString());
+        ASSERT_TRUE(here.result.curve.keyframes == arm.result.curve.keyframes);
+        ASSERT_TRUE(here.progress == arm.progress);
     }
 }
 

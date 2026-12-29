@@ -26,6 +26,7 @@
 #include <QUuid>
 
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -45,6 +46,8 @@ struct DynamicLookAssistProcessOptions
     int firstSampleMs = 120000;   // from launch to the first sampled frame (opening and indexing the clip)
     int noProgressMs = 60000;     // from one sampled frame to the next, and from the last one to the exit
     QString program;              // empty: this executable (tests name a missing one)
+    std::shared_ptr<const std::atomic<bool>> playing;   // whether Play is on; empty: the child never gives way to it
+    BOOL (WINAPI *setPriorityClass)(HANDLE, DWORD) = SetPriorityClass;   // tests replace it
 };
 
 /* Those limits, as the player applies them at each look: a sample or an exit counts from when it was seen, and one that is
@@ -63,6 +66,9 @@ public:
         if (left(now) > 0) return {};
         return m_records ? QStringLiteral("no_progress_timeout") : QStringLiteral("first_sample_timeout");
     }
+
+    // Whether half of the limit that runs now has passed since the last sample, or since the launch before the first one.
+    bool halfPassed(qint64) const { return false; }
 
     // records: the samples read by now, in time.
     void seen(qint64 now, quint32 records)
@@ -93,6 +99,14 @@ public:
     using Outcome = Sampler::IsolatedOutcome;
 
     static QString option() { return QStringLiteral("--look-assist-sampler-child"); }
+
+    // The default options, with a child that gives way to playback while playing is true. The caller keeps the flag up to date.
+    static Options yieldingTo(std::shared_ptr<const std::atomic<bool>> playing)
+    {
+        Options options;
+        options.playing = std::move(playing);
+        return options;
+    }
 
     // The control arm: MLVAPP_LOOK_ASSIST_SAMPLER=inprocess keeps the sampler in the player. Any other value is the default.
     static const char *modeSwitchName() { return "MLVAPP_LOOK_ASSIST_SAMPLER"; }
@@ -641,6 +655,13 @@ private:
         }
         return true;
     }
+
+    // The class at which Windows schedules the child. Not used yet, and it changes nothing.
+    struct ChildPriority
+    {
+        ChildPriority(const QString &, qint64, const Options &) {}
+        void apply(qint64, const DynamicLookAssistSilence &) {}
+    };
 
     // On the sampler thread. A cancelled run returns an outcome with neither a curve nor a reason.
     static Outcome run(const Sampler::Job &job, const OpenClip &open, Request::Writer writer, const Options &options,
