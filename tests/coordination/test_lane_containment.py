@@ -5239,6 +5239,30 @@ def test_workstation_check_counts_no_answer_whose_error_text_was_not_read(tmp_pa
         if read and said: assert said in why, (case, why)
 
 
+def test_workstation_check_names_the_unread_error_text_when_both_streams_stay_open(tmp_path):
+    # r30 (sol 2): codex.cmd ended with exit code 1 and its child held both streams for 31 s. Verify only said that there was no answer.
+    # The refusal and its time stay as they were; the reason changes only for a child that has ended.
+    cases = [[30, 0, 31000, 31000, 1, ""], [10, 0, 31000, 31000, 1, ""]]  # sol's input
+    cases += [[sec, answer, out, err, code, said] for sec in (1, 10, 30) for limit in (sec * 1000,) for answer in (0, 1, limit - 1, limit, limit + 1)
+             for out in (0, 1, limit - 1, limit, limit + 1, 31000) for err in (0, 1, 999, 1000, 1001, limit - 1, limit, limit + 1, 31000)
+             for code in (0, 1) for said in ("", "Error: spawn codex.exe EACCES")]
+    assert [10, 0, 31000, 31000, 1, ""] in cases and [30, 0, 31000, 31000, 1, ""] in cases
+    body = ("$script:bounded=$true\nfunction Invoke-GitTraceScrubbed {param($b) & $b}\n" + _fake_time(_ps_function(SETUP_SCRIPT, "Get-CodexCmdVersion"))
+            + "$out=foreach($c in (Get-Content -LiteralPath $args[0] -Raw | ConvertFrom-Json)){\n"
+            "  $script:now=0.0; $script:answerMs=$c[1]; $script:holdMs=$c[2]; $script:errHoldMs=$c[3]; $script:exitCode=$c[4]; $script:errText=$c[5]; $script:killed=$null\n"
+            "  $r=Get-CodexCmdVersion -Exe 'codex.cmd' -TimeoutSec $c[0]; ,@($r.Version,$r.Unverified,$script:now,[int][bool]$script:killed)\n}\n"
+            "[IO.File]::WriteAllText($args[1], (ConvertTo-Json -InputObject @($out) -Depth 4 -Compress))\n")
+    for case, (version, why, took, killed) in zip(cases, _run_fake_time(tmp_path, body, cases)):
+        sec, answer, hold, err, code, said = case; limit = sec * 1000
+        ended = answer <= limit; closed = ended and answer + hold <= limit; at = min(limit, answer + hold)
+        assert killed == int(not closed), (case, killed)
+        if closed: continue  # the output ended in time: the rows above
+        none = "codex.cmd --version gave no answer within %d s" % sec
+        read = err <= at - answer
+        text = "" if not ended or (read and not said) else " (exit code %d) %s" % (code, said if read else "[its %s]" % NOT_READ)
+        assert [version, why, took] == ["", none + text, at], (case, why)
+
+
 def test_workstation_check_starts_nothing_when_the_file_check_returns_too_late(tmp_path):
     # r28 (sol 3): the check for the file came back at 10001 ms of 10000 ms, and the version child was started all the same.
     cases = [[sec, at, there] for sec in (1, 10, 30) for at in (0, 1, sec * 500, sec * 1000 - 1, sec * 1000, sec * 1000 + 1, sec * 3000) for there in (True, False)]
@@ -5299,6 +5323,24 @@ def test_codex_version_probe_names_the_exit_code_and_leaves_the_next_probe_its_t
         text = (": " + said if said else "") if read else ": its " + NOT_READ
         assert "; a codex --version probe ended with exit code %d%s" % (code, text) == got[3][-len("; a codex --version probe ended with exit code %d%s" % (code, text)):], (case, got)
         assert got[4] <= limit and got[5:] == [True, 0], (case, got)
+
+
+def test_codex_version_probe_note_never_waits_past_the_deadline_of_the_lane(tmp_path):
+    # r30 (sol 1): a lane of 5 s with 99 ms left waited 250 ms for the error text of a failed check. left: what the lane has after the
+    # check; None: its clock does not run yet. The wait is the least of 250 ms, what is left for all checks and what is left of the lane.
+    cases = [[5, 101, 1000, 99]]  # sol's input: the lane is at 4901 ms of 5000 ms
+    cases += [[sec, first, hold, left] for sec in (5, 40) for limit in (min(10000, sec * 250),) for first in (0, 1, 101, limit - 250, limit - 99, limit - 1)
+             for hold in (0, 1, 98, 99, 100, 249, 250, 251, 1000, limit * 3) for left in (None, 0, 0.5, 1, 98, 99, 99.5, 100, 249, 250, 251, 5000)
+             if first or left != 0]
+    assert [5, 101, 1000, 99] in cases  # the lane is at 4901 ms of 5000 ms
+    body = _launcher_probe_driver("  $script:answerMs=$c[1]; $script:errHoldMs=$c[2]; $script:errText='EACCES'; $script:exitCode=1\n"
+                                  "  if($null -ne $c[3]){$script:CodexShimDeadline=Get-CodexShimDeadline -Ms ($c[1]+$c[3])}\n"
+                                  "  $v=Get-CodexCliVersion -CodexExe 'x'; $at=$script:now; $n=Get-CodexVersionProbeNote; ,@([string]$v,$at,($script:now-$at),$n)\n")
+    for case, got in zip(cases, _run_fake_time(tmp_path, body, cases)):
+        sec, first, hold, left = case; limit = min(10000, sec * 250)
+        most = math.floor(min(250, limit - first, limit if left is None else left))
+        assert got[:3] == ["", first, min(hold, most)], (case, got)
+        assert "ended with exit code 1: " + ("EACCES" if hold <= most else "its " + NOT_READ) in got[3], (case, got)
 
 
 @pytest.mark.parametrize("previous", [False, True])
@@ -5383,11 +5425,15 @@ def test_codex_pin_promoter_records_a_kill_that_failed_when_the_child_ended_by_i
 
 
 def test_codex_pin_names_its_evidence_without_a_path_of_this_machine(tmp_path):
+    # r30: without a folder too. The repository is public, and a run folder names nothing there; promotedAt says which promotion it was.
     pin = json.loads((ROOT / "tools" / "coordination" / "codex-pin.json").read_text(encoding="utf-8"))
-    assert re.fullmatch(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*/promotion\.json", pin["promotionEvidence"]), pin["promotionEvidence"]
+    assert pin["promotionEvidence"] == "promotion.json"
     code, log, ev, step, written, _ = _promote(tmp_path, "deny")
     assert code == 0, log
-    assert json.loads(written.read_text(encoding="utf-8"))["promotionEvidence"] == "evidence/promotion.json"
+    assert json.loads(written.read_text(encoding="utf-8"))["promotionEvidence"] == "promotion.json"
+    doc = (ROOT / "docs" / "lane-containment.md").read_text(encoding="utf-8")
+    egress = doc[doc.index("### Network egress under"):doc.index("## Lane worktree retirement")]
+    assert not re.search(r"fleet-runs|PC-|\blane-[A-Z0-9]", egress), "a host name or a private run folder"
 
 
 def test_codex_pin_tracked_pin_keeps_the_entry_it_replaced():
