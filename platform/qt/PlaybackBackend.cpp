@@ -18,8 +18,6 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
-#include <system_error>
-#include <thread>
 
 #include "../../src/mlv/llrawproc/llrawproc.h"
 
@@ -32,7 +30,7 @@ namespace
 std::atomic<int> g_probeWaitMsForTesting{ 0 };
 // r13 (adversary pass 22 A1): tests only, the install check in place of llrpGpuPlaybackReconBackendInstalled (a stuck file check)
 std::atomic<int ( * )( void )> g_installedCheckForTesting{ nullptr };
-// r14 (adversary pass 25 A1): tests only, run between the probe thread's start and its detach (a throw = a failed detach)
+// tests only, run on the starter right after the probe thread was started (it is created detached: there is no detach any more)
 std::atomic<void ( * )( void )> g_beforeDetachForTesting{ nullptr };
 // r22 (adversary a60c26df:A6): tests only, run once the preset change's pins hold their final value
 std::atomic<void ( * )( void )> g_afterPresetPinsForTesting{ nullptr };
@@ -94,11 +92,8 @@ Probe observeCuda( bool runProbe )
     const int waitMs = g_probeWaitMsForTesting.load() > 0 ? g_probeWaitMsForTesting.load() : kProbeWaitMs;
     const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( waitMs );
     const std::shared_ptr<ProbeRun> run = std::make_shared<ProbeRun>();
-    std::thread * worker = nullptr;
-    try
-    {
-        int ( *const installedCheck )( void ) = g_installedCheckForTesting.load();
-        worker = new std::thread( [run, runProbe, installedCheck, deadline]() {
+    int ( *const installedCheck )( void ) = g_installedCheckForTesting.load();
+    if( !startDetached( [run, runProbe, installedCheck, deadline]() {
             // r18 (adversary 383db220:A6): no blocking stage starts at or after the shared deadline. Its result could only be
             // late, and a probe started then (metadata answered at 10002 ms of a 10000 ms wait, before the window's thread woke
             // and wedged the session at 10012 ms) loaded the DLL and created the backend after the wait had given up on it. A
@@ -137,17 +132,13 @@ Probe observeCuda( bool runProbe )
             // r11 (adversary A1 on 115f56f4): a probe that returns after the wait leaves the session wedged. It used to clear
             // the wedge, and a late create that succeeded then let the GPU route run CUDA under the latched CPU label.
             // r16 (pass 28 A1): the waiter polls finished on the steady clock; there is no condition to notify
-        } );
-    }
-    catch( const std::system_error & )
+        } ) )
     {
         probe.cuda = runProbe ? Probe::Cuda::Unavailable : Probe::Cuda::NotProbed;
         probe.reason = QStringLiteral( "probe thread not started" );
         return probe;
     }
-    // r14 (adversary pass 25 A1 on 471437e3): a detach that throws no longer terminates the app; the started probe runs on and
-    // is waited for below like a detached one, under the same deadline.
-    (void)detachOrKeep( worker, g_beforeDetachForTesting.load() );
+    if( void ( *hook )( void ) = g_beforeDetachForTesting.load() ) hook();
     // r16 (adversary pass 28 A1 on 62bcf2f0): a steady poll, never a wait_until that MinGW hands to the wall clock
     // r17 (adversary f117acbd:A1): the peek takes no lock. A worker paused inside its publication (9999 ms into a 10000 ms
     // probe) held run->mutex, and the peek, then the lock below, waited on it past the deadline. With no answer the lock is
