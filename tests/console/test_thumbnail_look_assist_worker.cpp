@@ -125,7 +125,7 @@ TEST(ThumbnailLookAssist, BriefPauseRequeuesOnceAndShutdownDiscardsWaitingWork)
 TEST(ThumbnailLookAssist, AThrowingJobIsOverAndBothThreadsTakeTheNextOne)
 {
     QObject receiver;
-    QSemaphore entered, go;
+    QSemaphore entered, goThrow, go;
     std::vector<int> delivered;
     QEventLoop loop;
     Pool pool;
@@ -137,7 +137,7 @@ TEST(ThumbnailLookAssist, AThrowingJobIsOverAndBothThreadsTakeTheNextOne)
     pool.runJob = [&](const Pool::Job &task, const std::function<bool()> &)
     {
         entered.release();
-        go.tryAcquire(1, 10000);
+        (task.clipPtrKey <= 2 ? goThrow : go).tryAcquire(1, 10000);
         if (task.clipPtrKey <= 2) throw std::bad_alloc();
         Pool::Result result;
         result.clipPtrKey = task.clipPtrKey;
@@ -146,7 +146,7 @@ TEST(ThumbnailLookAssist, AThrowingJobIsOverAndBothThreadsTakeTheNextOne)
     };
     for (int i = 1; i <= 4; ++i) pool.enqueue(job(i));
     const bool bothThrow = entered.tryAcquire(2, 5000);
-    go.release(2);
+    goThrow.release(2);
     const bool bothLive = entered.tryAcquire(2, 5000);
     go.release(2);
     QTimer::singleShot(10000, &loop, &QEventLoop::quit);
@@ -160,7 +160,7 @@ TEST(ThumbnailLookAssist, AThrowingJobIsOverAndBothThreadsTakeTheNextOne)
 // A job that a pause ends goes back to the front of the queue. One that threw does not, whatever the pause says.
 TEST(ThumbnailLookAssist, AJobThatThrowsDuringAPauseIsNotRunAgainAfterIt)
 {
-    QSemaphore entered, go;
+    QSemaphore entered, go, asked;
     std::atomic<int> throwing{0}, sawPause{0};
     Pool pool;
     pool.runJob = [&](const Pool::Job &task, const std::function<bool()> &cancel)
@@ -171,6 +171,7 @@ TEST(ThumbnailLookAssist, AJobThatThrowsDuringAPauseIsNotRunAgainAfterIt)
         if (task.clipPtrKey == 1)
         {
             if (cancel()) ++sawPause;
+            asked.release();
             throw std::bad_alloc();
         }
         return Pool::Result{};
@@ -179,6 +180,7 @@ TEST(ThumbnailLookAssist, AJobThatThrowsDuringAPauseIsNotRunAgainAfterIt)
     const bool started = entered.tryAcquire(1, 5000);
     pool.setPaused(true);
     go.release();
+    const bool askedInPause = asked.tryAcquire(1, 5000);
     pool.enqueue(job(2));
     pool.enqueue(job(3));
     pool.setPaused(false);
@@ -186,7 +188,7 @@ TEST(ThumbnailLookAssist, AJobThatThrowsDuringAPauseIsNotRunAgainAfterIt)
     const bool bothLater = entered.tryAcquire(2, 5000);
     go.release(2);
     pool.shutdown();
-    ASSERT_TRUE(started && bothLater);
+    ASSERT_TRUE(started && askedInPause && bothLater);
     ASSERT_EQ(1, throwing.load());
     ASSERT_EQ(1, sawPause.load());
 }
