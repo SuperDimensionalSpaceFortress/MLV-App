@@ -13978,10 +13978,14 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
             {
                 if (mlvAnalysisStopped()) return MLV_ERR_IO;
                 fread_err &= fread(&video->INFO, sizeof(mlv_info_hdr_t), 1, video->file[i]);
+                /* Every INFO block replaces the whole text; a text longer than the field is cut, the last byte stays zero. */
+                memset(video->INFO_STRING, 0, sizeof(video->INFO_STRING));
                 if(video->INFO.blockSize > sizeof(mlv_info_hdr_t))
                 {
+                    size_t info_text_size = video->INFO.blockSize - sizeof(mlv_info_hdr_t);
+                    if (info_text_size > sizeof(video->INFO_STRING) - 1) info_text_size = sizeof(video->INFO_STRING) - 1;
                     if (mlvAnalysisStopped()) return MLV_ERR_IO;
-                    fread_err &= fread(&video->INFO_STRING, video->INFO.blockSize - sizeof(mlv_info_hdr_t), 1, video->file[i]);
+                    fread_err &= fread(video->INFO_STRING, info_text_size, 1, video->file[i]);
                 }
             }
             else if ( memcmp(block_header.blockType, "DISO", 4) == 0 )
