@@ -1159,7 +1159,10 @@ def test_r2_A2_the_blocks_log_is_the_state_really_applied_when_the_host_is_slow(
         attempts_file = w.root / "attempts.jsonl"
         proc = w.start(SLOW_HOST["hours"], SLOW_HOST["block_minutes"], ["-ProbeDelaySeconds", str(SLOW_HOST["probe"]),
                        "-PostSwitchDelaySeconds", str(SLOW_HOST["post"]), "-SwitchAttemptsFile", str(attempts_file)])
-        assert _wait(lambda: w.text().count("AB_BLOCK ") >= SLOW_HOST_ROWS or proc.poll() is not None, SLOW_HOST_LIMIT), w.text()
+        finding, told = _await_second_row(w, proc)
+        if finding == "host-too-slow":
+            pytest.skip(f"HOST_TOO_SLOW: {told}")
+        assert finding in ("rows", "ended"), told    # not: a feed that stands still, or a second poll without a second row
         (w.window / "ab-stop").write_text("stop", encoding="ascii")
         assert proc.wait(timeout=120) == 3 and w.receipt()["reason"] == "stop-file", w.text()
         _assert_slow_host(w.blocks(), w.samples(), _switch_attempts(attempts_file))
@@ -1178,25 +1181,35 @@ SLOW_HOST_STILL = 30      # seconds without a new feed row (one is due every 0.2
 
 
 def _await_second_row(w, proc):
-    """Waits for the child, not for a stopwatch: until the second row is there or the child has ended. At SLOW_HOST_LIMIT, a child that is
-    alive on a moving feed is a host too slow to judge (a skip); on a feed that stands still it is a failure. What one look reads counts, when
-    ever the look began or ended: the rows are judged afterwards, by their own stamps."""
+    """Waits for the child, not for a stopwatch, and only observes: the caller judges. Returns (finding, text). The finding is "rows" (the
+    second row is there), "ended" (the child has ended), "polled-on" (a second poll without a second row), and at SLOW_HOST_LIMIT either
+    "feed-still" or "host-too-slow" (alive on a moving feed, which includes a child that stopped polling: the text counts its polls and gives
+    the age of the last one). What one look reads counts, when ever the look began or ended: the rows are judged afterwards, by their own
+    stamps."""
     began = time.monotonic()
     feed, moved = w.feed_bytes(), began
+    polls_before, polled = 0, began
     while True:
         # polls before rows: the driver writes a block's row before the sample of the poll that applied it, so the rows read are no older
         polls, rows, ended = len(w.samples()), w.text().count("AB_BLOCK "), proc.poll() is not None
         size, now = w.feed_bytes(), time.monotonic()
         if size != feed:
             feed, moved = size, now
-        if rows >= SLOW_HOST_ROWS or ended:
-            return
+        if polls != polls_before:
+            polls_before, polled = polls, now
+        if rows >= SLOW_HOST_ROWS:
+            return "rows", w.text()
+        if ended:
+            return "ended", w.text()
         # each poll outlasts a block (the probe delay is longer), so a second poll without a second row is a driver that does not write it
-        assert polls < SLOW_HOST_ROWS, f"the driver polled {polls} times and wrote {rows} row(s): {w.text()}"
+        if polls >= SLOW_HOST_ROWS:
+            return "polled-on", f"the driver polled {polls} times and wrote {rows} row(s): {w.text()}"
         if now - began >= SLOW_HOST_LIMIT:
-            seen = f"{rows} row(s) seen in {now - began:.3f} s, {polls} poll(s), the feed last moved {now - moved:.3f} s before"
-            assert now - moved < SLOW_HOST_STILL, f"the driver is alive and its feed stands still: {seen}: {w.text()}"
-            pytest.skip(f"HOST_TOO_SLOW: {seen}")
+            last = f"the last poll first seen {now - polled:.3f} s before" if polls else "no poll seen"
+            seen = f"{rows} row(s) seen in {now - began:.3f} s, {polls} poll(s), the feed last moved {now - moved:.3f} s before, {last}"
+            if now - moved >= SLOW_HOST_STILL:
+                return "feed-still", f"the driver is alive and its feed stands still: {seen}: {w.text()}"
+            return "host-too-slow", seen
         time.sleep(0.05)
 
 
@@ -1216,13 +1229,15 @@ class _Clock:
 
 class _SlowDriver:
     """The World of the slow-host test and its driver process, in memory. The driver has one row and one poll from the start; the second row
-    is there from `second_ms` on (None: never). `polls_ms` makes it poll on, `ends_ms` ends it, `look_ms` is the time one look of the parent
-    takes, and a look that starts at 299.990 s ends at 300.010 s when the clock was told to stop there."""
+    is there from `second_ms` on (None: never). `first_poll_ms` delays the first poll, `polls_ms` makes it poll on, `ends_ms` ends it,
+    `look_ms` is the time one look of the parent takes, and a look that starts at 299.990 s ends at 300.010 s when the clock was told to
+    stop there."""
 
-    def __init__(self, root: Path, clock: _Clock, second_ms=None, polls_ms=None, feed_stops_ms=None, ends_ms=None, look_ms=0):
+    def __init__(self, root: Path, clock: _Clock, second_ms=None, polls_ms=None, feed_stops_ms=None, ends_ms=None, look_ms=0, first_poll_ms=0):
         self.root, self.window, self.clock = root, root / "window", clock
         self.window.mkdir(parents=True)
         self.second_ms, self.polls_ms, self.feed_stops_ms, self.ends_ms, self.look_ms = second_ms, polls_ms, feed_stops_ms, ends_ms, look_ms
+        self.first_poll_ms = first_poll_ms
 
     def start(self, hours, block_minutes, extra=(), poll=POLL):
         return self
@@ -1259,6 +1274,8 @@ class _SlowDriver:
         self.clock.ms += self.look_ms
         self._straddle()
         polls = 1 if self.polls_ms is None else 1 + self.clock.ms // self.polls_ms
+        if self.clock.ms < self.first_poll_ms:
+            polls = 0
         return [{"block": 0, "utc": iso(T0 + timedelta(seconds=5.200))}] * polls
 
     def feed_bytes(self):
@@ -1287,7 +1304,20 @@ def test_a_second_row_after_the_limit_on_a_moving_feed_is_a_host_too_slow_and_no
     # sol r8 TB-01: one row, and the second first visible at 300.001 s. It failed the test and killed a healthy driver.
     with pytest.raises(pytest.skip.Exception) as skipped:
         _live_row(tmp_path, monkeypatch, second_ms=300_001)
-    assert str(skipped.value) == "HOST_TOO_SLOW: 1 row(s) seen in 300.000 s, 1 poll(s), the feed last moved 0.000 s before"
+    assert str(skipped.value) == ("HOST_TOO_SLOW: 1 row(s) seen in 300.000 s, 1 poll(s), the feed last moved 0.000 s before, "
+                                  "the last poll first seen 300.000 s before")
+
+
+@pytest.mark.parametrize("first_poll_ms,told", [
+    (20_000, "1 poll(s), the feed last moved 0.000 s before, the last poll first seen 280.000 s before"),
+    (600_000, "0 poll(s), the feed last moved 0.000 s before, no poll seen"),
+])
+def test_a_child_that_stopped_polling_on_a_moving_feed_is_skipped_with_its_polls_and_the_age_of_the_last(tmp_path, monkeypatch,
+                                                                                                      first_poll_ms, told):
+    # it looks the same as a slow host at the limit, so the skip must leave the trace
+    with pytest.raises(pytest.skip.Exception) as skipped:
+        _live_row(tmp_path, monkeypatch, first_poll_ms=first_poll_ms)
+    assert told in str(skipped.value), str(skipped.value)
 
 
 @pytest.mark.parametrize("driver,told", [
@@ -1305,14 +1335,13 @@ def test_the_wait_for_the_second_row_fails_no_slow_driver_and_passes_no_still_fe
         clock = _Clock()
         fake = _SlowDriver(tmp_path / uuid.uuid4().hex[:8], clock, **driver)
         monkeypatch.setattr(sys.modules[__name__], "time", clock)
-        try:
-            _await_second_row(fake, fake)
-        except pytest.skip.Exception:
-            assert clock.ms >= SLOW_HOST_LIMIT * 1000, clock.ms
-            return "skip"
-        except AssertionError:
-            return "fail"
-        return "row" if fake._rows() == 2 else "ended"
+        finding, told = _await_second_row(fake, fake)
+        # each finding holds what it names, and its text says so
+        assert finding != "rows" or fake._rows() == 2, told
+        assert finding != "polled-on" or "polled 2 times and wrote 1 row" in told, told
+        assert finding != "feed-still" or "its feed stands still" in told, told
+        assert finding != "host-too-slow" or clock.ms >= SLOW_HOST_LIMIT * 1000, clock.ms
+        return {"rows": "row", "ended": "ended", "polled-on": "fail", "feed-still": "fail", "host-too-slow": "skip"}[finding]
 
     # a healthy driver: whenever its row comes and however long one look takes, never a failure; up to the limit always the row
     for second in (0, 5_000, 150_000, 299_949, 299_950, 299_951, 299_999, 300_000, 300_001, 300_049, 300_050, 330_000, 600_000, None):
