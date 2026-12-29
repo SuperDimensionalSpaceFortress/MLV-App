@@ -126,6 +126,7 @@ TEST(ThumbnailLookAssist, BriefPauseRequeuesOnceAndShutdownDiscardsWaitingWork)
 // A finished job may paint the clip's icon only while the look it was made from is still the one that is wanted.
 namespace
 {
+using look_assist_lifecycle::countThumbnailResult;
 using look_assist_lifecycle::keepThumbnailResult;
 
 struct IconClip
@@ -330,6 +331,26 @@ TEST(ThumbnailStaleResult, LandedGradeDropsTheResult)
     ASSERT_FALSE(keepThumbnailResult(madeNow, receipt));
 }
 
+// Before the serial was added, every finished result counted its clip for the smoke. A result that a newer grade retired still does,
+// also after Look Assist went off again. Only a result that is dropped with no newer grade does not count.
+TEST(ThumbnailStaleResult, ResultRetiredByANewerGradeStillCountsTheClip)
+{
+    ReceiptSettings receipt;
+    const ReceiptSettings made = receipt;
+    ASSERT_TRUE(keepThumbnailResult(made, receipt) && countThumbnailResult(made, receipt));
+
+    receipt.setLookAssistEnabled(false);
+    ASSERT_FALSE(keepThumbnailResult(made, receipt) || countThumbnailResult(made, receipt));
+
+    receipt.setLookAssistEnabled(true);
+    receipt.setLookAssistGradeLanded(true);
+    ASSERT_TRUE(!keepThumbnailResult(made, receipt) && countThumbnailResult(made, receipt));
+
+    receipt.setLookAssistEnabled(false);
+    receipt.setLookAssistGradeLanded(false);
+    ASSERT_TRUE(!keepThumbnailResult(made, receipt) && countThumbnailResult(made, receipt));
+}
+
 TEST(ThumbnailStaleResult, HeldJobWritesNoIconAfterALandedAndClearedGrade)
 {
     QObject receiver;
@@ -392,8 +413,9 @@ TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
     const int decide = code.indexOf(QStringLiteral(
         "if( !targetClip || !targetClip->getReceipt() || targetRow < 0 ) return; "
         "ReceiptSettings *targetReceipt = targetClip->getReceipt(); "
-        "if( !look_assist_lifecycle::keepThumbnailResult( result.gradedReceipt, *targetReceipt ) ) return; "
+        "if( look_assist_lifecycle::countThumbnailResult( result.gradedReceipt, *targetReceipt ) ) "
         "m_preGradedThumbnailClips.insert( result.clipPtrKey ); "
+        "if( !look_assist_lifecycle::keepThumbnailResult( result.gradedReceipt, *targetReceipt ) ) return; "
         "const double hStretch = "));
     const int paint = code.indexOf(QStringLiteral("m_pModel->setData("));
     ASSERT_TRUE(paint >= 0);
@@ -434,7 +456,7 @@ TEST(ThumbnailStaleResult, PasteCopiesTheFlagAndIsNoLanding)
         "receiptTarget == receiptSource, paste, lookAssistPasteMask ), false );")));
 }
 
-// This row: the first statements of the job, one write of the returned receipt as a whole, and no write of the flag.
+// This row: the first statements of the job, that `result.gradedReceipt = ` is there once, and that the flag's setter is not named.
 TEST(ThumbnailStaleResult, JobHandsBackTheReceiptItWasGiven)
 {
     const QString code = codeBetween("platform/qt/SessionThumbnailLookAssistWorker.h",

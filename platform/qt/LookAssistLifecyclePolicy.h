@@ -1044,6 +1044,16 @@ inline bool keepThumbnailResult( const Receipt &made, Receipt &current )
         && made.lookThumbnailSerial() == current.lookThumbnailSerial();
 }
 
+/*! True when a finished thumbnail job lets the smoke count its clip: Look Assist is on, or a grade landed since the job was made,
+ *  even if it was cleared again. False when Look Assist is off and no grade landed since: the result is dropped and nothing newer
+ *  took its place. */
+template<class Receipt>
+inline bool countThumbnailResult( const Receipt &made, Receipt &current )
+{
+    return current.lookAssistEnabled() || current.lookAssistGradeLanded()
+        || made.lookThumbnailSerial() != current.lookThumbnailSerial();
+}
+
 /*! RAII depth counter marking programmatic Look Assist / initialization slider
  *  updates so valueChanged slots do not mistake internal writes for user edits. */
 struct ProgrammaticSliderScope
