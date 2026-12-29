@@ -2114,6 +2114,9 @@ int main(int argc, char *argv[])
     bool gui_playback_smoke = hasGuiPlaybackSmokeFlag(argc, argv);
     const bool normal_gui =
         !batch && !trim_mlv && !profile_playback && !gui_playback_smoke && !hasReceiptParityFlag(argc, argv);
+    // Read before QApplication, like the flags above: Qt takes its own options and their values out of argv, and a
+    // start marked as an automated run must not then open the ordinary window.
+    const bool receipt_parity = hasReceiptParityFlag(argc, argv);
     // SETTINGS-MENU-ENV-TOGGLES-1: apply persisted non-default GUI toggle values to their
     // corresponding MLVAPP_* environment variables (tracked in an in-process registry so
     // child processes strip them and pre-existing external env vars are never overwritten)
@@ -2264,7 +2267,7 @@ int main(int argc, char *argv[])
         return runGuiPlaybackSmoke(a);
     }
 
-    if (hasReceiptParityFlag(argc, argv))
+    if (receipt_parity)
     {
         a.setQuitOnLastWindowClosed(false);
         return runReceiptParity(a);
