@@ -455,7 +455,7 @@ TEST(LookAssistScene, PrivateSolveAndWorkerRejectUnmatchedDarkCalibration)
 {
     const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
     const auto worker = readRepoFile( QStringLiteral("platform/qt/DynamicLookAssistSampler.h") );
-    ASSERT_TRUE( gui.contains( "ReceiptApplier::snapshotLiveDarkFrame( job.receipt," ) );
+    ASSERT_TRUE( worker.contains( "ReceiptApplier::snapshotLiveDarkFrame( job.receipt," ) );
     ASSERT_TRUE( gui.contains( "ReceiptApplier::snapshotLiveDarkFrame( grade," ) );
     ASSERT_TRUE( gui.contains( "expectedDarkFrame != ReceiptApplier::loadedDarkFrameDigest( video.get() )" ) );
     ASSERT_FALSE( gui.contains( "&& !privateLookNeedsExternalDarkFrame( m_pMlvObject, receipt )" ) );
@@ -8091,8 +8091,18 @@ TEST(LookAssistScene, AClickToOnThatKeepsTheGradeNeverWaitsForTheRawStateAfterTh
     const QString controls = between( "void MainWindow::captureReceiptControls( ReceiptSettings *receipt )", "receipt->setDarkFrameEnabled(" );
     for( const QString &text : { handler, start, controls } )
         ASSERT_FALSE( text.contains( QStringLiteral("ReceiptApplier::loadedDarkFrameDigest(") ) );
-    for( const QString &text : { start, controls } )
-        ASSERT_EQ( 1, text.count( QStringLiteral("DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject )") ) );
+    ASSERT_EQ( 1, controls.count( QStringLiteral("DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject )") ) );
+    // The start has it from fillDarkFrame(), which the pipeline tests run. The window calls it on its own job, under no condition, and
+    // changes nothing of what it has filled in.
+    ASSERT_EQ( 1, start.count( QStringLiteral(
+        "lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &savedCurve ); "
+        "DynamicLookAssistSampler::fillDarkFrame( job, m_pMlvObject, ui->lineEditDarkFrameFile->text() ); "
+        "const auto sampledDarkFrame = job.expectedDarkFrame; const bool requireDarkFrame = job.requireDarkFrame;") ) );
+    for( const char *once : { "fillDarkFrame(", "job.expectedDarkFrame", "job.requireDarkFrame" } )
+        ASSERT_EQ( 1, start.count( QString::fromLatin1( once ) ) );
+    const QString submit = between( "DynamicLookAssistSampler::IsolatedSampler childSampler;", "this, [this, launchExp," );
+    ASSERT_TRUE( submit.endsWith( QStringLiteral("m_dynamicLookAssistSampler.start( std::move( job ), ") ) );
+    ASSERT_FALSE( submit.contains( QStringLiteral("DarkFrame") ) );
     ASSERT_EQ( 1, sampler.count( QStringLiteral(
         "if( const RawRead *read = RawRead::inUse( clip ) ) return read->m_darkFrameDigest; return ReceiptApplier::loadedDarkFrameDigest( clip );") ) );
 }
