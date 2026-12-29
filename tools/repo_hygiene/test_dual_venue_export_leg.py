@@ -4526,6 +4526,24 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
     EXPORT_KILL_UNCONFIRMED / 48 and no output is enumerated. The survivor is simulated by turning the tree kill into a root-only kill in a copy of the code (the
     state the contract permits); no MLVApp, no clip."""
 
+    # CI-FLAKE-TREE-WAIT-1200MS-FIRST-SCAN-1: the clock of the older-children seam. It reads nothing spent until the listing has settled or the fixture's cap is reached, then leaves
+    # less than the floor, so no further scan starts (the product may return directly before that). The product's bound under the seam is 600 s, so it accepts a listing that
+    # settles after the cap: r2 keeps the time of the first read that sees a settled listing (Read-SettledAtMs reads once more for a return the product makes before its own next
+    # read), and the row fails unless that time is under the cap (at the cap is late, as the clock's own -ge says).
+    SETTLED_LISTING_CAP_MS = 60000
+    SETTLED_LISTING_CLOCK = (
+        "$global:settledAtMs = $null; $settledCap = [Diagnostics.Stopwatch]::new(); $settledElapsedMs = { $settledCap.Start(); $settledCap.Elapsed.TotalMilliseconds }\n"
+        "$settledClock = { $ms = & $settledElapsedMs\n"
+        "    if ($null -ne $global:fixtureReplay) { if ($null -eq $global:settledAtMs) { $global:settledAtMs = $ms }; return 599000.0 }\n"
+        f"    if ($ms -ge {SETTLED_LISTING_CAP_MS}) {{ 599000.0 }} else {{ 0.0 }} }}\n"
+        "function Read-SettledAtMs { $null = & $settledClock; $global:settledAtMs }\n")
+
+    def assert_the_listing_settled_inside_the_cap(self, settled_at_ms) -> None:
+        """None: no settled listing (no seam, or the wait ended on the cap's fallback)."""
+        if settled_at_ms is not None:
+            self.assertLess(settled_at_ms, self.SETTLED_LISTING_CAP_MS,
+                            f"the process listing first settled at {settled_at_ms:.1f} ms, not under the fixture's cap of {self.SETTLED_LISTING_CAP_MS} ms")
+
     def export_kill_block(self, survivor: bool, older_children: bool = False) -> dict:
         """Run the job's own export-wait-through-classification block (sliced from the generator's template) on a real two-process tree that times out."""
         src = EXPORT_JOB.read_text(encoding="utf-8")
@@ -4542,7 +4560,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             for anchor, seam in (("    $app = [Diagnostics.Process]::Start($psi)\n",
                                   f"    $app = [Diagnostics.Process]::Start($psi)\n    Add-FixtureOlderChildren $app.Id $exportBaseline ${str(survivor).lower()}\n"),
                                  # rows that never go would hold the wait for its whole 15 s, and a short bound on the real clock would hang the survivors named on host speed
-                                 # (CI-FLAKE-TREE-WAIT-1200MS-FIRST-SCAN-1): the settled listing, which every later scan would repeat, ends the wait
+                                 # (CI-FLAKE-TREE-WAIT-1200MS-FIRST-SCAN-1): polling stops on the settled listing, which every later scan would repeat, or on the fixture's cap
                                  ("Wait-AttrCudaProcessTreeGone -Snapshot $exportTree -WaitMs 15000", "Wait-AttrCudaProcessTreeGone -Snapshot $exportTree -WaitMs 600000 -Clock $settledClock")):
                 self.assertEqual(block.count(anchor), 1, f"the older-children seam must apply: {anchor}")
                 block = block.replace(anchor, seam)
@@ -4564,9 +4582,8 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
                 "$traceLines = [System.Collections.Generic.List[string]]::new()\n"
                 "function Write-JobTrace([string]$Message) { $traceLines.Add($Message) }\n"
                 # the block's own verdict on the kill and the root's wait, as it stands when the tree wait starts (a function reads its caller's $killConfirmed); the wait itself is the module's
-                "function Wait-AttrCudaProcessTreeGone { $global:confirmedBeforeTree = $killConfirmed; $global:fixtureInWait = $true; AttrCudaArtifacts\\Wait-AttrCudaProcessTreeGone @args }\n"
-                # the older-children seam's clock: nothing is spent until the listing has settled, then less than the floor is left; a listing that never settles ends after 60 s
-                "$settledCap = [Diagnostics.Stopwatch]::new(); $settledClock = { $settledCap.Start(); if ($null -ne $global:fixtureReplay -or $settledCap.Elapsed.TotalSeconds -ge 60) { 599000.0 } else { 0.0 } }\n"
+                "function Wait-AttrCudaProcessTreeGone { $global:confirmedBeforeTree = $killConfirmed; $global:fixtureInWait = $true; AttrCudaArtifacts\\Wait-AttrCudaProcessTreeGone @args; $null = Read-SettledAtMs }\n"
+                + self.SETTLED_LISTING_CLOCK +
                 "function Get-AttrCudaFileSha256Blocks { param($Path, $TracePath, $Label) [pscustomobject]@{ sha256 = 'stub' } }\n"
                 f"$Format = 'prores'; $MaxFrames = 24; $ExportTimeoutSec = 6; $outDir = '{out_dir}'\n"
                 f"$batchLog = '{work / 'batch.log'}'; $profilePath = '{work / 'export-profile.json'}'; $stageLog = '{work / 'stage-timing.log'}'; $Trace = '{work / 'trace.txt'}'\n"
@@ -4579,7 +4596,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
                 "    $childAlive = Test-FixtureChild $childPid\n"
                 "    $named = @(Get-FixtureKillTrialRows $exportTreeGone.survivors)\n"
                 "    [ordered]@{ result = $result; exit = $exitFor[$result]; outputs = $outputs.Count; killConfirmed = $killConfirmed; childStarted = ($null -ne $childPid); childPid = $childPid;\n"
-                "                childAlive = $childAlive; rootExited = $app.HasExited; confirmedBeforeTree = $global:confirmedBeforeTree; treeError = $exportTreeGone.error; named = $named; listingScans = $global:fixtureScans; trace = @($traceLines) } | ConvertTo-Json -Compress -Depth 4\n"
+                "                childAlive = $childAlive; rootExited = $app.HasExited; confirmedBeforeTree = $global:confirmedBeforeTree; treeError = $exportTreeGone.error; named = $named; settledAtMs = $global:settledAtMs; listingScans = $global:fixtureScans; trace = @($traceLines) } | ConvertTo-Json -Compress -Depth 4\n"
                 "} finally {\n"
                 f"    if ($null -eq $childPid) {{ $childPid = try {{ [int]((Get-Content -LiteralPath '{pid_file}' -Raw).Trim() -split ' ')[0] }} catch {{ $null }} }}\n"
                 "    if (Test-FixtureChild $childPid) { Stop-Process -Id $childPid -Force -ErrorAction SilentlyContinue }\n"
@@ -4588,6 +4605,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             proc = run_pwsh(["-File", str(script)], timeout=300)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             got = json.loads(proc.stdout.strip().splitlines()[-1])
+            self.assert_the_listing_settled_inside_the_cap(got["settledAtMs"])
             self.assertTrue(got["childStarted"], f"the tree had its descendant before the timeout: {got}")
             self.assertGreaterEqual(got["listingScans"], 3, f"the injected process listing served the baseline, the snapshot and the wait: {got}")
             return got
@@ -4714,6 +4732,48 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
                     self.assertEqual(row["queries"], 2 if row["case"] == "dying" else 1, row)
                 self.assertEqual((row["childNamed"], row["survivors"]), (True, 5) if row["case"] == "lives" else (False, 4), row)
 
+    def test_a_listing_that_first_settles_at_or_after_the_cap_fails_the_row(self) -> None:
+        """CI-FLAKE-TREE-WAIT-1200MS-FIRST-SCAN-1 r2 (sol r1 on 93357c82): the product's bound under the seam is 600 s, so it accepts a listing that settles after the fixture's
+        own 60 s cap. The row has to fail then. The clock is the fixture's (SETTLED_LISTING_CLOCK) over an injected elapsed time and a stand-in listing, and Start-Sleep does
+        nothing, so no real time passes. Each case is (u, v, early): an unsettled first listing returning at u ms (-1: none), the listing that settles returning at v ms, and
+        early=1 for a listing the product returns on before it reads its clock again (a creation time ahead of its clock). u at or past the cap ends the wait on the 60 s
+        fallback, with no settled listing to judge."""
+        cap = self.SETTLED_LISTING_CAP_MS
+        singles = [(-1, v, 0) for v in (0, 1, 250, 58900, 59999, 59999.9, 60000, 60000.1, 60001, 70000, 598900, 599999)]
+        pairs = [(u, v, 0) for u in (0, 1, 59999, 59999.9, 60000, 70000) for v in (59999, 60000, 70000) if v >= u]
+        cases = singles + pairs + [(-1, 59999, 1), (-1, 60000, 1), (-1, 70000, 1)]
+        got = self.snapshot_and_wait(
+            "function global:Start-Sleep { param([int]$Milliseconds) }\n"
+            + self.SETTLED_LISTING_CLOCK +
+            "$settledElapsedMs = { $global:ms }\n"
+            "$sys = @((Row 0 0 $t.AddDays(-1)), (Row 4 0 $t.AddDays(-1)))\n"
+            "$s = Get-AttrCudaProcessTreeSnapshot -RootProcessId 100 -Processes @($sys + @((Row 100 4 $t), (Row 201 100 $t.AddSeconds(1))))\n"
+            "$global:listed = @($sys + @((Row 203 202 $t.AddSeconds(4))))\n"
+            "$scan = { $global:scans++; if ($global:scans -eq 1 -and $global:u -ge 0) { $global:ms = [double]$global:u } else { $global:ms = [double]$global:v; $global:fixtureReplay = $global:listed }; $global:listed }\n"
+            "$rows = @(foreach ($case in @(" + ", ".join(f"@({u}, {v}, {early})" for u, v, early in cases) + ")) {\n"
+            "    $global:u, $global:v, $early = $case; $global:ms = [double]0; $global:scans = 0; $global:fixtureReplay = $null; $global:settledAtMs = $null\n"
+            "    $more = @{}; if ($early) { $more['NowTicks'] = $t.AddSeconds(-5).Ticks }\n"
+            "    $w = Wait-AttrCudaProcessTreeGone -Snapshot $s -WaitMs 600000 -Clock $settledClock -Scan $scan @more\n"
+            "    [ordered]@{ at = (Read-SettledAtMs); why = $w.error; survivors = @($w.survivors); scans = $global:scans } })\n"
+            "[ordered]@{ rows = $rows } | ConvertTo-Json -Compress -Depth 4")
+        self.assertEqual(len(got["rows"]), len(cases), got)
+        for (u, v, early), row in zip(cases, got["rows"]):
+            with self.subTest(u=u, v=v, early=early):
+                fallback = u >= cap
+                if not fallback and v >= cap:
+                    with self.assertRaises(AssertionError) as failed:
+                        self.assert_the_listing_settled_inside_the_cap(row["at"])
+                    self.assertIn(f"first settled at {v:.1f} ms", str(failed.exception))
+                    self.assertIn(f"cap of {cap} ms", str(failed.exception))
+                else:
+                    self.assert_the_listing_settled_inside_the_cap(row["at"])
+                self.assertEqual(row["at"], None if fallback else v, row)
+                self.assertEqual(row["scans"], 1 if fallback or u < 0 else 2, row)
+                if early:
+                    self.assertTrue(row["why"].startswith("clock-stepped-back"), row)
+                else:
+                    self.assertEqual((row["why"], row["survivors"]), ("survivors", [203]), row)
+
     def test_control_a_tree_that_is_all_gone_is_an_ordinary_timeout(self) -> None:
         # a trial whose every survivor ran before the root (the root or its child got a number they still name as their parent) says nothing and is run again: test_real_root_kill_trials
         self.assert_an_ordinary_timeout(first_valid_trial(lambda number: self.export_trial(self.export_kill_block(survivor=False))).result)
@@ -4739,7 +4799,8 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
 
     # CI-FLAKE-TREE-WAIT-1200MS-FIRST-SCAN-1: a row that reads WHICH processes a wait found over an injected listing calls Wait-OnListing, never the wait with a small bound on the real
     # clock: under -WaitMs 1200 the first scan starts only while 1100 ms are left, so a slow first call (hosted job 161567084396) scanned nothing and named no survivor. The bound here is
-    # the parameter's largest and the caller's clock ends the wait: it reads -SpentMs (the time gone before the first scan) until -Scans scans have run, then leaves less than the floor.
+    # the parameter's largest and the caller's clock ends continued polling: it reads -SpentMs (the time gone before the first scan) until -Scans scans have run, then leaves less
+    # than the floor. The product may return directly before that (a clock stepped back, a listing without survivors), and a failed scan counts as a scan.
     LISTING_WAIT_HELPER = (
         "function Wait-OnListing {\n"
         "    param($Snapshot, [scriptblock]$Scan, $NowTicks, [int]$Scans = 1, [double]$SpentMs = 0)\n"
@@ -4893,8 +4954,8 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertFalse(got["killConfirmed"], f"a live descendant is never a confirmed kill: {got}")
 
     def test_a_listed_wait_names_its_survivors_whatever_time_was_spent_before_its_first_scan(self) -> None:
-        """CI-FLAKE-TREE-WAIT-1200MS-FIRST-SCAN-1. The time gone before the first scan is read off the caller's clock, so no row sleeps: at every value the listed wait runs its one scan (two
-        when two are asked for) and names the exact survivors. The cause is pinned beside it: the same listing under -WaitMs 1200 with 101 ms or more gone runs no scan and names nothing."""
+        """CI-FLAKE-TREE-WAIT-1200MS-FIRST-SCAN-1. The time gone before the first scan is read off the caller's clock, so no row sleeps for it (a two-scan case still sleeps the product's
+        250 ms between its scans): at every value the listed wait runs its one scan (two when two are asked for) and names the exact survivors. The cause is pinned beside it: the same listing under -WaitMs 1200 with 101 ms or more gone runs no scan and names nothing."""
         got = self.snapshot_and_wait(
             "$sys = @((Row 0 0 $t.AddDays(-1)), (Row 4 0 $t.AddDays(-1)))\n"
             "$s = Get-AttrCudaProcessTreeSnapshot -RootProcessId 100 -Processes @($sys + @((Row 100 4 $t), (Row 201 100 $t.AddSeconds(1))))\n"
