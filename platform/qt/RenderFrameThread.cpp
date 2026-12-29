@@ -4319,7 +4319,7 @@ void RenderFrameThread::drawFrame( int slotIndex,
         static_cast<quint64>( llrpGetRunGenerationForCurrentThread() );
     /* CPU-AUTO-SCALE-RECOVERY-ON-MASTER-1 r5: the same for pictures that CUDA rebuilt; the recon
      * worker's answer for this frame is read before resetMetadata clears it. */
-    const uint64_t cudaRebuiltBeforeDraw = llrpGetCudaRebuiltPictureCountForCurrentThread();
+    uint64_t cudaRebuiltBeforeDraw = llrpGetCudaRebuiltPictureCountForCurrentThread();
     const bool workerRebuiltByCuda = slot.stageTimingTelemetry
         .value( QStringLiteral("picture_rebuilt_by_cuda") ).toBool();
     const bool detailedTimelineTelemetry =
@@ -6095,6 +6095,7 @@ bad_frame_redraw:
         }
         else if( decodedRawFrame )
         {
+            mlvSetHandedReconRebuiltByCudaForCurrentThread( workerRebuiltByCuda ? 1 : 0 );
             if( decodedRawFrameAlreadyReconned && slot.reducedReconScale > 1 )
             {
                 /* rawImage16 is NOT a reconstruction here; only the reduced
@@ -6193,6 +6194,7 @@ bad_frame_redraw:
             resolvedSourceFrame = static_cast<uint32_t>( redrawSource );
             decodedRawFrame = nullptr;
             decodedRawFrameAlreadyReconned = false;
+            cudaRebuiltBeforeDraw = llrpGetCudaRebuiltPictureCountForCurrentThread();
             goto bad_frame_redraw;
         }
     }
@@ -6264,7 +6266,7 @@ bad_frame_redraw:
     insertGpuPlaybackReconRunTelemetry( slot.stageTimingTelemetry );
     slot.stageTimingTelemetry.insert(
         QStringLiteral("picture_rebuilt_by_cuda"),
-        ( decodedRawFrameAlreadyReconned && workerRebuiltByCuda )
+        ( renderConsumedWorkerRecon && workerRebuiltByCuda )
             || llrpGetCudaRebuiltPictureCountForCurrentThread() != cudaRebuiltBeforeDraw );
     {
         const size_t fullResPixelCount =

@@ -558,6 +558,7 @@ TEST(MainWindowGpuPreviewPolicy, FramesWithoutCudaLeaveTheScaleToTheCpuControlle
         textureTelemetry("none", "cpu16_reconstructed_bayer_fallback"),
         textureTelemetry("gl_compute_r16_zero_readback", "gl_compute_rgba16_amaze_texture"),
         textureTelemetry("gl_compute_r16_zero_readback", "gpu_window_gl_compute_rgba16_amaze_texture"),
+        textureTelemetry("", ""),
     };
     for (const QJsonObject &telemetry : frames)
     {
@@ -601,14 +602,16 @@ TEST(MainWindowGpuPreviewPolicy, ASeenCudaFrameCountsAsUsableWhileTheDeviceLives
         const bool seen = (bits & 2) != 0;
         const bool suppressed = (bits & 4) != 0;
         const bool lost = (bits & 8) != 0;
-        ASSERT_EQ(backendUsable || (seen && !suppressed && !lost),
+        // Suppressed or lost wins, also over a backendUsable that was read a moment before.
+        ASSERT_EQ((backendUsable || seen) && !suppressed && !lost,
                   playbackCudaReconUsableForScaleOwner(backendUsable, seen, suppressed, lost));
     }
 }
 
 /* The way of the value: the worker and the render thread each compare the count of their own
  * thread across their own part of the frame, and the worker's answer outlives the reset of
- * the slot. */
+ * the slot. It counts only where the render used the worker's reconstruction. A second
+ * render of a bad frame starts its own count. */
 TEST(MainWindowGpuPreviewPolicy, ThePictureCarriesThatCudaRebuiltItFromTheWorkerToTheWindow)
 {
     const QString source = readRepoFile(QStringLiteral("platform/qt/RenderFrameThread.cpp"));
@@ -629,15 +632,22 @@ TEST(MainWindowGpuPreviewPolicy, ThePictureCarriesThatCudaRebuiltItFromTheWorker
     const QString draw = functionBodyToBrace(
         source, QStringLiteral("void RenderFrameThread::drawFrame(")).simplified();
     const int drawBefore = draw.indexOf(QStringLiteral(
-        "const uint64_t cudaRebuiltBeforeDraw = llrpGetCudaRebuiltPictureCountForCurrentThread();"));
+        " uint64_t cudaRebuiltBeforeDraw = llrpGetCudaRebuiltPictureCountForCurrentThread();"));
     const int workerAnswer = draw.indexOf(QStringLiteral(
         "const bool workerRebuiltByCuda = slot.stageTimingTelemetry .value( "
         "QStringLiteral(\"picture_rebuilt_by_cuda\") ).toBool();"));
     const int reset = draw.indexOf(QStringLiteral("slot.resetMetadata();"));
     const int drawNotes = draw.indexOf(QStringLiteral(
         "slot.stageTimingTelemetry.insert( QStringLiteral(\"picture_rebuilt_by_cuda\"), "
-        "( decodedRawFrameAlreadyReconned && workerRebuiltByCuda ) || "
+        "( renderConsumedWorkerRecon && workerRebuiltByCuda ) || "
         "llrpGetCudaRebuiltPictureCountForCurrentThread() != cudaRebuiltBeforeDraw );"));
+    const int handed = draw.indexOf(QStringLiteral(
+        "mlvSetHandedReconRebuiltByCudaForCurrentThread( workerRebuiltByCuda ? 1 : 0 );"));
+    ASSERT_TRUE(handed > reset);
+    ASSERT_TRUE(draw.indexOf(QStringLiteral("getMlvProcessedFrame8ScaledFromReducedReconnedRaw16(")) > handed);
+    ASSERT_TRUE(draw.lastIndexOf(QStringLiteral("getMlvProcessedFrame8ScaledFromReconnedRaw16(")) > handed);
+    ASSERT_TRUE(draw.contains(QStringLiteral(
+        "cudaRebuiltBeforeDraw = llrpGetCudaRebuiltPictureCountForCurrentThread(); goto bad_frame_redraw;")));
     ASSERT_TRUE(drawBefore >= 0);
     ASSERT_TRUE(workerAnswer > drawBefore);
     ASSERT_TRUE(reset > workerAnswer);

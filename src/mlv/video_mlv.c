@@ -2230,6 +2230,7 @@ static void mlv_store_processed_frame_16bit_cache_with_scale(mlvObject_t * video
     video->processed_16bit_cache_threads[slot] = threads;
     video->processed_16bit_cache_signature[slot] = signature;
     video->processed_16bit_cache_scale[slot] = normalizedScale;
+    video->processed_16bit_cache_cuda_rebuilt[slot] = video->current_processed_frame_cuda_rebuilt != 0;
     g_mlv_last_processed16_cache_store_ms += (mlv_stage_timing_now() - store_start) * 1000.0;
     mlv_stage_timing_note_elapsed("processed16_cache_store",
                                   frameIndex,
@@ -8076,6 +8077,7 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
     {
         memcpy(outputFrame, video->rgb_raw_current_frame, frame_size);
         copied_from_cache = 1;
+        if (video->current_cached_frame_cuda_rebuilt) llrpNoteCudaRebuiltPictureForCurrentThread();
     }
     else if (MLV_FRAME_HAS_CACHED_PICTURE(cache_state) && cache_window_active)
     {
@@ -8140,6 +8142,7 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
     /* The debayered-frame total contains this call's own decode and llrawproc, as every sibling route's does
      * (RenderFrameThread subtracts the raw and llrawproc records to get debayer_exclusive_ms). */
     const double debayer_start = mlv_stage_timing_now();
+    const uint64_t cudaRebuiltBefore = llrpGetCudaRebuiltPictureCountForCurrentThread();
     const int decoded = get_mlv_raw_frame_debayered_with_status(
         video, frameIndex, raw_frame, current_frame, doesMlvAlwaysUseAmaze(video));
     g_mlv_last_debayered_frame_ms = (mlv_stage_timing_now() - debayer_start) * 1000.0;
@@ -8156,6 +8159,8 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
     memcpy(outputFrame, video->rgb_raw_current_frame, frame_size);
     video->current_cached_frame_active = 1;
     video->current_cached_frame = frameIndex;
+    video->current_cached_frame_cuda_rebuilt =
+        llrpGetCudaRebuiltPictureCountForCurrentThread() != cudaRebuiltBefore;
     pthread_mutex_unlock(&video->g_mutexFind);
     return 1;
 }
@@ -9207,6 +9212,7 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
     uint64_t rgb_frame_size = (uint64_t)height * width * 3;
     uint64_t requested_signature = 0;
     uint64_t entry_state_fingerprint = 0;
+    const uint64_t cudaRebuiltBefore = llrpGetCudaRebuiltPictureCountForCurrentThread();
     if (store_processed16_cache)
     {
         /* Round-4 item R4-1: the playback 8-bit entry already computed this
@@ -9230,6 +9236,7 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
             {
                 memcpy(outputFrame, video->rgb_processed_current_frame, (size_t)rgb_frame_size * sizeof(uint16_t));
             }
+            if (video->current_processed_frame_cuda_rebuilt) llrpNoteCudaRebuiltPictureForCurrentThread();
 
             g_mlv_last_processed16_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
             mlv_stage_timing_note("processed16_total", frameIndex, total_start);
@@ -9250,6 +9257,9 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
                 {
                     memcpy(outputFrame, cached_frame, (size_t)rgb_frame_size * sizeof(uint16_t));
                 }
+                video->current_processed_frame_cuda_rebuilt =
+                    video->processed_16bit_cache_cuda_rebuilt[cached_slot];
+                if (video->current_processed_frame_cuda_rebuilt) llrpNoteCudaRebuiltPictureForCurrentThread();
 
                 uint16_t * exact_cache = mlv_ensure_u16_buffer(&video->rgb_processed_current_frame,
                                                                &video->rgb_processed_current_frame_words,
@@ -9511,6 +9521,8 @@ processed16_store:
             : mlv_processed_frame_signature_with_scale(video,
                                                        frameIndex,
                                                        normalizedScale);
+        video->current_processed_frame_cuda_rebuilt =
+            llrpGetCudaRebuiltPictureCountForCurrentThread() != cudaRebuiltBefore;
         uint16_t * processed_cache = mlv_ensure_u16_buffer(&video->rgb_processed_current_frame,
                                                            &video->rgb_processed_current_frame_words,
                                                            rgb_frame_size);
@@ -10133,6 +10145,14 @@ int getMlvProcessedFrame8ScaledFromRaw16(mlvObject_t * video,
     return 1;
 }
 
+/* CPU-AUTO-SCALE-RECOVERY-ON-MASTER-1 r5: see video_mlv.h. */
+static MLV_STAGE_THREAD_LOCAL int g_mlv_handed_recon_cuda_rebuilt = 0;
+
+void mlvSetHandedReconRebuiltByCudaForCurrentThread(int cudaRebuilt)
+{
+    g_mlv_handed_recon_cuda_rebuilt = cudaRebuilt != 0;
+}
+
 /* Same playback-preview envelope precondition as
  * getMlvProcessedFrame8ScaledFromRaw16 (see the contract note above it): must
  * run inside the render thread's PlaybackPreviewModeGuard; manages only the
@@ -10239,7 +10259,7 @@ int getMlvProcessedFrame8ScaledFromReconnedRaw16(mlvObject_t * video,
                                                         normalizedScale,
                                                         stored_phase4b_path,
                                                         stored_phase4b_y_crop_rows,
-                                                        0); /* the caller reconstructed, and it reports that */
+                                                        g_mlv_handed_recon_cuda_rebuilt);
     }
 
     g_mlv_last_processed8_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
@@ -10714,7 +10734,8 @@ int getMlvProcessedFrame8ScaledFromReducedReconnedRaw16(mlvObject_t * video,
                                                         0,
                                                         normalizedScale,
                                                         0,
-                                                        full_h - reducedHeight * normalizedScale);
+                                                        full_h - reducedHeight * normalizedScale,
+                                                        g_mlv_handed_recon_cuda_rebuilt);
     }
     else
     {

@@ -934,7 +934,8 @@ private:
  *    Further steps of the same overload do not double it again,
  *  - a trial that fails within kUpgradeProbationFrames, or for the
  *    kMaxFailedTrialsPerScale-th time, raises m_minAllowedScale: the scale is given
- *    up for the play session, so the scale settles whatever the load does. */
+ *    up until reset(), so the scale settles whatever the load does. A new Play resets,
+ *    and so does a playback setting that the user picks during Play. */
 struct PlaybackQualityCpuAutoScaleController
 {
     static constexpr size_t kDowngradeWindow = 10;
@@ -945,8 +946,8 @@ struct PlaybackQualityCpuAutoScaleController
     /* About 8.5 minutes at 24 fps. */
     static constexpr int kMaxUpgradeCooldownFrames = 12288;
     /* The waits have nine values, 48 to 12288, and three scales can be tried (1, 2
-     * and 4). With three trials each, the length reaches the last value and no
-     * failed trial leaves it as it was. Every step down starts the wait again. */
+     * and 4). With three trials each, the length reaches the last value at the eighth
+     * failed trial and stays there. Every step down starts the wait again. */
     static constexpr int kMaxFailedTrialsPerScale = 3;
     static_assert( ( kUpgradeCooldownFrames << ( 3 * kMaxFailedTrialsPerScale - 1 ) )
                        == kMaxUpgradeCooldownFrames,
@@ -1138,14 +1139,14 @@ inline bool playbackCpuAutoScaleControllerOwnsScale( bool playing,
 
 /* What the owner rule above takes as "usable". backendUsable answers for playback
  * reconstruction, as the session decided it. A frame of this Play that CUDA rebuilt,
- * by whatever route, shows that the backend works, until the device is lost or CUDA
- * is suppressed. */
+ * by whatever route, shows that the backend works. Nothing is usable once the device is
+ * lost or CUDA is suppressed, also when a worker says so after backendUsable was read. */
 inline bool playbackCudaReconUsableForScaleOwner( bool backendUsable,
                                                   bool cudaReconSeen,
                                                   bool cudaSuppressed,
                                                   bool sessionDeviceLost )
 {
-    return backendUsable || ( cudaReconSeen && !cudaSuppressed && !sessionDeviceLost );
+    return ( backendUsable || cudaReconSeen ) && !cudaSuppressed && !sessionDeviceLost;
 }
 
 /* The Auto sampler's decision as the present path applies it. While the CPU

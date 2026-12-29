@@ -861,13 +861,15 @@ TEST(PlaybackQualityCpuAutoScaleRecovery, EachWaitIsTwiceTheOneBefore)
     CpuScaleRun run( 1 );
     run.feed( kCpuLight, 60 );
     int wait = 48;
+    int last = 0;
     for ( const int scale : { 1, 2, 4 } )
     {
         ASSERT_EQ( scale, run.scale );
         ASSERT_TRUE( run.samplesUntil( 2 * scale, kCpuHeavy, 100 ) > 0 );
         for ( int trial = 0; trial < 3; ++trial )
         {
-            ASSERT_EQ( wait + 4, run.samplesUntil( scale, kCpuLight, 20000 ) );
+            last = run.samplesUntil( scale, kCpuLight, 20000 );
+            ASSERT_EQ( wait + 4, last );
             run.feed( kCpuLight, 60 );
             ASSERT_EQ( scale, run.scale );
             ASSERT_TRUE( run.samplesUntil( 2 * scale, kCpuHeavy, 100 ) > 0 );
@@ -875,7 +877,7 @@ TEST(PlaybackQualityCpuAutoScaleRecovery, EachWaitIsTwiceTheOneBefore)
             wait *= 2;
         }
     }
-    ASSERT_EQ( 2 * 12288, wait );
+    ASSERT_EQ( 12288 + 4, last ); /* the ninth and longest */
     ASSERT_EQ( -1, run.samplesUntil( 4, kCpuLight, 3 * kOldScalePeriod ) );
     ASSERT_EQ( 8, run.scale );
 }

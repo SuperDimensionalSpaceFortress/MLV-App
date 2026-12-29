@@ -224,6 +224,7 @@ typedef struct {
     /* A single cached frame, speeds up when asking for the same (non-cached) frame over and over again */
     int current_cached_frame_active;
     uint64_t current_cached_frame; int times_requested;
+    int current_cached_frame_cuda_rebuilt; /* written with every new picture */
     uint16_t * rgb_raw_current_frame;
     uint64_t rgb_raw_current_frame_words;
 
@@ -238,6 +239,7 @@ typedef struct {
     uint64_t current_processed_frame;
     int current_processed_frame_threads;
     uint64_t current_processed_frame_signature;
+    int current_processed_frame_cuda_rebuilt; /* written with every new picture */
     uint16_t * rgb_processed_current_frame;
     uint64_t rgb_processed_current_frame_words;
     uint16_t * rgb_processed_frame_cache_16bit;
@@ -250,6 +252,7 @@ typedef struct {
      * is compared in slot-match logic so different preview scales cannot
      * collide. */
     int processed_16bit_cache_scale[MLV_PROCESSED_16BIT_CACHE_SLOTS];
+    uint8_t processed_16bit_cache_cuda_rebuilt[MLV_PROCESSED_16BIT_CACHE_SLOTS]; /* written by every store */
     uint32_t processed_16bit_cache_next_slot;
     /* Phase 4B: rgb_frame_size in uint16 words that the slot offsets in
      * rgb_processed_frame_cache_16bit are laid out for. When the per-call
