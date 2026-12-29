@@ -75,6 +75,10 @@ ALLOW_LIST = {
         "static thread_local bool comInitialized = false;",
     ): "trivially destructible bool; registers no destructor",
     (
+        "platform/qt/DynamicLookAssistSampler.h",
+        "static const RawRead *&current() { static thread_local const RawRead *read = nullptr; return read; }",
+    ): "trivially destructible raw pointer to a read its scope owns; registers no destructor",
+    (
         "src/processing/ThreadExitCache.h",
         "T & mlvThreadExitCache() { static thread_local T t; return t; }",
     ): "the helper's non-MinGW branch; the failing ordering is specific to MinGW",
