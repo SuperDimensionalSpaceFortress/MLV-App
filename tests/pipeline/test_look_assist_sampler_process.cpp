@@ -1542,10 +1542,11 @@ QByteArray contentOf(const QString &name)
 }
 
 // The lines of the launches are written on another thread, which the player never waits for. After this, those of every launch that has
-// returned are written.
-void waitForLogs()
+// returned are written, or this is false.
+bool waitForLogs()
 {
     for (int i = 0; Process::logsUnderWay().load() > 0 && i < 30000; ++i) QThread::msleep(1);
+    return Process::logsUnderWay().load() == 0;
 }
 
 // What this process writes to stderr while body runs: the C stream, as the player uses it.
@@ -1570,7 +1571,7 @@ QByteArray stderrOf(const std::function<void()> &body)
         _dup2(file, _fileno(stderr));
         _close(file);
         body();
-        waitForLogs();
+        ASSERT_TRUE(waitForLogs());   // or a line could come after the end of this and be missed
     }
     QFile text(name);
     return text.open(QIODevice::ReadOnly | QIODevice::Text) ? text.readAll() : QByteArray("(cannot be read)");
@@ -3266,7 +3267,8 @@ TEST(LookAssistSamplerProcess, ASampleDoesNotHideThatHalfOfTheLimitHadPassed)
 /* Every time input of the wait as run() has it, on a fake clock: the first sample comes from 60 ms before to 60 ms after half of its
  * limit, the second one the same after the first was read, waits are of several lengths, and the player is late by up to 40 ms after
  * each. At every look the child gives way exactly when less than half of the limit has passed. After every wait it has its own class
- * exactly when half had passed by then, also when a sample came in that wait. */
+ * exactly when half had passed by then, also when a sample came in that wait. No wait goes past the half, so the class comes back there,
+ * or later by no more than the player is. */
 TEST(LookAssistSamplerProcess, EveryCrossingOfHalfTheLimitGivesTheClassBack)
 {
     using ChildPriority = LookAssistTempFolderTestAccess::ChildPriority;
@@ -3297,6 +3299,7 @@ TEST(LookAssistSamplerProcess, EveryCrossingOfHalfTheLimitGivesTheClassBack)
                         right = classIsRight();
                         const bool halfBefore = half();
                         now += silence.waitMs(now, most) + held;
+                        right = right && (halfBefore || now - since <= (records ? nextMs : firstMs) / 2 + held);
                         if (!silence.late(now).isEmpty()) break;
                         const bool sampled = now >= arrival;
                         priority.afterWait(now, silence, records + (sampled ? 1 : 0));
@@ -3662,6 +3665,32 @@ TEST(LookAssistSamplerProcess, ALogThatCannotBeHandedOverCostsOnlyItsLines)
     handOverFailure = 0;
     ASSERT_EQ(std::string("three\n(not marked) [look-assist-sampler-timing] lines_lost count=7"),
               markedLines(stderrOf([] { endALaunch({"three"}); })));
+}
+
+/* A stderr that takes nothing: here a file that is open for reading only. Each line and each count that it refused is told as soon as one
+ * takes them. */
+TEST(LookAssistSamplerProcess, LinesThatStderrRefusesAreCountedUntilItTakesThem)
+{
+    std::fflush(stderr);
+    const int own = _dup(_fileno(stderr)), refusing = _open("NUL", _O_RDONLY);
+    _dup2(refusing, _fileno(stderr));
+    _close(refusing);
+    endALaunch({"one", "two"});
+    const bool first = waitForLogs();
+    endALaunch({"three"});
+    const bool second = waitForLogs();
+    _dup2(own, _fileno(stderr));
+    _close(own);
+    ASSERT_TRUE(refusing >= 0 && first && second);
+    ASSERT_EQ(std::string("four\n(not marked) [look-assist-sampler-timing] lines_lost count=3"),
+              markedLines(stderrOf([] { endALaunch({"four"}); })));
+    ASSERT_EQ(std::string("five"), markedLines(stderrOf([] { endALaunch({"five"}); })));   // said once
+
+    const QByteArray many = stderrOf([] {
+        LookAssistTempFolderTestAccess::LaunchLog log(idleLaunch());
+        log.lost = Q_UINT64_C(0x100000001);
+    });
+    ASSERT_EQ(std::string("[look-assist-sampler-timing] lines_lost count=4294967297\n"), many.toStdString());
 }
 
 /* A writer that is stuck does not have the C stream of stderr. Another part of the player that uses it, here for nothing but its lock, is not

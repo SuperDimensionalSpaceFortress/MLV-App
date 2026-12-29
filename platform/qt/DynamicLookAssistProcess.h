@@ -64,8 +64,13 @@ class DynamicLookAssistSilence
 public:
     DynamicLookAssistSilence(int firstSampleMs, int noProgressMs) : m_firstMs(firstSampleMs), m_nextMs(noProgressMs) {}
 
-    // now, here and below: ms since the launch. How long the next wait may be: at most this long, and not past the limit.
-    int waitMs(qint64 now, int most) const { return int(qBound(qint64(0), left(now), qint64(most))); }
+    // now, here and below: ms since the launch. How long the next wait may be: at most this long, and not past the limit. Before half of
+    // it not past that half either, because a child that gave way gets its class back there.
+    int waitMs(qint64 now, int most) const
+    {
+        const qint64 rest = left(now), half = limit() / 2;
+        return int(qBound(qint64(0), rest > half ? rest - half : rest, qint64(most)));
+    }
 
     // The reason to give up, or nothing. Asked before anything that was read by now is used, so that nothing late counts.
     QString late(qint64 now) const
@@ -75,7 +80,7 @@ public:
     }
 
     // Whether half of the limit that runs now has passed since the last sample, or since the launch before the first one.
-    bool halfPassed(qint64 now) const { return left(now) <= (m_records ? m_nextMs : m_firstMs) / 2; }
+    bool halfPassed(qint64 now) const { return left(now) <= limit() / 2; }
 
     // records: the samples read by now, in time.
     void seen(qint64 now, quint32 records)
@@ -86,7 +91,8 @@ public:
     }
 
 private:
-    qint64 left(qint64 now) const { return (m_records ? m_nextMs : m_firstMs) - (now - m_since); }
+    int limit() const { return m_records ? m_nextMs : m_firstMs; }
+    qint64 left(qint64 now) const { return limit() - (now - m_since); }
 
     const int m_firstMs;
     const int m_nextMs;
@@ -224,8 +230,9 @@ private:
 
     /* The one way of the launches to the player's stderr. A sampler thread hands its lines over and goes on: a stderr that nobody reads
      * must not hold up the end of the sampler, because closing the app waits for that. One thread writes for the whole process, and it is
-     * there only while there is something to write. What cannot be kept is lost and counted: when maxLogLines wait already, or when there
-     * is no memory or no thread for it. The count is told after the lines that were kept. A player that ends before leaves the rest out.
+     * there only while there is something to write. What cannot be kept or written is lost and counted: when maxLogLines wait already, when
+     * there is no memory or no thread for it, or when stderr does not take it. The count is told after the lines that were kept, and again
+     * with a later launch when stderr does not take the count. A player that ends before leaves the rest out.
      * The tag of the lines is not the player's, so that no reader of the player's records counts them. */
     class LogWriter
     {
@@ -294,14 +301,17 @@ private:
         static void writeAll() noexcept
         {
             Shared &all = shared();
+            quint64 unwritten = 0;   // lines that the last write has lost
+            bool told = true;        // false: stderr did not take the last count, nor any line since
             for (;;)
             {
                 std::list<QByteArray> line;
                 quint64 lost = 0;
                 {
                     const Hold hold(all.lock);
+                    all.lost += unwritten;
                     if (!all.lines.empty()) line.splice(line.end(), all.lines, all.lines.begin());
-                    else if (all.lost) std::swap(lost, all.lost);
+                    else if (all.lost && told) std::swap(lost, all.lost);
                     else
                     {
                         --logsUnderWay();   // under the lock, so that the next line gets a thread of its own
@@ -310,20 +320,24 @@ private:
                 }
                 if (!line.empty())
                 {
-                    write(line.front().constData(), int(line.front().size()));
+                    const bool written = write(line.front().constData(), int(line.front().size()));
+                    unwritten = written ? 0 : 1;
+                    told = told || written;
                     continue;
                 }
                 char text[80];
-                write(text, std::snprintf(text, sizeof(text), "[look-assist-sampler-timing] lines_lost count=%lu\n", ulong(lost)));
+                told = write(text, std::snprintf(text, sizeof(text), "[look-assist-sampler-timing] lines_lost count=%llu\n",
+                                                 static_cast<unsigned long long>(lost)));
+                unwritten = told ? 0 : lost;
             }
         }
 
-        // One call, so no other record lands inside it. Not through the C stream: this thread would have its lock for as long as nobody
-        // reads, and every other part of the player that prints would wait for that.
-        static void write(const char *text, int size)
+        // Whether stderr took all of it. One call, so no other record lands inside it. Not through the C stream: this thread would have
+        // its lock for as long as nobody reads, and every other part of the player that prints would wait for that, flush or not.
+        static bool write(const char *text, int size)
         {
             const int file = _fileno(stderr);
-            if (file >= 0) (void)_write(file, text, unsigned(size));
+            return file >= 0 && _write(file, text, unsigned(size)) == size;
         }
     };
 
