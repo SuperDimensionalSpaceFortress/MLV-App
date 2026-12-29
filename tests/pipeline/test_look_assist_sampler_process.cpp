@@ -2742,12 +2742,14 @@ struct ScopedOwnClass
  * sampler thread. */
 struct ClassWatch
 {
+    QByteArray childMode = "stall";
     DWORD launchClass = 0;                          // given to the child directly after its launch; 0: it keeps what it has
     std::function<void()> onSample = [] {};
     std::function<bool(DWORD)> pass;
 
     DWORD beforeRequest = 0;                        // at the seventh question: the request is sent, and no pass has done anything yet
     DWORD atSample = 0;
+    QByteArray logAtSample;                         // what the child has logged by then
     bool enough = false;
     std::string lines;                              // of the launch on this process's stderr, with N for each time
     Sampler::IsolatedOutcome outcome;
@@ -2756,7 +2758,7 @@ struct ClassWatch
     {
         QTemporaryDir dir;
         const QString log = dir.filePath(QStringLiteral("children.txt"));
-        const ScopedEnv mode(childModeName, "stall");
+        const ScopedEnv mode(childModeName, childMode);
         const ScopedEnv logName(childLogName, log.toLocal8Bit());
         struct Child
         {
@@ -2792,6 +2794,7 @@ struct ClassWatch
                     if (sampled) return;
                     sampled = true;
                     atSample = classNow();
+                    logAtSample = contentOf(log);
                     onSample();
                 });
         });
@@ -2815,6 +2818,14 @@ BOOL WINAPI refusedClass(HANDLE, DWORD)
     ++classCalls;
     SetLastError(ERROR_ACCESS_DENIED);
     return FALSE;
+}
+
+// Sets the class late: a child that already has its request gets the time to say so first. One that still waits for it says nothing.
+BOOL WINAPI lateClass(HANDLE process, DWORD wanted)
+{
+    const QString log = QString::fromLocal8Bit(qgetenv(childLogName));
+    for (int i = 0; i < 150 && contentOf(log).count('\n') < 2; ++i) QThread::msleep(20);
+    return countedClass(process, wanted);
 }
 
 // Lets the child go down, and refuses the way back as often as refusalsLeft says.
@@ -2870,6 +2881,27 @@ TEST(LookAssistSamplerProcess, AChildGivesWayToAPlayThatIsOnBeforeItsLaunch)
     ASSERT_EQ(DWORD(BELOW_NORMAL_PRIORITY_CLASS), watch.beforeRequest);
     ASSERT_EQ(DWORD(BELOW_NORMAL_PRIORITY_CLASS), watch.atSample);
     ASSERT_EQ(std::string("priority=below_normal from=normal at_ms=N"), watch.lines);
+}
+
+// The same, as the child sees it: it logs its own class as soon as it has read the whole request. However late the class is set, the
+// request comes after it. The wait in lateClass proves nothing; without it a request that is sent too early could go unseen.
+TEST(LookAssistSamplerProcess, AChildThatGivesWayGetsItsRequestAfterItsClass)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const ScopedOwnClass own(NORMAL_PRIORITY_CLASS);
+    ASSERT_TRUE(own.set);
+    Process::Options options = Process::yieldingTo(playFlag(true));
+    options.setPriorityClass = lateClass;
+    classCalls = 0;
+    ClassWatch watch;
+    watch.childMode = "own class";
+    watch.pass = [](DWORD) { return true; };
+    watch.run(path, options);
+    ASSERT_EQ(1, classCalls.load());
+    const QList<QByteArray> logged = watch.logAtSample.split('\n');
+    ASSERT_EQ(3, int(logged.size()));   // the child itself, its class, and the end of the last line
+    ASSERT_EQ(qulonglong(BELOW_NORMAL_PRIORITY_CLASS), logged.at(1).toULongLong());
 }
 
 // Row B, also for a child that was started in a class above normal: it gets that one back, not the normal one.
@@ -3014,6 +3046,7 @@ TEST(LookAssistSamplerProcess, HalfOfTheSilenceLimitCountsFromTheLastSample)
     const DynamicLookAssistSilence odd(601, 600);
     ASSERT_FALSE(odd.halfPassed(300));
     ASSERT_TRUE(odd.halfPassed(301));
+    ASSERT_TRUE(odd.halfPassed(std::numeric_limits<qint64>::max()));
 
     DynamicLookAssistSilence defaults(Process::Options().firstSampleMs, Process::Options().noProgressMs);
     ASSERT_FALSE(defaults.halfPassed(59999));
@@ -3099,6 +3132,20 @@ TEST(LookAssistSamplerProcess, AClassThatDoesNotChangeIsSaidOnce)
                   for (qint64 now = 3; now < 9; ++now) priority.apply(now, silence);
               }));
     ASSERT_EQ(5, classCalls.load());
+    ASSERT_EQ(DWORD(NORMAL_PRIORITY_CLASS), child.now());
+
+    // Another program's change is not fought over: nothing is set until Play asks for another class, here at its end.
+    playing->store(true);
+    options.setPriorityClass = countedClass;
+    ASSERT_EQ(std::string("priority=below_normal from=normal at_ms=1\npriority=normal at_ms=9 reason=play_stopped"),
+              linesOf(child.process.processId(), options, [&](ChildPriority &priority) {
+                  priority.apply(1, silence);
+                  SetPriorityClass(child.handle, ABOVE_NORMAL_PRIORITY_CLASS);
+                  for (qint64 now = 2; now < 9; ++now) priority.apply(now, silence);
+                  playing->store(child.now() != ABOVE_NORMAL_PRIORITY_CLASS);   // it still has the class it was given
+                  priority.apply(9, silence);
+              }));
+    ASSERT_EQ(2, classCalls.load());
     ASSERT_EQ(DWORD(NORMAL_PRIORITY_CLASS), child.now());
 
     // A refused way down, and one that Windows accepts without doing it: neither is ever reported as below normal.
@@ -3251,8 +3298,16 @@ int lookAssistSamplerTestChild(int argc, char **argv)
     if (mode == "nothing") return 0;
     if (mode == "garbage") { send("not a reply"); return 0; }
     if (mode == "crash") TerminateProcess(GetCurrentProcess(), 0xC0000005u);
-    if (mode == "stall") send(Frames::progress(1, 5));
-    if (mode == "stall" || mode == "silent") { Sleep(60000); return 0; }
+    if (mode == "own class")   // logs its class once it has the whole request, and goes on as a stalled one
+    {
+        char chunk[4096];
+        DWORD count = 0;
+        while (ReadFile(GetStdHandle(STD_INPUT_HANDLE), chunk, sizeof(chunk), &count, nullptr) && count) {}
+        writeFile(QString::fromLocal8Bit(qgetenv(childLogName)),
+                  QByteArray::number(qulonglong(GetPriorityClass(GetCurrentProcess()))) + '\n', QIODevice::Append);
+    }
+    if (mode == "stall" || mode == "own class") send(Frames::progress(1, 5));
+    if (mode == "stall" || mode == "own class" || mode == "silent") { Sleep(60000); return 0; }
     // This executable's main() switched the dialogs off; MLVApp's does not.
     if (mode == "fault" || mode == "abort" || mode == "no dialogs") SetErrorMode(0);
     // From here on as in MLVApp's main().

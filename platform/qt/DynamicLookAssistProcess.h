@@ -70,7 +70,7 @@ public:
     }
 
     // Whether half of the limit that runs now has passed since the last sample, or since the launch before the first one.
-    bool halfPassed(qint64 now) const { return 2 * left(now) <= (m_records ? m_nextMs : m_firstMs); }
+    bool halfPassed(qint64 now) const { return left(now) <= (m_records ? m_nextMs : m_firstMs) / 2; }
 
     // records: the samples read by now, in time.
     void seen(qint64 now, quint32 records)
@@ -660,7 +660,10 @@ private:
 
     /* The class at which Windows schedules the child: below normal while Play is on, so that playback gets the processor first, and
      * the class it was started with at any other time. Half of a silence limit without a sample gives that one back too, until the
-     * next sample: giving way must not be what runs a child into the limit. A change that fails is told and changes nothing else. */
+     * next sample, so the child has the other half at its own class. The limits stay as they are: a frame that needs most of one can
+     * still come too late because its child gave way, and is then sampled in-process like after any other timeout.
+     * A class that something else gives the child in between is left alone until Play or the silence asks for another one.
+     * A change that fails is told and changes nothing else. */
     class ChildPriority
     {
     public:
