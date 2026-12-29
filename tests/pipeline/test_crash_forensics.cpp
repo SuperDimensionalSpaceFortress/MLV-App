@@ -304,6 +304,70 @@ TEST(CrashForensics, GuiProfilingPresetsManageOnlyOwnedEnvironment)
     ASSERT_EQ(std::string("7"), qgetenv("GOMP_SPINCOUNT").toStdString());
     qunsetenv("GOMP_SPINCOUNT");
 
+    /* PLAYBACK-BACKEND-SETTING-UI-1: the user's backend setting applies the BACKEND rows only. The preset-only pins
+     * (phase-3 unattended, quality, scale, spin count) are the profiling preset's and never come with the setting. */
+    {
+        const char * backendRows[][3] = {
+            { "MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT", "MLVAPP_EXPERIMENTAL_GL_WINDOW_VIEWPORT_GUI_MANAGED", "1" },
+            { "MLVAPP_EXPERIMENTAL_GPU_PROCESSING", "MLVAPP_EXPERIMENTAL_GPU_PROCESSING_GUI_MANAGED", "1" },
+            { "MLVAPP_GPU_PLAYBACK_RECON", "MLVAPP_GPU_PLAYBACK_RECON_GUI_MANAGED", "1" },
+            { "MLVAPP_GPU_PLAYBACK_RECON_BACKEND", "MLVAPP_GPU_PLAYBACK_RECON_BACKEND_GUI_MANAGED", "cuda" },
+            { "MLVAPP_EXPERIMENTAL_GPU_PLAYBACK_RECON_TEXTURE_PRESENT",
+              "MLVAPP_EXPERIMENTAL_GPU_PLAYBACK_RECON_TEXTURE_PRESENT_GUI_MANAGED", "1" },
+            { "MLVAPP_EXPERIMENTAL_GPU_AMAZE_DEBAYER", "MLVAPP_EXPERIMENTAL_GPU_AMAZE_DEBAYER_GUI_MANAGED", "1" },
+            { "MLVAPP_EXPERIMENTAL_GPU_AMAZE_TEXTURE_PRESENT",
+              "MLVAPP_EXPERIMENTAL_GPU_AMAZE_TEXTURE_PRESENT_GUI_MANAGED", "1" },
+        };
+        const char * presetOnly[] = {
+            "MLVAPP_PLAYBACK_PHASE3_UNATTENDED", "MLVAPP_PLAYBACK_PHASE3_UNATTENDED_GUI_MANAGED",
+            "MLVAPP_PLAYBACK_QUALITY_MODE", "MLVAPP_PLAYBACK_QUALITY_MODE_GUI_MANAGED",
+            "MLVAPP_PLAYBACK_SCALE_FACTOR", "MLVAPP_PLAYBACK_SCALE_FACTOR_GUI_MANAGED",
+            "GOMP_SPINCOUNT", "GOMP_SPINCOUNT_GUI_MANAGED",
+        };
+        for (const auto &row : backendRows) {
+            qunsetenv(row[0]);
+            qunsetenv(row[1]);
+        }
+        for (const char * name : presetOnly) qunsetenv(name);
+        qputenv("MLVAPP_EXPERIMENTAL_GL_VIEWPORT", QByteArrayLiteral("1"));
+        qputenv("MLVAPP_EXPERIMENTAL_GL_VIEWPORT_GUI_MANAGED", QByteArrayLiteral("1"));
+
+        CrashForensics::applyCudaPlaybackBackendEnvironment(true);
+        for (const auto &row : backendRows) {
+            ASSERT_EQ(std::string(row[2]), qgetenv(row[0]).toStdString());
+            ASSERT_EQ(std::string("1"), qgetenv(row[1]).toStdString());
+        }
+        for (const char * name : presetOnly) ASSERT_FALSE(qEnvironmentVariableIsSet(name));
+        ASSERT_FALSE(qEnvironmentVariableIsSet("MLVAPP_EXPERIMENTAL_GL_VIEWPORT"));   // the managed legacy row is cleared
+        ASSERT_FALSE(qEnvironmentVariableIsSet("MLVAPP_EXPERIMENTAL_GL_VIEWPORT_GUI_MANAGED"));
+
+        CrashForensics::applyCudaPlaybackBackendEnvironment(false);
+        for (const auto &row : backendRows) {
+            ASSERT_FALSE(qEnvironmentVariableIsSet(row[0]));
+            ASSERT_FALSE(qEnvironmentVariableIsSet(row[1]));
+        }
+
+        /* an externally set value (no marker) is never removed */
+        qputenv("MLVAPP_GPU_PLAYBACK_RECON", QByteArrayLiteral("1"));
+        qunsetenv("MLVAPP_GPU_PLAYBACK_RECON_GUI_MANAGED");
+        qputenv("MLVAPP_EXPERIMENTAL_GL_VIEWPORT", QByteArrayLiteral("1"));
+        qunsetenv("MLVAPP_EXPERIMENTAL_GL_VIEWPORT_GUI_MANAGED");
+        CrashForensics::applyCudaPlaybackBackendEnvironment(false);
+        ASSERT_EQ(std::string("1"), qgetenv("MLVAPP_GPU_PLAYBACK_RECON").toStdString());
+        ASSERT_EQ(std::string("1"), qgetenv("MLVAPP_EXPERIMENTAL_GL_VIEWPORT").toStdString());
+        qunsetenv("MLVAPP_GPU_PLAYBACK_RECON");
+        qunsetenv("MLVAPP_EXPERIMENTAL_GL_VIEWPORT");
+
+        /* the backend unset never touches a preset-only value the preset set */
+        CrashForensics::applyCudaPlaybackProfilingEnvironment(true);
+        CrashForensics::applyCudaPlaybackBackendEnvironment(false);
+        ASSERT_EQ(std::string("phase3_hq"), qgetenv("MLVAPP_PLAYBACK_QUALITY_MODE").toStdString());
+        ASSERT_EQ(std::string("0"), qgetenv("GOMP_SPINCOUNT").toStdString());
+        ASSERT_FALSE(qEnvironmentVariableIsSet("MLVAPP_GPU_PLAYBACK_RECON"));
+        CrashForensics::applyCudaPlaybackProfilingEnvironment(false);
+        for (const char * name : presetOnly) ASSERT_FALSE(qEnvironmentVariableIsSet(name));
+    }
+
     CrashForensics::setDngAsyncCompressionProfilingSettings(true, 99, -4);
     ASSERT_TRUE(CrashForensics::dngAsyncCompressionProfilingSettingsEnabled());
     ASSERT_EQ(8, CrashForensics::dngAsyncCompressionQueueDepthSettingsValue());

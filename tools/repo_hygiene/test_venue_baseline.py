@@ -19,6 +19,7 @@ Nothing here reaches a venue, starts MLVApp, or touches the board's claim path. 
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -29,6 +30,7 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -38,6 +40,12 @@ BASELINE = DV / "Invoke-VenueBaseline.ps1"
 VENUES = DV / "venues.json"
 PWSH = shutil.which("pwsh")
 requires_windows_pwsh = unittest.skipIf(PWSH is None or sys.platform != "win32", "needs pwsh on Windows")
+
+
+def psq(value: object) -> str:
+    """The text of `value` for the inside of a single-quoted PowerShell literal: a path such as C:\\Users\\O'Neil\\Temp keeps its apostrophe (doubled), it does not end the literal.
+    PowerShell also reads the typographic quotes U+2018, U+2019, U+201A and U+201B as single quotes (adversary r5 pass 6 A7: C:\\Users\\O\u2019Neil\\Temp ended the literal), so each is doubled too."""
+    return re.sub("['\u2018\u2019\u201a\u201b]", lambda q: q.group(0) * 2, str(value))
 
 SHA = "a" * 40
 SHORT = SHA[:12]
@@ -675,6 +683,426 @@ class VenueBaselineTests(unittest.TestCase):
         self.assertEqual(p.returncode, EXIT["USAGE"], p.stdout + p.stderr)
         self.assertIn(".claude-state", p.stdout)
         self.assertEqual(self.chain_calls(), [])
+
+    def test_lease_batch_receipt_root_1_adv_a1_a_trend_file_whose_leaf_is_the_marker_is_refused(self) -> None:
+        # LEASE-BATCH-RECEIPT-ROOT-1-ADV-A1 (review-adversary-LEASE-BATCH-RECEIPT-ROOT-1-r11-316f5dd2 A1): a FILE-valued output must have a `.claude-state` DIRECTORY ancestor.
+        # The leaf name of the file itself is never the marker: `<anywhere>\.claude-state` as -TrendFile has no such ancestor, so the trend rows (which name owner-clip receipts) must not be appended there.
+        # -WhatIf: the plan is all that runs, so nothing touches a venue; the refusal is the typed USAGE exit.
+        # The directory is a NAME THAT DOES NOT EXIST under the drive root, not a folder of self.case: a host whose TEMP sits under a `.claude-state` directory (a lane sandbox does) would give a tmp-based path
+        # a real `.claude-state` ancestor and the case would no longer be the one the card names. -WhatIf creates nothing, and the test asserts that it stays absent.
+        # (a unique name per run, so a leftover directory of an earlier run cannot fail the fixture, and the postcondition below covers the PARENT too)
+        outside = Path(self.case.anchor) / f"dv-adv-a1-{uuid.uuid4().hex[:12]}"
+        self.assertFalse(outside.exists())
+        self.addCleanup(lambda: shutil.rmtree(outside, ignore_errors=True))
+        spellings = {
+            "leaf-is-marker": str(outside / ".claude-state"),
+            "leaf-reached-through-dotdot": str(outside / "x" / ".." / ".claude-state"),
+            "leaf-is-marker-forward-slashes": str(outside).replace("\\", "/") + "/.claude-state",
+        }
+        for label, spelling in spellings.items():
+            with self.subTest(label):
+                a = self.args("-WhatIf")
+                a[a.index("-TrendFile") + 1] = spelling
+                p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
+                self.assertEqual(p.returncode, EXIT["USAGE"], p.stdout + p.stderr)
+                self.assertIn(".claude-state", p.stdout)
+                self.assertNotIn("BASELINE_PLAN", p.stdout)
+                self.assertEqual(self.chain_calls(), [])
+                self.assertFalse(outside.exists())   # neither the leaf nor its parent was created
+
+    def test_lease_batch_receipt_root_1_adv_a1_a_marker_that_is_an_ordinary_file_is_not_a_directory_ancestor(self) -> None:
+        # adversary pass 2 A2: the locality helper walks THROUGH an existing ordinary file named `.claude-state` and certifies the path below it, so the parent certificate alone admitted
+        # `<dir>\.claude-state` (a FILE) as the "directory" above the trend file; the append would then fail below a file. An existing ancestor that is a regular file is refused.
+        holder = self.case / "file-marker"
+        holder.mkdir()
+        (holder / ".claude-state").write_text("old trend\n", encoding="utf-8")
+        a = self.args("-WhatIf")
+        a[a.index("-TrendFile") + 1] = str(holder / ".claude-state" / "child" / "trend.jsonl")
+        p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, EXIT["USAGE"], p.stdout + p.stderr)
+        self.assertNotIn("BASELINE_PLAN", p.stdout)
+        self.assertEqual((holder / ".claude-state").read_text(encoding="utf-8"), "old trend\n")
+
+    def test_lease_batch_receipt_root_1_adv_a1_a_trend_file_under_a_marker_directory_still_plans(self) -> None:
+        # the guard of the test above must not over-refuse: a file whose PARENT chain holds a `.claude-state` directory is the supported shape (the default), a name that merely CONTAINS the marker is not it
+        for label, spelling in {
+            "file-under-marker-dir": str(self.state / "trend.jsonl"),
+            "marker-is-a-middle-directory": str(self.state / "dual-venue" / "baseline-trend.jsonl"),
+            "marker-dir-then-marker-named-file": str(self.state / ".claude-state"),
+        }.items():
+            with self.subTest(label):
+                a = self.args("-WhatIf")
+                a[a.index("-TrendFile") + 1] = spelling
+                p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn("BASELINE_PLAN", p.stdout)
+
+    def test_lease_batch_receipt_root_1_adv_a1_r2_an_ancestor_that_cannot_be_judged_is_refused_not_read_as_absent(self) -> None:
+        # adversary r1 pass 3 A1 (introduced, major): the ancestor walk read `[IO.File]::Exists`, which answers $false for an access-denied probe, so an ordinary FILE named `.claude-state` whose directory listing and
+        # attributes were denied counted as "no ancestor file" and the plan was admitted. The walk fails CLOSED: only "not found" is absence; an ancestor whose attributes cannot be read refuses.
+        restricted = self.case / "restricted"
+        restricted.mkdir()
+        marker = restricted / ".claude-state"
+        marker.write_text("old trend\n", encoding="utf-8")
+        user = os.environ.get("USERNAME", "")
+        if not user:
+            self.skipTest("no USERNAME to build a deny entry for")
+        # the marker FILE gets its own deny entry (attribute read) and stops inheriting, and its directory is denied a listing: the two routes to its attributes are both closed
+        # (cleanups run last-in first-out: the directory's deny is lifted first, so the marker can be reached to lift its own)
+        self.addCleanup(lambda: subprocess.run(["icacls", str(marker), "/remove:d", user], capture_output=True, text=True))
+        self.addCleanup(lambda: subprocess.run(["icacls", str(restricted), "/remove:d", user], capture_output=True, text=True))
+        made =[subprocess.run(["icacls", str(marker), "/inheritance:d"], capture_output=True, text=True),
+                subprocess.run(["icacls", str(marker), "/deny", f"{user}:(RD,RA)"], capture_output=True, text=True),
+                subprocess.run(["icacls", str(restricted), "/deny", f"{user}:(RD,RA)"], capture_output=True, text=True)]
+        if any(r.returncode != 0 for r in made):
+            self.skipTest("cannot deny access to the marker: " + " ".join(r.stdout + r.stderr for r in made))
+        # the precondition is judged by the probe the script uses (os.stat answers through another route and succeeds): .NET must see an access-denied error, not a missing file
+        probe = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                                f"try {{ [void][IO.File]::GetAttributes('{psq(marker)}'); 'READABLE' }} catch {{ $e = $_.Exception.InnerException; if ($null -eq $e) {{ $e = $_.Exception }}; $e.GetType().Name }}"],
+                               capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        if probe.stdout.strip() != "UnauthorizedAccessException":
+            self.skipTest("the deny entry does not make the marker unreadable on this host: " + probe.stdout.strip())
+        a = self.args("-WhatIf")
+        a[a.index("-TrendFile") + 1] = str(marker / "child" / "trend.jsonl")
+        p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, EXIT["USAGE"], p.stdout + p.stderr)
+        self.assertIn("cannot be judged", p.stdout)
+        self.assertNotIn("BASELINE_PLAN", p.stdout)
+
+    def trend_admission(self, a_dir: Path, answers: dict, on_call: dict | None = None) -> subprocess.CompletedProcess:
+        """Run the script's OWN trend admission block (from `$trendCert = Test-DvLocalReceiptRoot` to its `$TrendFile = ...` assignment) with -TrendFile `<a_dir>\\trend.jsonl` against a locality helper that
+        answers as `answers` says (path -> the certificate it returns; any other path certifies as itself), so a directory swapped between the script's certificates can be driven deterministically.
+        `on_call` (path -> PowerShell statements) runs those statements when the helper is called with that path, BEFORE it answers: a file-system swap lands between two of the script's steps.
+        Prints `RETAINED <the path the script keeps>`; Stop-Baseline throws `STOP <reason> <detail>`."""
+        m = re.search(r"(?s)\$trendCert = Test-DvLocalReceiptRoot.*?\$TrendFile = [^\r\n]*", BASELINE.read_text(encoding="utf-8"))
+        self.assertIsNotNone(m, "the trend admission block was not found")
+        hooks = "".join(f"if ($Path -ceq '{psq(k)}') {{ {v} }}; " for k, v in (on_call or {}).items())
+        cases = "".join(f"if ($Path -ceq '{psq(k)}') {{ return '{psq(v)}' }}; " for k, v in answers.items())
+        # r6 (adversary r6 pass 7 A8, introduced, minor): the RETAINED line is compared exactly, so it travels as UTF-8 both ways; under a console code page such as IBM437 a U+2019 in the temp root came back
+        # as an ASCII apostrophe and the comparison failed on a path that was retained correctly.
+        script = (
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
+            "function Stop-Baseline { param($Reason, $Detail) throw ('STOP ' + $Reason + ' ' + $Detail) }\n"
+            f"function Test-DvLocalReceiptRoot {{ param($Path) {hooks}{cases}return $Path }}\n"
+            "function Test-DvUnderClaudeState { $true }\n"
+            f"$TrendFile = '{psq(a_dir / 'trend.jsonl')}'; $RunDir = '{psq(self.run_dir)}'\n"
+            + m.group(0) + "\n"
+            "'RETAINED ' + $TrendFile\n"
+        )
+        return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8", timeout=120, stdin=subprocess.DEVNULL)
+
+    def test_lease_batch_receipt_root_1_adv_a1_r2_the_retained_trend_path_is_built_from_the_parent_that_was_certified_and_probed(self) -> None:
+        # adversary r1 pass 3 A2 (introduced, major): the parent that is certified and probed for an ordinary-file ancestor was not provably the parent of the path RETAINED (`$TrendFile = $trendCert`): the
+        # trend file's directory could change between the steps (a junction A -> B, then A replaced by a file) and the script kept `A\trend.jsonl`. The retained path is built FROM the certified parent.
+        # The helper answers as the swap would: the full path certifies as A\trend.jsonl, the parent judged afterwards answers B. The directory sits under a name with an apostrophe (adversary r2 A8: a temp path
+        # such as C:\Users\O'Neil\Temp must reach PowerShell quoted, not break its parse).
+        for label, root in {"plain": self.state, "apostrophe-in-the-temp-path": self.state / "o'neil"}.items():
+            with self.subTest(label):
+                a_dir = root / "swap-a"
+                b_dir = root / "swap-b"
+                b_dir.mkdir(parents=True)
+                out = self.trend_admission(a_dir, {str(a_dir / "trend.jsonl"): str(a_dir / "trend.jsonl"), str(a_dir): str(b_dir)})
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertEqual(out.stdout.strip(), f"RETAINED {b_dir}\\trend.jsonl")
+
+    def test_lease_batch_receipt_root_1_adv_a1_r2_the_assembled_trend_path_is_certified_as_a_whole_and_keeps_its_probed_parent(self) -> None:
+        # adversary r2 pass 4 A2 (introduced, major): the path built from the probed parent (B) had a leaf that was only ever examined under A, and was never certified itself: with B\trend.jsonl a FILE symlink to
+        # C\trend.jsonl the append followed it into C, a directory nobody probed. The assembled path is certified as a whole, and a certificate whose parent is not the probed parent (a link followed away) refuses.
+        a_dir = self.state / "swap-a"
+        b_dir = self.state / "swap-b"
+        c_dir = self.state / "swap-c"
+        b_dir.mkdir(parents=True)
+        out = self.trend_admission(a_dir, {str(a_dir / "trend.jsonl"): str(a_dir / "trend.jsonl"), str(a_dir): str(b_dir), str(b_dir / "trend.jsonl"): str(c_dir / "trend.jsonl")})
+        self.assertNotEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("STOP USAGE", out.stdout + out.stderr)
+        self.assertNotIn("RETAINED", out.stdout)
+        # a certificate that stays in the probed parent is kept as the retained path
+        out = self.trend_admission(a_dir, {str(a_dir / "trend.jsonl"): str(a_dir / "trend.jsonl"), str(a_dir): str(b_dir)})
+        self.assertEqual(out.stdout.strip(), f"RETAINED {b_dir}\\trend.jsonl", out.stdout + out.stderr)
+
+    def test_lease_batch_receipt_root_1_adv_a1_r5_psq_round_trips_every_powershell_single_quote(self) -> None:
+        # adversary r5 pass 6 A7 (introduced, minor): psq doubled only the ASCII apostrophe, and PowerShell also ends a single-quoted literal at U+2018, U+2019, U+201A and U+201B, so a temp root such as
+        # C:\Users\O\u2019Neil\Temp broke the generated command. Every quote character, alone, doubled and mixed with the others, must come back from PowerShell unchanged (the oracle is the Python string).
+        quotes = ["'", "\u2018", "\u2019", "\u201a", "\u201b"]
+        samples = [f"C:\\Users\\O{q}Neil\\Temp" for q in quotes] + [q + q for q in quotes] + ["".join(quotes), "a" + "".join(reversed(quotes)) + "b", "plain"]
+        script = "; ".join(f"[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('{psq(s)}')) + [char]10)" for s in samples)
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual([base64.b64decode(line).decode("utf-8") for line in out.stdout.split()], samples)
+
+    def test_lease_batch_receipt_root_1_adv_a1_r5_the_final_certificate_must_keep_the_probed_parent_spelled_exactly(self) -> None:
+        # adversary r5 pass 6 A2 (introduced, major): the parent match was case-INSENSITIVE. On a case-sensitive NTFS directory `P` and `p` are distinct children, so a final certificate that a link moved
+        # from P\trend.jsonl into p\trend.jsonl was accepted and the rows were appended under p, a directory nobody probed. The match is ordinal.
+        a_dir = self.state / "swap-a"
+        upper = self.state / "case-P"
+        lower = self.state / "case-p"
+        upper.mkdir(parents=True)
+        out = self.trend_admission(a_dir, {str(a_dir / "trend.jsonl"): str(a_dir / "trend.jsonl"), str(a_dir): str(upper), str(upper / "trend.jsonl"): str(lower / "trend.jsonl")})
+        self.assertNotEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("STOP USAGE", out.stdout + out.stderr)
+        self.assertNotIn("RETAINED", out.stdout)
+
+    def test_lease_batch_receipt_root_1_adv_a1_r5_a_parent_replaced_by_a_file_before_the_final_certificate_is_refused(self) -> None:
+        # adversary r5 pass 6 A3 (introduced, major): the ordinary-file walk ran on the parent BEFORE the final certificate; the parent was then replaced by an ordinary file, and the final read took the
+        # missing child for absence, so a trend file below an ordinary file was admitted. The walk runs last, over the retained path. The helper performs the swap when the script certifies the assembled
+        # path (the step after the old walk), so the race is driven deterministically.
+        parent = self.state / "swapped-parent"
+        parent.mkdir(parents=True)
+        a_dir = self.state / "swap-a"
+        swap = f"Remove-Item -LiteralPath '{psq(parent)}' -Recurse -Force; [IO.File]::WriteAllText('{psq(parent)}', 'not a directory')"
+        out = self.trend_admission(a_dir, {str(a_dir / "trend.jsonl"): str(a_dir / "trend.jsonl"), str(a_dir): str(parent)}, on_call={str(parent / "trend.jsonl"): swap})
+        self.assertTrue(parent.is_file(), "the swap did not happen: " + out.stdout + out.stderr)
+        self.assertNotEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("ordinary FILE for an ancestor", out.stdout + out.stderr)
+        self.assertNotIn("RETAINED", out.stdout)
+
+    def test_lease_batch_receipt_root_1_adv_a1_r2_a_path_on_a_drive_that_is_not_there_is_planned_not_a_raw_powershell_error(self) -> None:
+        # adversary r2 pass 4 A1 (introduced, major): Join-Path resolves the PowerShell DRIVE of its first argument and throws DriveNotFound for a drive letter that has no volume, while the locality helper admits such a
+        # path (it rejects only a network drive): the trend admission ended in a raw terminating error before BASELINE_EXIT / BASELINE_PLAN. The base reached the plan with the same input.
+        # (-RunDir on such a drive had the same raw error at the plan's own `Join-Path $RunDir "chain-$b"`: the r3 test below pins that sibling.)
+        letter = next((c for c in "ZYXWVUTSRQPONM" if not os.path.exists(f"{c}:\\")), None)
+        if letter is None:
+            self.skipTest("every probe drive letter is in use")
+        a = self.args("-WhatIf")
+        a[a.index("-TrendFile") + 1] = f"{letter}:\\receipt-fixture\\.claude-state\\trend.jsonl"
+        p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
+        # r5 (adversary r5 pass 6 A6): the admitted input produces a COMPLETE plan (exit 0, both chain commands), not merely any typed outcome: a typed refusal must not pass this regression
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("BASELINE_PLAN", p.stdout)
+        self.assertEqual(sorted(re.findall(r"BASELINE_CMD backend=(cuda|cpu) ", p.stdout)), ["cpu", "cuda"], p.stdout)
+        self.assertNotIn("DriveNotFound", p.stdout + p.stderr)
+        self.assertNotIn("Cannot find drive", p.stdout + p.stderr)
+
+    def test_lease_batch_receipt_root_1_adv_a1_r3_a_run_dir_on_a_drive_that_is_not_there_is_planned_not_a_raw_powershell_error(self) -> None:
+        # r3 (sibling of the r2 pass 4 A1 class, hub ruling D6): the run-dir sites joined with Join-Path, which resolves the PowerShell DRIVE of its first argument and throws DriveNotFound for a drive letter with no
+        # volume, while the locality helper admits such a path. The plan's chain command (Join-Path $RunDir "chain-$b") ended in a raw terminating error before BASELINE_PLAN; the base has the same defect.
+        letter = next((c for c in "ZYXWVUTSRQPONM" if not os.path.exists(f"{c}:\\")), None)
+        if letter is None:
+            self.skipTest("every probe drive letter is in use")
+        a = self.args("-WhatIf")
+        a[a.index("-RunDir") + 1] = f"{letter}:\\receipt-fixture\\.claude-state\\run"
+        p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
+        # r5 (adversary r5 pass 6 A6): a COMPLETE plan (exit 0, both chain commands under the run dir), not merely any typed outcome
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("BASELINE_PLAN", p.stdout)
+        self.assertEqual(sorted(re.findall(r"BASELINE_CMD backend=(cuda|cpu) ", p.stdout)), ["cpu", "cuda"], p.stdout)
+        self.assertIn(f"{letter}:\\receipt-fixture\\.claude-state\\run\\chain-cuda", p.stdout)
+        self.assertNotIn("DriveNotFound", p.stdout + p.stderr)
+        self.assertNotIn("Cannot find drive", p.stdout + p.stderr)
+
+    def test_lease_batch_receipt_root_1_adv_a1_r5_a_trend_file_that_names_a_directory_is_refused(self) -> None:
+        # adversary r4b pass 5 A1 (introduced, major): the "must name a file" refusal ran on the CERTIFIED path, and the locality helper trims the trailing separator before it returns
+        # (DualVenueRunner.psm1 `$final.TrimEnd`), so GetFileName answered the directory's own name and `<state>\ls\` (an existing directory) reached BASELINE_PLAN, exit 0; a measured run then
+        # failed opening a directory for append. The spelling is judged on the RAW argument before any normalisation (both separators), and the identity on the certified target (an existing
+        # directory refuses, whatever the spelling: `<state>\ls`, `<state>\ls\.`). A path that does not exist yet and ends in a separator refuses by its spelling alone.
+        existing = self.state / "ls"
+        existing.mkdir(parents=True)
+        spellings = {
+            "existing-dir-backslash": str(existing) + "\\",
+            "existing-dir-forward-slash": str(existing).replace("\\", "/") + "/",
+            "existing-dir-mixed-trailing-slash": str(existing) + "/",
+            "existing-dir-doubled-separator": str(existing) + "\\\\",
+            "existing-dir-no-separator": str(existing),
+            "existing-dir-dot-leaf": str(existing) + "\\.",
+            "missing-dir-backslash": str(self.state / "not-yet") + "\\",
+            "missing-dir-forward-slash": str(self.state / "not-yet").replace("\\", "/") + "/",
+            # r5 fix 1 (adversary r5 pass 6 A1, introduced, major): a NAVIGATION last component normalises to the directory above it, so an absent target was planned as a new FILE named `not-yet`
+            "missing-dir-dot-leaf": str(self.state / "not-yet") + "\\.",
+            "missing-dir-dotdot-leaf": str(self.state / "not-yet" / "child") + "\\..",
+            "missing-dir-dot-leaf-forward-slash": str(self.state / "not-yet").replace("\\", "/") + "/.",
+            "missing-dir-dotdot-leaf-forward-slash": str(self.state / "not-yet" / "child").replace("\\", "/") + "/..",
+            "trailing-dot-windows-trims": str(self.state / "trend.jsonl") + ".",
+            "trailing-space-windows-trims": str(self.state / "trend.jsonl") + " ",
+            # r6 (adversary r6 pass 7 A1, introduced, major): GetFullPath keeps a VERBATIM `\\?\` spelling as given, so a check against it compared `.` with `.`; the locality helper strips the prefix and
+            # resolves the navigation, and `not-yet` was planned as a new FILE. The raw leaf is judged lexically, whatever the prefix.
+            "verbatim-missing-dir-dot-leaf": "\\\\?\\" + str(self.state / "not-yet") + "\\.",
+            "verbatim-missing-dir-dotdot-leaf": "\\\\?\\" + str(self.state / "not-yet" / "child") + "\\..",
+        }
+        for label, spelling in spellings.items():
+            with self.subTest(label):
+                a = self.args("-WhatIf")
+                a[a.index("-TrendFile") + 1] = spelling
+                p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
+                self.assertEqual(p.returncode, EXIT["USAGE"], p.stdout + p.stderr)
+                self.assertIn("must name a file", p.stdout)
+                self.assertNotIn("BASELINE_PLAN", p.stdout)
+                self.assertEqual(self.chain_calls(), [])
+        self.assertFalse((self.state / "not-yet").exists())   # -WhatIf created nothing
+        # the guard does not over-refuse: a file (existing or not) beside that directory still plans
+        (self.state / "present.jsonl").write_text("", encoding="utf-8")
+        for label, spelling in {"existing-file": str(self.state / "present.jsonl"), "new-file-in-existing-dir": str(existing / "trend.jsonl")}.items():
+            with self.subTest(label):
+                a = self.args("-WhatIf")
+                a[a.index("-TrendFile") + 1] = spelling
+                p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn("BASELINE_PLAN", p.stdout)
+
+    def raw_leaf_block(self) -> str:
+        """The script's raw -TrendFile spelling judgement: from `$rawTrendLeaf =` up to (not including) the first locality certificate `$trendCert = Test-DvLocalReceiptRoot`."""
+        m = re.search(r"(?s)\$rawTrendLeaf = .*?(?=\$trendCert = Test-DvLocalReceiptRoot)", BASELINE.read_text(encoding="utf-8"))
+        self.assertIsNotNone(m, "the raw trend-leaf block was not found")
+        return m.group(0)
+
+    def test_lease_batch_receipt_root_1_adv_a1_r6_the_raw_leaf_judgement_touches_no_file_system(self) -> None:
+        # adversary r6 pass 7 A2 and A3 (introduced, major): the raw-leaf check called [IO.Path]::GetFullPath on the RAW argument, BEFORE the locality refusal. On Windows that expands an 8.3 alias (a `~` in
+        # the text) with GetLongPathNameW, so a UNC `\\host\share\.claude-state\TREND~1.JSL` reached the share before it was refused, and a relative value was resolved against the PROCESS directory (not the
+        # PowerShell location the helper uses) and an unrelated alias there was expanded. The raw spelling is judged by its text alone: no path API, no file-system or location read in that block.
+        block = self.raw_leaf_block()
+        for api in ("GetFullPath", "GetLongPath", "GetShortPath", "[IO.File]", "[IO.Directory]", "FileInfo", "DirectoryInfo", "Test-Path", "Get-Item", "Resolve-Path", "Get-Location", "Convert-Path", "Join-Path"):
+            self.assertNotIn(api, block, f"the raw-leaf judgement must be lexical, it calls {api}")
+
+    def test_lease_batch_receipt_root_1_adv_a1_r6_raw_leaf_judgement_matches_the_lexical_oracle_on_generated_spellings(self) -> None:
+        # r6 (adversary r6 pass 7 A1/A2/A3, differential test per FIX-ROUND-CLASS-SWEEP-1 item 4): every generated spelling (prefix x leaf) is run through the script's OWN raw-leaf block and compared with an
+        # independent Python oracle of the rule: the last component (split on both separators) is refused when it is empty, `.`, `..`, or ends in a dot or a space (Win32 trims those, so the name is an alias).
+        prefixes = ["C:\\dv\\.claude-state\\", "C:/dv/.claude-state/", "C:\\dv/.claude-state\\", "\\\\?\\C:\\dv\\.claude-state\\", "\\\\?\\C:\\dv\\.claude-state\\sub\\", "rel\\", "rel/", "", "\\\\localhost\\fixture\\.claude-state\\"]
+        leaves = ["trend.jsonl", "", ".", "..", "...", "trend.jsonl.", "trend.jsonl ", "trend.jsonl. ", "trend.jsonl .", "a..b", ".hidden", " lead", "TREND~1.JSL", "SY5D3C~1.DLL", "x.y.", "trend\u2019s.jsonl", "COM1x", "t",
+                  # r6 fix 1 (adversary r6 pass 8 A1): a culture-aware comparison ignores zero-width characters, so `.` + U+200B matched `.`; Windows keeps that name as spelled, and the oracle is ordinal
+                  ".\u200b", "..\u200b", "\u200b.", "\u200b", ".\u00ad", "trend.jsonl\u200b"]
+        samples = [p + l for p in prefixes for l in leaves if not (p.startswith("\\\\localhost") and "~" in l)]
+        def oracle(s: str) -> str:
+            leaf = re.split(r"[\\/]", s)[-1]
+            return "REFUSE" if leaf in ("", ".", "..") or leaf.endswith((".", " ")) else "ACCEPT"
+        block = self.raw_leaf_block()
+        # the block is run ONCE per sample inside one loop (a per-sample copy of the block overflows the 32K command line)
+        script = (
+            "function Stop-Baseline { param($Reason, $Detail) throw ('STOP ' + $Reason + ' ' + $Detail) }\n"
+            "$samples = @(" + ", ".join("'" + psq(s) + "'" for s in samples) + ")\n"
+            "foreach ($sample in $samples) {\n"
+            "try { $TrendFile = $sample\n" + block + "\n[Console]::Out.Write('ACCEPT' + [char]10) } catch { [Console]::Out.Write($(if ($_.Exception.Message -like 'STOP USAGE*') { 'REFUSE' } else { 'ERROR ' + $_.Exception.Message }) + [char]10) }\n"
+            "}\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8", timeout=300, stdin=subprocess.DEVNULL)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = out.stdout.splitlines()
+        self.assertEqual(len(got), len(samples), out.stdout + out.stderr)
+        mismatches = [(s, g, oracle(s)) for s, g in zip(samples, got) if g != oracle(s)]
+        self.assertEqual(mismatches, [], "script vs oracle (spelling, script, oracle)")
+
+    def test_lease_batch_receipt_root_1_adv_a1_r6_a_drive_that_is_not_ready_is_absence_other_unreadable_answers_refuse(self) -> None:
+        # adversary r6 pass 8 A2 (introduced, major): the shape walk read attributes of every component and refused any error that was not FileNotFound/DirectoryNotFound, so a trend file on a local drive letter
+        # whose device is NOT READY (an empty card reader: IOException HRESULT 0x80070015) ended in USAGE where the base planned. The script's OWN admission block runs with its attribute read replaced by a
+        # stub that throws the given exception for every component; not-ready is absence (RETAINED), and the fail-closed answers (access denied, a sharing violation) still refuse.
+        m = re.search(r"(?s)\$trendCert = Test-DvLocalReceiptRoot.*?\$TrendFile = [^\r\n]*", BASELINE.read_text(encoding="utf-8"))
+        self.assertIsNotNone(m, "the trend admission block was not found")
+        block = m.group(0)
+        self.assertEqual(block.count("[IO.File]::GetAttributes($anc)"), 1, "the walk's attribute read was not found exactly once")
+        block = block.replace("[IO.File]::GetAttributes($anc)", "(Get-AncAttr $anc)")
+        trend = "Z:\\receipt-fixture\\.claude-state\\trend.jsonl"
+        cases = {
+            "not-ready": ("[IO.IOException]::new('The device is not ready.', -2147024875)", True),
+            "access-denied": ("[UnauthorizedAccessException]::new('Access is denied.')", False),
+            "sharing-violation": ("[IO.IOException]::new('in use', -2147024864)", False),
+            "plain-io-error": ("[IO.IOException]::new('I/O error')", False),
+        }
+        for label, (exc, admitted) in cases.items():
+            with self.subTest(label):
+                script = (
+                    "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
+                    "function Stop-Baseline { param($Reason, $Detail) throw ('STOP ' + $Reason + ' ' + $Detail) }\n"
+                    "function Test-DvLocalReceiptRoot { param($Path) return $Path }\n"
+                    "function Test-DvUnderClaudeState { $true }\n"
+                    f"function Get-AncAttr {{ param($p) throw {exc} }}\n"
+                    f"$TrendFile = '{psq(trend)}'; $RunDir = '{psq(self.run_dir)}'\n"
+                    + block + "\n'RETAINED ' + $TrendFile\n"
+                )
+                out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8", timeout=120, stdin=subprocess.DEVNULL)
+                if admitted:
+                    self.assertEqual(out.stdout.strip(), f"RETAINED {trend}", out.stdout + out.stderr)
+                else:
+                    self.assertNotEqual(out.returncode, 0, out.stdout + out.stderr)
+                    self.assertIn("cannot be judged", out.stdout + out.stderr)
+                    self.assertNotIn("RETAINED", out.stdout)
+
+    # r7 (adversary r6 pass 9 A1, introduced major): the walk is run with a PER-PATH attribute stub. Components, leaf first: the trend file, its .claude-state marker, receipt-fixture, the drive root.
+    R7_TREND = "Z:\\receipt-fixture\\.claude-state\\trend.jsonl"
+    R7_COMPONENTS = ["Z:\\receipt-fixture\\.claude-state\\trend.jsonl", "Z:\\receipt-fixture\\.claude-state", "Z:\\receipt-fixture", "Z:\\"]
+
+    def r7_walk_script(self, combos: list) -> str:
+        """The script's OWN admission block, with its attribute read replaced by a per-path stub, run once per combo (a tuple of answers NR/NF/D/F for R7_COMPONENTS); one line per combo: RETAINED or REFUSE."""
+        m = re.search(r"(?s)\$trendCert = Test-DvLocalReceiptRoot.*?\$TrendFile = [^\r\n]*", BASELINE.read_text(encoding="utf-8"))
+        self.assertIsNotNone(m, "the trend admission block was not found")
+        block = m.group(0)
+        self.assertEqual(block.count("[IO.File]::GetAttributes($anc)"), 1, "the walk's attribute read was not found exactly once")
+        block = block.replace("[IO.File]::GetAttributes($anc)", "(Get-AncAttr $anc)")
+        rows = ", ".join("'" + ",".join(c) + "'" for c in combos)
+        return (
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
+            "function Stop-Baseline { param($Reason, $Detail) throw ('STOP ' + $Reason + ' ' + $Detail) }\n"
+            "function Test-DvLocalReceiptRoot { param($Path) return $Path }\n"
+            "function Test-DvUnderClaudeState { $true }\n"
+            "$components = @(" + ", ".join("'" + psq(c) + "'" for c in self.R7_COMPONENTS) + ")\n"
+            "function Get-AncAttr { param($p)\n"
+            "  switch ($global:answers[$p]) { 'NR' { throw [IO.IOException]::new('The device is not ready.', -2147024875) } 'NF' { throw [IO.FileNotFoundException]::new('not found') }\n"
+            "    'D' { return [IO.FileAttributes]::Directory } 'F' { return [IO.FileAttributes]::Archive } default { throw ('UNEXPECTED PATH ' + $p) } } }\n"
+            f"$RunDir = '{psq(self.run_dir)}'\n"
+            "foreach ($row in @(" + rows + ")) {\n"
+            "  $parts = $row -split ','; $global:answers = @{}; for ($i = 0; $i -lt $components.Count; $i++) { $global:answers[$components[$i]] = $parts[$i] }\n"
+            f"  $TrendFile = '{psq(self.R7_TREND)}'\n"
+            "  try {\n" + block + "\n[Console]::Out.Write('RETAINED' + [char]10) } catch { [Console]::Out.Write($(if ($_.Exception.Message -like 'STOP USAGE*') { 'REFUSE' } else { 'ERROR ' + $_.Exception.Message }) + [char]10) }\n"
+            "}\n"
+        )
+
+    def r7_run(self, combos: list) -> list:
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", self.r7_walk_script(combos)], capture_output=True, text=True, encoding="utf-8", timeout=300, stdin=subprocess.DEVNULL)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = out.stdout.splitlines()
+        self.assertEqual(len(got), len(combos), out.stdout + out.stderr)
+        return got
+
+    def test_lease_batch_receipt_root_1_adv_a1_r7_a_device_that_turns_ready_during_the_walk_refuses(self) -> None:
+        # adversary r6 pass 9 A1 (introduced, major): a not-ready answer at the leaf was taken as absence; when the medium turned ready before the parent probe, the parent and the root read as directories and the
+        # leaf was never re-probed, so a DIRECTORY named trend.jsonl could be retained as the file output. Sibling: the marker answering not-ready while an outer ancestor proves the drive ready (the marker could be
+        # an ordinary file). The pass-8 regression stubbed one uniform answer. Not-ready is absence only when EVERY component answers not-ready; any mix with a readable answer means the device changed state.
+        rows = {
+            "leaf not-ready, then parent and root directories (pass 9 A1)": (("NR", "D", "D", "D"), "REFUSE"),
+            "leaf not-ready, then parent not-ready, then outer directories": (("NR", "NR", "D", "D"), "REFUSE"),
+            "leaf absent, marker not-ready, then outer directory (sibling)": (("NF", "NR", "D", "D"), "REFUSE"),
+            "leaf not-ready, marker absent, then root directory": (("NR", "NF", "NF", "D"), "REFUSE"),
+            "a file at the leaf, then the medium is ejected": (("F", "NR", "NR", "NR"), "REFUSE"),
+            "control: every component not-ready (an empty card reader)": (("NR", "NR", "NR", "NR"), "RETAINED"),
+            "control: a ready drive, leaf absent": (("NF", "D", "D", "D"), "RETAINED"),
+            "control: a ready drive, leaf an existing file": (("F", "D", "D", "D"), "RETAINED"),
+            "control: a ready drive, nothing below the root": (("NF", "NF", "NF", "D"), "RETAINED"),
+        }
+        got = self.r7_run([c for c, _ in rows.values()])
+        for (label, (_, want)), g in zip(rows.items(), got):
+            with self.subTest(label):
+                self.assertEqual(g, want, label)
+
+    def test_lease_batch_receipt_root_1_adv_a1_r7_shape_walk_matches_the_oracle_on_every_answer_combination(self) -> None:
+        # r7 (FIX-ROUND-CLASS-SWEEP-1 item 4): every combination of answers (not-ready, not-found, directory, file) for the four components, 4^4 = 256, is run through the script's OWN walk and compared with an
+        # independent oracle: refuse when the leaf is a directory, any ancestor is an ordinary file, or a not-ready answer is mixed with any readable or not-found answer; otherwise retain.
+        import itertools
+        combos = list(itertools.product(("NR", "NF", "D", "F"), repeat=len(self.R7_COMPONENTS)))
+        def oracle(c: tuple) -> str:
+            if c[0] == "D" or "F" in c[1:]:
+                return "REFUSE"
+            if "NR" in c and any(a != "NR" for a in c):
+                return "REFUSE"
+            return "RETAINED"
+        got = self.r7_run(combos)
+        mismatches = [(",".join(c), g, oracle(c)) for c, g in zip(combos, got) if g != oracle(c)]
+        self.assertEqual(mismatches, [], "script vs oracle (answers leaf..root, script, oracle)")
+
+    def test_lease_batch_receipt_root_1_adv_a1_r6_an_existing_trend_file_named_by_its_8dot3_alias_still_plans(self) -> None:
+        # adversary r6 pass 7 A3 (introduced, major): the raw-leaf check expanded an 8.3 alias with GetLongPathNameW and refused because the expanded leaf differed from the text. A valid file named by its alias
+        # is the same file (the locality helper's own GetFullPath expands it the same way), so it must still plan. Needs 8.3 names on the fixture volume; skipped where the volume has none.
+        import ctypes
+        target = self.state / "baseline-trend-longname-r6.jsonl"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("", encoding="utf-8")
+        buf = ctypes.create_unicode_buffer(1024)
+        n = ctypes.windll.kernel32.GetShortPathNameW(str(target), buf, 1024)
+        alias = Path(buf.value).name if n else ""
+        if not alias or alias == target.name:
+            self.skipTest("the fixture volume has no 8.3 alias for the trend file")
+        a = self.args("-WhatIf")
+        a[a.index("-TrendFile") + 1] = str(self.state / alias)
+        p = subprocess.run(a, capture_output=True, text=True, timeout=120, env=self.env(), stdin=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("BASELINE_PLAN", p.stdout)
+        self.assertNotIn("must name a file", p.stdout)
 
     # ---------------------------------------------------------------- the cap
     def test_total_wall_clock_cap_kills_a_chain_that_never_returns(self) -> None:

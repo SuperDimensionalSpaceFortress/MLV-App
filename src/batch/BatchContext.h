@@ -37,6 +37,10 @@ public:
     static void setMaxFrames(uint32_t frames);
     static uint32_t maxFrames();
 
+    /* RAW-LEVELS-AUTO-DETECT-1: validate-and-fix RAW levels at clip import (default on; --no-raw-levels-validate). */
+    static void setRawLevelsValidate(bool enabled);
+    static bool rawLevelsValidate();
+
     static void setCdngCodecOffset(int offset);
     static int cdngCodecOffset();
 
@@ -49,6 +53,10 @@ public:
 
     static void setRenderedVideoFfmpegExecutable(const QString &executable);
     static QString renderedVideoFfmpegExecutable();
+
+    /* DEBAYER-ADVISOR-1: --debayer-advisor-apply (rendered export only). Default false: the receipt's debayer. */
+    static void setDebayerAdvisorApply(bool apply);
+    static bool debayerAdvisorApply();
 
     /* --job <job.json>: the clip set, per-clip receipts, cut override and naming rule. */
     static void setJob(const BatchJob &job);
@@ -63,7 +71,9 @@ private:
     static bool s_verbose;
     static bool s_useDefaultReceipt;
     static bool s_resumeEnabled;
+    static bool s_debayerAdvisorApply;
     static uint32_t s_maxFrames;
+    static bool s_rawLevelsValidate;
     static int s_cdngCodecOffset;
     static BatchExportFormatRequest s_exportFormatRequest;
     static BatchRenderedVideoRenderSettings s_renderedVideoRenderSettings;

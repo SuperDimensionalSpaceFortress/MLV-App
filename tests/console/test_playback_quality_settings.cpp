@@ -246,6 +246,21 @@ TEST(PlaybackQualitySettings, ScaleFactorForMode)
     ASSERT_EQ( 4, playbackQualityScaleFactorForMode( PlaybackQualityMode::Auto,        false ) );
     ASSERT_EQ( 4, playbackQualityScaleFactorForMode( PlaybackQualityMode::Phase3Fast,  false ) );
     ASSERT_EQ( 4, playbackQualityScaleFactorForMode( PlaybackQualityMode::Phase3HQ,    false ) );
+
+    /* Non-CUDA machines default to Half (2x) for smooth 24p CPU playback. */
+    ASSERT_EQ( 4, playbackQualityScaleFactorForMode( PlaybackQualityMode::Fast,        false, false ) );
+    ASSERT_EQ( 8, playbackQualityScaleFactorForMode( PlaybackQualityMode::Fast,        true,  false ) );
+    ASSERT_EQ( 2, playbackQualityScaleFactorForMode( PlaybackQualityMode::HighQuality, false, false ) );
+    ASSERT_EQ( 2, playbackQualityScaleFactorForMode( PlaybackQualityMode::HighQuality, true,  false ) );
+    ASSERT_EQ( 2, playbackQualityScaleFactorForMode( PlaybackQualityMode::Auto,        false, false ) );
+    ASSERT_EQ( 2, playbackQualityScaleFactorForMode( PlaybackQualityMode::Phase3Fast,  false, false ) );
+    ASSERT_EQ( 2, playbackQualityScaleFactorForMode( PlaybackQualityMode::Phase3HQ,    false, false ) );
+
+    /* Resolution-aware non-CUDA seed: <= 1080p starts at Full (1x), > 1080p starts at Half (2x). */
+    ASSERT_EQ( 1, playbackQualityScaleFactorForMode( PlaybackQualityMode::HighQuality, false, false, 1920, 1080 ) );
+    ASSERT_EQ( 1, playbackQualityScaleFactorForMode( PlaybackQualityMode::HighQuality, true,  false, 1920, 1080 ) );
+    ASSERT_EQ( 2, playbackQualityScaleFactorForMode( PlaybackQualityMode::HighQuality, false, false, 1808, 2268 ) );
+    ASSERT_EQ( 2, playbackQualityScaleFactorForMode( PlaybackQualityMode::HighQuality, true,  false, 3840, 2160 ) );
 }
 
 TEST(PlaybackQualitySettings, ScaleFactorEnvAllowsEight)

@@ -6,11 +6,14 @@
  */
 
 #include "GpuDisplayWindow.h"
+#include "GpuImageUploadPolicy.h"
 #include "GpuDebayer.h"
 #include "GpuFieldTelemetry.h"
 #include "LookLabelOverlay.h"
 #include "LookLabelPolicy.h"
 #include "FullscreenControlBar.h"
+#include "PlaybackBackend.h"
+#include "PlaybackBackendPolicy.h"
 #include "PlaybackEnvFlags.h"
 #include "PlaybackRouteStagedSlotPolicy.h"
 #include "PreviewPaintTiming.h"
@@ -22,6 +25,8 @@
 #include "../../src/mlv_include.h"
 
 #include <QAbstractEventDispatcher>
+#include <QOpenGLExtraFunctions>
+#include <QOpenGLPixelTransferOptions>
 #include <QGraphicsView>
 #include <QWidget>
 #include <QGridLayout>
@@ -38,6 +43,7 @@
 #include <QtDebug>
 #include <algorithm>
 #include <atomic>
+#include <utility>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -50,7 +56,10 @@ namespace
  * race; g_activeMutex serializes the render-thread read+post against the GUI-thread
  * destructor clear so the receiver cannot be freed between the load and the post. */
 std::atomic<GpuDisplayWindow *> g_activeWindow{nullptr};
+QPointer<GpuDisplayWindow> g_installedWindow;
 QMutex g_activeMutex;
+// PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: the blur upload of a present that ended the active window, for the one read after it.
+GpuPresentSetupTiming g_lostWindowBlurUpload;
 
 // Swap-telemetry session identity: file scope, not a GpuDisplayWindow member, so it
 // survives the window being inactive when a session begins or being destroyed and
@@ -187,7 +196,8 @@ const char *GpuDisplayWindow::environmentVariableName()
 
 bool GpuDisplayWindow::isRequestedByEnvironment()
 {
-    return windowEnvFlagEnabled(qgetenv(environmentVariableName()));
+    const QByteArray flag = qgetenv(environmentVariableName());
+    return flag.isNull() ? playback_backend::openGlComputeRequested() : windowEnvFlagEnabled(flag);
 }
 
 bool GpuDisplayWindow::isActive()
@@ -531,6 +541,9 @@ bool GpuDisplayWindow::installInPreview(QGraphicsView *view)
     container->setFocusPolicy(Qt::NoFocus);
 
     QWidget *host = view->parentWidget();
+    win->m_replacedView = view;
+    win->m_containerWidget = container;
+    win->m_hostWidget = host;
     bool placed = false;
     if ( host && host->layout() )
     {
@@ -544,12 +557,18 @@ bool GpuDisplayWindow::installInPreview(QGraphicsView *view)
                 grid->removeWidget(view);   // clean swap: don't leave two items in the cell
                 container->setParent(host);
                 grid->addWidget(container, r, c, rs, cs);
+                win->m_placedInGrid = true;
+                win->m_gridRow = r;
+                win->m_gridCol = c;
+                win->m_gridRowSpan = rs;
+                win->m_gridColSpan = cs;
                 placed = true;
             }
         }
         if ( !placed )
         {
             host->layout()->replaceWidget(view, container);
+            win->m_placedInLayout = true;
             placed = true;
         }
     }
@@ -562,6 +581,7 @@ bool GpuDisplayWindow::installInPreview(QGraphicsView *view)
     view->hide();
     container->show();
 
+    g_installedWindow = win;
     g_activeWindow.store(win, std::memory_order_release);
     qInfo() << "Experimental GPU window viewport enabled via"
             << environmentVariableName()
@@ -579,6 +599,13 @@ bool GpuDisplayWindow::presentImageIfActive(const QImage &image,
 
     if ( QThread::currentThread() == win->thread() )
     {
+        if ( win->shouldFailClosedToCpuView() )
+        {
+            g_activeWindow.store(nullptr, std::memory_order_release);
+            lock.unlock();
+            win->restoreReplacedView();
+            return false;
+        }
         // Same (GUI) thread: setPresentedImage deep-copies synchronously, and the
         // destructor runs on this same thread, so there is no race here.
         win->setPresentedImage(image, displaySize, presentationSerial);
@@ -592,11 +619,253 @@ bool GpuDisplayWindow::presentImageIfActive(const QImage &image,
         // destructor from freeing `win` between this load and the queued post.
         const QImage owned = image.copy();
         QMetaObject::invokeMethod(win, [win, owned, displaySize, presentationSerial]() {
-                                      win->setPresentedImage(owned, displaySize, presentationSerial);
+                                      win->setPresentedImageInternal(owned, displaySize, presentationSerial, true);
                                   },
                                   Qt::QueuedConnection);
     }
     return true;
+}
+
+bool GpuDisplayWindow::presentRgb16IfActive(const uint16_t *imageData,
+                                            int width,
+                                            int height,
+                                            const GpuDisplayViewport::PresentationOptions &options,
+                                            const QSize &displaySize)
+{
+    QMutexLocker lock(&g_activeMutex);
+    g_lostWindowBlurUpload = GpuPresentSetupTiming();
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    if ( !win || QThread::currentThread() != win->thread() ) return false;
+    if ( win->shouldFailClosedToCpuView() )
+    {
+        g_activeWindow.store(nullptr, std::memory_order_release);
+        lock.unlock();
+        win->restoreReplacedView();
+        return false;
+    }
+    const bool ok = win->setPresentedRgb16(imageData, width, height, options, displaySize);
+    if ( !ok && win->shouldFailClosedToCpuView() )
+    {
+        g_lostWindowBlurUpload = win->m_lastBlurUploadTiming;
+        g_activeWindow.store(nullptr, std::memory_order_release);
+        lock.unlock();
+        win->restoreReplacedView();
+        return false;
+    }
+    return ok;
+}
+
+void GpuDisplayWindow::setRequireHardwareGlIfActive(bool required)
+{
+    QMutexLocker lock(&g_activeMutex);
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    if ( !win || QThread::currentThread() != win->thread() ) return;
+    win->m_requireHardwareGl = required;
+}
+
+void GpuDisplayWindow::setSuspendedForZoom(bool suspended)
+{
+    GpuDisplayWindow *win = g_installedWindow.data();
+    if ( !win || QThread::currentThread() != win->thread() ) return;
+    if ( win->m_restoredToCpuView ) return;
+    const bool wantSuspend = playback_backend::gpuWindowShouldSuspendForZoom(!suspended, win->m_restoredToCpuView);
+    if ( wantSuspend == win->m_suspendedForZoom ) return;
+    if ( wantSuspend )
+    {
+        win->m_suspendedForZoom = true;
+        {
+            QMutexLocker lock(&g_activeMutex);
+            if ( g_activeWindow.load(std::memory_order_acquire) == win )
+                g_activeWindow.store(nullptr, std::memory_order_release);
+        }
+        win->swapToReplacedView();
+    }
+    else
+    {
+        win->m_suspendedForZoom = false;
+        win->swapToGlContainer();
+        {
+            QMutexLocker lock(&g_activeMutex);
+            g_activeWindow.store(win, std::memory_order_release);
+        }
+    }
+}
+
+bool GpuDisplayWindow::shouldFailClosedToCpuView() const
+{
+    const QOpenGLContext *glContext = context();
+    return playback_backend::gpuWindowMustRestoreCpuView(
+        isExposed(),
+        glContext != nullptr && glContext->isValid(),
+        m_glInitialized,
+        m_glVersionMajor,
+        m_glVersionMinor,
+        m_isSoftwareRenderer,
+        m_programLinkFailed,
+        m_requireHardwareGl,
+        m_isCoreProfile);
+}
+
+QString GpuDisplayWindow::failClosedReason() const
+{
+    const QOpenGLContext *glContext = context();
+    if ( !glContext || !glContext->isValid() ) return QStringLiteral("OpenGL context unavailable");
+    if ( m_programLinkFailed ) return QStringLiteral("OpenGL shader failed");
+    if ( m_glInitialized && m_isCoreProfile ) return QStringLiteral("OpenGL Core Profile unsupported");
+    if ( m_glInitialized && m_isSoftwareRenderer ) return QStringLiteral("software OpenGL renderer");
+    if ( m_glInitialized && (m_glVersionMajor < 3 || (m_glVersionMajor == 3 && m_glVersionMinor < 3)) )
+        return QStringLiteral("OpenGL < 3.3");
+    return QStringLiteral("OpenGL unavailable");
+}
+
+void GpuDisplayWindow::scheduleFailClosedToCpuView()
+{
+    if ( m_restoreScheduled || m_restoredToCpuView ) return;
+    m_restoreScheduled = true;
+    // Lock-free clear: scheduleFailClosedToCpuView() can run inside paintGL() -> ensureProgram(),
+    // which may already be invoked while g_activeMutex is held (grabPresentedFramebufferIfActive /
+    // paintPendingNowIfActive). Using compare_exchange_strong avoids any re-entrant mutex deadlock.
+    GpuDisplayWindow *expected = this;
+    g_activeWindow.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel, std::memory_order_acquire);
+    QMetaObject::invokeMethod(this, [this]() {
+        restoreReplacedView();
+    }, Qt::QueuedConnection);
+}
+
+void GpuDisplayWindow::swapToReplacedView()
+{
+    if ( m_hostWidget && m_hostWidget->layout() && m_containerWidget && m_replacedView )
+    {
+        if ( m_placedInGrid )
+        {
+            if ( QGridLayout *grid = qobject_cast<QGridLayout *>(m_hostWidget->layout()) )
+            {
+                grid->removeWidget(m_containerWidget);
+                grid->addWidget(m_replacedView, m_gridRow, m_gridCol, m_gridRowSpan, m_gridColSpan);
+            }
+        }
+        else if ( m_placedInLayout )
+        {
+            QLayoutItem *oldItem = m_hostWidget->layout()->replaceWidget(m_containerWidget, m_replacedView);
+            delete oldItem;
+        }
+    }
+    if ( m_containerWidget ) m_containerWidget->hide();
+    if ( m_replacedView )
+    {
+        m_replacedView->show();
+        if ( !m_placedInGrid && !m_placedInLayout ) m_replacedView->raise();
+    }
+}
+
+void GpuDisplayWindow::swapToGlContainer()
+{
+    if ( m_hostWidget && m_hostWidget->layout() && m_containerWidget && m_replacedView )
+    {
+        if ( m_placedInGrid )
+        {
+            if ( QGridLayout *grid = qobject_cast<QGridLayout *>(m_hostWidget->layout()) )
+            {
+                grid->removeWidget(m_replacedView);
+                grid->addWidget(m_containerWidget, m_gridRow, m_gridCol, m_gridRowSpan, m_gridColSpan);
+            }
+        }
+        else if ( m_placedInLayout )
+        {
+            QLayoutItem *oldItem = m_hostWidget->layout()->replaceWidget(m_replacedView, m_containerWidget);
+            delete oldItem;
+        }
+    }
+    if ( m_replacedView ) m_replacedView->hide();
+    if ( m_containerWidget )
+    {
+        m_containerWidget->show();
+        if ( !m_placedInGrid && !m_placedInLayout ) m_containerWidget->raise();
+    }
+}
+
+void GpuDisplayWindow::restoreReplacedView()
+{
+    if ( m_restoredToCpuView ) return;
+    m_restoredToCpuView = true;
+    m_suspendedForZoom = false;
+    GpuDisplayWindow *expected = this;
+    g_activeWindow.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel, std::memory_order_acquire);
+    const QString reason = failClosedReason();
+    qWarning().nospace()
+        << "gpu_window failing closed to CPU QGraphicsView (reason=\"" << reason << "\""
+        << ", exposed=" << isExposed()
+        << ", context_valid=" << (context() != nullptr && context()->isValid())
+        << ", gl_initialized=" << m_glInitialized
+        << ", gl=" << m_glVersionMajor << "." << m_glVersionMinor
+        << ", software_renderer=" << m_isSoftwareRenderer
+        << ", renderer=" << m_rendererDescription
+        << ", program_link_failed=" << m_programLinkFailed
+        << ", require_hardware_gl=" << m_requireHardwareGl << ").";
+
+    swapToReplacedView();
+    emit cpuViewRestored(reason);
+}
+
+bool GpuDisplayWindow::supportsPreviewProcessingShaderIfActive()
+{
+    QMutexLocker lock(&g_activeMutex);
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    if ( !win || QThread::currentThread() != win->thread() || !win->m_glInitialized ) return false;
+    return !win->m_previewProcessingShaderRefused
+        && playback_backend::openGlDisplayShaderEligible(
+            win->m_glVersionMajor,
+            win->m_glVersionMinor,
+            win->m_isSoftwareRenderer,
+            llrpGpuCudaSuppressed() != 0,
+            true,
+            win->m_isCoreProfile);
+}
+
+bool GpuDisplayWindow::previewProcessingShaderRefusedIfActive()
+{
+    QMutexLocker lock(&g_activeMutex);
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    if ( !win || QThread::currentThread() != win->thread() || !win->m_glInitialized ) return false;
+    return win->m_previewProcessingShaderRefused
+        || !playback_backend::openGlDisplayShaderEligible(
+            win->m_glVersionMajor,
+            win->m_glVersionMinor,
+            win->m_isSoftwareRenderer,
+            llrpGpuCudaSuppressed() != 0,
+            true);
+}
+
+bool GpuDisplayWindow::refuseComputeAfterFailedPresent()
+{
+    QMutexLocker lock(&g_activeMutex);
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    if (!win || QThread::currentThread() != win->thread() || win->m_glComputeRedrawRequested) return false;
+    win->m_glComputeRedrawRequested = true;
+    win->m_supportsGl43Compute = false;
+    return true;
+}
+
+bool GpuDisplayWindow::supportsGl43ComputeIfActive()
+{
+    if (!playback_backend::openGlComputeRequested()) return false;
+    QMutexLocker lock(&g_activeMutex);
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    if ( !win || QThread::currentThread() != win->thread() || !win->m_glInitialized.load(std::memory_order_acquire) ) return false;
+    return playback_backend::useOpenGlCompute(
+        playback_backend::openGlComputeRequested(), win->m_supportsGl43Compute.load(std::memory_order_acquire),
+        win->m_gl43ComputeShaderFailed.load(std::memory_order_acquire), llrpGpuCudaSuppressed() != 0 );
+}
+
+bool GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread()
+{
+    if (!playback_backend::openGlComputeRequested()) return false;
+    QMutexLocker lock(&g_activeMutex);
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    if ( !win || !win->m_glInitialized.load(std::memory_order_acquire) ) return false;
+    return playback_backend::useOpenGlCompute(
+        playback_backend::openGlComputeRequested(), win->m_supportsGl43Compute.load(std::memory_order_acquire),
+        win->m_gl43ComputeShaderFailed.load(std::memory_order_acquire), llrpGpuCudaSuppressed() != 0 );
 }
 
 bool GpuDisplayWindow::clearIfActive()
@@ -610,6 +879,43 @@ bool GpuDisplayWindow::clearIfActive()
     else
         QMetaObject::invokeMethod(win, [win]() { win->clearPresented(); }, Qt::QueuedConnection);
     return true;
+}
+
+bool GpuDisplayWindow::presentAmazePostWbTextureIfActive(
+    const float *rawFrame,
+    int width,
+    int height,
+    int blackLevel,
+    const double wbMultipliers[3],
+    const GpuDisplayViewport::PresentationOptions &options,
+    const QSize &displaySize,
+    QString *reason,
+    QString *rendererDescription,
+    GpuAmazeDebayerBackendTiming *timing)
+{
+    QMutexLocker lock(&g_activeMutex);
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    if ( !win )
+    {
+        if ( reason ) *reason = QStringLiteral("GPU window AMaZE texture-present requires an active GPU display window");
+        return false;
+    }
+    if ( QThread::currentThread() != win->thread() )
+    {
+        if ( reason ) *reason = QStringLiteral("GPU window AMaZE texture-present must run on the GUI thread");
+        return false;
+    }
+    return win->setPresentedAmazePostWbTexture(
+        rawFrame,
+        width,
+        height,
+        blackLevel,
+        wbMultipliers,
+        options,
+        displaySize,
+        reason,
+        rendererDescription,
+        timing);
 }
 
 bool GpuDisplayWindow::presentGpuPlaybackReconAmazePostWbTextureIfActive(
@@ -874,6 +1180,14 @@ bool GpuDisplayWindow::prewarmPlaybackReconRoute(int texWidth, int texHeight, QS
         if ( summary ) *summary = QStringLiteral("ok=0 reason=invalid_size");
         return false;
     }
+    const bool useGl43Compute = playback_backend::useOpenGlCompute(
+        playback_backend::openGlComputeRequested(), m_supportsGl43Compute,
+        m_gl43ComputeShaderFailed, llrpGpuCudaSuppressed() != 0 );
+    if ( playback_backend::openGlComputeRequested() && !useGl43Compute )
+    {
+        if ( summary ) *summary = QStringLiteral("ok=0 reason=gl_compute_unavailable");
+        return false;
+    }
     // r2 row d: the warm's last step unregisters the CUDA-GL cache, which holds ONE input/output pair: the live slot.
     // A window already presenting the recon route at this size is warm, and its slot is kept: no warm at all. Any
     // other slot (another size, or none) is dropped by the first Play-present's texture re-allocation anyway
@@ -909,30 +1223,71 @@ bool GpuDisplayWindow::prewarmPlaybackReconRoute(int texWidth, int texHeight, QS
     warmInput->setSize(texWidth, texHeight);
     warmInput->setMipLevels(1);
     warmInput->allocateStorage(QOpenGLTexture::Red, QOpenGLTexture::UInt16);
+    if (useGl43Compute)
+        warmInput->setMinMagFilters(QOpenGLTexture::Nearest, QOpenGLTexture::Nearest);
     QOpenGLTexture *warmOutput = new QOpenGLTexture(QOpenGLTexture::Target2D);
     warmOutput->setFormat(QOpenGLTexture::RGBA16_UNorm);
     warmOutput->setSize(texWidth, texHeight);
     warmOutput->setMipLevels(1);
     warmOutput->allocateStorage(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16);
+    if (useGl43Compute)
+        warmOutput->setMinMagFilters(QOpenGLTexture::Nearest, QOpenGLTexture::Nearest);
     const double allocMs = nowMs() - allocStartMs;
 
     const double amazeStartMs = nowMs();
     const double unityWb[3] = { 1.0, 1.0, 1.0 };
     QString amazeReason;
-    // PLAYBACK-STARTUP-WAIT-S1-FIRST-AMAZE-AT-PLAY-1 Row 0: this AMaZE run is probed (SM MHz, device time)
-    gpuAmazeDebayerArmProbe(1);
     GpuAmazeDebayerBackendTiming amazeTiming;
-    const bool amazeOk =
-        gpuAmazeDebayerRenderPostWbGlTextureFromR16GlTexture(warmInput->textureId(),
-                                                             warmOutput->textureId(),
-                                                             texWidth,
-                                                             texHeight,
-                                                             0,
-                                                             unityWb,
-                                                             &amazeReason,
-                                                             nullptr,
-                                                             &amazeTiming);
-    gpuAmazeDebayerArmProbe(0);
+    bool amazeOk = false;
+    if ( useGl43Compute )
+    {
+        QString reconWarmReason;
+        const bool reconProgramsOk = !llrpGpuCudaSuppressed()
+            && m_glComputeRecon.ensurePrograms(m_glComputeContext, &reconWarmReason);
+        if ( !reconProgramsOk && m_glComputeRecon.shaderFailed() )
+        {
+            m_gl43ComputeShaderFailed = true;
+            m_supportsGl43Compute = false;
+
+            amazeReason = reconWarmReason;
+        }
+        else if ( reconProgramsOk )
+        {
+            amazeOk = m_glComputeAmaze.renderPostWbGlTextureFromR16GlTexture(
+                m_glComputeContext,
+                warmInput->textureId(),
+                warmOutput->textureId(),
+                texWidth,
+                texHeight,
+                0,
+                unityWb,
+                &amazeReason,
+                nullptr,
+                &amazeTiming);
+            if ( !amazeOk && m_glComputeAmaze.shaderFailed() )
+            {
+                m_gl43ComputeShaderFailed = true;
+                m_supportsGl43Compute = false;
+
+            }
+        }
+    }
+    else
+    {
+        // PLAYBACK-STARTUP-WAIT-S1-FIRST-AMAZE-AT-PLAY-1 Row 0: this AMaZE run is probed (SM MHz, device time)
+        gpuAmazeDebayerArmProbe(1);
+        amazeOk =
+            gpuAmazeDebayerRenderPostWbGlTextureFromR16GlTexture(warmInput->textureId(),
+                                                                 warmOutput->textureId(),
+                                                                 texWidth,
+                                                                 texHeight,
+                                                                 0,
+                                                                 unityWb,
+                                                                 &amazeReason,
+                                                                 nullptr,
+                                                                 &amazeTiming);
+        gpuAmazeDebayerArmProbe(0);
+    }
     const double amazeMs = nowMs() - amazeStartMs;
 
     const bool staged = amazeOk && playbackRoutePrewarmStageEnabled();
@@ -950,10 +1305,13 @@ bool GpuDisplayWindow::prewarmPlaybackReconRoute(int texWidth, int texHeight, QS
     }
     else
     {
-        // unregister the temporaries from CUDA before their GL names are freed
-        gpuAmazeDebayerResetR16TextureBackendResources();
-        delete warmInput;
-        delete warmOutput;
+        if ( !gpuAmazeDebayerInlineDrainBroken() )
+        {
+            // unregister the temporaries from CUDA before their GL names are freed
+            gpuAmazeDebayerResetR16TextureBackendResources();
+            delete warmInput;
+            delete warmOutput;
+        }
     }
     if ( needsCurrent ) doneCurrent();
 
@@ -985,6 +1343,13 @@ GpuPresentSetupTiming GpuDisplayWindow::lastPresentSetupTimingIfActive()
     QMutexLocker lock(&g_activeMutex);
     GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
     return win ? win->lastPresentSetupTiming() : GpuPresentSetupTiming();
+}
+
+GpuPresentSetupTiming GpuDisplayWindow::lastBlurUploadTimingIfActive()
+{
+    QMutexLocker lock(&g_activeMutex);
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    return win ? win->m_lastBlurUploadTiming : std::exchange(g_lostWindowBlurUpload, GpuPresentSetupTiming());
 }
 
 GpuPresentTailTiming GpuDisplayWindow::lastPresentTailTimingIfActive()
@@ -1051,6 +1416,13 @@ GpuDisplayWindow::GpuDisplayWindow(QWindow *parent)
     , m_loggedSetGpuTexture(false)
 {
     QSurfaceFormat fmt = format();
+#ifndef Q_OS_MACOS
+    if (playback_backend::openGlComputeRequested())
+        fmt.setVersion(4, 3);
+    else
+        fmt.setVersion(3, 3);
+    fmt.setProfile(QSurfaceFormat::CompatibilityProfile);
+#endif
     fmt.setSwapInterval(playbackSwapInterval());
     setFormat(fmt);
     m_tailClock.start();
@@ -1108,12 +1480,16 @@ void GpuDisplayWindow::noteQtPaintSwap()
 
 GpuDisplayWindow::~GpuDisplayWindow()
 {
+    if (context())
+        disconnect(context(), &QOpenGLContext::aboutToBeDestroyed, this, &GpuDisplayWindow::cleanupGLResources);
     {
         // Clear the active handle under the same lock the present path uses, so a
         // render-thread present cannot post to this window after it is cleared/freed.
         QMutexLocker lock(&g_activeMutex);
         if ( g_activeWindow.load(std::memory_order_acquire) == this )
             g_activeWindow.store(nullptr, std::memory_order_release);
+        if ( g_installedWindow.data() == this )
+            g_installedWindow.clear();
     }
     // PLAYBACK-STARTUP-WAIT-S1-FIRST-AMAZE-AT-PLAY-1 Row K: a Play-start clock kick ends with the window it was
     // started for (it holds no GL resource; this only raises its stop flag, with no CUDA call)
@@ -1128,9 +1504,26 @@ GpuDisplayWindow::~GpuDisplayWindow()
     }
 }
 
+bool GpuDisplayWindow::supportsDirectRgb8Upload(const QImage &image)
+{
+    return !image.isNull()
+        && image.format() == QImage::Format_RGB888
+        && image.width() > 0
+        && image.height() > 0
+        && gpu_image_upload::directRgb888UnpackAlignment(image.width(), image.bytesPerLine()) != 0;
+}
+
 void GpuDisplayWindow::setPresentedImage(const QImage &image,
                                          const QSize &displaySize,
                                          quint64 presentationSerial)
+{
+    setPresentedImageInternal(image, displaySize, presentationSerial, false);
+}
+
+void GpuDisplayWindow::setPresentedImageInternal(const QImage &image,
+                                                 const QSize &displaySize,
+                                                 quint64 presentationSerial,
+                                                 bool alreadyOwned)
 {
     if ( swapTelemetryEnabled() ) noteSupersededBeforePaint(presentationSerial);
     const QSize previousDisplaySize(m_pendingDisplayWidth,
@@ -1138,12 +1531,23 @@ void GpuDisplayWindow::setPresentedImage(const QImage &image,
     const QSize previousImageSize = m_pendingImage.size();
     const QSize previousTextureSize(m_pendingTextureWidth,
                                     m_pendingTextureHeight);
-    m_pendingImage = image.format() == QImage::Format_RGBA8888
-        ? image.copy()
-        : image.convertToFormat(QImage::Format_RGBA8888);
+    const int rgbAlignment = supportsDirectRgb8Upload(image)
+        ? gpu_image_upload::directRgb888UnpackAlignment(image.width(), image.bytesPerLine())
+        : 0;
+    const bool keepFormat = ( image.format() == QImage::Format_RGBA8888 ) || ( rgbAlignment != 0 );
+    if ( keepFormat )
+    {
+        m_pendingImage = alreadyOwned ? image : image.copy();
+    }
+    else
+    {
+        m_pendingImage = image.convertToFormat(QImage::Format_RGBA8888);
+    }
+    const bool explicitDisplaySize = displaySize.width() > 0 && displaySize.height() > 0;
     QSize effectiveDisplaySize =
         effectiveDisplaySizeForImage(m_pendingImage.size(), displaySize);
-    if ( effectiveDisplaySize == m_pendingImage.size()
+    if ( !explicitDisplaySize
+      && effectiveDisplaySize == m_pendingImage.size()
       && previousDisplaySize.width() > 0
       && previousDisplaySize.height() > 0
       && previousDisplaySize != effectiveDisplaySize
@@ -1182,6 +1586,7 @@ void GpuDisplayWindow::clearPresented()
     m_pendingDisplayHeight = 0;
     m_gpuReconSourceTextureCurrent = false;
     m_pendingTextureFromGpuRecon = false;
+    m_textureUsesPreviewProcessingShader = false;
     m_texturePresentationActive = false;
     m_textureDirty = true;
     m_pendingPresentationSerial = 0;
@@ -1190,6 +1595,377 @@ void GpuDisplayWindow::clearPresented()
     m_presentedSerialValid = false;
     m_composedPaint.reset();   // r30
     update();
+}
+
+bool GpuDisplayWindow::setPresentedRgb16(const uint16_t *imageData,
+                                         int width,
+                                         int height,
+                                         const GpuDisplayViewport::PresentationOptions &options,
+                                         const QSize &displaySize)
+{
+    m_lastBlurUploadTiming = GpuPresentSetupTiming();
+    if ( !imageData || width <= 0 || height <= 0 ) return false;
+    QOpenGLContext *glContext = context();
+    if ( !glContext || !isValid() || !isExposed() ) return false;
+
+    const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
+    if ( needsCurrent )
+    {
+        makeCurrent();
+        if ( QOpenGLContext::currentContext() != glContext )
+        {
+            return false;
+        }
+    }
+    const bool madeCurrent = needsCurrent;
+
+    if ( !m_glInitialized )
+    {
+        const GLubyte *currentRenderer = glGetString(GL_RENDERER);
+        m_rendererDescription = currentRenderer
+            ? QString::fromLatin1(reinterpret_cast<const char *>(currentRenderer))
+            : QStringLiteral("unknown");
+        const QSurfaceFormat currentFormat = glContext->format();
+        m_glVersionMajor = currentFormat.majorVersion();
+        m_glVersionMinor = currentFormat.minorVersion();
+        m_isSoftwareRenderer = gpuPreviewProcessingRendererIsSoftware(m_rendererDescription);
+        m_isCoreProfile = (currentFormat.profile() == QSurfaceFormat::CoreProfile);
+        m_glInitialized = true;
+    }
+
+    ensurePreviewProcessingProgram();
+    const char *shaderRefusal = playback_backend::openGlDisplayShaderRefusalReason(
+        m_glVersionMajor,
+        m_glVersionMinor,
+        m_isSoftwareRenderer,
+        llrpGpuCudaSuppressed() != 0,
+        m_previewProcessingProgram != nullptr,
+        m_isCoreProfile);
+    if ( shaderRefusal[0] != '\0' )
+    {
+        m_previewProcessingShaderRefused = true;
+        if ( !m_loggedPreviewProcessingRefusal )
+        {
+            qWarning().nospace()
+                << "gpu_window OpenGL display shader refused (reason=" << shaderRefusal
+                << ", renderer=" << m_rendererDescription
+                << ", gl=" << m_glVersionMajor << "." << m_glVersionMinor
+                << ") - falling back to CPU presentation.";
+            m_loggedPreviewProcessingRefusal = true;
+        }
+        if ( madeCurrent ) doneCurrent();
+        return false;
+    }
+    m_previewProcessingShaderRefused = false;
+
+    if ( !options.previewProcessing.enabled )
+    {
+        gpuPreviewProcessingMarkShadowsHighlightsBlurStale(&m_lutSet);
+        if ( madeCurrent ) doneCurrent();
+        return false;
+    }
+    if ( !gpuPreviewProcessingDisplayShaderRefusedStages(options.previewProcessing).isEmpty() )
+    {
+        if ( madeCurrent ) doneCurrent();
+        return false;
+    }
+    gpuPreviewProcessingUpdateLutTextureSet(m_lutSet, options.previewProcessing);
+    if ( !gpuPreviewProcessingLutTextureSetReady(m_lutSet, options.previewProcessing) )
+    {
+        if ( madeCurrent ) doneCurrent();
+        return false;
+    }
+    if ( options.previewProcessing.applyShadowsHighlights )
+    {
+        if ( !options.previewProcessing.shadowsHighlightsFrameStateReady
+          || !gpuPreviewProcessingUpdateShadowsHighlightsBlurTexture(
+                 m_lutSet, options.previewProcessing, width, height, &m_lastBlurUploadTiming) )
+        {
+            gpuPreviewProcessingMarkShadowsHighlightsBlurStale(&m_lutSet);
+            if ( madeCurrent ) doneCurrent();
+            return false;
+        }
+    }
+    else
+    {
+        gpuPreviewProcessingMarkShadowsHighlightsBlurStale(&m_lutSet);
+    }
+
+    const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
+    m_rgb16UploadScratch.resize(pixelCount * 4u);
+    uint16_t *rgba = m_rgb16UploadScratch.data();
+    const ptrdiff_t nPixels = static_cast<ptrdiff_t>(pixelCount);
+    #pragma omp parallel for if(nPixels >= 65536)
+    for ( ptrdiff_t i = 0; i < nPixels; ++i )
+    {
+        rgba[i * 4 + 0] = imageData[i * 3 + 0];
+        rgba[i * 4 + 1] = imageData[i * 3 + 1];
+        rgba[i * 4 + 2] = imageData[i * 3 + 2];
+        rgba[i * 4 + 3] = 65535u;
+    }
+
+    while ( glGetError() != GL_NO_ERROR ) {}
+
+    if ( m_textureFromGpuRecon
+      || !m_texture
+      || m_texture->width() != width
+      || m_texture->height() != height
+      || m_texture->format() != QOpenGLTexture::RGBA16_UNorm )
+    {
+        destroyTexture();
+        m_texture = new QOpenGLTexture(QOpenGLTexture::Target2D);
+        m_texture->setFormat(QOpenGLTexture::RGBA16_UNorm);
+        m_texture->setSize(width, height);
+        m_texture->setMipLevels(1);
+        m_texture->allocateStorage(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16);
+        m_texture->setWrapMode(QOpenGLTexture::ClampToEdge);
+    }
+    if ( !m_texture || !m_texture->isCreated() || m_texture->textureId() == 0 )
+    {
+        destroyTexture();
+        m_previewProcessingShaderRefused = true;
+        if ( !m_loggedPreviewProcessingRefusal )
+        {
+            qWarning() << "gpu_window OpenGL RGB16 texture allocation failed - falling back to CPU presentation.";
+            m_loggedPreviewProcessingRefusal = true;
+        }
+        if ( madeCurrent ) doneCurrent();
+        return false;
+    }
+    m_texture->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16, rgba);
+    applySamplingMode(options.samplingMode);
+    const GLenum uploadError = glGetError();
+    if ( uploadError != GL_NO_ERROR )
+    {
+        destroyTexture();
+        m_previewProcessingShaderRefused = true;
+        if ( !m_loggedPreviewProcessingRefusal )
+        {
+            qWarning().nospace()
+                << "gpu_window OpenGL RGB16 texture upload failed (glError=0x"
+                << QString::number(static_cast<unsigned int>(uploadError), 16)
+                << ") - falling back to CPU presentation.";
+            m_loggedPreviewProcessingRefusal = true;
+        }
+        if ( madeCurrent ) doneCurrent();
+        return false;
+    }
+
+    if ( swapTelemetryEnabled() ) noteSupersededBeforePaint(options.presentationSerial);
+    m_pendingImage = QImage();
+    m_pendingTextureWidth = width;
+    m_pendingTextureHeight = height;
+    const QSize effectiveDisplaySize =
+        effectiveDisplaySizeForImage(QSize(width, height), displaySize);
+    m_pendingDisplayWidth = effectiveDisplaySize.width();
+    m_pendingDisplayHeight = effectiveDisplaySize.height();
+    m_gpuReconSourceTextureCurrent = false;
+    m_pendingTextureFromGpuRecon = false;
+    m_textureFromGpuRecon = false;
+    m_textureUsesPreviewProcessingShader = true;
+    m_textureDirty = false;
+    m_texturePresentationActive = false;
+    m_reconPresentationOptions = options;
+    m_pendingPresentationSerial = options.presentationSerial;
+    m_pendingPresentationSerialValid = options.presentationSerial != 0;
+
+    if ( madeCurrent ) doneCurrent();
+    update();
+    return true;
+}
+
+bool GpuDisplayWindow::setPresentedAmazePostWbTexture(
+    const float *rawFrame,
+    int width,
+    int height,
+    int blackLevel,
+    const double wbMultipliers[3],
+    const GpuDisplayViewport::PresentationOptions &options,
+    const QSize &displaySize,
+    QString *reason,
+    QString *rendererDescription,
+    GpuAmazeDebayerBackendTiming *timing)
+{
+    QElapsedTimer wallTimer;
+    wallTimer.start();
+    auto elapsedMs = [&wallTimer]() -> double
+    {
+        return static_cast<double>(wallTimer.nsecsElapsed()) / 1000000.0;
+    };
+    m_lastPresentTailTiming = GpuPresentTailTiming();
+    m_lastBlurUploadTiming = GpuPresentSetupTiming();
+    auto fail = [&](const QString &why) -> bool
+    {
+        if ( reason ) *reason = why;
+        m_gpuReconSourceTextureCurrent = false;
+        m_pendingTextureFromGpuRecon = false;
+        m_texturePresentationActive = false;
+        if ( swapTelemetryEnabled() ) noteRefusedAtSubmit(options.presentationSerial);
+        return false;
+    };
+
+    if ( !rawFrame || width <= 0 || height <= 0 || !wbMultipliers )
+    {
+        return fail(QStringLiteral("GPU window AMaZE texture-present input is invalid"));
+    }
+
+    const GpuPreviewProcessingConfig &previewProcessing = options.previewProcessing;
+    const bool previewProcessingOptionsUsable =
+        previewProcessing.enabled
+        && previewProcessing.levelsLut.size() >= static_cast<int>(65536u * sizeof(uint16_t))
+        && previewProcessing.matrixLutR.size() >= static_cast<int>(65536u * sizeof(uint16_t))
+        && previewProcessing.matrixLutG.size() >= static_cast<int>(65536u * sizeof(uint16_t))
+        && previewProcessing.matrixLutB.size() >= static_cast<int>(65536u * sizeof(uint16_t))
+        && previewProcessing.gammaLut.size() >= static_cast<int>(65536u * sizeof(uint16_t));
+    if ( !previewProcessingOptionsUsable )
+    {
+        return fail(QStringLiteral(
+            "GPU window AMaZE texture-present refused: preview-processing options/LUTs "
+            "are not ready for a linear post-WB-undo texture"));
+    }
+
+    QOpenGLContext *glContext = context();
+    if ( !glContext )
+    {
+        return fail(QStringLiteral("GPU window AMaZE texture-present requires an initialized OpenGL context"));
+    }
+
+    const bool useGl43Compute = playback_backend::useOpenGlCompute(
+        playback_backend::openGlComputeRequested(), m_supportsGl43Compute,
+        m_gl43ComputeShaderFailed, llrpGpuCudaSuppressed() != 0 );
+    if ( playback_backend::openGlComputeRequested() && !useGl43Compute )
+        return fail(QStringLiteral("OpenGL compute AMaZE unavailable"));
+    const bool needsCurrent = QOpenGLContext::currentContext() != glContext;
+    const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
+
+    ensurePreviewProcessingProgram();
+    if ( !m_previewProcessingProgram )
+    {
+        if ( madeCurrent ) doneCurrent();
+        return fail(QStringLiteral("GPU window AMaZE texture-present shader setup failed"));
+    }
+
+    gpuPreviewProcessingUpdateLutTextureSet(m_lutSet, previewProcessing);
+    if ( !gpuPreviewProcessingLutTextureSetReady(m_lutSet, previewProcessing) )
+    {
+        if ( madeCurrent ) doneCurrent();
+        return fail(QStringLiteral(
+            "GPU window AMaZE texture-present refused: LUT texture upload failed"));
+    }
+    gpuPreviewProcessingUpdateShadowsHighlightsBlurTexture(
+        m_lutSet, previewProcessing, width, height, &m_lastBlurUploadTiming);
+
+    if ( m_textureFromGpuRecon
+      || !m_texture
+      || m_texture->width() != width
+      || m_texture->height() != height
+      || m_texture->format() != QOpenGLTexture::RGBA16_UNorm )
+    {
+        destroyTexture();
+        m_texture = new QOpenGLTexture(QOpenGLTexture::Target2D);
+        m_texture->setFormat(QOpenGLTexture::RGBA16_UNorm);
+        m_texture->setSize(width, height);
+        m_texture->setMipLevels(1);
+        m_texture->allocateStorage(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16);
+        m_texture->setWrapMode(QOpenGLTexture::ClampToEdge);
+    }
+    if ( !m_texture || !m_texture->isCreated() || m_texture->textureId() == 0 )
+    {
+        destroyTexture();
+        if ( madeCurrent ) doneCurrent();
+        return fail(QStringLiteral("GPU window AMaZE RGBA16 texture allocation failed"));
+    }
+    applySamplingMode(options.samplingMode);
+
+    bool ok = false;
+    if ( useGl43Compute )
+    {
+        ok = m_glComputeAmaze.renderPostWbGlTexture(
+            m_glComputeContext,
+            rawFrame,
+            m_texture->textureId(),
+            width,
+            height,
+            blackLevel,
+            wbMultipliers,
+            reason,
+            rendererDescription,
+            timing);
+        if ( !ok && m_glComputeAmaze.shaderFailed() )
+        {
+            m_gl43ComputeShaderFailed = true;
+            m_supportsGl43Compute = false;
+
+            qWarning() << "GL 4.3 compute AMaZE shader compilation failed; failing closed to CPU:"
+                       << (reason ? *reason : m_glComputeAmaze.lastError());
+        }
+    }
+    else
+    {
+        ok = gpuAmazeDebayerRenderPostWbGlTexture(
+            rawFrame,
+            m_texture->textureId(),
+            width,
+            height,
+            blackLevel,
+            wbMultipliers,
+            reason,
+            rendererDescription,
+            timing);
+    }
+    if ( !ok )
+    {
+        destroyTexture();
+        if ( madeCurrent ) doneCurrent();
+        m_gpuReconSourceTextureCurrent = false;
+        m_pendingTextureFromGpuRecon = false;
+        m_texturePresentationActive = false;
+        if ( swapTelemetryEnabled() ) noteRefusedAtSubmit(options.presentationSerial);
+        return false;
+    }
+
+    if ( swapTelemetryEnabled() ) noteSupersededBeforePaint(options.presentationSerial);
+    m_pendingImage = QImage();
+    m_pendingTextureWidth = width;
+    m_pendingTextureHeight = height;
+    const QSize effectiveDisplaySize =
+        effectiveDisplaySizeForImage(QSize(width, height), displaySize);
+    m_pendingDisplayWidth = effectiveDisplaySize.width();
+    m_pendingDisplayHeight = effectiveDisplaySize.height();
+    m_gpuReconSourceTextureCurrent = false;
+    m_pendingTextureFromGpuRecon = false;
+    m_textureFromGpuRecon = false;
+    m_textureUsesPreviewProcessingShader = true;
+    m_textureDirty = false;
+    m_texturePresentationActive = false;
+    m_reconPresentationOptions = options;
+    m_pendingPresentationSerial = options.presentationSerial;
+    m_pendingPresentationSerialValid = options.presentationSerial != 0;
+
+    bool paintedSynchronously = false;
+    if ( paintPerSubmitEnabled() && isExposed() && isValid() )
+    {
+        const double postPaintStartMs = elapsedMs();
+        paintGL();
+        const double swapCallStartMs = elapsedMs();
+        glContext->swapBuffers(this);
+        m_lastPresentTailTiming.swap_return_stage_time = mlv_stage_timing_now();
+        const double swapCallMs = elapsedMs() - swapCallStartMs;
+        const qint64 tailSwapReturnNs = m_tailClock.nsecsElapsed();
+        m_tailWindow.open(tailSwapReturnNs, swapCallStartMs - postPaintStartMs, swapCallMs);
+        m_lastPresentTailTiming.painted = true;
+        m_lastPresentTailTiming.post_paint_ms = m_tailWindow.prevPaintMs;
+        m_lastPresentTailTiming.post_swap_ms = swapCallMs;
+        if ( swapTelemetryEnabled() )
+        {
+            noteSwapCall(swapCallMs);
+            noteRealSwap();
+        }
+        paintedSynchronously = true;
+    }
+    if ( madeCurrent ) doneCurrent();
+    if ( !paintedSynchronously ) update();
+    return true;
 }
 
 bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
@@ -1266,6 +2042,8 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
     const bool reducedTexture =
         playbackReconTextureIsReducedForDisplaySize(texWidth, texHeight, displayWidth, displayHeight);
     const bool reducedHnyquist = playbackReducedHnyquistWanted(reducedTexture);
+    if ( reducedHnyquist && playback_backend::openGlComputeRequested() )
+        return fail(QStringLiteral("OpenGL compute does not support reduced horizontal Nyquist"));
     if ( playbackReducedHnyquistPresentRefused(
              reducedTexture, !reducedHnyquist || gpuAmazeDebayerReducedHnyquistAvailable()) )
     {
@@ -1289,6 +2067,11 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
             state->frame_id );
     const size_t expectedWords =
         static_cast<size_t>(texWidth) * static_cast<size_t>(texHeight);
+    const bool useGl43ComputeRecon = !retainedDeviceValid && playback_backend::useOpenGlCompute(
+        playback_backend::openGlComputeRequested(), m_supportsGl43Compute,
+        m_gl43ComputeShaderFailed, llrpGpuCudaSuppressed() != 0 );
+    if ( playback_backend::openGlComputeRequested() && !useGl43ComputeRecon )
+        return fail(QStringLiteral("OpenGL compute reconstruction unavailable for this input"));
     if ( !rawInputBayer14 && !retainedDeviceValid )
     {
         return fail(QStringLiteral("GPU window playback recon texture-present input is invalid"));
@@ -1298,6 +2081,10 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
         return fail(QStringLiteral("GPU window playback recon texture-present Bayer input is incomplete"));
     }
     if ( handoffMode ) handoffMode->clear();
+    if ( gpuAmazeDebayerInlineDrainBroken() )
+    {
+        return fail(QStringLiteral("GPU window playback recon AMaZE inline drain quarantine active; falling back to CPU"));
+    }
 
     QElapsedTimer wallTimer;
     wallTimer.start();
@@ -1419,6 +2206,9 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
             m_texture->allocateStorage(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16);
             m_texture->setWrapMode(QOpenGLTexture::ClampToEdge);
             gpuPresentEventNoteTextureRealloc("window_rgba16_texture_realloc", texWidth, texHeight);
+            // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r5: a fresh allocation (never startup; an adopted pair is not one).
+            // r5 iteration 1 (r5 adversary pass 11 A1): a GL name plus Qt's storage request (GpuPreviewProcessing.h).
+            if ( m_texture->isCreated() && m_texture->isStorageAllocated() ) setupTiming.texture_allocated = true;
         }
     }
     else if ( stagedSlot == playback_route_staged_slot::Decision::Discard )
@@ -1439,8 +2229,15 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
         m_gpuReconSourceTexture->setSize(texWidth, texHeight);
         m_gpuReconSourceTexture->setMipLevels(1);
         m_gpuReconSourceTexture->allocateStorage(QOpenGLTexture::Red, QOpenGLTexture::UInt16);
+        // This single-level image is never sampled by the display shader. Its
+        // default mipmapped minifier fails the compute input completeness check.
+        if (useGl43ComputeRecon)
+            m_gpuReconSourceTexture->setMinMagFilters(QOpenGLTexture::Nearest, QOpenGLTexture::Nearest);
         m_gpuReconSourceTexture->setWrapMode(QOpenGLTexture::ClampToEdge);
         gpuPresentEventNoteTextureRealloc("window_r16_texture_realloc", texWidth, texHeight);
+        // r5: a fresh R16 source allocation (iteration 1, pass 11 A1: a GL name plus Qt's storage request)
+        if ( m_gpuReconSourceTexture->isCreated() && m_gpuReconSourceTexture->isStorageAllocated() )
+            setupTiming.texture_allocated = true;
     }
     m_gpuReconSourceTextureCurrent = false;
     const double samplingStartMs = elapsedMs();
@@ -1460,12 +2257,71 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
     bool reconOk = false;
     bool amazeOk = false;
     bool sourceTextureCurrent = false;
+    bool directAmazeDrainBroken = false;
     // R2: until the direct device branch decides, no reuse (the r16 bridge and a failed direct recon never reuse)
     setupTiming.warm_output_reuse = "skip";
     setupTiming.reuse_reason = !stagedAdopted ? "not_adopted" : ( warmKey.valid ? "no_device_input" : "no_warm_key" );
     // R4: the device input of a reused frame, for the identity check after the swap (identity legs only)
     const uint16_t *reusedDeviceBayer16 = nullptr;
 
+    if ( useGl43ComputeRecon )
+    {
+        setupTiming.amaze_route = "gl_compute";
+        QString glReconReason;
+        const double reconStartMs = elapsedMs();
+        reconOk = m_glComputeRecon.runToR16GlTexture(
+            m_glComputeContext,
+            rawInputBayer14,
+            expectedWords,
+            state,
+            m_gpuReconSourceTexture->textureId(),
+            &reconTiming,
+            &glReconReason);
+        reconWallMs = elapsedMs() - reconStartMs;
+        if ( !reconOk && m_glComputeRecon.shaderFailed() )
+        {
+            m_gl43ComputeShaderFailed = true;
+            m_supportsGl43Compute = false;
+
+            qWarning() << "GL 4.3 compute Dual-ISO recon shader compilation failed; failing closed to CPU:"
+                       << glReconReason;
+        }
+        if ( reconOk )
+        {
+            rc = 0;
+            const double amazeStartMs = elapsedMs();
+            amazeOk = m_glComputeAmaze.renderPostWbGlTextureFromR16GlTexture(
+                m_glComputeContext,
+                m_gpuReconSourceTexture->textureId(),
+                m_texture->textureId(),
+                texWidth,
+                texHeight,
+                blackLevel,
+                wbMultipliers,
+                &amazeReason,
+                &amazeRenderer,
+                &amazeTiming);
+            amazeWallMs = elapsedMs() - amazeStartMs;
+            if ( !amazeOk && m_glComputeAmaze.shaderFailed() )
+            {
+                m_gl43ComputeShaderFailed = true;
+                m_supportsGl43Compute = false;
+
+                qWarning() << "GL 4.3 compute AMaZE shader compilation failed; failing closed to CPU:"
+                           << amazeReason;
+            }
+            if ( amazeOk )
+            {
+                handoffModeValue = QStringLiteral("gl_compute_r16_zero_readback");
+                sourceTextureCurrent = true;
+            }
+        }
+        else
+        {
+            directFailureReason = glReconReason;
+        }
+    }
+    else
     {
         llrpGpuPlaybackReconTiming_t directReconTiming;
         memset(&directReconTiming, 0, sizeof(directReconTiming));
@@ -1557,20 +2413,25 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
             const bool warmOutputReused = playback_warm_output_reuse::reuse(reuseReason);
             setupTiming.warm_output_reuse = playback_warm_output_reuse::outcomeName(reuseReason, reuseCompareAttempted);
             setupTiming.reuse_reason = playback_warm_output_reuse::reasonName(reuseReason);
+            GpuAmazePresentRoute directAmazeRoute = GpuAmazePresentRoute::Inline;
             const double directAmazeStartMs = elapsedMs();
             const bool directAmazeOk =
-                warmOutputReused
-                || gpuAmazeDebayerRenderPostWbGlTextureFromDeviceBayer16(
+                gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16(
+                    presentationSerial,
                     deviceBayer16,
                     m_texture->textureId(),
                     texWidth,
                     texHeight,
                     blackLevel,
                     wbMultipliers,
+                    validationProbeTexture,
+                    warmOutputReused,
                     &directAmazeReason,
                     &directAmazeRenderer,
                     &directAmazeTiming,
-                    reducedHnyquist);
+                    reducedHnyquist,
+                    &directAmazeRoute,
+                    &directAmazeDrainBroken);
             const double directAmazeWallMs = elapsedMs() - directAmazeStartMs;
             if ( warmOutputReused ) reusedDeviceBayer16 = deviceBayer16;
             if ( directAmazeOk )
@@ -1603,6 +2464,7 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
                     handoffModeValue = retainedDeviceValid
                         ? QStringLiteral("retained_device_bayer16")
                         : QStringLiteral("direct_device_bayer16");
+                    setupTiming.amaze_route = gpuAmazePresentRouteName(directAmazeRoute);
                     sourceTextureCurrent = validationProbeTexture;
                 }
                 else
@@ -1630,8 +2492,18 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
     // R2: the capture is consumed on the paths that never reached the compare too (no CUDA call; idempotent)
     if ( warmKey.valid ) gpuAmazeDebayerReleaseInputCapture();
 
-    if ( !reconOk || !amazeOk )
+    const bool drainBroken = directAmazeDrainBroken || gpuAmazeDebayerInlineDrainBroken();
+    if ( useGl43ComputeRecon )
     {
+        if ( !reconOk || !amazeOk )
+        {
+            setupTiming.amaze_route = "none";
+            if ( amazeReason.isEmpty() ) amazeReason = directFailureReason;
+        }
+    }
+    else if ( !drainBroken && ( !reconOk || !amazeOk ) )
+    {
+        setupTiming.amaze_route = "none";
         const double reconStartMs = elapsedMs();
         reconOk =
             llrpGpuPlaybackReconRunGlTexture(state,
@@ -1658,6 +2530,7 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
         amazeWallMs = elapsedMs() - amazeStartMs;
         if ( reconOk && amazeOk )
         {
+            setupTiming.amaze_route = "bridge";
             handoffModeValue = QStringLiteral("gl_r16_bridge");
             sourceTextureCurrent = true;
         }
@@ -1666,8 +2539,17 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
             amazeReason = directFailureReason;
         }
     }
+    else if ( drainBroken && ( !reconOk || !amazeOk ) )
+    {
+        setupTiming.amaze_route = "none";
+        if ( !directFailureReason.isEmpty() && amazeReason.isEmpty() )
+        {
+            amazeReason = directFailureReason;
+        }
+    }
 
-    const bool ok = reconOk && amazeOk;
+    const bool ok = reconOk && amazeOk && ( !useGl43ComputeRecon || !llrpGpuCudaSuppressed() );
+    const bool anyDrainBroken = drainBroken || gpuAmazeDebayerInlineDrainBroken();
     if ( amazeTiming.available )
     {
         setupTiming.amaze_kernel_ms = amazeTiming.kernelMs;
@@ -1679,6 +2561,13 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
             &reconTiming, amazeTiming.available, amazeTiming.uploadMs,
             amazeTiming.kernelMs, amazeTiming.downloadMs, amazeTiming.totalMs);
     }
+    if ( !ok && anyDrainBroken )
+    {
+        if ( madeCurrent ) doneCurrent();
+        return fail(amazeReason.isEmpty()
+            ? QStringLiteral("GPU window playback recon AMaZE inline drain quarantine active; falling back to CPU")
+            : amazeReason);
+    }
     if ( !ok )
     {
         destroyTexture();
@@ -1688,7 +2577,7 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
             return fail(QStringLiteral(
                 "GPU window playback recon AMaZE texture handoff skipped for unsupported live Dual ISO state (rc=%1)").arg(rc));
         }
-        if ( reconOk && !amazeReason.isEmpty() )
+        if ( (reconOk || useGl43ComputeRecon) && !amazeReason.isEmpty() )
         {
             return fail(amazeReason);
         }
@@ -1748,6 +2637,7 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
         paintGL();
         const double swapCallStartMs = elapsedMs();
         glContext->swapBuffers(this);
+        m_lastPresentTailTiming.swap_return_stage_time = mlv_stage_timing_now();   // PLAYBACK-AV-SYNC-CONTINUOUS-1 r11: the A/V hand-off
         const double swapCallMs = elapsedMs() - swapCallStartMs;
         const qint64 tailSwapReturnNs = m_tailClock.nsecsElapsed();
         // PLAYBACK-PRESENT-TAIL-TIMING-1: this call's tail; the swap return opens the window the next setup closes
@@ -1788,6 +2678,8 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
         timing->host_gap_ms = timing->wall_ms - timing->total_ms;
         timing->context_ms = contextMs;
         timing->setup_ms = setupMs;
+        // GL measures command submission only. Leave device timing unavailable.
+        if (useGl43ComputeRecon) timing->total_ms = reconWallMs + amazeWallMs;
         timing->recon_wall_ms = reconWallMs;
         timing->amaze_wall_ms = amazeWallMs;
         timing->post_ms = postMs;
@@ -1838,6 +2730,7 @@ double GpuDisplayWindow::verifyWarmOutputReuse(const uint16_t *deviceBayer16,
     scratch->setMipLevels(1);
     scratch->allocateStorage(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16);
     QString amazeReason;
+    bool freshDrainBroken = false;
     const bool fresh = gpuAmazeDebayerRenderPostWbGlTextureFromDeviceBayer16(deviceBayer16,
                                                                              scratch->textureId(),
                                                                              width,
@@ -1847,7 +2740,15 @@ double GpuDisplayWindow::verifyWarmOutputReuse(const uint16_t *deviceBayer16,
                                                                              &amazeReason,
                                                                              nullptr,
                                                                              nullptr,
-                                                                             reducedHnyquist);
+                                                                             reducedHnyquist,
+                                                                             &freshDrainBroken);
+    if ( freshDrainBroken || gpuAmazeDebayerInlineDrainBroken() )
+    {
+        line(0, -1, -1, amazeReason.isEmpty()
+            ? QStringLiteral("GPU AMaZE inline drain quarantine active")
+            : amazeReason);
+        return static_cast<double>(clock.nsecsElapsed()) / 1000000.0;
+    }
     const size_t words = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
     std::vector<uint16_t> kept(words, 0);
     std::vector<uint16_t> again(words, 0);
@@ -2164,6 +3065,19 @@ bool GpuDisplayWindow::presentedSerialIfActive(quint64 *presentedSerial)
     return win->m_presentedSerialValid;
 }
 
+bool GpuDisplayWindow::lastUploadTelemetryIfActive(bool *directRgb, bool *usedPbo, int *textureFormat, bool *pboSupported, bool *pboEvaluated)
+{
+    QMutexLocker lock(&g_activeMutex);
+    GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
+    if ( !win ) return false;
+    if ( directRgb ) *directRgb = win->m_lastUploadDirectRgb;
+    if ( usedPbo ) *usedPbo = win->m_lastUploadUsedPbo;
+    if ( textureFormat ) *textureFormat = win->m_lastUploadTextureFormat;
+    if ( pboSupported ) *pboSupported = win->m_lastUploadPboSupported;
+    if ( pboEvaluated ) *pboEvaluated = win->m_lastUploadPboEvaluated;
+    return true;
+}
+
 bool GpuDisplayWindow::paintPendingForSerialIfActive(quint64 serial)
 {
     if ( serial == 0 ) return false;
@@ -2199,6 +3113,15 @@ bool GpuDisplayWindow::paintPendingNowIfActive(quint64 *presentedSerial)
     return presentedSerialIfActive(presentedSerial);
 }
 
+void GpuDisplayWindow::exposeEvent(QExposeEvent *event)
+{
+    QOpenGLWindow::exposeEvent(event);
+    if ( shouldFailClosedToCpuView() )
+    {
+        scheduleFailClosedToCpuView();
+    }
+}
+
 void GpuDisplayWindow::initializeGL()
 {
     initializeOpenGLFunctions();
@@ -2211,10 +3134,9 @@ void GpuDisplayWindow::initializeGL()
     // them instead of rebuilding against the new context.
     if ( context() )
     {
-        connect(context(), &QOpenGLContext::aboutToBeDestroyed, this, [this]()
-        {
-            cleanupGLResources();
-        }, Qt::UniqueConnection);
+        // Qt rejects UniqueConnection for lambdas. Use the member directly.
+        connect(context(), &QOpenGLContext::aboutToBeDestroyed, this,
+                &GpuDisplayWindow::cleanupGLResources, Qt::UniqueConnection);
     }
     // PLAYBACK-VSYNC-DEFAULT-1: refreshed on every (re)initialization, read with the context current.
     m_wglGetSwapIntervalExt = context() ? context()->getProcAddress("wglGetSwapIntervalEXT") : nullptr;
@@ -2226,6 +3148,37 @@ void GpuDisplayWindow::initializeGL()
         m_rendererDescription = currentRenderer
             ? QString::fromLatin1(reinterpret_cast<const char *>(currentRenderer))
             : QStringLiteral("unknown");
+        const QSurfaceFormat currentFormat = context()->format();
+        m_glVersionMajor = currentFormat.majorVersion();
+        m_glVersionMinor = currentFormat.minorVersion();
+        m_isSoftwareRenderer = gpuPreviewProcessingRendererIsSoftware(m_rendererDescription);
+        m_isCoreProfile = (currentFormat.profile() == QSurfaceFormat::CoreProfile);
+        m_glInitialized = true;
+        m_previewProcessingShaderRefused = !playback_backend::openGlDisplayShaderEligible(
+            m_glVersionMajor, m_glVersionMinor, m_isSoftwareRenderer, llrpGpuCudaSuppressed() != 0, true, m_isCoreProfile);
+        m_glComputeRedrawRequested = false;
+        m_glComputeContext.setSuppressionProbe([] { return llrpGpuCudaSuppressed() != 0; });
+        QString glComputeReason;
+        // r1 A1: no compute context is set up while the route is not admitted (no half-wired path).
+        m_supportsGl43Compute =
+            playback_backend::openGlComputeRequested()
+            && playback_backend::openGlComputeReconEligible(
+                m_glVersionMajor, m_glVersionMinor, m_isSoftwareRenderer, llrpGpuCudaSuppressed() != 0,
+                !m_gl43ComputeShaderFailed, m_isCoreProfile )
+            && m_glComputeContext.initialize(context(), m_rendererDescription, m_isSoftwareRenderer, &glComputeReason);
+
+        if ( playback_backend::openGlComputeRequested() && !m_supportsGl43Compute )
+        {
+            if ( glComputeReason.isEmpty() )
+                glComputeReason = QString::fromLatin1(playback_backend::openGlComputeReconRefusalReason(
+                    m_glVersionMajor, m_glVersionMinor, m_isSoftwareRenderer, llrpGpuCudaSuppressed() != 0,
+                    !m_gl43ComputeShaderFailed, m_isCoreProfile ));
+            qWarning() << "GL compute unavailable:" << glComputeReason;
+        }
+        if ( shouldFailClosedToCpuView() )
+        {
+            scheduleFailClosedToCpuView();
+        }
     }
 
     if ( m_loggedContext ) return;
@@ -2265,6 +3218,15 @@ void GpuDisplayWindow::ensureProgram()
         qWarning() << "Experimental GPU window viewport shader setup failed:" << m_program->log();
         delete m_program;
         m_program = nullptr;
+        m_programLinkFailed = true;
+        if ( shouldFailClosedToCpuView() )
+        {
+            scheduleFailClosedToCpuView();
+        }
+    }
+    else
+    {
+        m_programLinkFailed = false;
     }
 }
 
@@ -2281,24 +3243,29 @@ void GpuDisplayWindow::ensurePreviewProcessingProgram()
 
 void GpuDisplayWindow::destroyTexture()
 {
-    if ( m_texture || m_gpuReconSourceTexture )
+    const bool drainQuarantined =
+        gpuAmazeDebayerInlineDrainBroken() || llrpGpuPlaybackReconDrainBroken() != 0;
+    if ( !drainQuarantined && ( m_texture || m_gpuReconSourceTexture ) )
     {
         gpuAmazeDebayerResetR16TextureBackendResources();
         llrpGpuPlaybackReconResetGlTextureResources();
     }
+    const bool textureDeleteQuarantined =
+        drainQuarantined || gpuAmazeDebayerInlineDrainBroken() || llrpGpuPlaybackReconDrainBroken() != 0;
     if ( m_texture )
     {
-        delete m_texture;
+        if ( !textureDeleteQuarantined ) delete m_texture;
         m_texture = nullptr;
     }
     if ( m_gpuReconSourceTexture )
     {
-        delete m_gpuReconSourceTexture;
+        if ( !textureDeleteQuarantined ) delete m_gpuReconSourceTexture;
         m_gpuReconSourceTexture = nullptr;
     }
     m_pendingTextureFromGpuRecon = false;
     m_gpuReconSourceTextureCurrent = false;
     m_textureFromGpuRecon = false;
+    m_textureUsesPreviewProcessingShader = false;
     m_texturePresentationActive = false;
     m_pendingTextureWidth = 0;
     m_pendingTextureHeight = 0;
@@ -2323,11 +3290,21 @@ void GpuDisplayWindow::releaseStagedReconSlot()
     QOpenGLContext *glContext = context();
     const bool needsCurrent = glContext && QOpenGLContext::currentContext() != glContext;
     const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
+    const bool drainQuarantined =
+        gpuAmazeDebayerInlineDrainBroken() || llrpGpuPlaybackReconDrainBroken() != 0;
     // unregister the staged pair from both runtimes' CUDA-GL caches before its GL names are freed
-    gpuAmazeDebayerResetR16TextureBackendResources();
-    llrpGpuPlaybackReconResetGlTextureResources();
-    delete m_stagedReconOutput;
-    delete m_stagedReconSource;
+    if ( !drainQuarantined )
+    {
+        gpuAmazeDebayerResetR16TextureBackendResources();
+        llrpGpuPlaybackReconResetGlTextureResources();
+    }
+    const bool textureDeleteQuarantined =
+        drainQuarantined || gpuAmazeDebayerInlineDrainBroken() || llrpGpuPlaybackReconDrainBroken() != 0;
+    if ( !textureDeleteQuarantined )
+    {
+        delete m_stagedReconOutput;
+        delete m_stagedReconSource;
+    }
     m_stagedReconOutput = nullptr;
     m_stagedReconSource = nullptr;
     m_stagedReconWidth = 0;
@@ -2348,13 +3325,39 @@ void GpuDisplayWindow::cleanupGLResources()
     const bool madeCurrent = needsCurrent ? (makeCurrent(), true) : false;
 
     // Row A: a staged prewarm pair is context-bound too (a window/fullscreen toggle or context loss frees it)
+    m_glComputeRecon.cleanup(m_glComputeContext);
+    m_glComputeAmaze.cleanup(m_glComputeContext);
+    m_glComputeContext.reset();
+    m_supportsGl43Compute = false;
+
     releaseStagedReconSlot();
     destroyTexture();
+    if ( QOpenGLContext *ctx = context() )
+    {
+        if ( QOpenGLExtraFunctions *gl = ctx->extraFunctions() )
+        {
+            for ( int i = 0; i < kUploadPboRingSize; ++i )
+            {
+                if ( m_uploadPbos[i] != 0 )
+                {
+                    gl->glDeleteBuffers(1, &m_uploadPbos[i]);
+                    m_uploadPbos[i] = 0;
+                }
+                m_uploadPboBytes[i] = 0;
+            }
+        }
+    }
+    m_uploadPboNext = 0;
     gpuPreviewProcessingDestroyLutTextureSet(m_lutSet);
     delete m_program;
     m_program = nullptr;
     delete m_previewProcessingProgram;
     m_previewProcessingProgram = nullptr;
+    m_textureUsesPreviewProcessingShader = false;
+    m_previewProcessingShaderRefused = false;
+    m_programLinkFailed = false;
+    m_glInitialized = false;
+    m_isCoreProfile = false;
     // The label's image is kept: the next paint re-uploads it into the new context.
     delete m_lookLabelTexture;
     m_lookLabelTexture = nullptr;
@@ -2402,6 +3405,91 @@ void GpuDisplayWindow::applySamplingMode(GpuDisplayViewport::SamplingMode sampli
     m_texture->setMinMagFilters(filter, filter);
 }
 
+static bool contextSupportsPboMapRange(QOpenGLContext *ctx)
+{
+    if ( !ctx ) return false;
+    return ctx->format().version() >= qMakePair(3, 0)
+        || ( !ctx->isOpenGLES() && ctx->hasExtension(QByteArrayLiteral("GL_ARB_map_buffer_range")) );
+}
+
+bool GpuDisplayWindow::uploadTextureViaPbo(const QImage &uploadImage,
+                                           bool directRgb,
+                                           int rgbAlignment)
+{
+#ifndef GL_PIXEL_UNPACK_BUFFER
+#define GL_PIXEL_UNPACK_BUFFER 0x88EC
+#endif
+#ifndef GL_STREAM_DRAW
+#define GL_STREAM_DRAW 0x88E0
+#endif
+#ifndef GL_MAP_WRITE_BIT
+#define GL_MAP_WRITE_BIT 0x0002
+#endif
+#ifndef GL_MAP_INVALIDATE_BUFFER_BIT
+#define GL_MAP_INVALIDATE_BUFFER_BIT 0x0008
+#endif
+    if ( !m_texture || uploadImage.isNull() ) return false;
+    QOpenGLContext *ctx = QOpenGLContext::currentContext();
+    if ( !contextSupportsPboMapRange(ctx) ) return false;
+    QOpenGLExtraFunctions *gl = ctx->extraFunctions();
+    if ( !gl ) return false;
+
+    const GLsizeiptr totalBytes =
+        static_cast<GLsizeiptr>(uploadImage.bytesPerLine()) * static_cast<GLsizeiptr>(uploadImage.height());
+    if ( totalBytes <= 0 ) return false;
+
+    const int ringSlot = m_uploadPboNext % kUploadPboRingSize;
+    m_uploadPboNext = (ringSlot + 1) % kUploadPboRingSize;
+    if ( m_uploadPbos[ringSlot] == 0 )
+    {
+        GLuint pbo = 0;
+        gl->glGenBuffers(1, &pbo);
+        if ( !pbo ) return false;
+        m_uploadPbos[ringSlot] = pbo;
+        m_uploadPboBytes[ringSlot] = 0;
+    }
+
+    gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, m_uploadPbos[ringSlot]);
+    // Always orphan before mapping so the driver never stalls on an in-flight DMA transfer.
+    gl->glBufferData(GL_PIXEL_UNPACK_BUFFER, totalBytes, nullptr, GL_STREAM_DRAW);
+    m_uploadPboBytes[ringSlot] = totalBytes;
+
+    void *mapped = gl->glMapBufferRange(
+        GL_PIXEL_UNPACK_BUFFER, 0, totalBytes, GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
+    if ( !mapped )
+    {
+        gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        return false;
+    }
+    std::memcpy(mapped, uploadImage.constBits(), static_cast<size_t>(totalBytes));
+    if ( gl->glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER) != GL_TRUE )
+    {
+        gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        return false;
+    }
+
+    const int alignment = directRgb ? rgbAlignment : 4;
+    const GLenum glFormat = directRgb ? GL_RGB : GL_RGBA;
+    m_texture->bind();
+    glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
+    glTexSubImage2D(GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    uploadImage.width(),
+                    uploadImage.height(),
+                    glFormat,
+                    GL_UNSIGNED_BYTE,
+                    nullptr);
+    if ( alignment != 4 )
+    {
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    }
+    m_texture->release();
+    gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    return true;
+}
+
 void GpuDisplayWindow::updateTextureIfNeeded()
 {
     if ( !m_textureDirty ) return;
@@ -2417,24 +3505,35 @@ void GpuDisplayWindow::updateTextureIfNeeded()
 
     const QSize pendingDisplaySize(m_pendingDisplayWidth,
                                    m_pendingDisplayHeight);
-    if ( m_textureFromGpuRecon )
+    if ( m_textureFromGpuRecon || m_textureUsesPreviewProcessingShader )
     {
         destroyTexture();
     }
+    const int rgbAlignment = ( m_pendingImage.format() == QImage::Format_RGB888 )
+        ? gpu_image_upload::directRgb888UnpackAlignment(m_pendingImage.width(), m_pendingImage.bytesPerLine())
+        : 0;
+    const bool directRgb = ( rgbAlignment != 0 );
     const QImage uploadImage =
-        m_pendingImage.format() == QImage::Format_RGBA8888
+        ( m_pendingImage.format() == QImage::Format_RGBA8888 || directRgb )
             ? m_pendingImage
             : m_pendingImage.convertToFormat(QImage::Format_RGBA8888);
+    const QOpenGLTexture::TextureFormat targetTexFormat = directRgb
+        ? QOpenGLTexture::RGB8_UNorm
+        : QOpenGLTexture::RGBA8_UNorm;
+    const QOpenGLTexture::PixelFormat targetPixelFormat = directRgb
+        ? QOpenGLTexture::RGB
+        : QOpenGLTexture::RGBA;
     if ( !m_texture
       || m_texture->width() != uploadImage.width()
-      || m_texture->height() != uploadImage.height() )
+      || m_texture->height() != uploadImage.height()
+      || m_texture->format() != targetTexFormat )
     {
         destroyTexture();
         m_texture = new QOpenGLTexture(QOpenGLTexture::Target2D);
-        m_texture->setFormat(QOpenGLTexture::RGBA8_UNorm);
+        m_texture->setFormat(targetTexFormat);
         m_texture->setSize(uploadImage.width(), uploadImage.height());
         m_texture->setMipLevels(1);
-        m_texture->allocateStorage(QOpenGLTexture::RGBA, QOpenGLTexture::UInt8);
+        m_texture->allocateStorage(targetPixelFormat, QOpenGLTexture::UInt8);
         m_texture->setWrapMode(QOpenGLTexture::ClampToEdge);
         m_texture->setMinMagFilters(QOpenGLTexture::Linear, QOpenGLTexture::Linear);
     }
@@ -2443,9 +3542,41 @@ void GpuDisplayWindow::updateTextureIfNeeded()
         m_pendingDisplayWidth = pendingDisplaySize.width();
         m_pendingDisplayHeight = pendingDisplaySize.height();
     }
-    m_texture->setData(QOpenGLTexture::RGBA,
-                       QOpenGLTexture::UInt8,
-                       uploadImage.constBits());
+    m_lastUploadDirectRgb = directRgb;
+    m_lastUploadUsedPbo = false;
+    m_lastUploadTextureFormat = static_cast<int>(targetTexFormat);
+    QOpenGLContext *uploadCtx = QOpenGLContext::currentContext();
+    m_lastUploadPboEvaluated = ( uploadCtx != nullptr );
+    m_lastUploadPboSupported = contextSupportsPboMapRange(uploadCtx);
+    if ( m_lastUploadPboEvaluated && !m_lastUploadPboSupported )
+    {
+        static bool loggedUnsupportedPbo = false;
+        if ( !loggedUnsupportedPbo )
+        {
+            loggedUnsupportedPbo = true;
+            qInfo().noquote() << QStringLiteral("gpu_window: PBO map_buffer_range unsupported on this GL context; using synchronous texture upload fallback.");
+        }
+    }
+    const bool usedPbo = uploadTextureViaPbo(uploadImage, directRgb, rgbAlignment);
+    m_lastUploadUsedPbo = usedPbo;
+    if ( !usedPbo )
+    {
+        if ( directRgb )
+        {
+            QOpenGLPixelTransferOptions uploadOpts;
+            uploadOpts.setAlignment(rgbAlignment);
+            m_texture->setData(QOpenGLTexture::RGB,
+                               QOpenGLTexture::UInt8,
+                               uploadImage.constBits(),
+                               &uploadOpts);
+        }
+        else
+        {
+            m_texture->setData(QOpenGLTexture::RGBA,
+                               QOpenGLTexture::UInt8,
+                               uploadImage.constBits());
+        }
+    }
     m_pendingTextureFromGpuRecon = false;
     m_gpuReconSourceTextureCurrent = false;
     m_textureFromGpuRecon = false;
@@ -2466,15 +3597,30 @@ void GpuDisplayWindow::drawLookLabel(int fbw, int fbh)
 
     // Rasterise only when the text or the size changes; every other paint reuses the texture.
     const int fontPx = look_label::fontPixels(fbh, look_label::activeSizePreset());
-    if ( m_lookLabelImageText != m_lookLabelText || m_lookLabelImageFontPx != fontPx )
+    // PLAYBACK-INFO-LABEL-CPU-WORDING-1 r1b (adversary A1 on 93e5e38c): a raster wider than the framebuffer was squeezed into the
+    // clamped quad; it is redrawn smaller to fit, so the quad stays 1:1, and a resize to another width re-fits it.
+    const int fitWidth = look_label::fitWidthPixels(fbw, look_label::marginPixels(fontPx));
+    if ( m_lookLabelImageText != m_lookLabelText || m_lookLabelImageFontPx != fontPx
+         || m_lookLabelImageFitWidth != fitWidth )
     {
-        m_lookLabelImage = renderLookLabelOverlayImage(m_lookLabelText, fontPx)
-                               .convertToFormat(QImage::Format_RGBA8888_Premultiplied);
-        m_lookLabelImageText = m_lookLabelText;
-        m_lookLabelImageFontPx = fontPx;
-        m_lookLabelTextureDirty = true;
+        // r2 (adversary A2 on d651eccb): a null raster (allocation failure) never replaces a cached label that differs only in its
+        // fit width; the key stays uncommitted, so the next paint retries.
+        QImage image = renderLookLabelOverlayImageFitted(m_lookLabelText, fontPx, fitWidth)
+                           .convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+        const bool onlyFitWidthChanged = m_lookLabelImageText == m_lookLabelText && m_lookLabelImageFontPx == fontPx;
+        if ( look_label::commitLabelRaster(image.isNull(), onlyFitWidthChanged) )
+        {
+            m_lookLabelImage = image;
+            m_lookLabelImageText = m_lookLabelText;
+            m_lookLabelImageFontPx = fontPx;
+            m_lookLabelImageFitWidth = fitWidth;
+            m_lookLabelTextureDirty = true;
+        }
     }
     if ( m_lookLabelImage.isNull() ) return;
+    // r2 (adversary A1 on d651eccb): a raster still wider than the fit width at the floor height is not drawn (never squeezed
+    // into the clamped quad), so no text is reported drawn.
+    if ( !look_label::labelFitsWidth(m_lookLabelImage.width(), fitWidth) ) return;
     ensureProgram();
     if ( !m_program ) return;
     // LOOK-LABEL-PLAYBACK-INFO-1: the info lines change at up to 4 Hz while playing; a same-size image is uploaded into
@@ -2570,7 +3716,7 @@ void GpuDisplayWindow::paintGL()
     // here rather than trusted, so a texture that somehow reached this point with its
     // LUTs torn down (e.g. destroyTexture() racing a paint) is refused rather than ever
     // shown through passthrough (GPU-TEXNR-S1-DARK-GREEN-1).
-    const bool presentingReconTexture = m_textureFromGpuRecon;
+    const bool presentingReconTexture = m_textureFromGpuRecon || m_textureUsesPreviewProcessingShader;
     const bool reconLutsReady = presentingReconTexture
         && gpuPreviewProcessingLutTextureSetReady(m_lutSet, m_reconPresentationOptions.previewProcessing);
     const bool reconRefused = gpuPreviewProcessingReconTexturePresentationRefused(
@@ -2626,7 +3772,7 @@ void GpuDisplayWindow::paintGL()
         GpuPreviewProcessingDisplayUniforms displayUniforms;
         displayUniforms.textureSize = QVector2D(static_cast<float>(m_texture->width()),
                                                 static_cast<float>(m_texture->height()));
-        displayUniforms.frameTextureMode = 0;   // already-debayered RGBA16 post-WB-undo texture
+        displayUniforms.frameTextureMode = 0;   // already-debayered RGBA16 texture
         displayUniforms.samplingMode = static_cast<int>(m_reconPresentationOptions.samplingMode);
         displayUniforms.zebraEnabled = m_reconPresentationOptions.showZebras;
         displayUniforms.zebraUnderThreshold = m_reconPresentationOptions.zebraUnderThreshold;

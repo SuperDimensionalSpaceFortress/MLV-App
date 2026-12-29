@@ -55,8 +55,8 @@ ReceiptSettings::ReceiptSettings()
     m_useCamMatrix = -1;
     m_chromaSeparation = false;
     m_rawFixesEnabled = true;
-    m_vertical_stripes = -1;
-    m_focus_pixels = -1;
+    m_vertical_stripes = 0;
+    m_focus_pixels = 0;
     m_fpi_method = 0;
     m_bad_pixels = 0;
     m_bps_method = 0;
@@ -110,8 +110,18 @@ ReceiptSettings::ReceiptSettings()
     m_agx = true;
     m_rawWhite = -1;
     m_rawBlack = -1;
+    m_rawLevelsSource = 0;
+    m_rawLevelsHeaderBlack = -1;
+    m_rawLevelsHeaderWhite = -1;
+    m_rawLevelsMeasuredBlack = -1;
+    m_rawLevelsMeasuredWhite = -1;
+    m_rawLevelsVerdict = QString( "" );
+    m_rawLevelsValidatorVersion = 0;
+    m_rawLevelsClipKey = QString( "" );
     m_lookAssistEnabled = true;
     m_lookAssistFlavor = QString( "" );
+    m_lookAssistDynamic = true;
+    m_lookAssistKeyframes = QString( "" );
     m_lookAssistBaselineValid = false;
     m_lookAssistBaselineExposure = 0;
     m_lookAssistBaselineContrast = 0;
@@ -134,4 +144,6 @@ ReceiptSettings::ReceiptSettings()
     m_lastPlaybackPosition = 0;
     m_debayer = AMaZE;
     m_mark = 0;
+    m_isExportSnapshot = false;
+    m_lookAssistGradeLanded = false;
 }

@@ -95,6 +95,12 @@ QMutex & writeMutex()
     return *m;
 }
 
+/* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r8 (adversary b6832e0f:A3): the GL renderer and driver noteGlIdentity recorded,
+ * published once (release) for glIdentity's lock-free read (acquire). GpuDeviceLossBreaker::onFault reads it on the faulting
+ * thread at capture; through the state mutex it waited behind whatever held it (a flush's snapshot). Immutable once
+ * published and never freed, since a reader may still hold it (appCloseForTesting unpublishes it with the session). */
+std::atomic<const GlIdentity *> g_glIdentitySnapshot{nullptr};
+
 /* Test-only (POST-SESSION-LATE-FAULT-1): runs after a flush took its snapshot
  * of Unwritten and before it writes, writeMutex held. Never set outside tests. */
 using AfterTakeHook = void (*)(const char * reason);
@@ -710,6 +716,9 @@ void noteGlIdentity(const QString & renderer, const QString & vendor,
         s.session.gpuDriver = core::driverFromGlVersion(version.toStdString().c_str());
         s.session.glResetStrategy = core::sanitize(resetStrategy.toStdString(), 32);
         s.session.glResetStatus = core::sanitize(resetStatus.toStdString(), 32);
+        g_glIdentitySnapshot.store(new GlIdentity{QString::fromStdString(s.session.glRenderer),
+                                                  QString::fromStdString(s.session.gpuDriver)},
+                                   std::memory_order_release);   // r8 (b6832e0f:A3)
     }
     connectAboutToQuitOnce();
 }
@@ -750,12 +759,15 @@ void noteGlContext(QOpenGLContext * context)
 
 GlIdentity glIdentity()
 {
-    State & s = state();
-    QMutexLocker locker(&s.mutex);
-    GlIdentity id;
-    id.renderer = QString::fromStdString(s.session.glRenderer);
-    id.driver = QString::fromStdString(s.session.gpuDriver);
-    return id;
+    // r8 (adversary b6832e0f:A3): no lock; empty until noteGlIdentity published it
+    const GlIdentity * const published = g_glIdentitySnapshot.load(std::memory_order_acquire);
+    return published ? *published : GlIdentity();
+}
+
+void withStateLockHeldForTesting(const std::function<void()> & whileHeld)
+{
+    QMutexLocker locker(&state().mutex);
+    if (whileHeld) whileHeld();
 }
 
 void flush(const char * reason)
@@ -810,6 +822,7 @@ void appCloseForTesting(const QString & logsDir, const std::function<void()> & b
         s.installed = false;
         s.logsDir = QString();
         s.session = core::SessionInfo();
+        g_glIdentitySnapshot.store(nullptr, std::memory_order_release);   // r8: as the session's GL fields
         s.cudaModel = std::string();
         s.stages = core::StageMap();
         s.unwritten = core::Unwritten();

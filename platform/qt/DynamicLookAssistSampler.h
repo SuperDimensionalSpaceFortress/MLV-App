@@ -1,0 +1,1087 @@
+#ifndef DYNAMIC_LOOK_ASSIST_SAMPLER_H
+#define DYNAMIC_LOOK_ASSIST_SAMPLER_H
+
+/* LOOK-ASSIST-DYNAMIC-1: reusable background worker for Dynamic / Time-Keyframed
+ * Look Assist sampling. Opens a private MLV_OPEN_FULL handle (with caching disabled
+ * beforehand so all clip frames are accessible without spawning cache threads or
+ * writing .MAPP files) and a private processingObject_t (freed via processingFreeClone
+ * so transfer-function allocations never leak) so live GUI playback and rendering are
+ * never blocked or mutated. Uses shared monotonic generation + stopped flags checked
+ * both before QMetaObject::invokeMethod and inside the queued lambda, explicit
+ * stopAndJoin() shutdown, and QObject::destroyed cancellation so callbacks queued
+ * before stop/cancel or receiver teardown become guaranteed no-ops.
+ *
+ * PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: start() can be given an isolated sampler (a child process, see
+ * DynamicLookAssistProcess.h) that is asked first, on this worker thread. When it gives a reason instead of a curve, the
+ * sampling above runs here, once. */
+
+#include "../../src/batch/LookAssistAnalysis.h"
+#include "../../src/batch/ReceiptApplier.h"
+#include "../../src/batch/ReceiptGradeMapping.h"
+#include "../../src/mlv_include.h"
+#include "DualIsoPatternMapping.h"
+#include "LookAssistLifecyclePolicy.h"
+#include "ReceiptSettings.h"
+#include "VisualCaptureSourceGuard.h"
+
+#include <QCryptographicHash>
+#include <QFileInfo>
+#include <QMetaObject>
+#include <QObject>
+#include <QPointer>
+#include <QString>
+#include <QThread>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+class DynamicLookAssistSampler
+{
+public:
+    // A cached index can omit the CURV block even when the file header
+    // matches. Bind the table actually used to decode the live clip.
+    static QByteArray linearisationId( const mlvObject_t *clip )
+    {
+        if( !clip ) return {};
+        if( !clip->linearise_lut ) return QByteArrayLiteral( "none" );
+        const auto bytes = QByteArray::fromRawData( reinterpret_cast<const char *>( clip->linearise_lut ),
+            int( MLV_LINEARISE_LUT_ENTRIES * sizeof( *clip->linearise_lut ) ) );
+        return QCryptographicHash::hash( bytes, QCryptographicHash::Sha256 ).toHex();
+    }
+
+    // What clipIndex() reads of an open clip. Only immutable indexed fields are copied (never live worker
+    // counters, mutable VIDF headers, or mutex state). The copy is quick, also for a clip with millions of frames; the
+    // digest is computed on the sampler thread.
+    struct ClipCopy
+    {
+        mlvObject_t clip = {};
+        std::vector<frame_index_t> frames;
+        std::vector<uint16_t> table;
+
+        explicit ClipCopy( const mlvObject_t &open )
+        {
+            clip.RAWI = open.RAWI;
+            clip.original_black_level = open.original_black_level;
+            clip.original_white_level = open.original_white_level;
+            clip.MLVI = open.MLVI;
+            clip.RAWC = open.RAWC;
+            clip.IDNT = open.IDNT;
+            clip.EXPO = open.EXPO;
+            clip.WBAL = open.WBAL;
+            clip.DISO = open.DISO;
+            clip.DARK = open.DARK;
+            clip.dark_frame_offset = open.dark_frame_offset;
+            clip.filenum = open.filenum;
+            clip.frames = open.frames;
+            if( open.video_index && open.frames > 0 )
+            {
+                frames.assign( open.video_index, open.video_index + open.frames );
+                clip.video_index = frames.data();
+            }
+            if( open.linearise_lut )
+            {
+                table.assign( open.linearise_lut, open.linearise_lut + MLV_LINEARISE_LUT_ENTRIES );
+                clip.linearise_lut = table.data();
+            }
+        }
+        ClipCopy( const ClipCopy & ) = delete;
+        ClipCopy &operator=( const ClipCopy & ) = delete;
+    };
+
+    // Identifies the external dark frame that a clip has loaded; empty when it has none. Only for a comparison in this process.
+    static QByteArray darkFrameId( mlvObject_t *clip )
+    {
+        if( !clip || !clip->llrawproc ) return {};
+        if( const RawRead *read = RawRead::inUse( clip ) ) return read->m_darkFrame;
+        pthread_mutex_lock( &clip->llrawproc_mutex );
+        const QByteArray id = lockedDarkFrameId( clip );
+        pthread_mutex_unlock( &clip->llrawproc_mutex );
+        return id;
+    }
+
+    static QByteArray lockedDarkFrameId( const mlvObject_t *clip )
+    {
+        const auto *raw = clip->llrawproc;
+        if( raw->dark_frame_loaded_mode != 1 /* DF_EXT */ || !raw->dark_frame_data || !raw->dark_frame_size ) return {};
+        return QByteArray::number( raw->dark_frame_size ) + '/' + QByteArray::number( raw->dark_frame_hdr.black_level )
+            + '/' + QByteArray::number( qulonglong( qHashBits( raw->dark_frame_data, raw->dark_frame_size, 1 ) ) );
+    }
+
+    // ReceiptApplier::loadedDarkFrameDigest(), which is empty also while another thread holds the lock.
+    static QByteArray darkFrameDigest( mlvObject_t *clip )
+    {
+        if( const RawRead *read = RawRead::inUse( clip ) ) return read->m_darkFrameDigest;
+        return ReceiptApplier::loadedDarkFrameDigest( clip );
+    }
+
+    // What darkFrameId(), darkFrameDigest() and captureCalibration() read under the lock of the RAW state, in one read that never waits
+    // for it. While a Use of it lives, they answer its thread from it and take no lock: another thread that has the lock by then changes
+    // nothing. For a click that may not wait any more once it has changed something.
+    class RawRead
+    {
+    public:
+        // False when another thread holds the lock: then nothing is known.
+        bool take( mlvObject_t *clip )
+        {
+            m_clip = nullptr;
+            if( !clip || !clip->llrawproc || pthread_mutex_trylock( &clip->llrawproc_mutex ) != 0 ) return false;
+            const auto *raw = clip->llrawproc;
+            m_state = { raw->diso_pattern, raw->diso_auto_correction, raw->diso_ev_correction, raw->diso_black_delta, 0, 0, 0 };
+            m_darkFrame = lockedDarkFrameId( clip );
+            m_darkFrameDigest = ReceiptApplier::lockedDarkFrameDigest( clip );
+            pthread_mutex_unlock( &clip->llrawproc_mutex );
+            m_clip = clip;
+            return true;
+        }
+        // take(), for a request that goes on without it: while another thread has the lock, or when there is no time left to read, the
+        // dark frame of the clip is "not known". While this read is in use, darkFrameId() does not wait for the lock either.
+        const RawRead &takeOrUnknown( mlvObject_t *clip, bool mayRead )
+        {
+            if( mayRead && take( clip ) ) return *this;
+            m_clip = clip;
+            m_darkFrame = unknownDarkFrame();
+            m_darkFrameDigest = QByteArray();
+            return *this;
+        }
+        static QByteArray unknownDarkFrame() { return QByteArrayLiteral( "?" ); }
+        const llrawproc_runtime_state_t &state() const { return m_state; }
+        // Whether this read has the same external dark frame as an earlier one. The digest was not known when it is empty. One that was not
+        // known at all cannot differ: its owner compares the selection of the file instead.
+        bool sameDarkFrame( const QByteArray &id, const QByteArray &digest ) const
+        { return id == unknownDarkFrame() || ( m_darkFrame == id && ( digest.isEmpty() || m_darkFrameDigest == digest ) ); }
+        const QByteArray &darkFrameDigest() const { return m_darkFrameDigest; }
+        // take(), and the Dual ISO match is still the given one.
+        bool takeUnchanged( mlvObject_t *clip, const llrawproc_runtime_state_t &before )
+        { return take( clip ) && llrpSharedRuntimeStateEqual( &m_state, &before ); }
+        // Runs a read of the RAW state while no other thread can write it. False, and nothing is run, when another thread holds the lock.
+        template<class Read> static bool whileStill( mlvObject_t *clip, Read read )
+        {
+            if( !clip || !clip->llrawproc || pthread_mutex_trylock( &clip->llrawproc_mutex ) != 0 ) return false;
+            const auto *raw = clip->llrawproc;
+            read( { raw->diso_pattern, raw->diso_auto_correction, raw->diso_ev_correction, raw->diso_black_delta, 0, 0, 0 } );
+            pthread_mutex_unlock( &clip->llrawproc_mutex );
+            return true;
+        }
+        static const RawRead *inUse( const mlvObject_t *clip )
+        {
+            const RawRead *read = current();
+            return read && read->m_clip && read->m_clip == clip ? read : nullptr;
+        }
+        class Use
+        {
+        public:
+            explicit Use( const RawRead &read ) : m_before( current() ) { current() = &read; }
+            ~Use() { current() = m_before; }
+            Use( const Use & ) = delete;
+            Use &operator=( const Use & ) = delete;
+        private:
+            const RawRead *m_before;
+        };
+    private:
+        friend class DynamicLookAssistSampler;
+        static const RawRead *&current() { static thread_local const RawRead *read = nullptr; return read; }
+        const mlvObject_t *m_clip = nullptr;
+        llrawproc_runtime_state_t m_state{};
+        QByteArray m_darkFrame;
+        QByteArray m_darkFrameDigest;
+    };
+
+    struct Job
+    {
+        uint64_t generation = 0;
+        QString clipPath;
+        QByteArray liveLinearisation;
+        llrawproc_runtime_state_t calibration{};
+        ReceiptSettings receipt;
+        const void *receiptIdentity = nullptr;
+        int cutIn0 = 0;
+        int cutOut0 = 0;
+        lookassist::LookAssistKeyframe anchorKeyframe;
+        lookassist::LookAssistWhiteBalanceBounds wbBounds;
+        lookassist::LookAssistDynamicConfig config;
+        int downscaleFactor = 8;
+        QByteArray expectedSourceStamp;
+        QByteArray expectedDarkFrame;
+        bool requireDarkFrame = false;
+        bool requireSourceIdentity = false;
+        // Whether the receipt sampled is the RAW state on screen at launch. The player's own fact: it is not sent to a child.
+        bool rawStateMatches = true;
+        // The player's own facts too. The clip on screen: a private open that reads another index is refused; null when there
+        // is nothing to compare. The external dark frame on screen (darkFrameId(), empty when none is loaded): a sample taken
+        // with another one is refused; not checked when the grade uses none.
+        std::shared_ptr<const ClipCopy> openClip;
+        bool checkDarkFrame = false;
+        QByteArray liveDarkFrame;
+        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
+        // Private clips metered in parallel. Part of the job, so that a child process uses the player's count.
+        int workerCount = qBound( 1, QThread::idealThreadCount() / 4, 4 );
+    };
+
+    // Positive methods bypass automatic matching, so neither component
+    // may still be asking the decoder to compute a value.
+    static bool usableCalibration( const llrawproc_runtime_state_t &state )
+    {
+        const int method = state.diso_auto_correction;
+        if( method != -1 && method != -2 && method != 1 && method != 2 ) return false;
+        if( method > 0 && ( state.diso_ev_correction == 1.0 || state.diso_black_delta == -1 ) ) return false;
+        return state.diso_ev_correction == 1.0
+            || ( state.diso_ev_correction <= -0.5 && state.diso_ev_correction >= -6.0 );
+    }
+
+    // Snapshot the decoder under its own lock. The display can still show the
+    // previous frame's sliders after a reset or a Fast-to-HQ transition.
+    static bool captureCalibration( mlvObject_t *clip, ReceiptSettings &receipt,
+                                    llrawproc_runtime_state_t &out )
+    {
+        out = {};
+        if( !receipt.rawFixesEnabled() || receipt.dualIso() < 1 ) return true;
+        llrawproc_runtime_state_t live{};
+        const RawRead *read = RawRead::inUse( clip );
+        if( read ) live = read->state();
+        if( receipt.dualIso() != 1 )
+        {
+            // Fast is sampled with the pattern of the controls. An edit that has not reached the decoder is no grade on screen.
+            return !llrpGetDualIsoValidity( clip )
+                || ( ( read || llrpGetSharedRuntimeState( clip, &live ) )
+                     && dualIsoPatternIsLive( receipt.dualIsoPattern(), live.diso_pattern ) );
+        }
+        if( !( read || llrpGetSharedRuntimeState( clip, &live ) ) || !llrpHQDualIso( clip ) ) return false;
+        // Keep the signed pattern (auto-detected vs fixed), matching method,
+        // and unrounded manual values. Mutable per-frame DNG levels are unrelated.
+        if( !usableCalibration( live ) ) return false;
+        out = { live.diso_pattern, live.diso_auto_correction,
+                live.diso_ev_correction, live.diso_black_delta, 0, 0, 0 };
+        return true;
+    }
+
+    static QByteArray calibrationId( const llrawproc_runtime_state_t &state )
+    {
+        return QByteArray::number( state.diso_pattern ) + '/' + QByteArray::number( state.diso_auto_correction )
+            + '/' + QByteArray::number( state.diso_ev_correction, 'g', 17 )
+            + '/' + QByteArray::number( state.diso_black_delta );
+    }
+
+    // Whether the solve on the export's private clip measured the RAW state on screen. That clip matches HQ Dual ISO by itself,
+    // as the export does, so on screen the match has to be the automatic one too: no other method and no pattern set by hand.
+    // Chroma smoothing is left out: the solve can change it, and its value goes on screen with the grade. With an external dark
+    // frame the answer is no: only a delivery of the sampler names the picture that its curve was measured with.
+    static bool measuredAsOnScreen( const llrawprocObject_t &measured, const llrawprocObject_t &screen )
+    {
+        if( measured.fix_raw != screen.fix_raw ) return false;
+        if( !screen.fix_raw ) return true;
+        if( screen.dark_frame == 1 ) return false;
+        if( measured.vertical_stripes != screen.vertical_stripes || measured.focus_pixels != screen.focus_pixels
+            || measured.fpi_method != screen.fpi_method || measured.bad_pixels != screen.bad_pixels
+            || measured.bps_method != screen.bps_method || measured.bpi_method != screen.bpi_method
+            || measured.pattern_noise != screen.pattern_noise || measured.deflicker_target != screen.deflicker_target
+            || measured.dark_frame != screen.dark_frame || measured.dual_iso != screen.dual_iso ) return false;
+        if( !screen.dual_iso ) return true;
+        if( measured.diso_averaging != screen.diso_averaging || measured.diso_alias_map != screen.diso_alias_map
+            || measured.diso_frblending != screen.diso_frblending ) return false;
+        if( screen.dual_iso == 2 )
+            return llrawproc_analysis_seed( &measured ).diso_pattern == llrawproc_analysis_seed( &screen ).diso_pattern;
+        return screen.diso_auto_correction < 0 && measured.diso_auto_correction == screen.diso_auto_correction
+            && screen.diso_pattern <= 0;
+    }
+
+    static bool installCalibration( mlvObject_t *clip, const llrawproc_runtime_state_t &state )
+    {
+        if( !clip || !clip->llrawproc || !llrpHQDualIso( clip ) || !llrpGetFixRawMode( clip ) ) return false;
+        if( !usableCalibration( state ) ) return false;
+        auto *raw = clip->llrawproc;
+        raw->diso_pattern = state.diso_pattern;
+        raw->diso_auto_correction = state.diso_auto_correction;
+        raw->diso_ev_correction = state.diso_ev_correction;
+        raw->diso_black_delta = state.diso_black_delta;
+        raw->analysis_calibration = state;
+        const auto seed = llrawproc_analysis_seed( raw );
+        return llrpSharedRuntimeStateEqual( &seed, &state );
+    }
+
+    struct Result
+    {
+        uint64_t generation = 0;
+        const void *receiptIdentity = nullptr;
+        bool success = false;
+        bool cancelled = false;
+        bool sourceIdentityMatched = false;
+        lookassist::LookAssistKeyframeCurve curve;
+        int workersStarted = 0;
+        int workersSampled = 0;
+        bool allSamplesMeasured = false;
+        int openedSamplerClips = 0;                         // private clips this process opened; 0 when a child sampled
+        QByteArray clipIndex;                               // clipIndex() of all those private clips; empty when they differ or lack a part of the grade
+        bool sampledInChild = false;
+        QString fallback = QStringLiteral( "none" );        // why the isolated sampler gave no curve, or clip_changed from this process
+        qint64 elapsedMs = 0;                               // from the start of the task to the end of its sampling (not to the callback)
+
+        // The fields of the look_assist.dynamic.sampler record. The digest is of the sampler's curve, before manual trims.
+        QString recordFields() const
+        {
+            return QStringLiteral( "mode=%1 fallback=%2 elapsed_ms=%3 curve_sha256=%4" )
+                .arg( sampledInChild ? QStringLiteral( "child" ) : QStringLiteral( "inprocess" ), fallback )
+                .arg( elapsedMs )
+                .arg( curve.isEmpty() ? QStringLiteral( "none" )
+                    : QString::fromLatin1( QCryptographicHash::hash(
+                          curve.serialize().toUtf8(), QCryptographicHash::Sha256 ).toHex() ) );
+        }
+    };
+
+    using CompletionCallback = std::function<void( const Result & )>;
+    using ProgressCallback = std::function<void( int completed, int total )>;
+
+    // Keep an unmeasured multi-key estimate (one reading was too dark to meter) for manual editing while preserving
+    // allSamplesMeasured=false so automated Play and child replies never certify it.
+    static bool shouldPublishSampledCurve( bool ok, bool allSamplesMeasured,
+                                           const lookassist::LookAssistKeyframeCurve &curve )
+    {
+        return ok && !curve.isEmpty() && ( allSamplesMeasured || curve.isDynamic() );
+    }
+
+    // Match ReceiptApplier::sampleDynamicLookAssistCurve(): fewer than 4 scheduled
+    // samples always run serially on one worker, and external dark frames cap at 1.
+    static int maxWorkersForSchedule( const Job &job, int64_t sampleCount = -1 )
+    {
+        ReceiptSettings requested = job.receipt;
+        const int configuredMax = requested.darkFrameEnabled() == 1
+            ? 1 : qBound( 1, job.workerCount, 4 );
+        const int64_t start = qMax( 0, job.cutIn0 );
+        const int64_t cutFrames = int64_t( job.cutOut0 ) - start + 1;
+        const int64_t maxConfigSamples = qBound(
+            2, job.config.maxKeyframes, lookassist::kLookAssistDynamicMaxSerializedKeyframes );
+        const int64_t possibleSamples = sampleCount >= 0
+            ? sampleCount : qMin<int64_t>( cutFrames, maxConfigSamples );
+        if( possibleSamples < 2 ) return 0;
+        if( possibleSamples < 4 ) return 1;
+        return configuredMax;
+    }
+
+    static bool validMeasurementCounts( const Job &job,
+                                        int workersStarted,
+                                        int workersSampled,
+                                        bool allSamplesMeasured,
+                                        int64_t sampleCount = -1,
+                                        int64_t nonAnchorSamples = -1 )
+    {
+        if( !allSamplesMeasured ) return false;
+        const int maxWorkers = maxWorkersForSchedule( job, sampleCount );
+        if( workersStarted < 1 || workersStarted > maxWorkers ) return false;
+        // Each worker starts with a frame of its own, the anchor's last, and a complete run metered them all. So every
+        // worker metered one, unless there were fewer such frames. More than one worker needs 4 samples, 3 without the anchor.
+        const int64_t most = nonAnchorSamples >= 0 ? qMin<int64_t>( workersStarted, nonAnchorSamples ) : workersStarted;
+        const int64_t least = nonAnchorSamples >= 0 ? most : qMin( workersStarted, 3 );
+        return workersSampled >= qMax<int64_t>( 1, least ) && workersSampled <= most;
+    }
+
+    // What an isolated sampler returns: a curve with verified measurement counts, or the reason there is none. Neither: it was cancelled.
+    struct IsolatedOutcome
+    {
+        lookassist::LookAssistKeyframeCurve curve;
+        QString fallback;
+        int workersStarted = 0;
+        int workersSampled = 0;
+        bool allSamplesMeasured = false;
+        bool sourceIdentityMatched = false;
+    };
+    /* Called on the worker thread, which it may block. It must return soon after the cancellation query turns true, and may
+     * keep neither callback. */
+    using IsolatedSampler = std::function<IsolatedOutcome(
+        const Job &, const std::function<bool()> &cancelled, const ProgressCallback & )>;
+
+    DynamicLookAssistSampler()
+        : m_generation( std::make_shared<std::atomic<uint64_t>>( 0 ) )
+        , m_inFlightGeneration( std::make_shared<std::atomic<uint64_t>>( 0 ) )
+        , m_stopped( std::make_shared<std::atomic<bool>>( false ) )
+        , m_deliveryMutex( std::make_shared<std::mutex>() )
+    {
+    }
+
+    ~DynamicLookAssistSampler()
+    {
+        stopAndJoin();
+    }
+
+    DynamicLookAssistSampler( const DynamicLookAssistSampler & ) = delete;
+    DynamicLookAssistSampler &operator=( const DynamicLookAssistSampler & ) = delete;
+
+    uint64_t generation() const
+    {
+        return m_generation->load( std::memory_order_acquire );
+    }
+
+    bool isSamplingInFlight() const
+    {
+        const uint64_t inFlight = m_inFlightGeneration->load( std::memory_order_acquire );
+        return inFlight != 0 && inFlight == m_generation->load( std::memory_order_acquire );
+    }
+
+    /* Counts the starts and the ends of the worker's tasks: odd while it works on one, a cancelled one included, and even
+     * before a queued task starts and while a finished result waits in the event queue. */
+    uint64_t activity() const
+    {
+        return m_activity.load();
+    }
+
+    uint64_t cancel()
+    {
+        m_inFlightGeneration->store( 0, std::memory_order_release );
+        return m_generation->fetch_add( 1, std::memory_order_acq_rel ) + 1;
+    }
+
+    /* Stops the worker thread cleanly, cancels any in-flight sampling and any
+     * already-queued event-loop callbacks, blocks further deliveries, and joins
+     * the worker thread. Idempotent. */
+    void stopAndJoin()
+    {
+        m_stopped->store( true, std::memory_order_release );
+        cancel();
+        {
+            std::lock_guard<std::mutex> deliveryLock( *m_deliveryMutex );
+            m_acceptingDeliveries = false;
+            if( m_receiverDestroyedConn )
+            {
+                QObject::disconnect( m_receiverDestroyedConn );
+                m_receiverDestroyedConn = QMetaObject::Connection();
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock( m_mutex );
+            m_stop = true;
+            m_hasPending = false;
+            m_pending = PendingTask{};
+        }
+        m_cv.notify_all();
+        if( m_thread )
+        {
+            m_thread->wait();
+            m_thread.reset();
+        }
+    }
+
+    /* Waits until no task is pending or executing (or until timeoutMs elapses). */
+    bool waitForIdle( int timeoutMs )
+    {
+        std::unique_lock<std::mutex> lock( m_mutex );
+        return m_idleCv.wait_for(
+            lock,
+            std::chrono::milliseconds( std::max( 0, timeoutMs ) ),
+            [this]() { return !m_hasPending && !m_busy; } );
+    }
+
+    uint64_t start( Job job, QObject *receiver, CompletionCallback onComplete, ProgressCallback onProgress = nullptr,
+                    IsolatedSampler isolated = nullptr )
+    {
+        std::shared_ptr<std::atomic<bool>> receiverAlive =
+            std::make_shared<std::atomic<bool>>( receiver != nullptr );
+
+        uint64_t gen = 0;
+        {
+            std::lock_guard<std::mutex> deliveryLock( *m_deliveryMutex );
+            gen = cancel();
+            job.generation = gen;
+            if( !m_acceptingDeliveries || m_stopped->load( std::memory_order_acquire ) )
+            {
+                return gen;
+            }
+            if( m_receiverDestroyedConn )
+            {
+                QObject::disconnect( m_receiverDestroyedConn );
+                m_receiverDestroyedConn = QMetaObject::Connection();
+            }
+            if( receiver )
+            {
+                auto genPtr = m_generation;
+                auto inFlightGenPtr = m_inFlightGeneration;
+                auto deliveryMutexPtr = m_deliveryMutex;
+                const uint64_t expectedGen = gen;
+                m_receiverDestroyedConn = QObject::connect(
+                    receiver,
+                    &QObject::destroyed,
+                    receiver,
+                    [deliveryMutexPtr, genPtr, inFlightGenPtr, receiverAlive, expectedGen]()
+                    {
+                        std::lock_guard<std::mutex> lock( *deliveryMutexPtr );
+                        receiverAlive->store( false, std::memory_order_release );
+                        uint64_t curInFlight = expectedGen;
+                        inFlightGenPtr->compare_exchange_strong(
+                            curInFlight, 0, std::memory_order_acq_rel );
+                        uint64_t cur = expectedGen;
+                        genPtr->compare_exchange_strong(
+                            cur, expectedGen + 1, std::memory_order_acq_rel );
+                    },
+                    Qt::DirectConnection );
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock( m_mutex );
+            if( m_stop )
+            {
+                return gen;
+            }
+            if( !m_thread )
+            {
+                // A Qt thread: the isolated sampler drives a QProcess on it.
+                m_thread.reset( QThread::create( [this]() { runLoop(); } ) );
+                m_thread->start();
+            }
+            m_pending = PendingTask{
+                std::move( job ),
+                receiver,
+                QPointer<QObject>( receiver ),
+                std::move( receiverAlive ),
+                std::move( onComplete ),
+                std::move( onProgress ),
+                std::move( isolated ),
+                std::chrono::steady_clock::time_point()
+            };
+            m_hasPending = true;
+            m_inFlightGeneration->store( gen, std::memory_order_release );
+        }
+        m_cv.notify_one();
+        return gen;
+    }
+
+    /* Opens a private full-frame-indexed clip handle with caching disabled beforehand
+     * so all frames (0 .. totalFrames-1) of MLV, MCRAW, and DNG folders are readable
+     * without spawning background cache threads or writing .MAPP files. */
+    static mlvObject_t *openPrivateClipForSampling( const QString &clipPath )
+    {
+        if( clipPath.isEmpty() ) return nullptr;
+        mlvObject_t *obj = initMlvObject();
+        if( !obj ) return nullptr;
+        disableMlvCaching( obj );
+        setMlvCpuCores( obj, 1 );
+
+        int mlvErr = MLV_ERR_NONE;
+        char mlvErrMsg[256] = { 0 };
+#ifdef Q_OS_UNIX
+        QByteArray pathBytes = clipPath.toUtf8();
+#else
+        QByteArray pathBytes = clipPath.toLatin1();
+#endif
+        if( QFileInfo( clipPath ).isDir() )
+        {
+            mlvErr = openDngFolderClip( obj, pathBytes.data(), MLV_OPEN_FULL, mlvErrMsg );
+        }
+        else if( clipPath.endsWith( QStringLiteral(".mcraw"), Qt::CaseInsensitive ) )
+        {
+            mlvErr = openMcrawClip( obj, pathBytes.data(), MLV_OPEN_FULL, mlvErrMsg );
+        }
+        else
+        {
+            mlvErr = openMlvClip( obj, pathBytes.data(), MLV_OPEN_FULL, mlvErrMsg );
+        }
+        if( mlvErr || getMlvFrames( obj ) <= 0 )
+        {
+            freeMlvObject( obj );
+            return nullptr;
+        }
+        return obj;
+    }
+
+    /* What an open clip was read as: which frame is at which place in which segment, and the headers its picture depends on. Two
+     * opens with the same value decode the same frames, wherever each took its index from (the blocks or the .MAPP) and however
+     * many segments it found. The levels are those of the open: a receipt changes the ones in RAWI. For a clip that has its
+     * processing object. */
+    static QByteArray clipIndex( const mlvObject_t *clip )
+    {
+        QCryptographicHash hash( QCryptographicHash::Sha256 );
+        const auto add = [&hash]( const auto &value )
+        {
+            hash.addData( QByteArray::fromRawData( reinterpret_cast<const char *>( &value ), int( sizeof( value ) ) ) );
+        };
+        mlv_rawi_hdr_t rawi = clip->RAWI;
+        rawi.raw_info.black_level = clip->original_black_level;
+        rawi.raw_info.white_level = clip->original_white_level;
+        add( rawi );
+        add( clip->MLVI );
+        add( clip->RAWC );
+        add( clip->IDNT );
+        add( clip->EXPO );
+        add( clip->WBAL );
+        add( clip->DISO );
+        add( clip->DARK );
+        add( clip->dark_frame_offset );
+        add( clip->linearise_lut != nullptr );
+        if( clip->linearise_lut )   // always allocated whole
+            hash.addData( QByteArray::fromRawData( reinterpret_cast<const char *>( clip->linearise_lut ),
+                                                   int( MLV_LINEARISE_LUT_ENTRIES * sizeof( *clip->linearise_lut ) ) ) );
+        add( clip->filenum );
+        add( clip->frames );
+        for( uint32_t f = 0; clip->video_index && f < clip->frames; ++f )
+        {
+            const frame_index_t &frame = clip->video_index[f];   // field by field: the struct has padding
+            add( frame.chunk_num );
+            add( frame.frame_number );
+            add( frame.frame_size );
+            add( frame.frame_offset );
+            add( frame.frame_time );
+            add( frame.block_offset );
+        }
+        return hash.result().toHex();
+    }
+
+private:
+    struct PendingTask
+    {
+        Job job;
+        QObject *rawReceiver = nullptr;
+        QPointer<QObject> receiverGuard;
+        std::shared_ptr<std::atomic<bool>> receiverAlive;
+        CompletionCallback onComplete;
+        ProgressCallback onProgress;
+        IsolatedSampler isolated;
+        std::chrono::steady_clock::time_point startedAt;
+    };
+
+    // Each private clip owns separate RAW state. Cloning only the grade would
+    // meter uncorrected Bayer rows on some workers and Dual ISO on others.
+    // graded (optional): set to whether the whole grade is on the clip.
+    // cancelled: its reads stop with it, and a clip that is ready too late is closed again.
+    static mlvObject_t *openConfiguredClip( const Job &job, int cores, bool *graded,
+                                            const std::function<bool()> &cancelled )
+    {
+        if( graded ) *graded = false;
+        if( cancelled() ) return nullptr;
+        const ReceiptApplier::AnalysisIoScope io( cancelled );
+        mlvObject_t *clip = openPrivateClipForSampling( job.clipPath );
+        if( !clip ) return nullptr;
+        if( !job.liveLinearisation.isEmpty() && linearisationId( clip ) != job.liveLinearisation )
+        {
+            freeMlvObject( clip );
+            return nullptr;
+        }
+        processingObject_t *proc = initProcessingObject();
+        if( !proc )
+        {
+            freeMlvObject( clip );
+            return nullptr;
+        }
+        setMlvProcessing( clip, proc );
+        disableMlvCaching( clip );
+        setMlvCpuCores( clip, cores );
+        ReceiptSettings receipt = job.receipt;
+        const int requestedDualIso = receipt.dualIso();
+        const bool checkCalibration = requestedDualIso == 1 && ReceiptApplier::hasLiveDualIsoCalibration( receipt );
+        const int requestedPattern = receipt.dualIsoPattern();
+        const int requestedEv = receipt.dualIsoEvCorrection();
+        const int requestedBlackDelta = receipt.dualIsoBlackDelta();
+        const int requestedDark = receipt.darkFrameEnabled();
+        ReceiptApplier::applyToMlv( &receipt, clip, proc, nullptr, ReceiptApplier::DualIsoSelection::LiveControls, cancelled );
+        if( cancelled() )
+        {
+            closeConfiguredClip( clip );
+            return nullptr;
+        }
+        if( job.calibration.diso_auto_correction )
+        {
+            if( !installCalibration( clip, job.calibration ) )
+            {
+                closeConfiguredClip( clip );
+                return nullptr;
+            }
+        }
+        else if( checkCalibration )
+        {
+            const auto &seed = clip->llrawproc->analysis_calibration;
+            if( !seed.diso_auto_correction || seed.diso_pattern != requestedPattern
+                || seed.diso_ev_correction != ( requestedEv == 1 ? 1.0 : requestedEv / 200.0 )
+                || seed.diso_black_delta != requestedBlackDelta )
+            {
+                closeConfiguredClip( clip );
+                return nullptr;
+            }
+        }
+        if( receipt.rawFixesEnabled() && ( ( requestedDualIso >= 0 && llrpGetDualIsoMode( clip ) != requestedDualIso )
+                                       || ( requestedDualIso == 2 && requestedPattern > 0
+                                            && llrawproc_analysis_seed( clip->llrawproc ).diso_pattern != requestedPattern )
+                                       || ( requestedDark > 0 && llrpGetDarkFrameMode( clip ) != requestedDark ) ) )
+        {
+            closeConfiguredClip( clip );
+            return nullptr;
+        }
+        // The grade can set the sliders yet fail to install its four curve
+        // tables. Never meter that partial grade on any worker.
+        if( !ReceiptApplier::applyLookAssistGradeToProcessing( &receipt, proc ) )
+        {
+            closeConfiguredClip( clip );
+            return nullptr;
+        }
+        if( graded ) *graded = true;
+        processingSetExposureStops( proc, receipt_grade::exposureStops( job.anchorKeyframe.exposure ) );
+        processingSetWhiteBalance( proc, job.anchorKeyframe.temperature,
+                                   receipt_grade::tint( job.anchorKeyframe.tint ) );
+        return clip;
+    }
+
+    static void closeConfiguredClip( mlvObject_t *clip )
+    {
+        processingObject_t *privateProc = clip->processing;
+        freeMlvObject( clip );
+        /* Use processingFreeClone to ensure transfer-function strings and compiled
+         * expressions are released cleanly along with the processor buffers. */
+        processingFreeClone( privateProc );
+    }
+
+    void executeTask( const PendingTask &task )
+    {
+        auto isCancelled = [this, &task]() -> bool
+        {
+            return m_stopped->load( std::memory_order_acquire )
+                || std::chrono::steady_clock::now() >= task.job.deadline
+                || m_generation->load( std::memory_order_acquire ) != task.job.generation
+                || ( task.rawReceiver && task.receiverAlive
+                     && !task.receiverAlive->load( std::memory_order_acquire ) );
+        };
+
+        Result result;
+        result.generation = task.job.generation;
+        result.receiptIdentity = task.job.receiptIdentity;
+        // Expiry is a terminal delivery for the current visit. Ordinary
+        // generation cancellation, teardown and receiver loss remain silent.
+        const auto reportExpiry = [&]() {
+            if( std::chrono::steady_clock::now() < task.job.deadline ) return;
+            result.success = false;
+            result.cancelled = true;
+            deliver( task, std::move( result ) );
+        };
+
+        if( isCancelled() )
+        {
+            reportExpiry();
+            return;
+        }
+
+        auto forwardProgress = [&]( int completed, int total )
+        {
+            if( !task.onProgress || !task.rawReceiver || !task.receiverAlive ) return;
+            if( m_stopped->load( std::memory_order_acquire ) || isCancelled() ) return;
+            QPointer<QObject> guard = task.receiverGuard;
+            auto genPtr = m_generation;
+            auto stoppedPtr = m_stopped;
+            auto alivePtr = task.receiverAlive;
+            const uint64_t expectedGen = task.job.generation;
+            ProgressCallback progCb = task.onProgress;
+            QMetaObject::invokeMethod(
+                task.rawReceiver,
+                [guard, genPtr, stoppedPtr, alivePtr, expectedGen, progCb, completed, total]()
+                {
+                    if( guard.isNull() || !alivePtr->load( std::memory_order_acquire ) ) return;
+                    if( stoppedPtr->load( std::memory_order_acquire ) ) return;
+                    if( genPtr->load( std::memory_order_acquire ) != expectedGen ) return;
+                    progCb( completed, total );
+                },
+                Qt::QueuedConnection );
+        };
+
+        if( task.job.requireDarkFrame && task.job.expectedDarkFrame.isEmpty() )
+        {
+            deliver( task, std::move( result ) );
+            return;
+        }
+        if( task.isolated && !task.job.requireDarkFrame )
+        {
+            IsolatedOutcome outcome = task.isolated( task.job, isCancelled, forwardProgress );
+            if( isCancelled() )
+            {
+                reportExpiry();
+                return;
+            }
+            if( !outcome.curve.isEmpty() )
+            {
+                if( validMeasurementCounts( task.job,
+                                            outcome.workersStarted,
+                                            outcome.workersSampled,
+                                            outcome.allSamplesMeasured )
+                    && lookassist::lookAssistCurveWithinExcursion( outcome.curve, task.job.anchorKeyframe.exposure,
+                                                                   task.job.config.maxExposureExcursion ) )
+                {
+                    result.success = true;
+                    result.sampledInChild = true;
+                    result.sourceIdentityMatched = outcome.sourceIdentityMatched;
+                    result.workersStarted = outcome.workersStarted;
+                    result.workersSampled = outcome.workersSampled;
+                    result.allSamplesMeasured = true;
+                    result.curve = std::move( outcome.curve );
+                    deliver( task, std::move( result ) );
+                    return;
+                }
+                result.fallback = outcome.fallback.isEmpty()
+                    ? QStringLiteral( "incomplete_child_measurement" )
+                    : outcome.fallback;
+            }
+            else
+            {
+                result.fallback = outcome.fallback.isEmpty() ? QStringLiteral( "no_curve" ) : outcome.fallback;
+            }
+        }
+
+        const auto matchesExpectedSource = [&]( const mlvObject_t *obj ) -> bool
+        {
+            if( !obj || task.job.expectedSourceStamp.isEmpty() ) return false;
+            const QByteArray actual = visual_capture_source_difference::SourceWriteGuard::openStamp(
+                obj->file, obj->filenum );
+            return look_assist_lifecycle::sampleMatchesExpectedSource( task.job.expectedSourceStamp, actual );
+        };
+        const bool checkSourceIdentity = task.job.requireSourceIdentity || !task.job.expectedSourceStamp.isEmpty();
+
+        const int samplerCores = qBound( 1, QThread::idealThreadCount() / 2, 8 );
+        bool graded = false;
+        if( isCancelled() )
+        {
+            reportExpiry();
+            return;
+        }
+        mlvObject_t *privateMlv = openConfiguredClip( task.job, samplerCores, &graded, isCancelled );
+        if( !privateMlv )
+        {
+            // An open that the deadline ended is an expiry, not a failed clip.
+            if( isCancelled() ) reportExpiry();
+            else deliver( task, std::move( result ) );
+            return;
+        }
+        if( checkSourceIdentity && !matchesExpectedSource( privateMlv ) )
+        {
+            closeConfiguredClip( privateMlv );
+            deliver( task, std::move( result ) );
+            return;
+        }
+        // The segments can be the same and still be read with another index: a .MAPP replaced after the player opened the
+        // clip leads to other frames. Refused before a frame is sampled, for each private clip.
+        const QByteArray openIndex = task.job.openClip ? clipIndex( &task.job.openClip->clip ) : QByteArray();
+        const auto readsTheOpenIndex = [&openIndex, &result]( const mlvObject_t *obj )
+        {
+            if( openIndex.isEmpty() || clipIndex( obj ) == openIndex ) return true;
+            if( result.fallback == QLatin1String( "none" ) ) result.fallback = QStringLiteral( "clip_changed" );
+            return false;
+        };
+        if( !readsTheOpenIndex( privateMlv ) )
+        {
+            closeConfiguredClip( privateMlv );
+            deliver( task, std::move( result ) );
+            return;
+        }
+        if( !isCancelled() )
+        {
+            lookassist::LookAssistKeyframeCurve curve;
+            // An external dark frame may disappear or change between private
+            // opens, and it loads lazily: an idle worker has no pixels to verify.
+            // Validate it once on the primary handle, even if that validation
+            // fell back to disabled correction.
+            ReceiptSettings requested = task.job.receipt;
+            const int parallelWorkerCount = task.job.requireDarkFrame ? 1 : requested.darkFrameEnabled() == 1
+                ? 1 : qBound( 1, task.job.workerCount, 4 );
+            std::vector<mlvObject_t *> extraMlvObjects;
+            bool sourceMatched = !checkSourceIdentity || matchesExpectedSource( privateMlv );
+            for( int w = 1; w < parallelWorkerCount && sourceMatched && !isCancelled(); ++w )
+            {
+                bool sameGrade = false;
+                mlvObject_t *extra = openConfiguredClip( task.job, qMax( 1, samplerCores / parallelWorkerCount ), &sameGrade, isCancelled );
+                if( extra && sameGrade == graded )
+                {
+                    if( ( checkSourceIdentity && !matchesExpectedSource( extra ) ) || !readsTheOpenIndex( extra ) )
+                    {
+                        closeConfiguredClip( extra );
+                        sourceMatched = false;
+                        break;
+                    }
+                    extraMlvObjects.push_back( extra );
+                }
+                else if( extra )
+                {
+                    closeConfiguredClip( extra );   // it would meter another picture than the first clip
+                }
+            }
+            result.openedSamplerClips = 1 + static_cast<int>( extraMlvObjects.size() );
+            if( graded ) result.clipIndex = clipIndex( privateMlv );
+            for( const mlvObject_t *extra : extraMlvObjects )
+                if( clipIndex( extra ) != result.clipIndex ) result.clipIndex.clear();
+            const bool ok = sourceMatched && !isCancelled() && ReceiptApplier::sampleDynamicLookAssistCurve(
+                privateMlv,
+                privateMlv->processing,
+                task.job.cutIn0,
+                task.job.cutOut0,
+                task.job.anchorKeyframe,
+                task.job.wbBounds,
+                task.job.downscaleFactor,
+                samplerCores,
+                task.job.config,
+                &curve,
+                isCancelled,
+                forwardProgress,
+                extraMlvObjects,
+                &result.workersStarted,
+                &result.workersSampled,
+                &result.allSamplesMeasured, &requested );
+            // Only a successful decode can prove which calibration was used.
+            if( ok && task.job.requireDarkFrame )
+                sourceMatched = extraMlvObjects.empty()
+                    && task.job.expectedDarkFrame == ReceiptApplier::loadedDarkFrameDigest( privateMlv );
+            if( ok && sourceMatched && checkSourceIdentity )
+            {
+                sourceMatched = matchesExpectedSource( privateMlv );
+                for( const mlvObject_t *extra : extraMlvObjects )
+                {
+                    if( !sourceMatched ) break;
+                    sourceMatched = matchesExpectedSource( extra );
+                }
+            }
+            // The private clip loaded the external dark frame by its name while it was sampled. Another file under that name
+            // gave another picture than the one on screen, so its curve is no use for editing either. (With an external dark
+            // frame there is no extra clip.)
+            const bool sameDarkFrame = !task.job.checkDarkFrame
+                || ( !task.job.liveDarkFrame.isEmpty() && darkFrameId( privateMlv ) == task.job.liveDarkFrame );
+            for( mlvObject_t *extra : extraMlvObjects )
+            {
+                closeConfiguredClip( extra );
+            }
+            if( isCancelled() )
+            {
+                result.cancelled = true;
+            }
+            else if( !sourceMatched || !sameDarkFrame )
+            {
+                result.allSamplesMeasured = false;
+                result.sourceIdentityMatched = false;
+            }
+            // ok already refuses a sample that was not rendered or not corrected.
+            else if( shouldPublishSampledCurve( ok, result.allSamplesMeasured, curve ) )
+            {
+                result.success = true;
+                result.sourceIdentityMatched = checkSourceIdentity;
+                result.curve = std::move( curve );
+            }
+        }
+        else
+        {
+            result.cancelled = true;
+        }
+
+        closeConfiguredClip( privateMlv );
+
+        if( !result.cancelled && !isCancelled() )
+        {
+            deliver( task, std::move( result ) );
+        }
+        else reportExpiry();
+    }
+
+    void deliver( const PendingTask &task, Result result )
+    {
+        if( !task.onComplete ) return;
+        // The one measured fact. The ready gate and the replay log of the player both read it: every scheduled
+        // reading was rendered and metered, by a worker, with the RAW state that was on screen.
+        result.allSamplesMeasured = result.success && result.allSamplesMeasured
+            && result.workersSampled > 0 && task.job.rawStateMatches;
+        result.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - task.startedAt ).count();
+        std::unique_lock<std::mutex> deliveryLock( *m_deliveryMutex );
+        if( !m_acceptingDeliveries || m_stopped->load( std::memory_order_acquire ) ) return;
+        if( m_generation->load( std::memory_order_acquire ) != task.job.generation ) return;
+
+        if( !task.rawReceiver )
+        {
+            /* Release *m_deliveryMutex before invoking a direct null-receiver
+             * callback so callbacks that call start()/cancel() cannot deadlock. */
+            uint64_t curInFlight = task.job.generation;
+            m_inFlightGeneration->compare_exchange_strong(
+                curInFlight, 0, std::memory_order_acq_rel );
+            CompletionCallback cb = task.onComplete;
+            deliveryLock.unlock();
+            cb( result );
+            return;
+        }
+        if( task.receiverAlive && !task.receiverAlive->load( std::memory_order_acquire ) )
+        {
+            uint64_t curInFlight = task.job.generation;
+            m_inFlightGeneration->compare_exchange_strong(
+                curInFlight, 0, std::memory_order_acq_rel );
+            return;
+        }
+
+        /* Hold *m_deliveryMutex across both checking receiverAlive and posting via
+         * Qt::QueuedConnection (which only posts an event and never invokes
+         * synchronously, so no deadlock is possible). QObject::destroyed runs with
+         * Qt::DirectConnection and acquires *m_deliveryMutex before ~QObject finishes,
+         * preventing receiver teardown from racing invokeMethod submission. Capture
+         * ONLY value/shared_ptr handles (never `this`) so even a callback already
+         * queued before stopAndJoin() / cancel() / sampler destruction is a no-op. */
+        QPointer<QObject> guard = task.receiverGuard;
+        auto genPtr = m_generation;
+        auto inFlightGenPtr = m_inFlightGeneration;
+        auto stoppedPtr = m_stopped;
+        auto alivePtr = task.receiverAlive;
+        const uint64_t expectedGen = task.job.generation;
+        CompletionCallback cb = task.onComplete;
+        QMetaObject::invokeMethod(
+            task.rawReceiver,
+            [guard, genPtr, inFlightGenPtr, stoppedPtr, alivePtr, expectedGen, cb = std::move( cb ), res = std::move( result )]()
+            {
+                uint64_t curInFlight = expectedGen;
+                inFlightGenPtr->compare_exchange_strong(
+                    curInFlight, 0, std::memory_order_acq_rel );
+                if( !guard ) return;
+                if( alivePtr && !alivePtr->load( std::memory_order_acquire ) ) return;
+                if( stoppedPtr->load( std::memory_order_acquire ) ) return;
+                if( genPtr->load( std::memory_order_acquire ) != expectedGen ) return;
+                cb( res );
+            },
+            Qt::QueuedConnection );
+    }
+
+    void runLoop()
+    {
+        std::unique_lock<std::mutex> lock( m_mutex );
+        for( ;; )
+        {
+            m_cv.wait( lock, [this]() { return m_stop || m_hasPending; } );
+            if( m_stop )
+            {
+                m_busy = false;
+                m_idleCv.notify_all();
+                return;
+            }
+            PendingTask task = std::move( m_pending );
+            m_pending = PendingTask{};
+            m_hasPending = false;
+            m_busy = true;
+            lock.unlock();
+            task.startedAt = std::chrono::steady_clock::now();
+            ++m_activity;
+            executeTask( task );
+            ++m_activity;
+            lock.lock();
+            m_busy = false;
+            if( !m_hasPending )
+            {
+                m_idleCv.notify_all();
+            }
+        }
+    }
+
+    std::shared_ptr<std::atomic<uint64_t>> m_generation;
+    std::shared_ptr<std::atomic<uint64_t>> m_inFlightGeneration;
+    std::shared_ptr<std::atomic<bool>> m_stopped;
+    std::atomic<uint64_t> m_activity{ 0 };
+    std::shared_ptr<std::mutex> m_deliveryMutex;
+    bool m_acceptingDeliveries = true;
+    QMetaObject::Connection m_receiverDestroyedConn;
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    std::condition_variable m_idleCv;
+    PendingTask m_pending;
+    bool m_hasPending = false;
+    bool m_busy = false;
+    bool m_stop = false;
+    std::unique_ptr<QThread> m_thread;
+};
+
+#endif // DYNAMIC_LOOK_ASSIST_SAMPLER_H

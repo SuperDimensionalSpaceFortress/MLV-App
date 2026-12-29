@@ -24,6 +24,7 @@
 #include <QGraphicsView>
 #include <QMetaObject>
 #include <QOpenGLContext>
+#include <QOpenGLPixelTransferOptions>
 #include <QPainter>
 #include <QPalette>
 #include <QPolygonF>
@@ -83,7 +84,7 @@ bool rectsNearlyEqual(const QRectF &a, const QRectF &b)
 
 QSize displaySizeForWindowPresent(const QGraphicsView *view,
                                   const QGraphicsPixmapItem *fallbackItem,
-                                  const QImage &image)
+                                  const QSize &sourceSize)
 {
     const QRectF viewSceneRect = view ? view->sceneRect() : QRectF();
     const QRectF sceneObjectRect =
@@ -94,12 +95,12 @@ QSize displaySizeForWindowPresent(const QGraphicsView *view,
         itemRect = fallbackItem->sceneBoundingRect();
     }
 
-    const auto rectMatchesImage = [&image](const QRectF &rect) -> bool
+    const auto rectMatchesImage = [&sourceSize](const QRectF &rect) -> bool
     {
         constexpr qreal kTolerance = 0.01;
         return !rect.isEmpty()
-            && std::abs(rect.width() - image.width()) <= kTolerance
-            && std::abs(rect.height() - image.height()) <= kTolerance;
+            && std::abs(rect.width() - sourceSize.width()) <= kTolerance
+            && std::abs(rect.height() - sourceSize.height()) <= kTolerance;
     };
 
     QRectF sceneRect;
@@ -126,11 +127,18 @@ QSize displaySizeForWindowPresent(const QGraphicsView *view,
 
     if ( sceneRect.isEmpty() )
     {
-        return image.size();
+        return sourceSize;
     }
 
     return QSize(std::max(1, qRound(sceneRect.width())),
                  std::max(1, qRound(sceneRect.height())));
+}
+
+QSize displaySizeForWindowPresent(const QGraphicsView *view,
+                                  const QGraphicsPixmapItem *fallbackItem,
+                                  const QImage &image)
+{
+    return displaySizeForWindowPresent(view, fallbackItem, image.size());
 }
 
 /* Frame-grab telemetry: when MLVAPP_FRAME_GRAB_DIR is set, save the exact display
@@ -429,6 +437,8 @@ GpuDisplayViewport::GpuDisplayViewport(QWidget *parent)
 
 GpuDisplayViewport::~GpuDisplayViewport()
 {
+    if (context())
+        disconnect(context(), &QOpenGLContext::aboutToBeDestroyed, this, &GpuDisplayViewport::cleanupGLResources);
     cleanupGLResources();
 }
 
@@ -728,7 +738,8 @@ bool GpuDisplayViewport::readGpuReconSourceBayer16Texture(QGraphicsView *view,
 bool GpuDisplayViewport::presentImage(QGraphicsView *view,
                                       QGraphicsPixmapItem *fallbackItem,
                                       const QImage &image,
-                                      const PresentationOptions &options)
+                                      const PresentationOptions &options,
+                                      const QSize &displaySize)
 {
     maybeGrabDisplayFrame(image);
 
@@ -737,9 +748,11 @@ bool GpuDisplayViewport::presentImage(QGraphicsView *view,
     // installed in that mode.
     if ( !image.isNull() )
     {
-        const QSize displaySize =
-            displaySizeForWindowPresent(view, fallbackItem, image);
-        if ( GpuDisplayWindow::presentImageIfActive(image, displaySize, options.presentationSerial) )
+        const QSize effectiveDisplaySize =
+            (displaySize.width() > 0 && displaySize.height() > 0)
+                ? displaySize
+                : displaySizeForWindowPresent(view, fallbackItem, image);
+        if ( GpuDisplayWindow::presentImageIfActive(image, effectiveDisplaySize, options.presentationSerial) )
             return true;
     }
     else if ( GpuDisplayWindow::clearIfActive() )
@@ -764,8 +777,27 @@ bool GpuDisplayViewport::presentRgb16(QGraphicsView *view,
                                       const uint16_t *imageData,
                                       int width,
                                       int height,
-                                      const PresentationOptions &options)
+                                      const PresentationOptions &options,
+                                      bool allowGlWindowRouting,
+                                      const QSize &displaySize)
 {
+    // Hybrid CPU-decode + OpenGL display shader: only when explicitly admitted for the hybrid
+    // OpenGL backend (never on CUDA sessions), route the 16-bit RGB frame directly to the
+    // QOpenGLWindow's GLSL display shader using the current frame's computed scene display size
+    // (never a stale fallback pixmap from a prior clip). Fails closed back to CPU on refusal.
+    if ( allowGlWindowRouting && imageData && width > 0 && height > 0 )
+    {
+        const QSize effectiveDisplaySize =
+            (displaySize.width() > 0 && displaySize.height() > 0)
+                ? displaySize
+                : QSize(width, height);
+        if ( GpuDisplayWindow::presentRgb16IfActive(imageData, width, height, options, effectiveDisplaySize) )
+        {
+            if ( fallbackItem ) fallbackItem->setVisible(false);
+            return true;
+        }
+    }
+
     GpuDisplayViewport *viewport = from(view);
     if ( !viewport || !imageData || width <= 0 || height <= 0 )
     {
@@ -974,10 +1006,9 @@ void GpuDisplayViewport::initializeGL()
 
     if ( context() )
     {
-        connect(context(), &QOpenGLContext::aboutToBeDestroyed, this, [this]()
-        {
-            cleanupGLResources();
-        }, Qt::UniqueConnection);
+        // Qt rejects UniqueConnection for lambdas. Use the member directly.
+        connect(context(), &QOpenGLContext::aboutToBeDestroyed, this,
+                &GpuDisplayViewport::cleanupGLResources, Qt::UniqueConnection);
     }
 
     if ( viewportAbPrimeEnabled() && !m_abPrimed )
@@ -1254,7 +1285,10 @@ void GpuDisplayViewport::setPresentedImage(const QImage &image, const Presentati
         qInfo().nospace() << "viewport_diag setPresentedImage imgNull=" << image.isNull()
             << " w=" << image.width() << " h=" << image.height()
             << " fmt=" << static_cast<int>(image.format());
-    m_pendingImage = image.format() == QImage::Format_RGBA8888
+    const bool canDirectRgbUpload =
+        image.format() == QImage::Format_RGB888
+        && image.bytesPerLine() == image.width() * 3;
+    m_pendingImage = ( image.format() == QImage::Format_RGBA8888 || canDirectRgbUpload )
         ? image.copy()
         : image.convertToFormat(QImage::Format_RGBA8888);
     m_pendingTextureBytes.clear();
@@ -1443,6 +1477,9 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconTexture(
         m_texture->setWrapMode(QOpenGLTexture::ClampToEdge);
         m_textureIs16Bit = true;
         m_textureIsBayer16 = true;
+        // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r5: a fresh allocation is never startup (PlaybackSlipHistogram.h).
+        // r5 iteration 1 (r5 adversary pass 11 A1): a GL name plus Qt's storage request (GpuPreviewProcessing.h).
+        if ( m_texture->isCreated() && m_texture->isStorageAllocated() ) setupTiming.texture_allocated = true;
     }
     const double samplingStartMs = elapsedMs();
     setupTiming.realloc_ms += samplingStartMs - partStartMs;
@@ -1600,6 +1637,10 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
         return fail(QStringLiteral("GPU playback recon AMaZE texture-present Bayer input is incomplete"));
     }
     if ( handoffMode ) handoffMode->clear();
+    if ( gpuAmazeDebayerInlineDrainBroken() )
+    {
+        return fail(QStringLiteral("GPU playback recon AMaZE inline drain quarantine active; falling back to CPU"));
+    }
 
     QElapsedTimer wallTimer;
     wallTimer.start();
@@ -1680,6 +1721,8 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
         m_textureIs16Bit = true;
         m_textureIsBayer16 = false;
         gpuPresentEventNoteTextureRealloc("viewport_rgba16_texture_realloc", width, height);
+        // r5: a fresh RGBA16 output allocation (iteration 1, pass 11 A1: a GL name plus Qt's storage request)
+        if ( m_texture->isCreated() && m_texture->isStorageAllocated() ) setupTiming.texture_allocated = true;
     }
     if ( !m_gpuReconSourceTexture
       || m_gpuReconSourceTexture->width() != width
@@ -1693,6 +1736,9 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
         m_gpuReconSourceTexture->allocateStorage(QOpenGLTexture::Red, QOpenGLTexture::UInt16);
         m_gpuReconSourceTexture->setWrapMode(QOpenGLTexture::ClampToEdge);
         gpuPresentEventNoteTextureRealloc("viewport_r16_texture_realloc", width, height);
+        // r5: a fresh R16 source allocation (iteration 1, pass 11 A1: a GL name plus Qt's storage request)
+        if ( m_gpuReconSourceTexture->isCreated() && m_gpuReconSourceTexture->isStorageAllocated() )
+            setupTiming.texture_allocated = true;
     }
     const double samplingStartMs = elapsedMs();
     setupTiming.realloc_ms += samplingStartMs - partStartMs;
@@ -1711,6 +1757,7 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
     QString directFailureReason;
     bool reconOk = false;
     bool amazeOk = false;
+    bool directAmazeDrainBroken = false;
 
     {
         llrpGpuPlaybackReconTiming_t directReconTiming;
@@ -1750,19 +1797,25 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
           && deviceWidth == width
           && deviceHeight == height )
         {
+            GpuAmazePresentRoute directAmazeRoute = GpuAmazePresentRoute::Inline;
             const double directAmazeStartMs = elapsedMs();
             const bool directAmazeOk =
-                gpuAmazeDebayerRenderPostWbGlTextureFromDeviceBayer16(
+                gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16(
+                    options.presentationSerial,
                     deviceBayer16,
                     m_texture->textureId(),
                     width,
                     height,
                     blackLevel,
                     wbMultipliers,
+                    validationProbeTexture,
+                    false,
                     &directAmazeReason,
                     &directAmazeRenderer,
                     &directAmazeTiming,
-                    reducedHnyquist);
+                    reducedHnyquist,
+                    &directAmazeRoute,
+                    &directAmazeDrainBroken);
             const double directAmazeWallMs = elapsedMs() - directAmazeStartMs;
             if ( directAmazeOk )
             {
@@ -1792,6 +1845,7 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
                     handoffModeValue = retainedDeviceValid
                         ? QStringLiteral("retained_device_bayer16")
                         : QStringLiteral("direct_device_bayer16");
+                    setupTiming.amaze_route = gpuAmazePresentRouteName(directAmazeRoute);
                     m_gpuReconSourceTextureCurrent = validationProbeTexture;
                 }
                 else
@@ -1817,8 +1871,10 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
         }
     }
 
-    if ( !reconOk || !amazeOk )
+    const bool drainBroken = directAmazeDrainBroken || gpuAmazeDebayerInlineDrainBroken();
+    if ( !drainBroken && ( !reconOk || !amazeOk ) )
     {
+        setupTiming.amaze_route = "none";
         const double reconStartMs = elapsedMs();
         reconOk =
             llrpGpuPlaybackReconRunGlTexture(state,
@@ -1845,6 +1901,7 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
         amazeWallMs = elapsedMs() - amazeStartMs;
         if ( reconOk && amazeOk )
         {
+            setupTiming.amaze_route = "bridge";
             handoffModeValue = QStringLiteral("gl_r16_bridge");
             m_gpuReconSourceTextureCurrent = true;
         }
@@ -1853,7 +1910,16 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
             amazeReason = directFailureReason;
         }
     }
+    else if ( drainBroken && ( !reconOk || !amazeOk ) )
+    {
+        setupTiming.amaze_route = "none";
+        if ( !directFailureReason.isEmpty() && amazeReason.isEmpty() )
+        {
+            amazeReason = directFailureReason;
+        }
+    }
     const bool ok = reconOk && amazeOk;
+    const bool anyDrainBroken = drainBroken || gpuAmazeDebayerInlineDrainBroken();
     // HFR-NATIVE-M16-1457-GUI-TEXTURE-PRESENT-OFFLOAD-1 K1 (adversary A1): the AMaZE-only parts, as
     // GpuDisplayWindow records them, so the viewport path's split is not zero
     if ( amazeTiming.available )
@@ -1866,6 +1932,16 @@ bool GpuDisplayViewport::setPresentedGpuPlaybackReconAmazePostWbTexture(
         *timing = llrpGpuPlaybackReconCombineTiming(
             &reconTiming, amazeTiming.available, amazeTiming.uploadMs,
             amazeTiming.kernelMs, amazeTiming.downloadMs, amazeTiming.totalMs);
+    }
+    if ( !ok && anyDrainBroken )
+    {
+        m_pendingTextureFromGpuAmaze = false;
+        m_pendingTextureFromGpuRecon = false;
+        m_pendingTextureIsBayer16 = false;
+        if ( madeCurrent ) doneCurrent();
+        return fail(amazeReason.isEmpty()
+            ? QStringLiteral("GPU playback recon AMaZE inline drain quarantine active; falling back to CPU")
+            : amazeReason);
     }
     if ( !ok )
     {
@@ -2076,27 +2152,32 @@ void GpuDisplayViewport::updateTextureIfNeeded()
     }
 
     updateProcessingTexturesIfNeeded();
+    const bool directRgb8 =
+        !m_pendingTextureIsBayer16
+        && !m_pendingTextureIs16Bit
+        && m_pendingImage.format() == QImage::Format_RGB888
+        && m_pendingImage.bytesPerLine() == m_pendingImage.width() * 3;
+    const QOpenGLTexture::TextureFormat targetTexFormat =
+        m_pendingTextureIsBayer16
+            ? QOpenGLTexture::R16_UNorm
+            : ( m_pendingTextureIs16Bit
+                  ? QOpenGLTexture::RGBA16_UNorm
+                  : ( directRgb8 ? QOpenGLTexture::RGB8_UNorm : QOpenGLTexture::RGBA8_UNorm ) );
     if ( !m_texture
       || m_texture->width() != pendingWidth()
       || m_texture->height() != pendingHeight()
       || m_textureIs16Bit != m_pendingTextureIs16Bit
-      || m_textureIsBayer16 != m_pendingTextureIsBayer16 )
+      || m_textureIsBayer16 != m_pendingTextureIsBayer16
+      || m_texture->format() != targetTexFormat )
     {
         destroyTexture();
         m_texture = new QOpenGLTexture(QOpenGLTexture::Target2D);
-        if ( m_pendingTextureIsBayer16 )
-        {
-            m_texture->setFormat(QOpenGLTexture::R16_UNorm);
-        }
-        else
-        {
-            m_texture->setFormat(m_pendingTextureIs16Bit ? QOpenGLTexture::RGBA16_UNorm
-                                                         : QOpenGLTexture::RGBA8_UNorm);
-        }
+        m_texture->setFormat(targetTexFormat);
         m_texture->setSize(pendingWidth(), pendingHeight());
         m_texture->setMipLevels(1);
-        m_texture->allocateStorage(m_pendingTextureIsBayer16 ? QOpenGLTexture::Red
-                                                             : QOpenGLTexture::RGBA,
+        m_texture->allocateStorage(m_pendingTextureIsBayer16
+                                       ? QOpenGLTexture::Red
+                                       : ( directRgb8 ? QOpenGLTexture::RGB : QOpenGLTexture::RGBA ),
                                    m_pendingTextureIs16Bit ? QOpenGLTexture::UInt16
                                                            : QOpenGLTexture::UInt8);
         m_texture->setWrapMode(QOpenGLTexture::ClampToEdge);
@@ -2120,6 +2201,15 @@ void GpuDisplayViewport::updateTextureIfNeeded()
         m_texture->setData(QOpenGLTexture::RGBA,
                            QOpenGLTexture::UInt16,
                            m_pendingTextureBytes.constData());
+    }
+    else if ( directRgb8 )
+    {
+        QOpenGLPixelTransferOptions uploadOpts;
+        uploadOpts.setAlignment(1);
+        m_texture->setData(QOpenGLTexture::RGB,
+                           QOpenGLTexture::UInt8,
+                           m_pendingImage.constBits(),
+                           &uploadOpts);
     }
     else
     {
@@ -2146,19 +2236,23 @@ void GpuDisplayViewport::ensureProgram()
 
 void GpuDisplayViewport::destroyTexture()
 {
-    if ( m_texture || m_gpuReconSourceTexture )
+    const bool drainQuarantined =
+        gpuAmazeDebayerInlineDrainBroken() || llrpGpuPlaybackReconDrainBroken() != 0;
+    if ( !drainQuarantined && ( m_texture || m_gpuReconSourceTexture ) )
     {
         gpuAmazeDebayerResetR16TextureBackendResources();
         llrpGpuPlaybackReconResetGlTextureResources();
     }
+    const bool textureDeleteQuarantined =
+        drainQuarantined || gpuAmazeDebayerInlineDrainBroken() || llrpGpuPlaybackReconDrainBroken() != 0;
     if ( m_texture )
     {
-        delete m_texture;
+        if ( !textureDeleteQuarantined ) delete m_texture;
         m_texture = nullptr;
     }
     if ( m_gpuReconSourceTexture )
     {
-        delete m_gpuReconSourceTexture;
+        if ( !textureDeleteQuarantined ) delete m_gpuReconSourceTexture;
         m_gpuReconSourceTexture = nullptr;
     }
     m_gpuReconSourceTextureCurrent = false;

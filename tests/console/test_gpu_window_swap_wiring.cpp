@@ -297,7 +297,7 @@ TEST(GpuWindowSwapWiring, BothPresentRoutesCallTheFateTelemetryBeforeMutatingPen
         QStringLiteral("if ( swapTelemetryEnabled() ) noteSupersededBeforePaint(presentationSerial);"),
         setImageAt);
     const int setImagePendingWriteAt = source.indexOf(
-        QStringLiteral("m_pendingImage = image.format()"), setImageAt);
+        QStringLiteral("m_pendingImage = "), setImageAt);
     ASSERT_TRUE(setImageAt >= 0);
     ASSERT_TRUE(setImageNoteAt > setImageAt);
     ASSERT_TRUE(setImagePendingWriteAt > setImageNoteAt);
@@ -1391,12 +1391,17 @@ TEST(GpuPresentTailTiming, TailMarkersTakeNoGlCallAndNoAllocation)
     r1Rest.remove(QStringLiteral("paintGL();")).remove(swapCall);
     ASSERT_EQ(0, r1Rest.count(QRegularExpression(QStringLiteral("gl\\w*\\s*\\("),
                                                  QRegularExpression::CaseInsensitiveOption)));
-    // The swap-return stamp follows the swap with only the swapCallMs line between.
+    // The swap-return stamp follows the swap with only the swapCallMs line between (PLAYBACK-AV-SYNC-CONTINUOUS-1 r11, sol pass 26
+    // A2: and the A/V hand-off stamp, the swap's very next statement, a stage-clock read with no GL call and no allocation).
+    const QString handOffStamp = QStringLiteral(
+        "m_lastPresentTailTiming.swap_return_stage_time = mlv_stage_timing_now();   // PLAYBACK-AV-SYNC-CONTINUOUS-1 r11: the A/V hand-off");
     const int swapAt = r1.indexOf(swapCall);
     const int stampAt = r1.indexOf(swapStamp);
     ASSERT_TRUE(swapAt >= 0 && stampAt > swapAt);
-    ASSERT_EQ(swapCallMsLine.toStdString(),
-              r1.mid(swapAt + swapCall.size(), stampAt - swapAt - swapCall.size()).trimmed().toStdString());
+    QString between = r1.mid(swapAt + swapCall.size(), stampAt - swapAt - swapCall.size()).trimmed();
+    ASSERT_TRUE(between.startsWith(handOffStamp));
+    between.remove(0, handOffStamp.size());
+    ASSERT_EQ(swapCallMsLine.toStdString(), between.trimmed().toStdString());
 
     // r2: the setup-start tail block, after setupStartMs and before ensurePreviewProcessingProgram().
     const int setupStartAt = body.indexOf(QStringLiteral("const double setupStartMs = elapsedMs();"));

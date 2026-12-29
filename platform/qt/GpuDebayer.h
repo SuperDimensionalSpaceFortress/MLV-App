@@ -95,6 +95,8 @@ bool gpuAmazeDebayerRenderPostWbGlTexture(const float * inputRawFrame,
                                           GpuAmazeDebayerBackendTiming * timing = nullptr);
 GpuAmazeDebayerBackendAvailability gpuAmazeDebayerProbeR16TextureBackend(void);
 void gpuAmazeDebayerResetR16TextureBackendResources(void);
+bool gpuAmazeDebayerInlineDrainBroken(void);
+void gpuAmazeDebayerSkipRuntimeDestructionOnExit(void);
 /* The two live runs below take reducedHnyquist: true for a reduced (x2/x4) recon
  * texture (playbackReconTextureIsReduced, PlaybackScaling.h), false otherwise. The
  * sticky AMaZE flag is set to it immediately before each run; true on a DLL without
@@ -109,7 +111,8 @@ bool gpuAmazeDebayerRenderPostWbGlTextureFromR16GlTexture(unsigned int inputR16G
                                                           QString * reason = nullptr,
                                                           QString * rendererDescription = nullptr,
                                                           GpuAmazeDebayerBackendTiming * timing = nullptr,
-                                                          bool reducedHnyquist = false);
+                                                          bool reducedHnyquist = false,
+                                                          bool * outDrainBroken = nullptr);
 bool gpuAmazeDebayerRenderPostWbGlTextureFromDeviceBayer16(const uint16_t *deviceBayer16,
                                                            unsigned int outputRgba16GlTexture,
                                                            int width,
@@ -119,7 +122,55 @@ bool gpuAmazeDebayerRenderPostWbGlTextureFromDeviceBayer16(const uint16_t *devic
                                                            QString * reason = nullptr,
                                                            QString * rendererDescription = nullptr,
                                                            GpuAmazeDebayerBackendTiming * timing = nullptr,
-                                                           bool reducedHnyquist = false);
+                                                           bool reducedHnyquist = false,
+                                                           bool * outDrainBroken = nullptr);
+enum class GpuAmazePresentRoute
+{
+    Inline = 0,
+    Slot = 1,
+    SlotFallback = 2,
+    WarmReuse = 3,
+};
+inline const char * gpuAmazePresentRouteName(GpuAmazePresentRoute route)
+{
+    switch ( route )
+    {
+    case GpuAmazePresentRoute::Slot: return "slot";
+    case GpuAmazePresentRoute::SlotFallback: return "slot_fallback";
+    case GpuAmazePresentRoute::WarmReuse: return "warm_reuse";
+    default: return "inline";
+    }
+}
+bool gpuAmazeDebayerOffloadEnabledByEnvironment(void);
+bool gpuAmazeDebayerLaunchPostWbToDeviceSlot(const uint16_t * deviceBayer16,
+                                             quint64 frameSerial,
+                                             int width,
+                                             int height,
+                                             int blackLevel,
+                                             const double wbMultipliers[3],
+                                             bool reducedHnyquist,
+                                             int * outSlot = nullptr,
+                                             quint64 * outLaunchSeq = nullptr,
+                                             QString * reason = nullptr,
+                                             bool * outInputDrainVerified = nullptr);
+bool gpuAmazeDebayerWaitDeviceSlot(int slot, quint64 launchSeq);
+void gpuAmazeDebayerResetOffloadRing(void);
+bool gpuAmazeDebayerPresentPostWbGlTextureFromDeviceBayer16(
+    quint64 presentationSerial,
+    const uint16_t * deviceBayer16,
+    unsigned int outputRgba16GlTexture,
+    int width,
+    int height,
+    int blackLevel,
+    const double wbMultipliers[3],
+    bool validationProbe,
+    bool warmOutputReused,
+    QString * reason = nullptr,
+    QString * rendererDescription = nullptr,
+    GpuAmazeDebayerBackendTiming * timing = nullptr,
+    bool reducedHnyquist = false,
+    GpuAmazePresentRoute * outRoute = nullptr,
+    bool * outDrainBroken = nullptr);
 /* PLAYBACK-CUDA-HONOUR-SCALE-1 r3: the live AMaZE DLL exports the optional
  * reduced H-Nyquist symbol. Presenters refuse a reduced texture present when it does
  * not, with gpuAmazeDebayerReducedHnyquistMissingReason(). Process-wide counters for

@@ -185,7 +185,10 @@ inline bool finalPathOf(HANDLE handle, DWORD flags, QString *out, DWORD *error)
 inline DirIdentity identityOf(const QString &path)
 {
     DirIdentity id;
-    const std::wstring native = QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath()).toStdWString();
+    std::wstring native = QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath()).toStdWString();
+    // INAPP-BATCH-SPLIT-C-GUI-1 r7: past MAX_PATH CreateFileW opens only the \\?\ form (Qt's own file calls add it).
+    if (native.size() >= MAX_PATH && native.compare(0, 4, L"\\\\?\\") != 0)
+        native = native.compare(0, 2, L"\\\\") == 0 ? L"\\\\?\\UNC\\" + native.substr(2) : L"\\\\?\\" + native;
     // FILE_FLAG_BACKUP_SEMANTICS opens a directory; without FILE_FLAG_OPEN_REPARSE_POINT a junction or
     // symlink is followed, so the handle is the target directory itself.
     const HANDLE handle = CreateFileW(native.c_str(), FILE_READ_ATTRIBUTES,

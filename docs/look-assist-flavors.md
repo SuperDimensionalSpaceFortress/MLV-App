@@ -19,7 +19,120 @@ assist active; it should have an aesthetic cinematic color grade.*
 The code is one table, `kCinematicFlavorDeltas` in `src/batch/LookAssistAnalysis.cpp`, read through
 `lookAssistCinematicDeltasForScene()`. `presetForLookAssistScene()` takes a trailing `flavor` argument that
 defaults to Classic; Classic returns before any flavor code runs. The flavor is laid over a preset by
-`lookAssistApplyFlavorDeltas()`, which `presetForLookAssistScene()` itself ends in.
+`lookAssistApplyFlavorDeltas()`, which `presetForLookAssistScene()` itself ends in. A last argument, off by
+default, says that Dynamic is on.
+
+## Dynamic exposure and white balance
+
+With Dynamic off, a grade has the values and the number of renders it had before Dynamic existed, in the GUI and in
+batch. Three steps of the initial look run only with Dynamic on: the night shadow protection of Cinematic (below), the
+warmer second try after a tungsten solve that came out slightly too blue, and the check of the original white balance
+(see Reporting). A click on Dynamic makes the grade again when one of these steps matters for it and the sliders and the
+chroma smoothing are as the grade left them. That click, and every click that switches Dynamic off, first waits up to two
+seconds for renders and frame preparations, running or queued, and for the warm-up of the playback route. A grade that is
+made again also waits for an analysis on another thread. A click that switches Dynamic on and keeps the grade waits as
+long at most for one thing, the RAW state of the clip, which the load of a dark frame can hold. If any of these is still
+busy then, the check box goes back and nothing has changed: mode, keyframes and sliders always change together. The
+answer can come later than two seconds by the one frame that the prefetch is decoding. An edited grade, or one that came
+with a session file, keeps its sliders and its chroma smoothing. A session saved before a clip has its first grade, or
+while a click has the grade made again, holds the clip as not graded yet. It is graded when the session is opened, and
+until then every later save says the same.
+
+Two repairs count for both modes. With Fast Dual ISO and rows picked by hand, the analysis reads the picture with those
+rows, as shown. A row pattern that is picked while a frame is drawing reaches the decoder when that render ends. The
+resets of the HQ Dual ISO calibration (another dark frame, another row pattern, the two sliders) do with Dynamic off what
+they always did.
+
+The initial look is a preview. During the last 30% of analysis, private workers sample
+the clip with the same RAW corrections, Dual ISO settings and exposure anchor. The
+sampler keeps thumbnail color at neutral vibrance so colored objects can be distinguished
+from neutral surfaces. When both frames have enough near-neutral midtones, temperature
+and tint follow the difference between the sample and the graded reference frame.
+This preserves intentional warmth or coolness under constant light and avoids a second
+decode for a single patch. Dark frames, strong casts and sparse neutral evidence retain the
+isolated RAW patch solve and its stability checks. If the patch is missing or rejected,
+the fallback measures color relative to the graded anchor even below the midtone
+threshold. Both neutral colors are scaled to the dimmer one's intensity before
+comparison. A change in brightness alone therefore preserves the anchor balance.
+If either thumbnail used whole-image medians because its neutral histogram was
+too small, the fallback keeps the anchor balance.
+
+Sampling with an external dark frame uses one private clip. A second open could
+validate a different file or silently lose the correction. For parallel sampling
+with other settings, check how many workers returned valid non-anchor samples
+as well as how many threads started.
+
+For regression checks, compare the same frame, clip, receipt, anchor, flavor and display
+scale before and after sampling. Strict log comparisons require matching RAW levels,
+chroma smoothing, Dual ISO mode, interpolation, alias map, full-resolution setting,
+requested scale, quality mode and receipt presence. The sampler logs RAW correction
+status and SHA-256 digests of the job inputs and the landed keyframes. The input
+digest includes the saved receipt fields, clip GUID, frame count, downscale and
+white-balance bounds. Verify source and external file contents separately. Strict
+comparison requires new logs containing both digests. The first Play after
+completion must start on the frame requested by the refresh. Record both luma and
+RGB on neutral surfaces. Include a
+lighting change as a control and compare complete curves across worker counts. Run
+`tools/profiling/compare_look_assist_apply.py CONTROL TREATMENT --require-dynamic --json`
+for matching smoke runs. Record both logs with a release build: a debug build writes its source
+place behind each trace line, and strict comparison refuses such a log.
+
+The report separates initial analysis from `dynamic_ms` and
+matches logged sampling inputs, keyframe summaries, refresh and Play positions.
+The dynamic interval includes result delivery and GPU configuration prewarming.
+Use separate instrumentation to isolate sampling compute time. It rejects
+Play before completion and the corresponding frame refresh request. The request alone
+does not prove presentation. Disabling Dynamic clears the earlier refresh.
+Strict replay requires an unambiguous Play on the loaded clip with matching
+cut bounds. A backward clock step invalidates the affected timing intervals
+while event order still follows the log. A stable clip may legitimately have one keyframe.
+The log check establishes ordering. Check rendered images separately for color and clipping.
+
+### Preventing a repeat
+
+Run the following checks when changing metering, receipts, keyframing or presentation.
+Keep camera footage, captures and identifying paths on the authorized machines.
+
+1. **Before review**, run the console LookAssist suites, the pipeline
+   LookAssistDynamicPipeline suite with the Dual ISO fixture present and the Qt
+   playbackQualityYieldsToStatusMessages test. Record a missing fixture as a coverage
+   gap. Exercise both sides of each WB threshold, including unverifiable, saturated,
+   sparse, neon and low-light controls. A colored test patch must survive thumbnail
+   processing. Compare the whole serialized curve from one configured handle with
+   the parallel sampler. Repeat after changing worker setup or cancellation.
+2. **On a rendered replay**, hold clip, frame index, sampling anchor, receipt, manual
+   trims and presentation geometry fixed. Capture before completion and after the
+   frame refresh. Compare each of the five flavors with its own reference. Include
+   two adjacent shots under constant light and a genuine lighting transition. Inspect
+   shadow texture, skin, neutral patches and highlights. Similar Kelvin values alone
+   cannot establish accuracy. Use a calibrated gray target when one is available.
+3. **On hardware**, record build hash, active unlocked display, keepalive result,
+   requested and observed processing route, first Play and completion events. Exercise
+   CPU and OpenGL on all four test hosts and CUDA where supported. Inspect progress at
+   narrow and wide widths and after clearing the message. An unavailable backend,
+   fallback or failed wake leaves that route unverified. Keep visual checks separate
+   from timing runs. Repeat matched trials and report startup, sampling and first
+   presentation separately. Discard invalid timings including clock reversals.
+
+Run the synthetic negative controls with
+`python -m unittest discover -s tools/repo_hygiene -p "test_*look_assist*.py"`.
+When adding a test class run
+`python -m unittest tools.repo_hygiene.test_ci_unittest_shard` to verify measured
+runtime rows in both profiles and the resulting shard budgets.
+For local PNG checks install Pillow and run
+`python tools/profiling/check_look_assist_frames.py preview.png final.png`.
+Use `--reference-content` and `--candidate-content` to exclude letterboxing.
+Supply both `--reference-neutral` and `--candidate-neutral` to check a known
+neutral area. Each box uses original PNG pixel coordinates, left and top inclusive,
+right and bottom exclusive. Omit the neutral boxes only for exposure-only checks.
+
+The initial backlit replay flags mean luma shifts over 20%, increases over five
+percentage points below code 10 or one point above 245, and changes over six codes
+in any neutral channel difference. These are investigation thresholds for this
+stable scene. Confirm matching content and inspect the image even on a pass.
+A shifted crop, different moment, intentional grade change or legitimate lighting
+transition needs its own matched reference. Preserve failing references and the
+reason for any new baseline. Never refresh a golden automatically.
 
 ## The Cinematic table
 
@@ -44,7 +157,10 @@ Intent, column by column:
 * **Pivot -**: gives back a little of the mid-tone brightness the contrast takes (measured on the fixtures: a
   lower pivot brightens, a higher one darkens).
 * **Shadows -**: lifted-but-not-milky blacks. Classic lifts the shadows (that is what makes a dark clip visible);
-  Cinematic lifts them less. Night keeps most of its rescue lift.
+  Cinematic lifts them less. With Dynamic on, and only then, on a Night frame with a flat RAW floor and a display
+  median of 1–4, Cinematic keeps half of the recovered shadows and adds 30 contrast points. This requires visible
+  highlight detail (p99 above 16 and at most 210), no neon spike and at most 0.2% above video white.
+  Exposure, white balance, highlight roll-off and color follow the usual rules.
 * **Highlights -**: highlights rolled off harder than Classic: controlled, not clipped-looking.
 * **Vibrance +**: modest. Richer colour, never a saturation push.
 * **Exposure 0**: deliberately held at Classic's. The white-balance refinement renders the picture at the preset's
@@ -292,11 +408,13 @@ own corner of the look space, and the white balance and exposure are still Class
   strengthened by this card (it was +20..+40 contrast, -10..-20 shadows) so it separates from Classic.
 * **Film grade** -- matte: less contrast than Cinematic, **lifted** shadows (with film-v3's black lift), muted colour,
   so the teal / warm split reads as the grade.
-* **Kodak Vision3 50D** -- clean daylight stock: crisp contrast with open shadows and brighter, less-rolled
-  highlights, and by far the richest colour (the vibrance column includes `kVision50dVibranceDelta`, +12). Night carries
-  the most vibrance and opens the shadows further, because colour reads least in a dark picture; past about +65 total
-  vibrance the GPU display shader drifted from the engine on the Night real-frame parity case, so shadows carry the rest.
-* **ARRI Alexa** -- gentle contrast, a long soft highlight roll-off, lower saturation (below).
+* **Kodak Vision3 50D** -- clean vivid daylight stock: crisp contrast with open shadows and brighter, less-rolled
+  highlights, and by far the richest colour (the vibrance column includes `kVision50dVibranceDelta`, +12). BrightSun
+  keeps the full +43 daylight punch; Shade and ArtificialLights moderate vibrance to +34 so shaded neutral and skin
+  regions stay free of clipped saturation or cast; Night moderates vibrance to +48 and opens the shadows further (+30)
+  so dark footage stays distinct without over-amplifying shadow noise or drifting from the GPU display shader.
+* **ARRI Alexa** -- clean neutral blacks (no lifted matte fade), anchored shadows, gentle lower contrast, a long
+  strictly concave soft highlight roll-off, and organic skin-friendly saturation (below).
 
 A test pins each table against the code (`LookAssistFlavors.TheDocumentedFlavorToneTablesAreTheCodeTables`).
 
@@ -305,10 +423,10 @@ Film grade:
 <!-- film-tone-table:begin -->
 | Scene | Exposure | Contrast | Pivot | Shadows | Highlights | Vibrance |
 |---|---|---|---|---|---|---|
-| Night | 0 | +10 | -3 | +48 | -20 | -36 |
-| ArtificialLights | 0 | +10 | -3 | +48 | -20 | -36 |
-| Shade | 0 | +10 | -3 | +48 | -20 | -36 |
-| BrightSun | 0 | +10 | -3 | +48 | -20 | -36 |
+| Night | 0 | +22 | -6 | +62 | -10 | -38 |
+| ArtificialLights | 0 | +22 | -6 | +62 | -10 | -38 |
+| Shade | 0 | +22 | -6 | +62 | -10 | -38 |
+| BrightSun | 0 | +22 | -6 | +62 | -10 | -38 |
 <!-- film-tone-table:end -->
 
 Kodak Vision3 50D:
@@ -316,10 +434,10 @@ Kodak Vision3 50D:
 <!-- vision50d-tone-table:begin -->
 | Scene | Exposure | Contrast | Pivot | Shadows | Highlights | Vibrance |
 |---|---|---|---|---|---|---|
-| Night | 0 | +50 | -5 | +20 | +10 | +65 |
-| ArtificialLights | 0 | +40 | -5 | 0 | +5 | +43 |
-| Shade | 0 | +35 | -5 | 0 | +5 | +43 |
-| BrightSun | 0 | +35 | -5 | 0 | +5 | +43 |
+| Night | 0 | +56 | -7 | +30 | +18 | +48 |
+| ArtificialLights | 0 | +32 | -5 | +24 | +20 | +34 |
+| Shade | 0 | +56 | -5 | +8 | +24 | +34 |
+| BrightSun | 0 | +30 | -5 | +16 | +18 | +43 |
 <!-- vision50d-tone-table:end -->
 
 ARRI Alexa:
@@ -327,10 +445,10 @@ ARRI Alexa:
 <!-- alexa-tone-table:begin -->
 | Scene | Exposure | Contrast | Pivot | Shadows | Highlights | Vibrance |
 |---|---|---|---|---|---|---|
-| Night | 0 | -8 | 0 | +3 | -42 | -42 |
-| ArtificialLights | 0 | -8 | 0 | +3 | -42 | -28 |
-| Shade | 0 | -8 | 0 | +3 | -42 | -28 |
-| BrightSun | 0 | -8 | 0 | +3 | -42 | -28 |
+| Night | 0 | -22 | +6 | +2 | -60 | -34 |
+| ArtificialLights | 0 | -38 | +14 | -24 | -80 | -12 |
+| Shade | 0 | -38 | +14 | -24 | -80 | -12 |
+| BrightSun | 0 | -38 | +14 | -24 | -80 | -12 |
 <!-- alexa-tone-table:end -->
 
 ### The distinctness floor
@@ -363,28 +481,31 @@ that looks like Arri Alexa ... Feel free to use the name despite trademark."*). 
 Alexa-like (Cinematic and Vision50d are the two most contrasty, Film grade is a split-tone grade), so it is a new flavor,
 not a rename.
 
-**ARRI Alexa = its own tone row (above) + its own gradation curve (`alexa-v1`).** The tone row is gentle contrast, a
-strong highlight-slider roll-off and lower vibrance. The curve, each control point `y = x + s * (y_full - x)` at the
-scene's strength `s` (`kAlexaGradeStrength`: Night 0.70, every other scene 1.0):
+**ARRI Alexa = its own tone row (above) + its own gradation curve (`alexa-v1`).** The tone row gives clean anchored
+shadows, gentle lower contrast, a strong highlight-slider roll-off, and organic skin-friendly vibrance. The curve, each
+control point `y = x + s * (y_full - x)` at the scene's strength `s` (`kAlexaGradeStrength`: Night 0.70, every other
+scene 1.0):
 
 <!-- alexa-table:begin -->
 | Line | Knots at full strength |
 |---|---|
-| Y | (1e-5, 0.010) (0.18, 0.176) (0.45, 0.455) (0.70, 0.688) (0.88, 0.835) (1, 0.945) |
+| Y | (1e-5, 1e-5) (0.18, 0.162) (0.45, 0.418) (0.70, 0.630) (0.88, 0.766) (1, 0.844) |
 | R | (1e-5, 1e-5) (0.35, 0.354) (0.65, 0.657) (1, 1) |
 | G | (1e-5, 1e-5) (0.35, 0.351) (0.65, 0.651) (1, 1) |
 | B | (1e-5, 1e-5) (0.35, 0.347) (0.65, 0.646) (1, 1) |
 <!-- alexa-table:end -->
 
-* **Y:** a slight toe and a long, soft shoulder from 0.70 up, with white rolled to 0.945: highlights compress instead of
-  clipping, the Alexa's signature.
+* **Y:** a clean neutral black toe (zero lifted matte fade, unlike Film grade) and a strictly concave, progressively
+  softer shoulder from midtones through white (0.844, chord slopes 0.948 -> 0.848 -> 0.756 -> 0.650): highlights
+  compress organically instead of clipping, the Alexa's signature.
 * **R / B:** R a little up and B a little down through the mid-tones: skin reads neutral to slightly warm and greens turn
   a little toward yellow. At every knot the neutral lean is warm and at most 3 / 255 (B - R), inside the colour-cast
   safety's 4 / 255, and the green-magenta lean is within 1.5 / 255
   (`LookAssistFlavors.TheAlexaCurveIsOwnedOnlyByItsGradeAndLeansWarmWithinTheCastSafety`).
 * The curve is laid exactly where and how Film's is: only over a default curve, the same baseline element, and the
-  restore puts it back (`lookAssistGradeOwnsGradationCurve` includes `lookAssistAlexaOwnsGradationCurve`). Its grade id
-  is `alexa-v1`, reported as ` grade=alexa-v1|skipped_user_curve` after `flavor=`.
+  restore puts it back (`lookAssistGradeOwnsGradationCurve` includes `lookAssistAlexaOwnsGradationCurve`, which
+  recognises both the polished and legacy pre-polish `alexa-v1` shapes so receipts saved before the polish still restore
+  cleanly on Look Assist off). Its grade id is `alexa-v1`, reported as ` grade=alexa-v1|skipped_user_curve` after `flavor=`.
 
 ## Choosing the flavor
 
@@ -405,7 +526,43 @@ An unknown value is **Classic**, never a fall through to a lower layer, and is l
 rule `lookAssistSelectorValueForReceipt()` / `lookAssistSelectFlavor()`; an unknown receipt value shows Classic in
 the selector and is corrected on the receipt).
 
+## Dynamic white balance
+
+For each sampled frame, the sampler compares the same pixel positions in the graded anchor
+and sample. Bypassing the isolated RAW solve requires at least 128 shared low-chroma
+midtones (luma 40–215) covering a quarter of the image and a mild cast in both frames.
+When the patch is missing or rejected, the paired fallback can use dimmer neutral pixels.
+With too little common evidence, the anchor white balance remains in effect.
+Exposure continues to use the whole image.
+
+Private sampling checks the live RAW linearisation table against every private
+decoder and keeps the selected Dual ISO mode, including Off. A decoder that
+could not apply all four grade curves cannot contribute samples. An internal dark
+frame must actually be subtracted on each metered decode and successful RAW patch
+solve. A failed subtraction invalidates the curve, even when RGB decoding succeeds.
+
+For HQ Dual ISO, the private decoder keeps the signed calibration method
+and the exact exposure and black delta captured at launch. This matters
+when resetting exposure or black level. Either reset enables the selected
+matching method even if the other reset is still pending. Sampling refuses
+an inconsistent manual method with a missing value. A refused launch
+leaves no new task to wait for. The completion record identifies the calibration used for sampling.
+Play reads the live calibration again so a later change is detectable.
+
+Strict dynamic replay requires a measured anchor, every scheduled sample, and at least one
+measured non-anchor frame. A stable curve may have one key. An interrupted or partial pass
+cannot certify stability. Completion and the end of the Play action must agree on the loaded
+clip generation, active receipt, curve, grade, cut and refreshed position. Reopening the clip
+or replacing the receipt requires fresh evidence. A replay check does not prove presentation.
+
 ## Reporting
+
+With Dynamic on, when an automatic white balance shift triggers a green cast or a floor-lifted AWB risk, Look Assist
+first checks the original temperature and tint at the selected exposure. It renders one fresh
+thumbnail with the same grade. A verified neutral result keeps the exposure, contrast, vibrance,
+flavor and curve. The batch log records `safety_wb_retreat` and the decision
+`retreated-to-baseline-wb`. A failed render, inadequate samples or a remaining cast leaves the
+existing exposure retreat and safety fallback in force. Saved keyframes keep their original values.
 
 The flavor applied is always reported, appended to the end of the existing lines (never inserted):
 

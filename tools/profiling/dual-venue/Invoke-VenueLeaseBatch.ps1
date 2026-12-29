@@ -101,7 +101,7 @@
 #         venue with exactly that manifest (Get-VenueStagedBuildManifest, the file Invoke-VenueLeg hashes) and its cached exe, dll and package zip present and
 #         hashing to the manifest's digests (-VerifyArtifacts; BUILD_ARTIFACT_MISSING / BUILD_ARTIFACT_MISMATCH). One bad item refuses the whole plan on stderr,
 #         BATCH_USAGE LEG_PLAN_REFUSED reason=<BAD_ITEM_SHAPE | BAD_SOURCE_COMMIT | BAD_MANIFEST_SHA256 | BAD_BACKEND | BAD_ARM | LEG_SPEC_MISSING | BUILD_NOT_STAGED |
-#         BUILD_MANIFEST_MISMATCH | BUILD_ARTIFACT_MISSING | BUILD_ARTIFACT_MISMATCH | SHARE_UNREACHABLE | LEG_SPEC_INVALID> item=<n> (or LEG_PLAN_UNREADABLE | LEG_PLAN_INVALID), exit 2: nothing is submitted, so no lease ever fails
+#         BUILD_MANIFEST_MISMATCH | BUILD_ARTIFACT_MISSING | BUILD_ARTIFACT_MISMATCH | SHARE_UNREACHABLE | BUILD_CHECK_ROUTE_UNKNOWN | BUILD_CHECK_NO_ANSWER | VENUE_BUSY | LEG_SPEC_INVALID> item=<n> (or LEG_PLAN_UNREADABLE | LEG_PLAN_INVALID), exit 2: nothing is submitted, so no lease ever fails
 #         halfway on a build. A spec that is not a mlv-app/dual-venue-leg/v1 spec, does not list the item's backend, or has a field Invoke-VenueLeg casts or validates
 #         (playSeconds, visualCapture and its opt-out reason, scaleFactor, acceptedEffectiveScale) it would throw on, is refused here (LEG_SPEC_INVALID, BAD_BACKEND)
 #         because Invoke-VenueLeg would throw on it only after the lease is open.
@@ -120,6 +120,12 @@
 #         given up on, goes to stderr only: showing batch.log is no input would read the inputs again with no bound. Each read keeps its 30 s, and the claim, gate and open checks refuse on their first as before; only the claim check that follows an unfinished pass is cut to the deadline.
 #         A SHARE_UNREACHABLE from any of these checks says guardReads(sec): what each read took ('+' = still running when given up on; start = the worker's own start, nothing read yet) and
 #         claimWaitBefore=yes|no (waitedSec: first denied poll to the grant, or to now while still denied).
+#         HOW THE BUILD IS HASHED (VENUE-PLAN-CHECK-HASH-WAITER-REDESIGN-1): venues.json names the route, printed once (BUILD_CHECK_ROUTE venue= route= reason=) and kept in the batch receipt
+#         (buildCheck). share = every byte read over the agent share, as above. ssh = one bounded ssh call (90 s at most) runs venue-staged-build-remote.ps1 on the venue and returns the
+#         manifest bytes and the digests, in all three checks (preflight, claim guard, open guard); the share is never the fallback. A call that gives no whole answer is BUILD_CHECK_NO_ANSWER,
+#         on stderr only. A venue that works for somebody else is not hashed on: when another owner holds the venue claim (no ssh call is made then) or the venue answers busy, the preflight
+#         prints PLAN_CHECK_DEFERRED and goes on to the claim wait, and the claim guard makes the full check before a lease can open. Still busy there (asked again every 60 s inside its share)
+#         is VENUE_BUSY and the claim is released. In the open guard only this batch's own lease does not count as busy, and all ssh work ends within 90 s.
 #      b. The legs run in plan order (-PlanOrder AsGiven), or with the arms INTERLEAVED, A B A B (-PlanOrder Interleave, Get-VenueInterleavedLegPlan), so lease
 #         position and venue heat fall on every arm alike. Per-leg budget, re-check, claim loss and deadline handling are the scalar form's, leg by leg.
 #      c. Each leg process gets its own -SourceCommit / -BuildManifestSha256 / -Backend; each batch leg row and run result carries name, arm, backend, sourceCommit
@@ -187,6 +193,7 @@
 # one predicate (Get-OpenDispatchRefusal) right before um-run is called; the claim is released, and a close the run still owes (an open already sent) is still submitted.
 # Once a batch receipt exists, every end prints LEASE_BATCH_RESULT: a log line between batches is best effort, and an input refused at a later claim (exit 2) prints the summary first.
 # -QuietScript / -LegScript / -UmRunScript / -AgentShare / -ClaimDir / -StagedBuildProbeScript / -ArtifactProbeScript / -GuardReadDelay are seams for the offline tests (tools/repo_hygiene/test_venue_lease_batch.py).
+# -BuildCheckSeam is the ssh route's (tools/repo_hygiene/test_venue_build_check_ssh.py).
 [CmdletBinding(DefaultParameterSetName = 'Scalar')]
 param(
     [ValidateSet('bachelor')][string]$Venue = 'bachelor',
@@ -266,6 +273,9 @@ param(
     # preflight and in the claim guard alike, so a test can time a slow share. Offline only: refused with the real um-run.ps1.
     [string]$StagedBuildProbeScript = '',
     [string]$ArtifactProbeScript = '',
+    # VENUE-PLAN-CHECK-HASH-WAITER-REDESIGN-1: a JSON file that stands for the venue's stagedBuildCheck setting: { route, sshExe, sshArgs, agentRoot, expectedHost, busyProcessNames
+    # [, busyRetrySec] } (Resolve-VenueBuildCheckRoute), so a test runs the ssh route with a local program. Offline only: refused with the real um-run.ps1.
+    [Parameter(ParameterSetName = 'Plan')][string]$BuildCheckSeam = '',
     # r8 (adversary r7 A3): the export generator the export-budget preflight calls (Get-ExportBudgetRefusal). Default: tools/profiling/bachelor/export-stage-job.ps1. Offline only: refused
     # with the real um-run.ps1, so a production run can never swap the budget check out.
     [string]$ExportBudgetScript = '',
@@ -291,6 +301,12 @@ $here = $PSScriptRoot
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
 Import-Module (Join-Path $here 'VenueThermalGate.psm1') -Force
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force -DisableNameChecking   # LEASE-BATCH-RECEIPT-ROOT-1: Test-DvUnderClaudeState, the leg's own receipt-root rule
+# VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the leg-spec preflight shared with Invoke-VenueChain.ps1 (the bounded spec read and the leg's own refusals: Read-SpecBytesWithin, Get-BytesSha256,
+# Get-LegSpecRefusal and Get-ScalarLegShapeRefusal below call it; the claim-guard worker imports it too)
+Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking
+# VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r1 fix 1 (adversary A2): the bounded child's job type compiles on a background runspace from here, long before the first leg (non-blocking).
+# r2: after the DualVenueRunner import, so the warm-up holds that module (its Start-DvGitInJob starts each leg suspended in its job) instead of importing a second copy.
+[void](& (Get-Module VenueChain) { Initialize-VenueBoundedJobType })
 # r9 (sol r8 B2): every thermal-helper call passes its optional parameters explicitly (the dispatch grace below, the Stopwatch now), so an ambient $PSDefaultParameterValues
 # entry can never widen the one-second dispatch grace (a probe admitted 50 s past the deadline) or freeze the thermal clock
 $ThermalDispatchGraceSec = 1
@@ -298,6 +314,12 @@ $ThermalDispatchGraceSec = 1
 $script:summaryBeforeExit = $null   # r3: set once a refusal ends a run that already has a batch receipt; the typed refusal prints the summary just before its exit 2
 # LEASE-BATCH-CLAIM-WAIT-GUARD-READ-REFUSAL-1 r3 (fable r2): a claim wait can go on past a read given up on, so a later usage stop must not wait out that stuck read, as Stop-PlanRefused does not
 function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("BATCH_USAGE $Message"); if ($script:summaryBeforeExit) { & $script:summaryBeforeExit }; try { Complete-VenueProcess -ExitCode 2 } catch { }; exit 2 }
+# VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r3 (adversary on 3770689d A7): ValidateSet binds -Backend CPU as it was typed; everything below reads the one spelling the specs and receipts use
+if ($Backend) {
+    # (a regex, not ValidateSet alone: the set ignores a soft hyphen, so c<U+00AD>pu bound as cpu and kept its spelling; r4: a refusal is the typed usage exit, like every other bad argument)
+    if ($Backend -notmatch '\A(?:cuda|cpu)\z') { Stop-Usage "DVE_BACKEND_INVALID -Backend '$Backend' is not cuda or cpu" }
+    $Backend = $Backend.ToLowerInvariant()
+}
 
 # `pwsh -File` passes an array argument as ONE string, so -LegSpec a.json,b.json is split on commas (an entry that is itself an existing path is kept whole;
 # PWSH-FILE-ARRAY-PASSTHRU-1, test_pwsh_string_array_file_params.py).
@@ -315,6 +337,7 @@ if ($umRunIsReal -and $LeaseBudgetWindowSec -lt 10800) {
     Stop-Usage "LEASE_CAP_RELAXED -LeaseBudgetWindowSec $LeaseBudgetWindowSec is looser than Bachelor's 10800 s window"
 }
 if ($umRunIsReal -and ($StagedBuildProbeScript -or $ArtifactProbeScript)) { Stop-Usage '-StagedBuildProbeScript and -ArtifactProbeScript are offline test seams: with the real um-run.ps1 the staged build is read from the share' }
+if ($umRunIsReal -and $BuildCheckSeam) { Stop-Usage '-BuildCheckSeam is an offline test seam: with the real um-run.ps1 the staged build is checked by the venue''s own setting in venues.json' }
 if ($umRunIsReal -and $ExportBudgetScript) { Stop-Usage '-ExportBudgetScript is an offline test seam: with the real um-run.ps1 the export budget is always read from the real export generator' }
 if ($umRunIsReal -and $ExportBudgetSpecReadFault) { Stop-Usage '-ExportBudgetSpecReadFault is an offline test seam: with the real um-run.ps1 the export budget preflight reads the spec as it is' }
 if ($umRunIsReal -and $ExportBudgetSpecReadDelaySec -gt 0) { Stop-Usage '-ExportBudgetSpecReadDelaySec is an offline test seam: with the real um-run.ps1 the export budget preflight reads the spec as it is' }
@@ -361,6 +384,8 @@ if ($ClaimRenewSec -eq 0) { $ClaimRenewSec = [int][Math]::Max(1, [Math]::Min(600
 if (2 * $ClaimRenewSec -gt $ClaimTtlSec) { Stop-Usage "-ClaimRenewSec $ClaimRenewSec is over half of -ClaimTtlSec ${ClaimTtlSec}: one late renewal would let the claim expire" }
 if (2 * $LivenessRenewSec -gt $LivenessWindowSec) { Stop-Usage "-LivenessRenewSec $LivenessRenewSec is over half of -LivenessWindowSec ${LivenessWindowSec}: one late write would lapse a live runner" }
 $legPlanMode = ($PSCmdlet.ParameterSetName -ceq 'Plan')
+# VENUE-PLAN-CHECK-HASH-WAITER-REDESIGN-1: the resolved route (set by the -LegPlan preflight; the scalar forms hash no build), and this batch's own lease id while the open guard runs
+$script:buildCheck = $null; $script:buildCheckLeaseId = ''
 # -PlanOrder binds case-insensitively; every later test of it is case-sensitive, so name the canonical spelling once (sol r3 A1)
 $PlanOrder = @('AsGiven', 'Interleave', 'ThermalSpread') | Where-Object { $_ -ieq $PlanOrder } | Select-Object -First 1
 $HeatFrom = @($HeatFrom | Where-Object { $_ })
@@ -583,6 +608,23 @@ $script:ClaimDirOutputLeafPatterns = @(
 )
 $script:ClaimDirOutputDirs = @("$Venue.tickets")
 $script:ClaimDirPath = $(try { [string](Split-Path -Parent (Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir)) } catch { '' })
+# VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r2 (r1 adversary pass 3 A8, the batch sibling): -SheetCopyDir is a third zone. Invoke-VenueLeg copies a look leg's contact sheet there with -Force as
+# sheet-<legId>-<venue>-<backend>-<flavor>.png, so an input that IS one of those names (or a link of one) would be overwritten after the lease opened.
+$script:SheetCopyDirOutputLeafPatterns = @('^(sheet|strip)-.+\.png\z')   # (r2 adversary pass 2 A2: the visual strip, strip-<legId>-<venue>-<backend>-<commit>-<stamp>.png, too)
+# (r7, adversary c329548b A6 sibling: VenueLegSpecPreflight.psm1 Resolve-VenueFileSystemPath, the chain's rule: only a FileSystem answer is a folder; another provider's internal
+# path, Env:TEMP -> TEMP, is never retargeted to a relative folder. The leg writes no file through another provider, so that -SheetCopyDir is no file zone.)
+# r13 (adversary r12 A1, the batch sibling): a -SheetCopyDir of only white space (U+00A0 included) is ABSENT to the leg ([string]::IsNullOrWhiteSpace), which then copies its strip
+# into the default folder, but truthy here, which left that folder out of every guard. Such a value is refused before any claim (fail closed).
+if ($SheetCopyDir -and [string]::IsNullOrWhiteSpace($SheetCopyDir)) { Stop-Usage "SHEET_COPY_DIR_BLANK -SheetCopyDir is only white space, which the leg reads as no folder (it copies its strip into its default folder instead); give a folder or omit the parameter; nothing was claimed" }
+$script:SheetCopyDirPath = $(if ($SheetCopyDir) { [string](Resolve-VenueFileSystemPath -Path $SheetCopyDir) } else { '' })
+# r10 (adversary pass 13 A3, the batch sibling): with no -SheetCopyDir the leg STILL copies its visual strip, with -Force, into <its receipt root>\..\sheets (Invoke-VenueLeg.ps1
+# $stripDir: -ReceiptRoot, which the batch forwards, else the leg's default under its main checkout). That folder is a fourth zone (strip names only: no look sheet is copied
+# without -SheetCopyDir), derived by the leg's own rule (VenueLegSpecPreflight.psm1 Get-VenueLegDefaultStripDir).
+$script:DefaultStripDirPath = $(if (-not $SheetCopyDir) { [string](Get-VenueLegDefaultStripDir -LegScript $LegScript -ReceiptRoot $ReceiptRoot) } else { '' })
+# r13 (adversary r12 A2, the batch sibling): '' is UNKNOWN, not "no folder" (a refused root and a root that could not be inspected, such as a venues.json held open, read the same),
+# and the cached '' kept the zone out of every later guard while the leg could still certify the root and copy its strip. It is refused before any claim (fail closed).
+if (-not $SheetCopyDir -and -not $script:DefaultStripDirPath) { Stop-Usage "LEG_SPEC_IS_RUN_OUTPUT the leg's default strip folder (<its receipt root>\..\sheets) cannot be derived now, so an input linked under one of its strip names cannot be ruled out; give -SheetCopyDir or retry; nothing was claimed" }
+$script:DefaultStripDirOutputLeafPatterns = @('^strip-.+\.png\z')
 
 function Remove-TrailingSeparator([string]$Path) {
     # r12 (adversary r12 A2): TrimEnd('\') turns the drive root C:\ into C:, which every file API reads as the drive's CURRENT directory, so a guard that listed a root zone looked at the
@@ -600,6 +642,14 @@ function Get-OutputZones {
     if ($script:ClaimDirPath -and (Test-Path -LiteralPath $script:ClaimDirPath -PathType Container)) {
         $zones += [pscustomobject]@{ label = '-ClaimDir'; root = (Remove-TrailingSeparator (Get-PhysicalPath $script:ClaimDirPath)); leaf = $script:ClaimDirOutputLeafPatterns; dirs = $script:ClaimDirOutputDirs; linked = @(); rootId = $null; ownedIds = @{} }
     }
+    if ($script:SheetCopyDirPath -and (Test-Path -LiteralPath $script:SheetCopyDirPath -PathType Container)) {   # (r2: the sheet copies, when that folder already exists)
+        # r3 (adversary-95105816.json A2): leafDirsDeep, because the leg COPIES to these names: an existing directory at one receives the copy inside it, so Get-RunDirOutputRefusal
+        # treats every such directory as an owned directory of this zone (links below it, files hard-linked into it, inputs inside it)
+        $zones += [pscustomobject]@{ label = '-SheetCopyDir'; root = (Remove-TrailingSeparator (Get-PhysicalPath $script:SheetCopyDirPath)); leaf = $script:SheetCopyDirOutputLeafPatterns; dirs = @(); linked = @(); rootId = $null; ownedIds = @{}; leafDirsDeep = $true }
+    }
+    if ($script:DefaultStripDirPath -and (Test-Path -LiteralPath $script:DefaultStripDirPath -PathType Container)) {   # (r10, pass 13 A3: the leg's default strip folder)
+        $zones += [pscustomobject]@{ label = 'the leg''s default strip folder'; root = (Remove-TrailingSeparator (Get-PhysicalPath $script:DefaultStripDirPath)); leaf = $script:DefaultStripDirOutputLeafPatterns; dirs = @(); linked = @(); rootId = $null; ownedIds = @{}; leafDirsDeep = $true }
+    }
     $zones
 }
 
@@ -615,6 +665,12 @@ function Get-RunDirOutputRefusal([string]$Path) {
         try { $full = Get-PhysicalPath $Path } catch { $script:refusalInputUnopened = $true; throw }
         $zones = @(Get-OutputZones)
         foreach ($z in $zones) {
+            # r3 (adversary-95105816.json A2): in a zone whose leaf names are copy destinations (leafDirsDeep: -SheetCopyDir), a DIRECTORY at such a name (a link to one included)
+            # is an owned directory: the copy writes inside it. Listed once here, it then takes every owned-directory check below (nested links, hard links, inputs inside it).
+            if ($z.PSObject.Properties['leafDirsDeep'] -and $z.leafDirsDeep) {
+                $leafDirs = @(Get-ChildItem -LiteralPath $z.root -Force -Directory -ErrorAction Stop | Where-Object { $n = $_.Name; @($z.leaf | Where-Object { [regex]::IsMatch($n, $_, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant) }).Count -gt 0 } | ForEach-Object { $_.Name })
+                $z.dirs = @(@($z.dirs) + $leafDirs)
+            }
             # a runner-owned name inside the zone that is itself a link: what the runner writes under that name lands at the link's target, so the target is the output
             $linked = @()
             foreach ($c in @(Get-ChildItem -LiteralPath $z.root -Force -ErrorAction Stop | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {
@@ -1041,6 +1097,7 @@ $script:GuardWorker = {
     $ErrorActionPreference = 'Stop'
     Import-Module $A.chainModule -Force -DisableNameChecking
     if ($A.runnerModule) { Import-Module $A.runnerModule -Force }
+    if ($A.preflightModule) { Import-Module $A.preflightModule -DisableNameChecking }   # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the leg's refusals (Get-LegSpecRefusal, -LegPlan only)
     foreach ($k in $A.vars.Keys) { Set-Variable -Name $k -Value $A.vars[$k] -Scope Global }
     $hit = Get-InputOutputRefusal
     # the share reads this worker itself gave up on: the caller adds them to its own count, so Complete-VenueProcess still exits at once
@@ -1063,14 +1120,17 @@ function Invoke-InputGuard {
     $prog = [hashtable]::Synchronized(@{ locationsDone = $false; item = 0; at = 'the start of the guard'; steps = [Collections.ArrayList]::Synchronized([Collections.ArrayList]::new()) })
     $vars = @{ guardedInputs = $script:guardedInputs; guardBudget = $gb; guardProgress = $prog; GuardReadMinSec = $script:GuardReadMinSec; guardDelaySeam = $script:guardDelaySeam; legPlanMode = $legPlanMode; AgentShare = $AgentShare
         stagedBuildProbe = $stagedBuildProbe; artifactProbe = $artifactProbe; RunDir = $RunDir; Venue = $Venue; ClaimDir = $ClaimDir; here = $here; ClaimDirPath = $script:ClaimDirPath
-        RunDirOutputLeafPatterns = $script:RunDirOutputLeafPatterns; RunDirOutputDirs = $script:RunDirOutputDirs; ClaimDirOutputLeafPatterns = $script:ClaimDirOutputLeafPatterns; ClaimDirOutputDirs = $script:ClaimDirOutputDirs }
+        buildCheck = $script:buildCheck; buildCheckLeaseId = $script:buildCheckLeaseId
+        RunDirOutputLeafPatterns = $script:RunDirOutputLeafPatterns; RunDirOutputDirs = $script:RunDirOutputDirs; ClaimDirOutputLeafPatterns = $script:ClaimDirOutputLeafPatterns; ClaimDirOutputDirs = $script:ClaimDirOutputDirs
+        SheetCopyDirPath = $script:SheetCopyDirPath; SheetCopyDirOutputLeafPatterns = $script:SheetCopyDirOutputLeafPatterns
+        DefaultStripDirPath = $script:DefaultStripDirPath; DefaultStripDirOutputLeafPatterns = $script:DefaultStripDirOutputLeafPatterns }
     $ps = $null; $abandoned = $false
     try {
         $iss = [initialsessionstate]::CreateDefault()
         foreach ($n in $script:GuardWorkerFunctions) { $iss.Commands.Add([Management.Automation.Runspaces.SessionStateFunctionEntry]::new($n, (Get-Item -LiteralPath "function:$n").Definition)) }
         $ps = [powershell]::Create($iss)
         [void]$ps.AddScript($script:GuardWorker.ToString())
-        [void]$ps.AddArgument(@{ chainModule = (Join-Path $here 'VenueChain.psm1'); runnerModule = $(if ($legPlanMode) { Join-Path $here 'DualVenueRunner.psm1' } else { '' }); vars = $vars })
+        [void]$ps.AddArgument(@{ chainModule = (Join-Path $here 'VenueChain.psm1'); runnerModule = $(if ($legPlanMode) { Join-Path $here 'DualVenueRunner.psm1' } else { '' }); preflightModule = $(if ($legPlanMode) { Join-Path $here 'VenueLegSpecPreflight.psm1' } else { '' }); vars = $vars })
         $async = $ps.BeginInvoke()
         if (-not $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($bound))) {
             $abandoned = $true
@@ -1332,7 +1392,8 @@ function New-GuardBudget([double]$Sec, [string]$What, [string]$Code, [bool]$Cont
     # r4: ONE absolute deadline for every read of the guard (Invoke-InputGuard bounds them all by it). $Seam names the guard for -GuardReadDelay (claim | gate | open).
     # r5 (key3 r4 B1, Dot 6457724432): $ArtifactsOff: the specs and the manifests are re-read but no cached artifact is hashed -- a batch that holds no claim reads nothing more than
     # master's wait did from the venue's share; the artifacts are hashed again once the claim is held.
-    [pscustomobject]@{ clock = [Diagnostics.Stopwatch]::StartNew(); sec = $Sec; what = $What; code = $Code; contentOff = $ContentOff; seam = $Seam; artifactsOff = $ArtifactsOff }
+    # VENUE-PLAN-CHECK-HASH-WAITER-REDESIGN-1: sshEndSec, on this clock: where the open guard's ssh check must have ended (set by the open guard, read by it only)
+    [pscustomobject]@{ clock = [Diagnostics.Stopwatch]::StartNew(); sec = $Sec; what = $What; code = $Code; contentOff = $ContentOff; seam = $Seam; artifactsOff = $ArtifactsOff; sshEndSec = 90.0 }
 }
 
 function Get-InputContentRefusal {
@@ -1410,7 +1471,30 @@ function Get-InputContentRefusal {
             # r12 (#704 merge): nor at a receipt write (Test-ReceiptWriteSuppressed): the legs already ran, and the artifacts were hashed under the claim and after the open
             if ($script:receiptGuardActive) { $verifyArtifacts = $false }
             $abandonedBefore = & (Get-Module VenueChain) { $script:VenueAbandonedReads }; $shareClock = [Diagnostics.Stopwatch]::StartNew()
-            $st = Get-VenueStagedBuildManifest -AgentShare $AgentShare -SourceCommit $g.commit -TimeoutSec $share -VerifyArtifacts:$verifyArtifacts -ArtifactMinSec $script:GuardReadMinSec -ProbeScript $stagedBuildProbe -ArtifactProbeScript $artifactProbe -CallBudgetClock $shareClock0 -CallBudgetEndSec $shareEndSec
+            # VENUE-PLAN-CHECK-HASH-WAITER-REDESIGN-1: on the ssh route a VENUE_BUSY answer is asked again inside this share: every 60 s in the claim guard (no lease is open), every 10 s in the
+            # open guard, whose ssh work all ends within 90 s of the open's result (the agent releases an idle lease after 300 s). A repeat starts only when the wait and a whole call still fit.
+            $sshCheck = $verifyArtifacts -and $null -ne $buildCheck -and [string]$buildCheck.route -ceq 'ssh'
+            $atOpen = $null -ne $script:guardBudget -and [string]$script:guardBudget.seam -ceq 'open'
+            if ($sshCheck -and $atOpen) { $shareEndSec = [Math]::Min([double]$script:guardBudget.sshEndSec, $shareEndSec) }
+            $st = $null
+            while ($true) {
+                $answer = Get-VenueStagedBuildManifest -AgentShare $AgentShare -SourceCommit $g.commit -TimeoutSec $share -VerifyArtifacts:$verifyArtifacts -ArtifactMinSec $script:GuardReadMinSec -ProbeScript $stagedBuildProbe -ArtifactProbeScript $artifactProbe -CallBudgetClock $shareClock0 -CallBudgetEndSec $shareEndSec -BuildCheck $buildCheck -AllowLeaseId ([string]$buildCheckLeaseId)
+                # a repeat that found no room for its call (the wait woke late) says nothing new: the venue's last answer, busy, stands
+                if ($null -ne $st -and [string]$answer.kind -ceq 'no-room') { break }
+                $st = $answer
+                if (-not $sshCheck -or $st.state -cne 'VENUE_BUSY' -or $null -eq $shareClock0) { break }
+                $againSec = [double]$(if ($atOpen) { $buildCheck.openBusyRetrySec } else { $buildCheck.busyRetrySec })
+                if (($shareEndSec - $shareClock0.Elapsed.TotalSeconds) -lt ($againSec + [double]$buildCheck.minSec)) { break }
+                Start-Sleep -Milliseconds ([int]($againSec * 1000.0))
+            }
+            if ($st.state -ceq 'VENUE_BUSY') { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'VENUE_BUSY'; why = "the venue was still busy when the staged build for $short had to be hashed on it ($($st.error)); a build nobody re-validated opens no lease and runs no leg" } }
+            if ($st.state -ceq 'BUILD_CHECK_NO_ANSWER') {
+                # a failed check: nothing may read the inputs again with no bound, so where they are is left unknown (stderr only, nothing more into -RunDir). A call never made for want of
+                # room gave up on nothing, and is the no-room refusal.
+                $noCall = [string]$st.kind -ceq 'no-room'
+                return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'BUILD_CHECK_NO_ANSWER'; locationUnknown = (-not $noCall); noRoom = $noCall; readAbandoned = $false
+                    why = "the staged build for $short could not be checked on the venue: $($st.error); it is not re-validated, and the share is never read instead, so no leg runs on it$(if (-not $noCall) { '; an input whose location is unknown is refused, and nothing more is written into -RunDir' })" }
+            }
             $within = $(if ($null -ne $script:guardBudget) { "a $([Math]::Round($share, 2)) s share of $($script:guardBudget.what)" } else { "a ${share} s bound" })
             # #705 r14 (adversary r14 A1 sibling): a bounded manifest read or hash given up on under a guard budget is a read still held on the manifest's share, so its location is
             # left unknown as Invoke-InputGuard leaves it for a worker given up on (a "no time left" refusal gave up on no read, and keeps the location it verified)
@@ -1531,30 +1615,25 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # r19 (sol r18 B2): a leg spec's bytes read on a pool thread and given up on after $BoundSec, so a share that stopped answering cannot hold the caller past -DeadlineUtc (a
     # synchronous ReadAllBytes could, before any remaining-room check ran). state OK (bytes), FAILED (error: the read threw) or TIMEOUT (no answer in the bound, or no bound left).
     # $DelayMs is the offline -ExportBudgetSpecReadDelaySec seam (0 in production).
-    if (-not ('VenueLeaseBatchBoundedRead' -as [type])) {
-        Add-Type -TypeDefinition @'
-using System;
-public static class VenueLeaseBatchBoundedRead {
-    public static int ReadWithin(string path, int delayMs, int timeoutMs, out byte[] bytes, out string error) {
-        bytes = null; error = null;
-        if (timeoutMs <= 0) { return 2; }
-        System.Threading.Tasks.Task<byte[]> t = System.Threading.Tasks.Task.Run(() => { if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); } return System.IO.File.ReadAllBytes(path); });
-        try { if (!t.Wait(timeoutMs)) { return 2; } } catch (AggregateException e) { error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
-        bytes = t.Result;
-        return 0;
-    }
-}
-'@
-    }
+    # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the reader is VenueLegSpecPreflight.psm1's (Read-VenueLegSpecBytesWithin, the one Invoke-VenueChain.ps1 reads its plan through). This body
+    # calls its process-wide native type directly, because the claim-guard worker receives this function's body by name ($script:GuardWorkerFunctions) and imports no module on the
+    # scalar routes; the module compiled the type at import, in this process.
+    if (-not ('VenueLegSpecNative' -as [type])) { Import-Module (Join-Path @(Get-Module VenueChain)[0].ModuleBase 'VenueLegSpecPreflight.psm1') -DisableNameChecking -Global }   # a body lifted alone (a worker, an offline probe): the module beside VenueChain.psm1
+    # (r7, adversary c329548b A10 sibling: a NaN bound is no room at all, 0 ms and TIMEOUT, never an [int] cast that throws; inline, because this body travels alone to the worker)
+    if ([double]::IsNaN($BoundSec)) { $BoundSec = 0.0 }
     $ms = [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(3600.0, $BoundSec)) * 1000.0)
     $b = $null; $e = $null
     $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
-    $rc = [VenueLeaseBatchBoundedRead]::ReadWithin($full, $DelayMs, $ms, [ref]$b, [ref]$e)
+    # (r1 adversary A8 sibling: the run's -DeadlineUtc, when this scope has one, is the absolute end: no read starts at or after it and no answer is taken after it; a guard worker,
+    # which has no deadline in scope, keeps its budget's relative bound)
+    $notAfterTicks = $(if ($script:deadline -is [datetime]) { [long]$script:deadline.ToUniversalTime().Ticks } else { [long]0 })
+    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, [ref]$b, [ref]$e)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e }
 }
 
 function Get-BytesSha256([byte[]]$Bytes) {
     # r19 (sol r18 B1): the RAW bytes' sha256 (no line-ending normalisation): the binding is to the exact bytes judged, and Invoke-VenueLeg -ExpectSpecSha256 hashes its read the same way
+    # (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: VenueLegSpecPreflight.psm1 Get-VenueLegSpecSha256 is the same hash; this body stays self-contained for the claim-guard worker)
     $h = [Security.Cryptography.SHA256]::Create()
     try { ([BitConverter]::ToString($h.ComputeHash($Bytes)) -replace '-', '').ToLowerInvariant() } finally { $h.Dispose() }
 }
@@ -1564,8 +1643,9 @@ function Get-LegSpecRefusal([string]$Path, [string]$Backend, [double]$BoundSec =
     # Same reads as Invoke-VenueLeg: the file's bytes as UTF-8, ConvertFrom-Json, the schema, then the backend against the spec's own list.
     # sol r3 second pass A1: then the spec fields Invoke-VenueLeg casts or validates BEFORE its terminal try (playSeconds, visualCapture and its opt-out reason,
     # scaleFactor and acceptedEffectiveScale, displayMode), by calling the functions it calls. r5 (key3 F2): and the card and legId it binds to New-DvReceipt's
-    # Mandatory [string] parameters. NOT mirrored: the leg's pre-submit REFUSALS (LEG_SPEC_NOT_COMMITTED, the playSeconds floor, clipId admission; OPEN
-    # LEASE-BATCH-PLAN-PREFLIGHT-ADMISSION-PARITY-1) and the generatorArgs casts, which sit inside the leg's try and end as a typed receipt.
+    # Mandatory [string] parameters. NOT mirrored: the leg's pre-submit REFUSALS (LEG_SPEC_NOT_COMMITTED, clipId admission; OPEN
+    # LEASE-BATCH-PLAN-PREFLIGHT-ADMISSION-PARITY-1) and the generatorArgs casts, which sit inside the leg's try and end as a typed receipt. The playSeconds window (the lowest
+    # floor any clip admits, PLAY_WINDOW_TOO_SHORT, and the generator's 3600 s ceiling) IS judged by the shared predicate (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r2, r1 pass 3 A9).
     # CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r6 (adversary r5 A1): the leg's root, control-container and look.pairedSeekFrames refusals, by the SAME
     # module predicate the leg calls (Get-DvLegSpecShapeRefusal), and -NoEnumerate as the leg reads it (a one-element array root is an array).
     # r19 (sol r18 B2 sibling :1340): the read is bounded (Read-SpecBytesWithin), by what is left before -DeadlineUtc or by the caller's guard budget; no answer in it is the typed
@@ -1573,30 +1653,18 @@ function Get-LegSpecRefusal([string]$Path, [string]$Backend, [double]$BoundSec =
     # r20: the read's result is $specRead, never $rd (rd is the rmdir alias the owner-footage route census refuses as a delete primitive, test_dual_venue_owner_footage_gate.py)
     $specRead = Read-SpecBytesWithin $Path $(if ($BoundSec -ge 0) { $BoundSec } else { Get-SpecReadBoundSec })
     if ($specRead.state -ceq 'TIMEOUT') { return 'SPEC_READ_TIMEOUT', "'$Path' cannot be run: the leg spec could not be read within the time left before -DeadlineUtc (or the guard's budget); no claim or lease is taken on it" }
-    $spec = $(if ($specRead.state -ceq 'OK') { try { [Text.Encoding]::UTF8.GetString($specRead.bytes) | ConvertFrom-Json -NoEnumerate } catch { $null } } else { $null })
-    if ($null -eq $spec -or $spec -isnot [System.Management.Automation.PSCustomObject]) { return 'LEG_SPEC_INVALID', "'$Path' is not a JSON object" }
-    # R2-NARROW-1 r2 (adversary-7c5bfe86.json A7): a spec the strict reader cannot type (a member repeated in any spelling) is refused here, before any claim, as the set planner already refuses it (DVE_LEGSET_INVALID).
-    # The shape check and the export budget read these bytes last-wins; the host-load classification takes the strict reader's answer ('unknown'): one set of bytes must never be planned as one thing and classified as another.
-    if ([string]::Equals((Get-VenuePlannedLegType -SpecText ([Text.Encoding]::UTF8.GetString($specRead.bytes).TrimStart([char]0xFEFF))), 'unknown', [StringComparison]::Ordinal)) {
-        return 'LEG_SPEC_INVALID', "'$Path' cannot be run: its legType cannot be judged by the strict spec reader (a member repeated in any spelling): a spec whose legType is ambiguous is never planned or run"
-    }
+    if ($specRead.state -cne 'OK') { return 'LEG_SPEC_INVALID', "'$Path' is not a JSON object" }   # a read that threw stays what it was (not a JSON object)
+    # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the judging moved to VenueLegSpecPreflight.psm1 (Get-VenueLegSpecRefusal), the ONE predicate Invoke-VenueChain.ps1 and this script's scalar
+    # route (Get-ScalarLegShapeRefusal) call too: not one JSON object; R2-NARROW-1 r2 (adversary-7c5bfe86.json A7) a legType the strict reader cannot type ('unknown': the shape check
+    # and the export budget read these bytes last-wins, the host-load classification takes the strict reader's answer); CPU-DUALISO r6 the shape predicate (-NoEnumerate, as the leg reads
+    # it); the schema; the backend; sol r3 second pass A1 / r5 key3 F2 the fields the leg casts before its terminal try. Same codes and the same wording as before.
+    if (-not (Get-Command Get-VenueLegSpecRefusal -ErrorAction Ignore)) { Import-Module (Join-Path @(Get-Module VenueChain)[0].ModuleBase 'VenueLegSpecPreflight.psm1') -DisableNameChecking -Global }   # a body lifted alone
+    $rf = Get-VenueLegSpecRefusal -Bytes ([byte[]]$specRead.bytes) -Path $Path -Backend $Backend -PlannedLegType (Get-VenuePlannedLegType -SpecText ([Text.Encoding]::UTF8.GetString($specRead.bytes).TrimStart([char]0xFEFF)))
     # r19 (sol r18 B1 sibling): the bytes this shape check judged, so the budget preflight can prove it judged the same ones (Get-ExportBudgetRefusal)
     # r20: and the third element of a '' answer, so the content guard compares THESE bytes with the judged ones (one read, after master's own typed refusals)
-    $judgedSha = Get-BytesSha256 $specRead.bytes
-    if ($script:SpecShapeSha256 -is [hashtable]) { $script:SpecShapeSha256[(Get-SpecDigestKey $Path)] = $judgedSha }   # (R9-R2 A3: keyed by the file's canonical name)
-    $shapeRefusal = Get-DvLegSpecShapeRefusal -Spec $spec
-    if ($null -ne $shapeRefusal) { return 'LEG_SPEC_INVALID', "'$Path' cannot be run: $shapeRefusal" }
-    if ($spec.schema -ne 'mlv-app/dual-venue-leg/v1') { return 'LEG_SPEC_INVALID', "'$Path' schema is '$($spec.schema)', expected mlv-app/dual-venue-leg/v1" }
-    if ($Backend -notin @($spec.backends)) { return 'BAD_BACKEND', "backend '$Backend' is not one of this leg's backends ($(@($spec.backends) -join ', ')) in '$Path'" }
-    try {
-        if ($null -ne $spec.PSObject.Properties['playSeconds']) { $null = [int]$spec.playSeconds }
-        $null = Get-DvVisualCaptureRequest -Spec $spec
-        $null = Get-DvScaleEvidence -Spec $spec -Backend $Backend -LogText $null
-        $null = Get-DvDisplayEvidence -Spec $spec -LogText $null
-        if ([string]::IsNullOrEmpty([string]$spec.card)) { throw 'the spec has no card (Invoke-VenueLeg binds it to New-DvReceipt, which refuses an empty one)' }
-        if ([string]::IsNullOrEmpty([string]$spec.legId)) { throw 'the spec has no legId (Invoke-VenueLeg binds it to New-DvReceipt, which refuses an empty one)' }
-    } catch { return 'LEG_SPEC_INVALID', "'$Path' cannot be run: $($_.Exception.Message -replace '\s+', ' ')" }
-    return '', '', $judgedSha
+    if ($rf.judged -and $script:SpecShapeSha256 -is [hashtable]) { $script:SpecShapeSha256[(Get-SpecDigestKey $Path)] = [string]$rf.sha256 }   # (R9-R2 A3: keyed by the file's canonical name)
+    if ($rf.code) { return [string]$rf.code, [string]$rf.message }
+    return '', '', [string]$rf.sha256
 }
 
 function Get-ExportBudgetRefusal([string]$Path) {
@@ -1683,7 +1751,7 @@ function Get-ExportBudgetRefusal([string]$Path) {
     return '', ''
 }
 
-function Get-ScalarLegShapeRefusal([string]$Path) {
+function Get-ScalarLegShapeRefusal([string]$Path, [string]$LegBackend = $Backend) {
     # CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r8 (adversary r8 A3): the -LegSpec / -LegSet modes run the leg's SHAPE predicate (Get-DvLegSpecShapeRefusal, the one
     # the leg and Get-LegSpecRefusal call) before any claim, read the way the leg reads the spec (-NoEnumerate). A spec that does not parse is left to the
     # existing paths (unchanged); only a shape the leg would throw on after the lease opened is refused here. '' when the shape is runnable.
@@ -1704,7 +1772,12 @@ function Get-ScalarLegShapeRefusal([string]$Path) {
     if ($null -eq $refusal -and [string]::Equals((Get-VenuePlannedLegType -SpecText ([Text.Encoding]::UTF8.GetString($specRead.bytes).TrimStart([char]0xFEFF))), 'unknown', [StringComparison]::Ordinal)) {
         return "the leg spec cannot be run: its legType cannot be judged by the strict spec reader (a member repeated in any spelling): a spec whose legType is ambiguous is never planned or run"
     }
-    $(if ($null -ne $refusal) { [string]$refusal } else { '' })
+    if ($null -ne $refusal) { return [string]$refusal }
+    # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A8, batch sibling): the rest of what the leg refuses before it generates anything -- the schema, the backend (-Backend, or the
+    # entry's; blank = the spec's first, as the leg does), the visual-capture pair, scale, display, card, legId -- by the ONE predicate the -LegPlan route and the chain call, on
+    # the same bytes. Before this the scalar and set routes opened a lease on such a spec and the leg ended LEG_FAILED.
+    $rf = Get-VenueLegSpecRefusal -Bytes ([byte[]]$specRead.bytes) -Path $Path -Backend $LegBackend -PlannedLegType (Get-VenuePlannedLegType -SpecText ([Text.Encoding]::UTF8.GetString($specRead.bytes).TrimStart([char]0xFEFF)))
+    $(if ($rf.code) { [string]$rf.reason } else { '' })
 }
 
 # The planned legs: name, spec path, backend ('' = whatever the spec lists). Same naming as Invoke-VenueChain.
@@ -1740,7 +1813,7 @@ if ($legPlanMode) {
             # the scalar form's own patterns (ValidatePattern, case-insensitive) and backend set; \z, not $, so a final LF is not accepted (sol r3 A3)
             if ($sc -notmatch '^[0-9a-f]{40}\z') { Stop-PlanRefused 'BAD_SOURCE_COMMIT' $n "sourceCommit '$sc' is not 40 hex" }
             if ($ms -notmatch '^[0-9a-f]{64}\z') { Stop-PlanRefused 'BAD_MANIFEST_SHA256' $n "buildManifestSha256 '$ms' is not 64 hex" }
-            if ($be -notin @('cuda', 'cpu')) { Stop-PlanRefused 'BAD_BACKEND' $n "backend '$be' is not cuda or cpu" }
+            if ($be -notmatch '\A(?:cuda|cpu)\z') { Stop-PlanRefused 'BAD_BACKEND' $n "backend '$be' is not cuda or cpu" }
             if ($arm -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,31}\z') { Stop-PlanRefused 'BAD_ARM' $n "arm '$arm' is not a label of 1-32 of [A-Za-z0-9._-]" }
             $path = $(if ($ref) { Resolve-LegSpecPath $ref $planDir } else { $null })
             if (-not $path) { Stop-PlanRefused 'LEG_SPEC_MISSING' $n "no leg spec at '$ref'" }
@@ -1755,21 +1828,52 @@ if ($legPlanMode) {
                     specSha256 = [string]$script:SpecBudgetSha256[(Get-SpecDigestKey $path)] })   # r2 (adversary A1 class): THIS item's judged bytes
         }
         # Each build once (the read Invoke-VenueChain's supplementary leg makes): staged on the venue, and with exactly the manifest the item names.
+        # VENUE-PLAN-CHECK-HASH-WAITER-REDESIGN-1: how the build is hashed (the venue's setting), said once and kept in the batch receipt. (stdout: a manifest that is batch.log is only found below)
+        try { $script:buildCheck = Resolve-VenueBuildCheckRoute -Venue $Venue -AgentShare $AgentShare -SeamPath $BuildCheckSeam }
+        # (stderr only: no manifest was looked at yet, so batch.log may be one of them)
+        catch { $script:RunOutputAliased = $true; Stop-PlanRefused 'BUILD_CHECK_ROUTE_UNKNOWN' 0 ($_.Exception.Message -creplace '^BUILD_CHECK_ROUTE_UNKNOWN ', '') }
+        Write-Output "BUILD_CHECK_ROUTE venue=$Venue route=$($script:buildCheck.route) reason=$($script:buildCheck.reason)"
         $builds = [ordered]@{}
         foreach ($it in $items) {
-            if (-not $builds.Contains($it.sourceCommit)) { $builds[$it.sourceCommit] = Get-VenueStagedBuildManifest -AgentShare $AgentShare -SourceCommit $it.sourceCommit -ProbeScript $stagedBuildProbe -ArtifactProbeScript $artifactProbe -TimeoutSec 30 -VerifyArtifacts -ArtifactTimeoutSec 300 }
-            $st = $builds[$it.sourceCommit]
             $short = $it.sourceCommit.Substring(0, 12)
-            # #705 r14 (adversary r14 pass 2 A1): a manifest that WAS read, whose cached artifacts could not be hashed (artifactsUnhashed: a locked or stalled artifact), is refused only
-            # after the manifest's own run-output guard below, so a manifest that is batch.log is never appended to by that refusal's log line (the order master had before the hash)
-            if ($st.state -ceq 'UNREACHABLE' -and -not $st.artifactsUnhashed) { Stop-PlanRefused 'SHARE_UNREACHABLE' $it.item "the staged build manifest for $short could not be read at $($st.path): $($st.error)" }
-            if ($st.state -cne 'STAGED' -and -not $st.artifactsUnhashed) { Stop-PlanRefused 'BUILD_NOT_STAGED' $it.item "no staged build manifest for $short at $($st.path); the runner stages and builds nothing" }
+            if (-not $builds.Contains($it.sourceCommit)) {
+                # another owner that holds the claim may be measuring: its venue gets no ssh call from here, not even a busy test
+                $putOff = ''
+                if ($script:buildCheck.route -ceq 'ssh') {
+                    $cs = Get-VenueClaimForCheck -Venue $Venue -ClaimDir $ClaimDir
+                    # who holds the venue is not known: no call goes to a venue that may be measuring, and only a claim that was read, or a busy venue, puts the check off
+                    if ($cs.unread) { $script:RunOutputAliased = $true; Stop-PlanRefused 'BUILD_CHECK_NO_ANSWER' $it.item "the staged build for $short was not checked: kind=claim-unread the venue claim file could not be read (another process holds it or it is half written), so whether another owner holds the venue is unknown; no ssh call was made" }
+                    if ($cs.state -cin @('LIVE', 'BUSY') -and -not ($null -ne $cs.claim -and [string]$cs.claim.ownerPid -ceq [string]$PID)) { $putOff = "claim-held state=$($cs.state)$(if ($null -ne $cs.claim) { " holderPid=$($cs.claim.ownerPid) runDir=$($cs.claim.runDir)" })" }
+                }
+                if (-not $putOff) {
+                    $builds[$it.sourceCommit] = Get-VenueStagedBuildManifest -AgentShare $AgentShare -SourceCommit $it.sourceCommit -BuildCheck $script:buildCheck -ProbeScript $stagedBuildProbe -ArtifactProbeScript $artifactProbe -TimeoutSec 30 -VerifyArtifacts -ArtifactTimeoutSec 300 }
+                $checked = $builds[$it.sourceCommit]   # $null when no check was made
+                if ($null -ne $checked -and $checked.state -ceq 'VENUE_BUSY') { $putOff = "venue-busy $($checked.error)" }
+                if ($putOff) {
+                    $builds[$it.sourceCommit] = [pscustomobject]@{ state = 'DEFERRED'; sha256 = $null; path = (Get-VenueBuildManifestPath -AgentShare $AgentShare -SourceCommit $it.sourceCommit); error = $putOff; deferred = $true; deferredManifestSha256 = $it.buildManifestSha256 }
+                    Write-Output "PLAN_CHECK_DEFERRED reason=$putOff build=$short item=$($it.item) (the claim guard makes the full check before a lease can open)"
+                }
+            }
+            $st = $builds[$it.sourceCommit]
+            # a check that could not be made: refused at once, on stderr only. The manifest is not opened again over a share that may have stopped answering, and batch.log is not written, as
+            # nothing showed that it is no input (#705 r14, adversary r14 pass 2 A1: a manifest that is batch.log is never appended to by a refusal's own log line).
+            if ($st.state -ceq 'BUILD_CHECK_NO_ANSWER') { $script:RunOutputAliased = $true; Stop-PlanRefused 'BUILD_CHECK_NO_ANSWER' $it.item "the staged build for $short could not be checked on the venue: $($st.error) (the share is never read instead)" }
+            if ($st.artifactsUnhashed) { $script:RunOutputAliased = $true; Stop-PlanRefused 'SHARE_UNREACHABLE' $it.item "the staged build manifest for $short could not be read at $($st.path): $($st.error)" }
+            if ($st.state -ceq 'UNREACHABLE') { Stop-PlanRefused 'SHARE_UNREACHABLE' $it.item "the staged build manifest for $short could not be read at $($st.path): $($st.error)" }
+            if ($st.state -cne 'STAGED' -and -not ($st.deferred -and -not (Test-NothingAtName $st.path))) {
+                # the venue has no manifest, but the share's name was not looked at: a file there may be batch.log, so this one is on stderr only too
+                if ($script:buildCheck.route -ceq 'ssh') { $script:RunOutputAliased = $true }
+                Stop-PlanRefused 'BUILD_NOT_STAGED' $it.item "no staged build manifest for $short at $($st.path); the runner stages and builds nothing" }
             # r12 (adversary r12 A1): the manifest is an input the legs read, so it gets the guard the plan and the specs get: a hard link or a link that makes it one of the files this run writes
             # (leg-plan.json, a batch receipt, ...) would have it overwritten after the lease opened. r16 (adversary r16 A1): BEFORE its digest and content refusals, as the specs' guard
             # comes before theirs: a manifest that is batch.log was appended to by the BUILD_MANIFEST_MISMATCH refusal's own log line.
             $outputRefusal = Get-RunDirOutputRefusal $st.path
             if ($outputRefusal) { Stop-PlanRefused (Get-OutputRefusalCode 'BUILD_MANIFEST_IS_RUN_OUTPUT') $it.item "the staged build manifest for $short $outputRefusal" }
-            if ($st.artifactsUnhashed) { Stop-PlanRefused 'SHARE_UNREACHABLE' $it.item "the staged build manifest for $short could not be read at $($st.path): $($st.error)" }
+            if ($st.deferred) {
+                # no digest to compare yet. The claim guard checks each build once, against the first item's digest, so two items may not name two manifests for one build here either.
+                if ($st.deferredManifestSha256 -cne $it.buildManifestSha256) { Stop-PlanRefused 'BUILD_MANIFEST_MISMATCH' $it.item "the plan names two manifests for $short ($($st.deferredManifestSha256) and $($it.buildManifestSha256)); one build has one manifest" }
+                continue
+            }
             if ($st.sha256 -cne $it.buildManifestSha256) { Stop-PlanRefused 'BUILD_MANIFEST_MISMATCH' $it.item "the staged build manifest for $short is sha256 $($st.sha256), not $($it.buildManifestSha256) (a different build is never substituted)" }
             # r5 (adversary A2): and the manifest must be one the leg job's validator accepts (its commit, dll pair digest and symbol presence), not only the one named by hash
             if ($st.contentProblem) { Stop-PlanRefused 'BUILD_MANIFEST_MISMATCH' $it.item "the staged build manifest for $short at $($st.path) is not one the leg job accepts: $($st.contentProblem)" }
@@ -1802,7 +1906,7 @@ if ($legPlanMode) {
     Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
     $sp = try { Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\$LegSet.json") -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { '' }) } catch { Stop-Usage $_.Exception.Message }
     foreach ($e in $sp.plan) {
-        $shapeRefusal = Get-ScalarLegShapeRefusal ([string]$e.specPath)   # CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r8 (adversary r8 A3): before the lease, as -LegPlan does
+        $shapeRefusal = Get-ScalarLegShapeRefusal ([string]$e.specPath) ([string]$e.backend)   # (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the entry's own backend) CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r8 (adversary r8 A3): before the lease, as -LegPlan does
         if ($shapeRefusal -clike 'SPEC_READ_TIMEOUT *') { Stop-Usage "$shapeRefusal (planned_sha256=$($e.specSha256))" }   # r19 (sol r18 B2 sibling): the read's own typed code (r2 A4: with the planner's hash, as the other -LegSet refusals)
         # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-3 r9 (adversary pass 11 A2): the planner comparison comes BEFORE the shape and budget verdicts, so bytes that changed after
         # planning are named as changed (with the planned hash) whatever those checks would have said about the new bytes
@@ -1939,6 +2043,21 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, $The
     # BACHELOR-THERMAL-GATE-WAIT-1 r6 (merge with #704): a thermal re-probe is a probe launch too, so it passes the same guards and the same launch-time claim and lease check
     $asked = (Test-RunDirWrite (Join-Path $RunDir 'gate.log')) -and (Test-RunDirWrite (Join-Path $RunDir 'quiet') -Directory)
     if (-not ($asked -and (Test-RunDirWrite $out))) { return [pscustomobject]@{ verdict = 'WRITE_REFUSED'; code = 'none'; mean = $null; reason = 'WRITE_REFUSED'; foreignFloor = $false; heat = 'unknown'; heatText = 'no probe' } }
+    # r10 (adversary pass 13 A2, the batch sibling): the guard above asks about gate.log by NAME and the probe then appends to it by name (Wait-VenueQuiet.ps1 Write-Gate), so a
+    # gate.log replaced by a link to an input between the two took the append. The name is now pinned across the probe (VenueLegSpecPreflight.psm1 Lock-VenueChainOutputName:
+    # created when absent, held without delete sharing, so it cannot be deleted, renamed or replaced) and asked again under the pin, so the answer is about the file the probe
+    # writes. A name that is a link or a directory, or that cannot be pinned, is not handed to the probe (it runs with no gate log; the reason goes to stderr). The pin is
+    # released when the probe returns, or by the next probe when this one ended before its launch.
+    if ($script:QuietGatePin) { $script:QuietGatePin.Dispose(); $script:QuietGatePin = $null }
+    # (a body lifted alone by a unit harness, without the preflight module the script imports, pins nothing: NOPIN, as off Windows)
+    $gatePin = $(if (Get-Command Lock-VenueChainOutputName -ErrorAction Ignore) { Lock-VenueChainOutputName -Path (Join-Path $RunDir 'gate.log') } else { [pscustomobject]@{ state = 'NOPIN'; reason = ''; pin = $null } })
+    if ($gatePin.state -ceq 'REFUSED' -or $gatePin.state -ceq 'FAILED') {
+        [Console]::Error.WriteLine("gate log not handed to the probe ${Name}: $($gatePin.reason -replace '\s+', ' ')")
+        $gi = [Array]::IndexOf($qArgs, '-GateLog'); $qArgs = @($qArgs[0..($gi - 1)] + $qArgs[($gi + 2)..($qArgs.Count - 1)])
+    } elseif ($gatePin.state -ceq 'PINNED') {
+        $script:QuietGatePin = $gatePin.pin
+        if (-not (Test-RunDirWrite (Join-Path $RunDir 'gate.log'))) { return [pscustomobject]@{ verdict = 'WRITE_REFUSED'; code = 'none'; mean = $null; reason = 'WRITE_REFUSED'; foreignFloor = $false; heat = 'unknown'; heatText = 'no probe' } }
+    }
     # r8 (adversary-f52a32d6.json A1): the instant the wait's END is counted from (-WaitUntilUtc below) is read FIRST, before every cut of the wait (the idle allowance and
     # the lease room in Get-ProbeLaunchVerdict, the thermal cap below). Each cut then reads its own clock later, so a stall anywhere between here and the dispatch only shortens
     # the wait (spent); counted from UtcNow read at the dispatch, that stall was added on top of every bound (idle 300 - margin 60, a 90 s pause: 30 s past the agent's bound).
@@ -2006,6 +2125,7 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, $The
     # r6 (adversary r5 A2): the child's result is observed HERE: this is the instant of its reading, taken before the evidence write and the parse below (either can stall on a share,
     # and that time is part of the thermal wait, never left out of it)
     $code = $LASTEXITCODE; $endTs = [Diagnostics.Stopwatch]::GetTimestamp(); $endUtc = [DateTime]::UtcNow
+    if ($script:QuietGatePin) { $script:QuietGatePin.Dispose(); $script:QuietGatePin = $null }   # (r10, pass 13 A2: the probe has returned; its gate log name is free again)
     # r6 (merge with #704 r7): the write guard is asked again right before the probe's evidence write, as before every -RunDir write
     if (Test-RunDirWrite $out) { try { Set-Content -LiteralPath $out -Value $captured -Encoding utf8 } catch { L "QUIET_OUT_UNWRITABLE path=$out reason=$($_.Exception.Message -replace '\s+', ' ')" } }
     $lines = $captured
@@ -2426,6 +2546,7 @@ function Write-RunSummary {
         ran = @($results | Where-Object { $_.status -ceq 'RAN' }).Count; counted = @($results | Where-Object { $_.status -ceq 'RAN' -and $_.counted }).Count
         failed = @($results | Where-Object { $_.status -ceq 'LEG_FAILED' }).Count; notRun = @($results | Where-Object { $_.status -ceq 'NOT_RUN' }).Count
         leaseExpired = @($results | Where-Object { $_.status -ceq 'LEASE_EXPIRED' }).Count
+        leaseExpiredKillUnconfirmed = @($results | Where-Object { $_.status -ceq 'LEASE_EXPIRED' -and $_.class -ceq 'LEASE_EXPIRED_KILL_UNCONFIRMED' }).Count   # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: of leaseExpired, the legs whose lease-end kill was not confirmed
         thermalSkipped = @($results | Where-Object { $_.status -ceq 'THERMAL_HOT_SKIPPED' }).Count
         batches = @($batches | ForEach-Object { [ordered]@{ batch = $_.batch; token = $_.token; leaseId = $_.leaseId; endReason = $_.endReason; legsAttempted = $_.legsAttempted; legsRan = $_.legsRan; legsCounted = $_.legsCounted; retries = $_.retries } })
     }
@@ -2478,6 +2599,10 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         thermalWaits = 0; thermalSkips = 0
     }
     foreach ($ck in $capsReceipt.Keys) { $b[$ck] = $capsReceipt[$ck] }
+    if ($null -ne $script:buildCheck) {
+        $b.buildCheck = [ordered]@{ route = $script:buildCheck.route; reason = $script:buildCheck.reason; sshHost = $script:buildCheck.sshHost
+            deferred = @($builds.Keys | Where-Object { $builds[$_].deferred } | ForEach-Object { [ordered]@{ sourceCommit = $_; reason = $builds[$_].error } }) }
+    }
     $openLeaseUnnamed = $false   # r5 (adversary r4 pass 3 A1): this batch's open carried a leaseBatch that is not one object (the finally charges it open-lease-unnamed)
     Invoke-StrandedTicketRetry 'next-batch'   # r7 A8 / pass 2 A1: an earlier batch's ticket whose end was BUSY or unanswered is ended again before this batch takes its own place
     $script:batchTicket = $null
@@ -2823,8 +2948,16 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         # r14 (Dot 2e6eb21d; adversary r13 pass 3 A1, A2): the guard runs for EVERY outcome, a gate hold that reached the deadline included, and a location hit suppresses the writes
         # whichever typed stop wins below (OPEN_FAILED, AGENT_NOT_BATCH_CAPABLE, DEADLINE, ...); only a clean open turns a hit into the refusal itself.
         $script:guardBudget = $openGuard
+        # VENUE-PLAN-CHECK-HASH-WAITER-REDESIGN-1: the ssh check here allows this batch's own lease and no other, taken from the open's result once its token matched ($b.leaseId is not set yet)
+        $script:buildCheckLeaseId = $(if ($openLb.state -ceq 'OBJECT' -and [string]::Equals([string]$openLb.value.token, $token, [StringComparison]::Ordinal) -and $openLb.value.leaseId) { [string]$openLb.value.leaseId } else { '' })
+        # its end is counted from the moment the open's RESULT was in hand (the sidecar's removal above, on the share, is already spent), and a shorter idle bound the running agent
+        # published ends it sooner: the lease is released at that bound, and a hash after it would run on a venue this batch no longer holds
+        $sshIdle = Get-PublishedIdleBound $openLb.value
+        $sshRoom = $(if ($sshIdle.state -ceq 'VALID') { [Math]::Min(90.0, [double]$sshIdle.sec - $ProbeIdleMarginSec) } else { 90.0 })
+        # (the guard's clock is read first: a hold-up between the two reads then only makes the end sooner)
+        $openGuard.sshEndSec = $(if ($null -ne $openResultTs) { $openGuard.clock.Elapsed.TotalSeconds + $sshRoom - [Diagnostics.Stopwatch]::GetElapsedTime($openResultTs).TotalSeconds } else { 0.0 })
         $openHit = Test-OpenOutputAlias
-        $script:guardBudget = $null
+        $script:guardBudget = $null; $script:buildCheckLeaseId = ''
         # r10 (adversary-49bf0ddc.json A1): an admission or leaseBatch that is there but is not ONE object, or a leaseBatch object that names no usable lease for this token, may be
         # a lease the agent took under the token: the finally charges it open-lease-unnamed WHATEVER the classification below says. The OPEN_FAILED branch (exit, label, or an
         # `admission:[]` that the `$adm` read unrolls to $null) used to win first and charge nothing. A usable named lease is the branches' own (they set $b.leaseId).
@@ -3211,11 +3344,17 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     # Still running at the lease's end: killed with its tree. Never counted and never re-run (a leg that outlives a whole lease is not retried lease
                     # after lease). Its agent job is asked to cancel too, in case the agent's own bound has not stopped it yet. The batch ends: its lease is over.
                     $cx = $(if ($legJobId) { Request-VenueJobCancel -AgentShare $AgentShare -JobId $legJobId } else { [pscustomobject]@{ state = 'UNKNOWN'; error = 'the leg printed no job id' } })
-                    $row = [ordered]@{ batch = $batchNo; attempt = $attempt; status = 'LEASE_EXPIRED'; outcome = 'INVALID'; class = 'LEASE_EXPIRED'; counted = $false; printedOutcome = $outcome; jobId = $legJobId; legSec = $legSec; legBoundSec = $legBoundSec; cancel = $cx.state; heatAtProbe = $th.firstHeat; heatAtProbeText = $th.firstHeatText }   # r6 (adversary r6 A2): a launched row keeps the reading the spread measures heavy keys from
+                    # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: the kill is CONFIRMED only when Invoke-VenueBoundedProcess says so (killConfirmed: the boolean $true). An unconfirmed kill (a tree
+                    # member seen alive, or no proof inside the cleanup budget) keeps status LEASE_EXPIRED (uncounted, never re-run, exit 7) but is its own class, LEASE_EXPIRED_KILL_UNCONFIRMED,
+                    # and every line that reads the row (the row's killConfirmed, the batch's endDetail, the LEG line, the result's leaseExpiredKillUnconfirmed) says so; a confirmed kill reads as before.
+                    $killOk = ($lp.killConfirmed -is [bool]) -and $lp.killConfirmed
+                    $expiredClass = $(if ($killOk) { 'LEASE_EXPIRED' } else { 'LEASE_EXPIRED_KILL_UNCONFIRMED' })
+                    $killWords = $(if ($killOk) { 'killed with its process tree' } else { 'killed with its process tree, kill UNCONFIRMED (a process of its tree may still be running)' })
+                    $row = [ordered]@{ batch = $batchNo; attempt = $attempt; status = 'LEASE_EXPIRED'; outcome = 'INVALID'; class = $expiredClass; counted = $false; printedOutcome = $outcome; jobId = $legJobId; legSec = $legSec; legBoundSec = $legBoundSec; killConfirmed = $killOk; cancel = $cx.state; heatAtProbe = $th.firstHeat; heatAtProbeText = $th.firstHeatText }   # r6 (adversary r6 A2): a launched row keeps the reading the spread measures heavy keys from
                     $b.legs.Add([pscustomobject]$row); Add-Result $leg 'LEASE_EXPIRED' $row; $pending.RemoveAt(0)
                     Add-PlanIdentity $b.legs[$b.legs.Count - 1] $leg
-                    $b.endReason = 'LEASE_EXPIRED'; $b.endDetail = "leg $($leg.name) was still running at the lease's end ($legSec s, bound $legBoundSec s): killed with its process tree; job $legJobId cancel=$($cx.state)$(if ($cx.error) { " ($($cx.error))" })"
-                    L "LEG $($leg.name) LEASE_EXPIRED batch=$batchNo legSec=$legSec boundSec=$legBoundSec outcome=INVALID counted=False jobId=$legJobId cancel=$($cx.state) (killed with its process tree at the lease's end)"
+                    $b.endReason = 'LEASE_EXPIRED'; $b.endDetail = "leg $($leg.name) was still running at the lease's end ($legSec s, bound $legBoundSec s): $killWords; job $legJobId cancel=$($cx.state)$(if ($cx.error) { " ($($cx.error))" })"
+                    L "LEG $($leg.name) $expiredClass batch=$batchNo legSec=$legSec boundSec=$legBoundSec outcome=INVALID counted=False killConfirmed=$killOk jobId=$legJobId cancel=$($cx.state) ($killWords at the lease's end)"
                     if ($exitCode -eq 0) { $exitCode = 7 }
                     break
                 }
@@ -3276,7 +3415,10 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     if ($leaseClass) { $b.endReason = $leaseClass; $b.endDetail = $leaseWhy; break }
                     continue
                 }
-                $preLoad = Get-VenueLegPreLoadMean -ReceiptPath $receipt
+                # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 r2 (adversary A1/A2/A4 on 682bf7e7): the pre-load sample is read ONCE; the class and the count gate below both use it
+                # r2 fix 1 (adversary A1/A2 on 0e2657ae): bound to the receipt bytes the child published (the same sha the host-load read below binds) and its summary hash
+                # r2 fix 2 (adversary A2 on 5bd81413): its receipt and um-run.json reads are bounded like the host-load read's (20 s or what is left before -DeadlineUtc)
+                $preLoadSample = Get-VenueLegPreLoadSample -ReceiptPath $receipt -ExpectReceiptSha256 $receiptSha -ReadTimeoutSec 20.0 -CallDeadlineUtc $deadline; $preLoad = $preLoadSample.mean
                 # Only a QUIET probe reaches here, so the class is the lease, then the leg's sticky foreign floor (r5, V-01: a FOREIGN_FLOOR in ANY probe of this
                 # leg, an earlier attempt or batch included, leaves it contended: COOLDOWN_UNMET, never counted), then the pre-load.
                 $legFF = $legForeign.ContainsKey($leg.name)
@@ -3293,7 +3435,9 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # R2-NARROW-1 r7 (sol r7 A3): the guard is VenueChain.psm1's one Limit-VenueHostLoadToDeadline (the baseline applies the same one)
                 $hl = Limit-VenueHostLoadToDeadline -Standing $hl -DeadlineUtc $deadline
                 $hlRefusal = Get-VenueReferenceHostLoadRefusal -LegId $(if ($receipt) { [IO.Path]::GetFileNameWithoutExtension($receipt) } else { "leg:$($leg.name)" }) -Standing $hl
-                $class = $(if ($leaseClass) { $leaseClass } elseif ($legFF) { 'COOLDOWN_UNMET' } elseif ($th.startGate -and $th.startGate.uncounted) { 'THERMAL_WARM_UNMET' } elseif ($null -eq $preLoad) { 'QUIET_PRELOAD_UNKNOWN' } elseif ($preLoad -le 30.0) { $(if ($hlRefusal) { 'HOSTLOAD_PROVISIONAL' } else { 'QUIET_PRELOAD_OK' }) } else { 'QUIET_PRELOAD_HIGH' })
+                $class = $(if ($leaseClass) { $leaseClass } elseif ($legFF) { 'COOLDOWN_UNMET' } elseif ($th.startGate -and $th.startGate.uncounted) { 'THERMAL_WARM_UNMET' } elseif ($null -eq $preLoad) { $(if ($hlRefusal -and $preLoadSample.unverifiedQuiet) { 'HOSTLOAD_PROVISIONAL' } else { 'QUIET_PRELOAD_UNKNOWN' }) } elseif ($preLoad -le 30.0) { $(if ($hlRefusal) { 'HOSTLOAD_PROVISIONAL' } else { 'QUIET_PRELOAD_OK' }) } else { 'QUIET_PRELOAD_HIGH' })
+                # BACHELOR-QUIET-PRELOAD-UNKNOWN-1 (adversary A1 on c42da8ac / 047211cd; r2: the one sample, no second read): a pre-load read from a PRESENTMON_UNAVAILABLE terminal counts only with a PASS/FAIL receipt
+                if ($class -ceq 'QUIET_PRELOAD_OK' -and -not (Test-VenueLegTerminalSampleCountable -Sample $preLoadSample -Outcome $outcome)) { $class = 'QUIET_PRELOAD_NO_VERDICT' }
                 $counted = ($class -ceq 'QUIET_PRELOAD_OK')
                 $row = [ordered]@{ batch = $batchNo; attempt = $attempt; status = 'RAN'; outcome = $outcome; class = $class; counted = $counted; quietVerdict = $q.verdict; quietMean = $q.mean; preLoadMean = $preLoad
                     hostLoadState = [string]$hl.state; hostLoadProvisional = [bool]$hl.provisional

@@ -3114,6 +3114,35 @@ TEST(GpuPreviewProcessing, GradientAndAgXEngineOutputMatchesIndependentPreviewOr
         frame_compare_summary(result));
 }
 
+TEST(GpuPreviewProcessing, BoxBlurIntegerBoundaries)
+{
+    qputenv("MLVAPP_GPU_PREVIEW_ALLOW_SOFTWARE", QByteArray("1"));
+    const auto availability = gpuPreviewProcessingProbeGpuBackend();
+    if (!availability.available) SKIP_TEST(availability.reason.toStdString());
+
+    // Constant bands hit exact multiples. A single unit below a multiple
+    // exercises the opposite rounding direction at the largest diameter.
+    constexpr int width = 384, height = 320;
+    std::vector<uint16_t> src(width * height * 3);
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+        {
+            const int i = (y * width + x) * 3;
+            src[i] = 192;
+            src[i + 1] = x == width / 2 ? 65534 : 65535;
+            src[i + 2] = uint16_t((x * 137 + y * 293) & 65535);
+        }
+    for (int radius : {1, 3, 127})
+    {
+        std::vector<uint16_t> expected = src, scratch(src.size()), gpu(src.size());
+        blur_image(expected.data(), scratch.data(), width, height, radius, 1, 1, 1, 0, height);
+        QString reason, renderer;
+        ASSERT_TRUE(gpuPreviewProcessingApplyBoxBlurOffscreen(
+            src.data(), gpu.data(), width, height, radius, true, true, true, &reason, &renderer));
+        ASSERT_TRUE(expected == gpu);
+    }
+}
+
 TEST(GpuPreviewProcessing, BlurImageBoxParity)
 {
     /* The GPU separable integer box blur is the keystone pre-pass for the spatial

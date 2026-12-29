@@ -2,6 +2,8 @@
 #define _video_mlv_
 
 #include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "raw.h"
 #include "mlv.h"
@@ -31,6 +33,82 @@ void printMlvInfo(mlvObject_t * video);
 int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error_message);
 int openMcrawClip(mlvObject_t * video, char * mcrawPath, int open_mode, char * error_message);
 int openDngFolderClip(mlvObject_t * video, char * dirPath, int open_mode, char * error_message);
+
+/* LOOK-ASSIST-DYNAMIC-1 (r8): Per-frame dynamic exposure & white balance
+ * recovered from a CinemaDNG sequence's BaselineExposure / AsShotNeutral tags
+ * so reopened Dynamic CinemaDNG folders preserve per-frame grades across
+ * playback, rendering, and CinemaDNG re-export. */
+typedef struct
+{
+    int      valid;
+    int      has_as_shot_neutral;
+    int32_t  as_shot_neutral[6];  /* exact DNG rational pairs [rN,rD, gN,gD, bN,bD] */
+    uint32_t wb_gains[3];         /* scaled by 1024, same convention as WBAL.wbgain_{r,g,b} */
+    int      wb_controls_fitted;  /* 1 iff wb_temperature/wb_tint were fitted/resolved */
+    int      wb_temperature;      /* Kelvin [2000..10000] fitted from AsShotNeutral */
+    int      wb_tint;             /* receipt tint [-100..100] fitted from AsShotNeutral */
+    int      frame0_wb_temperature; /* cached frame-0 Kelvin when wb_controls_fitted == 1 */
+    int      frame0_wb_tint;        /* cached frame-0 tint when wb_controls_fitted == 1 */
+    int      has_baseline_exposure;
+    int32_t  exposure_bias[2];    /* signed rational EV, same convention as RAWI.raw_info.exposure_bias */
+    double   exposure_stops;      /* (double)exposure_bias[0] / (double)exposure_bias[1] */
+    int      wb_differs_from_frame0; /* 1 iff AsShotNeutral differs from frame 0 */
+    int      differs_from_frame0; /* 1 iff BaselineExposure or AsShotNeutral differs from frame 0 */
+} mlv_dng_frame_grade_t;
+
+/* Query frameIndex's validated per-frame BaselineExposure and AsShotNeutral
+ * from an opened CinemaDNG sequence. Read-only on video pixels/headers (thread-safe).
+ * fitWbMode:
+ *   0 = raw tags only (skip WB fit completely; used by DNG re-export)
+ *   1 = fit WB controls whenever the frame's effective neutral differs from frame 0
+ *       (including when frame 0 has AsShotNeutral and a later frame omits it,
+ *       yielding effective unity neutral {1.0, 1.0, 1.0}); caches results per frame
+ *       without eviction so seek/loop/lookahead never repeat fits
+ *   2 = always populate wb_temperature/wb_tint (using cached per-frame/frame-0 fit)
+ * Returns 1 and populates *out on success; 0 otherwise. */
+int getMlvDngFrameGradeEx(const mlvObject_t * video,
+                          uint64_t frameIndex,
+                          int fitWbMode,
+                          mlv_dng_frame_grade_t * out);
+
+/* Convenience wrapper calling getMlvDngFrameGradeEx(video, frameIndex, 2, out). */
+int getMlvDngFrameGrade(const mlvObject_t * video,
+                        uint64_t frameIndex,
+                        mlv_dng_frame_grade_t * out);
+
+/* Read-only cache statistics for the per-sequence DNG AsShotNeutral WB fit cache. */
+void getMlvDngWbFitCacheStats(const mlvObject_t * video,
+                              uint64_t * hits,
+                              uint64_t * misses);
+
+/* Return the immutable open-time AsShotNeutral WB fit (Kelvin [2000..10000],
+ * receipt tint [-100..100]) for an opened CinemaDNG sequence, matching the
+ * exact anchor used by per-frame dynamic WB deltas without 1/1024 WBAL truncation.
+ * Returns 1 on success, 0 if not an opened CinemaDNG sequence or fit failed. */
+int getMlvDngOpenTimeWbAnchor(const mlvObject_t * video,
+                              int * outTemp,
+                              int * outTint);
+
+/* Shared exposure clamping for reopened CinemaDNG BaselineExposure across CPU
+ * render (video_mlv.c) and GPU preview (MainWindow.cpp). Clamps dngBaselineEv
+ * in double before narrowing so extreme DNG rationals cannot overflow int, and
+ * uses the exact same slider-unit domain [-400..400] <-> [-2.8..+5.2] stops. */
+int mlvDngClampBaselineExposureSliderUnits(int baseSliderUnits, double dngBaselineEv);
+double mlvDngApplyBaselineExposureStops(double baseExposureStops, double dngBaselineEv);
+
+/* Overflow-resilient per-frame CinemaDNG tag decoders (r10):
+ * - mlvDngCombineBaselineExposure combines BaselineExposure + BaselineExposureOffset
+ *   in double and falls back to a bounded 1e-6 signed rational when exact rational
+ *   addition overflows INT32_MAX (e.g. 1/50000 + 1/50001).
+ * - mlvDngDecodeAsShotNeutral validates positive finite AsShotNeutral rationals
+ *   independently of legacy 1/1024 gain quantization (e.g. 1/2048). */
+int mlvDngCombineBaselineExposure(const int32_t baseline[2],
+                                  const int32_t offset[2],
+                                  double * outStops,
+                                  int32_t outBias[2]);
+int mlvDngDecodeAsShotNeutral(const int32_t neutralRational[6],
+                              double outNeutral[3],
+                              uint32_t outWbGains[3]);
 
 /* Validate hostile frame metadata before allocating/reading compressed or
  * packed RAW bytes. Exposed for sizing regression tests. */
@@ -92,7 +170,7 @@ int mlvDngBaselineExposureToBias(const int32_t baseline[2],
 
 /* return error codes of and open modes of openMlvClip() */
 enum mlv_err { MLV_ERR_NONE, MLV_ERR_OPEN, MLV_ERR_IO, MLV_ERR_CORRUPTED, MLV_ERR_INVALID };
-enum open_mode { MLV_OPEN_FULL, MLV_OPEN_MAPP, MLV_OPEN_PREVIEW };
+enum open_mode { MLV_OPEN_FULL, MLV_OPEN_MAPP, MLV_OPEN_PREVIEW, MLV_OPEN_SCAN };
 
 /* Functions for saving cut or averaged MLV */
 int saveMlvHeaders(mlvObject_t * video, FILE * output_mlv, int export_audio, int export_mode, uint32_t frame_start, uint32_t frame_end, const char * version, char * error_message);
@@ -129,16 +207,38 @@ void setMlvRawCacheLimitFrames(mlvObject_t * video, uint64_t frameLimit);
 void setMlvProcessing(mlvObject_t * video, processingObject_t * processing);
 /* Function for WB Picker */
 void findMlvWhiteBalance(mlvObject_t * video, uint64_t frameIndex, int posX, int posY, int *wbTemp, int *wbTint, int mode);
-/* Look Assist's solve: a clone at the display levels (mlvSetAnalysisProcessingDisplayLevels), live object untouched. */
-void findMlvWhiteBalanceAtAnalysisLevels(mlvObject_t * video, uint64_t frameIndex, int posX, int posY, int *wbTemp, int *wbTint, int mode);
-void findMlvWhiteBalanceIsolated(mlvObject_t * video, uint64_t frameIndex, int posX, int posY, int *wbTemp, int *wbTint, int mode);
+/* Look Assist's solve: a clone at the display levels (mlvSetAnalysisProcessingDisplayLevels), live object untouched.
+ * Returns 1 when a valid white-balance solution was found, 0 when the patch was rejected or allocation failed. */
+int findMlvWhiteBalanceAtAnalysisLevels(mlvObject_t * video, uint64_t frameIndex, int posX, int posY, int *wbTemp, int *wbTint, int mode);
+int findMlvWhiteBalanceIsolated(mlvObject_t * video, uint64_t frameIndex, int posX, int posY, int *wbTemp, int *wbTint, int mode);
+/* Same as findMlvWhiteBalanceIsolated, but clones from a caller-owned snapshot processingObject_t instead of
+ * reading live video->processing concurrently, and runs raw debayer under read-only llrawproc isolation. */
+int findMlvWhiteBalanceIsolatedWithProcessing(mlvObject_t * video, const processingObject_t * sourceProcessing, uint64_t frameIndex, int posX, int posY, int *wbTemp, int *wbTint, int mode);
 
 /* Functions for getting processed MLV frames - uses the 'processing' module,
  * Avalible in 8 and 16 bit! Neither is faster as processing for both is done in 16 bit,
  * only use more than one thread in threads argument for speedier preview, not for export
  * as it may have minor artifacts (though I haven't found them yet) */
 void getMlvProcessedFrame8(mlvObject_t * video, uint64_t frameIndex, uint8_t * outputFrame, int threads);
+/* The documented opt-in is the literal 1. All evidence writers and map gates share it. */
+static inline int mlvLookAssistEvidenceEnabled(void)
+{
+    const char *value = getenv("MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT");
+    return value && strcmp(value, "1") == 0;
+}
+/* Read on the calling thread immediately after getMlvProcessedFrame16. */
+int mlvLastRenderDecodeFailed(void);
 void getMlvProcessedFrame16(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int threads);
+/* RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: valid on the calling thread right after getMlvProcessedFrame8 / 16 or their
+ * Scaled forms (the ...FromRaw16 / ...FromReconnedRaw16 entries never set or reset it), while that clip is still open.
+ * 1 = the output is not a picture (no memory for the debayer or a buffer, or a raw read that failed): do not write or
+ * keep it. 0 for a frame that mlvFrameIsKnownBad() reports by the time this is asked, whoever found it unreadable: ask
+ * that function, after this one, and ask this one once per render. A render that sets it has stored no processed
+ * picture; a raw frame it decoded before it failed may stay in the raw cache. */
+int mlvLastFrameRenderFailed(void);
+/* TEST SEAM ONLY (tests/pipeline/test_batch_runner_cli.cpp): runs on the rendering thread after each failure a render
+ * notes, before the call returns (NULL, the default, runs nothing). */
+void mlvSetFrameRenderFailedHookForTest(void (*hook)(void *), void * context);
 /* EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r12, TEST SEAM ONLY (tests/pipeline/test_dual_iso_applied_stage_log.cpp):
  * the hook runs on the writing thread after each write a llrawproc stage group makes to the stage-timing stream
  * (NULL, the default, runs nothing); the note writes one group (llrawproc, llrawproc_dual_iso, the outcome marker
@@ -224,6 +324,13 @@ int getMlvProcessedFrame8ScaledFromReconnedRaw16(mlvObject_t * video,
                                                  int scaleFactor,
                                                  int allowScale1StateDebayer);
 
+/* LOOK-ASSIST-DYNAMIC-1: thread-local processing override for single-frame dynamic
+ * Look Assist renders. When non-NULL on the calling thread, getMlvProcessedFrame8*
+ * and getMlvProcessedFrame16* read this render-owned clone instead of video->processing
+ * so the shared GUI processingObject_t is never mutated from a render worker thread.
+ * Returns the previous override pointer for RAII restoration. */
+processingObject_t * mlvSetThreadLocalProcessingOverride(processingObject_t * processing);
+
 /* CPU-DEBAYERED16-REUSE-PHASE3-RECON-1: the debayered-16 render of a frame whose
  * full-resolution llrawproc (dual-ISO recon included) the phase-3 recon worker
  * already ran. On entry the first Width * Height uint16 words of
@@ -245,14 +352,17 @@ int getMlvRawFrameDebayeredFromReconnedRaw16(mlvObject_t * video,
 /* CPU-DEBAYERED16-HONOUR-SCALE-1: the debayered-16 render of a frame the phase-3
  * recon worker reconstructed at preview scale 2 or 4
  * (mlvDualIsoPreviewScaleReconRun). Debayers reducedReconnedRaw (reducedWidth x
- * reducedHeight) bilinear into outputFrame and repeats the last row up to
- * Height / reconScale rows, so outputFrame holds (Width / reconScale) x
- * (Height / reconScale) RGB16 pixels, returned in outWidth / outHeight. No
- * decode, no llrawproc, no cache read or publish. A nonzero bit shift is applied
- * to reducedReconnedRaw in place. Returns 1 on success, 0 (nothing written) unless
- * reconScale is 2 or 4, reducedWidth == Width / reconScale, 0 < reducedHeight <=
- * Height / reconScale and the debayer is bilinear (doesMlvAlwaysUseAmaze == 0).
- * reconHqDualIso selects the bit shift as in ...FromReconnedRaw16. */
+ * reducedHeight) with bilinear (0) or AMaZE (1) into outputFrame and repeats
+ * the last row up to Height / reconScale rows, so outputFrame holds
+ * (Width / reconScale) x (Height / reconScale) RGB16 pixels, returned in
+ * outWidth / outHeight. No decode, no llrawproc, no cache read or publish.
+ * For bilinear, a nonzero bit shift is applied to reducedReconnedRaw in place.
+ * Returns 1 on success, 0 (nothing written) unless reconScale is 2 or 4,
+ * reducedWidth == Width / reconScale, 0 < reducedHeight <= Height / reconScale,
+ * and the debayer is bilinear (0) or AMaZE (1, with even reducedWidth >= 36,
+ * even reducedHeight >= 36, and manual chromatic aberration off:
+ * |ca_red| < 0.1 && |ca_blue| < 0.1). reconHqDualIso selects the bit shift as
+ * in ...FromReconnedRaw16. */
 int getMlvRawFrameDebayeredFromReducedReconnedRaw16(mlvObject_t * video,
                                                     uint64_t frameIndex,
                                                     const uint16_t * reducedReconnedRaw,
@@ -652,6 +762,29 @@ int mlvCacheWorkerCount(mlvObject_t * video);
 int mlvCacheShouldStop(mlvObject_t * video);
 void mlvCacheSetStop(mlvObject_t * video, int stop);
 
+/* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: frame-health registry (frame_caching.c). A frame becomes BAD when its source
+ * data fails to decode (read, open, decode, size mismatch, placeholder, LJ92 entropy starvation), never on a resource
+ * failure. BAD is terminal for the object's lifetime: decode failure depends on the file bytes only, not on settings.
+ * Without a registry (preview open) every frame is UNKNOWN and nothing is marked. */
+int mlvFrameHealthInit(mlvObject_t * video);          /* (re)allocates for video->frames, all UNKNOWN; 0 = ok */
+void mlvFrameHealthFree(mlvObject_t * video);
+int mlvFrameIsKnownBad(mlvObject_t * video, uint64_t frameIndex);
+int mlvMarkFrameBad(mlvObject_t * video, uint64_t frameIndex);   /* 1 only when this call newly marked it */
+int64_t mlvBadFrameCount(mlvObject_t * video);
+int mlvCopyBadFrames(mlvObject_t * video, uint64_t * out, int capacity);  /* ascending; returns the number written */
+/* The frame to show for `requested`: itself when not known bad, else the previous good frame, else (a leading bad run)
+ * the first good frame after it; -1 when every frame is bad. Registry and index only: it never decodes. */
+int64_t mlvResolveDisplayFrame(mlvObject_t * video, uint64_t requested);
+/* r2 test hooks: a pause (us) at the start of mlvMarkFrameBad (0 = off); the next resync of the open's walk fails as
+ * an allocation failure (1) or a read error (2), one-shot (0 = off). r6: mode 3 = its first window read returns short
+ * with no stream error, as when the file shrinks during the open. */
+void mlvSetMarkFrameBadDelayForTesting(int microseconds);
+void mlvSetResyncFailureForTesting(int mode);
+/* r8 (sol A1 on 9272f19b): the n-th read the walk's block validators make from now on (n >= 1) fails once as a stream
+ * error; 0 = off. Pending returns the reads still to go (0 once it fired, or when off). */
+void mlvSetWalkReadFailureForTesting(int64_t nth);
+int64_t mlvWalkReadFailurePendingForTesting(void);
+
 /* OLD DEPRACTEDFSDJKHJKLAJSKDLJ KLSDJKL AJSD LKSAJDLKSAJDLK DKJS */
 void cache_mlv_frames(mlvObject_t * video);
 
@@ -662,12 +795,28 @@ void get_mlv_raw_frame_debayered(mlvObject_t * video,
                                   float * temp_memory,
                                   uint16_t * output_frame,
                                   int debayer_type ); /* Debayer type: a doesMlvAlwaysUseAmaze value, see getMlvDebayerName */
-void get_mlv_raw_frame_debayered_isolated_analysis(mlvObject_t * video,
-                                                   uint64_t frame_index,
-                                                   float * temp_memory,
-                                                   uint16_t * output_frame,
-                                                   int debayer_type ); /* Debayer type: a doesMlvAlwaysUseAmaze value, see getMlvDebayerName */
+int get_mlv_raw_frame_debayered_with_status(mlvObject_t * video,
+                                            uint64_t frame_index,
+                                            float * temp_memory,
+                                            uint16_t * output_frame,
+                                            int debayer_type ); /* Same as get_mlv_raw_frame_debayered; returns 1 on success, 0 on decode failure */
+int get_mlv_raw_frame_debayered_isolated_analysis(mlvObject_t * video,
+                                                  uint64_t frame_index,
+                                                  float * temp_memory,
+                                                  uint16_t * output_frame,
+                                                  int debayer_type ); /* Debayer type: a doesMlvAlwaysUseAmaze value, see getMlvDebayerName; returns 1 on success, 0 on decode failure */
 /* The tail both of the above run after their decode + llrawproc (see frame_caching.c). */
+int get_mlv_raw_frame_debayered_from_processed_raw_u16_dims(mlvObject_t * video,
+                                                            uint64_t frame_index,
+                                                            int width,
+                                                            int height,
+                                                            float * temp_memory,
+                                                            uint16_t * output_frame,
+                                                            int debayer_type,
+                                                            int bit_shift,
+                                                            int debayer_threads,
+                                                            int zero_output_on_error,
+                                                            const char * capture_path_label);
 int get_mlv_raw_frame_debayered_from_processed_raw_u16(mlvObject_t * video,
                                                        uint64_t frame_index,
                                                        float * temp_memory,
@@ -711,7 +860,11 @@ enum mlv_processed_thumbnail_settings_flags
     /* LOOK-ASSIST-ANALYSIS-TRUE-LEVELS-1: render at the DISPLAY's levels (mlvSetAnalysisProcessingDisplayLevels)
      * instead of the judgement calibration (mlvSetAnalysisProcessingClipLevels). For a render whose brightness is
      * itself the answer: the display-space exposure meter. */
-    MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS        = 1u << 9
+    MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS        = 1u << 9,
+    /* Keep the caller-snapshotted non-HQ RAW black/white levels already loaded into analysis_processing
+     * (never re-read live video->RAWI concurrently from a worker thread); HQ Dual-ISO still uses its
+     * thread-local output levels. */
+    MLV_PROCESSED_THUMBNAIL_KEEP_CLONE_LEVELS     = 1u << 10
 };
 
 typedef struct mlv_processed_thumbnail_settings
@@ -762,7 +915,31 @@ int get_area_average_downscale_thumnail_with_processing_cachefree(
     const mlv_processed_thumbnail_settings_t *settings,
     unsigned char *out_buffer);
 
+int prepare_area_average_downscale_thumnail_source_cachefree(
+    mlvObject_t *video,
+    int frame_index,
+    int downscale_factor,
+    int cpu_cores,
+    processingObject_t *levels_processing,
+    const mlv_processed_thumbnail_settings_t *settings,
+    uint16_t *out_downscaled_rgb16);
+
+int render_area_average_downscale_thumnail_from_prepared_rgb16(
+    int frame_index,
+    int raw_w,
+    int raw_h,
+    int downscale_factor,
+    int cpu_cores,
+    processingObject_t *analysis_processing,
+    const processingObject_t *prepared_levels_processing,
+    const mlv_processed_thumbnail_settings_t *settings,
+    const uint16_t *downscaled_rgb16,
+    unsigned char *out_buffer);
+
 /* Thumbnail Creation with full debayer and downscale, before color processing */
 void get_area_average_downscale_raw_thumnail(mlvObject_t *video, int frame_index, int downscale_factor, unsigned char *out_buffer);
+
+/* Fast subsampled RAW thumbnail (2x2 Bayer quad per downscaled cell, no full-res debayer) for brightness probing */
+void get_fast_subsampled_raw_thumbnail(mlvObject_t *video, int frame_index, int downscale_factor, unsigned char *out_buffer);
 
 #endif

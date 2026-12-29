@@ -2152,6 +2152,10 @@ $script:LeaseSnapshotSkipBelowSec = 70
 # r3 (Dot B1/B2): the snapshot probes in flight (Add-LeaseSlotSnapshot starts one, Update-LeaseSlotSnapshots polls them) and their bound.
 $script:LeaseSlotSnapshots = [System.Collections.Generic.List[object]]::new()
 $script:LeaseSnapshotProbeSec = 30
+# CI-FLAKE-HEAVY-SLOT-GATE-PURE-FUNCTION-CASES-1 r2 (test seam): $null in the agent, so Add-LeaseSlotSnapshot arms the real thread-pool timer. A
+# test sets an [Action[Threading.TimerCallback, long]] here to receive the bound's callback instead and fire it itself (LeaseProbeWatchdog's
+# scheduler overload). Nothing in the agent ever sets it.
+$script:LeaseProbeWatchdogScheduler = $null
 
 function Initialize-LeaseProbeWatchdog {
     # AGENT-LEASE-PENDING-HEAT-TRACE-1 r5 (sol r4 S1, adversary r4-e98a2780 A1): a snapshot probe's bound must hold whether or not the agent polls
@@ -2175,14 +2179,29 @@ namespace MlvApp.Agent {
         private bool _disarmed;
         private bool _fired;
         private long _killedAtMs = -1;
+        // CI-FLAKE-HEAVY-SLOT-GATE-PURE-FUNCTION-CASES-1 r2 (test seam): set only by the scheduler overload below; false on the real-timer path.
+        private readonly bool _scripted;
+        private long _scriptedAgeMs = -1;
         public LeaseProbeWatchdog(System.Diagnostics.Stopwatch clock, long dueMs) {
             if (clock == null) { throw new System.ArgumentNullException("clock"); }
             _clock = clock;
             _timer = new System.Threading.Timer(Fire, null, dueMs < 0 ? 0 : dueMs, System.Threading.Timeout.Infinite);
         }
+        // CI-FLAKE-HEAVY-SLOT-GATE-PURE-FUNCTION-CASES-1 r2 (test seam): a scripted scheduler in place of the thread-pool timer. No timer is armed;
+        // `arm` is handed the bound's callback and its due time, and whoever holds the callback fires the bound when IT chooses, passing the
+        // probe's age at that fire (a long, ms) as the callback's state: that age is the one a kill records. The two-argument constructor above
+        // (the agent's only production caller) is unchanged.
+        public LeaseProbeWatchdog(System.Diagnostics.Stopwatch clock, long dueMs, System.Action<System.Threading.TimerCallback, long> arm) {
+            if (clock == null) { throw new System.ArgumentNullException("clock"); }
+            if (arm == null) { throw new System.ArgumentNullException("arm"); }
+            _clock = clock;
+            _scripted = true;
+            arm(Fire, dueMs < 0 ? 0 : dueMs);
+        }
         private void Fire(object state) {
             lock (_gate) {
                 _fired = true;
+                if (_scripted && state is long) { _scriptedAgeMs = (long)state; }
                 if (_proc != null) { KillLocked(); }
             }
         }
@@ -2192,7 +2211,7 @@ namespace MlvApp.Agent {
                 // adversary r5-2ca9f68f A1: the probe is done only when its root has exited AND its output pipes are closed; a root that exited
                 // leaving a child holding them is not, and Kill(true) on an exited root still ends that child.
                 if (_disarmed || (_proc.HasExited && _out.IsCompleted && _err.IsCompleted)) { return; }
-                long age = _clock.ElapsedMilliseconds;
+                long age = _scripted && _scriptedAgeMs >= 0 ? _scriptedAgeMs : _clock.ElapsedMilliseconds;
                 _proc.Kill(true);
                 _killedAtMs = age;
             }
@@ -2572,7 +2591,11 @@ function Add-LeaseSlotSnapshot {
         $bound = if ($script:LeaseSnapshotProbeSec -gt 0) { [double]$script:LeaseSnapshotProbeSec } else { 30.0 }
         $dogType = 'MlvApp.Agent.LeaseProbeWatchdog' -as [type]
         $clock = [System.Diagnostics.Stopwatch]::StartNew()
-        if ($null -ne $dogType) { try { $dog = $dogType::new($clock, [long][Math]::Ceiling($bound * 1000.0)) } catch { $dog = $null } }
+        # CI-FLAKE-HEAVY-SLOT-GATE-PURE-FUNCTION-CASES-1 r2: a test's scripted scheduler, when one is set, takes the bound's callback in place
+        # of the real timer; with none set (the agent never sets one) this is the same two-argument constructor as before.
+        $sched = $script:LeaseProbeWatchdogScheduler
+        if ($null -ne $dogType -and $null -ne $sched) { try { $dog = $dogType::new($clock, [long][Math]::Ceiling($bound * 1000.0), [Action[System.Threading.TimerCallback, long]]$sched) } catch { $dog = $null } }
+        elseif ($null -ne $dogType) { try { $dog = $dogType::new($clock, [long][Math]::Ceiling($bound * 1000.0)) } catch { $dog = $null } }
         if ($null -eq $dog) {
             Add-AgentLogLine "quiet-lease: slots-snapshot job=$JobId phase=$Phase slots=unknown(watchdog unavailable)"
             return
@@ -3546,8 +3569,8 @@ function Stop-HeavySlotCli {
 }
 
 function Complete-HeavySlotCli {
-    # Waits up to TimeoutSec for a Start-HeavySlotCli call, heartbeating every 5 s (the VM reads a heartbeat older than 30 s
-    # as a possibly-dead agent). Returns Receive-HeavySlotCli's record, or done=$false (the call was killed) when it is slow.
+    # Waits up to TimeoutSec for a Start-HeavySlotCli call, polling every 1 s and heartbeating after each poll that finds it still running (the VM
+    # reads a heartbeat older than 30 s as a possibly-dead agent). Returns Receive-HeavySlotCli's record, or done=$false (the call was killed) when it is slow.
     # r2 (sol r1 B4-post-start): a failed start that still carries a process is stopped again here (the release and pre-launch renew callers),
     # and a wait that throws stops its call before the exception goes on, so no caller of this waiter is left with a live call.
     param([Parameter(Mandatory = $true)]$Call, [int]$TimeoutSec = 30, [string]$HeartbeatActivity = "")
@@ -3555,10 +3578,32 @@ function Complete-HeavySlotCli {
         Stop-HeavySlotCli -Call $Call
         return [pscustomobject]@{ done = $false; rc = $null; stdout = ""; stderr = ""; why = $Call.why }
     }
+    # HEAVY-SLOT-CLI-WAIT-MONOTONIC-1 r1 (advisory A2 of BACHELOR-LEASE-RENEW-MARGIN-1 r6 pass 13): the bound is measured on the monotonic clock
+    # (Get-AgentMonotonicSec), never on Get-Date: a wall step (NTP, a manual set, a DST-sensitive local time) used to stretch the wait far past
+    # TimeoutSec (step back) or kill a healthy call early (step forward). The call is killed at the first poll whose monotonic elapsed time reaches
+    # TimeoutSec, so never later than TimeoutSec plus one poll and one heartbeat.
+    # r1 adversary pass 1 A1 and pass 2 A1: the elapsed time is compared in INTEGER Stopwatch ticks (Get-AgentMonotonicTicks, the same Stopwatch
+    # reading Get-AgentMonotonicSec divides), never as a difference of two absolute doubles: those subtract to just under the bound (start tick
+    # 327679999997 at 10 MHz: 29.999999999996 s, one poll late) and a rounding slack instead kills one tick early (start 2e15, one tick short).
+    # r2 (pass 3 A1): the tick helper is called through the function drive (& ${function:...}), never by its bare name: an alias outranks a
+    # function in command lookup, so a caller-scope `Set-Alias Get-AgentMonotonicTicks <a static clock>` hijacked both readings and the wait never
+    # reached its bound. The function drive ignores aliases and still resolves the function through the scope chain.
+    # r4 (luna r3 hardening): the bound's ticks-per-second come from Get-AgentMonotonicFrequency, read through the function drive like the
+    # tick helper, so the bound and the readings it is compared with name ONE clock: a test that substitutes the tick clock substitutes its
+    # frequency too (a 1 GHz, 3.579545 MHz or 1 kHz clock is swept, not only the host's 10 MHz). The product of [long] TimeoutSec (at most
+    # int.MaxValue) and a frequency up to about 4.29 GHz fits a long; the sweep pins TimeoutSec 0 and int.MaxValue at each frequency.
+    # r4 pass 2 A1: the bound is computed BEFORE the start tick is read, so a stall in the frequency lookup is not charged to the wait: nothing
+    # but the polls and heartbeats runs between the start tick and the kill (at most TimeoutSec plus one poll and one heartbeat after it).
+    # r5 (r4 pass 3 A1) THE BOUND, stated exactly: it counts the waiter's own running time. A thread suspended between a clock read and its use
+    # compares a reading as old as the suspension, so the kill comes late by at most that suspension (less when the start read is the one
+    # suspended, since the suspension then counts toward the elapsed time); no waiter can bound itself against being
+    # descheduled after its own clock read, and the base's Get-Date waiter had the identical window. The samplestall rows pin it: from the start
+    # sample, the kill is never before TimeoutSec and never later than TimeoutSec plus one poll, one heartbeat and the suspension.
     try {
-        $deadline = (Get-Date).AddSeconds($TimeoutSec)
+        $waitBoundTicks = [long]$TimeoutSec * [long](& ${function:Get-AgentMonotonicFrequency})
+        $waitStartTicks = & ${function:Get-AgentMonotonicTicks}
         while (-not $Call.proc.WaitForExit(1000)) {
-            if ((Get-Date) -ge $deadline) {
+            if (((& ${function:Get-AgentMonotonicTicks}) - $waitStartTicks) -ge $waitBoundTicks) {
                 Stop-HeavySlotCli -Call $Call
                 return [pscustomobject]@{ done = $false; rc = $null; stdout = ""; stderr = ""; why = "did not return within $TimeoutSec s" }
             }
@@ -3821,6 +3866,18 @@ function Get-AgentMonotonicSec {
     # BACHELOR-LEASE-RENEW-MARGIN-1 r2: a monotonic reading in seconds (Stopwatch), never stepped by NTP, a manual set or a DST change. Renew gaps
     # are measured on it as well as on the wall clock (Get-RenewGapSec). Only differences between two readings mean anything.
     return [System.Diagnostics.Stopwatch]::GetTimestamp() / [double][System.Diagnostics.Stopwatch]::Frequency
+}
+
+function Get-AgentMonotonicTicks {
+    # HEAVY-SLOT-CLI-WAIT-MONOTONIC-1 r1 (adversary pass 2 A1): the SAME Stopwatch reading as Get-AgentMonotonicSec, kept as integer ticks
+    # (Stopwatch.Frequency per second), so a bound is compared exactly (Complete-HeavySlotCli) instead of as a difference of two rounded doubles.
+    return [long][System.Diagnostics.Stopwatch]::GetTimestamp()
+}
+
+function Get-AgentMonotonicFrequency {
+    # HEAVY-SLOT-CLI-WAIT-MONOTONIC-1 r4 (luna r3 hardening): Get-AgentMonotonicTicks' ticks per second (Stopwatch.Frequency) as a [long], the
+    # seam through which Complete-HeavySlotCli converts TimeoutSec to ticks, so a substituted tick clock carries its own frequency.
+    return [long][System.Diagnostics.Stopwatch]::Frequency
 }
 
 function Get-RenewGapSec {

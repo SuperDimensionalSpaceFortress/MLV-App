@@ -58,6 +58,43 @@ inline QString currentHostName( const QByteArray &computerNameEnv )
     return fromEnv.isEmpty() ? QSysInfo::machineHostName() : fromEnv;
 }
 
+// PLAYBACK-SUMMARY-SELF-DESCRIBING-1: the name a log line gives this host. A log leaves the machine it was written on, so the computer
+// name itself is never printed: a measuring venue has its venue id, the hub is "hub" and every other machine is "other". The table
+// is a copy of the venue ids and expectedHost values of tools/profiling/dual-venue/venues.json;
+// tools/repo_hygiene/test_hub_vm_no_local_playback.py fails when the two differ in either direction.
+struct VenueLabel
+{
+    const char *host;
+    const char *label;
+};
+inline constexpr VenueLabel kVenueLabels[] = {
+    { "BACHELOR", "bachelor" },
+    { "ULTRA-MAGNUS", "ultra-magnus" },
+};
+
+// Whole-name, trimmed, case-insensitive, as isHubHost compares.
+inline QString hostLabel( const QString &computerName )
+{
+    const QString name = computerName.trimmed();
+    if( name.isEmpty() ) return QStringLiteral( "unknown" );
+    if( isHubHost( name ) ) return QStringLiteral( "hub" );
+    for( const VenueLabel &venue : kVenueLabels )
+    {
+        if( name.compare( QString::fromLatin1( venue.host ), Qt::CaseInsensitive ) == 0 ) return QString::fromLatin1( venue.label );
+    }
+    return QStringLiteral( "other" );
+}
+
+// r3 (sol key on 75e72feb): the host label of a log record. It is the label of the operating system's name; a launcher can start the app
+// with any COMPUTERNAME, so an environment that names another machine makes the host unknown, and the environment never stands in for a
+// blank operating system name. The refusal guard keeps its own rule (currentHostName).
+inline QString recordHostLabel( const QString &osHostName, const QByteArray &computerNameEnv )
+{
+    const QString fromEnv = QString::fromLocal8Bit( computerNameEnv ).trimmed();
+    if( !fromEnv.isEmpty() && fromEnv.compare( osHostName.trimmed(), Qt::CaseInsensitive ) != 0 ) return QStringLiteral( "unknown" );
+    return hostLabel( osHostName );
+}
+
 // True when a guarded start must refuse on this host.
 inline bool refuses( const QString &computerName, const QByteArray &overrideValue )
 {
@@ -70,6 +107,21 @@ inline bool refuses( const QString &computerName, const QByteArray &overrideValu
 inline bool startIsGuarded( bool batch, bool trimMlv, bool automationRun )
 {
     return automationRun || ( !batch && !trimMlv );
+}
+
+// INAPP-BATCH-SPLIT-C-GUI-1 r10 (adversary 3f4120a7 A2): is --receipt-parity the mode of this start? main() dispatches
+// --batch and --trim-mlv first, so in those starts the word never runs the parity check: it is data (the file name
+// after --log, say), and it is no automation request.
+inline bool receiptParityRequested( int argc, const char *const argv[] )
+{
+    bool parity = false;
+    for( int i = 1; i < argc; ++i )
+    {
+        const QByteArray arg( argv[i] );
+        if( arg == "--batch" || arg == "--trim-mlv" ) return false;
+        if( arg == "--receipt-parity" ) parity = true;
+    }
+    return parity;
 }
 
 inline QString refusalMessage( const QString &computerName )

@@ -33,6 +33,14 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+
+def _ps_remove_with_retry(path_expr: str) -> str:
+    """Retry Remove-Item up to 20 times (21 attempts, 25ms backoff) for transient Windows file locks."""
+    return (
+        f"for ($ri = 0; $ri -lt 21; $ri++) {{ try {{ Remove-Item -LiteralPath {path_expr} -Force -ErrorAction Stop; break }} "
+        f"catch {{ if ($ri -eq 20) {{ throw }}; Start-Sleep -Milliseconds 25 }} }}"
+    )
+
 from tools.repo_hygiene import test_venue_chain_runner as base
 from tools.repo_hygiene.venue_fixture_modules import copy_with_siblings
 
@@ -61,7 +69,7 @@ class VenueClaimFifoTests(unittest.TestCase):
         cls.specs = []
         for name in ("fx-a", "fx-b", "fx-c"):
             p = cls.tmp / f"{name}.json"
-            p.write_text(json.dumps({"legId": name}), encoding="utf-8")
+            p.write_text(json.dumps({"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": name, "backends": ["cuda", "cpu"], "scaleFactor": 1}), encoding="utf-8")   # a spec the leg accepts: the chain runs the leg's own spec predicate before CHAIN_START (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1)
             cls.specs.append(p)
 
     @classmethod
@@ -241,13 +249,13 @@ $a2 = Request-VenueClaim -Venue bachelor -RunDir 'run-A' -ClaimDir $d -Ticket $A
         self.assertEqual((r["a2"], r["a2Granted"], r["sameTicket"], r["aPos"]), ("TAKEN", True, True, 1), "A got the claim again on its ORIGINAL ticket")
 
     def test_a_lost_ticket_is_retaken_at_the_back_of_the_line(self) -> None:
-        r = self.ps("""
+        r = self.ps(f"""
 $A = New-VenueTicket -Venue bachelor -RunDir 'run-A' -ClaimDir $d
 Start-Sleep -Milliseconds 30
 $B = New-VenueTicket -Venue bachelor -RunDir 'run-B' -ClaimDir $d
-Remove-Item -LiteralPath $A.path -Force
+{_ps_remove_with_retry('$A.path')}
 $a = Request-VenueClaim -Venue bachelor -RunDir 'run-A' -ClaimDir $d -Ticket $A
-[pscustomobject]@{ state = $a.state; pos = $a.position; renamed = ($a.ticket.name -cne $A.name) } | ConvertTo-Json -Compress
+[pscustomobject]@{{ state = $a.state; pos = $a.position; renamed = ($a.ticket.name -cne $A.name) }} | ConvertTo-Json -Compress
 """)
         self.assertEqual((r["state"], r["pos"], r["renamed"]), ("QUEUED", 2, True))
 
@@ -372,8 +380,8 @@ $plain = Request-VenueClaim -Venue bachelor -RunDir 'run-L2' -ClaimDir $d
         d = Path(tempfile.mkdtemp(prefix="mut-", dir=self.case))
         text = RUNNER.read_text(encoding="utf-8")
         self.assertEqual(text.count(old), 1, f"mutation anchor moved: {old}")
+        copy_with_siblings(RUNNER, d)   # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the runner's own siblings (VenueLegSpecPreflight.psm1, DualVenueRunner.psm1), then the mutated text over the copy
         (d / RUNNER.name).write_text(text.replace(old, new), encoding="utf-8")
-        copy_with_siblings(MODULE, d)
         return d / RUNNER.name
 
     def run_kept_head_scenario(self, runner: Path | None) -> tuple[list[str], list[str], list[str]]:
@@ -2405,16 +2413,29 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
         # Grok CoS G4 (#878, 678e5fad): Update-VenueTicket rewrote the ticket IN PLACE (open ReadWrite + FileShare.Read, SetLength(0), Write), so a younger waiter that read the older
         # READY ticket inside that window got BUSY or a truncated body, took it for not ready, made itself head and took the claim. The REAL writer runs in one process while
         # a younger waiter requests the claim in another, over and over: the younger one must never be granted while the older ready ticket stands in the line.
-        ready, done = self.case / "updater-ready.txt", self.case / "updater-done.txt"
+        # CI-FLAKE-VENUE-CLAIM-FIFO-REQUEST-COUNT-1: the race runs for 10 s AND until both counts below are met (a loaded hosted runner fit 5 or 6 requests in the 10 s). Its first 3 rewrites
+        # are HELD right before their publish until a whole request of the younger waiter has returned, so the order is proven inside a rewrite whatever the host load, not only when the two happen to
+        # overlap. Only the updater runs the copy with that hold; the waiter runs the module itself. A signal that never comes ends at ps()'s own timeout.
+        ready, done, enough, sig = self.case / "updater-ready.txt", self.case / "updater-done.txt", self.case / "waiter-enough.txt", self.case / "sig"
+        sig.mkdir()
+        text, publish = MODULE.read_text(encoding="utf-8"), "        [IO.File]::Move($tmp, $Path, $true)"
+        self.assertEqual(text.count(publish), 1, "the ticket writer's publish moved: put the hold right before it")
+        hold = (f"        if ([int]$global:HoldsLeft -gt 0) {{ $k = $global:HoldsLeft; $global:HoldsLeft--; [IO.File]::WriteAllText(\"{sig}\\held$k\", '')\n"
+                f"            while (-not (Test-Path -LiteralPath \"{sig}\\asked$k\")) {{ Start-Sleep -Milliseconds 20 }} }}\n")
+        held_module = copy_with_siblings(MODULE, Path(tempfile.mkdtemp(prefix="held-", dir=self.case)) / "dv", text.replace(publish, hold + publish))
         updater = self.case / "updater.ps1"
         updater.write_text(   # the updater process OWNS the older ticket (a ticket whose owner pid is dead is reaped as stale), so it must stay alive while the race runs
             "$ErrorActionPreference = 'Stop'\n"
-            f"Import-Module '{MODULE}' -Force -DisableNameChecking\n"
+            f"Import-Module '{held_module}' -Force -DisableNameChecking\n"
             f"$A = New-VenueTicket -Venue bachelor -RunDir 'run-A' -ClaimDir '{self.claims}' -StaleAfterSec 600\n"
             f"[IO.File]::WriteAllText('{ready}', '1')\n"
-            "$end = [DateTime]::UtcNow.AddSeconds(10); $ok = 0; $other = 0\n"
-            "while ([DateTime]::UtcNow -lt $end) { if ((Update-VenueTicket -Ticket $A -Phase 'waiting') -ceq 'OK') { $ok++ } else { $other++ } }\n"
-            f"[IO.File]::WriteAllText('{done}', ('{{0}} {{1}}' -f $ok, $other))\n", encoding="utf-8")
+            "$global:HoldsLeft = 3; $end = [DateTime]::MaxValue; $ok = 0; $other = 0\n"
+            f"while ([DateTime]::UtcNow -lt $end -or $ok -le 20 -or -not (Test-Path -LiteralPath '{enough}')) {{\n"
+            "  if ((Update-VenueTicket -Ticket $A -Phase 'waiting') -ceq 'OK') { $ok++ } else { $other++ }\n"
+            "  if ($global:HoldsLeft -eq 0 -and $end -eq [DateTime]::MaxValue) { $end = [DateTime]::UtcNow.AddSeconds(10) }   # the free race starts after the last hold\n"
+            "}\n"
+            "$turn = $false; for ($i = 0; $i -lt 10 -and -not $turn; $i++) { $turn = [bool](Request-VenueClaim -Venue bachelor -RunDir 'run-A' -ClaimDir '" + str(self.claims) + "' -Ticket $A).granted }\n"
+            f"[IO.File]::WriteAllText('{done}', ('{{0}} {{1}} {{2}}' -f $ok, $other, $turn))\n", encoding="utf-8")
         p = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(updater)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self._children.append(p)
         t0 = time.time()
@@ -2423,16 +2444,23 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
         self.assertTrue(ready.exists(), "the updater process never started")
         r = self.ps(f"""
 $B = New-VenueTicket -Venue bachelor -RunDir 'run-B' -ClaimDir $d
-$n = 0; $wins = 0; $stop = [DateTime]::UtcNow.AddSeconds(40)
-while (-not (Test-Path -LiteralPath '{done}') -and [DateTime]::UtcNow -lt $stop) {{
+$n = 0; $wins = 0; $k = 3; $held = @()
+while (-not (Test-Path -LiteralPath '{done}') -and (Get-Process -Id {p.pid} -ErrorAction Ignore)) {{
+  $inside = $k -gt 0 -and (Test-Path -LiteralPath "{sig}\\held$k")
   $r = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B
   if ($r.granted) {{ if (-not (Test-Path -LiteralPath '{done}')) {{ $wins++ }}; [void](Release-VenueClaim -Venue bachelor -Nonce $r.claim.nonce -ClaimDir $d) }}   # adversary A11: a win counts only while the older owner still runs (it may end between this request and the check: it is then reaped as dead-pid, legitimately)
+  if ($inside) {{ $held += "$($r.state) at $($r.position)"; [IO.File]::WriteAllText("{sig}\\asked$k", ''); $k-- }}   # only now may the held rewrite land
   $n++
+  if ($n -eq 11) {{ [IO.File]::WriteAllText('{enough}', '1') }}
 }}
-[pscustomobject]@{{ requests = $n; wins = $wins }} | ConvertTo-Json -Compress
+[pscustomobject]@{{ requests = $n; wins = $wins; held = $held }} | ConvertTo-Json -Compress
 """)
         p.wait(timeout=60)
-        ok = int(done.read_text(encoding="utf-8").split()[0])
+        self.assertTrue(done.exists(), f"the updater ended (exit {p.returncode}) before the race did")
+        counts = done.read_text(encoding="utf-8").split()
+        ok, turn = int(counts[0]), counts[2]
+        self.assertEqual(r["held"], ["QUEUED at 2"] * 3, "a request made while the older READY ticket's rewrite was in flight must be queued right behind it")
+        self.assertEqual(turn, "True", "the older ticket, first in line and ready, was never given the free claim")
         self.assertGreater(ok, 20, "the older ticket was hardly rewritten: the race was not exercised")
         self.assertGreater(r["requests"], 10, "the younger waiter hardly asked: the race was not exercised")
         self.assertEqual(r["wins"], 0, f"the younger waiter took the claim {r['wins']} times in {r['requests']} requests while the older READY ticket was being rewritten")
@@ -2986,17 +3014,17 @@ Wait-Job $job | Out-Null; Receive-Job $job | Out-Null; Remove-Job $job
         self.assertTrue(r["held"], "the real path did not get the lock")
         self.assertFalse(r["otherGotIt"], "the junction spelling of the same folder got the lock too")
 
-    SEAM_A2C = """
+    SEAM_A2C = f"""
 $B = New-VenueTicket -Venue bachelor -RunDir 'run-B' -ClaimDir $d
-$job = Start-Job -ArgumentList $B, $d, '@@SEAMMOD@@' -ScriptBlock { param($B, $d, $m) Import-Module $m -Force -DisableNameChecking; Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B }
+$job = Start-Job -ArgumentList $B, $d, '@@SEAMMOD@@' -ScriptBlock {{ param($B, $d, $m) Import-Module $m -Force -DisableNameChecking; Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B }}
 $cp = Join-Path $d 'bachelor.claim.json'
 $t0 = [DateTime]::UtcNow
-while (-not (Test-Path -LiteralPath $cp) -and ([DateTime]::UtcNow - $t0).TotalSeconds -lt 60) { Start-Sleep -Milliseconds 5 }
+while (-not (Test-Path -LiteralPath $cp) -and ([DateTime]::UtcNow - $t0).TotalSeconds -lt 60) {{ Start-Sleep -Milliseconds 5 }}
 $first = (Get-Content -LiteralPath $cp -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json -ErrorAction SilentlyContinue).nonce
-Remove-Item -LiteralPath $cp -Force
+{_ps_remove_with_retry('$cp')}
 $other = Request-VenueClaim -Venue bachelor -RunDir 'run-X' -Purpose replacement -ClaimDir $d
 $r = Receive-Job $job -Wait -AutoRemoveJob
-[pscustomobject]@{ state = [string]$r.state; granted = [bool]$r.granted; otherGranted = [bool]$other.granted; holder = [string]$r.claim.runDir } | ConvertTo-Json -Compress
+[pscustomobject]@{{ state = [string]$r.state; granted = [bool]$r.granted; otherGranted = [bool]$other.granted; holder = [string]$r.claim.runDir }} | ConvertTo-Json -Compress
 """
 
     def test_a_grant_older_than_two_seconds_is_checked_to_still_name_this_owner_before_it_is_handed_over(self) -> None:

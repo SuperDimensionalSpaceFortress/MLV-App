@@ -51,7 +51,7 @@ int mlvCacheWorkerCount(mlvObject_t * video);
 #define getMlvFocalLength(video) (video)->LENS.focalLength
 #define getMlvShutter(video) (video)->EXPO.shutterValue
 #define getMlvAperture(video) (video)->LENS.aperture
-#define doesMlvHaveAudio(video) (((video)->MLVI.audioClass) && ((video)->audios) && ((video)->WAVI.channels != 0))
+#define doesMlvHaveAudio(video) (((video) != NULL) && ((video)->MLVI.audioClass) && ((video)->audios) && ((video)->WAVI.format == 1) && ((video)->WAVI.channels != 0) && ((video)->WAVI.channels <= 8) && ((video)->WAVI.samplingRate >= 8000) && ((video)->WAVI.samplingRate <= 384000) && ((video)->WAVI.bitsPerSample >= 8) && (((video)->WAVI.bitsPerSample % 8) == 0) && ((video)->WAVI.bitsPerSample <= 32))
 #define getMlvSampleRate(video) (video)->WAVI.samplingRate
 #define getMlvAudioChannels(video) (video)->WAVI.channels
 #define getMlvAudioBytesPerSecond(video) (video)->WAVI.bytesPerSecond

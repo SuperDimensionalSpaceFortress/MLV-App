@@ -203,8 +203,18 @@ QJsonObject actualReceiptDefaults()
     ADD_INT("m_gamma", gamma); ADD_BOOL("m_creativeAdjustments", allowCreativeAdjustments);
     ADD_BOOL("m_exrMode", exrMode); ADD_BOOL("m_agx", agx);
     ADD_INT("m_rawWhite", rawWhite); ADD_INT("m_rawBlack", rawBlack);
+    ADD_INT("m_rawLevelsSource", rawLevelsSource);
+    ADD_INT("m_rawLevelsHeaderBlack", rawLevelsHeaderBlack);
+    ADD_INT("m_rawLevelsHeaderWhite", rawLevelsHeaderWhite);
+    ADD_INT("m_rawLevelsMeasuredBlack", rawLevelsMeasuredBlack);
+    ADD_INT("m_rawLevelsMeasuredWhite", rawLevelsMeasuredWhite);
+    ADD_STRING("m_rawLevelsVerdict", rawLevelsVerdict);
+    ADD_INT("m_rawLevelsValidatorVersion", rawLevelsValidatorVersion);
+    ADD_STRING("m_rawLevelsClipKey", rawLevelsClipKey);
     ADD_BOOL("m_lookAssistEnabled", lookAssistEnabled);
     ADD_STRING("m_lookAssistFlavor", lookAssistFlavor);
+    ADD_BOOL("m_lookAssistDynamic", lookAssistDynamic);
+    ADD_STRING("m_lookAssistKeyframes", lookAssistKeyframes);
     ADD_BOOL("m_lookAssistBaselineValid", lookAssistBaselineValid);
     ADD_INT("m_lookAssistBaselineExposure", lookAssistBaselineExposure);
     ADD_INT("m_lookAssistBaselineContrast", lookAssistBaselineContrast);
@@ -220,6 +230,8 @@ QJsonObject actualReceiptDefaults()
     ADD_DOUBLE("m_lookAssistBaselineStretchX", lookAssistBaselineStretchX);
     ADD_DOUBLE("m_lookAssistBaselineStretchY", lookAssistBaselineStretchY);
     ADD_STRING("m_lookAssistBaselineGradationCurve", lookAssistBaselineGradationCurve);
+    ADD_BOOL("m_lookAssistGradeLanded", lookAssistGradeLanded);
+    ADD_BOOL("m_isExportSnapshot", isExportSnapshot);
     ADD_INT("m_tone", tone); ADD_INT("m_toningStrength", toningStrength);
     ADD_INT("m_cutIn", cutIn); ADD_INT("m_cutOut", cutOut);
     actual.insert(QStringLiteral("m_debayer"), enumValue("amaze", static_cast<int>(receipt.debayer())));

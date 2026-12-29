@@ -88,6 +88,16 @@ TEST(Debayered16ReconProvenanceWiring, DrawFrameCopiesTheSlotProvenanceIntoThePo
     // Saved before resetMetadata clears it, applied before the dispatch reads it.
     ASSERT_TRUE(saveAt < resetAt);
     ASSERT_TRUE(applyAt < dispatchAt);
+    // CPU-PLAYBACK-DOUBLE-RECON-AND-AMAZE-SCALE-1: resetMetadata() clears
+    // slot.reconProvenance (setting acquisitionSucceeded=false). Nothing after
+    // slot.resetMetadata() may read slot.reconProvenance — the draw path must
+    // check the pre-reset snapshot `reconProvenance.acquisitionSucceeded`, or
+    // every phase-3 frame drops its decoded/reconned raw and reconstructs twice.
+    const QString afterReset = body.mid(resetAt);
+    ASSERT_TRUE(afterReset.indexOf(QStringLiteral("slot.reconProvenance")) < 0);
+    const int acqGuardAt = afterReset.indexOf(QStringLiteral("!reconProvenance.acquisitionSucceeded"));
+    ASSERT_TRUE(acqGuardAt >= 0);
+    ASSERT_TRUE(resetAt + acqGuardAt < applyAt);
     // Nothing overwrites a provenance input between the copy and the dispatch.
     const QString between = body.mid(applyAt, dispatchAt - applyAt);
     ASSERT_TRUE(between.indexOf(QStringLiteral("reuse.reconUsedGpuPlaybackRecon")) < 0);

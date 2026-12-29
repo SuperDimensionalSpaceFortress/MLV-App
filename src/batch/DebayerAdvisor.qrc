@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/debayer-advisor">
+        <file>DebayerAdvisorRules.json</file>
+    </qresource>
+</RCC>

@@ -45,6 +45,7 @@ inline QStringList clusterActionNames()
         QStringLiteral( "actionNextFrame" ),
         QStringLiteral( "actionGoto_Last_Frame" ),
         QStringLiteral( "actionLoop" ),
+        QStringLiteral( "actionAutoPlayNext" ),
         QStringLiteral( "actionAudioOutput" ),
         QStringLiteral( "actionZoomFit" ),
         QStringLiteral( "actionZoom100" ),

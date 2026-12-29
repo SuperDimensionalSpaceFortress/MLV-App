@@ -209,6 +209,9 @@ TEST(PlaybackFirstPresentSplit, ANonWindowFirstPresentPrintsNoneAndZeros)
     // a '%' in free text is printed as is, never substituted
     fp.handoff = QStringLiteral("odd%1mode");
     ASSERT_TRUE(fp.line(1).contains(QStringLiteral(" handoff=odd%1mode ")));
+    // negative amazeKernelMs (unmeasured cudaErrorNotReady before handoff) prints na, never 0.000
+    fp.amazeKernelMs = -1.0;
+    ASSERT_TRUE(fp.line(1).contains(QStringLiteral(" amaze_kernel_ms=na ")));
 }
 
 TEST(PlaybackFirstPresentSplit, ItIsResetWithTheSessionAndKeptUntilThen)

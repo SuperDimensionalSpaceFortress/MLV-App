@@ -99,13 +99,17 @@ void noteGlIdentity(const QString & renderer, const QString & vendor,
 void noteGlContext(QOpenGLContext * context);
 
 /*! GPU-DEVICE-LOSS-SELF-HEAL-1: the recorded GL renderer and driver (sanitized;
- *  empty until noteGlIdentity ran). Read-only. */
+ *  empty until noteGlIdentity ran). Read-only. PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1
+ *  r8 (adversary b6832e0f:A3): takes no lock (a snapshot published once), so a
+ *  device-loss capture on any thread never waits behind a flush. */
 struct GlIdentity
 {
     QString renderer;
     QString driver;
 };
 GlIdentity glIdentity();
+/*! r8 test-only (adversary b6832e0f:A3): runs whileHeld with the telemetry state mutex held, as a flush's snapshot does. */
+void withStateLockHeldForTesting(const std::function<void()> & whileHeld);
 
 /*! Writes the session snapshot (stage lines, unwritten faults, ...). */
 void flush(const char * reason);

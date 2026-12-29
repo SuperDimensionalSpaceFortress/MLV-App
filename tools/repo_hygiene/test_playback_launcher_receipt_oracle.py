@@ -219,6 +219,21 @@ class ReceiptReadersTests(unittest.TestCase):
         self.assertEqual(summary["source_advanced"], 480)
         self.assertEqual(summary["required_source_frames"], 480)
 
+    def test_summary_bad_frames_line_does_not_shadow_playback_smoke_summary(self) -> None:
+        (self.tmp / "mlvapp-badframes.log").write_text(
+            "t1 playback_smoke.start session=1\n"
+            "t2 " + _good_line(source_advanced=512, required_source_frames=512) + "\n"
+            "t3 [INFO] [0x1] playback_smoke.summary_bad_frames session=1 bad_frames_skipped=0 bad_frames_known=0\n",
+            encoding="utf-8",
+        )
+        summary = self._summary_from_logs()
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["source_advanced"], 512)
+        self.assertEqual(summary["required_source_frames"], 512)
+        smoke_runner = RUNNER.read_text(encoding="utf-8")
+        self.assertNotIn("*playback_smoke.summary*", smoke_runner)
+        self.assertIn(r"(?:^|\s)playback_smoke\.summary(?:\s|$)", smoke_runner)
+
     def test_no_directory_no_log_and_no_summary_line_all_read_as_none(self) -> None:
         self.assertIsNone(self._summary_from_logs())
         (self.tmp / "mlvapp-a.log").write_text("t1 playback_smoke.start session=1\n", encoding="utf-8")
@@ -663,6 +678,7 @@ RECEIPT_ORACLE_REQUIRED = {
     "tools/profiling/run-release-playback-profile.ps1",
     "tools/profiling/capture-reference-frame.ps1",
     "tools/profiling/validate-visible-playback.ps1",
+    "tools/profiling/run-um-auto-smoke.ps1",
 }
 # The oracle must be ACTED ON: its result is assigned, and `.invalid` of that variable is tested before an exit /
 # the runner's validation failures.
@@ -1053,9 +1069,9 @@ class CounterWritePinTests(unittest.TestCase):
                                         "m_sourceAdvance.noteEngineTick( sourcePositionBeforeTick, ui->horizontalSliderPosition->value(), false );\n"
                                         "                    m_sourceAdvance.noteEngineTick( 0, 9999, false );"), "playbackHandling")
 
-    def test_the_already_running_play_is_measured_from_now_and_that_is_pinned(self) -> None:
-        old = "        m_sourceAdvance = playback_frame_range::SourceFrameAdvanceCounter();\n        m_sourceAdvance.begin( ui->horizontalSliderPosition->value() );\n"
-        self.assert_caught(self.mutated(old, ""), "programmaticPlay")
+    def test_an_already_running_play_cannot_be_adopted_as_a_measurement(self) -> None:
+        old = 'verdict.ok = false;\n        verdict.reason = "PLAY_ALREADY_RUNNING";'
+        self.assert_caught(self.mutated(old, "return true;"), "programmaticPlay")
 
     def test_the_process_pins_in_main_cpp_are_caught_when_broken(self) -> None:
         main = self.sources[self.MAIN]

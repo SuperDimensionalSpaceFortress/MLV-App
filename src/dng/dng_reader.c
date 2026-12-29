@@ -7,12 +7,14 @@
  */
 
 #include "dng_reader.h"
+#include "../mlv/analysis_io.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 #include <limits.h>
+#include <pthread.h>
 
 #include "dng_tag_codes.h"
 #include "dng_tag_types.h"
@@ -151,6 +153,7 @@ int dng_reader_parse_file(const char * path, dng_frame_info_t * out)
     memset(out, 0, sizeof(*out));
     out->cfa_pattern = 0x02010100; /* default RGGB unless overridden */
 
+    if(mlvAnalysisStopped()) return 1;
     FILE * f = fopen(path, "rb");
     if(!f) return 1;
 
@@ -162,9 +165,9 @@ int dng_reader_parse_file(const char * path, dng_frame_info_t * out)
     enum { HDR_READ = 65536 };
     uint8_t * buf = (uint8_t *)malloc(HDR_READ);
     if(!buf) { fclose(f); return 1; }
-    size_t got = fread(buf, 1, HDR_READ, f);
+    size_t got = mlvAnalysisRead(buf, 1, HDR_READ, f);
     fclose(f);
-    if(got < 16) { free(buf); return 1; }
+    if(mlvAnalysisStopped() || got < 16) { free(buf); return 1; }
 
     /* TIFF header: byte order, magic 42, IFD0 offset. */
     uint16_t byte_order = rd_u16(buf + 0);
@@ -527,7 +530,7 @@ int dng_reader_decode_strip(const dng_frame_info_t * info,
 
     if(bpp == 16u)
     {
-        if(strip_size != bytes_16bit) return 1;
+        if(mlvAnalysisStopped() || strip_size != bytes_16bit) return 1;
         /* (a) 16-bit pass-through: byte-swap each sample. */
         const uint8_t * src = strip;
         for(size_t i = 0; i < pixels; i++)
@@ -559,6 +562,7 @@ int dng_reader_decode_strip(const dng_frame_info_t * info,
         le[src_words] = (uint16_t)(sp[packed_bytes - 1] << 8);
 
     /* dng_unpack_image_bits signature is (output, input, w, h, bpp). */
+    if(mlvAnalysisStopped()) { free(le); return 1; }
     dng_unpack_image_bits(out16, le, w, h, bpp);
 
     free(le);
@@ -580,8 +584,8 @@ int dng_reader_strip_allocation_size(const dng_frame_info_t * info,
     return 1;
 }
 
-int dng_reader_processing_metadata_matches(const dng_frame_info_t * expected,
-                                           const dng_frame_info_t * candidate)
+static int dng_reader_static_metadata_matches(const dng_frame_info_t * expected,
+                                              const dng_frame_info_t * candidate)
 {
     if(!expected || !candidate || !expected->valid || !candidate->valid) return 0;
     if(candidate->width != expected->width
@@ -594,14 +598,11 @@ int dng_reader_processing_metadata_matches(const dng_frame_info_t * expected,
         || candidate->has_color_matrix2 != expected->has_color_matrix2
         || candidate->has_forward_matrix1 != expected->has_forward_matrix1
         || candidate->has_forward_matrix2 != expected->has_forward_matrix2
-        || candidate->has_as_shot_neutral != expected->has_as_shot_neutral
         || candidate->has_default_scale != expected->has_default_scale
         || candidate->has_frame_rate != expected->has_frame_rate
         || candidate->has_active_area != expected->has_active_area
         || candidate->has_default_crop_origin != expected->has_default_crop_origin
         || candidate->has_default_crop_size != expected->has_default_crop_size
-        || candidate->has_baseline_exposure != expected->has_baseline_exposure
-        || candidate->has_baseline_exposure_offset != expected->has_baseline_exposure_offset
         || candidate->has_iso != expected->has_iso
         || candidate->iso != expected->iso
         || strcmp(candidate->camera_model, expected->camera_model) != 0
@@ -622,9 +623,6 @@ int dng_reader_processing_metadata_matches(const dng_frame_info_t * expected,
         && (!expected->has_forward_matrix2
             || memcmp(candidate->forward_matrix2, expected->forward_matrix2,
                       sizeof(expected->forward_matrix2)) == 0)
-        && (!expected->has_as_shot_neutral
-            || memcmp(candidate->as_shot_neutral, expected->as_shot_neutral,
-                      sizeof(expected->as_shot_neutral)) == 0)
         && (!expected->has_default_scale
             || memcmp(candidate->default_scale, expected->default_scale,
                       sizeof(expected->default_scale)) == 0)
@@ -636,7 +634,21 @@ int dng_reader_processing_metadata_matches(const dng_frame_info_t * expected,
                       sizeof(expected->default_crop_origin)) == 0)
         && (!expected->has_default_crop_size
             || memcmp(candidate->default_crop_size, expected->default_crop_size,
-                      sizeof(expected->default_crop_size)) == 0)
+                      sizeof(expected->default_crop_size)) == 0);
+}
+
+int dng_reader_processing_metadata_matches(const dng_frame_info_t * expected,
+                                           const dng_frame_info_t * candidate)
+{
+    if(!dng_reader_static_metadata_matches(expected, candidate)) return 0;
+    if(candidate->has_as_shot_neutral != expected->has_as_shot_neutral
+        || candidate->has_baseline_exposure != expected->has_baseline_exposure
+        || candidate->has_baseline_exposure_offset != expected->has_baseline_exposure_offset)
+        return 0;
+
+    return (!expected->has_as_shot_neutral
+            || memcmp(candidate->as_shot_neutral, expected->as_shot_neutral,
+                      sizeof(expected->as_shot_neutral)) == 0)
         && (!expected->has_baseline_exposure
             || memcmp(candidate->baseline_exposure, expected->baseline_exposure,
                       sizeof(expected->baseline_exposure)) == 0)
@@ -646,12 +658,82 @@ int dng_reader_processing_metadata_matches(const dng_frame_info_t * expected,
                       sizeof(expected->baseline_exposure_offset)) == 0);
 }
 
+int dng_reader_sequence_frame_compatible(const dng_frame_info_t * expected,
+                                         const dng_frame_info_t * candidate)
+{
+    if(!dng_reader_static_metadata_matches(expected, candidate)) return 0;
+
+    /* Per the CinemaDNG spec, AsShotNeutral and BaselineExposure (and its
+     * offset) are legitimate per-frame dynamic tags (e.g. Dynamic Look Assist
+     * keyframed sequences). Validate rational denominators when present. */
+    if(candidate->has_as_shot_neutral)
+    {
+        for(int i = 0; i < 3; ++i)
+        {
+            if(candidate->as_shot_neutral[i * 2] <= 0
+                || candidate->as_shot_neutral[i * 2 + 1] <= 0)
+                return 0;
+        }
+    }
+    if(candidate->has_baseline_exposure && candidate->baseline_exposure[1] == 0)
+        return 0;
+    if(candidate->has_baseline_exposure_offset && candidate->baseline_exposure_offset[1] == 0)
+        return 0;
+
+    return 1;
+}
+
 /* ------------------------------------------------------------------ */
 /* Per-frame fetch.                                                    */
 /* ------------------------------------------------------------------ */
 
-int dng_sequence_get_bayer16(const dng_sequence_t * seq, uint32_t index, uint16_t * out16)
+static void dng_fill_dynamic_meta_from_info(const dng_frame_info_t * fi,
+                                            dng_frame_dynamic_meta_t * out)
 {
+    if(!out) return;
+    memset(out, 0, sizeof(*out));
+    if(!fi || !fi->valid) return;
+    out->valid = 1;
+    out->has_as_shot_neutral = fi->has_as_shot_neutral;
+    if(fi->has_as_shot_neutral)
+    {
+        memcpy(out->as_shot_neutral, fi->as_shot_neutral, sizeof(out->as_shot_neutral));
+    }
+    out->has_baseline_exposure = fi->has_baseline_exposure;
+    if(fi->has_baseline_exposure)
+    {
+        memcpy(out->baseline_exposure, fi->baseline_exposure, sizeof(out->baseline_exposure));
+    }
+    out->has_baseline_exposure_offset = fi->has_baseline_exposure_offset;
+    if(fi->has_baseline_exposure_offset)
+    {
+        memcpy(out->baseline_exposure_offset, fi->baseline_exposure_offset,
+               sizeof(out->baseline_exposure_offset));
+    }
+}
+
+int dng_sequence_get_frame_meta(const dng_sequence_t * seq,
+                                uint32_t index,
+                                dng_frame_dynamic_meta_t * out)
+{
+    if(out) memset(out, 0, sizeof(*out));
+    if(!seq || !out || index >= seq->count || !seq->info.valid) return 1;
+
+    dng_frame_info_t fi;
+    if(dng_reader_parse_file(seq->paths[index], &fi) != 0) return 1;
+    if(!dng_reader_sequence_frame_compatible(&seq->info, &fi)) return 1;
+
+    dng_fill_dynamic_meta_from_info(&fi, out);
+    return 0;
+}
+
+static int dng_sequence_decode_frame_internal(const dng_sequence_t * seq,
+                                              uint32_t index,
+                                              uint16_t * out16,
+                                              int allowDynamicGradeMeta,
+                                              dng_frame_dynamic_meta_t * metaOut)
+{
+    if(metaOut) memset(metaOut, 0, sizeof(*metaOut));
     if(!seq || !out16 || index >= seq->count || !seq->info.valid) return 1;
 
     /* Each DNG in the folder is parsed lazily for its OWN strip geometry: the
@@ -661,33 +743,57 @@ int dng_sequence_get_bayer16(const dng_sequence_t * seq, uint32_t index, uint16_
     dng_frame_info_t fi;
     if(dng_reader_parse_file(seq->paths[index], &fi) != 0) return 1;
 
-    /* Guard against geometry mismatch with the sequence -- the caller's buffer
-     * is sized for seq->info dimensions. */
-    if(!dng_reader_processing_metadata_matches(&seq->info, &fi)) return 1;
+    /* Guard against geometry / calibration mismatch with the sequence:
+     * - Legacy dng_sequence_get_bayer16 callers receive no per-frame metadata,
+     *   so require strict dng_reader_processing_metadata_matches.
+     * - Dynamic-metadata-aware callers (dng_sequence_get_bayer16_with_meta)
+     *   handle per-frame AsShotNeutral & BaselineExposure via
+     *   dng_reader_sequence_frame_compatible. */
+    const int compatible = allowDynamicGradeMeta
+        ? dng_reader_sequence_frame_compatible(&seq->info, &fi)
+        : dng_reader_processing_metadata_matches(&seq->info, &fi);
+    if(!compatible || mlvAnalysisStopped()) return 1;
 
     FILE * f = fopen(seq->paths[index], "rb");
     if(!f) return 1;
 
     if(fi.strip_offset > (uint64_t)LONG_MAX
-       || fseek(f, 0, SEEK_END) != 0) { fclose(f); return 1; }
-    const long file_end = ftell(f);
+       || mlvAnalysisStopped() || fseek(f, 0, SEEK_END) != 0) { fclose(f); return 1; }
+    const long file_end = mlvAnalysisStopped() ? -1 : ftell(f);
     size_t allocation_size = 0;
     if(file_end < 0
        || !dng_reader_strip_allocation_size(&fi, (uint64_t)file_end, &allocation_size)
-       || fseek(f, (long)fi.strip_offset, SEEK_SET) != 0) {
+       || mlvAnalysisStopped() || fseek(f, (long)fi.strip_offset, SEEK_SET) != 0) {
         fclose(f);
         return 1;
     }
 
     uint8_t * strip = (uint8_t *)malloc(allocation_size); /* +4 LJ92 safety */
     if(!strip) { fclose(f); return 1; }
-    size_t rd = fread(strip, 1, (size_t)fi.strip_byte_count, f);
+    size_t rd = mlvAnalysisRead(strip, 1, (size_t)fi.strip_byte_count, f);
     fclose(f);
-    if(rd != fi.strip_byte_count) { free(strip); return 1; }
+    if(mlvAnalysisStopped() || rd != fi.strip_byte_count) { free(strip); return 1; }
 
     int ret = dng_reader_decode_strip(&fi, strip, rd, out16);
     free(strip);
+    if(ret == 0 && metaOut)
+    {
+        dng_fill_dynamic_meta_from_info(&fi, metaOut);
+    }
     return ret;
+}
+
+int dng_sequence_get_bayer16_with_meta(const dng_sequence_t * seq,
+                                       uint32_t index,
+                                       uint16_t * out16,
+                                       dng_frame_dynamic_meta_t * metaOut)
+{
+    return dng_sequence_decode_frame_internal(seq, index, out16, 1, metaOut);
+}
+
+int dng_sequence_get_bayer16(const dng_sequence_t * seq, uint32_t index, uint16_t * out16)
+{
+    return dng_sequence_decode_frame_internal(seq, index, out16, 0, NULL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -781,7 +887,7 @@ int dng_sequence_open(const char * dirPath, dng_sequence_t * seq)
         char * pattern = join_path(dirPath, "*");
         if(!pattern) return 1;
         struct _finddata_t fd;
-        intptr_t h = _findfirst(pattern, &fd);
+        intptr_t h = mlvAnalysisStopped() ? -1 : _findfirst(pattern, &fd);
         free(pattern);
         if(h == -1) return 1;
         do {
@@ -801,15 +907,15 @@ int dng_sequence_open(const char * dirPath, dng_sequence_t * seq)
             char * p = join_path(dirPath, fd.name);
             if(!p) { enumeration_failed = 1; break; }
             paths[count++] = p;
-        } while(_findnext(h, &fd) == 0);
+        } while(!mlvAnalysisStopped() && _findnext(h, &fd) == 0);
         _findclose(h);
     }
 #else
     {
-        DIR * d = opendir(dirPath);
+        DIR * d = mlvAnalysisStopped() ? NULL : opendir(dirPath);
         if(!d) return 1;
         struct dirent * de;
-        while((de = readdir(d)) != NULL)
+        while(!mlvAnalysisStopped() && (de = readdir(d)) != NULL)
         {
             if(!has_dng_ext(de->d_name)) continue;
             if(count >= cap)
@@ -831,7 +937,7 @@ int dng_sequence_open(const char * dirPath, dng_sequence_t * seq)
     }
 #endif
 
-    if(enumeration_failed || count == 0)
+    if(enumeration_failed || count == 0 || mlvAnalysisStopped())
     {
         for(uint32_t i = 0; i < count; ++i) free(paths[i]);
         free(paths);
@@ -842,8 +948,17 @@ int dng_sequence_open(const char * dirPath, dng_sequence_t * seq)
 
     /* Parse frame 0 for sequence-level metadata. */
     dng_frame_info_t info;
-    if(dng_reader_parse_file(paths[0], &info) != 0)
+    if(dng_reader_parse_file(paths[0], &info) != 0 || mlvAnalysisStopped())
     {
+        for(uint32_t i = 0; i < count; i++) free(paths[i]);
+        free(paths);
+        return 1;
+    }
+
+    pthread_mutex_t * wb_mtx = (pthread_mutex_t *)malloc(sizeof(pthread_mutex_t));
+    if(!wb_mtx || pthread_mutex_init(wb_mtx, NULL) != 0)
+    {
+        free(wb_mtx);
         for(uint32_t i = 0; i < count; i++) free(paths[i]);
         free(paths);
         return 1;
@@ -852,12 +967,25 @@ int dng_sequence_open(const char * dirPath, dng_sequence_t * seq)
     seq->paths = paths;
     seq->count = count;
     seq->info  = info;
+    seq->wb_fit_mutex = wb_mtx;
     return 0;
 }
 
 void dng_sequence_free(dng_sequence_t * seq)
 {
     if(!seq) return;
+    if(seq->frame_wb_cache)
+    {
+        free(seq->frame_wb_cache);
+        seq->frame_wb_cache = NULL;
+    }
+    if(seq->wb_fit_mutex)
+    {
+        pthread_mutex_t * wb_mtx = (pthread_mutex_t *)seq->wb_fit_mutex;
+        pthread_mutex_destroy(wb_mtx);
+        free(wb_mtx);
+        seq->wb_fit_mutex = NULL;
+    }
     if(seq->paths)
     {
         for(uint32_t i = 0; i < seq->count; i++) free(seq->paths[i]);

@@ -206,7 +206,7 @@ struct FirstPresentSplit
              + QStringLiteral( " setup_realloc_ms=" ) + ms( setupReallocMs )
              + QStringLiteral( " setup_sampling_ms=" ) + ms( setupSamplingMs )
              + QStringLiteral( " recon_wall_ms=" ) + ms( reconWallMs )
-             + QStringLiteral( " amaze_kernel_ms=" ) + ms( amazeKernelMs )
+             + QStringLiteral( " amaze_kernel_ms=" ) + ( amazeKernelMs < 0.0 ? QStringLiteral( "na" ) : ms( amazeKernelMs ) )
              + QStringLiteral( " amaze_download_ms=" ) + ms( amazeDownloadMs )
              + QStringLiteral( " paint_ms=" ) + ms( paintMs )
              + QStringLiteral( " gui_pickup_ms=" ) + ms( guiPickupMs )

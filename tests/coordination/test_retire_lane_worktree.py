@@ -4378,8 +4378,10 @@ DETACHED_LAUNCH_SITES = {
     "tools/profiling/bachelor/playback-attr-3-cuda-job.ps1": [
         ("Start-Process -FilePath (Join-Path $Cache $PresentMonName) -ArgumentList $pmArgs",
          "venue-side job: PresentMon / python helpers, not PowerShell drivers"),
-        ("-ArgumentList @('--session_name', $SessionName",
+        ("-ArgumentList @('--session_name', $SessionName, '--terminate_existing_session', '--no_csv')",
          "venue-side job: PresentMon session teardown helper, not a PowerShell driver"),
+        ("-ArgumentList @('--session_name', $SessionName, '--terminate_existing_session', '--no_console_stats')",
+         "venue-side job: own-session PresentMon teardown helper, not a PowerShell driver"),
         ("Start-Process -FilePath $candidate.exe -ArgumentList $depsArgs",
          "venue-side job: dependency probe exe, not a PowerShell driver"),
         ("Start-Process -FilePath $contactSheetPyExe -ArgumentList $composeArgs",
@@ -4546,6 +4548,18 @@ UNRESOLVED_EXECUTED_SITES = {
          "and Wait-AttrCudaProcessTreeGone, extracted by a regex from the tracked tools/profiling/bachelor/AttrCudaArtifacts.psm1 "
          "($script:VenueProcessTreeModulePath, a literal Join-Path under $PSScriptRoot), which the census scans in its own file. Dot-sourcing them only "
          "defines the two readers (one Win32_Process scan each, Get-CimInstance); nothing here launches a process"),
+        ("[void]$ps.AddScript($script:VenueBoundedJobCompileScript)",
+         "VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r1 fix 1 (adversary A2 on 5feffadf; classified r2, adversary A1 on c901ad63): Start-VenueBoundedJobCompile "
+         "runs $script:VenueBoundedJobCompileScript, the single-quoted literal assigned once at top level beside it (its only writer), on a background "
+         "runspace of this process: it Add-Types $script:VenueBoundedJobSource (the single-quoted here-string C# job type just above, CreateJobObjectW / "
+         "TerminateJobObject / QueryInformationJobObject / CloseHandle only) and calls Create / Active / Close once to warm them. It compiles a type and "
+         "opens and closes one empty job object; nothing here launches a process"),
+        ("& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(",
+         "VENUE-PLAN-CHECK-HASH-WAITER-REDESIGN-1 r6: the one stdin line Invoke-VenueBuildCheckSsh writes to ssh, run by `pwsh -NoProfile -Command -` on the "
+         "venue, never on the hub. $scriptB64 is the whole text of the tracked venue-staged-build-remote.ps1 beside this module "
+         "($script:VenueBuildCheckRemoteScript, a literal Join-Path under $PSScriptRoot with one writer), which the census scans in its own file: it only "
+         "reads files and process names, and starts no process. The -Request value is base64 of a JSON object of names and limits, which that script parses "
+         "and never runs. Both values are base64, so neither can close the quotes around it. The hub's own child is ssh, waited on for at most 90 s and then killed"),
     ],
     "tools/profiling/dual-venue/Wait-VenueQuiet.ps1": [
         ("[void]$ps.AddScript($script:UmRunWorker.ToString())",

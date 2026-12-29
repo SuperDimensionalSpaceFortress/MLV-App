@@ -940,6 +940,43 @@ TEST(PlaybackPrepRgb8Pool, EveryGivePassesItsTaskGenerationAndEveryClearTheCurre
     ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_playbackPrepRgb8Pool.open("))));
     ASSERT_FALSE(h.contains(QStringLiteral("m_closed")));
 }
+
+TEST(PlaybackPrepPreparedImagePool, EveryDropClearAndPresentUsesGeneration)
+{
+    const QString source = mainWindowSource();
+    const QRegularExpression anyGive(QStringLiteral("m_playbackPrepPreparedImagePool\\.give\\("));
+    const QRegularExpression keyedGive(QStringLiteral(
+        "m_playbackPrepPreparedImagePool\\.give\\( std::move\\( (?:(\\w+)\\.preparedImage \\), \\1\\.task\\.presentationGeneration|displayImageBacking \\), task\\.presentationGeneration) \\);"));
+    int gives = 0;
+    for (auto it = anyGive.globalMatch(source); it.hasNext(); it.next()) ++gives;
+    int keyed = 0;
+    for (auto it = keyedGive.globalMatch(source); it.hasNext(); it.next()) ++keyed;
+    if (gives < 7 || keyed != gives)
+        ::minitest::fail(__FILE__, __LINE__, "every preparedImage pool give passes its task generation",
+                         "gives=" + std::to_string(gives) + " keyed=" + std::to_string(keyed));
+    const QString keyedClear = QStringLiteral("m_playbackPrepPreparedImagePool.clear( m_playbackPresentationGeneration.load( std::memory_order_acquire ) );");
+    const int clears = static_cast<int>(source.count(QStringLiteral("m_playbackPrepPreparedImagePool.clear(")));
+    const int keyedClears = static_cast<int>(source.count(keyedClear));
+    if (clears < 4 || keyedClears != clears)
+        ::minitest::fail(__FILE__, __LINE__, "every preparedImage pool clear passes the current generation",
+                         "clears=" + std::to_string(clears) + " keyed=" + std::to_string(keyedClears));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_playbackPrepPreparedImagePool.open("))));
+    ASSERT_TRUE(source.count(QStringLiteral("m_playbackPrepPreparedImagePool.take()")) >= 2);
+
+    // Wave F4a r4: buildPlaybackPrepResult sizes AVIR pools to mlvappPlaybackPrepWorkerThreadCount()
+    // (never bare default-sized avir_scale_thread_pool()) and wraps packed AVIR stretch output
+    // with explicit packed stride + row-by-row aligned copy.
+    const QString prepBuild = functionBody(
+        source,
+        QStringLiteral("struct MainWindow::PlaybackPrepThreadState"),
+        QStringLiteral("void MainWindow::presentPlaybackPreparedFrame("));
+    ASSERT_FALSE(prepBuild.isEmpty());
+    ASSERT_EQ(0, prepBuild.count(QStringLiteral("new avir_scale_thread_pool()")));
+    ASSERT_TRUE(prepBuild.contains(QStringLiteral("PlaybackPrepAvirPool avirPool;")));
+    ASSERT_EQ(2, prepBuild.count(QStringLiteral("const int avirThreads = std::max( 1, mlvappPlaybackPrepWorkerThreadCount() );")));
+    ASSERT_TRUE(prepBuild.contains(QStringLiteral("displayImage = playbackWrapRgb8Image( backing.data(),")));
+    ASSERT_TRUE(prepBuild.contains(QStringLiteral("playbackCopyRgb8ImageToAlignedBuffer( displayImage, result.preparedImage );")));
+}
 TEST(GuiOtherBusySplit, HandlersOpenTheirSpanFirstAndTheSummaryAppendsTheSplit)
 {
     const QString source = mainWindowSource();
@@ -985,7 +1022,8 @@ TEST(GuiPresentAttributionWiring, RegionImageSplitsIntoFromImageAndViewport)
     ASSERT_FALSE(body.isEmpty());
     // Each call is timed on the region clock, and only the cache-miss fromImage is charged.
     const int vpStart = body.indexOf(QStringLiteral("const qint64 prepRegionImageViewportStartNs = prepRegionClock.nsecsElapsed();"));
-    const int vpCall = body.indexOf(QStringLiteral("imagePresentedByViewport = GpuDisplayViewport::presentImage( ui->graphicsView,"));
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 r11 (p24-A4) stamps the hand-off at the presenter's return: the call sits inside notePresentHandOff
+    const int vpCall = body.indexOf(QStringLiteral("imagePresentedByViewport = notePresentHandOff( GpuDisplayViewport::presentImage( ui->graphicsView,"));
     const int vpEnd = body.indexOf(QStringLiteral("prepRegionImageViewportMs = prepRegionElapsedMs( prepRegionImageViewportStartNs );"));
     ASSERT_TRUE(vpStart >= 0);
     ASSERT_TRUE(vpCall > vpStart);
@@ -1218,7 +1256,7 @@ TEST(PlaybackPrepOwnership, PresentingSlotsStayPinnedAndTheOneInitSiteIsDrained)
     for (const QString & file : { QStringLiteral("platform/qt/RenderFrameThread.cpp"), QStringLiteral("platform/qt/GpuDisplayWindow.cpp"),
                                   QStringLiteral("platform/qt/GpuDisplayViewport.cpp") })
         ASSERT_EQ(0, readRepoFile(file).count(QStringLiteral("->init( m_pMlvObject")));
-    const QString open = functionBody(mw, QStringLiteral("int MainWindow::openMlv( QString fileName )"),
+    const QString open = functionBody(mw, QStringLiteral("int MainWindow::openMlv( QString fileName, quint64 nextTicket )"),
                                       QStringLiteral("m_pendingPresentationRequests.clear();"));
     ASSERT_FALSE(open.isEmpty());
     const int quiescentAt = open.indexOf(QStringLiteral("if( !playbackPrepQuiescentBeforeClipReplacement( \"clip-open\" ) )\n    {\n        return kClipOpenAbortedPrepBusy;"));
@@ -1392,7 +1430,7 @@ TEST(CriticalHopSummaryWiring, HooksFeedTheSplitOnlyInsideASmokeSession)
     ASSERT_TRUE(begin.indexOf(QStringLiteral("m_guiHopEmitToRequestIssue.reset();")) < listen);
     // Set inside the synchronous begin (no event is processed in it, so nothing feeds the split before it).
     ASSERT_TRUE(begin.indexOf(QStringLiteral("m_playbackSmokeActive = true;")) < listen);
-    ASSERT_TRUE(listen < begin.indexOf(QStringLiteral("m_playbackSmokeStartTime = mlv_stage_timing_now();")));
+    ASSERT_TRUE(listen < begin.indexOf(QStringLiteral("m_playbackSmokeStartSample = mlv_stage_timing_sample();\n    m_playbackSmokeStartTime = m_playbackSmokeStartSample.seconds;")));
     const QString finish = finishSmokeBody();
     const QString endAnchor = QStringLiteral("    m_playbackSmokeActive = false;\n    m_playbackPresentTrace.end();\n");
     const int inactive = finish.indexOf(endAnchor);
@@ -1610,7 +1648,7 @@ TEST(GuiPresentAttributionWiring, MaxBusyGapStartIsStampedAtOpenOnTheSmokeClock)
     ASSERT_TRUE(close.indexOf(QStringLiteral("gaps.busyMaxAtMs =")) < close.indexOf(QStringLiteral("gaps.busyMaxMs = qMax(")));
     ASSERT_FALSE(close.contains(QStringLiteral("mlv_stage_timing_now()")));
     const QString begin = beginSmokeBody();
-    ASSERT_TRUE(begin.contains(QStringLiteral("m_playbackSmokeStartTime = mlv_stage_timing_now();")));
+    ASSERT_TRUE(begin.contains(QStringLiteral("m_playbackSmokeStartSample = mlv_stage_timing_sample();\n    m_playbackSmokeStartTime = m_playbackSmokeStartSample.seconds;")));
     ASSERT_FALSE(begin.contains(QStringLiteral("m_guiPresentGapClock")));
     const QString h = readRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
     ASSERT_TRUE(h.contains(QStringLiteral("GuiPresentGapClock m_guiPresentGapClock;")));

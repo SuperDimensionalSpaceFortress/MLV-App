@@ -6,6 +6,7 @@
  */
 
 #include "Curves.h"
+#include "ReceiptSettings.h"
 #include <QPainter>
 #include <QDebug>
 #include <QMouseEvent>
@@ -160,7 +161,9 @@ void Curves::resetCurrentLine()
 //Load configuration string to settings
 void Curves::setConfiguration(QString config)
 {
-    //qDebug() << "Load gradation curve:" << config;
+    // A saved Look Assist baseline can be restored directly to the
+    // widget without first passing through ReceiptSettings.
+    if( !ReceiptSettings::normalizeGradation( config ) ) return;
     for( int i = 0; i < 4; i++ )
     {
         if( config.size() <= 0 ) return;
@@ -171,14 +174,27 @@ void Curves::setConfiguration(QString config)
         else line = &m_blueLine;
 
         line->clear();
+        //IN-APP-BATCH-PROCESSING-1 (fable key3 B4): a value without a following ';' takes the rest up to the next
+        //'?' (or the end), so "0;0;1;1" parses instead of looping forever. Same rule as
+        //ReceiptGradeApplier::parseCurveConfiguration.
+        auto takeValue = [&config]() {
+            const int sep = config.indexOf( ";" );
+            const int mark = config.indexOf( "?" );
+            if( sep < 0 || ( mark >= 0 && mark < sep ) )
+            {
+                const int end = mark < 0 ? config.size() : mark;
+                const QString value = config.left( end );
+                config.remove( 0, end );
+                return value;
+            }
+            const QString value = config.left( sep );
+            config.remove( 0, sep + 1 );
+            return value;
+        };
         while( config.size() > 0 && !config.startsWith( "?" ) )
         {
-            QString val = config.left( config.indexOf( ";" ) );
-            config.remove( 0, config.indexOf( ";" )+1 );
-            float valueX = val.toFloat();
-            val = config.left( config.indexOf( ";" ) );
-            config.remove( 0, config.indexOf( ";" )+1 );
-            float valueY = val.toFloat();
+            float valueX = takeValue().toFloat();
+            float valueY = takeValue().toFloat();
             line->append( QPointF( valueX, valueY ) );
         }
         config.remove( 0, 1 ); //remove "?"
@@ -213,6 +229,7 @@ QString Curves::configuration()
     {
         config.append( QString( "%1;%2;" ).arg( m_blueLine.at(i).x() ).arg( m_blueLine.at(i).y() ) );
     }
+    if( m_blueLine.isEmpty() ) config.append( QLatin1Char('?') );
     //qDebug() << "Save gradation curve:" << config;
     return config;
 }
@@ -221,6 +238,7 @@ QString Curves::configuration()
 void Curves::mousePressEvent(QMouseEvent *mouse)
 {
     QVector<QPointF> *line = getActiveLinePointer();
+    if( line->size() < 2 ) initLine( line );
 
     if( ( mouse->localPos().x() ) < line->at(0).x() / 2 * (float)SIZEW+10
      && ( mouse->localPos().x() ) > line->at(0).x() / 2 * (float)SIZEW-10
@@ -334,7 +352,14 @@ void Curves::paintLine(QVector<QPointF> line, QPainter *pPainter, QColor color, 
     }
 
     //Get the interpolated line
-    int ret = spline1dc( pXin , pYin , &numIn, pXout, pYout, &numOut );
+    // The processing engine resets zero- and one-point channels to
+    // identity. A spline needs at least two points, even for display.
+    int ret = 0;
+    if( numIn < 2 )
+    {
+        for( int i = 0; i < numOut; ++i ) pYout[i] = pXout[i];
+    }
+    else ret = spline1dc( pXin , pYin , &numIn, pXout, pYout, &numOut );
     //qDebug() << ret;
 
     //Draw the line

@@ -315,6 +315,21 @@ TEST(LookAssistAnalysisRenderRace, TheMeterReadsTheDisplayedPictureAndJudgements
             processingFreeClone( meterClone );
             ASSERT_TRUE( ReceiptApplier::processedThumbnailAtExposure( video, 0, cd, 1, stops, atExposure.data() ) );
             ASSERT_TRUE( ReceiptApplier::processedThumbnailAtBalance( video, 0, cd, 1, stops, kelvin, 0, true, atBalance.data() ) );
+            {
+                const LookAssistRenderBalanceFn cachedDisplayRenderer =
+                    ReceiptApplier::lookAssistMeasureOnlyDisplayRenderer( video, 0, cd, w, h, 1 );
+                const int testKelvins[3] = { 6000, 3400, 2740 };
+                const int testTints[3] = { 0, 44, 60 };
+                for( int c = 0; c < 3; ++c )
+                {
+                    LookAssistRenderedPicture cachedPic;
+                    ASSERT_TRUE( cachedDisplayRenderer( stops, testKelvins[c], testTints[c], &cachedPic ) );
+                    std::vector<unsigned char> directBytes( cachedPic.rgb.size(), 0 );
+                    ASSERT_TRUE( ReceiptApplier::processedThumbnailAtBalance(
+                        video, 0, cd, 1, stops, testKelvins[c], testTints[c], true, directBytes.data(), true ) );
+                    ASSERT_TRUE( cachedPic.rgb == directBytes );
+                }
+            }
             ASSERT_EQ( clipWhite, video->processing->white_level );   // the analysis never syncs the live object
 
             const LookAssistStats judged = analyzeLookAssistThumbnail( atExposure.data(), w, h );

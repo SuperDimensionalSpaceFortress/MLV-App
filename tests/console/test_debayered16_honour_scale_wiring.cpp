@@ -66,7 +66,8 @@ TEST(Debayered16HonourScaleWiring, Debayered16ReachesTheReducedPlanOnlyThroughTh
     // One CPU reduced plan in the worker, and the only admission field it reads is the
     // GUI thread's decision.
     ASSERT_EQ(1, body.count(QStringLiteral("mlvDualIsoPreviewScaleReconPlan(")));
-    ASSERT_EQ(1, body.count(QStringLiteral("cpuDebayered16HonourScaleAdmitted")));
+    // CPU-SCALE8-CONSUMER-SCOPE-1 G1: read twice, by the gate and by the consumer-scoped plan scale.
+    ASSERT_EQ(2, body.count(QStringLiteral("cpuDebayered16HonourScaleAdmitted")));
 
     // MainWindow sets the admitted flag in exactly one place, from the admission function.
     const QString mainWindow = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
@@ -77,10 +78,20 @@ TEST(Debayered16HonourScaleWiring, Debayered16ReachesTheReducedPlanOnlyThroughTh
         "            honourScaleRefusal == Debayered16HonourScaleRefusal::None;"));
     ASSERT_TRUE(decideAt >= 0);
     ASSERT_TRUE(setAt > decideAt);
+    // CPU-SCALE8-CONSUMER-SCOPE-1 r1 adversary A1: the overall factor the prep path presents the full frame
+    // at, from the source the render hands it (pipeline-tested by
+    // Debayered16ReconReuse.HonourScaleOverallFactorIsWhatThePrepDoesForEveryClipSize).
     const int prepFactorAt = mainWindow.indexOf(QStringLiteral(
-        "honourScale.prepFactor = playbackPrepDecideReduced( prepInputs ).factor;"));
+        "honourScale.prepFactor = playbackPrepHonourScaleOverallFactor(\n"
+        "            prepInputs, debayered16HonourScaleReducedReconScale( requestContext.playbackScaleFactor ) );"));
     ASSERT_TRUE(prepFactorAt >= 0);
     ASSERT_TRUE(prepFactorAt < decideAt);
+    ASSERT_EQ(0, mainWindow.count(QStringLiteral("prepInputs.requestedScale = targetHonourScale;")));
+    ASSERT_EQ(1, mainWindow.count(QStringLiteral("prepInputs.requestedScale = requestContext.playbackScaleFactor;")));
+    const int debayerTypeAt = mainWindow.indexOf(QStringLiteral(
+        "honourScale.debayerType = m_pMlvObject ? doesMlvAlwaysUseAmaze( m_pMlvObject ) : 0;"));
+    ASSERT_TRUE(debayerTypeAt >= 0);
+    ASSERT_TRUE(debayerTypeAt < decideAt);
 }
 
 TEST(Debayered16HonourScaleWiring, Processed8ReducedPlanAndRunBlockIsUnchanged)
@@ -92,12 +103,18 @@ TEST(Debayered16HonourScaleWiring, Processed8ReducedPlanAndRunBlockIsUnchanged)
     const int end = body.indexOf(QStringLiteral("        if( slot.reducedReconScale <= 1 )"), start);
     ASSERT_TRUE(end > start);
     const QString block = body.mid(start, end - start);
-    // SHA-256 of the same span at b77baaf0 (LF line endings).
+    // SHA-256 of the same span at b77baaf0 (LF line endings). Re-pinned by PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: the
+    // reduced-recon fallback re-decode now reads the resolved SOURCE frame and records its status
+    // (slot.rawImage16SourceFrame / acquisitionSucceeded); the plan and run calls are unchanged.
+    // Re-pinned by CPU-SCALE8-CONSUMER-SCOPE-1 r1: the plan's scale is now cpuReducedPlanScale
+    // (cpuReducedReconPlanScale, which keeps the playback scale for processed8: the block's processed8
+    // behaviour is unchanged; WorkerPlansTheReducedReconAtTheScaleItsConsumerAccepts pins the call and
+    // CpuDualIsoPreviewScale.EveryReducedScalePlansTheReconScaleEachConsumerAccepts drives it).
     const QByteArray digest =
         QCryptographicHash::hash(block.toUtf8(), QCryptographicHash::Sha256).toHex();
-    ASSERT_EQ(std::string("09cf3dcdd381823d0e61a10048881c1ca1beeda17ece3a882fd063fa32d367b7"),
+    ASSERT_EQ(std::string("c179bf6e83e40d3116a22bef9ae41f03899215e569cd1be6217fb8ada0d608b0"),
               std::string(digest.constData()));
-    ASSERT_EQ(2696, static_cast<int>(block.size()));
+    ASSERT_EQ(3345, static_cast<int>(block.size()));
 }
 
 TEST(Debayered16HonourScaleWiring, RenderConsumesAReducedSlotOnlyForAnAdmittedRequestAtItsScale)
@@ -109,7 +126,7 @@ TEST(Debayered16HonourScaleWiring, RenderConsumesAReducedSlotOnlyForAnAdmittedRe
     const int admittedAt = body.indexOf(QStringLiteral(
         "reuse.honourScaleAdmitted =\n"
         "                m_activePresentationContext.cpuDebayered16HonourScaleAdmitted\n"
-        "                && slot.reducedReconScale == playbackScaleFactor\n"
+        "                && slot.reducedReconScale == debayered16HonourScaleReducedReconScale( playbackScaleFactor )\n"
         "                && !slot.reducedReconOnGpu;"));
     const int dispatchAt = body.indexOf(QStringLiteral("renderDebayered16FromSlot("));
     const int dimsAt = body.indexOf(QStringLiteral("&debayered16Dims );"));
@@ -118,6 +135,77 @@ TEST(Debayered16HonourScaleWiring, RenderConsumesAReducedSlotOnlyForAnAdmittedRe
     ASSERT_TRUE(dispatchAt > admittedAt);
     ASSERT_TRUE(dimsAt > dispatchAt);
     ASSERT_TRUE(resizeAt > dimsAt);
+}
+
+// CPU-SCALE8-CONSUMER-SCOPE-1 G1: the worker's CPU reduced plan scale is chosen per consumer. Only an admitted
+// debayered16 request maps x8 to the x4 recon; processed8 plans at the playback scale, the only scale
+// getMlvProcessedFrame8ScaledFromReducedReconnedRaw16 accepts. The pipeline tests
+// CpuDualIsoPreviewScale.EveryReducedScalePlansTheReconScaleEachConsumerAccepts drive cpuReducedReconPlanScale
+// through both consumers; this pins that the worker calls it with the consumer gate.
+TEST(Debayered16HonourScaleWiring, WorkerPlansTheReducedReconAtTheScaleItsConsumerAccepts)
+{
+    const QString body = functionBody(readRepoFile(QStringLiteral("platform/qt/RenderFrameThread.cpp")),
+                                      QStringLiteral("void RenderFrameThread::reconFrameForWorker("));
+    const int scaleAt = body.indexOf(QStringLiteral(
+        "const int cpuReducedPlanScale = cpuReducedReconPlanScale(\n"
+        "                entry.request.outputMode == OutputDebayered16\n"
+        "                    && reconContext.cpuDebayered16HonourScaleAdmitted,\n"
+        "                reconContext.playbackScaleFactor );"));
+    const int planAt = body.indexOf(QStringLiteral(
+        "mlvDualIsoPreviewScaleReconPlan( m_pMlvObject,\n"
+        "                                                 cpuReducedPlanScale,\n"
+        "                                                 &reducedPlan )"));
+    ASSERT_TRUE(scaleAt >= 0);
+    ASSERT_TRUE(planAt > scaleAt);
+    // The x8 -> x4 mapping is never applied to the worker's plan outside the consumer-scoped helper.
+    ASSERT_EQ(0, body.count(QStringLiteral("debayered16HonourScaleReducedReconScale(")));
+}
+
+// CPU-SCALE8-CONSUMER-SCOPE-1 G2: a consumed honoured reduced recon reports the scale the frame is presented at
+// (x8: an x4 recon plus the prep's x2), so render_thread_playback_scale_factor_clamped reads false on an
+// honoured x8 frame. The pipeline test Debayered16ReconReuse.HonouredScale8FrameReportsPresentedScale8AndIsNotClamped
+// drives the helper; this pins that drawFrame uses it before the clamped flag is computed.
+TEST(Debayered16HonourScaleWiring, ConsumedReducedReconReportsThePresentedScaleAsActive)
+{
+    const QString source = readRepoFile(QStringLiteral("platform/qt/RenderFrameThread.cpp"));
+    const int drawAt = source.indexOf(QStringLiteral("void RenderFrameThread::drawFrame( int slotIndex,"));
+    ASSERT_TRUE(drawAt >= 0);
+    const QString body = source.mid(drawAt);
+    const int consumedAt = body.indexOf(QStringLiteral("if( debayered16ReducedReconConsumed )\n    {"));
+    const int activeAt = body.indexOf(QStringLiteral(
+        "playbackScaleFactorActive =\n"
+        "            debayered16HonourScalePresentedScale( slot.reducedReconScale, playbackScaleFactor );"));
+    const int clampedAt = body.indexOf(QStringLiteral("QStringLiteral(\"render_thread_playback_scale_factor_clamped\"),"));
+    ASSERT_TRUE(consumedAt >= 0);
+    ASSERT_TRUE(activeAt > consumedAt);
+    ASSERT_TRUE(clampedAt > activeAt);
+    ASSERT_EQ(0, body.count(QStringLiteral("playbackScaleFactorActive = slot.reducedReconScale;")));
+}
+
+// CPU-SCALE8-CONSUMER-SCOPE-1 r1 (G3, adversary A3): both playback avir branches (the prep thread's cached
+// hq_avir resizer, the local hq_avir one and stretch_avir) use PlaybackAvirResizer with CImageResizerParamsDef,
+// the pair PlaybackHqAvirQuality measures against Ultra, and the prep's x8 residual hands the route its
+// output-geometry config (adversary A2). Export resizers keep Ultra (not pinned here).
+TEST(Debayered16HonourScaleWiring, PlaybackAvirBranchesUseTheMeasuredResizerAndTheResidualConfig)
+{
+    const QString mainWindow = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString threadState = functionBody(mainWindow, QStringLiteral("struct MainWindow::PlaybackPrepThreadState"));
+    ASSERT_EQ(1, threadState.count(QStringLiteral("avir::CImageResizerParamsDef roptions;")));
+    ASSERT_EQ(1, threadState.count(QStringLiteral("avirResizer = std::make_unique<PlaybackAvirResizer>( 8, 0, roptions );")));
+    ASSERT_EQ(0, threadState.count(QStringLiteral("CImageResizerParamsUltra")));
+    const QString prep = functionBody(mainWindow,
+                                      QStringLiteral("MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult("));
+    ASSERT_EQ(2, prep.count(QStringLiteral("avir::CImageResizerParamsDef roptions;")));
+    ASSERT_EQ(1, prep.count(QStringLiteral("localResizer = std::make_unique<PlaybackAvirResizer>( 8, 0, roptions );")));
+    ASSERT_EQ(1, prep.count(QStringLiteral("PlaybackAvirResizer image_resizer( 8, 0, roptions );")));
+    ASSERT_EQ(0, prep.count(QStringLiteral("CImageResizerParamsUltra")));
+    ASSERT_EQ(0, prep.count(QStringLiteral("avir::CImageResizer<>")));
+    const int sourceConfigAt = prep.indexOf(QStringLiteral("playbackPrepReducedSourceConfig( cpuWorkspace,"));
+    const int routeAt = prep.indexOf(QStringLiteral("playbackPrepCpuRouteRun( cpuWorkspace,"));
+    const int flagAt = prep.indexOf(QStringLiteral("reducedSource && reducedDecision.factor > 1 );"));
+    ASSERT_TRUE(sourceConfigAt >= 0);
+    ASSERT_TRUE(routeAt > sourceConfigAt);
+    ASSERT_TRUE(flagAt > routeAt);
 }
 
 // CPU-DUALISO-PREVIEW-SCALE-VERIFY-1: the render's inline reduced recon decides before it

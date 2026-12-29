@@ -41,7 +41,20 @@ function Assert-True([bool]$Condition, [string]$Message) { if (-not $Condition) 
 $caseNames = @('classify', 'stage-ungated', 'stage-gated', 'light-ungated', 'stage-cancel', 'stage-notafter', 'stage-not-during-wait', 'override-bounds', 'stage-ceiling', 'classify-and-override', 'stage-ceiling-kill', 'stage-ceiling-adopt')
 $Only = @($Only | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 foreach ($n in $Only) { if ($caseNames -notcontains $n) { throw "unknown case '$n' (known: $($caseNames -join ', '))" } }
-function Test-Case([string]$Name) { return ($Only.Count -eq 0 -or $Only -contains $Name) }
+# CI-FLAKE-HEAVY-SLOT-GATE-PURE-FUNCTION-CASES-1 r3: the suite announces each step it reaches on stderr with its monotonic elapsed time.
+# The fifo's Invoke-BoundedSuite puts the stderr tail into its "exceeded its N s bound ... output so far:" failure, so a suite killed at its
+# bound names the last step it reached (hosted #936 run 46206763609 said only "output so far:" with nothing after it). stdout stays JSON-only.
+# Test-Case starts a case (a selected one announces itself); Test-CaseSelected only asks, with no output (adversary-f3464a28 A2).
+$script:SuiteClock = [Diagnostics.Stopwatch]::StartNew()
+function Write-SuiteProgress([string]$Step) { [Console]::Error.WriteLine("SUITE-PROGRESS stage-exempt case=$Step elapsedMs=$($script:SuiteClock.ElapsedMilliseconds)") }
+function Test-CaseSelected([string]$Name) { return ($Only.Count -eq 0 -or $Only -contains $Name) }
+function Test-Case([string]$Name) {
+    $selected = Test-CaseSelected $Name
+    if ($selected) { Write-SuiteProgress $Name }
+    if ($selected) { $script:SuiteCase = $Name }   # the steps inside a case are named under it
+    return $selected
+}
+Write-SuiteProgress 'suite-start'
 
 if (-not $Python) {
     try { $Python = (& py -3 -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1).Trim() } catch { $Python = '' }
@@ -65,6 +78,31 @@ $lift = @('Resolve-HeavySlotPython', 'Get-ProcessIdentity', 'Test-EpochMillisClo
     # BACHELOR-THERMAL-GATE-AGENT-THRESHOLD-PARITY-1 r2: Invoke-QueuedJob calls it for the heat rule it publishes
     'Get-AgentHeatRule')
 foreach ($name in $lift) { $fn = Find-Function $name; Assert-True ($null -ne $fn) "agent defines $name"; . ([scriptblock]::Create($fn.Extent.Text)) }
+# CI-FLAKE-STAGE-EXEMPT-120S-BOUND-1: hosted runs 153317539543 and 160064395976 stopped inside stage-ceiling-adopt until the bound, and the
+# case name alone does not say which wait. The process-tree kill and its walk announce themselves, then run the agent's own function unchanged.
+# The walk is counted (lines for calls 1-8, then every 25th): a count that keeps climbing is a walk with no end.
+$script:SuiteCase = 'suite-setup'
+$script:WalkCalls = 0
+$realStopTree = ${function:Stop-ProcessTree}
+$realWalk = ${function:Get-DescendantProcessIdentities}
+function Stop-ProcessTree {
+    $script:WalkCalls = 0
+    Write-SuiteProgress "$($script:SuiteCase)/stop-tree"
+    & $realStopTree @args
+    Write-SuiteProgress "$($script:SuiteCase)/stop-tree-done-walks-$($script:WalkCalls)"
+}
+function Get-DescendantProcessIdentities {
+    $script:WalkCalls++
+    if ($script:WalkCalls -le 8 -or $script:WalkCalls % 25 -eq 0) { Write-SuiteProgress "$($script:SuiteCase)/walk-$($script:WalkCalls)-ppid-$($args[1])" }
+    & $realWalk @args
+}
+# HEAVY-SLOT-CLI-WAIT-MONOTONIC-1 r2 (pass 3 notes): Complete-HeavySlotCli bounds its wait on this helper, read through the function drive.
+# Lifted when present (r2 pass 1 A2), so a base agent, which waits on Get-Date and lacks it, still reaches every behavioural case.
+$monoTicksFn = Find-Function 'Get-AgentMonotonicTicks'
+if ($null -ne $monoTicksFn) { . ([scriptblock]::Create($monoTicksFn.Extent.Text)) }
+# r4 (luna r3 hardening): the bound's frequency is read through its own helper, the same way; lifted when present for the same reason.
+$monoFreqFn = Find-Function 'Get-AgentMonotonicFrequency'
+if ($null -ne $monoFreqFn) { . ([scriptblock]::Create($monoFreqFn.Extent.Text)) }
 # The function under change: lifted when present, so a base agent runs every behavioural case and fails each on behaviour.
 $classifyFn = Find-Function 'Get-GateExemptClass'
 if ($null -ne $classifyFn) { . ([scriptblock]::Create($classifyFn.Extent.Text)) }
@@ -623,10 +661,13 @@ try {
                 $id = $stageIds.attrStage
                 $outF = Join-Path $fx "adopt-$variant.out.txt"; $errF = Join-Path $fx "adopt-$variant.err.txt"
                 $sleepJob = New-SleepJob $id 40
+                $script:SuiteCase = "stage-ceiling-adopt/$variant"
+                Write-SuiteProgress "$($script:SuiteCase)/launch"
                 $launch = Start-WindowlessRedirectedProcess -FilePath $psExe -ArgumentList @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $sleepJob.FullName) -OutFile $outF -ErrFile $errF -WorkingDirectory $fx
                 $childPid = $launch.Process.Id
                 $childGone = $false
                 try {
+                    Write-SuiteProgress "$($script:SuiteCase)/identity-query"
                     $ident = Get-ProcessIdentity -ProcessId $childPid
                     $admission = switch ($v.admission) {
                         'clamped' { [pscustomobject]@{ label = 'exempt-light'; state = 'exempt'; exemptClass = 'stage'; stageCeiling = [pscustomobject]@{ ceilingSec = 1; requestedSec = 3600; clamped = $true }; why = 'unit' } }
@@ -637,12 +678,20 @@ try {
                     $marker = [pscustomobject]@{ jobId = $id; childPid = $childPid; childStartUtc = $ident.startUtc; childStartEpochMs = $ident.startEpochMs; childImagePath = $ident.imagePath
                         startedUtc = (Get-Date).ToUniversalTime().AddSeconds(-1 * $v.ranSec).ToString('o'); timeoutSec = $v.timeoutSec; outFile = $outF; errFile = $errF; sourceInboxPath = ''; admission = $admission }
                     $sw = [Diagnostics.Stopwatch]::StartNew()
+                    Write-SuiteProgress "$($script:SuiteCase)/adopt-call"
                     Invoke-AdoptStartedJob -Marker $marker -MarkerPath (Join-Path $fx "adopt-$variant.started.json") -Match ([pscustomobject]@{})
                     $sw.Stop()
                     # Wait only (no kill) for the child to be gone: it is the AGENT's kill that must have ended it.
+                    Write-SuiteProgress "$($script:SuiteCase)/wait-child-exit"
                     $childGone = $launch.Process.WaitForExit(5000)
                 }
-                finally { try { if (-not $launch.Process.HasExited) { $launch.Process.Kill($true) } } catch { }; Complete-WindowlessRedirectedProcess -Launch $launch; $launch.Process.Dispose() }
+                finally {
+                    Write-SuiteProgress "$($script:SuiteCase)/cleanup-kill"
+                    try { if (-not $launch.Process.HasExited) { $launch.Process.Kill($true) } } catch { }
+                    Write-SuiteProgress "$($script:SuiteCase)/drain-child-pipes"
+                    Complete-WindowlessRedirectedProcess -Launch $launch; $launch.Process.Dispose()
+                    Write-SuiteProgress "$($script:SuiteCase)/drained"
+                }
                 $r = $script:JobResults[$id]
                 Assert-True ($null -ne $r -and $r.adopted -eq $true -and $r.exitCode -eq 124 -and $r.timedOut -eq $true) "stage-ceiling-adopt ($variant): the adopted child past its bound is killed, 124: $($r | ConvertTo-Json -Compress -Depth 3)"
                 Assert-True $childGone "stage-ceiling-adopt ($variant): the adopted child pid $childPid exited (by the agent's kill, before the fixture cleanup) within 5 s of the adopt call"
@@ -663,10 +712,13 @@ try {
         $results.stageCeilingAdopt = $per
     }
     if ($Only.Count -gt 0) { $results.only = @($Only) }
+    Write-SuiteProgress 'cases-done'
 }
 finally {
+    Write-SuiteProgress 'teardown'
     foreach ($l2 in @($script:QuietLease, $script:QuietLeaseWaiting)) { if ($null -ne $l2) { try { $null = Stop-QuietLease -Lease $l2 -Why 'test cleanup' } catch { } } }
     Remove-Item -LiteralPath $fx -Recurse -Force -ErrorAction SilentlyContinue
+    Write-SuiteProgress 'teardown-done'
 }
 
 [pscustomobject]@{ status = 'PASS'; agent = $agentScript; agentSha256 = (Get-FileHash -LiteralPath $agentScript -Algorithm SHA256).Hash; results = $results } | ConvertTo-Json -Depth 8

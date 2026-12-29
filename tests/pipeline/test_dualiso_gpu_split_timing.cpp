@@ -237,14 +237,22 @@ constexpr size_t kNtProcessUniqueIdOffset = 80;    // its UniqueProcessId
 constexpr ULONG kNtThreadStateWaiting = 5;         // KTHREAD_STATE Waiting
 // KWAIT_REASON of a voluntary user-mode wait (winpthreads' mutex waits on an event: UserRequest). Suspended,
 // page-in and the other involuntary reasons are not accepted: only the mutex wait proves the timer started.
-bool isUserWaitReason(ULONG reason) { return reason == 6 || reason == 13 || reason == 37; }
+// PLAYBACK-BACKEND-SETTING-UI-1 r14: since r13 (adversary pass 22 A2, pass 23 A1) the app's backend-lock wait
+// (llrawproc_gpu_recon_lock_unless_wedged) is trylock slices with a SwitchToThread or Sleep(1) pause between them,
+// not a blocking pthread_mutex_lock, so a queued run sits in DelayExecution (4). It is still voluntary, and still
+// only reachable after the wait timer started (the run's arrival count, mlv_stage_timing_now, then that loop), so
+// it proves the same thing. r13's pipeline-full on 471437e3 failed both contention rows at :433/:456 without it.
+// r21 (Grok CoS G8): past its yield slices that loop now sleeps on a condition variable (SleepConditionVariableSRW) that
+// the release wakes, which a waiting thread shows as WrAlertByThreadId (37), already accepted; DelayExecution (4) stays
+// accepted for an older build's Sleep(1).
+bool isUserWaitReason(ULONG reason) { return reason == 4 || reason == 6 || reason == 13 || reason == 37; }
 
 typedef LONG(WINAPI * NtQuerySystemInformationFn)(ULONG, PVOID, ULONG, PULONG);
 #endif
 
 // True when thread `tid` of this process is blocked in a user-mode wait right now. The only wait the queued run
 // can enter after its arrival count is the backend mutex's (mlv_stage_timing_now never blocks), so after the
-// arrival this is "the run is in pthread_mutex_lock, its wait timer already started".
+// arrival this is "the run is in the backend-lock wait loop, its wait timer already started".
 // noexcept, and the snapshot buffer is sized by a first call made before the parent takes the mutex (adversary A2
 // r1 pass 2 A2): an allocation failure is "not seen blocked", never a throw past the held mutex and the thread.
 bool threadBlockedInAUserWait(DWORD tid, ULONG * waitReasonOut) noexcept

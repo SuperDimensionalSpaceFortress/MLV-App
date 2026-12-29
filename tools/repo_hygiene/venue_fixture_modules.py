@@ -18,6 +18,9 @@ from pathlib import Path
 _SIBLING_IMPORT = re.compile(r"^\s*Import-Module\s+\(Join-Path\s+\$(?:PSScriptRoot|here)\s+'([^']+\.psm1)'\)", re.MULTILINE)
 # a module of a NEIGHBOURING folder, by a relative path that climbs one level: '..\<folder>\<name>.psm1' (imported or read as text)
 _CROSS_TREE_MODULE = re.compile(r"Join-Path\s+\$(?:PSScriptRoot|here)\s+'(\.\.\\[A-Za-z0-9_.-]+\\[A-Za-z0-9_.-]+\.psm1)'")
+# a JSON data file a module reads from its OWN folder ('venues.json': DualVenueRunner.psm1 Test-DvLocalReceiptRoot). VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r13 (adversary
+# r12 A2): the runners now refuse when the leg's default strip folder cannot be derived, and a scratch copy with no venue table beside it cannot derive it.
+_SIBLING_DATA = re.compile(r"Join-Path\s+\$(?:PSScriptRoot|here)\s+'([A-Za-z0-9_.-]+\.json)'")
 
 
 def sibling_modules(source: Path) -> list[Path]:
@@ -63,6 +66,10 @@ def copy_with_siblings(source: Path, dest_dir: Path, text: str | None = None) ->
     dest_dir.mkdir(parents=True, exist_ok=True)
     for sibling in sibling_modules(source):
         shutil.copy2(sibling, dest_dir / sibling.name)
+    for current in [source, *sibling_modules(source)]:   # r13: the data files they read beside themselves, when the source folder has them
+        for name in _SIBLING_DATA.findall(current.read_text(encoding="utf-8")):
+            if (source.parent / name).is_file() and not (dest_dir / name).exists():
+                shutil.copy2(source.parent / name, dest_dir / name)
     copy_cross_tree_modules(source, dest_dir)
     copy = dest_dir / source.name
     if text is None:

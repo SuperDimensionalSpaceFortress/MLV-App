@@ -22,7 +22,8 @@
 extern "C" {
 #endif
 
-#define IGPU_AMAZE_DEBAYER_ABI_VERSION 1
+#define IGPU_AMAZE_DEBAYER_ABI_VERSION 2
+#define IGPU_AMAZE_OFFLOAD_SLOTS 6
 
 typedef struct igpu_amaze_debayer_backend igpu_amaze_debayer_backend;
 
@@ -91,6 +92,37 @@ int igpu_amaze_debayer_run_post_wb_gl_texture_from_device_bayer16(
     double wb_multiplier_r,
     double wb_multiplier_g,
     double wb_multiplier_b);
+
+/* Split live-playback offload API (ABI v2, CUDA-DUALISO-1457-60P-FULLRES-GAP-1):
+ * Offload slot buffers, streams, and events are allocated lazily on the first
+ * call to run_post_wb_to_device_slot so inline / kill-switch runs allocate zero
+ * extra VRAM.
+ * run_post_wb_to_device_slot launches AMaZE + pack into per-slot device RGBA16
+ * and records liveSlotReadyEvent[slot] without draining the host.
+ * copy_device_slot_to_gl_texture waits GPU-side on liveSlotReadyEvent[slot],
+ * copies to the GL_RGBA16 texture, and records liveSlotCopyDoneEvent[slot].
+ * wait_device_slot blocks the caller on liveSlotReadyEvent[slot] before the
+ * caller frees or reuses device_bayer16.
+ */
+int igpu_amaze_debayer_run_post_wb_to_device_slot(
+    igpu_amaze_debayer_backend * backend,
+    const uint16_t * device_bayer16,
+    int slot,
+    int width,
+    int height,
+    int black_level,
+    double wb_multiplier_r,
+    double wb_multiplier_g,
+    double wb_multiplier_b);
+
+int igpu_amaze_debayer_copy_device_slot_to_gl_texture(
+    igpu_amaze_debayer_backend * backend,
+    int slot,
+    unsigned int out_rgba16_gl_texture);
+
+int igpu_amaze_debayer_wait_device_slot(
+    igpu_amaze_debayer_backend * backend,
+    int slot);
 
 /* Optional live-playback cache reset. Newer CUDA backends may keep CUDA/GL
  * image registrations alive across frames; callers that own the GL textures

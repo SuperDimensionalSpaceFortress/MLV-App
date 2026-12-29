@@ -60,6 +60,7 @@ public:
     darkPalette.setColor(QPalette::Disabled,QPalette::Highlight,QColor(80,80,80));
     darkPalette.setColor(QPalette::HighlightedText,Qt::white);
     darkPalette.setColor(QPalette::Disabled,QPalette::HighlightedText,QColor(127,127,127));
+    darkPalette.setColor(QPalette::PlaceholderText,QColor(168,168,168));
 
     qApp->setPalette(darkPalette);
     // loadstylesheet

@@ -122,6 +122,10 @@ typedef struct {
         int quarter_blur_ready;
         int quarter_blur_frame_width;
         int quarter_blur_frame_height;
+        /* Monotonic globally-unique generation bumped every time blur_image or
+         * blur_image_half_in is recomputed, so consumers can COW-share unchanged
+         * snapshots without repeating a 24.6 MB full-res memcpy every frame. */
+        uint64_t blur_generation;
     } shadows_highlights;
 
     /* White balance */
@@ -211,11 +215,13 @@ typedef struct {
     double     gradient_contrast_curve[65536];
     uint8_t    gradient_enable;
     uint16_t * gradient_mask; //same size like picture, alpha mask
+    size_t     gradient_mask_pixels;
 
     /* Vignette */
     int8_t     vignette_strength;
     float    * vignette_mask; //same size like picture, alpha mask
     float    * vignette_end;
+    size_t     vignette_mask_pixels;
 
     /* Use Camera Matrix */
     uint8_t    use_cam_matrix;

@@ -231,26 +231,23 @@ void wb_convert(wb_convert_info_t * wb_info, float * rawData, int width, int hei
     double max_wb = MAX( wb_multipliers[0], MAX( wb_multipliers[1], wb_multipliers[2] ) );
     for( int i = 0; i < 3; i++ ) wb_multipliers[i] /= max_wb;
     {
-#pragma omp parallel for collapse(2)
+#pragma omp parallel for schedule(static)
         for (int y = 0; y < height; ++y)
-            for (int x = 0; x < width; ++x)
+        {
+            float * __restrict row = rawData + (size_t)y * (size_t)width;
+            const double m0 = (y & 1) ? wb_multipliers[1] : wb_multipliers[0];
+            const double m1 = (y & 1) ? wb_multipliers[2] : wb_multipliers[1];
+            int x = 0;
+            for (; x + 1 < width; x += 2)
             {
-                switch (FC(y,x))
-                {
-                    case 0:
-                        rawData[y*width+x] = /* LIMIT16 */( ( rawData[y*width+x] - blacklevel ) * wb_multipliers[0] );
-                        break;
-                    case 1:
-                        rawData[y*width+x] = /* LIMIT16 */( ( rawData[y*width+x] - blacklevel ) * wb_multipliers[1] );
-                        break;
-                    case 2:
-                        rawData[y*width+x] = /* LIMIT16 */( ( rawData[y*width+x] - blacklevel ) * wb_multipliers[2] );
-                        break;
-                    default:
-                        break;
-                }
+                row[x]     = (float)((row[x]     - blacklevel) * m0);
+                row[x + 1] = (float)((row[x + 1] - blacklevel) * m1);
             }
-
+            if (x < width)
+            {
+                row[x] = (float)((row[x] - blacklevel) * m0);
+            }
+        }
     }
 }
 
@@ -316,15 +313,21 @@ void wb_undo(const wb_convert_info_t * wb_info, uint16_t * debayeredFrame, int w
     get_kelvin_multipliers_rgb(6500, wb_multipliers);
     double max_wb = MAX( wb_multipliers[0], MAX( wb_multipliers[1], wb_multipliers[2] ) );
     for( int i = 0; i < 3; i++ ) wb_multipliers[i] /= max_wb;
+    const double wb0 = wb_multipliers[0];
+    const double wb1 = wb_multipliers[1];
+    const double wb2 = wb_multipliers[2];
     {
-#pragma omp parallel for collapse(2)
+#pragma omp parallel for schedule(static)
         for (int y = 0; y < height; ++y)
+        {
+            uint16_t * __restrict row = debayeredFrame + (size_t)y * (size_t)width * 3u;
             for (int x = 0; x < width; ++x)
             {
-                int idx = (y*width+x)*3;
-                debayeredFrame[idx  ] = LIMIT16( ( debayeredFrame[idx  ] / wb_multipliers[0] ) + blacklevel );
-                debayeredFrame[idx+1] = LIMIT16( ( debayeredFrame[idx+1] / wb_multipliers[1] ) + blacklevel );
-                debayeredFrame[idx+2] = LIMIT16( ( debayeredFrame[idx+2] / wb_multipliers[2] ) + blacklevel );
+                const size_t idx = (size_t)x * 3u;
+                row[idx    ] = LIMIT16( ( row[idx    ] / wb0 ) + blacklevel );
+                row[idx + 1] = LIMIT16( ( row[idx + 1] / wb1 ) + blacklevel );
+                row[idx + 2] = LIMIT16( ( row[idx + 2] / wb2 ) + blacklevel );
             }
+        }
     }
 }

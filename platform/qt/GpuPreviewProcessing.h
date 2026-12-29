@@ -37,6 +37,23 @@ enum GpuPreviewProcessingLutGroup
 /* Static lower-case group name ("levels", ..., "other_uniforms"); "unknown" out of range. */
 const char * gpuPreviewProcessingLutGroupName(int group);
 
+/* PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: the wall time of each call of the steady blur upload (clock reads around the
+ * existing calls; no GL call is added). A part holds its own call only and stays 0 when that call is not made. bind_ms:
+ * every bind and unbind of the buffer and the texture. client_ms: the whole client-memory upload (setData). route is a
+ * static string: "none", "pbo", "client", or "pbo_then_client" when the buffer failed and client memory did it. */
+struct GpuShBlurUploadLaps
+{
+    double gen_ms = 0.0;
+    double bind_ms = 0.0;
+    double bufferdata_ms = 0.0;
+    double map_ms = 0.0;
+    double pack_ms = 0.0;
+    double unmap_ms = 0.0;
+    double texsub_ms = 0.0;
+    double client_ms = 0.0;
+    const char * route = "none";
+};
+
 /* PLAYBACK-GL-PRESENT-SETUP-STALL-1: where one GUI-thread texture-present setup block
  * (GpuDisplayWindow / GpuDisplayViewport setupMs) spent its wall time. CPU wall time only
  * (QElapsedTimer reads, no GL query or fence). lut_miss is a static string: "none" when
@@ -50,15 +67,28 @@ struct GpuPresentSetupTiming
     const char * lut_miss = "none";
     double blur_drain_ms = 0.0;
     double blur_upload_ms = 0.0;
+    GpuShBlurUploadLaps blur_laps;     // where blur_upload_ms went
+    bool blur_steady_upload = false;   // this setup uploaded the blur into a texture an earlier one allocated
     double blur_check_ms = 0.0;
     double realloc_ms = 0.0;
     double sampling_ms = 0.0;
+    /* PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r5 (r4 adversary pass 10 A1): this call allocated a fresh display or
+     * recon-source texture inside its realloc span (a staged pair adopted or a texture kept is not an allocation; the
+     * S/H blur texture is not a display texture). An allocation is never play-start cost (PlaybackSlipHistogram.h).
+     * r9 (r9 adversary passes 16 A1 and 17 A1): the presenters set it for a new texture that has a GL name and for which
+     * Qt made the storage request (isCreated() && isStorageAllocated()). Qt caches that bit, so a driver that rejects
+     * the storage is not seen. Seeing it needs a glGetError or glGet* read, which on the NVIDIA threaded driver waits
+     * for the driver thread (136-421 ms on the HEAVY legs, GpuPreviewProcessing.cpp) and inside this timed span would
+     * move the stall meter itself (pass 17 A1). So the realloc span takes no GL query, and a rejected request counts as
+     * an allocation. */
+    bool texture_allocated = false;
     /* PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-SETUP-1 Row 0: what the window's realloc branch did with the texture
      * slot ("kept", "realloc", "adopted", "discarded"; "none" outside GpuDisplayWindow), and this call's AMaZE-only
      * kernel / download time (the download includes the output texture's CUDA-GL register and map). */
     const char * slot = "none";
     double amaze_kernel_ms = 0.0;
     double amaze_download_ms = 0.0;
+    const char * amaze_route = "inline";
     /* PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-WARM-OUTPUT-REUSE-1 R3 (PlaybackWarmOutputReusePolicy.h): whether this call
      * kept the paused warm's AMaZE output ("hit", "miss", "skip"; "none" outside GpuDisplayWindow), why, and the
      * compare's wall time. */
@@ -340,15 +370,26 @@ const char * gpuPreviewProcessingPointwiseFastKillSwitchName(void);
 /* "" when the fast path covers every pointwise stage the config enables, else a
  * stable token naming the first reason it does not. Reads the kill switch. */
 const char * gpuPreviewProcessingPointwiseFastRefusal(const GpuPreviewProcessingConfig & config);
+/* Wave F4a r2: runtime AVX2 capability and per-thread last-dispatch telemetry
+ * for pointwiseFastRun (used by parity tests to prove both the 8-pixel AVX2
+ * loop and the scalar tail actually executed). */
+bool gpuPreviewProcessingPointwiseAvx2Supported(void);
+struct GpuPreviewProcessingPointwiseDispatchStats
+{
+    bool usedAvx2 = false;
+    int avx2Pixels = 0;
+    int scalarTailPixels = 0;
+    bool tablesRebuilt = false;
+};
+GpuPreviewProcessingPointwiseDispatchStats gpuPreviewProcessingPointwiseLastDispatch(void);
 uint32_t gpuPreviewProcessingCpuStageMask(const GpuPreviewProcessingConfig & config);
 /* Chroma, sharpen or median: the stages that read neighbouring pixels after
  * the pointwise pass. */
 bool gpuPreviewProcessingCpuHasSpatialPostPass(const GpuPreviewProcessingConfig & config);
-/* CPU-PLAYBACK-PREP-WORKER-BUILD-1 D1: the byte-identical tier-1 items (row-
- * parallel box blur/chroma/sharpen/median, the parallel S/H quarter-blur
- * expansion, the fused 8-bit pass, the prep thread's persistent scratch and
- * shared avir pool) are OFF unless MLVAPP_PLAYBACK_PREP_TIER1 is exactly "1"
- * (strict opt-in: "0", "off", "", whitespace, " 1" and "1garbage" are all off).
+/* CPU-PLAYBACK-PREP-WORKER-BUILD-1 / Wave F4a: the byte-identical tier-1 items
+ * (row-parallel box blur/chroma/sharpen/median, parallel S/H quarter-blur
+ * expansion, fused 8-bit pass, shared avir pool) are ON by default unless
+ * MLVAPP_PLAYBACK_PREP_TIER1 is explicitly "0", "off", "false", or "no".
  * Read on every call. */
 const char * gpuPreviewProcessingTier1SwitchName(void);
 bool gpuPreviewProcessingTier1Enabled(void);
@@ -434,9 +475,12 @@ struct GpuPreviewProcessingLutTextureSet
     int shadowsHighlightsBlurHeight = 0;
     bool shadowsHighlightsBlurReady = false;
     bool shadowsHighlightsBlurQuarter = false;   /* texture holds the quarter-res blur */
-    /* PLAYBACK-GPU-EPISODIC-STALL-1 r2: the GL_PIXEL_UNPACK_BUFFER the steady blur
-     * upload goes through in GpuShBlurUploadPbo mode (0 = not created yet). */
-    unsigned int shadowsHighlightsBlurPbo = 0;
+    /* PLAYBACK-GPU-EPISODIC-STALL-1 r2+: 3-slot GL_PIXEL_UNPACK_BUFFER ring for steady blur
+     * uploads in GpuShBlurUploadPbo mode so mapping never stalls or orphans per-frame staging pages. */
+    static constexpr int kShBlurPboRingSize = 3;
+    unsigned int shadowsHighlightsBlurPbos[kShBlurPboRingSize] = { 0, 0, 0 };
+    int shadowsHighlightsBlurPboBytes[kShBlurPboRingSize] = { 0, 0, 0 };
+    int shadowsHighlightsBlurPboNext = 0;
 };
 
 /* PLAYBACK-GPU-EPISODIC-STALL-1 r2: how the STEADY (same-size, already-allocated)

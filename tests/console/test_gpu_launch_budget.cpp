@@ -76,6 +76,16 @@ const WholeFrameLaunch kWholeFrameLaunches[] = {
     {"recon", "k_final_blend16_avx2"},
     {"recon", "k_final_blend"},
     {"recon", "k_reduced_iso_period_notch"},
+    // DUALISO-GPU-AMAZE-RECON-CUDA-1: the export-only AMaZE interpolation (gray, edge direction, edge interp), one
+    // per-pixel pass each over the W x H frame, like k_mean23 which it replaces on an AMaZE frame. Not on the measured
+    // M16-1456 fixture path (playback refuses AMaZE; only an admitted CDNG export frame runs them), so the fixture
+    // has no row and the bound is GPU-LAUNCH-BUDGET-MAXFRAME-1. Measured bound: dll_test --amaze on Ultra-Magnus's
+    // RTX 4090 timed the WHOLE run (these three plus every downstream kernel) at 5.9-7.7 ms per 1808x2268 frame
+    // (PR #985 r2); 7.7 ms scaled by pixel count to 8192x4320 is 66.5 ms, under the 100 ms per-launch budget for
+    // the sum, so each of the three is too.
+    {"recon", "k_amaze_gray"},
+    {"recon", "k_amaze_edgedir"},
+    {"recon", "k_amaze_interp"},
     {"amaze", "k_reduced_hnyquist121"},
     {"amaze", "k_pack_rgb16_to_rgba16"},
     {"amaze", "k_pack_rgb16_to_rgba16_post_wb_undo"},

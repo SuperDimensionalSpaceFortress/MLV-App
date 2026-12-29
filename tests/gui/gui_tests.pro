@@ -8,12 +8,16 @@ TARGET = gui_tests
 
 # GpuDisplayWindow.cpp's swap telemetry calls mlv_stage_timing_now(), whose non-QPC fallback is omp_get_wtime();
 # the app links libgomp in MLVApp.pro, gui_tests must too (hosted Windows GUI Pilot link failure on #159/#161).
-win32: LIBS += -llibgomp-1
+win32: LIBS += -llibgomp-1 -lole32
 
 SOURCES += \
+    $$REPO_ROOT/src/processing/cube_lut.c \
     $$REPO_ROOT/platform/qt/ColorToolButton.cpp \
     $$REPO_ROOT/platform/qt/GpuDebayer.cpp \
     $$REPO_ROOT/platform/qt/GpuPreviewProcessing.cpp \
+    $$REPO_ROOT/platform/qt/GpuGlComputeContext.cpp \
+    $$REPO_ROOT/platform/qt/GpuGlComputeAmaze.cpp \
+    $$REPO_ROOT/platform/qt/GpuGlComputeRecon.cpp \
     $$REPO_ROOT/platform/qt/GpuDisplayWindow.cpp \
     $$REPO_ROOT/platform/qt/LookLabelOverlay.cpp \
     $$REPO_ROOT/platform/qt/GpuDisplayViewport.cpp \
@@ -28,15 +32,20 @@ SOURCES += \
     $$REPO_ROOT/tests/gui/gpu_field_telemetry_stub.cpp \
     $$REPO_ROOT/tests/gui/test_gui_smoke.cpp \
     $$REPO_ROOT/platform/qt/FullscreenControlBar.cpp \
-    $$REPO_ROOT/platform/qt/GraphicsZoomView.cpp
+    $$REPO_ROOT/platform/qt/GraphicsZoomView.cpp \
+    $$REPO_ROOT/platform/qt/ToggleSettingsDialog.cpp
 
 HEADERS += \
+    $$REPO_ROOT/src/processing/cube_lut.h \
     $$REPO_ROOT/src/processing/ThreadExitCache.h \
     $$REPO_ROOT/platform/qt/ColorToolButton.h \
     $$REPO_ROOT/platform/qt/Debayered16ReconReusePolicy.h \
     $$REPO_ROOT/platform/qt/GpuDebayer.h \
     $$REPO_ROOT/platform/qt/GpuPreviewProcessing.h \
     $$REPO_ROOT/platform/qt/DualIsoPatternMapping.h \
+    $$REPO_ROOT/platform/qt/GpuGlComputeContext.h \
+    $$REPO_ROOT/platform/qt/GpuGlComputeAmaze.h \
+    $$REPO_ROOT/platform/qt/GpuGlComputeRecon.h \
     $$REPO_ROOT/platform/qt/GpuDisplayWindow.h \
     $$REPO_ROOT/platform/qt/GpuWindowViewerInput.h \
     $$REPO_ROOT/platform/qt/GpuWindowViewerInputForwarder.h \
@@ -44,6 +53,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/ViewerDoubleClickFilter.h \
     $$REPO_ROOT/platform/qt/LookLabelOverlay.h \
     $$REPO_ROOT/platform/qt/LookLabelPolicy.h \
+    $$REPO_ROOT/platform/qt/RawLevelsAutoButton.h \
     $$REPO_ROOT/platform/qt/ViewerIdlePolicy.h \
     $$REPO_ROOT/platform/qt/ViewerCursorSurfaces.h \
     $$REPO_ROOT/platform/qt/ViewerMouseRetrievalHook.h \
@@ -64,4 +74,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/FullscreenControlBarPolicy.h \
     $$REPO_ROOT/platform/qt/FullscreenControlBar.h \
     $$REPO_ROOT/platform/qt/GraphicsZoomView.h \
+    $$REPO_ROOT/platform/qt/WindowsFullscreenBorderPolicy.h \
+    $$REPO_ROOT/platform/qt/AppToggleSettings.h \
+    $$REPO_ROOT/platform/qt/ToggleSettingsDialog.h \
     $$REPO_ROOT/tests/gui/look_label_lift_view_check.h

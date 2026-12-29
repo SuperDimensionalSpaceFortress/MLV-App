@@ -464,14 +464,16 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         _b, row = self.one_row(r)
         self.assertEqual((row["startHeatGate"], row["startHeatVerdict"], row["class"], row["counted"]), ("CAP_HIT_UNKNOWN", "unknown", "THERMAL_WARM_UNMET", False), row)
 
-    def test_adversary_r2_a1_a_backend_spelling_the_runner_accepts_as_cpu_is_gated_as_cpu(self) -> None:
-        # adversary-b51c2634.json A1: ValidateSet and the spec's -notin check compare culture-aware, so 'c' + U+00AD + 'pu' passes them and the leg runs on CPU; the ordinal class test said
-        # "not cpu" and the warm unpaced leg launched with no gate and no startHeat fields. The class is decided on the canonical name the runner's own comparison resolves to.
-        soft = "c­pu"
+    def test_adversary_r2_a1_a_backend_spelling_that_only_looks_like_cpu_is_refused_so_no_warm_leg_starts_ungated(self) -> None:
+        # adversary-b51c2634.json A1: ValidateSet and the spec's -notin check compare culture-aware, so 'c' + U+00AD + 'pu' passed them, the leg ran on CPU and, classed "not cpu", a warm unpaced
+        # leg launched with no gate and no startHeat fields. VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r4 supersedes the old answer (run it, gated as cpu): the spelling is refused before anything starts.
+        soft = "c\u00adpu"
         r = self.run_batch([self.unpaced], "-Backend", soft, "-ThermalWaitCapSec", "120", FAKE_HEAT="0", FAKE_MEAN="75.4,60.0")
-        b, row = self.one_row(r)
-        self.assertEqual((row["startHeatGate"], b["thermalWaits"]), ("ADMITTED_AFTER_WAIT", 1), row)
-        self.assertRegex(self.log(), r"decision=ADMITTED_AFTER_WAIT .* uncounted=False legClass=unpaced-cpu\r?\n", "r2 (fable r1 H2): the soft-hyphen spelling is classed as the cpu leg it runs as")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("BATCH_USAGE DVE_BACKEND_INVALID", r.stderr)
+        self.assertEqual(self.kinds(), [], "no lease is opened, no probe runs and no leg starts")
+        self.assertFalse(self.claim_path.exists(), "no claim is left")
+        self.assertEqual([p for p in self.case.rglob("*") if p.is_file()], [], "no batch receipt, log or leg receipt says that a leg ran")
         runner = (tvtg.DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
         self.assertIn("@('cuda', 'cpu') | Where-Object { $_ -eq $be }", runner, "one canonical-name resolution in the class test, the single place every leg's backend is classified")
 

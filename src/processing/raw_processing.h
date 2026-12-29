@@ -13,6 +13,10 @@ processingObject_t * initProcessingObject();
 void freeProcessingObject(processingObject_t * processing);
 /* Clone enough processing state for isolated analysis routines that mutate WB/search tables. */
 processingObject_t * processingCloneForAnalysis(const processingObject_t * processing);
+/* Deep clone for per-frame CPU render overrides (e.g. Dynamic Look Assist):
+ * extends processingCloneForAnalysis by also cloning vignette_mask / vignette_end
+ * and gradient_mask so CPU preview matches rendered export 1:1. Free with processingFreeClone(). */
+processingObject_t * processingCloneForRenderOverride(const processingObject_t * processing);
 void processingFreeClone(processingObject_t * processing);
 
 
@@ -46,6 +50,11 @@ int processingGetShadowsHighlightsBlurData(const processingObject_t * processing
                                            int * width,
                                            int * height,
                                            int * curveIndexMask);
+/* Monotonic globally-unique generation bumped atomically whenever this
+ * processingObject_t's S/H blur (full-res or quarter-res) is recomputed.
+ * Callers reading blur data and generation (e.g., gpuPreviewProcessingAttachFrameState)
+ * must serialize with blur recomputation on the same processingObject_t. */
+uint64_t processingGetShadowsHighlightsBlurGeneration(const processingObject_t * processing);
 int processingRefreshShadowsHighlightsBlurFromRgb16(processingObject_t * processing,
                                                     uint16_t * inputImage,
                                                     int width,
@@ -499,14 +508,51 @@ int processingWhiteBalanceControlsForAsShotNeutral(const double neutral[3],
                                                     int * wbTint);
 #define processingGetWhiteBalanceKelvin(processing) (processing)->kelvin
 #define processingGetWhiteBalanceTint(processing) (processing)->wb_tint
+/* Invert the nonlinear render tint stored in processing->wb_tint back to the
+ * linear input tint scale [-10.0, +10.0] accepted by processingSetWhiteBalance(). */
+double processingRenderTintToInputTint(double renderTint);
 void processingFindWhiteBalance(processingObject_t * processing,
                                 int imageX, int imageY,
                                 uint16_t * __restrict inputImage,
                                 int posX, int posY,
                                 int *wbTemp, int *wbTint, int mode);
+/* Look Assist auto-patch variant: additionally rejects partially/near-clipped neutral
+ * highlights so clipped windows cannot slam auto-WB to 2300 K, while keeping manual
+ * eyedropper clicks (processingFindWhiteBalance) unaffected on bright unclipped patches.
+ * Returns 1 when a valid white-balance solution was found, 0 when the patch was rejected. */
+int processingFindWhiteBalanceForAutoPatch(processingObject_t * processing,
+                                           int imageX, int imageY,
+                                           uint16_t * __restrict inputImage,
+                                           int posX, int posY,
+                                            int *wbTemp, int *wbTint, int mode);
 
 
-/* Black/white level set */
+/* RAW-LEVELS-BIT-DEPTH-SCALE-1: the one rule that brings a clip's black and white level to the 16-bit domain. The setter
+ * below and the per-render check in video_mlv.c (mlv_compute_desired_processing_bw_levels) both use it, so the check expects
+ * exactly what the setter stores. Any bit depth gives a shift of 0..16, and a scaled level above the limit saturates. The
+ * limit is the largest float below 2^31, because black_level is a float that is also read as an int. The caller handles a
+ * level below 0. */
+#define PROCESSING_SCALED_LEVEL_MAX 2147483520
+static inline double processingLevelScaleTo16Bit(int mlvBitDepth)
+{
+    const int bits_shift = (mlvBitDepth >= 16) ? 0 : (mlvBitDepth <= 0) ? 16 : 16 - mlvBitDepth;
+    return (double)(1u << bits_shift);
+}
+static inline double processingSaturateScaledLevel(double level)
+{
+    return (level < (double)PROCESSING_SCALED_LEVEL_MAX) ? level : (double)PROCESSING_SCALED_LEVEL_MAX;
+}
+static inline double processingScaledBlackLevel(float mlvBlackLevel, int mlvBitDepth)
+{
+    return processingSaturateScaledLevel((double)mlvBlackLevel * processingLevelScaleTo16Bit(mlvBitDepth));
+}
+static inline int processingScaledWhiteLevel(int mlvWhiteLevel, int mlvBitDepth)
+{
+    /* Lowering white level a bit avoids pink grain in highlight reconstruction */
+    return (int)processingSaturateScaledLevel((double)mlvWhiteLevel * processingLevelScaleTo16Bit(mlvBitDepth) * 0.993);
+}
+
+/* Black/white level set. A level below 0 leaves the stored one as it is. */
 void processingSetBlackLevel(processingObject_t * processing, float mlvBlackLevel, int mlvBitDepth);
 void processingSetWhiteLevel(processingObject_t * processing, int mlvWhiteLevel, int mlvBitDepth);
 void processingSetBlackAndWhiteLevel(processingObject_t * processing,

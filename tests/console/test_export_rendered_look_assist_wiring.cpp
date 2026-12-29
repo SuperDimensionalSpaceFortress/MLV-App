@@ -107,6 +107,51 @@ QString collapseSpaces(QString text)
 
 } // namespace
 
+TEST(ExportRenderedLookAssistWiring, ForcedHqNeedsFreshReconstructionBeforeEachPipeWrite)
+{
+    const QString body = collapseSpaces(renderedBody());
+    const int request = body.indexOf(QStringLiteral("requireForcedHq=receipt->dualIso()==DISO_20BIT&&receipt->dualIsoForced()==DISO_FORCED&&!receiptHasUsableDetectedDualIsoPair(mlvObject);"));
+    const int forceEqual = body.indexOf(QStringLiteral("if(requireForcedHq&&llrpGetDualIsoValidity(mlvObject)==DISO_VALID){llrpSetDualIsoValidity(mlvObject,1);}"));
+    const int apply = body.indexOf(QStringLiteral("ReceiptApplier::applyToMlv("));
+    const int prepare = body.indexOf(QStringLiteral("if(requireForcedHq&&!receiptPrepareForcedHqRender("));
+    const int look = body.indexOf(kLookAssistCall);
+    const int loop = body.indexOf(QStringLiteral("for(uint32_tframeIndex=cutIn-1;"));
+    const int reset = body.indexOf(QStringLiteral("if(requireForcedHq)llrpResetLastRunTimingForCurrentThread();"));
+    const int render = body.indexOf(QStringLiteral("getMlvProcessedFrame16("));
+    const int check = body.indexOf(QStringLiteral("constForcedHqFrameActionaction=receiptClassifyForcedHqFrameOutcome(dualIsoOutcome,frameBad);"));
+    const int warnFlag = body.indexOf(QStringLiteral("if(action==FORCED_HQ_FRAME_WARN_UNREADABLE){warnUnreadableFrame=true;}"));
+    const int stopCheck = body.indexOf(QStringLiteral("elseif(action==FORCED_HQ_FRAME_STOP)"));
+    const int stop = body.indexOf(QStringLiteral("reconstructionFailed=true;break;"));
+    const int pipe = body.indexOf(QStringLiteral("pipeline.writeAll("));
+    const int writeCheck = body.indexOf(QStringLiteral("if(!written){writeFailed=true;break;}"));
+    const int warnAfterWrite = body.indexOf(QStringLiteral("if(warnUnreadableFrame){BatchLogger::err(QStringLiteral(\"[BATCH]WARNING:RENDER_DUAL_ISO_UNREADABLE_FRAME"));
+    const int cancel = body.indexOf(QStringLiteral("if(cancelled||writeFailed||reconstructionFailed)pipeline.cancel();"));
+    ASSERT_TRUE(request >= 0 && request < forceEqual && forceEqual < apply && apply < prepare && prepare < look);
+    ASSERT_TRUE(look < loop && loop < reset && reset < render && render < check);
+    ASSERT_TRUE(check < warnFlag && warnFlag < stopCheck && stopCheck < stop && stop < pipe);
+    ASSERT_TRUE(pipe < writeCheck && writeCheck < warnAfterWrite && warnAfterWrite < cancel);
+    ASSERT_TRUE(body.contains(QStringLiteral("submitted=as-master")));
+    ASSERT_FALSE(body.contains(QStringLiteral("written=as-master")));
+    ASSERT_TRUE(body.contains(QStringLiteral("constintframeBad=mlvFrameIsKnownBad(mlvObject,frameIndex);")));
+    ASSERT_TRUE(body.indexOf(QStringLiteral("if(reconstructionFailed){constQStringremoved=removeRenderedPartial(partialPath);")) > cancel);
+    ASSERT_FALSE(cdngBody().contains(QStringLiteral("receiptPrepareForcedHqRender(")));
+}
+
+TEST(ExportRenderedLookAssistWiring, ImplicitDefaultReceiptParseFailureFailsClosed)
+{
+    const QString runBody = collapseSpaces(functionBody(
+        batchRunnerSource(),
+        QStringLiteral("int BatchRunner::run(const QString &inputPath, const QString &outputPath)"),
+        QStringLiteral("ProcessResult BatchRunner::exportSingleFile(")));
+    const int autoDefault = runBody.indexOf(QStringLiteral("RECEIPTsource=auto-defaultpath="));
+    ASSERT_TRUE(autoDefault >= 0);
+    const QString elseBlock = runBody.mid(autoDefault, 500);
+    ASSERT_TRUE(elseBlock.contains(QStringLiteral(
+        "else{if(!jobRun){BatchLogger::err(QStringLiteral(\"[BATCH]ERROR:defaultreceiptfailedtoparse:%1\\n\").arg(errMsg));return5;}"
+        "jobReceiptError=QStringLiteral(\"defaultreceiptfailedtoparse:%1\").arg(errMsg);receipt=ReceiptSettings();}")));
+    ASSERT_FALSE(elseBlock.contains(QStringLiteral("defaultreceiptfailedtoparse:%1(usingdefaults)")));
+}
+
 TEST(ExportRenderedLookAssistWiring, StripCommentsDropsACommentedOutCall)
 {
     const QString block = QStringLiteral("/* ReceiptApplier::applyHeadlessLookAssist( r, m, p, 0 ); */");
@@ -309,16 +354,31 @@ bool analysisIsWiredUnconditionally(const QString & body)
     // nothing else sits between the catch and the verdict-guarded push.
     const QString catchHead = QStringLiteral(
         ";}catch(...){freeMlvObject(mlvObject);freeProcessingObject(processingObject);returnrenderedPreEncodeExit(");
-    const QString pushHead = QStringLiteral(");}if(lookAssistApplied){ReceiptApplier::");
+    const QString pushHead = QStringLiteral(");}if(lookAssistApplied){if(!ReceiptApplier::");
+    const int gradeEnd = callEnd(body, grade);
+    if (gradeEnd < 0 || !collapseSpaces(body.mid(gradeEnd)).startsWith(
+        QStringLiteral("){freeMlvObject(mlvObject);freeProcessingObject(processingObject);returnrenderedPreEncodeExit(")))
+        return false;
     const QString afterAnalysis = collapseSpaces(body.mid(lookAssistEnd, grade - lookAssistEnd));
     if (!afterAnalysis.startsWith(catchHead) || !afterAnalysis.endsWith(pushHead)) return false;
     const QString exitArguments = afterAnalysis.mid(catchHead.size(), afterAnalysis.size() - catchHead.size() - pushHead.size());
     if (exitArguments.contains(QLatin1Char(';')) || exitArguments.contains(QLatin1Char('{')) || exitArguments.contains(QLatin1Char('}')))
         return false;
     return collapseSpaces(body.mid(applyEnd, lookAssist - applyEnd))
-               == QStringLiteral(";BatchRenderCancelScopecancelScope;boollookAssistApplied=false;try{lookAssistApplied=")
+               // Pin the two input checks. All admitted clips take the same analysis path.
+               == QStringLiteral(";if(!ReceiptApplier::matchesDarkFrame(*receipt,mlvObject)){"
+                                 "freeMlvObject(mlvObject);freeProcessingObject(processingObject);"
+                                 "BatchLogger::err(QStringLiteral(\"[BATCH]ERROR:externaldarkframechangedorunavailable.\\n\"));return4;}"
+                                 "if(requireForcedHq&&!receiptPrepareForcedHqRender(receipt,mlvObject)){"
+                                 "BatchLogger::err(QStringLiteral(\"[BATCH]ERROR:RENDER_DUAL_ISO_INVALIDclip=%1"
+                                 "forcedHQrequiresrawfixesandvalidorautomaticcalibration.\\n\").arg(baseName));"
+                                 "freeMlvObject(mlvObject);freeProcessingObject(processingObject);return4;}"
+                                 "BatchRenderCancelScopecancelScope;"
+                                 "constboolevidenceMode=mlvLookAssistEvidenceEnabled();"
+                                 "constQStringevidenceId=evidenceMode?QUuid::createUuid().toString(QUuid::Id128):QString();"
+                                 "boollookAssistApplied=false;try{lookAssistApplied=")
         && collapseSpaces(callArguments(body, lookAssist))
-               == QStringLiteral("receipt,mlvObject,processingObject,CdngSequenceExport::lookAssistAnalysisFrameIndex(cutIn,cutIn)");
+               == QStringLiteral("receipt,mlvObject,processingObject,CdngSequenceExport::lookAssistAnalysisFrameIndex(cutIn,cutIn),false,nullptr,evidenceId");
 }
 
 const QString kCancelCheck = QStringLiteral("BatchRenderCancelScope::cancelled()");
@@ -401,6 +461,15 @@ TEST(ExportRenderedLookAssistWiring, RenderedAnalysisIsWiredUnconditionally)
 {
     const QString body = renderedBody();
     ASSERT_TRUE(analysisIsWiredUnconditionally(body));
+    QString unbound = body;
+    unbound.replace(QStringLiteral("false, nullptr, evidenceId"), QStringLiteral("false, nullptr, QString()"));
+    ASSERT_TRUE(unbound != body);
+    ASSERT_FALSE(analysisIsWiredUnconditionally(unbound));
+    QString rejectAll = body;
+    rejectAll.replace(QStringLiteral("if( requireForcedHq && !receiptPrepareForcedHqRender("),
+                      QStringLiteral("if( true || !receiptPrepareForcedHqRender("));
+    ASSERT_TRUE(rejectAll != body);
+    ASSERT_FALSE(analysisIsWiredUnconditionally(rejectAll));
     // The mutations the r1 reviewers showed passing the older checks now fail.
     QString deadBranch = body;
     deadBranch.replace(QStringLiteral("bool lookAssistApplied = false;"), QStringLiteral("if (false) {} bool lookAssistApplied = false;"));
@@ -420,6 +489,10 @@ TEST(ExportRenderedLookAssistWiring, RenderedAnalysisIsWiredUnconditionally)
     zeroAnchor.replace(QStringLiteral("lookAssistAnalysisFrameIndex( cutIn, cutIn )"),
                        QStringLiteral("lookAssistAnalysisFrameIndex( cutIn, cutIn ) * 0u"));
     ASSERT_FALSE(analysisIsWiredUnconditionally(zeroAnchor));
+    QString ignoredCurveFailure = body;
+    ignoredCurveFailure.replace(QStringLiteral("if( !ReceiptApplier::applyLookAssistGradeToProcessing("),
+                                QStringLiteral("if( false && !ReceiptApplier::applyLookAssistGradeToProcessing("));
+    ASSERT_FALSE(analysisIsWiredUnconditionally(ignoredCurveFailure));
     QString deadPush = body;
     deadPush.replace(QStringLiteral("if( lookAssistApplied )"), QStringLiteral("if( lookAssistApplied && false )"));
     ASSERT_FALSE(analysisIsWiredUnconditionally(deadPush));
@@ -484,10 +557,10 @@ TEST(ExportRenderedLookAssistWiring, APreEncodeFailureSamplesTheFlagAfterItsLine
     const QString helper = batchRunnerFunction(QStringLiteral("int renderedPreEncodeExit("));
     ASSERT_FALSE(helper.isEmpty());
     ASSERT_TRUE(preEncodeExitSamplesAroundTheLine(helper));
-    // Every failure exit between the analysis and the frame loop goes through it (six: an analysis exception (r6
+    // Every failure exit between the analysis and the frame loop goes through it (seven: a curve failure, an analysis exception (r6
     // adversary A3), an unsupported receipt grade stage (INAPP-BATCH-SPLIT-B-RUNNER-1 r7), plan, partial reservation or
     // invocation, spawn, buffers).
-    ASSERT_EQ(6, countOccurrences(renderedBody(), QStringLiteral("return renderedPreEncodeExit(")));
+    ASSERT_EQ(7, countOccurrences(renderedBody(), QStringLiteral("return renderedPreEncodeExit(")));
     // The predicate catches the r2 shape (one sample, before the line) and a dead second sample.
     QString oneSample = helper;
     oneSample.replace(QStringLiteral("BatchLogger::err( failureLine );"), QStringLiteral("BatchLogger::err( failureLine ); return failureCode;"));
@@ -573,10 +646,13 @@ TEST(ExportRenderedLookAssistWiring, NoExitNamesThePartialFromTheEarlierRemovalA
     ASSERT_FALSE(check.contains(QStringLiteral("remove")));
     ASSERT_TRUE(check.contains(QStringLiteral("RENDER_PARTIAL_KEPT")));
     ASSERT_TRUE(check.contains(QStringLiteral("returnstalePartialRemoved?partialPath:QString();")));
-    // No exit helper receives a removal result (the 8ce2e6ee shape: a removal answered before the failure line). The one
-    // removal left in the body is the frame loop's cancel, and its receipt line follows it directly.
+    // No exit helper receives a removal result (8ce2e6ee). Both post-encoder exits that name a removal must
+    // sample it immediately before their own receipt line, never before a potentially blocking failure line.
     ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("framesToExport,partialRemoved)")));
-    ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral("removeRenderedPartial(")));
+    ASSERT_EQ(2, countOccurrences(collapsed, QStringLiteral("removeRenderedPartial(")));
+    ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral(
+        "if(reconstructionFailed){constQStringremoved=removeRenderedPartial(partialPath);"
+        "BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_DUAL_ISO_ABORTED")));
     ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral(
         "constQStringpartialRemoved=removeRenderedPartial(partialPath);"
         "BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_CANCELLED")));
@@ -715,7 +791,7 @@ QString receiptApplierSource()
 TEST(ExportRenderedLookAssistWiring, MastersPassStartsFromTheEntryLevels)
 {
     const QString source = receiptApplierSource();
-    const QString tail = QStringLiteral("return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true );");
+    const QString tail = QStringLiteral("return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true, result, evidenceId, expired );");
     ASSERT_EQ(1, countOccurrences(source, tail));
     const int tailAt = source.indexOf(tail);
     const int state = source.lastIndexOf(QStringLiteral("daylight_fallback_state"), tailAt);
@@ -746,6 +822,214 @@ TEST(ExportRenderedLookAssistWiring, TheCurvePushAllocatesBeforeAnyTableMoves)
     // The setter's status restores all four tables (A5; the pipeline test pins the behaviour).
     ASSERT_TRUE(body.indexOf(QStringLiteral("!= 0"), firstSet) > firstSet);
     ASSERT_EQ(-1, body.indexOf(QStringLiteral("BatchLogger::")));   // the warning goes through the noexcept helper
+}
+
+// ---- RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: every writer asks mlvLastFrameRenderFailed() after its render and stops
+// before its write. The GUI exports are not linked into console_tests (and AVFoundation is macOS only), so this reads
+// their source; one TEST per writer branch.
+
+namespace
+{
+
+QString mainWindowBody(const QString & signature, const QString & nextSignature)
+{
+    return collapseSpaces(stripComments(functionBody(
+        readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp")), signature, nextSignature)));
+}
+
+QString exportPipeBody()
+{
+    return mainWindowBody(QStringLiteral("void MainWindow::startExportPipe(QString fileName)"),
+                          QStringLiteral("void MainWindow::startExportCdng(QString fileName)"));
+}
+
+QString exportAvFoundationBody()
+{
+    return mainWindowBody(QStringLiteral("void MainWindow::startExportAVFoundation(QString fileName)"),
+                          QStringLiteral("int MainWindow::askToSaveCurrentSession()"));
+}
+
+// The nth (0-based) `render` after `anchor` is followed by `read`, then `stop`, then `write`, all before the next render.
+bool writerStopsOnAFailedRender(const QString & body, const QString & anchor, const QString & render, int nth,
+                                const QString & read, const QString & stop, const QString & write)
+{
+    int at = body.indexOf(anchor);
+    if (at < 0) return false;
+    for (int i = 0; i <= nth; ++i) {
+        at = body.indexOf(render, at + 1);
+        if (at < 0) return false;
+    }
+    const int next = body.indexOf(render, at + 1);
+    const int readAt = body.indexOf(read, at);
+    const int stopAt = body.indexOf(stop, readAt);
+    const int writeAt = body.indexOf(write, at);
+    return readAt > at && stopAt > readAt && writeAt > stopAt && (next < 0 || writeAt < next);
+}
+
+const QString kRender16 = QStringLiteral("getMlvProcessedFrame16(m_pMlvObject,");
+
+bool stabilizationBranchStops(int branch)
+{
+    return writerStopsOnAFailedRender(exportPipeBody(), QStringLiteral("stabPipeline.start("), kRender16, branch,
+        QStringLiteral("if(mlvLastFrameRenderFailed())stabRenderFailedFrame=i;"),
+        QStringLiteral("if(stabRenderFailedFrame>=0){stabWriteFailed=true;break;}"),
+        QStringLiteral("stabPipeline.writeAll("));
+}
+
+bool pipeBranchStops(int branch)
+{
+    return writerStopsOnAFailedRender(exportPipeBody(), QStringLiteral("exportPipeline.start("), kRender16, branch,
+        QStringLiteral("if(mlvLastFrameRenderFailed())streamRenderFailedFrame=i;"),
+        QStringLiteral("if(streamRenderFailedFrame>=0){streamWriteFailed=true;break;}"),
+        QStringLiteral("writeFrame("));
+}
+
+bool avFoundationBranchStops(const QString & render, const QString & write)
+{
+    return writerStopsOnAFailedRender(exportAvFoundationBody(), QStringLiteral("voidMainWindow::startExportAVFoundation("), render, 0,
+        QStringLiteral("if(mlvLastFrameRenderFailed())avfRenderFailedFrame=static_cast<qint64>(frame);"),
+        QStringLiteral("if(avfRenderFailedFrame>=0)break;"),
+        write);
+}
+
+} // namespace
+
+TEST(ExportRenderFailureWiring, BatchStopsBeforeThePipeWrite)
+{
+    ASSERT_TRUE(writerStopsOnAFailedRender(collapseSpaces(renderedBody()), QStringLiteral("for(uint32_tframeIndex=cutIn-1;"),
+        QStringLiteral("getMlvProcessedFrame16("), 0,
+        QStringLiteral("if(renderFailed)"),
+        QStringLiteral("reconstructionFailed=true;break;"),
+        QStringLiteral("pipeline.writeAll(")));
+    // adversary 17af709f A2: read once, right after the render and before the registry is asked.
+    const QString body = collapseSpaces(stripComments(renderedBody()));
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral("mlvLastFrameRenderFailed(")));
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral("getMlvProcessedFrame16(mlvObject,frameIndex,frameBuffer,workerThreads);"
+                                                       "constboolrenderFailed=mlvLastFrameRenderFailed()!=0;")));
+}
+
+TEST(ExportRenderFailureWiring, StabilizationScaledBranchStopsBeforeItsWrite)
+{
+    ASSERT_TRUE(stabilizationBranchStops(0));
+}
+
+TEST(ExportRenderFailureWiring, StabilizationUnscaledBranchStopsBeforeItsWrite)
+{
+    ASSERT_TRUE(stabilizationBranchStops(1));
+}
+
+TEST(ExportRenderFailureWiring, PipeScaledBranchStopsBeforeItsWrite)
+{
+    ASSERT_TRUE(pipeBranchStops(0));
+}
+
+TEST(ExportRenderFailureWiring, PipeUnscaledBranchStopsBeforeItsWrite)
+{
+    ASSERT_TRUE(pipeBranchStops(1));
+}
+
+TEST(ExportRenderFailureWiring, AvFoundation8BitBranchStopsBeforeItsWrite)
+{
+    ASSERT_TRUE(avFoundationBranchStops(QStringLiteral("getMlvProcessedFrame8(m_pMlvObject,"),
+                                        QStringLiteral("addFrameToVideoFile8bit(")));
+}
+
+TEST(ExportRenderFailureWiring, AvFoundation16BitBranchStopsBeforeItsWrite)
+{
+    ASSERT_TRUE(avFoundationBranchStops(kRender16, QStringLiteral("addFrameToVideoFile(")));
+}
+
+TEST(ExportRenderFailureWiring, SingleFrameExportStopsBeforeItsSave)
+{
+    const QString body = collapseSpaces(stripComments(functionBody(
+        readRepoFile(QStringLiteral("platform/qt/SingleFrameExportDialog.cpp")),
+        QStringLiteral("void SingleFrameExportDialog::exportViaQt()"),
+        QStringLiteral("void SingleFrameExportDialog::exportDng()"))));
+    ASSERT_TRUE(writerStopsOnAFailedRender(body, QStringLiteral("voidSingleFrameExportDialog::exportViaQt()"),
+        QStringLiteral("getMlvProcessedFrame8(m_pMlvObject,"), 0,
+        QStringLiteral("if(mlvLastFrameRenderFailed()){free(pRawImage);QMessageBox::critical("),
+        QStringLiteral("return;}"),
+        QStringLiteral(".save(fileName,")));
+}
+
+// adversary b09d8b4f A3 / d392e150 A1: a batch in which a render failed runs no post-export script and is not "ready".
+TEST(ExportRenderFailureWiring, AFailedRenderEndsTheBatchWithoutTheSuccessActions)
+{
+    const QString pipe = exportPipeBody();
+    ASSERT_TRUE(pipe.contains(QStringLiteral("if(stabRenderFailedFrame>=0)m_exportRenderFailed=true;QMessageBox::critical(")));
+    ASSERT_TRUE(pipe.contains(QStringLiteral("if(streamRenderFailedFrame>=0)m_exportRenderFailed=true;QMessageBox::critical(")));
+    ASSERT_TRUE(exportAvFoundationBody().contains(
+        QStringLiteral("if(avfRenderFailedFrame>=0){m_exportRenderFailed=true;QMessageBox::critical(")));
+    const QString handler = mainWindowBody(QStringLiteral("void MainWindow::exportHandler( void )"),
+                                           QStringLiteral("//Play button pressed"));
+    ASSERT_TRUE(handler.contains(QStringLiteral("m_exportAbortPressed=false;m_exportRenderFailed=false;")));
+    const int failed = handler.indexOf(QStringLiteral("if(m_exportRenderFailed&&!m_exportAbortPressed){"));
+    const int success = handler.indexOf(QStringLiteral("}elseif(!m_exportAbortPressed){m_pScripting->executePostExportScript();"));
+    ASSERT_TRUE(failed >= 0 && success > failed);
+    ASSERT_EQ(1, countOccurrences(handler, QStringLiteral("executePostExportScript(")));
+}
+
+// adversary 4ee573e9 A1: only the script run cleared the "input is TIFF" marker, so a batch that ran no script left it to
+// the next one. A batch now clears it when it starts, before any job can set it.
+TEST(ExportRenderFailureWiring, ABatchStartsWithoutTheLastBatchsTiffMarker)
+{
+    const QString header = collapseSpaces(readRepoFile(QStringLiteral("platform/qt/Scripting.h")));
+    ASSERT_TRUE(header.contains(QStringLiteral("voidresetNextScriptInputTiff(void){m_isTiff=false;}")));
+    const QString handler = mainWindowBody(QStringLiteral("void MainWindow::exportHandler( void )"),
+                                           QStringLiteral("//Play button pressed"));
+    const int batchStart = handler.indexOf(QStringLiteral("numberOfJobs=m_exportQueue.size();"));
+    const int reset = handler.indexOf(QStringLiteral("m_exportRenderFailed=false;m_pScripting->resetNextScriptInputTiff();"));
+    const int firstJob = handler.indexOf(QStringLiteral("exportRunning=true;"));
+    ASSERT_TRUE(batchStart >= 0 && reset > batchStart && firstJob > reset);
+    ASSERT_EQ(0, countOccurrences(handler, QStringLiteral("->setNextScriptInputTiff(")));
+}
+
+// r9, the join with PR 1167: the engine keeps two statuses, and each of the three failures under the 16-bit render sets both.
+// The missing buffer and the scaled render have no row that runs them (RENDER-FAILURE-SCALED-ROUTE-ROW-1), so this reads the source.
+TEST(ExportRenderFailureWiring, EveryEngineFailureSetsBothStatuses)
+{
+    const QString engine = collapseSpaces(stripComments(readRepoFile(QStringLiteral("src/mlv/video_mlv.c"))));
+    const QString both = QStringLiteral(
+        "if(g_mlv_render_decode_depth)g_mlv_render_failed=1;mlv_note_frame_render_failed(video,frameIndex);");
+    ASSERT_EQ(3, countOccurrences(engine, both));
+    ASSERT_EQ(1, countOccurrences(engine, QStringLiteral("if(!unprocessed_frame){") + both + QStringLiteral("memset(outputFrame,0,")));
+    ASSERT_EQ(1, countOccurrences(engine, QStringLiteral(
+        "if(!mlv_render_scaled_rgb16(video,frameIndex,unprocessed_frame,normalizedScale,threads)){") + both
+        + QStringLiteral("memset(outputFrame,0,")));
+    // Each is off again when a render starts, and only there.
+    ASSERT_EQ(1, countOccurrences(engine, QStringLiteral("if(!g_mlv_render_decode_depth)g_mlv_render_failed=0;")));
+}
+
+// adversary 8ce50938 A4: --receipt-parity compared two failed renders, both black, and reported a pass.
+TEST(ExportRenderFailureWiring, ReceiptParityIsNotAPassAfterAFailedRender)
+{
+    const QString body = mainWindowBody(QStringLiteral("int MainWindow::runReceiptParity("),
+                                        QStringLiteral("int MainWindow::runHeadlessPlaybackProfile("));
+    ASSERT_EQ(3, countOccurrences(body, QStringLiteral("getMlvProcessedFrame16(")));
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral(
+        "getMlvProcessedFrame16(m_pMlvObject,frameIndex,guiFrame.data(),cores);boolrenderFailed=mlvLastFrameRenderFailed()!=0;"
+        "constboolguiDecoded=!mlvLastRenderDecodeFailed()&&")));
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral(
+        "getMlvProcessedFrame16(video,frameIndex,headlessFrame.data(),cores);"
+        "if(sameGeometry&&mlvLastFrameRenderFailed())renderFailed=true;"
+        "constboolheadlessDecoded=sameGeometry&&!mlvLastRenderDecodeFailed()&&")));
+    // PR 1167 brought a third render, the graded export of the evidence run.
+    const QString exportRender = QStringLiteral(
+        "getMlvProcessedFrame16(m_pMlvObject,frameIndex,guiFrame.data(),cores);if(mlvLastFrameRenderFailed())renderFailed=true;"
+        "exportDecoded=!mlvLastRenderDecodeFailed();");
+    ASSERT_EQ(1, countOccurrences(body, exportRender));
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral(
+        "&&guiDecoded&&headlessDecoded&&sameGeometry&&hasSignal&&mismatched==0&&grade.unsupported.isEmpty()&&!renderFailed;")));
+    for (const char * field : {"hasSignal", "guiDecoded", "headlessDecoded"})
+        ASSERT_EQ(1, countOccurrences(body, QStringLiteral("report.insert(QStringLiteral(\"%1\"),%1);").arg(QLatin1String(field))));
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral("pass=pass&&exportDecoded&&!exportDigest.isEmpty()&&!renderFailed;")));
+    ASSERT_EQ(0, countOccurrences(body, QStringLiteral("renderFailed=false")));
+    // One failure gives one report: the error line and the report field come once each, after the last render.
+    const int lastRender = body.indexOf(exportRender);
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral("if(renderFailed)err<<")));
+    ASSERT_TRUE(body.indexOf(QStringLiteral("if(renderFailed)err<<")) > lastRender);
+    ASSERT_EQ(1, countOccurrences(body, QStringLiteral("report.insert(QStringLiteral(\"renderFailed\"),renderFailed);")));
+    ASSERT_TRUE(body.indexOf(QStringLiteral("report.insert(QStringLiteral(\"renderFailed\"),renderFailed);")) > lastRender);
 }
 
 // (5)

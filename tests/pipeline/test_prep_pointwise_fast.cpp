@@ -25,6 +25,8 @@
 
 #include "../../platform/qt/GpuPreviewProcessing.h"
 #include "../../platform/qt/PlaybackPrepCpuRoute.h"
+#include "../../platform/qt/PlaybackScaling.h"
+#include "../../platform/qt/avir/avirthreadpool.h"
 #include "../../src/processing/raw_processing.h"
 #include "../../src/batch/WorkerThreadCount.h"
 
@@ -341,7 +343,7 @@ void checkConfig(const std::string & label, const GpuPreviewProcessingConfig & c
          * mlvappEffectivePlaybackWorkerThreadCount, so MLVAPP_FORCE_THREADS picks it. */
         EnvScope single("MLVAPP_FORCE_SINGLETHREAD", nullptr);
         EnvScope forced("MLVAPP_FORCE_THREADS", threadText.c_str());
-        EnvScope tier1(gpuPreviewProcessingTier1SwitchName(), nullptr);
+        EnvScope tier1(gpuPreviewProcessingTier1SwitchName(), "0");
         OmpRuntimeLimitsScope limits;
         OmpThreads scope(threads);
         const int team = ompTeamExpected(threads);
@@ -568,7 +570,7 @@ TEST(PrepPointwiseFast, LookAssistOnAndOffAreAdmittedAndByteIdenticalAtFullSize)
  * byte-identical to out8 from the old zeroed buffer, and the route wrote that scratch. */
 TEST(PrepPointwiseFast, Tier1OffWorkspaceScratchIsByteIdenticalWhenPoisoned)
 {
-    EnvScope tier1(gpuPreviewProcessingTier1SwitchName(), nullptr);
+    EnvScope tier1(gpuPreviewProcessingTier1SwitchName(), "0");
     ASSERT_TRUE(!gpuPreviewProcessingTier1Enabled());
 
     MlvPipelineFixture offFixture;
@@ -683,13 +685,14 @@ TEST(PrepPointwiseFast, CpuRouteRecycledOut8IsByteIdenticalWhenPoisoned)
         { "look_assist_cinematic_pointwise", &lookAssist, &full },
         { "enabled_pointwise_x2", &enabledPointwise, &x2 },
     };
-    for (const char * tier1Value : { static_cast<const char *>(nullptr), "1" })
+    for (const char * tier1Value : { "0", static_cast<const char *>(nullptr), "1" })
     {
         EnvScope tier1(gpuPreviewProcessingTier1SwitchName(), tier1Value);
-        ASSERT_EQ(tier1Value != nullptr, gpuPreviewProcessingTier1Enabled());
+        const bool expectedOn = (tier1Value == nullptr || std::strcmp(tier1Value, "0") != 0);
+        ASSERT_EQ(expectedOn, gpuPreviewProcessingTier1Enabled());
         for (const auto & c : cases)
         {
-            const std::string label = std::string(c.label) + (tier1Value ? ".tier1_on" : ".tier1_off");
+            const std::string label = std::string(c.label) + (expectedOn ? ".tier1_on" : ".tier1_off");
             PlaybackPrepRgb8Pool pool;
             pool.open(1);   /* r4: a playing span */
             PlaybackPrepCpuWorkspace workspace;
@@ -1169,7 +1172,7 @@ TEST(PrepPointwiseFast, PrepTeamPartitionIsByteIdenticalAtTeams1And6And16)
     const GpuPreviewProcessingConfig laOn = buildLookAssistOnConfig(fixture, blur, kMatrixWidth, kMatrixHeight);
     std::vector<uint16_t> ref(frame.size(), 0);
     gpuPreviewProcessingApplyCpuReference(laOn, frame.data(), ref.data(), kMatrixWidth, kMatrixHeight);
-    EnvScope tier1(gpuPreviewProcessingTier1SwitchName(), nullptr);
+    EnvScope tier1(gpuPreviewProcessingTier1SwitchName(), "0");
     EnvScope prepUnset("MLVAPP_PLAYBACK_PREP_OMP_THREADS", nullptr);
     OmpRuntimeLimitsScope limits;
     std::string capped;   /* teams the runtime's thread limit could not give (r3: skip, never a false failure) */
@@ -1201,8 +1204,12 @@ TEST(PrepPointwiseFast, PrepTeamPartitionIsByteIdenticalAtTeams1And6And16)
     {
         EnvScope single("MLVAPP_FORCE_SINGLETHREAD", nullptr);
         EnvScope forced("MLVAPP_FORCE_THREADS", nullptr);
+        EnvScope recon("MLVAPP_PLAYBACK_RECON_OMP_THREADS", nullptr);
         EnvScope prep("MLVAPP_PLAYBACK_PREP_OMP_THREADS", "6");
-        const int expected = std::min(6, mlvappEffectivePlaybackWorkerThreadCount());
+        int expected = 0;
+        mlvappResolvePlaybackTeamPartition(QThread::idealThreadCount(),
+                                           mlvappEffectivePlaybackWorkerThreadCount(),
+                                           0, 6, nullptr, &expected);
         ASSERT_EQ(expected, mlvappPlaybackPrepWorkerThreadCount());
         const int team = ompTeamExpected(expected);
         if (team != expected) capped += " knob6->" + std::to_string(team);
@@ -1381,4 +1388,334 @@ TEST(PrepPointwiseFast, OptInBenchmarkOnAPrepStyleThread)
         if (!identical) allIdentical = false;
     }
     ASSERT_TRUE(allIdentical);
+}
+
+TEST(PrepPointwiseFast, Avx2MatchesScalarAndOracleBitExactly)
+{
+    MlvPipelineFixture laFixture;
+    openFixture(laFixture);
+    MlvPipelineFixture offFixture;
+    openFixture(offFixture);
+
+    const bool hostHasAvx2 = gpuPreviewProcessingPointwiseAvx2Supported();
+    bool provedAvx2BulkAndScalarTail = false;
+
+    struct Dim { int w; int h; };
+    const Dim dims[] = { { 7, 3 }, { 8, 2 }, { 15, 5 }, { 129, 73 } };
+    for (const Dim dim : dims)
+    {
+        const int totalPixels = dim.w * dim.h;
+        const int expectedAvx2Pixels = (totalPixels / 8) * 8;
+        const int expectedTailPixels = totalPixels - expectedAvx2Pixels;
+        const std::vector<uint16_t> frame = makeSyntheticFrame(dim.w, dim.h, 0xA0B0u + dim.w * 17u);
+        const std::vector<uint16_t> blur = makeBlockBlur(frame, dim.w, dim.h);
+
+        GpuPreviewProcessingConfig laAgx = buildLookAssistOnConfig(
+            laFixture, blur, dim.w, dim.h, applyM16LookAssistPreset, true);
+        GpuPreviewProcessingConfig laIndexMask = laAgx;
+        laIndexMask.shadowsHighlightsCurveIndexMask = !laAgx.shadowsHighlightsCurveIndexMask;
+        GpuPreviewProcessingConfig laLowVib = laAgx;
+        laLowVib.vibrance = 0.65f;
+        laLowVib.applySaturation = true;
+        laLowVib.saturation = 1.25f;
+        laLowVib.applyToning = true;
+        laLowVib.toningGain[0] = 0.92f;
+        laLowVib.toningGain[1] = 0.85f;
+        laLowVib.toningGain[2] = 0.78f;
+
+        const GpuPreviewProcessingConfig offAgx = buildConfig(offFixture, [](processingObject_t * p) {
+            applyLookAssistOff(p);
+            processingEnableAgX(p);
+        });
+
+        const GpuPreviewProcessingConfig * configs[] = { &laAgx, &laIndexMask, &laLowVib, &offAgx };
+        for (size_t ci = 0; ci < sizeof(configs) / sizeof(configs[0]); ++ci)
+        {
+            const GpuPreviewProcessingConfig & cfg = *configs[ci];
+            std::vector<uint16_t> oracle(frame.size(), 0);
+            gpuPreviewProcessingApplyCpuReference(cfg, frame.data(), oracle.data(), dim.w, dim.h);
+
+            std::vector<uint16_t> avx16(frame.size(), 0), scalar16(frame.size(), 0);
+            std::vector<uint16_t> avxInPlace16 = frame;
+            std::vector<uint16_t> scalarInPlace16 = frame;
+            std::vector<uint8_t> avx8(frame.size(), 0), scalar8(frame.size(), 0);
+            auto assertDispatchZeroed = []() {
+                const GpuPreviewProcessingPointwiseDispatchStats z =
+                    gpuPreviewProcessingPointwiseLastDispatch();
+                ASSERT_FALSE(z.usedAvx2);
+                ASSERT_EQ(0, z.avx2Pixels);
+                ASSERT_EQ(0, z.scalarTailPixels);
+                ASSERT_FALSE(z.tablesRebuilt);
+            };
+            {
+                EnvScope avxOn("MLVAPP_DISABLE_AVX2", nullptr);
+                EnvScope t1On(gpuPreviewProcessingTier1SwitchName(), "1");
+                gpuPreviewProcessingApplyCpuReferenceTimed(cfg, frame.data(), avx16.data(), dim.w, dim.h, nullptr);
+                const GpuPreviewProcessingPointwiseDispatchStats stats16 = gpuPreviewProcessingPointwiseLastDispatch();
+                ASSERT_EQ(hostHasAvx2, stats16.usedAvx2);
+                ASSERT_EQ(hostHasAvx2 ? expectedAvx2Pixels : 0, stats16.avx2Pixels);
+                ASSERT_EQ(hostHasAvx2 ? expectedTailPixels : totalPixels, stats16.scalarTailPixels);
+                if (hostHasAvx2 && stats16.avx2Pixels > 0 && stats16.scalarTailPixels > 0)
+                    provedAvx2BulkAndScalarTail = true;
+
+                /* In-place RGB16 (src == dst) must stay 0-LSB bit-exact with no aliasing UB. */
+                gpuPreviewProcessingApplyCpuReferenceTimed(cfg, avxInPlace16.data(), avxInPlace16.data(), dim.w, dim.h, nullptr);
+                const GpuPreviewProcessingPointwiseDispatchStats statsInPlace = gpuPreviewProcessingPointwiseLastDispatch();
+                ASSERT_EQ(hostHasAvx2, statsInPlace.usedAvx2);
+                ASSERT_EQ(hostHasAvx2 ? expectedAvx2Pixels : 0, statsInPlace.avx2Pixels);
+                ASSERT_EQ(hostHasAvx2 ? expectedTailPixels : totalPixels, statsInPlace.scalarTailPixels);
+
+                gpuPreviewProcessingApplyCpuReferenceTo8(cfg, frame.data(), nullptr, avx8.data(), dim.w, dim.h, nullptr);
+                const GpuPreviewProcessingPointwiseDispatchStats stats8 = gpuPreviewProcessingPointwiseLastDispatch();
+                ASSERT_EQ(hostHasAvx2, stats8.usedAvx2);
+                ASSERT_EQ(hostHasAvx2 ? expectedAvx2Pixels : 0, stats8.avx2Pixels);
+                ASSERT_EQ(hostHasAvx2 ? expectedTailPixels : totalPixels, stats8.scalarTailPixels);
+
+                /* Refused and early-return calls must zero stale dispatch stats for both RGB16 and RGB8. */
+                {
+                    EnvScope killSwitch(gpuPreviewProcessingPointwiseFastKillSwitchName(), "1");
+                    std::vector<uint16_t> refused16(frame.size(), 0);
+                    gpuPreviewProcessingApplyCpuReferenceTimed(cfg, frame.data(), refused16.data(), dim.w, dim.h, nullptr);
+                    assertDispatchZeroed();
+
+                    /* Re-populate, then verify refused RGB8 zeroes stats. */
+                    {
+                        EnvScope killOff(gpuPreviewProcessingPointwiseFastKillSwitchName(), nullptr);
+                        gpuPreviewProcessingApplyCpuReferenceTimed(cfg, frame.data(), avx16.data(), dim.w, dim.h, nullptr);
+                        ASSERT_EQ(totalPixels, gpuPreviewProcessingPointwiseLastDispatch().avx2Pixels
+                                               + gpuPreviewProcessingPointwiseLastDispatch().scalarTailPixels);
+                    }
+                    std::vector<uint8_t> refused8(frame.size(), 0);
+                    gpuPreviewProcessingApplyCpuReferenceTo8(cfg, frame.data(), nullptr, refused8.data(), dim.w, dim.h, nullptr);
+                    assertDispatchZeroed();
+                }
+                /* Early-return calls (width == 0 / null output) must also zero stale dispatch stats. */
+                gpuPreviewProcessingApplyCpuReferenceTimed(cfg, frame.data(), avx16.data(), dim.w, dim.h, nullptr);
+                ASSERT_EQ(totalPixels, gpuPreviewProcessingPointwiseLastDispatch().avx2Pixels
+                                       + gpuPreviewProcessingPointwiseLastDispatch().scalarTailPixels);
+                gpuPreviewProcessingApplyCpuReferenceTimed(cfg, frame.data(), nullptr, 0, dim.h, nullptr);
+                assertDispatchZeroed();
+
+                gpuPreviewProcessingApplyCpuReferenceTo8(cfg, frame.data(), nullptr, avx8.data(), dim.w, dim.h, nullptr);
+                ASSERT_EQ(totalPixels, gpuPreviewProcessingPointwiseLastDispatch().avx2Pixels
+                                       + gpuPreviewProcessingPointwiseLastDispatch().scalarTailPixels);
+                gpuPreviewProcessingApplyCpuReferenceTo8(cfg, frame.data(), nullptr, nullptr, 0, dim.h, nullptr);
+                assertDispatchZeroed();
+            }
+            {
+                EnvScope avxOff("MLVAPP_DISABLE_AVX2", "1");
+                EnvScope t1On(gpuPreviewProcessingTier1SwitchName(), "1");
+                gpuPreviewProcessingApplyCpuReferenceTimed(cfg, frame.data(), scalar16.data(), dim.w, dim.h, nullptr);
+                const GpuPreviewProcessingPointwiseDispatchStats stats16 = gpuPreviewProcessingPointwiseLastDispatch();
+                ASSERT_FALSE(stats16.usedAvx2);
+                ASSERT_EQ(0, stats16.avx2Pixels);
+                ASSERT_EQ(totalPixels, stats16.scalarTailPixels);
+
+                gpuPreviewProcessingApplyCpuReferenceTimed(cfg, scalarInPlace16.data(), scalarInPlace16.data(), dim.w, dim.h, nullptr);
+                const GpuPreviewProcessingPointwiseDispatchStats statsInPlace = gpuPreviewProcessingPointwiseLastDispatch();
+                ASSERT_FALSE(statsInPlace.usedAvx2);
+                ASSERT_EQ(0, statsInPlace.avx2Pixels);
+                ASSERT_EQ(totalPixels, statsInPlace.scalarTailPixels);
+
+                gpuPreviewProcessingApplyCpuReferenceTo8(cfg, frame.data(), nullptr, scalar8.data(), dim.w, dim.h, nullptr);
+                const GpuPreviewProcessingPointwiseDispatchStats stats8 = gpuPreviewProcessingPointwiseLastDispatch();
+                ASSERT_FALSE(stats8.usedAvx2);
+                ASSERT_EQ(0, stats8.avx2Pixels);
+                ASSERT_EQ(totalPixels, stats8.scalarTailPixels);
+            }
+            int first = -1;
+            ASSERT_EQ(0, maxAbsDiff16(avx16, oracle, &first));
+            ASSERT_EQ(0, maxAbsDiff16(avxInPlace16, oracle, &first));
+            ASSERT_EQ(0, maxAbsDiff16(scalar16, oracle, &first));
+            ASSERT_EQ(0, maxAbsDiff16(scalarInPlace16, oracle, &first));
+            ASSERT_EQ(0, maxAbsDiff8(avx8, oracle, &first));
+            ASSERT_EQ(0, maxAbsDiff8(scalar8, oracle, &first));
+        }
+    }
+    if (hostHasAvx2)
+    {
+        ASSERT_TRUE(provedAvx2BulkAndScalarTail);
+    }
+}
+
+TEST(PrepPointwiseFast, TablesCacheRebuildsOnMutatedConfigAndStaysBitExact)
+{
+    MlvPipelineFixture fixture;
+    openFixture(fixture);
+    const int w = 64, h = 48;
+    const std::vector<uint16_t> frame = makeSyntheticFrame(w, h, 0xCA5Eu);
+    const std::vector<uint16_t> blur = makeBlockBlur(frame, w, h);
+    GpuPreviewProcessingConfig cfg = buildLookAssistOnConfig(
+        fixture, blur, w, h, applyM16LookAssistPreset, true);
+
+    /* Run on a fresh std::thread so the thread-local PointwiseFastTables cache
+     * starts cold regardless of what previous tests ran on the main thread. */
+    std::string threadFailure;
+    std::thread worker([&]() {
+        try
+        {
+            auto verify = [&](const GpuPreviewProcessingConfig & c, bool expectRebuild) {
+                std::vector<uint16_t> oracle(frame.size(), 0);
+                std::vector<uint16_t> fast(frame.size(), 0);
+                gpuPreviewProcessingApplyCpuReference(c, frame.data(), oracle.data(), w, h);
+                gpuPreviewProcessingApplyCpuReferenceTimed(c, frame.data(), fast.data(), w, h, nullptr);
+                ASSERT_EQ(expectRebuild, gpuPreviewProcessingPointwiseLastDispatch().tablesRebuilt);
+                int first = -1;
+                ASSERT_EQ(0, maxAbsDiff16(fast, oracle, &first));
+            };
+
+            /* First call builds tables; second call with identical config hits cache. */
+            verify(cfg, true);
+            verify(cfg, false);
+
+            /* Mutate toningGain without updating signature -> cache MUST detect and rebuild. */
+            cfg.applyToning = true;
+            cfg.toningGain[0] = 0.5f;
+            cfg.toningGain[1] = 0.75f;
+            cfg.toningGain[2] = 0.9f;
+            verify(cfg, true);
+            verify(cfg, false);
+
+            /* Prime the cache directly from a QByteArray::fromRawData() buffer with
+             * distinct bytes (expect rebuild, then cache hit), then mutate that same
+             * backing buffer in place -> owned key copy MUST detect and rebuild! */
+            std::vector<uint16_t> rawLevels(65536u);
+            for (int i = 0; i < 65536; ++i) rawLevels[static_cast<size_t>(i)] = static_cast<uint16_t>((i * 5 + 17) & 0xFFFF);
+            cfg.levelsLut = QByteArray::fromRawData(
+                reinterpret_cast<const char *>(rawLevels.data()),
+                static_cast<int>(rawLevels.size() * sizeof(uint16_t)));
+            verify(cfg, true);  /* distinct bytes -> builds & caches from fromRawData */
+            verify(cfg, false); /* identical bytes -> cache hit */
+            for (int i = 0; i < 65536; ++i) rawLevels[static_cast<size_t>(i)] = static_cast<uint16_t>((i * 3) & 0xFFFF);
+            verify(cfg, true);  /* mutated in place at same address -> MUST rebuild */
+            verify(cfg, false);
+
+            /* Prime the cache from a QByteArray with distinct bytes while holding a
+             * pre-retained writable .data() pointer (expect rebuild, then cache hit),
+             * then mutate through that pointer in place -> MUST detect and rebuild! */
+            QByteArray ownedLevels(static_cast<int>(65536u * sizeof(uint16_t)), Qt::Uninitialized);
+            uint16_t * retainedWritable = reinterpret_cast<uint16_t *>(ownedLevels.data());
+            for (int i = 0; i < 65536; ++i) retainedWritable[i] = static_cast<uint16_t>((i * 7 + 31) & 0xFFFF);
+            cfg.levelsLut = ownedLevels;
+            verify(cfg, true);  /* distinct bytes -> builds & caches while pointer retained */
+            verify(cfg, false); /* identical bytes -> cache hit */
+            for (int i = 0; i < 65536; ++i) retainedWritable[i] = static_cast<uint16_t>(65535 - i);
+            verify(cfg, true);  /* mutated through pre-retained pointer -> MUST rebuild */
+            verify(cfg, false);
+
+            /* Clear matrixLutRawR to exercise the fallback clamped matrix table path. */
+            cfg.matrixLutRawR.clear();
+            verify(cfg, true);
+            verify(cfg, false);
+        }
+        catch (const std::exception & ex)
+        {
+            threadFailure = ex.what();
+        }
+    });
+    worker.join();
+    if (!threadFailure.empty())
+    {
+        ::minitest::fail(__FILE__, __LINE__, "worker cache checks passed", threadFailure);
+    }
+}
+
+TEST(PrepPointwiseFast, AttachFrameStateSharesUnchangedBlurAndRefreshesOnRecompute)
+{
+    MlvPipelineFixture fixture;
+    openFixture(fixture);
+    processingObject_t * p = fixture.processing();
+    ASSERT_TRUE(p != nullptr);
+    configureBaseSubset(p);
+    applyM16LookAssistPreset(p);
+    (void)fixture.renderFrame16(0, 1);
+    const int w = fixture.width();
+    const int h = fixture.height();
+    QString reason;
+    const GpuPreviewProcessingConfig base = gpuPreviewProcessingBuildConfig(p, &reason);
+    ASSERT_TRUE(base.enabled && base.applyShadowsHighlights);
+    const uint64_t gen0 = processingGetShadowsHighlightsBlurGeneration(p);
+    ASSERT_TRUE(gen0 > 0);
+
+    GpuPreviewProcessingConfig a = base;
+    GpuPreviewProcessingConfig b = base;
+    ASSERT_TRUE(gpuPreviewProcessingAttachFrameState(&a, p, w, h, &reason));
+    ASSERT_TRUE(gpuPreviewProcessingAttachFrameState(&b, p, w, h, &reason));
+    ASSERT_EQ(a.shadowsHighlightsBlur.size(), b.shadowsHighlightsBlur.size());
+    /* Unchanged blur generation -> COW-shared buffer (zero deep copy!). */
+    ASSERT_TRUE(a.shadowsHighlightsBlur.constData() == b.shadowsHighlightsBlur.constData());
+
+    /* Refresh blur from a different frame -> generation advances and new snapshot is created. */
+    std::vector<uint16_t> diffFrame = makeSyntheticFrame(w, h, 0xBEEFu);
+    ASSERT_NE(0, processingRefreshShadowsHighlightsBlurFromRgb16(p, diffFrame.data(), w, h, 1, 0));
+    const uint64_t gen1 = processingGetShadowsHighlightsBlurGeneration(p);
+    ASSERT_TRUE(gen1 > gen0);
+
+    GpuPreviewProcessingConfig c = base;
+    ASSERT_TRUE(gpuPreviewProcessingAttachFrameState(&c, p, w, h, &reason));
+    ASSERT_TRUE(c.shadowsHighlightsBlur.constData() != a.shadowsHighlightsBlur.constData());
+    ASSERT_EQ(a.shadowsHighlightsBlur.size(), c.shadowsHighlightsBlur.size());
+}
+
+TEST(PrepPointwiseFast, StretchAvirPackedRgb8StrideCopiesExactRowsAtNonMultipleOf4Widths)
+{
+    const int srcW = 27;
+    const int srcH = 19;
+    std::vector<uint8_t> src(static_cast<size_t>(srcW) * static_cast<size_t>(srcH) * 3u);
+    for (int y = 0; y < srcH; ++y)
+    {
+        for (int x = 0; x < srcW; ++x)
+        {
+            const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(srcW) + static_cast<size_t>(x)) * 3u;
+            src[idx + 0] = static_cast<uint8_t>((x * 9 + y * 5 + 11) & 0xFF);
+            src[idx + 1] = static_cast<uint8_t>((x * 3 + y * 13 + 71) & 0xFF);
+            src[idx + 2] = static_cast<uint8_t>((x * 17 + y * 7 + 149) & 0xFF);
+        }
+    }
+
+    const struct { int outW; int outH; } cases[] = {
+        { 13, 9 },
+        { 101, 17 },
+    };
+    avir::CImageResizerParamsUltra roptions;
+    avir::CImageResizer<> resizer(8, 0, roptions);
+    for (const auto & c : cases)
+    {
+        const int packedBpl = c.outW * 3;
+        const int expectedAlignedBpl = (packedBpl + 3) & ~3;
+        ASSERT_TRUE(expectedAlignedBpl > packedBpl);
+
+        /* Pre-poison a larger pooled backing buffer so stale 0xA5 bytes sit right
+         * past backing.size() in its capacity (reproducing the pooled-vector hazard). */
+        const size_t packedBytes = static_cast<size_t>(packedBpl) * static_cast<size_t>(c.outH);
+        std::vector<uint8_t> backing(packedBytes + 256u, 0xA5u);
+        backing.resize(packedBytes);
+
+        avir::CImageResizerVars vars; /* nullptr ThreadPool: single-threaded deterministic run */
+        resizer.resizeImage(src.data(), srcW, srcH, 0,
+                            backing.data(), c.outW, c.outH, 3, 0, &vars);
+
+        const QImage displayImage = playbackWrapRgb8Image(backing.data(), c.outW, c.outH);
+        ASSERT_FALSE(displayImage.isNull());
+        ASSERT_EQ(packedBpl, displayImage.bytesPerLine());
+
+        /* Copy into a pre-poisoned pooled preparedImage buffer. */
+        const size_t alignedBytes = static_cast<size_t>(expectedAlignedBpl) * static_cast<size_t>(c.outH);
+        std::vector<uint8_t> prepared(alignedBytes + 128u, 0x5Au);
+        int actualBpl = 0;
+        ASSERT_TRUE(playbackCopyRgb8ImageToAlignedBuffer(displayImage, prepared, &actualBpl));
+        ASSERT_EQ(expectedAlignedBpl, actualBpl);
+        ASSERT_EQ(alignedBytes, prepared.size());
+
+        for (int y = 0; y < c.outH; ++y)
+        {
+            const uint8_t * expectedRow = backing.data() + static_cast<size_t>(y) * static_cast<size_t>(packedBpl);
+            const uint8_t * actualRow = prepared.data() + static_cast<size_t>(y) * static_cast<size_t>(expectedAlignedBpl);
+            ASSERT_EQ(0, std::memcmp(actualRow, expectedRow, static_cast<size_t>(packedBpl)));
+            for (int p = packedBpl; p < expectedAlignedBpl; ++p)
+            {
+                ASSERT_EQ(0u, static_cast<unsigned>(actualRow[p]));
+            }
+        }
+    }
 }

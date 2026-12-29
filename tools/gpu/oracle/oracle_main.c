@@ -912,6 +912,15 @@ int main(int argc, char ** argv)
     int all_ok = 1;
     all_ok &= dump_blob(outdir, "in.u16",  in_copy, n * sizeof(uint16_t));
     all_ok &= dump_blob(outdir, "out.u16", img,     n * sizeof(uint16_t));
+    /* Optional comparison against the production scalar reduced-scale filter.
+     * Keep the original vectors and the default dump set unchanged. */
+    if (getenv("ORACLE_DUMP_REDUCED_NOTCH")) {
+        uint16_t *filtered = malloc(n * sizeof(*filtered));
+        if (!filtered) return 1;
+        dualiso_reduced_iso_period_notch16(filtered, img, W, H);
+        all_ok &= dump_blob(outdir, "out_notch.u16", filtered, n * sizeof(*filtered));
+        free(filtered);
+    }
     all_ok &= dump_blob(outdir, "raw2ev.i32", sc.ev_raw2ev, lut20 * sizeof(int));
     all_ok &= dump_blob(outdir, "ev2raw.i32", sc.ev2raw_0, (size_t)DUALISO_EV2RAW_LUT_COUNT * sizeof(int));
     all_ok &= dump_blob(outdir, "mix_curve.f64", mix_curve, lut20 * sizeof(double));

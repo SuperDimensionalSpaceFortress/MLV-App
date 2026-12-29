@@ -185,11 +185,12 @@ TEST(PlaybackSmokeFullscreenWiring, EnterTriggersTheExistingActionAndVerifiesGeo
     ASSERT_TRUE(body.contains(QStringLiteral("presentationScreen = this->screen();")));
     ASSERT_TRUE(body.contains(QStringLiteral("const bool onTarget = ( presentationScreen == target );")));
     ASSERT_TRUE(body.contains(QStringLiteral(
-        "mainVerified = isFullScreen() && onTarget && targetSize.isValid() && size() == targetSize;")));
+        "windows_fullscreen_border::fullscreenWindowMatchesTarget(")));
     // GPU display window/container geometry check, only when that path is active.
     ASSERT_TRUE(body.contains(QStringLiteral("if( GpuDisplayWindow::isActive() )")));
     ASSERT_TRUE(body.contains(QStringLiteral("gpuViewport = GpuDisplayWindow::displaySize();")));
-    ASSERT_TRUE(body.contains(QStringLiteral("gpuVerified = targetSize.isValid() && gpuViewport == targetSize;")));
+    ASSERT_TRUE(body.contains(QStringLiteral(
+        "windows_fullscreen_border::fullscreenGpuViewportMatchesTarget(")));
     // Bounded, not unbounded, wait for the resize to settle.
     ASSERT_TRUE(body.contains(QStringLiteral("for( int attempt = 0; attempt < 200; ++attempt )")));
     // A null target is a typed failure, never a vacuous pass.

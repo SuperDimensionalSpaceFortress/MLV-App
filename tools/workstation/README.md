@@ -160,8 +160,11 @@ run for a dry run. The new-machine phases refuse to run on VIRTUAL-TEN unless yo
 
    **Typed failures added in r15:** `EXPORT_CREDENTIAL_ZIP_NOT_DELETED <path>` means an archive that
    failed the post-archive scan could not be deleted, because something holds it open. Delete it by hand
-   and never transfer it. `IMPORT_ROLLBACK_DEST_CHANGED <path>` means a save landed while Import was
-   putting back an interleaved save. The newest save stays at the path. `IMPORT_ROLLBACK_BACKUP_NOT_DELETED`,
+   and never transfer it. `IMPORT_ROLLBACK_DEST_CHANGED <path>` means a save landed after Import's swap.
+   That save is the newest and stays live at the path. While Import puts back an interleaved save, it
+   holds the host file exclusively, so an editor's save at that instant fails and the editor must save
+   again. `IMPORT_REPLACE_UNVERIFIED <path>` names the backup file that still holds the interleaved
+   save when the put-back could not be finished or verified. `IMPORT_ROLLBACK_BACKUP_NOT_DELETED`,
    `IMPORT_TEMP_NOT_DELETED`, `IMPORT_PARTIAL_NOT_DELETED` and `IMPORT_BACKUP_NOT_DELETED` each name a
    file Import could not remove. `CLONE_REMOTE_MISMATCH` and `CLONE_DOCTRINE_REMOTE_MISMATCH` mean an
    existing checkout's remote names another repository. Nothing is fetched; fix the remote by hand.

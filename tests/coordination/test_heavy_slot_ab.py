@@ -550,6 +550,26 @@ def test_every_preflight_refusal_leaves_no_switch_at_count_2(refusal_results, na
     assert "AB_BLOCK" not in r["text"]
 
 
+@pytest.mark.parametrize("bad_kind", ["malformed", "mixed", "trailing-comma", "empty"])
+def test_dual_pin_driver_refuses_empty_or_malformed_allowlists(tmp_path, me, bad_kind):
+    w = World(tmp_path, f"badpin-{bad_kind}", me)
+    try:
+        if bad_kind == "malformed":
+            w.pin = " , not-a-sha , "
+        elif bad_kind == "mixed":
+            w.pin = f"{w.pin},not-a-sha"
+        elif bad_kind == "trailing-comma":
+            w.pin = f"{w.pin},"
+        else:
+            w.pin = ""
+        out = subprocess.run(w.args(0.05, 0.05), capture_output=True, text=True, timeout=120)
+        assert out.returncode == 2, out.stdout + out.stderr
+        assert "AB_REFUSED reason=heavy-slot-sha-mismatch" in out.stdout, out.stdout
+        assert not w.window.exists()
+    finally:
+        w.close()
+
+
 def test_a_second_driver_is_refused_and_leaves_the_first_ones_switch_alone(tmp_path, me):
     w = World(tmp_path, "twice", me)
     try:
