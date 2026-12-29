@@ -979,7 +979,7 @@ TEST(LookAssistDynamicPipeline, AStartThatIsNoClickNeverWaitsForTheRawState)
 namespace {
 
 // Another thread has the lock of the RAW state from here until letGo(). It only tries for the lock, and lets go by itself after 10 s, so
-// nothing here can hang. ok(): it had the lock for all of that time.
+// nothing here can hang. ok(): it had the lock before the constructor was back, and until it was told to let go.
 class HeldRawState
 {
 public:
@@ -996,7 +996,7 @@ public:
           })
     {
         std::unique_lock<std::mutex> lock(m_mutex);
-        m_changed.wait_for(lock, std::chrono::seconds(10), [this] { return m_tried; });
+        m_inTime = m_changed.wait_for(lock, std::chrono::seconds(10), [this] { return m_tried; }) && m_got;
     }
     ~HeldRawState() { letGo(); }
     void letGo()
@@ -1009,24 +1009,25 @@ public:
         m_changed.notify_all();
         m_thread.join();
     }
-    bool ok() const { return m_got && m_told; }   // after letGo()
+    bool ok() const { return m_inTime && m_told; }   // after letGo()
 
 private:
     std::mutex m_mutex;
     std::condition_variable m_changed;
-    bool m_tried = false, m_got = false, m_told = false, m_release = false;
+    bool m_tried = false, m_got = false, m_inTime = false, m_told = false, m_release = false;
     std::thread m_thread;
 };
 
-// Counts how often this process looks for one name through Qt, on whatever thread, and changes nothing.
+// Counts how often another thread than the one of the test looks for one name through Qt, and changes nothing.
 struct NameWatch : QAbstractFileEngineHandler
 {
     const QString name;
+    const Qt::HANDLE test = QThread::currentThreadId();
     mutable std::atomic<int> seen{0};
     explicit NameWatch(const QString &watched) : name(watched) {}
     std::unique_ptr<QAbstractFileEngine> create(const QString &asked) const override
     {
-        if (asked == name) ++seen;
+        if (asked == name && QThread::currentThreadId() != test) ++seen;
         return nullptr;
     }
 };
@@ -1039,17 +1040,17 @@ struct StartedLook
     bool opened = false;        // the sampler took the job and went on to open its clip; it does not for a job without the digest it needs
 };
 
-// The lines with which the window copies its controls and starts the sampler, on a made-up RAW state, and then the real sampler. The clip of
-// the job is a name that no file has, so the sampler can only try to open it. read: what the click or the restart has read, null for none.
-// held: another thread has the lock during these lines.
+// A copy of the lines with which the window copies its controls and starts the sampler, on a made-up RAW state, and then the real sampler.
+// TheWindowStartsTheSamplerWithTheLinesOfTheseRows holds the copy to the window. The clip of the job is a name that no file has, so the
+// sampler can only try to open it. read: what the click or the restart has read, null for none. held: another thread has the lock during
+// these lines.
 StartedLook startLook(RawStateOnly &state, const DynamicLookAssistSampler::RawRead *read, bool held)
 {
     using Sampler = DynamicLookAssistSampler;
     mlvObject_t *clip = state.clip.get();
     const QString dark = QString::fromLatin1(state.selected.data());
-    const NameWatch watch(QDir::tempPath() + QStringLiteral("/no such folder/start.testclip"));
+    const NameWatch watch(QStringLiteral("no such folder/start.testclip"));
     ASSERT_FALSE(QFileInfo::exists(watch.name));
-    watch.seen = 0;
     StartedLook out;
     Sampler::Job job;
     job.clipPath = watch.name;
@@ -1061,8 +1062,11 @@ StartedLook startLook(RawStateOnly &state, const DynamicLookAssistSampler::RawRe
     {
         std::optional<Sampler::RawRead::Use> use;
         if (read) use.emplace(*read);
-        const QByteArray shown = Sampler::darkFrameDigest(clip);                      // captureReceiptControls()
-        job.receipt.setDarkFrameDigest(QString::fromLatin1(shown.toHex()));
+        if (llrpGetFixRawMode(clip) && llrpGetDarkFrameMode(clip) == 1)               // captureReceiptControls()
+        {
+            const QByteArray shown = Sampler::darkFrameDigest(clip);
+            if (!shown.isEmpty()) job.receipt.setDarkFrameDigest(QString::fromLatin1(shown.toHex()));
+        }
         job.receipt.setDarkFrameFileName(dark);
         job.requireDarkFrame = ReceiptApplier::snapshotLiveDarkFrame(job.receipt, clip, dark);
         if (job.requireDarkFrame)                                                     // startDynamicLookAssistSamplingForReceipt()
@@ -1082,9 +1086,39 @@ StartedLook startLook(RawStateOnly &state, const DynamicLookAssistSampler::RawRe
         ASSERT_TRUE(holder->ok());
     }
     ASSERT_TRUE(sampler.waitForIdle(30000));
-    QCoreApplication::processEvents();
     out.opened = watch.seen > 0;
+    QCoreApplication::processEvents();
     return out;
+}
+
+// Whether the window still has the lines that startLook() copies, and those that the rows below follow for a changed dark frame. In its start
+// nothing else touches the digest of the job, or whether it needs one, up to the call that hands the job to the sampler.
+bool windowStartsLikeTheseRows(const QString &window)
+{
+    const auto between = [&](const char *from, const char *to) {
+        const qsizetype begin = window.indexOf(QLatin1String(from));
+        const qsizetype end = begin < 0 ? -1 : window.indexOf(QLatin1String(to), begin);
+        return end < 0 ? QString() : window.mid(begin, end - begin);
+    };
+    const QString controls = between("void MainWindow::captureReceiptControls( ReceiptSettings *receipt )", "receipt->setRawBlack(");
+    const QString start = between("void MainWindow::startDynamicLookAssistSamplingForReceipt(", "std::move( job ), this,");
+    return controls.count(QLatin1String("setDarkFrameDigest(")) == 3
+        && controls.contains(QLatin1String(
+               "if( privateLookNeedsExternalDarkFrame( m_pMlvObject ) ) { "
+               "const auto digest = DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject ); "
+               "if( !digest.isEmpty() ) receipt->setDarkFrameDigest( QString::fromLatin1( digest.toHex() ) );"))
+        && start.count(QLatin1String("job.expectedDarkFrame")) == 4 && start.count(QLatin1String("job.requireDarkFrame")) == 3
+        && start.contains(QLatin1String(
+               "job.requireDarkFrame = ReceiptApplier::snapshotLiveDarkFrame( job.receipt, m_pMlvObject, ui->lineEditDarkFrameFile->text() ); "
+               "if( job.requireDarkFrame ) { job.expectedDarkFrame = DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject ); "
+               "if( !job.receipt.darkFrameDigest().isEmpty() "
+               "&& job.receipt.darkFrameDigest() != QString::fromLatin1( job.expectedDarkFrame.toHex() ) ) job.expectedDarkFrame.clear(); } "
+               "const auto sampledDarkFrame = job.expectedDarkFrame; const bool requireDarkFrame = job.requireDarkFrame;"))
+        && start.contains(QLatin1String(
+               "if( known && !raw.sameDarkFrame( darkFrameAtDefer, darkDigestAtDefer ) ) { cancelWait( \"dark_frame_changed\" ); return; }"))
+        && window.contains(QLatin1String(
+               "|| ( requireDarkFrame && ( sampledDarkFrame.isEmpty() "
+               "|| sampledDarkFrame != ReceiptApplier::loadedDarkFrameDigest( m_pMlvObject ) ) )"));
 }
 
 } // namespace
@@ -1158,6 +1192,29 @@ TEST(LookAssistDynamicPipeline, TheStartNeverTakesAChangedDarkFrameForTheOneOfTh
             }
         }
     ASSERT_TRUE(restarts == 2 && refusals == 4);
+}
+
+// Read only, because the window cannot be run here: the two rows above run a copy of its lines, and this one says that it is still a copy.
+// Each change below would leave them green, and is made in memory to show that it is seen here. The first is that of the review: the digest
+// is lost directly before the job is handed over.
+TEST(LookAssistDynamicPipeline, TheWindowStartsTheSamplerWithTheLinesOfTheseRows)
+{
+    QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    const QString window = QString::fromUtf8(file.readAll()).simplified();
+    ASSERT_TRUE(windowStartsLikeTheseRows(window));
+    const auto seen = [&](const char *line, const char *changed) {
+        ASSERT_EQ(1, int(window.count(QLatin1String(line))));
+        return !windowStartsLikeTheseRows(QString(window).replace(QLatin1String(line), QLatin1String(changed)));
+    };
+    ASSERT_TRUE(seen("m_dynamicLookAssistSampler.start( std::move( job ), this,",
+                     "job.expectedDarkFrame.clear(); m_dynamicLookAssistSampler.start( std::move( job ), this,"));
+    ASSERT_TRUE(seen("job.expectedDarkFrame = DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject );",
+                     "job.expectedDarkFrame = ReceiptApplier::loadedDarkFrameDigest( m_pMlvObject );"));
+    ASSERT_TRUE(seen("const auto digest = DynamicLookAssistSampler::darkFrameDigest( m_pMlvObject );",
+                     "const auto digest = ReceiptApplier::loadedDarkFrameDigest( m_pMlvObject );"));
+    ASSERT_TRUE(seen("if( known && !raw.sameDarkFrame( darkFrameAtDefer, darkDigestAtDefer ) )", "if( false )"));
+    ASSERT_TRUE(seen("|| sampledDarkFrame != ReceiptApplier::loadedDarkFrameDigest( m_pMlvObject )", ""));
 }
 #endif
 
