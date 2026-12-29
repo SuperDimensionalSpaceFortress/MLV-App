@@ -387,7 +387,8 @@ void ReceiptApplier::applyRawLevelsToRuntime(ReceiptSettings *receipt,
 // Evidence only. Hash each open MLV chunk, including split files, in decoder
 // order. Hash the fixed-size digests together so chunk boundaries count.
 // Never reopen by name: the path may have been replaced since the clip opened.
-// Each block asks the calling thread's stop first. A digest that a stop cut short is empty.
+// The lock of each chunk and each block ask the calling thread's stop first: another reader can hold that lock during a
+// slow read. A digest that a stop cut short is empty.
 QString ReceiptApplier::sourceDigest(mlvObject_t *video)
 {
     if( !video || !video->file || !video->main_file_mutex || video->filenum <= 0 ) return {};
@@ -397,7 +398,7 @@ QString ReceiptApplier::sourceDigest(mlvObject_t *video)
     {
         QCryptographicHash chunk( QCryptographicHash::Sha256 );
         FILE *file = video->file[i];
-        if( !file || pthread_mutex_lock( &video->main_file_mutex[i] ) != 0 ) return {};
+        if( mlvAnalysisStopped() || !file || pthread_mutex_lock( &video->main_file_mutex[i] ) != 0 ) return {};
         fpos_t position;
         const bool saved = fgetpos( file, &position ) == 0;
         bool ok = saved && fseek( file, 0, SEEK_SET ) == 0;
@@ -2533,6 +2534,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         };
         BatchLogger::out( QStringLiteral("[BATCH] LOOK_ASSIST controls ")
             + QString::fromUtf8( QJsonDocument( controls ).toJson( QJsonDocument::Compact ) ) + QLatin1Char('\n') );
+        if( timedOut() ) return false;   // the stop can come while the line above is written
     }
 
     const LookAssistAutoWhiteBalancePatch &loggedAutoWbPatch =

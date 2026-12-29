@@ -772,6 +772,7 @@ struct ExportCancel
     long atPoll = 0;        // raise at the n-th stop check of the analysis; 0 = never
     bool inDigest = false;  // r11: raise when the evidence digest has read its first block and asks before the second
     long previousAt = -1;   // where the clip's file stood at the check before
+    bool inControls = false;   // r11: raise while the controls line of the evidence is written
     uint64_t frames = 0;    // set when the export has opened the clip
     long polls = 0;
     bool analysisEnded = false;
@@ -830,6 +831,11 @@ void onExportLine( const QString &line )
 {
     const bool applied = line.contains( QLatin1String( "LOOK_ASSIST applied " ) );
     if( applied ) g_exportCancel.analysisEnded = true;
+    if( g_exportCancel.inControls && !g_exportCancel.raised && line.contains( QLatin1String( "LOOK_ASSIST controls " ) ) )
+    {
+        g_exportCancel.raised = true;
+        std::raise( SIGINT );
+    }
     if( !g_healthyExport || !g_healthyExport->video ) return;
     HealthyExport &h = *g_healthyExport;
     if( applied )
@@ -1119,46 +1125,90 @@ TEST(ExportRenderedLookAssistGrade, CtrlCLaterInTheAnalysisWritesNoGrade)
 }
 
 // ---- r11: the two last checks of the analysis (sol r10, blockers 3 and 4) -------------------------------------------
-// The digest of the evidence mode asks the stop before each block. Swept over every block of the clip: the stop comes when
-// n blocks have been read. The check that meets it stands at the end of block n, and no check follows, so no read does.
+// The digest of the evidence mode asks the stop before it takes the lock of a chunk and before each block. Swept over every
+// check of a clip with two chunks: the stop comes after n checks. The check that meets it stands at the end of the last
+// block that was read, and the digest ends there, so no read and no wait for a lock follow.
 TEST(ExportRenderedLookAssistGrade, AStoppedEvidenceDigestReadsNoFurtherBlock)
 {
     MlvPipelineFixture fixture;
     ASSERT_TRUE( openTiny( fixture, true ) );
     mlvObject_t *video = fixture.video();
     mlvCancelPreviewPrefetch( video );
+    ASSERT_TRUE( mlvWaitForRawUint16PrefetchIdleForTesting( video, 10000 ) != 0 );
     ASSERT_EQ( 1, static_cast<int>( video->filenum ) );
-    FILE *file = video->file[0];
-    const QString whole = ReceiptApplier::sourceDigest( video );
-    ASSERT_EQ( 64, static_cast<int>( whole.size() ) );
-    const long clipSize = static_cast<long>( QFile( repo_file_path( QString::fromLatin1( kTinyClip ) ) ).size() );
+    const QString clip = repo_file_path( QString::fromLatin1( kTinyClip ) );
+    const long clipSize = static_cast<long>( QFile( clip ).size() );
     const long blocks = ( clipSize + kDigestBlock - 1 ) / kDigestBlock;
     ASSERT_TRUE( blocks > 2 );
     ASSERT_TRUE( clipSize % kDigestBlock != 0 );
-    for( long read = 0; read <= blocks + 1; ++read )
+    // The second chunk is the same file again, in place of a split clip. The digest looks only at these three fields.
+    FILE *files[2] = { video->file[0], std::fopen( QFile::encodeName( clip ).constData(), "rb" ) };
+    ASSERT_TRUE( files[1] != nullptr );
+    pthread_mutex_t locks[2];
+    pthread_mutex_init( &locks[0], nullptr );
+    pthread_mutex_init( &locks[1], nullptr );
+    FILE **const filesBefore = video->file;
+    pthread_mutex_t *const locksBefore = video->main_file_mutex;
+    const long perChunk = blocks + 2;   // the lock, each block, and the read that meets the end of the file
+    const long all = 2 * perChunk;
+    struct Turn { QString digest; long checks = 0; long stoodAt[2] = { -1, -1 }; long endsAt[2] = { -1, -1 }; bool lockFree = true; };
+    std::vector<Turn> turns( static_cast<size_t>( all + 1 ) );
+    video->file = files;
+    video->main_file_mutex = locks;
+    video->filenum = 2;
+    const QString whole = ReceiptApplier::sourceDigest( video );
+    for( long n = 0; n <= all; ++n )
     {
-        long checks = 0;
-        long stoodAt = -1;
-        ASSERT_EQ( 0, std::fseek( file, 7, SEEK_SET ) );
-        QString digest;
+        Turn &turn = turns[static_cast<size_t>( n )];
+        for( FILE *file : files ) std::fseek( file, 7, SEEK_SET );
         {
             const ReceiptApplier::AnalysisIoScope io( [&]() {
-                if( ++checks <= read ) return false;
-                if( stoodAt < 0 ) stoodAt = std::ftell( file );
+                const long check = turn.checks++;
+                const int chunk = check < perChunk ? 0 : 1;
+                if( check % perChunk == 0 )   // the check before the lock: nobody may hold it yet
+                {
+                    if( pthread_mutex_trylock( &locks[chunk] ) == 0 ) pthread_mutex_unlock( &locks[chunk] );
+                    else turn.lockFree = false;
+                }
+                if( check < n ) return false;
+                if( turn.stoodAt[chunk] < 0 ) turn.stoodAt[chunk] = std::ftell( files[chunk] );
                 return true;
             } );
-            digest = ReceiptApplier::sourceDigest( video );
+            turn.digest = ReceiptApplier::sourceDigest( video );
         }
-        // From the last block on, every byte has been read before the stop, so the digest is the clip's.
-        ASSERT_TRUE( digest == ( read < blocks ? QString() : whole ) );
-        ASSERT_EQ( read <= blocks ? read + 1 : blocks + 1, checks );
-        ASSERT_EQ( read > blocks ? -1L : read == blocks ? clipSize : read * kDigestBlock, stoodAt );
-        ASSERT_EQ( 7L, std::ftell( file ) );   // the decoder's position is put back
+        for( int chunk = 0; chunk < 2; ++chunk ) turn.endsAt[chunk] = std::ftell( files[chunk] );
+    }
+    video->file = filesBefore;
+    video->main_file_mutex = locksBefore;
+    video->filenum = 1;
+    std::fclose( files[1] );
+    pthread_mutex_destroy( &locks[0] );
+    pthread_mutex_destroy( &locks[1] );
+
+    ASSERT_EQ( 64, static_cast<int>( whole.size() ) );
+    for( long n = 0; n <= all; ++n )
+    {
+        const Turn &turn = turns[static_cast<size_t>( n )];
+        ASSERT_TRUE( turn.lockFree );
+        // Only at the last check has every byte of both chunks been read before the stop: then the digest is the clip's.
+        ASSERT_TRUE( turn.digest == ( n < all - 1 ? QString() : whole ) );
+        // A stop at the end of the first chunk is met again before the lock of the second.
+        ASSERT_EQ( n == all ? all : n == perChunk - 1 ? n + 2 : n + 1, turn.checks );
+        for( int chunk = 0; chunk < 2; ++chunk )
+        {
+            const long slot = n - chunk * perChunk;   // 0 = before the lock, 1 = before the first block
+            const long expected = slot >= 0 && slot < perChunk
+                ? ( slot == 0 ? 7L : slot == perChunk - 1 ? clipSize : ( slot - 1 ) * kDigestBlock )
+                : chunk == 1 && n == perChunk - 1 ? 7L : -1L;
+            ASSERT_EQ( expected, turn.stoodAt[chunk] );
+            ASSERT_EQ( 7L, turn.endsAt[chunk] );   // the decoder's position is put back
+        }
     }
 }
 
-// The same stop in the whole analysis: no digest and no grade are logged. The stop comes directly after the check before
-// the digest, and then during the read of its first block. An analysis without evidence has the same checks up to there.
+// The same stop in the whole analysis: no digest and no grade are logged. The stop comes directly after the last check
+// before the digest, then before its first block, then during the read of that block. An analysis without evidence has the
+// same checks up to there.
 TEST(ExportRenderedLookAssistGrade, AStopAtTheEvidenceDigestEndsTheAnalysisWithoutAGrade)
 {
     const QString evidence = QStringLiteral( "r11-evidence" );
@@ -1168,7 +1218,7 @@ TEST(ExportRenderedLookAssistGrade, AStopAtTheEvidenceDigestEndsTheAnalysisWitho
         ASSERT_TRUE( openAnchorClip( probe, {}, true ) );
         ASSERT_TRUE( solveAt( probe, 0, [&]() { ++checksBefore; return false; } ).applied );
     }
-    for( long read = 0; read < 2; ++read )
+    for( long passed = 0; passed < 3; ++passed )   // checks of the digest that the stop lets pass
     {
         MlvPipelineFixture fixture;
         ASSERT_TRUE( openAnchorClip( fixture, {}, true ) );
@@ -1177,15 +1227,15 @@ TEST(ExportRenderedLookAssistGrade, AStopAtTheEvidenceDigestEndsTheAnalysisWitho
         long checks = 0;
         long stoodAt = -1;
         const AnchorSolve solve = solveAt( fixture, 0, [&]() {
-            if( ++checks <= checksBefore + read ) return false;
+            if( ++checks <= checksBefore + passed ) return false;
             if( stoodAt < 0 ) stoodAt = std::ftell( file );
             return true;
         }, evidence );
         ASSERT_FALSE( solve.applied );
         ASSERT_FALSE( solve.log.contains( QLatin1String( "LOOK_ASSIST applied " ) ) );
         ASSERT_FALSE( solve.log.contains( QLatin1String( "LOOK_ASSIST controls " ) ) );
-        ASSERT_EQ( read * kDigestBlock, stoodAt );
-        ASSERT_EQ( checksBefore + read + 2, checks );   // the digest's check and the one after the digest
+        if( passed > 0 ) ASSERT_EQ( ( passed - 1 ) * kDigestBlock, stoodAt );
+        ASSERT_EQ( checksBefore + passed + 2, checks );   // the digest's check and the one after the digest
     }
 
     // The control: nobody stops it, so the digest and the grade are logged.
@@ -1196,21 +1246,26 @@ TEST(ExportRenderedLookAssistGrade, AStopAtTheEvidenceDigestEndsTheAnalysisWitho
     ASSERT_TRUE( solve.log.contains( QStringLiteral( "\"source_sha256\":\"%1\"" )
                                          .arg( ReceiptApplier::sourceDigest( healthy.video() ) ) ) );
 
-    // The rendered export in evidence mode, with a real SIGINT while the digest is between its first and second block.
-    ExportCancel cancel;
-    cancel.inDigest = true;
-    const QByteArray modeBefore = qgetenv( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT" );
-    qputenv( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT", "1" );
-    const ExportRun run = runRenderedExport( cancel, false, 1 );
-    if( modeBefore.isEmpty() ) qunsetenv( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT" );
-    else qputenv( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT", modeBefore );
-    ASSERT_TRUE( g_exportCancel.raised );
-    ASSERT_EQ( 4, run.exitCode );
-    ASSERT_EQ( 1, run.count( "[BATCH] RENDER_CANCELLED " ) );
-    ASSERT_EQ( 0, run.count( "LOOK_ASSIST controls " ) );
-    ASSERT_EQ( 0, run.count( "LOOK_ASSIST applied " ) );
-    ASSERT_EQ( 0, run.count( "RENDER_LOOK" ) );
-    ASSERT_EQ( 0, run.outputFiles );
+    // The rendered export in evidence mode, with a real SIGINT: while the digest is between its first and second block, and
+    // while the controls line that follows a whole digest is written (adversary A1 on 63e70561).
+    for( int late = 0; late < 2; ++late )
+    {
+        ExportCancel cancel;
+        cancel.inDigest = late == 0;
+        cancel.inControls = late == 1;
+        const QByteArray modeBefore = qgetenv( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT" );
+        qputenv( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT", "1" );
+        const ExportRun run = runRenderedExport( cancel, false, 1 );
+        if( modeBefore.isEmpty() ) qunsetenv( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT" );
+        else qputenv( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT", modeBefore );
+        ASSERT_TRUE( g_exportCancel.raised );
+        ASSERT_EQ( 4, run.exitCode );
+        ASSERT_EQ( 1, run.count( "[BATCH] RENDER_CANCELLED " ) );
+        ASSERT_EQ( late, run.count( "LOOK_ASSIST controls " ) );
+        ASSERT_EQ( 0, run.count( "LOOK_ASSIST applied " ) );
+        ASSERT_EQ( 0, run.count( "RENDER_LOOK" ) );
+        ASSERT_EQ( 0, run.outputFiles );
+    }
 }
 
 // Two damaged frames and no usable one. The stop comes directly after the check that follows the last read, and before the
