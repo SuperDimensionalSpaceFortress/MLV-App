@@ -10,11 +10,16 @@ else in a tool names a project.
 | File | Role |
 |---|---|
 | `cos-open-ask-scan.ps1` | Reads the advisors' feedback files (`pr-<N>.md`, `pr-<N>-<agent>.md`) on the bus ref, the threads of open PRs and of PRs merged in the last 14 days with no bus file, and reports every open ACK ask (exit 0 none, 10 unanswered, 20 blind). One ask takes one answer; the rule is in the script header. |
+| `CosAskList.ps1` | The list of open asks the scanner keeps between runs (`cos-open-ask-list.json` in the scan's state folder); an ask leaves it only when it is answered. Dot-sourced by the scanner, so it must sit beside it. |
+| `Post-CosReply.ps1` | Posts an `ACK:` / `DISTINGUISH:` reply. `-AskId <id>[,<id>]` names the asks it answers; needed when more than one is open. |
 | `GhPrListGuard.ps1` | The empty-PR-list guard the scanner dot-sources. |
 | `Test-CosOpenAskScan.ps1` + `cos-scan-fixtures-bus/` | Its fixture-driven suite (`TESTS passed=<n> failed=0`). |
+| `Test-CosOpenAskList.ps1` | The list, the recovery pass over older merged PRs and the reply rule; seven parts (`-Part`) that can run at the same time. |
+| `Test-PostCosReply.ps1` + `cos-reply-fixtures/` | The reply helper's suite; gh is a stand-in that only records. |
 | `hub-profile.json`, `HubProfile.psm1` | The profile and its loader (`Get-HubProfile`). |
 
-CI runs `tests/coordination/test_hub_cos_open_ask_scan.py`, which runs the suite and the profile rows.
+CI runs `tests/coordination/test_hub_cos_open_ask_scan.py`, which runs the suite and the profile rows,
+and `tests/coordination/test_hub_cos_open_ask_list.py`, which runs the other two suites.
 
 **Not wired into the live board until the hub applies the cutover.** The live scanner path stays
 a full copy until the hub swaps it for a forwarder to this tracked copy; nothing here is called by

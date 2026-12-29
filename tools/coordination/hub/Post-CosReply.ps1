@@ -1,5 +1,5 @@
 # Post-CosReply.ps1 - HUB-A0-ACK-PREFIX-1 r1: the only way a hub process posts a reply to a Chief-of-Staff ask.
-#   pwsh -NoProfile -File Post-CosReply.ps1 -Pr <int> -BodyFile <path> [-Repo SuperDimensionalSpaceFortress/MLV-App] [-WhatIf]
+#   pwsh -NoProfile -File Post-CosReply.ps1 -Pr <int> -BodyFile <path> [-AskId <id>[,<id>]] [-Repo SuperDimensionalSpaceFortress/MLV-App] [-WhatIf]
 # Why: the CoS duty (CLAUDE.md, Standing October 15) is a reply that STARTS `ACK:` or `DISTINGUISH:`. The hub posts as the same GitHub account Dot / CoS uses,
 # so cos-open-ask-scan.ps1 tells a reply from an ask by its text alone. Two hand-posted replies broke that: #696 `ACK (plan update; ...)` (no colon: not an answer, Dot's ask stayed UNANSWERED) and
 # #704 (bold prose, then `DISTINGUISH on authorship. ACK on the remedy.`: the scan read the reply itself as a new ask).
@@ -13,6 +13,15 @@
 #   COS_REPLY_OK pr=<N> (whatif)   exit 0, -WhatIf
 #   COS_REPLY_POSTED pr=<N> url=<url>   exit 0
 #   COS_REPLY_ERROR reason=<token>   exit 3 (bad input or scan unreadable) / 4 (gh failed)
+# WHICH ASK (COS-READERS-ALL-ADVISORS-1 r2): -AskId <comment id>[,<id>...] names the asks this reply answers (issue comment, submitted review or inline review comment). The open asks come from the scan itself
+#   (`cos-open-ask-scan.ps1 -AsksOfPr <Pr>`, the same rules and the same open-ask list), and the scan also says which of them the finished text would close, so nothing here repeats its rules.
+#   With -AskId the reply gets one last line `Answers: <link> [<link> ...]`, the form the scan reads. Before anything is posted:
+#     COS_REPLY_REFUSED reason=bad-ask-id | ask-not-open id=<id> open=<ids>   an id that is no open ask of this PR (answered, on another PR, no ask, mistyped)
+#     COS_REPLY_REFUSED reason=ask-id-needed open=<ids>                       more than one ask is open and no -AskId is given
+#     COS_REPLY_REFUSED reason=reply-closes-other-asks closes=<ids> want=<ids>   the text itself names another ask, or names something that is none, so it would not close exactly what it should
+#     COS_REPLY_ERROR reason=open-asks-unreadable                             exit 3: the open asks could not be read, nothing is posted
+#   Exactly one open ask and no -AskId: posted as before, unchanged. No open ask with an id (an ask in a bus file has none): posted as before, with the line COS_REPLY_ASKS open=0.
+# -AskFixtureDir (the thread is read from <dir>\<Pr>.comments.json and <Pr>.reviews.json) and -AskListFile are test seams.
 # -GhExe is a test seam (a .ps1 is run through pwsh -NoProfile -File). ASCII only, PowerShell 7.
 param(
     [Parameter(Mandatory = $true)][int]$Pr,
@@ -21,6 +30,9 @@ param(
     [string]$ScanPath = (Join-Path $PSScriptRoot 'cos-open-ask-scan.ps1'),
     [string]$GhExe = 'gh',
     [int]$GhTimeoutSec = 120,
+    [string[]]$AskId = @(),
+    [string]$AskFixtureDir = '',
+    [string]$AskListFile = '',
     [switch]$WhatIf
 )
 Set-StrictMode -Version Latest
@@ -78,10 +90,49 @@ for ($j = 0; $j -lt $rest.Count; $j++) {
     if (HasAskText ([string]$rest[$j])) { Write-Output "COS_REPLY_WARN reason=body-holds-ask-pattern line=$($firstIdx + 2 + $j)"; break }
 }
 
-if ($WhatIf) { Write-Output "COS_REPLY_OK pr=$Pr (whatif)"; exit 0 }
+# ---------------------------------------------------------------- which ask (COS-READERS-ALL-ADVISORS-1 r2)
+$ids = @($AskId | ForEach-Object { ([string]$_) -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' } | Select-Object -Unique)
+$badIds = @($ids | Where-Object { $_ -cnotmatch '\A[1-9][0-9]{0,19}\z' })
+if ($badIds.Count -gt 0) { Fail "COS_REPLY_REFUSED reason=bad-ask-id id=$(Ascii $badIds[0])" 2 }
+# The scan's open asks of this PR; with -ReplyFile it also says which of them that text would close.
+function Get-OpenAsksOfPr([string]$ReplyFile) {
+    $a = @('-NoProfile', '-NonInteractive', '-File', $ScanPath, '-AsksOfPr', [string]$Pr, '-Repo', $Repo, '-ReplyFile', $ReplyFile)
+    if ($AskFixtureDir) { $a += @('-FixtureDir', $AskFixtureDir) } elseif ($GhExe -ne 'gh') { $a += @('-GhExe', $GhExe) }
+    if ($AskListFile) { $a += @('-AskListFile', $AskListFile) }
+    $o = @(& pwsh @a 2>&1 | ForEach-Object { [string]$_ }); $code = $LASTEXITCODE
+    $head = @($o | Where-Object { $_ -match "^ASKS_OF_PR pr=$Pr open=\d+$" })
+    $rows = @($o | ForEach-Object { $m = [regex]::Match($_, "^OPEN_ASK pr=$Pr kind=(?:comment|review) id=(\d+) ask_utc=\S+ url=(https://\S+) closes=(yes|no)$"); if ($m.Success) { [pscustomobject]@{ id = $m.Groups[1].Value; url = $m.Groups[2].Value; closes = ($m.Groups[3].Value -ceq 'yes') } } })
+    if ($code -ne 0 -or $head.Count -ne 1 -or $head[0] -cne "ASKS_OF_PR pr=$Pr open=$($rows.Count)") { return @{ err = "COS_REPLY_ERROR reason=open-asks-unreadable exit=$code detail=$(Ascii (($o -join ' ') -replace '\s+', ' ') 160)"; rows = @() } }
+    return @{ err = ''; rows = $rows }
+}
+$now0 = Get-OpenAsksOfPr $BodyFile
+if ($now0.err) { Fail $now0.err 3 }
+$openRows = @($now0.rows)
+$openIds = @($openRows | ForEach-Object { $_.id })
+$postFile = $BodyFile; $tmpBody = ''
+if ($ids.Count -eq 0) {
+    if ($openRows.Count -gt 1) { Fail "COS_REPLY_REFUSED reason=ask-id-needed open=$($openIds -join ',')" 2 }
+    if ($openRows.Count -eq 0) { Write-Output 'COS_REPLY_ASKS open=0' }
+    elseif (-not $openRows[0].closes) { Fail "COS_REPLY_REFUSED reason=reply-closes-other-asks closes= want=$($openIds -join ',')" 2 }   # it links something that is not the ask: name the ask with -AskId
+} else {
+    foreach ($i in $ids) { if ($openIds -cnotcontains $i) { Fail "COS_REPLY_REFUSED reason=ask-not-open id=$i open=$($openIds -join ',')" 2 } }
+    $links = @($openRows | Where-Object { $ids -ccontains $_.id } | ForEach-Object { $_.url })
+    $tmpBody = Join-Path ([IO.Path]::GetTempPath()) "cos-reply-$Pr-$([guid]::NewGuid().ToString('N')).md"
+    [IO.File]::WriteAllText($tmpBody, ($body.TrimEnd() + "`n`nAnswers: " + ($links -join ' ') + "`n"), [Text.UTF8Encoding]::new($false))
+    $postFile = $tmpBody
+}
+function Remove-TmpBody { if ($tmpBody) { try { [IO.File]::Delete($tmpBody) } catch { } } }
+if ($ids.Count -gt 0) {
+    $after = Get-OpenAsksOfPr $postFile
+    if ($after.err) { Remove-TmpBody; Fail $after.err 3 }
+    $closes = @($after.rows | Where-Object { $_.closes } | ForEach-Object { $_.id } | Sort-Object); $want = @($ids | Sort-Object)
+    if (($closes -join ',') -cne ($want -join ',')) { Remove-TmpBody; Fail "COS_REPLY_REFUSED reason=reply-closes-other-asks closes=$($closes -join ',') want=$($want -join ',')" 2 }
+}
+
+if ($WhatIf) { Remove-TmpBody; Write-Output "COS_REPLY_OK pr=$Pr (whatif)"; exit 0 }
 
 # ---------------------------------------------------------------- post
-$ghArgs = @('pr', 'comment', [string]$Pr, '--repo', $Repo, '--body-file', $BodyFile)
+$ghArgs = @('pr', 'comment', [string]$Pr, '--repo', $Repo, '--body-file', $postFile)
 $exe = $GhExe
 if ($GhExe -like '*.ps1') { $exe = 'pwsh'; $ghArgs = @('-NoProfile', '-File', $GhExe) + $ghArgs }
 $psi = [Diagnostics.ProcessStartInfo]::new($exe)
@@ -89,13 +140,15 @@ foreach ($a in $ghArgs) { $psi.ArgumentList.Add($a) }
 $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
 $psi.StandardOutputEncoding = [Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
 $proc = $null
-try { $proc = [Diagnostics.Process]::Start($psi) } catch { Fail "COS_REPLY_ERROR reason=gh-not-started detail=$(Ascii ([string]$_.Exception.Message) 120)" 4 }
+try { $proc = [Diagnostics.Process]::Start($psi) } catch { Remove-TmpBody; Fail "COS_REPLY_ERROR reason=gh-not-started detail=$(Ascii ([string]$_.Exception.Message) 120)" 4 }
 $so = $proc.StandardOutput.ReadToEndAsync(); $se = $proc.StandardError.ReadToEndAsync()
 if (-not $proc.WaitForExit($GhTimeoutSec * 1000)) {
     try { $proc.Kill($true) } catch {}
+    Remove-TmpBody
     Fail "COS_REPLY_ERROR reason=gh-timeout seconds=$GhTimeoutSec" 4
 }
 $proc.WaitForExit()
+Remove-TmpBody
 if ($proc.ExitCode -ne 0) { Fail "COS_REPLY_ERROR reason=gh-failed exit=$($proc.ExitCode) detail=$(Ascii (([string]$se.Result) -replace '\s+', ' ') 160)" 4 }
 $url = @(([string]$so.Result) -split "\r?\n" | Where-Object { $_ -match '^https://\S+' } | Select-Object -Last 1)
 $urlText = if ($url.Count -gt 0) { [string]$url[0] } else { 'unknown' }

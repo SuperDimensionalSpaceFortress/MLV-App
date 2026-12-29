@@ -207,7 +207,8 @@ def list_cos_feedback_names(repo: str, ref: str) -> List[str]:
     names = []
     for entry in payload:
         name = entry.get("name") or ""
-        if _is_cos_feedback_name(name):
+        # A folder (or a link) with such a name holds no feedback: it must not take a PR's place under the cap.
+        if entry.get("type", "file") == "file" and _is_cos_feedback_name(name):
             names.append(name)
     return sorted(names, key=_cos_feedback_pr, reverse=True)
 
@@ -219,7 +220,7 @@ def _fixture_list_cos_feedback(root: str) -> List[str]:
     names = [
         n
         for n in os.listdir(d)
-        if _is_cos_feedback_name(n)
+        if _is_cos_feedback_name(n) and os.path.isfile(os.path.join(d, n))
     ]
 
     return sorted(names, key=_cos_feedback_pr, reverse=True)

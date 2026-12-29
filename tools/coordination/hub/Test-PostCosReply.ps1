@@ -4,10 +4,11 @@
 # (4) the wrapper's COS_REPLY_CLASS line (scan_answer / scan_ask) equals what the REAL cos-open-ask-scan.ps1 does with the same text as an owner comment (two -FixtureDir scan runs).
 # RED check: run with -WrapperPath <proof\stub-wrapper-always-posts.ps1>; cases c, d, f (and h, i) must fail there.
 param(
-    [string]$WrapperPath = $(if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'Post-CosReply.ps1')) { Join-Path $PSScriptRoot 'Post-CosReply.ps1' } else { 'C:\!Layi Wkspc\MLV-App\.claude-state\fleet-runs\hub-tools\Post-CosReply.ps1' }),
-    [string]$FixtureDir = 'C:\!Layi Wkspc\MLV-App\.claude-state\fleet-runs\lane-HUB-A0-ACK-PREFIX-1-r1-20261028T0010Z\fixtures',
-    [string]$StubGh = 'C:\!Layi Wkspc\MLV-App\.claude-state\fleet-runs\lane-HUB-A0-ACK-PREFIX-1-r1-20261028T0010Z\stub-gh.ps1',
-    [string]$ScanPath = 'C:\!Layi Wkspc\MLV-App\.claude-state\fleet-runs\hub-tools\cos-open-ask-scan.ps1',
+    # COS-READERS-ALL-ADVISORS-1 r2: every default is beside this file (the run folder that held the first fixtures and the stub is gone; the tracked ones have the same names and shapes)
+    [string]$WrapperPath = (Join-Path $PSScriptRoot 'Post-CosReply.ps1'),
+    [string]$FixtureDir = (Join-Path $PSScriptRoot 'cos-reply-fixtures'),
+    [string]$StubGh = (Join-Path $PSScriptRoot 'cos-reply-fixtures\stub-gh.ps1'),
+    [string]$ScanPath = (Join-Path $PSScriptRoot 'cos-open-ask-scan.ps1'),
     [string]$Scratch = (Join-Path ([IO.Path]::GetTempPath()) 'post-cosreply-test')
 )
 Set-StrictMode -Version Latest
@@ -16,6 +17,10 @@ $utf8 = [Text.UTF8Encoding]::new($false)
 if (-not (Test-Path -LiteralPath $Scratch)) { New-Item -ItemType Directory -Path $Scratch -Force | Out-Null }
 $ansDir = Join-Path $Scratch 'scan-answer'; $askDir = Join-Path $Scratch 'scan-ask'
 foreach ($d in @($ansDir, $askDir)) { if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null } }
+
+# r2: the helper reads the PR's open asks before it posts; here each thread is empty (no ask with an id), so every verdict below stays what the text alone makes it
+$threadDir = Join-Path $Scratch 'threads'; New-Item -ItemType Directory -Path $threadDir -Force | Out-Null
+foreach ($tn in 101..112) { [IO.File]::WriteAllText((Join-Path $threadDir "$tn.comments.json"), '[]', $utf8) }
 
 $script:pass = 0; $script:fail = 0
 function Check([string]$Name, [bool]$Ok, [string]$Detail = '') {
@@ -68,7 +73,7 @@ foreach ($c in $cases) {
     # (1) -WhatIf: verdict token, exit code, no gh call
     $log = Join-Path $Scratch "stub-$id.log"; [IO.File]::WriteAllText($log, '', $utf8)
     $env:STUB_GH_LOG = $log
-    $wi = @(& pwsh -NoProfile -File $WrapperPath -Pr $c.pr -BodyFile $body -GhExe $StubGh -WhatIf 2>&1 | ForEach-Object { [string]$_ }); $wiExit = $LASTEXITCODE
+    $wi = @(& pwsh -NoProfile -File $WrapperPath -Pr $c.pr -BodyFile $body -GhExe $StubGh -AskFixtureDir $threadDir -WhatIf 2>&1 | ForEach-Object { [string]$_ }); $wiExit = $LASTEXITCODE
     $wiText = $wi -join "`n"
     if ($c.verdict -eq 'OK') {
         Check "$id.whatif-ok" ($wiExit -eq 0 -and $wiText -match "(?m)^COS_REPLY_OK pr=$($c.pr) \(whatif\)") "exit=$wiExit out=$wiText"
@@ -79,7 +84,7 @@ foreach ($c in $cases) {
 
     # (2) the real path with the stub gh: a gh call iff the case is OK
     [IO.File]::WriteAllText($log, '', $utf8)
-    $po = @(& pwsh -NoProfile -File $WrapperPath -Pr $c.pr -BodyFile $body -GhExe $StubGh 2>&1 | ForEach-Object { [string]$_ }); $poExit = $LASTEXITCODE
+    $po = @(& pwsh -NoProfile -File $WrapperPath -Pr $c.pr -BodyFile $body -GhExe $StubGh -AskFixtureDir $threadDir 2>&1 | ForEach-Object { [string]$_ }); $poExit = $LASTEXITCODE
     $poText = $po -join "`n"
     $calls = @(Get-Content -LiteralPath $log | Where-Object { $_ -and $_.Trim() })
     if ($c.verdict -eq 'OK') {

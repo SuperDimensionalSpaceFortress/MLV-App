@@ -3262,8 +3262,8 @@ function CheckA1([string]$Name, [bool]$Ok, [string]$Detail = '') {
 }
 $askA = Comment 8100000001 '2026-11-10T03:00:00Z' "Please ACK or DISTINGUISH: item A.`n"
 $askB = Comment 8100000002 '2026-11-10T03:30:00Z' "Please ACK or DISTINGUISH: item B.`n"
-$urlA = 'https://github.com/o/r/pull/820#issuecomment-8100000001'
-$urlB = 'https://github.com/o/r/pull/820#issuecomment-8100000002'
+$urlA = "https://github.com/$repo/pull/820#issuecomment-8100000001"   # r2: a link counts only for the scanned repository, so the inputs name it
+$urlB = "https://github.com/$repo/pull/820#issuecomment-8100000002"
 function A1Reply([string]$Body, [string]$At = '2026-11-10T04:00:00Z', [long]$Id = 8100000009, [string]$Login = 'layibabalola') { return (Comment $Id $At $Body $Login) }
 function A1Thread([string]$Name, $Comments) { return (Run-Thread $Name @{ 800 = $busGreen800 } @{ 820 = @($Comments) } @(800, 820)) }
 function A1Open($R, [string]$AskId) { return ((Has $R "^UNANSWERED pr=820 head=unknown ask_utc=\S+ deadline=\S+ ask_comment=$AskId ask_src=thread$") -and -not (Has $R '^ANSWERED pr=820 ') -and $R.exit -eq 10) }
@@ -3383,7 +3383,7 @@ CheckA1 'A8 a fenced example heading on a merged PR is not an ask' (-not (Has $r
 # adversary pass 160215bd (A1, A2, A4, A5, A6)
 $r = A1Thread 'a1-b1-query-url' @($askA, $askB, (A1Reply "ACK: https://github.com/o/r/pull/999?diff=split#issuecomment-8100000001 and issuecomment-8100000002`n"))
 CheckA1 'B-A1 a query string does not hide that the link is on another PR' (A1Open $r '8100000001') $r.text
-$r = Run-Case 'a1-b2-inline' 834 (Feedback 834 'merge-when-ci-green') @((Comment 8100000002 '2026-10-15T09:30:00Z' "Reply ACK: <plan or ETA> for B.`n"), (A1Reply "ACK: https://github.com/o/r/pull/834/files#discussion_r8100000001 and issuecomment-8100000002`n" '2026-10-15T10:00:00Z'))
+$r = Run-Case 'a1-b2-inline' 834 (Feedback 834 'merge-when-ci-green') @((Comment 8100000002 '2026-10-15T09:30:00Z' "Reply ACK: <plan or ETA> for B.`n"), (A1Reply "ACK: https://github.com/$repo/pull/834/files#discussion_r8100000001 and issuecomment-8100000002`n" '2026-10-15T10:00:00Z'))
 [IO.File]::WriteAllText((Join-Path $WorkRoot 'a1-b2-inline\834.reviews.json'), (ConvertTo-Json -InputObject @([ordered]@{ id = 8100000001; user = [ordered]@{ login = 'layibabalola' }; state = 'COMMENTED'; submitted_at = '2026-10-15T09:00:00Z'; body = "ACK required: inline A" }) -Depth 6), $utf8)
 $r = Run-Scan -Dir (Join-Path $WorkRoot 'a1-b2-inline') -Name 'a1-b2-inline'
 CheckA1 'B-A2 a discussion_r link names its inline ask' ((Has $r '^ANSWERED pr=834 ') -and $r.exit -eq 0) "exit=$($r.exit) $($r.text)"

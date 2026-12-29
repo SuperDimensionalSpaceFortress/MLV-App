@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(__file__).resolve().parent / "get_doctrine_brief.py"
@@ -144,6 +146,29 @@ class GetDoctrineBriefTests(unittest.TestCase):
             # COS-RESPONSE-DUTY-1 (owner ruling 2026-10-15): the lane obligations carry the CoS-ask exception and
             # put the answer on the hub, so a lane never reads "zero authority" as covering a CoS ask.
             self.assertIn("Exception: a CoS ask for `ACK: <plan or ETA>` is owner-authorized; the hub must answer it", result.stdout)
+
+    def test_folders_named_like_feedback_files_take_no_place_in_the_brief(self):
+        # COS-READERS-ALL-ADVISORS-1 r2 (adversary 1e1ecaac:A12): more folders than the cap, all newer than the one real file.
+        with _fixture_tmp() as tmp:
+            root = _write_fixture(Path(tmp))
+            cos = root / "cos-feedback" / "mlv-app"
+            for n in range(200, 260):
+                (cos / f"pr-{n}.md").mkdir(parents=True)
+            (cos / "pr-99-grok.md").write_text("schema: cos-feedback.v1\npr: 99\n\n- Real ask.\n", encoding="utf-8")
+            result = _run("--fixture-root", str(root))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Real ask.", result.stdout)
+
+    def test_live_listing_keeps_files_only(self):
+        spec = importlib.util.spec_from_file_location("get_doctrine_brief_under_test", SCRIPT)
+        brief = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = brief
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(brief)
+        listing = [{"name": "pr-7.md", "type": "dir"}, {"name": "pr-6-grok.md", "type": "file"},
+                   {"name": "pr-5.md", "type": "symlink"}, {"name": "README.md", "type": "file"}]
+        with mock.patch.object(brief, "_gh_api", return_value=listing):
+            self.assertEqual(brief.list_cos_feedback_names("o/r", "master"), ["pr-6-grok.md"])
 
     def test_fixture_missing_cos_feedback_omits_section_does_not_refuse(self):
         with _fixture_tmp() as tmp:
