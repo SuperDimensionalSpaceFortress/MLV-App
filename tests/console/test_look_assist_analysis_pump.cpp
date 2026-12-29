@@ -452,14 +452,14 @@ TEST(LookAssistAnalysisPump, DeadlineAndTurnSliceSweepHoldsInvariants)
 // session it went up the GUI thread. The call now answers false, and the worker goes on.
 TEST(LookAssistAnalysisPump, AThrowOnTheWorkerAnswersFalseAndTheSameThreadTakesTheNextCall)
 {
-    const auto forever = std::chrono::steady_clock::time_point::max();
+    const auto noDeadline =std::chrono::steady_clock::time_point::max();
     AnalysisWorker worker;
     AnalysisPump pump;
     pump.beginSession( &worker );
     std::thread::id before, after;
-    ASSERT_TRUE( pump.call( forever, [&]() { before = std::this_thread::get_id(); } ) );
-    ASSERT_FALSE( pump.call( forever, []() { throw std::bad_alloc(); } ) );
-    ASSERT_TRUE( pump.call( forever, [&]() { after = std::this_thread::get_id(); } ) );
+    ASSERT_TRUE( pump.call( noDeadline,[&]() { before = std::this_thread::get_id(); } ) );
+    ASSERT_FALSE( pump.call( noDeadline,[]() { throw std::bad_alloc(); } ) );
+    ASSERT_TRUE( pump.call( noDeadline,[&]() { after = std::this_thread::get_id(); } ) );
     pump.endSession();
     ASSERT_TRUE( before != std::this_thread::get_id() );
     ASSERT_TRUE( before == after );
@@ -467,16 +467,16 @@ TEST(LookAssistAnalysisPump, AThrowOnTheWorkerAnswersFalseAndTheSameThreadTakesT
 
 TEST(LookAssistAnalysisPump, AThrowWithNoSessionAnswersFalseAndDoesNotLeaveTheCall)
 {
-    const auto forever = std::chrono::steady_clock::time_point::max();
+    const auto noDeadline =std::chrono::steady_clock::time_point::max();
     AnalysisPump pump;
-    ASSERT_FALSE( pump.call( forever, []() { throw std::bad_alloc(); } ) );
-    ASSERT_FALSE( pump.call( forever, []() { throw 1; } ) );
-    ASSERT_TRUE( pump.call( forever, []() {} ) );
+    ASSERT_FALSE( pump.call( noDeadline,[]() { throw std::bad_alloc(); } ) );
+    ASSERT_FALSE( pump.call( noDeadline,[]() { throw 1; } ) );
+    ASSERT_TRUE( pump.call( noDeadline,[]() {} ) );
 }
 
 TEST(LookAssistAnalysisPump, AThrowBeforeTheHeavyCallAnswersFalseAndTheSameThreadTakesTheNextCall)
 {
-    const auto forever = std::chrono::steady_clock::time_point::max();
+    const auto noDeadline =std::chrono::steady_clock::time_point::max();
     AnalysisWorker worker;
     AnalysisPump pump;
     pump.beginSession( &worker );
@@ -487,10 +487,10 @@ TEST(LookAssistAnalysisPump, AThrowBeforeTheHeavyCallAnswersFalseAndTheSameThrea
         throw std::bad_alloc();
     } );
     bool heavyRan = false;
-    ASSERT_FALSE( pump.call( forever, [&]() { heavyRan = true; } ) );
+    ASSERT_FALSE( pump.call( noDeadline,[&]() { heavyRan = true; } ) );
     pump.setBeforeHeavyHookForTest( nullptr );
     ASSERT_FALSE( heavyRan );
-    ASSERT_TRUE( pump.call( forever, [&]() { after = std::this_thread::get_id(); } ) );
+    ASSERT_TRUE( pump.call( noDeadline,[&]() { after = std::this_thread::get_id(); } ) );
     pump.endSession();
     ASSERT_TRUE( hookRanOn != std::this_thread::get_id() );
     ASSERT_TRUE( hookRanOn == after );
@@ -554,7 +554,7 @@ TEST(LookAssistAnalysisPump, AThrowLeavesTheWorkerItsOwnThreadCount)
 TEST(LookAssistAnalysisPump, AThrowIsCountedOnceAndAnExpiredBudgetIsNot)
 {
     using Clock = std::chrono::steady_clock;
-    const auto forever = Clock::time_point::max();
+    const auto noDeadline =Clock::time_point::max();
     const auto outlast = []( AnalysisPump &pump )
     {
         const auto until = Clock::now() + std::chrono::milliseconds( 20 );
@@ -567,13 +567,13 @@ TEST(LookAssistAnalysisPump, AThrowIsCountedOnceAndAnExpiredBudgetIsNot)
     for( const bool session : { false, true } )
     {
         if( session ) pump.beginSession( &worker );
-        ASSERT_TRUE( pump.call( forever, []() {} ) );
+        ASSERT_TRUE( pump.call( noDeadline,[]() {} ) );
         ASSERT_FALSE( pump.call( Clock::now(), []() {} ) );
         ASSERT_FALSE( outlast( pump ) );
         ASSERT_EQ( expected, pump.failedCalls() );
-        ASSERT_FALSE( pump.call( forever, []() { throw std::bad_alloc(); } ) );
+        ASSERT_FALSE( pump.call( noDeadline,[]() { throw std::bad_alloc(); } ) );
         ASSERT_EQ( ++expected, pump.failedCalls() );
-        ASSERT_TRUE( pump.call( forever, []() {} ) );
+        ASSERT_TRUE( pump.call( noDeadline,[]() {} ) );
         ASSERT_EQ( expected, pump.failedCalls() );
     }
     pump.endSession();
@@ -583,7 +583,7 @@ TEST(LookAssistAnalysisPump, AThrowIsCountedOnceAndAnExpiredBudgetIsNot)
 TEST(LookAssistAnalysisPump, WhatAThrowLeftBehindIsReleasedBeforeTheCallAnswers)
 {
     enum : unsigned char { Unknown, Bad, Probing, Good };
-    const auto forever = std::chrono::steady_clock::time_point::max();
+    const auto noDeadline =std::chrono::steady_clock::time_point::max();
     AnalysisWorker worker;
     AnalysisPump pump;
     std::vector<unsigned char> health;
@@ -599,7 +599,7 @@ TEST(LookAssistAnalysisPump, WhatAThrowLeftBehindIsReleasedBeforeTheCallAnswers)
         if( session ) pump.beginSession( &worker );
         health = { Good, Unknown, Bad, Unknown };
         // The first decode of frame 1 claims it and throws. With the claim still there, the next reader of it would never go on.
-        ASSERT_FALSE( pump.call( forever, [&health]()
+        ASSERT_FALSE( pump.call( noDeadline,[&health]()
         {
             health[1] = Probing;
             throw std::bad_alloc();
@@ -607,7 +607,7 @@ TEST(LookAssistAnalysisPump, WhatAThrowLeftBehindIsReleasedBeforeTheCallAnswers)
         ASSERT_EQ( ++expected, released );
         ASSERT_TRUE( ( health == std::vector<unsigned char>{ Good, Unknown, Bad, Unknown } ) );
         // A call that comes back releases nothing: a claim can belong to a decode that is still running.
-        ASSERT_TRUE( pump.call( forever, [&health]() { health[3] = Probing; } ) );
+        ASSERT_TRUE( pump.call( noDeadline,[&health]() { health[3] = Probing; } ) );
         ASSERT_FALSE( pump.call( std::chrono::steady_clock::now(), []() {} ) );
         ASSERT_EQ( expected, released );
         ASSERT_EQ( int( Probing ), int( health[3] ) );
