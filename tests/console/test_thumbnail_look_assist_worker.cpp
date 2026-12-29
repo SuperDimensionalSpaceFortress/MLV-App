@@ -126,7 +126,6 @@ TEST(ThumbnailLookAssist, BriefPauseRequeuesOnceAndShutdownDiscardsWaitingWork)
 // A finished job may paint the clip's icon only while the look it was made from is still the one that is wanted.
 namespace
 {
-using look_assist_lifecycle::countThumbnailResult;
 using look_assist_lifecycle::keepThumbnailResult;
 
 struct IconClip
@@ -139,6 +138,7 @@ struct IconClip
 struct IconSession
 {
     std::vector<std::unique_ptr<IconClip>> clips;
+    look_assist_lifecycle::GradedThumbnailClips graded;
     int delivered = 0, found = 0, painted = 0;
     std::function<void()> onDelivered;
 
@@ -154,13 +154,27 @@ struct IconSession
         {
             if (reinterpret_cast<quintptr>(clip.get()) != result.clipPtrKey) continue;
             ++found;
-            if (keepThumbnailResult(result.gradedReceipt, clip->receipt))
+            if (!keepThumbnailResult(result.gradedReceipt, clip->receipt))
             {
-                ++painted;
-                clip->icon = result.analysisFrame;
+                graded.dropped(result.clipPtrKey);
+                continue;
             }
+            ++painted;
+            clip->icon = result.analysisFrame;
+            graded.painted(result.clipPtrKey);
         }
         if (onDelivered) onDelivered();
+    }
+    // What the smoke asks about a clip.
+    bool counts(IconClip &clip) const
+    {
+        return clip.receipt.lookAssistGradeLanded() || graded.counts(reinterpret_cast<quintptr>(&clip));
+    }
+    // A grade lands on the open clip. One fallback path of the window lands without painting the icon.
+    void land(IconClip &clip, bool paintsTheIcon)
+    {
+        clip.receipt.setLookAssistGradeLanded(true);
+        if (paintsTheIcon) graded.painted(reinterpret_cast<quintptr>(&clip));
     }
     // Runs the event loop until that many results have arrived. The timer only ends a run that would never end.
     bool waitForDelivered(int count)
@@ -331,24 +345,51 @@ TEST(ThumbnailStaleResult, LandedGradeDropsTheResult)
     ASSERT_FALSE(keepThumbnailResult(madeNow, receipt));
 }
 
-// Before the serial was added, every finished result counted its clip for the smoke. A result that a newer grade retired still does,
-// also after Look Assist went off again. Only a result that is dropped with no newer grade does not count.
-TEST(ThumbnailStaleResult, ResultRetiredByANewerGradeStillCountsTheClip)
+// With Look Assist off again, a dropped result counts its clip for the smoke when a graded icon is there, and only then.
+TEST(ThumbnailStaleResult, DroppedResultCountsTheClipOnlyWhenAGradedIconIsThere)
 {
-    ReceiptSettings receipt;
-    const ReceiptSettings made = receipt;
-    ASSERT_TRUE(keepThumbnailResult(made, receipt) && countThumbnailResult(made, receipt));
+    const auto switchOff = [](IconClip &clip)
+    {
+        clip.receipt.setLookAssistEnabled(false);
+        clip.receipt.setLookAssistGradeLanded(false);
+    };
+    for (const bool landingPaints : {true, false})
+    {
+        IconSession session;
+        IconClip &clip = *session.clips.front();
+        const Pool::Job job = iconJob(clip, 1);
+        session.land(clip, landingPaints);
+        ASSERT_TRUE(session.counts(clip));
+        switchOff(clip);
+        session.deliver(iconResult(job));
+        ASSERT_EQ(0, session.painted);
+        ASSERT_EQ(landingPaints, session.counts(clip));
+    }
 
-    receipt.setLookAssistEnabled(false);
-    ASSERT_FALSE(keepThumbnailResult(made, receipt) || countThumbnailResult(made, receipt));
+    // The default look changes: the clip counts again only after its new job, also when that job's result is dropped.
+    IconSession changed;
+    IconClip &second = *changed.clips.front();
+    changed.deliver(iconResult(iconJob(second, 1)));
+    ASSERT_TRUE(changed.counts(second));
+    changed.graded.countAgain();
+    ASSERT_FALSE(changed.counts(second));
+    const Pool::Job newJob = iconJob(second, 2);
+    switchOff(second);
+    changed.deliver(iconResult(newJob));
+    ASSERT_EQ(1, second.icon);
+    ASSERT_TRUE(changed.counts(second));
 
-    receipt.setLookAssistEnabled(true);
-    receipt.setLookAssistGradeLanded(true);
-    ASSERT_TRUE(!keepThumbnailResult(made, receipt) && countThumbnailResult(made, receipt));
-
-    receipt.setLookAssistEnabled(false);
-    receipt.setLookAssistGradeLanded(false);
-    ASSERT_TRUE(!keepThumbnailResult(made, receipt) && countThumbnailResult(made, receipt));
+    // The result is dropped first and a grade paints the icon later: that counts by itself.
+    IconSession later;
+    IconClip &third = *later.clips.front();
+    const Pool::Job early = iconJob(third, 1);
+    switchOff(third);
+    later.deliver(iconResult(early));
+    ASSERT_FALSE(later.counts(third));
+    third.receipt.setLookAssistEnabled(true);
+    later.land(third, true);
+    switchOff(third);
+    ASSERT_TRUE(later.counts(third));
 }
 
 TEST(ThumbnailStaleResult, HeldJobWritesNoIconAfterALandedAndClearedGrade)
@@ -402,9 +443,9 @@ TEST(ThumbnailStaleResult, ResultOfARemovedClipIsDeliveredAndTouchesNothing)
     ASSERT_EQ(0, session.clips.front()->icon);
 }
 
-// The window cannot be built headless, so the next four rows read source text. Each one catches a change of the text it quotes,
+// The window cannot be built headless, so the next five rows read source text. Each one catches a change of the text it quotes,
 // and nothing else: text that is there can still be skipped at run time (an `if( false )` in front of the icon write is not seen).
-// This row: the quoted run of statements, that it comes before the one icon write, and that there is one mark and one icon write.
+// This row: the quoted decision, that it comes before the one icon write, and that the painted mark stands right behind that write.
 TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
 {
     const QString code = codeBetween("platform/qt/MainWindow.cpp",
@@ -413,17 +454,33 @@ TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
     const int decide = code.indexOf(QStringLiteral(
         "if( !targetClip || !targetClip->getReceipt() || targetRow < 0 ) return; "
         "ReceiptSettings *targetReceipt = targetClip->getReceipt(); "
-        "if( look_assist_lifecycle::countThumbnailResult( result.gradedReceipt, *targetReceipt ) ) "
-        "m_preGradedThumbnailClips.insert( result.clipPtrKey ); "
-        "if( !look_assist_lifecycle::keepThumbnailResult( result.gradedReceipt, *targetReceipt ) ) return; "
+        "if( !look_assist_lifecycle::keepThumbnailResult( result.gradedReceipt, *targetReceipt ) ) "
+        "{ m_preGradedThumbnailClips.dropped( result.clipPtrKey ); return; } "
         "const double hStretch = "));
-    const int paint = code.indexOf(QStringLiteral("m_pModel->setData("));
+    const int paint = code.indexOf(QStringLiteral(
+        "m_pModel->setData( m_pModel->index( targetRow, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole ); "
+        "m_preGradedThumbnailClips.painted( result.clipPtrKey );"));
     ASSERT_TRUE(paint >= 0);
     ASSERT_TRUE(decide >= 0);
     ASSERT_TRUE(decide < paint);
-    ASSERT_EQ(1, code.count(QStringLiteral("m_preGradedThumbnailClips.insert(")));
+    ASSERT_EQ(2, code.count(QStringLiteral("m_preGradedThumbnailClips")));
     ASSERT_EQ(1, code.count(QStringLiteral("setData(")));
     ASSERT_TRUE(code.contains(QStringLiteral("job.initialReceipt = *clipReceipt;")));
+}
+
+// This row: the icon write of a landed grade with its mark behind it, the smoke's question, and what a new default look does.
+TEST(ThumbnailStaleResult, LandedGradeMarksTheIconAndTheSmokeAsksTheMarks)
+{
+    const char *window = "platform/qt/MainWindow.cpp";
+    ASSERT_TRUE(codeBetween(window,
+        QStringLiteral("const int thumbFrame = m_lastLookAssistAnalysisFrame"),
+        QStringLiteral("void MainWindow::enqueueSessionThumbnailLookAssist(")).endsWith(QStringLiteral(
+        "previewPicture( SESSION_ACTIVE_CLIP_ROW, thumbFrame, true ); "
+        "m_preGradedThumbnailClips.painted( reinterpret_cast<quintptr>( activeClip ) ); }")));
+    ASSERT_TRUE(codeBetween(window, QStringLiteral("auto countSessionProgress = "), QStringLiteral("auto emitClipReportFromSnap")).contains(
+        QStringLiteral("if( l || m_preGradedThumbnailClips.counts( reinterpret_cast<quintptr>( ci ) ) ) ++graded;")));
+    ASSERT_TRUE(codeBetween(window, QStringLiteral("void MainWindow::setDefaultLookAssistFlavor("), QStringLiteral("look_assist.default_flavor.set")).contains(
+        QStringLiteral("cancelAll(); m_preGradedThumbnailClips.countAgain(); for( ")));
 }
 
 // This row: the whole paste function, and that the copy it calls names neither the icon worker nor its queue function.

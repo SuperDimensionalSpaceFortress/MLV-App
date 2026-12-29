@@ -2,6 +2,7 @@
 #define LOOKASSISTLIFECYCLEPOLICY_H
 
 #include <QByteArray>
+#include <QSet>
 #include <QString>
 #include <chrono>
 #include <functional>
@@ -1044,15 +1045,21 @@ inline bool keepThumbnailResult( const Receipt &made, Receipt &current )
         && made.lookThumbnailSerial() == current.lookThumbnailSerial();
 }
 
-/*! True when a finished thumbnail job lets the smoke count its clip: Look Assist is on, or a grade landed since the job was made,
- *  even if it was cleared again. False when Look Assist is off and no grade landed since: the result is dropped and nothing newer
- *  took its place. */
-template<class Receipt>
-inline bool countThumbnailResult( const Receipt &made, Receipt &current )
+/*! Which clips have a graded session icon, and which of them the session smoke counts as done. Both places that paint a graded icon
+ *  say so. A dropped result counts its clip only when a graded icon is there already. No graded icon is painted over by a plain one. */
+class GradedThumbnailClips
 {
-    return current.lookAssistEnabled() || current.lookAssistGradeLanded()
-        || made.lookThumbnailSerial() != current.lookThumbnailSerial();
-}
+public:
+    void painted( quintptr clip ) { m_graded.insert( clip ); m_counted.insert( clip ); }
+    void dropped( quintptr clip ) { if( m_graded.contains( clip ) ) m_counted.insert( clip ); }
+    bool counts( quintptr clip ) const { return m_counted.contains( clip ); }
+    void countAgain( void ) { m_counted.clear(); }   // the default look changed: new jobs are queued, the old icons are still there
+    void clear( void ) { m_graded.clear(); m_counted.clear(); }
+
+private:
+    QSet<quintptr> m_graded;
+    QSet<quintptr> m_counted;
+};
 
 /*! RAII depth counter marking programmatic Look Assist / initialization slider
  *  updates so valueChanged slots do not mistake internal writes for user edits. */

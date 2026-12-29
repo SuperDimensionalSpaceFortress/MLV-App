@@ -26755,6 +26755,7 @@ void MainWindow::refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetRe
     if( !activeClip || activeClip->getReceipt() != targetReceipt ) return;
     const int thumbFrame = m_lastLookAssistAnalysisFrame >= 0 ? m_lastLookAssistAnalysisFrame : 0;
     previewPicture( SESSION_ACTIVE_CLIP_ROW, thumbFrame, true );
+    m_preGradedThumbnailClips.painted( reinterpret_cast<quintptr>( activeClip ) );
 }
 
 void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
@@ -26786,9 +26787,11 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                 }
                 if( !targetClip || !targetClip->getReceipt() || targetRow < 0 ) return;
                 ReceiptSettings *targetReceipt = targetClip->getReceipt();
-                if( look_assist_lifecycle::countThumbnailResult( result.gradedReceipt, *targetReceipt ) )
-                    m_preGradedThumbnailClips.insert( result.clipPtrKey );
-                if( !look_assist_lifecycle::keepThumbnailResult( result.gradedReceipt, *targetReceipt ) ) return;
+                if( !look_assist_lifecycle::keepThumbnailResult( result.gradedReceipt, *targetReceipt ) )
+                {
+                    m_preGradedThumbnailClips.dropped( result.clipPtrKey );
+                    return;
+                }
 
                 const double hStretch = ( result.hStretch > 0.0 ) ? result.hStretch : 1.0;
                 const double vStretch = ( result.vStretch > 0.0 ) ? result.vStretch : 1.0;
@@ -26799,6 +26802,7 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                     Qt::SmoothTransformation ) );
                 pic.setDevicePixelRatio( devicePixelRatio() );
                 m_pModel->setData( m_pModel->index( targetRow, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole );
+                m_preGradedThumbnailClips.painted( result.clipPtrKey );
                 if( ui->listViewSession && ui->listViewSession->viewport() ) ui->listViewSession->viewport()->update();
                 if( ui->tableViewSession && ui->tableViewSession->viewport() ) ui->tableViewSession->viewport()->update();
             } );
@@ -34234,7 +34238,7 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                     if( !ci || !ci->getReceipt() ) continue;
                     const bool l = ci->getReceipt()->lookAssistGradeLanded();
                     if( l ) ++landed;
-                    if( l || m_preGradedThumbnailClips.contains( reinterpret_cast<quintptr>( ci ) ) )
+                    if( l || m_preGradedThumbnailClips.counts( reinterpret_cast<quintptr>( ci ) ) )
                         ++graded;
                 }
                 if( outLanded ) *outLanded = landed;
@@ -43644,7 +43648,7 @@ void MainWindow::setDefaultLookAssistFlavor( const QString &rawFlavor )
     if( SESSION_CLIP_COUNT > 0 )
     {
         m_sessionThumbnailLookAssistWorker.cancelAll();
-        m_preGradedThumbnailClips.clear();
+        m_preGradedThumbnailClips.countAgain();
         for( int i = 0; i < SESSION_CLIP_COUNT; ++i )
         {
             enqueueSessionThumbnailLookAssist( GET_CLIP( i ) );
