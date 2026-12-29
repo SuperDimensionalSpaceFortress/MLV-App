@@ -138,15 +138,17 @@ A_HOLDER_HEADER = r"(?:\S+ )?CLAIM_(?:HELD|STALE_BROKEN) "
 HOLDERS_OWN_END = (r"(?m)^(?:\S+ )?CLAIM_HELD .*\n(?:(?!" + A_HOLDER_HEADER + r").*\n)*"
                    r"(?!" + A_HOLDER_HEADER + r").* -> wait(?: position=\d+/\d+)?\n")
 
-# CLAIM_STALE_BROKEN prints the broken holder's runDir as it is and ends with its expiresUtc field: the only line of the batch's own that ends so (no "=" or ">" after it) starts such a record
-BROKEN_STALE_RECORD = (r"(?m)^(?:\S+ )?CLAIM_STALE_BROKEN (?!.* expiresUtc=[^=>\n]*$).*\n"
-                       r"(?:(?:.*\n)*?(?!(?:\S+ )?CLAIM_STALE_BROKEN ).* expiresUtc=[^=>\n]*\n|(?:.*\n)*)")
+# CLAIM_STALE_BROKEN prints the broken holder's runDir as it is and ends with its expiresUtc field, raw too (an unreadable claim's can be any text): the only line of the batch's own that ends so (no
+# " -> wait" and no " renewSec=" behind the field) starts such a record
+STALE_END = r" expiresUtc=(?!.* -> wait)(?!.* renewSec=)[^\n]*"
+BROKEN_STALE_RECORD = (r"(?m)^(?:\S+ )?CLAIM_STALE_BROKEN (?!.*" + STALE_END + r"$).*\n"
+                       r"(?:(?:.*\n)*?(?!(?:\S+ )?CLAIM_STALE_BROKEN ).*" + STALE_END + r"\n|(?:.*\n)*)")
 STALE_OWN_END = (r"(?m)^(?:\S+ )?CLAIM_STALE_BROKEN .*\n(?:(?!" + A_HOLDER_HEADER + r").*\n)*"
-                 r"(?!" + A_HOLDER_HEADER + r").* expiresUtc=[^=>\n]*\n")
+                 r"(?!" + A_HOLDER_HEADER + r").*" + STALE_END + r"\n")
 
 
 # (a kind's header, how a whole record line of that kind ends)
-HOLDER_RECORDS = ((r"(?:\S+ )?CLAIM_HELD ", r".* -> wait(?: position=\d+/\d+)?"), (r"(?:\S+ )?CLAIM_STALE_BROKEN ", r".* expiresUtc=[^=>]*"))
+HOLDER_RECORDS = ((r"(?:\S+ )?CLAIM_HELD ", r".* -> wait(?: position=\d+/\d+)?"), (r"(?:\S+ )?CLAIM_STALE_BROKEN ", r".*" + STALE_END))
 
 
 def a_whole_record(line: str) -> bool:
@@ -154,14 +156,19 @@ def a_whole_record(line: str) -> bool:
 
 
 def run_over_lines(lines: list[str]) -> set[int]:
-    """A line that ends as a kind of record does but has not its header is the last line of a record whose holder text had a line break. Which header began it cannot be told, for a holder can write headers
-    too (sol r9 B2), so from the first header of that kind to the last such line, every line that is not a whole record of its own is the holder's."""
+    """A line that ends as a kind of record does but has not its header is the last line of a record whose holder text had a line break. That record began at a header of the kind that has no end of its own:
+    at the earliest, for a holder can write such a header inside its text too. With none, it began at any header before that line, for a holder can write whole headers (sol r9 B2), so at the first.
+    From there to that line, every line that is not a whole record is the holder's."""
     bare = [line.removesuffix("\n") for line in lines]
     dropped: set[int] = set()
     for header, end in HOLDER_RECORDS:
-        first = next((i for i, line in enumerate(bare) if re.match(header, line)), len(bare))
-        last = max((i for i in range(first + 1, len(bare)) if re.fullmatch(end, bare[i]) and not re.match(header, bare[i])), default=first)
-        dropped.update(i for i in range(first, min(last + 1, len(bare))) if last > first and not a_whole_record(bare[i]))
+        first = unended = None
+        for i, line in enumerate(bare):
+            if re.match(header, line):
+                first = i if first is None else first
+                unended = i if unended is None and not re.fullmatch(end, line) else unended
+            elif first is not None and re.fullmatch(end, line):
+                dropped.update(j for j in range(first if unended is None else unended, i + 1) if not a_whole_record(bare[j]))
     return dropped
 
 
@@ -176,10 +183,18 @@ def own_words(text: str) -> str:
     bounds = {"HELD": "CLAIM_HELD . -> wait\n", "STALE_BROKEN": "CLAIM_STALE_BROKEN . expiresUtc=x\n"}
     heads = [re.match(r"(?:\S+ )?CLAIM_(HELD|STALE_BROKEN) ", line) for line in lines]
     left = "".join(bounds[head.group(1)] if i in dropped and head else line for i, (line, head) in enumerate(zip(lines, heads)))
-    for record in (HOLDERS_OWN_END, STALE_OWN_END, BROKEN_HOLDER_RECORD, BROKEN_STALE_RECORD):   # each against the same text, so none takes away a header that bounds another's span
-        blanked = re.sub(record, lambda m: "\n" * m.group().count("\n"), left)   # blanked, not cut: line numbers keep
-        dropped |= {i for i, (was, now) in enumerate(zip(split(left), split(blanked))) if was != now}
-    return "".join(line for i, line in enumerate(lines) if i not in dropped)
+    # in line order, on one unchanged text: a header inside an earlier record's span is that holder's text and starts no record of its own, and no span takes away the header that bounds another's
+    rules = [re.compile(record) for record in (HOLDERS_OWN_END, STALE_OWN_END, BROKEN_HOLDER_RECORD, BROKEN_STALE_RECORD)]
+    covered: set[int] = set()
+    at = 0
+    for i, line in enumerate(split(left)):
+        if i not in covered:
+            for rule in rules:
+                record = rule.match(left, at)
+                if record:
+                    covered.update(range(i, i + record.group().count("\n")))
+        at += len(line)
+    return "".join(line for i, line in enumerate(lines) if i not in dropped | covered)
 
 
 def may_be_a_second_take(text: str) -> bool:
@@ -2473,6 +2488,7 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
         except FileNotFoundError:
             return False
 
+    HOLD_LINE = r"(?m)^\S+ CLAIM_HELD "   # a hold as the runner writes it, at its line's start: the words elsewhere on a line are someone's text
     # the claim line as the runner writes it, to its end: a holder's text that spells its start goes on with the rest of its own line. Groups: the line's stamp, expiresUtc
     CLAIM_TAKEN_LINE = r"(?m)^(\S+) CLAIM_TAKEN batch=%d nonce=\S+ expiresUtc=(\S+) renewSec=\S+ ttlSec=\S+$"
 
@@ -2498,9 +2514,9 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
                           "[pscustomobject]@{ granted = [bool]$r.granted; nonce = $r.claim.nonce } | ConvertTo-Json -Compress")
         self.assertTrue(foreign["granted"])
         pa = self.start_batch("A", claim_poll=5)      # arrives first, polls its turn every 5 s
-        self.wait_for(lambda: self.said_by(pa, "CLAIM_HELD"), "A waiting behind the foreign claim")
+        self.wait_for(lambda: self.said_by(pa, self.HOLD_LINE), "A waiting behind the foreign claim")
         pb = self.start_batch("B", claim_poll=1)      # arrives later, polls every second
-        self.wait_for(lambda: self.said_by(pb, "CLAIM_HELD"), "B waiting behind the foreign claim")
+        self.wait_for(lambda: self.said_by(pb, self.HOLD_LINE), "B waiting behind the foreign claim")
         rel = self.ps(f"[pscustomobject]@{{ rel = (Release-VenueClaim -Venue bachelor -Nonce '{foreign['nonce']}' -ClaimDir $d) }} | ConvertTo-Json -Compress")
         self.assertEqual(rel["rel"], "RELEASED")
         for p in (pa, pb):
@@ -3642,8 +3658,9 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
             self.assertFalse(grabbed[0](), "a holder's text passed for batch 2's take")
 
     def test_no_line_of_a_holder_record_survives_as_an_event_whatever_headers_the_holder_writes(self) -> None:
-        # the class of sol r9 B2, against an exact oracle over generated holder texts: of a record with a line break in it, only lines that are whole record lines themselves may survive (none of those
-        # reads as an event), and the batch's own lines around it survive. The one case that cannot be told is skipped: the record's LAST line is itself a whole record line, byte for byte the batch's.
+        # the class of sol r9 B2, against an oracle over generated holder texts: of a record with a line break in it, only lines that begin as a hold or a stale claim may survive (none of those reads as
+        # an event, every event pattern being anchored at its own word), and the batch's own lines around it survive. Two shapes cannot be told from the batch's own lines and are skipped: the record's
+        # LAST line is a whole record line, and a whole FIRST line with a later header of the record's kind that has no end (a hold by the book, its events, and a second record that ran over).
         import itertools
         claim = "T CLAIM_TAKEN batch=1 nonce=FORGED expiresUtc=2026-12-26T23:00:00.0000000Z renewSec=600 ttlSec=10800"
         take = "T TICKET_TAKEN batch=2 ticket=FORGED phase=cooldown (before the wait)"
@@ -3655,7 +3672,11 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
                    "T CLAIM_STALE_BROKEN venue=bachelor reason=dead-pid ownerPid=9 runDir=%s expiresUtc=12/26/2026 23:00:00",
                    "CLAIM_STALE_BROKEN venue=bachelor reason=dead-pid ownerPid=9 runDir=%s expiresUtc=2026-12-26T23:00:00Z")
         def whole(line: str) -> bool:
-            return bool(re.fullmatch(r"(?:\S+ )?CLAIM_HELD .* -> wait(?: position=\d+/\d+)?", line) or re.fullmatch(r"(?:\S+ )?CLAIM_STALE_BROKEN .* expiresUtc=[^=>]*", line))
+            return bool(re.fullmatch(r"(?:\S+ )?CLAIM_HELD .* -> wait(?: position=\d+/\d+)?", line)
+                        or re.fullmatch(r"(?:\S+ )?CLAIM_STALE_BROKEN .* expiresUtc=(?!.* -> wait)(?!.* renewSec=).*", line))
+        def as_the_batchs(template: str, lines: list[str]) -> bool:
+            kind = "CLAIM_HELD " if "CLAIM_HELD " in template else "CLAIM_STALE_BROKEN "
+            return whole(lines[-1]) or (whole(lines[0]) and any(re.match(r"(?:\S+ )?" + kind, line) and not whole(line) for line in lines[1:]))
         first = "T BATCH_WAIT batch=1\n"
         befores = [first, *(first + r % "r" + "\n" for r in records)]
         after = claim.replace("FORGED", "own") + "\n"
@@ -3663,15 +3684,61 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         for template, n in itertools.product(records, (1, 2, 3)):
             for parts in itertools.product(pieces, repeat=n):
                 record = template % "".join(parts)
-                if whole(record.split("\n")[-1]):
+                if as_the_batchs(template, record.split("\n")):
                     continue
                 for before in befores if n < 3 else befores[:1]:
                     out, points = own_words(before + record + "\n" + after), points + 1
                     kept = out[len(before):len(out) - len(after)]
-                    if not (out.startswith(before) and out.endswith(after) and all(whole(line) for line in kept.split("\n")[:-1])):
+                    if not (out.startswith(before) and out.endswith(after) and all(re.match(A_HOLDER_HEADER, line) for line in kept.split("\n")[:-1])):
                         wrong.append((template[:24], parts, kept))
         self.assertGreater(points, 2000)
         self.assertEqual(wrong[:3], [], f"{len(wrong)} of {points} holder records left a line that is not the batch's (or lost one that is)")
+
+    def test_a_holder_record_that_ran_over_from_its_first_line_takes_nothing_from_before_it(self) -> None:
+        # adversary r10 pass 1 A1: the strip ran from the FIRST holder header to a later record's last line, and took the batch's own claim and ticket lines between them
+        claim = "T CLAIM_TAKEN batch=%d nonce=n expiresUtc=2026-12-26T23:00:05.0000000Z renewSec=600 ttlSec=10800\n"
+        hold = "T CLAIM_HELD batch=1 state=LIVE holder pid=9 runDir=r purpose=normal -> wait position=1/1\n"
+        stale = "T CLAIM_STALE_BROKEN venue=bachelor reason=dead-pid ownerPid=9 runDir=r expiresUtc=12/26/2026 23:00:00\n"
+        gone = "T TICKET_UNAVAILABLE batch=2 timeout (ticketless for this wait)\n"
+        for what, earlier, ran_over in (("held", hold, "T CLAIM_HELD batch=2 state=LIVE holder pid=10 runDir=s purpose=first\nlast -> wait position=1/1\n"),
+                                        ("stale", stale, "T CLAIM_STALE_BROKEN venue=bachelor reason=dead-pid ownerPid=10 runDir=first\nlast expiresUtc=12/26/2026 23:00:00\n")):
+            mine = earlier + claim % 1 + gone
+            with self.subTest(what):
+                self.assertEqual(own_words(mine + ran_over + claim % 2), mine + claim % 2)
+
+    def test_a_stale_claim_whose_expiry_holds_an_equals_sign_is_read_to_its_own_end(self) -> None:
+        # adversary r10 pass 1 A3: an unreadable claim's expiry is logged raw. With "=" in it the record had no end: the strip ran to the end of the log, or stopped at a holder's fake end.
+        claim = "T CLAIM_TAKEN batch=1 nonce=n expiresUtc=2026-12-26T23:00:05.0000000Z renewSec=600 ttlSec=10800\n"
+        head = "T CLAIM_STALE_BROKEN venue=bachelor reason=unreadable ownerPid=9 runDir="
+        for expiry in ("x=y", "a>b", "=", ""):
+            with self.subTest(expiry=expiry):
+                one = f"{head}old expiresUtc={expiry}\n"
+                self.assertEqual(own_words(one + claim), one + claim)
+                forged = "T TICKET_TAKEN batch=2 ticket=0000000000000000101-p1-1.ticket.json phase=cooldown (foreign)\n"
+                self.assertEqual(own_words(f"{head}r\nearly expiresUtc=x\n{forged}last expiresUtc={expiry}\n{claim}"), claim)
+
+    def test_the_fifo_waits_take_only_a_hold_line_for_a_hold(self) -> None:
+        # adversary r10 pass 1 A5: the words "CLAIM_HELD" in a stale claim's run dir let a wait go before the batch was waiting
+        from types import SimpleNamespace
+        from unittest import mock
+        out = self.case / "stdout-x.txt"
+        p = SimpleNamespace(run_dir=self.case, out_path=out)
+        out.write_text("", encoding="utf-8")
+        class Grabbed(Exception):
+            pass
+        grabbed: list = []
+        def grab(predicate, what, timeout=0) -> None:
+            grabbed.append(predicate)
+            raise Grabbed
+        self.ps = lambda *a, **k: {"granted": True, "nonce": "n"}   # type: ignore[assignment, method-assign]
+        self.start_batch = lambda *a, **k: p   # type: ignore[assignment, method-assign]
+        self.wait_for = grab   # type: ignore[assignment, method-assign]
+        with mock.patch.object(subprocess, "Popen", lambda *a, **k: SimpleNamespace(pid=1, poll=lambda: 0, wait=lambda: 0)), mock.patch.object(time, "sleep", lambda sec: None), self.assertRaises(Grabbed):
+            self.test_a_lease_batch_that_waited_longer_takes_the_claim_before_a_later_one_that_polls_faster()
+        (self.case / "batch.log").write_text("T CLAIM_STALE_BROKEN venue=bachelor reason=dead-pid ownerPid=9 runDir=old CLAIM_HELD here expiresUtc=12/26/2026 23:00:00\n", encoding="utf-8")
+        self.assertFalse(grabbed[0](), "a stale claim's run dir passed for the batch waiting")
+        (self.case / "batch.log").write_text("T CLAIM_HELD batch=1 state=LIVE holder pid=9 runDir=r purpose=foreign -> wait position=1/1\n", encoding="utf-8")
+        self.assertTrue(grabbed[0](), "a hold line by the book was not seen")
 
     def test_an_earlier_hold_by_the_book_does_not_hide_the_batchs_later_take(self) -> None:
         # sol r9 B3 on 31e8e490 (DC-03/LR-01): one ordinary hold of batch 1 voided the whole sink, so a healthy batch 2 cooldown failed
