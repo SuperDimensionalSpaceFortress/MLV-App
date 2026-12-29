@@ -274,7 +274,12 @@ class VenueClaimFifoTests(unittest.TestCase):
 
     def log_has(self, run_dir: Path, needle: str) -> bool:
         f = run_dir / "chain.log"
-        return f.exists() and needle in whole_records(read_past_a_hold(lambda: read_log(f)))
+        try:   # no file check first: a slow one would spend a wait's deadline and get the open behind it refused
+            return needle in whole_records(read_past_a_hold(lambda: read_log(f)))
+        except FileNotFoundError:
+            if f.exists():
+                raise
+            return False
 
     def chain_log(self, run_dir: Path) -> list[str]:
         return whole_records(read_past_a_hold(lambda: read_log(run_dir / "chain.log"))).splitlines()
@@ -284,7 +289,7 @@ class VenueClaimFifoTests(unittest.TestCase):
             return []
         # a leg may be half-way through its append: only a line that has its "\n" is read (the bytes are decoded as they are, so a lone "\r" is not taken for one)
         whole = self.leg_log.read_bytes().decode("utf-8", errors="replace").split("\n")[:-1]
-        return [f[2] for f in (l.split() for l in whole) if len(f) > 2 and f[0] == "START"]
+        return [f[2] for f in (l.split() for l in whole if l.startswith("START ")) if len(f) > 2]   # at column zero, as the fake leg writes it
 
     # ---------------------------------------------------------------- (a) first come, first served
     A_FIRST = """
@@ -888,11 +893,16 @@ exit $LASTEXITCODE
         """True when the gate logged the busy read within timeout seconds; it stops waiting once the gate process has ended."""
         seen: list = []
         def poll() -> bool:
-            if p.poll() is not None:   # asked first (adversary A4 on 07dd3074): a held log must not keep a dead gate waited for
-                return True
-            if log.exists() and "queued=1 running=0" in whole_records(read_past_a_hold(lambda: read_log(log))):   # which begins no read once the bound is spent
-                seen.append(1)
-            return bool(seen)
+            # the open is the poll's first act: work done before it can spend the bound, and the read refused then had a line published in time (sol r8 B1: a slow exists())
+            try:
+                if "queued=1 running=0" in whole_records(read_past_a_hold(lambda: read_log(log))):   # which begins no read once the bound is spent
+                    seen.append(1)
+            except FileNotFoundError:
+                pass   # no log yet
+            except PermissionError as exc:
+                if not a_hold(exc):
+                    raise
+            return bool(seen) or p.poll() is not None   # asked after every open, a refused one too (adversary A4 on 07dd3074): a held log must not keep a dead gate waited for
         wait_until(poll, timeout, every=0.1)
         return bool(seen)   # a check begun within the bound counts, at 100 ms apart: the observation window of the loop this replaced
 
@@ -2377,7 +2387,12 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
     @staticmethod
     def batch_log(p: subprocess.Popen) -> str:
         f = Path(p.run_dir) / "batch.log"   # type: ignore[attr-defined]
-        return read_past_a_hold(lambda: read_log(f)) if f.exists() else ""
+        try:   # no file check first, as in log_has; a log that is not there reads as "", one that is there and fails the open as gone is raised
+            return read_past_a_hold(lambda: read_log(f))
+        except FileNotFoundError:
+            if f.exists():
+                raise
+            return ""
 
     # THE BATCH SAYS A LINE IN TWO PLACES: it appends to batch.log and writes to stdout, and a best-effort line (LogBest) whose append is refused (a sharing violation) is on stdout only.
     # So a check that an event HAPPENED asks both. A check that nothing was WRITTEN into -RunDir asks batch_log alone.
@@ -2496,6 +2511,7 @@ $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B
         self.assertEqual((r["b1"], r["b1Granted"]), ("TAKEN", True), "a cooldown ticket, however spelled, never blocks a ready waiter behind it")
 
     COOLDOWN_TICKET_TAKEN = r"(?m)^\S+ TICKET_TAKEN batch=2 ticket=(\S+) phase=cooldown "   # the event, after its stamp: a run dir printed on another line can spell the same words
+    ANY_TICKET_TAKEN = r"(?m)^\S+ (TICKET_TAKEN batch=2 .*)$"   # a take in any phase, its words without the stamp
 
     def wait_for_cooldown_ticket(self, p: subprocess.Popen) -> None:
         # BATCH_WAIT is logged BEFORE the ticket is taken (the ticket call is a bounded read on its own thread), so wait for the TICKET_TAKEN line: the ticket file exists once it is logged
@@ -2599,24 +2615,42 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
                          ("cooldown", p.pid, whole(p.run_dir), f"Invoke-VenueLeaseBatch {Path(p.run_dir).name} batch 2"), "the ticket's body is not the batch's own cooldown ticket (phase, ownerPid, run dir, purpose)")
 
     def taken_ticket_name(self, p: subprocess.Popen) -> str:
-        end = time.monotonic() + TICKET_READ_LIMIT_SEC
+        end = time.monotonic() + TICKET_READ_LIMIT_SEC   # ONE deadline for every re-read, of either sink
+        sinks: list | None = None   # the last round in which both sinks were read
+        refused, guard = None, None   # guard None: the first open of each sink is owed, whatever the clock says
         while True:
-            log = self.batch_log(p)   # one read of each sink: the message quotes what was searched
-            self.assertTrue(log, "batch.log is gone or empty: a retake cannot be ruled out without it")
-            try:   # both sinks, or the check fails: a retake whose append to batch.log was refused is on stdout only
-                sinks = [log] if getattr(p, "out_path", None) is None else [log, self.capture(p)]
-            except FileNotFoundError:
-                self.fail(f"the batch's stdout capture is gone, so a retake logged to stdout only cannot be ruled out: {p.out_path}")
-            said = "\n".join(sinks)
-            unfinished = any(may_be_a_second_take(s) for s in sinks)
+            try:   # one open of each sink a round, the next round is the retry: no sink has a retry budget of its own
+                with read_once(guard):
+                    log = self.batch_log(p)   # one read of each sink: the message quotes what was searched
+                    self.assertTrue(log, "batch.log is gone or empty: a retake cannot be ruled out without it")
+                    try:   # both sinks, or the check fails: a retake whose append to batch.log was refused is on stdout only
+                        read = [log] if getattr(p, "out_path", None) is None else [log, self.capture(p)]
+                    except FileNotFoundError:
+                        self.fail(f"the batch's stdout capture is gone, so a retake logged to stdout only cannot be ruled out: {p.out_path}")
+            except PermissionError as exc:
+                if not a_hold(exc):
+                    raise
+                refused = refused or exc
+            else:
+                if guard is None or time.monotonic() <= end:   # a re-read that answers past the deadline is not taken (as wait_until refuses a late hit)
+                    sinks = read
             # stdout runs a moment behind batch.log: beside a whole take, a line that could be a second one is read again until it is finished
-            if not (unfinished and any(re.search(self.COOLDOWN_TICKET_TAKEN, whole_records(s)) for s in sinks)) or time.monotonic() >= end:
+            if sinks is not None and not (any(may_be_a_second_take(s) for s in sinks) and any(re.search(self.COOLDOWN_TICKET_TAKEN, whole_records(s)) for s in sinks)):
                 break
-            time.sleep(0.05)
+            if time.monotonic() >= end:
+                break
+            time.sleep(max(0.0, min(0.05, end - time.monotonic())))
+            guard = end
+        if sinks is None:
+            raise refused
+        said = "\n".join(sinks)
+        unfinished = any(may_be_a_second_take(s) for s in sinks)
         found = [re.findall(self.COOLDOWN_TICKET_TAKEN, s) for s in sinks]   # as read: a second take rules the name out even half-written
         names = sorted({n for f in found for n in f})
         there = any(re.search(self.COOLDOWN_TICKET_TAKEN, whole_records(s)) for s in sinks)   # the name itself needs a whole record
-        self.assertTrue(there and len(names) == 1 and max(map(len, found)) == 1, f"the log names no one ticket taken for batch 2's cooldown\n{said}")
+        # a second take is one in ANY phase (sol r8 B3: phase=waiting passed): one line at most in each sink, and every whole one in either sink the same words after its stamp
+        twice = max(len(re.findall(self.ANY_TICKET_TAKEN, s)) for s in sinks) > 1 or len({t for s in sinks for t in re.findall(self.ANY_TICKET_TAKEN, whole_records(s))}) > 1
+        self.assertTrue(there and len(names) == 1 and not twice, f"the log names no one ticket taken for batch 2's cooldown\n{said}")
         self.assertNotRegex(said, ANOTHER_HOLDERS_TEXT, "the log prints another holder's text, so no ticket is read from it")
         self.assertNotRegex(said, r"(?m)^\S+ TICKET_RETAKEN batch=2 ", "batch 2's ticket was taken anew: the one there now is not the one it took for its cooldown")
         self.assertFalse(unfinished, f"a line that may be a second take of batch 2's ticket is still half-written\n{said}")
@@ -3404,18 +3438,17 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         with self.subTest("A1 beside the batch's own claim"):
             batch.write_text(claim % ("own", 5), encoding="utf-8")
             self.assertEqual(self.claim_taken_utc(p), datetime(2026, 12, 26, 23, 0, 5, tzinfo=timezone.utc))
-        with self.subTest("A2"):
+        with self.subTest("A2"):   # the open is now the poll's first act (sol r8 B1), so what can spend the bound inside a poll is the process check behind it
             now, begun = [0.0], []
             class Log:
-                def exists(self) -> bool:
-                    now[0] = 9.01
-                    return True
                 def read_text(self, **kwargs: object) -> str:
                     begun.append(now[0])
-                    return "GATE quiet-probe bachelor queued=1 running=0 \n"
+                    return ""
+            def ask() -> None:
+                now[0] = 9.01
             with mock.patch.object(time, "monotonic", lambda: now[0]), mock.patch.object(time, "sleep", lambda sec: now.__setitem__(0, now[0] + sec)):
-                self.assertFalse(VenueClaimFifoTests.saw_busy_read(SimpleNamespace(poll=lambda: None), Log(), 9))   # type: ignore[arg-type]
-            self.assertEqual(begun, [], "a read began after the bound")
+                self.assertFalse(VenueClaimFifoTests.saw_busy_read(SimpleNamespace(poll=ask), Log(), 9))   # type: ignore[arg-type]
+            self.assertEqual(begun, [0.0], "a read began after the bound")
         take = "T TICKET_TAKEN batch=2 ticket=0000000000000000101-p1-1.ticket.json phase=cooldown (before the wait)\n"
         out.write_text(take, encoding="utf-8")
         for line in ("T TICKET_RETAKEN batch=2 ticket=0000000000000000101-p1-1.ticket.json phase=cooldown (retaken)", take.rstrip("\n")):
@@ -3427,6 +3460,186 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
             batch.write_bytes((take + "T TICKET_").encode("utf-8"))
             with mock.patch.object(time, "sleep", lambda sec: batch.write_bytes((take + "T TICKET_KEPT batch=2\n").encode("utf-8"))):
                 self.assertEqual(self.taken_ticket_name(p), "0000000000000000101-p1-1.ticket.json")
+
+    def test_a_busy_line_published_in_time_is_seen_however_long_a_file_check_takes(self) -> None:
+        # sol r8 B1 on 653d2015 (TB-01): a slow exists() spent the bound, so the read behind it was refused and a busy line published long before was lost. Nothing may stand between the deadline sample and
+        # the open. Swept: bound, publish time, read time, sleep lateness, file-check time (from the start or only on the last check) and process-check time.
+        from types import SimpleNamespace
+        from unittest import mock
+        now, times, begun = [0], {}, []
+        def clock() -> float:
+            return now[0] / 1000
+        def sleep(sec: float) -> None:
+            now[0] += round(sec * 1000) + times["late"]
+        class Log:
+            def exists(self) -> bool:
+                if now[0] >= times["slow_from"]:
+                    now[0] += times["exists"]
+                return True
+            def read_text(self, **kwargs: object) -> str:
+                begun.append(now[0])
+                there = now[0] >= times["shows"]
+                now[0] += times["read"]
+                return "GATE quiet-probe bachelor queued=1 running=0 \n" if there else ""
+        def ask() -> None:
+            now[0] += times["poll"]
+            return None
+        p, log = SimpleNamespace(poll=ask), Log()
+        def the_loop_with_free_checks(bound: int) -> bool:
+            at = 0
+            while at < bound:
+                if at >= times["shows"]:
+                    return True
+                at += times["read"] + 100 + times["late"]
+            return False
+        wrong, points = [], 0
+        with mock.patch.object(time, "monotonic", clock), mock.patch.object(time, "sleep", sleep):
+            for bound in (9, 10):   # the two callers' bounds
+                edge = bound * 1000
+                for shows in sorted({*range(0, edge + 301, 100), *range(edge - 400, edge + 201, 10)}):
+                    for read_ms, late_ms in ((r, s) for r in (0, 10, 90, 150, 500) for s in (0, 15)):
+                        for exists_ms, slow_from, poll_ms in ((0, 0, 0), (110, 0, 0), (2000, 0, 0), (110, edge - 110, 0), (0, 0, 150), (110, edge - 110, 2000)):
+                            times.update(shows=shows, read=read_ms, late=late_ms, exists=exists_ms, slow_from=slow_from, poll=poll_ms)
+                            now[0], points = 0, points + 1
+                            begun.clear()
+                            seen = VenueClaimFifoTests.saw_busy_read(p, log, bound)   # type: ignore[arg-type]
+                            point = (bound, shows, read_ms, late_ms, exists_ms, slow_from, poll_ms)
+                            late_read = any(s >= edge for s in begun)
+                            owed = (poll_ms == 0 and the_loop_with_free_checks(edge)) or shows + read_ms + poll_ms + 100 + late_ms <= edge
+                            if late_read or (owed and not seen) or (seen and shows >= edge):
+                                wrong.append((point, seen, begun[-2:]))
+        self.assertGreater(points, 18000)
+        self.assertEqual(wrong[:5], [], f"{len(wrong)} of {points} points (bound s, shows, read, late, exists, slow from, poll ms) lost a line published in time or read past the bound")
+        with self.subTest("sol's literal row"), mock.patch.object(time, "monotonic", clock), mock.patch.object(time, "sleep", sleep):
+            now[0] = 0
+            times.update(shows=8850, read=0, late=0, exists=110, slow_from=8900, poll=0)
+            self.assertTrue(VenueClaimFifoTests.saw_busy_read(p, log, 9))   # type: ignore[arg-type]
+
+    def test_a_gate_log_that_is_not_there_yet_is_not_yet_and_a_dead_gate_is_not_waited_for(self) -> None:
+        # the read is the poll's first act (no file check before it): a missing log reads as "not yet", and the process is asked after every open, a refused one too (adversary A4 on 07dd3074)
+        from types import SimpleNamespace
+        from unittest import mock
+        missing = self.case / "no-gate.log"
+        for what, patched in (("missing", None), ("held", PermissionError(13, "held"))):
+            now, asked = [0.0], []
+            def ask() -> int:
+                asked.append(1)
+                return 3
+            def read(path: Path, *args: object, **kwargs: object) -> str:
+                raise patched or FileNotFoundError(2, "gone")
+            with self.subTest(what), mock.patch.object(Path, "read_text", read), mock.patch.object(time, "monotonic", lambda: now[0]), mock.patch.object(time, "sleep", lambda sec: now.__setitem__(0, now[0] + sec)):
+                self.assertFalse(VenueClaimFifoTests.saw_busy_read(SimpleNamespace(poll=ask), missing, 9))   # type: ignore[arg-type]
+                self.assertEqual((len(asked), now[0]), (1, 0.0))
+
+    def test_a_live_log_is_opened_with_no_file_check_before_it_and_a_missing_one_still_reads_as_nothing(self) -> None:
+        # the same shape in the other two readers a wait polls: exists() stood between the wait's deadline sample and the open, so a slow one got the read behind it refused
+        from types import SimpleNamespace
+        from unittest import mock
+        p, real = SimpleNamespace(run_dir=self.case), Path.exists
+        readers = (("batch.log", lambda: self.batch_log(p), "T X\n", ""), ("chain.log", lambda: VenueClaimFifoTests.log_has(None, self.case, "T X"), True, False))
+        for name, read, there, absent in readers:
+            f = self.case / name
+            with self.subTest(name, case="missing"):
+                self.assertEqual(read(), absent)
+            f.write_text("T X\n", encoding="utf-8")
+            now = [0.0]
+            def slow_exists(path: Path) -> bool:
+                if path.name == name:
+                    now[0] = 2.0
+                return real(path)
+            with self.subTest(name, case="slow file check"), mock.patch.object(Path, "exists", slow_exists), mock.patch.object(time, "monotonic", lambda: now[0]), read_once(1.0):
+                self.assertEqual(read(), there)
+
+    def test_the_ticket_name_lookup_opens_nothing_again_past_its_one_deadline(self) -> None:
+        # sol r8 B2 on 653d2015 (TB-01): each re-read of a half-written line began after the lookup's deadline and gave each sink a retry budget of its own, so a verdict came 10 s late.
+        # Swept on a fake clock in whole ms: the limit, when the half-written line is finished, two holds on each sink, the read time and the sleep lateness.
+        import functools
+        from types import SimpleNamespace
+        from unittest import mock
+        limited, now, times, starts = read_past_a_hold, [0], {}, []
+        name, out = "0000000000000000101-p1-1.ticket.json", self.case / "stdout-x.txt"
+        take = f"T TICKET_TAKEN batch=2 ticket={name} phase=cooldown (before the wait)\n"
+        for f in (self.case / "batch.log", out):
+            f.write_text("", encoding="utf-8")
+        p = SimpleNamespace(run_dir=self.case, out_path=out)
+        def read(path: Path, *args: object, **kwargs: object) -> str:
+            sink, at = ("capture" if path.name == out.name else "log"), now[0]
+            starts.append((sink, at))
+            self.assertLess(len(starts), 2000, "the lookup never ended")
+            now[0] += times["read"]
+            held_from, held_to = times[sink]
+            if held_from <= at < held_to:
+                raise PermissionError(13, "held")
+            return take + ("T TICKET_KEPT batch=2\n" if at >= times["done"] else "T TICKET_")
+        def clock() -> float:
+            return now[0] / 1000
+        def sleep(sec: float) -> None:
+            now[0] += round(sec * 1000) + times["late"]
+        def look(limit: int) -> object:
+            now[0] = 0
+            starts.clear()
+            try:
+                return self.taken_ticket_name(p)
+            except (AssertionError, PermissionError) as exc:
+                return exc
+        points, wrong = 0, []
+        with mock.patch.object(Path, "read_text", read), mock.patch.object(time, "monotonic", clock), mock.patch.object(time, "sleep", sleep):
+            for limit in (0, 200, 5000):
+                budget = {"TICKET_READ_LIMIT_SEC": limit / 1000, "read_past_a_hold": functools.partial(limited, limit_sec=limit / 1000, clock=clock, sleep=sleep)}
+                around = sorted({0, 1, 49, 50, 51, *(max(0, limit + d) for d in (-60, -10, -1, 0, 1, 40, 60)), 10**9})
+                holds = [(0, 0), (0, 60), (0, max(0, limit - 10)), (0, limit + 60), (0, 10**9), (limit, 2 * limit), (max(0, limit - 10), 3 * limit), (1, 10**9)]
+                with mock.patch.dict(globals(), budget):
+                    for done, log_held, capture_held in ((d, a, b) for d in around for a in holds for b in holds):
+                        for read_ms, late_ms in ((r, s) for r in (0, 10, 750) for s in (0, 40, 2000)):
+                            times.update(done=done, log=log_held, capture=capture_held, read=read_ms, late=late_ms)
+                            got, points = look(limit), points + 1
+                            again = [at for _, at in starts[2:]]
+                            free = log_held == (0, 0) and capture_held == (0, 0)
+                            bad = (any(at >= limit for at in again)   # nothing is opened again once the deadline is spent
+                                   or (got == name and now[0] > max(limit, 2 * read_ms))   # no late success
+                                   or now[0] > max(limit, 2 * read_ms) + 2 * read_ms + late_ms   # one round in flight at most
+                                   or (got == name and done >= 10**9)
+                                   or (free and done + 4 * read_ms + 50 + late_ms <= limit and got != name))
+                            if bad:
+                                wrong.append((limit, done, log_held, capture_held, read_ms, late_ms, got if got == name else type(got).__name__, now[0], starts[-3:]))
+        self.assertGreater(points, 10000)
+        self.assertEqual(wrong[:3], [], f"{len(wrong)} of {points} points (limit, finished at, log held, capture held, read, late ms, result, end, last opens)")
+
+    def test_a_second_take_of_batch_2_in_any_phase_and_either_sink_rules_the_name_out(self) -> None:
+        # sol r8 B3 on 653d2015: the lookup counted cooldown takes only, so a finished log with a second, differently named take logged phase=waiting passed. Checked against an exact oracle over
+        # generated sinks: a name is given iff the takes logged for batch 2, whatever their phase, are exactly one and it is a cooldown take (it is the lookup that says which name), and no sink has it twice.
+        import itertools
+        from types import SimpleNamespace
+        first, other = "0000000000000000101-p1-1.ticket.json", "0000000000000000102-p1-1.ticket.json"
+        out = self.case / "stdout-x.txt"
+        p = SimpleNamespace(run_dir=self.case, out_path=out, returncode=0, wait=lambda timeout=None: 0)
+        takes = [(name, phase) for name in (first, other) for phase in ("cooldown", "waiting", "probing", "supplementary")]
+        own = (first, "cooldown")
+        def line(stamp: str, take: tuple) -> str:
+            return f"{stamp} TICKET_TAKEN batch=2 ticket={take[0]} phase={take[1]} position=1/1\n"
+        sinks = [(), *((t,) for t in takes), *((own, t) for t in takes), *((t, own) for t in takes[1:])]
+        points, wrong = 0, []
+        for in_log, in_capture in itertools.product(sinks, sinks):
+            (self.case / "batch.log").write_text("T BATCH_WAIT batch=2\n" + "".join(line("T1", t) for t in in_log), encoding="utf-8")
+            out.write_text("".join(line("T2", t) for t in in_capture), encoding="utf-8")
+            logged = {*in_log, *in_capture}
+            want = len(logged) == 1 and next(iter(logged))[1] == "cooldown" and len(in_log) < 2 and len(in_capture) < 2
+            try:
+                self.assert_the_finished_run_took_no_ticket_anew(p)
+                got = True
+            except AssertionError:
+                got = False
+            points += 1
+            if got != want:
+                wrong.append((in_log, in_capture, got))
+        self.assertGreater(points, 500)
+        self.assertEqual(wrong[:3], [], f"{len(wrong)} of {points} sink pairs judged wrong (log takes, capture takes, accepted)")
+
+    def test_a_leg_start_is_read_at_column_zero_only(self) -> None:
+        # sol r8 hardening: the fixture writes START at column zero; a line that merely contains the word after a space is not a leg start
+        self.leg_log = self.case / "leg-calls.log"
+        self.leg_log.write_bytes(b" START 639000000000000001 fx-a.json 11\r\nSTART 639000000000000002 fx-b.json 12\r\n")
+        self.assertEqual(VenueClaimFifoTests.leg_starts(self), ["fx-b.json"])   # type: ignore[arg-type]
 
     def test_a_take_whose_log_append_was_refused_is_seen_on_stdout(self) -> None:
         # sol r5 B1's input on a real batch: a copy of the runner refuses the batch.log append of batch 2's take and nothing else, so the line is on the stdout capture only
