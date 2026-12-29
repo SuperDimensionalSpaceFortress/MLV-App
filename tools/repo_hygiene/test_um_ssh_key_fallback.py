@@ -1711,6 +1711,21 @@ foreach ($s in 0, 1000, 1900, 2000, 2100) { foreach ($c in 0, 50, 100, 200, 1000
     Initialize-UmSshReceiptWriter 2000
     'S5|2000|{0}|{1}|{2}|{3}' -f $s, $c, $global:warmed, $global:fakeNow
 } }
+# S6: the time spent setting up the writer, swept across the grace: no writer starts once the grace is spent.
+$realJob = ${function:New-UmSshReceiptJob}
+function New-UmSshReceiptJob { $global:fakeNow += $global:setup; & $realJob @args }
+function Format-UmSshOneLine([string]$Text) { $Text }
+$n = 0
+foreach ($ms in (0..26 | ForEach-Object { $_ * 100 })) {
+    $script:receiptWarm = $true; $stallMs = @{}; $global:fakeNow = $T0; $global:gap = [long]0; $global:dur = @{}
+    $global:setup = [long]$ms
+    $late = Join-Path $Work ('um-r8-setup-{0}-{1}.json' -f ([Guid]::NewGuid().ToString('N')), $n++)
+    $sw = New-Object System.IO.StringWriter
+    $old = [Console]::Error
+    [Console]::SetError($sw)
+    try { Write-UmSshReceipt $late '{"outcome": "timeout"}' } finally { [Console]::SetError($old) }
+    'S6|{0}|{1}' -f $ms, [int][System.IO.File]::Exists($late)
+}
 'END'
 """
 
@@ -1723,6 +1738,7 @@ foreach ($s in 0, 1000, 1900, 2000, 2100) { foreach ($c in 0, 50, 100, 200, 1000
         ("cold start not charged to the grace", "Initialize-UmSshReceiptWriter $deadline", "Initialize-UmSshReceiptWriter ($deadline + 60000)"),
         ("receipt write waited on the spent budget", "'receipt' $deadline", "'receipt' $budgetMs"),
         ("receipt path lookup waited on the spent budget", "Resolve-UmSshKeyPath $Path $deadline", "Resolve-UmSshKeyPath $Path $budgetMs"),
+        ("a writer started after the grace", "if (Test-UmSshExpired $deadline) { [Console]", "if ($false) { [Console]"),
     )
 
     @staticmethod
@@ -1747,6 +1763,9 @@ foreach ($s in 0, 1000, 1900, 2000, 2100) { foreach ($c in 0, 50, 100, 200, 1000
         if f[0] == "S4":
             D, s = int(f[1]), int(f[2])
             return "S4|%d|%d|%s" % (D, s, "0" if s >= D else "THROW"), None
+        if f[0] == "S6":
+            setup = int(f[1])
+            return "S6|%d|%d" % (setup, int(setup < grace)), None
         if f[0] == "S5":
             D, s, c = int(f[1]), int(f[2]), int(f[3])
             t = s + min(c, max(0, D - s))
@@ -1810,7 +1829,7 @@ foreach ($s in 0, 1000, 1900, 2000, 2100) { foreach ($c in 0, 50, 100, 200, 1000
             with self.subTest(shell=label):
                 bad, points, text = self._timing_sweep(source, shell=shell)
                 self.assertIsNotNone(bad, text)
-                self.assertEqual(points, 1875 + 5 + 392 + 309 + 30, text)   # S1 + S4 + S2 + S3 + S5: every swept point reported
+                self.assertEqual(points, 1875 + 5 + 392 + 309 + 30 + 27, text)   # S1 + S4 + S2 + S3 + S5 + S6: every point
                 self.assertEqual(bad[:10], [], "%s: %d of %d sweep points disagree with the oracle" % (label, len(bad), points))
         for name, old, new in self.TIMING_MUTANTS:
             with self.subTest(mutant=name):
@@ -2111,22 +2130,26 @@ $f = Join-Path $Work 'um-r13-unread.json'
 [System.IO.File]::WriteAllText($f, (Get-Record $new 'S'))
 $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 & icacls.exe $f /deny ('*' + $sid + ':(RD)') | Out-Null
-$dr = Wait-Writer (Start-Writer (New-UmSshReceiptJob $f $ascii.GetBytes((Get-Record $old 'A')) 0))
+try { [void][System.IO.File]::ReadAllBytes($f); throw 'fixture D: the record is still readable' }
+catch [System.UnauthorizedAccessException] { }
+$dr =Wait-Writer (Start-Writer (New-UmSshReceiptJob $f $ascii.GetBytes((Get-Record $old 'A')) 0))
 & icacls.exe $f /reset | Out-Null
 'D|{0}|{1}' -f $dr, (Read-Name $f)
 # E: the time compared is the top-level atUtc as JSON reads it, however the key is spelled.
 $escaped = '{"outcome":"timeout","\u0061tUtc":"' + $new + '"}'
 $nestedFirst = '{"meta":{"atUtc":"2999-01-01T00:00:00.0000000Z"},"outcome":"timeout","atUtc":"' + $new + '"}'
 $nestedOnly = '{"meta":{"atUtc":"' + $new + '"},"outcome":"timeout"}'
+$inArray = '{"atUtc":["' + $new.Substring(0, 11) + '","' + $new.Substring(11) + '"]}'
+$sameInstant = '{"atUtc":"2021-01-01T00:00:00Z"}'
 $k = 0
-foreach ($have in $escaped, $nestedFirst, $nestedOnly) {
+foreach ($have in $escaped, $nestedFirst, $nestedOnly, $inArray, $sameInstant) {
     $f = Join-Path $Work ('um-r13-json-{0}.json' -f $k)
     [System.IO.File]::WriteAllText($f, $have)
     $er = Wait-Writer (Start-Writer (New-UmSshReceiptJob $f $ascii.GetBytes((Get-Record $mid 'A')) 0))
     'E|{0}|{1}|{2}' -f $k, $er, [int]((Read-Name $f) -ceq $have)
     $k++
 }
-# F: another spelling of the name is another mutex (a case-sensitive folder holds two such files).
+# F: a spelling that differs only in letter case is the same file, so it shares the writer's mutex.
 $lower = Join-Path $Work 'um-r13-case.json'
 $at = Start-Writer (New-UmSshReceiptJob $lower $ascii.GetBytes((Get-Record $old 'A')) 0 0 4000)
 [System.Threading.Thread]::Sleep(1000)
@@ -2181,10 +2204,12 @@ $ar = Wait-Writer $at
                 d = [l for l in lines if l.startswith("D|")][0].split("|", 2)
                 self.assertEqual(d[1], "refused", "a record that could not be read was replaced\n" + text)
                 self.assertIn('"name": "S"', d[2], text)
-                # escaped key and nested-then-top-level: the newer record stays. A nested time alone orders nothing.
-                self.assertEqual([l for l in lines if l.startswith("E|")], ["E|0|refused|1", "E|1|refused|1", "E|2|ok|0"], text)
-                self.assertEqual([l for l in lines if l.startswith("F|")][0].split("|")[1], "ok",
-                                 "a writer of another spelling was refused\n" + text)
+                # escaped key and nested-then-top-level: the newer record stays. A nested time, or one that is not a
+                # string, orders nothing; the same instant written without its fraction is not newer.
+                self.assertEqual([l for l in lines if l.startswith("E|")],
+                                 ["E|0|refused|1", "E|1|refused|1", "E|2|ok|0", "E|3|ok|0", "E|4|ok|0"], text)
+                self.assertEqual([l for l in lines if l.startswith("F|")][0].split("|")[1:], ["refused", "ok"],
+                                 "a second writer of the same file ran inside the first one's step\n" + text)
                 self.assertEqual([p.name for p in work.iterdir() if p.name.endswith(".um-ssh-tmp")], [], text)
 
     def test_R13_a_receipt_name_close_to_the_component_limit_is_still_written(self):
