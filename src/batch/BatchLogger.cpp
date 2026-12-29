@@ -4,6 +4,8 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QTextStream>
+#include <QJsonArray>
+#include <QJsonDocument>
 
 /* File-scope statics — no heap allocation needed.
  * s_logFile is opened/closed by init()/shutdown(). */
@@ -60,7 +62,17 @@ void BatchLogger::out(const QString &line)
     else
     {
         QTextStream o(stdout);
-        o << line;
+        // A POSIX path can contain a newline followed by any event
+        // marker. Frame the complete record at its source for opt-in
+        // evidence stdout only. Keep log files and progress sinks intact.
+        const int lf = line.indexOf( QLatin1Char('\n') );
+        if( lf >= 0 && lf < line.size() - 1 && qgetenv("MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT") == "1" )
+        {
+            const QJsonArray record{ line.endsWith( QLatin1Char('\n') ) ? line.chopped( 1 ) : line };
+            o << QStringLiteral("[BATCH] LOOK_ASSIST multiline ")
+              << QString::fromUtf8( QJsonDocument( record ).toJson( QJsonDocument::Compact ) ) << '\n';
+        }
+        else o << line;
         o.flush();
     }
 

@@ -185,22 +185,34 @@ typedef struct
     /* stripe corrections */
     stripes_correction stripe_corrections;
 
+    /* Private sampler only. A nonzero correction mode pins an immutable
+     * calibration, independent of previous frame analyses and DNG levels. */
+    llrawproc_runtime_state_t analysis_calibration;
+
 } llrawprocObject_t;
 
-/* The dual ISO calibration an isolated analysis run starts from. A forced clip in HQ mode (diso_validity 1, dual_iso 1)
- * has equal ISOs, so matching by ISO cannot merge it: it starts from the calibration the live render uses. Every other
- * clip starts from pattern 0 and a match by ISO, whatever the live render left in the shared fields. */
 static inline llrawproc_runtime_state_t llrawproc_analysis_seed(const llrawprocObject_t *shared)
 {
-    llrawproc_runtime_state_t seed = { 0, -1, 1.0, -1, 0, 0, 0 };
+    /* Fast reconstruction uses the selected row pattern even when the HQ
+     * sliders are disabled. A negative pattern is an earlier auto detection. */
+    if (shared->dual_iso == 2)
+    {
+        const int fixed = shared->diso_pattern > 0 ? shared->diso_pattern : 0;
+        const llrawproc_runtime_state_t fast = { fixed, -1, 1.0, -1, 0, 0, 0 };
+        return fast;
+    }
+    if (shared->analysis_calibration.diso_auto_correction)
+        return shared->analysis_calibration;
+    /* A forced clip in HQ mode (diso_validity 1, dual_iso 1) has equal ISOs, so matching by ISO cannot merge it: it
+     * starts from the calibration the live render uses. */
     if (shared->diso_validity == 1 && shared->dual_iso == 1)
     {
-        seed.diso_pattern = shared->diso_pattern;
-        seed.diso_auto_correction = shared->diso_auto_correction;
-        seed.diso_ev_correction = shared->diso_ev_correction;
-        seed.diso_black_delta = shared->diso_black_delta;
+        const llrawproc_runtime_state_t forced = { shared->diso_pattern, shared->diso_auto_correction,
+                                                   shared->diso_ev_correction, shared->diso_black_delta, 0, 0, 0 };
+        return forced;
     }
-    return seed;
+    const llrawproc_runtime_state_t automatic = { 0, -1, 1.0, -1, 0, 0, 0 };
+    return automatic;
 }
 
 #endif

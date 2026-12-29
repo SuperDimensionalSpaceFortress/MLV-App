@@ -540,12 +540,14 @@ TEST(DualIsoAppliedOutcome, DisplayMeterOfAForcedHqClipReadsTheMergedPicture)
 }
 
 // Only a forced clip in HQ mode starts from the shared calibration. Every other isolated run is the same bytes whatever a
-// live render left in the shared fields (the values below merge a detected clip visibly wrong when they are used).
+// live render left in the shared fields (the values below merge a detected clip visibly wrong when they are used). In Fast
+// mode a positive pattern is the one chosen on the controls, which an isolated run does take (LOOK-ASSIST-DYNAMIC-1), so
+// what a render left there is a negative one.
 TEST(DualIsoAppliedOutcome, IsolatedRunOfEveryOtherClipIgnoresTheSharedCalibration)
 {
-    struct Case { const char * name; bool forced; int mode; };
-    const Case cases[] = { { "detected_hq", false, 1 }, { "detected_fast", false, 2 }, { "detected_off", false, 0 },
-                           { "forced_fast", true, 2 }, { "forced_off", true, 0 } };
+    struct Case { const char * name; bool forced; int mode; int pattern; };
+    const Case cases[] = { { "detected_hq", false, 1, 3 }, { "detected_fast", false, 2, -3 }, { "detected_off", false, 0, 3 },
+                           { "forced_fast", true, 2, -3 }, { "forced_off", true, 0, 3 } };
     bool same = true;
     for (const Case & c : cases)
     {
@@ -559,11 +561,11 @@ TEST(DualIsoAppliedOutcome, IsolatedRunOfEveryOtherClipIgnoresTheSharedCalibrati
             llrpSetDualIsoMode(fixture.video(), c.mode);
             llrawprocObject_t * shared = fixture.video()->llrawproc;
             shared->diso_auto_correction = -1;
-            shared->diso_pattern = odd ? 3 : 0;
+            shared->diso_pattern = odd ? c.pattern : 0;
             shared->diso_ev_correction = odd ? -2.0 : 1.0;
             shared->diso_black_delta = odd ? 40 : -1;
             outputs[odd] = processed_raw_frame(fixture, true, &outcomes[odd]);
-            ASSERT_EQ(odd ? 3 : 0, shared->diso_pattern);   // an isolated run publishes nothing
+            ASSERT_EQ(odd ? c.pattern : 0, shared->diso_pattern);   // an isolated run publishes nothing
             ASSERT_EQ(odd ? 40 : -1, shared->diso_black_delta);
         }
         for (const int odd : { 0, 1 })
