@@ -359,9 +359,14 @@ TEST(LookAssistDynamic, CancellingPendingAutoCalibrationWaitReleasesOrphanedProg
     ASSERT_TRUE(src.mid(updateProgress, clearProgress - updateProgress).contains(QStringLiteral("m_lookAssistProgressMessage.show( statusBar(), message );")));
     ASSERT_TRUE(src.mid(clearProgress, 300).contains(QStringLiteral("m_lookAssistProgressMessage.clear( statusBar() );")));
     const int resumeAutoPlay = src.indexOf(QStringLiteral("void MainWindow::maybeResumeAutoPlayNextAfterLookAssist("));
-    ASSERT_TRUE(resumeAutoPlay > 0 && src.mid(resumeAutoPlay, 1200).contains(QStringLiteral("m_lookAssistProgressMessage.clear( statusBar() );")));
+    // ASYNC-SINGLEFRAME-1141-1: the whole function here and below, because the export guard stands before the pinned line now.
+    const int resumeEnd = src.indexOf(QStringLiteral("\n}\n"), resumeAutoPlay);
+    ASSERT_TRUE(resumeAutoPlay > 0 && resumeEnd > resumeAutoPlay);
+    ASSERT_TRUE(src.mid(resumeAutoPlay, resumeEnd - resumeAutoPlay).contains(QStringLiteral("m_lookAssistProgressMessage.clear( statusBar() );")));
     const int scheduleAutoPlay = src.indexOf(QStringLiteral("void MainWindow::scheduleAutoPlayNextClip("));
-    ASSERT_TRUE(scheduleAutoPlay > 0 && src.mid(scheduleAutoPlay, 1800).contains(QStringLiteral("m_lookAssistProgressMessage.show( statusBar(), msg );")));
+    const int scheduleEnd = src.indexOf(QStringLiteral("\n}\n"), scheduleAutoPlay);
+    ASSERT_TRUE(scheduleAutoPlay > 0 && scheduleEnd > scheduleAutoPlay);
+    ASSERT_TRUE(src.mid(scheduleAutoPlay, scheduleEnd - scheduleAutoPlay).contains(QStringLiteral("m_lookAssistProgressMessage.show( statusBar(), msg );")));
     ASSERT_FALSE(src.mid(updateProgress, scheduleAutoPlay - updateProgress).contains(QStringLiteral("statusBar()->clearMessage()")));
     QFile policyFile(repo_file_path(QStringLiteral("platform/qt/LookAssistLifecyclePolicy.h")));
     ASSERT_TRUE(policyFile.open(QIODevice::ReadOnly | QIODevice::Text));
