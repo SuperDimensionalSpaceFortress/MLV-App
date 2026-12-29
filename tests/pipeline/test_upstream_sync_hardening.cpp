@@ -1710,7 +1710,11 @@ TEST(UpstreamSyncHardening, SoundStartsWithItsFrameWhenALostFrameHasTheSameTime)
         { "a lost start", { { { 3, 122000, {}, true, true } }, {}, { { 1, 1000, b } } }, { { 1, 2000, 1920, 0 } } },
         { "a lost start, the sound comes 1 ms before its frame",
           { { { 3, 122000, {}, true, true } }, {}, { { 1, 2000, {} }, { 1, 1000, b, false } } }, { { 1, 2000, 1872, 48 } } },
-        { "a retagged last frame", { { { 0, 2000, a }, { 1, 42000, {} }, { 2, 82000, {} } }, {},
+        /* Halfway between the lost frame 1 and the frames 2 (lost) and 3 at 60000: halfway between the places 1 and 3. */
+        { "a sound between two times, frame 3 has the later one",
+          { { { 0, 2000, a }, { 4, 162000, {}, true, true }, { 3, 60000, {} } }, {}, { { 3, 51000, b, false } } },
+          { { 0, 1000, 0, 0 }, { 3, 2000, 3840, 1920 } } },
+        { "a retagged last frame", { { { 0, 2000, a },{ 1, 42000, {} }, { 2, 82000, {} } }, {},
                                      { { 4, 230000, b }, { 3, 122000, {} }, { 6, 242000, {}, true, false, true } } },
           { { 0, 1000, 0, 0 }, { 4, 2000, 7680, 0 } } },
         { "a frame without data", { { { 0, 2000, a }, { 4, 162000, {}, true, true } }, {},
