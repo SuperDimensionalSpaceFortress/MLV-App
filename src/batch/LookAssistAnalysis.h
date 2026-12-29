@@ -262,10 +262,15 @@ bool lookAssistIsHighKeyScene( const LookAssistStats &stats,
                                const LookAssistStats *colorStats = nullptr,
                                const LookAssistStats *displayStats = nullptr );
 
-/* True for an intentionally underexposed high-DR / ETTR scene (e.g., dark buildings under a bright,
- * unclipped sky): dark midtones with broad, bright, unclipped highlights (not night, not already blown out,
- * not flat noise floor, and not high-key). Pure additive gate: normal daylight, night, tungsten, and
- * clipped-highlight scenes return false. */
+/* True for a frame underexposed on purpose to protect a bright sky (ETTR): dark mid-tones under bright, unclipped
+ * highlights. Never for Night, ArtificialLights, a window-lit interior, a high-key frame, a floor-lifted or flat-noise
+ * thumbnail, or a recorded EV100 below 11. The luma is the display meter's when its median is not 0, else the RAW
+ * thumbnail's: 16 < median <= 72, 190 <= p99 <= 245, p95 - median >= 80, no clipping (clipHigh and aboveVideoWhite <= 0.002,
+ * channelClipHigh <= 0.005, on both). Then either
+ *   B: p95 >= 140 (a broad sky), or
+ *   A: median <= 40, the recorded EV100 or its f/1.0 bound is at least 11, AND daylightPictureEvidence.
+ * The bound is used only here; it does not open lookAssistExposureIsDaylightBright. resolveLookAssistScene asks for picture
+ * evidence only behind that gate, so today a clip with a bound and no recorded aperture does not reach A. */
 bool lookAssistIsEttrSkyProtectedScene( LookAssistScene scene,
                                         const LookAssistStats &stats,
                                         const LookAssistStats *displayStats = nullptr,
@@ -276,13 +281,12 @@ bool lookAssistIsEttrSkyProtectedScene( LookAssistScene scene,
 struct LookAssistEttrSkyRecovery
 {
     bool applied = false;
-    int targetHighlights = 0;
-    int targetShadows = 0;
-    int maxExposureLift = 0;
+    int targetHighlights = 0;   // -35 .. -50
+    int targetShadows = 0;      // +16 .. +30
 };
 
-/* Computes the conservative highlight-protect + shadow-lift adjustment for an ETTR sky-protected frame.
- * Never alters normal, night, high-key, or already-clipped frames (returns applied=false). */
+/* The recovery of such a frame, stronger the darker its mid-tones are; applied = false for every other frame.
+ * presetForLookAssistScene uses each target only where the scene's own preset does not already pull harder. */
 LookAssistEttrSkyRecovery lookAssistComputeEttrSkyRecovery( LookAssistScene scene,
                                                             const LookAssistStats &stats,
                                                             const LookAssistStats *displayStats = nullptr,

@@ -221,8 +221,7 @@ static const double kLookAssistDaylightEv100 = 11.0;
 
 bool lookAssistExposureIsDaylightBright( const LookAssistStats &stats )
 {
-    return ( stats.hasSceneEv100 && stats.sceneEv100 >= kLookAssistDaylightEv100 )
-        || ( stats.hasSceneEv100Bound && stats.sceneEv100Bound >= kLookAssistDaylightEv100 );
+    return stats.hasSceneEv100 && stats.sceneEv100 >= kLookAssistDaylightEv100;
 }
 
 bool lookAssistSceneIsDaylight( const LookAssistStats &stats )
@@ -320,6 +319,32 @@ bool lookAssistIsHighKeyScene( const LookAssistStats &stats,
     return false;
 }
 
+/* ---- ETTR sky recovery (LOOK-ASSIST-ETTR-SKY-1); the contract is in the header. ---- */
+static const double kEttrMinEv100 = 11.0;           // recorded EV100 or its f/1.0 bound
+static const double kEttrMaxClip = 0.002;           // share of clipped luma, and of pixels above video white
+static const double kEttrMaxChannelClip = 0.005;    // share of pixels with one clipped channel
+static const double kEttrMinMedian = 16.0;          // exclusive: at or below video black there is no mid-tone to lift
+static const double kEttrMaxMedian = 72.0;
+static const double kEttrMaxProvenMedian = 40.0;    // with proven daylight and a small sky
+static const double kEttrMinP95 = 140.0;            // a broad sky; not asked when daylight is proven
+static const double kEttrMinP99 = 190.0;
+static const double kEttrMaxP99 = 245.0;
+static const double kEttrMinSpread = 80.0;          // p95 over the median
+
+// The luma statistics the recovery reads: the display meter when it read a picture, otherwise the RAW thumbnail.
+static const LookAssistStats &lookAssistEttrLuma( const LookAssistStats &stats, const LookAssistStats *displayStats )
+{
+    return ( displayStats && displayStats->median != 0.0 ) ? *displayStats : stats;
+}
+
+static bool lookAssistEttrHighlightsUnclipped( const LookAssistStats &s )
+{
+    // Written so that a value that is not a number fails: a share is within 0 and its limit, or the frame is refused.
+    return s.clipHigh >= 0.0 && s.clipHigh <= kEttrMaxClip
+        && s.aboveVideoWhite >= 0.0 && s.aboveVideoWhite <= kEttrMaxClip
+        && s.channelClipHigh >= 0.0 && s.channelClipHigh <= kEttrMaxChannelClip;
+}
+
 bool lookAssistIsEttrSkyProtectedScene( LookAssistScene scene,
                                         const LookAssistStats &stats,
                                         const LookAssistStats *displayStats,
@@ -328,34 +353,28 @@ bool lookAssistIsEttrSkyProtectedScene( LookAssistScene scene,
                                         bool highKeyScene )
 {
     if( highKeyScene || floorLiftedNight || flatNoiseFloor ) return false;
-
-    const LookAssistStats &luma = ( displayStats && displayStats->median > 0.0 ) ? *displayStats : stats;
-    if( !std::isfinite( luma.median ) || !std::isfinite( luma.p95 ) || !std::isfinite( luma.p99 ) )
+    // Night, lamp light and a window-lit room are not an underexposed sky, whatever exposure was recorded.
+    if( scene == LookAssistScene::Night || scene == LookAssistScene::ArtificialLights || stats.windowLitInteriorEvidence )
         return false;
+    // A recorded exposure below daylight says the frame is dim, not underexposed on purpose.
+    const bool recordedDaylight = std::isfinite( stats.sceneEv100 ) && stats.sceneEv100 >= kEttrMinEv100;
+    if( stats.hasSceneEv100 && !recordedDaylight ) return false;
 
-    // Never push already-clipping highlights or severe channel clipping.
-    if( stats.clipHigh > 0.002 || luma.clipHigh > 0.002 ) return false;
-    if( stats.aboveVideoWhite > 0.002 || luma.aboveVideoWhite > 0.002 ) return false;
-    if( stats.channelClipHigh > 0.005 || luma.channelClipHigh > 0.005 ) return false;
+    const LookAssistStats &luma = lookAssistEttrLuma( stats, displayStats );
+    if( !std::isfinite( luma.median ) || !std::isfinite( luma.p95 ) || !std::isfinite( luma.p99 ) ) return false;
+    if( !lookAssistEttrHighlightsUnclipped( stats ) || !lookAssistEttrHighlightsUnclipped( luma ) ) return false;
+    if( luma.median <= kEttrMinMedian || luma.median > kEttrMaxMedian ) return false;
+    if( luma.p99 < kEttrMinP99 || luma.p99 > kEttrMaxP99 ) return false;
+    if( luma.p95 - luma.median < kEttrMinSpread ) return false;
 
-    // Case A: Proven daylight lower bound on a manual lens (aperture=0, e.g., ISO 100, 1/2150 s => ev100_bound >= 10)
-    // intentionally underexposed to protect highlights, even if legacy classification fell through to Night.
-    const bool provenDaylightUnderexposed =
-        ( ( stats.hasSceneEv100 && stats.sceneEv100 >= 11.0 )
-       || ( stats.hasSceneEv100Bound && stats.sceneEv100Bound >= 10.0 ) )
-        && luma.median >= 3.0 && luma.median <= 40.0
-        && luma.p99 >= 48.0 && luma.p99 <= 245.0
-        && ( luma.p99 - luma.median ) >= 40.0;
-    if( provenDaylightUnderexposed )
-        return true;
-
-    // Case B: Non-night dark midtones paired with broad, bright, unclipped highlights (sky / white facades).
-    if( scene == LookAssistScene::Night ) return false;
-    if( luma.median <= 16.0 || luma.median > 72.0 ) return false;
-    if( luma.p95 < 140.0 || luma.p99 < 190.0 || luma.p99 > 245.0 ) return false;
-    if( luma.p95 - luma.median < 80.0 ) return false;
-
-    return true;
+    // Case B: a broad bright sky.
+    if( luma.p95 >= kEttrMinP95 ) return true;
+    // Case A: a small sky over a darker body, only when the exposure and the rendered picture both prove daylight.
+    const bool boundDaylight = stats.hasSceneEv100Bound && std::isfinite( stats.sceneEv100Bound )
+                            && stats.sceneEv100Bound >= kEttrMinEv100;
+    return ( stats.hasSceneEv100 || boundDaylight )
+        && stats.daylightPictureEvidence
+        && luma.median <= kEttrMaxProvenMedian;
 }
 
 LookAssistEttrSkyRecovery lookAssistComputeEttrSkyRecovery( LookAssistScene scene,
@@ -369,14 +388,11 @@ LookAssistEttrSkyRecovery lookAssistComputeEttrSkyRecovery( LookAssistScene scen
     if( !lookAssistIsEttrSkyProtectedScene( scene, stats, displayStats, floorLiftedNight, flatNoiseFloor, highKeyScene ) )
         return out;
 
-    const LookAssistStats &luma = ( displayStats && displayStats->median > 0.0 ) ? *displayStats : stats;
-    const double midDeficit = qBound( 0.0, ( 76.0 - luma.median ) / 56.0, 1.0 );
+    // The darker the mid-tones, the stronger the pull: full strength at a median of 20, none at 76.
+    const double midDeficit = qBound( 0.0, ( 76.0 - lookAssistEttrLuma( stats, displayStats ).median ) / 56.0, 1.0 );
     out.applied = true;
-    // Pull highlights down to protect the sky and white facades, lift shadows gently without washing out blacks,
-    // and allow only a bounded midtone exposure lift that scales with the underexposure deficit.
     out.targetHighlights = -35 - qRound( 15.0 * midDeficit );
     out.targetShadows = 16 + qRound( 14.0 * midDeficit );
-    out.maxExposureLift = 45 + qRound( 55.0 * midDeficit );
     return out;
 }
 
@@ -5022,18 +5038,6 @@ LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
         preset.shadows = qMax( preset.shadows, 4 );
         preset.highlights = -12;
     }
-    const LookAssistEttrSkyRecovery ettrSkyRecovery =
-        lookAssistComputeEttrSkyRecovery( scene,
-                                          stats,
-                                          displayStats,
-                                          floorLiftedNightThumbnail,
-                                          flatNoiseFloorThumbnail,
-                                          highKeyScene );
-    if( ettrSkyRecovery.applied )
-    {
-        preset.highlights = qMin( preset.highlights, ettrSkyRecovery.targetHighlights );
-        preset.shadows = qMax( preset.shadows, ettrSkyRecovery.targetShadows );
-    }
     const double sourceMedian = floorLiftedNightThumbnail
         ? qMax( 2.0, ( stats.median - stats.p05 ) + 2.0 )
         : qMax( 1.0, stats.median );
@@ -5209,6 +5213,16 @@ LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
         preset.highlights = qMax( preset.highlights, -18 );
         preset.shadows = qMax( preset.shadows, 4 );
         preset.contrast = qMin( preset.contrast, 8 );
+    }
+
+    // After every adjustment above, so the recovery sets a slider only where the scene's own preset does not already
+    // pull harder, and nothing is added on top of its range.
+    const LookAssistEttrSkyRecovery ettrSkyRecovery = lookAssistComputeEttrSkyRecovery(
+        scene, stats, displayStats, floorLiftedNightThumbnail, flatNoiseFloorThumbnail, highKeyScene );
+    if( ettrSkyRecovery.applied )
+    {
+        preset.highlights = qMin( preset.highlights, ettrSkyRecovery.targetHighlights );
+        preset.shadows = qMax( preset.shadows, ettrSkyRecovery.targetShadows );
     }
 
     if( scene == LookAssistScene::BrightSun )
