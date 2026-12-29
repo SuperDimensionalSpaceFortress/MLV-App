@@ -109,17 +109,38 @@ inline bool startIsGuarded( bool batch, bool trimMlv, bool automationRun )
     return automationRun || ( !batch && !trimMlv );
 }
 
+// The options of Qt 6 that take the next word as their value. QApplication removes both from argv. -x and --x are the same.
+inline bool qtOptionTakesAValue( QByteArray arg )
+{
+    if( arg.startsWith( "--" ) ) arg.remove( 0, 1 );
+    for( const char *option : { "-platform", "-platformpluginpath", "-platformtheme", "-plugin", "-qwindowgeometry",
+                                "-qwindowicon", "-qwindowtitle", "-session", "-style", "-stylesheet" } )
+    {
+        if( arg == option ) return true;
+    }
+#if defined( Q_OS_UNIX ) && !defined( Q_OS_MACOS )
+    for( const char *x11 : { "-display", "-geometry", "-icon", "-title" } )
+    {
+        if( arg == x11 ) return true;
+    }
+#endif
+    return false;
+}
+
 // INAPP-BATCH-SPLIT-C-GUI-1 r10 (adversary 3f4120a7 A2): is --receipt-parity the mode of this start? main() dispatches
 // --batch and --trim-mlv first, so in those starts the word never runs the parity check: it is data (the file name
-// after --log, say), and it is no automation request.
+// after --log, say), and it is no automation request. Nor is it one as a Qt option's value: main() asks before and after
+// the application takes those out, and both answers must agree.
 inline bool receiptParityRequested( int argc, const char *const argv[] )
 {
     bool parity = false;
+    bool qtValue = false;
     for( int i = 1; i < argc; ++i )
     {
         const QByteArray arg( argv[i] );
         if( arg == "--batch" || arg == "--trim-mlv" ) return false;
-        if( arg == "--receipt-parity" ) parity = true;
+        if( arg == "--receipt-parity" && !qtValue ) parity = true;
+        qtValue = !qtValue && qtOptionTakesAValue( arg );
     }
     return parity;
 }
