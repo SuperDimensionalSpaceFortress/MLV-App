@@ -2880,8 +2880,42 @@ const int kPlainHeight = 40;
 const int kPlainFrames = 3;
 const int kPlainFrameBytes = kPlainWidth * kPlainHeight * 3 * 2; /* one rgb48 frame as the encoder gets it */
 
+/* What a WBAL block says; mode -1: the clip has none. */
+struct CameraBalance
+{
+    int mode = -1;
+    int kelvin = 0;
+};
+
+/* Black: every sample 0. NeutralPatch: a dark frame with one grey square in the middle, 24 x 24. */
+enum class PlainPicture { Pattern, Black, NeutralPatch };
+
+/* A frame of the last two, in the 14-bit packing of the format: most significant bit first, in 16-bit little-endian words. */
+QByteArray packedPlainPicture(PlainPicture picture)
+{
+    QByteArray out;
+    uint32_t held = 0;
+    int bits = 0;
+    for( int y = 0; y < kPlainHeight; ++y )
+        for( int x = 0; x < kPlainWidth; ++x )
+        {
+            const bool grey = x >= 12 && x < 36 && y >= 6 && y < 30;
+            const uint32_t sample = picture == PlainPicture::Black ? 0u : grey ? 11520u : 256u;
+            held = (held << 14) | sample;
+            bits += 14;
+            if( bits < 16 ) continue;
+            const uint32_t word = (held >> (bits - 16)) & 0xffffu;
+            out.append(static_cast<char>(word & 0xffu));
+            out.append(static_cast<char>(word >> 8));
+            bits -= 16;
+            held &= (1u << bits) - 1u;
+        }
+    return out;
+}
+
 /* emptyFrame: that frame's VIDF has no payload, which the open marks known bad (mlvFrameIsKnownBad). */
-bool writePlainClip(const QString &path, int emptyFrame = -1)
+bool writePlainClip(const QString &path, int emptyFrame = -1, const CameraBalance &camera = CameraBalance(),
+                    PlainPicture picture = PlainPicture::Pattern)
 {
     mlv_file_hdr_t mlvi;
     std::memset(&mlvi, 0, sizeof mlvi);
@@ -2928,10 +2962,22 @@ bool writePlainClip(const QString &path, int emptyFrame = -1)
     bytes.append(reinterpret_cast<const char *>(&mlvi), sizeof mlvi);
     bytes.append(reinterpret_cast<const char *>(&rawi), sizeof rawi);
     bytes.append(reinterpret_cast<const char *>(&idnt), sizeof idnt);
+    if( camera.mode >= 0 )
+    {
+        mlv_wbal_hdr_t wbal;
+        std::memset(&wbal, 0, sizeof wbal);
+        std::memcpy(wbal.blockType, "WBAL", 4);
+        wbal.blockSize = static_cast<uint32_t>(sizeof wbal);
+        wbal.timestamp = 1200;
+        wbal.wb_mode = static_cast<uint32_t>(camera.mode);
+        wbal.kelvin = static_cast<uint32_t>(camera.kelvin);
+        bytes.append(reinterpret_cast<const char *>(&wbal), sizeof wbal);
+    }
     for( int frame = 0; frame < kPlainFrames; ++frame )
     {
         QByteArray payload;
-        if( frame != emptyFrame )
+        if( frame != emptyFrame && picture != PlainPicture::Pattern ) payload = packedPlainPicture(picture);
+        else if( frame != emptyFrame )
             for( int i = 0; i < packedBytes; ++i )
                 payload.append(static_cast<char>(0x20 + (i * 37 + (i / 84) * 11 + frame * 29) % 0x50));
         mlv_vidf_hdr_t vidf;
@@ -4209,4 +4255,258 @@ TEST(BatchRunnerCli, RenderFailureAfterAnAppliedForcedHqMerge)
     ASSERT_FALSE(isFlat(second)); /* the black frame did not come back out of the cache */
     ASSERT_EQ(1, firstFlag);
     ASSERT_EQ(0, secondFlag);
+}
+
+/* ---- BATCH-LOOK-ASSIST-AS-SHOT-BALANCE-1: receipt temperature -1 is the camera's balance, in both batch routes ---- */
+
+namespace {
+
+/* The receipt asks for the camera's balance, with a tint that is not the camera's, and for Look Assist. */
+bool askForTheCameraBalance(const QString &receiptPath)
+{
+    QString text = readText(receiptPath);
+    if( text.count(QStringLiteral("<temperature>5000<")) != 1 || text.count(QStringLiteral("<tint>0<")) != 1 ) return false;
+    text.replace(QStringLiteral("<temperature>5000<"), QStringLiteral("<temperature>-1<"));
+    text.replace(QStringLiteral("<tint>0<"), QStringLiteral("<tint>42<"));
+    text.remove(QStringLiteral("<lookAssistEnabled>0</lookAssistEnabled>"));
+    text.replace(QStringLiteral("</receipt>"), QStringLiteral("    <lookAssistEnabled>1</lookAssistEnabled>\n</receipt>"));
+    QFile f(receiptPath);
+    return f.open(QIODevice::WriteOnly | QIODevice::Truncate) && f.write(text.toUtf8()) > 0;
+}
+
+QString meterLine(const QString &log)
+{
+    const QStringList lines = linesStartingWith(log, QStringLiteral("[BATCH] LOOK_ASSIST display_meter "));
+    return lines.isEmpty() ? QString() : lines.last().trimmed();
+}
+
+QString appliedLine(const QString &log)
+{
+    const QStringList lines = linesStartingWith(log, QStringLiteral("[BATCH] LOOK_ASSIST applied "));
+    return lines.isEmpty() ? QString() : lines.last().trimmed();
+}
+
+/* The log of a solve of the clip's first frame as the viewer starts it: the camera's balance in the receipt and in the
+ * processing object. Its own clip object, nothing from BatchRunner. */
+QString viewerSolveLog(const QString &clip, const QString &receiptPath, int cameraTemperature, const QString &logPath)
+{
+    int code = 0;
+    char message[256] = { 0 };
+    QByteArray name = clip.toLocal8Bit();
+    mlvObject_t *video = initMlvObjectWithClip(name.data(), MLV_OPEN_FULL, &code, message);
+    ASSERT_TRUE(video != nullptr && code == MLV_ERR_NONE);
+    processingObject_t *processing = initProcessingObject();
+    setMlvProcessing(video, processing);
+    disableMlvCaching(video);
+    setMlvCpuCores(video, mlvappEffectiveWorkerThreadCount());
+    ReceiptSettings receipt;
+    QString error;
+    ASSERT_TRUE(ReceiptLoader::loadFromFile(receiptPath, &receipt, &error));
+    ASSERT_EQ(-1, receipt.temperature());
+    const rawlevels::Policy policy = rawlevels::importPolicy(BatchContext::rawLevelsValidate());
+    ReceiptApplier::applyToMlv(&receipt, video, processing, &policy);
+    int temperature = 0;
+    int tint = -1;
+    ASSERT_FALSE(ReceiptApplier::useManualDualIsoAnchor(video));
+    ASSERT_TRUE(ReceiptApplier::asShotWhiteBalanceControls(video, &temperature, &tint));
+    ASSERT_EQ(cameraTemperature, temperature);
+    ASSERT_EQ(0, tint);
+    receipt.setTemperature(cameraTemperature);
+    receipt.setTint(0);
+    processingSetWhiteBalance(processing, cameraTemperature, 0.0);
+    BatchLogger::init(logPath);
+    const bool applied = ReceiptApplier::applyHeadlessLookAssist(&receipt, video, processing, 0);
+    BatchLogger::shutdown();
+    freeMlvObject(video);
+    freeProcessingObject(processing);
+    ASSERT_TRUE(applied);
+    return readText(logPath);
+}
+
+void assertRouteSolvedLikeTheViewer(const char *route, const QString &routeLog, const QString &viewerLog)
+{
+    std::printf("[AS-SHOT] %s viewer: %s\n[AS-SHOT] %s batch:  %s\n[AS-SHOT] %s viewer: %s\n[AS-SHOT] %s batch:  %s\n",
+                route, meterLine(viewerLog).toUtf8().constData(), route, meterLine(routeLog).toUtf8().constData(),
+                route, appliedLine(viewerLog).toUtf8().constData(), route, appliedLine(routeLog).toUtf8().constData());
+    ASSERT_FALSE(meterLine(viewerLog).isEmpty() || appliedLine(viewerLog).isEmpty());
+    ASSERT_TRUE(meterLine(routeLog) == meterLine(viewerLog));
+    ASSERT_TRUE(appliedLine(routeLog) == appliedLine(viewerLog));
+}
+
+/* The generated clip in an open fixture, Look Assist on, no baseline, the receipt at the camera's balance with tint 42. */
+void openPlainForLookAssist(MlvPipelineFixture &fixture, const QTemporaryDir &dir, const CameraBalance &camera,
+                            PlainPicture picture = PlainPicture::Pattern)
+{
+    const QString clip = QDir(dir.path()).filePath(QStringLiteral("balance.plainbin"));
+    const QString receipt = QDir(dir.path()).filePath(QStringLiteral("balance.marxml"));
+    QString error;
+    ASSERT_TRUE(writePlainClip(clip, -1, camera, picture) && writePlainReceipt(receipt) && askForTheCameraBalance(receipt));
+    ASSERT_TRUE(fixture.openClipFile(clip, &error));
+    ASSERT_TRUE(ReceiptLoader::loadFromFile(receipt, &fixture.receipt(), &error));
+    ASSERT_TRUE(fixture.applyReceipt(&error));
+    ASSERT_FALSE(ReceiptApplier::useManualDualIsoAnchor(fixture.video()));
+    ASSERT_TRUE(fixture.receipt().lookAssistEnabled());
+    ASSERT_FALSE(fixture.receipt().lookAssistBaselineValid());
+    ASSERT_EQ(-1, fixture.receipt().temperature());
+    ASSERT_EQ(42, fixture.receipt().tint());
+}
+
+QString solveLog(MlvPipelineFixture &fixture, const QTemporaryDir &dir, bool *applied)
+{
+    const QString path = QDir(dir.path()).filePath(QStringLiteral("solve.log"));
+    BatchLogger::init(path);
+    *applied = ReceiptApplier::applyHeadlessLookAssist(&fixture.receipt(), fixture.video(), fixture.processing(), 0);
+    BatchLogger::shutdown();
+    return readText(path);
+}
+
+std::vector<uint16_t> freshPlainFrame(MlvPipelineFixture &fixture)
+{
+    resetMlvCache(fixture.video());
+    resetMlvCachedFrame(fixture.video());
+    return fixture.renderFrame16(0, 1);
+}
+
+}
+
+TEST(BatchRunnerCli, ACdngExportSolvesTheCameraBalanceLikeTheViewer)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("camera")); /* a named copy; its bytes are replaced below */
+    const QString receipt = QDir(dir.path()).filePath(QStringLiteral("camera.marxml"));
+    ASSERT_TRUE(!clip.isEmpty() && writePlainClip(clip, -1, { 9, 4300 }));
+    ASSERT_TRUE(writePlainReceipt(receipt) && askForTheCameraBalance(receipt));
+    const QString viewer = viewerSolveLog(clip, receipt, 4300, QDir(dir.path()).filePath(QStringLiteral("viewer.log")));
+    const QString log = QDir(dir.path()).filePath(QStringLiteral("run.log"));
+    ASSERT_EQ(0, runLevelsAttemptWith(clip, QDir(dir.path()).filePath(QStringLiteral("out")), receipt, log, false, 1));
+    assertRouteSolvedLikeTheViewer("cdng", readText(log), viewer);
+}
+
+TEST(BatchRunnerCli, ARenderedExportSolvesTheCameraBalanceLikeTheViewer)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("plain")); /* a named copy; its bytes are replaced below */
+    const QString receipt = QDir(dir.path()).filePath(QStringLiteral("plain.marxml"));
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString log = QDir(dir.path()).filePath(QStringLiteral("run.log"));
+    ASSERT_TRUE(!clip.isEmpty() && QDir().mkpath(out));
+    ASSERT_TRUE(writePlainClip(clip, -1, { 3, 0 }) && writePlainReceipt(receipt) && askForTheCameraBalance(receipt));
+    const QString viewer = viewerSolveLog(clip, receipt, 3200, QDir(dir.path()).filePath(QStringLiteral("viewer.log")));
+    int exitCode = -1;
+    {
+        BatchCliScope scope(log);
+        EncoderStandInScope standIn;
+        useRenderedH264(QCoreApplication::applicationFilePath());
+        BatchContext::setReceiptPath(receipt);
+        exitCode = BatchRunner::run(clip, out);
+    }
+    const QString text = readText(log);
+    ASSERT_EQ(0, exitCode);
+    ASSERT_TRUE(text.contains(QStringLiteral("[BATCH] RENDER_LOOK applied=true ")));
+    assertRouteSolvedLikeTheViewer("rendered", text, viewer);
+}
+
+/* The dark clip has no picture to verify a balance on, so the solve is given up. That ends on the balance the clip was shot at. */
+TEST(BatchRunnerCli, ARejectedSolveEndsOnTheCameraBalance)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    MlvPipelineFixture fixture;
+    openPlainForLookAssist(fixture, dir, { 3, 0 }, PlainPicture::NeutralPatch);
+    bool applied = false;
+    const QString log = solveLog(fixture, dir, &applied);
+    std::printf("[AS-SHOT] rejected: receipt=%d/%d live=%.3f/%.9f %s\n", fixture.receipt().temperature(), fixture.receipt().tint(),
+                fixture.processing()->kelvin, fixture.processing()->wb_tint, appliedLine(log).toUtf8().constData());
+    ASSERT_TRUE(applied);
+    ASSERT_EQ(3200, fixture.receipt().temperature());
+    ASSERT_EQ(0, fixture.receipt().tint());
+    ASSERT_TRUE(fixture.processing()->kelvin == 3200.0);
+    ASSERT_TRUE(fixture.processing()->wb_tint == 0.0);
+    ASSERT_TRUE(log.contains(QStringLiteral("LOOK_ASSIST safety_fallback ")));
+}
+
+/* The three ways the analysis is skipped. Each gives back the receipt's balance and the live one, to the last bit of the stored
+ * tint, and the frame is the one from before the call. */
+TEST(BatchRunnerCli, ASkippedAnalysisGivesBackTheEntryBalance)
+{
+    struct Case { CameraBalance camera; PlainPicture picture; int rawWidth; const char *reason; };
+    const Case cases[] = {
+        { { 9, 4300 }, PlainPicture::Pattern, 0, "invalid raw size" },
+        { { 9, 4300 }, PlainPicture::Pattern, 3, "invalid thumbnail size" },
+        { { 9, 4300 }, PlainPicture::Black, kPlainWidth, "empty analysis stats" },
+        { { 2, 0 }, PlainPicture::Pattern, 0, "invalid raw size" } }; /* the camera's balance is 6000 K / 0: nothing is pushed */
+    for( const Case &c : cases )
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        MlvPipelineFixture fixture;
+        openPlainForLookAssist(fixture, dir, c.camera, c.picture);
+        processingObject_t *processing = fixture.processing();
+        processingSetWhiteBalance(processing, 5600, -3.0);
+        const std::vector<uint16_t> frame = freshPlainFrame(fixture);
+        const double kelvin = processing->kelvin;
+        const double tint = processing->wb_tint;
+        const std::vector<double> multipliers(processing->wb_multipliers, processing->wb_multipliers + 3);
+        ASSERT_TRUE(tint < 0.0);
+
+        bool applied = true;
+        const int rawWidth = fixture.video()->RAWI.xRes;
+        fixture.video()->RAWI.xRes = static_cast<uint16_t>(c.rawWidth);
+        const QString log = solveLog(fixture, dir, &applied);
+        fixture.video()->RAWI.xRes = static_cast<uint16_t>(rawWidth);
+
+        ASSERT_FALSE(applied);
+        ASSERT_TRUE(log.contains(QStringLiteral("LOOK_ASSIST skipped: ") + QString::fromLatin1(c.reason)));
+        ASSERT_EQ(-1, fixture.receipt().temperature());
+        ASSERT_EQ(42, fixture.receipt().tint());
+        ASSERT_FALSE(fixture.receipt().lookAssistBaselineValid());
+        ASSERT_TRUE(processing->kelvin == kelvin);
+        ASSERT_TRUE(processing->wb_tint == tint);
+        ASSERT_TRUE(std::vector<double>(processing->wb_multipliers, processing->wb_multipliers + 3) == multipliers);
+        ASSERT_TRUE(freshPlainFrame(fixture) == frame);
+    }
+}
+
+/* What is not the new case is still analysed at the balance the processing object holds when the call starts. */
+TEST(BatchRunnerCli, AnExplicitTemperatureASavedBaselineAndA6000KCameraKeepTheirAnalysisPicture)
+{
+    struct Case { CameraBalance camera; int temperature; int tint; int savedTemperature; int savedTint; double liveKelvin; int baselineTemperature; int baselineTint; };
+    const int none = 0; /* savedTemperature: no baseline is saved */
+    const Case cases[] = {
+        { { 2, 0 }, -1, 0, none, 0, 6000.0, 6000, 0 },       /* the reference: as opened, the camera at 6000 K / 0 */
+        { { 9, 4300 }, 5000, -7, none, 0, 6000.0, 5000, -7 },
+        { { 9, 4300 }, 4700, 3, 5200, 5, 6000.0, 5200, 5 },
+        { { 9, 4300 }, 4700, 3, -1, 60, 6000.0, 4300, 0 },
+        { { 9, 4300 }, 5000, -7, none, 0, 4300.0, 5000, -7 } }; /* control: another live balance is another picture */
+    QString reference;
+    for( const Case &c : cases )
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        MlvPipelineFixture fixture;
+        openPlainForLookAssist(fixture, dir, c.camera);
+        ReceiptSettings &receipt = fixture.receipt();
+        receipt.setTemperature(c.temperature);
+        receipt.setTint(c.tint);
+        if( c.savedTemperature != none )
+        {
+            receipt.setLookAssistBaselineRawBlack(receipt.rawBlack());
+            receipt.setLookAssistBaselineRawWhite(receipt.rawWhite());
+            receipt.setLookAssistBaselineTemperature(c.savedTemperature);
+            receipt.setLookAssistBaselineTint(c.savedTint);
+            receipt.setLookAssistBaselineValid(true);
+        }
+        ASSERT_TRUE(fixture.processing()->kelvin == 6000.0 && fixture.processing()->wb_tint == 0.0);
+        if( c.liveKelvin != 6000.0 ) processingSetWhiteBalance(fixture.processing(), c.liveKelvin, 0.0);
+        bool applied = false;
+        const QString meter = meterLine(solveLog(fixture, dir, &applied));
+        ASSERT_TRUE(applied);
+        ASSERT_FALSE(meter.isEmpty());
+        ASSERT_EQ(c.baselineTemperature, receipt.lookAssistBaselineTemperature());
+        ASSERT_EQ(c.baselineTint, receipt.lookAssistBaselineTint());
+        if( reference.isEmpty() ) reference = meter;
+        ASSERT_TRUE((meter == reference) == (c.liveKelvin == 6000.0));
+    }
 }

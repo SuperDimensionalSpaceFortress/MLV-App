@@ -800,11 +800,104 @@ struct ScopedEnv
     const char *m_name;
 };
 
+// What one solve left behind: the receipt, its baseline, the live balance, and the two log lines that carry what the solve
+// measured on its pictures.
+struct SolveRecord
+{
+    bool applied = false;
+    QString receipt, live, meter, line;
+    int baselineTemperature = 0, baselineTint = 0;
+};
+
+SolveRecord recordHeadlessSolve( ReceiptSettings &grade, mlvObject_t *video, processingObject_t *processing )
+{
+    SolveRecord out;
+    QTemporaryDir dir;
+    const QString path = dir.filePath( QStringLiteral("solve.log") );
+    BatchLogger::init( path );
+    out.applied = ReceiptApplier::applyHeadlessLookAssist( &grade, video, processing, 0 );
+    BatchLogger::shutdown();
+    QFile file( path );
+    if( file.open( QIODevice::ReadOnly | QIODevice::Text ) )
+        for( const QByteArray &candidate : file.readAll().split( '\n' ) )
+        {
+            if( candidate.contains( "LOOK_ASSIST display_meter" ) ) out.meter = QString::fromUtf8( candidate );
+            if( candidate.contains( "LOOK_ASSIST applied" ) ) out.line = QString::fromUtf8( candidate );
+        }
+    out.receipt = receiptLine( grade );
+    out.live = QStringLiteral("%1/%2").arg( processingGetWhiteBalanceKelvin( processing ), 0, 'f', 3 )
+                                      .arg( processingGetWhiteBalanceTint( processing ), 0, 'f', 9 );
+    out.baselineTemperature = grade.lookAssistBaselineTemperature();
+    out.baselineTint = grade.lookAssistBaselineTint();
+    return out;
+}
+
+// BATCH-LOOK-ASSIST-AS-SHOT-BALANCE-1, a clip that is NOT manual Dual ISO. The viewer has the camera balance in the receipt and
+// in the processing object when Look Assist starts; a batch job has temperature -1 and the balance the object was opened with.
+// Both have to analyse the same pictures and reach the same look. Two solves, one balance per test: its own shard.
+void expectBatchSolvesLikeTheViewer( int mode, int kelvin, int cameraTemperature )
+{
+    SolveRecord viewer, batch;
+    for( const bool isBatch : { false, true } )
+    {
+        MlvPipelineFixture fixture;
+        QString error;
+        ASSERT_TRUE( fixture.openClipFile( repo_file_path( QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv") ), &error ) );
+        ASSERT_TRUE( fixture.applyReceipt( &error ) );
+        mlvObject_t *video = fixture.video();
+        video->WBAL.wb_mode = mode;
+        video->WBAL.kelvin = kelvin;
+        ASSERT_FALSE( ReceiptApplier::useManualDualIsoAnchor( video ) );
+        int temperature = 0, tint = -1;
+        ASSERT_TRUE( ReceiptApplier::asShotWhiteBalanceControls( video, &temperature, &tint ) );
+        ASSERT_EQ( cameraTemperature, temperature );
+        ASSERT_EQ( 0, tint );
+        ASSERT_TRUE( processingGetWhiteBalanceKelvin( fixture.processing() ) == 6000.0 );
+        ASSERT_TRUE( processingGetWhiteBalanceTint( fixture.processing() ) == 0.0 );
+
+        ReceiptSettings &grade = fixture.receipt();
+        grade.setLookAssistEnabled( true );
+        grade.setLookAssistBaselineValid( false );
+        grade.setTemperature( isBatch ? -1 : cameraTemperature );
+        grade.setTint( isBatch ? 42 : 0 );
+        if( !isBatch ) processingSetWhiteBalance( fixture.processing(), cameraTemperature, 0.0 );
+        ( isBatch ? batch : viewer ) = recordHeadlessSolve( grade, video, fixture.processing() );
+    }
+    std::fprintf( stderr, "AS-SHOT-PARITY camera=%d viewer: %s live=%s | %s\nAS-SHOT-PARITY camera=%d batch: %s live=%s | %s\n",
+                  cameraTemperature, qPrintable( viewer.receipt ), qPrintable( viewer.live ), qPrintable( viewer.meter ),
+                  cameraTemperature, qPrintable( batch.receipt ), qPrintable( batch.live ), qPrintable( batch.meter ) );
+    ASSERT_TRUE( viewer.applied && batch.applied );
+    ASSERT_FALSE( viewer.meter.isEmpty() || viewer.line.isEmpty() );
+    ASSERT_EQ( cameraTemperature, viewer.baselineTemperature );
+    ASSERT_TRUE( batch.meter == viewer.meter );        // rendered at the camera balance, before the first balance write
+    ASSERT_EQ( cameraTemperature, batch.baselineTemperature );
+    ASSERT_EQ( 0, viewer.baselineTint );
+    ASSERT_EQ( 0, batch.baselineTint );
+    ASSERT_TRUE( batch.line == viewer.line );
+    ASSERT_TRUE( batch.receipt == viewer.receipt );
+    ASSERT_TRUE( batch.live == viewer.live );
+}
+
 } // namespace
+
+TEST(LookAssistFixtureScene, ABatchSolveAtAKelvinCameraBalanceEqualsTheViewers)
+{
+    expectBatchSolvesLikeTheViewer( 9, 4300, 4300 );
+}
+
+TEST(LookAssistFixtureScene, ABatchSolveAtATungstenCameraBalanceEqualsTheViewers)
+{
+    expectBatchSolvesLikeTheViewer( 3, 0, 3200 );
+}
+
+TEST(LookAssistFixtureScene, ABatchSolveAtAShadeCameraBalanceEqualsTheViewers)
+{
+    expectBatchSolvesLikeTheViewer( 8, 0, 7000 );
+}
 
 TEST(LookAssistFixtureScene, FirstBatchSolveUsesTheSameBaselineAsTheViewer)
 {
-    QString viewer;
+    QString viewer, viewerMeter, viewerLine;
     for (int initial : {4300, -1})
     {
         MlvPipelineFixture fixture;
@@ -822,12 +915,16 @@ TEST(LookAssistFixtureScene, FirstBatchSolveUsesTheSameBaselineAsTheViewer)
         grade.setLookAssistBaselineValid(false);
         grade.setTemperature(initial);
         grade.setTint(initial == -1 ? 42 : 0);
-        ASSERT_TRUE(ReceiptApplier::applyHeadlessLookAssist(&grade, video, fixture.processing(), 0));
+        const SolveRecord solve = recordHeadlessSolve(grade, video, fixture.processing());
+        ASSERT_TRUE(solve.applied);
         ASSERT_TRUE(grade.lookAssistBaselineValid());
         ASSERT_EQ(4300, grade.lookAssistBaselineTemperature());
         ASSERT_EQ(0, grade.lookAssistBaselineTint());
-        if (initial == 4300) viewer = receiptLine(grade);
+        // BATCH-LOOK-ASSIST-AS-SHOT-BALANCE-1: both pictures of a manual Dual ISO clip are still rendered at the opened balance.
+        if (initial == 4300) { viewer = receiptLine(grade); viewerMeter = solve.meter; viewerLine = solve.line; }
         else ASSERT_TRUE(!viewer.isEmpty() && viewer == receiptLine(grade));
+        ASSERT_TRUE(!viewerMeter.isEmpty() && viewerMeter == solve.meter);
+        ASSERT_TRUE(!viewerLine.isEmpty() && viewerLine == solve.line);
     }
 }
 
