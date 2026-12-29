@@ -143,6 +143,11 @@ Resolution resolveReceiptDualIso( ReceiptSettings *receipt, mlvObject_t *mlvObje
     return r;
 }
 
+int checkAfterUserChoice( int check, int mode )
+{
+    return check == Found && mode == DISO_20BIT ? Found : Decided;
+}
+
 void clearForDefaultReceipt( ReceiptSettings *receipt )
 {
     if( !receipt ) return;

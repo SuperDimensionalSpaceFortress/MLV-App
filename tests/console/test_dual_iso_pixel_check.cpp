@@ -630,6 +630,36 @@ TEST(DualIsoPixelDecision, ADefaultReceiptIsATemplate)
     ASSERT_EQ( 0, chosen.dualIsoPixelCheck() );
 }
 
+TEST(DualIsoPixelDecision, OnOverAFindKeepsTheFind)
+{
+    // The GUI keeps mode 1 of a forced receipt without a merged frame only for Found. A click on On, or a paste of a found
+    // receipt, once made it Decided, and the next open switched Dual ISO off.
+    for( int check = 0; check <= 2; ++check )
+        for( int mode = 0; mode <= 2; ++mode )
+            ASSERT_EQ( check == 2 && mode == 1 ? 2 : 1, dualisopixels::checkAfterUserChoice( check, mode ) );
+
+    ReceiptSettings receipt;
+    FakeClip clip;
+    clip.letters = "yyyyy";
+    FakeVideo video( 5 );
+    resolve( &receipt, video, clip );
+    // copied and pasted: twice through the same rule
+    ReceiptSettings pasted;
+    pasted.setDualIso( receipt.dualIso() );
+    pasted.setDualIsoPixelCheck( dualisopixels::checkAfterUserChoice( receipt.dualIsoPixelCheck(), receipt.dualIso() ) );
+    pasted.setDualIsoPixelCheck( dualisopixels::checkAfterUserChoice( pasted.dualIsoPixelCheck(), pasted.dualIso() ) );
+    ASSERT_EQ( 1, pasted.dualIso() );
+    ASSERT_EQ( 2, pasted.dualIsoPixelCheck() );
+    // Off is the user's: it is Decided, and the clip is not asked again
+    receipt.setDualIso( 0 );
+    receipt.setDualIsoPixelCheck( dualisopixels::checkAfterUserChoice( receipt.dualIsoPixelCheck(), 0 ) );
+    ASSERT_EQ( 1, receipt.dualIsoPixelCheck() );
+    clip.reads = 0;
+    ASSERT_FALSE( resolve( &receipt, video, clip ).asked );
+    ASSERT_EQ( 0, clip.reads );
+    ASSERT_EQ( 0, receipt.dualIso() );
+}
+
 TEST(DualIsoPixelDecision, TheReceiptTag)
 {
     const auto read = []( const QByteArray &element )
@@ -755,7 +785,8 @@ TEST(DualIsoPixelGuiWiring, AClickOnADualIsoButtonIsTheUsersDecision)
         "{ ui->toolButtonDualIsoOff, ui->toolButtonDualIsoOn, ui->toolButtonDualIsoPreview } ) "
         "connect( button, &QAbstractButton::clicked, this, [this]() { markDualIsoDecidedByUser(); } );" ) ) );
     ASSERT_TRUE( memberBody( source, "void MainWindow::markDualIsoDecidedByUser()" ).contains(
-        QStringLiteral( "ACTIVE_RECEIPT->setDualIsoPixelCheck( dualisopixels::Decided );" ) ) );
+        QStringLiteral( "ACTIVE_RECEIPT->setDualIsoPixelCheck( dualisopixels::checkAfterUserChoice( "
+                        "ACTIVE_RECEIPT->dualIsoPixelCheck(), toolButtonDualIsoCurrentIndex() ) );" ) ) );
 }
 
 TEST(DualIsoPixelGuiWiring, TheFieldFollowsTheReceipt)
@@ -769,7 +800,8 @@ TEST(DualIsoPixelGuiWiring, TheFieldFollowsTheReceipt)
         { "void MainWindow::writeXmlElementsToFile(", "dualisopixels::writeReceiptXml( xmlWriter, receipt );" },
         { "void MainWindow::resetSliders( void )", "sliders->setDualIsoPixelCheck( dualisopixels::Decided );" },
         { "void MainWindow::replaceReceipt(",
-          "if( paste && cdui->checkBoxDualIso->isChecked() ) receiptTarget->setDualIsoPixelCheck( dualisopixels::Decided );" },
+          "if( paste && cdui->checkBoxDualIso->isChecked() ) receiptTarget->setDualIsoPixelCheck( "
+          "dualisopixels::checkAfterUserChoice( receiptSource->dualIsoPixelCheck(), receiptSource->dualIso() ) );" },
         { "bool MainWindow::addClipToExportQueue(", "receipt->setDualIsoPixelCheck( GET_RECEIPT( row )->dualIsoPixelCheck() );" },
         { "void MainWindow::on_actionResetReceipt_triggered()",
           "ACTIVE_RECEIPT->setDualIsoPixelCheck( receipt->dualIsoPixelCheck() );" },

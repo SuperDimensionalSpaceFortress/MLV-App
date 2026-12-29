@@ -26291,8 +26291,8 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoPattern( receiptSource->dualIsoPattern() );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoEvCorrection( receiptSource->dualIsoEvCorrection() );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoBlackDelta( receiptSource->dualIsoBlackDelta() );
-    // AUTO-DISO-PIXEL-RESCUE-1: pasting the Dual ISO box is a decision for the target, whatever the source's own check said
-    if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoPixelCheck( dualisopixels::Decided );
+    // AUTO-DISO-PIXEL-RESCUE-1: pasting the Dual ISO box is a decision for the target. A find pasted with its mode stays one.
+    if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoPixelCheck( dualisopixels::checkAfterUserChoice( receiptSource->dualIsoPixelCheck(), receiptSource->dualIso() ) );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoInterpolation( receiptSource->dualIsoInterpolation() );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoAliasMap( receiptSource->dualIsoAliasMap() );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoFrBlending( receiptSource->dualIsoFrBlending() );
@@ -48436,7 +48436,9 @@ void MainWindow::markDualIsoDecidedByUser()
     if( !m_fileLoaded || m_setSliders || m_slidersDetachedFromReceipt || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 )
         return;
     if( !receiptOwnedByLoadedClip( "dual_iso.mark" ) || !ACTIVE_RECEIPT ) return;
-    ACTIVE_RECEIPT->setDualIsoPixelCheck( dualisopixels::Decided );
+    // clicked() comes after the button changed, so the current index is the mode the user wants
+    ACTIVE_RECEIPT->setDualIsoPixelCheck(
+        dualisopixels::checkAfterUserChoice( ACTIVE_RECEIPT->dualIsoPixelCheck(), toolButtonDualIsoCurrentIndex() ) );
 }
 
 // RAW-LEVELS-AUTO-DETECT-1: a real user action on a RAW level (slider action or the numeric entry) owns the levels.

@@ -79,11 +79,16 @@ bool disabledByEnvironment();
  * The answer belongs to the receipt, like every other setting in it: a file replaced at the same path, or a found receipt
  * applied to another clip, is not asked again.
  * A rendered batch export decides BEFORE this whether a frame that cannot be merged stops it (requireForcedHq in
- * BatchRunner). A found clip therefore exports such a frame unmerged, as a clip with a Dual ISO header does; only a receipt
- * that asked for the forced mode itself stops there. */
+ * BatchRunner). A clip that this export itself finds therefore exports such a frame unmerged, as a clip with a Dual ISO
+ * header does. A receipt that already holds the forced mode stops there, also when an earlier find put it in. */
 Resolution resolveReceiptDualIso( ReceiptSettings *receipt, mlvObject_t *mlvObject,
                                   const rawlevels::FrameReader &reader = rawlevels::FrameReader(),
                                   const rawlevels::Clock &clock = rawlevels::Clock() );
+
+/* The field after the user clicked a Dual ISO button or pasted the Dual ISO box. `check` and `mode` are the field and the mode
+ * that the choice leaves in place: On over a find keeps it Found, because only a found receipt keeps mode 1 when the GUI
+ * applies it before a frame was merged. Everything else is Decided. The clip is not asked again either way. */
+int checkAfterUserChoice( int check, int mode );
 
 /* A DEFAULT receipt is a template: the check goes back to NotAsked, and a mode that was FOUND on the clip the template was
  * saved from goes back to a new receipt's, so the next clip is asked for itself. That holds for a template with Dual ISO off
