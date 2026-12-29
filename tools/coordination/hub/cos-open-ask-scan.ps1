@@ -1,4 +1,6 @@
 # cos-open-ask-scan.ps1 - COS-OPEN-ASK-SCAN-1: make the CoS response duty mechanical.
+# TRACKED HOME (HUB-TOOLS-TRACKED-1): this is the tracked, profile-driven copy; the live .claude-state\fleet-runs\hub-tools path holds its own copy until cutover. Unbound profile-backed parameters take hub-profile.json.
+# COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1: a top-level `## Grok CoS ask` / `### Grok CoS ask` heading is an ask too (explicit; never inside a code block, quote, list item or HTML block). See HasAskText.
 #   pwsh -NoProfile -File cos-open-ask-scan.ps1 [-BusRoot <clone>] [-Ref origin/master] [-Repo owner/name] [-OutFile <md>] [-FixtureDir <dir>] [-RepoAlias <former repo name>] [-PrStateFile <json>]
 # COS-SCAN-NO-HEADER-ADVISORY-PARSE-1 r2 (2026-11-04: 7 bus files UNKNOWN reason=no-header, PRs 742 717 743 744 746 747 447): Dot's advisory records have no `key: value` header. Parse-AdvisoryRecord reads both shapes
 #   (bus H1 `# <repo> PR #<n> / <sha> / ADVISORY` + `Primary dot | <utc> |`, and the PR-comment form `ADVISORY[ follow-up] / #<pr> / <sha> / primary dot`); verdict = advisory, ask_utc = the Primary dot time, else the oldest owner
@@ -27,7 +29,7 @@
 #      and an owner-account PR comment that holds one; an ACK answers it only when it is newer (strictly newer than a section / comment ask). An owner comment that itself starts with ACK: / DISTINGUISH: is never an ask.
 #   2. an ACK request in the bus text OR in an owner-account PR comment newer than the bus header is an ask whatever the header verdict says (OPEN PRs; CLOSED / MERGED keep the -ExplicitOnly rule).
 #      A green-header file with no ask text is therefore probed (`gh pr view`) when its PR is OPEN; the PR states come from ONE `gh pr list --state all` call (a failed call = UNKNOWN pr=- reason=pr-state-list-failed, exit 20).
-#   3. bus headers naming the repo's former name (-RepoAlias, default layibabalola/MLV-App) are scanned normally; a truly foreign repo header stays UNKNOWN + exit 20.
+#   3. bus headers naming the repo's former name (-RepoAlias, taken from the profile's repoAliases) are scanned normally; a truly foreign repo header stays UNKNOWN + exit 20.
 #   UNANSWERED and ANSWERED rows end with ` ask_src=<header|bus-commit|section|comment|bus-commit-latest>` (where the ask time came from).
 # COS-SCAN-UNDATED-ASK-1 r1b (sol SG-08): a follow-up ask appended to a bus file under an UNSTAMPED heading has no time of its own, so an older ACK looked like an answer to it. The commit time of the NEWEST bus commit that
 #   changed the file (`git log -1 --format=%cI <ref> -- <file>`) is now one more ask-time candidate (ask_src=bus-commit-latest): it applies when the file's text holds an ACK request (same HasAskText rule as the file, -ExplicitOnly on
@@ -190,15 +192,15 @@
 #   and PR state from <N>.state.txt (OPEN|CLOSED|MERGED) instead of gh. Only PRs that carry an ask need those two files.
 # Every external call is bounded by a timeout and fails to UNKNOWN. ASCII only, PowerShell 7.
 param(
-    [string]$BusRoot = 'C:\!Layi Wkspc\softwarefactory-fleet-doctrine',
-    [string]$Ref = 'origin/master',
-    [string]$Repo = 'SuperDimensionalSpaceFortress/MLV-App',
-    [string]$OwnerLogin = 'layibabalola',
-    [string]$OutFile = 'C:\!Layi Wkspc\MLV-App\.claude-state\heartbeat\cos-open-asks.md',
+    [string]$BusRoot,
+    [string]$Ref,
+    [string]$Repo,
+    [string]$OwnerLogin,
+    [string]$OutFile,
     [string]$FixtureDir = '',
-    [string]$FeedbackPath = 'cos-feedback/mlv-app',
-    # COS-SCAN-LATEST-ASK-1 r1: repo names a bus header may carry for THIS repo (it was layibabalola/MLV-App before the org move; GitHub redirects it, PR numbers are unchanged). Passing -RepoAlias REPLACES the list.
-    [string[]]$RepoAlias = @('layibabalola/MLV-App'),
+    [string]$FeedbackPath,
+    # COS-SCAN-LATEST-ASK-1 r1: repo names a bus header may carry for THIS repo (the repo's pre-transfer name, listed in the profile's repoAliases; GitHub redirects it, PR numbers are unchanged). Passing -RepoAlias REPLACES the list.
+    [string[]]$RepoAlias,
     # test seam: a JSON array of { number, state } read instead of `gh pr list --state all` (the scan asks GitHub for every PR's state once)
     [string]$PrStateFile = '',
     # COS-SCAN-EDITED-COMMENT-ASK-1 (sol SG-10) test seam for the live path: <N>.view.json stands for `gh pr view --json state`,
@@ -237,13 +239,39 @@ param(
     [string]$BusCacheFile = '',
     # COS-SCAN-BUS-PHASE-BUDGET-1 r3 (H6): TEST SEAM. Milliseconds slept before each bus record read, honoured only on a seam run (see the header note); a live run ignores it.
     [ValidateRange(0, 60000)]
-    [int]$BusReadDelayMs = 0
+    [int]$BusReadDelayMs = 0,
+    # HUB-TOOLS-TRACKED-1: the profile that backs BusRoot, Ref, Repo, OwnerLogin, OutFile, FeedbackPath and RepoAlias when they are not passed.
+    [string]$ProfilePath = (Join-Path $PSScriptRoot 'hub-profile.json')
 )
 # r8b (adversary pass 3c003dc2 A1): ValidateScript checks each ELEMENT of a collection, so @(0), @() and @(1,2) passed it; only ONE string or ONE int / long is taken. Anything else exits 1 before any row or call.
 if (-not ($MaxEditHistoryCalls -is [string] -or $MaxEditHistoryCalls -is [int] -or $MaxEditHistoryCalls -is [long])) {
     [Console]::Error.WriteLine("cos-open-ask-scan: -MaxEditHistoryCalls must be ONE whole number 0..$([int]::MaxValue) (got $(if ($null -eq $MaxEditHistoryCalls) { 'null' } else { $MaxEditHistoryCalls.GetType().Name }))"); exit 1
 }
 $MaxEditHistoryCalls = [int]$MaxEditHistoryCalls   # r8b: validated above, so this conversion is exact
+# HUB-TOOLS-TRACKED-1: resolve the profile-backed parameters. Bound vs unbound is decided by $PSBoundParameters, never by emptiness: a BOUND -OutFile '' stays '' (no file; merge-enqueue.ps1's call shape).
+# The profile is loaded only when at least one of them is unbound. A profile that cannot be used is a blind scan: UNKNOWN pr=-, no file, exit 20.
+$profileBacked = @('BusRoot', 'Ref', 'Repo', 'OwnerLogin', 'OutFile', 'FeedbackPath', 'RepoAlias')
+if (@($profileBacked | Where-Object { -not $PSBoundParameters.ContainsKey($_) }).Count -gt 0) {
+    $profileFail = ''
+    try {
+        Import-Module (Join-Path $PSScriptRoot 'HubProfile.psm1') -Force -ErrorAction Stop
+        $hubProfile = Get-HubProfile -Path $ProfilePath
+    } catch {
+        $profileFail = if ($_.Exception.GetType().Name -eq 'HubProfileMissingKeyException') { "hub-profile-missing-key key=$($_.Exception.Key)" } else { "hub-profile-unreadable path=$ProfilePath" }
+    }
+    if ($profileFail) {
+        Write-Output "UNKNOWN pr=- reason=$profileFail"
+        Write-Output 'COS_OPEN_ASKS unanswered=0 answered=0 skipped=0 unknown=1'
+        exit 20
+    }
+    if (-not $PSBoundParameters.ContainsKey('BusRoot')) { $BusRoot = [string]$hubProfile.busRoot }
+    if (-not $PSBoundParameters.ContainsKey('Ref')) { $Ref = [string]$hubProfile.busRef }
+    if (-not $PSBoundParameters.ContainsKey('Repo')) { $Repo = [string]$hubProfile.repoSlug }
+    if (-not $PSBoundParameters.ContainsKey('OwnerLogin')) { $OwnerLogin = [string]$hubProfile.ownerLogin }
+    if (-not $PSBoundParameters.ContainsKey('OutFile')) { $OutFile = Join-Path ([string]$hubProfile.boardRoot) ([string]$hubProfile.cosOpenAsksOutFile) }
+    if (-not $PSBoundParameters.ContainsKey('FeedbackPath')) { $FeedbackPath = [string]$hubProfile.cosFeedbackPath }
+    if (-not $PSBoundParameters.ContainsKey('RepoAlias')) { $RepoAlias = [string[]]@($hubProfile.repoAliases) }
+}
 $ErrorActionPreference = 'Continue'
 $inv = [Globalization.CultureInfo]::InvariantCulture
 # GH-PR-LIST-GRAPHQL-EMPTY-FAILCLOSED-1 r1: the shared empty-list guard (GhPrListGuard.ps1 beside this file). Missing or broken = the PR-state list fails closed when it is empty.
@@ -627,6 +655,9 @@ function ToUtc($v) {
 }
 function Fmt($d) { if ($null -eq $d) { 'UNKNOWN' } else { $d.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", $inv) } }
 
+# COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1 (adversary 3db707c6:A5): an ask time with no representable +24 h prints deadline=UNKNOWN; the row stays UNANSWERED.
+function Get-AskDeadline($When) { if ($null -eq $When) { return 'UNKNOWN' }; try { return (Fmt $When.AddHours(24)) } catch { return 'UNKNOWN' } }
+
 function HeaderPrField($H) {
     # ' header_pr=<n>' (digits only, the first number in the header's pr value) or '' when the header is absent or names no PR.
     if ($null -ne $H -and $H.ContainsKey('pr') -and ([string]$H['pr']) -match '(\d+)') { return " header_pr=$($Matches[1])" }
@@ -766,13 +797,75 @@ function ParseFeedback([string]$Text, $FallbackWhen = $null) {
 # The ask test. Default = the three patterns below (deliberately wide: a spurious ACK is cheap, a missed ask is not).
 # -ExplicitOnly = the first two only (an explicit ACK request); used for CLOSED / MERGED PRs, where a line that merely mentions ACK and DISTINGUISH together is prose about the duty, not an ask.
 # merge-gate-tip-legs.ps1 carries a copy of this function (Test-MergeGateAskText); Test-MergeGateTipLegs.ps1 row W9 fails if the two drift apart.
-function HasAskText([string]$Text, [switch]$ExplicitOnly) {
-    foreach ($line in ($Text -split "\r?\n")) {
-        if ($line -match '(?i)\bACK\s+(required|requested|request)\b') { return $true }
-        if ($line -match '(?i)\bACK\s*:\s*(<\s*[A-Za-z]|plan)' -or $line -match '(?i)starting\s+with\s+\W{0,4}ACK\b') { return $true }   # 'ACK: <plan or ETA>' and any other 'ACK: <placeholder>' (pr-409: 'Reply ACK: <owner-decision link ...>')
-        if (-not $ExplicitOnly -and $line -match '(?i)\bACK\b' -and $line -match '(?i)\bDISTINGUISH\b') { return $true }
+#   COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1: a top-level ATX heading `## Grok CoS ask` / `### Grok CoS ask` is an ask too (the three text patterns are unchanged; the Grok rule sits outside them).
+#   Headings come from a CommonMark parse of the WHOLE document (Markdig, which PowerShell 7 ships for ConvertFrom-Markdown): a heading in a fenced or indented code block, an HTML
+#   comment or block, a quote or a list item is not one.
+#   Self-contained on purpose: Post-CosReply.ps1 loads this function ALONE (AST extract).
+#   -HeadingsOnly returns the document's top-level ATX headings instead, a list of @{ line (0-based, lines split on CR LF / CR / LF); level; text; grok (a Grok ask) }, or $null when the
+#   parser refuses the document (Markdig: nested deeper than 128). The scanner reads that list once per document and hands it back with -Headings, so nothing is parsed twice; `-Headings @()`
+#   = the text rules alone, for a section of a document (a section is never parsed on its own: its headings may use links defined elsewhere). A refused document has no known headings:
+#   the scanner reports it UNKNOWN, and this function alone answers $true (no ask cannot be shown).
+#   History: r1 tracked fences line by line (adversary 6cc2fac5:A1-A4); r1b matched raw heading lines and turned lone CRs into spaces (adversary 3db707c6:A1-A4); r1c looked for the raw
+#   word Grok before parsing and parsed each section on its own (adversary 414aa1cd:A1-A2); r2 accepted literal prefixes and read a refused document line by line (adversary 0799ec51:A1-A5);
+#   r2c never parsed a document with no '#' (adversary b83666c0:A3).
+function HasAskText([string]$Text, [switch]$ExplicitOnly, [switch]$HeadingsOnly, $Headings = $null) {
+    if (-not $HeadingsOnly) {
+        foreach ($line in ($Text -split "\r?\n")) {
+            if ($line -match '(?i)\bACK\s+(required|requested|request)\b') { return $true }
+            if ($line -match '(?i)\bACK\s*:\s*(<\s*[A-Za-z]|plan)' -or $line -match '(?i)starting\s+with\s+\W{0,4}ACK\b') { return $true }   # 'ACK: <plan or ETA>' and any other 'ACK: <placeholder>' (pr-409: 'Reply ACK: <owner-decision link ...>')
+            if (-not $ExplicitOnly -and $line -match '(?i)\bACK\b' -and $line -match '(?i)\bDISTINGUISH\b') { return $true }
+        }
     }
+    if ($null -eq $Headings) {
+        $Headings = [Collections.Generic.List[object]]::new()
+        # every document goes through the parser, one with no '#' too: only the parser can say that it refuses it (adversary b83666c0:A3)
+        try {
+            foreach ($b in [Markdig.Markdown]::Parse(($Text -replace '\r\n|\r', "`n"))) {
+                if ($b -isnot [Markdig.Syntax.HeadingBlock] -or $b.IsSetext) { continue }
+                $sb = [Text.StringBuilder]::new()
+                if ($null -ne $b.Inline) {
+                    $todo = [Collections.Generic.Stack[object]]::new(); $todo.Push($b.Inline)
+                    while ($todo.Count -gt 0) {   # document order, each container before its children; an image shows no text (its children are the alt text)
+                        $x = $todo.Pop()
+                        if ($x -is [Markdig.Syntax.Inlines.LiteralInline]) { [void]$sb.Append($x.Content.ToString()) }
+                        elseif ($x -is [Markdig.Syntax.Inlines.CodeInline]) { [void]$sb.Append([string]$x.Content) }
+                        elseif ($x -is [Markdig.Syntax.Inlines.HtmlEntityInline]) { [void]$sb.Append($x.Transcoded.ToString()) }
+                        elseif ($x -is [Markdig.Syntax.Inlines.AutolinkInline]) { [void]$sb.Append([string]$x.Url) }
+                        elseif ($x -is [Markdig.Syntax.Inlines.LineBreakInline]) { [void]$sb.Append(' ') }
+                        elseif ($x -is [Markdig.Syntax.Inlines.HtmlInline]) { if ([string]$x.Tag -match '^<br(?=[\s/>])') { [void]$sb.Append(' ') } }
+                        elseif ($x -is [Markdig.Syntax.Inlines.DelimiterInline]) { [void]$sb.Append($x.ToLiteral()) }   # a '[' that opens no link renders as '['
+                        if ($x -is [Markdig.Syntax.Inlines.ContainerInline] -and -not ($x -is [Markdig.Syntax.Inlines.LinkInline] -and $x.IsImage)) {
+                            for ($kid = $x.LastChild; $null -ne $kid; $kid = $kid.PreviousSibling) { $todo.Push($kid) }
+                        }
+                    }
+                }
+                # .NET regexes see a character beyond U+FFFF as two non-word halves: a letter, mark or digit there is written 'xx', so it stays part of its word (an emoji stays as it is)
+                # Format characters (Cf: soft hyphen, zero-width space) show nothing and are dropped, on either side of U+FFFF, except the ones that do show: Unicode's
+                # Prepended_Concatenation_Mark characters, for example U+06DD (adversary 56a75683:A2).
+                $t = $sb.ToString() -replace '[\p{Cf}-[\u0600-\u0605\u06DD\u070F\u0890\u0891\u08E2]]', ''
+                $t = [regex]::Replace($t, '[\uD800-\uDBFF][\uDC00-\uDFFF]', {
+                        param($pair)
+                        $cp = [char]::ConvertToUtf32($pair.Value, 0); $cat = [Globalization.CharUnicodeInfo]::GetUnicodeCategory($cp)
+                        if ([int]$cat -le 8) { 'xx' } elseif ($cat -eq 'Format' -and $cp -notin 0x110BD, 0x110CD) { '' } else { $pair.Value }
+                    }).Trim()
+                # whole words: not followed by a word character, a mark or a hyphen (ASCII, U+2010, U+2011, small and full-width forms)
+                $grok = ($b.Level -in 2, 3 -and $t -match '^Grok\s+CoS\s+asks?(?![\w\p{M}\-\u2010\u2011\uFE63\uFF0D])')
+                $Headings.Add([pscustomobject]@{ line = [int]$b.Line; level = [int]$b.Level; text = $t; grok = $grok })
+            }
+        } catch { if ($HeadingsOnly) { return $null } else { return $true } }
+    }
+    if ($HeadingsOnly) { return , $Headings }
+    foreach ($hd in $Headings) { if ($hd.grok) { return $true } }
     return $false
+}
+
+# An owner comment / review body: $true = an ask, $false = none, $null = no text rule applies and the parser refuses the body, so its headings are unknown.
+function Test-OwnerAsk([string]$Body, [bool]$ExplicitOnly) {
+    if (HasAskText $Body -ExplicitOnly:$ExplicitOnly -Headings @()) { return $true }
+    if (-not $Body.Contains('#')) { return $false }   # no ATX heading without a raw '#', so a refusal would hide none (its WORDS may be spelled with entities: never tested raw)
+    $hd = HasAskText $Body -HeadingsOnly
+    if ($null -eq $hd) { return $null }
+    return (@($hd | Where-Object { $_.grok }).Count -gt 0)
 }
 
 # COS-SCAN-OPEN-PR-NEEDS-READ-IS-UNANSWERED-1 r1: the ask text of a needs-read record as ONE printable token: the first sentence holding ACK on the first line that asks (HasAskText, or
@@ -813,9 +906,10 @@ function Test-ThreadAsk([string]$Body) {
     return $false
 }
 # the bus pass's comment test (HasAskText or Test-FollowUpAsk), on the same probes. HasAskText itself is unchanged (merge-gate-tip-legs.ps1 pins a copy of its patterns).
+# COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1: $null = no text rule applies and the parser refuses the body (Test-OwnerAsk); the caller counts it as a refused document.
 function Test-OwnerCommentAsk([string]$Body, [bool]$ExplicitOnly) {
-    foreach ($probe in (Get-AskProbes $Body)) { if ((HasAskText $probe -ExplicitOnly:$ExplicitOnly) -or (Test-FollowUpAsk $probe)) { return $true } }
-    return $false
+    foreach ($probe in (Get-AskProbes $Body)) { if ((HasAskText $probe -ExplicitOnly:$ExplicitOnly -Headings @()) -or (Test-FollowUpAsk $probe)) { return $true } }
+    return (Test-OwnerAsk $Body $ExplicitOnly)
 }
 function Test-ThreadAskText([string]$Body) {
     if ($Body -match '^\s*(ACK|DISTINGUISH):') { return $false }
@@ -1338,24 +1432,34 @@ function Get-FeedbackLatestCommitTime($Entry) {
 
 # COS-SCAN-LATEST-ASK-1 r1: a later ask inside the same bus file. A heading carrying a UTC stamp (`## Iverson single-model verification (2026-10-16T15:49Z, ...)`) opens a section that runs to the next
 # heading of the same or a higher level (sub-headings belong to it); when that section's text holds an ACK request (HasAskText, same -ExplicitOnly rule as the file) the stamp is an ask time.
-function Get-StampedAskTimes([string]$Body, [bool]$ExplicitOnly) {
+# $Text is the WHOLE document (for a bus file, header block included); $Headings is HasAskText -HeadingsOnly of that same text (read here when not passed).
+function Get-StampedAskTimes([string]$Text, [bool]$ExplicitOnly, $Headings = $null) {
     $times = [Collections.Generic.List[object]]::new()
-    $lines = $Body -split "\r?\n"
-    for ($i = 0; $i -lt $lines.Count; $i++) {
-        $hm = [regex]::Match($lines[$i], '^(#{1,6})\s+(.*)$')
-        if (-not $hm.Success) { continue }
-        $sm = [regex]::Match($hm.Groups[2].Value, '\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?)Z\b')
-        if (-not $sm.Success) { continue }
-        $when = ToUtc ($sm.Groups[1].Value + 'Z')
-        if ($null -eq $when) { continue }
-        $level = $hm.Groups[1].Value.Length
-        $j = $i + 1
-        while ($j -lt $lines.Count) {
-            $nm = [regex]::Match($lines[$j], '^(#{1,6})\s')
-            if ($nm.Success -and $nm.Groups[1].Value.Length -le $level) { break }
-            $j++
+    # COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1 (adversary 6cc2fac5:A1, A3; 3db707c6:A1, A4, A5): the section headings are the text's top-level ATX headings from HasAskText -HeadingsOnly (the
+    # reader the Grok rule uses), so a heading inside a fence (or a quote, list item or HTML block) neither opens nor ends a section, a heading indented one to three spaces does both, and
+    # the stamp is read from the heading's RENDERED text (a link destination never dates an ask). A stamp too late to carry a 24 h deadline is no ask time. Was: every line matching
+    # '^(#{1,6})\s+(.*)$' opened a section (stamp from the raw text) and every '^(#{1,6})\s' line ended one, fenced or not; a 1-3 space indent did neither.
+    # A section asks when one of its own headings is a Grok ask in the whole document's list, or when its raw text (line ends kept as they are) meets a text rule. It is never parsed on
+    # its own: it would lose the link references defined outside it (adversary 414aa1cd:A2).
+    $parts = [regex]::Split($Text, '(\r\n|\r|\n)')   # line, line end, line, line end, ..., line: line n is $parts[2n]
+    $heads = $Headings
+    if ($null -eq $heads) { $heads = HasAskText $Text -HeadingsOnly }   # a List (returned whole, never unrolled; @() here would wrap it in a one-element array)
+    if ($null -eq $heads) { return , $times }   # the parser refuses the document: no known section
+    for ($h = 0; $h -lt $heads.Count; $h++) {
+        $i = $heads[$h].line
+        $when = $null   # the heading's first USABLE stamp: one that is no date, or has no +24 h, never hides the next one (adversary 465a382d:A3)
+        foreach ($sm in [regex]::Matches([string]$heads[$h].text, '(?<![\w\p{M}])(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?)Z(?![\w\p{M}])')) {   # not \b: it does not see a spacing or enclosing mark (adversary b83666c0:A2)
+            $when = ToUtc ($sm.Groups[1].Value + 'Z')
+            if ($null -ne $when) { try { $null = $when.AddHours(24); break } catch { $when = $null } }
         }
-        if (HasAskText (($lines[$i..($j - 1)]) -join "`n") -ExplicitOnly:$ExplicitOnly) { $times.Add($when) }
+        if ($null -eq $when) { continue }
+        $level = $heads[$h].level
+        $last = $parts.Count - 1; $asks = $heads[$h].grok
+        for ($q = $h + 1; $q -lt $heads.Count; $q++) {
+            if ($heads[$q].level -le $level) { $last = 2 * $heads[$q].line - 1; break }
+            if ($heads[$q].grok) { $asks = $true }
+        }
+        if ($asks -or (HasAskText ($parts[(2 * $i)..$last] -join '') -ExplicitOnly:$ExplicitOnly -Headings @())) { $times.Add($when) }
     }
     return , $times
 }
@@ -1569,12 +1673,18 @@ function Send-NewRows {
 # Read strictly (strict UTF-8, System.Text.Json, exact member names, no duplicate or unknown name, every entry's base64 decodes to strict UTF-8 bytes whose git blob hash is its oid, its
 # path is a record path under -FeedbackPath naming its pr, no path twice (ordinal)). ANY failure makes the WHOLE file a miss (state unreadable); a well-formed file of another key is a miss
 # too (other-*). A loaded entry is then served only when its oid is the blob id the pinned commit lists for that path (the hit test in the bus read, below).
-$script:busCacheOn = $false; $script:busCachePath = ''; $script:busCacheState = 'off'; $script:busCacheHits = 0; $script:busCacheMisses = 0; $script:busCacheStored = 0; $script:busCacheSaveErr = ''
+# HUB-TOOLS-TRACKED-1: run from the tracked home (tools\coordination\hub) the cache files go to the checkout's gitignored .claude-state\hub-autopilot, never into tracked folders.
+# Anywhere else (the hub's board-local copy) the paths are the ones the live scan used.
+function Get-ScanStateDir([string]$Here) {
+    if ([string]::Equals((Split-Path -Leaf $Here), 'hub', [StringComparison]::Ordinal)) { return (Join-Path (Split-Path (Split-Path (Split-Path $Here -Parent) -Parent) -Parent) '.claude-state\hub-autopilot') }
+    return $Here
+}
+$script:busCacheOn = $false; $script:busCachePath = '';$script:busCacheState = 'off'; $script:busCacheHits = 0; $script:busCacheMisses = 0; $script:busCacheStored = 0; $script:busCacheSaveErr = ''
 $script:busCacheOidMismatch = 0; $script:busCacheNotStored = 0; $script:busCacheTmpCleaned = 0   # r2: B3 / B3 / H4 counters (each printed only when > 0)
 if (-not $FixtureDir) {
     if ($BusCacheFile -ceq 'off') { }
     elseif ($BusCacheFile) { $script:busCachePath = $BusCacheFile }
-    elseif ($GhExe -ceq 'gh' -and -not $PrStateFile -and -not $GhDataDir) { $script:busCachePath = Join-Path $PSScriptRoot 'cos-scan-bus-cache.json' }
+    elseif ($GhExe -ceq 'gh' -and -not $PrStateFile -and -not $GhDataDir) { $script:busCachePath = Join-Path (Get-ScanStateDir $PSScriptRoot) 'cos-scan-bus-cache.json' }
 }
 function Get-ScanSelfSha {
     try { return ([BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($PSCommandPath))) -replace '-', '').ToLowerInvariant() } catch { return '' }
@@ -2011,7 +2121,7 @@ $script:listMax = ''
 if (-not $FixtureDir -and -not $GhDataDir -and $CacheMaxAgeMin -gt 0 -and $files.Count -gt 0) {
     if ($CacheFile -ceq 'off') { }
     elseif ($CacheFile) { $script:cachePath = $CacheFile }
-    elseif ($GhExe -ceq 'gh' -and -not $PrStateFile) { $script:cachePath = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'hub-autopilot\cos-scan-cache.json' }
+    elseif ($GhExe -ceq 'gh' -and -not $PrStateFile) { $script:cachePath = $(if ([string]::Equals((Split-Path -Leaf $PSScriptRoot), 'hub', [StringComparison]::Ordinal)) { Join-Path (Get-ScanStateDir $PSScriptRoot) 'cos-scan-cache.json' } else { Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'hub-autopilot\cos-scan-cache.json' }) }
 }
 function Read-ScanCache([string]$Path) {
     $map = @{}
@@ -2365,8 +2475,11 @@ foreach ($e in $busQueue) {
     # r4 (key sol r3 S1 class sweep): ORDINAL, so a verdict carrying an ignorable code point ("merge-when-ci-green<U+00AD>", a NUL) is not taken for the green verdict (culture -ne
     # called them equal: no ask, NOASK); an unrecognised verdict is a non-green verdict, an ask, as any other. The owner-login compares below are OrdinalIgnoreCase for the same reason
     # (a seam login "layibabalola<NUL>" was the owner under -ieq; the live login is already ASCII-only by the GraphQL schema).
-    $askCand = (-not [string]::Equals([string]$verdict, 'merge-when-ci-green', [StringComparison]::Ordinal)) -or (HasAskText $e.text)
-    $explicit = HasAskText $e.text -ExplicitOnly
+    # COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1: the file is parsed once, here; every later question about its headings uses $busHeads. A file the parser refuses has no known headings or sections: UNKNOWN, never a guess.
+    $busHeads = HasAskText $e.text -HeadingsOnly
+    if ($null -eq $busHeads) { $out.Add("UNKNOWN pr=$n reason=markdown-unparsable$hp"); $counts.unknown++; continue }
+    $askCand = (-not [string]::Equals([string]$verdict, 'merge-when-ci-green', [StringComparison]::Ordinal)) -or (HasAskText $e.text -Headings $busHeads)
+    $explicit = HasAskText $e.text -ExplicitOnly -Headings $busHeads
 
     $headFull = if ($h.ContainsKey('head')) { $h['head'] } else { '' }
     $head8 = if ($headFull.Length -ge 8) { $headFull.Substring(0, 8) } elseif ($headFull) { $headFull } else { 'unknown' }
@@ -2656,7 +2769,7 @@ foreach ($e in $busQueue) {
         if ($nrHit -and $nrRef) { $out.Add("UNKNOWN pr=$n reason=needs-read ref=$nrRef$hp"); $counts.unknown++ }   # an unreadable owner ADVISORY comment may be a newer ask (same rule as below)
         elseif ($nrHit) { $out.Add("ANSWERED pr=$n by=$($nrHit.id) $(Fmt $nrHit.created) author=$($nrHit.author) kind=$nrKind ref=$nrBus ask_src=needs-read"); $counts.answered++; $busAsk[[int]$n] = $nrAsk }
         else {
-            $nrDl = if ($null -ne $nrAsk) { Fmt $nrAsk.AddHours(24) } else { 'UNKNOWN' }
+            $nrDl = Get-AskDeadline $nrAsk
             $out.Add("UNANSWERED pr=$n head=$head8 ask_utc=$(Fmt $nrAsk) deadline=$nrDl ref=$nrBus ask=$(Get-NeedsReadAskTok ([string]$e.text)) ask_src=needs-read"); $counts.unanswered++; $busOpen[[int]$n] = $true
             if ($null -ne $nrAsk) { $busAsk[[int]$n] = $nrAsk }
         }
@@ -2666,7 +2779,7 @@ foreach ($e in $busQueue) {
     # section of the bus file that holds an ACK request (section), an owner-account PR comment newer than that which holds one (comment). On a CLOSED / MERGED PR only explicit requests count in all three.
     $explicitOnly = ($state -ne 'OPEN')
     $askUtc = $p.when; $askSrc = if ($p.src -eq 'bus-commit') { 'bus-commit' } elseif ($p.src -eq 'advisory-comment') { 'comment' } else { 'header' }
-    $stamps = Get-StampedAskTimes $p.body $explicitOnly
+    $stamps = Get-StampedAskTimes $e.text $explicitOnly $busHeads
     foreach ($st in $stamps) { if ($st -gt $askUtc) { $askUtc = $st; $askSrc = 'section' } }
     $ownComments = @($comments | Where-Object { $null -ne $_.created -and [string]::Equals(([string]$_.author).Trim(), [string]$OwnerLogin, [StringComparison]::OrdinalIgnoreCase) } | Sort-Object { $_.created })
     # COS-HEADER-AHEAD-OF-ASK-COMMENT-1 r2: the bus header is written minutes AFTER the CoS ask comment it names (#468 r10 +7 min, #465 r7 +11 min, #470 +58 s), so an ACK posted in between read as older than the ask.
@@ -2686,11 +2799,12 @@ foreach ($e in $busQueue) {
     # (its lo bound is never earlier), an owner review ask at its updated time (reviews are never history-read), the newest bus commit at its time (read here, before any history read: it was read
     # after the comment loop, the same call, the same UNKNOWN when unreadable). Each later loop only RAISES the bounds to these times, so an edit older than $laterAsk decides nothing.
     $lcPre = $null
-    if ($p.src -ne 'bus-commit' -and (HasAskText $e.text -ExplicitOnly:$explicitOnly)) {
+    $refused = [Collections.Generic.List[object]]::new()   # COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1: times of the owner comments / reviews the parser refuses: each may hold a heading ask
+    if ($p.src -ne 'bus-commit' -and (HasAskText $e.text -ExplicitOnly:$explicitOnly -Headings $busHeads)) {
         $lcPre = Get-FeedbackLatestCommitTime $e
         if ($lcPre.state -eq 'unreadable') { $out.Add("UNKNOWN pr=$n reason=latest-commit-time-unreadable$hp"); $counts.unknown++; continue }
     }
-    $laterTimes = @($ownComments | Where-Object { $_.body -notmatch '^\s*(ACK|DISTINGUISH):' -and (Test-OwnerCommentAsk $_.body $explicitOnly) } | ForEach-Object { $_.created })
+    $laterTimes = @($ownComments | Where-Object { $_.body -cnotmatch '^\s*(ACK|DISTINGUISH):' -and (Test-OwnerCommentAsk $_.body $explicitOnly) } | ForEach-Object { $_.created })
     $laterTimes += @($reviews | Where-Object { $null -ne $_.created -and $null -ne $_.updated -and [string]::Equals(([string]$_.author).Trim(), [string]$OwnerLogin, [StringComparison]::OrdinalIgnoreCase) -and (HasAskText $_.body -ExplicitOnly:$explicitOnly) } | ForEach-Object { $_.updated })
     if ($null -ne $lcPre -and $lcPre.state -eq 'ok' -and @($stamps | Where-Object { $_ -ge $lcPre.when }).Count -eq 0) { $laterTimes += @($lcPre.when) }
     $laterAsk = if ($laterTimes.Count -gt 0) { @($laterTimes | Sort-Object)[-1] } else { $null }
@@ -2704,8 +2818,13 @@ foreach ($e in $busQueue) {
         #   was: if (($cFloorOff -or $c.updated -gt $askUtc) -and $c.body -notmatch '^\s*(ACK|DISTINGUISH):' -and ((HasAskText $c.body -ExplicitOnly:$explicitOnly) -or (Test-FollowUpAsk $c.body))) { $askUtc = $c.updated; $askSrc = 'comment' }   # SG-10: dated by the newest edit (was created)
         # COS-SCAN-ASK-EDIT-HISTORY-1: the ask is dated by Resolve-AskEditTime ($c.updated unless its trusted history proves every later edit formatting-only).
         # r6: the newest ask time is tracked twice: $askUtc = the latest it can be, $askLow = the earliest it can be. They differ only when an edit history could not be read.
-        if (($cFloorOff -or $c.updated -gt $askLow) -and $c.body -notmatch '^\s*(ACK|DISTINGUISH):' -and (Test-OwnerCommentAsk $c.body $explicitOnly)) {
-            $ct = Resolve-AskEditTime $c $ownAnswers $laterAsk $floorAsk   # r9 (A6): was Resolve-AskEditTime $c $ownAnswers   r2 fix 2 (A1): + the proven-ask floor
+        $isAsk = $false
+        if (($cFloorOff -or $c.updated -gt $askLow) -and $c.body -cnotmatch '^\s*(ACK|DISTINGUISH):') {
+            $isAsk = Test-OwnerCommentAsk $c.body $explicitOnly
+            if ($null -eq $isAsk) { $refused.Add($c.updated) }
+        }
+        if ($isAsk) {
+            $ct =Resolve-AskEditTime $c $ownAnswers $laterAsk $floorAsk   # r9 (A6): was Resolve-AskEditTime $c $ownAnswers   r2 fix 2 (A1): + the proven-ask floor
             #   was (r1): if ($ct.err) { $unread += @(@{ id = $c.id; err = $ct.err }) }   r2 (A6): a comment with no numeric id is named by its node id
             if ($ct.err) { $unread += @(@{ id = $(if ([string]$c.id) { $c.id } else { $c.node_id }); err = $ct.err }) }
             if ($cFloorOff -or $ct.hi -gt $askUtc) { $askUtc = $ct.hi; $askSrc = 'comment' }
@@ -2720,7 +2839,12 @@ foreach ($e in $busQueue) {
     foreach ($rv in @($reviews | Where-Object { $null -ne $_.created -and [string]::Equals(([string]$_.author).Trim(), [string]$OwnerLogin, [StringComparison]::OrdinalIgnoreCase) })) {
         $rFloorOff = (-not $askCand -and $askSrc -notin @('comment', 'review'))   # SG-13: the green header time is no floor
         #   was: if (($rFloorOff -or $rv.updated -gt $askUtc) -and (HasAskText $rv.body -ExplicitOnly:$explicitOnly)) { $askUtc = $rv.updated; $askSrc = 'review' }
-        if (($rFloorOff -or $rv.updated -gt $askLow) -and (HasAskText $rv.body -ExplicitOnly:$explicitOnly)) {   # COS-SCAN-ASK-EDIT-HISTORY-1 r6: both bounds
+        $isAsk = $false
+        if ($rFloorOff -or $rv.updated -gt $askLow) {
+            $isAsk = Test-OwnerAsk $rv.body $explicitOnly
+            if ($null -eq $isAsk) { $refused.Add($rv.updated) }
+        }
+        if ($isAsk) {   # COS-SCAN-ASK-EDIT-HISTORY-1 r6: both bounds
             if ($rFloorOff -or $rv.updated -gt $askUtc) { $askUtc = $rv.updated; $askSrc = 'review' }
             $askLow = $rv.updated; $lowSrc = 'review'
         }
@@ -2728,8 +2852,8 @@ foreach ($e in $busQueue) {
     # COS-SCAN-UNDATED-ASK-1 r1b (sol SG-08): one more candidate, the newest bus commit that changed this file, for a follow-up ask under an UNSTAMPED heading. Only a file whose text holds an ACK request is read
     # (a header-time commit of the same file has no ask to date), only when the header did not already fall back to the commit time, and not when a stamped ask section already dates the file at or after that commit.
     # A commit time that cannot be read is UNKNOWN: an unread file never reads as ANSWERED.
-    if ($p.src -ne 'bus-commit' -and (HasAskText $e.text -ExplicitOnly:$explicitOnly)) {
-        #   was: $lc = Get-FeedbackLatestCommitTime $e; if ($lc.state -eq 'unreadable') { ...UNKNOWN reason=latest-commit-time-unreadable...; continue }   (r9: read once, above the comment loop)
+    if ($null -ne $lcPre) {   # the same condition as above the comment loop ($lcPre is read exactly then)
+        #   was: $lc =Get-FeedbackLatestCommitTime $e; if ($lc.state -eq 'unreadable') { ...UNKNOWN reason=latest-commit-time-unreadable...; continue }   (r9: read once, above the comment loop)
         $lc = $lcPre
         #   was: if ($lc.state -eq 'ok' -and $lc.when -gt $askUtc -and @($stamps | Where-Object { $_ -ge $lc.when }).Count -eq 0) { $askUtc = $lc.when; $askSrc = 'bus-commit-latest' }
         if ($lc.state -eq 'ok' -and $lc.when -gt $askLow -and @($stamps | Where-Object { $_ -ge $lc.when }).Count -eq 0) {   # COS-SCAN-ASK-EDIT-HISTORY-1 r6: both bounds
@@ -2737,6 +2861,11 @@ foreach ($e in $busQueue) {
             $askLow = $lc.when; $lowSrc = 'bus-commit-latest'
         }
     }
+    # A refused comment / review newer than the newest known ask (or any, when no ask is known) may be the ask: UNKNOWN. An older one cannot change the row. Decided here, against the final
+    # ask time, so the order the rows arrive in never matters (adversary 465a382d:A4). An owner ACK: / DISTINGUISH: strictly newer than the refused one answers it, ask or not.
+    $noAskKnown = (-not $askCand -and $askSrc -notin @('comment', 'review'))
+    $lastReply = @($ownAnswers | ForEach-Object { $_.created })[-1]   # $ownAnswers is sorted by created (a filter of $ownComments)
+    if (@($refused | Where-Object { ($noAskKnown -or $_ -gt $askUtc) -and -not ($null -ne $lastReply -and $lastReply -gt $_) }).Count -gt 0) { $out.Add("UNKNOWN pr=$n reason=markdown-unparsable$hp"); $counts.unknown++; continue }
     # green header, no ask text: the row stays NOASK unless an owner comment turned out to be the ask
     if (-not $askCand -and $askSrc -notin @('comment', 'review')) {
         if ($nrRef) { $out.Add("UNKNOWN pr=$n reason=needs-read ref=$nrRef$hp"); $counts.unknown++; continue }   # COS-SCAN-NO-HEADER-ADVISORY-PARSE-1 r2
@@ -2766,7 +2895,7 @@ foreach ($e in $busQueue) {
     } elseif ($hit) {
         $out.Add("ANSWERED pr=$n by=$($hit.id) $(Fmt $hit.created) author=$($hit.author) kind=$kind$stateField ask_src=$askSrc"); $counts.answered++; $busAsk[[int]$n] = $askUtc
     } else {
-        $out.Add("UNANSWERED pr=$n head=$head8 ask_utc=$(Fmt $askLow) deadline=$(Fmt $askLow.AddHours(24)) verdict=$verdict$stateField ask_src=$lowSrc"); $counts.unanswered++; $busAsk[[int]$n] = $askLow; $busOpen[[int]$n] = $true
+        $out.Add("UNANSWERED pr=$n head=$head8 ask_utc=$(Fmt $askLow) deadline=$(Get-AskDeadline $askLow) verdict=$verdict$stateField ask_src=$lowSrc");$counts.unanswered++; $busAsk[[int]$n] = $askLow; $busOpen[[int]$n] = $true
     }
 }
 # COS-SCAN-REST-BUDGET-1 r2: after pass 1, the deferred misses (pass 2); after pass 2, or once the budget is spent, done.
@@ -2915,7 +3044,7 @@ foreach ($n in @($openNums | Where-Object { $null -ne $_ })) {   # @($null) is a
         $out.Add("ANSWERED pr=$n by=$($hit.id) $(Fmt $hit.created) author=$($hit.author) kind=$kind ask_src=thread"); $counts.answered++
     } else {
         if (& $isCovered $askLow) { continue }
-        $out.Add("UNANSWERED pr=$n head=unknown ask_utc=$(Fmt $askLow) deadline=$(Fmt $askLow.AddHours(24)) ask_comment=$($ask.id) ask_src=thread"); $counts.unanswered++
+        $out.Add("UNANSWERED pr=$n head=unknown ask_utc=$(Fmt $askLow) deadline=$(Get-AskDeadline $askLow) ask_comment=$($ask.id) ask_src=thread");$counts.unanswered++
     }
     $threadRows++
 }
