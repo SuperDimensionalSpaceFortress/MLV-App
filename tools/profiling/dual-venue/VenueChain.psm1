@@ -788,11 +788,27 @@ function Format-VenueClaimStatus {
     }
 }
 
+function ConvertTo-VenueLogField {
+    <#
+    .SYNOPSIS
+    Text read from ANOTHER run's claim or ticket file, made safe for ONE log line (VENUE-LOG-HOLDER-TEXT-ONE-LINE-1): a line break in a field made one record two log lines, and the
+    second could read as a genuine CLAIM_HELD, CLAIM_STALE_BROKEN or claim-taken line. Every control character (U+0000 to U+001F and U+007F to U+009F, so CR, LF and U+0085 too),
+    U+2028 and U+2029 becomes a visible escape: \r, \n, \t, else \u and four hex digits. Any other text comes back unchanged.
+    LIMIT: a backslash already in the text is NOT doubled, so Windows paths stay readable. A field that holds a backslash and an n prints like one that held a line break: the escape is
+    for reading, and cannot be turned back into the text. Use it where the log line is built, never on the claim itself or on a value that a decision compares.
+    #>
+    param([AllowNull()][AllowEmptyString()]$Text)
+    [regex]::Replace("$Text", '[\p{Cc}\u2028\u2029]', {
+        param($m)
+        switch ([int][char]$m.Value) { 9 { '\t' } 10 { '\n' } 13 { '\r' } default { '\u{0:x4}' -f $_ } }
+    })
+}
+
 function Format-VenueTicketQueue {
-    # The line on one short string for a log line: "#1 pid=.. age=..s run=..; #2 ...".
+    # The line on one short string for a log line: "#1 pid=.. age=..s run=..; #2 ...". The pids and run dirs are other runs' text, so the string is made safe for one line.
     param([AllowEmptyCollection()][object[]]$Queue = @())
     if (@($Queue).Count -eq 0) { return 'empty' }
-    (@($Queue | ForEach-Object { "#$($_.position) pid=$($_.ticket.ownerPid) age=$($_.ageSec)s run=$($_.ticket.runDir)" })) -join '; '
+    ConvertTo-VenueLogField ((@($Queue | ForEach-Object { "#$($_.position) pid=$($_.ticket.ownerPid) age=$($_.ageSec)s run=$($_.ticket.runDir)" })) -join '; ')
 }
 
 function Release-VenueClaim {
@@ -3302,7 +3318,7 @@ function Get-VenueDriverScriptMissing {
 }
 
 Export-ModuleMember -Function Resolve-VenueBuildCheckRoute, Get-VenueBuildManifestPath, Get-VenueClaimForCheck, New-VenueCapsProbeId, Get-VenueDriverScriptMissing, Get-VenueMainRoot, Get-VenueClaimPath, Get-VenueClaim, Get-VenueClaimStaleReason, Request-VenueClaim, Release-VenueClaim,
-    Get-VenueTicketDir, New-VenueTicket, Get-VenueTickets, Get-VenueTicketStaleReason, Get-VenueTicketProbeStaleSec, Update-VenueTicket, Remove-VenueTicket, Get-VenueClaimStatus, Format-VenueClaimStatus, Format-VenueTicketQueue,
+    Get-VenueTicketDir, New-VenueTicket, Get-VenueTickets, Get-VenueTicketStaleReason, Get-VenueTicketProbeStaleSec, Update-VenueTicket, Remove-VenueTicket, Get-VenueClaimStatus, Format-VenueClaimStatus, ConvertTo-VenueLogField, Format-VenueTicketQueue,
     ConvertFrom-VenueGateLog, Get-VenueQuietRateTable, Format-VenueQuietRateTable, Select-VenueQuietWindow,
     Get-VenueSupplementarySpecSkip, Get-VenueSupplementaryIdle, Get-VenueStagedBuildManifest, Get-VenueStagedArtifactNames, Get-VenueRemoteJobIds, Get-VenueRemoteJobState, Invoke-VenueBoundedProcess, Complete-VenueProcess,
     Get-VenueJobResult, Request-VenueJobCancel, Read-VenueLeaseBatchReceipt, Get-VenueInterleavedLegPlan, Get-VenueLegPreLoadSample, Get-VenueLegPreLoadMean, Test-VenueLegTerminalSampleCountable, ConvertFrom-VenueSmokeHostLoad, ConvertFrom-VenueSmokeResultText, Find-VenueJsonDuplicateMember, Get-VenuePlannedLegType, Get-VenueLegHostLoad, Limit-VenueHostLoadToDeadline, Test-VenueReceiptIsExportLeg,Get-VenueReferenceHostLoadRefusal, Get-VenueReferenceArmVerdict, Get-VenueLeaseLedgerPath, Read-VenueLeaseLedger, Add-VenueLeaseLedger, Get-VenueLeaseBudgetWait, Get-VenueRunStartCap, Get-VenueLegPlaySeconds, Get-VenuePlanPlaySeconds, ConvertTo-VenueStartCapTime,Get-VenueLeaseCaps, Resolve-VenueLeaseCaps,
