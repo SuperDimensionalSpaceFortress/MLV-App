@@ -48,10 +48,11 @@ FrameResult renderedSum( mlvObject_t *video, RenderLock &renderLock, int threads
     return FrameResult::Picture;
 }
 
-/* May the pair at `first` vote in place of the sampled pair? It must be two frames recorded one after the other, in the light and
- * dark order of the sampled pair (1.3 and 0.7 are not mirror images). The recorded number tells both: after a frame that the
- * recording lacks, the place in the clip does not. A DNG folder and an MCRAW clip are numbered by place when they are opened, so a
- * gap in them stays unseen here and is left to the vote. */
+/* May the pair at `first` vote in place of the sampled pair? Its two recorded numbers must follow each other, and the first of them
+ * must be odd or even like the first number of the sampled pair. That stands for two frames recorded one after the other, in the
+ * light and dark order of the sampled pair (1.3 and 0.7 are not mirror images), but only as far as the numbers are right. They can
+ * show a frame that the recording lacks; the place in the clip cannot. A DNG folder and an MCRAW clip are numbered by place when
+ * they are opened, so a gap in them stays unseen here and is left to the vote. */
 inline bool pairReplacesSampled( mlvObject_t *video, uint64_t sampled, uint64_t first )
 {
     const uint32_t number = video->video_index[first].frame_number;
@@ -64,13 +65,15 @@ inline bool pairReplacesSampled( mlvObject_t *video, uint64_t sampled, uint64_t 
  * The first of them is ( frames / 2 - 1 ) & 0xFF, because the number was kept in a uint8_t. From 514 frames on that is not the
  * middle of the clip: an older fault with a card of its own, HDR-PROBE-SAMPLE-WRAPS-AT-256-1, and not repaired here.
  * If a picture of the sampled pair is unreadable or its render failed, the pairs around it vote, outwards, and the first answer
- * with two votes wins: in a single pair one change of the light looks like HDR, and one gap that the numbers do not show looks like
- * no HDR. A copy of a recorded pair does not vote again. No answer within the bounds is "not HDR".
- * Accepted limits of the vote, each with the answer "not HDR" for an HDR clip, which is then exported unblended:
- * - The clip is too short or too damaged for two good pairs, or its numbers allow none.
- * - A clip that is numbered by place lacks a picture shortly before the sampled pair. Behind the gap light and dark have changed
- *   places, so two pairs before it can both look alike to the limits when light and dark differ by little (about 1.35).
- * - A number that is used again after a restart of the counter counts once, so a second good pair can be passed over.
+ * with two votes wins: in a single pair one change of the light can look like HDR, and one gap that the numbers do not show can look
+ * like no HDR. A copy of a recorded pair does not vote again. No answer within the bounds is "not HDR".
+ * Accepted limits: the vote can miss an HDR clip. The answer is then "not HDR", and the probe adds no HDR filter. (The other filters
+ * of the export, and what it does about a failed render, do not depend on the probe.) The vote can miss an HDR clip when
+ * - no answer gets two votes: the clip is too short or too damaged, its numbers allow too few pairs, or a bound is reached. This
+ *   includes a short clip with readable pictures, if a render of the sampled pair fails only once.
+ * - a clip that is numbered by place lacks a picture near the sampled pair. Behind the gap light and dark have changed places, so if
+ *   they differ by little (about 1.35), two pairs can look alike to the limits. Two equal HDR votes can still win as well.
+ * - a number is used again after a restart of the counter. It counts once, so a second good pair can be passed over.
  * RenderLock has lock() and unlock(): the render thread in the app, a counting lock in the tests. */
 template <typename RenderLock>
 bool clipIsHdr( mlvObject_t *video, RenderLock &renderLock, int threads )

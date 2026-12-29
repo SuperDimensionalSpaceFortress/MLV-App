@@ -1,8 +1,8 @@
 // GUI-HDR-PROBE-RENDER-STATUS-1: the HDR question of the pipe export (platform/qt/HdrClipProbe.h) on real clips. A yes adds
 // tblend=all_mode=average to the whole file (TIFF averaging replaces it), so a black frame that is no picture (a failed render,
-// an unreadable frame) must not decide it. A clip whose sampled pair is readable keeps the answer that the export always gave,
-// with two renders ("the old rule" below; R32 compares the two over many clips). Every row opens its own clip and fixture, because
-// processed pictures are cached.
+// an unreadable frame) must not decide it. A clip whose sampled pair is readable and renders keeps the answer that the export always
+// gave, with two renders ("the old rule" below; R32 compares the two over many clips). Every row opens its own clip and fixture,
+// because processed pictures are cached.
 #include "../common/minitest.h"
 #include "../../platform/qt/HdrClipProbe.h"
 #include "corrupt_clip_fixture.h"
@@ -339,7 +339,7 @@ TEST(HdrClipProbe, R2_TwoUnreadableMiddleFramesDoNotMakeANormalClipHdr)
     ASSERT_FALSE( probe( "R2", clip.video() ).hdr );
 }
 
-/* R3 (F2): a log profile lifts black, so two unreadable frames look alike and an HDR clip was exported unblended. */
+/* R3 (F2): a log profile lifts black, so two unreadable frames look alike and an HDR clip was "not HDR". */
 TEST(HdrClipProbe, R3_TwoUnreadableMiddleFramesDoNotHideAnHdrClipInALogProfile)
 {
     printedRatio( "R3", alternating( kFrames, kLight, kDark ), 7, { 7, 8 }, PROFILE_ALEXA_LOG );
@@ -398,7 +398,7 @@ TEST(HdrClipProbe, R6_AFrameFoundUnreadableByTheProbeDoesNotDecide)
     ASSERT_FALSE( a.hdr );
 }
 
-/* R7: a real HDR clip stays HDR when the middle pair is no use. */
+/* R7: an HDR clip with good pairs around its middle pair stays HDR when one picture of that pair is no use. */
 TEST(HdrClipProbe, R7_OneUselessMiddleFrameDoesNotHideAnHdrClip)
 {
     int wrong = 0;
@@ -480,8 +480,8 @@ TEST(HdrClipProbe, R11_TheReplacementPairKeepsTheOrderOfTheMiddlePair)
     ASSERT_FALSE( probe( "R11 dark first", dark.video() ).hdr );
 }
 
-/* R12 (adversary cd513bbf A2): at most four renders go to pairs that are given up. After three, a pair with a good first and a
- * failed second render would make it five, so no pair starts. */
+/* R12 (adversary cd513bbf A2): at most four renders are wasted: a failed one, or a good first one beside a bad second one. After
+ * three, a pair with a good first and a failed second render would make it five, so no pair starts. */
 TEST(HdrClipProbe, R12_AGoodFirstRenderBesideAFailedOneCountsAsWasted)
 {
     FlatClip clip( steady( kFrames ) );
@@ -653,7 +653,7 @@ static std::vector<int> oneChange( int frames, int change, int before, int after
 }
 
 /* R20 (sol 9ae53a43 1): the light changes once, between the two middle pictures. Of 520 frames they are not sampled. Of 16 they
- * are, and one change of the light inside the sampled pair is HDR for the old rule. */
+ * are, and this change is large enough (ratio about 2.7) to be HDR for the old rule. */
 TEST(HdrClipProbe, R20_OneChangeOfTheLightAtTheMiddleHasTheAnswerOfTheOldRule)
 {
     int wrong = 0;
