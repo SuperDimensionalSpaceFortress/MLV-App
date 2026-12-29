@@ -677,7 +677,7 @@ std::vector<float> texturedGrayFrame()
 }
 
 // `count` tiles from tile `first` on whose first `skinPixels` pixels are skin and whose other pixels are `rest`.
-void fillSkinTiles( std::vector<float> &buf, int first, int count, int skinPixels, const Rgb &rest )
+void fillSkinTiles( std::vector<float> &buf, int first, int count, int skinPixels, const Rgb &rest, const Rgb &skin = kSkin )
 {
     fillTiles( buf, first, count, rest );
     for( int tile = first; tile < first + count; ++tile )
@@ -688,7 +688,7 @@ void fillSkinTiles( std::vector<float> &buf, int first, int count, int skinPixel
         {
             const int x = x0 + p % kTileSize;
             const int y = y0 + p / kTileSize;
-            fillRect( buf, x, y, x + 1, y + 1, kSkin );
+            fillRect( buf, x, y, x + 1, y + 1, skin );
         }
     }
 }
@@ -816,4 +816,213 @@ TEST( LookAssistNeutralSurfaceWb, HalfAClipOfSkinKeepsTheSkinReason )
     fillTiles( below, 0, 47, kSkin );
     fillTiles( below, 47, 16, kBlueHourWindow );
     ASSERT_EQ( std::string( "low-neutral-coverage-creative-light" ), std::string( solve( below ).reason() ) );
+}
+
+// ---- r7: a tile of exactly half skin shows the light by its other pixels only, and never thins out the wall tiles ----
+
+namespace
+{
+
+// Two wall colours that are each inside the limits. In about equal numbers they are mixed light.
+const Rgb kLimeWall = { 0.55f, 0.55f, 0.39f };
+const Rgb kLilacWall = { 0.485f, 0.41f, 0.56f };
+const Rgb kBlueHourWall = { 0.42f, 0.50f, 0.58f };
+const Rgb kPaleWall = { 0.51f, 0.46f, 0.585f };
+const Rgb kOliveSkin = { 0.66f, 0.465f, 0.244f };
+
+// Everything that decides about the picture is the same, down to the last bit of the gains.
+void assertSameOutcome( const NeutralWbResult &expected, const NeutralWbResult &got )
+{
+    ASSERT_TRUE( expected.decision == got.decision );
+    ASSERT_EQ( std::string( expected.reason() ), std::string( got.reason() ) );
+    ASSERT_EQ( expected.qualifyingTiles, got.qualifyingTiles );
+    ASSERT_EQ( expected.gainR, got.gainR );
+    ASSERT_EQ( expected.gainG, got.gainG );
+    ASSERT_EQ( expected.gainB, got.gainB );
+}
+
+} // namespace
+
+// The walls show two lights. The mean of the added tiles, skin included, lies between the two and used to pull the spread of all
+// of them together under the limit.
+TEST( LookAssistNeutralSurfaceWb, HalfSkinTilesDoNotHideWallsInTwoLights )
+{
+    const Rgb besideSkin = { 0.28f, 0.46f, 0.57f };
+
+    std::vector<float> direct = makeFrame( kOrangeCourt );
+    fillTiles( direct, 0, 7, kLimeWall );
+    fillTiles( direct, 7, 8, kLilacWall );
+    fillSkinTiles( direct, 15, 25, 50, besideSkin );
+    const NeutralWbResult own = solve( direct );
+    ASSERT_EQ( 15, own.qualifyingTiles );
+    assertAnchorLeavesAlone( own, gymAnchor() );
+    ASSERT_TRUE( own.decision == NeutralWbDecision::PreservedMixedLighting );
+    ASSERT_NEAR( exactSpread( 7, kLimeWall, 8, kLilacWall ), own.illuminantSpread, 1e-5 );
+
+    std::vector<float> low = texturedGrayFrame();
+    fillTiles( low, 0, 7, kLimeWall );
+    fillTiles( low, 7, 7, kLilacWall );
+    fillSkinTiles( low, 14, 12, 50, besideSkin );
+    const NeutralWbResult few = solve( low );
+    ASSERT_EQ( 14, few.qualifyingTiles );
+    assertAnchorLeavesAlone( few, gymAnchor() );
+    ASSERT_EQ( std::string( "low-neutral-coverage-mixed-light" ), std::string( few.reason() ) );
+    ASSERT_NEAR( exactSpread( 7, kLimeWall, 7, kLilacWall ), few.illuminantSpread, 1e-5 );
+}
+
+// One light only: the pixels beside the skin have the colour of the wall. The skin itself is no second light.
+TEST( LookAssistNeutralSurfaceWb, SkinInATileIsNoSecondLight )
+{
+    std::vector<float> direct = makeFrame( kOrangeCourt );
+    fillTiles( direct, 0, 20, kPaleWall );
+    const NeutralWbResult wallOnly = solve( direct );
+    ASSERT_TRUE( wallOnly.decision == NeutralWbDecision::AppliedNeutralSurfaceLock );
+    fillSkinTiles( direct, 20, 20, 50, kPaleWall, kOliveSkin );
+    assertSameOutcome( wallOnly, solve( direct ) );
+    ASSERT_NEAR( 1.013072f, wallOnly.gainR, 1e-5f );
+    ASSERT_NEAR( 1.100000f, wallOnly.gainG, 1e-5f );
+    ASSERT_NEAR( 0.908832f, wallOnly.gainB, 1e-5f );
+
+    for( const std::vector<float> &rest : { texturedGrayFrame(), makeFrame( kOrangeCourt ) } )
+    {
+        std::vector<float> low = rest;
+        fillTiles( low, 0, 12, kPaleWall );
+        fillSkinTiles( low, 12, 12, 50, kPaleWall, kOliveSkin );
+        const NeutralWbResult own = solve( low );
+        ASSERT_EQ( 12, own.qualifyingTiles );
+        assertTakesAnchor( own, gymAnchor() );
+    }
+}
+
+// The class of the first defect: whatever lies beside the skin, no number of such tiles turns a frame that is refused for the
+// light of its walls into a lock or an anchor.
+TEST( LookAssistNeutralSurfaceWb, HalfSkinTilesNeverRescueARefusedWall )
+{
+    const Rgb pairs[][2] = { { kLimeWall, kLilacWall }, { kWarmWall, kCoolWall }, { kBlueHourWall, kConcrete } };
+    const Rgb besideSkin[] = { kGray, kConcrete, { 0.28f, 0.46f, 0.57f } };
+    const SessionNeutralAnchor anchor = gymAnchor();
+    int refusedWalls = 0, frames = 0;
+    for( const std::vector<float> &rest : { texturedGrayFrame(), makeFrame( kOrangeCourt ) } )
+    {
+        for( const Rgb( &pair )[2] : pairs )
+        {
+            for( const int walls : { 2, 6, 14, 15, 20 } )
+            {
+                for( int first = 0; first <= walls; ++first )
+                {
+                    std::vector<float> wallOnly = rest;
+                    fillTiles( wallOnly, 0, first, pair[0] );
+                    fillTiles( wallOnly, first, walls - first, pair[1] );
+                    if( applySessionAnchorFallback( solve( wallOnly ), anchor ).applied )
+                    {
+                        continue;
+                    }
+                    ++refusedWalls;
+                    for( const Rgb &colour : besideSkin )
+                    {
+                        for( const int count : { 1, 12, 14, 25, 40 } )
+                        {
+                            std::vector<float> buf = wallOnly;
+                            fillSkinTiles( buf, walls, count, 50, colour );
+                            assertAnchorLeavesAlone( solve( buf ), anchor );
+                            ++frames;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ASSERT_TRUE( refusedWalls > 100 );
+    ASSERT_EQ( refusedWalls * 15, frames );
+}
+
+// The class of the second defect: half-skin tiles on the very same wall change neither the decision, nor the reason, nor the
+// gains, as long as there is too little skin to be a reason of its own (under half of the frame, or under 15% beside too little wall).
+TEST( LookAssistNeutralSurfaceWb, HalfSkinTilesOnTheSameWallChangeNothing )
+{
+    const Rgb skins[] = { kSkin, kOliveSkin, { 0.86f, 0.66f, 0.55f }, { 0.55f, 0.38f, 0.29f } };
+    const SessionNeutralAnchor anchor = gymAnchor();
+    int colours = 0, balanced = 0, refused = 0;
+    for( const Rgb &skin : skins )
+    {
+        ASSERT_TRUE( detail::isLikelySkinYCbCr( skin.r, skin.g, skin.b ) );
+    }
+    for( int red = 40; red <= 60; red += 4 )
+    {
+        for( int blue = 40; blue <= 60; blue += 4 )
+        {
+            const Rgb wall = { red / 100.0f, 0.50f, blue / 100.0f };
+            if( solve( makeFrame( wall ) ).qualifyingTiles != kTotalTiles )
+            {
+                continue; // too colourful to be wall
+            }
+            ++colours;
+            for( const std::vector<float> &rest : { texturedGrayFrame(), makeFrame( kOrangeCourt ) } )
+            {
+                for( const int walls : { 1, 8, 14, 15, 20, 40 } )
+                {
+                    std::vector<float> wallOnly = rest;
+                    fillTiles( wallOnly, 0, walls, wall );
+                    const NeutralWbResult own = solve( wallOnly );
+                    ASSERT_EQ( walls, own.qualifyingTiles );
+                    const NeutralWbResult expected = applySessionAnchorFallback( own, anchor );
+                    ++( expected.applied ? balanced : refused );
+                    for( const int count : { 1, 14, 40 } )
+                    {
+                        if( count > 14 && walls < 15 )
+                        {
+                            continue;
+                        }
+                        for( const Rgb &skin : skins )
+                        {
+                            std::vector<float> buf = wallOnly;
+                            fillSkinTiles( buf, walls, count, 50, wall, skin );
+                            assertSameOutcome( expected, applySessionAnchorFallback( solve( buf ), anchor ) );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ASSERT_TRUE( colours >= 20 );
+    ASSERT_TRUE( balanced > 100 );
+    ASSERT_TRUE( refused > 20 );
+}
+
+// What lies beside the skin has to pass the gates of a wall tile, or the tile says nothing. 15 wall tiles agree here, and the
+// other tiles hold a bluer light that is refused only when the pixels beside the skin could be wall.
+TEST( LookAssistNeutralSurfaceWb, HalfSkinTilesThatFailAWallGateAreNotHeard )
+{
+    std::vector<float> walls = makeFrame( kOrangeCourt );
+    fillTiles( walls, 0, 15, { 0.47f, 0.50f, 0.54f } );
+    const NeutralWbResult wallOnly = solve( walls );
+    ASSERT_TRUE( wallOnly.decision == NeutralWbDecision::AppliedNeutralSurfaceLock );
+
+    // too colourful, twice, and too dark
+    for( const Rgb &colour : { Rgb{ 0.25f, 0.50f, 0.85f }, Rgb{ 0.10f, 0.23f, 0.84f }, Rgb{ 0.168f, 0.20f, 0.232f } } )
+    {
+        std::vector<float> buf = walls;
+        fillSkinTiles( buf, 15, 20, 50, colour );
+        assertSameOutcome( wallOnly, solve( buf ) );
+    }
+
+    // too textured: every second pixel of the last five rows is bright, the others are dark
+    std::vector<float> textured = walls;
+    fillSkinTiles( textured, 15, 20, 50, { 0.252f, 0.30f, 0.348f } );
+    for( int tile = 15; tile < 35; ++tile )
+    {
+        for( int p = 51; p < 100; p += 2 )
+        {
+            const int x = ( tile % kTilesPerRow ) * kTileSize + p % kTileSize;
+            const int y = ( tile / kTilesPerRow ) * kTileSize + p / kTileSize;
+            fillRect( textured, x, y, x + 1, y + 1, { 0.567f, 0.675f, 0.783f } );
+        }
+    }
+    assertSameOutcome( wallOnly, solve( textured ) );
+
+    // the same hue as a wall
+    fillSkinTiles( walls, 15, 20, 50, kBlueHourWall );
+    const NeutralWbResult heard = solve( walls );
+    assertAnchorLeavesAlone( heard, gymAnchor() );
+    ASSERT_TRUE( heard.decision == NeutralWbDecision::PreservedCreativeIlluminant );
 }
