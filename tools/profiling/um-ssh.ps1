@@ -381,12 +381,15 @@ function Get-UmSshNative {
     $script:umSshNative = $native
     return $native
 }
-function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelayMs, [int]$WriteDelayMs = 0, [int]$PlaceDelayMs = 0) {
+function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelayMs, [int]$WriteDelayMs = 0, [int]$PlaceDelayMs = 0, [long]$MutexLeftMs = 0) {
     # The receipt write as two compiled delegates sharing one state cell (0 pending, 1 claimed by the writer, 2 abandoned):
-    #   Write   (worker): create a new file beside the receipt, write the bytes; then CompareExchange(state, 1, 0);
-    #                     only when that claim wins: rename that file onto the receipt name in one step, unless a newer
-    #                     record is there. Returns the final state; throws when the record was not put in place.
+    #   Write   (worker): nothing when the state is already 2. Else create a new file beside the receipt, write the
+    #                     bytes, take the receipt's mutex; then CompareExchange(state, 1, 0); only when that claim wins:
+    #                     rename that file onto the receipt name in one step, unless a newer record is there. Returns the
+    #                     final state; throws when the record was not put in place.
     #   Abandon (caller, at the end of the grace): CompareExchange(state, 2, 0); returns what it found.
+    # $MutexLeftMs is what is left of the caller's grace now: the wait for the mutex gets what is left of that when it
+    # blocks (the Grant expression), never less than 0, and 0 tries once.
     # The receipt name is only ever changed by that one step, after the whole record is written: a failed write, or a
     # process that ends half way, leaves the older receipt (or none), never an empty or cut one.
     # The new file is this writer's alone:
@@ -398,11 +401,15 @@ function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelay
     #     Not closed: no one call both creates and marks it, or unmarks and renames it, so a process that ends between
     #     two such calls leaves one '<guid>.um-ssh-tmp', which nothing reads as a receipt. So does one that ends mid-way
     #     on a share that refuses the mark (a writer that goes on there deletes its file by name instead).
-    # Which record stays: one writer of a receipt at a time compares and renames (a named mutex, tried once, never
-    # waited for; a second writer says so). It does not replace a record whose atUtc is later than its own and not later
-    # than now, so a writer that was held never puts an older timeout over a newer one. Per host and per path spelling.
+    # Which record stays: one writer of a receipt at a time compares and renames (a named mutex). A writer that finds it
+    # taken waits for it, at most for the time left of its own grace, and says so when it does not get it. It does not
+    # replace a record whose atUtc is later than its own and not later than now, so a writer that was held never puts an
+    # older timeout over a newer one. Per host and per path spelling. A holder that keeps the mutex longer than the
+    # waiter's grace wins: the waiter's record is dropped (and said), even when it was the newer one.
+    # One shape of atUtc orders records: date, T, hours, minutes and seconds, none to seven digits after the point, Z.
     # A receipt name that was a symbolic or hard link is replaced, not written through. That is said on stderr when the
-    # link was there as the writer looked, just before the rename; one made between the two is replaced unsaid.
+    # link was there as the writer looked, just before the rename; one made between the two is replaced unsaid. When the
+    # look fails for any reason but "no such file or folder", the receipt is not written, and that is said.
     # Abandon answering 0 means the writer had not claimed, so it never touches the receipt name, however late it runs:
     # an abandoned call cannot replace the receipt of a later call in a long-lived host (adversary pass on 2cb846d9
     # A3). Answering 1 means the writer had started the one step, which may still complete.
@@ -412,6 +419,7 @@ function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelay
     # Seams: MLV_UM_SSH_TEST_STALL='receipt-open=<ms>' holds the worker before it creates the new file,
     # 'receipt-write=<ms>' between that and the write, and 'receipt-place=<ms>' inside the compare-and-rename step, as a
     # stalled share would.
+    $since = [System.Diagnostics.Stopwatch]::StartNew()
     $native = Get-UmSshNative
     $X = [System.Linq.Expressions.Expression]
     $sleepMethod = [System.Threading.Thread].GetMethod('Sleep', [Type[]]@([int]))
@@ -451,7 +459,8 @@ function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelay
         [System.Linq.Expressions.Expression[]]@($lastError, $X::Constant([IntPtr]::new(-1))))
     # The exceptions are made here: in PowerShell, '::New' on Expression is its constructor, not Expression.New.
     $short = $X::Throw($X::Constant([System.IO.IOException]::new('the new record was written only in part')))
-    $busy = $X::Throw($X::Constant([System.IO.IOException]::new('another writer of this receipt is putting its record in place')))
+    $busy = $X::Throw($X::Constant([System.IO.IOException]::new('another writer of this receipt was still putting its record in place at the end of the grace')))
+    $unexamined = $X::Throw($X::Constant([System.IO.IOException]::new('what holds the receipt name could not be examined, so it was not replaced')))
     $newerThere = $X::Throw($X::Constant([System.IO.IOException]::new('a newer timeout record is already under the receipt name, so this one was not put over it')))
     $setDisposition = { param([byte]$Delete)
         $X::Call($native.SetFileInformationByHandle, [System.Linq.Expressions.Expression[]]@($file, $X::Constant(4), $X::Constant([byte[]]@($Delete)), $X::Constant(1))) }
@@ -481,7 +490,7 @@ function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelay
             [System.Linq.Expressions.Expression[]]@($X::Constant("/root/atUtc[@type='string'] | /root/*[@item='atUtc'][@type='string']")))
         $top = $X::Block([string], [System.Linq.Expressions.Expression[]]@($load, $X::Property($element, [System.Xml.XmlNode].GetProperty('InnerText'))))
         $step.Add($X::Assign($theirs, $X::TryCatch($top, [System.Linq.Expressions.CatchBlock[]]@($X::Catch([System.Exception], $X::Constant(''))))))
-        $isStamp = $X::Call($X::Constant([regex]::new('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z\z')), [regex].GetMethod('IsMatch', [Type[]]@([string])), [System.Linq.Expressions.Expression[]]@($theirs))
+        $isStamp = $X::Call($X::Constant([regex]::new('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,7})?Z\z')), [regex].GetMethod('IsMatch', [Type[]]@([string])), [System.Linq.Expressions.Expression[]]@($theirs))
         # Compared as times, not as text ('..:00Z' and '..:00.0000000Z' are one instant). A stamp that names no
         # real time (month 13) orders nothing.
         $utc = [System.Globalization.DateTimeStyles]::AdjustToUniversal
@@ -499,10 +508,13 @@ function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelay
         $X::Constant([IntPtr]::Zero), $X::Constant(3), $X::Constant(0x02200000), $X::Constant([IntPtr]::Zero)))))
     $reparse = $X::NotEqual($X::And($X::Convert($X::ArrayIndex($X::Constant($info), $X::Constant(1)), [int]), $X::Constant(4)), $X::Constant(0))
     $names = $X::Call([BitConverter].GetMethod('ToInt32', [Type[]]@([byte[]], [int])), [System.Linq.Expressions.Expression[]]@($X::Constant($info), $X::Constant(40)))
-    $step.Add($X::IfThen($X::Not($X::Property($there, $invalid)), $X::Block([void], [System.Linq.Expressions.Expression[]]@(
-        $X::Call($native.GetFileInformationByHandle, [System.Linq.Expressions.Expression[]]@($there, $X::Constant($info))),
-        $X::Assign($linked, $X::OrElse($reparse, $X::GreaterThan($names, $X::Constant(1))))))))
-    $step.Add($X::Call($there, $close))
+    # 2 and 3: no such file, no such folder. Any other failure of the look leaves the name alone.
+    $why = $X::Call([System.Runtime.InteropServices.Marshal].GetMethod('GetLastWin32Error', [Type[]]@()), [System.Linq.Expressions.Expression[]]@())
+    $look = $X::Block([void], [System.Linq.Expressions.Expression[]]@(
+        $X::IfThen($X::Not($X::Call($native.GetFileInformationByHandle, [System.Linq.Expressions.Expression[]]@($there, $X::Constant($info)))), $unexamined),
+        $X::Assign($linked, $X::OrElse($reparse, $X::GreaterThan($names, $X::Constant(1))))))
+    $step.Add($X::IfThenElse($X::Not($X::Property($there, $invalid)), $X::TryFinally($look, $X::Call($there, $close)),
+        $X::IfThen($X::AndAlso($X::NotEqual($why, $X::Constant(2)), $X::NotEqual($why, $X::Constant(3))), $unexamined)))
     # A file still marked delete-on-close must not be renamed: it would take the receipt name and then vanish.
     $step.Add($X::IfThen($X::AndAlso($pending, $X::Not((& $setDisposition 0))), $throwLast))
     $step.Add($X::IfThen($X::Not($X::Call($native.SetFileInformationByHandle, [System.Linq.Expressions.Expression[]]@($file, $X::Constant(3), $X::Constant($rename), $X::Constant($rename.Length)))), $throwLast))
@@ -518,13 +530,23 @@ function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelay
     # they are two, and a writer of one is then refused while the other's step runs: refused, never overwritten.
     $mutexName = 'Global\um-ssh-receipt-' + [BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($LocalPath.ToUpperInvariant()))).Replace('-', '')
     $mutex = $X::Constant([System.Threading.Mutex]::new($false, $mutexName))
+    # The grant of the one wait: max(0, min(Int32, $MutexLeftMs - gone)); a negative one would wait without end.
+    $gone = $X::Parameter([long], 'gone')
+    $minLong = [Math].GetMethod('Min', [Type[]]@([long], [long]))
+    $maxLong = [Math].GetMethod('Max', [Type[]]@([long], [long]))
+    $left = $X::Subtract($X::Constant($MutexLeftMs), $gone)
+    $grant = $X::Lambda([Func[long, int]], $X::Convert($X::Call($maxLong, [System.Linq.Expressions.Expression[]]@($X::Constant([long]0), $X::Call($minLong,
+        [System.Linq.Expressions.Expression[]]@($X::Constant([long][int]::MaxValue), $left)))), [int]), [System.Linq.Expressions.ParameterExpression[]]@($gone))
+    $wait = $X::Invoke($grant, [System.Linq.Expressions.Expression[]]@($X::Property($X::Constant($since), 'ElapsedMilliseconds')))
     # A holder that ended without releasing it hands the mutex over, as an exception.
-    $take = $X::TryCatch($X::Call($mutex, [System.Threading.WaitHandle].GetMethod('WaitOne', [Type[]]@([int])), [System.Linq.Expressions.Expression[]]@($X::Constant(0))),
+    $take = $X::TryCatch($X::Call($mutex, [System.Threading.WaitHandle].GetMethod('WaitOne', [Type[]]@([int])), [System.Linq.Expressions.Expression[]]@($wait)),
         [System.Linq.Expressions.CatchBlock[]]@($X::Catch([System.Threading.AbandonedMutexException], $X::Constant($true))))
+    # The claim is made with the mutex in hand: a caller that gave up during the wait is never followed by a write.
+    $inPlace = $X::Block([void], [System.Linq.Expressions.Expression[]]$step.ToArray())
     $publish = $X::Block([void], [System.Linq.Expressions.Expression[]]@(
         $X::Assign($owned, $take),
         $X::IfThen($X::Not($owned), $busy),
-        $X::TryFinally($X::Block([void], [System.Linq.Expressions.Expression[]]$step.ToArray()), $X::Call($mutex, [System.Threading.Mutex].GetMethod('ReleaseMutex', [Type[]]@())))))
+        $X::TryFinally($X::IfThen($claim, $inPlace), $X::Call($mutex, [System.Threading.Mutex].GetMethod('ReleaseMutex', [Type[]]@())))))
 
     $written = [byte[]]::new(4)
     $fill = [System.Collections.Generic.List[System.Linq.Expressions.Expression]]::new()
@@ -535,16 +557,15 @@ function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelay
         $X::Constant($written), $X::Constant([IntPtr]::Zero)))), $throwLast))
     $fill.Add($X::IfThen($X::NotEqual($X::Call([BitConverter].GetMethod('ToInt32', [Type[]]@([byte[]], [int])),
         [System.Linq.Expressions.Expression[]]@($X::Constant($written), $X::Constant(0))), $X::Constant($Bytes.Length)), $short))
-    $fill.Add($X::IfThen($claim, $publish))
+    $fill.Add($publish)
 
-    $steps = [System.Collections.Generic.List[System.Linq.Expressions.Expression]]::new()
-    if ($OpenDelayMs -gt 0) { $steps.Add($X::Call($sleepMethod, [System.Linq.Expressions.Expression[]]@($X::Constant($OpenDelayMs)))) }
+    $make = [System.Collections.Generic.List[System.Linq.Expressions.Expression]]::new()
     # GENERIC_WRITE and DELETE, shared with nobody, CREATE_NEW.
-    $steps.Add($X::Assign($file, $X::Call($native.CreateFileW, [System.Linq.Expressions.Expression[]]@($stageName, $X::Constant(0x40010000), $X::Constant(0),
+    $make.Add($X::Assign($file, $X::Call($native.CreateFileW, [System.Linq.Expressions.Expression[]]@($stageName, $X::Constant(0x40010000), $X::Constant(0),
         $X::Constant([IntPtr]::Zero), $X::Constant(1), $X::Constant(0x80), $X::Constant([IntPtr]::Zero)))))
-    $steps.Add($X::IfThen($X::Property($file, $invalid), $throwLast))
+    $make.Add($X::IfThen($X::Property($file, $invalid), $throwLast))
     # A file that was not put in place is removed through its own handle, so it can only be this writer's file.
-    $steps.Add($X::TryFinally(
+    $make.Add($X::TryFinally(
         $X::Block([void], [System.Linq.Expressions.Expression[]]$fill.ToArray()),
         $X::Block([void], [System.Linq.Expressions.Expression[]]@(
             # A share that refuses the mark: close, then delete by the GUID name, which only this writer has used.
@@ -553,12 +574,19 @@ function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelay
                 $X::TryCatch($X::Call([System.IO.File].GetMethod('Delete', [Type[]]@([string])), [System.Linq.Expressions.Expression[]]@($stageName)),
                     [System.Linq.Expressions.CatchBlock[]]@($X::Catch([System.Exception], $X::Empty()))))))),
             $X::Call($file, $close)))))
+
+    $steps = [System.Collections.Generic.List[System.Linq.Expressions.Expression]]::new()
+    if ($OpenDelayMs -gt 0) { $steps.Add($X::Call($sleepMethod, [System.Linq.Expressions.Expression[]]@($X::Constant($OpenDelayMs)))) }
+    # The first step on the worker: a caller that has already given up gets no file at all.
+    $given = $X::Call($casMethod, [System.Linq.Expressions.Expression[]]@($state, $X::Constant(0), $X::Constant(0)))
+    $steps.Add($X::IfThen($X::NotEqual($given, $X::Constant(2)), $X::Block([void], [System.Linq.Expressions.Expression[]]$make.ToArray())))
     $steps.Add($state)
     $body = $X::Block([int], [System.Linq.Expressions.ParameterExpression[]]@($file, $there, $pending, $moved, $owned, $linked, $theirs, $record, $when), $steps.ToArray())
     $abandon = $X::Call($casMethod, [System.Linq.Expressions.Expression[]]@($state, $X::Constant(2), $X::Constant(0)))
     return @{
         Write   = $X::Lambda([Func[int]], $body, [System.Linq.Expressions.ParameterExpression[]]@()).Compile()
         Abandon = $X::Lambda([Func[int]], $abandon, [System.Linq.Expressions.ParameterExpression[]]@()).Compile()
+        Grant   = $grant   # the expression the wait evaluates; not compiled here (only the tests sweep it)
     }
 }
 function ConvertTo-UmSshFileUri([string]$Full) {
@@ -701,7 +729,7 @@ function Write-UmSshReceipt([string]$Path, [string]$Text) {
         $writeDelayMs = if ($stallMs.ContainsKey('receipt-write')) { $stallMs['receipt-write'] } else { 0 }
         # ASCII, as Set-Content -Encoding ascii (and WebClient with an ASCII encoding) wrote it.
         $placeDelayMs = if ($stallMs.ContainsKey('receipt-place')) { $stallMs['receipt-place'] } else { 0 }
-        $job = New-UmSshReceiptJob ([System.Uri]::new($uri, [System.UriKind]::Absolute).LocalPath) ([System.Text.Encoding]::ASCII.GetBytes($Text)) $openDelayMs $writeDelayMs $placeDelayMs
+        $job = New-UmSshReceiptJob ([System.Uri]::new($uri, [System.UriKind]::Absolute).LocalPath) ([System.Text.Encoding]::ASCII.GetBytes($Text)) $openDelayMs $writeDelayMs $placeDelayMs ($deadline - $clock.ElapsedMilliseconds)
         # No writer starts once the grace is spent (setting it up can take the rest of it).
         if (Test-UmSshExpired $deadline) { [Console]::Error.WriteLine((Format-UmSshOneLine $stalled)); return }
         $write = [System.Threading.Tasks.Task]::Run($job.Write)
