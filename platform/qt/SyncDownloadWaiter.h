@@ -17,9 +17,12 @@
 #ifndef SYNCDOWNLOADWAITER_H
 #define SYNCDOWNLOADWAITER_H
 
+#include <QCoreApplication>
+#include <QEvent>
 #include <QEventLoop>
 #include <QMetaObject>
 #include <QObject>
+#include <QPointer>
 #include <QTimer>
 
 #include <functional>
@@ -84,6 +87,8 @@ public:
     //  destroyedSender: watched via QObject::destroyed(); if it fires before
     //      completion, the wait resolves as not-finished/not-timed-out
     //      without touching the (now dead) sender. Pass nullptr to skip.
+    //      When the deadline elapses, the calls it has queued to itself are
+    //      run before the wait is judged: a completion among them counts.
     //  connectReady: called ONCE, synchronously, before `startOp` -- must
     //      perform the real QObject::connect to whatever "operation
     //      complete" signal is relevant (any signature) and invoke the
@@ -151,7 +156,14 @@ public:
         QTimer timer;
         timer.setSingleShot(true);
         QMetaObject::Connection timeoutConnection = QObject::connect(&timer, &QTimer::timeout, this,
-            [&resolved, &result, &loop, &onTimeout]() {
+            [&resolved, &result, &loop, &onTimeout, sender = QPointer<QObject>(destroyedSender)]() {
+                // A sender that has completed may still have to say so, in a
+                // call that it has queued to itself (DownloadManager does).
+                // That call is run first: the order in which the event loop
+                // serves the two must not turn a success into a timeout.
+                if (!resolved && sender) {
+                    QCoreApplication::sendPostedEvents(sender, QEvent::MetaCall);
+                }
                 if (resolved) {
                     return;
                 }
