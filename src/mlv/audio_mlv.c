@@ -393,17 +393,19 @@ static int mlv_audio_empty_file_between(const mlvObject_t * video, uint32_t one,
 }
 
 /* Where the first audio block starts: `positive` bytes after the first video frame, or `negative` bytes before it. By the two
- * times; by frames, like the silence, when an empty file lies before the block, or when the frame of the block shares its time
- * with a placeholder: the times do not tell the two apart. 0 = further away than any buffer holds. */
+ * times; by frames, like the silence, when an empty file lies before the block, or when the block has exactly the time that a
+ * frame shares with a placeholder: the times do not tell the two apart. 0 = further away than any buffer holds. */
 static int mlv_audio_sync_offsets(const mlvObject_t * video, uint64_t audio_sample_size, uint64_t * negative, uint64_t * positive)
 {
     double raw_sync = ( (double)video->video_index[0].frame_time - (double)video->audio_index[0].frame_time )
                     * ( (double)getMlvSampleRate(video) * (double)audio_sample_size / 1000000.0 );
+    const uint32_t entry = mlv_audio_entry_at(video, video->audio_index[0].frame_time);
     uint32_t first = 0;
     uint32_t last = 0;
     if (video->index_empty_chunks > 0
         && (mlv_audio_empty_file_between(video, 0, video->audio_index[0].chunk_num)
-            || mlv_audio_frames_at(video, mlv_audio_entry_at(video, video->audio_index[0].frame_time), &first, &last)))
+            || (video->video_index[entry].frame_time == video->audio_index[0].frame_time
+                && mlv_audio_frames_at(video, entry, &first, &last))))
     {
         raw_sync = -floor(mlv_audio_nominal_sample(video, video->audio_index[0].frame_time) + 0.5) * (double)audio_sample_size;
     }
