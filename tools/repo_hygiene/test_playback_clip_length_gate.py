@@ -131,6 +131,34 @@ def _shorten(owner, name: str, left) -> None:
     setattr(owner, name, lambda timeout: wait(min(timeout, left())))
 
 
+def _number_taken(pid: int) -> bool:
+    """True when a process has the number `pid`. Asked only of a row already reaped: whatever has it now is not the row."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True   # one that may not be signalled
+    return True
+
+
+def _launches_outside_run(source: str) -> list[int]:
+    """The lines of `source` that could start a child past _run: a subprocess launch call, or a second name for one."""
+    tree = ast.parse(source)
+    inside = {node for top in tree.body if isinstance(top, ast.FunctionDef) and top.name == "_run" for node in ast.walk(top)}
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+            found.append(node.lineno)
+        elif isinstance(node, ast.Import):
+            found += [node.lineno for name in node.names if name.name == "subprocess" and name.asname]
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "subprocess" and not (node in inside and node.func.attr == "Popen")
+                and node.func.attr in ("Popen", "run", "call", "check_call", "check_output", "getoutput", "getstatusoutput")):
+            found.append(node.lineno)
+    return found
+
+
 def _end_row_tree(proc: subprocess.Popen, job) -> str:
     """End a row's process and all it started, every step under the one clean-up limit. What was seen to fail, or ''."""
     limit, begun = _clean_up_limit(job), time.monotonic()
@@ -143,7 +171,10 @@ def _end_row_tree(proc: subprocess.Popen, job) -> str:
     if job is not None:
         _shorten(job, "kill_and_wait", left)
     try:
-        doctrine_outbox._kill_route_tree(proc, job)
+        # A reaped row's number is free only once its group is empty: a process under it now is another one, and so may
+        # its group be, so neither is signalled. While the group has members no new process can take the number.
+        if not (os.name != "nt" and proc.returncode is not None and _number_taken(proc.pid)):
+            doctrine_outbox._kill_route_tree(proc, job)
     except Exception as error:
         problems.append(repr(error))
     try:
@@ -164,8 +195,9 @@ def _run(argv: list[str], *, timeout: float, **options) -> subprocess.CompletedP
         options["start_new_session"] = True   # its own process group, so the tree can be signalled as one
     begun = time.monotonic()
     proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **options)
-    job = _row_job(proc)
+    job = None
     try:
+        job = _row_job(proc)   # inside the `try`: an interrupt while the row joins its job still ends it
         out, err = proc.communicate(timeout=max(0, timeout - (time.monotonic() - begun)))
         if time.monotonic() - begun > timeout:   # the wait can hand over a result that it saw only after the limit
             raise subprocess.TimeoutExpired(proc.args, timeout)   # then it is a time-out like any other: the tree stop runs
@@ -1338,6 +1370,18 @@ $methods = @('Abs', 'Add', 'Ceiling', 'ContainsKey', 'DivRem', 'EndsWith', 'Equa
     'Matches', 'Max', 'Min', 'new', 'NextMatch', 'Parse', 'Pow', 'Remove', 'Substring', 'ToString', 'Trim', 'TrimStart',
     'Truncate', 'TryParse')
 function Read-Source($ast) { $all = $ast.FindAll({ $true }, $true); return $all }
+# True when one of the assignments has run whenever the call runs: a plain statement, before the call, of a block that
+# holds it. A trap can run before the statements above it, so nothing outside a trap counts for a call inside one.
+function Test-RunsFirst($assignments, $call) {
+    foreach ($d in $assignments) {
+        if ($d.Extent.EndOffset -gt $call.Extent.StartOffset) { continue }
+        if ($d.Parent -isnot "$L.StatementBlockAst" -and $d.Parent -isnot "$L.NamedBlockAst") { continue }
+        for ($p = $call.Parent; $p -and $p -isnot "$L.TrapStatementAst"; $p = $p.Parent) {
+            if ([object]::ReferenceEquals($p, $d.Parent)) { return $true }
+        }
+    }
+    return $false
+}
 $reports = foreach ($path in $Gate) {
     $tokens = $null; $errors = $null
     $file = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
@@ -1398,13 +1442,15 @@ $reports = foreach ($path in $Gate) {
     while ($queue.Count -gt 0) {
         $where, $body = $queue.Dequeue()
         $nodes = Read-Source $body
-        # A variable invoked with & must hold a script block written in this same function, and nothing else.
-        $blocks = @{}
+        # A variable invoked with & must hold a script block written in this same function, and nothing else, and the
+        # assignment must have run by then: until it has, the name holds what it held before.
+        $blocks = @{}; $written = @{}
         foreach ($n in $nodes) {
             if ($n -is "$L.AssignmentStatementAst" -and $n.Left -is "$L.VariableExpressionAst") {
                 $isBlock = $n.Right -is "$L.CommandExpressionAst" -and $n.Right.Expression -is "$L.ScriptBlockExpressionAst"
                 $key = $n.Left.VariablePath.UserPath
                 $blocks[$key] = $isBlock -and (-not $blocks.ContainsKey($key) -or $blocks[$key])
+                $written[$key] = @($written[$key]) + @($n)
             }
         }
         foreach ($n in $nodes) {
@@ -1414,7 +1460,8 @@ $reports = foreach ($path in $Gate) {
                 if (-not $command) {
                     $target = $n.CommandElements[0]
                     if (-not ($n.InvocationOperator -eq 'Ampersand' -and $target -is "$L.VariableExpressionAst" -and
-                            $blocks[$target.VariablePath.UserPath])) { $bad = 'call' }
+                            $blocks[$target.VariablePath.UserPath] -and
+                            (Test-RunsFirst @($written[$target.VariablePath.UserPath] | Where-Object { $_ }) $n))) { $bad = 'call' }
                 } elseif ($functions.ContainsKey($command)) {
                     if (-not $seen.Contains($command)) { $seen[$command] = $true; $queue.Enqueue(@($command, $functions[$command])) }
                 } elseif ($where -eq '<statement>' -and $command -eq 'ConvertTo-Json') {   # it writes the verdict out
@@ -1605,6 +1652,12 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                 verdict, "$common = @{ OutVariable = 'x' }; $null = Test-GuiSmokeIntegerLiteral -Text '1' @common"),
             "a data statement": (verdict, "data review { 'Test-Path' }"),
             "default parameter values": (verdict, "$PSDefaultParameterValues = @{ 'Where-Object:OutVariable' = 'x' }"),
+            # adversary A1 on d9f8c283: an assignment that has not run by its call leaves what the variable held before,
+            # for an automatic one the gate's own path.
+            "a called block assigned in a branch": (
+                verdict, "if ($false) { $PSCommandPath = { $null } }; & $PSCommandPath"),
+            "a called block assigned after its call": (verdict, "& $review; $review = { $false }"),
+            "a trap calls a block assigned later": (verdict, "trap { & $review; continue }; $review = { $false }"),
         })
         mutated_sources = {}
         for name, (needle, added) in mutations.items():
@@ -1628,6 +1681,9 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
             "a function declares another one's name as its alias": source + (
                 "\nfunction Test-GateShadow { [Alias('Test-GuiSmokeIntegerLiteral')] param([string]$Text) " + read + " }\n"),
             "source that does not parse": source + "\n<# never closed\n",
+            "the gate reads itself again at its top level": source + (
+                "\nif (-not $reviewSawGate) { $reviewSawGate = $true; "
+                "if ($false) { $PSCommandPath = { $null } }; & $PSCommandPath }\n"),
         })
         mutants = [self.tmp_gate(text) for text in mutated_sources.values()]
         for name, report in zip(mutated_sources, self._shared_state_reports(mutants), strict=True):
@@ -1894,6 +1950,51 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             _table_verdicts(mutated)
 
+    def test_a_row_interrupted_while_it_is_set_up_is_still_ended(self) -> None:
+        # adversary A3 on d9f8c283: the job was made before the clean-up's `try`, so an interrupt there left the row running.
+        class Popen:
+            pid, returncode = 0, None
+
+            def __init__(self, args, **_options):
+                self.args = args
+
+        for thrown in (KeyboardInterrupt, SystemExit, MemoryError):
+            ended = []
+
+            def interrupted(_proc):
+                raise thrown()
+
+            with self.subTest(thrown.__name__), mock.patch.object(subprocess, "Popen", Popen), \
+                    mock.patch(f"{__name__}._row_job", interrupted), \
+                    mock.patch(f"{__name__}._end_row_tree", lambda _proc, job: ended.append(job) or ""):
+                with self.assertRaises(thrown):
+                    _pwsh("x", timeout=5)
+                self.assertEqual(ended, [None])
+
+    def test_a_reaped_rows_group_is_not_signalled_once_its_number_is_taken(self) -> None:
+        # adversary A2 on d9f8c283: a result seen late has been reaped, so the row's number may name another process by
+        # the time the tree stop signals it. Swept: host x reaped or not x what has the number. A group that still has
+        # members keeps the number from every new process, so it is still signalled.
+        def free(_pid, _signal):
+            raise ProcessLookupError
+
+        def taken(_pid, _signal):
+            pass
+
+        def denied(_pid, _signal):
+            raise PermissionError("access denied")
+
+        for host, returncode, probe in itertools.product(("posix", "nt"), (None, 0, -9), (free, taken, denied)):
+            stopped = []
+            proc = SimpleNamespace(pid=4242, returncode=returncode, wait=lambda timeout: 0,
+                                   communicate=lambda timeout: ("", ""))
+            with self.subTest(host=host, returncode=returncode, probe=probe.__name__), \
+                    mock.patch(f"{__name__}.os", SimpleNamespace(name=host, kill=probe)), \
+                    mock.patch.object(doctrine_outbox, "_kill_route_tree", lambda held, _job: stopped.append(held.pid)):
+                self.assertEqual(_end_row_tree(proc, None), "")
+                anothers = host == "posix" and returncode is not None and probe is not free
+                self.assertEqual(stopped, [] if anothers else [4242])
+
     def test_a_timed_out_row_leaves_no_process_behind(self) -> None:
         # sol r3 B1: the time-out killed only the row's own pwsh, and a child it had started lived on. Both shapes: the
         # row still waits for its child, and the row has exited while the child holds its pipes.
@@ -1961,11 +2062,21 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
             # its tail, not anywhere in the script: a temporary folder may be spelled like it (sol r11 1, the class)
             return ask(proc) if proc.args[-1].endswith(f"; Start-Sleep -Seconds {_OWN_END_S}") else None
 
-        result = unittest.TestResult()
+        result, reports, each = unittest.TestResult(), [], _pwsh_each
+
+        def watched_each(scripts: list[str], *, timeout: float) -> list[tuple]:
+            settled = each(scripts, timeout=timeout)
+            reports.extend(error for _value, error in settled)
+            return settled
+
         with mock.patch.object(doctrine_outbox, "_WinJob", refused), mock.patch(f"{__name__}._let_go", watched_end), \
-                mock.patch(f"{__name__}._row_job", only_the_waiting_row_asks):
+                mock.patch(f"{__name__}._row_job", only_the_waiting_row_asks), \
+                mock.patch(f"{__name__}._pwsh_each", watched_each):
             type(self)("test_a_timed_out_row_leaves_no_process_behind").run(result)
-        self.assertIn("NOT ended", "\n".join(text for _test, text in result.failures))
+        # Read from the reports' fields: the failure text holds each command, and so any path (adversary A4 on d9f8c283).
+        self.assertTrue(result.failures, result.errors)
+        self.assertIn(True, [isinstance(report, _RowTimeout) and bool(report.unended) and not report.job_refused
+                             for report in reports], reports)
         self.assertGreaterEqual(len(set(ended)), 2, ended)   # a slow machine's retry starts more
         for pid in set(ended):
             self.assertTrue(gone(pid, 30), f"the child {pid} outlived a failed run of the fixture")
@@ -2049,6 +2160,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                                                lambda _proc: clock.append(assign) or (Job() if job else None)), \
                                     mock.patch.object(doctrine_outbox, "_kill_route_tree",
                                                       lambda _proc, held: held and held.kill_and_wait(10)), \
+                                    mock.patch(f"{__name__}._number_taken", lambda _pid: False), \
                                     mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: sum(clock))):
                                 _proc, error = _settled(lambda: _pwsh(str(start), timeout=limit))
                             inputs = (job, assign, start, end, count, limit)
@@ -2168,6 +2280,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         releases = [0, 0.001, 9.999, 10, 10.001, 130, float("inf")]
         with mock.patch.object(subprocess, "Popen", Popen), mock.patch.object(doctrine_outbox, "_WinJob", no_job), \
                 mock.patch.object(doctrine_outbox, "_kill_route_tree", stop), \
+                mock.patch(f"{__name__}._number_taken", lambda _pid: False), \
                 mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: sum(clock))):
             for limit in (0.001, 5, 119.999, 120):
                 for takes in seconds:
@@ -2246,6 +2359,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         system = SimpleNamespace(name=host, killpg=killpg or (lambda _pid, _signal: None))
         with mock.patch.object(subprocess, "Popen", Popen), mock.patch.object(subprocess, "run", taskkill), \
                 mock.patch(f"{__name__}.os", system), mock.patch.object(doctrine_outbox, "os", system), \
+                mock.patch(f"{__name__}._number_taken", lambda _pid: False), \
                 mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: now[0])), \
                 mock.patch.object(doctrine_outbox.signal, "SIGKILL", 9, create=True), \
                 mock.patch.object(doctrine_outbox, "_WinJob", Job):
@@ -2292,6 +2406,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
 
         with mock.patch.object(subprocess, "Popen", Popen), mock.patch.object(doctrine_outbox, "_WinJob", no_job), \
                 mock.patch.object(doctrine_outbox, "_kill_route_tree", lambda proc, _job: stopped.append(proc)), \
+                mock.patch(f"{__name__}._number_taken", lambda _pid: False), \
                 mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: clock[0])):
             _proc, error = _settled(lambda: _pwsh("x", timeout=5))
         self.assertIsInstance(error, subprocess.TimeoutExpired, error)
@@ -2776,12 +2891,14 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
     def test_no_child_of_this_file_is_run_without_a_tree_stop(self) -> None:
         # sol r3 B1, the class: subprocess.run kills only the direct child at its time-out and then, on Windows, reads the
         # pipes to their end with no limit. Every child here goes through _run.
-        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
-        found = [node.lineno for node in ast.walk(tree)
-                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                 and isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess"
-                 and node.func.attr in ("run", "call", "check_call", "check_output")]
-        self.assertEqual(found, [])
+        source = Path(__file__).read_text(encoding="utf-8")
+        self.assertEqual(_launches_outside_run(source), [])
+        # adversary A6 on d9f8c283: an imported alias, and a Popen beside the launcher's, were not seen.
+        for added in ("from subprocess import run as fixture_run", "from subprocess import Popen",
+                      "import subprocess as processes", "subprocess.Popen(['x'])", "subprocess.run(['x'])",
+                      "subprocess.getoutput('x')", "def fixture():\n    return subprocess.check_output(['x'])"):
+            with self.subTest(added):
+                self.assertTrue(_launches_outside_run(f"{source}\n{added}\n"), "not seen")
 
     def test_every_row_without_the_verdict_fields_is_refused_and_named(self) -> None:
         # sol r3 B3: two rows that gave `{}` settled as good ones; the first KeyError named neither and hid the second.
