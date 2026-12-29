@@ -1239,11 +1239,11 @@ function Test-StrictGqlJson([string]$Txt, [string]$Schema = '', $Why = $null) {
     if ([regex]::IsMatch($Txt, '[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]')) { return $false }
     $needLowAt = -1
     foreach ($m in [regex]::Matches($Txt, '\\(?:u([0-9A-Fa-f]{4})|[^u])')) {
-        $cp = -1; if ($m.Groups[1].Success) { $cp = [Convert]::ToInt32($m.Groups[1].Value, 16) }
-        $isLow = ($cp -ge 0xDC00 -and $cp -le 0xDFFF)
+        $codePoint = -1; if ($m.Groups[1].Success) { $codePoint = [Convert]::ToInt32($m.Groups[1].Value, 16) }
+        $isLow = ($codePoint -ge 0xDC00 -and $codePoint -le 0xDFFF)
         if ($needLowAt -ge 0) { if (-not ($isLow -and $m.Index -eq $needLowAt)) { return $false }; $needLowAt = -1; continue }
         if ($isLow) { return $false }
-        if ($cp -ge 0xD800 -and $cp -le 0xDBFF) { $needLowAt = $m.Index + $m.Length }
+        if ($codePoint -ge 0xD800 -and $codePoint -le 0xDBFF) { $needLowAt = $m.Index + $m.Length }
     }
     if ($needLowAt -ge 0) { return $false }
     $doc = $null

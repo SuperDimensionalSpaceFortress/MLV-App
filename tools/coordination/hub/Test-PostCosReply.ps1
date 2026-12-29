@@ -80,7 +80,7 @@ foreach ($c in $cases) {
     } else {
         Check "$id.whatif-refused" ($wiExit -eq 2 -and $wiText -match '(?m)^COS_REPLY_REFUSED reason=') "exit=$wiExit out=$wiText"
     }
-    Check "$id.whatif-no-gh-call" ((Get-Content -LiteralPath $log -Raw) -eq $null -or (Get-Content -LiteralPath $log -Raw).Trim() -eq '') 'the stub gh ran under -WhatIf'
+    Check "$id.whatif-no-gh-call" ($null -eq (Get-Content -LiteralPath $log -Raw) -or (Get-Content -LiteralPath $log -Raw).Trim() -eq '') 'the stub gh ran under -WhatIf'
 
     # (2) the real path with the stub gh: a gh call iff the case is OK
     [IO.File]::WriteAllText($log, '', $utf8)
@@ -110,12 +110,12 @@ foreach ($c in $cases) {
 # ---------------------------------------------------------------- failure paths that must not post
 $log = Join-Path $Scratch 'stub-edge.log'; [IO.File]::WriteAllText($log, '', $utf8); $env:STUB_GH_LOG = $log
 $mx = @(& pwsh -NoProfile -File $WrapperPath -Pr 110 -BodyFile (Join-Path $Scratch 'no-such-body.txt') -GhExe $StubGh 2>&1 | ForEach-Object { [string]$_ }); $mxExit = $LASTEXITCODE
-Check 'edge.missing-body-file-exit3-no-post' ($mxExit -eq 3 -and ((Get-Content -LiteralPath $log -Raw) -eq $null -or (Get-Content -LiteralPath $log -Raw).Trim() -eq '')) "exit=$mxExit out=$($mx -join ' | ')"
+Check 'edge.missing-body-file-exit3-no-post' ($mxExit -eq 3 -and ($null -eq (Get-Content -LiteralPath $log -Raw) -or(Get-Content -LiteralPath $log -Raw).Trim() -eq '')) "exit=$mxExit out=$($mx -join ' | ')"
 $emptyBody = Join-Path $Scratch 'empty-body.txt'; [IO.File]::WriteAllText($emptyBody, "`n  `n", $utf8)
 $me = @(& pwsh -NoProfile -File $WrapperPath -Pr 111 -BodyFile $emptyBody -GhExe $StubGh 2>&1 | ForEach-Object { [string]$_ }); $meExit = $LASTEXITCODE
 Check 'edge.blank-body-refused' ($meExit -eq 2 -and ($me -join "`n") -match '(?m)^COS_REPLY_REFUSED reason=empty-body') "exit=$meExit out=$($me -join ' | ')"
 $mn = @(& pwsh -NoProfile -File $WrapperPath -Pr 112 -BodyFile (Join-Path $FixtureDir $cases[0].file) -ScanPath (Join-Path $Scratch 'no-such-scan.ps1') -GhExe $StubGh 2>&1 | ForEach-Object { [string]$_ }); $mnExit = $LASTEXITCODE
-Check 'edge.classifier-unavailable-fails-closed-no-post' ($mnExit -eq 3 -and ((Get-Content -LiteralPath $log -Raw) -eq $null -or (Get-Content -LiteralPath $log -Raw).Trim() -eq '')) "exit=$mnExit out=$($mn -join ' | ')"
+Check 'edge.classifier-unavailable-fails-closed-no-post' ($mnExit -eq 3 -and ($null -eq (Get-Content -LiteralPath $log -Raw) -or(Get-Content -LiteralPath $log -Raw).Trim() -eq '')) "exit=$mnExit out=$($mn -join ' | ')"
 
 Remove-Item Env:\STUB_GH_LOG -ErrorAction SilentlyContinue
 Write-Output "POST_COS_REPLY_TEST total=$($script:pass + $script:fail) pass=$($script:pass) fail=$($script:fail) wrapper=$WrapperPath"
