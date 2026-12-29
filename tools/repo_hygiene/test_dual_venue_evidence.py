@@ -22264,6 +22264,7 @@ class UnreadableMetricIsNotAMissedTargetTests(EvidenceFactory, unittest.TestCase
                  ("an array of two", [5, 6], "not a finite number (array '<array>')"), ("an empty array", [], "not a finite number (array '<array>')"),
                  ("an object", {"a": 1}, "not a finite number (object '<object>')"), ("the number NaN", math.nan, "not a finite number (number 'NaN')"),
                  ("the number Infinity", math.inf, "not a finite number (number 'Infinity')"), ("grouped digits", "1,000", "not a finite number (string '1,000')"),
+                 ("the number -Infinity", -math.inf, "not a finite number (number '-Infinity')"), ("a decimal comma", "1,5", "not a finite number (string '1,5')"),
                  ("a hex text", "0x10", "not a finite number (string '0x10')"), ("a size text", "1kb", "not a finite number (string '1kb')"),
                  ("a date text", "2026-12-28T00:00:00Z", "not a finite number (string '<string>')"))
 
@@ -22284,7 +22285,7 @@ class UnreadableMetricIsNotAMissedTargetTests(EvidenceFactory, unittest.TestCase
         """Green before r5 too: (value, op, wanted, passes). None of them is unreadable."""
         rows = [(3, "gt", 2, True), (3, "lt", 2, False), (0, "le", 0, True), (2.5, "ge", 2.5, True), (-1, "gt", 0, False), (99999999999999999999, "gt", 0, True), (3, "ne", 4, True), (0, "eq", 0, True),
                 ("3", "gt", 2, True), (" 3 ", "ge", 3, True), ("+3", "eq", 3, False), ("3", "eq", 3, True), ("3.0", "eq", 3, False), ("3.", "le", 3, True), (".5", "lt", 1, True), ("1e3", "gt", 999, True),
-                ("-3", "lt", 0, True), ("3", "gt", "2", True), ("ok", "eq", "ok", True), ("n/a", "eq", "ok", False), ("n/a", "ne", "ok", True), ("", "eq", "ok", False), ("n/a", "eq", "3", False),
+                ("-3", "lt", 0, True), ("1.5", "gt", 1, True), ("+3", "gt", 2, True), ("3", "gt", "2", True), ("ok", "eq", "ok", True), ("n/a", "eq", "ok", False), ("n/a", "ne", "ok", True), ("", "eq", "ok", False), ("n/a", "eq", "3", False),
                 (True, "eq", True, True), (0, "eq", False, False), ("true", "eq", True, False)]
         got = self.judge({f"{n}": ([{"metric": "m", "op": op, "value": want}], {"m": value}) for n, (value, op, want, _) in enumerate(rows)})
         for n, (value, op, want, passes) in enumerate(rows):
@@ -22317,6 +22318,124 @@ class UnreadableMetricIsNotAMissedTargetTests(EvidenceFactory, unittest.TestCase
                 v = got[name]
                 self.assertNotIn("threw", v)
                 self.assertEqual((v["pass"], [u["metric"] for u in v["unreadable"]]), (passes is True, ["m"] if passes is None else []), v)
+
+    # r7 (sol r6): the number types a metric or a threshold may hold. JSON text yields only int, long, double and bigint, so the typed rows name the type beside the text.
+    NUMBER_TYPES = ("sbyte", "byte", "int16", "uint16", "int", "uint32", "long", "uint64", "single", "double", "decimal", "bigint")
+    TYPED = ("$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
+             "function Typed($pair) { [System.Management.Automation.LanguagePrimitives]::ConvertTo([string]$pair[1], [string]$pair[0]) }\n"
+             "$module = Get-Module DualVenueRunner\n")
+
+    def typed(self, body: str, cases: list) -> list:
+        """One pwsh over a table whose values are [type, text] pairs: `body` gets each row as $c and returns its result; the results come back in order."""
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(cases), encoding="utf-8")
+            proc, out = run_pwsh_json(self.TYPED + f"$out = foreach ($c in $cases) {{\n{body}\n}}\nConvertTo-Json -InputObject @($out) -Compress -Depth 6", DVE_CASES=str(path))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(len(out), len(cases), proc.stderr)
+        return out
+
+    JUDGE_TYPED = ("$v = Test-DvCriteria -Criteria @([pscustomobject]@{ metric = 'rows'; op = $c.op; value = (Typed $c.want) }) -Metrics ([pscustomobject]@{ rows = (Typed $c.value) })\n"
+                   "[pscustomobject]@{ pass = $v.pass; failures = @($v.failures); unreadable = @($v.unreadable | ForEach-Object { $_.metric }) }")
+
+    def test_every_number_type_is_a_number_as_the_metric_and_as_the_threshold(self) -> None:
+        """sol r6: [uint16] and [sbyte] were in no list, so rows=[uint16]3 against gt 0 read as unreadable and rows=true against ne [uint16]0 passed."""
+        true_why = "rows: not a finite number (boolean 'true')"
+        cases, want = [], []
+        for t in self.NUMBER_TYPES:
+            for value, op, wanted, passes, failures, unreadable in (
+                    ([t, "3"], "gt", ["int", "0"], True, [], []), (["int", "3"], "gt", [t, "0"], True, [], []), ([t, "3"], "ne", [t, "0"], True, [], []),
+                    ([t, "0"], "gt", ["int", "0"], False, ["rows gt 0 failed (actual 0)"], []), (["int", "0"], "gt", [t, "0"], False, ["rows gt 0 failed (actual 0)"], []),
+                    (["bool", "true"], "ne", [t, "0"], False, [true_why], ["rows"]), (["bool", "true"], "eq", [t, "1"], False, [true_why], ["rows"])):
+                cases.append({"value": value, "op": op, "want": wanted})
+                want.append({"pass": passes, "failures": failures, "unreadable": unreadable})
+        for text in ("NaN", "Infinity", "-Infinity"):
+            for t in ("single", "double"):
+                cases.append({"value": [t, text], "op": "ne", "want": ["int", "0"]})
+                want.append({"pass": False, "failures": [f"rows: not a finite number (number '{text}')"], "unreadable": ["rows"]})
+        cases.append({"value": ["char", "3"], "op": "gt", "want": ["int", "0"]})   # a character is no number, whatever it spells
+        want.append({"pass": False, "failures": ["rows: not a finite number (object '<object>')"], "unreadable": ["rows"]})
+        for case, expected, got in zip(cases, want, self.typed(self.JUDGE_TYPED, cases)):
+            with self.subTest(**case):
+                self.assertEqual(got, expected)
+
+    def test_the_export_outcome_reads_every_number_type(self) -> None:
+        """exportFps=3 against gt 2 passes, and `framesExported eq 30` hands 24 of 30 frames to the criteria (FAIL, no EXPORT_FRAMES_MISMATCH), whatever types hold them."""
+        body = ("$m = [pscustomobject]@{ framesRequested = 30; framesExported = [int]$c.exported; exportFps = (Typed $c.fps); largestStage = 'llrawproc' }\n"
+                "$e = [pscustomobject]@{ metrics = $m; stages = $null; problems = @(); classMismatch = $false; classDetail = $null }\n"
+                "$criteria = @([pscustomobject]@{ metric = 'exportFps'; op = 'gt'; value = 2 }, [pscustomobject]@{ metric = 'framesExported'; op = 'eq'; value = (Typed $c.frames) })\n"
+                "$o = Get-DvExportOutcome -ResultToken 'EXPORT_CAPTURED' -ExitCode 0 -Evidence $e -Criteria $criteria\n"
+                "[pscustomobject]@{ outcome = $o.outcome; detail = $o.detail }")
+        cases, want = [], []
+        for t in self.NUMBER_TYPES:
+            cases += [{"exported": 30, "fps": [t, "3"], "frames": ["int", "30"]}, {"exported": 24, "fps": ["int", "3"], "frames": [t, "30"]}]
+            want += [{"outcome": "PASS", "detail": "EXPORT_CAPTURED: all criteria met; largest stage llrawproc"},
+                     {"outcome": "FAIL", "detail": "EXPORT_CAPTURED: framesExported eq 30 failed (actual 24)"}]
+        for case, expected, got in zip(cases, want, self.typed(body, cases)):
+            with self.subTest(**case):
+                self.assertEqual(got, expected)
+
+    def test_generated_pairs_of_number_types_are_judged_as_exact_arithmetic_judges_them(self) -> None:
+        """r7 differential: every type of metric against every type of threshold; the oracle is Fraction arithmetic on values each type holds exactly. A [bigint]
+        metric is in it for `eq` a fraction: PowerShell turns the wanted 3.5 into the integer 3 first, so 3 passed `eq 3.5`."""
+        fractional, signed = {"single", "double", "decimal"}, {"sbyte", "int16", "int", "long", "single", "double", "decimal", "bigint"}
+        past_int64 = {"single", "double", "decimal", "bigint"}
+        holds = {"gt": lambda a, b: a > b, "ge": lambda a, b: a >= b, "lt": lambda a, b: a < b, "le": lambda a, b: a <= b, "eq": lambda a, b: a == b, "ne": lambda a, b: a != b}
+
+        def values(t: str) -> list[str]:
+            return (["0", "1", "2", "3", "100"] + (["-1", "-3"] if t in signed else []) + (["0.5", "2.5", "3.5"] if t in fractional else [])
+                    + (["36893488147419103232"] if t in past_int64 else []) + (["-0.5"] if t in fractional else []))
+
+        rng = random.Random(20261229)
+        cases = []
+        for mt in self.NUMBER_TYPES:
+            for wt in self.NUMBER_TYPES:
+                pairs = [(rng.choice(values(mt)), rng.choice(list(holds)), rng.choice(values(wt))) for _ in range(6)] + [("3", "eq", "3"), ("3", "ne", "3")]
+                if wt in fractional:
+                    pairs += [("3", "eq", "3.5"), ("3", "ne", "3.5")]
+                cases += [{"value": [mt, a], "op": op, "want": [wt, b]} for a, op, b in pairs]
+        for case, got in zip(cases, self.typed(self.JUDGE_TYPED, cases)):
+            with self.subTest(**case):
+                passes = holds[case["op"]](_IdentFraction(case["value"][1]), _IdentFraction(case["want"][1]))
+                self.assertEqual((got["pass"], got["unreadable"]), (passes, []), got)
+
+    def test_every_other_reader_that_decides_an_outcome_by_a_number_type_takes_every_type(self) -> None:
+        """r7 sibling sweep: the metric copy, the PresentMon gap, the export timing, the export leg's threshold, the window-toggle criteria, the canonical JSON and
+        the type word all ask the one test. A boolean, a character, a text, a date and an enum are no number to it."""
+        body = ("$x = Typed $c.three\n"
+                "$copied = Get-DvVerbatimMetrics -Summary ([pscustomobject]@{ rows = $x }) -EvidenceManifest $null\n"
+                "$gapMetrics = [pscustomobject]@{ presentMonStatus = 'ok'; presentMonTemporalMaxGapMs = $x; presentMonTemporalAppSwapMaxGapMs = $x; presentMonTemporalWindowSource = 'app_swap_window' }\n"
+                "$gap = Get-DvPresentMonGapVerdict -Metrics $gapMetrics -Backend 'cuda'\n"
+                "$rows = @(foreach ($n in 'Requested', 'Driven', 'KeptPlaying', 'Advanced') { [pscustomobject]@{ metric = \"windowToggles$n\"; op = 'eq'; value = (Typed $c.four) } }) + @([pscustomobject]@{ metric = 'windowToggleEvidenceReason'; op = 'eq'; value = 'ok' })\n"
+                "$roles = [pscustomobject]@{ cuda = $rows }\n"
+                "$toggle = [pscustomobject]@{ backends = @('cuda'); generatorArgs = [pscustomobject]@{ midPlayWindowToggles = $true }; criteria = [pscustomobject]@{ acceptance = $roles; supplementary = $roles } }\n"
+                "$export = [pscustomobject]@{ backends = @('cpu'); scaleFactor = 1; generatorArgs = [pscustomobject]@{ cpuQuiescenceThresholdPercent = $x }; export = [pscustomobject]@{ format = 'none' } }\n"
+                "[pscustomobject]@{ number = (& $module { param($v) Test-DvNumber $v } $x); word = (& $module { param($v) Get-DvJsonTypeWord $v } $x)\n"
+                "    timing = (& $module { param($v) Get-DvExportTimingProblem $v } $x); copied = ($null -ne $copied.PSObject.Properties['rows'])\n"
+                "    gap = @($gap.verdict, $gap.appSwapMaxGapMs); toggleGap = (& $module { param($s) Get-DvWindowToggleCriteriaGap -Spec $s } $toggle)\n"
+                "    shape = [string](& $module { param($s) Get-DvExportShapeRefusal -Spec $s -IsExportLeg $true } $export); canonical = (ConvertTo-DvCanonicalJson $x) }")
+        no_number = [["bool", "true"], ["char", "3"], ["string", "3"], ["datetime", "2026-12-29"], ["System.DayOfWeek", "3"]]
+        got = self.typed(body, [{"three": [t, "3"], "four": [t, "4"]} for t in self.NUMBER_TYPES] + [{"three": pair, "four": ["int", "4"]} for pair in no_number])
+        for t, row in zip(self.NUMBER_TYPES, got):
+            with self.subTest(type=t):
+                self.assertTrue(row.pop("shape").startswith("export.format must be one of"), row)   # (past the threshold: the next refusal of the shape)
+                self.assertEqual(row, {"number": True, "word": "number", "timing": None, "copied": True, "gap": ["WITHIN_BOUND", 3], "toggleGap": None, "canonical": "3"})
+        for pair, row in zip(no_number, got[len(self.NUMBER_TYPES):]):
+            with self.subTest(no_number=pair):
+                self.assertIs(row["number"], False, row)
+                self.assertIn("not a JSON number", row["timing"], row)
+                self.assertEqual(row["gap"], ["PRESENTMON_GAP_UNMEASURED", None], row)
+                self.assertIn("cpuQuiescenceThresholdPercent", row["shape"], row)
+
+    def test_an_integer_past_int64_is_a_metric_and_is_compared_exactly_with_the_stored_one(self) -> None:
+        """JSON yields a [bigint] there. The metric copy dropped it (`metric absent`); the receipt comparison must not round two of them to one double."""
+        proc, out = run_pwsh_json("$s = '{\"rows\":99999999999999999999}' | ConvertFrom-Json\n$m = Get-DvVerbatimMetrics -Summary $s -EvidenceManifest $null\n"
+                                  "$v = Test-DvCriteria -Criteria @([pscustomobject]@{ metric = 'rows'; op = 'gt'; value = 0 }) -Metrics $m\n"
+                                  "$stored = ConvertTo-Json -InputObject $m -Compress | ConvertFrom-Json\n$other = '{\"rows\":99999999999999999998}' | ConvertFrom-Json\n"
+                                  "$same = { param($a, $b) Test-DvJsonEquivalent $a $b }; $module = Get-Module DualVenueRunner\n"
+                                  "[pscustomobject]@{ pass = $v.pass; stored = (& $module $same $stored $m); other = (& $module $same $other $m) } | ConvertTo-Json -Compress")
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(out, {"pass": True, "stored": True, "other": False})
 
     def test_an_export_leg_and_a_mixed_verdict_name_the_value_that_is_no_number(self) -> None:
         """sol r4's export input (exportFps gt 2 over "n/a") threw into RUNNER_ERROR; the mixed row keeps the measured miss apart."""
