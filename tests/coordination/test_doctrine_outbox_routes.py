@@ -1746,6 +1746,13 @@ def textconv_control_skip(code: int, driver: str) -> str:
     return f"the control run did not start the {driver} driver on this git, so 'absent' would prove nothing"
 
 
+def _handle_missing_textconv_marker(code: int, driver: str) -> None:
+    msg = textconv_control_skip(code, driver)
+    if code != 0 and os.environ.get("GITHUB_ACTIONS") == "true" and sys.platform == "win32":
+        pytest.fail(msg)
+    pytest.skip(msg)
+
+
 def test_r4_a_committed_bare_layout_never_runs_its_textconv_driver(tmp_path):
     """opus r3 blocker: `git -C fx log -p` with a textconv driver in fx/config and `* diff=x` in fx/info/attributes."""
     clone = make_clone(tmp_path)
@@ -1754,7 +1761,7 @@ def test_r4_a_committed_bare_layout_never_runs_its_textconv_driver(tmp_path):
     assert git_bin is not None
     control = real_git([git_bin, "-C", "fx", "log", "-p"], clone)                # control: the plain command does run the driver
     if not marker.exists():
-        pytest.skip(textconv_control_skip(control.returncode, "planted"))
+        _handle_missing_textconv_marker(control.returncode, "planted")
     marker.unlink()
     real_git(ob.route_git_command(git_bin, ["git", "-C", "fx", "log", "-p"], clone), clone)
     assert not marker.exists(), "safe.bareRepository=explicit did not stop git opening the committed bare layout"
@@ -2223,7 +2230,7 @@ def test_r5_a_driver_in_global_or_system_config_never_runs(tmp_path, monkeypatch
     assert git_bin is not None
     control = subprocess.run([git_bin, "show", "HEAD"], cwd=str(repo), env=dict(os.environ, GIT_TERMINAL_PROMPT="0"), capture_output=True, timeout=60)
     if not marker.exists():
-        pytest.skip(textconv_control_skip(control.returncode, where))
+        _handle_missing_textconv_marker(control.returncode, where)
     marker.unlink()
     status, detail = ob.exercise_route("git show HEAD", repo, 30, {})
     assert status in ("ROUTE_OK", "ROUTE_FAILED"), (status, detail)

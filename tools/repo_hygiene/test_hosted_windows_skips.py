@@ -325,9 +325,13 @@ class PytestJobTests(unittest.TestCase):
     def test_a_failed_textconv_control_is_not_reported_as_a_missing_git_capability(self) -> None:
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             (failed_code, failed), (quiet_code, quiet) = pool.map(self.run_textconv_controls, (128, 0))
-        with self.subTest("the control command failed: the test is skipped and names the code"):
-            self.assertEqual((failed_code, skips.MARKER in failed), (0, False), failed)
-            self.assertRegex(failed, r"(?m)^6 skipped")
+        with self.subTest("the control command failed: refused in Windows CI, skipped elsewhere, and names the code"):
+            if sys.platform == "win32":
+                self.assertEqual((failed_code, skips.MARKER in failed), (1, False), failed)
+                self.assertRegex(failed, r"(?m)^6 failed")
+            else:
+                self.assertEqual((failed_code, skips.MARKER in failed), (0, False), failed)
+                self.assertRegex(failed, r"(?m)^6 skipped")
             self.assertEqual(failed.count("the control command ended with code 128"), 6, failed)
         with self.subTest("the control ended with 0 and ran no driver: refused in a Windows job, a skip elsewhere"):
             if sys.platform == "win32":
