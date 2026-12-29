@@ -114,7 +114,16 @@ public:
         return options;
     }
 
-    // How many launches have their lines on the way to stderr (PriorityLog). Nothing in the player waits for them; the tests do.
+    static constexpr size_t maxLogLines = 256;   // that wait for stderr
+
+    // The tests replace this by one that throws: it is called directly before a thread that writes the lines is made.
+    static void (*&beforeLogThread())()
+    {
+        static void (*hook)() = nullptr;
+        return hook;
+    }
+
+    // How many threads write lines to stderr. Nothing in the player waits for them; the tests do.
     static std::atomic<int> &logsUnderWay()
     {
         static std::atomic<int> count{0};
@@ -672,24 +681,26 @@ private:
     /* The lines about the class of one launch, each with its time. They are only kept while the child is there. When it has ended, on
      * every way out, they are written on a thread that nothing waits for: a stderr that nobody reads must not hold up the request, a
      * limit, a cancel or the end of the sampler. A player that ends before they are written leaves none. */
-    struct PriorityLog
+    struct LaunchLog
     {
         const QString launch;
         std::vector<QByteArray> lines;
+        quint64 lost = 0;
 
-        explicit PriorityLog(const QString &name) : launch(name) {}
-        PriorityLog(const PriorityLog &) = delete;
-        PriorityLog &operator=(const PriorityLog &) = delete;
+        explicit LaunchLog(const QString &name) : launch(name) {}
+        LaunchLog(const LaunchLog &) = delete;
+        LaunchLog &operator=(const LaunchLog &) = delete;
 
         void add(const QByteArray &line) { lines.push_back(line); }
 
-        ~PriorityLog()
+        ~LaunchLog()
         {
             if (lines.empty()) return;
             std::thread *writer = nullptr;
             ++logsUnderWay();
             try
             {
+                if (const auto hook = beforeLogThread()) hook();
                 writer = new std::thread([launch = launch, lines = std::move(lines)] {
                     for (const QByteArray &line : lines) tell(launch, line);
                     --logsUnderWay();
@@ -714,7 +725,7 @@ private:
     {
     public:
         // Directly after the launch, while QProcess holds the child, so that the pid is no other process's.
-        ChildPriority(PriorityLog &log, qint64 pid, const Options &options)
+        ChildPriority(LaunchLog &log, qint64 pid, const Options &options)
             : m_log(log), m_playing(options.playing), m_set(options.setPriorityClass ? options.setPriorityClass : SetPriorityClass)
         {
             if (!m_playing) return;
@@ -773,7 +784,7 @@ private:
             }
         }
 
-        PriorityLog &m_log;
+        LaunchLog &m_log;
         const std::shared_ptr<const std::atomic<bool>> m_playing;
         BOOL (WINAPI *const m_set)(HANDLE, DWORD);
         HANDLE m_process = nullptr;
@@ -863,7 +874,7 @@ private:
         auto process = std::make_unique<QProcess>();
         QProcess &child = *process;
         JobObject jobObject;
-        PriorityLog log(launch);   // before the teardown, so that its lines are written when the child has ended
+        LaunchLog log(launch);   // before the teardown, so that its lines are written when the child has ended
         const Teardown teardown{jobObject, process};
         child.setProcessEnvironment(env);
         child.setWorkingDirectory(settingsPath);

@@ -21,6 +21,7 @@
 #include <QRegularExpression>
 #include <QTemporaryDir>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -30,6 +31,8 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <new>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -39,6 +42,7 @@
 #include <fcntl.h>
 #include <io.h>
 #include <sys/stat.h>
+#include <tlhelp32.h>
 #endif
 
 using namespace lookassist;
@@ -1537,8 +1541,8 @@ QByteArray contentOf(const QString &name)
     return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray("(cannot be read)");
 }
 
-// The lines of a launch are written on a thread of their own, which the player never waits for. After this, those of every launch that
-// has returned are written.
+// The lines of the launches are written on another thread, which the player never waits for. After this, those of every launch that has
+// returned are written.
 void waitForLogs()
 {
     for (int i = 0; Process::logsUnderWay().load() > 0 && i < 30000; ++i) QThread::msleep(1);
@@ -2375,7 +2379,7 @@ struct LookAssistTempFolderTestAccess
     using ClipCopy = DynamicLookAssistProcess::ClipCopy;
     using JobObject = DynamicLookAssistProcess::JobObject;
     using ChildPriority = DynamicLookAssistProcess::ChildPriority;
-    using PriorityLog = DynamicLookAssistProcess::PriorityLog;
+    using LaunchLog = DynamicLookAssistProcess::LaunchLog;
 };
 
 TEST(LookAssistSamplerProcess, TempFolderRejectsInvalidIdsAndHandlesPathsPastMaxPath)
@@ -3090,7 +3094,7 @@ TEST(LookAssistSamplerProcess, HalfOfTheSilenceLimitCountsFromTheLastSample)
 TEST(LookAssistSamplerProcess, ASilentChildGetsItsClassBackUntilTheNextSample)
 {
     using ChildPriority = LookAssistTempFolderTestAccess::ChildPriority;
-    using PriorityLog = LookAssistTempFolderTestAccess::PriorityLog;
+    using LaunchLog = LookAssistTempFolderTestAccess::LaunchLog;
     IdleProcess child;
     struct Case { DWORD own; const char *name; };   // no name: left alone
     // Without a privilege Windows gives HIGH for REALTIME, so that one is not in the list.
@@ -3107,7 +3111,7 @@ TEST(LookAssistSamplerProcess, ASilentChildGetsItsClassBackUntilTheNextSample)
         std::vector<DWORD> classes;
         const QByteArray text = stderrOf([&] {
             DynamicLookAssistSilence silence(1200, 600);
-            PriorityLog log(idleLaunch());
+            LaunchLog log(idleLaunch());
             ChildPriority priority(log, child.process.processId(), options);
             const auto at = [&](qint64 now) { priority.apply(now, silence); classes.push_back(child.now()); };
             at(0);
@@ -3140,13 +3144,13 @@ TEST(LookAssistSamplerProcess, ASilentChildGetsItsClassBackUntilTheNextSample)
 TEST(LookAssistSamplerProcess, AClassThatDoesNotChangeIsSaidOnce)
 {
     using ChildPriority = LookAssistTempFolderTestAccess::ChildPriority;
-    using PriorityLog = LookAssistTempFolderTestAccess::PriorityLog;
+    using LaunchLog = LookAssistTempFolderTestAccess::LaunchLog;
     IdleProcess child;
     const DynamicLookAssistSilence silence(120000, 60000);
     const auto linesOf = [&](qint64 pid, const Process::Options &options, const std::function<void(ChildPriority &)> &steps) {
         classCalls = 0;
         return markedLines(stderrOf([&] {
-            PriorityLog log(idleLaunch());
+            LaunchLog log(idleLaunch());
             ChildPriority priority(log, pid, options);
             steps(priority);
         }));
@@ -3211,13 +3215,13 @@ TEST(LookAssistSamplerProcess, AClassThatDoesNotChangeIsSaidOnce)
 TEST(LookAssistSamplerProcess, ACallerThatNamesNoClassSetterGetsTheOneOfWindows)
 {
     using ChildPriority = LookAssistTempFolderTestAccess::ChildPriority;
-    using PriorityLog = LookAssistTempFolderTestAccess::PriorityLog;
+    using LaunchLog = LookAssistTempFolderTestAccess::LaunchLog;
     IdleProcess child;
     ASSERT_TRUE(SetPriorityClass(child.handle, NORMAL_PRIORITY_CLASS) != FALSE);
     Process::Options options = Process::yieldingTo(playFlag(true));
     options.setPriorityClass = nullptr;
     const QByteArray text = stderrOf([&] {
-        PriorityLog log(idleLaunch());
+        LaunchLog log(idleLaunch());
         ChildPriority priority(log, child.process.processId(), options);
         priority.apply(1, DynamicLookAssistSilence(120000, 60000));
     });
@@ -3230,14 +3234,14 @@ TEST(LookAssistSamplerProcess, ACallerThatNamesNoClassSetterGetsTheOneOfWindows)
 TEST(LookAssistSamplerProcess, ASampleDoesNotHideThatHalfOfTheLimitHadPassed)
 {
     using ChildPriority = LookAssistTempFolderTestAccess::ChildPriority;
-    using PriorityLog = LookAssistTempFolderTestAccess::PriorityLog;
+    using LaunchLog = LookAssistTempFolderTestAccess::LaunchLog;
     IdleProcess child;
     for (const bool between : {false, true})
     {
         ASSERT_TRUE(SetPriorityClass(child.handle, NORMAL_PRIORITY_CLASS) != FALSE);
         const Process::Options options = Process::yieldingTo(playFlag(true));
         DynamicLookAssistSilence silence(options.firstSampleMs, options.noProgressMs);
-        PriorityLog log(idleLaunch());
+        LaunchLog log(idleLaunch());
         ChildPriority priority(log, child.process.processId(), options);
         const qint64 look = between ? 36999 : 59999, read = between ? 37019 : 60019;
         priority.apply(0, silence);
@@ -3266,7 +3270,7 @@ TEST(LookAssistSamplerProcess, ASampleDoesNotHideThatHalfOfTheLimitHadPassed)
 TEST(LookAssistSamplerProcess, EveryCrossingOfHalfTheLimitGivesTheClassBack)
 {
     using ChildPriority = LookAssistTempFolderTestAccess::ChildPriority;
-    using PriorityLog = LookAssistTempFolderTestAccess::PriorityLog;
+    using LaunchLog = LookAssistTempFolderTestAccess::LaunchLog;
     constexpr int firstMs = 1200, nextMs = 600;
     IdleProcess child;
     const Process::Options options = Process::yieldingTo(playFlag(true));
@@ -3278,7 +3282,7 @@ TEST(LookAssistSamplerProcess, EveryCrossingOfHalfTheLimitGivesTheClassBack)
                 {
                     ASSERT_TRUE(SetPriorityClass(child.handle, NORMAL_PRIORITY_CLASS) != FALSE);
                     DynamicLookAssistSilence silence(firstMs, nextMs);
-                    PriorityLog log(idleLaunch());
+                    LaunchLog log(idleLaunch());
                     ChildPriority priority(log, child.process.processId(), options);
                     qint64 now = 0, since = 0, arrival = first;
                     quint32 records = 0;
@@ -3313,7 +3317,7 @@ TEST(LookAssistSamplerProcess, EveryCrossingOfHalfTheLimitGivesTheClassBack)
 
 namespace {
 
-/* A stderr that is a full pipe, which nobody reads until finish(). A run that waits for its log is held until the reader starts after
+/* A stderr that is a pipe with room for so many bytes, which nobody reads until finish(). A run that waits for its log is held until the reader starts after
  * a minute all the same; then heldUp says so. */
 struct UnreadStderr
 {
@@ -3321,7 +3325,7 @@ struct UnreadStderr
     QByteArray text;        // all that came through it, after finish()
     std::atomic<bool> heldUp{false};
 
-    UnreadStderr()
+    explicit UnreadStderr(int room = 0)
     {
         std::fflush(stderr);
         HANDLE write = nullptr;
@@ -3331,6 +3335,8 @@ struct UnreadStderr
         while (WriteFile(write, ".", 1, &count, nullptr) && count) ++filled;
         mode = PIPE_WAIT;
         SetNamedPipeHandleState(write, &mode, nullptr, nullptr);
+        char byte = 0;
+        for (int i = 0; i < room && ReadFile(m_read, &byte, 1, &count, nullptr) && count; ++i) --filled;
         m_own = _dup(_fileno(stderr));
         const int pipe = _open_osfhandle(reinterpret_cast<intptr_t>(write), _O_TEXT);
         _dup2(pipe, _fileno(stderr));
@@ -3360,6 +3366,9 @@ struct UnreadStderr
         m_reader.join();
         CloseHandle(m_read);
     }
+
+    // What came after the filling, with the ends of lines as they were written.
+    QByteArray logged() const { return text.mid(filled).replace("\r\n", "\n"); }
 
 private:
     HANDLE m_read = nullptr;
@@ -3406,7 +3415,7 @@ TEST(LookAssistSamplerProcess, ALogThatNobodyReadsHoldsNothingUp)
     log.finish();
     ASSERT_TRUE(filled > 0);
     ASSERT_FALSE(log.heldUp.load());
-    ASSERT_EQ(4, waiting);   // so nothing above came after its log
+    ASSERT_EQ(1, waiting);   // so nothing above came after its log
     ASSERT_EQ(std::string(), whole.fallback.toStdString());
     ASSERT_FALSE(whole.curve.isEmpty());
     ASSERT_EQ(std::string("first_sample_timeout"), late.fallback.toStdString());
@@ -3420,6 +3429,289 @@ TEST(LookAssistSamplerProcess, ALogThatNobodyReadsHoldsNothingUp)
     ASSERT_TRUE(back.hasMatch());
     ASSERT_TRUE(back.captured(1).toInt() >= 2000 && back.captured(1).toInt() < 4000);   // half of that limit, not the end
     ASSERT_EQ(5, int(text.count("[look-assist-sampler-timing] launch=")));
+}
+
+/* Another program holds a file in the child's folder, so that the end of the sampler has that to tell too. Nobody reads the log: with room
+ * for one line, which an earlier launch has taken while its second one waits, and with no room and no other line. Closing the sampler
+ * takes as long as ever, and the folder is named when the log is read. */
+TEST(LookAssistSamplerProcess, AFolderThatStaysIsToldWithoutHoldingUpTheEnd)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const ScopedOwnClass own(NORMAL_PRIORITY_CLASS);
+    ASSERT_TRUE(own.set);
+    const Sampler::Job job = clipJob(path, 2, 1);
+    struct Case { bool playing; int room; };
+    for (const Case &one : {Case{true, 160}, Case{false, 0}})
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const ScopedEnv temp("TEMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
+        const ScopedEnv tmp("TMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
+        const auto child = childFor(path, Process::yieldingTo(playFlag(one.playing)));
+        QString folder;
+        HANDLE held = INVALID_HANDLE_VALUE;
+        qint64 closing = -1;
+        Arm closed;
+        UnreadStderr log(one.room);
+        const int filled = log.filled;
+        if (filled > 0)
+        {
+            if (one.playing) outcomeOf(child, job);
+            closed = runArm(job, child, "stall", [&](Sampler &sampler) {
+                const QStringList folders = QDir(dir.path()).entryList({QStringLiteral("MLVApp-????????????")}, QDir::Dirs);
+                folder = dir.filePath(folders.value(0));
+                if (folders.size() == 1)
+                    held = CreateFileW(reinterpret_cast<LPCWSTR>((folder + QStringLiteral("/held")).utf16()), GENERIC_WRITE, 0, nullptr,
+                                       CREATE_NEW, 0, nullptr);
+                QElapsedTimer clock;
+                clock.start();
+                sampler.stopAndJoin();
+                closing = clock.elapsed();
+            });
+        }
+        log.finish();
+        const bool wasHeld = held != INVALID_HANDLE_VALUE;
+        if (wasHeld) CloseHandle(held);
+        ASSERT_TRUE(filled > 0 && wasHeld);
+        ASSERT_FALSE(log.heldUp.load());
+        ASSERT_TRUE(closing >= 0 && closing < 20000);
+        ASSERT_EQ(0, closed.deliveries);
+        ASSERT_TRUE(closed.childrenGone());
+        const QByteArray text = log.logged();
+        ASSERT_EQ(1, int(text.count(" folder_not_removed path=" + QDir::toNativeSeparators(folder).toLocal8Bit() + '\n')));
+        ASSERT_EQ(one.playing ? 2 : 0, int(text.count(" priority=below_normal from=normal at_ms=")));
+        ASSERT_EQ(one.playing ? 3 : 1, int(text.count("[look-assist-sampler-timing] launch=")));
+    }
+}
+
+namespace {
+
+int threadsOfThisProcess()
+{
+    const HANDLE all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (all == INVALID_HANDLE_VALUE) return -1;
+    THREADENTRY32 thread = {};
+    thread.dwSize = sizeof(thread);
+    int count = 0;
+    for (BOOL more = Thread32First(all, &thread); more; more = Thread32Next(all, &thread))
+        if (thread.th32OwnerProcessID == GetCurrentProcessId()) ++count;
+    CloseHandle(all);
+    return count;
+}
+
+// The end of one launch with these lines.
+void endALaunch(const std::vector<QByteArray> &lines)
+{
+    LookAssistTempFolderTestAccess::LaunchLog log(idleLaunch());
+    log.lines = lines;
+}
+
+QByteArray numbered(int number) { return "line=" + QByteArray::number(number); }
+
+} // namespace
+
+/* 128 launches end while nobody reads the log: one thread writes for all of them, and it has every line in its order. Then the log is read
+ * at once, so that the writer ends and begins again all the time, and four threads have launches: there is still never more than one. The
+ * count of Windows allows for threads of its own. */
+TEST(LookAssistSamplerProcess, AllLaunchesShareOneLogWriter)
+{
+    constexpr int launches = 128;
+    std::string expected;
+    int most = 0, before = 0, after = 0;
+    UnreadStderr log;
+    const int filled = log.filled;
+    if (filled > 0)
+    {
+        before = threadsOfThisProcess();
+        for (int i = 0; i < launches; ++i)
+        {
+            endALaunch({numbered(i)});
+            most = std::max(most, Process::logsUnderWay().load());
+            expected += (i ? "\n" : "") + numbered(i).toStdString();
+        }
+        after = threadsOfThisProcess();
+    }
+    log.finish();
+    ASSERT_TRUE(filled > 0 && before > 0);
+    ASSERT_EQ(1, most);
+    ASSERT_TRUE(after - before <= 8);
+    ASSERT_EQ(expected, markedLines(log.logged()));
+
+    std::atomic<int> mostAgain{0};
+    const QByteArray text = stderrOf([&] {
+        std::vector<std::thread> samplers;
+        for (int sampler = 0; sampler < 4; ++sampler)
+            samplers.emplace_back([&, sampler] {
+                for (int i = 0; i < 50; ++i)
+                {
+                    endALaunch({numbered(100 * sampler + i)});
+                    const int now = Process::logsUnderWay().load();
+                    for (int seen = mostAgain.load(); now > seen && !mostAgain.compare_exchange_weak(seen, now);) {}
+                }
+            });
+        for (std::thread &sampler : samplers) sampler.join();
+    });
+    ASSERT_TRUE(mostAgain.load() <= 1);
+    QStringList lines = QString::fromStdString(markedLines(text)).split(QLatin1Char('\n'));
+    ASSERT_EQ(200, int(lines.size()));
+    lines.removeDuplicates();
+    ASSERT_EQ(200, int(lines.size()));
+    ASSERT_FALSE(text.contains("lines_lost"));
+}
+
+/* More lines than may wait, in launches of ten: the first ones are written, in order, and then how many are not. Whether one more fits
+ * depends on whether the writer has taken the first one by then. A launch keeps no more than that by itself either. */
+TEST(LookAssistSamplerProcess, AFullLogLosesLinesAndSaysHowMany)
+{
+    constexpr int bound = int(Process::maxLogLines), launches = bound / 10 + 15, all = launches * 10;
+    {
+        UnreadStderr log;
+        const int filled = log.filled;
+        if (filled > 0)
+            for (int launch = 0; launch < launches; ++launch)
+            {
+                std::vector<QByteArray> lines;
+                for (int i = 0; i < 10; ++i) lines.push_back(numbered(launch * 10 + i));
+                endALaunch(lines);
+            }
+        log.finish();
+        ASSERT_TRUE(filled > 0);
+        const std::string got = markedLines(log.logged());
+        const auto expected = [&](int written) {
+            std::string lines;
+            for (int i = 0; i < written; ++i) lines += numbered(i).toStdString() + '\n';
+            return lines + "(not marked) [look-assist-sampler-timing] lines_lost count=" + std::to_string(all - written);
+        };
+        ASSERT_TRUE(got == expected(bound) || got == expected(bound + 1));
+    }
+    ASSERT_EQ(std::string("again"), markedLines(stderrOf([] { endALaunch({"again"}); })));   // said once
+
+    IdleProcess child;
+    ASSERT_TRUE(SetPriorityClass(child.handle, NORMAL_PRIORITY_CLASS) != FALSE);
+    const PlayFlag playing = playFlag(false);
+    size_t kept = 0;
+    const QByteArray text = stderrOf([&] {
+        LookAssistTempFolderTestAccess::LaunchLog log(idleLaunch());
+        LookAssistTempFolderTestAccess::ChildPriority priority(log, child.process.processId(), Process::yieldingTo(playing));
+        for (int change = 0; change < bound + 20; ++change)
+        {
+            playing->store(change % 2 == 0);
+            priority.apply(change, DynamicLookAssistSilence(120000, 60000));
+        }
+        kept = log.lines.size();
+    });
+    ASSERT_EQ(size_t(bound), kept);
+    ASSERT_EQ(bound, int(text.count(" at_ms=")));
+    ASSERT_TRUE(text.contains(" at_ms=" + QByteArray::number(bound - 1) + ' '));
+    ASSERT_TRUE(text.contains("[look-assist-sampler-timing] lines_lost count=20"));
+}
+
+namespace {
+
+// Stands for a hand-over that fails, as when there is no memory or no thread for it.
+std::atomic<int> handOverFailure{0};
+
+void failingHandOver()
+{
+    switch (handOverFailure.load())
+    {
+    case 1: throw std::bad_alloc();
+    case 2: throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+    case 3: throw 3;
+    default: return;
+    }
+}
+
+struct ScopedFailingHandOver
+{
+    ScopedFailingHandOver() { Process::beforeLogThread() = failingHandOver; }
+    ScopedFailingHandOver(const ScopedFailingHandOver &) = delete;
+    ScopedFailingHandOver &operator=(const ScopedFailingHandOver &) = delete;
+    ~ScopedFailingHandOver()
+    {
+        handOverFailure = 0;
+        Process::beforeLogThread() = nullptr;
+    }
+};
+
+} // namespace
+
+/* The lines cannot be handed over, for want of memory, of a thread, or for anything else. The sampler has its curve all the same, and only
+ * the lines are lost. The next launch whose lines can be written says how many. */
+TEST(LookAssistSamplerProcess, ALogThatCannotBeHandedOverCostsOnlyItsLines)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const ScopedOwnClass own(NORMAL_PRIORITY_CLASS);
+    ASSERT_TRUE(own.set);
+    const ScopedFailingHandOver failing;
+    const auto child = childFor(path, Process::yieldingTo(playFlag(true)));
+    handOverFailure = 1;
+    Sampler::IsolatedOutcome outcome;
+    const QByteArray none = stderrOf([&] { outcome = outcomeOf(child, clipJob(path, 2, 1)); });
+    ASSERT_EQ(std::string(), none.toStdString());
+    ASSERT_EQ(std::string(), outcome.fallback.toStdString());
+    ASSERT_FALSE(outcome.curve.isEmpty());
+    for (int failure = 1; failure <= 3; ++failure)
+    {
+        handOverFailure = failure;
+        ASSERT_EQ(std::string(), stderrOf([] { endALaunch({"one", "two"}); }).toStdString());
+        ASSERT_EQ(0, Process::logsUnderWay().load());
+    }
+    handOverFailure = 0;
+    ASSERT_EQ(std::string("three\n(not marked) [look-assist-sampler-timing] lines_lost count=7"),
+              markedLines(stderrOf([] { endALaunch({"three"}); })));
+}
+
+/* A writer that is stuck does not have the C stream of stderr. Another part of the player that uses it, here for nothing but its lock, is not
+ * held up by a line of the sampler. */
+TEST(LookAssistSamplerProcess, AStuckLogWriterLeavesTheStreamToOthers)
+{
+    int waiting = 0;
+    UnreadStderr log;
+    const int filled = log.filled;
+    if (filled > 0)
+    {
+        endALaunch({"one"});
+        QThread::msleep(500);   // the writer is at its line by then; if it is not, the row proves nothing and does not fail
+        std::fflush(stderr);    // there is nothing in it
+        waiting = Process::logsUnderWay().load();
+    }
+    log.finish();
+    ASSERT_TRUE(filled > 0);
+    ASSERT_FALSE(log.heldUp.load());
+    ASSERT_EQ(1, waiting);
+    ASSERT_EQ(std::string("one"), markedLines(log.logged()));
+}
+
+namespace {
+
+const char *const fullLogOption = "--look-assist-sampler-test-full-log";
+
+// A player that ends while the writer waits for a stderr that nobody reads: 7. Its pipe would be read after a minute.
+int samplerTestFullLog()
+{
+    const auto *log = new UnreadStderr;   // never ended, as that would read it
+    endALaunch({"one"});
+    Sleep(1000);
+    return log->filled > 0 && Process::logsUnderWay().load() == 1 ? 7 : 8;
+}
+
+} // namespace
+
+// Ending the program does not wait for the writer either. Windows ends that thread, and its lines are lost.
+TEST(LookAssistSamplerProcess, APlayerEndsWhileItsLogIsNotRead)
+{
+    QProcess player;
+    player.start(QCoreApplication::applicationFilePath(), {QString::fromLatin1(fullLogOption)});
+    ASSERT_TRUE(player.waitForStarted(30000));
+    const bool ended = player.waitForFinished(30000);
+    if (!ended) player.kill();
+    player.waitForFinished(30000);
+    ASSERT_TRUE(ended);
+    ASSERT_TRUE(player.exitStatus() == QProcess::NormalExit);
+    ASSERT_EQ(7, player.exitCode());
 }
 
 // Row H. The class decides when a frame is metered, never what is measured.
@@ -3534,6 +3826,7 @@ int replyByHand(QCoreApplication &app, bool oneOfOne)
 int lookAssistSamplerTestChild(int argc, char **argv)
 {
     if (argc == 3 && qstrcmp(argv[1], testPlayerOption) == 0) return samplerTestPlayer(argc, argv);
+    if (argc == 2 && qstrcmp(argv[1], fullLogOption) == 0) return samplerTestFullLog();
     if (argc < 2 || QString::fromLocal8Bit(argv[1]) != Process::option()) return -1;
     writeFile(QString::fromLocal8Bit(qgetenv(childLogName)), ChildId::ownLine(), QIODevice::Append);
     const QByteArray mode = qgetenv(childModeName);
