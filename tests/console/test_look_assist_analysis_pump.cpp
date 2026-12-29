@@ -580,6 +580,43 @@ TEST(LookAssistAnalysisPump, AThrowIsCountedOnceAndAnExpiredBudgetIsNot)
     ASSERT_EQ( expected, pump.failedCalls() );
 }
 
+TEST(LookAssistAnalysisPump, WhatAThrowLeftBehindIsReleasedBeforeTheCallAnswers)
+{
+    enum : unsigned char { Unknown, Bad, Probing, Good };
+    const auto forever = std::chrono::steady_clock::time_point::max();
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    std::vector<unsigned char> health;
+    int released = 0;
+    pump.setAfterFailedCall( [&]()
+    {
+        ++released;
+        look_assist_lifecycle::releaseFirstDecodeClaims( health.data(), health.size(), Probing, Unknown );
+    } );
+    int expected = 0;
+    for( const bool session : { false, true } )
+    {
+        if( session ) pump.beginSession( &worker );
+        health = { Good, Unknown, Bad, Unknown };
+        // The first decode of frame 1 claims it and throws. With the claim still there, the next reader of it would never go on.
+        ASSERT_FALSE( pump.call( forever, [&health]()
+        {
+            health[1] = Probing;
+            throw std::bad_alloc();
+        } ) );
+        ASSERT_EQ( ++expected, released );
+        ASSERT_TRUE( ( health == std::vector<unsigned char>{ Good, Unknown, Bad, Unknown } ) );
+        // A call that comes back releases nothing: a claim can belong to a decode that is still running.
+        ASSERT_TRUE( pump.call( forever, [&health]() { health[3] = Probing; } ) );
+        ASSERT_FALSE( pump.call( std::chrono::steady_clock::now(), []() {} ) );
+        ASSERT_EQ( expected, released );
+        ASSERT_EQ( int( Probing ), int( health[3] ) );
+    }
+    pump.endSession();
+    // A clip with no list of frames.
+    look_assist_lifecycle::releaseFirstDecodeClaims( nullptr, 4, Probing, Unknown );
+}
+
 TEST(LookAssistAnalysisPump, AnApplyIsUndoneOnlyAfterAThrowWithNoGradeAndNoThreadStillRunning)
 {
     for( const bool failed : { false, true } )
@@ -1533,10 +1570,53 @@ TEST(LookAssistAnalysisPumpWiring, NoGradeLandsAfterAThrowInACallThatTheApplyGoe
     const int stopped = apply.indexOf( QStringLiteral( "&preset ); } if( analysisThrew() ) return;" ), solved );
     ASSERT_TRUE( solved > 0 && stopped > solved );
     ASSERT_TRUE( stopped < apply.indexOf( QStringLiteral( "if( wb.legacyBalance && !s_lookAssistMasterScenePass )" ) ) );
-    const int before = apply.indexOf( QStringLiteral( "const auto failedCallsBeforeRetry = m_lookAssistPump.failedCalls();" ) );
-    const int retry = apply.indexOf( QStringLiteral( "tryRetryLookAssistOnBrighterProcessedFrame( receipt, analysisFrame )" ) );
-    ASSERT_TRUE( before > 0 && retry > before );
-    ASSERT_TRUE( apply.indexOf( QStringLiteral( "if( m_lookAssistPump.failedCalls() != failedCallsBeforeRetry ) return;" ) ) > retry );
+    ASSERT_EQ( 1, static_cast<int>( apply.count( QStringLiteral(
+        "tryRetryLookAssistOnBrighterProcessedFrame( receipt, analysisFrame ) ) { return; } if( analysisThrew() ) return;" ) ) ) );
+}
+
+// A post-look render that threw leaves no statistics, and with none the safety check can keep the look. So the throw is counted
+// where it is caught, also when the budget ran out meanwhile, and nothing lands after one: not the look, not the safety fallback.
+TEST(LookAssistAnalysisPumpWiring, NoGradeLandsAfterAPostLookRenderThatThrew)
+{
+    const QString apply = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::applyLookAssistToReceipt(" ) ).simplified();
+    const int measure = apply.indexOf( QStringLiteral( "auto measurePostLook = [&]" ) );
+    const QString body = apply.mid( measure, apply.indexOf( QStringLiteral( "auto analyzePostAppliedLook = [&]" ), measure ) - measure );
+    ASSERT_TRUE( body.contains( QStringLiteral( "processingFreeClone( postClone ); postRender = PostRender::Failed; m_lookAssistPump.noteFailedCall(); throw; }" ) ) );
+
+    ASSERT_EQ( 1, static_cast<int>( apply.count( QStringLiteral( "if( analysisThrew() ) return; bool recoveredFloor = false;" ) ) ) );
+    const int guard = apply.indexOf( QStringLiteral(
+        "if( analysisThrew() ) return; // both landings are below if( safetyAction == LookAssistSafetyAction::RevertBaseline )" ) );
+    const int landed = apply.indexOf( QStringLiteral( "receipt->setLookAssistGradeLanded( true );" ), guard );
+    ASSERT_TRUE( guard > measure && landed > guard );
+    ASSERT_EQ( 2, static_cast<int>( apply.mid( guard ).count( QStringLiteral( "receipt->setLookAssistGradeLanded( true );" ) ) ) );
+    // After the last measurement and before both: none is asked for between the check and the second landing.
+    const int second = apply.indexOf( QStringLiteral( "receipt->setLookAssistGradeLanded( true );" ), landed + 1 );
+    ASSERT_FALSE( apply.mid( guard, second - guard ).contains( QStringLiteral( "analyzePostAppliedLook()" ) ) );
+    ASSERT_FALSE( apply.mid( guard, second - guard ).contains( QStringLiteral( "measurePostLook(" ) ) );
+}
+
+// The clip stays open after a throw. A first decode that never said how it went would hold every later reader of its frame.
+TEST(LookAssistAnalysisPumpWiring, AThrowReleasesTheFirstDecodesOfTheOpenClip)
+{
+    const QString source = mainWindowSource().simplified();
+    const int set = source.indexOf( QStringLiteral( "m_lookAssistPump.setAfterFailedCall( [this]()" ) );
+    ASSERT_TRUE( set > 0 );
+    ASSERT_TRUE( source.mid( set, 400 ).contains( QStringLiteral(
+        "look_assist_lifecycle::releaseFirstDecodeClaims( m_pMlvObject->frame_health, m_pMlvObject->frame_health_frames, "
+        "MLV_FRAME_HEALTH_PROBING, MLV_FRAME_HEALTH_UNKNOWN );" ) ) );
+}
+
+// A thread that made its job first and asked for the stop after could never end with no memory left: the job threw each time.
+TEST(LookAssistAnalysisPumpWiring, AThumbnailThreadAsksForTheStopBeforeItTakesMemory)
+{
+    QFile file( repo_file_path( QStringLiteral( "platform/qt/SessionThumbnailLookAssistWorker.h" ) ) );
+    ASSERT_TRUE( file.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    const QString source = QString::fromUtf8( file.readAll() ).simplified();
+    const int loop = source.indexOf( QStringLiteral( "while (true) try {" ) );
+    const int stop = source.indexOf( QStringLiteral( "if (m_stopped->load(std::memory_order_acquire)) break;" ), loop );
+    ASSERT_TRUE( loop > 0 && stop > loop );
+    ASSERT_FALSE( source.mid( loop, stop - loop ).contains( QStringLiteral( "Job job" ) ) );
+    ASSERT_TRUE( source.indexOf( QStringLiteral( "Job job = std::move(m_queue.front());" ), stop ) > stop );
 }
 
 // Dot B1 regression pin: the progress callback passed to lookAssistDisplayMeter inside m_lookAssistPump.call

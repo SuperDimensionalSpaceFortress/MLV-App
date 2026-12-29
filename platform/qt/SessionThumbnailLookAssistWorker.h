@@ -200,6 +200,7 @@ public:
     {
         mlvObject_t *obj = initMlvObject();
         if (!obj) return nullptr;
+        std::unique_ptr<mlvObject_t, void (*)(mlvObject_t *)> owned(obj, freeMlvObject);
         disableMlvCaching(obj);
         setMlvCpuCores(obj, qMax(1, cpuCores));
 
@@ -222,12 +223,8 @@ public:
         {
             mlvErr = openMlvClip(obj, pathBytes.data(), MLV_OPEN_FULL, mlvErrMsg);
         }
-        if (mlvErr || getMlvFrames(obj) <= 0)
-        {
-            freeMlvObject(obj);
-            return nullptr;
-        }
-        return obj;
+        if (mlvErr || getMlvFrames(obj) <= 0) return nullptr;
+        return owned.release();
     }
 
 private:
@@ -319,27 +316,21 @@ private:
         while (true)
         try
         {
-            Job job;
-            QObject *rawReceiver = nullptr;
-            QPointer<QObject> receiverGuard;
-            std::shared_ptr<std::atomic<bool>> receiverAlive;
-            CompletionCallback onComplete;
-
+            // The stop comes before anything that takes memory (a new Job does): with none left, the threads still end.
+            std::unique_lock<std::mutex> queueLock(m_mutex);
+            m_cv.wait(queueLock, [this]()
             {
-                std::unique_lock<std::mutex> lock(m_mutex);
-                m_cv.wait(lock, [this]()
-                {
-                    if (m_stopped->load(std::memory_order_acquire)) return true;
-                    return !m_paused && !m_queue.empty();
-                });
-                if (m_stopped->load(std::memory_order_acquire)) break;
-                job = std::move(m_queue.front());
-                m_queue.pop_front();
-                rawReceiver = m_rawReceiver;
-                receiverGuard = m_receiverGuard;
-                receiverAlive = m_receiverAlive;
-                onComplete = m_onComplete;
-            }
+                if (m_stopped->load(std::memory_order_acquire)) return true;
+                return !m_paused && !m_queue.empty();
+            });
+            if (m_stopped->load(std::memory_order_acquire)) break;
+            Job job = std::move(m_queue.front());
+            m_queue.pop_front();
+            QObject *rawReceiver = m_rawReceiver;
+            QPointer<QObject> receiverGuard = m_receiverGuard;
+            std::shared_ptr<std::atomic<bool>> receiverAlive = m_receiverAlive;
+            CompletionCallback onComplete = m_onComplete;
+            queueLock.unlock();
 
             const uint64_t expectedGen = job.sessionGeneration;
             auto isHardCancelled = [this, expectedGen, &receiverAlive]() -> bool
@@ -699,6 +690,8 @@ private:
                         proc->gradient_enable = 0;
                         int renderedOk = 0;
                         processingObject_t *thumbClone = processingCloneForAnalysis(proc);
+                        const std::unique_ptr<processingObject_t, void (*)(processingObject_t *)> cloneOwner(
+                            thumbClone, processingFreeClone);
                         if (thumbClone)
                         {
                             mlv_processed_thumbnail_settings_t thumbSettings;
@@ -706,7 +699,6 @@ private:
                             thumbSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
                             renderedOk = get_area_average_downscale_thumnail_with_processing(
                                 mlv, analysisFrame, ds, cores, thumbClone, &thumbSettings, rgb.data());
-                            processingFreeClone(thumbClone);
                         }
                         else
                         {

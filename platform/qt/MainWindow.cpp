@@ -2853,6 +2853,13 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     ui->setupUi(this);
     // HFR-NATIVE-60FPS-FULLRES-1 r29: the display surfaces report each painted serial here (the conform tracker's credit)
     playback_paint_credit::setSink( &MainWindow::playbackPaintCreditSink, this );
+    // LOOK-ASSIST-WORKER-THROW-GUARDS-1: the clip stays open after a measurement that threw.
+    m_lookAssistPump.setAfterFailedCall( [this]()
+    {
+        if( m_pMlvObject )
+            look_assist_lifecycle::releaseFirstDecodeClaims( m_pMlvObject->frame_health, m_pMlvObject->frame_health_frames,
+                                                             MLV_FRAME_HEALTH_PROBING, MLV_FRAME_HEALTH_UNKNOWN );
+    } );
     // LOOK-ASSIST-FLAVOR-TOOLTIPS-1: every item carries its own blurb (what the look does, what it suits, how it differs
     // from Classic); the combo's own tooltip is the short shared one in MainWindow.ui. help.htm uses the same text.
     ui->comboBoxLookAssistFlavor->setItemData( 0, lookAssistFlavorName( LookAssistFlavor::Classic ) );
@@ -24873,7 +24880,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         if( !m_lookAssistPump.call( automatedLookWorkDeadline(), guardedLookAssistSolve( postRendered, [&]()
         {
             processingObject_t *postClone = processingCloneForAnalysis( m_pProcessingObject );
-            if( postClone )
+            if( postClone ) try
             {
                 if( testTemperature > 0 )
                     processingSetWhiteBalance( postClone, testTemperature, testTint / 10.0 );
@@ -24889,6 +24896,14 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     &postSettings,
                     reinterpret_cast<unsigned char *>( postProcessedThumbnail.data() ) ) != 0;
                 processingFreeClone( postClone );
+            }
+            catch( ... )
+            {
+                // Failed also when the budget is over by now, and counted: no grade lands on a render that threw.
+                processingFreeClone( postClone );
+                postRender = PostRender::Failed;
+                m_lookAssistPump.noteFailedCall();
+                throw;
             }
         } ) ) ) return false;
         postRender = PostRender::Failed;
@@ -25677,6 +25692,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         scene = lookAssistResolveNightWithDaylightPatch( stats, displayStatsUi, wb, postColorStats );
         m_lastLookAssistScene = lookAssistSceneName( scene );
     }
+    if( analysisThrew() ) return;
     bool recoveredFloor = false;
     if( safetyAction == LookAssistSafetyAction::RevertBaseline )
     {
@@ -25721,12 +25737,11 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 m_lastLookAssistWbBounds = lookAssistWhiteBalanceBounds( stats, scene );
             }
         }
-        const auto failedCallsBeforeRetry = m_lookAssistPump.failedCalls();
         if( !recoveredFloor && automatedLookBudgetAvailable() && tryRetryLookAssistOnBrighterProcessedFrame( receipt, analysisFrame ) )
         {
             return;
         }
-        if( m_lookAssistPump.failedCalls() != failedCallsBeforeRetry ) return;   // a probe threw: no other grade may land
+        if( analysisThrew() ) return;
         // If all candidate frames failed only because AWB shifted white balance into a green/blue cast risk,
         // try keeping the selected Look flavor at safe as-shot white balance before falling back to Baseline.
         if( !recoveredFloor && automatedLookBudgetAvailable() && ( preset.temperatureDelta != 0 || preset.tintDelta != 0 )
@@ -25803,6 +25818,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             }
         }
     }
+    if( analysisThrew() ) return;   // both landings are below
     if( safetyAction == LookAssistSafetyAction::RevertBaseline )
     {
         const int safeChromaSmooth = m_lastLookAssistChromaSmooth;
