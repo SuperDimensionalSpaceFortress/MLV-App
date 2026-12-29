@@ -478,7 +478,7 @@ playback generator's resolver, venue-table reader and owner-part path allowlist 
     (`EXPORT_STAGE_WINDOW_MISMATCH`); the pipe stages follow `processed16_total`, so they are published with no share of it (`largestStage` is unchanged). A once-per-clip stage
     recorded twice is `EXPORT_RECORD_INVALID`, and one on another frame is `EXPORT_STAGE_WINDOW_MISMATCH`; both are listed under `clipRows`. `processed16_total`, plus
     `export_scale` and `export_pipe_write`, plus (drain + verify) / frames exported, must fit inside the batch wall per frame. `untimedPerFrameMs` is the wall per frame minus that
-    sum, so what is left is clip open, receipt apply, frame plan and ffmpeg start, the start of a scaled clip's one scale pool, the diagnostics read and teardown between the drain and the verify, and the publish.
+    sum, so what is left is clip open, receipt apply, frame plan and ffmpeg start, from BATCH-SCALE-POOL-HOIST-1 on the start of a scaled clip's one scale pool (see `export_scale` below), the diagnostics read and teardown between the drain and the verify, and the publish.
     `dualIsoClassAgrees` / `dualIsoActiveFrames` are read over `llrawproc_dual_iso` (from r3 they fail closed, see below), and `renderPipeTimed` is true when the pipe write is on every timed frame with one drain and one verify. Both ProRes legs gate
     `dualIsoClassAgrees eq true` and `renderPipeTimed eq true`. A stage log from a build before that card has none of these stages: both metrics are null with a
     `CouldNotCheck` naming that, no problem is added, and `untimedPerFrameMs` is the wall per frame minus `processed16_total` as before. **One exception
@@ -548,9 +548,11 @@ playback generator's resolver, venue-table reader and owner-part path allowlist 
     `container_probe=` path that contains ` dimensions=`, never counts as the field. The declared fps lies inside the producer's uint32-over-uint32 range as QLocale prints it
     (`2.32831e-10 .. 4.29497e+09`); otherwise `EXPORT_PROFILE_FOREIGN`. The wall gates (CDNG and ProRes) build their limit from the largest wall the printed `DONE elapsed`
     rounds from, the figure plus half its last printed place (`elapsed=0.3` is a wall up to 0.35 s; the producer prints tenths), and the ProRes means are taken over each
-    record's exact decimal figure, never a double. `export_scale` times the resize call only: since BATCH-SCALE-POOL-HOIST-1 one avir worker pool
-    serves the whole clip. Its start, at the first scaled frame, is in the untimed residual. Its join comes after `DONE`, so it is in no figure of the clip. The figure
-    cannot be compared with one from an older build.
+    record's exact decimal figure, never a double. In a build from before BATCH-SCALE-POOL-HOIST-1 every scaled frame has an avir worker pool of its own, and
+    `export_scale` is stamped after the avir worker pool's scope closes, so it includes the pool's start and join, and the untimed residual holds neither. From that card on one
+    pool serves the whole clip and `export_scale` times the resize call only. The pool's start, at the first scaled frame, is in the untimed residual. Its join comes after
+    `DONE`, so it is in no figure of the clip. The `export_scale` figures of the two kinds of build cannot be compared. The `untimed` text of the stage table is the same for
+    both and does not name the pool: a receipt is compared with the whole table, so a changed text would refuse every older receipt with pipe stages.
 * **Time budget** (`Get-ExportJobTimeBudget`): the job timeout is one margined identity read of the clip (at the measured cold rate), plus the quiescence
   samples (3 x 12 + 30 = 66 s), plus the export wait, plus a fixed 600 s margin. The export wait is `max(900, 4 x maxFrames)` s plus another identity-read
   allowance, for the app's own re-read. The export wait is the job's own `WaitForExit`, so the smoke runner's 3600 s process ceiling does not cap it.
