@@ -26741,8 +26741,8 @@ void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
     }
 
     QPixmap pic = QPixmap::fromImage( img.scaled(
-                        qMax( 1, qRound( width * hStretch ) ),
-                        qMax( 1, qRound( height * vStretch ) ),
+                        look_assist_lifecycle::iconSide( width, hStretch ),
+                        look_assist_lifecycle::iconSide( height, vStretch ),
                         Qt::IgnoreAspectRatio,
                         Qt::SmoothTransformation)
                     );
@@ -26800,8 +26800,8 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                 const double hStretch = ( result.hStretch > 0.0 ) ? result.hStretch : 1.0;
                 const double vStretch = ( result.vStretch > 0.0 ) ? result.vStretch : 1.0;
                 QPixmap pic = QPixmap::fromImage( result.thumbnailImage.scaled(
-                    qMax( 1, qRound( result.thumbnailImage.width() * hStretch ) ),
-                    qMax( 1, qRound( result.thumbnailImage.height() * vStretch ) ),
+                    look_assist_lifecycle::iconSide( result.thumbnailImage.width(), hStretch ),
+                    look_assist_lifecycle::iconSide( result.thumbnailImage.height(), vStretch ),
                     Qt::IgnoreAspectRatio,
                     Qt::SmoothTransformation ) );
                 pic.setDevicePixelRatio( devicePixelRatio() );

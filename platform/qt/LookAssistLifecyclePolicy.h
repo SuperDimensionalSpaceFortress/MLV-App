@@ -1044,6 +1044,14 @@ inline bool keepThumbnailResult( const Receipt &made, Receipt &current )
         && made.lookThumbnailSerial() == current.lookThumbnailSerial();
 }
 
+/*! One side of a session icon after the stretch. The factor comes out of a receipt file as it stands there, so one that
+ *  gives no usable side is ignored: the product would not fit an int, or would ask for a huge picture. */
+inline int iconSide( int side, double factor )
+{
+    const double stretched = side * factor;
+    return stretched > 0.0 && stretched <= 4096.0 ? qMax( 1, qRound( stretched ) ) : qMax( 1, side );
+}
+
 /*! RAII depth counter marking programmatic Look Assist / initialization slider
  *  updates so valueChanged slots do not mistake internal writes for user edits. */
 struct ProgrammaticSliderScope

@@ -7,6 +7,7 @@
 #include <QSemaphore>
 #include <QTimer>
 #include <chrono>
+#include <limits>
 
 #define MLV_THUMBNAIL_JOB_TEST
 #include "../../platform/qt/SessionThumbnailLookAssistWorker.h"
@@ -377,13 +378,17 @@ TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
     const QString code = codeBetween("platform/qt/MainWindow.cpp",
         QStringLiteral("void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )"),
         QStringLiteral("void MainWindow::setPreviewMode( void )"));
+    // One unbroken run of statements, so that nothing can stand around the decision.
     const int decide = code.indexOf(QStringLiteral(
-        "if( !look_assist_lifecycle::keepThumbnailResult( result.gradedReceipt, *targetReceipt ) ) return;"));
-    const int mark = code.indexOf(QStringLiteral("m_preGradedThumbnailClips.insert( result.clipPtrKey );"));
+        "if( !targetClip || !targetClip->getReceipt() || targetRow < 0 ) return; "
+        "ReceiptSettings *targetReceipt = targetClip->getReceipt(); "
+        "if( !look_assist_lifecycle::keepThumbnailResult( result.gradedReceipt, *targetReceipt ) ) return; "
+        "m_preGradedThumbnailClips.insert( result.clipPtrKey ); "
+        "const double hStretch = "));
     const int paint = code.indexOf(QStringLiteral("m_pModel->setData("));
-    ASSERT_TRUE(decide >= 0 && mark >= 0 && paint >= 0);
+    ASSERT_TRUE(paint >= 0);
+    ASSERT_TRUE(decide >= 0);
     ASSERT_TRUE(decide < paint);
-    ASSERT_TRUE(decide < mark);
     ASSERT_EQ(1, code.count(QStringLiteral("m_preGradedThumbnailClips.insert(")));
     ASSERT_EQ(1, code.count(QStringLiteral("setData(")));
     ASSERT_TRUE(code.contains(QStringLiteral("job.initialReceipt = *clipReceipt;")));
@@ -394,15 +399,44 @@ TEST(ThumbnailStaleResult, PasteOntoAnUngradedInactiveClipRetiresThenQueues)
     const QString code = codeBetween("platform/qt/MainWindow.cpp",
         QStringLiteral("void MainWindow::pasteReceiptFromClipboardTo(int row)"),
         QStringLiteral("void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)"));
-    const int read = code.indexOf(QStringLiteral("const bool hadGrade = GET_RECEIPT(row)->lookAssistGradeLanded();"));
-    const int replace = code.indexOf(QStringLiteral("replaceReceipt( GET_RECEIPT(row), m_pReceiptClipboard, true );"));
-    const int queue = code.indexOf(QStringLiteral(
+    ASSERT_FALSE(code.isEmpty());
+    // From the first statement on: the flag is read, the paste replaces it, the old job is retired, the new one is queued.
+    ASSERT_TRUE(code.startsWith(QStringLiteral(
+        "void MainWindow::pasteReceiptFromClipboardTo(int row) { "
+        "if( row == SESSION_ACTIVE_CLIP_ROW ) { setReceipt( GET_RECEIPT(row) ); } "
+        "const bool hadGrade = GET_RECEIPT(row)->lookAssistGradeLanded(); "
+        "replaceReceipt( GET_RECEIPT(row), m_pReceiptClipboard, true ); "
         "if( row != SESSION_ACTIVE_CLIP_ROW && !hadGrade ) { GET_RECEIPT(row)->retireLookThumbnails(); "
-        "enqueueSessionThumbnailLookAssist( GET_CLIP( row ) ); }"));
-    ASSERT_TRUE(replace >= 0);
-    ASSERT_TRUE(read >= 0);
-    ASSERT_TRUE(read < replace);
-    ASSERT_TRUE(queue > replace);
+        "enqueueSessionThumbnailLookAssist( GET_CLIP( row ) ); } ")));
+}
+
+TEST(ThumbnailStaleResult, StretchFactorOfAReceiptNeverGivesAnUnusableIconSide)
+{
+    using look_assist_lifecycle::iconSide;
+    ASSERT_EQ(320, iconSide(320, 1e100));
+    ASSERT_EQ(180, iconSide(180, std::numeric_limits<double>::infinity()));
+    ASSERT_EQ(320, iconSide(320, std::numeric_limits<double>::quiet_NaN()));
+    ASSERT_EQ(320, iconSide(320, -1e100));
+    ASSERT_EQ(320, iconSide(320, 1e6));
+    // Every factor that the stretch controls offer gives the side it gave before.
+    for (const double factor : {1.0, 1.25, 1.3333, 1.5, 1.6667, 1.75, 1.8, 2.0, 3.0, 0.3333})
+        for (const int side : {1, 180, 320, 1137})
+        {
+            const int before = qMax(1, qRound(side * factor));
+            ASSERT_EQ(before, iconSide(side, factor));
+        }
+
+    // Both places that stretch a session icon use it.
+    const QString code = codeBetween("platform/qt/MainWindow.cpp",
+        QStringLiteral("void MainWindow::previewPicture("),
+        QStringLiteral("void MainWindow::setPreviewMode( void )"));
+    ASSERT_TRUE(code.contains(QStringLiteral(
+        "img.scaled( look_assist_lifecycle::iconSide( width, hStretch ), "
+        "look_assist_lifecycle::iconSide( height, vStretch ),")));
+    ASSERT_TRUE(code.contains(QStringLiteral(
+        "result.thumbnailImage.scaled( look_assist_lifecycle::iconSide( result.thumbnailImage.width(), hStretch ), "
+        "look_assist_lifecycle::iconSide( result.thumbnailImage.height(), vStretch ),")));
+    ASSERT_EQ(2, code.count(QStringLiteral(".scaled(")));
 }
 
 TEST(ThumbnailStaleResult, JobHandsBackTheReceiptItWasGiven)
@@ -410,7 +444,9 @@ TEST(ThumbnailStaleResult, JobHandsBackTheReceiptItWasGiven)
     const QString code = codeBetween("platform/qt/SessionThumbnailLookAssistWorker.h",
         QStringLiteral("static Result runJob("), QStringLiteral("#endif"));
     ASSERT_EQ(1, code.count(QStringLiteral("result.gradedReceipt = ")));
-    ASSERT_TRUE(code.contains(QStringLiteral("result.gradedReceipt = job.initialReceipt;")));
+    ASSERT_TRUE(code.contains(QStringLiteral(
+        "{ Result result; result.clipPtrKey = job.clipPtrKey; result.sessionGeneration = job.sessionGeneration; "
+        "result.gradedReceipt = job.initialReceipt; ")));
     ASSERT_FALSE(code.contains(QStringLiteral("setLookAssistGradeLanded")));
     ASSERT_FALSE(code.contains(QStringLiteral("retireLookThumbnails")));
 }
