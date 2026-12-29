@@ -22,6 +22,7 @@
 #include <QString>
 #include <QTemporaryDir>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -29,6 +30,7 @@
 #include <cstring>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 extern "C" {
@@ -446,15 +448,15 @@ struct HiddenFiles
     FILE **file;
 };
 
-// Sends a frame's header read past the end of the file; puts the index entry back.
-struct UnreadableHeader
+// Sends a frame's header read to another place of the file; puts the index entry back.
+struct MovedHeader
 {
-    UnreadableHeader( mlvObject_t *video, int frame )
+    MovedHeader( mlvObject_t *video, int frame, uint64_t place )
         : entry( &video->video_index[frame] ), offset( video->video_index[frame].block_offset )
     {
-        entry->block_offset = offset + ( UINT64_C( 1 ) << 30 );
+        entry->block_offset = place;
     }
-    ~UnreadableHeader() { entry->block_offset = offset; }
+    ~MovedHeader() { entry->block_offset = offset; }
     frame_index_t *entry;
     uint64_t offset;
 };
@@ -542,7 +544,7 @@ TEST(FramePanOffset, R5_AnUnresolvableFrameFallsBackAndRecordsNothing)
     ASSERT_EQ( std::string( "32,0" ), resolvedOffset( video, LLRP_SOURCE_FRAME_UNKNOWN ) );
     ASSERT_EQ( std::string( "32,0" ), resolvedOffset( video, 3 ) ); // past the end
     {
-        UnreadableHeader unreadable( video, 1 );
+        MovedHeader unreadable( video, 1, UINT64_C( 1 ) << 30 ); // past the end of the file
         ASSERT_EQ( std::string( "32,0" ), resolvedOffset( video, 1 ) );
         ASSERT_NE( 0, getMlvRawFrameUint16Uncached( video, 1, raw.data() ) );
         ASSERT_EQ( std::string( "none" ), recordedOffset( video, 1 ) );
@@ -556,6 +558,51 @@ TEST(FramePanOffset, R5_AnUnresolvableFrameFallsBackAndRecordsNothing)
     ASSERT_EQ( std::string( "none" ), recordedOffset( video, 1 ) );
 
     ASSERT_EQ( std::string( "24,2" ), resolvedOffset( video, 1 ) ); // readable again: its own offset
+}
+
+// A stale index can place a frame's payload right and its header wrong. Bytes that are no VIDF block, and the VIDF block of
+// another frame, must not become the frame's offset: the frame keeps what it got before the repair.
+TEST(FramePanOffset, R5_BytesThatAreNotTheFramesOwnHeaderAreNotRecorded)
+{
+    PrefetchDecoders decoders( 0 );
+    {
+        PanClip clip( Payload::Packed, kFixedCrop );
+        ASSERT_TRUE( clip.ok() );
+        mlvObject_t *video = clip.video();
+        MovedHeader moved( video, 1, video->video_index[1].block_offset - 64 ); // inside frame 0's payload
+        const std::vector<uint16_t> samples = exportedAfterAnotherDecode( clip );
+        ASSERT_EQ( std::string( kColdSensorPlace ), clip.badPixels() );
+        ASSERT_EQ( std::string(), defects( samples ) );
+        ASSERT_EQ( std::string( "none" ), recordedOffset( video, 1 ) );
+    }
+    PanClip clip( Payload::Packed, kMovingCrop );
+    ASSERT_TRUE( clip.ok() );
+    mlvObject_t *video = clip.video();
+    std::vector<uint16_t> raw( kFrameWords );
+    ASSERT_EQ( 0, getMlvRawFrameUint16Uncached( video, 2, raw.data() ) );
+    MovedHeader moved( video, 1, video->video_index[0].block_offset ); // a VIDF block, but frame 0's
+    ASSERT_EQ( std::string( "32,0" ), resolvedOffset( video, 1 ) );
+    ASSERT_EQ( 0, getMlvRawFrameUint16Uncached( video, 1, raw.data() ) );
+    ASSERT_EQ( std::string( "none" ), recordedOffset( video, 1 ) );
+}
+
+// A resolver that waited for the file while another reader recorded the frame uses that entry and does not read again. The
+// recorded value here is not the file's, so a second read would show.
+TEST(FramePanOffset, R5_AnOffsetRecordedWhileWaitingForTheFileIsNotReadAgain)
+{
+    PrefetchDecoders decoders( 0 );
+    PanClip clip( Payload::Packed, kMovingCrop );
+    ASSERT_TRUE( clip.ok() );
+    mlvObject_t *video = clip.video();
+    std::string resolved;
+    pthread_mutex_lock( video->main_file_mutex );
+    std::thread waiter( [&]() { resolved = resolvedOffset( video, 1 ); } );
+    std::this_thread::sleep_for( std::chrono::milliseconds( 200 ) ); // too short only makes the row pass without the wait
+    mlvRecordFramePanOffset( video, 1, 96, 8 );
+    pthread_mutex_unlock( video->main_file_mutex );
+    waiter.join();
+    ASSERT_EQ( std::string( "96,8" ), resolved );
+    ASSERT_EQ( std::string( "96,8" ), recordedOffset( video, 1 ) );
 }
 
 // MCRAW and CinemaDNG-folder clips have no VIDF block: 0,0, whatever VIDF holds, with no file to open.
@@ -709,4 +756,12 @@ TEST(FramePanOffset, R5_ProductCodeAlwaysNamesTheSourceFrame)
     ASSERT_TRUE( render.contains( QStringLiteral(
         "applyLLRawProcObjectWorkerForFrame( m_pMlvObject, slot.rawImage16.data(), rawPixelCount * sizeof(uint16_t),"
         " workerState, 0, slot.rawImage16SourceFrame );" ) ) );
+
+    // The two helpers decode the frame themselves and name that frame.
+    const QString warm = productionSource( QStringLiteral( "platform/qt/PlaybackReconWarmRun.h" ) ).simplified();
+    ASSERT_TRUE( warm.contains( QStringLiteral( "plan.sourceFrame = frame;" ) ) );
+    ASSERT_TRUE( warm.contains( QStringLiteral(
+        "applyLLRawProcObjectWorkerForFrame( video, raw.data(), words * sizeof( uint16_t ), worker, 0, frame );" ) ) );
+    const QString reuse = productionSource( QStringLiteral( "platform/qt/Debayered16ReconReusePolicy.h" ) ).simplified();
+    ASSERT_TRUE( reuse.contains( QStringLiteral( "plan.sourceFrame = frameNumber;" ) ) );
 }

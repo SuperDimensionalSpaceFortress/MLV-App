@@ -4738,6 +4738,18 @@ static int getMlvRawFrameUint16Direct(mlvObject_t * video, uint64_t frameIndex, 
     return status == MLV_RAW_DECODE_OK ? 0 : 1;
 }
 
+/* LJ92-PREFETCH-SHARED-VIDF-HEADER-RACE-1: records the crop offset of a header read at the frame's block_offset, but only
+ * when the bytes are the VIDF block that holds this frame's payload. A damaged index (a stale MAPP) can place the payload
+ * right and the header wrong; such a frame stays unrecorded. Returns 1 when the header is the frame's own. */
+static int mlv_record_vidf_pan_offset(mlvObject_t * video, uint64_t frameIndex, const mlv_vidf_hdr_t * header)
+{
+    const frame_index_t * entry = &video->video_index[frameIndex];
+    if (memcmp(header->blockType, "VIDF", 4) != 0
+        || entry->frame_offset != entry->block_offset + sizeof(mlv_vidf_hdr_t) + header->frameSpace) return 0;
+    mlvRecordFramePanOffset(video, frameIndex, header->panPosX, header->panPosY);
+    return 1;
+}
+
 static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameIndex, uint16_t * unpackedFrame)
 {
     int bitdepth = video->RAWI.raw_info.bits_per_pixel;
@@ -5008,7 +5020,7 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
             pthread_mutex_unlock(video->main_file_mutex + chunk);
             return read_status;
         }
-        mlvRecordFramePanOffset(video, frameIndex, vidf_header.panPosX, vidf_header.panPosY);
+        (void)mlv_record_vidf_pan_offset(video, frameIndex, &vidf_header);
         video->VIDF = vidf_header;
 
         file_set_pos(file, frame_offset, SEEK_SET);
@@ -5626,16 +5638,18 @@ void mlvFramePanOffset(mlvObject_t * video, uint64_t frameIndex, int * panX, int
         {
             mlv_vidf_hdr_t vidf_header;
             pthread_mutex_lock(video->main_file_mutex + chunk);
-            const int headerRead = file_set_pos(video->file[chunk], entry->block_offset, SEEK_SET) == 0
-                && mlvAnalysisRead(&vidf_header, sizeof(mlv_vidf_hdr_t), 1, video->file[chunk]) == 1;
-            pthread_mutex_unlock(video->main_file_mutex + chunk);
-            if (headerRead)
+            /* another reader may have recorded it while this one waited for the file */
+            int resolved = mlvRecordedFramePanOffset(video, frameIndex, panX, panY);
+            if (!resolved && file_set_pos(video->file[chunk], entry->block_offset, SEEK_SET) == 0
+                && mlvAnalysisRead(&vidf_header, sizeof(mlv_vidf_hdr_t), 1, video->file[chunk]) == 1
+                && mlv_record_vidf_pan_offset(video, frameIndex, &vidf_header))
             {
-                mlvRecordFramePanOffset(video, frameIndex, vidf_header.panPosX, vidf_header.panPosY);
                 *panX = vidf_header.panPosX;
                 *panY = vidf_header.panPosY;
-                return;
+                resolved = 1;
             }
+            pthread_mutex_unlock(video->main_file_mutex + chunk);
+            if (resolved) return;
         }
     }
     *panX = video->VIDF.panPosX;
