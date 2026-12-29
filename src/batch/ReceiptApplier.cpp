@@ -3,6 +3,7 @@
 #include "BatchLogger.h"
 #include "LookAssistAnalysis.h"
 #include "RawLevelsValidator.h"
+#include "DualIsoPixelCheck.h"
 #include "ReceiptGradeMapping.h"
 #include "ReceiptSafety.h"
 extern "C" {
@@ -718,6 +719,13 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         const auto resolution = rawlevels::resolveReceiptRawLevels( receipt, mlvObject, *rawLevels, reader );
         if( expired && expired() ) return;
         BatchLogger::out( QStringLiteral( "[BATCH] RAW_LEVELS %1\n" ).arg( rawlevels::formatRawLevelsFields( resolution ) ) );
+
+        /* AUTO-DISO-PIXEL-RESCUE-1: a clip with Dual ISO rows and no Dual ISO header gets the forced mode (setSliders asks
+         * at the same place). */
+        const auto pixelCheck = dualisopixels::resolveReceiptDualIso( receipt, mlvObject, reader );
+        if( expired && expired() ) return;
+        if( pixelCheck.asked )
+            BatchLogger::out( QStringLiteral( "[BATCH] DUAL_ISO_PIXELS %1\n" ).arg( dualisopixels::formatFields( pixelCheck ) ) );
     }
 
     /* Step 1: Resolve dualIsoForced (-1 = uninitialized) */

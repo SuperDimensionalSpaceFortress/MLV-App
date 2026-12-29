@@ -43,6 +43,7 @@
 #include "../src/batch/LookAssistAnalysis.h"
 #include "../src/batch/RawAspectStretchPolicy.h"
 #include "../src/batch/RawLevelsValidator.h"
+#include "../src/batch/DualIsoPixelCheck.h"
 #include "../src/batch/ReceiptApplier.h"
 #include "../../src/batch/CdngSequenceExport.h"
 #include "../src/mlv/llrawproc/llrawproc.h"
@@ -416,6 +417,9 @@ private:
 
         setMlvProcessing(mlv, proc);
         rawlevels::resolveReceiptRawLevels(&result.gradedReceipt, mlv, job.rawPolicy);
+        if (isCancelled()) return result;
+        // AUTO-DISO-PIXEL-RESCUE-1: the icon of a clip with unmarked Dual ISO rows is graded as the clip will open.
+        dualisopixels::resolveReceiptDualIso(&result.gradedReceipt, mlv);
         if (isCancelled()) return result;
         ReceiptApplier::applyToMlv(&result.gradedReceipt, mlv, proc, nullptr,
                                    ReceiptApplier::DualIsoSelection::ImportedReceipt, isCancelled);

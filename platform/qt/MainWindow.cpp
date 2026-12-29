@@ -1932,6 +1932,8 @@ using PlaybackAvirResizer = avir::CImageResizer<>;
 #include "batch/RawLevelsValidator.h"
 #include "RawLevelsAutoButton.h"
 #include "batch/RawLevelsReceiptXml.h"
+#include "batch/DualIsoPixelCheck.h"
+#include "batch/DualIsoPixelCheckXml.h"
 #include <QAbstractEventDispatcher>
 #include <QElapsedTimer>
 #include <QEventLoop>
@@ -19356,6 +19358,7 @@ void MainWindow::resetReceiptWithDefault( ReceiptSettings *receipt )
     //Never change RAW Black and White Level, reset CutIn/Out
     // RAW-LEVELS-AUTO-DETECT-1 r2 (adversary a054d98f A9): nor their provenance (another clip's ownership / stamp)
     rawlevels::clearClipLocalRawLevels( receipt );
+    dualisopixels::clearForDefaultReceipt( receipt );   // AUTO-DISO-PIXEL-RESCUE-1: each clip is asked
     receipt->setCutIn( 1 );
     receipt->setCutOut( INT32_MAX );
 }
@@ -19479,6 +19482,7 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
     receipt->setDualIsoPattern( 0 );
     receipt->setDualIsoEvCorrection( 1 );
     receipt->setDualIsoBlackDelta( -1 );
+    receipt->setDualIsoPixelCheck( dualisopixels::kCheckWithoutTag );
 
     //Read tags: advance is the one advance rule, so a compact receipt reads as an indented one; optOutWatch settles
     //the Look Assist flag after the walk (ReceiptXmlWalk.h)
@@ -19902,6 +19906,10 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
         {
             Rxml->readNext();
         }
+        else if( dualisopixels::readReceiptXmlElement( Rxml, receipt ) )
+        {
+            Rxml->readNext();
+        }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistEnabled" ) )
         {
             optOutWatch.sawLookAssistEnabled( Rxml );
@@ -20275,6 +20283,7 @@ void MainWindow::writeXmlElementsToFile(QXmlStreamWriter *xmlWriter, ReceiptSett
     xmlWriter->writeTextElement( "dualIsoPattern",          QString( "%1" ).arg( receipt->dualIsoPattern() ) );
     xmlWriter->writeTextElement( "dualIsoEvCorrection",     QString( "%1" ).arg( receipt->dualIsoEvCorrection() ) );
     xmlWriter->writeTextElement( "dualIsoBlackDelta",       QString( "%1" ).arg( receipt->dualIsoBlackDelta() ) );
+    dualisopixels::writeReceiptXml( xmlWriter, receipt );
     xmlWriter->writeTextElement( "dualIsoInterpolation",    QString( "%1" ).arg( receipt->dualIsoInterpolation() ) );
     xmlWriter->writeTextElement( "dualIsoAliasMap",         QString( "%1" ).arg( receipt->dualIsoAliasMap() ) );
     xmlWriter->writeTextElement( "dualIsoFrBlending",       QString( "%1" ).arg( receipt->dualIsoFrBlending() ) );
@@ -20600,6 +20609,8 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
     // RAW-LEVELS-AUTO-DETECT-1: validate-and-fix the RAW levels into the receipt (the resolver batch's applyToMlv calls
     // after the same sanitizer), synchronously on the loaded clip, before the levels reach the sliders below.
     resolveRawLevelsForReceipt( receipt, false );
+    // AUTO-DISO-PIXEL-RESCUE-1: a clip with Dual ISO rows and no Dual ISO header gets the forced mode, once per clip.
+    resolveDualIsoPixelsForReceipt( receipt );
 
     //Init
     if( receipt->dualIsoForced() == -1 )
@@ -20654,7 +20665,8 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
                 receipt->setDualIso( 0 );
             }
         }
-        else if( requestedDualIsoMode != 2 )
+        else if( requestedDualIsoMode != 2
+              && !( requestedDualIsoMode == 1 && receipt->dualIsoPixelCheck() == dualisopixels::Found ) )
         {
             receipt->setDualIso( 0 );
         }
@@ -26004,6 +26016,7 @@ void MainWindow::resetSliders( void )
 
     sliders->setDualIsoForced( 0 );
     sliders->setDualIso( 0 );
+    sliders->setDualIsoPixelCheck( dualisopixels::Decided );   // a throwaway receipt: no clip is asked for it
 
     setSliders( sliders, false );
 
@@ -26276,6 +26289,8 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoPattern( receiptSource->dualIsoPattern() );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoEvCorrection( receiptSource->dualIsoEvCorrection() );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoBlackDelta( receiptSource->dualIsoBlackDelta() );
+    // AUTO-DISO-PIXEL-RESCUE-1: pasting the Dual ISO box is a decision for the target, whatever the source's own check said
+    if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoPixelCheck( dualisopixels::Decided );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoInterpolation( receiptSource->dualIsoInterpolation() );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoAliasMap( receiptSource->dualIsoAliasMap() );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoFrBlending( receiptSource->dualIsoFrBlending() );
@@ -26568,6 +26583,7 @@ bool MainWindow::addClipToExportQueue(int row, QString fileName)
     receipt->setDualIsoPattern( GET_RECEIPT( row )->dualIsoPattern() );
     receipt->setDualIsoEvCorrection( GET_RECEIPT( row )->dualIsoEvCorrection() );
     receipt->setDualIsoBlackDelta( GET_RECEIPT( row )->dualIsoBlackDelta() );
+    receipt->setDualIsoPixelCheck( GET_RECEIPT( row )->dualIsoPixelCheck() );
     receipt->setDualIsoInterpolation( GET_RECEIPT( row )->dualIsoInterpolation() );
     receipt->setDualIsoAliasMap( GET_RECEIPT( row )->dualIsoAliasMap() );
     receipt->setDualIsoFrBlending( GET_RECEIPT( row )->dualIsoFrBlending() );
@@ -33669,6 +33685,8 @@ void MainWindow::on_actionResetReceipt_triggered()
     // RAW-LEVELS-AUTO-DETECT-1 (adversary A14): the reset's resolved levels move to the active receipt WITH their
     // provenance, so its old pin / hand-set source does not re-apply over them
     rawlevels::copyRawLevels( ACTIVE_RECEIPT, receipt );
+    // AUTO-DISO-PIXEL-RESCUE-1: so does the answer the reset receipt got (setSliders asked the clip again)
+    ACTIVE_RECEIPT->setDualIsoPixelCheck( receipt->dualIsoPixelCheck() );
     ACTIVE_RECEIPT->setLookAssistFlavor( receipt->lookAssistFlavor() );
     ACTIVE_RECEIPT->setLookAssistBaselineValid( receipt->lookAssistBaselineValid() );
     ACTIVE_RECEIPT->setLookAssistGradeLanded( false );
@@ -48391,6 +48409,34 @@ void MainWindow::resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forc
     logInteractionEvent( QStringLiteral( "raw_levels.validate" ), rawlevels::formatRawLevelsFields( resolution ) );
 }
 
+// AUTO-DISO-PIXEL-RESCUE-1: ask the LOADED clip for Dual ISO rows its header does not name. The logic is in
+// src/batch/DualIsoPixelCheck; as above, this only waits for the renderer before the first frame read, inside the budget.
+void MainWindow::resolveDualIsoPixelsForReceipt( ReceiptSettings *receipt )
+{
+    if( !receipt || !m_fileLoaded || !m_pMlvObject ) return;
+    const rawlevels::FrameReader uncached = rawlevels::defaultReader( m_pMlvObject );
+    QElapsedTimer budget;
+    budget.start();
+    const rawlevels::FrameReader reader = [this, &budget, uncached]( uint32_t frame, uint16_t *buf ) -> bool
+    {
+        while( m_pRenderThread && !m_pRenderThread->isIdle() && budget.elapsed() < rawlevels::kBudgetMs ) QThread::msleep( 1 );
+        return budget.elapsed() < rawlevels::kBudgetMs && uncached( frame, buf );
+    };
+    const dualisopixels::Resolution resolution = dualisopixels::resolveReceiptDualIso( receipt, m_pMlvObject, reader );
+    if( resolution.asked )
+        logInteractionEvent( QStringLiteral( "dual_iso.pixel_check" ), dualisopixels::formatFields( resolution ) );
+}
+
+// AUTO-DISO-PIXEL-RESCUE-1: a click on Off, On or Preview is the user's decision, and the clip is not asked again. Code that
+// sets a button does not send clicked().
+void MainWindow::markDualIsoDecidedByUser()
+{
+    if( !m_fileLoaded || m_setSliders || m_slidersDetachedFromReceipt || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 )
+        return;
+    if( !receiptOwnedByLoadedClip( "dual_iso.mark" ) || !ACTIVE_RECEIPT ) return;
+    ACTIVE_RECEIPT->setDualIsoPixelCheck( dualisopixels::Decided );
+}
+
 // RAW-LEVELS-AUTO-DETECT-1: a real user action on a RAW level (slider action or the numeric entry) owns the levels.
 void MainWindow::markActiveRawLevelsSource( int source )
 {
@@ -48530,6 +48576,9 @@ void MainWindow::setupRawLevelsActions()
             markRawLevelsSourceForAction( rawlevels::SourceUser, owner, generation );
         } );
     };
+    for( QAbstractButton *button : std::initializer_list<QAbstractButton *>{ ui->toolButtonDualIsoOff, ui->toolButtonDualIsoOn,
+                                                                              ui->toolButtonDualIsoPreview } )
+        connect( button, &QAbstractButton::clicked, this, [this]() { markDualIsoDecidedByUser(); } );
     connect( ui->horizontalSliderRawBlack, &QAbstractSlider::actionTriggered, this, markOnAction );
     connect( ui->horizontalSliderRawWhite, &QAbstractSlider::actionTriggered, this, markOnAction );
 }

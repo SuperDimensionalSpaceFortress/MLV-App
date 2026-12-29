@@ -1,0 +1,177 @@
+#include "DualIsoPixelCheck.h"
+
+#include "../../platform/qt/ReceiptSettings.h"
+
+#include <QStringList>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <exception>
+
+namespace dualisopixels
+{
+
+namespace
+{
+
+double steadyNowMs()
+{
+    using namespace std::chrono;
+    return duration<double, std::milli>( steady_clock::now().time_since_epoch() ).count();
+}
+
+/* The same test as llrpSetDualIsoValidity( video, 0 ): the header alone makes the clip Dual ISO. */
+bool headerSaysDualIso( const mlvObject_t *mlvObject )
+{
+    return mlvObject->DISO.blockType[0] && mlvObject->DISO.dualMode;
+}
+
+const char *answerName( llrpDualIsoPixelAnswer_t answer )
+{
+    switch( answer )
+    {
+        case LLRP_DISO_PIXELS_YES: return "yes";
+        case LLRP_DISO_PIXELS_NO: return "no";
+        default: return "unknown";
+    }
+}
+
+const char *decisionName( Decision decision )
+{
+    switch( decision )
+    {
+        case Decision::Found: return "found";
+        case Decision::NotFound: return "not_found";
+        default: return "incomplete";
+    }
+}
+
+Decision decide( const std::vector<llrpDualIsoPixelAnswer_t> &answers, uint32_t frameCount )
+{
+    const int yes = static_cast<int>( std::count( answers.begin(), answers.end(), LLRP_DISO_PIXELS_YES ) );
+    if( std::count( answers.begin(), answers.end(), LLRP_DISO_PIXELS_NO ) ) return Decision::NotFound;
+    if( frameCount < 5 )
+        return yes == static_cast<int>( frameCount ) && yes >= kFramesForFoundShort ? Decision::Found : Decision::NotFound;
+    return yes >= kFramesForFound ? Decision::Found : Decision::NotFound;
+}
+
+}
+
+Result checkFrames( const rawlevels::Input &input, const rawlevels::FrameReader &reader, const rawlevels::Clock &clock )
+{
+    const rawlevels::Clock now = clock ? clock : rawlevels::Clock( steadyNowMs );
+    const double start = now();
+    Result result;
+    const std::vector<uint32_t> frames = rawlevels::sampleFrames( input.frameCount );
+    result.framesRequested = static_cast<int>( frames.size() );
+
+    auto incomplete = [&]( const char *reason )
+    {
+        result.decision = Decision::Incomplete;
+        result.reason = QString::fromLatin1( reason );
+        result.ms = now() - start;
+        return result;
+    };
+
+    if( frames.empty() || !reader || input.width <= 0 || input.height <= 0 ) return incomplete( "read" );
+    try
+    {
+        std::vector<uint16_t> pixels( static_cast<size_t>( input.width ) * static_cast<size_t>( input.height ) );
+        for( const uint32_t frame : frames )
+        {
+            if( now() - start >= rawlevels::kBudgetMs ) return incomplete( "budget" );
+            if( !reader( frame, pixels.data() ) ) return incomplete( "read" );
+            const llrpDualIsoPixelAnswer_t answer = llrpDetectDualIsoRows( pixels.data(), input.width, input.height, input.bpp,
+                                                                           input.headerBlack, input.headerWhite );
+            result.answers.push_back( answer );
+            if( answer == LLRP_DISO_PIXELS_NO ) break;
+        }
+    }
+    catch( const std::exception & )
+    {
+        return incomplete( "error" );   /* no memory for the frame, or the reader threw */
+    }
+    /* as in the RAW levels step: a decision reached after the budget is not a decision */
+    if( now() - start >= rawlevels::kBudgetMs ) return incomplete( "budget" );
+    result.decision = decide( result.answers, input.frameCount );
+    result.ms = now() - start;
+    return result;
+}
+
+bool disabledByEnvironment()
+{
+    return qEnvironmentVariableIsSet( "MLVAPP_NO_DUAL_ISO_PIXEL_CHECK" )
+        && qEnvironmentVariable( "MLVAPP_NO_DUAL_ISO_PIXEL_CHECK" ).trimmed() != QStringLiteral( "0" );
+}
+
+Resolution resolveReceiptDualIso( ReceiptSettings *receipt, mlvObject_t *mlvObject, const rawlevels::FrameReader &reader,
+                                  const rawlevels::Clock &clock )
+{
+    Resolution r;
+    if( !receipt || !mlvObject ) return r;
+    r.checkBefore = receipt->dualIsoPixelCheck();
+    r.checkAfter = r.checkBefore;
+    if( r.checkBefore != NotAsked || receipt->dualIso() != DISO_OFF || !receipt->rawFixesEnabled() ) return r;
+    if( headerSaysDualIso( mlvObject ) || disabledByEnvironment() ) return r;
+    /* A preview opens one frame; the full open asks. A clip of one frame can never be found, so it is not read. */
+    if( mlvObject->is_preview_open || !rawlevels::clipIsValidatable( mlvObject ) || getMlvFrames( mlvObject ) < 2 ) return r;
+
+    rawlevels::Input input = rawlevels::inputForClip( mlvObject );
+    /* The RAW levels step just ran: a pair it measured is better than the header's. */
+    if( receipt->rawLevelsSource() == rawlevels::SourceAuto && receipt->rawBlack() >= 0 && receipt->rawWhite() > 0 )
+    {
+        input.headerBlack = static_cast<int>( std::lround( receipt->rawBlack() / 10.0 ) );
+        input.headerWhite = receipt->rawWhite();
+    }
+
+    r.asked = true;
+    r.result = checkFrames( input, reader ? reader : rawlevels::defaultReader( mlvObject ), clock );
+    if( r.result.decision == Decision::Found )
+    {
+        receipt->setDualIso( DISO_20BIT );
+        receipt->setDualIsoForced( DISO_FORCED );
+        receipt->setDualIsoAutoCorrected( 0 );
+        receipt->setDualIsoPattern( 0 );
+        receipt->setDualIsoEvCorrection( 1 );
+        receipt->setDualIsoBlackDelta( -1 );
+        receipt->setDualIsoPixelCheck( Found );
+    }
+    else if( r.result.decision == Decision::NotFound ) receipt->setDualIsoPixelCheck( Decided );
+    r.checkAfter = receipt->dualIsoPixelCheck();
+    return r;
+}
+
+void clearForDefaultReceipt( ReceiptSettings *receipt )
+{
+    if( !receipt ) return;
+    if( receipt->dualIsoPixelCheck() == Found )
+    {
+        ReceiptSettings fresh;
+        receipt->setDualIso( fresh.dualIso() );
+        receipt->setDualIsoForced( fresh.dualIsoForced() );
+        receipt->setDualIsoAutoCorrected( fresh.dualIsoAutoCorrected() );
+        receipt->setDualIsoPattern( fresh.dualIsoPattern() );
+        receipt->setDualIsoEvCorrection( fresh.dualIsoEvCorrection() );
+        receipt->setDualIsoBlackDelta( fresh.dualIsoBlackDelta() );
+    }
+    receipt->setDualIsoPixelCheck( NotAsked );
+}
+
+QString formatFields( const Resolution &resolution )
+{
+    QStringList answers;
+    for( const llrpDualIsoPixelAnswer_t answer : resolution.result.answers ) answers << QString::fromLatin1( answerName( answer ) );
+    QString fields = QStringLiteral( "decision=%1 frames=%2/%3 answers=%4 check=%5->%6 ms=%7" )
+        .arg( QString::fromLatin1( decisionName( resolution.result.decision ) ) )
+        .arg( resolution.result.answers.size() )
+        .arg( resolution.result.framesRequested )
+        .arg( answers.isEmpty() ? QStringLiteral( "none" ) : answers.join( QLatin1Char( ',' ) ) )
+        .arg( resolution.checkBefore )
+        .arg( resolution.checkAfter )
+        .arg( resolution.result.ms, 0, 'f', 1 );
+    if( !resolution.result.reason.isEmpty() ) fields += QStringLiteral( " reason=%1" ).arg( resolution.result.reason );
+    return fields;
+}
+
+}

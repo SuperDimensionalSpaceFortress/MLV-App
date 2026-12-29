@@ -1,154 +1,156 @@
 #ifndef DUALISO_DETECT_H
 #define DUALISO_DETECT_H
 
+/* AUTO-DISO-PIXEL-RESCUE-1: does ONE raw frame, not yet touched by llrawproc, hold Dual ISO rows?
+ *
+ * Dual ISO records two rows at one gain and the next two at another, so the frame repeats every four rows as one of
+ * 1100, 1001, 0011 or 0110 (1 = bright). Rows y and y + 2 have the same colour filters, and so have y + 1 and y + 3: in a
+ * Dual ISO frame both of these pairs differ by the gain, in an ordinary frame neither does.
+ *
+ * The central area is cut into four column bands and every four rows of a band are one tile. A tile votes for a pattern
+ * (both pairs differ clearly), votes flat, or does not count (too dark to tell, or clipped in both fields).
+ *
+ * Pure: no allocation, no global state, no log. It answers for this frame only. A scene that itself repeats every four
+ * sensor rows over the whole width answers YES too, so a clip is decided over several frames (src/batch/DualIsoPixelCheck.h). */
+
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/*
- * Fast, allocation-free detector for Magic Lantern Dual-ISO period-4 row interlacing.
- *
- * In Dual-ISO RAW footage, two adjacent rows share one ISO gain and the next two
- * share another (either [D,B,B,D] or [B,B,D,D] depending on crop/sensor phase).
- * Comparing row y against y+2 and y+1 against y+3 compares SAME Bayer color filters
- * at OPPOSITE ISO exposures.
- *
- * Returns 1 when strong, spatially consistent period-4 interlacing is present:
- *   - at least 16 valid 4-row tiles sampled in the central region,
- *   - above-black bright signal clears the noise floor (ignores lens-cap noise),
- *   - global bright/dark ratio >= 1.50,
- *   - >= 78% of sampled 4-row tiles agree on the exact same alternation polarity.
- * Returns 0 otherwise (normal scenes, gradients, random noise, NULL/tiny buffers).
- */
-static inline int llrpDetectPeriod4DualIsoInterlacing(
-    const uint16_t *raw,
-    int width,
-    int height,
-    int raw_black,
-    int raw_white,
-    double *out_ratio,
-    double *out_consistency)
+typedef enum
 {
-    if (out_ratio) *out_ratio = 1.0;
-    if (out_consistency) *out_consistency = 0.0;
-    if (!raw || width < 32 || height < 32) return 0;
+    LLRP_DISO_PIXELS_UNKNOWN = 0, /* not enough to tell */
+    LLRP_DISO_PIXELS_NO = 1,
+    LLRP_DISO_PIXELS_YES = 2
+} llrpDualIsoPixelAnswer_t;
 
-    int range = raw_white - raw_black;
-    if (range < 256) range = 256;
-    double noise_floor = (double)(range / 64);
-    if (noise_floor < 24.0) noise_floor = 24.0;
+/* Every level below is in 14-bit units above black; 10-bit and 12-bit samples are scaled up to them. */
 
-    /* Central 60% avoids optical black borders and edge vignetting. */
-    int x0 = (width * 2) / 10;
-    int x1 = (width * 8) / 10;
-    int y0 = ((height * 2) / 10) & ~3;
-    int y1 = ((height * 8) / 10) & ~3;
-    if (x1 - x0 < 16 || y1 - y0 < 64) return 0;
+/* The central 60 %: no optical black, no black borders, little vignetting. */
+#define LLRP_DISO_DETECT_MARGIN_PERCENT 20
+/* One gain for the whole width: the bands must agree, so a pattern in one part of the picture is not enough. */
+#define LLRP_DISO_DETECT_BANDS 4
+/* Two gains one stop apart differ by 2.0 in the light. 1.5 leaves room for noise and for a black level a little off. */
+#define LLRP_DISO_DETECT_MIN_RATIO 1.5
+/* A row mean of a band moves by a few units from read noise; 16 is above that. */
+#define LLRP_DISO_DETECT_MIN_DIFFERENCE 16.0
+/* Below 32 the brighter row is itself near the noise. Bright rows of 150 over dark rows of 9 must count. */
+#define LLRP_DISO_DETECT_MIN_SIGNAL 32.0
+/* A sample from 90 % of the range up is clipped: the clipped level lies a little under the white level on some cameras. */
+#define LLRP_DISO_DETECT_CLIPPED_SHARE_OF_RANGE 0.90
+/* A quarter of the samples of a pair clipped (half of one row) is enough to flatten the ratio of a real Dual ISO pair. */
+#define LLRP_DISO_DETECT_CLIPPED_SAMPLE_SHARE 0.25
+/* Fewer counted tiles than this, or than one in eight, say nothing about the frame. */
+#define LLRP_DISO_DETECT_MIN_TILES 32
+#define LLRP_DISO_DETECT_MIN_TILE_DIVISOR 8
+/* Fewer counted tiles than this in a band: the band does not vote. */
+#define LLRP_DISO_DETECT_MIN_BAND_TILES 8
+/* At least two bands must vote: one lit object in one band is not a frame. */
+#define LLRP_DISO_DETECT_MIN_BANDS 2
+/* YES: edges and fine texture spoil some tiles of a real Dual ISO frame, hardly one in five. An 8-row pattern has 50 %. */
+#define LLRP_DISO_DETECT_YES_SHARE 0.80
+/* A band holds a quarter of the tiles, so its share scatters more. */
+#define LLRP_DISO_DETECT_BAND_YES_SHARE 0.60
+/* NO: more than half of the counted tiles are flat. */
+#define LLRP_DISO_DETECT_NO_SHARE 0.50
+/* A white level less than 256 above black is not a usable range. */
+#define LLRP_DISO_DETECT_MIN_RANGE 256
 
-    int x_step = (x1 - x0) / 128;
-    if (x_step < 1) x_step = 1;
-    int tile_count = (y1 - y0) / 4;
-    int y_step = (tile_count > 128) ? (tile_count / 128) * 4 : 4;
-    if (y_step < 4) y_step = 4;
+/* What one pair of rows says: +1 the first row is clearly brighter, -1 the second one, 0 the same, 2 does not count. */
+static inline int llrpDualIsoPairState( double first, double second, double clippedShare )
+{
+    const double hi = first > second ? first : second;
+    const double lo = first > second ? second : first;
+    if( hi < LLRP_DISO_DETECT_MIN_SIGNAL ) return 2;
+    if( hi - lo >= LLRP_DISO_DETECT_MIN_DIFFERENCE && hi >= LLRP_DISO_DETECT_MIN_RATIO * ( lo > 0.0 ? lo : 0.0 ) )
+        return first > second ? 1 : -1;
+    if( clippedShare >= LLRP_DISO_DETECT_CLIPPED_SAMPLE_SHARE ) return 2;
+    return 0;
+}
 
-    double sum_d0_b2 = 0.0, sum_d2_b0 = 0.0; /* row y vs y+2 */
-    double sum_even_diff = 0.0, sum_odd_diff = 0.0;
-    double total_pair_a = 0.0, total_pair_b = 0.0; /* (r0+r3) vs (r1+r2) for [D,B,B,D] */
-    double total_pair_c = 0.0, total_pair_d = 0.0; /* (r0+r1) vs (r2+r3) for [D,D,B,B] */
-    int valid_tiles = 0;
-    int votes_ab_pos = 0, votes_ab_neg = 0;
-    int votes_cd_pos = 0, votes_cd_neg = 0;
+/* raw: width * height samples as the file holds them. black and white are in the units of the file. */
+static inline llrpDualIsoPixelAnswer_t llrpDetectDualIsoRows( const uint16_t * raw, int width, int height, int bitDepth,
+                                                              int black, int white )
+{
+    /* [band][pattern]: 0 = 1100, 1 = 1001, 2 = 0011, 3 = 0110, 4 = flat */
+    int votes[LLRP_DISO_DETECT_BANDS][5] = { { 0 } };
+    int patternVotes[4] = { 0, 0, 0, 0 };
+    int flat = 0, counted = 0, tiles = 0, best = 0, band, i, y;
 
-    for (int y = y0; y + 3 < y1; y += y_step)
+    if( !raw || width <= 0 || height <= 0 ) return LLRP_DISO_PIXELS_UNKNOWN;
+    if( bitDepth != 10 && bitDepth != 12 && bitDepth != 14 ) return LLRP_DISO_PIXELS_UNKNOWN;
+
+    const double scale = (double)( 1 << ( 14 - bitDepth ) );
+    const double range = ( (double)white - (double)black ) * scale;
+    if( range < LLRP_DISO_DETECT_MIN_RANGE ) return LLRP_DISO_PIXELS_UNKNOWN;
+    const double clippedFrom = (double)black + LLRP_DISO_DETECT_CLIPPED_SHARE_OF_RANGE * ( (double)white - (double)black );
+
+    const int marginX = (int)( (int64_t)width * LLRP_DISO_DETECT_MARGIN_PERCENT / 100 );
+    const int marginY = (int)( (int64_t)height * LLRP_DISO_DETECT_MARGIN_PERCENT / 100 );
+    const int x0 = marginX & ~1;
+    const int y0 = marginY & ~3;
+    /* an even width, so both colours of a row weigh the same */
+    const int bandWidth = ( ( width - 2 * marginX ) / LLRP_DISO_DETECT_BANDS ) & ~1;
+    const int y1 = height - marginY;
+    if( bandWidth < 2 ) return LLRP_DISO_PIXELS_UNKNOWN;
+
+    for( y = y0; y + 4 <= y1; y += 4 )
     {
-        const uint16_t *r0 = raw + (size_t)y * (size_t)width;
-        const uint16_t *r1 = raw + (size_t)(y + 1) * (size_t)width;
-        const uint16_t *r2 = raw + (size_t)(y + 2) * (size_t)width;
-        const uint16_t *r3 = raw + (size_t)(y + 3) * (size_t)width;
-
-        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-        int n = 0;
-        for (int x = x0; x < x1; x += x_step)
+        for( band = 0; band < LLRP_DISO_DETECT_BANDS; ++band )
         {
-            double v0 = (double)r0[x] - (double)raw_black;
-            double v1 = (double)r1[x] - (double)raw_black;
-            double v2 = (double)r2[x] - (double)raw_black;
-            double v3 = (double)r3[x] - (double)raw_black;
-            if (v0 < 0.0) v0 = 0.0;
-            if (v1 < 0.0) v1 = 0.0;
-            if (v2 < 0.0) v2 = 0.0;
-            if (v3 < 0.0) v3 = 0.0;
-            s0 += v0;
-            s1 += v1;
-            s2 += v2;
-            s3 += v3;
-            n++;
+            double mean[4];
+            int clipped[4];
+            for( i = 0; i < 4; ++i )
+            {
+                const uint16_t * row = raw + (size_t)( y + i ) * (size_t)width + (size_t)( x0 + band * bandWidth );
+                uint64_t sum = 0;
+                int over = 0, x;
+                for( x = 0; x < bandWidth; ++x )
+                {
+                    sum += row[x];
+                    over += ( (double)row[x] >= clippedFrom );
+                }
+                mean[i] = ( (double)sum / (double)bandWidth - (double)black ) * scale;
+                clipped[i] = over;
+            }
+            const double pairSamples = 2.0 * (double)bandWidth;
+            const int even = llrpDualIsoPairState( mean[0], mean[2], (double)( clipped[0] + clipped[2] ) / pairSamples );
+            const int odd = llrpDualIsoPairState( mean[1], mean[3], (double)( clipped[1] + clipped[3] ) / pairSamples );
+            ++tiles;
+            if( even == 0 || odd == 0 ) ++votes[band][4];
+            else if( even == 2 || odd == 2 ) continue;
+            else if( even > 0 ) ++votes[band][odd > 0 ? 0 : 1];
+            else ++votes[band][odd < 0 ? 2 : 3];
         }
-        if (n < 8) continue;
-        s0 /= (double)n;
-        s1 /= (double)n;
-        s2 /= (double)n;
-        s3 /= (double)n;
-
-        double max_r = s0;
-        if (s1 > max_r) max_r = s1;
-        if (s2 > max_r) max_r = s2;
-        if (s3 > max_r) max_r = s3;
-        if (max_r < noise_floor) continue;
-
-        double a = 0.5 * (s0 + s3);
-        double b = 0.5 * (s1 + s2);
-        double c = 0.5 * (s0 + s1);
-        double d = 0.5 * (s2 + s3);
-
-        total_pair_a += a;
-        total_pair_b += b;
-        total_pair_c += c;
-        total_pair_d += d;
-
-        sum_even_diff += (s2 - s0);
-        sum_odd_diff  += (s3 - s1);
-        if (s2 > s0) sum_d0_b2 += 1.0; else if (s0 > s2) sum_d2_b0 += 1.0;
-
-        if (b > a * 1.15) votes_ab_pos++;
-        else if (a > b * 1.15) votes_ab_neg++;
-
-        if (d > c * 1.15) votes_cd_pos++;
-        else if (c > d * 1.15) votes_cd_neg++;
-
-        valid_tiles++;
     }
 
-    (void)sum_d0_b2;
-    (void)sum_d2_b0;
-    (void)sum_even_diff;
-    (void)sum_odd_diff;
+    for( band = 0; band < LLRP_DISO_DETECT_BANDS; ++band )
+    {
+        for( i = 0; i < 4; ++i ) patternVotes[i] += votes[band][i];
+        flat += votes[band][4];
+    }
+    counted = flat + patternVotes[0] + patternVotes[1] + patternVotes[2] + patternVotes[3];
+    if( counted < LLRP_DISO_DETECT_MIN_TILES || counted < tiles / LLRP_DISO_DETECT_MIN_TILE_DIVISOR )
+        return LLRP_DISO_PIXELS_UNKNOWN;
+    if( (double)flat > LLRP_DISO_DETECT_NO_SHARE * (double)counted ) return LLRP_DISO_PIXELS_NO;
 
-    if (valid_tiles < 16) return 0;
+    for( i = 1; i < 4; ++i )
+        if( patternVotes[i] > patternVotes[best] ) best = i;
+    if( (double)patternVotes[best] < LLRP_DISO_DETECT_YES_SHARE * (double)counted ) return LLRP_DISO_PIXELS_UNKNOWN;
 
-    /* Evaluate [D,B,B,D]/[B,D,D,B] polarity */
-    double ratio_ab = (total_pair_b >= total_pair_a)
-        ? (total_pair_b / (total_pair_a > 1.0 ? total_pair_a : 1.0))
-        : (total_pair_a / (total_pair_b > 1.0 ? total_pair_b : 1.0));
-    int best_ab_votes = (votes_ab_pos >= votes_ab_neg) ? votes_ab_pos : votes_ab_neg;
-    double cons_ab = (double)best_ab_votes / (double)valid_tiles;
-
-    /* Evaluate [D,D,B,B]/[B,B,D,D] polarity */
-    double ratio_cd = (total_pair_d >= total_pair_c)
-        ? (total_pair_d / (total_pair_c > 1.0 ? total_pair_c : 1.0))
-        : (total_pair_c / (total_pair_d > 1.0 ? total_pair_d : 1.0));
-    int best_cd_votes = (votes_cd_pos >= votes_cd_neg) ? votes_cd_pos : votes_cd_neg;
-    double cons_cd = (double)best_cd_votes / (double)valid_tiles;
-
-    double best_ratio = (cons_ab >= cons_cd) ? ratio_ab : ratio_cd;
-    double best_cons  = (cons_ab >= cons_cd) ? cons_ab  : cons_cd;
-
-    if (out_ratio) *out_ratio = best_ratio;
-    if (out_consistency) *out_consistency = best_cons;
-
-    return (best_ratio >= 1.50 && best_cons >= 0.78) ? 1 : 0;
+    int votingBands = 0;
+    for( band = 0; band < LLRP_DISO_DETECT_BANDS; ++band )
+    {
+        int bandTiles = 0;
+        for( i = 0; i < 5; ++i ) bandTiles += votes[band][i];
+        if( bandTiles < LLRP_DISO_DETECT_MIN_BAND_TILES ) continue;
+        if( (double)votes[band][best] < LLRP_DISO_DETECT_BAND_YES_SHARE * (double)bandTiles ) return LLRP_DISO_PIXELS_UNKNOWN;
+        ++votingBands;
+    }
+    return votingBands >= LLRP_DISO_DETECT_MIN_BANDS ? LLRP_DISO_PIXELS_YES : LLRP_DISO_PIXELS_UNKNOWN;
 }
 
 #ifdef __cplusplus

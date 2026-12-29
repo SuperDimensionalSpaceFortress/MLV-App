@@ -1,0 +1,560 @@
+// AUTO-DISO-PIXEL-RESCUE-1: the Dual ISO row detector (src/mlv/llrawproc/dualiso_detect.h) on synthetic frames, and the clip
+// decision (src/batch/DualIsoPixelCheck) with a fake reader and a fake clock. No clip is opened.
+#include "../common/minitest.h"
+
+#include "../../platform/qt/ReceiptSettings.h"
+#include "../../src/batch/DualIsoPixelCheck.h"
+#include "../../src/batch/DualIsoPixelCheckXml.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <functional>
+#include <initializer_list>
+#include <new>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace
+{
+
+constexpr int kBlack = 2048;
+constexpr int kWhite = 15000;
+using Level = std::function<double( int, int )>;
+
+std::vector<uint16_t> frame( int w, int h, const Level &level, int bpp = 14 )
+{
+    const double scale = 1 << ( 14 - bpp );
+    std::vector<uint16_t> px( static_cast<size_t>( w ) * h );
+    for( int y = 0; y < h; ++y )
+        for( int x = 0; x < w; ++x )
+            px[static_cast<size_t>( y ) * w + x] = static_cast<uint16_t>( std::max( 0.0, ( kBlack + level( x, y ) ) / scale + 0.5 ) );
+    return px;
+}
+
+llrpDualIsoPixelAnswer_t ask( const Level &level, int w = 256, int h = 256, int bpp = 14 )
+{
+    const int scale = 1 << ( 14 - bpp );
+    const std::vector<uint16_t> px = frame( w, h, level, bpp );
+    return llrpDetectDualIsoRows( px.data(), w, h, bpp, kBlack / scale, kWhite / scale );
+}
+
+/* rows repeated down the frame, levels above black in 14 bits */
+Level rows( std::initializer_list<double> values )
+{
+    const std::vector<double> v( values );
+    return [v]( int, int y ) { return v[static_cast<size_t>( y ) % v.size()]; };
+}
+
+const char *name( llrpDualIsoPixelAnswer_t a )
+{
+    return a == LLRP_DISO_PIXELS_YES ? "yes" : a == LLRP_DISO_PIXELS_NO ? "no" : "unknown";
+}
+
+#define ASSERT_ANSWER( WANT, ... ) \
+    do { \
+        const llrpDualIsoPixelAnswer_t got = ( __VA_ARGS__ ); \
+        if( got != LLRP_DISO_PIXELS_##WANT ) std::printf( "    got %s, want " #WANT "\n", name( got ) ); \
+        ASSERT_TRUE( got == LLRP_DISO_PIXELS_##WANT ); \
+    } while( 0 )
+
+}
+
+// ---- the detector ----------------------------------------------------------------------------------------------------
+
+TEST(DualIsoDetect, TheFourRowPatternsAreFoundAtEveryBitDepth)
+{
+    for( const int bpp : { 14, 12, 10 } )
+    {
+        ASSERT_ANSWER( YES, ask( rows( { 1600, 1600, 400, 400 } ), 256, 256, bpp ) );
+        ASSERT_ANSWER( YES, ask( rows( { 1600, 400, 400, 1600 } ), 256, 256, bpp ) );
+        ASSERT_ANSWER( YES, ask( rows( { 400, 400, 1600, 1600 } ), 256, 256, bpp ) );
+        ASSERT_ANSWER( YES, ask( rows( { 400, 1600, 1600, 400 } ), 256, 256, bpp ) );
+        ASSERT_ANSWER( NO, ask( rows( { 900 } ), 256, 256, bpp ) );
+        ASSERT_ANSWER( YES, ask( rows( { 150, 9, 9, 150 } ), 256, 256, bpp ) );
+        ASSERT_ANSWER( UNKNOWN, ask( rows( { 2, 8, 8, 2 } ), 256, 256, bpp ) );
+    }
+}
+
+TEST(DualIsoDetect, TheLiteralsOfTheDesign)
+{
+    // A scene that repeats every four sensor rows over the whole width cannot be told from Dual ISO in one frame. This is the
+    // known limit of the check; the user switches the clip off and it stays off.
+    ASSERT_ANSWER( YES, ask( rows( { 600, 200, 200, 600 } ) ) );
+    // An 8-row pattern on a tall frame: the old code stepped by 8 rows there and saw only the first half of it.
+    const llrpDualIsoPixelAnswer_t eight = ask( rows( { 600, 600, 200, 200, 200, 200, 200, 200 } ), 256, 2160 );
+    std::printf( "    8-row pattern at 2160 lines: %s\n", name( eight ) );
+    ASSERT_TRUE( eight != LLRP_DISO_PIXELS_YES );
+    // A plain coloured surface: the rows of the two filter pairs differ, the rows of one filter do not.
+    ASSERT_ANSWER( NO, ask( rows( { 2000, 700, 2000, 700 } ) ) );
+    ASSERT_ANSWER( YES, ask( rows( { 150, 9, 9, 150 } ) ) );
+    ASSERT_ANSWER( UNKNOWN, ask( rows( { 2, 8, 8, 2 } ) ) );
+}
+
+TEST(DualIsoDetect, TilesClippedInBothFieldsDoNotCount)
+{
+    // the top 30 % of the central area clipped in both fields, the rest Dual ISO
+    const Level dual = rows( { 4000, 4000, 700, 700 } );
+    const auto clippedAbove = [&dual]( int line ) -> Level
+    {
+        return [dual, line]( int x, int y ) { return y < line ? kWhite - kBlack : dual( x, y ); };
+    };
+    ASSERT_ANSWER( YES, ask( clippedAbove( 52 + 46 ) ) );
+    // nothing but clipped tiles says nothing
+    ASSERT_ANSWER( UNKNOWN, ask( clippedAbove( 256 ) ) );
+    // 0.90 of the range: a pair at 0.95 is clipped, one at 0.85 is a flat bright surface
+    ASSERT_ANSWER( UNKNOWN, ask( rows( { 0.95 * ( kWhite - kBlack ) } ) ) );
+    ASSERT_ANSWER( NO, ask( rows( { 0.85 * ( kWhite - kBlack ) } ) ) );
+    // a quarter of the pair's samples: the bright rows half clipped and the dark ones close below is a clipped pair, not flat
+    const double top = kWhite - kBlack;
+    const auto partly = [top]( int share ) -> Level
+    {
+        return [top, share]( int x, int y ) { return ( y & 3 ) < 2 ? ( x % 10 < share ? top : 0.80 * top ) : 0.70 * top; };
+    };
+    ASSERT_ANSWER( UNKNOWN, ask( partly( 6 ), 1000, 256 ) );   // 0.30 of the pair, in every band (150 wide)
+    ASSERT_ANSWER( NO, ask( partly( 4 ), 1000, 256 ) );        // 0.20
+}
+
+TEST(DualIsoDetect, EachLimitIsPinnedOnBothSides)
+{
+    // ratio 1.5
+    ASSERT_ANSWER( YES, ask( rows( { 1530, 1530, 1000, 1000 } ) ) );
+    ASSERT_ANSWER( NO, ask( rows( { 1470, 1470, 1000, 1000 } ) ) );
+    // brighter row at least 32 above black
+    ASSERT_ANSWER( YES, ask( rows( { 34, 34, 2, 2 } ) ) );
+    ASSERT_ANSWER( UNKNOWN, ask( rows( { 30, 30, 2, 2 } ) ) );
+    // difference at least 16: with the signal floor at 32 and the ratio at 1.5 it decides only when the dark row is below
+    // black, so it is pinned on the pair itself
+    ASSERT_EQ( 1, llrpDualIsoPairState( 48.0, 32.0, 0.0 ) );
+    ASSERT_EQ( 0, llrpDualIsoPairState( 47.0, 32.0, 0.0 ) );
+    ASSERT_EQ( -1, llrpDualIsoPairState( 32.0, 48.0, 0.0 ) );
+    ASSERT_EQ( 2, llrpDualIsoPairState( 31.0, -5.0, 0.0 ) );
+    ASSERT_EQ( 2, llrpDualIsoPairState( 9000.0, 9000.0, 0.25 ) );
+    ASSERT_EQ( 0, llrpDualIsoPairState( 9000.0, 9000.0, 0.24 ) );
+
+    // The share of tiles, over the 39 tile rows of the central area of a 256-line frame (rows 48 to 203): flat above a line.
+    const Level dual = rows( { 1600, 1600, 400, 400 } );
+    const auto flatRows = [&dual]( int tileRows, double flat ) -> Level
+    {
+        return [dual, tileRows, flat]( int x, int y ) { return y < 48 + 4 * tileRows ? flat : dual( x, y ); };
+    };
+    ASSERT_ANSWER( YES, ask( flatRows( 7, 900 ) ) );       // 32 of 39 = 0.821
+    ASSERT_ANSWER( UNKNOWN, ask( flatRows( 8, 900 ) ) );   // 31 of 39 = 0.795
+    ASSERT_ANSWER( UNKNOWN, ask( flatRows( 19, 900 ) ) );  // 0.487 flat
+    ASSERT_ANSWER( NO, ask( flatRows( 20, 900 ) ) );       // 0.513 flat
+    // enough counted tiles: at least 32 (8 tile rows x 4 bands); the rest is dark
+    ASSERT_ANSWER( YES, ask( flatRows( 39 - 8, 0 ) ) );
+    ASSERT_ANSWER( UNKNOWN, ask( flatRows( 39 - 7, 0 ) ) );
+    // and at least one in eight: 1024 lines have 154 tile rows (204 to 819), so 18 are too few and 20 enough
+    const auto lit = [&dual]( int tileRows ) -> Level
+    {
+        return [dual, tileRows]( int x, int y ) { return y < 204 + 4 * tileRows ? dual( x, y ) : 0.0; };
+    };
+    ASSERT_ANSWER( UNKNOWN, ask( lit( 18 ), 256, 1024 ) );
+    ASSERT_ANSWER( YES, ask( lit( 20 ), 256, 1024 ) );
+}
+
+TEST(DualIsoDetect, EveryBandWithEnoughTilesMustShowThePattern)
+{
+    // bands of a 500-pixel frame: 100..174, 174..248, 248..322, 322..396 (74 wide)
+    const Level dual = rows( { 1600, 1600, 400, 400 } );
+    const auto bands = [&dual]( std::array<int, 4> kind ) -> Level   // 0 dark, 1 dual, 2 flat, 3 the other phase
+    {
+        return [dual, kind]( int x, int y ) -> double
+        {
+            const int band = std::min( 3, std::max( 0, ( x - 100 ) / 74 ) );
+            if( kind[band] == 0 ) return 0.0;
+            if( kind[band] == 1 ) return dual( x, y );
+            if( kind[band] == 3 ) return dual( x, y + 1 );
+            return 900.0;
+        };
+    };
+    ASSERT_ANSWER( YES, ask( bands( { 1, 1, 1, 1 } ), 500, 256 ) );
+    ASSERT_ANSWER( YES, ask( bands( { 1, 0, 0, 1 } ), 500, 256 ) );      // dark bands do not vote
+    ASSERT_ANSWER( UNKNOWN, ask( bands( { 1, 0, 0, 0 } ), 500, 256 ) );  // one lit band is not a frame
+    ASSERT_ANSWER( UNKNOWN, ask( bands( { 1, 1, 1, 2 } ), 500, 256 ) );
+    ASSERT_ANSWER( UNKNOWN, ask( bands( { 1, 1, 1, 3 } ), 500, 256 ) );  // the same rows in another phase
+    ASSERT_ANSWER( NO, ask( bands( { 1, 2, 2, 2 } ), 500, 256 ) );
+
+    // One band flat in part. All 39 tile rows of three bands vote, so the frame's own share stays above 0.80 and the band's
+    // share decides: 24 of 39 = 0.615 passes, 23 of 39 = 0.590 does not.
+    const auto lastBandFlat = [&dual]( int tileRows ) -> Level
+    {
+        return [dual, tileRows]( int x, int y ) { return x >= 322 && y < 48 + 4 * tileRows ? 900.0 : dual( x, y ); };
+    };
+    ASSERT_ANSWER( YES, ask( lastBandFlat( 15 ), 500, 256 ) );
+    ASSERT_ANSWER( UNKNOWN, ask( lastBandFlat( 16 ), 500, 256 ) );
+    // A band votes from 8 counted tiles: 8 flat ones in the last band stop the YES, 7 do not.
+    const auto lastBandFew = [&dual]( int tileRows ) -> Level
+    {
+        return [dual, tileRows]( int x, int y )
+        { return x < 322 ? dual( x, y ) : ( y < 48 + 4 * tileRows ? 900.0 : 0.0 ); };
+    };
+    ASSERT_ANSWER( UNKNOWN, ask( lastBandFew( 8 ), 500, 256 ) );
+    ASSERT_ANSWER( YES, ask( lastBandFew( 7 ), 500, 256 ) );
+    // the outer 20 % is not looked at
+    const Level bordered = [&dual]( int x, int y ) { return x < 100 || x >= 400 || y < 48 || y >= 206 ? 900.0 : dual( x, y ); };
+    ASSERT_ANSWER( YES, ask( bordered, 500, 256 ) );
+}
+
+TEST(DualIsoDetect, OrdinaryPicturesAreNotDualIso)
+{
+    std::mt19937 rng( 7u );
+    std::normal_distribution<double> gauss( 0.0, 1.0 );
+    std::vector<double> noise( 65536 );
+    for( double &n : noise ) n = gauss( rng );
+    const auto n = [&noise]( int x, int y ) { return noise[( static_cast<size_t>( y ) * 256 + x ) % noise.size()]; };
+    ASSERT_ANSWER( NO, ask( []( int, int y ) { return 500.0 + y * 10.0; } ) );                          // gradient
+    ASSERT_ANSWER( NO, ask( [&n]( int x, int y ) { return 60.0 + 10.0 * n( x, y ); } ) );                // dim and noisy
+    ASSERT_ANSWER( UNKNOWN, ask( [&n]( int x, int y ) { return 6.0 * n( x, y ); } ) );                   // lens cap
+    // a pattern that changes phase half way down
+    ASSERT_TRUE( ask( []( int, int y ) { return ( ( ( y & 3 ) == 0 || ( y & 3 ) == 3 ) != ( y >= 128 ) ) ? 400.0 : 1600.0; } )
+                 != LLRP_DISO_PIXELS_YES );
+    // stripes that repeat every 2, 3, 5, 6, 7, 8 and 16 rows
+    for( const int period : { 2, 3, 5, 6, 7, 8, 16 } )
+    {
+        const llrpDualIsoPixelAnswer_t got = ask( [period]( int, int y ) { return y % period < ( period + 1 ) / 2 ? 1600.0 : 400.0; }, 256, 1080 );
+        std::printf( "    stripes every %d rows: %s\n", period, name( got ) );
+        ASSERT_TRUE( got != LLRP_DISO_PIXELS_YES );
+    }
+    // Dual ISO rows under strong noise are still found
+    ASSERT_ANSWER( YES, ask( [&n]( int x, int y ) { return ( ( y & 3 ) < 2 ? 300.0 : 75.0 ) + 25.0 * n( x, y ); } ) );
+}
+
+TEST(DualIsoDetect, BadInputIsUnknown)
+{
+    const std::vector<uint16_t> px = frame( 256, 256, rows( { 1600, 1600, 400, 400 } ) );
+    ASSERT_ANSWER( UNKNOWN, llrpDetectDualIsoRows( nullptr, 256, 256, 14, kBlack, kWhite ) );
+    ASSERT_ANSWER( UNKNOWN, llrpDetectDualIsoRows( px.data(), 0, 256, 14, kBlack, kWhite ) );
+    ASSERT_ANSWER( UNKNOWN, llrpDetectDualIsoRows( px.data(), 256, -1, 14, kBlack, kWhite ) );
+    ASSERT_ANSWER( UNKNOWN, llrpDetectDualIsoRows( px.data(), 8, 8, 14, kBlack, kWhite ) );
+    ASSERT_ANSWER( UNKNOWN, llrpDetectDualIsoRows( px.data(), 256, 256, 16, kBlack, kWhite ) );
+    ASSERT_ANSWER( UNKNOWN, llrpDetectDualIsoRows( px.data(), 256, 256, 14, kWhite, kBlack ) );
+    // a range of 256 is the least that is judged
+    const std::vector<uint16_t> dim = frame( 256, 256, rows( { 120, 120, 40, 40 } ) );
+    ASSERT_ANSWER( YES, llrpDetectDualIsoRows( dim.data(), 256, 256, 14, kBlack, kBlack + 256 ) );
+    ASSERT_ANSWER( UNKNOWN, llrpDetectDualIsoRows( dim.data(), 256, 256, 14, kBlack, kBlack + 255 ) );
+}
+
+// ---- the clip decision -----------------------------------------------------------------------------------------------
+
+namespace
+{
+
+constexpr int kW = 128;
+constexpr int kH = 128;
+
+/* One letter per frame of the clip: y = Dual ISO rows, n = flat, u = black, x = unreadable, t = the reader throws. */
+struct FakeClip
+{
+    std::string letters;
+    int reads = 0;
+    double now = 0.0;
+    double readMs = 1.0;
+
+    rawlevels::FrameReader reader()
+    {
+        return [this]( uint32_t f, uint16_t *buf ) -> bool
+        {
+            ++reads;
+            now += readMs;
+            const char c = letters.at( f );
+            if( c == 't' ) throw std::bad_alloc();
+            if( c == 'x' ) return false;
+            const std::vector<uint16_t> px =
+                frame( kW, kH, c == 'y' ? rows( { 1600, 1600, 400, 400 } ) : rows( { c == 'n' ? 900.0 : 0.0 } ) );
+            std::copy( px.begin(), px.end(), buf );
+            return true;
+        };
+    }
+    rawlevels::Clock clock() { return [this]() { return now; }; }
+    rawlevels::Input input() const
+    {
+        rawlevels::Input in;
+        in.headerBlack = kBlack;
+        in.headerWhite = kWhite;
+        in.bpp = 14;
+        in.frameCount = static_cast<uint32_t>( letters.size() );
+        in.width = kW;
+        in.height = kH;
+        return in;
+    }
+    dualisopixels::Result check() { return dualisopixels::checkFrames( input(), reader(), clock() ); }
+};
+
+struct FakeVideo
+{
+    mlvObject_t video{};
+    llrawprocObject_t llrawproc{};
+    explicit FakeVideo( uint32_t frames )
+    {
+        video.llrawproc = &llrawproc;
+        video.RAWI.raw_info.bits_per_pixel = 14;
+        video.RAWI.raw_info.black_level = kBlack;
+        video.RAWI.raw_info.white_level = kWhite;
+        video.RAWI.xRes = kW;
+        video.RAWI.yRes = kH;
+        video.original_black_level = kBlack;
+        video.original_white_level = kWhite;
+        video.MLVI.videoClass = 1;
+        video.frames = frames;
+    }
+};
+
+dualisopixels::Resolution resolve( ReceiptSettings *receipt, FakeVideo &video, FakeClip &clip )
+{
+    return dualisopixels::resolveReceiptDualIso( receipt, &video.video, clip.reader(), clip.clock() );
+}
+
+}
+
+TEST(DualIsoPixelDecision, TheVotingTable)
+{
+    using dualisopixels::Decision;
+    struct Row { const char *letters; Decision decision; int reads; const char *reason; };
+    const Row table[] = {
+        { "yyyyy", Decision::Found, 5, "" },      { "yyyuu", Decision::Found, 5, "" },
+        { "uyuyy", Decision::Found, 5, "" },      { "yyuuu", Decision::NotFound, 5, "" },
+        { "uuuuu", Decision::NotFound, 5, "" },   { "nyyyy", Decision::NotFound, 1, "" },
+        { "yyyyn", Decision::NotFound, 5, "" },   { "yyynn", Decision::NotFound, 4, "" },
+        { "yy", Decision::Found, 2, "" },         { "yu", Decision::NotFound, 2, "" },
+        { "yyy", Decision::Found, 3, "" },        { "yyu", Decision::NotFound, 3, "" },
+        { "yyyy", Decision::Found, 4, "" },       { "yyyu", Decision::NotFound, 4, "" },
+        { "y", Decision::NotFound, 1, "" },
+        { "xyyyy", Decision::Incomplete, 1, "read" }, { "yyyyx", Decision::Incomplete, 5, "read" },
+        { "yyt", Decision::Incomplete, 3, "error" },
+    };
+    for( const Row &row : table )
+    {
+        FakeClip clip;
+        clip.letters = row.letters;
+        const dualisopixels::Result r = clip.check();
+        std::printf( "    %s: decision=%d reads=%d reason=%s\n", row.letters, static_cast<int>( r.decision ), clip.reads,
+                     qPrintable( r.reason ) );
+        ASSERT_TRUE( r.decision == row.decision );
+        ASSERT_EQ( row.reads, clip.reads );
+        ASSERT_TRUE( r.reason == QLatin1String( row.reason ) );
+    }
+    // a long clip: the five frames of the RAW levels step, and no other
+    FakeClip clip;
+    clip.letters = std::string( 101, 'n' );
+    for( const uint32_t f : rawlevels::sampleFrames( 101 ) ) clip.letters[f] = 'y';
+    ASSERT_TRUE( clip.check().decision == Decision::Found );
+    ASSERT_EQ( 5, clip.reads );
+}
+
+/* TIMING-BOUND-SWEEP: the budget is 2000 ms and is met AT 2000. For every read time from 0 to 1000 ms in steps of 25, and for
+ * a clip of each kind, against an oracle written from the rule: a read starts only while less than the budget is spent, and
+ * a decision made at or after the budget is not a decision. */
+TEST(DualIsoPixelDecision, TheBudgetHoldsForEveryReadTime)
+{
+    using dualisopixels::Decision;
+    int rowsRun = 0;
+    int overBudget = 0;
+    for( const char *letters : { "yyyyy", "nnnnn", "uuuuu", "yyyun", "yy", "uy" } )
+    {
+        for( int step = 0; step <= 40; ++step )
+        {
+            FakeClip clip;
+            clip.letters = letters;
+            clip.readMs = step * 25.0;
+            double spent = 0.0;
+            int reads = 0;
+            int yes = 0;
+            bool no = false;
+            bool late = false;
+            const int frames = static_cast<int>( clip.letters.size() );
+            for( int f = 0; f < frames && !no && !late; ++f )
+            {
+                if( spent >= 2000.0 ) { late = true; break; }
+                spent += clip.readMs;
+                ++reads;
+                yes += letters[f] == 'y';
+                no = letters[f] == 'n';
+            }
+            late = late || spent >= 2000.0;
+            const Decision want = late ? Decision::Incomplete
+                                : !no && ( frames < 5 ? yes == frames : yes >= 3 ) ? Decision::Found : Decision::NotFound;
+            const dualisopixels::Result r = clip.check();
+            if( r.decision != want || clip.reads != reads )
+                std::printf( "    %s at %.0f ms: decision=%d want=%d reads=%d want=%d\n", letters, clip.readMs,
+                             static_cast<int>( r.decision ), static_cast<int>( want ), clip.reads, reads );
+            ASSERT_TRUE( r.decision == want );
+            ASSERT_EQ( reads, clip.reads );
+            ASSERT_EQ( late, r.reason == QStringLiteral( "budget" ) );
+            ++rowsRun;
+            overBudget += late;
+        }
+    }
+    std::printf( "    budget sweep: %d rows, %d over the budget\n", rowsRun, overBudget );
+    ASSERT_EQ( 246, rowsRun );
+    ASSERT_TRUE( overBudget > 0 && overBudget < rowsRun );
+}
+
+TEST(DualIsoPixelDecision, OnlyAnUnaskedReceiptOfAnUnmarkedClipIsAsked)
+{
+    const auto run = []( const std::function<void( ReceiptSettings &, FakeVideo & )> &change, uint32_t frames = 5 )
+    {
+        FakeClip clip;
+        clip.letters = std::string( frames, 'y' );
+        FakeVideo video( frames );
+        ReceiptSettings receipt;
+        change( receipt, video );
+        const int before = receipt.dualIsoPixelCheck();
+        const dualisopixels::Resolution r = resolve( &receipt, video, clip );
+        ASSERT_EQ( r.asked, clip.reads > 0 );
+        if( !r.asked ) ASSERT_EQ( before, receipt.dualIsoPixelCheck() );
+        return r.asked;
+    };
+    ASSERT_TRUE( run( []( ReceiptSettings &, FakeVideo & ) {} ) );
+    ASSERT_FALSE( run( []( ReceiptSettings &r, FakeVideo & ) { r.setDualIsoPixelCheck( 1 ); } ) );
+    ASSERT_FALSE( run( []( ReceiptSettings &r, FakeVideo & ) { r.setDualIsoPixelCheck( 2 ); } ) );
+    ASSERT_FALSE( run( []( ReceiptSettings &r, FakeVideo & ) { r.setDualIso( 1 ); } ) );
+    ASSERT_FALSE( run( []( ReceiptSettings &r, FakeVideo & ) { r.setDualIso( 2 ); } ) );
+    ASSERT_FALSE( run( []( ReceiptSettings &r, FakeVideo & ) { r.setRawFixesEnabled( false ); } ) );
+    ASSERT_FALSE( run( []( ReceiptSettings &, FakeVideo &v ) { v.video.DISO.blockType[0] = 'D'; v.video.DISO.dualMode = 1; } ) );
+    ASSERT_TRUE( run( []( ReceiptSettings &, FakeVideo &v ) { v.video.DISO.blockType[0] = 'D'; v.video.DISO.isoValue = 1600; } ) );
+    ASSERT_FALSE( run( []( ReceiptSettings &, FakeVideo &v ) { v.video.is_preview_open = 1; } ) );
+    ASSERT_FALSE( run( []( ReceiptSettings &, FakeVideo &v ) { v.video.MLVI.videoClass |= MLV_VIDEO_CLASS_FLAG_MCRAW; } ) );
+    ASSERT_FALSE( run( []( ReceiptSettings &, FakeVideo & ) {}, 1 ) );
+    // the forced flag the GUI puts on every import does not keep a clip from being asked
+    ASSERT_TRUE( run( []( ReceiptSettings &r, FakeVideo & ) { r.setDualIsoForced( DISO_FORCED ); } ) );
+    for( const char *value : { "1", "yes" } )
+    {
+        qputenv( "MLVAPP_NO_DUAL_ISO_PIXEL_CHECK", value );
+        const bool asked = run( []( ReceiptSettings &, FakeVideo & ) {} );
+        qunsetenv( "MLVAPP_NO_DUAL_ISO_PIXEL_CHECK" );
+        ASSERT_FALSE( asked );
+    }
+    qputenv( "MLVAPP_NO_DUAL_ISO_PIXEL_CHECK", "0" );
+    const bool askedAtZero = run( []( ReceiptSettings &, FakeVideo & ) {} );
+    qunsetenv( "MLVAPP_NO_DUAL_ISO_PIXEL_CHECK" );
+    ASSERT_TRUE( askedAtZero );
+}
+
+TEST(DualIsoPixelDecision, WhatEachOutcomeWrites)
+{
+    const auto fields = []( ReceiptSettings &r )
+    {
+        return std::array<int, 7>{ r.dualIso(), r.dualIsoForced(), r.dualIsoAutoCorrected(), r.dualIsoPattern(),
+                                   r.dualIsoEvCorrection(), r.dualIsoBlackDelta(), r.dualIsoPixelCheck() };
+    };
+    const auto run = [&]( const std::string &letters, double readMs )
+    {
+        FakeClip clip;
+        clip.letters = letters;
+        clip.readMs = readMs;
+        FakeVideo video( static_cast<uint32_t>( letters.size() ) );
+        ReceiptSettings receipt;
+        receipt.setDualIsoForced( 0 );
+        receipt.setDualIsoAutoCorrected( 1 );
+        receipt.setDualIsoPattern( 3 );
+        receipt.setDualIsoEvCorrection( -400 );
+        receipt.setDualIsoBlackDelta( 7 );
+        const dualisopixels::Resolution r = resolve( &receipt, video, clip );
+        std::printf( "    %s\n", qPrintable( dualisopixels::formatFields( r ) ) );
+        return fields( receipt );
+    };
+    const std::array<int, 7> found = { 1, DISO_FORCED, 0, 0, 1, -1, 2 };
+    const std::array<int, 7> notFound = { 0, 0, 1, 3, -400, 7, 1 };
+    const std::array<int, 7> untouched = { 0, 0, 1, 3, -400, 7, 0 };
+    ASSERT_TRUE( run( "yyyyy", 1.0 ) == found );
+    ASSERT_TRUE( run( "nnnnn", 1.0 ) == notFound );
+    ASSERT_TRUE( run( "uuuuu", 1.0 ) == notFound );
+    ASSERT_TRUE( run( "yyyyx", 1.0 ) == untouched );
+    ASSERT_TRUE( run( "yyyyy", 500.0 ) == untouched );
+}
+
+TEST(DualIsoPixelDecision, TheLogLineNamesTheFramesTheAnswersAndTheDecision)
+{
+    FakeClip clip;
+    clip.letters = "yuyyy";
+    FakeVideo video( 5 );
+    ReceiptSettings receipt;
+    ASSERT_TRUE( dualisopixels::formatFields( resolve( &receipt, video, clip ) )
+                 == QStringLiteral( "decision=found frames=5/5 answers=yes,unknown,yes,yes,yes check=0->2 ms=5.0" ) );
+    FakeClip bad;
+    bad.letters = "xyyyy";
+    ReceiptSettings fresh;
+    ASSERT_TRUE( dualisopixels::formatFields( resolve( &fresh, video, bad ) )
+                 == QStringLiteral( "decision=incomplete frames=0/5 answers=none check=0->0 ms=1.0 reason=read" ) );
+}
+
+TEST(DualIsoPixelDecision, TheLevelsTheRawStepMeasuredAreUsed)
+{
+    // Data clipped at 6000 in both fields under a header that says 15000: by the header the clipped rows are a flat surface
+    // (NO), by the measured white they say nothing.
+    FakeVideo video( 5 );
+    int reads = 0;
+    const rawlevels::FrameReader reader = [&reads]( uint32_t, uint16_t *buf )
+    {
+        ++reads;
+        const std::vector<uint16_t> px = frame( kW, kH, rows( { 6000.0 - kBlack } ) );
+        std::copy( px.begin(), px.end(), buf );
+        return true;
+    };
+    ReceiptSettings byHeader;
+    dualisopixels::resolveReceiptDualIso( &byHeader, &video.video, reader );
+    ASSERT_EQ( 1, reads );
+    ReceiptSettings measured;
+    measured.setRawLevelsSource( rawlevels::SourceAuto );
+    measured.setRawBlack( kBlack * 10 );
+    measured.setRawWhite( 6000 );
+    reads = 0;
+    dualisopixels::resolveReceiptDualIso( &measured, &video.video, reader );
+    ASSERT_EQ( 5, reads );
+}
+
+TEST(DualIsoPixelDecision, ADefaultReceiptIsATemplate)
+{
+    // a mode found on the clip the template came from does not go to the next clip
+    ReceiptSettings found;
+    FakeClip clip;
+    clip.letters = "yyyyy";
+    FakeVideo video( 5 );
+    resolve( &found, video, clip );
+    ASSERT_EQ( 2, found.dualIsoPixelCheck() );
+    dualisopixels::clearForDefaultReceipt( &found );
+    ReceiptSettings fresh;
+    ASSERT_EQ( 0, found.dualIsoPixelCheck() );
+    ASSERT_EQ( fresh.dualIso(), found.dualIso() );
+    ASSERT_EQ( fresh.dualIsoForced(), found.dualIsoForced() );
+    ASSERT_EQ( fresh.dualIsoEvCorrection(), found.dualIsoEvCorrection() );
+    ASSERT_EQ( fresh.dualIsoBlackDelta(), found.dualIsoBlackDelta() );
+    // a mode the user saved in the template stays, and only the check is cleared
+    ReceiptSettings chosen;
+    chosen.setDualIso( 2 );
+    chosen.setDualIsoPixelCheck( 1 );
+    dualisopixels::clearForDefaultReceipt( &chosen );
+    ASSERT_EQ( 2, chosen.dualIso() );
+    ASSERT_EQ( 0, chosen.dualIsoPixelCheck() );
+}
+
+TEST(DualIsoPixelDecision, TheReceiptTag)
+{
+    const auto read = []( const QByteArray &element )
+    {
+        ReceiptSettings receipt;
+        receipt.setDualIsoPixelCheck( 55 );
+        QXmlStreamReader xml( element );
+        xml.readNextStartElement();
+        if( !dualisopixels::readReceiptXmlElement( &xml, &receipt ) ) return -1;
+        return receipt.dualIsoPixelCheck();
+    };
+    for( int value = 0; value <= 2; ++value )
+    {
+        ReceiptSettings receipt;
+        receipt.setDualIsoPixelCheck( value );
+        QByteArray bytes;
+        QXmlStreamWriter writer( &bytes );
+        dualisopixels::writeReceiptXml( &writer, &receipt );
+        ASSERT_EQ( value, read( bytes ) );
+    }
+    // nothing a writer writes: left alone as decided
+    for( const char *text : { "", " 0", "3", "-1", "bad", "0x0", "99999999999" } )
+        ASSERT_EQ( 1, read( QByteArray( "<dualIsoPixelCheck>" ) + text + "</dualIsoPixelCheck>" ) );
+    // another element, and one of an extension
+    ASSERT_EQ( -1, read( "<dualIso>0</dualIso>" ) );
+    ASSERT_EQ( -1, read( "<x:dualIsoPixelCheck xmlns:x=\"urn:x\">0</x:dualIsoPixelCheck>" ) );
+}

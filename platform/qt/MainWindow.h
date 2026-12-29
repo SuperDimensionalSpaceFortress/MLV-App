@@ -2947,6 +2947,8 @@ private:
     // RAW-LEVELS-AUTO-DETECT-1: thin GUI shims over src/batch/RawLevelsValidator
     rawlevels::Policy rawLevelsImportPolicy( bool forceRemeasure );
     void resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure );
+    void resolveDualIsoPixelsForReceipt( ReceiptSettings *receipt );   // AUTO-DISO-PIXEL-RESCUE-1
+    void markDualIsoDecidedByUser( void );
     void markActiveRawLevelsSource( int source );
     ReceiptSettings *rawLevelsActionOwner( void );
     void markRawLevelsSourceForAction( int source, ReceiptSettings *owner, unsigned long long generation );

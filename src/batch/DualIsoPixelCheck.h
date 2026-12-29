@@ -1,0 +1,89 @@
+#ifndef DUALISOPIXELCHECK_H
+#define DUALISOPIXELCHECK_H
+
+/* AUTO-DISO-PIXEL-RESCUE-1: some clips hold Dual ISO rows although the header has no Dual ISO block, or says mode 0. This
+ * is the ONE decision per clip, made when the receipt is applied: a found clip gets the forced Dual ISO mode in its
+ * RECEIPT (the state "Force On" gives), so the renderer, the caches, the exports and Look Assist all read the same mode.
+ *
+ * Shared by the GUI (MainWindow::setSliders), batch (ReceiptApplier::applyToMlv) and the session thumbnails. The user's
+ * own choice wins: the receipt field dualIsoPixelCheck says whether the clip was asked, and it is asked once. */
+
+#include <vector>
+
+#include <QString>
+
+#include "RawLevelsValidator.h"
+#include "../mlv/llrawproc/dualiso_detect.h"
+
+class ReceiptSettings;
+
+namespace dualisopixels
+{
+
+/* The receipt field dualIsoPixelCheck. */
+enum Check
+{
+    NotAsked = 0,
+    Decided = 1,   /* asked and not found, or the user or a receipt decided */
+    Found = 2
+};
+
+/* A clip is found on this many YES frames and no NO frame. Three of the five sampled frames, so a short passage that looks
+ * like Dual ISO does not decide. */
+constexpr int kFramesForFound = 3;
+/* Clips of 2 to 4 frames: every frame says YES, and there are at least this many. */
+constexpr int kFramesForFoundShort = 2;
+
+enum class Decision
+{
+    Incomplete = 0,   /* a read failed or the budget ran out: ask again on the next open */
+    NotFound = 1,
+    Found = 2
+};
+
+struct Result
+{
+    Decision decision = Decision::Incomplete;
+    int framesRequested = 0;
+    std::vector<llrpDualIsoPixelAnswer_t> answers;   /* one per frame read, in the order read */
+    QString reason;                                  /* why it is incomplete: "read", "budget" or "error" */
+    double ms = 0.0;
+};
+
+/* The pure core: no clip, no receipt. Reads rawlevels::sampleFrames of the clip inside rawlevels::kBudgetMs and stops at the
+ * first NO, so an ordinary clip normally costs one frame read. input.headerBlack / headerWhite are the levels to judge by. */
+Result checkFrames( const rawlevels::Input &input, const rawlevels::FrameReader &reader,
+                    const rawlevels::Clock &clock = rawlevels::Clock() );
+
+struct Resolution
+{
+    bool asked = false;   /* false: nothing was read and nothing changed */
+    int checkBefore = 0;
+    int checkAfter = 0;
+    Result result;        /* valid when asked */
+};
+
+/* MLVAPP_NO_DUAL_ISO_PIXEL_CHECK=1: no clip is asked and the field stays as it is ("0" and unset mean off, as for
+ * MLVAPP_NO_RAW_LEVELS_VALIDATE). */
+bool disabledByEnvironment();
+
+/* Asks the clip only when the field is NotAsked, the receipt's Dual ISO is off, raw fixes are on and the header does not
+ * already make the clip Dual ISO. Call it right after the RAW levels step and before dualIsoForced is resolved.
+ *   found      -> dualIso 1, dualIsoForced DISO_FORCED, not auto corrected, pattern 0, EV 1, black delta -1, field Found
+ *   not found  -> field Decided, nothing else
+ *   incomplete -> nothing (also for a Fast Open preview, which has one frame)
+ * No row pattern is stored: some clips move it by one row per frame, and llrawproc finds it for every frame. */
+Resolution resolveReceiptDualIso( ReceiptSettings *receipt, mlvObject_t *mlvObject,
+                                  const rawlevels::FrameReader &reader = rawlevels::FrameReader(),
+                                  const rawlevels::Clock &clock = rawlevels::Clock() );
+
+/* A DEFAULT receipt is a template: the check goes back to NotAsked, and a mode that was FOUND on the clip the template was
+ * saved from goes back to a new receipt's, so the next clip is asked for itself. */
+void clearForDefaultReceipt( ReceiptSettings *receipt );
+
+/* The one log line's fields, for the GUI log and the batch log. */
+QString formatFields( const Resolution &resolution );
+
+}
+
+#endif // DUALISOPIXELCHECK_H

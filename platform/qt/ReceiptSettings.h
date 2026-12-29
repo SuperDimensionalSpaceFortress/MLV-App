@@ -166,6 +166,7 @@ public:
     void setDualIsoPattern( int value )       {m_dualIsoPattern = value;}
     void setDualIsoEvCorrection( int value )  {m_dualIsoEvCorrection = value;}
     void setDualIsoBlackDelta( int value )    {m_dualIsoBlackDelta = value;}
+    void setDualIsoPixelCheck( int value )    {m_dualIsoPixelCheck = value;}
     void setDualIsoInterpolation( int mode )  {m_dualIsoInt = mode;}
     void setDualIsoAliasMap( int on )         {m_dualIsoAliasMap = on;}
     void setDualIsoFrBlending( int on )       {m_dualIsoFrBlending = on;}
@@ -267,6 +268,7 @@ public:
     int dualIsoPattern( void )    {return m_dualIsoPattern;}
     int dualIsoEvCorrection( void )    {return m_dualIsoEvCorrection;}
     int dualIsoBlackDelta( void )    {return m_dualIsoBlackDelta;}
+    int dualIsoPixelCheck( void )    {return m_dualIsoPixelCheck;}
     int dualIsoInterpolation( void ){return m_dualIsoInt;}
     int dualIsoAliasMap( void ){return m_dualIsoAliasMap;}
     int dualIsoFrBlending( void ){return m_dualIsoFrBlending;}
@@ -416,6 +418,7 @@ private:
     int m_dualIsoPattern;
     int m_dualIsoEvCorrection;
     int m_dualIsoBlackDelta;
+    int m_dualIsoPixelCheck; // dualisopixels::Check: 0 = not asked, 1 = asked, or the user or a receipt decided, 2 = found
     int m_dualIsoInt;       // DualIsoInterpolation method, 0 - amaze-edge, 1 - mean23
     int m_dualIsoAliasMap;  // flag for Alias Map switchin on/off
     int m_dualIsoFrBlending;// flag for Fullres Blending switching on/off

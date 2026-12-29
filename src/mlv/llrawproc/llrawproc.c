@@ -29,7 +29,6 @@
 #endif
 
 #include "llrawproc.h"
-#include "dualiso_detect.h"
 #include "pixelproc.h"
 #include "stripes.h"
 #include "patternnoise.h"
@@ -7364,51 +7363,6 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
      * (1 = full, 2 = preview) enter the block. Another value (a receipt can carry any integer, ReceiptApplier.cpp
      * forwards it) ran neither branch below but was range-scaled and reported as an attempt; it now runs as dual_iso=0
      * and the run stays NOT_ATTEMPTED with a zero dual-ISO time. */
-    /* AUTO-DISO-PIXEL-RESCUE-1: Catch clips whose header omitted DISO or set dualMode=0
-     * despite real period-4 Dual-ISO row interlacing in the raw sensor pixels.
-     * Mutates only thread-local state here (race-free) and never triggers on normal scenes,
-     * gradients, dark noise, or non-uniform textures (ratio >= 1.50 && consistency >= 0.78). */
-    if (!diso_validity && raw_image_buff != NULL && x_res >= 32 && y_res >= 32)
-    {
-        double auto_diso_ratio = 1.0;
-        double auto_diso_cons = 0.0;
-        if (llrpDetectPeriod4DualIsoInterlacing(raw_image_buff, (int)x_res, (int)y_res,
-                                                raw_info.black_level, raw_info.white_level,
-                                                &auto_diso_ratio, &auto_diso_cons))
-        {
-            const int has_diso_stops = (video->DISO.blockType[0] && video->DISO.isoValue != 0);
-            diso_validity = has_diso_stops ? DISO_VALID : DISO_FORCED;
-            dual_iso_mode = (dual_iso_mode == 1 || dual_iso_mode == 2) ? dual_iso_mode : 1;
-            int iso1 = (int)video->EXPO.isoValue;
-            if (iso1 < 100) iso1 = 100;
-            int iso2 = iso1;
-            if (has_diso_stops)
-            {
-                int raw_iso2 = (int)video->DISO.isoValue;
-                if (raw_iso2 < 0)
-                {
-                    if (raw_iso2 < -6) iso2 = (int)(iso1 / pow(2.0, (double)(ABS(raw_iso2) - 6)));
-                    else iso2 = (int)(iso1 * pow(2.0, (double)ABS(7 + raw_iso2)));
-                    iso2 = COERCE(iso2, 100, 3200);
-                }
-                else if (raw_iso2 > 0 && raw_iso2 < 100)
-                {
-                    iso2 = (int)(iso1 * pow(2.0, (double)raw_iso2));
-                    if (iso2 > 12800) iso2 = 12800;
-                }
-                else if (raw_iso2 >= 100)
-                {
-                    iso2 = raw_iso2;
-                }
-            }
-            diso1 = iso1;
-            diso2 = iso2;
-            fprintf(stderr, "[AUTO-DISO] rescued %s Dual-ISO ratio=%.2f consistency=%.2f iso=%d/%d mode=%d\n",
-                    has_diso_stops ? "dualMode=0" : "unlabeled",
-                    auto_diso_ratio, auto_diso_cons, diso1, diso2, dual_iso_mode);
-        }
-    }
-
     if (diso_validity && (dual_iso_mode == 1 || dual_iso_mode == 2))
     {
         /* Attempted: every early return below reports NOT_APPLIED. */

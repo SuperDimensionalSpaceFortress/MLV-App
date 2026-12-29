@@ -10,6 +10,7 @@
 #include "ReceiptApplier.h"
 #include "ReceiptSafety.h"
 #include "RawLevelsValidator.h"
+#include "DualIsoPixelCheck.h"
 #include "ReceiptGradeApplier.h"
 #include "DebayerAdvisorClip.h"
 #include "WorkerThreadCount.h"
@@ -2301,6 +2302,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
             /* RAW-LEVELS-AUTO-DETECT-1 r2 (adversary a054d98f A9): a default receipt never carries clip-local RAW levels
              * or another clip's provenance (the GUI's resetReceiptWithDefault drops them the same way). */
             rawlevels::clearClipLocalRawLevels( &receipt );
+            dualisopixels::clearForDefaultReceipt( &receipt );   /* AUTO-DISO-PIXEL-RESCUE-1: each clip is asked */
             BatchLogger::out(QStringLiteral("[BATCH] RECEIPT source=default path=%1\n").arg(defaultPath));
             ReceiptLoader::printCdngSettings(&receipt);
         }
@@ -2327,6 +2329,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                 {
                     knowReceiptStrings( &receipt, defaultPath ); /* F5 */
                     rawlevels::clearClipLocalRawLevels( &receipt ); /* r2 A9: as the --default-receipt route above */
+                    dualisopixels::clearForDefaultReceipt( &receipt );
                     BatchLogger::out(QStringLiteral("[BATCH] RECEIPT source=auto-default path=%1\n").arg(defaultPath));
                     ReceiptLoader::printCdngSettings(&receipt);
                 }

@@ -338,6 +338,7 @@ SOURCES += \
     ../../src/batch/ReceiptLoader.cpp \
     ../../src/batch/ReceiptApplier.cpp \
     ../../src/batch/RawLevelsValidator.cpp \
+    ../../src/batch/DualIsoPixelCheck.cpp \
     ../../src/batch/ReceiptGradeApplier.cpp \
     ../../src/batch/LookAssistAnalysis.cpp \
     ../../src/batch/DebayerAdvisor.cpp \
@@ -642,6 +643,9 @@ HEADERS += MainWindow.h \
     ../../src/batch/ReceiptApplier.h \
     ../../src/batch/RawLevelsValidator.h \
     ../../src/batch/RawLevelsReceiptXml.h \
+    ../../src/batch/DualIsoPixelCheck.h \
+    ../../src/batch/DualIsoPixelCheckXml.h \
+    ../../src/mlv/llrawproc/dualiso_detect.h \
     ../../src/batch/ReceiptGradeApplier.h \
     ../../src/batch/ReceiptGradeMapping.h \
     BatchJobStore.h \

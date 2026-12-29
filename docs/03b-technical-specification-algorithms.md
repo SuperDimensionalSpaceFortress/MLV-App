@@ -1702,6 +1702,7 @@ chain).
 | `dualIsoFrBlending` | int | full-resolution blending mode | preproc |
 | `dualIsoInterpolation` | int | row interpolation algorithm | preproc |
 | `dualIsoPattern` | int | sensor row pattern | preproc |
+| `dualIsoPixelCheck` | int | Dual ISO rows without a Dual ISO header: 0 = clip not asked, 1 = asked, or the user or a receipt decided (also when the tag is absent), 2 = found | preproc |
 | `dualIsoWhite` | uint | dual-ISO white ceiling | preproc |
 | `exposure` | int | exposure stops * scale | 2 |
 | `exrMode` | bool | EXR-mode skips chroma desat in WB stage | 3,8 |

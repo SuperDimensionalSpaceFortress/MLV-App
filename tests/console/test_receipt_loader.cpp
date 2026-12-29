@@ -858,6 +858,7 @@ static QString full_receipt_summary(ReceiptSettings & r)
     QString s;
     RECEIPT_FIELD(camMatrixUsed); RECEIPT_FIELD(dualIsoForced); RECEIPT_FIELD(dualIsoAutoCorrected);
     RECEIPT_FIELD(dualIsoPattern); RECEIPT_FIELD(dualIsoEvCorrection); RECEIPT_FIELD(dualIsoBlackDelta);
+    RECEIPT_FIELD(dualIsoPixelCheck);
     RECEIPT_FIELD(exposure); RECEIPT_FIELD(contrast); RECEIPT_FIELD(pivot); RECEIPT_FIELD(temperature);
     RECEIPT_FIELD(tint); RECEIPT_FIELD(clarity); RECEIPT_FIELD(vibrance); RECEIPT_FIELD(saturation); RECEIPT_FIELD(ls);
     RECEIPT_FIELD(lr); RECEIPT_FIELD(ds); RECEIPT_FIELD(dr); RECEIPT_FIELD(lightening); RECEIPT_FIELD(shadows);
