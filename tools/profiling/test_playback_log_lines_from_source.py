@@ -65,6 +65,19 @@ def event(name, which=0, **values):
     return PREFIX + "interaction_trace event=" + name + " " + fill(events(name)[which], values)
 
 
+# What the app adds to both of its play.triggered.end lines when a keyframed look is active.
+REPLAY = joined(re.search(r"const auto replayEvidence = .*?return " + LITERAL, MAIN, re.S)[1])
+
+
+def with_fields(line, **values):
+    """The line with these values in the fields the app prints there. A field is never added: a missing or doubled one fails here."""
+    for name, value in values.items():
+        line, found = re.subn(rf" {name}=\S*", f" {name}={value}", line)
+        if found != 1:
+            raise AssertionError(f"expected one field {name}, found {found}")
+    return line
+
+
 def run(rows=9, pipeline="cpu", observations=None, unpaced=True, handed=None, failed=()):
     """A whole measured session, in the order finishPlaybackSmokeTelemetry() and the swap summary write it. Frame i is counted
     at 100 + 41 i ms on the Play clock and handed over then too, unless handed holds the hand-over times in microseconds. failed holds
@@ -595,7 +608,7 @@ class PreparationLinesOfTheCurrentSource(unittest.TestCase):
             smoke("start", scale_request=1, **cut),
             event("play.toggled.end", **cut),
             event("play.triggered.begin", **cut),
-            event("play.triggered.end", which=-1, **cut),
+            event("play.triggered.end", which=-1, **cut) + fill(REPLAY, {}),
             smoke("measured_session", id=1),
             smoke("summary", reason="play-stop", start_position=0, presented_frames=9, gui_fps_status_text="Playback: 23 fps",
                   run_nonce=NONCE),
@@ -639,8 +652,7 @@ class PreparationLinesOfTheCurrentSource(unittest.TestCase):
             self.verify([lines[0], lines[8], *lines[1:8], *lines[9:]])
 
     def test_a_log_without_the_grade_binding_never_earns_a_measured_grade(self):
-        # A build that prints no binding (PR 1089 adds it) proves order and cut only. Its fields are removed here so this
-        # keeps testing the unbound log after they land.
+        # A build from before PR 1089 prints no binding and proves order and cut only. Its fields are removed here.
         unbound = [re.sub(rf" (?:{'|'.join(self.BOUND)})=\S*", "", line) for line in self.lines()]
         self.assertEqual(self.verify(unbound)["keyframes"], 2)
         for options in (dict(require_measured=True), dict(require_play_scale=True)):
@@ -660,15 +672,49 @@ class TheReadersTakeTheLinesAsTheAppFramesThem(unittest.TestCase):
     BREAKS = LOG_FIELD[LOG_FIELD.index("inline bool breaksField( uint u )"):LOG_FIELD.index("// A value written as one field")]
 
     def bound(self):
-        """The preparation lines with the grade binding, which PR 1089 adds to the app."""
+        """The preparation lines with a grade binding that holds. PR 1089 brought its fields into the app's own formats."""
         digest = hashlib.sha256(b"0:120:6100:4;936:140:6200:5").hexdigest()
-        more = {"sample_start ": f" raw_fixes_enabled=1 inputs_sha256={'1' * 64}",
-                "sample_complete ": f" measured=1 open_generation=7 curve_sha256={digest} binding_sha256={'3' * 64}",
-                "play.triggered.end ": " open_generation=7 play_raw=1 play_iso=1 play_interp=1 play_alias=0 play_fullres=1 play_force_mean=0 "
-                                       f"play_disable_alias=0 play_scale=1 binding_sha256={'3' * 64}"}
-        lines = [line + "".join(text for name, text in more.items() if name in line)
-                 for line in PreparationLinesOfTheCurrentSource().lines()]
-        return [re.sub(r"curve_sha256=2{64}", "curve_sha256=" + digest, line) for line in lines]
+        bind = dict(open_generation=7, binding_sha256="3" * 64)
+        values = {"sample_start ": dict(raw_fixes_enabled=1, inputs_sha256="1" * 64), "dynamic.sampler ": dict(curve_sha256=digest),
+                  "sample_complete ": dict(measured=1, curve_sha256=digest, inputs_sha256="1" * 64, **bind),
+                  "play.triggered.end ": dict(play_raw=1, play_iso=1, play_interp=1, play_fullres=1, play_scale=1, **bind)}
+        lines = []
+        for line in PreparationLinesOfTheCurrentSource().lines():
+            for name, fields in values.items():
+                if name in line:
+                    line = with_fields(line, **fields)
+            lines.append(line)
+        return lines
+
+    # The fields of PR 1089: those the reader needs, and those it does not look at.
+    GRADE_FIELDS = {
+        "sample_start ": ("raw_fixes_enabled inputs_sha256", "dual_iso_mode dual_iso_interp dual_iso_alias_map dual_iso_fullres"),
+        "sample_complete ": ("curve_sha256 measured binding_sha256 open_generation", "inputs_sha256 raw_black raw_white chroma_smooth"),
+        "play.triggered.end ": ("binding_sha256 open_generation play_raw play_iso play_interp play_alias play_fullres play_force_mean "
+                                "play_disable_alias play_scale", "play_raw_black play_raw_white play_chroma")}
+
+    def test_every_field_of_the_grade_binding_is_printed_once_and_the_needed_ones_are_needed(self):
+        lines, strict = self.bound(), dict(require_play_scale=True)
+        expected = self.prepared(lines, **strict)
+        self.assertEqual(expected["runtime"], dict(raw=1, iso=1, interp=1, alias=0, fullres=1, force_mean=0, disable_alias=0, scale=1))
+        self.assertEqual((expected["inputs_sha256"], expected["binding_sha256"]), ("1" * 64, "3" * 64))
+        # Both lines that end a trigger carry the replay fields, with audio and without.
+        self.assertEqual(MAIN.count(" + replayEvidence() );"), len(events("play.triggered.end")))
+        for record, (needed, unread) in self.GRADE_FIELDS.items():
+            at = next(i for i, line in enumerate(lines) if record in line)
+            for name in (needed + " " + unread).split():
+                with self.subTest(record=record, name=name):
+                    self.assertEqual(lines[at].count(f" {name}="), 1)
+                    without = [*lines[:at], re.sub(rf" {name}=\S*", "", lines[at]), *lines[at + 1:]]
+                    if name in needed.split():
+                        with self.assertRaises(ValueError):
+                            self.prepared(without, **strict)
+                    else:
+                        self.assertEqual(self.prepared(without, **strict), expected)
+                    # The reader keeps refusing a doubled key, whichever value comes second.
+                    doubled = [*lines[:at], lines[at] + f" {name}=1", *lines[at + 1:]]
+                    with self.assertRaisesRegex(ValueError, "invalid or duplicate field"):
+                        self.prepared(doubled, **strict)
 
     def prepared(self, lines, **options):
         return PreparationLinesOfTheCurrentSource().verify(lines, **options)
