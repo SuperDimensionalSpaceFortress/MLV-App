@@ -102,6 +102,13 @@ struct LookAssistPreset
     int pivot = 75;
     int shadows = 0;
     int highlights = 0;
+    // The ETTR sky recovery laid over the two sliders above (false for every other frame): its targets, and what the sliders
+    // held without it. lookAssistApplyFlavorDeltas reads them, so a flavor laid over later does not undo the recovery.
+    bool ettrSkyRecovery = false;
+    int ettrSkyTargetShadows = 0;
+    int ettrSkyTargetHighlights = 0;
+    int shadowsWithoutEttrSky = 0;
+    int highlightsWithoutEttrSky = 0;
     int vibrance = 0;
     int temperatureDelta = 0;
     int tintDelta = 0;
@@ -286,7 +293,8 @@ struct LookAssistEttrSkyRecovery
 };
 
 /* The recovery of such a frame, stronger the darker its mid-tones are; applied = false for every other frame.
- * presetForLookAssistScene uses each target only where the scene's own preset does not already pull harder. */
+ * presetForLookAssistScene lays it after the flavor and uses each target only where the preset does not already pull harder:
+ * it never lowers shadows and never raises highlights. In BrightSun it uses min( targetShadows, 6 ), that scene's own cap. */
 LookAssistEttrSkyRecovery lookAssistComputeEttrSkyRecovery( LookAssistScene scene,
                                                             const LookAssistStats &stats,
                                                             const LookAssistStats *displayStats = nullptr,
@@ -889,6 +897,7 @@ LookAssistFlavorDeltas lookAssistFlavorDeltasForScene( LookAssistScene scene, Lo
  * are NEVER touched, and Classic is a no-op. presetForLookAssistScene ends in this very function, so a caller that
  * must measure pictures on the Classic preset first (the GUI's white-balance walk renders the picture, so the walk
  * must not see the grade) and lay the flavor over afterwards gets exactly the preset the one call would have made.
+ * That holds with an ETTR sky recovery too: the row is added to the sliders without it, then the recovery is laid again.
  * Each flavor lays its own row, lookAssistFlavorDeltasForScene (Vision50d's includes lookAssistVision50dVibranceDelta()),
  * before the clamp; the colour grades of Film, Vision50d and Alexa are the gradation curves below. */
 void lookAssistApplyFlavorDeltas( LookAssistPreset *preset, LookAssistScene scene, LookAssistFlavor flavor );

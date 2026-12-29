@@ -4514,9 +4514,27 @@ QString lookAssistSelectorValueForReceipt( const QString &receiptValue, LookAssi
     return lookAssistFlavorName( resolved.flavor );
 }
 
+// The one place that lays the ETTR sky recovery over the two sliders. It only lifts shadows and only lowers highlights; what
+// the sliders held before is kept for a flavor that is laid over later.
+static void lookAssistLayEttrSkyRecovery( LookAssistPreset *preset )
+{
+    if( !preset->ettrSkyRecovery ) return;
+    preset->shadowsWithoutEttrSky = preset->shadows;
+    preset->highlightsWithoutEttrSky = preset->highlights;
+    preset->shadows = qMax( preset->shadows, preset->ettrSkyTargetShadows );
+    preset->highlights = qMin( preset->highlights, preset->ettrSkyTargetHighlights );
+}
+
 void lookAssistApplyFlavorDeltas( LookAssistPreset *preset, LookAssistScene scene, LookAssistFlavor flavor )
 {
     if( !preset || flavor == LookAssistFlavor::Classic ) return;
+    // A finished Classic preset (the window's sync path, the manual-lens daylight preset) already holds the recovery. The row
+    // goes onto the sliders without it, and the recovery is laid again at the end.
+    if( preset->ettrSkyRecovery )
+    {
+        preset->shadows = preset->shadowsWithoutEttrSky;
+        preset->highlights = preset->highlightsWithoutEttrSky;
+    }
     // Exposure is deliberately absent: the white-balance refinement renders the picture at the preset's exposure,
     // and the scene limits (Night >= 0, BrightSun <= 0) are Classic's own, already applied. Re-clamping here once
     // turned a BrightSun exposure of 114 into 0.
@@ -4533,6 +4551,7 @@ void lookAssistApplyFlavorDeltas( LookAssistPreset *preset, LookAssistScene scen
     preset->shadows = qBound( -100, preset->shadows, 100 );
     preset->highlights = qBound( -100, preset->highlights, 100 );
     preset->vibrance = qBound( -100, preset->vibrance, 100 );
+    lookAssistLayEttrSkyRecovery( preset );
 }
 
 // The Film grade: the ONE strength table, one row per scene in LookAssistScene order (docs/look-assist-flavors.md,
@@ -5287,17 +5306,16 @@ LookAssistPreset presetForLookAssistScene( LookAssistScene scene,
     // balance deltas above are left exactly as the analysis made them.
     lookAssistApplyFlavorDeltas( &preset, scene, flavor );
 
-    // After every adjustment above (including flavor deltas), so recovery sets a slider only where the scene's own
-    // preset and flavor do not already pull harder, and nothing is added on top of its range.
+    // After every adjustment above, the flavor included: the recovery moves a slider only where the preset does not already
+    // pull harder, so it never lowers shadows and never raises highlights. BrightSun caps the shadow TARGET at 6, its own
+    // limit above, not the slider: shadows that a flavor lifted past 6 stay where the flavor put them.
     const LookAssistEttrSkyRecovery ettrSkyRecovery = lookAssistComputeEttrSkyRecovery(
         scene, stats, displayStats, floorLiftedNightThumbnail, flatNoiseFloorThumbnail, highKeyScene );
-    if( ettrSkyRecovery.applied )
-    {
-        preset.highlights = qMin( preset.highlights, ettrSkyRecovery.targetHighlights );
-        preset.shadows = qMax( preset.shadows, ettrSkyRecovery.targetShadows );
-        if( scene == LookAssistScene::BrightSun )
-            preset.shadows = qMin( preset.shadows, 6 );
-    }
+    preset.ettrSkyRecovery = ettrSkyRecovery.applied;
+    preset.ettrSkyTargetHighlights = ettrSkyRecovery.targetHighlights;
+    preset.ettrSkyTargetShadows = scene == LookAssistScene::BrightSun ? qMin( ettrSkyRecovery.targetShadows, 6 )
+                                                                      : ettrSkyRecovery.targetShadows;
+    lookAssistLayEttrSkyRecovery( &preset );
 
     preset.contrast = qBound( -100, preset.contrast, 100 );
     preset.pivot = qBound( 0, preset.pivot, 100 );
