@@ -1465,7 +1465,8 @@ def _gone_within(pid: int, seconds: float, born: str = "") -> bool:
                 if (kernel.GetProcessTimes(handle, *(ctypes.byref(each) for each in times))
                         and str(times[0].dwHighDateTime << 32 | times[0].dwLowDateTime) != born):
                     return time.monotonic() <= deadline
-            return kernel.WaitForSingleObject(handle, int(seconds * 1000)) == 0 and time.monotonic() <= deadline
+            left = max(0, deadline - time.monotonic())   # the identity check spent from the same limit
+            return kernel.WaitForSingleObject(handle, int(left * 1000)) == 0 and time.monotonic() <= deadline
         finally:
             kernel.CloseHandle(handle)
     while True:
@@ -1727,11 +1728,18 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         source = GATE.read_text(encoding="utf-8")
         needle = "function Get-GuiSmokeLoopVerdict {"
         self.assertEqual(source.count(needle), 1)
-        blocker = (f"[Threading.Thread]::Sleep({_OWN_END_S * 1000}); "
+        blocker = ("[IO.File]::WriteAllText(\"$PSCommandPath.began\", ''); "
+                   f"[Threading.Thread]::Sleep({_OWN_END_S * 1000}); "
                    "[IO.File]::WriteAllText(\"$PSCommandPath.ran-out\", '')\n")
         mutated = self.tmp_gate(source.replace(needle, blocker + needle, 1))
-        with self.assertRaises(subprocess.TimeoutExpired):
-            _loop_verdicts([dict(line=_summary_line(), window=24)], mutated, row_timeout=5)
+        # A row cut before it reached its blocker shows nothing. A slow machine that had not is given the longer limits
+        # in turn, up to the most a row may have.
+        for limit in (5, 30, _ROW_LIMIT_S):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _loop_verdicts([dict(line=_summary_line(), window=24)], mutated, row_timeout=limit)
+            if Path(f"{mutated}.began").is_file():
+                break
+        self.assertTrue(Path(f"{mutated}.began").is_file(), "no row reached its blocker within its limit")
         # The row was cut before its blocker ended by itself. No number of seconds is asked: starting a process, its job
         # and its tree stop have no limit here, so an elapsed bound would charge them to the row (sol r10 2).
         self.assertFalse(Path(f"{mutated}.ran-out").exists(), "the blocked row ran to its own end")
@@ -1741,11 +1749,16 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         # kept them open for as long as it lived, so no row of the table was reported before then.
         tmp = tempfile.TemporaryDirectory(prefix="gate-holder-")
         self.addCleanup(tmp.cleanup)
-        record = Path(tmp.name) / "child.pid"
-        self.addCleanup(_let_go, record)
-        holder = _child_row(record, _OWN_END_S, "; $p.WaitForExit()")
-        # The healthy row beside it has a limit of its own: how long pwsh takes to start is not what this row is about.
-        rows = _each_row([lambda: _pwsh(holder, timeout=10), lambda: _pwsh("1", timeout=_ROW_LIMIT_S)])
+        # A row cut before it started its child shows nothing, so a slow machine is given the longer limits in turn.
+        for attempt, limit in enumerate((10, 30, _ROW_LIMIT_S), start=1):
+            record = Path(tmp.name) / f"attempt-{attempt}.pid"
+            self.addCleanup(_let_go, record)
+            holder = _child_row(record, _OWN_END_S, "; $p.WaitForExit()")
+            # The healthy row beside it has a limit of its own: how long pwsh takes to start is not what this row is about.
+            rows = _each_row([lambda: _pwsh(holder, timeout=limit), lambda: _pwsh("1", timeout=_ROW_LIMIT_S)])
+            if record.is_file():
+                break
+        self.assertTrue(record.is_file(), "no row started its child within its limit")
         # The report came before the child ran out its own time. No number of seconds is asked: the OS calls that start
         # and end a process have no limit here (sol r10 2).
         self.assertFalse(record.with_suffix(".ran-out").exists(), "the report waited for the child to end by itself")
@@ -1876,10 +1889,11 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         # limits in turn, up to the most a row may have; only a run with both children started is judged.
         for attempt, limit in enumerate((15, 60, _ROW_LIMIT_S), start=1):
             rows = {}
-            for name, tail in (("the row waits for its child", "; Start-Sleep -Seconds 120"), ("the row has exited", "")):
+            for name, tail in (("the row waits for its child", f"; Start-Sleep -Seconds {_OWN_END_S}"),
+                               ("the row has exited", "")):
                 pidfile = Path(tmp.name) / f"attempt-{attempt}-{len(rows)}.pid"
                 self.addCleanup(_let_go, pidfile)   # whatever this test finds, its children do not outlive it
-                rows[name] = (pidfile, _child_row(pidfile, 120, tail))
+                rows[name] = (pidfile, _child_row(pidfile, _OWN_END_S, tail))
             settled = _pwsh_each([script for _pidfile, script in rows.values()], timeout=limit)
             if all(pidfile.is_file() and pidfile.read_text(encoding="utf-8") for pidfile, _script in rows.values()):
                 break
@@ -1892,6 +1906,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                 else:
                     self.assertNotIn("NOT ended", str(error))
                 self.assertTrue(_gone_within(pid, 30, _born_record(pidfile)), f"the row's child {pid} outlived the row")
+                self.assertFalse(pidfile.with_suffix(".ran-out").exists(), f"the row's child {pid} ended by itself")
 
     @requires_windows
     def test_the_tree_fixture_holds_when_windows_refuses_a_job(self) -> None:
@@ -1923,7 +1938,7 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                 ended.append(int(record.read_text(encoding="utf-8")))
 
         def only_the_waiting_row_asks(proc):
-            return ask(proc) if "Start-Sleep -Seconds 120" in proc.args[-1] else None
+            return ask(proc) if f"Start-Sleep -Seconds {_OWN_END_S}" in proc.args[-1] else None
 
         result = unittest.TestResult()
         with mock.patch.object(doctrine_outbox, "_WinJob", refused), mock.patch(f"{__name__}._let_go", watched_end), \
@@ -2313,12 +2328,20 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         # its child ran out its own time does.
         now, wrong = [0.0], []
         for control in (0, 9.999, 10, 10.001, 10.1, 30, 45, 119.999, 120, 120.001):
-            for settles, ran_out in itertools.product((10, 45, 50, 50.001, 51, 56, 61, 200, 299), (False, True)):
+            # adversary A2 on 38934d5d: a row cut before it started its child shows nothing. `starts` is the first
+            # attempt whose row gets that far; None is never.
+            for settles, ran_out, starts in itertools.product((10, 50.001, 56, 299), (False, True), (1, 2, 3, None)):
+                attempts = []
+
                 def stand_in(script: str, *, timeout: float) -> subprocess.CompletedProcess:
                     if script != "1":
+                        attempts.append(timeout)
                         now[0] += settles
-                        if ran_out:
-                            Path(_record_of(script)).with_suffix(".ran-out").write_text("", encoding="utf-8")
+                        if starts is not None and len(attempts) >= starts:
+                            record = Path(_record_of(script))
+                            record.write_text("1", encoding="utf-8")
+                            if ran_out:
+                                record.with_suffix(".ran-out").write_text("", encoding="utf-8")
                         raise subprocess.TimeoutExpired("pwsh", timeout)
                     now[0] = max(now[0], min(control, timeout))
                     if control > timeout:
@@ -2330,8 +2353,8 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                 with mock.patch(f"{__name__}._pwsh", stand_in), mock.patch(f"{__name__}._ROW_WORKERS", 1), \
                         mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: now[0])):
                     type(self)("test_a_timed_out_row_is_not_held_open_by_a_child_it_started").run(result)
-                if result.wasSuccessful() != (not ran_out and control <= _ROW_LIMIT_S):
-                    wrong.append((control, settles, ran_out, result.wasSuccessful()))
+                if result.wasSuccessful() != (starts is not None and not ran_out and control <= _ROW_LIMIT_S):
+                    wrong.append((control, settles, ran_out, starts, result.wasSuccessful()))
         self.assertEqual(wrong[:3], [])
 
     def test_only_the_children_of_one_attempt_are_judged(self) -> None:
@@ -2434,11 +2457,17 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
             gates.append(make(case, text))
             return gates[-1]
 
-        for settles, ran_out in itertools.product((5, 15, 40, 45, 45.001, 51, 56, 60, 200, 299), (False, True)):
+        # adversary A2 on 38934d5d: `starts` is the first attempt whose row reaches its blocker before its limit.
+        for settles, ran_out, starts in itertools.product((5, 45.001, 51, 60, 299), (False, True), (1, 2, 3, None)):
+            attempts = []
+
             def stand_in(script: str, *, timeout: float) -> subprocess.CompletedProcess:
+                attempts.append(timeout)
                 now[0] += settles
-                if ran_out:
-                    Path(f"{gates[-1]}.ran-out").write_text("", encoding="utf-8")
+                if starts is not None and len(attempts) >= starts:
+                    Path(f"{gates[-1]}.began").write_text("", encoding="utf-8")
+                    if ran_out:
+                        Path(f"{gates[-1]}.ran-out").write_text("", encoding="utf-8")
                 raise subprocess.TimeoutExpired("pwsh", timeout)
 
             now[0] = 0.0
@@ -2446,8 +2475,50 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
             with mock.patch(f"{__name__}._pwsh", stand_in), mock.patch.object(type(self), "tmp_gate", watched_gate), \
                     mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: now[0])):
                 type(self)("test_a_row_that_blocks_past_its_limit_is_cut").run(result)
-            if result.wasSuccessful() != (not ran_out):
-                wrong.append((settles, ran_out, result.wasSuccessful()))
+            if result.wasSuccessful() != (starts is not None and not ran_out):
+                wrong.append((settles, ran_out, starts, result.wasSuccessful()))
+        self.assertEqual(wrong[:3], [])
+
+    def test_a_child_that_ran_out_its_own_time_fails_the_tree_fixture(self) -> None:
+        # adversary A2 on 38934d5d: a child the tree stop missed could end by itself and count as ended by the stop.
+        for ran_out in itertools.product((False, True), repeat=2):
+            def each(scripts: list[str], *, timeout: float) -> list[tuple]:
+                for script, out in zip(scripts, ran_out, strict=True):
+                    record = Path(_record_of(script))
+                    record.write_text("7", encoding="utf-8")
+                    if out:
+                        record.with_suffix(".ran-out").write_text("", encoding="utf-8")
+                return [(None, subprocess.TimeoutExpired("pwsh", timeout)) for _script in scripts]
+
+            result = unittest.TestResult()
+            with mock.patch(f"{__name__}._pwsh_each", each), mock.patch(f"{__name__}._gone_within", lambda *_seen: True):
+                type(self)("test_a_timed_out_row_leaves_no_process_behind").run(result)
+            with self.subTest(ran_out):
+                self.assertEqual(result.wasSuccessful(), not any(ran_out))
+
+    def test_the_identity_check_spends_from_the_same_deadline(self) -> None:
+        # adversary A3 on 38934d5d: on Windows the wait after the identity check got the whole limit again.
+        from ctypes import wintypes
+        now, wrong = [0.0], []
+        for limit, takes in itertools.product((0, 0.02, 1, 30), (0, 0.01, 0.07, 1.1, 29, 31)):
+            def times(_handle, created, *_rest):
+                now[0] += takes
+                created._obj.dwLowDateTime = 1
+                return 1
+
+            def wait(_handle, milliseconds):
+                now[0] += milliseconds / 1000
+                return 258
+
+            kernel = SimpleNamespace(OpenProcess=lambda *_a: 1, GetProcessTimes=times,
+                                     WaitForSingleObject=wait, CloseHandle=lambda _handle: 1)
+            now[0] = 0.0
+            with mock.patch.object(ctypes, "WinDLL", lambda *_a, **_k: kernel, create=True), \
+                    mock.patch(f"{__name__}.time", SimpleNamespace(monotonic=lambda: now[0])), \
+                    mock.patch(f"{__name__}.os", SimpleNamespace(name="nt")):
+                answer = _gone_within(7, limit, str(wintypes.DWORD(1).value))
+            if answer or now[0] > max(limit, takes) + 1e-6:
+                wrong.append((limit, takes, answer, now[0]))
         self.assertEqual(wrong[:3], [])
 
     def test_the_blocked_rows_mark_is_written_when_its_blocker_ends(self) -> None:
