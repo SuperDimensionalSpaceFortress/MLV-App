@@ -499,6 +499,34 @@ class PytestJobTests(unittest.TestCase):
                 for var in required_vars:
                     self.assertIn(f"Env:{var}", first_cmd_line)
 
+    def test_self_hosted_avx2_capability_skips_fail_closed(self) -> None:
+        script = ROOT / "tools" / "testing" / "check-expected-failures.ps1"
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            self.skipTest("pwsh not available")
+        cases = (
+            ("self-hosted", "[SKIP] DualIsoPipeline.HQ_FullBlendAvx2ByteIdentity - host lacks AVX2+FMA or MLVAPP_DISABLE_AVX2 is set\n", 1, "HQ_FullBlendAvx2ByteIdentity"),
+            ("self-hosted", "[SKIP] DualIsoPipeline.PhaseE1_AMaZEEdgeDirectionAvx2ByteIdentity - host lacks AVX2+FMA or MLVAPP_DISABLE_AVX2 is set\n", 1, "PhaseE1_AMaZEEdgeDirectionAvx2ByteIdentity"),
+            ("self-hosted", "\x1b[33m[SKIP]\x1b[0m DualIsoPipeline.AliasMap_Avx2Dispatch - AVX2 half not run: no GCC x86 AVX2+FMA host\n", 1, "AliasMap_Avx2Dispatch"),
+            ("self-hosted", "[PASS] DualIsoPipeline.HQ_FullBlendAvx2ByteIdentity\n", 0, ""),
+            ("github-hosted", "[SKIP] DualIsoPipeline.PhaseE1_AMaZEEdgeDirectionAvx2ByteIdentity - host lacks AVX2+FMA or MLVAPP_DISABLE_AVX2 is set\n", 0, ""),
+        )
+        with tempfile.TemporaryDirectory(prefix="avx2-skip-gate-") as td:
+            manifest = Path(td) / "expected.txt"
+            manifest.write_text("", encoding="utf-8")
+            for idx, (runner_env, suite_text, expected_rc, expected_name) in enumerate(cases):
+                with self.subTest(case=idx, runner_env=runner_env, expected_name=expected_name):
+                    suite = Path(td) / f"suite-{idx}.txt"
+                    suite.write_text(suite_text, encoding="utf-8")
+                    env = {**os.environ, "RUNNER_ENVIRONMENT": runner_env}
+                    done = subprocess.run(
+                        [pwsh, "-NoProfile", "-File", str(script), "-SuiteOutput", str(suite), "-Manifest", str(manifest)],
+                        env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+                    )
+                    self.assertEqual(done.returncode, expected_rc, done.stdout + done.stderr)
+                    if expected_name:
+                        self.assertIn(expected_name, done.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

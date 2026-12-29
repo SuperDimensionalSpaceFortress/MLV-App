@@ -40,19 +40,21 @@ if ($new.Count -gt 0) {
     exit 1
 }
 
-# CI-MQ-SELF-HOSTED-RUNNERS-1 r16: on self-hosted runners, fail closed if any required
-# AVX2 parity oracle skips due to missing AVX2/FMA capability or environment override.
+# CI-MQ-SELF-HOSTED-RUNNERS-1 r17: on self-hosted runners, fail closed if ANY AVX2
+# capability/parity oracle skips (HQ, alias-map, debayer, rowscale, processed8, AMaZE,
+# or future siblings), matching after ANSI-stripping so escape codes cannot evade it.
 if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
-    $skipMatches = Select-String -LiteralPath $SuiteOutput -Pattern '\[SKIP\] (DualIsoPipeline\.HQ_(?:FullBlendAvx2ByteIdentity|DualIsoAvx2PathActiveOnCapableHost)\b)'
+    $rawLines = Get-Content -LiteralPath $SuiteOutput
     $avxSkips = @()
-    if ($skipMatches) {
-        foreach ($m in $skipMatches.Matches) {
-            $avxSkips += ($m.Groups[1].Value -replace '\x1b\[[0-9;]*m', '')
+    foreach ($line in $rawLines) {
+        $clean = $line -replace '\x1b\[[0-9;]*m', ''
+        if ($clean -match '\[SKIP\]\s+(\S+)\s+-.*AVX2') {
+            $avxSkips += $Matches[1]
         }
-        $avxSkips = @($avxSkips | Select-Object -Unique)
     }
+    $avxSkips = @($avxSkips | Select-Object -Unique)
     if ($avxSkips.Count -gt 0) {
-        Write-Host "  FORBIDDEN AVX2 CAPABILITY SKIPS (self-hosted runner lacks AVX2/FMA):"
+        Write-Host "  FORBIDDEN AVX2 CAPABILITY SKIPS (self-hosted runner lacks AVX2/FMA or env override set):"
         $avxSkips | ForEach-Object { Write-Host "    ! $_" }
         exit 1
     }
