@@ -927,11 +927,12 @@ private:
  *    but not while the presented cadence misses its budget,
  *  - a plain step down locks nothing: after a passing overload the scale comes
  *    back in the same play session, kUpgradeCooldownFrames later at the earliest,
- *  - an upgrade that is left again within kUpgradeProbationFrames has failed and
- *    raises m_minAllowedScale for the play session,
- *  - a step down from the scale of the latest upgrade, failed or not, doubles the
- *    wait before the next upgrade, up to kMaxUpgradeCooldownFrames, so the scale
- *    does not oscillate. Further steps of the same overload do not double it again. */
+ *  - a step down from the scale of the latest upgrade is a failed trial of that scale.
+ *    It doubles the wait before the next upgrade, up to kMaxUpgradeCooldownFrames.
+ *    Further steps of the same overload do not double it again,
+ *  - a trial that fails within kUpgradeProbationFrames, or for the
+ *    kMaxFailedTrialsPerScale-th time, raises m_minAllowedScale: the scale is given
+ *    up for the play session, so the scale settles whatever the load does. */
 struct PlaybackQualityCpuAutoScaleController
 {
     static constexpr size_t kDowngradeWindow = 10;
@@ -939,8 +940,14 @@ struct PlaybackQualityCpuAutoScaleController
     static constexpr int kWarmupFrames = 4;
     static constexpr int kUpgradeCooldownFrames = 48;
     static constexpr int kUpgradeProbationFrames = 48;
-    /* About 8.5 minutes at 24 fps: an overload that keeps coming back settles. */
+    /* About 8.5 minutes at 24 fps. */
     static constexpr int kMaxUpgradeCooldownFrames = 12288;
+    /* The waits have nine values, 48 to 12288, and three scales can be tried (1, 2
+     * and 4). With three trials each, every wait is used at most once. */
+    static constexpr int kMaxFailedTrialsPerScale = 3;
+    static_assert( ( kUpgradeCooldownFrames << ( 3 * kMaxFailedTrialsPerScale - 1 ) )
+                       == kMaxUpgradeCooldownFrames,
+                   "one wait for each trial of the three scales" );
 
     void reset( int initialScale = 2 )
     {
@@ -953,6 +960,7 @@ struct PlaybackQualityCpuAutoScaleController
         m_minAllowedScale = 1;
         m_lastUpgradedTargetScale = 0;
         m_framesSinceUpgrade = -1;
+        for ( int & trials : m_failedTrials ) trials = 0;
     }
 
     int recordFrameAndDecide( int currentScale,
@@ -1013,9 +1021,11 @@ struct PlaybackQualityCpuAutoScaleController
                 const int nextScale = currentScale * 2;
                 const bool fromUpgradedRung =
                     m_framesSinceUpgrade >= 0 && m_lastUpgradedTargetScale == currentScale;
-                const bool failedUpgrade =
+                const bool failedInProbation =
                     fromUpgradedRung && m_framesSinceUpgrade <= kUpgradeProbationFrames;
-                if ( failedUpgrade && nextScale > m_minAllowedScale )
+                const bool lastTrialFailed =
+                    fromUpgradedRung && ++m_failedTrials[currentScale] >= kMaxFailedTrialsPerScale;
+                if ( ( failedInProbation || lastTrialFailed ) && nextScale > m_minAllowedScale )
                 {
                     m_minAllowedScale = nextScale;
                 }
@@ -1085,6 +1095,7 @@ private:
     int m_minAllowedScale = 1;
     int m_lastUpgradedTargetScale = 0;
     int m_framesSinceUpgrade = -1; /* -1: no upgrade to judge */
+    int m_failedTrials[5] = {}; /* by scale: 1, 2 or 4 */
 };
 
 /* The frame budget that the CPU auto-scale controller judges by: one frame of the
@@ -1096,8 +1107,9 @@ inline double playbackCpuAutoScaleBudgetMs( double playbackFps )
 
 /* True when the CPU auto-scale controller, and not the Auto sampler, sets the
  * active playback scale: playing without GPU recon on an automatic scale, in
- * every quality mode. GPU recon is there when it is usable and requested: with
- * MLVAPP_GPU_PLAYBACK_RECON=0 a usable backend is not used. Automatic is
+ * every quality mode. GPU recon is there when it is usable, and requested or
+ * already seen in this Play: with MLVAPP_GPU_PLAYBACK_RECON=0 a usable backend is
+ * not used, but the raw worker can read that switch differently. Automatic is
  * MLVAPP_PLAYBACK_SCALE_FACTOR=auto (-1), or no env scale (0) with the GUI scale
  * on Auto (0). The policy keeps the scales that it pins at x8, and an Auto
  * diagnostic keeps the scale that it forces. */
@@ -1112,11 +1124,10 @@ inline bool playbackCpuAutoScaleControllerOwnsScale( bool playing,
                                                      bool autoDiagnosticActive )
 {
     (void)qualityMode; /* no quality mode is an exception */
-    (void)cudaReconSeen;
     const bool automaticScale =
         envScaleOverride == -1 || ( envScaleOverride == 0 && guiScaleOverride == 0 );
     return playing
-        && !( cudaReconUsable && reconRequested )
+        && !( cudaReconUsable && ( reconRequested || cudaReconSeen ) )
         && automaticScale
         && !policyPinsX8
         && !autoDiagnosticActive;

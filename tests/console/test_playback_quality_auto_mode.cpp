@@ -908,9 +908,9 @@ TEST(PlaybackQualityCpuAutoScaleRecovery, NoPeriodOfAnOverloadKeepsTheScaleMovin
     ASSERT_EQ( std::string(), worst );
 }
 
-/* Loads without a period: stretches of 1 to 600 samples, light, heavy, or heavy below
- * a scale that changes with every stretch. The number of changes has a fixed limit,
- * so a Play that is four times as long holds no more of them. */
+/* Loads without a period. Even seeds: stretches of 1 to 600 samples, each heavy below a
+ * scale of its own. Odd seeds: short overloads of 3 to 14 samples, 60 to 959 light ones
+ * apart. The number of changes has a fixed limit, however long the Play is. */
 TEST(PlaybackQualityCpuAutoScaleRecovery, NoLoadChangesTheScaleMoreThanSixtyTimes)
 {
     ASSERT_EQ( 60, kMostScaleChanges );
@@ -925,19 +925,19 @@ TEST(PlaybackQualityCpuAutoScaleRecovery, NoLoadChangesTheScaleMoreThanSixtyTime
         };
         CpuScaleRun run( 1 );
         int changes = 0;
-        int heavyBelow = 0;
+        int heavyBelow = 1;
         int left = 0;
         for ( int sample = 0; sample < 400000; ++sample )
         {
             if ( left == 0 )
             {
-                left = 1 + next( 600 );
-                heavyBelow = 1 << next( 5 );
+                const bool overloadEnds = heavyBelow != 1;
+                left = seed % 2 == 0 ? 1 + next( 600 ) : overloadEnds ? 60 + next( 900 ) : 3 + next( 12 );
+                heavyBelow = seed % 2 == 0 ? 1 << next( 5 ) : overloadEnds ? 1 : 16;
             }
             --left;
             const int before = run.scale;
             if ( run.step( before < heavyBelow ? kCpuHeavy : kCpuLight ) != before ) ++changes;
-            if ( sample == 99999 ) most = std::max( most, changes );
         }
         most = std::max( most, changes );
     }
