@@ -15,6 +15,9 @@ Excluded, and why:
       analysis moves them, and neither is an input of the look.
     - every other visual_state field: GPU route, scope and window state, not the look.
 
+--require-dynamic reads release build logs, whose lines end with the record. It takes nothing off a line: text behind a
+record that it reads, such as the source place that a debug build writes there, is refused or is a difference.
+
 Exit 0 identical, 1 differs or a requirement failed, 2 usage or an unreadable log. A check that finds nothing to
 compare fails: an arm with no analysis, or with Look Assist off, can never read as identical.
 """
@@ -83,6 +86,10 @@ _PLAY_STARTING = ("starting", "toggled", "triggering")
 _DYNAMIC_EVENTS = ("look_assist.dynamic.sample_rejected", "look_assist.dynamic.sample_start", "look_assist.dynamic.sample_complete",
                    "look_assist.dynamic.sampler", "look_assist.dynamic.toggle", "look_assist.toggle.begin", "look_assist.toggle.end",
                    "frame_refresh.request") + _PLAY_EVENTS
+# The rows read by some of their fields, or by the event alone. The player writes each with a fixed list of names and no other text.
+# sample_start is not here: dynamic_replay knows its whole list.
+_NAMED_EVENTS = tuple(event for event in _DYNAMIC_EVENTS if event != "look_assist.dynamic.sample_start") + ANALYSIS_START_EVENTS + (
+    "look_assist.setSliders.begin", "look_assist.setSliders.end", "look_assist.apply.timing", "gui_smoke.look_assist_settle")
 _SLIDER_LIMITS = {"exp": (-400, 400), "temp": (2000, 10000), "tint": (-100, 100)}
 _MAX_EXPOSURE_EXCURSION = 200     # LookAssistDynamicConfig::maxExposureExcursion, which GUI jobs leave at its default
 _CURVE_KEY_RX = re.compile(r"(0|[1-9][0-9]{0,9})" + r":(0|-?[1-9][0-9]{0,9})" * 3)
@@ -134,37 +141,37 @@ def _trimmed(keys, trim):
 
 
 def _unread_parts(body):
-    """The parts of a record that _FIELD_RX takes for no field, each in quotes, so that none can be taken for a name."""
-    return [ascii(part) for part in body.split() if not _FIELD_RX.fullmatch(part)]
+    """The parts of a record that _FIELD_RX takes for no field, each in quotes, so that none can be taken for a name.
 
-
-def _without_source_place(text, place):
-    """The text of one log with the given source place taken off its trace lines, and what is wrong with that place, or None.
-
-    The log sink ends each line of a build that knows its source places with " (<file>:<line>)" (log_line_field::locationSuffix).
-    logInteractionEvent in MainWindow.cpp writes every trace line, so one log has one such place. The caller says what it is, and
-    exactly that ending goes. The log is never asked: damage that repeats on every line looks the same there as a place.
-    A trace line that does not end with it stays whole.
+    The player puts a plain space between two fields. Any other blank is text.
     """
-    if place is None:
-        return text, None
-    if not place:
-        return text, "the source place given is empty"
-    ending = f" ({place})"
-    lines = text.split("\n")
-    others = []
-    for at, line in enumerate(lines):
+    return [ascii(part) for part in body.removesuffix("\r").split(" ") if part and not _FIELD_RX.fullmatch(part)]
+
+
+def _names_by_event(text):
+    """The names, and the parts that are no field, of the rows whose values are not all compared: {event: {name: its first line}}."""
+    found = {}
+    for number, line in enumerate(text.split("\n"), 1):
         match = _LINE_RX.match(line)
-        if not match:
+        if not match or match["event"] not in _NAMED_EVENTS + (VISUAL_STATE_EVENT,):
             continue
-        record = line.removesuffix("\r")
-        if record.endswith(ending):
-            lines[at] = record.removesuffix(ending) + line[len(record):]
-        else:
-            others.append(f"{match['event']} at line {at + 1}")
-    if others:
-        return "\n".join(lines), f"{len(others)} trace line(s) do not end with the source place given, the first is {others[0]}"
-    return "\n".join(lines), None
+        body = match["body"]
+        if match["event"] == VISUAL_STATE_EVENT:
+            # The GPU texts before its last field hold spaces and belong to the route. Nothing stands behind that field.
+            body = re.split(r"(?<!\S)look_assist_flavor=\S*", body, maxsplit=1)[-1]
+        names = found.setdefault(match["event"], {})
+        for name in [field["key"] for field in _FIELD_RX.finditer(body)] + _unread_parts(body):
+            names.setdefault(name, number)
+    return found
+
+
+def _name_differences(control_text, treatment_text):
+    """What stands in the rows of one arm only. Which rows there are, and how many, can differ between healthy arms."""
+    arms = {"control": _names_by_event(control_text), "treatment": _names_by_event(treatment_text)}
+    return [f"{event}: {name} at line {number} is in the {arm} only"
+            for arm, other in (("control", "treatment"), ("treatment", "control"))
+            for event, names in arms[arm].items() if event in arms[other]
+            for name, number in names.items() if name not in arms[other][event]]
 
 
 def parse_log(text, *, strict_inputs=False):
@@ -187,7 +194,7 @@ def parse_log(text, *, strict_inputs=False):
             # A duplicate, in whatever case it is spelled, cannot establish which RAW setting was applied.
             name = key.casefold()
             if strict_inputs and name in seen:
-                if (event in _DYNAMIC_EVENTS or event in COMPARED_EVENTS
+                if (event in _DYNAMIC_EVENTS + _NAMED_EVENTS + COMPARED_EVENTS
                         or (event == VISUAL_STATE_EVENT and name in DYNAMIC_INPUT_FIELDS + LOOK_STATE_FIELDS)):
                     value = None
             seen.add(name)
@@ -655,20 +662,18 @@ def measures(rows):
     return out
 
 
-def run(control_text, treatment_text, require_walk=False, require_surface_search=False, require_dynamic=False,
-        control_place=None, treatment_place=None):
+def run(control_text, treatment_text, require_walk=False, require_surface_search=False, require_dynamic=False):
     failures = []
     replays = {}
-    parsed = []
-    for role, text, place in (("control", control_text, control_place), ("treatment", treatment_text, treatment_place)):
-        text, refusal = _without_source_place(text, place)
-        if refusal:
-            failures.append(f"{role}: {refusal}")
+    for role, text in (("control", control_text), ("treatment", treatment_text)):
         if re.search(r"\r(?!\n)|[\v\f\x1c-\x1e\x85\u2028\u2029]", text):
             failures.append(f"{role}: unsupported log record separator")
-        parsed.append(parse_log(text, strict_inputs=require_dynamic))
-    control, treatment = parsed
+    control = parse_log(control_text, strict_inputs=require_dynamic)
+    treatment = parse_log(treatment_text, strict_inputs=require_dynamic)
     for rows, arm in ((control, "control"), (treatment, "treatment")):
+        # Every event name in the player is made of these characters. A damaged name would pass as an event that is not read.
+        failures.extend(f"{arm}: invalid event name {event} at line {number}"
+                        for number, _stamp, event, _fields in rows if event and not re.fullmatch(r"[A-Za-z0-9_.]+", event))
         failures.extend(requirement_failures(rows, arm, require_walk, require_surface_search))
         if require_dynamic:
             replays[arm], dynamic = dynamic_replay(rows, arm)
@@ -680,6 +685,8 @@ def run(control_text, treatment_text, require_walk=False, require_surface_search
     differences = compare_rows(control, treatment)
     if require_dynamic and replays["control"] != replays["treatment"]:
         differences.append("dynamic sampling, refresh or playback differs: %s" % replays)
+    if require_dynamic:
+        differences.extend(_name_differences(control_text, treatment_text))
     return {
         "verdict": "identical" if not failures and not differences else "differs",
         "failures": failures,
@@ -689,6 +696,11 @@ def run(control_text, treatment_text, require_walk=False, require_surface_search
     }
 
 
+def _print_line(text):
+    """Print text that can come from a log. No encoding of stdout may stop a refusal, so what is not ASCII is written as an escape."""
+    print(text.encode("ascii", "backslashreplace").decode("ascii"))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("control", help="control arm smoke-run.log")
@@ -696,11 +708,6 @@ def main(argv=None):
     parser.add_argument("--require-walk", action="store_true", help="fail if either arm has post_walk_ran=0")
     parser.add_argument("--require-surface-search", action="store_true", help="fail unless both arms have surface_search=converged")
     parser.add_argument("--require-dynamic", action="store_true", help="compare sampling inputs, keyframe summaries and positions, require a refresh request before Play")
-    for role in ("control", "treatment"):
-        parser.add_argument(f"--{role}-place", metavar="FILE:LINE",
-                            help=f"the source place that the build of the {role} arm writes in brackets behind each trace line, for example "
-                                 "../../platform/qt/MainWindow.cpp:1760. Take it from that build, not from the log. Without it nothing is "
-                                 "taken off a line, which is right for a release build: it writes no place")
     parser.add_argument("--json", action="store_true", help="print the whole report as JSON")
     args = parser.parse_args(argv)
     try:
@@ -711,14 +718,13 @@ def main(argv=None):
     except OSError as error:
         print("UNREADABLE %s" % error, file=sys.stderr)
         return 2
-    report = run(control_text, treatment_text, args.require_walk, args.require_surface_search, args.require_dynamic,
-                 args.control_place, args.treatment_place)
+    report = run(control_text, treatment_text, args.require_walk, args.require_surface_search, args.require_dynamic)
     if args.json:
         print(json.dumps(report, indent=1, sort_keys=True))
     else:
         print(report["verdict"])
         for line in report["failures"] + report["differences"]:
-            print("  " + line)
+            _print_line("  " + line)
     return 0 if report["verdict"] == "identical" else 1
 
 

@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import io
 import itertools
+import json
 import os
 import random
 import re
@@ -603,255 +604,241 @@ class DynamicCompletionTests(unittest.TestCase):
                 self.assertEqual(sorted(other), sorted(self._named(f"{self.start} {changed}={value}")))
         self.assertGreater(min(seen.values()), 3)
 
-    def test_the_source_place_of_a_line_is_no_part_of_its_record(self):
-        # A build that knows its source place adds it to every line. Two builds then differ in the line number only.
-        def placed(log, *place):
-            return "\n".join(f"{text} ({place[0]}:{place[1]})" if "interaction_trace" in text else text for text in log.split("\n"))
-
-        good = self.trace(self._recorded(1, 0, 0, 1), self.done, self.refresh, self.play)
-        for path in ("MainWindow.cpp", "../../platform/qt/MainWindow.cpp", "..\\..\\platform\\qt\\MainWindow.cpp", "C:/a b/qt/MainWindow.cpp"):
-            for end in ("\n", "\r\n"):
-                with self.subTest(path=path, end=end):
-                    log = placed(good, path, 28545).replace("\n", end)
-                    self.assertIn(f"({path}:", log)
-                    for other, place in ((good, None), (log, f"{path}:28545"), (placed(good, path, 30000), f"{path}:30000")):
-                        report = compare.run(log, other, require_dynamic=True, control_place=f"{path}:28545", treatment_place=place)
-                        self.assertEqual(("identical", [], []), (report["verdict"], report["failures"], report["differences"]))
-        for text in ("(Other.cpp:5)", "(MainWindow.cpp)", "(MainWindow.cpp:0)", "(xMainWindow.cpp:5)", "(MainWindow.cpp:5) 2",
-                     "(dual_iso_mode=2/MainWindow.cpp:5)", "(a) dual_iso_mode 2/MainWindow.cpp:5)"):
-            with self.subTest(text=text):
-                self.assertTrue(self._named(f"{self.start} {text}"))
-
     @staticmethod
     def _placed(log, folder, number=1758):
-        """The log of a build that knows its source places: the sink ends every trace line with the place of the one writer."""
+        """The log of a debug build: the sink ends every trace line with the source place of the one writer."""
         return "\n".join(f"{text} ({folder}MainWindow.cpp:{number})" if "interaction_trace" in text else text for text in log.split("\n"))
 
-    @staticmethod
-    def _place(folder, number=1758):
-        """What the caller tells about a log that _placed made."""
-        return f"{folder}MainWindow.cpp:{number}"
-
-    def _strict(self, control, treatment, control_place=None, treatment_place=None):
-        told = {"control_place": control_place, "treatment_place": treatment_place}
-        report = compare.run(control, treatment, require_dynamic=True, **{name: place for name, place in told.items() if place is not None})
+    def _strict(self, control, treatment):
+        report = compare.run(control, treatment, require_dynamic=True)
         return report["verdict"], report["failures"], report["differences"]
+
+    def _healthy(self, *stop):
+        return self.trace(self._recorded(1, 0, 0, 1), self.done, self.refresh, self._shown(1, 0, 0, 1), self.play, *stop)
 
     # A parenthesis, "=", both, a space, and folder names that read like fields of a record. Then one build with its sources in one folder,
     # and three folders with a mark that some readers take for the end of a line.
-    folders = ("C:/Build (Debug)/platform/qt/", "C:/Build=Debug/platform/qt/", "C:/Build(Debug)=x/platform/qt/", "C:/my builds/platform/qt/",
+    folders = ("C:/fake/", "C:/Build (Debug)/platform/qt/", "C:/Build=Debug/platform/qt/", "C:/Build(Debug)=x/platform/qt/", "C:/my builds/platform/qt/",
                "C:/a (b) exp=5 (dual_iso_mode=2)/qt/", "/tmp/x final_temp=1 (c/qt/", "..\\(x86) =\\qt\\", " (", "",
                "C:/Build\u2028One/qt/", "C:/Build\x85One/qt/", "C:/Build\u2029One/qt/")
     look_alike = " (dual_iso_mdoe 2/MainWindow.cpp:1758)"
 
-    def test_a_source_place_with_any_path_is_no_part_of_a_record(self):
-        # The literal inputs of the reviews of 0f38c93e and c08e06d4, on every trace line as the sink writes them.
-        good = self.trace(self._recorded(1, 0, 0, 1), self.done, self.refresh, self._shown(1, 0, 0, 1), self.play)
-        plain = compare.parse_log(good, strict_inputs=True)
-        for folder, end in itertools.product(self.folders, ("\n", "\r\n")):
-            log, place = self._placed(good, folder).replace("\n", end), self._place(folder)
-            self.assertIn(f"({folder}MainWindow.cpp:1758)", log)
-            self.assertEqual((good.replace("\n", end), None), compare._without_source_place(log, place))
-            for event in ("look_assist.dynamic.sample_start",) + compare.COMPARED_EVENTS:
-                with self.subTest(folder=folder, end=end, event=event):
-                    read = [row for row in compare.parse_log(compare._without_source_place(log, place)[0], strict_inputs=True) if row[2] == event]
-                    self.assertTrue(read)
-                    self.assertEqual([row for row in plain if row[2] == event], read)
-            # The same build, a build without places, and builds in other folders, each as either arm and each with its own place.
-            for other, told in ((log, place), (good, None), *((self._placed(good, name, 28545), self._place(name, 28545)) for name in self.folders)):
-                with self.subTest(folder=folder, end=end, other=told):
-                    self.assertEqual(("identical", [], []), self._strict(log, other, place, told))
-                    self.assertEqual(("identical", [], []), self._strict(other, log, told, place))
+    def test_a_log_with_source_places_is_refused_in_each_arm_and_in_both(self):
+        # Every trace row is read as it stands. The place of a debug build is text like any other, whatever its path is.
+        for request, folder, end in itertools.product((self.start, self._recorded(1, 0, 0, 1)), self.folders, ("\n", "\r\n")):
+            log = self.trace(request, self.done, self.refresh, self._shown(1, 0, 0, 1), self.play)
+            good, placed = log.replace("\n", end), self._placed(log, folder).replace("\n", end)
+            self.assertEqual(log.count("interaction_trace"), placed.count("MainWindow.cpp:1758)"))
+            self.assertEqual(("identical", [], []), self._strict(good, good))
+            for arms, roles in (((placed, good), {"control"}), ((good, placed), {"treatment"}), ((placed, placed), {"control", "treatment"})):
+                with self.subTest(recorded=request != self.start, folder=folder, end=end, roles=sorted(roles)):
+                    verdict, failures, _differences = self._strict(*arms)
+                    self.assertEqual("differs", verdict)
+                    self.assertEqual(roles, {text.split(":")[0] for text in failures if " at line " in text}, failures)
 
-    def test_an_ending_that_repeats_on_every_trace_line_is_never_taken_for_the_place(self):
-        # The literal input of the review of c08e06d4. The log cannot tell a source place from damage that repeats, so it is not asked.
+    def test_damage_that_repeats_on_every_trace_line_is_refused_by_name(self):
+        # The literal inputs of the reviews of 0f38c93e, c08e06d4 and 9693ae40.
         repeated = " (dual_iso_mdoe=2 2/MainWindow.cpp:1760)"
         for request in (self.start, self._recorded(1, 0, 0, 1)):
             good = self.trace(request, self.done, self.refresh, self._shown(1, 0, 0, 1), self.play)
-            self.assertEqual(("identical", [], []), self._strict(good, good))
             for damage, named in ((repeated, "dual_iso_mdoe, '(dual_iso_mdoe=2'"), (self.look_alike, "'(dual_iso_mdoe', '2/MainWindow.cpp:1758)'"),
-                                  (" (C:/fake/MainWindow.cpp:1758)", "'(C:/fake/MainWindow.cpp:1758)'")):
+                                  (" (C:/fake/MainWindow.cpp:1758)", "'(C:/fake/MainWindow.cpp:1758)'"), (" (lost)", "'(lost)'")):
                 bad = "\n".join(text + damage if "interaction_trace" in text else text for text in good.split("\n"))
-                self.assertEqual((bad, None), compare._without_source_place(bad, None))
-                for folder in (None,) + self.folders:
-                    # Alone, and between the record and a healthy place that the caller names.
-                    healthy, broken = (log if folder is None else self._placed(log, folder) for log in (good, bad))
-                    place = None if folder is None else self._place(folder)
-                    with self.subTest(recorded=request != self.start, damage=damage, folder=folder):
-                        for role, arms in (("control", (broken, healthy)), ("treatment", (healthy, broken))):
-                            verdict, failures, differences = self._strict(*arms, place, place)
-                            self.assertEqual(("differs", 1), (verdict, len(failures)), failures)
-                            self.assertTrue(failures[0].startswith(role + ": look_assist.dynamic.sample_start at line "), failures)
-                            self.assertTrue(all(name in failures[0] for name in named.split(", ")), failures)
-                            self.assertTrue(differences)
-                        self.assertEqual("differs", self._strict(broken, broken, place, place)[0])
+                for arms, roles in (((bad, good), ["control"]), ((good, bad), ["treatment"]), ((bad, bad), ["control", "treatment"])):
+                    with self.subTest(recorded=request != self.start, damage=damage, roles=roles):
+                        verdict, failures, differences = self._strict(*arms)
+                        self.assertEqual(("differs", len(roles)), (verdict, len(failures)), failures)
+                        for role, failure in zip(roles, failures):
+                            self.assertTrue(failure.startswith(role + ": look_assist.dynamic.sample_start at line "), failures)
+                            self.assertTrue(all(name in failure for name in named.split(", ")), failures)
+                        self.assertEqual(len(roles) == 1, bool(differences))
 
     def test_text_that_looks_like_a_source_place_is_refused_by_name(self):
-        parts = self.done, self.refresh, self._shown(1, 0, 0, 1), self.play
         named = ["'(dual_iso_mdoe'", "'2/MainWindow.cpp:1758)'"]
         for request in (self.start, self._recorded(1, 0, 0, 1)):
             self.assertEqual(named, self._named(request + self.look_alike))
-            for folder in self.folders:
-                before = self._placed(self.trace(request + self.look_alike, *parts), folder)
-                healthy = self._placed(self.trace(request, *parts), folder)
-                own, place = self._placed(request, folder), self._place(folder)
-                self.assertEqual(1, healthy.count(own))
-                with self.subTest(folder=folder, recorded=request != self.start):
-                    self.assertEqual(("identical", [], []), self._strict(healthy, healthy, place, place))
-                    # In front of the place it is what is left on the line. Behind it the line does not end with the place.
-                    verdict, failures, _differences = self._strict(before, before, place, place)
-                    self.assertEqual(("differs", 2), (verdict, len(failures)), failures)
-                    self.assertTrue(all(text.endswith("has text that is none of its fields: " + ", ".join(named)) for text in failures), failures)
-                    # Then that line stays whole, and a folder name that repeats a field of a record is the first thing named.
-                    behind = healthy.replace(own, own + self.look_alike)
-                    verdict, failures, _differences = self._strict(behind, behind, place, place)
-                    self.assertEqual("differs", verdict)
-                    self.assertTrue(any("dual_iso_mdoe" in text or " ambiguous " in text for text in failures), failures)
-                    self.assertEqual(2, sum("do not end with the source place given" in text and "sample_start" in text for text in failures), failures)
-                    record, = [row[3] for row in compare.parse_log(compare._without_source_place(behind, place)[0], strict_inputs=True)
-                               if row[2] == "look_assist.dynamic.sample_start"]
-                    self.assertTrue(set(named) <= set(record), record)
-        # On a compared event of one arm it is a difference, with places and without.
-        good = self.trace(self._recorded(1, 0, 0, 1), *parts)
-        for event, folder in itertools.product(compare.COMPARED_EVENTS, (None,) + self.folders):
-            bad = "\n".join(text + self.look_alike if f"event={event} " in text else text for text in good.split("\n"))
-            left, right = (log if folder is None else self._placed(log, folder) for log in (good, bad))
-            place = None if folder is None else self._place(folder)
-            with self.subTest(event=event, folder=folder):
-                self.assertEqual("differs", self._strict(left, right, place, place)[0])
+        for text in ("(Other.cpp:5)", "(MainWindow.cpp)", "(MainWindow.cpp:0)", "(xMainWindow.cpp:5)", "(MainWindow.cpp:5)", "(MainWindow.cpp:5) 2",
+                     "(../../platform/qt/MainWindow.cpp:28545)", "(..\\..\\platform\\qt\\MainWindow.cpp:28545)", "(C:/a b/qt/MainWindow.cpp:28545)",
+                     "(dual_iso_mode=2/MainWindow.cpp:5)", "(a) dual_iso_mode 2/MainWindow.cpp:5)"):
+            with self.subTest(text=text):
+                self.assertTrue(self._named(f"{self.start} {text}"))
 
-    def test_a_trace_line_that_does_not_end_with_the_given_place_is_refused_by_name(self):
-        good = self.trace(self._recorded(1, 0, 0, 1), self.done, self.refresh, self._shown(1, 0, 0, 1), self.play)
-        folder = "C:/Build(Debug)/qt/"
-        given = self._place(folder)
-        place = f" ({given})"
-        lines = self._placed(good, folder).split("\n")
-        self.assertEqual((good, None), compare._without_source_place("\n".join(lines), given))
-        traced = 0
-        for at, text in enumerate(lines):
-            if not text:
-                continue
-            traced += 1
-            event = text.split("event=")[1].split()[0]
-            for end in ("", " (C:/Build(Debug)/qt/Other.cpp:1758)", " (MainWindow.cpp)", place + " 2", place + " ", place[:-1],
-                        f" ({folder}MainWindow.cpp:1759)", f" ({folder}MainWindow.cpp:11758)", f" (D:{folder}MainWindow.cpp:1758)", place.lower(), place[1:]):
-                broken = "\n".join(lines[:at] + [text.replace(place, end)] + lines[at + 1:])
-                with self.subTest(at=at, end=end):
-                    refusal = f"1 trace line(s) do not end with the source place given, the first is {event} at line {at + 1}"
-                    kept = good.split("\n")
-                    kept[at] += end
-                    self.assertEqual(("\n".join(kept), refusal), compare._without_source_place(broken, given))
-                    for role, arms, told in (("control", (broken, good), (given, None)), ("treatment", (good, broken), (None, given))):
-                        verdict, failures, _differences = self._strict(*arms, *told)
-                        self.assertEqual("differs", verdict)
-                        self.assertEqual(f"{role}: {refusal}", failures[0])
-        self.assertEqual(good.count("interaction_trace"), traced)
-        # Lines of other writers have no say and keep what they have, whatever their own place is.
-        mixed = ["[2026-11-05T10:39:00.000Z] [INFO] [0x1] other (C:/Build(Debug)/qt/Other.cpp:7)", "[2026-11-05T10:39:00.000Z] [INFO] [0x1] other" + place, "no record"]
-        self.assertEqual(("\n".join(mixed + [good]), None), compare._without_source_place("\n".join(mixed + lines), given))
-        # The place is taken off once. A second one behind the record is text like any other.
-        twice = self._placed(self._placed(good, folder), folder)
-        self.assertEqual(("\n".join(lines), None), compare._without_source_place(twice, given))
-        self.assertEqual("differs", self._strict(twice, twice, given, given)[0])
-        # A healthy replay needs all of these events, with places and without.
-        needed = {"look_assist.apply.result", "look_assist.dynamic.sample_start", "look_assist.dynamic.sampler",
-                  "look_assist.dynamic.sample_complete", "frame_refresh.request", "play.toggled.begin", "play.triggered.end"}
-        for event, (log, told) in itertools.product(needed, ((good, None), ("\n".join(lines), given))):
-            with self.subTest(event=event, told=told):
-                without = "\n".join(text for text in log.split("\n") if f"event={event} " not in text)
-                self.assertEqual("differs", self._strict(without, without, told, told)[0])
+    def test_text_behind_any_one_row_is_a_difference(self):
+        # The oracle is the change itself. Text behind a row that the tool reads by some of its fields, or by its event alone, was read past.
+        stop = [event.replace("checked=1", "checked=0") for event in (self.toggle, self.toggled, self.trigger, self.triggered)]
+        extra = (line("00.100", "0x1", "look_assist.toggle.begin", "checked=1 baseline_valid=1"),
+                 line("00.200", "0x1", "look_assist.setSliders.begin", "enabled=0 file_loaded=1"),
+                 line("00.300", "0x1", "look_assist.setSliders.end", "enabled=0 baseline_valid=1"),
+                 line("00.400", "0x1", "look_assist.dynamic.toggle", "checked=1 look_assist_enabled=1 frame=0"),
+                 line("00.500", "0x1", "look_assist.dynamic.sample_rejected", "reason=grade_changed"),
+                 line("00.600", "0x1", "look_assist.apply.timing", "total_ms=12.0 gui_block_max_ms=4.0 route=worker"))
+        lines = "\n".join((*extra, self._healthy(*stop))).split("\n")
+        self.assertEqual({*compare._DYNAMIC_EVENTS, *compare._NAMED_EVENTS, *compare.COMPARED_EVENTS, compare.VISUAL_STATE_EVENT},
+                         {row.split("event=")[1].split()[0] for row in lines} | {"look_assist.setSliders.frame_ready_apply"})
+        rng = random.Random(60)
+        marks = "()=.:/\\'\"%\t\xa0\u3000\u2603\u2028abcXYZ019_-"
 
-    def test_each_arm_has_its_own_place_and_none_is_inferred(self):
-        good = self.trace(self._recorded(1, 0, 0, 1), self.done, self.refresh, self._shown(1, 0, 0, 1), self.play)
-        same = "identical", [], []
-        for one, two in itertools.permutations(self.folders, 2):
-            left, right, first, second = self._placed(good, one), self._placed(good, two, 28545), self._place(one), self._place(two, 28545)
-            count = good.count("interaction_trace")
-            with self.subTest(one=one, two=two):
-                self.assertEqual(same, self._strict(left, right, first, second))
-                self.assertEqual(same, self._strict(left, good, first))
-                self.assertEqual(same, self._strict(good, right, None, second))
-                # The place of the other arm, or of an arm without places, is refused on every line of the arm it was given for.
-                wrong = f"{count} trace line(s) do not end with the source place given, the first is look_assist.toggle.frame_ready_apply at line 1"
-                for arms, told, roles in (((left, right), (second, first), {"control", "treatment"}), ((left, right), (first, first), {"treatment"}),
-                                          ((good, right), (first, second), {"control"})):
-                    verdict, failures, _differences = self._strict(*arms, *told)
-                    self.assertEqual("differs", verdict)
-                    self.assertEqual({f"{role}: {wrong}" for role in roles}, {text for text in failures if text.endswith(wrong)})
-                # An arm with places and no argument keeps them, and its sample record is refused.
-                verdict, failures, _differences = self._strict(left, right, first)
+        def made(length):
+            return " " + "".join(rng.choice(marks) for _ in range(rng.randrange(1, length)))
+
+        for end in ("\n", "\r\n"):
+            healthy = end.join(lines)
+            self.assertEqual(("identical", [], []), self._strict(healthy, healthy))
+            for at, row in enumerate(lines):
+                event, *fields = row.split("event=")[1].split()
+                names = [field.split("=")[0] for field in fields]
+                for text in [" (C:/fake/MainWindow.cpp:1758)", " x", " x=1", " =", " \u3000", f" {rng.choice(names)}=7", f" {names[0].upper()}=1",
+                             *(made(12) for _ in range(12))]:
+                    bad = end.join(lines[:at] + [row + text] + lines[at + 1:])
+                    with self.subTest(event=event, text=text, end=end):
+                        self.assertEqual("differs", self._strict(healthy, bad)[0])
+                        self.assertEqual("differs", self._strict(bad, healthy)[0])
+            for number in range(60):
+                text = made(24)
+                bad = end.join(row + text for row in lines)
+                with self.subTest(number=number, text=text, end=end):
+                    for arms in ((healthy, bad), (bad, healthy), (bad, bad)):
+                        self.assertEqual("differs", self._strict(*arms)[0])
+
+    def test_the_difference_names_the_arm_the_event_and_the_line(self):
+        good = self._healthy()
+        lines = good.split("\n")
+        at = next(at for at, row in enumerate(lines) if "event=play.toggled.begin " in row)
+        for text, name in ((" x=1", "x"), (" (C:/a\u2603b.cpp:7)", "'(C:/a\\u2603b.cpp:7)'")):
+            bad = "\n".join(lines[:at] + [lines[at] + text] + lines[at + 1:])
+            self.assertEqual(("differs", [], [f"play.toggled.begin: {name} at line {at + 1} is in the treatment only"]), self._strict(good, bad))
+            self.assertEqual(("differs", [], [f"play.toggled.begin: {name} at line {at + 1} is in the control only"]), self._strict(bad, good))
+
+    def test_healthy_arms_may_have_other_rows_and_gpu_texts(self):
+        # As in two release logs of one player: the GPU texts have spaces when that route is taken, and the count of refresh requests differs.
+        good = self._healthy()
+        recorded = self._recorded(1, 0, 0, 1)
+        other = line("08.900", "0x1", "frame_refresh.request", "reason=other reset_current=1 file_loaded=1 play_checked=0 position=0")
+        stop = [event.replace("checked=1", "checked=0") for event in (self.toggle, self.toggled, self.trigger, self.triggered)]
+        for treatment in (good.replace("gpu16_preview_active=1", "renderer=NVIDIA GeForce RTX 3060 / AMaZE error=0 gpu16_preview_active=1"),
+                          good.replace(recorded, other + "\n" + recorded), self._healthy(*stop), good.replace("\n", "\r\n"),
+                          line("00.100", "0x1", "look_assist.apply.timing", "total_ms=12.0 route=worker") + "\n" + good,
+                          good.replace("wait_ms=3333", "wait_ms=1"), good.replace("elapsed_ms=1840", "elapsed_ms=9")):
+            self.assertNotEqual(good, treatment)
+            self.assertEqual(("identical", [], []), self._strict(good, treatment))
+            self.assertEqual(("identical", [], []), self._strict(treatment, good))
+
+    def test_every_event_that_a_healthy_replay_needs_is_needed(self):
+        good = self._healthy()
+        for event in ("look_assist.apply.result", "look_assist.dynamic.sample_start", "look_assist.dynamic.sampler",
+                      "look_assist.dynamic.sample_complete", "frame_refresh.request", "play.toggled.begin", "play.triggered.end"):
+            with self.subTest(event=event):
+                without = "\n".join(text for text in good.split("\n") if f"event={event} " not in text)
+                self.assertNotEqual(good, without)
+                self.assertEqual("differs", self._strict(without, without)[0])
+
+    def test_a_separator_character_is_refused_wherever_it_stands(self):
+        good = self._healthy()
+        # The literal input of the review of 9693ae40: a debug log with a bare CR in front of the source place of one row.
+        placed = self._placed(good, "C:/A/")
+        request = self._recorded(1, 0, 0, 1)
+        bad = placed.replace(request + " (", request + "\r (")
+        self.assertNotEqual(placed, bad)
+        for other in (good, placed):
+            for arms, role in (((bad, other), "control"), ((other, bad), "treatment")):
+                verdict, failures, _differences = self._strict(*arms)
                 self.assertEqual("differs", verdict)
-                self.assertTrue(failures and all(text.startswith("treatment: ") for text in failures), failures)
-        # Given and empty is not the same as not given: it is refused, also for a log without places.
-        for log in (good, self._placed(good, "")):
-            verdict, failures, _differences = self._strict(log, good, "")
-            self.assertEqual(("differs", "control: the source place given is empty"), (verdict, failures[0]))
-            verdict, failures, _differences = self._strict(good, log, None, "")
-            self.assertEqual(("differs", "treatment: the source place given is empty"), (verdict, failures[0]))
-
-    def test_a_separator_character_outside_the_given_place_is_refused(self):
-        good = self.trace(self._recorded(1, 0, 0, 1), self.done, self.refresh, self._shown(1, 0, 0, 1), self.play)
+                self.assertIn(role + ": unsupported log record separator", failures)
         for mark in "\u2028\u2029\x85\v\f\x1c\x1d\x1e":
-            folder = f"C:/Build{mark}One/qt/"
-            log, place = self._placed(good, folder), self._place(folder)
-            other = f"[2026-11-05T10:39:00.000Z] [INFO] [0x1] other ({folder}Other.cpp:7)\n"
-            with self.subTest(mark=ascii(mark)):
-                self.assertEqual(("identical", [], []), self._strict(log, log, place, place))
-                self.assertEqual(("identical", [], []), self._strict(log.replace("\n", "\r\n"), good, place))
-                # Not told, in a record, on a line of another writer, between two records, and at a bare CR.
-                for bad, told in ((log, None), (log.replace("scene=night ", f"scene=night{mark} "), place), (other + log, place),
-                                  (log + mark, place), (log.replace("\n", "\r", 1), place)):
-                    self.assertNotEqual((log, place), (bad, told))
-                    verdict, failures, _differences = self._strict(bad, good, told)
-                    self.assertEqual("differs", verdict)
-                    self.assertIn("control: unsupported log record separator", failures)
+            another = f"[2026-11-05T10:39:00.000Z] [INFO] [0x1] other (C:/Build{mark}One/qt/Other.cpp:7)\n"
+            # In a source place, in a record, on a line of another writer, between two records, and at a bare CR.
+            for bad in (self._placed(good, f"C:/Build{mark}One/qt/"), good.replace("scene=night ", f"scene=night{mark} "), another + good, good + mark,
+                        good.replace("\n", "\r", 1)):
+                with self.subTest(mark=ascii(mark)):
+                    self.assertNotEqual(good, bad)
+                    for strict in (True, False):
+                        report = compare.run(bad, good, require_dynamic=strict)
+                        self.assertEqual("differs", report["verdict"])
+                        self.assertIn("control: unsupported log record separator", report["failures"])
 
-    def test_the_command_line_gives_each_place_to_its_own_arm(self):
-        good = self.trace(self._recorded(1, 0, 0, 1), self.done, self.refresh, self._shown(1, 0, 0, 1), self.play)
-        one, two = "C:/Build\u2028 (One)/qt/", "..\\two exp=5\\qt\\"
+    @staticmethod
+    def _files(folder, *logs):
+        paths = [os.path.join(folder, name) for name in ("control.log", "treatment.log")]
+        for path, text in zip(paths, logs):
+            with open(path, "w", encoding="utf-8", newline="") as stream:
+                stream.write(text)
+        return paths
+
+    def test_the_command_line_has_no_option_that_takes_text_off(self):
+        good = self._healthy()
+        placed = self._placed(good, "C:/fake/")
         with tempfile.TemporaryDirectory() as folder:
-            paths = [os.path.join(folder, name) for name in ("control.log", "treatment.log")]
-            for path, text in zip(paths, (self._placed(good, one), self._placed(good, two))):
-                with open(path, "w", encoding="utf-8", newline="") as stream:
-                    stream.write(text)
-            first, second = ["--control-place", self._place(one)], ["--treatment-place", self._place(two)]
-            for given, code in ((first + second, 0), (second + first, 0), (first, 1), (second, 1), ([], 1),
-                                (["--control-place", "", *second], 1), (["--control-place", self._place(two), "--treatment-place", self._place(one)], 1)):
-                with self.subTest(given=given), contextlib.redirect_stdout(io.StringIO()) as out:
-                    self.assertEqual(code, compare.main([*paths, "--require-dynamic", *given]))
-                    self.assertEqual("identical" if code == 0 else "differs", out.getvalue().split("\n")[0])
+            for logs, code in (((good, good), 0), ((good, placed), 1), ((placed, good), 1), ((placed, placed), 1)):
+                paths = self._files(folder, *logs)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(code, compare.main([*paths, "--require-dynamic"]))
+                self.assertEqual("identical" if code == 0 else "differs", out.getvalue().split("\n")[0])
+                for option in ("--control-place", "--treatment-place"):
+                    for given in ([option, "C:/fake/MainWindow.cpp:1758"], [option + "=C:/fake/MainWindow.cpp:1758"]):
+                        with self.subTest(given=given), contextlib.redirect_stderr(io.StringIO()) as problem:
+                            with self.assertRaises(SystemExit) as ended:
+                                compare.main([*paths, "--require-dynamic", *given])
+                            self.assertEqual(2, ended.exception.code)
+                            self.assertIn("unrecognized arguments: " + option, problem.getvalue())
 
-    def test_generated_source_places_never_change_the_answer(self):
-        # The oracle is how the log was made: a place that is told changes nothing, one that is not told is refused, and so is one changed name.
-        rng = random.Random(1758)
-        whole = self._recorded(1, 0, 0, 1)
-        names = [token.split("=")[0] for token in whole.split("sample_start ")[1].split()]
-        parts = self.done, self.refresh, self._shown(1, 0, 0, 1), self.play
-        good = self.trace(whole, *parts)
-        marks = " ()=.:/\\\u2028\u2029\x85"
-        seen = dict.fromkeys(marks, 0)
-        for number in range(600):
-            folder = "".join(rng.choice(rng.choice((marks, "abcXYZ019"))) for _ in range(rng.randrange(1, 24))) + rng.choice(("", "/", "\\"))
-            for mark in marks:
-                seen[mark] += mark in folder
-            name = rng.choice(names)
-            at = rng.randrange(1, len(name))
-            changed = name[:at] + "x" + name[at:]
-            damaged = self._placed(self.trace(whole.replace(f" {name}=", f" {changed}=", 1), *parts), folder)
-            with self.subTest(number=number, folder=folder, changed=changed):
-                log, place = self._placed(good, folder), self._place(folder)
-                other, told = rng.choice(((good, None), (log, place)))
-                self.assertEqual(("identical", [], []), self._strict(log, other, place, told))
-                verdict, failures, _differences = self._strict(damaged, damaged, place, place)
-                self.assertEqual(("differs", 2), (verdict, len(failures)), failures)
-                self.assertTrue(all(text.endswith("has text that is none of its fields: " + changed) for text in failures), failures)
-                verdict, failures, _differences = self._strict(log, other, None, told)
-                self.assertEqual("differs", verdict)
-                self.assertTrue(failures and all(text.startswith("control: ") for text in failures), failures)
-        self.assertGreater(min(seen.values()), 100, seen)
+    def test_a_refusal_is_printed_whatever_the_encoding_of_the_output_is(self):
+        # The first case is the literal input of the review of 9693ae40. The others put text of a log into the other kinds of message.
+        good = self._healthy()
+        damaged = "[2026-11-05T10:39:00.000Z] [INFO] [0x1] interaction_trace event=look_assist.bad\u2603 x=1\n" + good
+        cases = ((damaged, "control: invalid event name look_assist.bad\\u2603 at line 1"),
+                 (good.replace("scene=night median", "scene=n\xefght\U0001f319 median"), "scene: control=n\\xefght\\U0001f319 treatment=night"),
+                 (good.replace("look_assist_enabled=1", "look_assist_enabled=\u2603"), "look_assist_enabled=\\u2603"),
+                 (good.replace("post_walk_ran=1", "post_walk_ran=\ufffd"), "post_walk_ran=\\ufffd, this arm"))
+        options = "--require-dynamic", "--require-walk"
+        with tempfile.TemporaryDirectory() as folder:
+            for text, named in cases:
+                paths = self._files(folder, text, good)
+                for encoding in ("cp1252", "ascii", "cp437", "utf-8", "utf-16"):
+                    with self.subTest(named=named, encoding=encoding):
+                        raw = io.BytesIO()
+                        with contextlib.redirect_stdout(io.TextIOWrapper(raw, encoding=encoding, newline="\n")) as out:
+                            self.assertEqual(1, compare.main([*paths, *options]))
+                        out.flush()
+                        printed = raw.getvalue().decode(encoding)
+                        self.assertTrue(printed.startswith("differs\n") and printed.isascii(), printed)
+                        self.assertIn(named, printed)
+                # The JSON report keeps its text.
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(1, compare.main([*paths, *options, "--json"]))
+                self.assertTrue(out.getvalue().isascii())
+                self.assertEqual(compare.run(text, good, require_walk=True, require_dynamic=True), json.loads(out.getvalue()))
+
+    def test_an_event_name_that_the_player_cannot_write_is_refused(self):
+        good = self._healthy()
+        for name, valid in (("look_assist.other", True), ("other", True), ("frame_refresh.request2", True), ("look_assist.bad\u2603", False),
+                            ("play.toggled.begin\u200b", False), ("play.toggled.beg\u0131n", False), ("play-toggled", False), ("(x)", False)):
+            for strict in (True, False):
+                with self.subTest(name=ascii(name), strict=strict):
+                    log = line("00.000", "0x1", name, "x=1") + "\n" + good
+                    failures = [] if valid else [f"{role}: invalid event name {name} at line 1" for role in ("control", "treatment")]
+                    self.assertEqual(failures, compare.run(log, log, require_dynamic=strict)["failures"])
+        with open(os.path.join(_ROOT, "platform", "qt", "MainWindow.cpp"), encoding="utf-8") as stream:
+            names = re.findall(r'logInteractionEvent\(\s*QStringLiteral\(\s*"([^"]*)"\s*\)\s*,', stream.read())
+        self.assertGreater(len(names), 100)
+        self.assertEqual([], [name for name in names if not re.fullmatch("[A-Za-z0-9_.]+", name)])
+
+    def test_the_rows_read_by_name_have_one_list_of_names_each(self):
+        # What the comparison of names rests on. A second list for one event, or other text in it, turns this red.
+        with open(os.path.join(_ROOT, "platform", "qt", "MainWindow.cpp"), encoding="utf-8") as stream:
+            source = stream.read()
+        self.assertRegex(source.split('QStringLiteral("gui_smoke.visual_state"),', 1)[1].split(".arg(", 1)[0], r'look_assist_flavor=%48" \)\s*$')
+        for event in compare._NAMED_EVENTS:
+            lists = set()
+            for call in source.split(f'QStringLiteral("{event}"),')[1:]:
+                parts = "".join(re.findall(r'"([^"]*)"', call.split(".arg(", 1)[0].split(");", 1)[0])).split()
+                self.assertTrue(all(re.fullmatch(r"[A-Za-z0-9_]+=\S+", part) for part in parts), parts)
+                lists.add(tuple(part.split("=")[0] for part in parts))
+            with self.subTest(event=event):
+                # The second list is that of a clip without sound, so both arms of one clip have the same.
+                self.assertEqual(2 if event == "play.triggered.end" else 1, len(lists), lists)
 
     def test_every_trace_line_has_one_writer(self):
-        # One writer is one source place, which is why one argument for each log is enough. A second one turns this red.
+        # One writer, with one format around the record, is what the reader knows. A second one turns this red.
         found = {}
         for top in ("src", os.path.join("platform", "qt")):
             for folder, _folders, files in os.walk(os.path.join(_ROOT, top)):

@@ -74,13 +74,8 @@ completion must start on the frame requested by the refresh. Record both luma an
 RGB on neutral surfaces. Include a
 lighting change as a control and compare complete curves across worker counts. Run
 `tools/profiling/compare_look_assist_apply.py CONTROL TREATMENT --require-dynamic --json`
-for matching smoke runs of release builds. A debug build writes its source place in brackets
-behind each trace line. Tell the tool what it is with `--control-place FILE:LINE` and
-`--treatment-place FILE:LINE`, one for each arm that is a debug build. `FILE` is the path of
-`MainWindow.cpp` as the compiler of that build got it, `LINE` is the line of the `qInfo` call in
-`logInteractionEvent`. Take both from the build and its source, not from the log that is being
-checked. The tool removes exactly that text and never guesses it. Without the argument it removes
-nothing, and strict comparison refuses a log with places.
+for matching smoke runs. Record both logs with a release build: a debug build writes its source
+place behind each trace line, and strict comparison refuses such a log.
 
 The report separates initial analysis from `dynamic_ms` and
 matches logged sampling inputs, keyframe summaries, refresh and Play positions.
