@@ -296,6 +296,35 @@ static void restoreHeadlessRawLevels( const HeadlessRawLevels &levels,
 
 }
 
+ReceiptApplier::RawState ReceiptApplier::rawState( mlvObject_t *mlvObject, processingObject_t *processingObject )
+{
+    ReceiptSettings unused;
+    const HeadlessRawLevels levels = captureHeadlessRawLevels( &unused, mlvObject, processingObject );
+    RawState state;
+    state.chromaSmooth = llrpGetChromaSmoothMode( mlvObject );
+    state.black = levels.mlvBlack;
+    state.white = levels.mlvWhite;
+    state.dngBlack = levels.dngBlack;
+    state.dngWhite = levels.dngWhite;
+    state.processingBlack = levels.processingBlack;
+    state.processingWhite = levels.processingWhite;
+    return state;
+}
+
+void ReceiptApplier::applyRawState( const RawState &state, mlvObject_t *mlvObject, processingObject_t *processingObject )
+{
+    HeadlessRawLevels levels;
+    levels.mlvBlack = state.black;
+    levels.mlvWhite = state.white;
+    levels.dngBlack = state.dngBlack;
+    levels.dngWhite = state.dngWhite;
+    levels.processingBlack = state.processingBlack;
+    levels.processingWhite = state.processingWhite;
+    ReceiptSettings unused;
+    llrpSetChromaSmoothMode( mlvObject, state.chromaSmooth );
+    restoreHeadlessRawLevels( levels, &unused, mlvObject, processingObject );   // and makes the pixel maps again
+}
+
 void ReceiptApplier::applyRawLevelsToRuntime(ReceiptSettings *receipt,
                                              mlvObject_t *mlvObject,
                                              processingObject_t *processingObject,
@@ -2477,6 +2506,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         {
             result->curveDownscale = colorDownscaleFactor;
             result->curveAnchor = anchorKeyframe;
+            result->curveRaw = rawState( mlvObject, processingObject );
         }
         LookAssistKeyframeCurve existingCurve;
         if( LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &existingCurve )

@@ -56,6 +56,7 @@ struct DynamicLookAssistRequest
         const auto &w = job.wbBounds;
         const auto &c = job.config;
         const auto &cal = job.calibration;
+        const auto &raw = job.solverRaw;
         const quint8 linKind = job.liveLinearisation.isEmpty() ? 0
             : (job.liveLinearisation == QByteArrayLiteral("none") ? 1 : 2);
         stream << version << generation
@@ -68,7 +69,8 @@ struct DynamicLookAssistRequest
                << linKind
                << cal.diso_pattern << cal.diso_auto_correction
                << cal.diso_ev_correction << cal.diso_black_delta << deadlineNs(job.deadline)
-               << quint8(job.solverStart);
+               << quint8(job.solverStart) << raw.chromaSmooth << raw.black << raw.white << raw.dngBlack << raw.dngWhite
+               << raw.processingWhite << raw.processingBlack;
         if (stream.status() != QDataStream::Ok) return {};
         if (linKind == 2) body += job.liveLinearisation;
         body += nonce;
@@ -97,6 +99,7 @@ struct DynamicLookAssistRequest
         auto &a = j.anchorKeyframe;
         auto &w = j.wbBounds;
         auto &c = j.config;
+        auto &raw = j.solverRaw;
         quint32 format = 0;
         quint8 linKind = 0;
         quint8 solverStart = 0;
@@ -110,7 +113,9 @@ struct DynamicLookAssistRequest
                >> c.maxExposureExcursion >> c.maxMiredExcursion >> c.maxTintExcursion
                >> linKind
                >> j.calibration.diso_pattern >> j.calibration.diso_auto_correction
-               >> j.calibration.diso_ev_correction >> j.calibration.diso_black_delta >> deadline >> solverStart;
+               >> j.calibration.diso_ev_correction >> j.calibration.diso_black_delta >> deadline >> solverStart
+               >> raw.chromaSmooth >> raw.black >> raw.white >> raw.dngBlack >> raw.dngWhite
+               >> raw.processingWhite >> raw.processingBlack;
         j.solverStart = solverStart == 1;
         if (format != version || stream.status() != QDataStream::Ok || linKind > 2 || solverStart > 1
             || !next.generation || (deadline != noDeadline && deadline < 1))
@@ -185,6 +190,9 @@ private:
                    && job.calibration.diso_ev_correction == 0.0
                    && job.calibration.diso_black_delta == 0)
                 : !job.solverStart && DynamicLookAssistSampler::usableCalibration(job.calibration))
+            && (job.solverStart ? job.solverRaw.chromaSmooth >= 0 && job.solverRaw.chromaSmooth <= 3
+                                      && std::isfinite(job.solverRaw.processingBlack)
+                                : job.solverRaw == ReceiptApplier::RawState())
             && job.calibration.dng_bit_depth == 0
             && job.calibration.dng_black_level == 0
             && job.calibration.dng_white_level == 0;

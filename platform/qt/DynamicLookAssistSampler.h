@@ -52,6 +52,7 @@ struct LookAssistCurveInputs
     LookAssistKeyframe anchor;
     LookAssistWhiteBalanceBounds wbBounds;
     llrawprocObject_t raw{};   // of the solver's clip, for its settings only: what it points to is freed with that clip
+    ReceiptApplier::RawState rawState;   // of that clip when it samples: not always what the receipt gives on a fresh clip
 };
 
 } // namespace lookassist
@@ -239,12 +240,14 @@ public:
         // Each private clip starts as the export's solver leaves its own when it samples, not as the player shows the clip:
         // see openConfiguredClip(). Set by useCurveInputs().
         bool solverStart = false;
+        ReceiptApplier::RawState solverRaw;   // for solverStart only
     };
 
     // Makes the job sample the curve that the export's solver would sample inline.
     static void useCurveInputs( Job &job, const lookassist::LookAssistCurveInputs &inputs )
     {
         job.solverStart = true;
+        job.solverRaw = inputs.rawState;
         job.receipt = inputs.receipt;
         job.calibration = {};   // that solver matches the Dual ISO exposures by itself
         job.downscaleFactor = inputs.downscaleFactor;
@@ -326,6 +329,22 @@ public:
         llrawprocObject_t screen = live;
         if( measured.dark_frame == 1 && screen.dark_frame == 1 ) measured.dark_frame = screen.dark_frame = 0;
         return measuredAsOnScreen( measured, screen );
+    }
+
+    // Automatic bad pixels: one map serves the whole clip, and the solver's comes from the anchor, its first frame. A frame that
+    // is sampled without a map searches its own, so each clip of a solverStart job reads the anchor first. Only for a clip whose
+    // source and index are checked. false: the anchor could not be read, and this clip would meter another picture.
+    static bool takeAnchorPixelMap( const Job &job, mlvObject_t *clip, const std::function<bool()> &cancelled )
+    {
+        ReceiptSettings receipt = job.receipt;
+        if( !job.solverStart || !receipt.rawFixesEnabled() || receipt.badPixels() != 1 ) return true;
+        const ReceiptApplier::AnalysisIoScope io( cancelled );
+        std::vector<uint16_t> anchor( size_t( getMlvWidth( clip ) ) * size_t( getMlvHeight( clip ) ) );
+        const bool read = getMlvRawFrameProcessedUint16Direct(
+            clip, uint64_t( qMax( 0, job.anchorKeyframe.frameIndex ) ), anchor.data(), nullptr ) == 0;
+        clip->llrawproc->dng_black_level = job.solverRaw.dngBlack;   // a decode can publish others
+        clip->llrawproc->dng_white_level = job.solverRaw.dngWhite;
+        return read && !cancelled();
     }
 
     static bool installCalibration( mlvObject_t *clip, const llrawproc_runtime_state_t &state )
@@ -693,16 +712,7 @@ private:
             closeConfiguredClip( clip );
             return nullptr;
         }
-        // The solver corrects levels that nobody owns after it has applied the receipt. Applying that receipt again puts such
-        // levels back to the file's, so the solver's are set once more.
-        ReceiptApplier::applyRawLevelsToRuntime( &receipt, clip, proc, false );
-        // Automatic bad pixels: one map serves the whole clip, and the solver's comes from the anchor, its first frame. A frame
-        // that is sampled without a map searches its own.
-        if( receipt.rawFixesEnabled() && receipt.badPixels() == 1 )
-        {
-            std::vector<uint16_t> anchor( size_t( getMlvWidth( clip ) ) * size_t( getMlvHeight( clip ) ) );
-            getMlvRawFrameProcessedUint16Direct( clip, uint64_t( qMax( 0, job.anchorKeyframe.frameIndex ) ), anchor.data(), nullptr );
-        }
+        ReceiptApplier::applyRawState( job.solverRaw, clip, proc );
         processingSetWhiteBalance( proc, job.anchorKeyframe.temperature,
                                    receipt_grade::tint( job.anchorKeyframe.tint ) );
         if( graded ) *graded = true;
@@ -939,6 +949,12 @@ private:
             deliver( task, std::move( result ) );
             return;
         }
+        if( !takeAnchorPixelMap( task.job, privateMlv, isCancelled ) && !isCancelled() )
+        {
+            closeConfiguredClip( privateMlv );
+            deliver( task, std::move( result ) );
+            return;
+        }
         if( !isCancelled() )
         {
             lookassist::LookAssistKeyframeCurve curve;
@@ -963,7 +979,8 @@ private:
                         sourceMatched = false;
                         break;
                     }
-                    extraMlvObjects.push_back( extra );
+                    if( takeAnchorPixelMap( task.job, extra, isCancelled ) ) extraMlvObjects.push_back( extra );
+                    else closeConfiguredClip( extra );
                 }
                 else if( extra )
                 {

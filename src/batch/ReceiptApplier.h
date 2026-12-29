@@ -125,6 +125,22 @@ public:
                                         uint32_t analysisFrame,
                                         bool masterScenePass = false);
 
+    // The levels and the chroma smoothing that a clip is decoded with. The solver can leave them different from what its receipt
+    // gives on a fresh clip: it restores a baseline in the receipt only, and it takes a white over the range of the bit depth.
+    struct RawState
+    {
+        int chromaSmooth = 0, black = 0, white = 0, dngBlack = 0, dngWhite = 0, processingWhite = 0;
+        float processingBlack = 0.0f;
+        bool operator==( const RawState &other ) const
+        {
+            return chromaSmooth == other.chromaSmooth && black == other.black && white == other.white
+                && dngBlack == other.dngBlack && dngWhite == other.dngWhite
+                && processingWhite == other.processingWhite && processingBlack == other.processingBlack;
+        }
+    };
+    static RawState rawState( mlvObject_t *mlvObject, processingObject_t *processingObject );
+    static void applyRawState( const RawState &state, mlvObject_t *mlvObject, processingObject_t *processingObject );
+
     // Returned only after the final safety pass, including a possible master-scene retry.
     struct AnalysisResult
     {
@@ -139,6 +155,7 @@ public:
         // What the dynamic curve of this grade is sampled with, beside bounds. curveDownscale is 0 when the grade gets none.
         int curveDownscale = 0;
         lookassist::LookAssistKeyframe curveAnchor;
+        RawState curveRaw;
         bool curveDeferred = false;      // the caller asked for no sampled curve, and one is still to be sampled
     };
     // Deferred: everything but the sampled dynamic curve, which the caller samples later (DynamicLookAssistSampler). A saved

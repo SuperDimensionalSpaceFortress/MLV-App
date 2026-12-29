@@ -150,11 +150,16 @@ TEST(LookAssistSamplerProcess, RequestCarriesTheStartOfTheSolver)
     {
         auto request = sampleRequest();
         request.job.solverStart = solverStart;
+        if (solverStart) request.job.solverRaw = {3, 2047, 16500, 2048, 16501, 16502, 2047.5f};
         const auto bytes = request.encode(parts, sampleXml);
         Request result;
         ASSERT_TRUE(Request::decode(bytes, request.job.clipPath, parts, sampleXml, result));
         ASSERT_EQ(solverStart, result.job.solverStart);
+        ASSERT_TRUE(result.job.solverRaw == request.job.solverRaw);
     }
+    auto stray = sampleRequest();
+    stray.job.solverRaw.white = 1;   // of a solver's clip, in a job that starts as the player's
+    ASSERT_TRUE(stray.encode(parts, sampleXml).isEmpty());
     // That solver matches the exposures by itself: a job with the match on screen as well is a mistake.
     auto both = sampleRequest();
     both.job.calibration = {-1, -1, -3.0, 7, 0, 0, 0};
@@ -986,7 +991,8 @@ namespace {
 // A copy of a tracked clip as a manual lens records it, without an aperture, which is what sends it down that route. At 0.8
 // frames a second the solver's own schedule (a sample every 1.25 s) takes every frame, so a few frames give enough samples
 // for several workers.
-QString manualLensClip(const QTemporaryDir &dir, const QString &fixture)
+// headerWhite: another white level for the header, or 0.
+QString manualLensClip(const QTemporaryDir &dir, const QString &fixture, int headerWhite = 0)
 {
     QFile source(fixture);
     if (!source.open(QIODevice::ReadOnly)) return QString();
@@ -1005,6 +1011,7 @@ QString manualLensClip(const QTemporaryDir &dir, const QString &fixture)
             bytes[at + 20] = bytes[at + 21] = 0;   // mlv_lens_hdr_t::aperture
             ++lenses;
         }
+        if (headerWhite && bytes.mid(at, 4) == "RAWI") put32(at + 52, quint32(headerWhite));   // raw_info.white_level
         at += size;
     }
     if (!lenses) return QString();
@@ -1034,10 +1041,11 @@ struct Solve
     bool ok = false;
     int samplingRuns = 0;
 
-    Solve(const QString &path, const ReceiptSettings &receipt, CurveSampling sampling) : open(path), grade(receipt)
+    Solve(const QString &path, const ReceiptSettings &receipt, CurveSampling sampling, bool validateLevels = true)
+        : open(path), grade(receipt)
     {
         ASSERT_TRUE(open.clip != nullptr);
-        const rawlevels::Policy policy = rawlevels::importPolicy(true);
+        const rawlevels::Policy policy = rawlevels::importPolicy(validateLevels);
         ReceiptApplier::applyToMlv(&grade, open.clip, open.proc, &policy, ReceiptApplier::DualIsoSelection::ImportedReceipt);
         ASSERT_TRUE(ReceiptApplier::useManualDualIsoAnchor(open.clip));
         const int before = ReceiptApplier::dynamicCurveSamplingRuns();
@@ -1050,7 +1058,8 @@ struct Solve
     {
         Sampler::Job next = clipJob(path, lastFrame, workers);
         next.config = LookAssistDynamicConfig();
-        LookAssistCurveInputs inputs{grade, decision.curveDownscale, decision.curveAnchor, decision.bounds, *open.clip->llrawproc};
+        LookAssistCurveInputs inputs{grade, decision.curveDownscale, decision.curveAnchor, decision.bounds, *open.clip->llrawproc,
+                                     decision.curveRaw};
         Sampler::useCurveInputs(next, inputs);
         return next;
     }
@@ -1175,6 +1184,71 @@ TEST(LookAssistSamplerProcess, TheBackgroundCurveIsTheSolversInlineCurve)
         ASSERT_TRUE(child.result.sampledInChild);
         ASSERT_EQ(expected, child.result.curve.serialize().toStdString());
     }
+}
+
+// Adversary A1 and A2 on b553d1856. The solver can leave its clip in a RAW state that its receipt does not give on a fresh clip:
+// a white over the range of the bit depth, which an explicit receipt level is cut to, and the chroma smoothing of a receipt
+// whose baseline holds another one. The background clips decode with the solver's.
+TEST(LookAssistSamplerProcess, TheBackgroundCurveStartsFromTheSolversRawState)
+{
+    if (!QFile::exists(largeClip())) SKIP_TEST("the large clip fixture is not available");
+    const QTemporaryDir dir;
+    constexpr int last = 6;
+    const auto same = [&](const QString &path, const ReceiptSettings &receipt, bool validateLevels, auto state) {
+        ASSERT_FALSE(path.isEmpty());
+        Solve whole(path, receipt, CurveSampling::Inline, validateLevels);
+        Solve deferred(path, receipt, CurveSampling::Deferred, validateLevels);
+        ASSERT_TRUE(whole.ok && !whole.decision.fallback && deferred.ok);
+        state(deferred);
+        const std::string expected = whole.grade.lookAssistKeyframes().toStdString();
+        const Arm four = runArm(deferred.job(path, last, 4), {});
+        const Arm child = runArm(deferred.job(path, last, 4), childFor(path));
+        std::printf("inline     : %s\nbackground : %s\n", expected.c_str(), four.result.curve.serialize().toStdString().c_str());
+        ASSERT_FALSE(expected.empty());
+        ASSERT_EQ(expected, four.result.curve.serialize().toStdString());
+        ASSERT_TRUE(child.result.sampledInChild);
+        ASSERT_EQ(expected, child.result.curve.serialize().toStdString());
+    };
+
+    const QTemporaryDir high;
+    same(manualLensClip(high, largeClip(), 16500), ungraded(last), false, [](Solve &solve) {
+        ASSERT_EQ(16500, solve.decision.curveRaw.white);
+        ASSERT_EQ(16500, solve.grade.rawWhite());
+    });
+
+    ReceiptSettings restored = ungraded(last);
+    restored.setChromaSmooth(3);
+    restored.setLookAssistBaselineValid(true);
+    restored.setLookAssistBaselineTemperature(-1);
+    restored.setLookAssistBaselineRawBlack(-1);
+    restored.setLookAssistBaselineRawWhite(-1);
+    restored.setLookAssistBaselineChromaSmooth(1);
+    same(manualLensClip(dir, largeClip()), restored, true, [](Solve &solve) {
+        ASSERT_EQ(3, solve.decision.curveRaw.chromaSmooth);
+        ASSERT_EQ(1, solve.grade.chromaSmooth());
+    });
+}
+
+// Adversary A4 on b553d1856: a clip whose anchor could not be read has no map of the anchor, so it takes no part in the curve.
+TEST(LookAssistSamplerProcess, AClipWithoutTheAnchorsPixelMapIsRefused)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const auto never = [] { return false; };
+    Sampler::Job job = clipJob(tinyClip(), 1, 1);
+    job.solverStart = true;
+    job.receipt.setRawFixesEnabled(true);
+    job.receipt.setBadPixels(1);
+    PlayerClip whole(tinyClip());
+    PlayerClip broken(tinyClip());
+    ASSERT_TRUE(whole.clip != nullptr && broken.clip != nullptr);
+    const int anchor = qMax(0, job.anchorKeyframe.frameIndex);
+    ASSERT_TRUE(anchor < int(getMlvFrames(broken.clip)));
+    broken.clip->video_index[anchor].frame_size = 0;
+    ASSERT_TRUE(Sampler::takeAnchorPixelMap(job, whole.clip, never));
+    ASSERT_FALSE(Sampler::takeAnchorPixelMap(job, broken.clip, never));
+    ASSERT_FALSE(Sampler::takeAnchorPixelMap(job, whole.clip, [] { return true; }));
+    job.receipt.setBadPixels(0);   // no map, so nothing is read
+    ASSERT_TRUE(Sampler::takeAnchorPixelMap(job, broken.clip, never));
 }
 
 // The controls of R2: on this clip, cut and receipt each of the two differences does give another curve, so the equality above

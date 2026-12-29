@@ -22651,7 +22651,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             copyLookAssistControls( entry, &grade );
             if( decision.curveDownscale > 0 )
                 entry.curveInputs = std::make_shared<const LookAssistCurveInputs>( LookAssistCurveInputs{
-                    grade, decision.curveDownscale, decision.curveAnchor, decision.bounds, measuredRaw } );
+                    grade, decision.curveDownscale, decision.curveAnchor, decision.bounds, measuredRaw, decision.curveRaw } );
             // The private solve already measured the export grade. Sampling the
             // post-grade GUI a second time can flatten its white-balance curve.
             // Only this visit's fresh measurements can satisfy automated Play.
