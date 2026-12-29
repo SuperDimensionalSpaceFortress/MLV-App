@@ -7,6 +7,7 @@
 #include "../../src/mlv_include.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -48,27 +49,67 @@ FrameResult renderedSum( mlvObject_t *video, RenderLock &renderLock, int threads
     return FrameResult::Picture;
 }
 
-/* May the pair at `first` decide, as the middle pair or in its place? It must be two frames recorded one after the other, in
- * the light and dark order of the middle pair (1.3 and 0.7 are not mirror images). The recorded number tells both: after a frame
- * that the recording lacks, the place in the clip does not. A DNG folder and an MCRAW clip are numbered by place when they are
- * opened, so a gap in them stays unseen here and is left to the vote. */
+/* Do the recorded numbers let `first` and first + 1 be neighbours? Not after a lost picture and not for a copy. A number that goes
+ * back is a restart of the counter and no gap. */
+inline bool noGapAfter( mlvObject_t *video, uint64_t first )
+{
+    const uint32_t number = video->video_index[first].frame_number;
+    const uint32_t next = video->video_index[first + 1].frame_number;
+    return next == number + 1u || next < number;
+}
+
+/* May the pair at `first` decide, as the middle pair or in its place? A pair in its place must be two frames recorded one after
+ * the other, in the light and dark order of the middle pair (1.3 and 0.7 are not mirror images). The recorded number tells both:
+ * after a frame that the recording lacks, the place in the clip does not. A DNG folder and an MCRAW clip are numbered by place
+ * when they are opened, so a gap in them stays unseen here and is left to the vote. */
 inline bool pairReplacesMiddle( mlvObject_t *video, uint64_t middle, uint64_t first )
 {
+    if( first == middle ) return noGapAfter( video, first );
     const uint32_t number = video->video_index[first].frame_number;
     return video->video_index[first + 1].frame_number == number + 1u
         && ( ( number ^ video->video_index[middle].frame_number ) & 1u ) == 0;
 }
 
+/* The middle pair (sums sum1 and sum2) says HDR: does a third picture say so too? One change of the light inside the pair of a
+ * normal clip looks the same. In an HDR clip the picture beside the pair is like the far one of the pair, after a change of the
+ * light it is like the near one. The picture after the pair is asked first, then the one before it. If neither can be used, the
+ * yes stands. Each render counts as a pair of its own in the bounds of clipIsHdr. */
+template <typename RenderLock>
+bool thirdPictureConfirms( mlvObject_t *video, RenderLock &renderLock, int threads, uint64_t middle, uint16_t *buffer,
+                           size_t words, double sum1, double sum2, int renderedPairs, int wastedRenders )
+{
+    for( const bool after : { true, false } )
+    {
+        if( after ? middle + 2 >= getMlvFrames( video ) : middle == 0 ) continue;
+        const uint64_t third = after ? middle + 2 : middle - 1;
+        if( !noGapAfter( video, after ? middle + 1 : third ) || mlvFrameIsKnownBad( video, third ) ) continue;
+        if( renderedPairs++ >= kMaxRenderedPairs || wastedRenders >= kMaxWastedRenders ) break;
+        double sum3 = 0;
+        const FrameResult result = renderedSum( video, renderLock, threads, third, buffer, words, &sum3 );
+        if( result == FrameResult::RenderFailed ) ++wastedRenders;
+        if( result != FrameResult::Picture ) continue;
+        const double toFirst = std::fabs( sum3 - sum1 );
+        const double toSecond = std::fabs( sum3 - sum2 );
+        return after ? toFirst < toSecond : toSecond < toFirst;
+    }
+    return true;
+}
+
 /* Compares two neighbouring pictures from the middle of the clip; an HDR clip alternates light and dark frames. Only real
  * pictures decide: a pair with an unreadable frame or a failed render is passed over for the next one outwards. The middle
- * pair decides alone, unless the numbers show a gap inside it. Without it the replacement pairs vote, and the first answer with
- * two votes wins: in a single pair one change of the light in a normal clip looks like HDR, and one gap that the numbers do not
- * show looks like no HDR. A copy of a recorded pair does not vote again. A clip in which the numbers allow no pair at all (they
- * never follow each other) keeps the answer of its middle pair.
+ * pair decides alone, unless the numbers show a gap inside it; its yes needs a third picture. Without it the replacement pairs
+ * vote, and the first answer with two votes wins: in a single pair one change of the light in a normal clip looks like HDR, and
+ * one gap that the numbers do not show looks like no HDR. A copy of a recorded pair does not vote again. A clip in which the
+ * numbers allow no pair at all keeps the answer of its middle pair.
  * No answer within the bounds is "not HDR", also for an HDR clip too short or too damaged for two good pairs.
- * Accepted limit: a clip that is numbered by place lacks a picture shortly before its middle, and its middle picture is
- * unreadable too. Behind the gap light and dark have changed places, so two pairs before it can both look alike to the limits
- * when light and dark differ by little (about 1.35). The answer is then "not HDR", and the HDR clip is exported unblended.
+ * Accepted limits, each with the answer "not HDR" for an HDR clip, which is then exported unblended:
+ * - A clip that is numbered by place lacks a picture shortly before its middle, and its middle picture is unreadable too. Behind
+ *   the gap light and dark have changed places, so two pairs before it can both look alike to the limits when light and dark
+ *   differ by little (about 1.35).
+ * - Light and dark differ so little at the middle of the clip that their ratio stays within the limits 0.7 and 1.3.
+ * - Every pair has a gap in its numbers, and the middle pair lacks one picture more than the others: its two pictures are then
+ *   both light or both dark.
+ * - In the vote a number that is used again after a restart of the counter counts once, so a second good pair can be passed over.
  * RenderLock has lock() and unlock(): the render thread in the app, a counting lock in the tests. */
 template <typename RenderLock>
 bool clipIsHdr( mlvObject_t *video, RenderLock &renderLock, int threads )
@@ -119,9 +160,11 @@ bool clipIsHdr( mlvObject_t *video, RenderLock &renderLock, int threads )
             }
 
             //Compare pictures
-            if( average2 == 0 ) average2 = 1;
-            const double quot = average1 / average2;
+            const double quot = average1 / ( average2 == 0 ? 1 : average2 );
             const int answer = quot > 1.3 ? 1 : ( quot < 0.7 ? 2 : 0 );
+            if( distance == 0 && answer != 0 )
+                return thirdPictureConfirms( video, renderLock, threads, middle, buffer.get(), words, average1, average2,
+                                             renderedPairs, wastedRenders );
             if( distance == 0 || ++votes[answer] == 2 ) return answer != 0;
             voted[voters++] = number;
         }

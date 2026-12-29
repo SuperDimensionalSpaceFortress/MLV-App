@@ -195,6 +195,7 @@ public:
      * render finds each one unreadable. */
     void loseSilently( const std::set<int> &frames )
     {
+        if( frames.empty() ) return;
         mlvCancelPreviewPrefetch( video() );
         for( int frame : frames )
         {
@@ -275,7 +276,7 @@ TEST(HdrClipProbe, Control_CleanAlternatingClipIsHdr)
             FlatClip clip( levels, {}, profile );
             const Answer a = probe( "control alternating", clip.video() );
             ASSERT_TRUE( a.hdr );
-            ASSERT_EQ( 2, a.locks );
+            ASSERT_EQ( 3, a.locks ); /* was 2: the third picture confirms the yes of the middle pair */
         }
     }
 }
@@ -608,4 +609,145 @@ TEST(HdrClipProbe, R19_ACopyOfARecordedPairDoesNotVoteAgain)
     const Answer a = probe( "R19", clip.video() );
     ASSERT_FALSE( a.hdr );
     ASSERT_EQ( 2, a.locks );
+}
+
+/* `before` up to the frame `change`, `after` from there on: one change of the light in a normal clip. */
+static std::vector<int> oneChange( int frames, int change, int before, int after )
+{
+    std::vector<int> levels = steady( frames, before );
+    for( size_t i = static_cast<size_t>( change ); i < levels.size(); ++i ) levels[i] = after;
+    return levels;
+}
+
+/* R20 (sol 9ae53a43 1): the light changes once, between the two middle pictures 259 and 260. */
+TEST(HdrClipProbe, R20_OneChangeOfTheLightInsideTheMiddlePairIsNotHdr)
+{
+    int wrong = 0;
+    int locks = 0;
+    for( const bool darker : { true, false } )
+    {
+        const std::vector<int> levels = oneChange( 520, 260, darker ? kLight : kDark, darker ? kDark : kLight );
+        ASSERT_TRUE( clearlyHdr( printedRatio( "R20", levels, 259 ) ) );
+        FlatClip clip( levels );
+        const Answer a = probe( darker ? "R20 light first" : "R20 dark first", clip.video() );
+        if( a.hdr ) ++wrong;
+        locks += a.locks;
+    }
+    ASSERT_EQ( 0, wrong );
+    ASSERT_EQ( 6, locks ); /* three for each clip */
+}
+
+/* R21 (sol 9ae53a43 2): the counter starts again inside the middle pair, 3 then 0. That is no gap. */
+TEST(HdrClipProbe, R21_ARestartOfTheCounterInsideTheMiddlePairIsNoGap)
+{
+    const std::vector<int> numbers = { 1, 2, 3, 0, 1, 2 };
+    {
+        FlatClip clip( { 9000, 1100, 8000, 1300, 8800, 1200 }, {}, kDefaultProfile, numbers );
+        ASSERT_EQ( 3u, clip.video()->video_index[2].frame_number );
+        ASSERT_EQ( 0u, clip.video()->video_index[3].frame_number );
+        const Answer a = probe( "R21 alternating", clip.video() );
+        ASSERT_TRUE( a.hdr );
+        ASSERT_EQ( 3, a.locks );
+    }
+    FlatClip normal( steady( 6 ), {}, kDefaultProfile, numbers );
+    const Answer a = probe( "R21 normal", normal.video() );
+    ASSERT_FALSE( a.hdr );
+    ASSERT_EQ( 2, a.locks );
+}
+
+/* R22 (guard): two frames have no third picture, so the yes stands. */
+TEST(HdrClipProbe, R22_AnAlternatingClipOfTwoFramesIsHdr)
+{
+    for( const std::vector<int> &levels : { alternating( 2, kLight, kDark ), alternating( 2, kDark, kLight ) } )
+    {
+        FlatClip clip( levels );
+        const Answer a = probe( "R22", clip.video() );
+        ASSERT_TRUE( a.hdr );
+        ASSERT_EQ( 2, a.locks );
+    }
+}
+
+/* R23 (guard): the picture after the middle pair (9) is no use, so the one before it (6) answers; without both the yes stands.
+ * Every way in which a neighbour is no use has its case: known bad, found unreadable, a failed render, a gap in the numbers. */
+TEST(HdrClipProbe, R23_WhenTheNextPictureIsNoUseTheOneBeforeThePairAnswers)
+{
+    struct Case
+    {
+        const char *name;
+        std::set<int> knownBad;
+        std::set<int> lost;
+        int failingRenders; /* from the third one on */
+        int missingNumbers; /* before place 9 */
+        int locks;
+    };
+    const std::vector<Case> cases = {
+        { "R23 after known bad", { 9 }, {}, 0, 0, 3 },     { "R23 both known bad", { 6, 9 }, {}, 0, 0, 2 },
+        { "R23 after found unreadable", {}, { 9 }, 0, 0, 4 }, { "R23 both found unreadable", {}, { 6, 9 }, 0, 0, 4 },
+        { "R23 after fails", {}, {}, 1, 0, 4 },            { "R23 both fail", {}, {}, 2, 0, 4 },
+        { "R23 gap before after", {}, {}, 0, 1, 3 },
+    };
+    for( const Case &c : cases )
+    {
+        std::vector<int> numbers;
+        std::vector<int> hdrLevels;
+        for( int place = 0; place < kFrames; ++place )
+        {
+            numbers.push_back( place < 9 ? place : place + c.missingNumbers );
+            hdrLevels.push_back( numbers.back() % 2 ? kDark : kLight );
+        }
+        const auto fails = [&c]( int n ) { return n >= 3 && n < 3 + c.failingRenders; };
+        FlatClip hdr( hdrLevels, c.knownBad, kDefaultProfile, numbers );
+        hdr.loseSilently( c.lost );
+        const Answer yes = probe( c.name, hdr.video(), fails );
+        ASSERT_TRUE( yes.hdr );
+        ASSERT_EQ( c.locks, yes.locks );
+
+        /* the same with one change of the light inside the pair, where one neighbour is left to deny it */
+        if( c.knownBad.count( 6 ) || c.lost.count( 6 ) || c.failingRenders > 1 ) continue;
+        FlatClip changed( oneChange( kFrames, 8, kLight, kDark ), c.knownBad, kDefaultProfile, numbers );
+        changed.loseSilently( c.lost );
+        const Answer no = probe( c.name, changed.video(), fails );
+        ASSERT_FALSE( no.hdr );
+        ASSERT_EQ( c.locks, no.locks );
+    }
+}
+
+/* R24 (guard): one change of the light one place before and one place behind the middle pair 7, 8. */
+TEST(HdrClipProbe, R24_OneChangeOfTheLightBesideTheMiddlePairIsNotHdr)
+{
+    for( const int change : { 7, 9 } )
+    {
+        for( const bool darker : { true, false } )
+        {
+            FlatClip clip( oneChange( kFrames, change, darker ? kLight : kDark, darker ? kDark : kLight ) );
+            const Answer a = probe( "R24", clip.video() );
+            ASSERT_FALSE( a.hdr );
+            ASSERT_EQ( 2, a.locks );
+        }
+    }
+}
+
+/* R25 (guard): an HDR clip that also gets darker between its two middle pictures. */
+TEST(HdrClipProbe, R25_AnHdrClipThatGetsDarkerAtItsMiddleStaysHdr)
+{
+    for( const bool lightFirst : { true, false } )
+    {
+        std::vector<int> levels = lightFirst ? alternating( 8, kDark, kLight ) : alternating( 8, kLight, kDark );
+        const std::vector<int> darker = lightFirst ? alternating( 8, 900, 7000 ) : alternating( 8, 7000, 900 );
+        levels.insert( levels.end(), darker.begin(), darker.end() );
+        printedRatio( "R25 middle", levels, 7 );
+        printedRatio( "R25 next", levels, 8 );
+        FlatClip clip( levels );
+        const Answer a = probe( lightFirst ? "R25 light first" : "R25 dark first", clip.video() );
+        ASSERT_TRUE( a.hdr );
+        ASSERT_EQ( 3, a.locks );
+    }
+}
+
+/* R26: all pictures are black (raw black level). The ratio of two sums of 0 is below 0.7; the third picture is like both. */
+TEST(HdrClipProbe, R26_ABlackClipIsNotHdr)
+{
+    printedRatio( "R26", steady( kFrames, 512 ), 7 );
+    FlatClip clip( steady( kFrames, 512 ) );
+    ASSERT_FALSE( probe( "R26", clip.video() ).hdr );
 }
