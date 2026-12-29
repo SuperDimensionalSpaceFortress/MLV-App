@@ -9,7 +9,9 @@
  *
  * What: the child is this same executable, started by the sampler thread. It runs the same DynamicLookAssistSampler with the
  * same job and sends the curve back, so the curve is the in-process one. Anything the child cannot take, or any failure,
- * is reported as a reason and the caller samples in-process, once. Cancellation is not a failure. */
+ * is reported as a reason and the caller samples in-process, once. Cancellation is not a failure.
+ *
+ * LOOK-ASSIST-SAMPLER-YIELDS-TO-PLAY-1: while Play is on, the child runs below the normal priority class (ChildPriority). */
 
 #include "DynamicLookAssistDelivery.h"
 
@@ -68,7 +70,7 @@ public:
     }
 
     // Whether half of the limit that runs now has passed since the last sample, or since the launch before the first one.
-    bool halfPassed(qint64) const { return false; }
+    bool halfPassed(qint64 now) const { return 2 * left(now) <= (m_records ? m_nextMs : m_firstMs); }
 
     // records: the samples read by now, in time.
     void seen(qint64 now, quint32 records)
@@ -656,11 +658,72 @@ private:
         return true;
     }
 
-    // The class at which Windows schedules the child. Not used yet, and it changes nothing.
-    struct ChildPriority
+    /* The class at which Windows schedules the child: below normal while Play is on, so that playback gets the processor first, and
+     * the class it was started with at any other time. Half of a silence limit without a sample gives that one back too, until the
+     * next sample: giving way must not be what runs a child into the limit. A change that fails is told and changes nothing else. */
+    class ChildPriority
     {
-        ChildPriority(const QString &, qint64, const Options &) {}
-        void apply(qint64, const DynamicLookAssistSilence &) {}
+    public:
+        // Directly after the launch, while QProcess holds the child, so that the pid is no other process's.
+        ChildPriority(const QString &launch, qint64 pid, const Options &options)
+            : m_launch(launch), m_playing(options.playing), m_set(options.setPriorityClass)
+        {
+            if (!m_playing) return;
+            m_process = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, DWORD(pid));
+            m_own = m_process ? GetPriorityClass(m_process) : 0;
+            if (!m_own) tell(m_launch, "priority_not_set error=" + QByteArray::number(qulonglong(GetLastError())));
+            m_ownName = higherName(m_own);
+        }
+        ChildPriority(const ChildPriority &) = delete;
+        ChildPriority &operator=(const ChildPriority &) = delete;
+        ~ChildPriority() { if (m_process) CloseHandle(m_process); }
+
+        // now: ms since the launch. Asked again and again; it calls Windows only when the class has to change.
+        void apply(qint64 now, const DynamicLookAssistSilence &silence)
+        {
+            if (!m_ownName) return;
+            const bool playing = m_playing->load();
+            const bool low = playing && !silence.halfPassed(now);
+            if (low == m_low || (low && m_refused)) return;
+            const DWORD wanted = low ? DWORD(BELOW_NORMAL_PRIORITY_CLASS) : m_own;
+            SetLastError(ERROR_SUCCESS);
+            // Read back: in a job with a class of its own Windows accepts the call and changes nothing (error=0 below).
+            if (m_set(m_process, wanted) && GetPriorityClass(m_process) == wanted)
+            {
+                m_low = low;
+                tell(m_launch, (low ? QByteArray("priority=below_normal from=") + m_ownName : QByteArray("priority=") + m_ownName)
+                    + " at_ms=" + QByteArray::number(now) + (low ? "" : playing ? " reason=silence" : " reason=play_stopped"));
+                return;
+            }
+            const QByteArray error = " error=" + QByteArray::number(qulonglong(GetLastError()));
+            bool &told = low ? m_refused : m_kept;   // the way down is tried once, the way back at each look
+            if (!told) tell(m_launch, (low ? "priority_not_set" : "priority_not_restored") + error);
+            told = true;
+        }
+
+    private:
+        // The name of a class above below normal; nothing for any other, which is left alone. Their numbers are in no order.
+        static const char *higherName(DWORD priorityClass)
+        {
+            switch (priorityClass)
+            {
+            case NORMAL_PRIORITY_CLASS: return "normal";
+            case ABOVE_NORMAL_PRIORITY_CLASS: return "above_normal";
+            case HIGH_PRIORITY_CLASS: return "high";
+            case REALTIME_PRIORITY_CLASS: return "realtime";
+            default: return nullptr;
+            }
+        }
+
+        const QString m_launch;
+        const std::shared_ptr<const std::atomic<bool>> m_playing;
+        BOOL (WINAPI *const m_set)(HANDLE, DWORD);
+        HANDLE m_process = nullptr;
+        DWORD m_own = 0;                    // the class the child was started with
+        const char *m_ownName = nullptr;    // null: the child keeps its class, whatever plays
+        bool m_low = false;
+        bool m_refused = false;
+        bool m_kept = false;
     };
 
     // On the sampler thread. A cancelled run returns an outcome with neither a curve nor a reason.
@@ -755,14 +818,17 @@ private:
         bool stopped = false;
         if (!jobObject.start(child, cancelled, stopped)) return stopped ? Outcome() : fallback(QStringLiteral("launch_failed"));
         const qint64 pid = child.processId();
+        DynamicLookAssistSilence silence(options.firstSampleMs, options.noProgressMs);
+        ChildPriority priority(launch, pid, options);
+        priority.apply(clock.elapsed(), silence);   // before the request: a child has nothing to sample until it has read that
 
         if (child.write(packet) != packet.size()) return fallback(QStringLiteral("request_not_sent"));
         child.closeWriteChannel();
         DynamicLookAssistFrames frames;
-        DynamicLookAssistSilence silence(options.firstSampleMs, options.noProgressMs);
         for (;;)
         {
             if (cancelled()) return {};
+            priority.apply(clock.elapsed(), silence);
             if (child.state() != QProcess::NotRunning) child.waitForFinished(silence.waitMs(clock.elapsed(), 20));
             const bool ended = child.state() == QProcess::NotRunning;   // read after this: an ended child has nothing more
             const QByteArray bytes = child.readAllStandardError();
