@@ -487,6 +487,18 @@ def find_config(start: pathlib.Path) -> pathlib.Path | None:
     return None
 
 
+def _is_stop_command(argv: list[str]) -> bool:
+    """True when the command word of `argv` is `stop`. Read from argv itself, writing nothing, because a Stop run has to know
+    before the config is read or anything is parsed. `--config` and `--repo` (or an abbreviation) take the next word."""
+    words = iter(argv)
+    for word in words:
+        if not word.startswith("-"):
+            return word == "stop"
+        if len(word) > 2 and ("--config".startswith(word) or "--repo".startswith(word)):
+            next(words, None)
+    return False
+
+
 def _autoconfigure() -> None:
     """Import-time: the tool finds its own project's config. A broken config is not fatal at
     import (the module stays unconfigured and main() reports it); nothing is guessed. The refusal is
@@ -496,9 +508,11 @@ def _autoconfigure() -> None:
     try:
         found = find_config(pathlib.Path(__file__).resolve().parent)
         if found is not None:
-            # Silent: `re` warns about some config patterns, and a write here precedes every bound on stderr.
             with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
+                # A `stop` run of the script is silent here: `re` warns about some config patterns, and a write here precedes
+                # every bound on stderr. Every other command, and an import, keeps the caller's warning filters.
+                if __name__ == "__main__" and _is_stop_command(sys.argv[1:]):
+                    warnings.simplefilter("ignore")
                 configure(load_config(found), found)
     except Refusal as e:
         CONFIG_ERROR = e
@@ -1173,10 +1187,10 @@ def require_tool_at_ref(repo: pathlib.Path, ref: str) -> None:
 
 
 def added_in(repo: pathlib.Path, ref: str, path: str) -> str | None:
-    """The commit that ADDED this path on `ref`, or None if it cannot be found. It names a card's publication key, so it
-    answers as git does with its default settings: `log.follow` and `diff.renames` are set for this one call."""
-    out = git(repo, "-c", "log.follow=false", "-c", "diff.renames=true", "log", "--diff-filter=A", "--format=%H", "-n", "1",
-              ref, "--", path)
+    """The commit that ADDED this path on `ref`, or None if it cannot be found. It names a card's publication key, so the
+    call stays the one keys were issued with: it follows the clone's settings (`log.follow`, `diff.renames`), and setting
+    either one here would give a card already sent from such a clone a new key."""
+    out = git(repo, "log", "--diff-filter=A", "--format=%H", "-n", "1", ref, "--", path)
     return out or None
 
 
@@ -2662,13 +2676,16 @@ PIN_READS = 3  # reads of a two-name range: one may straddle a commit, then two 
 
 
 def pin_range(repo: pathlib.Path, rev_range: str) -> str | None:
-    """`rev_range` with each end replaced by the commit it names now (an empty side of `..` is HEAD), so every read of one
-    check sees the same commits when a ref moves under it. A repeated name is read once, so `HEAD..HEAD` stays empty.
+    """`rev_range` with each end replaced by the commit it names now (an empty side of `..` is HEAD when another end is
+    named; dots with no end named are no range, as an empty base beside an empty tip would otherwise check nothing and pass),
+    so every read of one check sees the same commits when a ref moves under it. A repeated name is read once, so `HEAD..HEAD` stays empty.
     git reads two names one after the other even in one call, and two spellings can be one ref (`@`, `HEAD^0`, the branch
     name), so two names are read until two reads in a row agree: each value then held at one shared instant, unless a ref
     was moved and moved back between those reads, which git offers no read to rule out. None when an end does not name a
     commit, or no two reads in a row agree within PIN_READS."""
     parts = re.split(r"(\.{2,3})", rev_range)
+    if len(parts) > 1 and not any(parts[::2]):
+        return None
     ends = [end or ("HEAD" if len(parts) > 1 else "") for end in parts[::2]]
     names = list(dict.fromkeys(ends))
     previous: list[str] | None = None
@@ -5696,18 +5713,6 @@ def _apply_cli_config(argv: list[str]) -> None:
     known, _rest = pre.parse_known_args(argv)
     if known.config is not None:
         configure(load_config(known.config), known.config)
-
-
-def _is_stop_command(argv: list[str]) -> bool:
-    """True when the command word of `argv` is `stop`. Read from argv itself, writing nothing, because a Stop run has to know
-    before the config is read or anything is parsed. `--config` and `--repo` (or an abbreviation) take the next word."""
-    words = iter(argv)
-    for word in words:
-        if not word.startswith("-"):
-            return word == "stop"
-        if len(word) > 2 and ("--config".startswith(word) or "--repo".startswith(word)):
-            next(words, None)
-    return False
 
 
 def main(argv: list[str] | None = None, stuck: list[bool] | None = None) -> int:

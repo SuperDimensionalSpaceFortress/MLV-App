@@ -1656,11 +1656,16 @@ def test_a_git_that_times_out_or_will_not_start_on_the_first_reads_is_an_uncheck
     assert said.out == "" and "did NOT run" in said.err, said
 
 
+def _plain_add(src, path):
+    """The one-file log that issues a card's publication key, under the clone's own settings: None when it lists no add."""
+    return git(src, "log", "--diff-filter=A", "--format=%H", "-n", "1", "HEAD", "--", path) or None
+
+
 @pytest.mark.parametrize("follow", [None, "true", "false"])
 @pytest.mark.parametrize("renames", [None, "true", "copies", "false"])
 def test_a_card_moved_out_of_a_directory_of_its_own_name_is_still_an_add(tmp_path, monkeypatch, capsys, renames, follow):
     """The one-file log of `name.md` also matches `name.md/...`, so both ends of that move are in it and it reads as a rename.
-    Both gates count the move as an add; the publication key stays that of the commit that first added the card."""
+    Both gates count the move as an add; the publication key stays what the plain log answers under the same settings."""
     src, _ = _range_repo(tmp_path)
     for key, value in (("diff.renames", renames), ("log.follow", follow)):
         if value is not None:
@@ -1670,14 +1675,15 @@ def test_a_card_moved_out_of_a_directory_of_its_own_name_is_still_an_add(tmp_pat
     git(src, "rm", "-q", held)
     _commit(src, {SIDE_ITEM: item_text(), "agents/a.md": "a\n"}, "moves it up\n\nDoctrine-Export: outbox 20260929-side-item.md")
     assert ob.check_commits(src, f"{base}..HEAD", []) == {}
-    assert ob.added_in(src, "HEAD", SIDE_ITEM) == base
-    assert [i["source_commit"] for i in ob.load_outbox_items(src, "HEAD") if i["path"] == SIDE_ITEM] == [base]
+    issued = _plain_add(src, SIDE_ITEM)
+    assert ob.added_in(src, "HEAD", SIDE_ITEM) == issued
+    assert [i["source_commit"] for i in ob.load_outbox_items(src, "HEAD") if i["path"] == SIDE_ITEM] == [issued or "PENDING"]
     assert _stop_output(src, f"{base}..HEAD", monkeypatch, capsys) == ""
 
 
 @pytest.mark.parametrize("follow", [None, "true", "false"])
 @pytest.mark.parametrize("renames", [None, "true", "copies", "false"])
-def test_the_add_of_a_card_moved_between_directories_is_the_move_whatever_git_is_set_to(tmp_path, renames, follow):
+def test_the_publication_key_of_a_moved_card_is_the_plain_logs_answer_under_the_same_settings(tmp_path, renames, follow):
     src, _ = _range_repo(tmp_path)
     for key, value in (("diff.renames", renames), ("log.follow", follow)):
         if value is not None:
@@ -1686,7 +1692,84 @@ def test_the_add_of_a_card_moved_between_directories_is_the_move_whatever_git_is
     _commit(src, {held: item_text()}, "adds it in a directory")
     git(src, "mv", held, SIDE_ITEM)
     git(src, "commit", "-m", "moves it up")
-    assert ob.added_in(src, "HEAD", SIDE_ITEM) == git(src, "rev-parse", "HEAD")
+    assert ob.added_in(src, "HEAD", SIDE_ITEM) == _plain_add(src, SIDE_ITEM)
+
+
+def test_a_sent_card_moved_between_directories_stays_sent_with_log_follow_on(tmp_path, capsys):
+    """The receipt was issued under the clone's own settings, so debt must still find it."""
+    src = init_source(tmp_path)
+    git(src, "config", "log.follow", "true")
+    held = "doctrine-outbox/held/20260929-side-item.md"
+    first = _commit(src, {held: item_text()}, "adds it in a directory")
+    git(src, "mv", held, SIDE_ITEM)
+    git(src, "commit", "-m", "moves it up")
+    assert _plain_add(src, SIDE_ITEM) == first  # followed: what issued the receipt
+    ledger = tmp_path / "sent.jsonl"
+    body = "### Example finding\nBody text describing the finding.\n"
+    ob.append_ledger_rows(ledger, [{"key": ob.idempotency_key(first, "TRAPS.md", body)}])
+    code = ob.main(["--repo", str(src), "debt", "--ref", "master", "--ledger", str(ledger), "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert (code, out["status"], out["count"]) == (0, "OK", 0), out
+
+
+@pytest.mark.parametrize("rev_range", ["..", "...", "...."])
+def test_a_range_with_dots_and_no_end_named_is_refused_not_read_as_head(tmp_path, capsys, rev_range):
+    src, _ = _range_repo(tmp_path)
+    _commit(src, {"agents/a.md": "a\n"}, "no trailer")
+    assert ob.pin_range(src, rev_range) is None
+    assert ob.main(["check-commits", str(src), rev_range]) == 2
+    said = capsys.readouterr()
+    assert said.out == "" and f"RANGE_UNRESOLVED: {rev_range}" in said.err, said
+
+
+def test_pin_range_agrees_with_the_written_rule_on_generated_ranges(tmp_path):
+    """Oracle, from how each input is built: dots with no end named are refused; an empty end beside a named one is HEAD;
+    an end that names no commit is refused; any other end is the commit it names."""
+    src, _ = _range_repo(tmp_path)
+    _commit(src, {"src/a.cpp": "a\n"}, "second")
+    commits = {name: git(src, "rev-parse", name) for name in ("HEAD", "HEAD~1")}
+    commits[""] = commits["HEAD"]
+    ends = ["", "HEAD", "HEAD~1", "nosuch"]
+    cases = {"." * n: None for n in range(1, 10)}
+    for left, dots, right in itertools.product(ends, ["..", "..."], ends):
+        named = (left or right) and left in commits and right in commits
+        cases[f"{left}{dots}{right}"] = f"{commits[left]}{dots}{commits[right]}" if named else None
+    cases.update({"HEAD": commits["HEAD"], "nosuch": None, "": None})
+    assert {spec: ob.pin_range(src, spec) for spec in cases} == cases
+
+
+def _config_that_makes_re_warn(tmp_path):
+    config = tmp_path / "warns.json"
+    config.write_text(json.dumps({"schema": ob.CONFIG_SCHEMA, "project": "x", "tool_rel": "t.py", "default_ref": "master",
+                                  "state_dir": ".s", "finding_path_regexes": ["[a&&b]"]}), encoding="utf-8")
+    return config
+
+
+def _run_with_warnings_as_errors(tmp_path, argv):
+    env = {**os.environ, ob.CONFIG_ENV: str(_config_that_makes_re_warn(tmp_path)), "PYTHONWARNINGS": "error::FutureWarning"}
+    return subprocess.run([sys.executable, *argv], stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=60)
+
+
+@pytest.mark.parametrize("command", [("check-commits", "HEAD..HEAD"), ("session-start",)], ids=["check-commits", "session-start"])
+def test_a_warning_made_an_error_still_ends_a_command_that_is_not_stop(tmp_path, command):
+    src, _ = _range_repo(tmp_path)
+    tool = str(REPO_ROOT / "tools" / "coordination" / "doctrine_outbox.py")
+    done = _run_with_warnings_as_errors(tmp_path, [tool, command[0], str(src), *command[1:]])
+    assert (done.returncode, done.stdout) == (1, b"") and b"FutureWarning" in done.stderr, done
+
+
+def test_a_warning_made_an_error_does_not_reach_stop_run_as_a_script(tmp_path):
+    src, _ = _range_repo(tmp_path)
+    tool = str(REPO_ROOT / "tools" / "coordination" / "doctrine_outbox.py")
+    done = _run_with_warnings_as_errors(tmp_path, [tool, "stop", str(src), "--ref", "missing-base"])
+    assert (done.returncode, done.stdout) == (0, b""), done
+    assert b"did NOT run" in done.stderr and b"FutureWarning" not in done.stderr, done
+
+
+def test_an_import_of_the_tool_keeps_the_callers_warning_filters_whatever_its_argv_says(tmp_path):
+    code = "import sys; sys.path.insert(0, sys.argv[2]); import doctrine_outbox"
+    done = _run_with_warnings_as_errors(tmp_path, ["-c", code, "stop", str(REPO_ROOT / "tools" / "coordination")])
+    assert done.returncode == 1 and b"FutureWarning" in done.stderr, done
 
 
 def _drop_tree(src, rev):
