@@ -22346,7 +22346,10 @@ class UnreadableMetricIsNotAMissedTargetTests(EvidenceFactory, unittest.TestCase
             for value, op, wanted, passes, failures, unreadable in (
                     ([t, "3"], "gt", ["int", "0"], True, [], []), (["int", "3"], "gt", [t, "0"], True, [], []), ([t, "3"], "ne", [t, "0"], True, [], []),
                     ([t, "0"], "gt", ["int", "0"], False, ["rows gt 0 failed (actual 0)"], []), (["int", "0"], "gt", [t, "0"], False, ["rows gt 0 failed (actual 0)"], []),
-                    (["bool", "true"], "ne", [t, "0"], False, [true_why], ["rows"]), (["bool", "true"], "eq", [t, "1"], False, [true_why], ["rows"])):
+                    (["bool", "true"], "ne", [t, "0"], False, [true_why], ["rows"]), (["bool", "true"], "eq", [t, "1"], False, [true_why], ["rows"]),
+                    # a wanted text keeps its rule: a number metric meets the text of the same number, and no other
+                    ([t, "3"], "eq", ["string", "3.0"], True, [], []), ([t, "3"], "eq", ["string", "3.5"], False, ["rows eq 3.5 failed (actual 3)"], []),
+                    ([t, "3"], "ne", ["string", "3.5"], True, [], []), ([t, "3"], "eq", ["string", "x"], False, ["rows eq x failed (actual 3)"], [])):
                 cases.append({"value": value, "op": op, "want": wanted})
                 want.append({"pass": passes, "failures": failures, "unreadable": unreadable})
         for text in ("NaN", "Infinity", "-Infinity"):
@@ -22431,7 +22434,7 @@ class UnreadableMetricIsNotAMissedTargetTests(EvidenceFactory, unittest.TestCase
         """JSON yields a [bigint] there. The metric copy dropped it (`metric absent`); the receipt comparison must not round two of them to one double."""
         proc, out = run_pwsh_json("$s = '{\"rows\":99999999999999999999}' | ConvertFrom-Json\n$m = Get-DvVerbatimMetrics -Summary $s -EvidenceManifest $null\n"
                                   "$v = Test-DvCriteria -Criteria @([pscustomobject]@{ metric = 'rows'; op = 'gt'; value = 0 }) -Metrics $m\n"
-                                  "$stored = ConvertTo-Json -InputObject $m -Compress | ConvertFrom-Json\n$other = '{\"rows\":99999999999999999998}' | ConvertFrom-Json\n"
+                                  "$stored = '{\"rows\":99999999999999999999}' | ConvertFrom-Json\n$other ='{\"rows\":99999999999999999998}' | ConvertFrom-Json\n"
                                   "$same = { param($a, $b) Test-DvJsonEquivalent $a $b }; $module = Get-Module DualVenueRunner\n"
                                   "[pscustomobject]@{ pass = $v.pass; stored = (& $module $same $stored $m); other = (& $module $same $other $m) } | ConvertTo-Json -Compress")
         self.assertIsNotNone(out, proc.stdout + proc.stderr)
