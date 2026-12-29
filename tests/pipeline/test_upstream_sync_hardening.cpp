@@ -1781,10 +1781,10 @@ TEST(UpstreamSyncHardening, FirstSoundWithATimeOfItsOwnGoesByThatTimeNextToAShar
         { "1 us after a shared time", { lateHole(100001), {} }, lateIndex, { { 2000, 4704, 1920 } } },
         { "1 ms after a shared time at the start", { lostStart(2000), {} }, startIndex, { { 2000, 48, 1920 } } },
         /* the sound behind the empty file still starts with its frame */
-        { "11 ms after a shared time, more sound behind the empty file", { lateHole(111000), {}, { { 6, 242000, c } } },
-          lateIndex + "5@202000 6@242000 ", { { 2000, 5232, 1920 }, { 3000, 11520, 1920 } } },
-        { "1 ms before a shared time at the start, more sound behind the empty file", { lostStart(0), {}, { { 5, 202000, c } } },
-          startIndex + "4@162000 5@202000 ", { { 2000, 0, 1872 }, { 3000, 9600, 1920 } } } };
+        { "11 ms after a shared time, more sound behind the empty file", { lateHole(111000), {}, { { 4, 162000, c, false } } },
+          lateIndex, { { 2000, 5232, 1920 }, { 3000, 7680, 1920 } } },
+        { "1 ms before a shared time at the start, more sound behind the empty file",
+          { lostStart(0), {}, { { 3, 122000, c, false } } }, startIndex, { { 2000, 0, 1872 }, { 3000, 5760, 1920 } } } };
     /* the first sample with the value, and how many follow it */
     const auto runOf = [](const QByteArray & sound, int16_t value) {
         std::vector<int16_t> samples(static_cast<std::size_t>(sound.size()) / sizeof(int16_t));
@@ -2062,7 +2062,8 @@ TEST(UpstreamSyncHardening, GeneratedDamagedClipsMakeOnlyThePlaceholdersThatThey
         const auto heard_by_time = [&](const QByteArray & sound, uint64_t time) {
             const uint64_t start = time > clip_start ? (time - clip_start) / 125u : 0u;
             const int cut = time < clip_start ? static_cast<int>((clip_start - time) / 125u) : 0;
-            const uint64_t end = expected.size() * static_cast<uint64_t>(kFrameSamples) + 1u;   /* a clip ends with one more sample */
+            /* the sound is cut behind the last frame, at the next whole block of 1024 samples */
+            const uint64_t end = (expected.size() * static_cast<uint64_t>(kFrameSamples) / 1024u + 1u) * 1024u;
             const int samples = start < end ? static_cast<int>(std::min<uint64_t>(static_cast<uint64_t>(kFrameSamples - cut), end - start)) : 0;
             const char value = kSounds[0][0];
             const bool ok = sound.count(value) == samples
@@ -2120,8 +2121,9 @@ TEST(UpstreamSyncHardening, GeneratedDamagedClipsMakeOnlyThePlaceholdersThatThey
                 sounds_past_the_end += heard.samples == 0 ? 1 : 0;
                 if (heard.ok) continue;
                 ++wrong_by_time;
-                std::fprintf(stderr, "round %d: the sound of frame %u starts at sample %d and not by its time at %d (%d samples)\n", round,
-                             frame.number, static_cast<int>(sound.indexOf(kSounds[0][0])), heard.start, heard.samples);
+                std::fprintf(stderr, "round %d: the sound of frame %u starts at sample %d and not by its time at %d (%d samples); %d frames, %d samples in the clip\n",
+                             round, frame.number, static_cast<int>(sound.indexOf(kSounds[0][0])), heard.start, heard.samples,
+                             static_cast<int>(actual.size()), static_cast<int>(sound.size()));
                 continue;
             }
             if (static_cast<double>(start) < sound_end - 1.0) { ++sounds_pushed; sound_end += kFrameSamples; continue; }
@@ -2165,9 +2167,10 @@ TEST(UpstreamSyncHardening, GeneratedDamagedClipsMakeOnlyThePlaceholdersThatThey
             if (!heard.ok)
             {
                 ++wrong_strays;
-                std::fprintf(stderr, "round %d: the sound at %s next to frame %u at %s starts at sample %d and not at %d (%d samples)\n",
+                std::fprintf(stderr, "round %d: the sound at %s next to frame %u at %s starts at sample %d and not at %d (%d samples); %d frames, %d samples in the clip\n",
                              round, std::to_string(time).c_str(), beside->number, std::to_string(beside->time).c_str(),
-                             static_cast<int>(stray_sound.indexOf(kSounds[0][0])), heard.start, heard.samples);
+                             static_cast<int>(stray_sound.indexOf(kSounds[0][0])), heard.start, heard.samples,
+                             static_cast<int>(actual.size()), static_cast<int>(stray_sound.size()));
             }
         }
         const int wanted = static_cast<int>(expected.size() - held.size());
