@@ -7,7 +7,9 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
+#include <QLockFile>
 #include <QThread>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -18,9 +20,15 @@
 #include <QStringList>
 #include <QVariant>
 
+#include <cstdio>
 #include <iostream>
 #include <map>
 #include <string>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 static int run_noisy_pipeline_helper()
 {
@@ -54,6 +62,65 @@ static int run_pipeline_match_helper()
     }
     std::cerr << "PIPELINE-DATA-VERIFIED\n";
     return 0;
+}
+
+/* EXPORT-PIPELINE-OVERLAP-PROFILE-1: --pipeline-gated-reader <dir> plays an encoder that is slower than the render. It
+ * reads nothing until <dir>/gate exists. A gate that holds "die" ends it with code 7, nothing read; "close" makes it
+ * close its input and stay alive; "noise" makes it write to stderr without a pause for 10 s, nothing read; any other
+ * gate makes it copy stdin to <dir>/out. <dir>/alive.lock is held while it runs, so a test can see that it started and
+ * that it ended. Its waits for the gate and after "close" last at most 120 s each, and its reads and writes end when
+ * the test's side of the pipe goes away, so it cannot outlive a test run that was killed for long. */
+static int run_pipeline_gated_reader(const QString & dir)
+{
+#ifdef _WIN32
+    if (_setmode(_fileno(stdin), _O_BINARY) == -1) {
+        return 10;
+    }
+#endif
+    QLockFile alive(QDir(dir).filePath(QStringLiteral("alive.lock")));
+    alive.setStaleLockTime(0);
+    if (!alive.tryLock(0)) {
+        return 11;
+    }
+
+    QFile gate(QDir(dir).filePath(QStringLiteral("gate")));
+    QElapsedTimer waited;
+    waited.start();
+    while (!gate.open(QIODevice::ReadOnly)) {
+        if (waited.elapsed() > 120000) {
+            return 12;
+        }
+        QThread::msleep(5);
+    }
+    const QByteArray order = gate.readAll();
+    if (order == "die") {
+        return 7;
+    }
+    if (order == "close") {
+        std::fclose(stdin);
+        QThread::sleep(120);
+        return 16;
+    }
+    if (order == "noise") {
+        waited.start();
+        while (waited.elapsed() < 10000) {
+            std::fputs("still busy\n", stderr);
+        }
+        return 17;
+    }
+
+    QFile out(QDir(dir).filePath(QStringLiteral("out")));
+    if (!out.open(QIODevice::WriteOnly)) {
+        return 13;
+    }
+    char buffer[65536];
+    size_t got = 0;
+    while ((got = std::fread(buffer, 1, sizeof(buffer), stdin)) > 0) {
+        if (out.write(buffer, static_cast<qint64>(got)) != static_cast<qint64>(got)) {
+            return 14;
+        }
+    }
+    return out.flush() ? 0 : 15;
 }
 
 /* INAPP-BATCH-SPLIT-C-GUI-1 r5 (adversary 09c50a6c A2): helpers of BatchWorkerPool.AChildDiesWithTheWindowThatStartedIt.
@@ -262,6 +329,9 @@ int main(int argc, char ** argv)
     }
     if (helper == "--pipeline-match-helper") {
         return run_pipeline_match_helper();
+    }
+    if (helper == "--pipeline-gated-reader" && helper_has_value) {
+        return run_pipeline_gated_reader(QString::fromLocal8Bit(helper_value.c_str()));
     }
     if (helper == "--batch-pool-holder" && helper_has_value) {
         return run_batch_pool_holder(QString::fromLocal8Bit(helper_value.c_str()));

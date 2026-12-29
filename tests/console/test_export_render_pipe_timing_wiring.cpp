@@ -180,6 +180,45 @@ TEST(ExportRenderPipeTimingWiring, EveryBatchExportNoteGoesThroughTheGuardedHelp
     ASSERT_TRUE(firstStatement(functionBody(helper, QStringLiteral("double start() const"))) == QStringLiteral("return on ? mlv_stage_timing_now() : 0.0;"));
 }
 
+// EXPORT-PIPELINE-OVERLAP-PROFILE-1: the rendered export sets the encoder queue limit once, 4 frames of the size it pipes,
+// after the frame buffers are checked and before the frame loop, with the cancel check as shouldStop; and it writes the
+// pipe summary once, as the last thing before it answers success: a write that blocks must not hold the output back, so it
+// comes after the publication and after the lines that report it. A failed or cancelled export has returned before.
+TEST(ExportRenderPipeTimingWiring, TheRenderedExportBoundsTheEncoderQueueAndSummarisesItOnce)
+{
+    const QString runner = readRepoFile(QStringLiteral("src/batch/BatchRunner.cpp"));
+    const int function = runner.indexOf(QStringLiteral("int BatchRunner::exportRenderedVideoFile("));
+    ASSERT_TRUE(function > 0);
+
+    ASSERT_EQ(1, countOccurrences(runner, QStringLiteral("setQueueLimit(")));
+    const int limitAt = runner.indexOf(QStringLiteral("pipeline.setQueueLimit("));
+    ASSERT_TRUE(limitAt > function);
+    const QString limitCall = runner.mid(limitAt, runner.indexOf(QLatin1Char(';'), limitAt) + 1 - limitAt).simplified();
+    ASSERT_TRUE(limitCall == QStringLiteral("pipeline.setQueueLimit( 4 * static_cast<qint64>( ( scaled ? scaledPixels : sourcePixels ) * sizeof(uint16_t) ), &BatchRenderCancelScope::cancelled );"));
+    const int bufferCheck = runner.indexOf(QStringLiteral("could not allocate rendered-video frame buffers."), function);
+    const int loop = runner.indexOf(QStringLiteral("for( uint32_t frameIndex = cutIn - 1; frameIndex < cutOut; frameIndex++ )"), function);
+    ASSERT_TRUE(bufferCheck > function);
+    ASSERT_TRUE(limitAt > bufferCheck);
+    ASSERT_TRUE(loop > limitAt);
+
+    ASSERT_EQ(1, countOccurrences(runner, QStringLiteral("pipeSummary(")));
+    const int drainNote = runner.indexOf(QStringLiteral("stageTiming.note( MLV_STAGE_EXPORT_PIPE_DRAIN, cutOut - 1, drainStart );"), loop);
+    ASSERT_TRUE(drainNote > loop);
+    ASSERT_TRUE(runner.mid(runner.indexOf(QLatin1Char(';'), drainNote) + 1, 200).simplified().startsWith(QStringLiteral("} const QString diagnostics =")));
+    const int published = runner.indexOf(QStringLiteral("if( !BatchRunner::publishRenderedOutput( partialPath, finalPath ) )"), drainNote);
+    const int done = runner.indexOf(QStringLiteral("[BATCH] DONE %1 exported="), published);
+    const QString summary = QStringLiteral("stageTiming.pipeSummary( pipeline.queueCounters() );");
+    const int summaryAt = runner.indexOf(summary, function);
+    ASSERT_TRUE(published > drainNote);
+    ASSERT_TRUE(done > published);
+    if (summaryAt < done) std::cerr << "the pipe summary is written before the output is published and reported (BatchRunner.cpp)\n";
+    ASSERT_TRUE(summaryAt > done);
+    ASSERT_TRUE(runner.mid(summaryAt + summary.length(), 100).simplified().startsWith(QStringLiteral("return 0; }")));
+
+    const QString helper = readRepoFile(QStringLiteral("src/batch/BatchRenderStageTiming.h"));
+    ASSERT_TRUE(firstStatement(functionBody(helper, QStringLiteral("void pipeSummary("))) == QStringLiteral("if( !on ) return;"));
+}
+
 // r5 (sol r4 B5): the avir worker pool joins its threads in its destructor (platform/qt/avir/ThreadPool.h), so a note
 // written inside the pool's scope stops the clock before that join and leaves it in the untimed residual. The pool, the
 // resizer and its vars live in a block that closes BEFORE the export_scale note, and the clock starts before that block.
