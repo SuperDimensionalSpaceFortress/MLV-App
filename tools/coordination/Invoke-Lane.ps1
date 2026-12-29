@@ -403,7 +403,8 @@ function Resolve-CodexModelTier {
         throw "codex-tier-resolution-failed: unparseable or malformed resolver output for tier '$Tier' (exit $resolverExit): $($_.Exception.Message): $resolverOutputText"
     }
     if ($resolverExit -ne 0 -or -not $resolved.Ok) {
-        $resolverError = if ($resolved.Error) { $resolved.Error } else { 'unknown' }
+        $resolverError = if ($resolved.Error) { $resolved.Error } elseif ($resolverExit -ne 0) { 'no error text' } else { 'unknown' }
+        if ($resolverExit -ne 0) { $resolverError += " (exit code $resolverExit)" }
         throw "codex-tier-resolution-failed: tier '$Tier' did not resolve: $resolverError"
     }
     return [pscustomobject]@{
@@ -552,8 +553,8 @@ $CODEX_PIN_WINDOWS_SANDBOXES = @('elevated', 'unelevated')
 $CODEX_PIN_IN_FORCE_STATES = @('PINNED', 'PINNED_PREVIOUS')
 
 # All version probes of one launch share this limit and this clock: a quarter of the lane's own limit, at most 10 s. What
-# a slow answer used up is gone for the next probe, and once nothing is left no probe starts. RanOut and Faults go into the receipt.
-$CODEX_VERSION_PROBE = @{ Clock = [System.Diagnostics.Stopwatch]::new(); LimitMs = [math]::Min(10000.0, $TimeoutSec * 250.0); RanOut = $false; Faults = @() }
+# a slow answer used up is gone for the next probe, and once nothing is left no probe starts. RanOut, Failed and Faults go into the receipt.
+$CODEX_VERSION_PROBE = @{ Clock = [System.Diagnostics.Stopwatch]::new(); LimitMs = [math]::Min(10000.0, $TimeoutSec * 250.0); RanOut = $false; Failed = @(); Faults = @() }
 
 # `<exe> --version` -> the version string ('codex-cli 0.160.1' -> '0.160.1'), or $null on any
 # failure (missing exe, non-zero exit, timeout, unparseable output). Bounded; never throws.
@@ -590,7 +591,7 @@ function Get-CodexCliVersion {
         $vErr = $vProc.StandardError.ReadToEndAsync()
         $vEnded = $vProc.WaitForExit([int][math]::Ceiling((& $vLeftMs)))
         if (-not $vEnded) { $CODEX_VERSION_PROBE.RanOut = $true; return $null }
-        if ($vProc.ExitCode -ne 0) { return $null }
+        if ($vProc.ExitCode -ne 0) { $CODEX_VERSION_PROBE.Failed += @{ ExitCode = $vProc.ExitCode; ErrorText = $vErr }; return $null }
         # A process the child started can hold the pipe open after the child has ended.
         if (-not $vOut.Wait([int][math]::Ceiling((& $vLeftMs)))) { $CODEX_VERSION_PROBE.RanOut = $true; return $null }
         # The start and the read take time too: an answer counts only if there is time left after it was read.
@@ -725,8 +726,17 @@ function Resolve-CodexExe {
     return $r
 }
 
-# What the receipt says when a version probe got no answer in time or failed; '' otherwise.
+# What the receipt says when a version probe got no answer in time or failed; '' otherwise. The error text of a probe that ended with an exit
+# code is read here, at most 250 ms and inside the shared limit: after the probes that choose the install, so that it takes no time from them.
 function Get-CodexVersionProbeNote {
+    $CODEX_VERSION_PROBE.Clock.Start()
+    foreach ($failed in $CODEX_VERSION_PROBE.Failed) {
+        $waitMs = [int][math]::Floor([math]::Max(0.0, [math]::Min(250.0, $CODEX_VERSION_PROBE.LimitMs - $CODEX_VERSION_PROBE.Clock.Elapsed.TotalMilliseconds)))
+        $said = try { if ($failed.ErrorText.Wait($waitMs)) { ($failed.ErrorText.Result.Trim() -replace '\s+', ' ') -replace '(?<=\A.{300}).+' } else { 'its error text was not read in time' } }
+            catch { "its error text could not be read: $($_.Exception.GetBaseException().Message)" }
+        $CODEX_VERSION_PROBE.Faults += "a codex --version probe ended with exit code $($failed.ExitCode)$(if ($said) { ": $said" })"
+    }
+    $CODEX_VERSION_PROBE.Failed = @(); $CODEX_VERSION_PROBE.Clock.Stop()
     $notes = @($CODEX_VERSION_PROBE.Faults)
     if ($CODEX_VERSION_PROBE.RanOut) { $notes = @("a codex --version probe ran out of time (limit for all probes of this launch: $([int]$CODEX_VERSION_PROBE.LimitMs) ms)") + $notes }
     return (-join ($notes | ForEach-Object { "; $_" }))

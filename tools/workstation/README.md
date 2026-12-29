@@ -199,10 +199,10 @@ run for a dry run. The new-machine phases refuse to run on VIRTUAL-TEN unless yo
 4. `codex login`, sign in to Codex desktop and ChatGPT, then run the lane pin probe:
    `pwsh -NoProfile -File "C:\!Layi Wkspc\MLV-App\tools\coordination\Promote-CodexPin.ps1" -Version 0.168.0`.
    Lanes use only the version in `tools/coordination/codex-pin.json`, whatever `-CodexPinVersion` says.
-   After a pin move, a host that has only the old version keeps using it (its receipts say `PINNED_PREVIOUS`,
-   and a model that version never proved runs on the global CLI). Install the new version there, in the pin
-   folder that its lanes use. `-Phase Verify` says OK only when every Codex lane runs on
-   the pin; otherwise it names the lanes that do not, and why.
+   After a pin move, a host that has only the old version keeps using it (its receipts say `PINNED_PREVIOUS`;
+   a model that version never proved runs on the global CLI, with `PIN_MODEL_UNPROBED`). Install the new
+   version there, in the pin folder that its lanes use. `-Phase Verify` reports the version that the pinned
+   `codex.cmd` gave, the seconds it took, and each tier whose current model the pin does not list. The launcher decides again for each lane.
 5. Tailscale sign-in, then `tailscale ping bachelor.tail47abfa.ts.net`.
 6. BACHELOR: append `C:\Users\obabalola\.ssh\id_ed25519_bachelor.pub` to user `layib`'s authorized keys
    there, then `ssh bachelor hostname`. If `\\bachelor\mlv-agent` asks for credentials, enter them

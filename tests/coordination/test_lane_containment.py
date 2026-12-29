@@ -5050,6 +5050,7 @@ def test_codex_lane_runs_on_when_the_check_for_the_pin_throws(fixture_tree, case
 # the calls that would read the real clock or start a real process.
 FAKE_TIME_PS1 = r'''$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
 $script:now=0.0; $script:touched=0; $script:answerMs=0; $script:holdMs=0; $script:startMs=0; $script:readMs=0; $script:fault=''
+$script:exitCode=0; $script:errHoldMs=0; $script:errText=''; $script:checkMs=0; $script:there=$true; $script:started=0
 function New-FakeClock([bool]$Run=$false) {
   $c=[pscustomobject]@{Acc=0.0;At=$(if($Run){$script:now}else{$null})}
   $c | Add-Member ScriptMethod Start {if($null -eq $this.At){$this.At=$script:now}}
@@ -5060,18 +5061,22 @@ function New-FakeClock([bool]$Run=$false) {
   $c }
 function Get-FakeTicks {[int64]($script:now*[System.Diagnostics.Stopwatch]::Frequency/1000.0)}
 function New-FakeChild {
-  $script:now+=$script:startMs
+  $script:started++; $script:now+=$script:startMs
   if($script:fault -match 'start'){throw [ComponentModel.Win32Exception]::new(5,'start-was-denied')}
   $task=[pscustomobject]@{}
   $task | Add-Member ScriptMethod Wait {param($ms) $script:now+=[math]::Min($script:holdMs,$ms); $script:holdMs -le $ms}
   $task | Add-Member ScriptProperty Result {$script:now+=$script:readMs; if($script:holdMs -gt 0 -and -not $script:bounded){$script:now+=$script:holdMs}; "codex-cli 1.0.0`n"}
   $pipe=[pscustomobject]@{Task=$task}; $pipe | Add-Member ScriptMethod Close {}
   $pipe | Add-Member ScriptMethod ReadToEndAsync {if($script:fault -match 'open'){throw [IO.IOException]::new('output-was-not-opened')}; $this.Task}
-  $p=[pscustomobject]@{StandardInput=$pipe;StandardOutput=$pipe;StandardError=$pipe;ExitCode=0}
+  # r28: the error stream has a text and an end of its own: errHoldMs after the child has ended.
+  $errTask=[pscustomobject]@{Until=$script:now+$script:answerMs+$script:errHoldMs;Result=$script:errText}
+  $errTask | Add-Member ScriptMethod Wait {param($ms) $left=[math]::Max(0.0,$this.Until-$script:now); $script:now+=[math]::Min($left,$ms); $left -le $ms}
+  $errPipe=[pscustomobject]@{Task=$errTask}; $errPipe | Add-Member ScriptMethod ReadToEndAsync {$this.Task}
+  $p=[pscustomobject]@{StandardInput=$pipe;StandardOutput=$pipe;StandardError=$errPipe;ExitCode=$script:exitCode}
   $p | Add-Member ScriptMethod WaitForExit {param($ms) if($null -eq $ms){return $true}; $script:now+=[math]::Min($script:answerMs,$ms); $script:answerMs -le $ms}
   $p | Add-Member ScriptMethod Kill {param($tree) $script:killed=$tree; if($script:fault -match 'kill'){throw [ComponentModel.Win32Exception]::new(5,'kill-was-denied')}}; $p | Add-Member ScriptMethod Dispose {}
   $p }
-function Test-Path {param($LiteralPath,$PathType) $script:touched++; $true}
+function Test-Path {param($LiteralPath,$PathType) $script:touched++; $script:now+=$script:checkMs; $script:there}
 '''
 
 
@@ -5204,6 +5209,129 @@ def test_workstation_version_check_drops_an_answer_that_is_read_too_late(tmp_pat
     for (sec, *row), got in zip(cases, _run_fake_time(tmp_path, body, cases)):
         in_time, took = _late_answer_want(sec * 1000, *row)
         assert got == ["1.0.0" if in_time else "", "" if in_time else "codex.cmd --version gave no answer within %d s" % sec, took], (sec, row, got)
+
+
+NOT_READ = "error text was not read in time"
+
+
+def test_workstation_check_counts_no_answer_whose_error_text_was_not_read(tmp_path):
+    # r28 (sol 1): exit 0, a warning, and the error stream open for 1500 ms: after its wait of 1000 ms Verify took the answer.
+    cases = []
+    for sec in (1, 10, 30):
+        limit = sec * 1000
+        for answer in (0, 1, limit - 1001, limit - 1000, limit - 999, limit - 1, limit, limit + 1):
+            for hold in (0, 1, 999, 1000, 1001, 1500, limit - 1, limit, limit + 1):
+                cases += [[sec, max(0, answer), hold, code, said, clean] for code in (0, 1) for said in ("", "warning") for clean in (True, False)]
+    cases.append([30, 0, 1500, 0, "warning", True])
+    body = ("$script:bounded=$true\nfunction Invoke-GitTraceScrubbed {param($b) & $b}\n" + _fake_time(_ps_function(SETUP_SCRIPT, "Get-CodexCmdVersion"))
+            + "$out=foreach($c in (Get-Content -LiteralPath $args[0] -Raw | ConvertFrom-Json)){\n"
+            "  $script:now=0.0; $script:answerMs=$c[1]; $script:errHoldMs=$c[2]; $script:exitCode=$c[3]; $script:errText=$c[4]\n"
+            "  $r=Get-CodexCmdVersion -Exe 'x' -TimeoutSec $c[0] -NoStderr:$c[5]; ,@($r.Version,$r.Unverified,$script:now)\n}\n"
+            "[IO.File]::WriteAllText($args[1], (ConvertTo-Json -InputObject @($out) -Depth 4 -Compress))\n")
+    for case, (version, why, took) in zip(cases, _run_fake_time(tmp_path, body, cases)):
+        sec, answer, hold, code, said, clean = case; limit = sec * 1000
+        ended = answer <= limit; asks = ended and (clean or code != 0); wait = min(1000, max(0, limit - answer)) if asks else 0
+        read = asks and hold <= wait; want_took = min(answer, limit) + (min(hold, wait) if asks else 0)
+        good = ended and code == 0 and want_took < limit and (not clean or (read and not said))
+        assert took == want_took and version == ("1.0.0" if good else "") and (why == "") is good, (case, version, why, took)
+        assert (NOT_READ in why) is (asks and not read), (case, why)
+        if asks and not good: assert "(exit code %d)" % code in why or (read and not said), (case, why)
+        if read and said: assert said in why, (case, why)
+
+
+def test_workstation_check_starts_nothing_when_the_file_check_returns_too_late(tmp_path):
+    # r28 (sol 3): the check for the file came back at 10001 ms of 10000 ms, and the version child was started all the same.
+    cases = [[sec, at, there] for sec in (1, 10, 30) for at in (0, 1, sec * 500, sec * 1000 - 1, sec * 1000, sec * 1000 + 1, sec * 3000) for there in (True, False)]
+    assert [10, 10001, True] in cases
+    body = ("$script:bounded=$true\nfunction Invoke-GitTraceScrubbed {param($b) & $b}\n" + _fake_time(_ps_function(SETUP_SCRIPT, "Get-CodexCmdVersion"))
+            + "$out=foreach($c in (Get-Content -LiteralPath $args[0] -Raw | ConvertFrom-Json)){\n"
+            "  $script:now=0.0; $script:checkMs=$c[1]; $script:there=$c[2]; $script:started=0\n"
+            "  $r=Get-CodexCmdVersion -Exe 'codex.cmd' -TimeoutSec $c[0]; ,@($r.Version,$r.Unverified,$script:started)\n}\n"
+            "[IO.File]::WriteAllText($args[1], (ConvertTo-Json -InputObject @($out) -Depth 4 -Compress))\n")
+    for (sec, at, there), got in zip(cases, _run_fake_time(tmp_path, body, cases)):
+        late = "codex.cmd --version was not started: the check for the file did not return within %d s" % sec
+        want = ["", late, 0] if at >= sec * 1000 else ["1.0.0", "", 1] if there else ["", "", 0]
+        assert got == want, (sec, at, there, got)
+
+
+def _error_stays_open(folder, name, out, err, code):
+    # A script that says `out` and `err`, ends with `code` and leaves a process that holds only its error stream open for 8 s.
+    script = folder / name
+    script.write_text("import subprocess, sys\nsys.stdout.write(%r); sys.stdout.flush(); sys.stderr.write(%r); sys.stderr.flush()\n"
+                      "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=sys.stderr)\n"
+                      "sys.exit(%d)\n" % (out, err, code), encoding="utf-8")
+    return script
+
+
+def test_workstation_reports_an_error_text_that_stays_open(tmp_path):
+    # The same with real processes: the resolver behind Verify, and a codex.cmd that fails under Packages.
+    answer = _error_stays_open(tmp_path, "resolver.py", '{"ok": true, "tier": "sol", "resolvedModel": "gpt-6.2-sol"}', "warning", 0)
+    failing = _error_stays_open(tmp_path, "fails.py", "", "Error: spawn codex.exe EACCES", 1)
+    exe = tmp_path / "codex-pin" / "2.0.0" / "node_modules" / ".bin" / "codex.cmd"; exe.parent.mkdir(parents=True)
+    exe.write_text(f'@echo off\r\n"{sys.executable}" "{failing}"\r\nexit /b 1\r\n', encoding="ascii")
+    driver = tmp_path / "driver.ps1"
+    driver.write_text("$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest\n" + _packages_pin_lines() + _setup_pin_code()
+                      + _ps_function(SETUP_SCRIPT, "Get-CodexLaneModels").replace("foreach ($tier in 'sol', 'luna', 'terra', 'astra')", "foreach ($tier in @('sol'))")
+                      + "$m=Get-CodexLaneModels -Python $args[1] -Resolver $args[2]; \"MODEL [$($m['sol'].Version)] $($m['sol'].Unverified)\"\n", encoding="utf-8")
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(driver), str(tmp_path), sys.executable, str(answer)], text=True, capture_output=True, timeout=90)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    model = next(l for l in r.stdout.splitlines() if l.startswith("MODEL "))
+    assert model.startswith("MODEL [] ") and "(exit code 0)" in model and NOT_READ in model, r.stdout
+    lines = [l for l in r.stdout.splitlines() if l.startswith("LOG ")]
+    assert "NPM" not in r.stdout and len(lines) == 2 and all("NOT VERIFIED" in l and "(exit code 1)" in l and NOT_READ in l for l in lines), r.stdout
+
+
+def test_codex_version_probe_names_the_exit_code_and_leaves_the_next_probe_its_time(tmp_path):
+    # r28 (sol 2): a version child that ended with exit code 1 left no word about it. Its error text is read after the probes, so
+    # the next probe has exactly the time it had before, however long the error stream stays open.
+    cases = [[sec, first, hold, said, code, second] for sec in (5, 40) for limit in (min(10000, sec * 250),)
+             for first in (0, 1, limit - 250, limit - 1) for hold in (0, 1, 249, 250, 251, 1500, limit * 3) for said in ("", "Error: spawn codex.exe EACCES")
+             for code in (1, 7) for second in (0, 1, 249, 250, 251, limit)]
+    body = _launcher_probe_driver("  $script:answerMs=$c[1]; $script:errHoldMs=$c[2]; $script:errText=$c[3]; $script:exitCode=$c[4]\n"
+                                  "  $a=Get-CodexCliVersion -CodexExe 'x'; $script:answerMs=$c[5]; $script:errHoldMs=0; $script:errText=''; $script:exitCode=0\n"
+                                  "  $b=Get-CodexCliVersion -CodexExe 'x'; $at=$script:now; $n=Get-CodexVersionProbeNote; $end=$script:now\n"
+                                  "  ,@([string]$a,[string]$b,$at,$n,$end,((Get-CodexVersionProbeNote) -ceq $n),($script:now-$end))\n")
+    for case, got in zip(cases, _run_fake_time(tmp_path, body, cases)):
+        sec, first, hold, said, code, second = case; limit = min(10000, sec * 250)
+        at = min(limit, first + second)
+        assert got[:3] == ["", "1.0.0" if first + second < limit else "", at], (case, got)
+        read = max(0, first + hold - at) <= min(250, limit - at)
+        text = (": " + said if said else "") if read else ": its " + NOT_READ
+        assert "; a codex --version probe ended with exit code %d%s" % (code, text) == got[3][-len("; a codex --version probe ended with exit code %d%s" % (code, text)):], (case, got)
+        assert got[4] <= limit and got[5:] == [True, 0], (case, got)
+
+
+@pytest.mark.parametrize("previous", [False, True])
+def test_codex_lane_receipt_names_the_exit_code_of_a_pinned_codex_that_fails(fixture_tree, previous):
+    cmd, env, receipt, old = _previous_pin_case(fixture_tree, _previous_entry(), current_exe=True, previous_exe=previous)
+    child = fixture_tree["root"] / "pinned-child.ps1"
+    child.write_text("if($args.Count -ge 1 -and $args[0] -eq '--version'){[Console]::Error.WriteLine('Error: spawn codex.exe EACCES'); exit 1}\n" + child.read_text(encoding="ascii"), encoding="ascii")
+    r, q = _run_pin_case(cmd, env, receipt)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    stamp = q["codexExe"]
+    assert stamp["pinState"] == ("PINNED_PREVIOUS" if previous else "PIN_VERSION_MISMATCH") and stamp["path"] == str(old if previous else fixture_tree["shim"]), stamp
+    assert "a codex --version probe ended with exit code 1: Error: spawn codex.exe EACCES" in stamp["detail"], stamp
+
+
+@pytest.mark.parametrize("answer,reason", [({"ok": True, "tier": "sol", "resolvedModel": "gpt-6.2-sol"}, "no error text (exit code 7)"),
+                                           ({"ok": False, "tier": "sol", "error": "no-tier-match:sol"}, "no-tier-match:sol (exit code 7)")])
+def test_codex_lane_names_the_exit_code_of_a_resolver_that_fails(fixture_tree, answer, reason):
+    # r28 (sol 2): a good answer with exit code 7 and no error text was refused with the reason "unknown".
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol")
+    (fixture_tree["root"] / "resolve-codex-tier.py").write_text("import sys\nprint(%r)\nsys.exit(7)\n" % json.dumps(answer), encoding="utf-8")
+    r = run_lane(cmd, env)
+    assert r.returncode != 0, (r.stdout, r.stderr)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert q["state"] == "failed" and q["resolvedModel"] == "unknown"
+    assert "codex-tier-resolution-failed: tier 'sol' did not resolve: " + reason in q["failure"], q["failure"]
+
+
+def test_workstation_texts_promise_nothing_for_a_lane():
+    # r28 (hub ruling): Verify says what it measured; the launcher decides again for each lane.
+    for path in (SETUP_SCRIPT, ROOT / "tools" / "workstation" / "README.md", ROOT / "docs" / "lane-containment.md"):
+        text = re.sub(r"[\s#]+", " ", path.read_text(encoding="utf-8")).lower()
+        for promise in ("never looser", "as in a lane", "as a lane reads", "limit of a lane", "the most a lane waits", "runs on the pin", "not used by [", "lanes do not use it", "lanes use the global codex"):
+            assert promise not in text, (path.name, promise)
 
 
 # r26 (sol 4): what goes wrong in the check itself, and what must be read about it afterwards. never: the child does not answer in time.
@@ -5374,6 +5502,8 @@ CODEX_CMD_ANSWERS = {"installed": "@echo codex-cli 2.0.0\r\n", "older-version-in
 # r26 (sol 3): a pin that lanes run: a codex.cmd they can start, and a list that holds the model of the lane.
 LANE_MODEL = "gpt-6.2-sol"
 GOOD_PIN = {"version": "2.0.0", "windowsSandbox": "elevated", "probedModels": [LANE_MODEL]}
+# r28: the whole good line of Verify.
+VERIFY_GOOD_LINE = r"tracked codex lane pin 2\.0\.0 : codex\.cmd reported 2\.0\.0 in [0-9]+(\.[0-9]+)? s; the launcher decides again for each lane  \[[^\]]+codex\.cmd\]"
 
 
 def _launchable_codex(folder):
@@ -5474,7 +5604,7 @@ def test_workstation_verify_and_the_launcher_agree_on_every_pin(tmp_path):
     line = got[table.index(json.dumps(dict(GOOD_PIN, windowsSandbox="Elevated")))][3]
     assert "INVALID" in line and "windowsSandbox is 'Elevated'" in line, line
     state, runs, installed, line = got[table.index(json.dumps(dict(GOOD_PIN, probedModels=[])))][:4]
-    assert state == "PINNED" and not runs and "did not probe " + LANE_MODEL in line, line
+    assert state == "PINNED" and not runs and "not of [sol (%s)]" % LANE_MODEL in line, line
 
 
 def test_workstation_verify_and_the_launcher_agree_on_every_codex_cmd(tmp_path):
@@ -5589,11 +5719,11 @@ def test_workstation_verify_asks_for_the_model_of_every_codex_lane(tmp_path):
     got = ask()
     assert set(got["models"]) == tiers and {k: v["Version"] for k, v in got["models"].items()} == {"sol": "gpt-6.2-sol", "luna": "gpt-6-luna", "terra": "gpt-6.4-terra", "astra": "gpt-6.3-astra"}
     line = got["report"]["Line"]
-    assert got["report"]["Installed"] is False and "used by [sol, luna, astra], not used by [terra (global codex, because the pin did not probe gpt-6.4-terra)]" in line, line
+    assert got["report"]["Installed"] is False and "the pin lists the current model of [sol, luna, astra], not of [terra (gpt-6.4-terra)]" in line, line
     write_codex_models_cache(cache, slugs[:-1] + ("gpt-6-other",)); got = ask()["report"]
     assert got["Installed"] is False and "terra (current model not resolved)" in got["Line"], got
     pin.write_text(json.dumps(dict(GOOD_PIN, probedModels=list(slugs))), encoding="utf-8"); write_codex_models_cache(cache, slugs); got = ask()["report"]
-    assert got["Installed"] is True and "used by [sol, luna, terra, astra], not used by []" in got["Line"], got
+    assert got["Installed"] is True and re.fullmatch(VERIFY_GOOD_LINE, got["Line"]), got
 
 
 # r27 (sol 3): what the resolver could print for the tier TIER: stdout, stderr, exit code.
@@ -5660,9 +5790,9 @@ def test_workstation_verify_takes_no_model_from_an_answer_that_a_lane_refuses(tm
     assert r.returncode == 0, (r.stdout, r.stderr)
     report = json.loads(r.stdout)
     assert report["Installed"] is (case == "normal"), report
-    assert ("used by [sol, luna, terra, astra], not used by []" if case == "normal" else "not used by [sol (current model not resolved) the resolver") in report["Line"], report
-    # The limit that this answer was held to; a lane with a shorter -TimeoutSec waits less.
-    assert "answered within 10 s, the limit of a lane of 40 s or more" in report["Line"] and "-TimeoutSec 10 " in _ps_function(SETUP_SCRIPT, "Get-CodexLanePinReport"), report
+    assert re.fullmatch(VERIFY_GOOD_LINE, report["Line"]) if case == "normal" else "not of [sol (current model not resolved) the resolver" in report["Line"], report
+    # r28: what was measured, and who decides.
+    assert re.search(r"codex\.cmd reported 2\.0\.0 in [0-9.]+ s; .*the launcher decides again for each lane", report["Line"]) and "-TimeoutSec 10 " in _ps_function(SETUP_SCRIPT, "Get-CodexLanePinReport"), report
 
 
 @pytest.mark.parametrize("case", sorted(VERSION_CHILD))
