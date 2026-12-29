@@ -34,9 +34,10 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <list>
 #include <memory>
+#include <new>
 #include <string>
-#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -114,7 +115,8 @@ public:
         return options;
     }
 
-    static constexpr size_t maxLogLines = 256;   // that wait for stderr
+    // How many lines of the launches may wait for stderr, and how many one launch keeps until its end.
+    static constexpr size_t maxLogLines = 256;
 
     // The tests replace this by one that throws: it is called directly before a thread that writes the lines is made.
     static void (*&beforeLogThread())()
@@ -123,7 +125,7 @@ public:
         return hook;
     }
 
-    // How many threads write lines to stderr. Nothing in the player waits for them; the tests do.
+    // How many threads write lines to stderr: none or one (LogWriter). Nothing in the player waits for it; the tests do.
     static std::atomic<int> &logsUnderWay()
     {
         static std::atomic<int> count{0};
@@ -220,13 +222,140 @@ private:
         double frameRate = 0.0;
     };
 
-    // One line of a launch on the player's stderr. Its tag is not the player's, so that no reader of the player's records counts it.
-    static void tell(const QString &launch, const QByteArray &text)
+    /* The one way of the launches to the player's stderr. A sampler thread hands its lines over and goes on: a stderr that nobody reads
+     * must not hold up the end of the sampler, because closing the app waits for that. One thread writes for the whole process, and it is
+     * there only while there is something to write. What cannot be kept is lost and counted: when maxLogLines wait already, or when there
+     * is no memory or no thread for it. The count is told after the lines that were kept. A player that ends before leaves the rest out.
+     * The tag of the lines is not the player's, so that no reader of the player's records counts them. */
+    class LogWriter
     {
-        const QByteArray line = "[look-assist-sampler-timing] launch=" + launch.toLatin1() + ' ' + text + '\n';
-        std::fwrite(line.constData(), 1, size_t(line.size()), stderr);   // one call, so no other record lands inside it
-        std::fflush(stderr);
-    }
+    public:
+        // Waits for nothing but the lock, which nobody holds while writing or allocating. lost: lines that the caller could not keep.
+        static void tell(const QString &launch, const std::vector<QByteArray> &texts, quint64 lost) noexcept
+        {
+            if (texts.empty() && !lost) return;
+            std::list<QByteArray> lines;   // so that nothing below allocates
+            try
+            {
+                for (const QByteArray &text : texts)
+                    lines.push_back("[look-assist-sampler-timing] launch=" + launch.toLatin1() + ' ' + text + '\n');
+            }
+            catch (...) {}   // the others are lost
+            lost += texts.size() - lines.size();
+            Shared &all = shared();
+            bool start = false;
+            {
+                const Hold hold(all.lock);
+                while (!lines.empty() && all.lines.size() < maxLogLines) all.lines.splice(all.lines.end(), lines, lines.begin());
+                all.lost += lost + lines.size();
+                start = logsUnderWay().load() == 0;
+                if (start) ++logsUnderWay();
+            }
+            if (!start) return;
+            try
+            {
+                if (const auto hook = beforeLogThread()) hook();
+                (void)detachOrKeep(new std::thread(writeAll));
+            }
+            catch (...)   // no thread, no lines
+            {
+                const Hold hold(all.lock);
+                all.lost += all.lines.size();
+                all.lines.clear();
+                --logsUnderWay();
+            }
+        }
+
+    private:
+        struct Shared
+        {
+            SRWLOCK lock = SRWLOCK_INIT;
+            std::list<QByteArray> lines;
+            quint64 lost = 0;
+        };
+
+        struct Hold
+        {
+            SRWLOCK &lock;
+            explicit Hold(SRWLOCK &l) noexcept : lock(l) { AcquireSRWLockExclusive(&lock); }
+            Hold(const Hold &) = delete;
+            Hold &operator=(const Hold &) = delete;
+            ~Hold() { ReleaseSRWLockExclusive(&lock); }
+        };
+
+        // Never destroyed: the thread can still be there while the program ends.
+        static Shared &shared() noexcept
+        {
+            alignas(Shared) static unsigned char room[sizeof(Shared)];
+            static Shared &all = *new (room) Shared;
+            return all;
+        }
+
+        static void writeAll() noexcept
+        {
+            Shared &all = shared();
+            for (;;)
+            {
+                std::list<QByteArray> line;
+                quint64 lost = 0;
+                {
+                    const Hold hold(all.lock);
+                    if (!all.lines.empty()) line.splice(line.end(), all.lines, all.lines.begin());
+                    else if (all.lost) std::swap(lost, all.lost);
+                    else
+                    {
+                        --logsUnderWay();   // under the lock, so that the next line gets a thread of its own
+                        return;
+                    }
+                }
+                if (!line.empty())
+                {
+                    write(line.front().constData(), int(line.front().size()));
+                    continue;
+                }
+                char text[80];
+                write(text, std::snprintf(text, sizeof(text), "[look-assist-sampler-timing] lines_lost count=%lu\n", ulong(lost)));
+            }
+        }
+
+        // One call, so no other record lands inside it. Not through the C stream: this thread would have its lock for as long as nobody
+        // reads, and every other part of the player that prints would wait for that.
+        static void write(const char *text, int size)
+        {
+            const int file = _fileno(stderr);
+            if (file >= 0) (void)_write(file, text, unsigned(size));
+        }
+    };
+
+    /* The lines of one launch. They are only kept while the child is there, and LogWriter gets them when the launch has ended, on every
+     * way out. */
+    struct LaunchLog
+    {
+        const QString launch;
+        std::vector<QByteArray> lines;
+        quint64 lost = 0;
+
+        explicit LaunchLog(const QString &name) : launch(name) {}
+        LaunchLog(const LaunchLog &) = delete;
+        LaunchLog &operator=(const LaunchLog &) = delete;
+        ~LaunchLog() { LogWriter::tell(launch, lines, lost); }
+
+        // line() makes the text. When there is no memory for it, the line is lost and nothing else.
+        template <typename Line>
+        void add(Line line) noexcept
+        {
+            try
+            {
+                if (lines.size() < maxLogLines)
+                {
+                    lines.push_back(line());
+                    return;
+                }
+            }
+            catch (...) {}
+            ++lost;
+        }
+    };
 
     friend struct LookAssistTempFolderTestAccess;
 
@@ -619,7 +748,9 @@ private:
         {
             for (const Folder &folder : folders)
                 if (!folder.remove())
-                    tell(folder.launch, "folder_not_removed path=" + QDir::toNativeSeparators(folder.path).toLocal8Bit());
+                    LaunchLog(folder.launch).add([&folder]() -> QByteArray {
+                        return "folder_not_removed path=" + QDir::toNativeSeparators(folder.path).toLocal8Bit();
+                    });
         }
     };
 
@@ -678,43 +809,6 @@ private:
         return true;
     }
 
-    /* The lines about the class of one launch, each with its time. They are only kept while the child is there. When it has ended, on
-     * every way out, they are written on a thread that nothing waits for: a stderr that nobody reads must not hold up the request, a
-     * limit, a cancel or the end of the sampler. A player that ends before they are written leaves none. */
-    struct LaunchLog
-    {
-        const QString launch;
-        std::vector<QByteArray> lines;
-        quint64 lost = 0;
-
-        explicit LaunchLog(const QString &name) : launch(name) {}
-        LaunchLog(const LaunchLog &) = delete;
-        LaunchLog &operator=(const LaunchLog &) = delete;
-
-        void add(const QByteArray &line) { lines.push_back(line); }
-
-        ~LaunchLog()
-        {
-            if (lines.empty()) return;
-            std::thread *writer = nullptr;
-            ++logsUnderWay();
-            try
-            {
-                if (const auto hook = beforeLogThread()) hook();
-                writer = new std::thread([launch = launch, lines = std::move(lines)] {
-                    for (const QByteArray &line : lines) tell(launch, line);
-                    --logsUnderWay();
-                });
-            }
-            catch (const std::system_error &)   // no thread, no lines
-            {
-                --logsUnderWay();
-                return;
-            }
-            (void)detachOrKeep(writer);
-        }
-    };
-
     /* The class at which Windows schedules the child: below normal while Play is on, so that playback gets the processor first, and
      * the class it was started with at any other time. Half of a silence limit without a sample gives that one back too, until the
      * next sample, so the child has the other half at its own class. The limits stay as they are: a frame that needs most of one can
@@ -731,7 +825,7 @@ private:
             if (!m_playing) return;
             m_process = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, DWORD(pid));
             m_own = m_process ? GetPriorityClass(m_process) : 0;
-            if (!m_own) m_log.add("priority_not_set error=" + QByteArray::number(qulonglong(GetLastError())));
+            if (!m_own) addFailure("priority_not_set", GetLastError());
             m_ownName = higherName(m_own);
         }
         ChildPriority(const ChildPriority &) = delete;
@@ -752,13 +846,15 @@ private:
             if (m_set(m_process, wanted) && GetPriorityClass(m_process) == wanted)
             {
                 m_low = low;
-                m_log.add((low ? QByteArray("priority=below_normal from=") + m_ownName : QByteArray("priority=") + m_ownName)
-                    + " at_ms=" + QByteArray::number(now) + (low ? "" : playing ? " reason=silence" : " reason=play_stopped"));
+                m_log.add([&]() -> QByteArray {
+                    return (low ? QByteArray("priority=below_normal from=") + m_ownName : QByteArray("priority=") + m_ownName)
+                        + " at_ms=" + QByteArray::number(now) + (low ? "" : playing ? " reason=silence" : " reason=play_stopped");
+                });
                 return;
             }
-            const QByteArray error = " error=" + QByteArray::number(qulonglong(GetLastError()));
+            const DWORD error = GetLastError();
             bool &told = low ? m_refused : m_kept;   // the way down is tried once, the way back at each look
-            if (!told) m_log.add((low ? "priority_not_set" : "priority_not_restored") + error);
+            if (!told) addFailure(low ? "priority_not_set" : "priority_not_restored", error);
             told = true;
         }
 
@@ -771,6 +867,11 @@ private:
         }
 
     private:
+        void addFailure(const char *what, DWORD error)
+        {
+            m_log.add([&]() -> QByteArray { return what + (" error=" + QByteArray::number(qulonglong(error))); });
+        }
+
         // The name of a class above below normal; nothing for any other, which is left alone. Their numbers are in no order.
         static const char *higherName(DWORD priorityClass)
         {
@@ -874,7 +975,7 @@ private:
         auto process = std::make_unique<QProcess>();
         QProcess &child = *process;
         JobObject jobObject;
-        LaunchLog log(launch);   // before the teardown, so that its lines are written when the child has ended
+        LaunchLog log(launch);   // before the teardown, so that its lines are handed over when the child has ended
         const Teardown teardown{jobObject, process};
         child.setProcessEnvironment(env);
         child.setWorkingDirectory(settingsPath);
