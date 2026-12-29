@@ -3380,6 +3380,33 @@ CheckA1 'A6 two merge times for one PR are UNKNOWN, exit 20' ((Has $r '^UNKNOWN 
 $r = A1Merged 'a1-m-fenced' @{ 820 = @((Comment 8100000001 '2026-11-10T03:00:00Z' "``````md`n## Grok CoS ask`n```````nRetained as an example only.`n")) } @{ 820 = 2 }
 CheckA1 'A8 a fenced example heading on a merged PR is not an ask' (-not (Has $r '^\w+ pr=820\b') -and $r.exit -eq 0) "exit=$($r.exit) $($r.text)"
 
+# adversary pass 160215bd (A1, A2, A4, A5, A6)
+$r = A1Thread 'a1-b1-query-url' @($askA, $askB, (A1Reply "ACK: https://github.com/o/r/pull/999?diff=split#issuecomment-8100000001 and issuecomment-8100000002`n"))
+CheckA1 'B-A1 a query string does not hide that the link is on another PR' (A1Open $r '8100000001') $r.text
+$r = Run-Case 'a1-b2-inline' 834 (Feedback 834 'merge-when-ci-green') @((Comment 8100000002 '2026-10-15T09:30:00Z' "Reply ACK: <plan or ETA> for B.`n"), (A1Reply "ACK: https://github.com/o/r/pull/834/files#discussion_r8100000001 and issuecomment-8100000002`n" '2026-10-15T10:00:00Z'))
+[IO.File]::WriteAllText((Join-Path $WorkRoot 'a1-b2-inline\834.reviews.json'), (ConvertTo-Json -InputObject @([ordered]@{ id = 8100000001; user = [ordered]@{ login = 'layibabalola' }; state = 'COMMENTED'; submitted_at = '2026-10-15T09:00:00Z'; body = "ACK required: inline A" }) -Depth 6), $utf8)
+$r = Run-Scan -Dir (Join-Path $WorkRoot 'a1-b2-inline') -Name 'a1-b2-inline'
+CheckA1 'B-A2 a discussion_r link names its inline ask' ((Has $r '^ANSWERED pr=834 ') -and $r.exit -eq 0) "exit=$($r.exit) $($r.text)"
+$fdA2 = New-FakeDir 'a1-floor'; FakeRate $fdA2 4000 100; FakeStd $fdA2 850 @()
+$dirF = Join-Path $b1Root 'a1l-floor'; $busF = Join-Path $dirF 'bus'
+New-Item -ItemType Directory -Path (Join-Path $busF 'cos-feedback\mlv-app') -Force | Out-Null
+& git -C $busF init -q -b master 2>&1 | Out-Null
+foreach ($nm in @('pr-850.md') + @(1..19 | ForEach-Object { "pr-850-advisor$_.md" })) { [IO.File]::WriteAllText((Join-Path $busF "cos-feedback\mlv-app\$nm"), (Feedback 850 'not-merge-ready'), $utf8) }
+& git -C $busF add cos-feedback 2>&1 | Out-Null
+& git -C $busF -c user.name=t -c user.email=t@example.invalid commit -q -m 'a1 floor' 2>&1 | Out-Null
+[IO.File]::WriteAllText((Join-Path $dirF 'list.json'), '[{"number":850,"state":"OPEN"}]', $utf8)
+$env:COS_FAKE_DIR = $fdA2
+$fl = @(& pwsh -NoProfile -NonInteractive -File $Script -BusRoot $busF -Ref master -OutFile (Join-Path $dirF 'out.md') -Repo $repo -PrStateFile (Join-Path $dirF 'list.json') -GhExe $fakeCmd 2>&1 | ForEach-Object { "$_" })
+$env:COS_FAKE_DIR = ''
+CheckA1 'B-A5 twenty advisor files of one PR count one live read in the floor' (-not ($fl -match '^UNKNOWN pr=- reason=rate-limit') -and [bool]($fl -match ';floor=100;')) ($fl -join "`n")
+$r = A1Merged 'a1-b6-fence' @{ 820 = @((Comment 8100000001 '2026-11-10T03:00:00Z' "````````markdown`n```````n## Grok CoS ask`n````````n")) } @{ 820 = 2 }
+CheckA1 'B-A6 a shorter inner fence does not close a longer one' (-not (Has $r '^\w+ pr=820\b') -and $r.exit -eq 0) "exit=$($r.exit) $($r.text)"
+$a4Body = "Reply ACK: <plan or ETA> for A.`n"
+$a4Cs = @((CommentU 8100000001 '2026-10-15T08:00:00Z' '2026-10-15T11:00:00Z' $a4Body), (A1Reply "ACK: A on it`n" '2026-10-15T09:00:00Z' 8100000008), (Comment 8100000002 '2026-10-15T10:00:00Z' "Reply ACK: <plan or ETA> for B.`n"), (A1Reply "ACK: B on it`n" '2026-10-15T12:00:00Z'))
+$a4Hist = EditsJson 8100000001 '2026-10-15T08:00:00Z' '2026-10-15T11:00:00Z' @(@('2026-10-15T08:00:00Z', "Reply ACK: <plan or ETA> for A.`r`n"), @('2026-10-15T11:00:00Z', $a4Body))
+$r = Run-CaseE 'a1-b4-crlf' 835 (Feedback 835 'merge-when-ci-green' "All good.`n" '2026-10-15T07:00:00Z') $a4Cs @{ '8100000001.edits.json' = $a4Hist }
+CheckA1 'B-A4 a CRLF-only edit does not reopen an ask answered before a second one was asked' ((Has $r '^ANSWERED pr=835 by=8100000009 ') -and $r.exit -eq 0) "exit=$($r.exit) $($r.text)"
+
 Write-Output "TESTS passed=$pass failed=$fail"
 Write-Output "A1_ROWS total=$a1Total failed=$a1Fail"
 Write-Output "V1_ROWS total=$v1Total failed=$v1Fail"

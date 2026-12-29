@@ -963,10 +963,10 @@ function Test-ThreadAskText([string]$Body) {
 function Test-ReplyNamesAsk([string]$Reply, [string]$Id, [string]$Kind = 'comment', [int]$Pr = 0) {
     if (-not $Id) { return $false }
     $text = @($Reply -split '\r\n|\r|\n' | Where-Object { $_ -notmatch '^\s*>' }) -join "`n"
-    $link = '(?:[^\s()<>\[\]]*/(?:pull|issues)/(?<pr>[0-9]+)(?:/files)?#|#)?(?<kind>issuecomment-|discussion_r|pullrequestreview-)(?<id>[0-9]+)'
-    $want = if ($Kind -ceq 'review') { 'pullrequestreview-' } else { 'issuecomment-' }
+    $link = '(?:[^\s()<>\[\]#]*/(?:pull|issues)/(?<pr>[0-9]+)(?:[/?][^\s()<>\[\]#]*)?#|#)?(?<kind>issuecomment-|discussion_r|pullrequestreview-)(?<id>[0-9]+)'
+    $want = if ($Kind -ceq 'review') { @('pullrequestreview-', 'discussion_r') } else { @('issuecomment-') }   # a review ask is a submitted review or an inline comment
     foreach ($m in [regex]::Matches($text, $link)) {
-        if ($m.Groups['id'].Value -cne $Id -or $m.Groups['kind'].Value -cne $want) { continue }
+        if ($m.Groups['id'].Value -cne $Id -or $want -cnotcontains $m.Groups['kind'].Value) { continue }
         if ($Pr -gt 0 -and $m.Groups['pr'].Success -and $m.Groups['pr'].Value -cne [string]$Pr) { continue }
         return $true
     }
@@ -985,10 +985,16 @@ function Get-AskReplies($C, $Asks, $Replies, [int]$Pr) {
     $k = 0
     return , @(foreach ($r in @($Replies)) { if (@($named[$k]).Count -eq 0 -or @($named[$k]) -contains [string]$C.id) { $r }; $k++ })
 }
+# With several asks a reply after ask $C's last edit may answer another ask, so it must not spare the history read that a reply inside the edit window needs: only those are offered.
+function Get-EditAnswers($C, $Replies) {
+    $in = @($Replies | Where-Object { $null -ne $_.created -and $_.created -gt $C.created -and $_.created -le $C.updated })
+    if ($in.Count -gt 0) { return , $in }
+    return , @($Replies)
+}
 function Test-Reminder([string]$Body) { return ($Body -match '^\s*ADVISORY\s+follow-?up\b') }
 $script:headingToThread = $false
 # Fenced code blocks hold examples, not requests.
-function Remove-FencedBlocks([string]$Body) { return [regex]::Replace($Body, '(?ms)^ {0,3}(```|~~~).*?(?:^ {0,3}\1[`~]*[ \t\r]*$|\z)', '') }
+function Remove-FencedBlocks([string]$Body) { return [regex]::Replace($Body, '(?ms)^ {0,3}(`{3,}|~{3,}).*?(?:^ {0,3}\1[`~]*[ \t\r]*$|\z)', '') }   # the close is at least as long as the open
 # $Asks: objects with id, created and at (the time an answer must be strictly newer than: the newest meaningful edit). $Replies: the owner ACK: / DISTINGUISH: comments. Returns the asks still open.
 # A reply that names asks answers only those. A reply that names none answers an ask only when exactly one ask was open (asked before the reply, not yet answered) at its time.
 function Get-OpenAsks($Asks, $Replies, [int]$Pr = 0) {
@@ -1028,7 +1034,7 @@ function Get-OpenBusAsks($Comments, $Reviews, $Replies, [string]$State, [int]$Pr
     $all = @(@($cs | ForEach-Object { [pscustomobject]@{ id = [string]$_.id; kind = 'comment' } }) + @($rs | ForEach-Object { [pscustomobject]@{ id = [string]$_.id; kind = 'review' } }))
     foreach ($c in $cs) {
         $rel = Get-AskReplies $c $all $Replies $Pr
-        $t = Resolve-AskEditTime $c $(if ($null -ne $rel) { $rel } else { $Replies })
+        $t = Resolve-AskEditTime $c (Get-EditAnswers $c $(if ($null -ne $rel) { $rel } else { $Replies }))
         if ($t.err) { $unread += @(@{ id = $(if ([string]$c.id) { $c.id } else { $c.node_id }); err = $t.err }) }
         $hi += [pscustomobject]@{ id = [string]$c.id; created = $c.created; at = $t.hi; src = 'comment'; kind = 'comment'; reminder = (Test-Reminder ([string]$c.body)) }
         $lo += [pscustomobject]@{ id = [string]$c.id; created = $c.created; at = $t.lo; src = 'comment'; kind = 'comment'; reminder = (Test-Reminder ([string]$c.body)) }
@@ -2565,12 +2571,12 @@ $script:phaseMs['list'] = [long]$script:runClock.ElapsedMilliseconds
 
 # COS-SCAN-REST-BUDGET-1: size the floor by the PRs that will actually be read live: not known CLOSED / MERGED, or CLOSED / MERGED with an explicit ACK request in the bus text (the classify rules below).
 if ($script:budget.attempted) {
-    $liveCount = 0
+    $liveCount = 0; $livePrs = @{}
     foreach ($e0 in $files) {
-        if ($e0.ContainsKey('err')) { continue }
+        if ($e0.ContainsKey('err') -or $livePrs.ContainsKey($e0.pr)) { continue }   # COS-READERS-ALL-ADVISORS-1: one live read per PR, however many advisor files it has
         $st0 = if ($null -ne $stateMap -and $stateMap.ContainsKey($e0.pr)) { [string]$stateMap[$e0.pr] } else { '' }
         #   was: if ($st0 -notin @('CLOSED', 'MERGED') -or (HasAskText ([string]$e0.text) -ExplicitOnly)) { $liveCount++ }
-        if (($st0 -notin @('CLOSED', 'MERGED') -or (HasAskText ([string]$e0.text) -ExplicitOnly)) -and $null -eq (Get-CachedLive $e0.pr)) { $liveCount++ }   # r2: a PR served from the cache costs no call
+        if (($st0 -notin @('CLOSED', 'MERGED') -or (HasAskText ([string]$e0.text) -ExplicitOnly)) -and $null -eq (Get-CachedLive $e0.pr)) { $liveCount++; $livePrs[$e0.pr] = $true }   # r2: a PR served from the cache costs no call
     }
     $script:budget.floor = Get-GraphqlFloor ($liveCount + [int][math]::Ceiling($mergedRecent.Count / 3.0))   # COS-READERS-ALL-ADVISORS-1: a merged thread is one call, not the three of a bus PR
 }
@@ -3217,7 +3223,8 @@ foreach ($n in $threadNums) {
     $tFloor = $tLater
     $asks = @(foreach ($tc in @($tAskCs | Sort-Object { $_.created })) {
         $rel = if ($tAll.Count -gt 1) { Get-AskReplies $tc $tAll $tAns $n } else { $null }   # COS-READERS-ALL-ADVISORS-1: a reply names an ask, so each ask's own replies decide what is read
-        $rt = if ($null -ne $rel) { Resolve-AskEditTime $tc $rel } elseif ($isBus -and $busAsk.ContainsKey($n) -and $null -ne $tc.updated -and $tc.updated -le $busAsk[$n]) { @{ lo = $tc.created; hi = $tc.updated; err = '' } } else { Resolve-AskEditTime $tc $tAns $tLater $tFloor }   # r2 fix 2 (A1): the thread row's answer floor
+        $shadowed = ($tAll.Count -gt 1 -and $null -ne $tc.updated -and @($tAns | Where-Object { $_.created -gt $tc.created -and $_.created -le $tc.updated }).Count -gt 0 -and @($tAns | Where-Object { $_.created -gt $tc.updated }).Count -gt 0)
+        $rt = if ($null -ne $rel) { Resolve-AskEditTime $tc (Get-EditAnswers $tc $rel) } elseif ($shadowed) { Resolve-AskEditTime $tc (Get-EditAnswers $tc $tAns) } elseif ($isBus -and $busAsk.ContainsKey($n) -and $null -ne $tc.updated -and $tc.updated -le $busAsk[$n]) { @{ lo = $tc.created; hi = $tc.updated; err = '' } } else { Resolve-AskEditTime $tc $tAns $tLater $tFloor }   # r2 fix 2 (A1): the thread row's answer floor
         if ($null -ne $rt.lo -and ($null -eq $tFloor -or $rt.lo -gt $tFloor)) { $tFloor = $rt.lo }
         [pscustomobject]@{ c = $tc; lo = $rt.lo; hi = $rt.hi; err = $rt.err }
     })
