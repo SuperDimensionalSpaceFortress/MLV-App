@@ -1772,6 +1772,59 @@ def test_an_import_of_the_tool_keeps_the_callers_warning_filters_whatever_its_ar
     assert done.returncode == 1 and b"FutureWarning" in done.stderr, done
 
 
+@pytest.mark.parametrize("argv,code", [(["--help", "stop"], 1), (["-h", "stop"], 1), (["stop", ".", "--ref", "missing-base"], 0)],
+                         ids=["long-help-before-stop", "short-help-before-stop", "control-plain-stop"])
+def test_a_warning_made_an_error_is_ignored_for_stop_only_when_stop_is_what_runs(tmp_path, argv, code):
+    """Global help asked before `stop` runs instead of it, so the caller's warning filter stays."""
+    done = _run_with_warnings_as_errors(tmp_path, [str(REPO_ROOT / "tools" / "coordination" / "doctrine_outbox.py"), *argv])
+    assert (done.returncode, done.stdout) == (code, b""), done
+    assert (b"FutureWarning" in done.stderr) is (code == 1), done
+
+
+def test_the_stop_command_is_the_one_the_parser_hands_the_line_to(capsys):
+    """Differential against argparse over every command line of up to three of these words, the refused ones too: the
+    oracle is the real parser, marked where it hands the line to the `stop` command."""
+    parser = ob.build_parser()
+    stop = next(action for action in parser._actions if action.dest == "cmd").choices["stop"]
+    reached, parse = [], stop.parse_known_args
+    stop.parse_known_args = lambda *args, **kwargs: reached.append(True) or parse(*args, **kwargs)
+    words = ["stop", "check-commits", "x", "-", "-1", "--", "a b", "-a b", "-h", "--help", "--he", "--help=1", "-hx",
+             "--config", "--conf", "--config=x", "--repo", "--r", "--repo=stop", "--ref", "--bogus"]
+    cases = [list(argv) for length in range(1, 4) for argv in itertools.product(words, repeat=length)]
+    capsys.readouterr()
+    answers = [ob._is_stop_command(argv) for argv in cases]
+    assert capsys.readouterr() == ("", "")  # it runs before every bound on stderr, so it writes nothing
+    wrong = []
+    for argv, answer in zip(cases, answers):
+        reached.clear()
+        try:
+            parser.parse_args(argv)
+        except SystemExit:
+            pass
+        if answer is not bool(reached):
+            wrong.append(argv)
+    capsys.readouterr()
+    assert not wrong, (len(wrong), wrong[:20])
+
+
+@pytest.mark.parametrize("show_root", ["false", "true"])
+def test_a_first_push_counts_a_card_the_root_commit_adds_whatever_log_show_root_says(tmp_path, monkeypatch, capsys, show_root):
+    """A new branch with no remote base is judged over its whole history, root commit included. The root adds and cites
+    the card, and a later commit cites it again."""
+    src = tmp_path / "rooted"
+    src.mkdir()
+    subprocess.run(["git", "init", "-b", "master", str(src)], check=True, capture_output=True, text=True)
+    git(src, "config", "log.showRoot", show_root)
+    trailer = "\n\nDoctrine-Export: outbox 20260929-side-item.md"
+    _commit(src, {SIDE_ITEM: item_text(), "agents/a.md": "a\n"}, "root adds and cites" + trailer)
+    head = _commit(src, {"agents/b.md": "b\n"}, "cites it again" + trailer)
+    assert ob.check_commits(src, head, []) == {}
+    line = f"refs/heads/topic {head} {sorted(ob.PRE_PUSH_REFS)[0]} {'0' * 40}\n"
+    monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO(line))
+    code = ob.main(["pre-push", str(src), "origin", "url"])
+    assert code == 0, capsys.readouterr()
+
+
 def _drop_tree(src, rev):
     """Take the root tree of `rev` out of the object store, as a tree-filtered partial clone lacks it."""
     oid = git(src, "rev-parse", f"{rev}^{{tree}}")

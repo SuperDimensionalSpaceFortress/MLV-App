@@ -487,16 +487,26 @@ def find_config(start: pathlib.Path) -> pathlib.Path | None:
     return None
 
 
+class _ProbeParser(argparse.ArgumentParser):
+    """Raises where argparse would print and exit."""
+
+    def error(self, message: str):
+        raise ValueError(message)
+
+
 def _is_stop_command(argv: list[str]) -> bool:
-    """True when the command word of `argv` is `stop`. Read from argv itself, writing nothing, because a Stop run has to know
-    before the config is read or anything is parsed. `--config` and `--repo` (or an abbreviation) take the next word."""
-    words = iter(argv)
-    for word in words:
-        if not word.startswith("-"):
-            return word == "stop"
-        if len(word) > 2 and ("--config".startswith(word) or "--repo".startswith(word)):
-            next(words, None)
-    return False
+    """True when argparse hands `argv` to `stop`. A Stop run has to know before the config is read or the real parser is
+    built, so argparse reads the global options here and writes nothing. Global help asked before `stop` runs instead."""
+    probe = _ProbeParser(add_help=False)
+    probe.add_argument("-h", "--help", action="store_true")
+    probe.add_argument("--config")
+    probe.add_argument("--repo")
+    probe.add_subparsers(dest="cmd").add_parser("stop", add_help=False)  # any other command word is refused
+    try:
+        known, _rest = probe.parse_known_args(argv)
+    except ValueError:
+        return False
+    return known.cmd == "stop" and not known.help
 
 
 def _autoconfigure() -> None:
@@ -2470,8 +2480,9 @@ def is_finding_path(path: str) -> bool:
 def range_added_items(repo: pathlib.Path, rev_range: str) -> set[str]:
     """Outbox paths any commit in `rev_range` adds. `--full-history`: a path-limited log otherwise drops a merged
     side branch whose net change under OUTBOX_DIR is empty, though its commits are judged one by one.
-    `--no-renames`: with `diff.renames` on (git's default) a renamed card is not listed under its new name."""
-    return set(git_paths(repo, "log", "--full-history", "--no-merges", "--no-renames", "--diff-filter=A",
+    `--no-renames`: with `diff.renames` on (git's default) a renamed card is not listed under its new name.
+    `--root`: with `log.showRoot` off a card the root commit adds is not listed."""
+    return set(git_paths(repo, "log", "--root", "--full-history", "--no-merges", "--no-renames", "--diff-filter=A",
                          "--name-only", "--format=", rev_range, "--", OUTBOX_DIR))
 
 
@@ -2489,11 +2500,12 @@ def added_in_range_from(repo: pathlib.Path, sha: str, path: str, in_range: set[s
     Two accepted limits: a merge that differs from both parents walks both, so an add of another card under this
     name counts; of two independent adds of identical bytes git follows one, so the in-range one can be missed.
     `log.follow` off: on, a one-file log reads a copied card as a copy, not an add.
+    `--root`: with `log.showRoot` off an add by the root commit is not listed.
     `below` (range_commits) ends the walk at the start of the range, so no tree further back is needed. Each is named as
     an exclusion of its own: git still follows a merge to a parent named that way, so it picks the same side of every
     merge as an unlimited walk would."""
-    adds = git(repo, "-c", "log.follow=false", "log", "--no-merges", "--no-renames", "--diff-filter=A", "--format=%H", sha,
-               "--stdin", "--", path, input_text="".join(f"^{commit}\n" for commit in below))
+    adds = git(repo, "-c", "log.follow=false", "log", "--root", "--no-merges", "--no-renames", "--diff-filter=A", "--format=%H",
+               sha, "--stdin", "--", path, input_text="".join(f"^{commit}\n" for commit in below))
     return not in_range.isdisjoint(adds.split())
 
 
