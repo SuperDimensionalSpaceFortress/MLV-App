@@ -138,13 +138,15 @@ A_HOLDER_HEADER = r"(?:\S+ )?CLAIM_(?:HELD|STALE_BROKEN) "
 HOLDERS_OWN_END = (r"(?m)^(?:\S+ )?CLAIM_HELD .*\n(?:(?!" + A_HOLDER_HEADER + r").*\n)*"
                    r"(?!" + A_HOLDER_HEADER + r").* -> wait(?: position=\d+/\d+)?\n")
 
-# CLAIM_STALE_BROKEN prints the broken holder's runDir as it is and ends with its expiresUtc field, raw too (an unreadable claim's can be any text): the only line of the batch's own that ends so (no
-# " -> wait" and no " renewSec=" behind the field) starts such a record
-STALE_END = r" expiresUtc=(?!.* -> wait)(?!.* renewSec=)[^\n]*"
-BROKEN_STALE_RECORD = (r"(?m)^(?:\S+ )?CLAIM_STALE_BROKEN (?!.*" + STALE_END + r"$).*\n"
-                       r"(?:(?:.*\n)*?(?!(?:\S+ )?CLAIM_STALE_BROKEN ).*" + STALE_END + r"\n|(?:.*\n)*)")
+# CLAIM_STALE_BROKEN prints the broken holder's runDir as it is and ends with its expiresUtc field, raw too (an unreadable claim's can be any text, "-> wait" and "renewSec=" included): its header line is
+# whole once it has the field. A later line with the field ends a record that ran over, unless it is one of the batch's own that has the field too: a claim taken, or a hold by the book
+STALE_END = r" expiresUtc=[^\n]*"
+NOT_THE_BATCHS = (r"(?!(?:\S+ )?CLAIM_TAKEN batch=\d+ nonce=\S+ expiresUtc=\S+ renewSec=\S+ ttlSec=\S+$)"
+                  r"(?!(?:\S+ )?CLAIM_HELD .* -> wait(?: position=\d+/\d+)?$)")
+BROKEN_STALE_RECORD = (r"(?m)^(?:\S+ )?CLAIM_STALE_BROKEN (?!.* expiresUtc=).*\n"
+                       r"(?:(?:.*\n)*?(?!(?:\S+ )?CLAIM_STALE_BROKEN )" + NOT_THE_BATCHS + r".*" + STALE_END + r"\n|(?:.*\n)*)")
 STALE_OWN_END = (r"(?m)^(?:\S+ )?CLAIM_STALE_BROKEN .*\n(?:(?!" + A_HOLDER_HEADER + r").*\n)*"
-                 r"(?!" + A_HOLDER_HEADER + r").*" + STALE_END + r"\n")
+                 r"(?!" + A_HOLDER_HEADER + r")" + NOT_THE_BATCHS + r".*" + STALE_END + r"\n")
 
 
 # (a kind's header, how a whole record line of that kind ends)
@@ -158,7 +160,7 @@ def a_whole_record(line: str) -> bool:
 def run_over_lines(lines: list[str]) -> set[int]:
     """A line that ends as a kind of record does but has not its header is the last line of a record whose holder text had a line break. That record began at a header of the kind that has no end of its own:
     at the earliest, for a holder can write such a header inside its text too. With none, it began at any header before that line, for a holder can write whole headers (sol r9 B2), so at the first.
-    From there to that line, every line that is not a whole record is the holder's."""
+    From there to that line, every line that is not a whole record of that kind is the holder's. That line closes the record, so a later one looks no further back for a header with no end."""
     bare = [line.removesuffix("\n") for line in lines]
     dropped: set[int] = set()
     for header, end in HOLDER_RECORDS:
@@ -167,8 +169,9 @@ def run_over_lines(lines: list[str]) -> set[int]:
             if re.match(header, line):
                 first = i if first is None else first
                 unended = i if unended is None and not re.fullmatch(end, line) else unended
-            elif first is not None and re.fullmatch(end, line):
-                dropped.update(j for j in range(first if unended is None else unended, i + 1) if not a_whole_record(bare[j]))
+            elif first is not None and re.match(NOT_THE_BATCHS, line) and re.fullmatch(end, line):
+                dropped.update(j for j in range(first if unended is None else unended, i + 1) if not (re.match(header, bare[j]) and re.fullmatch(end, bare[j])))
+                unended = None
     return dropped
 
 
@@ -955,7 +958,7 @@ exit $LASTEXITCODE
             # (sol r9 B1), and a gate seen ended has its last lines read. No file check stands before the open (sol r8 B1: a slow exists())
             ended = p.poll() is not None
             try:
-                if "queued=1 running=0" in whole_records(read_past_a_hold(lambda: read_log(log))):   # which begins no read once the bound is spent
+                if re.search(r"(?m)^GATE \S+ \S+ queued=1 running=0 ", whole_records(read_past_a_hold(lambda: read_log(log)))):   # the count record alone (a share path can spell the counts); no read begins once the bound is spent
                     seen.append(1)
             except FileNotFoundError:
                 pass   # no log yet
@@ -3672,8 +3675,7 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
                    "T CLAIM_STALE_BROKEN venue=bachelor reason=dead-pid ownerPid=9 runDir=%s expiresUtc=12/26/2026 23:00:00",
                    "CLAIM_STALE_BROKEN venue=bachelor reason=dead-pid ownerPid=9 runDir=%s expiresUtc=2026-12-26T23:00:00Z")
         def whole(line: str) -> bool:
-            return bool(re.fullmatch(r"(?:\S+ )?CLAIM_HELD .* -> wait(?: position=\d+/\d+)?", line)
-                        or re.fullmatch(r"(?:\S+ )?CLAIM_STALE_BROKEN .* expiresUtc=(?!.* -> wait)(?!.* renewSec=).*", line))
+            return bool(re.fullmatch(r"(?:\S+ )?CLAIM_HELD .* -> wait(?: position=\d+/\d+)?", line) or re.fullmatch(r"(?:\S+ )?CLAIM_STALE_BROKEN .* expiresUtc=.*", line))
         def as_the_batchs(template: str, lines: list[str]) -> bool:
             kind = "CLAIM_HELD " if "CLAIM_HELD " in template else "CLAIM_STALE_BROKEN "
             return whole(lines[-1]) or (whole(lines[0]) and any(re.match(r"(?:\S+ )?" + kind, line) and not whole(line) for line in lines[1:]))
@@ -3716,6 +3718,33 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
                 self.assertEqual(own_words(one + claim), one + claim)
                 forged = "T TICKET_TAKEN batch=2 ticket=0000000000000000101-p1-1.ticket.json phase=cooldown (foreign)\n"
                 self.assertEqual(own_words(f"{head}r\nearly expiresUtc=x\n{forged}last expiresUtc={expiry}\n{claim}"), claim)
+
+    def test_raw_holder_text_neither_ends_a_stale_claim_early_nor_reaches_past_its_own_record(self) -> None:
+        # adversary r10 pass 2 A1, A2, A3 (the raw expiry and run dir as the writer logs them)
+        claim = "T CLAIM_TAKEN batch=1 nonce=n expiresUtc=2026-12-26T23:00:21.0000000Z renewSec=600 ttlSec=10800\n"
+        take = "T TICKET_TAKEN batch=2 ticket=0000000000000000101-p1-1.ticket.json phase=cooldown (before the wait)\n"
+        head = "T CLAIM_STALE_BROKEN venue=bachelor reason=unreadable ownerPid=9 runDir="
+        for expiry in ("invalid -> wait", "invalid renewSec=10"):
+            with self.subTest(expiry=expiry):
+                text = f"{head}old expiresUtc={expiry}\n{claim}{take}"
+                self.assertEqual(own_words(text), text)
+        over = (("held", "T CLAIM_HELD batch=%d state=LIVE holder pid=9 runDir=r purpose=text\ntrailer -> wait position=1/1\n"),
+                ("stale", head + "text\ntrailer expiresUtc=x%d\n"))
+        for what, record in over:
+            with self.subTest("between two records that ran over", kind=what):
+                self.assertEqual(own_words(record % 1 + claim + take + record % 2), claim + take)
+        with self.subTest("a whole hold written inside a stale claim's run dir"):
+            forged = "T CLAIM_HELD batch=1 state=BUSY holder BUSY -> wait\n"
+            self.assertNotRegex(own_words(f"{head}old expiresUtc=x\n{forged}last expiresUtc=invalid\n"), r"(?m)^\S+ CLAIM_HELD ")
+
+    def test_only_the_gates_count_record_shows_the_busy_read(self) -> None:
+        # adversary r10 pass 2 A4: an unreadable count logs the share path as it is, and a path can spell the counts
+        from types import SimpleNamespace
+        log = self.case / "gate.log"
+        log.write_text("GATE_UNREADABLE quiet-probe bachelor share=C:\\Temp\\queued=1 running=0\\case inboxReadable=False runningReadable=True 20:00:00Z\n", encoding="utf-8")
+        self.assertFalse(VenueClaimFifoTests.saw_busy_read(SimpleNamespace(poll=lambda: 3), log, 9))   # type: ignore[arg-type]
+        log.write_text("GATE quiet-probe bachelor queued=1 running=0 20:00:00Z\n", encoding="utf-8")
+        self.assertTrue(VenueClaimFifoTests.saw_busy_read(SimpleNamespace(poll=lambda: 3), log, 9))   # type: ignore[arg-type]
 
     def test_the_fifo_waits_take_only_a_hold_line_for_a_hold(self) -> None:
         # adversary r10 pass 1 A5: the words "CLAIM_HELD" in a stale claim's run dir let a wait go before the batch was waiting
