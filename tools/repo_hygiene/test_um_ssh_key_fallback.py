@@ -1683,6 +1683,10 @@ foreach ($kind in 'plain', 'provider') {
 }
 # S3: the timeout receipt after the budget is spent: cold start (when not yet warmed), session lookup and write
 # share the post-budget grace.
+# The writer times its own start and its mutex wait with a REAL stopwatch; this clock is fake, so it is handed a grace
+# that real setup time cannot spend (that side is swept by test_R14_the_wait_for_the_mutex_is_what_is_left_of_the_grace).
+$scriptJob = ${function:New-UmSshReceiptJob}
+function New-UmSshReceiptJob { $a = @($args); if ($a.Count -ge 6) { $a[5] = [long]600000 }; & $scriptJob @a }
 $T0 = [long]5000
 $receipt = Join-Path $Work 'um-r8-receipt.json'
 $bSteps = 0..12 | ForEach-Object { $_ * 200 }
@@ -2465,11 +2469,14 @@ $r = try { [string]$job.Write.Invoke() } catch { 'THROW' }
 'L|{0}|{1}' -f $ab, $r
 $live = New-UmSshReceiptJob $f (Get-Bytes '2000-01-01T00:00:00.0000000Z' 'live') 0
 'C|' + $(try { [string]$live.Write.Invoke() } catch { 'THROW' })
+# Dispatched after the grace, before the caller has run its abandon: no file either, and it throws, so it is said.
+$spent = New-UmSshReceiptJob (Join-Path $Work 'r.json') (Get-Bytes '2000-01-01T00:00:00.0000000Z' 'spent') 400 0 0 100
+'S|' + $(try { [string]$spent.Write.Invoke() } catch { 'THROW' })
 """
         for label, shell in self._shells():
             with self.subTest(shell=label):
                 rows, work = self._job_rows(body, shell)
-                self.assertEqual(rows, ["L|0|2", "C|THROW"])
+                self.assertEqual(rows, ["L|0|2", "C|THROW", "S|THROW"])
                 self.assertEqual(list(work.iterdir()), [])
 
     def test_R14_only_one_time_stamp_shape_orders_receipts(self):

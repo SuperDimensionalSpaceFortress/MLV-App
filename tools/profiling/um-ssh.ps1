@@ -577,7 +577,10 @@ function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelay
 
     $steps = [System.Collections.Generic.List[System.Linq.Expressions.Expression]]::new()
     if ($OpenDelayMs -gt 0) { $steps.Add($X::Call($sleepMethod, [System.Linq.Expressions.Expression[]]@($X::Constant($OpenDelayMs)))) }
-    # The first step on the worker: a caller that has already given up gets no file at all.
+    # The first step on the worker: a caller that has already given up gets no file at all, and neither does one whose
+    # grace is spent but has not run its abandon yet. That one throws, so a caller still waiting says it.
+    if ($MutexLeftMs -gt 0) { $steps.Add($X::IfThen($X::Equal($wait, $X::Constant(0)),
+        $X::Throw($X::Constant([System.IO.IOException]::new('the grace was spent before the writer started'))))) }
     $given = $X::Call($casMethod, [System.Linq.Expressions.Expression[]]@($state, $X::Constant(0), $X::Constant(0)))
     $steps.Add($X::IfThen($X::NotEqual($given, $X::Constant(2)), $X::Block([void], [System.Linq.Expressions.Expression[]]$make.ToArray())))
     $steps.Add($state)
