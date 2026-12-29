@@ -1046,7 +1046,7 @@ struct ReadOnlyAnalysis
     ~ReadOnlyAnalysis() { llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( previousReadOnly ); }
 };
 
-static RecoveryIlluminant measureRecoveryLight(mlvObject_t *video, processingObject_t *processing,
+static RecoveryIlluminant measureRecoveryLight( mlvObject_t *video, processingObject_t *processing,
                                                 int frame, int scale, int count,
                                                     const std::function<bool()> &expired )
 {
