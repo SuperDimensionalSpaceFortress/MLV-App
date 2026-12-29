@@ -32,6 +32,7 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -606,6 +607,13 @@ const FixCase kFixCases[] = {
     { "pattern noise 1", 0, 1 },
 };
 
+// The render rows look at one frame of a fresh clip, where stripes 2 is the same solve and apply as stripes 1 with its
+// solve queued, so they take one stripe case; the worker rows above take both.
+const FixCase kRenderFixCases[] = {
+    { "stripes 1, solve queued", 1, 0 },
+    { "pattern noise 1", 0, 1 },
+};
+
 // The tracked clip as a clip WITHOUT a Dual ISO header, with its state set by ReceiptApplier::applyToMlv, the route the
 // batch uses. DISO_FORCED with mode 0 is what the GUI sets on every ordinary clip; DISO_INVALID is the oracle.
 void openWithoutHeader(MlvPipelineFixture & fixture, int validity, int dualIso, int stripes, int pattern)
@@ -637,6 +645,15 @@ std::string renderWithoutHeader(const Render & render, int validity, int stripes
     MlvPipelineFixture fixture;
     openWithoutHeader(fixture, validity, 0, stripes, pattern);
     return render(fixture);
+}
+
+// The unmarked clip with both fixes off, rendered once per path and process.
+std::string unmarkedOffHash(const char * path, const Render & render)
+{
+    static std::map<std::string, std::string> hashes;
+    std::string & hash = hashes[path];
+    if (hash.empty()) hash = renderWithoutHeader(render, DISO_INVALID, 0, 0);
+    return hash;
 }
 
 std::string frame16Hash(MlvPipelineFixture & fixture)
@@ -677,8 +694,8 @@ std::string analysisReadHash(MlvPipelineFixture & fixture)
 size_t failuresAgainstOracle(const char * path, const Render & render)
 {
     size_t failures = 0;
-    const std::string off = renderWithoutHeader(render, DISO_INVALID, 0, 0);
-    for (const FixCase & c : kFixCases)
+    const std::string off = unmarkedOffHash(path, render);
+    for (const FixCase & c : kRenderFixCases)
     {
         const std::string oracle = renderWithoutHeader(render, DISO_INVALID, c.stripes, c.pattern);
         const std::string got = renderWithoutHeader(render, DISO_FORCED, c.stripes, c.pattern);
@@ -849,7 +866,7 @@ TEST(DualIsoVerticalStripes, ForcedMarkWithBothFixesOffMatchesAnUnmarkedClip)
     {
         const std::string forced = renderWithoutHeader(p.render, DISO_FORCED, 0, 0);
         std::printf("[forced-diso] both fixes off, %s: %s\n", p.name, forced.c_str());
-        ASSERT_EQ(renderWithoutHeader(p.render, DISO_INVALID, 0, 0), forced);
+        ASSERT_EQ(unmarkedOffHash(p.name, p.render), forced);
     }
 }
 
