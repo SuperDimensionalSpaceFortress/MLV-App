@@ -836,8 +836,10 @@ void onExportLine( const QString &line )
     }
     else if( line.contains( QLatin1String( "RENDER_LOOK applied=true" ) ) )
     {
-        // The runner logs this line after the analysis has returned, on the same thread and for the same clip.
+        // The runner logs this line after the analysis has returned, on the same thread and for the same clip. The control
+        // starts with an empty ring: a ring that still holds the next frames would leave its worker nothing to decode.
         std::vector<uint16_t> pixels( static_cast<size_t>( getMlvWidth( h.video ) ) * getMlvHeight( h.video ) );
+        mlvCancelPreviewPrefetch( h.video );
         mlvResetRawUint16PrefetchStats( h.video );
         h.controlResult = getMlvRawFrameUint16( h.video, 0, pixels.data() );
         h.idleAfterControl = mlvWaitForRawUint16PrefetchIdleForTesting( h.video, 10000 ) != 0;
@@ -1064,16 +1066,16 @@ TEST(ExportRenderedLookAssistGrade, TheAnalysisOfAHealthyExportAsksForNoRawPrefe
     ASSERT_EQ( 1, run.count( "RENDER_LOOK applied=true" ) );
     ASSERT_EQ( 0, run.count( "RENDER_CANCELLED" ) );
     ASSERT_TRUE( healthy.idleAtStart );
-    // The control: the same clip, thread and counters, outside the analysis. Without it the zeros below would say nothing.
-    ASSERT_EQ( 0, healthy.controlResult );
-    ASSERT_TRUE( healthy.idleAfterControl );
-    ASSERT_EQ( static_cast<uint64_t>( 1 ), healthy.control.admitted_requests );
-    ASSERT_TRUE( healthy.control.worker_decodes >= 1 );
-
     ASSERT_TRUE( healthy.analysisReads >= 1 );
     ASSERT_TRUE( healthy.idleAfterAnalysis );
     ASSERT_EQ( static_cast<uint64_t>( 0 ), healthy.analysis.admitted_requests );
     ASSERT_EQ( static_cast<uint64_t>( 0 ), healthy.analysis.worker_decodes );
+
+    // The control: the same clip, thread and counters, outside the analysis. Without it the zeros above would say nothing.
+    ASSERT_EQ( 0, healthy.controlResult );
+    ASSERT_TRUE( healthy.idleAfterControl );
+    ASSERT_EQ( static_cast<uint64_t>( 1 ), healthy.control.admitted_requests );
+    ASSERT_TRUE( healthy.control.worker_decodes >= 1 );
 }
 
 // The same flag now reaches the rest of the analysis. A cancel at any stage of it grades nothing and logs no verdict that
