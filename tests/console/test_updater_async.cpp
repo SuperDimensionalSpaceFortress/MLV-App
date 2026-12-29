@@ -139,14 +139,19 @@ public:
 
     bool isAborted() const { return m_aborted; }
 
+    // Runs whenever the answer is looked at or read.
+    std::function<void()> whenItIsRead;
+
     qint64 bytesAvailable() const override
     {
+        if (whenItIsRead) whenItIsRead();
         return (m_payload.size() - m_offset) + QNetworkReply::bytesAvailable();
     }
 
 protected:
     qint64 readData(char *data, qint64 maxSize) override
     {
+        if (whenItIsRead) whenItIsRead();
         if (m_offset >= m_payload.size()) {
             return 0;
         }
@@ -1548,6 +1553,22 @@ TEST(StartupUpdateCheck, TheDayIsTheOneOnWhichTheReplyEndsAlsoWhenItsResultArriv
         }
     }
     ASSERT_EQ(faults, 0);
+}
+
+// Midnight passes while the body of the ended reply is read, which takes a while for a long one. The reply ended before it.
+TEST(StartupUpdateCheck, TheDayIsReadBeforeTheBodyOfTheAnswer)
+{
+    const QDate day(2026, 12, 29);
+    UpdaterFakeNetworkManager nam;
+    Updater updater(nullptr, QUrl(QStringLiteral("https://example.invalid/releases")), QStringLiteral("QTv1.16"), &nam);
+    QDate today = day;
+    updater.setToday([&today]() { return today; });
+    updater.checkForUpdatesAsync();
+    nam.replies.last()->whenItIsRead = [&today, day]() { today = day.addDays(1); };
+    nam.replies.last()->finishNow(true, "[]");
+    std::cout << "[answer-day] midnight during the reading: counted for " << updater.answeredOn().toString(Qt::ISODate).toStdString() << "\n";
+    ASSERT_TRUE(today == day.addDays(1));
+    ASSERT_TRUE(updater.answeredOn() == day);
 }
 
 // The check that found a handed-over update has recorded its day; the dialog that shows it has no day of its own.

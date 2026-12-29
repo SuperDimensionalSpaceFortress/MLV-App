@@ -22,6 +22,7 @@
 #include <QEventLoop>
 #include <QMetaObject>
 #include <QObject>
+#include <QPointer>
 #include <QTimer>
 
 #include <functional>
@@ -155,13 +156,13 @@ public:
         QTimer timer;
         timer.setSingleShot(true);
         QMetaObject::Connection timeoutConnection = QObject::connect(&timer, &QTimer::timeout, this,
-            [&resolved, &result, &loop, &onTimeout, destroyedSender]() {
+            [&resolved, &result, &loop, &onTimeout, sender = QPointer<QObject>(destroyedSender)]() {
                 // A sender that has completed may still have to say so, in a
                 // call that it has queued to itself (DownloadManager does).
                 // That call is run first: the order in which the event loop
                 // serves the two must not turn a success into a timeout.
-                if (!resolved && destroyedSender) {
-                    QCoreApplication::sendPostedEvents(destroyedSender, QEvent::MetaCall);
+                if (!resolved && sender) {
+                    QCoreApplication::sendPostedEvents(sender, QEvent::MetaCall);
                 }
                 if (resolved) {
                     return;

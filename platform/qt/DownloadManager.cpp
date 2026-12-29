@@ -241,6 +241,8 @@ void DownloadManager::downloadFinished(QNetworkReply *reply)
         // stale file.
         return;
     }
+    // First of all: midnight can pass while the body is read.
+    const QDate endedOn = m_keepInMemory ? m_today() : QDate();
     currentDownloads.removeAll(reply);
     const bool tooLate = m_keepInMemory && idleLimitOver(reply, m_now());
     m_lastSign.remove(reply);
@@ -261,7 +263,7 @@ void DownloadManager::downloadFinished(QNetworkReply *reply)
         m_downloadSucess = status >= 200 && status < 300 && reply->bytesAvailable() <= kInMemoryMaxBytes;
         if (m_downloadSucess) {
             m_body = reply->readAll();
-            m_bodyDay = m_today();
+            m_bodyDay = endedOn;
         } else {
             fprintf(stderr, "Refused the answer from %s: status %d, %lld bytes\n",
                     url.toEncoded().constData(), status,
