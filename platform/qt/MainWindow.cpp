@@ -20435,16 +20435,8 @@ void MainWindow::pasteReceiptFromClipboardTo(int row)
     {
         setReceipt( GET_RECEIPT(row) );
     }
-    const bool hadGrade = GET_RECEIPT(row)->lookAssistGradeLanded();
     //Each selected clip gets the copied receipt
     replaceReceipt( GET_RECEIPT(row), m_pReceiptClipboard, true );
-    // The icon that is being made for a clip that was never graded shows the look of before the paste: make it again.
-    // A clip that had a grade holds that grade on its sliders, not the baseline. The active clip gets its icon from its own grade.
-    if( row != SESSION_ACTIVE_CLIP_ROW && !hadGrade )
-    {
-        GET_RECEIPT(row)->retireLookThumbnails();
-        enqueueSessionThumbnailLookAssist( GET_CLIP( row ) );
-    }
     //If the actual is selected (may have changed since copy action), set sliders and get receipt
     // r4 (adversary A2): while detached, the loaded clip is not this row's; the receipt keeps the paste and the
     // sliders take it when the clip opens, so nothing sanitizes it against another clip now.
@@ -26357,7 +26349,7 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
             receiptSource->lookAssistGradeLanded(),
             receiptTarget == receiptSource,
             paste,
-            lookAssistPasteMask ) );
+            lookAssistPasteMask ), false );   // copied, not graded here: the icon job of this clip keeps its standing
         if( paste && lookAssistPasteMask.touchesAnyLookAssistField() && receiptTarget != receiptSource )
         {
             m_lookAssistSafetyFallbackReceipts.remove( receiptTarget );
@@ -26741,7 +26733,8 @@ void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
     }
 
     QPixmap pic = QPixmap::fromImage( img.scaled(
-                        look_assist_lifecycle::stretchedIconSize( width, height, hStretch, vStretch ),
+                        qMax( 1, qRound( width * hStretch ) ),
+                        qMax( 1, qRound( height * vStretch ) ),
                         Qt::IgnoreAspectRatio,
                         Qt::SmoothTransformation)
                     );
@@ -26799,8 +26792,8 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                 const double hStretch = ( result.hStretch > 0.0 ) ? result.hStretch : 1.0;
                 const double vStretch = ( result.vStretch > 0.0 ) ? result.vStretch : 1.0;
                 QPixmap pic = QPixmap::fromImage( result.thumbnailImage.scaled(
-                    look_assist_lifecycle::stretchedIconSize(
-                        result.thumbnailImage.width(), result.thumbnailImage.height(), hStretch, vStretch ),
+                    qMax( 1, qRound( result.thumbnailImage.width() * hStretch ) ),
+                    qMax( 1, qRound( result.thumbnailImage.height() * vStretch ) ),
                     Qt::IgnoreAspectRatio,
                     Qt::SmoothTransformation ) );
                 pic.setDevicePixelRatio( devicePixelRatio() );

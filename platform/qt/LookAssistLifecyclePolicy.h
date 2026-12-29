@@ -2,7 +2,6 @@
 #define LOOKASSISTLIFECYCLEPOLICY_H
 
 #include <QByteArray>
-#include <QSize>
 #include <QString>
 #include <chrono>
 #include <functional>
@@ -1037,23 +1036,12 @@ inline bool shouldCopyClipLocalBaselineOnPaste( const void *targetReceipt,
 
 /*! True when the session icon of a finished thumbnail job may still be painted. `made` is the job's own copy of the clip's
  *  receipt, `current` the receipt the clip has now. A grade that landed in between raised the serial, even if it was cleared
- *  again, and so did a paste. The settings are not compared: a clip switch rewrites most of them without changing the look. */
+ *  again. The settings are not compared: a clip switch rewrites most of them without changing the look. */
 template<class Receipt>
 inline bool keepThumbnailResult( const Receipt &made, Receipt &current )
 {
     return current.lookAssistEnabled() && !current.lookAssistGradeLanded()
         && made.lookThumbnailSerial() == current.lookThumbnailSerial();
-}
-
-/*! The size of a session icon after the stretch. The factors come out of a receipt file as they stand there. When one of
- *  them gives a side that no icon can have (nothing left of it, or more than a pixmap can hold), both are ignored, so that
- *  the picture keeps its shape. */
-inline QSize stretchedIconSize( int width, int height, double hStretch, double vStretch )
-{
-    const double w = width * hStretch;
-    const double h = height * vStretch;
-    const auto usable = []( double side ) { return side >= 0.5 && side <= 32767.0; };
-    return usable( w ) && usable( h ) ? QSize( qRound( w ), qRound( h ) ) : QSize( qMax( 1, width ), qMax( 1, height ) );
 }
 
 /*! RAII depth counter marking programmatic Look Assist / initialization slider

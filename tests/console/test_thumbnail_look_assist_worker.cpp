@@ -7,10 +7,10 @@
 #include <QSemaphore>
 #include <QTimer>
 #include <chrono>
-#include <limits>
 
 #define MLV_THUMBNAIL_JOB_TEST
 #include "../../platform/qt/SessionThumbnailLookAssistWorker.h"
+#include "../../platform/qt/ExportReceiptClone.h"
 #include "../../platform/qt/LookAssistLifecyclePolicy.h"
 
 namespace
@@ -203,6 +203,14 @@ void landThenToggleOffAndOn(ReceiptSettings &receipt)
     receipt.setLookAssistEnabled(true);
 }
 
+// What a paste writes of the fields that the decision reads. The window's own call is pinned below.
+void pasteLook(ReceiptSettings &target, ReceiptSettings &source, const export_receipt::LookAssistPasteMask &mask)
+{
+    if (mask.rawCorrectEnable) target.setLookAssistEnabled(source.lookAssistEnabled());
+    target.setLookAssistGradeLanded(export_receipt::lookAssistGradeLandedAfterPaste(
+        target.lookAssistGradeLanded(), source.lookAssistGradeLanded(), false, true, mask), false);
+}
+
 // The code of a source file from one text up to another: no line comments, every run of white space one blank.
 QString codeBetween(const char *path, const QString &from, const QString &to)
 {
@@ -255,14 +263,48 @@ TEST(ThumbnailStaleResult, LookAssistOffBeforeAnyGradeDropsTheResult)
     ASSERT_FALSE(keepThumbnailResult(made, receipt));
 }
 
-TEST(ThumbnailStaleResult, RetiredJobIsDroppedAndTheNextOneIsKept)
+// No grade ever landed on this clip and Look Assist stays on: whatever a paste copies, the result is painted when no grade is
+// there and dropped when one is, which is the only question that was asked before the serial was added.
+TEST(ThumbnailStaleResult, PasteLeavesTheDecisionAsItWas)
 {
-    ReceiptSettings receipt;
-    const ReceiptSettings older = receipt;
-    receipt.retireLookThumbnails();
-    const ReceiptSettings newer = receipt;
-    ASSERT_TRUE(keepThumbnailResult(newer, receipt));
-    ASSERT_FALSE(keepThumbnailResult(older, receipt));
+    using export_receipt::LookAssistPasteMask;
+    const LookAssistPasteMask none;
+    const LookAssistPasteMask full{true, true, true, true, true, true, true, true, true, true, true, true};
+    LookAssistPasteMask exposureOnly, switchOnly;
+    exposureOnly.exposure = true;
+    switchOnly.rawCorrectEnable = true;
+    ASSERT_TRUE(full.isFullLookAssistPaste() && !none.touchesAnyLookAssistField());
+    int dropped = 0;
+    for (const LookAssistPasteMask &mask : {full, exposureOnly, switchOnly, none})
+        for (const bool sourceGraded : {false, true})
+            for (const bool active : {false, true})
+            {
+                ReceiptSettings source, target;
+                source.setLookAssistGradeLanded(sourceGraded);
+                const ReceiptSettings made = target;
+                pasteLook(target, source, mask);
+                // The active clip's receipt goes onto the sliders after the paste, and that clears the flag.
+                if (active) target.setLookAssistGradeLanded(false);
+                ASSERT_TRUE(target.lookAssistEnabled());
+                ASSERT_EQ(!target.lookAssistGradeLanded(), keepThumbnailResult(made, target));
+                if (target.lookAssistGradeLanded()) ++dropped;
+                // The same happens to an inactive clip when it is opened later.
+                target.setLookAssistGradeLanded(false);
+                ASSERT_TRUE(keepThumbnailResult(made, target));
+            }
+    ASSERT_EQ(1, dropped);   // the full mask, from a graded clip, onto an inactive one
+}
+
+TEST(ThumbnailStaleResult, PasteThatClearsALandedGradeDoesNotBringTheOlderJobBack)
+{
+    ReceiptSettings source, target;
+    export_receipt::LookAssistPasteMask exposureOnly;
+    exposureOnly.exposure = true;
+    const ReceiptSettings madeBefore = target;
+    target.setLookAssistGradeLanded(true);
+    pasteLook(target, source, exposureOnly);
+    ASSERT_TRUE(target.lookAssistEnabled() && !target.lookAssistGradeLanded());
+    ASSERT_FALSE(keepThumbnailResult(madeBefore, target));
 }
 
 TEST(ThumbnailStaleResult, WhatAClipSwitchRewritesKeepsTheResult)
@@ -314,39 +356,6 @@ TEST(ThumbnailStaleResult, HeldJobWritesNoIconAfterALandedAndClearedGrade)
     ASSERT_EQ(0, clip.icon);
 }
 
-TEST(ThumbnailStaleResult, RetiredJobThatEndsLastLeavesTheNewerIcon)
-{
-    QObject receiver;
-    QSemaphore firstEntered, releaseFirst;
-    IconSession session;
-    IconClip &clip = *session.clips.front();
-    Pool pool;
-    pool.setCallback(&receiver, [&](const Pool::Result &result) { session.deliver(result); });
-    pool.runJob = [&](const Pool::Job &task, const std::function<bool()> &)
-    {
-        if (task.clipPath == QLatin1String("1"))
-        {
-            firstEntered.release();
-            releaseFirst.tryAcquire(1, 10000);
-        }
-        return iconResult(task);
-    };
-    pool.enqueue(iconJob(clip, 1));
-    const bool started = firstEntered.tryAcquire(1, 5000);
-    clip.receipt.retireLookThumbnails();
-    pool.enqueue(iconJob(clip, 2));
-    const bool newerArrived = session.waitForDelivered(1);
-    const int iconOfNewer = clip.icon;
-    releaseFirst.release();
-    const bool olderArrived = session.waitForDelivered(2);
-    pool.shutdown();
-    ASSERT_TRUE(started && newerArrived && olderArrived);
-    ASSERT_EQ(2, session.found);
-    ASSERT_EQ(2, iconOfNewer);
-    ASSERT_EQ(2, clip.icon);
-    ASSERT_EQ(1, session.painted);
-}
-
 TEST(ThumbnailStaleResult, ResultOfARemovedClipIsDeliveredAndTouchesNothing)
 {
     QObject receiver;
@@ -372,13 +381,14 @@ TEST(ThumbnailStaleResult, ResultOfARemovedClipIsDeliveredAndTouchesNothing)
     ASSERT_EQ(0, session.clips.front()->icon);
 }
 
-// The window cannot be built headless, so its source is read.
+// The window cannot be built headless, so the next four rows read source text. Each one catches a change of the text it quotes,
+// and nothing else: text that is there can still be skipped at run time (an `if( false )` in front of the icon write is not seen).
+// This row: the quoted run of statements, that it comes before the one icon write, and that there is one mark and one icon write.
 TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
 {
     const QString code = codeBetween("platform/qt/MainWindow.cpp",
         QStringLiteral("void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )"),
         QStringLiteral("void MainWindow::setPreviewMode( void )"));
-    // One unbroken run of statements, so that nothing can stand around the decision.
     const int decide = code.indexOf(QStringLiteral(
         "if( !targetClip || !targetClip->getReceipt() || targetRow < 0 ) return; "
         "ReceiptSettings *targetReceipt = targetClip->getReceipt(); "
@@ -394,53 +404,37 @@ TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
     ASSERT_TRUE(code.contains(QStringLiteral("job.initialReceipt = *clipReceipt;")));
 }
 
-TEST(ThumbnailStaleResult, PasteOntoAnUngradedInactiveClipRetiresThenQueues)
+// This row: the whole paste function, and that the copy it calls names neither the icon worker nor its queue function.
+TEST(ThumbnailStaleResult, PasteStartsNoIconJob)
 {
-    const QString code = codeBetween("platform/qt/MainWindow.cpp",
+    const QString paste = codeBetween("platform/qt/MainWindow.cpp",
         QStringLiteral("void MainWindow::pasteReceiptFromClipboardTo(int row)"),
         QStringLiteral("void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)"));
-    ASSERT_FALSE(code.isEmpty());
-    // From the first statement on: the flag is read, the paste replaces it, the old job is retired, the new one is queued.
-    ASSERT_TRUE(code.startsWith(QStringLiteral(
+    ASSERT_TRUE(paste == QStringLiteral(
         "void MainWindow::pasteReceiptFromClipboardTo(int row) { "
         "if( row == SESSION_ACTIVE_CLIP_ROW ) { setReceipt( GET_RECEIPT(row) ); } "
-        "const bool hadGrade = GET_RECEIPT(row)->lookAssistGradeLanded(); "
         "replaceReceipt( GET_RECEIPT(row), m_pReceiptClipboard, true ); "
-        "if( row != SESSION_ACTIVE_CLIP_ROW && !hadGrade ) { GET_RECEIPT(row)->retireLookThumbnails(); "
-        "enqueueSessionThumbnailLookAssist( GET_CLIP( row ) ); } ")));
+        "if( row == SESSION_ACTIVE_CLIP_ROW && !m_slidersDetachedFromReceipt ) { setSliders( GET_RECEIPT(row), true ); } }"));
+    const QString copy = codeBetween("platform/qt/MainWindow.cpp",
+        QStringLiteral("void MainWindow::replaceReceipt("), QStringLiteral("int MainWindow::showFileInEditor("));
+    ASSERT_FALSE(copy.isEmpty());
+    ASSERT_FALSE(copy.contains(QStringLiteral("enqueueSessionThumbnailLookAssist")));
+    ASSERT_FALSE(copy.contains(QStringLiteral("m_sessionThumbnailLookAssistWorker")));
 }
 
-TEST(ThumbnailStaleResult, StretchFactorsOfAReceiptAlwaysGiveAnIconThatCanBeShown)
+// This row: the one call in the copy that writes the flag, with its last argument, as pasteLook() above makes it.
+TEST(ThumbnailStaleResult, PasteCopiesTheFlagAndIsNoLanding)
 {
-    using look_assist_lifecycle::stretchedIconSize;
-    const QSize plain(320, 180);
-    ASSERT_TRUE(stretchedIconSize(320, 180, 1e100, 1.0) == plain);
-    ASSERT_TRUE(stretchedIconSize(320, 180, 1.0, std::numeric_limits<double>::infinity()) == plain);
-    ASSERT_TRUE(stretchedIconSize(320, 180, std::numeric_limits<double>::quiet_NaN(), 1.0) == plain);
-    ASSERT_TRUE(stretchedIconSize(320, 180, -1e100, 1.0) == plain);
-    ASSERT_TRUE(stretchedIconSize(320, 180, 0.000001, 0.000001) == plain);
-    // One factor that cannot be used takes the other one with it: the picture keeps its shape.
-    ASSERT_TRUE(stretchedIconSize(320, 180, 1e6, 3.0) == plain);
-    // Everything else gives the size it gave before, also a large one.
-    ASSERT_TRUE(stretchedIconSize(320, 180, 13.0, 13.0) == QSize(4160, 2340));
-    ASSERT_TRUE(stretchedIconSize(274, 1366, 1.0, 3.0) == QSize(274, 4098));
-    for (const double h : {1.0, 1.25, 1.3333, 1.5, 1.6667, 1.75, 1.8, 2.0})
-        for (const double v : {1.0, 1.6667, 3.0, 0.3333})
-            for (const int side : {2, 180, 1137})
-                ASSERT_TRUE(stretchedIconSize(320, side, h, v) == QSize(qRound(320 * h), qRound(side * v)));
-
-    // Both places that stretch a session icon use it.
-    const QString code = codeBetween("platform/qt/MainWindow.cpp",
-        QStringLiteral("void MainWindow::previewPicture("),
-        QStringLiteral("void MainWindow::setPreviewMode( void )"));
-    ASSERT_TRUE(code.contains(QStringLiteral(
-        "img.scaled( look_assist_lifecycle::stretchedIconSize( width, height, hStretch, vStretch ),")));
-    ASSERT_TRUE(code.contains(QStringLiteral(
-        "result.thumbnailImage.scaled( look_assist_lifecycle::stretchedIconSize( "
-        "result.thumbnailImage.width(), result.thumbnailImage.height(), hStretch, vStretch ),")));
-    ASSERT_EQ(2, code.count(QStringLiteral(".scaled(")));
+    const QString copy = codeBetween("platform/qt/MainWindow.cpp",
+        QStringLiteral("void MainWindow::replaceReceipt("), QStringLiteral("int MainWindow::showFileInEditor("));
+    ASSERT_EQ(1, copy.count(QStringLiteral("setLookAssistGradeLanded(")));
+    ASSERT_TRUE(copy.contains(QStringLiteral(
+        "receiptTarget->setLookAssistGradeLanded( export_receipt::lookAssistGradeLandedAfterPaste( "
+        "receiptTarget->lookAssistGradeLanded(), receiptSource->lookAssistGradeLanded(), "
+        "receiptTarget == receiptSource, paste, lookAssistPasteMask ), false );")));
 }
 
+// This row: the first statements of the job, one write of the returned receipt as a whole, and no write of the flag.
 TEST(ThumbnailStaleResult, JobHandsBackTheReceiptItWasGiven)
 {
     const QString code = codeBetween("platform/qt/SessionThumbnailLookAssistWorker.h",
@@ -450,5 +444,4 @@ TEST(ThumbnailStaleResult, JobHandsBackTheReceiptItWasGiven)
         "{ Result result; result.clipPtrKey = job.clipPtrKey; result.sessionGeneration = job.sessionGeneration; "
         "result.gradedReceipt = job.initialReceipt; ")));
     ASSERT_FALSE(code.contains(QStringLiteral("setLookAssistGradeLanded")));
-    ASSERT_FALSE(code.contains(QStringLiteral("retireLookThumbnails")));
 }
