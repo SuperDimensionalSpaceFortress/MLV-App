@@ -3212,11 +3212,13 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
         }
     }
 
-    //Update check, if autocheck enabled, once a day
+    //Update check, if autocheck enabled, once a day; never in an automated run (StartupUpdateCheck::atLaunch)
     auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
     const StartupUpdateCheck::Launch launch = m_startupCheck.atLaunch( automation_settings::isolated(), ui->actionAutoCheckForUpdates->isChecked(),
                                                                       set.value( "lastUpdateCheck", QString( "" ) ).toString(), QDate::currentDate() );
     if( launch == StartupUpdateCheck::Launch::Due ) armStartupUpdateCheck();
+    if( launch == StartupUpdateCheck::Launch::AutomatedRun )
+        qInfo().noquote() << "startup_update_check.skipped reason=automated_run";
 
     //Temp invisible
     ui->label_GammaText->setVisible( false );

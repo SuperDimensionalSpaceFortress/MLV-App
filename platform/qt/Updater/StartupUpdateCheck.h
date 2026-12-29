@@ -13,10 +13,11 @@ public:
     // What a launch does about the check of the day.
     enum class Launch { Due, NotDue, AutomatedRun };
 
-    // The one place that decides it. automationRun is automation_settings::isolated().
+    // The one place that decides it. Nobody is there to answer in an automated run (automationRun:
+    // automation_settings::isolated()): it makes no request, opens no window of its own and records no day.
     Launch atLaunch( bool automationRun, bool preferenceOn, const QString &recorded, const QDate &today )
     {
-        Q_UNUSED( automationRun );
+        if( automationRun ) return Launch::AutomatedRun;
         if( !preferenceOn || recorded == today.toString() ) return Launch::NotDue;
         schedule();
         return Launch::Due;
