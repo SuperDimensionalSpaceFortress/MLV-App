@@ -169,6 +169,16 @@
       ]
     },
     {
+      "path": "tests/console/test_look_assist_scene.cpp",
+      "anchor": "ASSERT_EQ ( 0 , automaticPlayRetryMs ( true , 180000000000LL ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "Pure arithmetic of the pause before the automatic Play asks again, with the whole budget spent. This fixture runs no playback stage.",
+      "lines": [
+        7467
+      ]
+    },
+    {
       "path": "platform/qt/LookAssistLifecyclePolicy.h",
       "anchor": "if ( elapsedMs < 0 || elapsedMs >= automatedLookTimeoutMs || requestedMs <= 0 ) return 0 ;",
       "class": "value_fallback_select",

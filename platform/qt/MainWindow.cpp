@@ -3119,18 +3119,21 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                         refuseAutoplay();
                         return;
                     }
-                    const bool waiting = m_lookAssistPump.sessionOpen();
-                    if( ( timedLook || automatedLookTarget().enabled )
-                        && ( !automatedLookBudgetAvailable() || !settleFits ) )
+                    using look_assist_lifecycle::AutomaticPlayStep;
+                    const bool lookOn = timedLook || automatedLookTarget().enabled;
+                    // A settle delay that never fitted the budget refuses even with a finished look.
+                    const auto step = look_assist_lifecycle::automaticPlayStep(
+                        lookOn, !automatedLookBudgetAvailable(),
+                        m_lookAssistPump.sessionOpen(), m_dynamicLookAssistSampler.isSamplingInFlight() );
+                    if( step == AutomaticPlayStep::Refuse || ( lookOn && !settleFits ) )
                     {
                         recordAutomatedLookRefusal( "autoplay", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
                         refuseAutoplay();
                         return;
                     }
-                    if( waiting )
+                    if( step == AutomaticPlayStep::Wait )
                     {
-                        const int pause = timedLook || automatedLookTarget().enabled
-                            ? qMin( 50, look_assist_lifecycle::wholeLookBudgetMs( autoplayClock.nsecsElapsed() ) ) : 50;
+                        const int pause = look_assist_lifecycle::automaticPlayRetryMs( lookOn, autoplayClock.nsecsElapsed() );
                         if( const auto retry = pendingStart.lock() )
                             QTimer::singleShot( pause, Qt::PreciseTimer, this, [retry]() { (*retry)(); } );
                         return;
@@ -12079,7 +12082,8 @@ bool MainWindow::waitForAutomatedLookAssist( const char *site, int *waitMs, bool
         }
         const int pumpMs = qMin( 20, look_assist_lifecycle::wholeLookBudgetMs( timer.nsecsElapsed() ) );
         if( pumpMs ) qApp->processEvents( QEventLoop::ExcludeUserInputEvents, pumpMs );
-        const int sleepMs = qMin( 5, look_assist_lifecycle::wholeLookBudgetMs( timer.nsecsElapsed() ) );
+        const int sleepMs = qMin( look_assist_lifecycle::automatedLookPauseMs,
+                                  look_assist_lifecycle::wholeLookBudgetMs( timer.nsecsElapsed() ) );
         if( sleepMs ) sleepGuiThreadForSmokeRunner( sleepMs );
     }
     const int elapsed = static_cast<int>( timer.elapsed() );

@@ -11,6 +11,10 @@ namespace look_assist_lifecycle
 
 inline constexpr int automatedLookTimeoutMs = 180000;
 
+// The pause between two looks at an unfinished preparation: the sleep of waitForAutomatedLookAssist and
+// the retry of the automatic Play before it. A longer retry could miss a look that the shared wait still sees.
+inline constexpr int automatedLookPauseMs = 5;
+
 // The status bar is shared with decoder and GPU warnings. Never displace an
 // active persistent GPU notice, restore it if progress cleanup leaves the bar
 // blank, and only remove the progress text we actually displayed (even if the
@@ -92,6 +96,23 @@ inline int wholeLookBudgetMs( qint64 elapsedNs )
 {
     constexpr qint64 budgetNs = qint64( automatedLookTimeoutMs ) * 1000000;
     return elapsedNs < 0 || elapsedNs >= budgetNs ? 0 : int( ( budgetNs - elapsedNs ) / 1000000 );
+}
+
+// The automatic Play (MLVAPP_AUTOPLAY_SECONDS) asks this until it plays or refuses. A spent budget refuses
+// only open work, so a sampler that never ends cannot hold it past the limit. Play means "ask programmaticPlay":
+// its own check of the same clock refuses a Play after the limit. With Look Assist off there is no limit
+// here, so the sampler is not waited for.
+enum class AutomaticPlayStep { Wait, Refuse, Play };
+inline AutomaticPlayStep automaticPlayStep( bool lookEnabled, bool budgetSpent, bool solving, bool sampling )
+{
+    if( !solving && !( lookEnabled && sampling ) ) return AutomaticPlayStep::Play;
+    return lookEnabled && budgetSpent ? AutomaticPlayStep::Refuse : AutomaticPlayStep::Wait;
+}
+
+// The pause before it asks again, never past the limit.
+inline int automaticPlayRetryMs( bool lookEnabled, qint64 elapsedNs )
+{
+    return lookEnabled ? qMin( automatedLookPauseMs, wholeLookBudgetMs( elapsedNs ) ) : 50;
 }
 
 // A shared preparation can be constrained by both clocks. Negative
