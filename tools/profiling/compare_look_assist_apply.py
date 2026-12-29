@@ -98,6 +98,9 @@ _MAX_SAMPLES = 48                 # LookAssistDynamicConfig::maxKeyframes, which
 # The writer divides a signed 64-bit count of 100 ns, and an unsigned one of bytes.
 _MAX_CHILD_CPU_MS = (2**63 - 1) // 10000
 _MAX_CHILD_READ_MB = (2**64 - 1) // 1000000
+_FIRST_SAMPLE_MS, _NO_PROGRESS_MS = 120000, 60000     # DynamicLookAssistProcessOptions, which the player leaves at their defaults
+_MAX_PROCESSORS = 2048            # the most logical processors that one Windows can have
+_MAX_READ_MB_PER_MS = 10000       # ten terabytes in a second, more than the memory of any machine gives
 _SLIDER_LIMITS = {"exp": (-400, 400), "temp": (2000, 10000), "tint": (-100, 100)}
 _MAX_EXPOSURE_EXCURSION = 200     # LookAssistDynamicConfig::maxExposureExcursion, which GUI jobs leave at its default
 _CURVE_KEY_RX = re.compile(r"(0|[1-9][0-9]{0,9})" + r":(0|-?[1-9][0-9]{0,9})" * 3)
@@ -156,6 +159,19 @@ def _schedule_has(span, samples, frames=()):
         return False
     gaps = _MAX_SAMPLES - 1
     return set(inner) <= {(2 * at * span + gaps) // (2 * gaps) for at in range(_MAX_SAMPLES)}
+
+
+def _child_can_have(launched, first, last, elapsed, samples, cpu, read):
+    """Whether one child can have these times and these two numbers of its job object, which are read together or not at all."""
+    # DynamicLookAssistProcessOptions: a sample that is first seen after that much silence is not taken.
+    if not (0 <= launched <= first <= last <= elapsed
+            and first - launched <= _FIRST_SAMPLE_MS and last - first <= _NO_PROGRESS_MS * (samples - 1)):
+        return False
+    if cpu == -1 or read == -1:
+        return cpu == read
+    # Windows counts processor time in ticks of at most 16 ms, for each processor.
+    return (cpu <= min(_MAX_CHILD_CPU_MS, (elapsed + 16) * _MAX_PROCESSORS)
+            and read <= min(_MAX_CHILD_READ_MB, (elapsed + 16) * _MAX_READ_MB_PER_MS))
 
 
 def _curve_sha256(text):
@@ -529,12 +545,10 @@ def dynamic_replay(rows, arm):
                 return events, f"{arm}: invalid times of the sampler child at line {number}"
             if times:
                 launched, first, last, samples, cpu, read = map(int, times)
-                # A child reports each frame of its schedule once. A sampler that ran in the player has no child to tell of. The two
-                # numbers of the job object are read together or not at all.
+                # A child reports each frame of its schedule once. A sampler that ran in the player has no child to tell of.
                 possible = _schedule_has(cut_out - cut_in, samples) if state == "sampling" else 2 <= samples <= _MAX_SAMPLES
                 if (set(times) != {"-1"} if mode == "inprocess" else
-                        not 0 <= launched <= first <= last <= int(fields["elapsed_ms"])
-                        or not possible or (cpu == -1) != (read == -1) or cpu > _MAX_CHILD_CPU_MS or read > _MAX_CHILD_READ_MB):
+                        not possible or not _child_can_have(launched, first, last, int(fields["elapsed_ms"]), samples, cpu, read)):
                     return events, f"{arm}: impossible times of the sampler child at line {number}"
             if state == "sampling":
                 state = "sampled"

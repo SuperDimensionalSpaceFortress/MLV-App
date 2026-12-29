@@ -340,10 +340,30 @@ TEST(LookAssistSamplerFrameReuse, NothingElseGetsTheStoredFrame)
     ASSERT_EQ(uint64_t(1), after.repairs);
     ASSERT_TRUE(after.sameFrame(one));
     // The question whether to stop is the caller's code. When it ends the store, nothing of the store is read any more.
-    const ReceiptApplier::AnalysisIoScope ends([] { mlvAnalysisFrameReuseEnd(); return false; });
-    const Decode ended = decode(dual.clip, 1);
-    ASSERT_EQ(uint64_t(1), ended.repairs);
-    ASSERT_TRUE(ended.sameFrame(one));
+    {
+        const ReceiptApplier::AnalysisIoScope ends([] { mlvAnalysisFrameReuseEnd(); return false; });
+        const Decode ended = decode(dual.clip, 1);
+        ASSERT_EQ(uint64_t(1), ended.repairs);
+        ASSERT_TRUE(ended.sameFrame(one));
+    }
+    // When it stores another frame instead, neither frame is taken for the other one.
+    mlvAnalysisFrameReuseBegin(dual.clip, 1);
+    ASSERT_EQ(uint64_t(1), decode(dual.clip, 1).repairs);
+    bool asked = false;
+    const ReceiptApplier::AnalysisIoScope replaces([&] {
+        if (!asked)
+        {
+            asked = true;
+            mlvAnalysisFrameReuseBegin(dual.clip, 0);
+            decode(dual.clip, 0);
+        }
+        return false;
+    });
+    ASSERT_TRUE(decode(dual.clip, 1).sameFrame(one));
+    ASSERT_TRUE(asked);
+    const Decode replaced = decode(dual.clip, 0);
+    ASSERT_EQ(uint64_t(0), replaced.repairs);
+    ASSERT_TRUE(replaced.sameFrame(zero));
 }
 
 // A reconstruction that failed is not kept: the next caller tries it again, as without the store.

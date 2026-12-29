@@ -701,6 +701,8 @@ int getMlvRawFrameProcessedUint16Direct(mlvObject_t * video,
  * (llrpSetLastRunResultForCurrentThread). Every other clip, frame, thread and entry, the chroma smooth override included,
  * decodes as always, and so does this one when the decode or a correction failed or there was no memory for the copy (one
  * uint16 per pixel, freed by End).
+ * The copy is the frame as its own run made it, on purpose: a pixel map file that somebody puts in place after that run is
+ * seen by the next frame, and not by a second reader that would then judge another picture than the first one did.
  * Only for a caller that changes no raw setting of the clip between the two. Begin again replaces the frame. */
 void mlvAnalysisFrameReuseBegin(const mlvObject_t * video, uint64_t frameIndex);
 void mlvAnalysisFrameReuseEnd(void);

@@ -67,12 +67,13 @@
 
 /* step_alloc.h */
 static DUALISO_THREAD_LOCAL int g_step_allocation_failed = 0;
-static DUALISO_THREAD_LOCAL int g_step_allocation_calls = 0;
+static DUALISO_THREAD_LOCAL unsigned int g_step_allocation_calls = 0;    /* wraps in a long playback */
 static DUALISO_THREAD_LOCAL int g_step_allocation_fail_nth = 0;
 
 static int step_allocation_refused(void)
 {
-    return ++g_step_allocation_calls == g_step_allocation_fail_nth;
+    g_step_allocation_calls++;
+    return g_step_allocation_fail_nth > 0 && g_step_allocation_calls == (unsigned int)g_step_allocation_fail_nth;
 }
 
 static void * step_allocation_noted(void * memory)
@@ -102,7 +103,7 @@ void llrp_step_allocation_clear(void) { g_step_allocation_failed = 0; }
 
 int llrp_step_allocation_fail_nth_for_testing(int nth)
 {
-    const int calls = g_step_allocation_calls;
+    const int calls = (int)g_step_allocation_calls;
     g_step_allocation_calls = 0;
     g_step_allocation_fail_nth = nth;
     return calls;

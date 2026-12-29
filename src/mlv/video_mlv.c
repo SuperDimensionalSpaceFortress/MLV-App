@@ -5752,11 +5752,13 @@ static int mlv_analysis_frame_reuse_armed_for(const mlvObject_t * video, uint64_
 }
 
 /* 1: outputFrame holds the stored frame. A caller that was stopped goes on to the decode, which refuses it as always. */
-static int mlv_analysis_frame_reuse_copy_out(uint16_t * outputFrame, size_t bytes, int * bit_shift)
+static int mlv_analysis_frame_reuse_copy_out(const mlvObject_t * video, uint64_t frameIndex,
+                                             uint16_t * outputFrame, size_t bytes, int * bit_shift)
 {
     const mlv_analysis_frame_reuse_t * const kept = &g_mlv_analysis_frame_reuse;
-    /* Asked first: the question is a callback of the caller, which may end the store. */
-    if (mlvAnalysisStopped() || !kept->bayer || kept->bytes != bytes) return 0;
+    /* Asked first: the question is a callback of the caller, which may end the store or arm it for another frame. */
+    if (mlvAnalysisStopped()) return 0;
+    if (!mlv_analysis_frame_reuse_armed_for(video, frameIndex) || !kept->bayer || kept->bytes != bytes) return 0;
     memcpy(outputFrame, kept->bayer, bytes);
     if (bit_shift) *bit_shift = kept->bit_shift;
     llrpSetLastRunResultForCurrentThread(kept->video, &kept->run);
@@ -5793,7 +5795,7 @@ static int getMlvRawFrameProcessedUint16DirectImpl(mlvObject_t * video,
     const int reuse = !chroma_smooth_override_enabled && mlv_analysis_frame_reuse_armed_for(video, frameIndex);
     if (reuse)
     {
-        if (mlv_analysis_frame_reuse_copy_out(outputFrame, output_frame_size, bit_shift)) return 0;
+        if (mlv_analysis_frame_reuse_copy_out(video, frameIndex, outputFrame, output_frame_size, bit_shift)) return 0;
         llrpResetLastOutputLevelsForCurrentThread();    /* the levels stored below are then this run's or none */
     }
 
@@ -5847,7 +5849,8 @@ static int getMlvRawFrameProcessedUint16DirectImpl(mlvObject_t * video,
     {
         *bit_shift = frame_bit_shift;
     }
-    if (reuse) mlv_analysis_frame_reuse_store(outputFrame, output_frame_size, frame_bit_shift);
+    if (reuse && mlv_analysis_frame_reuse_armed_for(video, frameIndex))    /* as above, a callback ran in between */
+        mlv_analysis_frame_reuse_store(outputFrame, output_frame_size, frame_bit_shift);
 
     return 0;
 }

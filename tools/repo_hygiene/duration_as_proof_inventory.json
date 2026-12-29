@@ -4907,7 +4907,7 @@
       "clock": "qpc_stage_clock",
       "justification": "LOOK-ASSIST-SAMPLER-FINISH-TIME-1 ACopyHasNoFastDualIsoTimesOfTheRunBefore: the precondition of the three zero checks below, that there is an old time to clear. That the Fast run took place is proven one line above by the run counter (repairs == 1).",
       "lines": [
-        466
+        486
       ]
     },
     {
@@ -4917,7 +4917,7 @@
       "clock": "qpc_stage_clock",
       "justification": "LOOK-ASSIST-SAMPLER-FINISH-TIME-1 ACopyHasNoFastDualIsoTimesOfTheRunBefore: the value that llrpSetLastRunResultForCurrentThread writes for a copied frame. That no run took place is proven by the run counter (repairs == 0).",
       "lines": [
-        468
+        488
       ]
     },
     {
@@ -4927,7 +4927,7 @@
       "clock": "qpc_stage_clock",
       "justification": "LOOK-ASSIST-SAMPLER-FINISH-TIME-1 ACopyHasNoFastDualIsoTimesOfTheRunBefore: as the histogram row above, for the regression time.",
       "lines": [
-        469
+        489
       ]
     },
     {
@@ -4937,7 +4937,7 @@
       "clock": "qpc_stage_clock",
       "justification": "LOOK-ASSIST-SAMPLER-FINISH-TIME-1 ACopyHasNoFastDualIsoTimesOfTheRunBefore: as the histogram row above, for the rowscale time.",
       "lines": [
-        470
+        490
       ]
     },
     {

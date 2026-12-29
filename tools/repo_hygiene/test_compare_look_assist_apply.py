@@ -734,13 +734,18 @@ class DynamicCompletionTests(unittest.TestCase):
             source = "".join(re.findall(r'"([^"]*)"', stream.read().split("QString recordFields() const", 1)[1].split("ProgressCallback", 1)[0]))
         self.assertIn(re.sub(r"=-?\d+", "=", unread), re.sub(r"=%\d+", "=", source))   # the names and the order that the player writes
         no_use = child.replace("cpu_ms=6400", "cpu_ms=-1").replace("read_mb=212", "read_mb=-1")   # Windows did not tell what the job used
-        # The largest numbers that the writer can make of what the job object holds, and the other schedules that have the four keys.
+        # The largest numbers that a child can have in the time that it had, and in a record of any length. The longest silence that the
+        # player allows. And the other schedules that have the four keys.
+        busy = child.replace("cpu_ms=6400", f"cpu_ms={(1840 + 16) * 2048}").replace("read_mb=212", f"read_mb={(1840 + 16) * 10000}")
         most = child.replace("cpu_ms=6400", f"cpu_ms={(2**63 - 1) // 10000}").replace("read_mb=212", f"read_mb={(2**64 - 1) // 1000000}")
+        ages = written.replace("elapsed_ms=1840", f"elapsed_ms={2**62}")
+        slow = written.replace("elapsed_ms=1840", "elapsed_ms=1920140")
+        silent = child.replace("launch_ms=41 first_sample_ms=900 last_sample_ms=1790", "launch_ms=10 first_sample_ms=120010 last_sample_ms=1920010")
         others = [child.replace("samples=31", f"samples={count}") for count in (4, 7, 10, 16, 19, 46)]
-        logs = [good] + [good.replace(written, written + more) for more in [child, no_use, most] + others]
+        logs = [good] + [good.replace(written, written + more) for more in [child, no_use, busy] + others]
         inside = written.replace("mode=child", "mode=inprocess")
-        logs.append(good.replace(written, inside + unread))
-        self.assertEqual(11, len(set(logs)))
+        logs += [good.replace(written, record) for record in (inside + unread, ages + most, slow + silent)]
+        self.assertEqual(13, len(set(logs)))
         for control, treatment in itertools.product(logs, repeat=2):
             self.assertEqual(("identical", [], []), self._strict(control, treatment))
         for old, new in (("mode=child", "mode=other"), ("fallback=none", "fallback=late"), ("elapsed_ms=1840", "elapsed_ms=-1"),
@@ -770,7 +775,15 @@ class DynamicCompletionTests(unittest.TestCase):
             # number of the job object is at most what the writer makes of the largest one that Windows can hold. 48 are spread evenly,
             # and then frame 30 is not one of them.
             ("samples=31", "samples=2"), ("samples=31", "samples=47"), ("samples=31", "samples=48"), ("samples=31", "samples=5"),
-            ("child_cpu_ms=6400", "child_cpu_ms=922337203685478"), ("child_read_mb=212", "child_read_mb=18446744073710")]]
+            ("child_cpu_ms=6400", "child_cpu_ms=922337203685478"), ("child_read_mb=212", "child_read_mb=18446744073710"),
+            # And of 4df81e6b: more work than any machine does in that time.
+            ("child_cpu_ms=6400", "child_cpu_ms=922337203685477"), ("child_read_mb=212", "child_read_mb=18446744073709"),
+            ("child_cpu_ms=6400", f"child_cpu_ms={(1840 + 16) * 2048 + 1}"), ("child_read_mb=212", f"child_read_mb={(1840 + 16) * 10000 + 1}")]]
+        impossible += [(ages, most.replace(old, new)) for old, new in (("922337203685477", "922337203685478"), ("18446744073709", "18446744073710"))]
+        # A child that said nothing for longer than the player waits (4df81e6b): before its first sample, and between two of them.
+        impossible += [(written.replace("elapsed_ms=1840", f"elapsed_ms={elapsed}"), child.replace(
+            "launch_ms=41 first_sample_ms=900 last_sample_ms=1790", f"launch_ms=10 first_sample_ms={first} last_sample_ms={last}"))
+            for elapsed, first, last in ((130021, 130010, 130020), (1920140, 20, 1920120), (1920140, 20, 1800021), (120011, 120011, 120011))]
         # And a time in another spelling, which is no time, also when both arms have it.
         impossible += [(written, more) for more in (
             child.upper(), child.replace("=", ":"), child.replace(" launch_ms=", " LAUNCH_MS="), child.replace(" launch_ms=", " launch_ms:"),
