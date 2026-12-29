@@ -22,6 +22,7 @@
 #include <QString>
 #include <QTemporaryDir>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -102,7 +103,8 @@ QByteArray lj92Payload( std::vector<uint16_t> picture )
 
 enum class Payload { Packed, Lj92 };
 
-QByteArray clipBytes( Payload kind, const std::vector<Pan> &pans, Content content )
+// With `leftover`, every payload has 64 bytes of padding before it that end in an old header of "frame 77", crop 32,0.
+QByteArray clipBytes( Payload kind, const std::vector<Pan> &pans, Content content, bool leftover )
 {
     mlv_file_hdr_t mlvi;
     std::memset( &mlvi, 0, sizeof mlvi );
@@ -153,7 +155,24 @@ QByteArray clipBytes( Payload kind, const std::vector<Pan> &pans, Content conten
         vidf.cropPosY = pans[i].y;
         vidf.panPosX = pans[i].x;
         vidf.panPosY = pans[i].y;
+        if( leftover )
+        {
+            vidf.frameSpace = 64;
+            vidf.blockSize += 64;
+        }
         clip.append( reinterpret_cast<const char *>( &vidf ), sizeof vidf );
+        if( leftover )
+        {
+            mlv_vidf_hdr_t old;
+            std::memset( &old, 0, sizeof old );
+            std::memcpy( old.blockType, "VIDF", 4 );
+            old.blockSize = static_cast<uint32_t>( sizeof old );
+            old.timestamp = 77;
+            old.frameNumber = 77;
+            old.panPosX = 32;
+            clip.append( QByteArray( 64 - static_cast<int>( sizeof old ), '\0' ) );
+            clip.append( reinterpret_cast<const char *>( &old ), sizeof old );
+        }
         clip.append( payload );
     }
     return clip;
@@ -170,10 +189,10 @@ struct PrefetchDecoders
 class PanClip
 {
 public:
-    PanClip( Payload kind, const std::vector<Pan> &pans, Content content = Content::Flat )
+    PanClip( Payload kind, const std::vector<Pan> &pans, Content content = Content::Flat, bool leftover = false )
     {
         if( !m_dir.isValid() ) return;
-        const QByteArray bytes = clipBytes( kind, pans, content );
+        const QByteArray bytes = clipBytes( kind, pans, content, leftover );
         const QString path = m_dir.filePath( "pan.testclip" );
         QFile file( path );
         if( bytes.isEmpty() || !file.open( QIODevice::WriteOnly ) || file.write( bytes ) != bytes.size() ) return;
@@ -586,6 +605,47 @@ TEST(FramePanOffset, R5_BytesThatAreNotTheFramesOwnHeaderAreNotRecorded)
     ASSERT_EQ( std::string( "none" ), recordedOffset( video, 1 ) );
 }
 
+// The payload is where the leftover header says it is, so only the frame number and time tell the two headers apart.
+TEST(FramePanOffset, R5_AnOldHeaderInThePaddingIsNotTheFramesOwn)
+{
+    PrefetchDecoders decoders( 0 );
+    PanClip clip( Payload::Packed, kFixedCrop, Content::Flat, true );
+    ASSERT_TRUE( clip.ok() );
+    mlvObject_t *video = clip.video();
+    ASSERT_EQ( std::string( "16,0" ), resolvedOffset( video, 2 ) ); // a header with padding is still the frame's own
+    MovedHeader moved( video, 1, video->video_index[1].frame_offset - sizeof( mlv_vidf_hdr_t ) );
+    const std::vector<uint16_t> samples = exportedAfterAnotherDecode( clip );
+    ASSERT_EQ( std::string( kColdSensorPlace ), clip.badPixels() );
+    ASSERT_EQ( std::string(), defects( samples ) );
+    ASSERT_EQ( std::string( "none" ), recordedOffset( video, 1 ) );
+}
+
+// The internal dark frame is read from the clip's own FILE, which the resolver may seek: its read waits for the file lock.
+TEST(FramePanOffset, R5_TheInternalDarkFrameIsReadUnderTheFileLock)
+{
+    PrefetchDecoders decoders( 0 );
+    PanClip clip( Payload::Packed, kFixedCrop );
+    ASSERT_TRUE( clip.ok() );
+    mlvObject_t *video = clip.video();
+    std::memcpy( video->DARK.blockType, "DARK", 4 );
+    video->DARK.blockSize = static_cast<uint32_t>( sizeof( mlv_dark_hdr_t ) + kPackedBytes );
+    video->DARK.xRes = kFrameSide;
+    video->DARK.yRes = kFrameSide;
+    video->DARK.bits_per_pixel = kBitdepth;
+    video->dark_frame_offset = video->video_index[1].frame_offset; // any packed picture will do
+    video->llrawproc->dark_frame = 2;                              // DF_INT (darkframe.h)
+    std::atomic<bool> loaded( false );
+    int status = -1;
+    pthread_mutex_lock( video->main_file_mutex );
+    std::thread loader( [&]() { status = df_init( video ); loaded = true; } );
+    std::this_thread::sleep_for( std::chrono::milliseconds( 200 ) );
+    const bool loadedWithoutTheLock = loaded;
+    pthread_mutex_unlock( video->main_file_mutex );
+    loader.join();
+    ASSERT_TRUE( !loadedWithoutTheLock );
+    ASSERT_EQ( 0, status );
+}
+
 // A resolver that waited for the file while another reader recorded the frame uses that entry and does not read again. The
 // recorded value here is not the file's, so a second read would show.
 TEST(FramePanOffset, R5_AnOffsetRecordedWhileWaitingForTheFileIsNotReadAgain)
@@ -736,7 +796,8 @@ TEST(FramePanOffset, R5_ProductCodeAlwaysNamesTheSourceFrame)
                 offenders += name.toStdString() + ": unknown source frame; ";
             const int runs = static_cast<int>( text.count( reducedRun ) );
             if( runs ) ++reducedRunFiles;
-            if( runs != text.count( QStringLiteral( "hasSourceFrame = 1;" ) ) )
+            if( runs != text.count( QStringLiteral( "hasSourceFrame = 1;" ) )
+                || runs != text.count( QStringLiteral( ".sourceFrame = " ) ) ) // one assignment per run, none after it
                 offenders += name.toStdString() + ": reduced recon run without a source frame; ";
         }
     }

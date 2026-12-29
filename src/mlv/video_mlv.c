@@ -4739,13 +4739,16 @@ static int getMlvRawFrameUint16Direct(mlvObject_t * video, uint64_t frameIndex, 
 }
 
 /* LJ92-PREFETCH-SHARED-VIDF-HEADER-RACE-1: records the crop offset of a header read at the frame's block_offset, but only
- * when the bytes are the VIDF block that holds this frame's payload. A damaged index (a stale MAPP) can place the payload
- * right and the header wrong; such a frame stays unrecorded. Returns 1 when the header is the frame's own. */
+ * when the bytes are the VIDF block this frame was indexed from: its payload starts right behind it, and it carries the
+ * index entry's frame number and time (the padding before a payload can hold an old header of another frame). A damaged
+ * index (a stale MAPP) can place the payload right and the header wrong; such a frame stays unrecorded. Returns 1 when the
+ * header is the frame's own. */
 static int mlv_record_vidf_pan_offset(mlvObject_t * video, uint64_t frameIndex, const mlv_vidf_hdr_t * header)
 {
     const frame_index_t * entry = &video->video_index[frameIndex];
     if (memcmp(header->blockType, "VIDF", 4) != 0
-        || entry->frame_offset != entry->block_offset + sizeof(mlv_vidf_hdr_t) + header->frameSpace) return 0;
+        || entry->frame_offset != entry->block_offset + sizeof(mlv_vidf_hdr_t) + header->frameSpace
+        || entry->frame_number != header->frameNumber || entry->frame_time != header->timestamp) return 0;
     mlvRecordFramePanOffset(video, frameIndex, header->panPosX, header->panPosY);
     return 1;
 }
