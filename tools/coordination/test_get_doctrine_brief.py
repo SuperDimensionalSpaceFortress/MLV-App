@@ -436,6 +436,12 @@ class AdvisoryAgentCosFeedbackTests(unittest.TestCase):
         expected = ["pr-98.md", "pr-98-grok.md"] + ["pr-%d.md" % n for n in range(97, 90, -1)]
         self.assertEqual(fetched, expected)
 
+    def test_a_number_that_is_no_pr_takes_no_slot(self):
+        files = {"pr-%d.md" % n: "dot note %d" % n for n in range(1, 9)}
+        files["pr-2147483648-grok.md"] = "not a PR"
+        _, fetched, _ = self._live(files)
+        self.assertEqual(fetched, ["pr-%d.md" % n for n in range(8, 0, -1)])
+
 
 if __name__ == "__main__":
     unittest.main()

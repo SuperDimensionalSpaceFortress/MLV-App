@@ -186,6 +186,8 @@ def _cap_cos_feedback(names: List[str]) -> List[str]:
     out: List[str] = []
     for name in ordered:
         pr = _cos_feedback_pr(name)
+        if pr <= 0 or pr > 2147483647:  # not a PR number (the scanner refuses it too): takes no slot
+            continue
         if pr not in prs:
             if len(prs) == COS_FEEDBACK_MAX_FILES:
                 break

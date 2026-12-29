@@ -3201,7 +3201,7 @@ Check 'agents: later Muse ask remains open after an earlier ACK' ((Has $r '^UNAN
 Set-AgentComments $agentDir 601 @((Comment 9803 '2026-10-15T10:30:00Z' 'ACK: plan for Dot and Grok'), (Comment 9804 '2026-10-15T11:30:00Z' 'DISTINGUISH: Muse ask concerns another head'))
 for ($repeat = 1; $repeat -le 2; $repeat++) {
     $r = Run-Scan -Dir $agentDir -Name "agents-closed-$repeat"
-    Check "agents: answered or distinguished asks are not re-flagged (scan $repeat)" ((Has $r '^ANSWERED pr=601 by=9804 .* kind=DISTINGUISH .* agent=muse source=pr-601-muse\.md ask_src=header$') -and -not (Has $r '^UNANSWERED ') -and (Has $r '^COS_OPEN_ASKS unanswered=0 answered=3 skipped=0 unknown=0$') -and $r.exit -eq 0) $r.text
+    Check "agents: answered or distinguished asks are not re-flagged (scan $repeat)" ((Has $r '^ANSWERED pr=601 by=9804 .* kind=DISTINGUISH .*agent=muse source=pr-601-muse\.md ask_src=header$') -and -not (Has $r '^UNANSWERED ') -and (Has $r '^COS_OPEN_ASKS unanswered=0 answered=3 skipped=0 unknown=0$') -and $r.exit -eq 0) $r.text
 }
 [IO.File]::WriteAllText((Join-Path $agentDir 'pr-601-grok.md'), (Feedback 601 'merge-when-ci-green' "Resolved.`n"), $utf8)
 $r = Run-Scan -Dir $agentDir -Name 'agents-marked-closed'
@@ -3282,7 +3282,7 @@ CheckA1 'two asks, a reply that names none: nothing is cleared, the newest ask i
 $r = A1Thread 'a1-nameless-each' @($askA, (A1Reply "ACK: A on it`n" '2026-11-10T03:10:00Z' 8100000008), $askB, (A1Reply "ACK: B on it`n"))
 CheckA1 'a nameless reply while exactly one ask is open answers it (twice in turn): ANSWERED' (A1Done $r) $r.text
 $r = A1Thread 'a1-named-then-nameless' @($askA, $askB, (A1Reply "ACK: see $urlA`n" '2026-11-10T03:45:00Z' 8100000008), (A1Reply "ACK: the other one too`n"))
-CheckA1 'after a reply names ask A, a later nameless reply answers the one ask left open' (A1Done $r '810000000[89]') $r.text   # by= is the first reply newer than the newest ask, as before
+CheckA1 'after a reply names ask A, a later nameless reply answers the one ask left open' (A1Done $r) $r.text   # by= is the reply that answered the newest ask
 $r = A1Thread 'a1-quoted' @($askA, $askB, (A1Reply "ACK: on it`n> see $urlA`n"))
 CheckA1 'a link in a quoted line does not name an ask: two asks stay open' (A1Open $r '8100000002') $r.text
 $r = A1Thread 'a1-outsider' @($askA, $askB, (A1Reply "ACK: $urlA $urlB`n" -Login 'outsider'))
@@ -3357,6 +3357,28 @@ CheckA1 'live: a merged entry with no merge time is UNKNOWN, exit 20' ((Has $r '
 $many = @($st850) + @(1001..5999 | ForEach-Object { '{"mergedAt":null,"number":' + $_ + ',"state":"CLOSED"}' })
 $r = A1Live 'a1l-cut' $fdA ('[' + ($many -join ',') + ']')
 CheckA1 'live: a PR list at its 5000 limit is UNKNOWN, exit 20' ((Has $r '^UNKNOWN pr=- reason=merged-list-cut entries=5000 limit=5000$') -and $r.exit -eq 20) "exit=$($r.exit) $($r.text)"
+
+# adversary pass 8709b289 (A1 to A9)
+$r = A1Thread 'a1-adv1-foreign-link' @($askA, $askB, (A1Reply "ACK: https://github.com/o/r/pull/999#pullrequestreview-8100000001 and issuecomment-8100000002`n"))
+CheckA1 'A1 a review link on another PR does not name the comment ask with the same id' (A1Open $r '8100000001') $r.text
+$r = Run-Case 'a1-adv2-review' 833 (Feedback 833 'merge-when-ci-green') @((Comment 8100000002 '2026-10-15T09:30:00Z' "Please ACK or DISTINGUISH: comment B.`n"), (A1Reply "ACK: on it`n" '2026-10-15T10:00:00Z'))
+[IO.File]::WriteAllText((Join-Path $WorkRoot 'a1-adv2-review\833.reviews.json'), (ConvertTo-Json -InputObject @([ordered]@{ id = 8100000001; user = [ordered]@{ login = 'layibabalola' }; state = 'COMMENTED'; submitted_at = '2026-10-15T09:00:00Z'; body = "ACK required: review A" }) -Depth 6), $utf8)
+[IO.File]::WriteAllText((Join-Path $WorkRoot 'a1-adv2-review\open-prs.json'), '[{"number":833}]', $utf8)
+$r = Run-Scan -Dir (Join-Path $WorkRoot 'a1-adv2-review') -Name 'a1-adv2-review'
+CheckA1 'A2 a review ask and a comment ask: one nameless reply answers neither' ((Has $r '^UNANSWERED pr=833 ') -and -not (Has $r '^ANSWERED pr=833 ') -and $r.exit -eq 10) "exit=$($r.exit) $($r.text)"
+$r = A1Thread 'a1-adv4-by' @($askA, $askB, (A1Reply "DISTINGUISH: issuecomment-8100000001`n" '2026-11-10T03:45:00Z' 8100000008), (A1Reply "ACK: issuecomment-8100000002`n"))
+CheckA1 'A4 by= and kind= name the reply that answered the newest ask' ((Has $r '^ANSWERED pr=820 by=8100000009 2026-11-10T04:00:00Z author=layibabalola kind=ACK ask_src=thread$') -and $r.exit -eq 0) "exit=$($r.exit) $($r.text)"
+$fdE = New-FakeDir 'a1-empty'; FakeRate $fdE 5000 5000; FakeStd $fdE 850 @(); FakeStd $fdE 851 @() -State 'MERGED'
+PutFx $fdE 'rest.json' '[]'
+$r = A1Live 'a1l-empty' $fdE ('[' + $st850 + ',{"mergedAt":"' + $recent + '","number":851,"state":"MERGED"}]')
+CheckA1 'A5 an empty merged thread is cross-checked against REST before it counts as no ask' ((@(Get-Content -LiteralPath (Join-Path $fdE 'calls.log')) -match '^rest .*issues/851/comments').Count -ge 1) "exit=$($r.exit) $($r.text)"
+$old = [datetime]::UtcNow.AddDays(-30).ToString('yyyy-MM-ddTHH:mm:ssZ')
+$r = A1Live 'a1l-dupkey' $fdA ('[' + $st850 + ',{"mergedAt":"' + $recent + '","mergedAt":"' + $old + '","number":851,"state":"MERGED"}]')
+CheckA1 'A6 a repeated mergedAt key is UNKNOWN, exit 20' ((Has $r '^UNKNOWN pr=- reason=merged-list-unreadable ') -and $r.exit -eq 20) "exit=$($r.exit) $($r.text)"
+$r = A1Live 'a1l-duprow' $fdA ('[' + $st850 + ',{"mergedAt":"' + $recent + '","number":851,"state":"MERGED"},{"mergedAt":"' + $old + '","number":851,"state":"MERGED"}]')
+CheckA1 'A6 two merge times for one PR are UNKNOWN, exit 20' ((Has $r '^UNKNOWN pr=- reason=merged-list-unreadable ') -and $r.exit -eq 20) "exit=$($r.exit) $($r.text)"
+$r = A1Merged 'a1-m-fenced' @{ 820 = @((Comment 8100000001 '2026-11-10T03:00:00Z' "``````md`n## Grok CoS ask`n```````nRetained as an example only.`n")) } @{ 820 = 2 }
+CheckA1 'A8 a fenced example heading on a merged PR is not an ask' (-not (Has $r '^\w+ pr=820\b') -and $r.exit -eq 0) "exit=$($r.exit) $($r.text)"
 
 Write-Output "TESTS passed=$pass failed=$fail"
 Write-Output "A1_ROWS total=$a1Total failed=$a1Fail"

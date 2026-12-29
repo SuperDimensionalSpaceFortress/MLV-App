@@ -88,6 +88,7 @@
 #     b. A reply that names no ask answers an ask only when exactly ONE ask was open at the time of the reply (so the replies of a one-ask PR keep their meaning).
 #     c. Either way the reply must be strictly newer than the ask's newest meaningful edit (the edit rule below).
 #     d. The row names the newest open ask. A bus record's own ask (header, stamped section, commit time) has no id and keeps the newest-ask rule.
+#     e. An `ADVISORY follow-up` comment reminds of an ask made before it: it is not a second ask.
 #   MERGED PRs: a PR merged in the last 14 days with no bus record is read by the thread pass too (explicit asks only), from the mergedAt of the same `gh pr list` call. A list at its 5000 limit, or a
 #     merged entry with no readable merge time, is UNKNOWN pr=- reason=merged-list-cut | merged-list-unreadable, never clean. Fixture seam: <FixtureDir>\merged-prs.json ([{number, mergedAt}]); absent = none.
 # COS-SCAN-ASK-EDIT-HISTORY-1 r2 (HUB RULING COS-SCAN-PER-ASK-ROWS-2 r1, 2026-11-22; r2 = keys fable + sol r1 and the hub design of HUB-TICK 20261202T0623Z): a comment ask is dated by its newest edit
@@ -940,6 +941,8 @@ function Test-ThreadAsk([string]$Body) {
 # COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1: $null = no text rule applies and the parser refuses the body (Test-OwnerAsk); the caller counts it as a refused document.
 function Test-OwnerCommentAsk([string]$Body, [bool]$ExplicitOnly) {
     foreach ($probe in (Get-AskProbes $Body)) { if ((HasAskText $probe -ExplicitOnly:$ExplicitOnly -Headings @()) -or (Test-FollowUpAsk $probe)) { return $true } }
+    # COS-READERS-ALL-ADVISORS-1: a comment that asks by its heading alone, on a PR the thread pass reads, stays that pass's thread row (the bus row keeps its own ask and answer)
+    if ($script:headingToThread -and (Test-ThreadAsk $Body)) { return $false }
     return (Test-OwnerAsk $Body $ExplicitOnly)
 }
 function Test-ThreadAskText([string]$Body) {
@@ -955,24 +958,49 @@ function Test-ThreadAskText([string]$Body) {
 }
 
 # ---------------------------------------------------------------- COS-READERS-ALL-ADVISORS-1: each ask on a PR thread has its own answer (the rule is in the header)
-# Does this reply name the ask $Id? A link (issuecomment-<id>, discussion_r<id>, pullrequestreview-<id>) with any id, or the bare id when it has 8 or more digits. Quoted lines ('>') do not name.
-function Test-ReplyNamesAsk([string]$Reply, [string]$Id) {
+# Does this reply name the ask $Id ($Kind comment | review) of PR $Pr? A link of the ask's own kind (issuecomment-<id> / pullrequestreview-<id>; a URL must be on PR $Pr), or the bare id when it
+# has 8 or more digits. Quoted lines ('>') do not name. A link to anything else is not a bare id.
+function Test-ReplyNamesAsk([string]$Reply, [string]$Id, [string]$Kind = 'comment', [int]$Pr = 0) {
     if (-not $Id) { return $false }
     $text = @($Reply -split '\r\n|\r|\n' | Where-Object { $_ -notmatch '^\s*>' }) -join "`n"
+    $link = '(?:[^\s()<>\[\]]*/(?:pull|issues)/(?<pr>[0-9]+)(?:/files)?#|#)?(?<kind>issuecomment-|discussion_r|pullrequestreview-)(?<id>[0-9]+)'
+    $want = if ($Kind -ceq 'review') { 'pullrequestreview-' } else { 'issuecomment-' }
+    foreach ($m in [regex]::Matches($text, $link)) {
+        if ($m.Groups['id'].Value -cne $Id -or $m.Groups['kind'].Value -cne $want) { continue }
+        if ($Pr -gt 0 -and $m.Groups['pr'].Success -and $m.Groups['pr'].Value -cne [string]$Pr) { continue }
+        return $true
+    }
     $e = [regex]::Escape($Id)
-    if ($text -match "(?:issuecomment-|discussion_r|pullrequestreview-)$e(?![0-9])") { return $true }
-    return ($Id.Length -ge 8 -and $text -match "(?<![0-9A-Za-z_])$e(?![0-9A-Za-z_])")
+    return ($Id.Length -ge 8 -and [regex]::Replace($text, $link, ' ') -match "(?<![0-9A-Za-z_])$e(?![0-9A-Za-z_])")
 }
+# The replies whose time can move the edit date of ask $C when the PR has several asks: $null when no reply names any of them (the newest-ask read rules then stand unchanged); else the replies
+# that name $C and those that name none of the asks (a reply that names another ask says nothing about $C).
+function Get-AskReplies($C, $Asks, $Replies, [int]$Pr) {
+    $named = @{}; $k = 0
+    foreach ($r in @($Replies)) {
+        $hit = @($Asks | Where-Object { Test-ReplyNamesAsk ([string]$r.body) ([string]$_.id) ([string]$_.kind) $Pr } | ForEach-Object { [string]$_.id })
+        $named[$k] = $hit; $k++
+    }
+    if (@($named.Values | Where-Object { @($_).Count -gt 0 }).Count -eq 0) { return $null }
+    $k = 0
+    return , @(foreach ($r in @($Replies)) { if (@($named[$k]).Count -eq 0 -or @($named[$k]) -contains [string]$C.id) { $r }; $k++ })
+}
+function Test-Reminder([string]$Body) { return ($Body -match '^\s*ADVISORY\s+follow-?up\b') }
+$script:headingToThread = $false
+# Fenced code blocks hold examples, not requests.
+function Remove-FencedBlocks([string]$Body) { return [regex]::Replace($Body, '(?ms)^ {0,3}(```|~~~).*?(?:^ {0,3}\1[`~]*[ \t\r]*$|\z)', '') }
 # $Asks: objects with id, created and at (the time an answer must be strictly newer than: the newest meaningful edit). $Replies: the owner ACK: / DISTINGUISH: comments. Returns the asks still open.
 # A reply that names asks answers only those. A reply that names none answers an ask only when exactly one ask was open (asked before the reply, not yet answered) at its time.
-function Get-OpenAsks($Asks, $Replies) {
-    $a = @($Asks | Where-Object { $null -ne $_ })
+function Get-OpenAsks($Asks, $Replies, [int]$Pr = 0) {
+    $given = @($Asks | Where-Object { $null -ne $_ })
+    # an `ADVISORY follow-up` is a reminder of an ask made before it, not a second ask ($reminder)
+    $a = @($given | Where-Object { $r0 = $_; -not ($r0.reminder -and @($given | Where-Object { -not $_.reminder -and $_.created -lt $r0.created }).Count -gt 0) })   # a closed ask gets .by = the reply that answered it
     $done = [bool[]]::new($a.Count)
     foreach ($r in @($Replies | Where-Object { $null -ne $_ -and $null -ne $_.created } | Sort-Object { $_.created })) {
         $open = @(for ($i = 0; $i -lt $a.Count; $i++) { if (-not $done[$i] -and $r.created -gt $a[$i].created) { $i } })
-        $named = @(for ($i = 0; $i -lt $a.Count; $i++) { if (Test-ReplyNamesAsk ([string]$r.body) ([string]$a[$i].id)) { $i } })
+        $named = @(for ($i = 0; $i -lt $a.Count; $i++) { if (Test-ReplyNamesAsk ([string]$r.body) ([string]$a[$i].id) ([string]$a[$i].kind) $Pr) { $i } })
         $hit = if ($named.Count -gt 0) { $named } elseif ($open.Count -eq 1) { $open } else { @() }
-        foreach ($i in $hit) { if ($r.created -gt $a[$i].at) { $done[$i] = $true } }
+        foreach ($i in $hit) { if (-not $done[$i] -and $r.created -gt $a[$i].at) { $done[$i] = $true; $a[$i] | Add-Member -NotePropertyName by -NotePropertyValue $r -Force } }
     }
     return , @(for ($i = 0; $i -lt $a.Count; $i++) { if (-not $done[$i]) { $a[$i] } })
 }
@@ -984,31 +1012,35 @@ function Test-CountedAsk([string]$Body, [string]$State) {
     if ($null -eq $asks) { return $false }   # a document the parser refuses is not a counted ask: the refused-document rule decides it by its time
     if ($asks) { return $true }
     if ($State -cne 'OPEN') { return $false }
-    if (Test-ThreadAsk $Body) { return $true }
-    return ($Body -match '(?im)\b(reply|respond|answer|please)\b[^\r\n]{0,40}\bACK\b')
+    $plain = Remove-FencedBlocks $Body
+    if (Test-ThreadAsk $plain) { return $true }
+    return ($plain -match '(?im)\b(reply|respond|answer|please)\b[^\r\n]{0,40}\bACK\b')
 }
 # @{ open = the counted asks still open (newest edit dates them); unread = the edit histories that could not be read and decide the answer }. Fewer than two counted asks: nothing to add (the
 # newest-ask rule of the bus row is the same rule then), and no history is read.
-function Get-OpenBusAsks($Comments, $Reviews, $Replies, [string]$State) {
-    $cs = @(@($Comments | Where-Object { $null -ne $_.created -and (Test-CountedAsk ([string]$_.body) $State) }))
+function Get-OpenBusAsks($Comments, $Reviews, $Replies, [string]$State, [int]$Pr = 0) {
+    # the same asks the thread pass counts: the owner's counted comments, and on an OPEN PR a thread ask from any account
+    $cs = @(@($Comments | Where-Object { $null -ne $_.created -and $(if ([string]::Equals(([string]$_.author).Trim(), [string]$OwnerLogin, [StringComparison]::OrdinalIgnoreCase)) { Test-CountedAsk ([string]$_.body) $State } else { $State -ceq 'OPEN' -and (Test-ThreadAsk (Remove-FencedBlocks ([string]$_.body))) }) }))
     $rs = @(@($Reviews | Where-Object { $null -ne $_ -and $null -ne $_.created -and [string]::Equals(([string]$_.author).Trim(), [string]$OwnerLogin, [StringComparison]::OrdinalIgnoreCase) -and (Test-CountedAsk ([string]$_.body) $State) }))
-    $none = @{ open = @(); unread = @() }
+    $none = @{ open = @(); unread = @(); hit = $null }
     if (($cs.Count + $rs.Count) -lt 2) { return $none }
     $hi = @(); $lo = @(); $unread = @()
+    $all = @(@($cs | ForEach-Object { [pscustomobject]@{ id = [string]$_.id; kind = 'comment' } }) + @($rs | ForEach-Object { [pscustomobject]@{ id = [string]$_.id; kind = 'review' } }))
     foreach ($c in $cs) {
-        $t = Resolve-AskEditTime $c $Replies
+        $rel = Get-AskReplies $c $all $Replies $Pr
+        $t = Resolve-AskEditTime $c $(if ($null -ne $rel) { $rel } else { $Replies })
         if ($t.err) { $unread += @(@{ id = $(if ([string]$c.id) { $c.id } else { $c.node_id }); err = $t.err }) }
-        $hi += [pscustomobject]@{ id = [string]$c.id; created = $c.created; at = $t.hi; src = 'comment' }
-        $lo += [pscustomobject]@{ id = [string]$c.id; created = $c.created; at = $t.lo; src = 'comment' }
+        $hi += [pscustomobject]@{ id = [string]$c.id; created = $c.created; at = $t.hi; src = 'comment'; kind = 'comment'; reminder = (Test-Reminder ([string]$c.body)) }
+        $lo += [pscustomobject]@{ id = [string]$c.id; created = $c.created; at = $t.lo; src = 'comment'; kind = 'comment'; reminder = (Test-Reminder ([string]$c.body)) }
     }
     foreach ($v in $rs) {
-        $va = [pscustomobject]@{ id = [string]$v.id; created = $v.created; at = $v.updated; src = 'review' }
-        $hi += $va; $lo += $va
+        $va = [pscustomobject]@{ id = [string]$v.id; created = $v.created; at = $v.updated; src = 'review'; kind = 'review' }
+        $hi += $va; $lo += $va.PSObject.Copy()
     }
-    $openLo = Get-OpenAsks $lo $Replies; $openHi = Get-OpenAsks $hi $Replies
-    if ($openLo.Count -gt 0) { return @{ open = @($openLo | Sort-Object { $_.at }); unread = @() } }
-    if ($openHi.Count -gt 0) { return @{ open = @(); unread = $unread } }
-    return $none
+    $openLo = Get-OpenAsks $lo $Replies $Pr; $openHi = Get-OpenAsks $hi $Replies $Pr
+    if ($openLo.Count -gt 0) { return @{ open = @($openLo | Sort-Object { $_.at }); unread = @(); hit = $null } }
+    if ($openHi.Count -gt 0) { return @{ open = @(); unread = $unread; hit = $null } }
+    return @{ open = @(); unread = @(); hit = @($hi | Where-Object { $null -ne $_.by } | Sort-Object { $_.at })[-1].by }   # the reply that answered the newest ask
 }
 
 # ---------------------------------------------------------------- COS-SCAN-ASK-EDIT-HISTORY-1 r2: an edit dates the ask unless it is PROVABLY formatting-only
@@ -2115,6 +2147,7 @@ if (-not $FixtureDir -and $files.Count -gt 0) {
             $canon = [Text.StringBuilder]::new('['); $nEnt = 0
             # COS-READERS-ALL-ADVISORS-1: the merge time rides in the same list; it is read per entry and taken out of the text before the shape compare below (gh writes it first).
             $mergedSeen = @{}; $mergedBad = 0
+            if (([string]$listRaw) -cmatch '"mergedAt"[^{}]*"mergedAt"') { $mergedBad++ }   # a repeated key: the parser would silently keep one
             $listShape = ([string]$listRaw) -creplace '"mergedAt":(?:null|"[0-9TZ:.+\-]{1,40}"),', '' -creplace ',"mergedAt":(?:null|"[0-9TZ:.+\-]{1,40}")', ''
             foreach ($it in @($listRaw | ConvertFrom-Json)) {
                 $num = $null; if ($it -is [Management.Automation.PSCustomObject]) { $num = $it.number }
@@ -2130,7 +2163,12 @@ if (-not $FixtureDir -and $files.Count -gt 0) {
                 $map[[int]$num] = $st
                 if ($st -ceq 'MERGED') {
                     $mp = $it.PSObject.Properties['mergedAt']
-                    if ($null -ne $mp) { $mw = ToUtc $mp.Value; if ($null -ne $mw) { $mergedSeen[[int]$num] = $mw } else { $mergedBad++ } }
+                    if ($null -ne $mp) {
+                        $mw = ToUtc $mp.Value
+                        if ($null -eq $mw) { $mergedBad++ }
+                        elseif (-not $mergedSeen.ContainsKey([int]$num)) { $mergedSeen[[int]$num] = $mw }
+                        elseif ($mergedSeen[[int]$num] -ne $mw) { $mergedBad++; if ($mw -gt $mergedSeen[[int]$num]) { $mergedSeen[[int]$num] = $mw } }   # two times for one PR: neither is trusted
+                    }
                     elseif (-not $PrStateFile -and $GhExe -ceq 'gh') { $mergedBad++ }   # the real list was asked for mergedAt; a seam list without it names no merged threads
                 }
                 [void]$canon.Append($(if ($nEnt -gt 0) { ',' } else { '' })).Append('{"number":').Append(([long]$num).ToString($inv)).Append(',"state":"').Append($stm.Groups[1].Value).Append('"}'); $nEnt++
@@ -2188,6 +2226,7 @@ if ($FixtureDir) {
             foreach ($me in $mArr) {
                 $mn = $me.number; $mw = ToUtc $me.mergedAt
                 if (-not (($mn -is [int] -or $mn -is [long]) -and $mn -ge 1 -and $mn -le [int]::MaxValue) -or $null -eq $mw) { throw 'merged-prs-entry-malformed' }
+                if ($mergedWhen.ContainsKey([int]$mn)) { throw 'merged-prs-entry-repeated' }
                 $mergedWhen[[int]$mn] = $mw
             }
         } catch { $out.Add('UNKNOWN pr=- reason=merged-list-unreadable entries=-'); $counts.unknown++; $mergedWhen = @{} }
@@ -2538,7 +2577,8 @@ if ($script:budget.attempted) {
 
 # ---------------------------------------------------------------- classify
 $busUnread = @{}; $busOpen = @{}   # COS-SCAN-ASK-EDIT-HISTORY-1 r6: bus PRs whose row is UNKNOWN only because of an unread edit history / whose row is UNANSWERED
-$busAsk = @{}; $commentCache = @{}   # COS-SCAN-THREAD-ONLY-ASK-PR-ENUM-1: per bus PR, the ask time its row dated and the comments the bus pass read (the thread pass below reuses both)
+$reviewCache = @{}; $runLive = @{}   # COS-READERS-ALL-ADVISORS-1: a bus PR's reviews for the thread pass; one live read per PR per run, shared by its advisor files
+$busAsk = @{}; $commentCache = @{}   #COS-SCAN-THREAD-ONLY-ASK-PR-ENUM-1: per bus PR, the ask time its row dated and the comments the bus pass read (the thread pass below reuses both)
 # COS-SCAN-REST-BUDGET-1 r2: two passes over the same body. Pass 1 takes every file in PR order; with the cache on, a PR that needs a live read and has no fresh cached read is DEFERRED
 # (no row yet; nothing before the live read below adds a row or a count) and read in pass 2. With the cache off there is one pass, exactly as before. The budget is checked at the top
 # of every PR and before every live read: once it is spent the loop stops (a partial run) and the PR it was on gets NO row.
@@ -2684,6 +2724,13 @@ foreach ($e in $busQueue) {
                 }
             }
             if ($null -ne $lv) { $script:cacheHits++ }
+            elseif ($runLive.ContainsKey($n)) {
+                # COS-READERS-ALL-ADVISORS-1: another advisor file of this PR already read it in this run; only the cited-id test is this file's own
+                $lv = $runLive[$n]
+                $trustWhy = Test-LiveReadTrust $n ([string]$e.text) $lv
+                if ($trustWhy -ceq 'budget') { $script:partial = $true; break }
+                if ($trustWhy) { $out.Add("UNKNOWN pr=$n reason=$trustWhy$hp"); $counts.unknown++; continue }
+            }
             elseif ($script:cacheOn -and $busPass -eq 1) { $script:deferred.Add($e); continue }
             else {
                 if (Test-BudgetSpent) { $script:partial = $true; break }
@@ -2702,6 +2749,7 @@ foreach ($e in $busQueue) {
                     if ($trustWhy) { $out.Add("UNKNOWN pr=$n reason=$trustWhy$hp"); $counts.unknown++; continue }
                 }
                 if ($script:cacheOn) { Set-CachedLive $n $lv }
+                if ($lv.ok) { $runLive[$n] = $lv }
             }
             if (-not $lv.ok -and $lv.kind -eq 'comments') {
                 $why = if ($lv.trunc) { "gh-truncated comments $($lv.err)" } else { "gh-failed comments $($lv.err)" }
@@ -2817,6 +2865,8 @@ foreach ($e in $busQueue) {
     # COS-SCAN-EDITED-COMMENT-ASK-1 (sol SG-10): a comment row with no created time or an unparsable updated time is UNKNOWN (it used to be dropped silently).
     if ($null -ne $comments -and @($comments | Where-Object { $_.bad }).Count -gt 0) { $out.Add("UNKNOWN pr=$n reason=comments-unparsable$hp"); $counts.unknown++; continue }
     $commentCache[[int]$n] = $comments   # COS-SCAN-THREAD-ONLY-ASK-PR-ENUM-1
+    $reviewCache[[int]$n] = $reviews   # COS-READERS-ALL-ADVISORS-1: a review ask is open beside the thread asks
+    $script:headingToThread = ($state -ceq 'OPEN' -and $(if ($FixtureDir) { $of0 = Join-Path $FixtureDir 'open-prs.json'; (Test-Path -LiteralPath $of0) -and [IO.File]::ReadAllText($of0) -match "(?<![0-9])$n(?![0-9])" } else { $null -ne $stateMap -and $stateMap.ContainsKey([int]$n) -and $stateMap[[int]$n] -ceq 'OPEN' }))
     # MERGE-GATE-TIP-LEGS-1: a CLOSED / MERGED PR carrying an ask is scanned like an OPEN one (post-merge asks on #448 #451 #454 were invisible when this row was SKIP).
     # The state is its own trailing field, written only when the PR is not OPEN (absent = OPEN), so the OPEN row shape is unchanged for existing readers.
     #   was (r3): if ($state -notin @('OPEN', 'CLOSED', 'MERGED')) { $out.Add("UNKNOWN pr=$n reason=pr-state-unrecognised state=$state"); $counts.unknown++; continue }
@@ -2897,8 +2947,9 @@ foreach ($e in $busQueue) {
         $out.Add("NEEDS-READ pr=$n ref=$nrBus"); $counts.needs_read++
         # COS-READERS-ALL-ADVISORS-1: an answer to the newest ask leaves any other counted ask open (dated by the newest one still open)
         if ($nrHit) {
-            $nrPer = Get-OpenBusAsks $comments $reviews @($comments | Where-Object { $null -ne $_ -and $null -ne $_.created -and [string]::Equals(([string]$_.author).Trim(), [string]$OwnerLogin, [StringComparison]::OrdinalIgnoreCase) -and $_.body -cmatch '^\s*(ACK|DISTINGUISH):' }) $state
+            $nrPer = Get-OpenBusAsks $comments $reviews @($comments | Where-Object { $null -ne $_ -and $null -ne $_.created -and [string]::Equals(([string]$_.author).Trim(), [string]$OwnerLogin, [StringComparison]::OrdinalIgnoreCase) -and $_.body -cmatch '^\s*(ACK|DISTINGUISH):' }) $state $n
             if ($nrPer.open.Count -gt 0 -or $nrPer.unread.Count -gt 0) { $nrHit = $null; $nrAsk = if ($nrPer.open.Count -gt 0) { $nrPer.open[-1].at } else { $nrAsk } }
+            elseif ($null -ne $nrPer.hit -and $nrPer.hit.created -gt $nrAsk) { $nrHit = $nrPer.hit; $nrKind = [regex]::Match([string]$nrHit.body, '^\s*(ACK|DISTINGUISH):').Groups[1].Value }
         }
         if ($nrHit -and $nrRef) { $out.Add("UNKNOWN pr=$n reason=needs-read ref=$nrRef$hp"); $counts.unknown++ }   # an unreadable owner ADVISORY comment may be a newer ask (same rule as below)
         elseif ($nrHit) { $out.Add("ANSWERED pr=$n by=$($nrHit.id) $(Fmt $nrHit.created) author=$($nrHit.author) kind=$nrKind ref=$nrBus ask_src=needs-read"); $counts.answered++; Set-BusAsk $n $nrAsk }
@@ -3026,13 +3077,14 @@ foreach ($e in $busQueue) {
         $out.Add("UNKNOWN pr=$n reason=$(Format-EditUnread $unread) header_pr=$n"); $counts.unknown++; Set-BusAsk $n $askLow; $busUnread[[int]$n] = $true
     } elseif ($hit -and $nrRef) {
         $out.Add("UNKNOWN pr=$n reason=needs-read ref=$nrRef$hp"); $counts.unknown++   # COS-SCAN-NO-HEADER-ADVISORY-PARSE-1 r2: an unreadable advisory comment may be a newer ask; the answer cannot be trusted to settle it
-    } elseif ($hit -and ($per = Get-OpenBusAsks $ownComments $reviews $ownAnswers $state).open.Count -gt 0) {
+    } elseif ($hit -and ($per = Get-OpenBusAsks $comments $reviews $ownAnswers $state $n).open.Count -gt 0) {
         # COS-READERS-ALL-ADVISORS-1: the newest ask has an answer but another counted ask does not: the row stays UNANSWERED, dated by the newest ask still open
         $oa = $per.open[-1]
         $out.Add("UNANSWERED pr=$n head=$head8 ask_utc=$(Fmt $oa.at) deadline=$(Get-AskDeadline $oa.at) verdict=$verdict$stateField ask_src=$($oa.src)"); $counts.unanswered++; Set-BusAsk $n $askUtc; $busOpen[[int]$n] = $true
     } elseif ($hit -and $per.unread.Count -gt 0) {
         $out.Add("UNKNOWN pr=$n reason=$(Format-EditUnread $per.unread) header_pr=$n"); $counts.unknown++; Set-BusAsk $n $askLow; $busUnread[[int]$n] = $true
     } elseif ($hit) {
+        if ($null -ne $per.hit -and $per.hit.created -gt $askUtc) { $hit = $per.hit; $kind = [regex]::Match([string]$hit.body, '^\s*(ACK|DISTINGUISH):').Groups[1].Value }
         $out.Add("ANSWERED pr=$n by=$($hit.id) $(Fmt $hit.created) author=$($hit.author) kind=$kind$stateField ask_src=$askSrc"); $counts.answered++; Set-BusAsk $n $askUtc
     } else {
         $out.Add("UNANSWERED pr=$n head=$head8 ask_utc=$(Fmt $askLow) deadline=$(Get-AskDeadline $askLow) verdict=$verdict$stateField ask_src=$lowSrc");$counts.unanswered++; Set-BusAsk $n $askLow; $busOpen[[int]$n] = $true
@@ -3047,6 +3099,7 @@ if ($script:partial -or $busPass -ge 2 -or $script:deferred.Count -eq 0) { $busQ
 Add-RowAgentFields $rowFrom $rowPr $rowFields
 Send-NewRows
 $script:phaseMs['buspass'] = [long]$script:runClock.ElapsedMilliseconds
+$script:headingToThread = $false
 
 # ---------------------------------------------------------------- thread pass (COS-SCAN-THREAD-ONLY-ASK-PR-ENUM-1)
 # Which PRs: every OPEN PR, then the recently merged ones with no bus record ($mergedRecent). Live: from the PR-state list the scan already fetched (`gh pr list --state all --json number,state,mergedAt`, one call, so no new call and the existing call-count tests keep their shape).
@@ -3122,6 +3175,12 @@ foreach ($n in $threadNums) {
             $why1 = if ($tc1.trunc) { "gh-truncated thread-comments $($tc1.err)" } else { "gh-failed thread-comments $($tc1.err)" }
             $out.Add("UNKNOWN pr=$n reason=$why1"); $counts.unknown++; $threadRows++; continue
         }
+        # COS-READERS-ALL-ADVISORS-1: an EMPTY thread read is trusted only as a bus read is (Test-LiveReadTrust: REST confirms there is no issue comment)
+        if (@($tc1.nodes | Where-Object { $null -ne $_ }).Count -eq 0) {
+            $tw = Test-LiveReadTrust $n '' @{ at = '[[]]' }
+            if ($tw -ceq 'budget') { $script:partial = $true; $script:threadSeen--; break }
+            if ($tw) { $out.Add("UNKNOWN pr=$n reason=$tw"); $counts.unknown++; $threadRows++; continue }
+        }
         #   was (wrong: @() around the helper's List nested it as ONE element, so every live row read as bad): $cm = NormalizeComments @(ConvertTo-LiveCommentRows $tc1.nodes)
         $cm = NormalizeComments (ConvertTo-LiveCommentRows $tc1.nodes)
     }
@@ -3142,7 +3201,10 @@ foreach ($n in $threadNums) {
     # r6: lo / hi as in the bus pass: $askT = the latest the newest ask can be, $askLow = the earliest (its comment is the newest PROVEN ask); equal unless a history could not be read.
     #   was (r8b): $asks = @($cm | Where-Object { $null -ne $_.created -and (Test-ThreadAsk $_.body) } | ForEach-Object { $rt = Resolve-AskEditTime $_ $tAns; [pscustomobject]@{ c = $_; lo = $rt.lo; hi = $rt.hi; err = $rt.err } })
     # r9 (adversary pass c69ac6ab A6, thread sibling): the newest thread ask's created time is proven with no read (its lo bound is never earlier); an edit older than it decides nothing, so it is not read.
-    $tAskCs = @($cm | Where-Object { $null -ne $_.created -and ((Test-ThreadAsk $_.body) -or ($isMerged -and (Test-CountedAsk ([string]$_.body) 'MERGED'))) })
+    $tAskCs = @($cm | Where-Object { $null -ne $_.created -and $(if ($isMerged) { (Test-ThreadAsk (Remove-FencedBlocks ([string]$_.body))) -or (Test-CountedAsk ([string]$_.body) 'MERGED') } else { Test-ThreadAsk $_.body }) })
+    # COS-READERS-ALL-ADVISORS-1: a bus PR's owner review asks are open beside its thread asks, so one nameless reply does not answer both
+    $tRevs = @(if ($isBus -and $reviewCache.ContainsKey($n)) { $reviewCache[$n] | Where-Object { $null -ne $_ -and $null -ne $_.created -and [string]::Equals(([string]$_.author).Trim(), [string]$OwnerLogin, [StringComparison]::OrdinalIgnoreCase) -and (Test-CountedAsk ([string]$_.body) 'OPEN') } })
+    $tAll = @(@($tAskCs | ForEach-Object { [pscustomobject]@{ id = [string]$_.id; kind = 'comment' } }) + @($tRevs | ForEach-Object { [pscustomobject]@{ id = [string]$_.id; kind = 'review' } }))
     $tLater = if ($tAskCs.Count -gt 0) { @($tAskCs | ForEach-Object { $_.created } | Sort-Object)[-1] } else { $null }
     #   was (r1): $asks = @($tAskCs | ForEach-Object { $rt = Resolve-AskEditTime $_ $tAns $tLater; [pscustomobject]@{ c = $_; lo = $rt.lo; hi = $rt.hi; err = $rt.err } })
     # COS-SCAN-ASK-EDIT-HISTORY-2 r2 (adversary pass a40ab9b5 A2, introduced major): on a bus PR whose bus row already dated an ask ($busAsk) at or after this thread ask's last edit, every
@@ -3154,7 +3216,8 @@ foreach ($n in $threadNums) {
     # comment first, so a read that proves a newer thread ask spares the later histories it makes irrelevant.
     $tFloor = $tLater
     $asks = @(foreach ($tc in @($tAskCs | Sort-Object { $_.created })) {
-        $rt = if ($isBus -and $busAsk.ContainsKey($n) -and $null -ne $tc.updated -and $tc.updated -le $busAsk[$n]) { @{ lo = $tc.created; hi = $tc.updated; err = '' } } else { Resolve-AskEditTime $tc $tAns $tLater $tFloor }   # r2 fix 2 (A1): the thread row's answer floor
+        $rel = if ($tAll.Count -gt 1) { Get-AskReplies $tc $tAll $tAns $n } else { $null }   # COS-READERS-ALL-ADVISORS-1: a reply names an ask, so each ask's own replies decide what is read
+        $rt = if ($null -ne $rel) { Resolve-AskEditTime $tc $rel } elseif ($isBus -and $busAsk.ContainsKey($n) -and $null -ne $tc.updated -and $tc.updated -le $busAsk[$n]) { @{ lo = $tc.created; hi = $tc.updated; err = '' } } else { Resolve-AskEditTime $tc $tAns $tLater $tFloor }   # r2 fix 2 (A1): the thread row's answer floor
         if ($null -ne $rt.lo -and ($null -eq $tFloor -or $rt.lo -gt $tFloor)) { $tFloor = $rt.lo }
         [pscustomobject]@{ c = $tc; lo = $rt.lo; hi = $rt.hi; err = $rt.err }
     })
@@ -3174,8 +3237,18 @@ foreach ($n in $threadNums) {
     # bus row is already UNANSWERED or already UNKNOWN for an unread history; that bus row stands. A proven thread ask newer than what the bus row dated is always printed.
     $lowHit = (-not $hit -and $unread.Count -gt 0 -and @($tAns | Where-Object { $_.created -gt $askLow -and $_.body -cmatch '^\s*(ACK|DISTINGUISH):' }).Count -gt 0)
     # COS-READERS-ALL-ADVISORS-1: every ask has its own answer (Get-OpenAsks). An ask still open keeps the PR UNANSWERED however new the last reply is; the row names the newest open ask.
-    $openLo = Get-OpenAsks @($asks | ForEach-Object { [pscustomobject]@{ id = [string]$_.c.id; created = $_.c.created; at = $_.lo; c = $_.c } }) $tAns
-    $openHi = Get-OpenAsks @($asks | ForEach-Object { [pscustomobject]@{ id = [string]$_.c.id; created = $_.c.created; at = $_.lo; hi = $_.hi; c = $_.c } } | ForEach-Object { $_.at = $_.hi; $_ }) $tAns
+    $loAsks = @($asks | ForEach-Object { [pscustomobject]@{ id = [string]$_.c.id; kind = 'comment'; created = $_.c.created; at = $_.lo; c = $_.c; reminder = (Test-Reminder ([string]$_.c.body)) } })
+    $hiAsks = @($asks | ForEach-Object { [pscustomobject]@{ id = [string]$_.c.id; kind = 'comment'; created = $_.c.created; at = $_.hi; c = $_.c; reminder = (Test-Reminder ([string]$_.c.body)) } })
+    $rvAsks = { @($tRevs | ForEach-Object { [pscustomobject]@{ id = [string]$_.id; kind = 'review'; created = $_.created; at = $_.updated; c = $null } }) }
+    # an open review ask is the bus row's to print: it is left out of the thread row, but it was open when the replies were counted
+    $oLo = Get-OpenAsks @($loAsks + @(& $rvAsks)) $tAns $n   # assigned first: piping the call would pass the returned array as ONE object
+    $oHi = Get-OpenAsks @($hiAsks + @(& $rvAsks)) $tAns $n
+    $openLo = @($oLo | Where-Object { $null -ne $_.c })
+    $openHi = @($oHi | Where-Object { $null -ne $_.c })
+    if ($openLo.Count -eq 0 -and $openHi.Count -eq 0 -and $hit -and $tAll.Count -gt 1) {
+        $closer = @($hiAsks | Where-Object { $null -ne $_.by } | Sort-Object { $_.at })[-1].by   # by= / kind= name the reply that answered the newest ask
+        if ($null -ne $closer) { $hit = $closer; $kind = [regex]::Match([string]$hit.body, '^\s*(ACK|DISTINGUISH):').Groups[1].Value }
+    }
     if ($openLo.Count -gt 0) {
         $oa = @($openLo | Sort-Object { $_.at })[-1]; $ask = $oa.c; $askLow = $oa.at; $hit = $null; $lowHit = $false
     } elseif ($openHi.Count -gt 0) {
