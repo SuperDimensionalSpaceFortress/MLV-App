@@ -53,8 +53,19 @@ enum
     DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE_REDETECTED = 4,
     DUALISO_FULL20_PATTERN_SOURCE_SPECIAL_AUTO_DETECT = 5,
     DUALISO_FULL20_PATTERN_SOURCE_SPECIAL_AUTO_DEFAULT = 6,
-    DUALISO_FULL20_PATTERN_SOURCE_INVALID = 7
+    DUALISO_FULL20_PATTERN_SOURCE_INVALID = 7,
+    DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE_PREDICTED = 8
 };
+
+/* DUALISO-DIM-STRETCH-FROZEN-ROW-PHASE-1: the law a clip shows for its row pattern.
+ * Index p (0..3, iso_patterns order) of camera frame n is (offset[s] + s*n) mod 4 for
+ * one step s; run[s] counts the agreeing votes. All zero = nothing learned. The votes
+ * do not depend on the order in which the threads finish their frames. */
+typedef struct
+{
+    uint8_t offset[4];
+    uint8_t run[4];
+} dualiso_phase_model_t;
 
 typedef struct
 {
@@ -187,6 +198,15 @@ typedef struct
      * rings (position rows, cell arrays, EV rows), reused across frames. */
     int * mix_chroma_ring;
     size_t mix_chroma_ring_capacity;
+
+    /* DUALISO-DIM-STRETCH-FROZEN-ROW-PHASE-1, per frame. Caller in: the pattern the clip's
+     * law predicts, used only where a cached pattern would be kept without a measurement,
+     * and the camera frame number. Resolver out: the pattern the probe measured on this
+     * frame and the resolver used. Hint and answer: 0 = none, 1..4 = pattern index + 1. */
+    int phase_hint;
+    int phase_answer;
+    int phase_has_camera_frame;
+    uint32_t phase_camera_frame;
 } dualiso_full20bit_scratch_t;
 
 typedef struct
@@ -402,6 +422,10 @@ void dualiso_debug_reset_last_gpu_recon_state(void);
  * AMaZE state with its planes (DUALISO-GPU-AMAZE-RECON-CUDA-1: a verify-mode export only). */
 void dualiso_debug_set_gpu_recon_state_capture_enabled(int enabled);
 void dualiso_debug_reset_phase_verify_env_cache(void);
+/* The row-pattern law (dualiso_phase_model_t): vote with a measured pattern index 0..3;
+ * predict returns 0 = none, 1..4 = pattern index + 1. */
+void dualiso_phase_model_vote(dualiso_phase_model_t * model, uint32_t camera_frame, int pattern_index);
+int dualiso_phase_model_predict(const dualiso_phase_model_t * model, uint32_t camera_frame);
 
 /* Test-only: counts how many times the HQ recon entered AMaZE (which == 0)
  * vs mean23 (which == 1) since the last reset. Used by pipeline tests to

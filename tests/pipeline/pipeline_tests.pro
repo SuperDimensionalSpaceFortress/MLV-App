@@ -161,6 +161,8 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_phase3_infrastructure.cpp \
     $$REPO_ROOT/tests/pipeline/test_batch_render_stage_timing.cpp \
     $$REPO_ROOT/tests/pipeline/test_dual_iso_applied_stage_log.cpp \
+    $$REPO_ROOT/tests/pipeline/test_dual_iso_phase_law.cpp \
+    $$REPO_ROOT/tests/pipeline/test_dual_iso_phase_model.cpp \
     $$REPO_ROOT/tests/pipeline/test_upstream_sync_hardening.cpp \
     $$REPO_ROOT/tests/pipeline/test_phase3_parity.cpp \
     $$REPO_ROOT/tests/pipeline/test_cdng_sequence_export.cpp \

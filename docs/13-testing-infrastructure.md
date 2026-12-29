@@ -72,7 +72,9 @@ suite. The `perf_tests` workflow specifically is documented separately in
   the raw mod-4 row-group means and the phase they imply, the resolver's
   cached and resolved pattern with its probe flags, and a row-banding metric
   plus a hash of the processed frame. `--synthetic` drives the resolver with a
-  phase-rotating 1920x804 scene at a chosen signal level.
+  phase-rotating 1920x804 scene at a chosen signal level; four more values
+  (dim bright and dark signal, first step, length) add a dim stretch that the
+  clip's row-pattern law has to bridge.
 
 ### `pipeline_tests`
 

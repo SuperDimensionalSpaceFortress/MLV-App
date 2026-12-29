@@ -7192,6 +7192,51 @@ static int dualiso_phase_log_enabled(void)
     return g_dualiso_phase_log_enabled_cache;
 }
 
+/* DUALISO-DIM-STRETCH-FROZEN-ROW-PHASE-1: see dualiso_phase_model_t. */
+#define DUALISO_PHASE_MODEL_RUN_MAX 16
+#define DUALISO_PHASE_MODEL_RUN_TRUSTED 8
+
+void dualiso_phase_model_vote(dualiso_phase_model_t * model, uint32_t camera_frame, int pattern_index)
+{
+    if (!model || pattern_index < 0 || pattern_index > 3) return;
+    for (uint32_t s = 0; s < 4; s++)
+    {
+        const uint8_t o = (uint8_t)(((uint32_t)pattern_index - s * camera_frame) & 3u);
+        if (model->run[s] > 0 && o == model->offset[s])
+        {
+            if (model->run[s] < DUALISO_PHASE_MODEL_RUN_MAX) model->run[s]++;
+            continue;
+        }
+        model->run[s] /= 2;
+        if (model->run[s] == 0)
+        {
+            model->offset[s] = o;
+            model->run[s] = 1;
+        }
+    }
+}
+
+int dualiso_phase_model_predict(const dualiso_phase_model_t * model, uint32_t camera_frame)
+{
+    int predicted = 0;
+    if (!model) return 0;
+    for (uint32_t s = 0; s < 4; s++)
+    {
+        if (model->run[s] < DUALISO_PHASE_MODEL_RUN_TRUSTED) continue;
+        const int p = (int)((model->offset[s] + s * camera_frame) & 3u) + 1;
+        if (predicted && predicted != p) return 0;
+        predicted = p;
+    }
+    return predicted;
+}
+
+/* What the probe looked at, for the MLVAPP_LOG_DISO_PHASE line only. */
+typedef struct
+{
+    const char * stage;
+    double levels[4];
+} dualiso_phase_probe_report_t;
+
 /* Orders four row-group levels; returns 1 with the iso_patterns index when the two
  * brightest groups are cyclically adjacent, and the bright/dark levels either side. */
 static int dualiso_phase_probe_pattern(const double g[4],
@@ -7242,7 +7287,8 @@ static int dualiso_phase_probe(struct raw_info raw_info,
                                uint16_t * image_data,
                                dualiso_full20bit_scratch_t * scratch,
                                int * implied_pattern,
-                               int * dim_path)
+                               int * dim_path,
+                               dualiso_phase_probe_report_t * report)
 {
     const int w = raw_info.width;
     const int h = raw_info.height;
@@ -7270,6 +7316,11 @@ static int dualiso_phase_probe(struct raw_info raw_info,
     {
         if (cnt[i] < 64) return 0;
         g[i] = sum[i] / (double)cnt[i] - (double)raw_info.black_level;
+    }
+    if (report)
+    {
+        report->stage = "mean";
+        memcpy(report->levels, g, sizeof(g));
     }
 
     int implied = -1;
@@ -7319,6 +7370,11 @@ static int dualiso_phase_probe(struct raw_info raw_info,
         }
         q[i] = total / (double)(hi - lo) - (double)raw_info.black_level;
     }
+    if (report)
+    {
+        report->stage = "iqm";
+        memcpy(report->levels, q, sizeof(q));
+    }
 
     if (!dualiso_phase_probe_pattern(q, &implied, &bright_min, &dark_max)) return 0;
     if (!(bright_min - dark_max >= 16.0 && bright_min >= 2.0 * MAX(dark_max, 1.0))) return 0;
@@ -7333,13 +7389,16 @@ static int dualiso_phase_probe(struct raw_info raw_info,
  * duplicated blocks EXCEPT inside the cached -1..-4 and explicit +1..+4
  * branches, where the selected pattern is verified against THIS frame and
  * re-detected on decisive mismatch (fail-safe: any probe/identify failure
- * keeps the selected pattern). */
-static int dualiso_resolve_iso_pattern(struct raw_info raw_info,
-                                       uint16_t * image_data,
-                                       int rggb,
-                                       int * iso_pattern,
-                                       int * is_bright,
-                                       dualiso_full20bit_scratch_t * scratch)
+ * keeps the selected pattern). In the cached branch, where the cache would be kept
+ * without a measurement, scratch->phase_hint (the clip's law) replaces it;
+ * scratch->phase_answer reports a measured pattern that was used. */
+static int dualiso_resolve_iso_pattern_frame(struct raw_info raw_info,
+                                             uint16_t * image_data,
+                                             int rggb,
+                                             int * iso_pattern,
+                                             int * is_bright,
+                                             dualiso_full20bit_scratch_t * scratch,
+                                             dualiso_phase_probe_report_t * report)
 {
     const int iso_patterns[4][4] = {{1, 1, 0, 0}, {1, 0, 0, 1}, {0, 0, 1, 1}, {0, 1, 1, 0}};
     const int initial_iso_pattern = iso_pattern ? *iso_pattern : 0;
@@ -7356,6 +7415,7 @@ static int dualiso_resolve_iso_pattern(struct raw_info raw_info,
     g_dualiso_full20bit_timing.phase_probe_redetected = 0;
     g_dualiso_full20bit_timing.phase_cached_pattern = 0;
     g_dualiso_full20bit_timing.phase_implied_pattern = 0;
+    scratch->phase_answer = 0;
 
     if (!*iso_pattern)
     {
@@ -7390,7 +7450,7 @@ static int dualiso_resolve_iso_pattern(struct raw_info raw_info,
             int implied = -1;
             int dim_path = 0;
             g_dualiso_full20bit_timing.phase_probe_attempted = 1;
-            if (dualiso_phase_probe(raw_info, image_data, scratch, &implied, &dim_path))
+            if (dualiso_phase_probe(raw_info, image_data, scratch, &implied, &dim_path, report))
             {
                 g_dualiso_full20bit_timing.phase_probe_succeeded = 1;
                 if (implied >= 0)
@@ -7423,12 +7483,16 @@ static int dualiso_resolve_iso_pattern(struct raw_info raw_info,
             int implied = -1;
             int dim_path = 0;
             g_dualiso_full20bit_timing.phase_probe_attempted = 1;
-            if (dualiso_phase_probe(raw_info, image_data, scratch, &implied, &dim_path))
+            if (dualiso_phase_probe(raw_info, image_data, scratch, &implied, &dim_path, report))
             {
                 g_dualiso_full20bit_timing.phase_probe_succeeded = 1;
                 if (implied >= 0)
                     g_dualiso_full20bit_timing.phase_implied_pattern = implied + 1;
-                if (implied != cached_idx)
+                if (implied == cached_idx)
+                {
+                    scratch->phase_answer = cached_idx + 1;
+                }
+                else
                 {
                     int fresh[4];
                     g_dualiso_full20bit_timing.phase_probe_decisive = 1;
@@ -7449,6 +7513,7 @@ static int dualiso_resolve_iso_pattern(struct raw_info raw_info,
                                 if (dim_path && i != implied) break;
                                 memcpy(is_bright, fresh, 4 * sizeof(int));
                                 *iso_pattern = -(i + 1);
+                                if (i == implied) scratch->phase_answer = i + 1;
                                 g_dualiso_full20bit_timing.phase_probe_redetected = 1;
                                 dualiso_debug_note_pattern_resolution(
                                     DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE_REDETECTED,
@@ -7460,6 +7525,18 @@ static int dualiso_resolve_iso_pattern(struct raw_info raw_info,
                     }
                     /* identify failed, non-tabular or disagrees on the dim path -> fall through to cache */
                 }
+            }
+            /* nothing was measured on this frame: the clip's own law, if it is known,
+             * outranks a cache that a moving clip makes wrong 3 frames in 4 */
+            if (!scratch->phase_answer && scratch->phase_hint >= 1 && scratch->phase_hint <= 4)
+            {
+                memcpy(is_bright, iso_patterns[scratch->phase_hint - 1], 4 * sizeof(int));
+                *iso_pattern = -scratch->phase_hint;
+                dualiso_debug_note_pattern_resolution(
+                    DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE_PREDICTED,
+                    iso_pattern,
+                    is_bright);
+                return 1;
             }
         }
         memcpy(is_bright, iso_patterns[cached_idx], 4 * sizeof(int));
@@ -7485,6 +7562,42 @@ static int dualiso_resolve_iso_pattern(struct raw_info raw_info,
         iso_pattern,
         NULL);
     return 0;
+}
+
+/* The resolver, plus one line per resolved frame under MLVAPP_LOG_DISO_PHASE. Patterns
+ * are printed as index 0..3 (iso_patterns order), -1 = none. gap and ratio are the
+ * second brightest row group against the third. */
+static int dualiso_resolve_iso_pattern(struct raw_info raw_info,
+                                       uint16_t * image_data,
+                                       int rggb,
+                                       int * iso_pattern,
+                                       int * is_bright,
+                                       dualiso_full20bit_scratch_t * scratch)
+{
+    if (!dualiso_phase_log_enabled())
+        return dualiso_resolve_iso_pattern_frame(raw_info, image_data, rggb, iso_pattern,
+                                                 is_bright, scratch, NULL);
+
+    dualiso_phase_probe_report_t report = {"none", {0.0, 0.0, 0.0, 0.0}};
+    const int resolved = dualiso_resolve_iso_pattern_frame(raw_info, image_data, rggb, iso_pattern,
+                                                           is_bright, scratch, &report);
+    double v[4];
+    memcpy(v, report.levels, sizeof(v));
+    for (int i = 0; i < 4; i++)
+        for (int j = i + 1; j < 4; j++)
+            if (v[j] > v[i]) { const double t = v[i]; v[i] = v[j]; v[j] = t; }
+    const dualiso_full20bit_timing_t * t = &g_dualiso_full20bit_timing;
+    fprintf(stderr,
+            "[DISO_PHASE] frame=%lld path=%s size=%dx%d stage=%s levels=%.2f,%.2f,%.2f,%.2f gap=%.2f ratio=%.2f "
+            "probe=%d cached=%d hint=%d final=%d source=%d\n",
+            scratch->phase_has_camera_frame ? (long long)scratch->phase_camera_frame : -1LL,
+            t->path_kind == DUALISO_FULL20_PATH_GPU_PREPARE ? "gpu" : "cpu",
+            raw_info.width, raw_info.height, report.stage,
+            report.levels[0], report.levels[1], report.levels[2], report.levels[3],
+            v[1] - v[2], v[1] / MAX(v[2], 1.0),
+            t->phase_implied_pattern - 1, t->phase_cached_pattern - 1, scratch->phase_hint - 1,
+            resolved ? t->pattern_result - 1 : -1, t->pattern_source);
+    return resolved;
 }
 
 int diso_prepare_gpu_recon_state(struct raw_info raw_info,

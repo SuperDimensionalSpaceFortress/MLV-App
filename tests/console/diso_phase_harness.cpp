@@ -6,6 +6,7 @@
 // and a row-banding metric of the processed output.
 // Usage: diso_phase_harness <clip path> <receipt path> <start> <count> [out.csv]
 //        diso_phase_harness --synthetic <bright_signal> <dark_signal> <steps>
+//                           [<dim_bright> <dim_dark> <dim_start> <dim_length>]
 #include "../common/test_runtime.h"
 
 #include "../../src/mlv_include.h"
@@ -87,8 +88,13 @@ static void banding(const std::vector<uint16_t> & rgb, int w, int h, double * ro
 // the cached pattern carried between frames exactly as a worker carries diso_pattern.
 // Frame brightness is (bright_signal, dark_signal) above black; a dim step models a
 // night frame. Prints truth vs resolved per step.
-static int run_synthetic(int bright_signal, int dark_signal, int steps)
+// With a dim stretch, steps dim_start .. dim_start + dim_length - 1 take the dim signal pair and the
+// clip's row-pattern law (dualiso_phase_model_t) votes and predicts as llrawproc.c does.
+struct DimStretch { int bright; int dark; int start; int length; };
+
+static int run_synthetic(int bright_signal, int dark_signal, int steps, const DimStretch * dim)
 {
+    dualiso_phase_model_t model = {};
     struct raw_info raw = {};
     raw.width = 1920;
     raw.height = 804;
@@ -107,6 +113,9 @@ static int run_synthetic(int bright_signal, int dark_signal, int steps)
     for (int step = 0; step < steps; step++)
     {
         const int truth = step & 3;
+        const bool in_dim = dim && step >= dim->start && step - dim->start < dim->length;
+        const int frame_bright = in_dim ? dim->bright : bright_signal;
+        const int frame_dark = in_dim ? dim->dark : dark_signal;
         std::vector<uint16_t> frame((size_t)raw.width * raw.height);
         unsigned seed = 12345u + (unsigned)step;
         for (int y = 0; y < raw.height; y++)
@@ -117,7 +126,7 @@ static int run_synthetic(int bright_signal, int dark_signal, int steps)
                 /* scene: a 0.1..1.9 luminance ramp plus sparse 12x highlights (street lights) */
                 double scene = 0.1 + 1.8 * (double)((x / 16 + y / 16) % 64) / 63.0;
                 if (((seed >> 8) % 997u) == 0u) scene *= 12.0;
-                const int base = kPatterns[truth][y & 3] ? bright_signal : dark_signal;
+                const int base = kPatterns[truth][y & 3] ? frame_bright : frame_dark;
                 const int value = raw.black_level + (int)(base * scene) + noise;
                 frame[(size_t)y * raw.width + x] = (uint16_t)(value > 16383 ? 16383 : value);
             }
@@ -126,8 +135,15 @@ static int run_synthetic(int bright_signal, int dark_signal, int steps)
         int black_delta = -1;
         dualiso_gpu_recon_state_t state = {};
         dualiso_debug_reset_full20bit_timing();
-        diso_prepare_gpu_recon_state(raw, frame.data(), 0, 100, 1600, &iso_pattern, &auto_correction,
-                                     &ev_correction, &black_delta, 1, 0, 1, 0, 1, 1, &scratch, &state);
+        scratch.phase_answer = 0;
+        scratch.phase_hint = dim ? dualiso_phase_model_predict(&model, (uint32_t)step) : 0;
+        scratch.phase_has_camera_frame = 1;
+        scratch.phase_camera_frame = (uint32_t)step;
+        const int prepared =
+            diso_prepare_gpu_recon_state(raw, frame.data(), 0, 100, 1600, &iso_pattern, &auto_correction,
+                                         &ev_correction, &black_delta, 1, 0, 1, 0, 1, 1, &scratch, &state);
+        if (dim && prepared && scratch.phase_answer)
+            dualiso_phase_model_vote(&model, (uint32_t)step, scratch.phase_answer - 1);
         dualiso_full20bit_timing_t t;
         dualiso_debug_get_full20bit_timing(&t);
         const int resolved = (t.pattern_resolved < 0) ? (-t.pattern_resolved - 1) : t.pattern_resolved - 1;
@@ -145,12 +161,20 @@ int main(int argc, char ** argv)
     if (argc >= 2 && strcmp(argv[1], "--synthetic") == 0)
     {
         if (argc < 5) return 2;
-        return run_synthetic(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
+        if (argc != 5 && argc != 9)
+        {
+            fprintf(stderr, "a dim stretch takes four values: <dim_bright> <dim_dark> <dim_start> <dim_length>\n");
+            return 2;
+        }
+        DimStretch dim = {};
+        if (argc == 9) dim = {atoi(argv[5]), atoi(argv[6]), atoi(argv[7]), atoi(argv[8])};
+        return run_synthetic(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]), argc == 9 ? &dim : nullptr);
     }
     if (argc < 5)
     {
         fprintf(stderr, "usage: %s <clip path> <receipt path> <start> <count> [out.csv]\n"
-                        "       %s --synthetic <bright_signal> <dark_signal> <steps>\n", argv[0], argv[0]);
+                        "       %s --synthetic <bright_signal> <dark_signal> <steps>"
+                        " [<dim_bright> <dim_dark> <dim_start> <dim_length>]\n", argv[0], argv[0]);
         return 2;
     }
     test_runtime::force_single_threaded_pipeline();

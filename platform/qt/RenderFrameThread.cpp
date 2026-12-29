@@ -287,6 +287,8 @@ const char *dualIsoFull20PatternSourceName( int patternSource )
         return "special_auto_default";
     case DUALISO_FULL20_PATTERN_SOURCE_INVALID:
         return "invalid";
+    case DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE_PREDICTED:
+        return "cached_negative_predicted";
     default:
         return "none";
     }
