@@ -19,6 +19,16 @@ maintained in this format.
 
 ### Changed
 
+- Playback no longer freezes for about a second when Dynamic Look Assist
+  finishes its analysis or its grades have to be built again
+  (CPU-S1-FS-PLAY-FREEZE-940MS-2).
+  - The grades of the whole clip are now built in the background. While
+    playing, the picture keeps one steady look until the first ones are
+    ready, then follows the clip's grade in coarse steps, and shows the
+    exact grade once all of them are built.
+  - A paused frame and an export still get their exact grade at once.
+  - A clip with more than 248 different grades plays each frame with the
+    exact grade or the nearest one that was built.
 - Play starts faster: the wait from Play to the first shown frame drops from
   about 0.9 s to about 0.15 s on the CUDA playback route
   (PLAYBACK-STARTUP-WAIT-PREWARM-1).

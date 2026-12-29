@@ -829,21 +829,26 @@ class PipelinePartBudgetTests(unittest.TestCase):
         width = _tests_per_shard(self.part_job)
         classes = ("LookAssistAnalysisThreadIdentity.", "LookAssistDynamicPipeline.")
 
-        def worst_seconds(pattern: str) -> float:
+        def worst_seconds(pattern: str, registry: list[str]) -> float:
             worst = 0
             for shift in range(width):
-                names = [f"AAA.Pad{number:02d}" for number in range(shift)] + self.test_names
+                names = [f"AAA.Pad{number:02d}" for number in range(shift)] + registry
                 for shard in plan.build_shards(names, width, pattern):
                     if any(name.startswith(classes) for name in shard.tests):
                         worst = max(worst, plan.shard_millis(shard, self.weights))
             return worst / 1000 * SLOWEST_MEASURED_JOB
 
         solo_pattern = _solo_pattern(self.part_job)
-        self.assertLess(worst_seconds(solo_pattern), SHARD_BOUND_SECONDS)
-        # The same weights with the two tests back in their window are over it, so the check above can fail.
+        self.assertLess(worst_seconds(solo_pattern, self.test_names), SHARD_BOUND_SECONDS)
+        # The control is judged on one fixed window, not on the live registry: seven tests added between these classes split
+        # the window and left the live cut without the two solo names under the bound (234.8 s), so it showed nothing.
+        window = list(THREAD_IDENTITY_WINDOW)
+        self.assertLessEqual(set(window), set(self.test_names))
+        self.assertLess(worst_seconds(solo_pattern, window), SHARD_BOUND_SECONDS)
+        # The same weights with the two tests back in that window are over it, so the checks above can fail.
         group = "|^LookAssistAnalysisThreadIdentity\\.(" + "|".join(name.split(".", 1)[1] for name in THREAD_IDENTITY_SOLOS) + ")$"
         self.assertIn(group, solo_pattern)
-        self.assertGreater(worst_seconds(solo_pattern.replace(group, "", 1)), SHARD_BOUND_SECONDS)
+        self.assertGreater(worst_seconds(solo_pattern.replace(group, "", 1), window), SHARD_BOUND_SECONDS)
 
     def test_the_four_heavy_sampler_process_tests_each_run_alone(self) -> None:
         # CI-FLAKE-PIPELINE-SHARD-SAMPLER-BUDGET-1: job 159790962487 killed shard exact-82 (12 LookAssistSamplerProcess tests) at 240 s
@@ -901,21 +906,26 @@ class PipelinePartBudgetTests(unittest.TestCase):
         # ways the windows can fall on the class, on the slowest job measured.
         width = _tests_per_shard(self.part_job)
 
-        def worst_seconds(pattern: str) -> float:
+        def worst_seconds(pattern: str, registry: list[str]) -> float:
             worst = 0
             for shift in range(width):
-                names = [f"AAA.Pad{number:02d}" for number in range(shift)] + self.test_names
+                names = [f"AAA.Pad{number:02d}" for number in range(shift)] + registry
                 for shard in plan.build_shards(names, width, pattern):
                     if any(name.startswith("LookAssistSamplerProcess.") for name in shard.tests):
                         worst = max(worst, plan.shard_millis(shard, self.weights))
             return worst / 1000 * SLOWEST_SAMPLER_WEEK_JOB
 
         solo_pattern = _solo_pattern(self.part_job)
-        self.assertLess(worst_seconds(solo_pattern), SHARD_BOUND_SECONDS)
-        # The same weights with the four tests back in their windows are over it, so the check above can fail.
+        self.assertLess(worst_seconds(solo_pattern, self.test_names), SHARD_BOUND_SECONDS)
+        # The control is judged on one fixed window, not on the live registry: tests added between the four solo names
+        # would split the window, and the live cut without them could then pass under the bound and show nothing.
+        window = list(SAMPLER_PROCESS_WINDOW)
+        self.assertLessEqual(set(window), set(self.test_names))
+        self.assertLess(worst_seconds(solo_pattern, window), SHARD_BOUND_SECONDS)
+        # The same weights with the four tests back in that window are over it, so the checks above can fail.
         group = "|^LookAssistSamplerProcess\\.(" + "|".join(name.split(".", 1)[1] for name in SAMPLER_PROCESS_SOLOS) + ")$"
         self.assertIn(group, solo_pattern)
-        self.assertGreater(worst_seconds(solo_pattern.replace(group, "", 1)), SHARD_BOUND_SECONDS)
+        self.assertGreater(worst_seconds(solo_pattern.replace(group, "", 1), window), SHARD_BOUND_SECONDS)
 
     def test_the_raw_levels_look_assist_tests_each_run_alone(self) -> None:
         # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1: merge_group runs 50014137357 and 50030892010 killed shard exact-94 (the 12
@@ -1132,6 +1142,20 @@ THREAD_IDENTITY_SOLOS = (
     "LookAssistAnalysisThreadIdentity.EachPrimitiveGivesTheSameBytesOnTheWorkerAtFourThreads",
     "LookAssistAnalysisThreadIdentity.EachPrimitiveGivesTheSameBytesOnTheWorkerAtOneThread",
 )
+# The costliest window of those two without their solo names, as master a7f330e9 held it (317 s on the slowest job).
+THREAD_IDENTITY_WINDOW = (
+    *THREAD_IDENTITY_SOLOS,
+    "LookAssistAnalysisThreadIdentity.TheWorkerTakesTheCallersOpenMpSettings",
+    "LookAssistClone.CloneDoesNotRunFullDefaultInit",
+    "LookAssistClone.CloneRendersIdenticallyAndOwnsItsBuffers",
+    "LookAssistClone.FailedCloneNeverFreesLiveSourceBuffers",
+    "LookAssistDynamicPipeline.DynamicCinemaDngExportsReopenAndDecodeEveryFrame",
+    "LookAssistDynamicPipeline.ExactWbFitterUnboundedCacheAndUntaggedFrame0",
+    "LookAssistDynamicPipeline.HeadlessApplyPreservesSavedCurveAndCoversMasterFallback",
+    "LookAssistDynamicPipeline.MultiFrameBackgroundSamplerFullOpenAndCleanStopJoin",
+    "LookAssistDynamicPipeline.ProgressIsReportedAfterTheSampleItCounts",
+    "LookAssistDynamicPipeline.RenderOverrideClonePreservesVignetteAndGradientMasks",
+)
 # The bound on one shard's process, and the slowest of 784 green part jobs (2026-12-17..24) against the median job.
 SHARD_BOUND_SECONDS = 240
 SLOWEST_MEASURED_JOB = 1.91
@@ -1141,6 +1165,21 @@ SLOWEST_MEASURED_JOB = 1.91
 SAMPLER_PROCESS_SOLOS = (
     "LookAssistSamplerProcess.ChildCurveEqualsTheInProcessCurve",
     "LookAssistSamplerProcess.ChildNeverWritesPlayerCaptureOrTimingOutputs",
+    "LookAssistSamplerProcess.EachFailedChildFallsBackExactlyOnce",
+    "LookAssistSamplerProcess.EveryWorkerCountGivesTheSameCurve",
+)
+# The costliest window of those four without their solo names, as master a7f330e9 held it (339 s on the slowest job).
+SAMPLER_PROCESS_WINDOW = (
+    "LookAssistSamplerProcess.APixelMapThatTheReceiptCannotUseIsNotLookedFor",
+    "LookAssistSamplerProcess.AReceiptWithAnExternalDarkFrameStartsNoChild",
+    "LookAssistSamplerProcess.ASegmentThatIsThereOnlyWhileTheChildOpensTheClipIsRefused",
+    "LookAssistSamplerProcess.ASilentChildEndsAtTheProgressLimits",
+    "LookAssistSamplerProcess.ATemporaryFolderOnAShareStartsNoChild",
+    "LookAssistSamplerProcess.CancellingStopsTheChildAndDoesNotFallBack",
+    "LookAssistSamplerProcess.ChildCurveEqualsTheInProcessCurve",
+    "LookAssistSamplerProcess.ChildNeverWritesPlayerCaptureOrTimingOutputs",
+    "LookAssistSamplerProcess.ClipCopyCopiesOnlyIndexedFieldsAndIgnoresLiveWorkerState",
+    "LookAssistSamplerProcess.DecoderOutputDoesNotReachTheReply",
     "LookAssistSamplerProcess.EachFailedChildFallsBackExactlyOnce",
     "LookAssistSamplerProcess.EveryWorkerCountGivesTheSameCurve",
 )

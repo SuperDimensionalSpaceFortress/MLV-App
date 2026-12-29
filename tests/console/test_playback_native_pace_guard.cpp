@@ -980,10 +980,9 @@ TEST(PlaybackUnpacedWiring, TheMeasuredLoopChecksItsStopInBoundedSlicesOnlyWhenU
                                          QStringLiteral("void MainWindow::showPerformanceProfilingDialog"));
     // REFERENCE-FRAME-PRESENTED-COUNT-LOOP-EXIT-1 r8 fix 1 (adversary A1 on 77fa2218): a pinned capture holds one frame later, on
     // its identity frame start + N (pinnedUnpacedHoldReached); an unpinned run holds exactly as before
-    const QString hold = QStringLiteral(
-        "if( m_automationPacingIsolated && mlvappPlaybackUnpacedRequested() && programmaticPlayConsumed()\n"
-        "         && playback_frame_range::pinnedUnpacedHoldReached( m_playbackSmokeTargetPresentedFrames, m_sourceAdvance.consumed(),\n"
-        "                                                            m_playRequiredSourceFrames ) ) return;");
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r18 (deliberate re-pin): both holds come from measuredPlayHold(), which the draw decision asks too.
+    // Its rows are in PlaybackMeasuredHold.TheOneAnswerIsTheTwoHoldsPlaybackHandlingAsked.
+    const QString hold = QStringLiteral("if( measuredHold == playback_frame_range::MeasuredHold::Unpaced ) return;");
     ASSERT_EQ(1, source.count(hold));
     const int holdAt = handling.indexOf(hold);
     ASSERT_TRUE(holdAt > handling.indexOf(QStringLiteral("const bool paceGuardArmedBeforeTick = m_playbackPaceGuard.armed();")));
@@ -1000,17 +999,23 @@ TEST(PlaybackUnpacedWiring, APacedPlayHoldsAtItsRequiredFramesOnlyWhileTheMeasur
     const QString handling = bodyBetween(source, QStringLiteral("void MainWindow::playbackHandling(int timeDiff)"),
                                          QStringLiteral("void MainWindow::showPerformanceProfilingDialog"));
     ASSERT_FALSE(handling.isEmpty());
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r18 (deliberate re-pin): the armed test and the two holds are functions the draw decision asks too
     const QString pacedHold = QStringLiteral(
-        "        const bool pacedHoldArmed = m_pacedMeasuredHoldSession != 0 && m_playbackSmokeActive\n"
-        "                                 && m_pacedMeasuredHoldSession == m_playbackSmokeSessionId;\n"
-        "        if( playback_frame_range::pacedMeasuredHoldReached( m_automationPacingIsolated, mlvappPlaybackUnpacedRequested(), pacedHoldArmed,\n"
-        "                m_playbackSmokeTargetPresentedFrames, m_sourceAdvance.consumed(), m_playRequiredSourceFrames ) )\n"
+        "        const bool pacedHoldArmed = pacedMeasuredHoldArmed();\n"
+        "        const playback_frame_range::MeasuredHold measuredHold = measuredPlayHold();\n"
+        "        if( measuredHold == playback_frame_range::MeasuredHold::Paced )\n"
         "        {\n"
         "            notePacedMeasuredHold();\n"
         "            return;\n"
         "        }\n");
     ASSERT_EQ(1, source.count(pacedHold));
-    ASSERT_EQ(1, source.count(QStringLiteral("playback_frame_range::pacedMeasuredHoldReached(")));
+    ASSERT_EQ(1, source.count(QStringLiteral(
+        "    return m_pacedMeasuredHoldSession != 0 && m_playbackSmokeActive && m_pacedMeasuredHoldSession == m_playbackSmokeSessionId;\n")));
+    ASSERT_EQ(1, source.count(QStringLiteral(
+        "    return playback_frame_range::measuredHoldReached( m_automationPacingIsolated, mlvappPlaybackUnpacedRequested(), pacedMeasuredHoldArmed(),\n"
+        "        m_playbackSmokeTargetPresentedFrames, m_sourceAdvance.consumed(), m_playRequiredSourceFrames );\n")));
+    ASSERT_EQ(1, source.count(QStringLiteral("playback_frame_range::measuredHoldReached(")));
+    ASSERT_EQ(0, source.count(QStringLiteral("playback_frame_range::pacedMeasuredHoldReached(")));
     const int pacedAt = handling.indexOf(pacedHold);
     const int armedBefore = handling.indexOf(QStringLiteral("const bool paceGuardArmedBeforeTick = m_playbackPaceGuard.armed();"));
     const int unpacedComment = handling.indexOf(QStringLiteral("// CUDA-HEADROOM-1: unpaced, present -> early advance"));

@@ -1749,6 +1749,18 @@ inline bool pacedMeasuredHoldReached( bool automationIsolated, bool unpacedReque
                                      requiredSourceFrames )
         && consumedSourceFrames >= requiredSourceFrames;
 }
+// CPU-S1-FS-PLAY-FREEZE-940MS-2 r18: the one answer to "does a measurement hold the timeline now". playbackHandling stops on it, and
+// timerFrameEvent's draw decision reads it again after that tick's advance, so the two cannot disagree. An interactive Play is None.
+enum class MeasuredHold { None, Paced, Unpaced };
+inline MeasuredHold measuredHoldReached( bool automationIsolated, bool unpacedRequested, bool armedForOpenSession,
+                                         int64_t targetPresentedFrames, int64_t consumedSourceFrames, int64_t requiredSourceFrames )
+{
+    if( pacedMeasuredHoldReached( automationIsolated, unpacedRequested, armedForOpenSession, targetPresentedFrames,
+                                  consumedSourceFrames, requiredSourceFrames ) ) return MeasuredHold::Paced;
+    if( automationIsolated && unpacedRequested && requiredSourceFrames > 0 && consumedSourceFrames >= requiredSourceFrames
+     && pinnedUnpacedHoldReached( targetPresentedFrames, consumedSourceFrames, requiredSourceFrames ) ) return MeasuredHold::Unpaced;
+    return MeasuredHold::None;
+}
 // r2 (hub ruling HUB-TICK 20261127T0957Z, closes r1 adversary A1 and A2 on 21b6d81e): the hold above runs BEFORE a tick, so one
 // drop-frame tick that crosses the requirement decides where the hold freezes. r1 capped that tick's millisecond span, which cannot
 // land exactly: the span is quantised to 1 ms (above 1000 fps one ms is more than a frame: 3000 fps, 22 owed, 8 ms -> 24 frames,

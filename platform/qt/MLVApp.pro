@@ -404,6 +404,8 @@ HEADERS += MainWindow.h \
            ModalPromptHold.h \
            PromptGates.h \
            DynamicLookAssistSampler.h \
+           DynamicLookSet.h \
+           DynamicLookBaseKey.h \
            SessionThumbnailLookAssistWorker.h \
            CrashForensics.h \
            PlaybackConformPolicy.h \

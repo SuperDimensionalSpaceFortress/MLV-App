@@ -1100,7 +1100,8 @@ static int ensure_sharpen_mask_scratch(processingObject_t * processing, size_t p
 
 /* Allocation half of initProcessingObject: the object and every buffer it owns,
  * without the default setters. processingCloneForAnalysisOnce uses it alone,
- * because it overwrites all the setter output from its source anyway. */
+ * because it overwrites all the setter output from its source anyway.
+ * NULL when one of them gets no memory; the others are freed then. */
 static processingObject_t * alloc_processing_object_buffers(void)
 {
     processingObject_t * processing = calloc( 1, sizeof(processingObject_t) );
@@ -6128,18 +6129,15 @@ static uint64_t processing_analysis_source_fingerprint(const processingObject_t 
 
 static processingObject_t * processingCloneForAnalysisOnce(const processingObject_t * src)
 {
-    if (!src)
+    /* init always installs a transfer function: a source without one got no memory for it */
+    if (!src || !src->transfer_function_string)
     {
         return NULL;
     }
 
     /* The default setters in initProcessingObject (about 15 tinyexpr gamma-table
-     * builds) are overwritten below by *clone = *src, so only allocate. Exception:
-     * a source with no transfer function string leaves the clone with the default
-     * one that init compiles, so that case keeps the full init. */
-    processingObject_t * clone = src->transfer_function_string
-                               ? alloc_processing_object_buffers()
-                               : initProcessingObject();
+     * builds) are overwritten below by *clone = *src, so only allocate. */
+    processingObject_t * clone = alloc_processing_object_buffers();
     if (!clone)
     {
         return NULL;
@@ -7000,6 +6998,12 @@ static char * compile_ternary(char * function)
         if (!found_splitval) return invalid_output;
 
         char * ternary_left = malloc(string_length + 10);
+        if (!function_string || !ternary_left)
+        {
+            free(function_string);
+            free(ternary_left);
+            return NULL;
+        }
         strcpy(ternary_left, function + question_mark_pos + 1);
         for (int i = 0; ternary_left[i]; ++i) if (ternary_left[i] == ':') ternary_left[i] = 0;
 
@@ -7016,7 +7020,7 @@ static char * compile_ternary(char * function)
     else if (num_question_marks == 0)
     {
         function_string = malloc(string_length+1);
-        strcpy(function_string, function);
+        if (function_string) strcpy(function_string, function);
     }
 
     return function_string;

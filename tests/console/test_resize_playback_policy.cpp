@@ -8,6 +8,7 @@
 #include "../common/repo_paths.h"
 
 #include "../../platform/qt/ResizePlaybackPolicy.h"
+#include "../../platform/qt/PlaybackFrameRange.h"
 #include "../../platform/qt/PlaybackSlotRelease.h"
 
 #include <QFile>
@@ -150,6 +151,149 @@ TEST(ResizePlaybackPolicy, A2AResizeDuringAOneFramePlayRedrawsPastTheDuplicateSu
     ASSERT_FALSE(suppressDuplicatePlaybackDraw(false, 99, 99, true));
 }
 
+// CPU-S1-FS-PLAY-FREEZE-940MS-2 r18: measuredHoldReached is exactly the two conditions playbackHandling asked before it, for every flag
+// and for counts on both sides of the requirement.
+TEST(PlaybackMeasuredHold, TheOneAnswerIsTheTwoHoldsPlaybackHandlingAsked)
+{
+    using playback_frame_range::MeasuredHold;
+    for (int bits = 0; bits < 8; ++bits)
+    {
+        const bool isolated = (bits & 4) != 0;
+        const bool unpaced = (bits & 2) != 0;
+        const bool armed = (bits & 1) != 0;
+        for (const int64_t target : { -1, 0, 1, 480 })
+        {
+            for (const int64_t required : { -1, 0, 1, 480 })
+            {
+                for (const int64_t consumed : { 0, 1, 2, 479, 480, 481, 2859 })
+                {
+                    MeasuredHold want = MeasuredHold::None;
+                    if (isolated && !unpaced && armed && target <= 0 && required > 0 && consumed >= required) want = MeasuredHold::Paced;
+                    if (isolated && unpaced && required > 0 && consumed >= required && (target <= 0 || consumed > required)) want = MeasuredHold::Unpaced;
+                    ASSERT_TRUE(playback_frame_range::measuredHoldReached(isolated, unpaced, armed, target, consumed, required) == want);
+                }
+            }
+        }
+    }
+}
+
+// The key's input (sol on 896759b6): 480 source frames required, frame 479 on screen, and a grade or a curve lands. timerFrameEvent's
+// order around the two real decisions: a refresh marks the frame changed, the hold decides whether the position advances, then the draw.
+TEST(PlaybackMeasuredHold, ADynamicLookRefreshAddsNoPresentWhileAHoldIsReached)
+{
+    using playback_frame_range::MeasuredHold;
+    struct Play
+    {
+        bool isolated;
+        bool unpaced;
+        bool armed;
+        int64_t target;
+        int64_t consumed;       // the counter counts the start frame, so frame p is consumed == p + 1
+        bool resize = false;
+        bool look = false;
+        int lastDrawn = -1;
+        int draws = 0;
+
+        MeasuredHold hold() const { return playback_frame_range::measuredHoldReached(isolated, unpaced, armed, target, consumed, 480); }
+        int position() const { return static_cast<int>(consumed) - 1; }
+        void tick(bool advances, bool refreshed)
+        {
+            bool frameChanged = refreshed;
+            if (advances && hold() == MeasuredHold::None)
+            {
+                ++consumed;
+                frameChanged = true;
+            }
+            if (resize_playback_policy::suppressDuplicatePlaybackDraw(frameChanged, position(), lastDrawn,
+                    resize_playback_policy::redrawsHeldFrame(resize, look, hold() != MeasuredHold::None))) frameChanged = false;
+            if (!frameChanged) return;
+            resize = false;
+            look = false;
+            lastDrawn = position();
+            ++draws;
+        }
+    };
+    struct Row { const char *name; Play play; };
+    const Row holds[] = {
+        { "paced", { true, false, true, 0, 480 } },
+        { "unpaced", { true, true, false, 0, 480 } },
+        { "pinned unpaced", { true, true, false, 480, 481 } },
+    };
+    for (const Row &row : holds)
+    {
+        // A landing during the hold, tick after tick: nothing is drawn.
+        Play held = row.play;
+        held.lastDrawn = held.position();
+        for (int i = 0; i < 5; ++i)
+        {
+            held.look = true;
+            held.tick(true, true);
+        }
+        ASSERT_EQ(0, held.draws);
+        // The hold ends: the request is still there, and the next draw takes it.
+        ASSERT_TRUE(held.look);
+        held.armed = false;
+        held.isolated = false;
+        held.tick(true, false);
+        ASSERT_EQ(1, held.draws);
+        ASSERT_FALSE(held.look);
+
+        // A resize inside the hold draws once, as on master, with or without a waiting Dynamic Look request.
+        for (const bool look : { false, true })
+        {
+            Play resized = row.play;
+            resized.lastDrawn = resized.position();
+            resized.look = look;
+            resized.resize = true;
+            resized.tick(true, true);
+            resized.tick(true, false);
+            ASSERT_EQ(1, resized.draws);
+        }
+
+        // One frame before the hold: a request made there and still waiting when the hold begins. Its frame is drawn once, no more.
+        Play before = row.play;
+        --before.consumed;
+        ASSERT_TRUE(before.hold() == MeasuredHold::None);
+        before.lastDrawn = before.position();
+        before.look = true;
+        before.tick(true, false);
+        ASSERT_TRUE(before.hold() != MeasuredHold::None);
+        ASSERT_EQ(1, before.draws);
+        before.look = true;
+        before.tick(true, true);
+        ASSERT_EQ(1, before.draws);
+
+        // One frame before the hold and no advance in this tick: the held frame is drawn once more, as without a hold.
+        Play waiting = row.play;
+        --waiting.consumed;
+        waiting.lastDrawn = waiting.position();
+        waiting.look = true;
+        waiting.tick(false, true);
+        waiting.tick(false, true);
+        ASSERT_EQ(1, waiting.draws);
+    }
+    // No hold at all: a user's Play that loops on one frame, past any count, is drawn once more for one new grade.
+    Play user{ false, false, false, 0, 100000 };
+    user.lastDrawn = user.position();
+    user.look = true;
+    user.tick(false, true);
+    user.tick(false, true);
+    ASSERT_EQ(1, user.draws);
+}
+
+TEST(ResizePlaybackPolicy, TheHeldFrameDecisionRows)
+{
+    using resize_playback_policy::redrawsHeldFrame;
+    ASSERT_FALSE(redrawsHeldFrame(false, false, false));
+    ASSERT_FALSE(redrawsHeldFrame(false, false, true));
+    ASSERT_TRUE(redrawsHeldFrame(false, true, false));    // a new grade, no hold
+    ASSERT_FALSE(redrawsHeldFrame(false, true, true));    // a new grade waits for the hold to end
+    ASSERT_TRUE(redrawsHeldFrame(true, false, false));    // a resize or an audio start, anywhere
+    ASSERT_TRUE(redrawsHeldFrame(true, false, true));
+    ASSERT_TRUE(redrawsHeldFrame(true, true, false));
+    ASSERT_TRUE(redrawsHeldFrame(true, true, true));
+}
+
 TEST(ResizePlaybackPolicyWiring, A2TheKeepPlayingResizeArmsOneRedrawThatTheTickConsumes)
 {
     const QString keep = caseBody(resizeEventCode(), QStringLiteral("KeepPlaying"));
@@ -161,8 +305,11 @@ TEST(ResizePlaybackPolicyWiring, A2TheKeepPlayingResizeArmsOneRedrawThatTheTickC
     ASSERT_FALSE(tick.isEmpty());
     const int suppress = tick.indexOf(QStringLiteral("resize_playback_policy::suppressDuplicatePlaybackDraw( m_frameChanged,"));
     ASSERT_TRUE(suppress >= 0);
-    // the full argument list, verbatim on one line, so every bool argument is pinned (POLICY-CALLSITE-BOOL-MUTATION-SMOKE-1)
-    ASSERT_TRUE(tick.mid(suppress, 600).contains(QStringLiteral("resize_playback_policy::suppressDuplicatePlaybackDraw( m_frameChanged, ui->horizontalSliderPosition->value(), lastDrawnPlaybackPosition, m_playbackRedrawAfterResize ) )")));
+    // the full argument list, verbatim, so every bool argument is pinned (POLICY-CALLSITE-BOOL-MUTATION-SMOKE-1)
+    ASSERT_TRUE(tick.mid(suppress, 600).contains(QStringLiteral(
+        "resize_playback_policy::suppressDuplicatePlaybackDraw( m_frameChanged, ui->horizontalSliderPosition->value(), lastDrawnPlaybackPosition,\n"
+        "                 resize_playback_policy::redrawsHeldFrame( m_playbackRedrawAfterResize, m_dynamicLookRedrawPending,\n"
+        "                     measuredPlayHold() != playback_frame_range::MeasuredHold::None ) ) )")));
     ASSERT_FALSE(tick.contains(QStringLiteral("ui->horizontalSliderPosition->value() == lastDrawnPlaybackPosition")));
     // one draw consumes it; a stopped Play forgets it
     const int draw = tick.indexOf(QStringLiteral("m_frameChanged = false; "), suppress);
@@ -324,10 +471,7 @@ TEST(ResizePlaybackPolicyWiring, R8EveryFramePlayAcquiresOldestFirstAndThePinned
     // before the measured Play (A2).
     ASSERT_TRUE(note.contains(QStringLiteral("m_playRequiredSourceFrames, m_playbackSmokeTargetPresentedFrames );")));
     const QString handling = mainWindowFunction(QStringLiteral("void MainWindow::playbackHandling("));
-    ASSERT_TRUE(handling.contains(QStringLiteral(
-        "if( m_automationPacingIsolated && mlvappPlaybackUnpacedRequested() && programmaticPlayConsumed()\n"
-        "         && playback_frame_range::pinnedUnpacedHoldReached( m_playbackSmokeTargetPresentedFrames, m_sourceAdvance.consumed(),\n"
-        "                                                            m_playRequiredSourceFrames ) ) return;")));
+    ASSERT_TRUE(handling.contains(QStringLiteral("if( measuredHold == playback_frame_range::MeasuredHold::Unpaced ) return;")));
     const int floorAt = mainWindow.indexOf(QStringLiteral("presentedFramesTargetReachesFloor( options.targetPresentedFrames"), smokeAt);
     const int identityAt = mainWindow.indexOf(QStringLiteral("playback_frame_range::pinnedIdentityFrameAdmitted("), smokeAt);
     const int measuredPlayAt = mainWindow.indexOf(QStringLiteral("site=gui-smoke-measured reason=PINNED_FRAME_PAST_CLIP_END"), smokeAt);
