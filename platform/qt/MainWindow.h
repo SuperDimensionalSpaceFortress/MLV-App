@@ -1259,7 +1259,7 @@ private:
     void applyLookAssistFromFrameReady( ReceiptSettings *receipt, int analysisFrame );
     bool drainRenderAndPrepBoundedNoPump( int boundMs, int *waitedMs = nullptr );
     void invalidateLookAssistAsyncOnManualEdit( const char *control );
-    void markLookAssistManualEdit( const char *control );
+    bool markLookAssistManualEdit( const char *control );
     void markManualRawLevelsUserOwned();
     void scheduleLookAssistAfterPlay( ReceiptSettings *receipt, uint64_t manualEditSerial, LookAdmission allowed );
     void clearLookAssistPendingAfterPlay();

@@ -19303,7 +19303,8 @@ void MainWindow::saveSession(QString fileName)
         writeXmlElementsToFile( &xmlWriter, &saved );
         // Only here: the shared writer also makes the .marxml export and the grade that a sample is bound to.
         if( saved.lookAssistEnabled() && saved.lookAssistBaselineValid() )
-            xmlWriter.writeTextElement( "lookAssistManualEdit", look_assist_lifecycle::sessionManualEdit( saved ) );
+            xmlWriter.writeTextElement( "lookAssistManualEdit", look_assist_lifecycle::sessionManualEdit(
+                saved, m_lookAssistSafetyFallbackReceipts.contains( GET_RECEIPT(i) ) ) );
         xmlWriter.writeEndElement();
     }
     xmlWriter.writeEndElement();
@@ -19357,6 +19358,7 @@ void MainWindow::resetReceiptWithDefault( ReceiptSettings *receipt )
         return;
     }
     *receipt = loaded;
+    receipt->setLookAssistManualEdit( 0 );   // a template says nothing about an edit of this clip
 
     //Never change RAW Black and White Level, reset CutIn/Out
     // RAW-LEVELS-AUTO-DETECT-1 r2 (adversary a054d98f A9): nor their provenance (another clip's ownership / stamp)
@@ -19414,6 +19416,7 @@ void MainWindow::on_actionImportReceipt_triggered()
                                .arg( reason ) );
         return;
     }
+    imported.setLookAssistManualEdit( 0 );   // a template says nothing about an edit of this clip
     *m_pReceiptClipboard = imported;
     m_pCopyMask->exec();
     ui->actionPasteReceipt->setEnabled( true );
@@ -19475,7 +19478,6 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
     receipt->setCamMatrixUsed( 0 );
     receipt->setLookAssistGradeLanded( false );
     receipt->setLookAssistManualEdit( -1 );
-    bool editedBeforeGrade = false;
     receipt->setLookAssistFlavor( QString() );
     receipt->setLookAssistDynamic( false );
     receipt->setLookAssistKeyframes( QString() );
@@ -19934,9 +19936,7 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
         }
         else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "lookAssistManualEdit" ) )
         {
-            const QString edited = Rxml->readElementText();
-            editedBeforeGrade = edited == QString( "2" );
-            receipt->setLookAssistManualEdit( editedBeforeGrade || edited == QString( "1" ) ? 1 : 0 );
+            receipt->setLookAssistManualEdit( look_assist_lifecycle::sessionManualEditValue( Rxml->readElementText() ) );
             Rxml->readNext();
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "lookAssistBaselineValid" ) )
@@ -20175,7 +20175,6 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
     // Leave absent <lookAssistFlavor> empty so effectiveSelectorFlavorForLoadedReceipt decides Classic (graded receipts)
     // vs user's active selector / env override (legacy ungraded Default Receipts).
     receipt->setLookAssistGradeLanded( receipt->lookAssistEnabled() && receipt->lookAssistBaselineValid() );
-    if( editedBeforeGrade ) receipt->setLookAssistGradeLanded( false );
 }
 
 QByteArray MainWindow::lookAssistSamplerReceiptXml( ReceiptSettings receipt )
@@ -21505,7 +21504,8 @@ void MainWindow::keepEditedLookGrade( ReceiptSettings *receipt )
     const QString named = receipt->lookAssistFlavor();
     const QString flavor = named.isEmpty() ? lookAssistFlavorName( currentLookAssistFlavor() ) : named;
     labelFollowsActiveSliders( receipt );
-    if( receipt->lookAssistGradeLanded() ) m_lookAssistFlavorOutcome.landed( receipt, flavor, false );
+    if( receipt->lookAssistGradeLanded() )
+        m_lookAssistFlavorOutcome.landed( receipt, flavor, m_lookAssistSafetyFallbackReceipts.contains( receipt ) );
     else m_lookAssistFlavorOutcome.baselineRestored( receipt );
     m_lookAssistApplied.markApplied( receipt );
     updateLookLabel();
@@ -21707,13 +21707,14 @@ void MainWindow::invalidateLookAssistAsyncOnDisable( ReceiptSettings *receipt, c
 }
 
 // A change by hand makes the grade the user's, so nothing but a new grade that the user asks for may replace it.
-void MainWindow::markLookAssistManualEdit( const char *control )
+bool MainWindow::markLookAssistManualEdit( const char *control )
 {
-    if( m_setSliders || m_lookAssistProgrammaticSliderUpdateDepth > 0 ) return;
-    if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT ) return;
-    if( look_assist_lifecycle::isGradeControl( control ) && ACTIVE_RECEIPT->lookAssistEnabled()
-     && receiptOwnedByLoadedClip( "look-assist-manual-edit" ) )
-        ACTIVE_RECEIPT->setLookAssistManualEdit( 1 );
+    if( m_setSliders || m_lookAssistProgrammaticSliderUpdateDepth > 0 ) return false;
+    if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT ) return false;
+    if( !look_assist_lifecycle::isGradeControl( control ) || !ACTIVE_RECEIPT->lookAssistEnabled()
+     || !receiptOwnedByLoadedClip( "look-assist-manual-edit" ) ) return false;
+    ACTIVE_RECEIPT->setLookAssistManualEdit( 1 );
+    return true;
 }
 
 void MainWindow::invalidateLookAssistAsyncOnManualEdit( const char *control )
@@ -26653,7 +26654,8 @@ bool MainWindow::addClipToExportQueue(int row, QString fileName)
         export_receipt::copyLookAssistAndRawLevelsForExport( receipt, rowReceipt, freezeLookAssist );
         if( look_assist_lifecycle::exportsFixedGrade(
                 *rowReceipt, !lookassist::canonicalizeLookAssistKeyframes( rowReceipt->lookAssistKeyframes() ).isEmpty(),
-                rowReceipt == ACTIVE_RECEIPT && m_keptEditedGradeReceipt != rowReceipt ) )
+                rowReceipt == ACTIVE_RECEIPT && m_keptEditedGradeReceipt != rowReceipt
+                    && ( m_dynamicPendingTrimReceipt == rowReceipt || isDynamicAutoCalibrationWaitActive() ) ) )
             receipt->setLookAssistDynamic( false );
         if( !freezeLookAssist
          && rowReceipt == ACTIVE_RECEIPT
@@ -26824,7 +26826,8 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
 {
     if( !clip || !clip->getReceipt() || clip->getPath().isEmpty() ) return;
     ReceiptSettings *clipReceipt = clip->getReceipt();
-    if( !clipReceipt->lookAssistEnabled() || clipReceipt->lookAssistGradeLanded() )
+    if( !clipReceipt->lookAssistEnabled() || clipReceipt->lookAssistGradeLanded()
+     || look_assist_lifecycle::keepsEditedGrade( *clipReceipt ) )   // the picture of a kept grade is the clip's own
     {
         return;
     }
@@ -26850,7 +26853,7 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                 if( !targetClip || !targetClip->getReceipt() || targetRow < 0 ) return;
                 ReceiptSettings *targetReceipt = targetClip->getReceipt();
                 m_preGradedThumbnailClips.insert( result.clipPtrKey );
-                if( targetReceipt->lookAssistGradeLanded() ) return;
+                if( targetReceipt->lookAssistGradeLanded() || look_assist_lifecycle::keepsEditedGrade( *targetReceipt ) ) return;
 
                 const double hStretch = ( result.hStretch > 0.0 ) ? result.hStretch : 1.0;
                 const double vStretch = ( result.vStretch > 0.0 ) ? result.vStretch : 1.0;
@@ -43161,7 +43164,9 @@ void MainWindow::toolButtonBadPixelsIntMethodChanged( void )
 //Chroma Smooth changed
 void MainWindow::toolButtonChromaSmoothChanged( void )
 {
-    markLookAssistManualEdit( "chroma_smooth" );
+    // A grade that is still being made stops for this edit, as after a slider edit.
+    if( markLookAssistManualEdit( "chroma_smooth" ) && !ACTIVE_RECEIPT->lookAssistGradeLanded() )
+        invalidateLookAssistAsyncOnManualEdit( "chroma_smooth" );
     // The new grade of a click on Dynamic would put the baseline over this choice: it is not made, as after a slider edit.
     if( m_fileLoaded && SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 && ACTIVE_RECEIPT
      && ACTIVE_RECEIPT == m_dynamicRegradeReceipt && ACTIVE_RECEIPT->lookAssistRegradePending() )

@@ -14613,7 +14613,7 @@ ReceiptSettings receiptWithBaseline( bool dynamic, bool graded )
 }
 
 // The elements of a session file that matter here, by the rules of the window's writers (pinned below). An older app writes no mark.
-QString sessionClipXml( ReceiptSettings r, bool withMark = true )
+QString sessionClipXml( ReceiptSettings r, bool withMark = true, bool fellBack = false )
 {
     ReceiptSettings saved = look_assist_lifecycle::sessionReceipt( r, rawlevels::levelsOwnership( &r ) );
     QString xml = QStringLiteral("<receipt version=\"4\">\n");
@@ -14645,7 +14645,7 @@ QString sessionClipXml( ReceiptSettings r, bool withMark = true )
     add( "rawBlack", saved.rawBlack() );
     add( "rawWhite", saved.rawWhite() );
     if( withMark && saved.lookAssistEnabled() && saved.lookAssistBaselineValid() )
-        add( "lookAssistManualEdit", QByteArray( look_assist_lifecycle::sessionManualEdit( saved ) ).toInt() );
+        add( "lookAssistManualEdit", QByteArray( look_assist_lifecycle::sessionManualEdit( saved, fellBack ) ).toInt() );
     return xml + QStringLiteral("</receipt>\n");
 }
 
@@ -14669,18 +14669,16 @@ ReceiptSettings openedFromSession( const QString &xml )
 {
     ReceiptSettings read = readByLoader( xml );
     read.setLookAssistManualEdit( -1 );
-    bool editedBeforeGrade = false;
     QXmlStreamReader reader( xml );
     while( !reader.atEnd() )
     {
-        if( reader.readNext() != QXmlStreamReader::StartElement || !reader.namespaceUri().isEmpty()
-         || reader.name() != QStringLiteral("lookAssistManualEdit") ) continue;
-        const QString edited = reader.readElementText();
-        editedBeforeGrade = edited == QStringLiteral("2");
-        read.setLookAssistManualEdit( editedBeforeGrade || edited == QStringLiteral("1") ? 1 : 0 );
+        if( reader.readNext() != QXmlStreamReader::StartElement ) continue;
+        if( !reader.namespaceUri().isEmpty() ) reader.skipCurrentElement();
+        else if( reader.name() == QStringLiteral("lookAssistManualEdit") )
+            read.setLookAssistManualEdit( look_assist_lifecycle::sessionManualEditValue( reader.readElementText() ) );
     }
     ASSERT_FALSE( reader.hasError() );
-    read.setLookAssistGradeLanded( read.lookAssistEnabled() && read.lookAssistBaselineValid() && !editedBeforeGrade );
+    read.setLookAssistGradeLanded( read.lookAssistEnabled() && read.lookAssistBaselineValid() );
     look_assist_lifecycle::resolveSessionManualEdit( read );
     return read;
 }
@@ -14729,6 +14727,10 @@ TEST(LookAssistScene, AnEditBeforeTheGradeLandedIsKeptInTheSession)
     ASSERT_TRUE( sessionClipXml( back ) == sessionClipXml( r ) );   // saved again, it says the same
     r.setLookAssistGradeLanded( true );
     ASSERT_TRUE( openedFromSession( sessionClipXml( r ) ).lookAssistGradeLanded() );
+    // Nor is there a look under an edit of a clip whose grade fell back to the baseline.
+    back = openedFromSession( sessionClipXml( r, true, true ) );
+    ASSERT_TRUE( look_assist_lifecycle::keepsEditedGrade( back ) );
+    ASSERT_FALSE( back.lookAssistGradeLanded() );
 }
 
 // An export makes no new curve for a kept grade: it shows what the window shows.
@@ -14805,11 +14807,29 @@ TEST(LookAssistScene, TheMarkInASessionFileDecidesAlone)
     file.replace( own.arg( 1 ), own.arg( 1 ) + foreign );
     back = openedFromSession( file );
     ASSERT_TRUE( look_assist_lifecycle::keepsEditedGrade( back ) );
+    file = sessionClipXml( equal );
+    file.replace( own.arg( 1 ), own.arg( 1 ) + QStringLiteral("<ext:box xmlns:ext=\"urn:receipt-extension\">") + own.arg( 0 ) + QStringLiteral("</ext:box>") );
+    back = openedFromSession( file );
+    ASSERT_TRUE( look_assist_lifecycle::keepsEditedGrade( back ) );
     file = sessionClipXml( graded );
     ASSERT_TRUE( file.contains( own.arg( 0 ) ) );
     file.replace( own.arg( 0 ), QStringLiteral("<!-- <lookAssistManualEdit>1</lookAssistManualEdit> -->") + own.arg( 0 ) );
     back = openedFromSession( file );
     ASSERT_FALSE( look_assist_lifecycle::keepsEditedGrade( back ) );
+
+    // Spaces around the value do not matter. Another text is no decision, so the values decide.
+    file = sessionClipXml( equal );
+    file.replace( own.arg( 1 ), own.arg( QStringLiteral(" 1 ") ) );
+    back = openedFromSession( file );
+    ASSERT_TRUE( look_assist_lifecycle::keepsEditedGrade( back ) );
+    for( const char *text : { "", "yes", "3" } )
+    {
+        file = sessionClipXml( graded );
+        file.replace( own.arg( 0 ), own.arg( QString::fromLatin1( text ) ) );
+        back = openedFromSession( file );
+        ASSERT_TRUE( look_assist_lifecycle::keepsEditedGrade( back ) );
+        ASSERT_TRUE( back.lookAssistGradeLanded() );
+    }
 }
 
 TEST(LookAssistScene, ANewBaselineClearsTheMarkAndAnExportCloneTakesItOver)
@@ -14904,25 +14924,30 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
     const QString save = body( "void MainWindow::saveSession(QString fileName)", "void MainWindow::resetReceiptWithDefault(" );
     rule( "saveSession writes the mark after the shared writer", save.contains( QStringLiteral(
         "writeXmlElementsToFile( &xmlWriter, &saved ); if( saved.lookAssistEnabled() && saved.lookAssistBaselineValid() ) "
-        "xmlWriter.writeTextElement( \"lookAssistManualEdit\", look_assist_lifecycle::sessionManualEdit( saved ) ); xmlWriter.writeEndElement();") ) );
+        "xmlWriter.writeTextElement( \"lookAssistManualEdit\", look_assist_lifecycle::sessionManualEdit( saved, m_lookAssistSafetyFallbackReceipts.contains( GET_RECEIPT(i) ) ) ); xmlWriter.writeEndElement();") ) );
     const QString read = body( "void MainWindow::readXmlElementsFromFile(", "QByteArray MainWindow::lookAssistSamplerReceiptXml(" );
     rule( "the reader does not know the mark until the element says it", inOrder( read, {
         "receipt->setLookAssistManualEdit( -1 );", "while(",
         "Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( \"lookAssistManualEdit\" ) ) {",
-        "editedBeforeGrade = edited == QString( \"2\" ); receipt->setLookAssistManualEdit( editedBeforeGrade || edited == QString( \"1\" ) ? 1 : 0 );",
-        "receipt->setLookAssistGradeLanded( receipt->lookAssistEnabled() && receipt->lookAssistBaselineValid() ); if( editedBeforeGrade ) receipt->setLookAssistGradeLanded( false );" } ) );
+        "receipt->setLookAssistManualEdit( look_assist_lifecycle::sessionManualEditValue( Rxml->readElementText() ) );" } ) );
+    rule( "a receipt file is a template", src.contains( QStringLiteral("*receipt = loaded; receipt->setLookAssistManualEdit( 0 );") )
+        && src.contains( QStringLiteral("imported.setLookAssistManualEdit( 0 ); *m_pReceiptClipboard = imported;") ) );
 
-    const QString mark = body( "void MainWindow::markLookAssistManualEdit(", "void MainWindow::invalidateLookAssistAsyncOnManualEdit(" );
+    const QString mark = body( "bool MainWindow::markLookAssistManualEdit(", "void MainWindow::invalidateLookAssistAsyncOnManualEdit(" );
     rule( "only a change by hand on the loaded clip marks", inOrder( mark, {
-        "if( m_setSliders || m_lookAssistProgrammaticSliderUpdateDepth > 0 ) return;", "!m_fileLoaded", "!ACTIVE_RECEIPT ) return;",
-        "if( look_assist_lifecycle::isGradeControl( control ) && ACTIVE_RECEIPT->lookAssistEnabled() && receiptOwnedByLoadedClip( ",
-        "ACTIVE_RECEIPT->setLookAssistManualEdit( 1 );" } ) && src.count( QStringLiteral("setLookAssistManualEdit( 1 )") ) == 1 );
+        "if( m_setSliders || m_lookAssistProgrammaticSliderUpdateDepth > 0 ) return false;", "!m_fileLoaded", "!ACTIVE_RECEIPT ) return false;",
+        "if( !look_assist_lifecycle::isGradeControl( control ) || !ACTIVE_RECEIPT->lookAssistEnabled() || !receiptOwnedByLoadedClip( ", "return false;",
+        "ACTIVE_RECEIPT->setLookAssistManualEdit( 1 ); return true;" } ) && src.count( QStringLiteral("setLookAssistManualEdit( 1 )") ) == 1 );
     const QString edit = body( "void MainWindow::invalidateLookAssistAsyncOnManualEdit(", "void MainWindow::markManualRawLevelsUserOwned(" );
     rule( "a slider edit marks after its guards", inOrder( edit, {
         "if( m_setSliders || m_lookAssistProgrammaticSliderUpdateDepth > 0 ) return;", "!ACTIVE_RECEIPT ) return;",
         "markLookAssistManualEdit( control );", "shouldInvalidateAsyncOnManualEdit(" } ) );
-    rule( "a chroma smoothing edit marks", src.contains( QStringLiteral(
-        "void MainWindow::toolButtonChromaSmoothChanged( void ) { markLookAssistManualEdit( \"chroma_smooth\" ); if( m_fileLoaded") ) );
+    rule( "a chroma smoothing edit marks, and stops a grade that has not landed", src.contains( QStringLiteral(
+        "void MainWindow::toolButtonChromaSmoothChanged( void ) { if( markLookAssistManualEdit( \"chroma_smooth\" ) && !ACTIVE_RECEIPT->lookAssistGradeLanded() ) "
+        "invalidateLookAssistAsyncOnManualEdit( \"chroma_smooth\" ); if( m_fileLoaded") ) );
+    rule( "a new thumbnail grade never replaces a kept one", src.contains( QStringLiteral(
+        "clipReceipt->lookAssistGradeLanded() || look_assist_lifecycle::keepsEditedGrade( *clipReceipt ) ) { return; }") )
+        && src.contains( QStringLiteral("if( targetReceipt->lookAssistGradeLanded() || look_assist_lifecycle::keepsEditedGrade( *targetReceipt ) ) return;") ) );
 
     const QString capture = body( "void MainWindow::captureLookAssistBaseline(", "void MainWindow::restoreLookAssistBaseline(" );
     rule( "a new baseline forgets the kept receipt", capture.contains( QStringLiteral("m_keptEditedGradeReceipt = nullptr;") ) );
@@ -14943,7 +14968,7 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
         "look.gradeLanded = receipt->lookAssistGradeLanded() || m_keptEditedGradeReceipt == receipt;") ) );
     const QString keep = body( "void MainWindow::keepEditedLookGrade(", "QString MainWindow::applyLookAssistFilmGrade(" );
     rule( "only a grade that landed is called one", keep.contains( QStringLiteral(
-        "if( receipt->lookAssistGradeLanded() ) m_lookAssistFlavorOutcome.landed( receipt, flavor, false ); "
+        "if( receipt->lookAssistGradeLanded() ) m_lookAssistFlavorOutcome.landed( receipt, flavor, m_lookAssistSafetyFallbackReceipts.contains( receipt ) ); "
         "else m_lookAssistFlavorOutcome.baselineRestored( receipt ); m_lookAssistApplied.markApplied( receipt );") )
         && !keep.contains( QStringLiteral("setLookAssistGradeLanded(") ) );
     rule( "a kept grade needs no measured curve", look.contains( QStringLiteral(
@@ -14953,7 +14978,8 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
         "ACTIVE_RECEIPT->setLookAssistDynamic( checked ); m_keptEditedGradeReceipt = nullptr;") ) );
     const QString queue = body( "bool MainWindow::addClipToExportQueue(", "void MainWindow::previewPicture(" );
     rule( "a kept grade without a curve is exported with fixed values", queue.contains( QStringLiteral(
-        "rowReceipt == ACTIVE_RECEIPT && m_keptEditedGradeReceipt != rowReceipt ) ) receipt->setLookAssistDynamic( false );") ) );
+        "rowReceipt == ACTIVE_RECEIPT && m_keptEditedGradeReceipt != rowReceipt "
+        "&& ( m_dynamicPendingTrimReceipt == rowReceipt || isDynamicAutoCalibrationWaitActive() ) ) ) receipt->setLookAssistDynamic( false );") ) );
     rule( "a pending trim is not added to an edited grade", inOrder( queue, {
         "m_dynamicPendingTrimReceipt == rowReceipt && !look_assist_lifecycle::keepsEditedGrade( *rowReceipt ) )", "m_exportPendingDynamicTrims.insert(" } ) );
     ASSERT_EQ( std::string(), missing.join( QStringLiteral("; ") ).toStdString() );

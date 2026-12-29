@@ -592,11 +592,19 @@ inline bool exportsFixedGrade( Receipt &r, bool hasCurve, bool curveStillComing 
     return keepsEditedGrade( r ) && !hasCurve && !curveStillComing;
 }
 
-// What the session file says: 0 not edited, 1 an edited grade, 2 an edit made before any grade landed.
+// What the session file says: 0 not edited, 1 an edited grade, 2 an edit with no look under it, because no grade landed or the
+// safety fallback put the baseline back.
 template<class Receipt>
-inline const char *sessionManualEdit( Receipt &r )
+inline const char *sessionManualEdit( Receipt &r, bool fellBack )
 {
-    return r.lookAssistManualEdit() != 1 ? "0" : r.lookAssistGradeLanded() ? "1" : "2";
+    return r.lookAssistManualEdit() != 1 ? "0" : r.lookAssistGradeLanded() && !fellBack ? "1" : "2";
+}
+
+// Any other text says nothing, like a file without the element.
+inline int sessionManualEditValue( const QString &text )
+{
+    const QString value = text.trimmed();
+    return value == QLatin1String( "0" ) ? 0 : value == QLatin1String( "1" ) ? 1 : value == QLatin1String( "2" ) ? 2 : -1;
 }
 
 // A baseline temperature of 0 or less has not been resolved yet, so temperature and tint say nothing.
@@ -615,6 +623,11 @@ inline bool differsFromBaseline( Receipt &r )
 template<class Receipt>
 inline void resolveSessionManualEdit( Receipt &r )
 {
+    if( r.lookAssistManualEdit() == 2 )
+    {
+        r.setLookAssistGradeLanded( false );
+        r.setLookAssistManualEdit( 1 );
+    }
     if( r.lookAssistManualEdit() != -1 ) return;
     r.setLookAssistManualEdit( r.lookAssistEnabled() && r.lookAssistBaselineValid() && differsFromBaseline( r ) ? 1 : 0 );
 }

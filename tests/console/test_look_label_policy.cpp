@@ -1161,7 +1161,8 @@ TEST(LookLabelWiring, A1r17bEveryGradeOfTheActiveSlidersMovesTheKeyFirst)
     // A kept grade: the key moves right before its landing too.
     const QString keep = functionBody(mw, QStringLiteral("void MainWindow::keepEditedLookGrade( ReceiptSettings *receipt )"));
     ASSERT_TRUE(keep.contains(QStringLiteral(
-        "labelFollowsActiveSliders( receipt );\n    if( receipt->lookAssistGradeLanded() ) m_lookAssistFlavorOutcome.landed( receipt, flavor, false );")));
+        "labelFollowsActiveSliders( receipt );\n    if( receipt->lookAssistGradeLanded() )\n"
+        "        m_lookAssistFlavorOutcome.landed( receipt, flavor, m_lookAssistSafetyFallbackReceipts.contains( receipt ) );")));
     // The definition and five calls (sync fallback, sync applied, cache hit, toggle, kept edit), nothing else.
     ASSERT_EQ(6, mw.count(QStringLiteral("labelFollowsActiveSliders(")));
 }
