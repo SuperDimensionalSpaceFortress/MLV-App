@@ -145,6 +145,61 @@ TEST(ExportClipHold, ThePumpsClipQuestionsCoverTheExport)
     pump.endSession();
 }
 
+namespace
+{
+
+// The refresh that the wait for the Dual ISO calibration asks for, as MainWindow::requestFrameRefresh runs it: every 5 ms while the
+// clip is busy, and the look that draws also resets the clip's frame cache. On a fake clock with the real hold and the real step, for
+// each open of an export, its length, the callback's delay and the end of the wait: the looks that reset during an export, plus the
+// refreshes that did not draw at the first look after it, or that drew after the wait was over.
+int wrongBoundedRefreshes( bool asksForTheExport, int *points )
+{
+    using look_assist_lifecycle::RefreshStep;
+    int wrong = 0;
+    for( const int bound : { 1, 200, 4999, 5000 } )
+        for( const int delay : { 0, 1, 4 } )
+            for( int opens = 0; opens <= bound + 5; opens += bound > 200 ? 250 : 1 )
+                for( const int length : { 1, 4, 5, 6, 199, 200, 201, 4990, 4999, 5000, 5001, 9000 } )
+                {
+                    AnalysisPump pump;
+                    bool exportInProgress = false;
+                    std::unique_ptr<export_clip_hold::DialogHold> dialog;
+                    int drawnAt = -1, resetsDuring = 0;
+                    for( int now = 0, look = delay; now <= bound + 10 && look >= 0; ++now )
+                    {
+                        if( now == opens ) dialog = std::make_unique<export_clip_hold::DialogHold>( pump, exportInProgress );
+                        if( now == opens + length ) dialog.reset();
+                        if( now != look ) continue;
+                        const bool busy = asksForTheExport ? pump.clipIsHeld() : pump.sessionOpen();
+                        const RefreshStep step = look_assist_lifecycle::boundedRefreshStep(
+                            true, look_assist_lifecycle::calibrationRefreshMayStart( 1, 1, now, bound ), busy );
+                        look = step == RefreshStep::Wait ? look + 5 : -1;
+                        if( step != RefreshStep::Draw ) continue;
+                        drawnAt = now;
+                        resetsDuring += exportInProgress;
+                    }
+                    int due = delay;
+                    while( due >= opens && due < opens + length ) due += 5;
+                    wrong += resetsDuring > 0 || drawnAt != ( due < bound ? due : -1 );
+                    ++*points;
+                }
+    return wrong;
+}
+
+} // namespace
+
+// r26, the join with LOOK-ASSIST-DYNAMIC-1: its refresh resets the frame cache in a later retry, which an export can meet.
+TEST(ExportClipHold, ABoundedRefreshNeverResetsTheFrameCacheDuringTheExport)
+{
+    int points = 0, controlPoints = 0;
+    const int wrong = wrongBoundedRefreshes( true, &points );
+    const int control = wrongBoundedRefreshes( false, &controlPoints );   // the question master asks: only an analysis is busy
+    std::printf( "[bounded-refresh] points=%d wrong=%d control_wrong=%d\n", points, wrong, control );
+    ASSERT_TRUE( points > 5000 );
+    ASSERT_EQ( 0, wrong );
+    ASSERT_TRUE( control > 100 );
+}
+
 // Case 1: a queued result is delivered by the dialog's event loop. It waits for the end of the export and then runs once.
 TEST(ExportClipHold, AResultThatArrivesDuringTheExportRunsOnceAfterIt)
 {
@@ -1585,7 +1640,9 @@ TEST(ExportClipHoldWiring, EveryPathToTheClipWaitsForTheExport)
         { "void MainWindow::scheduleAutoPlayNextClip(",
           "export_clip_hold::runOrHoldForExport( m_lookAssistPump, m_exportInProgress, playNextClip );", 1 },
         { "void MainWindow::requestFrameRefresh(", "if( m_lookAssistPump.arrivedWhileClipIsHeld() )", 1 },
-        // r20 (sol key, point 2): a batch sets only the flag, so the close asks for both. First in the function: nothing runs before it.
+        // r26: a refresh with a last moment resets the frame cache in a later retry, and that one waits too.
+        { "void MainWindow::requestFrameRefresh(", "const bool busy = m_frameStillDrawing || m_lookAssistPump.clipIsHeld() ||", 1 },
+        // r20 (sol key, point 2): a batch sets only the flag, so the close asks for both. Nothing that acts runs before it (below).
         { "void MainWindow::closeEvent(", "if( m_exportInProgress || m_lookAssistPump.clipIsHeld() )\n    {\n        event->ignore();\n"
           "        m_lookAssistPump.hold( [this]() { close(); } );\n        return;\n    }", 1 },
         { "void MainWindow::postPlaybackReconWarm(", "if( m_exportInProgress || m_lookAssistPump.pumping() )\n    {\n"
@@ -1616,7 +1673,9 @@ TEST(ExportClipHoldWiring, EveryPathToTheClipWaitsForTheExport)
         "return [receiver]( QEvent *request ) { QCoreApplication::postEvent( receiver, request ); };" ) ) ) );
     ASSERT_EQ( 4, static_cast<int>( source.count( QStringLiteral( "m_openRequests" ) ) ) );
     const QString close = codeOnly( functionBody( source, "void MainWindow::closeEvent(" ) );
-    ASSERT_TRUE( close.startsWith( QStringLiteral( "void MainWindow::closeEvent(QCloseEvent *event) { if( m_exportInProgress ||" ) ) );
+    // r26: only the mark that keeps prompts away from a close comes first, and it goes again with an event that is ignored.
+    ASSERT_TRUE( close.startsWith( QStringLiteral(
+        "void MainWindow::closeEvent(QCloseEvent *event) { const ClosingHold closing( m_closing, *event ); if( m_exportInProgress ||" ) ) );
     // r20 (sol key, point 3): the redraw after the GL fallback has no way round the hold.
     const int fallback = source.indexOf( QStringLiteral( "&GpuDisplayWindow::cpuViewRestored" ) );
     const int fallbackEnd = source.indexOf( QStringLiteral( "\n            } );" ), fallback );
@@ -1927,20 +1986,25 @@ TEST(ExportClipHoldWiring, AFailedBatchJobCleansUpAsAFinishedOneDoes)
 }
 
 // r21 (sol key, point 5): the early ends that this PR added record that their job failed, no other place does, a new batch starts
-// without the record, and the batch end asks batchEnding, and nothing else, about the script and the notice.
+// without the record, and the batch end asks batchEnding about the script and the notice. r26: a batch with a failed render
+// (RENDER-DEBAYER-FAILURE-BLACK-FRAME-1) runs no script and has a notice of its own; with a failed job too, the notice says both.
 TEST(ExportClipHoldWiring, ABatchEndKnowsThatAJobFailed)
 {
     const QString source = readSource( "platform/qt/MainWindow.cpp" );
     ASSERT_EQ( 4, static_cast<int>( source.count( QStringLiteral( "m_exportJobFailed = true;" ) ) ) );
-    ASSERT_EQ( 6, static_cast<int>( source.count( QStringLiteral( "m_exportJobFailed" ) ) ) );
+    ASSERT_EQ( 7, static_cast<int>( source.count( QStringLiteral( "m_exportJobFailed" ) ) ) );
     const QString handler = codeOnly( functionBody( source, "void MainWindow::exportHandler( void )" ) );
-    ASSERT_TRUE( handler.contains( QStringLiteral( "m_exportAbortPressed = false; m_exportJobFailed = false; jobNumber = 0;" ) ) );
+    ASSERT_TRUE( handler.contains( QStringLiteral( "m_exportAbortPressed = false; m_exportRenderFailed = false; "
+        "m_pScripting->resetNextScriptInputTiff(); m_exportJobFailed = false; jobNumber = 0;" ) ) );
     ASSERT_TRUE( handler.contains( QStringLiteral(
         "m_exportInProgress = false; "
         "const export_clip_hold::BatchEnding ending = export_clip_hold::batchEnding( m_exportAbortPressed, m_exportJobFailed ); "
-        "if( ending.runPostExportScript ) m_pScripting->executePostExportScript(); "
+        "if( m_exportRenderFailed && !m_exportAbortPressed ) { QString notice = tr( \"\" ); "
+        "if( m_exportJobFailed ) notice += QLatin1Char( \"\" ) + tr( ending.notice ); "
+        "if( ui->actionNotificationExportFinished->isChecked() ) QMessageBox::warning( this, tr( \"\" ), notice ); } "
+        "else { if( ending.runPostExportScript ) m_pScripting->executePostExportScript(); "
         "if( ui->actionNotificationExportFinished->isChecked() ) "
-        "QMessageBox::information( this, tr( \"\" ), tr( ending.notice ) );" ) ) );
+        "QMessageBox::information( this, tr( \"\" ), tr( ending.notice ) ); }" ) ) );
     ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral( "executePostExportScript" ) ) ) );
     ASSERT_EQ( 0, static_cast<int>( source.count( QStringLiteral( "\"Export is ready.\"" ) ) ) );
 }

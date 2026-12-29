@@ -1343,6 +1343,14 @@ bool RenderFrameThread::isIdleNoWait( uint64_t *epochOut )
     } );
 }
 
+bool RenderFrameThread::isIdleNoWaitWithWarms( bool *warmQueued )
+{
+    return resize_still_drawing_wait::probeIdleWithoutWaiting( m_mutex, [&]() {
+        *warmQueued = !m_reconRequests.empty();
+        return isIdleLocked();
+    } );
+}
+
 bool RenderFrameThread::isIdleLocked( void ) const
 {
     return !(m_renderFrame || m_renderingFrame || phase3WorkInFlightLocked());

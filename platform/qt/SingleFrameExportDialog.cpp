@@ -201,6 +201,12 @@ void SingleFrameExportDialog::exportViaQt()
             return res;
         }
         getMlvProcessedFrame8( pMlvObject, frameNr, pRawImage.get(), 1 );
+        if( mlvLastFrameRenderFailed() ) //RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a black frame, not a picture (asked on the thread that rendered)
+        {
+            res.title = errSaveTitle;
+            res.message = errSaveMsg;
+            return res;
+        }
 
         MallocPtr imgBufferScaled8(
             static_cast<uint8_t*>( std::malloc( getMlvWidth(pMlvObject) * stretchX * getMlvHeight(pMlvObject) * stretchY * 3 * sizeof( uint8_t ) ) ),

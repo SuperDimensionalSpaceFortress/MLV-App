@@ -402,6 +402,8 @@ HEADERS += MainWindow.h \
            PlaybackBlurUploadSplit.h \
            LookAssistAnalysisPump.h \
            ExportClipHold.h \
+           ModalPromptHold.h \
+           PromptGates.h \
            DynamicLookAssistSampler.h \
            SessionThumbnailLookAssistWorker.h \
            CrashForensics.h \
@@ -449,6 +451,7 @@ HEADERS += MainWindow.h \
            ViewerIdlePolicy.h \
            ViewerCursorSurfaces.h \
            ViewerMouseRetrievalHook.h \
+           PlaybackQualityStatusLabel.h \
            LookLabelOverlay.h \
            LookAssistFlavorUiLabels.h \
            PlaybackScopesDuringPlayback.h \
@@ -568,6 +571,7 @@ HEADERS += MainWindow.h \
     ColorWheel.h \
     ../../src/mlv/audio_mlv.h \
     ../../src/mlv/macros.h \
+    Updater/StartupUpdateCheck.h \
     Updater/updaterUI/cupdaterdialog.h \
     ../../src/processing/blur_threaded.h \
     Scripting.h \
