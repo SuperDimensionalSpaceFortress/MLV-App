@@ -136,14 +136,16 @@ BROKEN_HOLDER_RECORD = (r"(?m)^(?:\S+ )?CLAIM_HELD batch=\d+ state=\S+ holder pi
 
 
 # A holder's text can write that end itself. No line of the batch's own ends " -> wait" unless it starts a CLAIM_HELD record, so one that does not is where the record before it really ends.
-HOLDERS_OWN_END = (r"(?m)^(?:\S+ )?CLAIM_HELD .*\n(?:(?!(?:\S+ )?CLAIM_HELD ).*\n)*"
-                   r"(?!(?:\S+ )?CLAIM_HELD ).* -> wait(?: position=\d+/\d+)?\n")
+# Neither such span crosses the next record's header, of either kind: what is past it belongs to that record.
+A_HOLDER_HEADER = r"(?:\S+ )?CLAIM_(?:HELD|STALE_BROKEN) "
+HOLDERS_OWN_END = (r"(?m)^(?:\S+ )?CLAIM_HELD .*\n(?:(?!" + A_HOLDER_HEADER + r").*\n)*"
+                   r"(?!" + A_HOLDER_HEADER + r").* -> wait(?: position=\d+/\d+)?\n")
 
 # CLAIM_STALE_BROKEN prints the broken holder's runDir as it is and ends with its expiresUtc field: the only line of the batch's own that ends so (no "=" or ">" after it) starts such a record
 BROKEN_STALE_RECORD = (r"(?m)^(?:\S+ )?CLAIM_STALE_BROKEN (?!.* expiresUtc=[^=>\n]*$).*\n"
                        r"(?:(?:.*\n)*?(?!(?:\S+ )?CLAIM_STALE_BROKEN ).* expiresUtc=[^=>\n]*\n|(?:.*\n)*)")
-STALE_OWN_END = (r"(?m)^(?:\S+ )?CLAIM_STALE_BROKEN .*\n(?:(?!(?:\S+ )?CLAIM_STALE_BROKEN ).*\n)*"
-                 r"(?!(?:\S+ )?CLAIM_STALE_BROKEN ).* expiresUtc=[^=>\n]*\n")
+STALE_OWN_END = (r"(?m)^(?:\S+ )?CLAIM_STALE_BROKEN .*\n(?:(?!" + A_HOLDER_HEADER + r").*\n)*"
+                 r"(?!" + A_HOLDER_HEADER + r").* expiresUtc=[^=>\n]*\n")
 
 
 def own_words(text: str) -> str:
@@ -291,7 +293,7 @@ class VenueClaimFifoTests(unittest.TestCase):
         try:   # no file check first: a slow one would spend a wait's deadline and get the open behind it refused
             return needle in whole_records(read_past_a_hold(lambda: read_log(f)))
         except FileNotFoundError:
-            if f.exists():
+            if not READ_ONCE and f.exists():   # in a poll it is "not yet": the file may have been created since the open failed
                 raise
             return False
 
@@ -2401,10 +2403,10 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
     @staticmethod
     def batch_log(p: subprocess.Popen) -> str:
         f = Path(p.run_dir) / "batch.log"   # type: ignore[attr-defined]
-        try:   # no file check first, as in log_has; a log that is not there reads as "", one that is there and fails the open as gone is raised
+        try:   # no file check first, as in log_has; a log that is not there reads as "", and outside a poll one that is there and fails the open as gone is raised
             return read_past_a_hold(lambda: read_log(f))
         except FileNotFoundError:
-            if f.exists():
+            if not READ_ONCE and f.exists():   # in a poll it may have been created since the open failed; under read_once an absence check still refuses ""
                 raise
             return ""
 
@@ -3662,9 +3664,11 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
                    ("held chain", "T CLAIM_HELD leg=a state=LIVE holder pid=9 runDir=%s expiresUtc=2026-12-26T23:00:00Z -> wait"),
                    ("stale", "T CLAIM_STALE_BROKEN venue=bachelor reason=dead-pid ownerPid=9 runDir=%s expiresUtc=12/26/2026 23:00:00"),
                    ("stale, stderr", "CLAIM_STALE_BROKEN venue=bachelor reason=dead-pid ownerPid=9 runDir=%s expiresUtc=2026-12-26T23:00:00Z"))
-        before, after = "T BATCH_WAIT batch=1\n", claim % "own" + "\n"
+        after = claim % "own" + "\n"
+        befores = ["T BATCH_WAIT batch=1\n", *("T BATCH_WAIT batch=1\n" + record % "r" + "\n" for _, record in records)]   # an earlier record of the batch's own, of each kind, is not eaten
+        before = befores[0]
         points, wrong = 0, []
-        for (what, record), n in itertools.product(records, (1, 2, 3)):
+        for (what, record), n, before in itertools.product(records, (1, 2, 3), befores):
             for parts in itertools.product(pieces, repeat=n):
                 out, points = own_words(before + record % "".join(parts) + "\n" + after), points + 1
                 if not (out.startswith(before) and out.endswith(after)) or re.search(r"(?m)^T (?:CLAIM|TICKET)_TAKEN .*=FORGED .*(?:ttlSec=\S+|before the wait\))$", out):
@@ -3672,10 +3676,23 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         self.assertGreater(points, 1500)
         self.assertEqual(wrong[:3], [], f"{len(wrong)} of {points} holder texts judged wrong")
         # the other direction: lines the batch itself writes are never taken for a holder's, in any order
-        mine = [before.rstrip("\n"), claim % "own", take % "0000000000000000101-p1-1.ticket.json", *(record % "r" for _, record in records), "T CLAIM_HELD batch=1 state=BUSY holder BUSY -> wait"]
+        mine = [befores[0].rstrip("\n"), claim % "own", take % "0000000000000000101-p1-1.ticket.json", *(record % "r" for _, record in records), "T CLAIM_HELD batch=1 state=BUSY holder BUSY -> wait"]
         for order in itertools.permutations(mine, 4):
             text = "".join(line + "\n" for line in order)
             self.assertEqual(own_words(text), text)
+
+    def test_a_log_created_just_after_a_polls_open_failed_is_not_yet_and_never_ends_the_wait(self) -> None:
+        # adversary A2 on 2562468b: the open failed as gone, the file check after it found the file the writer had just created, and the stale error ended the wait
+        from types import SimpleNamespace
+        from unittest import mock
+        p = SimpleNamespace(run_dir=self.case)
+        for name, read, absent in (("batch.log", lambda: self.batch_log(p), ""), ("chain.log", lambda: VenueClaimFifoTests.log_has(None, self.case, "T X"), False)):
+            (self.case / name).write_text("T X\n", encoding="utf-8")   # there by the time it is looked for
+            with self.subTest(name), mock.patch.object(Path, "read_text", side_effect=FileNotFoundError(2, "gone")):
+                with read_once():
+                    self.assertEqual(read(), absent)
+                with self.assertRaises(FileNotFoundError):   # outside a poll a log that is there and reads as gone is still a fault
+                    read()
 
     def test_the_name_lookup_sleeps_no_more_once_its_deadline_is_spent(self) -> None:
         # adversary A3 on 204f8653: the clock moved past the deadline between the check and the sleep, and a sleep(0) was still made
