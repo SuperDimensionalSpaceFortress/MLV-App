@@ -80,8 +80,8 @@ struct Row
     // presenter returned. handoffAtSwap says which. The two are different moments, so no rate may mix them.
     std::int64_t handoffUs = 0;
     bool handoffAtSwap = false;
-    // The render of this frame made no picture (mlvLastFrameRenderFailed, read directly after that render on its own thread). What was
-    // handed over is then blank, so the row is no successful delivery.
+    // The render of this frame made no picture (mlvLastFrameRenderFailed, read directly after that render on its own thread), or no
+    // debayer wrote the one shown (pictureFailed). The row is then no successful delivery.
     bool renderFailed = false;
 };
 
@@ -94,6 +94,13 @@ inline bool isSwapReturn( double handoffStageSeconds, double swapReturnStageSeco
 inline std::int64_t microseconds( double stageSeconds )
 {
     return static_cast<std::int64_t>( std::llround( stageSeconds * 1e6 ) );
+}
+
+// Whether the picture the window is about to show is no picture. On the two routes that leave the debayer to the window, the
+// renderer never writes the frame's RGB buffer. Unless a GPU route made a picture there, that unwritten buffer is what is shown.
+inline bool pictureFailed( bool renderFailed, bool debayerLeftToWindow, bool shownByGpuRoute )
+{
+    return renderFailed || ( debayerLeftToWindow && !shownByGpuRoute );
 }
 
 // The frame whose finish is still running. That finish ticks Play on before it writes the frame's row, and the tick can

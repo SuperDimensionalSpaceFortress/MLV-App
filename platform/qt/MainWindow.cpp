@@ -8278,6 +8278,12 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
             QStringLiteral("gpu_display_shader_refused_stages"),
             presentDisplayShaderRefusedStages.join( QLatin1Char(',') ) );
     }
+    // PLAYBACK-FRAME-HANDOFF-LAND-1 r26: every GPU route has had its turn. From here on the frame's RGB buffer is shown.
+    if( m_playbackHandoffs.enabled() )
+        readyFrame.renderFailed = playback_frame_handoff::pictureFailed(
+            readyFrame.renderFailed,
+            readyFrame.gpuAmazeTexturePresentCandidate || cpuAmazeSkippedForGpuTextureNoReadback,
+            framePresentedByViewport );
     uint8_t underOver = result.underOver;
     // The viewport's RGB16 present runs the same display shader with this config;
     // with a refused stage active it must not (the prepared image, processed by the
