@@ -117,6 +117,7 @@ private:
         if (!success) {
             setError(QNetworkReply::OperationCanceledError, QStringLiteral("fake failure"));
         } else {
+            setAttribute(QNetworkRequest::HttpStatusCodeAttribute, 200);
             setError(QNetworkReply::NoError, QString());
         }
         setFinished(true);
@@ -589,6 +590,223 @@ TEST(DownloadManager, EachWaitEndsWithItsOwnResultAlsoWhenAReplyIsFinishedAtOnce
     }
     ASSERT_EQ(late, 0);
     ASSERT_EQ(6, net.createdReplies.size());
+}
+
+namespace {
+
+// The seam of the wait's time limit: runs this just before the next QTimer tells anyone that its time is up. The timer of
+// a wait is the only QTimer that runs in these rows. So the order of the two is fixed, and nothing sleeps.
+class JustBeforeTheTimer : public QObject
+{
+public:
+    explicit JustBeforeTheTimer(std::function<void()> act) : m_act(std::move(act)) { QCoreApplication::instance()->installEventFilter(this); }
+    bool fired() const { return !m_act; }
+    bool eventFilter(QObject *object, QEvent *event) override
+    {
+        if (event->type() != QEvent::Timer || !m_act || !qobject_cast<QTimer *>(object)) return false;
+        const std::function<void()> act = std::move(m_act);
+        m_act = nullptr;
+        act();
+        return false;
+    }
+
+private:
+    std::function<void()> m_act;
+};
+
+struct WaitEnd {
+    SyncDownloadWaiter::Result result;
+    bool good = false; // what the caller goes by
+    int cancels = 0;
+};
+
+// The wait of FocusPixelMapManager.cpp, call for call.
+WaitEnd waitLikeFocusPixelMapManager(DownloadManager &manager, const QUrl &url, int timeoutMs)
+{
+    WaitEnd end;
+    SyncDownloadWaiter waiter;
+    end.result = waiter.wait(
+        &manager,
+        [&manager](std::function<void()> notify) { return QObject::connect(&manager, &DownloadManager::downloadsFinished, [notify](bool) { notify(); }); },
+        [&manager, url]() { manager.doDownload(url); },
+        [&manager]() { return manager.isDownloadReady(); },
+        [&manager, &end]() { ++end.cancels; manager.abortDownloads(); },
+        timeoutMs);
+    end.good = end.result.finished && manager.downloadSuccess();
+    return end;
+}
+
+QByteArray contentOf(const QString &path)
+{
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+}
+
+bool writeOldCatalog(const QString &path)
+{
+    QFile file(path);
+    return file.open(QIODevice::WriteOnly) && file.write("[\"old\"]") == 7;
+}
+
+} // namespace
+
+// The new catalog is on the disk and its result waits for the next turn when the time of the wait is up. That is no
+// timeout, and the caller reads the new catalog. When no result waits, it is one, and the old catalog is not taken for new.
+TEST(DownloadManager, AResultThatWaitsWhenTheTimeOfTheWaitIsUpIsUsed)
+{
+    int faults = 0;
+    for (const bool waits : {true, false}) {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        ScopedCurrentDir cwd(dir.path());
+        const QString catalog = dir.filePath("pixel_maps");
+        ASSERT_TRUE(writeOldCatalog(catalog));
+        FakeNetworkAccessManager net;
+        DownloadManager manager(&net);
+        std::vector<bool> results;
+        QObject::connect(&manager, &DownloadManager::downloadsFinished, &manager, [&](bool success) { results.push_back(success); });
+        QByteArray onDiskBeforeTheTimer;
+        JustBeforeTheTimer timer([&]() {
+            if (waits) net.createdReplies.last()->succeedNow("[\"new\"]");
+            onDiskBeforeTheTimer = contentOf(catalog);
+        });
+        const WaitEnd end = waitLikeFocusPixelMapManager(manager, QUrl("https://example.invalid/pixel_maps"), 1);
+        nextTurn();
+        ASSERT_TRUE(timer.fired());
+        ASSERT_TRUE(onDiskBeforeTheTimer == (waits ? "[\"new\"]" : "[\"old\"]"));
+        const QByteArray read = end.good ? contentOf(catalog) : QByteArray();
+        const bool right = end.result.finished == waits && end.result.timedOut == !waits && end.good == waits && end.cancels == (waits ? 0 : 1)
+                        && read == (waits ? "[\"new\"]" : "") && results == std::vector<bool>({waits}) && manager.isDownloadReady();
+        if (right) continue;
+        ++faults;
+        std::cout << "[wait-limit] a result waits=" << waits << " finished=" << end.result.finished << " timed out=" << end.result.timedOut
+                  << " good=" << end.good << " cancels=" << end.cancels << " results=" << results.size() << " catalog read=" << read.toStdString() << "\n";
+    }
+    ASSERT_EQ(faults, 0);
+}
+
+// The end of the reply is moved over the time limit of the wait, from three turns of the event loop before the timer to
+// after it, and with it the delivery of the result, which comes one turn later. What has ended before the timer counts,
+// delivered or not. What has not is a timeout, also when its end is already on its way, and nothing after it changes that.
+TEST(DownloadManager, OnlyTheEndOfTheReplyDecidesAboutTheTimeLimitOfTheWait)
+{
+    constexpr int kNever = -2, kOnItsWay = -1;
+    int points = 0, faults = 0;
+    for (const int timeoutMs : {0, 1, 3, 10}) {
+        for (const int turnsBefore : {kNever, kOnItsWay, 0, 1, 2, 3}) {
+            for (const bool ok : {true, false}) {
+                ++points;
+                QTemporaryDir dir;
+                ASSERT_TRUE(dir.isValid());
+                ScopedCurrentDir cwd(dir.path());
+                const QString catalog = dir.filePath("pixel_maps");
+                ASSERT_TRUE(writeOldCatalog(catalog));
+                FakeNetworkAccessManager net;
+                DownloadManager manager(&net);
+                std::vector<bool> results;
+                QObject::connect(&manager, &DownloadManager::downloadsFinished, &manager, [&](bool success) { results.push_back(success); });
+                JustBeforeTheTimer timer([&]() {
+                    FakeReply *reply = net.createdReplies.last();
+                    reply->m_finishSynchronouslyOnAbort = false;
+                    const auto finish = [reply, ok]() { if (ok) reply->succeedNow("[\"new\"]"); else reply->failNow(); };
+                    if (turnsBefore == kOnItsWay) QMetaObject::invokeMethod(reply, finish, Qt::QueuedConnection);
+                    if (turnsBefore >= 0) finish();
+                    for (int turn = 0; turn < turnsBefore; ++turn) nextTurn();
+                });
+                const WaitEnd end = waitLikeFocusPixelMapManager(manager, QUrl("https://example.invalid/pixel_maps"), timeoutMs);
+                for (int turn = 0; turn < 3; ++turn) nextTurn();
+                const bool inTime = turnsBefore >= 0;
+                const bool right = timer.fired() && end.result.finished == inTime && end.result.timedOut == !inTime && end.cancels == (inTime ? 0 : 1)
+                                && end.good == (inTime && ok) && results == std::vector<bool>({inTime && ok}) && manager.isDownloadReady()
+                                && contentOf(catalog) == (inTime && ok ? "[\"new\"]" : "[\"old\"]");
+                // The next wait on the same manager has its own result.
+                net.finishSynchronouslyOnCreate = true;
+                const WaitEnd next = waitLikeFocusPixelMapManager(manager, QUrl("https://example.invalid/releases"), 2000);
+                if (right && next.good && next.cancels == 0 && results == std::vector<bool>({inTime && ok, true})) continue;
+                ++faults;
+                std::cout << "[wait-limit] limit=" << timeoutMs << " turns before the timer=" << turnsBefore << " ok=" << ok << " finished=" << end.result.finished
+                          << " timed out=" << end.result.timedOut << " good=" << end.good << " cancels=" << end.cancels << " next good=" << next.good << "\n";
+            }
+        }
+    }
+    std::cout << "[wait-limit] points=" << points << " faults=" << faults << "\n";
+    ASSERT_EQ(points, 4 * 6 * 2);
+    ASSERT_EQ(faults, 0);
+}
+
+// A ends and is aborted, B starts and ends, all in one pass of posted events, in which the call that A had asked for comes
+// after the end of B. That call sends nothing: B has its own, which is due one turn later. With an abort of B in the same
+// pass, or after it, both have failed and there is no success.
+TEST(DownloadManager, AQueuedCallSendsOnlyTheResultOfItsOwnOperation)
+{
+    enum class SecondAbort { None, InThePass, AfterThePass };
+    int faults = 0;
+    for (const bool inMemory : {false, true}) {
+        for (const SecondAbort second : {SecondAbort::None, SecondAbort::InThePass, SecondAbort::AfterThePass}) {
+            QTemporaryDir dir;
+            ASSERT_TRUE(dir.isValid());
+            ScopedCurrentDir cwd(dir.path());
+            FakeNetworkAccessManager net;
+            DownloadManager manager(&net, nullptr, inMemory);
+            std::vector<bool> results;
+            QObject::connect(&manager, &DownloadManager::downloadsFinished, &manager, [&](bool success) { results.push_back(success); });
+
+            manager.doDownload(QUrl("https://example.invalid/pixel_maps"));
+            QMetaObject::invokeMethod(&net, [&]() { net.createdReplies.last()->succeedNow("[]"); }, Qt::QueuedConnection);
+            net.createdReplies.last()->succeedNow("[]");
+            manager.abortDownloads();
+            manager.abortDownloads();
+            ASSERT_TRUE(results == std::vector<bool>({false}));
+            manager.doDownload(QUrl("https://example.invalid/releases"));
+            if (second == SecondAbort::InThePass) QMetaObject::invokeMethod(&manager, &DownloadManager::abortDownloads, Qt::QueuedConnection);
+            nextTurn();
+            const std::vector<bool> afterThePass = results;
+            if (second == SecondAbort::AfterThePass) manager.abortDownloads();
+            nextTurn();
+            const std::vector<bool> afterTheNext = results;
+            manager.abortDownloads();
+            nextTurn();
+
+            const bool sentLater = second != SecondAbort::InThePass;
+            const bool right = afterThePass == (sentLater ? std::vector<bool>({false}) : std::vector<bool>({false, false}))
+                            && afterTheNext == std::vector<bool>({false, second == SecondAbort::None}) && results == afterTheNext;
+            if (right) continue;
+            ++faults;
+            std::cout << "[own-result] in memory=" << inMemory << " second abort=" << static_cast<int>(second) << " results after the pass:";
+            for (const bool result : afterThePass) std::cout << " " << result;
+            std::cout << " after the next:";
+            for (const bool result : results) std::cout << " " << result;
+            std::cout << "\n";
+        }
+    }
+    ASSERT_EQ(faults, 0);
+}
+
+// The call that was asked for when the first request ended runs while the end of the second is being worked out. The
+// operation is not over then, and its one result is the failure of the second.
+TEST(DownloadManager, ACallThatIsDueWhileAJoinedRequestEndsSendsNothing)
+{
+    FakeNetworkAccessManager net;
+    DownloadManager manager(&net, nullptr, true);
+    bool drain = false;
+    manager.setIdleClock([&drain]() {
+        if (drain) {
+            drain = false;
+            nextTurn();
+        }
+        return qint64(0);
+    }, [](int, std::function<void()>) {});
+    std::vector<bool> results;
+    QObject::connect(&manager, &DownloadManager::downloadsFinished, &manager, [&](bool success) { results.push_back(success); });
+    manager.doDownload(QUrl("https://example.invalid/releases"));
+    net.createdReplies.last()->succeedNow("[]");
+    manager.doDownload(QUrl("https://example.invalid/releases"));
+    drain = true;
+    net.createdReplies.last()->failNow();
+    ASSERT_FALSE(drain);
+    nextTurn();
+    std::cout << "[own-result] a joined request ends: results=" << results.size() << "\n";
+    ASSERT_TRUE(results == std::vector<bool>({false}));
 }
 
 // The receiver may delete the manager, as MainWindow does with the checker that owns it. A manager that is gone before its

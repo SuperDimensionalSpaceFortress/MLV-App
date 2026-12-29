@@ -1382,6 +1382,28 @@ TEST(UpdaterAsync, ACancelDropsAResultThatWaitsForItsTurn)
     }
 }
 
+// The first check is answered and replaced, and the second one is answered, all in one pass of posted events, in which the
+// call that the first had asked for comes last. The second check still has its result from its own call, one turn later.
+TEST(UpdaterAsync, TheCallOfAReplacedCheckDoesNotSendTheResultOfTheNextOne)
+{
+    for (const bool ok : {true, false}) {
+        UpdaterFakeNetworkManager nam;
+        Updater updater(nullptr, QUrl(QStringLiteral("https://example.invalid/releases")), QStringLiteral("QTv1.16"), &nam);
+        std::vector<bool> results;
+        QObject::connect(&updater, &Updater::checkFinished, &updater, [&](bool, bool success) { results.push_back(success); });
+        updater.checkForUpdatesAsync();
+        QMetaObject::invokeMethod(&nam, [&]() { nam.replies.last()->end(ok, "[]"); }, Qt::QueuedConnection);
+        nam.replies.last()->end(!ok, "[]");
+        updater.checkForUpdatesAsync();
+        nextTurn();
+        std::cout << "[own-result] a replaced check, ok=" << ok << ": results after the pass=" << results.size() << "\n";
+        ASSERT_TRUE(results.empty());
+        ASSERT_TRUE(updater.isChecking());
+        nextTurn();
+        ASSERT_TRUE(results == std::vector<bool>({ok}));
+    }
+}
+
 // Every scheme with and without a host. Anything but a web address of its own leads to the releases page.
 TEST(UpdaterAsync, OnlyAWebAddressWithAHostIsUsedAsTheReleaseLink)
 {
@@ -1490,6 +1512,42 @@ TEST(StartupUpdateCheck, TheRecordedDayIsTheDayOfTheAnswerHoweverLongItsResultWa
             ASSERT_TRUE(updater.answeredOn() == answerDay);
         }
     }
+}
+
+// The reply ends and the clock moves to another day before the event loop turns and the result arrives. The answer counts
+// for the day on which its reply ended. A failed or an unusable answer has no day. The second check has a day of its own.
+TEST(StartupUpdateCheck, TheDayIsTheOneOnWhichTheReplyEndsAlsoWhenItsResultArrivesOnAnother)
+{
+    struct Answer { bool ok; QByteArray body; bool usable; };
+    const std::vector<Answer> answers = {{true, "[]", true}, {true, releaseList(QStringLiteral("QTv1.17")), true}, {true, "{}", false}, {false, QByteArray(), false}};
+    const QDate day(2026, 12, 25);
+    int faults = 0;
+    for (const int daysBetween : {0, 1, 2, -1}) {
+        for (size_t first = 0; first < answers.size(); ++first) {
+            for (size_t second = 0; second < answers.size(); ++second) {
+                UpdaterFakeNetworkManager nam;
+                Updater updater(nullptr, QUrl(QStringLiteral("https://example.invalid/releases")), QStringLiteral("QTv1.16"), &nam);
+                QDate today;
+                updater.setToday([&today]() { return today; });
+                QDate heard;
+                QObject::connect(&updater, &Updater::checkFinished, &updater, [&](bool, bool) { heard = updater.answeredOn(); });
+                for (const auto &[answer, ends] : {std::pair(answers[first], day), std::pair(answers[second], day.addDays(5))}) {
+                    today = ends.addDays(-1);
+                    updater.checkForUpdatesAsync();
+                    today = ends;
+                    nam.replies.last()->end(answer.ok, answer.body);
+                    today = ends.addDays(daysBetween);
+                    nextTurn();
+                    const QDate expected = answer.usable ? ends : QDate();
+                    if (heard == expected && updater.answeredOn() == expected && updater.checkSucceeded() == answer.usable) continue;
+                    ++faults;
+                    std::cout << "[answer-day] days between=" << daysBetween << " answers=" << first << "," << second << " ended on " << ends.toString(Qt::ISODate).toStdString()
+                              << " counted for " << heard.toString(Qt::ISODate).toStdString() << "\n";
+                }
+            }
+        }
+    }
+    ASSERT_EQ(faults, 0);
 }
 
 // The check that found a handed-over update has recorded its day; the dialog that shows it has no day of its own.
