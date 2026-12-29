@@ -772,11 +772,11 @@ function Get-CodexCmdVersion {
         $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
         $child = Invoke-GitTraceScrubbed { [System.Diagnostics.Process]::Start($psi) }
         $out = $child.StandardOutput.ReadToEndAsync(); $err = $child.StandardError.ReadToEndAsync()
-        $done = $child.WaitForExit((& $leftMs)) -and $out.Wait((& $leftMs))
+        $ended = $child.WaitForExit((& $leftMs)); $done = $ended -and $out.Wait((& $leftMs))
         $text = if ($done) { $out.Result } else { '' }
         $version = if ($done -and $child.ExitCode -eq 0 -and $text -match $Pattern) { $Matches[1] } else { '' }
-        $said = if (-not $done -or ($version -and -not $NoStderr)) { '' } elseif ($err.Wait([Math]::Min(1000, (& $leftMs)))) { $err.Result.Trim() } else { '[its error text was not read in time]' }
-        $saw = if ($done) { "(exit code $($child.ExitCode)) $(("$said $text".Trim() -replace '\s+', ' ') -replace '(?<=\A.{300}).+')".Trim() } else { '' }
+        $said = if (-not $ended -or ($version -and -not $NoStderr)) { '' } elseif ($err.Wait([Math]::Min(1000, (& $leftMs)))) { $err.Result.Trim() } else { '[its error text was not read in time]' }
+        $saw = if ($ended) { "(exit code $($child.ExitCode)) $(("$said $text".Trim() -replace '\s+', ' ') -replace '(?<=\A.{300}).+')".Trim() } else { '' }
         if (-not $done -or (& $leftMs) -eq 0) { $r.Unverified = "$asked gave no answer within $TimeoutSec s$(if ($said) { " $saw" })" }
         elseif ($version -and -not $said) { $r.Version = $version; $r.Seconds = [Math]::Round($clock.ElapsedMilliseconds / 1000.0, 1) }
         else { $r.Unverified = "$asked gave no usable answer $saw" }

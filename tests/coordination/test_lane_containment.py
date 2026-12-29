@@ -5326,8 +5326,8 @@ def test_codex_version_probe_names_the_exit_code_and_leaves_the_next_probe_its_t
 
 
 def test_codex_version_probe_note_never_waits_past_the_deadline_of_the_lane(tmp_path):
-    # r30 (sol 1): a lane of 5 s with 99 ms left waited 250 ms for the error text of a failed check. left: what the lane has after the
-    # check; None: its clock does not run yet. The wait is the least of 250 ms, what is left for all checks and what is left of the lane.
+    # r31 (sol 1): a lane of 5 s with 99 ms left waited 250 ms for the error text of a failed check. left: what the lane has after the
+    # check, and then the wait is 0; None: its clock does not run yet, and the wait is the lesser of 250 ms and what is left for all checks.
     cases = [[5, 101, 1000, 99]]  # sol's input: the lane is at 4901 ms of 5000 ms
     cases += [[sec, first, hold, left] for sec in (5, 40) for limit in (min(10000, sec * 250),) for first in (0, 1, 101, limit - 250, limit - 99, limit - 1)
              for hold in (0, 1, 98, 99, 100, 249, 250, 251, 1000, limit * 3) for left in (None, 0, 0.5, 1, 98, 99, 99.5, 100, 249, 250, 251, 5000)
@@ -5338,7 +5338,7 @@ def test_codex_version_probe_note_never_waits_past_the_deadline_of_the_lane(tmp_
                                   "  $v=Get-CodexCliVersion -CodexExe 'x'; $at=$script:now; $n=Get-CodexVersionProbeNote; ,@([string]$v,$at,($script:now-$at),$n)\n")
     for case, got in zip(cases, _run_fake_time(tmp_path, body, cases)):
         sec, first, hold, left = case; limit = min(10000, sec * 250)
-        most = math.floor(min(250, limit - first, limit if left is None else left))
+        most = min(250, limit - first) if left is None else 0
         assert got[:3] == ["", first, min(hold, most)], (case, got)
         assert "ended with exit code 1: " + ("EACCES" if hold <= most else "its " + NOT_READ) in got[3], (case, got)
 
@@ -5370,9 +5370,10 @@ def test_codex_lane_names_the_exit_code_of_a_resolver_that_fails(fixture_tree, a
 
 def test_workstation_texts_promise_nothing_for_a_lane():
     # r28 (hub ruling): Verify says what it measured; the launcher decides again for each lane.
+    # r31 (sol 3): which install a lane uses also depends on what each install reports, not only on which one is there.
     for path in (SETUP_SCRIPT, ROOT / "tools" / "workstation" / "README.md", ROOT / "docs" / "lane-containment.md"):
         text = re.sub(r"[\s#]+", " ", path.read_text(encoding="utf-8")).lower()
-        for promise in ("never looser", "as in a lane", "as a lane reads", "limit of a lane", "the most a lane waits", "runs on the pin", "not used by [", "lanes do not use it", "lanes use the global codex"):
+        for promise in ("keeps using it", "a host that has only", "lanes use only the version", "never looser", "as in a lane", "as a lane reads", "limit of a lane", "the most a lane waits", "runs on the pin", "not used by [", "lanes do not use it", "lanes use the global codex"):
             assert promise not in text, (path.name, promise)
 
 

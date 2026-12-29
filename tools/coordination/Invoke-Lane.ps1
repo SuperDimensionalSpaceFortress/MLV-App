@@ -728,10 +728,11 @@ function Resolve-CodexExe {
 
 # What the receipt says when a version probe got no answer in time or failed; '' otherwise. The error text of a probe that ended with an exit
 # code is read here, at most 250 ms and inside the shared limit: after the probes that choose the install, so that it takes no time from them.
+# Once the lane's deadline is set, this waits for nothing and takes the error text only if it is already there.
 function Get-CodexVersionProbeNote {
     $CODEX_VERSION_PROBE.Clock.Start()
     foreach ($failed in $CODEX_VERSION_PROBE.Failed) {
-        $waitMs = [int][math]::Floor([math]::Max(0.0, [math]::Min(250.0, $CODEX_VERSION_PROBE.LimitMs - $CODEX_VERSION_PROBE.Clock.Elapsed.TotalMilliseconds)))
+        $waitMs = if ($null -ne $script:CodexShimDeadline) { 0 } else { [int][math]::Floor([math]::Max(0.0, [math]::Min(250.0, $CODEX_VERSION_PROBE.LimitMs - $CODEX_VERSION_PROBE.Clock.Elapsed.TotalMilliseconds))) }
         $said = try { if ($failed.ErrorText.Wait($waitMs)) { ($failed.ErrorText.Result.Trim() -replace '\s+', ' ') -replace '(?<=\A.{300}).+' } else { 'its error text was not read in time' } }
             catch { "its error text could not be read: $($_.Exception.GetBaseException().Message)" }
         $CODEX_VERSION_PROBE.Faults += "a codex --version probe ended with exit code $($failed.ExitCode)$(if ($said) { ": $said" })"

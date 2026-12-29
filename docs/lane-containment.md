@@ -385,8 +385,9 @@ historical receipts.
 
 Which mode a read-only codex key lane really runs is decided in
 `Invoke-Lane.ps1` (`$windowsSandbox`): when the codex pin is in force
-(`pinState=PINNED`, or `PINNED_PREVIOUS` on a host that has only the pin's
-`previous` install, 0.160.1) it is that entry's mode, `windowsSandbox` in
+(`pinState=PINNED`, or `PINNED_PREVIOUS` when the pin's own install is missing or
+does not report its version and the `previous` install, 0.160.1, reports its own)
+it is that entry's mode, `windowsSandbox` in
 `tools/coordination/codex-pin.json` (`elevated` for 0.168.0); the
 **unelevated** mode (PR #329) is only the fallback for a lane that is not
 pinned (including `PIN_MODEL_UNPROBED`: the pin's `probedModels` do not list
@@ -395,7 +396,7 @@ leaves `authority.windowsSandbox` reading
 `requested-<mode>-ignored-by-codex` instead (see the tamper paragraph
 above), and that lane ran codex's default sandbox, which is neither column of
 the table below. Both were measured on codex-cli 0.160.1 (2026-10-10) and again on
-the pinned 0.168.0 (2026-12-05, PC-MINI3), each on one Windows host, example.com only, nothing uploaded, through `codex sandbox -c 'windows.sandbox="<mode>"' -P
+the pinned 0.168.0 (2026-12-05), each time on a Windows host that runs lanes, example.com only, nothing uploaded, through `codex sandbox -c 'windows.sandbox="<mode>"' -P
 ':read-only' -- pwsh ...` with the same script run outside any sandbox as the
 control. An unpinned lane runs the GLOBAL CLI, and this table was not measured on
 that version (0.180.0 on 2026-12-26).
@@ -429,12 +430,10 @@ network-isolated, and do not put a secret in its prompt, environment or
 readable files on the expectation that it cannot leave the host. On 0.160.1 the
 sandboxed PowerShell ran in ConstrainedLanguage mode and refused .NET method
 calls; on 0.168.0 it runs in FullLanguage mode, so that brake is gone. The
-elevated sandbox failed exec on this host when #329 was written
+elevated sandbox failed exec on one host when #329 was written
 (os error 32); it started and ran the probes on both dates.
 
-Receipts, local only: `.claude-state/fleet-runs/lane-CODEX-ELEVATED-EGRESS-PROBE-1-r1-20261010T1315Z/egress-sandbox-elevated-read-only.txt`
-and `.claude-state/fleet-runs/lane-CODEX-UNELEVATED-EGRESS-PROBE-1-r1-20261010T0915Z/egress-*.txt` (0.160.1);
-`.claude-state/fleet-runs/lane-LANE-MODEL-CURRENCY-SOL-6-2-1-r7-20261205T1155Z/egress-*.txt` (0.168.0).
+The receipts of both measurements are kept with the run evidence, not in this repository.
 
 Guard: none yet (measurement card; D-02 catalogue row). Any sentence here
 that names the live sandbox mode must match `windowsSandbox` in

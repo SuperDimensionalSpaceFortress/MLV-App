@@ -477,7 +477,7 @@ $pin = [ordered]@{
     windowsSandbox    = $chosen
     installPrefix     = "<Invoke-Lane -CodexPinRoot, default $PinRoot>\$Version (exe $CODEX_PIN_EXE_RELATIVE); written by Promote-CodexPin.ps1"
     promotedAt        = [DateTime]::UtcNow.ToString('o')
-    promotionEvidence = "$(Split-Path -Leaf $EvidenceDir)/promotion.json"  # the pin is public: no path of this machine
+    promotionEvidence = 'promotion.json'  # the pin is public: no path and no folder name of this machine
     # MODEL-POSTURE-R16-1: the slugs exec-probed EXEC_OK on this version. Invoke-Lane runs a pinned
     # read-only lane on the pin only when its resolved model is listed here; any other model runs on
     # the global CLI (pinState PIN_MODEL_UNPROBED). probedTiers records which lane tier each slug was
@@ -491,8 +491,8 @@ $pin = [ordered]@{
         execProbe    = $execProbeText
     }
 }
-# The pin being replaced stays as `previous`, so a host that has not installed $Version yet keeps its proven private
-# codex (Invoke-Lane's PINNED_PREVIOUS). A second promotion of the same version keeps the entry it already has.
+# The pin being replaced stays as `previous`, so a host that has not installed $Version yet can still run its proven
+# private codex (Invoke-Lane's PINNED_PREVIOUS). A second promotion of the same version keeps the entry it already has.
 function Read-PinText {
     if (-not [System.IO.File]::Exists($PinFile)) { return '' }
     return [System.IO.File]::ReadAllText($PinFile)
