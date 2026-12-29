@@ -198,7 +198,7 @@ Pool::Job iconJob(const IconClip &clip, int number)
     return task;
 }
 
-// What the real job does with that copy (pinned below), without a decode.
+// The real job hands back the serial of that copy (pinned below). This one does the same without a decode.
 Pool::Result iconResult(const Pool::Job &task)
 {
     Pool::Result result;
@@ -392,6 +392,23 @@ TEST(ThumbnailStaleResult, DroppedResultCountsTheClipOnlyWhenAGradedIconIsThere)
     ASSERT_TRUE(later.counts(third));
 }
 
+// An icon write whose picture could not be made leaves something else on the clip: no mark, also not the one from an older icon.
+TEST(ThumbnailStaleResult, FailedRenderLeavesTheClipUnmarked)
+{
+    look_assist_lifecycle::GradedThumbnailClips graded;
+    graded.notRendered(1);
+    ASSERT_FALSE(graded.counts(1));
+    graded.painted(1);
+    graded.painted(2);
+    graded.notRendered(1);
+    ASSERT_FALSE(graded.counts(1));
+    ASSERT_TRUE(graded.counts(2));
+    graded.dropped(1);   // no graded icon is there for this result to count
+    ASSERT_FALSE(graded.counts(1));
+    graded.painted(1);
+    ASSERT_TRUE(graded.counts(1));
+}
+
 TEST(ThumbnailStaleResult, HeldJobWritesNoIconAfterALandedAndClearedGrade)
 {
     QObject receiver;
@@ -443,9 +460,9 @@ TEST(ThumbnailStaleResult, ResultOfARemovedClipIsDeliveredAndTouchesNothing)
     ASSERT_EQ(0, session.clips.front()->icon);
 }
 
-// The window cannot be built headless, so the next five rows read source text. Each one catches a change of the text it quotes,
+// The window cannot be built headless, so the next six rows read source text. Each one catches a change of the text it quotes,
 // and nothing else: text that is there can still be skipped at run time (an `if( false )` in front of the icon write is not seen).
-// This row: the quoted decision, that it comes before the one icon write, and that the painted mark stands right behind that write.
+// This row: the quoted decision, that it comes before the one icon write, and that the mark and its null check stand right behind it.
 TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
 {
     const QString code = codeBetween("platform/qt/MainWindow.cpp",
@@ -459,11 +476,12 @@ TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
         "const double hStretch = "));
     const int paint = code.indexOf(QStringLiteral(
         "m_pModel->setData( m_pModel->index( targetRow, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole ); "
-        "m_preGradedThumbnailClips.painted( result.clipPtrKey );"));
+        "if( pic.isNull() ) m_preGradedThumbnailClips.notRendered( result.clipPtrKey ); "
+        "else m_preGradedThumbnailClips.painted( result.clipPtrKey ); "));
     ASSERT_TRUE(paint >= 0);
     ASSERT_TRUE(decide >= 0);
     ASSERT_TRUE(decide < paint);
-    ASSERT_EQ(2, code.count(QStringLiteral("m_preGradedThumbnailClips")));
+    ASSERT_EQ(3, code.count(QStringLiteral("m_preGradedThumbnailClips")));
     ASSERT_EQ(1, code.count(QStringLiteral("setData(")));
     ASSERT_TRUE(code.contains(QStringLiteral("job.initialReceipt = *clipReceipt;")));
 }
@@ -475,12 +493,26 @@ TEST(ThumbnailStaleResult, LandedGradeMarksTheIconAndTheSmokeAsksTheMarks)
     ASSERT_TRUE(codeBetween(window,
         QStringLiteral("const int thumbFrame = m_lastLookAssistAnalysisFrame"),
         QStringLiteral("void MainWindow::enqueueSessionThumbnailLookAssist(")).endsWith(QStringLiteral(
-        "previewPicture( SESSION_ACTIVE_CLIP_ROW, thumbFrame, true ); "
-        "m_preGradedThumbnailClips.painted( reinterpret_cast<quintptr>( activeClip ) ); }")));
+        "if( previewPicture( SESSION_ACTIVE_CLIP_ROW, thumbFrame, true ) ) "
+        "m_preGradedThumbnailClips.painted( reinterpret_cast<quintptr>( activeClip ) ); "
+        "else m_preGradedThumbnailClips.notRendered( reinterpret_cast<quintptr>( activeClip ) ); }")));
     ASSERT_TRUE(codeBetween(window, QStringLiteral("auto countSessionProgress = "), QStringLiteral("auto emitClipReportFromSnap")).contains(
         QStringLiteral("if( l || m_preGradedThumbnailClips.counts( reinterpret_cast<quintptr>( ci ) ) ) ++graded;")));
     ASSERT_TRUE(codeBetween(window, QStringLiteral("void MainWindow::setDefaultLookAssistFlavor("), QStringLiteral("look_assist.default_flavor.set")).contains(
         QStringLiteral("cancelAll(); m_preGradedThumbnailClips.countAgain(); for( ")));
+}
+
+// This row: that each of the three render calls behind an icon hands its result on, and that the last statement reports it.
+TEST(ThumbnailStaleResult, PreviewPictureReportsWhetherTheFrameWasRendered)
+{
+    const QString code = codeBetween("platform/qt/MainWindow.cpp",
+        QStringLiteral("MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )"),
+        QStringLiteral("void MainWindow::refreshActiveClipLookAssistThumbnail("));
+    ASSERT_EQ(3, code.count(QStringLiteral("get_area_average_downscale_thumnail")));
+    ASSERT_EQ(3, code.count(QStringLiteral(" rendered = get_area_average_downscale_thumnail")));
+    ASSERT_EQ(5, code.count(QStringLiteral("rendered")));
+    ASSERT_TRUE(code.contains(QStringLiteral("int rendered = 0; if( keepRawFix ) {")));
+    ASSERT_TRUE(code.endsWith(QStringLiteral("setPreviewMode(); return rendered != 0 && !pic.isNull(); }")));
 }
 
 // This row: the whole paste function, and that the copy it calls names neither the icon worker nor its queue function.
@@ -514,7 +546,8 @@ TEST(ThumbnailStaleResult, PasteCopiesTheFlagAndIsNoLanding)
 }
 
 // This row: the first statements of the job, that `result.gradedReceipt = ` is there once, and that the flag's setter is not named.
-TEST(ThumbnailStaleResult, JobHandsBackTheReceiptItWasGiven)
+// The job may fill in other fields of that copy, so the row speaks for the serial only.
+TEST(ThumbnailStaleResult, JobHandsBackTheSerialItWasGiven)
 {
     const QString code = codeBetween("platform/qt/SessionThumbnailLookAssistWorker.h",
         QStringLiteral("static Result runJob("), QStringLiteral("#endif"));

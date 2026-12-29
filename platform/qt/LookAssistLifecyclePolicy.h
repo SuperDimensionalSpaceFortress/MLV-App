@@ -1045,12 +1045,14 @@ inline bool keepThumbnailResult( const Receipt &made, Receipt &current )
         && made.lookThumbnailSerial() == current.lookThumbnailSerial();
 }
 
-/*! Which clips have a graded session icon, and which of them the session smoke counts as done. Both places that paint a graded icon
- *  say so. A dropped result counts its clip only when a graded icon is there already. No graded icon is painted over by a plain one. */
+/*! Which clips have a graded session icon, and which of them the session smoke counts as done. Both places that write a graded icon
+ *  say how it went. A write whose picture could not be made replaces the icon all the same, so it takes an older mark away.
+ *  A dropped result counts its clip only when a graded icon is there already. */
 class GradedThumbnailClips
 {
 public:
     void painted( quintptr clip ) { m_graded.insert( clip ); m_counted.insert( clip ); }
+    void notRendered( quintptr clip ) { m_graded.remove( clip ); m_counted.remove( clip ); }
     void dropped( quintptr clip ) { if( m_graded.contains( clip ) ) m_counted.insert( clip ); }
     bool counts( quintptr clip ) const { return m_counted.contains( clip ); }
     void countAgain( void ) { m_counted.clear(); }   // the default look changed: new jobs are queued, the old icons are still there

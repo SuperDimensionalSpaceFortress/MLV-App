@@ -26656,7 +26656,7 @@ bool MainWindow::addClipToExportQueue(int row, QString fileName)
 }
 
 //Handles preview pictures - make sure that right clip for row is loaded before!
-void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
+bool MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
 {
     //disable low level raw fixes for preview
     if( !keepRawFix && m_pMlvObject->llrawproc->fix_raw != 0 )
@@ -26693,6 +26693,7 @@ void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
     auto gren = m_pMlvObject->processing->gradient_enable;
     m_pMlvObject->processing->vignette_strength = 0;
     m_pMlvObject->processing->gradient_enable = 0;
+    int rendered = 0;   // stays 0 when memory runs out: m_pRawImage then still holds what it held before
     if( keepRawFix )
     {
         processingObject_t *thumbClone = processingCloneForAnalysis( m_pMlvObject->processing );
@@ -26701,19 +26702,19 @@ void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
             mlv_processed_thumbnail_settings_t thumbSettings;
             memset( &thumbSettings, 0, sizeof( thumbSettings ) );
             thumbSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
-            get_area_average_downscale_thumnail_with_processing(
+            rendered = get_area_average_downscale_thumnail_with_processing(
                 m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(),
                 thumbClone, &thumbSettings, m_pRawImage );
             processingFreeClone( thumbClone );
         }
         else
         {
-            get_area_average_downscale_thumnail( m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(), m_pRawImage );
+            rendered = get_area_average_downscale_thumnail( m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(), m_pRawImage );
         }
     }
     else
     {
-        get_area_average_downscale_thumnail( m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(), m_pRawImage );
+        rendered = get_area_average_downscale_thumnail( m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(), m_pRawImage );
     }
     m_pMlvObject->processing->vignette_strength = vstr;
     m_pMlvObject->processing->gradient_enable = gren;
@@ -26745,6 +26746,7 @@ void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
     if( ui->tableViewSession && ui->tableViewSession->viewport() ) ui->tableViewSession->viewport()->update();
 
     setPreviewMode();
+    return rendered != 0 && !pic.isNull();
 }
 
 void MainWindow::refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt )
@@ -26754,8 +26756,10 @@ void MainWindow::refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetRe
     ClipInformation *activeClip = GET_CLIP( SESSION_ACTIVE_CLIP_ROW );
     if( !activeClip || activeClip->getReceipt() != targetReceipt ) return;
     const int thumbFrame = m_lastLookAssistAnalysisFrame >= 0 ? m_lastLookAssistAnalysisFrame : 0;
-    previewPicture( SESSION_ACTIVE_CLIP_ROW, thumbFrame, true );
-    m_preGradedThumbnailClips.painted( reinterpret_cast<quintptr>( activeClip ) );
+    if( previewPicture( SESSION_ACTIVE_CLIP_ROW, thumbFrame, true ) )
+        m_preGradedThumbnailClips.painted( reinterpret_cast<quintptr>( activeClip ) );
+    else
+        m_preGradedThumbnailClips.notRendered( reinterpret_cast<quintptr>( activeClip ) );
 }
 
 void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
@@ -26802,7 +26806,10 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                     Qt::SmoothTransformation ) );
                 pic.setDevicePixelRatio( devicePixelRatio() );
                 m_pModel->setData( m_pModel->index( targetRow, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole );
-                m_preGradedThumbnailClips.painted( result.clipPtrKey );
+                if( pic.isNull() )
+                    m_preGradedThumbnailClips.notRendered( result.clipPtrKey );
+                else
+                    m_preGradedThumbnailClips.painted( result.clipPtrKey );
                 if( ui->listViewSession && ui->listViewSession->viewport() ) ui->listViewSession->viewport()->update();
                 if( ui->tableViewSession && ui->tableViewSession->viewport() ) ui->tableViewSession->viewport()->update();
             } );
