@@ -391,6 +391,7 @@ LATE_DETACH_RE = re.compile(r"\b(?:pthread_|thrd_)?detach\b")
 CALL_RE = re.compile(CALLEE_CLOSE + r"\(")
 LATE_DETACH_REASONS = ("qt-container", "worker-handoff", "watchdog", "macro-body")
 LATE_DETACH_ROWS = (   # file, receiver text on the line, count, reason
+    ("platform/qt/BatchWorkerPool.cpp", "owed.", 1, "qt-container"),   # a QVector, no thread
     ("platform/qt/MainWindow.cpp", "}).", 1, "worker-handoff"),   # own card LOOK-ASSIST-WORKER-DETACHED-START-1
     ("platform/qt/main.cpp", "} ).", 1, "watchdog"),   # Unix only, and its function never returns
 )
@@ -1065,7 +1066,8 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
                 [stale] = with_line("    } );")
                 self.assertIn("stale row", stale)
                 self.assertEqual(2, len(with_line("    } );", other)))   # another one in its place: new and stale
-                for layout in ("}).detach();", "} )/* c */.\\\n   detach /* c */ ( );"):
+                spaced = tokens(receiver)
+                for layout in (receiver.replace(" ", "") + "detach();", spaced.replace(" ", " /* c */ ") + "\\\n   detach /* c */ ( );"):
                     self.assertEqual([], with_line(layout), layout)
         for rel, code in (("src/batch/ReceiptApplier.cpp", "void f( std::thread & t ) { t.detach(); }"),
                           ("platform/qt/DetachedThread.h", "inline void f( std::thread * const volatile p ) { p->detach(); }"),   # sol r3 blocker 2
