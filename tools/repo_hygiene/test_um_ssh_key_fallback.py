@@ -2472,12 +2472,22 @@ $live = New-UmSshReceiptJob $f (Get-Bytes '2000-01-01T00:00:00.0000000Z' 'live')
 # Dispatched after the grace, before the caller has run its abandon: no file either, and it throws, so it is said.
 $spent = New-UmSshReceiptJob (Join-Path $Work 'r.json') (Get-Bytes '2000-01-01T00:00:00.0000000Z' 'spent') 400 0 0 100
 'S|' + $(try { [string]$spent.Write.Invoke() } catch { 'THROW' })
+# The grace is timed from where the caller read it, not from where the job was set up: time lost between counts.
+$sampled = [System.Diagnostics.Stopwatch]::StartNew()
+[System.Threading.Thread]::Sleep(300)
+$held = New-UmSshReceiptJob (Join-Path $Work 'r.json') (Get-Bytes '2000-01-01T00:00:00.0000000Z' 'held') 0 0 0 200 $sampled
+'P|' + $(try { [string]$held.Write.Invoke() } catch { 'THROW' })
+# In time at the start, spent while writing, before the claim: nothing is published.
+$slow = New-UmSshReceiptJob (Join-Path $Work 'r.json') (Get-Bytes '2000-01-01T00:00:00.0000000Z' 'slow') 0 2500 0 2000
+'W|' + $(try { [string]$slow.Write.Invoke() } catch { 'THROW' })
 """
         for label, shell in self._shells():
             with self.subTest(shell=label):
                 rows, work = self._job_rows(body, shell)
-                self.assertEqual(rows, ["L|0|2", "C|THROW", "S|THROW"])
+                self.assertEqual(rows, ["L|0|2", "C|THROW", "S|THROW", "P|THROW", "W|THROW"])
                 self.assertEqual(list(work.iterdir()), [])
+        self.assertIn("$since = [System.Diagnostics.Stopwatch]::StartNew()   # before the grace is read",
+                      UM_SSH.read_text(encoding="ascii"))
 
     def test_R14_only_one_time_stamp_shape_orders_receipts(self):
         """date, T, hours, minutes and seconds, none to seven digits after the point, Z: only that shape can keep an

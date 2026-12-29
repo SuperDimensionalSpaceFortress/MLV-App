@@ -381,15 +381,16 @@ function Get-UmSshNative {
     $script:umSshNative = $native
     return $native
 }
-function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelayMs, [int]$WriteDelayMs = 0, [int]$PlaceDelayMs = 0, [long]$MutexLeftMs = 0) {
+function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelayMs, [int]$WriteDelayMs = 0, [int]$PlaceDelayMs = 0, [long]$MutexLeftMs = 0, [System.Diagnostics.Stopwatch]$Since = $null) {
     # The receipt write as two compiled delegates sharing one state cell (0 pending, 1 claimed by the writer, 2 abandoned):
     #   Write   (worker): nothing when the state is already 2. Else create a new file beside the receipt, write the
     #                     bytes, take the receipt's mutex; then CompareExchange(state, 1, 0); only when that claim wins:
     #                     rename that file onto the receipt name in one step, unless a newer record is there. Returns the
     #                     final state; throws when the record was not put in place.
     #   Abandon (caller, at the end of the grace): CompareExchange(state, 2, 0); returns what it found.
-    # $MutexLeftMs is what is left of the caller's grace now: the wait for the mutex gets what is left of that when it
-    # blocks (the Grant expression), never less than 0, and 0 tries once.
+    # $MutexLeftMs is what was left of the caller's grace when $Since was started (now, when none is given): the wait
+    # for the mutex gets what is left of that when it blocks (the Grant expression), never less than 0, and 0 tries once.
+    # With a grace given, a spent one also stops the writer before it creates a file and again before it claims.
     # The receipt name is only ever changed by that one step, after the whole record is written: a failed write, or a
     # process that ends half way, leaves the older receipt (or none), never an empty or cut one.
     # The new file is this writer's alone:
@@ -419,7 +420,7 @@ function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelay
     # Seams: MLV_UM_SSH_TEST_STALL='receipt-open=<ms>' holds the worker before it creates the new file,
     # 'receipt-write=<ms>' between that and the write, and 'receipt-place=<ms>' inside the compare-and-rename step, as a
     # stalled share would.
-    $since = [System.Diagnostics.Stopwatch]::StartNew()
+    if (-not $Since) { $Since = [System.Diagnostics.Stopwatch]::StartNew() }
     $native = Get-UmSshNative
     $X = [System.Linq.Expressions.Expression]
     $sleepMethod = [System.Threading.Thread].GetMethod('Sleep', [Type[]]@([int]))
@@ -543,10 +544,13 @@ function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelay
         [System.Linq.Expressions.CatchBlock[]]@($X::Catch([System.Threading.AbandonedMutexException], $X::Constant($true))))
     # The claim is made with the mutex in hand: a caller that gave up during the wait is never followed by a write.
     $inPlace = $X::Block([void], [System.Linq.Expressions.Expression[]]$step.ToArray())
+    $late = $X::Throw($X::Constant([System.IO.IOException]::new('the grace was spent before the record was in place')))
+    $spent = if ($MutexLeftMs -gt 0) { $X::IfThen($X::Equal($wait, $X::Constant(0)), $late) } else { $X::Empty() }
     $publish = $X::Block([void], [System.Linq.Expressions.Expression[]]@(
         $X::Assign($owned, $take),
         $X::IfThen($X::Not($owned), $busy),
-        $X::TryFinally($X::IfThen($claim, $inPlace), $X::Call($mutex, [System.Threading.Mutex].GetMethod('ReleaseMutex', [Type[]]@())))))
+        $X::TryFinally($X::Block([void], [System.Linq.Expressions.Expression[]]@($spent, $X::IfThen($claim, $inPlace))),
+            $X::Call($mutex, [System.Threading.Mutex].GetMethod('ReleaseMutex', [Type[]]@())))))
 
     $written = [byte[]]::new(4)
     $fill = [System.Collections.Generic.List[System.Linq.Expressions.Expression]]::new()
@@ -579,8 +583,7 @@ function New-UmSshReceiptJob([string]$LocalPath, [byte[]]$Bytes, [int]$OpenDelay
     if ($OpenDelayMs -gt 0) { $steps.Add($X::Call($sleepMethod, [System.Linq.Expressions.Expression[]]@($X::Constant($OpenDelayMs)))) }
     # The first step on the worker: a caller that has already given up gets no file at all, and neither does one whose
     # grace is spent but has not run its abandon yet. That one throws, so a caller still waiting says it.
-    if ($MutexLeftMs -gt 0) { $steps.Add($X::IfThen($X::Equal($wait, $X::Constant(0)),
-        $X::Throw($X::Constant([System.IO.IOException]::new('the grace was spent before the writer started'))))) }
+    $steps.Add($spent)
     $given = $X::Call($casMethod, [System.Linq.Expressions.Expression[]]@($state, $X::Constant(0), $X::Constant(0)))
     $steps.Add($X::IfThen($X::NotEqual($given, $X::Constant(2)), $X::Block([void], [System.Linq.Expressions.Expression[]]$make.ToArray())))
     $steps.Add($state)
@@ -732,7 +735,8 @@ function Write-UmSshReceipt([string]$Path, [string]$Text) {
         $writeDelayMs = if ($stallMs.ContainsKey('receipt-write')) { $stallMs['receipt-write'] } else { 0 }
         # ASCII, as Set-Content -Encoding ascii (and WebClient with an ASCII encoding) wrote it.
         $placeDelayMs = if ($stallMs.ContainsKey('receipt-place')) { $stallMs['receipt-place'] } else { 0 }
-        $job = New-UmSshReceiptJob ([System.Uri]::new($uri, [System.UriKind]::Absolute).LocalPath) ([System.Text.Encoding]::ASCII.GetBytes($Text)) $openDelayMs $writeDelayMs $placeDelayMs ($deadline - $clock.ElapsedMilliseconds)
+        $since = [System.Diagnostics.Stopwatch]::StartNew()   # before the grace is read, so the writer never counts less
+        $job = New-UmSshReceiptJob ([System.Uri]::new($uri, [System.UriKind]::Absolute).LocalPath) ([System.Text.Encoding]::ASCII.GetBytes($Text)) $openDelayMs $writeDelayMs $placeDelayMs ($deadline - $clock.ElapsedMilliseconds) $since
         # No writer starts once the grace is spent (setting it up can take the rest of it).
         if (Test-UmSshExpired $deadline) { [Console]::Error.WriteLine((Format-UmSshOneLine $stalled)); return }
         $write = [System.Threading.Tasks.Task]::Run($job.Write)
