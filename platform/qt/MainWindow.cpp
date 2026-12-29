@@ -24871,6 +24871,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     {
         // A failed render must never reuse the previous measurement.
         *out = LookAssistStats();
+        if( analysisThrew() ) return false;   // the apply is over: no further render, and none stands in for the one that threw
         postRender = PostRender::Refused;
         QByteArray postProcessedThumbnail;
         postProcessedThumbnail.resize( colorWidth * colorHeight * 3 );
@@ -25741,7 +25742,6 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         {
             return;
         }
-        if( analysisThrew() ) return;
         // If all candidate frames failed only because AWB shifted white balance into a green/blue cast risk,
         // try keeping the selected Look flavor at safe as-shot white balance before falling back to Baseline.
         if( !recoveredFloor && automatedLookBudgetAvailable() && ( preset.temperatureDelta != 0 || preset.tintDelta != 0 )
@@ -33911,6 +33911,7 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
             if( candFrame == failedFrame ) continue;
             bool ok = false;
             const auto probeDeadline = automatedLookWorkDeadline();
+            const auto failedCallsBefore = m_lookAssistPump.failedCalls();
             if( !m_lookAssistPump.call( probeDeadline, [&]()
             {
                 if( std::chrono::steady_clock::now() >= probeDeadline ) return;
@@ -33928,7 +33929,15 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
                                                               threads,
                                                               reinterpret_cast<unsigned char *>( probeThumb.data() ) ) != 0;
                 }
-            } ) ) { clearLookAssistProgress(); return false; }
+            } ) )
+            {
+                clearLookAssistProgress();
+                if( m_lookAssistPump.failedCalls() == failedCallsBefore ) return false;
+                // The probe threw. True for every caller, the queued landings too: they put the baseline back before this call,
+                // and nothing may land on it as a grade.
+                if( receipt->lookAssistBaselineValid() ) look_assist_lifecycle::baselineCaptured( *receipt );
+                return true;
+            }
             if( !automatedLookBudgetAvailable() ) { clearLookAssistProgress(); return false; }
             if( !ok ) continue;
             const LookAssistStats s = analyzeLookAssistThumbnail(

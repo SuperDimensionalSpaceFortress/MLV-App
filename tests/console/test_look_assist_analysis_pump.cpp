@@ -1570,8 +1570,17 @@ TEST(LookAssistAnalysisPumpWiring, NoGradeLandsAfterAThrowInACallThatTheApplyGoe
     const int stopped = apply.indexOf( QStringLiteral( "&preset ); } if( analysisThrew() ) return;" ), solved );
     ASSERT_TRUE( solved > 0 && stopped > solved );
     ASSERT_TRUE( stopped < apply.indexOf( QStringLiteral( "if( wb.legacyBalance && !s_lookAssistMasterScenePass )" ) ) );
+    // The search answers true after a throw, and each of its callers, the two queued landings as well, returns on true.
+    const QString search = functionBody( mainWindowSource(), QStringLiteral( "bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame(" ) ).simplified();
+    const int asked = search.indexOf( QStringLiteral( "const auto failedCallsBefore = m_lookAssistPump.failedCalls(); if( !m_lookAssistPump.call(" ) );
+    const int threw = search.indexOf( QStringLiteral( "if( m_lookAssistPump.failedCalls() == failedCallsBefore ) return false;" ) );
+    ASSERT_TRUE( asked > 0 && threw > asked );
+    ASSERT_TRUE( search.mid( threw, 500 ).contains( QStringLiteral( "look_assist_lifecycle::baselineCaptured( *receipt ); return true; }" ) ) );
+    ASSERT_EQ( 3, static_cast<int>( apply.count( QStringLiteral( "tryRetryLookAssistOnBrighterProcessedFrame(" ) ) ) );
+    ASSERT_EQ( 2, static_cast<int>( apply.count( QStringLiteral(
+        "if( tryRetryLookAssistOnBrighterProcessedFrame( activeReceipt, r.analysisFrame ) ) { return; }" ) ) ) );
     ASSERT_EQ( 1, static_cast<int>( apply.count( QStringLiteral(
-        "tryRetryLookAssistOnBrighterProcessedFrame( receipt, analysisFrame ) ) { return; } if( analysisThrew() ) return;" ) ) ) );
+        "tryRetryLookAssistOnBrighterProcessedFrame( receipt, analysisFrame ) ) { return; }" ) ) ) );
 }
 
 // A post-look render that threw leaves no statistics, and with none the safety check can keep the look. So the throw is counted
@@ -1582,6 +1591,9 @@ TEST(LookAssistAnalysisPumpWiring, NoGradeLandsAfterAPostLookRenderThatThrew)
     const int measure = apply.indexOf( QStringLiteral( "auto measurePostLook = [&]" ) );
     const QString body = apply.mid( measure, apply.indexOf( QStringLiteral( "auto analyzePostAppliedLook = [&]" ), measure ) - measure );
     ASSERT_TRUE( body.contains( QStringLiteral( "processingFreeClone( postClone ); postRender = PostRender::Failed; m_lookAssistPump.noteFailedCall(); throw; }" ) ) );
+    // The walk, the raw candidates and the flavor ask for the next render without a look at the last one. After a throw there is none.
+    const int over = body.indexOf( QStringLiteral( "if( analysisThrew() ) return false;" ) );
+    ASSERT_TRUE( over > 0 && over < body.indexOf( QStringLiteral( "postRender = PostRender::Refused;" ) ) );
 
     ASSERT_EQ( 1, static_cast<int>( apply.count( QStringLiteral( "if( analysisThrew() ) return; bool recoveredFloor = false;" ) ) ) );
     const int guard = apply.indexOf( QStringLiteral(
