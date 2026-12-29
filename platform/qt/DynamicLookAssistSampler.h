@@ -42,6 +42,20 @@
 #include <mutex>
 #include <vector>
 
+namespace lookassist {
+
+// What the export's solver would have sampled its curve with, for the sampler that does it later.
+struct LookAssistCurveInputs
+{
+    ReceiptSettings receipt;   // the grade as the solver left it
+    int downscaleFactor = 0;
+    LookAssistKeyframe anchor;
+    LookAssistWhiteBalanceBounds wbBounds;
+    llrawprocObject_t raw{};   // of the solver's clip, for its settings only: what it points to is freed with that clip
+};
+
+} // namespace lookassist
+
 class DynamicLookAssistSampler
 {
 public:
@@ -222,7 +236,21 @@ public:
         std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
         // Private clips metered in parallel. Part of the job, so that a child process uses the player's count.
         int workerCount = qBound( 1, QThread::idealThreadCount() / 4, 4 );
+        // Each private clip starts as the export's solver leaves its own when it samples, not as the player shows the clip:
+        // see openConfiguredClip(). Set by useCurveInputs().
+        bool solverStart = false;
     };
+
+    // Makes the job sample the curve that the export's solver would sample inline.
+    static void useCurveInputs( Job &job, const lookassist::LookAssistCurveInputs &inputs )
+    {
+        job.solverStart = true;
+        job.receipt = inputs.receipt;
+        job.calibration = {};   // that solver matches the Dual ISO exposures by itself
+        job.downscaleFactor = inputs.downscaleFactor;
+        job.anchorKeyframe = inputs.anchor;
+        job.wbBounds = inputs.wbBounds;
+    }
 
     // Positive methods bypass automatic matching, so neither component
     // may still be asking the decoder to compute a value.
@@ -291,6 +319,15 @@ public:
             && screen.diso_pattern <= 0;
     }
 
+    // The same for a curve that the sampler takes from the solver's state. The sampler compares the external dark frame itself.
+    static bool curveInputsAreOnScreen( const lookassist::LookAssistCurveInputs &inputs, const llrawprocObject_t &live )
+    {
+        llrawprocObject_t measured = inputs.raw;
+        llrawprocObject_t screen = live;
+        if( measured.dark_frame == 1 && screen.dark_frame == 1 ) measured.dark_frame = screen.dark_frame = 0;
+        return measuredAsOnScreen( measured, screen );
+    }
+
     static bool installCalibration( mlvObject_t *clip, const llrawproc_runtime_state_t &state )
     {
         if( !clip || !clip->llrawproc || !llrpHQDualIso( clip ) || !llrpGetFixRawMode( clip ) ) return false;
@@ -316,6 +353,7 @@ public:
         int workersStarted = 0;
         int workersSampled = 0;
         bool allSamplesMeasured = false;
+        bool wholeCut = false;                              // allSamplesMeasured, whatever RAW state was on screen
         int openedSamplerClips = 0;                         // private clips this process opened; 0 when a child sampled
         QByteArray clipIndex;                               // clipIndex() of all those private clips; empty when they differ or lack a part of the grade
         bool sampledInChild = false;
@@ -642,6 +680,35 @@ private:
         std::chrono::steady_clock::time_point startedAt;
     };
 
+    // The rest of openConfiguredClip() for a job with solverStart. The export's solver samples before the sliders and the
+    // gradation curve of its grade are on the clip, so they are not pushed here: with them the curve is another one.
+    static mlvObject_t *startAsSolver( const Job &job, mlvObject_t *clip, int requestedDualIso, int requestedDark, bool *graded )
+    {
+        processingObject_t *proc = clip->processing;
+        ReceiptSettings receipt = job.receipt;
+        if( receipt.rawFixesEnabled()
+            && ( ( requestedDualIso >= 0 && llrpGetDualIsoMode( clip ) != requestedDualIso )
+                 || ( requestedDark > 0 && llrpGetDarkFrameMode( clip ) != requestedDark ) ) )
+        {
+            closeConfiguredClip( clip );
+            return nullptr;
+        }
+        // The solver corrects levels that nobody owns after it has applied the receipt. Applying that receipt again puts such
+        // levels back to the file's, so the solver's are set once more.
+        ReceiptApplier::applyRawLevelsToRuntime( &receipt, clip, proc, false );
+        // Automatic bad pixels: one map serves the whole clip, and the solver's comes from the anchor, its first frame. A frame
+        // that is sampled without a map searches its own.
+        if( receipt.rawFixesEnabled() && receipt.badPixels() == 1 )
+        {
+            std::vector<uint16_t> anchor( size_t( getMlvWidth( clip ) ) * size_t( getMlvHeight( clip ) ) );
+            getMlvRawFrameProcessedUint16Direct( clip, uint64_t( qMax( 0, job.anchorKeyframe.frameIndex ) ), anchor.data(), nullptr );
+        }
+        processingSetWhiteBalance( proc, job.anchorKeyframe.temperature,
+                                   receipt_grade::tint( job.anchorKeyframe.tint ) );
+        if( graded ) *graded = true;
+        return clip;
+    }
+
     // Each private clip owns separate RAW state. Cloning only the grade would
     // meter uncorrected Bayer rows on some workers and Dual ISO on others.
     // graded (optional): set to whether the whole grade is on the clip.
@@ -675,12 +742,15 @@ private:
         const int requestedEv = receipt.dualIsoEvCorrection();
         const int requestedBlackDelta = receipt.dualIsoBlackDelta();
         const int requestedDark = receipt.darkFrameEnabled();
-        ReceiptApplier::applyToMlv( &receipt, clip, proc, nullptr, ReceiptApplier::DualIsoSelection::LiveControls, cancelled );
+        ReceiptApplier::applyToMlv( &receipt, clip, proc, nullptr,
+                                    job.solverStart ? ReceiptApplier::DualIsoSelection::ImportedReceipt
+                                                    : ReceiptApplier::DualIsoSelection::LiveControls, cancelled );
         if( cancelled() )
         {
             closeConfiguredClip( clip );
             return nullptr;
         }
+        if( job.solverStart ) return startAsSolver( job, clip, requestedDualIso, requestedDark, graded );
         if( job.calibration.diso_auto_correction )
         {
             if( !installCalibration( clip, job.calibration ) )
@@ -979,6 +1049,7 @@ private:
         if( !task.onComplete ) return;
         // The one measured fact. The ready gate and the replay log of the player both read it: every scheduled
         // reading was rendered and metered, by a worker, with the RAW state that was on screen.
+        result.wholeCut = result.success && result.allSamplesMeasured && result.workersSampled > 0;
         result.allSamplesMeasured = result.success && result.allSamplesMeasured
             && result.workersSampled > 0 && task.job.rawStateMatches;
         result.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(

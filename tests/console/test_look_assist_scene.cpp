@@ -999,6 +999,75 @@ TEST(LookAssistScene, ManualDualIsoUsesExportDecisionBeforeGuiFrameScanAndRefine
     ASSERT_FALSE( branch.contains( QStringLiteral("setLookAssistBaseline") ) );
 }
 
+// Read only, because the window cannot be run here. An interactive apply leaves the curve to the background sampler and hands it the
+// inputs of the solve; an export in progress, or a clip of one frame, takes the curve with the grade.
+TEST(LookAssistScene, ManualDualIsoLeavesItsCurveToTheSamplerUnlessAnExportRuns)
+{
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
+    const int apply = gui.indexOf( QStringLiteral("void MainWindow::applyLookAssistToReceipt(") );
+    const int gate = gui.indexOf( QStringLiteral("if( useExportAnchor )"), apply );
+    const int scan = gui.indexOf( QStringLiteral("lookAssistShouldScanRepresentativeFrame( stats )"), apply );
+    ASSERT_TRUE( apply >= 0 && gate > apply && scan > gate );
+    const auto branch = gui.mid( gate, scan - gate );
+    int last = 0;
+    for( const char *step : {
+             "const bool deferCurve = !m_exportInProgress && totalFrames > 1;",
+             "analysisFrame, false, &decision, QString(), expired, "
+             "deferCurve ? ReceiptApplier::CurveSampling::Deferred : ReceiptApplier::CurveSampling::Inline );",
+             "if( solved ) measuredRaw = *video->llrawproc;",
+             "m_lookAssistApplyTiming.curveDeferred = decision.curveDeferred;",
+             "if( decision.curveDownscale > 0 ) entry.curveInputs = std::make_shared<const LookAssistCurveInputs>( LookAssistCurveInputs{ "
+             "grade, decision.curveDownscale, decision.curveAnchor, decision.bounds, measuredRaw } );",
+             "applyLookAssistEntry( receipt, requestedFrame, entry );" } )
+    {
+        const int at = branch.indexOf( QString::fromLatin1( step ) );
+        ASSERT_TRUE( at > last );
+        ASSERT_EQ( 1, branch.count( QString::fromLatin1( step ) ) );
+        last = at;
+    }
+    // No switch of the Dynamic setting stands in for the deferred curve, and the sampler is started in the one place that did it before.
+    ASSERT_FALSE( branch.contains( QStringLiteral("setLookAssistDynamic(") ) );
+    ASSERT_FALSE( branch.contains( QStringLiteral("startDynamicLookAssistSamplingForReceipt(") ) );
+    ASSERT_EQ( 1, gui.count( QStringLiteral(
+        "startDynamicLookAssistSamplingForReceipt( receipt, anchorFrame, m_lastLookAssistWbBounds, cached.curveInputs );") ) );
+    ASSERT_EQ( 1, gui.count( QStringLiteral("CurveSampling::Deferred") ) );
+    ASSERT_EQ( 1, gui.count( QStringLiteral("DynamicLookAssistSampler::useCurveInputs(") ) );
+}
+
+// A grade that is taken again from the cache starts its sampler with the inputs of its own solve, also after a curve landed for it.
+TEST(LookAssistScene, TheCacheKeepsTheCurveInputsOfAGrade)
+{
+    ReceiptSettings receipt;
+    const auto owner = std::make_shared<int>( 1 );
+    const auto *inputs = reinterpret_cast<const lookassist::LookAssistCurveInputs *>( owner.get() );   // never read
+    lookassist::LookAssistAnalysisCache cache;
+    lookassist::LookAssistAnalysisCacheEntry entry;
+    ASSERT_TRUE( !entry.curveInputs );
+    entry.key.receiptIdentity = &receipt;
+    entry.curveInputs = std::shared_ptr<const lookassist::LookAssistCurveInputs>( owner, inputs );
+    cache.insert( entry );
+    lookassist::LookAssistAnalysisCacheEntry hit;
+    ASSERT_TRUE( cache.lookup( entry.key, &hit ) );
+    ASSERT_TRUE( hit.curveInputs.get() == inputs );
+    ASSERT_TRUE( cache.updateKeyframes( &receipt, QStringLiteral("0:142:2740:60") ) );
+    hit = {};
+    ASSERT_TRUE( cache.lookup( entry.key, &hit ) );
+    ASSERT_TRUE( hit.curveInputs.get() == inputs );
+}
+
+TEST(LookAssistScene, TheApplyTimingAppendsTheFieldsOfThePrivateSolve)
+{
+    look_assist_pump::ApplyTiming timing;
+    ASSERT_TRUE( timing.logFields().endsWith( QStringLiteral(
+        " pump_ticks=0 route=inline private_open_ms=0.0 decision_ms=0.0 curve_deferred=0") ) );
+    timing.privateOpenMs = 1.5;
+    timing.decisionMs = 2.5;
+    timing.curveDeferred = true;
+    timing.worker = true;
+    ASSERT_TRUE( timing.logFields().endsWith( QStringLiteral(
+        " route=worker private_open_ms=1.5 decision_ms=2.5 curve_deferred=1") ) );
+}
+
 TEST(LookAssistScene, ManualDualIsoNeedsDaytimeAndPictureEvidence)
 {
     LookAssistStats raw;
@@ -3518,7 +3587,7 @@ TEST(LookAssistScene, BothConsumersApplyTheWindowLitCheckOnlyOnTheExposureBound)
     ASSERT_EQ( 1, applier.count( adopt ) );
     ASSERT_EQ( 1, applier.count( QStringLiteral("windowLit.applies") ) );
     const int hWb = applier.indexOf( QStringLiteral("const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(") );
-    const int hMaster = applier.indexOf( QStringLiteral("return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true, result, evidenceId, expired );"), hWb );
+    const int hMaster = applier.indexOf( QStringLiteral("return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true, result, evidenceId, expired, curveSampling );"), hWb );
     const int hCheck = applier.indexOf( QStringLiteral("resolveLookAssistWindowLitInterior("), hWb );
     const int hGate = applier.indexOf( QStringLiteral("const bool windowLitApplied = windowLit.applies && !masterScenePass;"), hCheck );
     const int hAdopt = applier.indexOf( adopt, hGate );
@@ -7431,7 +7500,7 @@ TEST(LookAssistScene, ACalibrationPreviewAtOrAfterTheLimitIsLeftToTheTimeout)
 
     // The handler decides on that one reading, before it closes the wait, and logs the same reading.
     const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
-    const int from = src.indexOf( QStringLiteral("auto onFrameReady = [this, receipt, anchorFrame, wbBounds, isCalibrationSettled,") );
+    const int from = src.indexOf( QStringLiteral("auto onFrameReady = [this, receipt, anchorFrame, wbBounds, curveInputs, isCalibrationSettled,") );
     const int to = src.indexOf( QStringLiteral("m_dynamicAutoCalibrationReadyConnection = connect("), from );
     ASSERT_TRUE( from > 0 && to > from );
     const QString handler = src.mid( from, to - from );
@@ -8103,7 +8172,7 @@ TEST(LookAssistScene, TheRestartAfterTheWaitForTheMatchKeepsTheDarkFrameOfItsReq
 {
     const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
     const int setUp = src.indexOf( QStringLiteral("constexpr int kAutoCalibrationWaitBoundMs = 5000;") );
-    const int from = src.indexOf( QStringLiteral("auto onFrameReady = [this, receipt, anchorFrame, wbBounds, isCalibrationSettled,"), setUp );
+    const int from = src.indexOf( QStringLiteral("auto onFrameReady = [this, receipt, anchorFrame, wbBounds, curveInputs, isCalibrationSettled,"), setUp );
     const int to = src.indexOf( QStringLiteral("m_dynamicAutoCalibrationReadyConnection = connect("), from );
     ASSERT_TRUE( setUp > 0 && from > setUp && to > from );
     ASSERT_TRUE( src.mid( setUp, from - setUp ).contains( QStringLiteral(
@@ -8123,7 +8192,7 @@ TEST(LookAssistScene, TheRestartAfterTheWaitForTheMatchKeepsTheDarkFrameOfItsReq
              "if( !isCalibrationSettled( liveCheck, cal, &pendingNow ) )",
              "look_assist_lifecycle::takeCalibrationPreview(",
              "{ const DynamicLookAssistSampler::RawRead::Use use( raw ); "
-             "startDynamicLookAssistSamplingForReceipt( receipt, anchorFrame, wbBounds ); }" } )
+             "startDynamicLookAssistSamplingForReceipt( receipt, anchorFrame, wbBounds, curveInputs ); }" } )
     {
         const int at = handler.indexOf( QString::fromLatin1( step ) );
         ASSERT_TRUE( at > last );
@@ -8149,7 +8218,7 @@ TEST(LookAssistScene, TheWaitForTheMatchAsksItsClockBeforeEachReadAndLooksAgainA
     }
     src = src.simplified();
     const int setUp = src.indexOf( QStringLiteral("constexpr int kAutoCalibrationWaitBoundMs = 5000;") );
-    const int from = src.indexOf( QStringLiteral("auto onFrameReady = [this, receipt, anchorFrame, wbBounds, isCalibrationSettled,"), setUp );
+    const int from = src.indexOf( QStringLiteral("auto onFrameReady = [this, receipt, anchorFrame, wbBounds, curveInputs, isCalibrationSettled,"), setUp );
     const int to = src.indexOf( QStringLiteral("m_dynamicAutoCalibrationReadyConnection = connect("), from );
     const int end = src.indexOf( QStringLiteral("const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );"), to );
     ASSERT_TRUE( setUp > 0 && from > setUp && to > from && end > to );
@@ -8208,7 +8277,7 @@ TEST(LookAssistScene, TheWaitForTheMatchAsksItsClockBeforeEachReadAndLooksAgainA
 TEST(LookAssistScene, TheWaitForTheMatchAsksItsClockAgainWhenAReadIsBack)
 {
     const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
-    const int from = src.indexOf( QStringLiteral("auto onFrameReady = [this, receipt, anchorFrame, wbBounds, isCalibrationSettled,") );
+    const int from = src.indexOf( QStringLiteral("auto onFrameReady = [this, receipt, anchorFrame, wbBounds, curveInputs, isCalibrationSettled,") );
     const int to = src.indexOf( QStringLiteral("m_dynamicAutoCalibrationReadyConnection = connect("), from );
     ASSERT_TRUE( from > 0 && to > from );
     const QString handler = src.mid( from, to - from );

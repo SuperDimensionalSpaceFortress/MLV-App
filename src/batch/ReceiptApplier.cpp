@@ -1658,7 +1658,8 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                                              uint32_t analysisFrame,
                                              bool masterScenePass, AnalysisResult *result,
                                              const QString &evidenceId,
-                                             const std::function<bool()> &expired)
+                                             const std::function<bool()> &expired,
+                                             CurveSampling curveSampling)
 {
     const AnalysisIoScope io( expired );
     if( result ) *result = AnalysisResult{};
@@ -2104,7 +2105,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         // it gives back the levels the receipt applied (r3, r2 adversary A6 on 40efaff7). Its own auto-fix reads only the
         // clip's original levels and the baseline it restores, so a pass that does not skip ends on the same levels.
         restoreHeadlessRawLevels( levelsBeforeAutoFix, receipt, mlvObject, processingObject );
-        return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true, result, evidenceId, expired );
+        return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true, result, evidenceId, expired, curveSampling );
     }
     // The window-lit check runs on copies (the GUI does the same; see there): by colour alone it only logs; it APPLIES
     // when the aperture-bounded exposure rules night out and a verified surface backs the balance. Never in master's pass.
@@ -2467,6 +2468,16 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
 
     if( !headlessSafetyFallback && receipt->lookAssistDynamic() )
     {
+        LookAssistKeyframe anchorKeyframe;
+        anchorKeyframe.frameIndex = frameIndex;
+        anchorKeyframe.exposure = receipt->exposure();
+        anchorKeyframe.temperature = finalTemperature;
+        anchorKeyframe.tint = finalTint;
+        if( result )
+        {
+            result->curveDownscale = colorDownscaleFactor;
+            result->curveAnchor = anchorKeyframe;
+        }
         LookAssistKeyframeCurve existingCurve;
         if( LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &existingCurve )
             && !existingCurve.isEmpty() )
@@ -2478,6 +2489,11 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                 .arg( static_cast<int>( existingCurve.keyframes.size() ) )
                 .arg( existingCurve.isDynamic() ? QStringLiteral("true") : QStringLiteral("false") ) );
         }
+        else if( curveSampling == CurveSampling::Deferred )
+        {
+            if( result ) result->curveDeferred = true;
+            BatchLogger::out( QStringLiteral( "[BATCH] LOOK_ASSIST dynamic_curve source=deferred\n" ) );
+        }
         else
         {
             const int cutIn0 = qBound( 0,
@@ -2488,11 +2504,6 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                                             ? ( totalFrames - 1 )
                                             : static_cast<int>( receipt->cutOut() - 1 ),
                                         totalFrames - 1 );
-            LookAssistKeyframe anchorKeyframe;
-            anchorKeyframe.frameIndex = frameIndex;
-            anchorKeyframe.exposure = receipt->exposure();
-            anchorKeyframe.temperature = finalTemperature;
-            anchorKeyframe.tint = finalTint;
             const LookAssistWhiteBalanceBounds wbBounds = lookAssistWhiteBalanceBounds( stats, scene );
             LookAssistKeyframeCurve dynamicCurve;
             bool measuredCut = false;
@@ -2643,6 +2654,9 @@ mlv_processed_thumbnail_settings_t ReceiptApplier::dynamicLookAssistMeterSetting
     return settings;
 }
 
+static std::atomic<int> s_dynamicCurveSamplingRuns{ 0 };
+int ReceiptApplier::dynamicCurveSamplingRuns() { return s_dynamicCurveSamplingRuns.load(); }
+
 bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                   const processingObject_t *baseProcessing,
                                                   int cutIn0,
@@ -2661,6 +2675,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                   bool *allSamplesMeasured,
                                                   ReceiptSettings *requestedReceipt)
 {
+    ++s_dynamicCurveSamplingRuns;
     const AnalysisIoScope io( isCancelled );
     if( allSamplesMeasured ) *allSamplesMeasured = false;
     if( workersStarted ) *workersStarted = 0;

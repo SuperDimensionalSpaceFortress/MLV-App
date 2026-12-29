@@ -136,12 +136,22 @@ public:
         bool dependsOnDynamic = false;   // LookAssistPreset::dependsOnDynamic of the grade
         // Valid only for a fresh, fully measured dynamic cut. Saved keys are not measurements.
         int measuredFirst = -1, measuredLast = -1, measuredAnchor = -1;
+        // What the dynamic curve of this grade is sampled with, beside bounds. curveDownscale is 0 when the grade gets none.
+        int curveDownscale = 0;
+        lookassist::LookAssistKeyframe curveAnchor;
+        bool curveDeferred = false;      // the caller asked for no sampled curve, and one is still to be sampled
     };
+    // Deferred: everything but the sampled dynamic curve, which the caller samples later (DynamicLookAssistSampler). A saved
+    // curve is kept either way.
+    enum class CurveSampling { Inline, Deferred };
     static bool applyHeadlessLookAssist(ReceiptSettings *receipt, mlvObject_t *video,
                                         processingObject_t *processing, uint32_t frame,
                                         bool masterScenePass, AnalysisResult *result,
                                         const QString &evidenceId = QString(),
-                                        const std::function<bool()> &expired = {});
+                                        const std::function<bool()> &expired = {},
+                                        CurveSampling curveSampling = CurveSampling::Inline);
+    // How often sampleDynamicLookAssistCurve() was called in this process.
+    static int dynamicCurveSamplingRuns();
 
     /* Pushes the grade applyHeadlessLookAssist wrote into the receipt (exposure, contrast, pivot, vibrance, shadows,
      * highlights and, when it is not the default, the gradation curve) into the processing object, mapped the way the

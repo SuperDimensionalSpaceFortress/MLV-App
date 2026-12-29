@@ -22130,7 +22130,7 @@ void MainWindow::applyLookAssistEntry( ReceiptSettings *receipt, int analysisFra
         else if( getMlvFrames( m_pMlvObject ) > 1 )
         {
             const int anchorFrame = cached.representativeFrame >= 0 ? cached.representativeFrame : analysisFrame;
-            startDynamicLookAssistSamplingForReceipt( receipt, anchorFrame, m_lastLookAssistWbBounds );
+            startDynamicLookAssistSamplingForReceipt( receipt, anchorFrame, m_lastLookAssistWbBounds, cached.curveInputs );
             dynamicSamplingStartedAsync = m_dynamicLookAssistSampler.isSamplingInFlight();
         }
     }
@@ -22586,8 +22586,12 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         if( !automatedLookBudgetAvailable() ) return;
         const auto deadline = automatedLookWorkDeadline();
         const auto expired = [deadline]() { return std::chrono::steady_clock::now() >= deadline; };
+        // The grade goes on screen as soon as it is decided. Its curve takes most of the time, so the background sampler takes
+        // it from the inputs of this solve. An export needs the curve with the grade.
+        const bool deferCurve = !m_exportInProgress && totalFrames > 1;
         if( !m_lookAssistPump.call( deadline, guardedLookAssistSolve( solved, [&]()
         {
+            std::optional<look_assist_pump::SegmentClock> segment( std::in_place, &m_lookAssistApplyTiming.privateOpenMs );
             const ReceiptApplier::AnalysisIoScope io( expired );
             std::unique_ptr<processingObject_t, void (*)(processingObject_t *)> processing(
                 initProcessingObject(), freeProcessingObject );
@@ -22611,18 +22615,20 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             ReceiptApplier::applyToMlv( &grade, video.get(), processing.get(), &policy,
                                         ReceiptApplier::DualIsoSelection::ImportedReceipt, expired );
             if( expired() || !ReceiptApplier::matchesDarkFrame( grade, video.get() ) || expired() ) return;
+            segment.emplace( &m_lookAssistApplyTiming.decisionMs );
             solved = ReceiptApplier::applyHeadlessLookAssist(
-                &grade, video.get(), processing.get(), analysisFrame, false, &decision, QString(), expired );
+                &grade, video.get(), processing.get(), analysisFrame, false, &decision, QString(), expired,
+                deferCurve ? ReceiptApplier::CurveSampling::Deferred : ReceiptApplier::CurveSampling::Inline );
+            segment.reset();
             if( expired() ) return;
             if( external && expectedDarkFrame != ReceiptApplier::loadedDarkFrameDigest( video.get() ) )
                 solved = false;
+            if( solved ) measuredRaw = *video->llrawproc;
             if( solved && decision.measuredAnchor >= 0 )
-            {
                 measuredStamp = visual_capture_source_difference::SourceWriteGuard::openStamp(
                     video->file, video->filenum );
-                measuredRaw = *video->llrawproc;
-            }
         } ) ) ) return;
+        m_lookAssistApplyTiming.curveDeferred = decision.curveDeferred;
         // Never substitute a different representative frame when calibration cannot be proved.
         if( external != privateLookNeedsExternalDarkFrame( m_pMlvObject ) ) return;
         if( external && ( !solved || expectedDarkFrame.isEmpty()
@@ -22643,6 +22649,9 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             entry.sceneName = decision.scene;
             entry.appliedFlavorName = grade.lookAssistFlavor();
             copyLookAssistControls( entry, &grade );
+            if( decision.curveDownscale > 0 )
+                entry.curveInputs = std::make_shared<const LookAssistCurveInputs>( LookAssistCurveInputs{
+                    grade, decision.curveDownscale, decision.curveAnchor, decision.bounds, measuredRaw } );
             // The private solve already measured the export grade. Sampling the
             // post-grade GUI a second time can flatten its white-balance curve.
             // Only this visit's fresh measurements can satisfy automated Play.
@@ -28199,7 +28208,8 @@ void MainWindow::noteDynamicLookSampleRefused()
 void MainWindow::startDynamicLookAssistSamplingForReceipt(
     ReceiptSettings *receipt,
     int anchorFrame,
-    const lookassist::LookAssistWhiteBalanceBounds &wbBounds )
+    const lookassist::LookAssistWhiteBalanceBounds &wbBounds,
+    const std::shared_ptr<const lookassist::LookAssistCurveInputs> &curveInputs )
 {
     if( export_receipt::isLookAssistDisabledByEnv() )
         return;
@@ -28338,7 +28348,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             }
         };
 
-        auto onFrameReady = [this, receipt, anchorFrame, wbBounds, isCalibrationSettled,
+        auto onFrameReady = [this, receipt, anchorFrame, wbBounds, curveInputs, isCalibrationSettled,
                              waitGen, expectedSamplerGen, expectedClipOpenGen,
                              manualEditSerialAtDefer, expectedAutoCorrection, darkFrameAtDefer, darkDigestAtDefer, darkSelectionAtDefer, lookAgain,
                              waited, waitDeadline, waitBoundMs, finished, previewsSeen, lastPending, cancelWait]()
@@ -28441,7 +28451,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                     .arg( QString::fromLatin1( DynamicLookAssistSampler::calibrationId( cal ) ) ) );
             {
                 const DynamicLookAssistSampler::RawRead::Use use( raw );
-                startDynamicLookAssistSamplingForReceipt( receipt, anchorFrame, wbBounds );
+                startDynamicLookAssistSamplingForReceipt( receipt, anchorFrame, wbBounds, curveInputs );
             }
             // No caller is left to answer the wait when this restart ended without a sample.
             if( !m_dynamicLookAssistSampler.isSamplingInFlight() && !isDynamicAutoCalibrationWaitActive() )
@@ -28577,6 +28587,25 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
           && m_clipOpenSourceStampGeneration == static_cast<quint64>( m_clipLifecycleBarrier.generation() ) )
         ? m_clipOpenSourceStamp
         : visual_capture_source_difference::SourceWriteGuard::openStamp( m_pMlvObject->file, m_pMlvObject->filenum );
+    const auto launchCalibration = job.calibration;
+    // A grade of the export's solver keeps the curve that this solver would have sampled, so the job takes its inputs. They are
+    // for the grade that is on the sliders. An automated start needs a curve of the RAW state on screen. When that is another
+    // one, or cannot be read now, the start measures with the inputs above, as it does on every other route.
+    bool solverCurve = curveInputs && curveInputs->anchor == job.anchorKeyframe;
+    if( solverCurve )
+    {
+        bool onScreen = false;
+        DynamicLookAssistSampler::RawRead::whileStill( m_pMlvObject, [&]( const llrawproc_runtime_state_t & ) {
+            onScreen = DynamicLookAssistSampler::curveInputsAreOnScreen( *curveInputs, *m_pMlvObject->llrawproc );
+        } );
+        onScreen = onScreen && job.rawStateMatches;
+        solverCurve = onScreen || !( currentLookTimer().isValid() || m_nextClipAdmission.pending() );
+        if( solverCurve )
+        {
+            DynamicLookAssistSampler::useCurveInputs( job, *curveInputs );
+            job.rawStateMatches = onScreen;
+        }
+    }
 
     // Bind smoke comparisons to the private worker snapshot. Hash the receipt
     // in memory so neither its contents nor external file paths enter the log.
@@ -28589,6 +28618,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     writer.writeAttribute( QStringLiteral("clip"), QString::number( static_cast<qulonglong>( m_pMlvObject->MLVI.fileGuid ) ) );
     writer.writeAttribute( QStringLiteral("frames"), QString::number( totalFrames ) );
     writer.writeAttribute( QStringLiteral("downscale"), QString::number( job.downscaleFactor ) );
+    if( job.solverStart ) writer.writeAttribute( QStringLiteral("start"), QStringLiteral("solver") );
     writer.writeAttribute( QStringLiteral("minTemp"), QString::number( job.wbBounds.minTemperature ) );
     writer.writeAttribute( QStringLiteral("maxTemp"), QString::number( job.wbBounds.maxTemperature ) );
     writer.writeAttribute( QStringLiteral("minTint"), QString::number( job.wbBounds.minTint ) );
@@ -28651,7 +28681,6 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     const auto sampledSourceStamp = job.expectedSourceStamp;
     const bool sampledRequireSourceIdentity = job.requireSourceIdentity;
     m_completedLookSample = {};
-    const auto launchCalibration = job.calibration;
     const auto launchDarkFrame = job.liveDarkFrame;
     // PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: the sampler works in a child process, so that its decoding is not in the process
     // that presents (DynamicLookAssistProcess.h). A clip the child cannot take, and any failure, is sampled here instead.
@@ -28667,7 +28696,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
         this,
         [this, launchExp, launchTemp, launchTint, cutIn0, cutOut0, sampledDeadline, sampledAnchor, sampledExcursion, sampledTarget,
          sampledTicket, savedCurve, totalFrames, sampledSourceStamp, sampledRequireSourceIdentity, requireDarkFrame, sampledDarkFrame,
-         launchGrade, launchCalibration, launchDarkFrame, inputsDigest]( const DynamicLookAssistSampler::Result &result )
+         launchGrade, launchCalibration, launchDarkFrame, inputsDigest, solverCurve]( const DynamicLookAssistSampler::Result &result )
         {
             logInteractionEvent( QStringLiteral("look_assist.dynamic.sampler"), result.recordFields() );
             const auto resumeIfWaiting = [this]( const void *identity )
@@ -28692,8 +28721,10 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 || ( !sampledSourceStamp.isEmpty() && currentStampMatchesClip && !m_clipOpenSourceStamp.isEmpty()
                      && sampledSourceStamp != m_clipOpenSourceStamp );
             const auto expired = [sampledDeadline]() { return std::chrono::steady_clock::now() >= sampledDeadline; };
+            // Constant light gives one key, which the export's solver keeps whatever RAW state is on screen.
+            const bool solverConstant = solverCurve && !preparing && result.wholeCut;
             if( result.cancelled || !result.success || sourceMismatch || expired()
-                || ( !result.allSamplesMeasured && ( preparing || !result.curve.isDynamic() ) )
+                || ( !result.allSamplesMeasured && ( preparing || !result.curve.isDynamic() ) && !solverConstant )
                 || ( result.allSamplesMeasured && !look_assist_lifecycle::measuredCurveFitsCut(
                          result.curve, cutIn0, cutOut0, sampledAnchor ) )
                 || !lookassist::lookAssistCurveWithinExcursion( result.curve, launchExp, sampledExcursion )

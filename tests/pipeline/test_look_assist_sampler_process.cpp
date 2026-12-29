@@ -10,6 +10,7 @@
 #include "../../platform/qt/DynamicLookAssistRequest.h"
 #include "../../platform/qt/DynamicLookAssistSampler.h"
 #include "../../platform/qt/DynamicLookAssistSource.h"
+#include "../../src/batch/RawLevelsValidator.h"
 #include "../../src/batch/ReceiptLoader.h"
 
 #include <QCoreApplication>
@@ -58,7 +59,9 @@ QByteArray sampleXml(ReceiptSettings receipt)
         + QByteArray::number(receipt.dualIso()) + "</dualIso><gradationCurve>" + receipt.gradationCurve().toLatin1()
         + "</gradationCurve><rawFixesEnabled>" + QByteArray::number(int(receipt.rawFixesEnabled()))
         + "</rawFixesEnabled><focusPixels>" + QByteArray::number(receipt.focusPixels())
-        + "</focusPixels><badPixels>" + QByteArray::number(receipt.badPixels()) + "</badPixels></receipt>";
+        + "</focusPixels><badPixels>" + QByteArray::number(receipt.badPixels()) + "</badPixels><rawBlack>"
+        + QByteArray::number(receipt.rawBlack()) + "</rawBlack><rawWhite>" + QByteArray::number(receipt.rawWhite())
+        + "</rawWhite><rawLevelsSource>" + QByteArray::number(receipt.rawLevelsSource()) + "</rawLevelsSource></receipt>";
 }
 
 QString tinyClip() { return QDir::cleanPath(repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"))); }
@@ -116,6 +119,48 @@ TEST(LookAssistSamplerProcess, RequestCarriesTheWholeJobAndNoPlayerState)
     ASSERT_EQ(-12, result.job.receipt.tint());
     ASSERT_EQ(1, result.job.receipt.chromaSmooth());
     ASSERT_TRUE(result.encode(parts, sampleXml) == bytes);
+}
+
+// LOOK-ASSIST-APPLY-79S-ON-MASTER-1 R3. The export's solver takes 3 or 4 for a picture whose RAW thumbnail is a flat floor.
+// A refused job is sampled inside the player, where it takes the decoder's time from the picture on screen.
+TEST(LookAssistSamplerProcess, RequestTakesEveryDownscaleOfTheSolverAndNoOther)
+{
+    const QByteArray parts(64, 'b');
+    auto packet = [&](int downscale) {
+        auto request = sampleRequest();
+        request.job.downscaleFactor = downscale;
+        return request.encode(parts, sampleXml);
+    };
+    for (int downscale : {3, 4, 6, 8, 10, 12})
+    {
+        const auto bytes = packet(downscale);
+        ASSERT_FALSE(bytes.isEmpty());
+        Request result;
+        ASSERT_TRUE(Request::decode(bytes, sampleRequest().job.clipPath, parts, sampleXml, result));
+        ASSERT_EQ(downscale, result.job.downscaleFactor);
+    }
+    for (int downscale : {-3, 0, 1, 2, 5, 7, 9, 11, 13, 24}) ASSERT_TRUE(packet(downscale).isEmpty());
+}
+
+// R2: whether a private clip starts as the solver's does is part of the job, so a child gets it too.
+TEST(LookAssistSamplerProcess, RequestCarriesTheStartOfTheSolver)
+{
+    const QByteArray parts(64, 'b');
+    for (bool solverStart : {false, true})
+    {
+        auto request = sampleRequest();
+        request.job.solverStart = solverStart;
+        const auto bytes = request.encode(parts, sampleXml);
+        Request result;
+        ASSERT_TRUE(Request::decode(bytes, request.job.clipPath, parts, sampleXml, result));
+        ASSERT_EQ(solverStart, result.job.solverStart);
+    }
+    // That solver matches the exposures by itself: a job with the match on screen as well is a mistake.
+    auto both = sampleRequest();
+    both.job.calibration = {-1, -1, -3.0, 7, 0, 0, 0};
+    ASSERT_FALSE(both.encode(parts, sampleXml).isEmpty());
+    both.job.solverStart = true;
+    ASSERT_TRUE(both.encode(parts, sampleXml).isEmpty());
 }
 
 TEST(LookAssistSamplerProcess, RequestRejectsStaleOrCorruptData)
@@ -932,6 +977,244 @@ TEST(LookAssistSamplerProcess, EveryWorkerCountGivesTheSameCurve)
     const Arm child = runArm(childJob, childFor(path));
     ASSERT_TRUE(child.result.sampledInChild);
     ASSERT_EQ(expected, child.result.curve.serialize().toStdString());
+}
+
+/* LOOK-ASSIST-APPLY-79S-ON-MASTER-1: on the manual Dual ISO route the player puts the grade of the export's solver on screen
+ * and leaves the curve to the background sampler. These tests run both on one clip, as the player does. */
+namespace {
+
+// A copy of a tracked clip as a manual lens records it, without an aperture, which is what sends it down that route. At 0.8
+// frames a second the solver's own schedule (a sample every 1.25 s) takes every frame, so a few frames give enough samples
+// for several workers.
+QString manualLensClip(const QTemporaryDir &dir, const QString &fixture)
+{
+    QFile source(fixture);
+    if (!source.open(QIODevice::ReadOnly)) return QString();
+    QByteArray bytes = source.readAll();
+    const auto put32 = [&](qsizetype at, quint32 value) { std::memcpy(bytes.data() + at, &value, 4); };
+    put32(44, 1000);   // mlv_file_hdr_t::sourceFpsNom, sourceFpsDenom
+    put32(48, 1250);
+    int lenses = 0;
+    for (qsizetype at = 0; at + 24 <= bytes.size();)
+    {
+        quint32 size = 0;
+        std::memcpy(&size, bytes.constData() + at + 4, 4);
+        if (size < 16) break;
+        if (bytes.mid(at, 4) == "LENS")
+        {
+            bytes[at + 20] = bytes[at + 21] = 0;   // mlv_lens_hdr_t::aperture
+            ++lenses;
+        }
+        at += size;
+    }
+    if (!lenses) return QString();
+    QFile copy(dir.filePath(clipName(QStringLiteral("manual"))));
+    return copy.open(QIODevice::WriteOnly) && copy.write(bytes) == bytes.size() ? QDir::cleanPath(copy.fileName()) : QString();
+}
+
+ReceiptSettings ungraded(int lastFrame)
+{
+    ReceiptSettings receipt;
+    receipt.setLookAssistEnabled(true);
+    receipt.setLookAssistDynamic(true);
+    receipt.setDualIso(DISO_20BIT);
+    receipt.setCutIn(1);
+    receipt.setCutOut(uint32_t(lastFrame + 1));
+    return receipt;
+}
+
+using CurveSampling = ReceiptApplier::CurveSampling;
+
+// The private solve of MainWindow::applyLookAssistToReceipt() and of a batch export.
+struct Solve
+{
+    PlayerClip open;
+    ReceiptSettings grade;
+    ReceiptApplier::AnalysisResult decision;
+    bool ok = false;
+    int samplingRuns = 0;
+
+    Solve(const QString &path, const ReceiptSettings &receipt, CurveSampling sampling) : open(path), grade(receipt)
+    {
+        ASSERT_TRUE(open.clip != nullptr);
+        const rawlevels::Policy policy = rawlevels::importPolicy(true);
+        ReceiptApplier::applyToMlv(&grade, open.clip, open.proc, &policy, ReceiptApplier::DualIsoSelection::ImportedReceipt);
+        ASSERT_TRUE(ReceiptApplier::useManualDualIsoAnchor(open.clip));
+        const int before = ReceiptApplier::dynamicCurveSamplingRuns();
+        ok = ReceiptApplier::applyHeadlessLookAssist(&grade, open.clip, open.proc, 0, false, &decision, QString(), {}, sampling);
+        samplingRuns = ReceiptApplier::dynamicCurveSamplingRuns() - before;
+    }
+
+    // The job that the player hands to its sampler for this grade.
+    Sampler::Job job(const QString &path, int lastFrame, int workers) const
+    {
+        Sampler::Job next = clipJob(path, lastFrame, workers);
+        next.config = LookAssistDynamicConfig();
+        LookAssistCurveInputs inputs{grade, decision.curveDownscale, decision.curveAnchor, decision.bounds, *open.clip->llrawproc};
+        Sampler::useCurveInputs(next, inputs);
+        return next;
+    }
+
+    // The curve of this solver's own clip in the state it is in now.
+    std::string curveOfThisClip(int lastFrame)
+    {
+        LookAssistKeyframeCurve curve;
+        ASSERT_TRUE(ReceiptApplier::sampleDynamicLookAssistCurve(
+            open.clip, open.proc, 0, lastFrame, decision.curveAnchor, decision.bounds, decision.curveDownscale, 1,
+            LookAssistDynamicConfig(), &curve, nullptr, nullptr, {}, nullptr, nullptr, nullptr, &grade));
+        return curve.serialize().toStdString();
+    }
+};
+
+// Everything the solver writes into a receipt but the sampled curve.
+std::string gradeFields(ReceiptSettings r)
+{
+    QStringList fields;
+    for (int value : {r.exposure(), r.contrast(), r.pivot(), r.temperature(), r.tint(), r.vibrance(), r.shadows(), r.highlights(),
+                      r.chromaSmooth(), r.rawBlack(), r.rawWhite(), int(r.rawLevelsSource()), r.dualIso(), r.dualIsoForced(),
+                      int(r.lookAssistBaselineValid()), r.lookAssistBaselineTemperature(), r.lookAssistBaselineTint()})
+        fields << QString::number(value);
+    fields << r.gradationCurve() << r.lookAssistBaselineGradationCurve();
+    return fields.join(QLatin1Char('|')).toStdString();
+}
+
+int guiDownscale(const mlvObject_t *clip)
+{
+    const int w = clip->RAWI.xRes, h = clip->RAWI.yRes;
+    return w > 4000 || h > 2500 ? 12 : w > 2800 || h > 1900 ? 10 : w > 1800 || h > 1200 ? 8 : 6;
+}
+
+const char bentCurve[] = "1e-5;1e-5;0.5;0.8;1;1;?1e-5;1e-5;0.5;0.3;1;1;?1e-5;1e-5;1;1;?1e-5;1e-5;0.5;0.7;1;1;";
+
+} // namespace
+
+// R1: the same grade, no curve, nothing sampled, and everything that the background job needs.
+TEST(LookAssistSamplerProcess, ADeferredSolveGivesTheSameGradeWithoutSamplingACurve)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const QTemporaryDir dir;
+    const QString path = manualLensClip(dir, tinyClip());
+    ASSERT_FALSE(path.isEmpty());
+    const int last = lastFrameOf(path);
+    ASSERT_TRUE(last >= 1);
+    Solve whole(path, ungraded(last), CurveSampling::Inline);
+    ASSERT_TRUE(whole.ok && !whole.decision.fallback);
+    ASSERT_EQ(1, whole.samplingRuns);
+    ASSERT_FALSE(whole.grade.lookAssistKeyframes().isEmpty());
+    ASSERT_FALSE(whole.decision.curveDeferred);
+
+    Solve deferred(path, ungraded(last), CurveSampling::Deferred);
+    ASSERT_TRUE(deferred.ok && !deferred.decision.fallback);
+    ASSERT_EQ(0, deferred.samplingRuns);
+    ASSERT_TRUE(deferred.grade.lookAssistKeyframes().isEmpty());
+    ASSERT_TRUE(deferred.grade.lookAssistDynamic());   // the switch itself stays on
+    ASSERT_TRUE(deferred.decision.curveDeferred);
+    ASSERT_EQ(-1, deferred.decision.measuredAnchor);   // no curve, so nothing was measured for Play
+    ASSERT_EQ(gradeFields(whole.grade), gradeFields(deferred.grade));
+    ASSERT_EQ(whole.decision.scene.toStdString(), deferred.decision.scene.toStdString());
+    const LookAssistKeyframe anchor{0, deferred.grade.exposure(), deferred.grade.temperature(), deferred.grade.tint()};
+    for (const Solve *solve : {&whole, &deferred})
+    {
+        ASSERT_TRUE(solve->decision.curveAnchor == anchor);
+        ASSERT_EQ(std::max(3, guiDownscale(solve->open.clip) / 3), solve->decision.curveDownscale);
+        ASSERT_TRUE(solve->decision.bounds.minTemperature == whole.decision.bounds.minTemperature
+                    && solve->decision.bounds.maxTemperature == whole.decision.bounds.maxTemperature
+                    && solve->decision.bounds.minTint == whole.decision.bounds.minTint
+                    && solve->decision.bounds.maxTint == whole.decision.bounds.maxTint);
+    }
+
+    // A saved curve is kept as it is, and no other is on its way.
+    ReceiptSettings saved = ungraded(last);
+    saved.setLookAssistKeyframes(QStringLiteral("0:40:5200:3;1:60:5400:4"));
+    Solve kept(path, saved, CurveSampling::Deferred);
+    ASSERT_TRUE(kept.ok && !kept.decision.curveDeferred);
+    ASSERT_EQ(0, kept.samplingRuns);
+    ASSERT_EQ(saved.lookAssistKeyframes().toStdString(), kept.grade.lookAssistKeyframes().toStdString());
+
+    // With Dynamic off there is no curve to defer.
+    ReceiptSettings still = ungraded(last);
+    still.setLookAssistDynamic(false);
+    Solve single(path, still, CurveSampling::Deferred);
+    ASSERT_TRUE(single.ok && !single.decision.curveDeferred);
+    ASSERT_EQ(0, single.decision.curveDownscale);
+}
+
+// R2: the curve of the background job is the one that the export's solver samples inline, byte for byte: with one private clip,
+// with several, and in the child process.
+TEST(LookAssistSamplerProcess, TheBackgroundCurveIsTheSolversInlineCurve)
+{
+    if (!QFile::exists(largeClip())) SKIP_TEST("the large clip fixture is not available");
+    const QTemporaryDir dir;
+    const QString path = manualLensClip(dir, largeClip());
+    ASSERT_FALSE(path.isEmpty());
+    constexpr int last = 6;
+    ReceiptSettings bent = ungraded(last);
+    bent.setGradationCurve(QString::fromLatin1(bentCurve));
+    bent.setBadPixels(1);   // one map for the clip, made from the solver's first frame
+    for (const ReceiptSettings &receipt : {ungraded(last), bent})
+    {
+        Solve whole(path, receipt, CurveSampling::Inline);
+        ASSERT_TRUE(whole.ok && !whole.decision.fallback);
+        const std::string expected = whole.grade.lookAssistKeyframes().toStdString();
+        std::printf("inline curve   : %s\n", expected.c_str());
+        LookAssistKeyframeCurve curve;
+        ASSERT_TRUE(LookAssistKeyframeCurve::parse(whole.grade.lookAssistKeyframes(), &curve) && curve.isDynamic());
+
+        Solve deferred(path, receipt, CurveSampling::Deferred);
+        ASSERT_TRUE(deferred.ok);
+        ASSERT_EQ(3, deferred.decision.curveDownscale);
+        const Arm one = runArm(deferred.job(path, last, 1), {});
+        std::printf("background, 1  : %s\n", one.result.curve.serialize().toStdString().c_str());
+        ASSERT_EQ(expected, one.result.curve.serialize().toStdString());
+        ASSERT_TRUE(one.result.allSamplesMeasured);
+        const Arm four = runArm(deferred.job(path, last, 4), {});
+        ASSERT_EQ(4, four.result.openedSamplerClips);
+        ASSERT_EQ(expected, four.result.curve.serialize().toStdString());
+        const Arm child = runArm(deferred.job(path, last, 4), childFor(path));
+        ASSERT_EQ(std::string("none"), child.result.fallback.toStdString());
+        ASSERT_TRUE(child.result.sampledInChild);
+        ASSERT_EQ(expected, child.result.curve.serialize().toStdString());
+    }
+}
+
+// The controls of R2: on this clip, cut and receipt each of the two differences does give another curve, so the equality above
+// would show it.
+TEST(LookAssistSamplerProcess, AnotherDownscaleOrAnEarlyGradationCurveGivesAnotherCurve)
+{
+    if (!QFile::exists(largeClip())) SKIP_TEST("the large clip fixture is not available");
+    const QTemporaryDir dir;
+    const QString path = manualLensClip(dir, largeClip());
+    ASSERT_FALSE(path.isEmpty());
+    constexpr int last = 6;
+    ReceiptSettings bent = ungraded(last);
+    bent.setGradationCurve(QString::fromLatin1(bentCurve));
+    Solve deferred(path, bent, CurveSampling::Deferred);
+    ASSERT_TRUE(deferred.ok && deferred.decision.curveDeferred);
+    const std::string expected = deferred.curveOfThisClip(last);
+    std::printf("solver's state      : %s\n", expected.c_str());
+    Sampler::Job job = deferred.job(path, last, 4);
+    ASSERT_EQ(expected, runArm(job, {}).result.curve.serialize().toStdString());
+
+    Sampler::Job coarse = job;
+    coarse.downscaleFactor = guiDownscale(deferred.open.clip);
+    ASSERT_TRUE(coarse.downscaleFactor != job.downscaleFactor);
+    const std::string coarseCurve = runArm(coarse, {}).result.curve.serialize().toStdString();
+    std::printf("the player's scale  : %s\n", coarseCurve.c_str());
+    ASSERT_TRUE(!coarseCurve.empty() && coarseCurve != expected);
+
+    Sampler::Job graded = job;
+    graded.solverStart = false;   // pushes the sliders and the gradation curve first, as for a grade on screen
+    const std::string gradedCurve = runArm(graded, {}).result.curve.serialize().toStdString();
+    std::printf("the grade pushed    : %s\n", gradedCurve.c_str());
+    ASSERT_TRUE(!gradedCurve.empty() && gradedCurve != expected);
+
+    // The gradation curve alone, on the solver's own clip.
+    ReceiptSettings curveOnly;
+    curveOnly.setGradationCurve(deferred.grade.gradationCurve());
+    ASSERT_TRUE(ReceiptApplier::applyLookAssistGradeToProcessing(&curveOnly, deferred.open.proc));
+    const std::string bentOnly = deferred.curveOfThisClip(last);
+    std::printf("gradation curve only: %s\n", bentOnly.c_str());
+    ASSERT_TRUE(bentOnly != expected);
 }
 
 // A finished sampler whose result still waits in the event queue is in flight for the player, but it no longer runs.

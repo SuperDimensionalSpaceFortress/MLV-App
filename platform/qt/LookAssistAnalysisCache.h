@@ -6,6 +6,7 @@
 #include <QList>
 #include <QString>
 #include <list>
+#include <memory>
 
 namespace lookassist {
 
@@ -73,6 +74,8 @@ struct LookAssistAnalysisCacheKey
     }
 };
 
+struct LookAssistCurveInputs;   // DynamicLookAssistSampler.h
+
 struct LookAssistAnalysisCacheEntry
 {
     LookAssistAnalysisCacheKey key;
@@ -99,6 +102,9 @@ struct LookAssistAnalysisCacheEntry
     QString gradationCurve;
     QString restoreCurve;
     QString keyframesSerialized;
+    // What the export's solver would have sampled the curve with; null when this grade is not one of that solver. It stays with
+    // the entry, so a sampling that was cancelled starts again from the same inputs.
+    std::shared_ptr<const LookAssistCurveInputs> curveInputs;
     LookAssistWhiteBalanceBounds wbBounds;
     int baseTemperature = 6000;
     int baseTint = 0;

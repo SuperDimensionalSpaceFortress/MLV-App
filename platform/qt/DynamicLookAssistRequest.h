@@ -67,7 +67,8 @@ struct DynamicLookAssistRequest
                << c.maxExposureExcursion << c.maxMiredExcursion << c.maxTintExcursion
                << linKind
                << cal.diso_pattern << cal.diso_auto_correction
-               << cal.diso_ev_correction << cal.diso_black_delta << deadlineNs(job.deadline);
+               << cal.diso_ev_correction << cal.diso_black_delta << deadlineNs(job.deadline)
+               << quint8(job.solverStart);
         if (stream.status() != QDataStream::Ok) return {};
         if (linKind == 2) body += job.liveLinearisation;
         body += nonce;
@@ -98,6 +99,7 @@ struct DynamicLookAssistRequest
         auto &c = j.config;
         quint32 format = 0;
         quint8 linKind = 0;
+        quint8 solverStart = 0;
         qint64 deadline = 0;
         stream >> format >> next.generation
                >> j.cutIn0 >> j.cutOut0 >> j.downscaleFactor >> j.workerCount
@@ -108,8 +110,9 @@ struct DynamicLookAssistRequest
                >> c.maxExposureExcursion >> c.maxMiredExcursion >> c.maxTintExcursion
                >> linKind
                >> j.calibration.diso_pattern >> j.calibration.diso_auto_correction
-               >> j.calibration.diso_ev_correction >> j.calibration.diso_black_delta >> deadline;
-        if (format != version || stream.status() != QDataStream::Ok || linKind > 2
+               >> j.calibration.diso_ev_correction >> j.calibration.diso_black_delta >> deadline >> solverStart;
+        j.solverStart = solverStart == 1;
+        if (format != version || stream.status() != QDataStream::Ok || linKind > 2 || solverStart > 1
             || !next.generation || (deadline != noDeadline && deadline < 1))
             return false;
         j.deadline = deadlineAt(deadline);
@@ -129,7 +132,7 @@ struct DynamicLookAssistRequest
     }
 
 private:
-    static constexpr quint32 version = 3;
+    static constexpr quint32 version = 4;
     static constexpr int digestBytes = 32;
 
     static bool hex(const QByteArray &value, int length)
@@ -155,7 +158,9 @@ private:
         return !job.clipPath.isEmpty() && !job.clipPath.contains(QChar::Null)
             && job.cutIn0 >= 0 && job.cutIn0 < job.cutOut0
             && job.workerCount >= 1 && job.workerCount <= 4
-            && (job.downscaleFactor == 6 || job.downscaleFactor == 8
+            // 3 and 4: what the export's solver takes for a picture whose RAW thumbnail is a flat floor.
+            && (job.downscaleFactor == 3 || job.downscaleFactor == 4
+                || job.downscaleFactor == 6 || job.downscaleFactor == 8
                 || job.downscaleFactor == 10 || job.downscaleFactor == 12)
             && a.frameIndex >= job.cutIn0 && a.frameIndex <= job.cutOut0
             && a.exposure >= lookassist::kLookAssistExposureMin
@@ -179,7 +184,7 @@ private:
                 ? (job.calibration.diso_pattern == 0
                    && job.calibration.diso_ev_correction == 0.0
                    && job.calibration.diso_black_delta == 0)
-                : DynamicLookAssistSampler::usableCalibration(job.calibration))
+                : !job.solverStart && DynamicLookAssistSampler::usableCalibration(job.calibration))
             && job.calibration.dng_bit_depth == 0
             && job.calibration.dng_black_level == 0
             && job.calibration.dng_white_level == 0;

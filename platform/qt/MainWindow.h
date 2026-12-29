@@ -1489,7 +1489,8 @@ private:
     void noteDynamicLookSampleRefused();
     void startDynamicLookAssistSamplingForReceipt( ReceiptSettings *receipt,
                                                    int anchorFrame,
-                                                   const lookassist::LookAssistWhiteBalanceBounds &wbBounds );
+                                                   const lookassist::LookAssistWhiteBalanceBounds &wbBounds,
+                                                   const std::shared_ptr<const lookassist::LookAssistCurveInputs> &curveInputs = {} );
     void applyDynamicLookAssistManualOffset( int dExp, int dTemp, int dTint );
     RenderFrameThread::DynamicLookOverride dynamicLookOverrideForFrame( int frameIndex );
     GpuPreviewProcessingConfig gpuPreviewProcessingConfigForDynamicOverride(
