@@ -1572,14 +1572,16 @@ TEST(StartupUpdateCheck, TheDayIsReadBeforeTheBodyOfTheAnswer)
 }
 
 // The user closes the update window when the answer has come and only its result still waits for its turn. The closed
-// window reports nothing, but its check has succeeded on the day of the answer, so it stands in for the startup check. An
-// answer that is no good, or has not come, leaves the startup check owed. The next check starts from nothing.
-TEST(StartupUpdateCheck, ACancelAfterTheAnswerKeepsItsSuccessAndItsDay)
+// window reports nothing. Without an update in the answer there was nothing to show: the check has succeeded on the day of
+// the answer and stands in for the startup check. An update that was found and never shown does not count, and nothing of
+// it is left: the startup check stays owed and finds it again. An answer that is no good, or has not come, leaves the
+// startup check owed too. An update that was shown before the window closes counts. The next check starts from nothing.
+TEST(StartupUpdateCheck, ACancelAfterTheAnswerCountsOnlyWhenNoFoundUpdateStaysUnseen)
 {
-    enum class Answer { None, UpToDate, Update, Unusable, Failed };
+    enum class Answer { None, UpToDate, OnlyOlder, Update, Unusable, Failed, ShownUpdate };
     const QDate day(2026, 12, 29);
     int faults = 0;
-    for (const Answer answer : {Answer::None, Answer::UpToDate, Answer::Update, Answer::Unusable, Answer::Failed}) {
+    for (const Answer answer : {Answer::None, Answer::UpToDate, Answer::OnlyOlder, Answer::Update, Answer::Unusable, Answer::Failed, Answer::ShownUpdate}) {
         for (const int daysBetween : {0, 1}) {
             UpdaterFakeNetworkManager nam;
             Updater updater(nullptr, QUrl(QStringLiteral("https://example.invalid/releases")), QStringLiteral("QTv1.16"), &nam);
@@ -1592,25 +1594,33 @@ TEST(StartupUpdateCheck, ACancelAfterTheAnswerKeepsItsSuccessAndItsDay)
             startup.dialogOpened();
             updater.checkForUpdatesAsync();
             if (answer == Answer::UpToDate) nam.replies.last()->end(true, "[]");
-            if (answer == Answer::Update) nam.replies.last()->end(true, releaseList(QStringLiteral("QTv1.17")));
+            if (answer == Answer::OnlyOlder) nam.replies.last()->end(true, releaseList(QStringLiteral("QTv1.15")));
+            if (answer == Answer::Update || answer == Answer::ShownUpdate) nam.replies.last()->end(true, releaseList(QStringLiteral("QTv1.17")));
             if (answer == Answer::Unusable) nam.replies.last()->end(true, "{}");
             if (answer == Answer::Failed) nam.replies.last()->end(false, QByteArray());
             today = day.addDays(daysBetween);
+            const bool shown = answer == Answer::ShownUpdate;
+            if (shown) nextTurn();
             updater.cancel();
             updater.cancel();
             const bool standsIn = startup.dialogClosed(updater.checkSucceeded());
             nextTurn();
-            const bool usable = answer == Answer::UpToDate || answer == Answer::Update;
-            const bool kept = standsIn == usable && startup.owed() == !usable && updater.checkSucceeded() == usable
-                           && updater.answeredOn() == (usable ? day : QDate()) && !updater.isChecking() && reports == 0;
+            const bool counts = answer == Answer::UpToDate || answer == Answer::OnlyOlder || shown;
+            const QDate countedFor = updater.answeredOn();
+            const size_t offered = updater.getUpdateChangelog().size();
+            const bool address = !updater.getDownloadUrl().isEmpty();
+            const bool kept = standsIn == counts && startup.owed() == !counts && updater.checkSucceeded() == counts
+                           && countedFor == (counts ? day : QDate()) && offered == (shown ? 1u : 0u) && address == shown
+                           && !updater.isChecking() && reports == (shown ? 1 : 0);
 
             updater.checkForUpdatesAsync();
             const bool fresh = !updater.checkSucceeded() && !updater.answeredOn().isValid() && updater.getUpdateChangelog().empty();
             nam.replies.last()->finishNow(false, QByteArray());
-            if (kept && fresh && !updater.checkSucceeded() && reports == 1) continue;
+            if (kept && fresh && !updater.checkSucceeded() && reports == (shown ? 2 : 1)) continue;
             ++faults;
             std::cout << "[cancel-after-answer] answer=" << static_cast<int>(answer) << " days between=" << daysBetween << " stands in=" << standsIn
-                      << " day=" << updater.answeredOn().toString(Qt::ISODate).toStdString() << " reports=" << reports << " next is fresh=" << fresh << "\n";
+                      << " day=" << countedFor.toString(Qt::ISODate).toStdString() << " updates left=" << offered << " address left=" << address
+                      << " reports=" << reports << " next is fresh=" << fresh << "\n";
         }
     }
     ASSERT_EQ(faults, 0);
