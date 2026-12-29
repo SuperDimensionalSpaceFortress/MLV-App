@@ -410,32 +410,34 @@ TEST(ThumbnailStaleResult, PasteOntoAnUngradedInactiveClipRetiresThenQueues)
         "enqueueSessionThumbnailLookAssist( GET_CLIP( row ) ); } ")));
 }
 
-TEST(ThumbnailStaleResult, StretchFactorOfAReceiptNeverGivesAnUnusableIconSide)
+TEST(ThumbnailStaleResult, StretchFactorsOfAReceiptAlwaysGiveAnIconThatCanBeShown)
 {
-    using look_assist_lifecycle::iconSide;
-    ASSERT_EQ(320, iconSide(320, 1e100));
-    ASSERT_EQ(180, iconSide(180, std::numeric_limits<double>::infinity()));
-    ASSERT_EQ(320, iconSide(320, std::numeric_limits<double>::quiet_NaN()));
-    ASSERT_EQ(320, iconSide(320, -1e100));
-    ASSERT_EQ(320, iconSide(320, 1e6));
-    // Every factor that the stretch controls offer gives the side it gave before.
-    for (const double factor : {1.0, 1.25, 1.3333, 1.5, 1.6667, 1.75, 1.8, 2.0, 3.0, 0.3333})
-        for (const int side : {1, 180, 320, 1137})
-        {
-            const int before = qMax(1, qRound(side * factor));
-            ASSERT_EQ(before, iconSide(side, factor));
-        }
+    using look_assist_lifecycle::stretchedIconSize;
+    const QSize plain(320, 180);
+    ASSERT_TRUE(stretchedIconSize(320, 180, 1e100, 1.0) == plain);
+    ASSERT_TRUE(stretchedIconSize(320, 180, 1.0, std::numeric_limits<double>::infinity()) == plain);
+    ASSERT_TRUE(stretchedIconSize(320, 180, std::numeric_limits<double>::quiet_NaN(), 1.0) == plain);
+    ASSERT_TRUE(stretchedIconSize(320, 180, -1e100, 1.0) == plain);
+    ASSERT_TRUE(stretchedIconSize(320, 180, 0.000001, 0.000001) == plain);
+    // One factor that cannot be used takes the other one with it: the picture keeps its shape.
+    ASSERT_TRUE(stretchedIconSize(320, 180, 1e6, 3.0) == plain);
+    // Everything else gives the size it gave before, also a large one.
+    ASSERT_TRUE(stretchedIconSize(320, 180, 13.0, 13.0) == QSize(4160, 2340));
+    ASSERT_TRUE(stretchedIconSize(274, 1366, 1.0, 3.0) == QSize(274, 4098));
+    for (const double h : {1.0, 1.25, 1.3333, 1.5, 1.6667, 1.75, 1.8, 2.0})
+        for (const double v : {1.0, 1.6667, 3.0, 0.3333})
+            for (const int side : {2, 180, 1137})
+                ASSERT_TRUE(stretchedIconSize(320, side, h, v) == QSize(qRound(320 * h), qRound(side * v)));
 
     // Both places that stretch a session icon use it.
     const QString code = codeBetween("platform/qt/MainWindow.cpp",
         QStringLiteral("void MainWindow::previewPicture("),
         QStringLiteral("void MainWindow::setPreviewMode( void )"));
     ASSERT_TRUE(code.contains(QStringLiteral(
-        "img.scaled( look_assist_lifecycle::iconSide( width, hStretch ), "
-        "look_assist_lifecycle::iconSide( height, vStretch ),")));
+        "img.scaled( look_assist_lifecycle::stretchedIconSize( width, height, hStretch, vStretch ),")));
     ASSERT_TRUE(code.contains(QStringLiteral(
-        "result.thumbnailImage.scaled( look_assist_lifecycle::iconSide( result.thumbnailImage.width(), hStretch ), "
-        "look_assist_lifecycle::iconSide( result.thumbnailImage.height(), vStretch ),")));
+        "result.thumbnailImage.scaled( look_assist_lifecycle::stretchedIconSize( "
+        "result.thumbnailImage.width(), result.thumbnailImage.height(), hStretch, vStretch ),")));
     ASSERT_EQ(2, code.count(QStringLiteral(".scaled(")));
 }
 
