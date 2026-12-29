@@ -1,6 +1,7 @@
 #include "../common/minitest.h"
 #include "../../platform/qt/ModalPromptHold.h"
 #include "../../platform/qt/PromptGates.h"
+#include "../../platform/qt/SyncDownloadWaiter.h"
 #include "../../platform/qt/Updater/StartupUpdateCheck.h"
 #include "../../platform/qt/Updater/Updater.h"
 
@@ -8,12 +9,19 @@
 #include <QCoreApplication>
 #include <QDate>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
+#include <QHostAddress>
 #include <QNetworkAccessManager>
+#include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPointer>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QTimer>
 #include <QUrl>
 #include <QVector>
@@ -38,6 +46,9 @@ private:
     QString m_previous;
 };
 
+// A result leaves DownloadManager on the next turn of the event loop. This runs what is due there, and deletes nothing.
+void nextTurn() { QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall); }
+
 class UpdaterFakeReply : public QNetworkReply
 {
     Q_OBJECT
@@ -57,7 +68,7 @@ public:
             return;
         }
         m_aborted = true;
-        finishNow(false, QByteArray());
+        end(false, QByteArray());
     }
 
     // A part of the answer comes in. The length is named only when it is given.
@@ -73,8 +84,15 @@ public:
         emit readyRead();
     }
 
-    // Ends the answer with what is still missing of it. Qt gives no error for some statuses that are no success.
+    // Ends the answer, and lets the event loop turn once.
     void finishNow(bool ok, const QByteArray &rest, int status = 200)
+    {
+        end(ok, rest, status);
+        nextTurn();
+    }
+
+    // Ends the answer with what is still missing of it. Qt gives no error for some statuses that are no success.
+    void end(bool ok, const QByteArray &rest, int status = 200)
     {
         if (m_finished) {
             return;
@@ -716,8 +734,10 @@ struct VirtualTime {
         most = qMax(most, static_cast<int>(timers.size()));
     }
     // Runs the timers that are due up to then, and stands at that time. A timer due just then can be left for later.
+    // A result is out before the time moves on.
     void moveTo(qint64 then, bool alsoDueThen = true)
     {
+        nextTurn();
         while (!timers.empty()) {
             const auto next = std::min_element(timers.begin(), timers.end(), [](const Timer &a, const Timer &b) { return a.due < b.due; });
             if (next->due > then || (next->due == then && !alsoDueThen)) break;
@@ -726,6 +746,7 @@ struct VirtualTime {
             now = timer.due;
             ++fired;
             timer.wake();
+            nextTurn();
         }
         now = then;
     }
@@ -1046,6 +1067,7 @@ TEST(UpdaterAsync, ACheckAfterAFailedOneHasItsOwnResultAndItsOwnLimit)
             else if (failure == Failure::LateHeader) old.headerArrives();
             else if (failure == Failure::LateRedirect) old.followRedirect(QUrl(QStringLiteral("https://example.invalid/moved")));
             else if (failure == Failure::LateAnswer) old.finishNow(true, "[]");
+            nextTurn();
             ASSERT_TRUE(results == std::vector<bool>({false}));
 
             const qint64 again = time.now;
@@ -1179,6 +1201,184 @@ TEST(UpdaterAsync, AnAnswerThatComesInTheFrameLoopOfAnExportIsShownAfterTheExpor
         pumpUntil(500, [&]() { return !shownAtFrame.isEmpty(); });
         pumpUntil(20, []() { return false; });
         ASSERT_TRUE(shownAtFrame == QList<int>({last}));
+    }
+}
+
+namespace {
+
+// STARTUP-UPDATE-CHECK-CRASH-1: a web server on this computer that gives every request the same answer.
+void answerEveryRequest(QTcpServer &server, const QByteArray &body)
+{
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&server, body]() {
+        while (QTcpSocket *socket = server.nextPendingConnection()) {
+            QObject::connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+            QObject::connect(socket, &QTcpSocket::readyRead, socket, [socket, body]() {
+                if (!socket->peek(65536).endsWith("\r\n\r\n")) return;
+                socket->readAll();
+                socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body);
+                socket->disconnectFromHost();
+            });
+        }
+    });
+}
+
+// Qt reads the reply once more after the last receiver of QNetworkAccessManager::finished has returned. A deletion that the
+// event loop does before that is counted here and not done, so that a fault is a failed row and not a crash.
+class DeletionWatch : public QObject
+{
+public:
+    bool qtHasLeftItsSignal = false;
+    int tooEarly = 0;
+    bool eventFilter(QObject *, QEvent *event) override
+    {
+        if (event->type() != QEvent::DeferredDelete || qtHasLeftItsSignal) return false;
+        ++tooEarly;
+        return true;
+    }
+};
+
+// As FocusPixelMapManager gets the list of the maps: in an event loop of its own.
+bool getMapList(const QUrl &url)
+{
+    DownloadManager maps;
+    maps.findChild<QNetworkAccessManager *>()->setProxy(QNetworkProxy::NoProxy);
+    SyncDownloadWaiter waiter;
+    const SyncDownloadWaiter::Result result = waiter.wait(
+        &maps,
+        [&maps](std::function<void()> notify) { return QObject::connect(&maps, &DownloadManager::downloadsFinished, [notify](bool) { notify(); }); },
+        [&maps, url]() { maps.doDownload(url); },
+        [&maps]() { return maps.isDownloadReady(); },
+        [&maps]() { maps.abortDownloads(); },
+        5000);
+    return result.finished && maps.downloadSuccess();
+}
+
+} // namespace
+
+// The startup check with Qt's own network code and MainWindow's receiver: it gives the checker away for deletion and then
+// opens the update window or asks for the pixel maps, each in an event loop of its own. The answer comes while the app
+// still pumps events in its start, before its event loop runs, or in that loop. Before it runs, a loop in the receiver does
+// the deletions that were asked for outside of it.
+TEST(UpdaterAsync, QtHasLeftItsFinishedSignalBeforeTheResultOfACheckArrives)
+{
+    int faults = 0;
+    for (const bool inTheStart : {true, false}) {
+        for (const bool available : {false, true}) {
+            QTemporaryDir dir;
+            ASSERT_TRUE(dir.isValid());
+            ScopedUpdaterCurrentDir cwd(dir.path());
+            QTcpServer server;
+            ASSERT_TRUE(server.listen(QHostAddress::LocalHost));
+            answerEveryRequest(server, available ? releaseList(QStringLiteral("QTv1.17")) : QByteArray("[]"));
+            const QString address = QStringLiteral("http://127.0.0.1:%1/").arg(server.serverPort());
+
+            DeletionWatch watch;
+            QPointer<Updater> checker = new Updater(nullptr, QUrl(address + QStringLiteral("releases")), QStringLiteral("QTv1.16"));
+            checker->findChild<QNetworkAccessManager *>()->setProxy(QNetworkProxy::NoProxy);
+            UpdaterSignalResult res;
+            bool insideQtsSignal = false, mapList = false, done = false;
+            QObject::connect(checker.data(), &Updater::checkFinished, &watch, [&](bool isAvailable, bool success) {
+                ++res.count;
+                res.lastAvailable = isAvailable;
+                res.lastSuccess = success;
+                insideQtsSignal = !watch.qtHasLeftItsSignal;
+                checker->deleteLater();
+                if (isAvailable) {
+                    QEventLoop dialog;
+                    QTimer::singleShot(20, &dialog, &QEventLoop::quit);
+                    dialog.exec();
+                } else {
+                    mapList = getMapList(QUrl(address + QStringLiteral("pixel_maps")));
+                }
+                done = true;
+            });
+            checker->checkForUpdatesAsync();
+            const QPointer<QNetworkReply> reply = checker->findChild<QNetworkReply *>();
+            ASSERT_FALSE(reply.isNull());
+            // Qt's manager listens to the reply since before this, so this comes after everything the manager does.
+            QObject::connect(reply.data(), &QNetworkReply::finished, &watch, [&]() { watch.qtHasLeftItsSignal = true; });
+            reply->installEventFilter(&watch);
+            checker->installEventFilter(&watch);
+
+            const auto over = [&]() { return done && watch.qtHasLeftItsSignal && (watch.tooEarly > 0 || (reply.isNull() && checker.isNull())); };
+            QElapsedTimer clock;
+            clock.start();
+            if (inTheStart) {
+                while (!over() && clock.elapsed() < 10000) {
+                    QCoreApplication::processEvents();
+                    QThread::msleep(1);
+                }
+            } else {
+                pumpUntil(10000, over);
+            }
+            const bool gone = reply.isNull() && checker.isNull();
+            delete checker.data();
+
+            const bool good = res.count == 1 && res.lastSuccess && res.lastAvailable == available && mapList == !available
+                           && !insideQtsSignal && watch.tooEarly == 0 && gone;
+            std::cout << "[finished-signal] in the start=" << inTheStart << " available=" << available << " results=" << res.count
+                      << " inside Qt's signal=" << insideQtsSignal << " deletions inside it=" << watch.tooEarly << " gone after=" << gone << "\n";
+            if (!good) ++faults;
+        }
+    }
+    ASSERT_EQ(faults, 0);
+}
+
+// The answer has come and its result waits for the next turn. Whoever goes away meanwhile gets nothing, and what is left
+// goes on.
+TEST(UpdaterAsync, ACheckerOrAReceiverThatGoesAwayBeforeTheResultArrivesGetsNone)
+{
+    enum class Gone { Nobody, Checker, Receiver, Network };
+    for (const Gone gone : {Gone::Nobody, Gone::Checker, Gone::Receiver, Gone::Network}) {
+        for (const bool ok : {true, false}) {
+            auto *nam = new UpdaterFakeNetworkManager;
+            auto *updater = new Updater(nullptr, QUrl(QStringLiteral("https://example.invalid/releases")), QStringLiteral("QTv1.16"), nam);
+            auto *receiver = new QObject;
+            std::vector<bool> results;
+            QObject::connect(updater, &Updater::checkFinished, receiver, [&](bool, bool success) { results.push_back(success); });
+            updater->checkForUpdatesAsync();
+            nam->replies.last()->end(ok, "[]");
+            ASSERT_TRUE(results.empty());
+            ASSERT_TRUE(updater->isChecking());
+
+            if (gone == Gone::Checker) { delete updater; updater = nullptr; }
+            if (gone == Gone::Receiver) { delete receiver; receiver = nullptr; }
+            if (gone == Gone::Network) { delete nam; nam = nullptr; }
+            nextTurn();
+            pumpUntil(5, []() { return false; });
+            const bool heard = gone == Gone::Nobody || gone == Gone::Network;
+            ASSERT_TRUE(results == (heard ? std::vector<bool>({ok}) : std::vector<bool>()));
+            delete updater;
+            delete receiver;
+            delete nam;
+        }
+    }
+}
+
+// The user opens the update window, or starts a new check, while the result of an answered check waits. That result is
+// dropped, and the next check has its own.
+TEST(UpdaterAsync, ACancelDropsAResultThatWaitsForItsTurn)
+{
+    for (const bool ok : {true, false}) {
+        for (const bool byANewCheck : {false, true}) {
+            UpdaterFakeNetworkManager nam;
+            Updater updater(nullptr, QUrl(QStringLiteral("https://example.invalid/releases")), QStringLiteral("QTv1.16"), &nam);
+            std::vector<bool> results;
+            QObject::connect(&updater, &Updater::checkFinished, &updater, [&](bool, bool success) { results.push_back(success); });
+            updater.checkForUpdatesAsync();
+            nam.replies.last()->end(ok, "[]");
+            if (!byANewCheck) {
+                updater.cancel();
+                nextTurn();
+                ASSERT_TRUE(results.empty());
+            }
+            updater.checkForUpdatesAsync();
+            nextTurn();
+            ASSERT_TRUE(results.empty());
+            ASSERT_TRUE(updater.isChecking());
+            nam.replies.last()->finishNow(!ok, "[]");
+            ASSERT_TRUE(results == std::vector<bool>({!ok}));
+        }
     }
 }
 

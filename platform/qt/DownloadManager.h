@@ -72,6 +72,9 @@ class DownloadManager : public QObject
     // later request finishing successfully must not flip the aggregate
     // result back to success.
     bool m_operationFailed;
+    // Every request of the operation has ended and its result is still to be sent: see downloadsFinished.
+    bool m_resultWaits = false;
+    void sendResultOnNextTurn();
     const bool m_keepInMemory;
     QByteArray m_body;
     std::function<qint64()> m_now;
@@ -104,6 +107,7 @@ public:
     QByteArray body() const { return m_body; }
     QString saveFileName(const QUrl &url);
     bool saveToDisk(const QString &filename, QIODevice *data);
+    // True once the operation's result has been sent, or when there is none.
     bool isDownloadReady();
     bool downloadSuccess();
     // Aborts all currently-tracked requests for the active operation. Active
@@ -113,7 +117,8 @@ public:
     // ignores replies no longer present in the tracking list, so this
     // ordering prevents a reentrant abort-triggered finish from being
     // double-processed. Marks the operation failed and emits
-    // downloadsFinished(false) exactly once.
+    // downloadsFinished(false) exactly once, also when all requests had ended
+    // and only the result was still to be sent.
     void abortDownloads();
 
 signals:
@@ -122,6 +127,12 @@ signals:
     // tracked requests for that operation have finished, whether by success,
     // failure, or abort. `success` is false if ANY request in the operation
     // failed or was aborted.
+    // STARTUP-UPDATE-CHECK-CRASH-1: except from abortDownloads(), it comes on a
+    // fresh turn of the event loop and never inside
+    // QNetworkAccessManager::finished. Qt reads the reply once more after that
+    // signal, and a receiver may run an event loop of its own or delete this
+    // object, which can delete the reply. A request made before the result is
+    // sent joins the operation.
     void downloadsFinished(bool success);
 
 public slots:

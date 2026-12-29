@@ -1,7 +1,9 @@
 #include "../common/minitest.h"
 #include "../../platform/qt/DownloadManager.h"
+#include "../../platform/qt/SyncDownloadWaiter.h"
 
 #include <QByteArray>
+#include <QCoreApplication>
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
@@ -12,7 +14,13 @@
 #include <QTimer>
 #include <QUrl>
 
+#include <functional>
+#include <vector>
+
 namespace {
+
+// The result of an operation arrives on the next turn of the event loop. This runs what is due there, and deletes nothing.
+void nextTurn() { QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall); }
 
 // Scoped current-directory switch so saveToDisk's relative basename writes
 // land in a QTemporaryDir instead of wherever the test binary runs from,
@@ -195,6 +203,7 @@ TEST(DownloadManager, AlreadyFinishedReplyIsHandledOnceNotDouble)
     DownloadManager manager(&net);
 
     manager.doDownload(QUrl("https://example.invalid/pixel_maps"));
+    nextTurn();
     ASSERT_TRUE(manager.isDownloadReady()); // doDownload() handled it inline, not double-processed
     ASSERT_TRUE(manager.downloadSuccess());
     ASSERT_TRUE(QFile::exists(dir.filePath("pixel_maps")));
@@ -413,6 +422,7 @@ TEST(DownloadManager, NewRequestClearsPriorCompletedSuccess)
     DownloadManager manager(&net);
     manager.doDownload(QUrl("https://example.invalid/pixel_maps"));
     net.createdReplies.at(0)->succeedNow(QByteArray("[]"));
+    nextTurn();
     ASSERT_TRUE(manager.isDownloadReady());
     ASSERT_TRUE(manager.downloadSuccess());
     manager.doDownload(QUrl("https://example.invalid/releases"));
@@ -455,6 +465,159 @@ TEST(DownloadManager, RepeatedAbortEmitsExactlyOnce)
     QObject::disconnect(c);
 
     ASSERT_EQ(1, fireCount);
+}
+
+// STARTUP-UPDATE-CHECK-CRASH-1: Qt reads the reply once more after the last receiver of its finished signal, so no receiver
+// of a result runs in there. Every way in which a request ends by itself, for a file and for an answer kept in memory.
+TEST(DownloadManager, TheResultArrivesOnceAndAfterQtHasLeftItsFinishedSignal)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ScopedCurrentDir cwd(dir.path());
+    enum class End { AtOnce, Success, Failure };
+    int faults = 0;
+    for (const bool inMemory : {false, true}) {
+        for (const End end : {End::AtOnce, End::Success, End::Failure}) {
+            FakeNetworkAccessManager net;
+            net.finishSynchronouslyOnCreate = end == End::AtOnce;
+            DownloadManager manager(&net, nullptr, inMemory);
+            bool insideACall = false;
+            int inside = 0, results = 0;
+            QObject::connect(&manager, &DownloadManager::downloadsFinished, &manager, [&](bool) { ++results; inside += insideACall; });
+            insideACall = true;
+            manager.doDownload(QUrl("https://example.invalid/pixel_maps"));
+            // Qt's manager emits its own finished signal while the reply emits this one.
+            if (end == End::Success) net.createdReplies.last()->succeedNow(QByteArray("[]"));
+            if (end == End::Failure) net.createdReplies.last()->failNow();
+            insideACall = false;
+            const bool waits = results == 0 && !manager.isDownloadReady();
+            nextTurn();
+            const bool arrived = results == 1 && manager.isDownloadReady();
+            emit net.createdReplies.last()->finished();
+            nextTurn();
+            if (inside == 0 && waits && arrived && results == 1) continue;
+            ++faults;
+            std::cout << "[finished-signal] in memory=" << inMemory << " end=" << static_cast<int>(end) << " results=" << results
+                      << " inside the signal or the call=" << inside << "\n";
+        }
+    }
+    ASSERT_EQ(faults, 0);
+}
+
+// The user cancels, or the time is up, when the answer has come but its result still waits. It is a failure, told once.
+TEST(DownloadManager, AnAbortTurnsAResultThatWaitsIntoOneFailure)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ScopedCurrentDir cwd(dir.path());
+    FakeNetworkAccessManager net;
+    DownloadManager manager(&net);
+    std::vector<bool> results;
+    QObject::connect(&manager, &DownloadManager::downloadsFinished, &manager, [&](bool success) { results.push_back(success); });
+
+    manager.doDownload(QUrl("https://example.invalid/pixel_maps"));
+    net.createdReplies.last()->succeedNow(QByteArray("[]"));
+    manager.abortDownloads();
+    manager.abortDownloads();
+    ASSERT_TRUE(results == std::vector<bool>({false}));
+    ASSERT_FALSE(manager.downloadSuccess());
+    ASSERT_TRUE(manager.isDownloadReady());
+
+    // The turn that the aborted operation had asked for brings nothing, also not to the next one.
+    manager.doDownload(QUrl("https://example.invalid/releases"));
+    nextTurn();
+    ASSERT_TRUE(results == std::vector<bool>({false}));
+    net.createdReplies.last()->succeedNow(QByteArray("[]"));
+    nextTurn();
+    ASSERT_TRUE(results == std::vector<bool>({false, true}));
+}
+
+// A request made while a result waits belongs to the same operation, which has one result when all of it has ended.
+TEST(DownloadManager, ARequestMadeWhileAResultWaitsJoinsItsOperation)
+{
+    for (const bool firstOk : {true, false}) {
+        for (const bool secondOk : {true, false}) {
+            QTemporaryDir dir;
+            ASSERT_TRUE(dir.isValid());
+            ScopedCurrentDir cwd(dir.path());
+            FakeNetworkAccessManager net;
+            DownloadManager manager(&net);
+            std::vector<bool> results;
+            QObject::connect(&manager, &DownloadManager::downloadsFinished, &manager, [&](bool success) { results.push_back(success); });
+            manager.doDownload(QUrl("https://example.invalid/pixel_maps"));
+            if (firstOk) net.createdReplies.last()->succeedNow(QByteArray("[]"));
+            else net.createdReplies.last()->failNow();
+            manager.doDownload(QUrl("https://example.invalid/releases"));
+            nextTurn();
+            ASSERT_TRUE(results.empty());
+            if (secondOk) net.createdReplies.last()->succeedNow(QByteArray("[]"));
+            else net.createdReplies.last()->failNow();
+            nextTurn();
+            ASSERT_TRUE(results == std::vector<bool>({firstOk && secondOk}));
+            ASSERT_EQ(manager.downloadSuccess(), firstOk && secondOk);
+        }
+    }
+}
+
+// The three users in FocusPixelMapManager wait like this, one download after the other on one manager: the list, then the
+// maps. A reply that is finished at once ends its own wait and not the next one.
+TEST(DownloadManager, EachWaitEndsWithItsOwnResultAlsoWhenAReplyIsFinishedAtOnce)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ScopedCurrentDir cwd(dir.path());
+    FakeNetworkAccessManager net;
+    DownloadManager manager(&net);
+    int late = 0;
+    for (const bool atOnce : {true, false, true, true, false, false}) {
+        net.finishSynchronouslyOnCreate = atOnce;
+        SyncDownloadWaiter waiter;
+        const SyncDownloadWaiter::Result result = waiter.wait(
+            &manager,
+            [&](std::function<void()> notify) { return QObject::connect(&manager, &DownloadManager::downloadsFinished, [notify](bool) { notify(); }); },
+            [&]() {
+                manager.doDownload(QUrl("https://example.invalid/pixel_maps"));
+                if (!atOnce) net.createdReplies.last()->succeedAfter(20, QByteArray("[]"));
+            },
+            [&]() { return manager.isDownloadReady(); },
+            [&]() { ++late; manager.abortDownloads(); },
+            2000);
+        ASSERT_TRUE(result.finished);
+        ASSERT_FALSE(result.senderDestroyed);
+        ASSERT_TRUE(manager.downloadSuccess());
+        ASSERT_TRUE(manager.isDownloadReady());
+    }
+    ASSERT_EQ(late, 0);
+    ASSERT_EQ(6, net.createdReplies.size());
+}
+
+// The receiver may delete the manager, as MainWindow does with the checker that owns it. A manager that is gone before its
+// result is due sends none.
+TEST(DownloadManager, TheManagerMayGoBeforeItsResultAndInTheReceiverOfIt)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ScopedCurrentDir cwd(dir.path());
+    for (const bool before : {true, false}) {
+        FakeNetworkAccessManager net;
+        auto *manager = new DownloadManager(&net);
+        int results = 0;
+        QObject::connect(manager, &DownloadManager::downloadsFinished, &net, [&](bool) {
+            ++results;
+            delete manager;
+            manager = nullptr;
+        });
+        manager->doDownload(QUrl("https://example.invalid/pixel_maps"));
+        net.createdReplies.last()->succeedNow(QByteArray("[]"));
+        ASSERT_EQ(results, 0);
+        if (before) {
+            delete manager;
+            manager = nullptr;
+        }
+        nextTurn();
+        ASSERT_EQ(results, before ? 0 : 1);
+        ASSERT_TRUE(manager == nullptr);
+    }
 }
 
 // The reentrancy guard concept (ScopedOperationGuard) lives on

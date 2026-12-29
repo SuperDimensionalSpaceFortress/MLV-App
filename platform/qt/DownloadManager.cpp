@@ -72,7 +72,7 @@ DownloadManager::DownloadManager(QNetworkAccessManager *externalManager, QObject
 
 void DownloadManager::doDownload(const QUrl &url)
 {
-    if (currentDownloads.isEmpty()) {
+    if (isDownloadReady()) {
         // Idle -> starting a fresh operation: reset the sticky failure flag.
         m_operationFailed = false;
     }
@@ -157,12 +157,13 @@ void DownloadManager::endWhenIdle(const QPointer<QNetworkReply> &reply)
 void DownloadManager::abortDownloads()
 {
     const QList<QNetworkReply *> snapshot = currentDownloads;
-    if (snapshot.isEmpty()) {
+    if (isDownloadReady()) {
         // Idle, or an operation already aborted/finished: nothing active to
         // tear down. Completion must emit exactly once per active operation,
         // so a repeated or idle abort() call is a silent no-op.
         return;
     }
+    m_resultWaits = false;
     currentDownloads.clear();
     m_lastSign.clear();
     m_operationFailed = true;
@@ -195,7 +196,7 @@ bool DownloadManager::saveToDisk(const QString &filename, QIODevice *data)
 
 bool DownloadManager::isDownloadReady()
 {
-    return currentDownloads.empty();
+    return currentDownloads.empty() && !m_resultWaits;
 }
 
 bool DownloadManager::downloadSuccess()
@@ -279,9 +280,19 @@ void DownloadManager::downloadFinished(QNetworkReply *reply)
 
     reply->deleteLater();
 
-    if (currentDownloads.isEmpty()) {
+    if (currentDownloads.isEmpty()) sendResultOnNextTurn();
+}
+
+// The flag and not the call says whether a result is due: the call of an operation that was aborted, or that another
+// request has joined, finds nothing to send.
+void DownloadManager::sendResultOnNextTurn()
+{
+    m_resultWaits = true;
+    QMetaObject::invokeMethod(this, [this]() {
+        if (!m_resultWaits || !currentDownloads.isEmpty()) return;
+        m_resultWaits = false;
         // Operation idle: emit exactly once, aggregate failure sticks even
-        // if this particular reply succeeded.
+        // if the last reply succeeded. The receiver may delete this object.
         emit downloadsFinished(!m_operationFailed);
-    }
+    }, Qt::QueuedConnection);
 }
