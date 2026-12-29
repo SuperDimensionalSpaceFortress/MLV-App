@@ -39,4 +39,22 @@ if ($new.Count -gt 0) {
     $new | ForEach-Object { Write-Host "    ! $_" }
     exit 1
 }
+
+# CI-MQ-SELF-HOSTED-RUNNERS-1 r16: on self-hosted runners, fail closed if any required
+# AVX2 parity oracle skips due to missing AVX2/FMA capability or environment override.
+if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
+    $skipMatches = Select-String -LiteralPath $SuiteOutput -Pattern '\[SKIP\] (DualIsoPipeline\.HQ_(?:FullBlendAvx2ByteIdentity|DualIsoAvx2PathActiveOnCapableHost)\b)'
+    $avxSkips = @()
+    if ($skipMatches) {
+        foreach ($m in $skipMatches.Matches) {
+            $avxSkips += ($m.Groups[1].Value -replace '\x1b\[[0-9;]*m', '')
+        }
+        $avxSkips = @($avxSkips | Select-Object -Unique)
+    }
+    if ($avxSkips.Count -gt 0) {
+        Write-Host "  FORBIDDEN AVX2 CAPABILITY SKIPS (self-hosted runner lacks AVX2/FMA):"
+        $avxSkips | ForEach-Object { Write-Host "    ! $_" }
+        exit 1
+    }
+}
 exit 0
