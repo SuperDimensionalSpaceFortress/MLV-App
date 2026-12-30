@@ -3607,8 +3607,9 @@ TEST(LookAssistSamplerProcess, AllLaunchesShareOneLogWriter)
     ASSERT_FALSE(text.contains("lines_lost"));
 }
 
-/* More lines than may wait, in launches of ten: the first ones are written, in order, and then how many are not. Whether one more fits
- * depends on whether the writer has taken the first one by then. A launch keeps no more than that by itself either. */
+/* More lines than may wait, in launches of ten: the first ones are written, in order, and then how many are not. The writer takes the first
+ * one at any time, and then waits. When launches still end after that, the next line that comes has its place: the one after the first
+ * ones, or the first of a later launch. A launch keeps no more than that by itself either. */
 TEST(LookAssistSamplerProcess, AFullLogLosesLinesAndSaysHowMany)
 {
     constexpr int bound = int(Process::maxLogLines), launches = bound / 10 + 15, all = launches * 10;
@@ -3625,12 +3626,16 @@ TEST(LookAssistSamplerProcess, AFullLogLosesLinesAndSaysHowMany)
         log.finish();
         ASSERT_TRUE(filled > 0);
         const std::string got = markedLines(log.logged());
-        const auto expected = [&](int written) {
+        const auto expected = [&](int oneMore) {   // -1: none
             std::string lines;
-            for (int i = 0; i < written; ++i) lines += numbered(i).toStdString() + '\n';
-            return lines + "(not marked) [look-assist-sampler-timing] lines_lost count=" + std::to_string(all - written);
+            for (int i = 0; i < bound; ++i) lines += numbered(i).toStdString() + '\n';
+            if (oneMore >= 0) lines += numbered(oneMore).toStdString() + '\n';
+            return lines + "(not marked) [look-assist-sampler-timing] lines_lost count="
+                + std::to_string(all - bound - (oneMore >= 0 ? 1 : 0));
         };
-        ASSERT_TRUE(got == expected(bound) || got == expected(bound + 1));
+        bool right = got == expected(-1) || got == expected(bound);
+        for (int later = (bound / 10 + 1) * 10; later < all; later += 10) right = right || got == expected(later);
+        ASSERT_TRUE(right);
     }
     ASSERT_EQ(std::string("again"), markedLines(stderrOf([] { endALaunch({"again"}); })));   // said once
 
