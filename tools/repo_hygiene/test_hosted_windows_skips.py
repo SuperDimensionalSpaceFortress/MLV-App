@@ -90,54 +90,91 @@ def _env_without_avx2_kill_switches() -> dict[str, str]:
 ROUTE_WRITER_FILE = "tests/pipeline/test_dual_iso_pipeline.cpp"
 ROUTE_WRITERS = [
     (ROUTE_WRITER_FILE, "SKIPPED"),
-    (ROUTE_WRITER_FILE, r"[mix-chroma-routes] test=%s avx2=%d route1=RUN route2=%s\n"),
+    (ROUTE_WRITER_FILE, "[mix-chroma-routes] test=%s avx2=%d route1=RUN route2=%s\n"),
 ]
+C_SUFFIXES = (".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp", ".inc", ".inl", ".m", ".mm")
+C_INCLUDE = re.compile(r"""(?m)^[ \t]*#[ \t]*include[ \t]*["<]([^">\n]+)[">]""")
+# A backslash at the end of a line carries the line over; GCC also takes white space behind the backslash.
+SPLICE = r"\\[ \t\v\f]*\r?\n"
+SPLICES = f"(?:{SPLICE})*"
 # A number is a token of its own, so the mark in 1'000 opens no character.
 C_TOKENS = re.compile(
-    r"""(?<!\w)\d(?:'?[\w.])*|//[^\n]*|/\*.*?\*/|(?:\b(?:u8|[uUL]))?R"(?P<mark>[^()\\\s]*)\((?P<raw>.*?)\)(?P=mark)"|(?:\b(?:u8|[uUL]))?"(?P<text>(?:\\.|[^"\\\n])*)"|'(?:\\[^\n]|[^'\\\n])[^'\n]{0,8}'""",
+    rf"(?<!\w)\d(?:{SPLICES}'?{SPLICES}[\w.])*"
+    rf"|/{SPLICES}/(?:{SPLICE}|[^\n])*|/{SPLICES}\*.*?\*{SPLICES}/"
+    r'|(?<!\w)(?:u8|[uUL])?R"(?P<mark>[^()\\\s]*)\((?P<raw>.*?)\)(?P=mark)"'
+    rf'|(?:\b(?:u8|[uUL]))?"(?P<text>(?:{SPLICE}|\\{SPLICES}[^\n]|[^"\\\n])*)"'
+    rf"|'(?:{SPLICE}|\\{SPLICES}[^\n]|[^'\\\n])+'",
     re.S,
 )
 ROUTE_LITERAL = re.compile(r"(?i:\broute(?:\d+|%\w*)\s*(?:[=:]|$)|-routes\])|\bSKIPPED\b")
 # A state built from pieces: a text that ends with "route", then << n or + n.
 ROUTE_PIECE = re.compile(r"(?i)\broute$")
-JOINS_MORE = re.compile(r"\s*(?:<<|\+)")
-C_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]+)|([0-7]{1,3})|.)", re.S)
+JOINS_MORE = re.compile(rf"(?:\s|{SPLICE})*(?:<<|\+)")
+C_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]+)|([0-7]{1,3})|(?:u|U0000)([0-9a-fA-F]{4})|[xu]\{([0-9a-fA-F]+)\}|o\{([0-7]+)\}|(.))", re.S)
+SIMPLE_ESCAPES = dict(zip("abtnvfre", "\a\b\t\n\v\f\r\x1b", strict=True))
+COLOUR = re.compile(r"\x1b\[[0-9;:]*m")
 
 
 def plain_letter(escape: re.Match[str]) -> str:
-    """The letter that \\x72 or \\162 stands for; any other escape as it is written."""
-    if escape[1] or escape[2]:
-        return chr((int(escape[1], 16) if escape[1] else int(escape[2], 8)) & 0xFF)
-    return escape[0]
+    """The character an escape stands for: \\x72, \\162, \\u0072 and the C++23 forms with braces, \\t, \\\\."""
+    if escape[6]:
+        return SIMPLE_ESCAPES.get(escape[6], escape[6])
+    code = int(escape[2] or escape[5], 8) if escape[2] or escape[5] else int(escape[1] or escape[3] or escape[4], 16)
+    return chr(code if escape[3] else code & 0xFF)
 
 
 def c_string_literals(source: str) -> list[tuple[str, int]]:
-    """The string literals of a C or C++ source without comments, neighbours joined as the compiler joins them, each
-    with the place where it ends. ``source`` has no line that is carried over to the next one with a backslash."""
+    """The string literals of a C or C++ source without comments, as the compiler reads them (escapes replaced, carried
+    lines and neighbours joined, a raw text as it is written), each with the place where it ends."""
     found: list[tuple[str, int]] = []
     end = None
     for token in C_TOKENS.finditer(source):
         text = token["raw"] if token["raw"] is not None else token["text"]
-        joined = end is not None and not source[end : token.start()].strip()
+        joined = end is not None and not re.sub(SPLICE, "", source[end : token.start()]).strip()
         if text is None:
-            end = token.end() if joined else None
+            end = token.end() if joined and token[0].startswith("/") else None
             continue
         if token["raw"] is None:
-            text = C_ESCAPE.sub(plain_letter, text)
+            text = C_ESCAPE.sub(plain_letter, re.sub(SPLICE, "", text))
         end = token.end()
         found.append((found.pop()[0] + text if joined else text, end))
     return found
 
 
 def route_writers(source: str) -> list[str]:
-    """Each literal of ``source`` that writes a route state, once for each place it stands in. A state whose words
-    come from a macro or are put together at run time from smaller pieces is not seen."""
-    source = re.sub(r"\\\r?\n", "", source)
+    """Each literal of ``source`` that writes a route state, once for each place it stands in. Not seen: a state whose
+    words come from a macro, from smaller pieces put together at run time, or from a \\N{...} character name."""
     return [
         text
         for text, end in c_string_literals(source)
-        if ROUTE_LITERAL.search(text) or (ROUTE_PIECE.search(text) and JOINS_MORE.match(source, end))
+        if ROUTE_LITERAL.search(COLOUR.sub("", text)) or (ROUTE_PIECE.search(text) and JOINS_MORE.match(source, end))
     ]
+
+
+def source_tree_files() -> list[str]:
+    """Every file under tests, src and platform that git tracks or would add, so no build output."""
+    done = subprocess.run(
+        ["git", "-C", str(ROOT), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "tests", "src", "platform"],
+        env={k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}, check=True, capture_output=True, timeout=120,
+    )
+    return [name for name in done.stdout.decode("utf-8").split("\0") if name and (ROOT / name).is_file()]
+
+
+def route_writer_rows(root: Path, names: list[str]) -> list[tuple[str, str]]:
+    """The route writers in the files ``names`` below ``root`` as (file, literal): every C or C++ file, and any other
+    file that one of those includes."""
+    rest = set(names)
+    batch ={name for name in rest if name.lower().endswith(C_SUFFIXES)}
+    found = []
+    while batch:
+        rest -= batch
+        included = set()
+        for name in batch:
+            source = (root / name).read_text(encoding="utf-8", errors="replace")
+            included |= {target.replace("\\", "/").rsplit("/", 1)[-1].lower() for target in C_INCLUDE.findall(source)}
+            found += [(name, text) for text in route_writers(source)]
+        batch = {name for name in rest if name.rsplit("/", 1)[-1].lower() in included}
+    return sorted(found)
 
 
 class RefusalTests(unittest.TestCase):
@@ -698,7 +735,6 @@ class PytestJobTests(unittest.TestCase):
         names = [" ".join(parts[:at] + parts[at + 1 :]) for at in range(len(parts))]
         for part, others in (("test=a", ("test=", "test")), ("avx2=0", ("avx2=", "avx2=archive", "avx2")), ("route2=SKIPPED", ("route2", "route2 notes", "route2-notes", "route=SKIPPED", "routes"))):
             names += [" ".join(parts).replace(part, other) for other in others]
-        names.append("[cache-routes] test=a avx2=1 route1=RUN route2=RUN")
         printed = (
             "[RENDER-FAILURE] own mark 8192x8192 args=[-hide_banner -i C:/scratch/{}/qt_temp-ABC123/input.bin]: exit=1 ran=0 files=0 right=1",
             "[gpu-export-parity] dll=C:\\cuda\\{}\\igpu_recon_cuda.dll",
@@ -708,6 +744,10 @@ class PytestJobTests(unittest.TestCase):
         # adversary r3 A1, third pass: the folder name ends at the "=", so a slash stands where the state would be.
         for name in ("avx2=0 route2=", "avx2=1 route2=", "avx2=1 route1=RUN route2="):
             lines += [line.format(f"[cache-routes] test=a {name}") for line in printed[:2]]
+        # adversary r4 A1: the first folder holds the tag and both fields, another folder holds the route field.
+        for first, second in (("avx2=1 route2=", "archive route7=SKIPPED backup"), ("avx2=0 route2=", "archive route7=RUN backup"), ("avx2=0 old", "route2=SKIPPED"), ("avx2=1 old", "a route2")):
+            for slash, line in zip("/\\", printed[:2], strict=True):
+                lines.append(line.format(f"[cache-routes] test=a {first}{slash}{second}"))
         self.assert_exact_report(lines, [])
 
     def assert_gate_rows(self, rows: tuple[tuple[str, int, str], ...]) -> None:
@@ -735,7 +775,7 @@ class PytestJobTests(unittest.TestCase):
         self.assert_gate_rows(tuple((f"{line}\n{ran}", 0, "") for line in paths))
 
     def test_every_real_route_record_with_a_skipped_route_fails(self) -> None:
-        record = next(text for _file, text in ROUTE_WRITERS if "%s" in text).removesuffix(r"\n")
+        record = next(text for _file, text in ROUTE_WRITERS if "%s" in text).removesuffix("\n")
         rows = []
         # The names the writer is called with: the kernel test and a fixture clip's path.
         for name in ("kernel", "tests/fixtures/clips/tiny_dual_iso.mlv"):
@@ -758,8 +798,9 @@ class PytestJobTests(unittest.TestCase):
             # Only RUN itself is RUN (adversary r3 A2, third pass), and a state counts whatever stands behind it.
             *(
                 (f"last words of stdout{skipped}\n".replace("avx2=0", "avx2=1").replace("SKIPPED", state), 1, f"route2={state}")
-                for state in ("RUN-OFF", "RUN.OFF", "RUNNING", "", "SKIPPED[PASS] A.B", '"SKIPPED"')
+                for state in ("RUN-OFF", "RUN.OFF", "RUN/OFF", "run", "RUNNING", "", "SKIPPED[PASS] A.B", '"SKIPPED"')
             ),
+            ("[mix-chroma-routes] test=kernel avx2=1 route1=RUN route2=run\n", 1, "route2=run"),
             # A path with a whole record in its name cannot be told from that.
             (f"[gpu-export-parity] dll=C:\\cuda\\{skipped}\\a.dll\n", 1, skipped),
             # Another state, a field missing, a field in between.
@@ -774,16 +815,24 @@ class PytestJobTests(unittest.TestCase):
         self.assert_gate_rows(rows)
 
     def test_every_writer_of_a_route_record_is_pinned(self) -> None:
-        found = []
-        for tree in ("tests", "src", "platform"):
-            for folder, names, files in os.walk(ROOT / tree):
-                names[:] = [name for name in names if not name.startswith("build")]
-                for name in files:
-                    if name.lower().endswith((".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp", ".inc", ".inl", ".m", ".mm")):
-                        path = Path(folder) / name
-                        source = path.read_text(encoding="utf-8", errors="replace")
-                        found += [(path.relative_to(ROOT).as_posix(), text) for text in route_writers(source)]
-        self.assertEqual(sorted(found), ROUTE_WRITERS, "a route record has a new writer or a new form: see ROUTE_WRITERS")
+        self.assertEqual(route_writer_rows(ROOT, source_tree_files()), ROUTE_WRITERS,"a route record has a new writer or a new form: see ROUTE_WRITERS")
+
+    def test_a_writer_in_any_file_the_compiler_can_reach_is_listed(self) -> None:
+        # adversary r4 A5: a folder named build_routes, and a file with another ending that a source includes.
+        writer = 'static void emit() { puts("route2=SKIPPED"); }\n'
+        files = {
+            "tests/pipeline/main.cpp": '#include "build_routes/route.inc"\n  # include "route.tpp"\n',
+            "tests/pipeline/build_routes/route.inc": writer,
+            "tests/pipeline/route.tpp": '#include "deeper.txt"\n' + writer,
+            "tests/pipeline/deeper.txt": writer,
+            "tests/pipeline/notes.txt": writer,
+        }
+        with tempfile.TemporaryDirectory(prefix="route-writers-") as td:
+            for name, text in files.items():
+                (Path(td) / name).parent.mkdir(parents=True, exist_ok=True)
+                (Path(td) / name).write_text(text, encoding="utf-8")
+            found = [name for name, _text in route_writer_rows(Path(td), list(files))]
+        self.assertEqual(found, ["tests/pipeline/build_routes/route.inc", "tests/pipeline/deeper.txt", "tests/pipeline/route.tpp"])
 
     def test_the_writer_search_sees_other_forms_and_no_comment(self) -> None:
         for source in (
@@ -807,12 +856,26 @@ class PytestJobTests(unittest.TestCase):
             # adversary r3 A3, third pass: the mark inside a number opens no character; right behind a word it does.
             """puts(1'0 ? "'[other-routes] test=k avx2=0 route2=SKIPPED" : "idle");""",
             """switch (c) { case'"': puts("route3=OFF"); }""",
+            # adversary r4 A2 to A4: a long character, other escapes, and white space behind the carrying backslash.
+            r"""(void)'\x0000000000000027'; puts("'[mix-chroma-routes] test=k avx2=0 route2=SKIPPED");""",
+            r'puts("[avx-proof] test=k avx2=0\troute2=OFF");',
+            r'puts("last\nroute2=OFF");',
+            r'puts("\u0072oute2=OFF");',
+            r'puts("\U00000072oute2=OFF");',
+            r'puts("\x{72}oute2=OFF");',
+            r'puts("\o{162}oute2=OFF");',
+            r'puts("\x1b[33mroute2=OFF\x1b[0m");',
+            'puts("[avx-proof] test=k avx2=0 rou\\ \nte2=SKI\\ \nPPED");',
+            'puts("rou" \\\n "te2=OFF");',
+            'puts("rou\\\\\n164e2=OFF");',
+            """x = 1\\\n'0; puts("'route2=OFF");""",
+            'std::cerr << "[x] route" \\\n << n << "=OFF";',
         ):
             with self.subTest(source=source):
                 self.assertTrue(route_writers(source))
         # adversary r3 A4: a second writer with a form that is already pinned is one more writer.
         self.assertEqual(len(route_writers('puts("route3=OFF"); puts("route3=OFF");')), 2)
-        for source in ('// "route3=OFF"\n', '// "route" << n\n', '// docs \\\nputs("route2=SKIPPED");\n', r'puts("C:\\123KIPPED");','R"(say "route" << n)";', '/* "SKIPPED" */', 'printf("[x] case=%s route=%d avx2=%d", c, r, a);', "int route3 = SKIPPED;"):
+        for source in ('// "route3=OFF"\n', '// "route" << n\n', '// docs \\\nputs("route2=SKIPPED");\n', '// docs \\ \nputs("route2=SKIPPED");\n', 'puts(R"(archive rou\\\nte2=OFF)");',r'puts("C:\\123KIPPED");','R"(say "route" << n)";', '/* "SKIPPED" */', 'printf("[x] case=%s route=%d avx2=%d", c, r, a);', "int route3 = SKIPPED;"):
             with self.subTest(source=source):
                 self.assertEqual(route_writers(source), [])
 
@@ -820,7 +883,7 @@ class PytestJobTests(unittest.TestCase):
         # Tokens in any order: the search must return exactly the route texts, whatever quotes stand in front of them.
         rng = random.Random(1247)
         writers = ("route3=OFF", "'route2=SKIPPED", "[x-routes] it's", "a'b route1=")
-        others = ("1'0", "0xFF'FF", "1'000'000", "1.5'5e3", ".5'0", "7", "x1", "'\"'", "u8'\"'", "L'\"'", r"'\''", r"'\\'", "'1'", "case'\"'", '"idle"', '"it\'s"', r'"\""', "/* it's \" */")
+        others = (r"'\x0000000000000027'", r"'\U00000022'", r'"\\"', 'R"(it\'s "x\\)"', '"it\\ \n\'s"', "1'\\\n0", "1'0", "0xFF'FF", "1'000'000", "1.5'5e3", ".5'0", "7", "x1", "'\"'", "u8'\"'", "L'\"'", r"'\''", r"'\\'", "'1'", "case'\"'", '"idle"', '"it\'s"', r'"\""', "/* it's \" */")
         for idx in range(400):
             oracle, source = [], ""
             for _ in range(rng.randint(2, 8)):

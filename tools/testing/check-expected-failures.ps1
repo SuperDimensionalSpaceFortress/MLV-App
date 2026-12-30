@@ -57,13 +57,14 @@ if ($new.Count -gt 0) {
 #   1. A line that begins with a [<tag>-routes] tag must be a whole record with AVX2 on and every route RUN.
 #   2. [<tag>] test= avx2= anywhere, then a route field, with AVX2 off or a route that did not RUN. The workflow
 #      joins stdout and stderr, so a record can follow text that has no line end; it can also be cut off.
-#      Only RUN itself is RUN. A slash right behind "route<N>=" is the end of a folder name, not a state.
-# A path that holds the tag, both fields and a route field cannot be told from rule 2, so it fails too.
+#      Only RUN itself is RUN. A slash ends a folder name: it is no state, and no route field is looked for behind it.
+# A path that holds the tag, both fields and a route field cannot be told from rule 2, so it fails too, also when
+# the test= value runs over folders (the real records name a clip by its path) and when every route reads RUN.
 if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
     $routeTag = '^\s*\[[\w.-]+-routes\]'
-    $allRoutesRan = $routeTag + '\s+test=\S+\s+avx2=0*[1-9]\d*(?:\s+route\d+=RUN)+\s*$'
-    $avx2Off = '0+(?:(?:\s+r(?:o(?:u(?:te?)?)?)?)?\s*$|\s(?:.*\s)?route\d+(?:\s*$|=(?![\\/])))'
-    $routeNotRun = '\d+\s(?:.*\s)?route\d+(?:\s*$|=(?![\\/]|RUN(?:[\s\\/]|$)))'
+    $allRoutesRan = $routeTag + '\s+test=\S+\s+avx2=0*[1-9]\d*(?:\s+route\d+=(?-i:RUN))+\s*$'
+    $avx2Off = '0+(?:(?:\s+r(?:o(?:u(?:te?)?)?)?)?\s*$|\s(?:[^\\/]*\s)?route\d+(?:\s*$|=(?![\\/])))'
+    $routeNotRun = '\d+\s(?:[^\\/]*\s)?route\d+(?:\s*$|=(?![\\/]|(?-i:RUN)(?:\s|$)))'
     $skippedRoute = '\[[\w.-]+\]\s+test=\S+\s+avx2=(?:' + $avx2Off + '|' + $routeNotRun + ')'
     $rawLines = Get-Content -LiteralPath $SuiteOutput
     $avxSkips = @()
