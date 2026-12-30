@@ -640,10 +640,14 @@ inline MainWindowCudaReconOfFrame mainWindowCudaReconOfPresentedFrame(const QJso
 {
     // The texture route also presents a Bayer that OpenGL compute or the CPU rebuilt. Only
     // the name of the source says CUDA, with "gpu_window_" before it in the separate window.
+    // A "_fallback" source took the Bayer from host memory: who rebuilt that, the other two
+    // keys say.
+    const QString textureSource =
+        telemetry.value(QStringLiteral("gpu_playback_recon_texture_present_source")).toString();
     const bool cudaTexture =
         telemetry.value(QStringLiteral("gpu_playback_recon_texture_present_active")).toBool()
-        && telemetry.value(QStringLiteral("gpu_playback_recon_texture_present_source")).toString()
-               .contains(QStringLiteral("cuda_"));
+        && textureSource.contains(QStringLiteral("cuda_"))
+        && !textureSource.endsWith(QStringLiteral("_fallback"));
     MainWindowCudaReconOfFrame frame;
     frame.playbackRecon =
         telemetry.value(QStringLiteral("gpu_playback_recon_used")).toBool() || cudaTexture;
@@ -651,6 +655,14 @@ inline MainWindowCudaReconOfFrame mainWindowCudaReconOfPresentedFrame(const QJso
     frame.anyRecon = frame.playbackRecon
         || telemetry.value(QStringLiteral("picture_rebuilt_by_cuda")).toBool();
     return frame;
+}
+
+// The work of a frame as the CPU auto-scale controller counts it. A frame that CUDA rebuilt
+// says nothing about the CPU, also when the device was lost before the frame was presented
+// or when it came from a cache: 0 is no sample, and the scale stays.
+inline double mainWindowCpuAutoScaleWorkMs(const MainWindowCudaReconOfFrame &recon, double workMs)
+{
+    return recon.anyRecon ? 0.0 : workMs;
 }
 
 inline bool mainWindowCudaPlaybackReconBackendUsable(

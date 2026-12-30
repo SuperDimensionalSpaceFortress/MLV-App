@@ -45048,14 +45048,18 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
     }
     if( cpuAutoScaleOwnsScale )
     {
+        /* From hand-off to hand-off. displayStart is read before the frame is prepared for the
+         * screen, and a change of that time is no change of the cadence. */
+        const double presentedTime = m_lastDisplayedPlaybackStageTime;
         const double presentIntervalMs =
-            ( m_cpuAutoScaleLastPresentTime > 0.0 && displayStart >= m_cpuAutoScaleLastPresentTime )
-                ? ( displayStart - m_cpuAutoScaleLastPresentTime ) * 1000.0
+            ( m_cpuAutoScaleLastPresentTime > 0.0 && presentedTime >= m_cpuAutoScaleLastPresentTime )
+                ? ( presentedTime - m_cpuAutoScaleLastPresentTime ) * 1000.0
                 : 0.0;
-        m_cpuAutoScaleLastPresentTime = displayStart;
-        const double workMs =
+        m_cpuAutoScaleLastPresentTime = presentedTime;
+        const double workMs = mainWindowCpuAutoScaleWorkMs(
+            mainWindowCudaReconOfPresentedFrame( readyFrame.stageTimingTelemetry ),
             readyFrame.stageTimingTelemetry.value( QStringLiteral("render_thread_work_ms") ).toDouble()
-            + m_lastDrawFrameReadyTotalMs;
+                + m_lastDrawFrameReadyTotalMs );
         const double budgetMs = playbackCpuAutoScaleBudgetMs( getPlaybackFramerate() );
         const int previousScale = m_playbackQualityActiveScale;
         const int nextScale =

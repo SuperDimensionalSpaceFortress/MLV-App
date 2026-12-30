@@ -497,7 +497,8 @@ struct UnmanagedPlay
                 reconRequested, seen, PlaybackQualityMode::Auto, /*envScaleOverride*/ 0,
                 /*guiScaleOverride*/ 0, /*policyPinsX8*/ false, /*autoDiagnosticActive*/ false))
         {
-            scale = ctrl.recordFrameAndDecide(scale, workMs, presentMs, playbackCpuAutoScaleBudgetMs(24.0));
+            scale = ctrl.recordFrameAndDecide(scale, mainWindowCpuAutoScaleWorkMs(cuda, workMs), presentMs,
+                                              playbackCpuAutoScaleBudgetMs(24.0));
         }
     }
 };
@@ -548,8 +549,38 @@ TEST(MainWindowGpuPreviewPolicy, AFrameOfTheTrustedExportRouteKeepsTheCpuControl
     }
 }
 
+/* r6, adversary c22a937a A3: CUDA finished the frame, and the device is lost or suppressed
+ * before the window asks who owns the scale. The controller owns it then, but this frame is
+ * no sample: not of the warmup, not of the wait and not of the work. The same holds for a
+ * frame from a cache that CUDA filled. */
+TEST(MainWindowGpuPreviewPolicy, AFrameThatCudaRebuiltIsNoSampleOfTheCpuController)
+{
+    for (const bool lost : {false, true})
+    {
+        for (const QJsonObject &rebuilt : {frameTelemetry(false, true), frameTelemetry(true, false)})
+        {
+            UnmanagedPlay play;
+            play.deviceLost = lost;
+            play.cudaSuppressed = !lost;
+            for (int i = 0; i < 100; ++i) play.present(rebuilt, 60.0, 60.0);
+            ASSERT_EQ(1, play.scale);
+
+            // The first 13 frames of the CPU meet a controller that has counted nothing yet.
+            for (int i = 0; i < 13; ++i)
+            {
+                play.present(frameTelemetry(false, false), 60.0, 60.0);
+                play.present(rebuilt, 60.0, 60.0);
+                ASSERT_EQ(1, play.scale);
+            }
+            play.present(frameTelemetry(false, false), 60.0, 60.0);
+            ASSERT_EQ(2, play.scale);
+        }
+    }
+}
+
 /* The other side: a Play that CUDA has no part in keeps its controller, whatever way its
- * pictures reach the screen. */
+ * pictures reach the screen. The last frame is debayered on the GPU, but the CPU rebuilt its
+ * Bayer (r6, adversary c22a937a A1). */
 TEST(MainWindowGpuPreviewPolicy, FramesWithoutCudaLeaveTheScaleToTheCpuController)
 {
     const QJsonObject frames[] = {
@@ -559,6 +590,7 @@ TEST(MainWindowGpuPreviewPolicy, FramesWithoutCudaLeaveTheScaleToTheCpuControlle
         textureTelemetry("gl_compute_r16_zero_readback", "gl_compute_rgba16_amaze_texture"),
         textureTelemetry("gl_compute_r16_zero_readback", "gpu_window_gl_compute_rgba16_amaze_texture"),
         textureTelemetry("", ""),
+        textureTelemetry("none", "cuda_amaze_readback_rgb16_fallback"),
     };
     for (const QJsonObject &telemetry : frames)
     {
@@ -577,7 +609,6 @@ TEST(MainWindowGpuPreviewPolicy, EveryCudaPlaybackRouteIsSeen)
         textureTelemetry("retained_device_bayer16", "cuda_retained_device_bayer16_rgba16_amaze_texture"),
         textureTelemetry("direct_device_bayer16", "gpu_window_cuda_device_bayer16_rgba16_amaze_texture"),
         textureTelemetry("gl_r16_bilinear_shader", "cuda_gl_r16_texture"),
-        textureTelemetry("none", "cuda_amaze_readback_rgb16_fallback"),
     };
     for (const QJsonObject &telemetry : frames)
     {
@@ -592,6 +623,13 @@ TEST(MainWindowGpuPreviewPolicy, EveryCudaPlaybackRouteIsSeen)
         mainWindowCudaReconOfPresentedFrame(frameTelemetry(false, true));
     ASSERT_FALSE(trusted.playbackRecon);
     ASSERT_TRUE(trusted.anyRecon);
+    // The readback fallback presents a Bayer from host memory. Where CUDA rebuilt that Bayer,
+    // the frame says so itself.
+    QJsonObject fallback = textureTelemetry("none", "cuda_amaze_readback_rgb16_fallback");
+    fallback.insert(QStringLiteral("picture_rebuilt_by_cuda"), true);
+    ASSERT_TRUE(mainWindowCudaReconOfPresentedFrame(fallback).anyRecon);
+    fallback.insert(QStringLiteral("gpu_playback_recon_used"), true);
+    ASSERT_TRUE(mainWindowCudaReconOfPresentedFrame(fallback).playbackRecon);
 }
 
 TEST(MainWindowGpuPreviewPolicy, ASeenCudaFrameCountsAsUsableWhileTheDeviceLives)

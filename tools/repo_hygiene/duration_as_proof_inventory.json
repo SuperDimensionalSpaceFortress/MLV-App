@@ -491,7 +491,7 @@
       "clock": "other",
       "justification": "PlaybackQualityCpuAutoScaleController::recordFrameAndDecide() filters non-positive intervals and pause/seek gaps (longer than 500 ms and than four frame budgets) out of the rolling present-interval window.",
       "lines": [
-        997
+        1001
       ]
     },
     {

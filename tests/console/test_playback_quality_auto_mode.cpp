@@ -1470,6 +1470,52 @@ TEST(PlaybackQualityScaleOwner, FinishPresentedFrameAsksOnceAndGatesBothSides)
         "const double budgetMs = playbackCpuAutoScaleBudgetMs( getPlaybackFramerate() );" ) ) );
 }
 
+/* r6, adversary c22a937a A2: every frame is on the screen on time, 1000 / 24 ms after the one
+ * before, and has 10 ms of work. Only the time that a frame is prepared for the screen
+ * changes once, from 50 to 5 ms. Measured from preparation to preparation that is a mean of
+ * 46.2 ms over ten frames, and x1 would go to x2. So the window measures from hand-off to
+ * hand-off, and a frame that CUDA rebuilt gives no work (A3 of the same pass). */
+TEST(PlaybackQualityScaleOwner, TheCadenceIsMeasuredFromScreenToScreen)
+{
+    const double period = 1000.0 / 24.0;
+    CpuScaleRun shown( 1 );
+    CpuScaleRun prepared( 1 );
+    shown.feed( CpuSample{ 10.0, period }, 4 );
+    prepared.feed( CpuSample{ 10.0, period }, 4 );
+    double lastPrepared = 0.0;
+    double lastShown = 50.0;
+    for ( int i = 1; i <= 10; ++i )
+    {
+        const double shownAt = 50.0 + i * period;
+        const double preparedAt = shownAt - 5.0;
+        shown.step( CpuSample{ 10.0, shownAt - lastShown } );
+        prepared.step( CpuSample{ 10.0, preparedAt - lastPrepared } );
+        lastShown = shownAt;
+        lastPrepared = preparedAt;
+    }
+    ASSERT_EQ( 1, shown.scale );
+    ASSERT_EQ( 2, prepared.scale ); /* the input is one that the wrong stamp fails on */
+
+    const QString finish = main_window_function(
+        QStringLiteral( "void MainWindow::finishPresentedFrame( uint64_t displayFrame," ) );
+    const int stamped = static_cast<int>( finish.indexOf(
+        QStringLiteral( "m_lastDisplayedPlaybackStageTime = mlv_stage_timing_now();" ) ) );
+    const int measured = static_cast<int>( finish.indexOf( QStringLiteral(
+        "const double presentedTime = m_lastDisplayedPlaybackStageTime; "
+        "const double presentIntervalMs = "
+        "( m_cpuAutoScaleLastPresentTime > 0.0 && presentedTime >= m_cpuAutoScaleLastPresentTime ) "
+        "? ( presentedTime - m_cpuAutoScaleLastPresentTime ) * 1000.0 : 0.0; "
+        "m_cpuAutoScaleLastPresentTime = presentedTime; "
+        "const double workMs = mainWindowCpuAutoScaleWorkMs( "
+        "mainWindowCudaReconOfPresentedFrame( readyFrame.stageTimingTelemetry ), "
+        "readyFrame.stageTimingTelemetry.value( QStringLiteral(\"render_thread_work_ms\") ).toDouble() "
+        "+ m_lastDrawFrameReadyTotalMs );" ) ) );
+    ASSERT_TRUE( stamped >= 0 );
+    ASSERT_TRUE( measured > stamped );
+    ASSERT_EQ( 1, static_cast<int>( finish.count(
+        QStringLiteral( "m_lastDisplayedPlaybackStageTime = " ) ) ) );
+}
+
 /* r4, sol 2: a CUDA frame is noted before the ownership of the same frame is asked, and
  * only the start of a Play forgets it. The gate has two callers: the update per frame
  * and the Auto Target menu. */
