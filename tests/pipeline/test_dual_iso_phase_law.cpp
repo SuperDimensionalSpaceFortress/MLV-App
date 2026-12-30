@@ -834,6 +834,110 @@ TEST(DualIsoPhaseLaw, Red29AHeldFrameDoesNotVote)
     ASSERT_EQ(row(20, movingPattern(20)), row(20, clip.runMoving(20, Light::Undecided)));
 }
 
+#ifdef Q_OS_WIN
+// A run on a second thread that has started (its place in the order of the runs is taken) and can not end before finish():
+// with the phase log on, every run writes a line to stderr after its row pattern is resolved, and this thread owns stderr.
+struct RunHeldOpen
+{
+    RunHeldOpen(Clip & clip, uint64_t index, int pattern) : video(clip.video)
+    {
+        worker.state.seeded_runtime_state.diso_pattern = kNotStarted;
+        _lock_file(stderr);
+        thread = std::thread([this, &clip, index, pattern] { (void)clip.run(index, pattern, Light::Decided, &worker.state); });
+        for (bool started = false; !started; std::this_thread::yield())
+        {
+            // Copied from the clip in the same locked section that gives the run its place.
+            pthread_mutex_lock(&video->llrawproc_mutex);
+            started = worker.state.seeded_runtime_state.diso_pattern != kNotStarted;
+            pthread_mutex_unlock(&video->llrawproc_mutex);
+        }
+    }
+    ~RunHeldOpen() { finish(); }
+    void finish()
+    {
+        if (!thread.joinable()) return;
+        _unlock_file(stderr);
+        thread.join();
+    }
+    static constexpr int kNotStarted = 99;
+    ScopedEnv log{"MLVAPP_LOG_DISO_PHASE", "1"};
+    mlvObject_t * video;
+    Worker worker;
+    std::thread thread;
+};
+
+// Two runs measure frame 0 at once. Reduced frame 8 contradicts the law and starts between them, so it counts, whichever of
+// the two ends first.
+TEST(DualIsoPhaseLaw, Red31TwoRunsOfOneFrameKeepTheOlderStart)
+{
+    Clip clip;
+    clip.setCached(2);
+    RunHeldOpen older(clip, 0, movingPattern(0));
+    ASSERT_EQ(3, clip.runReduced(8, makeFrame(3, Light::Decided), kSize, kSize));
+    for (uint32_t i = 1; i < 8; ++i) ASSERT_EQ(movingPattern(i), clip.run(i, movingPattern(i), Light::Decided));
+    ASSERT_EQ(movingPattern(0), clip.run(0, movingPattern(0), Light::Decided));
+    older.finish();
+    ASSERT_EQ(3, movingPattern(11));  // what the law of the full frames says
+    ASSERT_EQ(2, clip.run(11, 2, Light::Undecided));
+    ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
+}
+
+// The same with a seeded pattern: frame 17 was measured by a run that is older than the seed, so the second run of it is no
+// new evidence and the law stays stopped.
+TEST(DualIsoPhaseLaw, Red31bTheSecondRunOfAFrameDoesNotReviveALawStoppedBetweenThem)
+{
+    Clip clip;
+    clip.learnMoving();
+    RunHeldOpen older(clip, 17, movingPattern(17));
+    clip.video->llrawproc->diso_pattern = 0;
+    std::vector<uint16_t> seed = makeFrame(1, Light::Decided);
+    llrpEnsureDualIsoPatternSeeded(clip.video, seed.data(), kSize, kSize);
+    ASSERT_EQ(movingPattern(17), clip.runMoving(17, Light::Decided));
+    older.finish();
+    ASSERT_EQ(-2, clip.cached());
+    ASSERT_EQ(0, movingPattern(18));  // what the law says
+    ASSERT_EQ(row(18, 1), row(18, clip.run(18, 1, Light::Undecided)));
+    ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
+}
+
+// Flat dim frames, which the cheap probe reads and the full detector refuses, and two decided frames, played three times. A
+// flat frame is no evidence, also when the cheap probe happens to name the cached pattern.
+TEST(DualIsoPhaseLaw, Red33AFrameTheFullDetectorRefusesDoesNotVoteWhenItMatchesTheCache)
+{
+    Clip clip;
+    clip.setCached(0);
+    std::vector<int> passes[3];
+    for (std::vector<int> & pass : passes)
+        for (uint32_t i = 0; i < 38; ++i)
+        {
+            const bool flat = i % 4 == 1 && i < 32;
+            std::vector<uint16_t> frame = flat ? flatDimFrame(1)
+                                        : makeFrame(i == 32 ? 0 : i == 37 ? 1 : static_cast<int>(i & 3u),
+                                                    i == 32 || i == 37 ? Light::Decided : Light::Undecided);
+            mlv_pipeline_capture_set_current_frame(i);
+            applyLLRawProcObjectWorker(clip.video, frame.data(), frame.size() * sizeof(uint16_t), nullptr, 0);
+            pass.push_back(resolvedPattern());
+            ASSERT_NE(kPredictedSource, lastTiming().pattern_source);  // two measured frames are no law
+        }
+    ASSERT_TRUE(passes[1] == passes[2]);
+}
+#endif
+
+// Frame 17 was decoded and is marked bad before the raw processing asks for its number: the clip then names frame 16, whose
+// pattern is not the one of these pixels. The frame is drawn with the cached pattern, as before the repair.
+TEST(DualIsoPhaseLaw, Red32AFrameMarkedBadAfterItsDecodeTakesNoPrediction)
+{
+    Clip clip;
+    ASSERT_EQ(0, mlvFrameHealthInit(clip.video));
+    struct Health { mlvObject_t * v; ~Health() { mlvFrameHealthFree(v); } } health{clip.video};
+    clip.learnMoving();
+    ASSERT_EQ(1, mlvMarkFrameBad(clip.video, 17));
+    ASSERT_NE(movingPattern(15), movingPattern(16));
+    ASSERT_EQ(movingPattern(15), clip.runMoving(17, Light::Undecided));  // the last measured one
+    ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
+    ASSERT_EQ(movingPattern(18), clip.runMoving(18, Light::Undecided));  // the law itself still holds
+}
+
 // A clip that can not remember its pairs is asked once and not on every frame: the walk over its index is not repeated.
 TEST(DualIsoPhaseLaw, Red30AClipThatGetsNoLawIsNotAskedAgain)
 {

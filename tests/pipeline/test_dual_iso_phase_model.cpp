@@ -172,6 +172,24 @@ TEST(DualIsoPhaseModel, RedAVoteThatArrivesLateKeepsItsAge)
     ASSERT_EQ(lawPattern(2, 3, 26) + 1, dualiso_phase_model_predict(&model, kFull, 26));
 }
 
+// Two runs measure the same pair at once. The pair is as old as the run that started first, whichever ends first.
+TEST(DualIsoPhaseModel, RedAPairMeasuredByTwoRunsKeepsTheOlderStart)
+{
+    struct Run { uint64_t serial; int source; uint32_t frame; int pattern; };
+    std::vector<Run> runs = {{1, kFull, 0, 0}, {2, kReduced, 8, 1}};
+    for (uint32_t n = 1; n < 8; ++n) runs.push_back({n + 2, kFull, n, static_cast<int>(n & 3u)});
+    runs.push_back({10, kFull, 0, 0});
+    for (const bool olderEndsLast : {false, true})
+    {
+        if (olderEndsLast) std::swap(runs.front(), runs.back());
+        dualiso_phase_model_t model = {};
+        for (const Run & r : runs) dualiso_phase_model_vote(&model, r.source, r.serial, r.frame, r.pattern);
+        ASSERT_EQ(8, model.count[kFull]);
+        // The reduced frame contradicts the law and started after its oldest vote.
+        ASSERT_EQ(0, dualiso_phase_model_predict(&model, kFull, 11));
+    }
+}
+
 // The same runs, started in one order and ended in any other, leave the same votes and so the same answers.
 TEST(DualIsoPhaseModel, TheOrderInWhichRunsEndDoesNotMatter)
 {
