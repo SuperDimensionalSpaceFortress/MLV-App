@@ -28596,7 +28596,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     {
         bool onScreen = false;
         DynamicLookAssistSampler::RawRead::whileStill( m_pMlvObject, [&]( const llrawproc_runtime_state_t & ) {
-            onScreen = DynamicLookAssistSampler::curveInputsAreOnScreen( *curveInputs, *m_pMlvObject->llrawproc );
+            onScreen = DynamicLookAssistSampler::curveInputsAreOnScreen( *curveInputs, *m_pMlvObject );
         } );
         onScreen = onScreen && job.rawStateMatches;
         solverCurve = onScreen || !( currentLookTimer().isValid() || m_nextClipAdmission.pending() );
@@ -28618,7 +28618,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     writer.writeAttribute( QStringLiteral("clip"), QString::number( static_cast<qulonglong>( m_pMlvObject->MLVI.fileGuid ) ) );
     writer.writeAttribute( QStringLiteral("frames"), QString::number( totalFrames ) );
     writer.writeAttribute( QStringLiteral("downscale"), QString::number( job.downscaleFactor ) );
-    if( job.solverStart ) writer.writeAttribute( QStringLiteral("start"), QStringLiteral("solver") );
+    if( job.solverStart )
+        writer.writeAttribute( QStringLiteral("start"), QString::fromLatin1( DynamicLookAssistSampler::rawStateId( job.solverRaw ) ) );
     writer.writeAttribute( QStringLiteral("minTemp"), QString::number( job.wbBounds.minTemperature ) );
     writer.writeAttribute( QStringLiteral("maxTemp"), QString::number( job.wbBounds.maxTemperature ) );
     writer.writeAttribute( QStringLiteral("minTint"), QString::number( job.wbBounds.minTint ) );
@@ -28721,8 +28722,9 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 || ( !sampledSourceStamp.isEmpty() && currentStampMatchesClip && !m_clipOpenSourceStamp.isEmpty()
                      && sampledSourceStamp != m_clipOpenSourceStamp );
             const auto expired = [sampledDeadline]() { return std::chrono::steady_clock::now() >= sampledDeadline; };
-            // Constant light gives one key, which the export's solver keeps whatever RAW state is on screen.
-            const bool solverConstant = solverCurve && !preparing && result.wholeCut;
+            // The export's solver keeps a curve of one key too, whatever RAW state is on screen and also when a frame was too dark to
+            // meter. That is no measured cut, so it earns no automated start.
+            const bool solverConstant = solverCurve && !preparing;
             if( result.cancelled || !result.success || sourceMismatch || expired()
                 || ( !result.allSamplesMeasured && ( preparing || !result.curve.isDynamic() ) && !solverConstant )
                 || ( result.allSamplesMeasured && !look_assist_lifecycle::measuredCurveFitsCut(

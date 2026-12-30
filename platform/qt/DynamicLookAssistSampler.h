@@ -322,29 +322,36 @@ public:
             && screen.diso_pattern <= 0;
     }
 
-    // The same for a curve that the sampler takes from the solver's state. The sampler compares the external dark frame itself.
-    static bool curveInputsAreOnScreen( const lookassist::LookAssistCurveInputs &inputs, const llrawprocObject_t &live )
+    // The same for a curve that the sampler takes from the solver's state, against the clip on screen. That state can hold other
+    // levels and another chroma smoothing than the grade that landed, so here they count too. The sampler compares the external
+    // dark frame itself.
+    static bool curveInputsAreOnScreen( const lookassist::LookAssistCurveInputs &inputs, const mlvObject_t &live )
     {
         llrawprocObject_t measured = inputs.raw;
-        llrawprocObject_t screen = live;
+        llrawprocObject_t screen = *live.llrawproc;
+        if( getMlvBlackLevel( &live ) != inputs.rawState.black || getMlvWhiteLevel( &live ) != inputs.rawState.white
+            || ( screen.fix_raw && screen.chroma_smooth != inputs.rawState.chromaSmooth ) ) return false;
         if( measured.dark_frame == 1 && screen.dark_frame == 1 ) measured.dark_frame = screen.dark_frame = 0;
         return measuredAsOnScreen( measured, screen );
     }
 
-    // Automatic bad pixels: one map serves the whole clip, and the solver's comes from the anchor, its first frame. A frame that
-    // is sampled without a map searches its own, so each clip of a solverStart job reads the anchor first. Only for a clip whose
-    // source and index are checked. false: the anchor could not be read, and this clip would meter another picture.
-    static bool takeAnchorPixelMap( const Job &job, mlvObject_t *clip, const std::function<bool()> &cancelled )
+    // Names the solver's state in the digest of the sampling inputs.
+    static QByteArray rawStateId( const ReceiptApplier::RawState &state )
     {
-        ReceiptSettings receipt = job.receipt;
-        if( !job.solverStart || !receipt.rawFixesEnabled() || receipt.badPixels() != 1 ) return true;
-        const ReceiptApplier::AnalysisIoScope io( cancelled );
-        std::vector<uint16_t> anchor( size_t( getMlvWidth( clip ) ) * size_t( getMlvHeight( clip ) ) );
-        const bool read = getMlvRawFrameProcessedUint16Direct(
-            clip, uint64_t( qMax( 0, job.anchorKeyframe.frameIndex ) ), anchor.data(), nullptr ) == 0;
-        clip->llrawproc->dng_black_level = job.solverRaw.dngBlack;   // a decode can publish others
-        clip->llrawproc->dng_white_level = job.solverRaw.dngWhite;
-        return read && !cancelled();
+        QCryptographicHash hash( QCryptographicHash::Sha256 );
+        const auto add = [&hash]( const QByteArray &number ) { hash.addData( QByteArray( number + '/' ) ); };
+        for( const int value : { state.chromaSmooth, state.black, state.white, state.dngBlack, state.dngWhite, state.processingWhite } )
+            add( QByteArray::number( value ) );
+        add( QByteArray::number( double( state.processingBlack ), 'g', 9 ) );
+        for( const auto *map : { &state.badPixels, &state.focusPixels } )
+        {
+            add( QByteArray::number( map->status ) );
+            add( QByteArray::number( qulonglong( map->pixels.size() ) ) );
+            if( !map->pixels.empty() )
+                hash.addData( QByteArray::fromRawData( reinterpret_cast<const char *>( map->pixels.data() ),
+                                                       int( map->pixels.size() * sizeof( map->pixels[0] ) ) ) );
+        }
+        return hash.result().toHex();
     }
 
     static bool installCalibration( mlvObject_t *clip, const llrawproc_runtime_state_t &state )
@@ -372,7 +379,6 @@ public:
         int workersStarted = 0;
         int workersSampled = 0;
         bool allSamplesMeasured = false;
-        bool wholeCut = false;                              // allSamplesMeasured, whatever RAW state was on screen
         int openedSamplerClips = 0;                         // private clips this process opened; 0 when a child sampled
         QByteArray clipIndex;                               // clipIndex() of all those private clips; empty when they differ or lack a part of the grade
         bool sampledInChild = false;
@@ -686,6 +692,31 @@ public:
         return hash.result().toHex();
     }
 
+    // The rest of openConfiguredClip() for a job with solverStart. The export's solver samples before the sliders and the
+    // gradation curve of its grade are on the clip, so they are not pushed here: with them the curve is another one. A clip that
+    // cannot start that way is closed.
+    static mlvObject_t *startAsSolver( const Job &job, mlvObject_t *clip, int requestedDualIso, int requestedDark, bool *graded )
+    {
+        processingObject_t *proc = clip->processing;
+        ReceiptSettings receipt = job.receipt;
+        if( receipt.rawFixesEnabled()
+            && ( ( requestedDualIso >= 0 && llrpGetDualIsoMode( clip ) != requestedDualIso )
+                 || ( requestedDark > 0 && llrpGetDarkFrameMode( clip ) != requestedDark ) ) )
+        {
+            closeConfiguredClip( clip );
+            return nullptr;
+        }
+        if( !ReceiptApplier::applyRawState( job.solverRaw, clip, proc ) )
+        {
+            closeConfiguredClip( clip );
+            return nullptr;
+        }
+        processingSetWhiteBalance( proc, job.anchorKeyframe.temperature,
+                                   receipt_grade::tint( job.anchorKeyframe.tint ) );
+        if( graded ) *graded = true;
+        return clip;
+    }
+
 private:
     struct PendingTask
     {
@@ -698,26 +729,6 @@ private:
         IsolatedSampler isolated;
         std::chrono::steady_clock::time_point startedAt;
     };
-
-    // The rest of openConfiguredClip() for a job with solverStart. The export's solver samples before the sliders and the
-    // gradation curve of its grade are on the clip, so they are not pushed here: with them the curve is another one.
-    static mlvObject_t *startAsSolver( const Job &job, mlvObject_t *clip, int requestedDualIso, int requestedDark, bool *graded )
-    {
-        processingObject_t *proc = clip->processing;
-        ReceiptSettings receipt = job.receipt;
-        if( receipt.rawFixesEnabled()
-            && ( ( requestedDualIso >= 0 && llrpGetDualIsoMode( clip ) != requestedDualIso )
-                 || ( requestedDark > 0 && llrpGetDarkFrameMode( clip ) != requestedDark ) ) )
-        {
-            closeConfiguredClip( clip );
-            return nullptr;
-        }
-        ReceiptApplier::applyRawState( job.solverRaw, clip, proc );
-        processingSetWhiteBalance( proc, job.anchorKeyframe.temperature,
-                                   receipt_grade::tint( job.anchorKeyframe.tint ) );
-        if( graded ) *graded = true;
-        return clip;
-    }
 
     // Each private clip owns separate RAW state. Cloning only the grade would
     // meter uncorrected Bayer rows on some workers and Dual ISO on others.
@@ -949,12 +960,6 @@ private:
             deliver( task, std::move( result ) );
             return;
         }
-        if( !takeAnchorPixelMap( task.job, privateMlv, isCancelled ) && !isCancelled() )
-        {
-            closeConfiguredClip( privateMlv );
-            deliver( task, std::move( result ) );
-            return;
-        }
         if( !isCancelled() )
         {
             lookassist::LookAssistKeyframeCurve curve;
@@ -979,8 +984,7 @@ private:
                         sourceMatched = false;
                         break;
                     }
-                    if( takeAnchorPixelMap( task.job, extra, isCancelled ) ) extraMlvObjects.push_back( extra );
-                    else closeConfiguredClip( extra );
+                    extraMlvObjects.push_back( extra );
                 }
                 else if( extra )
                 {
@@ -1040,7 +1044,8 @@ private:
                 result.sourceIdentityMatched = false;
             }
             // ok already refuses a sample that was not rendered or not corrected.
-            else if( shouldPublishSampledCurve( ok, result.allSamplesMeasured, curve ) )
+            // The export's solver keeps a curve of one key too, measured or not, so a solverStart job does as well. It stays unmeasured.
+            else if( shouldPublishSampledCurve( ok, result.allSamplesMeasured || task.job.solverStart, curve ) )
             {
                 result.success = true;
                 result.sourceIdentityMatched = checkSourceIdentity;
@@ -1066,7 +1071,6 @@ private:
         if( !task.onComplete ) return;
         // The one measured fact. The ready gate and the replay log of the player both read it: every scheduled
         // reading was rendered and metered, by a worker, with the RAW state that was on screen.
-        result.wholeCut = result.success && result.allSamplesMeasured && result.workersSampled > 0;
         result.allSamplesMeasured = result.success && result.allSamplesMeasured
             && result.workersSampled > 0 && task.job.rawStateMatches;
         result.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(

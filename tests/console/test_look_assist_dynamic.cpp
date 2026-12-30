@@ -533,13 +533,16 @@ TEST(LookAssistDynamic, StrictMeasurementRequiresTheActualTargetAndConsistentCor
     }
 
     // Regression (sol r40 #4): manual varying fallback curve (allSamplesMeasured=false)
-    // remains publishable as an editable estimate without certifying Play; singleton fallback drops.
+    // remains publishable as an editable estimate without certifying Play; singleton fallback drops. A curve that is sampled in
+    // place of the export's solver (solverStart) is the exception: that solver keeps one key too, still without certifying Play.
     {
         QFile samplerFile(repo_file_path(QStringLiteral("platform/qt/DynamicLookAssistSampler.h")));
         ASSERT_TRUE(samplerFile.open(QIODevice::ReadOnly | QIODevice::Text));
         const QString samplerSrc = QString::fromUtf8(samplerFile.readAll());
         ASSERT_TRUE(samplerSrc.contains(QStringLiteral("return ok && !curve.isEmpty() && ( allSamplesMeasured || curve.isDynamic() );")));
-        ASSERT_TRUE(samplerSrc.contains(QStringLiteral("else if( shouldPublishSampledCurve( ok, result.allSamplesMeasured, curve ) )")));
+        ASSERT_EQ(1, samplerSrc.count(QStringLiteral(
+            "else if( shouldPublishSampledCurve( ok, result.allSamplesMeasured || task.job.solverStart, curve ) )")));
+        ASSERT_EQ(1, samplerSrc.count(QStringLiteral("shouldPublishSampledCurve( ok, ")));
     }
 }
 

@@ -294,6 +294,34 @@ static void restoreHeadlessRawLevels( const HeadlessRawLevels &levels,
     resetMlvCachedFrame( mlvObject );
 }
 
+static ReceiptApplier::PixelMap takePixelMap( const pixel_map &map, int status )
+{
+    ReceiptApplier::PixelMap taken;
+    taken.status = status;
+    for( size_t i = 0; map.pixels && i < map.count; ++i ) taken.pixels.emplace_back( map.pixels[i].x, map.pixels[i].y );
+    return taken;
+}
+
+// map: one that llrpReset*Status() has just emptied. The decoder frees and grows the pixels, so they come from malloc.
+static bool putPixelMap( const ReceiptApplier::PixelMap &from, pixel_map &map, int &status, uint32_t &version )
+{
+    if( !from.pixels.empty() )
+    {
+        auto *pixels = static_cast<pixel_xy *>( std::malloc( from.pixels.size() * sizeof( pixel_xy ) ) );
+        if( !pixels ) return false;
+        for( size_t i = 0; i < from.pixels.size(); ++i )
+        {
+            pixels[i].x = from.pixels[i].first;
+            pixels[i].y = from.pixels[i].second;
+        }
+        map.pixels = pixels;
+        map.count = map.capacity = from.pixels.size();
+    }
+    status = from.status;
+    if( !++version ) version = 1;   // a decoder thread copies the map again when it sees another version; 0 is never one
+    return true;
+}
+
 }
 
 ReceiptApplier::RawState ReceiptApplier::rawState( mlvObject_t *mlvObject, processingObject_t *processingObject )
@@ -308,10 +336,17 @@ ReceiptApplier::RawState ReceiptApplier::rawState( mlvObject_t *mlvObject, proce
     state.dngWhite = levels.dngWhite;
     state.processingBlack = levels.processingBlack;
     state.processingWhite = levels.processingWhite;
+    if( const llrawprocObject_t *raw = mlvObject->llrawproc )
+    {
+        pthread_mutex_lock( &mlvObject->llrawproc_mutex );
+        state.badPixels = takePixelMap( raw->bad_pixel_map, raw->bpm_status );
+        state.focusPixels = takePixelMap( raw->focus_pixel_map, raw->fpm_status );
+        pthread_mutex_unlock( &mlvObject->llrawproc_mutex );
+    }
     return state;
 }
 
-void ReceiptApplier::applyRawState( const RawState &state, mlvObject_t *mlvObject, processingObject_t *processingObject )
+bool ReceiptApplier::applyRawState( const RawState &state, mlvObject_t *mlvObject, processingObject_t *processingObject )
 {
     HeadlessRawLevels levels;
     levels.mlvBlack = state.black;
@@ -322,7 +357,14 @@ void ReceiptApplier::applyRawState( const RawState &state, mlvObject_t *mlvObjec
     levels.processingWhite = state.processingWhite;
     ReceiptSettings unused;
     llrpSetChromaSmoothMode( mlvObject, state.chromaSmooth );
-    restoreHeadlessRawLevels( levels, &unused, mlvObject, processingObject );   // and makes the pixel maps again
+    restoreHeadlessRawLevels( levels, &unused, mlvObject, processingObject );   // and empties both pixel maps
+    llrawprocObject_t *raw = mlvObject->llrawproc;
+    if( !raw ) return true;
+    pthread_mutex_lock( &mlvObject->llrawproc_mutex );
+    const bool put = putPixelMap( state.badPixels, raw->bad_pixel_map, raw->bpm_status, raw->bad_pixel_map_version )
+        && putPixelMap( state.focusPixels, raw->focus_pixel_map, raw->fpm_status, raw->focus_pixel_map_version );
+    pthread_mutex_unlock( &mlvObject->llrawproc_mutex );
+    return put;
 }
 
 void ReceiptApplier::applyRawLevelsToRuntime(ReceiptSettings *receipt,

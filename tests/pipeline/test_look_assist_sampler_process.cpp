@@ -153,7 +153,15 @@ TEST(LookAssistSamplerProcess, RequestCarriesTheStartOfTheSolver)
     {
         auto request = sampleRequest();
         request.job.solverStart = solverStart;
-        if (solverStart) request.job.solverRaw = {3, 2047, 16500, 2048, 16501, 16502, 2047.5f};
+        if (solverStart)
+        {
+            request.job.solverRaw = {3, 2047, 16500, 2048, 16501, 16502, 2047.5f, {2, {{20, 20}, {5795, 3869}, {3, 7}}}, {}};
+            // Tens of thousands of focus pixels, on a grid as the decoder makes it.
+            auto &focus = request.job.solverRaw.focusPixels;
+            focus.status = 2;
+            for (int y = 0; y < 1200; y += 6)
+                for (int x = y % 12; x < 1808; x += 8) focus.pixels.push_back({x, y});
+        }
         const auto bytes = request.encode(parts, sampleXml);
         Request result;
         ASSERT_TRUE(Request::decode(bytes, request.job.clipPath, parts, sampleXml, result));
@@ -163,6 +171,27 @@ TEST(LookAssistSamplerProcess, RequestCarriesTheStartOfTheSolver)
     auto stray = sampleRequest();
     stray.job.solverRaw.white = 1;   // of a solver's clip, in a job that starts as the player's
     ASSERT_TRUE(stray.encode(parts, sampleXml).isEmpty());
+    // A map without any order does not fit. The job is then sampled in the player, with that same map.
+    auto large = sampleRequest();
+    large.job.solverStart = true;
+    large.job.solverRaw.badPixels.status = 2;
+    quint32 next = 1;
+    for (int i = 0; i < 60000; ++i)
+    {
+        next = next * 1664525u + 1013904223u;
+        large.job.solverRaw.badPixels.pixels.push_back({int(next >> 20), int((next >> 8) & 4095)});
+    }
+    ASSERT_TRUE(large.encode(parts, sampleXml).isEmpty());
+    large.job.solverRaw.badPixels.pixels.resize(100);
+    ASSERT_FALSE(large.encode(parts, sampleXml).isEmpty());
+    // The digest of the sampling inputs tells two such states apart.
+    ReceiptApplier::RawState one = large.job.solverRaw, two = one;
+    ASSERT_TRUE(Sampler::rawStateId(one) == Sampler::rawStateId(two));
+    two.white = 16383;
+    ASSERT_FALSE(Sampler::rawStateId(one) == Sampler::rawStateId(two));
+    two = one;
+    ++two.badPixels.pixels.back().first;
+    ASSERT_FALSE(Sampler::rawStateId(one) == Sampler::rawStateId(two));
     // That solver matches the exposures by itself: a job with the match on screen as well is a mistake.
     auto both = sampleRequest();
     both.job.calibration = {-1, -1, -3.0, 7, 0, 0, 0};
@@ -1329,26 +1358,129 @@ TEST(LookAssistSamplerProcess, TheBackgroundCurveStartsFromTheSolversRawState)
     ASSERT_EQ(expected, child.result.curve.serialize().toStdString());
 }
 
-// Adversary A4 on b553d1856: a clip whose anchor could not be read has no map of the anchor, so it takes no part in the curve.
-TEST(LookAssistSamplerProcess, AClipWithoutTheAnchorsPixelMapIsRefused)
+// Adversary A2 on 5426ff99: the pixel maps are part of the solver's state, in every mode of the bad pixels. Force keeps "none found"
+// from a clean anchor, so no later frame is searched. Map keeps the file as it was read for the solve. A map that the solver has not
+// made yet is not made here either: each frame makes its own, as in the export.
+TEST(LookAssistSamplerProcess, TheBackgroundClipsTakeTheSolversPixelMaps)
 {
     if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
-    const auto never = [] { return false; };
-    Sampler::Job job = clipJob(tinyClip(), 1, 1);
+    const auto open = [](PlayerClip &clip, const Sampler::Job &job) {
+        ASSERT_TRUE(clip.clip != nullptr);
+        ReceiptSettings grade = job.receipt;
+        ReceiptApplier::applyToMlv(&grade, clip.clip, clip.proc, nullptr, ReceiptApplier::DualIsoSelection::ImportedReceipt);
+    };
+    const auto picture = [](mlvObject_t *clip) {
+        std::vector<uint16_t> pixels(size_t(getMlvWidth(clip)) * size_t(getMlvHeight(clip)));
+        ASSERT_EQ(0, getMlvRawFrameProcessedUint16Direct(clip, 1, pixels.data(), nullptr));
+        return pixels;
+    };
+    std::vector<std::pair<int, int>> block;
+    for (int y = 600; y < 660; ++y)
+        for (int x = 600; x < 660; ++x) block.push_back({x, y});
+    struct Case { int mode; ReceiptApplier::PixelMap bad; };
+    for (const Case &one : {Case{2, {3, {}}}, Case{3, {2, block}}, Case{1, {2, {{20, 20}}}}, Case{1, {0, {}}}})
+    {
+        Sampler::Job job = clipJob(tinyClip(), 1, 1);
+        job.solverStart = true;
+        job.receipt.setRawFixesEnabled(true);
+        job.receipt.setBadPixels(one.mode);
+        PlayerClip solver(tinyClip()), background(tinyClip()), fresh(tinyClip());
+        for (PlayerClip *clip : {&solver, &background, &fresh}) open(*clip, job);
+        ReceiptApplier::RawState state = ReceiptApplier::rawState(solver.clip, solver.proc);
+        ASSERT_EQ(0, state.badPixels.status);
+        state.badPixels = one.bad;
+        state.focusPixels = {2, {{24, 24}, {32, 24}}};
+        ASSERT_TRUE(ReceiptApplier::applyRawState(state, solver.clip, solver.proc));
+        job.solverRaw = ReceiptApplier::rawState(solver.clip, solver.proc);
+        ASSERT_TRUE(job.solverRaw == state);
+
+        const uint32_t version = background.clip->llrawproc->bad_pixel_map_version;
+        bool graded = false;
+        ASSERT_TRUE(Sampler::startAsSolver(job, background.clip, -1, 0, &graded) == background.clip);
+        ASSERT_TRUE(graded);
+        ASSERT_TRUE(ReceiptApplier::rawState(background.clip, background.proc) == state);
+        ASSERT_TRUE(background.clip->llrawproc->bad_pixel_map_version != version);
+        if (one.mode != 3) continue;
+        const std::vector<uint16_t> expected = picture(solver.clip);
+        ASSERT_TRUE(picture(background.clip) == expected);
+        ASSERT_FALSE(picture(fresh.clip) == expected);   // no such file for a clip that looks for it now
+    }
+}
+
+// Adversary A1 on 5426ff99: a restored baseline is sampled with the chroma smoothing that the solver tried (3), and the grade on
+// screen has its own (1). Such a curve is kept, but it is no measurement of the picture on screen. The levels likewise.
+TEST(LookAssistSamplerProcess, TheSolversCurveIsCreditedOnlyToItsRawStateOnScreen)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const PlayerClip screen(tinyClip());
+    ASSERT_TRUE(screen.clip != nullptr);
+    ReceiptSettings grade = clipJob(tinyClip(), 1, 1).receipt;
+    ReceiptApplier::applyToMlv(&grade, screen.clip, screen.proc, nullptr, ReceiptApplier::DualIsoSelection::ImportedReceipt);
+    llrawprocObject_t *raw = screen.clip->llrawproc;
+    raw->fix_raw = 1;
+    raw->dual_iso = DISO_20BIT;
+    raw->diso_pattern = raw->diso_auto_correction = -1;
+    raw->diso_ev_correction = -3.0;
+    raw->diso_black_delta = 7;
+    raw->chroma_smooth = 1;
+    LookAssistCurveInputs landed;
+    landed.raw = *raw;
+    landed.rawState = ReceiptApplier::rawState(screen.clip, screen.proc);
+    ASSERT_TRUE(Sampler::curveInputsAreOnScreen(landed, *screen.clip));
+    LookAssistCurveInputs restored = landed;
+    restored.raw.chroma_smooth = restored.rawState.chromaSmooth = 3;
+    ASSERT_FALSE(Sampler::curveInputsAreOnScreen(restored, *screen.clip));
+    LookAssistCurveInputs black = landed, white = landed;
+    ++black.rawState.black;
+    white.rawState.white += 117;
+    ASSERT_FALSE(Sampler::curveInputsAreOnScreen(black, *screen.clip));
+    ASSERT_FALSE(Sampler::curveInputsAreOnScreen(white, *screen.clip));
+    raw->fix_raw = restored.raw.fix_raw = 0;   // then neither picture is smoothed
+    ASSERT_TRUE(Sampler::curveInputsAreOnScreen(restored, *screen.clip));
+}
+
+// Adversary A3 on 5426ff99: a frame too dark to meter leaves the export with a curve of one key. The background keeps that key too,
+// and still calls it unmeasured. A child gives no such curve, so the player samples it.
+TEST(LookAssistSamplerProcess, AnUnmeasuredOneKeyCurveIsKeptAsInTheExport)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const QTemporaryDir dir;
+    const QString path = manualLensClip(dir, tinyClip(), [](int frame, int) { return frame ? 0.02 : 1.0; });
+    ASSERT_FALSE(path.isEmpty());
+    ASSERT_EQ(1, lastFrameOf(path));
+    Sampler::Job job = clipJob(path, 1, 1);
     job.solverStart = true;
-    job.receipt.setRawFixesEnabled(true);
-    job.receipt.setBadPixels(1);
-    PlayerClip whole(tinyClip());
-    PlayerClip broken(tinyClip());
-    ASSERT_TRUE(whole.clip != nullptr && broken.clip != nullptr);
-    const int anchor = qMax(0, job.anchorKeyframe.frameIndex);
-    ASSERT_TRUE(anchor < int(getMlvFrames(broken.clip)));
-    broken.clip->video_index[anchor].frame_size = 0;
-    ASSERT_TRUE(Sampler::takeAnchorPixelMap(job, whole.clip, never));
-    ASSERT_FALSE(Sampler::takeAnchorPixelMap(job, broken.clip, never));
-    ASSERT_FALSE(Sampler::takeAnchorPixelMap(job, whole.clip, [] { return true; }));
-    job.receipt.setBadPixels(0);   // no map, so nothing is read
-    ASSERT_TRUE(Sampler::takeAnchorPixelMap(job, broken.clip, never));
+    job.receipt.setRawFixesEnabled(false);
+    job.config.maxExposureExcursion = 0;   // so every curve of this job is the anchor
+    job.config.maxMiredExcursion = 0;
+    job.config.maxTintExcursion = 0;
+    const PlayerClip solver(path);
+    ASSERT_TRUE(solver.clip != nullptr);
+    ReceiptSettings grade = job.receipt;
+    ReceiptApplier::applyToMlv(&grade, solver.clip, solver.proc, nullptr, ReceiptApplier::DualIsoSelection::ImportedReceipt);
+    processingSetWhiteBalance(solver.proc, job.anchorKeyframe.temperature, 0.0);
+    job.solverRaw = ReceiptApplier::rawState(solver.clip, solver.proc);
+
+    // The exposure at which the dark frame reads 1 of 255 or less, but not nothing.
+    LookAssistKeyframeCurve exported;
+    bool measured = true, found = false;
+    for (int exposure = kLookAssistExposureMin; exposure <= kLookAssistExposureMax && !found; exposure += 20)
+    {
+        job.anchorKeyframe.exposure = exposure;
+        found = ReceiptApplier::sampleDynamicLookAssistCurve(
+                    solver.clip, solver.proc, 0, 1, job.anchorKeyframe, job.wbBounds, job.downscaleFactor, 1, job.config, &exported,
+                    nullptr, nullptr, {}, nullptr, nullptr, &measured, &grade)
+            && !measured;
+    }
+    std::printf("exposure %d, the export's curve: %s\n", job.anchorKeyframe.exposure, exported.serialize().toStdString().c_str());
+    ASSERT_TRUE(found);
+    ASSERT_EQ(size_t(1), exported.keyframes.size());
+    for (const Arm &arm : {runArm(job, {}), runArm(job, childFor(path))})
+    {
+        ASSERT_TRUE(arm.result.success);
+        ASSERT_EQ(exported.serialize().toStdString(), arm.result.curve.serialize().toStdString());
+        ASSERT_FALSE(arm.result.allSamplesMeasured || arm.result.sampledInChild);
+    }
 }
 
 // The controls of R2: on this clip, cut and receipt each of the two differences does give another curve, so the equality above

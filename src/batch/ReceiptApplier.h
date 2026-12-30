@@ -8,6 +8,7 @@
 #include "../mlv/analysis_io.h"
 #include <functional>
 #include <utility>
+#include <vector>
 
 class ReceiptSettings;
 namespace rawlevels { struct Policy; }
@@ -125,21 +126,32 @@ public:
                                         uint32_t analysisFrame,
                                         bool masterScenePass = false);
 
-    // The levels and the chroma smoothing that a clip is decoded with. The solver can leave them different from what its receipt
-    // gives on a fresh clip: it restores a baseline in the receipt only, and it takes a white over the range of the bit depth.
+    // A pixel map as it is on a clip, with its status (pixelproc.c): a frame that finds none makes its own, or reads a file.
+    struct PixelMap
+    {
+        int status = 0;
+        std::vector<std::pair<int, int>> pixels;   // x, y
+        bool operator==( const PixelMap &other ) const { return status == other.status && pixels == other.pixels; }
+    };
+    // The levels, the chroma smoothing and the pixel maps that a clip is decoded with. The solver can leave them different from
+    // what its receipt gives on a fresh clip: it restores a baseline in the receipt only, it takes a white over the range of the
+    // bit depth, and its maps come from the frames it has read and from the map files as they were then.
     struct RawState
     {
         int chromaSmooth = 0, black = 0, white = 0, dngBlack = 0, dngWhite = 0, processingWhite = 0;
         float processingBlack = 0.0f;
+        PixelMap badPixels, focusPixels;
         bool operator==( const RawState &other ) const
         {
             return chromaSmooth == other.chromaSmooth && black == other.black && white == other.white
                 && dngBlack == other.dngBlack && dngWhite == other.dngWhite
-                && processingWhite == other.processingWhite && processingBlack == other.processingBlack;
+                && processingWhite == other.processingWhite && processingBlack == other.processingBlack
+                && badPixels == other.badPixels && focusPixels == other.focusPixels;
         }
     };
+    // Both take the lock of the RAW state. applyRawState() is false when there is no memory for a map.
     static RawState rawState( mlvObject_t *mlvObject, processingObject_t *processingObject );
-    static void applyRawState( const RawState &state, mlvObject_t *mlvObject, processingObject_t *processingObject );
+    static bool applyRawState( const RawState &state, mlvObject_t *mlvObject, processingObject_t *processingObject );
 
     // Returned only after the final safety pass, including a possible master-scene retry.
     struct AnalysisResult

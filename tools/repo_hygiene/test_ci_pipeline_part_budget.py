@@ -852,6 +852,7 @@ class PipelinePartBudgetTests(unittest.TestCase):
         for name in SAMPLER_PROCESS_SOLOS:
             with self.subTest(test=name):
                 self.assertIn(name, self.test_names)
+                self.assertIn(name, self.weights["testMillis"])  # without its own row it is priced as an ordinary test of 0.7 s
                 owners = [shard for shard in self.shards if name in shard.tests]
                 self.assertEqual([shard.tests for shard in owners], [(name,)])
                 self.assertIn("-solo", owners[0].name)

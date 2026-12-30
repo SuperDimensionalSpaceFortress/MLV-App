@@ -1032,11 +1032,18 @@ TEST(LookAssistScene, ManualDualIsoLeavesItsCurveToTheSamplerUnlessAnExportRuns)
         "startDynamicLookAssistSamplingForReceipt( receipt, anchorFrame, m_lastLookAssistWbBounds, cached.curveInputs );") ) );
     ASSERT_EQ( 1, gui.count( QStringLiteral("CurveSampling::Deferred") ) );
     ASSERT_EQ( 1, gui.count( QStringLiteral("DynamicLookAssistSampler::useCurveInputs(") ) );
+    // Adversary A1 and A3 on 5426ff99: only the state on screen earns the credit, and a curve of one key lands by hand without it.
+    ASSERT_EQ( 1, gui.count( QStringLiteral(
+        "onScreen = DynamicLookAssistSampler::curveInputsAreOnScreen( *curveInputs, *m_pMlvObject );") ) );
+    ASSERT_EQ( 1, gui.count( QStringLiteral("job.rawStateMatches = onScreen;") ) );
+    ASSERT_EQ( 1, gui.count( QStringLiteral("const bool solverConstant = solverCurve && !preparing; if( result.cancelled "
+        "|| !result.success || sourceMismatch || expired() || ( !result.allSamplesMeasured && ( preparing || "
+        "!result.curve.isDynamic() ) && !solverConstant )") ) );
 }
 
-// Adversary A3 on b553d1856, read only: the anchor is decoded for the bad-pixel map only after the source and the index of that
-// private clip were compared with the player's, so another index never leads to a decode.
-TEST(LookAssistScene, TheSamplerReadsTheAnchorOnlyFromAClipWithTheOpenIndex)
+// Adversary A3 on b553d1856 and A2 on 5426ff99, read only: a private clip is decoded only after its source and its index were
+// compared with the player's, so another index never leads to a decode. Its pixel maps are the solver's, and no frame is read for them.
+TEST(LookAssistScene, TheSamplerReadsFramesOnlyFromAClipWithTheOpenIndex)
 {
     const QString sampler = readRepoFile( QStringLiteral("platform/qt/DynamicLookAssistSampler.h") ).simplified();
     const int open = sampler.indexOf( QStringLiteral("mlvObject_t *privateMlv = openConfiguredClip(") );
@@ -1046,16 +1053,14 @@ TEST(LookAssistScene, TheSamplerReadsTheAnchorOnlyFromAClipWithTheOpenIndex)
     int last = 0;
     for( const char *step : {
              "if( checkSourceIdentity && !matchesExpectedSource( privateMlv ) )", "if( !readsTheOpenIndex( privateMlv ) )",
-             "takeAnchorPixelMap( task.job, privateMlv, isCancelled )",
              "if( ( checkSourceIdentity && !matchesExpectedSource( extra ) ) || !readsTheOpenIndex( extra ) )",
-             "if( takeAnchorPixelMap( task.job, extra, isCancelled ) ) extraMlvObjects.push_back( extra ); "
-             "else closeConfiguredClip( extra );" } )
+             "extraMlvObjects.push_back( extra );" } )
     {
         const int at = body.indexOf( QString::fromLatin1( step ) );
         ASSERT_TRUE( at > last );
         last = at;
     }
-    ASSERT_EQ( 1, sampler.count( QStringLiteral("getMlvRawFrameProcessedUint16Direct(") ) );
+    ASSERT_EQ( 0, sampler.count( QStringLiteral("getMlvRawFrame") ) );
 }
 
 // A grade that is taken again from the cache starts its sampler with the inputs of its own solve, also after a curve landed for it.

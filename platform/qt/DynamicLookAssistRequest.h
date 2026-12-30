@@ -11,6 +11,7 @@
 #include <QCryptographicHash>
 #include <QDataStream>
 #include <QIODevice>
+#include <QtEndian>
 #include <cmath>
 #include <utility>
 
@@ -57,6 +58,8 @@ struct DynamicLookAssistRequest
         const auto &c = job.config;
         const auto &cal = job.calibration;
         const auto &raw = job.solverRaw;
+        const QByteArray badMap = packed(raw.badPixels);
+        const QByteArray focusMap = packed(raw.focusPixels);
         const quint8 linKind = job.liveLinearisation.isEmpty() ? 0
             : (job.liveLinearisation == QByteArrayLiteral("none") ? 1 : 2);
         stream << version << generation
@@ -70,9 +73,12 @@ struct DynamicLookAssistRequest
                << cal.diso_pattern << cal.diso_auto_correction
                << cal.diso_ev_correction << cal.diso_black_delta << deadlineNs(job.deadline)
                << quint8(job.solverStart) << raw.chromaSmooth << raw.black << raw.white << raw.dngBlack << raw.dngWhite
-               << raw.processingWhite << raw.processingBlack;
+               << raw.processingWhite << raw.processingBlack
+               << raw.badPixels.status << quint32(badMap.size()) << raw.focusPixels.status << quint32(focusMap.size());
         if (stream.status() != QDataStream::Ok) return {};
         if (linKind == 2) body += job.liveLinearisation;
+        body += badMap;
+        body += focusMap;
         body += nonce;
         body += xml;
         if (body.size() + digestBytes > maxBytes) return {};
@@ -90,7 +96,7 @@ struct DynamicLookAssistRequest
         const auto body = packet.mid(digestBytes);
         if (packet.left(digestBytes) != checksum(path, parts, body)) return false;
 
-        // Only fixed-width scalars are read: no input-controlled allocation lengths.
+        // Only fixed-width scalars are read from the stream. The two pixel maps have lengths of their own, each checked first.
         QDataStream stream(body);
         stream.setVersion(QDataStream::Qt_5_12);
         DynamicLookAssistRequest next;
@@ -103,6 +109,7 @@ struct DynamicLookAssistRequest
         quint32 format = 0;
         quint8 linKind = 0;
         quint8 solverStart = 0;
+        quint32 badBytes = 0, focusBytes = 0;
         qint64 deadline = 0;
         stream >> format >> next.generation
                >> j.cutIn0 >> j.cutOut0 >> j.downscaleFactor >> j.workerCount
@@ -115,17 +122,19 @@ struct DynamicLookAssistRequest
                >> j.calibration.diso_pattern >> j.calibration.diso_auto_correction
                >> j.calibration.diso_ev_correction >> j.calibration.diso_black_delta >> deadline >> solverStart
                >> raw.chromaSmooth >> raw.black >> raw.white >> raw.dngBlack >> raw.dngWhite
-               >> raw.processingWhite >> raw.processingBlack;
+               >> raw.processingWhite >> raw.processingBlack
+               >> raw.badPixels.status >> badBytes >> raw.focusPixels.status >> focusBytes;
         j.solverStart = solverStart == 1;
         if (format != version || stream.status() != QDataStream::Ok || linKind > 2 || solverStart > 1
             || !next.generation || (deadline != noDeadline && deadline < 1))
             return false;
         j.deadline = deadlineAt(deadline);
         const qint64 linBytes = linKind == 2 ? 64 : 0;
-        if (stream.device()->bytesAvailable() <= linBytes + 32) return false;
+        if (stream.device()->bytesAvailable() <= linBytes + qint64(badBytes) + qint64(focusBytes) + 32) return false;
         if (linKind == 1) j.liveLinearisation = QByteArrayLiteral("none");
         else if (linKind == 2) j.liveLinearisation = stream.device()->read(64);
-        if (!next.valid()) return false;
+        if (!unpack(stream.device()->read(badBytes), raw.badPixels)
+            || !unpack(stream.device()->read(focusBytes), raw.focusPixels) || !next.valid()) return false;
         next.nonce = stream.device()->read(32);
         if (!hex(next.nonce, 32)) return false;
         const auto xml = stream.device()->readAll();
@@ -139,6 +148,53 @@ struct DynamicLookAssistRequest
 private:
     static constexpr quint32 version = 4;
     static constexpr int digestBytes = 32;
+    static constexpr int pixelBytes = 8;
+    static constexpr int maxMapPixels = 1 << 20;
+
+    /* The pixels of a map, each as its step from the one before, compressed. A map of focus pixels is a regular grid with tens
+     * of thousands of them, and its steps shrink to a few kilobytes. A map that is still too large makes the packet too large:
+     * then the player samples in-process. */
+    static QByteArray packed(const ReceiptApplier::PixelMap &map)
+    {
+        if (map.pixels.empty()) return {};
+        QByteArray steps(qsizetype(map.pixels.size()) * pixelBytes, Qt::Uninitialized);
+        char *at = steps.data();
+        quint32 x = 0, y = 0;
+        for (const auto &pixel : map.pixels)
+        {
+            qToLittleEndian(quint32(pixel.first) - x, at);
+            qToLittleEndian(quint32(pixel.second) - y, at + 4);
+            x = quint32(pixel.first);
+            y = quint32(pixel.second);
+            at += pixelBytes;
+        }
+        return qCompress(steps);
+    }
+
+    static bool unpack(const QByteArray &bytes, ReceiptApplier::PixelMap &map)
+    {
+        map.pixels.clear();
+        if (bytes.isEmpty()) return true;
+        if (bytes.size() <= 4) return false;
+        const quint32 size = qFromBigEndian<quint32>(bytes.constData());   // qCompress() puts the length in front
+        if (!size || size % pixelBytes || size > quint32(maxMapPixels) * pixelBytes) return false;
+        const QByteArray steps = qUncompress(bytes);
+        if (quint32(steps.size()) != size) return false;
+        map.pixels.reserve(size / pixelBytes);
+        quint32 x = 0, y = 0;
+        for (const char *at = steps.constData(), *end = at + steps.size(); at != end; at += pixelBytes)
+        {
+            x += qFromLittleEndian<quint32>(at);
+            y += qFromLittleEndian<quint32>(at + 4);
+            map.pixels.emplace_back(int(x), int(y));
+        }
+        return true;
+    }
+
+    static bool validMap(const ReceiptApplier::PixelMap &map)
+    {
+        return map.status >= 0 && map.status <= 3 && map.pixels.size() <= size_t(maxMapPixels);
+    }
 
     static bool hex(const QByteArray &value, int length)
     {
@@ -192,6 +248,7 @@ private:
                 : !job.solverStart && DynamicLookAssistSampler::usableCalibration(job.calibration))
             && (job.solverStart ? job.solverRaw.chromaSmooth >= 0 && job.solverRaw.chromaSmooth <= 3
                                       && std::isfinite(job.solverRaw.processingBlack)
+                                      && validMap(job.solverRaw.badPixels) && validMap(job.solverRaw.focusPixels)
                                 : job.solverRaw == ReceiptApplier::RawState())
             && job.calibration.dng_bit_depth == 0
             && job.calibration.dng_black_level == 0
