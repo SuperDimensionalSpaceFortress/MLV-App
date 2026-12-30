@@ -945,6 +945,53 @@ TEST(ThumbnailStaleResult, FallbackIconIsRenderedWithoutAGrade)
     ASSERT_EQ(2, job.count(QStringLiteral("renderIcon(mlv, proc, cores, result);")));
 }
 
+// A source row: a clip that is owed an icon and then gets a graded receipt pasted onto it starts no job, as before this change. The
+// job would start from the pasted sliders and stretch.
+TEST(ThumbnailStaleResult, PastedGradeStartsNoJobForAnOwedIcon)
+{
+    ASSERT_TRUE(codeBetween("platform/qt/MainWindow.cpp",
+        QStringLiteral("void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )"),
+        QStringLiteral("m_sessionThumbnailLookAssistCallbackWired")).contains(QStringLiteral(
+        "( standsInForLanded && ( clipReceipt->lookAssistGradePasted() "
+        "|| !m_preGradedThumbnailClips.owed( reinterpret_cast<quintptr>( clip ) ) ) ) ) { return; }")));
+}
+
+// A source row: the frame of the landed grade goes with the debt into the job, and the job looks for a frame only without one.
+TEST(ThumbnailStaleResult, OwedIconShowsTheFrameOfTheLandedGrade)
+{
+    const char *window = "platform/qt/MainWindow.cpp";
+    ASSERT_TRUE(codeBetween(window, QStringLiteral("const int thumbFrame = m_lastLookAssistAnalysisFrame"),
+        QStringLiteral("void MainWindow::enqueueSessionThumbnailLookAssist(")).contains(QStringLiteral(
+        "m_preGradedThumbnailClips.notRendered( reinterpret_cast<quintptr>( activeClip ), thumbFrame );")));
+    ASSERT_TRUE(codeBetween(window, QStringLiteral("SessionThumbnailLookAssistWorker::Job job;"),
+        QStringLiteral("void MainWindow::showKeptSessionThumbnails( void )")).contains(QStringLiteral(
+        "if( standsInForLanded ) job.iconFrame = m_preGradedThumbnailClips.owedFrame( job.clipPtrKey );")));
+    ASSERT_TRUE(codeBetween("platform/qt/SessionThumbnailLookAssistWorker.h",
+        QStringLiteral("static Result runJob("), QStringLiteral("#endif")).contains(QStringLiteral(
+        "const int analysisFrame = job.iconFrame >= 0 ? job.iconFrame : ReceiptApplier::useManualDualIsoAnchor(mlv) ? ")));
+}
+
+// A source row: a safety fallback that recovers no floor leaves the icon alone, as before, unless the clip is still owed one. The
+// landing has put the job of the older grade out of date, so nothing else would pay it.
+TEST(ThumbnailStaleResult, FallbackLandingPaysAnIconThatIsStillOwed)
+{
+    const char *window = "platform/qt/MainWindow.cpp";
+    ASSERT_TRUE(codeBetween(window, QStringLiteral("void MainWindow::refreshActiveClipLookAssistThumbnail("),
+        QStringLiteral("const int thumbFrame = m_lastLookAssistAnalysisFrame")).contains(QStringLiteral(
+        "if( onlyWhenOwed && !m_preGradedThumbnailClips.owed( reinterpret_cast<quintptr>( activeClip ) ) ) return;")));
+    ASSERT_TRUE(codeBetween(window, QStringLiteral("void MainWindow::applyLookAssistToReceipt("),
+        QStringLiteral("QStringLiteral(\"revert\")")).contains(QStringLiteral(
+        "refreshActiveClipLookAssistThumbnail( receipt, !recoveredFloor );")));
+}
+
+// A source row: an exception that leaves the thread ends the app, so the job is caught where the thread calls it.
+TEST(ThumbnailStaleResult, JobThatThrowsIsCaughtInTheThread)
+{
+    ASSERT_TRUE(codeBetween("platform/qt/SessionThumbnailLookAssistWorker.h",
+        QStringLiteral("void workerLoop(Worker &worker)"), QStringLiteral("static void renderIcon(")).contains(QStringLiteral(
+        "try { if (!isCancelledOrPaused()) result = runJob(job, isCancelledOrPaused); } catch (...) { }")));
+}
+
 // The window cannot be built headless, so the other rows read source text. Each one catches a change of the text it quotes,
 // and nothing else: text that is there can still be skipped at run time (a `return` between two quotes is not seen).
 // This row: the quoted decision, that it comes before the one icon write, that a picture which could not be made leaves right before
