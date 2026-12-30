@@ -57,7 +57,6 @@ Outcome outcome_of(const std::vector<std::string> & arguments)
 // back (PlaybackSettingsSnapshot in test_main.cpp).
 TEST(WrongTestSelection, EndsTheRunWithItsOwnCode)
 {
-    if (selection_rows::this_is_a_child()) SKIP_TEST("this run was started by this test");
     ASSERT_EQ(0, selection_rows::count_wrong(selection_rows::refused(
         QStringLiteral("PlaybackRgb16ToRgb8.AHelperModeIsOnlyTheFirstArgument"),
         QStringLiteral("PlaybackRgb16ToRgb8.TheHelperModeIsReadBeforeQtEditsTheArguments"))));
@@ -65,7 +64,6 @@ TEST(WrongTestSelection, EndsTheRunWithItsOwnCode)
 
 TEST(SelectionWithAnOptionOfQt, IsReadAfterQtTookIt)
 {
-    if (selection_rows::this_is_a_child()) SKIP_TEST("this run was started by a test");
     ASSERT_EQ(0, selection_rows::count_wrong(selection_rows::refused_with_an_option_of_qt(
         QStringLiteral("PlaybackRgb16ToRgb8.AHelperModeIsOnlyTheFirstArgument"))));
 }

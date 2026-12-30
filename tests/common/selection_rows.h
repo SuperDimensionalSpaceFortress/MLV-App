@@ -24,9 +24,9 @@ struct Row
     QString says; // a refused run (exitCode not 0): the whole error line; else the end of the summary line
 };
 
-// 1 in every child. The test that starts the rows skips itself there, so a selection that by mistake runs everything still ends.
+// Set in every child. A child starts no rows, so a selection that by mistake runs everything still ends. A test that has rows to run
+// fails there and does not skip itself: with the variable left in a shell it is red, not green without a row.
 const char kChildVariable[] = "MLVAPP_TEST_SELECTION_CHILD";
-inline bool this_is_a_child() { return qgetenv(kChildVariable) == "1"; }
 
 // Written out, not taken from minitest.h: callers outside these programs read the numbers.
 const int kSelectedNoTest = 7;
@@ -108,6 +108,9 @@ inline QList<Row> refused_with_an_option_of_qt(const QString & known)
 // Runs every row and prints one line for each; returns how many ended in another way than the row says.
 inline int count_wrong(const QList<Row> & rows)
 {
+    if (qEnvironmentVariableIsSet(kChildVariable)) {
+        minitest::fail(__FILE__, __LINE__, "the rows can start", std::string(kChildVariable) + " is set, as in a child of the rows");
+    }
     int wrong = 0;
     for (const Row & row : rows) {
         QProcess child;

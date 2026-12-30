@@ -4,12 +4,17 @@
 #include "../common/minitest.h"
 #include "../common/selection_rows.h"
 
+// A skipped test for the row that counts one. It checks nothing by itself.
+TEST(SelectionRowsChild, HasOneTestThatSkipsItself)
+{
+    if (qEnvironmentVariableIsSet(selection_rows::kChildVariable)) SKIP_TEST("this run was started by the rows");
+}
+
 TEST(WrongTestSelection, EndsTheRunWithItsOwnCode)
 {
-    if (selection_rows::this_is_a_child()) SKIP_TEST("this run was started by this test");
     const QString known = QStringLiteral("BatchRunnerCli.AnOutputNamedLikeAReservedPartialIsRefused");
     const QString other = QStringLiteral("BatchRunnerCli.AStandInMarkHasABoundedSize");
-    const QString skipped = QStringLiteral("WrongTestSelection.EndsTheRunWithItsOwnCode"); // this test, in a child
+    const QString skipped = QStringLiteral("SelectionRowsChild.HasOneTestThatSkipsItself");
     const QString filter = QStringLiteral("--gtest_filter=");
     const QString expect = QStringLiteral("--expect-selected");
     QList<selection_rows::Row> rows = selection_rows::refused(known, other);
@@ -50,7 +55,6 @@ TEST(WrongTestSelection, EndsTheRunWithItsOwnCode)
 // The run of adversary 2c67c72d A1: the title of a window is no filter, so the first filter counts, as before this card.
 TEST(SelectionWithAnOptionOfQt, IsReadAfterQtTookIt)
 {
-    if (selection_rows::this_is_a_child()) SKIP_TEST("this run was started by a test");
     const QString known = QStringLiteral("BatchRunnerCli.AnOutputNamedLikeAReservedPartialIsRefused");
     const QString other = QStringLiteral("BatchRunnerCli.AStandInMarkHasABoundedSize");
     const QString filter = QStringLiteral("--gtest_filter=");
