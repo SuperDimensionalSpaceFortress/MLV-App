@@ -1705,8 +1705,10 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     // Temperature -1 on a first solve: the camera's balance goes into the processing object too, before the first analysis
     // picture is rendered, because the viewer solves from there. A manual Dual ISO clip keeps its pictures at the opened
     // balance, and 6000 K / 0 is not pushed: that is the opened balance already.
+    const ReceiptSettings entryReceipt = *receipt;
     const int entryReceiptTemperature = receipt->temperature();
     const int entryReceiptTint = receipt->tint();
+    const int liveChromaSmoothOnEntry = mlvObject->llrawproc ? llrpGetChromaSmoothMode( mlvObject ) : 0;
     const bool cameraBalance = !receipt->lookAssistBaselineValid() && entryReceiptTemperature == -1
                             && !useManualDualIsoAnchor( mlvObject );
     resolveLookAssistBaselineWhiteBalance( receipt, mlvObject );
@@ -1731,18 +1733,28 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         processingSetWhiteBalance( processingObject, liveKelvinOnEntry, liveTintOnEntry );
     };
     // Every return of false below, a skip or a deadline: a solve at the camera's balance gives back the entry balance and leaves
-    // no valid baseline. What it already wrote into the receipt goes back to that baseline first, or the next solve would take it
-    // for the user's look. Raw levels: only the skips give them back, themselves.
+    // no valid baseline. A skip cleared the baseline and has written nothing else. A solve that is cut short gives the whole
+    // receipt back, or the next one would take what this one wrote for the user's look, and its chroma smoothing. Raw levels:
+    // only the skips give them back, themselves. Nothing in here can throw: it also runs while an exception leaves the solve.
     auto giveBackOnFailure = qScopeGuard( [&]()
     {
         if( !cameraBalance ) return;
-        const int rawBlack = receipt->rawBlack(), rawWhite = receipt->rawWhite();
-        try { restoreHeadlessLookAssistBaseline( receipt ); }
-        catch( ... ) {}   // also runs while an exception leaves the solve: a second one would end the process
-        receipt->setRawBlack( rawBlack );
-        receipt->setRawWhite( rawWhite );
+        if( receipt->lookAssistBaselineValid() )
+        {
+            const int rawBlack = receipt->rawBlack(), rawWhite = receipt->rawWhite();
+            *receipt = entryReceipt;
+            receipt->setRawBlack( rawBlack );
+            receipt->setRawWhite( rawWhite );
+            if( mlvObject->llrawproc && llrpGetChromaSmoothMode( mlvObject ) != liveChromaSmoothOnEntry )
+            {
+                llrpSetChromaSmoothMode( mlvObject, liveChromaSmoothOnEntry );
+                llrpResetFpmStatus( mlvObject );
+                llrpResetBpmStatus( mlvObject );
+                resetMlvCache( mlvObject );
+                resetMlvCachedFrame( mlvObject );
+            }
+        }
         giveBackEntryBalance();
-        receipt->setLookAssistBaselineValid( false );
     } );
     if( receipt->lookAssistBaselineValid() )
         restoreHeadlessLookAssistBaseline( receipt );
@@ -2134,7 +2146,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         processingSetWhiteBalance( processingObject, entryKelvin, entryRenderTint );
         // From the camera's balance, master's pass is a first solve again: it sets that balance itself (a baseline cannot carry
         // a Kelvin outside the slider's range), captures the same baseline, and gives the entry balance back itself when it fails.
-        if( cameraBalance ) { giveBackEntryBalance(); receipt->setLookAssistBaselineValid( false ); }
+        if( cameraBalance ) { *receipt = entryReceipt; giveBackEntryBalance(); }
         giveBackOnFailure.dismiss();
         // The daylight pass's solver and analysis renders leave the single cached debayered frame behind; master's pass
         // debayers its own.
