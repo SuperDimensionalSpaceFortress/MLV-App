@@ -184,6 +184,21 @@ class HandoffLinesOfTheCurrentSource(unittest.TestCase):
         self.assertEqual(result["presentation_window"]["play_to_first_present_ms"], 12.5)
         self.assertEqual(result["window_swap_trace"]["playback_window"]["play_to_first_swap_ms"], 12.5)
 
+    def test_a_row_and_its_swap_that_name_two_returns_are_refused(self):
+        # The input of review finding A1 of 9ab80b54: every swap is dated 1 ms before its row, with the stop between the last two times.
+        texture = handoffs.PIPELINES[4]
+        options = dict(pipeline=texture, presenter="cuda_amaze", pace="paced", require_swap_trace=True, require_stop_clock=True)
+        def shifted(line):
+            if "swap_batch" in line:
+                return re.sub(r"(?<=[=;])(\d+),(\d+)\.", lambda m: f"{m[1]},{int(m[2]) - 1}.", line)
+            return line.replace("stop_qpc_ms=428.000", "stop_qpc_ms=427.000").replace("tail_gap_ms=5.500", "tail_gap_ms=6.500").replace(
+                "new_frame_swap_fps=" + f"{9000 / 333.5:.3f}", "new_frame_swap_fps=" + f"{9000 / 334.5:.3f}")
+        with self.assertRaisesRegex(ValueError, "the row of request 14 says its swap returned at 99.500 ms, the swap record says 98.500"):
+            audit([shifted(line) for line in run(pipeline=texture, unpaced=False)], **options)
+        # The app writes the value of the row and that of the swap from one reading of the clock.
+        self.assertEqual(WINDOW.count("noteRealSwapAt(m_lastPresentTailTiming.swap_return_stage_time);"), 2)
+        self.assertIn("return swapReturnStageSeconds > 0.0 && handoffStageSeconds == swapReturnStageSeconds;", source("PlaybackFrameHandoff.h"))
+
     def test_no_other_smoke_line_disturbs_the_record(self):
         lines = run()
         known = {re.match(r"playback_smoke\.(\w+)", line[len(PREFIX):])[1] for line in lines}

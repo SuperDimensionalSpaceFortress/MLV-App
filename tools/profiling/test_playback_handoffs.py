@@ -71,14 +71,15 @@ def dated(text, handed=None, stop=427, closed=427, start=86, kinds=None, failed=
 
 def full(text, failed=()):
     """A log() with a Play clock, with all the columns the app writes now. Its frames are handed over one after the other from the Play
-    start, a microsecond apart. failed holds the rows whose render failed."""
+    start, a microsecond apart. Those are returns of the presenter: each swap comes later, at a time of its own. failed holds the rows
+    whose render failed."""
     start = int(text.split(" start_qpc_ms=", 1)[1].split(" ", 1)[0].replace(".", ""))
     out, row = [], 0
     for line in text.replace(COLUMNS, RENDER_COLUMNS).splitlines(keepends=True):
         if "handoff_batch" in line:
             head, data = line.rstrip("\r\n").split(" data=")
             rows = data.split(";")
-            line = head + " data=" + ";".join(f"{text},0,{start + i},1,{int(i in failed)}" for i, text in enumerate(rows, row)) + "\r\n"
+            line = head + " data=" + ";".join(f"{text},0,{start + i},0,{int(i in failed)}" for i, text in enumerate(rows, row)) + "\r\n"
             row += len(rows)
         out.append(line)
     return "".join(out)
@@ -239,7 +240,7 @@ class PlaybackHandoffTests(unittest.TestCase):
         base = (retime(verbose(log(2)), 175).replace("tail_gap_ms=60.000", "tail_gap_ms=160.000")
                 .replace("gap_ms=66.000", "gap_ms=166.000").replace("new_frame_swap_fps=17.241", "new_frame_swap_fps=9.259"))
         for stop in range(101, 262):
-            text = dated(base, [98_000, 139_000], stop, 261)
+            text = dated(base, [98_000, 139_000], stop, 261, kinds=[0, 0])
             with self.subTest(stop=stop):
                 result = inspect(text, require_swap_trace=True, require_stop_clock=True)
                 app, span = result["presentation_window"], stop - 98
@@ -953,6 +954,34 @@ class ASwapIsDatedAtItsReturnOrItsTimeIsUnknown(unittest.TestCase):
                     for name in names:
                         self.assertEqual(got[name], true[name] if dated else None, name)
                 self.assertEqual("unknown_swap_times" in got, not all(marks))
+
+    def test_a_row_and_its_swap_name_the_same_return(self):
+        # Review finding A1 of 9ab80b54. The app takes one clock value at the return of the swap and writes it in the row and in the swap
+        # record, rounded to 1 us in two ways. When the two differ by more, no figure stands on either.
+        def log_of(first, second, swaps, ring, **options):
+            text = painted(swaps, ring, **options)
+            for old, new in (("86000,0,0", f"{first},1,0"), ("86001,0,0", f"{second},1,0")):
+                self.assertEqual(text.count(old), 1)
+                text = text.replace(old, new)
+            return text
+        swaps = [(100, 14), (120, 14), (150, 15)]
+        for ring in (False, True):
+            for first in (99_999, 100_000, 100_001):
+                result = inspect(log_of(first, 150_000, swaps, ring), **self.OPTIONS)
+                self.assertEqual(result["window_swap_trace"]["playback_window"]["play_to_first_swap_ms"], 14)
+            for first, second in ((99_998, 150_000), (100_002, 150_000), (100_000, 149_000), (100_000, 150_002),
+                                  (120_000, 150_000)):       # the last one is the time of the repaint
+                with self.subTest(ring=ring, first=first, second=second):
+                    told, swap = (first, 100_000) if first not in range(99_999, 100_002) else (second, 150_000)
+                    with self.assertRaisesRegex(ValueError, f"the row of request {14 if swap == 100_000 else 15} says its swap returned at "
+                                                            f"{told / 1000:.3f} ms, the swap record says {swap / 1000:.3f}"):
+                        inspect(log_of(first, second, swaps, ring), **self.OPTIONS)
+            # A swap that Qt made is no return, so the app's own swap after it is the one of the row. Without one the row is contradicted.
+            inspect(log_of(120_000, 150_000, swaps, ring, returned=[0, 1, 1]), **self.OPTIONS)
+            with self.assertRaisesRegex(ValueError, "the row of request 14 says its swap returned at 100.000 ms, the swap record says none"):
+                inspect(log_of(100_000, 150_000, swaps, ring, returned=[0, 0, 1]), **self.OPTIONS)
+            # An older log does not say which swap times are returns.
+            inspect(log_of(90_000, 150_000, swaps, ring, returned=False), **self.OPTIONS)
 
     def test_a_repaint_of_before_play_by_qt_leaves_the_figures_of_this_play_known(self):
         for ring in (False, True):
