@@ -21,6 +21,7 @@ extern "C" {
 #include <QJsonObject>
 #include "LookAssistRecoveryModel.h"
 #include <QFileInfo>
+#include <QScopeGuard>
 #include <QtGlobal>
 
 #include <algorithm>
@@ -1717,19 +1718,32 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     cameraKelvin = cameraKelvin == -1 ? receipt->temperature() : qBound( 0, cameraKelvin, 1000000 );
     const double liveKelvinOnEntry = processingGetWhiteBalanceKelvin( processingObject );
     const double liveTintOnEntry = processingGetWhiteBalanceTint( processingObject );
-    const bool cameraBalancePushed = cameraBalance && ( cameraKelvin != 6000 || receipt->tint() != 0 );
-    if( cameraBalancePushed )
+    if( cameraBalance && ( cameraKelvin != 6000 || receipt->tint() != 0 ) )
         processingSetWhiteBalance( processingObject, cameraKelvin, receipt->tint() / 10.0 );
-    // For the exits below that skip the analysis. The stored tint is set first, so the setter keeps it to the last bit.
+    // The stored tint is set first, so the setter keeps it to the last bit.
     const auto giveBackEntryBalance = [&]()
     {
-        if( !cameraBalance ) return;
         receipt->setTemperature( entryReceiptTemperature );
         receipt->setTint( entryReceiptTint );
-        if( !cameraBalancePushed ) return;
+        if( processingGetWhiteBalanceKelvin( processingObject ) == liveKelvinOnEntry
+         && processingGetWhiteBalanceTint( processingObject ) == liveTintOnEntry ) return;
         processingObject->wb_tint = liveTintOnEntry;
         processingSetWhiteBalance( processingObject, liveKelvinOnEntry, liveTintOnEntry );
     };
+    // Every return of false below, a skip or a deadline: a solve at the camera's balance gives back the entry balance and leaves
+    // no valid baseline. What it already wrote into the receipt goes back to that baseline first, or the next solve would take it
+    // for the user's look. Raw levels: only the skips give them back, themselves.
+    auto giveBackOnFailure = qScopeGuard( [&]()
+    {
+        if( !cameraBalance ) return;
+        const int rawBlack = receipt->rawBlack(), rawWhite = receipt->rawWhite();
+        try { restoreHeadlessLookAssistBaseline( receipt ); }
+        catch( ... ) {}   // also runs while an exception leaves the solve: a second one would end the process
+        receipt->setRawBlack( rawBlack );
+        receipt->setRawWhite( rawWhite );
+        giveBackEntryBalance();
+        receipt->setLookAssistBaselineValid( false );
+    } );
     if( receipt->lookAssistBaselineValid() )
         restoreHeadlessLookAssistBaseline( receipt );
     else
@@ -1761,7 +1775,6 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             .arg( raw_w )
             .arg( raw_h ) );
         restoreHeadlessRawLevels( levelsBeforeAutoFix, receipt, mlvObject, processingObject );
-        giveBackEntryBalance();
         return false;
     }
 
@@ -1782,7 +1795,6 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             .arg( width )
             .arg( height ) );
         restoreHeadlessRawLevels( levelsBeforeAutoFix, receipt, mlvObject, processingObject );
-        giveBackEntryBalance();
         return false;
     }
 
@@ -1808,7 +1820,6 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             .arg( width )
             .arg( height ) );
         restoreHeadlessRawLevels( levelsBeforeAutoFix, receipt, mlvObject, processingObject );
-        giveBackEntryBalance();
         return false;
     }
 
@@ -2122,8 +2133,9 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         processingObject->wb_tint = entryRenderTint;
         processingSetWhiteBalance( processingObject, entryKelvin, entryRenderTint );
         // From the camera's balance, master's pass is a first solve again: it sets that balance itself (a baseline cannot carry
-        // a Kelvin outside the slider's range), captures the same baseline, and gives the entry balance back when it skips.
+        // a Kelvin outside the slider's range), captures the same baseline, and gives the entry balance back itself when it fails.
         if( cameraBalance ) { giveBackEntryBalance(); receipt->setLookAssistBaselineValid( false ); }
+        giveBackOnFailure.dismiss();
         // The daylight pass's solver and analysis renders leave the single cached debayered frame behind; master's pass
         // debayers its own.
         const int cachedFrameBefore = mlvObject->current_cached_frame_active;
@@ -2656,6 +2668,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         .arg( lookAssistDecisionLogFields( stats, decisionTrace ) )
         .arg( lookAssistFlavorName( flavor ) ) );
 
+    giveBackOnFailure.dismiss();
     return true;
 }
 
