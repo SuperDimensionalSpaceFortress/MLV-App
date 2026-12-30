@@ -6545,23 +6545,23 @@ static int llrawproc_diso_phase_ask(const llrawprocObject_t * shared, int reduce
     return hint;
 }
 
-/* Which patterns this source has voted for on that camera number, bit 0..3. A number that can not vote counts as all four.
- * Called with llrawproc_mutex held. */
-static int llrawproc_diso_phase_known(const llrawprocObject_t * shared, int reduced, uint32_t camera_frame)
+/* The patterns that would contradict the law of the full or of the reduced votes on that camera number, bit 0..3. Called with
+ * llrawproc_mutex held. */
+static int llrawproc_diso_phase_doubt(const llrawprocObject_t * shared, uint32_t camera_frame)
 {
-    if (!shared->diso_phase_measured_tried) return 0;
-    const uint64_t place = (uint64_t)camera_frame - shared->diso_phase_measured_first;
-    if (place >= shared->diso_phase_measured_count) return 15;
-    return (shared->diso_phase_measured[place] >> (reduced ? 4 : 0)) & 15;
+    const int full = dualiso_phase_model_predict(&shared->diso_phase, DUALISO_PHASE_SOURCE_FULL, camera_frame);
+    const int reduced = dualiso_phase_model_predict(&shared->diso_phase, DUALISO_PHASE_SOURCE_REDUCED, camera_frame);
+    return (full ? 15 & ~(1 << (full - 1)) : 0) | (reduced ? 15 & ~(1 << (reduced - 1)) : 0);
 }
 
 /* Called with llrawproc_mutex held, on every frame: sets or clears the worker's hint, answer and camera frame number. The
  * number comes from the clip's index of the frame this thread announced (mlv_pipeline_capture_set_current_frame). Without one,
  * and in a DNG folder or an MC RAW clip, whose index holds ordinals that hide a lost frame, a frame neither predicts nor
  * votes. The same holds for a known-bad frame: the clip names the good frame that is held in its place (lock-free lookup), but
- * when frames were marked bad after the decode, that is not the one whose pixels are here. A bad mark is final, so a frame
- * that is not bad now was decoded under its own number. The viewer draws a held frame by asking for the good one, so that
- * request has its own number. A DNG export decodes the entry itself. */
+ * when frames were marked bad after the decode, that is not the one whose pixels are here. Such a frame is drawn as without a
+ * law, also when the caller did decode the good one and announced the request. A bad mark is final, so a frame that is not
+ * bad now was decoded under its own number, and a mark that comes later changes neither the pixels nor the number. A DNG
+ * export decodes the entry itself. */
 static void llrawproc_diso_phase_begin_locked(mlvObject_t * video,
                                               llrawprocWorkerState_t * worker,
                                               int reduced,
@@ -6575,7 +6575,7 @@ static void llrawproc_diso_phase_begin_locked(mlvObject_t * video,
     scratch->phase_answer = 0;
     scratch->phase_has_camera_frame = 0;
     scratch->phase_camera_frame = 0;
-    scratch->phase_known = 15;
+    scratch->phase_doubt = 0;
     if (isolated_analysis || !video->video_index || frame_index >= video->frames) return;
     if (video->MLVI.videoClass & (MLV_VIDEO_CLASS_FLAG_MCRAW | MLV_VIDEO_CLASS_FLAG_DNGSEQ)) return;
 
@@ -6588,7 +6588,7 @@ static void llrawproc_diso_phase_begin_locked(mlvObject_t * video,
     scratch->phase_held = (uint64_t)source != frame_index;
     scratch->phase_serial = ++shared->diso_phase.last_serial;
     if (scratch->phase_held) return;
-    scratch->phase_known = llrawproc_diso_phase_known(shared, reduced, scratch->phase_camera_frame);
+    scratch->phase_doubt = llrawproc_diso_phase_doubt(shared, scratch->phase_camera_frame);
     scratch->phase_hint = llrawproc_diso_phase_ask(shared, reduced, scratch->phase_camera_frame);
 }
 
@@ -6635,12 +6635,14 @@ static void llrawproc_diso_phase_vote_locked(mlvObject_t * video, const llrawpro
                              known);
 }
 
-/* 1 when this run applied the recon with a row pattern it measured on a numbered frame. */
+/* 1 when this run applied the recon with a row pattern the full detector named on a numbered frame. A pattern only the cheap
+ * probe confirms is the cached one, so it is not published either. */
 static int llrawproc_diso_phase_vote_pending(const llrawprocWorkerState_t * worker)
 {
     return g_llrawproc_last_dual_iso_outcome == LLRP_DUAL_ISO_OUTCOME_APPLIED
         && worker->diso_full20bit_scratch.phase_has_camera_frame
-        && worker->diso_full20bit_scratch.phase_answer > 0;
+        && worker->diso_full20bit_scratch.phase_answer > 0
+        && !worker->diso_full20bit_scratch.phase_unproven;
 }
 
 /* Called with llrawproc_mutex held, once at the end of a run, after its results were published. pattern_published: the run

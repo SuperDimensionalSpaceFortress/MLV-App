@@ -59,7 +59,10 @@ enum
 
 /* DUALISO-DIM-STRETCH-FROZEN-ROW-PHASE-1: the law a clip shows for its row pattern, that
  * is one step s and one offset o with index p (0..3, iso_patterns order) of camera frame n
- * = (o + s*n) mod 4. A vote is a distinct pair of camera frame number and MEASURED pattern.
+ * = (o + s*n) mod 4. A vote is a distinct pair of camera frame number and MEASURED pattern:
+ * one the full detector named. It names every pattern that replaces the cached one; a frame that
+ * shows the cached one is put to it only when that contradicts a law, so a clip that stands
+ * still learns none and needs none.
  * It is as old as the first run that measured it, and a run is as old as the serial it drew at
  * its start, so it does not matter in which order runs end, also when two of them measure one
  * pair. The law is computed from the newest DUALISO_PHASE_VOTES votes of each source (full
@@ -225,17 +228,19 @@ typedef struct
     /* DUALISO-DIM-STRETCH-FROZEN-ROW-PHASE-1, per frame. Caller in: the pattern the clip's
      * law predicts, used only where a cached pattern would be kept without a measurement,
      * the camera frame number, 1 in phase_held when the clip names another frame than the one
-     * asked for, the serial of this run, and in phase_known the patterns (bit 0..3 = index) that
-     * need no proof on this frame, because it voted for them before or can not vote. Resolver
-     * out: the pattern measured on this frame and used for it. A prediction is never written to
-     * the cached pattern (*iso_pattern), so no later run can take it for a measurement. Hint and
-     * answer: 0 = none, 1..4 = pattern index + 1. */
+     * asked for, the serial of this run, and in phase_doubt the patterns (bit 0..3 = index) that
+     * would contradict a law of the clip on this frame. Resolver out: the pattern measured on
+     * this frame and used for it, and 1 in phase_unproven when only the cheap probe says so,
+     * which is enough to keep the cached pattern but not for a vote. A prediction is never
+     * written to the cached pattern (*iso_pattern), so no later run can take it for a
+     * measurement. Hint and answer: 0 = none, 1..4 = pattern index + 1. */
     int phase_hint;
     int phase_answer;
     int phase_has_camera_frame;
     uint32_t phase_camera_frame;
     int phase_held;
-    int phase_known;
+    int phase_doubt;
+    int phase_unproven;
     uint64_t phase_serial;
 } dualiso_full20bit_scratch_t;
 

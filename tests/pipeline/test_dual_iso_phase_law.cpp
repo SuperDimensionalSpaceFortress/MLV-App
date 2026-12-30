@@ -733,7 +733,7 @@ TEST(DualIsoPhaseLaw, Red22AReplayDoesNotBringAContradictedLawBack)
         ASSERT_EQ(row(18, movingPattern(15)), row(18, clip.run(18, movingPattern(15), Light::Undecided)));  // the cache
         ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
     }
-    for (uint64_t i = 19; i < 35; ++i) ASSERT_EQ(movingPattern(clip.camera(i)), clip.runMoving(i, Light::Decided));
+    for (uint64_t i = 20; i < 36; ++i) ASSERT_EQ(movingPattern(clip.camera(i)), clip.runMoving(i, Light::Decided));
     ASSERT_EQ(row(18, movingPattern(18)), row(18, clip.runMoving(18, Light::Undecided)));  // sixteen new ones do
 }
 
@@ -750,8 +750,8 @@ TEST(DualIsoPhaseLaw, Red22bAReplayDoesNotOutlastAContradictionByTheOtherRoute)
     ASSERT_EQ(row(20, 3), row(20, clip.run(20, 3, Light::Undecided)));
 }
 
-// A clip with dim frames and two frames that measure another pattern, played in a loop: from the second pass on nothing new is
-// measured, so every pass draws the same patterns.
+// A clip with dim frames and two frames that measure another pattern, played in a loop: every measured frame shows another
+// pattern than the one before it, so all of them vote in the first pass, and every later pass draws the same patterns.
 TEST(DualIsoPhaseLaw, AClipPlayedInALoopIsDrawnTheSameOnEveryLaterPass)
 {
     Clip clip;
@@ -776,7 +776,7 @@ TEST(DualIsoPhaseLaw, Red17AReducedVoteDoesNotReviveTheFullLawOverASeededPattern
     std::vector<uint16_t> seed = makeFrame(1, Light::Decided);
     llrpEnsureDualIsoPatternSeeded(clip.video, seed.data(), kSize, kSize);
     ASSERT_EQ(-2, clip.cached());
-    ASSERT_EQ(1, clip.runReduced(17, makeFrame(1, Light::Decided), kSize, kSize));
+    ASSERT_EQ(3, clip.runReduced(19, makeFrame(3, Light::Decided), kSize, kSize));  // votes: not the cached pattern
     ASSERT_EQ(row(18, 1), row(18, clip.run(18, 1, Light::Undecided)));
     ASSERT_EQ(row(18, 1), row(18, clip.runReduced(18, makeFrame(1, Light::Undecided), kSize, kSize)));
 }
@@ -804,20 +804,21 @@ TEST(DualIsoPhaseLaw, Red27AReplayDoesNotReviveALawStoppedByASeededPattern)
     }
 }
 
-// Two places in the clip carry camera number 0. The second one shows a pair that was measured before, so it must not push
+// Two places in the clip carry camera number 1. The second one shows a pair that was measured before, so it must not push
 // the contradiction of frame 17 out of the votes.
 TEST(DualIsoPhaseLaw, Red28ARepeatedCameraNumberInAnotherPlaceIsNoNewEvidence)
 {
     Clip clip;
-    clip.video->video_index[33].frame_number = 0;
+    clip.video->video_index[33].frame_number = 1;
     for (uint32_t i = 0; i < 33; ++i)
     {
         const int pattern = i == 17 ? 3 : movingPattern(i);
         ASSERT_EQ(pattern, clip.run(i, pattern, Light::Decided));
     }
-    ASSERT_EQ(movingPattern(0), clip.run(33, movingPattern(0), Light::Decided));
+    ASSERT_NE(movingPattern(1), movingPattern(32));  // so the full detector names it and it could vote
+    ASSERT_EQ(movingPattern(1), clip.run(33, movingPattern(1), Light::Decided));
     ASSERT_EQ(0, movingPattern(34));  // what the law without frame 17 says
-    ASSERT_EQ(row(34, 2), row(34, clip.run(34, 2, Light::Undecided)));
+    ASSERT_EQ(row(34, 1), row(34, clip.run(34, 1, Light::Undecided)));
     ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
 }
 

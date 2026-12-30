@@ -375,69 +375,38 @@ TEST(DualIsoPhaseModel, ResolverUsesTheHintOnlyWhereItMeasuredNothing)
     ASSERT_EQ(0, explicitPattern.answer);
 }
 
-// A dim-path decision (rows 32 and 16 over black, no texture) that names the cached pattern: the cheap probe reads it and the
-// full detector refuses it, so it is no answer, unless the frame needs no proof. The pattern used is the cached one in each case.
-TEST(DualIsoPhaseModel, ADimDecisionThatMatchesTheCacheNeedsTheFullDetector)
+// Rows 0 and 1 bright, pattern 0 cached. The cheap probe's word keeps the cache in each case; it is proven only when the pattern
+// would contradict a law of the clip and the full detector agrees. The flat frames are the ones it refuses.
+TEST(DualIsoPhaseModel, OnlyTheFullDetectorProvesAPatternThatIsCachedAlready)
 {
-    std::vector<uint16_t> flat(128 * 128);
-    for (int y = 0; y < 128; ++y)
-        std::fill_n(flat.begin() + y * 128, 128, static_cast<uint16_t>(1024 + ((y & 3) < 2 ? 32 : 16)));
-    for (const int known : {0, 1, 14, 15})
-    {
-        dualiso_full20bit_scratch_t scratch = {};
-        scratch.phase_known = known;
-        std::vector<uint16_t> frame = flat;
-        int isoPattern = -1, autoCorrection = -1, blackDelta = -1;
-        double evCorrection = 1.0;
-        dualiso_gpu_recon_state_t state = {};
-        (void)diso_prepare_gpu_recon_state(rawInfo(), frame.data(), 0, 100, 1600, &isoPattern, &autoCorrection,
-                                           &evCorrection, &blackDelta, 1, 0, 1, 0, 0, 1, &scratch, &state);
-        dualiso_full20bit_timing_t timing;
-        dualiso_debug_get_full20bit_timing(&timing);
-        ASSERT_EQ(1, timing.phase_implied_pattern);
-        ASSERT_EQ(static_cast<int>(DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE), timing.pattern_source);
-        ASSERT_EQ((known & 1) ? 1 : 0, scratch.phase_answer);
-        free_dualiso_full20bit_scratch(&scratch);
-    }
-}
-
-// Prints what the proof of a dim-path decision costs on a 1920x1080 frame: the row-pattern stage with and without it.
-TEST(DualIsoPhaseModel, ReportsTheCostOfTheProof)
-{
-    struct raw_info raw = rawInfo();
-    raw.width = 1920;
-    raw.height = 1080;
-    raw.pitch = 3840;
-    raw.frame_size = raw.pitch * raw.height;
-    raw.active_area.x2 = raw.width;
-    raw.active_area.y2 = raw.height;
-    std::vector<uint16_t> frame(static_cast<size_t>(1920) * 1080);
-    for (int y = 0; y < 1080; ++y)
-        for (int x = 0; x < 1920; ++x)
-        {
-            const double scene = 0.1 + 1.8 * static_cast<double>((x / 16 + y / 16) % 64) / 63.0;
-            frame[static_cast<size_t>(y) * 1920 + x] =
-                static_cast<uint16_t>(1024 + static_cast<int>(((y & 3) < 2 ? 100 : 6) * scene) + ((x * 3 + y * 5) & 7) - 4);
-        }
-    double best[2] = {1e30, 1e30};
-    for (int again = 0; again < 5; ++again)
-        for (const int proof : {0, 1})
+    const auto flat = [](int bright, int dark) {
+        std::vector<uint16_t> frame(128 * 128);
+        for (int y = 0; y < 128; ++y)
+            std::fill_n(frame.begin() + y * 128, 128, static_cast<uint16_t>(1024 + ((y & 3) < 2 ? bright : dark)));
+        return frame;
+    };
+    const struct { std::vector<uint16_t> frame; bool detectorAgrees; } inputs[] = {
+        {texturedFrame(150, 9), true}, {texturedFrame(600, 40), true}, {flat(32, 16), false}, {flat(400, 20), false}};
+    for (const auto & input : inputs)
+        for (const int doubt : {0, 1, 14, 15})
         {
             dualiso_full20bit_scratch_t scratch = {};
-            scratch.phase_known = proof ? 0 : 15;
+            scratch.phase_doubt = doubt;
+            scratch.phase_unproven = 1;  // left over from another frame
+            std::vector<uint16_t> frame = input.frame;
             int isoPattern = -1, autoCorrection = -1, blackDelta = -1;
             double evCorrection = 1.0;
             dualiso_gpu_recon_state_t state = {};
-            (void)diso_prepare_gpu_recon_state(raw, frame.data(), 0, 100, 1600, &isoPattern, &autoCorrection,
+            (void)diso_prepare_gpu_recon_state(rawInfo(), frame.data(), 0, 100, 1600, &isoPattern, &autoCorrection,
                                                &evCorrection, &blackDelta, 1, 0, 1, 0, 0, 1, &scratch, &state);
             dualiso_full20bit_timing_t timing;
             dualiso_debug_get_full20bit_timing(&timing);
+            ASSERT_EQ(1, timing.phase_implied_pattern);
+            ASSERT_EQ(static_cast<int>(DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE), timing.pattern_source);
             ASSERT_EQ(1, scratch.phase_answer);
-            best[proof] = std::min(best[proof], timing.pattern_ms);
+            ASSERT_EQ(((doubt & 1) && input.detectorAgrees) ? 0 : 1, scratch.phase_unproven);
             free_dualiso_full20bit_scratch(&scratch);
         }
-    std::printf("[phase-model] row-pattern stage of a dim 1920x1080 frame, best of 5: %.2f ms, with the proof %.2f ms\n",
-                best[0], best[1]);
 }
 
 // Prints the cost of one frame's model work (two predictions and one vote). No bound is asserted: a wall clock proves

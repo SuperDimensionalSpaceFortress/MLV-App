@@ -7458,6 +7458,7 @@ static int dualiso_resolve_iso_pattern_frame(struct raw_info raw_info,
     g_dualiso_full20bit_timing.phase_cached_pattern = 0;
     g_dualiso_full20bit_timing.phase_implied_pattern = 0;
     scratch->phase_answer = 0;
+    scratch->phase_unproven = 0;
 
     if (!*iso_pattern)
     {
@@ -7533,14 +7534,14 @@ static int dualiso_resolve_iso_pattern_frame(struct raw_info raw_info,
                     g_dualiso_full20bit_timing.phase_implied_pattern = implied + 1;
                 if (implied == cached_idx)
                 {
-                    /* The cache is kept either way. A dim-path decision is a measurement only when
-                     * the full detector agrees, here as below: else the votes of a clip would
-                     * depend on the pattern that happens to be cached. Asked once per pair. */
+                    /* The cheap probe's word keeps the cache, but only the full detector's makes a
+                     * vote. It runs here only when this pattern would contradict a law of the clip. */
                     int fresh[4];
-                    if (!dim_path || (scratch->phase_known & (1 << cached_idx))
-                        || (identify_bright_and_dark_fields(raw_info, image_data, rggb, fresh, scratch)
-                            && memcmp(fresh, iso_patterns[cached_idx], 4 * sizeof(int)) == 0))
-                        scratch->phase_answer = cached_idx + 1;
+                    scratch->phase_answer = cached_idx + 1;
+                    scratch->phase_unproven =
+                        !((scratch->phase_doubt & (1 << cached_idx))
+                          && identify_bright_and_dark_fields(raw_info, image_data, rggb, fresh, scratch)
+                          && memcmp(fresh, iso_patterns[cached_idx], 4 * sizeof(int)) == 0);
                 }
                 else
                 {
