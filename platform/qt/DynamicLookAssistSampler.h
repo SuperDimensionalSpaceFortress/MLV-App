@@ -678,7 +678,8 @@ public:
     static bool finishPendingCurve( ReceiptSettings &receipt, mlvObject_t *open, const QString &clipPath )
     {
         const lookassist::PendingLookCurve owed = receipt.pendingLookCurve();
-        if( !owed.inputs || !open ) return false;
+        // Another file can have taken the name of the clip while an export waited. Its light has nothing to do with this grade.
+        if( !owed.inputs || !isOfSource( *owed.inputs, open ) ) return false;
         const int totalFrames = int( getMlvFrames( open ) );
         Job job;
         job.clipPath = clipPath;
@@ -786,6 +787,12 @@ public:
     {
         const QByteArray stamp = visual_capture_source_difference::SourceWriteGuard::openStamp( clip->file, clip->filenum );
         return stamp.isEmpty() ? QByteArray() : stamp + clipIndex( clip );
+    }
+
+    // Whether an open clip is the one that the solver measured. When that is not known, it is not.
+    static bool isOfSource( const lookassist::LookAssistCurveInputs &inputs, const mlvObject_t *open )
+    {
+        return open && !inputs.source.isEmpty() && inputs.source == sourceId( open );
     }
 
     // The rest of openConfiguredClip() for a job with solverStart. The export's solver samples before the sliders and the

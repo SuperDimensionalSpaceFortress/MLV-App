@@ -21730,6 +21730,7 @@ void MainWindow::resumePendingLookAssistAfterPlayStop()
     clearLookAssistPendingAfterPlay();
     if( !shouldResume || !allowed || !allowed() || !receiptOwnedByLoadedClip( "look-assist-after-play-stop" ) )
     {
+        if( m_lookAssistResumeSuppressDepth == 0 ) resumeOwedLookCurve();
         return;
     }
     if( m_lookAssistResumeSuppressDepth > 0 )
@@ -21761,6 +21762,7 @@ void MainWindow::executePendingLookAssistResume( ReceiptSettings *targetReceipt,
      || m_lookAssistManualEditSerial != expectedManualEditSerial
      || !receiptOwnedByLoadedClip( "look-assist-after-play-stop" ) )
     {
+        resumeOwedLookCurve();
         return;
     }
     if( m_lookAssistResumeSuppressDepth > 0 )
@@ -22582,6 +22584,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         const auto solveGeneration = m_dynamicLookAssistSampler.generation();
         const auto expectedStamp = m_clipOpenSourceStamp;
         QByteArray measuredStamp;
+        QByteArray curveSource;   // the private clip, for the sampler of the deferred curve
         llrawprocObject_t measuredRaw{};   // for its settings only: what it points to is freed with the private clip
         bool solved = false;
         const rawlevels::Policy policy = rawLevelsImportPolicy( false );
@@ -22628,6 +22631,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             if( external && expectedDarkFrame != ReceiptApplier::loadedDarkFrameDigest( video.get() ) )
                 solved = false;
             if( solved ) measuredRaw = *video->llrawproc;
+            if( solved && decision.curveDownscale > 0 ) curveSource = DynamicLookAssistSampler::sourceId( video.get() );
             if( solved && decision.measuredAnchor >= 0 )
                 measuredStamp = visual_capture_source_difference::SourceWriteGuard::openStamp(
                     video->file, video->filenum );
@@ -22655,7 +22659,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             copyLookAssistControls( entry, &grade );
             if( decision.curveDownscale > 0 )
                 entry.curveInputs = std::make_shared<const LookAssistCurveInputs>( LookAssistCurveInputs{
-                    grade, decision.curveDownscale, decision.curveAnchor, decision.bounds, measuredRaw, decision.curveRaw } );
+                    grade, decision.curveDownscale, decision.curveAnchor, decision.bounds, measuredRaw, decision.curveRaw, curveSource } );
             // The private solve already measured the export grade. Sampling the
             // post-grade GUI a second time can flatten its white-balance curve.
             // Only this visit's fresh measurements can satisfy automated Play.
@@ -28246,6 +28250,9 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     // itself, as on every other route.
     const auto solversCut = [totalFrames]( const lookassist::LookAssistCurveInputs &inputs )
     { return DynamicLookAssistSampler::solverCut( inputs, totalFrames ); };
+    // The clip can have been opened again since, from another file under its name. The curve that is owed was of the file before.
+    if( const auto owed = receipt->pendingLookCurve().inputs;
+        owed && !DynamicLookAssistSampler::isOfSource( *owed, m_pMlvObject ) ) receipt->setPendingLookCurve( {} );
     if( offeredInputs && !receipt->pendingLookCurve().inputs && receipt->lookAssistEnabled() && receipt->lookAssistDynamic()
         && lookassist::canonicalizeLookAssistKeyframes( receipt->lookAssistKeyframes() ).isEmpty()
         && solversCut( *offeredInputs ).first < solversCut( *offeredInputs ).second )
@@ -28827,6 +28834,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 totalFrames, cutIn0, cutOut0, dExp, dTemp, dTint, editedCurve, &keptSavedEdit );
             const auto landedCurve = owed.edits.applied( delivered );
             const auto owedTrim = landedCurve.isDynamic() ? owed.edits : lookassist::LookAssistManualEdits();   // for the record below
+            const QString trimStops = owedTrim.stops().isEmpty() ? QString()
+                                                                 : QStringLiteral(" trim_ranges=") + owedTrim.stops();
 
             const QString deliveredKeys = landedCurve.serialize();
             const QString measuredKeys = result.curve.serialize();
@@ -28847,10 +28856,19 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             m_activeDynamicLookCurve = landedCurve;
             m_activeDynamicLookReceipt = ACTIVE_RECEIPT;
             m_sampledDarkFrame = launchDarkFrame;
+            // The credit names launchGrade. A solver's curve for editing lands on any other grade too, and then it earns none. This asks
+            // without a wait for a render: while that has the lock, the grade is not known.
+            bool sameScreen = !solverEditing;
+            if( DynamicLookAssistSampler::RawRead now; solverEditing && now.take( m_pMlvObject ) )
+            {
+                const DynamicLookAssistSampler::RawRead::Use use( now );
+                sameScreen = !launchGrade.isEmpty() && launchGrade == dynamicSamplingGrade();
+            }
             // The grade does not name the pixel maps. With others than the solver's by now, or with maps that are not known while a
             // render has them, the curve stays and earns no credit.
             const bool measured = result.allSamplesMeasured
-                && ( !solverCurve || DynamicLookAssistSampler::pixelMapsAreOnScreen( *curveInputs, m_pMlvObject, m_pProcessingObject ) );
+                && ( !solverCurve || ( sameScreen
+                     && DynamicLookAssistSampler::pixelMapsAreOnScreen( *curveInputs, m_pMlvObject, m_pProcessingObject ) ) );
             if( !measured ) m_failedAutomatedLookGeneration = result.generation;
             const QString acceptedDeliveredKeys = m_nextClipAdmission.current( sampledTicket )
                 ? deliveredKeys
@@ -28893,7 +28911,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                     .arg( inputsDigest )
                     .arg( ui->horizontalSliderRawBlack->value() )
                     .arg( ui->horizontalSliderRawWhite->value() )
-                    .arg( toolButtonChromaSmoothCurrentIndex() ) );
+                    .arg( toolButtonChromaSmoothCurrentIndex() ) + trimStops );
             clearLookAssistProgress();
             requestFrameRefresh( true, "look-assist-dynamic-ready" );
             maybeResumeAutoPlayNextAfterLookAssist( ACTIVE_RECEIPT );
@@ -28930,13 +28948,14 @@ void MainWindow::applyDynamicLookAssistManualOffset( int dExp, int dTemp, int dT
     invalidateGpuPreviewProcessingConfigCache();
 }
 
-// A clip has come back with a grade whose curve is still to come, and gets no new solve that would start it.
+// For each place that ends without the solve that would start the sampler again: a clip has come back with a grade whose curve is still
+// to come, or something has cancelled the sampler of that curve and the new solve gave way to an edit.
 void MainWindow::resumeOwedLookCurve()
 {
     if( m_exportInProgress || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT || m_lookAssistPump.sessionOpen()
         || m_dynamicLookAssistSampler.isSamplingInFlight() || isDynamicAutoCalibrationWaitActive() ) return;
     const auto inputs = ACTIVE_RECEIPT->pendingLookCurve().inputs;
-    if( !inputs ) return;
+    if( !inputs || !receiptOwnedByLoadedClip( "look-assist-owed-curve" ) ) return;
     startDynamicLookAssistSamplingForReceipt( ACTIVE_RECEIPT, inputs->anchor.frameIndex, inputs->wbBounds );
     if( !m_dynamicLookAssistSampler.isSamplingInFlight() && !isDynamicAutoCalibrationWaitActive() ) clearLookAssistProgress();
 }
@@ -47962,6 +47981,7 @@ void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)
                 || !receiptOwnedByLoadedClip( "look-assist-cut-in" ) )
             {
                 finish();
+                if( !m_cutInLookPending ) resumeOwedLookCurve();
                 return;
             }
             // Poll without pumping events or repeatedly waiting two seconds.

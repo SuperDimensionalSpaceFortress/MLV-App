@@ -133,10 +133,33 @@ def _curve_sha256(text):
     return hashlib.sha256(text.encode("ascii")).hexdigest()
 
 
-def _trimmed(keys, trim):
-    """Mirrors LookAssistKeyframeCurve::applyManualOffset: each slider stops at its end."""
+def _whole_ranges(trim):
+    """The range that one step leaves to a key of each control: every one that the slider can hold, moved, with a stop at its ends."""
+    return tuple(tuple(min(high, max(low, end + offset)) for end in (low, high))
+                 for offset, (low, high) in zip(trim, _SLIDER_LIMITS.values()))
+
+
+def _trim_ranges(text, trim):
+    """Mirrors LookAssistManualEdits::stops(). A trim of several steps can stop a key at the end of its slider on the way, which the sum
+    of the steps does not show, so the player then records the range left to the keys. None when it cannot have written the text."""
+    whole = _whole_ranges(trim)
+    if text is None:
+        return whole
+    match = re.fullmatch(";".join([r"(0|-?[1-9][0-9]{0,4}):(0|-?[1-9][0-9]{0,4})"] * 3), text)
+    if not match:
+        return None
+    ends = [int(end) for end in match.groups()]
+    ranges = tuple(zip(ends[::2], ends[1::2]))
+    # A stop only narrows the range. The player leaves the ranges out when the sums say it all.
+    if ranges == whole or any(not first <= low <= high <= last for (low, high), (first, last) in zip(ranges, whole)):
+        return None
+    return ranges
+
+
+def _trimmed(keys, trim, ranges):
+    """Mirrors LookAssistManualEdits::applied: each slider stops at its end, and at the range that earlier stops left."""
     return [key[:1] + tuple(min(high, max(low, value + offset))
-                            for value, offset, (low, high) in zip(key[1:], trim, _SLIDER_LIMITS.values()))
+                            for value, offset, (low, high) in zip(key[1:], trim, ranges))
             for key in keys]
 
 
@@ -490,7 +513,7 @@ def dynamic_replay(rows, arm):
         elif event == "look_assist.dynamic.sample_complete":
             keys = ("keyframes", "dynamic", "measured_keyframes", "measured_dynamic", "trim_exp", "trim_temp", "trim_tint",
                     "curve_source", "keys", "measured_keys", "curve_sha256", "binding_sha256", "inputs_sha256",
-                    ) + tuple(_PLAY_CONTROLS.values())
+                    ) + tuple(_PLAY_CONTROLS.values()) + (("trim_ranges",) if "trim_ranges" in fields else ())
             landed = fields
             binding = fields.get("binding_sha256")
             generation = fields.get("open_generation")
@@ -524,14 +547,17 @@ def dynamic_replay(rows, arm):
             if fields.get("inputs_sha256") != launch_inputs:
                 return events, f"{arm}: the completion belongs to another request at line {number}"
             if saved_edit:
+                if "trim_ranges" in fields:
+                    return events, f"{arm}: a saved edit has no trim ranges at line {number}"
                 # Mirrors curveSpansCut. An edit that ends up as the measured curve is logged as measured.
                 if (count < 2 or not (delivered[0][0] < cut_out and delivered[-1][0] > cut_in)
                         or delivered == sampled):
                     return events, f"{arm}: the saved edit is not one the player keeps for this cut at line {number}"
             else:
                 trim = [_int_or_none(fields.get("trim_" + k)) for k in _SLIDER_LIMITS]
+                ranges = None if None in trim else _trim_ranges(fields.get("trim_ranges"), trim)
                 # Any other delivered curve is this measurement, moved by the trim the user made meanwhile.
-                if None in trim or delivered != _trimmed(sampled, trim):
+                if not ranges or delivered != _trimmed(sampled, trim, ranges):
                     return events, f"{arm}: the delivered keys are not the measured keys plus the trim at line {number}"
                 if fields.get("curve_source") != ("measured" if delivered == sampled else "live_trim"):
                     return events, f"{arm}: curve_source contradicts the keys at line {number}"
@@ -603,7 +629,7 @@ def dynamic_replay(rows, arm):
         else:
             continue
         for key in keys:
-            if key in ("curve_source", "keys", "measured_keys"):
+            if key in ("curve_source", "keys", "measured_keys", "trim_ranges"):
                 continue  # checked above
             if key in ("inputs_sha256", "curve_sha256", "binding_sha256"):
                 if not re.fullmatch(r"[a-f0-9]{64}", fields.get(key) or ""):

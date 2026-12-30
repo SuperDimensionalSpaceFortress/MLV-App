@@ -28,7 +28,7 @@ template<int Min, int Max> struct LookAssistControlEdits
     int applied( int key ) const { return qBound( low, key + add, high ); }
     // Whether the steps differ from one step that is their sum.
     bool stopped() const { return low != qBound( Min, Min + add, Max ) || high != qBound( Min, Max + add, Max ); }
-    QString range() const { return QString::number( low ) + ':' + QString::number( high ); }
+    QString range() const { return QString::number( low ) + QLatin1Char( ':' ) + QString::number( high ); }
 };
 
 struct LookAssistManualEdits
@@ -48,7 +48,7 @@ struct LookAssistManualEdits
     QString stops() const
     {
         if( !exposure.stopped() && !temperature.stopped() && !tint.stopped() ) return QString();
-        return exposure.range() + ';' + temperature.range() + ';' + tint.range();
+        return exposure.range() + QLatin1Char( ';' ) + temperature.range() + QLatin1Char( ';' ) + tint.range();
     }
 
     // A curve of one key is no dynamic curve: the sliders alone hold the grade, and an edit of them leaves the key as it is.

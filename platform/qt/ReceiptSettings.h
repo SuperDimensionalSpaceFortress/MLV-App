@@ -133,7 +133,8 @@ public:
     void setLookAssistDynamic( bool on )      {m_lookAssistDynamic = on;}
     // A receipt has its keys or a curve that is still to come, never both. The latter is never saved.
     void setLookAssistKeyframes( const QString &value ) {m_lookAssistKeyframes = value; m_pendingLookCurve = {};}
-    void setPendingLookCurve( const lookassist::PendingLookCurve &value ) {m_pendingLookCurve = value;}
+    void setPendingLookCurve( const lookassist::PendingLookCurve &value )
+    { if( value.inputs ) m_lookAssistKeyframes.clear(); m_pendingLookCurve = value; }
     void stepPendingLookCurve( int dExp, int dTemp, int dTint ) {m_pendingLookCurve.edits.step( dExp, dTemp, dTint );}
     void setLookAssistBaselineValid( bool on ){m_lookAssistBaselineValid = on;}
     void setLookAssistBaselineExposure( int value )   {m_lookAssistBaselineExposure = value;}
