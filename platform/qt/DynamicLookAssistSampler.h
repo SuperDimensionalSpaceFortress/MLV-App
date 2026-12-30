@@ -239,6 +239,9 @@ public:
         bool checkDarkFrame = false;
         QByteArray liveDarkFrame;
         std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
+        // Ends the work as the deadline does, but without an answer: for a caller that waits for the sampler. Asked on every thread that
+        // samples. It is not sent to a child.
+        std::function<bool()> expired;
         // Private clips metered in parallel. Part of the job, so that a child process uses the player's count.
         int workerCount = qBound( 1, QThread::idealThreadCount() / 4, 4 );
         // Each private clip starts as the export's solver leaves its own when it samples, not as the player shows the clip:
@@ -700,16 +703,19 @@ public:
     // Samples the curve that a receipt is still owed, here and now, and puts it into the receipt with the edits that it was given since.
     // For an export, which needs the keys before its first frame. open is that clip. False: there is no such curve, and the receipt stays
     // as it is.
-    static bool finishPendingCurve( ReceiptSettings &receipt, mlvObject_t *open, const QString &clipPath )
+    static bool finishPendingCurve( ReceiptSettings &receipt, mlvObject_t *open, const QString &clipPath,
+                                    std::function<bool()> expired = nullptr )
     {
         if( !open ) return false;
         DynamicLookAssistSampler sampler;
-        return sampler.finishPendingCurve( receipt, open, clipPath, openStamp( open ) );
+        return sampler.finishPendingCurve( receipt, open, clipPath, openStamp( open ), std::move( expired ) );
     }
 
     // The work of it, for a sampler that has nothing else to do. stamp: openStamp( open ), asked for once. It has to name the files that
-    // the solver measured, and the sampler expects the same ones, so a write at any later moment gives no curve.
-    bool finishPendingCurve( ReceiptSettings &receipt, mlvObject_t *open, const QString &clipPath, const QByteArray &stamp )
+    // the solver measured, and the sampler expects the same ones, so a write at any later moment gives no curve. expired: when it turns
+    // true, the sampler stops before its next read or frame, and there is no curve.
+    bool finishPendingCurve( ReceiptSettings &receipt, mlvObject_t *open, const QString &clipPath, const QByteArray &stamp,
+                             std::function<bool()> expired = nullptr )
     {
         const lookassist::PendingLookCurve owed = receipt.pendingLookCurve();
         // Another file can have taken the name of the clip while an export waited. Its light has nothing to do with this grade.
@@ -726,6 +732,7 @@ public:
         job.requireSourceIdentity = SourceWriteGuard::hasFileHandles( open->file, open->filenum );
         if( job.requireSourceIdentity ) job.openClip = std::make_shared<const ClipCopy>( *open );
         job.expectedSourceStamp = stamp;
+        job.expired = std::move( expired );
         Result sampled;
         start( std::move( job ), nullptr, [&sampled]( const Result &result ) { sampled = result; } );
         while( !waitForIdle( 1000 ) ) {}
@@ -745,10 +752,13 @@ public:
 
     // finishPendingCurve() for a copy of a receipt that goes into a file, which holds keys only. The clip is opened privately: neither the
     // one on screen nor the sampler of the window takes part. True: the copy is complete, also when no curve is owed. False: the owed curve
-    // cannot be measured, and the copy has the grade of its sliders only.
-    static bool finishForFile( ReceiptSettings &copy, const QString &clipPath )
+    // cannot be measured, or not before expired() turns true, and the copy has the grade of its sliders only. The caller waits here, so
+    // it has to give that limit.
+    static bool finishForFile( ReceiptSettings &copy, const QString &clipPath, const std::function<bool()> &expired )
     {
         if( !copy.pendingLookCurve().inputs || !copy.lookAssistEnabled() || !copy.lookAssistDynamic() ) return true;
+        if( expired() ) return false;
+        const ReceiptApplier::AnalysisIoScope io( expired );   // for the reads of the open
         mlvObject_t *open = openPrivateClipForSampling( clipPath );
         if( !open ) return false;
         processingObject_t *proc = initProcessingObject();
@@ -759,7 +769,7 @@ public:
         }
         setMlvProcessing( open, proc );
         bool finished = false;
-        try { finished = finishPendingCurve( copy, open, clipPath ); }
+        try { finished = finishPendingCurve( copy, open, clipPath, expired ); }
         catch( const std::exception & ) {}   // no memory: the file is still written
         closeConfiguredClip( open );
         return finished;
@@ -1006,6 +1016,7 @@ private:
         {
             return m_stopped->load( std::memory_order_acquire )
                 || std::chrono::steady_clock::now() >= task.job.deadline
+                || ( task.job.expired && task.job.expired() )
                 || m_generation->load( std::memory_order_acquire ) != task.job.generation
                 || ( task.rawReceiver && task.receiverAlive
                      && !task.receiverAlive->load( std::memory_order_acquire ) );

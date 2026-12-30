@@ -2686,7 +2686,7 @@ private:
     int askToSaveCurrentSession( void );
     void openSession(QString fileNameSession );
     void saveSession( QString fileName );
-    bool finishCurveForFile( ReceiptSettings &copy, const QString &clipPath );
+    bool finishCurveForFile( ReceiptSettings &copy, const QString &clipPath, std::chrono::steady_clock::time_point until );
     void warnOfCurvesNotInFile( const QStringList &clips );
     void applyEffectiveDualIsoPlaybackSettings( void );
     /* Phase 4E: Playback Quality dial helpers. */

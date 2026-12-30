@@ -19276,13 +19276,15 @@ void MainWindow::openSession(QString fileNameSession)
 }
 
 // A file holds the keys of a dynamic look, not a curve that is still to come. When one is owed, it is measured here for the copy that is
-// written, with the edits made since (adversary A1 on b718561c). The window waits for that. False: it cannot be measured.
-bool MainWindow::finishCurveForFile( ReceiptSettings &copy, const QString &clipPath )
+// written, with the edits made since (adversary A1 on b718561c). The window waits for that, until the given moment at the latest: then the
+// sampler stops before its next read or frame. False: the curve was not measured.
+bool MainWindow::finishCurveForFile( ReceiptSettings &copy, const QString &clipPath, std::chrono::steady_clock::time_point until )
 {
     if( !copy.pendingLookCurve().inputs || export_receipt::isLookAssistDisabledByEnv() ) return true;
-    QApplication::setOverrideCursor( Qt::WaitCursor );
-    const bool finished = DynamicLookAssistSampler::finishForFile( copy, clipPath );
-    QApplication::restoreOverrideCursor();
+    setCursor( Qt::WaitCursor );
+    const bool finished = DynamicLookAssistSampler::finishForFile(
+        copy, clipPath, [until]() { return std::chrono::steady_clock::now() >= until; } );
+    unsetCursor();
     return finished;
 }
 
@@ -19301,10 +19303,11 @@ void MainWindow::saveSession(QString fileName)
 
     std::vector<ReceiptSettings> rows;
     QStringList unmeasured;
+    const auto until = std::chrono::steady_clock::now() + lookassist::kCurveWaitForFile;
     for( int i = 0; i < SESSION_CLIP_COUNT; i++ )
     {
         rows.push_back( *GET_RECEIPT(i) );
-        if( !finishCurveForFile( rows.back(), GET_CLIP(i)->getPath() ) ) unmeasured << GET_CLIP(i)->getPath();
+        if( !finishCurveForFile( rows.back(), GET_CLIP(i)->getPath(), until ) ) unmeasured << GET_CLIP(i)->getPath();
     }
 
     QFile file(fileName);
@@ -19470,7 +19473,8 @@ void MainWindow::on_actionExportReceipt_triggered()
     //Save slider receipt
     setReceipt( ACTIVE_RECEIPT );
     ReceiptSettings saved = *GET_RECEIPT( clipToExport );
-    const bool measured = finishCurveForFile( saved, GET_CLIP( clipToExport )->getPath() );
+    const bool measured = finishCurveForFile( saved, GET_CLIP( clipToExport )->getPath(),
+                                              std::chrono::steady_clock::now() + lookassist::kCurveWaitForFile );
 
     QFile file(fileName);
     file.open(QIODevice::WriteOnly);
@@ -49345,6 +49349,7 @@ void MainWindow::batchQueueAddClips( const QStringList &paths )
     }
     if( !SESSION_EMPTY ) setReceipt( ACTIVE_RECEIPT ); //Save slider receipt
     QStringList problems;
+    const auto until = std::chrono::steady_clock::now() + lookassist::kCurveWaitForFile;
     for( const QString &path : paths )
     {
         BatchJob job;
@@ -49368,7 +49373,7 @@ void MainWindow::batchQueueAddClips( const QStringList &paths )
             ReceiptSettings *receipt = GET_RECEIPT( row );
             // Without its keys the batch would solve the look again, which undoes the edits of the user: then there is no job.
             ReceiptSettings queued = *receipt;
-            if( !finishCurveForFile( queued, path ) )
+            if( !finishCurveForFile( queued, path, until ) )
             {
                 problems << tr( "%1: cannot measure its dynamic Look Assist curve" ).arg( job.name );
                 continue;

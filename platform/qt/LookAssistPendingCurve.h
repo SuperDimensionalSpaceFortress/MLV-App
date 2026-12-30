@@ -8,11 +8,17 @@
 
 #include <QString>
 
+#include <chrono>
 #include <memory>
 
 namespace lookassist {
 
 struct LookAssistCurveInputs;   // DynamicLookAssistSampler.h
+
+// How long one save of a session, one export of a receipt or one drop into the batch queue lets the window wait for curves, all its clips
+// together. On the clip that this change was reported for, the whole solve took about 79 s. A curve that is not there by then is reported
+// as not measured.
+constexpr std::chrono::minutes kCurveWaitForFile{ 10 };
 
 // The edits of one control, as one function of a key. On a curve that is there, each step moves every key and stops it at the end of the
 // slider. The sum of the steps forgets such a stop, so the range that the steps leave to a key moves and stops with them.
