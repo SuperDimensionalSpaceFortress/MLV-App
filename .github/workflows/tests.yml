@@ -193,6 +193,8 @@ jobs:
     # line; every other value, and every other event, stays hosted.
     # Off: delete the variable, then cancel a run whose jobs already wait for a self-hosted runner.
     # test_repo_hygiene pins the nine jobs and this one expression.
+    # CI-MQ-SELF-HOSTED-PYTHON-SETUP-1: setup-python runs an installer, which failed under the service account of
+    # our own runners, so there each of the nine jobs unpacks a pinned archive instead (the step after it).
     name: Repo Hygiene Python windows shard ${{ matrix.shard }}/8
     # Queued after the oracle parts and the GUI pilot; see windows-dispatch-order.
     needs: windows-dispatch-order
@@ -232,9 +234,15 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: ".python-version"
+
+      - name: Set up Python without an installer (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: '& tools/dependencies/install-portable-tool.ps1 -Tool python'
 
       - name: Install repo hygiene test dependencies
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
@@ -248,6 +256,12 @@ jobs:
         # together hold exactly the test ids `unittest discover` collects, each once.
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
         run: python -m tools.repo_hygiene.ci_unittest_shard --profile windows --of 7 --verify-partition
+
+      # A hosted runner has gcc; test_raw_uint16_per_frame_keys fails in CI without one.
+      - name: Put a C compiler on PATH (self-hosted)
+        if: runner.environment == 'self-hosted' && matrix.shard <= 7
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: '& tools/dependencies/install-portable-tool.ps1 -Tool mingw'
 
       - name: Run repo hygiene unittest shard ${{ matrix.shard }}/7
         if: matrix.shard <= 7
@@ -328,9 +342,15 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: ".python-version"
+
+      - name: Set up Python without an installer (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: '& tools/dependencies/install-portable-tool.ps1 -Tool python'
 
       - name: Install repo hygiene test dependencies
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
@@ -376,9 +396,15 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: ".python-version"
+
+      - name: Set up Python without an installer (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: '& tools/dependencies/install-portable-tool.ps1 -Tool python'
 
       - name: Install repo hygiene test dependencies
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
@@ -435,9 +461,15 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: ".python-version"
+
+      - name: Set up Python without an installer (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: '& tools/dependencies/install-portable-tool.ps1 -Tool python'
 
       - name: Install repo hygiene test dependencies
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
@@ -489,9 +521,15 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: ".python-version"
+
+      - name: Set up Python without an installer (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: '& tools/dependencies/install-portable-tool.ps1 -Tool python'
 
       - name: Install repo hygiene test dependencies
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
@@ -563,9 +601,15 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: ".python-version"
+
+      - name: Set up Python without an installer (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: '& tools/dependencies/install-portable-tool.ps1 -Tool python'
 
       - name: Install repo hygiene test dependencies
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
@@ -726,9 +770,15 @@ jobs:
           & tools\profiling\test-gui-smoke-color-artifact-scan.ps1
 
       - name: Set up Python
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: ".python-version"
+
+      - name: Set up Python without an installer (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: '& tools/dependencies/install-portable-tool.ps1 -Tool python'
 
       - name: Record explicit product-oracle N/A
         if: needs.protected-check-route.outputs.product == 'false'
@@ -1340,9 +1390,15 @@ jobs:
           if ($actualTree -ne $expectedTree) { throw "GUI checkout tree mismatch" }
 
       - name: Set up Python
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: ".python-version"
+
+      - name: Set up Python without an installer (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: '& tools/dependencies/install-portable-tool.ps1 -Tool python'
 
       - name: Record explicit GUI-pilot N/A
         if: needs.protected-check-route.outputs.gui == 'false'
@@ -1471,9 +1527,15 @@ jobs:
           fetch-depth: 1
 
       - name: Set up Python
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version-file: ".python-version"
+
+      - name: Set up Python without an installer (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+        run: '& tools/dependencies/install-portable-tool.ps1 -Tool python'
 
       - name: Install aqtinstall
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"

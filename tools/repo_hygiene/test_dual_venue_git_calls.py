@@ -797,6 +797,19 @@ def _wait_for_sleeper(token: str, proc: subprocess.Popen, timeout: float = SLEEP
     return found
 
 
+def _find_sleep() -> str | None:
+    """`sleep` from PATH, or the one Git for Windows carries: our own runners have only Git's cmd folder on PATH
+    (CI-MQ-SELF-HOSTED-PYTHON-SETUP-1), and there a skip of these tests is a failure."""
+    found, git = shutil.which("sleep"), shutil.which("git")
+    if found is None and git is not None and sys.platform == "win32":
+        beside = [folder / "usr" / "bin" / "sleep.exe" for folder in Path(git).resolve().parents]
+        found = next((str(path) for path in beside if path.is_file()), None)
+    return found
+
+
+SLEEP = _find_sleep()
+
+
 def _kill_sleepers(token: str) -> None:
     """Cleanup only (the assertion above is the check): a RED run must not leave its sleeper behind. It terminates what _sleepers(token) names,
     that is this test's own child and nothing else."""
@@ -823,12 +836,12 @@ class SleeperDiscoveryTests(unittest.TestCase):
             message = f"{message}\n{_sleeper_diagnostic(token, proc, found)}"
         self.assertEqual(found, {proc.pid}, message)
 
-    @unittest.skipIf(shutil.which("sleep") is None, "needs a sleep binary on PATH")
+    @unittest.skipIf(SLEEP is None, "needs a sleep binary on PATH")
     def test_two_overlapping_sleeper_tests_each_count_and_terminate_only_their_own_child(self) -> None:
         # r2 (sol BLOCKER on #504): one process, no second pytest. Three same-duration sleepers are alive at once: this test's own, a plain
         # `sleep 60` (another lane on the host) and another overlapping test's token sleeper. Discovery names only the own pid, cleanup ends
         # only the own pid, and the other two are untouched until the test ends them itself by their Popen handles.
-        sleep = shutil.which("sleep")
+        sleep = SLEEP
         own_token, other_token = _own_sleep_token("60"), _own_sleep_token("60")
         self.assertNotEqual(own_token, other_token)
         quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -844,7 +857,7 @@ class SleeperDiscoveryTests(unittest.TestCase):
         self.assertIsNone(other_lane.poll(), "the cleanup killed a same-duration sleeper that no test of this file started")
         self.assertEqual(_sleepers(other_token), {other_test.pid})
 
-    @unittest.skipIf(shutil.which("sleep") is None, "needs a sleep binary on PATH")
+    @unittest.skipIf(SLEEP is None, "needs a sleep binary on PATH")
     def test_a_child_whose_argv_is_not_yet_visible_to_discovery_is_waited_for(self) -> None:
         # DV-SLEEPER-OVERLAP-EXTRA-PID-DIAG-1: merge_group run 39943319734 saw the first scan miss the test's OWN child. Reproduced
         # deterministically: the first scan for every token reads as if the child's argv were not published yet (the real test, run inside

@@ -9,6 +9,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+import zipfile
 from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
@@ -590,6 +591,196 @@ class WindowsRunnerSelectorTests(unittest.TestCase):
         at = self.workflow.index("    runs-on: ubuntu-latest\n", gate)
         moved = self.workflow[:at] + "    runs-on: windows-2022\n" + self.workflow[at + len("    runs-on: ubuntu-latest\n") :]
         self.assertEqual([p.split(":")[0] for p in windows_runner_problems(moved)], ["windows-dispatch-order"])
+
+
+# CI-MQ-SELF-HOSTED-PYTHON-SETUP-1: the two halves of the Python setup in every job that can move to our own runners.
+# The first is the step every other job has, less its `if:`; the second never runs an installer.
+SETUP_PYTHON_BODY = (
+    "        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6\n"
+    "        with:\n"
+    '          python-version-file: ".python-version"\n'
+)
+HOSTED_PYTHON_STEP = "      - name: Set up Python\n        if: runner.environment == 'github-hosted'\n" + SETUP_PYTHON_BODY
+GUARDED_PWSH = (
+    "        shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "
+    "\"$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'\"\n"
+)
+SELF_HOSTED_PYTHON_STEP = (
+    "      - name: Set up Python without an installer (self-hosted)\n"
+    "        if: runner.environment == 'self-hosted'\n" + GUARDED_PWSH
+    + "        run: '& tools/dependencies/install-portable-tool.ps1 -Tool python'\n"
+)
+COMPILER_STEP = (
+    "      - name: Put a C compiler on PATH (self-hosted)\n"
+    "        if: runner.environment == 'self-hosted' && matrix.shard <= 7\n" + GUARDED_PWSH
+    + "        run: '& tools/dependencies/install-portable-tool.ps1 -Tool mingw'\n"
+)
+
+
+def python_setup_problems(workflow_text: str) -> list[str]:
+    """Where a job's Python setup is not the one its runner needs: split in a job that can move, plain in every other."""
+    workflow = re.sub(r"(?m)^[ \t]*#.*\n", "", workflow_text.replace("\r\n", "\n"))
+    problems: list[str] = []
+    for block in re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:$)", workflow[workflow.index("\njobs:\n") :])[1:]:
+        job = block.split(":", 1)[0]
+        uses, portable = block.count("actions/setup-python@"), block.count("install-portable-tool.ps1 -Tool python")
+        if "self-hosted" in " ".join(workflow_runners("\njobs:\n  " + block)[job]) or "vars.CI_MQ_SELF_HOSTED" in block:
+            split = HOSTED_PYTHON_STEP + "\n" + SELF_HOSTED_PYTHON_STEP
+            if (uses, portable, block.count(split)) != (1, 1, 1):
+                problems.append(f"{job}: can run on our own runner and does not carry the split Python setup once")
+            elif re.search(r"\bpython(?:\.exe)? ", block[: block.index(split)]):
+                problems.append(f"{job}: calls python before the setup")
+        elif portable or uses != block.count("      - name: Set up Python\n" + SETUP_PYTHON_BODY):
+            problems.append(f"{job}: a hosted job does not carry the plain Python setup")
+    return problems
+
+
+class PythonSetupStepTests(unittest.TestCase):
+    """CI-MQ-SELF-HOSTED-PYTHON-SETUP-1: which Python setup each job of tests.yml carries."""
+
+    def setUp(self) -> None:
+        self.workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+
+    def test_every_job_that_can_move_splits_the_python_setup(self) -> None:
+        self.assertEqual(python_setup_problems(self.workflow), [])
+        self.assertEqual(self.workflow.count(HOSTED_PYTHON_STEP + "\n" + SELF_HOSTED_PYTHON_STEP), len(WINDOWS_RUNNER_JOBS))
+        self.assertEqual(self.workflow.count("      - name: Set up Python\n" + SETUP_PYTHON_BODY), 2)
+
+    def test_a_job_without_the_split_setup_is_refused(self) -> None:
+        plain = "      - name: Set up Python\n" + SETUP_PYTHON_BODY
+        for job in sorted(WINDOWS_RUNNER_JOBS):
+            start = self.workflow.index(f"\n  {job}:\n")
+            for label, old, new in (
+                ("hosted step without its condition", HOSTED_PYTHON_STEP, plain),
+                ("no hosted step", HOSTED_PYTHON_STEP + "\n", ""),
+                ("no self-hosted step", SELF_HOSTED_PYTHON_STEP, ""),
+                ("self-hosted step never runs", "if: runner.environment == 'self-hosted'\n", "if: false\n"),
+                ("python before the setup", HOSTED_PYTHON_STEP, "      - run: python -V\n\n" + HOSTED_PYTHON_STEP),
+            ):
+                with self.subTest(job=job, mutant=label):
+                    at = self.workflow.index(old, start)
+                    problems = python_setup_problems(self.workflow[:at] + new + self.workflow[at + len(old) :])
+                    self.assertEqual([p.split(":")[0] for p in problems], [job])
+        for label, runs_on in (("selector", WINDOWS_RUNS_ON), ("labels", "[self-hosted, Windows]")):
+            with self.subTest(added_job=label):
+                added = f"\n  extra-windows:\n    runs-on: {runs_on}\n    steps:\n{plain}"
+                self.assertEqual([p.split(":")[0] for p in python_setup_problems(self.workflow + added)], ["extra-windows"])
+
+    def test_the_shards_that_compile_c_get_a_compiler_on_our_own_runner(self) -> None:
+        shard = self.workflow[self.workflow.index("\n  repo-hygiene-python-windows-shard:\n") :]
+        self.assertLess(shard.index(COMPILER_STEP), shard.index("      - name: Run repo hygiene unittest shard"))
+        self.assertEqual(self.workflow.count("install-portable-tool.ps1 -Tool mingw"), 1)
+        # Only light shards get it, so the class that fails in CI without gcc must stay out of the heavy parts.
+        heavy = (ROOT / "tools/repo_hygiene/ci_unittest_heavy_set.json").read_text(encoding="utf-8")
+        self.assertNotIn("test_raw_uint16_per_frame_keys", heavy)
+
+
+@unittest.skipUnless(sys.platform == "win32", "the script runs in the Windows jobs only")
+class PortableToolScriptTests(unittest.TestCase):
+    """CI-MQ-SELF-HOSTED-PYTHON-SETUP-1: the real script in a scratch tree, on an archive made from the running Python."""
+
+    VERSION = ".".join(map(str, sys.version_info[:3]))
+
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory(prefix="portable tool ", ignore_cleanup_errors=True)
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.tools = self.root / "repo" / "tools" / "dependencies"
+        self.tools.mkdir(parents=True)
+        for name in ("install-portable-tool.ps1", "portable_py_launcher.py"):
+            shutil.copyfile(ROOT / "tools" / "dependencies" / name, self.tools / name)
+        self.runner_temp = self.root / "temp"
+        self.runner_temp.mkdir()
+
+    def make_archive(self, pip: bool = False) -> Path:
+        """The running Python without its site-packages; with ``pip`` also a stand-in pip that holds pip's real launcher stub."""
+        base = Path(sys.base_prefix)
+        archive = self.root / "python.zip"
+        library = [f for f in (base / "Lib").rglob("*.py") if not {"site-packages", "test", "idlelib"} & set(f.relative_to(base).parts)]
+        with zipfile.ZipFile(archive, "w") as target:
+            for file in [base / "python.exe", *base.glob("*.dll"), *(base / "DLLs").glob("*.pyd"), *library]:
+                target.write(file, f"tools/{file.relative_to(base).as_posix()}")
+            if pip:
+                import pip as real_pip
+
+                stub = Path(real_pip.__file__).parent / "_vendor" / "distlib" / "t64.exe"
+                target.write(stub, "tools/Lib/site-packages/pip/_vendor/distlib/t64.exe")
+                target.writestr("tools/Lib/site-packages/pip/__init__.py", "")
+                target.writestr("tools/Lib/site-packages/pip/__main__.py", "import pip\nprint('pip 0 from', pip.__path__[0])\n")
+        return archive
+
+    def run_script(self, archive: Path, *, sha256: str | None = None, pin: str | None = None, wanted: str | None = None, url: str | None = None, **environ: str):
+        pinned = {"version": pin or self.VERSION, "url": url or archive.as_uri(), "folder": "tools",
+                  "sha256": hashlib.sha256(archive.read_bytes()).hexdigest() if sha256 is None else sha256}
+        (self.tools / "portable-tools.json").write_text(json.dumps({"python": pinned}), encoding="utf-8")
+        (self.root / "repo" / ".python-version").write_text((wanted or pinned["version"]) + "\n", encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+        env |= {"RUNNER_TEMP": str(self.runner_temp), "GITHUB_PATH": str(self.root / "path"), "GITHUB_ENV": str(self.root / "env"), **environ}
+        return subprocess.run(
+            ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(self.tools / "install-portable-tool.ps1"), "-Tool", "python"],
+            cwd=self.root / "repo", env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+        )
+
+    def test_each_wrong_archive_is_refused_by_name_and_nothing_reaches_the_path(self) -> None:
+        archive = self.make_archive()
+        for label, code, options in (
+            ("wrong hash", "PORTABLE_TOOL_HASH", {"sha256": "0" * 64}),
+            ("no hash", "PORTABLE_TOOL_PIN", {"sha256": ""}),
+            ("upper-case text that is no digest", "PORTABLE_TOOL_PIN", {"sha256": "X" * 64}),
+            ("another version in the archive", "PORTABLE_PYTHON_VERSION", {"pin": "3.1.4"}),
+            (".python-version moved, pin did not", "PORTABLE_TOOL_PIN", {"wanted": "3.1.4"}),
+            ("no pip", "PORTABLE_PYTHON_PIP", {}),
+            ("nothing at the address", "PORTABLE_TOOL_DOWNLOAD", {"url": (self.root / "absent.zip").as_uri()}),
+            ("no RUNNER_TEMP", "PORTABLE_TOOL_ENV", {"RUNNER_TEMP": ""}),
+            ("PYTHONHOME of the machine", "PORTABLE_PYTHON_FOLDER", {"PYTHONHOME": sys.base_prefix}),
+        ):
+            with self.subTest(case=label):
+                done = self.run_script(archive, **options)
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertIn(code + ":", re.sub(r"\x1b\[[0-9;]*m", "", done.stderr), done.stdout)
+                self.assertFalse((self.root / "path").exists() or (self.root / "env").exists())
+
+    def test_a_good_archive_gives_a_new_folder_with_python_pip_and_py(self) -> None:
+        left_behind = self.runner_temp / "portable-python-000000000000" / "tools"
+        left_behind.mkdir(parents=True)
+        (left_behind / "python.exe").write_bytes(b"left by an earlier job")
+        done = self.run_script(self.make_archive(pip=True))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        scripts, folder = (self.root / "path").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(Path(scripts), Path(folder) / "Scripts")
+        self.assertTrue(Path(scripts).is_dir())
+        self.assertEqual(Path(folder).parents[1], self.runner_temp)
+        self.assertNotEqual(Path(folder), left_behind)
+        self.assertEqual((self.root / "env").read_text(encoding="utf-8"), "PYTHONNOUSERSITE=1\n")
+        py = str(Path(folder) / "py.exe")
+        program = "import sys; print(sys.prefix, sys.argv[1:], sys.stdin.read()); sys.exit(7)"
+        arguments = ["a b", 'q"x', "tail\\"]
+        for selector in ([], ["-3"], [f"-3.{sys.version_info.minor}"]):
+            with self.subTest(selector=selector):
+                ran = subprocess.run([py, *selector, "-c", program, *arguments], input="in", capture_output=True, text=True, timeout=60)
+                self.assertEqual((ran.returncode, ran.stdout), (7, f"{folder} {arguments} in\n"), ran.stderr)
+        for selector in ("-2", "-3.1", "-V:3.1", "--list"):
+            with self.subTest(selector=selector):
+                self.assertEqual(subprocess.run([py, selector, "-c", "pass"], capture_output=True, timeout=60).returncode, 103)
+
+
+class PortableToolPinTests(unittest.TestCase):
+    def test_the_pins_are_the_reviewed_archives(self) -> None:
+        pins = json.loads((ROOT / "tools" / "dependencies" / "portable-tools.json").read_text(encoding="utf-8"))
+        self.assertEqual(pins, {
+            "python": {
+                "version": (ROOT / ".python-version").read_text(encoding="utf-8").strip(),
+                "url": "https://api.nuget.org/v3-flatcontainer/python/3.13.15/python.3.13.15.nupkg",
+                "sha256": "05357887df50d3153efc681bdf432c321d3e2f9ce5788f99f4515b27e8fda0ac",
+                "folder": "tools",
+            },
+            "mingw": {
+                "version": "13.1.0",
+                "url": "https://github.com/niXman/mingw-builds-binaries/releases/download/13.1.0-rt_v11-rev1/x86_64-13.1.0-release-posix-seh-msvcrt-rt_v11-rev1.7z",
+                "sha256": "6b41fdf246756c04d2ac413d8835e347ffc18fdeda265f5310ac6aeb3c1dbbcf",
+                "folder": "mingw64",
+            },
+        })
 
 
 class RepoHygieneTests(unittest.TestCase):
@@ -2263,7 +2454,11 @@ class RepoHygieneTests(unittest.TestCase):
             setup_steps(slot_job, "      - name: Run heavy slot and dirty-save tests"),
             setup_steps(shard_job, "      - name: Prove the unittest shards cover every discovered test"),
         )
-        self.assertEqual(re.findall(r"(?m)^\s+if:.*$", strip_comments(slot_job)), [DISPATCH_ORDER_IF])
+        # The two conditional steps are the two halves of the Python setup, one per kind of runner.
+        self.assertEqual(
+            re.findall(r"(?m)^\s+if:.*$", strip_comments(slot_job)),
+            [DISPATCH_ORDER_IF, "        if: runner.environment == 'github-hosted'", "        if: runner.environment == 'self-hosted'"],
+        )
 
     def test_heavy_guardrail_files_run_in_exactly_one_windows_job(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")

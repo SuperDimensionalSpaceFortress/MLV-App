@@ -1415,7 +1415,8 @@ PWSH = shutil.which("pwsh")
 # outside the pipeline step (pinned line by line in EXPECTED_STEP_BODY) is pinned by fingerprint:
 # non-blank lines with their indentation, line comments dropped. A change here is a decision to
 # re-measure the seeds when it adds work, then re-pin.
-PART_JOB_SHA256 = "46b15a933d69bcf5dfa8f3281625a72b59cde9e3c8269bc3900bd29d23ac887d"
+# CI-MQ-SELF-HOSTED-PYTHON-SETUP-1: re-pinned for the split Python setup; a hosted part does the same work as before.
+PART_JOB_SHA256 = "bfe31cb801b527537437487e0bdee289558aff1f9e969c93482a571b56113085"
 
 
 def _part_job_fingerprint(part_job: str) -> str:
