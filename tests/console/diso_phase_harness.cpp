@@ -136,14 +136,14 @@ static int run_synthetic(int bright_signal, int dark_signal, int steps, const Di
         dualiso_gpu_recon_state_t state = {};
         dualiso_debug_reset_full20bit_timing();
         scratch.phase_answer = 0;
-        scratch.phase_hint = dim ? dualiso_phase_model_predict(&model, (uint32_t)step) : 0;
+        scratch.phase_hint = dim ? dualiso_phase_model_predict(&model, DUALISO_PHASE_SOURCE_FULL, (uint32_t)step) : 0;
         scratch.phase_has_camera_frame = 1;
         scratch.phase_camera_frame = (uint32_t)step;
         const int prepared =
             diso_prepare_gpu_recon_state(raw, frame.data(), 0, 100, 1600, &iso_pattern, &auto_correction,
                                          &ev_correction, &black_delta, 1, 0, 1, 0, 1, 1, &scratch, &state);
         if (dim && prepared && scratch.phase_answer)
-            dualiso_phase_model_vote(&model, (uint32_t)step, scratch.phase_answer - 1);
+            dualiso_phase_model_vote(&model, DUALISO_PHASE_SOURCE_FULL, (uint32_t)step, scratch.phase_answer - 1);
         dualiso_full20bit_timing_t t;
         dualiso_debug_get_full20bit_timing(&t);
         const int resolved = (t.pattern_resolved < 0) ? (-t.pattern_resolved - 1) : t.pattern_resolved - 1;

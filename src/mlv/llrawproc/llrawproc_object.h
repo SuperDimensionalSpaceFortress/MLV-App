@@ -82,15 +82,6 @@ typedef struct
     llrawproc_runtime_state_t seeded_runtime_state;
 } llrawprocWorkerState_t;
 
-/* DUALISO-DIM-STRETCH-FROZEN-ROW-PHASE-1: one learned row-pattern law. A frame that is
- * rendered again and again (a paused picture) votes once: repeats would prove every step. */
-typedef struct
-{
-    dualiso_phase_model_t model;
-    uint32_t last_vote_frame;
-    int has_vote;
-} llrawproc_diso_phase_slot_t;
-
 /* Low level raw processing object */
 typedef struct
 {
@@ -130,9 +121,12 @@ typedef struct
 
     /* DUALISO-DIM-STRETCH-FROZEN-ROW-PHASE-1: the clip's row-pattern law, guarded by
      * llrawproc_mutex. It belongs to the clip, so setting diso_pattern to 0 keeps it. The
-     * reduced slot is a second opinion: exports and paused frames read the full slot only. */
-    llrawproc_diso_phase_slot_t diso_phase_full;
-    llrawproc_diso_phase_slot_t diso_phase_reduced;
+     * reduced votes are a second opinion: exports and paused frames read the full ones only,
+     * and a reduced vote can end their trust but never make it. */
+    dualiso_phase_model_t diso_phase;
+    /* 1 = diso_pattern was measured after the last vote, by a detection that did not vote.
+     * No prediction then: the law has not seen that measurement. The next vote clears it. */
+    int diso_phase_cache_unseen;
 
     int diso_averaging;   // dual iso interpolation method, 0 = amaze-edge, 1 = mean23
     /* Playback-only override: when non-zero, applyLLRawProcObject forces

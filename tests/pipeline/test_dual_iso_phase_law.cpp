@@ -6,6 +6,7 @@
 // test_dual_iso_phase_model.cpp.
 #include "../common/minitest.h"
 
+#include "../../platform/qt/DynamicLookAssistSampler.h"
 #include "../../src/mlv_include.h"
 #include "../../src/mlv/llrawproc/dualiso.h"
 #include "../../src/mlv/llrawproc/llrawproc_object.h"
@@ -14,8 +15,14 @@
 
 #include <QByteArray>
 #include <QDir>
+#include <QFile>
 #include <QTemporaryDir>
 
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +35,7 @@
 
 extern "C" int llrpInstallFakeGpuPlaybackReconBackendForTesting(int install);
 extern "C" int llrpResetGpuExportBackendForTesting(void);
+extern "C" void llrpFakeGpuBackendInjectRunFailureForTesting(int rc, int cuda_code, const char * name);
 
 namespace {
 
@@ -103,6 +111,43 @@ dualiso_full20bit_timing_t lastTiming()
     return timing;
 }
 
+// DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE_PREDICTED, as a number: this file also compiles on code without the name.
+constexpr int kPredictedSource = 8;
+
+uint64_t pictureHash(const std::vector<uint16_t> & picture)
+{
+    uint64_t hash = 1469598103934665603ull;
+    for (const uint16_t value : picture) hash = (hash ^ value) * 1099511628211ull;
+    return hash;
+}
+
+// What the C stream stderr receives while body runs.
+QByteArray stderrOf(const std::function<void()> & body)
+{
+    QTemporaryDir dir;
+    const QByteArray name = QDir(dir.path()).filePath(QStringLiteral("stderr.txt")).toLocal8Bit();
+    struct Restore
+    {
+        int own;
+        ~Restore()
+        {
+            std::fflush(stderr);
+            _dup2(own, _fileno(stderr));
+            _close(own);
+        }
+    };
+    {
+        std::fflush(stderr);
+        const Restore restore{_dup(_fileno(stderr))};
+        const int file = _open(name.constData(), _O_CREAT | _O_WRONLY | _O_TEXT, _S_IREAD | _S_IWRITE);
+        _dup2(file, _fileno(stderr));
+        _close(file);
+        body();
+    }
+    QFile text(QString::fromLocal8Bit(name));
+    return text.open(QIODevice::ReadOnly) ? text.readAll() : QByteArray("(cannot be read)");
+}
+
 // One in-memory clip. An mlvObject takes half a second to make (it owns a processing object), so the rows share it; each row
 // starts from a fresh llrawproc object (as a newly opened clip does) and a fresh frame index.
 struct Clip
@@ -168,6 +213,7 @@ struct Clip
         std::vector<uint16_t> frame = makeFrame(pattern, light);
         mlv_pipeline_capture_set_current_frame(index);
         applyLLRawProcObjectWorker(video, frame.data(), frame.size() * sizeof(uint16_t), worker, 0);
+        if (!worker) picture = pictureHash(frame);
         return resolvedPattern();
     }
     int runMoving(uint64_t index, Light light, llrawprocWorkerState_t * worker = nullptr)
@@ -182,7 +228,17 @@ struct Clip
         mlv_pipeline_capture_set_current_frame(index);
         if (!applyLLRawProcObjectWorker_with_dims(video, frame.data(), frame.size() * sizeof(uint16_t),
                                                   width, height, nullptr, flags)) return -2;
+        picture = pictureHash(frame);
         return resolvedPattern();
+    }
+
+    uint64_t picture = 0;  // of the last run on the calling thread's own worker
+
+    llrawproc_runtime_state_t shared() const
+    {
+        llrawproc_runtime_state_t state = {};
+        ASSERT_TRUE(llrpGetSharedRuntimeState(video, &state) != 0);
+        return state;
     }
 
     int cached() const { return video->llrawproc->diso_pattern; }
@@ -214,7 +270,7 @@ TEST(DualIsoPhaseLaw, Red1CpuUndecidedFramesOfAMovingClipFollowItsOwnLaw)
         ASSERT_EQ(0, lastTiming().phase_probe_succeeded);  // the frame is undecided indeed
         ASSERT_EQ(row(clip.camera(i), movingPattern(clip.camera(i))), row(clip.camera(i), resolved));
         ASSERT_EQ(LLRP_DUAL_ISO_OUTCOME_APPLIED, llrpGetLastDualIsoOutcome());
-        ASSERT_EQ(-(movingPattern(clip.camera(i)) + 1), clip.cached());
+        ASSERT_EQ(-(movingPattern(15) + 1), clip.cached());  // the last MEASURED pattern: a prediction is not cached
     }
 }
 
@@ -402,23 +458,200 @@ TEST(DualIsoPhaseLaw, BlackFrameTakesTheLawOnlyOnceItIsKnown)
     for (uint64_t i = 16; i < 20; ++i) ASSERT_EQ(movingPattern(clip.camera(i)), clip.runMoving(i, Light::Black));
 }
 
-TEST(DualIsoPhaseLaw, OneWrongVoteKeepsTheLawAndARealChangeIsLearnedAgain)
+// The clip shows the law for frames 0..16 and then its rows stay at pattern 2: frame 17 is measured so, frame 18 is dim.
+TEST(DualIsoPhaseLaw, Red7AMeasuredContradictionEndsTheTrustAtOnce)
+{
+    Clip clip;
+    for (uint64_t i = 0; i < 17; ++i) ASSERT_EQ(movingPattern(clip.camera(i)), clip.runMoving(i, Light::Decided));
+    ASSERT_EQ(1, movingPattern(17));
+    ASSERT_EQ(2, clip.run(17, 2, Light::Decided));
+    ASSERT_EQ(0, movingPattern(18));  // what the old law still says
+    ASSERT_EQ(row(18, 2), row(18, clip.run(18, 2, Light::Undecided)));
+}
+
+// The same change seen by the other route: the reduced frames taught the law, a full-resolution frame contradicts it.
+TEST(DualIsoPhaseLaw, Red7bAContradictionByTheOtherRouteEndsTheTrustToo)
+{
+    Clip clip;
+    clip.setCached(2);
+    for (uint64_t i = 0; i < 17; ++i)
+        ASSERT_EQ(movingPattern(clip.camera(i)),
+                  clip.runReduced(i, makeFrame(movingPattern(clip.camera(i)), Light::Decided), kSize, kSize));
+    ASSERT_EQ(movingPattern(18), clip.runReduced(18, makeFrame(movingPattern(18), Light::Undecided), kSize, kSize));
+    ASSERT_EQ(2, clip.run(17, 2, Light::Decided));
+    ASSERT_EQ(row(18, 2), row(18, clip.runReduced(18, makeFrame(2, Light::Undecided), kSize, kSize)));
+}
+
+TEST(DualIsoPhaseLaw, AContradictedLawComesBackOnlyFromNewAgreeingFrames)
+{
+    Clip clip;
+    for (uint64_t i = 0; i < 17; ++i) ASSERT_EQ(movingPattern(clip.camera(i)), clip.runMoving(i, Light::Decided));
+    const int wrong = (movingPattern(17) + 1) & 3;
+    ASSERT_EQ(wrong, clip.run(17, wrong, Light::Decided));  // the measured pattern is used as it is
+    for (uint64_t i = 18; i < 34; ++i)
+    {
+        // No prediction as long as the contradiction is among the votes: a dim frame keeps the last measured pattern.
+        const int last = -clip.cached() - 1;
+        ASSERT_EQ(last, clip.runMoving(i, Light::Undecided));
+        ASSERT_EQ(movingPattern(clip.camera(i)), clip.runMoving(i, Light::Decided));
+    }
+    ASSERT_EQ(movingPattern(35), clip.runMoving(35, Light::Undecided));
+
+    // A clip that really runs one row off its old law from here on.
+    const auto shifted = [&](uint64_t i) { return (movingPattern(clip.camera(i)) + 1) & 3; };
+    for (uint64_t i = 40; i < 56; ++i) ASSERT_EQ(shifted(i), clip.run(i, shifted(i), Light::Decided));
+    for (uint64_t i = 56; i < 64; ++i) ASSERT_EQ(shifted(i), clip.run(i, shifted(i), Light::Undecided));
+}
+
+TEST(DualIsoPhaseLaw, Red8TwoFramesShownAgainAndAgainProveNoLaw)
+{
+    Clip clip;
+    clip.setCached(2);
+    for (int again = 0; again < 4; ++again)
+    {
+        ASSERT_EQ(2, clip.run(0, 2, Light::Decided));
+        ASSERT_EQ(1, clip.run(1, 1, Light::Decided));
+    }
+    ASSERT_EQ(row(2, 1), row(2, clip.run(2, 1, Light::Undecided)));  // two pairs fit any step: the cache is kept
+    ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
+}
+
+TEST(DualIsoPhaseLaw, Red8bTheOrderInWhichTwoFramesFinishDoesNotChangeTheAnswer)
+{
+    // The rows stop moving at frame 16, so pair (16, 3) contradicts the law and pair (15, 3) does not.
+    int answers[2] = {-9, -9};
+    for (int order = 0; order < 2; ++order)
+    {
+        Clip clip;
+        for (uint64_t i = 0; i < 15; ++i) ASSERT_EQ(movingPattern(clip.camera(i)), clip.runMoving(i, Light::Decided));
+        ASSERT_EQ(3, clip.run(order ? 16 : 15, 3, Light::Decided));
+        ASSERT_EQ(3, clip.run(order ? 15 : 16, 3, Light::Decided));
+        answers[order] = clip.run(17, 3, Light::Undecided);
+    }
+    ASSERT_EQ(row(17, 3), row(17, answers[0]));
+    ASSERT_EQ(row(17, 3), row(17, answers[1]));
+}
+
+// A DNG folder and an MC RAW clip number their frames 0, 1, 2 ... as they lie there. Camera frames 0..16 and 20 have the
+// indices 0..17: a law over those numbers says pattern 1 for the last one, the camera wrote pattern 2.
+TEST(DualIsoPhaseLaw, Red9AClipWithoutCameraNumbersBehavesAsBefore)
+{
+    for (const uint16_t flag : {uint16_t(MLV_VIDEO_CLASS_FLAG_DNGSEQ), uint16_t(MLV_VIDEO_CLASS_FLAG_MCRAW)})
+    {
+        Clip clip;
+        clip.video->MLVI.videoClass = static_cast<uint16_t>(MLV_VIDEO_CLASS_RAW | flag);
+        for (uint64_t i = 0; i < 17; ++i) ASSERT_EQ(movingPattern(clip.camera(i)), clip.runMoving(i, Light::Decided));
+        ASSERT_EQ(1, movingPattern(17));
+        ASSERT_EQ(2, movingPattern(20));
+        ASSERT_EQ(row(20, 2), row(20, clip.run(17, 2, Light::Undecided)));
+        ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
+    }
+}
+
+// Rows 32 and 16 over black, no texture: the cheap probe names the pattern, the full detector refuses the frame.
+static std::vector<uint16_t> flatDimFrame(int pattern)
+{
+    std::vector<uint16_t> frame(static_cast<size_t>(kSize) * kSize);
+    for (int y = 0; y < kSize; ++y)
+        std::fill_n(frame.begin() + y * kSize, kSize, static_cast<uint16_t>(kBlack + (kPatterns[pattern][y & 3] ? 32 : 16)));
+    return frame;
+}
+
+TEST(DualIsoPhaseLaw, Red10APredictionIsNotTakenForAMeasurementByTheCpuFallback)
+{
+    Clip clip;
+    ScopedEnv recon("MLVAPP_GPU_PLAYBACK_RECON", "1");
+    ScopedEnv asyncH2d("MLVAPP_GPU_PLAYBACK_RECON_ASYNC_H2D", "0");
+    ScopedEnv validate("MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT", "0");
+    struct FakeBackend
+    {
+        FakeBackend()
+        {
+            llrpInstallFakeGpuPlaybackReconBackendForTesting(1);
+            llrpSetGpuPlaybackReconAllowedForCurrentThread(1);
+        }
+        ~FakeBackend()
+        {
+            llrpSetGpuPlaybackReconAllowedForCurrentThread(0);
+            llrpInstallFakeGpuPlaybackReconBackendForTesting(0);
+            llrpResetGpuExportBackendForTesting();
+        }
+    } backend;
+
+    clip.learnMoving();
+    ASSERT_EQ(static_cast<int>(DUALISO_FULL20_PATH_GPU_PREPARE), lastTiming().path_kind);  // the GPU took frame 15
+    const int measured = clip.cached();
+    ASSERT_EQ(-(movingPattern(15) + 1), measured);
+
+    // The GPU refuses dim frame 16 after its row pattern was predicted; the CPU resolves the same frame again.
+    std::vector<uint16_t> dim = flatDimFrame(movingPattern(16));
+    llrpFakeGpuBackendInjectRunFailureForTesting(3, 0, nullptr);
+    mlv_pipeline_capture_set_current_frame(16);
+    applyLLRawProcObjectWorker(clip.video, dim.data(), dim.size() * sizeof(uint16_t), nullptr, 0);
+    ASSERT_EQ(static_cast<int>(DUALISO_FULL20_PATH_CPU_FULL20), lastTiming().path_kind);
+    ASSERT_EQ(movingPattern(16), resolvedPattern());
+    ASSERT_EQ(kPredictedSource, lastTiming().pattern_source);  // and not "the cached pattern was confirmed"
+    ASSERT_EQ(measured, clip.cached());
+
+    ASSERT_EQ(2, clip.run(17, 2, Light::Decided));
+    ASSERT_EQ(row(18, 2), row(18, clip.run(18, 2, Light::Undecided)));
+}
+
+// The log switch is read on the paths that read it before the repair, and on no other: an explicit pattern that matches
+// its frame reads nothing, so a switch set after that frame still counts.
+TEST(DualIsoPhaseLaw, Red11AnExplicitPatternDoesNotReadTheLogSwitch)
+{
+    Clip clip;
+    ScopedEnv log("MLVAPP_LOG_DISO_PHASE", nullptr);
+    clip.video->llrawproc->diso_pattern = 2;
+    (void)clip.run(0, 1, Light::Decided);
+    ASSERT_EQ(1, lastTiming().phase_probe_succeeded);
+    ASSERT_EQ(0, lastTiming().phase_probe_decisive);
+    qputenv("MLVAPP_LOG_DISO_PHASE", "1");  // without a reset of the switches: the first read decides
+    clip.setCached(1);
+    const QByteArray text = stderrOf([&] { (void)clip.run(1, 3, Light::Decided); });
+    ASSERT_TRUE(text.contains("[DISO_PHASE] per-frame re-detect: cached=1"));
+}
+
+// A Dynamic Look Assist sample names the calibration it was measured with and is refused when that has changed since. A dim
+// frame rendered meanwhile measures nothing, so it must not change it.
+TEST(DualIsoPhaseLaw, Red12ADimFrameDoesNotChangeTheCalibrationOfASample)
 {
     Clip clip;
     clip.learnMoving();
-    // A clip's first frame is detected afresh and does not vote, so frame 16 brings the 16th vote: a full run.
-    ASSERT_EQ(movingPattern(16), clip.runMoving(16, Light::Decided));
-    const int wrong = (movingPattern(17) + 1) & 3;
-    ASSERT_EQ(wrong, clip.run(17, wrong, Light::Decided));  // the measured pattern is used as it is
-    ASSERT_EQ(movingPattern(18), clip.runMoving(18, Light::Undecided));
+    const QByteArray before = DynamicLookAssistSampler::calibrationId(clip.shared());
+    ASSERT_EQ(-4, clip.shared().diso_pattern);
+    ASSERT_NE(-1, clip.shared().diso_black_delta);
+    ASSERT_EQ(2, clip.runMoving(16, Light::Undecided));  // drawn with its own pattern, -3 as a cached one
+    ASSERT_TRUE(before == DynamicLookAssistSampler::calibrationId(clip.shared()));
+}
 
-    // From here on the clip runs one row off its old law.
-    for (uint64_t i = 20; i < 40; ++i)
-        ASSERT_EQ((movingPattern(clip.camera(i)) + 1) & 3,
-                  clip.run(i, (movingPattern(clip.camera(i)) + 1) & 3, Light::Decided));
-    for (uint64_t i = 40; i < 48; ++i)
-        ASSERT_EQ((movingPattern(clip.camera(i)) + 1) & 3,
-                  clip.run(i, (movingPattern(clip.camera(i)) + 1) & 3, Light::Undecided));
+// The thumbnail and preview routes detect a full-resolution frame without a frame number when the cache is empty. The law
+// has not seen that measurement, so it does not outrank it until a numbered frame is measured again.
+TEST(DualIsoPhaseLaw, Red13ASeededPatternOutranksTheLaw)
+{
+    Clip clip;
+    clip.learnMoving();
+    clip.video->llrawproc->diso_pattern = 0;
+    std::vector<uint16_t> seed = makeFrame(1, Light::Decided);
+    llrpEnsureDualIsoPatternSeeded(clip.video, seed.data(), kSize, kSize);
+    ASSERT_EQ(-2, clip.cached());
+    ASSERT_EQ(row(18, 1), row(18, clip.runReduced(18, makeFrame(1, Light::Undecided), kSize, kSize)));
+    ASSERT_EQ(row(18, 1), row(18, clip.run(18, 1, Light::Undecided)));
+    ASSERT_EQ(movingPattern(19), clip.runMoving(19, Light::Decided));
+    ASSERT_EQ(movingPattern(20), clip.runMoving(20, Light::Undecided));
+}
+
+// The one-time histogram match reads the row pattern and its result is kept for the clip, so it runs as before the repair.
+TEST(DualIsoPhaseLaw, Red14APendingHistogramMatchTakesNoPrediction)
+{
+    Clip clip;
+    clip.learnMoving();
+    const int cached = -clip.cached() - 1;
+    clip.video->llrawproc->diso_auto_correction = -2;
+    clip.video->llrawproc->diso_ev_correction = 1.0;
+    clip.video->llrawproc->diso_black_delta = -1;
+    ASSERT_EQ(cached, clip.runMoving(16, Light::Undecided));
 }
 
 TEST(DualIsoPhaseLaw, OnlyEvenFramesSeenPredictNothingForAnOddFrame)
@@ -561,7 +794,7 @@ TEST(DualIsoPhaseLaw, IsolatedAnalysisNeitherVotesNorPredicts)
 }
 
 // The shrink maps output row y to source rows of the same y % 4, so a reduced frame has the full frame's pattern index and
-// the full slot is a valid fallback for it.
+// the law of the full frames is a valid fallback for it.
 TEST(DualIsoPhaseLaw, EveryShrinkKeepsTheRowPatternIndex)
 {
     const int width = 512, height = 512;
@@ -632,4 +865,195 @@ TEST(DualIsoPhaseLaw, ReducedVotesNeverReachTheFullLaw)
         ASSERT_EQ(movingPattern(clip.camera(i)),
                   clip.runReduced(i, makeFrame(movingPattern(clip.camera(i)), Light::Undecided), kSize, kSize));
     ASSERT_EQ(-3, clip.cached());
+}
+
+TEST(DualIsoPhaseLaw, KillSwitchWithAFreshDetectionTeachesNothing)
+{
+    Clip clip;
+    {
+        ScopedEnv off("MLVAPP_DISO_PER_FRAME_PHASE", "0");
+        for (uint64_t i = 0; i < 16; ++i)
+        {
+            clip.video->llrawproc->diso_pattern = 0;
+            ASSERT_EQ(movingPattern(clip.camera(i)), clip.runMoving(i, Light::Decided));
+        }
+    }
+    ASSERT_EQ(movingPattern(15), clip.runMoving(17, Light::Undecided));
+    ASSERT_EQ(movingPattern(15), clip.runMoving(18, Light::Undecided));
+}
+
+namespace {
+
+// One step of a comparison sequence. set: an action on the clip before the frame, empty = none.
+struct Shot
+{
+    uint64_t index;
+    int pattern;
+    Light light;
+    bool reduced;
+    std::function<void(Clip &)> set;
+};
+
+struct ShotResult
+{
+    int resolved;
+    int source;
+    uint64_t picture;
+    std::string calibration;
+};
+
+std::vector<ShotResult> play(const std::vector<Shot> & shots, uint16_t classFlag, const std::function<void(Clip &)> & start)
+{
+    Clip clip;
+    clip.video->MLVI.videoClass = static_cast<uint16_t>(MLV_VIDEO_CLASS_RAW | classFlag);
+    if (start) start(clip);
+    std::vector<ShotResult> results;
+    for (const Shot & shot : shots)
+    {
+        if (shot.set) shot.set(clip);
+        const int resolved = shot.reduced ? clip.runReduced(shot.index, makeFrame(shot.pattern, shot.light), kSize, kSize)
+                                          : clip.run(shot.index, shot.pattern, shot.light);
+        const bool full20bit = clip.video->llrawproc->dual_iso == 1;  // the other modes leave the resolver's report alone
+        results.push_back({full20bit ? resolved : -9, full20bit ? lastTiming().pattern_source : -9, clip.picture,
+                           DynamicLookAssistSampler::calibrationId(clip.shared()).toStdString()});
+    }
+    return results;
+}
+
+uint64_t digest(const std::vector<ShotResult> & results)
+{
+    uint64_t hash = 1469598103934665603ull;
+    const auto add = [&hash](uint64_t value) { hash = (hash ^ value) * 1099511628211ull; };
+    for (const ShotResult & r : results)
+    {
+        add(static_cast<uint64_t>(r.resolved + 100));
+        add(static_cast<uint64_t>(r.source));
+        add(r.picture);
+        for (const char c : r.calibration) add(static_cast<unsigned char>(c));
+    }
+    return hash;
+}
+
+} // namespace
+
+// Each input class runs once on a native clip and once on the same clip marked as a DNG folder, which never uses a law and
+// so behaves as the code before the repair. The only frames that may differ are dim ones drawn with the law, and the clip's
+// calibration (row pattern, exposure match, black match) may differ on no frame at all. The printed digests are there to be
+// compared with a build of that older code: this file compiles there, and its two digests must equal "without" here.
+TEST(DualIsoPhaseLaw, OnlyDimFramesDrawnWithTheLawDifferFromAClipWithoutOne)
+{
+    const auto moving = [](uint64_t i) { return movingPattern(static_cast<uint32_t>(i)); };
+    const auto shot = [](uint64_t i, int pattern, Light light, bool reduced = false,
+                         std::function<void(Clip &)> set = nullptr) { return Shot{i, pattern, light, reduced, set}; };
+    const auto setPattern = [](int value) { return [value](Clip & clip) { clip.video->llrawproc->diso_pattern = value; }; };
+    const auto lawThenDim = [&](bool reduced)
+    {
+        std::vector<Shot> shots;
+        for (uint64_t i = 0; i < 16; ++i) shots.push_back(shot(i, moving(i), Light::Decided, reduced));
+        for (uint64_t i = 16; i < 24; ++i) shots.push_back(shot(i, moving(i), Light::Undecided, reduced));
+        for (uint64_t i = 24; i < 28; ++i) shots.push_back(shot(i, moving(i), Light::Decided, reduced));
+        return shots;
+    };
+
+    struct InputClass
+    {
+        std::string name;
+        std::vector<Shot> shots;
+        bool usesLaw;
+        std::function<void(Clip &)> start;
+    };
+    std::vector<InputClass> classes;
+    classes.push_back({"moving clip, then dim, then decided", lawThenDim(false), true, nullptr});
+    classes.push_back({"the same, reduced frames", lawThenDim(true), true, setPattern(-3)});
+    {
+        std::vector<Shot> shots;
+        for (uint64_t i = 0; i < 40; ++i) shots.push_back(shot(i, moving(i), Light::Decided));
+        classes.push_back({"moving clip, all frames decided", shots, false, nullptr});
+    }
+    {
+        std::vector<Shot> shots;
+        for (uint64_t i = 0; i < 24; ++i) shots.push_back(shot(i, moving(i), Light::Undecided));
+        classes.push_back({"dim from the first frame, cached pattern", shots, false, setPattern(-3)});
+        classes.push_back({"dim from the first frame, no pattern yet", shots, false, nullptr});
+    }
+    {
+        std::vector<Shot> shots;
+        for (uint64_t i = 0; i < 16; ++i) shots.push_back(shot(i, moving(i), Light::Decided));
+        for (uint64_t i = 16; i < 20; ++i) shots.push_back(shot(i, 0, Light::Black));
+        classes.push_back({"moving clip, then black", shots, true, nullptr});
+    }
+    {
+        std::vector<Shot> shots;
+        for (uint64_t i = 0; i < 17; ++i) shots.push_back(shot(i, moving(i), Light::Decided));
+        for (uint64_t i = 17; i < 33; ++i) shots.push_back(shot(i, 2, i % 2 ? Light::Decided : Light::Undecided));
+        classes.push_back({"law contradicted, dim frames between", shots, false, nullptr});
+    }
+    for (int core = 1; core <= 5; ++core)
+        classes.push_back({"explicit pattern " + std::to_string(core), lawThenDim(false), false, setPattern(core)});
+    {
+        std::vector<Shot> shots = lawThenDim(false);
+        for (Shot & s : shots) s.set = setPattern(0);
+        classes.push_back({"pattern asked afresh before every frame", shots, false, nullptr});
+    }
+    {
+        std::vector<Shot> shots = lawThenDim(false);
+        shots[16].set = [](Clip & clip) {
+            clip.video->llrawproc->diso_auto_correction = -2;
+            clip.video->llrawproc->diso_ev_correction = 1.0;
+            clip.video->llrawproc->diso_black_delta = -1;
+        };
+        classes.push_back({"histogram match pending at a dim frame", shots, true, nullptr});
+        shots[16].set = [](Clip & clip) {
+            clip.video->llrawproc->diso_ev_correction = 1.0;
+            clip.video->llrawproc->diso_black_delta = -1;
+        };
+        classes.push_back({"ISO match pending at a dim frame", shots, true, nullptr});
+    }
+    classes.push_back({"preview Dual ISO", lawThenDim(false), false, [](Clip & clip) { clip.video->llrawproc->dual_iso = 2; }});
+    classes.push_back({"Dual ISO off", lawThenDim(false), false, [](Clip & clip) { clip.video->llrawproc->dual_iso = 0; }});
+    for (uint32_t seed = 1; seed <= 8; ++seed)
+    {
+        // Any mix of frame, pattern, light and route; mostly on the law, so that it is trusted now and then.
+        uint32_t state = seed * 2654435761u;
+        const auto next = [&state](uint32_t range) { state = state * 1664525u + 1013904223u; return (state >> 16) % range; };
+        std::vector<Shot> shots;
+        for (int k = 0; k < 120; ++k)
+        {
+            const uint64_t i = next(8) ? static_cast<uint64_t>(k) : next(200);
+            const int pattern = next(40) ? moving(i) : static_cast<int>(next(4));
+            const Light light = next(3) ? Light::Decided : (next(4) ? Light::Undecided : Light::Black);
+            shots.push_back(shot(i, pattern, light, next(5) == 0));
+        }
+        classes.push_back({"random sequence " + std::to_string(seed), shots, true, nullptr});
+    }
+
+    int classesWithLaw = 0;
+    for (const InputClass & c : classes)
+    {
+        const std::vector<ShotResult> native = play(c.shots, 0, c.start);
+        const std::vector<ShotResult> without = play(c.shots, MLV_VIDEO_CLASS_FLAG_DNGSEQ, c.start);
+        int predicted = 0;
+        for (size_t k = 0; k < c.shots.size(); ++k)
+        {
+            ASSERT_NE(kPredictedSource, without[k].source);
+            ASSERT_EQ(c.name + " calibration " + without[k].calibration, c.name + " calibration " + native[k].calibration);
+            if (native[k].source == kPredictedSource)
+            {
+                ++predicted;
+                ASSERT_TRUE(c.shots[k].light != Light::Decided);
+                continue;
+            }
+            ASSERT_EQ(row(static_cast<uint32_t>(c.shots[k].index), without[k].resolved),
+                      row(static_cast<uint32_t>(c.shots[k].index), native[k].resolved));
+            ASSERT_EQ(without[k].source, native[k].source);
+            ASSERT_EQ(without[k].picture, native[k].picture);
+        }
+        if (!c.usesLaw) ASSERT_EQ(0, predicted);
+        if (predicted) ++classesWithLaw;
+        std::printf("[phase-compare] native=%016llx without=%016llx drawn-with-the-law=%d of %d: %s\n",
+                    static_cast<unsigned long long>(digest(native)), static_cast<unsigned long long>(digest(without)),
+                    predicted, static_cast<int>(c.shots.size()), c.name.c_str());
+    }
+    std::printf("[phase-compare] %d of %d classes drew a frame with the law\n", classesWithLaw,
+                static_cast<int>(classes.size()));
 }
