@@ -90,7 +90,8 @@ being written counts as missing. A log whose last line is a record of this audit
 them, so such a log was cut off, and a number that lost its last digits looks like a whole one.
 These contradictions are refused: a scale clamp that is off but names a requested scale, a frame record
 (HEAVY arm) that differs from its row, a run identity with another native rate or another render size, a summary of
-reduced reconstruction, a window-capture close with an earlier stop, swap summary times that are not its events' times.
+reduced reconstruction, a window-capture close with an earlier stop, swap summary times that are not its events' times, and, with
+--require-swap-trace, a row that names another return of its own swap than the swap record.
 The outer before/after IDs describe only the largest gap between frames.
 playback_window.longest_gap identifies the first maximum through Play stop,
 with no following frame for a terminal pause. Equal maxima are counted at logged precision.
@@ -463,7 +464,7 @@ def source_jump_timing(sources, intervals, native_mfps):
                 skipped_elsewhere=elsewhere, unknown_transitions=unknown, largest_jump=largest)
 
 
-def swap_trace(events, totals, serials, sources, failed, compact, clock, native_mfps, floor):
+def swap_trace(events, totals, serials, sources, failed, handed, kinds, compact, clock, native_mfps, floor):
     require(totals.get("window_active") == totals.get("telemetry_enabled") == "1",
             "inactive swap telemetry")
     count = len(events)
@@ -499,6 +500,17 @@ def swap_trace(events, totals, serials, sources, failed, compact, clock, native_
     require(totals.get("new_frame_swaps") == str(len(serials) + old), "swap totals disagree")
     require(painted[old:] == serials and painted[0] > 0
             and all(a < b for a, b in zip(painted, painted[1:])), "swap and request serials disagree")
+    if marks != {None}:
+        # The app reads the clock once when its own swap returns, and writes that value in the row and here, each rounded on its own.
+        own = {}
+        for event, now, at_return in zip(events, times, returned):
+            if at_return:
+                own.setdefault(number(event["presented_serial"]), now)
+        for serial, told, at_swap in zip(serials, handed, kinds):
+            swap = own.get(serial)
+            require(not at_swap or swap is not None and abs(told - swap) <= 1,
+                    f"the row of request {serial} says its swap returned at {told / 1000:.3f} ms, "
+                    f"the swap record says {'none' if swap is None else f'{swap / 1000:.3f}'}")
     if not compact:
         # The summary copies its first and last time from these events. A ring carries no such time to compare.
         for key, event in (("first_swap_utc", events[0]), ("last_swap_utc", events[-1])):
@@ -854,7 +866,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
         extra["trace_source"] = "post_stop_ring" if compact else "verbose"
         require(pipeline == "gpu_texture_no_readback" and tag == "gpu_window_swaps", "missing GPU swap trace")
         extra["window_swap_trace"] = swap_trace(
-            events, trace, serials, sources, failed, compact, clock, thousandths(summary["native_fps"]), floor)
+            events, trace, serials, sources, failed, handed, kinds, compact, clock, thousandths(summary["native_fps"]), floor)
         tag, trace = next(stream, (None, None))
     require(tag is None, "extra evidence")
     repaid, to_first = check_side_records(side, shown, summary)
