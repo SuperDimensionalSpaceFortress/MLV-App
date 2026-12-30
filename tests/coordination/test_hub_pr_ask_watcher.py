@@ -3253,6 +3253,34 @@ class TestAdversaryR16(WatchCase):
         self.assertRegex(out, r'(?m)^WATCH_DONE new=0 unknown=0 ', out + err)
         self.assertEqual((self.state.stat().st_mtime_ns, self.state.read_bytes()), before)
 
+    def test_r16_an_idle_pass_leaves_the_state_alone_beside_a_closed_pr_and_after_a_full_read(self):
+        # a closed PR's rows are rebuilt on every pass, and a full read rebuilds the rows of an open one: neither is a change when it says the same
+        rows = [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'chat text', created=T1)]
+        for pr in (971, 972):
+            self.open_list((pr, f'product/CARD-T{pr}'), etag=f'"L{pr}"')
+            self.issues(pr, rows, etag='"i1"')
+            self.pulls(pr, [], etag='"p1"')
+            self.watch()
+        self.open_list((972, 'product/CARD-T972'), status='304 Not Modified', etag='"L972"')
+        for full_read in (False, True, False):
+            with self.subTest(full_read=full_read):
+                self.issues(972, rows, etag='"i1"') if full_read else self.issues(972, None, status='304 Not Modified', etag='"i1"')
+                self.pulls(972, None, status='304 Not Modified', etag='"p1"')
+                before = self.state.stat().st_mtime_ns, self.state.read_bytes()
+                code, out, err = self.watch()
+                self.assertRegex(out, r'(?m)^WATCH_DONE new=0 unknown=0 ', out + err)
+                self.assertEqual((self.state.stat().st_mtime_ns, self.state.read_bytes()), before)
+
+    def test_r16_an_id_in_a_query_or_fragment_without_a_slash_names_no_ask(self):
+        for k, ref in enumerate(['[x](?comment=5000001)', '[x](#comment=5000001)', '[x](notes#comment=5000001)', 'x?q=comment%205000001', 'mailto:a@example.com?subject=comment:5000001']):
+            with self.subTest(ref=ref):
+                self.one_ask(981 + k, f'ACK: see {ref}')
+                self.both_modes(981 + k, [ID_A])
+        for k, ref in enumerate(['comment 5000001', 'comment:5000001', '(comment #5000001).', '**comment=5000001**']):
+            with self.subTest(ref=ref):
+                self.one_ask(991 + k, f'ACK: see {ref}')
+                self.both_modes(991 + k, [])
+
     # pass 14 A1: the temporary file and the lock have fixed names beside the state file, so no state file may carry such a name
     def test_r16_p14_a1_a_state_file_named_like_a_temporary_or_lock_file_is_refused(self):
         self.open_list((937, 'product/CARD-T937'))
