@@ -231,6 +231,7 @@ QJsonObject actualReceiptDefaults()
     ADD_DOUBLE("m_lookAssistBaselineStretchY", lookAssistBaselineStretchY);
     ADD_STRING("m_lookAssistBaselineGradationCurve", lookAssistBaselineGradationCurve);
     ADD_BOOL("m_lookAssistGradeLanded", lookAssistGradeLanded);
+    ADD_INT("m_lookAssistManualEdit", lookAssistManualEdit);
     ADD_BOOL("m_isExportSnapshot", isExportSnapshot);
     ADD_INT("m_tone", tone); ADD_INT("m_toningStrength", toningStrength);
     ADD_INT("m_cutIn", cutIn); ADD_INT("m_cutOut", cutOut);
