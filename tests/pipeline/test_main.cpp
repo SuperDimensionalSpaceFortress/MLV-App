@@ -248,8 +248,6 @@ int main(int argc, char ** argv)
     if (samplerChildExit >= 0) {
         return samplerChildExit;
     }
-    const minitest::SelectionOptions selection =
-        minitest::read_selection(argc, argv, { "--hash-output", "--profile-stages-to-csv" });
     QGuiApplication app(argc, argv);
 
     /* Hosted CI can opt into the existing minidump/log handler without
@@ -262,10 +260,14 @@ int main(int argc, char ** argv)
 
     std::string hash_output_path;
     std::string stage_csv_path;
+    minitest::SelectionOptions selection;
     QString golden_input_path;
     bool check_golden_requested = false;
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index];
+        if (minitest::take_selection_option(argc, argv, &index, &selection)) {
+            continue;
+        }
         if (argument == "--hash-output" && (index + 1) < argc) {
             hash_output_path = argv[++index];
         } else if (argument == "--profile-stages-to-csv" && (index + 1) < argc) {

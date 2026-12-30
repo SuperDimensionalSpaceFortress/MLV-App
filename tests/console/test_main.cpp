@@ -253,7 +253,6 @@ int main(int argc, char ** argv)
     const std::string helper = console_helper_mode(argc, argv);
     const bool helper_has_value = argc > 2;
     const std::string helper_value = helper_has_value ? argv[2] : "";
-    const minitest::SelectionOptions selection = minitest::read_selection(argc, argv, { "--hash-output" });
 
     test_runtime::force_single_threaded_pipeline();
     QCoreApplication app(argc, argv);
@@ -278,9 +277,13 @@ int main(int argc, char ** argv)
     }
 
     std::string hash_output_path;
+    minitest::SelectionOptions selection;
     QString golden_input_path;
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index];
+        if (minitest::take_selection_option(argc, argv, &index, &selection)) {
+            continue;
+        }
         if (argument == "--hash-output" && (index + 1) < argc) {
             hash_output_path = argv[++index];
         } else if (argument == "--check-golden") {

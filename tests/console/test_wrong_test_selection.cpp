@@ -36,7 +36,8 @@ Outcome outcome_of(const std::vector<std::string> & arguments)
     const int argc = static_cast<int>(argv.size());
 
     const ThreeTests three;
-    const minitest::SelectionOptions selection = minitest::read_selection(argc, argv.data(), { "--hash-output" });
+    minitest::SelectionOptions selection;
+    for (int index = 1; index < argc; ++index) minitest::take_selection_option(argc, argv.data(), &index, &selection);
     minitest::apply_filter(selection.filter());
     std::ostringstream said; // not the real stderr: the line must not stand in the log of a green suite
     std::streambuf * const real = std::cerr.rdbuf(said.rdbuf());
@@ -60,6 +61,13 @@ TEST(WrongTestSelection, EndsTheRunWithItsOwnCode)
     ASSERT_EQ(0, selection_rows::count_wrong(selection_rows::refused(
         QStringLiteral("PlaybackRgb16ToRgb8.AHelperModeIsOnlyTheFirstArgument"),
         QStringLiteral("PlaybackRgb16ToRgb8.TheHelperModeIsReadBeforeQtEditsTheArguments"))));
+}
+
+TEST(SelectionWithAnOptionOfQt, IsReadAfterQtTookIt)
+{
+    if (selection_rows::this_is_a_child()) SKIP_TEST("this run was started by a test");
+    ASSERT_EQ(0, selection_rows::count_wrong(selection_rows::refused_with_an_option_of_qt(
+        QStringLiteral("PlaybackRgb16ToRgb8.AHelperModeIsOnlyTheFirstArgument"))));
 }
 
 // What makes the children above harmless. Source text only: no settings store is opened here.
@@ -155,13 +163,13 @@ TEST(WrongTestSelection, AFilterIsAListWithExclusions)
         { { f + ":-No.Such", f + "B.Two" }, 7, "" },
         // The expected number.
         { { f + "A.*", "--expect-selected=2" }, 0, "A.One A.Two " },
-        { { f + "A.*", "--expect-selected", "1" }, 8, "" },
+        { { f + "A.*", "--expect-selected=1" }, 8, "" },
+        { { f + "A.*", "--expect-selected", "2" }, 8, "" }, // the number stands behind the = only
+        { { "--expect-selected", f + "A.One" }, 8, "" },
         { { "--expect-selected=3" }, 0, all },
         { { "--expect-selected=2" }, 8, "" },
         { { f, "--expect-selected=3" }, 7, "" },
         { { f + "A.One", "--expect-selected=0" }, 8, "" },
-        // The value of another option is no selection.
-        { { "--hash-output", f + "No.Such", f + "A.One" }, 0, "A.One " },
     };
     int wrong = 0;
     for (const Row & row : rows) {

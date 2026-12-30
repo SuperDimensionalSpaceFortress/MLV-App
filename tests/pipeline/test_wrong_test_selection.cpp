@@ -13,7 +13,7 @@ TEST(WrongTestSelection, EndsTheRunWithItsOwnCode)
     const QString filter = QStringLiteral("--gtest_filter=");
     const QString expect = QStringLiteral("--expect-selected");
     QList<selection_rows::Row> rows = selection_rows::refused(known, other);
-    rows << selection_rows::Row{ { filter + known, expect, QStringLiteral("1") }, 0,
+    rows << selection_rows::Row{ { filter + known, expect + QStringLiteral("=1") }, 0,
                                  QStringLiteral(" skipped=0 failed=0 selected=1 executed=1") };
     rows << selection_rows::Row{ { filter + known + QLatin1Char(':') + other, expect + QStringLiteral("=2") }, 0,
                                  QStringLiteral(" skipped=0 failed=0 selected=2 executed=2") };
@@ -36,7 +36,7 @@ TEST(WrongTestSelection, EndsTheRunWithItsOwnCode)
     narrowed << selection_rows::Row{ { filter + QLatin1Char(':'), filter + other }, selection_rows::kSelectedNoTest,
                                      QStringLiteral("[ERROR] filter selected no test: :") };
     narrowed << selection_rows::Row{ { filter + other, expect + QStringLiteral("=0") }, selection_rows::kSelectedAnotherNumber,
-                                     QStringLiteral("[ERROR] --expect-selected needs a whole number above 0, not: 0") };
+                                     selection_rows::wrong_number(QStringLiteral("0")) };
     for (const QStringList & apart : { QStringList{ filter + other }, QStringList{ filter + other, expect + QStringLiteral("=1") } }) {
         narrowed << selection_rows::Row{ apart, 6, QStringLiteral("[ERROR] The narrowed run selected no test") };
     }
@@ -45,4 +45,18 @@ TEST(WrongTestSelection, EndsTheRunWithItsOwnCode)
     const int wrong = selection_rows::count_wrong(narrowed);
     qunsetenv("MLVAPP_TEST_ENCODER_STANDIN");
     ASSERT_EQ(0, wrong);
+}
+
+// The run of adversary 2c67c72d A1: the title of a window is no filter, so the first filter counts, as before this card.
+TEST(SelectionWithAnOptionOfQt, IsReadAfterQtTookIt)
+{
+    if (selection_rows::this_is_a_child()) SKIP_TEST("this run was started by a test");
+    const QString known = QStringLiteral("BatchRunnerCli.AnOutputNamedLikeAReservedPartialIsRefused");
+    const QString other = QStringLiteral("BatchRunnerCli.AStandInMarkHasABoundedSize");
+    const QString filter = QStringLiteral("--gtest_filter=");
+    QList<selection_rows::Row> rows = selection_rows::refused_with_an_option_of_qt(known);
+    rows << selection_rows::Row{ { filter + known + QLatin1Char(':') + other, QStringLiteral("-qwindowtitle"), filter + other,
+                                   QStringLiteral("--expect-selected=2") }, 0,
+                                 QStringLiteral(" skipped=0 failed=0 selected=2 executed=2") };
+    ASSERT_EQ(0, selection_rows::count_wrong(rows));
 }

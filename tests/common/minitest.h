@@ -250,43 +250,34 @@ struct SelectionOptions {
     std::string filter() const { return filters.empty() ? std::string() : filters.back(); }
 };
 
-// Takes argv[*index], and the value after it, when it is a selection option. The value of an option that ends the command line is
-// the option itself, which check_selection refuses. Call before apply_filter: each filter is tried here on the whole registry.
+// Takes argv[*index] when it is a selection option, and for a --gtest_filter without = the next argument too. An option without its
+// value is its own value, which check_selection refuses. Call before apply_filter: each filter is tried here on the whole registry.
+// Call after the Qt application is made: a selection that is the value of a Qt option is none. Qt takes its options out of argv, so the
+// next argument need not be the one the caller put there: --expect-selected has its number behind the = only.
 inline bool take_selection_option(int argc, const char * const * argv, int * index, SelectionOptions * options)
 {
+    const std::string argument = argv[*index];
     const auto take = [&](const std::string & name, std::vector<std::string> & values) {
-        const std::string argument = argv[*index];
-        if (argument == name) {
-            values.push_back(*index + 1 < argc ? argv[++*index] : name);
-            return true;
+        const bool has_value = argument.compare(0, name.size() + 1, name + "=") == 0;
+        if (!has_value && argument != name) {
+            return false;
         }
-        if (argument.compare(0, name.size() + 1, name + "=") == 0) {
-            values.push_back(argument.substr(name.size() + 1));
-            return true;
-        }
-        return false;
+        values.push_back(has_value ? argument.substr(name.size() + 1) : name);
+        return true;
     };
-    if (take("--gtest_filter", options->filters)) {
-        if (tests_selected_by(parse_test_filter(options->filter())).empty()) {
-            options->filters_without_a_test.push_back(options->filter());
-        }
+    if (take("--expect-selected", options->expected)) {
         return true;
     }
-    return take("--expect-selected", options->expected);
-}
-
-// The selection options of a whole command line. Call before a Qt application is made: it takes its own options out of argv, and then
-// an option stands before a value that is not its own. with_value: the other options whose next argument is their value.
-inline SelectionOptions read_selection(int argc, const char * const * argv, const std::vector<std::string> & with_value)
-{
-    SelectionOptions options;
-    for (int index = 1; index < argc; ++index) {
-        if (!take_selection_option(argc, argv, &index, &options) &&
-            std::find(with_value.begin(), with_value.end(), argv[index]) != with_value.end()) {
-            ++index;
-        }
+    if (!take("--gtest_filter", options->filters)) {
+        return false;
     }
-    return options;
+    if (argument == "--gtest_filter" && *index + 1 < argc) {
+        options->filters.back() = argv[++*index];
+    }
+    if (tests_selected_by(parse_test_filter(options->filter())).empty()) {
+        options->filters_without_a_test.push_back(options->filter());
+    }
+    return true;
 }
 
 inline std::string in_one_line(std::string text)
@@ -301,7 +292,7 @@ inline int check_selection_values(const SelectionOptions & options)
 {
     for (const std::string & value : options.expected) {
         if (parse_expected_selected(value) == 0) {
-            std::cerr << "[ERROR] --expect-selected needs a whole number above 0, not: " << in_one_line(value) << "\n";
+            std::cerr << "[ERROR] write --expect-selected=<number>, a whole number above 0, not: " << in_one_line(value) << "\n";
             return kExpectSelectedExitCode;
         }
     }
