@@ -45,8 +45,10 @@ inline bool shouldFreezeLookAssistWithDynamicReadiness( bool baseFreezeLookAssis
                                                         bool lookAssistEnabled,
                                                         bool lookAssistDynamic,
                                                         const QString &lookAssistKeyframes,
-                                                        bool safetyFallbackLanded = false )
+                                                        bool safetyFallbackLanded = false,
+                                                        bool curveOwed = false )
 {
+    Q_UNUSED( curveOwed );
     if( !baseFreezeLookAssist )
     {
         return false;
@@ -97,6 +99,13 @@ inline QString serializedDynamicKeyframesForSetReceipt( bool lookAssistChecked,
         return serializedActiveCurve;
     }
     return QString();
+}
+
+/*! Puts the keys above into the receipt. */
+inline void storeDynamicKeyframes( ReceiptSettings *receipt, const QString &keys, bool dynamicLook )
+{
+    Q_UNUSED( dynamicLook );
+    receipt->setLookAssistKeyframes( keys );
 }
 
 /*! LOOK-ASSIST-DYNAMIC-1 (r12/r13): resolves a playback lookahead frame's preview

@@ -298,6 +298,7 @@ static ReceiptApplier::PixelMap takePixelMap( const pixel_map &map, int status )
 {
     ReceiptApplier::PixelMap taken;
     taken.status = status;
+    if( map.pixels ) taken.pixels.reserve( map.count );
     for( size_t i = 0; map.pixels && i < map.count; ++i ) taken.pixels.emplace_back( map.pixels[i].x, map.pixels[i].y );
     return taken;
 }

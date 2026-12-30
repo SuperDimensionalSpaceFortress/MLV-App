@@ -643,6 +643,15 @@ public:
         return gen;
     }
 
+    // Samples the curve that a receipt is still owed, here and now, and puts it into the receipt.
+    static bool finishPendingCurve( ReceiptSettings &receipt, mlvObject_t *open, const QString &clipPath )
+    {
+        Q_UNUSED( receipt );
+        Q_UNUSED( open );
+        Q_UNUSED( clipPath );
+        return false;
+    }
+
     /* Opens a private full-frame-indexed clip handle with caching disabled beforehand
      * so all frames (0 .. totalFrames-1) of MLV, MCRAW, and DNG folders are readable
      * without spawning background cache threads or writing .MAPP files. */

@@ -1215,6 +1215,110 @@ TEST(LookAssistDynamic, ExportReadinessAndInFlightManualTrimWiring)
     ASSERT_TRUE(mwSource.contains(QStringLiteral("avfDynamicActive")));
 }
 
+// Blocker 2 of the review of 93be90c7. On master the curve is there when the user edits, and each step of a slider moves its keys and
+// stops them at the end of the range. The first two rows are the ones of the finding: the sum of their steps gives 190 and 421.
+TEST(LookAssistDynamic, EditsOfAPendingCurveEndAsOnACurveThatIsThere)
+{
+    enum { Exposure, Temperature, Tint };
+    const auto step = [](int control, int delta, auto &&move) {
+        move(control == Exposure ? delta : 0, control == Temperature ? delta : 0, control == Tint ? delta : 0);
+    };
+    struct Row { int control; std::vector<int> slider; int key; int expected; };
+    for (const Row &row : {Row{Exposure, {149, 400, 149}, 190, 149}, Row{Exposure, {149, 400, 380}, 190, 380},
+                           Row{Exposure, {-100, -400, -100}, -150, -100}, Row{Exposure, {149, 160, 149}, 190, 190},
+                           Row{Temperature, {5600, 10000, 5600}, 6100, 5600}, Row{Temperature, {5600, 2000, 5600}, 5000, 5600},
+                           Row{Tint, {40, 100, 40}, 55, 40}, Row{Tint, {-40, -100, -40}, -55, -40}})
+    {
+        LookAssistKeyframeCurve there;
+        there.keyframes = {{0, 10, 5400, 5}, {30, 10, 5400, 5}};
+        LookAssistKeyframe &last = there.keyframes.back();
+        int &key = row.control == Exposure ? last.exposure : row.control == Temperature ? last.temperature : last.tint;
+        key = row.key;
+        const LookAssistKeyframeCurve sampled = there;
+        lookassist::LookAssistManualEdits edits;
+        for (size_t i = 1; i < row.slider.size(); ++i)
+        {
+            const int delta = row.slider[i] - row.slider[i - 1];
+            step(row.control, delta, [&](int e, int t, int n) { there.applyManualOffset(e, t, n); edits.step(e, t, n); });
+        }
+        ASSERT_EQ(row.expected, key);   // master
+        ASSERT_EQ(there.serialize().toStdString(), edits.applied(sampled).serialize().toStdString());
+    }
+
+    // Any history, on keys all over the ranges.
+    quint32 next = 1;
+    const auto random = [&next](int low, int high) {
+        next = next * 1664525u + 1013904223u;
+        return low + int((next >> 8) % quint32(high - low + 1));
+    };
+    for (int run = 0; run < 400; ++run)
+    {
+        LookAssistKeyframeCurve there;
+        for (int frame = 0; frame < 5; ++frame)
+            there.keyframes.push_back({frame, random(-400, 400), random(2000, 10000), random(-100, 100)});
+        const LookAssistKeyframeCurve sampled = there;
+        lookassist::LookAssistManualEdits edits;
+        for (int i = random(0, 9); i > 0; --i)
+        {
+            const int control = random(0, 2);
+            const int most = control == Exposure ? 800 : control == Temperature ? 8000 : 200;
+            step(control, random(-most, most), [&](int e, int t, int n) { there.applyManualOffset(e, t, n); edits.step(e, t, n); });
+        }
+        ASSERT_EQ(there.serialize().toStdString(), edits.applied(sampled).serialize().toStdString());
+    }
+
+    // The window leaves a curve of one key alone, as the sliders hold that grade.
+    LookAssistKeyframeCurve one;
+    one.keyframes = {{0, 190, 6100, 55}};
+    lookassist::LookAssistManualEdits edits;
+    edits.step(251, 0, 0);
+    ASSERT_TRUE(edits.applied(one).keyframes == one.keyframes);
+}
+
+// Blocker 1 of the review of 93be90c7, with the contrast of the finding. The grade has landed, its curve has not, and the user sets the
+// contrast to 100 and queues an export. The export takes that grade as it is and gets the curve that is owed: no second solve.
+TEST(LookAssistDynamic, AnExportQueuedWhileTheCurveIsPendingKeepsTheGradeOfTheUser)
+{
+    const auto owner = std::make_shared<int>(1);
+    const std::shared_ptr<const lookassist::LookAssistCurveInputs> inputs(
+        owner, reinterpret_cast<const lookassist::LookAssistCurveInputs *>(owner.get()));   // never read
+    ReceiptSettings row;
+    row.setLookAssistEnabled(true);
+    row.setLookAssistDynamic(true);
+    row.setLookAssistGradeLanded(true);
+    row.setPendingLookCurve({inputs, {}});
+    row.setContrast(100);
+    row.stepPendingLookCurve(251, 0, 0);
+    export_receipt::storeDynamicKeyframes(&row, QString(), true);   // as setReceipt() does before each export
+    ASSERT_TRUE(row.pendingLookCurve().inputs == inputs);
+    ASSERT_EQ(251, row.pendingLookCurve().edits.exposure.add);
+
+    const auto freeze = [&row] {
+        return export_receipt::shouldFreezeLookAssistWithDynamicReadiness(
+            export_receipt::shouldFreezeLookAssistForExport(row.lookAssistEnabled(), row.lookAssistGradeLanded(), false),
+            row.lookAssistEnabled(), row.lookAssistDynamic(), row.lookAssistKeyframes(), false, row.pendingLookCurve().inputs != nullptr);
+    };
+    ASSERT_TRUE(freeze());
+    ReceiptSettings job;
+    job.setContrast(row.contrast());
+    export_receipt::copyLookAssistAndRawLevelsForExport(&job, &row, freeze());
+    ASSERT_FALSE(export_receipt::shouldRunLookAssistInSetSliders(true, &job));
+    ASSERT_EQ(100, job.contrast());
+    ASSERT_TRUE(job.pendingLookCurve().inputs == inputs);
+    ASSERT_EQ(251, job.pendingLookCurve().edits.exposure.add);
+
+    // A grade that has not landed is still solved in the export.
+    row.setLookAssistGradeLanded(false);
+    ASSERT_FALSE(freeze());
+    // The keys take the place of the pending curve, and whatever clears the keys of a receipt clears that too.
+    ReceiptSettings landed = row, cleared = row, off = row;
+    landed.setLookAssistKeyframes(QStringLiteral("0:10:5200:0;30:80:6000:2"));
+    cleared.setLookAssistKeyframes(QString());
+    export_receipt::storeDynamicKeyframes(&off, QString(), false);
+    for (const ReceiptSettings &receipt : {landed, cleared, off}) ASSERT_TRUE(receipt.pendingLookCurve().inputs == nullptr);
+    ASSERT_TRUE(row.pendingLookCurve().inputs == inputs);
+}
+
 TEST(LookAssistDynamic, R7SafetyFallbackToggleResetKeyframesAndBatchNoLookAssistParity)
 {
     // 1. Dynamic toggle after safety fallback (or MLVAPP_NO_LOOK_ASSIST=1) must NOT sample or erase fallback state.

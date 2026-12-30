@@ -145,9 +145,6 @@ struct DynamicLookAssistRequest
         return true;
     }
 
-private:
-    static constexpr quint32 version = 4;
-    static constexpr int digestBytes = 32;
     static constexpr int pixelBytes = 8;
     static constexpr int maxMapPixels = 1 << 20;
 
@@ -190,6 +187,10 @@ private:
         }
         return true;
     }
+
+private:
+    static constexpr quint32 version = 4;
+    static constexpr int digestBytes = 32;
 
     static bool validMap(const ReceiptApplier::PixelMap &map)
     {

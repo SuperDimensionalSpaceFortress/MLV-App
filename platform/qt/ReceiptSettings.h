@@ -8,6 +8,8 @@
 #ifndef RECEIPTSETTINGS_H
 #define RECEIPTSETTINGS_H
 
+#include "LookAssistPendingCurve.h"
+
 #include <QObject>
 #include <QStringList>
 
@@ -129,7 +131,10 @@ public:
     // LOOK-ASSIST-DYNAMIC-1: opt-in dynamic keyframed Look Assist (off = static clip-wide look).
     // Omitted from XML when false so static receipts remain byte-identical.
     void setLookAssistDynamic( bool on )      {m_lookAssistDynamic = on;}
-    void setLookAssistKeyframes( const QString &value ) {m_lookAssistKeyframes = value;}
+    // A receipt has its keys or a curve that is still to come, never both. The latter is never saved.
+    void setLookAssistKeyframes( const QString &value ) {m_lookAssistKeyframes = value; m_pendingLookCurve = {};}
+    void setPendingLookCurve( const lookassist::PendingLookCurve &value ) {m_pendingLookCurve = value;}
+    void stepPendingLookCurve( int dExp, int dTemp, int dTint ) {m_pendingLookCurve.edits.step( dExp, dTemp, dTint );}
     void setLookAssistBaselineValid( bool on ){m_lookAssistBaselineValid = on;}
     void setLookAssistBaselineExposure( int value )   {m_lookAssistBaselineExposure = value;}
     void setLookAssistBaselineContrast( int value )    {m_lookAssistBaselineContrast = value;}
@@ -321,6 +326,7 @@ public:
     QString lookAssistFlavor( void ) {return m_lookAssistFlavor;}
     bool lookAssistDynamic( void ) const {return m_lookAssistDynamic;}
     QString lookAssistKeyframes( void ) const {return m_lookAssistKeyframes;}
+    const lookassist::PendingLookCurve &pendingLookCurve( void ) const {return m_pendingLookCurve;}
     bool lookAssistBaselineValid( void ) {return m_lookAssistBaselineValid;}
     int lookAssistBaselineExposure( void ) {return m_lookAssistBaselineExposure;}
     int lookAssistBaselineContrast( void ) {return m_lookAssistBaselineContrast;}
@@ -489,6 +495,7 @@ private:
     bool m_isExportSnapshot;
     bool m_lookAssistGradeLanded;
     bool m_lookAssistRegradePending = false;   // a click asked for a grade that has not landed; never saved
+    lookassist::PendingLookCurve m_pendingLookCurve;   // never saved
 };
 
 #endif // RECEIPTSETTINGS_H
