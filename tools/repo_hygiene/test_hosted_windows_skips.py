@@ -896,6 +896,69 @@ class PytestJobTests(unittest.TestCase):
             with self.subTest(case=idx, source=source):
                 self.assertEqual(route_writers(source), oracle)
 
+    def writer_rows(self, files: dict[str, str]) -> list[tuple[str, str]]:
+        """What the search lists in a tree that holds ``files``."""
+        with tempfile.TemporaryDirectory(prefix="route-writers-") as td:
+            for name, text in files.items():
+                (Path(td) / name).parent.mkdir(parents=True, exist_ok=True)
+                (Path(td) / name).write_bytes(text.encode("utf-8"))
+            return route_writer_rows(Path(td), list(files))
+
+    def test_a_writer_is_listed_in_any_file_whatever_includes_it(self) -> None:
+        # sol r4 blocker 1: a file that a source includes with a split line, behind a comment or with %:include. Then
+        # files that nothing includes.
+        includes = '#include \\\n"split.tpp"\n#include /* c */ "comment.tpp"\n%:include "digraph.tpp"\n'
+        names = ("split.tpp", "comment.tpp", "digraph.tpp", "alone.tpp", "build_routes/route.inc", "notes.txt", "no_ending")
+        files = {f"tests/pipeline/{name}": 'static void emit() { puts("route2=SKIPPED"); }\n' for name in names}
+        rows = self.writer_rows({"tests/pipeline/main.cpp": includes, **files})
+        self.assertEqual([name for name, _text in rows], sorted(files))
+
+    def test_each_line_that_names_a_route_state_is_listed_once(self) -> None:
+        seen = (
+            'printf("[x] route3=%s", s);',
+            'printf("[x] route%d=%s", n, s);',
+            'printf("[x] route%" PRId64 "=%s", n, s);',
+            'QStringLiteral("route%1=%2").arg(n);',
+            'printf("[new-routes] half=%d", n);',
+            'std::cerr << "[x] route" << n << "=SKIPPED";',
+            'puts(on ? "all ran" : "SKIPPED: one route");',
+            "// route3=OFF",
+            """switch (c) { case'"': puts("route3=OFF"); }""",
+            # sol r4 blocker 2: a raw text whose prefix is carried over to the next line.
+            'puts(R\\\n"tag(say "route2=SKIPPED")tag");',
+            'puts(u8R\\\n"tag(say "route2=SKIPPED")tag");',
+            'puts("[x] test=k avx2=0 rou\\\nte2=SKI\\ \nPPED");',
+            'puts("[x] test=k avx2=0 rou\\\r\nte2=OFF");',
+        )
+        for source in seen:
+            with self.subTest(source=source):
+                line = re.sub(r"\\ ?\r?\n", "", source)
+                self.assertEqual(self.writer_rows({"tests/a.cpp": f"int a;\n  {source}\nint b;\n"}), [("tests/a.cpp", line)])
+        self.assertEqual(len(self.writer_rows({"tests/a.cpp": "// route3=OFF\n// route3=OFF\n"})), 2)
+        for source in ('printf("[x] case=%s route=%d avx2=%d", c, r, a);', "// the frame is SKIPPED", "// SKIPPED\n// a route"):
+            with self.subTest(source=source):
+                self.assertEqual(self.writer_rows({"tests/a.cpp": source}), [])
+
+    def test_the_writer_search_matches_an_exact_oracle_on_generated_files(self) -> None:
+        # Lines cut anywhere by a carrying backslash, quote and comment marks around them: exactly the writers are listed.
+        rng = random.Random(1247)
+        writers = ("route3=OFF", "route%d=%s", "[x-routes] n=1", "route 2: SKIPPED", "SKIPPED route")
+        others = ("route=%d", "SKIPPED", "[x-routes", "int a = 1;", "")
+        marks = ("", '"', "'", 'R"(', ')"', "/*", "*/", "// ", "1'000", "#include ")
+        files, oracle = {}, []
+        for idx in range(200):
+            name, end, source = f"tests/{idx:03d}.txt", rng.choice(("\n", "\r\n")), ""
+            for _ in range(rng.randint(1, 8)):
+                writes = rng.random() < 0.4
+                line = f"{rng.choice(marks)}{rng.choice(writers if writes else others)}{rng.choice(marks)}"
+                if writes:
+                    oracle.append((name, line.strip()))
+                for at in sorted((rng.randint(0, len(line)) for _ in range(rng.randint(0, 3))), reverse=True):
+                    line = f"{line[:at]}\\{rng.choice(('', ' '))}{end}{line[at:]}"
+                source += line + end
+            files[name] = source
+        self.assertEqual(self.writer_rows(files), sorted(oracle))
+
 
 if __name__ == "__main__":
     unittest.main()
