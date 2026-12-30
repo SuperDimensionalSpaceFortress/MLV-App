@@ -58,7 +58,9 @@ its net way, and a stop that puts the slider back on the last frame shown takes 
 The app writes how far the slider was from the start of Play at the first count, but not on which side. The figure is therefore
 also null, and unknown_timeline_travel gives the reason, when the slider or a display number was before the start position of Play,
 when the slider stood before it at the close, when the slider stood further on at the first count than at the close, and when the
-log does not say where Play started. The render_input of a row is not a place of the slider: a frame that stands in for a damaged
+log does not say where Play started. It is null, too, when the app itself put the slider back into the cut (or onto its last frame):
+timeline_delta is then not the way from start_position to current_position, and the log does not say whether that was before the first
+count. Two such corrections that cancel each other are not noticed. The render_input of a row is not a place of the slider: a frame that stands in for a damaged
 one is the issue substituted, and leaves this figure as it is. The timing trace names the slider position of every count. Without that trace, a slider that was put back during the
 first wait and moved on again before any frame there was shown is not noticed, and the figure is then too low. The app's
 own figure of this name ignores the direction. It is checked against the app's own arithmetic only, and never reported.
@@ -250,12 +252,15 @@ def travel_fps(value, frames, span_us):
     return 0.0
 
 
-def unknown_travel(start, delta, first, earliest):
-    """Why the log does not give the slider's net travel since the first count, or None. start is its position at Play, delta its signed
-    travel up to the close, first the size of its travel up to the first count, and earliest the lowest place the log shows. A slider
-    that was never before the start was past it at the first count, so first then has a direction."""
+def unknown_travel(start, end, delta, first, earliest):
+    """Why the log does not give the slider's net travel since the first count, or None. start is its position at Play and end the one at
+    the close, delta its signed travel up to the close, first the size of its travel up to the first count, and earliest the lowest place
+    the log shows. A slider that was never before the start was past it at the first count, so first then has a direction. That holds only
+    when travel and position tell the same: the app takes its own corrections of the position out of delta and first."""
     if start is None:
         return "the log does not say where Play started"
+    if end is not None and number(end) - number(start) != delta:
+        return "the app put the slider back into the cut and left that out of the travel, and the log does not say when"
     if delta < 0:
         return "the slider stood before the start position of Play at the close"
     if earliest < number(start):
@@ -312,7 +317,7 @@ def presentation_window(summary, timing, n, clock, handed, kinds, failed, cut_in
         counted = stop - start - first
         position, last = summary.get("current_position"), summary.get("last_presented_frame", "")
         to_first = None if repaid is None else catchup - repaid
-        reason = unknown_travel(summary.get("start_position"), int(summary["timeline_delta"]), to_first, earliest)
+        reason = unknown_travel(summary.get("start_position"), position, int(summary["timeline_delta"]), to_first, earliest)
         if reason:
             extra["unknown_timeline_travel"] = reason
         elif (after == 0 and counted > 1 and None not in (cut_in, position, to_first)

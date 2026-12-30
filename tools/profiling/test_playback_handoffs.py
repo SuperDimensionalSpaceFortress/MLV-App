@@ -30,7 +30,7 @@ def log(n=9, pipeline=TEXTURE):
         'native_fps=23.976 pace_fps=23.976 fps_override=0 '
         'gui_fps_status_text="Playback: 23 fps" start_serial=14 wrapped=0 wrap_count=0 '
         'jump_to_first_count=0 restart_count=0 total_frames=937 first_presented_frame=0 '
-        f'last_presented_frame={n-1} current_position={n-1} scale_request_start=1 scale_request_last=1 '
+        f'last_presented_frame={n-1} current_position={n} scale_request_start=1 scale_request_last=1 '
         'scale_active_last=1 gpu_texture_route_scale_clamp_active=0',
         f"pace_summary session=1 first_present_ms=13.000 paced_elapsed_ms={41*(n-1)}.000 "
         "timeline_fps_after_first_present=24.390 presented_fps_after_first_present=24.390 "
@@ -425,7 +425,7 @@ class PlaybackHandoffTests(unittest.TestCase):
                 .replace("presented_fps_after_first_present=24.390", "presented_fps_after_first_present=0.050")
                 .replace("timeline_delta=2 ", "timeline_delta=11 ").replace("timeline_delta_abs=2 ", "timeline_delta_abs=11 ")
                 .replace("skipped_or_unpresented_frames=0", "skipped_or_unpresented_frames=9")
-                .replace("last_presented_frame=1 current_position=1", "last_presented_frame=10 current_position=11")
+                .replace("last_presented_frame=1 current_position=2","last_presented_frame=10 current_position=11")
                 .replace("15,1,1,1,1808", "15,10,10,10,1808"))
         said = "startup_catchup_after_first=0"
         self.assertEqual(text.count(said), 1)
@@ -649,6 +649,7 @@ class PlaybackHandoffTests(unittest.TestCase):
     def test_startup_and_slider_travel_are_separate_from_presentation_rate(self):
         def moved(text, was, now):
             return (text.replace(f"timeline_delta={was} timeline_delta_abs={was}", f"timeline_delta={now} timeline_delta_abs={now}")
+                    .replace(f"current_position={was} ", f"current_position={now} ")
                     .replace(f"timeline_fps={1000*was/341:.3f}", f"timeline_fps={1000*now/341:.3f}")
                     .replace(f"unpresented_frames={max(0, was-9)}", f"unpresented_frames={max(0, now-9)}"))
         sample = dated(moved(log(9), 9, 10)).replace(
@@ -661,7 +662,8 @@ class PlaybackHandoffTests(unittest.TestCase):
         self.assertEqual(result["presented_fps_after_first_present"], 24.242)
         self.assertEqual(result["timeline_fps_after_first_present"], 27.439)
         stationary = moved(sample, 10, 1).replace("27.439", "0.000")
-        self.assertEqual(inspect(stationary)["presentation_window"]["timeline_fps_after_first_present"], 0)
+        # The slider cannot stand on 1 when frame 8 was the last one shown. A slider that stood still is in TravelIsSignedOrUnknown.
+        self.assertIsNone(inspect(stationary)["presentation_window"]["timeline_fps_after_first_present"])
         for old, new in [("pace_summary", "absent"), ("341.000", "342.000"), ("13.000", "13.001"),
                          ("23.976 fps_override", "25.000 fps_override"), ("24.390", "27.439"),
                          ("27.439", "24.390"), ("328.000", "0.000"), ("catchup_frames=1", "catchup_frames=0")]:
@@ -796,7 +798,7 @@ class LogsOfTheRealApp(unittest.TestCase):
         back = dated(log()).replace("timeline_delta=9 ", "timeline_delta=-9 ")
         self.assertEqual(inspect(back)["presentation_window"], {
             **inspect(dated(log()))["presentation_window"], "timeline_fps_after_first_present": None,
-            "unknown_timeline_travel": "the slider stood before the start position of Play at the close"})
+            "unknown_timeline_travel": "the app put the slider back into the cut and left that out of the travel, and the log does not say when"})
         self.assertEqual(inspect(back)["presentation_window"]["timeline_fps_after_first_present"], None)
         for old, new in (("timeline_delta=9 ", "timeline_delta=-123 "), ("timeline_delta=9 ", ""), ("timeline_delta=9 ", "timeline_delta=+9 "),
                          ("presented_fps=26.393", "presented_fps=999.000"), ("timeline_fps=26.393", "timeline_fps=24.390"),
@@ -1043,10 +1045,12 @@ class AHandOverTimeSaysWhichMomentItIs(unittest.TestCase):
                       " ".join(header.replace("//", " ").split()))
 
 
-def replay(start, shown, sliders, end, counted, stop, trace=False):
+def replay(start, shown, sliders, end, counted, stop, trace=False, corrections=(0, 0)):
     """A paced CPU Play from slider position `start`, with every total the app derives from it. Frame shown[i] is counted at counted[i] ms,
     with the slider on sliders[i], and handed over 3 ms earlier. The slider is on `end` when Play stops, and the session closes 1 ms later.
-    The Play clock starts at 87 ms. With trace the log also holds the timing trace, which names the slider position of every count."""
+    The Play clock starts at 87 ms. With trace the log also holds the timing trace, which names the slider position of every count.
+    corrections says how far the app itself put the slider back into the cut, up to the first count and after it: it takes that out of
+    every travel it writes."""
     def fields(text, tag, **values):
         head, line, rest = re.split(rf"(playback_smoke\.{tag} [^\r]*)", text)
         for name, value in values.items():
@@ -1057,8 +1061,8 @@ def replay(start, shown, sliders, end, counted, stop, trace=False):
     def rate(frames, ms):
         return f"{1000 * frames / ms:.3f}"
 
-    n, elapsed, first, travel, catchup = len(shown), stop + 1 - 87, counted[0] - 87, end - start, abs(sliders[0] - start)
-    span = elapsed - first
+    n, elapsed, first = len(shown), stop + 1 - 87, counted[0] - 87
+    travel, catchup, span = end - start - sum(corrections), abs(sliders[0] - start - corrections[0]), elapsed - first
     text = dated(log(n, "cpu"), [1000 * t - 3000 for t in counted], stop, stop + 1, 87)
     for i, frame in enumerate(shown):
         text = text.replace(f"{14 + i},{i},{i},{i},1808", f"{14 + i},{frame},{frame},{frame},1808")
@@ -1084,6 +1088,7 @@ class TravelIsSignedOrUnknown(unittest.TestCase):
     BEFORE = "the slider or a display number was before the start position of Play"
     CLOSED = "the slider stood before the start position of Play at the close"
     BACK = "the slider stood further on at the first count than at the close"
+    CORRECTED = "the app put the slider back into the cut and left that out of the travel, and the log does not say when"
 
     def window(self, *play, **options):
         result = inspect(replay(*play, **options), pipeline="cpu", presenter="none", require_stop_clock=True)
@@ -1136,6 +1141,18 @@ class TravelIsSignedOrUnknown(unittest.TestCase):
                 self.assertEqual(result["presentation_window"]["timeline_fps_after_first_present"], 20.202)
                 self.assertNotIn("unknown_timeline_travel", result["presentation_window"])
 
+    def test_a_slider_that_the_app_put_back_into_the_cut(self):
+        # Review finding A1 of a336070c. Loop and a cut from 5: the slider is put from 10 to 0, the app corrects it to 5, and it stands
+        # on 12 at the first count. Without the correction that is 3 before the start, and 3 past it at the close on 18.
+        for trace in (False, True):
+            for play, corrections in (((10, [12, 13], [12, 16], 18, [487, 540], 587), (5, 0)),
+                                      ((10, [10, 13], [12, 16], 18, [487, 540], 587), (0, 5)),
+                                      ((10, [12, 13], [12, 16], 18, [487, 540], 587), (-5, 0)),
+                                      ((10, [12, 13], [12, 16], 18, [487, 540], 587), (20, 0))):
+                with self.subTest(trace=trace, corrections=corrections):
+                    self.assertEqual(self.window(*play, trace=trace, corrections=corrections), (None, self.CORRECTED))
+            self.assertEqual(self.window(10, [12, 13], [12, 16], 18, [487, 540], 587, trace=trace), (60, None))
+
     def test_a_log_that_does_not_say_where_play_started_gives_no_travel(self):
         text = replay(100, [100, 101], [101, 102], 102, [100, 139], 159)
         options = dict(pipeline="cpu", presenter="none", require_stop_clock=True)
@@ -1147,11 +1164,12 @@ class TravelIsSignedOrUnknown(unittest.TestCase):
     def test_the_figure_is_the_signed_travel_or_unknown(self):
         # The oracle holds the slider at every count and at the stop, and knows its travel exactly. The slider is put anywhere at any
         # moment. Each frame after the first is drawn from where the slider stood. A figure is that travel, or it is null, and it is null
-        # only when the slider was before the start position, or further on at the first count than at the close.
+        # only when the slider was before the start position, or further on at the first count than at the close, or when the app itself
+        # put it back into the cut.
         from fractions import Fraction
         import random
         rng = random.Random(1185)
-        seen = {None: 0, self.BEFORE: 0, self.CLOSED: 0, self.BACK: 0}
+        seen = {None: 0, self.BEFORE: 0, self.CLOSED: 0, self.BACK: 0, self.CORRECTED: 0}
         for _ in range(1500):
             start, n = rng.randint(1, 300), rng.randint(2, 9)
             at, shown, sliders, counted, time = start, [start], [], [], rng.randint(90, 4000)
@@ -1167,13 +1185,16 @@ class TravelIsSignedOrUnknown(unittest.TestCase):
                 counted.append(time)
                 time += rng.randint(20, 90)
             end, stop, trace = at, counted[-1] + rng.randint(2, 40), rng.random() < .5
-            with self.subTest(start=start, shown=shown, sliders=sliders, counted=counted, stop=stop, trace=trace):
+            corrections = rng.choice([(0, 0)] * 8 + [(7, 0), (0, 7), (-7, 0), (0, -7), (9, -4)])
+            with self.subTest(start=start, shown=shown, sliders=sliders, counted=counted, stop=stop, trace=trace, corrections=corrections):
                 if end < shown[-1]:
                     continue        # the slider stands before the last frame shown: another rule, tested elsewhere
-                travel, why = self.window(start, shown, sliders, end, counted, stop, trace=trace)
+                travel, why = self.window(start, shown, sliders, end, counted, stop, trace=trace, corrections=corrections)
                 seen[why] += 1
                 true = end - sliders[0]
-                if min(shown + (sliders if trace else [])) < start or end < start or true < 0:
+                if any(corrections):
+                    self.assertEqual((travel, why), (None, self.CORRECTED))
+                elif min(shown + (sliders if trace else [])) < start or end < start or true < 0:
                     self.assertIsNone(travel)
                     self.assertIsNotNone(why)
                 else:
@@ -1184,6 +1205,7 @@ class TravelIsSignedOrUnknown(unittest.TestCase):
         from tools.profiling import playback_handoffs
         text = " ".join(playback_handoffs.__doc__.split())
         for part in ("unknown_timeline_travel", self.BEFORE, self.BACK, "stood before it at the close", "does not say where Play started",
+                     "when the app itself put the slider back into the cut", "Two such corrections that cancel each other are not noticed",
                      "It is the net travel between the two moments", "render_input of a row is not a place of the slider"):
             self.assertIn(part, text)
 

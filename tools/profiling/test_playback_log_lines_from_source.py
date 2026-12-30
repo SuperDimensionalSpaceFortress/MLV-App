@@ -93,7 +93,7 @@ def run(rows=9, pipeline="cpu", observations=None, unpaced=True, handed=None, fa
     out = [smoke("start", position=0, cut_in=1, cut_out=937, scale_request=1, start_serial=14, frame_telemetry=1,
                  drop_frame=drop, env_force_threads="unset", quality_mode=0),
            smoke("measured_session", id=1),
-           smoke("summary", reason="play-stop", frame_telemetry=1, start_position=0, current_position=rows - 1, run_nonce=NONCE, presented_frames=rows, elapsed_ms=f"{13 + span}.000",
+           smoke("summary", reason="play-stop", frame_telemetry=1, start_position=0, current_position=rows, run_nonce=NONCE, presented_frames=rows, elapsed_ms=f"{13 + span}.000",
                  first_present_ms="13.000", timeline_delta=rows, timeline_delta_abs=rows, presented_fps=whole, timeline_fps=whole,
                  native_fps="23.976", pace_fps="23.976", start_serial=14,
                  total_frames=937, first_presented_frame=0, last_presented_frame=rows - 1, scale_request_start=1,
@@ -370,11 +370,19 @@ class RecordsOfOnePlayAgree(unittest.TestCase):
     """PLAYBACK-FRAME-HANDOFF-LAND-1 r7: the fields of other records about a Play that are compared with the frame record."""
 
     def stopped(self, rows, stop, position=None, handed=None):
-        """A run whose Play stop is at `stop` (ms on the clock of the record); the session starts at 87 and closes later."""
+        """A run whose Play stop is at `stop` (ms on the clock of the record); the session starts at 87 and closes later. The slider goes
+        from 0 to `position`, and the travel that the app writes goes with it."""
         closed = f"stop_qpc_ms={100 + 41 * (rows - 1)}.000 closed"
         lines = [line.replace(closed, f"stop_qpc_ms={stop} closed") for line in run(rows=rows, handed=handed)]
         if position is not None:
-            lines = [line.replace(f"current_position={rows - 1} ", f"current_position={position} ") for line in lines]
+            span = 41 * (rows - 1)
+            for old, new in ((f"current_position={rows} ", f"current_position={position} "), (f"timeline_delta={rows} ", f"timeline_delta={position} "),
+                             (f"timeline_delta_abs={rows} ", f"timeline_delta_abs={position} "),
+                             (f"timeline_fps={1000 * rows / (13 + span):.3f}", f"timeline_fps={1000 * position / (13 + span):.3f}"),
+                             ("skipped_or_unpresented_frames=0", f"skipped_or_unpresented_frames={max(0, position - rows)}"),
+                             ("timeline_fps_after_first_present=24.390", f"timeline_fps_after_first_present={1000 * max(0, position - 1) / span:.3f}")):
+                self.assertEqual(sum(line.count(" " + old) for line in lines), 1, old)
+                lines = [line.replace(" " + old, " " + new) for line in lines]
         return lines
 
     def test_only_what_was_handed_over_before_the_stop_counts_up_to_the_stop(self):
@@ -457,22 +465,17 @@ class RecordsOfOnePlayAgree(unittest.TestCase):
 
     def test_a_cut_in_that_moved_during_play_leaves_no_travel_rate(self):
         # Review finding A3: cut-in moves from 1 to 101 and the toolbar Stop seeks there before the next frame. Frames 0 to 8
-        # were shown, the slider stands on 100, and the travel of 101 frames holds the seek.
-        def log(closed_cut_in, position=100, moved=101):
-            old, whole = f"{1000 * 9 / 341:.3f}", f"{1000 * moved / 341:.3f}"
-            return [line.replace("closed_cut_in=1", closed_cut_in).replace("timeline_delta=9 ", f"timeline_delta={moved} ")
-                    .replace("timeline_delta_abs=9 ", f"timeline_delta_abs={moved} ").replace("timeline_fps=" + old, "timeline_fps=" + whole)
-                    .replace("skipped_or_unpresented_frames=0", f"skipped_or_unpresented_frames={max(0, moved - 9)}")
-                    .replace("timeline_fps_after_first_present=24.390", f"timeline_fps_after_first_present={1000 * (moved - 1) / 328:.3f}")
-                    for line in self.stopped(9, "427.900", position, [100_000 + 41_000 * i for i in range(8)] + [427_000])]
+        # were shown, the slider stands on 100, and the travel of 100 frames holds the seek.
+        def log(closed_cut_in, position=100):
+            return [line.replace("closed_cut_in=1", closed_cut_in) for line in self.stopped(9, "427.900", position, [100_000 + 41_000 * i for i in range(8)] + [427_000])]
         def travel(lines):
             return audit(lines, require_stop_clock=True)["presentation_window"]["timeline_fps_after_first_present"]
         self.assertIsNone(travel(log("closed_cut_in=101")))
-        self.assertIsNone(travel(log("closed_cut_in=7", 8, 9)))     # moved, and the slider stands elsewhere
-        self.assertIsNone(travel([line.replace(" closed_cut_in=1", "") for line in log("closed_cut_in=1", 8, 9)]))
-        self.assertEqual(travel(log("closed_cut_in=1", 8, 9)), round(8_000_000 / 327_900, 3))
+        self.assertIsNone(travel(log("closed_cut_in=7", 9)))        # moved, and the slider stands elsewhere
+        self.assertIsNone(travel([line.replace(" closed_cut_in=1", "") for line in log("closed_cut_in=1", 9)]))
+        self.assertEqual(travel(log("closed_cut_in=1", 9)), round(8_000_000 / 327_900, 3))
         # Review finding A2 of r12: moved and moved back. It stands where it stood, and only the app's flag tells.
-        line = log("closed_cut_in=1", 8, 9)
+        line = log("closed_cut_in=1", 9)
         self.assertIsNone(travel([part.replace(" cut_in_moved=0", " cut_in_moved=1") for part in line]))
         self.assertIsNone(travel([part.replace(" cut_in_moved=0", "") for part in line]))
         for flag in ("2", "", "00", "yes"):
@@ -523,17 +526,12 @@ class RecordsOfOnePlayAgree(unittest.TestCase):
         # last frame shown: two frames of source 0, or a Play that began before cut-in. Neither is travel of that Play.
         body = MAIN[MAIN.index("void MainWindow::on_actionStop_triggered()"):]
         self.assertLess(body.index("ui->horizontalSliderPosition->setValue( cutInFrame );"), body.index("ui->actionPlay->setChecked( false );"))
-        for name, cut_in, shown, moved in (("both frames are source 0", 1, 0, 0), ("Play began before cut-in", 100, 1, 99)):
-            rate = f"{1000 * max(0, moved - 1) / 41:.3f}"
+        for name, cut_in, shown in (("both frames are source 0", 1, 0), ("Play began before cut-in", 100, 1)):
             lines = []
             for line in self.stopped(2, "140.500", cut_in - 1, [100_000, 127_000]):
                 line = (line.replace(" cut_in=1 ", f" cut_in={cut_in} ").replace("closed_cut_in=1", f"closed_cut_in={cut_in}")
                         .replace("last_presented_frame=1 ", f"last_presented_frame={shown} ")
-                        .replace("15,1,1,1,", f"15,{shown},{shown},{shown},").replace("row=1,1,", f"row=1,{shown},")
-                        .replace("timeline_delta=2 ", f"timeline_delta={moved} ").replace("timeline_delta_abs=2 ", f"timeline_delta_abs={moved} ")
-                        .replace("skipped_or_unpresented_frames=0", f"skipped_or_unpresented_frames={max(0, moved - 2)}")
-                        .replace("timeline_fps=37.037", f"timeline_fps={1000 * moved / 54:.3f}")
-                        .replace("timeline_fps_after_first_present=24.390", "timeline_fps_after_first_present=" + rate))
+                        .replace("15,1,1,1,", f"15,{shown},{shown},{shown},").replace("row=1,1,", f"row=1,{shown},"))
                 lines.append(line)
             with self.subTest(name=name):
                 app = audit(lines, require_stop_clock=True)["presentation_window"]
