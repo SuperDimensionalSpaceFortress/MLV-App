@@ -7279,11 +7279,11 @@ int dualiso_phase_model_allowed(const dualiso_phase_model_t * model, int source,
 
 int dualiso_phase_model_doubt(const dualiso_phase_model_t * model, int source, uint32_t camera_frame)
 {
-    /* Also while the other source stops the law: that can end, and the measurement would be missing then. */
+    /* Also while a contradiction or the other source stops the law: that can end, and the measurement would be missing then. */
     int trusted;
+    if (!model || source < 0 || source > 1 || model->count[source] < DUALISO_PHASE_VOTES_TRUSTED) return 0;
     const int fitting = dualiso_phase_model_fitting(model, source, camera_frame, &trusted);
-    if (!fitting) return 0;
-    return (fitting & (fitting - 1)) ? 15 : 15 & ~fitting;
+    return fitting && !(fitting & (fitting - 1)) ? 15 & ~fitting : 15;
 }
 
 int dualiso_phase_model_predict(const dualiso_phase_model_t * model, int source, uint32_t camera_frame)

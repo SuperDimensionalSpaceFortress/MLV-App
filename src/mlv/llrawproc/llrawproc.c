@@ -6545,8 +6545,8 @@ static int llrawproc_diso_phase_ask(const llrawprocObject_t * shared, int reduce
     return hint;
 }
 
-/* The patterns that are news on that camera number, bit 0..3: the full or the reduced votes fit a law and do not imply them. One
- * can contradict that law, or decide between two steps that still fit, so a later one would contradict it. Called with
+/* The patterns that are news on that camera number, bit 0..3: a source has enough votes for a law and they do not imply them. One
+ * can contradict the law, also when it is used again later, or decide between two steps that still fit. Called with
  * llrawproc_mutex held. */
 static int llrawproc_diso_phase_doubt(const llrawprocObject_t * shared, uint32_t camera_frame)
 {

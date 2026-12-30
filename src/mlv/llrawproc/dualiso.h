@@ -61,8 +61,8 @@ enum
  * is one step s and one offset o with index p (0..3, iso_patterns order) of camera frame n
  * = (o + s*n) mod 4. A vote is a distinct pair of camera frame number and MEASURED pattern:
  * one the full detector named. It names every pattern that replaces the cached one; a frame that
- * shows the cached one is put to it only when the votes fit a law that does not imply it, so a
- * clip that stands still learns none and needs none.
+ * shows the cached one is put to it only when a source has enough votes for a law and they do not
+ * imply it, so a clip that stands still learns none and needs none.
  * It is as old as the first run that measured it, and a run is as old as the serial it drew at
  * its start, so it does not matter in which order runs end, also when two of them measure one
  * pair. The law is computed from the newest DUALISO_PHASE_VOTES votes of each source (full
@@ -462,8 +462,9 @@ void dualiso_debug_reset_phase_verify_env_cache(void);
  * that pair before (the model itself forgets old ones). allowed returns the patterns that fit
  * the law on that frame (bit 0..3 = index), 0 = there is no trusted law. More than one bit is
  * set when the votes fit steps that differ on that frame. predict returns the pattern index + 1
- * when it is the only one, else 0. doubt returns the patterns that would change which steps fit
- * the votes of that source, 0 = none fits, or there are too few votes. */
+ * when it is the only one, else 0. doubt returns the patterns that the votes of that source do
+ * not imply: all four when they fit no step or steps that differ on that frame, 0 = the source
+ * has too few votes for a law. */
 void dualiso_phase_model_vote(dualiso_phase_model_t * model, int source, uint64_t serial, uint32_t camera_frame,
                               int pattern_index, int known);
 int dualiso_phase_model_allowed(const dualiso_phase_model_t * model, int source, uint32_t camera_frame);
