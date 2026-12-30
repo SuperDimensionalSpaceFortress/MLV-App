@@ -556,6 +556,8 @@ def dynamic_replay(rows, arm):
                         or delivered == sampled):
                     return events, f"{arm}: the saved edit is not one the player keeps for this cut at line {number}"
             else:
+                if count < 2 and "trim_ranges" in fields:
+                    return events, f"{arm}: a curve of one key has no trim ranges at line {number}"
                 trim = [_int_or_none(fields.get("trim_" + k)) for k in _SLIDER_LIMITS]
                 ranges = None if None in trim else _trim_ranges(fields.get("trim_ranges"), trim, launch.values())
                 # Any other delivered curve is this measurement, moved by the trim the user made meanwhile.

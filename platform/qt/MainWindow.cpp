@@ -22618,6 +22618,9 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             // setMlvProcessing snapshots the original RAW levels. Compare
             // like-for-like before applying any receipt overrides.
             setMlvProcessing( video.get(), processing.get() );
+            // Before a frame is decoded: a write during the solve makes the files others than those of the deferred curve.
+            const QByteArray openedAs =
+                visual_capture_source_difference::SourceWriteGuard::openStamp( video->file, video->filenum );
             if( lookAssistOpenIdentity( video.get() ) != sourceIdentity || expired() ) return;
             ReceiptApplier::applyToMlv( &grade, video.get(), processing.get(), &policy,
                                         ReceiptApplier::DualIsoSelection::ImportedReceipt, expired );
@@ -22631,7 +22634,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             if( external && expectedDarkFrame != ReceiptApplier::loadedDarkFrameDigest( video.get() ) )
                 solved = false;
             if( solved ) measuredRaw = *video->llrawproc;
-            if( solved && decision.curveDownscale > 0 ) curveSource = DynamicLookAssistSampler::sourceId( video.get() );
+            if( solved && decision.curveDownscale > 0 ) curveSource = DynamicLookAssistSampler::sourceId( video.get(), openedAs );
             if( solved && decision.measuredAnchor >= 0 )
                 measuredStamp = visual_capture_source_difference::SourceWriteGuard::openStamp(
                     video->file, video->filenum );

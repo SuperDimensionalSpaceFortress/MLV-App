@@ -1600,11 +1600,12 @@ class DynamicCompletionTests(unittest.TestCase):
         seen = {"moved": 0, "still": 0}
         for number in range(300):
             launched = tuple(numbers.randint(*limit) for limit in limits)
-            key = (launched[0], *(numbers.randint(*limit) for limit in limits[1:]))
+            back = number % 3 == 0    # the key is where the sliders are, and they come back to it
+            key = launched if back else (launched[0], *(numbers.randint(*limit) for limit in limits[1:]))
             sums, ranges, stepped = [0, 0, 0], [list(limit) for limit in limits], list(key)
-            for _ in range(numbers.randint(1, 4)):
-                at = numbers.randrange(3)
-                step = numbers.randint(*limits[at]) - launched[at] - sums[at]
+            places = [(at, numbers.randint(*limits[at])) for at in numbers.choices(range(3), k=numbers.randint(1, 4))]
+            for at, place in places + list(enumerate(launched)) * back:
+                step = place - launched[at] - sums[at]
                 sums[at] += step
                 ranges[at] = [clamp(end + step, limits[at]) for end in ranges[at]]
                 stepped[at] = clamp(stepped[at] + step, limits[at])
@@ -1615,7 +1616,7 @@ class DynamicCompletionTests(unittest.TestCase):
                 self.assertTrue(failures(launched, key, tuple(stepped), **told, **stops))
                 self.assertTrue(failures(launched, key, key, **stops))
             seen["still" if tuple(stepped) == key else "moved"] += 1
-        self.assertGreater(min(seen.values()), 5)
+        self.assertGreater(min(seen.values()), 90)
 
     def test_keys_must_be_ordered_inside_the_cut_and_inside_the_sliders(self):
         for keys in ("90:5:6000:0;0:5:6000:0", "0:5:6000:0;0:5:6000:0", "0:5:6000:0;91:5:6000:0",

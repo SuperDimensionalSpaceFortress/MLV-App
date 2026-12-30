@@ -442,7 +442,8 @@ public:
         int openedSamplerClips = 0;                         // private clips this process opened; 0 when a child sampled
         QByteArray clipIndex;                               // clipIndex() of all those private clips; empty when they differ or lack a part of the grade
         bool sampledInChild = false;
-        QString fallback = QStringLiteral( "none" );        // why the isolated sampler gave no curve, or clip_changed from this process
+        // Why the isolated sampler gave no curve. From this process: clip_changed, or no_thread when there was none for the worker.
+        QString fallback = QStringLiteral( "none" );
         qint64 elapsedMs = 0;                               // from the start of the task to the end of its sampling (not to the callback)
 
         // The fields of the look_assist.dynamic.sampler record. The digest is of the sampler's curve, before manual trims.
@@ -518,8 +519,12 @@ public:
     using IsolatedSampler = std::function<IsolatedOutcome(
         const Job &, const std::function<bool()> &cancelled, const ProgressCallback & )>;
 
-    DynamicLookAssistSampler()
-        : m_generation( std::make_shared<std::atomic<uint64_t>>( 0 ) )
+    // Starts a new worker thread in place of QThread::start(), for a test: the system can refuse the thread, and then it does not run.
+    using ThreadStart = std::function<void( QThread & )>;
+
+    explicit DynamicLookAssistSampler( ThreadStart startThread = nullptr )
+        : m_startThread( std::move( startThread ) )
+        , m_generation( std::make_shared<std::atomic<uint64_t>>( 0 ) )
         , m_inFlightGeneration( std::make_shared<std::atomic<uint64_t>>( 0 ) )
         , m_stopped( std::make_shared<std::atomic<bool>>( false ) )
         , m_deliveryMutex( std::make_shared<std::mutex>() )
@@ -643,6 +648,17 @@ public:
             }
         }
 
+        PendingTask task{
+            std::move( job ),
+            receiver,
+            QPointer<QObject>( receiver ),
+            std::move( receiverAlive ),
+            std::move( onComplete ),
+            std::move( onProgress ),
+            std::move( isolated ),
+            std::chrono::steady_clock::now()
+        };
+        bool running = true;
         {
             std::lock_guard<std::mutex> lock( m_mutex );
             if( m_stop )
@@ -653,20 +669,28 @@ public:
             {
                 // A Qt thread: the isolated sampler drives a QProcess on it.
                 m_thread.reset( QThread::create( [this]() { runLoop(); } ) );
-                m_thread->start();
+                if( m_startThread ) m_startThread( *m_thread );
+                else m_thread->start();
+                running = m_thread->isRunning();
+                if( !running ) m_thread.reset();
             }
-            m_pending = PendingTask{
-                std::move( job ),
-                receiver,
-                QPointer<QObject>( receiver ),
-                std::move( receiverAlive ),
-                std::move( onComplete ),
-                std::move( onProgress ),
-                std::move( isolated ),
-                std::chrono::steady_clock::time_point()
-            };
-            m_hasPending = true;
+            if( running )
+            {
+                m_pending = std::move( task );
+                m_hasPending = true;
+            }
             m_inFlightGeneration->store( gen, std::memory_order_release );
+        }
+        if( !running )
+        {
+            // The system gave no thread. Nobody works on the task, so it is answered here, as any other sample that failed. The next
+            // start() asks for a thread again.
+            Result failed;
+            failed.generation = gen;
+            failed.receiptIdentity = task.job.receiptIdentity;
+            failed.fallback = QStringLiteral( "no_thread" );
+            deliver( task, std::move( failed ) );
+            return gen;
         }
         m_cv.notify_one();
         return gen;
@@ -677,9 +701,18 @@ public:
     // as it is.
     static bool finishPendingCurve( ReceiptSettings &receipt, mlvObject_t *open, const QString &clipPath )
     {
+        if( !open ) return false;
+        DynamicLookAssistSampler sampler;
+        return sampler.finishPendingCurve( receipt, open, clipPath, openStamp( open ) );
+    }
+
+    // The work of it, for a sampler that has nothing else to do. stamp: openStamp( open ), asked for once. It has to name the files that
+    // the solver measured, and the sampler expects the same ones, so a write at any later moment gives no curve.
+    bool finishPendingCurve( ReceiptSettings &receipt, mlvObject_t *open, const QString &clipPath, const QByteArray &stamp )
+    {
         const lookassist::PendingLookCurve owed = receipt.pendingLookCurve();
         // Another file can have taken the name of the clip while an export waited. Its light has nothing to do with this grade.
-        if( !owed.inputs || !isOfSource( *owed.inputs, open ) ) return false;
+        if( !owed.inputs || !isOfSource( *owed.inputs, open, stamp ) ) return false;
         const int totalFrames = int( getMlvFrames( open ) );
         Job job;
         job.clipPath = clipPath;
@@ -691,11 +724,10 @@ public:
         using visual_capture_source_difference::SourceWriteGuard;
         job.requireSourceIdentity = SourceWriteGuard::hasFileHandles( open->file, open->filenum );
         if( job.requireSourceIdentity ) job.openClip = std::make_shared<const ClipCopy>( *open );
-        job.expectedSourceStamp = SourceWriteGuard::openStamp( open->file, open->filenum );
+        job.expectedSourceStamp = stamp;
         Result sampled;
-        DynamicLookAssistSampler sampler;
-        sampler.start( std::move( job ), nullptr, [&sampled]( const Result &result ) { sampled = result; } );
-        while( !sampler.waitForIdle( 1000 ) ) {}
+        start( std::move( job ), nullptr, [&sampled]( const Result &result ) { sampled = result; } );
+        while( !waitForIdle( 1000 ) ) {}
         if( !sampled.success || !look_assist_lifecycle::savedCurveFitsClip( sampled.curve, totalFrames ) ) return false;
         receipt.setLookAssistKeyframes( owed.edits.applied( sampled.curve ).serialize() );
         return true;
@@ -783,16 +815,27 @@ public:
 
     // Names the files of an open clip and what it was read as. Another file under the same name gives another id, and so does another
     // index of the same file. Empty when a file cannot be asked. For a clip that has its processing object.
-    static QByteArray sourceId( const mlvObject_t *clip )
+    static QByteArray sourceId( const mlvObject_t *clip ) { return sourceId( clip, openStamp( clip ) ); }
+
+    // The same with openStamp( clip ) of an earlier moment, for a caller that needs the files as they were then.
+    static QByteArray sourceId( const mlvObject_t *clip, const QByteArray &stamp )
     {
-        const QByteArray stamp = visual_capture_source_difference::SourceWriteGuard::openStamp( clip->file, clip->filenum );
         return stamp.isEmpty() ? QByteArray() : stamp + clipIndex( clip );
+    }
+
+    static QByteArray openStamp( const mlvObject_t *clip )
+    {
+        return visual_capture_source_difference::SourceWriteGuard::openStamp( clip->file, clip->filenum );
     }
 
     // Whether an open clip is the one that the solver measured. When that is not known, it is not.
     static bool isOfSource( const lookassist::LookAssistCurveInputs &inputs, const mlvObject_t *open )
     {
-        return open && !inputs.source.isEmpty() && inputs.source == sourceId( open );
+        return open && isOfSource( inputs, open, openStamp( open ) );
+    }
+    static bool isOfSource( const lookassist::LookAssistCurveInputs &inputs, const mlvObject_t *open, const QByteArray &stamp )
+    {
+        return open && !inputs.source.isEmpty() && inputs.source == sourceId( open, stamp );
     }
 
     // The rest of openConfiguredClip() for a job with solverStart. The export's solver samples before the sliders and the
@@ -1262,6 +1305,7 @@ private:
         }
     }
 
+    const ThreadStart m_startThread;
     std::shared_ptr<std::atomic<uint64_t>> m_generation;
     std::shared_ptr<std::atomic<uint64_t>> m_inFlightGeneration;
     std::shared_ptr<std::atomic<bool>> m_stopped;
