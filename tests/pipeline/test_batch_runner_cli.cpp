@@ -43,6 +43,7 @@ extern "C" {
 #include <QTemporaryDir>
 
 #include <chrono>
+#include <climits>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -4534,6 +4535,14 @@ TEST(BatchRunnerCli, ARenderedExportStartsAtACameraKelvinBelowTheRange)
 TEST(BatchRunnerCli, AFirstSolveStartsAtTheRecordedKelvinOutsideTheRange)
 {
     for( const int kelvin : { 12000, 10001, 1999, 1200 } ) assertSolveStart({ kelvin, -1, kNoSavedBaseline, kelvin, qBound(2000, kelvin, 10000) });
+}
+
+/* A damaged clip can record any 32 bits as its Kelvin; the first of these reads as INT_MIN. The solve subtracts its start from
+ * temperatures in int, so the start is kept where that cannot overflow. No camera records such a value. */
+TEST(BatchRunnerCli, ADamagedCameraKelvinStartsWhereTheSolveCannotOverflow)
+{
+    const SolveStart cases[] = { { INT_MIN, -1, kNoSavedBaseline, 0, 2000 }, { INT_MAX, -1, kNoSavedBaseline, 1000000, 10000 } };
+    for( const SolveStart &c : cases ) assertSolveStart(c);
 }
 
 /* The unchanged cases: inside the range, a recorded -1 (the viewer's slider then stands at 2000), an explicit temperature, a saved
