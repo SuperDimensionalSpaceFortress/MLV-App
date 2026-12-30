@@ -1,9 +1,9 @@
 // DUALISO-DIM-STRETCH-FROZEN-ROW-PHASE-1: some Dual ISO clips move their bright/dark row pattern by one sensor row per
 // camera frame. On a dim frame the per-frame probe measures nothing; the resolver then kept the cached pattern, which is
 // wrong 3 frames in 4. These rows drive the llrawproc entry points on an in-memory clip with its own frame index and read
-// the resolved pattern through state that existed before the repair, so the whole file compiles on the code before it.
-// The rows named Red* fail there by an assertion about the row pattern. The model functions have their own rows in
-// test_dual_iso_phase_model.cpp.
+// the resolved pattern through state that existed before the repair, so all but the rows that stop a run at a test hook
+// (PausedRun) compile on the code before it. The rows named Red* fail on the code before their repair by an assertion about
+// the row pattern. The model functions have their own rows in test_dual_iso_phase_model.cpp.
 #include "../common/minitest.h"
 
 #include "../../platform/qt/DynamicLookAssistSampler.h"
@@ -26,11 +26,13 @@
 #endif
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -221,7 +223,10 @@ struct Clip
     // A full-resolution frame through the worker entry; returns the resolved pattern index.
     int run(uint64_t index, int pattern, Light light, llrawprocWorkerState_t * worker = nullptr)
     {
-        std::vector<uint16_t> frame = makeFrame(pattern, light);
+        return runPixels(index, makeFrame(pattern, light), worker);
+    }
+    int runPixels(uint64_t index, std::vector<uint16_t> frame, llrawprocWorkerState_t * worker = nullptr)
+    {
         mlv_pipeline_capture_set_current_frame(index);
         applyLLRawProcObjectWorker(video, frame.data(), frame.size() * sizeof(uint16_t), worker, 0);
         if (!worker) picture = pictureHash(frame);
@@ -1030,6 +1035,267 @@ TEST(DualIsoPhaseLaw, Red37dAContradictionShownWhileNoStepFitsStillCountsAfterwa
     ASSERT_EQ(-2, clip.cached());
     ASSERT_EQ(row(34, 1), row(34, clip.run(34, 1, Light::Undecided)));
     ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
+}
+
+namespace {
+
+// The last row pattern of a sequence on a clip of its own, and the one the rule of master gives: a clip marked as a DNG folder
+// uses no law and is drawn as by master (the "without" digests of OnlyDimFramesDrawnWithTheLawDifferFromAClipWithoutOne).
+struct Drawn { int here; int master; };
+Drawn drawBoth(const std::function<int(Clip &)> & sequence)
+{
+    Drawn drawn = {-9, -9};
+    { Clip clip; drawn.here = sequence(clip); }
+    Clip clip;
+    clip.video->MLVI.videoClass = static_cast<uint16_t>(MLV_VIDEO_CLASS_RAW | MLV_VIDEO_CLASS_FLAG_DNGSEQ);
+    drawn.master = sequence(clip);
+    return drawn;
+}
+
+// Frame n is `pattern` and master draws it so; the PR may not draw it worse.
+void expectNotWorseThanMaster(uint32_t n, int pattern, const std::function<int(Clip &)> & sequence)
+{
+    const Drawn drawn = drawBoth(sequence);
+    ASSERT_EQ(row(n, pattern), row(n, drawn.master));
+    ASSERT_EQ(row(n, pattern), row(n, drawn.here));
+}
+
+// The full detector names the pattern of an Undecided frame; it can not read a Black one. The rows below that are not about the
+// detector use both, so that they do not pass only because the detector contradicts the law.
+const Light kDimLights[] = {Light::Undecided, Light::Black};
+
+int runDim(Clip & clip, uint64_t index, int pattern, Light light, bool reduced)
+{
+    return reduced ? clip.runReduced(index, makeFrame(pattern, light), kSize, kSize) : clip.run(index, pattern, light);
+}
+
+struct BadFrames
+{
+    explicit BadFrames(mlvObject_t * v) : video(v) { ASSERT_EQ(0, mlvFrameHealthInit(video)); }
+    ~BadFrames() { mlvFrameHealthFree(video); }
+    mlvObject_t * video;
+};
+
+struct PausedRun;
+PausedRun * g_pausedRun = nullptr;
+thread_local int g_pauseAt = -1;
+
+// A run on a second thread that stops at one place of the resolver until finish(). A run that never comes to that place just
+// ends. No clock is involved.
+struct PausedRun
+{
+    PausedRun(Clip & clip, uint64_t index, int pattern, Light light, int place)
+    {
+        g_pausedRun = this;
+        dualiso_debug_set_phase_test_hook(&PausedRun::hook);
+        thread = std::thread([this, &clip, index, pattern, light, place] {
+            g_pauseAt = place;
+            const int result = clip.run(index, pattern, light, &worker.state);
+            const std::lock_guard<std::mutex> lock(mutex);
+            resolved = result;
+            ended = true;
+            changed.notify_all();
+        });
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait(lock, [this] { return paused || ended; });
+    }
+    ~PausedRun() { finish(); }
+
+    int finish()
+    {
+        if (thread.joinable())
+        {
+            {
+                const std::lock_guard<std::mutex> lock(mutex);
+                released = true;
+                changed.notify_all();
+            }
+            thread.join();
+            dualiso_debug_set_phase_test_hook(nullptr);
+            g_pausedRun = nullptr;
+        }
+        return resolved;
+    }
+
+    static void hook(int place)
+    {
+        if (place != g_pauseAt) return;
+        g_pauseAt = -1;
+        PausedRun & self = *g_pausedRun;
+        std::unique_lock<std::mutex> lock(self.mutex);
+        self.paused = true;
+        self.changed.notify_all();
+        self.changed.wait(lock, [&self] { return self.released; });
+    }
+
+    Worker worker;
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool paused = false;
+    bool ended = false;
+    bool released = false;
+    int resolved = -9;
+    std::thread thread;
+};
+
+} // namespace
+
+// Frame 16 is bright and shows pattern 3, and the pixels the cheap probe reads show nothing: the full detector names 3, the law
+// says 2. Bright rows 5000, dark rows 1250, 1500 on the probe's pixels, black 1024.
+TEST(DualIsoPhaseLaw, Red38ABrightFrameTheCheapProbeMissesIsNotDrawnAgainstItsOwnPixels)
+{
+    std::vector<uint16_t> frame(static_cast<size_t>(kSize) * kSize);
+    for (int y = 0; y < kSize; ++y)
+        for (int x = 0; x < kSize; ++x)
+            frame[static_cast<size_t>(y) * kSize + x] = static_cast<uint16_t>(
+                y % 16 < 4 && x % 8 == (y % 2 ? 0 : 1) ? 1500 : kPatterns[3][y & 3] ? 5000 : 1250);
+    ASSERT_EQ(2, movingPattern(16));
+    for (const bool reduced : {false, true})
+        expectNotWorseThanMaster(16, 3, [&](Clip & clip) {
+            clip.learnMoving();
+            const int resolved = reduced ? clip.runReduced(16, frame, kSize, kSize) : clip.runPixels(16, frame);
+            ASSERT_EQ(0, lastTiming().phase_probe_succeeded);
+            return resolved;
+        });
+}
+
+// Frame 2 shows the cached pattern 3 before the first vote of the clip, and it contradicts the law of the frames 3..11. Played
+// again, frame 0 is drawn as before. The place of frame 2 in the sequence makes no difference.
+TEST(DualIsoPhaseLaw, Red39AContradictionBeforeTheFirstVoteIsSeenByTheReplay)
+{
+    ASSERT_NE(3, movingPattern(2));
+    ASSERT_NE(3, movingPattern(0));
+    for (const Light light : kDimLights)
+        for (const bool moved : {false, true})
+            expectNotWorseThanMaster(0, 3, [&](Clip & clip) {
+                clip.setCached(3);
+                ASSERT_EQ(3, clip.run(0, 3, light));
+                if (!moved) ASSERT_EQ(3, clip.run(2, 3, Light::Decided));
+                for (uint64_t i = 3; i < 12; ++i) ASSERT_EQ(movingPattern(clip.camera(i)), clip.runMoving(i, Light::Decided));
+                if (moved) ASSERT_EQ(3, clip.run(2, 3, Light::Decided));
+                return clip.run(0, 3, light);
+            });
+}
+
+// Dim frame 16 is under way when frame 17 contradicts the law on another thread. Place 0: the run has started and has not looked
+// at its frame. Place 1: it has the law's pattern and has not drawn the frame yet.
+TEST(DualIsoPhaseLaw, Red40ARunUnderWayDoesNotUseALawThatWasStoppedMeanwhile)
+{
+    for (const Light light : kDimLights)
+        for (const int place : {0, 1})
+            expectNotWorseThanMaster(16, 3, [&](Clip & clip) {
+                clip.learnMoving();
+                PausedRun paused(clip, 16, 3, light, place);
+                ASSERT_EQ(3, clip.run(17, 3, Light::Decided));
+                return paused.finish();
+            });
+}
+
+// Seven votes. Frame 7 contradicts them and is under way when frame 8 makes the law complete on another thread.
+TEST(DualIsoPhaseLaw, Red40bAContradictionUnderWayAtTheEighthVoteIsNotLost)
+{
+    ASSERT_EQ(1, movingPattern(9));
+    for (const Light light : kDimLights)
+        for (const int place : {0, 1})
+            expectNotWorseThanMaster(9, 2, [&](Clip & clip) {
+                for (uint64_t i = 0; i < 7; ++i) ASSERT_EQ(movingPattern(clip.camera(i)), clip.runMoving(i, Light::Decided));
+                PausedRun paused(clip, 7, 0, Light::Decided, place);
+                ASSERT_EQ(2, clip.run(8, 2, Light::Decided));
+                ASSERT_EQ(0, paused.finish());
+                return clip.run(9, 2, light);
+            });
+}
+
+// Frame 18 is bad and frame 17 is shown in its place, bright and with pattern 2, which the law contradicts. The picture is
+// measured and becomes the cached pattern, so the law may not outrank it on the next dim frame.
+TEST(DualIsoPhaseLaw, Red41AHeldBrightFrameThatContradictsTheLawStopsIt)
+{
+    ASSERT_EQ(1, movingPattern(17));
+    ASSERT_EQ(1, movingPattern(21));
+    for (const Light light : kDimLights)
+        for (const bool heldReduced : {false, true})
+            for (const bool dimReduced : {false, true})
+                expectNotWorseThanMaster(21, 2, [&](Clip & clip) {
+                    const BadFrames health(clip.video);
+                    clip.learnMoving();
+                    ASSERT_EQ(1, mlvMarkFrameBad(clip.video, 18));
+                    ASSERT_EQ(2, heldReduced ? clip.runReduced(18, makeFrame(2, Light::Decided), kSize, kSize,
+                                                               LLRP_WITH_DIMS_FULLRES_FIXES_APPLIED)
+                                             : clip.run(18, 2, Light::Decided));
+                    ASSERT_EQ(-3, clip.cached());
+                    return runDim(clip, 21, 2, light, dimReduced);
+                });
+}
+
+// The clip changes to another law, one row off, and is then played from its start again. Frame 3 is measured again and
+// contradicts the newer law; its pair is known and casts no vote. The dim frame after it is drawn with the pattern just measured.
+TEST(DualIsoPhaseLaw, Red42AMeasurementOfTheReplayOutranksALawItContradicts)
+{
+    const auto second = [](uint64_t i) { return (movingPattern(static_cast<uint32_t>(i)) + 1) & 3; };
+    const auto bothLaws = [&](Clip & clip) {
+        clip.learnMoving();
+        for (uint64_t i = 20; i < 37; ++i) ASSERT_EQ(second(i), clip.run(i, second(i), Light::Decided));
+    };
+    {
+        Clip clip;
+        bothLaws(clip);
+        ASSERT_EQ(second(38), clip.run(38, second(38), Light::Undecided));  // the second law is in use
+        ASSERT_EQ(kPredictedSource, lastTiming().pattern_source);
+    }
+    ASSERT_EQ(2, second(5));
+    for (const Light light : kDimLights)
+        expectNotWorseThanMaster(5, 3, [&](Clip & clip) {
+            bothLaws(clip);
+            ASSERT_EQ(3, clip.run(3, 3, Light::Decided));
+            return clip.run(5, 3, light);
+        });
+    // Frame 3 itself, dim this time: what was measured on it before outranks the law too.
+    ASSERT_EQ(0, second(3));
+    for (const Light light : kDimLights)
+        expectNotWorseThanMaster(3, 3, [&](Clip & clip) {
+            bothLaws(clip);
+            return clip.run(3, 3, light);
+        });
+}
+
+// Reduced frames, which leave the cached pattern 3 alone. Frame 1 and the even frames teach one law. Frame 3 fits it and shows the
+// cached pattern, so it is not put to the full detector. Frames 32 and 7 then push frame 1 out: the votes left fit another law, and
+// frame 3 contradicts that one.
+TEST(DualIsoPhaseLaw, Red43AFrameThatConfirmedOneLawStillContradictsTheNextOne)
+{
+    for (const Light light : kDimLights)
+        expectNotWorseThanMaster(11, 3, [&](Clip & clip) {
+            clip.setCached(3);
+            const auto decided = [&clip](uint64_t i, int pattern) {
+                ASSERT_EQ(pattern, clip.runReduced(i, makeFrame(pattern, Light::Decided), kSize, kSize));
+            };
+            decided(1, movingPattern(1));
+            for (uint32_t i = 2; i < 32; i += 2) decided(i, movingPattern(i));
+            decided(3, movingPattern(3));
+            decided(32, movingPattern(32));
+            decided(7, 1);
+            return runDim(clip, 11, 3, light, true);
+        });
+}
+
+// The one-time histogram match of a run that is under way reads the row pattern, also when another run has ended the need for
+// one meanwhile: no prediction.
+TEST(DualIsoPhaseLaw, APendingHistogramMatchUnderWayTakesNoPrediction)
+{
+    Clip clip;
+    clip.learnMoving();
+    llrawprocObject_t * const l = clip.video->llrawproc;
+    l->diso_auto_correction = -2;
+    l->diso_ev_correction = 1.0;
+    l->diso_black_delta = -1;
+    PausedRun paused(clip, 16, movingPattern(16), Light::Undecided, 0);
+    ASSERT_TRUE(paused.paused);
+    pthread_mutex_lock(&clip.video->llrawproc_mutex);
+    l->diso_auto_correction = -1;
+    l->diso_ev_correction = -4.0;
+    l->diso_black_delta = 0;
+    pthread_mutex_unlock(&clip.video->llrawproc_mutex);
+    ASSERT_EQ(movingPattern(15), paused.finish());
 }
 
 #ifdef Q_OS_WIN

@@ -7174,6 +7174,19 @@ void dualiso_debug_reset_phase_verify_env_cache(void)
     __atomic_store_n(&g_dualiso_phase_log_enabled_cache, -1, __ATOMIC_RELAXED);
 }
 
+static dualiso_phase_test_hook_t g_dualiso_phase_test_hook = NULL;
+
+void dualiso_debug_set_phase_test_hook(dualiso_phase_test_hook_t hook)
+{
+    __atomic_store_n(&g_dualiso_phase_test_hook, hook, __ATOMIC_RELEASE);
+}
+
+static void dualiso_phase_test_place(int place)
+{
+    const dualiso_phase_test_hook_t hook = __atomic_load_n(&g_dualiso_phase_test_hook, __ATOMIC_ACQUIRE);
+    if (hook) hook(place);
+}
+
 static int dualiso_phase_verify_enabled(void)
 {
     int enabled = __atomic_load_n(&g_dualiso_phase_verify_enabled_cache, __ATOMIC_RELAXED);
@@ -7549,6 +7562,7 @@ static int dualiso_resolve_iso_pattern_frame(struct raw_info raw_info,
         {
             int implied = -1;
             int dim_path = 0;
+            dualiso_phase_test_place(0);
             g_dualiso_full20bit_timing.phase_probe_attempted = 1;
             if (dualiso_phase_probe(raw_info, image_data, scratch, &implied, &dim_path, report))
             {
@@ -7603,6 +7617,7 @@ static int dualiso_resolve_iso_pattern_frame(struct raw_info raw_info,
             /* nothing was measured on this frame: the clip's own law, if it is known,
              * outranks a cache that a moving clip makes wrong 3 frames in 4. A probe answer
              * the full detector did not confirm still outranks a law that says otherwise. */
+            dualiso_phase_test_place(1);
             if (!scratch->phase_answer && scratch->phase_hint >= 1 && scratch->phase_hint <= 4
                 && (implied < 0 || implied == scratch->phase_hint - 1))
             {

@@ -457,6 +457,11 @@ void dualiso_debug_reset_last_gpu_recon_state(void);
  * AMaZE state with its planes (DUALISO-GPU-AMAZE-RECON-CUDA-1: a verify-mode export only). */
 void dualiso_debug_set_gpu_recon_state_capture_enabled(int enabled);
 void dualiso_debug_reset_phase_verify_env_cache(void);
+/* Test-only: hook(place) runs on the resolving thread when a cached row pattern is checked, with no
+ * lock held: place 0 = before the frame is looked at, 1 = between taking the pattern of the clip's
+ * law and drawing the frame with it. NULL (the default) = none. */
+typedef void (*dualiso_phase_test_hook_t)(int place);
+void dualiso_debug_set_phase_test_hook(dualiso_phase_test_hook_t hook);
 /* The row-pattern law (dualiso_phase_model_t), source = DUALISO_PHASE_SOURCE_*: vote with the
  * serial of the run and its measured pattern index 0..3, known = this source has voted for
  * that pair before (the model itself forgets old ones). allowed returns the patterns that fit
