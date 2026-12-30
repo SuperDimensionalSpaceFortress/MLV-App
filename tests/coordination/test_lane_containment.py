@@ -11,6 +11,16 @@ DOC = ROOT / "docs" / "lane-containment.md"
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object contract")
 PWSH = "pwsh.exe"
 
+
+def _skip_or_fail_in_hosted_ci(message):
+    # CI-MQ-SELF-HOSTED-RUNNERS-1 r3 (sol r2 blocker 3), the pattern of test_safety_lint_parity.py: a machine setting this file cannot work
+    # under skips on a developer machine and FAILS in a GitHub Actions job. The hosted runner has none of these settings (484 passed, 0
+    # skipped in run 51926877827), so on a self-hosted runner a skip would leave the required check green with fewer tests.
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        pytest.fail(f"{message} -- CI must not skip this test: fix this setting on the runner")
+    pytest.skip(message)
+
+
 # CI-FLAKE-LANE-CONTAINMENT-PROBE-TIMEOUT-1: the helper probes below each start a COLD `pwsh -NoProfile` just to
 # read or end one process, and a fixed 5 s bound there is a pwsh cold-start race, not a property under test
 # (merge_group run 37852625704, #323: subprocess.TimeoutExpired in identity() on windows shard 8/8, 1 failed / 616
@@ -1351,7 +1361,7 @@ def test_a_run_dir_cmd_would_rewrite_never_certifies_a_file_codex_did_not_read(f
     # through a redirection) is not a launchable shape and is refused, typed, before launch. The %OS% row is the item-4 RED on c4f381a7.
     if delayed=="2>nul-inner":
         inner=fixture_tree["root"]/"inner"
-        if " " in str(inner): pytest.skip("the unquoted extensionless target needs a space-free fixture path")
+        if " " in str(inner): _skip_or_fail_in_hosted_ci(f"the unquoted extensionless target needs a space-free fixture path (TEMP); got {inner}")
         (fixture_tree["root"]/"inner.cmd").write_text(f'@echo off\r\nsetlocal enabledelayedexpansion\r\n"{PWSH}" -NoProfile -NonInteractive -File "{fixture_tree["child"]}" %*\r\n',encoding="ascii")
         fixture_tree["shim"].write_text(f'@echo off\r\n2>nul {inner} %*\r\n',encoding="ascii")
     elif delayed:
@@ -1399,6 +1409,9 @@ $p = 'C:\\x\\a' + [string][char]{ord(ch)} + 'b\\terra-001.image-01.png'
     assert ("MATCH True" if ch in _CMD_REFUSED else "MATCH False") in r.stdout,(ch,r.stdout,r.stderr)
 
 
+_DELAYED_EXPANSION_SETTING = r"Software\Microsoft\Command Processor, value DelayedExpansion, HKCU over HKLM"
+
+
 def _registry_delayed_expansion_on():
     # read-only. r9 (adversary A3 on 0da1f4ef): the EFFECTIVE setting, HKCU over HKLM, as cmd.exe /? states; the first hive holding the
     # value decides, so HKCU=0/HKLM=1 is off and the default-run-dir regression below runs instead of skipping.
@@ -1417,7 +1430,7 @@ def test_a_default_style_run_dir_with_a_bang_attaches_and_verifies_when_delayed_
     # r8 iteration-2 adversary A1 (0f0450d7): the default -RunDir is under C:\!Layi Wkspc\MLV-App, and the unconditional '!' refusal made
     # every default image launch refuse its own snapshot. With delayed expansion off, cmd.exe passes '!' unchanged (probe-cmd-meta.txt), so
     # the launch must proceed and the child must read exactly the bytes the receipt certifies.
-    if _registry_delayed_expansion_on(): pytest.skip("this host turns cmd.exe delayed expansion on; the refusal case is covered by the delayed-shim tests")
+    if _registry_delayed_expansion_on(): _skip_or_fail_in_hosted_ci(f"this host turns cmd.exe delayed expansion on ({_DELAYED_EXPANSION_SETTING}); the refusal case is covered by the delayed-shim tests")
     root=fixture_tree["root"]; png=root/"strip.png"; sha=_write_png(png,b"original bytes P")
     run_dir=root/"!Layi Wkspc"/"run"; run_dir.mkdir(parents=True)
     cache=_terra_env(fixture_tree)
@@ -1845,9 +1858,9 @@ def test_r11_fable_b1_a_redirection_glued_to_the_command_token_never_certifies_a
     # codex opened the Windows_NT sibling Q while held P certified. The shim must be refused, typed, before launch. End to end this uses
     # fable's '<nul.exe' sibling: '>nul.exe' also swallows the pre-launch 'codex mcp list' answer, which refuses the lane earlier for
     # another reason; the literal '>nul.exe' row is in test_r11_every_shim_outside_the_two_launchable_shapes_is_refused_typed.
-    if _registry_delayed_expansion_on(): pytest.skip("this host turns cmd.exe delayed expansion on, so every '!' path is refused before this shape matters")
+    if _registry_delayed_expansion_on(): _skip_or_fail_in_hosted_ci(f"this host turns cmd.exe delayed expansion on ({_DELAYED_EXPANSION_SETTING}), so every '!' path is refused before this shape matters")
     inner=fixture_tree["root"]/"inner"
-    if " " in str(inner): pytest.skip("the unquoted glued target needs a space-free fixture path")
+    if " " in str(inner): _skip_or_fail_in_hosted_ci(f"the unquoted glued target needs a space-free fixture path (TEMP); got {inner}")
     (fixture_tree["root"]/"inner.cmd").write_text(f'@echo off\r\nsetlocal enabledelayedexpansion\r\n"{PWSH}" -NoProfile -NonInteractive -File "{fixture_tree["child"]}" %*\r\n',encoding="ascii")
     fixture_tree["shim"].write_text(f'@echo off\r\n{inner}<nul.exe %*\r\n',encoding="ascii")
     root,png,sha,run_dir=_bang_run_dir_case(fixture_tree)
@@ -1878,7 +1891,7 @@ def _swap_shim_mutation(fixture_tree, anchor, before):
 def test_r11_sol_b2_a_shim_replaced_after_inspection_never_certifies_a_file_codex_did_not_read(fixture_tree):
     # sol r10 B2: a safe shim is inspected (delayed expansion off, so '!' is permitted in the snapshot path), then replaced by one that enables
     # delayed expansion just before Process.Start. cmd.exe expanded !OS! and codex opened Q while held P certified. The child must read P.
-    if _registry_delayed_expansion_on(): pytest.skip("this host turns cmd.exe delayed expansion on, so every '!' path is refused before this shape matters")
+    if _registry_delayed_expansion_on(): _skip_or_fail_in_hosted_ci(f"this host turns cmd.exe delayed expansion on ({_DELAYED_EXPANSION_SETTING}), so every '!' path is refused before this shape matters")
     root,png,sha,run_dir=_bang_run_dir_case(fixture_tree)
     cache=_terra_env(fixture_tree)
     cmd,env,_=prepare(fixture_tree,"normal",lane="terra",mutation=_swap_shim_mutation(fixture_tree,_PROC_START_CODEX,before=True))
@@ -2051,7 +2064,38 @@ def test_r11_the_npm_template_needs_a_native_node_on_an_absolute_path_entry(tmp_
 def _free_drive_letter():
     for letter in "QRSTUVWXYZPONMLK":
         if not os.path.exists(f"{letter}:\\"): return letter
-    pytest.skip("no free drive letter for a subst root")
+    _skip_or_fail_in_hosted_ci("no free drive letter for a subst root")
+
+
+_SPACED = {"root": Path(r"C:\Runner Temp\fixture")}
+_MACHINE_GUARDS = {  # guard -> (what the machine reports, the call that reaches the guard, the setting the message names)
+    "delayed expansion, default run dir": (True, lambda tmp: test_a_default_style_run_dir_with_a_bang_attaches_and_verifies_when_delayed_expansion_is_off(None), "DelayedExpansion"),
+    "delayed expansion, glued token": (True, lambda tmp: test_r11_fable_b1_a_redirection_glued_to_the_command_token_never_certifies_a_file_codex_did_not_read(None), "DelayedExpansion"),
+    "delayed expansion, replaced shim": (True, lambda tmp: test_r11_sol_b2_a_shim_replaced_after_inspection_never_certifies_a_file_codex_did_not_read(None), "DelayedExpansion"),
+    "space, glued token": (False, lambda tmp: test_r11_fable_b1_a_redirection_glued_to_the_command_token_never_certifies_a_file_codex_did_not_read(_SPACED), "space-free fixture path"),
+    "space, extensionless target": (False, lambda tmp: test_a_run_dir_cmd_would_rewrite_never_certifies_a_file_codex_did_not_read(_SPACED, "!OS!", "Windows_NT", "2>nul-inner"), "space-free fixture path"),
+    "no drive letter": (False, lambda tmp: _free_drive_letter(), "no free drive letter"),
+    "no subst": (False, lambda tmp: test_r12_a1_a_drive_root_path_entry_is_searched(tmp), "subst unavailable"),
+}
+
+
+@pytest.mark.parametrize("ci", [True, False])
+@pytest.mark.parametrize("guard", sorted(_MACHINE_GUARDS))
+def test_a_machine_setting_fails_a_ci_job_and_only_skips_on_a_developer_machine(monkeypatch, tmp_path, guard, ci):
+    # CI-MQ-SELF-HOSTED-RUNNERS-1 r3 (sol r2 blocker 3): on 7d1dae3f every ci=True row is a skip, so the required check stayed green without the test.
+    delayed, call, named = _MACHINE_GUARDS[guard]
+    if ci: monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    else: monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setitem(globals(), "_registry_delayed_expansion_on", lambda: delayed)
+    if guard=="no drive letter": monkeypatch.setattr(os.path, "exists", lambda p: True)
+    if guard=="no subst":
+        monkeypatch.setitem(globals(), "_free_drive_letter", lambda: "Q")
+        monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "refused"))
+    with pytest.raises((pytest.fail.Exception, pytest.skip.Exception)) as caught:
+        call(tmp_path)
+    monkeypatch.undo()
+    assert isinstance(caught.value, pytest.fail.Exception if ci else pytest.skip.Exception), repr(caught.value)
+    assert named in str(caught.value), str(caught.value)
 
 
 def test_r12_a1_a_drive_root_path_entry_is_searched(tmp_path):
@@ -2063,7 +2107,7 @@ def test_r12_a1_a_drive_root_path_entry_is_searched(tmp_path):
     later=tmp_path/"p2"; later.mkdir(); (later/"node.exe").write_bytes(b"MZ")
     letter=_free_drive_letter()
     made=subprocess.run(["subst",f"{letter}:",str(rootdir)],capture_output=True,text=True)
-    if made.returncode!=0: pytest.skip(f"subst unavailable: {made.stdout}{made.stderr}")
+    if made.returncode!=0: _skip_or_fail_in_hosted_ci(f"subst unavailable: {made.stdout}{made.stderr}")
     try:
         out=_resolve(tmp_path,_NPM_SHIM,pre=f"$env:PATH = '{letter}:\\;{later}'\n$env:PATHEXT = '.EXE'\n")
         assert "KIND npm-node" in out and f"FILE {letter}:\\node.exe".lower() in out.lower(),out
