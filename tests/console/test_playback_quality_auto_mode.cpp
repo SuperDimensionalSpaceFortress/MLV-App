@@ -19,8 +19,10 @@
 #include <QString>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <string>
 #include <utility>
@@ -1104,6 +1106,40 @@ TEST(PlaybackQualityCpuAutoScaleRecovery, TheBudgetFollowsAVerySlowClip)
     }
 }
 
+/* r7, adversary 892a2360 A5: a clip rate is a quotient of two numbers of the file, and
+ * either can be 0. Whatever comes out, the budget is positive and finite: one frame where
+ * the rate has one, else one frame of 24 fps. */
+TEST(PlaybackQualityCpuAutoScaleRecovery, AnyRateGivesAUsableBudget)
+{
+    const double inf = std::numeric_limits<double>::infinity();
+    std::vector<double> rates = { inf, -inf, std::numeric_limits<double>::quiet_NaN(), 0.0, -0.0, -1.0,
+                                  1e-310, std::numeric_limits<double>::denorm_min(),
+                                  std::numeric_limits<double>::max(), 0.5, 1.0, 24.0, 60.0 };
+    const double parts[] = { 0.0, 1.0, 1001.0, 24000.0, 30000.0, 60000.0, 4294967295.0 };
+    for ( const double numerator : parts )
+    for ( const double denominator : parts ) rates.push_back( numerator / denominator );
+
+    int fallbacks = 0;
+    for ( const double rate : rates )
+    {
+        const double budgetMs = playbackCpuAutoScaleBudgetMs( rate );
+        ASSERT_TRUE( std::isfinite( budgetMs ) );
+        ASSERT_TRUE( budgetMs > 0.0 );
+        const bool usable = rate >= 1e-300 && rate <= std::numeric_limits<double>::max();
+        ASSERT_EQ( usable ? 1000.0 / rate : 1000.0 / 24.0, budgetMs );
+        if ( !usable ) ++fallbacks;
+
+        /* Such a clip steps down under an overload, as a clip of 24 fps does. */
+        if ( !usable )
+        {
+            CpuScaleRun run( 1, budgetMs );
+            ASSERT_EQ( 14, run.samplesUntil( 2, kCpuHeavy, 100 ) );
+        }
+    }
+    /* Eight of the list, 0 / x six times and x / 0 seven times. */
+    ASSERT_EQ( 21, fallbacks );
+}
+
 /* Row 7: a machine that holds the rate only at scale 4. */
 TEST(PlaybackQualityCpuAutoScaleRecovery, SlowMachineSettlesAfterOneFailedTrial)
 {
@@ -1474,7 +1510,9 @@ TEST(PlaybackQualityScaleOwner, FinishPresentedFrameAsksOnceAndGatesBothSides)
  * before, and has 10 ms of work. Only the time that a frame is prepared for the screen
  * changes once, from 50 to 5 ms. Measured from preparation to preparation that is a mean of
  * 46.2 ms over ten frames, and x1 would go to x2. So the window measures from hand-off to
- * hand-off, and a frame that CUDA rebuilt gives no work (A3 of the same pass). */
+ * hand-off.
+ * r7, adversary 892a2360 A1: the same for a stamp that is taken after the hand-off. One frame
+ * whose finish comes `delay` ms later than that of the others reads as a late frame. */
 TEST(PlaybackQualityScaleOwner, TheCadenceIsMeasuredFromScreenToScreen)
 {
     const double period = 1000.0 / 24.0;
@@ -1496,24 +1534,42 @@ TEST(PlaybackQualityScaleOwner, TheCadenceIsMeasuredFromScreenToScreen)
     ASSERT_EQ( 1, shown.scale );
     ASSERT_EQ( 2, prepared.scale ); /* the input is one that the wrong stamp fails on */
 
+    for ( int delay = 0; delay <= 200; delay += 10 )
+    {
+        CpuScaleRun handedOff( 1 );
+        CpuScaleRun finished( 1 );
+        for ( int i = 1; i <= 14; ++i )
+        {
+            handedOff.step( CpuSample{ 10.0, period } );
+            finished.step( CpuSample{ 10.0, i == 14 ? period + delay : period } );
+        }
+        ASSERT_EQ( 1, handedOff.scale );
+        ASSERT_EQ( delay > period ? 2 : 1, finished.scale );
+    }
+
     const QString finish = main_window_function(
         QStringLiteral( "void MainWindow::finishPresentedFrame( uint64_t displayFrame," ) );
-    const int stamped = static_cast<int>( finish.indexOf(
-        QStringLiteral( "m_lastDisplayedPlaybackStageTime = mlv_stage_timing_now();" ) ) );
-    const int measured = static_cast<int>( finish.indexOf( QStringLiteral(
-        "const double presentedTime = m_lastDisplayedPlaybackStageTime; "
-        "const double presentIntervalMs = "
-        "( m_cpuAutoScaleLastPresentTime > 0.0 && presentedTime >= m_cpuAutoScaleLastPresentTime ) "
-        "? ( presentedTime - m_cpuAutoScaleLastPresentTime ) * 1000.0 : 0.0; "
-        "m_cpuAutoScaleLastPresentTime = presentedTime; "
-        "const double workMs = mainWindowCpuAutoScaleWorkMs( "
-        "mainWindowCudaReconOfPresentedFrame( readyFrame.stageTimingTelemetry ), "
-        "readyFrame.stageTimingTelemetry.value( QStringLiteral(\"render_thread_work_ms\") ).toDouble() "
-        "+ m_lastDrawFrameReadyTotalMs );" ) ) );
+    ASSERT_TRUE( finish.contains( QStringLiteral(
+        "if( cpuAutoScaleOwnsScale ) {" ) ) );
+    ASSERT_TRUE( finish.contains( QStringLiteral(
+        "const MainWindowCpuAutoScaleSample sample = mainWindowCpuAutoScaleSample( "
+        "readyFrame.stageTimingTelemetry, m_lastDrawFrameReadyTotalMs, "
+        "m_lastPlaybackPresentEndStageTime, m_cpuAutoScaleLastPresentTime ); "
+        "m_cpuAutoScaleLastPresentTime = sample.lastPresentTime;" ) ) );
+    ASSERT_TRUE( finish.contains( QStringLiteral(
+        "m_cpuAutoScaleController.recordFrameAndDecide( "
+        "previousScale, sample.workMs, sample.presentIntervalMs, budgetMs );" ) ) );
+    /* The presenter stamps the hand-off once, before it finishes the frame. */
+    const QString present = main_window_function( QStringLiteral(
+        "void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result )" ) );
+    const int stamped = static_cast<int>( present.indexOf( QStringLiteral(
+        "m_lastPlaybackPresentEndStageTime = presentHandOffStageTime > 0.0 "
+        "? presentHandOffStageTime : presentEndStageTime;" ) ) );
     ASSERT_TRUE( stamped >= 0 );
-    ASSERT_TRUE( measured > stamped );
-    ASSERT_EQ( 1, static_cast<int>( finish.count(
-        QStringLiteral( "m_lastDisplayedPlaybackStageTime = " ) ) ) );
+    ASSERT_TRUE( present.indexOf( QStringLiteral( "finishPresentedFrame( display_frame," ) ) > stamped );
+    ASSERT_EQ( 1, static_cast<int>( present.count(
+        QStringLiteral( "m_lastPlaybackPresentEndStageTime = " ) ) ) );
+    ASSERT_FALSE( finish.contains( QStringLiteral( "m_lastPlaybackPresentEndStageTime = " ) ) );
 }
 
 /* r4, sol 2: a CUDA frame is noted before the ownership of the same frame is asked, and

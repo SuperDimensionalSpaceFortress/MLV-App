@@ -45048,23 +45048,20 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
     }
     if( cpuAutoScaleOwnsScale )
     {
-        /* From hand-off to hand-off. displayStart is read before the frame is prepared for the
-         * screen, and a change of that time is no change of the cadence. */
-        const double presentedTime = m_lastDisplayedPlaybackStageTime;
-        const double presentIntervalMs =
-            ( m_cpuAutoScaleLastPresentTime > 0.0 && presentedTime >= m_cpuAutoScaleLastPresentTime )
-                ? ( presentedTime - m_cpuAutoScaleLastPresentTime ) * 1000.0
-                : 0.0;
-        m_cpuAutoScaleLastPresentTime = presentedTime;
-        const double workMs = mainWindowCpuAutoScaleWorkMs(
-            mainWindowCudaReconOfPresentedFrame( readyFrame.stageTimingTelemetry ),
-            readyFrame.stageTimingTelemetry.value( QStringLiteral("render_thread_work_ms") ).toDouble()
-                + m_lastDrawFrameReadyTotalMs );
+        /* The interval runs from hand-off to hand-off, by the stamp of the presenter. What is
+         * done before or after the hand-off is no change of the cadence. */
+        const MainWindowCpuAutoScaleSample sample =
+            mainWindowCpuAutoScaleSample(
+                readyFrame.stageTimingTelemetry,
+                m_lastDrawFrameReadyTotalMs,
+                m_lastPlaybackPresentEndStageTime,
+                m_cpuAutoScaleLastPresentTime );
+        m_cpuAutoScaleLastPresentTime = sample.lastPresentTime;
         const double budgetMs = playbackCpuAutoScaleBudgetMs( getPlaybackFramerate() );
         const int previousScale = m_playbackQualityActiveScale;
         const int nextScale =
             m_cpuAutoScaleController.recordFrameAndDecide(
-                previousScale, workMs, presentIntervalMs, budgetMs );
+                previousScale, sample.workMs, sample.presentIntervalMs, budgetMs );
         if( nextScale != previousScale )
         {
             qInfo().noquote()
@@ -45072,8 +45069,8 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                        "cpu_auto_scale_step from=%1 to=%2 work_ms=%3 present_ms=%4 budget_ms=%5 min_allowed=%6" )
                        .arg( previousScale )
                        .arg( nextScale )
-                       .arg( workMs, 0, 'f', 3 )
-                       .arg( presentIntervalMs, 0, 'f', 3 )
+                       .arg( sample.workMs, 0, 'f', 3 )
+                       .arg( sample.presentIntervalMs, 0, 'f', 3 )
                        .arg( budgetMs, 0, 'f', 3 )
                        .arg( m_cpuAutoScaleController.minAllowedScale() );
             m_avSync.noteDiscontinuity( playback_av_sync::Cause::QualityChange );

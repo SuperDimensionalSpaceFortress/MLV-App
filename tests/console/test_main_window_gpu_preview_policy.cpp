@@ -480,11 +480,16 @@ struct UnmanagedPlay
     bool reconRequested = true;
     bool cudaSuppressed = false;
     bool deviceLost = false;
+    double handOffTime = 100.0;
+    double lastPresentTime = 0.0;
 
-    UnmanagedPlay() { ctrl.reset(1); }
+    explicit UnmanagedPlay(int startScale = 1) : scale(startScale) { ctrl.reset(startScale); }
 
-    void present(const QJsonObject &telemetry, double workMs, double presentMs)
+    /* The frame is handed off presentMs after the one before. */
+    void present(QJsonObject telemetry, double renderMs, double presentMs, double windowMs = 0.0)
     {
+        handOffTime += presentMs / 1000.0;
+        telemetry.insert(QStringLiteral("render_thread_work_ms"), renderMs);
         const MainWindowCudaReconOfFrame cuda = mainWindowCudaReconOfPresentedFrame(telemetry);
         observed = observed || cuda.playbackRecon;
         seen = seen || cuda.anyRecon;
@@ -497,8 +502,15 @@ struct UnmanagedPlay
                 reconRequested, seen, PlaybackQualityMode::Auto, /*envScaleOverride*/ 0,
                 /*guiScaleOverride*/ 0, /*policyPinsX8*/ false, /*autoDiagnosticActive*/ false))
         {
-            scale = ctrl.recordFrameAndDecide(scale, mainWindowCpuAutoScaleWorkMs(cuda, workMs), presentMs,
+            const MainWindowCpuAutoScaleSample sample =
+                mainWindowCpuAutoScaleSample(telemetry, windowMs, handOffTime, lastPresentTime);
+            lastPresentTime = sample.lastPresentTime;
+            scale = ctrl.recordFrameAndDecide(scale, sample.workMs, sample.presentIntervalMs,
                                               playbackCpuAutoScaleBudgetMs(24.0));
+        }
+        else
+        {
+            lastPresentTime = 0.0;
         }
     }
 };
@@ -557,7 +569,7 @@ TEST(MainWindowGpuPreviewPolicy, AFrameThatCudaRebuiltIsNoSampleOfTheCpuControll
 {
     for (const bool lost : {false, true})
     {
-        for (const QJsonObject &rebuilt : {frameTelemetry(false, true), frameTelemetry(true, false)})
+        for (const QJsonObject &rebuilt : {frameTelemetry(false, true), frameTelemetry(true, true)})
         {
             UnmanagedPlay play;
             play.deviceLost = lost;
@@ -576,6 +588,98 @@ TEST(MainWindowGpuPreviewPolicy, AFrameThatCudaRebuiltIsNoSampleOfTheCpuControll
             ASSERT_EQ(2, play.scale);
         }
     }
+}
+
+/* r7, adversary 892a2360 A2: the CPU frames are on time. One frame of CUDA is between the
+ * thirteenth and the fourteenth of them, and the fourteenth comes `gap` ms after it. No
+ * interval of the CPU has that gap in it, neither from the CUDA frame nor from the CPU frame
+ * before it. Without the CUDA frame the same gap is a late frame of the CPU. */
+TEST(MainWindowGpuPreviewPolicy, NoIntervalStartsAtACudaFrame)
+{
+    const double period = 1000.0 / 24.0;
+    for (int gap = 0; gap <= 475; gap += 25)
+    {
+        UnmanagedPlay mixed;
+        UnmanagedPlay cpuOnly;
+        mixed.deviceLost = cpuOnly.deviceLost = true;
+        for (int i = 0; i < 13; ++i)
+        {
+            mixed.present(frameTelemetry(false, false), 10.0, period);
+            cpuOnly.present(frameTelemetry(false, false), 10.0, period);
+        }
+        mixed.present(frameTelemetry(false, true), 10.0, period);
+        mixed.present(frameTelemetry(false, false), 10.0, gap);
+        cpuOnly.present(frameTelemetry(false, false), 10.0, gap);
+        ASSERT_EQ(1, mixed.scale);
+        ASSERT_EQ(gap > 2.0 * period ? 2 : 1, cpuOnly.scale);
+
+        // The next interval between two CPU frames counts again.
+        for (int i = 0; i < 40; ++i) mixed.present(frameTelemetry(false, false), 10.0, period);
+        ASSERT_EQ(1, mixed.scale);
+        for (int i = 0; i < 14; ++i) mixed.present(frameTelemetry(false, false), 10.0, 2.0 * period);
+        ASSERT_EQ(2, mixed.scale);
+    }
+}
+
+/* r7, adversary 892a2360 A3: the flag of the last run stays set after the CUDA run of an
+ * earlier frame of the same thread. The CPU rebuilt this picture, so the frame is a sample
+ * and does not close the Play for the controller. */
+TEST(MainWindowGpuPreviewPolicy, ACpuPictureIsASampleAfterACudaRunOfItsThread)
+{
+    const MainWindowCudaReconOfFrame cuda =
+        mainWindowCudaReconOfPresentedFrame(frameTelemetry(true, false));
+    ASSERT_TRUE(cuda.playbackRecon);
+    ASSERT_FALSE(cuda.anyRecon);
+
+    UnmanagedPlay play;
+    play.deviceLost = true;
+    for (int i = 0; i < 14; ++i) play.present(frameTelemetry(true, false), 60.0, 60.0);
+    ASSERT_FALSE(play.seen);
+    ASSERT_EQ(2, play.scale);
+}
+
+/* r7, adversary 892a2360 A4: the recon worker and the render thread work at the same time.
+ * All frames are on time. From x2 the scale goes back to x1 after 28 samples only when the
+ * slower side has less than 42 percent of the budget, 17.5 ms. */
+TEST(MainWindowGpuPreviewPolicy, TheSlowerSideOfThePipelineIsTheWork)
+{
+    const double period = 1000.0 / 24.0;
+    const auto frame = [](double workerMs)
+    {
+        QJsonObject telemetry = frameTelemetry(false, false);
+        telemetry.insert(QStringLiteral("cpu_dualiso_recon_worker_ms"), workerMs);
+        return telemetry;
+    };
+    for (int workerMs = 0; workerMs <= 35; ++workerMs)
+    {
+        UnmanagedPlay play(2);
+        for (int i = 0; i < 28; ++i) play.present(frame(workerMs), 5.0, period, 5.0);
+        ASSERT_EQ(workerMs < 17.5 ? 1 : 2, play.scale);
+    }
+    // The render thread and the window are one side: 5 and 15 ms are 20.
+    UnmanagedPlay slowWindow(2);
+    for (int i = 0; i < 28; ++i) slowWindow.present(frame(10.0), 5.0, period, 15.0);
+    ASSERT_EQ(2, slowWindow.scale);
+    // A worker over the budget is an overload, also while the render is idle.
+    UnmanagedPlay slowWorker(2);
+    for (int i = 0; i < 14; ++i) slowWorker.present(frame(45.0), 5.0, period, 5.0);
+    ASSERT_EQ(4, slowWorker.scale);
+
+    // The worker tells its whole time, 0 for a full size, and the slot carries it to the window.
+    const QString source = readRepoFile(QStringLiteral("platform/qt/RenderFrameThread.cpp"));
+    const QString worker = functionBodyToBrace(
+        source, QStringLiteral("void RenderFrameThread::reconFrameForWorker(")).simplified();
+    const int start = worker.indexOf(QStringLiteral(
+        "const double reconStartStageTime = mlv_stage_timing_now();"));
+    const int told = worker.indexOf(QStringLiteral(
+        "if( !gpuReducedReconRequested ) { slot.stageTimingTelemetry.insert( "
+        "QStringLiteral(\"cpu_dualiso_recon_worker_ms\"), slot.reducedReconScale > 1 "
+        "? ( mlv_stage_timing_now() - reconStartStageTime ) * 1000.0 : 0.0 ); }"));
+    ASSERT_TRUE(start >= 0);
+    ASSERT_TRUE(worker.indexOf(QStringLiteral("applyLLRawProcObjectWorker(")) > start);
+    ASSERT_TRUE(told > worker.lastIndexOf(QStringLiteral("applyLLRawProcObjectWorker(")));
+    ASSERT_TRUE(source.contains(QStringLiteral(
+        "key.startsWith( QStringLiteral(\"cpu_dualiso_recon_\") )")));
 }
 
 /* The other side: a Play that CUDA has no part in keeps its controller, whatever way its
@@ -605,7 +709,7 @@ TEST(MainWindowGpuPreviewPolicy, FramesWithoutCudaLeaveTheScaleToTheCpuControlle
 TEST(MainWindowGpuPreviewPolicy, EveryCudaPlaybackRouteIsSeen)
 {
     const QJsonObject frames[] = {
-        frameTelemetry(true, false),
+        frameTelemetry(true, true),
         textureTelemetry("retained_device_bayer16", "cuda_retained_device_bayer16_rgba16_amaze_texture"),
         textureTelemetry("direct_device_bayer16", "gpu_window_cuda_device_bayer16_rgba16_amaze_texture"),
         textureTelemetry("gl_r16_bilinear_shader", "cuda_gl_r16_texture"),

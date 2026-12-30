@@ -35,6 +35,7 @@
  */
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -1103,10 +1104,12 @@ private:
 };
 
 /* The frame budget that the CPU auto-scale controller judges by: one frame of the
- * playback timeline, 24 fps when its rate is not usable. */
+ * playback timeline, 24 fps when its rate gives none: 0, negative, infinite, not a
+ * number, or so small that the budget is infinite. */
 inline double playbackCpuAutoScaleBudgetMs( double playbackFps )
 {
-    return 1000.0 / ( playbackFps > 0.0 ? playbackFps : 24.0 );
+    const double budgetMs = 1000.0 / playbackFps;
+    return std::isfinite( budgetMs ) && budgetMs > 0.0 ? budgetMs : 1000.0 / 24.0;
 }
 
 /* True when the CPU auto-scale controller, and not the Auto sampler, sets the

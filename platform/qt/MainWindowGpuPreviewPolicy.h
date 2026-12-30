@@ -651,18 +651,45 @@ inline MainWindowCudaReconOfFrame mainWindowCudaReconOfPresentedFrame(const QJso
     MainWindowCudaReconOfFrame frame;
     frame.playbackRecon =
         telemetry.value(QStringLiteral("gpu_playback_recon_used")).toBool() || cudaTexture;
-    // The trusted export route, and a cached frame of any route, say so only here.
-    frame.anyRecon = frame.playbackRecon
+    // The count of real runs answers for every route and for a cached frame. The flag above
+    // is of the last run of the thread and stays set over frames that the CPU rebuilt, so it
+    // says nothing here.
+    frame.anyRecon = cudaTexture
         || telemetry.value(QStringLiteral("picture_rebuilt_by_cuda")).toBool();
     return frame;
 }
 
-// The work of a frame as the CPU auto-scale controller counts it. A frame that CUDA rebuilt
-// says nothing about the CPU, also when the device was lost before the frame was presented
-// or when it came from a cache: 0 is no sample, and the scale stays.
-inline double mainWindowCpuAutoScaleWorkMs(const MainWindowCudaReconOfFrame &recon, double workMs)
+// r7: what a presented frame is to the CPU auto-scale controller.
+struct MainWindowCpuAutoScaleSample
 {
-    return recon.anyRecon ? 0.0 : workMs;
+    double workMs = 0.0;            // 0: no sample, the scale stays
+    double presentIntervalMs = 0.0; // 0: not known
+    double lastPresentTime = 0.0;   // seconds, for the next frame; 0: its interval is not known
+};
+
+// A frame that CUDA rebuilt says nothing about the CPU, also when the device was lost before
+// the frame was presented or when it came from a cache. Nor does an interval that starts or
+// ends at such a frame. The recon worker runs beside the render thread, so the slower side is
+// the work. At full size the worker sends 0, and there a slow worker shows in the interval.
+inline MainWindowCpuAutoScaleSample mainWindowCpuAutoScaleSample(
+    const QJsonObject &telemetry, double windowWorkMs, double handOffTime, double lastPresentTime)
+{
+    MainWindowCpuAutoScaleSample sample;
+    if (mainWindowCudaReconOfPresentedFrame(telemetry).anyRecon)
+    {
+        return sample;
+    }
+    const double renderMs =
+        telemetry.value(QStringLiteral("render_thread_work_ms")).toDouble() + windowWorkMs;
+    const double workerMs =
+        telemetry.value(QStringLiteral("cpu_dualiso_recon_worker_ms")).toDouble();
+    sample.workMs = qMax(renderMs, workerMs);
+    if (lastPresentTime > 0.0 && handOffTime >= lastPresentTime)
+    {
+        sample.presentIntervalMs = (handOffTime - lastPresentTime) * 1000.0;
+    }
+    sample.lastPresentTime = handOffTime;
+    return sample;
 }
 
 inline bool mainWindowCudaPlaybackReconBackendUsable(

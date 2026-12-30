@@ -2897,6 +2897,16 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                 gpuReducedReconRequested ? gpuReducedReconFallbackReason
                                          : reducedReconFallbackReason );
         }
+        /* The CPU auto-scale controller judges by this time, and only a reduced size gets
+         * cheaper with the scale. */
+        if( !gpuReducedReconRequested )
+        {
+            slot.stageTimingTelemetry.insert(
+                QStringLiteral("cpu_dualiso_recon_worker_ms"),
+                slot.reducedReconScale > 1
+                    ? ( mlv_stage_timing_now() - reconStartStageTime ) * 1000.0
+                    : 0.0 );
+        }
         insertGpuPlaybackReconRunTelemetry( slot.stageTimingTelemetry );
         slot.stageTimingTelemetry.insert(
             QStringLiteral("picture_rebuilt_by_cuda"),
