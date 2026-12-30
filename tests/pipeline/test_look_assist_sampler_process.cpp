@@ -1026,9 +1026,9 @@ constexpr int duskLast = 4;
 // How much light a pixel of a frame keeps.
 using Light = std::function<double(int frame, int column)>;
 
-// The fixture's own frames are all lit alike, and their curve is one key whatever it is sampled with. Here the picture gets darker
-// from frame to frame, but for three of each twelve columns: at the solver's scale of 3 the median is that of the darker columns, at
-// the player's 8 it is that of a mix.
+// The fixture's own frames are all lit alike, and their curve is one key whatever it is sampled with. Here nine of each twelve
+// columns get darker from frame to frame, and the other three keep their light: at the solver's scale of 3 the median is that of the
+// darker columns, at the player's 8 it is that of a mix.
 double dusk(int frame, int column) { return frame <= duskLast && column % 12 < 9 ? std::pow(0.7, frame) : 1.0; }
 
 // The blocks of a clip fixture (LJ92, 14 bits) with each frame lit by light.
@@ -1420,8 +1420,10 @@ TEST(LookAssistSamplerProcess, TheSolversCurveIsCreditedOnlyToItsRawStateOnScree
     raw->fix_raw = 1;
     raw->dual_iso = DISO_20BIT;
     raw->diso_pattern = raw->diso_auto_correction = -1;
-    raw->diso_ev_correction = -3.0;
-    raw->diso_black_delta = 7;
+    raw->diso1 = 100;   // the match by ISO of these two is four stops, and 15 for the black
+    raw->diso2 = 1600;
+    raw->diso_ev_correction = -4.0;
+    raw->diso_black_delta = 15;
     raw->chroma_smooth = 1;
     LookAssistCurveInputs landed;
     landed.raw = *raw;
@@ -1437,6 +1439,86 @@ TEST(LookAssistSamplerProcess, TheSolversCurveIsCreditedOnlyToItsRawStateOnScree
     ASSERT_FALSE(Sampler::curveInputsAreOnScreen(white, *screen.clip));
     raw->fix_raw = restored.raw.fix_raw = 0;   // then neither picture is smoothed
     ASSERT_TRUE(Sampler::curveInputsAreOnScreen(restored, *screen.clip));
+}
+
+// Adversary A1 on 787421b3: the solver matches HQ Dual ISO by the two ISO values. The decoder itself says here what that match is, so
+// the rule of the credit cannot drift from it. Any other match on screen is another picture: edited, by histogram, or still to come.
+TEST(LookAssistSamplerProcess, TheSolversCurveIsCreditedOnlyToTheMatchByIsoOnScreen)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const PlayerClip screen(tinyClip());
+    ASSERT_TRUE(screen.clip != nullptr);
+    ReceiptSettings grade = clipJob(tinyClip(), 1, 1).receipt;
+    grade.setRawFixesEnabled(true);
+    grade.setDualIso(DISO_20BIT);
+    grade.setDualIsoInterpolation(1);
+    ReceiptApplier::applyToMlv(&grade, screen.clip, screen.proc, nullptr, ReceiptApplier::DualIsoSelection::ImportedReceipt);
+    llrawprocObject_t *raw = screen.clip->llrawproc;
+    raw->diso_validity = DISO_VALID;
+    ASSERT_EQ(1, raw->fix_raw);
+    ASSERT_EQ(1, raw->dual_iso);
+    std::vector<uint16_t> pixels(size_t(getMlvWidth(screen.clip)) * size_t(getMlvHeight(screen.clip)));
+    for (const auto &iso : std::vector<std::pair<int, int>>{{100, 1600}, {800, 100}, {200, 6400}, {100, 250}})
+    {
+        raw->diso1 = iso.first;
+        raw->diso2 = iso.second;
+        raw->diso_pattern = 0;
+        raw->diso_auto_correction = -1;
+        raw->diso_ev_correction = 1.0;
+        raw->diso_black_delta = -1;
+        LookAssistCurveInputs landed;
+        landed.raw = *raw;   // the solver's clip never publishes its match, so its settings still ask for it
+        landed.rawState = ReceiptApplier::rawState(screen.clip, screen.proc);
+        ASSERT_FALSE(Sampler::curveInputsAreOnScreen(landed, *screen.clip));   // still to come
+        ASSERT_EQ(0, getMlvRawFrameProcessedUint16Direct(screen.clip, 0, pixels.data(), nullptr));
+        std::printf("ISO %d/%d: %.3f EV, black %d\n", iso.first, iso.second, raw->diso_ev_correction, raw->diso_black_delta);
+        ASSERT_TRUE(raw->diso_ev_correction < 0.0 && raw->diso_black_delta >= 0);   // the decoder has published it
+        ASSERT_TRUE(Sampler::curveInputsAreOnScreen(landed, *screen.clip));
+        const double ev = raw->diso_ev_correction;
+        raw->diso_ev_correction = ev - 0.25;
+        ASSERT_FALSE(Sampler::curveInputsAreOnScreen(landed, *screen.clip));
+        raw->diso_ev_correction = ev;
+        raw->diso_black_delta += 1;
+        ASSERT_FALSE(Sampler::curveInputsAreOnScreen(landed, *screen.clip));
+        raw->diso_black_delta -= 1;
+        raw->diso_auto_correction = landed.raw.diso_auto_correction = -2;
+        ASSERT_FALSE(Sampler::curveInputsAreOnScreen(landed, *screen.clip));
+    }
+}
+
+// Adversary A1 on 787421b3: another pixel map on screen than the solver's, for a mode that is on.
+TEST(LookAssistSamplerProcess, TheSolversCurveIsCreditedOnlyToItsPixelMapsOnScreen)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const PlayerClip screen(tinyClip());
+    ASSERT_TRUE(screen.clip != nullptr);
+    ReceiptSettings grade = clipJob(tinyClip(), 1, 1).receipt;
+    ReceiptApplier::applyToMlv(&grade, screen.clip, screen.proc, nullptr, ReceiptApplier::DualIsoSelection::ImportedReceipt);
+    llrawprocObject_t *raw = screen.clip->llrawproc;
+    raw->fix_raw = 1;
+    raw->bad_pixels = 3;
+    raw->focus_pixels = 0;
+    LookAssistCurveInputs landed;
+    landed.raw = *raw;
+    landed.rawState = ReceiptApplier::rawState(screen.clip, screen.proc);
+    const auto same = [&] { return Sampler::pixelMapsAreOnScreen(landed, screen.clip, screen.proc); };
+    ASSERT_TRUE(same());
+    for (int y = 600; y < 660; ++y)
+        for (int x = 600; x < 660; ++x) landed.rawState.badPixels.pixels.push_back({x, y});
+    landed.rawState.badPixels.status = 2;
+    ASSERT_FALSE(same());   // the input of the finding: no map on screen, a map of one block in the solve
+    ASSERT_TRUE(ReceiptApplier::applyRawState(landed.rawState, screen.clip, screen.proc));
+    ASSERT_TRUE(same());
+    ++raw->bad_pixel_map.pixels[0].x;
+    ASSERT_FALSE(same());
+    raw->bad_pixels = 0;   // a map that is not used does not count
+    ASSERT_TRUE(same());
+    landed.rawState.focusPixels = {2, {{24, 24}}};
+    ASSERT_TRUE(same());
+    raw->focus_pixels = 1;
+    ASSERT_FALSE(same());
+    raw->fix_raw = 0;
+    ASSERT_TRUE(same());
 }
 
 // Adversary A3 on 5426ff99: a frame too dark to meter leaves the export with a curve of one key. The background keeps that key too,

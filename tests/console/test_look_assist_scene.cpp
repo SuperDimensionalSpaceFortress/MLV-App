@@ -27,6 +27,7 @@
 #include "../../platform/qt/DualIsoPatternMapping.h"
 #include "../../platform/qt/LookAssistLifecyclePolicy.h"
 #include "../../platform/qt/LookAssistAnalysisPump.h"
+#include "../../platform/qt/PlaybackFrameRange.h"
 #include "../../platform/qt/VisualCaptureSourceGuard.h"
 
 #include <QFile>
@@ -1039,6 +1040,81 @@ TEST(LookAssistScene, ManualDualIsoLeavesItsCurveToTheSamplerUnlessAnExportRuns)
     ASSERT_EQ( 1, gui.count( QStringLiteral("const bool solverConstant = solverCurve && !preparing; if( result.cancelled "
         "|| !result.success || sourceMismatch || expired() || ( !result.allSamplesMeasured && ( preparing || "
         "!result.curve.isDynamic() ) && !solverConstant )") ) );
+}
+
+// Adversary A1, A2 and A3 on 787421b3, read only. An ordinary apply gets the solver's curve whatever Dual ISO match is on screen: it is
+// not refused for the match, does not wait for it, and an edit of it does not drop the curve. An automated start keeps all three. The
+// job is the solver's only for the solver's own cut. The credit also needs the pixel maps, at the launch and again at the landing.
+TEST(LookAssistScene, AnOrdinaryApplyKeepsTheSolversCurveWhateverMatchIsOnScreen)
+{
+    const QString gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
+    const int start = gui.indexOf( QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt(") );
+    const int end = gui.indexOf( QStringLiteral("void MainWindow::applyDynamicLookAssistManualOffset("), start );
+    ASSERT_TRUE( start > 0 && end > start );
+    const QString body = gui.mid( start, end - start );
+    int last = 0;
+    for( const char *step : {
+             "const bool solverCut = ReceiptApplier::dynamicCurveCut( uint32_t( ui->spinBoxCutIn->value() ), "
+             "uint32_t( ui->spinBoxCutOut->value() ), totalFrames ) == std::make_pair( cutIn0, cutOut0 );",
+             "bool solverCurve = curveInputs && curveInputs->anchor == launchAnchor && solverCut;",
+             "const bool solverEdit = solverCurve && !( currentLookTimer().isValid() || m_nextClipAdmission.pending() );",
+             "if( !solverEdit && !DynamicLookAssistSampler::captureCalibration( m_pMlvObject, job.receipt, liveCalibration ) )",
+             "if( !solverEdit && !isCalibrationSettled( job.receipt, liveCalibration, &calibrationPending ) )",
+             "const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration ); "
+             "const QByteArray solverGrade = solverEdit ? dynamicSamplingGrade( nullptr, false ) : QByteArray();",
+             "onScreen = onScreen && job.rawStateMatches && !launchGrade.isEmpty() "
+             "&& isCalibrationSettled( job.receipt, launchCalibration, nullptr ) "
+             "&& DynamicLookAssistSampler::pixelMapsAreOnScreen( *curveInputs, m_pMlvObject, m_pProcessingObject ); "
+             "solverCurve = onScreen || solverEdit;",
+             "if( solverCurve && result.allSamplesMeasured "
+             "&& !DynamicLookAssistSampler::pixelMapsAreOnScreen( *curveInputs, m_pMlvObject, m_pProcessingObject ) ) "
+             "{ m_completedLookSample = {}; m_failedAutomatedLookGeneration = result.generation; }" } )
+    {
+        const int at = body.indexOf( QString::fromLatin1( step ) );
+        ASSERT_TRUE( at > last );
+        ASSERT_EQ( 1, body.count( QString::fromLatin1( step ) ) );
+        last = at;
+    }
+    ASSERT_TRUE( body.indexOf( QStringLiteral("m_completedLookSample = { sampledTarget,") ) < last );
+    // The grade without the match: its four controls are left out for HQ only, because Fast is sampled with the pattern control.
+    ASSERT_EQ( 1, gui.count( QStringLiteral(
+        "if( !withMatch && live.dualIso() == 1 ) { live.setDualIsoAutoCorrected( 0 ); live.setDualIsoPattern( 0 ); "
+        "live.setDualIsoEvCorrection( 0 ); live.setDualIsoBlackDelta( 0 ); }") ) );
+    ASSERT_EQ( 1, gui.count( QStringLiteral(
+        "if( withMatch && !DynamicLookAssistSampler::captureCalibration( m_pMlvObject, live, calibration ) ) return {};") ) );
+    // A pixel picked, or the map deleted, after the landing.
+    ASSERT_EQ( 2, gui.count( QRegularExpression( QStringLiteral(
+        "m_completedLookSample = \\{\\}; // [^;]*llrpResetBpmStatus\\(m_pMlvObject\\);") ) ) );
+}
+
+// Adversary A3 on 787421b3: the solver's cut against the one that Play makes of the same two controls. They part where Play repairs a
+// cut that is empty or runs backwards, and only there.
+TEST(LookAssistScene, TheSolversCutIsTheCutOfPlayUnlessPlayRepairsIt)
+{
+    const auto solver = []( int in, int out ) { return ReceiptApplier::dynamicCurveCut( uint32_t( in ), uint32_t( out ), 16 ); };
+    ASSERT_TRUE( solver( 1, 1 ) == std::make_pair( 0, 0 ) );      // the input of the finding
+    ASSERT_TRUE( solver( 1, 5 ) == std::make_pair( 0, 4 ) );
+    ASSERT_TRUE( solver( 3, 0 ) == std::make_pair( 2, 15 ) );
+    ASSERT_TRUE( solver( 3, 99 ) == std::make_pair( 2, 15 ) );
+    ASSERT_TRUE( solver( 9, 4 ) == std::make_pair( 8, 8 ) );
+    ASSERT_TRUE( solver( 99, 0 ) == std::make_pair( 15, 15 ) );
+    ASSERT_TRUE( ReceiptApplier::dynamicCurveCut( 0, 0, 1 ) == std::make_pair( 0, 0 ) );
+    int same = 0;
+    for( int in = 1; in <= 16; ++in )
+        for( int out = 1; out <= 16; ++out )
+        {
+            const auto play = playback_frame_range::engineCutRangeForPlay( in, out, 16, true );
+            const bool equal = solver( in, out ) == std::make_pair( play.cutIn - 1, qMax( play.cutIn, play.cutOut ) - 1 );
+            ASSERT_TRUE( equal || out <= in );
+            same += equal;
+        }
+    ASSERT_TRUE( same >= 120 );
+    const auto collapsed = playback_frame_range::engineCutRangeForPlay( 1, 1, 16, true );
+    ASSERT_FALSE( solver( 1, 1 ) == std::make_pair( collapsed.cutIn - 1, collapsed.cutOut - 1 ) );
+    // The solver uses this rule itself.
+    ASSERT_EQ( 1, readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") ).simplified().count( QStringLiteral(
+        "const std::pair<int, int> cut = dynamicCurveCut( receipt->cutIn(), receipt->cutOut(), totalFrames ); "
+        "const int cutIn0 = cut.first; const int cutOut0 = cut.second;") ) );
 }
 
 // Adversary A3 on b553d1856 and A2 on 5426ff99, read only: a private clip is decoded only after its source and its index were
@@ -8889,7 +8965,7 @@ TEST(LookAssistScene, ALateOrForeignMeasurementIsNotInstalledAndTheReplayLinesNa
     ASSERT_TRUE( landing.contains( QStringLiteral(
         "const auto expired = [sampledDeadline]() { return std::chrono::steady_clock::now() >= sampledDeadline; };") ) );
     ASSERT_EQ( 2, landing.count( QStringLiteral("expired()") ) );
-    const int grade = landing.indexOf( QStringLiteral("launchGrade != dynamicSamplingGrade()") );
+    const int grade = landing.indexOf( QStringLiteral("launchGrade == dynamicSamplingGrade()") );
     const int last = landing.indexOf( QStringLiteral(
         "if( expired() ) { logInteractionEvent( QStringLiteral(\"look_assist.dynamic.sample_rejected\"), "
         "QStringLiteral(\"reason=deadline\") ); noteDynamicLookSampleRefused(); "

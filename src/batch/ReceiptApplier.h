@@ -179,6 +179,9 @@ public:
                                         const QString &evidenceId = QString(),
                                         const std::function<bool()> &expired = {},
                                         CurveSampling curveSampling = CurveSampling::Inline);
+    // The first and the last frame, from 0, that the solver samples a curve over. cutIn and cutOut are those of a receipt. A cut that
+    // is empty or runs backwards is its first frame alone, and one frame gives no curve.
+    static std::pair<int, int> dynamicCurveCut( uint32_t cutIn, uint32_t cutOut, int totalFrames );
     // How often sampleDynamicLookAssistCurve() was called in this process.
     static int dynamicCurveSamplingRuns();
 

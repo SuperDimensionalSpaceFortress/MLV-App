@@ -2761,7 +2761,7 @@ private:
     void readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings *receipt , int version);
     static void writeXmlElementsToFile( QXmlStreamWriter *xmlWriter, ReceiptSettings *receipt );
     QString dynamicReplayBinding( const llrawproc_runtime_state_t *sampled = nullptr );
-    QByteArray dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot = nullptr );
+    QByteArray dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot = nullptr, bool withMatch = true );
     void deleteSession( void );
     bool isFileInSession( QString fileName );
     void pasteReceiptFromClipboardTo( int row );

@@ -28097,7 +28097,9 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( void )
 
 // While the worker is away the user can edit the live controls without
 // saving. Only exposure, temperature and tint have a defined curve offset.
-QByteArray MainWindow::dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot )
+// withMatch false: for a curve of the export's solver, which matches HQ Dual ISO by itself. The match on screen and its controls are
+// no part of such a grade, and it is known also while the match is not.
+QByteArray MainWindow::dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot, bool withMatch )
 {
     if( m_slidersDetachedFromReceipt || !ACTIVE_RECEIPT ) return {};
     ReceiptSettings live = *ACTIVE_RECEIPT;
@@ -28116,11 +28118,18 @@ QByteArray MainWindow::dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot
     // Read with a trylock, so a render can leave it out. darkFrameId() below identifies the loaded dark frame.
     live.setDarkFrameDigest( QString() );
     look_assist_lifecycle::clearDerivedDualIsoLevels( live );
+    if( !withMatch && live.dualIso() == 1 )
+    {
+        live.setDualIsoAutoCorrected( 0 );
+        live.setDualIsoPattern( 0 );
+        live.setDualIsoEvCorrection( 0 );
+        live.setDualIsoBlackDelta( 0 );
+    }
     QByteArray bytes;
     QXmlStreamWriter writer( &bytes );
     writer.writeStartElement( QStringLiteral("controls") );
     llrawproc_runtime_state_t calibration{};
-    if( !DynamicLookAssistSampler::captureCalibration( m_pMlvObject, live, calibration ) ) return {};
+    if( withMatch && !DynamicLookAssistSampler::captureCalibration( m_pMlvObject, live, calibration ) ) return {};
     if( snapshot ) *snapshot = calibration;
     writer.writeAttribute( QStringLiteral("dualIsoSeed"), QString::fromLatin1(
         DynamicLookAssistSampler::calibrationId( calibration ) ) );
@@ -28231,6 +28240,16 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
         !f3CutRangeRepairDisabledByEnvironment() );
     const int cutIn0 = range.cutIn - 1;
     const int cutOut0 = qMax( cutIn0, range.cutOut - 1 );
+    // A grade of the export's solver keeps the curve that this solver would have sampled. The inputs are for the grade that is on the
+    // sliders, and for the cut that this solver takes: Play widens a collapsed one, the solver does not, and there the sampler measures
+    // for itself, as on every other route. An ordinary apply keeps the curve whatever Dual ISO match is on screen, so it does not wait
+    // for one. An automated start does: it needs a curve of the RAW state on screen.
+    const lookassist::LookAssistKeyframe launchAnchor{ qBound( cutIn0, anchorFrame, cutOut0 ), ui->horizontalSliderExposure->value(),
+                                                       ui->horizontalSliderTemperature->value(), ui->horizontalSliderTint->value() };
+    const bool solverCut = ReceiptApplier::dynamicCurveCut( uint32_t( ui->spinBoxCutIn->value() ), uint32_t( ui->spinBoxCutOut->value() ),
+                                                            totalFrames ) == std::make_pair( cutIn0, cutOut0 );
+    bool solverCurve = curveInputs && curveInputs->anchor == launchAnchor && solverCut;
+    const bool solverEdit = solverCurve && !( currentLookTimer().isValid() || m_nextClipAdmission.pending() );
 
     const int rawW = m_pMlvObject->RAWI.xRes;
     const int rawH = m_pMlvObject->RAWI.yRes;
@@ -28252,7 +28271,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     // the receipt and sliders before locking launchGrade. Leave the landing check
     // strict so genuine subsequent edits still reject publication.
     llrawproc_runtime_state_t liveCalibration{};
-    if( !DynamicLookAssistSampler::captureCalibration( m_pMlvObject, job.receipt, liveCalibration ) )
+    if( !solverEdit && !DynamicLookAssistSampler::captureCalibration( m_pMlvObject, job.receipt, liveCalibration ) )
     {
         noteDynamicLookSampleRefused();
         return;
@@ -28288,7 +28307,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             expectedBlackDeltaSlider );
     };
     bool calibrationPending = false;
-    if( !isCalibrationSettled( job.receipt, liveCalibration, &calibrationPending ) )
+    if( !solverEdit && !isCalibrationSettled( job.receipt, liveCalibration, &calibrationPending ) )
     {
         constexpr int kAutoCalibrationWaitBoundMs = 5000;
         clearDynamicAutoCalibrationWait();
@@ -28547,7 +28566,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
         return;
     }
     const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );
-    if( launchGrade.isEmpty() ) { noteDynamicLookSampleRefused(); return; }
+    const QByteArray solverGrade = solverEdit ? dynamicSamplingGrade( nullptr, false ) : QByteArray();
+    if( launchGrade.isEmpty() && solverGrade.isEmpty() ) { noteDynamicLookSampleRefused(); return; }
     const bool rawMatches = job.receipt.rawFixesEnabled() == ui->checkBoxRawFixEnable->isChecked()
         && ( !job.receipt.rawFixesEnabled()
              || ( job.receipt.rawBlack() == ui->horizontalSliderRawBlack->value()
@@ -28571,10 +28591,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     }
     job.cutIn0 = cutIn0;
     job.cutOut0 = cutOut0;
-    job.anchorKeyframe.frameIndex = qBound( cutIn0, anchorFrame, cutOut0 );
-    job.anchorKeyframe.exposure = ui->horizontalSliderExposure->value();
-    job.anchorKeyframe.temperature = ui->horizontalSliderTemperature->value();
-    job.anchorKeyframe.tint = ui->horizontalSliderTint->value();
+    job.anchorKeyframe = launchAnchor;
     job.wbBounds = wbBounds;
     job.downscaleFactor = ds;
     job.requireSourceIdentity =
@@ -28588,18 +28605,19 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
         ? m_clipOpenSourceStamp
         : visual_capture_source_difference::SourceWriteGuard::openStamp( m_pMlvObject->file, m_pMlvObject->filenum );
     const auto launchCalibration = job.calibration;
-    // A grade of the export's solver keeps the curve that this solver would have sampled, so the job takes its inputs. They are
-    // for the grade that is on the sliders. An automated start needs a curve of the RAW state on screen. When that is another
-    // one, or cannot be read now, the start measures with the inputs above, as it does on every other route.
-    bool solverCurve = curveInputs && curveInputs->anchor == job.anchorKeyframe;
+    // Only a curve of the RAW state on screen earns the credit of a measurement. When that state is another one, or cannot be read now,
+    // an automated start measures with the inputs above, as it does on every other route. The match has to be on the controls as well:
+    // they are part of the grade that the credit names, and no wait has asked for it here when this is an ordinary apply.
     if( solverCurve )
     {
         bool onScreen = false;
         DynamicLookAssistSampler::RawRead::whileStill( m_pMlvObject, [&]( const llrawproc_runtime_state_t & ) {
             onScreen = DynamicLookAssistSampler::curveInputsAreOnScreen( *curveInputs, *m_pMlvObject );
         } );
-        onScreen = onScreen && job.rawStateMatches;
-        solverCurve = onScreen || !( currentLookTimer().isValid() || m_nextClipAdmission.pending() );
+        onScreen = onScreen && job.rawStateMatches && !launchGrade.isEmpty()
+            && isCalibrationSettled( job.receipt, launchCalibration, nullptr )
+            && DynamicLookAssistSampler::pixelMapsAreOnScreen( *curveInputs, m_pMlvObject, m_pProcessingObject );
+        solverCurve = onScreen || solverEdit;
         if( solverCurve )
         {
             DynamicLookAssistSampler::useCurveInputs( job, *curveInputs );
@@ -28697,7 +28715,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
         this,
         [this, launchExp, launchTemp, launchTint, cutIn0, cutOut0, sampledDeadline, sampledAnchor, sampledExcursion, sampledTarget,
          sampledTicket, savedCurve, totalFrames, sampledSourceStamp, sampledRequireSourceIdentity, requireDarkFrame, sampledDarkFrame,
-         launchGrade, launchCalibration, launchDarkFrame, inputsDigest, solverCurve]( const DynamicLookAssistSampler::Result &result )
+         launchGrade, solverGrade, launchCalibration, launchDarkFrame, inputsDigest, solverCurve, curveInputs]( const DynamicLookAssistSampler::Result &result )
         {
             logInteractionEvent( QStringLiteral("look_assist.dynamic.sampler"), result.recordFields() );
             const auto resumeIfWaiting = [this]( const void *identity )
@@ -28760,8 +28778,11 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             }
 
             clearDynamicPendingTrim();
-            if( launchGrade.isEmpty() || launchGrade != dynamicSamplingGrade()
-                || !look_assist_lifecycle::curveFitsSource( result.curve, totalFrames ) )
+            // A solver's curve for editing does not depend on the match on screen. Its credit does: the sample below names launchGrade.
+            const bool sameGrade = !preparing && !solverGrade.isEmpty()
+                ? solverGrade == dynamicSamplingGrade( nullptr, false )
+                : !launchGrade.isEmpty() && launchGrade == dynamicSamplingGrade();
+            if( !sameGrade || !look_assist_lifecycle::curveFitsSource( result.curve, totalFrames ) )
             {
                 logInteractionEvent( QStringLiteral("look_assist.dynamic.sample_rejected"),
                                      QStringLiteral("reason=grade_changed") );
@@ -28812,6 +28833,13 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                                               ui->horizontalSliderExposure->value(),
                                               ui->horizontalSliderTemperature->value(),
                                               ui->horizontalSliderTint->value() ) };
+            // The grade does not name the pixel maps. With others than the solver's by now, the curve stays and its credit goes.
+            if( solverCurve && result.allSamplesMeasured
+                && !DynamicLookAssistSampler::pixelMapsAreOnScreen( *curveInputs, m_pMlvObject, m_pProcessingObject ) )
+            {
+                m_completedLookSample = {};
+                m_failedAutomatedLookGeneration = result.generation;
+            }
             m_dynamicGpuConfigCachePrewarmedDigest = 0;
             invalidateGpuPreviewProcessingConfigCache();
             if( landedCurve.isDynamic() && m_pMlvObject )
@@ -44718,6 +44746,7 @@ void MainWindow::on_toolButtonDeleteBpm_clicked()
     //Prepare crosses for bad pixel map
     BadPixelFileHandler::crossesPrepareAll( m_pMlvObject, &m_pBadPixelCrosses, m_pScene );
     //Refresh
+    m_completedLookSample = {};   // measured with the old map: an automated Play measures again
     llrpResetBpmStatus(m_pMlvObject);
     resetMlvCache( m_pMlvObject );
     resetMlvCachedFrame( m_pMlvObject );
@@ -44782,6 +44811,7 @@ void MainWindow::badPixelPicked( int x, int y )
     setBadPixelCrosshairVisibility( ui->toolButtonBadPixelsCrosshairEnable->isChecked(), true );
 
     //Refresh
+    m_completedLookSample = {};   // as in on_toolButtonDeleteBpm_clicked()
     llrpResetBpmStatus(m_pMlvObject);
     resetMlvCache( m_pMlvObject );
     resetMlvCachedFrame( m_pMlvObject );

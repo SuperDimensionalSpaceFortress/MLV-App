@@ -273,7 +273,8 @@ TEST(LookAssistDynamic, GenuineManualEditDuringOrAfterAutoCalibrationStillCancel
 
     // Landing check remains strict after auto-calibration resolves and launches.
     const QString landing = src.mid(worker, install - worker);
-    ASSERT_TRUE(landing.contains(QStringLiteral("if( launchGrade.isEmpty() || launchGrade != dynamicSamplingGrade()")));
+    ASSERT_TRUE(landing.contains(QStringLiteral(": !launchGrade.isEmpty() && launchGrade == dynamicSamplingGrade();")));
+    ASSERT_TRUE(landing.contains(QStringLiteral("if( !sameGrade || ")));
     ASSERT_TRUE(landing.contains(QStringLiteral("QStringLiteral(\"reason=grade_changed\")")));
     ASSERT_FALSE(landing.contains(QStringLiteral("dualIsoAutoCalibration")));
 }
@@ -412,7 +413,7 @@ TEST(LookAssistDynamic, EveryRefusedSampleReachesTheAutomatedPlayGate)
     for (const char *refusal : {
              "if( job.liveLinearisation.isEmpty() ) { noteDynamicLookSampleRefused(); return; }",
              "captureCalibration( m_pMlvObject, job.receipt, liveCalibration ) ) { noteDynamicLookSampleRefused(); return; }",
-             "if( launchGrade.isEmpty() ) { noteDynamicLookSampleRefused(); return; }",
+             "if( launchGrade.isEmpty() && solverGrade.isEmpty() ) { noteDynamicLookSampleRefused(); return; }",
              "noteDynamicLookSampleRefused(); clearLookAssistProgress(); maybeResumeAutoPlayNextAfterLookAssist( receipt ); } };",   // cancelled
              "noteDynamicLookSampleRefused(); clearLookAssistProgress(); maybeResumeAutoPlayNextAfterLookAssist( receipt ); } );",   // timed out
              "if( !m_dynamicLookAssistSampler.isSamplingInFlight() && !isDynamicAutoCalibrationWaitActive() ) "
@@ -428,8 +429,10 @@ TEST(LookAssistDynamic, EveryRefusedSampleReachesTheAutomatedPlayGate)
              "!sampledTarget.matches( automatedLookTarget() )",
              "receiptOwnedByLoadedClip( \"look-assist-dynamic-apply\" )",
              "m_nextClipAdmission.current( sampledTicket )",
-             "if( launchGrade.isEmpty() || launchGrade != dynamicSamplingGrade() "
-             "|| !look_assist_lifecycle::curveFitsSource( result.curve, totalFrames ) )",
+             // An automated start always takes the second branch: the whole grade, with the Dual ISO match.
+             "const bool sameGrade = !preparing && !solverGrade.isEmpty() ? solverGrade == dynamicSamplingGrade( nullptr, false ) "
+             ": !launchGrade.isEmpty() && launchGrade == dynamicSamplingGrade(); "
+             "if( !sameGrade || !look_assist_lifecycle::curveFitsSource( result.curve, totalFrames ) )",
              "QStringLiteral(\"reason=grade_changed\") ); noteDynamicLookSampleRefused(); "
              "resumeIfWaiting( result.receiptIdentity ); return; }"})
         ASSERT_EQ(1, landing.count(QString::fromLatin1(guard)));
@@ -440,11 +443,11 @@ TEST(LookAssistDynamic, ReplayChecksWorkerInputsBeforeLandingAndReadsTheAppliedP
     QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
     ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
     const QString src = QString::fromUtf8(file.readAll());
-    const int snapshot = src.indexOf(QStringLiteral("QByteArray MainWindow::dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot )"));
+    const int snapshot = src.indexOf(QStringLiteral("QByteArray MainWindow::dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot, bool withMatch )"));
     const int replay = src.indexOf(QStringLiteral("QString MainWindow::dynamicReplayBinding( const llrawproc_runtime_state_t *sampled )"), snapshot);
     const int start = src.indexOf(QStringLiteral("const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );"), replay);
     const int worker = src.indexOf(QStringLiteral("m_dynamicLookAssistSampler.start("), start);
-    const int check = src.indexOf(QStringLiteral("launchGrade != dynamicSamplingGrade()"), worker);
+    const int check = src.indexOf(QStringLiteral("launchGrade == dynamicSamplingGrade()"), worker);
     const int install = src.indexOf(QStringLiteral("ACTIVE_RECEIPT->setLookAssistKeyframes("), worker);
     ASSERT_TRUE(snapshot > 0 && snapshot < replay && replay < start && start < worker && worker < check && check < install);
     const auto inputs = src.mid(snapshot, replay - snapshot);

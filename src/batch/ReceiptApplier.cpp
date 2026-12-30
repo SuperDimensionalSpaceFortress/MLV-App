@@ -346,6 +346,14 @@ ReceiptApplier::RawState ReceiptApplier::rawState( mlvObject_t *mlvObject, proce
     return state;
 }
 
+std::pair<int, int> ReceiptApplier::dynamicCurveCut( uint32_t cutIn, uint32_t cutOut, int totalFrames )
+{
+    const int last = qMax( totalFrames, 1 ) - 1;
+    const int first = cutIn > 0 ? static_cast<int>( qMin( cutIn - 1, static_cast<uint32_t>( last ) ) ) : 0;
+    const bool toTheEnd = cutOut == 0 || cutOut > static_cast<uint32_t>( last );
+    return { first, toTheEnd ? last : qMax( first, static_cast<int>( cutOut - 1 ) ) };
+}
+
 bool ReceiptApplier::applyRawState( const RawState &state, mlvObject_t *mlvObject, processingObject_t *processingObject )
 {
     HeadlessRawLevels levels;
@@ -2568,14 +2576,9 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         }
         else
         {
-            const int cutIn0 = qBound( 0,
-                                       receipt->cutIn() > 0 ? static_cast<int>( receipt->cutIn() - 1 ) : 0,
-                                       totalFrames - 1 );
-            const int cutOut0 = qBound( cutIn0,
-                                        ( receipt->cutOut() == 0 || receipt->cutOut() > static_cast<uint32_t>( totalFrames ) )
-                                            ? ( totalFrames - 1 )
-                                            : static_cast<int>( receipt->cutOut() - 1 ),
-                                        totalFrames - 1 );
+            const std::pair<int, int> cut = dynamicCurveCut( receipt->cutIn(), receipt->cutOut(), totalFrames );
+            const int cutIn0 = cut.first;
+            const int cutOut0 = cut.second;
             const LookAssistWhiteBalanceBounds wbBounds = lookAssistWhiteBalanceBounds( stats, scene );
             LookAssistKeyframeCurve dynamicCurve;
             bool measuredCut = false;

@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -322,17 +323,47 @@ public:
             && screen.diso_pattern <= 0;
     }
 
+    // Whether a clip shows HQ Dual ISO with the match by ISO, which the solver's clip and the sampler's make for themselves: what
+    // compute_match_exposure_scalars() in dualiso.c gives and the decoder then publishes. An edited match, one by histogram and one
+    // that is still to come are others.
+    static bool showsMatchByIso( const llrawprocObject_t &clip )
+    {
+        const int low = qMin( clip.diso1, clip.diso2 );
+        int high = qMax( clip.diso1, clip.diso2 );
+        if( low <= 0 || clip.diso_auto_correction != -1 ) return false;
+        double stops = std::log2( high / low );   // the ratio of integers, as there
+        if( high >= 6400 && stops > 0 )
+        {
+            high /= 2;
+            stops -= 1;
+        }
+        const int black = clip.dark_frame ? 0 : qBound( 0, high / 100 - low / 100, 100 );
+        return stops >= 0.5 && clip.diso_ev_correction == -qMin( stops, 6.0 ) && clip.diso_black_delta == black;
+    }
+
     // The same for a curve that the sampler takes from the solver's state, against the clip on screen. That state can hold other
-    // levels and another chroma smoothing than the grade that landed, so here they count too. The sampler compares the external
-    // dark frame itself.
+    // levels and another chroma smoothing than the grade that landed, so here they count too, and so does the applied Dual ISO match.
+    // The sampler compares the external dark frame itself, and pixelMapsAreOnScreen() the maps.
     static bool curveInputsAreOnScreen( const lookassist::LookAssistCurveInputs &inputs, const mlvObject_t &live )
     {
         llrawprocObject_t measured = inputs.raw;
         llrawprocObject_t screen = *live.llrawproc;
         if( getMlvBlackLevel( &live ) != inputs.rawState.black || getMlvWhiteLevel( &live ) != inputs.rawState.white
             || ( screen.fix_raw && screen.chroma_smooth != inputs.rawState.chromaSmooth ) ) return false;
+        if( screen.fix_raw && screen.dual_iso == 1 && !showsMatchByIso( screen ) ) return false;
         if( measured.dark_frame == 1 && screen.dark_frame == 1 ) measured.dark_frame = screen.dark_frame = 0;
         return measuredAsOnScreen( measured, screen );
+    }
+
+    // Whether the clip on screen uses the pixel maps that the solver's clip had. Another frame or a picked pixel can change them while
+    // the clip stays open, so this is asked at the launch and again when the curve lands. It waits for the lock of the RAW state.
+    static bool pixelMapsAreOnScreen( const lookassist::LookAssistCurveInputs &inputs, mlvObject_t *live, processingObject_t *processing )
+    {
+        if( !live || !live->llrawproc || !processing ) return false;
+        const ReceiptApplier::RawState screen = ReceiptApplier::rawState( live, processing );
+        const auto *raw = live->llrawproc;
+        return !raw->fix_raw || ( ( !raw->bad_pixels || screen.badPixels == inputs.rawState.badPixels )
+                                  && ( !raw->focus_pixels || screen.focusPixels == inputs.rawState.focusPixels ) );
     }
 
     // Names the solver's state in the digest of the sampling inputs.
