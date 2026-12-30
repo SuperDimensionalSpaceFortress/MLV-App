@@ -177,12 +177,16 @@ def read_one_ticket(ticket_dir: Path, context=lambda: "", limit_sec: float = TIC
         sleep(max(0.0, min(0.05, end - clock())))
 
 
-def write_out_the_line_break(claim: Path) -> None:
-    """The claim's purpose "first<LF>last" becomes the eleven-character spelling of that line break, in one replace (the reader of the claim may hold it for a moment)."""
-    was, now = b'"first\\nlast"', b'"first\\\\u000alast"'
+WRITTEN_OUT_BREAK = (b'"first\\nlast"', b'"first\\\\u000alast"')   # the purpose "first<LF>last" becomes the spelling of that line break
+MOVED_BOUNDARY = (b'"run-foreign","purpose":"first', b'"run-foreignf","purpose":"irst')   # one character moves from the purpose to the run dir before it
+
+
+def rewrite_claim(claim: Path, change: tuple) -> None:
+    """The claim's text changed under its live owner, in one replace (the reader of the claim may hold it for a moment)."""
+    was, now = change
     body = claim.read_bytes()
     if was not in body:
-        raise AssertionError(f"no such purpose in the claim: {body!r}")
+        raise AssertionError(f"no such text in the claim: {body!r}")
     temp = claim.with_name("claim.swap")
     temp.write_bytes(body.replace(was, now))
     for attempt in range(100):
@@ -499,8 +503,9 @@ $plain = Request-VenueClaim -Venue bachelor -RunDir 'run-L2' -ClaimDir $d
         rd = self.case / "lane-A"
         p = self.start_chain(rd, self.specs[0], claim_poll=1)
         self.wait_for(lambda: self.log_has(rd, "CLAIM_HELD"), "the chain waiting behind the foreign claim")
-        write_out_the_line_break(self.claim_path)
-        self.wait_for(lambda: len([l for l in self.chain_log(rd) if " CLAIM_HELD " in l]) == 2, "the second holder's line")
+        for lines, change in ((2, WRITTEN_OUT_BREAK), (3, MOVED_BOUNDARY)):   # pass 2 A1: the same letters split elsewhere between two fields is another holder too
+            rewrite_claim(self.claim_path, change)
+            self.wait_for(lambda: len([l for l in self.chain_log(rd) if " CLAIM_HELD " in l]) == lines, f"holder line {lines}")
         self.ps(f"[pscustomobject]@{{ rel = (Release-VenueClaim -Venue bachelor -Nonce '{foreign['nonce']}' -ClaimDir $d) }} | ConvertTo-Json -Compress")
         out = self.finish(p, 240)
         self.assertEqual(p.returncode, 0, out)
@@ -3686,8 +3691,9 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         self.assertTrue(foreign["granted"])
         p = self.start_batch("K", claim_poll=1)
         self.wait_for(lambda: self.said_by(p, self.HOLD_LINE), "waiting behind the foreign claim")
-        write_out_the_line_break(self.claim_path)
-        self.wait_for(lambda: len(re.findall(self.HOLD_LINE, whole_records(self.batch_log(p)))) == 2, "the second holder's line")
+        for lines, change in ((2, WRITTEN_OUT_BREAK), (3, MOVED_BOUNDARY)):
+            rewrite_claim(self.claim_path, change)
+            self.wait_for(lambda: len(re.findall(self.HOLD_LINE, whole_records(self.batch_log(p)))) == lines, f"holder line {lines}")
         self.ps(f"[pscustomobject]@{{ rel = (Release-VenueClaim -Venue bachelor -Nonce '{foreign['nonce']}' -ClaimDir $d) }} | ConvertTo-Json -Compress")
         p.wait(timeout=180)
         self.assertEqual(p.returncode, 0, Path(p.out_path).read_text(encoding="utf-8", errors="replace"))   # type: ignore[attr-defined]
