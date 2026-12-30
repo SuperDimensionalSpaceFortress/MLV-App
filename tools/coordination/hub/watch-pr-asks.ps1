@@ -634,7 +634,7 @@ function Remove-ForeignRefs([string]$Body, [long]$Pr) {
         $dec = Get-DecodedToken $bare
         $blank = $false
         if (Test-ForeignToken $dec $Pr) { $blank = $true }
-        elseif ($dec.Contains('/') -and $dec -match $script:ProseRefRx) { $blank = $true }
+        elseif ($dec -match $script:ProseRefRx -and $dec -match '/|[?#].*comment') { $blank = $true }   # in a path, a query or a fragment, with or without a host ("?comment=1")
         elseif ($dec -match $script:CommentIdRx) {
             $qm = [regex]::Match($dec, '\?[^#]*')
             $hi = $dec.IndexOf('#')
@@ -1069,6 +1069,19 @@ $state['repo'] = $Repo
 # ... and to one host (r11, sol r8 B7): a state written for the same slug on another host holds another repository's numbers and ids, never history here
 if ($state.ContainsKey('host') -and ($state['host'] -isnot [string] -or $state['host'] -cne $hostKey)) { $state['prs'] = @{}; $state['list'] = $null }
 $state['host'] = $hostKey
+# The state with the keys of every table in ordinal order: a hashtable built anew (a closed PR's rows on every pass, an open one's after a full read) has another key order in
+# every process, and the same state must be the same text (r16).
+function ConvertTo-SortedState($Value) {
+    if ($Value -is [Collections.IDictionary]) {
+        $keys = [string[]]@($Value.Keys); [Array]::Sort($keys, [StringComparer]::Ordinal)
+        $o = [Collections.Specialized.OrderedDictionary]::new()
+        foreach ($k in $keys) { $v = $Value[$k]; $o.Add($k, $(if ($v -is [Collections.IDictionary] -or $v -is [Collections.IList]) { ConvertTo-SortedState $v } else { $v })) }
+        return $o
+    }
+    $l = [object[]]::new($Value.Count)
+    for ($i = 0; $i -lt $l.Length; $i++) { $v = $Value[$i]; $l[$i] = if ($v -is [Collections.IDictionary] -or $v -is [Collections.IList]) { ConvertTo-SortedState $v } else { $v } }
+    return , $l
+}
 function Save-State {
     if ($assertMode) { return $true }   # assert is read-only on the state: it never consumes a wake and never races the watcher's write
     try {
@@ -1076,7 +1089,7 @@ function Save-State {
         if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
         # a replacement would split a hard-linked name off into a file of its own (pass 7 A13): such a state is not written
         if (Test-StateHardLinked) { return $false }
-        $text = [string]($state | ConvertTo-Json -Depth 10)
+        $text = [string](ConvertTo-Json -InputObject (ConvertTo-SortedState $state) -Depth 10)
         # the file already holds exactly this: a pass that changed nothing writes nothing, so it is no change to an assert either (r16, pass 14 A2)
         if ([string]::Equals((Read-StateText), $text, [StringComparison]::Ordinal)) { return $true }
         # one name, owned by the holder of the lock: a save that fails half-way leaves one file, and the next save writes over it and moves it away (r16, pass 13 A8)
