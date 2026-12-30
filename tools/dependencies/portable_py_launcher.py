@@ -9,11 +9,14 @@ It knows one Python. A selector for any other version ends with 103, the code of
 """
 
 import io
+import os
 import re
 import subprocess
 import sys
 import zipfile
 from pathlib import Path
+
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
 def launch(arguments: list[str]) -> int:
@@ -24,8 +27,8 @@ def launch(arguments: list[str]) -> int:
             print(f"py.exe (portable): only {version[1:]} is here, not {arguments[0]}", file=sys.stderr)
             return 103
         arguments = arguments[1:]
-    # close_fds=False hands the three standard handles down unchanged, as the real launcher does.
-    return subprocess.call([sys.executable, *arguments], close_fds=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    # A child without a window gets the three standard streams only when they are named.
+    return subprocess.call([sys.executable, *arguments], stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr, creationflags=_NO_WINDOW)
 
 
 def build() -> None:
