@@ -43,19 +43,43 @@ if ($new.Count -gt 0) {
 # CI-MQ-SELF-HOSTED-RUNNERS-1 r17: on self-hosted runners, fail closed if ANY AVX2
 # capability/parity oracle skips (HQ, alias-map, debayer, rowscale, processed8, AMaZE,
 # or future siblings), matching after ANSI-stripping so escape codes cannot evade it.
+#
+# CI-MQ-SELF-HOSTED-AVX2-ROUTE-SKIP-1: two ways an AVX2 half goes unrun while every test passes.
+# A test can report one route of a parity pair as skipped (route<N>=SKIPPED), and a per-kernel
+# MLVAPP_DISABLE_AVX2_* switch can turn an AVX2 path off and print nothing. This script runs in
+# the step's own process, so it sees the environment the suite inherited. The plain
+# MLVAPP_DISABLE_AVX2 is not listed here: the workflow steps clear it.
 if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
     $rawLines = Get-Content -LiteralPath $SuiteOutput
     $avxSkips = @()
+    $routeSkips = @()
     foreach ($line in $rawLines) {
-        $clean = $line -replace '\x1b\[[0-9;]*m', ''
+        $clean = $line -replace '\x1b\[[0-9;:]*m', ''
         if ($clean -match '\[SKIP\]\s+(\S+)\s+-.*AVX2') {
             $avxSkips += $Matches[1]
         }
+        if ($clean -match 'route\d+=SKIPPED') {
+            $routeSkips += $clean.Trim()
+        }
     }
     $avxSkips = @($avxSkips | Select-Object -Unique)
+    $routeSkips = @($routeSkips | Select-Object -Unique)
+    $avxSwitches = @(Get-ChildItem Env: |
+        Where-Object { $_.Name -like 'MLVAPP_DISABLE_AVX2_*' -and -not [string]::IsNullOrEmpty($_.Value) } |
+        ForEach-Object { $_.Name } | Sort-Object)
     if ($avxSkips.Count -gt 0) {
         Write-Host "  FORBIDDEN AVX2 CAPABILITY SKIPS (self-hosted runner lacks AVX2/FMA or env override set):"
         $avxSkips | ForEach-Object { Write-Host "    ! $_" }
+    }
+    if ($routeSkips.Count -gt 0) {
+        Write-Host "  FORBIDDEN SKIPPED ROUTES (a self-hosted runner must run every route):"
+        $routeSkips | ForEach-Object { Write-Host "    ! $_" }
+    }
+    if ($avxSwitches.Count -gt 0) {
+        Write-Host "  FORBIDDEN AVX2 KILL SWITCHES (set in this environment; unset them on the runner):"
+        $avxSwitches | ForEach-Object { Write-Host "    ! $_" }
+    }
+    if (($avxSkips.Count + $routeSkips.Count + $avxSwitches.Count) -gt 0) {
         exit 1
     }
 }

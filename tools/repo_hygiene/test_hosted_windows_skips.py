@@ -8,6 +8,7 @@ import contextlib
 import importlib.util
 import io
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -76,6 +77,11 @@ NO_PWSH_SKIPS = (
     "the step's sort order is pinned on Windows, where it runs",
     "the venue stage chain stages Windows builds",
 )
+
+
+def _env_without_avx2_kill_switches() -> dict[str, str]:
+    """This process's environment without the per-kernel AVX2 switches, so a gate row sets its own."""
+    return {k: v for k, v in os.environ.items() if not k.upper().startswith("MLVAPP_DISABLE_AVX2_")}
 
 
 class RefusalTests(unittest.TestCase):
@@ -507,7 +513,7 @@ class PytestJobTests(unittest.TestCase):
         script = ROOT / "tools" / "testing" / "check-expected-failures.ps1"
         pwsh = shutil.which("pwsh")
         if not pwsh:
-            self.skipTest("pwsh not available")
+            self.skipTest("needs PowerShell 7")
         cases = (
             ("self-hosted", "[SKIP] DualIsoPipeline.HQ_FullBlendAvx2ByteIdentity - host lacks AVX2+FMA or MLVAPP_DISABLE_AVX2 is set\n", 1, "HQ_FullBlendAvx2ByteIdentity"),
             ("self-hosted", "[SKIP] DualIsoPipeline.PhaseE1_AMaZEEdgeDirectionAvx2ByteIdentity - host lacks AVX2+FMA or MLVAPP_DISABLE_AVX2 is set\n", 1, "PhaseE1_AMaZEEdgeDirectionAvx2ByteIdentity"),
@@ -522,7 +528,7 @@ class PytestJobTests(unittest.TestCase):
                 with self.subTest(case=idx, runner_env=runner_env, expected_name=expected_name):
                     suite = Path(td) / f"suite-{idx}.txt"
                     suite.write_text(suite_text, encoding="utf-8")
-                    env = {**os.environ, "RUNNER_ENVIRONMENT": runner_env}
+                    env = {**_env_without_avx2_kill_switches(), "RUNNER_ENVIRONMENT": runner_env}
                     done = subprocess.run(
                         [pwsh, "-NoProfile", "-File", str(script), "-SuiteOutput", str(suite), "-Manifest", str(manifest)],
                         env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
@@ -530,6 +536,81 @@ class PytestJobTests(unittest.TestCase):
                     self.assertEqual(done.returncode, expected_rc, done.stdout + done.stderr)
                     if expected_name:
                         self.assertIn(expected_name, done.stdout)
+
+    def _run_expected_failures_check(
+        self, suite_text: str, runner_env: str, extra_env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        script = ROOT / "tools" / "testing" / "check-expected-failures.ps1"
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            self.skipTest("needs PowerShell 7")
+        with tempfile.TemporaryDirectory(prefix="avx2-route-gate-") as td:
+            manifest = Path(td) / "expected.txt"
+            manifest.write_text("", encoding="utf-8")
+            suite = Path(td) / "suite.txt"
+            suite.write_text(suite_text, encoding="utf-8")
+            env = {**_env_without_avx2_kill_switches(), "RUNNER_ENVIRONMENT": runner_env, **(extra_env or {})}
+            return subprocess.run(
+                [pwsh, "-NoProfile", "-File", str(script), "-SuiteOutput", str(suite), "-Manifest", str(manifest)],
+                env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+            )
+
+    def test_self_hosted_avx2_skipped_route_and_kill_switch_fail_closed(self) -> None:
+        ran = "[mix-chroma-routes] test=kernel avx2=1 route1=RUN route2=RUN\n"
+        # The line tests/pipeline/test_dual_iso_pipeline.cpp prints when mix-chroma AVX2 alone is off.
+        skipped = "[mix-chroma-routes] test=kernel avx2=0 route1=RUN route2=SKIPPED\n"
+        coloured = "\x1b[36m[mix-chroma-routes]\x1b[0m test=kernel avx2=0 route1=RUN route2=\x1b[33mSKIPPED\x1b[0m\n"
+        colon_coloured = "[mix-chroma-routes] test=kernel avx2=0 route1=RUN route2=\x1b[38:2::255:0:0mSKIPPED\x1b[0m\n"
+        switch = "MLVAPP_DISABLE_AVX2_DUALISO_MIX_CHROMA"
+        # (runner, suite text, extra environment, exit code, text the report must carry)
+        cases = (
+            ("self-hosted", skipped, {}, 1, "route2=SKIPPED"),
+            ("self-hosted", coloured, {}, 1, "route2=SKIPPED"),
+            ("self-hosted", colon_coloured, {}, 1, "route2=SKIPPED"),
+            ("self-hosted", ran, {}, 0, ""),
+            ("self-hosted", ran, {switch: "1"}, 1, switch),
+            ("self-hosted", ran, {"MLVAPP_DISABLE_AVX2_DEBAYER": "1"}, 1, "MLVAPP_DISABLE_AVX2_DEBAYER"),
+            ("self-hosted", ran, {switch: ""}, 0, ""),
+            ("self-hosted", ran, {"MLVAPP_DISABLE_AVX2": "1"}, 0, ""),
+            ("github-hosted", skipped, {}, 0, ""),
+            ("github-hosted", coloured, {}, 0, ""),
+            ("github-hosted", colon_coloured, {}, 0, ""),
+            ("github-hosted", ran, {}, 0, ""),
+            ("github-hosted", ran, {switch: "1"}, 0, ""),
+            ("github-hosted", ran, {switch: ""}, 0, ""),
+        )
+        for idx, (runner_env, suite_text, extra_env, expected_rc, expected_text) in enumerate(cases):
+            with self.subTest(case=idx, runner_env=runner_env, extra_env=extra_env):
+                done = self._run_expected_failures_check(suite_text, runner_env, extra_env)
+                self.assertEqual(done.returncode, expected_rc, done.stdout + done.stderr)
+                if expected_text:
+                    self.assertIn(expected_text, done.stdout)
+
+    def test_self_hosted_skipped_route_report_matches_an_exact_oracle(self) -> None:
+        # Generated route lines, colour codes dropped in anywhere: the report must name exactly the lines
+        # whose plain text carries a skipped route.
+        rng = random.Random(1197)
+        codes = ("\x1b[0m", "\x1b[33m", "\x1b[1;31m", "\x1b[38;5;208m", "\x1b[38:2::255:0:0m")
+        lines, oracle = [], set()
+        for idx in range(200):
+            states = [rng.choice(("RUN", "SKIPPED")) for _ in range(rng.randint(1, 3))]
+            text = f"[mix-chroma-routes] test=case{idx:03d} " + " ".join(
+                f"route{rng.randint(1, 12)}={state}" for state in states
+            )
+            for _ in range(rng.randint(0, 6)):
+                at = rng.randint(0, len(text))
+                # Never split a code that is already in the line.
+                if "\x1b" not in text[max(0, at - 20) : at]:
+                    text = text[:at] + rng.choice(codes) + text[at:]
+            lines.append(text)
+            if "SKIPPED" in states:
+                oracle.add(f"case{idx:03d}")
+        done = self._run_expected_failures_check("\n".join(lines) + "\n", "self-hosted")
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertEqual(set(re.findall(r"test=(case\d{3})", done.stdout)), oracle)
+        ran_only = "\n".join(line for idx, line in enumerate(lines) if f"case{idx:03d}" not in oracle) + "\n"
+        done = self._run_expected_failures_check(ran_only, "self-hosted")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
 
 if __name__ == "__main__":
