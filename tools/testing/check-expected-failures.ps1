@@ -51,35 +51,33 @@ if ($new.Count -gt 0) {
 # the step's own process, so it sees the environment the suite inherited. The plain
 # MLVAPP_DISABLE_AVX2 is not listed here: the workflow steps clear it.
 #
-# r3: only a route record counts, so a path that holds the same text does not. A record begins the line:
-#   [<tag>] test=<name> avx2=<n> route<N>=RUN|SKIPPED ...
-# test_hosted_windows_skips.py pins every writer of it (ROUTE_WRITERS). A line that may be a skipped route
-# but is not a whole record also fails and is printed: one that begins with a [<tag>-routes] tag, or one that
-# holds [<tag>] test= avx2= further along and then a route that did not RUN (the workflow joins stdout and
-# stderr, so a record can follow text that has no line end). A path whose name holds all of that reads the same.
+# r3: only a route record counts, so a path that holds a part of one does not. A record is
+#   [<tag>-routes] test=<name> avx2=<n> route<N>=RUN|SKIPPED ...
+# and test_hosted_windows_skips.py pins every writer of it (ROUTE_WRITERS). Two rules, each prints the line:
+#   1. A line that begins with a [<tag>-routes] tag must be a whole record with AVX2 on and every route RUN.
+#   2. [<tag>] test= avx2= anywhere, then a route field, with AVX2 off or a route that did not RUN. The workflow
+#      joins stdout and stderr, so a record can follow text that has no line end; it can also be cut off.
+# A path that holds the tag, both fields and a route cannot be told from rule 2, so it fails too.
 if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
-    $routeRecord = '^\s*\[[\w.-]+\]\s+test=\S+\s+avx2=\d+(?:\s+route\d+=(?:RUN|SKIPPED))+\s*$'
-    $unclearRoute = '^\s*\[[\w.-]+-routes\]|\[[\w.-]+\]\s+test=\S+\s+avx2=\S*(?:\s+route\d+=RUN\b)*\s+route\d+(?!\d|=RUN\b)'
+    $routeTag = '^\s*\[[\w.-]+-routes\]'
+    $allRoutesRan = $routeTag + '\s+test=\S+\s+avx2=0*[1-9]\d*(?:\s+route\d+=RUN)+\s*$'
+    $avx2Off = '0+(?:(?:\s+r(?:o(?:u(?:te?)?)?)?)?\s*$|\s(?:.*\s)?route\d+(?:=|$))'
+    $routeNotRun = '\d+\s(?:.*\s)?route\d+(?:$|=(?!RUN\b))'
+    $skippedRoute = '\[[\w.-]+\]\s+test=\S+\s+avx2=(?:' + $avx2Off + '|' + $routeNotRun + ')'
     $rawLines = Get-Content -LiteralPath $SuiteOutput
     $avxSkips = @()
     $routeSkips = @()
-    $unclearRoutes = @()
     foreach ($line in $rawLines) {
         $clean = $line -replace '\x1b\[[0-9;:]*m', ''
         if ($clean -match '\[SKIP\]\s+(\S+)\s+-.*AVX2') {
             $avxSkips += $Matches[1]
         }
-        if ($clean -match $routeRecord) {
-            if ($clean -match '\sroute\d+=SKIPPED') {
-                $routeSkips += $clean.Trim()
-            }
-        } elseif ($clean -match $unclearRoute) {
-            $unclearRoutes += $clean.Trim()
+        if (($clean -match $routeTag -and $clean -notmatch $allRoutesRan) -or $clean -match $skippedRoute) {
+            $routeSkips += $clean.Trim()
         }
     }
     $avxSkips = @($avxSkips | Select-Object -Unique)
     $routeSkips = @($routeSkips | Select-Object -Unique)
-    $unclearRoutes = @($unclearRoutes | Select-Object -Unique)
     $avxSwitches = @(Get-ChildItem Env: |
         Where-Object { $_.Name -like 'MLVAPP_DISABLE_AVX2_*' -and -not [string]::IsNullOrEmpty($_.Value) } |
         ForEach-Object { $_.Name } | Sort-Object)
@@ -88,18 +86,14 @@ if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
         $avxSkips | ForEach-Object { Write-Host "    ! $_" }
     }
     if ($routeSkips.Count -gt 0) {
-        Write-Host "  FORBIDDEN SKIPPED ROUTES (a self-hosted runner must run every route):"
+        Write-Host "  FORBIDDEN SKIPPED ROUTES (a self-hosted runner must run every route; an unclear record counts as skipped):"
         $routeSkips | ForEach-Object { Write-Host "    ! $_" }
-    }
-    if ($unclearRoutes.Count -gt 0) {
-        Write-Host "  FORBIDDEN UNCLEAR ROUTE LINES (each may be a skipped route; none is a whole route record):"
-        $unclearRoutes | ForEach-Object { Write-Host "    ! $_" }
     }
     if ($avxSwitches.Count -gt 0) {
         Write-Host "  FORBIDDEN AVX2 KILL SWITCHES (set in this environment; unset them on the runner):"
         $avxSwitches | ForEach-Object { Write-Host "    ! $_" }
     }
-    if (($avxSkips.Count + $routeSkips.Count + $unclearRoutes.Count + $avxSwitches.Count) -gt 0) {
+    if (($avxSkips.Count + $routeSkips.Count + $avxSwitches.Count) -gt 0) {
         exit 1
     }
 }

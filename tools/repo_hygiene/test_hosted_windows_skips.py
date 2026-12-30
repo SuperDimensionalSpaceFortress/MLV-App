@@ -100,12 +100,19 @@ ROUTE_LITERAL = re.compile(r"(?i:\broute(?:\d+|%\w*)\s*(?:[=:]|$)|-routes\])|\bS
 # A state built from pieces: a text that ends with "route", then << n or + n.
 ROUTE_PIECE = re.compile(r"(?i)\broute$")
 JOINS_MORE = re.compile(r"\s*(?:<<|\+)")
-C_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]+)|([0-7]{1,3}))")
+C_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]+)|([0-7]{1,3})|.)", re.S)
+
+
+def plain_letter(escape: re.Match[str]) -> str:
+    """The letter that \\x72 or \\162 stands for; any other escape as it is written."""
+    if escape[1] or escape[2]:
+        return chr((int(escape[1], 16) if escape[1] else int(escape[2], 8)) & 0xFF)
+    return escape[0]
 
 
 def c_string_literals(source: str) -> list[tuple[str, int]]:
     """The string literals of a C or C++ source without comments, neighbours joined as the compiler joins them, each
-    with the place where it ends. A letter written as \\x72 or \\162 is that letter; other escapes stay as written."""
+    with the place where it ends. ``source`` has no line that is carried over to the next one with a backslash."""
     found: list[tuple[str, int]] = []
     end = None
     for token in C_TOKENS.finditer(source):
@@ -115,14 +122,16 @@ def c_string_literals(source: str) -> list[tuple[str, int]]:
             end = token.end() if joined else None
             continue
         if token["raw"] is None:
-            text = C_ESCAPE.sub(lambda code: chr((int(code[1], 16) if code[1] else int(code[2], 8)) & 0xFF), text)
+            text = C_ESCAPE.sub(plain_letter, text)
         end = token.end()
         found.append((found.pop()[0] + text if joined else text, end))
     return found
 
 
 def route_writers(source: str) -> list[str]:
-    """Each literal of ``source`` that writes a route state, once for each place it stands in."""
+    """Each literal of ``source`` that writes a route state, once for each place it stands in. A state whose words
+    come from a macro or are put together at run time from smaller pieces is not seen."""
+    source = re.sub(r"\\\r?\n", "", source)
     return [
         text
         for text, end in c_string_literals(source)
