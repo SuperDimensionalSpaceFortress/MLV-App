@@ -958,6 +958,34 @@ TEST(DualIsoPhaseLaw, Red34AFrameOnWhichProbeAndDetectorDisagreeDoesNotVote)
     ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
 }
 
+// Only even frames were measured, so the law fits a step of one row up and of one row down: frame 15 can show pattern 1 or 3.
+// It shows pattern 0, which is cached. That contradicts both steps, although the law names no single pattern for frame 15.
+TEST(DualIsoPhaseLaw, Red35AFrameThatFitsNoStepOfAnOpenLawEndsTheTrust)
+{
+    Clip clip;
+    for (uint32_t i = 0; i < 16; i += 2) ASSERT_EQ(movingPattern(i), clip.runMoving(i, Light::Decided));
+    ASSERT_EQ(0, movingPattern(14));
+    ASSERT_EQ(0, clip.run(15, 0, Light::Decided));
+    ASSERT_EQ(2, movingPattern(16));  // what both steps say
+    ASSERT_EQ(row(16, 0), row(16, clip.run(16, 0, Light::Undecided)));
+    ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
+}
+
+#ifdef Q_OS_WIN
+// The pixels of frame 17 under a mark that makes the clip name frame 16: the log line claims neither number.
+TEST(DualIsoPhaseLaw, Red36TheLogLineOfAHeldFrameNamesNoFrame)
+{
+    Clip clip;
+    ASSERT_EQ(0, mlvFrameHealthInit(clip.video));
+    struct Health { mlvObject_t * v; ~Health() { mlvFrameHealthFree(v); } } health{clip.video};
+    clip.learnMoving();
+    ScopedEnv log("MLVAPP_LOG_DISO_PHASE", "1");
+    ASSERT_TRUE(stderrOf([&] { (void)clip.runMoving(17, Light::Undecided); }).contains("[DISO_PHASE] frame=17 "));
+    ASSERT_EQ(1, mlvMarkFrameBad(clip.video, 17));
+    ASSERT_TRUE(stderrOf([&] { (void)clip.runMoving(17, Light::Undecided); }).contains("[DISO_PHASE] frame=-1 "));
+}
+#endif
+
 // Frame 17 was decoded and is marked bad before the raw processing asks for its number: the clip then names frame 16, whose
 // pattern is not the one of these pixels. The frame is drawn with the cached pattern, as before the repair.
 TEST(DualIsoPhaseLaw, Red32AFrameMarkedBadAfterItsDecodeTakesNoPrediction)
