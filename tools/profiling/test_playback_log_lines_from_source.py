@@ -500,8 +500,8 @@ class RecordsOfOnePlayAgree(unittest.TestCase):
         # The row takes the stamp of the hand-over itself. No clock is read for it.
         # The kind of that stamp comes from the frame's own swap, which every presentation clears first.
         self.assertRegex(MAIN, r"playback_frame_handoff::microseconds\( m_lastPlaybackPresentEndStageTime \),[^\n]*\n\s*playback_frame_handoff::"
-                               r"isSwapReturn\( m_lastPlaybackPresentEndStageTime, m_lastPresentTailTiming\.swap_return_stage_time \),\n\s*gpuPlaybackReconTexturePresentNoReadbackActive \? "
-                               r"readyFrame\.textureDecodeFailed : readyFrame\.renderFailed[^\n]*\n\s*\} \);")
+                               r"isSwapReturn\( m_lastPlaybackPresentEndStageTime, m_lastPresentTailTiming\.swap_return_stage_time \),\n\s*"
+                               r"readyFrame\.renderFailed[^\n]*\n\s*\} \);")
         present = MAIN[:MAIN.index("double presentHandOffStageTime = 0.0;")]
         self.assertIn("    m_lastPresentTailTiming = GpuPresentTailTiming();", present[present.rindex("\n}\n"):])
 
