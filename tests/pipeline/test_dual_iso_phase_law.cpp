@@ -819,6 +819,33 @@ TEST(DualIsoPhaseLaw, Red28ARepeatedCameraNumberInAnotherPlaceIsNoNewEvidence)
     ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
 }
 
+// Frame 18 is bad, so frame 17 was decoded in its place. Frame 17 is marked bad too before the raw processing asks which frame
+// it holds: the answer is 16 by then, but the pixels are those of 17. A held picture proves nothing about any number.
+TEST(DualIsoPhaseLaw, Red29AHeldFrameDoesNotVote)
+{
+    Clip clip;
+    ASSERT_EQ(0, mlvFrameHealthInit(clip.video));
+    struct Health { mlvObject_t * v; ~Health() { mlvFrameHealthFree(v); } } health{clip.video};
+    clip.learnMoving();
+    ASSERT_EQ(1, mlvMarkFrameBad(clip.video, 18));
+    ASSERT_EQ(1, mlvMarkFrameBad(clip.video, 17));
+    ASSERT_EQ(1, movingPattern(17));
+    ASSERT_EQ(1, clip.run(18, 1, Light::Decided));
+    ASSERT_EQ(row(20, movingPattern(20)), row(20, clip.runMoving(20, Light::Undecided)));
+}
+
+// A clip that can not remember its pairs is asked once and not on every frame: the walk over its index is not repeated.
+TEST(DualIsoPhaseLaw, Red30AClipThatGetsNoLawIsNotAskedAgain)
+{
+    Clip clip;
+    clip.video->video_index[1000].frame_number = 0xFFFFFFFFu;
+    ASSERT_EQ(movingPattern(0), clip.runMoving(0, Light::Decided));
+    clip.video->video_index[1000].frame_number = 1000;  // a second walk would now find nothing wrong
+    clip.learnMoving();
+    ASSERT_EQ(movingPattern(15), clip.runMoving(16, Light::Undecided));
+    ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
+}
+
 // One damaged number in the index makes the clip span four billion frames: it gets no law and behaves as before.
 TEST(DualIsoPhaseLaw, AClipWithADamagedCameraNumberUsesNoLaw)
 {
