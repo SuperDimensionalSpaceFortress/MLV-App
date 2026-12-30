@@ -1252,7 +1252,7 @@ TEST(LookAssistDynamicPipeline, ParallelDualIsoCurveMatchesSingleConfiguredHandl
 
 // Adversary A2 on b718561c (LOOK-ASSIST-APPLY-79S-ON-MASTER-1): the system gives a thread to some of the workers only, or to none. The
 // one that asked does the work of the others, so the curve and the counts are the same, and no started thread is left behind.
-TEST(LookAssistDynamicPipeline, AWorkerWithoutAThreadIsDoneByTheOneThatAsked)
+TEST(LookAssistDynamicPipeline, WorkersWithoutAThreadAreDoneByTheOneThatAsked)
 {
     DynamicLookAssistSampler::Job job;
     job.clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/large_dual_iso.mlv"));
