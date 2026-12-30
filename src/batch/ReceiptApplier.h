@@ -89,10 +89,13 @@ public:
     /* rawLevels (RAW-LEVELS-AUTO-DETECT-1): when given, the RAW levels are validated and fixed into the receipt by
      * rawlevels::resolveReceiptRawLevels right after the dual-ISO sanitizer (as setSliders does) and logged as
      * "[BATCH] RAW_LEVELS ..."; nullptr = no validation. */
+    enum class DualIsoSelection { ImportedReceipt, LiveControls };
+    static bool hasLiveDualIsoCalibration(ReceiptSettings &receipt);
     static void applyToMlv(ReceiptSettings *receipt,
                             mlvObject_t *mlvObject,
                             processingObject_t *processingObject,
                             const rawlevels::Policy *rawLevels = nullptr,
+                            DualIsoSelection selection = DualIsoSelection::ImportedReceipt,
                             const std::function<bool()> &expired = {});
 
     /* Canonical raw black/white level application from receipt to mlvObject + llrawproc + processingObject
@@ -130,6 +133,7 @@ public:
         QString scene, wbSource, wbDecision, warning;
         int baseTemperature = 6000, baseTint = 0;
         bool processed = false, wbValid = false, autoChroma = false, fallback = false;
+        bool dependsOnDynamic = false;   // LookAssistPreset::dependsOnDynamic of the grade
         // Valid only for a fresh, fully measured dynamic cut. Saved keys are not measurements.
         int measuredFirst = -1, measuredLast = -1, measuredAnchor = -1;
     };
@@ -169,6 +173,8 @@ public:
     // Probe only private processing clones. The caller supplies a copy of the restored receipt.
     // Empty means no loaded, validated external calibration could be proven.
     static QByteArray loadedDarkFrameDigest(mlvObject_t *video, bool loadIfNeeded = false);
+    // The same for a caller that holds the lock of the RAW state. It loads nothing.
+    static QByteArray lockedDarkFrameDigest(const mlvObject_t *video);
     static bool snapshotLiveDarkFrame(ReceiptSettings &copy, mlvObject_t *video, const QString &path);
     static bool matchesDarkFrame(ReceiptSettings &receipt, mlvObject_t *video);
     static bool recoverLookAssistFloor(
@@ -278,10 +284,17 @@ public:
         int lastTint = 0;
     };
 
+    // Shared anchor settings for the exposure and white-balance sampling pass.
+    static mlv_processed_thumbnail_settings_t dynamicLookAssistMeterSettings(
+        const lookassist::LookAssistKeyframe &anchorKeyframe );
+
     /* Samples a clip across [cutIn0, cutOut0] using one cache-free processed thumbnail per sample
      * frame (read-only on llrawproc), estimating highlight-protected exposure deltas and neutral-patch /
      * balance WB updates, then builds a smooth anti-pump keyframe curve via buildLookAssistKeyframeCurve.
-     * Safe to run on a background worker thread with a private mlvObject_t / processingObject_t. */
+     * Safe to run on a background worker thread with a private mlvObject_t / processingObject_t.
+     * workersStarted reports the actual sampling team size (one for the serial path,
+     * zero before dispatch). workersSampled counts those returning at least one
+     * valid metered sample, excluding the anchor copied without a render. */
     static bool sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                              const processingObject_t *baseProcessing,
                                              int cutIn0,
@@ -295,7 +308,10 @@ public:
                                              const std::function<bool()> &isCancelled = nullptr,
                                              const std::function<void(int completed, int total)> &progressCallback = nullptr,
                                              const std::vector<mlvObject_t *> &parallelMlvObjects = {},
-                                             bool *allSamplesMeasured = nullptr);
+                                             int *workersStarted = nullptr,
+                                             int *workersSampled = nullptr,
+                                             bool *allSamplesMeasured = nullptr,
+                                             ReceiptSettings *requestedReceipt = nullptr);
 
     /* Evaluates curve at frameIndex and pushes exposure + white balance to processingObject only when
      * the quantized (exposure, temperature, tint) triple changed relative to *state. Returns true iff

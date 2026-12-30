@@ -246,7 +246,8 @@ public:
     void setDebayer( uint8_t algorithm )      {m_debayer = algorithm;}
     void setMark( uint8_t mark )              {m_mark = mark;}
     void setExportSnapshot( bool on )         {m_isExportSnapshot = on;}
-    void setLookAssistGradeLanded( bool landed ){m_lookAssistGradeLanded = landed;}
+    void setLookAssistGradeLanded( bool landed ){m_lookAssistGradeLanded = landed; if( landed ) m_lookAssistRegradePending = false;}
+    void setLookAssistRegradePending( bool on ){m_lookAssistRegradePending = on;}
 
     bool wasNeverLoaded( void ){return m_neverLoaded;}
 
@@ -386,6 +387,7 @@ public:
     uint8_t mark( void ){return m_mark;}
     bool isExportSnapshot( void ) const {return m_isExportSnapshot;}
     bool lookAssistGradeLanded( void ) const {return m_lookAssistGradeLanded;}
+    bool lookAssistRegradePending( void ) const {return m_lookAssistRegradePending;}
 
 private:
     bool m_neverLoaded;
@@ -528,6 +530,7 @@ private:
     uint8_t m_mark;
     bool m_isExportSnapshot;
     bool m_lookAssistGradeLanded;
+    bool m_lookAssistRegradePending = false;   // a click asked for a grade that has not landed; never saved
 };
 
 #endif // RECEIPTSETTINGS_H
