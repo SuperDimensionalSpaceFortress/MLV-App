@@ -55,7 +55,7 @@ if ($new.Count -gt 0) {
 #   [<tag>-routes] test=<name> avx2=<n> route<N>=RUN|SKIPPED ...
 # and test_hosted_windows_skips.py pins every writer of it (ROUTE_WRITERS). Two rules, each prints the line:
 #   1. A line that begins with a [<tag>-routes] tag must be a whole record with AVX2 on and every route RUN.
-#   2. [<tag>] test= avx2= anywhere, then a route field, with AVX2 off or a route that did not RUN. The workflow
+#   2. [<tag>-routes] test= avx2= anywhere, then a route field, with AVX2 off or a route that did not RUN. The workflow
 #      joins stdout and stderr, so a record can follow text that has no line end; it can also be cut off.
 #      Only RUN itself is RUN. A slash ends a folder name: it is no state, and no route field is looked for behind it.
 # A path that holds the tag, both fields and a route field cannot be told from rule 2, so it fails too, also when
@@ -65,7 +65,7 @@ if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
     $allRoutesRan = $routeTag + '\s+test=\S+\s+avx2=0*[1-9]\d*(?:\s+route\d+=(?-i:RUN))+\s*$'
     $avx2Off = '0+(?:(?:\s+r(?:o(?:u(?:te?)?)?)?)?\s*$|\s(?:[^\\/]*\s)?route\d+(?:\s*$|=(?![\\/])))'
     $routeNotRun = '\d+\s(?:[^\\/]*\s)?route\d+(?:\s*$|=(?![\\/]|(?-i:RUN)(?:\s|$)))'
-    $skippedRoute = '\[[\w.-]+\]\s+test=\S+\s+avx2=(?:' + $avx2Off + '|' + $routeNotRun + ')'
+    $skippedRoute = '\[[\w.-]+-routes\]\s+test=\S+\s+avx2=(?:' + $avx2Off + '|' + $routeNotRun + ')'
     $rawLines = Get-Content -LiteralPath $SuiteOutput
     $avxSkips = @()
     $routeSkips = @()
