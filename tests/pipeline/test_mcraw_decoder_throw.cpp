@@ -126,7 +126,7 @@ void throwWhenItsTurnComes()
     if( t_rendersLeft > 0 && --t_rendersLeft == 0 ) throw std::runtime_error( "a render that throws" );
 }
 
-constexpr uint16_t kPixel = 1000;   // of every synthetic frame
+constexpr uint16_t kPixel = 1000;   // of every synthetic frame that does not ask for another one
 
 void appendLe( QByteArray *to, quint64 value, int bytes )
 {
@@ -147,12 +147,12 @@ void appendFlatBlock( QByteArray *to, uint16_t reference )
     to->append( static_cast<char>( reference & 0xFF ) );
 }
 
-QByteArray flatFrame( int compression, int width, int height )
+QByteArray flatFrame( int compression, int width, int height, uint16_t pixel = kPixel )
 {
     QByteArray frame;
     if( compression == MOTIONCAM_COMPRESSION_TYPE_LEGACY )
     {
-        for( int block = 0; block < width / 16 * height; ++block ) appendFlatBlock( &frame, kPixel );
+        for( int block = 0; block < width / 16 * height; ++block ) appendFlatBlock( &frame, pixel );
         frame.append( QByteArray( 16, '\0' ) );   // the decoder stops before the last bytes, and no table of offsets follows
         return frame;
     }
@@ -163,7 +163,7 @@ QByteArray flatFrame( int compression, int width, int height )
     for( int i = 0; i < blocks; i += 64 )
     {
         appendFlatBlock( &bits, 0 );
-        appendFlatBlock( &references, kPixel );
+        appendFlatBlock( &references, pixel );
     }
     appendLe( &frame, width, 4 );
     appendLe( &frame, height, 4 );
@@ -181,12 +181,12 @@ struct McrawClip
     processingObject_t *processing = nullptr;
     size_t pixels = 0;
 
-    McrawClip( int compression, int width, int height, int frames = 2 )
+    McrawClip( int compression, int width, int height, int frames = 2, uint16_t pixel = kPixel )
     {
         mlvSetPlaybackAggressivePreviewMode( 0 );
         processingSetPlaybackPreviewMode( 0 );
         path = folder.filePath( QStringLiteral( "flat.mcraw" ) );
-        if( !folder.isValid() || !writeFile( path, compression, width, height, frames ) ) return;
+        if( !folder.isValid() || !writeFile( path, compression, width, height, frames, pixel ) ) return;
         QByteArray name = path.toLocal8Bit();
         int error = MLV_ERR_NONE;
         char message[256] = {};
@@ -213,7 +213,7 @@ struct McrawClip
     }
 
 private:
-    static bool writeFile( const QString &path, int compression, int width, int height, int frames )
+    static bool writeFile( const QString &path, int compression, int width, int height, int frames, uint16_t pixel )
     {
         QByteArray data( MCRAW_CONTAINER_ID, 7 );
         data.append( static_cast<char>( MCRAW_CONTAINER_VERSION ) );
@@ -225,7 +225,7 @@ private:
         for( qint64 &offset : offsets )
         {
             offset = data.size();
-            appendItem( &data, BUFFER, flatFrame( compression, width, height ) );
+            appendItem( &data, BUFFER, flatFrame( compression, width, height, pixel ) );
             appendItem( &data, METADATA, about );
         }
         const qint64 table = data.size();
@@ -655,6 +655,13 @@ namespace
 
 enum Light { Night, Daylight, DaylightWithoutASurface };
 
+// The level of the frames and the balance that they are shown at. The first one is black in the picture.
+struct Look
+{
+    uint16_t pixel = kPixel;
+    int kelvin = 6000;
+};
+
 struct BatchRun
 {
     int answer = Escaped;
@@ -665,7 +672,7 @@ struct BatchRun
 
 // One batch analysis of a flat clip, in whose n-th render the decoder throws. A clip that records daylight and has no surface that the
 // white balance can trust is analysed a second time, in master's pass, from inside of the first one.
-BatchRun analyseWithAThrowIn( int n, Light light, McrawClip &other )
+BatchRun analyseWithAThrowIn( int n, Light light, const Look &look, McrawClip &other )
 {
     struct RefineOff
     {
@@ -674,11 +681,13 @@ BatchRun analyseWithAThrowIn( int n, Light light, McrawClip &other )
         ~RefineOff() { if( off ) qunsetenv( "MLVAPP_LOOK_ASSIST_REFINE_DAYLIGHT" ); }
     } const refine( light == DaylightWithoutASurface );
     BatchRun run;
-    McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 128, 64, 9 );
+    McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 128, 64, 9, look.pixel );
     ASSERT_EQ( size_t( 128 * 64 ), clip.pixels );
     if( light != Night ) clip.video->LENS.aperture = 800;   // f/8 with ISO 100 and 1/100 s
     ReceiptSettings receipt;
     receipt.setLookAssistEnabled( true );
+    receipt.setTemperature( look.kelvin );
+    processingSetWhiteBalance( clip.processing, look.kelvin, 0.0 );
     QFile log( clip.folder.filePath( QStringLiteral( "look_assist.log" ) ) );
     BatchLogger::init( log.fileName() );
     {
@@ -695,6 +704,27 @@ BatchRun analyseWithAThrowIn( int n, Light light, McrawClip &other )
 
 constexpr int kMoreRendersThanAnyAnalysis = 400;
 
+// A flat clip that the analysis takes for daylight, and in which it finds no surface to balance on: dark in the raw thumbnail, lit in the
+// picture, and with a cast. Which level and which balance that is depends on the colour of the render, so it is looked for.
+Look daylightWithoutASurface( McrawClip &other )
+{
+    for( const int kelvin : { 6000, 2500, 10000 } )
+    {
+        for( const int pixel : { 2400, 2800, 3200, 3600, 4000 } )
+        {
+            const Look look{ static_cast<uint16_t>( pixel ), kelvin };
+            const BatchRun healthy = analyseWithAThrowIn( kMoreRendersThanAnyAnalysis, DaylightWithoutASurface, look, other );
+            if( healthy.answer == Picture && healthy.log.contains( "daylight_fallback_to_master" ) )
+            {
+                std::printf( "[throw] daylight pixel=%d kelvin=%d\n", pixel, kelvin );
+                return look;
+            }
+            std::printf( "[throw] no fallback pixel=%d kelvin=%d:\n%s\n", pixel, kelvin, healthy.log.constData() );
+        }
+    }
+    minitest::fail( __FILE__, __LINE__, "daylightWithoutASurface", "no clip of these is analysed again in master's pass" );
+}
+
 } // namespace
 
 // The analysis asks before each render whether it goes on, for its time budget. After a throw of the decoder it does not, whichever
@@ -703,15 +733,18 @@ TEST(McrawDecoderThrow, ABatchAnalysisStartsNoRenderAfterAThrow)
 {
     McrawClip other( MOTIONCAM_COMPRESSION_TYPE, 128, 64 );
     ASSERT_EQ( size_t( 128 * 64 ), other.pixels );
+    const Look daylight = daylightWithoutASurface( other );
     for( const Light light : { Night, Daylight, DaylightWithoutASurface } )
     {
         int renders = 0;
         for( int n = 1; n < kMoreRendersThanAnyAnalysis; ++n )
         {
-            const BatchRun run = analyseWithAThrowIn( n, light, other );
+            const BatchRun run = analyseWithAThrowIn( n, light, light == Night ? Look{} : daylight, other );
             if( !run.thrown )
             {
                 ASSERT_EQ( int( Picture ), run.answer );   // control: more renders than there are, so nothing threw
+                const bool daylit = run.log.contains( "daylight_gate=pass" ) || run.log.contains( "daylight_fallback_to_master" );
+                ASSERT_EQ( light != Night, daylit );
                 break;
             }
             ++renders;
@@ -728,15 +761,15 @@ TEST(McrawDecoderThrow, ABatchAnalysisThatThrewWritesNoAppliedLineFromMastersPas
 {
     McrawClip other( MOTIONCAM_COMPRESSION_TYPE, 128, 64 );
     ASSERT_EQ( size_t( 128 * 64 ), other.pixels );
-    const BatchRun healthy = analyseWithAThrowIn( kMoreRendersThanAnyAnalysis, DaylightWithoutASurface, other );
-    ASSERT_FALSE( healthy.thrown );
-    if( !healthy.log.contains( "daylight_fallback_to_master" ) ) std::printf( "[throw] healthy log:\n%s\n", healthy.log.constData() );
+    const Look daylight = daylightWithoutASurface( other );
+    const BatchRun healthy = analyseWithAThrowIn( kMoreRendersThanAnyAnalysis, DaylightWithoutASurface, daylight, other );
+    ASSERT_FALSE( healthy.thrown );   // control: the pass runs and writes its line
     ASSERT_TRUE( healthy.log.contains( "daylight_fallback_to_master" ) );
     ASSERT_TRUE( healthy.log.contains( "LOOK_ASSIST applied" ) && healthy.log.contains( "masterScenePass=true" ) );
     int renders = 0, applied = 0;
     for( int n = 1; n < kMoreRendersThanAnyAnalysis; ++n )
     {
-        const BatchRun run = analyseWithAThrowIn( n, DaylightWithoutASurface, other );
+        const BatchRun run = analyseWithAThrowIn( n, DaylightWithoutASurface, daylight, other );
         if( !run.thrown ) break;
         ++renders;
         applied += run.log.contains( "LOOK_ASSIST applied" );
