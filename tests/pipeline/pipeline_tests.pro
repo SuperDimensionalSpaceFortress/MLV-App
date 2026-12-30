@@ -278,7 +278,9 @@ win32{
         -Wl,--wrap=get_area_average_downscale_thumnail_with_processing \
         -Wl,--wrap=get_area_average_downscale_thumnail_with_processing_cachefree \
         -Wl,--wrap=prepare_area_average_downscale_thumnail_source_cachefree \
-        -Wl,--wrap=render_area_average_downscale_thumnail_from_prepared_rgb16
+        -Wl,--wrap=render_area_average_downscale_thumnail_from_prepared_rgb16 \
+        -Wl,--wrap=get_area_average_downscale_thumnail -Wl,--wrap=get_area_average_downscale_raw_thumnail \
+        -Wl,--wrap=get_fast_subsampled_raw_thumbnail -Wl,--wrap=findMlvWhiteBalanceAtAnalysisLevels
     WINDOWS_TEST_RUNTIME_DEPLOY = $$relative_path($$REPO_ROOT/tools/testing/deploy-windows-test-runtime.ps1, $$OUT_PWD)
     QMAKE_POST_LINK += powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $$WINDOWS_TEST_RUNTIME_DEPLOY -TargetDir release -QtBinDir $$[QT_INSTALL_BINS] $$escape_expand(\n\t)
 }

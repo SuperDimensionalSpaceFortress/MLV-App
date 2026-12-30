@@ -10,7 +10,8 @@
 // JPEG 2000 export makes no frame of a buffer that was never written.
 //
 // The seams are in this program only: pipeline_tests.pro links with --wrap for operator new, for the two functions that make and free a
-// copy, and for the four that render a thumbnail. Without a row that arms them, each passes its call on.
+// copy, for the seven that render a thumbnail, and for the solve of the white balance. Without a row that arms them, each passes its
+// call on.
 #include "../common/minitest.h"
 
 #include <QtGlobal>
@@ -19,6 +20,7 @@
 
 #include "../../platform/qt/LookAssistAnalysisPump.h"
 #include "../../platform/qt/SessionThumbnailLookAssistWorker.h"
+#include "../../src/batch/BatchLogger.h"
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/ReceiptApplier.h"
 #include "../../src/mlv/mcraw/mcraw.h"
@@ -43,6 +45,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -61,6 +64,10 @@ extern "C" int __real_prepare_area_average_downscale_thumnail_source_cachefree(
 extern "C" int __real_render_area_average_downscale_thumnail_from_prepared_rgb16(
     int, int, int, int, int, processingObject_t *, const processingObject_t *, const mlv_processed_thumbnail_settings_t *,
     const uint16_t *, unsigned char * );
+extern "C" int __real_get_area_average_downscale_thumnail( mlvObject_t *, int, int, int, unsigned char * );
+extern "C" void __real_get_area_average_downscale_raw_thumnail( mlvObject_t *, int, int, unsigned char * );
+extern "C" void __real_get_fast_subsampled_raw_thumbnail( mlvObject_t *, int, int, unsigned char * );
+extern "C" int __real_findMlvWhiteBalanceAtAnalysisLevels( mlvObject_t *, uint64_t, int, int, int *, int *, int );
 
 namespace
 {
@@ -276,6 +283,45 @@ bool waitUntil( const std::atomic<bool> &flag )
     return true;
 }
 
+std::atomic<int> g_rendersToTheThrow{ 0 };     // counted down by each render, on any thread; 0 = none is left to throw in
+std::atomic<McrawClip *> g_otherClip{ nullptr };
+std::atomic<bool> g_decoderThrew{ false };
+std::atomic<int> g_rendersAfterTheThrow{ 0 };
+
+// While it lives, the decoder throws in the n-th render or solve of a measurement, and that render has its picture all the same, as from a
+// second decode. The throw is a real one on the thread of the render: a read of another clip, whose decoder finds no memory.
+struct ThrowInRender
+{
+    ThrowInRender( McrawClip &other, int n )
+    {
+        g_otherClip = &other;
+        g_decoderThrew = false;
+        g_rendersAfterTheThrow = 0;
+        g_rendersToTheThrow = n;
+    }
+    ~ThrowInRender()
+    {
+        g_rendersToTheThrow = 0;
+        g_decoderThrew = false;
+    }
+    bool thrown() const { return g_decoderThrew.load(); }
+    int rendersAfterIt() const { return g_rendersAfterTheThrow.load(); }
+};
+
+// One in the wrap of each call that reads a frame: it counts a start after the throw, and throws at the end of the call whose turn it is.
+struct MeasuredRender
+{
+    MeasuredRender() { if( g_decoderThrew.load() ) ++g_rendersAfterTheThrow; }
+    ~MeasuredRender()
+    {
+        if( g_rendersToTheThrow.load() <= 0 || --g_rendersToTheThrow != 0 ) return;
+        McrawClip &other = *g_otherClip.load();
+        std::vector<uint16_t> picture( other.pixels );
+        const FailingAllocation fails( 1 );
+        g_decoderThrew = readFrame( getMlvRawFrameUint16Uncached, other, &picture ) == NoPicture && fails.thrown();
+    }
+};
+
 } // namespace
 
 extern "C" void *__wrap__Znwy( unsigned long long size )
@@ -308,6 +354,7 @@ extern "C" int __wrap_get_area_average_downscale_thumnail_with_processing(
     const mlv_processed_thumbnail_settings_t *settings, unsigned char *out )
 {
     throwWhenItsTurnComes();
+    const MeasuredRender measured;
     return __real_get_area_average_downscale_thumnail_with_processing( video, frame, scale, cores, processing, settings, out );
 }
 
@@ -316,6 +363,7 @@ extern "C" int __wrap_get_area_average_downscale_thumnail_with_processing_cachef
     const mlv_processed_thumbnail_settings_t *settings, unsigned char *out )
 {
     throwWhenItsTurnComes();
+    const MeasuredRender measured;
     ++g_cachefreeRenders;
     const int lost = g_frameWithoutMemory.load();
     if( frame != lost && !( lost == kEveryFrameButTheFirst && frame > 0 ) )
@@ -332,6 +380,7 @@ extern "C" int __wrap_prepare_area_average_downscale_thumnail_source_cachefree(
     const mlv_processed_thumbnail_settings_t *settings, uint16_t *out )
 {
     throwWhenItsTurnComes();
+    const MeasuredRender measured;
     return __real_prepare_area_average_downscale_thumnail_source_cachefree( video, frame, scale, cores, processing, settings, out );
 }
 
@@ -342,6 +391,30 @@ extern "C" int __wrap_render_area_average_downscale_thumnail_from_prepared_rgb16
     throwWhenItsTurnComes();
     return __real_render_area_average_downscale_thumnail_from_prepared_rgb16(
         frame, width, height, scale, cores, processing, levels, settings, prepared, out );
+}
+
+extern "C" int __wrap_get_area_average_downscale_thumnail( mlvObject_t *video, int frame, int scale, int cores, unsigned char *out )
+{
+    const MeasuredRender measured;
+    return __real_get_area_average_downscale_thumnail( video, frame, scale, cores, out );
+}
+
+extern "C" void __wrap_get_area_average_downscale_raw_thumnail( mlvObject_t *video, int frame, int scale, unsigned char *out )
+{
+    const MeasuredRender measured;
+    __real_get_area_average_downscale_raw_thumnail( video, frame, scale, out );
+}
+
+extern "C" void __wrap_get_fast_subsampled_raw_thumbnail( mlvObject_t *video, int frame, int scale, unsigned char *out )
+{
+    const MeasuredRender measured;
+    __real_get_fast_subsampled_raw_thumbnail( video, frame, scale, out );
+}
+
+extern "C" int __wrap_findMlvWhiteBalanceAtAnalysisLevels( mlvObject_t *video, uint64_t frame, int x, int y, int *kelvin, int *tint, int mode )
+{
+    const MeasuredRender measured;
+    return __real_findMlvWhiteBalanceAtAnalysisLevels( video, frame, x, y, kelvin, tint, mode );
 }
 
 // Every allocation of both decoders fails once. The frame is not bad after that, and the next read shows it.
@@ -575,6 +648,146 @@ TEST(McrawDecoderThrow, ABatchClipInWhoseAnalysisTheDecoderThrewOnceGetsNoGrade)
         ASSERT_EQ( before.temperature(), receipt.temperature() );
         ASSERT_EQ( before.rawWhite(), receipt.rawWhite() );
     }
+}
+
+namespace
+{
+
+enum Light { Night, Daylight, DaylightWithoutASurface };
+
+struct BatchRun
+{
+    int answer = Escaped;
+    bool thrown = false;
+    int rendersAfterIt = 0;
+    QByteArray log;
+};
+
+// One batch analysis of a flat clip, in whose n-th render the decoder throws. A clip that records daylight and has no surface that the
+// white balance can trust is analysed a second time, in master's pass, from inside of the first one.
+BatchRun analyseWithAThrowIn( int n, Light light, McrawClip &other )
+{
+    struct RefineOff
+    {
+        const bool off;
+        explicit RefineOff( bool set ) : off( set ) { if( off ) qputenv( "MLVAPP_LOOK_ASSIST_REFINE_DAYLIGHT", "0" ); }
+        ~RefineOff() { if( off ) qunsetenv( "MLVAPP_LOOK_ASSIST_REFINE_DAYLIGHT" ); }
+    } const refine( light == DaylightWithoutASurface );
+    BatchRun run;
+    McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 128, 64, 9 );
+    ASSERT_EQ( size_t( 128 * 64 ), clip.pixels );
+    if( light != Night ) clip.video->LENS.aperture = 800;   // f/8 with ISO 100 and 1/100 s
+    ReceiptSettings receipt;
+    receipt.setLookAssistEnabled( true );
+    QFile log( clip.folder.filePath( QStringLiteral( "look_assist.log" ) ) );
+    BatchLogger::init( log.fileName() );
+    {
+        const ThrowInRender decoder( other, n );
+        try { run.answer = ReceiptApplier::applyHeadlessLookAssist( &receipt, clip.video, clip.processing, 0 ) ? Picture : NoPicture; }
+        catch( const std::exception & ) {}
+        run.thrown = decoder.thrown();
+        run.rendersAfterIt = decoder.rendersAfterIt();
+    }
+    BatchLogger::shutdown();
+    if( log.open( QIODevice::ReadOnly ) ) run.log = log.readAll();
+    return run;
+}
+
+constexpr int kMoreRendersThanAnyAnalysis = 400;
+
+} // namespace
+
+// The analysis asks before each render whether it goes on, for its time budget. After a throw of the decoder it does not, whichever
+// render that was in: its answer is thrown away at the end.
+TEST(McrawDecoderThrow, ABatchAnalysisStartsNoRenderAfterAThrow)
+{
+    McrawClip other( MOTIONCAM_COMPRESSION_TYPE, 128, 64 );
+    ASSERT_EQ( size_t( 128 * 64 ), other.pixels );
+    for( const Light light : { Night, Daylight, DaylightWithoutASurface } )
+    {
+        int renders = 0;
+        for( int n = 1; n < kMoreRendersThanAnyAnalysis; ++n )
+        {
+            const BatchRun run = analyseWithAThrowIn( n, light, other );
+            if( !run.thrown )
+            {
+                ASSERT_EQ( int( Picture ), run.answer );   // control: more renders than there are, so nothing threw
+                break;
+            }
+            ++renders;
+            ASSERT_EQ( int( Escaped ), run.answer );
+            if( run.rendersAfterIt != 0 ) std::printf( "[throw] light=%d render=%d after=%d\n", int( light ), n, run.rendersAfterIt );
+            ASSERT_EQ( 0, run.rendersAfterIt );
+        }
+        ASSERT_TRUE( renders >= 5 && renders < kMoreRendersThanAnyAnalysis - 1 );
+    }
+}
+
+// The pass inside of the first one knew nothing of a throw before it, so it ran to its end and said that a grade was applied.
+TEST(McrawDecoderThrow, ABatchAnalysisThatThrewWritesNoAppliedLineFromMastersPass)
+{
+    McrawClip other( MOTIONCAM_COMPRESSION_TYPE, 128, 64 );
+    ASSERT_EQ( size_t( 128 * 64 ), other.pixels );
+    const BatchRun healthy = analyseWithAThrowIn( kMoreRendersThanAnyAnalysis, DaylightWithoutASurface, other );
+    ASSERT_FALSE( healthy.thrown );
+    if( !healthy.log.contains( "daylight_fallback_to_master" ) ) std::printf( "[throw] healthy log:\n%s\n", healthy.log.constData() );
+    ASSERT_TRUE( healthy.log.contains( "daylight_fallback_to_master" ) );
+    ASSERT_TRUE( healthy.log.contains( "LOOK_ASSIST applied" ) && healthy.log.contains( "masterScenePass=true" ) );
+    int renders = 0, applied = 0;
+    for( int n = 1; n < kMoreRendersThanAnyAnalysis; ++n )
+    {
+        const BatchRun run = analyseWithAThrowIn( n, DaylightWithoutASurface, other );
+        if( !run.thrown ) break;
+        ++renders;
+        applied += run.log.contains( "LOOK_ASSIST applied" );
+    }
+    ASSERT_TRUE( renders >= 5 );
+    ASSERT_EQ( 0, applied );
+}
+
+// The same for the job of a thumbnail, whose cancel question every render asks.
+TEST(McrawDecoderThrow, AThumbnailJobStartsNoRenderAfterAThrow)
+{
+    McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 128, 64, 9 );
+    McrawClip other( MOTIONCAM_COMPRESSION_TYPE, 128, 64 );
+    ASSERT_EQ( size_t( 128 * 64 ), clip.pixels );
+    ASSERT_EQ( size_t( 128 * 64 ), other.pixels );
+    int renders = 0;
+    for( int n = 1; n < kMoreRendersThanAnyAnalysis; ++n )
+    {
+        const ThrowInRender decoder( other, n );
+        QObject receiver;
+        int delivered = 0;
+        const auto held = std::make_shared<int>( 0 );   // a job holds a copy of the callback until it is over
+        SessionThumbnailLookAssistWorker worker;
+        worker.setCallback( &receiver, [&delivered, held]( const SessionThumbnailLookAssistWorker::Result & ) { ++delivered; } );
+        const long idle = held.use_count();
+        SessionThumbnailLookAssistWorker::Job job;
+        job.clipPtrKey = 1;
+        job.clipPath = clip.path;
+        job.initialReceipt.setLookAssistEnabled( true );
+        worker.enqueue( job );
+        const auto late = after( std::chrono::seconds( 60 ) );
+        bool over = false;
+        while( !over && !late() )
+        {
+            QCoreApplication::processEvents();
+            over = ( decoder.thrown() || delivered ) && held.use_count() == idle;
+            if( !over ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+        }
+        worker.shutdown();
+        ASSERT_TRUE( over );
+        if( !decoder.thrown() )
+        {
+            ASSERT_EQ( 1, delivered );   // control: more renders than there are, so nothing threw
+            break;
+        }
+        ++renders;
+        ASSERT_EQ( 0, delivered );
+        if( decoder.rendersAfterIt() != 0 ) std::printf( "[throw] thumbnail render=%d after=%d\n", n, decoder.rendersAfterIt() );
+        ASSERT_EQ( 0, decoder.rendersAfterIt() );
+    }
+    ASSERT_TRUE( renders >= 5 && renders < kMoreRendersThanAnyAnalysis - 1 );
 }
 
 // The thumbnail of an imported clip, through its own queue and threads: no result comes back for a clip without a measurement.
@@ -840,6 +1053,9 @@ TEST(McrawDecoderThrow, AReaderThatWaitsForTheFrameDecodesItItself) { SKIP_TEST(
 TEST(McrawDecoderThrow, AMeterThatLosesASampleToTheDecoderFails) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, ABatchClipWhoseMeterLostASampleGetsNoGrade) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, ABatchClipInWhoseAnalysisTheDecoderThrewOnceGetsNoGrade) { SKIP_TEST("the seams are in the Windows build only"); }
+TEST(McrawDecoderThrow, ABatchAnalysisStartsNoRenderAfterAThrow) { SKIP_TEST("the seams are in the Windows build only"); }
+TEST(McrawDecoderThrow, ABatchAnalysisThatThrewWritesNoAppliedLineFromMastersPass) { SKIP_TEST("the seams are in the Windows build only"); }
+TEST(McrawDecoderThrow, AThumbnailJobStartsNoRenderAfterAThrow) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, AThumbnailWhoseMeterLostASampleIsNotDelivered) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, ACallOfTheWindowFailsWhenItsPictureIsBlackAfterAThrow) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, TheMovingLookStopsAtAFrameThatTheDecoderThrewOn) { SKIP_TEST("the seams are in the Windows build only"); }

@@ -198,6 +198,28 @@ TEST(ThumbnailLookAssist, AJobInWhichTheDecoderThrewHasNoResult)
     ASSERT_TRUE((delivered == std::vector<int>{2, 3}));
 }
 
+// The job asks this before each of its renders, so it ends at the next one.
+TEST(ThumbnailLookAssist, TheCancelQuestionOfAJobIsTrueAfterAThrowOfTheDecoder)
+{
+    QSemaphore asked;
+    std::atomic<int> before{-1}, after{-1};
+    Pool pool;
+    pool.runJob = [&](const Pool::Job &, const std::function<bool()> &cancel)
+    {
+        before = cancel();
+        stubDecoderThrew();
+        after = cancel();
+        asked.release();
+        return Pool::Result{};
+    };
+    pool.enqueue(job(1));
+    const bool ran = asked.tryAcquire(1, 5000);
+    pool.shutdown();
+    ASSERT_TRUE(ran);
+    ASSERT_EQ(0, before.load());
+    ASSERT_EQ(1, after.load());
+}
+
 // A job that a pause ends goes back to the front of the queue. One that threw does not, whatever the pause says.
 TEST(ThumbnailLookAssist, AJobThatThrowsDuringAPauseIsNotRunAgainAfterIt)
 {
