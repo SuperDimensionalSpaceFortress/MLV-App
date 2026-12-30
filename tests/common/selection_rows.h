@@ -15,8 +15,6 @@
 
 #include <cstdio>
 
-#include "parent_process.h"
-
 namespace selection_rows {
 
 struct Row
@@ -26,16 +24,9 @@ struct Row
     QString says; // a refused run (exitCode not 0): the whole error line; else the end of the summary line
 };
 
-// The process id of the test run that started this child. The test that starts the rows skips itself there, so a selection that by
-// mistake runs everything still ends. Any other value, such as one left in a shell, makes no child. When the system does not say which
-// process started this one, a process id is enough: the rows must not start each other without end.
+// 1 in every child. The test that starts the rows skips itself there, so a selection that by mistake runs everything still ends.
 const char kChildVariable[] = "MLVAPP_TEST_SELECTION_CHILD";
-inline bool this_is_a_child()
-{
-    const long long started_by = qgetenv(kChildVariable).toLongLong();
-    const long long parent = parentProcessId();
-    return started_by > 0 && (parent < 0 || started_by == parent);
-}
+inline bool this_is_a_child() { return qgetenv(kChildVariable) == "1"; }
 
 // Written out, not taken from minitest.h: callers outside these programs read the numbers.
 const int kSelectedNoTest = 7;
@@ -121,7 +112,7 @@ inline int count_wrong(const QList<Row> & rows)
     for (const Row & row : rows) {
         QProcess child;
         QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
-        environment.insert(QString::fromLatin1(kChildVariable), QString::number(QCoreApplication::applicationPid()));
+        environment.insert(QString::fromLatin1(kChildVariable), QStringLiteral("1"));
         environment.insert(QStringLiteral("MLVAPP_CRASH_FORENSICS_AUTOINSTALL"), QStringLiteral("0"));
         child.setProcessEnvironment(environment);
         child.setProcessChannelMode(QProcess::MergedChannels);
