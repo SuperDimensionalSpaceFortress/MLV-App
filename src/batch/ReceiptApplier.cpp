@@ -1388,6 +1388,8 @@ bool ReceiptApplier::lookAssistDisplayMeter(mlvObject_t *mlvObject,
             sampleFrame = qBound( 0, sampleFrame, totalFrames - 1 );
         }
 
+        // A sample can be missing (a bad frame), and the others answer. One that the decoder threw on ends the measurement.
+        const DecoderThrow decoder;
         if( get_area_average_downscale_thumnail_with_processing_cachefree(
                 mlvObject,
                 sampleFrame,
@@ -1406,6 +1408,7 @@ bool ReceiptApplier::lookAssistDisplayMeter(mlvObject_t *mlvObject,
             if( rendered[renderedCount].median > 0.0 ) ++valid;
             ++renderedCount;
         }
+        else decoder.passOnUnless( false );
 
         if( progressCallback )
         {
@@ -2270,9 +2273,11 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             mlv_processed_thumbnail_settings_t postSettings;
             memset( &postSettings, 0, sizeof( postSettings ) );
             postSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
+            const DecoderThrow decoder;
             const int rendered = !timedOut() && get_area_average_downscale_thumnail_with_processing_cachefree(
                 mlvObject, frameIndex, colorDownscaleFactor, 1, clone, &postSettings,
                 reinterpret_cast<unsigned char *>( postThumb.data() ) );
+            decoder.passOnUnless( rendered );
             if( !rendered )
             {
                 *outStats = LookAssistStats();

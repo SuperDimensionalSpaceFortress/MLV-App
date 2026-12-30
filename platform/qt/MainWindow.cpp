@@ -22380,7 +22380,10 @@ void MainWindow::undoLookAssistAfterAnalysisException( ReceiptSettings *receipt 
 {
     const unsigned long long failedCalls = m_lookAssistPump.failedCalls();
     const bool callFailed = std::exchange( m_lookAssistFailedCallsSeen, failedCalls ) != failedCalls;
-    if( !receipt || !look_assist_lifecycle::undoAfterAnalysisException(
+    if( !receipt ) return;
+    // Nothing of an apply that threw is a result, also where a worker still runs and the sliders stay: its landing sets its own.
+    if( callFailed && !receipt->lookAssistGradeLanded() ) m_lastLookAssistDiagnosticsValid = false;
+    if( !look_assist_lifecycle::undoAfterAnalysisException(
             callFailed, receipt->lookAssistGradeLanded(), m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) ) )
         return;
     // Detached sliders take no baseline (captureLookAssistBaseline), so there is none to put back or to mark.
@@ -24883,6 +24886,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 mlv_processed_thumbnail_settings_t postSettings;
                 memset( &postSettings, 0, sizeof( postSettings ) );
                 postSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
+                const ReceiptApplier::DecoderThrow decoder;
                 postRendered = get_area_average_downscale_thumnail_with_processing_cachefree(
                     m_pMlvObject,
                     analysisFrame,
@@ -24891,6 +24895,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     postClone,
                     &postSettings,
                     reinterpret_cast<unsigned char *>( postProcessedThumbnail.data() ) ) != 0;
+                decoder.passOnUnless( postRendered );
                 processingFreeClone( postClone );
             }
             catch( ... )
@@ -33933,7 +33938,8 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
                 clearLookAssistProgress();
                 if( m_lookAssistPump.failedCalls() == failedCallsBefore ) return false;
                 // The probe threw. True for every caller, the queued landings too: they put the baseline back before this call,
-                // and nothing may land on it as a grade.
+                // and nothing may land on it as a grade. They do not come past the undo, so their diagnostics are withdrawn here.
+                m_lastLookAssistDiagnosticsValid = false;
                 if( receipt->lookAssistBaselineValid() ) look_assist_lifecycle::baselineCaptured( *receipt );
                 return true;
             }

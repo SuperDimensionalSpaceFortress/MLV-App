@@ -7,6 +7,7 @@
 #include "LookAssistAnalysis.h"
 #include "../mlv/analysis_io.h"
 #include <functional>
+#include <stdexcept>
 #include <utility>
 
 class ReceiptSettings;
@@ -42,6 +43,19 @@ public:
         ~AnalysisIoScope() { if (stop) mlvSwapAnalysisBudget(previous); }
         AnalysisIoScope(const AnalysisIoScope &) = delete;
         AnalysisIoScope &operator=(const AnalysisIoScope &) = delete;
+    };
+
+    // Made before a render, asked after it. The C caller of the raw decoder catches what the decoder throws, so the render
+    // only says "no picture", as it does for a bad or a cancelled frame. For a measurement the throw goes on from here.
+    class DecoderThrow
+    {
+        const unsigned long long before = mlvDecoderThrowsOfThisThread();
+    public:
+        void passOnUnless( bool rendered ) const
+        {
+            if( !rendered && mlvDecoderThrowsOfThisThread() != before )
+                throw std::runtime_error( "the raw decoder threw" );
+        }
     };
 
     /* Apply all CDNG-relevant receipt settings to the MLV pipeline.

@@ -23,6 +23,8 @@ int mlvAnalysisStopped(void)
     return analysisBudget.stop && analysisBudget.stop(analysisBudget.context);
 }
 
+unsigned long long mlvDecoderThrowsOfThisThread(void) { return 0; }
+
 mlvAnalysisBudget_t mlvSwapAnalysisBudget(mlvAnalysisBudget_t next)
 {
     const auto prior = analysisBudget;
