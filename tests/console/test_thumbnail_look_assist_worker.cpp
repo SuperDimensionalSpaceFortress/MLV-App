@@ -1014,6 +1014,13 @@ TEST(ThumbnailStaleResult, OwedIconOfAnotherLookIsNotPaintedAfterTheSwitch)
                 ASSERT_EQ(2, clip.icon);
                 ASSERT_FALSE(kept.session.graded.owed(key));
             }
+
+    // The job of a clip without a landed grade is not asked for its look: another flavor chosen meanwhile leaves it as it was before.
+    KeptSession ordinary;
+    const Pool::Job made = iconJob(ordinary.clip(), 3);
+    ordinary.clip().receipt.setLookAssistFlavor(QStringLiteral("film"));
+    ordinary.session.deliver(iconResult(made));
+    ASSERT_EQ(3, ordinary.clip().icon);
 }
 
 // The render of a landed grade's icon fails, and `jobs` jobs are queued for it (a chosen default look queues one more). The first
