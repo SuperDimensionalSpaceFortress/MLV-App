@@ -202,6 +202,22 @@ inline bool applyPendingTrimToSampledGrade( QString &keys, int &exposure, int &t
     return true;
 }
 
+/*! Exposure or white balance pasted onto a kept Dynamic grade is an edit like a move of
+ *  the slider: the saved curve moves by the same amount. No sample would do it later. */
+inline void moveKeptCurveWithPaste( ReceiptSettings *receipt, ReceiptSettings before )
+{
+    lookassist::LookAssistKeyframeCurve curve;
+    if( !receipt || !look_assist_lifecycle::keepsEditedGrade( *receipt )
+     || !lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &curve ) ) return;
+    const auto kelvin = []( int temperature ) { return temperature < 0 ? 6000 : temperature; };
+    const DynamicPendingTrimDelta moved = computeDynamicPendingTrimDelta(
+        receipt->exposure(), kelvin( receipt->temperature() ), receipt->tint(),
+        before.exposure(), kelvin( before.temperature() ), before.tint() );
+    if( !moved.active ) return;
+    curve.applyManualOffset( moved.dExp, moved.dTemp, moved.dTint );
+    receipt->setLookAssistKeyframes( curve.serialize() );
+}
+
 /*! Copy-mask bits for the slider/setting groups owned by Look Assist during
  *  receipt paste (MainWindow::replaceReceipt). */
 struct LookAssistPasteMask

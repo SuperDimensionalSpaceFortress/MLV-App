@@ -10902,6 +10902,7 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
         if( m_playbackQualityMode == static_cast<int>( PlaybackQualityMode::Auto )
          && m_playbackQualityAutoDecisionReason
                 == PlaybackQualityAutoDecisionReason::WarmupHq
+         && !keptGradeIsActive()
          && !m_lastLookAssistDiagnosticsValid
          && playback_frame_range::lookAssistSettleNeedsOwnPlay( m_programmaticPlayLedger.admitted ) )
         {
@@ -10982,7 +10983,8 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
         lookAssistClock.start();
         while( lookAssistClock.elapsed() < 8000
             && ui->checkBoxLookAssistEnable->isChecked()
-            && !m_lastLookAssistDiagnosticsValid )
+            && !m_lastLookAssistDiagnosticsValid
+            && !keptGradeIsActive() )
         {
             if( !profileReady( &lookAssistSettleSmokeFailure ) ) return false;
             qApp->processEvents( QEventLoop::AllEvents, profileSlice( 10 ) );
@@ -10996,7 +10998,8 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
         if( !profileReady( &lookAssistSettleSmokeFailure ) ) return false;
         lookAssistSettleSmokeStable =
             !ui->checkBoxLookAssistEnable->isChecked()
-            || m_lastLookAssistDiagnosticsValid;
+            || m_lastLookAssistDiagnosticsValid
+            || keptGradeIsActive();
         if( !lookAssistSettleSmokeStable )
         {
             lookAssistSettleSmokeFailure =
@@ -12002,6 +12005,13 @@ look_assist_lifecycle::AutomatedLook MainWindow::automatedLookState()
     return look;
 }
 
+// The clip on screen has the edited grade that was saved with it. Nothing was analysed for it, so it has no diagnostics.
+bool MainWindow::keptGradeIsActive() const
+{
+    return SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 && ACTIVE_RECEIPT
+        && m_keptEditedGradeReceipt == ACTIVE_RECEIPT;
+}
+
 // One clock spans GUI preflight, settle, synchronous logging and Play.
 // Auto Next starts its own clock before opening the next file.
 bool MainWindow::automatedLookBudgetAvailable( int requiredMs ) const
@@ -12092,7 +12102,7 @@ bool MainWindow::waitForAutomatedLookAssist( const char *site, int *waitMs, bool
     const auto *clip = m_pMlvObject;
     const int position = ui->horizontalSliderPosition->value();
     bool requested = false;
-    if( refreshDiagnostics && !initial.failed && !m_lastLookAssistDiagnosticsValid && !initial.busy
+    if( refreshDiagnostics && !keptGradeIsActive() && !initial.failed && !m_lastLookAssistDiagnosticsValid && !initial.busy
         && automatedLookBudgetAvailable() )
     {
         // Setup and any synchronous delivery count against this same deadline.
@@ -12535,7 +12545,8 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         }
         if( smokeExpired() ) return 14;
         const bool prepared = waitForAutomatedLookAssist( "gui-smoke", &lookAssistWaitMs, true );
-        if( !prepared || !smokeTarget.matches( automatedLookTarget() ) || !m_lastLookAssistDiagnosticsValid )
+        if( !prepared || !smokeTarget.matches( automatedLookTarget() )
+            || ( !m_lastLookAssistDiagnosticsValid && !keptGradeIsActive() ) )
         {
             recordAutomatedLookRefusal( "gui-smoke", !prepared ? m_lastPlayGateRefusalMessage
                 : QStringLiteral("LOOK_ASSIST_TARGET_OR_DIAGNOSTICS_CHANGED") );
@@ -26261,6 +26272,7 @@ void MainWindow::captureReceiptControls( ReceiptSettings *receipt )
 void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings *receiptSource, bool paste)
 {
     Ui::ReceiptCopyMaskDialog *cdui = m_pCopyMask->ui;
+    ReceiptSettings beforePaste = *receiptTarget;
 
     if( paste && cdui->checkBoxExposure->isChecked() )   receiptTarget->setExposure( receiptSource->exposure() );
     if( paste && cdui->checkBoxContrast->isChecked() )   receiptTarget->setContrast( receiptSource->contrast() );
@@ -26406,6 +26418,7 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
             receiptTarget->setLookAssistBaselineStretchY( receiptSource->lookAssistBaselineStretchY() );
         }
     }
+    if( paste ) export_receipt::moveKeptCurveWithPaste( receiptTarget, beforePaste );
     {
         const export_receipt::LookAssistPasteMask lookAssistPasteMask{
             cdui->checkBoxExposure->isChecked(),
@@ -26745,10 +26758,10 @@ bool MainWindow::addClipToExportQueue(int row, QString fileName)
 //Handles preview pictures - make sure that right clip for row is loaded before!
 void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
 {
-    // An edited grade gets no graded picture from anywhere else, so this one has all of it and counts as graded.
+    // An edited grade gets no graded picture from anywhere else, so this one has all of it and counts as graded once it is drawn.
+    int drawn = 1;
     const ReceiptSettings *const kept = keepRawFix && row >= 0 && row < SESSION_CLIP_COUNT && GET_RECEIPT( row )
         && look_assist_lifecycle::keepsEditedGrade( *GET_RECEIPT( row ) ) ? GET_RECEIPT( row ) : nullptr;
-    if( kept ) m_preGradedThumbnailClips.insert( reinterpret_cast<quintptr>( GET_CLIP( row ) ) );
 
     //disable low level raw fixes for preview
     if( !keepRawFix && m_pMlvObject->llrawproc->fix_raw != 0 )
@@ -26802,11 +26815,12 @@ void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
             mlv_processed_thumbnail_settings_t thumbSettings;
             memset( &thumbSettings, 0, sizeof( thumbSettings ) );
             thumbSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
-            get_area_average_downscale_thumnail_with_processing(
+            drawn = get_area_average_downscale_thumnail_with_processing(
                 m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(),
                 thumbClone, &thumbSettings, m_pRawImage );
             processingFreeClone( thumbClone );
         }
+        else if( kept ) drawn = 0;
         else
         {
             get_area_average_downscale_thumnail( m_pMlvObject, safeFrame, downscaled_factor, QThread::idealThreadCount(), m_pRawImage );
@@ -26818,6 +26832,15 @@ void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
     }
     m_pMlvObject->processing->vignette_strength = vstr;
     m_pMlvObject->processing->gradient_enable = gren;
+    if( kept )
+    {
+        if( !drawn )   // the buffer holds another picture
+        {
+            setPreviewMode();
+            return;
+        }
+        m_preGradedThumbnailClips.insert( reinterpret_cast<quintptr>( GET_CLIP( row ) ) );
+    }
 
     QImage img( m_pRawImage,
                 width,
@@ -26862,8 +26885,10 @@ void MainWindow::refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetRe
 void MainWindow::refreshKeptGradeThumbnail()
 {
     if( SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT || m_keptEditedGradeReceipt != ACTIVE_RECEIPT ) return;
+    if( !automatedLookBudgetAvailable() ) return;   // an icon is no part of an automated start whose time is over
     drainLookAssistWorkers( "kept_grade_thumbnail" );
     if( !waitForRenderThreadIdleBeforeCoreMutation( "kept-grade-thumbnail" ) ) return;
+    if( !automatedLookBudgetAvailable() ) return;
     refreshActiveClipLookAssistThumbnail( ACTIVE_RECEIPT );
 }
 
@@ -34619,6 +34644,13 @@ void MainWindow::scheduleAutoPlayNextSafetyTimeout( const ReceiptSettings *pendi
     } );
 }
 
+// A kept grade that failed gets no new sample, so there is nothing to wait for.
+bool MainWindow::nextClipLookMayBecomeReady()
+{
+    const auto look = automatedLookState();
+    return !look.ready() && !( look.failed && keptGradeIsActive() ) && m_nextClipAdmission.remainingMs() > 0;
+}
+
 void MainWindow::scheduleAutoPlayNextClip( void )
 {
     const auto origin = automatedLookTarget();
@@ -34644,7 +34676,7 @@ void MainWindow::scheduleAutoPlayNextClip( void )
         m_autoPlayNextWaitingForLookAssist = true;
         m_autoPlayNextPendingReceipt = pendingReceipt;
         m_nextClipTarget = automatedLookTarget();
-        if( !automatedLookState().ready() && m_nextClipAdmission.remainingMs() > 0 )
+        if( nextClipLookMayBecomeReady() )
         {
             const QString msg = tr( "Analyzing Look Assist for next clip..." );
             if( isFullScreen() )

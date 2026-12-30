@@ -14889,6 +14889,40 @@ TEST(LookAssistScene, APasteOfSingleValuesLeavesTheLookUnderAKeptGrade)
         r.lookAssistGradeLanded(), false, false, !look_assist_lifecycle::keepsEditedGrade( r ), blackOnly ) );
 }
 
+// A pasted exposure or white balance is an edit like a move of the slider, so the saved curve moves by the same amount.
+TEST(LookAssistScene, APastedValueMovesTheSavedCurveOfAKeptGrade)
+{
+    const QString keys = QStringLiteral("0:20:5400:0;1199:40:5600:0");
+    ReceiptSettings before = receiptWithBaseline( true, true );
+    before.setExposure( 20 );
+    before.setTemperature( 5400 );
+    before.setTint( 0 );
+    before.setLookAssistKeyframes( keys );
+    before.setLookAssistManualEdit( 1 );
+    const auto pasted = [&]( int exposure, int temperature, int tint ) {
+        ReceiptSettings r = before;
+        r.setExposure( exposure );
+        r.setTemperature( temperature );
+        r.setTint( tint );
+        export_receipt::moveKeptCurveWithPaste( &r, before );
+        return r.lookAssistKeyframes().toStdString();
+    };
+    ASSERT_EQ( std::string( "0:120:5400:0;1199:140:5600:0" ), pasted( 120, 5400, 0 ) );
+    ASSERT_EQ( std::string( "0:20:6000:12;1199:40:6200:12" ), pasted( 20, 6000, 12 ) );
+    ASSERT_EQ( std::string( "0:20:6000:0;1199:40:6200:0" ), pasted( 20, -1, 0 ) );   // not resolved yet: 6000 K, as for a trim
+    ASSERT_EQ( keys.toStdString(), pasted( 20, 5400, 0 ) );
+    // A grade that nobody edited is made again, and one without a curve has none to move.
+    ReceiptSettings r = before;
+    r.setLookAssistManualEdit( 0 );
+    r.setExposure( 120 );
+    export_receipt::moveKeptCurveWithPaste( &r, before );
+    ASSERT_EQ( keys.toStdString(), r.lookAssistKeyframes().toStdString() );
+    r.setLookAssistManualEdit( 1 );
+    r.setLookAssistKeyframes( QString() );
+    export_receipt::moveKeptCurveWithPaste( &r, before );
+    ASSERT_TRUE( r.lookAssistKeyframes().isEmpty() );
+}
+
 // An export makes no new curve for a kept grade: it shows what the window shows.
 TEST(LookAssistScene, AKeptGradeWithoutACurveIsExportedWithFixedValues)
 {
@@ -15182,9 +15216,10 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
         src.contains( QStringLiteral("&& !keptGradeIsActive() && !m_lastLookAssistDiagnosticsValid && playback_frame_range::lookAssistSettleNeedsOwnPlay(") )
         && src.contains( QStringLiteral("&& !m_lastLookAssistDiagnosticsValid && !keptGradeIsActive() ) { if( !profileReady(") )
         && src.contains( QStringLiteral("|| m_lastLookAssistDiagnosticsValid || keptGradeIsActive();") ) );
-    const QString next = body( "void MainWindow::scheduleAutoPlayNextClip(", "bool MainWindow::hasNextVisibleClipInSession(" );
+    const QString next = body( "bool MainWindow::nextClipLookMayBecomeReady()", "bool MainWindow::hasNextVisibleClipInSession(" );
     rule( "Auto Next does not wait for a kept grade that cannot become ready", inOrder( next, {
-        "const auto look = automatedLookState();", "if( !look.ready() && !( look.failed && keptGradeIsActive() ) && m_nextClipAdmission.remainingMs() > 0 )",
+        "const auto look = automatedLookState(); return !look.ready() && !( look.failed && keptGradeIsActive() ) && m_nextClipAdmission.remainingMs() > 0; }",
+        "void MainWindow::scheduleAutoPlayNextClip( void )", "if( nextClipLookMayBecomeReady() )",
         "scheduleAutoPlayNextSafetyTimeout( pendingReceipt, ticket );", "maybeResumeAutoPlayNextAfterLookAssist( pendingReceipt );" } ) );
     rule( "a switch, a rename, a paste and the end of an export draw it",
         src.contains( QStringLiteral("setSliders( GET_RECEIPT( row ), false ); refreshKeptGradeThumbnail();") )

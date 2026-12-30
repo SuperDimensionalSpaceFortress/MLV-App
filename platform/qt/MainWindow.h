@@ -2784,6 +2784,8 @@ private:
     void previewPicture( int row, int frameIndex = 0, bool keepRawFix = false );
     void refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt );
     void refreshKeptGradeThumbnail( void );
+    bool keptGradeIsActive( void ) const;
+    bool nextClipLookMayBecomeReady( void );
     void enqueueSessionThumbnailLookAssist( ClipInformation *clip );
     void setPreviewMode( void );
     double getFramerate( void );

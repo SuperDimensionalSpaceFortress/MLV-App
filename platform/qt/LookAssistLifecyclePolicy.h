@@ -648,6 +648,7 @@ inline bool resolveSessionManualEdit( Receipt &r )
         r.setLookAssistManualEdit( r.lookAssistEnabled() && r.lookAssistBaselineValid() && differsFromBaseline( r ) ? 1 : 0 );
     else if( said > 1 ) r.setLookAssistManualEdit( 1 );
     if( said == 2 || ( said == -1 && r.lookAssistManualEdit() == 1 && !holdsALook( r ) ) ) r.setLookAssistGradeLanded( false );
+    if( said == 3 ) r.setLookAssistKeyframes( QString() );   // a fallback has no curve, and nothing would check one
     return said == 3;
 }
 
