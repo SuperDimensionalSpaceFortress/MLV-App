@@ -1015,6 +1015,23 @@ TEST(DualIsoPhaseLaw, Red37cAContradictionShownWhileTheLawIsStoppedStillCountsAf
     ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
 }
 
+// Frame 16 contradicts the law, so no step fits any more. Frame 20 contradicts it too and shows the cached pattern. Frame 33
+// pushes frame 16 out of the votes; frame 20 is still among them.
+TEST(DualIsoPhaseLaw, Red37dAContradictionShownWhileNoStepFitsStillCountsAfterwards)
+{
+    Clip clip;
+    clip.learnMoving();
+    ASSERT_EQ(3, clip.run(16, 3, Light::Decided));
+    for (uint32_t i = 17; i < 20; ++i) ASSERT_EQ(movingPattern(i), clip.runMoving(i, Light::Decided));
+    ASSERT_EQ(-4, clip.cached());
+    ASSERT_NE(3, movingPattern(20));
+    ASSERT_EQ(3, clip.run(20, 3, Light::Decided));
+    for (uint32_t i = 21; i < 34; ++i) ASSERT_EQ(movingPattern(i), clip.runMoving(i, Light::Decided));
+    ASSERT_EQ(-2, clip.cached());
+    ASSERT_EQ(row(34, 1), row(34, clip.run(34, 1, Light::Undecided)));
+    ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
+}
+
 #ifdef Q_OS_WIN
 // The pixels of frame 17 under a mark that makes the clip name frame 16: the log line claims neither number.
 TEST(DualIsoPhaseLaw, Red36TheLogLineOfAHeldFrameNamesNoFrame)
