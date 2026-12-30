@@ -21,12 +21,18 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <malloc.h>
+#endif
 
 using namespace lookassist;
 
@@ -76,6 +82,12 @@ struct DualIsoClip
         receipt.setDualIso(1);
         receipt.setDarkFrameEnabled(0);
         ReceiptApplier::applyToMlv(&receipt, clip, proc);
+        // A frame is kept in the Bayer buffer that a thumbnail leaves on its thread. This thumbnail gets that buffer, and its decode is
+        // stopped before it reads anything.
+        const ReceiptApplier::AnalysisIoScope stopped([] { return true; });
+        std::vector<uint16_t> thumbnail(size_t(clip->RAWI.xRes / 8) * (clip->RAWI.yRes / 8) * 3);
+        int width = 0, height = 0, scale = 0;
+        get_mlv_raw_frame_debayered_isolated_analysis_scaled(clip, 0, thumbnail.data(), 8, 1, &width, &height, &scale);
     }
     DualIsoClip(const DualIsoClip &) = delete;
     DualIsoClip &operator=(const DualIsoClip &) = delete;
@@ -310,6 +322,12 @@ TEST(LookAssistSamplerFrameReuse, NothingElseGetsTheStoredFrame)
             ASSERT_TRUE(another.sameFrame(zero));
             ASSERT_EQ(uint64_t(0), decode(dual.clip, 1).repairs);
         }
+        // A thumbnail of another frame takes the buffer in which the frame is kept.
+        std::vector<uint16_t> thumbnail(size_t(dual.clip->RAWI.xRes / 4) * (dual.clip->RAWI.yRes / 4) * 3);
+        int width = 0, height = 0, scale = 0;
+        ASSERT_TRUE(get_mlv_raw_frame_debayered_isolated_analysis_scaled(dual.clip, 0, thumbnail.data(), 4, 1, &width, &height, &scale));
+        ASSERT_TRUE(decode(dual.clip, 1).sameFrame(one));
+        ASSERT_EQ(uint64_t(0), decode(dual.clip, 1).repairs);
         ASSERT_EQ(uint64_t(1), decode(other.clip, 1).repairs);   // another clip, of the same file
         // Another thread, which counts its own runs.
         Decode there;
@@ -489,6 +507,197 @@ TEST(LookAssistSamplerFrameReuse, ACopyHasNoFastDualIsoTimesOfTheRunBefore)
     ASSERT_EQ(0.0, llrpGetLastDualIsoPreviewRegressionMilliseconds());
     ASSERT_EQ(0.0, llrpGetLastDualIsoPreviewRowscaleMilliseconds());
 }
+
+#ifdef Q_OS_WIN
+
+namespace {
+
+// What one thread of this program asks malloc, calloc and realloc for, and how much of it that thread holds. One request can find the
+// memory scarce: the first one of scarceBytes fails when the thread would then hold more than scarceLimit. After it there is enough.
+struct Asked
+{
+    size_t bytes;
+    long long held;   // before this request
+};
+
+struct ThreadMemory
+{
+    std::atomic<DWORD> thread{0};   // 0: nothing is counted
+    Asked asked[1 << 16];
+    size_t count;
+    long long held;
+    size_t scarceBytes;
+    long long scarceLimit;
+    int refused;
+
+    bool here() const
+    {
+        const DWORD counted = thread.load(std::memory_order_relaxed);
+        return counted != 0 && counted == GetCurrentThreadId();
+    }
+    void start(size_t bytes = 0, long long limit = 0)
+    {
+        count = 0;
+        held = 0;
+        scarceBytes = bytes;
+        scarceLimit = limit;
+        refused = 0;
+        thread = GetCurrentThreadId();
+    }
+    void stop() { thread = 0; }
+    bool refuses(size_t bytes)
+    {
+        if (count < std::size(asked)) asked[count] = {bytes, held};
+        ++count;
+        if (!scarceBytes || bytes != scarceBytes) return false;
+        scarceBytes = 0;
+        if (held + static_cast<long long>(bytes) <= scarceLimit) return false;
+        ++refused;
+        return true;
+    }
+    void *got(void *memory)
+    {
+        if (memory) held += static_cast<long long>(_msize(memory));
+        return memory;
+    }
+    void leaves(void *memory) { if (memory) held -= static_cast<long long>(_msize(memory)); }
+};
+ThreadMemory threadMemory;
+
+} // namespace
+
+extern "C" void *__real_malloc(size_t);
+extern "C" void *__real_calloc(size_t, size_t);
+extern "C" void *__real_realloc(void *, size_t);
+extern "C" void __real_free(void *);
+
+extern "C" void *__wrap_malloc(size_t bytes)
+{
+    if (!threadMemory.here()) return __real_malloc(bytes);
+    return threadMemory.refuses(bytes) ? nullptr : threadMemory.got(__real_malloc(bytes));
+}
+extern "C" void *__wrap_calloc(size_t count, size_t size)
+{
+    if (!threadMemory.here()) return __real_calloc(count, size);
+    return threadMemory.refuses(count * size) ? nullptr : threadMemory.got(__real_calloc(count, size));
+}
+extern "C" void *__wrap_realloc(void *memory, size_t bytes)
+{
+    if (!threadMemory.here()) return __real_realloc(memory, bytes);
+    if (threadMemory.refuses(bytes)) return nullptr;
+    const long long before = threadMemory.held;
+    threadMemory.leaves(memory);
+    void *const moved = __real_realloc(memory, bytes);
+    if (!moved && bytes) threadMemory.held = before;   // the old block is still there
+    return threadMemory.got(moved);
+}
+extern "C" void __wrap_free(void *memory)
+{
+    if (threadMemory.here()) threadMemory.leaves(memory);
+    __real_free(memory);
+}
+
+namespace {
+
+// Frame 1 of patchAnchor, which gets a white balance patch, with the memory that its sample asks for.
+struct CountedSample
+{
+    std::string curve;
+    std::vector<Asked> asked;
+    int refused = 0;
+};
+
+CountedSample countedSample(DualIsoClip &dual, int mode, size_t scarceBytes = 0, long long scarceLimit = 0)
+{
+    const ReuseMode set(mode);
+    LookAssistDynamicConfig config;
+    config.sampleIntervalSeconds = 0.01;
+    LookAssistKeyframeCurve curve;
+    const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
+        dual.clip, dual.proc, 0, 1, patchAnchor, LookAssistWhiteBalanceBounds{}, 4, 1, config, &curve, std::function<bool()>(),
+        [&](int completed, int) {   // 1: after the anchor, 2: after frame 1
+            if (completed == 1) threadMemory.start(scarceBytes, scarceLimit);
+            else threadMemory.stop();
+        });
+    threadMemory.stop();
+    ASSERT_TRUE(ok);
+    ASSERT_TRUE(threadMemory.count <= std::size(threadMemory.asked));
+    return {curve.serialize().toStdString(), std::vector<Asked>(threadMemory.asked, threadMemory.asked + threadMemory.count),
+            threadMemory.refused};
+}
+
+} // namespace
+
+// RED on b30b1cee: the kept frame has 8201088 bytes of its own, so the picture for the patch solve gets no memory where it gets some
+// without the store, and the sample is valid with the balance of its anchor.
+TEST(LookAssistSamplerFrameReuse, AKeptFrameNeverTakesThePatchItsMemory)
+{
+    DualIsoClip dual(tinyFixture);
+    ASSERT_TRUE(dual.clip != nullptr);
+    const size_t pixels = size_t(dual.clip->RAWI.xRes) * dual.clip->RAWI.yRes;
+    ASSERT_EQ(size_t(1808 * 2268), pixels);
+    const size_t picture = pixels * 3 * sizeof(uint16_t);   // 24603264 bytes: the picture of the patch solve
+    countedSample(dual, MLV_ANALYSIS_FRAME_REUSE_OFF);      // what a thread keeps between two frames is there from here on
+    const CountedSample enough = countedSample(dual, MLV_ANALYSIS_FRAME_REUSE_OFF);
+    long long limit = 0;
+    int pictures = 0;
+    for (const Asked &request : enough.asked)
+        if (request.bytes == picture && ++pictures == 1) limit = request.held + static_cast<long long>(picture);
+    ASSERT_EQ(1, pictures);
+
+    // Just enough for a sample without the store, and one byte less, which is too little for both.
+    std::string curves[2];
+    for (const int missing : {0, 1})
+    {
+        const CountedSample without = countedSample(dual, MLV_ANALYSIS_FRAME_REUSE_OFF, picture, limit - missing);
+        const CountedSample kept = countedSample(dual, MLV_ANALYSIS_FRAME_REUSE_ON, picture, limit - missing);
+        ASSERT_EQ(missing, without.refused);
+        ASSERT_EQ(missing, kept.refused);
+        ASSERT_EQ(without.curve, kept.curve);
+        curves[missing] = without.curve;
+    }
+    ASSERT_EQ(enough.curve, curves[0]);
+    ASSERT_FALSE(curves[0] == curves[1]);   // so the patch solve did change the grade
+}
+
+// Every request of a sample, and not only the one above, finds at least as much memory with the store as without it: the requests are the
+// same ones in the same order, without those of the second repair, and the thread holds no more at any of them.
+// RED on b30b1cee: from the kept frame on, the thread holds its bytes as well.
+TEST(LookAssistSamplerFrameReuse, NoRequestOfASampleFindsLessMemoryWithTheStore)
+{
+    DualIsoClip dual(tinyFixture);
+    ASSERT_TRUE(dual.clip != nullptr);
+    countedSample(dual, MLV_ANALYSIS_FRAME_REUSE_OFF);
+    const std::vector<Asked> without = countedSample(dual, MLV_ANALYSIS_FRAME_REUSE_OFF).asked;
+    const std::vector<Asked> kept = countedSample(dual, MLV_ANALYSIS_FRAME_REUSE_ON).asked;
+    const auto noWorse = [](const Asked &with, const Asked &base) { return with.bytes == base.bytes && with.held <= base.held; };
+    size_t first = 0, last = 0;
+    while (first < kept.size() && first < without.size() && noWorse(kept[first], without[first])) ++first;
+    while (last < kept.size() - first && noWorse(kept[kept.size() - 1 - last], without[without.size() - 1 - last])) ++last;
+    printf("requests without=%zu kept=%zu first=%zu last=%zu\n", without.size(), kept.size(), first, last);
+    ASSERT_TRUE(kept.size() > 0 && kept.size() < without.size());
+    ASSERT_EQ(kept.size(), first + last);
+
+    // A thread that has no buffer for a kept frame gets none for it. It decodes again.
+    Decode decodes[2];
+    size_t requests[2] = {0, 0};
+    std::thread([&] {
+        decode(dual.clip, 1);   // what a thread keeps between two frames
+        const Armed armed(dual.clip, 1);
+        for (int pass : {0, 1})
+        {
+            threadMemory.start();
+            decodes[pass] = decode(dual.clip, 1);
+            threadMemory.stop();
+            requests[pass] = threadMemory.count;
+        }
+    }).join();
+    ASSERT_EQ(uint64_t(1), decodes[1].repairs);
+    ASSERT_TRUE(decodes[1].sameFrame(decodes[0]));
+    ASSERT_EQ(requests[0], requests[1]);
+}
+
+#endif // Q_OS_WIN
 
 // A sample that ends early, between its thumbnail and its patch solve, leaves nothing armed on the thread.
 TEST(LookAssistSamplerFrameReuse, ASampleThatEndsEarlyLeavesNothingBehind)

@@ -2154,8 +2154,8 @@ TEST(LookAssistSamplerProcess, ALateSampleAndALateReplyAreNotAccepted)
 }
 
 /* LOOK-ASSIST-SAMPLER-FINISH-TIME-1: the player reads all records at once here, and is then held up by the first one. All of them
- * were there at the same time, so the times of the first and of the last one are the same. A caller without a callback gets its
- * curve as well. */
+ * were there at the same time, so the times of the first and of the last one are the same, and that time was over before the player
+ * was held up. A caller without a callback gets its curve as well. */
 TEST(LookAssistSamplerProcess, WhatThePlayerDoesWithARecordIsNotTheTimeOfTheNext)
 {
     const QString path = tinyClip();
@@ -2167,6 +2167,9 @@ TEST(LookAssistSamplerProcess, WhatThePlayerDoesWithARecordIsNotTheTimeOfTheNext
     const ScopedEnv logName(childLogName, log.toLocal8Bit());
     int counted = 0;
     bool ended = false;
+    qint64 told = -1;
+    QElapsedTimer clock;
+    clock.start();   // before the call, so no time of the call is later than this clock says
     const auto outcome = outcomeOf(child, clipJob(path, 2, 1),
                                    [&] {
                                        if (ended) return false;
@@ -2179,13 +2182,18 @@ TEST(LookAssistSamplerProcess, WhatThePlayerDoesWithARecordIsNotTheTimeOfTheNext
                                        CloseHandle(process);
                                        return false;
                                    },
-                                   [&](int, int) { if (++counted == 1) QThread::msleep(300); });
+                                   [&](int, int) {
+                                       if (++counted != 1) return;
+                                       told = clock.elapsed();
+                                       QThread::msleep(300);
+                                   });
     ASSERT_TRUE(ended);
     ASSERT_EQ(std::string(), outcome.fallback.toStdString());
     ASSERT_TRUE(counted >= 2);
     ASSERT_EQ(qint64(counted), outcome.times.samples);
     ASSERT_TRUE(outcome.times.launchMs != -1 && outcome.times.launchMs <= outcome.times.firstSampleMs);
     ASSERT_EQ(outcome.times.firstSampleMs, outcome.times.lastSampleMs);
+    ASSERT_TRUE(outcome.times.lastSampleMs <= told);
 
     const auto silent = outcomeOf(child, clipJob(path, 2, 1), [] { return false; }, Sampler::ProgressCallback());
     ASSERT_EQ(std::string(), silent.fallback.toStdString());
