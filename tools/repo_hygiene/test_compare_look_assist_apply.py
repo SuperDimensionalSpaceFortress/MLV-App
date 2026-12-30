@@ -1414,6 +1414,41 @@ class DynamicCompletionTests(unittest.TestCase):
         self.assertEqual([], self._failures(self.start, failed, self.start, self.done, self.refresh, self.play))
         self.assertTrue(self._failures(self.start, refused, self.start, self.done, self.refresh, self.play))
 
+    def test_a_sampler_record_names_a_reason_that_the_player_writes(self):
+        # Adversary A4 on 8f1d9f9e, its literal inputs first: another spelling of no_thread was taken for another reason, one with a curve.
+        # What the player writes is read from its source, so a reason that is added there and not here fails too.
+        sources = []
+        for name in ("DynamicLookAssistProcess.h", "DynamicLookAssistSampler.h"):
+            with open(os.path.join(_ROOT, "platform", "qt", name), encoding="utf-8") as header:
+                sources.append(header.read())
+        child, sampler = sources
+        written = set(re.findall(r'fallback\(QStringLiteral\("([a-z_]+)"\)\)', child))
+        written |= set(re.findall(r'QStringLiteral\("([a-z_]+_timeout)"\)', child))
+        written |= set(re.findall(r'QStringLiteral\( "([a-z_]+)" \)',
+                                  "".join(re.findall(r"allback = [^;]*;", sampler))))
+        self.assertEqual(written, set(compare._SAMPLER_REASONS))
+        self.assertEqual(1, child.count('fallback(QStringLiteral("child_exit_%1").arg(child.exitCode()))'))
+        record, landed = self.done.split("\n")
+
+        def accepted(reason):
+            named = record.replace("mode=child fallback=none", "mode=inprocess fallback=" + reason)
+            return not self._failures(self.start, named, landed, self.refresh, self.play)
+
+        for reason in ("NO_THREAD", "no_threadX", "no_thread\u200b"):
+            with self.subTest(reason=ascii(reason)):
+                self.assertFalse(accepted(reason))
+        exits = {"child_exit_1", "child_exit_70", "child_exit_-1", "child_exit_-1073741819", "child_exit_2147483647"}
+        good = written - {"no_thread"} | exits
+        for reason in sorted(written | exits):
+            others = {reason.upper(), reason.title(), reason.replace("_", "-"), reason.replace("_", "", 1), reason + "\u200b", "\ufeff" + reason}
+            others |= {reason[:i] + c + reason[i:] for i in (0, len(reason) // 2, len(reason)) for c in "xX_-0."}
+            others |= {reason[:i] + reason[i + 1:] for i in range(len(reason))}
+            for other in sorted(others | {reason}):
+                exit_code = re.fullmatch(r"child_exit_(-?[1-9][0-9]*)", other, re.ASCII)
+                possible = other in good or bool(exit_code and -2**31 <= int(exit_code[1]) < 2**31)
+                if accepted(other) != possible:
+                    self.fail(f"{ascii(other)} accepted={not possible}")
+
     def test_the_completion_holds_the_fields_of_the_player_and_no_other_text(self):
         # Adversary A5 on b718561c, its two literal inputs first. trim_ranges may be missing, so any other spelling of it read as "none".
         ranges = "=-400:400;2000:6500;-100:100"
