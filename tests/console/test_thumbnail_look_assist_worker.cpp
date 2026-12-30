@@ -864,6 +864,96 @@ TEST(ThumbnailStaleResult, FailedPixmapKeepsThePreviewAndTheKeptResult)
     ASSERT_EQ(2, clip.icon);
 }
 
+// The picture of a first result cannot be made, and it is kept. A second result with the same serial paints. The next time that the
+// clip is asked about, the first one must not come back over it.
+TEST(ThumbnailStaleResult, PaintedResultRetiresTheOneThatWasKeptBefore)
+{
+    KeptSession kept;
+    kept.session.pixmapFails = true;
+    kept.session.deliver(iconResult(iconJob(kept.clip(), 1)));
+    ASSERT_EQ(1, kept.pool.keptCount());
+    kept.session.pixmapFails = false;
+    kept.session.deliver(iconResult(iconJob(kept.clip(), 2)));
+    ASSERT_EQ(2, kept.clip().icon);
+    kept.session.showKept();
+    ASSERT_EQ(2, kept.clip().icon);
+    ASSERT_EQ(0, kept.pool.keptCount());
+}
+
+// The render of a landed grade's icon failed: the smoke waits for the job behind it. A landing whose icon was never tried counts as before.
+TEST(ThumbnailStaleResult, LandedGradeCountsOnlyWhenNoIconIsOwed)
+{
+    KeptSession kept;
+    kept.session.land(kept.clip(), false);
+    ASSERT_TRUE(kept.session.counts(kept.clip()));
+    kept.clip().receipt.setLookAssistGradeLanded(true);
+    kept.session.graded.notRendered(reinterpret_cast<quintptr>(&kept.clip()));
+    ASSERT_FALSE(kept.session.counts(kept.clip()));
+    kept.session.deliver(iconResult(iconJob(kept.clip(), 1)));
+    ASSERT_EQ(1, kept.clip().icon);
+    ASSERT_TRUE(kept.session.counts(kept.clip()));
+}
+
+// The clip is owed the icon of its own grade, and a graded receipt of another clip is pasted onto it whole. The look has the same
+// name, but the grade is another one: the job of the first grade must not stand in for it.
+TEST(ThumbnailStaleResult, PastedGradeGetsNoIconOfTheGradeBeforeIt)
+{
+    KeptSession kept;
+    IconClip &clip = kept.clip();
+    clip.receipt.setLookAssistFlavor(QStringLiteral("classic"));
+    ReceiptSettings original = clip.receipt, graded = clip.receipt, off;
+    graded.setLookAssistBaselineValid(true);
+    graded.setLookAssistGradeLanded(true);
+    off.setLookAssistEnabled(false);
+    export_receipt::LookAssistPasteMask rawCorrection;
+    rawCorrection.rawCorrectEnable = true;
+    const export_receipt::LookAssistPasteMask whole{ true, true, true, true, true, true, true, true, true, true, true, true };
+
+    clip.receipt.setLookAssistGradeLanded(true);
+    kept.session.graded.notRendered(reinterpret_cast<quintptr>(&clip));
+    const Pool::Job job = iconJob(clip, 1);
+    pasteLook(clip.receipt, graded, whole);
+    ASSERT_TRUE(clip.receipt.lookAssistGradeLanded());
+    kept.session.deliver(iconResult(job));
+    kept.session.showKept();
+    ASSERT_EQ(int(PlainPreview), clip.icon);
+    ASSERT_EQ(1, kept.pool.keptCount());
+
+    // The pasted flag goes, and the clip asks for the look of the job again.
+    pasteLook(clip.receipt, off, rawCorrection);
+    pasteLook(clip.receipt, original, rawCorrection);
+    kept.session.showKept();
+    ASSERT_EQ(1, clip.icon);
+
+    // A grade that lands here after a paste is the clip's own again.
+    pasteLook(clip.receipt, graded, whole);
+    clip.receipt.setLookAssistGradeLanded(true);
+    kept.session.graded.notRendered(reinterpret_cast<quintptr>(&clip));
+    kept.session.deliver(iconResult(iconJob(clip, 2)));
+    ASSERT_EQ(2, clip.icon);
+}
+
+// This row reads source text, as the rows below: the icon that is owed to a safety fallback is asked for without a grade, and the job
+// leaves with the receipt as it is before it measures anything.
+TEST(ThumbnailStaleResult, FallbackIconIsRenderedWithoutAGrade)
+{
+    ASSERT_TRUE(codeBetween("platform/qt/MainWindow.cpp",
+        QStringLiteral("void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )"),
+        QStringLiteral("void MainWindow::showKeptSessionThumbnails( void )")).contains(QStringLiteral(
+        "job.plainLook = standsInForLanded && m_lookAssistSafetyFallbackReceipts.contains( clipReceipt ); "
+        "if( standsInForLanded && !job.plainLook ) ReceiptApplier::restoreLookAssistBaseline( &job.initialReceipt );")));
+    const QString job = codeBetween("platform/qt/SessionThumbnailLookAssistWorker.h",
+        QStringLiteral("static Result runJob("), QStringLiteral("#endif"));
+    const int plain = job.indexOf(QStringLiteral(
+        "result.analysisFrame = analysisFrame; if (job.plainLook) { "
+        "if (!ReceiptApplier::applyLookAssistGradeToProcessing(&result.gradedReceipt, proc)) return result; "
+        "processingSetWhiteBalance(proc, result.gradedReceipt.temperature(), result.gradedReceipt.tint() / 10.0); "
+        "if (!isCancelled()) renderIcon(mlv, proc, cores, result); return result; }"));
+    ASSERT_TRUE(plain >= 0);
+    ASSERT_TRUE(plain < job.indexOf(QStringLiteral("get_area_average_downscale_raw_thumnail(")));
+    ASSERT_EQ(2, job.count(QStringLiteral("renderIcon(mlv, proc, cores, result);")));
+}
+
 // The window cannot be built headless, so the other rows read source text. Each one catches a change of the text it quotes,
 // and nothing else: text that is there can still be skipped at run time (a `return` between two quotes is not seen).
 // This row: the quoted decision, that it comes before the one icon write, that a picture which could not be made leaves right before
