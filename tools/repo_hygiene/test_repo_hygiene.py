@@ -718,8 +718,8 @@ class PortableToolScriptTests(unittest.TestCase):
                 target.writestr("tools/Lib/site-packages/pip/__main__.py", "import pip\nprint('pip 0 from', pip.__path__[0])\n")
         return archive
 
-    def run_script(self, archive: Path, *, sha256: str | None = None, pin: str | None = None, wanted: str | None = None, url: str | None = None, tool: str = "python", folder: str = "tools", **environ: str):
-        pinned = {"version": pin or self.VERSION, "url": url or archive.as_uri(), "folder": folder,
+    def run_script(self, archive: Path, *, sha256: str | None = None, pin: str | None = None, wanted: str | None = None, url: object = ..., tool: str = "python", folder: str = "tools", **environ: str):
+        pinned = {"version": pin or self.VERSION, "url": archive.as_uri() if url is ... else url, "folder": folder,
                   "sha256": hashlib.sha256(archive.read_bytes()).hexdigest() if sha256 is None else sha256}
         (self.tools / "portable-tools.json").write_text(json.dumps({tool: pinned}), encoding="utf-8")
         (self.root / "repo" / ".python-version").write_text((wanted or pinned["version"]) + "\n", encoding="utf-8")
@@ -745,6 +745,12 @@ class PortableToolScriptTests(unittest.TestCase):
             ("a folder that a cp1252 pipe cannot carry", "PORTABLE_TOOL_ENV", {"RUNNER_TEMP": str(self.root / "\u6784\u5efa")}),
             ("a version that is no text", "PORTABLE_TOOL_PIN", {"pin": True, "wanted": self.VERSION}),
             ("RUNNER_TEMP is a file", "PORTABLE_TOOL_ERROR", {"RUNNER_TEMP": str(archive)}),
+            ("a list of four addresses", "PORTABLE_TOOL_PIN", {"url": [archive.as_uri()] * 4}),
+            ("an empty list of addresses", "PORTABLE_TOOL_PIN", {"url": []}),
+            ("no address", "PORTABLE_TOOL_PIN", {"url": None}),
+            ("a number where the address belongs", "PORTABLE_TOOL_PIN", {"url": 7}),
+            ("one text that curl reads as two addresses", "PORTABLE_TOOL_PIN", {"url": archive.as_uri().replace("python.zip", "{python.zip,python.zip}")}),
+            ("an option of curl where the address belongs", "PORTABLE_TOOL_PIN", {"url": "-V"}),
         ):
             with self.subTest(case=label):
                 done = self.run_script(archive, **options)
@@ -937,9 +943,11 @@ class PortableToolScriptTests(unittest.TestCase):
         retry_after = (0, 60, 3600)
         # How much longer than asked a wait lasts on a busy machine.
         late = (0, 10, 45, 200, 403.5, 404.25, 582, 600)
+        # How long the machine stands still between the start of the limit and the first attempt; from 589 s on there is none.
+        pauses = (1, 408, 409, 410, 573, 574, 587, 588, 588.5, 589, 590, 3600)
         driver = self.root / "sweep.ps1"
         driver.write_text(textwrap.dedent(r"""
-            param($Script, $Durations, $RetryAfter, $Late)
+            param($Script, $Durations, $RetryAfter, $Late, $Pauses)
             # One call of curl as its manual has it: --max-time cuts one attempt, and a wait between two attempts of
             # --retry is at least the Retry-After of the server.
             function Use-StandIn {
@@ -962,24 +970,32 @@ class PortableToolScriptTests(unittest.TestCase):
                 if ($Seconds) { $global:planned = [Math]::Max($global:planned, $global:clock + $Seconds); $global:clock += $Seconds + $delay }
             }
             # Like the real one it counts whole seconds, so it can be almost one behind.
-            function Get-Uptime { [timespan]::FromSeconds([Math]::Floor(1000 + $global:clock)) }
+            function Get-Uptime { [timespan]::FromSeconds([Math]::Floor(1000 + $global:clock)); $global:clock += $global:pause; $global:pause = 0 }
             Set-Alias -Name "$env:SystemRoot\System32\curl.exe" -Value Use-StandIn
-            foreach ($duration in [double[]]($Durations -split ',')) { foreach ($after in [double[]]($RetryAfter -split ',')) { foreach ($failures in 0..3) { foreach ($delay in [double[]]($Late -split ',')) {
-                $global:clock = 0; $global:calls = 0; $global:planned = 0
+            function Test-Point {
+                $global:clock = 0; $global:calls = 0; $global:planned = 0; $global:pause = $still
+                # A program that ran before the script ended well.
+                $global:LASTEXITCODE = 0
                 try { & $Script -Tool mingw; $end = 'none' } catch { $end = "$_".Split(':')[0] }
-                "$duration $after $failures $delay $global:clock $global:planned $end"
-            } } } }
+                "$duration $after $failures $delay $global:clock $global:planned $end $still"
+            }
+            foreach ($duration in [double[]]($Durations -split ',')) { foreach ($failures in 0..3) {
+                $still = 0
+                foreach ($after in [double[]]($RetryAfter -split ',')) { foreach ($delay in [double[]]($Late -split ',')) { Test-Point } }
+                $after = $delay = 0
+                foreach ($still in [double[]]($Pauses -split ',')) { Test-Point }
+            } }
         """), encoding="utf-8")
         pin = {"version": "13.1.0", "url": "https://example.invalid/a", "folder": "mingw64", "sha256": "0" * 64}
         (self.tools / "portable-tools.json").write_text(json.dumps({"mingw": pin}), encoding="utf-8")
         done = subprocess.run(
             ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(driver), str(self.tools / "install-portable-tool.ps1"),
-             ",".join(map(str, durations)), ",".join(map(str, retry_after)), ",".join(map(str, late))],
+             *(",".join(map(str, values)) for values in (durations, retry_after, late, pauses))],
             env={**os.environ, "RUNNER_TEMP": str(self.runner_temp), "GITHUB_PATH": str(self.root / "path"), "GITHUB_ENV": str(self.root / "env")},
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
         )
         points = [line.split() for line in done.stdout.splitlines()]
-        self.assertEqual(len(points), len(durations) * len(retry_after) * 4 * len(late), done.stdout[-2000:] + done.stderr)
+        self.assertEqual(len(points), len(durations) * 4 * (len(retry_after) * len(late) + len(pauses)), done.stdout[-2000:] + done.stderr)
         # The shortest job that calls the script must have time left to say why it failed.
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
         jobs = [block for block in re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:$)", workflow) if "install-portable-tool.ps1" in block]
@@ -988,11 +1004,11 @@ class PortableToolScriptTests(unittest.TestCase):
         # The latest moment to which an attempt ran or a wait was meant to run.
         self.assertLess(590, shortest / 3)
         self.assertEqual([point for point in points if float(point[5]) > 590][:5], [])
-        self.assertEqual(max(float(point[4]) for point in points if point[3] == "0"), 560, "every wait on time")
+        self.assertEqual(max(float(point[4]) for point in points if (point[3], point[7]) == ("0", "0")), 560, "every wait on time")
         wrong = []
         for point in points:
             duration, _, failures, delay, took = map(float, point[:5])
-            clock, works = 0.0, False
+            clock, works = float(point[7]), False
             for attempt, wait in enumerate((0, 5, 15)):
                 if 589 - int(clock) <= wait:
                     break

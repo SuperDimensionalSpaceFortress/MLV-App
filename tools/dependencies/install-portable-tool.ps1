@@ -28,6 +28,8 @@ foreach ($name in 'RUNNER_TEMP', 'GITHUB_PATH', 'GITHUB_ENV') {
 if ($env:RUNNER_TEMP -cnotmatch '^[ -:<-~]+\z') { throw "PORTABLE_TOOL_ENV: RUNNER_TEMP holds a semicolon or a letter outside ASCII: $env:RUNNER_TEMP" }
 $pin = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'portable-tools.json') -Raw | ConvertFrom-Json).$Tool
 if ("$($pin.sha256)" -cnotmatch '^[0-9a-f]{64}\z') { throw "PORTABLE_TOOL_PIN: portable-tools.json holds no SHA-256 for $Tool" }
+# One address: curl gives each address of a list, or of a pattern like {a,b}, its own time, and takes a leading - for an option.
+if ($pin.url -isnot [string] -or $pin.url -cnotmatch '^[a-z]+://[^\s{}\[\]]+\z') { throw "PORTABLE_TOOL_PIN: portable-tools.json holds no single address for $Tool" }
 # One plain name: the tool then lies directly in the new folder, and no value leads to one of an earlier job.
 if ("$($pin.folder)" -cnotmatch '^[0-9A-Za-z_-]+\z') { throw "PORTABLE_TOOL_FOLDER: portable-tools.json names the folder '$($pin.folder)' for $Tool, not one plain name" }
 if ($Tool -eq 'python') {
@@ -43,6 +45,7 @@ $archive = Join-Path $folder 'archive'
 # not retry: it would wait as long as a Retry-After of the server says, and with --retry-max-time it gives up with exit
 # code 0. Get-Uptime does not jump; it counts whole seconds, so one second of the 590 stays unused.
 $start = Get-Uptime
+$failure = 'the time limit passed before the first attempt'
 function Get-SecondsLeft { 589 - [int]((Get-Uptime) - $start).TotalSeconds }
 foreach ($wait in 0, 5, 15) {
     if ((Get-SecondsLeft) -le $wait) { break }
@@ -52,9 +55,10 @@ foreach ($wait in 0, 5, 15) {
     # -q first: no curlrc of the account is read.
     & "$env:SystemRoot\System32\curl.exe" -q --fail --silent --show-error --location --proto '=https,file' --proto-redir '=https' `
         --connect-timeout 30 --max-time ([Math]::Min(180, $left)) --output $archive $pin.url
-    if ($LASTEXITCODE -eq 0) { break }
+    $failure = if ($LASTEXITCODE -ne 0) { "curl ended with code $LASTEXITCODE" }
+    if (-not $failure) { break }
 }
-if ($LASTEXITCODE -ne 0) { throw "PORTABLE_TOOL_DOWNLOAD: curl ended with code $LASTEXITCODE for $($pin.url)" }
+if ($failure) { throw "PORTABLE_TOOL_DOWNLOAD: $failure for $($pin.url)" }
 $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($actual -cne $pin.sha256) { throw "PORTABLE_TOOL_HASH: $($pin.url) has SHA-256 $actual, the repository pins $($pin.sha256)" }
 & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $folder
