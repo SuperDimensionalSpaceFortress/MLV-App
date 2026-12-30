@@ -2235,6 +2235,38 @@ TEST(LookAssistSamplerProcess, TheTimesOfAChildCountFromTheStartOfTheTask)
               told.result.recordFields().section(QLatin1Char(' '), 4).toStdString());
 }
 
+/* The key on bbeea242: launch_ms ends when the child has started. The player asks whether to stop directly before the start (its fifth
+ * question here) and directly after it (the sixth). Two seconds in the first belong to launch_ms, two seconds in the second do not. The
+ * limits have a clock of their own, which goes on in both, and with it the time of the first sample. */
+TEST(LookAssistSamplerProcess, TheLaunchTimeOfAChildEndsWithItsStart)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const auto child = childFor(path);
+    for (const int question : {5, 6})
+    {
+        int asked = 0;
+        qint64 askedAt = -1, heldFor = -1;
+        QElapsedTimer clock;
+        clock.start();   // before the call, so no time of the call is later than this clock says
+        const auto outcome = outcomeOf(child, clipJob(path, 2, 1), [&] {
+            if (++asked != question) return false;
+            askedAt = clock.elapsed();
+            QElapsedTimer held;
+            held.start();
+            QThread::msleep(2000);
+            heldFor = held.elapsed();
+            return false;
+        });
+        ASSERT_EQ(std::string(), outcome.fallback.toStdString());
+        ASSERT_TRUE(heldFor >= 1900);
+        ASSERT_TRUE(outcome.times.launchMs != -1);
+        if (question == 5) ASSERT_TRUE(outcome.times.launchMs >= heldFor);
+        else ASSERT_TRUE(outcome.times.launchMs <= askedAt);
+        ASSERT_TRUE(outcome.times.firstSampleMs >= outcome.times.launchMs && outcome.times.firstSampleMs >= heldFor);
+    }
+}
+
 /* The key on ac56540a: the log says when the first and the last sample were seen, in the numbers that the limits were asked with. On a
  * fake clock, over every time input of the wait: how long one wait may be, how long the player is held up after it, when the first
  * sample comes, and how far apart the samples are, on both sides of both limits. */
