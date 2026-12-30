@@ -1651,7 +1651,7 @@ int BatchRunner::exportRenderedVideoFile(
     const bool cancelled = BatchRenderCancelScope::cancelled();
     bool encoded = false;
     if( cancelled || writeFailed || reconstructionFailed )
-        pipeline.cancel();
+        failedExitStep( [&]() { pipeline.cancel(); } );
     else
     {
         const double drainStart = stageTiming.start();
@@ -1669,10 +1669,12 @@ int BatchRunner::exportRenderedVideoFile(
     freeProcessingObject( processingObject );
 
     auto cancelAfterEncode = [&]() {
-        const QString partialRemoved = removeRenderedPartial( partialPath );
-        BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=%2/%3 partial_removed=%4\n")
-            .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
-                 partialRemoved.isEmpty() ? QStringLiteral("none") : partialRemoved));
+        failedExitStep( [&]() {
+            const QString partialRemoved = removeRenderedPartial( partialPath );
+            BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=%2/%3 partial_removed=%4\n")
+                .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
+                     partialRemoved.isEmpty() ? QStringLiteral("none") : partialRemoved));
+        } );
         return 4;
     };
     if( cancelled || BatchRenderCancelScope::cancelled() ) return cancelAfterEncode();
