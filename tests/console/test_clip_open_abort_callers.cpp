@@ -234,7 +234,11 @@ TEST(ClipOpenAbortCallersWiring, SlidersThatDescribeNoReceiptAreNeverSaved)
     const QString rename = bodyBetween(source, QStringLiteral("void MainWindow::renameActiveClip( void )"),
                                        QStringLiteral("void MainWindow::retryClipReopenAfterPrepAbort( int row )"));
     ASSERT_TRUE(rename.contains(QStringLiteral(
-        "if( !clipOpenAbortedForPrep( reopenResult ) ) setSliders( ACTIVE_RECEIPT, false );")));
+        "    if( !clipOpenAbortedForPrep( reopenResult ) )\n"
+        "    {\n"
+        "        setSliders( ACTIVE_RECEIPT, false );\n"
+        "        refreshKeptGradeThumbnail();\n"
+        "    }\n")));
     ASSERT_EQ(rename.count(QStringLiteral("setSliders(")), 1);
     const QString session = bodyBetween(source, QStringLiteral("void MainWindow::openSession(QString fileNameSession)"),
                                         QStringLiteral("void MainWindow::saveSession(QString fileName)"));

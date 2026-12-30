@@ -11977,14 +11977,19 @@ look_assist_lifecycle::AutomatedLook MainWindow::automatedLookState()
         || ( m_cutInLookPending && m_cutInLookPending == m_lookAssistDeferredGeneration )
         || m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0
         || m_lookAssistFallbackRetryInProgress;
-    look.needsCurve = receipt->lookAssistDynamic() && getMlvFrames( m_pMlvObject ) > 1
-        && m_keptEditedGradeReceipt != receipt;   // a kept grade is complete with the curve it was saved with, or with none
+    // A kept grade is complete with the curve it was saved with, or with none. Keys past the end of this clip belong to a longer
+    // one and give every frame the same value: an automated start is refused at once, because no sample is coming.
+    lookassist::LookAssistKeyframeCurve own;
+    const bool keptComplete = m_keptEditedGradeReceipt == receipt
+        && ( !lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &own )
+             || look_assist_lifecycle::savedCurveFitsClip( own, getMlvFrames( m_pMlvObject ) ) );
+    look.needsCurve = receipt->lookAssistDynamic() && getMlvFrames( m_pMlvObject ) > 1 && !keptComplete;
     look.safetyFallback = m_lookAssistSafetyFallbackReceipts.contains( receipt );
     look.curveApplied = m_activeDynamicLookReceipt == receipt
         && hasMeasuredLookCurve( m_activeDynamicLookCurve )
         && m_activeDynamicLookCurve.serialize() == lookassist::canonicalizeLookAssistKeyframes( receipt->lookAssistKeyframes() );
-    look.gradeChanged = !look.curveApplied && m_activeDynamicLookReceipt == receipt
-        && measuredLookCurveGrade( m_activeDynamicLookCurve ) == look_assist_lifecycle::SampledGrade::Changed;
+    look.gradeChanged = !look.curveApplied && ( m_keptEditedGradeReceipt == receipt || ( m_activeDynamicLookReceipt == receipt
+        && measuredLookCurveGrade( m_activeDynamicLookCurve ) == look_assist_lifecycle::SampledGrade::Changed ) );
     look.setDynamicWork( m_dynamicLookAssistSampler.isSamplingInFlight(), isDynamicAutoCalibrationWaitActive(),
                          m_failedAutomatedLookGeneration, m_dynamicLookAssistSampler.generation() );
     return look;
@@ -19220,7 +19225,9 @@ void MainWindow::openSession(QString fileNameSession)
                         SESSION_LAST_CLIP->setMark( mark );
 
                         readXmlElementsFromFile( &Rxml, SESSION_LAST_CLIP, versionMasxml );
-                        look_assist_lifecycle::resolveSessionManualEdit( *SESSION_LAST_CLIP );
+                        const bool fellBack = look_assist_lifecycle::resolveSessionManualEdit( *SESSION_LAST_CLIP );
+                        if( fellBack ) m_lookAssistSafetyFallbackReceipts.insert( SESSION_LAST_CLIP );
+                        else m_lookAssistSafetyFallbackReceipts.remove( SESSION_LAST_CLIP );   // a new receipt can get the address of a deleted one
                         // r3 (key3 INV-2, Dot B3): a failed open takes no settings, thumbnail or active row from
                         // the clip that is still loaded.
                         const SessionClipOpenFailurePlan plan = sessionClipOpenPlan( openResult, lastOpenedRow );
@@ -20457,6 +20464,7 @@ void MainWindow::pasteReceiptFromClipboardTo(int row)
     if( row == SESSION_ACTIVE_CLIP_ROW && !m_slidersDetachedFromReceipt )
     {
         setSliders( GET_RECEIPT(row), true );
+        refreshKeptGradeThumbnail();
     }
 }
 
@@ -21501,11 +21509,13 @@ void MainWindow::keepEditedLookGrade( ReceiptSettings *receipt )
 {
     m_keptEditedGradeReceipt = receipt;
     m_lastLookAssistWbBounds = LookAssistWhiteBalanceBounds();   // the bounds of another clip never shape a sample of this one
+    m_lastLookAssistAnalysisFrame = -1;                          // nor does its frame choose the icon
+    const bool fellBack = m_lookAssistSafetyFallbackReceipts.contains( receipt );
     const QString named = receipt->lookAssistFlavor();
     const QString flavor = named.isEmpty() ? lookAssistFlavorName( currentLookAssistFlavor() ) : named;
     labelFollowsActiveSliders( receipt );
-    if( receipt->lookAssistGradeLanded() )
-        m_lookAssistFlavorOutcome.landed( receipt, flavor, m_lookAssistSafetyFallbackReceipts.contains( receipt ) );
+    if( receipt->lookAssistGradeLanded() || fellBack )
+        m_lookAssistFlavorOutcome.landed( receipt, flavor, fellBack );
     else m_lookAssistFlavorOutcome.baselineRestored( receipt );
     m_lookAssistApplied.markApplied( receipt );
     updateLookLabel();
@@ -26403,15 +26413,18 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
             cdui->checkBoxRawWhiteLevel->isChecked(),
             cdui->checkBoxRawCorrectEnable->isChecked()
         };
+        // Single values pasted onto a kept grade are one more edit: what lies under it stays. The look of another receipt cleared the
+        // mark above.
+        const bool pasteUnderGrade = paste && !look_assist_lifecycle::keepsEditedGrade( *receiptTarget );
         receiptTarget->setLookAssistGradeLanded( export_receipt::lookAssistGradeLandedAfterPaste(
             receiptTarget->lookAssistGradeLanded(),
             receiptSource->lookAssistGradeLanded(),
             receiptTarget == receiptSource,
-            paste,
+            pasteUnderGrade,
             lookAssistPasteMask ) );
         if( paste && lookAssistPasteMask.touchesAnyLookAssistField() && receiptTarget != receiptSource )
         {
-            m_lookAssistSafetyFallbackReceipts.remove( receiptTarget );
+            if( pasteUnderGrade ) m_lookAssistSafetyFallbackReceipts.remove( receiptTarget );
             m_lookAssistAnalysisCache.invalidateReceipt( receiptTarget );
         }
     }
@@ -26520,6 +26533,7 @@ int MainWindow::showFileInEditor( int row, quint64 nextTicket )
     recordLoadedClipReceipt( m_loadedClipFileName, row );
     //Set sliders to receipt
     setSliders( GET_RECEIPT( row ), false );
+    refreshKeptGradeThumbnail();
 
     //Repaint the tables
     ui->listViewSession->reset();
@@ -26820,6 +26834,15 @@ void MainWindow::refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetRe
     if( !activeClip || activeClip->getReceipt() != targetReceipt ) return;
     const int thumbFrame = m_lastLookAssistAnalysisFrame >= 0 ? m_lastLookAssistAnalysisFrame : 0;
     previewPicture( SESSION_ACTIVE_CLIP_ROW, thumbFrame, true );
+}
+
+// No grade lands for a kept receipt, so nothing else draws its icon with the edit.
+void MainWindow::refreshKeptGradeThumbnail()
+{
+    if( SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT || m_keptEditedGradeReceipt != ACTIVE_RECEIPT ) return;
+    drainLookAssistWorkers( "kept_grade_thumbnail" );
+    if( !waitForRenderThreadIdleBeforeCoreMutation( "kept-grade-thumbnail" ) ) return;
+    refreshActiveClipLookAssistThumbnail( ACTIVE_RECEIPT );
 }
 
 void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
@@ -29825,8 +29848,8 @@ void MainWindow::on_horizontalSliderContrastGradient_valueChanged(int position)
 
 void MainWindow::on_horizontalSliderTemperature_valueChanged(int position)
 {
-    invalidateLookAssistAsyncOnManualEdit( "temperature" );
     const int dTemp = position - m_lastSliderTemperatureValue;
+    if( dTemp != 0 ) invalidateLookAssistAsyncOnManualEdit( "temperature" );   // the eyedropper calls this when it changed nothing, too
     m_lastSliderTemperatureValue = position;
     if( !m_setSliders && m_lookAssistProgrammaticSliderUpdateDepth == 0 && dTemp != 0 )
     {
@@ -29849,8 +29872,8 @@ void MainWindow::on_horizontalSliderTemperature_valueChanged(int position)
 
 void MainWindow::on_horizontalSliderTint_valueChanged(int position)
 {
-    invalidateLookAssistAsyncOnManualEdit( "tint" );
     const int dTint = position - m_lastSliderTintValue;
+    if( dTint != 0 ) invalidateLookAssistAsyncOnManualEdit( "tint" );
     m_lastSliderTintValue = position;
     if( !m_setSliders && m_lookAssistProgrammaticSliderUpdateDepth == 0 && dTint != 0 )
     {
@@ -35059,7 +35082,11 @@ void MainWindow::renameActiveClip( void )
     const int reopenResult = openMlv( ACTIVE_CLIP->getPath() );
     m_frameChanged = false;
     // A refused reopen applies nothing to the empty object; the sliders were saved into this receipt above.
-    if( !clipOpenAbortedForPrep( reopenResult ) ) setSliders( ACTIVE_RECEIPT, false );
+    if( !clipOpenAbortedForPrep( reopenResult ) )
+    {
+        setSliders( ACTIVE_RECEIPT, false );
+        refreshKeptGradeThumbnail();
+    }
     if( clipOpenAbortedForPrep( reopenResult ) ) retryClipReopenAfterPrepAbort( SESSION_ACTIVE_CLIP_ROW );
 }
 
@@ -36024,6 +36051,7 @@ void MainWindow::exportHandler( void )
             setSliders( GET_RECEIPT( m_lastClipBeforeExport ), false );
         }
         SET_ACTIVE_CLIP_IDX( m_lastClipBeforeExport );
+        if( !reopenResult ) refreshKeptGradeThumbnail();
         if( clipOpenAbortedForPrep( reopenResult ) ) retryClipReopenAfterPrepAbort( m_lastClipBeforeExport );
         //Unblock GUI
         setEnabled( true );

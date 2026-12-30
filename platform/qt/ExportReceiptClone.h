@@ -1,6 +1,7 @@
 #ifndef EXPORTRECEIPTCLONE_H
 #define EXPORTRECEIPTCLONE_H
 
+#include "LookAssistLifecyclePolicy.h"
 #include "ReceiptSettings.h"
 #include "../../src/batch/LookAssistAnalysis.h"
 
@@ -299,6 +300,8 @@ inline void copyLookAssistAndRawLevelsForExport( ReceiptSettings *dst,
     dst->setLookAssistBaselineStretchY( src->lookAssistBaselineStretchY() );
     dst->setLookAssistBaselineGradationCurve( src->lookAssistBaselineGradationCurve() );
     dst->setLookAssistManualEdit( src->lookAssistManualEdit() );   // an edited grade is kept in a clone that is not frozen, too
+    if( look_assist_lifecycle::keepsEditedGrade( *src ) )          // and no grade lands on it that could say what lies under the edit
+        dst->setLookAssistGradeLanded( src->lookAssistGradeLanded() );
 
     dst->setExportSnapshot( freezeLookAssist );
 }

@@ -592,19 +592,19 @@ inline bool exportsFixedGrade( Receipt &r, bool hasCurve, bool curveStillComing 
     return keepsEditedGrade( r ) && !hasCurve && !curveStillComing;
 }
 
-// What the session file says: 0 not edited, 1 an edited grade, 2 an edit with no look under it, because no grade landed or the
-// safety fallback put the baseline back.
+// What the session file says: 0 not edited, 1 an edited grade, 2 an edit with no look under it, because no grade landed, 3 an edit
+// with no look under it, because the safety fallback put the baseline back.
 template<class Receipt>
 inline const char *sessionManualEdit( Receipt &r, bool fellBack )
 {
-    return r.lookAssistManualEdit() != 1 ? "0" : r.lookAssistGradeLanded() && !fellBack ? "1" : "2";
+    return r.lookAssistManualEdit() != 1 ? "0" : fellBack ? "3" : r.lookAssistGradeLanded() ? "1" : "2";
 }
 
 // Any other text says nothing, like a file without the element.
 inline int sessionManualEditValue( const QString &text )
 {
     const QString value = text.trimmed();
-    return value == QLatin1String( "0" ) ? 0 : value == QLatin1String( "1" ) ? 1 : value == QLatin1String( "2" ) ? 2 : -1;
+    return value.size() == 1 && value.at( 0 ) >= QLatin1Char( '0' ) && value.at( 0 ) <= QLatin1Char( '3' ) ? value.at( 0 ).unicode() - '0' : -1;
 }
 
 // A baseline temperature of 0 or less has not been resolved yet, so temperature and tint say nothing.
@@ -619,17 +619,27 @@ inline bool differsFromBaseline( Receipt &r )
              && ( r.temperature() != r.lookAssistBaselineTemperature() || r.tint() != r.lookAssistBaselineTint() ) );
 }
 
-// A session file that does not say whether its grade was edited: saved values that differ from the baseline stay.
+// Every look moves contrast, pivot, shadows and highlights together, so one of them alone was moved by hand. A saved curve, or a
+// gradation curve to go back to, is there only after a landing.
 template<class Receipt>
-inline void resolveSessionManualEdit( Receipt &r )
+inline bool holdsALook( Receipt &r )
 {
-    if( r.lookAssistManualEdit() == 2 )
-    {
-        r.setLookAssistGradeLanded( false );
-        r.setLookAssistManualEdit( 1 );
-    }
-    if( r.lookAssistManualEdit() != -1 ) return;
-    r.setLookAssistManualEdit( r.lookAssistEnabled() && r.lookAssistBaselineValid() && differsFromBaseline( r ) ? 1 : 0 );
+    return !r.lookAssistKeyframes().isEmpty() || !r.lookAssistBaselineGradationCurve().isEmpty()
+        || int( r.contrast() != r.lookAssistBaselineContrast() ) + int( r.pivot() != r.lookAssistBaselinePivot() )
+         + int( r.shadows() != r.lookAssistBaselineShadows() ) + int( r.highlights() != r.lookAssistBaselineHighlights() ) > 1;
+}
+
+// A session file that does not say whether its grade was edited: saved values that differ from the baseline stay. True if the file
+// says that the grade under the edit fell back: the window keeps that in a set of its own.
+template<class Receipt>
+inline bool resolveSessionManualEdit( Receipt &r )
+{
+    const int said = r.lookAssistManualEdit();
+    if( said == -1 )
+        r.setLookAssistManualEdit( r.lookAssistEnabled() && r.lookAssistBaselineValid() && differsFromBaseline( r ) ? 1 : 0 );
+    else if( said > 1 ) r.setLookAssistManualEdit( 1 );
+    if( said > 1 || ( said == -1 && r.lookAssistManualEdit() == 1 && !holdsALook( r ) ) ) r.setLookAssistGradeLanded( false );
+    return said == 3;
 }
 
 // What a session file holds for a receipt. A click that makes a grade again puts the baseline on the sliders first. Until the new
@@ -812,7 +822,7 @@ struct AutomatedLook
     bool curveApplied = false;
     bool safetyFallback = false;
     bool failed = false;
-    bool gradeChanged = false;   // the delivered curve was measured on another grade
+    bool gradeChanged = false;   // the delivered curve was measured on another grade, or a kept one belongs to a longer clip
 
     // Sampling and the Dual ISO calibration wait ahead of it both hold the
     // gate. A request refused at the current sampler generation closes it.
