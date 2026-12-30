@@ -68,6 +68,8 @@ extern "C" {
 #include <unistd.h>
 #endif
 
+#include "../common/parent_process.h"
+
 #ifdef QT_WIDGETS_LIB
 #error The pipeline test target must remain buildable without QtWidgets.
 #endif
@@ -2715,24 +2717,6 @@ TEST(BatchRunnerCli, R19_LookAssistExportAndResumePreserveFrozenLevels)
 
 /* The mark: "<width>x<height>@<fps>:<pid of the test run>", and after it, if the test run says what a child may run, "/<filter>". */
 static const char kEncoderStandInVar[] = "MLVAPP_TEST_ENCODER_STANDIN";
-
-/* The process that started this one; -1 when the system does not say. */
-static long long parentProcessId()
-{
-#ifdef Q_OS_WIN
-    long long parent = -1;
-    const HANDLE all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if( all == INVALID_HANDLE_VALUE ) return -1;
-    PROCESSENTRY32W entry;
-    entry.dwSize = sizeof entry;
-    for( BOOL more = Process32FirstW(all, &entry); more && parent < 0; more = Process32NextW(all, &entry) )
-        if( entry.th32ProcessID == GetCurrentProcessId() ) parent = static_cast<long long>(entry.th32ParentProcessID);
-    CloseHandle(all);
-    return parent;
-#else
-    return static_cast<long long>(getppid());
-#endif
-}
 
 struct EncoderMark
 {

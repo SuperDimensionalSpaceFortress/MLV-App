@@ -82,6 +82,8 @@ TEST(SelectionRowsChild, IsOnlyAProcessThatTheRowsStarted)
         qputenv(variable, by_hand);
         if (selection_rows::this_is_a_child()) ++wrong;
     }
+    qputenv(variable, QByteArray::number(parentProcessId())); // what a child of the rows finds
+    if (!selection_rows::this_is_a_child()) ++wrong;
     if (was_set) qputenv(variable, before); else qunsetenv(variable);
     ASSERT_EQ(0, wrong);
 }

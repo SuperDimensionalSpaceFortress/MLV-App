@@ -205,6 +205,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/BatchWorkerPool.h \
     $$REPO_ROOT/platform/qt/BatchManager.h \
     $$REPO_ROOT/tests/common/minitest.h \
+    $$REPO_ROOT/tests/common/parent_process.h \
     $$REPO_ROOT/tests/common/selection_rows.h \
     $$REPO_ROOT/tests/common/test_artifacts.h \
     $$REPO_ROOT/tests/common/test_runtime.h \

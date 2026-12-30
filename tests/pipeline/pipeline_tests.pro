@@ -214,6 +214,7 @@ HEADERS += \
     $$REPO_ROOT/src/processing/ThreadExitCache.h \
     $$REPO_ROOT/platform/qt/Debayered16ReconReusePolicy.h \
     $$REPO_ROOT/tests/common/minitest.h \
+    $$REPO_ROOT/tests/common/parent_process.h \
     $$REPO_ROOT/tests/common/selection_rows.h \
     $$REPO_ROOT/tests/common/test_artifacts.h \
     $$REPO_ROOT/tests/common/test_runtime.h \
