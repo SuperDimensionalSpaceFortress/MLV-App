@@ -16,6 +16,12 @@ namespace {
 constexpr int kFull = DUALISO_PHASE_SOURCE_FULL;
 constexpr int kReduced = DUALISO_PHASE_SOURCE_REDUCED;
 
+// The vote of a run that starts and ends now.
+void voteNow(dualiso_phase_model_t * model, int source, uint32_t frame, int pattern)
+{
+    dualiso_phase_model_vote(model, source, model ? ++model->last_serial : 1, frame, pattern);
+}
+
 int lawPattern(uint32_t offset, uint32_t step, uint32_t n) { return static_cast<int>((offset + step * n) & 3u); }
 
 struct raw_info rawInfo()
@@ -80,7 +86,7 @@ TEST(DualIsoPhaseModel, EveryLawIsLearnedAndPredictedAtAnyFrameNumber)
         {
             dualiso_phase_model_t model = {};
             ASSERT_EQ(0, dualiso_phase_model_predict(&model, kFull, 7));
-            for (uint32_t n = 0; n < 16; ++n) dualiso_phase_model_vote(&model, kFull, n, lawPattern(offset, step, n));
+            for (uint32_t n = 0; n < 16; ++n) voteNow(&model, kFull, n, lawPattern(offset, step, n));
             for (const uint32_t n : {0u, 1u, 2u, 3u, 943u, 0x7fffffffu, 0x80000001u, 0xffffffffu})
                 ASSERT_EQ(lawPattern(offset, step, n) + 1, dualiso_phase_model_predict(&model, kFull, n));
         }
@@ -89,18 +95,18 @@ TEST(DualIsoPhaseModel, EveryLawIsLearnedAndPredictedAtAnyFrameNumber)
 TEST(DualIsoPhaseModel, EightAgreeingVotesAreNeededAndOneContradictionEndsTheTrust)
 {
     dualiso_phase_model_t model = {};
-    for (uint32_t n = 0; n < 7; ++n) dualiso_phase_model_vote(&model, kFull, n, lawPattern(1, 3, n));
+    for (uint32_t n = 0; n < 7; ++n) voteNow(&model, kFull, n, lawPattern(1, 3, n));
     ASSERT_EQ(0, dualiso_phase_model_predict(&model, kFull, 7));
-    dualiso_phase_model_vote(&model, kFull, 7, lawPattern(1, 3, 7));
+    voteNow(&model, kFull, 7, lawPattern(1, 3, 7));
     ASSERT_EQ(lawPattern(1, 3, 8) + 1, dualiso_phase_model_predict(&model, kFull, 8));
-    for (uint32_t n = 8; n < 100; ++n) dualiso_phase_model_vote(&model, kFull, n, lawPattern(1, 3, n));
+    for (uint32_t n = 8; n < 100; ++n) voteNow(&model, kFull, n, lawPattern(1, 3, n));
     ASSERT_EQ(DUALISO_PHASE_VOTES, model.count[kFull]);
 
-    dualiso_phase_model_vote(&model, kFull, 100, lawPattern(2, 3, 100));  // one wrong vote
+    voteNow(&model, kFull, 100, lawPattern(2, 3, 100));  // one wrong vote
     for (uint32_t n = 101; n < 101 + DUALISO_PHASE_VOTES; ++n)
     {
         ASSERT_EQ(0, dualiso_phase_model_predict(&model, kFull, n));
-        dualiso_phase_model_vote(&model, kFull, n, lawPattern(1, 3, n));
+        voteNow(&model, kFull, n, lawPattern(1, 3, n));
     }
     ASSERT_EQ(lawPattern(1, 3, 200) + 1, dualiso_phase_model_predict(&model, kFull, 200));  // it has left the set
 }
@@ -108,7 +114,7 @@ TEST(DualIsoPhaseModel, EightAgreeingVotesAreNeededAndOneContradictionEndsTheTru
 TEST(DualIsoPhaseModel, EvenFramesAloneLeaveTheOddFramesOpen)
 {
     dualiso_phase_model_t model = {};
-    for (uint32_t n = 0; n < 40; n += 2) dualiso_phase_model_vote(&model, kFull, n, lawPattern(2, 3, n));
+    for (uint32_t n = 0; n < 40; n += 2) voteNow(&model, kFull, n, lawPattern(2, 3, n));
     ASSERT_EQ(0, dualiso_phase_model_predict(&model, kFull, 41));
     ASSERT_EQ(lawPattern(2, 3, 42) + 1, dualiso_phase_model_predict(&model, kFull, 42));
 }
@@ -117,13 +123,13 @@ TEST(DualIsoPhaseModel, ARepeatedPairAddsNothing)
 {
     dualiso_phase_model_t model = {};
     for (int again = 0; again < 50; ++again)
-        for (uint32_t n = 0; n < 7; ++n) dualiso_phase_model_vote(&model, kFull, n, lawPattern(2, 3, n));
+        for (uint32_t n = 0; n < 7; ++n) voteNow(&model, kFull, n, lawPattern(2, 3, n));
     ASSERT_EQ(7, model.count[kFull]);
     ASSERT_EQ(0, dualiso_phase_model_predict(&model, kFull, 9));
     // The same frame with another pattern is another pair, and it contradicts.
-    for (uint32_t n = 7; n < 10; ++n) dualiso_phase_model_vote(&model, kFull, n, lawPattern(2, 3, n));
+    for (uint32_t n = 7; n < 10; ++n) voteNow(&model, kFull, n, lawPattern(2, 3, n));
     ASSERT_NE(0, dualiso_phase_model_predict(&model, kFull, 10));
-    dualiso_phase_model_vote(&model, kFull, 9, lawPattern(3, 3, 9));
+    voteNow(&model, kFull, 9, lawPattern(3, 3, 9));
     ASSERT_EQ(0, dualiso_phase_model_predict(&model, kFull, 10));
 }
 
@@ -132,42 +138,84 @@ TEST(DualIsoPhaseModel, RedAReplayOfPairsInTheSetDoesNotOutlastAContradiction)
 {
     // A reduced frame contradicts eight full votes, then the same eight full pairs are measured again.
     dualiso_phase_model_t model = {};
-    for (uint32_t n = 0; n < 8; ++n) dualiso_phase_model_vote(&model, kFull, n, lawPattern(2, 3, n));
+    for (uint32_t n = 0; n < 8; ++n) voteNow(&model, kFull, n, lawPattern(2, 3, n));
     ASSERT_EQ(lawPattern(2, 3, 20) + 1, dualiso_phase_model_predict(&model, kFull, 20));
-    dualiso_phase_model_vote(&model, kReduced, 16, lawPattern(3, 3, 16));
+    voteNow(&model, kReduced, 16, lawPattern(3, 3, 16));
     ASSERT_EQ(0, dualiso_phase_model_predict(&model, kFull, 20));
-    for (uint32_t n = 0; n < 8; ++n) dualiso_phase_model_vote(&model, kFull, n, lawPattern(2, 3, n));
+    for (uint32_t n = 0; n < 8; ++n) voteNow(&model, kFull, n, lawPattern(2, 3, n));
     ASSERT_EQ(0, dualiso_phase_model_predict(&model, kFull, 20));
 
     // The same inside one source: after a replay of frames 1..15, sixteen new pairs are needed and not one.
     dualiso_phase_model_t one = {};
-    for (uint32_t n = 0; n < 16; ++n) dualiso_phase_model_vote(&one, kFull, n, lawPattern(2, 3, n));
-    dualiso_phase_model_vote(&one, kFull, 17, lawPattern(3, 3, 17));
-    for (uint32_t n = 1; n < 16; ++n) dualiso_phase_model_vote(&one, kFull, n, lawPattern(2, 3, n));
+    for (uint32_t n = 0; n < 16; ++n) voteNow(&one, kFull, n, lawPattern(2, 3, n));
+    voteNow(&one, kFull, 17, lawPattern(3, 3, 17));
+    for (uint32_t n = 1; n < 16; ++n) voteNow(&one, kFull, n, lawPattern(2, 3, n));
     for (uint32_t n = 18; n < 34; ++n)
     {
         ASSERT_EQ(0, dualiso_phase_model_predict(&one, kFull, 40));
-        dualiso_phase_model_vote(&one, kFull, n, lawPattern(2, 3, n));
+        voteNow(&one, kFull, n, lawPattern(2, 3, n));
     }
     ASSERT_EQ(lawPattern(2, 3, 40) + 1, dualiso_phase_model_predict(&one, kFull, 40));
+}
+
+// A vote is as old as the start of its run. Reduced frame 8 starts before the full frames 9..24 and ends after them.
+TEST(DualIsoPhaseModel, RedAVoteThatArrivesLateKeepsItsAge)
+{
+    dualiso_phase_model_t model = {};
+    for (uint32_t n = 0; n < 8; ++n) voteNow(&model, kFull, n, lawPattern(2, 3, n));
+    const uint64_t early = ++model.last_serial;
+    for (uint32_t n = 9; n < 25; ++n) voteNow(&model, kFull, n, lawPattern(2, 3, n));
+    dualiso_phase_model_vote(&model, kReduced, early, 8, 3);
+    ASSERT_NE(lawPattern(2, 3, 8), 3);
+    ASSERT_EQ(lawPattern(2, 3, 26) + 1, dualiso_phase_model_predict(&model, kFull, 26));
+    dualiso_phase_model_vote(&model, kFull, early, 8, 3);  // older than the whole set of its own source too
+    ASSERT_EQ(lawPattern(2, 3, 26) + 1, dualiso_phase_model_predict(&model, kFull, 26));
+}
+
+// The same runs, started in one order and ended in any other, leave the same votes and so the same answers.
+TEST(DualIsoPhaseModel, TheOrderInWhichRunsEndDoesNotMatter)
+{
+    uint32_t state = 98765u;
+    const auto next = [&state](uint32_t range) { state = state * 1664525u + 1013904223u; return (state >> 16) % range; };
+    int answered = 0;
+    for (int round = 0; round < 5000; ++round)
+    {
+        struct Run { uint64_t serial; int source; uint32_t frame; int pattern; };
+        std::vector<Run> runs;
+        const uint32_t count = 1 + next(48), wrongOneIn = next(2) ? 1000 : 20;
+        for (uint32_t k = 0; k < count; ++k)
+            runs.push_back({k + 1, next(4) ? kFull : kReduced, k, next(wrongOneIn) ? lawPattern(2, 3, k) : 0});
+        dualiso_phase_model_t inOrder = {}, anyOrder = {};
+        for (const Run & r : runs) dualiso_phase_model_vote(&inOrder, r.source, r.serial, r.frame, r.pattern);
+        for (size_t k = runs.size(); k > 1; --k) std::swap(runs[k - 1], runs[next(static_cast<uint32_t>(k))]);
+        for (const Run & r : runs) dualiso_phase_model_vote(&anyOrder, r.source, r.serial, r.frame, r.pattern);
+        for (const int source : {kFull, kReduced})
+            for (uint32_t n = 100; n < 104; ++n)
+            {
+                const int answer = dualiso_phase_model_predict(&inOrder, source, n);
+                ASSERT_EQ(answer, dualiso_phase_model_predict(&anyOrder, source, n));
+                answered += answer != 0;
+            }
+    }
+    ASSERT_TRUE(answered > 1000);
 }
 
 TEST(DualIsoPhaseModel, TheOtherSourceTakesTrustAwayAndNeverGivesAny)
 {
     dualiso_phase_model_t model = {};
-    for (uint32_t n = 0; n < 16; ++n) dualiso_phase_model_vote(&model, kReduced, n, lawPattern(2, 3, n));
+    for (uint32_t n = 0; n < 16; ++n) voteNow(&model, kReduced, n, lawPattern(2, 3, n));
     ASSERT_EQ(0, dualiso_phase_model_predict(&model, kFull, 16));
     ASSERT_EQ(lawPattern(2, 3, 16) + 1, dualiso_phase_model_predict(&model, kReduced, 16));
-    dualiso_phase_model_vote(&model, kFull, 16, lawPattern(3, 3, 16));
+    voteNow(&model, kFull, 16, lawPattern(3, 3, 16));
     ASSERT_EQ(0, dualiso_phase_model_predict(&model, kReduced, 17));
     // A contradiction older than every vote of the set no longer counts: the clip was measured since.
-    for (uint32_t n = 17; n < 33; ++n) dualiso_phase_model_vote(&model, kReduced, n, lawPattern(2, 3, n));
+    for (uint32_t n = 17; n < 33; ++n) voteNow(&model, kReduced, n, lawPattern(2, 3, n));
     ASSERT_EQ(lawPattern(2, 3, 33) + 1, dualiso_phase_model_predict(&model, kReduced, 33));
 
     // It settles no open question either: even frames leave steps 1 and 3, an odd vote of the other source does not choose.
     dualiso_phase_model_t open = {};
-    for (uint32_t n = 0; n < 32; n += 2) dualiso_phase_model_vote(&open, kFull, n, lawPattern(2, 3, n));
-    dualiso_phase_model_vote(&open, kReduced, 33, lawPattern(2, 3, 33));
+    for (uint32_t n = 0; n < 32; n += 2) voteNow(&open, kFull, n, lawPattern(2, 3, n));
+    voteNow(&open, kReduced, 33, lawPattern(2, 3, 33));
     ASSERT_EQ(0, dualiso_phase_model_predict(&open, kFull, 35));
 }
 
@@ -194,7 +242,7 @@ TEST(DualIsoPhaseModel, TheAnswerIsAFunctionOfTheSetAndNotOfItsOrder)
         std::vector<std::pair<uint32_t, int>> set;
         for (const auto & v : votes)
         {
-            dualiso_phase_model_vote(&model, kFull, v.first, v.second);
+            voteNow(&model, kFull, v.first, v.second);
             if (std::find(set.begin(), set.end(), v) != set.end()) continue;
             set.push_back(v);
             if (set.size() > 16) set.erase(set.begin());
@@ -219,7 +267,7 @@ TEST(DualIsoPhaseModel, TheAnswerIsAFunctionOfTheSetAndNotOfItsOrder)
         {
             for (size_t k = set.size(); k > 1; --k) std::swap(set[k - 1], set[next(static_cast<uint32_t>(k))]);
             dualiso_phase_model_t again = {};
-            for (const auto & v : set) dualiso_phase_model_vote(&again, kFull, v.first, v.second);
+            for (const auto & v : set) voteNow(&again, kFull, v.first, v.second);
             ASSERT_EQ(expected, dualiso_phase_model_predict(&again, kFull, asked));
         }
     }
@@ -230,11 +278,11 @@ TEST(DualIsoPhaseModel, TheAnswerIsAFunctionOfTheSetAndNotOfItsOrder)
 TEST(DualIsoPhaseModel, OutOfRangeVotesAndNullModelsAreIgnored)
 {
     dualiso_phase_model_t model = {};
-    dualiso_phase_model_vote(&model, kFull, 1, -1);
-    dualiso_phase_model_vote(&model, kFull, 1, 4);
-    dualiso_phase_model_vote(&model, -1, 1, 0);
-    dualiso_phase_model_vote(&model, 2, 1, 0);
-    dualiso_phase_model_vote(nullptr, kFull, 1, 0);
+    voteNow(&model, kFull, 1, -1);
+    voteNow(&model, kFull, 1, 4);
+    voteNow(&model, -1, 1, 0);
+    voteNow(&model, 2, 1, 0);
+    voteNow(nullptr, kFull, 1, 0);
     ASSERT_EQ(0, model.count[kFull]);
     ASSERT_EQ(0, model.count[kReduced]);
     ASSERT_EQ(0, dualiso_phase_model_predict(nullptr, kFull, 1));
@@ -291,7 +339,7 @@ TEST(DualIsoPhaseModel, ReportsTheCostPerFrame)
         checksum += dualiso_phase_model_predict(&model, kFull, n);
         checksum += dualiso_phase_model_predict(&model, kReduced, n);
         const int source = n % 2 ? kFull : kReduced;
-        dualiso_phase_model_vote(&model, source, n / 2, lawPattern(2, 3, n / 2));
+        voteNow(&model, source, n / 2, lawPattern(2, 3, n / 2));
     }
     const std::chrono::duration<double, std::nano> took = std::chrono::steady_clock::now() - start;
     std::printf("[phase-model] %.1f ns per frame (checksum %lld)\n", took.count() / frames,
