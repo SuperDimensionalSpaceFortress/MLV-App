@@ -155,7 +155,8 @@ def _run_pytest(files: dict[str, str], *args: str, columns: int = 80, ci: bool =
         for name, text in files.items():
             Path(tmp, name).parent.mkdir(parents=True, exist_ok=True)
             Path(tmp, name).write_text(text, encoding="utf-8", newline="\n")
-        proc = subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", *args], cwd=tmp,
+        # --rootdir: a TEMP inside the checkout lies below its pytest.ini, and the ids would then start at the checkout.
+        proc = subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", f"--rootdir={tmp}", *args], cwd=tmp,
                               capture_output=True, timeout=120, env=env)
     return _raw_text(proc)
 
