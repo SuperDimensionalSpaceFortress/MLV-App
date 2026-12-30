@@ -61,6 +61,7 @@ public:
         QString defaultFlavor;
         ReceiptSettings initialReceipt;
         bool plainLook = false;   // the icon shows initialReceipt as it is: no grade is made
+        int iconFrame = -1;       // the frame of the grade that is owed its icon; -1: the job picks one
         rawlevels::Policy rawPolicy = rawlevels::importPolicy( true );
     };
 
@@ -377,7 +378,14 @@ private:
             };
             if (isHardCancelled()) continue;
             Result result;
-            if (!isCancelledOrPaused()) result = runJob(job, isCancelledOrPaused);
+            try
+            {
+                if (!isCancelledOrPaused()) result = runJob(job, isCancelledOrPaused);
+            }
+            catch (...)
+            {
+                // Out of memory, for example. An exception that leaves the thread ends the app; so this job just has no result.
+            }
             if (isHardCancelled()) continue;
             if (!result.success && isCancelledOrPaused())
             {
@@ -506,7 +514,8 @@ private:
 
         // Keep the lightweight icon renderer, but use the same source as export.
         const uint32_t cutIn = result.gradedReceipt.cutIn();
-        const int analysisFrame = ReceiptApplier::useManualDualIsoAnchor(mlv)
+        const int analysisFrame = job.iconFrame >= 0 ? job.iconFrame
+            : ReceiptApplier::useManualDualIsoAnchor(mlv)
             ? int(CdngSequenceExport::lookAssistAnalysisFrameIndex(cutIn, cutIn))
             : selectRepresentativeAnalysisFrame(mlv, isCancelled);
         if (analysisFrame < 0 || uint64_t(analysisFrame) >= getMlvFrames(mlv)) return result;

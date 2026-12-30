@@ -7,6 +7,7 @@
 #include <QSemaphore>
 #include <QTimer>
 #include <chrono>
+#include <new>
 
 #define MLV_THUMBNAIL_JOB_TEST
 #include "../../platform/qt/SessionThumbnailLookAssistWorker.h"
@@ -261,7 +262,7 @@ struct KeptSession
     void landWithFailedRender()
     {
         clip().receipt.setLookAssistGradeLanded(true);
-        session.graded.notRendered(reinterpret_cast<quintptr>(&clip()));
+        session.graded.notRendered(reinterpret_cast<quintptr>(&clip()), 0);
         queue();
     }
     // Look Assist goes off, and the result of the job that was made before arrives.
@@ -481,11 +482,16 @@ TEST(ThumbnailStaleResult, DroppedResultCountsTheClipOnlyWhenAGradedIconIsThere)
 TEST(ThumbnailStaleResult, FailedRenderLeavesTheClipUnmarked)
 {
     look_assist_lifecycle::GradedThumbnailClips graded;
-    graded.notRendered(1);
+    ASSERT_EQ(-1, graded.owedFrame(1));
+    graded.notRendered(1, 0);
     ASSERT_FALSE(graded.counts(1));
+    ASSERT_EQ(0, graded.owedFrame(1));   // the first frame is a frame
     graded.painted(1);
+    ASSERT_EQ(-1, graded.owedFrame(1));
     graded.painted(2);
-    graded.notRendered(1);
+    graded.notRendered(1, 3);
+    graded.notRendered(1, 7);
+    ASSERT_EQ(7, graded.owedFrame(1));   // of the newest landing
     ASSERT_FALSE(graded.counts(1));
     ASSERT_TRUE(graded.counts(2));
     graded.dropped(1);   // no graded icon is there for this result to count
@@ -775,7 +781,7 @@ TEST(ThumbnailStaleResult, IconOwedToALandedGradeComesFromTheNewJobOnly)
             clip().receipt.setLookAssistFlavor(QStringLiteral("classic"));
             older = iconJob(clip(), 1);
             clip().receipt.setLookAssistGradeLanded(true);
-            session.graded.notRendered(reinterpret_cast<quintptr>(&clip()));
+            session.graded.notRendered(reinterpret_cast<quintptr>(&clip()), 0);
             newer = iconJob(clip(), 2);
         }
         void clearTheFlag() { clip().receipt.setLookAssistGradeLanded(false); session.showKept(); }
@@ -878,7 +884,7 @@ TEST(ThumbnailStaleResult, LandedGradeCountsOnlyWhenNoIconIsOwed)
     kept.session.land(kept.clip(), false);
     ASSERT_TRUE(kept.session.counts(kept.clip()));
     kept.clip().receipt.setLookAssistGradeLanded(true);
-    kept.session.graded.notRendered(reinterpret_cast<quintptr>(&kept.clip()));
+    kept.session.graded.notRendered(reinterpret_cast<quintptr>(&kept.clip()), 0);
     ASSERT_FALSE(kept.session.counts(kept.clip()));
     kept.session.deliver(iconResult(iconJob(kept.clip(), 1)));
     ASSERT_EQ(1, kept.clip().icon);
@@ -901,7 +907,7 @@ TEST(ThumbnailStaleResult, PastedGradeGetsNoIconOfTheGradeBeforeIt)
     const export_receipt::LookAssistPasteMask whole{ true, true, true, true, true, true, true, true, true, true, true, true };
 
     clip.receipt.setLookAssistGradeLanded(true);
-    kept.session.graded.notRendered(reinterpret_cast<quintptr>(&clip));
+    kept.session.graded.notRendered(reinterpret_cast<quintptr>(&clip), 0);
     const Pool::Job job = iconJob(clip, 1);
     pasteLook(clip.receipt, graded, whole);
     ASSERT_TRUE(clip.receipt.lookAssistGradeLanded());
@@ -919,7 +925,7 @@ TEST(ThumbnailStaleResult, PastedGradeGetsNoIconOfTheGradeBeforeIt)
     // A grade that lands here after a paste is the clip's own again.
     pasteLook(clip.receipt, graded, whole);
     clip.receipt.setLookAssistGradeLanded(true);
-    kept.session.graded.notRendered(reinterpret_cast<quintptr>(&clip));
+    kept.session.graded.notRendered(reinterpret_cast<quintptr>(&clip), 0);
     kept.session.deliver(iconResult(iconJob(clip, 2)));
     ASSERT_EQ(2, clip.icon);
 }
@@ -984,12 +990,33 @@ TEST(ThumbnailStaleResult, FallbackLandingPaysAnIconThatIsStillOwed)
         "refreshActiveClipLookAssistThumbnail( receipt, !recoveredFloor );")));
 }
 
-// A source row: an exception that leaves the thread ends the app, so the job is caught where the thread calls it.
+// An exception that leaves the thread ends the app, so the job is caught where the thread calls it: it has no result, and both threads
+// go on. The source is asked first, because without the catch the jobs below would end this process.
 TEST(ThumbnailStaleResult, JobThatThrowsIsCaughtInTheThread)
 {
     ASSERT_TRUE(codeBetween("platform/qt/SessionThumbnailLookAssistWorker.h",
         QStringLiteral("void workerLoop(Worker &worker)"), QStringLiteral("static void renderIcon(")).contains(QStringLiteral(
         "try { if (!isCancelledOrPaused()) result = runJob(job, isCancelledOrPaused); } catch (...) { }")));
+
+    KeptSession kept;
+    QSemaphore thrown;
+    bool allThrown = false;
+    kept.pool.runJob = [&](const Pool::Job &task, const std::function<bool()> &)
+    {
+        if (task.clipPath.toInt() > 4)
+        {
+            allThrown = thrown.tryAcquire(4, 5000);
+            return iconResult(task);
+        }
+        thrown.release();
+        throw std::bad_alloc();
+    };
+    for (int i = 0; i < 5; ++i) kept.queue();   // more that throw than there are threads, then a good one
+    const bool arrived = kept.session.waitForDelivered(1);
+    kept.pool.shutdown();
+    ASSERT_TRUE(arrived && allThrown);
+    ASSERT_EQ(1, kept.session.delivered);
+    ASSERT_EQ(5, kept.clip().icon);
 }
 
 // The window cannot be built headless, so the other rows read source text. Each one catches a change of the text it quotes,
@@ -1020,12 +1047,12 @@ TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
     ASSERT_TRUE(paint >= 0);
     ASSERT_TRUE(decide >= 0);
     ASSERT_TRUE(decide < paint);
-    ASSERT_EQ(4, code.count(QStringLiteral("m_preGradedThumbnailClips")));
+    ASSERT_EQ(5, code.count(QStringLiteral("m_preGradedThumbnailClips")));
     ASSERT_EQ(1, code.count(QStringLiteral("setData(")));
-    // Who gets a job: a clip whose landed grade is owed its icon gets one. What it starts from is quoted in the row above.
+    // Who gets a job: a clip whose own landed grade is owed its icon gets one. The rows above quote the rest of it and what it starts from.
     ASSERT_TRUE(code.contains(QStringLiteral(
         "const bool standsInForLanded = clipReceipt->lookAssistGradeLanded(); if( !clipReceipt->lookAssistEnabled() "
-        "|| ( standsInForLanded && !m_preGradedThumbnailClips.owed( reinterpret_cast<quintptr>( clip ) ) ) ) { return; }")));
+        "|| ( standsInForLanded && ( ")));
     ASSERT_TRUE(code.contains(QStringLiteral("job.initialReceipt = *clipReceipt; job.plainLook = ")));
 }
 
@@ -1070,7 +1097,7 @@ TEST(ThumbnailStaleResult, LandedGradeMarksTheIconAndTheSmokeAsksTheMarks)
         QStringLiteral("void MainWindow::enqueueSessionThumbnailLookAssist(")).endsWith(QStringLiteral(
         "if( previewPicture( SESSION_ACTIVE_CLIP_ROW, thumbFrame, true ) ) "
         "m_preGradedThumbnailClips.painted( reinterpret_cast<quintptr>( activeClip ) ); "
-        "else { m_preGradedThumbnailClips.notRendered( reinterpret_cast<quintptr>( activeClip ) ); "
+        "else { m_preGradedThumbnailClips.notRendered( reinterpret_cast<quintptr>( activeClip ), thumbFrame ); "
         "targetReceipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue( targetReceipt, targetReceipt->lookAssistFlavor() ) ); "
         "enqueueSessionThumbnailLookAssist( activeClip ); } }")));
     ASSERT_TRUE(codeBetween(window, QStringLiteral("auto countSessionProgress = "), QStringLiteral("auto emitClipReportFromSnap")).contains(

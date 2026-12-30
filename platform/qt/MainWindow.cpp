@@ -25819,7 +25819,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         m_lastSliderTintValue = ui->horizontalSliderTint->value();
         syncLookAssistDerivedUiToReceipt( receipt );
         storeLookAssistAnalysisCache( receipt, requestedFrame, analysisFrame, true, baseTemperature, baseTint );
-        if( recoveredFloor ) refreshActiveClipLookAssistThumbnail( receipt );
+        refreshActiveClipLookAssistThumbnail( receipt, !recoveredFloor );
         dumpFinalPicture( receipt->exposure(), QStringLiteral("revert") );   // 793-F1: the baseline look now shown
         requestFrameRefresh( true, "look-assist-safety-fallback" );
         maybeResumeAutoPlayNextAfterLookAssist( receipt );
@@ -26755,12 +26755,13 @@ bool MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
     return made;
 }
 
-void MainWindow::refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt )
+void MainWindow::refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt, bool onlyWhenOwed )
 {
     if( !targetReceipt || !m_fileLoaded || !m_pMlvObject ) return;
     if( SESSION_ACTIVE_CLIP_ROW < 0 || SESSION_ACTIVE_CLIP_ROW >= SESSION_CLIP_COUNT ) return;
     ClipInformation *activeClip = GET_CLIP( SESSION_ACTIVE_CLIP_ROW );
     if( !activeClip || activeClip->getReceipt() != targetReceipt ) return;
+    if( onlyWhenOwed && !m_preGradedThumbnailClips.owed( reinterpret_cast<quintptr>( activeClip ) ) ) return;
     const int thumbFrame = m_lastLookAssistAnalysisFrame >= 0 ? m_lastLookAssistAnalysisFrame : 0;
     if( previewPicture( SESSION_ACTIVE_CLIP_ROW, thumbFrame, true ) )
         m_preGradedThumbnailClips.painted( reinterpret_cast<quintptr>( activeClip ) );
@@ -26768,7 +26769,7 @@ void MainWindow::refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetRe
     {
         // The icon that is there is of an older look, and the landing has put every older job out of date: a new job makes this one, in
         // the flavor that landed (some landings write it to the receipt only after this).
-        m_preGradedThumbnailClips.notRendered( reinterpret_cast<quintptr>( activeClip ) );
+        m_preGradedThumbnailClips.notRendered( reinterpret_cast<quintptr>( activeClip ), thumbFrame );
         targetReceipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue( targetReceipt, targetReceipt->lookAssistFlavor() ) );
         enqueueSessionThumbnailLookAssist( activeClip );
     }
@@ -26780,7 +26781,8 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
     ReceiptSettings *clipReceipt = clip->getReceipt();
     const bool standsInForLanded = clipReceipt->lookAssistGradeLanded();
     if( !clipReceipt->lookAssistEnabled()
-     || ( standsInForLanded && !m_preGradedThumbnailClips.owed( reinterpret_cast<quintptr>( clip ) ) ) )
+     || ( standsInForLanded
+          && ( clipReceipt->lookAssistGradePasted() || !m_preGradedThumbnailClips.owed( reinterpret_cast<quintptr>( clip ) ) ) ) )
     {
         return;
     }
@@ -26847,6 +26849,7 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
     // icon shows the receipt as it is.
     job.plainLook = standsInForLanded && m_lookAssistSafetyFallbackReceipts.contains( clipReceipt );
     if( standsInForLanded && !job.plainLook ) ReceiptApplier::restoreLookAssistBaseline( &job.initialReceipt );
+    if( standsInForLanded ) job.iconFrame = m_preGradedThumbnailClips.owedFrame( job.clipPtrKey );
     job.rawPolicy = rawLevelsImportPolicy( false );
     m_sessionThumbnailLookAssistWorker.enqueue( std::move( job ) );
 }

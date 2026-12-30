@@ -2780,7 +2780,7 @@ private:
     void resetExportOpenAbortRetries( void );
     bool addClipToExportQueue( int row, QString fileName );
     bool previewPicture( int row, int frameIndex = 0, bool keepRawFix = false );   // false: there is no picture of this frame, and the icon stays as it was
-    void refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt );
+    void refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt, bool onlyWhenOwed = false );
     void enqueueSessionThumbnailLookAssist( ClipInformation *clip );
     void showKeptSessionThumbnails( void );
     void setPreviewMode( void );

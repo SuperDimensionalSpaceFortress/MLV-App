@@ -2,6 +2,7 @@
 #define LOOKASSISTLIFECYCLEPOLICY_H
 
 #include <QByteArray>
+#include <QHash>
 #include <QSet>
 #include <QString>
 #include <chrono>
@@ -1072,10 +1073,11 @@ class GradedThumbnailClips
 {
 public:
     void painted( quintptr clip ) { m_graded.insert( clip ); m_counted.insert( clip ); m_owed.remove( clip ); }
-    void notRendered( quintptr clip ) { m_graded.remove( clip ); m_counted.remove( clip ); m_owed.insert( clip ); }
+    void notRendered( quintptr clip, int frame ) { m_graded.remove( clip ); m_counted.remove( clip ); m_owed.insert( clip, frame ); }
     void dropped( quintptr clip ) { if( m_graded.contains( clip ) ) m_counted.insert( clip ); }
     bool counts( quintptr clip ) const { return m_counted.contains( clip ); }
     bool owed( quintptr clip ) const { return m_owed.contains( clip ); }
+    int owedFrame( quintptr clip ) const { return m_owed.value( clip, -1 ); }   // the frame that the landed grade was made from
     void countAgain( void ) { m_counted.clear(); }   // the default look changed: new jobs are queued, the old icons are still there
     void forget( quintptr clip ) { m_graded.remove( clip ); m_counted.remove( clip ); m_owed.remove( clip ); }
     void clear( void ) { m_graded.clear(); m_counted.clear(); m_owed.clear(); }
@@ -1083,7 +1085,7 @@ public:
 private:
     QSet<quintptr> m_graded;
     QSet<quintptr> m_counted;
-    QSet<quintptr> m_owed;
+    QHash<quintptr, int> m_owed;
 };
 
 /*! RAII depth counter marking programmatic Look Assist / initialization slider
