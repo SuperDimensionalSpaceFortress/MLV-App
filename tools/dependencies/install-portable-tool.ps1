@@ -9,7 +9,8 @@ service account of our runners. This script downloads one archive named in porta
 SHA-256 written there, unpacks it into a NEW folder under RUNNER_TEMP and puts that folder on GITHUB_PATH. It writes
 no registry key, needs no administrator right, and never looks at a tool an earlier job left behind.
 
-Every refusal starts with its own name (PORTABLE_...), and nothing reaches GITHUB_PATH before every check has passed.
+Once -Tool is bound, every refusal starts with its own name (PORTABLE_...), and nothing reaches GITHUB_PATH before every
+check has passed. PowerShell itself refuses a missing or unknown -Tool, in its own words.
 #>
 [CmdletBinding()]
 param([Parameter(Mandatory)][ValidateSet('python', 'mingw')][string]$Tool)
@@ -27,6 +28,8 @@ foreach ($name in 'RUNNER_TEMP', 'GITHUB_PATH', 'GITHUB_ENV') {
 if ($env:RUNNER_TEMP -cnotmatch '^[ -:<-~]+\z') { throw "PORTABLE_TOOL_ENV: RUNNER_TEMP holds a semicolon or a letter outside ASCII: $env:RUNNER_TEMP" }
 $pin = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'portable-tools.json') -Raw | ConvertFrom-Json).$Tool
 if ("$($pin.sha256)" -cnotmatch '^[0-9a-f]{64}\z') { throw "PORTABLE_TOOL_PIN: portable-tools.json holds no SHA-256 for $Tool" }
+# One plain name: the tool then lies directly in the new folder, and no value leads to one of an earlier job.
+if ("$($pin.folder)" -cnotmatch '^[0-9A-Za-z_-]+\z') { throw "PORTABLE_TOOL_FOLDER: portable-tools.json names the folder '$($pin.folder)' for $Tool, not one plain name" }
 if ($Tool -eq 'python') {
     $wanted = (Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\..\.python-version') -Raw).Trim()
     if ("$($pin.version)" -cne $wanted) { throw "PORTABLE_TOOL_PIN: .python-version names $wanted, portable-tools.json pins $($pin.version)" }
@@ -35,14 +38,23 @@ if ($Tool -eq 'python') {
 $folder = Join-Path $env:RUNNER_TEMP ("portable-$Tool-" + [guid]::NewGuid().ToString('N').Substring(0, 12))
 $null = New-Item -ItemType Directory -Path $folder
 $archive = Join-Path $folder 'archive'
-# -q first: no curlrc of the account is read.
-& "$env:SystemRoot\System32\curl.exe" -q --fail --silent --show-error --location --proto '=https,file' --proto-redir '=https' `
-    --connect-timeout 30 --max-time 180 --retry 3 --retry-all-errors --output $archive $pin.url
+# Three attempts of at most 180 s with waits of 5 and 15 s: 560 s at most, less than a third of the shortest job that
+# calls this script (30 minutes). curl does not retry: it would wait as long as a Retry-After of the server says, and
+# with --retry-max-time it gives up with exit code 0.
+foreach ($wait in 5, 15, 0) {
+    # -q first: no curlrc of the account is read.
+    & "$env:SystemRoot\System32\curl.exe" -q --fail --silent --show-error --location --proto '=https,file' --proto-redir '=https' `
+        --connect-timeout 30 --max-time 180 --output $archive $pin.url
+    if ($LASTEXITCODE -eq 0) { break }
+    Start-Sleep -Seconds $wait
+}
 if ($LASTEXITCODE -ne 0) { throw "PORTABLE_TOOL_DOWNLOAD: curl ended with code $LASTEXITCODE for $($pin.url)" }
 $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($actual -cne $pin.sha256) { throw "PORTABLE_TOOL_HASH: $($pin.url) has SHA-256 $actual, the repository pins $($pin.sha256)" }
 & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $folder
 if ($LASTEXITCODE -ne 0) { throw "PORTABLE_TOOL_UNPACK: tar ended with code $LASTEXITCODE" }
+$links = @(Get-ChildItem -LiteralPath $folder -Recurse -Force -Attributes ReparsePoint)
+if ($links) { throw "PORTABLE_TOOL_FOLDER: the archive holds a link, which can lead out of the new folder: $($links[0].FullName)" }
 $root = Join-Path $folder $pin.folder
 $settings = @()
 

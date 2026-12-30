@@ -744,7 +744,7 @@
    "tools.repo_hygiene.test_reference_frame_runner_job.EmittedJobOnAFixtureAgentRootTests": 167.7,
    "tools.repo_hygiene.test_reference_frame_runner_job.GeneratorTests": 111.5,
    "tools.repo_hygiene.test_repo_hygiene.PortableToolPinTests": 0.1,
-   "tools.repo_hygiene.test_repo_hygiene.PortableToolScriptTests": 30.0,
+   "tools.repo_hygiene.test_repo_hygiene.PortableToolScriptTests": 55.0,
    "tools.repo_hygiene.test_repo_hygiene.PythonSetupStepTests": 0.5,
    "tools.repo_hygiene.test_repo_hygiene.RepoHygieneTests": 49.7,
    "tools.repo_hygiene.test_repo_hygiene.WindowsRunnerSelectorTests": 0.1,

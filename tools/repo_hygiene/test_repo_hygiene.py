@@ -1,4 +1,6 @@
 import hashlib
+import http.server
+import io
 import json
 import os
 import re
@@ -7,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 import zipfile
@@ -628,7 +631,7 @@ def python_setup_problems(workflow_text: str) -> list[str]:
             split = HOSTED_PYTHON_STEP + "\n" + SELF_HOSTED_PYTHON_STEP
             if (uses, portable, block.count(split)) != (1, 1, 1):
                 problems.append(f"{job}: can run on our own runner and does not carry the split Python setup once")
-            elif re.search(r"(?i)(?<![\w.-])py(?:thon)?3?(?:\.exe)?['\"]?[ \t]+\S", block[block.index("\n    steps:\n") : block.index(split)]):
+            elif re.search(r"(?i)(?<![\w.-])py(?:thon)?3?(?:\.exe)?['\"]?(?:[ \t]+\S|\))", block[block.index("\n    steps:\n") : block.index(split)]):
                 problems.append(f"{job}: calls python before the setup")
         elif portable or uses != block.count("      - name: Set up Python\n" + SETUP_PYTHON_BODY):
             problems.append(f"{job}: a hosted job does not carry the plain Python setup")
@@ -657,7 +660,10 @@ class PythonSetupStepTests(unittest.TestCase):
                 ("self-hosted step never runs", "if: runner.environment == 'self-hosted'\n", "if: false\n"),
                 *(
                     (f"before the setup: {call}", HOSTED_PYTHON_STEP, f"      - run: {call}\n\n" + HOSTED_PYTHON_STEP)
-                    for call in ("python -V", "PYTHON.EXE -V", "py -3 -V", "python\t-V", "\"& 'python.exe' -V\"")
+                    for call in (
+                        "python -V", "PYTHON.EXE -V", "py -3 -V", "python\t-V", "\"& 'python.exe' -V\"",
+                        "'& (Get-Command python) -V'", "\"& (Get-Command 'py.exe').Source -V\"",
+                    )
                 ),
             ):
                 with self.subTest(job=job, mutant=label):
@@ -712,15 +718,15 @@ class PortableToolScriptTests(unittest.TestCase):
                 target.writestr("tools/Lib/site-packages/pip/__main__.py", "import pip\nprint('pip 0 from', pip.__path__[0])\n")
         return archive
 
-    def run_script(self, archive: Path, *, sha256: str | None = None, pin: str | None = None, wanted: str | None = None, url: str | None = None, **environ: str):
-        pinned = {"version": pin or self.VERSION, "url": url or archive.as_uri(), "folder": "tools",
+    def run_script(self, archive: Path, *, sha256: str | None = None, pin: str | None = None, wanted: str | None = None, url: str | None = None, tool: str = "python", folder: str = "tools", **environ: str):
+        pinned = {"version": pin or self.VERSION, "url": url or archive.as_uri(), "folder": folder,
                   "sha256": hashlib.sha256(archive.read_bytes()).hexdigest() if sha256 is None else sha256}
-        (self.tools / "portable-tools.json").write_text(json.dumps({"python": pinned}), encoding="utf-8")
+        (self.tools / "portable-tools.json").write_text(json.dumps({tool: pinned}), encoding="utf-8")
         (self.root / "repo" / ".python-version").write_text((wanted or pinned["version"]) + "\n", encoding="utf-8")
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("PYTHON", "PIP_"))}
         env |= {"RUNNER_TEMP": str(self.runner_temp), "GITHUB_PATH": str(self.root / "path"), "GITHUB_ENV": str(self.root / "env"), **environ}
         return subprocess.run(
-            ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(self.tools / "install-portable-tool.ps1"), "-Tool", "python"],
+            ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(self.tools / "install-portable-tool.ps1"), "-Tool", tool],
             cwd=self.root / "repo", env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
         )
 
@@ -733,7 +739,6 @@ class PortableToolScriptTests(unittest.TestCase):
             ("another version in the archive", "PORTABLE_PYTHON_VERSION", {"pin": "3.1.4"}),
             (".python-version moved, pin did not", "PORTABLE_TOOL_PIN", {"wanted": "3.1.4"}),
             ("no pip", "PORTABLE_PYTHON_PIP", {}),
-            ("nothing at the address", "PORTABLE_TOOL_DOWNLOAD", {"url": (self.root / "absent.zip").as_uri()}),
             ("no RUNNER_TEMP", "PORTABLE_TOOL_ENV", {"RUNNER_TEMP": ""}),
             ("a list where the hash belongs", "PORTABLE_TOOL_PIN", {"sha256": []}),
             ("a folder that PATH would split", "PORTABLE_TOOL_ENV", {"RUNNER_TEMP": str(self.root / "a;b")}),
@@ -820,6 +825,165 @@ class PortableToolScriptTests(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0, done.stdout)
         self.assertIn("PORTABLE_PYTHON_FOLDER:", re.sub(r"\x1b\[[0-9;]*m", "", done.stderr))
         self.assertFalse((self.root / "path").exists())
+
+    def make_older_gcc(self) -> tuple[Path, Path]:
+        """The mingw64 folder of an earlier extraction, whose gcc.exe reports 13.1.0, and the file it writes when it runs."""
+        import pip as real_pip
+
+        folder, ran = self.runner_temp / "portable-mingw-000000000000" / "mingw64", self.root / "older-gcc-ran"
+        (folder / "bin").mkdir(parents=True)
+        program = io.BytesIO()
+        with zipfile.ZipFile(program, "w") as target:
+            target.writestr("__main__.py", f"open({str(ran)!r}, 'w').close()\nprint('13.1.0')\n")
+        stub = (Path(real_pip.__file__).parent / "_vendor" / "distlib" / "t64.exe").read_bytes()
+        (folder / "bin" / "gcc.exe").write_bytes(stub + f'#!"{sys.executable}" -I\n'.encode() + program.getvalue())
+        return folder, ran
+
+    def test_a_folder_outside_the_new_extraction_is_refused_before_any_probe(self) -> None:
+        older_gcc, ran = self.make_older_gcc()
+        fresh = self.root / "mingw.zip"
+        with zipfile.ZipFile(fresh, "w") as target:
+            target.writestr("mingw64/bin/readme.txt", "no compiler")
+        python = self.make_archive(pip=True)
+        with zipfile.ZipFile(python) as source:
+            source.extractall(self.runner_temp / "portable-python-000000000000")
+        before = sorted(self.runner_temp.iterdir())
+        for tool, archive, folder in (
+            ("mingw", fresh, "..\\portable-mingw-000000000000\\mingw64"),
+            ("mingw", fresh, "mingw64/../../portable-mingw-000000000000/mingw64"),
+            ("mingw", fresh, str(older_gcc)),
+            ("mingw", fresh, ".."),
+            ("mingw", fresh, ""),
+            ("python", python, "..\\portable-python-000000000000\\tools"),
+            ("python", python, str(self.runner_temp / "portable-python-000000000000" / "tools")),
+        ):
+            with self.subTest(tool=tool, folder=folder):
+                done = self.run_script(archive, tool=tool, folder=folder, **({"pin": "13.1.0"} if tool == "mingw" else {}))
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertIn("PORTABLE_TOOL_FOLDER:", re.sub(r"\x1b\[[0-9;]*m", "", done.stderr))
+                self.assertFalse(ran.exists() or (self.root / "path").exists() or (self.root / "env").exists())
+                self.assertEqual(sorted(self.runner_temp.iterdir()), before, "refused before the download")
+
+    def test_a_link_in_the_archive_cannot_lead_to_an_older_folder(self) -> None:
+        older_gcc, ran = self.make_older_gcc()
+        archive = self.root / "link.zip"
+        link = zipfile.ZipInfo("mingw64")
+        link.create_system, link.external_attr = 3, 0o120777 << 16
+        with zipfile.ZipFile(archive, "w") as target:
+            target.writestr(link, older_gcc.as_posix())
+        done = self.run_script(archive, tool="mingw", folder="mingw64", pin="13.1.0")
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        # An account without the right to make a link already fails to unpack it.
+        self.assertRegex(re.sub(r"\x1b\[[0-9;]*m", "", done.stderr), "PORTABLE_TOOL_(FOLDER|UNPACK):")
+        self.assertFalse(ran.exists() or (self.root / "path").exists())
+
+    def test_a_server_cannot_stretch_the_download(self) -> None:
+        # The real curl against a local server, with short times: 3 attempts of 2 s and waits of 1 s.
+        requests: list[str] = []
+
+        class Server(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                requests.append(self.path)
+                if self.path == "/third-time" and len(requests) == 3:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"not the archive")
+                elif self.path == "/stalls":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "9")
+                    self.end_headers()
+                    self.wfile.flush()
+                    released.wait(30)
+                else:
+                    self.send_response(404 if self.path == "/absent" else 503)
+                    self.send_header("Retry-After", "20")
+                    self.end_headers()
+
+            def log_message(self, *arguments: object) -> None:
+                pass
+
+        released = threading.Event()
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(released.set)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        script = self.tools / "install-portable-tool.ps1"
+        text = script.read_text(encoding="utf-8")
+        for old, new in (("'=https,file'", "'=http,file'"), ("--max-time 180", "--max-time 2"), ("in 5, 15, 0)", "in 1, 1, 0)")):
+            text = text.replace(old, new)
+        script.write_text(text, encoding="utf-8")
+        archive = self.root / "archive.zip"
+        archive.write_bytes(b"the archive")
+        for path in ("/busy", "/absent", "/stalls", "/third-time"):
+            code = "PORTABLE_TOOL_HASH" if path == "/third-time" else "PORTABLE_TOOL_DOWNLOAD"
+            with self.subTest(server=path):
+                requests.clear()
+                start = time.monotonic()
+                done = self.run_script(archive, tool="mingw", folder="mingw64", pin="13.1.0", url=f"http://127.0.0.1:{server.server_port}{path}")
+                took = time.monotonic() - start
+                self.assertIn(code + ":", re.sub(r"\x1b\[[0-9;]*m", "", done.stderr), done.stdout)
+                self.assertFalse((self.root / "path").exists() or (self.root / "env").exists())
+                self.assertEqual(requests, [path] * 3)
+                # One obeyed Retry-After is 20 s; the script itself needs 8 s and the start of PowerShell.
+                self.assertLess(took, 20)
+
+    def test_the_download_ends_inside_its_total_limit(self) -> None:
+        """Every timing input of the download, on a clock that nobody waits for: curl and Start-Sleep are stand-ins."""
+        durations = sorted({*range(0, 401, 20), 1, 179, 181, 3600})
+        retry_after = (0, 1, 60, 600, 3600)
+        driver = self.root / "sweep.ps1"
+        driver.write_text(textwrap.dedent(r"""
+            param($Script, $Durations, $RetryAfter)
+            # One call of curl as its manual has it: --max-time cuts one attempt, and a wait between two attempts of
+            # --retry is at least the Retry-After of the server.
+            function Use-StandIn {
+                $most = [double]::PositiveInfinity; $retries = 0
+                for ($i = 0; $i -lt $args.Count; $i++) {
+                    switch -CaseSensitive ($args[$i]) { '--max-time' { $most = $args[$i + 1] } '--retry' { $retries = $args[$i + 1] } '--output' { $file = $args[$i + 1] } }
+                }
+                for ($try = 0; $true; $try++) {
+                    $global:clock += [Math]::Min($duration, $most)
+                    $global:calls++
+                    if ($duration -le $most -and $global:calls -gt $failures) { [IO.File]::WriteAllText($file, 'x'); $global:LASTEXITCODE = 0; return }
+                    if ($try -ge $retries) { $global:LASTEXITCODE = 22; return }
+                    $global:clock += [Math]::Max([Math]::Pow(2, $try), $after)
+                }
+            }
+            function Start-Sleep { param([double]$Seconds) $global:clock += $Seconds }
+            Set-Alias -Name "$env:SystemRoot\System32\curl.exe" -Value Use-StandIn
+            foreach ($duration in [double[]]($Durations -split ',')) { foreach ($after in [double[]]($RetryAfter -split ',')) { foreach ($failures in 0..4) {
+                $global:clock = 0; $global:calls = 0
+                try { & $Script -Tool mingw; $end = 'none' } catch { $end = "$_".Split(':')[0] }
+                "$duration $after $failures $global:clock $end"
+            } } }
+        """), encoding="utf-8")
+        pin = {"version": "13.1.0", "url": "https://example.invalid/a", "folder": "mingw64", "sha256": "0" * 64}
+        (self.tools / "portable-tools.json").write_text(json.dumps({"mingw": pin}), encoding="utf-8")
+        done = subprocess.run(
+            ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(driver), str(self.tools / "install-portable-tool.ps1"),
+             ",".join(map(str, durations)), ",".join(map(str, retry_after))],
+            env={**os.environ, "RUNNER_TEMP": str(self.runner_temp), "GITHUB_PATH": str(self.root / "path"), "GITHUB_ENV": str(self.root / "env")},
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
+        )
+        points = [line.split() for line in done.stdout.splitlines()]
+        self.assertEqual(len(points), len(durations) * len(retry_after) * 5, done.stdout[-2000:] + done.stderr)
+        # The shortest job that calls the script must have time left to say why it failed.
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        jobs = [block for block in re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:$)", workflow) if "install-portable-tool.ps1" in block]
+        self.assertEqual(len(jobs), len(WINDOWS_RUNNER_JOBS))
+        shortest = 60 * min(int(re.search(r"(?m)^    timeout-minutes: (\d+)$", block)[1]) for block in jobs)
+        longest = max(float(point[3]) for point in points)
+        self.assertLessEqual(longest, shortest / 3)
+        wrong = []
+        for duration, after, failures, took, end in points:
+            works = float(duration) <= 180 and int(failures) < 3
+            attempts = int(failures) + 1 if works else 3
+            expected = attempts * min(float(duration), 180) + (0, 5, 20)[attempts - 1]
+            if (float(took), end) != (expected, "PORTABLE_TOOL_HASH" if works else "PORTABLE_TOOL_DOWNLOAD"):
+                wrong.append(f"attempt {duration} s, Retry-After {after} s, {failures} failures: {took} s and {end}, not {expected:g} s")
+        self.assertEqual(wrong[:5], [], f"{len(wrong)} of {len(points)} points")
+        self.assertEqual(longest, 560)
 
 
 class PortableToolPinTests(unittest.TestCase):
