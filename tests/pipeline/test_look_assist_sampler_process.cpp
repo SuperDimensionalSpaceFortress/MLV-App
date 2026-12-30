@@ -1888,8 +1888,9 @@ TEST(LookAssistSamplerProcess, AFileOfAReceiptHoldsTheKeysOfItsPendingCurve)
         row.stepPendingLookCurve(step, 0, 0);
         edits.step(step, 0, 0);
     }
+    const auto noLimit = [] { return false; };
     ReceiptSettings file = row;
-    ASSERT_TRUE(Sampler::finishForFile(file, path));
+    ASSERT_TRUE(Sampler::finishForFile(file, path, noLimit));
     ASSERT_FALSE(file.lookAssistKeyframes().isEmpty());
     ASSERT_EQ(edits.applied(there).serialize().toStdString(), file.lookAssistKeyframes().toStdString());
     ASSERT_TRUE(row.lookAssistKeyframes().isEmpty() && row.pendingLookCurve().inputs != nullptr);
@@ -1897,14 +1898,14 @@ TEST(LookAssistSamplerProcess, AFileOfAReceiptHoldsTheKeysOfItsPendingCurve)
     // Nothing is owed, or the look is off: the copy is complete as it is, and no clip is opened for it.
     const QString gone = path + QStringLiteral(".gone");
     ReceiptSettings settled = file;
-    ASSERT_TRUE(Sampler::finishForFile(settled, gone));
+    ASSERT_TRUE(Sampler::finishForFile(settled, gone, noLimit));
     ASSERT_EQ(file.lookAssistKeyframes().toStdString(), settled.lookAssistKeyframes().toStdString());
     for (const bool look : {false, true})
     {
         ReceiptSettings off = row;
         off.setLookAssistEnabled(look);
         off.setLookAssistDynamic(!look);
-        ASSERT_TRUE(Sampler::finishForFile(off, gone));
+        ASSERT_TRUE(Sampler::finishForFile(off, gone, noLimit));
         ASSERT_TRUE(off.lookAssistKeyframes().isEmpty());
     }
 
@@ -1915,10 +1916,56 @@ TEST(LookAssistSamplerProcess, AFileOfAReceiptHoldsTheKeysOfItsPendingCurve)
     for (const QString &clip : {gone, other})
     {
         ReceiptSettings lost = row;
-        ASSERT_FALSE(Sampler::finishForFile(lost, clip));
+        ASSERT_FALSE(Sampler::finishForFile(lost, clip, noLimit));
         ASSERT_TRUE(lost.lookAssistKeyframes().isEmpty());
         ASSERT_EQ(row.exposure(), lost.exposure());
     }
+}
+
+// The window waits while the curve of a file is measured, so the measurement ends at a limit. The clock here is the count of the questions
+// for the time, which come before each read and each frame: no result depends on how fast the machine is. The limit goes over the whole
+// measurement, from the first question to past the last one.
+TEST(LookAssistSamplerProcess, AFileWaitsForItsCurveNoLongerThanTheLimit)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const QTemporaryDir dir;
+    const QString path = manualLensClip(dir, tinyClip());
+    ASSERT_FALSE(path.isEmpty());
+    const int last = lastFrameOf(path);
+    ASSERT_TRUE(last >= 1);
+    const Solve deferred(path, ungraded(last), CurveSampling::Deferred);
+    ASSERT_TRUE(deferred.ok && deferred.decision.curveDeferred);
+    ReceiptSettings row = deferred.grade;
+    row.setPendingLookCurve({std::make_shared<const LookAssistCurveInputs>(deferred.inputs()), {}});
+
+    std::atomic<qint64> asked{0};
+    const auto finish = [&](ReceiptSettings &file, qint64 limit) {
+        asked = 0;
+        return Sampler::finishForFile(file, path, [&asked, limit] { return ++asked > limit; });
+    };
+    ReceiptSettings whole = row;
+    ASSERT_TRUE(finish(whole, std::numeric_limits<qint64>::max()));
+    ASSERT_FALSE(whole.lookAssistKeyframes().isEmpty());
+    const qint64 all = asked;
+    const int steps = 16;
+    ASSERT_TRUE(all >= 2 * steps);
+    qint64 most = 0;
+    for (int i = 0; i < steps; ++i)
+    {
+        const qint64 limit = all * i / steps;
+        ReceiptSettings late = row;
+        ASSERT_FALSE(finish(late, limit));
+        // Nothing of a curve goes into the file, and the rest of the receipt stays.
+        ASSERT_TRUE(late.lookAssistKeyframes().isEmpty() && late.pendingLookCurve().inputs != nullptr);
+        ASSERT_EQ(row.exposure(), late.exposure());
+        most = std::max(most, asked - limit);
+    }
+    std::printf("asked=%lld after the limit at most=%lld\n", static_cast<long long>(all), static_cast<long long>(most));
+    // Each of them stops soon after the limit, however much work was left: at the first steps that is nearly all of it.
+    ASSERT_TRUE(most * 2 < all);
+    ReceiptSettings inTime = row;
+    ASSERT_TRUE(finish(inTime, 2 * all));
+    ASSERT_EQ(whole.lookAssistKeyframes().toStdString(), inTime.lookAssistKeyframes().toStdString());
 }
 
 // Adversary A3 on 4c5c87b9: the system gives no thread for the worker. The request is then answered as any other sample that failed, and

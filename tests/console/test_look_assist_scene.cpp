@@ -1018,7 +1018,7 @@ TEST(LookAssistScene, ManualDualIsoLeavesItsCurveToTheSamplerUnlessAnExportRuns)
              "if( solved ) measuredRaw = *video->llrawproc;",
              "m_lookAssistApplyTiming.curveDeferred = decision.curveDeferred;",
              "if( decision.curveDownscale > 0 ) entry.curveInputs = std::make_shared<const LookAssistCurveInputs>( LookAssistCurveInputs{ "
-             "grade, decision.curveDownscale, decision.curveAnchor, decision.bounds, measuredRaw, decision.curveRaw } );",
+             "grade, decision.curveDownscale, decision.curveAnchor, decision.bounds, measuredRaw, decision.curveRaw, curveSource } );",
              "applyLookAssistEntry( receipt, requestedFrame, entry );" } )
     {
         const int at = branch.indexOf( QString::fromLatin1( step ) );

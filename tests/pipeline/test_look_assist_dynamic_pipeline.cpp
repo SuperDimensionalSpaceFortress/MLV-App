@@ -1259,16 +1259,22 @@ TEST(LookAssistDynamicPipeline, WorkersWithoutAThreadAreDoneByTheOneThatAsked)
     if (!QFile::exists(job.clipPath)) SKIP_TEST("large_dual_iso.mlv fixture not available");
     job.receipt.setLookAssistEnabled(true);
     job.receipt.setLookAssistDynamic(true);
-    job.receipt.setRawFixesEnabled(false);
+    job.receipt.setRawFixesEnabled(true);
+    job.receipt.setDualIso(1);
+    job.receipt.setDualIsoAutoCorrected(1);
+    job.receipt.setChromaSmooth(1);
     job.receiptIdentity = &job.receipt;
     job.anchorKeyframe = LookAssistKeyframe{0, 140, 5600, 0};
     job.workerCount = 4;
-    job.config.sampleIntervalSeconds = 0.01;
+    job.config.maxKeyframes = 5;
+    job.config.sampleIntervalSeconds = 0.06;   // 0.05 and less count as not set
     job.downscaleFactor = 8;
     mlvObject_t *clip = DynamicLookAssistSampler::openPrivateClipForSampling(job.clipPath);
     ASSERT_TRUE(clip != nullptr);
     job.cutOut0 = static_cast<int>(getMlvFrames(clip)) - 1;
+    const size_t samples = lookAssistDynamicSampleFrames(0, job.cutOut0, getMlvFramerate(clip), job.config).size();
     freeMlvObject(clip);
+    ASSERT_TRUE(samples >= 4);   // with fewer there is no team
 
     struct Undo { ~Undo() { ReceiptApplier::setWorkerThreadMakerForTests(nullptr); } } undo;
     DynamicLookAssistSampler::Result whole;

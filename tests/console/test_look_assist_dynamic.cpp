@@ -1427,7 +1427,9 @@ TEST(LookAssistDynamic, TheWindowKeepsThePendingCurveOnItsReceipt)
     // the old file is opened: that empties it, and the measurement can take a while.
     ASSERT_TRUE(inOrder(body("void MainWindow::saveSession(QString fileName)", "void MainWindow::resetReceiptWithDefault("), {
         "setReceipt( ACTIVE_RECEIPT );",
-        "rows.push_back( *GET_RECEIPT(i) ); if( !finishCurveForFile( rows.back(), GET_CLIP(i)->getPath() ) )",
+        // One limit for all clips of the file, taken before the first of them.
+        "const auto until = std::chrono::steady_clock::now() + lookassist::kCurveWaitForFile; "
+        "for( int i = 0; i < SESSION_CLIP_COUNT; i++ ) { rows.push_back( *GET_RECEIPT(i) ); if( !finishCurveForFile( rows.back(), GET_CLIP(i)->getPath(), until ) )",
         "file.open(QIODevice::WriteOnly);",
         "look_assist_lifecycle::sessionReceipt( rows[size_t(i)], rawlevels::levelsOwnership( GET_RECEIPT(i) ) );",
         "file.close();",
@@ -1435,7 +1437,7 @@ TEST(LookAssistDynamic, TheWindowKeepsThePendingCurveOnItsReceipt)
     ASSERT_TRUE(inOrder(body("void MainWindow::on_actionExportReceipt_triggered()", "void MainWindow::readXmlElementsFromFile("), {
         "setReceipt( ACTIVE_RECEIPT );",
         "ReceiptSettings saved = *GET_RECEIPT( clipToExport );",
-        "finishCurveForFile( saved, GET_CLIP( clipToExport )->getPath() )",
+        "finishCurveForFile( saved, GET_CLIP( clipToExport )->getPath(), std::chrono::steady_clock::now() + lookassist::kCurveWaitForFile );",
         "file.open(QIODevice::WriteOnly);",
         "writeXmlElementsToFile( &xmlWriter, &saved );",
         "file.close();",
@@ -1443,12 +1445,13 @@ TEST(LookAssistDynamic, TheWindowKeepsThePendingCurveOnItsReceipt)
     // The batch solves a receipt without keys again, which undoes the edits. So there is no job without them.
     ASSERT_TRUE(inOrder(body("void MainWindow::batchQueueAddClips(", "bool MainWindow::writeReceiptFile("), {
         "setReceipt( ACTIVE_RECEIPT );",
-        "ReceiptSettings queued = *receipt; if( !finishCurveForFile( queued, path ) ) { problems <<",
+        "const auto until = std::chrono::steady_clock::now() + lookassist::kCurveWaitForFile; for( const QString &path : paths )",
+        "ReceiptSettings queued = *receipt; if( !finishCurveForFile( queued, path, until ) ) { problems <<",
         "if( !writeReceiptFile( clip.receiptPath, &queued ) )",
         "m_pBatchManager->addJob( job, frames,"}));
     ASSERT_TRUE(inOrder(body("bool MainWindow::finishCurveForFile(", "void MainWindow::warnOfCurvesNotInFile("), {
         "if( !copy.pendingLookCurve().inputs || export_receipt::isLookAssistDisabledByEnv() ) return true;",
-        "DynamicLookAssistSampler::finishForFile( copy, clipPath );"}));
+        "DynamicLookAssistSampler::finishForFile( copy, clipPath, [until]() { return std::chrono::steady_clock::now() >= until; } );"}));
     // The inputs name the files as they were before the solve decoded a frame of them (adversary A2 on 4c5c87b9). A write during the
     // solve then makes them another file for whoever samples that curve.
     ASSERT_EQ(1, src.count(QStringLiteral("DynamicLookAssistSampler::sourceId(")));
