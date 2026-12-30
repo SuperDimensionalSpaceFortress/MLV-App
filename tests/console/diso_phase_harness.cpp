@@ -18,6 +18,7 @@
 #include "../../src/batch/ReceiptLoader.h"
 
 #include <QApplication>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -108,6 +109,7 @@ static int run_synthetic(int bright_signal, int dark_signal, int steps, const Di
     raw.cfa_pattern = 0x02010100;
     dualiso_full20bit_scratch_t scratch = {};
     int iso_pattern = 0;
+    std::vector<double> pattern_ms[2];
     int mismatches = 0;
     printf("step,truth,initial,resolved,probe_ok,probe_decisive,redetected,match\n");
     for (int step = 0; step < steps; step++)
@@ -137,17 +139,20 @@ static int run_synthetic(int bright_signal, int dark_signal, int steps, const Di
         dualiso_debug_reset_full20bit_timing();
         scratch.phase_answer = 0;
         scratch.phase_hint = dim ? dualiso_phase_model_predict(&model, DUALISO_PHASE_SOURCE_FULL, (uint32_t)step) : 0;
-        scratch.phase_doubt = dim ? dualiso_phase_model_doubt(&model, DUALISO_PHASE_SOURCE_FULL, (uint32_t)step) : 0;
+        const bool asks_detector = scratch.phase_hint > 0 && -scratch.phase_hint != iso_pattern;
         scratch.phase_has_camera_frame = 1;
         scratch.phase_camera_frame = (uint32_t)step;
         const int prepared =
             diso_prepare_gpu_recon_state(raw, frame.data(), 0, 100, 1600, &iso_pattern, &auto_correction,
                                          &ev_correction, &black_delta, 1, 0, 1, 0, 1, 1, &scratch, &state);
-        if (dim && prepared && scratch.phase_answer && !scratch.phase_unproven)
-            dualiso_phase_model_vote(&model, DUALISO_PHASE_SOURCE_FULL, ++model.last_serial, (uint32_t)step,
-                                     scratch.phase_answer - 1, 0);
+        const uint64_t serial = ++model.last_serial;
+        if (dim && prepared && scratch.phase_answer)
+            dualiso_phase_model_vote(&model, DUALISO_PHASE_SOURCE_FULL, serial, (uint32_t)step, scratch.phase_answer - 1, 0);
+        for (int i = 0; dim && prepared && i < 4; i++)
+            if (scratch.phase_seen & (1 << i)) dualiso_phase_model_sight(&model, serial, (uint32_t)step, i);
         dualiso_full20bit_timing_t t;
         dualiso_debug_get_full20bit_timing(&t);
+        if (in_dim && !t.phase_probe_succeeded) pattern_ms[asks_detector].push_back(t.pattern_ms);
         const int resolved = (t.pattern_resolved < 0) ? (-t.pattern_resolved - 1) : t.pattern_resolved - 1;
         mismatches += (resolved != truth);
         printf("%d,%d,%d,%d,%d,%d,%d,%d\n", step, truth, t.pattern_initial, t.pattern_resolved,
@@ -155,6 +160,14 @@ static int run_synthetic(int bright_signal, int dark_signal, int steps, const Di
     }
     free_dualiso_full20bit_scratch(&scratch);
     printf("mismatches=%d of %d\n", mismatches, steps);
+    // What the full detector costs on the dim frames it looks at before the law is used, against dim frames without a law to use.
+    for (int asked = 0; asked < 2; asked++)
+    {
+        std::vector<double> & ms = pattern_ms[asked];
+        std::sort(ms.begin(), ms.end());
+        if (!ms.empty())
+            printf("pattern_ms detector=%d frames=%zu median=%.3f max=%.3f\n", asked, ms.size(), ms[ms.size() / 2], ms.back());
+    }
     return 0;
 }
 

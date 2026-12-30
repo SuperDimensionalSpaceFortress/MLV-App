@@ -125,17 +125,23 @@ typedef struct
      * the full ones only. A reduced vote that contradicts them ends their trust; it counts until
      * new votes of either source have replaced it or all full votes that are older. */
     dualiso_phase_model_t diso_phase;
-    /* One byte per camera number, from the smallest in the clip's index on: bit 0..3 = this
-     * pattern was measured there at full resolution, bit 4..7 = on a reduced frame. A pair votes
-     * once in the life of the clip object, so playing it again neither revives nor ends a law,
-     * and two places with one number are one frame. Made once, at the first vote; when that
-     * fails (no memory, or the numbers span too much) nothing ever votes. */
-    uint8_t * diso_phase_measured;
+    /* Counts every vote and everything else that takes trust away from the law, so a run that has
+     * asked the law can see that the answer may be out of date. */
+    uint64_t diso_phase_changes;
+    /* [pattern index]: the camera number + 1 of the last frame that showed it, 0 = none. */
+    uint64_t diso_phase_shown[4];
+    /* One entry per camera number, from the smallest in the clip's index on: bit 0..3 = this
+     * pattern has voted there at full resolution, bit 4..7 = on a reduced frame, bit 8..15 = the
+     * same for a sight. A pair votes once in the life of the clip object, so playing it again
+     * neither revives nor ends a law, and two places with one number are one frame. A law that
+     * contradicts what is written here next to a frame is not used for that frame. Made once, at the first measurement; when that
+     * fails (no memory, or the numbers span too much) there is never a law. */
+    uint16_t * diso_phase_measured;
     int diso_phase_measured_tried;
     uint32_t diso_phase_measured_first;
     uint64_t diso_phase_measured_count;
-    /* When diso_pattern was last measured by a detection that did not vote (a serial, 0 = never).
-     * The law has not seen that measurement: the full votes predict only when the newest of them
+    /* When diso_pattern was last measured by a detection without a certain camera number (a serial,
+     * 0 = never). The law has not seen that measurement:the full votes predict only when the newest of them
      * is newer, the reduced ones when the newest of either source is. */
     uint64_t diso_phase_unseen_serial;
 

@@ -7250,8 +7250,18 @@ void dualiso_phase_model_vote(dualiso_phase_model_t * model, int source, uint64_
     model->count[source] = count + 1;
 }
 
-/* The patterns on that frame of every step that fits the votes of the source, bit 0..3. *trusted = 1 when the other source leaves
- * at least one of those steps uncontradicted. */
+void dualiso_phase_model_sight(dualiso_phase_model_t * model, uint64_t serial, uint32_t camera_frame, int pattern_index)
+{
+    if (!model || pattern_index < 0 || pattern_index > 3) return;
+    for (uint32_t s = 0; s < 4; s++)
+    {
+        uint64_t * newest = &model->sights[s][((uint32_t)pattern_index - s * camera_frame) & 3u];
+        if (serial > *newest) *newest = serial;
+    }
+}
+
+/* The patterns on that frame of every step that fits the votes of the source, bit 0..3. *trusted = 1 when the votes of the other
+ * source and the sights leave at least one of those steps uncontradicted. */
 static int dualiso_phase_model_fitting(const dualiso_phase_model_t * model, int source, uint32_t camera_frame, int * trusted)
 {
     *trusted = 0;
@@ -7262,6 +7272,8 @@ static int dualiso_phase_model_fitting(const dualiso_phase_model_t * model, int 
     const int count_others = model->count[1 - source] - skip_others;
     const dualiso_phase_vote_t * votes = model->votes[source] + skip;
     const dualiso_phase_vote_t * others = model->votes[1 - source] + skip_others;
+    /* Before the first full set of votes nothing that contradicts is too old to count. */
+    const uint64_t since = count < DUALISO_PHASE_VOTES ? 0 : votes[0].serial;
     int fitting = 0;
     for (uint32_t s = 0; s < 4; s++)
     {
@@ -7273,11 +7285,13 @@ static int dualiso_phase_model_fitting(const dualiso_phase_model_t * model, int 
 
         fitting |= 1 << ((offset + s * camera_frame) & 3u);
 
-        /* The other source can only take trust away; it never picks between two steps. */
+        /* The other source and the sights can only take trust away; they never pick between two steps. */
         int agrees = 1;
         for (int i = 0; i < count_others; i++)
-            if (others[i].serial > votes[0].serial
+            if (others[i].serial > since
                 && dualiso_phase_vote_offset(&others[i], s) != offset) agrees = 0;
+        for (uint32_t o = 0; o < 4; o++)
+            if (o != offset && model->sights[s][o] > since) agrees = 0;
         if (agrees) *trusted = 1;
     }
     return fitting;
@@ -7290,21 +7304,32 @@ int dualiso_phase_model_allowed(const dualiso_phase_model_t * model, int source,
     return trusted ? fitting : 0;
 }
 
-int dualiso_phase_model_doubt(const dualiso_phase_model_t * model, int source, uint32_t camera_frame)
-{
-    /* Also while a contradiction or the other source stops the law: that can end, and the measurement would be missing then. */
-    int trusted;
-    if (!model || source < 0 || source > 1 || model->count[source] < DUALISO_PHASE_VOTES_TRUSTED) return 0;
-    const int fitting = dualiso_phase_model_fitting(model, source, camera_frame, &trusted);
-    return fitting && !(fitting & (fitting - 1)) ? 15 & ~fitting : 15;
-}
-
 int dualiso_phase_model_predict(const dualiso_phase_model_t * model, int source, uint32_t camera_frame)
 {
     const int allowed = dualiso_phase_model_allowed(model, source, camera_frame);
     for (int i = 0; i < 4; i++)
         if (allowed == 1 << i) return i + 1;
     return 0;
+}
+
+int dualiso_phase_model_ask(const dualiso_phase_model_t * model, int source, uint32_t camera_frame, const uint64_t shown[4],
+                            const uint16_t * measured, uint32_t first, uint64_t count)
+{
+    const int hint = dualiso_phase_model_predict(model, source, camera_frame);
+    const uint64_t place = (uint64_t)camera_frame - first;
+    if (!hint || !measured || place >= count) return 0;
+    for (int i = 0; i < 4; i++)
+        if (shown[i] && !(dualiso_phase_model_allowed(model, source, (uint32_t)(shown[i] - 1)) & (1 << i))) return 0;
+    for (int up = 0; up < 2; up++)
+    {
+        uint64_t at = place;
+        while (at < count && !measured[at]) at += up ? 1 : UINT64_MAX;  /* one below 0 is past the end too */
+        if (at >= count) continue;
+        const int pairs = measured[at] | (measured[at] >> 8);
+        const int patterns = (pairs | (pairs >> 4)) & 15;
+        if (patterns & ~dualiso_phase_model_allowed(model, source, first + (uint32_t)at)) return 0;
+    }
+    return hint;
 }
 
 /* What the probe looked at, for the MLVAPP_LOG_DISO_PHASE line only. */
@@ -7460,6 +7485,20 @@ static int dualiso_phase_probe(struct raw_info raw_info,
     return 1;
 }
 
+/* The pattern index the full detector names for this frame, -1 = it can not decide. */
+static int dualiso_phase_detect(struct raw_info raw_info,
+                                uint16_t * image_data,
+                                int rggb,
+                                const int patterns[4][4],
+                                dualiso_full20bit_scratch_t * scratch)
+{
+    int fresh[4];
+    if (identify_bright_and_dark_fields(raw_info, image_data, rggb, fresh, scratch))
+        for (int i = 0; i < 4; i++)
+            if (memcmp(fresh, patterns[i], 4 * sizeof(int)) == 0) return i;
+    return -1;
+}
+
 /* Factored pattern resolution shared by diso_get_full20bit and
  * diso_prepare_gpu_recon_state. Fills is_bright[4]; returns 0 = hard failure
  * (caller returns 0 exactly as before). Behavior is IDENTICAL to the pre-fix
@@ -7467,9 +7506,10 @@ static int dualiso_phase_probe(struct raw_info raw_info,
  * branches, where the selected pattern is verified against THIS frame and
  * re-detected on decisive mismatch (fail-safe: any probe/identify failure
  * keeps the selected pattern). In the cached branch, where the cache would be kept
- * without a measurement, scratch->phase_hint (the clip's law) is used for this frame and
- * *iso_pattern keeps the last measured pattern; scratch->phase_answer reports a measured
- * pattern that was used (0 with the per-frame phase switched off). */
+ * without a measurement, the clip's law (scratch->phase_hint) is used for this frame when
+ * the full detector has looked at it and does not name another pattern, and
+ * *iso_pattern keeps the last measured pattern; scratch->phase_answer and phase_seen report
+ * what was measured (0 with the per-frame phase switched off). */
 static int dualiso_resolve_iso_pattern_frame(struct raw_info raw_info,
                                              uint16_t * image_data,
                                              int rggb,
@@ -7494,7 +7534,7 @@ static int dualiso_resolve_iso_pattern_frame(struct raw_info raw_info,
     g_dualiso_full20bit_timing.phase_cached_pattern = 0;
     g_dualiso_full20bit_timing.phase_implied_pattern = 0;
     scratch->phase_answer = 0;
-    scratch->phase_unproven = 0;
+    scratch->phase_seen = 0;
 
     if (!*iso_pattern)
     {
@@ -7562,6 +7602,8 @@ static int dualiso_resolve_iso_pattern_frame(struct raw_info raw_info,
         {
             int implied = -1;
             int dim_path = 0;
+            int looked = 0;    /* 1 = the full detector has looked at this frame */
+            int named = -1;    /* and this is what it named */
             dualiso_phase_test_place(0);
             g_dualiso_full20bit_timing.phase_probe_attempted = 1;
             if (dualiso_phase_probe(raw_info, image_data, scratch, &implied, &dim_path, report))
@@ -7571,63 +7613,68 @@ static int dualiso_resolve_iso_pattern_frame(struct raw_info raw_info,
                     g_dualiso_full20bit_timing.phase_implied_pattern = implied + 1;
                 if (implied == cached_idx)
                 {
-                    /* The cheap probe's word keeps the cache, but only the full detector's makes a
-                     * vote. It runs here only when the votes of a law do not imply this pattern already. */
-                    int fresh[4];
-                    scratch->phase_answer = cached_idx + 1;
-                    scratch->phase_unproven =
-                        !((scratch->phase_doubt & (1 << cached_idx))
-                          && identify_bright_and_dark_fields(raw_info, image_data, rggb, fresh, scratch)
-                          && memcmp(fresh, iso_patterns[cached_idx], 4 * sizeof(int)) == 0);
+                    /* The cheap probe's word keeps the cache, but it is no vote. */
+                    scratch->phase_seen = 1 << cached_idx;
                 }
                 else
                 {
-                    int fresh[4];
                     g_dualiso_full20bit_timing.phase_probe_decisive = 1;
-                    if (identify_bright_and_dark_fields(raw_info, image_data, rggb, fresh, scratch))
+                    looked = 1;
+                    named = dualiso_phase_detect(raw_info, image_data, rggb, iso_patterns, scratch);
+                    if (named >= 0)
                     {
-                        for (int i = 0; i < 4; i++)
+                        if (dualiso_phase_log_enabled())
                         {
-                            if (memcmp(fresh, iso_patterns[i], 4 * sizeof(int)) == 0)
-                            {
-                                if (dualiso_phase_log_enabled())
-                                {
-                                    fprintf(stderr,
-                                            "[DISO_PHASE] per-frame re-detect: cached=%d implied=%d fresh=%d dim=%d\n",
-                                            cached_idx, implied, i, dim_path);
-                                }
-                                /* a dim-path decision is installed only when the full
-                                 * detector agrees with it; otherwise keep the cache */
-                                if (dim_path && i != implied) break;
-                                memcpy(is_bright, fresh, 4 * sizeof(int));
-                                *iso_pattern = -(i + 1);
-                                scratch->phase_answer = i + 1;
-                                g_dualiso_full20bit_timing.phase_probe_redetected = 1;
-                                dualiso_debug_note_pattern_resolution(
-                                    DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE_REDETECTED,
-                                    iso_pattern,
-                                    is_bright);
-                                return 1;
-                            }
+                            fprintf(stderr,
+                                    "[DISO_PHASE] per-frame re-detect: cached=%d implied=%d fresh=%d dim=%d\n",
+                                    cached_idx, implied, named, dim_path);
                         }
+                        /* a dim-path decision is installed only when the full
+                         * detector agrees with it; otherwise keep the cache */
+                        if (!dim_path || named == implied)
+                        {
+                            memcpy(is_bright, iso_patterns[named], 4 * sizeof(int));
+                            *iso_pattern = -(named + 1);
+                            scratch->phase_answer = named + 1;
+                            g_dualiso_full20bit_timing.phase_probe_redetected = 1;
+                            dualiso_debug_note_pattern_resolution(
+                                DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE_REDETECTED,
+                                iso_pattern,
+                                is_bright);
+                            return 1;
+                        }
+                        scratch->phase_seen = 1 << named;
                     }
                     /* identify failed, non-tabular or disagrees on the dim path -> fall through to cache */
+                    scratch->phase_seen |= 1 << implied;
                 }
             }
-            /* nothing was measured on this frame: the clip's own law, if it is known,
-             * outranks a cache that a moving clip makes wrong 3 frames in 4. A probe answer
-             * the full detector did not confirm still outranks a law that says otherwise. */
-            dualiso_phase_test_place(1);
-            if (!scratch->phase_answer && scratch->phase_hint >= 1 && scratch->phase_hint <= 4
-                && (implied < 0 || implied == scratch->phase_hint - 1))
+            /* The cache would be kept here without a measurement of this frame. The clip's own law, if it
+             * is known, outranks a cache that a moving clip makes wrong 3 frames in 4, but no reader:
+             * the full detector looks at the frame first, and a pattern it or the probe names stands
+             * against a law that says otherwise. Then the law is asked again, because another run can
+             * have stopped it meanwhile. In every other case the frame keeps the cache. */
+            if (implied != cached_idx)
             {
-                const int predicted_pattern = -scratch->phase_hint;
-                memcpy(is_bright, iso_patterns[scratch->phase_hint - 1], 4 * sizeof(int));
-                dualiso_debug_note_pattern_resolution(
-                    DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE_PREDICTED,
-                    &predicted_pattern,
-                    is_bright);
-                return 1;
+                if (scratch->phase_read) scratch->phase_read(scratch, 0);
+                const int hinted = scratch->phase_hint - 1;
+                if (hinted >= 0 && hinted <= 3 && hinted != cached_idx && (implied < 0 || implied == hinted))
+                {
+                    if (!looked) named = dualiso_phase_detect(raw_info, image_data, rggb, iso_patterns, scratch);
+                    if (named >= 0) scratch->phase_seen |= 1 << named;
+                    dualiso_phase_test_place(1);
+                    if (scratch->phase_read) scratch->phase_read(scratch, 1);
+                    if (scratch->phase_hint == hinted + 1 && (named < 0 || named == hinted))
+                    {
+                        const int predicted_pattern = -(hinted + 1);
+                        memcpy(is_bright, iso_patterns[hinted], 4 * sizeof(int));
+                        dualiso_debug_note_pattern_resolution(
+                            DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE_PREDICTED,
+                            &predicted_pattern,
+                            is_bright);
+                        return 1;
+                    }
+                }
             }
         }
         memcpy(is_bright, iso_patterns[cached_idx], 4 * sizeof(int));

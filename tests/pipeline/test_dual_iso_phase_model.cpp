@@ -59,13 +59,17 @@ std::vector<uint16_t> texturedFrame(int bright, int dark)
     return frame;
 }
 
-struct Resolved { int isoPattern; int source; int answer; int hint; int bright[4]; };
+struct Resolved { int isoPattern; int source; int answer; int seen; int hint; int bright[4]; };
 
-Resolved prepare(int cached, int hint, int bright, int dark)
+typedef void (*ReadLaw)(dualiso_full20bit_scratch_t * scratch, int again);
+
+Resolved prepare(int cached, int hint, int bright, int dark, ReadLaw read = nullptr)
 {
     dualiso_full20bit_scratch_t scratch = {};
     scratch.phase_hint = hint;
-    scratch.phase_answer = 3;  // left over from another frame
+    scratch.phase_read = read;
+    scratch.phase_answer = 3;  // both left over from another frame
+    scratch.phase_seen = 15;
     std::vector<uint16_t> frame = texturedFrame(bright, dark);
     int isoPattern = cached, autoCorrection = -1, blackDelta = -1;
     double evCorrection = 1.0;
@@ -74,7 +78,7 @@ Resolved prepare(int cached, int hint, int bright, int dark)
                                        &evCorrection, &blackDelta, 1, 0, 1, 0, 0, 1, &scratch, &state);
     dualiso_full20bit_timing_t timing;
     dualiso_debug_get_full20bit_timing(&timing);
-    Resolved r = {isoPattern, timing.pattern_source, scratch.phase_answer, scratch.phase_hint, {0, 0, 0, 0}};
+    Resolved r = {isoPattern, timing.pattern_source, scratch.phase_answer, scratch.phase_seen, scratch.phase_hint, {0, 0, 0, 0}};
     for (int i = 0; i < 4; ++i) r.bright[i] = state.is_bright[i];
     free_dualiso_full20bit_scratch(&scratch);
     return r;
@@ -325,52 +329,100 @@ TEST(DualIsoPhaseModel, TheAnswerIsAFunctionOfTheSetAndNotOfItsOrder)
     ASSERT_TRUE(open > 100);
 }
 
-// While a law fits the votes, a measured pattern is in doubt exactly when, as one more vote, it would change what they say on any
-// frame. So a frame that is not put to the full detector takes no contradiction with it, alone or together with others. Votes that
-// fit no step put every pattern in doubt, for the time when the one that does not fit has left. At most 15 votes here: none leaves.
-TEST(DualIsoPhaseModel, APatternIsInDoubtExactlyWhenItsVoteWouldChangeTheLaw)
+// The exact oracle for votes and sights together, in any order: a step is left when all of the newest 16 votes fit it, and every
+// sight that counts. A sight counts while it is newer than the oldest of those votes, and always while there are fewer than 16. The
+// answer needs 8 votes and one step that is left, and it names what every step says that fits the votes: a sight never picks.
+TEST(DualIsoPhaseModel, ASightOnlyTakesTrustAway)
 {
     uint32_t state = 54321u;
     const auto next = [&state](uint32_t range) { state = state * 1664525u + 1013904223u; return (state >> 16) % range; };
-    int implied = 0, contradicts = 0, decides = 0, tooFew = 0, noStep = 0;
+    int kept = 0, taken = 0, expired = 0;
     for (int round = 0; round < 20000; ++round)
     {
-        const uint32_t step = next(4), offset = next(4), stride = 1 + next(4), wrongOneIn = next(3) ? 1000 : 30;
-        dualiso_phase_model_t model = {};
-        for (uint32_t k = 6 + next(10); k > 0; --k)
+        const uint32_t step = next(4), offset = next(4), stride = 1 + next(3), wrongOneIn = next(2) ? 1000 : 12;
+        dualiso_phase_model_t model = {}, votesOnly = {};
+        struct Seen { uint64_t serial; uint32_t frame; int pattern; };
+        std::vector<Seen> votes, sights;
+        for (uint32_t k = 0, count = 6 + next(34); k < count; ++k)
         {
-            const uint32_t n = stride * next(24);
-            voteNow(&model, kFull, n, next(wrongOneIn) ? lawPattern(offset, step, n) : static_cast<int>(next(4)));
+            const uint32_t n = stride * k;
+            const bool sight = next(3) == 0;
+            const Seen seen = {++model.last_serial, n,
+                               sight && !next(wrongOneIn) ? static_cast<int>(next(4)) : lawPattern(offset, step, n)};
+            (sight ? sights : votes).push_back(seen);
+            if (sight) dualiso_phase_model_sight(&model, seen.serial, n, seen.pattern);
+            else
+            {
+                dualiso_phase_model_vote(&model, kFull, seen.serial, n, seen.pattern, 0);
+                dualiso_phase_model_vote(&votesOnly, kFull, seen.serial, n, seen.pattern, 0);
+            }
         }
         const uint32_t asked = 200 + next(8);
-        const int pattern = static_cast<int>(next(4));
-        const bool doubt = (dualiso_phase_model_doubt(&model, kFull, asked) >> pattern) & 1;
-        if (!dualiso_phase_model_allowed(&model, kFull, asked))
-        {
-            const bool enough = model.count[kFull] >= DUALISO_PHASE_VOTES_TRUSTED;
-            ASSERT_EQ(enough, doubt);
-            (enough ? noStep : tooFew) += 1;
-            continue;
-        }
-
-        dualiso_phase_model_t after = model;
-        voteNow(&after, kFull, asked, pattern);
-        bool changes = false;
-        for (uint32_t n = 0; n < 4; ++n)
-            changes = changes || dualiso_phase_model_allowed(&model, kFull, n) != dualiso_phase_model_allowed(&after, kFull, n);
-        ASSERT_EQ(changes, doubt);
-        (!changes ? implied : dualiso_phase_model_allowed(&after, kFull, asked) ? decides : contradicts) += 1;
-
-        // A veto of the other source changes nothing about it: the veto can end.
-        const int before = dualiso_phase_model_doubt(&model, kFull, asked);
-        voteNow(&model, kReduced, 300, lawPattern(offset + 1, step, 300));
-        ASSERT_EQ(before, dualiso_phase_model_doubt(&model, kFull, asked));
+        const int without = dualiso_phase_model_allowed(&votesOnly, kFull, asked);
+        if (votes.size() > 16) votes.erase(votes.begin(), votes.end() - 16);
+        const uint64_t since = votes.size() < 16 ? 0 : votes[0].serial;
+        bool left = false, old = false;
+        for (uint32_t s = 0; s < 4 && votes.size() >= 8; ++s)
+            for (uint32_t o = 0; o < 4; ++o)
+            {
+                bool fits = true;
+                for (const Seen & v : votes) fits = fits && lawPattern(o, s, v.frame) == v.pattern;
+                for (const Seen & v : sights)
+                {
+                    const bool against = lawPattern(o, s, v.frame) != v.pattern;
+                    old = old || (fits && against && v.serial < since);
+                    fits = fits && (!against || v.serial < since);
+                }
+                left = left || fits;
+            }
+        ASSERT_EQ(left ? without : 0, dualiso_phase_model_allowed(&model, kFull, asked));
+        if (without) (left ? kept : taken) += 1;
+        if (without && left && old) ++expired;
     }
-    ASSERT_TRUE(implied > 1000);
-    ASSERT_TRUE(contradicts > 1000);
-    ASSERT_TRUE(decides > 100);
-    ASSERT_TRUE(tooFew > 1000);
-    ASSERT_TRUE(noStep > 1000);
+    ASSERT_TRUE(kept > 1000);
+    ASSERT_TRUE(taken > 1000);
+    ASSERT_TRUE(expired > 100);
+}
+
+// A frame that is to be drawn asks for more than the votes: the last frame that showed a pattern and the nearest measured frames
+// on both sides must fit the law. The numbers start at 100 here, and the lowest entry bits are the votes at full resolution.
+TEST(DualIsoPhaseModel, AskRefusesALawThatAMeasurementNextToTheFrameContradicts)
+{
+    dualiso_phase_model_t model = {};
+    std::vector<uint16_t> measured(64, 0);
+    uint64_t shown[4] = {0, 0, 0, 0};
+    const auto law = [](uint32_t n) { return lawPattern(2, 3, n); };
+    for (uint32_t n = 120; n < 136; ++n)
+    {
+        voteNow(&model, kFull, n, law(n));
+        measured[n - 100] = static_cast<uint16_t>(1 << law(n));
+        shown[law(n)] = n + 1;
+    }
+    const auto ask = [&](uint32_t n) {
+        return dualiso_phase_model_ask(&model, kFull, n, shown, measured.data(), 100, measured.size());
+    };
+    for (const uint32_t n : {100u, 119u, 125u, 136u, 163u}) ASSERT_EQ(law(n) + 1, ask(n));
+    for (const uint32_t n : {99u, 164u, 0u, 0xffffffffu}) ASSERT_EQ(0, ask(n));  // not a number of the clip
+    ASSERT_EQ(0, dualiso_phase_model_ask(&model, kFull, 125, shown, nullptr, 100, 0));
+
+    for (const int shift : {0, 4, 8, 12})  // a vote or a sight, at full resolution or reduced
+    {
+        measured[10] = static_cast<uint16_t>(1 << (((law(110) + 1) & 3) + shift));
+        for (const uint32_t n : {100u, 109u, 110u, 111u, 119u}) ASSERT_EQ(0, ask(n));
+        ASSERT_EQ(law(120) + 1, ask(120));  // it was measured itself
+        ASSERT_EQ(law(136) + 1, ask(136));  // frame 135 is nearer
+        measured[10] = 0;
+    }
+    ASSERT_EQ(law(110) + 1, ask(110));
+
+    for (int i = 0; i < 4; ++i)
+    {
+        const uint64_t before = shown[i];
+        shown[i]--;  // the pattern was shown last on the frame before, where the law says another one
+        ASSERT_EQ(0, ask(140));
+        shown[i] = before;
+    }
+    ASSERT_EQ(law(140) + 1, ask(140));
 }
 
 TEST(DualIsoPhaseModel, OutOfRangeVotesAndNullModelsAreIgnored)
@@ -381,8 +433,13 @@ TEST(DualIsoPhaseModel, OutOfRangeVotesAndNullModelsAreIgnored)
     voteNow(&model, -1, 1, 0);
     voteNow(&model, 2, 1, 0);
     voteNow(nullptr, kFull, 1, 0);
+    dualiso_phase_model_sight(&model, 1, 1, -1);
+    dualiso_phase_model_sight(&model, 1, 1, 4);
+    dualiso_phase_model_sight(nullptr, 1, 1, 0);
     ASSERT_EQ(0, model.count[kFull]);
     ASSERT_EQ(0, model.count[kReduced]);
+    for (const auto & step : model.sights)
+        for (const uint64_t serial : step) ASSERT_EQ(uint64_t(0), serial);
     ASSERT_EQ(0, dualiso_phase_model_predict(nullptr, kFull, 1));
     ASSERT_EQ(0, dualiso_phase_model_predict(&model, -1, 1));
     ASSERT_EQ(0, dualiso_phase_model_predict(&model, 2, 1));
@@ -390,12 +447,13 @@ TEST(DualIsoPhaseModel, OutOfRangeVotesAndNullModelsAreIgnored)
 
 TEST(DualIsoPhaseModel, ResolverUsesTheHintOnlyWhereItMeasuredNothing)
 {
-    // Undecided frame: the hint draws the frame and the cached pattern stays the measured one; the frame reports no
-    // answer, and the hint is kept for a fallback.
-    const Resolved predicted = prepare(-1, 3, 12, 2);
+    // A frame that nobody can read (noise only): the hint draws the frame and the cached pattern stays the measured one; the
+    // frame reports no pattern, and the hint is kept for a fallback.
+    const Resolved predicted = prepare(-1, 3, 0, 0);
     ASSERT_EQ(-1, predicted.isoPattern);
     ASSERT_EQ(static_cast<int>(DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE_PREDICTED), predicted.source);
     ASSERT_EQ(0, predicted.answer);
+    ASSERT_EQ(0, predicted.seen);
     ASSERT_EQ(3, predicted.hint);
     const int third[4] = {0, 0, 1, 1};
     for (int i = 0; i < 4; ++i) ASSERT_EQ(third[i], predicted.bright[i]);
@@ -404,12 +462,36 @@ TEST(DualIsoPhaseModel, ResolverUsesTheHintOnlyWhereItMeasuredNothing)
     ASSERT_EQ(-2, kept.isoPattern);
     ASSERT_EQ(static_cast<int>(DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE), kept.source);
     ASSERT_EQ(0, kept.answer);
+    ASSERT_EQ(0, kept.seen);
+
+    // A dim frame that the cheap probe can not read and the full detector can (rows 0 and 1 bright): another hint than its
+    // pattern leaves the cached one, the same hint draws it. Both report what the detector named.
+    const Resolved against = prepare(-2, 3, 12, 2);
+    ASSERT_EQ(-2, against.isoPattern);
+    ASSERT_EQ(static_cast<int>(DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE), against.source);
+    ASSERT_EQ(0, against.answer);
+    ASSERT_EQ(1, against.seen);
+    const Resolved agreed = prepare(-2, 1, 12, 2);
+    ASSERT_EQ(-2, agreed.isoPattern);
+    ASSERT_EQ(static_cast<int>(DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE_PREDICTED), agreed.source);
+    ASSERT_EQ(0, agreed.answer);
+    ASSERT_EQ(1, agreed.seen);
+    const int first[4] = {1, 1, 0, 0};
+    for (int i = 0; i < 4; ++i) ASSERT_EQ(first[i], agreed.bright[i]);
+
+    // The law is asked when the frame needs it and again before it is drawn. When it has changed since, the cache is kept.
+    const Resolved unchanged = prepare(-1, 0, 0, 0, [](dualiso_full20bit_scratch_t * s, int again) { if (!again) s->phase_hint = 3; });
+    ASSERT_EQ(static_cast<int>(DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE_PREDICTED), unchanged.source);
+    const Resolved changed = prepare(-1, 0, 0, 0, [](dualiso_full20bit_scratch_t * s, int again) { s->phase_hint = again ? 0 : 3; });
+    ASSERT_EQ(-1, changed.isoPattern);
+    ASSERT_EQ(static_cast<int>(DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE), changed.source);
 
     // Decided frame (rows 0 and 1 bright): the measurement wins over the hint, from a right and from a wrong cache.
     const Resolved confirmed = prepare(-1, 3, 150, 9);
     ASSERT_EQ(-1, confirmed.isoPattern);
     ASSERT_EQ(static_cast<int>(DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE), confirmed.source);
-    ASSERT_EQ(1, confirmed.answer);
+    ASSERT_EQ(0, confirmed.answer);
+    ASSERT_EQ(1, confirmed.seen);
     const Resolved redetected = prepare(-4, 3, 150, 9);
     ASSERT_EQ(-1, redetected.isoPattern);
     ASSERT_EQ(static_cast<int>(DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE_REDETECTED), redetected.source);
@@ -424,9 +506,9 @@ TEST(DualIsoPhaseModel, ResolverUsesTheHintOnlyWhereItMeasuredNothing)
     ASSERT_EQ(0, explicitPattern.answer);
 }
 
-// Rows 0 and 1 bright, pattern 0 cached. The cheap probe's word keeps the cache in each case; it is proven only when the pattern
-// would contradict a law of the clip and the full detector agrees. The flat frames are the ones it refuses.
-TEST(DualIsoPhaseModel, OnlyTheFullDetectorProvesAPatternThatIsCachedAlready)
+// Rows 0 and 1 bright, pattern 0 cached. The cheap probe's word keeps the cache in each case and is reported as seen, never as an
+// answer that could vote, whether the full detector would agree (the textured frames) or refuse (the flat ones). The law is not asked.
+TEST(DualIsoPhaseModel, TheCheapProbesWordForTheCachedPatternIsNoAnswer)
 {
     const auto flat = [](int bright, int dark) {
         std::vector<uint16_t> frame(128 * 128);
@@ -434,28 +516,25 @@ TEST(DualIsoPhaseModel, OnlyTheFullDetectorProvesAPatternThatIsCachedAlready)
             std::fill_n(frame.begin() + y * 128, 128, static_cast<uint16_t>(1024 + ((y & 3) < 2 ? bright : dark)));
         return frame;
     };
-    const struct { std::vector<uint16_t> frame; bool detectorAgrees; } inputs[] = {
-        {texturedFrame(150, 9), true}, {texturedFrame(600, 40), true}, {flat(32, 16), false}, {flat(400, 20), false}};
-    for (const auto & input : inputs)
-        for (const int doubt : {0, 1, 14, 15})
-        {
-            dualiso_full20bit_scratch_t scratch = {};
-            scratch.phase_doubt = doubt;
-            scratch.phase_unproven = 1;  // left over from another frame
-            std::vector<uint16_t> frame = input.frame;
-            int isoPattern = -1, autoCorrection = -1, blackDelta = -1;
-            double evCorrection = 1.0;
-            dualiso_gpu_recon_state_t state = {};
-            (void)diso_prepare_gpu_recon_state(rawInfo(), frame.data(), 0, 100, 1600, &isoPattern, &autoCorrection,
-                                               &evCorrection, &blackDelta, 1, 0, 1, 0, 0, 1, &scratch, &state);
-            dualiso_full20bit_timing_t timing;
-            dualiso_debug_get_full20bit_timing(&timing);
-            ASSERT_EQ(1, timing.phase_implied_pattern);
-            ASSERT_EQ(static_cast<int>(DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE), timing.pattern_source);
-            ASSERT_EQ(1, scratch.phase_answer);
-            ASSERT_EQ(((doubt & 1) && input.detectorAgrees) ? 0 : 1, scratch.phase_unproven);
-            free_dualiso_full20bit_scratch(&scratch);
-        }
+    for (std::vector<uint16_t> frame : {texturedFrame(150, 9), texturedFrame(600, 40), flat(32, 16), flat(400, 20)})
+    {
+        dualiso_full20bit_scratch_t scratch = {};
+        scratch.phase_answer = 3;  // left over from another frame
+        scratch.phase_read = [](dualiso_full20bit_scratch_t * s, int) { s->phase_hint = 4; };
+        int isoPattern = -1, autoCorrection = -1, blackDelta = -1;
+        double evCorrection = 1.0;
+        dualiso_gpu_recon_state_t state = {};
+        (void)diso_prepare_gpu_recon_state(rawInfo(), frame.data(), 0, 100, 1600, &isoPattern, &autoCorrection,
+                                           &evCorrection, &blackDelta, 1, 0, 1, 0, 0, 1, &scratch, &state);
+        dualiso_full20bit_timing_t timing;
+        dualiso_debug_get_full20bit_timing(&timing);
+        ASSERT_EQ(1, timing.phase_implied_pattern);
+        ASSERT_EQ(static_cast<int>(DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE), timing.pattern_source);
+        ASSERT_EQ(0, scratch.phase_answer);
+        ASSERT_EQ(1, scratch.phase_seen);
+        ASSERT_EQ(0, scratch.phase_hint);
+        free_dualiso_full20bit_scratch(&scratch);
+    }
 }
 
 // Prints the cost of one frame's model work (two predictions and one vote). No bound is asserted: a wall clock proves

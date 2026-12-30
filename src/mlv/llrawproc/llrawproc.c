@@ -6500,6 +6500,7 @@ static llrawprocWorkerState_t * llrawproc_acquire_worker_state(mlvObject_t * vid
 static void llrawproc_diso_phase_stop_locked(llrawprocObject_t * shared)
 {
     shared->diso_phase_unseen_serial = ++shared->diso_phase.last_serial;
+    shared->diso_phase_changes++;
 }
 
 /* 1 when the newest vote of that source is newer than the last pattern the law has not seen. */
@@ -6528,40 +6529,33 @@ static void llrawproc_publish_worker_results(mlvObject_t * video,
     g_llrawproc_debug_runtime_publish_count++;
 }
 
-/* DUALISO-DIM-STRETCH-FROZEN-ROW-PHASE-1. What the clip's law says now for a full or reduced frame with that camera number:
- * 0 = nothing, else pattern index + 1. A reduced frame reads its own votes first; the shrink keeps the row pattern index, so
- * the full ones are a valid fallback. Called with llrawproc_mutex held. */
-static int llrawproc_diso_phase_ask(const llrawprocObject_t * shared, int reduced, uint32_t camera_frame)
+/* DUALISO-DIM-STRETCH-FROZEN-ROW-PHASE-1. scratch->phase_read, called by the resolver with no lock held. A reduced frame reads
+ * its own votes first; the shrink keeps the row pattern index, so the full ones are a valid fallback. */
+static void llrawproc_diso_phase_read(dualiso_full20bit_scratch_t * scratch, int again)
 {
-    /* The one-time histogram match reads the row pattern and its result is kept for the clip: never from a prediction. */
-    if (shared->diso_auto_correction == -2 && (shared->diso_ev_correction == 1.0 || shared->diso_black_delta == -1))
-        return 0;
+    mlvObject_t * video = scratch->phase_clip;
+    const llrawprocObject_t * shared = video->llrawproc;
+    pthread_mutex_lock(&video->llrawproc_mutex);
+    if (!again || shared->diso_phase_changes != scratch->phase_changes) scratch->phase_hint = 0;
+    scratch->phase_changes = shared->diso_phase_changes;
     const int full_later = llrawproc_diso_phase_saw_later(shared, DUALISO_PHASE_SOURCE_FULL);
-    int hint = 0;
-    if (reduced && (full_later || llrawproc_diso_phase_saw_later(shared, DUALISO_PHASE_SOURCE_REDUCED)))
-        hint = dualiso_phase_model_predict(&shared->diso_phase, DUALISO_PHASE_SOURCE_REDUCED, camera_frame);
-    if (!hint && full_later)
-        hint = dualiso_phase_model_predict(&shared->diso_phase, DUALISO_PHASE_SOURCE_FULL, camera_frame);
-    return hint;
+    const int reduced_later = full_later || llrawproc_diso_phase_saw_later(shared, DUALISO_PHASE_SOURCE_REDUCED);
+    for (int reduced = scratch->phase_reduced; !again && !scratch->phase_hint && reduced >= 0; reduced--)
+    {
+        if (!(reduced ? reduced_later : full_later)) continue;
+        scratch->phase_hint = dualiso_phase_model_ask(&shared->diso_phase, reduced ? DUALISO_PHASE_SOURCE_REDUCED : DUALISO_PHASE_SOURCE_FULL,
+            scratch->phase_camera_frame, shared->diso_phase_shown, shared->diso_phase_measured, shared->diso_phase_measured_first,
+            shared->diso_phase_measured_count);
+    }
+    pthread_mutex_unlock(&video->llrawproc_mutex);
 }
 
-/* The patterns that are news on that camera number, bit 0..3: a source has enough votes for a law and they do not imply them. One
- * can contradict the law, also when it is used again later, or decide between two steps that still fit. Called with
- * llrawproc_mutex held. */
-static int llrawproc_diso_phase_doubt(const llrawprocObject_t * shared, uint32_t camera_frame)
-{
-    return dualiso_phase_model_doubt(&shared->diso_phase, DUALISO_PHASE_SOURCE_FULL, camera_frame)
-         | dualiso_phase_model_doubt(&shared->diso_phase, DUALISO_PHASE_SOURCE_REDUCED, camera_frame);
-}
-
-/* Called with llrawproc_mutex held, on every frame: sets or clears the worker's hint, answer and camera frame number. The
+/* Called with llrawproc_mutex held, on every frame: clears the worker's hint and answer and sets its camera frame number. The
  * number comes from the clip's index of the frame this thread announced (mlv_pipeline_capture_set_current_frame). Without one,
  * and in a DNG folder or an MC RAW clip, whose index holds ordinals that hide a lost frame, a frame neither predicts nor
  * votes. The same holds for a known-bad frame: the clip names the good frame that is held in its place (lock-free lookup), but
- * when frames were marked bad after the decode, that is not the one whose pixels are here. Such a frame is drawn as without a
- * law, also when the caller did decode the good one and announced the request. A bad mark is final, so a frame that is not
- * bad now was decoded under its own number, and a mark that comes later changes neither the pixels nor the number. A DNG
- * export decodes the entry itself. */
+ * when frames were marked bad after the decode, that is not the one whose pixels are here. A bad mark is final, so a frame that
+ * is not bad now was decoded under its own number. A DNG export decodes the entry itself. */
 static void llrawproc_diso_phase_begin_locked(mlvObject_t * video,
                                               llrawprocWorkerState_t * worker,
                                               int reduced,
@@ -6571,11 +6565,9 @@ static void llrawproc_diso_phase_begin_locked(mlvObject_t * video,
     llrawprocObject_t * shared = video->llrawproc;
     const uint64_t frame_index = mlv_pipeline_capture_get_current_frame();
 
-    scratch->phase_hint = 0;
-    scratch->phase_answer = 0;
-    scratch->phase_has_camera_frame = 0;
+    scratch->phase_hint = scratch->phase_answer = scratch->phase_seen = scratch->phase_has_camera_frame = 0;
     scratch->phase_camera_frame = 0;
-    scratch->phase_doubt = 0;
+    scratch->phase_read = NULL;
     if (isolated_analysis || !video->video_index || frame_index >= video->frames) return;
     if (video->MLVI.videoClass & (MLV_VIDEO_CLASS_FLAG_MCRAW | MLV_VIDEO_CLASS_FLAG_DNGSEQ)) return;
 
@@ -6587,15 +6579,18 @@ static void llrawproc_diso_phase_begin_locked(mlvObject_t * video,
     scratch->phase_camera_frame = video->video_index[source].frame_number;
     scratch->phase_held = (uint64_t)source != frame_index;
     scratch->phase_serial = ++shared->diso_phase.last_serial;
-    if (scratch->phase_held) return;
-    scratch->phase_doubt = llrawproc_diso_phase_doubt(shared, scratch->phase_camera_frame);
-    scratch->phase_hint = llrawproc_diso_phase_ask(shared, reduced, scratch->phase_camera_frame);
+    scratch->phase_clip = video;
+    scratch->phase_reduced = reduced;
+    /* The one-time histogram match reads the row pattern and its result is kept for the clip: never from a prediction. */
+    if (!scratch->phase_held && !(shared->diso_auto_correction == -2
+                                  && (shared->diso_ev_correction == 1.0 || shared->diso_black_delta == -1)))
+        scratch->phase_read = llrawproc_diso_phase_read;
 }
 
-/* The most camera numbers a clip may span, one byte each. A clip that spans more has a damaged number in its index. */
+/* The most camera numbers a clip may span. A clip that spans more has a damaged number in its index. */
 #define LLRAWPROC_DISO_PHASE_NUMBERS_MAX ((uint64_t)1 << 24)
 
-/* The bytes of diso_phase_measured, from the smallest camera number of the clip to its largest. Tried once per clip. */
+/* The entries of diso_phase_measured, from the smallest camera number of the clip to its largest. Tried once per clip. */
 static void llrawproc_diso_phase_measured_init(const mlvObject_t * video)
 {
     llrawprocObject_t * shared = video->llrawproc;
@@ -6609,52 +6604,57 @@ static void llrawproc_diso_phase_measured_init(const mlvObject_t * video)
     }
     const uint64_t numbers = video->frames ? (uint64_t)last - first + 1 : 0;
     if (numbers == 0 || numbers > LLRAWPROC_DISO_PHASE_NUMBERS_MAX) return;
-    shared->diso_phase_measured = calloc((size_t)numbers, sizeof(uint8_t));
+    shared->diso_phase_measured = calloc((size_t)numbers, sizeof(uint16_t));
     shared->diso_phase_measured_first = first;
     shared->diso_phase_measured_count = shared->diso_phase_measured ? numbers : 0;
 }
 
-/* Called with llrawproc_mutex held: the pattern measured on this frame becomes a vote when this source never measured that
- * pair before in the life of the clip object. A known pair can only become older. */
-static void llrawproc_diso_phase_vote_locked(mlvObject_t * video, const llrawprocWorkerState_t * worker, int reduced)
+/* Called with llrawproc_mutex held: this run saw that pattern on its numbered frame. It is a vote, or else a sight, when this
+ * source has not seen that pair before in the life of the clip object; a known vote can only become older. The first time that a
+ * held picture shows a pair, the law is stopped too: the number can be the wrong one. */
+static void llrawproc_diso_phase_saw_locked(llrawprocObject_t * shared, const dualiso_full20bit_scratch_t * scratch,
+                                            int reduced, int pattern_index, int vote)
 {
-    llrawprocObject_t * shared = video->llrawproc;
-    const dualiso_full20bit_scratch_t * scratch = &worker->diso_full20bit_scratch;
-    const uint8_t pair = (uint8_t)(1 << (scratch->phase_answer - 1 + (reduced ? 4 : 0)));
-    if (!shared->diso_phase_measured_tried) llrawproc_diso_phase_measured_init(video);
-
     const uint64_t place = (uint64_t)scratch->phase_camera_frame - shared->diso_phase_measured_first;
     if (place >= shared->diso_phase_measured_count) return;
-    const int known = (shared->diso_phase_measured[place] & pair) != 0;
-    shared->diso_phase_measured[place] |= pair;
-    dualiso_phase_model_vote(&shared->diso_phase,
-                             reduced ? DUALISO_PHASE_SOURCE_REDUCED : DUALISO_PHASE_SOURCE_FULL,
-                             scratch->phase_serial,
-                             scratch->phase_camera_frame,
-                             scratch->phase_answer - 1,
-                             known);
+    uint16_t * const measured = &shared->diso_phase_measured[place];
+    const int pair = 1 << (pattern_index + (reduced ? 4 : 0));
+    const int known = (*measured & (vote ? pair : pair | (pair << 8))) != 0;
+    int news = vote;
+    for (int source = 0; source < 2; source++)
+    {
+        const int allowed = dualiso_phase_model_allowed(&shared->diso_phase, source, scratch->phase_camera_frame);
+        if (allowed && allowed != 1 << pattern_index) news = 1;  /* it takes trust away */
+    }
+    *measured |= (uint16_t)(vote ? pair : pair << 8);
+    shared->diso_phase_shown[pattern_index] = (uint64_t)scratch->phase_camera_frame + 1;
+    if (news) shared->diso_phase_changes++;
+    if (vote) dualiso_phase_model_vote(&shared->diso_phase, reduced ? DUALISO_PHASE_SOURCE_REDUCED : DUALISO_PHASE_SOURCE_FULL,
+                                       scratch->phase_serial, scratch->phase_camera_frame, pattern_index, known);
+    else if (!known) dualiso_phase_model_sight(&shared->diso_phase, scratch->phase_serial, scratch->phase_camera_frame, pattern_index);
+    if (scratch->phase_held && !known) llrawproc_diso_phase_stop_locked(shared);
 }
 
-/* 1 when this run applied the recon with a row pattern the full detector named on a numbered frame. A pattern only the cheap
- * probe confirms is the cached one, so it is not published either. */
-static int llrawproc_diso_phase_vote_pending(const llrawprocWorkerState_t * worker)
+/* 1 when this run applied the recon on a numbered frame and saw a row pattern on it. */
+static int llrawproc_diso_phase_saw(const llrawprocWorkerState_t * worker)
 {
     return g_llrawproc_last_dual_iso_outcome == LLRP_DUAL_ISO_OUTCOME_APPLIED
         && worker->diso_full20bit_scratch.phase_has_camera_frame
-        && worker->diso_full20bit_scratch.phase_answer > 0
-        && !worker->diso_full20bit_scratch.phase_unproven;
+        && (worker->diso_full20bit_scratch.phase_answer > 0 || worker->diso_full20bit_scratch.phase_seen);
 }
 
-/* Called with llrawproc_mutex held, once at the end of a run, after its results were published. pattern_published: the run
- * put a new pattern into the shared object. */
+/* Called with llrawproc_mutex held, once at the end of a run, before its results are published. pattern_published: the run
+ * puts a new pattern into the shared object. */
 static void llrawproc_diso_phase_end_locked(mlvObject_t * video, const llrawprocWorkerState_t * worker, int reduced,
                                             int pattern_published)
 {
-    if (llrawproc_diso_phase_vote_pending(worker))
-    {
-        if (!worker->diso_full20bit_scratch.phase_held) llrawproc_diso_phase_vote_locked(video, worker, reduced);
-    }
-    else if (pattern_published) llrawproc_diso_phase_stop_locked(video->llrawproc);
+    const dualiso_full20bit_scratch_t * scratch = &worker->diso_full20bit_scratch;
+    const int saw = llrawproc_diso_phase_saw(worker);
+    if (saw && !video->llrawproc->diso_phase_measured_tried) llrawproc_diso_phase_measured_init(video);
+    for (int i = 0; saw && i < 4; i++)
+        if (scratch->phase_answer == i + 1) llrawproc_diso_phase_saw_locked(video->llrawproc, scratch, reduced, i, !scratch->phase_held);
+        else if (scratch->phase_seen & (1 << i)) llrawproc_diso_phase_saw_locked(video->llrawproc, scratch, reduced, i, 0);
+    if (pattern_published && !(saw && scratch->phase_answer)) llrawproc_diso_phase_stop_locked(video->llrawproc);
 }
 
 /* Points the worker at a private copy of the shared object: every scalar copied, the two pixel maps deep-copied into the
@@ -8323,14 +8323,14 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
             !llrawproc_runtime_state_equal(&runtime_state,
                                            &worker->seeded_runtime_state,
                                            publish_auto_correction);
-        const int phase_vote = llrawproc_diso_phase_vote_pending(worker);
-        if (!isolated_analysis && (runtime_state_changed || phase_vote))
+        const int phase_saw = llrawproc_diso_phase_saw(worker);
+        if (!isolated_analysis && (runtime_state_changed || phase_saw))
         {
             const double publish_lock_start = mlv_stage_timing_now();
             pthread_mutex_lock(&video->llrawproc_mutex);
-            if (runtime_state_changed) llrawproc_publish_worker_results(video, &runtime_state, publish_auto_correction);
             llrawproc_diso_phase_end_locked(video, worker, 0,
                 runtime_state_changed && runtime_state.diso_pattern != worker->seeded_runtime_state.diso_pattern);
+            if (runtime_state_changed) llrawproc_publish_worker_results(video, &runtime_state, publish_auto_correction);
             pthread_mutex_unlock(&video->llrawproc_mutex);
             g_llrawproc_last_publish_lock_ms += (mlv_stage_timing_now() - publish_lock_start) * 1000.0;
             g_llrawproc_last_shared_lock_ms += g_llrawproc_last_publish_lock_ms;
@@ -9170,14 +9170,14 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
                                            &worker->seeded_runtime_state,
                                            publish_auto_correction);
         const int publish = runtime_state_changed && !(flags & LLRP_WITH_DIMS_NO_PUBLISH);
-        const int phase_vote = llrawproc_diso_phase_vote_pending(worker);
-        if (!isolated_analysis && (publish || phase_vote))
+        const int phase_saw = llrawproc_diso_phase_saw(worker);
+        if (!isolated_analysis && (publish || phase_saw))
         {
             const double publish_lock_start = mlv_stage_timing_now();
             pthread_mutex_lock(&video->llrawproc_mutex);
-            if (publish) llrawproc_publish_worker_results(video, &runtime_state, publish_auto_correction);
             llrawproc_diso_phase_end_locked(video, worker, 1,
                 publish && runtime_state.diso_pattern != worker->seeded_runtime_state.diso_pattern);
+            if (publish) llrawproc_publish_worker_results(video, &runtime_state, publish_auto_correction);
             pthread_mutex_unlock(&video->llrawproc_mutex);
             g_llrawproc_last_publish_lock_ms += (mlv_stage_timing_now() - publish_lock_start) * 1000.0;
             g_llrawproc_last_shared_lock_ms += g_llrawproc_last_publish_lock_ms;

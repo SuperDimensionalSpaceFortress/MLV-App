@@ -60,15 +60,19 @@ enum
 /* DUALISO-DIM-STRETCH-FROZEN-ROW-PHASE-1: the law a clip shows for its row pattern, that
  * is one step s and one offset o with index p (0..3, iso_patterns order) of camera frame n
  * = (o + s*n) mod 4. A vote is a distinct pair of camera frame number and MEASURED pattern:
- * one the full detector named. It names every pattern that replaces the cached one; a frame that
- * shows the cached one is put to it only when a source has enough votes for a law and they do not
- * imply it, so a clip that stands still learns none and needs none.
+ * one the full detector named and the frame was drawn with. So only a pattern that is new in the
+ * cache votes: a clip that stands still learns no law and needs none.
  * It is as old as the first run that measured it, and a run is as old as the serial it drew at
  * its start, so it does not matter in which order runs end, also when two of them measure one
  * pair. The law is computed from the newest DUALISO_PHASE_VOTES votes of each source (full
  * resolution, reduced). It is trusted only from DUALISO_PHASE_VOTES_TRUSTED votes on, when
- * every one of them fits and none the other source measured since the oldest one contradicts
- * it. So one contradiction ends the trust at once, until newer votes have pushed it out.
+ * every one of them fits and nothing measured since the oldest one contradicts it: no vote of the
+ * other source and no sight of either. As long as the source has less than DUALISO_PHASE_VOTES
+ * votes, what was measured before the first one counts too. So one contradiction ends the trust at
+ * once, until newer votes have pushed it out.
+ * A sight is a pattern seen on a numbered frame that is no vote: the cheap probe confirmed the
+ * cached one, a reader named one that was not used, or the picture was held in the place of another
+ * frame. A sight only takes trust away; it never supports a law or picks between two steps.
  * The model keeps more votes than it uses: a run that ends late can make a vote older, and
  * then the next one in age counts again. That is exact for up to DUALISO_PHASE_VOTES_KEPT -
  * DUALISO_PHASE_VOTES runs of a clip at the same time. All zero = nothing learned. */
@@ -91,6 +95,7 @@ typedef struct
     dualiso_phase_vote_t votes[2][DUALISO_PHASE_VOTES_KEPT]; /* [source], oldest first */
     int count[2];
     uint64_t last_serial;  /* the caller draws ++last_serial at the start of a run */
+    uint64_t sights[4][4]; /* [step][offset]: serial of the newest sight of either source that gives the step this offset, 0 = none */
 } dualiso_phase_model_t;
 
 typedef struct
@@ -107,7 +112,7 @@ typedef struct
     double last_rowscale_ms;
 } dualiso_preview_scratch_t;
 
-typedef struct
+typedef struct dualiso_full20bit_scratch
 {
     uint32_t * raw_buffer_32;
     uint32_t * dark;
@@ -225,23 +230,29 @@ typedef struct
     int * mix_chroma_ring;
     size_t mix_chroma_ring_capacity;
 
-    /* DUALISO-DIM-STRETCH-FROZEN-ROW-PHASE-1, per frame. Caller in: the pattern the clip's
-     * law predicts, used only where a cached pattern would be kept without a measurement,
-     * the camera frame number, 1 in phase_held when the clip names another frame than the one
-     * asked for, the serial of this run, and in phase_doubt the patterns (bit 0..3 = index) that
-     * the votes do not imply on this frame (dualiso_phase_model_doubt). Resolver out: the pattern measured on
-     * this frame and used for it, and 1 in phase_unproven when only the cheap probe says so,
-     * which is enough to keep the cached pattern but not for a vote. A prediction is never
-     * written to the cached pattern (*iso_pattern), so no later run can take it for a
+    /* DUALISO-DIM-STRETCH-FROZEN-ROW-PHASE-1, per frame. Caller in: the camera frame number, 1 in
+     * phase_held when the clip names another frame than the one asked for, the serial of this run,
+     * and phase_read, which asks the law of the clip under the lock of the clip and returns without
+     * it: again == 0 sets phase_hint to the pattern the law predicts and notes the state of the law in
+     * phase_changes, again != 0 clears the hint when that state has changed since. NULL = there is
+     * no law to ask, and phase_hint is what the caller set. The hint is used only for a frame that
+     * the full detector does not name another pattern for, where a cached pattern would be kept
+     * without a measurement. Resolver out: in phase_answer the pattern the full detector named and
+     * the frame was drawn with, in phase_seen (bit 0..3 = index) every other pattern a reader named
+     * on it: the cached one confirmed by the cheap probe, or one that was not used. A prediction
+     * is never written to the cached pattern (*iso_pattern), so no later run can take it for a
      * measurement. Hint and answer: 0 = none, 1..4 = pattern index + 1. */
     int phase_hint;
     int phase_answer;
+    int phase_seen;
     int phase_has_camera_frame;
     uint32_t phase_camera_frame;
     int phase_held;
-    int phase_doubt;
-    int phase_unproven;
     uint64_t phase_serial;
+    void (*phase_read)(struct dualiso_full20bit_scratch * scratch, int again);
+    void * phase_clip;       /* for phase_read, as the two below */
+    int phase_reduced;
+    uint64_t phase_changes;
 } dualiso_full20bit_scratch_t;
 
 typedef struct
@@ -459,22 +470,28 @@ void dualiso_debug_set_gpu_recon_state_capture_enabled(int enabled);
 void dualiso_debug_reset_phase_verify_env_cache(void);
 /* Test-only: hook(place) runs on the resolving thread when a cached row pattern is checked, with no
  * lock held: place 0 = before the frame is looked at, 1 = between taking the pattern of the clip's
- * law and drawing the frame with it. NULL (the default) = none. */
+ * law and drawing the frame with it (only a frame that would be drawn with it comes there).
+ * NULL (the default) = none. */
 typedef void (*dualiso_phase_test_hook_t)(int place);
 void dualiso_debug_set_phase_test_hook(dualiso_phase_test_hook_t hook);
 /* The row-pattern law (dualiso_phase_model_t), source = DUALISO_PHASE_SOURCE_*: vote with the
  * serial of the run and its measured pattern index 0..3, known = this source has voted for
- * that pair before (the model itself forgets old ones). allowed returns the patterns that fit
+ * that pair before (the model itself forgets old ones). sight: that pattern was seen on that frame,
+ * and it is no vote. allowed returns the patterns that fit
  * the law on that frame (bit 0..3 = index), 0 = there is no trusted law. More than one bit is
  * set when the votes fit steps that differ on that frame. predict returns the pattern index + 1
- * when it is the only one, else 0. doubt returns the patterns that the votes of that source do
- * not imply: all four when they fit no step or steps that differ on that frame, 0 = the source
- * has too few votes for a law. */
+ * when it is the only one, else 0. ask is predict for a frame that is to be drawn: whatever the
+ * votes say, it returns 0 when the law contradicts the last frame that showed any of the four
+ * patterns (shown[index] = camera frame + 1, 0 = none; the cached pattern is one of them), or what
+ * was measured on that frame or, without that, on the nearest measured frame on either side.
+ * measured has one entry per camera frame from first on, bits as diso_phase_measured. */
 void dualiso_phase_model_vote(dualiso_phase_model_t * model, int source, uint64_t serial, uint32_t camera_frame,
                               int pattern_index, int known);
+void dualiso_phase_model_sight(dualiso_phase_model_t * model, uint64_t serial, uint32_t camera_frame, int pattern_index);
 int dualiso_phase_model_allowed(const dualiso_phase_model_t * model, int source, uint32_t camera_frame);
 int dualiso_phase_model_predict(const dualiso_phase_model_t * model, int source, uint32_t camera_frame);
-int dualiso_phase_model_doubt(const dualiso_phase_model_t * model, int source, uint32_t camera_frame);
+int dualiso_phase_model_ask(const dualiso_phase_model_t * model, int source, uint32_t camera_frame, const uint64_t shown[4],
+                            const uint16_t * measured, uint32_t first, uint64_t count);
 
 /* Test-only: counts how many times the HQ recon entered AMaZE (which == 0)
  * vs mean23 (which == 1) since the last reset. Used by pipeline tests to
