@@ -8101,6 +8101,13 @@ TEST(LookAssistScene, AClickToOnThatKeepsTheGradeNeverWaitsForTheRawStateAfterTh
         "const auto sampledDarkFrame = job.expectedDarkFrame; const bool requireDarkFrame = job.requireDarkFrame;") ) );
     for( const char *once : { "fillDarkFrame(", "job.expectedDarkFrame", "job.requireDarkFrame" } )
         ASSERT_EQ( 1, start.count( QString::fromLatin1( once ) ) );
+    // The start reads the digest of the clip once, counted over fillDarkFrame() and the lines that call it. A read has an argument: the
+    // darkFrameDigest() of a receipt or of a RawRead has none.
+    const int fillFrom = sampler.indexOf( QStringLiteral("static void fillDarkFrame(") );
+    const int fillTo = sampler.indexOf( QStringLiteral("static bool usableCalibration("), fillFrom );
+    ASSERT_TRUE( fillFrom > 0 && fillTo > fillFrom );
+    const QRegularExpression digestRead( QStringLiteral("\\b(darkFrameDigest|loadedDarkFrameDigest|lockedDarkFrameDigest)\\s*\\(\\s*[^\\s)]") );
+    ASSERT_EQ( 1, sampler.mid( fillFrom, fillTo - fillFrom ).count( digestRead ) + start.count( digestRead ) );
     const QString submit = between( "DynamicLookAssistSampler::IsolatedSampler childSampler;", "this, [this, launchExp," );
     ASSERT_TRUE( submit.endsWith( QStringLiteral("m_dynamicLookAssistSampler.start( std::move( job ), ") ) );
     ASSERT_FALSE( submit.contains( QStringLiteral("DarkFrame") ) );
