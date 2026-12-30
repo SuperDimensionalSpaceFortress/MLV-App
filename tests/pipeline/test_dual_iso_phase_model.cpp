@@ -127,6 +127,31 @@ TEST(DualIsoPhaseModel, ARepeatedPairAddsNothing)
     ASSERT_EQ(0, dualiso_phase_model_predict(&model, kFull, 10));
 }
 
+// Measuring a pair again is no new evidence, so it does not make a contradiction older.
+TEST(DualIsoPhaseModel, RedAReplayOfPairsInTheSetDoesNotOutlastAContradiction)
+{
+    // A reduced frame contradicts eight full votes, then the same eight full pairs are measured again.
+    dualiso_phase_model_t model = {};
+    for (uint32_t n = 0; n < 8; ++n) dualiso_phase_model_vote(&model, kFull, n, lawPattern(2, 3, n));
+    ASSERT_EQ(lawPattern(2, 3, 20) + 1, dualiso_phase_model_predict(&model, kFull, 20));
+    dualiso_phase_model_vote(&model, kReduced, 16, lawPattern(3, 3, 16));
+    ASSERT_EQ(0, dualiso_phase_model_predict(&model, kFull, 20));
+    for (uint32_t n = 0; n < 8; ++n) dualiso_phase_model_vote(&model, kFull, n, lawPattern(2, 3, n));
+    ASSERT_EQ(0, dualiso_phase_model_predict(&model, kFull, 20));
+
+    // The same inside one source: after a replay of frames 1..15, sixteen new pairs are needed and not one.
+    dualiso_phase_model_t one = {};
+    for (uint32_t n = 0; n < 16; ++n) dualiso_phase_model_vote(&one, kFull, n, lawPattern(2, 3, n));
+    dualiso_phase_model_vote(&one, kFull, 17, lawPattern(3, 3, 17));
+    for (uint32_t n = 1; n < 16; ++n) dualiso_phase_model_vote(&one, kFull, n, lawPattern(2, 3, n));
+    for (uint32_t n = 18; n < 34; ++n)
+    {
+        ASSERT_EQ(0, dualiso_phase_model_predict(&one, kFull, 40));
+        dualiso_phase_model_vote(&one, kFull, n, lawPattern(2, 3, n));
+    }
+    ASSERT_EQ(lawPattern(2, 3, 40) + 1, dualiso_phase_model_predict(&one, kFull, 40));
+}
+
 TEST(DualIsoPhaseModel, TheOtherSourceTakesTrustAwayAndNeverGivesAny)
 {
     dualiso_phase_model_t model = {};
@@ -146,7 +171,7 @@ TEST(DualIsoPhaseModel, TheOtherSourceTakesTrustAwayAndNeverGivesAny)
     ASSERT_EQ(0, dualiso_phase_model_predict(&open, kFull, 35));
 }
 
-// The exact oracle: the last 16 distinct pairs by the time they were measured last, and every step tried on all of them.
+// The exact oracle: a pair that is in the set changes nothing, a new one pushes the oldest out; every step tried on all.
 // Random votes of one source in random order, with repeats, contradictions and frame numbers near the wrap.
 TEST(DualIsoPhaseModel, TheAnswerIsAFunctionOfTheSetAndNotOfItsOrder)
 {
@@ -170,7 +195,7 @@ TEST(DualIsoPhaseModel, TheAnswerIsAFunctionOfTheSetAndNotOfItsOrder)
         for (const auto & v : votes)
         {
             dualiso_phase_model_vote(&model, kFull, v.first, v.second);
-            set.erase(std::remove(set.begin(), set.end(), v), set.end());
+            if (std::find(set.begin(), set.end(), v) != set.end()) continue;
             set.push_back(v);
             if (set.size() > 16) set.erase(set.begin());
         }
