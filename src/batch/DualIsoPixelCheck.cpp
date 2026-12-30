@@ -46,6 +46,20 @@ const char *decisionName( Decision decision )
     }
 }
 
+/* Both receipts give the same Dual ISO picture. With the mode off nothing else counts. A clip whose header names it opens at automatic
+ * whatever pattern, EV and black delta its receipt holds. */
+bool sameDualIsoPicture( ReceiptSettings &a, ReceiptSettings &b )
+{
+    if( a.rawFixesEnabled() != b.rawFixesEnabled() || a.dualIso() != b.dualIso() ) return false;
+    if( a.dualIso() == DISO_OFF ) return true;
+    if( a.dualIsoForced() != b.dualIsoForced() || a.dualIsoInterpolation() != b.dualIsoInterpolation()
+     || a.dualIsoAliasMap() != b.dualIsoAliasMap() || a.dualIsoFrBlending() != b.dualIsoFrBlending() )
+        return false;
+    return a.dualIsoForced() == DISO_VALID
+        || ( a.dualIsoPattern() == b.dualIsoPattern() && a.dualIsoEvCorrection() == b.dualIsoEvCorrection()
+             && a.dualIsoBlackDelta() == b.dualIsoBlackDelta() );
+}
+
 Decision decide( const std::vector<llrpDualIsoPixelAnswer_t> &answers, uint32_t frameCount )
 {
     const int yes = static_cast<int>( std::count( answers.begin(), answers.end(), LLRP_DISO_PIXELS_YES ) );
@@ -109,7 +123,7 @@ bool disabledByEnvironment()
 }
 
 Resolution resolveReceiptDualIso( ReceiptSettings *receipt, mlvObject_t *mlvObject, const rawlevels::Policy &rawLevels,
-                                  const rawlevels::FrameReader &reader, const rawlevels::Clock &clock )
+                                  const rawlevels::FrameReader &reader, const rawlevels::Clock &clock, bool mayReadFirst )
 {
     Resolution r;
     if( !receipt || !mlvObject ) return r;
@@ -122,6 +136,8 @@ Resolution resolveReceiptDualIso( ReceiptSettings *receipt, mlvObject_t *mlvObje
     /* The editor waits for these reads. With the validation on, an import already waits for the same frames. */
     r.validationOff = !rawLevels.enabled || receipt->rawLevelsSource() == rawlevels::SourceValidationOff;
     if( r.validationOff ) return r;
+    r.framesNotRead = !mayReadFirst;
+    if( r.framesNotRead ) return r;
 
     rawlevels::Input input = rawlevels::inputForClip( mlvObject );
     /* The RAW levels step just ran: a pair it measured is better than the header's. */
@@ -164,6 +180,12 @@ int checkAfterPaste( int targetCheck, int sourceCheck )
     return checkAfterUserChoice( targetCheck == Found ? targetCheck : sourceCheck );
 }
 
+bool thumbnailStillFits( ReceiptSettings &started, ReceiptSettings &made, ReceiptSettings &now )
+{
+    return ( started.dualIsoPixelCheck() == now.dualIsoPixelCheck() && sameDualIsoPicture( started, now ) )
+        || sameDualIsoPicture( made, now );
+}
+
 void keepAutomaticCalibration( ReceiptSettings *receipt )
 {
     if( !receipt || receipt->dualIsoPixelCheck() != Found || receipt->dualIsoEvCorrection() != 0 ) return;
@@ -189,10 +211,11 @@ void clearForDefaultReceipt( ReceiptSettings *receipt )
 
 QString formatFields( const Resolution &resolution )
 {
-    if( resolution.validationOff )
-        return QStringLiteral( "decision=skipped check=%1->%2 reason=raw_levels_validation_off" )
+    if( resolution.validationOff || resolution.framesNotRead )
+        return QStringLiteral( "decision=skipped check=%1->%2 reason=%3" )
             .arg( resolution.checkBefore )
-            .arg( resolution.checkAfter );
+            .arg( resolution.checkAfter )
+            .arg( resolution.validationOff ? QStringLiteral( "raw_levels_validation_off" ) : QStringLiteral( "frames_not_read_yet" ) );
     QStringList answers;
     for( const llrpDualIsoPixelAnswer_t answer : resolution.result.answers ) answers << QString::fromLatin1( answerName( answer ) );
     QString fields = QStringLiteral( "decision=%1 frames=%2/%3 answers=%4 check=%5->%6 ms=%7" )

@@ -970,8 +970,11 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
     r.headerBlack = input.headerBlack;
     r.headerWhite = input.headerWhite;
 
+    QString keyValue;   /* the clip key, once it is computed (see key below) */
     auto finish = [&]()
     {
+        /* payloadDigest: "|h" + SHA-256 when every sampled payload was read, "|h!" when one was not, nothing without a file */
+        r.payloadsRead = keyValue.contains( QStringLiteral( "|h" ) ) && !keyValue.endsWith( QStringLiteral( "|h!" ) );
         /* r1 pass 2 A5 (a054d98f): the resolver never WRITES an inverted pair (e.g. a kept pasted black over a corrected
          * white): such a change is refused and the pair it found stays. */
         if( receipt->rawBlack() != r.beforeBlackX10 || receipt->rawWhite() != r.beforeWhite )
@@ -1040,7 +1043,6 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
     /* r17 (adversary 25011b28 A11): the key reads and hashes the sampled payload extents, so it is computed only where a
      * measurement or a stamp check needs it: --no-raw-levels-validate (and a receipt already "validation off") reads no
      * calibration payload at all. */
-    QString keyValue;
     bool keyComputed = false;
     auto key = [&]() -> const QString &
     {

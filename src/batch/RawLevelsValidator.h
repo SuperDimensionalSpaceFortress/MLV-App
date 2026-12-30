@@ -119,6 +119,7 @@ struct Resolution
 {
     QString action;               /* what the precedence table did (see resolveReceiptRawLevels) */
     bool measured = false;        /* the reader was used */
+    bool payloadsRead = false;    /* AUTO-DISO-PIXEL-RESCUE-1: the clip key read the payload of every sampled frame from the file */
     bool levelsChanged = false;
     int sourceBefore = 0;
     int sourceAfter = 0;

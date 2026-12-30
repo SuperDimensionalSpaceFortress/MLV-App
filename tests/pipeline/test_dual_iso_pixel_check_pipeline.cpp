@@ -4,6 +4,8 @@
 #include "../common/minitest.h"
 #include "mlv_pipeline_fixture.h"
 
+#include "../../platform/qt/ExportCodecIds.h"
+#include "../../src/batch/CdngSequenceExport.h"
 #include "../../src/batch/DualIsoPixelCheck.h"
 #include "../../src/batch/DualIsoPixelCheckXml.h"
 #include "../../src/batch/RawLevelsValidator.h"
@@ -12,7 +14,10 @@
 #include "../../src/mlv/llrawproc/llrawproc.h"
 
 #include <QByteArray>
+#include <QDir>
+#include <QFile>
 #include <QString>
+#include <QTemporaryDir>
 #include <QXmlStreamWriter>
 
 #include <algorithm>
@@ -434,6 +439,197 @@ TEST(DualIsoPixelCheckPipeline, TheRecordedDualIsoFramesHoldThePatternInMostOfTh
                      llrpDualIsoCountedTiles( &counts ), counts.votes[4], static_cast<int>( answer ) );
         ASSERT_TRUE( answer == LLRP_DISO_PIXELS_YES );
     }
+}
+
+namespace
+{
+
+/* The receipt that a found clip has once a frame of it was drawn, with the two automatic values still in it. */
+ReceiptSettings shownFind( int ev = 1, int black = -1 )
+{
+    ReceiptSettings receipt;
+    receipt.setDualIsoPixelCheck( 2 );
+    receipt.setDualIsoForced( DISO_FORCED );
+    receipt.setDualIso( 1 );
+    receipt.setDualIsoAutoCorrected( 1 );
+    receipt.setDualIsoEvCorrection( ev );
+    receipt.setDualIsoBlackDelta( black );
+    return receipt;
+}
+
+/* The recorded fixture without its Dual ISO header, with a receipt applied to it. */
+struct UnmarkedFixture
+{
+    MlvPipelineFixture fixture;
+    explicit UnmarkedFixture( ReceiptSettings receipt )
+    {
+        QString error;
+        ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+        hideDualIsoHeader( fixture.video() );
+        ReceiptApplier::applyToMlv( &receipt, fixture.video(), fixture.processing(), nullptr );
+    }
+    int read( uint32_t frame, bool isolated, std::vector<uint16_t> &out )
+    {
+        out.assign( static_cast<size_t>( fixture.width() ) * static_cast<size_t>( fixture.height() ), 0 );
+        llrpResetLastRunTimingForCurrentThread();
+        ASSERT_EQ( 0, isolated ? getMlvRawFrameProcessedUint16Direct( fixture.video(), frame, out.data(), nullptr )
+                               : getMlvRawFrameProcessedUint16( fixture.video(), frame, out.data(), nullptr ) );
+        return llrpGetLastDualIsoOutcome();
+    }
+};
+
+/* The first frame as the CDNG export writes it. *ev is the exposure step that the merge found, 0 or 1 when none was merged. */
+QByteArray exportedDng( const ReceiptSettings &receipt, double *ev )
+{
+    UnmarkedFixture clip( receipt );
+    mlvObject_t *video = clip.fixture.video();
+    QTemporaryDir dir;
+    ASSERT_TRUE( dir.isValid() );
+    const ProcessResult result = CdngSequenceExport::exportCdngSequence(
+        video, dir.path(), QStringLiteral( "A" ), CODEC_CDNG, CODEC_CNDG_DEFAULT, 1, 1, STRETCH_H_100, STRETCH_V_100, false, true );
+    ASSERT_TRUE( result.success );
+    ASSERT_EQ( 1, result.framesExported );
+    *ev = video->llrawproc->diso_ev_correction;
+    const QStringList written = QDir( dir.filePath( QStringLiteral( "A" ) ) ).entryList( { QStringLiteral( "*.dng" ) } );
+    ASSERT_EQ( 1, static_cast<int>( written.size() ) );
+    QFile file( dir.filePath( QStringLiteral( "A/" ) + written.first() ) );
+    ASSERT_TRUE( file.open( QIODevice::ReadOnly ) );
+    return file.readAll();
+}
+
+}
+
+// r14: "auto corrected" with EV 1 and black delta -1 left EV 0 in the decoder, and the seed of an isolated read matched two equal ISO
+// values. Both merges were refused, so Look Assist graded a found clip from the rows as they were recorded.
+TEST(DualIsoPixelCheckPipeline, AShownFindWithAutomaticValuesIsMergedOnEveryRead)
+{
+    ReceiptSettings unshown = shownFind();
+    unshown.setDualIsoAutoCorrected( 0 );
+    int merged = 0;
+    for( const bool isolated : { false, true } )
+        for( const uint32_t frame : { 0u, 1u } )
+        {
+            std::vector<uint16_t> shownPixels;
+            std::vector<uint16_t> unshownPixels;
+            const int shown = UnmarkedFixture( shownFind() ).read( frame, isolated, shownPixels );
+            const int before = UnmarkedFixture( unshown ).read( frame, isolated, unshownPixels );
+            std::printf( "    %s read, frame %u: outcome=%d, before the first drawn frame %d\n", isolated ? "isolated" : "normal", frame,
+                         shown, before );
+            merged += shown == static_cast<int>( LLRP_DUAL_ISO_OUTCOME_APPLIED ) && before == shown && shownPixels == unshownPixels;
+        }
+    ASSERT_EQ( 4, merged );
+}
+
+TEST(DualIsoPixelCheckPipeline, AShownFindWithAutomaticValuesIsMergedInTheCdngExport)
+{
+    ReceiptSettings unshown = shownFind();
+    unshown.setDualIsoAutoCorrected( 0 );
+    ReceiptSettings off = shownFind();
+    off.setDualIso( 0 );
+    double shownEv = 0.0;
+    double unshownEv = 0.0;
+    double offEv = 0.0;
+    const QByteArray shownDng = exportedDng( shownFind(), &shownEv );
+    const QByteArray unshownDng = exportedDng( unshown, &unshownEv );
+    const QByteArray offDng = exportedDng( off, &offEv );
+    std::printf( "    EV after the export: shown %.2f, before the first drawn frame %.2f\n", shownEv, unshownEv );
+    ASSERT_TRUE( unshownEv <= -0.5 && unshownDng != offDng );
+    ASSERT_TRUE( shownEv <= -0.5 );
+    ASSERT_TRUE( shownDng == unshownDng );
+}
+
+TEST(DualIsoPixelCheckPipeline, AnAutomaticValueOfAForcedClipMeansTheHistogram)
+{
+    struct Row { int ev; int black; int method; double decoderEv; int decoderBlack; };
+    for( const Row &row : { Row{ 1, -1, -2, 1.0, -1 }, Row{ -400, -1, -2, -2.0, -1 }, Row{ 1, 5, -2, 1.0, 5 } } )
+    {
+        UnmarkedFixture clip( shownFind( row.ev, row.black ) );
+        const llrawprocObject_t *raw = clip.fixture.video()->llrawproc;
+        std::printf( "    EV %d black %d: method %d EV %.2f black %d\n", row.ev, row.black, raw->diso_auto_correction,
+                     raw->diso_ev_correction, raw->diso_black_delta );
+        ASSERT_EQ( row.method, raw->diso_auto_correction );
+        ASSERT_EQ( row.decoderEv, raw->diso_ev_correction );
+        ASSERT_EQ( row.decoderBlack, raw->diso_black_delta );
+        ASSERT_EQ( -2, llrawproc_analysis_seed( raw ).diso_auto_correction );
+    }
+    // two explicit values reach the decoder as they are, as before
+    UnmarkedFixture both( shownFind( -400, 5 ) );
+    ASSERT_EQ( -2.0, both.fixture.video()->llrawproc->diso_ev_correction );
+    ASSERT_EQ( 5, both.fixture.video()->llrawproc->diso_black_delta );
+    // a clip whose header names it is matched by its ISO values, as on master
+    MlvPipelineFixture marked;
+    QString error;
+    ASSERT_TRUE( marked.openTinyDualIso( &error ) );
+    ReceiptSettings receipt = shownFind();
+    ReceiptApplier::applyToMlv( &receipt, marked.video(), marked.processing(), nullptr );
+    ASSERT_EQ( DISO_VALID, llrpGetDualIsoValidity( marked.video() ) );
+    ASSERT_EQ( -1, marked.video()->llrawproc->diso_auto_correction );
+    ASSERT_EQ( -1, llrawproc_analysis_seed( marked.video()->llrawproc ).diso_auto_correction );
+}
+
+// r14: the editor asks on its GUI thread. The RAW levels step says whether it read the sampled frames from the file; without that no
+// frame is read for this check, and the clip stays unasked.
+TEST(DualIsoPixelCheckPipeline, TheEditorNeverMakesTheFirstReadOfAFrame)
+{
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+    mlvObject_t *video = fixture.video();
+    hideDualIsoHeader( video );
+    int reads = 0;
+    const rawlevels::FrameReader uncached = rawlevels::defaultReader( video );
+    const rawlevels::FrameReader counted = [&reads, uncached]( uint32_t f, uint16_t *buf ) { ++reads; return uncached( f, buf ); };
+    // the two steps as setSliders makes them
+    const auto open = [&]( ReceiptSettings &receipt, bool validate, bool *payloadsRead )
+    {
+        const rawlevels::Policy policy = rawlevels::importPolicy( validate );
+        *payloadsRead = rawlevels::resolveReceiptRawLevels( &receipt, video, policy ).payloadsRead;
+        reads = 0;
+        const dualisopixels::Resolution r =
+            dualisopixels::resolveReceiptDualIso( &receipt, video, policy, counted, rawlevels::Clock(), *payloadsRead );
+        std::printf( "    payloads read %d, reads of the check %d: %s\n", *payloadsRead, reads, qPrintable( dualisopixels::formatFields( r ) ) );
+        return r;
+    };
+    bool payloadsRead = false;
+    ReceiptSettings fresh;
+    ASSERT_TRUE( open( fresh, true, &payloadsRead ).asked );
+    ASSERT_TRUE( payloadsRead && reads > 0 );
+    ASSERT_EQ( 2, fresh.dualIsoPixelCheck() );
+    // the levels of this receipt are known, so its next open only compares the stamp, and that reads the payloads too
+    fresh.setDualIsoPixelCheck( 0 );
+    fresh.setDualIso( 0 );
+    ASSERT_TRUE( open( fresh, true, &payloadsRead ).asked );
+    ASSERT_TRUE( payloadsRead );
+
+    ReceiptSettings pinned;
+    pinned.setRawLevelsSource( rawlevels::SourceHeaderPinned );
+    const dualisopixels::Resolution skipped = open( pinned, true, &payloadsRead );
+    ASSERT_FALSE( payloadsRead );
+    ASSERT_EQ( 0, reads );
+    ASSERT_TRUE( skipped.framesNotRead && !skipped.asked && !skipped.validationOff );
+    ASSERT_EQ( 0, pinned.dualIsoPixelCheck() );
+    ASSERT_EQ( 0, pinned.dualIso() );
+    ASSERT_TRUE( dualisopixels::formatFields( skipped ) == QStringLiteral( "decision=skipped check=0->0 reason=frames_not_read_yet" ) );
+
+    // a payload that could not be read counts as not read
+    const uint32_t size = video->video_index[0].frame_size;
+    video->video_index[0].frame_size = 0;
+    ReceiptSettings unreadable;
+    const bool asked = open( unreadable, true, &payloadsRead ).asked;
+    video->video_index[0].frame_size = size;
+    ASSERT_FALSE( asked || payloadsRead );
+    ASSERT_EQ( 0, reads );
+
+    ReceiptSettings unvalidated;
+    ASSERT_TRUE( open( unvalidated, false, &payloadsRead ).validationOff );
+    ASSERT_FALSE( payloadsRead );
+    ASSERT_EQ( 0, reads );
+
+    // batch does not run on the GUI thread: the pinned receipt is asked there
+    const rawlevels::Policy policy = rawlevels::importPolicy( true );
+    ReceiptApplier::applyToMlv( &pinned, video, fixture.processing(), &policy );
+    ASSERT_EQ( 2, pinned.dualIsoPixelCheck() );
+    ASSERT_EQ( 1, llrpGetDualIsoMode( video ) );
 }
 
 // Through applyToMlv with a policy, as batch does.

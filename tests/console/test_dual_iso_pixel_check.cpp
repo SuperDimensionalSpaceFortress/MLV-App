@@ -1222,6 +1222,102 @@ TEST(DualIsoPixelDecision, WithTheRawLevelsValidationOffNoFrameIsRead)
     ASSERT_EQ( 0, clip.reads );
 }
 
+/* The editor may only read frames that the RAW levels step has just read. Everything that keeps a clip from being asked comes first, so
+ * the log names only a clip that would have been asked. */
+TEST(DualIsoPixelDecision, WithoutAnEarlierReadTheClipStaysUnasked)
+{
+    const auto ask = []( ReceiptSettings &receipt, FakeVideo &video, FakeClip &clip, bool enabled, bool mayReadFirst )
+    {
+        return dualisopixels::resolveReceiptDualIso( &receipt, &video.video, rawlevels::importPolicy( enabled ), clip.reader(), clip.clock(),
+                                                     mayReadFirst );
+    };
+    FakeClip clip;
+    clip.letters = "yyyyy";
+    FakeVideo video( 5 );
+    ReceiptSettings receipt;
+    const dualisopixels::Resolution r = ask( receipt, video, clip, true, false );
+    ASSERT_EQ( 0, clip.reads );
+    ASSERT_TRUE( r.framesNotRead && !r.asked && !r.validationOff );
+    ASSERT_EQ( 0, receipt.dualIsoPixelCheck() );
+    ASSERT_EQ( 0, receipt.dualIso() );
+    ASSERT_TRUE( dualisopixels::formatFields( r ) == QStringLiteral( "decision=skipped check=0->0 reason=frames_not_read_yet" ) );
+    const dualisopixels::Resolution off = ask( receipt, video, clip, false, false );
+    ASSERT_TRUE( off.validationOff && !off.framesNotRead );
+    ReceiptSettings decided;
+    decided.setDualIsoPixelCheck( dualisopixels::Decided );
+    ASSERT_FALSE( ask( decided, video, clip, true, false ).framesNotRead );
+    ASSERT_EQ( 0, clip.reads );
+    // the same clip on a later open whose levels step reads
+    ASSERT_TRUE( ask( receipt, video, clip, true, true ).asked );
+    ASSERT_EQ( 2, receipt.dualIsoPixelCheck() );
+}
+
+/* A session thumbnail that comes back late. `started` is the receipt that the job got, `made` what the job's check put into its copy. */
+TEST(DualIsoPixelDecision, AThumbnailOfOtherSettingsIsThrownAway)
+{
+    const auto fits = []( ReceiptSettings started, ReceiptSettings made, ReceiptSettings now )
+    {
+        return dualisopixels::thumbnailStillFits( started, made, now );
+    };
+    const ReceiptSettings unasked;
+    ReceiptSettings found;
+    FakeClip clip;
+    clip.letters = "yyyyy";
+    FakeVideo video( 5 );
+    resolve( &found, video, clip );
+    ASSERT_EQ( 1, found.dualIso() );
+    ReceiptSettings ordinary;
+    ordinary.setDualIsoPixelCheck( dualisopixels::Decided );
+
+    // nothing happened meanwhile, or the clip was opened and gave the same answer
+    ASSERT_TRUE( fits( unasked, found, unasked ) );
+    ASSERT_TRUE( fits( unasked, found, found ) );
+    ASSERT_TRUE( fits( unasked, ordinary, unasked ) );
+    ASSERT_TRUE( fits( unasked, ordinary, ordinary ) );
+    // an Off that was pasted or clicked before the clip was ever asked changes the check alone, and the picture is a merged one
+    ASSERT_FALSE( fits( unasked, found, ordinary ) );
+    // Off, Preview, and the other settings of a found clip
+    ReceiptSettings now = found;
+    now.setDualIso( 0 );
+    ASSERT_FALSE( fits( unasked, found, now ) );
+    ASSERT_FALSE( fits( found, found, now ) );
+    const std::vector<std::function<void( ReceiptSettings & )>> changes = {
+        []( ReceiptSettings &r ) { r.setDualIso( 2 ); }, []( ReceiptSettings &r ) { r.setDualIsoPattern( 5 ); },
+        []( ReceiptSettings &r ) { r.setDualIsoEvCorrection( -400 ); }, []( ReceiptSettings &r ) { r.setDualIsoBlackDelta( 7 ); },
+        []( ReceiptSettings &r ) { r.setDualIsoInterpolation( r.dualIsoInterpolation() + 1 ); },
+        []( ReceiptSettings &r ) { r.setDualIsoAliasMap( r.dualIsoAliasMap() + 1 ); },
+        []( ReceiptSettings &r ) { r.setDualIsoFrBlending( r.dualIsoFrBlending() + 1 ); },
+        []( ReceiptSettings &r ) { r.setDualIsoForced( DISO_VALID ); }, []( ReceiptSettings &r ) { r.setRawFixesEnabled( false ); },
+    };
+    for( size_t i = 0; i < changes.size(); ++i )
+    {
+        now = found;
+        changes[i]( now );
+        const bool kept = fits( unasked, found, now ) || fits( found, found, now );
+        if( kept ) std::printf( "    change %d is not seen\n", static_cast<int>( i ) );
+        ASSERT_FALSE( kept );
+    }
+    // the raw fix switch decides whether the clip is asked, also on a clip with Dual ISO off
+    now = ordinary;
+    now.setRawFixesEnabled( false );
+    ASSERT_FALSE( fits( unasked, ordinary, now ) );
+    // On, clicked on a clip that is off
+    now = ordinary;
+    now.setDualIso( 1 );
+    ASSERT_FALSE( fits( ordinary, ordinary, now ) );
+
+    // A clip whose header names it, opened and drawn meanwhile: the calibration in its receipt has no effect, and its picture stays.
+    ReceiptSettings marked;
+    marked.setDualIso( 1 );
+    marked.setDualIsoForced( DISO_VALID );
+    now = marked;
+    now.setDualIsoAutoCorrected( 1 );
+    now.setDualIsoPattern( 2 );
+    now.setDualIsoEvCorrection( -600 );
+    now.setDualIsoBlackDelta( 3 );
+    ASSERT_TRUE( fits( unasked, marked, now ) );
+}
+
 /* Kept on a found clip, and on a Force On clip that a merged frame made "auto corrected": the choice in it is the user's. A clip with a
  * Dual ISO header (DISO_VALID) opens as on master. */
 TEST(DualIsoPixelDecision, OnlyAutoDetectEveryFrameIsTakenFromAReceipt)
@@ -1459,8 +1555,9 @@ TEST(DualIsoPixelGuiWiring, OpeningAClipAsksItBeforeTheModeIsResolved)
 {
     const QString body = memberBody( mainWindowSource(), "void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)" );
     const qsizetype sanitizer = body.indexOf( QStringLiteral( "receiptSanitizeClipLocalDualIsoState( receipt, m_pMlvObject );" ) );
-    const qsizetype levels = body.indexOf( QStringLiteral( "resolveRawLevelsForReceipt( receipt, false );" ) );
-    const qsizetype pixels = body.indexOf( QStringLiteral( "resolveDualIsoPixelsForReceipt( receipt );" ) );
+    // what the levels step says about its reads goes straight into the question
+    const qsizetype levels = body.indexOf( QStringLiteral( "const bool sampledFramesRead = resolveRawLevelsForReceipt( receipt, false );" ) );
+    const qsizetype pixels = body.indexOf( QStringLiteral( "resolveDualIsoPixelsForReceipt( receipt, sampledFramesRead );" ) );
     const qsizetype forced = body.indexOf( QStringLiteral( "if( receipt->dualIsoForced() == -1 )" ) );
     ASSERT_TRUE( sanitizer >= 0 && sanitizer < levels && levels < pixels && pixels < forced );
     // a found clip in the forced mode keeps mode 1; every other clip without a header starts as off, as before. Batch asks for the forced
@@ -1512,7 +1609,8 @@ TEST(DualIsoPixelGuiWiring, EveryCallerSanitizesThenValidatesTheLevelsThenAsks)
 
 TEST(DualIsoPixelGuiWiring, TheWaitForTheRendererDoesNotBlock)
 {
-    const QString body = memberBody( mainWindowSource(), "void MainWindow::resolveDualIsoPixelsForReceipt( ReceiptSettings *receipt )" );
+    const QString body =
+        memberBody( mainWindowSource(), "void MainWindow::resolveDualIsoPixelsForReceipt( ReceiptSettings *receipt, bool framesRead )" );
     ASSERT_TRUE( body.contains( QStringLiteral( "return dualisopixels::waitForIdleRenderer( m_pRenderThread, clock, "
                                                 "[]() { QThread::msleep( 1 ); } ) && uncached( frame, buf );" ) ) );
     ASSERT_FALSE( body.contains( QStringLiteral( "isIdle()" ) ) );
@@ -1522,8 +1620,22 @@ TEST(DualIsoPixelGuiWiring, TheWaitForTheRendererDoesNotBlock)
                                                 "budget.start(); return 0.0; };" ) ) );
     ASSERT_EQ( 1, static_cast<int>( body.count( QStringLiteral( "budget.start();" ) ) ) );
     ASSERT_TRUE( body.contains( QStringLiteral(
-        "dualisopixels::resolveReceiptDualIso( receipt, m_pMlvObject, rawLevelsImportPolicy( false ), reader, clock ); "
-        "if( resolution.asked || resolution.validationOff ) logInteractionEvent(" ) ) );
+        "dualisopixels::resolveReceiptDualIso( receipt, m_pMlvObject, rawLevelsImportPolicy( false ), reader, clock, framesRead ); "
+        "if( resolution.asked || resolution.validationOff || resolution.framesNotRead ) logInteractionEvent(" ) ) );
+    ASSERT_TRUE( memberBody( mainWindowSource(), "bool MainWindow::resolveRawLevelsForReceipt(" )
+                     .endsWith( QStringLiteral( "return resolution.payloadsRead;" ) ) );
+}
+
+TEST(DualIsoPixelGuiWiring, ALateThumbnailIsComparedBeforeItIsShown)
+{
+    const QString body = memberBody( mainWindowSource(), "void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )" );
+    const qsizetype started = body.indexOf( QStringLiteral( "ReceiptSettings started = result.initialReceipt;" ) );
+    const qsizetype made = body.indexOf( QStringLiteral( "ReceiptSettings made = result.gradedReceipt;" ) );
+    const qsizetype compared = body.indexOf(
+        QStringLiteral( "if( !dualisopixels::thumbnailStillFits( started, made, *targetReceipt ) ) return;" ) );
+    const qsizetype counted = body.indexOf( QStringLiteral( "m_preGradedThumbnailClips.insert( result.clipPtrKey );" ) );
+    const qsizetype shown = body.indexOf( QStringLiteral( "QIcon( pic ), Qt::DecorationRole" ) );
+    ASSERT_TRUE( started >= 0 && made >= 0 && started < compared && made < compared && compared < counted && counted < shown );
 }
 
 TEST(DualIsoPixelGuiWiring, ASavedAutoDetectEveryFrameReachesTheRenderer)
@@ -1533,7 +1645,7 @@ TEST(DualIsoPixelGuiWiring, ASavedAutoDetectEveryFrameReachesTheRenderer)
     const qsizetype read = body.indexOf( QStringLiteral(
         "const int savedDualIsoPattern = dualisopixels::savedPatternToStartWith( receipt->dualIsoPixelCheck(), receipt->dualIsoForced(), "
         "receipt->dualIsoAutoCorrected(), receipt->dualIsoPattern() ); if( !receipt->dualIsoAutoCorrected() )" ) );
-    const qsizetype asked = body.indexOf( QStringLiteral( "resolveDualIsoPixelsForReceipt( receipt );" ) );
+    const qsizetype asked = body.indexOf( QStringLiteral( "resolveDualIsoPixelsForReceipt( receipt, sampledFramesRead );" ) );
     const qsizetype automatic = body.lastIndexOf( QStringLiteral( "m_pMlvObject->llrawproc->diso_pattern = 0;" ) );
     const qsizetype applied = body.indexOf( QStringLiteral(
         "if( savedDualIsoPattern != 0 ) { const QSignalBlocker blocker( ui->DualIsoPatternComboBox ); "

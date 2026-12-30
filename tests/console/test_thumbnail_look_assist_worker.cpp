@@ -54,6 +54,40 @@ TEST(ThumbnailLookAssist, StopRestoresPriorityAndCancelsBothWorkersBeforeJoin)
     ASSERT_EQ(0, deliveries);
 }
 
+TEST(ThumbnailLookAssist, AResultCarriesTheReceiptItsJobWasStartedWith)
+{
+    QObject receiver;
+    std::vector<std::pair<int, int>> delivered;   // Dual ISO of the job's receipt and of the one the picture was made with
+    Pool pool;
+    pool.setCallback(&receiver, [&](const Pool::Result &result)
+    {
+        ReceiptSettings started = result.initialReceipt;
+        ReceiptSettings made = result.gradedReceipt;
+        delivered.emplace_back(started.dualIso(), made.dualIso());
+    });
+    pool.runJob = [](const Pool::Job &task, const std::function<bool()> &)
+    {
+        Pool::Result result;
+        result.gradedReceipt = task.initialReceipt;
+        result.gradedReceipt.setDualIso(1);
+        result.success = true;
+        return result;
+    };
+    Pool::Job task = job(1);
+    task.initialReceipt.setDualIso(2);
+    pool.enqueue(task);
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (delivered.empty() && std::chrono::steady_clock::now() < limit)
+    {
+        QCoreApplication::processEvents();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    pool.shutdown();
+    ASSERT_EQ(1, static_cast<int>(delivered.size()));
+    ASSERT_EQ(2, delivered[0].first);
+    ASSERT_EQ(1, delivered[0].second);
+}
+
 TEST(ThumbnailLookAssist, ShutdownSignalsAnActiveWorkerBeforeJoining)
 {
     QSemaphore entered;

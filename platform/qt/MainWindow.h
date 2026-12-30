@@ -2946,8 +2946,8 @@ private:
     void applyRawLevelsAutoFix( ReceiptSettings *graded );
     // RAW-LEVELS-AUTO-DETECT-1: thin GUI shims over src/batch/RawLevelsValidator
     rawlevels::Policy rawLevelsImportPolicy( bool forceRemeasure );
-    void resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure );
-    void resolveDualIsoPixelsForReceipt( ReceiptSettings *receipt );   // AUTO-DISO-PIXEL-RESCUE-1
+    bool resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure );   // true: it read the sampled frames from the file
+    void resolveDualIsoPixelsForReceipt( ReceiptSettings *receipt, bool framesRead );   // AUTO-DISO-PIXEL-RESCUE-1
     void markDualIsoDecidedByUser( void );
     void markActiveRawLevelsSource( int source );
     ReceiptSettings *rawLevelsActionOwner( void );

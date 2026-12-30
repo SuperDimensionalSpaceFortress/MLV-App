@@ -2938,7 +2938,7 @@ TEST(RawLevelsValidator, GuiWiring_SetSlidersResolvesBeforeLevelSlidersAndLookAs
     ASSERT_TRUE( restoreBaseline.contains( QStringLiteral( "rawlevels::levelsOwnership( receipt )" ) ) );
     ASSERT_TRUE( applyLA.contains( QStringLiteral( "rawlevels::levelsOwnership( targetReceipt )" ) ) );
     ASSERT_TRUE( mwCpp.contains( QStringLiteral( "resolveRawLevelsForReceipt(" ) ) );
-    ASSERT_TRUE( mwH.contains( QStringLiteral( "void resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure );" ) ) );
+    ASSERT_TRUE( mwH.contains( QStringLiteral( "bool resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forceRemeasure );" ) ) );
 }
 
 TEST(RawLevelsValidator, GuiWiring_PolicyHonoursOptOutEnvVarAndImportSetting)

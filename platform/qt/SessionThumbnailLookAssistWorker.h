@@ -72,6 +72,7 @@ public:
         int analysisFrame = 0;
         double hStretch = 1.0;
         double vStretch = 1.0;
+        ReceiptSettings initialReceipt;   // the job's, unchanged: the receiver compares it with the receipt the clip has by then
         ReceiptSettings gradedReceipt;
         QImage thumbnailImage;
     };
@@ -370,6 +371,7 @@ private:
                 continue;
             }
             if (!result.success) continue;
+            result.initialReceipt = job.initialReceipt;
 
             if (onComplete && rawReceiver && receiverAlive)
             {

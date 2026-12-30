@@ -62,6 +62,7 @@ struct Resolution
 {
     bool asked = false;   /* false: nothing was read and nothing changed */
     bool validationOff = false;   /* not asked, only because the RAW levels validation is off: worth a log line */
+    bool framesNotRead = false;   /* not asked, only because this would be the first read of the frames: worth one too */
     int checkBefore = 0;
     int checkAfter = 0;
     Result result;        /* valid when asked */
@@ -79,6 +80,9 @@ bool disabledByEnvironment();
  *   incomplete -> nothing (also for a Fast Open preview, which has one frame)
  * rawLevels is the policy that the RAW levels step got. Off, or a receipt that the step marked SourceValidationOff, means that the
  * user wants no frame read on open: this check then reads none either, and the field stays NotAsked.
+ * mayReadFirst: the editor asks on its GUI thread and gives rawlevels::Resolution::payloadsRead here, so it only reads frames whose
+ * bytes the RAW levels step just read. A receipt with the levels pinned to the header has no such read; its clip stays NotAsked in the
+ * editor (DISO-PIXEL-CHECK-READ-OFF-GUI-THREAD-1 is the card for a read on a worker). Batch and the thumbnails run on other threads.
  * No row pattern is stored here: some clips move it by one row per frame, and llrawproc finds it for every frame. The GUI later
  * writes the pattern of the frame it shows into the receipt (1 to 4). A pattern of 1 to 4 that the user picked looks the same,
  * so on a found clip neither is taken from a receipt: setSliders and applyToMlv both start with savedPatternToStartWith.
@@ -90,7 +94,7 @@ bool disabledByEnvironment();
  * header does. A receipt that already holds the forced mode stops there, also when an earlier find put it in. */
 Resolution resolveReceiptDualIso( ReceiptSettings *receipt, mlvObject_t *mlvObject, const rawlevels::Policy &rawLevels,
                                   const rawlevels::FrameReader &reader = rawlevels::FrameReader(),
-                                  const rawlevels::Clock &clock = rawlevels::Clock() );
+                                  const rawlevels::Clock &clock = rawlevels::Clock(), bool mayReadFirst = true );
 
 /* The pattern (llrawproc's diso_pattern, the same number as in the receipt) that a clip opens with, from its receipt: 5, "Auto
  * Detect Every Frame", because only the user ever sets it. Everything else is 0, automatic. It is kept on a found clip, and on a clip
@@ -108,6 +112,13 @@ int checkAfterUserChoice( int check );
  * it is a mode like any other. A find pasted with its mode stays one too. A copy to the clipboard has no clip as its target: give
  * NotAsked for it, or the find of the clip that was copied before would go along. */
 int checkAfterPaste( int targetCheck, int sourceCheck );
+
+/* True when the picture of a finished thumbnail job may still be shown. `started` is the receipt that the job got, `made` the one its
+ * picture was made with, `now` the receipt that the clip has at this moment. The picture stays when the Dual ISO settings did not
+ * change since the start, or when they are the very ones it was made with: opening the clip meanwhile writes the same answer into its
+ * receipt. Anything else is a choice that was made meanwhile (a click, a paste), and the picture is thrown away. The raw fix switch
+ * counts too, because it decides whether the clip is asked. */
+bool thumbnailStillFits( ReceiptSettings &started, ReceiptSettings &made, ReceiptSettings &now );
 
 /* A receipt that was just filled from the controls. The sliders end at 0 and cannot show "automatic" (EV 1, black delta -1), so a found
  * clip that is saved before a merged frame moved them would hold EV 0, which a rendered batch export refuses. No merge works with EV 0. */

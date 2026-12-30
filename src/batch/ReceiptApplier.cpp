@@ -837,7 +837,18 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
          * Slider value 1 is special (triggers auto-correct toggle),
          * other values are divided by 200.0 for the actual EV offset. */
         int evSliderVal = receipt->dualIsoEvCorrection();
-        if( evSliderVal != 1 )
+        const bool forcedAutomatic = receipt->dualIsoForced() == DISO_FORCED
+                                  && ( evSliderVal == 1 || receipt->dualIsoBlackDelta() == -1 );
+        if( forcedAutomatic )
+        {
+            /* AUTO-DISO-PIXEL-RESCUE-1 r14: an automatic value of a forced clip means here what it means in the branch above
+             * and in receiptPrepareForcedHqRender: match by histogram, because the two ISO values of such a clip are the same.
+             * The sign toggles below left EV at 0, and a merge with EV 0 is refused. */
+            mlvObject->llrawproc->diso_auto_correction = -2;
+            mlvObject->llrawproc->diso_ev_correction = evSliderVal == 1 ? 1.0 : evSliderVal / 200.0;
+            mlvObject->llrawproc->diso_black_delta = receipt->dualIsoBlackDelta();
+        }
+        else if( evSliderVal != 1 )
         {
             mlvObject->llrawproc->diso_ev_correction = evSliderVal / 200.0;
         }
@@ -851,7 +862,11 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         /* Black delta: -1 is special (triggers auto-correct toggle),
          * other values are used directly. */
         int bdSliderVal = receipt->dualIsoBlackDelta();
-        if( bdSliderVal != -1 )
+        if( forcedAutomatic )
+        {
+            /* done above */
+        }
+        else if( bdSliderVal != -1 )
         {
             mlvObject->llrawproc->diso_black_delta = bdSliderVal;
         }

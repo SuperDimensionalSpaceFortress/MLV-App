@@ -203,7 +203,9 @@ static inline llrawproc_runtime_state_t llrawproc_analysis_seed(const llrawprocO
     }
     if (shared->analysis_calibration.diso_auto_correction)
         return shared->analysis_calibration;
-    const llrawproc_runtime_state_t automatic = { 0, -1, 1.0, -1, 0, 0, 0 };
+    /* A forced clip (diso_validity 1, DISO_FORCED in llrawproc.h) has two equal ISO values. Matching by ISO (-1) gives it 0 EV,
+     * and that merge is refused, so it is matched by histogram (-2). */
+    const llrawproc_runtime_state_t automatic = { 0, shared->diso_validity == 1 ? -2 : -1, 1.0, -1, 0, 0, 0 };
     return automatic;
 }
 
