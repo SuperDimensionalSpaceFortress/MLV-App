@@ -1427,7 +1427,6 @@ private:
     int m_dynamicPendingTrimLaunchTemp = 6000;
     int m_dynamicPendingTrimLaunchTint = 0;
     QHash<const ReceiptSettings *, export_receipt::DynamicPendingTrimDelta> m_exportPendingDynamicTrims;
-    QSet<const void *> m_lookAssistSafetyFallbackReceipts;
     // Landed grades that the other Dynamic mode would make differently, each with the sliders it left (LookAssistPreset::dependsOnDynamic).
     QHash<const void *, QString> m_lookAssistDependsOnDynamic;
     bool m_lastLookAssistDependsOnDynamic = false;
@@ -1475,12 +1474,15 @@ private:
         m_dynamicLookAssistSampler.cancel();
         releaseDynamicAutoCalibrationWaitProgress();
         clearDynamicPendingTrim();
-        if( receipt ) receipt->setLookAssistKeyframes( QString() );
+        if( receipt )
+        {
+            receipt->setLookAssistKeyframes( QString() );
+            receipt->setLookAssistFellBack( false );
+        }
         m_activeDynamicLookCurve.keyframes.clear();
         m_activeDynamicLookReceipt = nullptr;
         m_dynamicGpuConfigCache.clear();
         m_dynamicGpuConfigCachePrewarmedDigest = 0;
-        m_lookAssistSafetyFallbackReceipts.remove( receipt );
         m_lookAssistFallbackRetryAttemptedReceipts.remove( receipt );
         m_lookAssistAnalysisCache.invalidateReceipt( receipt );
     }
@@ -2783,8 +2785,10 @@ private:
     bool addClipToExportQueue( int row, QString fileName );
     void previewPicture( int row, int frameIndex = 0, bool keepRawFix = false );
     void refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt );
+    bool keptIconMayBeDrawn( void );
     void refreshKeptGradeThumbnail( void );
     bool keptGradeIsActive( void ) const;
+    QString lookFlavorForReport( void ) const;
     bool nextClipLookMayBecomeReady( void );
     void enqueueSessionThumbnailLookAssist( ClipInformation *clip );
     void setPreviewMode( void );

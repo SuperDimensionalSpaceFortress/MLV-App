@@ -604,9 +604,9 @@ inline bool exportsFixedGrade( Receipt &r, bool hasCurve, bool curveStillComing 
 // What the session file says: 0 not edited, 1 an edited grade, 2 an edit with no look under it, because no grade landed, 3 an edited
 // grade that is the baseline, because the safety fallback put it back. The window counts that one as landed.
 template<class Receipt>
-inline const char *sessionManualEdit( Receipt &r, bool fellBack = false )
+inline const char *sessionManualEdit( Receipt &r )
 {
-    return r.lookAssistManualEdit() != 1 ? "0" : fellBack ? "3" : r.lookAssistGradeLanded() ? "1" : "2";
+    return r.lookAssistManualEdit() != 1 ? "0" : r.lookAssistFellBack() ? "3" : r.lookAssistGradeLanded() ? "1" : "2";
 }
 
 // Any other text says nothing, like a file without the element.
@@ -638,18 +638,17 @@ inline bool holdsALook( Receipt &r )
          + int( r.shadows() != r.lookAssistBaselineShadows() ) + int( r.highlights() != r.lookAssistBaselineHighlights() ) > 1;
 }
 
-// A session file that does not say whether its grade was edited: saved values that differ from the baseline stay. True if the file
-// says that the grade under the edit fell back: the window keeps that in a set of its own.
+// A session file that does not say whether its grade was edited: saved values that differ from the baseline stay.
 template<class Receipt>
-inline bool resolveSessionManualEdit( Receipt &r )
+inline void resolveSessionManualEdit( Receipt &r )
 {
     const int said = r.lookAssistManualEdit();
     if( said == -1 )
         r.setLookAssistManualEdit( r.lookAssistEnabled() && r.lookAssistBaselineValid() && differsFromBaseline( r ) ? 1 : 0 );
     else if( said > 1 ) r.setLookAssistManualEdit( 1 );
     if( said == 2 || ( said == -1 && r.lookAssistManualEdit() == 1 && !holdsALook( r ) ) ) r.setLookAssistGradeLanded( false );
+    r.setLookAssistFellBack( said == 3 );
     if( said == 3 ) r.setLookAssistKeyframes( QString() );   // a fallback has no curve, and nothing would check one
-    return said == 3;
 }
 
 // What a session file holds for a receipt. A click that makes a grade again puts the baseline on the sliders first. Until the new

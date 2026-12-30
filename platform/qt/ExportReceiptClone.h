@@ -203,16 +203,20 @@ inline bool applyPendingTrimToSampledGrade( QString &keys, int &exposure, int &t
 }
 
 /*! Exposure or white balance pasted onto a kept Dynamic grade is an edit like a move of
- *  the slider: the saved curve moves by the same amount. No sample would do it later. */
+ *  the slider: the saved curve moves by what the slider moves, so by the limited values.
+ *  No sample would do it later. White balance as shot (-1) counts as 6000 K until the clip
+ *  is opened; setSliders then moves the curve on to the value that it reads from the clip. */
 inline void moveKeptCurveWithPaste( ReceiptSettings *receipt, ReceiptSettings before )
 {
     lookassist::LookAssistKeyframeCurve curve;
     if( !receipt || !look_assist_lifecycle::keepsEditedGrade( *receipt )
      || !lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &curve ) ) return;
-    const auto kelvin = []( int temperature ) { return temperature < 0 ? 6000 : temperature; };
+    const auto exposure = []( int value ) { return qBound( -400, value, 400 ); };
+    const auto kelvin = []( int value ) { return value == -1 ? 6000 : qBound( 2000, value, 10000 ); };
+    const auto tint = []( int value ) { return qBound( -100, value, 100 ); };
     const DynamicPendingTrimDelta moved = computeDynamicPendingTrimDelta(
-        receipt->exposure(), kelvin( receipt->temperature() ), receipt->tint(),
-        before.exposure(), kelvin( before.temperature() ), before.tint() );
+        exposure( receipt->exposure() ), kelvin( receipt->temperature() ), tint( receipt->tint() ),
+        exposure( before.exposure() ), kelvin( before.temperature() ), tint( before.tint() ) );
     if( !moved.active ) return;
     curve.applyManualOffset( moved.dExp, moved.dTemp, moved.dTint );
     receipt->setLookAssistKeyframes( curve.serialize() );
@@ -317,7 +321,10 @@ inline void copyLookAssistAndRawLevelsForExport( ReceiptSettings *dst,
     dst->setLookAssistBaselineGradationCurve( src->lookAssistBaselineGradationCurve() );
     dst->setLookAssistManualEdit( src->lookAssistManualEdit() );   // an edited grade is kept in a clone that is not frozen, too
     if( look_assist_lifecycle::keepsEditedGrade( *src ) )          // and no grade lands on it that could say what lies under the edit
+    {
         dst->setLookAssistGradeLanded( src->lookAssistGradeLanded() );
+        dst->setLookAssistFellBack( src->lookAssistFellBack() );
+    }
 
     dst->setExportSnapshot( freezeLookAssist );
 }
