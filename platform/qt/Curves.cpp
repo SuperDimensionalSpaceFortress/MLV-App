@@ -21,6 +21,9 @@
 #define QUARTERSIZEH         (SIZEH/4)
 #define THREEQUARTERSIZEW    (SIZEW*3/4)
 #define THREEQUARTERSIZEH    (SIZEH*3/4)
+//The default curve: x and y of its two points
+#define DEFAULT_FIRST        0.00001
+#define DEFAULT_LAST         1.0
 
 //Constructor
 Curves::Curves(QWidget *parent)
@@ -167,8 +170,6 @@ void Curves::setConfiguration(QString config)
     // A text without a usable curve becomes the default curve here and loads
     // like any other: a return kept the curve of the clip before.
     ReceiptSettings::usableGradation( config );
-    // See paintLine for the default. An empty element of a receipt is loaded as this same text.
-    m_loadDefault = config == ReceiptSettings::defaultGradationCurve();
     for( int i = 0; i < 4; i++ )
     {
         QVector<QPointF> *line;
@@ -204,9 +205,24 @@ void Curves::setConfiguration(QString config)
         config.remove( 0, 1 ); //remove "?"
     }
     m_LoadAll = true;
+    m_loadDefault = linesAreDefault();   // see paintLine
     paintElement();
     m_LoadAll = false;
     m_loadDefault = false;
+}
+
+//Do all four lines hold the default curve? The points decide, not the text: configuration() writes 1e-05 where
+//ReceiptSettings has 1e-5. They are compared in float, as the engine gets them.
+bool Curves::linesAreDefault() const
+{
+    for( const QVector<QPointF> *line : { &m_whiteLine, &m_redLine, &m_greenLine, &m_blueLine } )
+    {
+        if( line->size() != 2 ) return false;
+        const QPointF &first = line->at( 0 ), &last = line->at( 1 );
+        if( float( first.x() ) != float( DEFAULT_FIRST ) || float( first.y() ) != float( DEFAULT_FIRST )
+         || float( last.x() ) != float( DEFAULT_LAST ) || float( last.y() ) != float( DEFAULT_LAST ) ) return false;
+    }
+    return true;
 }
 
 //Get a configuration string to save settings
@@ -414,8 +430,8 @@ void Curves::paintLine(QVector<QPointF> line, QPainter *pPainter, QColor color, 
 void Curves::initLine(QVector<QPointF> *line)
 {
     line->clear();
-    line->append( QPointF( 0.00001, 0.00001 ) );
-    line->append( QPointF( 1.0, 1.0 ) );
+    line->append( QPointF( DEFAULT_FIRST, DEFAULT_FIRST ) );
+    line->append( QPointF( DEFAULT_LAST, DEFAULT_LAST ) );
 }
 
 //Move a point around

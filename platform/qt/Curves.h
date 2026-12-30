@@ -61,6 +61,7 @@ protected:
     void resizeEvent(QResizeEvent* event);
     void paintLine(QVector<QPointF> line , QPainter *pPainter, QColor color, bool active, uint8_t channel);
     void initLine(QVector<QPointF> *line);
+    bool linesAreDefault() const;
     void movePoint(qreal x, qreal y, bool release );
     QVector<QPointF> * getActiveLinePointer();
 };
