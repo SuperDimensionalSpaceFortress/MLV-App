@@ -1212,45 +1212,54 @@ TEST(ExportRenderedLookAssistGrade, AStoppedEvidenceDigestReadsNoFurtherBlock)
     }
 }
 
-// The same stop in the whole analysis: no digest and no grade are logged. The stop comes directly after the last check
-// before the digest, then before its first block, then during the read of that block. An analysis without evidence has the
-// same checks up to there.
+// The same stop in the whole analysis: no digest and no grade are logged. The stop comes at the digest's check before the
+// lock, then before its first block, then before its second. The control, which nobody stops, shows where these three are:
+// only the digest asks at byte 0 and then at the end of the first block, and its check before the lock is the one before.
+// One check can ask more than once: this clip falls back to the master pass, a second analysis inside the first, and each
+// of the two asks the caller's stop. The control shows that number too.
 TEST(ExportRenderedLookAssistGrade, AStopAtTheEvidenceDigestEndsTheAnalysisWithoutAGrade)
 {
     const QString evidence = QStringLiteral( "r11-evidence" );
-    long checksBefore = 0;
+    std::vector<long> stood;   // where the clip's file stands each time the control's stop is asked
     {
-        MlvPipelineFixture probe;
-        ASSERT_TRUE( openAnchorClip( probe, {}, true ) );
-        ASSERT_TRUE( solveAt( probe, 0, [&]() { ++checksBefore; return false; } ).applied );
+        MlvPipelineFixture healthy;
+        ASSERT_TRUE( openAnchorClip( healthy, {}, true ) );
+        ASSERT_TRUE( mlvWaitForRawUint16PrefetchIdleForTesting( healthy.video(), 10000 ) != 0 );
+        FILE *file = healthy.video()->file[0];
+        const AnchorSolve solve = solveAt( healthy, 0, [&]() { stood.push_back( std::ftell( file ) ); return false; }, evidence );
+        ASSERT_TRUE( solve.applied );
+        ASSERT_TRUE( solve.log.contains( QStringLiteral( "\"source_sha256\":\"%1\"" )
+                                             .arg( ReceiptApplier::sourceDigest( healthy.video() ) ) ) );
     }
+    const long all = static_cast<long>( stood.size() );
+    long firstBlock = 0;
+    while( firstBlock < all && stood[static_cast<size_t>( firstBlock )] != 0 ) ++firstBlock;
+    long asks = 0;   // how often one check asks
+    while( firstBlock + asks < all && stood[static_cast<size_t>( firstBlock + asks )] == 0 ) ++asks;
+    ASSERT_TRUE( asks > 0 && firstBlock >= asks && firstBlock + asks < all );
+    ASSERT_EQ( kDigestBlock, stood[static_cast<size_t>( firstBlock + asks )] );
     for( long passed = 0; passed < 3; ++passed )   // checks of the digest that the stop lets pass
     {
+        const long before = firstBlock + ( passed - 1 ) * asks;   // times the stop is asked and lets the analysis go on
         MlvPipelineFixture fixture;
         ASSERT_TRUE( openAnchorClip( fixture, {}, true ) );
+        ASSERT_TRUE( mlvWaitForRawUint16PrefetchIdleForTesting( fixture.video(), 10000 ) != 0 );
         ASSERT_EQ( 1, static_cast<int>( fixture.video()->filenum ) );
         FILE *file = fixture.video()->file[0];
         long checks = 0;
         long stoodAt = -1;
         const AnchorSolve solve = solveAt( fixture, 0, [&]() {
-            if( ++checks <= checksBefore + passed ) return false;
+            if( ++checks <= before ) return false;
             if( stoodAt < 0 ) stoodAt = std::ftell( file );
             return true;
         }, evidence );
         ASSERT_FALSE( solve.applied );
+        ASSERT_TRUE( solve.log.contains( QLatin1String( "LOOK_ASSIST dynamic_curve " ) ) );   // only the evidence was left
         ASSERT_FALSE( solve.log.contains( QLatin1String( "LOOK_ASSIST applied " ) ) );
         ASSERT_FALSE( solve.log.contains( QLatin1String( "LOOK_ASSIST controls " ) ) );
-        if( passed > 0 ) ASSERT_EQ( ( passed - 1 ) * kDigestBlock, stoodAt );
-        ASSERT_EQ( checksBefore + passed + 2, checks );   // the digest's check and the one after the digest
+        ASSERT_EQ( stood[static_cast<size_t>( before )], stoodAt );
+        ASSERT_EQ( before + 2, checks );   // the digest's check, which ends at its first "stop", and the one after the digest
     }
-
-    // The control: nobody stops it, so the digest and the grade are logged.
-    MlvPipelineFixture healthy;
-    ASSERT_TRUE( openAnchorClip( healthy, {}, true ) );
-    const AnchorSolve solve = solveAt( healthy, 0, []() { return false; }, evidence );
-    ASSERT_TRUE( solve.applied );
-    ASSERT_TRUE( solve.log.contains( QStringLiteral( "\"source_sha256\":\"%1\"" )
-                                         .arg( ReceiptApplier::sourceDigest( healthy.video() ) ) ) );
 
     // The rendered export in evidence mode, with a real SIGINT: while the digest is between its first and second block, and
     // while the controls line that follows a whole digest is written (adversary A1 on 63e70561).
