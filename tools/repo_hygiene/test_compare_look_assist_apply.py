@@ -1584,6 +1584,39 @@ class DynamicCompletionTests(unittest.TestCase):
             seen[hidden] += 1
         self.assertGreater(min(seen.values()), 50)
 
+    def test_the_one_key_of_a_constant_curve_has_no_trim_ranges(self):
+        # Adversary A1 on 4c5c87b9 (LOOK-ASSIST-APPLY-79S-ON-MASTER-1), its literal input first. The player leaves the one key of such a
+        # curve as it is, whatever the sliders did, and then writes no ranges and sums of 0.
+        def failures(launched, key, told, **fields):
+            start = self.start.replace("exp=0 temp=6000 tint=0", "exp={} temp={} tint={}".format(*launched))
+            text = [":".join(map(str, (30, *values))) for values in (key, told)]
+            done = completion(text[0], **{"keys": text[1], "curve_source": "measured" if key == told else "live_trim", **fields})
+            return self._failures(start, done, self.refresh, self.play)
+
+        self.assertTrue(failures((0, 6000, 0), (0, 7000, 0), (0, 6500, 0), trim_ranges="-400:400;2000:6500;-100:100"))
+        numbers = random.Random(4587)
+        limits = ((-400, 400), (2000, 10000), (-100, 100))
+        clamp = lambda value, limit: min(limit[1], max(limit[0], value))
+        seen = {"moved": 0, "still": 0}
+        for number in range(300):
+            launched = tuple(numbers.randint(*limit) for limit in limits)
+            key = (launched[0], *(numbers.randint(*limit) for limit in limits[1:]))
+            sums, ranges, stepped = [0, 0, 0], [list(limit) for limit in limits], list(key)
+            for _ in range(numbers.randint(1, 4)):
+                at = numbers.randrange(3)
+                step = numbers.randint(*limits[at]) - launched[at] - sums[at]
+                sums[at] += step
+                ranges[at] = [clamp(end + step, limits[at]) for end in ranges[at]]
+                stepped[at] = clamp(stepped[at] + step, limits[at])
+            told = {"trim_" + name: str(total) for name, total in zip(("exp", "temp", "tint"), sums)}
+            stops = {"trim_ranges": ";".join(f"{low}:{high}" for low, high in ranges)}
+            with self.subTest(number=number):
+                self.assertFalse(failures(launched, key, key))
+                self.assertTrue(failures(launched, key, tuple(stepped), **told, **stops))
+                self.assertTrue(failures(launched, key, key, **stops))
+            seen["still" if tuple(stepped) == key else "moved"] += 1
+        self.assertGreater(min(seen.values()), 5)
+
     def test_keys_must_be_ordered_inside_the_cut_and_inside_the_sliders(self):
         for keys in ("90:5:6000:0;0:5:6000:0", "0:5:6000:0;0:5:6000:0", "0:5:6000:0;91:5:6000:0",
                      "-1:5:6000:0;90:5:6000:0", "0:401:6000:0;90:5:6000:0", "0:5:1999:0;90:5:6000:0",

@@ -1800,6 +1800,137 @@ TEST(LookAssistSamplerProcess, AnExportFinishesThePendingCurveUnderTheGradeOfThe
     ASSERT_FALSE(Sampler::finishPendingCurve(settled, opened.clip, path));
 }
 
+// Adversary A2 on 4c5c87b9: another program writes into the clip after the export has asked which file it is, and before it samples. The
+// expected files are those of that one question, so the changed clip gives no curve.
+TEST(LookAssistSamplerProcess, AnExportTakesAWriteAfterTheIdentityCheckAsAnotherFile)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const QTemporaryDir dir;
+    const QString path = manualLensClip(dir, tinyClip());
+    ASSERT_FALSE(path.isEmpty());
+    const int last = lastFrameOf(path);
+    ASSERT_TRUE(last >= 1);
+    const Solve deferred(path, ungraded(last), CurveSampling::Deferred);
+    ASSERT_TRUE(deferred.ok && deferred.decision.curveDeferred);
+    ReceiptSettings job = deferred.grade;
+    job.setPendingLookCurve({std::make_shared<const LookAssistCurveInputs>(deferred.inputs()), {}});
+    ReceiptSettings unchanged = job;
+
+    const PlayerClip opened(path);   // by the export
+    ASSERT_TRUE(opened.clip != nullptr);
+    const auto stampNow = [&] { return visual_capture_source_difference::SourceWriteGuard::openStamp(opened.clip->file, opened.clip->filenum); };
+    const QByteArray asked = stampNow();
+    ASSERT_TRUE(Sampler::sourceId(opened.clip, asked) == deferred.inputs().source);
+    {
+        Sampler sampler;
+        ASSERT_TRUE(sampler.finishPendingCurve(unchanged, opened.clip, path, asked));
+        ASSERT_FALSE(unchanged.lookAssistKeyframes().isEmpty());
+    }
+
+    // A write into the picture of a frame. Neither the headers nor the index nor a length changes. The byte is the one that was there, so
+    // that the clip can still be sampled: only its files say that it is another one.
+    {
+        QFile writer(path);
+        ASSERT_TRUE(writer.open(QIODevice::ReadWrite));
+        const frame_index_t &frame = opened.clip->video_index[last];
+        const qint64 middle = qint64(frame.frame_offset) + frame.frame_size / 2;
+        ASSERT_TRUE(writer.seek(middle));
+        const QByteArray pixel = writer.read(1);
+        ASSERT_EQ(1, int(pixel.size()));
+        ASSERT_TRUE(writer.seek(middle) && writer.write(pixel) == 1 && writer.flush());
+        ASSERT_TRUE(writer.setFileTime(QFileInfo(path).lastModified().addSecs(60), QFileDevice::FileModificationTime));
+    }
+    ASSERT_FALSE(stampNow() == asked);
+    ASSERT_TRUE(Sampler::clipIndex(opened.clip) == Sampler::clipIndex(deferred.open.clip));
+
+    Sampler sampler;
+    ASSERT_FALSE(sampler.finishPendingCurve(job, opened.clip, path, asked));
+    ASSERT_TRUE(job.lookAssistKeyframes().isEmpty());
+    ASSERT_TRUE(job.pendingLookCurve().inputs != nullptr);
+    // Asked after the write, the clip is not the one of the solver any more.
+    ASSERT_FALSE(Sampler::finishPendingCurve(job, opened.clip, path));
+}
+
+// Adversary A3 on 4c5c87b9: the system gives no thread for the worker. The request is then answered as any other sample that failed, and
+// nobody waits for it. The export waits in steps of a second for as long as the worker is at it, so the limits here go past that second.
+TEST(LookAssistSamplerProcess, AWorkerThatDoesNotStartLeavesNothingToWaitFor)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    bool given = false;
+    const Sampler::ThreadStart start = [&](QThread &thread) { if (given) thread.start(); };
+    QObject window;
+    for (QObject *receiver : {static_cast<QObject *>(nullptr), &window})
+    {
+        given = false;
+        Sampler sampler(start);
+        int deliveries = 0;
+        Sampler::Result answer;
+        const auto keep = [&](const Sampler::Result &result) { ++deliveries; answer = result; };
+        const uint64_t refused = sampler.start(clipJob(tinyClip(), 1, 1), receiver, keep);
+        for (int limit = 0; limit <= 1200; limit += 25) ASSERT_TRUE(sampler.waitForIdle(limit));
+        if (receiver)
+        {
+            ASSERT_EQ(0, deliveries);   // through the event queue, as every answer to the window
+            ASSERT_TRUE(sampler.isSamplingInFlight());
+            QCoreApplication::sendPostedEvents(receiver, QEvent::MetaCall);
+        }
+        ASSERT_EQ(1, deliveries);
+        ASSERT_TRUE(answer.generation == refused && !answer.success && !answer.cancelled && answer.curve.isEmpty());
+        ASSERT_EQ(std::string("no_thread"), answer.fallback.toStdString());
+        ASSERT_FALSE(sampler.isSamplingInFlight());
+
+        // The next request asks for a thread again. While that worker is at it, no limit makes it idle.
+        given = true;
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool working = false, released = false;
+        sampler.start(clipJob(tinyClip() + QStringLiteral(".gone"), 1, 1), receiver, keep, nullptr,
+                      [&](const Sampler::Job &, const std::function<bool()> &, const Sampler::ProgressCallback &) {
+                          std::unique_lock<std::mutex> lock(mutex);
+                          working = true;
+                          changed.notify_all();
+                          changed.wait(lock, [&] { return released; });
+                          return Sampler::IsolatedOutcome{LookAssistKeyframeCurve{}, QStringLiteral("test")};
+                      });
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            changed.wait(lock, [&] { return working; });
+        }
+        bool idle = false;
+        for (int limit = 0; limit <= 50; limit += 5) idle = idle || sampler.waitForIdle(limit);
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            released = true;
+        }
+        changed.notify_all();
+        ASSERT_FALSE(idle);
+        ASSERT_TRUE(sampler.waitForIdle(60000));
+        if (receiver) QCoreApplication::sendPostedEvents(receiver, QEvent::MetaCall);
+        ASSERT_EQ(2, deliveries);
+        ASSERT_EQ(std::string("test"), answer.fallback.toStdString());
+    }
+
+    // The same in the export: it gets no curve and goes on.
+    const PlayerClip opened(tinyClip());
+    ASSERT_TRUE(opened.clip != nullptr);
+    LookAssistCurveInputs inputs;
+    inputs.receipt = clipJob(tinyClip(), 1, 1).receipt;
+    inputs.downscaleFactor = 8;
+    inputs.anchor = {0, 0, 5600, 0};
+    inputs.wbBounds = {2000, 10000, -100, 100};
+    inputs.rawState = ReceiptApplier::rawState(opened.clip, opened.proc);
+    inputs.source = Sampler::sourceId(opened.clip);
+    const std::pair<int, int> cut = Sampler::solverCut(inputs, int(getMlvFrames(opened.clip)));
+    ASSERT_TRUE(cut.first < cut.second);
+    ReceiptSettings job = inputs.receipt;
+    job.setPendingLookCurve({std::make_shared<const LookAssistCurveInputs>(inputs), {}});
+    given = false;
+    Sampler sampler(start);
+    ASSERT_FALSE(sampler.finishPendingCurve(job, opened.clip, tinyClip(),
+        visual_capture_source_difference::SourceWriteGuard::openStamp(opened.clip->file, opened.clip->filenum)));
+    ASSERT_TRUE(job.lookAssistKeyframes().isEmpty() && job.pendingLookCurve().inputs != nullptr);
+}
+
 // Adversary A3 on 5426ff99: a frame too dark to meter leaves the export with a curve of one key. The background keeps that key too,
 // and still calls it unmeasured. A child gives no such curve, so the player samples it.
 TEST(LookAssistSamplerProcess, AnUnmeasuredOneKeyCurveIsKeptAsInTheExport)

@@ -1423,6 +1423,15 @@ TEST(LookAssistDynamic, TheWindowKeepsThePendingCurveOnItsReceipt)
         "if( lostCurve ) { m_lastLookAssistWbBounds = lostCurve->wbBounds; m_exportQueue.first()->setExportSnapshot( false ); }",
         "&& !m_exportQueue.first()->isExportSnapshot()",
         "ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,"}));
+    // The inputs name the files as they were before the solve decoded a frame of them (adversary A2 on 4c5c87b9). A write during the
+    // solve then makes them another file for whoever samples that curve.
+    ASSERT_EQ(1, src.count(QStringLiteral("DynamicLookAssistSampler::sourceId(")));
+    ASSERT_TRUE(inOrder(body("SessionThumbnailLookAssistWorker::openPrivateClip( path, mlvappEffectiveWorkerThreadCount() ),",
+                             "m_lookAssistApplyTiming.curveDeferred = decision.curveDeferred;"), {
+        "const QByteArray openedAs = visual_capture_source_difference::SourceWriteGuard::openStamp( video->file, video->filenum );",
+        "ReceiptApplier::applyToMlv( &grade, video.get(), processing.get(), &policy,",
+        "solved = ReceiptApplier::applyHeadlessLookAssist(",
+        "curveSource = DynamicLookAssistSampler::sourceId( video.get(), openedAs );"}));
 }
 
 TEST(LookAssistDynamic, R7SafetyFallbackToggleResetKeyframesAndBatchNoLookAssistParity)
