@@ -19253,9 +19253,10 @@ void MainWindow::openSession(QString fileNameSession)
                         // the clip that is still loaded.
                         const SessionClipOpenFailurePlan plan = sessionClipOpenPlan( openResult, lastOpenedRow );
                         if( plan.applySliders ) setSliders( SESSION_LAST_CLIP, false );
-                        if( plan.takeThumbnail )
-                            previewPicture( SESSION_CLIP_COUNT - 1, 0,
-                                            look_assist_lifecycle::keepsEditedGrade( *SESSION_LAST_CLIP ) && keptIconMayBeDrawn() );
+                        // The ordinary icon has no saved curve, so a kept grade is owed its icon until the clip is shown.
+                        const bool keptGrade = look_assist_lifecycle::keepsEditedGrade( *SESSION_LAST_CLIP );
+                        if( plan.takeThumbnail && ( !keptGrade || keptIconMayBeDrawn() ) )
+                            previewPicture( SESSION_CLIP_COUNT - 1, 0, keptGrade );
                         if( plan.takeThumbnail ) enqueueSessionThumbnailLookAssist( GET_CLIP( SESSION_CLIP_COUNT - 1 ) );
                         setMarkColor( SESSION_CLIP_COUNT - 1, mark );
                         if( plan.activateClip )
@@ -26394,6 +26395,7 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
         receiptTarget->setLookAssistEnabled( receiptSource->lookAssistEnabled() );
         invalidateLookAssistAsyncOnDisable( receiptTarget, "disabled_paste" );   // r15 (sol r14 B1): no-op unless pasted off
         if( receiptTarget != receiptSource ) receiptTarget->setLookAssistManualEdit( 0 );   // the look of another receipt: grade for it
+        m_lookAssistApplied.clearIf( receiptTarget );   // a kept grade counts as analysed; the pasted look is not
         receiptTarget->setLookAssistFlavor(
             look_assist_lifecycle::flavorForReceiptCopy(
                 receiptSource->lookAssistFlavor(),
