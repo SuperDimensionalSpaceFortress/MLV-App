@@ -25,11 +25,14 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+
+#include "../../src/mlv/analysis_io.h"
 
 namespace look_assist_pump {
 
@@ -289,7 +292,7 @@ public:
         if( Clock::now() >= until ) return false;
         if( !m_worker )
         {
-            try { heavy(); }
+            try { run( heavy ); }
             catch( ... ) { noteFailedCall(); return false; }
             return Clock::now() < until;
         }
@@ -339,7 +342,7 @@ public:
             try
             {
                 if( beforeHeavy ) beforeHeavy();
-                if( until == Clock::time_point::max() || Clock::now() < until ) heavy();
+                if( until == Clock::time_point::max() || Clock::now() < until ) run( heavy );
             }
             catch( ... ) { failed = true; }
 #ifdef _OPENMP
@@ -422,6 +425,15 @@ public:
     }
 
 private:
+    // The C caller of the raw decoder catches what the decoder throws. The render that asked has no picture then, or a black one, and
+    // some callers go on from both, so the call itself throws.
+    static void run( const std::function<void()> &heavy )
+    {
+        const unsigned long long before = mlvDecoderThrowsOfThisThread();
+        heavy();
+        if( mlvDecoderThrowsOfThisThread() != before ) throw std::runtime_error( "the raw decoder threw" );
+    }
+
     // ExcludeUserInputEvents only binds this pump's own turn. A slot in the turn can run an unrestricted loop of its own
     // (Updater::getReleaseList does), and that loop delivers a click into whatever it reaches: Next Clip would wait on the
     // clip barrier that the suspended analysis holds, forever. So input stops here for the whole session, whichever loop

@@ -23340,6 +23340,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                      restoreLookAssistSafetyBaseline,
                      clipBorrower = std::move( clipBorrower )]() mutable
         {
+            const ReceiptApplier::DecoderThrow decoder;
             /* RAII: the drain in the freeMlvObject paths waits on this. */
             struct WorkerScopeGuard
             {
@@ -23350,14 +23351,16 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     finish();
                     counter->fetch_sub( 1, std::memory_order_acq_rel );
                 }
-            } worker_scope_guard{ &m_lookAssistWorkersInFlight, [this, workDeadline, dispatchGeneration, receipt]() {
-                if( std::chrono::steady_clock::now() < workDeadline ) return;
-                QMetaObject::invokeMethod( this, [this, dispatchGeneration, receipt]() {
-                    m_lookAssistPump.runOrHold( [this, dispatchGeneration, receipt]() {
+            } worker_scope_guard{ &m_lookAssistWorkersInFlight, [this, workDeadline, dispatchGeneration, receipt, decoder]() {
+                const bool threw = decoder.threw();
+                if( !threw && std::chrono::steady_clock::now() < workDeadline ) return;
+                QMetaObject::invokeMethod( this, [this, dispatchGeneration, receipt, threw]() {
+                    m_lookAssistPump.runOrHold( [this, dispatchGeneration, receipt, threw]() {
                         if( m_lookAssistAsyncGeneration.load() != dispatchGeneration
                             || m_lookAssistAsyncTarget != receipt ) return;
                         m_lookAssistAsyncTarget = nullptr;
-                        m_lookAssistApplied.clearIf( receipt );
+                        // After a throw the marker stays: no automatic retry, as after an apply that threw.
+                        if( !threw ) m_lookAssistApplied.clearIf( receipt );
                         clearLookAssistProgress();
                     } );
                 }, Qt::QueuedConnection );
@@ -24037,7 +24040,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 r.preset.exposure = r.workerSafetyOutcome.finalExposure;
             }
 
-            if( isCancelled() )
+            if( isCancelled() || decoder.threw() )
             {
                 return;
             }
@@ -24886,7 +24889,6 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 mlv_processed_thumbnail_settings_t postSettings;
                 memset( &postSettings, 0, sizeof( postSettings ) );
                 postSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
-                const ReceiptApplier::DecoderThrow decoder;
                 postRendered = get_area_average_downscale_thumnail_with_processing_cachefree(
                     m_pMlvObject,
                     analysisFrame,
@@ -24895,7 +24897,6 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     postClone,
                     &postSettings,
                     reinterpret_cast<unsigned char *>( postProcessedThumbnail.data() ) ) != 0;
-                decoder.passOnUnless( postRendered );
                 processingFreeClone( postClone );
             }
             catch( ... )
@@ -35870,6 +35871,7 @@ void MainWindow::exportHandler( void )
         m_lookLabelAppliedCloneLookAssist = m_exportQueue.first()->lookAssistEnabled();
         //Set sliders to receipt
         m_lastLookAssistSafetyFallback = false;
+        const auto failedCallsBefore = m_lookAssistPump.failedCalls();
         setSliders( m_exportQueue.first(), false );
         // LOOK-ASSIST-DYNAMIC-1: ensure Dynamic export jobs always have a populated curve before exporting,
         // unless MLVAPP_NO_LOOK_ASSIST=1, the snapshot was already frozen (e.g. settled safety fallback),
@@ -35911,7 +35913,9 @@ void MainWindow::exportHandler( void )
                 anchorKf.tint = ui->horizontalSliderTint->value();
                 lookassist::LookAssistKeyframeCurve exportCurve;
                 // No question for the time: an export has no deadline, and it needs the whole analysis.
-                const bool sampledOk = ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,
+                // After an apply that threw there is no other measurement in its place.
+                const bool sampledOk = m_lookAssistPump.failedCalls() == failedCallsBefore
+                                       && ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,
                                                                                      m_pProcessingObject,
                                                                                      cutIn0,
                                                                                      cutOut0,

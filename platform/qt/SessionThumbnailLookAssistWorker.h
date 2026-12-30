@@ -347,7 +347,9 @@ private:
             };
             if (isHardCancelled()) continue;
             Result result;
+            const ReceiptApplier::DecoderThrow decoder;
             if (!isCancelledOrPaused()) result = runJob(job, isCancelledOrPaused);
+            decoder.passOn();
             if (isHardCancelled()) continue;
             if (!result.success && isCancelledOrPaused())
             {

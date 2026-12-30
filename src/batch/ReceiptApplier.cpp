@@ -1408,7 +1408,7 @@ bool ReceiptApplier::lookAssistDisplayMeter(mlvObject_t *mlvObject,
             if( rendered[renderedCount].median > 0.0 ) ++valid;
             ++renderedCount;
         }
-        else decoder.passOnUnless( false );
+        else decoder.passOn();
 
         if( progressCallback )
         {
@@ -1662,6 +1662,22 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                                              bool masterScenePass, AnalysisResult *result,
                                              const QString &evidenceId,
                                              const std::function<bool()> &expired)
+{
+    // No answer of an analysis counts after a throw of the decoder in it, whatever its renders made of the lost frame.
+    const DecoderThrow decoder;
+    const bool applied = runHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, masterScenePass,
+                                                result, evidenceId, expired );
+    decoder.passOn();
+    return applied;
+}
+
+bool ReceiptApplier::runHeadlessLookAssist(ReceiptSettings *receipt,
+                                           mlvObject_t *mlvObject,
+                                           processingObject_t *processingObject,
+                                           uint32_t analysisFrame,
+                                           bool masterScenePass, AnalysisResult *result,
+                                           const QString &evidenceId,
+                                           const std::function<bool()> &expired)
 {
     const AnalysisIoScope io( expired );
     if( result ) *result = AnalysisResult{};
@@ -2273,11 +2289,9 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             mlv_processed_thumbnail_settings_t postSettings;
             memset( &postSettings, 0, sizeof( postSettings ) );
             postSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
-            const DecoderThrow decoder;
             const int rendered = !timedOut() && get_area_average_downscale_thumnail_with_processing_cachefree(
                 mlvObject, frameIndex, colorDownscaleFactor, 1, clone, &postSettings,
                 reinterpret_cast<unsigned char *>( postThumb.data() ) );
-            decoder.passOnUnless( rendered );
             if( !rendered )
             {
                 *outStats = LookAssistStats();
@@ -2766,6 +2780,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     const int anchorFrame = qBound( 0, anchorKeyframe.frameIndex, totalFrames - 1 );
     double anchorTargetMedian = 96.0;
     LookAssistStats anchorStats;
+    const DecoderThrow anchorDecoder;   // a throw of the decoder ends the run at that frame: a curve with a hole in it is refused anyway
     if( !stopped() && get_area_average_downscale_thumnail_with_processing_cachefree(
             mlvObject, anchorFrame, ds, cores, clone, &settings, thumb.data() ) )
     {
@@ -2774,6 +2789,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         if( anchorStats.median >= 8.0 )
             anchorTargetMedian = anchorStats.median;
     }
+    if( anchorDecoder.threw() ) return false;
 
     // Never compare a partially rendered anchor or reuse it as serial worker scratch.
     const unsigned char *const anchorRgb = anchorStats.balanceFromWholeImage
@@ -2897,7 +2913,9 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         for( size_t idx = 0; idx < sampleFrames.size(); ++idx )
         {
             if( stopped() ) break;
+            const DecoderThrow decoder;
             orderedSamples[idx] = sampleSingleFrame( mlvObject, clone, serialThumb, cores, sampleFrames[idx] );
+            if( decoder.threw() ) cancelled.store( true, std::memory_order_release );
             if( workersSampled && sampleFrames[idx] != anchorFrame && orderedSamples[idx].valid )
                 *workersSampled = 1;
             if( progressCallback )   // after the sample, as the parallel workers report theirs
@@ -2950,7 +2968,9 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                 {
                     if( stopped() ) break;
                     const size_t idx = order[cursor];
+                    const DecoderThrow decoder;
                     orderedSamples[idx] = sampleSingleFrame( wMlv, wProc, wThumb, perWorkerCores, sampleFrames[idx] );
+                    if( decoder.threw() ) cancelled.store( true, std::memory_order_release );
                     if( sampleFrames[idx] != anchorFrame && orderedSamples[idx].valid ) metered[w] = 1;
                     cursor = nextIdx.fetch_add( 1, std::memory_order_relaxed );
                     const int done = completedCount.fetch_add( 1, std::memory_order_relaxed ) + 1;
