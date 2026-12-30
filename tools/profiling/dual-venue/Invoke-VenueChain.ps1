@@ -765,7 +765,9 @@ foreach ($leg in $plan) {
             if ($req.granted) { $claim = $req.claim; break }
             $holder = $(if ($req.claim) { "pid=$(Format-VenueLogText $req.claim.ownerPid) runDir=$(Format-VenueLogText $req.claim.runDir) purpose=$(Format-VenueLogText $req.claim.purpose) expiresUtc=$(Format-VenueLogText $req.claim.expiresUtc)" } else { $req.state })
             $lineText = $(if ($req.ticket) { " position=$($req.position)/$(@($req.queue).Count) queue=[$(Format-VenueTicketQueue $req.queue)]" } else { '' })
-            $lineKey = "$holder|$(@($req.queue | ForEach-Object { $_.name }) -join ',')"   # ages move every poll: log when the holder or the line changes, not every second
+            # the holder is judged on its text as it is: a line break and its written-out code print alike
+            $holderKey = $(if ($req.claim) { @($req.claim.ownerPid, $req.claim.runDir, $req.claim.purpose, $req.claim.expiresUtc) -join [char]0 } else { $req.state })
+            $lineKey = "$holderKey|$(@($req.queue | ForEach-Object { $_.name }) -join ',')"   # ages move every poll: log when the holder or the line changes, not every second
             if ($lineKey -cne $lastHolder) { L "CLAIM_HELD leg=$($leg.name) state=$($req.state) holder $holder$lineText -> wait (no claim held)"; $lastHolder = $lineKey }
             if ($suppEnabled -and ([DateTime]::UtcNow - $legWaitStart).TotalSeconds -ge $SupplementaryHeldSec) { Invoke-Supplementary $leg 'held' }   # held in the claim line: same offer as (a0)
             if ([DateTime]::UtcNow.AddSeconds($claimSleepSec) -ge $deadline) { break }

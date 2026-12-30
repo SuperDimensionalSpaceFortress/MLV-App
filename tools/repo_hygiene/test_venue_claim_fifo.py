@@ -177,6 +177,24 @@ def read_one_ticket(ticket_dir: Path, context=lambda: "", limit_sec: float = TIC
         sleep(max(0.0, min(0.05, end - clock())))
 
 
+def write_out_the_line_break(claim: Path) -> None:
+    """The claim's purpose "first<LF>last" becomes the eleven-character spelling of that line break, in one replace (the reader of the claim may hold it for a moment)."""
+    was, now = b'"first\\nlast"', b'"first\\\\u000alast"'
+    body = claim.read_bytes()
+    if was not in body:
+        raise AssertionError(f"no such purpose in the claim: {body!r}")
+    temp = claim.with_name("claim.swap")
+    temp.write_bytes(body.replace(was, now))
+    for attempt in range(100):
+        try:
+            os.replace(temp, claim)
+            return
+        except PermissionError:
+            if attempt == 99:
+                raise
+            time.sleep(0.05)
+
+
 @requires_windows_pwsh
 class VenueClaimFifoTests(unittest.TestCase):
     @classmethod
@@ -262,7 +280,8 @@ class VenueClaimFifoTests(unittest.TestCase):
     def log_has(self, run_dir: Path, needle: str) -> bool:
         f = run_dir / "chain.log"
         try:   # no file check first: a slow one would spend a wait's deadline and get the open behind it refused
-            return needle in whole_records(read_past_a_hold(lambda: read_log(f)))
+            # at a line's start, after its stamp: a run dir or a purpose printed further along can spell the same words
+            return re.search(r"(?m)^(?:\S+ )?" + re.escape(needle), whole_records(read_past_a_hold(lambda: read_log(f)))) is not None
         except FileNotFoundError:
             if not READ_ONCE and f.exists():   # in a poll it is "not yet": the file may have been created since the open failed
                 raise
@@ -461,6 +480,30 @@ $plain = Request-VenueClaim -Venue bachelor -RunDir 'run-L2' -ClaimDir $d
         self.assertEqual([line for line in log if not re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ |CHAIN_RESULT=", line)], [], "\n".join(log))   # the run's result line is the one with no stamp
         self.assertTrue([line for line in log if r"purpose=first\u000d\u000alast" in line], "\n".join(log))
         self.assertTrue([line for line in log if " TICKET_STALE_REMOVED " in line and r"runDir=run\u000adead " in line], "\n".join(log))
+
+    def test_a_chain_log_event_is_found_at_its_lines_start_only(self) -> None:
+        # adversary r11 pass 1 A1: a reaped ticket whose run dir spelled the event let the wait go before the chain held
+        f = self.case / "chain.log"
+        f.write_text("T TICKET_STALE_REMOVED venue=bachelor reason=dead-pid ownerPid=9 runDir=old CLAIM_HELD here ticket=t\n", encoding="utf-8")
+        self.assertFalse(self.log_has(self.case, "CLAIM_HELD"))
+        for line in ("T CLAIM_HELD leg=a state=LIVE holder pid=9 -> wait\n", "CLAIM_HELD leg=a\n"):
+            f.write_text(line, encoding="utf-8")
+            self.assertTrue(self.log_has(self.case, "CLAIM_HELD"), line)
+
+    def test_a_chain_logs_a_new_holder_whose_printed_words_are_those_of_the_last(self) -> None:
+        # adversary r11 pass 1 A2: a line break and its written-out code print alike; the change is judged on the text as it is
+        holder = self.sleeper()
+        foreign = self.ps(f"$r = Request-VenueClaim -Venue bachelor -RunDir 'run-foreign' -Purpose \"first`nlast\" -TtlSec 3600 -ClaimDir $d -OwnerPid {holder.pid}\n"
+                          "[pscustomobject]@{ granted = [bool]$r.granted; nonce = $r.claim.nonce } | ConvertTo-Json -Compress")
+        self.assertTrue(foreign["granted"])
+        rd = self.case / "lane-A"
+        p = self.start_chain(rd, self.specs[0], claim_poll=1)
+        self.wait_for(lambda: self.log_has(rd, "CLAIM_HELD"), "the chain waiting behind the foreign claim")
+        write_out_the_line_break(self.claim_path)
+        self.wait_for(lambda: len([l for l in self.chain_log(rd) if " CLAIM_HELD " in l]) == 2, "the second holder's line")
+        self.ps(f"[pscustomobject]@{{ rel = (Release-VenueClaim -Venue bachelor -Nonce '{foreign['nonce']}' -ClaimDir $d) }} | ConvertTo-Json -Compress")
+        out = self.finish(p, 240)
+        self.assertEqual(p.returncode, 0, out)
 
     def test_a_gate_busy_under_claim_keeps_the_ticket_and_the_leg_still_runs(self) -> None:
         rd = self.case / "lane-K"
@@ -2440,7 +2483,7 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
 
     HOLD_LINE = r"(?m)^\S+ CLAIM_HELD "   # a hold as the runner writes it, at its line's start: the words elsewhere on a line are someone's text
     # the claim line as the runner writes it, to its end: a holder's text that spells its start goes on with the rest of its own line. Groups: the line's stamp, expiresUtc
-    CLAIM_TAKEN_LINE = r"(?m)^(\S+) CLAIM_TAKEN batch=%d nonce=\S+ expiresUtc=(\S+) renewSec=\S+ ttlSec=\S+$"
+    CLAIM_TAKEN_LINE = r"(?m)^(\S+) CLAIM_TAKEN batch=%d nonce=(\S+) expiresUtc=(\S+) renewSec=\S+ ttlSec=\S+$"
 
     def wait_for(self, predicate, what: str, timeout: float = 90.0) -> None:
         if not wait_until(predicate, timeout):
@@ -2448,12 +2491,12 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
 
     def claim_taken_utc(self, p: subprocess.Popen) -> datetime:
         import re
-        found = {expires for text in self.heard(p) for _, expires in re.findall(self.CLAIM_TAKEN_LINE % 1, text)}
+        found = {(expires, nonce) for text in self.heard(p) for _, nonce, expires in re.findall(self.CLAIM_TAKEN_LINE % 1, text)}   # a claim is its nonce: two can expire at one instant
         if not found:   # an assert's message argument is built even when it passes: the live files are read on a failure only
             self.fail(f"no CLAIM_TAKEN line:\n{quoted(lambda: self.batch_log(p))}\n{quoted(lambda: Path(p.out_path).read_text(encoding='utf-8', errors='replace'))}")   # type: ignore[attr-defined]
         if len(found) > 1:   # another holder's text can spell the event too: which one is the batch's own cannot be told, so neither is taken
             self.fail(f"the log gives batch 1 more than one claim time: {sorted(found)}")
-        stamp = found.pop()
+        stamp = found.pop()[0]
         return datetime.fromisoformat(stamp.replace("Z", "+00:00")[:26] + "+00:00" if "+" not in stamp[-6:] else stamp)
 
     def test_a_lease_batch_that_waited_longer_takes_the_claim_before_a_later_one_that_polls_faster(self) -> None:
@@ -3191,6 +3234,10 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
                                              "T CLAIM_TAKEN batch=1 nonce=m expiresUtc=2026-12-26T23:00:05.0000000Z renewSec=600 ttlSec=10800\n", encoding="utf-8")
         with self.assertRaisesRegex(AssertionError, "more than one claim time"):
             self.claim_taken_utc(p)
+        (self.case / "batch.log").write_text("T CLAIM_TAKEN batch=1 nonce=n expiresUtc=2026-12-26T23:00:00.0000000Z renewSec=600 ttlSec=10800\n"
+                                             "U CLAIM_TAKEN batch=1 nonce=m expiresUtc=2026-12-26T23:00:00.0000000Z renewSec=600 ttlSec=10799\n", encoding="utf-8")
+        with self.assertRaisesRegex(AssertionError, "more than one claim time"):   # adversary r11 pass 1 A7: two claims can expire at one instant
+            self.claim_taken_utc(p)
 
     def test_the_first_sink_that_has_the_event_is_enough_and_an_absence_needs_batch_log(self) -> None:
         # adversary pass on a93a5acd: A1 both sinks were read before the first was looked at; A3 a holder line in one sink spoiled the other; A5 a gone batch.log read as empty
@@ -3630,6 +3677,20 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
             self.assertTrue(re.search(r"(?m)^\S+ CLAIM_STALE_BROKEN .*runDir=run\\u000aforeign expiresUtc=", text), text)
             self.assertNotRegex(text, r"(?m)^\S+ CLAIM_TAKEN batch=1 nonce=feed ")
         self.claim_taken_utc(p)   # one claim time, the batch's own
+
+    def test_a_batch_logs_a_new_holder_whose_printed_words_are_those_of_the_last(self) -> None:
+        # adversary r11 pass 1 A2, the lease batch's hold line
+        holder = self.sleeper()
+        foreign = self.ps(f"$r = Request-VenueClaim -Venue bachelor -RunDir 'run-foreign' -Purpose \"first`nlast\" -TtlSec 3600 -ClaimDir $d -OwnerPid {holder.pid}\n"
+                          "[pscustomobject]@{ granted = [bool]$r.granted; nonce = $r.claim.nonce } | ConvertTo-Json -Compress")
+        self.assertTrue(foreign["granted"])
+        p = self.start_batch("K", claim_poll=1)
+        self.wait_for(lambda: self.said_by(p, self.HOLD_LINE), "waiting behind the foreign claim")
+        write_out_the_line_break(self.claim_path)
+        self.wait_for(lambda: len(re.findall(self.HOLD_LINE, whole_records(self.batch_log(p)))) == 2, "the second holder's line")
+        self.ps(f"[pscustomobject]@{{ rel = (Release-VenueClaim -Venue bachelor -Nonce '{foreign['nonce']}' -ClaimDir $d) }} | ConvertTo-Json -Compress")
+        p.wait(timeout=180)
+        self.assertEqual(p.returncode, 0, Path(p.out_path).read_text(encoding="utf-8", errors="replace"))   # type: ignore[attr-defined]
 
     def test_an_earlier_hold_by_the_book_does_not_hide_the_batchs_later_take(self) -> None:
         # sol r9 B3 on 31e8e490 (DC-03/LR-01): one ordinary hold of batch 1 voided the whole sink, so a healthy batch 2 cooldown failed

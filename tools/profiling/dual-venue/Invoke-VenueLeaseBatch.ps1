@@ -2826,7 +2826,9 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         }
         if ($req.granted) { $claim = $req.claim; break }   # the claim itself keeps the line behind this batch waiting; its ticket is removed after the keeper starts (below), never out of the claim's renewal margin
         $holder = $(if ($req.claim) { "pid=$(Format-VenueLogText $req.claim.ownerPid) runDir=$(Format-VenueLogText $req.claim.runDir) purpose=$(Format-VenueLogText $req.claim.purpose)" } else { $req.state })
-        if ($holder -cne $lastHolder) { LogBest "CLAIM_HELD batch=$batchNo state=$($req.state) holder $holder -> wait$(if ($script:batchTicket -and $null -ne $req.PSObject.Properties['position']) { " position=$($req.position)/$(@($req.queue).Count)" })"; $lastHolder = $holder }
+        # the holder is judged on its text as it is: a line break and its written-out code print alike
+        $holderKey = $(if ($req.claim) { @($req.claim.ownerPid, $req.claim.runDir, $req.claim.purpose) -join [char]0 } else { $req.state })
+        if ($holderKey -cne $lastHolder) { LogBest "CLAIM_HELD batch=$batchNo state=$($req.state) holder $holder -> wait$(if ($script:batchTicket -and $null -ne $req.PSObject.Properties['position']) { " position=$($req.position)/$(@($req.queue).Count)" })"; $lastHolder = $holderKey }
         if ([DateTime]::UtcNow.AddSeconds($ClaimPollSec) -ge $deadline) { break }
         Invoke-StrandedTicketRetry 'claim-wait'
         Start-Sleep -Seconds $ClaimPollSec
