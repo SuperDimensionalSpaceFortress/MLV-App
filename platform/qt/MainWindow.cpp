@@ -28833,13 +28833,6 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                                               ui->horizontalSliderExposure->value(),
                                               ui->horizontalSliderTemperature->value(),
                                               ui->horizontalSliderTint->value() ) };
-            // The grade does not name the pixel maps. With others than the solver's by now, the curve stays and its credit goes.
-            if( solverCurve && result.allSamplesMeasured
-                && !DynamicLookAssistSampler::pixelMapsAreOnScreen( *curveInputs, m_pMlvObject, m_pProcessingObject ) )
-            {
-                m_completedLookSample = {};
-                m_failedAutomatedLookGeneration = result.generation;
-            }
             m_dynamicGpuConfigCachePrewarmedDigest = 0;
             invalidateGpuPreviewProcessingConfigCache();
             if( landedCurve.isDynamic() && m_pMlvObject )
@@ -28870,6 +28863,13 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                     .arg( ui->horizontalSliderRawBlack->value() )
                     .arg( ui->horizontalSliderRawWhite->value() )
                     .arg( toolButtonChromaSmoothCurrentIndex() ) );
+            // The grade does not name the pixel maps. With others than the solver's by now, the curve stays and its credit goes.
+            if( solverCurve && result.allSamplesMeasured
+                && !DynamicLookAssistSampler::pixelMapsAreOnScreen( *curveInputs, m_pMlvObject, m_pProcessingObject ) )
+            {
+                m_completedLookSample = {};
+                m_failedAutomatedLookGeneration = result.generation;
+            }
             clearLookAssistProgress();
             requestFrameRefresh( true, "look-assist-dynamic-ready" );
             maybeResumeAutoPlayNextAfterLookAssist( ACTIVE_RECEIPT );
