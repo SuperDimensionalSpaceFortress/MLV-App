@@ -1711,9 +1711,10 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     resolveLookAssistBaselineWhiteBalance( receipt, mlvObject );
     // Read only with cameraBalance: where that solve starts. The receipt and the baseline hold the Kelvin limited to the
     // slider's range; the viewer starts from the recorded one, so batch does too. A recorded -1 is no Kelvin: the limited value.
+    // 0..1000000 holds every value a camera records; what a damaged clip records outside it would overflow the solver's int.
     int cameraKelvin = -1, cameraTint = 0;
     if( cameraBalance ) asShotWhiteBalanceControls( mlvObject, &cameraKelvin, &cameraTint );
-    if( cameraKelvin == -1 ) cameraKelvin = receipt->temperature();
+    cameraKelvin = cameraKelvin == -1 ? receipt->temperature() : qBound( 0, cameraKelvin, 1000000 );
     const double liveKelvinOnEntry = processingGetWhiteBalanceKelvin( processingObject );
     const double liveTintOnEntry = processingGetWhiteBalanceTint( processingObject );
     const bool cameraBalancePushed = cameraBalance && ( cameraKelvin != 6000 || receipt->tint() != 0 );
