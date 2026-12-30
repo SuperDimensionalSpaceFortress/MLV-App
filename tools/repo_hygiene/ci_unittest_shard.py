@@ -37,6 +37,8 @@ from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import TextIO
 
+from tools.repo_hygiene import hosted_windows_skips
+
 START_DIR = "tools/repo_hygiene"
 PATTERN = "test_*.py"
 TOP_LEVEL_DIR = "."
@@ -234,7 +236,9 @@ class ClassTimingResult(unittest.TextTestResult):
     mark, so under a plain suite a class also carries its ``setUpClass``; ``ClassTimingSuite``
     moves the mark at every class and module fixture so each is charged to its owner.
     ``on_tick`` runs after every charge, outside the lock. Output and pass/fail semantics are
-    those of ``TextTestResult``.
+    those of ``TextTestResult``, with one exception: in a GitHub Actions job on Windows a skip that
+    ``hosted_windows_skips`` lists as machine-dependent is a failure, so a self-hosted runner
+    cannot pass a shard with fewer tests than a hosted one runs.
     """
 
     def __init__(
@@ -242,11 +246,13 @@ class ClassTimingResult(unittest.TextTestResult):
         *args: object,
         clock: Callable[[], float] = time.monotonic,
         on_tick: Callable[[], None] | None = None,
+        environ: Mapping[str, str] | None = None,
         **kwargs: object,
     ) -> None:
         super().__init__(*args, **kwargs)
         self._clock = clock
         self._on_tick = on_tick
+        self._environ = environ
         self._lock = threading.Lock()
         self._mark = clock()
         self._current: str | None = None
@@ -264,6 +270,13 @@ class ClassTimingResult(unittest.TextTestResult):
     def stopTest(self, test: unittest.TestCase) -> None:  # noqa: N802
         super().stopTest(test)
         self.charge(unit_key(test))
+
+    def addSkip(self, test: unittest.TestCase, reason: str) -> None:  # noqa: N802
+        refused = hosted_windows_skips.refusal(reason, self._environ)
+        if refused is None:
+            super().addSkip(test, reason)
+        else:
+            self.addFailure(test, (AssertionError, AssertionError(refused), None))
 
     def enter(self, key: str) -> None:
         """The class whose code is about to run, so a snapshot can charge the work in flight."""
@@ -538,7 +551,7 @@ def run_shard(
     )
 
     def make_result(*args: object, **kwargs: object) -> ClassTimingResult:
-        result = ClassTimingResult(*args, clock=clock, on_tick=watch.check, **kwargs)
+        result = ClassTimingResult(*args, clock=clock, on_tick=watch.check, environ=env, **kwargs)
         made.append(result)
         return result
 
