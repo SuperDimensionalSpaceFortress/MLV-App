@@ -269,7 +269,7 @@ PREFETCH_ENV = {
 }
 # r8: the text of the step, from its name to the end of `run`, with LF line ends. One edit of all seven
 # copies would pass a comparison of the copies.
-PREFETCH_STEP_SHA256 = "90eda568208f3250213b99b0b3a1bbbeb4866012bca7477bc647cb15cb5762b5"
+PREFETCH_STEP_SHA256 = "a46217101551a9708836844a9a1d665a8221fc56c0b030dcca43dc99971677dc"
 
 # r8: the inputs of every checkout step that the guard covers, by workflow and job. Another `ref`
 # tests another commit than the one the job reports on.
@@ -4240,7 +4240,7 @@ class RepoHygieneTests(unittest.TestCase):
             return subprocess.run(["git", *args], env=env, text=True, capture_output=True, check=True).stdout.strip()
 
         for folder in (source, workspace, temp):
-            folder.mkdir()
+            folder.mkdir(exist_ok=folder == workspace)
         run_git("init", "--quiet", "--initial-branch=master", str(source))
         # More than 100 objects, so that git indexes the pack as it does for the real repository.
         for number in range(128):
@@ -4296,6 +4296,26 @@ class RepoHygieneTests(unittest.TestCase):
             self.assertEqual(output.count(" fetched in "), 1, output)
             self.assertNotIn("evidence", output)
             self.assert_prefetched(root, workspace)
+
+    def test_the_prefetch_step_leaves_the_kept_folder_of_a_self_hosted_runner_alone(self) -> None:
+        # r18: with CI_MQ_SELF_HOSTED on, merge queue jobs start in the folder that the job before them left. The
+        # step was written for a fresh machine: `git remote add` ends with an error there.
+        for label, remote in (("a checkout", True), ("a .git without a remote", False)):
+            with self.subTest(label=label), tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                root = Path(tmp).resolve()
+                kept = root / "workspace"
+                kept.mkdir()
+                git(kept, "init", "--quiet")
+                if remote:
+                    git(kept, "remote", "add", "origin", "https://prefetch.invalid/o/r")
+                (kept / "kept.txt").write_text("kept", encoding="utf-8")
+                before = {path: path.read_bytes() if path.is_file() else None for path in kept.rglob("*")}
+                code, output, workspace = self.run_prefetch_like_the_runner(root)
+                self.assertEqual(code, 0, output)
+                self.assertIn("checkout prefetch: not needed, the folder already holds a .git; the checkout action fetches", output)
+                self.assertNotIn("try 1 starts", output)
+                self.assertEqual({path: path.read_bytes() if path.is_file() else None for path in workspace.rglob("*")}, before)
+                self.assertEqual(list((root / "temp").iterdir()), [])
 
     def test_a_prefetch_whose_tries_all_fail_leaves_the_fetch_to_the_checkout_action(self) -> None:
         refuse = "import sys\nsys.exit(1)\n"

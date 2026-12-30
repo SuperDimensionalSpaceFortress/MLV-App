@@ -221,6 +221,12 @@ jobs:
             }
             throw "checkout prefetch: both runs went over their limit of $most s"
           }
+          # r18: a self-hosted runner keeps its working folder between jobs. In a kept checkout `git remote add`
+          # would fail and the clean-up could delete the kept .git, so nothing is done there: the action fetches.
+          if (Test-Path -LiteralPath (Join-Path $ws '.git')) {
+            Write-Host "checkout prefetch: not needed, the folder already holds a .git; the checkout action fetches"
+            return
+          }
           Write-Host "checkout prefetch: git init"
           git -c init.defaultBranch=master init --quiet $ws
           git -C $ws remote add origin "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)"
@@ -608,6 +614,12 @@ jobs:
             }
             throw "checkout prefetch: both runs went over their limit of $most s"
           }
+          # r18: a self-hosted runner keeps its working folder between jobs. In a kept checkout `git remote add`
+          # would fail and the clean-up could delete the kept .git, so nothing is done there: the action fetches.
+          if (Test-Path -LiteralPath (Join-Path $ws '.git')) {
+            Write-Host "checkout prefetch: not needed, the folder already holds a .git; the checkout action fetches"
+            return
+          }
           Write-Host "checkout prefetch: git init"
           git -c init.defaultBranch=master init --quiet $ws
           git -C $ws remote add origin "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)"
@@ -987,6 +999,12 @@ jobs:
             }
             throw "checkout prefetch: both runs went over their limit of $most s"
           }
+          # r18: a self-hosted runner keeps its working folder between jobs. In a kept checkout `git remote add`
+          # would fail and the clean-up could delete the kept .git, so nothing is done there: the action fetches.
+          if (Test-Path -LiteralPath (Join-Path $ws '.git')) {
+            Write-Host "checkout prefetch: not needed, the folder already holds a .git; the checkout action fetches"
+            return
+          }
           Write-Host "checkout prefetch: git init"
           git -c init.defaultBranch=master init --quiet $ws
           git -C $ws remote add origin "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)"
@@ -1317,6 +1335,12 @@ jobs:
               }
             }
             throw "checkout prefetch: both runs went over their limit of $most s"
+          }
+          # r18: a self-hosted runner keeps its working folder between jobs. In a kept checkout `git remote add`
+          # would fail and the clean-up could delete the kept .git, so nothing is done there: the action fetches.
+          if (Test-Path -LiteralPath (Join-Path $ws '.git')) {
+            Write-Host "checkout prefetch: not needed, the folder already holds a .git; the checkout action fetches"
+            return
           }
           Write-Host "checkout prefetch: git init"
           git -c init.defaultBranch=master init --quiet $ws
@@ -1660,6 +1684,12 @@ jobs:
             }
             throw "checkout prefetch: both runs went over their limit of $most s"
           }
+          # r18: a self-hosted runner keeps its working folder between jobs. In a kept checkout `git remote add`
+          # would fail and the clean-up could delete the kept .git, so nothing is done there: the action fetches.
+          if (Test-Path -LiteralPath (Join-Path $ws '.git')) {
+            Write-Host "checkout prefetch: not needed, the folder already holds a .git; the checkout action fetches"
+            return
+          }
           Write-Host "checkout prefetch: git init"
           git -c init.defaultBranch=master init --quiet $ws
           git -C $ws remote add origin "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)"
@@ -1996,6 +2026,12 @@ jobs:
               }
             }
             throw "checkout prefetch: both runs went over their limit of $most s"
+          }
+          # r18: a self-hosted runner keeps its working folder between jobs. In a kept checkout `git remote add`
+          # would fail and the clean-up could delete the kept .git, so nothing is done there: the action fetches.
+          if (Test-Path -LiteralPath (Join-Path $ws '.git')) {
+            Write-Host "checkout prefetch: not needed, the folder already holds a .git; the checkout action fetches"
+            return
           }
           Write-Host "checkout prefetch: git init"
           git -c init.defaultBranch=master init --quiet $ws
@@ -2353,6 +2389,12 @@ jobs:
               }
             }
             throw "checkout prefetch: both runs went over their limit of $most s"
+          }
+          # r18: a self-hosted runner keeps its working folder between jobs. In a kept checkout `git remote add`
+          # would fail and the clean-up could delete the kept .git, so nothing is done there: the action fetches.
+          if (Test-Path -LiteralPath (Join-Path $ws '.git')) {
+            Write-Host "checkout prefetch: not needed, the folder already holds a .git; the checkout action fetches"
+            return
           }
           Write-Host "checkout prefetch: git init"
           git -c init.defaultBranch=master init --quiet $ws
