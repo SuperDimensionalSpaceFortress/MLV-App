@@ -580,6 +580,26 @@ TEST(LookAssistAnalysisPump, AThrowIsCountedOnceAndAnExpiredBudgetIsNot)
     ASSERT_EQ( expected, pump.failedCalls() );
 }
 
+// The C caller of the raw decoder catches what the decoder throws. The render that asked has no picture then, or a black one, and some
+// callers go on from both. So the call answers for the throw, whatever its render said.
+extern "C" void stubDecoderThrew( void );
+TEST(LookAssistAnalysisPump, ACallInWhichTheDecoderThrewIsAFailedCall)
+{
+    const auto noDeadline = std::chrono::steady_clock::time_point::max();
+    AnalysisWorker worker;
+    for( const bool session : { false, true } )
+    {
+        AnalysisPump pump;
+        if( session ) pump.beginSession( &worker );
+        ASSERT_TRUE( pump.call( noDeadline, []() {} ) );
+        ASSERT_FALSE( pump.call( noDeadline, []() { stubDecoderThrew(); } ) );
+        ASSERT_EQ( 1ull, pump.failedCalls() );
+        ASSERT_TRUE( pump.call( noDeadline, []() {} ) );
+        if( session ) pump.endSession();
+        ASSERT_EQ( 1ull, pump.failedCalls() );
+    }
+}
+
 TEST(LookAssistAnalysisPump, AnApplyIsUndoneOnlyAfterAThrowWithNoGradeAndNoThreadStillRunning)
 {
     for( const bool failed : { false, true } )
@@ -1584,24 +1604,30 @@ TEST(LookAssistAnalysisPumpWiring, ASearchThatThrewWithdrawsTheDiagnosticsOfAQue
     ASSERT_TRUE( withdraw < search.indexOf( QStringLiteral( "return true; }" ), threw ) );
 }
 
-// The C caller of the raw decoder catches what the decoder throws, so a render says only that it has no picture. The renders after the
-// look ask whether that was a throw, in the window and in the batch: with none of their statistics the safety check can keep the look.
-TEST(LookAssistAnalysisPumpWiring, APostLookRenderThatTheDecoderThrewOnIsAThrow)
+// The opt-in analysis on its own thread does not run in the pump, so it asks for a throw of the decoder itself, after the last render.
+// It delivers nothing then, and its clip ends with no automatic retry.
+TEST(LookAssistAnalysisPumpWiring, AnAnalysisOutsideThePumpAsksWhetherTheDecoderThrew)
 {
-    const auto passesOn = []( const QString &source, const char *begin, const char *call, const char *passOn )
-    {
-        const int from = source.indexOf( QString::fromLatin1( begin ) );
-        const int at = from < 0 ? -1 : source.indexOf( QString::fromLatin1( call ), from );
-        const int asked = at < 0 ? -1 : source.indexOf( QString::fromLatin1( passOn ), at );
-        const int made = asked < 0 ? -1 : source.lastIndexOf( QStringLiteral( "DecoderThrow decoder;" ), at );
-        return made > from && asked - at < 500;
-    };
-    ASSERT_TRUE( passesOn( mainWindowSource().simplified(), "auto measurePostLook = [&]",
-        "postRendered = get_area_average_downscale_thumnail_with_processing_cachefree(", "decoder.passOnUnless( postRendered );" ) );
-    QFile file( repo_file_path( QStringLiteral( "src/batch/ReceiptApplier.cpp" ) ) );
-    ASSERT_TRUE( file.open( QIODevice::ReadOnly | QIODevice::Text ) );
-    ASSERT_TRUE( passesOn( QString::fromUtf8( file.readAll() ).simplified(), "auto renderHeadlessPost = [&]",
-        "get_area_average_downscale_thumnail_with_processing_cachefree(", "decoder.passOnUnless( rendered );" ) );
+    const QString apply = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::applyLookAssistToReceipt(" ) ).simplified();
+    const int thread = apply.indexOf( QStringLiteral( "std::thread([this," ) );
+    const int made = apply.indexOf( QStringLiteral( "const ReceiptApplier::DecoderThrow decoder;" ), thread );
+    const int ends = apply.indexOf( QStringLiteral( "const bool threw = decoder.threw(); if( !threw && std::chrono::steady_clock::now() < workDeadline ) return;" ), made );
+    const int withdrawn = apply.indexOf( QStringLiteral( "if( isCancelled() || decoder.threw() ) { return; }" ), ends );
+    const int landing = apply.indexOf( QStringLiteral( "std::function<void()> landAsyncResult" ), ends );
+    ASSERT_TRUE( thread > 0 && made > thread && ends > made && withdrawn > ends && landing > withdrawn );
+    ASSERT_TRUE( apply.mid( ends, landing - ends ).contains( QStringLiteral( "if( !threw ) m_lookAssistApplied.clearIf( receipt );" ) ) );
+}
+
+// The export of a clip with a moving look measures a curve when its apply left none. An apply that threw is over, so nothing is measured.
+TEST(LookAssistAnalysisPumpWiring, AnExportMeasuresNoCurveAfterAnApplyThatThrew)
+{
+    const QString handler = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::exportHandler(" ) ).simplified();
+    const int before = handler.indexOf( QStringLiteral( "const auto failedCallsBefore = m_lookAssistPump.failedCalls();" ) );
+    const int apply = handler.indexOf( QStringLiteral( "setSliders( m_exportQueue.first(), false );" ) );
+    const int sampled = handler.indexOf( QStringLiteral(
+        "const bool sampledOk = m_lookAssistPump.failedCalls() == failedCallsBefore && ReceiptApplier::sampleDynamicLookAssistCurve(" ) );
+    ASSERT_TRUE( before > 0 && apply > before && sampled > apply );
+    ASSERT_EQ( 1, static_cast<int>( handler.count( QStringLiteral( "sampleDynamicLookAssistCurve(" ) ) ) );
 }
 
 // Everything that the white balance still asks for after a throw is refused, so nothing renders for a grade that cannot land. That is

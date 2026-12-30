@@ -157,6 +157,47 @@ TEST(ThumbnailLookAssist, AThrowingJobIsOverAndBothThreadsTakeTheNextOne)
     ASSERT_TRUE((delivered == std::vector<int>{3, 4}));
 }
 
+// The C caller of the raw decoder catches what the decoder throws, so the job ends as if nothing was wrong. It is over all the same.
+extern "C" void stubDecoderThrew(void);
+TEST(ThumbnailLookAssist, AJobInWhichTheDecoderThrewHasNoResult)
+{
+    QObject receiver;
+    QSemaphore entered, go;
+    std::vector<int> delivered;
+    int later = 0;
+    QEventLoop loop;
+    Pool pool;
+    pool.setCallback(&receiver, [&](const Pool::Result &result)
+    {
+        delivered.push_back(int(result.clipPtrKey));
+        if (result.clipPtrKey > 1 && ++later == 2) loop.quit();
+    });
+    pool.runJob = [&](const Pool::Job &task, const std::function<bool()> &)
+    {
+        if (task.clipPtrKey == 1) stubDecoderThrew();
+        entered.release();
+        go.tryAcquire(1, 10000);
+        Pool::Result result;
+        result.clipPtrKey = task.clipPtrKey;
+        result.success = true;
+        return result;
+    };
+    pool.enqueue(job(1));
+    const bool started = entered.tryAcquire(1, 5000);
+    pool.enqueue(job(2));
+    pool.enqueue(job(3));
+    go.release();
+    // Both threads hold one of the later jobs, so what the first one gave is in the queue of the receiver already.
+    const bool bothLater = entered.tryAcquire(2, 5000);
+    go.release(2);
+    QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+    if (later < 2) loop.exec();
+    pool.shutdown();
+    std::sort(delivered.begin(), delivered.end());
+    ASSERT_TRUE(started && bothLater);
+    ASSERT_TRUE((delivered == std::vector<int>{2, 3}));
+}
+
 // A job that a pause ends goes back to the front of the queue. One that threw does not, whatever the pause says.
 TEST(ThumbnailLookAssist, AJobThatThrowsDuringAPauseIsNotRunAgainAfterIt)
 {

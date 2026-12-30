@@ -17,6 +17,7 @@
 
 #ifdef Q_OS_WIN
 
+#include "../../platform/qt/LookAssistAnalysisPump.h"
 #include "../../platform/qt/SessionThumbnailLookAssistWorker.h"
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/ReceiptApplier.h"
@@ -39,11 +40,12 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <new>
-#include <optional>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -545,6 +547,22 @@ TEST(McrawDecoderThrow, ABatchClipWhoseMeterLostASampleGetsNoGrade)
     }
 }
 
+// Not every render of an analysis says that it lost its frame, so one throw anywhere in it is enough: here the meter had its sample again
+// from the next decode, and the clip fails all the same.
+TEST(McrawDecoderThrow, ABatchClipInWhoseAnalysisTheDecoderThrewOnceGetsNoGrade)
+{
+    McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 128, 64, 9 );
+    ASSERT_EQ( size_t( 128 * 64 ), clip.pixels );
+    ReceiptSettings receipt;
+    receipt.setLookAssistEnabled( true );
+    const FrameWithoutMemory lost( 4, false );
+    int answer = Escaped;
+    try { answer = ReceiptApplier::applyHeadlessLookAssist( &receipt, clip.video, clip.processing, 0 ) ? Picture : NoPicture; }
+    catch( const std::exception & ) {}
+    ASSERT_EQ( 1, lost.throws() );
+    ASSERT_EQ( int( Escaped ), answer );
+}
+
 // The thumbnail of an imported clip, through its own queue and threads: no result comes back for a clip without a measurement.
 TEST(McrawDecoderThrow, AThumbnailWhoseMeterLostASampleIsNotDelivered)
 {
@@ -570,6 +588,52 @@ TEST(McrawDecoderThrow, AThumbnailWhoseMeterLostASampleIsNotDelivered)
         }
         ASSERT_EQ( fails, lost.throws() > 0 );
         ASSERT_EQ( fails ? 0 : 1, delivered );
+    }
+}
+
+// A render that reads its frame as float gets no status: after a throw it paints black and says nothing. The call of the window that asked
+// for it fails all the same.
+TEST(McrawDecoderThrow, ACallOfTheWindowFailsWhenItsPictureIsBlackAfterAThrow)
+{
+    McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 128, 64 );
+    ASSERT_EQ( size_t( 128 * 64 ), clip.pixels );
+    for( const bool lost : { false, true } )
+    {
+        look_assist_pump::AnalysisPump pump;
+        std::vector<unsigned char> thumb( ( 128 / 6 ) * ( 64 / 6 ) * 3, 1 );
+        bool thrown = false;
+        const bool answered = pump.call( std::chrono::steady_clock::time_point::max(), [&]()
+        {
+            const FailingAllocation fails( lost ? 1 : 0, nullptr, lost );
+            get_area_average_downscale_raw_thumnail( clip.video, 0, 6, thumb.data() );
+            thrown = fails.thrown();
+        } );
+        ASSERT_EQ( lost, thrown );
+        ASSERT_EQ( lost, std::all_of( thumb.begin(), thumb.end(), []( unsigned char p ) { return p == 0; } ) );
+        ASSERT_EQ( !lost, answered );
+        ASSERT_EQ( lost ? 1ull : 0ull, pump.failedCalls() );
+    }
+}
+
+// The moving look refuses a curve with a missing reading. After a throw it does not measure the rest of the clip for that either.
+TEST(McrawDecoderThrow, TheMovingLookStopsAtAFrameThatTheDecoderThrewOn)
+{
+    for( const bool fails : { false, true } )
+    {
+        McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 128, 64, 9 );
+        ASSERT_EQ( size_t( 128 * 64 ), clip.pixels );
+        const FrameWithoutMemory lost( fails ? 4 : -1, true );
+        lookassist::LookAssistDynamicConfig config;
+        config.sampleIntervalSeconds = 0.01;
+        lookassist::LookAssistKeyframeCurve curve;
+        int readings = 0, wanted = 0;
+        const bool sampled = ReceiptApplier::sampleDynamicLookAssistCurve( clip.video, clip.processing, 0, 8,
+            lookassist::LookAssistKeyframe{ 0, 140, 5600, 0 }, lookassist::LookAssistWhiteBalanceBounds{}, 6, 1, config, &curve, nullptr,
+            [&]( int done, int all ) { readings = done; wanted = all; } );
+        ASSERT_EQ( fails, lost.throws() > 0 );
+        ASSERT_TRUE( wanted > 6 );
+        ASSERT_TRUE( fails ? readings < wanted : readings == wanted );
+        ASSERT_FALSE( fails && ( sampled || !curve.isEmpty() ) );
     }
 }
 
@@ -729,7 +793,10 @@ TEST(McrawDecoderThrow, AFailedReadOfPlaybackLeavesNoClaimToWaitFor) { SKIP_TEST
 TEST(McrawDecoderThrow, AReaderThatWaitsForTheFrameDecodesItItself) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, AMeterThatLosesASampleToTheDecoderFails) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, ABatchClipWhoseMeterLostASampleGetsNoGrade) { SKIP_TEST("the seams are in the Windows build only"); }
+TEST(McrawDecoderThrow, ABatchClipInWhoseAnalysisTheDecoderThrewOnceGetsNoGrade) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, AThumbnailWhoseMeterLostASampleIsNotDelivered) { SKIP_TEST("the seams are in the Windows build only"); }
+TEST(McrawDecoderThrow, ACallOfTheWindowFailsWhenItsPictureIsBlackAfterAThrow) { SKIP_TEST("the seams are in the Windows build only"); }
+TEST(McrawDecoderThrow, TheMovingLookStopsAtAFrameThatTheDecoderThrewOn) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, AJpeg2000ExportStopsAtAFrameThatWasNotRead) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(LookAssistThrowOwnership, AMeasurementInsideAReadOnlyOneLeavesTheMarkOn) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(LookAssistThrowOwnership, AMeasurementThatThrowsFreesItsCopyOfTheSettings) { SKIP_TEST("the seams are in the Windows build only"); }
