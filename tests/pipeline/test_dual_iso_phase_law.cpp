@@ -633,25 +633,19 @@ TEST(DualIsoPhaseLaw, Red10APredictionIsNotTakenForAMeasurementByTheCpuFallback)
 }
 
 // The cheap probe names a pattern for frame 16 that the full detector does not confirm and the law contradicts: the frame is
-// drawn with the cached pattern. Once the law names the probe's pattern too, the frame is drawn with it.
+// drawn with the cached pattern. On frame 36 the law names the probe's pattern too, and the frame is drawn with it.
 TEST(DualIsoPhaseLaw, AFrameWhoseProbeContradictsTheLawIsNotDrawnWithIt)
 {
     Clip clip;
     clip.learnMoving();
     ASSERT_EQ(2, movingPattern(16));
-    const auto drawFlat16 = [&clip]
-    {
-        std::vector<uint16_t> flat = flatDimFrame(1);
-        mlv_pipeline_capture_set_current_frame(16);
-        applyLLRawProcObjectWorker(clip.video, flat.data(), flat.size() * sizeof(uint16_t), nullptr, 0);
-        return resolvedPattern();
-    };
-    ASSERT_EQ(movingPattern(15), drawFlat16());
+    ASSERT_EQ(movingPattern(15), clip.runPixels(16, flatDimFrame(1)));
     ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
-    const auto shifted = [&](uint64_t i) { return (movingPattern(clip.camera(i)) + 3) & 3; };  // 1 on frame 16
+    const auto shifted = [&](uint64_t i) { return (movingPattern(clip.camera(i)) + 3) & 3; };
     for (uint64_t i = 19; i < 35; ++i) ASSERT_EQ(shifted(i), clip.run(i, shifted(i), Light::Decided));
+    ASSERT_EQ(1, shifted(36));
     ASSERT_NE(-2, clip.cached());
-    ASSERT_EQ(1, drawFlat16());
+    ASSERT_EQ(1, clip.runPixels(36, flatDimFrame(1)));
     ASSERT_EQ(kPredictedSource, lastTiming().pattern_source);
 }
 
@@ -739,7 +733,11 @@ TEST(DualIsoPhaseLaw, Red22AReplayDoesNotBringAContradictedLawBack)
         ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
     }
     for (uint64_t i = 20; i < 36; ++i) ASSERT_EQ(movingPattern(clip.camera(i)), clip.runMoving(i, Light::Decided));
-    ASSERT_EQ(row(18, movingPattern(18)), row(18, clip.runMoving(18, Light::Undecided)));  // sixteen new ones do
+    ASSERT_EQ(row(38, movingPattern(38)), row(38, clip.runMoving(38, Light::Undecided)));  // sixteen new ones do
+    ASSERT_EQ(kPredictedSource, lastTiming().pattern_source);
+    // But not on a frame beside the one that contradicts it: that one is drawn as by master, with the cached pattern.
+    ASSERT_EQ(row(18, movingPattern(35)), row(18, clip.run(18, 3, Light::Undecided)));
+    ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
 }
 
 // The same with a contradiction by the other route: eight full frames, one reduced frame, the full frames again.
@@ -829,7 +827,8 @@ TEST(DualIsoPhaseLaw, Red28ARepeatedCameraNumberInAnotherPlaceIsNoNewEvidence)
 
 // Frame 18 is bad, so frame 17 was decoded in its place. Frame 17 is marked bad too before the raw processing asks which frame
 // it holds: the answer is 16 by then, but the pixels are those of 17. So a run that announces another frame than the one the
-// clip names proves nothing about any number. (A reader that asks for the good frame itself measures that one.)
+// clip names casts no vote. (A reader that asks for the good frame itself measures that one.) Its pattern stops the law, though,
+// so the next dim frame is drawn as by master; sixteen new frames bring the law back.
 TEST(DualIsoPhaseLaw, Red29AHeldFrameDoesNotVote)
 {
     Clip clip;
@@ -839,8 +838,13 @@ TEST(DualIsoPhaseLaw, Red29AHeldFrameDoesNotVote)
     ASSERT_EQ(1, mlvMarkFrameBad(clip.video, 18));
     ASSERT_EQ(1, mlvMarkFrameBad(clip.video, 17));
     ASSERT_EQ(1, movingPattern(17));
+    const int votes = clip.video->llrawproc->diso_phase.count[DUALISO_PHASE_SOURCE_FULL];
     ASSERT_EQ(1, clip.run(18, 1, Light::Decided));
-    ASSERT_EQ(row(20, movingPattern(20)), row(20, clip.runMoving(20, Light::Undecided)));
+    ASSERT_EQ(votes, clip.video->llrawproc->diso_phase.count[DUALISO_PHASE_SOURCE_FULL]);
+    ASSERT_EQ(row(20, 1), row(20, clip.runMoving(20, Light::Undecided)));  // the cache
+    for (uint64_t i = 21; i < 37; ++i) ASSERT_EQ(movingPattern(clip.camera(i)), clip.runMoving(i, Light::Decided));
+    ASSERT_EQ(row(40, movingPattern(40)), row(40, clip.runMoving(40, Light::Undecided)));
+    ASSERT_EQ(kPredictedSource, lastTiming().pattern_source);
 }
 
 #ifdef Q_OS_WIN
@@ -1275,6 +1279,50 @@ TEST(DualIsoPhaseLaw, Red43AFrameThatConfirmedOneLawStillContradictsTheNextOne)
             decided(32, movingPattern(32));
             decided(7, 1);
             return runDim(clip, 11, 3, light, true);
+        });
+}
+
+// Dim frame 16 shows pattern 3 and the full detector can read it; the law says 2. What it read there counts on frame 17 too, which
+// nobody can read.
+TEST(DualIsoPhaseLaw, Red44ADimFrameTheDetectorReadsAgainstTheLawStopsIt)
+{
+    ASSERT_EQ(2, movingPattern(16));
+    ASSERT_EQ(1, movingPattern(17));
+    for (const bool reduced : {false, true})
+        for (const Light light : kDimLights)
+            expectNotWorseThanMaster(17, 3, [&](Clip & clip) {
+                clip.learnMoving();
+                ASSERT_EQ(3, runDim(clip, 16, 3, Light::Undecided, reduced));
+                return runDim(clip, 17, 3, light, reduced);
+            });
+}
+
+// Frame 2 shows the cached pattern 3. Sixteen newer frames all agree on another law, so it is not among the votes any more; it is
+// still the only measured frame near frame 0.
+TEST(DualIsoPhaseLaw, Red45ALawIsNotUsedNextToAFrameThatContradictsIt)
+{
+    ASSERT_EQ(3, movingPattern(19));
+    for (const Light light : kDimLights)
+        expectNotWorseThanMaster(0, 3, [&](Clip & clip) {
+            clip.setCached(3);
+            ASSERT_EQ(3, clip.run(2, 3, Light::Decided));
+            for (uint64_t i = 4; i < 20; ++i) ASSERT_EQ(movingPattern(clip.camera(i)), clip.runMoving(i, Light::Decided));
+            return clip.run(0, 3, light);
+        });
+}
+
+// The pixels of frame 17 show pattern 2, which contradicts the law. The clip names frame 16 for them, where the law says 2 as well.
+TEST(DualIsoPhaseLaw, Red46AHeldFrameUnderAWrongNumberStopsTheLawToo)
+{
+    ASSERT_EQ(2, movingPattern(16));
+    for (const Light light : kDimLights)
+        expectNotWorseThanMaster(21, 2, [&](Clip & clip) {
+            const BadFrames health(clip.video);
+            clip.learnMoving();
+            ASSERT_EQ(1, mlvMarkFrameBad(clip.video, 18));
+            ASSERT_EQ(1, mlvMarkFrameBad(clip.video, 17));
+            ASSERT_EQ(2, clip.run(18, 2, Light::Decided));
+            return clip.run(21, 2, light);
         });
 }
 
