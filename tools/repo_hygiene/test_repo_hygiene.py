@@ -896,26 +896,36 @@ class PortableToolScriptTests(unittest.TestCase):
                 left = self.root / other
                 self.assertEqual(left.read_bytes() if left.exists() else b"", b"")
         # A file that opens and then cannot be written, like one on a full disk: both files keep what earlier steps wrote and
-        # get nothing of this one, whichever of the two fails (review of 2c04ecf7, A2: the settings stayed).
-        earlier = {"env": b"EARLIER=1\n", "path": b"C:\\earlier\n"}
-        for locked in earlier:
-            with self.subTest(opens_and_cannot_be_written=locked):
+        # get nothing of this one, whichever of the two fails (review of 2c04ecf7, A2: the settings stayed). The lock begins
+        # behind the old content, so it stops the write and not the look at the last byte.
+        for ending in (b"\n", b""):
+            earlier = {"env": b"EARLIER=1" + ending, "path": b"C:\\earlier" + ending}
+            for locked in earlier:
+                with self.subTest(opens_and_cannot_be_written=locked, last_line_ends_with=ending):
+                    for name, content in earlier.items():
+                        (self.root / name).write_bytes(content)
+                    with open(self.root / locked, "rb") as held:
+                        held.seek(len(earlier[locked]))
+                        msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 4096)
+                        done = self.run_script(archive)
+                        held.seek(len(earlier[locked]))
+                        msvcrt.locking(held.fileno(), msvcrt.LK_UNLCK, 4096)
+                    self.assertNotEqual(done.returncode, 0, done.stdout)
+                    self.assertIn("PORTABLE_TOOL_ERROR:", re.sub(r"\x1b\[[0-9;]*m", "", done.stderr))
+                    self.assertEqual({name: (self.root / name).read_bytes() for name in earlier}, earlier)
+            # Each record is a line of its own, also behind a last line without an end (sol on 5df14619), and a file that
+            # ends well gets no empty line.
+            with self.subTest("a good run adds to what earlier steps wrote", last_line_ends_with=ending):
                 for name, content in earlier.items():
                     (self.root / name).write_bytes(content)
-                with open(self.root / locked, "rb") as held:
-                    msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 4096)
-                    done = self.run_script(archive)
-                    held.seek(0)
-                    msvcrt.locking(held.fileno(), msvcrt.LK_UNLCK, 4096)
-                self.assertNotEqual(done.returncode, 0, done.stdout)
-                self.assertIn("PORTABLE_TOOL_ERROR:", re.sub(r"\x1b\[[0-9;]*m", "", done.stderr))
-                self.assertEqual({name: (self.root / name).read_bytes() for name in earlier}, earlier)
-        with self.subTest("a good run adds to what earlier steps wrote"):
-            done = self.run_script(archive)
-            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-            added = {name: (self.root / name).read_bytes().removeprefix(content) for name, content in earlier.items()}
-            self.assertEqual(added["env"], b"PYTHONNOUSERSITE=1\nPIP_CONFIG_FILE=nul\n")
-            self.assertRegex(added["path"], rb"\A[^\r\n]+\\tools\\Scripts\n[^\r\n]+\\tools\n\Z")
+                done = self.run_script(archive)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                for name, whole in (
+                    ("env", rb"\AEARLIER=1\nPYTHONNOUSERSITE=1\nPIP_CONFIG_FILE=nul\n\Z"),
+                    ("path", rb"\AC:\\earlier\n[^\r\n]+\\tools\\Scripts\n[^\r\n]+\\tools\n\Z"),
+                ):
+                    with self.subTest(file=name):
+                        self.assertRegex((self.root / name).read_bytes(), whole)
 
     def test_a_python_that_also_reads_another_folder_is_refused(self) -> None:
         # The registry of the machine can add folders to sys.path; a .pth file does the same without touching the registry.

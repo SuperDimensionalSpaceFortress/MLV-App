@@ -105,12 +105,18 @@ if ($Tool -eq 'mingw') {
 }
 # Both files are open before either is written, and the path goes last: without it the settings publish no tool. When a
 # write fails, both files get their old length back, so no later step sees settings without the tool. No buffer (1): a
-# failed write is then not tried again when the file is closed.
-$files = foreach ($file in $env:GITHUB_ENV, $env:GITHUB_PATH) { [IO.FileStream]::new($file, 'Append', 'Write', 'Read', 1) }
+# failed write is then not tried again when the file is closed. A last line without an end gets one first; the first new
+# record would join it.
+$files = foreach ($file in $env:GITHUB_ENV, $env:GITHUB_PATH) { [IO.FileStream]::new($file, 'OpenOrCreate', 'ReadWrite', 'Read', 1) }
 $before = $files | ForEach-Object Length
 try {
     foreach ($i in 0, 1) {
-        $bytes = [Text.Encoding]::UTF8.GetBytes((@(($settings, $paths)[$i]) + '') -join "`n")
+        $lines = @(($settings, $paths)[$i]) + ''
+        if ($before[$i]) {
+            $null = $files[$i].Seek(-1, 'End')
+            if ($files[$i].ReadByte() -ne 10) { $lines = @('') + $lines }
+        }
+        $bytes = [Text.Encoding]::UTF8.GetBytes($lines -join "`n")
         $files[$i].Write($bytes, 0, $bytes.Length)
     }
 } catch {
