@@ -7204,20 +7204,27 @@ static uint32_t dualiso_phase_vote_offset(const dualiso_phase_vote_t * vote, uin
     return ((uint32_t)vote->pattern_index - step * vote->camera_frame) & 3u;
 }
 
-void dualiso_phase_model_vote(dualiso_phase_model_t * model, int source, uint32_t camera_frame, int pattern_index)
+void dualiso_phase_model_vote(dualiso_phase_model_t * model, int source, uint64_t serial, uint32_t camera_frame,
+                              int pattern_index)
 {
     if (!model || source < 0 || source > 1 || pattern_index < 0 || pattern_index > 3) return;
     dualiso_phase_vote_t * votes = model->votes[source];
-    const int count = model->count[source];
+    int count = model->count[source];
 
     for (int i = 0; i < count; i++)
         if (votes[i].camera_frame == camera_frame && votes[i].pattern_index == pattern_index) return;
-    if (count < DUALISO_PHASE_VOTES) model->count[source] = count + 1;
-    else memmove(votes, votes + 1, (DUALISO_PHASE_VOTES - 1) * sizeof(votes[0]));  /* the oldest one goes */
-    const int last = model->count[source] - 1;
-    votes[last].serial = ++model->last_serial;
-    votes[last].camera_frame = camera_frame;
-    votes[last].pattern_index = pattern_index;
+    if (count == DUALISO_PHASE_VOTES)
+    {
+        if (serial < votes[0].serial) return;  /* a run that ends after sixteen newer ones */
+        count--;
+        memmove(votes, votes + 1, (size_t)count * sizeof(votes[0]));  /* the oldest one goes */
+    }
+    int place = count;
+    for (; place > 0 && votes[place - 1].serial > serial; place--) votes[place] = votes[place - 1];
+    votes[place].serial = serial;
+    votes[place].camera_frame = camera_frame;
+    votes[place].pattern_index = pattern_index;
+    model->count[source] = count + 1;
 }
 
 int dualiso_phase_model_predict(const dualiso_phase_model_t * model, int source, uint32_t camera_frame)
@@ -7588,10 +7595,11 @@ static int dualiso_resolve_iso_pattern_frame(struct raw_info raw_info,
     return 0;
 }
 
-/* The resolver, plus one line per call without an explicit pattern under MLVAPP_LOG_DISO_PHASE
- * (a frame whose GPU run is declined and falls back to the CPU gives two). Patterns are
- * printed as index 0..3 (iso_patterns order), -1 = none. gap and ratio are the second
- * brightest row group against the third. */
+/* The resolver, plus one summary line per call without an explicit pattern (1..5) under
+ * MLVAPP_LOG_DISO_PHASE, unless the per-frame phase is switched off. A re-detect prints its own
+ * line as before, and a frame whose GPU run is declined and falls back to the CPU gives two
+ * summaries. Patterns are printed as index 0..3 (iso_patterns order), -1 = none. gap and ratio
+ * are the second brightest row group against the third. */
 static int dualiso_resolve_iso_pattern(struct raw_info raw_info,
                                        uint16_t * image_data,
                                        int rggb,
