@@ -151,15 +151,22 @@ int savedPatternToStartWith( int check, int forced, int autoCorrected, int recei
     return kept && receiptPattern == 5 ? 5 : 0;
 }
 
-int checkAfterUserChoice( int check, int mode )
+int checkAfterUserChoice( int check )
 {
-    return check == Found && mode == DISO_20BIT ? Found : Decided;
+    return check == Found ? Found : Decided;
+}
+
+void keepAutomaticCalibration( ReceiptSettings *receipt )
+{
+    if( !receipt || receipt->dualIsoPixelCheck() != Found || receipt->dualIsoEvCorrection() != 0 ) return;
+    receipt->setDualIsoEvCorrection( 1 );
+    if( receipt->dualIsoBlackDelta() == 0 ) receipt->setDualIsoBlackDelta( -1 );
 }
 
 void clearForDefaultReceipt( ReceiptSettings *receipt )
 {
     if( !receipt ) return;
-    if( receipt->dualIsoPixelCheck() == Found )
+    if( receipt->dualIsoPixelCheck() == Found && receipt->dualIso() == DISO_20BIT )
     {
         ReceiptSettings fresh;
         receipt->setDualIso( fresh.dualIso() );

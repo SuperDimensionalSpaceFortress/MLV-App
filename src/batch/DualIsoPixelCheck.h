@@ -26,7 +26,7 @@ enum Check
 {
     NotAsked = 0,
     Decided = 1,   /* asked and not found, or the user or a receipt decided */
-    Found = 2
+    Found = 2      /* asked and found; the mode in the receipt may since be the user's */
 };
 
 /* A clip is found on this many YES frames and no NO frame. Three of the five sampled frames, so a passage that covers one or
@@ -94,14 +94,17 @@ Resolution resolveReceiptDualIso( ReceiptSettings *receipt, mlvObject_t *mlvObje
 
 /* The pattern (llrawproc's diso_pattern, the same number as in the receipt) that a clip opens with, from its receipt: 5, "Auto
  * Detect Every Frame", because only the user ever sets it. Everything else is 0, automatic. It is kept on a found clip, and on a clip
- * without a Dual ISO header whose receipt is "auto corrected": Off and then On over a find leaves that state, and batch keeps the 5
- * there too. The editor opens a clip with a Dual ISO header at automatic, as on master. */
+ * without a Dual ISO header whose receipt is "auto corrected" (Force On by the user), because batch keeps the 5 there too. The editor opens a clip with a Dual ISO header at automatic, as on master. */
 int savedPatternToStartWith( int check, int forced, int autoCorrected, int receiptPattern );
 
-/* The field after the user clicked a Dual ISO button or pasted the Dual ISO box. `check` and `mode` are the field and the mode
- * that the choice leaves in place: On over a find keeps it Found, because only a found receipt keeps mode 1 when the GUI
- * applies it before a frame was merged. Everything else is Decided. The clip is not asked again either way. */
-int checkAfterUserChoice( int check, int mode );
+/* The field after the user clicked a Dual ISO button or pasted the Dual ISO box. A find stays a find whatever mode is chosen, the mode
+ * itself says Off: after Off and On again the receipt still opens in mode 1 before a frame was merged, and the pattern of the frame
+ * that was shown is not taken for a choice. Everything else is Decided. The clip is not asked again either way. */
+int checkAfterUserChoice( int check );
+
+/* A receipt that was just filled from the controls. The sliders end at 0 and cannot show "automatic" (EV 1, black delta -1), so a found
+ * clip that is saved before a merged frame moved them would hold EV 0, which a rendered batch export refuses. No merge works with EV 0. */
+void keepAutomaticCalibration( ReceiptSettings *receipt );
 
 /* A DEFAULT receipt is a template: the check goes back to NotAsked, and a mode that was FOUND on the clip the template was
  * saved from goes back to a new receipt's, so the next clip is asked for itself. That holds for a template with Dual ISO off

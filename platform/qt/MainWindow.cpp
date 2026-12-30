@@ -20734,8 +20734,8 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
         m_pMlvObject->llrawproc->diso_ev_correction = 1;
         m_pMlvObject->llrawproc->diso_black_delta = -1;
     }
-    // AUTO-DISO-PIXEL-RESCUE-1: every clip starts at automatic above. "Auto Detect Every Frame" saved on a found clip, also after Off
-    // and On over the find, goes to the renderer and to the control, as in a batch export.
+    // AUTO-DISO-PIXEL-RESCUE-1: every clip starts at automatic above. "Auto Detect Every Frame" saved on a found or a Force On clip
+    // goes to the renderer and to the control, as in a batch export.
     if( savedDualIsoPattern != 0 )
     {
         const QSignalBlocker blocker( ui->DualIsoPatternComboBox );
@@ -26055,6 +26055,7 @@ void MainWindow::setReceipt( ReceiptSettings *receipt )
     // (reset values, or an export job's settings); nothing is saved from them until setSliders runs.
     if( m_slidersDetachedFromReceipt ) return;
     captureReceiptControls( receipt );
+    dualisopixels::keepAutomaticCalibration( receipt );
     // The flavor APPLIED, not the one merely selected: after a safety fallback the sliders are the baseline's and the
     // receipt must not name Cinematic over them. Untouched ungraded clips with Look Assist off keep an empty flavor so
     // they continue tracking the user's global Default Look Profile until explicitly changed or graded.
@@ -26307,7 +26308,7 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoEvCorrection( receiptSource->dualIsoEvCorrection() );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoBlackDelta( receiptSource->dualIsoBlackDelta() );
     // AUTO-DISO-PIXEL-RESCUE-1: pasting the Dual ISO box is a decision for the target. A find pasted with its mode stays one.
-    if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoPixelCheck( dualisopixels::checkAfterUserChoice( receiptSource->dualIsoPixelCheck(), receiptSource->dualIso() ) );
+    if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoPixelCheck( dualisopixels::checkAfterUserChoice( receiptSource->dualIsoPixelCheck() ) );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoInterpolation( receiptSource->dualIsoInterpolation() );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoAliasMap( receiptSource->dualIsoAliasMap() );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoFrBlending( receiptSource->dualIsoFrBlending() );
@@ -48458,9 +48459,7 @@ void MainWindow::markDualIsoDecidedByUser()
     if( !m_fileLoaded || m_setSliders || m_slidersDetachedFromReceipt || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 )
         return;
     if( !receiptOwnedByLoadedClip( "dual_iso.mark" ) || !ACTIVE_RECEIPT ) return;
-    // clicked() comes after the button changed, so the current index is the mode the user wants
-    ACTIVE_RECEIPT->setDualIsoPixelCheck(
-        dualisopixels::checkAfterUserChoice( ACTIVE_RECEIPT->dualIsoPixelCheck(), toolButtonDualIsoCurrentIndex() ) );
+    ACTIVE_RECEIPT->setDualIsoPixelCheck( dualisopixels::checkAfterUserChoice( ACTIVE_RECEIPT->dualIsoPixelCheck() ) );
 }
 
 // RAW-LEVELS-AUTO-DETECT-1: a real user action on a RAW level (slider action or the numeric entry) owns the levels.

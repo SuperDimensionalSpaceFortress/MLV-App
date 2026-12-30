@@ -45,10 +45,12 @@ typedef enum
 /* Below 32 the brighter row is itself near the noise. Bright rows of 150 over dark rows of 9 must count. */
 #define LLRP_DISO_DETECT_MIN_SIGNAL 32.0
 /* The gain is in every column, but a few bright columns lift the mean of a whole row. So this share of a tile's columns must step the
- * way the means do. A single sample is noisy, so a column needs only half of what the means need: a difference of 8, a ratio of 1.25. */
+ * way the means do, each in both pairs. A single sample is noisy, so a column needs only half of what the means need: a signal of 16, a
+ * difference of 8, a ratio of 1.25. */
 #define LLRP_DISO_DETECT_COLUMN_SHARE 0.75
 #define LLRP_DISO_DETECT_COLUMN_RATIO 1.25
 #define LLRP_DISO_DETECT_COLUMN_DIFFERENCE 8.0
+#define LLRP_DISO_DETECT_COLUMN_SIGNAL 16.0
 /* A sample from 90 % of the range up is clipped: the clipped level lies a little under the white level on some cameras. */
 #define LLRP_DISO_DETECT_CLIPPED_SHARE_OF_RANGE 0.90
 /* A quarter of the samples of a pair clipped (half of one row) is enough to flatten the ratio of a real Dual ISO pair. */
@@ -85,19 +87,23 @@ static inline int llrpDualIsoPairState( double first, double second, double clip
 /* One column, in 14-bit units above black: is the first sample clearly brighter than the second? */
 static inline int llrpDualIsoColumnSteps( double first, double second )
 {
-    return first - second >= LLRP_DISO_DETECT_COLUMN_DIFFERENCE && first >= LLRP_DISO_DETECT_COLUMN_RATIO * ( second > 0.0 ? second : 0.0 );
+    return first >= LLRP_DISO_DETECT_COLUMN_SIGNAL && first - second >= LLRP_DISO_DETECT_COLUMN_DIFFERENCE
+        && first >= LLRP_DISO_DETECT_COLUMN_RATIO * ( second > 0.0 ? second : 0.0 );
 }
 
-/* The state of a pair after a look at its columns: a difference that too few of them show does not count. */
-static inline int llrpDualIsoStateInColumns( int state, const uint16_t * first, const uint16_t * second, int columns, double black, double scale )
+/* Do enough columns of a tile show the pattern that its row means show? `even` and `odd` are the states of the two pairs, 1 or -1. Both
+ * steps must be in the same column: a texture that has one step here and the other one there is no Dual ISO. */
+static inline int llrpDualIsoColumnsHold( int even, int odd, const uint16_t * tile, size_t width, int columns, double black, double scale )
 {
-    const uint16_t * bright = state == 1 ? first : second;
-    const uint16_t * dark = state == 1 ? second : first;
-    int stepping = 0, x;
-    if( state != 1 && state != -1 ) return state;
+    const uint16_t * evenBright = even == 1 ? tile : tile + 2 * width;
+    const uint16_t * evenDark = even == 1 ? tile + 2 * width : tile;
+    const uint16_t * oddBright = odd == 1 ? tile + width : tile + 3 * width;
+    const uint16_t * oddDark = odd == 1 ? tile + 3 * width : tile + width;
+    int holding = 0, x;
     for( x = 0; x < columns; ++x )
-        stepping += llrpDualIsoColumnSteps( ( (double)bright[x] - black ) * scale, ( (double)dark[x] - black ) * scale );
-    return (double)stepping >= LLRP_DISO_DETECT_COLUMN_SHARE * (double)columns ? state : 2;
+        holding += llrpDualIsoColumnSteps( ( (double)evenBright[x] - black ) * scale, ( (double)evenDark[x] - black ) * scale )
+                && llrpDualIsoColumnSteps( ( (double)oddBright[x] - black ) * scale, ( (double)oddDark[x] - black ) * scale );
+    return (double)holding >= LLRP_DISO_DETECT_COLUMN_SHARE * (double)columns;
 }
 
 /* The votes of one frame, or of one band or strip of it. */
@@ -178,18 +184,15 @@ static inline llrpDualIsoPixelAnswer_t llrpCountDualIsoRows( const uint16_t * ra
                 clipped[i] = over;
             }
             const double pairSamples = 2.0 * (double)bandWidth;
-            const uint16_t * tile = raw + (size_t)y * (size_t)width + (size_t)( x0 + band * bandWidth );
-            const int even = llrpDualIsoStateInColumns(
-                llrpDualIsoPairState( mean[0], mean[2], (double)( clipped[0] + clipped[2] ) / pairSamples ),
-                tile, tile + 2 * (size_t)width, bandWidth, (double)black, scale );
-            const int odd = llrpDualIsoStateInColumns(
-                llrpDualIsoPairState( mean[1], mean[3], (double)( clipped[1] + clipped[3] ) / pairSamples ),
-                tile + (size_t)width, tile + 3 * (size_t)width, bandWidth, (double)black, scale );
+            const int even = llrpDualIsoPairState( mean[0], mean[2], (double)( clipped[0] + clipped[2] ) / pairSamples );
+            const int odd = llrpDualIsoPairState( mean[1], mean[3], (double)( clipped[1] + clipped[3] ) / pairSamples );
             ++frame.tiles;
             ++bands[band].tiles;
             ++strip->tiles;
             if( even != 0 && odd != 0 && ( even == 2 || odd == 2 ) ) continue;
             const int vote = even == 0 || odd == 0 ? 4 : even > 0 ? ( odd > 0 ? 0 : 1 ) : ( odd < 0 ? 2 : 3 );
+            if( vote != 4 && !llrpDualIsoColumnsHold( even, odd, raw + (size_t)y * (size_t)width + (size_t)( x0 + band * bandWidth ),
+                                                      (size_t)width, bandWidth, (double)black, scale ) ) continue;
             ++frame.votes[vote];
             ++bands[band].votes[vote];
             ++strip->votes[vote];
