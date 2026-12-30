@@ -1695,7 +1695,8 @@ bool ReceiptApplier::runHeadlessLookAssist(ReceiptSettings *receipt,
     const AnalysisIoScope io( expired );
     const DecoderThrow decoder;
     if( result ) *result = AnalysisResult{};
-    const auto timedOut = [&]() { return expired && expired(); };
+    // After a throw of the decoder the analysis has no result, so it stops as it does when its time is over.
+    const auto timedOut = [&]() { return decoder.threw() || ( expired && expired() ); };
     if( timedOut() ) return false;
     static const bool s_noLookAssist =
         qEnvironmentVariableIntValue( "MLVAPP_NO_LOOK_ASSIST" ) != 0;
@@ -2026,9 +2027,9 @@ bool ReceiptApplier::runHeadlessLookAssist(ReceiptSettings *receipt,
         && displayStatsValid && ReceiptApplier::manualDaytime( mlvObject, stats );
     // One balance search may issue several independent candidate renders.
     const auto guardRenderer = [&]( LookAssistRenderBalanceFn &render ) {
-        if( !expired || !render ) return;
-        render = [expired, next = render]( double ev, int k, int tint, LookAssistRenderedPicture *out ) {
-            return !expired() && next( ev, k, tint, out );
+        if( !render ) return;
+        render = [&timedOut, next = render]( double ev, int k, int tint, LookAssistRenderedPicture *out ) {
+            return !timedOut() && next( ev, k, tint, out );
         };
     };
     guardRenderer( wbRequest.renderBalance );
@@ -2098,6 +2099,7 @@ bool ReceiptApplier::runHeadlessLookAssist(ReceiptSettings *receipt,
     }
     if( wb.legacyBalance && !masterScenePass )
     {
+        if( timedOut() ) return false;
         BatchLogger::out( QStringLiteral(
             "[BATCH] LOOK_ASSIST daylight_fallback_to_master frame=%1 reason=%2 refusedAtBase=%3 initialPatchBaseChroma=%4 initialPatchFinalChroma=%5\n" )
             .arg( frameIndex )
@@ -2465,7 +2467,7 @@ bool ReceiptApplier::runHeadlessLookAssist(ReceiptSettings *receipt,
             if( displayStatsValid && preset.exposure == baselineExposure
              && recoverLookAssistFloor( *receipt, mlvObject, processingObject, frameIndex,
                     colorDownscaleFactor, colorWidth, colorHeight, stats, displayStats,
-                    safetyInput, safetyOutcome.finalWarning, mixedLight, expired ) )
+                    safetyInput, safetyOutcome.finalWarning, mixedLight, timedOut ) )
             {
                 preset.exposure = receipt->exposure();
                 if( mixedLight ) scene = LookAssistScene::ArtificialLights;

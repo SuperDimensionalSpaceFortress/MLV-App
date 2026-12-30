@@ -340,14 +340,15 @@ private:
                     || (receiverAlive && !receiverAlive->load(std::memory_order_acquire));
             };
             bool pausedDuringJob = false;
-            auto isCancelledOrPaused = [this, &isHardCancelled, &pausedDuringJob]() -> bool
+            const ReceiptApplier::DecoderThrow decoder;
+            // After a throw of the decoder the job has no result, so it stops at its next question too.
+            auto isCancelledOrPaused = [this, &isHardCancelled, &pausedDuringJob, &decoder]() -> bool
             {
                 pausedDuringJob |= m_pausedAtomic->load(std::memory_order_acquire);
-                return isHardCancelled() || pausedDuringJob;
+                return isHardCancelled() || pausedDuringJob || decoder.threw();
             };
             if (isHardCancelled()) continue;
             Result result;
-            const ReceiptApplier::DecoderThrow decoder;
             if (!isCancelledOrPaused()) result = runJob(job, isCancelledOrPaused);
             decoder.passOn();
             if (isHardCancelled()) continue;
