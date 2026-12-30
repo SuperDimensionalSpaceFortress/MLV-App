@@ -39,7 +39,8 @@ only when all rows are of that kind. A log with rows of both kinds gives null fo
 kind gives null for the window as well. unknown_handoff_times gives the reason for these and the next two cases. The app's own first_present_ms,
 paced_elapsed_ms and rates run from the time a frame was counted, which is later; they are checked, not reported.
 submitted_after_play_stop counts frames handed over after the stop, which the rate leaves out. When a hand-over falls in the
-microsecond of the stop or the next one, the log does not say which came first, and that count and both rates are null.
+microsecond of the stop or the next one, the log does not say which came first, and that count and both rates are null. With
+--require-swap-trace the row and the swap record hold one return, each rounded on its own. What one of them leaves open, both do.
 A log without handoff_us gives null for all of these, whatever other times it holds.
 A frame whose render failed was handed over without a picture. render_failed of its row says so (1 or 0). Such a row is the issue
 render_failed, render_failed_frames names the frame, and it is no delivery: presented_fps_after_first_present counts the good
@@ -66,12 +67,16 @@ handed over in the microsecond of the stop or the next one", "a frame was handed
 microseconds after the first count" (the smallest interval that gives a figure), "the log does not say where cut-in stood at the
 close", "the log does not say whether cut-in moved during Play", "cut-in moved during Play" (also when it was put back), "the slider
 stood on cut-in at the close, where the toolbar Stop puts it", "the slider stood before the last frame shown at the close".
+The last reason: "cut-in is not the first frame of the clip, so two corrections by the app that cancel each other would not show". Such a
+pair turns the side of the first travel round and leaves the rest of the log as it is. The app moves the slider forward only from before
+cut-in, so with cut-in on 1 there is no such pair. A slider that had not moved up to the first count has no side, and gives a figure all
+the same.
 The app writes the size of the travel up to the first count, not its side, in first_present_catchup_frames less the part after that
 count. Two other places can hold it: timeline_delta_at_first_present in slip_summary, and the first row of the timing trace, which names
 the slider position of every count. This reader does not choose between them: when one differs from the catch-up there is no figure, and
 the reason names both values. Without that trace the figure rests on the catch-up alone, or on it and slip_summary. A slider that was put
 back during the first wait and moved on again before any frame there was shown is then not noticed, and the figure is too low. The trace
-without the catch-up gives no figure. Two corrections by the app that cancel each other show only in the timing trace.
+without the catch-up gives no figure.
 The render_input of a row is not a place of the slider: a frame that stands in for a damaged one is the issue substituted, and leaves
 this figure as it is. The app's own figure of this name ignores the direction. It is checked against the app's own arithmetic only, and
 never reported.
@@ -83,7 +88,8 @@ between, so that time is late by an unknown amount. The log says which of the tw
 swaps come from return times only. The first swap is unknown when its own time is not one, every figure of the gaps and rates
 of new frames when the time of any new frame is not one, and those of all swaps when the time of any swap is not one. They are
 then null, and unknown_swap_times gives the reason. The figures up to Play stop are also null when a new frame is dated in the
-microsecond of the stop, as the log does not say which came first. An older log does not say it for any swap, so there all of them are null.
+microsecond of the stop, by its swap or by its row, as the log does not say which came first. An older log does not say it for any
+swap, so there all of them are null.
 A null figure is unknown; take it from no other field.
 A record is read only from a line that ends. What follows the last line end is not looked at, so a record that was still
 being written counts as missing. A log whose last line is a record of this audit is refused: the app writes more after each of
@@ -133,6 +139,7 @@ KIND_COLUMNS = TIMED_COLUMNS + ",handoff_at_swap"
 RENDER_COLUMNS = KIND_COLUMNS + ",render_failed"
 HANDOFF_TIMES = ("presenter_return", "swap_return")     # by handoff_at_swap
 NO_SIDE = "a frame was handed over in the microsecond of the stop or the next one"
+HIDDEN = "cut-in is not the first frame of the clip, so two corrections by the app that cancel each other would not show"
 SWAP_COLUMNS = "serial,qpc_ms,presented_serial,valid"
 CPU_OBSERVATIONS = ("unobserved", "bilinear", "amaze", "cache", "ambiguous")
 PRESENTERS = ("none", "cuda_direct", "cuda_retained", "cuda_bridge", "gl_compute", "bilinear", "unknown", "amaze_texture")
@@ -313,7 +320,12 @@ def not_the_stop(end, last, after, counted, cut_in, cut_in_unknown):
     return "the slider stood before the last frame shown at the close" if end < last else None
 
 
-def presentation_window(summary, timing, n, clock, handed, kinds, failed, cut_in, cut_in_unknown, repaid, others, earliest):
+def beside_stop(told, stop):
+    """Whether a hand-over time leaves open on which side of the stop it lies. The two times are rounded on their own."""
+    return stop <= told <= stop + 1
+
+
+def presentation_window(summary, timing, n, clock, handed, kinds, failed, cut_in, cut_in_unknown, repaid, others, earliest, swap_beside_stop):
     """Audit the application's first-present clock separately from GPU swaps.
 
     The app's own paced span and rates start where the first frame was counted and run to the close of the session, after
@@ -322,6 +334,7 @@ def presentation_window(summary, timing, n, clock, handed, kinds, failed, cut_in
     empty for a log that does not say it. failed says of each row whether its render failed, and is None for a log
     that does not say it. cut_in is the first source frame of the cut, from 0, or None for the reason in cut_in_unknown. repaid is the part
     of the app's catch-up made after the first count, or None when the log does not say. others and earliest are those of unknown_travel().
+    swap_beside_stop says that the swap record leaves the side of a hand-over open, whatever its row says.
     A figure the log cannot date is None, never a guess, and every rate that is None has a reason in the report."""
     elapsed = thousandths(summary.get("elapsed_ms", ""))
     first = thousandths(timing.get("first_present_ms", ""))
@@ -351,9 +364,7 @@ def presentation_window(summary, timing, n, clock, handed, kinds, failed, cut_in
         start, stop, _ = clock
         lead, window = handed[0] - start, stop - handed[0]
         require(window > 1, "Play stopped before the first present")
-        # The two times are rounded on their own. Of a hand-over in the microsecond of the stop, or the next one, the log does not
-        # say on which side it was.
-        if any(stop <= t <= stop + 1 for t in handed):
+        if swap_beside_stop or any(beside_stop(t, stop) for t in handed):
             undated.append(NO_SIDE)
         else:
             after = sum(t > stop for t in handed)
@@ -367,7 +378,10 @@ def presentation_window(summary, timing, n, clock, handed, kinds, failed, cut_in
         position = summary.get("current_position")
         to_first = None if repaid is None else catchup - repaid
         travel_unknown = (unknown_travel(summary.get("start_position"), position, int(summary["timeline_delta"]), to_first, others, earliest)
-                          or not_the_stop(number(position), number(summary["last_presented_frame"]), after, counted, cut_in, cut_in_unknown))
+                          or not_the_stop(number(position), number(summary["last_presented_frame"]), after, counted, cut_in, cut_in_unknown)
+                          # to_first is a size. The app moves the slider forward only from before cut-in (advanceDropFrameTick), and a
+                          # later move back by as much hides that. No place is before the first frame of the clip.
+                          or (HIDDEN if cut_in and to_first else None))
         if not travel_unknown:
             timeline = round((moved - to_first) * 1_000_000 / counted, 3)
         if len(set(kinds)) != 1:
@@ -465,6 +479,7 @@ def source_jump_timing(sources, intervals, native_mfps):
 
 
 def swap_trace(events, totals, serials, sources, failed, handed, kinds, compact, clock, native_mfps, floor):
+    """The figures of the swaps, and whether the swap record or the row of a frame leaves the side of its one return open."""
     require(totals.get("window_active") == totals.get("telemetry_enabled") == "1",
             "inactive swap telemetry")
     count = len(events)
@@ -500,6 +515,7 @@ def swap_trace(events, totals, serials, sources, failed, handed, kinds, compact,
     require(totals.get("new_frame_swaps") == str(len(serials) + old), "swap totals disagree")
     require(painted[old:] == serials and painted[0] > 0
             and all(a < b for a, b in zip(painted, painted[1:])), "swap and request serials disagree")
+    open_side = False
     if marks != {None}:
         # The app reads the clock once when its own swap returns, and writes that value in the row and here, each rounded on its own.
         own = {}
@@ -511,6 +527,8 @@ def swap_trace(events, totals, serials, sources, failed, handed, kinds, compact,
             require(not at_swap or swap is not None and abs(told - swap) <= 1,
                     f"the row of request {serial} says its swap returned at {told / 1000:.3f} ms, "
                     f"the swap record says {'none' if swap is None else f'{swap / 1000:.3f}'}")
+            if at_swap and clock is not None:
+                open_side = open_side or swap == clock[1] or beside_stop(told, clock[1])
     if not compact:
         # The summary copies its first and last time from these events. A ring carries no such time to compare.
         for key, event in (("first_swap_utc", events[0]), ("last_swap_utc", events[-1])):
@@ -577,10 +595,12 @@ def swap_trace(events, totals, serials, sources, failed, handed, kinds, compact,
                 "swap events outside Play or stop after summary gate")
         overhead = gate - stop
         # A last frame can still be painted while the app handles the stop. It is no part of the Play window.
-        # Both times are printed from the same clock with the same rounding, so only equal ones leave the order open.
-        ordered = [*frames_returned, all(now != stop for _, now in frames)]
+        # Both times are printed from the same clock with the same rounding, so only equal ones leave the order open. The row of the
+        # frame dates the same return with another rounding, and can leave it open too.
+        ordered = [*frames_returned, not open_side and all(now != stop for _, now in frames)]
         if not ordered[-1]:
-            reasons.append("a new frame is dated in the microsecond of the stop")
+            reasons.append("a new frame is dated in the microsecond of the stop" if any(now == stop for _, now in frames) else
+                           "the row of a new frame dates the return of its swap in the microsecond of the stop or the next one")
         painted = sum(now <= stop for _, now in frames)
         require(painted > 0 and times[0] < stop, "no frame painted before Play stopped")
         play_intervals = intervals[:painted - 1]
@@ -617,7 +637,7 @@ def swap_trace(events, totals, serials, sources, failed, handed, kinds, compact,
                     worst_interval_fps_equivalent=round(1_000_000 / worst, 3) if worst else None,
                     max_between_frames_ms=worst / 1000, before_request=serials[idx],
                     after_request=serials[idx + 1], max_including_stop_ms=gated / 1000,
-                    before_source=sources[idx], after_source=sources[idx + 1]), frames_returned), **extra)
+                    before_source=sources[idx], after_source=sources[idx + 1]), frames_returned), **extra), open_side
 
 
 def check_play_settings(start, summary, first_source, expected):
@@ -854,7 +874,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
         # A frame is counted after its hand-over.
         require(all(t - clock[0] <= counted + 1 for t, counted in zip(handed, times)), "a frame counted before its hand-over")
         tag, trace = next(stream, (None, None))
-    extra = {}
+    extra, swap_beside_stop = {}, False
     if expect_play is not None:
         extra["play_settings"] = check_play_settings(start, summary, sources[0], expect_play)
     if require_swap_trace:
@@ -865,7 +885,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
             tag, trace = next(stream, (None, None))
         extra["trace_source"] = "post_stop_ring" if compact else "verbose"
         require(pipeline == "gpu_texture_no_readback" and tag == "gpu_window_swaps", "missing GPU swap trace")
-        extra["window_swap_trace"] = swap_trace(
+        extra["window_swap_trace"], swap_beside_stop = swap_trace(
             events, trace, serials, sources, failed, handed, kinds, compact, clock, thousandths(summary["native_fps"]), floor)
         tag, trace = next(stream, (None, None))
     require(tag is None, "extra evidence")
@@ -875,7 +895,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
     if positions and "start_position" in summary:
         others["the timing trace"] = positions[0] - number(summary["start_position"])
     extra["presentation_window"] = presentation_window(summary, timing_summary, n, clock, handed, kinds, failed, cut_in, cut_in_unknown,
-                                                       repaid, others, min(displays + positions))
+                                                       repaid, others, min(displays + positions), swap_beside_stop)
     for label in PIPELINES:
         require(counts[label] == number(gpu.get(label + "_frames", ""), n), "pipeline totals disagree")
     if failed is None:

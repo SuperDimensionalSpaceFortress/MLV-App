@@ -11,6 +11,8 @@ It requires the untrimmed curve to match and the grade binding to survive
 Play in this run. Use --require-play-scale for new full-resolution comparisons.
 It includes the measured checks and requires the effective scale at Play.
 Older logs without that field can still describe preparation and the grade.
+The sampling's request and its delivery must name one inputs_sha256. An older log
+names it in the request only; there the order of the events alone joins the two.
 In every mode the log must show that the measured Play went on and ended: its
 playback_smoke.summary, of at least two frames. A log cut off before that is
 refused. That record is also where Play ends for the checks below. A stop that
@@ -85,6 +87,9 @@ def measured_grade(rows, *, require_play_scale=False):
     sampling, sampler, done, initial, _, _, _, toggle, play, toggled, trigger, triggered, _, _ = rows
     for fields, key in ((sampling, "inputs_sha256"), (done, "curve_sha256"), (done, "binding_sha256")):
         require(re.fullmatch("[0-9a-f]{64}", fields.get(key, "")), "missing or invalid grade digest")
+    # The app prints the digest of the sampling's inputs when it asks for the sampling and again when the grade is delivered.
+    require(done.get("inputs_sha256", sampling["inputs_sha256"]) == sampling["inputs_sha256"],
+            "the delivered grade is not of the sampling that was asked for")
     mode = sampler.get("mode")
     fallback = sampler.get("fallback", "")
     require(mode in ("child", "inprocess") and re.fullmatch("[a-z0-9_]+", fallback)
