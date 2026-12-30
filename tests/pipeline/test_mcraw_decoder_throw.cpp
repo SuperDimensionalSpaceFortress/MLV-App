@@ -336,6 +336,39 @@ struct MeasuredRender
     }
 };
 
+std::atomic<bool> g_pictureWithAPatch{ false };
+std::atomic<uint32_t> g_decodesOfTheRender{ 0 };
+
+// While it lives, each cache-free render has a dark picture with one neutral pixel that a white balance can be solved on, and the decodes
+// of frame 1 are counted. The solve reads the frame again, so it is every decode that comes after the one render of that frame.
+struct PictureWithAPatch
+{
+    PictureWithAPatch()
+    {
+        mlvResetRawUint16DecodeCountsForTesting( 1 );
+        g_decodesOfTheRender = 0;
+        g_pictureWithAPatch = true;
+    }
+    ~PictureWithAPatch()
+    {
+        g_pictureWithAPatch = false;
+        mlvResetRawUint16DecodeCountsForTesting( 0 );
+    }
+    PictureWithAPatch( const PictureWithAPatch & ) = delete;
+    PictureWithAPatch &operator=( const PictureWithAPatch & ) = delete;
+    uint32_t decodesOfTheRender() const { return g_decodesOfTheRender.load(); }
+    uint32_t decodesOfTheSolve() const { return mlvRawUint16DecodeCountForTesting( 1 ) - decodesOfTheRender(); }
+
+    static void paint( mlvObject_t *video, int frame, int scale, unsigned char *out )
+    {
+        if( !g_pictureWithAPatch.load() ) return;
+        const int width = getMlvWidth( video ) / scale, height = getMlvHeight( video ) / scale;
+        std::fill( out, out + width * height * 3, static_cast<unsigned char>( 50 ) );
+        std::fill_n( out + ( height / 2 * width + width / 2 ) * 3, 3, static_cast<unsigned char>( 128 ) );
+        if( frame == 1 ) g_decodesOfTheRender = mlvRawUint16DecodeCountForTesting( 1 );
+    }
+};
+
 } // namespace
 
 extern "C" void *__wrap__Znwy( unsigned long long size )
@@ -381,7 +414,12 @@ extern "C" int __wrap_get_area_average_downscale_thumnail_with_processing_cachef
     ++g_cachefreeRenders;
     const int lost = g_frameWithoutMemory.load();
     if( frame != lost && !( lost == kEveryFrameButTheFirst && frame > 0 ) )
-        return __real_get_area_average_downscale_thumnail_with_processing_cachefree( video, frame, scale, cores, processing, settings, out );
+    {
+        const int answer = __real_get_area_average_downscale_thumnail_with_processing_cachefree(
+            video, frame, scale, cores, processing, settings, out );
+        if( answer ) PictureWithAPatch::paint( video, frame, scale, out );
+        return answer;
+    }
     const FailingAllocation fails( 1, nullptr, g_everyDecodeOfIt.load() );
     const int rendered = __real_get_area_average_downscale_thumnail_with_processing_cachefree(
         video, frame, scale, cores, processing, settings, out );
@@ -910,6 +948,58 @@ TEST(McrawDecoderThrow, TheMovingLookStopsAtAFrameThatTheDecoderThrewOn)
     }
 }
 
+// A render that has its picture from a second decode says nothing of the throw in the first one. The sample ends there all the same: the
+// solve of its white balance would read the frame again for a curve that is refused.
+TEST(McrawDecoderThrow, TheMovingLookSolvesNoBalanceAfterAThrow)
+{
+    const PrefetchDecoders none( 0 );
+    McrawClip other( MOTIONCAM_COMPRESSION_TYPE, 128, 64 );
+    ASSERT_EQ( size_t( 128 * 64 ), other.pixels );
+    for( const bool fails : { false, true } )
+    {
+        McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 128, 64, 9 );
+        ASSERT_EQ( size_t( 128 * 64 ), clip.pixels );
+        lookassist::LookAssistDynamicConfig config;
+        config.sampleIntervalSeconds = 0.055;
+        lookassist::LookAssistKeyframeCurve curve;
+        const PictureWithAPatch picture;
+        const ThrowInRender decoder( other, fails ? 2 : kMoreRendersThanAnyAnalysis );   // the anchor is the first, frame 1 the second
+        const bool sampled = ReceiptApplier::sampleDynamicLookAssistCurve( clip.video, clip.processing, 0, 8,
+            lookassist::LookAssistKeyframe{ 0, 140, 5600, 0 }, lookassist::LookAssistWhiteBalanceBounds{}, 8, 1, config, &curve );
+        ASSERT_FALSE( decoder.missed() );
+        ASSERT_EQ( fails, decoder.thrown() );
+        ASSERT_TRUE( picture.decodesOfTheRender() > 0 );
+        ASSERT_EQ( !fails, picture.decodesOfTheSolve() > 0 );   // control: a healthy sample solves on the patch
+        ASSERT_FALSE( fails && ( sampled || !curve.isEmpty() ) );
+    }
+}
+
+// The copy of the receipt that an analysis can fall back on needs memory. A clip without Look Assist has no analysis and needs none, and
+// when the copy cannot be made, the answer of an older analysis does not stay either.
+TEST(McrawDecoderThrow, TheCopyOfTheReceiptIsMadeForAnAnalysisOnlyAndLeavesNoOlderAnswer)
+{
+    McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 128, 64 );
+    ASSERT_EQ( size_t( 128 * 64 ), clip.pixels );
+    for( const bool enabled : { false, true } )
+    {
+        ReceiptSettings receipt;
+        receipt.setLookAssistEnabled( enabled );
+        ReceiptApplier::AnalysisResult decision;
+        decision.measuredAnchor = 42;
+        int answer = Escaped;
+        bool thrown = false;
+        {
+            const FailingAllocation fails( 1 );
+            try { answer = ReceiptApplier::applyHeadlessLookAssist( &receipt, clip.video, clip.processing, 0, false, &decision ) ? Picture : NoPicture; }
+            catch( const std::exception & ) {}
+            thrown = fails.thrown();
+        }
+        ASSERT_EQ( -1, decision.measuredAnchor );
+        ASSERT_EQ( enabled, thrown );
+        ASSERT_EQ( int( enabled ? Escaped : NoPicture ), answer );
+    }
+}
+
 // Two threads share the frames. The one that comes first to its render waits for the other, or it could lose its frame before the other
 // has one. The second waits until the first has lost its own frame, and then it starts no decode: one render for the anchor and one for
 // the first thread.
@@ -988,6 +1078,7 @@ TEST(McrawDecoderThrow, AJpeg2000ExportStopsAtAFrameThatWasNotRead)
     const PrefetchDecoders one( 1 );
     McrawClip held( MOTIONCAM_COMPRESSION_TYPE, 128, 64 );
     ASSERT_EQ( size_t( 128 * 64 ), held.pixels );
+    ASSERT_EQ( 1, mlvRawUint16PrefetchAllowedForTesting( held.video ) );   // MLVAPP_DISABLE_RAW_UINT16_PREFETCH takes the ring out as well
     std::vector<uint16_t> picture( held.pixels );
     for( int i = 0; i < 2; ++i ) ASSERT_EQ( int( Picture ), int( readFrame( getMlvRawFrameUint16, held, &picture ) ) );
     std::fill( picture.begin(), picture.end(), uint16_t( 0 ) );
@@ -1139,6 +1230,8 @@ TEST(McrawDecoderThrow, AThumbnailJobStartsNoRenderAfterAThrow) { SKIP_TEST("the
 TEST(McrawDecoderThrow, AThumbnailWhoseMeterLostASampleIsNotDelivered) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, ACallOfTheWindowFailsWhenItsPictureIsBlackAfterAThrow) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, TheMovingLookStopsAtAFrameThatTheDecoderThrewOn) { SKIP_TEST("the seams are in the Windows build only"); }
+TEST(McrawDecoderThrow, TheMovingLookSolvesNoBalanceAfterAThrow) { SKIP_TEST("the seams are in the Windows build only"); }
+TEST(McrawDecoderThrow, TheCopyOfTheReceiptIsMadeForAnAnalysisOnlyAndLeavesNoOlderAnswer) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, AnotherThreadOfTheMovingLookStartsNoDecodeAfterAThrow) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, AJpeg2000ExportStopsAtAFrameThatWasNotRead) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(LookAssistThrowOwnership, AMeasurementInsideAReadOnlyOneLeavesTheMarkOn) { SKIP_TEST("the seams are in the Windows build only"); }
