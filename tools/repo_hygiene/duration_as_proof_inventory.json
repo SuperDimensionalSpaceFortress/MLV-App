@@ -491,7 +491,7 @@
       "clock": "other",
       "justification": "PlaybackQualityCpuAutoScaleController::recordFrameAndDecide() filters non-positive intervals and pause/seek gaps (longer than 500 ms and than four frame budgets) out of the rolling present-interval window.",
       "lines": [
-        1002
+        1003
       ]
     },
     {
@@ -501,7 +501,7 @@
       "clock": "other",
       "justification": "playbackCpuAutoScaleBudgetMs() takes the frame budget of 24 fps when the clip rate gives no positive finite one; a config value, not a measured duration.",
       "lines": [
-        1112
+        1121
       ]
     },
     {
@@ -1741,7 +1741,7 @@
       "clock": "other",
       "justification": "Pure-function unit test of playbackCpuAutoScaleBudgetMs() over a table of clip rates; verifies the range of a computed budget, not that any stage ran.",
       "lines": [
-        1127
+        1143
       ]
     },
     {
