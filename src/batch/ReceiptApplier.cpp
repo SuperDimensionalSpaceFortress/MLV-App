@@ -1232,14 +1232,15 @@ int ReceiptApplier::lookAssistRecoveryIso(mlvObject_t *mlvObject)
     return mlvObject->llrawproc->diso2;
 }
 
-// Resolve the as-shot sentinel before capture as well as restoration. A
-// first batch solve on a manual Dual ISO clip has no setSliders() pass.
+// Resolve the as-shot sentinel before capture as well as restoration, for every
+// clip. A first batch solve has no setSliders() pass that resolved it before.
 void ReceiptApplier::resolveLookAssistBaselineWhiteBalance(ReceiptSettings *receipt, mlvObject_t *clip)
 {
     if( !receipt || !clip ) return;
     if( !receipt->lookAssistBaselineValid() )
     {
-        if( receipt->temperature() == -1 && useManualDualIsoAnchor( clip ) )
+        // Temperature and tint are the camera's together: with -1 the receipt's tint has no balance to belong to.
+        if( receipt->temperature() == -1 )
         {
             int temperature = 6000, tint = 0;
             asShotWhiteBalanceControls( clip, &temperature, &tint );
@@ -1700,7 +1701,29 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     const int entryReceiptRawBlack = receipt->rawBlack();
     const int entryReceiptRawWhite = receipt->rawWhite();
 
+    // Temperature -1 on a first solve: the camera's balance goes into the processing object too, before the first analysis
+    // picture is rendered, because the viewer solves from there. A manual Dual ISO clip keeps its pictures at the opened
+    // balance, and 6000 K / 0 is not pushed: that is the opened balance already.
+    const int entryReceiptTemperature = receipt->temperature();
+    const int entryReceiptTint = receipt->tint();
+    const bool cameraBalance = !receipt->lookAssistBaselineValid() && entryReceiptTemperature == -1
+                            && !useManualDualIsoAnchor( mlvObject );
     resolveLookAssistBaselineWhiteBalance( receipt, mlvObject );
+    const double liveKelvinOnEntry = processingGetWhiteBalanceKelvin( processingObject );
+    const double liveTintOnEntry = processingGetWhiteBalanceTint( processingObject );
+    const bool cameraBalancePushed = cameraBalance && ( receipt->temperature() != 6000 || receipt->tint() != 0 );
+    if( cameraBalancePushed )
+        processingSetWhiteBalance( processingObject, receipt->temperature(), receipt->tint() / 10.0 );
+    // For the exits below that skip the analysis. The stored tint is set first, so the setter keeps it to the last bit.
+    const auto giveBackEntryBalance = [&]()
+    {
+        if( !cameraBalance ) return;
+        receipt->setTemperature( entryReceiptTemperature );
+        receipt->setTint( entryReceiptTint );
+        if( !cameraBalancePushed ) return;
+        processingObject->wb_tint = liveTintOnEntry;
+        processingSetWhiteBalance( processingObject, liveKelvinOnEntry, liveTintOnEntry );
+    };
     if( receipt->lookAssistBaselineValid() )
         restoreHeadlessLookAssistBaseline( receipt );
     else
@@ -1732,6 +1755,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             .arg( raw_w )
             .arg( raw_h ) );
         restoreHeadlessRawLevels( levelsBeforeAutoFix, receipt, mlvObject, processingObject );
+        giveBackEntryBalance();
         return false;
     }
 
@@ -1752,6 +1776,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             .arg( width )
             .arg( height ) );
         restoreHeadlessRawLevels( levelsBeforeAutoFix, receipt, mlvObject, processingObject );
+        giveBackEntryBalance();
         return false;
     }
 
@@ -1777,6 +1802,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             .arg( width )
             .arg( height ) );
         restoreHeadlessRawLevels( levelsBeforeAutoFix, receipt, mlvObject, processingObject );
+        giveBackEntryBalance();
         return false;
     }
 

@@ -156,12 +156,15 @@ public:
     static bool applyLookAssistGradeToProcessing(ReceiptSettings *receipt,
                                                  processingObject_t *processingObject);
 
+    /* Replaces temperature -1 ("the camera's balance") in what a solve starts from, for every clip: in the receipt when no
+     * Look Assist baseline is valid, otherwise in the baseline. An explicit temperature keeps its value and its tint. */
+    static void resolveLookAssistBaselineWhiteBalance(ReceiptSettings *receipt, mlvObject_t *clip);
     /* The clip's recorded (as-shot) white balance as the app's temperature / tint controls
      * (tint in receipt units), decoded by WBAL.wb_mode: kelvin only in WB_KELVIN, the wbgain_* neutral
      * only in WB_CUSTOM (DNG sequences), presets mapped to their kelvin, default 6000 K. The ONE
      * decoder: MainWindow::setWhiteBalanceFromMlv calls it, and Look Assist (GUI and headless) uses it
-     * as the fallback prior when no neutral patch can be trusted. */
-    static void resolveLookAssistBaselineWhiteBalance(ReceiptSettings *receipt, mlvObject_t *clip);
+     * as the balance a batch solve starts from (temperature -1) and as the fallback prior when no neutral
+     * patch can be trusted. */
     static bool asShotWhiteBalanceControls(mlvObject_t *mlvObject,
                                            int *temperature,
                                            int *tint);
