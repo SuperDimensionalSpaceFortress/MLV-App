@@ -628,7 +628,7 @@ def python_setup_problems(workflow_text: str) -> list[str]:
             split = HOSTED_PYTHON_STEP + "\n" + SELF_HOSTED_PYTHON_STEP
             if (uses, portable, block.count(split)) != (1, 1, 1):
                 problems.append(f"{job}: can run on our own runner and does not carry the split Python setup once")
-            elif re.search(r"\bpython(?:\.exe)? ", block[: block.index(split)]):
+            elif re.search(r"(?i)(?<![\w.-])py(?:thon)?3?(?:\.exe)?['\"]? +\S", block[block.index("\n    steps:\n") : block.index(split)]):
                 problems.append(f"{job}: calls python before the setup")
         elif portable or uses != block.count("      - name: Set up Python\n" + SETUP_PYTHON_BODY):
             problems.append(f"{job}: a hosted job does not carry the plain Python setup")
@@ -655,7 +655,10 @@ class PythonSetupStepTests(unittest.TestCase):
                 ("no hosted step", HOSTED_PYTHON_STEP + "\n", ""),
                 ("no self-hosted step", SELF_HOSTED_PYTHON_STEP, ""),
                 ("self-hosted step never runs", "if: runner.environment == 'self-hosted'\n", "if: false\n"),
-                ("python before the setup", HOSTED_PYTHON_STEP, "      - run: python -V\n\n" + HOSTED_PYTHON_STEP),
+                *(
+                    (f"before the setup: {call}", HOSTED_PYTHON_STEP, f"      - run: {call}\n\n" + HOSTED_PYTHON_STEP)
+                    for call in ("python -V", "PYTHON.EXE -V", "py -3 -V", "\"& 'python.exe' -V\"")
+                ),
             ):
                 with self.subTest(job=job, mutant=label):
                     at = self.workflow.index(old, start)
@@ -714,7 +717,7 @@ class PortableToolScriptTests(unittest.TestCase):
                   "sha256": hashlib.sha256(archive.read_bytes()).hexdigest() if sha256 is None else sha256}
         (self.tools / "portable-tools.json").write_text(json.dumps({"python": pinned}), encoding="utf-8")
         (self.root / "repo" / ".python-version").write_text((wanted or pinned["version"]) + "\n", encoding="utf-8")
-        env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("PYTHON", "PIP_"))}
         env |= {"RUNNER_TEMP": str(self.runner_temp), "GITHUB_PATH": str(self.root / "path"), "GITHUB_ENV": str(self.root / "env"), **environ}
         return subprocess.run(
             ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(self.tools / "install-portable-tool.ps1"), "-Tool", "python"],
@@ -732,7 +735,9 @@ class PortableToolScriptTests(unittest.TestCase):
             ("no pip", "PORTABLE_PYTHON_PIP", {}),
             ("nothing at the address", "PORTABLE_TOOL_DOWNLOAD", {"url": (self.root / "absent.zip").as_uri()}),
             ("no RUNNER_TEMP", "PORTABLE_TOOL_ENV", {"RUNNER_TEMP": ""}),
-            ("PYTHONHOME of the machine", "PORTABLE_PYTHON_FOLDER", {"PYTHONHOME": sys.base_prefix}),
+            ("a list where the hash belongs", "PORTABLE_TOOL_PIN", {"sha256": []}),
+            ("a folder that PATH would split", "PORTABLE_TOOL_ENV", {"RUNNER_TEMP": str(self.root / "a;b")}),
+            ("RUNNER_TEMP is a file", "PORTABLE_TOOL_ERROR", {"RUNNER_TEMP": str(archive)}),
         ):
             with self.subTest(case=label):
                 done = self.run_script(archive, **options)
@@ -751,8 +756,8 @@ class PortableToolScriptTests(unittest.TestCase):
         self.assertTrue(Path(scripts).is_dir())
         self.assertEqual(Path(folder).parents[1], self.runner_temp)
         self.assertNotEqual(Path(folder), left_behind)
-        self.assertEqual((self.root / "env").read_text(encoding="utf-8"), "PYTHONNOUSERSITE=1\n")
-        py = str(Path(folder) / "py.exe")
+        self.assertEqual((self.root / "env").read_text(encoding="utf-8"), "PYTHONNOUSERSITE=1\nPIP_CONFIG_FILE=nul\n")
+        py =str(Path(folder) / "py.exe")
         program = "import sys; print(sys.prefix, sys.argv[1:], sys.stdin.read()); sys.exit(7)"
         arguments = ["a b", 'q"x', "tail\\"]
         for selector in ([], ["-3"], [f"-3.{sys.version_info.minor}"]):
@@ -762,6 +767,26 @@ class PortableToolScriptTests(unittest.TestCase):
         for selector in ("-2", "-3.1", "-V:3.1", "--list"):
             with self.subTest(selector=selector):
                 self.assertEqual(subprocess.run([py, selector, "-c", "pass"], capture_output=True, timeout=60).returncode, 103)
+
+    def test_python_and_pip_settings_of_the_machine_stop_at_this_step(self) -> None:
+        archive = self.make_archive(pip=True)
+        for name, value in (("PIP_USER", "1"), ("PYTHONIOENCODING", "utf-16-le"), ("PYTHONHOME", sys.base_prefix), ("PIP_CONFIG_FILE", "machine.ini")):
+            with self.subTest(variable=name):
+                (self.root / "env").unlink(missing_ok=True)
+                done = self.run_script(archive, **{name: value})
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                # Later steps get it empty, which Python and pip read as not set.
+                self.assertEqual((self.root / "env").read_text(encoding="utf-8"), f"{name}=\nPYTHONNOUSERSITE=1\nPIP_CONFIG_FILE=nul\n")
+
+    def test_the_tool_is_published_whole_or_not_at_all(self) -> None:
+        archive = self.make_archive(pip=True)
+        for blocked, other in (("GITHUB_PATH", "env"), ("GITHUB_ENV", "path")):
+            with self.subTest(cannot_be_written=blocked):
+                done = self.run_script(archive, **{blocked: str(self.runner_temp)})
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertIn("PORTABLE_TOOL_ERROR:", re.sub(r"\x1b\[[0-9;]*m", "", done.stderr))
+                left = self.root / other
+                self.assertEqual(left.read_bytes() if left.exists() else b"", b"")
 
 
 class PortableToolPinTests(unittest.TestCase):

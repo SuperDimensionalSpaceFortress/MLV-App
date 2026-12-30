@@ -17,12 +17,15 @@ param([Parameter(Mandatory)][ValidateSet('python', 'mingw')][string]$Tool)
 $ErrorActionPreference = 'Stop'
 # Exit codes are read below, so that a failure carries its own name.
 $PSNativeCommandUseErrorActionPreference = $false
+# An error nobody foresaw gets a name too.
+trap { if ("$_" -clike 'PORTABLE_*') { break }; throw "PORTABLE_TOOL_ERROR: $_" }
 
 foreach ($name in 'RUNNER_TEMP', 'GITHUB_PATH', 'GITHUB_ENV') {
     if (-not [Environment]::GetEnvironmentVariable($name)) { throw "PORTABLE_TOOL_ENV: $name is not set" }
 }
+if ($env:RUNNER_TEMP.Contains(';')) { throw "PORTABLE_TOOL_ENV: PATH would split RUNNER_TEMP at its semicolon: $env:RUNNER_TEMP" }
 $pin = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'portable-tools.json') -Raw | ConvertFrom-Json).$Tool
-if ($pin.sha256 -cnotmatch '^[0-9a-f]{64}\z') { throw "PORTABLE_TOOL_PIN: portable-tools.json holds no SHA-256 for $Tool" }
+if ("$($pin.sha256)" -cnotmatch '^[0-9a-f]{64}\z') { throw "PORTABLE_TOOL_PIN: portable-tools.json holds no SHA-256 for $Tool" }
 if ($Tool -eq 'python') {
     $wanted = (Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\..\.python-version') -Raw).Trim()
     if ($pin.version -cne $wanted) { throw "PORTABLE_TOOL_PIN: .python-version names $wanted, portable-tools.json pins $($pin.version)" }
@@ -40,6 +43,7 @@ if ($actual -cne $pin.sha256) { throw "PORTABLE_TOOL_HASH: $($pin.url) has SHA-2
 & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $folder
 if ($LASTEXITCODE -ne 0) { throw "PORTABLE_TOOL_UNPACK: tar ended with code $LASTEXITCODE" }
 $root = Join-Path $folder $pin.folder
+$settings = @()
 
 if ($Tool -eq 'mingw') {
     $bin = Join-Path $root 'bin'
@@ -47,13 +51,16 @@ if ($Tool -eq 'mingw') {
     if ($LASTEXITCODE -ne 0 -or $found -cne $pin.version) { throw "PORTABLE_MINGW_VERSION: gcc reports '$found', not $($pin.version)" }
     $paths = @($bin)
 } else {
-    # The user site of the service account outlives a job and stands before site-packages, so it is off here and in every later step.
+    # Python and pip settings of the machine or the account (PYTHONHOME, PIP_USER, pip.ini) end here, for this step and
+    # every later one: an empty variable counts as not set. The user site is off because it outlives a job.
+    $inherited = @(Get-ChildItem Env: | Where-Object { $_.Value -and $_.Name -match '^(PYTHON|PIP_)' } | ForEach-Object Name)
+    foreach ($name in $inherited) { Remove-Item -LiteralPath "Env:$name" }
     $env:PYTHONNOUSERSITE = '1'
+    $env:PIP_CONFIG_FILE = 'nul'
+    $settings = @($inherited | ForEach-Object { "$_=" }) + 'PYTHONNOUSERSITE=1' + 'PIP_CONFIG_FILE=nul'
     $python = Join-Path $root 'python.exe'
-    $found = @(& $python -c "import sys; print('.'.join(map(str, sys.version_info[:3])), sys.maxsize > 2**32); print(sys.prefix)")
-    if ($LASTEXITCODE -ne 0 -or $found[0] -cne "$($pin.version) True") { throw "PORTABLE_PYTHON_VERSION: python.exe reports '$($found[0])', not 64-bit $($pin.version)" }
-    # A PYTHONHOME of the machine would point this python.exe at another folder's library.
-    if ($found[1] -ine $root) { throw "PORTABLE_PYTHON_FOLDER: python.exe runs from $($found[1]), not from $root" }
+    $found = [string](& $python -c "import sys; print('.'.join(map(str, sys.version_info[:3])), sys.maxsize > 2**32)")
+    if ($LASTEXITCODE -ne 0 -or $found -cne "$($pin.version) True") { throw "PORTABLE_PYTHON_VERSION: python.exe reports '$found', not 64-bit $($pin.version)" }
     $pip = [string](& $python -m pip --version)
     if ($LASTEXITCODE -ne 0 -or -not $pip.Contains(" from $root\", [StringComparison]::OrdinalIgnoreCase)) { throw "PORTABLE_PYTHON_PIP: this Python has no pip of its own: '$pip'" }
     # The archive holds no py.exe, and hosted runners have one.
@@ -65,8 +72,11 @@ if ($Tool -eq 'mingw') {
     $null = New-Item -ItemType Directory -Path $scripts -Force
     # The runner puts the last line first.
     $paths = @($scripts, $root)
-    [IO.File]::AppendAllText($env:GITHUB_ENV, "PYTHONNOUSERSITE=1`n")
     Write-Output $pip
 }
-[IO.File]::AppendAllText($env:GITHUB_PATH, (($paths -join "`n") + "`n"))
+# Both files are open before either is written, so that a tool is published whole or not at all.
+$files = foreach ($file in $env:GITHUB_PATH, $env:GITHUB_ENV) { [IO.StreamWriter]::new([IO.File]::Open($file, 'Append', 'Write', 'Read')) }
+$files[0].Write((@($paths) + '') -join "`n")
+$files[1].Write((@($settings) + '') -join "`n")
+$files.Dispose()
 Write-Output "PORTABLE_TOOL_READY tool=$Tool version=$($pin.version) folder=$root"
