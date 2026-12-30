@@ -44,6 +44,7 @@
 
 #include <QObject>
 #include <QCoreApplication>
+#include <QDate>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
@@ -56,6 +57,7 @@
 #include <QTimer>
 #include <QUrl>
 #include <functional>
+#include <utility>
 
 class DownloadManager : public QObject
 {
@@ -72,8 +74,15 @@ class DownloadManager : public QObject
     // later request finishing successfully must not flip the aggregate
     // result back to success.
     bool m_operationFailed;
+    // Every request of the operation has ended and its result is still to be sent: see downloadsFinished. This is the
+    // number of the queued call that sends it, or 0 when no result waits.
+    quint64 m_waitingResult = 0;
+    quint64 m_lastResult = 0;
+    void sendResultOnNextTurn();
     const bool m_keepInMemory;
     QByteArray m_body;
+    QDate m_bodyDay;
+    std::function<QDate()> m_today = []() { return QDate::currentDate(); };
     std::function<qint64()> m_now;
     std::function<void(int, std::function<void()>)> m_later;
     // For each running request that is kept in memory: when it last gave a
@@ -100,11 +109,18 @@ public:
     // For tests: the clock (in milliseconds) and the timer of the 30 s limit.
     // An empty one is refused.
     void setIdleClock(std::function<qint64()> now, Later later);
+    // For tests: the clock that bodyDay() is taken from. An empty one is refused.
+    void setToday(std::function<QDate()> today) { if (today) m_today = std::move(today); }
     void doDownload(const QUrl &url);
     QByteArray body() const { return m_body; }
+    // The day on which the request that body() is from ended, however long the result waits after that.
+    QDate bodyDay() const { return m_bodyDay; }
     QString saveFileName(const QUrl &url);
     bool saveToDisk(const QString &filename, QIODevice *data);
+    // True once the operation's result has been sent, or when there is none.
     bool isDownloadReady();
+    // All requests have ended and downloadsFinished(downloadSuccess()) is still to be sent.
+    bool resultWaits() const { return m_waitingResult != 0; }
     bool downloadSuccess();
     // Aborts all currently-tracked requests for the active operation. Active
     // replies are snapshotted and removed from tracking BEFORE abort() is
@@ -113,7 +129,8 @@ public:
     // ignores replies no longer present in the tracking list, so this
     // ordering prevents a reentrant abort-triggered finish from being
     // double-processed. Marks the operation failed and emits
-    // downloadsFinished(false) exactly once.
+    // downloadsFinished(false) exactly once, also when all requests had ended
+    // and only the result was still to be sent.
     void abortDownloads();
 
 signals:
@@ -122,6 +139,12 @@ signals:
     // tracked requests for that operation have finished, whether by success,
     // failure, or abort. `success` is false if ANY request in the operation
     // failed or was aborted.
+    // STARTUP-UPDATE-CHECK-CRASH-1: except from abortDownloads(), it comes on a
+    // fresh turn of the event loop and never inside
+    // QNetworkAccessManager::finished. Qt reads the reply once more after that
+    // signal, and a receiver may run an event loop of its own or delete this
+    // object, which can delete the reply. A request made before the result is
+    // sent joins the operation.
     void downloadsFinished(bool success);
 
 public slots:
