@@ -1175,6 +1175,20 @@ TEST( LookAssistNeutralSurfaceWb, TwoLightsInAClipWithSkinStayRefused )
     }
 }
 
+// A blue window that skin hides: whole, its tiles are as warm as the half-skin tiles whole. Without the skin the clip shows one
+// light, but far outside the Kelvin limits, and no wall tile says so.
+TEST( LookAssistNeutralSurfaceWb, BlueLightBehindSkinStaysRefused )
+{
+    std::vector<float> buf = makeFrame( kOrangeCourt );
+    fillSkinTiles( buf, 0, 20, 49, { 0.22f, 0.28f, 0.32f }, kCandleSkin );
+    fillSkinTiles( buf, 20, 14, 50, { 0.47f, 0.50f, 0.54f }, kCandleSkin );
+    const NeutralWbResult own = solve( buf );
+    ASSERT_EQ( 0, own.qualifyingTiles );
+    assertAnchorLeavesAlone( own, gymAnchor() );
+    ASSERT_EQ( std::string( "low-neutral-coverage-creative-light" ), std::string( own.reason() ) );
+    ASSERT_TRUE( own.estimatedKelvin > NeutralWbConfig().maxEstimatedKelvin );
+}
+
 // The class of the defect: one wall colour, every skin share from 0 to 50 pixels per tile, and a number of half-skin tiles.
 // Enough wall for a lock: the half-skin tiles change nothing. Too little: mixed light only when the tiles also disagree with the
 // skin in every one of them, which is the older rule and leaves the clip as it is.
