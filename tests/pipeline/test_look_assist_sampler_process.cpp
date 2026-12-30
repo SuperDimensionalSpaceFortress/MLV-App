@@ -1862,6 +1862,65 @@ TEST(LookAssistSamplerProcess, AnExportTakesAWriteAfterTheIdentityCheckAsAnother
     ASSERT_EQ(unchanged.lookAssistKeyframes().toStdString(), late.lookAssistKeyframes().toStdString());
 }
 
+// Adversary A1 on b718561c: the user saves the session, exports the receipt or queues a batch job while the curve is pending. A file holds
+// keys only, so the copy that is written gets them first, with the edits made since. The receipt of the clip keeps its pending curve for
+// the sampler that is at work on it.
+TEST(LookAssistSamplerProcess, AFileOfAReceiptHoldsTheKeysOfItsPendingCurve)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const QTemporaryDir dir;
+    const QString path = manualLensClip(dir, tinyClip());
+    ASSERT_FALSE(path.isEmpty());
+    const int last = lastFrameOf(path);
+    ASSERT_TRUE(last >= 1);
+    const Solve whole(path, ungraded(last), CurveSampling::Inline);
+    const Solve deferred(path, ungraded(last), CurveSampling::Deferred);
+    ASSERT_TRUE(whole.ok && deferred.ok && deferred.decision.curveDeferred);
+    LookAssistKeyframeCurve there;
+    ASSERT_TRUE(LookAssistKeyframeCurve::parse(whole.grade.lookAssistKeyframes(), &there) && !there.isEmpty());
+
+    ReceiptSettings row = deferred.grade;
+    row.setPendingLookCurve({std::make_shared<const LookAssistCurveInputs>(deferred.inputs()), {}});
+    LookAssistManualEdits edits;
+    const int toTheEnd = kLookAssistExposureMax - row.exposure();   // the slider goes to its end and back
+    for (const int step : {toTheEnd, -toTheEnd})
+    {
+        row.stepPendingLookCurve(step, 0, 0);
+        edits.step(step, 0, 0);
+    }
+    ReceiptSettings file = row;
+    ASSERT_TRUE(Sampler::finishForFile(file, path));
+    ASSERT_FALSE(file.lookAssistKeyframes().isEmpty());
+    ASSERT_EQ(edits.applied(there).serialize().toStdString(), file.lookAssistKeyframes().toStdString());
+    ASSERT_TRUE(row.lookAssistKeyframes().isEmpty() && row.pendingLookCurve().inputs != nullptr);
+
+    // Nothing is owed, or the look is off: the copy is complete as it is, and no clip is opened for it.
+    const QString gone = path + QStringLiteral(".gone");
+    ReceiptSettings settled = file;
+    ASSERT_TRUE(Sampler::finishForFile(settled, gone));
+    ASSERT_EQ(file.lookAssistKeyframes().toStdString(), settled.lookAssistKeyframes().toStdString());
+    for (const bool look : {false, true})
+    {
+        ReceiptSettings off = row;
+        off.setLookAssistEnabled(look);
+        off.setLookAssistDynamic(!look);
+        ASSERT_TRUE(Sampler::finishForFile(off, gone));
+        ASSERT_TRUE(off.lookAssistKeyframes().isEmpty());
+    }
+
+    // A curve that cannot be measured any more is reported, also when another clip took the name.
+    const QTemporaryDir otherDir;
+    const QString other = manualLensClip(otherDir, tinyClip(), [](int, int) { return 0.7; });
+    ASSERT_FALSE(other.isEmpty());
+    for (const QString &clip : {gone, other})
+    {
+        ReceiptSettings lost = row;
+        ASSERT_FALSE(Sampler::finishForFile(lost, clip));
+        ASSERT_TRUE(lost.lookAssistKeyframes().isEmpty());
+        ASSERT_EQ(row.exposure(), lost.exposure());
+    }
+}
+
 // Adversary A3 on 4c5c87b9: the system gives no thread for the worker. The request is then answered as any other sample that failed, and
 // nobody waits for it. The export waits in steps of a second for as long as the worker is at it, so the limits here go past that second.
 TEST(LookAssistSamplerProcess, AWorkerThatDoesNotStartLeavesNothingToWaitFor)

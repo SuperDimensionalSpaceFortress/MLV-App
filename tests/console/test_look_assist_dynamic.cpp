@@ -1423,6 +1423,32 @@ TEST(LookAssistDynamic, TheWindowKeepsThePendingCurveOnItsReceipt)
         "if( lostCurve ) { m_lastLookAssistWbBounds = lostCurve->wbBounds; m_exportQueue.first()->setExportSnapshot( false ); }",
         "&& !m_exportQueue.first()->isExportSnapshot()",
         "ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,"}));
+    // Every file that the user writes gets the keys of a pending curve (adversary A1 on b718561c). They are measured on a copy, and before
+    // the old file is opened: that empties it, and the measurement can take a while.
+    ASSERT_TRUE(inOrder(body("void MainWindow::saveSession(QString fileName)", "void MainWindow::resetReceiptWithDefault("), {
+        "setReceipt( ACTIVE_RECEIPT );",
+        "rows.push_back( *GET_RECEIPT(i) ); if( !finishCurveForFile( rows.back(), GET_CLIP(i)->getPath() ) )",
+        "file.open(QIODevice::WriteOnly);",
+        "look_assist_lifecycle::sessionReceipt( rows[size_t(i)], rawlevels::levelsOwnership( GET_RECEIPT(i) ) );",
+        "file.close();",
+        "warnOfCurvesNotInFile( unmeasured );"}));
+    ASSERT_TRUE(inOrder(body("void MainWindow::on_actionExportReceipt_triggered()", "void MainWindow::readXmlElementsFromFile("), {
+        "setReceipt( ACTIVE_RECEIPT );",
+        "ReceiptSettings saved = *GET_RECEIPT( clipToExport );",
+        "finishCurveForFile( saved, GET_CLIP( clipToExport )->getPath() )",
+        "file.open(QIODevice::WriteOnly);",
+        "writeXmlElementsToFile( &xmlWriter, &saved );",
+        "file.close();",
+        "warnOfCurvesNotInFile("}));
+    // The batch solves a receipt without keys again, which undoes the edits. So there is no job without them.
+    ASSERT_TRUE(inOrder(body("void MainWindow::batchQueueAddClips(", "bool MainWindow::writeReceiptFile("), {
+        "setReceipt( ACTIVE_RECEIPT );",
+        "ReceiptSettings queued = *receipt; if( !finishCurveForFile( queued, path ) ) { problems <<",
+        "if( !writeReceiptFile( clip.receiptPath, &queued ) )",
+        "m_pBatchManager->addJob( job, frames,"}));
+    ASSERT_TRUE(inOrder(body("bool MainWindow::finishCurveForFile(", "void MainWindow::warnOfCurvesNotInFile("), {
+        "if( !copy.pendingLookCurve().inputs || export_receipt::isLookAssistDisabledByEnv() ) return true;",
+        "DynamicLookAssistSampler::finishForFile( copy, clipPath );"}));
     // The inputs name the files as they were before the solve decoded a frame of them (adversary A2 on 4c5c87b9). A write during the
     // solve then makes them another file for whoever samples that curve.
     ASSERT_EQ(1, src.count(QStringLiteral("DynamicLookAssistSampler::sourceId(")));

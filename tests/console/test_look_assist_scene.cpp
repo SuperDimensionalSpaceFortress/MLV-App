@@ -8699,7 +8699,7 @@ TEST(LookAssistScene, ASessionSavedDuringARegradeOpensAsNotGradedYet)
     ASSERT_TRUE( from > 0 && to > from );
     const QString save = src.mid( from, to - from );
     ASSERT_TRUE( save.contains( QStringLiteral(
-        "ReceiptSettings saved = look_assist_lifecycle::sessionReceipt( *GET_RECEIPT(i), rawlevels::levelsOwnership( GET_RECEIPT(i) ) ); "
+        "ReceiptSettings saved = look_assist_lifecycle::sessionReceipt( rows[size_t(i)], rawlevels::levelsOwnership( GET_RECEIPT(i) ) ); "
         "writeXmlElementsToFile( &xmlWriter, &saved );") ) );
     ASSERT_EQ( 1, src.count( QStringLiteral("look_assist_lifecycle::sessionReceipt(") ) );
     ASSERT_EQ( 1, src.count( QStringLiteral("setLookAssistRegradePending(") ) );
