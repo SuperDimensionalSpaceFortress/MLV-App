@@ -268,7 +268,8 @@ TEST(DualIsoPhaseModel, TheOtherSourceTakesTrustAwayAndNeverGivesAny)
     ASSERT_EQ(0, dualiso_phase_model_predict(&open, kFull, 35));
 }
 
-// The exact oracle: a pair that is in the set changes nothing, a new one pushes the oldest out; every step tried on all.
+// The exact oracle: a pair counts once, at its first measurement, also when it is measured again after it has left the newest
+// 16 pairs. Those 16 decide; every step tried on all.
 // Random votes of one source in random order, with repeats, contradictions and frame numbers near the wrap.
 TEST(DualIsoPhaseModel, TheAnswerIsAFunctionOfTheSetAndNotOfItsOrder)
 {
@@ -292,10 +293,9 @@ TEST(DualIsoPhaseModel, TheAnswerIsAFunctionOfTheSetAndNotOfItsOrder)
         for (const auto & v : votes)
         {
             voteNow(&model, kFull, v.first, v.second);
-            if (std::find(set.begin(), set.end(), v) != set.end()) continue;
-            set.push_back(v);
-            if (set.size() > 16) set.erase(set.begin());
+            if (std::find(set.begin(), set.end(), v) == set.end()) set.push_back(v);
         }
+        if (set.size() > 16) set.erase(set.begin(), set.end() - 16);  // at most 40 pairs: the model still keeps them all
         const uint32_t asked = base + next(60);
         int allowed = 0;
         if (set.size() >= 8)
