@@ -32597,16 +32597,19 @@ bool MainWindow::cpuAutoScaleControllerOwnsScale( void ) const
         m_playbackQualityMode == static_cast<int>( PlaybackQualityMode::Auto )
         && playback_auto_fast_path_diag_mode()
                != PlaybackAutoFastPathDiagnosticMode::Normal;
-    /* Read before the loss and the suppression: a loss that a worker reports in between is
-     * then seen here, and not only at the next frame. */
+    /* The loss is read last. A fault sets it before the suppression, so a fault that a worker
+     * reports while the others are read is seen here, and not only at the next frame. */
     const bool backendUsable = cudaPlaybackReconBackendUsable();
+    const bool reconRequested = playback_recon_requested_by_environment();
+    const bool cudaSuppressed = llrpGpuCudaSuppressed() != 0;
+    const bool deviceLost = GpuDeviceLossBreaker::sessionLost();
     return playbackCpuAutoScaleControllerOwnsScale(
         true,
         playbackCudaReconUsableForScaleOwner( backendUsable,
                                               m_cudaReconSeenInThisPlay,
-                                              llrpGpuCudaSuppressed() != 0,
-                                              GpuDeviceLossBreaker::sessionLost() ),
-        playback_recon_requested_by_environment(),
+                                              cudaSuppressed,
+                                              deviceLost ),
+        reconRequested,
         m_cudaReconSeenInThisPlay,
         playbackQualityModeFromInt( m_playbackQualityMode ),
         envScaleOverride,

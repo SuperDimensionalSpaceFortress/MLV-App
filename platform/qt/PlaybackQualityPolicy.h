@@ -998,15 +998,20 @@ struct PlaybackQualityCpuAutoScaleController
             m_workWindow.pop_front();
         }
         /* A gap longer than 500 ms and than four frames is a pause, not a late frame.
-         * Only a clip below 8 fps has four frames longer than 500 ms. */
+         * Only a clip below 8 fps has four frames longer than 500 ms. A pause and an
+         * unknown interval take a place as 0, so an old cadence leaves the window. */
         if ( presentIntervalMs > 0.0
           && ( presentIntervalMs <= 500.0 || presentIntervalMs <= budgetMs * 4.0 ) )
         {
             m_presentWindow.push_back( presentIntervalMs );
-            if ( m_presentWindow.size() > kUpgradeWindow )
-            {
-                m_presentWindow.pop_front();
-            }
+        }
+        else
+        {
+            m_presentWindow.push_back( 0.0 );
+        }
+        if ( m_presentWindow.size() > kUpgradeWindow )
+        {
+            m_presentWindow.pop_front();
         }
 
         const size_t workCount = m_workWindow.size();
@@ -1079,17 +1084,21 @@ struct PlaybackQualityCpuAutoScaleController
     int minAllowedScale() const { return m_minAllowedScale; }
 
 private:
-    /* Mean of the last kDowngradeWindow present intervals, 0 when there are fewer. */
+    /* Mean of the last kDowngradeWindow known intervals of the window, 0 when there are fewer. */
     double recentPresentIntervalMs() const
     {
-        const size_t count = m_presentWindow.size();
-        if ( count < kDowngradeWindow ) return 0.0;
         double sum = 0.0;
-        for ( size_t i = count - kDowngradeWindow; i < count; ++i )
+        size_t count = 0;
+        for ( size_t i = m_presentWindow.size(); i > 0 && count < kDowngradeWindow; --i )
         {
-            sum += m_presentWindow[i];
+            const double interval = m_presentWindow[i - 1];
+            if ( interval > 0.0 )
+            {
+                sum += interval;
+                ++count;
+            }
         }
-        return sum / static_cast<double>( kDowngradeWindow );
+        return count < kDowngradeWindow ? 0.0 : sum / static_cast<double>( kDowngradeWindow );
     }
 
     std::deque<double> m_workWindow;

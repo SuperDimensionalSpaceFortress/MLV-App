@@ -1071,6 +1071,21 @@ TEST(PlaybackQualityCpuAutoScaleRecovery, UnknownCadenceDoesNotBlockAnUpgrade)
     ASSERT_EQ( 28, gaps.samplesUntil( 1, CpuSample{ 5.0, 501.0 }, 100 ) );
 }
 
+/* r7, adversary 9f20a668 A4: the frames came late, and then their interval is not known any
+ * more. The late ones hold an upgrade back only while ten of them are among the last 24
+ * samples, whether the new samples are pauses or have no interval. */
+TEST(PlaybackQualityCpuAutoScaleRecovery, AnOldCadenceLeavesTheWindow)
+{
+    for ( const double unknown : { 0.0, 501.0 } )
+    for ( int late = 0; late <= 60; ++late )
+    {
+        CpuScaleRun run( 8 );
+        run.feed( CpuSample{ 5.0, 60.0 }, 4 + late );
+        ASSERT_EQ( 8, run.scale );
+        ASSERT_EQ( std::max( 24 - late, 15 ), run.samplesUntil( 4, CpuSample{ 5.0, unknown }, 200 ) );
+    }
+}
+
 /* One overload doubles the wait once, however many scales it steps through: only
  * the first of its steps leaves the scale of the latest upgrade. */
 TEST(PlaybackQualityCpuAutoScaleRecovery, OneOverloadOfTwoStepsDoublesTheWaitOnce)
@@ -1460,13 +1475,15 @@ TEST(PlaybackQualityScaleOwner, FinishPresentedFrameAsksOnceAndGatesBothSides)
     ASSERT_TRUE( owns.contains(
         QStringLiteral( "{ if( !ui->actionPlay->isChecked() ) { return false; }" ) ) );
     ASSERT_TRUE( owns.contains( QStringLiteral(
-        /* r7, adversary 2e221bba A4: the backend is read before the loss and the suppression. */
+        /* r7, adversary 2e221bba A4 and 9f20a668 A1: the loss is read last. */
         "const bool backendUsable = cudaPlaybackReconBackendUsable(); "
+        "const bool reconRequested = playback_recon_requested_by_environment(); "
+        "const bool cudaSuppressed = llrpGpuCudaSuppressed() != 0; "
+        "const bool deviceLost = GpuDeviceLossBreaker::sessionLost(); "
         "return playbackCpuAutoScaleControllerOwnsScale( true, "
         "playbackCudaReconUsableForScaleOwner( backendUsable, "
-        "m_cudaReconSeenInThisPlay, llrpGpuCudaSuppressed() != 0, "
-        "GpuDeviceLossBreaker::sessionLost() ), "
-        "playback_recon_requested_by_environment(), m_cudaReconSeenInThisPlay, "
+        "m_cudaReconSeenInThisPlay, cudaSuppressed, deviceLost ), "
+        "reconRequested, m_cudaReconSeenInThisPlay, "
         "playbackQualityModeFromInt( m_playbackQualityMode ), envScaleOverride, "
         "m_playbackScaleFactorOverride, playbackScalePolicyPinsX8( envScaleOverride ), "
         "autoDiagnosticActive );" ) ) );
