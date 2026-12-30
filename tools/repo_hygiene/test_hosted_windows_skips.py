@@ -633,11 +633,11 @@ class PytestJobTests(unittest.TestCase):
                     self.assertIn(expected_text, done.stdout)
 
     def test_self_hosted_skipped_route_report_matches_an_exact_oracle(self) -> None:
-        # Generated lines, colour codes dropped in anywhere: the report must name exactly the route records
-        # whose plain text carries a skipped route, and none of the ordinary lines whose path carries that text.
+        # Generated lines, colour codes dropped in anywhere: the report must hold exactly the route records whose plain
+        # text has AVX2 off or a skipped route, and none of the ordinary lines whose path carries that text.
         rng = random.Random(1197)
         codes = ("\x1b[0m", "\x1b[33m", "\x1b[1;31m", "\x1b[38;5;208m", "\x1b[38:2::255:0:0m")
-        lines, oracle = [], set()
+        lines, oracle = [], {}
         for idx in range(300):
             states = [rng.choice(("RUN", "SKIPPED")) for _ in range(rng.randint(1, 3))]
             routes = " ".join(f"route{rng.randint(1, 12)}={state}" for state in states)
@@ -645,7 +645,10 @@ class PytestJobTests(unittest.TestCase):
             if record:
                 # One record in five follows text that had no line end of its own.
                 before = rng.choice(("", "", "", "", "last words of stdout"))
-                text = f"{before}[mix-chroma-routes] test=case{idx:03d} avx2={rng.randint(0, 1)} {routes}"
+                avx2 = rng.randint(0, 1)
+                text = f"{before}[mix-chroma-routes] test=case{idx:03d} avx2={avx2} {routes}"
+                if avx2 == 0 or "SKIPPED" in states:
+                    oracle[idx] = text
             else:
                 before = rng.choice(("[gpu-export-parity] dll=C:\\scratch\\", "args=[-i C:/scratch/archive ", "", "[tmp] test=", "avx2=1 "))
                 text = f"{before}case{idx:03d}{rng.choice((' ', '-', '/', '/[cache-routes] '))}{routes}{rng.choice((' baseline/input.bin', '-kept', ''))}"
@@ -655,14 +658,39 @@ class PytestJobTests(unittest.TestCase):
                 if "\x1b" not in text[max(0, at - 20) : at]:
                     text = text[:at] + rng.choice(codes) + text[at:]
             lines.append(text)
-            if record and "SKIPPED" in states:
-                oracle.add(f"case{idx:03d}")
+        self.assert_exact_report(lines, list(oracle.values()))
+        self.assert_exact_report([line for idx, line in enumerate(lines) if idx not in oracle], [])
+
+    def assert_exact_report(self, lines: list[str], reported: list[str]) -> None:
+        """One self-hosted run over ``lines``: it reports exactly the lines ``reported``, in order, and fails if there is one."""
         done = self._run_expected_failures_check("\n".join(lines) + "\n", "self-hosted")
-        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-        self.assertEqual(set(re.findall(r"case\d{3}", done.stdout)), oracle)
-        no_skip = "\n".join(line for idx, line in enumerate(lines) if f"case{idx:03d}" not in oracle) + "\n"
-        done = self._run_expected_failures_check(no_skip, "self-hosted")
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual([line[6:] for line in done.stdout.splitlines() if line.startswith("    ! ")], reported)
+        self.assertEqual("FORBIDDEN SKIPPED ROUTES" in done.stdout, bool(reported), done.stdout)
+        self.assertEqual(done.returncode, int(bool(reported)), done.stdout + done.stderr)
+
+    def test_a_skipped_record_cut_off_anywhere_is_reported(self) -> None:
+        # adversary r3 A2, all places: at the start of a line from the tag on, behind other text from avx2=0 on.
+        cuts = []
+        for before, first in (("", "[mix-chroma-routes]"), ("last words of stdout", "avx2=0")):
+            for route1 in ("RUN", "SKIPPED"):
+                record = f"{before}[mix-chroma-routes] test=kernel avx2=0 route1={route1} route2=SKIPPED"
+                cuts += [record[:end].strip() for end in range(record.index(first) + len(first), len(record) + 1)]
+        cuts = list(dict.fromkeys(cuts))
+        self.assert_exact_report(cuts, cuts)
+
+    def test_a_path_with_a_part_of_a_record_is_not_reported(self) -> None:
+        # adversary r3 A1, both passes: every folder name that lacks one part of a record, in every line that prints a path.
+        parts = ("[cache-routes]", "test=a", "avx2=0", "route2=SKIPPED")
+        names = [" ".join(parts[:at] + parts[at + 1 :]) for at in range(len(parts))]
+        for part, others in (("test=a", ("test=", "test")), ("avx2=0", ("avx2=", "avx2=archive", "avx2")), ("route2=SKIPPED", ("route2-notes", "route=SKIPPED", "routes"))):
+            names += [" ".join(parts).replace(part, other) for other in others]
+        names.append("[cache-routes] test=a avx2=1 route1=RUN route2=RUN")
+        printed = (
+            "[RENDER-FAILURE] own mark 8192x8192 args=[-hide_banner -i C:/scratch/{}/qt_temp-ABC123/input.bin]: exit=1 ran=0 files=0 right=1",
+            "[RENDER-FAILURE]   [BATCH] RENDER_DUAL_ISO_ABORTED clip={} frames=0/3 partial_removed=none",
+            "[gpu-export-parity] dll=C:\\cuda\\{}\\igpu_recon_cuda.dll",
+        )
+        self.assert_exact_report([line.format(name) for name in names for line in printed], [])
 
     def assert_gate_rows(self, rows: tuple[tuple[str, int, str], ...]) -> None:
         """Rows of (suite text, exit code, text the report must carry), each one its own self-hosted run."""
@@ -705,13 +733,13 @@ class PytestJobTests(unittest.TestCase):
         rows = (
             # The workflow joins stdout and stderr: a stdout without a last line end puts the record behind other text.
             (f"last words of stdout{skipped}\n", 1, skipped),
-            # The same, and the record is cut off in its last field (adversary r3 A2).
-            ("last words of stdout[mix-chroma-routes] test=kernel avx2=0 route1=RUN route2", 1, "route1=RUN route2"),
-            ("last words of stdout[mix-chroma-routes] test=kernel avx2=0 route1=RUN route2=RU", 1, "route2=RU"),
+            # The same with a field in between (adversary r3 A3), and with another state.
+            (f"last words of stdout{skipped}\n".replace("avx2=0", "avx2=0 team=4"), 1, "team=4"),
+            (f"last words of stdout{skipped}\n".replace("SKIPPED", "OFF"), 1, "route2=OFF"),
+            (f"last words of stdout{skipped}\n".replace("avx2=0", "avx2=1"), 1, "route2=SKIPPED"),
             # A path with a whole record in its name cannot be told from that.
             (f"[gpu-export-parity] dll=C:\\cuda\\{skipped}\\a.dll\n", 1, skipped),
-            # Cut off, another state, a field missing, a field in between.
-            ("[mix-chroma-routes] test=kernel avx2=0 route1=RUN route2=SKI", 1, "route2=SKI"),
+            # Another state, a field missing, a field in between.
             ("[mix-chroma-routes] test=kernel avx2=0 route1=RUN route2=OFF\n", 1, "route2=OFF"),
             ("[mix-chroma-routes] test=kernel route1=RUN route2=SKIPPED\n", 1, "test=kernel route1=RUN"),
             ("[mix-chroma-routes] test=kernel avx2=0 team=4 route1=RUN route2=SKIPPED\n", 1, "team=4"),
@@ -751,12 +779,14 @@ class PytestJobTests(unittest.TestCase):
             r'puts("[new\x2droutes] \x72oute2=\x53KIPPED");',
             r'puts("\162oute2=OFF");',
             'puts(u8"[new-rou" u8"tes] test=extra rou" u8"te2=SKI" u8"PPED");',
+            # adversary r3 A4, second pass: a text carried over to the next line.
+            'puts("[avx-proof] test=kernel avx2=0 team=4 rou\\\nte2=SKI\\\nPPED");',
         ):
             with self.subTest(source=source):
                 self.assertTrue(route_writers(source))
         # adversary r3 A4: a second writer with a form that is already pinned is one more writer.
         self.assertEqual(len(route_writers('puts("route3=OFF"); puts("route3=OFF");')), 2)
-        for source in ('// "route3=OFF"\n', '// "route" << n\n', 'R"(say "route" << n)";', '/* "SKIPPED" */', 'printf("[x] case=%s route=%d avx2=%d", c, r, a);', "int route3 = SKIPPED;"):
+        for source in ('// "route3=OFF"\n', '// "route" << n\n', '// docs \\\nputs("route2=SKIPPED");\n', r'puts("C:\\123KIPPED");','R"(say "route" << n)";', '/* "SKIPPED" */', 'printf("[x] case=%s route=%d avx2=%d", c, r, a);', "int route3 = SKIPPED;"):
             with self.subTest(source=source):
                 self.assertEqual(route_writers(source), [])
 
