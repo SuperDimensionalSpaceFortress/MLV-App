@@ -935,12 +935,14 @@ TEST(LookAssistFixtureScene, MastersPassOfAFirstSolveStartsAtTheRecordedKelvinTo
 
 // The daylight pass gives up, and then master's pass skips (the raw width is taken away as it begins). The skip gives back what
 // the caller handed in: the receipt's balance and the live one, whether the camera's Kelvin is inside the range or not. The same
-// holds when the time runs out once a pass has put the camera's balance into the receipt, in master's pass and in the first one.
+// holds when the time runs out once a pass has put the camera's balance into the receipt, in master's pass and in the first one,
+// and when it runs out after the first pass switched the chroma smoothing on: that is off again, live and in the receipt.
 TEST(LookAssistFixtureScene, ASkipInMastersPassGivesBackTheEntryBalance)
 {
     const ScopedEnv switchOff( "MLVAPP_LOOK_ASSIST_REFINE_DAYLIGHT", "0" );
-    struct Case { int recorded; bool inMastersPass, deadline; };
-    const Case cases[] = { { 4300, true, false }, { 12000, true, false }, { 12000, true, true }, { 4300, false, true } };
+    struct Case { int recorded; bool inMastersPass, deadline, smoothed; };
+    const Case cases[] = { { 4300, true, false, false }, { 12000, true, false, false }, { 12000, true, true, false },
+                           { 4300, false, true, false }, { 4300, false, true, true } };
     int kept = 0;
     for( const Case &c : cases )
     {
@@ -961,6 +963,8 @@ TEST(LookAssistFixtureScene, ASkipInMastersPassGivesBackTheEntryBalance)
         grade.setTint( 42 );
         processingSetWhiteBalance( processing, 5600, -3.0 );
         const double kelvin = processing->kelvin, tint = processing->wb_tint;
+        ASSERT_EQ( 0, grade.chromaSmooth() );
+        ASSERT_EQ( 0, llrpGetChromaSmoothMode( video ) );
 
         QTemporaryDir dir;
         const QString path = dir.filePath( QStringLiteral("solve.log") );
@@ -972,7 +976,7 @@ TEST(LookAssistFixtureScene, ASkipInMastersPassGivesBackTheEntryBalance)
         // Asked at the start of each pass and between its steps; the log is written through, so it says which pass this is.
         bool reached = false;
         const std::function<bool()> stopThePass = [&]() {
-            if( !reached && ( !c.deadline || grade.temperature() != -1 ) )
+            if( !reached && ( !c.deadline || grade.temperature() != -1 ) && ( !c.smoothed || llrpGetChromaSmoothMode( video ) == 1 ) )
                 reached = !c.inMastersPass || logText().contains( "LOOK_ASSIST daylight_fallback_state " );
             if( reached && !c.deadline ) video->RAWI.xRes = 0;
             return reached && c.deadline;
@@ -983,11 +987,13 @@ TEST(LookAssistFixtureScene, ASkipInMastersPassGivesBackTheEntryBalance)
         BatchLogger::shutdown();
         video->RAWI.xRes = rawWidth;
         const bool givenBack = grade.temperature() == -1 && grade.tint() == 42 && !grade.lookAssistBaselineValid()
-                            && processing->kelvin == kelvin && processing->wb_tint == tint;
-        std::fprintf( stderr, "AS-SHOT-PARITY failed solve: recorded=%d masters=%d deadline=%d reached=%d given_back=%d receipt=%d/%d "
-                              "baseline=%d live=%.3f/%.9f\n", recorded, c.inMastersPass ? 1 : 0, c.deadline ? 1 : 0, reached ? 1 : 0,
-                      givenBack ? 1 : 0, grade.temperature(), grade.tint(), grade.lookAssistBaselineValid() ? 1 : 0,
-                      processing->kelvin, processing->wb_tint );
+                            && processing->kelvin == kelvin && processing->wb_tint == tint
+                            && grade.chromaSmooth() == 0 && llrpGetChromaSmoothMode( video ) == 0;
+        std::fprintf( stderr, "AS-SHOT-PARITY failed solve: recorded=%d masters=%d deadline=%d smoothed=%d reached=%d given_back=%d "
+                              "receipt=%d/%d baseline=%d live=%.3f/%.9f chroma=%d/%d\n", recorded, c.inMastersPass ? 1 : 0, c.deadline ? 1 : 0,
+                      c.smoothed ? 1 : 0, reached ? 1 : 0, givenBack ? 1 : 0, grade.temperature(), grade.tint(),
+                      grade.lookAssistBaselineValid() ? 1 : 0, processing->kelvin, processing->wb_tint, grade.chromaSmooth(),
+                      llrpGetChromaSmoothMode( video ) );
         ASSERT_TRUE( reached );
         ASSERT_FALSE( applied );
         ASSERT_TRUE( logText().contains( "LOOK_ASSIST daylight_fallback_state " ) == c.inMastersPass );

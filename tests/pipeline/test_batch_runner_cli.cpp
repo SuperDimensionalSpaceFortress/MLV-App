@@ -4496,25 +4496,25 @@ std::vector<uint16_t> freshPlainFrame(MlvPipelineFixture &fixture)
     return fixture.renderFrame16(0, 1);
 }
 
-/* The receipt's balance and everything a solve writes next to it, and the live balance. Not the raw levels: a solve that runs into
- * its deadline leaves them as it set them. */
+/* The receipt's balance and everything a solve writes next to it, the live balance and the live chroma smoothing. Not the raw
+ * levels: a solve that runs into its deadline leaves them as it set them. */
 QString balanceAndLook(MlvPipelineFixture &fixture)
 {
     ReceiptSettings &r = fixture.receipt();
     const processingObject_t *p = fixture.processing();
-    return QStringLiteral("balance=%1/%2 baseline=%3 look=%4/%5/%6/%7/%8/%9 chroma=%10 live=%11/%12 multipliers=%13/%14/%15 curve=%16")
+    return QStringLiteral("balance=%1/%2 baseline=%3 look=%4/%5/%6/%7/%8/%9 chroma=%10/%11 live=%12/%13 multipliers=%14/%15/%16 flavor=%17 keys=%18 curve=%19")
         .arg(r.temperature()).arg(r.tint()).arg(r.lookAssistBaselineValid() ? 1 : 0)
         .arg(r.exposure()).arg(r.contrast()).arg(r.pivot()).arg(r.vibrance()).arg(r.shadows()).arg(r.highlights())
-        .arg(r.chromaSmooth()).arg(p->kelvin, 0, 'g', 17).arg(p->wb_tint, 0, 'g', 17)
+        .arg(r.chromaSmooth()).arg(llrpGetChromaSmoothMode(fixture.video())).arg(p->kelvin, 0, 'g', 17).arg(p->wb_tint, 0, 'g', 17)
         .arg(p->wb_multipliers[0], 0, 'g', 17).arg(p->wb_multipliers[1], 0, 'g', 17).arg(p->wb_multipliers[2], 0, 'g', 17)
-        .arg(r.gradationCurve());
+        .arg(r.lookAssistFlavor(), r.lookAssistKeyframes(), r.gradationCurve());
 }
 
 /* A solve asks its deadline between its steps and at every read. The time runs out here at the first question, at steps of a
  * third from there on, and at each of the last four, the last one being after the whole look was written. The clock is the
  * number of the question. Every such solve gives back what it was handed. A solve with time enough then starts from the user's
  * look, not from the look of the solve that failed. */
-void assertADeadlineGivesBackTheEntry(const CameraBalance &camera, PlainPicture picture)
+void assertADeadlineGivesBackTheEntry(const CameraBalance &camera, PlainPicture picture, int chromaSmooth, const char *keyframes)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
@@ -4524,6 +4524,9 @@ void assertADeadlineGivesBackTheEntry(const CameraBalance &camera, PlainPicture 
     processingObject_t *processing = fixture.processing();
     receipt.setGradationCurve(ReceiptSettings().gradationCurve());
     receipt.setLookAssistFlavor(lookassist::lookAssistFlavorName(lookassist::LookAssistFlavor::Film));
+    receipt.setLookAssistKeyframes(QString::fromLatin1(keyframes));
+    receipt.setChromaSmooth(chromaSmooth);
+    llrpSetChromaSmoothMode(fixture.video(), chromaSmooth);
     processingSetWhiteBalance(processing, 5600, -3.0);
     const ReceiptSettings entryReceipt = receipt;
     const double kelvin = processing->kelvin;
@@ -4544,6 +4547,7 @@ void assertADeadlineGivesBackTheEntry(const CameraBalance &camera, PlainPicture 
     };
     const auto solveFromTheEntry = [&](int deadline) {
         receipt = entryReceipt;
+        llrpSetChromaSmoothMode(fixture.video(), chromaSmooth);
         processing->wb_tint = tint; /* the setter keeps the stored tint when it gets the same one */
         processingSetWhiteBalance(processing, kelvin, tint);
         return solve(deadline);
@@ -4556,16 +4560,18 @@ void assertADeadlineGivesBackTheEntry(const CameraBalance &camera, PlainPicture 
     ASSERT_TRUE(questions > 8);
 
     int points = 0, finished = 0, kept = 0, firstKept = 0;
-    QString left;
+    QString firstLeft, lastLeft;
     for( int deadline = 1; deadline <= questions; deadline = deadline < questions - 3 ? qMin(deadline + 1 + deadline / 3, questions - 3) : deadline + 1 )
     {
         ++points;
         if( solveFromTheEntry(deadline) ) ++finished;
-        if( balanceAndLook(fixture) == entry ) continue;
-        if( ++kept == 1 ) { firstKept = deadline; left = balanceAndLook(fixture); }
+        lastLeft = balanceAndLook(fixture);
+        if( lastLeft == entry ) continue;
+        if( ++kept == 1 ) { firstKept = deadline; firstLeft = lastLeft; }
     }
-    std::printf("[AS-SHOT] deadline camera=%d/%d questions=%d points=%d finished=%d kept=%d first=%d\n[AS-SHOT]   entry %s\n[AS-SHOT]   left  %s\n",
-                camera.mode, camera.kelvin, questions, points, finished, kept, firstKept, entry.toUtf8().constData(), left.toUtf8().constData());
+    std::printf("[AS-SHOT] deadline camera=%d/%d questions=%d points=%d finished=%d kept=%d first=%d\n[AS-SHOT]   entry %s\n[AS-SHOT]   first %s\n"
+                "[AS-SHOT]   last  %s\n", camera.mode, camera.kelvin, questions, points, finished, kept, firstKept, entry.toUtf8().constData(),
+                firstLeft.toUtf8().constData(), lastLeft.toUtf8().constData());
     ASSERT_EQ(0, finished);
     ASSERT_EQ(0, kept);
 
@@ -4697,9 +4703,11 @@ TEST(BatchRunnerCli, ASkippedAnalysisGivesBackTheEntryBalance)
         ASSERT_TRUE(std::vector<double>(processing->wb_multipliers, processing->wb_multipliers + 3) == multipliers);
         ASSERT_TRUE(freshPlainFrame(fixture) == frame);
     }
-    /* Not skipped but cut short: the camera's balance pushed, and 6000 K / 0, which the solve sets only after its first pictures. */
-    assertADeadlineGivesBackTheEntry({ 9, 4300 }, PlainPicture::Pattern);
-    assertADeadlineGivesBackTheEntry({ 2, 0 }, PlainPicture::NeutralPatch);
+    /* Not skipped but cut short. 6000 K / 0: the solve sets it only after its first pictures, and it lays Film's curve and samples a
+     * dynamic one. Tungsten on the dark clip: the solve is given up, which makes the look Classic, clears a saved dynamic curve and
+     * limits a chroma smoothing outside 0 to 3. */
+    assertADeadlineGivesBackTheEntry({ 2, 0 }, PlainPicture::Pattern, 0, "");
+    assertADeadlineGivesBackTheEntry({ 3, 0 }, PlainPicture::NeutralPatch, 4, "0:380:7200:10;30:370:6900:8");
 }
 
 /* What is not the new case is still analysed at the balance the processing object holds when the call starts. */
