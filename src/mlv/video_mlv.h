@@ -696,17 +696,19 @@ int getMlvRawFrameProcessedUint16Direct(mlvObject_t * video,
                                         int * bit_shift);
 /* LOOK-ASSIST-SAMPLER-FINISH-TIME-1: keeps ONE decoded and corrected Bayer frame, for the calling thread only, so that the
  * dynamic Look Assist sampler does not repair a Dual ISO frame again for its white balance patch. Between Begin and End the
- * first successful getMlvRawFrameProcessedUint16Direct() of exactly this clip and frame on this thread is copied, and each
- * later one gets that copy, with the bit shift, output levels, dark-frame mark and Dual ISO outcome of the frame's own run
+ * first successful getMlvRawFrameProcessedUint16Direct() of exactly this clip and frame on this thread is kept, and each
+ * later one gets a copy, with the bit shift, output levels, dark-frame mark and Dual ISO outcome of the frame's own run
  * (llrpSetLastRunResultForCurrentThread). Every other clip, frame, thread and entry, the chroma smooth override included,
- * decodes as always, and so does this one when the decode or a correction failed or there was no memory for the copy (one
- * uint16 per pixel, freed by End).
+ * decodes as always, and so does this one when the decode or a correction failed.
+ * Nothing is allocated for the kept frame. It stays in the Bayer buffer that a scaled analysis picture leaves on its thread, so no
+ * other picture has less memory because of it. It is gone when something else uses that buffer, and a thread that has no buffer
+ * of this size keeps no frame: the next reader then decodes.
  * The copy is the frame as its own run made it, on purpose: a pixel map file that somebody puts in place after that run is
  * seen by the next frame, and not by a second reader that would then judge another picture than the first one did.
  * Only for a caller that changes no raw setting of the clip between the two. Begin again replaces the frame. */
 void mlvAnalysisFrameReuseBegin(const mlvObject_t * video, uint64_t frameIndex);
 void mlvAnalysisFrameReuseEnd(void);
-/* TEST SEAM ONLY, for the whole process: OFF arms nothing, NO_MEMORY fails the copy. */
+/* TEST SEAM ONLY, for the whole process: OFF arms nothing, NO_MEMORY keeps no frame, as without a buffer. */
 #define MLV_ANALYSIS_FRAME_REUSE_ON 0
 #define MLV_ANALYSIS_FRAME_REUSE_OFF 1
 #define MLV_ANALYSIS_FRAME_REUSE_NO_MEMORY 2

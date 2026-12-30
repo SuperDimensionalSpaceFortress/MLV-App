@@ -1411,11 +1411,15 @@ static uint16_t * mlv_ensure_u16_buffer(uint16_t ** buffer, uint64_t * capacity_
     return *buffer;
 }
 
+static MLV_THREAD_LOCAL uint16_t * g_mlv_thread_u16_buffer = NULL;
+static MLV_THREAD_LOCAL uint64_t g_mlv_thread_u16_capacity_words = 0;
+/* 1: the buffer holds the frame of mlvAnalysisFrameReuseBegin. Whoever asks for the buffer may write to it, which ends that. */
+static MLV_THREAD_LOCAL int g_mlv_thread_u16_holds_reuse_frame = 0;
+
 static uint16_t * mlv_ensure_thread_u16_buffer(uint64_t required_words)
 {
-    static MLV_THREAD_LOCAL uint16_t * tls_buffer = NULL;
-    static MLV_THREAD_LOCAL uint64_t tls_capacity_words = 0;
-    return mlv_ensure_u16_buffer(&tls_buffer, &tls_capacity_words, required_words);
+    g_mlv_thread_u16_holds_reuse_frame = 0;
+    return mlv_ensure_u16_buffer(&g_mlv_thread_u16_buffer, &g_mlv_thread_u16_capacity_words, required_words);
 }
 
 static uint16_t * mlv_ensure_thread_rgb_u16_buffer(uint64_t required_words)
@@ -5709,12 +5713,12 @@ int getMlvRawFrameUint16Uncached(mlvObject_t * video, uint64_t frameIndex, uint1
     return getMlvRawFrameUint16Direct(video, frameIndex, unpackedFrame);
 }
 
-/* LOOK-ASSIST-SAMPLER-FINISH-TIME-1: the one frame of mlvAnalysisFrameReuseBegin (contract in video_mlv.h). */
+/* LOOK-ASSIST-SAMPLER-FINISH-TIME-1: the one frame of mlvAnalysisFrameReuseBegin (contract in video_mlv.h). Its pixels are in the
+ * calling thread's Bayer buffer, and only while g_mlv_thread_u16_holds_reuse_frame says so. */
 typedef struct
 {
     const mlvObject_t * video;      /* NULL: not armed */
     uint64_t frame_index;
-    uint16_t * bayer;               /* NULL: nothing stored yet */
     size_t bytes;
     int bit_shift;
     llrpLastRunResult_t run;
@@ -5734,7 +5738,7 @@ static int mlv_analysis_frame_reuse_test_mode(void)
 
 void mlvAnalysisFrameReuseEnd(void)
 {
-    free(g_mlv_analysis_frame_reuse.bayer);
+    g_mlv_thread_u16_holds_reuse_frame = 0;
     memset(&g_mlv_analysis_frame_reuse, 0, sizeof(g_mlv_analysis_frame_reuse));
 }
 
@@ -5758,24 +5762,30 @@ static int mlv_analysis_frame_reuse_copy_out(const mlvObject_t * video, uint64_t
     const mlv_analysis_frame_reuse_t * const kept = &g_mlv_analysis_frame_reuse;
     /* Asked first: the question is a callback of the caller, which may end the store or arm it for another frame. */
     if (mlvAnalysisStopped()) return 0;
-    if (!mlv_analysis_frame_reuse_armed_for(video, frameIndex) || !kept->bayer || kept->bytes != bytes) return 0;
-    memcpy(outputFrame, kept->bayer, bytes);
+    if (!mlv_analysis_frame_reuse_armed_for(video, frameIndex)
+        || !g_mlv_thread_u16_holds_reuse_frame || kept->bytes != bytes) return 0;
+    memmove(outputFrame, g_mlv_thread_u16_buffer, bytes);   /* the same buffer when that callback stored the frame anew */
     if (bit_shift) *bit_shift = kept->bit_shift;
     llrpSetLastRunResultForCurrentThread(kept->video, &kept->run);
     return 1;
 }
 
+/* Allocates nothing: memory for a kept frame could be what a picture of the same sample then does not get, and the grade would differ.
+ * The scaled thumbnail decodes into the buffer itself. Any other frame is copied there when it fits, and else it is not kept. */
 static void mlv_analysis_frame_reuse_store(const uint16_t * frame, size_t bytes, int bit_shift)
 {
     mlv_analysis_frame_reuse_t * const kept = &g_mlv_analysis_frame_reuse;
-    free(kept->bayer);
-    kept->bayer = NULL;
+    g_mlv_thread_u16_holds_reuse_frame = 0;
     if (!llrpGetLastRunResultForCurrentThread(kept->video, &kept->run)) return;
-    if (mlv_analysis_frame_reuse_test_mode() != MLV_ANALYSIS_FRAME_REUSE_NO_MEMORY) kept->bayer = malloc(bytes);
-    if (!kept->bayer) return;
-    memcpy(kept->bayer, frame, bytes);
+    if (mlv_analysis_frame_reuse_test_mode() == MLV_ANALYSIS_FRAME_REUSE_NO_MEMORY) return;
+    if (frame != g_mlv_thread_u16_buffer)
+    {
+        if (g_mlv_thread_u16_capacity_words < bytes / sizeof(uint16_t)) return;
+        memcpy(g_mlv_thread_u16_buffer, frame, bytes);
+    }
     kept->bytes = bytes;
     kept->bit_shift = bit_shift;
+    g_mlv_thread_u16_holds_reuse_frame = 1;
 }
 
 static int getMlvRawFrameProcessedUint16DirectImpl(mlvObject_t * video,
