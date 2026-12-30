@@ -404,9 +404,8 @@ function Resolve-CodexModelTier {
         throw "codex-tier-resolution-failed: unparseable or malformed resolver output for tier '$Tier' (exit $resolverExit): $($_.Exception.Message): $resolverOutputText"
     }
     if ($resolverExit -ne 0 -or -not $resolved.Ok) {
-        $resolverError = if ($resolved.Error) { $resolved.Error } elseif ($resolverExit -ne 0) { 'no error text' } else { 'unknown' }
-        if ($resolverExit -ne 0) { $resolverError += " (exit code $resolverExit)" }
-        throw "codex-tier-resolution-failed: tier '$Tier' did not resolve: $resolverError"
+        $resolverError = if ($resolved.Error) { $resolved.Error } else { 'no error text' }
+        throw "codex-tier-resolution-failed: tier '$Tier' did not resolve: $resolverError (exit code $resolverExit)"
     }
     return [pscustomobject]@{
         Model         = $resolved.Model
@@ -595,12 +594,14 @@ function Get-CodexCliVersion {
         if (-not $vEnded) { $CODEX_VERSION_PROBE.RanOut = $true; return $null }
         if ($vProc.ExitCode -ne 0) { $CODEX_VERSION_PROBE.Failed += @{ ExitCode = $vProc.ExitCode; ErrorText = $vErr }; return $null }
         # A process the child started can hold the pipe open after the child has ended.
-        if (-not $vOut.Wait([int][math]::Ceiling((& $vLeftMs)))) { $CODEX_VERSION_PROBE.RanOut = $true; return $null }
+        $vLate = 'a codex --version probe ended with exit code 0, but its output was not read in time'
+        if (-not $vOut.Wait([int][math]::Ceiling((& $vLeftMs)))) { $CODEX_VERSION_PROBE.RanOut = $true; $CODEX_VERSION_PROBE.Faults += $vLate; return $null }
         # The start and the read take time too: an answer counts only if there is time left after it was read.
         # The word codex-cli stands in the text once, at the start of a line, and that line names one version and nothing else. Anything else is
         # no answer, and so is a text of more than 4096 characters. Setup-MlvWorkstation.ps1 has the same rule.
         if ($vOut.Result -match '\A(?=[\s\S]{0,4096}\z)(?!(?:[\s\S]*?codex-cli){2})(?:[\s\S]*[\r\n])?codex-cli[^\S\r\n]+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)[^\S\r\n]*(?:[\r\n][\s\S]*)?\z' -and (& $vLeftMs) -gt 0) { $vSaid = $Matches[1] }
         elseif ((& $vLeftMs) -gt 0) { $CODEX_VERSION_PROBE.Failed += @{ ExitCode = 0; ErrorText = $vOut } }
+        else { $CODEX_VERSION_PROBE.Faults += $vLate }
         if (-not $vSaid) { return $null }
         # An error text that puts another version behind the word codex-cli, or the same one more than once, makes the answer ambiguous. When something
         # the child started still holds stderr open, the answer stands, and the receipt says that the error text was not read. That wait ends inside
@@ -611,7 +612,7 @@ function Get-CodexCliVersion {
             if (-not $vErr.Wait([int][math]::Floor([math]::Min(250.0, (& $vLeftMs))))) { 'was not read in time' }
             elseif (($vText = $vErr.Result).Length -gt 65536) { $vText = $vText.Substring(0, 65536); 'was searched only up to character 65536' }
         } catch { "could not be read: $($_.Exception.GetBaseException().Message)" }
-        $vAlso = [regex]::Match($vText, '(?i)codex-cli[^\S\r\n]+v?([0-9]+(?:\.[0-9]+){2,}(?:-[0-9A-Z]+(?:\.[0-9A-Z]+)*)?)')
+        $vAlso = [regex]::Match($vText, '(?i)codex-cli(?<=(?:\A|[^0-9A-Z_-]|\x1b\[[0-9;]{0,20}m)codex-cli)[^\S\r\n]+v?([0-9]+(?:\.[0-9]+){2,}(?:-[0-9A-Z.]+)?)')
         if ($vAlso.Success -and ($vAlso.Groups[1].Value -cne $vSaid -or ($vAlso = $vAlso.NextMatch()).Success)) {
             $vOther = if ($vAlso.Groups[1].Value -ceq $vSaid) { 'more than once' } else { $vAlso.Groups[1].Value }
             $CODEX_VERSION_PROBE.Faults += "a codex --version probe gave an ambiguous answer (exit code 0): $vSaid in its output and $vOther in its error text" -replace '(?<=\A.{300}).+'
@@ -622,7 +623,8 @@ function Get-CodexCliVersion {
         return $answer
     } catch {
         $vFault = $_.Exception.GetBaseException()
-        if ($vFault -is [TimeoutException]) { $CODEX_VERSION_PROBE.RanOut = $true } else { $CODEX_VERSION_PROBE.Faults += "a codex --version probe failed: $($vFault.Message)" }
+        if ($vFault -is [TimeoutException] -and -not $vEnded) { $CODEX_VERSION_PROBE.RanOut = $true }
+        else { $CODEX_VERSION_PROBE.Faults += "a codex --version probe failed$(if ($vEnded) { " (exit code $($vProc.ExitCode))" }): $($vFault.Message)" }
         return $null
     } finally {
         if ($null -ne $vProc -and -not $vEnded) {

@@ -787,7 +787,7 @@ function Get-CodexCmdVersion {
                 else { '[its error text starts with 4096 blank characters]' }
             } catch { "[its error text could not be read: $($_.Exception.GetBaseException().Message)]" } }
         $saw = if ($ended) { "(exit code $($child.ExitCode)) $(("$said $(& $start $text)".Trim() -replace '\s+', ' ') -replace '(?<=\A.{300}).+')".Trim() } else { '' }
-        $also = if ($named -and $read) { [regex]::Match($err.Result.Substring(0, [Math]::Min(65536, $err.Result.Length)), '(?i)codex-cli[^\S\r\n]+v?([0-9]+(?:\.[0-9]+){2,}(?:-[0-9A-Z]+(?:\.[0-9A-Z]+)*)?)') }
+        $also = if ($named -and $read) { [regex]::Match($err.Result.Substring(0, [Math]::Min(65536, $err.Result.Length)), '(?i)codex-cli(?<=(?:\A|[^0-9A-Z_-]|\x1b\[[0-9;]{0,20}m)codex-cli)[^\S\r\n]+v?([0-9]+(?:\.[0-9]+){2,}(?:-[0-9A-Z.]+)?)') }
         if ($also -and $also.Success -and ($also.Groups[1].Value -cne $version -or ($also = $also.NextMatch()).Success)) {
             $other = if ($also.Groups[1].Value -ceq $version) { 'more than once' } else { $also.Groups[1].Value }
             $r.Unverified = "$asked gave an ambiguous answer (exit code 0): $version in its output and $other in its error text" -replace '(?<=\A.{300}).+'
@@ -4503,8 +4503,8 @@ function Get-CodexLaneModels {
         $models[$tier] = $r = Get-CodexCmdVersion -Exe $Python -Arguments (@($Resolver, '--tier', $tier) + $cache) -Pattern '(?s)\A(.+)\z' -NoStderr
         $text = $r.Version; $r.Version = ''
         if (-not $text) { if (-not $r.Unverified) { $r.Unverified = "$Python is not there" }; continue }
-        try { $answer = ConvertFrom-CodexTierResult -Text $text -Tier $tier; if ($answer.Ok) { $r.Version = $answer.Model } else { $r.Unverified = "the resolver did not say ok: $($answer.Error)" } }
-        catch { $r.Unverified = "the resolver's answer does not count: $($_.Exception.GetBaseException().Message)" }
+        try { $answer = ConvertFrom-CodexTierResult -Text $text -Tier $tier; if ($answer.Ok) { $r.Version = $answer.Model } else { $r.Unverified = "the resolver did not say ok (exit code 0): $(if ($answer.Error) { $answer.Error } else { 'no error text' })" } }
+        catch { $r.Unverified = "the resolver's answer does not count (exit code 0): $($_.Exception.GetBaseException().Message)" }
     }
     return $models
 }
