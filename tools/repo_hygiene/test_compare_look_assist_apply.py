@@ -1333,6 +1333,10 @@ class DynamicCompletionTests(unittest.TestCase):
         fields = re.findall(r"(\S+)=%(\d+)", form)
         self.assertEqual([(key, str(at)) for at, key in enumerate(values, 1)], fields)
         self.assertEqual(len(values), len(re.findall(r"(?m)^\s*\.arg\(", call)))
+        # The reader knows these names, and the one that the player adds only when it is needed.
+        self.assertEqual((*values, "trim_ranges"), compare._COMPLETE_FIELDS)
+        self.assertTrue(call.endswith("+ trimStops"))
+        self.assertEqual(1, source.count('QStringLiteral(" trim_ranges=")'))
 
         def done(**changed):
             text = " ".join(f"{key}={value}" for key, value in {**values, **changed}.items())
@@ -1398,6 +1402,34 @@ class DynamicCompletionTests(unittest.TestCase):
         good = self.trace(self.start, self.done, self.refresh, self.play)
         retried = self.trace(self.start, here, landed, self.refresh, self.play)
         self.assertEqual("identical", compare.run(good, retried, require_dynamic=True)["verdict"])
+
+    def test_a_worker_without_a_thread_has_measured_nothing(self):
+        # Adversary A4 on b718561c (LOOK-ASSIST-APPLY-79S-ON-MASTER-1), its literal input first: a failed sample that says it has a curve.
+        record, landed = self.done.split("\n")
+        refused = record.replace("mode=child fallback=none", "mode=inprocess fallback=no_thread")
+        self.assertTrue(self._failures(self.start, refused, landed, self.refresh, self.play))
+        # What the player does write then. It lands nothing, and the next request can still give the curve.
+        failed = refused.replace(digest(self.four_keys), "none")
+        self.assertTrue(self._failures(self.start, failed, landed, self.refresh, self.play))
+        self.assertEqual([], self._failures(self.start, failed, self.start, self.done, self.refresh, self.play))
+        self.assertTrue(self._failures(self.start, refused, self.start, self.done, self.refresh, self.play))
+
+    def test_the_completion_holds_the_fields_of_the_player_and_no_other_text(self):
+        # Adversary A5 on b718561c, its two literal inputs first. trim_ranges may be missing, so any other spelling of it read as "none".
+        ranges = "=-400:400;2000:6500;-100:100"
+        short = self.start.replace("cut_in=0 cut_out=90 anchor=30", "cut_in=30 cut_out=31 anchor=30")
+        edit = completion("30:0:6000:0;31:1:6000:0", keys="0:0:6000:0;60:2:6000:0", keyframes=2, curve_source="saved_edit")
+        for start, done in ((self.start, self.single), (self.start, self.done), (short, edit)):
+            refresh = self.refresh if start is self.start else self.refresh.replace("position=0", "position=30")
+            play = self.play if start is self.start else self.play.replace("position=0", "position=30").replace(
+                "cut_in=1 cut_out=91", "cut_in=31 cut_out=32")
+            self.assertEqual([], self._failures(start, done, refresh, play))
+            for text in ("Trim_ranges" + ranges, "trim_ranges", "TRIM_RANGES" + ranges, "trim-ranges" + ranges, "(trim_ranges" + ranges,
+                         "trim_range" + ranges, "trim_ranges=", "768", "x=1"):
+                with self.subTest(done=done, text=text):
+                    self.assertTrue(self._failures(start, done + " " + text, refresh, play))
+            # The exact name is for a curve of several keys. There the temperature went up to its end and came back.
+            self.assertEqual(done is self.done, not self._failures(start, done + " trim_ranges" + ranges, refresh, play))
 
     def test_completion_and_play_belong_to_the_latest_request_and_the_raw_levels_shown(self):
         later = self.start.replace("a" * 64, "d" * 64).replace("09.100", "10.200")

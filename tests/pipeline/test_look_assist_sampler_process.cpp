@@ -1826,6 +1826,10 @@ TEST(LookAssistSamplerProcess, AnExportTakesAWriteAfterTheIdentityCheckAsAnother
         ASSERT_TRUE(sampler.finishPendingCurve(unchanged, opened.clip, path, asked));
         ASSERT_FALSE(unchanged.lookAssistKeyframes().isEmpty());
     }
+    Sampler::Result sampled;
+    sampled.success = LookAssistKeyframeCurve::parse(unchanged.lookAssistKeyframes(), &sampled.curve);
+    ASSERT_TRUE(sampled.success);
+    ReceiptSettings late = job;
 
     // A write into the picture of a frame. Neither the headers nor the index nor a length changes. The byte is the one that was there, so
     // that the clip can still be sampled: only its files say that it is another one.
@@ -1849,6 +1853,13 @@ TEST(LookAssistSamplerProcess, AnExportTakesAWriteAfterTheIdentityCheckAsAnother
     ASSERT_TRUE(job.pendingLookCurve().inputs != nullptr);
     // Asked after the write, the clip is not the one of the solver any more.
     ASSERT_FALSE(Sampler::finishPendingCurve(job, opened.clip, path));
+
+    // Adversary A3 on b718561c: the write comes after the sampler's own last question, and the curve is already there. It is refused when it
+    // would go into the receipt.
+    ASSERT_FALSE(Sampler::landPendingCurve(late, opened.clip, asked, sampled));
+    ASSERT_TRUE(late.lookAssistKeyframes().isEmpty() && late.pendingLookCurve().inputs != nullptr);
+    ASSERT_TRUE(Sampler::landPendingCurve(late, opened.clip, stampNow(), sampled));   // only the write was in its way
+    ASSERT_EQ(unchanged.lookAssistKeyframes().toStdString(), late.lookAssistKeyframes().toStdString());
 }
 
 // Adversary A3 on 4c5c87b9: the system gives no thread for the worker. The request is then answered as any other sample that failed, and

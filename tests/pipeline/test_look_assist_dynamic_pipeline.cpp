@@ -26,6 +26,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -1247,6 +1248,49 @@ TEST(LookAssistDynamicPipeline, ParallelDualIsoCurveMatchesSingleConfiguredHandl
     ASSERT_FALSE(external.success);
     ASSERT_FALSE(external.allSamplesMeasured);
     ASSERT_TRUE(external.curve.isEmpty());
+}
+
+// Adversary A2 on b718561c (LOOK-ASSIST-APPLY-79S-ON-MASTER-1): the system gives a thread to some of the workers only, or to none. The
+// one that asked does the work of the others, so the curve and the counts are the same, and no started thread is left behind.
+TEST(LookAssistDynamicPipeline, AWorkerWithoutAThreadIsDoneByTheOneThatAsked)
+{
+    DynamicLookAssistSampler::Job job;
+    job.clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/large_dual_iso.mlv"));
+    if (!QFile::exists(job.clipPath)) SKIP_TEST("large_dual_iso.mlv fixture not available");
+    job.receipt.setLookAssistEnabled(true);
+    job.receipt.setLookAssistDynamic(true);
+    job.receipt.setRawFixesEnabled(false);
+    job.receiptIdentity = &job.receipt;
+    job.anchorKeyframe = LookAssistKeyframe{0, 140, 5600, 0};
+    job.workerCount = 4;
+    job.config.sampleIntervalSeconds = 0.01;
+    job.downscaleFactor = 8;
+    mlvObject_t *clip = DynamicLookAssistSampler::openPrivateClipForSampling(job.clipPath);
+    ASSERT_TRUE(clip != nullptr);
+    job.cutOut0 = static_cast<int>(getMlvFrames(clip)) - 1;
+    freeMlvObject(clip);
+
+    struct Undo { ~Undo() { ReceiptApplier::setWorkerThreadMakerForTests(nullptr); } } undo;
+    DynamicLookAssistSampler::Result whole;
+    for (const int refused : {0, 2, 13, 15})   // a bit for each worker, in the order in which they ask
+    {
+        int asked = 0;
+        ReceiptApplier::setWorkerThreadMakerForTests([&](std::function<void()> work) {
+            if (refused >> asked++ & 1) throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+            return std::thread(std::move(work));
+        });
+        DynamicLookAssistSampler sampler;
+        DynamicLookAssistSampler::Result result;
+        sampler.start(job, nullptr, [&](const DynamicLookAssistSampler::Result &r) { result = r; });
+        ASSERT_TRUE(sampler.waitForIdle(90000));
+        ASSERT_EQ(4, asked);
+        ASSERT_TRUE(result.success);
+        ASSERT_EQ(4, result.workersStarted);
+        if (!refused) whole = result;
+        ASSERT_EQ(whole.workersSampled, result.workersSampled);
+        ASSERT_EQ(whole.allSamplesMeasured, result.allSamplesMeasured);
+        ASSERT_EQ(whole.curve.serialize().toStdString(), result.curve.serialize().toStdString());
+    }
 }
 
 TEST(LookAssistDynamicPipeline, MultiFrameBackgroundSamplerFullOpenAndCleanStopJoin)
