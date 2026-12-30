@@ -78,11 +78,16 @@ suite. The `perf_tests` workflow specifically is documented separately in
 
 - `--gtest_filter=<filter>` means the same in both programs: names or prefixes
   with one trailing `*`, joined with `:`, then optionally `-` and a list to
-  leave out. A comma does not separate names.
+  leave out. A comma does not separate names. A filter that starts with `-` and
+  leaves something out selects every other test.
 - A filter that selects no test ends the run with exit 7 and the line
-  `[ERROR] filter selected no test: <filter>`. So does `--gtest_filter` without
-  a filter behind it. Exit 6 belongs to `pipeline_tests` children that a test
-  started with a filter of its own: there the two filters share no test.
+  `[ERROR] filter selected no test: <filter>`. So does a filter that names
+  nothing: no value, an empty value, `:`, `-`, `:-Suite.Name`. Exit 6 belongs to
+  `pipeline_tests` children that a test started with a filter of its own: there
+  the two filters share no test.
+- Of several filters the last one counts, and each has to select a test.
+- A name that does not exist adds nothing beside one that does. Give
+  `--expect-selected` to notice it.
 - `--expect-selected <n>` ends the run with exit 8 when another number of tests
   is selected, or when `<n>` is not a whole number above 0. Use it for a RED run
   and for a narrow GREEN run.

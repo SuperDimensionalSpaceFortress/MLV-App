@@ -123,22 +123,23 @@ inline std::vector<std::string> split_filter_patterns(const std::string & value)
     return patterns;
 }
 
+// The one reading of a filter: names or prefixes (A.*) joined with colons, then from the first dash on the ones to leave out. Only a
+// filter that starts with the dash and leaves something out means every other test. A filter that names nothing selects nothing: an
+// empty one, ":", "-", ":-A.B". So does one that starts with --: that is the next option, taken for a filter that is missing.
 inline ParsedTestFilter parse_test_filter(const std::string & value)
 {
     ParsedTestFilter filter;
-    const std::size_t negative_separator = value.find('-');
-    const std::string include_part = negative_separator == std::string::npos
-        ? value
-        : value.substr(0, negative_separator);
-    const std::string exclude_part = negative_separator == std::string::npos
-        ? std::string()
-        : value.substr(negative_separator + 1);
-
-    filter.include = split_filter_patterns(include_part);
-    if (filter.include.empty() && negative_separator != std::string::npos) {
+    if (value.compare(0, 2, "--") == 0) {
+        return filter;
+    }
+    const std::size_t dash = value.find('-');
+    filter.include = split_filter_patterns(value.substr(0, dash));
+    if (dash != std::string::npos) {
+        filter.exclude = split_filter_patterns(value.substr(dash + 1));
+    }
+    if (dash == 0 && !filter.exclude.empty()) {
         filter.include.push_back("*");
     }
-    filter.exclude = split_filter_patterns(exclude_part);
     return filter;
 }
 
@@ -185,7 +186,7 @@ inline bool test_matches_filter(const TestCase & test,
                         });
 }
 
-inline void keep_in_registry(const ParsedTestFilter & filter)
+inline std::vector<TestCase> tests_selected_by(const ParsedTestFilter & filter)
 {
     std::vector<TestCase> selected;
     for (const TestCase & test : registry()) {
@@ -193,10 +194,16 @@ inline void keep_in_registry(const ParsedTestFilter & filter)
             selected.push_back(test);
         }
     }
-    registry() = selected;
+    return selected;
+}
+
+inline void keep_in_registry(const ParsedTestFilter & filter)
+{
+    registry() = tests_selected_by(filter);
 }
 
 // A list or an exclusion shrinks the registry; a single name or prefix does not, so that tests= stays the size of the program.
+// An empty value stands for a run without a filter; check_selection refuses one that the caller gave.
 inline void apply_filter(const std::string & value)
 {
     if (value.empty()) {
@@ -237,12 +244,13 @@ const int kExpectSelectedExitCode = 8;
 struct SelectionOptions {
     std::vector<std::string> filters;
     std::vector<std::string> expected;
+    std::vector<std::string> filters_without_a_test;
     // The last filter counts.
     std::string filter() const { return filters.empty() ? std::string() : filters.back(); }
 };
 
 // Takes argv[*index], and the value after it, when it is a selection option. The value of an option that ends the command line is
-// the option itself, which check_selection refuses.
+// the option itself, which check_selection refuses. Call before apply_filter: each filter is tried here on the whole registry.
 inline bool take_selection_option(int argc, const char * const * argv, int * index, SelectionOptions * options)
 {
     const auto take = [&](const std::string & name, std::vector<std::string> & values) {
@@ -257,7 +265,13 @@ inline bool take_selection_option(int argc, const char * const * argv, int * ind
         }
         return false;
     };
-    return take("--gtest_filter", options->filters) || take("--expect-selected", options->expected);
+    if (take("--gtest_filter", options->filters)) {
+        if (tests_selected_by(parse_test_filter(options->filter())).empty()) {
+            options->filters_without_a_test.push_back(options->filter());
+        }
+        return true;
+    }
+    return take("--expect-selected", options->expected);
 }
 
 inline std::string in_one_line(std::string text)
@@ -277,16 +291,12 @@ inline int check_selection(const SelectionOptions & options)
             return kExpectSelectedExitCode;
         }
     }
-    const std::string filter = options.filter();
-    const int selected = selected_count();
-    // A filter that starts with -- is the next option, taken as the filter because the filter is missing. It would select every test.
-    const auto option = std::find_if(options.filters.begin(), options.filters.end(),
-                                     [](const std::string & value) { return value.compare(0, 2, "--") == 0; });
-    if (option != options.filters.end() || (selected == 0 && !filter.empty())) {
-        std::cerr << "[ERROR] filter selected no test: "
-                  << in_one_line(option != options.filters.end() ? *option : filter) << "\n";
+    if (!options.filters_without_a_test.empty()) {
+        std::cerr << "[ERROR] filter selected no test: " << in_one_line(options.filters_without_a_test.front()) << "\n";
         return kSelectedNoTestExitCode;
     }
+    const std::string filter = options.filter();
+    const int selected = selected_count();
     for (const std::string & value : options.expected) {
         if (parse_expected_selected(value) != selected) {
             std::cerr << "[ERROR] --expect-selected " << value << ", but " << selected << " selected "
