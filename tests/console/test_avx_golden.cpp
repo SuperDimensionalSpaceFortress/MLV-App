@@ -45,9 +45,14 @@ static QString find_tool(const QString & env_name, const QStringList & candidate
 {
     const QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
     if (environment.contains(env_name)) {
+        // Callers use the folder of the tool, so a name that is not an absolute path (MAKE=mingw32-make in CI) is
+        // looked up on the path; one that is not there gives way to the candidates.
         const QString from_env = environment.value(env_name);
-        if (!from_env.isEmpty()) {
-            return from_env;
+        const QString tool = from_env.isEmpty() || QFileInfo(from_env).isAbsolute()
+            ? from_env
+            : QStandardPaths::findExecutable(from_env);
+        if (!tool.isEmpty()) {
+            return tool;
         }
     }
 
@@ -827,6 +832,38 @@ static QString stand_in_shell()
 #else
     return QStandardPaths::findExecutable(QStringLiteral("sh"));
 #endif
+}
+
+// The callers of find_tool put the folder of the tool on a child's path, so a bare name in the environment
+// (CI sets MAKE=mingw32-make) has to come back as the file it names, or give way to the candidates.
+TEST(AvxParityTools, ToolNameFromTheEnvironmentIsLookedUpOnThePath)
+{
+    const QString shell = stand_in_shell();
+    if (shell.isEmpty()) {
+        SKIP_TEST("no shell found to stand in for a tool on the path");
+    }
+
+    const char * const variable = "MLVAPP_TEST_AVX_PARITY_TOOL";
+    const auto find = [variable](const QString & value, const QString & candidate) {
+        qputenv(variable, value.toLocal8Bit());
+        const QString found = find_tool(QString::fromLatin1(variable), {candidate});
+        qunsetenv(variable);
+        return found;
+    };
+    const QString bare = QFileInfo(shell).completeBaseName();
+    const QString missing = QStringLiteral("mlvapp-no-such-tool");
+    const QString absolute = QDir::temp().absoluteFilePath(QStringLiteral("mlvapp-no-such-folder/tool"));
+
+    const QStringList expected = {QStringLiteral("found=") + shell,
+                                  QStringLiteral("missing=") + shell,
+                                  QStringLiteral("empty=") + shell,
+                                  QStringLiteral("absolute=") + absolute};
+    const QStringList actual = {QStringLiteral("found=") + find(bare, missing),
+                                QStringLiteral("missing=") + find(missing, bare),
+                                QStringLiteral("empty=") + find(QString(), bare),
+                                QStringLiteral("absolute=") + find(absolute, bare)};
+    ASSERT_TRUE(QFileInfo(shell).isAbsolute());
+    ASSERT_EQ(expected.join(QLatin1Char('\n')).toStdString(), actual.join(QLatin1Char('\n')).toStdString());
 }
 
 static QStringList stand_in_arguments(const QString & windows_script, const QString & posix_script)
