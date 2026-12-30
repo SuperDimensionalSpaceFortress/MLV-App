@@ -766,7 +766,8 @@ foreach ($leg in $plan) {
             $holder = $(if ($req.claim) { "pid=$(Format-VenueLogText $req.claim.ownerPid) runDir=$(Format-VenueLogText $req.claim.runDir) purpose=$(Format-VenueLogText $req.claim.purpose) expiresUtc=$(Format-VenueLogText $req.claim.expiresUtc)" } else { $req.state })
             $lineText = $(if ($req.ticket) { " position=$($req.position)/$(@($req.queue).Count) queue=[$(Format-VenueTicketQueue $req.queue)]" } else { '' })
             # the holder is judged field by field on its text as it is (a line break and its written-out code print alike), and ordinally: -cne ignores some characters, NUL among them
-            $holderKey = $(if ($req.claim) { ConvertTo-Json -Compress -InputObject @($req.claim.ownerPid, $req.claim.runDir, $req.claim.purpose, $req.claim.expiresUtc) } else { $req.state })
+            # a new nonce alone is no other holder: the line says who is waited for, and the same owner's next claim for the same work is the same answer
+            $holderKey = $(if ($req.claim) { Get-VenueClaimHolderKey -Text $req.claimText -Field ownerPid, runDir, purpose, expiresUtc } else { $req.state })
             $lineKey = "$holderKey|$(@($req.queue | ForEach-Object { $_.name }) -join ',')"   # ages move every poll: log when the holder or the line changes, not every second
             if (-not [string]::Equals($lineKey, $lastHolder, [StringComparison]::Ordinal)) { L "CLAIM_HELD leg=$($leg.name) state=$($req.state) holder $holder$lineText -> wait (no claim held)"; $lastHolder = $lineKey }
             if ($suppEnabled -and ([DateTime]::UtcNow - $legWaitStart).TotalSeconds -ge $SupplementaryHeldSec) { Invoke-Supplementary $leg 'held' }   # held in the claim line: same offer as (a0)

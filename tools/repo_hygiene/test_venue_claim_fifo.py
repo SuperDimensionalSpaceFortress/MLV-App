@@ -179,6 +179,8 @@ def read_one_ticket(ticket_dir: Path, context=lambda: "", limit_sec: float = TIC
 
 WRITTEN_OUT_BREAK = (b'"first\\nlast"', b'"first\\\\u000alast"')   # the purpose "first<LF>last" becomes the spelling of that line break
 MOVED_BOUNDARY = (b'"run-foreign","purpose":"first', b'"run-foreignf","purpose":"irst')   # one character moves from the purpose to the run dir before it
+DEEP_PURPOSES = ((b'"purpose":"foreign"', b'"purpose":{"a":{"b":{"c":{"d":"one"}}}}'), (b'"d":"one"', b'"d":"two"'))   # nested past ConvertTo-Json's default depth, then a change down there
+TWO_SPELLINGS = ((b'"purpose":"foreign"', b'"purpose":"2026-12-30T12:00:00Z"'), (b'"purpose":"2026-12-30T12:00:00Z"', b'"purpose":"2026-12-30T12:00:00.0000000Z"'))   # one instant, spelled twice
 
 
 def rewrite_claim(claim: Path, change: tuple) -> None:
@@ -262,12 +264,12 @@ class VenueClaimFifoTests(unittest.TestCase):
                 "-SourceCommit", base.SHA, "-BuildManifestSha256", base.MANIFEST, "-ClaimDir", str(self.claims), "-QuietScript", str(quiet or self.fake_quiet), "-LegScript", str(self.fake_leg),
                 "-CooldownSec", "0", "-ClaimPollSec", str(claim_poll), "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=deadline_sec)), *extra]
 
-    def start_chain(self, run_dir: Path, spec: Path, claim_poll: int = 1, runner: Path | None = None, deadline_sec: int = 120, **env: str) -> subprocess.Popen:
+    def start_chain(self, run_dir: Path, spec: Path, claim_poll: int = 1, runner: Path | None = None, deadline_sec: int = 120, extra: tuple[str, ...] = (), **env: str) -> subprocess.Popen:
         # stdout goes to a FILE, never a pipe: the chain echoes every log line (long paths, one line per change in the queue) and a chain whose pipe is not being drained
         # blocks on write once it is full (4 KB on Windows), so it would stall while the test waits on another chain's pipe
         out_path = self.case / f"stdout-{run_dir.name}.txt"
         with open(out_path, "w", encoding="utf-8") as out_file:
-            p = subprocess.Popen(self.chain_args(run_dir, spec, claim_poll, deadline_sec=deadline_sec, runner=runner), stdout=out_file, stderr=subprocess.STDOUT, text=True, env=self.env(**env))
+            p = subprocess.Popen(self.chain_args(run_dir, spec, claim_poll, deadline_sec=deadline_sec, runner=runner, extra=extra), stdout=out_file, stderr=subprocess.STDOUT, text=True, env=self.env(**env))
         p.out_path = out_path   # type: ignore[attr-defined]
         self._children.append(p)
         return p
@@ -509,6 +511,61 @@ $plain = Request-VenueClaim -Venue bachelor -RunDir 'run-L2' -ClaimDir $d
         self.ps(f"[pscustomobject]@{{ rel = (Release-VenueClaim -Venue bachelor -Nonce '{foreign['nonce']}' -ClaimDir $d) }} | ConvertTo-Json -Compress")
         out = self.finish(p, 240)
         self.assertEqual(p.returncode, 0, out)
+
+    def a_chain_logs_each_change(self, changes: tuple, extra: tuple[str, ...] = ()) -> None:
+        """A chain waits behind a foreign claim whose purpose is changed under it: one more hold line for each change, none for a new nonce, and the chain still gets its turn."""
+        holder = self.sleeper()
+        foreign = self.ps(f"$r = Request-VenueClaim -Venue bachelor -RunDir 'run-foreign' -Purpose foreign -TtlSec 3600 -ClaimDir $d -OwnerPid {holder.pid}\n"
+                          "[pscustomobject]@{ granted = [bool]$r.granted; nonce = $r.claim.nonce } | ConvertTo-Json -Compress")
+        self.assertTrue(foreign["granted"])
+        rd = self.case / "lane-A"
+        p = self.start_chain(rd, self.specs[0], claim_poll=1, extra=extra)
+        def holds() -> int:
+            return len([l for l in self.chain_log(rd) if " CLAIM_HELD " in l])
+        self.wait_for(lambda: self.log_has(rd, "CLAIM_HELD"), "the chain waiting behind the foreign claim")
+        rewrite_claim(self.claim_path, (b'"nonce":"', b'"nonce":"f'))   # the same owner's next claim for the same work
+        time.sleep(3.0)   # about three polls that must say nothing: a line for it makes the next count one too high
+        for lines, change in enumerate(changes, 2):
+            rewrite_claim(self.claim_path, change)
+            self.wait_for(lambda: p.poll() is not None or holds() >= lines, f"holder line {lines}")
+            self.assertEqual((p.poll(), holds()), (None, lines), quoted(lambda: Path(p.out_path).read_text(encoding="utf-8", errors="replace")))   # type: ignore[attr-defined]
+        self.ps(f"[pscustomobject]@{{ rel = (Release-VenueClaim -Venue bachelor -Nonce 'f{foreign['nonce']}' -ClaimDir $d) }} | ConvertTo-Json -Compress")
+        out = self.finish(p, 240)
+        self.assertEqual(p.returncode, 0, out)
+
+    def test_a_deeply_nested_purpose_never_ends_the_chains_wait_whatever_its_warning_action(self) -> None:
+        # adversary cb2b6a62 A1: the comparison re-serialized the purpose, and the depth warning of that ended the wait
+        self.a_chain_logs_each_change(DEEP_PURPOSES, extra=("-WarningAction", "Stop"))
+
+    def test_two_spellings_of_one_instant_are_two_holders_to_the_chain(self) -> None:
+        # adversary cb2b6a62 A2: both spellings were parsed to one date before they were compared
+        self.a_chain_logs_each_change(TWO_SPELLINGS)
+
+    def test_the_holder_key_is_equal_exactly_when_the_fields_are_spelled_alike(self) -> None:
+        # against an exact oracle, the raw JSON tokens each text was made of; under Stop for every warning and error
+        import itertools
+        def deep(leaf: str) -> str:
+            return '{"a":' * 300 + leaf + "}" * 300
+        pids = ("9", "9.0", '"9"')
+        dirs = ('"r"', r'"\u0072"', '"r,p"', None)
+        purposes = ("null", '""', '"p"', '"2026-12-30T12:00:00Z"', '"2026-12-30T12:00:00.0000000Z"', '"2026-12-30T12:00:00+00:00"', '["p"]', deep('"one"'), deep('"two"'), None)
+        expiries = ('"2026-12-30T15:00:00.0000000Z"', '"2026-12-30T15:00:00Z"')
+        texts, spelled = [], []
+        for nonce, *fields in itertools.product(("n", "m"), pids, dirs, purposes, expiries):
+            named = zip(("ownerPid", "runDir", "purpose", "expiresUtc"), fields)
+            texts.append('{"schema":"s",' + "".join(f'"{name}":{raw},' for name, raw in named if raw is not None) + f'"nonce":"{nonce}"}}\n')
+            spelled.append(tuple(fields))
+        unread = ["", "{", "{'purpose':'p'}", '[{"purpose":"p"}]', '"x"']   # no object that JsonDocument reads: the whole text is the key
+        source = self.case / "texts.json"
+        source.write_text(json.dumps(texts + unread), encoding="utf-8")
+        got = self.ps("$WarningPreference = 'Stop'\n"
+                      f"$v = Get-Content -LiteralPath '{source}' -Raw | ConvertFrom-Json\n"
+                      "$f = @('ownerPid', 'runDir', 'purpose', 'expiresUtc')\n"
+                      "[pscustomobject]@{ keys = @($v | ForEach-Object { Get-VenueClaimHolderKey -Text $_ -Field $f -WarningAction Stop -ErrorAction Stop }); none = (Get-VenueClaimHolderKey -Text $null -Field $f) } | ConvertTo-Json -Compress")
+        keys = got["keys"]
+        self.assertEqual((keys[len(texts):], got["none"]), (unread, ""))
+        pairs = set(zip(spelled, keys))
+        self.assertEqual((len(keys) - len(unread), len(pairs), len(set(keys[:len(texts)]))), (len(texts), len(set(spelled)), len(set(spelled))), "a key stands for two spellings, or a spelling has two keys")
 
     def test_a_gate_busy_under_claim_keeps_the_ticket_and_the_leg_still_runs(self) -> None:
         rd = self.case / "lane-K"
@@ -2488,7 +2545,7 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
 
     HOLD_LINE = r"(?m)^\S+ CLAIM_HELD "   # a hold as the runner writes it, at its line's start: the words elsewhere on a line are someone's text
     # the claim line as the runner writes it, to its end: a holder's text that spells its start goes on with the rest of its own line. Groups: the line's stamp, expiresUtc
-    CLAIM_TAKEN_LINE = r"(?m)^(\S+) CLAIM_TAKEN batch=%d nonce=(\S+) expiresUtc=(\S+) renewSec=\S+ ttlSec=\S+$"
+    CLAIM_TAKEN_LINE = r"(?m)^(\S+) CLAIM_TAKEN batch=%d nonce=(\S+) expiresUtc=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{7}Z) renewSec=[0-9]+ ttlSec=[0-9]+$"
 
     def wait_for(self, predicate, what: str, timeout: float = 90.0) -> None:
         if not wait_until(predicate, timeout):
@@ -2501,8 +2558,7 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
             self.fail(f"no CLAIM_TAKEN line:\n{quoted(lambda: self.batch_log(p))}\n{quoted(lambda: Path(p.out_path).read_text(encoding='utf-8', errors='replace'))}")   # type: ignore[attr-defined]
         if len(found) > 1:   # another holder's text can spell the event too: which one is the batch's own cannot be told, so neither is taken
             self.fail(f"the log gives batch 1 more than one claim time: {sorted(found)}")
-        stamp = found.pop()[0]
-        return datetime.fromisoformat(stamp.replace("Z", "+00:00")[:26] + "+00:00" if "+" not in stamp[-6:] else stamp)
+        return datetime.fromisoformat(found.pop()[0][:26] + "+00:00")   # the pattern gives seven fraction digits and a "Z"; a datetime holds six
 
     def test_a_lease_batch_that_waited_longer_takes_the_claim_before_a_later_one_that_polls_faster(self) -> None:
         sleeper = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 180"])
@@ -3698,6 +3754,56 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         self.ps(f"[pscustomobject]@{{ rel = (Release-VenueClaim -Venue bachelor -Nonce '{foreign['nonce']}' -ClaimDir $d) }} | ConvertTo-Json -Compress")
         p.wait(timeout=180)
         self.assertEqual(p.returncode, 0, Path(p.out_path).read_text(encoding="utf-8", errors="replace"))   # type: ignore[attr-defined]
+
+    def a_batch_logs_each_change(self, changes: tuple, extra: tuple[str, ...] = ()) -> None:
+        """The chain's a_chain_logs_each_change, for the lease batch's hold line."""
+        holder = self.sleeper()
+        foreign = self.ps(f"$r = Request-VenueClaim -Venue bachelor -RunDir 'run-foreign' -Purpose foreign -TtlSec 3600 -ClaimDir $d -OwnerPid {holder.pid}\n"
+                          "[pscustomobject]@{ granted = [bool]$r.granted; nonce = $r.claim.nonce } | ConvertTo-Json -Compress")
+        self.assertTrue(foreign["granted"])
+        p = self.start_batch("K", claim_poll=1, extra=extra)
+        def holds() -> int:
+            return len(re.findall(self.HOLD_LINE, whole_records(self.capture(p))))   # stdout has every line, also one whose append to batch.log was refused
+        self.wait_for(lambda: holds() == 1, "waiting behind the foreign claim")
+        rewrite_claim(self.claim_path, (b'"nonce":"', b'"nonce":"f'))
+        time.sleep(3.0)
+        for lines, change in enumerate(changes, 2):
+            rewrite_claim(self.claim_path, change)
+            self.wait_for(lambda: p.poll() is not None or holds() >= lines, f"holder line {lines}")
+            self.assertEqual((p.poll(), holds()), (None, lines), quoted(lambda: self.capture(p)))
+        self.ps(f"[pscustomobject]@{{ rel = (Release-VenueClaim -Venue bachelor -Nonce 'f{foreign['nonce']}' -ClaimDir $d) }} | ConvertTo-Json -Compress")
+        p.wait(timeout=180)
+        self.assertEqual(p.returncode, 0, quoted(lambda: self.capture(p)))
+
+    def test_a_deeply_nested_purpose_never_ends_the_batchs_wait_whatever_its_warning_action(self) -> None:
+        # adversary cb2b6a62 A1, the lease batch
+        self.a_batch_logs_each_change(DEEP_PURPOSES, extra=("-WarningAction", "Stop"))
+
+    def test_two_spellings_of_one_instant_are_two_holders_to_the_batch(self) -> None:
+        # adversary cb2b6a62 A2, the lease batch
+        self.a_batch_logs_each_change(TWO_SPELLINGS)
+
+    def test_a_claim_line_with_a_value_the_batch_never_prints_is_no_claim_line(self) -> None:
+        # sol r16 finding 3: "renewSec=oops ttlSec=10800junk" gave a claim time. Each value of a good line is replaced in turn, and both readers of the line must refuse every one.
+        from types import SimpleNamespace
+        out = self.case / "stdout-x.txt"
+        p = SimpleNamespace(run_dir=self.case, out_path=out)
+        out.write_text("", encoding="utf-8")
+        good = {"expiresUtc": "2026-12-26T20:00:00.0000000Z", "renewSec": "600", "ttlSec": "10800"}
+        bad = {"expiresUtc": ("", "oops", "2026-12-26", "2026-12-26T20:00:00Z", "2026-12-26T20:00:00.0000000", "2026-12-26T20:00:00.0000000Zjunk", "2026-12-26T20:00:00.0000000+00:00", "x2026-12-26T20:00:00.0000000Z")}
+        for name in ("renewSec", "ttlSec"):
+            bad[name] = ("", "oops", "-1", "1.5", "0x10", good[name] + "junk", "junk" + good[name], good[name] + " more", "\u0661\u0662")
+        lines = [good, *({**good, name: value} for name, values in bad.items() for value in values), {**good, "renewSec": "oops", "ttlSec": "10800junk"}]
+        taken = []
+        for values in lines:
+            (self.case / "batch.log").write_text("T CLAIM_TAKEN batch=1 nonce=n " + " ".join(f"{k}={v}" for k, v in values.items()) + "\n", encoding="utf-8")
+            try:
+                timed = self.claim_taken_utc(p) == datetime(2026, 12, 26, 20, 0, 0, tzinfo=timezone.utc)
+            except (AssertionError, ValueError):   # ValueError: the line was taken and its expiry is no time, which the wait below shows
+                timed = False
+            if timed or self.said_by(p, self.CLAIM_TAKEN_LINE % 1):
+                taken.append(values)
+        self.assertEqual(taken, [good])
 
     def test_an_earlier_hold_by_the_book_does_not_hide_the_batchs_later_take(self) -> None:
         # sol r9 B3 on 31e8e490 (DC-03/LR-01): one ordinary hold of batch 1 voided the whole sink, so a healthy batch 2 cooldown failed

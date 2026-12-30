@@ -2827,7 +2827,8 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         if ($req.granted) { $claim = $req.claim; break }   # the claim itself keeps the line behind this batch waiting; its ticket is removed after the keeper starts (below), never out of the claim's renewal margin
         $holder = $(if ($req.claim) { "pid=$(Format-VenueLogText $req.claim.ownerPid) runDir=$(Format-VenueLogText $req.claim.runDir) purpose=$(Format-VenueLogText $req.claim.purpose)" } else { $req.state })
         # the holder is judged field by field on its text as it is (a line break and its written-out code print alike), and ordinally: -cne ignores some characters, NUL among them
-        $holderKey = $(if ($req.claim) { ConvertTo-Json -Compress -InputObject @($req.claim.ownerPid, $req.claim.runDir, $req.claim.purpose) } else { $req.state })
+        # a new nonce alone is no other holder: the line says who is waited for, and the same owner's next claim for the same work is the same answer
+        $holderKey = $(if ($req.claim) { Get-VenueClaimHolderKey -Text $req.claimText -Field ownerPid, runDir, purpose } else { $req.state })
         if (-not [string]::Equals($holderKey, $lastHolder, [StringComparison]::Ordinal)) { LogBest "CLAIM_HELD batch=$batchNo state=$($req.state) holder $holder -> wait$(if ($script:batchTicket -and $null -ne $req.PSObject.Properties['position']) { " position=$($req.position)/$(@($req.queue).Count)" })"; $lastHolder = $holderKey }
         if ([DateTime]::UtcNow.AddSeconds($ClaimPollSec) -ge $deadline) { break }
         Invoke-StrandedTicketRetry 'claim-wait'

@@ -197,7 +197,7 @@ function Invoke-VenueClaimAttempt {
         $seen = Get-VenueClaim -Venue $Venue -ClaimDir $ClaimDir
         switch ($seen.state) {
             'FREE' { continue }   # it went away between the two calls: try again
-            'LIVE' { return [pscustomobject]@{ granted = $false; state = 'LIVE'; claim = $seen.claim; path = $path; broken = @($broken) } }
+            'LIVE' { return [pscustomobject]@{ granted = $false; state = 'LIVE'; claim = $seen.claim; claimText = $seen.text; path = $path; broken = @($broken) } }
             'BUSY' { Start-Sleep -Milliseconds 100; continue }
             'STALE' {
                 $r = Remove-VenueClaimIfUnchanged -Path $path -ExpectedText $seen.text
@@ -628,7 +628,7 @@ function Request-VenueClaim {
     With -UseTicket (or a -Ticket from an earlier call) the caller first takes / refreshes its place in the line, removes stale tickets, and only the OLDEST LIVE
     ticket may try the claim; any other gets state QUEUED. Without either it is the old ticketless attempt.
     .OUTPUTS
-    [pscustomobject]@{ granted; state (TAKEN | LIVE | BUSY | QUEUED); claim (ours when granted, the holder's when LIVE or QUEUED); path; broken (one {reason; claim} per stale claim broken);
+    [pscustomobject]@{ granted; state (TAKEN | LIVE | BUSY | QUEUED); claim (ours when granted, the holder's when LIVE or QUEUED); claimText (LIVE or QUEUED only: the file text that claim was parsed from); path; broken (one {reason; claim} per stale claim broken);
     ticket (the caller's, keep it and pass it back; $null when ticketless); queue (the live tickets, oldest first); position (the caller's place, 0 when ticketless); staleTickets (one {reason; name; ticket} per stale ticket removed); note ('' or a typed line the caller logs: TICKET_PHASE_BUSY when the flip to waiting stayed BUSY for 2 s, state QUEUED) }
     -NowUtc is the clock for tickets only (a test seam); the claim's own expiry always uses the real clock.
     #>
@@ -664,7 +664,7 @@ function Request-VenueClaim {
             $mineReady = ($busyMine.Count -gt 0 -and $null -ne $busyMine[0].ticket -and (Test-VenueTicketPhaseReady $busyMine[0].ticket.phase))
             if (-not $mineReady) {
                 $busySeen = Get-VenueClaim -Venue $Venue -ClaimDir $ClaimDir
-                return [pscustomobject]@{ granted = $false; state = 'QUEUED'; claim = $busySeen.claim; path = $busySeen.path; broken = @(); ticket = $t; queue = $busyLine; position = $(if ($busyMine.Count -gt 0) { [int]$busyMine[0].position } else { 0 }); staleTickets = @()
+                return [pscustomobject]@{ granted = $false; state = 'QUEUED'; claim = $busySeen.claim; claimText = $busySeen.text; path = $busySeen.path; broken = @(); ticket = $t; queue = $busyLine; position = $(if ($busyMine.Count -gt 0) { [int]$busyMine[0].position } else { 0 }); staleTickets = @()
                     note = "TICKET_PHASE_BUSY ticket=$($t.name) phase=waiting result=$flip (the flip to waiting did not land in 2 s; queued, tried again at the next request)" }
             }
         }
@@ -688,7 +688,7 @@ function Request-VenueClaim {
     $head = @(Select-VenueHead -Live $live -MyName $t.name -MyRunDir $RunDir)
     if ($head.Count -eq 0 -or $head[0].name -cne $t.name) {
         $seen = Get-VenueClaim -Venue $Venue -ClaimDir $ClaimDir
-        return [pscustomobject]@{ granted = $false; state = 'QUEUED'; claim = $seen.claim; path = $seen.path; broken = @(); ticket = $t; queue = $live; position = $position; staleTickets = @($removed); note = '' }
+        return [pscustomobject]@{ granted = $false; state = 'QUEUED'; claim = $seen.claim; claimText = $seen.text; path = $seen.path; broken = @(); ticket = $t; queue = $live; position = $position; staleTickets = @($removed); note = '' }
     }
     $r = Invoke-VenueClaimAttempt @attemptArgs
     if ($r.granted) {
@@ -711,7 +711,7 @@ function Request-VenueClaim {
                     $seen = $null; try { $seen = Get-VenueClaim -Venue $Venue -ClaimDir $ClaimDir } catch { $seen = $null }
                     # r8 rule 7 (adversary r7 pass 3 A11): the queue returned is the census made AFTER the give-back, so the place returned is the caller's in that census (the snapshot's place could be one past it)
                     $myAfter = @($after | Where-Object { $_.name -ceq $t.name })
-                    return [pscustomobject]@{ granted = $false; state = 'QUEUED'; claim = $(if ($seen) { $seen.claim }); path = $r.path; broken = @($r.broken); ticket = $t; queue = $after; position = $(if ($myAfter.Count -gt 0) { [int]$myAfter[0].position } else { $position }); staleTickets = @($removed); note = '' }
+                    return [pscustomobject]@{ granted = $false; state = 'QUEUED'; claim = $(if ($seen) { $seen.claim }); claimText = $(if ($seen) { $seen.text }); path = $r.path; broken = @($r.broken); ticket = $t; queue = $after; position = $(if ($myAfter.Count -gt 0) { [int]$myAfter[0].position } else { $position }); staleTickets = @($removed); note = '' }
                 }
             }
         } catch { $null = $_ }
@@ -722,7 +722,7 @@ function Request-VenueClaim {
             # r8 rule 3 (adversary r7 pass 3 A4): lost only on a POSITIVE answer: no claim (FREE), a stale one, or a live one that names ANOTHER nonce. A BUSY read (the file is held, and still names this owner) is not a loss.
             $lost = $null -ne $own -and ($own.state -cin @('FREE', 'STALE') -or ($own.state -ceq 'LIVE' -and $null -ne $own.claim -and -not [string]::IsNullOrEmpty([string]$own.claim.nonce) -and [string]$own.claim.nonce -cne [string]$r.claim.nonce))
             if ($lost) {
-                return [pscustomobject]@{ granted = $false; state = 'QUEUED'; claim = $own.claim; path = $r.path; broken = @($r.broken); ticket = $t; queue = $live; position = $position; staleTickets = @($removed); note = '' }
+                return [pscustomobject]@{ granted = $false; state = 'QUEUED'; claim = $own.claim; claimText = $own.text; path = $r.path; broken = @($r.broken); ticket = $t; queue = $live; position = $position; staleTickets = @($removed); note = '' }
             }
         }
     }
@@ -773,6 +773,22 @@ function Format-VenueLogText {
     # separator in it is written as \uXXXX. A line break there would end the record and let the rest read as lines of the runner's own.
     param([AllowNull()]$Value)
     [regex]::Replace("$Value", '[\x00-\x1F\x7F-\x9F\u2028\u2029]', { param($m) '\u{0:x4}' -f [int]$m.Value[0] })
+}
+
+function Get-VenueClaimHolderKey {
+    # The holder a claim's text names, as one string to compare ordinally: the raw JSON of each -Field as the file spells it. Never the parsed values: ConvertFrom-Json makes one date of two spellings
+    # of an instant, and ConvertTo-Json warns about a deeply nested value and cuts it. It throws nothing and warns of nothing: a text JsonDocument reads no object from is its own key, whole.
+    param([AllowNull()][AllowEmptyString()][string]$Text, [Parameter(Mandatory)][string[]]$Field)
+    $doc = $null
+    try {
+        $opt = [System.Text.Json.JsonDocumentOptions]::new()
+        $opt.MaxDepth = 4096; $opt.AllowTrailingCommas = $true; $opt.CommentHandling = [System.Text.Json.JsonCommentHandling]::Skip   # ConvertFrom-Json reads 1024 levels, trailing commas and comments
+        $doc = [System.Text.Json.JsonDocument]::Parse($Text, $opt)
+        $raw = @{}   # names in any letter case, the last one of a name wins: as a caller reads them from the parsed claim
+        foreach ($p in $doc.RootElement.EnumerateObject()) { $raw[$p.Name] = $p.Value.GetRawText() }
+        return '[' + (@($Field | ForEach-Object { [string]$raw[$_] }) -join ',') + ']'
+    } catch { return $Text }
+    finally { if ($null -ne $doc) { $doc.Dispose() } }
 }
 
 function Format-VenueClaimStatus {
@@ -3309,7 +3325,7 @@ function Get-VenueDriverScriptMissing {
 }
 
 Export-ModuleMember -Function Resolve-VenueBuildCheckRoute, Get-VenueBuildManifestPath, Get-VenueClaimForCheck, New-VenueCapsProbeId, Get-VenueDriverScriptMissing, Get-VenueMainRoot, Get-VenueClaimPath, Get-VenueClaim, Get-VenueClaimStaleReason, Request-VenueClaim, Release-VenueClaim,
-    Get-VenueTicketDir, New-VenueTicket, Get-VenueTickets, Get-VenueTicketStaleReason, Get-VenueTicketProbeStaleSec, Update-VenueTicket, Remove-VenueTicket, Get-VenueClaimStatus, Format-VenueClaimStatus, Format-VenueTicketQueue, Format-VenueLogText,
+    Get-VenueTicketDir, New-VenueTicket, Get-VenueTickets, Get-VenueTicketStaleReason, Get-VenueTicketProbeStaleSec, Update-VenueTicket, Remove-VenueTicket, Get-VenueClaimStatus, Format-VenueClaimStatus, Format-VenueTicketQueue, Format-VenueLogText, Get-VenueClaimHolderKey,
     ConvertFrom-VenueGateLog, Get-VenueQuietRateTable, Format-VenueQuietRateTable, Select-VenueQuietWindow,
     Get-VenueSupplementarySpecSkip, Get-VenueSupplementaryIdle, Get-VenueStagedBuildManifest, Get-VenueStagedArtifactNames, Get-VenueRemoteJobIds, Get-VenueRemoteJobState, Invoke-VenueBoundedProcess, Complete-VenueProcess,
     Get-VenueJobResult, Request-VenueJobCancel, Read-VenueLeaseBatchReceipt, Get-VenueInterleavedLegPlan, Get-VenueLegPreLoadSample, Get-VenueLegPreLoadMean, Test-VenueLegTerminalSampleCountable, ConvertFrom-VenueSmokeHostLoad, ConvertFrom-VenueSmokeResultText, Find-VenueJsonDuplicateMember, Get-VenuePlannedLegType, Get-VenueLegHostLoad, Limit-VenueHostLoadToDeadline, Test-VenueReceiptIsExportLeg,Get-VenueReferenceHostLoadRefusal, Get-VenueReferenceArmVerdict, Get-VenueLeaseLedgerPath, Read-VenueLeaseLedger, Add-VenueLeaseLedger, Get-VenueLeaseBudgetWait, Get-VenueRunStartCap, Get-VenueLegPlaySeconds, Get-VenuePlanPlaySeconds, ConvertTo-VenueStartCapTime,Get-VenueLeaseCaps, Resolve-VenueLeaseCaps,
