@@ -280,6 +280,7 @@ private:
             SRWLOCK lock = SRWLOCK_INIT;
             std::list<QByteArray> lines;
             quint64 lost = 0;
+            bool piece = false;   // stderr ends in a part of a line of these. Only the thread that writes uses it, and there is only one.
         };
 
         struct Hold
@@ -305,7 +306,7 @@ private:
         class Patience
         {
         public:
-            Patience() noexcept
+            explicit Patience(bool &piece) noexcept : m_piece(piece)
             {
                 if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &m_writer, 0, FALSE, DUPLICATE_SAME_ACCESS))
                     m_timer = CreateThreadpoolTimer(giveUp, this, nullptr);
@@ -318,9 +319,16 @@ private:
                 if (m_writer) CloseHandle(m_writer);
             }
 
-            // Whether stderr took all of it. It asks until stderr does or refuses. One call each time, so no other record lands inside it.
-            // Not through the C stream: this thread would have its lock too, and would leave there what was given up.
-            bool write(const char *text, int size) noexcept
+            // Whether stderr took all of the line. After a piece of an earlier one it gets an end of line first, so that this one is not the
+            // rest of that.
+            bool write(const char *line, int size) noexcept { return (!m_piece || put("\n", 1)) && put(line, size); }
+
+        private:
+            static constexpr DWORD writeMs = 100, restMs = 400;
+
+            // It asks until stderr takes the text or refuses. One call each time, so no other record lands inside it. Not through the C
+            // stream: this thread would have its lock too, and would leave there what was given up.
+            bool put(const char *text, int size) noexcept
             {
                 while (m_timer)
                 {
@@ -333,15 +341,12 @@ private:
                     const int written = file >= 0 ? _write(file, text, unsigned(size)) : -1;
                     SetThreadpoolTimer(m_timer, nullptr, 0, 0);
                     WaitForThreadpoolTimerCallbacks(m_timer, TRUE);   // so that it gives up nothing later
-                    if (written == size) return true;
-                    if (!m_gaveUp || written > 0) return false;
+                    if (written >= 0) m_piece = written < size;   // 0: one byte. _write() leaves out the CR that it adds to the end of the line.
+                    if (written >= 0 || !m_gaveUp) return written == size;
                     Sleep(restMs);
                 }
                 return false;
             }
-
-        private:
-            static constexpr DWORD writeMs = 100, restMs = 400;
 
             static VOID CALLBACK giveUp(PTP_CALLBACK_INSTANCE, PVOID self, PTP_TIMER) noexcept
             {
@@ -349,6 +354,7 @@ private:
                 if (CancelSynchronousIo(patience.m_writer)) patience.m_gaveUp = true;
             }
 
+            bool &m_piece;
             HANDLE m_writer = nullptr;
             PTP_TIMER m_timer = nullptr;
             std::atomic<bool> m_gaveUp{false};
@@ -357,7 +363,7 @@ private:
         static void writeAll() noexcept
         {
             Shared &all = shared();
-            Patience patience;
+            Patience patience(all.piece);
             quint64 unwritten = 0;   // lines that the last write has lost
             bool told = true;        // false: stderr did not take the last count, nor any line since
             for (;;)
@@ -921,23 +927,24 @@ private:
             told = true;
         }
 
-        // The look before a wait, and how long that wait may be. clock() gives the ms since the launch.
+        // The look before a wait, and how long that wait may be. clock() gives the ms since the launch. One reading for both: with two, half
+        // of the limit could fall between them, and a child that is still below normal would get a whole wait.
         template <typename Clock>
         int beforeWait(Clock clock, const DynamicLookAssistSilence &silence, int most)
         {
-            apply(clock(), silence);
-            return silence.waitMs(clock(), most);
+            const qint64 now = clock();
+            apply(now, silence);
+            return silence.waitMs(now, most);
         }
 
         /* What a wait brought. read() takes the samples that came by now, tells the caller of them and gives their number. The silence up to
-         * now comes first, so that a sample does not hide that half of the limit had passed. The child then has its own class until the next
-         * look lets it give way again. */
+         * now comes first, so that a sample does not hide that half of the limit had passed, and the child does not wait for its class while
+         * the caller is told. It then has its own class until the next look lets it give way again. */
         template <typename Read>
         void afterWait(qint64 now, DynamicLookAssistSilence &silence, Read read)
         {
-            const quint32 records = read();
             apply(now, silence);
-            silence.seen(now, records);
+            silence.seen(now, read());
         }
 
     private:
