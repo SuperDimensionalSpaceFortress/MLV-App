@@ -13,7 +13,8 @@
 #   An owner comment is an ANSWER when it starts (after whitespace) with ACK: or DISTINGUISH: (case-sensitive) or holds the marker; else an ASK when HasAskText matches (the scan's rule for an OPEN PR).
 #   An ask is dated by its newest edit (updated_at, as the scan does) and is HANDLED only by an owner ANSWER issue comment strictly newer than it that NAMES it (its comment id or URL, or a quoted line only it carries);
 #   an answer that names nothing resolves the one ask that stood when it was posted (created before it, edits ignored) only when exactly one stood and that ask was not edited after it (two or more stay open; a quoted line two asks share is ambiguous); an answer that names an id
-#   that is no ask here resolves nothing. An ACK inside a review thread answers nothing (scan rule). See Get-UnhandledAsks.
+#   that is no ask here resolves nothing, and neither does one that quotes text which is not the line of exactly one ask and of no other owner comment (r16: a quote always points at
+#   something; a quoted line under 20 characters names nothing, so name the comment id instead). An ACK inside a review thread answers nothing (scan rule). See Get-UnhandledAsks.
 #   r7 (pass 7, one rule for the class "replay certainty drawn from history that may be incomplete, reordered or aliased"): a decision is drawn only from evidence that existed,
 #   complete, when the reply was POSTED. So an edited untargeted reply resolves nothing (its text at posting is unknown); a deletion is dated by GitHub's own Date header, never the
 #   host clock, and with no Date it is a comment that may have stood at any later reply; history that cannot be read back is UNKNOWN, never silence; history is bound to the owner
@@ -34,7 +35,7 @@
 #   The k-th request (k >= 2, counted per pass) of one name reads <name>.r<k>.resp.txt when that file exists, so a fixture can change between two reads of the same page.
 # A multi-page endpoint is read twice and trusted only when the second read starts with the rows (id + updated_at) of the first (a deletion between page reads shifts a comment off both pages);
 # every issues endpoint is read completely, all its pages, before the first review endpoint. A line the owner QUOTES ("> ...") is never read for ids, URLs or the marker: it hashes to a
-# line and, when it holds a comment link, marks the reply as targeted without naming an ask. A 304 is trusted only when its ETag (if it has one) is the one that was sent.
+# line, and any quoted text marks the reply as targeted without naming an ask. A 304 is trusted only when its ETag (if it has one) is the one that was sent.
 param(
     [Parameter(Mandatory = $true)][string]$StateFile,
     [string]$Repo,
@@ -653,7 +654,7 @@ function Remove-ForeignRefs([string]$Body, [long]$Pr) {
     return $sb.ToString()
 }
 # What the owner AUTHORED vs what the owner QUOTED (r6 B2): a line that starts with ">" (after whitespace) is quoted context, the same line test Get-LineHashes uses.
-# Ids, URLs and the marker are read from the authored lines only; a comment link inside a quote only marks the reply as targeted (qr), it never names an ask.
+# Ids, URLs and the marker are read from the authored lines only; any text inside a quote only marks the reply as targeted (qr), and a comment link there never names an ask.
 # Which lines are quoted: a line that starts with ">" is, and so is a line without one that CommonMark reads INTO that quote (lazy continuation: the renderer puts "> a" + "b"
 # into one blockquote), pass 5 A3. The same flags feed Get-LineHashes, so ids, marker and line hashes always agree on what was quoted.
 # r13: whether a line is lazy is asked of the CommonMark parser itself (Markdig, the one the scan uses), never of line patterns: only paragraph text left open takes a lazy
@@ -744,8 +745,8 @@ function Get-LineHashes([string]$Body, [bool]$Quoted) {
 # The asks of one PR that no owner reply has resolved, issue asks first, then review asks (both modes read this one function).
 # A reply resolves an ask only when it is NEWER than the ask's last edit (strict) and either
 #   - names it (a comment id / URL in the reply, or a quoted line that only that ask carries): then it resolves exactly the asks it names, and one that names no ask here resolves nothing; or
-#   - names nothing: then it resolves the one ask that stood when it was posted (created before it; asks answered earlier or posted after it do not stand; a later edit does not remove an ask from the set it saw), and only when exactly one stood and its revision is not newer than the reply; with two or more it resolves none, and an edit of B never lets the old reply transfer to A (Dot r2 B2).
-# A quoted line that two asks share names neither (ambiguous). Every doubt keeps the ask open: a wake is cheap, a silence is not. Review-thread replies answer nothing (the scan's rule).
+#   - names and quotes nothing: then it resolves the one ask that stood when it was posted (created before it; asks answered earlier or posted after it do not stand; a later edit does not remove an ask from the set it saw), and only when exactly one stood and its revision is not newer than the reply; with two or more it resolves none, and an edit of B never lets the old reply transfer to A (Dot r2 B2).
+# A quoted line that two asks share, or an ask and another owner comment, names neither (ambiguous). LIMIT: only owner comments are compared. Every doubt keeps the ask open: a wake is cheap, a silence is not. Review-thread replies answer nothing (the scan's rule).
 # -NoBare: one endpoint was read over several pages, which are not one snapshot (a deletion between page reads shifts an older comment past the page boundary), so the set
 # of asks that stood is not known and an untargeted reply resolves nothing (pass 3 A13/A14).
 # -LostAt (r12, pass 12 A8): the PR's history was rebuilt after it was lost, and a comment deleted before this moment is gone without a tombstone: a reply posted at or before
@@ -764,7 +765,7 @@ function Get-UnhandledAsks($IssueRows, $PullRows, [bool]$NoBare = $false, $LostA
             $made = ToUtc $c.created; $upd = ToUtc $c.updated
             if ($c.kind -eq 'ask') { $asks.Add(@{ src = $pair[0]; id = [string]$c.id; row = $c; made = $made; at = $upd; done = $false; doneEff = $null; over = [bool]$c['qx'] }) }
             # every other owner row, answers included whatever their stamps: one stamped in the reply's own second may have been an ask edited inside that second (pass 3 A2)
-            else { $edited.Add(@{ src = $pair[0]; id = [string]$c.id; made = $made; at = $upd }) }
+            else { $edited.Add(@{ src = $pair[0]; id = [string]$c.id; made = $made; at = $upd; lh = @($c['lh']); lx = [bool]$c['lx'] }) }
         }
     }
     $answers = @(@($IssueRows) | Where-Object { $_.kind -eq 'answer' } | Sort-Object { ToUtc $_.updated }, { ToUtc $_.created }, { $_.id })
@@ -797,16 +798,16 @@ function Get-UnhandledAsks($IssueRows, $PullRows, [bool]$NoBare = $false, $LostA
             }
             if ($hit.Count -eq 1 -and -not $named.Contains($hit[0])) { $named.Add($hit[0]) }
         }
-        # an answer whose quoted lines overflow the cap quotes something: it is targeted, but its quotes name nothing for sure (A4)
-        # an answer that quotes a comment link (qr) was pointed at something too: it is targeted, and the quoted link names nothing (r6 B2)
+        # an answer that quotes ANY text (qr) was pointed at the comment it quotes, so it is targeted, and a quote that names no ask closes none: not a line past the cap (A4), not a
+        # comment link (r6 B2), not a line of a comment that is no ask, of another account, or of nobody, however short (r16, pass 13 A2)
         if ($r['qx'] -or $r['qr']) { $targeted = $true }
         foreach ($h in @($r.qh)) {
             if (-not $h -or $r['qx']) { continue }
             # a reliable carrier carried this line, unchanged, strictly before the reply's text existed
             $reliable = @($asks | Where-Object { $_.at -lt $eff -and @($_.row.qh) -contains [string]$h })
-            if ($reliable.Count -eq 0 -and $unsureQ -eq 0) { continue }
-            $targeted = $true
-            if ($reliable.Count -eq 1 -and $unsureQ -eq 0 -and -not $named.Contains($reliable[0])) { $named.Add($reliable[0]) }
+            # an owner comment that is no ask and carries the line too (or more lines than are kept) may be the one that was quoted: the line then names neither (r16, pass 13 A2)
+            $alsoIn = @($edited | Where-Object { -not ($_.src -eq 'issue' -and $_.id -eq $self) -and $_.made -le $eff -and ($_.lx -or $_.lh -contains [string]$h) })
+            if ($reliable.Count -eq 1 -and $alsoIn.Count -eq 0 -and $unsureQ -eq 0 -and -not $named.Contains($reliable[0])) { $named.Add($reliable[0]) }
         }
         if ($targeted) {
             # doneEff: when the answer that closed it had its current text; a later bare reply counts the ask as gone only when that moment is STRICTLY before it was posted
@@ -881,13 +882,15 @@ function ConvertTo-OwnerRows($Rows, [long]$Pr, $Prior = $null) {
         # "ACK: ready") are still two texts, and only the digest tells them apart
         $bodyDigest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($body))).Substring(0, 16).ToLowerInvariant()
         # reply targeting keeps hashes and ids only, never text: an answer names the comment ids it addresses (in its AUTHORED lines) and hashes the lines it quotes; an ask hashes its own lines.
-        # A comment link inside the quote does not name an ask, but the reply was pointed at something: qr marks it targeted (it never falls back to the bare-ACK rule) (r6 B2).
+        # A quote does not have to name an ask, but the reply was pointed at something: qr marks any quoted text, and such a reply never falls back to the bare-ACK rule (r6 B2; r16).
         if ($kind -eq 'answer') {
             $row.ids = @(Get-NamedCommentIds $sp.authored $Pr)
-            $row.qr = [bool](@(Get-NamedCommentIds $sp.quoted $Pr).Count -gt 0)
+            $row.qr = [bool]($sp.quoted -match '\S')
             $lh = Get-LineHashes $body $true; $row.qh = @($lh.h); $row.qx = [bool]$lh.over
         }
-        elseif ($kind -eq 'ask') {
+        # lh, lx: the lines a comment that is no ask carries itself, so a quote of one of them is never taken for a quote of an ask (r16, pass 13 A2)
+        if ($kind -ne 'ask') { $lh = Get-LineHashes $body $false; $row.lh = @($lh.h); $row.lx = [bool]$lh.over }
+        else {
             $lh = Get-LineHashes $body $false; $row.qh = @($lh.h); $row.qx = [bool]$lh.over
             # a digest of the whole body (never the text): the wake key tells two revisions apart even when they share an updated_at second (A20)
             $row.bh = $bodyDigest
@@ -945,7 +948,8 @@ $repoKey = $Repo.ToLowerInvariant()
 # v8 (r11, sol r8 B7): gh reads GH_HOST, so one owner/repo slug on another GitHub host is another repository: the host is part of the binding (unset = github.com, gh's default).
 $hostKey = if ([string]::IsNullOrWhiteSpace($env:GH_HOST)) { 'github.com' } else { $env:GH_HOST.Trim().ToLowerInvariant() }
 # v9 (r12, pass 12 A1): every owner row's sig carries its body digest, so a v8 sig of an answer is not comparable (history from it keeps ed, never sig)
-$binding = "rows.v9|owner=$($ownerKey.Length):$ownerKey|marker=$($AckMarker.Length):$AckMarker|repo=$($repoKey.Length):$repoKey|host=$($hostKey.Length):$hostKey|ask=$askFnHash"
+# v10 (r16, pass 13 A2): rows that are no ask carry lh and lx, and qr marks any quoted text (a v9 row marks a quoted comment link only)
+$binding = "rows.v10|owner=$($ownerKey.Length):$ownerKey|marker=$($AckMarker.Length):$AckMarker|repo=$($repoKey.Length):$repoKey|host=$($hostKey.Length):$hostKey|ask=$askFnHash"
 # Rows kept for HISTORY only (pass 3 A3): ids and times, no etag, kind=edited. They answer no 304 (etag '') and classify nothing; they only let the next full read see that
 # a comment the watcher saw before is gone (its tombstone), after a binding change or while a PR is closed.
 # A row (or an entry) that cannot be read back is LOST history, never skipped in silence (pass 7 A3): the entry carries lost=true, and the pass that would rely on it reports
@@ -962,7 +966,7 @@ function ConvertTo-HistoryEntry($Entry, [bool]$KeepSig = $true) {
         if ($r -isnot [hashtable] -or $r['id'] -isnot [string] -or $r['id'] -notmatch '^\d{1,20}$') { $lost = $true; continue }
         $c = ToUtc $r['created']; $u = ToUtc $r['updated']
         if ($null -eq $c -or $null -eq $u -or $u -lt $c) { $lost = $true; continue }
-        $h = @{ id = $r['id']; created = (Fmt $c); updated = (Fmt $u); kind = 'edited'; ids = @(); qh = @(); qx = $false; qr = $false; tomb = ($r['tomb'] -is [bool] -and $r['tomb']) }
+        $h = @{ id = $r['id']; created = (Fmt $c); updated = (Fmt $u); kind = 'edited'; ids = @(); qh = @(); qx = $false; qr = $false; lh = @(); lx = $false; tomb =($r['tomb'] -is [bool] -and $r['tomb']) }
         # an edit flag or a sig of the wrong type cannot say what it knew: that row's edit history is lost
         if ($r.ContainsKey('ed') -and $r['ed'] -isnot [bool]) { $lost = $true } elseif ($r['ed']) { $h.ed = $true }
         if ($r.ContainsKey('sig') -and $r['sig'] -isnot [string]) { $lost = $true } elseif ($KeepSig -and $r['sig'] -is [string] -and $r['sig'] -ne '') { $h.sig = $r['sig'] }
@@ -1069,6 +1073,9 @@ function Test-CachedRow($R, [string]$Shape) {
     # an ask carries its body digest (the wake key needs it); no other row has one
     if ($R['kind'] -ceq 'ask') { if ($R['bh'] -isnot [string] -or $R['bh'] -cnotmatch '^[0-9a-f]{16}$') { return $false } }
     elseif ($R.ContainsKey('bh')) { return $false }
+    # every other row carries its own lines (r16): without them a quote of this comment would read as a quote of an ask
+    elseif ($R['lx'] -isnot [bool] -or $R['lh'] -isnot [array] -or @($R['lh']).Count -gt $script:LineCap) { return $false }
+    else { foreach ($v in $R['lh']) { if ($v -isnot [string] -or $v -cnotmatch '^[0-9a-f]{16}$') { return $false } } }
     return $true
 }
 function Get-CachedEntry($Entry, [string]$Shape = 'owner') {
@@ -1226,7 +1233,7 @@ function Invoke-Pass([int]$PassNo) {
                         # never earlier than the row's own last revision or its creation: the host clock may have stepped back (pass 5 A12)
                         $seenGone = $goneAt
                         foreach ($tv in @((ToUtc $old['created']), (ToUtc $old['updated']))) { if ($null -ne $tv -and $tv -gt $seenGone) { $seenGone = $tv } }
-                        $kept.Add(@{ id = [string]$old['id']; created = [string]$old['created']; updated = (Fmt $seenGone); kind = 'edited'; ids = @(); qh = @(); qx = $false; qr = $false; tomb = $true })
+                        $kept.Add(@{ id = [string]$old['id']; created = [string]$old['created']; updated = (Fmt $seenGone); kind = 'edited'; ids = @(); qh = @(); qx = $false; qr = $false; lh = @(); lx = $false; tomb = $true })
                     }
                 }
                 $pe[$ep] = @{ etag = $res.etag; multipage = [bool]$res.multipage; rows = @($kept) }
