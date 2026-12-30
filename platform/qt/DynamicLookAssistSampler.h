@@ -220,6 +220,7 @@ public:
         bool checkDarkFrame = false;
         QByteArray liveDarkFrame;
         std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
+        std::chrono::steady_clock::time_point startedAt;    // when the worker took the task; it sets this itself
         // Private clips metered in parallel. Part of the job, so that a child process uses the player's count.
         int workerCount = qBound( 1, QThread::idealThreadCount() / 4, 4 );
     };
@@ -311,8 +312,8 @@ public:
     {
         qint64 launchMs = -1;        // the child process had started
         qint64 firstSampleMs = -1;   // the player read the first progress record, and
-        qint64 lastSampleMs = -1;    // the last one (it looks every 20 ms)
-        qint64 samples = -1;         // progress records: one for each scheduled frame, the copied anchor included
+        qint64 lastSampleMs = -1;    // the last one (it looks every 20 ms). These two do not tell the gaps between the others.
+        qint64 samples = -1;         // progress records: one for each scheduled frame, not one for the render of the anchor
         qint64 cpuMs = -1;           // user and kernel time of all threads of the child
         qint64 readMb = -1;          // all that the child read, in 10^6 bytes, rounded
     };
@@ -406,7 +407,8 @@ public:
         int workersSampled = 0;
         bool allSamplesMeasured = false;
         bool sourceIdentityMatched = false;
-        ChildTimes times;                                          // its three times count from the call of the isolated sampler
+        ChildTimes times;                                          // its three times count from the call of the isolated sampler,
+        qint64 calledMs = 0;                                       // which came this long after Job::startedAt, as it read the clock itself
     };
     /* Called on the worker thread, which it may block. It must return soon after the cancellation query turns true, and may
      * keep neither callback. */
@@ -557,8 +559,7 @@ public:
                 std::move( receiverAlive ),
                 std::move( onComplete ),
                 std::move( onProgress ),
-                std::move( isolated ),
-                std::chrono::steady_clock::time_point()
+                std::move( isolated )
             };
             m_hasPending = true;
             m_inFlightGeneration->store( gen, std::memory_order_release );
@@ -657,7 +658,6 @@ private:
         CompletionCallback onComplete;
         ProgressCallback onProgress;
         IsolatedSampler isolated;
-        std::chrono::steady_clock::time_point startedAt;
     };
 
     // Each private clip owns separate RAW state. Cloning only the grade would
@@ -807,8 +807,6 @@ private:
         }
         if( task.isolated && !task.job.requireDarkFrame )
         {
-            const qint64 beforeTheCall = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - task.startedAt ).count();
             IsolatedOutcome outcome = task.isolated( task.job, isCancelled, forwardProgress );
             if( isCancelled() )
             {
@@ -833,7 +831,7 @@ private:
                     result.child = outcome.times;
                     for( qint64 *ms : { &result.child.launchMs, &result.child.firstSampleMs, &result.child.lastSampleMs } )
                         if( *ms != -1 )   // the record counts from the start of the task
-                            *ms = qMin<qint64>( *ms, INT64_MAX - beforeTheCall ) + beforeTheCall;
+                            *ms = qMin<qint64>( *ms, INT64_MAX - outcome.calledMs ) + outcome.calledMs;
                     result.curve = std::move( outcome.curve );
                     deliver( task, std::move( result ) );
                     return;
@@ -1006,7 +1004,7 @@ private:
         result.allSamplesMeasured = result.success && result.allSamplesMeasured
             && result.workersSampled > 0 && task.job.rawStateMatches;
         result.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - task.startedAt ).count();
+            std::chrono::steady_clock::now() - task.job.startedAt ).count();
         std::unique_lock<std::mutex> deliveryLock( *m_deliveryMutex );
         if( !m_acceptingDeliveries || m_stopped->load( std::memory_order_acquire ) ) return;
         if( m_generation->load( std::memory_order_acquire ) != task.job.generation ) return;
@@ -1078,7 +1076,7 @@ private:
             m_hasPending = false;
             m_busy = true;
             lock.unlock();
-            task.startedAt = std::chrono::steady_clock::now();
+            task.job.startedAt = std::chrono::steady_clock::now();
             ++m_activity;
             executeTask( task );
             ++m_activity;

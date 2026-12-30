@@ -98,7 +98,6 @@ _MAX_SAMPLES = 48                 # LookAssistDynamicConfig::maxKeyframes, which
 # The writer divides a signed 64-bit count of 100 ns, and an unsigned one of bytes.
 _MAX_CHILD_CPU_MS = (2**63 - 1) // 10000
 _MAX_CHILD_READ_MB = (2**64 - 1) // 1000000
-_FIRST_SAMPLE_MS, _NO_PROGRESS_MS = 120000, 60000     # DynamicLookAssistProcessOptions, which the player leaves at their defaults
 _MAX_PROCESSORS = 2048            # the most logical processors that one Windows can have
 _MAX_READ_MB_PER_MS = 10000       # ten terabytes in a second, more than the memory of any machine gives
 _SLIDER_LIMITS = {"exp": (-400, 400), "temp": (2000, 10000), "tint": (-100, 100)}
@@ -161,11 +160,13 @@ def _schedule_has(span, samples, frames=()):
     return set(inner) <= {(2 * at * span + gaps) // (2 * gaps) for at in range(_MAX_SAMPLES)}
 
 
-def _child_can_have(launched, first, last, elapsed, samples, cpu, read):
-    """Whether one child can have these times and these two numbers of its job object, which are read together or not at all."""
-    # DynamicLookAssistProcessOptions: a sample that is first seen after that much silence is not taken.
-    if not (0 <= launched <= first <= last <= elapsed
-            and first - launched <= _FIRST_SAMPLE_MS and last - first <= _NO_PROGRESS_MS * (samples - 1)):
+def _child_can_have(launched, first, last, elapsed, cpu, read):
+    """Whether one child can have these times and these two numbers of its job object, which are read together or not at all.
+
+    How far apart the times are says nothing here: the player ends a child that was silent for too long, and the log does not have
+    the single gaps that it judged.
+    """
+    if not 0 <= launched <= first <= last <= elapsed:
         return False
     if cpu == -1 or read == -1:
         return cpu == read
@@ -548,7 +549,7 @@ def dynamic_replay(rows, arm):
                 # A child reports each frame of its schedule once. A sampler that ran in the player has no child to tell of.
                 possible = _schedule_has(cut_out - cut_in, samples) if state == "sampling" else 2 <= samples <= _MAX_SAMPLES
                 if (set(times) != {"-1"} if mode == "inprocess" else
-                        not possible or not _child_can_have(launched, first, last, int(fields["elapsed_ms"]), samples, cpu, read)):
+                        not possible or not _child_can_have(launched, first, last, int(fields["elapsed_ms"]), cpu, read)):
                     return events, f"{arm}: impossible times of the sampler child at line {number}"
             if state == "sampling":
                 state = "sampled"

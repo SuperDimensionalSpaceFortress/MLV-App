@@ -734,18 +734,20 @@ class DynamicCompletionTests(unittest.TestCase):
             source = "".join(re.findall(r'"([^"]*)"', stream.read().split("QString recordFields() const", 1)[1].split("ProgressCallback", 1)[0]))
         self.assertIn(re.sub(r"=-?\d+", "=", unread), re.sub(r"=%\d+", "=", source))   # the names and the order that the player writes
         no_use = child.replace("cpu_ms=6400", "cpu_ms=-1").replace("read_mb=212", "read_mb=-1")   # Windows did not tell what the job used
-        # The largest numbers that a child can have in the time that it had, and in a record of any length. The longest silence that the
-        # player allows. And the other schedules that have the four keys.
+        # The largest numbers that a child can have in the time that it had, and in a record of any length. Times that are far apart, which
+        # the player has judged and the log cannot. And the other schedules that have the four keys.
         busy = child.replace("cpu_ms=6400", f"cpu_ms={(1840 + 16) * 2048}").replace("read_mb=212", f"read_mb={(1840 + 16) * 10000}")
         most = child.replace("cpu_ms=6400", f"cpu_ms={(2**63 - 1) // 10000}").replace("read_mb=212", f"read_mb={(2**64 - 1) // 1000000}")
         ages = written.replace("elapsed_ms=1840", f"elapsed_ms={2**62}")
-        slow = written.replace("elapsed_ms=1840", "elapsed_ms=1920140")
-        silent = child.replace("launch_ms=41 first_sample_ms=900 last_sample_ms=1790", "launch_ms=10 first_sample_ms=120010 last_sample_ms=1920010")
+        apart = [(written.replace("elapsed_ms=1840", f"elapsed_ms={elapsed}"), child.replace(
+            "launch_ms=41 first_sample_ms=900 last_sample_ms=1790", f"launch_ms=10 first_sample_ms={first} last_sample_ms={last}"))
+            for elapsed, first, last in ((1920140, 120010, 1920010), (130021, 130010, 130020), (1920140, 20, 1920120), (1920140, 20, 1800021),
+                                         (120011, 120011, 120011))]
         others = [child.replace("samples=31", f"samples={count}") for count in (4, 7, 10, 16, 19, 46)]
         logs = [good] + [good.replace(written, written + more) for more in [child, no_use, busy] + others]
         inside = written.replace("mode=child", "mode=inprocess")
-        logs += [good.replace(written, record) for record in (inside + unread, ages + most, slow + silent)]
-        self.assertEqual(13, len(set(logs)))
+        logs += [good.replace(written, record) for record in [inside + unread, ages + most] + [old + new for old, new in apart]]
+        self.assertEqual(17, len(set(logs)))
         for control, treatment in itertools.product(logs, repeat=2):
             self.assertEqual(("identical", [], []), self._strict(control, treatment))
         for old, new in (("mode=child", "mode=other"), ("fallback=none", "fallback=late"), ("elapsed_ms=1840", "elapsed_ms=-1"),
@@ -780,10 +782,6 @@ class DynamicCompletionTests(unittest.TestCase):
             ("child_cpu_ms=6400", "child_cpu_ms=922337203685477"), ("child_read_mb=212", "child_read_mb=18446744073709"),
             ("child_cpu_ms=6400", f"child_cpu_ms={(1840 + 16) * 2048 + 1}"), ("child_read_mb=212", f"child_read_mb={(1840 + 16) * 10000 + 1}")]]
         impossible += [(ages, most.replace(old, new)) for old, new in (("922337203685477", "922337203685478"), ("18446744073709", "18446744073710"))]
-        # A child that said nothing for longer than the player waits (4df81e6b): before its first sample, and between two of them.
-        impossible += [(written.replace("elapsed_ms=1840", f"elapsed_ms={elapsed}"), child.replace(
-            "launch_ms=41 first_sample_ms=900 last_sample_ms=1790", f"launch_ms=10 first_sample_ms={first} last_sample_ms={last}"))
-            for elapsed, first, last in ((130021, 130010, 130020), (1920140, 20, 1920120), (1920140, 20, 1800021), (120011, 120011, 120011))]
         # And a time in another spelling, which is no time, also when both arms have it.
         impossible += [(written, more) for more in (
             child.upper(), child.replace("=", ":"), child.replace(" launch_ms=", " LAUNCH_MS="), child.replace(" launch_ms=", " launch_ms:"),
@@ -795,6 +793,44 @@ class DynamicCompletionTests(unittest.TestCase):
                 self.assertNotIn(bad, logs)
                 self.assertEqual("differs", self._strict(bad, bad)[0])
                 self.assertEqual("differs", self._strict(good, bad)[0])
+
+    def _two_samples(self, launched, first, last, elapsed, keys="0:0:6000:0;90:30:5700:2"):
+        """A log of a grade measured at both ends of the cut, without the times of the child, and the same log with them."""
+        old = self._healthy().replace(self.done, completion(keys)).replace("elapsed_ms=1840", f"elapsed_ms={elapsed}")
+        written = re.search(r"curve_sha256=[a-f0-9]{64}(?=\n)", old).group(0)
+        times = f" launch_ms={launched} first_sample_ms={first} last_sample_ms={last} samples=2 child_cpu_ms=10 child_read_mb=1"
+        return old, old.replace(written + "\n", written + times + "\n", 1)
+
+    def test_a_log_of_a_player_that_was_held_up_between_its_two_clocks_is_read(self):
+        # The literal numbers of the key on ac56540a. The watchdog saw the two samples at 4999 and 64998 ms, 59999 apart, and took them.
+        old, new = self._two_samples(10, 20, 64999, 65010)
+        self.assertIn("elapsed_ms=65010", new)
+        self.assertEqual(old.count("samples=2 "), new.count("samples=2 ") - 1)
+        for arms in ((old, new), (new, old), (new, new)):
+            self.assertEqual(("identical", [], []), self._strict(*arms))
+        # Another grade is still another grade, whichever arm has the times.
+        for arms in itertools.permutations((*self._two_samples(10, 20, 64999, 65010), *self._two_samples(10, 20, 64999, 65010, "0:0:6000:0;90:31:5700:2")), 2):
+            same = ("90:30:5700:2" in arms[0]) == ("90:30:5700:2" in arms[1])
+            self.assertEqual("identical" if same else "differs", self._strict(*arms)[0])
+
+    def test_every_run_that_the_watchdog_took_is_read(self):
+        # Both limits from both sides, and a log clock that was read up to a minute before the watchdog's: all that it took is a valid log.
+        taken = refused = 0
+        for seen, gap in itertools.product((20, 4999, 60000, 119999, 120000), (0, 1, 30000, 59998, 59999, 60000, 60001)):
+            for before_first, before_last in itertools.product((0, 1, 4979, 59999), repeat=2):
+                first, last = 10 + seen - before_first, 10 + seen + gap - before_last
+                if not 10 <= first <= last:
+                    continue
+                if seen >= 120000 or gap >= 60000:
+                    refused += 1      # the player ends such a child, and the record is one of its own sampler
+                    continue
+                taken += 1
+                old, new = self._two_samples(10, first, last, 10 + seen + gap)
+                with self.subTest(seen=seen, gap=gap, before_first=before_first, before_last=before_last):
+                    self.assertEqual(("identical", [], []), self._strict(old, new))
+                    self.assertEqual(("identical", [], []), self._strict(new, old))
+        self.assertGreater(taken, 100)
+        self.assertGreater(refused, 50)
 
     def test_the_schedule_rule_is_the_one_of_the_player(self):
         # lookAssistDynamicSampleFrames, step by step for every cut of up to 200 frames, against the rule that works without the step.

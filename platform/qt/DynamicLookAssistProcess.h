@@ -18,7 +18,6 @@
 #include "DynamicLookAssistSource.h"
 
 #include <QDir>
-#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -69,15 +68,21 @@ public:
     void seen(qint64 now, quint32 records)
     {
         if (records == m_records) return;
+        if (!m_records) m_first = now;
         m_records = records;
         m_since = now;
     }
+
+    // When the first sample and the last one were seen, for the log: the same numbers that the limits were asked with. -1: none yet.
+    qint64 firstSeenMs() const { return m_first; }
+    qint64 lastSeenMs() const { return m_records ? m_since : -1; }
 
 private:
     qint64 left(qint64 now) const { return (m_records ? m_nextMs : m_firstMs) - (now - m_since); }
 
     const int m_firstMs;
     const int m_nextMs;
+    qint64 m_first = -1;
     qint64 m_since = 0;
     quint32 m_records = 0;
 };
@@ -174,6 +179,12 @@ public:
 
 private:
     using ClipCopy = Sampler::ClipCopy;
+    using Clock = std::chrono::steady_clock;   // the sampler's
+
+    static qint64 msBetween(Clock::time_point from, Clock::time_point to)
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(to - from).count();
+    }
 
     // The clip as the player has it open.
     struct OpenClip
@@ -647,7 +658,7 @@ private:
     static Outcome run(const Sampler::Job &job, const OpenClip &open, Request::Writer writer, const Options &options,
                        const std::function<bool()> &cancelled, const Sampler::ProgressCallback &progress)
     {
-        const auto calledAt = std::chrono::steady_clock::now();
+        const auto calledAt = Clock::now();   // read here, so that no time is lost between the sampler and this call
         const QByteArray &openStamp = open.stamp;
         const auto *app = QCoreApplication::instance();
         if (!app || QThread::currentThread() == app->thread()) return fallback(QStringLiteral("wrong_thread"));
@@ -731,22 +742,12 @@ private:
         child.setStandardOutputFile(QProcess::nullDevice());   // the decoder logs there
         child.setReadChannel(QProcess::StandardError);
         if (cancelled()) return {};
-        QElapsedTimer clock;
-        clock.start();
+        const auto launchAt = Clock::now();
+        const auto sinceLaunch = [launchAt] { return msBetween(launchAt, Clock::now()); };
         bool stopped = false;
         if (!jobObject.start(child, cancelled, stopped)) return stopped ? Outcome() : fallback(QStringLiteral("launch_failed"));
+        const qint64 launchedMs = sinceLaunch();
         const qint64 pid = child.processId();
-        Sampler::ChildTimes times;
-        const auto sinceCall = [calledAt]() -> qint64 {
-            return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - calledAt).count();
-        };
-        times.launchMs = sinceCall();
-        qint64 readAt = -1;   // one time for all records of a read: what the caller does with one is not the child's time
-        const auto noteProgress = [&](int completed, int total) {
-            times.lastSampleMs = readAt;
-            if (times.firstSampleMs == -1) times.firstSampleMs = readAt;
-            if (progress) progress(completed, total);
-        };
 
         if (child.write(packet) != packet.size()) return fallback(QStringLiteral("request_not_sent"));
         child.closeWriteChannel();
@@ -755,18 +756,27 @@ private:
         for (;;)
         {
             if (cancelled()) return {};
-            if (child.state() != QProcess::NotRunning) child.waitForFinished(silence.waitMs(clock.elapsed(), 20));
+            if (child.state() != QProcess::NotRunning) child.waitForFinished(silence.waitMs(sinceLaunch(), 20));
             const bool ended = child.state() == QProcess::NotRunning;   // read after this: an ended child has nothing more
             const QByteArray bytes = child.readAllStandardError();
-            readAt = sinceCall();
-            const qint64 now = clock.elapsed();
+            // The one time of this read, for the limits and for the log, and for all its records: what the caller does with one is
+            // not the child's time. Nothing is allocated for the log in this loop, where nothing would catch a failure of that.
+            const qint64 now = sinceLaunch();
             const QString late = silence.late(now);
             if (!late.isEmpty()) return fallback(late);
-            if (!frames.feed(bytes, noteProgress)) return fallback(QStringLiteral("bad_reply"));
+            if (!frames.feed(bytes, progress)) return fallback(QStringLiteral("bad_reply"));
             silence.seen(now, frames.records());
             if (ended) break;
         }
         if (cancelled()) return {};
+        Sampler::ChildTimes times;
+        const qint64 beforeLaunch = msBetween(calledAt, launchAt);
+        times.launchMs = beforeLaunch + launchedMs;
+        if (frames.records())
+        {
+            times.firstSampleMs = beforeLaunch + silence.firstSeenMs();
+            times.lastSampleMs = beforeLaunch + silence.lastSeenMs();
+        }
         times.samples = frames.records();
         jobObject.readUse(times);   // the child has ended, and its job still counts it
         if (child.exitStatus() != QProcess::NormalExit) return fallback(QStringLiteral("child_crashed"));
@@ -799,6 +809,7 @@ private:
         outcome.sourceIdentityMatched = !openStamp.isEmpty()
             && (job.expectedSourceStamp.isEmpty() || openStamp == job.expectedSourceStamp);
         outcome.times = times;
+        if (job.startedAt != Clock::time_point()) outcome.calledMs = msBetween(job.startedAt, calledAt);
         return outcome;
     }
 
