@@ -677,6 +677,8 @@ private slots:
     void curveText_aFailedDefaultGradationNeverKeepsTheOtherClip();
     void curveText_aLoadedDefaultGradationNeverShowsAStraightLine();
     void curveText_theStraightLineComesOnlyAfterAFailedInstall();
+    void curveText_aSavedDefaultIsStillTheDefault();
+    void curveText_theDefaultGradationIsKnownByItsPoints();
     void curveText_aUsableGradationKeepsTheLastGoodCurveOnAFailure();
     void curveText_aUsableHueTextIsDrawnPointByPoint();
     void curveText_healthyTextsSurviveTheWidgets();
@@ -8224,13 +8226,18 @@ void GuiSmokeTest::curveText_theFlatHueCurveNeedsNoMemory()
     QCOMPARE(kept.join(QLatin1Char(' ')), QString());
 }
 
-/* sol r2: the gradation texts for which the widget puts the default curve: every text without a usable curve, and the
- * text of ReceiptSettings, which is what an empty <gradationCurve/> of a receipt is loaded as. */
+/* sol r2, r6: the gradation texts that give the default curve in the widget: every text without a usable curve, the text
+ * of ReceiptSettings, and the default as the widget itself writes it into a receipt (1e-05 where that one has 1e-5). */
+static bool isDefaultGradation(const curve_text_cases::Case &c)
+{
+    return curve_text_cases::expected(c, curve_text_cases::kDefaultGradation)
+           == QString::fromLatin1(curve_text_cases::kDefaultGradation);
+}
+
 static std::vector<curve_text_cases::Case> gradationTextsThatBecomeTheDefault()
 {
     std::vector<curve_text_cases::Case> cases;
-    for( const curve_text_cases::Case &c : curve_text_cases::gradation() )
-        if( !c.healthy() || curve_text_cases::text(c) == ReceiptSettings().gradationCurve() ) cases.push_back(c);
+    for( const curve_text_cases::Case &c : curve_text_cases::gradation() ) if( isDefaultGradation(c) ) cases.push_back(c);
     return cases;
 }
 
@@ -8243,7 +8250,7 @@ void GuiSmokeTest::curveText_aFailedDefaultGradationNeverKeepsTheOtherClip()
     const auto restore = qScopeGuard([]() { curve_engine_recorder::clear(); });
     const std::unique_ptr<processingObject_t> processing(new processingObject_t{});
     const std::vector<curve_text_cases::Case> cases = gradationTextsThatBecomeTheDefault();
-    QCOMPARE(int(cases.size()), 10);
+    QCOMPARE(int(cases.size()), 11);
     QStringList kept;
     for( int activeLine = 0; activeLine < 4; ++activeLine )
         for( const curve_text_cases::Case &c : cases )
@@ -8322,8 +8329,90 @@ void GuiSmokeTest::curveText_theStraightLineComesOnlyAfterAFailedInstall()
     }
 }
 
-/* Control: a usable text and an edit by hand install the curve once and clear nothing, so a failure there keeps
- * the last good curve. (A line without points is a straight line by itself.) */
+/* sol r6 B1, the literal input: a damaged gradation is shown and saved, another clip with a curve in every channel is
+ * opened, the saved text is opened again, and the engine refuses the install of one channel. That channel must go to the
+ * straight line and the other three to the default, for the text the widget saved as for the text of ReceiptSettings. */
+void GuiSmokeTest::curveText_aSavedDefaultIsStillTheDefault()
+{
+    const auto restore = qScopeGuard([]() { curve_engine_recorder::clear(); });
+    const std::unique_ptr<processingObject_t> processing(new processingObject_t{});
+    QWidget parent;
+    Curves shown(&parent);
+    shown.setConfiguration(QStringLiteral("oops"));
+    ReceiptSettings saved, unsaved;
+    saved.setGradationCurve(shown.configuration());
+    QCOMPARE(saved.gradationCurve(), QString::fromLatin1(curve_text_cases::kDefaultGradation));
+    QVERIFY(saved.gradationCurve() != unsaved.gradationCurve());
+
+    QStringList wrong;
+    for( const QString &text : { saved.gradationCurve(), unsaved.gradationCurve() } )
+        for( int refused = 0; refused < 4; ++refused )
+        {
+            curve_engine_recorder::clear();
+            Curves widget(&parent);
+            widget.setProcessingObject(processing.get());
+            widget.setConfiguration(QString::fromLatin1(curve_text_cases::kOtherClipGradation));
+            curve_engine_recorder::failingGradation = 1u << refused;
+            widget.setConfiguration(text);
+            QCOMPARE(widget.configuration(), QString::fromLatin1(curve_text_cases::kDefaultGradation));
+            for( int channel = 0; channel < 4; ++channel )
+            {
+                const QVector<QPointF> expected = channel == refused ? QVector<QPointF>()
+                                                                     : curve_text_cases::defaultGradationPoints(channel);
+                if( curve_engine_recorder::gradation[channel].points != expected )
+                    wrong << QStringLiteral("%1 refused:%2 channel:%3").arg(text.section(QLatin1Char(';'), 0, 0)).arg(refused).arg(channel);
+            }
+        }
+    QCOMPARE(wrong.join(QLatin1String(", ")), QString());
+}
+
+/* The property behind it: the points decide, not the spelling. One channel at a time holds one of the lines below, the
+ * other three hold the default, and every install is refused. If all four lines are the default the channels go to the
+ * straight line; if one line is any other curve, the text is a curve of the user and every channel keeps its table. */
+void GuiSmokeTest::curveText_theDefaultGradationIsKnownByItsPoints()
+{
+    struct Line { const char *text; bool isDefault; };
+    const Line lines[] = {
+        { "1e-5;1e-5;1;1;", true }, { "1e-05;1e-05;1;1;", true }, { "0.00001;0.00001;1;1;", true },
+        { "1E-5;0.01e-3;1.0;1e0;", true }, { " 1e-5;1e-05 ;1; 1;", true }, { "1e-5;1e-5;1;1", true },
+        { "0;0;1;1;", false }, { "1.0001e-5;1e-5;1;1;", false }, { "1e-5;1.0001e-5;1;1;", false },
+        { "1e-5;1e-5;0.9999;1;", false }, { "1e-5;1e-5;1;0.9999;", false }, { "1e-5;1e-5;0.5;0.5;1;1;", false },
+        { "1e-5;1e-5;", false }, { "", false },
+    };
+    const auto restore = qScopeGuard([]() { curve_engine_recorder::clear(); });
+    const std::unique_ptr<processingObject_t> processing(new processingObject_t{});
+    QWidget parent;
+    const QString other = QString::fromLatin1(curve_text_cases::kOtherClipGradation);
+    QStringList wrong;
+    for( const Line &line : lines )
+        for( int own = 0; own < 4; ++own )
+        {
+            QStringList channels = { QStringLiteral("1e-05;1e-05;1;1;"), QStringLiteral("1e-05;1e-05;1;1;"),
+                                     QStringLiteral("1e-05;1e-05;1;1;"), QStringLiteral("1e-05;1e-05;1;1;") };
+            channels[own] = QString::fromLatin1(line.text);
+            const QString text = channels.join(QLatin1Char('?')) + QLatin1Char('?');
+            curve_engine_recorder::clear();
+            Curves widget(&parent);
+            widget.setProcessingObject(processing.get());
+            widget.setConfiguration(other);
+            curve_engine_recorder::outOfMemory = true;
+            widget.setConfiguration(text);
+            for( int channel = 0; channel < 4; ++channel )
+            {
+                // the engine itself takes a line with fewer than two points as the straight line
+                const bool noCurve = channel == own && curve_text_cases::points(channels.at(own)).size() < 2;
+                QVector<QPointF> expected;
+                if( noCurve ) expected = curve_text_cases::points(channels.at(own));
+                else if( !line.isDefault ) expected = curve_text_cases::points(other.section(QLatin1Char('?'), channel, channel));
+                if( curve_engine_recorder::gradation[channel].points != expected )
+                    wrong << QStringLiteral("\"%1\" in %2, channel %3").arg(channels.at(own)).arg(own).arg(channel);
+            }
+        }
+    QCOMPARE(wrong.join(QLatin1String("; ")), QString());
+}
+
+/* Control: a usable text that is not the default, and an edit by hand, install the curve once and clear nothing, so a
+ * failure there keeps the last good curve. (A line without points is a straight line by itself.) */
 void GuiSmokeTest::curveText_aUsableGradationKeepsTheLastGoodCurveOnAFailure()
 {
     const auto restore = qScopeGuard([]() { curve_engine_recorder::clear(); });
@@ -8332,7 +8421,7 @@ void GuiSmokeTest::curveText_aUsableGradationKeepsTheLastGoodCurveOnAFailure()
     int usable = 0;
     for( const curve_text_cases::Case &c : curve_text_cases::gradation() )
     {
-        if( !c.healthy() || curve_text_cases::text(c) == ReceiptSettings().gradationCurve() ) continue;
+        if( isDefaultGradation(c) ) continue;
         ++usable;
         Curves widget;
         widget.setProcessingObject(processing.get());
@@ -8349,7 +8438,7 @@ void GuiSmokeTest::curveText_aUsableGradationKeepsTheLastGoodCurveOnAFailure()
             QCOMPARE(curve_engine_recorder::gradation[channel].points, own.isEmpty() ? own : other);
         }
     }
-    QCOMPARE(usable, 5);
+    QCOMPARE(usable, 4);
 
     QWidget parent;
     Curves widget(&parent);

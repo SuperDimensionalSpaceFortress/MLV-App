@@ -3,7 +3,7 @@
 
 /* CURVE-WIDGETS-KEEP-PREVIOUS-CLIP-CURVE-1: the curve texts a receipt can hold, and what the two readers must make of
  * each one. gui_tests (the widgets of the player) and pipeline_tests (the engine tables of the batch) walk this one
- * table, so the readers cannot drift apart.
+ * table, so a reader that treats a listed text differently fails a row.
  *
  *  - holds: what the widget's configuration() must return after the text, in the widget's own number format.
  *    nullptr = the text has no usable curve of its own, so the widget holds the default curve.
