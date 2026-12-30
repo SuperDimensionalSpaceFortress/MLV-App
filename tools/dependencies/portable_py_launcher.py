@@ -25,7 +25,7 @@ def launch(arguments: list[str]) -> int:
             return 103
         arguments = arguments[1:]
     # close_fds=False hands the three standard handles down unchanged, as the real launcher does.
-    return subprocess.call([sys.executable, *arguments], close_fds=False)
+    return subprocess.call([sys.executable, *arguments], close_fds=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 def build() -> None:
