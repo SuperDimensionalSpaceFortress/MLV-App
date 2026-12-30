@@ -491,7 +491,17 @@
       "clock": "other",
       "justification": "PlaybackQualityCpuAutoScaleController::recordFrameAndDecide() filters non-positive intervals and pause/seek gaps (longer than 500 ms and than four frame budgets) out of the rolling present-interval window.",
       "lines": [
-        1001
+        1002
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackQualityPolicy.h",
+      "anchor": "return std :: isfinite ( budgetMs ) && budgetMs > 0.0 ? budgetMs : 1000.0 / 24.0 ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "playbackCpuAutoScaleBudgetMs() takes the frame budget of 24 fps when the clip rate gives no positive finite one; a config value, not a measured duration.",
+      "lines": [
+        1112
       ]
     },
     {
@@ -1722,6 +1732,16 @@
       "lines": [
         102,
         119
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_quality_auto_mode.cpp",
+      "anchor": "ASSERT_TRUE ( budgetMs > 0.0 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "Pure-function unit test of playbackCpuAutoScaleBudgetMs() over a table of clip rates; verifies the range of a computed budget, not that any stage ran.",
+      "lines": [
+        1127
       ]
     },
     {
