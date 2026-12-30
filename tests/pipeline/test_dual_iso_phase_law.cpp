@@ -971,6 +971,50 @@ TEST(DualIsoPhaseLaw, Red35AFrameThatFitsNoStepOfAnOpenLawEndsTheTrust)
     ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
 }
 
+// Even frames only again: two steps fit. Reduced frame 17 shows pattern 1 and rules one of them out; full frame 19 shows pattern
+// 1, which is cached by then and fits only the step that was ruled out. So no step is left for frame 20.
+TEST(DualIsoPhaseLaw, Red37AFrameThatFitsOnlyAStepTheOtherSourceRuledOutEndsTheTrust)
+{
+    Clip clip;
+    for (uint32_t i = 0; i < 16; i += 2) ASSERT_EQ(movingPattern(i), clip.runMoving(i, Light::Decided));
+    ASSERT_EQ(1, clip.runReduced(17, makeFrame(1, Light::Decided), kSize, kSize, LLRP_WITH_DIMS_FULLRES_FIXES_APPLIED));
+    ASSERT_EQ(-2, clip.cached());
+    ASSERT_EQ(1, clip.run(19, 1, Light::Decided));
+    ASSERT_EQ(2, movingPattern(20));  // what both steps say
+    ASSERT_EQ(row(20, 1), row(20, clip.run(20, 1, Light::Undecided)));
+    ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
+}
+
+// The same without a reduced frame: frames 17 and 19 both show the cached pattern 1. Each fits one of the two steps, together
+// they fit none.
+TEST(DualIsoPhaseLaw, Red37bTwoFramesThatFitDifferentStepsOfAnOpenLawEndTheTrust)
+{
+    Clip clip;
+    for (uint32_t i = 0; i < 16; i += 2) ASSERT_EQ(movingPattern(i), clip.runMoving(i, Light::Decided));
+    clip.setCached(1);
+    ASSERT_EQ(1, clip.run(17, 1, Light::Decided));
+    ASSERT_EQ(1, clip.run(19, 1, Light::Decided));
+    ASSERT_EQ(row(20, 1), row(20, clip.run(20, 1, Light::Undecided)));
+    ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
+}
+
+// Reduced frame 16 contradicts the law of the full frames, so it is not used. Meanwhile full frame 17 shows the cached pattern 3
+// and contradicts it too. Newer reduced frames push the first contradiction out; the second one still counts.
+TEST(DualIsoPhaseLaw, Red37cAContradictionShownWhileTheLawIsStoppedStillCountsAfterwards)
+{
+    Clip clip;
+    clip.learnMoving();
+    ASSERT_EQ(-4, clip.cached());
+    ASSERT_EQ(3, clip.runReduced(16, makeFrame(3, Light::Decided), kSize, kSize));
+    ASSERT_NE(3, movingPattern(17));
+    ASSERT_EQ(3, clip.run(17, 3, Light::Decided));
+    for (uint32_t i = 18; i < 44; ++i)
+        ASSERT_EQ(movingPattern(i), clip.runReduced(i, makeFrame(movingPattern(i), Light::Decided), kSize, kSize));
+    ASSERT_EQ(-4, clip.cached());
+    ASSERT_EQ(row(44, 3), row(44, clip.run(44, 3, Light::Undecided)));
+    ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
+}
+
 #ifdef Q_OS_WIN
 // The pixels of frame 17 under a mark that makes the clip name frame 16: the log line claims neither number.
 TEST(DualIsoPhaseLaw, Red36TheLogLineOfAHeldFrameNamesNoFrame)
