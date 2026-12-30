@@ -754,13 +754,14 @@ function Install-WingetPackage {
 }
 
 # The version an installed codex.cmd reports itself; the folder name and the file prove none. Only for a file that is not there are both fields
-# ''. When it could not be checked, started or read, was too late, failed, or named no version, Unverified holds the reason, and nothing may be
-# installed over the file. -Arguments and -Pattern ask another program in the same way; with -NoStderr its answer counts only when the error
+# ''. When it could not be checked, started or read, was too late, failed, or did not name one version, Unverified holds the reason, and nothing
+# may be installed over the file. The default -Pattern is the rule of Invoke-Lane.ps1: one line, and only one, may start with the word codex-cli. -Arguments and -Pattern ask another program in the same way; with -NoStderr its answer counts only when the error
 # stream ended in time without text. Seconds: how long an answer that counts took.
 function Get-CodexCmdVersion {
-    param([Parameter(Mandatory = $true)][string]$Exe, [int]$TimeoutSec = 30, [string[]]$Arguments = '--version', [string]$Pattern = '(?m)^codex-cli\s+(\S+)\s*$', [switch]$NoStderr)
+    param([Parameter(Mandatory = $true)][string]$Exe, [int]$TimeoutSec = 30, [string[]]$Arguments = '--version', [switch]$NoStderr,
+        [string]$Pattern = '\A(?=[\s\S]{0,4096}\z)(?:(?![^\S\n]*codex-cli(?!\S)).*\n)*codex-cli[ \t]+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)[ \t\r]*(?:\n(?![^\S\n]*codex-cli(?!\S)).*)*\z')
     $r = [pscustomobject]@{ Version = ''; Unverified = ''; Seconds = 0.0 }
-    $child = $null; $done = $false; $asked = "$(Split-Path -Leaf $Exe) $Arguments"
+    $child = $null; $ended = $false; $done = $false; $asked = "$(Split-Path -Leaf $Exe) $Arguments"
     # One limit from before the start until after the read. A process the child started can hold the pipe open after the child has ended.
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     $leftMs = { [int][Math]::Max(0, $TimeoutSec * 1000 - $clock.ElapsedMilliseconds) }
@@ -775,12 +776,15 @@ function Get-CodexCmdVersion {
         $ended = $child.WaitForExit((& $leftMs)); $done = $ended -and $out.Wait((& $leftMs))
         $text = if ($done) { $out.Result } else { '' }
         $version = if ($done -and $child.ExitCode -eq 0 -and $text -match $Pattern) { $Matches[1] } else { '' }
-        $said = if (-not $ended -or ($version -and -not $NoStderr)) { '' } elseif ($err.Wait([Math]::Min(1000, (& $leftMs)))) { $err.Result.Trim() } else { '[its error text was not read in time]' }
-        $saw = if ($ended) { "(exit code $($child.ExitCode)) $(("$said $text".Trim() -replace '\s+', ' ') -replace '(?<=\A.{300}).+')".Trim() } else { '' }
+        $said = if (-not $ended -or ($version -and -not $NoStderr)) { '' } else {
+            try { if ($err.Wait([Math]::Min(1000, (& $leftMs)))) { $err.Result.Trim() } else { '[its error text was not read in time]' } }
+            catch { "[its error text could not be read: $($_.Exception.GetBaseException().Message)]" } }
+        $start = { param($t) $t.Substring(0, [Math]::Min(4096, $t.Length)) }   # a text is cut before it is formatted
+        $saw = if ($ended) { "(exit code $($child.ExitCode)) $(("$(& $start $said) $(& $start $text)".Trim() -replace '\s+', ' ') -replace '(?<=\A.{300}).+')".Trim() } else { '' }
         if (-not $done -or (& $leftMs) -eq 0) { $r.Unverified = "$asked gave no answer within $TimeoutSec s$(if ($said) { " $saw" })" }
         elseif ($version -and -not $said) { $r.Version = $version; $r.Seconds = [Math]::Round($clock.ElapsedMilliseconds / 1000.0, 1) }
         else { $r.Unverified = "$asked gave no usable answer $saw" }
-    } catch { $r.Unverified = "$asked could not be started or read: $($_.Exception.GetBaseException().Message)" }
+    } catch { $r.Unverified = "$asked could not be started or read$(if ($ended) { " (exit code $($child.ExitCode))" }): $($_.Exception.GetBaseException().Message)" }
     if ($child -and -not $done) { try { $child.Kill($true) } catch { $r.Unverified += "; its processes could not be ended: $($_.Exception.GetBaseException().Message)" } }
     if ($child) { $child.Dispose() }
     return $r
@@ -4460,6 +4464,7 @@ function ConvertFrom-CodexTierResult {
     if ($kinds['ok'] -cne 'True') {
         return [pscustomobject]@{ Ok = $false; Error = $strings['error']; Model = $null; FetchedAt = $null; ClientVersion = $null }
     }
+    if ($kinds.ContainsKey('error') -and $kinds['error'] -cne 'Null') { throw "resolver result says ok and also an error: $($strings['error'])" }
     if ([string]$strings['tier'] -cne $Tier) { throw "resolver answered for tier '$($strings['tier'])', not '$Tier'" }
     if ([string]$strings['resolvedModel'] -cnotmatch ('\Agpt-[0-9]+(\.[0-9]+)*-' + [regex]::Escape($Tier) + '\z')) {
         throw "resolvedModel '$($strings['resolvedModel'])' is not a '$Tier' model slug"

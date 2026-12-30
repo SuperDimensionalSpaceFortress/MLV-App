@@ -356,6 +356,7 @@ function ConvertFrom-CodexTierResult {
     if ($kinds['ok'] -cne 'True') {
         return [pscustomobject]@{ Ok = $false; Error = $strings['error']; Model = $null; FetchedAt = $null; ClientVersion = $null }
     }
+    if ($kinds.ContainsKey('error') -and $kinds['error'] -cne 'Null') { throw "resolver result says ok and also an error: $($strings['error'])" }
     if ([string]$strings['tier'] -cne $Tier) { throw "resolver answered for tier '$($strings['tier'])', not '$Tier'" }
     if ([string]$strings['resolvedModel'] -cnotmatch ('\Agpt-[0-9]+(\.[0-9]+)*-' + [regex]::Escape($Tier) + '\z')) {
         throw "resolvedModel '$($strings['resolvedModel'])' is not a '$Tier' model slug"
@@ -568,7 +569,8 @@ function Get-CodexCliVersion {
     # One deadline for everything below: the shim reads, the wait for the child and the read of its output. The earliest of
     # the caller's own limit, what is left for all probes, and the lane's deadline once that is set.
     $script:CodexShimDeadline = Get-CodexShimDeadline -Ms ([math]::Min([double]$TimeoutMs, $CODEX_VERSION_PROBE.LimitMs - $CODEX_VERSION_PROBE.Clock.Elapsed.TotalMilliseconds))
-    # The exact time left, in ms: 0 only at or after the deadline. The waits take whole milliseconds, so they round it up.
+    # The exact time left, in ms: 0 only at or after the deadline. The waits take whole milliseconds and round it up, so
+    # one can end less than 1 ms after the deadline; what it brings then does not count.
     $vLeftMs = { [math]::Max(0.0, ($script:CodexShimDeadline - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency) }
     $CODEX_VERSION_PROBE.Clock.Start()
     try {
@@ -595,7 +597,10 @@ function Get-CodexCliVersion {
         # A process the child started can hold the pipe open after the child has ended.
         if (-not $vOut.Wait([int][math]::Ceiling((& $vLeftMs)))) { $CODEX_VERSION_PROBE.RanOut = $true; return $null }
         # The start and the read take time too: an answer counts only if there is time left after it was read.
-        if ($vOut.Result -match '(?m)^codex-cli\s+(\S+)\s*$' -and (& $vLeftMs) -gt 0) { $answer = $Matches[1] }
+        # One line, and only one, may start with the word codex-cli, and it names one version. Anything else is no answer, and so is a text of
+        # more than 4096 characters. Setup-MlvWorkstation.ps1 has the same rule.
+        if ($vOut.Result -match '\A(?=[\s\S]{0,4096}\z)(?:(?![^\S\n]*codex-cli(?!\S)).*\n)*codex-cli[ \t]+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)[ \t\r]*(?:\n(?![^\S\n]*codex-cli(?!\S)).*)*\z' -and (& $vLeftMs) -gt 0) { $answer = $Matches[1] }
+        elseif ((& $vLeftMs) -gt 0) { $CODEX_VERSION_PROBE.Failed += @{ ExitCode = 0; ErrorText = $vOut } }
         return $answer
     } catch {
         $vFault = $_.Exception.GetBaseException()
@@ -728,14 +733,15 @@ function Resolve-CodexExe {
 
 # What the receipt says when a version probe got no answer in time or failed; '' otherwise. The error text of a probe that ended with an exit
 # code is read here, at most 250 ms and inside the shared limit: after the probes that choose the install, so that it takes no time from them.
-# Once the lane's deadline is set, this waits for nothing and takes the error text only if it is already there.
+# Once the lane's deadline is set, this waits for nothing and takes the error text only if it is already there. Only its first 4096 characters are formatted.
+# A probe that ended with exit code 0 but named no single version is told here with what it printed.
 function Get-CodexVersionProbeNote {
     $CODEX_VERSION_PROBE.Clock.Start()
     foreach ($failed in $CODEX_VERSION_PROBE.Failed) {
         $waitMs = if ($null -ne $script:CodexShimDeadline) { 0 } else { [int][math]::Floor([math]::Max(0.0, [math]::Min(250.0, $CODEX_VERSION_PROBE.LimitMs - $CODEX_VERSION_PROBE.Clock.Elapsed.TotalMilliseconds))) }
-        $said = try { if ($failed.ErrorText.Wait($waitMs)) { ($failed.ErrorText.Result.Trim() -replace '\s+', ' ') -replace '(?<=\A.{300}).+' } else { 'its error text was not read in time' } }
+        $said = try { if ($failed.ErrorText.Wait($waitMs)) { $text = $failed.ErrorText.Result; ($text.Substring(0, [math]::Min(4096, $text.Length)).Trim() -replace '\s+', ' ') -replace '(?<=\A.{300}).+' } else { 'its error text was not read in time' } }
             catch { "its error text could not be read: $($_.Exception.GetBaseException().Message)" }
-        $CODEX_VERSION_PROBE.Faults += "a codex --version probe ended with exit code $($failed.ExitCode)$(if ($said) { ": $said" })"
+        $CODEX_VERSION_PROBE.Faults += "a codex --version probe ended with exit code $($failed.ExitCode)$(if ($failed.ExitCode -eq 0) { ' and no single version' })$(if ($said) { ": $said" })"
     }
     $CODEX_VERSION_PROBE.Failed = @(); $CODEX_VERSION_PROBE.Clock.Stop()
     $notes = @($CODEX_VERSION_PROBE.Faults)

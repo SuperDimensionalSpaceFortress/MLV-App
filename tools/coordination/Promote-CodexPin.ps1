@@ -132,6 +132,7 @@ function ConvertFrom-CodexTierResult {
     if ($kinds['ok'] -cne 'True') {
         return [pscustomobject]@{ Ok = $false; Error = $strings['error']; Model = $null; FetchedAt = $null; ClientVersion = $null }
     }
+    if ($kinds.ContainsKey('error') -and $kinds['error'] -cne 'Null') { throw "resolver result says ok and also an error: $($strings['error'])" }
     if ([string]$strings['tier'] -cne $Tier) { throw "resolver answered for tier '$($strings['tier'])', not '$Tier'" }
     if ([string]$strings['resolvedModel'] -cnotmatch ('\Agpt-[0-9]+(\.[0-9]+)*-' + [regex]::Escape($Tier) + '\z')) {
         throw "resolvedModel '$($strings['resolvedModel'])' is not a '$Tier' model slug"
@@ -493,9 +494,10 @@ $pin = [ordered]@{
 }
 # The pin being replaced stays as `previous`, so a host that has not installed $Version yet can still run its proven
 # private codex (Invoke-Lane's PINNED_PREVIOUS). A second promotion of the same version keeps the entry it already has.
+# Only "not found" from the read itself means that there is no old pin: File.Exists answers false for "access denied" too.
 function Read-PinText {
-    if (-not [System.IO.File]::Exists($PinFile)) { return '' }
-    return [System.IO.File]::ReadAllText($PinFile)
+    try { return [System.IO.File]::ReadAllText($PinFile) }
+    catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] { return '' }
 }
 # An old pin that is there but cannot be read is a refusal: its entry must not be lost without a word.
 try { $replacedText = Read-PinText } catch { Stop-Promotion 16 "the pin to replace could not be read, nothing was written: $($_.Exception.Message)" }
