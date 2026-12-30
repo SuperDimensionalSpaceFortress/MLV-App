@@ -26,11 +26,14 @@
 #include <QString>
 #include <QTemporaryDir>
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <thread>
 #include <vector>
 
 namespace
@@ -46,6 +49,15 @@ bool openTiny( MlvPipelineFixture &fixture, bool previewDualIso = false )
     if( !fixture.openClipFile( repo_file_path( QString::fromLatin1( kTinyClip ) ), &error_message ) ) return false;
     if( previewDualIso ) fixture.receipt().setDualIso( 2 );
     return fixture.applyReceipt( &error_message );   // ReceiptApplier::applyToMlv, as the rendered export runs it
+}
+
+// r13: ends the raw prefetch of an open clip and waits until no worker is at work, as the app does before it changes a clip.
+// A worker reads the clip's geometry, its frame index and its health registry without a lock, and its decodes are counted
+// with those of the thread under test. So every row that changes one of these, or counts decodes, calls this first.
+bool endPrefetch( mlvObject_t *video )
+{
+    mlvCancelPreviewPrefetch( video );
+    return mlvWaitForRawUint16PrefetchIdleForTesting( video, 10000 ) != 0;
 }
 
 std::vector<uint8_t> renderFresh( MlvPipelineFixture &fixture )
@@ -83,17 +95,20 @@ const char *const kUserCurve =
 
 } // namespace
 
-// (i)
-TEST(ExportRenderedLookAssistGrade, LookAssistOnPushesTheGradeAndChangesTheRenderedFrame)
+namespace
+{
+
+// (i), for one Dual ISO mode on both sides of the comparison.
+void gradeReachesTheRenderedFrame( bool previewDualIso )
 {
     MlvPipelineFixture off;
-    ASSERT_TRUE( openTiny( off, true ) );   // r5: preview, both sides; the row below renders the high-quality blend
+    ASSERT_TRUE( openTiny( off, previewDualIso ) );
     off.receipt().setLookAssistEnabled( false );
     const std::vector<uint8_t> offFrame = renderFresh( off );
     ASSERT_FALSE( offFrame.empty() );
 
     MlvPipelineFixture on;
-    ASSERT_TRUE( openTiny( on, true ) );
+    ASSERT_TRUE( openTiny( on, previewDualIso ) );
     ReceiptSettings &receipt = on.receipt();
     receipt.setLookAssistEnabled( true );
     ASSERT_TRUE( ReceiptApplier::applyHeadlessLookAssist( &receipt, on.video(), on.processing(), anchorFrame() ) );
@@ -110,9 +125,27 @@ TEST(ExportRenderedLookAssistGrade, LookAssistOnPushesTheGradeAndChangesTheRende
     ASSERT_NEAR( receipt.highlights() * 1.5 / 100.0, p->shadows_highlights.highlights, 1e-12 );
 
     const std::vector<uint8_t> graded = renderFresh( on );
+    // The mode that this row is for made the frame: preview, or the high-quality blend.
+    ASSERT_EQ( static_cast<int>( previewDualIso ? DISO_FAST : DISO_20BIT ), llrpGetDualIsoMode( on.video() ) );
+    ASSERT_EQ( static_cast<int>( LLRP_DUAL_ISO_OUTCOME_APPLIED ), llrpGetLastDualIsoOutcome() );
     ASSERT_EQ( offFrame.size(), graded.size() );
     ASSERT_TRUE( graded != offFrame );
     ASSERT_TRUE( graded != whiteBalanceOnly );
+}
+
+} // namespace
+
+// (i)
+TEST(ExportRenderedLookAssistGrade, LookAssistOnPushesTheGradeAndChangesTheRenderedFrame)
+{
+    gradeReachesTheRenderedFrame( true );
+}
+
+// r13, sol r12 blocker: r5 moved the row above to the preview, and the high-quality blend was then compared only with Look
+// Assist off. A grade that reaches the preview and not the high-quality output fails here.
+TEST(ExportRenderedLookAssistGrade, LookAssistOnChangesTheHighQualityDualIsoFrame)
+{
+    gradeReachesTheRenderedFrame( false );
 }
 
 // (ii)
@@ -268,6 +301,7 @@ TEST(ExportRenderedLookAssistGrade, ASkippedAnalysisLeavesTheReceiptRawLevels)
     ASSERT_EQ( 2000, mlvBlack );
     ASSERT_EQ( 4500, mlvWhite );
 
+    ASSERT_TRUE( endPrefetch( video ) );   // the render above asked for the next frames
     const int rawWidth = video->RAWI.xRes;
     video->RAWI.xRes = 0;
     const bool applied = ReceiptApplier::applyHeadlessLookAssist( &receipt, video, processing, anchorFrame() );
@@ -326,6 +360,7 @@ TEST(ExportRenderedLookAssistGrade, ASkipGivesTheReceiptItsEntryRawLevels)
     receipt.setLookAssistBaselineRawBlack( 18000 );
     receipt.setLookAssistBaselineRawWhite( 6000 );
     mlvObject_t *video = fixture.video();
+    ASSERT_TRUE( endPrefetch( video ) );
     const int rawWidth = video->RAWI.xRes;
     video->RAWI.xRes = 0;
     const bool applied = ReceiptApplier::applyHeadlessLookAssist( &receipt, video, fixture.processing(), anchorFrame() );
@@ -518,7 +553,7 @@ bool openAnchorClip( MlvPipelineFixture &fixture, const std::vector<uint64_t> &l
     receipt.setTemperature( -1 );
     receipt.setTint( 0 );
     mlvObject_t *video = fixture.video();
-    mlvCancelPreviewPrefetch( video );
+    if( !endPrefetch( video ) ) return false;
     if( !( video->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92 ) ) return false;   // only an encoded frame has a size to refuse
     for( uint64_t frame : lostFrames )
     {
@@ -706,7 +741,8 @@ TEST(ExportRenderedLookAssistGrade, TheSearchForAGoodFrameEndsWhenEveryFrameUpTo
     fixture.receipt().setCutIn( 5 );
     fixture.receipt().setCutOut( static_cast<uint32_t>( frames.size() ) );
     mlvResetRawUint16DecodeCountsForTesting( 1 );
-    const AnchorSolve solve = solveAt( fixture, 4 );
+    // r13: with a stop check, as the export has one, the analysis asks for no prefetch, so every decode counted is its own.
+    const AnchorSolve solve = solveAt( fixture, 4, []() { return false; } );
     std::vector<uint32_t> reads;
     for( uint64_t frame : frames ) reads.push_back( mlvRawUint16DecodeCountForTesting( frame ) );
     mlvResetRawUint16DecodeCountsForTesting( 0 );
@@ -788,8 +824,78 @@ struct ExportCancel
     FILE *file = nullptr;                // the clip's file; the raise parks it at byte 0
     long clipBytes = -1;                 // where the file stands: the bytes that were read from it
     uint32_t frame0Reads = 0;            // reads of frame 0 that the analysis began, before and after the raise
+    // r13: the prefetch workers of the clip, which are not the thread under test.
+    bool openingWorker = false;       // have one at work when the hook begins, as opening the clip can leave one
+    mlvObject_t *video = nullptr;     // the export's clip, set with frames
+    bool workerParked = false;        // openingWorker found its worker
+    bool prefetchEnded = false;
+    int workersAtChange = -1;         // workers that were decoding when the hook changed the clip
+    uint64_t workerDecodesBefore = 0;
+    uint64_t workerDecodes = 0;       // decodes that workers finished since the count began, seen at the last check
 };
 ExportCancel g_exportCancel;
+
+int busyWorkers( mlvObject_t *video )
+{
+    pthread_mutex_lock( &video->raw_uint16_prefetch_mutex );
+    const int busy = video->raw_uint16_prefetch_worker_busy;
+    pthread_mutex_unlock( &video->raw_uint16_prefetch_mutex );
+    return busy;
+}
+
+uint32_t prefetchGeneration( mlvObject_t *video )
+{
+    pthread_mutex_lock( &video->raw_uint16_prefetch_mutex );
+    const uint32_t generation = video->raw_uint16_prefetch_generation;
+    pthread_mutex_unlock( &video->raw_uint16_prefetch_mutex );
+    return generation;
+}
+
+uint64_t finishedWorkerDecodes( mlvObject_t *video )
+{
+    mlvRawUint16PrefetchStats_t stats;
+    getMlvRawUint16PrefetchStats( video, &stats );
+    return stats.worker_decodes + getMlvRawUint16PrefetchDecodeFailures( video );
+}
+
+// A worker that has claimed a frame and is parked before it decodes it. It goes on when somebody cancels the prefetch, who
+// then waits for it, or else at the end of the hook. A null clip has none.
+class ParkedWorker
+{
+public:
+    explicit ParkedWorker( mlvObject_t *clip ) : video( clip )
+    {
+        if( !video ) return;
+        endPrefetch( video );   // an empty ring, so that the read below leaves a frame to claim
+        std::vector<uint16_t> pixels( static_cast<size_t>( getMlvWidth( video ) ) * getMlvHeight( video ) );
+        const mlvAnalysisBudget_t own = mlvSwapAnalysisBudget( {} );   // a thread with a stop check asks for no prefetch
+        mlvSetRawUint16PrefetchHoldBeforeDecodeForTesting( 1 );
+        getMlvRawFrameUint16( video, 0, pixels.data() );
+        mlvSwapAnalysisBudget( own );
+        parked = mlvWaitForRawUint16PrefetchHeldBeforeDecodeForTesting( 10000 ) != 0;
+        const uint32_t generation = prefetchGeneration( video );
+        release = std::thread( [this, generation]() {
+            while( !hookEnds && prefetchGeneration( video ) == generation )
+                std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+            mlvSetRawUint16PrefetchHoldBeforeDecodeForTesting( 0 );
+        } );
+    }
+    ~ParkedWorker()
+    {
+        if( !video ) return;
+        hookEnds = true;
+        release.join();
+        mlvWaitForRawUint16PrefetchIdleForTesting( video, 10000 );
+    }
+    ParkedWorker( const ParkedWorker & ) = delete;
+    ParkedWorker &operator=( const ParkedWorker & ) = delete;
+    bool parked = false;
+
+private:
+    mlvObject_t *video;
+    std::atomic<bool> hookEnds{ false };
+    std::thread release;
+};
 
 // r9: an export that nobody stops. The test installs no budget of its own, because any budget turns raw prefetch off. The
 // clip's prefetch counters are read where the analysis logs its result, and again after a control read that the export's
@@ -810,26 +916,32 @@ void ignoreSignal( int ) {}
 void onRenderedClipOpen( mlvObject_t *video, int framesDone )
 {
     if( framesDone != -2 ) return;
+    ExportCancel &c = g_exportCancel;
+    c.video = video;
+    c.frames = getMlvFrames( video );
+    if( video->filenum == 1 ) c.file = video->file[0];
+    ParkedWorker opening( c.openingWorker ? video : nullptr );
+    c.workerParked = opening.parked;
+    // Opening the clip reads frames through prefetch (its cache threads). The test ends that before it changes the clip and
+    // before the count begins; the export itself does not.
+    c.prefetchEnded = endPrefetch( video );
+    c.workersAtChange = busyWorkers( video );
     if( g_healthyExport )
     {
-        // Opening the clip reads frames through prefetch (its cache threads). The test ends that before the count begins;
-        // the export itself does not.
         g_healthyExport->video = video;
-        mlvCancelPreviewPrefetch( video );
-        g_healthyExport->idleAtStart = mlvWaitForRawUint16PrefetchIdleForTesting( video, 10000 ) != 0;
+        g_healthyExport->idleAtStart = c.prefetchEnded;
         mlvResetRawUint16PrefetchStats( video );
     }
-    g_exportCancel.frames = getMlvFrames( video );
-    if( video->filenum == 1 ) g_exportCancel.file = video->file[0];
-    if( g_exportCancel.loseEveryFrame )
+    if( c.loseEveryFrame )
     {
         // Past the end of the file: the read of the frame's header comes back short, so the frame is refused as bad data.
-        for( uint64_t frame = 0; frame < g_exportCancel.frames; ++frame )
+        for( uint64_t frame = 0; frame < c.frames; ++frame )
             video->video_index[frame].block_offset = uint64_t( 1 ) << 40;
         mlvFrameHealthInit( video );
     }
     resetMlvCache( video );
     resetMlvCachedFrame( video );
+    c.workerDecodesBefore = finishedWorkerDecodes( video );
     mlvResetRawUint16DecodeCountsForTesting( 1 );
 }
 
@@ -868,6 +980,7 @@ void onExportLine( const QString &line )
 bool pollExport()
 {
     ExportCancel &c = g_exportCancel;
+    if( c.video ) c.workerDecodes = finishedWorkerDecodes( c.video ) - c.workerDecodesBefore;
     if( c.analysisEnded ) return false;
     if( c.raised )
     {
@@ -966,6 +1079,12 @@ ExportRun runRenderedExport( const ExportCancel &cancel, bool dynamic, int cutOu
     if( logFile.open( QIODevice::ReadOnly | QIODevice::Text ) ) run.log = QString::fromUtf8( logFile.readAll() );
     QDirIterator outputs( dir.filePath( QStringLiteral( "out" ) ), QDir::Files | QDir::Hidden, QDirIterator::Subdirectories );
     for( ; outputs.hasNext(); outputs.next() ) ++run.outputFiles;
+    // r13, for every rendered row: no worker was at work when the hook changed the clip, and none decoded a frame while the
+    // export's own decodes were counted. (A healthy export has no check to look at this; its row reads the ring's counters.)
+    g_exportCancel.video = nullptr;   // the export has freed it
+    ASSERT_EQ( static_cast<uint64_t>( 0 ), g_exportCancel.workerDecodes );
+    ASSERT_EQ( 0, g_exportCancel.workersAtChange );
+    ASSERT_TRUE( g_exportCancel.prefetchEnded );
     return run;
 }
 
@@ -1013,6 +1132,26 @@ TEST(ExportRenderedLookAssistGrade, CtrlCDuringTheSearchForAGoodFrameStartsNoFur
         ASSERT_EQ( 0, run.count( "LOOK_ASSIST applied " ) );
         ASSERT_EQ( 0, run.count( "RENDER_LOOK" ) );
     }
+}
+
+// r13, sol r12 blocker: opening the clip can leave a prefetch worker with a frame that it has claimed. Here one is there for
+// certain. The hook must end it before it loses the frames: else the worker decodes in the changed clip, and the cancel at
+// the second read counts its read too. runRenderedExport looks at the workers of every rendered row.
+TEST(ExportRenderedLookAssistGrade, AWorkerOfTheOpeningEndsBeforeTheFramesAreLost)
+{
+    ExportCancel cancel;
+    cancel.loseEveryFrame = true;
+    cancel.openingWorker = true;
+    cancel.atRead = 2;
+    const ExportRun run = runRenderedExport( cancel, false, 1 );
+    ASSERT_TRUE( g_exportCancel.workerParked );
+    ASSERT_TRUE( g_exportCancel.raised );
+    ASSERT_EQ( 1u, g_exportCancel.frame0Reads );
+    ASSERT_EQ( 0L, g_exportCancel.clipBytes );
+    ASSERT_TRUE( run.reads.size() > 9 );
+    for( size_t frame = 0; frame < run.reads.size(); ++frame ) ASSERT_EQ( frame < 2 ? 1u : 0u, run.reads[frame] );
+    ASSERT_EQ( 4, run.exitCode );
+    ASSERT_EQ( 1, run.count( "[BATCH] RENDER_CANCELLED " ) );
 }
 
 // r6, luna r5 blocker: the flag comes up directly after a check answered "go on", so the thumbnail call after that check
@@ -1139,8 +1278,7 @@ TEST(ExportRenderedLookAssistGrade, AStoppedEvidenceDigestReadsNoFurtherBlock)
     MlvPipelineFixture fixture;
     ASSERT_TRUE( openTiny( fixture, true ) );
     mlvObject_t *video = fixture.video();
-    mlvCancelPreviewPrefetch( video );
-    ASSERT_TRUE( mlvWaitForRawUint16PrefetchIdleForTesting( video, 10000 ) != 0 );
+    ASSERT_TRUE( endPrefetch( video ) );
     ASSERT_EQ( 1, static_cast<int>( video->filenum ) );
     const QString clip = repo_file_path( QString::fromLatin1( kTinyClip ) );
     const long clipSize = static_cast<long>( QFile( clip ).size() );
