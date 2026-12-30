@@ -19291,8 +19291,8 @@ bool MainWindow::finishCurveForFile( ReceiptSettings &copy, const QString &clipP
 void MainWindow::warnOfCurvesNotInFile( const QStringList &clips )
 {
     if( clips.isEmpty() ) return;
-    QMessageBox::warning( this, APPNAME, tr( "The dynamic Look Assist curve of these clips could not be measured. "
-                                             "The file has their sliders only:\n%1" ).arg( clips.join( QLatin1Char( '\n' ) ) ) );
+    QMessageBox::warning( this, APPNAME, tr( "The dynamic Look Assist curve of these clips could not be measured, so it is not saved:\n%1" )
+                                             .arg( clips.join( QLatin1Char( '\n' ) ) ) );
 }
 
 //Save Session

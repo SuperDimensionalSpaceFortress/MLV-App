@@ -1442,6 +1442,9 @@ TEST(LookAssistDynamic, TheWindowKeepsThePendingCurveOnItsReceipt)
         "writeXmlElementsToFile( &xmlWriter, &saved );",
         "file.close();",
         "warnOfCurvesNotInFile("}));
+    // The message says nothing about what the file holds: neither path looks whether the write worked (adversary A4 on 3c85b7c2).
+    ASSERT_TRUE(body("void MainWindow::warnOfCurvesNotInFile(", "void MainWindow::saveSession(QString fileName)").contains(QStringLiteral(
+        "tr( \"The dynamic Look Assist curve of these clips could not be measured, so it is not saved:\\n%1\" )")));
     // The batch solves a receipt without keys again, which undoes the edits. So there is no job without them.
     ASSERT_TRUE(inOrder(body("void MainWindow::batchQueueAddClips(", "bool MainWindow::writeReceiptFile("), {
         "setReceipt( ACTIVE_RECEIPT );",
