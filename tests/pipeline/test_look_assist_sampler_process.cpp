@@ -2759,6 +2759,8 @@ struct ScopedOwnClass
 struct ClassWatch
 {
     DWORD launchClass = 0;                         // given to the child directly after its launch; 0: it keeps what it has
+    // Called at the seventh question, with a clock that was started at the fifth: just after the one of run().
+    std::function<void(const QElapsedTimer &)> beforeFirstWait = [](const QElapsedTimer &) {};
     std::function<void()> onSample = [] {};
     std::function<bool(DWORD)> pass;
 
@@ -2793,14 +2795,20 @@ struct ClassWatch
         const auto classNow = [&]() -> DWORD { return child.handle ? GetPriorityClass(child.handle) : 0; };
         int questions = 0, passes = 0;
         bool sampled = false;
+        QElapsedTimer clock;
         const auto sampler = childFor(path, options);
         const QByteArray text = stderrOf([&] {
             outcome = outcomeOf(sampler, clipJob(path, 2, 1),
                 [&] {
                     ++questions;
+                    if (questions == 5) clock.start();
                     if (questions == 6) open();
                     if (questions == 6 && launchClass) SetPriorityClass(child.handle, launchClass);
-                    if (questions == 7) beforeRequest = classNow();
+                    if (questions == 7)
+                    {
+                        beforeRequest = classNow();
+                        beforeFirstWait(clock);
+                    }
                     if (!sampled) return false;
                     enough = pass(classNow());
                     return enough || ++passes >= 500;
@@ -3231,7 +3239,8 @@ TEST(LookAssistSamplerProcess, ACallerThatNamesNoClassSetterGetsTheOneOfWindows)
 }
 
 /* A look 1 ms before half of the limit, and a sample that comes during the wait after it and is read 19 ms after the half: before the
- * first sample, and between two. The child still gets its class back, for as long as the player has not looked again. */
+ * first sample, and between two. The child still gets its class back, before the caller is told of the sample, and has it for as long as
+ * the player has not looked again. */
 TEST(LookAssistSamplerProcess, ASampleDoesNotHideThatHalfOfTheLimitHadPassed)
 {
     using ChildPriority = LookAssistTempFolderTestAccess::ChildPriority;
@@ -3246,17 +3255,21 @@ TEST(LookAssistSamplerProcess, ASampleDoesNotHideThatHalfOfTheLimitHadPassed)
         ChildPriority priority(log, child.process.processId(), options);
         const qint64 look = between ? 36999 : 59999, read = between ? 37019 : 60019;
         priority.apply(0, silence);
-        if (between) priority.afterWait(7000, silence, 1);
+        if (between) priority.afterWait(7000, silence, [] { return 1u; });
         std::vector<DWORD> classes;
         priority.apply(look, silence);
         classes.push_back(child.now());
-        priority.afterWait(read, silence, between ? 2 : 1);
+        priority.afterWait(read, silence, [&] {
+            classes.push_back(child.now());   // when the caller is told of the sample
+            return between ? 2u : 1u;
+        });
         classes.push_back(child.now());
         priority.apply(read, silence);   // the next look: the sample is there, and Play is still on
         classes.push_back(child.now());
         const std::vector<QByteArray> lines = std::exchange(log.lines, {});   // nothing for stderr
         const QByteArray at = " at_ms=" + QByteArray::number(read);
-        const std::vector<DWORD> expected = {BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS};
+        const std::vector<DWORD> expected = {BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+                                             BELOW_NORMAL_PRIORITY_CLASS};
         ASSERT_TRUE(expected == classes);
         const std::vector<QByteArray> expectedLines = {"priority=below_normal from=normal at_ms=0",
                                                        "priority=normal" + at + " reason=silence", "priority=below_normal from=normal" + at};
@@ -3264,11 +3277,37 @@ TEST(LookAssistSamplerProcess, ASampleDoesNotHideThatHalfOfTheLimitHadPassed)
     }
 }
 
+/* The same through a real child, whose sample is there long before the player looks, 5 ms before half of the limit. It is read when the wait
+ * ends, at the half, and the child has its own class by the time the caller is told. A sample or a look that is later than that proves
+ * nothing and does not fail. */
+TEST(LookAssistSamplerProcess, AHalfThatPassesInTheWaitOfASampleGivesTheClassBackFirst)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const ScopedOwnClass own(NORMAL_PRIORITY_CLASS);
+    ASSERT_TRUE(own.set);
+    Process::Options options = Process::yieldingTo(playFlag(true));
+    options.firstSampleMs = 10000;
+    ClassWatch watch;
+    watch.beforeFirstWait = [&](const QElapsedTimer &launched) {
+        const qint64 until = options.firstSampleMs / 2 - 5;
+        while (launched.elapsed() < until - 40) QThread::msleep(10);
+        while (launched.elapsed() < until) {}
+    };
+    watch.pass = [](DWORD now) { return now == BELOW_NORMAL_PRIORITY_CLASS; };
+    watch.run(path, options);
+    ASSERT_EQ(DWORD(BELOW_NORMAL_PRIORITY_CLASS), watch.beforeRequest);
+    ASSERT_EQ(DWORD(NORMAL_PRIORITY_CLASS), watch.atSample);
+    ASSERT_TRUE(watch.enough);   // and the sample lets it give way again
+    ASSERT_EQ(std::string("priority=below_normal from=normal at_ms=N\npriority=normal at_ms=N reason=silence\n"
+                          "priority=below_normal from=normal at_ms=N"), watch.lines);
+}
+
 /* Every time input of the wait as run() has it, on a fake clock: the first sample comes from 60 ms before to 60 ms after half of its
- * limit, the second one the same after the first was read, waits are of several lengths, and the player is late by up to 40 ms after
- * each. At every look the child gives way exactly when less than half of the limit has passed. After every wait it has its own class
- * exactly when half had passed by then, also when a sample came in that wait. No wait goes past the half, so the class comes back there,
- * or later by no more than the player is. */
+ * limit, the second one the same after the first was read, waits are of several lengths, time passes after each reading of the clock before
+ * the wait, and the player is late by up to 40 ms after it. At every look the child gives way exactly when less than half of the limit has
+ * passed. After every wait it has its own class exactly when half had passed by then, also when a sample came in that wait, and before the
+ * caller is told of it. No wait goes past the half, so the class comes back there, or later by no more than the player is. */
 TEST(LookAssistSamplerProcess, EveryCrossingOfHalfTheLimitGivesTheClassBack)
 {
     using ChildPriority = LookAssistTempFolderTestAccess::ChildPriority;
@@ -3277,8 +3316,9 @@ TEST(LookAssistSamplerProcess, EveryCrossingOfHalfTheLimitGivesTheClassBack)
     IdleProcess child;
     const Process::Options options = Process::yieldingTo(playFlag(true));
     int points = 0, crossedInTheWaitOfASample = 0;
+    struct Late { int before, after; };   // ms after each reading of the clock before the wait, and after the wait
     for (const int most : {7, 20, 250})
-        for (const int held : {0, 3, 40})
+        for (const Late &by : {Late{0, 0}, Late{0, 3}, Late{0, 40}, Late{1, 0}, Late{30, 3}})
             for (int first = firstMs / 2 - 60; first <= firstMs / 2 + 60; first += 5)
                 for (int gap = nextMs / 2 - 60; gap <= nextMs / 2 + 60; gap += 5)
                 {
@@ -3289,23 +3329,27 @@ TEST(LookAssistSamplerProcess, EveryCrossingOfHalfTheLimitGivesTheClassBack)
                     qint64 now = 0, since = 0, arrival = first;
                     quint32 records = 0;
                     bool right = true;
-                    const auto half = [&] { return now - since >= (records ? nextMs : firstMs) / 2; };
-                    const auto classIsRight = [&] {
-                        return child.now() == (half() ? DWORD(NORMAL_PRIORITY_CLASS) : DWORD(BELOW_NORMAL_PRIORITY_CLASS));
+                    const auto half = [&](qint64 at) { return at - since >= (records ? nextMs : firstMs) / 2; };
+                    const auto classIsRight = [&](qint64 at) {
+                        return child.now() == (half(at) ? DWORD(NORMAL_PRIORITY_CLASS) : DWORD(BELOW_NORMAL_PRIORITY_CLASS));
                     };
                     while (right && records < 2)
                     {
-                        priority.apply(now, silence);
-                        right = classIsRight();
-                        const bool halfBefore = half();
-                        now += silence.waitMs(now, most) + held;
-                        right = right && (halfBefore || now - since <= (records ? nextMs : firstMs) / 2 + held);
+                        const qint64 look = now;
+                        const int wait = priority.beforeWait([&] { return std::exchange(now, now + by.before); }, silence, most);
+                        right = classIsRight(look);
+                        const bool halfBefore = half(look);
+                        now += wait + by.after;
+                        right = right && (halfBefore || now - since <= (records ? nextMs : firstMs) / 2 + by.before + by.after);
                         if (!silence.late(now).isEmpty()) break;
                         const bool sampled = now >= arrival;
-                        priority.afterWait(now, silence, records + (sampled ? 1 : 0));
-                        right = right && classIsRight();
+                        priority.afterWait(now, silence, [&] {
+                            right = right && classIsRight(now);
+                            return records + (sampled ? 1 : 0);
+                        });
+                        right = right && classIsRight(now);
                         if (!sampled) continue;
-                        if (!halfBefore && half()) ++crossedInTheWaitOfASample;
+                        if (!halfBefore && half(now)) ++crossedInTheWaitOfASample;
                         ++records;
                         since = now;
                         arrival = now + gap;
@@ -3314,7 +3358,7 @@ TEST(LookAssistSamplerProcess, EveryCrossingOfHalfTheLimitGivesTheClassBack)
                     ASSERT_TRUE(right);
                     ++points;
                 }
-    ASSERT_EQ(3 * 3 * 25 * 25, points);
+    ASSERT_EQ(3 * 5 * 25 * 25, points);
     ASSERT_TRUE(crossedInTheWaitOfASample > 1000);
 }
 
@@ -3747,6 +3791,109 @@ TEST(LookAssistSamplerProcess, ALineThatDoesNotFitLeavesTheRoomToOthers)
     const QByteArray text = log.logged(), before = QByteArray("other\n").repeated(others);
     ASSERT_TRUE(text.startsWith(before));
     ASSERT_EQ(line.toStdString(), markedLines(text.mid(before.size())));
+}
+
+namespace {
+
+/* A stderr that takes a part of a line: a pipe for one byte in no-wait mode, whose reader already waits with room for some bytes. It gets
+ * those, and what they leave is refused, like all that follows until readOn(). A pipe that has room for a whole line takes no part of one. */
+struct PartStderr
+{
+    std::atomic<int> taken{0};   // bytes that the reader got before readOn()
+    QByteArray text;             // all that came through it, after finish()
+
+    explicit PartStderr(int room)
+    {
+        std::fflush(stderr);
+        HANDLE write = nullptr;
+        if (!CreatePipe(&m_read, &write, nullptr, 1)) return;
+        DWORD mode = PIPE_NOWAIT;
+        SetNamedPipeHandleState(write, &mode, nullptr, nullptr);
+        m_own = _dup(_fileno(stderr));
+        const int pipe = _open_osfhandle(reinterpret_cast<intptr_t>(write), _O_TEXT);
+        _dup2(pipe, _fileno(stderr));
+        _close(pipe);
+        m_reader = std::thread([this, room] {
+            char chunk[4096];
+            DWORD got = 0;
+            if (!ReadFile(m_read, chunk, DWORD(room), &got, nullptr)) return;
+            text.append(chunk, int(got));
+            taken = int(got);
+            while (!m_readOn) Sleep(1);
+            while (ReadFile(m_read, chunk, sizeof(chunk), &got, nullptr) && got) text.append(chunk, int(got));
+        });
+    }
+    PartStderr(const PartStderr &) = delete;
+    PartStderr &operator=(const PartStderr &) = delete;
+    ~PartStderr() { finish(); }
+
+    // From here on it takes everything.
+    void readOn()
+    {
+        DWORD mode = PIPE_WAIT;
+        SetNamedPipeHandleState(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stderr))), &mode, nullptr, nullptr);
+        m_readOn = true;
+    }
+
+    // Gives this process its own stderr back, and with it closes the pipe.
+    void finish()
+    {
+        if (m_own < 0) return;
+        m_readOn = true;
+        waitForLogs();
+        std::fflush(stderr);
+        _dup2(m_own, _fileno(stderr));
+        _close(m_own);
+        m_own = -1;
+        m_reader.join();
+        CloseHandle(m_read);
+    }
+
+private:
+    HANDLE m_read = nullptr;
+    int m_own = -1;
+    std::atomic<bool> m_readOn{false};
+    std::thread m_reader;
+};
+
+} // namespace
+
+/* Stderr takes a part of a line, or of a count, of every length from one byte on. The next line begins with an end of line, so that it does
+ * not become the rest of the piece, also when a later launch writes it on a thread of its own. The piece counts as lost. */
+TEST(LookAssistSamplerProcess, ALineAfterAPieceOfOneBeginsALineOfItsOwn)
+{
+    const QByteArray mark = "[look-assist-sampler-timing] ";
+    const QByteArray launch = mark + "launch=" + idleLaunch().toLatin1() + ' ';
+    int pieces = 0;
+    for (const bool count : {false, true})
+    {
+        const int whole = int((count ? mark + "lines_lost count=1\r\n" : launch + "one\r\n").size());
+        for (int room = 1; room < whole - 1; ++room)   // the pipe itself has room for one byte more
+        {
+            int tries = 0;
+            PartStderr log(room);
+            for (; !log.taken && tries < 200; ++tries)   // again when the reader was not there yet: all of it is refused then
+            {
+                Sleep(1);
+                {
+                    LookAssistTempFolderTestAccess::LaunchLog one(idleLaunch());
+                    if (count) one.lost = 1;
+                    else one.lines = {"one"};
+                }
+                if (!waitForLogs()) break;
+            }
+            const int taken = log.taken;
+            log.readOn();
+            endALaunch({"two"});
+            log.finish();
+            ASSERT_EQ(room, taken);
+            ASSERT_TRUE(log.text.startsWith(mark.left(room)));
+            ASSERT_EQ(("\r\n" + launch + "two\r\n" + mark + "lines_lost count=" + QByteArray::number(tries) + "\r\n").toStdString(),
+                      log.text.mid(room).toStdString());
+            ++pieces;
+        }
+    }
+    ASSERT_TRUE(pieces > 100);
 }
 
 namespace {

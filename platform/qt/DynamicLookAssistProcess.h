@@ -38,7 +38,6 @@
 #include <memory>
 #include <new>
 #include <string>
-#include <thread>
 #include <vector>
 
 #ifndef NOMINMAX
@@ -261,18 +260,18 @@ private:
                 if (start) ++logsUnderWay();
             }
             if (!start) return;
+            bool started = false;
             try
             {
                 if (const auto hook = beforeLogThread()) hook();
-                (void)detachOrKeep(new std::thread(writeAll));
+                started = startDetached(writeAll);
             }
-            catch (...)   // no thread, no lines
-            {
-                const Hold hold(all.lock);
-                all.lost += all.lines.size();
-                all.lines.clear();
-                --logsUnderWay();
-            }
+            catch (...) {}   // no memory for it
+            if (started) return;
+            const Hold hold(all.lock);   // no thread, no lines
+            all.lost += all.lines.size();
+            all.lines.clear();
+            --logsUnderWay();
         }
 
     private:
@@ -922,10 +921,21 @@ private:
             told = true;
         }
 
-        /* What a wait brought: the samples that were read by now. The silence up to now comes first, so that a sample does not hide
-         * that half of the limit had passed. The child then has its own class until the next look lets it give way again. */
-        void afterWait(qint64 now, DynamicLookAssistSilence &silence, quint32 records)
+        // The look before a wait, and how long that wait may be. clock() gives the ms since the launch.
+        template <typename Clock>
+        int beforeWait(Clock clock, const DynamicLookAssistSilence &silence, int most)
         {
+            apply(clock(), silence);
+            return silence.waitMs(clock(), most);
+        }
+
+        /* What a wait brought. read() takes the samples that came by now, tells the caller of them and gives their number. The silence up to
+         * now comes first, so that a sample does not hide that half of the limit had passed. The child then has its own class until the next
+         * look lets it give way again. */
+        template <typename Read>
+        void afterWait(qint64 now, DynamicLookAssistSilence &silence, Read read)
+        {
+            const quint32 records = read();
             apply(now, silence);
             silence.seen(now, records);
         }
@@ -1063,16 +1073,22 @@ private:
         for (;;)
         {
             if (cancelled()) return {};
-            priority.apply(clock.elapsed(), silence);
-            if (child.state() != QProcess::NotRunning) child.waitForFinished(silence.waitMs(clock.elapsed(), 20));
+            const int wait = priority.beforeWait([&clock] { return clock.elapsed(); }, silence, 20);
+            if (child.state() != QProcess::NotRunning) child.waitForFinished(wait);
             const bool ended = child.state() == QProcess::NotRunning;   // read after this: an ended child has nothing more
             const QByteArray bytes = child.readAllStandardError();
             const qint64 now = clock.elapsed();
             const QString late = silence.late(now);
             if (!late.isEmpty()) return fallback(late);
-            if (!frames.feed(bytes, progress)) return fallback(QStringLiteral("bad_reply"));
+            bool good = false;
+            const auto feed = [&] {
+                good = frames.feed(bytes, progress);
+                return frames.records();
+            };
+            if (ended) feed();   // it has no class anymore
+            else priority.afterWait(now, silence, feed);
+            if (!good) return fallback(QStringLiteral("bad_reply"));
             if (ended) break;
-            priority.afterWait(now, silence, frames.records());
         }
         if (cancelled()) return {};
         if (child.exitStatus() != QProcess::NormalExit) return fallback(QStringLiteral("child_crashed"));
