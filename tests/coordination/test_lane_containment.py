@@ -5266,7 +5266,9 @@ def test_codex_version_probe_compares_its_limit_with_the_exact_time(tmp_path):
                                   "  function Resolve-CodexShimLaunch {param($Exe) if($script:budget){throw [TimeoutException]::new('launch-budget-exhausted')}; 'x'}\n"
                                   "  $v=Get-CodexCliVersion -CodexExe 'x'; ,@([string]$v,(Get-CodexVersionProbeNote))\n")
     late = "; a codex --version probe ran out of time (limit for all probes of this launch: 1250 ms)"
-    assert _run_fake_time(tmp_path, body, cases) == [["1.0.0", ""]] * 4 + [["", late]] * 9
+    # r35: a child that has ended has an exit code. At 1250.5 ms the one that takes all the time itself (k = 1) has not ended.
+    ended = late + "; a codex --version probe ended with exit code 0, but its output was not read in time"
+    assert _run_fake_time(tmp_path, body, cases) == [["1.0.0", ""]] * 4 + [["", ended]] * 5 + [["", late]] + [["", ended]] * 2 + [["", late]]
 
 
 def test_workstation_version_check_drops_an_answer_that_is_read_too_late(tmp_path):
@@ -5488,11 +5490,14 @@ def _named_versions(text):
         while at >= 0:
             rest = line[at + 9:]; word = rest.lstrip(); word = word[1:] if word[:1] in ("v", "V") else word
             parts = start(start(word, lambda c: c in "0123456789.").split("."))
-            if rest[:1].isspace() and len(parts) >= 3:
+            # A word of its own: not the end of a longer name. A colour code before it is no name.
+            before = line[:at]; colour = before.rpartition("\x1b[")[2] if "\x1b[" in before else ""
+            alone = not before or not (before[-1].isascii() and before[-1].isalnum() or before[-1] in "_-") or colour[-1:] == "m" and set(colour[:-1]) <= set("0123456789;")
+            if alone and rest[:1].isspace() and len(parts) >= 3:
                 version = ".".join(parts); tail = word[len(version):]
                 if tail[:1] == "-":
-                    names = start(start(tail[1:], lambda c: c == "." or c.isascii() and c.isalnum()).split("."))
-                    if names: version += "-" + ".".join(names)
+                    more = start(tail[1:], lambda c: c == "." or c.isascii() and c.isalnum())
+                    if more: version += "-" + more
                 found.append(version)
             at = line.lower().find("codex-cli", at + 9)
     return found
@@ -5524,10 +5529,11 @@ ASKED = {"lane": "; a codex --version probe ", "workstation": "codex.cmd --versi
 def test_version_check_refuses_two_streams_that_name_two_versions(tmp_path, reader):
     # r35 (sol 1): exit code 0, codex-cli 0.168.0 on stdout and codex-cli 0.160.1 on stderr. Both readers took 0.168.0.
     new, old = "codex-cli 0.168.0\n", "codex-cli 0.160.1\n"
-    refused = [(new, old), (old, new), (new, "x" * 5000 + "\n" + old), (new, new + old), (new, new + new), (new, "npm warn " + old), (new, "codex-cli v0.160.1"), (new, "codex-cli 0.168.0-alpha.3\n")]
-    taken = [(new, ""), (new, "npm warn config\n"), (old, "npm warn config\n"), (new, new), (old, old), (new, "x" * 5000), (new, "x" * 5000 + "\n" + new), (new, "node 22.1.0\n"), (new, "codex-cli unknown\n")]
+    refused = [(new, old), (old, new), (new, "x" * 5000 + "\n" + old), (new, new + old), (new, new + new), (new, "npm warn " + old), (new, "codex-cli v0.160.1"), (new, "codex-cli 0.168.0-alpha.3\n"),
+               ("codex-cli 1.0.0-alpha\n", "codex-cli 1.0.0-alpha..2\n"), (new, "\x1b[33mcodex-cli 0.160.1\x1b[0m\n"), (new, "@openai/codex-cli 0.160.1\n")]
+    taken = [("codex-cli 1.0.0\n", "component libcodex-cli 2.0.0\n"), ("codex-cli 1.0.0-alpha\n", "codex-cli 1.0.0-alpha\n"), (new, ""), (new, "npm warn config\n"), (old, "npm warn config\n"), (new, new), (old, old), (new, "x" * 5000), (new, "x" * 5000 + "\n" + new), (new, "node 22.1.0\n"), (new, "codex-cli unknown\n")]
     lines = ["codex-cli 0.168.0"] * 4 + ["codex-cli 0.160.1", "codex-cli 0.168.0-alpha.3", "codex-cli 0.168.0-alpha.3.", "codex-cli 0.168.0.1", "CODEX-CLI 0.160.1", "Codex-Cli v0.168.0", "npm warn codex-cli 0.160.1 is old",
-                                         "npm warn codex-cli 0.168.0, see codex-cli.", "codex-cli 0.168.0 and codex-cli 0.168.1", "codex-cli  \t0.168.0)", "codex-cli unknown", "codex-cli", "codex-cli0.160.1", "codex-cli 0.160"]
+                                         "npm warn codex-cli 0.168.0, see codex-cli.", "codex-cli 0.168.0 and codex-cli 0.168.1", "codex-cli  \t0.168.0)", "codex-cli unknown", "codex-cli", "codex-cli0.160.1", "codex-cli 0.160", "libcodex-cli 0.160.1", "my-codex-cli 0.160.1", "(codex-cli 0.168.0-alpha..3)", "\x1b[1;31mcodex-cli 0.168.0", "[mcodex-cli 0.160.1"]
     lines += ["node 22.1.0", "0.160.1", "", "", "warning: config", "warning: config", "warning: config"]
     rng = random.Random(35)
     made = [(rng.choice([new, old, "codex-cli 0.168.0-alpha.3\r\n", "note\r\ncodex-cli  0.168.0 \r\n"]),
@@ -5650,12 +5656,27 @@ def test_codex_lane_receipt_names_the_exit_code_of_a_pinned_codex_that_fails(fix
     assert "a codex --version probe ended with exit code 1: Error: spawn codex.exe EACCES" in stamp["detail"], stamp
 
 
-@pytest.mark.parametrize("answer,reason", [({"ok": True, "tier": "sol", "resolvedModel": "gpt-6.2-sol"}, "no error text (exit code 7)"),
-                                           ({"ok": False, "tier": "sol", "error": "no-tier-match:sol"}, "no-tier-match:sol (exit code 7)")])
-def test_codex_lane_names_the_exit_code_of_a_resolver_that_fails(fixture_tree, answer, reason):
+def test_codex_version_probe_names_an_exit_code_of_zero_when_its_output_is_not_read(tmp_path):
+    # r35: a child that ended with exit code 0 in time, and an output that stays open past the limit, comes too late or cannot be read.
+    cases = [[5, 20, 1240, ""], [5, 20, 0, "stdout"]]
+    cases += [[sec, first, hold, fault] for sec in (5, 40) for limit in (min(10000, sec * 250),) for first in (0, 1, limit - 1, limit, limit + 1)
+              for hold in (0, 1, limit - first - 1, limit - first, limit - first + 1, 31000) if hold >= 0 for fault in ("", "stdout")]
+    body = _launcher_probe_driver("  $script:answerMs=$c[1]; $script:holdMs=$c[2]; $script:fault=$c[3]\n"
+                                  "  $v=Get-CodexCliVersion -CodexExe 'x'; ,@([string]$v,(Get-CodexVersionProbeNote))\n")
+    for case, (version, note) in zip(cases, _run_fake_time(tmp_path, body, cases)):
+        sec, first, hold, fault = case; limit = min(10000, sec * 250); ended = first <= limit; good = ended and not fault and first + hold < limit
+        assert version == ("1.0.0" if good else "") and (note == "") is good, (case, version, note)
+        why = "" if good or not ended else "failed (exit code 0): output-was-lost" if fault else "ended with exit code 0, but its output was not read in time"
+        assert ("exit code 0" in note) is bool(why) and why in note, (case, note)
+
+
+@pytest.mark.parametrize("answer,code,reason", [({"ok": True, "tier": "sol", "resolvedModel": "gpt-6.2-sol"}, 7, "no error text (exit code 7)"),
+                                                ({"ok": False, "tier": "sol", "error": "no-tier-match:sol"}, 7, "no-tier-match:sol (exit code 7)"),
+                                                ({"ok": False, "tier": "sol", "error": "no-tier-match:sol"}, 0, "no-tier-match:sol (exit code 0)")])
+def test_codex_lane_names_the_exit_code_of_a_resolver_that_fails(fixture_tree, answer, code, reason):
     # r28 (sol 2): a good answer with exit code 7 and no error text was refused with the reason "unknown".
     cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol")
-    (fixture_tree["root"] / "resolve-codex-tier.py").write_text("import sys\nprint(%r)\nsys.exit(7)\n" % json.dumps(answer), encoding="utf-8")
+    (fixture_tree["root"] / "resolve-codex-tier.py").write_text("import sys\nprint(%r)\nsys.exit(%d)\n" % (json.dumps(answer), code), encoding="utf-8")
     r = run_lane(cmd, env)
     assert r.returncode != 0, (r.stdout, r.stderr)
     q = json.loads(receipt.read_text(encoding="utf-8"))
@@ -6172,6 +6193,7 @@ def test_workstation_verify_takes_no_model_from_an_answer_that_a_lane_refuses(tm
     assert report["Installed"] is (case == "normal"), report
     assert re.fullmatch(VERIFY_GOOD_LINE, report["Line"]) if case == "normal" else "not of [sol (current model not resolved) the resolver" in report["Line"], report
     assert case != "ok-and-error" or "says ok and also an error: cache-stale" in report["Line"], report
+    assert case == "normal" or "(exit code 0): " in report["Line"], report  # r35
     # r28: what was measured, and who decides.
     assert re.search(r"codex\.cmd reported 2\.0\.0 in [0-9.]+ s; .*the launcher decides again for each lane", report["Line"]) and "-TimeoutSec 10 " in _ps_function(SETUP_SCRIPT, "Get-CodexLanePinReport"), report
 
