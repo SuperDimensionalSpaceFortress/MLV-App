@@ -865,7 +865,7 @@ TEST(ThumbnailStaleResult, FailedPixmapKeepsThePreviewAndTheKeptResult)
 }
 
 // The window cannot be built headless, so the other rows read source text. Each one catches a change of the text it quotes,
-// and nothing else: text that is there can still be skipped at run time (an `if( false )` in front of the icon write is not seen).
+// and nothing else: text that is there can still be skipped at run time (a `return` between two quotes is not seen).
 // This row: the quoted decision, that it comes before the one icon write, that a picture which could not be made leaves right before
 // that write, and that the mark stands right behind it.
 TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
