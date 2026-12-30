@@ -417,7 +417,8 @@ private:
         setMlvProcessing(mlv, proc);
         rawlevels::resolveReceiptRawLevels(&result.gradedReceipt, mlv, job.rawPolicy);
         if (isCancelled()) return result;
-        ReceiptApplier::applyToMlv(&result.gradedReceipt, mlv, proc, nullptr, isCancelled);
+        ReceiptApplier::applyToMlv(&result.gradedReceipt, mlv, proc, nullptr,
+                                   ReceiptApplier::DualIsoSelection::ImportedReceipt, isCancelled);
         if (isCancelled()) return result;
 
         // Isolate thumbnail grading from expensive CPU AMaZE Dual-ISO (1.1 s/frame) and pixel-map scans while keeping
@@ -572,7 +573,7 @@ private:
                         stats,
                         useProcessedColorStats ? &processedColorStats : nullptr,
                         displayStatsValid ? &displayStats : nullptr,
-                        flavor);
+                        flavor, result.gradedReceipt.lookAssistDynamic());
 
                     const int baseTemp = (result.gradedReceipt.temperature() == -1)
                         ? 6000

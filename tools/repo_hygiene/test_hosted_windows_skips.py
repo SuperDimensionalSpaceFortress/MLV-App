@@ -1,0 +1,536 @@
+"""CI-MQ-SELF-HOSTED-RUNNERS-1 r3: a machine-dependent skip fails a Windows CI job and stays a skip everywhere else."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import configparser
+import contextlib
+import importlib.util
+import io
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from tools.repo_hygiene import ci_unittest_shard as shard
+from tools.repo_hygiene import hosted_windows_skips as skips
+
+ROOT = Path(__file__).resolve().parents[2]
+CI = {"GITHUB_ACTIONS": "true"}
+MACHINE_REASON = "every drive letter is in use"
+MODULE_SKIP = "tests/coordination/test_heavy_slot_exclusive_short_order.py"
+
+# Skips that hosted Windows runners take themselves (runs 51926877827, 51928445772, 51901725865): the
+# unittest reasons as logged, the pytest ones read from the skipped tests' source. None may become a failure.
+HOSTED_SKIPS = (
+    "Pillow + numpy are required",
+    "SKIPPED: Start-CaptureWorker's setsid branch exists only on POSIX (os.name=nt); hosted Ubuntu CI executes it",
+    "origin/master already carries this lint; the previous PR head is no longer a baseline",
+    "exercises the real Get-HostLoadSnapshot on a host where its Windows-only CIM collection is expected to fail -- on Windows itself "
+    "collection normally succeeds, so that path is covered by HostLoadSnapshotTests above instead.",
+    "needs POSIX FIFOs; the hosted ubuntu shards run this",
+    "Unix fixed-path ownership and ancestry",
+    "this host has no Pillow/numpy to prove the SUCCESS leg against",
+    "this host cannot create a symbolic link (no Developer Mode, not elevated)",
+    "the ps path is for platforms without /proc (macOS)",
+    "the non-Windows contract is only observable off Windows",
+    "the escape needs /proc/<pid>/environ tag discovery (Linux) and POSIX env/sleep",
+    "real doctrine bus checkout not present",
+    "live compare-result artifact is generated and ignored on clean checkouts",
+    "this host's time zone has no offset change in 2026, so a local-time subtraction cannot be wrong here",
+    "both lints are byte-identical to the baseline's at e1074107; nothing to compare",
+    "runs only on a hosted pull_request event, where the PR's commit range is known",
+    "the executable bit is a POSIX file mode",
+    "8.3 short names are disabled on this volume",
+    "this file system cannot hold a directory with that name",
+    "the control run did not start the planted gpg on this git/platform, so 'absent' would prove nothing",
+    "the machine heavy-slot is not installed at C:\\ProgramData\\HeavySlot\\heavy-slot.ps1",
+    'NTFS forbids " TAB and LF in a file name; the NUL-format assertion in the first test is the Windows case',
+    "a bind mount is a POSIX construct",
+    "NTFS cannot hold a line feed in a file name",
+)
+# Timing and network verdicts: not certain to run on any machine, so they stay skips.
+VERDICT_SKIPS = (
+    "EXIT_HOLD_INCONCLUSIVE: no child-side exit time (x)",
+    "PRECONDITION_UNMET the injected stall site was never reached",
+    "-agent.ps1 double did not start in time",
+    "this host failed the TEST-NET UNC stat fast; no resolution timeout happened",
+    "too close to the top of the hour for a deterministic window",
+)
+# r4 (sol r3 blocker 2 and its siblings): skips that on Windows happen only because PowerShell 7 is missing.
+NO_PWSH_SKIPS = (
+    "needs PowerShell 7",
+    "the build guard is a Windows PowerShell 7 tool",
+    "the build logs are written by Windows PowerShell 7 tools",
+    "the heavy-slot A/B tools are Windows PowerShell 7 tools",
+    "the dispatch log is written by a Windows PowerShell 7 tool",
+    "the Windows error mode (SetErrorMode / GetErrorMode) exists only on the Windows venue",
+    "the builtin fsmonitor daemon and the PowerShell helpers are exercised on the Windows venue only",
+    "named pipes and pwsh are Windows-only here",
+    "a read-only attribute blocks File.Delete only on Windows; on POSIX the delete succeeds and nothing is left behind",
+    "the step's sort order is pinned on Windows, where it runs",
+    "the venue stage chain stages Windows builds",
+)
+
+
+class RefusalTests(unittest.TestCase):
+    def test_only_a_windows_github_actions_job_refuses_a_machine_skip(self) -> None:
+        for environ, platform, refused in (
+            (CI, "win32", True),
+            (CI, "linux", False),
+            ({}, "win32", False),
+            ({"GITHUB_ACTIONS": ""}, "win32", False),
+            ({"GITHUB_ACTIONS": "false"}, "win32", False),
+        ):
+            with self.subTest(environ=environ, platform=platform):
+                got = skips.refusal(MACHINE_REASON, environ, platform)
+                self.assertEqual(got is not None, refused, got)
+                if refused:
+                    self.assertIn(skips.MARKER, got)
+                    self.assertIn(MACHINE_REASON, got)
+                    self.assertIn("at least one free drive letter", got)
+
+    def test_no_skip_a_hosted_runner_takes_and_no_timing_verdict_is_refused(self) -> None:
+        for reason in HOSTED_SKIPS + VERDICT_SKIPS:
+            with self.subTest(reason=reason):
+                self.assertIsNone(skips.refusal(reason, CI, "win32"))
+
+    def test_every_skip_for_a_missing_powershell_7_is_refused_on_windows_only(self) -> None:
+        for reason in NO_PWSH_SKIPS:
+            with self.subTest(reason=reason):
+                self.assertIn(skips.MARKER, skips.refusal(reason, CI, "win32") or "no refusal")
+                self.assertIsNone(skips.refusal(reason, CI, "linux"))
+
+    def test_every_row_still_names_the_text_of_a_real_skip(self) -> None:
+        # A reworded skip reason would take its test out of the table without a sound.
+        sources = []
+        for folder in ("tests/coordination", "tests/docs", "tools/coordination", "tools/repo_hygiene"):
+            sources += [p for p in (ROOT / folder).glob("test_*.py") if p.name != Path(__file__).name]
+        text = "\n".join(p.read_text(encoding="utf-8") for p in sources)
+        stale = [row for row, _need in skips.MACHINE_SKIPS if row not in text]
+        self.assertEqual(stale, [], "no test module holds this skip text any more: change the row with the reason")
+        self.assertEqual(len({row for row, _need in skips.MACHINE_SKIPS}), len(skips.MACHINE_SKIPS))
+
+
+class ShardRunnerTests(unittest.TestCase):
+    def run_shard(self, environ: dict[str, str], reason: str) -> tuple[int, str]:
+        class InTest(unittest.TestCase):
+            def test_skips(self) -> None:
+                self.skipTest(reason)
+
+            def test_skips_in_a_subtest(self) -> None:
+                with self.subTest(row=1):
+                    self.skipTest(reason)
+
+        class InSetUpClass(unittest.TestCase):
+            @classmethod
+            def setUpClass(cls) -> None:
+                raise unittest.SkipTest(reason)
+
+            def test_never_runs(self) -> None:
+                raise AssertionError("setUpClass skips")
+
+        @unittest.skipIf(True, reason)
+        class Decorated(unittest.TestCase):
+            def test_never_runs(self) -> None:
+                raise AssertionError("the class is skipped")
+
+        return self.run_classes(environ, InTest, InSetUpClass, Decorated)
+
+    def run_classes(self, environ: dict[str, str], *cases: type[unittest.TestCase]) -> tuple[int, str]:
+        members = [t for case in cases for t in unittest.defaultTestLoader.loadTestsFromTestCase(case)]
+        stream = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = shard.run_shard(members, "windows", 1, 1, environ=environ, stream=stream)
+        return code, stream.getvalue()
+
+    @unittest.skipUnless(sys.platform == "win32", "the rule is for Windows jobs; the platform row above covers the rest")
+    def test_a_machine_skip_fails_the_shard_in_every_place_unittest_can_skip(self) -> None:
+        code, log = self.run_shard(CI, MACHINE_REASON)
+        self.assertEqual(code, 1, log)
+        self.assertRegex(log, r"FAILED \(failures=4\)")
+        self.assertEqual(log.count(f"AssertionError: {skips.MARKER}"), 4, log)
+
+    @unittest.skipUnless(sys.platform == "win32", "the rule is for Windows jobs; the platform row above covers the rest")
+    def test_the_real_cuda_guard_classes_fail_the_shard_without_powershell_7(self) -> None:
+        # sol r3 blocker 2, exact input: on b89bb540 these two classes gave skips and exit code 0.
+        spec = importlib.util.spec_from_file_location("cuda_package_without_pwsh", ROOT / "tools/repo_hygiene/test_windows_release_cuda_dll_package.py")
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.object(shutil, "which", return_value=None):
+            spec.loader.exec_module(module)
+        cases = (module.BuildScriptCudaRootGuardTests, module.AmazeBuildScriptCudaRootGuardTests)
+        code, log = self.run_classes(CI, *cases)
+        self.assertEqual((code, "skipped=" in log), (1, False), log)
+        self.assertIn(f"AssertionError: {skips.MARKER}", log)
+        self.assertEqual(self.run_classes({}, *cases)[0], 0)
+
+    def test_the_same_skips_pass_on_a_developer_machine(self) -> None:
+        code, log = self.run_shard({}, MACHINE_REASON)
+        self.assertEqual((code, skips.MARKER in log), (0, False), log)
+        self.assertRegex(log, r"OK \(skipped=4\)")
+
+    def test_a_skip_that_hosted_runners_take_passes_in_ci(self) -> None:
+        code, log = self.run_shard(CI, "Pillow + numpy are required")
+        self.assertEqual((code, skips.MARKER in log), (0, False), log)
+
+
+# r5 (CI-integrity sol r4): what no runner machine may hand to a Python test job. An empty value reads as unset.
+# PYTHONINSPECT: with stdin on NUL a failing run can end with code 0. PYTHONOPTIMIZE: a helper's assert is dropped.
+# PYTHONPATH: another folder's modules in front of the installed ones.
+HANDED_DOWN = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONINSPECT", "PYTHONOPTIMIZE", "PYTHONPATH")
+# The jobs that can move to a self-hosted machine and run Python tests.
+PYTHON_TEST_JOBS = {
+    "repo-hygiene-python-windows-shard",
+    "repo-hygiene-python-windows-containment",
+    "repo-hygiene-python-windows-coordination-heavy",
+    "repo-hygiene-python-windows-slot-heavy",
+    "repo-hygiene-python-windows-guardrails-heavy",
+    "repo-hygiene-python-windows-unittest-heavy",
+}
+PYTEST_FOLDERS = ("tests/coordination", "tests/docs", "tools/coordination")
+# A run of two passing tests that was narrowed: label, handed-down environment, command line, what the refusal
+# names, and what the same run prints on a developer machine. {probe} is the probe module's path.
+NARROWED_RUNS = (
+    ("collect-only handed down", {"PYTEST_ADDOPTS": "--collect-only"}, (), "PYTEST_ADDOPTS", "2 tests collected"),
+    ("deselect handed down", {"PYTEST_ADDOPTS": "--deselect={probe}::test_runs"}, (), "PYTEST_ADDOPTS", "1 passed, 1 deselected"),
+    ("plugin handed down", {"PYTEST_PLUGINS": "drop_plugin"}, (), "PYTEST_PLUGINS", "1 passed"),
+    ("collect-only typed", {}, ("--collect-only",), "--collect-only", "2 tests collected"),
+    ("setup-only typed", {}, ("--setup-only",), "--setup-only", "no tests ran"),
+    ("setup-plan typed", {}, ("--setup-plan",), "--setup-plan", "no tests ran"),
+    ("fixtures typed", {}, ("--fixtures",), "--fixtures", "no tests ran"),
+    ("fixtures-per-test typed", {}, ("--fixtures-per-test",), "--fixtures-per-test", "no tests ran"),
+)
+
+
+# r6 (fable r5): what no runner machine may hand to a job that calls qmake and make, and the value the job sets instead.
+# Measured with Qt 6.10.2 and MinGW 13.1: each of these made qmake and make end with 0 without the program the job needs.
+# An empty MAKE does that too, so it names the program. -nocache also covers the .qmake.conf, .qmake.cache and
+# .qmake.super files that qmake looks for in every folder above the project.
+BUILD_VALUES = {
+    "MAKEFLAGS": "",
+    "GNUMAKEFLAGS": "",
+    "MAKEFILES": "",
+    "MAKE": "mingw32-make",
+    "QMAKEFLAGS": "-nocache",
+    "QMAKEFEATURES": "",
+    "QMAKEPATH": "",
+    "QMAKESPEC": "",
+    "XQMAKESPEC": "",
+}
+CALLS_PYTHON_TESTS = r"-m (?:pytest|unittest|tools\.repo_hygiene\.ci_unittest_shard)\b"
+CALLS_MAKE = r"make(?:\.exe)?\b"
+
+
+def movable_jobs(workflow_text: str) -> dict[str, str]:
+    """Each job that can move to a self-hosted machine, with its text without comments."""
+    workflow = re.sub(r"(?m)^[ \t]*#.*\n", "", workflow_text.replace("\r\n", "\n"))
+    blocks = re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:$)", workflow[workflow.index("\njobs:\n") :])[1:]
+    return {block.split(":", 1)[0]: block for block in blocks if "vars.CI_MQ_SELF_HOSTED" in block}
+
+
+def handed_down_problems(workflow_text: str, calls: str, values: dict[str, str]) -> tuple[set[str], list[str]]:
+    """The movable jobs whose text matches ``calls``, and where one of them lets a handed-down variable through."""
+    checked = {job: block for job, block in movable_jobs(workflow_text).items() if re.search(calls, block)}
+    problems: list[str] = []
+    for job, block in checked.items():
+        found = re.search(r"(?m)^    env:\n((?:      .*\n)+)", block)
+        env = [line.strip() for line in found.group(1).splitlines()] if found else []
+        for variable, value in values.items():
+            if [line for line in env if line.startswith(f"{variable}:")] != [f'{variable}: "{value}"']:
+                problems.append(f'{job}: the job env does not set {variable} to "{value}"')
+            if re.search(rf"(?m)^ {{8,}}{variable}:|\$env:{variable}\b", block):
+                problems.append(f"{job}: a step sets {variable} again")
+    return set(checked), problems
+
+
+# r6 (CI-integrity sol r5): the addopts of a pytest.ini above the checkout, and what two passing tests then print when the
+# checkout has no settings file of its own.
+OUTSIDE_SETTINGS = (
+    ("--markers", "@pytest.mark.skipif"),
+    ("-k test_one", "1 passed, 1 deselected"),
+    ("--noconftest --collect-only", "2 tests collected"),
+)
+TEXTCONV_CONTROLS = (
+    "tests/coordination/test_doctrine_outbox_routes.py::test_r4_a_committed_bare_layout_never_runs_its_textconv_driver",
+    "tests/coordination/test_doctrine_outbox_routes.py::test_r5_a_driver_in_global_or_system_config_never_runs",
+)
+# r6 (sol r5): stands in for git in the control command of those tests only: it runs no driver and ends with a set code.
+CONTROL_STAND_IN = """\
+import os, subprocess
+real_run = subprocess.run
+def run(argv, *args, **kwargs):
+    if isinstance(argv, list) and argv[1:] in (["-C", "fx", "log", "-p"], ["show", "HEAD"]):
+        return subprocess.CompletedProcess(argv, int(os.environ["CONTROL_CODE"]), "", "")
+    return real_run(argv, *args, **kwargs)
+subprocess.run = run
+"""
+
+
+class PytestJobTests(unittest.TestCase):
+    """The real conftest.py of each pytest directory, in a scratch copy of the tree with one probe module."""
+
+    def run_below_outside_settings(self, row: tuple[str, bool]) -> tuple[int, str]:
+        """Two passing tests in a CI job, in a checkout below a folder whose pytest.ini holds ``addopts``."""
+        addopts, root_file = row
+        with tempfile.TemporaryDirectory(prefix="outside-settings-") as td:
+            (Path(td) / "pytest.ini").write_text(f"[pytest]\naddopts = {addopts}\n", encoding="utf-8")
+            root = Path(td) / "work" / "checkout"
+            names = ["tests/coordination/conftest.py", "tools/coordination/fast_git_path.py", "tools/repo_hygiene/hosted_windows_skips.py"]
+            for name in names + ["pytest.ini"] * (root_file and (ROOT / "pytest.ini").exists()):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / name, root / name)
+            (root / "tests/coordination/test_probe.py").write_text("def test_one(): pass\ndef test_runs(): pass\n", encoding="utf-8")
+            env = {**os.environ, "GITHUB_ACTIONS": "true", **dict.fromkeys(HANDED_DOWN, "")}
+            done = subprocess.run(
+                [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "tests/coordination"],
+                cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+            )
+        return done.returncode, done.stdout + done.stderr
+
+    def test_a_settings_file_above_the_checkout_cannot_narrow_a_run(self) -> None:
+        rows = [(addopts, root_file) for addopts, _without in OUTSIDE_SETTINGS for root_file in (False, True)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results = dict(zip(rows, pool.map(self.run_below_outside_settings, rows), strict=True))
+        for addopts, without in OUTSIDE_SETTINGS:
+            with self.subTest(addopts=addopts, root_file=False):
+                code, out = results[addopts, False]
+                self.assertEqual(code, 0, out)
+                self.assertIn(without, out)
+                self.assertNotIn("2 passed", out)
+            with self.subTest(addopts=addopts, root_file=True):
+                code, out = results[addopts, True]
+                self.assertEqual(code, 0, out)
+                self.assertIn("2 passed", out)
+
+    def test_the_root_pytest_ini_sets_nothing(self) -> None:
+        settings = configparser.ConfigParser()
+        self.assertEqual(settings.read(ROOT / "pytest.ini", encoding="utf-8"), [str(ROOT / "pytest.ini")])
+        self.assertEqual({name: dict(settings[name]) for name in settings.sections()}, {"pytest": {}})
+
+    def run_textconv_controls(self, control_code: int) -> tuple[int, str]:
+        with tempfile.TemporaryDirectory(prefix="textconv-controls-") as td:
+            (Path(td) / "control_stand_in.py").write_text(CONTROL_STAND_IN, encoding="utf-8")
+            env = {**os.environ, "GITHUB_ACTIONS": "true", **dict.fromkeys(HANDED_DOWN, ""), "PYTHONPATH": td, "CONTROL_CODE": str(control_code)}
+            done = subprocess.run(
+                [sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", "-p", "control_stand_in", *TEXTCONV_CONTROLS],
+                cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
+            )
+        return done.returncode, done.stdout + done.stderr
+
+    def test_a_failed_textconv_control_is_not_reported_as_a_missing_git_capability(self) -> None:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            (failed_code, failed), (quiet_code, quiet) = pool.map(self.run_textconv_controls, (128, 0))
+        with self.subTest("the control command failed: refused in Windows CI, skipped elsewhere, and names the code"):
+            if sys.platform == "win32":
+                self.assertEqual((failed_code, skips.MARKER in failed), (1, False), failed)
+                self.assertRegex(failed, r"(?m)^6 failed")
+            else:
+                self.assertEqual((failed_code, skips.MARKER in failed), (0, False), failed)
+                self.assertRegex(failed, r"(?m)^6 skipped")
+            self.assertEqual(failed.count("the control command ended with code 128"), 6, failed)
+        with self.subTest("the control ended with 0 and ran no driver: refused in a Windows job, a skip elsewhere"):
+            if sys.platform == "win32":
+                self.assertEqual(quiet_code, 1, quiet)
+                self.assertRegex(quiet, r"(?m)^6 failed")
+                self.assertIn("the runner needs a git that starts a configured textconv driver", quiet)
+            else:
+                self.assertEqual(quiet_code, 0, quiet)
+                self.assertRegex(quiet, r"(?m)^6 skipped")
+
+    def run_narrowed(self, folder: str, ci: bool, rows: tuple) -> list[tuple[int, str]]:
+        """Each row's (exit code, output) from the folder's real conftest.py over a module of two passing tests."""
+        with tempfile.TemporaryDirectory(prefix="narrowed-run-") as td:
+            root = Path(td)
+            for name in (f"{folder}/conftest.py", "tools/coordination/fast_git_path.py", "tools/repo_hygiene/hosted_windows_skips.py"):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / name, root / name)
+            (root / folder / "test_probe.py").write_text("def test_one(): pass\ndef test_runs(): pass\n", encoding="utf-8")
+            (root / "drop_plugin.py").write_text("def pytest_collection_modifyitems(items): del items[1:]\n", encoding="utf-8")
+            base = {k: v for k, v in os.environ.items() if k not in ("GITHUB_ACTIONS", *HANDED_DOWN)}
+            if ci:
+                base["GITHUB_ACTIONS"] = "true"
+            probe = f"{folder}/test_probe.py"
+
+            def run(row: tuple) -> tuple[int, str]:
+                _label, extra, options, _named, _local = row
+                env = {**base, **{k: v.format(probe=probe) for k, v in extra.items()}}
+                done = subprocess.run(
+                    [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "--rootdir", str(root), probe, *options],
+                    cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+                )
+                return done.returncode, done.stdout + done.stderr
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                return list(pool.map(run, rows))
+
+    def test_a_narrowed_run_is_refused_in_a_ci_job_with_the_reason_named(self) -> None:
+        for folder in PYTEST_FOLDERS:
+            for row, (code, out) in zip(NARROWED_RUNS, self.run_narrowed(folder, True, NARROWED_RUNS), strict=True):
+                with self.subTest(folder=folder, run=row[0]):
+                    self.assertNotEqual(code, 0, out)
+                    self.assertRegex(out, rf"CI_PYTEST_RUN_REFUSED: [^\n]*{re.escape(row[3])}")
+                    self.assertNotIn(" passed", out)
+
+    def test_the_same_runs_are_unchanged_outside_a_ci_job(self) -> None:
+        for folder in PYTEST_FOLDERS:
+            for row, (code, out) in zip(NARROWED_RUNS, self.run_narrowed(folder, False, NARROWED_RUNS), strict=True):
+                with self.subTest(folder=folder, run=row[0]):
+                    self.assertNotIn("CI_PYTEST_RUN_REFUSED", out)
+                    self.assertIn(row[4], out)
+
+    def test_the_empty_values_the_workflow_sets_run_every_test_in_ci(self) -> None:
+        empty = (("empty values", {name: "" for name in HANDED_DOWN}, (), "", ""),)
+        for folder in PYTEST_FOLDERS:
+            with self.subTest(folder=folder):
+                code, out = self.run_narrowed(folder, True, empty)[0]
+                self.assertEqual(code, 0, out)
+                self.assertIn("2 passed", out)
+
+    def test_every_movable_python_test_job_empties_what_the_machine_hands_down(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        empty = dict.fromkeys(HANDED_DOWN, "")
+        self.assertEqual(handed_down_problems(workflow, CALLS_PYTHON_TESTS, empty), (PYTHON_TEST_JOBS, []))
+        self.assert_every_mutant_is_refused(workflow, CALLS_PYTHON_TESTS, empty)
+
+    def test_every_movable_job_that_calls_make_sets_the_build_values(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        checked, problems = handed_down_problems(workflow, CALLS_MAKE, BUILD_VALUES)
+        self.assertEqual(problems, [])
+        # Every movable job is of one kind or the other, so no job drops out of both checks without a sound.
+        self.assertEqual(checked | handed_down_problems(workflow, CALLS_PYTHON_TESTS, {})[0], set(movable_jobs(workflow)))
+        self.assertTrue(checked)
+        self.assert_every_mutant_is_refused(workflow, CALLS_MAKE, BUILD_VALUES)
+        added = '  extra-build:\n    runs-on: ${{ vars.CI_MQ_SELF_HOSTED }}\n    steps:\n      - run: mingw32-make -j4\n'
+        self.assertEqual(len(handed_down_problems(workflow + added, CALLS_MAKE, BUILD_VALUES)[1]), len(BUILD_VALUES))
+
+    def assert_every_mutant_is_refused(self, workflow: str, calls: str, values: dict[str, str]) -> None:
+        for job in sorted(handed_down_problems(workflow, calls, values)[0]):
+            for variable, value in values.items():
+                line = f'      {variable}: "{value}"\n'
+                at = workflow.index(line, workflow.index(f"\n  {job}:\n"))
+                for label, new in (("dropped", ""), ("given another value", f'      {variable}: "1"\n')):
+                    with self.subTest(job=job, variable=variable, mutant=label):
+                        problems = handed_down_problems(workflow[:at] + new + workflow[at + len(line) :], calls, values)[1]
+                        self.assertEqual([p.split(":")[0] for p in problems], [job])
+
+    PROBE = (
+        "import unittest\n"
+        "import pytest\n"
+        "def test_call(): pytest.skip('no free drive letter')\n"
+        "@pytest.mark.skipif(True, reason='node is not on PATH')\n"
+        "def test_mark(): raise AssertionError('skipped')\n"
+        "@pytest.fixture\n"
+        "def made(): pytest.skip('no symlink rights on this host')\n"
+        "def test_fixture(made): raise AssertionError('skipped')\n"
+        "class Case(unittest.TestCase):\n"
+        "    def test_unittest(self): self.skipTest('git unavailable')\n"
+        "def test_hosted_too(): pytest.skip('Pillow + numpy are required')\n"
+        "@pytest.mark.xfail(reason='no free drive letter')\n"
+        "def test_expected(): raise AssertionError('open')\n"
+        "def test_runs(): pass\n"
+    )
+
+    def run_probe(self, folder: str, ci: bool) -> tuple[int, str]:
+        with tempfile.TemporaryDirectory(prefix="machine-skips-") as td:
+            root = Path(td)
+            for name in (f"{folder}/conftest.py", "tools/coordination/fast_git_path.py", "tools/repo_hygiene/hosted_windows_skips.py"):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / name, root / name)
+            probe = root / folder / "test_probe.py"
+            probe.write_text(self.PROBE, encoding="utf-8")
+            # sol r3 blocker 2: a real module whose module-level skip for a missing pwsh happens during collection. The
+            # option below only lets the probe's own rows run too; without it pytest stops at the collection error.
+            module = root / folder / "test_module_skip.py"
+            module.write_text("import shutil\nshutil.which = lambda *a, **k: None\n" + (ROOT / MODULE_SKIP).read_text(encoding="utf-8"), encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_ACTIONS", "PYTEST_ADDOPTS")}
+            if ci:
+                env["GITHUB_ACTIONS"] = "true"
+            done = subprocess.run(
+                [sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", "--continue-on-collection-errors", "--rootdir", str(root), str(probe), str(module)],
+                cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+            )
+        return done.returncode, done.stdout + done.stderr
+
+    def test_a_machine_skip_fails_the_pytest_jobs_and_only_there(self) -> None:
+        for folder in ("tests/coordination", "tests/docs", "tools/coordination"):
+            with self.subTest(folder=folder, ci=False):
+                code, out = self.run_probe(folder, ci=False)
+                self.assertEqual(code, 0, out)
+                self.assertRegex(out, r"1 passed, 6 skipped, 1 xfailed")
+            with self.subTest(folder=folder, ci=True):
+                code, out = self.run_probe(folder, ci=True)
+                if sys.platform != "win32":
+                    self.assertEqual(code, 0, out)
+                    continue
+                self.assertEqual(code, 1, out)
+                counts = {kind: int(n) for n, kind in re.findall(r"(\d+) (failed|passed|skipped|xfailed|errors?)\b", out.strip().splitlines()[-1])}
+                self.assertEqual((counts.get("failed", 0) + counts.get("errors", 0) + counts.get("error", 0), counts["passed"], counts["skipped"], counts["xfailed"]),
+                                 (5, 1, 1, 1), out)
+                self.assertIn(f"{skips.MARKER}: this runner would skip the test: pwsh is not on PATH, so the installed heavy-slot", out)
+
+    def test_oracle_steps_clear_omp_thread_controls(self) -> None:
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        required_vars = (
+            "OMP_NUM_THREADS",
+            "OMP_NUM_THREADS_ALL",
+            "OMP_THREAD_LIMIT",
+            "OMP_MAX_ACTIVE_LEVELS",
+            "MLVAPP_DISABLE_AVX2",
+        )
+        expected_clear = (
+            "Remove-Item Env:OMP_NUM_THREADS, Env:OMP_NUM_THREADS_ALL, Env:OMP_THREAD_LIMIT, "
+            "Env:OMP_MAX_ACTIVE_LEVELS, Env:MLVAPP_DISABLE_AVX2 "
+            "-ErrorAction SilentlyContinue"
+        )
+        for step_name in (
+            "Run console_tests --check-golden",
+            "Run pipeline_tests --check-golden (bounded shards)",
+            "Display parity (software GL required, never skipped)",
+        ):
+            with self.subTest(step=step_name):
+                marker = f"- name: {step_name}\n"
+                start = workflow.find(marker)
+                self.assertNotEqual(start, -1, f"missing step {step_name}")
+                run_idx = workflow.find("run: |", start)
+                self.assertNotEqual(run_idx, -1, f"missing run block in {step_name}")
+                first_cmd_line = workflow[run_idx:].splitlines()[1].strip()
+                self.assertEqual(first_cmd_line, expected_clear)
+                for var in required_vars:
+                    self.assertIn(f"Env:{var}", first_cmd_line)
+
+    def test_self_hosted_avx2_capability_skips_fail_closed(self) -> None:
+        script = ROOT / "tools" / "testing" / "check-expected-failures.ps1"
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            self.skipTest("pwsh not available")
+        cases = (
+            ("self-hosted", "[SKIP] DualIsoPipeline.HQ_FullBlendAvx2ByteIdentity - host lacks AVX2+FMA or MLVAPP_DISABLE_AVX2 is set\n", 1, "HQ_FullBlendAvx2ByteIdentity"),
+            ("self-hosted", "[SKIP] DualIsoPipeline.PhaseE1_AMaZEEdgeDirectionAvx2ByteIdentity - host lacks AVX2+FMA or MLVAPP_DISABLE_AVX2 is set\n", 1, "PhaseE1_AMaZEEdgeDirectionAvx2ByteIdentity"),
+            ("self-hosted", "\x1b[33m[SKIP]\x1b[0m DualIsoPipeline.AliasMap_Avx2Dispatch - AVX2 half not run: no GCC x86 AVX2+FMA host\n", 1, "AliasMap_Avx2Dispatch"),
+            ("self-hosted", "[PASS] DualIsoPipeline.HQ_FullBlendAvx2ByteIdentity\n", 0, ""),
+            ("github-hosted", "[SKIP] DualIsoPipeline.PhaseE1_AMaZEEdgeDirectionAvx2ByteIdentity - host lacks AVX2+FMA or MLVAPP_DISABLE_AVX2 is set\n", 0, ""),
+        )
+        with tempfile.TemporaryDirectory(prefix="avx2-skip-gate-") as td:
+            manifest = Path(td) / "expected.txt"
+            manifest.write_text("", encoding="utf-8")
+            for idx, (runner_env, suite_text, expected_rc, expected_name) in enumerate(cases):
+                with self.subTest(case=idx, runner_env=runner_env, expected_name=expected_name):
+                    suite = Path(td) / f"suite-{idx}.txt"
+                    suite.write_text(suite_text, encoding="utf-8")
+                    env = {**os.environ, "RUNNER_ENVIRONMENT": runner_env}
+                    done = subprocess.run(
+                        [pwsh, "-NoProfile", "-File", str(script), "-SuiteOutput", str(suite), "-Manifest", str(manifest)],
+                        env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+                    )
+                    self.assertEqual(done.returncode, expected_rc, done.stdout + done.stderr)
+                    if expected_name:
+                        self.assertIn(expected_name, done.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

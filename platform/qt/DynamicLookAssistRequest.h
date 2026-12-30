@@ -24,6 +24,23 @@ struct DynamicLookAssistRequest
     QByteArray nonce;         // 32 hex characters, fresh per launch
     quint64 generation = 0;
 
+    using Clock = std::chrono::steady_clock;
+    static constexpr qint64 noDeadline = -1;
+
+    /* job.deadline as the packet holds it: the reading of the monotonic clock itself, never a time left, which would start
+     * again when the child reads it. The child runs on the same computer, where every process reads that same clock. */
+    static qint64 deadlineNs(Clock::time_point deadline)
+    {
+        if (deadline == Clock::time_point::max()) return noDeadline;
+        return qMax<qint64>(1, std::chrono::duration_cast<std::chrono::nanoseconds>(deadline.time_since_epoch()).count());
+    }
+
+    static Clock::time_point deadlineAt(qint64 ns)
+    {
+        if (ns == noDeadline) return Clock::time_point::max();
+        return Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(ns)));
+    }
+
     /* The packet, or empty when the job is outside what the child accepts. parts: the clip identity (64 hex characters). */
     QByteArray encode(const QByteArray &parts, Writer writer) const
     {
@@ -38,14 +55,21 @@ struct DynamicLookAssistRequest
         const auto &a = job.anchorKeyframe;
         const auto &w = job.wbBounds;
         const auto &c = job.config;
+        const auto &cal = job.calibration;
+        const quint8 linKind = job.liveLinearisation.isEmpty() ? 0
+            : (job.liveLinearisation == QByteArrayLiteral("none") ? 1 : 2);
         stream << version << generation
                << job.cutIn0 << job.cutOut0 << job.downscaleFactor << job.workerCount
                << a.frameIndex << a.exposure << a.temperature << a.tint
                << w.minTemperature << w.maxTemperature << w.minTint << w.maxTint
                << c.sampleIntervalSeconds << c.maxKeyframes << c.exposureDeadbandUnits
                << c.miredDeadband << c.tintDeadbandUnits << c.emaAlpha
-               << c.maxExposureExcursion << c.maxMiredExcursion << c.maxTintExcursion;
+               << c.maxExposureExcursion << c.maxMiredExcursion << c.maxTintExcursion
+               << linKind
+               << cal.diso_pattern << cal.diso_auto_correction
+               << cal.diso_ev_correction << cal.diso_black_delta << deadlineNs(job.deadline);
         if (stream.status() != QDataStream::Ok) return {};
+        if (linKind == 2) body += job.liveLinearisation;
         body += nonce;
         body += xml;
         if (body.size() + digestBytes > maxBytes) return {};
@@ -73,16 +97,27 @@ struct DynamicLookAssistRequest
         auto &w = j.wbBounds;
         auto &c = j.config;
         quint32 format = 0;
+        quint8 linKind = 0;
+        qint64 deadline = 0;
         stream >> format >> next.generation
                >> j.cutIn0 >> j.cutOut0 >> j.downscaleFactor >> j.workerCount
                >> a.frameIndex >> a.exposure >> a.temperature >> a.tint
                >> w.minTemperature >> w.maxTemperature >> w.minTint >> w.maxTint
                >> c.sampleIntervalSeconds >> c.maxKeyframes >> c.exposureDeadbandUnits
                >> c.miredDeadband >> c.tintDeadbandUnits >> c.emaAlpha
-               >> c.maxExposureExcursion >> c.maxMiredExcursion >> c.maxTintExcursion;
-        if (format != version || stream.status() != QDataStream::Ok
-            || !next.generation || !next.valid() || stream.device()->bytesAvailable() <= 32)
+               >> c.maxExposureExcursion >> c.maxMiredExcursion >> c.maxTintExcursion
+               >> linKind
+               >> j.calibration.diso_pattern >> j.calibration.diso_auto_correction
+               >> j.calibration.diso_ev_correction >> j.calibration.diso_black_delta >> deadline;
+        if (format != version || stream.status() != QDataStream::Ok || linKind > 2
+            || !next.generation || (deadline != noDeadline && deadline < 1))
             return false;
+        j.deadline = deadlineAt(deadline);
+        const qint64 linBytes = linKind == 2 ? 64 : 0;
+        if (stream.device()->bytesAvailable() <= linBytes + 32) return false;
+        if (linKind == 1) j.liveLinearisation = QByteArrayLiteral("none");
+        else if (linKind == 2) j.liveLinearisation = stream.device()->read(64);
+        if (!next.valid()) return false;
         next.nonce = stream.device()->read(32);
         if (!hex(next.nonce, 32)) return false;
         const auto xml = stream.device()->readAll();
@@ -94,7 +129,7 @@ struct DynamicLookAssistRequest
     }
 
 private:
-    static constexpr quint32 version = 1;
+    static constexpr quint32 version = 3;
     static constexpr int digestBytes = 32;
 
     static bool hex(const QByteArray &value, int length)
@@ -135,7 +170,19 @@ private:
             && c.emaAlpha >= 0.01 && c.emaAlpha <= 1.0
             && c.maxExposureExcursion >= 0 && c.maxExposureExcursion <= 800
             && c.maxMiredExcursion >= 0 && std::isfinite(c.maxMiredExcursion)
-            && c.maxTintExcursion >= 0 && c.maxTintExcursion <= 200;
+            && c.maxTintExcursion >= 0 && c.maxTintExcursion <= 200
+            && (job.liveLinearisation.isEmpty()
+                || job.liveLinearisation == QByteArrayLiteral("none")
+                || hex(job.liveLinearisation, 64))
+            && std::isfinite(job.calibration.diso_ev_correction)
+            && (job.calibration.diso_auto_correction == 0
+                ? (job.calibration.diso_pattern == 0
+                   && job.calibration.diso_ev_correction == 0.0
+                   && job.calibration.diso_black_delta == 0)
+                : DynamicLookAssistSampler::usableCalibration(job.calibration))
+            && job.calibration.dng_bit_depth == 0
+            && job.calibration.dng_black_level == 0
+            && job.calibration.dng_white_level == 0;
     }
 };
 
