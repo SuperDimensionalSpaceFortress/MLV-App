@@ -23,6 +23,7 @@
 
 #include <QDirIterator>
 #include <QFile>
+#include <QScopeGuard>
 #include <QString>
 #include <QTemporaryDir>
 
@@ -33,6 +34,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -480,6 +482,7 @@ TEST(ExportRenderedLookAssistGrade, AMalformedIdentityShapedCurveIsRefusedWithAW
             QTemporaryDir temporary_dir;
             ASSERT_TRUE( temporary_dir.isValid() );
             const QString log_path = temporary_dir.filePath( QStringLiteral( "grade.log" ) );
+            const auto closeLog = qScopeGuard( []() { BatchLogger::shutdown(); } );   // also after a throw
             BatchLogger::init( log_path );
             const bool pushed = ReceiptApplier::applyLookAssistGradeToProcessing( &receipt, processing );
             BatchLogger::shutdown();
@@ -501,6 +504,7 @@ TEST(ExportRenderedLookAssistGrade, AMalformedIdentityShapedCurveIsRefusedWithAW
     QTemporaryDir temporary_dir;
     ASSERT_TRUE( temporary_dir.isValid() );
     const QString log_path = temporary_dir.filePath( QStringLiteral( "default.log" ) );
+    const auto closeLog = qScopeGuard( []() { BatchLogger::shutdown(); } );   // also after a throw
     BatchLogger::init( log_path );
     const bool pushed = ReceiptApplier::applyLookAssistGradeToProcessing( &receipt, processing );
     BatchLogger::shutdown();
@@ -581,6 +585,13 @@ uint32_t frameReads( mlvObject_t *video )
     return reads;
 }
 
+// Counts the raw decodes of the process from here to the end of the scope.
+struct CountDecodes
+{
+    CountDecodes() { mlvResetRawUint16DecodeCountsForTesting( 1 ); }
+    ~CountDecodes() { mlvResetRawUint16DecodeCountsForTesting( 0 ); }
+};
+
 struct AnchorSolve
 {
     bool applied = false;
@@ -596,10 +607,12 @@ AnchorSolve solveAt( MlvPipelineFixture &fixture, uint32_t anchor, const std::fu
     ReceiptSettings &receipt = fixture.receipt();
     QTemporaryDir temporary_dir;
     const QString log_path = temporary_dir.filePath( QStringLiteral( "anchor.log" ) );
-    BatchLogger::init( log_path );
-    out.applied = ReceiptApplier::applyHeadlessLookAssist(
-        &receipt, fixture.video(), fixture.processing(), anchor, false, nullptr, evidenceId, expired );
-    BatchLogger::shutdown();
+    {
+        const auto closeLog = qScopeGuard( []() { BatchLogger::shutdown(); } );
+        BatchLogger::init( log_path );
+        out.applied = ReceiptApplier::applyHeadlessLookAssist(
+            &receipt, fixture.video(), fixture.processing(), anchor, false, nullptr, evidenceId, expired );
+    }
     QFile log_file( log_path );
     if( log_file.open( QIODevice::ReadOnly | QIODevice::Text ) ) out.log = QString::fromUtf8( log_file.readAll() );
     log_file.close();
@@ -740,12 +753,11 @@ TEST(ExportRenderedLookAssistGrade, TheSearchForAGoodFrameEndsWhenEveryFrameUpTo
     ASSERT_TRUE( openAnchorClip( fixture, frames ) );
     fixture.receipt().setCutIn( 5 );
     fixture.receipt().setCutOut( static_cast<uint32_t>( frames.size() ) );
-    mlvResetRawUint16DecodeCountsForTesting( 1 );
+    const CountDecodes counting;
     // r13: with a stop check, as the export has one, the analysis asks for no prefetch, so every decode counted is its own.
     const AnchorSolve solve = solveAt( fixture, 4, []() { return false; } );
     std::vector<uint32_t> reads;
     for( uint64_t frame : frames ) reads.push_back( mlvRawUint16DecodeCountForTesting( frame ) );
-    mlvResetRawUint16DecodeCountsForTesting( 0 );
     ASSERT_FALSE( solve.applied );
     ASSERT_TRUE( solve.log.contains( QLatin1String( "empty analysis stats" ) ) );
     ASSERT_FALSE( solve.log.contains( QLatin1String( "anchor_frame" ) ) );   // r4: no frame was used
@@ -784,10 +796,9 @@ TEST(ExportRenderedLookAssistGrade, TheSearchForAGoodFrameStopsAtTheDeadline)
         for( uint32_t budget = 0; budget <= cost * frames + 2; ++budget )
         {
             ASSERT_EQ( 0, mlvFrameHealthInit( video ) );
-            mlvResetRawUint16DecodeCountsForTesting( 1 );
+            const CountDecodes counting;
             const AnchorSolve solve = solveAt( fixture, 0, [&]() { return frameReads( video ) * cost >= budget; } );
             const uint32_t reads = frameReads( video );
-            mlvResetRawUint16DecodeCountsForTesting( 0 );
             const uint32_t startedInside = ( budget + cost - 1 ) / cost;
             ASSERT_FALSE( solve.applied );
             ASSERT_EQ( startedInside < frames ? startedInside : frames, reads );
@@ -826,6 +837,7 @@ struct ExportCancel
     uint32_t frame0Reads = 0;            // reads of frame 0 that the analysis began, before and after the raise
     // r13: the prefetch workers of the clip, which are not the thread under test.
     bool openingWorker = false;       // have one at work when the hook begins, as opening the clip can leave one
+    bool releaseThreadFails = false;  // r15: the thread that releases that worker does not start
     mlvObject_t *video = nullptr;     // the export's clip, set with frames
     bool workerParked = false;        // openingWorker found its worker
     bool prefetchEnded = false;
@@ -858,12 +870,25 @@ uint64_t finishedWorkerDecodes( mlvObject_t *video )
     return stats.worker_decodes + getMlvRawUint16PrefetchDecodeFailures( video );
 }
 
+// r15, sol r14 blocker: the hold is process-wide, so it belongs to a member of ParkedWorker. The member frees it on every way
+// out, also when that constructor throws and ~ParkedWorker does not run. Then it waits, so no worker decodes in the next row.
+struct PrefetchHold
+{
+    mlvObject_t *video;
+    ~PrefetchHold()
+    {
+        if( !video ) return;
+        mlvSetRawUint16PrefetchHoldBeforeDecodeForTesting( 0 );
+        mlvWaitForRawUint16PrefetchIdleForTesting( video, 10000 );
+    }
+};
+
 // A worker that has claimed a frame and is parked before it decodes it. It goes on when somebody cancels the prefetch, who
 // then waits for it, or else at the end of the hook. A null clip has none.
 class ParkedWorker
 {
 public:
-    explicit ParkedWorker( mlvObject_t *clip ) : video( clip )
+    explicit ParkedWorker( mlvObject_t *clip ) : video( clip ), hold{ clip }
     {
         if( !video ) return;
         endPrefetch( video );   // an empty ring, so that the read below leaves a frame to claim
@@ -872,8 +897,11 @@ public:
         mlvSetRawUint16PrefetchHoldBeforeDecodeForTesting( 1 );
         getMlvRawFrameUint16( video, 0, pixels.data() );
         mlvSwapAnalysisBudget( own );
-        parked = mlvWaitForRawUint16PrefetchHeldBeforeDecodeForTesting( 10000 ) != 0;
+        g_exportCancel.workerParked = mlvWaitForRawUint16PrefetchHeldBeforeDecodeForTesting( 10000 ) != 0;
         const uint32_t generation = prefetchGeneration( video );
+        // What std::thread throws when the system has no thread to give.
+        if( g_exportCancel.releaseThreadFails )
+            throw std::system_error( std::make_error_code( std::errc::resource_unavailable_try_again ) );
         release = std::thread( [this, generation]() {
             while( !hookEnds && prefetchGeneration( video ) == generation )
                 std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
@@ -885,14 +913,13 @@ public:
         if( !video ) return;
         hookEnds = true;
         release.join();
-        mlvWaitForRawUint16PrefetchIdleForTesting( video, 10000 );
     }
     ParkedWorker( const ParkedWorker & ) = delete;
     ParkedWorker &operator=( const ParkedWorker & ) = delete;
-    bool parked = false;
 
 private:
     mlvObject_t *video;
+    PrefetchHold hold;
     std::atomic<bool> hookEnds{ false };
     std::thread release;
 };
@@ -921,7 +948,6 @@ void onRenderedClipOpen( mlvObject_t *video, int framesDone )
     c.frames = getMlvFrames( video );
     if( video->filenum == 1 ) c.file = video->file[0];
     ParkedWorker opening( c.openingWorker ? video : nullptr );
-    c.workerParked = opening.parked;
     // Opening the clip reads frames through prefetch (its cache threads). The test ends that before it changes the clip and
     // before the count begins; the export itself does not.
     c.prefetchEnded = endPrefetch( video );
@@ -1043,38 +1069,43 @@ ExportRun runRenderedExport( const ExportCancel &cancel, bool dynamic, int cutOu
     request.renderedCodec = BatchRenderedVideoCodec::H264;
     request.renderedContainer = BatchRenderedVideoContainer::Mp4;
     const QString clip = repo_file_path( QString::fromLatin1( kAnchorClip ) );
-    BatchContext::setBatchMode( true );
-    BatchContext::setRawLevelsValidate( false );   // it reads frames before the analysis does
-    BatchContext::setReceiptPath( receiptPath );
-    BatchContext::setExportFormatRequest( request );
-    BatchContext::setRenderedVideoFfmpegExecutable( clip );   // exists, but is no program: no encoder ever starts
     const QString logPath = dir.filePath( QStringLiteral( "export.log" ) );
-    BatchLogger::init( logPath );
-    BatchLogger::setProgressSink( &onExportLine, nullptr );
-    g_exportCancel = cancel;
-    g_healthyExport = healthy;
-    BatchRunner::setExportLoopMlvMutatorForTests( &onRenderedClipOpen );
     void ( *const handlerBefore )( int ) = std::signal( SIGINT, ignoreSignal );
     {
-        // An empty check installs nothing: a healthy export has only the budget that the runner gives the analysis.
-        const ReceiptApplier::AnalysisIoScope io( healthy ? std::function<bool()>() : std::function<bool()>( pollExport ) );
-        g_exportCancel.outerBudget = &io;
-        run.exitCode = BatchRunner::run( clip, dir.filePath( QStringLiteral( "out" ) ) );
+        // r15: everything here is process-wide, so it is put back on every way out, also when the export throws.
+        const auto restore = qScopeGuard( [&]() {
+            g_healthyExport = nullptr;
+            if( healthy ) healthy->video = nullptr;   // the export has freed it
+            if( handlerBefore != SIG_ERR ) std::signal( SIGINT, handlerBefore );
+            BatchRunner::setExportLoopMlvMutatorForTests( nullptr );
+            BatchLogger::setProgressSink( nullptr, nullptr );
+            BatchLogger::shutdown();
+            mlvResetRawUint16DecodeCountsForTesting( 0 );
+            BatchContext::setRenderedVideoFfmpegExecutable( ffmpegBefore );
+            BatchContext::setExportFormatRequest( requestBefore );
+            BatchContext::setReceiptPath( receiptBefore );
+            BatchContext::setRawLevelsValidate( validate );
+            BatchContext::setBatchMode( batchMode );
+        } );
+        BatchContext::setBatchMode( true );
+        BatchContext::setRawLevelsValidate( false );   // it reads frames before the analysis does
+        BatchContext::setReceiptPath( receiptPath );
+        BatchContext::setExportFormatRequest( request );
+        BatchContext::setRenderedVideoFfmpegExecutable( clip );   // exists, but is no program: no encoder ever starts
+        BatchLogger::init( logPath );
+        BatchLogger::setProgressSink( &onExportLine, nullptr );
+        g_exportCancel = cancel;
+        g_healthyExport = healthy;
+        BatchRunner::setExportLoopMlvMutatorForTests( &onRenderedClipOpen );
+        {
+            // An empty check installs nothing: a healthy export has only the budget that the runner gives the analysis.
+            const ReceiptApplier::AnalysisIoScope io( healthy ? std::function<bool()>() : std::function<bool()>( pollExport ) );
+            g_exportCancel.outerBudget = &io;
+            run.exitCode = BatchRunner::run( clip, dir.filePath( QStringLiteral( "out" ) ) );
+        }
+        for( uint64_t frame = 0; frame < g_exportCancel.frames; ++frame )
+            run.reads.push_back( mlvRawUint16DecodeCountForTesting( frame ) );
     }
-    g_healthyExport = nullptr;
-    if( healthy ) healthy->video = nullptr;   // the export has freed it
-    if( handlerBefore != SIG_ERR ) std::signal( SIGINT, handlerBefore );
-    BatchRunner::setExportLoopMlvMutatorForTests( nullptr );
-    BatchLogger::setProgressSink( nullptr, nullptr );
-    BatchLogger::shutdown();
-    for( uint64_t frame = 0; frame < g_exportCancel.frames; ++frame )
-        run.reads.push_back( mlvRawUint16DecodeCountForTesting( frame ) );
-    mlvResetRawUint16DecodeCountsForTesting( 0 );
-    BatchContext::setRenderedVideoFfmpegExecutable( ffmpegBefore );
-    BatchContext::setExportFormatRequest( requestBefore );
-    BatchContext::setReceiptPath( receiptBefore );
-    BatchContext::setRawLevelsValidate( validate );
-    BatchContext::setBatchMode( batchMode );
     QFile logFile( logPath );
     if( logFile.open( QIODevice::ReadOnly | QIODevice::Text ) ) run.log = QString::fromUtf8( logFile.readAll() );
     QDirIterator outputs( dir.filePath( QStringLiteral( "out" ) ), QDir::Files | QDir::Hidden, QDirIterator::Subdirectories );
@@ -1154,6 +1185,40 @@ TEST(ExportRenderedLookAssistGrade, AWorkerOfTheOpeningEndsBeforeTheFramesAreLos
     ASSERT_EQ( 1, run.count( "[BATCH] RENDER_CANCELLED " ) );
 }
 
+// r15, sol r14 blocker: the thread that releases the parked worker does not start, so the hook throws through the export. The
+// hold and the export's settings are free again, the clip can be closed, and a following clip opens, prefetches and closes.
+TEST(ExportRenderedLookAssistGrade, AReleaseThreadThatDoesNotStartLeavesNoPrefetchHold)
+{
+    // Without the repair the row fails at the held count below, and this lets it and the rows after it end.
+    const auto endHold = qScopeGuard( []() { mlvSetRawUint16PrefetchHoldBeforeDecodeForTesting( 0 ); } );
+    const bool batchMode = BatchContext::isBatchMode();
+    ExportCancel cancel;
+    cancel.openingWorker = true;
+    cancel.releaseThreadFails = true;
+    bool threw = false;
+    try { runRenderedExport( cancel, false, 1 ); }
+    catch( const std::system_error &error ) { threw = error.code() == std::errc::resource_unavailable_try_again; }
+    ASSERT_TRUE( threw );
+    ASSERT_TRUE( g_exportCancel.workerParked );
+    ASSERT_EQ( 0, mlvRawUint16PrefetchHeldCountForTesting() );   // a parked worker goes on only when the hold is free
+    ASSERT_EQ( batchMode, BatchContext::isBatchMode() );
+    mlvObject_t *const clip = g_exportCancel.video;   // the exception went past the export's own cleanup
+    processingObject_t *const processing = clip->processing;
+    g_exportCancel.video = nullptr;
+    freeMlvObject( clip );
+    freeProcessingObject( processing );
+
+    MlvPipelineFixture next;
+    ASSERT_TRUE( openAnchorClip( next, {}, true ) );
+    std::vector<uint16_t> pixels( static_cast<size_t>( next.width() ) * next.height() );
+    mlvResetRawUint16PrefetchStats( next.video() );
+    ASSERT_EQ( 0, getMlvRawFrameUint16( next.video(), 0, pixels.data() ) );
+    ASSERT_TRUE( mlvWaitForRawUint16PrefetchIdleForTesting( next.video(), 10000 ) != 0 );
+    mlvRawUint16PrefetchStats_t stats;
+    getMlvRawUint16PrefetchStats( next.video(), &stats );
+    ASSERT_TRUE( stats.worker_decodes >= 1 );
+}
+
 // r6, luna r5 blocker: the flag comes up directly after a check answered "go on", so the thumbnail call after that check
 // begins with the flag set. That one call begins, takes no byte from the clip, and ends the search. Frame 0 is the first
 // read; frame 1 is the search's read after frame 0 was lost. Both frames are good, so a read that did not ask would succeed.
@@ -1168,13 +1233,12 @@ TEST(ExportRenderedLookAssistGrade, AStopBetweenTheCheckAndTheThumbnailReadsNoth
         {
             MlvPipelineFixture probe;
             ASSERT_TRUE( openAnchorClip( probe, lost, true ) );
-            mlvResetRawUint16DecodeCountsForTesting( 1 );
+            const CountDecodes counting;
             solveAt( probe, 0, [&]() {
                 if( mlvRawUint16DecodeCountForTesting( frame ) != 0 ) return true;
                 ++lastCheck;
                 return false;
             } );
-            mlvResetRawUint16DecodeCountsForTesting( 0 );
         }
 
         MlvPipelineFixture fixture;
@@ -1185,7 +1249,7 @@ TEST(ExportRenderedLookAssistGrade, AStopBetweenTheCheckAndTheThumbnailReadsNoth
         long checks = 0;
         bool flag = false;
         uint32_t readsBefore = 0;
-        mlvResetRawUint16DecodeCountsForTesting( 1 );
+        const CountDecodes counting;
         const AnchorSolve solve = solveAt( fixture, 0, [&]() {
             const bool answer = flag;
             if( ++checks == lastCheck )
@@ -1198,7 +1262,6 @@ TEST(ExportRenderedLookAssistGrade, AStopBetweenTheCheckAndTheThumbnailReadsNoth
         const long clipBytes = std::ftell( file );
         const uint32_t readsAfter = frameReads( video ) - readsBefore;
         const uint32_t readsOfFrame = mlvRawUint16DecodeCountForTesting( frame );
-        mlvResetRawUint16DecodeCountsForTesting( 0 );
         ASSERT_TRUE( flag );
         ASSERT_EQ( static_cast<uint32_t>( frame ), readsBefore );
         ASSERT_EQ( 1u, readsAfter );     // the call in the gap, and none after it
@@ -1297,6 +1360,14 @@ TEST(ExportRenderedLookAssistGrade, AStoppedEvidenceDigestReadsNoFurtherBlock)
     const long all = 2 * perChunk;
     struct Turn { QString digest; long checks = 0; long stoodAt[2] = { -1, -1 }; long endsAt[2] = { -1, -1 }; bool lockFree = true; };
     std::vector<Turn> turns( static_cast<size_t>( all + 1 ) );
+    const auto restore = qScopeGuard( [&]() {   // before the fixture closes the clip, also after a throw
+        video->file = filesBefore;
+        video->main_file_mutex = locksBefore;
+        video->filenum = 1;
+        std::fclose( files[1] );
+        pthread_mutex_destroy( &locks[0] );
+        pthread_mutex_destroy( &locks[1] );
+    } );
     video->file = files;
     video->main_file_mutex = locks;
     video->filenum = 2;
@@ -1322,12 +1393,6 @@ TEST(ExportRenderedLookAssistGrade, AStoppedEvidenceDigestReadsNoFurtherBlock)
         }
         for( int chunk = 0; chunk < 2; ++chunk ) turn.endsAt[chunk] = std::ftell( files[chunk] );
     }
-    video->file = filesBefore;
-    video->main_file_mutex = locksBefore;
-    video->filenum = 1;
-    std::fclose( files[1] );
-    pthread_mutex_destroy( &locks[0] );
-    pthread_mutex_destroy( &locks[1] );
 
     ASSERT_EQ( 64, static_cast<int>( whole.size() ) );
     for( long n = 0; n <= all; ++n )
@@ -1407,10 +1472,12 @@ TEST(ExportRenderedLookAssistGrade, AStopAtTheEvidenceDigestEndsTheAnalysisWitho
         cancel.inDigest = late == 0;
         cancel.inControls = late == 1;
         const QByteArray modeBefore = qgetenv( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT" );
+        const auto restoreMode = qScopeGuard( [&]() {   // runRenderedExport ends with checks that can throw
+            if( modeBefore.isEmpty() ) qunsetenv( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT" );
+            else qputenv( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT", modeBefore );
+        } );
         qputenv( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT", "1" );
         const ExportRun run = runRenderedExport( cancel, false, 1 );
-        if( modeBefore.isEmpty() ) qunsetenv( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT" );
-        else qputenv( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT", modeBefore );
         ASSERT_TRUE( g_exportCancel.raised );
         ASSERT_EQ( 4, run.exitCode );
         ASSERT_EQ( 1, run.count( "[BATCH] RENDER_CANCELLED " ) );
@@ -1437,14 +1504,13 @@ TEST(ExportRenderedLookAssistGrade, AStopAfterTheLastReadOfTheSearchReportsNoEmp
         const int clipBlack = static_cast<int>( getMlvBlackLevel( video ) );
         const int clipWhite = static_cast<int>( getMlvWhiteLevel( video ) );
         bool flag = false;
-        mlvResetRawUint16DecodeCountsForTesting( 1 );
+        const CountDecodes counting;
         const AnchorSolve solve = solveAt( fixture, 0, [&]() {
             const bool answer = flag;
             if( stop && mlvBadFrameCount( video ) == frames ) flag = true;
             return answer;
         } );
         const uint32_t reads = frameReads( video );
-        mlvResetRawUint16DecodeCountsForTesting( 0 );
         ASSERT_EQ( 2u, reads );
         ASSERT_EQ( stop != 0, flag );
         ASSERT_FALSE( solve.applied );
