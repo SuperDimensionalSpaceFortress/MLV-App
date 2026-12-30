@@ -925,6 +925,43 @@ TEST(DualIsoVerticalStripes, ForcedMarkWithBothFixesOffMatchesAnUnmarkedClip)
     }
 }
 
+namespace {
+
+// The Dual ISO mode as the app switches it on an open clip (MainWindow::applyEffectiveDualIsoPlaybackSettings): the mode,
+// the levels, then the cached frames. The kept debayered frame is found by its frame number alone, so a switch without the
+// reset returns the picture of the old mode.
+void switchDualIsoMode(MlvPipelineFixture & fixture, int mode)
+{
+    mlvObject_t * video = fixture.video();
+    llrpSetDualIsoMode(video, mode);
+    processingSetBlackAndWhiteLevel(video->processing, getMlvBlackLevel(video), getMlvWhiteLevel(video),
+                                    getMlvBitdepth(video));
+    llrpResetDngBWLevels(video);
+    resetMlvCache(video);
+    resetMlvCachedFrame(video);
+}
+
+struct SwitchedRender
+{
+    std::string hash;
+    uint64_t runs = 0;  // raw worker runs of this render; 0 means that an old picture came back
+    int outcome = 0;
+};
+
+SwitchedRender renderAfterSwitch(MlvPipelineFixture & fixture, int mode)
+{
+    switchDualIsoMode(fixture, mode);
+    llrpResetLastRunTimingForCurrentThread();
+    llrpResetDebugRunCount();
+    SwitchedRender render;
+    render.hash = frame16Hash(fixture);
+    render.runs = llrpGetDebugRunCount();
+    render.outcome = llrpGetLastDualIsoOutcome();
+    return render;
+}
+
+} // namespace
+
 // C6: the Dual ISO mode changes on one open clip with stripes on: off corrects, on skips, off corrects again. (Its first
 // step is the fault itself, so this row is red without the repair.)
 TEST(DualIsoVerticalStripes, StripeFixFollowsTheDualIsoModeOnOneForcedClip)
@@ -952,7 +989,7 @@ TEST(DualIsoVerticalStripes, StripeFixFollowsTheDualIsoModeOnOneForcedClip)
         }
     }
 
-    // The rendered frame, through the frame caches.
+    // The rendered frame. Every step has to run the raw worker again, and a mode-1 step has to merge.
     {
         MlvPipelineFixture off;
         MlvPipelineFixture on;
@@ -961,13 +998,15 @@ TEST(DualIsoVerticalStripes, StripeFixFollowsTheDualIsoModeOnOneForcedClip)
         const std::string oracle = renderWithoutHeader(frame16Hash, DISO_INVALID, 1, 0);
         for (const int mode : { 0, 1, 0 })
         {
-            llrpSetDualIsoMode(off.video(), mode);
-            llrpSetDualIsoMode(on.video(), mode);
-            const std::string plain = frame16Hash(off);
-            const std::string got = frame16Hash(on);
-            const bool ok = mode ? got == plain : (got == oracle && got != plain);
-            std::printf("[forced-diso] renderFrame16, mode %d: %s\n", mode, ok ? "ok" : "WRONG");
-            failures += ok ? 0 : 1;
+            const SwitchedRender plain = renderAfterSwitch(off, mode);
+            const SwitchedRender got = renderAfterSwitch(on, mode);
+            const int outcome = mode ? LLRP_DUAL_ISO_OUTCOME_APPLIED : LLRP_DUAL_ISO_OUTCOME_NOT_ATTEMPTED;
+            const bool fresh = plain.runs > 0 && got.runs > 0 && plain.outcome == outcome && got.outcome == outcome;
+            const bool picture = mode ? got.hash == plain.hash : (got.hash == oracle && got.hash != plain.hash);
+            std::printf("[forced-diso] renderFrame16, mode %d: picture %s; worker runs %d and %d, Dual ISO outcome %d and %d: "
+                        "%s\n", mode, picture ? "ok" : "WRONG", static_cast<int>(plain.runs), static_cast<int>(got.runs),
+                        plain.outcome, got.outcome, fresh ? "ok" : "WRONG");
+            failures += (picture && fresh) ? 0 : 1;
         }
     }
     ASSERT_EQ(static_cast<size_t>(0), failures);
