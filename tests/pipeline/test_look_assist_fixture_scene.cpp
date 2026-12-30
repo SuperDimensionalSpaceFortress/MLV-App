@@ -927,7 +927,8 @@ TEST(LookAssistFixtureScene, MastersPassOfAFirstSolveStartsAtTheRecordedKelvinTo
     ASSERT_TRUE( grade.lookAssistBaselineValid() );
     ASSERT_EQ( 10000, solve.baselineTemperature );
     ASSERT_EQ( 0, solve.baselineTint );
-    ASSERT_EQ( qBound( 0, chromaSmooth, 3 ), grade.lookAssistBaselineChromaSmooth() );   // not the daylight pass's own smoothing
+    const int entryChromaSmooth = qBound( 0, chromaSmooth, 3 );   // held: qBound returns a reference to its temporary
+    ASSERT_EQ( entryChromaSmooth, grade.lookAssistBaselineChromaSmooth() );   // not the daylight pass's own smoothing
     if( rawBlack != -1 ) ASSERT_EQ( rawBlack, grade.lookAssistBaselineRawBlack() );
     if( rawWhite != -1 ) ASSERT_EQ( rawWhite, grade.lookAssistBaselineRawWhite() );
     ASSERT_TRUE( grade.temperature() >= 2000 && grade.temperature() <= 10000 );

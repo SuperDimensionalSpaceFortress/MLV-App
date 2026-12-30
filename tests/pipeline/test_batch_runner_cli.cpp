@@ -49,6 +49,7 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <future>
 #include <initializer_list>
 #include <memory>
@@ -4380,10 +4381,10 @@ QString fieldOf(const QString &line, const char *name)
 
 /* A camera Kelvin outside 2000..10000. The viewer solves from the recorded value (MainWindow: baseTemperature is the receipt's,
  * and setWhiteBalanceFromMlv puts the recorded Kelvin there), and what it writes stays inside the range. viewerSolveLog cannot
- * give the expected damping: it runs the batch solver with an explicit temperature, which is limited. So the damping and the
- * verification are asked here of the functions the viewer calls, at the recorded Kelvin and, to show that the clip can tell
- * them apart, at the limited one. Above the range the solve is refused and ends on the top of it: a shift of 2000 K from the
- * recorded start, which has to be verified and cannot be on this clip, and no shift at all from the limited one. */
+ * give the expected end: it runs the batch solver with an explicit temperature, which is limited. At these balances the clip
+ * shows no neutral patch, so the solve ends on the limit of the range. From the recorded start that is a shift of 800 K or more,
+ * which the function the viewer calls wants verified; the dark clip cannot be verified, so the solve is given up. From the
+ * limited start it is no shift, and the solve is kept. */
 void assertRouteStartsAtTheRecordedKelvin(bool rendered, int kelvin, PlainPicture picture)
 {
     using namespace lookassist;
@@ -4395,27 +4396,12 @@ void assertRouteStartsAtTheRecordedKelvin(bool rendered, int kelvin, PlainPictur
                 route, kelvin, line.toUtf8().constData());
     ASSERT_FALSE(line.isEmpty() || meterLine(viewer).isEmpty());
     ASSERT_TRUE(meterLine(log) == meterLine(viewer));
-    ASSERT_TRUE(fieldOf(line, "scene") == QStringLiteral("night") && fieldOf(line, "patchValid") == QStringLiteral("true"));
+    ASSERT_TRUE(fieldOf(line, "scene") == QStringLiteral("night") && fieldOf(line, "patchValid") == QStringLiteral("false"));
 
-    LookAssistAutoWhiteBalancePatch patch;
-    patch.valid = true;
-    patch.luma = fieldOf(line, "patchLuma").toDouble();
-    patch.chroma = fieldOf(line, "patchChroma").toDouble();
-    const auto dampingFrom = [&](int start) {
-        return QString::number(lookAssistAutoWhiteBalanceDampingFactor(patch, start, 0, fieldOf(line, "autoWbCandidateTemp").toInt(),
-                                                                       fieldOf(line, "autoWbCandidateTint").toInt(),
-                                                                       LookAssistScene::Night), 'f', 3);
-    };
     const int limited = qBound(2000, kelvin, 10000);
-    if( kelvin > limited )
-    {
-        /* the refused patch leaves the balance at the top of the range */
-        const QString refused = QStringLiteral("rejected-raw-patch-blue-cast");
-        ASSERT_TRUE(lookAssistNeedsPostBalanceVerification(kelvin, limited, refused, false));
-        ASSERT_FALSE(lookAssistNeedsPostBalanceVerification(limited, limited, refused, false));
-    }
-    else ASSERT_TRUE(dampingFrom(kelvin) != dampingFrom(limited));
-    ASSERT_TRUE(fieldOf(line, "autoWbDamping") == dampingFrom(kelvin));
+    const QString noPatch = QStringLiteral("none");
+    ASSERT_TRUE(lookAssistNeedsPostBalanceVerification(kelvin, limited, noPatch, false));
+    ASSERT_FALSE(lookAssistNeedsPostBalanceVerification(limited, limited, noPatch, false));
     ASSERT_TRUE(log.contains(QStringLiteral("LOOK_ASSIST safety_fallback ")));
     ASSERT_EQ(limited, fieldOf(line, "temperature").toInt());
     ASSERT_TRUE(fieldOf(line, "tint") == QStringLiteral("0"));
@@ -4439,11 +4425,13 @@ void openPlainForLookAssist(MlvPipelineFixture &fixture, const QTemporaryDir &di
     ASSERT_EQ(42, fixture.receipt().tint());
 }
 
-QString solveLog(MlvPipelineFixture &fixture, const QTemporaryDir &dir, bool *applied, ReceiptApplier::AnalysisResult *result = nullptr)
+QString solveLog(MlvPipelineFixture &fixture, const QTemporaryDir &dir, bool *applied, ReceiptApplier::AnalysisResult *result = nullptr,
+                 const std::function<bool()> &expired = {})
 {
     const QString path = QDir(dir.path()).filePath(QStringLiteral("solve.log"));
     BatchLogger::init(path);
-    *applied = ReceiptApplier::applyHeadlessLookAssist(&fixture.receipt(), fixture.video(), fixture.processing(), 0, false, result);
+    *applied = ReceiptApplier::applyHeadlessLookAssist(&fixture.receipt(), fixture.video(), fixture.processing(), 0, false, result, QString(),
+                                                       expired);
     BatchLogger::shutdown();
     return readText(path);
 }
@@ -4476,13 +4464,23 @@ void assertSolveStart(const SolveStart &c)
         receipt.setLookAssistBaselineTint(0);
         receipt.setLookAssistBaselineValid(true);
     }
+    /* A first solve asks its deadline once more after it has set its balance and before its first picture: the live Kelvin then
+     * is the one that picture is rendered at. */
+    std::atomic<bool> asked{ false };
+    double firstPicture = -1.0;
+    const auto atTheFirstPicture = [&]() {
+        if( receipt.lookAssistBaselineValid() && !asked.exchange(true) ) firstPicture = fixture.processing()->kelvin;
+        return false;
+    };
     bool applied = false;
     ReceiptApplier::AnalysisResult result;
-    const QString log = solveLog(fixture, dir, &applied, &result);
-    std::printf("[AS-SHOT] start recorded=%d receipt=%d saved=%d start=%d baseline=%d written=%d live=%.3f | %s\n", c.recorded, c.temperature,
-                c.savedTemperature, result.baseTemperature, receipt.lookAssistBaselineTemperature(), receipt.temperature(),
-                fixture.processing()->kelvin, appliedLine(log).toUtf8().constData());
+    const QString log = solveLog(fixture, dir, &applied, &result, atTheFirstPicture);
+    std::printf("[AS-SHOT] start recorded=%d receipt=%d saved=%d first_picture=%.0f start=%d baseline=%d written=%d live=%.3f | %s\n",
+                c.recorded, c.temperature, c.savedTemperature, firstPicture, result.baseTemperature,
+                receipt.lookAssistBaselineTemperature(), receipt.temperature(), fixture.processing()->kelvin,
+                appliedLine(log).toUtf8().constData());
     ASSERT_TRUE(applied);
+    if( c.temperature == -1 && c.savedTemperature == kNoSavedBaseline ) ASSERT_EQ(static_cast<double>(c.start), firstPicture);
     ASSERT_EQ(c.start, result.baseTemperature);
     ASSERT_EQ(c.baseline, receipt.lookAssistBaselineTemperature());
     ASSERT_TRUE(receipt.temperature() >= 2000 && receipt.temperature() <= 10000);
