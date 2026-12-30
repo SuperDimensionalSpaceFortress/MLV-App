@@ -643,7 +643,9 @@ TEST(DualIsoPhaseLaw, AFrameWhoseProbeContradictsTheLawIsNotDrawnWithIt)
     };
     ASSERT_EQ(movingPattern(15), drawFlat16());
     ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
-    for (uint64_t i = 19; i < 35; ++i) ASSERT_EQ(1, clip.run(i, 1, Light::Decided));
+    const auto shifted = [&](uint64_t i) { return (movingPattern(clip.camera(i)) + 3) & 3; };  // 1 on frame 16
+    for (uint64_t i = 19; i < 35; ++i) ASSERT_EQ(shifted(i), clip.run(i, shifted(i), Light::Decided));
+    ASSERT_NE(-2, clip.cached());
     ASSERT_EQ(1, drawFlat16());
     ASSERT_EQ(kPredictedSource, lastTiming().pattern_source);
 }
@@ -821,7 +823,7 @@ TEST(DualIsoPhaseLaw, Red28ARepeatedCameraNumberInAnotherPlaceIsNoNewEvidence)
 
 // Frame 18 is bad, so frame 17 was decoded in its place. Frame 17 is marked bad too before the raw processing asks which frame
 // it holds: the answer is 16 by then, but the pixels are those of 17. So a run that announces another frame than the one the
-// clip names proves nothing about any number. (The viewer asks for the good frame itself, and that is a measurement of it.)
+// clip names proves nothing about any number. (A reader that asks for the good frame itself measures that one.)
 TEST(DualIsoPhaseLaw, Red29AHeldFrameDoesNotVote)
 {
     Clip clip;
@@ -872,7 +874,7 @@ struct RunHeldOpen
 TEST(DualIsoPhaseLaw, Red31TwoRunsOfOneFrameKeepTheOlderStart)
 {
     Clip clip;
-    clip.setCached(2);
+    clip.setCached(1);
     RunHeldOpen older(clip, 0, movingPattern(0));
     ASSERT_EQ(3, clip.runReduced(8, makeFrame(3, Light::Decided), kSize, kSize));
     for (uint32_t i = 1; i < 8; ++i) ASSERT_EQ(movingPattern(i), clip.run(i, movingPattern(i), Light::Decided));
@@ -891,8 +893,9 @@ TEST(DualIsoPhaseLaw, Red31bTheSecondRunOfAFrameDoesNotReviveALawStoppedBetweenT
     clip.learnMoving();
     RunHeldOpen older(clip, 17, movingPattern(17));
     clip.video->llrawproc->diso_pattern = 0;
-    std::vector<uint16_t> seed = makeFrame(1, Light::Decided);
+    std::vector<uint16_t> seed = makeFrame(0, Light::Decided);
     llrpEnsureDualIsoPatternSeeded(clip.video, seed.data(), kSize, kSize);
+    ASSERT_EQ(-1, clip.cached());
     ASSERT_EQ(movingPattern(17), clip.runMoving(17, Light::Decided));
     older.finish();
     ASSERT_EQ(-2, clip.cached());
@@ -923,6 +926,36 @@ TEST(DualIsoPhaseLaw, Red33AFrameTheFullDetectorRefusesDoesNotVoteWhenItMatchesT
     ASSERT_TRUE(passes[1] == passes[2]);
 }
 #endif
+
+// Sixteen bright frames on which the cheap probe names pattern 0 and the full detector pattern 2, shown while pattern 0 is
+// cached. The probe reads every 8th column of every 4th row quad only. Its word keeps the cache, as before the repair, but it is
+// no evidence for a law.
+TEST(DualIsoPhaseLaw, Red34AFrameOnWhichProbeAndDetectorDisagreeDoesNotVote)
+{
+    Clip clip;
+    ASSERT_EQ(2, clip.run(0, 2, Light::Decided));
+    ASSERT_EQ(0, clip.run(1, 0, Light::Decided));
+    std::vector<uint16_t> disagree(static_cast<size_t>(kSize) * kSize, kBlack);
+    for (int y = 0; y < kSize; ++y)
+        for (int x = 0; x < kSize; ++x)
+        {
+            uint16_t & value = disagree[static_cast<size_t>(y) * kSize + x];
+            const bool probed = y % 16 < 4 && x % 8 == (y % 2 ? 0 : 1);
+            if (probed && y % 4 < 2) value = 2000;
+            if (!probed && x % 2 != y % 2 && x >= 64 && y % 4 >= 2) value = 4200;
+        }
+    for (uint32_t i = 2; i < 18; ++i)
+    {
+        std::vector<uint16_t> frame = disagree;
+        mlv_pipeline_capture_set_current_frame(i);
+        applyLLRawProcObjectWorker(clip.video, frame.data(), frame.size() * sizeof(uint16_t), nullptr, 0);
+        ASSERT_EQ(1, lastTiming().phase_implied_pattern);
+        ASSERT_EQ(0, resolvedPattern());
+    }
+    ASSERT_EQ(2, clip.run(0, 2, Light::Decided));
+    ASSERT_EQ(row(18, 2), row(18, clip.run(18, 2, Light::Undecided)));
+    ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
+}
 
 // Frame 17 was decoded and is marked bad before the raw processing asks for its number: the clip then names frame 16, whose
 // pattern is not the one of these pixels. The frame is drawn with the cached pattern, as before the repair.
@@ -998,9 +1031,9 @@ TEST(DualIsoPhaseLaw, AFreshPatternRequestKeepsTheLawOfTheClip)
     ASSERT_EQ(movingPattern(18), clip.runMoving(18, Light::Undecided));
 }
 
-// Frames 18 and 19 are damaged. A reader that decodes the good frame 17 and announces the requested index gets no prediction:
-// the clip can not tell it from a frame marked bad after its decode (Red32). A reader that announces 17, as the viewer does,
-// gets the one of frame 17.
+// Frames 18 and 19 are damaged. A reader that decodes the good frame 17 and announces the requested index, as the playback
+// worker does, gets no prediction: the clip can not tell it from a frame marked bad after its decode (Red32), and the picture is
+// the one from before the repair. A reader that announces 17 gets the prediction of frame 17.
 TEST(DualIsoPhaseLaw, AHeldBadFrameIsPredictedOnlyUnderTheNumberOfThePictureShown)
 {
     Clip clip;
