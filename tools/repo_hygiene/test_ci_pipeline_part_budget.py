@@ -1153,6 +1153,9 @@ SAMPLER_PROCESS_SOLOS = (
     "LookAssistSamplerProcess.TheBackgroundCurveIsTheSolversInlineCurve",
     "LookAssistSamplerProcess.TheBackgroundCurveOfABentGradeIsTheSolversInlineCurve",
     "LookAssistSamplerProcess.TheBackgroundCurveStartsFromTheSolversRawState",
+    "LookAssistSamplerProcess.AFileOfAReceiptHoldsTheKeysOfItsPendingCurve",
+    "LookAssistSamplerProcess.AFileWaitsForItsCurveNoLongerThanTheLimit",
+    "LookAssistSamplerProcess.AnExportFinishesThePendingCurveUnderTheGradeOfTheUser",
 )
 # The slowest of 960 green part jobs (2026-12-22..25) against the median job.
 SLOWEST_SAMPLER_WEEK_JOB = 1.93
