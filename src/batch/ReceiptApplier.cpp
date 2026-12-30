@@ -1255,6 +1255,11 @@ void ReceiptApplier::resolveLookAssistBaselineWhiteBalance(ReceiptSettings *rece
     receipt->setLookAssistBaselineTint( qBound( -100, tint, 100 ) );
 }
 
+void ReceiptApplier::restoreLookAssistBaseline(ReceiptSettings *receipt)
+{
+    restoreHeadlessLookAssistBaseline( receipt );
+}
+
 bool ReceiptApplier::asShotWhiteBalanceControls(mlvObject_t *mlvObject, int *temperature, int *tint)
 {
     if( !mlvObject || !temperature || !tint ) return false;

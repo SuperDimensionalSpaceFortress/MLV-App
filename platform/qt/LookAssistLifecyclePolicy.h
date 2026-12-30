@@ -1037,19 +1037,21 @@ inline bool shouldCopyClipLocalBaselineOnPaste( const void *targetReceipt,
 
 /*! True when the session icon of a finished thumbnail job may still be painted. `made` is the job's own copy of the clip's
  *  receipt, `current` the receipt the clip has now. A grade that landed in between raised the serial, even if it was cleared
- *  again. The settings are not compared: a clip switch rewrites most of them without changing the look. */
+ *  again. The settings are not compared: a clip switch rewrites most of them without changing the look.
+ *  A landed grade paints its own icon, so it wins. standsInForLanded: that icon could not be rendered, and this result shows its look. */
 template<class Receipt>
-inline bool keepThumbnailResult( const Receipt &made, Receipt &current )
+inline bool keepThumbnailResult( const Receipt &made, Receipt &current, bool standsInForLanded = false )
 {
-    return current.lookAssistEnabled() && !current.lookAssistGradeLanded()
+    return current.lookAssistEnabled() && ( !current.lookAssistGradeLanded() || standsInForLanded )
         && made.lookThumbnailSerial() == current.lookThumbnailSerial();
 }
 
-/*! True when that decision says no only because Look Assist is off. Such a result is put aside until the switch comes back on. */
+/*! True when that decision says no only because Look Assist is off. Such a result is put aside until the switch comes back on.
+ *  iconOwed: the landed grade has no icon of its own, so a result that may not stand in for it waits until its flag is cleared. */
 template<class Receipt>
-inline bool thumbnailWaitsForSwitch( const Receipt &made, Receipt &current )
+inline bool thumbnailWaitsForSwitch( const Receipt &made, Receipt &current, bool iconOwed = false )
 {
-    return !current.lookAssistEnabled() && !current.lookAssistGradeLanded()
+    return ( current.lookAssistGradeLanded() ? iconOwed : !current.lookAssistEnabled() )
         && made.lookThumbnailSerial() == current.lookThumbnailSerial();
 }
 
@@ -1064,21 +1066,24 @@ inline bool sameThumbnailLook( const Receipt &made, const Receipt &current, cons
 }
 
 /*! Which clips have a graded session icon, and which of them the session smoke counts as done. Both places that write a graded icon
- *  say how it went. A write whose picture could not be made replaces the icon all the same, so it takes an older mark away.
- *  A dropped result counts its clip only when a graded icon is there already. */
+ *  say how it went. When the icon of a landed grade could not be rendered, the one that is there belongs to an older look: it takes
+ *  the mark away, and the clip is owed an icon until one is painted. A dropped result counts its clip only when a graded icon is there. */
 class GradedThumbnailClips
 {
 public:
-    void painted( quintptr clip ) { m_graded.insert( clip ); m_counted.insert( clip ); }
-    void notRendered( quintptr clip ) { m_graded.remove( clip ); m_counted.remove( clip ); }
+    void painted( quintptr clip ) { m_graded.insert( clip ); m_counted.insert( clip ); m_owed.remove( clip ); }
+    void notRendered( quintptr clip ) { m_graded.remove( clip ); m_counted.remove( clip ); m_owed.insert( clip ); }
     void dropped( quintptr clip ) { if( m_graded.contains( clip ) ) m_counted.insert( clip ); }
     bool counts( quintptr clip ) const { return m_counted.contains( clip ); }
+    bool owed( quintptr clip ) const { return m_owed.contains( clip ); }
     void countAgain( void ) { m_counted.clear(); }   // the default look changed: new jobs are queued, the old icons are still there
-    void clear( void ) { m_graded.clear(); m_counted.clear(); }
+    void forget( quintptr clip ) { m_graded.remove( clip ); m_counted.remove( clip ); m_owed.remove( clip ); }
+    void clear( void ) { m_graded.clear(); m_counted.clear(); m_owed.clear(); }
 
 private:
     QSet<quintptr> m_graded;
     QSet<quintptr> m_counted;
+    QSet<quintptr> m_owed;
 };
 
 /*! RAII depth counter marking programmatic Look Assist / initialization slider

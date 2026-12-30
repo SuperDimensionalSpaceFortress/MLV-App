@@ -2779,7 +2779,7 @@ private:
     void scheduleClipReopenRetry( int row, unsigned long long generation, int deferrals );
     void resetExportOpenAbortRetries( void );
     bool addClipToExportQueue( int row, QString fileName );
-    bool previewPicture( int row, int frameIndex = 0, bool keepRawFix = false );   // false: the icon was written, but not with this frame
+    bool previewPicture( int row, int frameIndex = 0, bool keepRawFix = false );   // false: there is no picture of this frame, and the icon stays as it was
     void refreshActiveClipLookAssistThumbnail( ReceiptSettings *targetReceipt );
     void enqueueSessionThumbnailLookAssist( ClipInformation *clip );
     void showKeptSessionThumbnails( void );

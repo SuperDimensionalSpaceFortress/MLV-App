@@ -162,6 +162,8 @@ public:
      * decoder: MainWindow::setWhiteBalanceFromMlv calls it, and Look Assist (GUI and headless) uses it
      * as the fallback prior when no neutral patch can be trusted. */
     static void resolveLookAssistBaselineWhiteBalance(ReceiptSettings *receipt, mlvObject_t *clip);
+    // Puts the sliders and the curve of a graded receipt back to its baseline. Without a valid baseline it changes nothing.
+    static void restoreLookAssistBaseline(ReceiptSettings *receipt);
     static bool asShotWhiteBalanceControls(mlvObject_t *mlvObject,
                                            int *temperature,
                                            int *tint);
