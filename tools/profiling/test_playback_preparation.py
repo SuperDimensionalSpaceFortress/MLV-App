@@ -80,6 +80,20 @@ class MeasuredGrade(unittest.TestCase):
         rows[1] = rows[1].replace("mode=child fallback=none", "mode=inprocess fallback=child_exit_15")
         self.assertEqual("child_exit_15", check(rows, require_measured=True)["fallback"])
 
+    def test_the_delivered_grade_is_the_one_of_the_sampling_that_was_asked_for(self):
+        # Review finding A3 of 1f4df782. The app writes one digest of the inputs in both records. Logs from before that hold it in the first only.
+        for options in (dict(require_measured=True), dict(require_play_scale=True)):
+            for digest in ("1" * 64, "2" * 64, "1" * 63, ""):
+                rows = measured_trace()
+                rows[2] += " inputs_sha256=" + digest
+                rows[11] += " play_scale=1"
+                with self.subTest(digest=digest[:2], options=options):
+                    if digest == "1" * 64:
+                        self.assertEqual(check(rows, **options)["inputs_sha256"], digest)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "the delivered grade is not of the sampling that was asked for"):
+                            check(rows, **options)
+
     def test_no_measurement_credit_for_precheck_alone(self):
         with self.assertRaises(ValueError):
             check(trace(), require_measured=True)

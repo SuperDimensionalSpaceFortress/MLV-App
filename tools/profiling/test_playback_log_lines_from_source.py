@@ -538,6 +538,18 @@ class RecordsOfOnePlayAgree(unittest.TestCase):
                      "slipSample.timelinePosition = ui->horizontalSliderPosition->value();", "traceRow.position = slipSample.timelinePosition;"):
             self.assertEqual(count.count(text), 1, text)
 
+    def test_the_app_moves_the_slider_forward_only_from_before_cut_in(self):
+        # The hand-off reader rests on this: with cut-in on the first frame of the clip, two corrections cannot cancel each other.
+        header = source("PlaybackFrameRange.h")
+        tick = header[header.index("inline DropFrameTickResult advanceDropFrameTick(\n"):]
+        tick = tick[:tick.index("\n}\n")]
+        self.assertEqual(MAIN.count(".noteTimelineCorrection( "), 1)
+        self.assertEqual(tick.count("result.corrected = true;"), 4)
+        for text in ("const int loopWidth = cutOutValue - cutInValue + ( presentLastFrame ? 1 : 0 );", "if( currentPosition >= wrapAt )",
+                     "else if( currentPosition < wrapAt - width )", "if( currentPosition < wrapAt || currentPosition >= wrapAt + 1.0 )",
+                     "if( start > lastFrame )"):
+            self.assertEqual(tick.count(text), 1, text)
+
     def test_no_field_can_be_missing_without_a_word(self):
         # Each field of each record is left out once. The log is refused in the reader's own words, or every rate that is null has its
         # reason. A Python error is neither.
@@ -769,7 +781,7 @@ class TheReadersTakeTheLinesAsTheAppFramesThem(unittest.TestCase):
             lines.append(line)
         return lines
 
-    # The fields of PR 1089: those the reader needs, and those it does not look at.
+    # The fields of PR 1089: those the reader needs, and those it can do without.
     GRADE_FIELDS = {
         "sample_start ": ("raw_fixes_enabled inputs_sha256", "dual_iso_mode dual_iso_interp dual_iso_alias_map dual_iso_fullres"),
         "sample_complete ": ("curve_sha256 measured binding_sha256 open_generation", "inputs_sha256 raw_black raw_white chroma_smooth"),
@@ -781,6 +793,8 @@ class TheReadersTakeTheLinesAsTheAppFramesThem(unittest.TestCase):
         expected = self.prepared(lines, **strict)
         self.assertEqual(expected["runtime"], dict(raw=1, iso=1, interp=1, alias=0, fullres=1, force_mean=0, disable_alias=0, scale=1))
         self.assertEqual((expected["inputs_sha256"], expected["binding_sha256"]), ("1" * 64, "3" * 64))
+        # The line of the request and the one of the delivery print one digest of the inputs.
+        self.assertEqual((MAIN.count("const QString inputsDigest = "), MAIN.count(".arg( inputsDigest )")), (1, 2))
         # Both lines that end a trigger carry the replay fields, with audio and without.
         self.assertEqual(MAIN.count(" + replayEvidence() );"), len(events("play.triggered.end")))
         for record, (needed, unread) in self.GRADE_FIELDS.items():
