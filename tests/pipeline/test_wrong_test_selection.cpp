@@ -22,4 +22,18 @@ TEST(WrongTestSelection, EndsTheRunWithItsOwnCode)
     rows << selection_rows::Row{ { filter + known + QLatin1Char(':'), expect + QStringLiteral("=1") }, 0, // adversary 9d8d9422 A3
                                  QStringLiteral(" skipped=0 failed=0 selected=1 executed=1") };
     ASSERT_EQ(0, selection_rows::count_wrong(rows));
+
+    // Adversary 553f0e36 A1: the same in a run that its parent test narrowed to known (the mark of test_batch_runner_cli.cpp). A filter
+    // that names nothing ends with 7 there too; 6 says that the filter and the mark share no test.
+    QList<selection_rows::Row> narrowed;
+    for (const QString & nothing : QStringList{ QString(), QStringLiteral(":"), QStringLiteral("-"), QStringLiteral(":-NoSuchSuite.NoSuchTest") }) {
+        narrowed << selection_rows::Row{ { filter + nothing }, selection_rows::kSelectedNoTest,
+                                         QStringLiteral("[ERROR] filter selected no test: ") + nothing };
+    }
+    narrowed << selection_rows::Row{ { filter + other }, 6, QStringLiteral("[ERROR] The narrowed run selected no test") };
+    const QString mark = QStringLiteral("48x40@25:%1/%2").arg(QString::number(QCoreApplication::applicationPid()), known);
+    qputenv("MLVAPP_TEST_ENCODER_STANDIN", mark.toLatin1());
+    const int wrong = selection_rows::count_wrong(narrowed);
+    qunsetenv("MLVAPP_TEST_ENCODER_STANDIN");
+    ASSERT_EQ(0, wrong);
 }
