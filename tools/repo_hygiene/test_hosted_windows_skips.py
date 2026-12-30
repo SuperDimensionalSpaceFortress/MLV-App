@@ -92,8 +92,9 @@ ROUTE_WRITERS = [
     (ROUTE_WRITER_FILE, "SKIPPED"),
     (ROUTE_WRITER_FILE, r"[mix-chroma-routes] test=%s avx2=%d route1=RUN route2=%s\n"),
 ]
+# A number is a token of its own, so the mark in 1'000 opens no character.
 C_TOKENS = re.compile(
-    r"""//[^\n]*|/\*.*?\*/|(?:\b(?:u8|[uUL]))?R"(?P<mark>[^()\\\s]*)\((?P<raw>.*?)\)(?P=mark)"|(?:\b(?:u8|[uUL]))?"(?P<text>(?:\\.|[^"\\\n])*)"|'(?:\\[^\n]|[^'\\\n])[^'\n]{0,8}'""",
+    r"""(?<!\w)\d(?:'?[\w.])*|//[^\n]*|/\*.*?\*/|(?:\b(?:u8|[uUL]))?R"(?P<mark>[^()\\\s]*)\((?P<raw>.*?)\)(?P=mark)"|(?:\b(?:u8|[uUL]))?"(?P<text>(?:\\.|[^"\\\n])*)"|'(?:\\[^\n]|[^'\\\n])[^'\n]{0,8}'""",
     re.S,
 )
 ROUTE_LITERAL = re.compile(r"(?i:\broute(?:\d+|%\w*)\s*(?:[=:]|$)|-routes\])|\bSKIPPED\b")
