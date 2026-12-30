@@ -26852,6 +26852,7 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
     job.initialReceipt = *clipReceipt;
     job.plainLook = standsInForLanded;   // the grade is made already: its icon shows the receipt as it is
     if( standsInForLanded ) job.iconFrame = m_preGradedThumbnailClips.owedFrame( job.clipPtrKey );
+    if( standsInForLanded ) job.secondTryUsed = m_preGradedThumbnailClips.secondTryUsed( job.clipPtrKey );
     job.rawPolicy = rawLevelsImportPolicy( false );
     m_sessionThumbnailLookAssistWorker.enqueue( std::move( job ) );
 }

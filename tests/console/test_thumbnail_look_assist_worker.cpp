@@ -262,7 +262,12 @@ struct KeptSession
         pool.setCallback(&receiver, [this](const Pool::Result &result) { session.deliver(result); });
     }
     IconClip &clip() { return *session.clips.back(); }
-    void queue() { pool.enqueue(iconJob(clip(), ++queued)); }
+    void queue()
+    {
+        Pool::Job task = iconJob(clip(), ++queued);
+        if (clip().receipt.lookAssistGradeLanded()) task.secondTryUsed = session.graded.secondTryUsed(task.clipPtrKey);
+        pool.enqueue(std::move(task));
+    }
     // A grade lands on the open clip, and the render of its icon reports failure.
     void landWithFailedRender()
     {
@@ -1168,7 +1173,7 @@ TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
     ASSERT_TRUE(paint >= 0);
     ASSERT_TRUE(decide >= 0);
     ASSERT_TRUE(decide < paint);
-    ASSERT_EQ(6, code.count(QStringLiteral("m_preGradedThumbnailClips")));
+    ASSERT_EQ(7, code.count(QStringLiteral("m_preGradedThumbnailClips")));
     // The same three answers as short texts, which the static check of the policy calls can match in the unfolded source.
     for (const QString &answer : {QStringLiteral("result.gradedReceipt, iconOwed ) )"), QStringLiteral("*targetReceipt, standsIn ) )"),
                                   QStringLiteral("*targetReceipt, iconOwed ) )")})
@@ -1178,7 +1183,9 @@ TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
     ASSERT_TRUE(code.contains(QStringLiteral(
         "const bool standsInForLanded = clipReceipt->lookAssistGradeLanded(); if( !clipReceipt->lookAssistEnabled() "
         "|| ( standsInForLanded && ( ")));
-    ASSERT_TRUE(code.contains(QStringLiteral("job.initialReceipt = *clipReceipt; job.plainLook = ")));
+    // The second try of a job is the one that its debt has to give, and a job of an ungraded clip has none.
+    ASSERT_TRUE(code.contains(QStringLiteral(
+        "if( standsInForLanded ) job.secondTryUsed = m_preGradedThumbnailClips.secondTryUsed( job.clipPtrKey );")));
 }
 
 // This row: that a failed or empty result leaves the callback first, the whole function that asks again, the three places that call

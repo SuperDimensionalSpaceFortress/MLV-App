@@ -62,6 +62,7 @@ public:
         ReceiptSettings initialReceipt;
         bool plainLook = false;   // the icon shows initialReceipt as it is: no grade is made
         int iconFrame = -1;       // the frame of the grade that is owed its icon; -1: the job picks one
+        std::shared_ptr<std::atomic<bool>> secondTryUsed;   // of the grade that is owed its icon; without it a failed job is not run again
         rawlevels::Policy rawPolicy = rawlevels::importPolicy( true );
     };
 
@@ -397,7 +398,23 @@ private:
                 }
                 continue;
             }
-            if (!result.success) continue;
+            if (!result.success)
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (job.secondTryUsed && !isHardCancelled() && !job.secondTryUsed->exchange(true))
+                {
+                    try
+                    {
+                        m_queue.push_back(std::move(job));
+                        m_cv.notify_one();
+                    }
+                    catch (...)
+                    {
+                        // No memory for the queue either: the icon stays owed.
+                    }
+                }
+                continue;
+            }
 
             if (onComplete && rawReceiver && receiverAlive)
             {

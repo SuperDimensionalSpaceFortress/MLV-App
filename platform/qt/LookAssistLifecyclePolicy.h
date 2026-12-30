@@ -5,8 +5,10 @@
 #include <QHash>
 #include <QSet>
 #include <QString>
+#include <atomic>
 #include <chrono>
 #include <functional>
+#include <memory>
 #include <utility>
 
 namespace look_assist_lifecycle
@@ -1081,19 +1083,31 @@ class GradedThumbnailClips
 {
 public:
     void painted( quintptr clip ) { m_graded.insert( clip ); m_counted.insert( clip ); m_owed.remove( clip ); }
-    void notRendered( quintptr clip, int frame ) { m_graded.remove( clip ); m_counted.remove( clip ); m_owed.insert( clip, frame ); }
+    void notRendered( quintptr clip, int frame )
+    {
+        m_graded.remove( clip );
+        m_counted.remove( clip );
+        m_owed.insert( clip, { frame, std::make_shared<std::atomic<bool>>( false ) } );
+    }
     void dropped( quintptr clip ) { if( m_graded.contains( clip ) ) m_counted.insert( clip ); }
     bool counts( quintptr clip ) const { return m_counted.contains( clip ); }
     bool owed( quintptr clip ) const { return m_owed.contains( clip ); }
-    int owedFrame( quintptr clip ) const { return m_owed.value( clip, -1 ); }   // the frame that the landed grade was made from
+    int owedFrame( quintptr clip ) const { return m_owed.value( clip ).frame; }   // the frame that the landed grade was made from
+    // All jobs for this debt share it: the first one that fails sets it and is queued once more, and none after that. The debt stays.
+    std::shared_ptr<std::atomic<bool>> secondTryUsed( quintptr clip ) const { return m_owed.value( clip ).secondTryUsed; }
     void countAgain( void ) { m_counted.clear(); }   // the default look changed: new jobs are queued, the old icons are still there
     void forget( quintptr clip ) { m_graded.remove( clip ); m_counted.remove( clip ); m_owed.remove( clip ); }
     void clear( void ) { m_graded.clear(); m_counted.clear(); m_owed.clear(); }
 
 private:
+    struct Debt
+    {
+        int frame = -1;
+        std::shared_ptr<std::atomic<bool>> secondTryUsed;
+    };
     QSet<quintptr> m_graded;
     QSet<quintptr> m_counted;
-    QHash<quintptr, int> m_owed;
+    QHash<quintptr, Debt> m_owed;
 };
 
 /*! RAII depth counter marking programmatic Look Assist / initialization slider
