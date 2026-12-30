@@ -1388,16 +1388,19 @@ bool ReceiptApplier::lookAssistDisplayMeter(mlvObject_t *mlvObject,
             sampleFrame = qBound( 0, sampleFrame, totalFrames - 1 );
         }
 
-        // A sample can be missing (a bad frame), and the others answer. One that the decoder threw on ends the measurement.
+        // A sample can be missing (a bad frame), and the others answer. A throw of the decoder ends the measurement, also when a
+        // second decode gave the picture.
         const DecoderThrow decoder;
-        if( get_area_average_downscale_thumnail_with_processing_cachefree(
+        const int sampled = get_area_average_downscale_thumnail_with_processing_cachefree(
                 mlvObject,
                 sampleFrame,
                 downscaleFactor,
                 qMax( 1, cpuCores ),
                 displayClone.get(),
                 &displaySettings,
-                reinterpret_cast<unsigned char *>( displayThumb.data() ) ) )
+                reinterpret_cast<unsigned char *>( displayThumb.data() ) );
+        decoder.passOn();
+        if( sampled )
         {
             // Every rendered frame goes to the aggregate: a black (median 0) frame is not read for the exposure, but its
             // clipped pixels still count against the median-one lift (r4 adversary A1).
@@ -1408,7 +1411,6 @@ bool ReceiptApplier::lookAssistDisplayMeter(mlvObject_t *mlvObject,
             if( rendered[renderedCount].median > 0.0 ) ++valid;
             ++renderedCount;
         }
-        else decoder.passOn();
 
         if( progressCallback )
         {
@@ -1663,12 +1665,23 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                                              const QString &evidenceId,
                                              const std::function<bool()> &expired)
 {
-    // No answer of an analysis counts after a throw of the decoder in it, whatever its renders made of the lost frame.
+    // No answer of an analysis counts after a throw of the decoder in it, whatever its renders made of the lost frame. Neither the
+    // receipt nor the result keeps anything of an analysis that threw. The two runtime objects belong to a clip that fails now.
     const DecoderThrow decoder;
-    const bool applied = runHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, masterScenePass,
-                                                result, evidenceId, expired );
-    decoder.passOn();
-    return applied;
+    const std::unique_ptr<const ReceiptSettings> before( receipt ? new ReceiptSettings( *receipt ) : nullptr );
+    try
+    {
+        const bool applied = runHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, masterScenePass,
+                                                    result, evidenceId, expired );
+        decoder.passOn();
+        return applied;
+    }
+    catch( ... )
+    {
+        if( before ) *receipt = *before;
+        if( result ) *result = AnalysisResult{};
+        throw;
+    }
 }
 
 bool ReceiptApplier::runHeadlessLookAssist(ReceiptSettings *receipt,
@@ -1680,6 +1693,7 @@ bool ReceiptApplier::runHeadlessLookAssist(ReceiptSettings *receipt,
                                            const std::function<bool()> &expired)
 {
     const AnalysisIoScope io( expired );
+    const DecoderThrow decoder;
     if( result ) *result = AnalysisResult{};
     const auto timedOut = [&]() { return expired && expired(); };
     if( timedOut() ) return false;
@@ -2292,6 +2306,7 @@ bool ReceiptApplier::runHeadlessLookAssist(ReceiptSettings *receipt,
             const int rendered = !timedOut() && get_area_average_downscale_thumnail_with_processing_cachefree(
                 mlvObject, frameIndex, colorDownscaleFactor, 1, clone, &postSettings,
                 reinterpret_cast<unsigned char *>( postThumb.data() ) );
+            decoder.passOn();
             if( !rendered )
             {
                 *outStats = LookAssistStats();
@@ -2542,6 +2557,7 @@ bool ReceiptApplier::runHeadlessLookAssist(ReceiptSettings *receipt,
         }
     }
 
+    decoder.passOn();   // the last render is over: no result, no evidence and no "applied" line after a throw
     if( result )
     {
         if( timedOut() ) return false;
@@ -2816,7 +2832,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             return sample;
         }
 
-        if( isCancelled && isCancelled() ) return sample;
+        if( stopped() ) return sample;   // also when another thread of the run has stopped it
         if( !get_area_average_downscale_thumnail_with_processing_cachefree(
                 workerMlv, frame, ds, workerCores, workerProc, &settings, workerThumb.data() ) )
         {
@@ -2960,7 +2976,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             const size_t first = threads.size();
             threads.emplace_back( [&, wMlv, wProc, w, first]()
             {
-                const AnalysisIoScope workerIo( isCancelled );
+                const AnalysisIoScope workerIo( stopped );
                 const int wPrevRo = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
                 std::vector<unsigned char> wThumb( static_cast<size_t>( width ) * static_cast<size_t>( height ) * 3u, 0 );
                 size_t cursor = first;
