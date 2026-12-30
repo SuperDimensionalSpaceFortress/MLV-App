@@ -597,9 +597,9 @@ function Get-CodexCliVersion {
         # A process the child started can hold the pipe open after the child has ended.
         if (-not $vOut.Wait([int][math]::Ceiling((& $vLeftMs)))) { $CODEX_VERSION_PROBE.RanOut = $true; return $null }
         # The start and the read take time too: an answer counts only if there is time left after it was read.
-        # One line, and only one, may start with the word codex-cli, and it names one version. Anything else is no answer, and so is a text of
-        # more than 4096 characters. Setup-MlvWorkstation.ps1 has the same rule.
-        if ($vOut.Result -match '\A(?=[\s\S]{0,4096}\z)(?:(?![^\S\n]*codex-cli(?!\S)).*\n)*codex-cli[ \t]+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)[ \t\r]*(?:\n(?![^\S\n]*codex-cli(?!\S)).*)*\z' -and (& $vLeftMs) -gt 0) { $answer = $Matches[1] }
+        # The word codex-cli stands in the text once, at the start of a line, and that line names one version and nothing else. Anything else is
+        # no answer, and so is a text of more than 4096 characters. Setup-MlvWorkstation.ps1 has the same rule.
+        if ($vOut.Result -match '\A(?=[\s\S]{0,4096}\z)(?!(?:[\s\S]*?codex-cli){2})(?:[\s\S]*[\r\n])?codex-cli[^\S\r\n]+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)[^\S\r\n]*(?:[\r\n][\s\S]*)?\z' -and (& $vLeftMs) -gt 0) { $answer = $Matches[1] }
         elseif ((& $vLeftMs) -gt 0) { $CODEX_VERSION_PROBE.Failed += @{ ExitCode = 0; ErrorText = $vOut } }
         return $answer
     } catch {

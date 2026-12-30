@@ -755,11 +755,11 @@ function Install-WingetPackage {
 
 # The version an installed codex.cmd reports itself; the folder name and the file prove none. Only for a file that is not there are both fields
 # ''. When it could not be checked, started or read, was too late, failed, or did not name one version, Unverified holds the reason, and nothing
-# may be installed over the file. The default -Pattern is the rule of Invoke-Lane.ps1: one line, and only one, may start with the word codex-cli. -Arguments and -Pattern ask another program in the same way; with -NoStderr its answer counts only when the error
+# may be installed over the file. The default -Pattern is the rule of Invoke-Lane.ps1: the word codex-cli once, at the start of a line. -Arguments and -Pattern ask another program in the same way; with -NoStderr its answer counts only when the error
 # stream ended in time without text. Seconds: how long an answer that counts took.
 function Get-CodexCmdVersion {
     param([Parameter(Mandatory = $true)][string]$Exe, [int]$TimeoutSec = 30, [string[]]$Arguments = '--version', [switch]$NoStderr,
-        [string]$Pattern = '\A(?=[\s\S]{0,4096}\z)(?:(?![^\S\n]*codex-cli(?!\S)).*\n)*codex-cli[ \t]+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)[ \t\r]*(?:\n(?![^\S\n]*codex-cli(?!\S)).*)*\z')
+        [string]$Pattern = '\A(?=[\s\S]{0,4096}\z)(?!(?:[\s\S]*?codex-cli){2})(?:[\s\S]*[\r\n])?codex-cli[^\S\r\n]+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)[^\S\r\n]*(?:[\r\n][\s\S]*)?\z')
     $r = [pscustomobject]@{ Version = ''; Unverified = ''; Seconds = 0.0 }
     $child = $null; $ended = $false; $done = $false; $asked = "$(Split-Path -Leaf $Exe) $Arguments"
     # One limit from before the start until after the read. A process the child started can hold the pipe open after the child has ended.
@@ -776,12 +776,15 @@ function Get-CodexCmdVersion {
         $ended = $child.WaitForExit((& $leftMs)); $done = $ended -and $out.Wait((& $leftMs))
         $text = if ($done) { $out.Result } else { '' }
         $version = if ($done -and $child.ExitCode -eq 0 -and $text -match $Pattern) { $Matches[1] } else { '' }
+        $start = { param($t) $t.Substring(0, [Math]::Min(4096, $t.Length)).Trim() }   # a text is cut before it is trimmed or formatted
         $said = if (-not $ended -or ($version -and -not $NoStderr)) { '' } else {
-            try { if ($err.Wait([Math]::Min(1000, (& $leftMs)))) { $err.Result.Trim() } else { '[its error text was not read in time]' } }
-            catch { "[its error text could not be read: $($_.Exception.GetBaseException().Message)]" } }
-        $start = { param($t) $t.Substring(0, [Math]::Min(4096, $t.Length)) }   # a text is cut before it is formatted
-        $saw = if ($ended) { "(exit code $($child.ExitCode)) $(("$(& $start $said) $(& $start $text)".Trim() -replace '\s+', ' ') -replace '(?<=\A.{300}).+')".Trim() } else { '' }
-        if (-not $done -or (& $leftMs) -eq 0) { $r.Unverified = "$asked gave no answer within $TimeoutSec s$(if ($said) { " $saw" })" }
+            try {
+                if (-not $err.Wait([Math]::Min(1000, (& $leftMs)))) { '[its error text was not read in time]' }
+                elseif (($t = & $start $err.Result) -or $err.Result.Length -le 4096) { $t }
+                else { '[its error text starts with 4096 blank characters]' }
+            } catch { "[its error text could not be read: $($_.Exception.GetBaseException().Message)]" } }
+        $saw = if ($ended) { "(exit code $($child.ExitCode)) $(("$said $(& $start $text)".Trim() -replace '\s+', ' ') -replace '(?<=\A.{300}).+')".Trim() } else { '' }
+        if (-not $done -or (& $leftMs) -eq 0) { $r.Unverified = "$asked gave no answer within $TimeoutSec s$(if ($said -or ($ended -and $child.ExitCode -ne 0)) { " $saw" })" }
         elseif ($version -and -not $said) { $r.Version = $version; $r.Seconds = [Math]::Round($clock.ElapsedMilliseconds / 1000.0, 1) }
         else { $r.Unverified = "$asked gave no usable answer $saw" }
     } catch { $r.Unverified = "$asked could not be started or read$(if ($ended) { " (exit code $($child.ExitCode))" }): $($_.Exception.GetBaseException().Message)" }
