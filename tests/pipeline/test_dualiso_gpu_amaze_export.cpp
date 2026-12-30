@@ -1337,6 +1337,42 @@ TEST(DualIsoGpuAmazeExport, AReducedHandedReconstructionLeavesItsMarkInTheCache)
     }
 }
 
+// o. r8 (adversary 40603556 A2): the draw reads a frame for the GPU debayer, which refuses it, and
+// makes the picture again. CUDA rebuilt the frame that was dropped. The picture that is shown counts
+// only when CUDA rebuilt it too. The draw itself is not linked here, so its source says whether it
+// takes the count again between the two calls.
+TEST(DualIsoGpuAmazeExport, ADroppedCudaPictureDoesNotCountForTheShownOne)
+{
+    const QByteArray render = readAll(repo_file_path(QLatin1String("platform/qt/RenderFrameThread.cpp")));
+    const qsizetype dropped = render.indexOf("getMlvRawFrameFloat(");
+    const qsizetype shown = render.indexOf("renderDebayered16FromSlot(", dropped);
+    ASSERT_TRUE(dropped >= 0 && shown > dropped);
+    const bool taken_again = render.mid(dropped, shown - dropped).contains(
+        "cudaRebuiltBeforeDraw = llrpGetCudaRebuiltPictureCountForCurrentThread();");
+
+    FakeScope fake_scope;
+    MlvPipelineFixture fixture;
+    openEligibleMean23(fixture);
+    ASSERT_EQ(1, llrpResetGpuExportBackendForTesting());
+    ASSERT_EQ(1, llrpInstallFakeGpuPlaybackReconBackendForTesting(1));
+    PlaybackWithExportEnvScope env(/*trusted*/ true);
+    for (const bool refused : { true, false })
+    {
+        uint64_t before = cudaRebuiltPictures();
+        ASSERT_TRUE(!fixture.renderRawFrameFloat(0).empty());
+        ASSERT_EQ(before + 1, cudaRebuiltPictures());
+        ASSERT_EQ(1, llrpGpuExportLastTrustedForTesting());
+
+        if (taken_again) before = cudaRebuiltPictures();
+        if (refused) llrpFakeGpuBackendInjectRunFailureAfterOutputForTesting(-1);
+        fixture.video()->current_cached_frame_active = 0;
+        ASSERT_TRUE(!fixture.renderDebayeredFrame16(0).empty());
+        ASSERT_EQ(refused ? 0 : 1, llrpGpuExportLastTrustedForTesting());
+        ASSERT_EQ(0, llrpGpuCudaSuppressed());   // the device is not lost
+        ASSERT_EQ(!refused, cudaRebuiltPictures() != before);
+    }
+}
+
 // e (r2 C1, moved here in r3). DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1 (T3) pinned that a recon state
 // refused under an interpolation the GPU cannot run reports unsupported_interpolation
 // (DualIsoPipeline.GpuExportReconStateSkipCodeNamesUnsupportedInterpolation). AMaZE now runs on the

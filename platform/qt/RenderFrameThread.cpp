@@ -2905,15 +2905,15 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                 gpuReducedReconRequested ? gpuReducedReconFallbackReason
                                          : reducedReconFallbackReason );
         }
-        /* The CPU auto-scale controller judges by this time, and only a reduced size gets
-         * cheaper with the scale. */
+        /* The CPU auto-scale controller judges by this time. */
         if( !gpuReducedReconRequested )
         {
             slot.stageTimingTelemetry.insert(
                 QStringLiteral("cpu_dualiso_recon_worker_ms"),
-                slot.reducedReconScale > 1
-                    ? ( mlv_stage_timing_now() - reconStartStageTime ) * 1000.0
-                    : 0.0 );
+                mainWindowReconWorkerMsForCpuAutoScale(
+                    reconRequestScale,
+                    slot.reducedReconScale,
+                    ( mlv_stage_timing_now() - reconStartStageTime ) * 1000.0 ) );
         }
         insertGpuPlaybackReconRunTelemetry( slot.stageTimingTelemetry );
         slot.stageTimingTelemetry.insert(
@@ -5819,8 +5819,11 @@ bad_frame_redraw:
             Debayered16ReconRefusal::GpuDebayerRendered;
         Debayered16RenderedDims debayered16Dims;
         debayered16CpuEntryRan = !renderedDebayeredFrame;
+        /* A GPU debayer that was refused above has read a frame of its own. This picture is made
+         * again, so only its own reconstruction counts from here on. */
         if ( !renderedDebayeredFrame )
         {
+            cudaRebuiltBeforeDraw = llrpGetCudaRebuiltPictureCountForCurrentThread();
             const size_t reconPixelCount =
                 static_cast<size_t>( qMax( 0, m_imageWidth ) )
                 * static_cast<size_t>( qMax( 0, m_imageHeight ) );
@@ -6163,6 +6166,7 @@ bad_frame_redraw:
         }
         if( !renderedFromPhase3Raw )
         {
+            cudaRebuiltBeforeDraw = llrpGetCudaRebuiltPictureCountForCurrentThread();
             getMlvProcessedFrame8Scaled( m_pMlvObject,
                                          frameNumber,
                                          slot.rawImage8.data(),

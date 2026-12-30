@@ -13,6 +13,7 @@
 #include <QString>
 #include <QStringList>
 #include <QTextStream>
+#include <algorithm>
 #include <cstring>
 #include <memory>
 
@@ -665,7 +666,7 @@ TEST(MainWindowGpuPreviewPolicy, TheSlowerSideOfThePipelineIsTheWork)
     for (int i = 0; i < 14; ++i) slowWorker.present(frame(45.0), 5.0, period, 5.0);
     ASSERT_EQ(4, slowWorker.scale);
 
-    // The worker tells its whole time, 0 for a full size, and the slot carries it to the window.
+    // The worker tells its whole time, and the slot carries it to the window.
     const QString source = readRepoFile(QStringLiteral("platform/qt/RenderFrameThread.cpp"));
     const QString worker = functionBodyToBrace(
         source, QStringLiteral("void RenderFrameThread::reconFrameForWorker(")).simplified();
@@ -673,8 +674,9 @@ TEST(MainWindowGpuPreviewPolicy, TheSlowerSideOfThePipelineIsTheWork)
         "const double reconStartStageTime = mlv_stage_timing_now();"));
     const int told = worker.indexOf(QStringLiteral(
         "if( !gpuReducedReconRequested ) { slot.stageTimingTelemetry.insert( "
-        "QStringLiteral(\"cpu_dualiso_recon_worker_ms\"), slot.reducedReconScale > 1 "
-        "? ( mlv_stage_timing_now() - reconStartStageTime ) * 1000.0 : 0.0 ); }"));
+        "QStringLiteral(\"cpu_dualiso_recon_worker_ms\"), mainWindowReconWorkerMsForCpuAutoScale( "
+        "reconRequestScale, slot.reducedReconScale, "
+        "( mlv_stage_timing_now() - reconStartStageTime ) * 1000.0 ) ); }"));
     ASSERT_TRUE(start >= 0);
     ASSERT_TRUE(worker.indexOf(QStringLiteral("applyLLRawProcObjectWorker(")) > start);
     ASSERT_TRUE(told > worker.lastIndexOf(QStringLiteral("applyLLRawProcObjectWorker(")));
@@ -689,6 +691,80 @@ TEST(MainWindowGpuPreviewPolicy, TheSlowerSideOfThePipelineIsTheWork)
         "llrpGetCudaRebuiltPictureCountForCurrentThread() != cudaRebuiltBeforeDraw ); "
         "if( !renderConsumedWorkerRecon ) { slot.stageTimingTelemetry.remove( "
         "QStringLiteral(\"cpu_dualiso_recon_worker_ms\") ); }")));
+}
+
+/* r8, adversary 40603556 A4: what the recon worker tells about its time. 0 only where a
+ * smaller size was asked for and the full size was rendered: there a coarser scale makes
+ * nothing cheaper. */
+TEST(MainWindowGpuPreviewPolicy, TheWorkerTellsItsTimeUnlessASmallerSizeWasRefused)
+{
+    for (const int asked : {1, 2, 4, 8})
+    {
+        for (const int rendered : {1, 2, 4, 8})
+        {
+            const double told = asked > 1 && rendered == 1 ? 0.0 : 600.0;
+            ASSERT_EQ(told, mainWindowReconWorkerMsForCpuAutoScale(asked, rendered, 600.0));
+        }
+    }
+}
+
+namespace
+{
+
+/* One frame of a Dual ISO clip on the CPU: the worker needs workerMs for the full size, and
+ * a frame reaches the screen when the slower side is ready. The worker of a clip that is
+ * never rendered at a reduced size needs the full time at every scale. */
+void presentWorkerFrame(UnmanagedPlay &play, double workerMs, bool reducible)
+{
+    const int asked = play.scale;
+    const int rendered = reducible ? asked : 1;
+    const double elapsedMs = workerMs / (rendered * rendered);
+    QJsonObject telemetry = frameTelemetry(false, false);
+    telemetry.insert(QStringLiteral("cpu_dualiso_recon_worker_ms"),
+                     mainWindowReconWorkerMsForCpuAutoScale(asked, rendered, elapsedMs));
+    play.present(telemetry, 5.0, std::max(elapsedMs, 1000.0 / 24.0), 5.0);
+}
+
+} // namespace
+
+/* r8, adversary 40603556 A4: at x1 the worker needs 600 ms for each frame, and render plus
+ * window need 10. The interval of 600 ms is longer than 500 ms and than four frames, so it
+ * counts as a pause and says nothing. The same on both sides of that limit. */
+TEST(MainWindowGpuPreviewPolicy, ASlowReconWorkerAtFullSizeStepsDown)
+{
+    for (int workerMs = 100; workerMs <= 1500; workerMs += 50)
+    {
+        UnmanagedPlay play;
+        for (int i = 0; i < 13; ++i) presentWorkerFrame(play, workerMs, /*reducible*/ true);
+        ASSERT_EQ(1, play.scale);
+        presentWorkerFrame(play, workerMs, /*reducible*/ true);
+        ASSERT_EQ(2, play.scale);
+    }
+}
+
+/* r8: a clip that is never rendered at a reduced size tells its time at x1 only. The scale
+ * must come to rest: at most one step up in 3000 frames, and no change after frame 200. */
+TEST(MainWindowGpuPreviewPolicy, AClipThatIsNeverReducedComesToRest)
+{
+    for (int workerMs = 5; workerMs <= 1500; workerMs += workerMs < 100 ? 5 : 50)
+    {
+        UnmanagedPlay play;
+        int stepsUp = 0;
+        int lastChange = 0;
+        for (int i = 1; i <= 3000; ++i)
+        {
+            const int before = play.scale;
+            presentWorkerFrame(play, workerMs, /*reducible*/ false);
+            if (play.scale != before) lastChange = i;
+            if (play.scale < before) ++stepsUp;
+        }
+        ASSERT_TRUE(stepsUp <= 1);
+        ASSERT_TRUE(lastChange <= 200);
+        // Below 95 percent of the budget nothing moves. An interval that the controller
+        // reads misses the budget at every scale. One that it takes for a pause does not.
+        const int rest = workerMs < 40 ? 1 : workerMs <= 45 || workerMs > 500 ? 2 : 8;
+        ASSERT_EQ(rest, play.scale);
+    }
 }
 
 /* The other side: a Play that CUDA has no part in keeps its controller, whatever way its
@@ -761,8 +837,8 @@ TEST(MainWindowGpuPreviewPolicy, ASeenCudaFrameCountsAsUsableWhileTheDeviceLives
 
 /* The way of the value: the worker and the render thread each compare the count of their own
  * thread across their own part of the frame, and the worker's answer outlives the reset of
- * the slot. It counts only where the render used the worker's reconstruction. A second
- * render of a bad frame starts its own count. */
+ * the slot. It counts only where the render used the worker's reconstruction. A render that
+ * starts over starts its own count. */
 TEST(MainWindowGpuPreviewPolicy, ThePictureCarriesThatCudaRebuiltItFromTheWorkerToTheWindow)
 {
     const QString source = readRepoFile(QStringLiteral("platform/qt/RenderFrameThread.cpp"));
@@ -799,6 +875,19 @@ TEST(MainWindowGpuPreviewPolicy, ThePictureCarriesThatCudaRebuiltItFromTheWorker
     ASSERT_TRUE(draw.lastIndexOf(QStringLiteral("getMlvProcessedFrame8ScaledFromReconnedRaw16(")) > handed);
     ASSERT_TRUE(draw.contains(QStringLiteral(
         "cudaRebuiltBeforeDraw = llrpGetCudaRebuiltPictureCountForCurrentThread(); goto bad_frame_redraw;")));
+    // r8, adversary 40603556 A2: the same at the two other places where the draw drops what it
+    // has and makes the picture again. The GPU debayer that was refused has read a frame of
+    // its own, and so has the 8-bit render of the worker's raw frame.
+    const QString again = QStringLiteral(
+        "cudaRebuiltBeforeDraw = llrpGetCudaRebuiltPictureCountForCurrentThread(); ");
+    const int debayerAgain = draw.indexOf(
+        QStringLiteral("if ( !renderedDebayeredFrame ) { ") + again);
+    ASSERT_TRUE(debayerAgain > draw.lastIndexOf(QStringLiteral("getMlvRawFrameFloat(")));
+    ASSERT_TRUE(draw.indexOf(QStringLiteral("debayered16RunInlineReducedRecon(")) > debayerAgain);
+    ASSERT_TRUE(draw.indexOf(QStringLiteral("renderDebayered16FromSlot(")) > debayerAgain);
+    ASSERT_TRUE(draw.contains(QStringLiteral("if( !renderedFromPhase3Raw ) { ") + again
+                              + QStringLiteral("getMlvProcessedFrame8Scaled(")));
+    ASSERT_EQ(4, static_cast<int>(draw.count(again)));
     ASSERT_TRUE(drawBefore >= 0);
     ASSERT_TRUE(workerAnswer > drawBefore);
     ASSERT_TRUE(reset > workerAnswer);

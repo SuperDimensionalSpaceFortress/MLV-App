@@ -659,6 +659,16 @@ inline MainWindowCudaReconOfFrame mainWindowCudaReconOfPresentedFrame(const QJso
     return frame;
 }
 
+// r8: the time that the recon worker tells the CPU auto-scale controller. A smaller size that
+// was asked for and refused tells 0, because there a coarser scale makes nothing cheaper. At
+// x1 the time counts: an interval above 500 ms can pass for a pause, so it alone can hide a
+// slow worker.
+inline double mainWindowReconWorkerMsForCpuAutoScale(
+    int requestedScale, int renderedScale, double elapsedMs)
+{
+    return requestedScale > 1 && renderedScale <= 1 ? 0.0 : elapsedMs;
+}
+
 // r7: what a presented frame is to the CPU auto-scale controller.
 struct MainWindowCpuAutoScaleSample
 {
@@ -670,7 +680,7 @@ struct MainWindowCpuAutoScaleSample
 // A frame that CUDA rebuilt says nothing about the CPU, also when the device was lost before
 // the frame was presented or when it came from a cache. Nor does an interval that starts or
 // ends at such a frame. The recon worker runs beside the render thread, so the slower side is
-// the work. At full size the worker sends 0, and there a slow worker shows in the interval.
+// the work.
 inline MainWindowCpuAutoScaleSample mainWindowCpuAutoScaleSample(
     const QJsonObject &telemetry, double windowWorkMs, double handOffTime, double lastPresentTime)
 {
