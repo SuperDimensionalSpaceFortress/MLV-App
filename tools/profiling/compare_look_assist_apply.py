@@ -139,7 +139,7 @@ def _whole_ranges(trim):
                  for offset, (low, high) in zip(trim, _SLIDER_LIMITS.values()))
 
 
-def _trim_ranges(text, trim):
+def _trim_ranges(text, trim, launch):
     """Mirrors LookAssistManualEdits::stops(). A trim of several steps can stop a key at the end of its slider on the way, which the sum
     of the steps does not show, so the player then records the range left to the keys. None when it cannot have written the text."""
     whole = _whole_ranges(trim)
@@ -150,8 +150,10 @@ def _trim_ranges(text, trim):
         return None
     ends = [int(end) for end in match.groups()]
     ranges = tuple(zip(ends[::2], ends[1::2]))
-    # A stop only narrows the range. The player leaves the ranges out when the sums say it all.
-    if ranges == whole or any(not first <= low <= high <= last for (low, high), (first, last) in zip(ranges, whole)):
+    # A stop only narrows the range, and never past the slider itself: a key that was where the slider was goes with it all the way. The
+    # player leaves the ranges out when the sums say it all.
+    if ranges == whole or any(not first <= low <= start + offset <= high <= last for (low, high), (first, last), start, offset
+                              in zip(ranges, whole, launch, trim)):
         return None
     return ranges
 
@@ -555,7 +557,7 @@ def dynamic_replay(rows, arm):
                     return events, f"{arm}: the saved edit is not one the player keeps for this cut at line {number}"
             else:
                 trim = [_int_or_none(fields.get("trim_" + k)) for k in _SLIDER_LIMITS]
-                ranges = None if None in trim else _trim_ranges(fields.get("trim_ranges"), trim)
+                ranges = None if None in trim else _trim_ranges(fields.get("trim_ranges"), trim, launch.values())
                 # Any other delivered curve is this measurement, moved by the trim the user made meanwhile.
                 if not ranges or delivered != _trimmed(sampled, trim, ranges):
                     return events, f"{arm}: the delivered keys are not the measured keys plus the trim at line {number}"

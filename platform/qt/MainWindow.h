@@ -1353,6 +1353,7 @@ private:
     QByteArray m_sampledDarkFrame;   // the external dark frame the landed curve was measured with; empty when it used none
     DynamicLookAssistSampler m_dynamicLookAssistSampler;
     uint64_t m_failedAutomatedLookGeneration = 0;
+    uint64_t m_owedLookCurveWanted = 0;   // the sampler run that was still at an owed curve when resumeOwedLookCurve() asked for it
     look_assist_lifecycle::CompletedLookSample m_completedLookSample;
     bool m_privateLookMeasuredAsOnScreen = false;   // from the private solve to applyLookAssistEntry(), which puts its grade on screen
     llrawproc_runtime_state_t m_privateLookRawState{};   // the Dual ISO match on screen in that same read

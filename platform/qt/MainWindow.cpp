@@ -28782,6 +28782,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                     m_failedAutomatedLookGeneration = result.generation;
                     clearDynamicPendingTrim();
                     resumeIfWaiting( result.receiptIdentity );
+                    if( m_owedLookCurveWanted == result.generation ) resumeOwedLookCurve();
                 }
                 return;
             }
@@ -28953,9 +28954,15 @@ void MainWindow::applyDynamicLookAssistManualOffset( int dExp, int dTemp, int dT
 void MainWindow::resumeOwedLookCurve()
 {
     if( m_exportInProgress || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT || m_lookAssistPump.sessionOpen()
-        || m_dynamicLookAssistSampler.isSamplingInFlight() || isDynamicAutoCalibrationWaitActive() ) return;
+        || isDynamicAutoCalibrationWaitActive() ) return;
     const auto inputs = ACTIVE_RECEIPT->pendingLookCurve().inputs;
     if( !inputs || !receiptOwnedByLoadedClip( "look-assist-owed-curve" ) ) return;
+    // The worker is still at it, and can still fail. Then it is started once more, for this request.
+    if( m_dynamicLookAssistSampler.isSamplingInFlight() )
+    {
+        m_owedLookCurveWanted = m_dynamicLookAssistSampler.generation();
+        return;
+    }
     startDynamicLookAssistSamplingForReceipt( ACTIVE_RECEIPT, inputs->anchor.frameIndex, inputs->wbBounds );
     if( !m_dynamicLookAssistSampler.isSamplingInFlight() && !isDynamicAutoCalibrationWaitActive() ) clearLookAssistProgress();
 }
@@ -35931,14 +35938,23 @@ void MainWindow::exportHandler( void )
         m_lastLookAssistSafetyFallback = false;
         // The job was queued while the curve of its grade was still to come. It is sampled now, under the edits of the user, so that
         // setSliders() finds the keys. Without them the job has the grade of the sliders: a new solve would undo the edits.
+        std::shared_ptr<const lookassist::LookAssistCurveInputs> lostCurve;
         if( ReceiptSettings *job = m_exportQueue.first(); job->isExportSnapshot() && job->pendingLookCurve().inputs
          && !export_receipt::isLookAssistDisabledByEnv() )
         {
             const bool sampled = DynamicLookAssistSampler::finishPendingCurve( *job, m_pMlvObject, job->fileName() );
             logInteractionEvent( QStringLiteral("look_assist.dynamic.export_curve"),
                                  QStringLiteral("ok=%1 keys=%2").arg( bool01( sampled ) ).arg( job->lookAssistKeyframes() ) );
+            if( !sampled ) lostCurve = job->pendingLookCurve().inputs;
         }
         setSliders( m_exportQueue.first(), false );
+        // Another file can have taken the name of the clip, or the sampler cannot open it. The sliders have the grade of the job now, with
+        // the edits of the user, so the lines below may measure a curve around it, on the clip that is open. They solve nothing again.
+        if( lostCurve )
+        {
+            m_lastLookAssistWbBounds = lostCurve->wbBounds;
+            m_exportQueue.first()->setExportSnapshot( false );
+        }
         // LOOK-ASSIST-DYNAMIC-1: ensure Dynamic export jobs always have a populated curve before exporting,
         // unless MLVAPP_NO_LOOK_ASSIST=1, the snapshot was already frozen (e.g. settled safety fallback),
         // or safety fallback just reverted.
