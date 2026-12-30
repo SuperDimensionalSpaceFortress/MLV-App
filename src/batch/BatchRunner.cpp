@@ -210,6 +210,15 @@ QString removeRenderedPartial(const QString &partialPath, bool stalePartialRemov
     return QString();
 }
 
+/* BATCH-SCALE-POOL-HOIST-1 r11 (sol r10 1): one step of a failed clip's exit that needs memory, a line above all. When it throws,
+ * the step is lost and the exit goes on to its code. The caller has set the failure state before it. */
+template <typename Step>
+void failedExitStep( const Step &step )
+{
+    try { step(); }
+    catch( ... ) {}
+}
+
 /* The same answer for an exit whose encoder never started (the cancel before the spawn, a spawn that failed): this run
  * wrote nothing at the partial path after its stale-partial removal, so a file there now is not this run's and is never
  * deleted (r15, adversary A1 on 828afe38: it may be another accepted export's finished output). It is named in the
@@ -1570,9 +1579,9 @@ int BatchRunner::exportRenderedVideoFile(
         {
             if( !scalingResizer )
             {
-                /* A thread that cannot start or a failed allocation is a failed frame of this clip: the typed line, then
-                 * the loop's failure exit (encoder ended, partial removed or named as kept, exit 4), never an exception out of
-                 * the runner. */
+                /* A thread that cannot start or a failed allocation is a failed frame of this clip: the failure state first,
+                 * then the typed line if it can be made (r11), then the loop's failure exit (encoder ended, the bounded removal
+                 * of the partial, exit 4). */
                 try
                 {
                     if( s_exportLoopMlvMutatorForTests ) s_exportLoopMlvMutatorForTests( mlvObject, static_cast<int>( framesWritten ) );
@@ -1584,11 +1593,13 @@ int BatchRunner::exportRenderedVideoFile(
                 }
                 catch( ... )
                 {
-                    BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not start the rendered-video scale pool. clip=%1 source=%2x%3 output=%4x%5.\n")
-                        .arg(baseName, QString::number(srcWidth), QString::number(srcHeight),
-                             QString::number(outWidth), QString::number(outHeight)));
                     scalePoolFailed = true;
                     writeFailed = true;
+                    failedExitStep( [&]() {
+                        BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner could not start the rendered-video scale pool. clip=%1 source=%2x%3 output=%4x%5.\n")
+                            .arg(baseName, QString::number(srcWidth), QString::number(srcHeight),
+                                 QString::number(outWidth), QString::number(outHeight)));
+                    } );
                     break;
                 }
             }
@@ -1648,8 +1659,9 @@ int BatchRunner::exportRenderedVideoFile(
         stageTiming.note( MLV_STAGE_EXPORT_PIPE_DRAIN, cutOut - 1, drainStart );
     }
 
-    const QString diagnostics = pipeline.diagnostics().trimmed();
-    const QString sourceDigest = evidenceMode && !cancelled ? ReceiptApplier::sourceDigest( mlvObject ) : QString();
+    QString diagnostics;
+    failedExitStep( [&]() { diagnostics = pipeline.diagnostics().trimmed(); } );
+    const QString sourceDigest = evidenceMode && !cancelled && !scalePoolFailed ? ReceiptApplier::sourceDigest( mlvObject ) : QString();
 
     free( frameBuffer );
     free( scaledBuffer );
@@ -1677,12 +1689,14 @@ int BatchRunner::exportRenderedVideoFile(
     if( writeFailed || !encoded )
     {
         /* A pool that could not start removes the partial as the cancel and the reconstruction exit do (sol r6 2). */
-        if( scalePoolFailed ) removeRenderedPartial( partialPath );
+        if( scalePoolFailed ) failedExitStep( [&]() { removeRenderedPartial( partialPath ); } );
         else QFile::remove( partialPath );
-        BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video encode failed. clip=%1 frames=%2/%3 write_failed=%4 ffmpeg=%5\n")
-            .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
-                 writeFailed ? QStringLiteral("true") : QStringLiteral("false"),
-                 diagnostics.isEmpty() ? QStringLiteral("(no diagnostics)") : diagnostics));
+        failedExitStep( [&]() {
+            BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video encode failed. clip=%1 frames=%2/%3 write_failed=%4 ffmpeg=%5\n")
+                .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
+                     writeFailed ? QStringLiteral("true") : QStringLiteral("false"),
+                     diagnostics.isEmpty() ? QStringLiteral("(no diagnostics)") : diagnostics));
+        } );
         return 4;
     }
 

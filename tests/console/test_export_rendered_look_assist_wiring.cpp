@@ -650,11 +650,12 @@ TEST(ExportRenderedLookAssistWiring, NoExitNamesThePartialFromTheEarlierRemovalA
     // sample it immediately before their own receipt line, never before a potentially blocking failure line.
     ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("framesToExport,partialRemoved)")));
     // BATCH-SCALE-POOL-HOIST-1 r7: the third call is the exit of a scale pool that cannot start. It names no removal: its
-    // answer is dropped, and a file that stays is named by the helper's own warning.
+    // answer is dropped, and a file that stays is named by the helper's own warning. r11: the removal and the exit's line run as
+    // steps of a failed exit, so a line that cannot be made does not keep the clip from exit 4.
     ASSERT_EQ(3, countOccurrences(collapsed, QStringLiteral("removeRenderedPartial(")));
     ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral(
-        "if(scalePoolFailed)removeRenderedPartial(partialPath);elseQFile::remove(partialPath);"
-        "BatchLogger::err(QStringLiteral(\"[BATCH]ERROR:BatchRunnerrendered-videoencodefailed.")));
+        "if(scalePoolFailed)failedExitStep([&](){removeRenderedPartial(partialPath);});elseQFile::remove(partialPath);"
+        "failedExitStep([&](){BatchLogger::err(QStringLiteral(\"[BATCH]ERROR:BatchRunnerrendered-videoencodefailed.")));
     ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral(
         "if(reconstructionFailed){constQStringremoved=removeRenderedPartial(partialPath);"
         "BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_DUAL_ISO_ABORTED")));

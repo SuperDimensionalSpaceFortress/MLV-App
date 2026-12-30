@@ -321,7 +321,8 @@ std::string brokenScaleRule(const QString & source)
         if (body.indexOf(check) < 0 || body.indexOf(check) > scaledBlock.open) return "made-after-the-frame-checks";
     }
 
-    // guarded: every construction inside the try block, and a handler for any exception that says so and leaves the loop as a failed frame
+    // guarded: every construction inside the try block, and a handler for any exception that sets the failure state before anything
+    // else, says so in a step that may fail (r11, sol r10 1), and leaves the loop as a failed frame
     const Block tried = blockFrom(body, body.indexOf(QRegularExpression(QStringLiteral("\\btry\\b")), making.open));
     const int handler = tried.close < 0 ? -1 : static_cast<int>(body.indexOf(QStringLiteral("catch( ... )"), tried.close));
     const Block handled = blockFrom(body, handler);
@@ -329,7 +330,8 @@ std::string brokenScaleRule(const QString & source)
         || !making.holds(handled.close) || !body.mid(tried.close + 1, handler - tried.close - 1).trimmed().isEmpty()) return "making-is-guarded";
     const QString handlerText = body.mid(handled.open, handled.close - handled.open);
     if (countOccurrences(handlerText, QStringLiteral("BatchLogger::err(")) != 1
-        || !QRegularExpression(QStringLiteral("writeFailed = true;\\s*break;\\s*$")).match(handlerText).hasMatch()) return "handler-leaves-as-a-failed-frame";
+        || !QRegularExpression(QStringLiteral("^\\{\\s*scalePoolFailed = true;\\s*writeFailed = true;\\s*failedExitStep\\( \\[&\\]\\(\\) \\{\\s*"
+                                              "BatchLogger::err\\([^{};]*;\\s*\\} \\);\\s*break;\\s*$")).match(handlerText).hasMatch()) return "handler-leaves-as-a-failed-frame";
 
     // the loop only uses them: no reset, no other assignment, one call
     const QString outside = body.left(body.indexOf(emptyTest)) + body.mid(making.close + 1);
@@ -384,7 +386,9 @@ TEST(ExportRenderPipeTimingWiring, EveryClauseOfThePoolContractIsRedOnItsMutant)
     const QString emptyHead = QStringLiteral("            if( !scalingResizer )\n            {\n");
     const QString tryHead = QStringLiteral("                try\n                {\n");
     const QString catchHead = QStringLiteral("                catch( ... )\n                {\n");
-    const QString handlerEnd = QStringLiteral("                    writeFailed = true;\n                    break;\n                }\n            }\n");
+    const QString failureState = QStringLiteral("                    scalePoolFailed = true;\n                    writeFailed = true;\n");
+    const QString guardedLine = QStringLiteral("                    failedExitStep( [&]() {\n");
+    const QString handlerEnd = QStringLiteral("                    } );\n                    break;\n                }\n            }\n");
     const QString loopHead = QStringLiteral("    for( uint32_t frameIndex = cutIn - 1; frameIndex < cutOut; frameIndex++ )\n    {\n");
     const QString clock = QStringLiteral("            const double scaleStart = stageTiming.start();\n");
     const QString note = QStringLiteral("            stageTiming.note( MLV_STAGE_EXPORT_SCALE, frameIndex, scaleStart );\n");
@@ -392,7 +396,7 @@ TEST(ExportRenderPipeTimingWiring, EveryClauseOfThePoolContractIsRedOnItsMutant)
     ASSERT_TRUE(callAt > 0);
     const QString call = runner.mid(callAt, runner.indexOf(QStringLiteral(";\n"), callAt) + 2 - callAt);
     for (const QString & text : { guard, poolHolder, varsHolder, resizerHolder, poolMake, varsMake, handOver, options, resizerMake, scaledHead, emptyHead,
-                                  tryHead, catchHead, handlerEnd, loopHead, clock, note, call }) {
+                                  tryHead, catchHead, failureState, guardedLine, handlerEnd, loopHead, clock, note, call }) {
         ASSERT_EQ(1, countOccurrences(runner, text));
     }
     // the whole making block, as text, so a mutant can put it somewhere else
@@ -458,9 +462,13 @@ TEST(ExportRenderPipeTimingWiring, EveryClauseOfThePoolContractIsRedOnItsMutant)
         { "a handler for one kind of exception only", "making-is-guarded",
           { { catchHead, QStringLiteral("                catch( const std::bad_alloc & )\n                {\n") } } },
         { "a handler that goes on with the frame", "handler-leaves-as-a-failed-frame",
-          { { handlerEnd, QStringLiteral("                    writeFailed = true;\n                }\n            }\n") } } },
-        { "a handler that leaves without the failure", "handler-leaves-as-a-failed-frame",
-          { { handlerEnd, QStringLiteral("                    break;\n                }\n            }\n") } } },
+          { { handlerEnd, QStringLiteral("                    } );\n                }\n            }\n") } } },
+        { "a handler that leaves without the failure", "handler-leaves-as-a-failed-frame", { { failureState, QString() } } },
+        { "the line in front of the failure state, as in r7", "handler-leaves-as-a-failed-frame",
+          { { failureState, QString() }, { handlerEnd, QStringLiteral("                    } );\n") + failureState
+                                                       + QStringLiteral("                    break;\n                }\n            }\n") } } },
+        { "a line that can throw out of the handler", "handler-leaves-as-a-failed-frame",
+          { { guardedLine, QString() }, { handlerEnd, QStringLiteral("                    break;\n                }\n            }\n") } } },
         { "the pool reset in the loop", "loop-only-uses-them", { { note, note + QStringLiteral("            scalingPool.reset();\n") } } },
         { "the pool replaced behind the guard", "loop-only-uses-them", { { resizerMake, resizerMake + QStringLiteral("                    scalingPool.reset();\n") } } },
         { "the call without the shared vars", "loop-only-uses-them", { { QStringLiteral("3, 0, scalingVars.get() );"), QStringLiteral("3, 0 );") } } },
