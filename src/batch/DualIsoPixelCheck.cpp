@@ -80,7 +80,10 @@ Result checkFrames( const rawlevels::Input &input, const rawlevels::FrameReader 
         for( const uint32_t frame : frames )
         {
             if( now() - start >= rawlevels::kBudgetMs ) return incomplete( "budget" );
-            if( !reader( frame, pixels.data() ) ) return incomplete( now() - start >= rawlevels::kBudgetMs ? "budget" : "read" );
+            const bool read = reader( frame, pixels.data() );
+            /* the look at the pixels is work too: none of it starts after the budget */
+            if( now() - start >= rawlevels::kBudgetMs ) return incomplete( "budget" );
+            if( !read ) return incomplete( "read" );
             const llrpDualIsoPixelAnswer_t answer = llrpDetectDualIsoRows( pixels.data(), input.width, input.height, input.bpp,
                                                                            input.headerBlack, input.headerWhite );
             result.answers.push_back( answer );
@@ -154,6 +157,11 @@ int savedPatternToStartWith( int check, int forced, int autoCorrected, int recei
 int checkAfterUserChoice( int check )
 {
     return check == Found ? Found : Decided;
+}
+
+int checkAfterPaste( int targetCheck, int sourceCheck )
+{
+    return checkAfterUserChoice( targetCheck == Found ? targetCheck : sourceCheck );
 }
 
 void keepAutomaticCalibration( ReceiptSettings *receipt )

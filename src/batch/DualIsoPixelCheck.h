@@ -53,7 +53,7 @@ struct Result
 
 /* The pure core: no clip, no receipt. Reads rawlevels::sampleFrames of the clip and stops at the first NO, so an ordinary
  * clip normally costs one frame read. No read starts once rawlevels::kBudgetMs is spent; a read that blocks is not cut
- * short, but an answer that comes after the budget decides nothing. The budget counts from the first reading of `clock`.
+ * short, but a frame that comes after the budget is not looked at, and an answer that comes after it decides nothing. The budget counts from the first reading of `clock`.
  * input.headerBlack / headerWhite are the levels to judge by. */
 Result checkFrames( const rawlevels::Input &input, const rawlevels::FrameReader &reader,
                     const rawlevels::Clock &clock = rawlevels::Clock() );
@@ -94,13 +94,20 @@ Resolution resolveReceiptDualIso( ReceiptSettings *receipt, mlvObject_t *mlvObje
 
 /* The pattern (llrawproc's diso_pattern, the same number as in the receipt) that a clip opens with, from its receipt: 5, "Auto
  * Detect Every Frame", because only the user ever sets it. Everything else is 0, automatic. It is kept on a found clip, and on a clip
- * without a Dual ISO header whose receipt is "auto corrected" (Force On by the user), because batch keeps the 5 there too. The editor opens a clip with a Dual ISO header at automatic, as on master. */
+ * without a Dual ISO header whose receipt is "auto corrected" (Force On by the user), because batch keeps the 5 there too. The editor
+ * opens a clip with a Dual ISO header at automatic, as on master. The Preview mode replaces a 5 with the pattern of the first frame it
+ * merges, also as on master. */
 int savedPatternToStartWith( int check, int forced, int autoCorrected, int receiptPattern );
 
-/* The field after the user clicked a Dual ISO button or pasted the Dual ISO box. A find stays a find whatever mode is chosen, the mode
+/* The field after the user clicked a Dual ISO button. A find stays a find whatever mode is chosen, the mode
  * itself says Off: after Off and On again the receipt still opens in mode 1 before a frame was merged, and the pattern of the frame
  * that was shown is not taken for a choice. Everything else is Decided. The clip is not asked again either way. */
 int checkAfterUserChoice( int check );
+
+/* The field of a clip after the Dual ISO box was pasted onto it. A find on the clip itself stays one, as after a click: an Off pasted over
+ * it is a mode like any other. A find pasted with its mode stays one too. A copy to the clipboard has no clip as its target: give
+ * NotAsked for it, or the find of the clip that was copied before would go along. */
+int checkAfterPaste( int targetCheck, int sourceCheck );
 
 /* A receipt that was just filled from the controls. The sliders end at 0 and cannot show "automatic" (EV 1, black delta -1), so a found
  * clip that is saved before a merged frame moved them would hold EV 0, which a rendered batch export refuses. No merge works with EV 0. */

@@ -72,13 +72,15 @@ typedef enum
 /* A white level less than 256 above black is not a usable range. */
 #define LLRP_DISO_DETECT_MIN_RANGE 256
 
-/* What one pair of rows says: +1 the first row is clearly brighter, -1 the second one, 0 the same, 2 does not count. */
-static inline int llrpDualIsoPairState( double first, double second, double clippedShare )
+/* What one pair of rows says: +1 the first row is clearly brighter, -1 the second one, 0 the same, 2 does not count. `first` and
+ * `second` are the sums of the rows over `columns` columns. The limits are for the mean, but nothing is divided here: all numbers
+ * are exact, and a rounded mean can fall on the wrong side of a limit that the row just meets. */
+static inline int llrpDualIsoPairState( double first, double second, double columns, double clippedShare )
 {
     const double hi = first > second ? first : second;
     const double lo = first > second ? second : first;
-    if( hi < LLRP_DISO_DETECT_MIN_SIGNAL ) return 2;
-    if( hi - lo >= LLRP_DISO_DETECT_MIN_DIFFERENCE && hi >= LLRP_DISO_DETECT_MIN_RATIO * ( lo > 0.0 ? lo : 0.0 ) )
+    if( hi < LLRP_DISO_DETECT_MIN_SIGNAL * columns ) return 2;
+    if( hi - lo >= LLRP_DISO_DETECT_MIN_DIFFERENCE * columns && hi >= LLRP_DISO_DETECT_MIN_RATIO * ( lo > 0.0 ? lo : 0.0 ) )
         return first > second ? 1 : -1;
     if( clippedShare >= LLRP_DISO_DETECT_CLIPPED_SAMPLE_SHARE ) return 2;
     return 0;
@@ -168,7 +170,7 @@ static inline llrpDualIsoPixelAnswer_t llrpCountDualIsoRows( const uint16_t * ra
         llrpDualIsoTiles_t * strip = &strips[(int64_t)tileRow * LLRP_DISO_DETECT_PARTS / tileRows];
         for( band = 0; band < LLRP_DISO_DETECT_PARTS; ++band )
         {
-            double mean[4];
+            double light[4];   /* the sum of the row above black */
             int clipped[4];
             for( i = 0; i < 4; ++i )
             {
@@ -180,12 +182,12 @@ static inline llrpDualIsoPixelAnswer_t llrpCountDualIsoRows( const uint16_t * ra
                     sum += row[x];
                     over += ( (double)row[x] >= clippedFrom );
                 }
-                mean[i] = ( (double)sum / (double)bandWidth - (double)black ) * scale;
+                light[i] = ( (double)sum - (double)black * (double)bandWidth ) * scale;
                 clipped[i] = over;
             }
             const double pairSamples = 2.0 * (double)bandWidth;
-            const int even = llrpDualIsoPairState( mean[0], mean[2], (double)( clipped[0] + clipped[2] ) / pairSamples );
-            const int odd = llrpDualIsoPairState( mean[1], mean[3], (double)( clipped[1] + clipped[3] ) / pairSamples );
+            const int even = llrpDualIsoPairState( light[0], light[2], (double)bandWidth, (double)( clipped[0] + clipped[2] ) / pairSamples );
+            const int odd = llrpDualIsoPairState( light[1], light[3], (double)bandWidth, (double)( clipped[1] + clipped[3] ) / pairSamples );
             ++frame.tiles;
             ++bands[band].tiles;
             ++strip->tiles;

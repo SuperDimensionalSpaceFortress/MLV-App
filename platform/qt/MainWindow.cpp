@@ -20675,7 +20675,7 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
             }
         }
         else if( requestedDualIsoMode != 2
-              && !( requestedDualIsoMode == 1 && receipt->dualIsoPixelCheck() == dualisopixels::Found ) )
+              && !( requestedDualIsoMode == 1 && receipt->dualIsoForced() == DISO_FORCED && receipt->dualIsoPixelCheck() == dualisopixels::Found ) )
         {
             receipt->setDualIso( 0 );
         }
@@ -26307,8 +26307,9 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoPattern( receiptSource->dualIsoPattern() );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoEvCorrection( receiptSource->dualIsoEvCorrection() );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoBlackDelta( receiptSource->dualIsoBlackDelta() );
-    // AUTO-DISO-PIXEL-RESCUE-1: pasting the Dual ISO box is a decision for the target. A find pasted with its mode stays one.
-    if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoPixelCheck( dualisopixels::checkAfterUserChoice( receiptSource->dualIsoPixelCheck() ) );
+    // AUTO-DISO-PIXEL-RESCUE-1: pasting the Dual ISO box is a decision for the target. A find on the target stays one, and so does a pasted
+    // one. A copy comes through here too, with the clipboard as the target: what it held before says nothing about the copied clip.
+    if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoPixelCheck( dualisopixels::checkAfterPaste( receiptTarget == m_pReceiptClipboard ? int( dualisopixels::NotAsked ) : receiptTarget->dualIsoPixelCheck(), receiptSource->dualIsoPixelCheck() ) );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoInterpolation( receiptSource->dualIsoInterpolation() );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoAliasMap( receiptSource->dualIsoAliasMap() );
     if( paste && cdui->checkBoxDualIso->isChecked() )          receiptTarget->setDualIsoFrBlending( receiptSource->dualIsoFrBlending() );
