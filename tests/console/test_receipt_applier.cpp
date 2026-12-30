@@ -145,7 +145,18 @@ TEST(ReceiptApplier, FirstManualDualIsoSolveCapturesViewerWhiteBalance)
         ASSERT_EQ(0, grade.tint());
         ASSERT_FALSE(grade.lookAssistBaselineValid());
     }
+    // What is written into the receipt stays inside 2000..10000 K; the solve itself starts from the recorded value.
     video->WBAL.wb_mode = 9;
+    const int written[][2] = { { 12000, 10000 }, { 10000, 10000 }, { 2000, 2000 }, { 1200, 2000 }, { -1, 2000 } };
+    for (const auto &limit : written)
+    {
+        video->WBAL.kelvin = static_cast<uint32_t>(limit[0]);
+        grade.setTemperature(-1);
+        grade.setTint(42);
+        ReceiptApplier::resolveLookAssistBaselineWhiteBalance(&grade, video.get());
+        ASSERT_EQ(limit[1], grade.temperature());
+        ASSERT_EQ(0, grade.tint());
+    }
     grade.setTemperature(4910);
     grade.setTint(-13);
     ReceiptApplier::resolveLookAssistBaselineWhiteBalance(&grade, video.get());

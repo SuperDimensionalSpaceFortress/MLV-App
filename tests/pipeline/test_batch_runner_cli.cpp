@@ -7,6 +7,7 @@
 #include "../../src/batch/BatchLogger.h"
 #include "../../src/batch/BatchProgressJson.h"
 #include "../../src/batch/BatchTypes.h"
+#include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/RawLevelsValidator.h"
 #include "../../src/batch/ReceiptApplier.h"
 #include "../../src/batch/ReceiptLoader.h"
@@ -2887,10 +2888,10 @@ struct CameraBalance
     int kelvin = 0;
 };
 
-/* Black: every sample 0. NeutralPatch: a dark frame with one grey square in the middle, 24 x 24. */
-enum class PlainPicture { Pattern, Black, NeutralPatch };
+/* Black: every sample 0. NeutralPatch: a dark frame with one grey square in the middle, 24 x 24. DimPatch: the same, less bright. */
+enum class PlainPicture { Pattern, Black, NeutralPatch, DimPatch };
 
-/* A frame of the last two, in the 14-bit packing of the format: most significant bit first, in 16-bit little-endian words. */
+/* A frame of the last three, in the 14-bit packing of the format: most significant bit first, in 16-bit little-endian words. */
 QByteArray packedPlainPicture(PlainPicture picture)
 {
     QByteArray out;
@@ -2900,7 +2901,8 @@ QByteArray packedPlainPicture(PlainPicture picture)
         for( int x = 0; x < kPlainWidth; ++x )
         {
             const bool grey = x >= 12 && x < 36 && y >= 6 && y < 30;
-            const uint32_t sample = picture == PlainPicture::Black ? 0u : grey ? 11520u : 256u;
+            const uint32_t bright = picture == PlainPicture::DimPatch ? 8000u : 11520u;
+            const uint32_t sample = picture == PlainPicture::Black ? 0u : grey ? bright : 256u;
             held = (held << 14) | sample;
             bits += 14;
             if( bits < 16 ) continue;
@@ -4274,10 +4276,12 @@ bool askForTheCameraBalance(const QString &receiptPath)
     return f.open(QIODevice::WriteOnly | QIODevice::Truncate) && f.write(text.toUtf8()) > 0;
 }
 
+/* Every meter record of a log, in order, one per line. */
 QString meterLine(const QString &log)
 {
-    const QStringList lines = linesStartingWith(log, QStringLiteral("[BATCH] LOOK_ASSIST display_meter "));
-    return lines.isEmpty() ? QString() : lines.last().trimmed();
+    QStringList lines = linesStartingWith(log, QStringLiteral("[BATCH] LOOK_ASSIST display_meter "));
+    for( QString &line : lines ) line = line.trimmed();
+    return lines.join(QLatin1Char('\n'));
 }
 
 QString appliedLine(const QString &log)
@@ -4333,6 +4337,88 @@ void assertRouteSolvedLikeTheViewer(const char *route, const QString &routeLog, 
     ASSERT_TRUE(appliedLine(routeLog) == appliedLine(viewerLog));
 }
 
+/* One export of the generated clip through BatchRunner. *viewer gets the viewer's log for the same clip. */
+QString exportLogOf(bool rendered, const CameraBalance &camera, int cameraTemperature, PlainPicture picture, QString *viewer)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("camera")); /* a named copy; its bytes are replaced below */
+    const QString receipt = QDir(dir.path()).filePath(QStringLiteral("camera.marxml"));
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString log = QDir(dir.path()).filePath(QStringLiteral("run.log"));
+    ASSERT_TRUE(!clip.isEmpty() && writePlainClip(clip, -1, camera, picture));
+    ASSERT_TRUE(writePlainReceipt(receipt) && askForTheCameraBalance(receipt));
+    *viewer = viewerSolveLog(clip, receipt, cameraTemperature, QDir(dir.path()).filePath(QStringLiteral("viewer.log")));
+    if( !rendered )
+    {
+        ASSERT_EQ(0, runLevelsAttemptWith(clip, out, receipt, log, false, 1));
+        return readText(log);
+    }
+    ASSERT_TRUE(QDir().mkpath(out));
+    int exitCode = -1;
+    {
+        BatchCliScope scope(log);
+        EncoderStandInScope standIn;
+        useRenderedH264(QCoreApplication::applicationFilePath());
+        BatchContext::setReceiptPath(receipt);
+        exitCode = BatchRunner::run(clip, out);
+    }
+    const QString text = readText(log);
+    ASSERT_EQ(0, exitCode);
+    ASSERT_TRUE(text.contains(QStringLiteral("[BATCH] RENDER_LOOK applied=true ")));
+    return text;
+}
+
+QString fieldOf(const QString &line, const char *name)
+{
+    const QString key = QLatin1Char(' ') + QLatin1String(name) + QLatin1Char('=');
+    const int at = static_cast<int>(line.indexOf(key));
+    return at < 0 ? QString() : line.mid(at + key.size()).section(QLatin1Char(' '), 0, 0);
+}
+
+/* A camera Kelvin outside 2000..10000. The viewer solves from the recorded value (MainWindow: baseTemperature is the receipt's,
+ * and setWhiteBalanceFromMlv puts the recorded Kelvin there), and what it writes stays inside the range. viewerSolveLog cannot
+ * give the expected damping: it runs the batch solver with an explicit temperature, which is limited. So the damping and the
+ * verification are asked here of the functions the viewer calls, at the recorded Kelvin and, to show that the clip can tell
+ * them apart, at the limited one. Above the range the solve is refused and ends on the top of it: a shift of 2000 K from the
+ * recorded start, which has to be verified and cannot be on this clip, and no shift at all from the limited one. */
+void assertRouteStartsAtTheRecordedKelvin(bool rendered, int kelvin, PlainPicture picture)
+{
+    using namespace lookassist;
+    QString viewer;
+    const QString log = exportLogOf(rendered, { 9, kelvin }, kelvin, picture, &viewer);
+    const QString line = appliedLine(log);
+    const char *route = rendered ? "rendered" : "cdng";
+    std::printf("[AS-SHOT] %s %d K batch:  %s\n[AS-SHOT] %s %d K batch:  %s\n", route, kelvin, meterLine(log).toUtf8().constData(),
+                route, kelvin, line.toUtf8().constData());
+    ASSERT_FALSE(line.isEmpty() || meterLine(viewer).isEmpty());
+    ASSERT_TRUE(meterLine(log) == meterLine(viewer));
+    ASSERT_TRUE(fieldOf(line, "scene") == QStringLiteral("night") && fieldOf(line, "patchValid") == QStringLiteral("true"));
+
+    LookAssistAutoWhiteBalancePatch patch;
+    patch.valid = true;
+    patch.luma = fieldOf(line, "patchLuma").toDouble();
+    patch.chroma = fieldOf(line, "patchChroma").toDouble();
+    const auto dampingFrom = [&](int start) {
+        return QString::number(lookAssistAutoWhiteBalanceDampingFactor(patch, start, 0, fieldOf(line, "autoWbCandidateTemp").toInt(),
+                                                                       fieldOf(line, "autoWbCandidateTint").toInt(),
+                                                                       LookAssistScene::Night), 'f', 3);
+    };
+    const int limited = qBound(2000, kelvin, 10000);
+    if( kelvin > limited )
+    {
+        /* the refused patch leaves the balance at the top of the range */
+        const QString refused = QStringLiteral("rejected-raw-patch-blue-cast");
+        ASSERT_TRUE(lookAssistNeedsPostBalanceVerification(kelvin, limited, refused, false));
+        ASSERT_FALSE(lookAssistNeedsPostBalanceVerification(limited, limited, refused, false));
+    }
+    else ASSERT_TRUE(dampingFrom(kelvin) != dampingFrom(limited));
+    ASSERT_TRUE(fieldOf(line, "autoWbDamping") == dampingFrom(kelvin));
+    ASSERT_TRUE(log.contains(QStringLiteral("LOOK_ASSIST safety_fallback ")));
+    ASSERT_EQ(limited, fieldOf(line, "temperature").toInt());
+    ASSERT_TRUE(fieldOf(line, "tint") == QStringLiteral("0"));
+}
+
 /* The generated clip in an open fixture, Look Assist on, no baseline, the receipt at the camera's balance with tint 42. */
 void openPlainForLookAssist(MlvPipelineFixture &fixture, const QTemporaryDir &dir, const CameraBalance &camera,
                             PlainPicture picture = PlainPicture::Pattern)
@@ -4351,13 +4437,54 @@ void openPlainForLookAssist(MlvPipelineFixture &fixture, const QTemporaryDir &di
     ASSERT_EQ(42, fixture.receipt().tint());
 }
 
-QString solveLog(MlvPipelineFixture &fixture, const QTemporaryDir &dir, bool *applied)
+QString solveLog(MlvPipelineFixture &fixture, const QTemporaryDir &dir, bool *applied, ReceiptApplier::AnalysisResult *result = nullptr)
 {
     const QString path = QDir(dir.path()).filePath(QStringLiteral("solve.log"));
     BatchLogger::init(path);
-    *applied = ReceiptApplier::applyHeadlessLookAssist(&fixture.receipt(), fixture.video(), fixture.processing(), 0);
+    *applied = ReceiptApplier::applyHeadlessLookAssist(&fixture.receipt(), fixture.video(), fixture.processing(), 0, false, result);
     BatchLogger::shutdown();
     return readText(path);
+}
+
+const int kNoSavedBaseline = 0;
+
+struct SolveStart
+{
+    int recorded;         /* the camera's Kelvin, WBAL mode 9 */
+    int temperature;      /* the receipt's */
+    int savedTemperature; /* of a saved baseline */
+    int start;            /* expected: what the solve starts from */
+    int baseline;         /* expected: what the receipt keeps as its baseline */
+};
+
+/* One solve of the generated clip. Whatever it starts from, what it writes stays inside 2000..10000. */
+void assertSolveStart(const SolveStart &c)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    MlvPipelineFixture fixture;
+    openPlainForLookAssist(fixture, dir, { 9, c.recorded });
+    ReceiptSettings &receipt = fixture.receipt();
+    receipt.setTemperature(c.temperature);
+    if( c.savedTemperature != kNoSavedBaseline )
+    {
+        receipt.setLookAssistBaselineRawBlack(receipt.rawBlack());
+        receipt.setLookAssistBaselineRawWhite(receipt.rawWhite());
+        receipt.setLookAssistBaselineTemperature(c.savedTemperature);
+        receipt.setLookAssistBaselineTint(0);
+        receipt.setLookAssistBaselineValid(true);
+    }
+    bool applied = false;
+    ReceiptApplier::AnalysisResult result;
+    const QString log = solveLog(fixture, dir, &applied, &result);
+    std::printf("[AS-SHOT] start recorded=%d receipt=%d saved=%d start=%d baseline=%d written=%d live=%.3f | %s\n", c.recorded, c.temperature,
+                c.savedTemperature, result.baseTemperature, receipt.lookAssistBaselineTemperature(), receipt.temperature(),
+                fixture.processing()->kelvin, appliedLine(log).toUtf8().constData());
+    ASSERT_TRUE(applied);
+    ASSERT_EQ(c.start, result.baseTemperature);
+    ASSERT_EQ(c.baseline, receipt.lookAssistBaselineTemperature());
+    ASSERT_TRUE(receipt.temperature() >= 2000 && receipt.temperature() <= 10000);
+    ASSERT_TRUE(fixture.processing()->kelvin == static_cast<double>(receipt.temperature()));
 }
 
 std::vector<uint16_t> freshPlainFrame(MlvPipelineFixture &fixture)
@@ -4371,41 +4498,54 @@ std::vector<uint16_t> freshPlainFrame(MlvPipelineFixture &fixture)
 
 TEST(BatchRunnerCli, ACdngExportSolvesTheCameraBalanceLikeTheViewer)
 {
-    QTemporaryDir dir;
-    ASSERT_TRUE(dir.isValid());
-    const QString clip = fixtureCopyNamed(dir, QStringLiteral("camera")); /* a named copy; its bytes are replaced below */
-    const QString receipt = QDir(dir.path()).filePath(QStringLiteral("camera.marxml"));
-    ASSERT_TRUE(!clip.isEmpty() && writePlainClip(clip, -1, { 9, 4300 }));
-    ASSERT_TRUE(writePlainReceipt(receipt) && askForTheCameraBalance(receipt));
-    const QString viewer = viewerSolveLog(clip, receipt, 4300, QDir(dir.path()).filePath(QStringLiteral("viewer.log")));
-    const QString log = QDir(dir.path()).filePath(QStringLiteral("run.log"));
-    ASSERT_EQ(0, runLevelsAttemptWith(clip, QDir(dir.path()).filePath(QStringLiteral("out")), receipt, log, false, 1));
-    assertRouteSolvedLikeTheViewer("cdng", readText(log), viewer);
+    QString viewer;
+    const QString log = exportLogOf(false, { 9, 4300 }, 4300, PlainPicture::Pattern, &viewer);
+    assertRouteSolvedLikeTheViewer("cdng", log, viewer);
 }
 
 TEST(BatchRunnerCli, ARenderedExportSolvesTheCameraBalanceLikeTheViewer)
 {
-    QTemporaryDir dir;
-    ASSERT_TRUE(dir.isValid());
-    const QString clip = fixtureCopyNamed(dir, QStringLiteral("plain")); /* a named copy; its bytes are replaced below */
-    const QString receipt = QDir(dir.path()).filePath(QStringLiteral("plain.marxml"));
-    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
-    const QString log = QDir(dir.path()).filePath(QStringLiteral("run.log"));
-    ASSERT_TRUE(!clip.isEmpty() && QDir().mkpath(out));
-    ASSERT_TRUE(writePlainClip(clip, -1, { 3, 0 }) && writePlainReceipt(receipt) && askForTheCameraBalance(receipt));
-    const QString viewer = viewerSolveLog(clip, receipt, 3200, QDir(dir.path()).filePath(QStringLiteral("viewer.log")));
-    int exitCode = -1;
-    {
-        BatchCliScope scope(log);
-        EncoderStandInScope standIn;
-        useRenderedH264(QCoreApplication::applicationFilePath());
-        BatchContext::setReceiptPath(receipt);
-        exitCode = BatchRunner::run(clip, out);
-    }
-    const QString text = readText(log);
-    ASSERT_EQ(0, exitCode);
-    ASSERT_TRUE(text.contains(QStringLiteral("[BATCH] RENDER_LOOK applied=true ")));
-    assertRouteSolvedLikeTheViewer("rendered", text, viewer);
+    QString viewer;
+    const QString log = exportLogOf(true, { 3, 0 }, 3200, PlainPicture::Pattern, &viewer);
+    assertRouteSolvedLikeTheViewer("rendered", log, viewer);
+}
+
+TEST(BatchRunnerCli, ACdngExportStartsAtACameraKelvinAboveTheRange)
+{
+    assertRouteStartsAtTheRecordedKelvin(false, 12000, PlainPicture::NeutralPatch);
+}
+
+TEST(BatchRunnerCli, ARenderedExportStartsAtACameraKelvinAboveTheRange)
+{
+    assertRouteStartsAtTheRecordedKelvin(true, 12000, PlainPicture::NeutralPatch);
+}
+
+TEST(BatchRunnerCli, ACdngExportStartsAtACameraKelvinBelowTheRange)
+{
+    assertRouteStartsAtTheRecordedKelvin(false, 1200, PlainPicture::DimPatch);
+}
+
+TEST(BatchRunnerCli, ARenderedExportStartsAtACameraKelvinBelowTheRange)
+{
+    assertRouteStartsAtTheRecordedKelvin(true, 1200, PlainPicture::DimPatch);
+}
+
+/* The start value itself. The viewer's is the recorded Kelvin, without a limit. */
+TEST(BatchRunnerCli, AFirstSolveStartsAtTheRecordedKelvinOutsideTheRange)
+{
+    for( const int kelvin : { 12000, 10001, 1999, 1200 } ) assertSolveStart({ kelvin, -1, kNoSavedBaseline, kelvin, qBound(2000, kelvin, 10000) });
+}
+
+/* The unchanged cases: inside the range, a recorded -1 (the viewer's slider then stands at 2000), an explicit temperature, a saved
+ * baseline. */
+TEST(BatchRunnerCli, ASolveStartsInsideTheRangeInEveryOtherCase)
+{
+    const SolveStart cases[] = {
+        { 10000, -1, kNoSavedBaseline, 10000, 10000 }, { 2000, -1, kNoSavedBaseline, 2000, 2000 },
+        { -1, -1, kNoSavedBaseline, 2000, 2000 },      { 12000, 5000, kNoSavedBaseline, 5000, 5000 },
+        { 12000, 4700, -1, 10000, 10000 },             { 1200, 4700, -1, 2000, 2000 },
+        { 12000, -1, 5200, 5200, 5200 } };
+    for( const SolveStart &c : cases ) assertSolveStart(c);
 }
 
 /* The dark clip has no picture to verify a balance on, so the solve is given up. That ends on the balance the clip was shot at. */
