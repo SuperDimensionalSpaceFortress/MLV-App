@@ -1057,10 +1057,10 @@ class TestAdversaryR5(WatchCase):
     # A7: a cache row must be well formed in every field, and the state root must be one object
     def test_a7_a_malformed_cache_row_is_no_cache(self):
         binding = self.binding_for_current_settings()
-        ok_ask = {'id': '5000001', 'created': T0, 'updated': T0, 'kind': 'ask', 'ids': [], 'qh': [], 'qx': False, 'qr': False, 'bh': '0123456789abcdef'}
+        ok_ask = {'id': '5000001', 'created': T0, 'updated': T0, 'kind': 'ask', 'ids': [], 'qh': [], 'qx': False, 'qr': False, 'bh': '0123456789abcdef', 'ed': False, 'sig': 'ask|1'}
         variants = {
             'control-well-formed': [ok_ask],
-            'ids-null-element': [ok_ask, {'id': '5000003', 'created': T2, 'updated': T2, 'kind': 'answer', 'ids': [None], 'qh': [], 'qx': False, 'qr': False}],
+            'ids-null-element': [ok_ask, {'id': '5000003', 'created': T2, 'updated': T2, 'kind': 'answer', 'ids': [None], 'qh': [], 'qx': False, 'qr': False, 'lh': [], 'lx': False, 'ed': False, 'sig': 'answer|1'}],
             'qh-number-element': [{**ok_ask, 'qh': [5]}],
             'noncanonical-time': [{**ok_ask, 'created': '2026-12-12T01:00:00+00:00', 'updated': '2026-12-12T01:00:00+00:00'}],
             'reversed-times': [{**ok_ask, 'created': T1, 'updated': T0}],
@@ -1866,9 +1866,9 @@ class TestAdversaryR6Pass5(WatchCase):
 
     # A7: a cached row without qx or qr is no cache
     def test_r6p5_a7_a_cached_row_missing_a_flag_is_no_cache(self):
-        for k, field in enumerate(['qr', 'qx']):
+        for k, field in enumerate(['qr', 'qx', 'lh', 'lx', 'ed', 'sig']):
             with self.subTest(field=field):
-                pr = 626 + k
+                pr = 1626 + k
                 self.open_list((pr, f'product/CARD-T{pr}'))
                 self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, 'ACK: on it', created=T1)], etag='"e1"')
                 self.pulls(pr, [])
@@ -2287,8 +2287,10 @@ class TestAdversaryR7(WatchCase):
 
     # A8: a block that interrupts the quote's paragraph is not a lazy continuation: an authored marker after it is an answer
     def test_r7_a8_a_block_that_interrupts_the_quote_is_authored(self):
+        # (r16: a reply that quotes something closes only what it names, so each body names its ask in an authored line; without an authored marker it would be no answer at all)
         for k, body in enumerate([f'> Background\n# Resolution\n<!-- {MARKER} -->', f'> Background\n<!-- {MARKER} -->', f'> Background\n```\nlog\n```\n<!-- {MARKER} -->']):
             with self.subTest(body=body):
+                body += f'\n\nResolves comment {ID_A}.'
                 pr = 730 + k
                 self.open_list((pr, f'product/CARD-T{pr}'))
                 self.issues(pr, [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000003, OWNER, body, created=T2)])
@@ -2619,7 +2621,7 @@ foreach ($name in 'Get-DecodedToken', 'Test-ForeignToken', 'Remove-ForeignRefs',
 }
 $hasHost = [bool](Get-Command Set-RefHost -ErrorAction SilentlyContinue)
 foreach ($as in $ast.EndBlock.Statements) {
-    if ($as -is [Management.Automation.Language.AssignmentStatementAst] -and $as.Left.Extent.Text -in '$script:CommentIdRx', '$script:CanonWebPath', '$script:CanonApiPath') { . ([scriptblock]::Create($as.Extent.Text)) }
+    if ($as -is [Management.Automation.Language.AssignmentStatementAst] -and $as.Left.Extent.Text -in '$script:CommentIdRx', '$script:ProseIdRx', '$script:ProseRefRx', '$script:CanonWebPath', '$script:CanonApiPath') { . ([scriptblock]::Create($as.Extent.Text)) }
 }
 $res = [Collections.Generic.List[object]]::new()
 foreach ($c in (Get-Content -Raw -LiteralPath $InFile | ConvertFrom-Json)) {
@@ -2644,7 +2646,7 @@ def oracle_ref_cases(seed=1072, n=640):
 
     for _ in range(n):
         env = rng.choice(['github.com', 'github.example.test'])
-        kind = rng.choice(['web-pull-ic', 'web-issues-ic', 'web-pull-disc', 'api-issue', 'api-pull'])
+        kind = rng.choice(['web-pull-ic', 'web-issues-ic', 'web-pull-disc', 'web-odd', 'api-issue', 'api-pull'])
         hosts = ['github.com', 'www.github.com', 'api.github.com', 'GitHub.com', 'github.example.test', 'example.com']
         if env == 'github.com':
             url_host = part(['github.com', 'www.github.com', 'GitHub.com'] if kind.startswith('web') else ['api.github.com', 'API.GitHub.com'], hosts)
@@ -2658,7 +2660,10 @@ def oracle_ref_cases(seed=1072, n=640):
         trail = rng.choice(['', '', '.', ',', ')', ';'])
         wrap = rng.choice(['plain', 'md', 'angle', 'paren'])
         h = url_host.lower()
-        if kind.startswith('web'):
+        if kind == 'web-odd':
+            odd = rng.choice(['#notes/comments/{}', '#issues/comments/{}', '#pulls/comments/{}', '#comment={}', '#comment:{}', '?comment={}', '?x=1#comment={}', '#comment%20{}'])
+            path = f'/{repo}/pull/{num}' + odd.format(cid) + junk
+        elif kind.startswith('web'):
             page = 'issues' if kind == 'web-issues-ic' else 'pull'
             frag = f'discussion_r{cid}' if kind == 'web-pull-disc' else f'issuecomment-{cid}'
             path = f'/{repo}/{page}/{num}#{frag}{junk}'
@@ -2671,7 +2676,7 @@ def oracle_ref_cases(seed=1072, n=640):
             local = (h in ('github.com', 'www.github.com')) if kind.startswith('web') else (h == 'api.github.com')
         else:
             local = h == 'github.example.test'
-        ok = (scheme in ('https://', 'http://', '//', '') and local and repo.lower() == REPO.lower()
+        ok = (kind != 'web-odd' and scheme in ('https://', 'http://', '//', '') and local and repo.lower() == REPO.lower()
               and (num == pr or not kind.startswith('web')) and junk == '')
         want = [(('r' if kind in ('web-pull-disc', 'api-pull') else 'i') + f':{cid}')] if ok else ['c:0']
         cases.append({'body': f'ACK: alpha {ref}', 'pr': pr, 'host': env, 'want': want})
@@ -3086,13 +3091,47 @@ if name == os.environ['FAKE_WRITE_AT']:
         os.replace(new, state)
     else:
         state.unlink()
+if name == os.environ.get('FAKE_RESTORE_AT'):
+    pathlib.Path(os.environ['FAKE_STATE']).write_bytes(pathlib.Path(os.environ['FAKE_OLD']).read_bytes())
 sys.stdout.buffer.write((fx / f'{name}.resp.txt').read_bytes())
+'''
+
+
+# Every token line starts with a quote mark somewhere; the watcher may hash it as quoted exactly when the renderer has a <blockquote> open around it, and then without any mark.
+LINE_HASH_ORACLE_HARNESS = r'''
+param([string]$Watcher)
+$ErrorActionPreference = 'Stop'
+$tok = $null; $perr = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($Watcher, [ref]$tok, [ref]$perr)
+foreach ($a in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -in '$script:QuoteMarkRx', '$script:LineCap' }, $true)) { . ([scriptblock]::Create($a.Extent.Text)) }
+foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Get-QuoteFlags', 'Get-QuoteSpans', 'Get-BlockquoteFlags', 'Get-LineHashes' }, $true)) { . ([scriptblock]::Create($fn.Extent.Text)) }
+$token = 'ZZONE generated token line'
+$want1 = (Get-LineHashes "> $token" $true).h[0]
+$before = @(@(), @('a'), @('a', ''), @('```'), @('~~~'), @('```', 'x', '```'), @('<!--'), @('<div>'), @('- item'), @('- item', ''), @('- ```'), @('> ```'), @('> q'), @('> q', ''), @('# h'), @('    code'))
+$heads = @('', ' ', '  ', '    ', "`t", '- ', '1. ', '- - ', '> - ', '> 1. - ')
+$quotes = @('> ', '>', '>> ', '> > ')
+$after = @(@(), @('```'), @('', 'tail'))
+$bad = [Collections.Generic.List[string]]::new(); $points = 0; $quoted = 0; $code = 0
+foreach ($b in $before) { foreach ($h in $heads) { foreach ($q in $quotes) { foreach ($t in $after) {
+    $lines = [string[]](@($b) + "$h$q$token" + @($t))
+    $html = (ConvertFrom-Markdown -InputObject ($lines -join "`n")).Html
+    $at = $html.IndexOf('ZZONE'); if ($at -lt 0) { continue }
+    $pre = $html.Substring(0, $at)
+    $want = ([regex]::Matches($pre, '<blockquote').Count -gt [regex]::Matches($pre, '</blockquote>').Count)
+    # inside a fence or an indented block of the quote, a further mark is text of the code: the line is quoted, but its words are not the bare token
+    if ($want -and $pre.TrimEnd() -match '&gt;$') { continue }
+    $points++; if ($want) { $quoted++ } else { $code++ }
+    $got = @((Get-LineHashes ($lines -join "`n") $true).h) -contains $want1
+    if ($got -ne $want) { $bad.Add("want=$want " + ($lines -join '\n')) }
+} } } }
+"POINTS $points QUOTED $quoted CODE $code BAD $($bad.Count)"
+$bad | Select-Object -First 15
 '''
 
 
 class TestAdversaryR16(WatchCase):
     """Adversary pass on b14656933 (A2, A4, A7, A8): a quote of a line that is not the ask's alone closes nothing; an assert whose state was replaced while it read is no
-    clean result; the drain keeps its budget at fractions of a millisecond; a failed save leaves at most one temporary file."""
+    clean result; the drain keeps its budget at fractions of a millisecond; a failed save leaves at most one temporary file. The p14 rows are the pass on 8e923dd5."""
     woken = TestReplyTargeting.woken
     unhandled = TestReplyTargeting.unhandled
     both_modes = TestReplyTargeting.both_modes
@@ -3159,7 +3198,7 @@ class TestAdversaryR16(WatchCase):
         self.assertEqual(bad[:8], [], f'{len(bad)} of {len(cases)} generated replies disagree with the oracle')
 
     # A4: the state is read before the comments; a watcher save in between holds a deleted rival this assert would never know about
-    def race(self, pr, write_at, seen_by_watcher, start_state=True):
+    def race(self, pr, write_at, seen_by_watcher, start_state=True, restore_at=''):
         """Assert on A plus a bare ACK, while a watcher save that saw <seen_by_watcher> lands just before the answer named <write_at>. None = the state file goes away."""
         old, new, ack = self.tmp / 'old.json', self.tmp / 'new.json', comment(5000009, OWNER, 'ACK: on it', created=T3)
         ask = comment(ID_A, OWNER, ASK_A, created=T0)
@@ -3173,13 +3212,13 @@ class TestAdversaryR16(WatchCase):
                 self.watch()
                 os.replace(self.state, path)
         if start_state:
-            os.replace(old, self.state)
+            shutil.copyfile(old, self.state)
         live = self.tmp / 'live'
         live.mkdir(exist_ok=True)
         for name, body in (('open-prs', [{'number': pr, 'head': {'ref': f'product/CARD-T{pr}'}}]), ('issues', [ask, ack]), ('pulls', [])):
             (live / f'{name}.resp.txt').write_text(resp(body, etag=f'"live-{name}"'), encoding='utf-8', newline='')
         (self.tmp / 'api').write_text(FAKE_GH_API, encoding='utf-8')
-        env = {'FAKE_FX': str(live), 'FAKE_WRITE_AT': write_at, 'FAKE_STATE': str(self.state), 'FAKE_NEW': str(new)}
+        env = {'FAKE_FX': str(live), 'FAKE_WRITE_AT': write_at, 'FAKE_STATE': str(self.state), 'FAKE_NEW': str(new), 'FAKE_OLD': str(old), 'FAKE_RESTORE_AT': restore_at}
         return self.run_watch('-GhExe', sys.executable, '-AssertNoUnhandled', str(pr), extra_env=env)
 
     def test_r16_a4_a_state_saved_between_the_reads_of_an_assert_is_never_a_clean_result(self):
@@ -3191,6 +3230,94 @@ class TestAdversaryR16(WatchCase):
                 self.assertEqual(code, 20, out + err)
                 self.assertRegex(out, rf'(?m)^UNKNOWN pr={920 + k} reason=state-changed-during-assert ')
                 self.assertRegex(out.strip().splitlines()[-1], rf'^ASSERT pr={920 + k} unhandled=\d+ unknown=1$')
+
+    def test_r16_p14_a2_a_state_that_was_replaced_and_put_back_is_still_a_replaced_state(self):
+        both = [comment(ID_A, OWNER, ASK_A, created=T0), comment(ID_B, OWNER, ASK_B, created=T1), comment(5000009, OWNER, 'ACK: on it', created=T3)]
+        for k, (at, back) in enumerate([('open-prs', 'issues'), ('open-prs', 'pulls'), ('issues', 'pulls'), ('issues', 'issues')]):
+            with self.subTest(write_at=at, restore_at=back):
+                code, out, err = self.race(931 + k, at, both, restore_at=back)
+                self.assertEqual(code, 20, out + err)
+                self.assertRegex(out, r'(?m)^UNKNOWN pr=\d+ reason=state-changed-during-assert ')
+
+    def test_r16_p14_a2_a_pass_that_changes_nothing_leaves_the_state_file_alone(self):
+        # so an assert is not refused for every pass of an idle watcher
+        self.open_list((936, 'product/CARD-T936'))
+        self.issues(936, [comment(ID_A, OWNER, ASK_A, created=T0)], etag='"i1"')
+        self.pulls(936, [], etag='"p1"')
+        self.watch()
+        self.open_list((936, 'product/CARD-T936'), status='304 Not Modified', etag='"L1"')
+        self.issues(936, None, status='304 Not Modified', etag='"i1"')
+        self.pulls(936, None, status='304 Not Modified', etag='"p1"')
+        before = self.state.stat().st_mtime_ns, self.state.read_bytes()
+        code, out, err = self.watch()
+        self.assertRegex(out, r'(?m)^WATCH_DONE new=0 unknown=0 ', out + err)
+        self.assertEqual((self.state.stat().st_mtime_ns, self.state.read_bytes()), before)
+
+    # pass 14 A1: the temporary file and the lock have fixed names beside the state file, so no state file may carry such a name
+    def test_r16_p14_a1_a_state_file_named_like_a_temporary_or_lock_file_is_refused(self):
+        self.open_list((937, 'product/CARD-T937'))
+        self.issues(937, [])
+        self.pulls(937, [])
+        base = self.state
+        for suffix in ('.tmp', '.TMP', '.lock', '.tmp::$DATA'):
+            for mode in ([], ['-AssertNoUnhandled', '937']):
+                with self.subTest(suffix=suffix, mode=mode):
+                    self.state = Path(f'{base}{suffix}')
+                    code, out, err = self.watch(*mode)
+                    self.assertEqual(code, 2, out + err)
+                    self.assertRegex(out, r'(?m)^ERROR state-file-name-reserved ')
+
+    # pass 14 A4 / A5: a quoted line names an ask only when CommonMark renders it inside a blockquote, whatever list markers stand between the quote marks
+    def test_r16_p14_a4_a_line_that_only_looks_quoted_names_no_ask(self):
+        line, ask = self.LINE, f'{ASK_A}\n{self.LINE}'
+        cases = [f'```\n> {line}\n```', f'~~~\n> {line}\n~~~', f'    > {line}', f'<!--\n> {line}\n-->', f'- ```\n  > {line}\n  ```']
+        for k, body in enumerate(cases):
+            with self.subTest(body=body):
+                self.one_ask(941 + k, f'ACK: see example.\n\n{body}', ask=ask)
+                self.both_modes(941 + k, [ID_A])
+
+    def test_r16_p14_a5_a_real_quote_names_its_ask_through_lists_and_fences(self):
+        line, bullet = self.LINE, '- The bullet of the ask keeps its marker.'
+        ask = f'{ASK_A}\n\n{bullet}\n\n{line}'
+        for k, body in enumerate([f'> - > {line}', f'> 1. > - > {line}', f'> ```\n> {line}\n> ```', f'> {bullet}']):
+            with self.subTest(body=body):
+                self.one_ask(951 + k, f'ACK: completed.\n\n{body}', ask=ask)
+                self.both_modes(951 + k, [])
+
+    def test_r16_p14_oracle_a_quoted_line_is_hashed_exactly_when_it_renders_in_a_blockquote(self):
+        script = self.tmp / 'line-hash-oracle.ps1'
+        script.write_text(LINE_HASH_ORACLE_HARNESS, encoding='ascii', newline='\n')
+        r = subprocess.run([*PWSH, '-File', str(script), '-Watcher', str(WATCHER)], text=True, capture_output=True, timeout=540, cwd=str(self.tmp))
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+        m = re.search(r'POINTS (\d+) QUOTED (\d+) CODE (\d+) BAD (\d+)', r.stdout)
+        self.assertIsNotNone(m, r.stdout + r.stderr)
+        self.assertGreater(int(m.group(2)), 300)
+        self.assertGreater(int(m.group(3)), 300, 'the generator must build lines that only look quoted')
+        self.assertEqual(int(m.group(4)), 0, r.stdout)
+
+    # pass 14 A7: a row that lost its edit evidence is lost history on a full read too, not only no cache on a 304
+    def test_r16_p14_a7_a_reply_whose_edit_evidence_is_gone_never_closes(self):
+        for k, field in enumerate(['ed', 'sig']):
+            with self.subTest(field=field):
+                pr = 961 + k
+                ask = comment(ID_A, OWNER, ASK_A, created=T0)
+                self.open_list((pr, f'product/CARD-T{pr}'))
+                self.pulls(pr, [])
+                self.issues(pr, [ask, comment(5000009, OWNER, 'ACK: comment 7777777', created=T2)], etag='"e1"')
+                self.watch()
+                last = [ask, comment(5000009, OWNER, 'ACK: on it', created=T2)]
+                if field == 'ed':
+                    self.issues(pr, last, etag='"e2"')
+                    self.watch()
+                st = json.loads(self.state.read_text(encoding='utf-8'))
+                for row in st['prs'][str(pr)]['issues']['rows']:
+                    row.pop(field)
+                self.state.write_text(json.dumps(st), encoding='utf-8')
+                self.issues(pr, last, etag='"e3"')
+                code, out, err = self.watch()
+                self.assertRegex(out, rf'(?m)^UNKNOWN pr={pr} reason=history-unreadable endpoint=issues', out + err)
+                code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+                self.assertEqual(self.unhandled(out), [str(ID_A)], out + err)
 
     def test_r16_a4_an_assert_whose_state_stays_the_same_is_clean(self):
         both = [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000009, OWNER, 'ACK: on it', created=T3)]
@@ -3209,7 +3336,8 @@ class TestAdversaryR16(WatchCase):
         self.addCleanup(holder.stdout.close)
         self.addCleanup(holder.kill)
         self.assertEqual(holder.stdout.readline().strip(), 'held')
-        for _ in range(3):
+        for k in range(3):
+            self.issues(940, [comment(ID_A, OWNER, ASK_A, created=T0)], etag=f'"new-{k}"')
             code, out, err = self.watch()
             self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=state-write-failed', out + err)
         temps = lambda: [p.name for p in self.state.parent.iterdir() if '.tmp' in p.name]
