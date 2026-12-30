@@ -133,15 +133,15 @@ TEST(DualIsoDetect, EachLimitIsPinnedOnBothSides)
     ASSERT_ANSWER( YES, ask( rows( { 34, 34, 2, 2 } ) ) );
     ASSERT_ANSWER( UNKNOWN, ask( rows( { 30, 30, 2, 2 } ) ) );
     // difference at least 16: with the signal floor at 32 and the ratio at 1.5 it decides only for bright rows from 32 to 48.
-    ASSERT_EQ( 1, llrpDualIsoPairState( 47.0, 31.0, 0.0 ) );   // ratio 1.516, difference 16
-    ASSERT_EQ( 0, llrpDualIsoPairState( 46.0, 30.5, 0.0 ) );   // ratio 1.508, difference 15.5
+    ASSERT_EQ( 1, llrpDualIsoPairState( 47.0, 31.0, 1.0, 0.0 ) );   // ratio 1.516, difference 16
+    ASSERT_EQ( 0, llrpDualIsoPairState( 46.0, 30.5, 1.0, 0.0 ) );   // ratio 1.508, difference 15.5
     // the ratio, the signs and the two "does not count" cases
-    ASSERT_EQ( 1, llrpDualIsoPairState( 48.0, 32.0, 0.0 ) );
-    ASSERT_EQ( 0, llrpDualIsoPairState( 47.0, 32.0, 0.0 ) );
-    ASSERT_EQ( -1, llrpDualIsoPairState( 32.0, 48.0, 0.0 ) );
-    ASSERT_EQ( 2, llrpDualIsoPairState( 31.0, -5.0, 0.0 ) );
-    ASSERT_EQ( 2, llrpDualIsoPairState( 9000.0, 9000.0, 0.25 ) );
-    ASSERT_EQ( 0, llrpDualIsoPairState( 9000.0, 9000.0, 0.24 ) );
+    ASSERT_EQ( 1, llrpDualIsoPairState( 48.0, 32.0, 1.0, 0.0 ) );
+    ASSERT_EQ( 0, llrpDualIsoPairState( 47.0, 32.0, 1.0, 0.0 ) );
+    ASSERT_EQ( -1, llrpDualIsoPairState( 32.0, 48.0, 1.0, 0.0 ) );
+    ASSERT_EQ( 2, llrpDualIsoPairState( 31.0, -5.0, 1.0, 0.0 ) );
+    ASSERT_EQ( 2, llrpDualIsoPairState( 9000.0, 9000.0, 1.0, 0.25 ) );
+    ASSERT_EQ( 0, llrpDualIsoPairState( 9000.0, 9000.0, 1.0, 0.24 ) );
 
     // The share of flat tiles, over the 39 tile rows of the central area of a 260-line frame: the margin is 260 * 20 / 100 = 52, a
     // multiple of 4, so the first row is 52; the lower border starts at 260 - 52 = 208; ( 208 - 52 ) / 4 = 39. Flat above a line.
@@ -172,6 +172,51 @@ TEST(DualIsoDetect, EachLimitIsPinnedOnBothSides)
     // The 32 for a YES, in a small frame that is all pattern: 55 lines have the rows 12 to 43 (8 tile rows), 54 lines 12 to 39 (7).
     ASSERT_ANSWER( YES, ask( dual, 256, 55 ) );
     ASSERT_ANSWER( UNKNOWN, ask( dual, 256, 54 ) );
+}
+
+/* A pair that just meets a limit counts, whatever the levels are. The detector once divided the sum of a row before it took black away,
+ * and the rounded mean of a pair at exactly 1.5 fell below 1.5: every tile was flat and the clip was ordinary for good. */
+TEST(DualIsoDetect, ALimitIsNotLostToADivision)
+{
+    // The adversary's two frames. 320 columns: four bands of 48 from column 64, and any 48 columns hold one whole period. The sums above
+    // black are 4614 and 3076, a ratio of exactly 1.5, and then 1538 and 770, a difference of exactly 16 for each of 48 columns.
+    ASSERT_ANSWER( YES, ask( []( int x, int y ) { return ( y & 3 ) < 2 ? ( x % 48 < 6 ? 97.0 : 96.0 ) : ( x % 48 < 4 ? 65.0 : 64.0 ); }, 320, 256 ) );
+    const std::vector<uint16_t> difference = frame( 320, 256, []( int x, int y )
+        { return 2020 - kBlack + ( ( y & 3 ) < 2 ? 32.0 : 16.0 ) + ( x % 48 < 2 ? 1.0 : 0.0 ); } );
+    ASSERT_ANSWER( YES, llrpDetectDualIsoRows( difference.data(), 320, 256, 14, 2020, kWhite ) );
+
+    // Against an exact oracle in whole numbers: 900 frames with the sum of a bright row at one of the three limits or up to 2 off it. 160
+    // columns: four bands of 24 from column 32.
+    std::mt19937 rng( 31u );
+    const auto pick = [&rng]( int from, int to ) { return std::uniform_int_distribution<int>( from, to )( rng ); };
+    int onALimit = 0;
+    int yes = 0;
+    int no = 0;
+    int unknown = 0;
+    for( int i = 0; i < 900; ++i )
+    {
+        const int black = pick( 1800, 2300 );
+        const int off = pick( -2, 2 );
+        const int lo = i % 3 == 0 ? pick( 24 * 70, 24 * 400 ) : i % 3 == 1 ? pick( 24 * 17, 24 * 31 ) : pick( 0, 24 * 8 );
+        const int hi = ( i % 3 == 0 ? 3 * lo / 2 : i % 3 == 1 ? lo + 24 * 16 : 24 * 32 ) + off;
+        const std::vector<uint16_t> px = frame( 160, 128, [black, lo, hi]( int x, int y ) -> double
+        {
+            const int sum = ( y & 3 ) < 2 ? hi : lo;
+            return black - kBlack + sum / 24 + ( x % 24 < sum % 24 ? 1 : 0 );
+        } );
+        const bool lit = hi >= 24 * 32;
+        const bool steps = hi - lo >= 24 * 16 && 2 * hi >= 3 * lo;
+        const llrpDualIsoPixelAnswer_t want = !lit ? LLRP_DISO_PIXELS_UNKNOWN : steps ? LLRP_DISO_PIXELS_YES : LLRP_DISO_PIXELS_NO;
+        const llrpDualIsoPixelAnswer_t got = llrpDetectDualIsoRows( px.data(), 160, 128, 14, black, kWhite );
+        if( got != want ) std::printf( "    black %d sums %d and %d: %s, want %s\n", black, hi, lo, name( got ), name( want ) );
+        ASSERT_TRUE( got == want );
+        onALimit += hi == 24 * 32 || ( lit && ( hi - lo == 24 * 16 || 2 * hi == 3 * lo ) );
+        yes += want == LLRP_DISO_PIXELS_YES;
+        no += want == LLRP_DISO_PIXELS_NO;
+        unknown += want == LLRP_DISO_PIXELS_UNKNOWN;
+    }
+    std::printf( "    exact limits: %d on a limit, %d yes, %d no, %d unknown\n", onALimit, yes, no, unknown );
+    ASSERT_TRUE( onALimit > 50 && yes > 50 && no > 50 && unknown > 50 );
 }
 
 /* On a dark surface one bright column of 60 lifts the mean of a band's row over the ratio. A tile speaks for its band only when most of
@@ -787,10 +832,10 @@ TEST(DualIsoPixelDecision, TheBudgetHoldsForEveryReadTime)
 TEST(DualIsoPixelDecision, ADecisionNeverReportsATimeOverTheBudget)
 {
     using dualisopixels::Decision;
-    // the readings of a two-frame clip: start, before each read, after the last. A further one would say 2000.
+    // the readings of a two-frame clip: start, before and after each read, and at the end. A further one would say 2000.
     FakeClip two;
     two.letters = "yy";
-    const std::vector<double> readings = { 0.0, 0.0, 1000.0, 1999.0, 2000.0 };
+    const std::vector<double> readings = { 0.0, 0.0, 500.0, 1000.0, 1500.0, 1999.0, 2000.0 };
     size_t at = 0;
     const dualisopixels::Result last = dualisopixels::checkFrames(
         two.input(), two.reader(), [&]() { return readings[std::min( at++, readings.size() - 1 )]; } );
@@ -831,6 +876,48 @@ TEST(DualIsoPixelDecision, ADecisionNeverReportsATimeOverTheBudget)
         ASSERT_TRUE( r.decision == Decision::Incomplete );
         ASSERT_TRUE( r.reason == QLatin1String( readMs < 2000 ? "read" : "budget" ) );
     }
+}
+
+/* TIMING-BOUND-SWEEP: a frame that comes after the budget is not looked at. For every read time from 0 to 2400 ms in steps of 25, and
+ * for a first reading that comes 0 or 10 ms before the first read: the answers are those of the frames that came before 2000 ms. The
+ * scan of a big frame takes tens of milliseconds, and it once ran for a frame that came at 2100 ms, only to be thrown away. */
+TEST(DualIsoPixelDecision, NoFrameIsLookedAtAfterTheBudget)
+{
+    int points = 0;
+    int lateFrames = 0;
+    for( const double lead : { 0.0, 10.0 } )
+        for( int readMs = 0; readMs <= 2400; readMs += 25 )
+        {
+            FakeClip clip;
+            clip.letters = "yyyyy";
+            clip.readMs = readMs;
+            bool started = false;
+            const dualisopixels::Result r = dualisopixels::checkFrames( clip.input(), clip.reader(), [&clip, &started, lead]()
+            {
+                const double t = clip.now;
+                if( !started ) clip.now += lead;
+                started = true;
+                return t;
+            } );
+            int reads = 0;
+            int inTime = 0;
+            for( double t = lead; reads < 5 && t < 2000.0; )
+            {
+                ++reads;
+                t += readMs;
+                inTime += t < 2000.0;
+            }
+            const int looked = static_cast<int>( r.answers.size() );
+            if( looked != inTime || clip.reads != reads )
+                std::printf( "    read %d ms, lead %.0f: %d read, %d looked at, want %d and %d\n", readMs, lead, clip.reads, looked, reads, inTime );
+            ASSERT_EQ( reads, clip.reads );
+            ASSERT_EQ( inTime, looked );
+            ++points;
+            lateFrames += reads - inTime;
+        }
+    std::printf( "    late frames: %d points, %d frames came too late\n", points, lateFrames );
+    ASSERT_EQ( 194, points );
+    ASSERT_TRUE( lateFrames > 0 );
 }
 
 namespace
@@ -1235,6 +1322,10 @@ TEST(DualIsoPixelDecision, OnOverAFindKeepsTheFind)
     // receipt, once made it Decided, and the next open switched Dual ISO off. Off made it Decided until r11: after Off and On batch took
     // the pattern of the shown frame for the user's and merged every frame with it. The mode itself says Off.
     for( int check = 0; check <= 2; ++check ) ASSERT_EQ( check == 2 ? 2 : 1, dualisopixels::checkAfterUserChoice( check ) );
+    // Pasted: the target's own find stays, also under an Off from an ordinary clip, which once made it Decided. A pasted find stays one.
+    for( int target = 0; target <= 2; ++target )
+        for( int source = 0; source <= 2; ++source )
+            ASSERT_EQ( target == 2 || source == 2 ? 2 : 1, dualisopixels::checkAfterPaste( target, source ) );
 
     ReceiptSettings receipt;
     FakeClip clip;
@@ -1372,10 +1463,11 @@ TEST(DualIsoPixelGuiWiring, OpeningAClipAsksItBeforeTheModeIsResolved)
     const qsizetype pixels = body.indexOf( QStringLiteral( "resolveDualIsoPixelsForReceipt( receipt );" ) );
     const qsizetype forced = body.indexOf( QStringLiteral( "if( receipt->dualIsoForced() == -1 )" ) );
     ASSERT_TRUE( sanitizer >= 0 && sanitizer < levels && levels < pixels && pixels < forced );
-    // a found clip keeps mode 1; every other forced clip starts as off, as before
+    // a found clip in the forced mode keeps mode 1; every other clip without a header starts as off, as before. Batch asks for the forced
+    // mode too, so a receipt that says found but not forced is off in both.
     ASSERT_TRUE( body.contains( QStringLiteral(
-        "else if( requestedDualIsoMode != 2 && !( requestedDualIsoMode == 1 && receipt->dualIsoPixelCheck() == dualisopixels::Found ) ) "
-        "{ receipt->setDualIso( 0 ); }" ) ) );
+        "else if( requestedDualIsoMode != 2 && !( requestedDualIsoMode == 1 && receipt->dualIsoForced() == DISO_FORCED "
+        "&& receipt->dualIsoPixelCheck() == dualisopixels::Found ) ) { receipt->setDualIso( 0 ); }" ) ) );
 }
 
 TEST(DualIsoPixelGuiWiring, EveryCallerSanitizesThenValidatesTheLevelsThenAsks)
@@ -1471,9 +1563,11 @@ TEST(DualIsoPixelGuiWiring, TheFieldFollowsTheReceipt)
         { "void MainWindow::readXmlElementsFromFile(", "dualisopixels::readReceiptXmlElement( Rxml, receipt )" },
         { "void MainWindow::writeXmlElementsToFile(", "dualisopixels::writeReceiptXml( xmlWriter, receipt );" },
         { "void MainWindow::resetSliders( void )", "sliders->setDualIsoPixelCheck( dualisopixels::Decided );" },
+        // A copy fills the clipboard through this function too: what the clipboard held is not the find of a clip.
         { "void MainWindow::replaceReceipt(",
-          "if( paste && cdui->checkBoxDualIso->isChecked() ) receiptTarget->setDualIsoPixelCheck( "
-          "dualisopixels::checkAfterUserChoice( receiptSource->dualIsoPixelCheck() ) );" },
+          "if( paste && cdui->checkBoxDualIso->isChecked() ) receiptTarget->setDualIsoPixelCheck( dualisopixels::checkAfterPaste( "
+          "receiptTarget == m_pReceiptClipboard ? int( dualisopixels::NotAsked ) : receiptTarget->dualIsoPixelCheck(), "
+          "receiptSource->dualIsoPixelCheck() ) );" },
         // Every save fills the receipt from the controls here. The shared capture itself must not do it: the private look compares its
         // receipt with the sliders.
         { "void MainWindow::setReceipt( ReceiptSettings *receipt )",
