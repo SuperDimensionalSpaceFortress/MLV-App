@@ -2961,7 +2961,8 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
 
     def test_the_temp_root_guard_knows_every_event_word_these_checks_spell(self) -> None:
         # the guard names its words, so a check added for a new event must add it: every such word in this file is guarded, or listed here as no log event
-        not_events = {"BATCH_RESULTS", "CHAIN_ARGS_PS", "CLAIM_FIFO_DV_DIR", "CLAIM_PATH", "TICKET_READ_LIMIT_SEC"}
+        not_events = {"BATCH_RESULTS", "CHAIN_ARGS_PS", "CLAIM_FIFO_DV_DIR", "CLAIM_PATH", "TICKET_READ_LIMIT_SEC",
+                      "BATCH_RESULT", "CHAIN_RESULT"}   # the two result lines, matched only at a line's start, so a path line never reads as one
         spelled = set(re.findall(r"(?:TICKET|CLAIM|BATCH|CHAIN|GATE)_[A-Z][A-Z_]*", Path(__file__).read_text(encoding="utf-8")))
         self.assertEqual(sorted(w for w in spelled - not_events if not any(e in w for e in EVENT_WORDS)), [])
         for word in EVENT_WORDS:
