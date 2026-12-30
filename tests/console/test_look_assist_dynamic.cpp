@@ -1397,7 +1397,12 @@ TEST(LookAssistDynamic, TheWindowKeepsThePendingCurveOnItsReceipt)
         QStringLiteral("if( m_lookAssistResumeSuppressDepth == 0 ) resumeOwedLookCurve(); return;")));
     ASSERT_TRUE(inOrder(body("void MainWindow::resumeOwedLookCurve(", "GpuPreviewProcessingConfig MainWindow::"), {
         "if( !inputs || !receiptOwnedByLoadedClip( \"look-assist-owed-curve\" ) ) return;",
+        // The worker can still fail. It is then started once more, for this request (adversary A2 on ea16a3e6).
+        "if( m_dynamicLookAssistSampler.isSamplingInFlight() ) { m_owedLookCurveWanted = m_dynamicLookAssistSampler.generation(); return; }",
         "startDynamicLookAssistSamplingForReceipt( ACTIVE_RECEIPT, inputs->anchor.frameIndex, inputs->wbBounds );"}));
+    ASSERT_EQ(1, src.count(QStringLiteral("m_failedAutomatedLookGeneration = result.generation; clearDynamicPendingTrim(); "
+                                          "resumeIfWaiting( result.receiptIdentity ); "
+                                          "if( m_owedLookCurveWanted == result.generation ) resumeOwedLookCurve(); } return; }")));
     // The record of the landing explains the keys, also after a stop at the end of a slider.
     ASSERT_EQ(1, src.count(QStringLiteral("const QString trimStops = owedTrim.stops().isEmpty() ? QString() "
                                           ": QStringLiteral(\" trim_ranges=\") + owedTrim.stops();")));
@@ -1411,7 +1416,13 @@ TEST(LookAssistDynamic, TheWindowKeepsThePendingCurveOnItsReceipt)
     ASSERT_TRUE(inOrder(body("void MainWindow::exportHandler( void )", "//Fill label in StatusDialog"), {
         "job->isExportSnapshot() && job->pendingLookCurve().inputs",
         "DynamicLookAssistSampler::finishPendingCurve( *job, m_pMlvObject, job->fileName() );",
-        "setSliders( m_exportQueue.first(), false );"}));
+        "if( !sampled ) lostCurve = job->pendingLookCurve().inputs;",
+        "setSliders( m_exportQueue.first(), false );",
+        // Without that curve the export measures one on its open clip, around the grade that the sliders have now, before the first
+        // frame (adversary A1 on ea16a3e6).
+        "if( lostCurve ) { m_lastLookAssistWbBounds = lostCurve->wbBounds; m_exportQueue.first()->setExportSnapshot( false ); }",
+        "&& !m_exportQueue.first()->isExportSnapshot()",
+        "ReceiptApplier::sampleDynamicLookAssistCurve( m_pMlvObject,"}));
 }
 
 TEST(LookAssistDynamic, R7SafetyFallbackToggleResetKeyframesAndBatchNoLookAssistParity)

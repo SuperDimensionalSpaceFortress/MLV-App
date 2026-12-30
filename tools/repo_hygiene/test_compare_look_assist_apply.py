@@ -1543,6 +1543,20 @@ class DynamicCompletionTests(unittest.TestCase):
                 bad = self._keyed(trim_ranges=ranges)
                 self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
 
+        # Adversary A3 on ea16a3e6: a key where the slider was at the launch is never stopped, so it ends where the slider ends.
+        for exposure, passes in ((100, True), (99, False), (101, True)):    # 101: from 100 to 399 and back
+            with self.subTest(exposure=exposure):
+                trace = self._keyed(100, **{**stopped, "keys": f"0:{min(100, exposure)}:6000:0;90:{exposure}:5900:0",
+                                            "trim_ranges": f"-400:{exposure};2000:10000;-100:100"})
+                self.assertEqual(passes, not compare.run(trace, trace, require_dynamic=True)["failures"])
+        for ranges in ("101:400;2000:10000;-100:100", "-400:100;6001:10000;-100:100", "-400:100;2000:10000;-100:-1"):
+            with self.subTest(ranges=ranges):
+                ends = [[int(end) for end in pair.split(":")] for pair in ranges.split(";")]
+                keys = [[min(high, max(low, value)) for value, (low, high) in zip(key, ends)] for key in ((100, 6000, 0), (200, 5900, 0))]
+                trace = self._keyed(100, **{**stopped, "trim_ranges": ranges, "keys": ";".join(
+                    ":".join(map(str, [frame] + key)) for frame, key in zip((0, 90), keys))})
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+
         # Any history of slider positions, against a curve that takes the steps one by one.
         numbers = random.Random(6499904)
         limits = ((-400, 400), (2000, 10000), (-100, 100))
