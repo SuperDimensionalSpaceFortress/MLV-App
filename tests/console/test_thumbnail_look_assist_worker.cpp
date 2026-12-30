@@ -128,10 +128,12 @@ namespace
 {
 using look_assist_lifecycle::keepThumbnailResult;
 
+enum { PlainPreview = 0, EmptyIcon = -1, OldBuffer = -2 };
+
 struct IconClip
 {
     ReceiptSettings receipt;
-    int icon = 0;   // the job whose result was painted last, 0 = none
+    int icon = PlainPreview;   // else the job whose result was painted last, or one of the two wrong pictures above
 };
 
 // The part of the window that a result meets: the clips by key, and the decision before anything is written.
@@ -141,6 +143,7 @@ struct IconSession
     look_assist_lifecycle::GradedThumbnailClips graded;
     Pool *keeper = nullptr;   // where a result waits for the switch; the rows without one only ask what is painted
     QString defaultFlavor = QStringLiteral("classic");
+    bool pixmapFails = false;   // the memory for the picture of an icon is not there
     int delivered = 0, found = 0, painted = 0;
     std::function<void()> onDelivered;
 
@@ -162,6 +165,12 @@ struct IconSession
                 graded.dropped(result.clipPtrKey);
                 if (keeper && look_assist_lifecycle::thumbnailWaitsForSwitch(result.gradedReceipt, clip->receipt))
                     keeper->keepForSwitch(result);
+                continue;
+            }
+            if (pixmapFails)
+            {
+                clip->icon = EmptyIcon;
+                graded.notRendered(result.clipPtrKey);
                 continue;
             }
             ++painted;
@@ -235,6 +244,7 @@ struct KeptSession
     QObject receiver;
     IconSession session;
     Pool pool;
+    int queued = 0;
 
     KeptSession()
     {
@@ -242,6 +252,14 @@ struct KeptSession
         pool.setCallback(&receiver, [this](const Pool::Result &result) { session.deliver(result); });
     }
     IconClip &clip() { return *session.clips.back(); }
+    void queue() { pool.enqueue(iconJob(clip(), ++queued)); }
+    // A grade lands on the open clip, and the render of its icon reports failure. The buffer still holds an earlier picture.
+    void landWithFailedRender()
+    {
+        clip().receipt.setLookAssistGradeLanded(true);
+        clip().icon = OldBuffer;
+        session.graded.notRendered(reinterpret_cast<quintptr>(&clip()));
+    }
     // Look Assist goes off, and the result of the job that was made before arrives.
     void deliverWhileOff(const Pool::Job &task)
     {
@@ -702,6 +720,74 @@ TEST(ThumbnailStaleResult, FailedOrEmptyResultIsNeverKept)
     ASSERT_EQ(0, kept.pool.keptCount());
     kept.switchOn();
     ASSERT_EQ(0, kept.clip().icon);
+}
+
+// A Classic job is running for the open clip. Classic lands there and the render of its icon fails. Another clip is opened, and Look
+// Assist Off and then the original settings are pasted back, all before a job delivers. The failed render must write nothing, and
+// the clip must get the graded picture that it asks for.
+TEST(ThumbnailStaleResult, FailedLandingRenderWritesNoIconAndTheClipGetsAGoodOne)
+{
+    QSemaphore entered, release;
+    KeptSession kept;
+    kept.pool.runJob = [&](const Pool::Job &task, const std::function<bool()> &)
+    {
+        entered.release();
+        release.tryAcquire(1, 10000);
+        return iconResult(task);
+    };
+    IconClip &clip = kept.clip();
+    clip.receipt.setLookAssistFlavor(QStringLiteral("classic"));
+    export_receipt::LookAssistPasteMask rawCorrection;
+    rawCorrection.rawCorrectEnable = true;
+    ReceiptSettings original = clip.receipt, off;
+    off.setLookAssistEnabled(false);
+
+    kept.queue();
+    const bool started = entered.tryAcquire(1, 5000);
+    kept.landWithFailedRender();
+    const int iconAfterTheFailure = clip.icon;
+    pasteLook(clip.receipt, off, rawCorrection);
+    kept.session.showKept();
+    pasteLook(clip.receipt, original, rawCorrection);
+    kept.session.showKept();
+    release.release(2);
+    const bool arrived = kept.session.waitForDelivered(kept.queued);
+    kept.pool.shutdown();
+    ASSERT_TRUE(started && arrived);
+    ASSERT_EQ(int(PlainPreview), iconAfterTheFailure);
+    ASSERT_EQ(2, clip.icon);   // of the job that was queued behind the failure; the older one is out of date
+    ASSERT_TRUE(kept.session.counts(clip));
+}
+
+// Look Assist Off is pasted onto an inactive clip and its Classic job delivers. The original settings are pasted back, and just then
+// the picture of the icon cannot be made. The preview that is there stays, and the next look shows the kept result.
+TEST(ThumbnailStaleResult, FailedPixmapKeepsThePreviewAndTheKeptResult)
+{
+    KeptSession kept;
+    IconClip &clip = kept.clip();
+    clip.receipt.setLookAssistFlavor(QStringLiteral("classic"));
+    export_receipt::LookAssistPasteMask rawCorrection;
+    rawCorrection.rawCorrectEnable = true;
+    ReceiptSettings original = clip.receipt, off;
+    off.setLookAssistEnabled(false);
+
+    const Pool::Job job = iconJob(clip, 1);
+    pasteLook(clip.receipt, off, rawCorrection);
+    kept.session.showKept();
+    kept.session.deliver(iconResult(job));
+    ASSERT_EQ(1, kept.pool.keptCount());
+    kept.session.pixmapFails = true;
+    pasteLook(clip.receipt, original, rawCorrection);
+    kept.session.showKept();
+    ASSERT_EQ(int(PlainPreview), clip.icon);
+    ASSERT_FALSE(kept.session.counts(clip));
+    ASSERT_EQ(1, kept.pool.keptCount());
+
+    kept.session.pixmapFails = false;
+    kept.session.showKept();
+    ASSERT_EQ(1, clip.icon);
+    ASSERT_TRUE(kept.session.counts(clip));
+    ASSERT_EQ(0, kept.pool.keptCount());
 }
 
 // The window cannot be built headless, so the other rows read source text. Each one catches a change of the text it quotes,
