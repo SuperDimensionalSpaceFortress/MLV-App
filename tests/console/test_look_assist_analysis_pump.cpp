@@ -976,7 +976,7 @@ TEST(LookAssistAnalysisPumpWiring, TheQueuedDeliveriesToMainWindowAreTheOnesInTh
     // The worker's deadline cleanup is a third delivery. It must be held too,
     // and must never clear a different generation or receipt after the hold.
     ASSERT_EQ( 3, static_cast<int>( source.count( QStringLiteral( "QMetaObject::invokeMethod( this," ) ) ) );
-    const int expiry = source.indexOf( QStringLiteral( "QMetaObject::invokeMethod( this, [this, dispatchGeneration, receipt]()" ) );
+    const int expiry = source.indexOf( QStringLiteral( "QMetaObject::invokeMethod( this, [this, dispatchGeneration, receipt, threw]()" ) );
     ASSERT_TRUE( expiry >= 0 );
     const int end = source.indexOf( QStringLiteral( "}, Qt::QueuedConnection );" ), expiry );
     ASSERT_TRUE( end > expiry );
