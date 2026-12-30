@@ -289,6 +289,7 @@
   "LookAssistSamplerProcess.CancellingStopsTheChildAndDoesNotFallBack": 3800,
   "LookAssistSamplerProcess.ChildCurveEqualsTheInProcessCurve": 39250,
   "LookAssistSamplerProcess.ChildNeverWritesPlayerCaptureOrTimingOutputs": 21000,
+  "LookAssistSamplerProcess.ChildOutcomeRequiresVerifiedMeasurementCounts": 57300,
   "LookAssistSamplerProcess.DecoderOutputDoesNotReachTheReply": 3500,
   "LookAssistSamplerProcess.EachFailedChildFallsBackExactlyOnce": 31700,
   "LookAssistSamplerProcess.EveryWorkerCountGivesTheSameCurve": 39250,
