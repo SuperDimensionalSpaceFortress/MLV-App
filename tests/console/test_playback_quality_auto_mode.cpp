@@ -1082,7 +1082,8 @@ TEST(PlaybackQualityCpuAutoScaleRecovery, AnOldCadenceLeavesTheWindow)
         CpuScaleRun run( 8 );
         run.feed( CpuSample{ 5.0, 60.0 }, 4 + late );
         ASSERT_EQ( 8, run.scale );
-        ASSERT_EQ( std::max( 24 - late, 15 ), run.samplesUntil( 4, CpuSample{ 5.0, unknown }, 200 ) );
+        const int wanted = std::max( 24 - late, 15 ); /* ASSERT_EQ keeps a reference */
+        ASSERT_EQ( wanted, run.samplesUntil( 4, CpuSample{ 5.0, unknown }, 200 ) );
     }
 }
 
