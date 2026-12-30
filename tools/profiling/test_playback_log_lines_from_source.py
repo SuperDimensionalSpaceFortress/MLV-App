@@ -82,7 +82,7 @@ def run(rows=9, pipeline="cpu", observations=None, unpaced=True, handed=None, fa
     """A whole measured session, in the order finishPlaybackSmokeTelemetry() and the swap summary write it. Frame i is counted
     at 100 + 41 i ms on the Play clock and handed over then too, or on the texture route half a millisecond earlier, when its swap
     returned, so the last one is not in the microsecond of the stop. handed holds other hand-over times in microseconds. failed holds
-    the rows whose render failed."""
+    the rows whose render failed. The slider stands one past the frame that is counted, as the app advances it before it counts."""
     handed = handed or [(99_500 if pipeline == handoffs.PIPELINES[4] else 100_000) + 41_000 * i for i in range(rows)]
     tag = {p: 0 for p in handoffs.PIPELINES}
     tag[pipeline] = rows
@@ -103,7 +103,7 @@ def run(rows=9, pipeline="cpu", observations=None, unpaced=True, handed=None, fa
     out += [smoke("pace_summary", first_present_ms="13.000", paced_elapsed_ms=f"{span}.000", pace_fps="23.976",
                   timeline_fps_after_first_present=fps, presented_fps_after_first_present=fps, first_present_catchup_frames=1),
             smoke("gpu_summary", **{p + "_frames": n for p, n in tag.items()}),
-            smoke_joined("slip_summary", startup_catchup_after_first=0)]
+            smoke_joined("slip_summary", startup_catchup_after_first=0, timeline_delta_at_first_present=1)]
     columns = re.search(r'columns\(\)\s*\{\s*return "([^"]+)"', source("PlaybackFrameHandoff.h"))[1]
     out.append(smoke("handoffs", seen=rows, rows=rows, cols=columns, start_qpc_ms="87.000", stop_qpc_ms=f"{100 + span}.000", closed_qpc_ms=f"{100 + span}.000", closed_cut_in=1))
     texture = pipeline == handoffs.PIPELINES[4]
@@ -114,7 +114,7 @@ def run(rows=9, pipeline="cpu", observations=None, unpaced=True, handed=None, fa
     if unpaced:
         header = joined(re.search(r'\*header\(\)\s*\{\s*return ((?:"[^"]*"\s*)+);', source("PlaybackPresentTrace.h"))[1])
         out.append(smoke("present_trace_header", rows=rows, cols=header))
-        out += [smoke("present_trace", row=f"{i},{i},{i},{13 + 41 * i}.000" + ",0" * (header.count(",") - 3)) for i in range(rows)]
+        out += [smoke("present_trace", row=f"{i},{i},{i + 1},{13 + 41 * i}.000" + ",0" * (header.count(",") - 3)) for i in range(rows)]
     if texture:
         out.append(smoke("swap_ring", seen=rows, rows=rows))
         # The app takes one time at the return of a swap and writes it in the row and here.
@@ -138,6 +138,17 @@ def audit(lines, **options):
     base = dict(sha256=hashlib.sha256(raw).hexdigest(), nonce=NONCE, width=1808, height=2268, pipeline="cpu",
                 engine_mode=1, pace="unpaced", presenter="none")
     return handoffs.audit(raw, **{**base, **options})
+
+
+def unexplained(result):
+    """The rates of the presentation window that are null in this report without a reason, and a reason without such a null."""
+    app = result["presentation_window"]
+    wrong = []
+    if (app["timeline_fps_after_first_present"] is None) != bool(app.get("unknown_timeline_travel")):
+        wrong.append("timeline_fps_after_first_present")
+    if (app["presented_fps_after_first_present"] is None) != bool(app.get("unknown_handoff_times") or result.get("unknown_render_status")):
+        wrong.append("presented_fps_after_first_present")
+    return wrong
 
 
 class HandoffLinesOfTheCurrentSource(unittest.TestCase):
@@ -352,7 +363,7 @@ class HandoffLinesOfTheCurrentSource(unittest.TestCase):
     def test_the_timing_trace_is_on_the_clock_of_the_summary(self):
         lines = run()
         first = next(i for i, line in enumerate(lines) if "present_trace session=1 row=0," in line)
-        self.assertIn("row=0,0,0,13.000,", lines[first])
+        self.assertIn("row=0,0,1,13.000,", lines[first])
         for index, old, new in ((0, "13.000", "99999.000"), (0, "13.000", "13.002"), (0, "13.000", "nan"), (0, "13.000", "inf"),
                                 (0, "13.000", "-1.000"), (3, "136.000", "95.000"), (3, "136.000", "94.000"), (8, "341.000", "341.002"),
                                 (3, "136.000", "136")):
@@ -469,15 +480,19 @@ class RecordsOfOnePlayAgree(unittest.TestCase):
         def log(closed_cut_in, position=100):
             return [line.replace("closed_cut_in=1", closed_cut_in) for line in self.stopped(9, "427.900", position, [100_000 + 41_000 * i for i in range(8)] + [427_000])]
         def travel(lines):
-            return audit(lines, require_stop_clock=True)["presentation_window"]["timeline_fps_after_first_present"]
-        self.assertIsNone(travel(log("closed_cut_in=101")))
-        self.assertIsNone(travel(log("closed_cut_in=7", 9)))        # moved, and the slider stands elsewhere
-        self.assertIsNone(travel([line.replace(" closed_cut_in=1", "") for line in log("closed_cut_in=1", 9)]))
-        self.assertEqual(travel(log("closed_cut_in=1", 9)), round(8_000_000 / 327_900, 3))
+            app = audit(lines, require_stop_clock=True)["presentation_window"]
+            return app["timeline_fps_after_first_present"], app.get("unknown_timeline_travel")
+        moved = (None, "cut-in moved during Play")
+        self.assertEqual(travel(log("closed_cut_in=101")), moved)
+        self.assertEqual(travel(log("closed_cut_in=7", 9)), moved)        # moved, and the slider stands elsewhere
+        self.assertEqual(travel([line.replace(" closed_cut_in=1", "") for line in log("closed_cut_in=1", 9)]),
+                         (None, "the log does not say where cut-in stood at the close"))
+        self.assertEqual(travel(log("closed_cut_in=1", 9)), (round(8_000_000 / 327_900, 3), None))
         # Review finding A2 of r12: moved and moved back. It stands where it stood, and only the app's flag tells.
         line = log("closed_cut_in=1", 9)
-        self.assertIsNone(travel([part.replace(" cut_in_moved=0", " cut_in_moved=1") for part in line]))
-        self.assertIsNone(travel([part.replace(" cut_in_moved=0", "") for part in line]))
+        self.assertEqual(travel([part.replace(" cut_in_moved=0", " cut_in_moved=1") for part in line]), moved)
+        self.assertEqual(travel([part.replace(" cut_in_moved=0", "") for part in line]),
+                         (None, "the log does not say whether cut-in moved during Play"))
         for flag in ("2", "", "00", "yes"):
             with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "invalid cut-in flag"):
                 travel([part.replace(" cut_in_moved=0", " cut_in_moved=" + flag) for part in line])
@@ -488,6 +503,56 @@ class RecordsOfOnePlayAgree(unittest.TestCase):
         handler = handler[:handler.index("\n}\n")]
         self.assertRegex(handler, r"const bool cutInMoved = m_cutInSeen\.moved\( ui->spinBoxCutIn->value\(\) \);\s*"
                                   r"if\( cutInMoved \) m_playbackHandoffs\.noteCutInMoved\(\);")
+
+    def test_two_records_of_the_first_slider_position_that_disagree_give_no_travel_rate(self):
+        # sol's second finding on 766dd371: the catch-up says one frame of travel, the first timing row says none. The one gives 24.398,
+        # the other 27.447, and the log does not say which is right. slip_summary writes the same distance once more.
+        lines = self.stopped(9, "427.900", 9, [100_000 + 41_000 * i for i in range(8)] + [427_000])
+        for name, old, new, says in (("timing trace", "row=0,0,1,13.000", "row=0,0,0,13.000", "the timing trace says 0"),
+                                     ("slip_summary", "timeline_delta_at_first_present=1 ", "timeline_delta_at_first_present=3 ",
+                                      "timeline_delta_at_first_present says 3")):
+            self.assertEqual(sum(line.count(old) for line in lines), 1)
+            app = audit([line.replace(old, new) for line in lines], require_stop_clock=True)["presentation_window"]
+            with self.subTest(name=name):
+                self.assertIsNone(app["timeline_fps_after_first_present"])
+                self.assertIn("the catch-up says 1, " + says, app["unknown_timeline_travel"])
+        # All three are read from the slider in the call that counts the first frame.
+        count = MAIN[MAIN.index("void MainWindow::notePlaybackSmokePresentedFrame("):]
+        count = count[:count.index("\n}\n")]
+        for text in ("qAbs( m_playbackSlipHistogram.timelineTravel( ui->horizontalSliderPosition->value() ) );",
+                     "slipSample.timelinePosition = ui->horizontalSliderPosition->value();", "traceRow.position = slipSample.timelinePosition;"):
+            self.assertEqual(count.count(text), 1, text)
+
+    def test_no_field_can_be_missing_without_a_word(self):
+        # Each field of each record is left out once. The log is refused in the reader's own words, or every rate that is null has its
+        # reason. A Python error is neither.
+        texture = handoffs.PIPELINES[4]
+        handed = [100_000 + 41_000 * i for i in range(8)] + [427_000]
+        gpu = dict(pipeline=texture, presenter="cuda_amaze", require_swap_trace=True, require_stop_clock=True)
+        left_out = unknown = 0
+        for lines, options in ((self.stopped(9, "427.900", 9, handed), dict(require_stop_clock=True)), (run(), {}), (run(pipeline=texture), gpu),
+                               (run(pipeline=texture, unpaced=False), dict(gpu, pace="paced"))):
+            self.assertEqual(unexplained(audit(lines, **options)), [])
+            for at, line in enumerate(lines):
+                for field in re.finditer(r' \w+=(?:"[^"]*"|\S*)', line):
+                    left_out += 1
+                    with self.subTest(record=line[len(PREFIX):][:40], field=field[0][:60]):
+                        try:
+                            result = audit([*lines[:at], line[:field.start()] + line[field.end():], *lines[at + 1:]], **options)
+                        except ValueError:
+                            continue
+                        self.assertEqual(unexplained(result), [])
+                        unknown += result["presentation_window"]["timeline_fps_after_first_present"] is None
+        self.assertGreater(left_out, 1000)
+        self.assertGreater(unknown, 4)
+
+    def test_a_log_without_the_native_rate_is_refused_by_name(self):
+        # Review finding A3 of a336070c: with the swap trace asked for, this was a KeyError.
+        texture = handoffs.PIPELINES[4]
+        gpu = dict(pipeline=texture, presenter="cuda_amaze", require_swap_trace=True, require_stop_clock=True)
+        for lines, options in ((run(pipeline=texture), gpu), (run(), {})):
+            with self.assertRaisesRegex(ValueError, "the log does not say the native rate"):
+                audit([line.replace(" native_fps=23.976", "") if "playback_smoke.summary " in line else line for line in lines], **options)
 
     def test_the_frame_whose_own_finish_stops_play_gets_its_row(self):
         # Review finding A1. The tail tick of finishPresentedFrame() can stop Play, and the stop closes the session, so the
@@ -870,7 +935,8 @@ class ARecordCountsOnlyWhenItIsWhole(unittest.TestCase):
                         if written == asked:
                             self.assertEqual(read(end, written, asked, options), expected)
                         else:
-                            with self.assertRaisesRegex(ValueError, "wrong run"):
+                            with self.assertRaisesRegex(ValueError, f"wrong run.*run_nonce of playback_smoke.summary is '{written}', "
+                                                                    f"expected '{asked}'"):
                                 read(end, written, asked, options)
         self.assertGreater(sum(a != b and a.lower() == b.lower() for a, b in cases), 90)
         # What the app keeps is the value itself.
@@ -910,7 +976,7 @@ class ARecordCountsOnlyWhenItIsWhole(unittest.TestCase):
         return handoffs.audit(raw, **{**base, **options})
 
     # The last line of sol's first input on 3b10003d, whole.
-    TIMING = PREFIX + ("playback_smoke.present_trace session=1 row=8,8,8,341.000,41.000,0.000,0.000,0.000,0.000,0.000,0.000,0.0000,"
+    TIMING = PREFIX + ("playback_smoke.present_trace session=1 row=8,8,9,341.000,41.000,0.000,0.000,0.000,0.000,0.000,0.000,0.0000,"
                        "0.000,0,0,0,0.000,0,0.0000,0.000,0,0")
 
     def timed(self, last):
