@@ -106,8 +106,8 @@ bool disabledByEnvironment()
         && qEnvironmentVariable( "MLVAPP_NO_DUAL_ISO_PIXEL_CHECK" ).trimmed() != QStringLiteral( "0" );
 }
 
-Resolution resolveReceiptDualIso( ReceiptSettings *receipt, mlvObject_t *mlvObject, const rawlevels::FrameReader &reader,
-                                  const rawlevels::Clock &clock )
+Resolution resolveReceiptDualIso( ReceiptSettings *receipt, mlvObject_t *mlvObject, const rawlevels::Policy &rawLevels,
+                                  const rawlevels::FrameReader &reader, const rawlevels::Clock &clock )
 {
     Resolution r;
     if( !receipt || !mlvObject ) return r;
@@ -117,6 +117,9 @@ Resolution resolveReceiptDualIso( ReceiptSettings *receipt, mlvObject_t *mlvObje
     if( headerSaysDualIso( mlvObject ) || disabledByEnvironment() ) return r;
     /* A preview opens one frame; the full open asks. A clip of one frame can never be found, so it is not read. */
     if( mlvObject->is_preview_open || !rawlevels::clipIsValidatable( mlvObject ) || getMlvFrames( mlvObject ) < 2 ) return r;
+    /* The editor waits for these reads. With the validation on, an import already waits for the same frames. */
+    r.validationOff = !rawLevels.enabled || receipt->rawLevelsSource() == rawlevels::SourceValidationOff;
+    if( r.validationOff ) return r;
 
     rawlevels::Input input = rawlevels::inputForClip( mlvObject );
     /* The RAW levels step just ran: a pair it measured is better than the header's. */
@@ -143,6 +146,11 @@ Resolution resolveReceiptDualIso( ReceiptSettings *receipt, mlvObject_t *mlvObje
     return r;
 }
 
+int savedPatternToStartWith( int check, int receiptPattern )
+{
+    return check == Found && receiptPattern == 5 ? 5 : 0;
+}
+
 int checkAfterUserChoice( int check, int mode )
 {
     return check == Found && mode == DISO_20BIT ? Found : Decided;
@@ -166,6 +174,10 @@ void clearForDefaultReceipt( ReceiptSettings *receipt )
 
 QString formatFields( const Resolution &resolution )
 {
+    if( resolution.validationOff )
+        return QStringLiteral( "decision=skipped check=%1->%2 reason=raw_levels_validation_off" )
+            .arg( resolution.checkBefore )
+            .arg( resolution.checkAfter );
     QStringList answers;
     for( const llrpDualIsoPixelAnswer_t answer : resolution.result.answers ) answers << QString::fromLatin1( answerName( answer ) );
     QString fields = QStringLiteral( "decision=%1 frames=%2/%3 answers=%4 check=%5->%6 ms=%7" )

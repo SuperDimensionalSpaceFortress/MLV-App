@@ -53,13 +53,15 @@ struct Result
 
 /* The pure core: no clip, no receipt. Reads rawlevels::sampleFrames of the clip and stops at the first NO, so an ordinary
  * clip normally costs one frame read. No read starts once rawlevels::kBudgetMs is spent; a read that blocks is not cut
- * short, but an answer that comes after the budget decides nothing. input.headerBlack / headerWhite are the levels to judge by. */
+ * short, but an answer that comes after the budget decides nothing. The budget counts from the first reading of `clock`.
+ * input.headerBlack / headerWhite are the levels to judge by. */
 Result checkFrames( const rawlevels::Input &input, const rawlevels::FrameReader &reader,
                     const rawlevels::Clock &clock = rawlevels::Clock() );
 
 struct Resolution
 {
     bool asked = false;   /* false: nothing was read and nothing changed */
+    bool validationOff = false;   /* not asked, only because the RAW levels validation is off: worth a log line */
     int checkBefore = 0;
     int checkAfter = 0;
     Result result;        /* valid when asked */
@@ -75,18 +77,24 @@ bool disabledByEnvironment();
  *   found      -> dualIso 1, dualIsoForced DISO_FORCED, not auto corrected, pattern 0, EV 1, black delta -1, field Found
  *   not found  -> field Decided, nothing else
  *   incomplete -> nothing (also for a Fast Open preview, which has one frame)
+ * rawLevels is the policy that the RAW levels step got. Off, or a receipt that the step marked SourceValidationOff, means that the
+ * user wants no frame read on open: this check then reads none either, and the field stays NotAsked.
  * No row pattern is stored here: some clips move it by one row per frame, and llrawproc finds it for every frame. The GUI later
  * writes the pattern of the frame it shows into the receipt (1 to 4). A pattern of 1 to 4 that the user picked looks the same,
- * so on a found clip neither is taken from a receipt: setSliders and applyToMlv both start at automatic.
+ * so on a found clip neither is taken from a receipt: setSliders and applyToMlv both start with savedPatternToStartWith.
  *
  * The answer belongs to the receipt, like every other setting in it: a file replaced at the same path, or a found receipt
  * applied to another clip, is not asked again.
  * A rendered batch export decides BEFORE this whether a frame that cannot be merged stops it (requireForcedHq in
  * BatchRunner). A clip that this export itself finds therefore exports such a frame unmerged, as a clip with a Dual ISO
  * header does. A receipt that already holds the forced mode stops there, also when an earlier find put it in. */
-Resolution resolveReceiptDualIso( ReceiptSettings *receipt, mlvObject_t *mlvObject,
+Resolution resolveReceiptDualIso( ReceiptSettings *receipt, mlvObject_t *mlvObject, const rawlevels::Policy &rawLevels,
                                   const rawlevels::FrameReader &reader = rawlevels::FrameReader(),
                                   const rawlevels::Clock &clock = rawlevels::Clock() );
+
+/* The pattern (llrawproc's diso_pattern, the same number as in the receipt) that a clip opens with, from its receipt: 5, "Auto
+ * Detect Every Frame", when the user saved it on a found clip, because only the user ever sets it. Everything else is 0, automatic. */
+int savedPatternToStartWith( int check, int receiptPattern );
 
 /* The field after the user clicked a Dual ISO button or pasted the Dual ISO box. `check` and `mode` are the field and the mode
  * that the choice leaves in place: On over a find keeps it Found, because only a found receipt keeps mode 1 when the GUI
@@ -101,7 +109,8 @@ void clearForDefaultReceipt( ReceiptSettings *receipt );
 
 /* The GUI's wait before a frame read: the renderer shares the file handles of the clip. True when the renderer is idle (or there
  * is none) with budget left. isIdleNoWait() reads a held renderer mutex as busy; isIdle() would wait for that mutex, past the
- * budget. pause() sleeps 1 ms. */
+ * budget. pause() sleeps 1 ms. elapsedMs is the clock that checkFrames gets, and its first reading is 0: with a second clock that
+ * started earlier the wait gives up while checkFrames still sees budget, and the log blames the read. */
 template<class RenderThread, class ElapsedMs, class Pause>
 bool waitForIdleRenderer( RenderThread *thread, ElapsedMs elapsedMs, Pause pause )
 {

@@ -722,9 +722,9 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
 
         /* AUTO-DISO-PIXEL-RESCUE-1: a clip with Dual ISO rows and no Dual ISO header gets the forced mode (setSliders asks
          * at the same place). */
-        const auto pixelCheck = dualisopixels::resolveReceiptDualIso( receipt, mlvObject, reader );
+        const auto pixelCheck = dualisopixels::resolveReceiptDualIso( receipt, mlvObject, *rawLevels, reader );
         if( expired && expired() ) return;
-        if( pixelCheck.asked )
+        if( pixelCheck.asked || pixelCheck.validationOff )
             BatchLogger::out( QStringLiteral( "[BATCH] DUAL_ISO_PIXELS %1\n" ).arg( dualisopixels::formatFields( pixelCheck ) ) );
     }
 
@@ -798,7 +798,8 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         /* Forced overrides — after the above branches */
         if( receipt->dualIsoForced() == DISO_FORCED )
         {
-            mlvObject->llrawproc->diso_pattern = 0;
+            mlvObject->llrawproc->diso_pattern =
+                dualisopixels::savedPatternToStartWith( receipt->dualIsoPixelCheck(), receipt->dualIsoPattern() );
             mlvObject->llrawproc->diso_auto_correction = -2;
             const int evSliderVal = receipt->dualIsoEvCorrection();
             const int bdSliderVal = receipt->dualIsoBlackDelta();
@@ -825,10 +826,10 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         /* AUTO-DISO-PIXEL-RESCUE-1: on a found clip, 1 to 4 in the receipt is the pattern of the frame the GUI showed last. The
          * pattern may move from frame to frame, so it is looked for again, as setSliders does (diso_pattern 0). 5 is "Auto
          * Detect Every Frame", which only the user sets. LiveControls keeps what the controls show. */
-        const bool patternOfOneFrame = selection == DualIsoSelection::ImportedReceipt
-            && receipt->dualIsoPixelCheck() == dualisopixels::Found && receipt->dualIsoPattern() != 5;
+        const bool savedFind = selection == DualIsoSelection::ImportedReceipt && receipt->dualIsoPixelCheck() == dualisopixels::Found;
         mlvObject->llrawproc->diso_pattern =
-            patternOfOneFrame ? 0 : dualIsoCorePatternFromUiIndex( receipt->dualIsoPattern() );
+            savedFind ? dualisopixels::savedPatternToStartWith( dualisopixels::Found, receipt->dualIsoPattern() )
+                      : dualIsoCorePatternFromUiIndex( receipt->dualIsoPattern() );
 
         /* EV correction: receipt stores the slider int value.
          * Slider value 1 is special (triggers auto-correct toggle),

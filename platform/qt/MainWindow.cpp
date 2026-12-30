@@ -20658,6 +20658,8 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
     }
 
     const int requestedDualIsoMode = receipt->dualIso();
+    const int savedDualIsoPattern =
+        dualisopixels::savedPatternToStartWith( receipt->dualIsoPixelCheck(), receipt->dualIsoPattern() );
     if( !receipt->dualIsoAutoCorrected() )
     {
         if( requestedDualIsoMode != 2 && receipt->dualIsoForced() == DISO_VALID )
@@ -20730,6 +20732,14 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
             ( receipt->dualIsoForced() == DISO_FORCED ) ? -2 : -1;
         m_pMlvObject->llrawproc->diso_ev_correction = 1;
         m_pMlvObject->llrawproc->diso_black_delta = -1;
+    }
+    // AUTO-DISO-PIXEL-RESCUE-1: every clip starts at automatic above. "Auto Detect Every Frame" saved on a found clip goes to the
+    // renderer and to the control, as in a batch export.
+    if( savedDualIsoPattern != 0 )
+    {
+        const QSignalBlocker blocker( ui->DualIsoPatternComboBox );
+        ui->DualIsoPatternComboBox->setCurrentIndex( savedDualIsoPattern );
+        m_pMlvObject->llrawproc->diso_pattern = savedDualIsoPattern;
     }
     m_pendingDualIsoPattern = -1;   // an edit of the receipt shown before is not one of this receipt
 
@@ -48416,21 +48426,27 @@ void MainWindow::resolveRawLevelsForReceipt( ReceiptSettings *receipt, bool forc
 }
 
 // AUTO-DISO-PIXEL-RESCUE-1: ask the LOADED clip for Dual ISO rows its header does not name. The logic is in
-// src/batch/DualIsoPixelCheck; as above, this only waits for the renderer before the first frame read, inside the budget.
+// src/batch/DualIsoPixelCheck; as above, this only waits for the renderer before the first frame read, inside the budget. The read
+// itself blocks this thread, as the reads of the RAW levels step do, so with that validation off no frame is read here either.
 void MainWindow::resolveDualIsoPixelsForReceipt( ReceiptSettings *receipt )
 {
     if( !receipt || !m_fileLoaded || !m_pMlvObject ) return;
     const rawlevels::FrameReader uncached = rawlevels::defaultReader( m_pMlvObject );
+    // One clock for the check and for the wait; its first reading, made by the check, is 0.
     QElapsedTimer budget;
-    budget.start();
-    const rawlevels::FrameReader reader = [this, &budget, uncached]( uint32_t frame, uint16_t *buf ) -> bool
+    const rawlevels::Clock clock = [&budget]() -> double
     {
-        return dualisopixels::waitForIdleRenderer( m_pRenderThread, [&budget]() { return budget.elapsed(); },
-                                                   []() { QThread::msleep( 1 ); } )
-            && uncached( frame, buf );
+        if( budget.isValid() ) return budget.nsecsElapsed() / 1000000.0;
+        budget.start();
+        return 0.0;
     };
-    const dualisopixels::Resolution resolution = dualisopixels::resolveReceiptDualIso( receipt, m_pMlvObject, reader );
-    if( resolution.asked )
+    const rawlevels::FrameReader reader = [this, &clock, uncached]( uint32_t frame, uint16_t *buf ) -> bool
+    {
+        return dualisopixels::waitForIdleRenderer( m_pRenderThread, clock, []() { QThread::msleep( 1 ); } ) && uncached( frame, buf );
+    };
+    const dualisopixels::Resolution resolution =
+        dualisopixels::resolveReceiptDualIso( receipt, m_pMlvObject, rawLevelsImportPolicy( false ), reader, clock );
+    if( resolution.asked || resolution.validationOff )
         logInteractionEvent( QStringLiteral( "dual_iso.pixel_check" ), dualisopixels::formatFields( resolution ) );
 }
 

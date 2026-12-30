@@ -90,7 +90,7 @@ public:
      * rawlevels::resolveReceiptRawLevels right after the dual-ISO sanitizer (as setSliders does) and logged as
      * "[BATCH] RAW_LEVELS ..."; nullptr = no validation.
      * AUTO-DISO-PIXEL-RESCUE-1: a policy also lets a receipt that was not asked yet be checked for Dual ISO rows
-     * (dualisopixels::resolveReceiptDualIso, "[BATCH] DUAL_ISO_PIXELS ..."). */
+     * (dualisopixels::resolveReceiptDualIso, "[BATCH] DUAL_ISO_PIXELS ..."); with the policy switched off it is not asked. */
     enum class DualIsoSelection { ImportedReceipt, LiveControls };
     static bool hasLiveDualIsoCalibration(ReceiptSettings &receipt);
     static void applyToMlv(ReceiptSettings *receipt,

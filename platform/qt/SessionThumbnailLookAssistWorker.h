@@ -422,7 +422,7 @@ private:
         rawlevels::resolveReceiptRawLevels(&result.gradedReceipt, mlv, job.rawPolicy);
         if (isCancelled()) return result;
         // AUTO-DISO-PIXEL-RESCUE-1: the icon of a clip with unmarked Dual ISO rows is graded as the clip will open.
-        dualisopixels::resolveReceiptDualIso(&result.gradedReceipt, mlv);
+        dualisopixels::resolveReceiptDualIso(&result.gradedReceipt, mlv, job.rawPolicy);
         if (isCancelled()) return result;
         ReceiptApplier::applyToMlv(&result.gradedReceipt, mlv, proc, nullptr,
                                    ReceiptApplier::DualIsoSelection::ImportedReceipt, isCancelled);
