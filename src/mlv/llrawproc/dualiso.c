@@ -7322,12 +7322,16 @@ int dualiso_phase_model_ask(const dualiso_phase_model_t * model, int source, uin
         if (shown[i] && !(dualiso_phase_model_allowed(model, source, (uint32_t)(shown[i] - 1)) & (1 << i))) return 0;
     for (int up = 0; up < 2; up++)
     {
-        uint64_t at = place;
-        while (at < count && !measured[at]) at += up ? 1 : UINT64_MAX;  /* one below 0 is past the end too */
-        if (at >= count) continue;
-        const int pairs = measured[at] | (measured[at] >> 8);
-        const int patterns = (pairs | (pairs >> 4)) & 15;
-        if (patterns & ~dualiso_phase_model_allowed(model, source, first + (uint32_t)at)) return 0;
+        /* One frame that fits can be chance: two laws agree on every second or every fourth frame. */
+        int compared = 0;
+        for (uint64_t at = place; at < count && compared < DUALISO_PHASE_VOTES_TRUSTED; at += up ? 1 : UINT64_MAX)  /* one below 0 is past the end too */
+        {
+            if (!measured[at]) continue;
+            compared++;
+            const int pairs = measured[at] | (measured[at] >> 8);
+            const int patterns = (pairs | (pairs >> 4)) & 15;
+            if (patterns & ~dualiso_phase_model_allowed(model, source, first + (uint32_t)at)) return 0;
+        }
     }
     return hint;
 }

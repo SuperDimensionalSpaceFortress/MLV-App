@@ -483,7 +483,8 @@ void dualiso_debug_set_phase_test_hook(dualiso_phase_test_hook_t hook);
  * when it is the only one, else 0. ask is predict for a frame that is to be drawn: whatever the
  * votes say, it returns 0 when the law contradicts the last frame that showed any of the four
  * patterns (shown[index] = camera frame + 1, 0 = none; the cached pattern is one of them), or what
- * was measured on that frame or, without that, on the nearest measured frame on either side.
+ * was measured on that frame or on one of the nearest measured frames, that is up to
+ * DUALISO_PHASE_VOTES_TRUSTED from that frame on in each direction.
  * measured has one entry per camera frame from first on, bits as diso_phase_measured. */
 void dualiso_phase_model_vote(dualiso_phase_model_t * model, int source, uint64_t serial, uint32_t camera_frame,
                               int pattern_index, int known);

@@ -828,7 +828,7 @@ TEST(DualIsoPhaseLaw, Red28ARepeatedCameraNumberInAnotherPlaceIsNoNewEvidence)
 // Frame 18 is bad, so frame 17 was decoded in its place. Frame 17 is marked bad too before the raw processing asks which frame
 // it holds: the answer is 16 by then, but the pixels are those of 17. So a run that announces another frame than the one the
 // clip names casts no vote. (A reader that asks for the good frame itself measures that one.) Its pattern stops the law, though,
-// so the next dim frame is drawn as by master; sixteen new frames bring the law back.
+// so the next dim frame is drawn as by master; sixteen new votes bring the law back.
 TEST(DualIsoPhaseLaw, Red29AHeldFrameDoesNotVote)
 {
     Clip clip;
@@ -842,8 +842,10 @@ TEST(DualIsoPhaseLaw, Red29AHeldFrameDoesNotVote)
     ASSERT_EQ(1, clip.run(18, 1, Light::Decided));
     ASSERT_EQ(votes, clip.video->llrawproc->diso_phase.count[DUALISO_PHASE_SOURCE_FULL]);
     ASSERT_EQ(row(20, 1), row(20, clip.runMoving(20, Light::Undecided)));  // the cache
-    for (uint64_t i = 21; i < 37; ++i) ASSERT_EQ(movingPattern(clip.camera(i)), clip.runMoving(i, Light::Decided));
-    ASSERT_EQ(row(40, movingPattern(40)), row(40, clip.runMoving(40, Light::Undecided)));
+    // Frame 21 shows the cached pattern and casts no vote; the frames 22 to 37 do.
+    for (uint64_t i = 21; i < 38; ++i) ASSERT_EQ(movingPattern(clip.camera(i)), clip.runMoving(i, Light::Decided));
+    ASSERT_NE(-(movingPattern(42) + 1), clip.cached());
+    ASSERT_EQ(row(42, movingPattern(42)), row(42, clip.runMoving(42, Light::Undecided)));
     ASSERT_EQ(kPredictedSource, lastTiming().pattern_source);
 }
 
@@ -1297,18 +1299,21 @@ TEST(DualIsoPhaseLaw, Red44ADimFrameTheDetectorReadsAgainstTheLawStopsIt)
             });
 }
 
-// Frame 2 shows the cached pattern 3. Sixteen newer frames all agree on another law, so it is not among the votes any more; it is
-// still the only measured frame near frame 0.
-TEST(DualIsoPhaseLaw, Red45ALawIsNotUsedNextToAFrameThatContradictsIt)
+// The clip stands at pattern 3 up to frame 4. Sixteen newer frames all agree on another law, so nothing before them is among the
+// votes any more. Frame 2 contradicts that law; without it frame 3 is the nearest to frame 0, and it fits the law by chance, but
+// frame 4 behind it does not.
+TEST(DualIsoPhaseLaw, Red45ALawIsNotUsedNextToFramesThatContradictIt)
 {
-    ASSERT_EQ(3, movingPattern(19));
+    ASSERT_EQ(3, movingPattern(3));
+    ASSERT_EQ(3, movingPattern(23));
     for (const Light light : kDimLights)
-        expectNotWorseThanMaster(0, 3, [&](Clip & clip) {
-            clip.setCached(3);
-            ASSERT_EQ(3, clip.run(2, 3, Light::Decided));
-            for (uint64_t i = 4; i < 20; ++i) ASSERT_EQ(movingPattern(clip.camera(i)), clip.runMoving(i, Light::Decided));
-            return clip.run(0, 3, light);
-        });
+        for (const uint64_t from : {2u, 3u})
+            expectNotWorseThanMaster(0, 3, [&](Clip & clip) {
+                clip.setCached(3);
+                for (uint64_t i = from; i < 5; ++i) ASSERT_EQ(3, clip.run(i, 3, Light::Decided));
+                for (uint64_t i = 8; i < 24; ++i) ASSERT_EQ(movingPattern(clip.camera(i)), clip.runMoving(i, Light::Decided));
+                return clip.run(0, 3, light);
+            });
 }
 
 // The pixels of frame 17 show pattern 2, which contradicts the law. The clip names frame 16 for them, where the law says 2 as well.

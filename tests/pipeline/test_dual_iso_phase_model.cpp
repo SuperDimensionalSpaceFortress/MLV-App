@@ -384,8 +384,8 @@ TEST(DualIsoPhaseModel, ASightOnlyTakesTrustAway)
     ASSERT_TRUE(expired > 100);
 }
 
-// A frame that is to be drawn asks for more than the votes: the last frame that showed a pattern and the nearest measured frames
-// on both sides must fit the law. The numbers start at 100 here, and the lowest entry bits are the votes at full resolution.
+// A frame that is to be drawn asks for more than the votes: the last frame that showed a pattern and the eight nearest measured
+// frames on both sides must fit the law. The numbers start at 100 here, and the lowest entry bits are the votes at full resolution.
 TEST(DualIsoPhaseModel, AskRefusesALawThatAMeasurementNextToTheFrameContradicts)
 {
     dualiso_phase_model_t model = {};
@@ -408,9 +408,8 @@ TEST(DualIsoPhaseModel, AskRefusesALawThatAMeasurementNextToTheFrameContradicts)
     for (const int shift : {0, 4, 8, 12})  // a vote or a sight, at full resolution or reduced
     {
         measured[10] = static_cast<uint16_t>(1 << (((law(110) + 1) & 3) + shift));
-        for (const uint32_t n : {100u, 109u, 110u, 111u, 119u}) ASSERT_EQ(0, ask(n));
-        ASSERT_EQ(law(120) + 1, ask(120));  // it was measured itself
-        ASSERT_EQ(law(136) + 1, ask(136));  // frame 135 is nearer
+        for (const uint32_t n : {100u, 109u, 110u, 111u, 119u, 126u}) ASSERT_EQ(0, ask(n));
+        for (const uint32_t n : {127u, 136u, 163u}) ASSERT_EQ(law(n) + 1, ask(n));  // eight measured frames are nearer
         measured[10] = 0;
     }
     ASSERT_EQ(law(110) + 1, ask(110));
