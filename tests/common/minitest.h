@@ -275,6 +275,20 @@ inline bool take_selection_option(int argc, const char * const * argv, int * ind
     return take("--expect-selected", options->expected);
 }
 
+// The selection options of a whole command line. Call before a Qt application is made: it takes its own options out of argv, and then
+// an option stands before a value that is not its own. with_value: the other options whose next argument is their value.
+inline SelectionOptions read_selection(int argc, const char * const * argv, const std::vector<std::string> & with_value)
+{
+    SelectionOptions options;
+    for (int index = 1; index < argc; ++index) {
+        if (!take_selection_option(argc, argv, &index, &options) &&
+            std::find(with_value.begin(), with_value.end(), argv[index]) != with_value.end()) {
+            ++index;
+        }
+    }
+    return options;
+}
+
 inline std::string in_one_line(std::string text)
 {
     std::replace(text.begin(), text.end(), '\r', ' ');
@@ -282,9 +296,8 @@ inline std::string in_one_line(std::string text)
     return text;
 }
 
-// Call after the filter is applied and before any test runs. Returns 0 when the run may start, else the exit code, with one line on
-// stderr that says why.
-inline int check_selection(const SelectionOptions & options)
+// Every value given, by itself. Returns 0 when each is right, else the exit code, with one line on stderr that says why.
+inline int check_selection_values(const SelectionOptions & options)
 {
     for (const std::string & value : options.expected) {
         if (parse_expected_selected(value) == 0) {
@@ -295,6 +308,16 @@ inline int check_selection(const SelectionOptions & options)
     if (!options.filters_without_a_test.empty()) {
         std::cerr << "[ERROR] filter selected no test: " << in_one_line(options.filters_without_a_test.front()) << "\n";
         return kSelectedNoTestExitCode;
+    }
+    return 0;
+}
+
+// Call after the filter is applied and before any test runs. Returns 0 when the run may start, else as check_selection_values.
+inline int check_selection(const SelectionOptions & options)
+{
+    const int wrong_value = check_selection_values(options);
+    if (wrong_value != 0) {
+        return wrong_value;
     }
     const std::string filter = options.filter();
     const int selected = selected_count();

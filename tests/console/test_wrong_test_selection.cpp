@@ -36,8 +36,7 @@ Outcome outcome_of(const std::vector<std::string> & arguments)
     const int argc = static_cast<int>(argv.size());
 
     const ThreeTests three;
-    minitest::SelectionOptions selection;
-    for (int index = 1; index < argc; ++index) minitest::take_selection_option(argc, argv.data(), &index, &selection);
+    const minitest::SelectionOptions selection = minitest::read_selection(argc, argv.data(), { "--hash-output" });
     minitest::apply_filter(selection.filter());
     std::ostringstream said; // not the real stderr: the line must not stand in the log of a green suite
     std::streambuf * const real = std::cerr.rdbuf(said.rdbuf());
@@ -161,6 +160,8 @@ TEST(WrongTestSelection, AFilterIsAListWithExclusions)
         { { "--expect-selected=2" }, 8, "" },
         { { f, "--expect-selected=3" }, 7, "" },
         { { f + "A.One", "--expect-selected=0" }, 8, "" },
+        // The value of another option is no selection.
+        { { "--hash-output", f + "No.Such", f + "A.One" }, 0, "A.One " },
     };
     int wrong = 0;
     for (const Row & row : rows) {
