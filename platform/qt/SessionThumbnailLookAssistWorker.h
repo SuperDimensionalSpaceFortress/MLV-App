@@ -418,51 +418,6 @@ private:
     }
 
 #ifndef MLV_THUMBNAIL_JOB_TEST
-    // The picture of result.analysisFrame with the processing as it is now.
-    static void renderIcon(mlvObject_t *mlv, processingObject_t *proc, int cores, Result &result)
-    {
-        const int rawW = mlv->RAWI.xRes;
-        const int rawH = mlv->RAWI.yRes;
-        int ds = 1;
-        if (rawW > 2000 && rawH > 1500) ds = 9;
-        else if (rawW < 2000 && rawH < 1500) ds = 5;
-        else ds = 7;
-        if (mlv->llrawproc && mlv->llrawproc->dual_iso > 0)
-        {
-            ds = (ds > 5) ? 8 : 4;
-        }
-        const int width = rawW / ds;
-        const int height = rawH / ds;
-        if (width <= 0 || height <= 0) return;
-
-        std::vector<unsigned char> rgb(
-            static_cast<size_t>(width) * static_cast<size_t>(height) * 3u, 0);
-        proc->vignette_strength = 0;
-        proc->gradient_enable = 0;
-        int renderedOk = 0;
-        processingObject_t *thumbClone = processingCloneForAnalysis(proc);
-        if (thumbClone)
-        {
-            mlv_processed_thumbnail_settings_t thumbSettings;
-            std::memset(&thumbSettings, 0, sizeof(thumbSettings));
-            thumbSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
-            renderedOk = get_area_average_downscale_thumnail_with_processing(
-                mlv, result.analysisFrame, ds, cores, thumbClone, &thumbSettings, rgb.data());
-            processingFreeClone(thumbClone);
-        }
-        else
-        {
-            renderedOk = get_area_average_downscale_thumnail(
-                mlv, result.analysisFrame, ds, cores, rgb.data());
-        }
-        if (renderedOk != 0)
-        {
-            QImage img(rgb.data(), width, height, width * 3, QImage::Format_RGB888);
-            result.thumbnailImage = img.copy();
-            result.success = !result.thumbnailImage.isNull();
-        }
-    }
-
     static Result runJob(const Job &job, const std::function<bool()> &isCancelled)
     {
         Result result;
@@ -765,6 +720,51 @@ private:
         }
 
         return result;
+    }
+
+    // The picture of result.analysisFrame with the processing as it is now.
+    static void renderIcon(mlvObject_t *mlv, processingObject_t *proc, int cores, Result &result)
+    {
+        const int rawW = mlv->RAWI.xRes;
+        const int rawH = mlv->RAWI.yRes;
+        int ds = 1;
+        if (rawW > 2000 && rawH > 1500) ds = 9;
+        else if (rawW < 2000 && rawH < 1500) ds = 5;
+        else ds = 7;
+        if (mlv->llrawproc && mlv->llrawproc->dual_iso > 0)
+        {
+            ds = (ds > 5) ? 8 : 4;
+        }
+        const int width = rawW / ds;
+        const int height = rawH / ds;
+        if (width <= 0 || height <= 0) return;
+
+        std::vector<unsigned char> rgb(
+            static_cast<size_t>(width) * static_cast<size_t>(height) * 3u, 0);
+        proc->vignette_strength = 0;
+        proc->gradient_enable = 0;
+        int renderedOk = 0;
+        processingObject_t *thumbClone = processingCloneForAnalysis(proc);
+        if (thumbClone)
+        {
+            mlv_processed_thumbnail_settings_t thumbSettings;
+            std::memset(&thumbSettings, 0, sizeof(thumbSettings));
+            thumbSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
+            renderedOk = get_area_average_downscale_thumnail_with_processing(
+                mlv, result.analysisFrame, ds, cores, thumbClone, &thumbSettings, rgb.data());
+            processingFreeClone(thumbClone);
+        }
+        else
+        {
+            renderedOk = get_area_average_downscale_thumnail(
+                mlv, result.analysisFrame, ds, cores, rgb.data());
+        }
+        if (renderedOk != 0)
+        {
+            QImage img(rgb.data(), width, height, width * 3, QImage::Format_RGB888);
+            result.thumbnailImage = img.copy();
+            result.success = !result.thumbnailImage.isNull();
+        }
     }
 
 #endif
