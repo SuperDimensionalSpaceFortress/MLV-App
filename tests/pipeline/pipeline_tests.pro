@@ -203,7 +203,8 @@ SOURCES += \
     $$REPO_ROOT/src/batch/DebayerAdvisor.cpp \
     $$REPO_ROOT/src/batch/DebayerAdvisorClip.cpp \
     $$REPO_ROOT/tests/pipeline/test_debayer_advisor_fixture.cpp \
-    $$REPO_ROOT/tests/pipeline/test_look_assist_dynamic_pipeline.cpp
+    $$REPO_ROOT/tests/pipeline/test_look_assist_dynamic_pipeline.cpp \
+    $$REPO_ROOT/tests/pipeline/test_wrong_test_selection.cpp
 
 RESOURCES += \
     $$REPO_ROOT/src/batch/DebayerAdvisor.qrc
@@ -213,6 +214,7 @@ HEADERS += \
     $$REPO_ROOT/src/processing/ThreadExitCache.h \
     $$REPO_ROOT/platform/qt/Debayered16ReconReusePolicy.h \
     $$REPO_ROOT/tests/common/minitest.h \
+    $$REPO_ROOT/tests/common/selection_rows.h \
     $$REPO_ROOT/tests/common/test_artifacts.h \
     $$REPO_ROOT/tests/common/test_runtime.h \
     $$REPO_ROOT/tests/common/frame_compare.h \
