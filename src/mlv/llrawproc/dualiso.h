@@ -235,7 +235,9 @@ typedef struct dualiso_full20bit_scratch
      * and phase_read, which asks the law of the clip under the lock of the clip and returns without
      * it: again == 0 sets phase_hint to the pattern the law predicts and notes the state of the law in
      * phase_changes, again != 0 clears the hint when that state has changed since. NULL = there is
-     * no law to ask, and phase_hint is what the caller set. The hint is used only for a frame that
+     * no law to ask, and phase_hint is what the caller set. phase_moves = 1: the clip has shown more
+     * than one row pattern, so the full detector looks at every frame the cheap probe can not read,
+     * also where the hint changes nothing; a clip that stands still is spared that. The hint is used only for a frame that
      * the full detector does not name another pattern for, where a cached pattern would be kept
      * without a measurement. Resolver out: in phase_answer the pattern the full detector named and
      * the frame was drawn with, in phase_seen (bit 0..3 = index) every other pattern a reader named
@@ -250,8 +252,9 @@ typedef struct dualiso_full20bit_scratch
     int phase_held;
     uint64_t phase_serial;
     void (*phase_read)(struct dualiso_full20bit_scratch * scratch, int again);
-    void * phase_clip;       /* for phase_read, as the two below */
+    void * phase_clip;       /* for phase_read, as phase_reduced and phase_changes */
     int phase_reduced;
+    int phase_moves;
     uint64_t phase_changes;
 } dualiso_full20bit_scratch_t;
 
@@ -496,6 +499,8 @@ int dualiso_phase_model_allowed(const dualiso_phase_model_t * model, int source,
 int dualiso_phase_model_predict(const dualiso_phase_model_t * model, int source, uint32_t camera_frame);
 int dualiso_phase_model_ask(const dualiso_phase_model_t * model, int source, uint32_t camera_frame, const uint64_t shown[4],
                             const uint16_t * measured, uint32_t first, uint64_t count);
+/* 1 when the clip has shown more than one row pattern (shown as above). */
+int dualiso_phase_clip_moves(const uint64_t shown[4]);
 
 /* Test-only: counts how many times the HQ recon entered AMaZE (which == 0)
  * vs mean23 (which == 1) since the last reset. Used by pipeline tests to

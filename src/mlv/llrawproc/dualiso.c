@@ -7365,6 +7365,11 @@ int dualiso_phase_model_ask(const dualiso_phase_model_t * model, int source, uin
     return left ? hint : 0;
 }
 
+int dualiso_phase_clip_moves(const uint64_t shown[4])
+{
+    return (shown[0] != 0) + (shown[1] != 0) + (shown[2] != 0) + (shown[3] != 0) > 1;
+}
+
 /* What the probe looked at, for the MLVAPP_LOG_DISO_PHASE line only. */
 typedef struct
 {
@@ -7694,14 +7699,17 @@ static int dualiso_resolve_iso_pattern_frame(struct raw_info raw_info,
             {
                 if (scratch->phase_read) scratch->phase_read(scratch, 0);
                 const int hinted = scratch->phase_hint - 1;
-                if (hinted >= 0 && hinted <= 3 && hinted != cached_idx && (implied < 0 || implied == hinted))
+                const int wanted = hinted >= 0 && hinted <= 3 && hinted != cached_idx && (implied < 0 || implied == hinted);
+                /* On a clip that moves the detector looks also when the law changes nothing here: what it
+                 * reads can contradict the law on a frame next to this one. */
+                if (!looked && (wanted || scratch->phase_moves))
+                    named = dualiso_phase_detect(raw_info, image_data, rggb, iso_patterns, scratch);
+                if (named >= 0) scratch->phase_seen |= 1 << named;
+                if (wanted && (named == -1 || named == hinted))
                 {
-                    if (!looked) named = dualiso_phase_detect(raw_info, image_data, rggb, iso_patterns, scratch);
-                    if (named >= 0) scratch->phase_seen |= 1 << named;
-                    const int undisputed = named == -1 || named == hinted;
-                    if (undisputed) dualiso_phase_test_place(1);
-                    if (undisputed && scratch->phase_read) scratch->phase_read(scratch, 1);
-                    if (undisputed && scratch->phase_hint == hinted + 1)
+                    dualiso_phase_test_place(1);
+                    if (scratch->phase_read) scratch->phase_read(scratch, 1);
+                    if (scratch->phase_hint == hinted + 1)
                     {
                         const int predicted_pattern = -(hinted + 1);
                         memcpy(is_bright, iso_patterns[hinted], 4 * sizeof(int));

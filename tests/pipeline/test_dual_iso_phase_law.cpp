@@ -689,8 +689,9 @@ TEST(DualIsoPhaseLaw, Red13ASeededPatternOutranksTheLaw)
     std::vector<uint16_t> seed = makeFrame(1, Light::Decided);
     llrpEnsureDualIsoPatternSeeded(clip.video, seed.data(), kSize, kSize);
     ASSERT_EQ(-2, clip.cached());
-    ASSERT_EQ(row(18, 1), row(18, clip.runReduced(18, makeFrame(1, Light::Undecided), kSize, kSize)));
-    ASSERT_EQ(row(18, 1), row(18, clip.run(18, 1, Light::Undecided)));
+    // Black: a frame that the full detector can read would contradict the law itself.
+    ASSERT_EQ(row(18, 1), row(18, clip.runReduced(18, makeFrame(1, Light::Black), kSize, kSize)));
+    ASSERT_EQ(row(18, 1), row(18, clip.run(18, 1, Light::Black)));
     ASSERT_EQ(movingPattern(19), clip.runMoving(19, Light::Decided));
     ASSERT_EQ(movingPattern(20), clip.runMoving(20, Light::Undecided));
 }
@@ -798,10 +799,11 @@ TEST(DualIsoPhaseLaw, Red27AReplayDoesNotReviveALawStoppedByASeededPattern)
         clip.video->llrawproc->diso_pattern = 0;
         std::vector<uint16_t> seed = makeFrame(1, Light::Decided);
         llrpEnsureDualIsoPatternSeeded(clip.video, seed.data(), kSize, kSize);
-        ASSERT_EQ(row(18, 1), row(18, show(18, 1, Light::Undecided)));
+        // Black: a frame that the full detector can read would contradict the law itself.
+        ASSERT_EQ(row(18, 1), row(18, show(18, 1, Light::Black)));
         ASSERT_EQ(1, movingPattern(13));
         ASSERT_EQ(1, show(13, 1, Light::Decided));
-        ASSERT_EQ(row(18, 1), row(18, show(18, 1, Light::Undecided)));
+        ASSERT_EQ(row(18, 1), row(18, show(18, 1, Light::Black)));
         ASSERT_EQ(movingPattern(19), show(19, movingPattern(19), Light::Decided));  // a new pair
         ASSERT_EQ(row(20, movingPattern(20)), row(20, show(20, movingPattern(20), Light::Undecided)));
     }
@@ -1442,6 +1444,37 @@ TEST(DualIsoPhaseLaw, Red52AFrameTheDetectorCouldNotLookAtTakesNoPrediction)
             dualiso_debug_set_identify_storage_fails(0);
             return resolved;
         });
+}
+
+// Frame 16 is the one of Red38 and contradicts the law, but nothing on it is to be predicted: the law gives the cached pattern
+// there, or there is no law yet. The full detector reads it all the same, because frame 17 behind it can not be read.
+TEST(DualIsoPhaseLaw, Red53AContradictionCountsAlsoWhereTheLawWouldChangeNothing)
+{
+    const std::vector<uint16_t> frame = frameTheProbeMisses();
+    ASSERT_EQ(1, movingPattern(17));
+    for (const bool reduced : {false, true})
+    {
+        const auto shown16 = [&](Clip & clip) {
+            (void)(reduced ? clip.runReduced(16, frame, kSize, kSize) : clip.runPixels(16, frame));
+            ASSERT_EQ(0, lastTiming().phase_probe_succeeded);
+        };
+        for (const Light light : kDimLights)
+        {
+            expectNotWorseThanMaster(17, 2, [&](Clip & clip) {
+                clip.learnMoving();
+                ASSERT_EQ(movingPattern(20), clip.runMoving(20, Light::Decided));
+                ASSERT_EQ(-(movingPattern(16) + 1), clip.cached());
+                shown16(clip);
+                return runDim(clip, 17, 2, light, reduced);
+            });
+            expectNotWorseThanMaster(17, 3, [&](Clip & clip) {
+                for (uint64_t i = 0; i < 2; ++i) ASSERT_EQ(movingPattern(clip.camera(i)), clip.runMoving(i, Light::Decided));
+                shown16(clip);
+                for (uint64_t i = 2; i < 16; ++i) ASSERT_EQ(movingPattern(clip.camera(i)), clip.runMoving(i, Light::Decided));
+                return runDim(clip, 17, 3, light, reduced);
+            });
+        }
+    }
 }
 
 // The one-time histogram match of a run that is under way reads the row pattern, also when another run has ended the need for

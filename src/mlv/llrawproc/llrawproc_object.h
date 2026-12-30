@@ -132,8 +132,10 @@ typedef struct
     uint64_t diso_phase_shown[4];
     /* One entry per camera number, from the smallest in the clip's index on: bit 0..3 = this
      * pattern has voted there at full resolution, bit 4..7 = on a reduced frame, bit 8..15 = the
-     * same for a sight. A pair votes once in the life of the clip object, so playing it again
-     * neither revives nor ends a law, and two places with one number are one frame. A law that
+     * same for a sight. A pair votes once in the life of the clip object, so playing it again does
+     * not change the votes, and two places with one number are one frame. It does change
+     * diso_phase_shown: while the frame that showed a pattern last contradicts the law, the law is
+     * not used, also when that frame was played again. A law that
      * contradicts what is written here next to a frame is not used for that frame. A held picture
      * sets all of bit 8..11, which no law explains. Made once, at the first measurement; when that
      * fails (no memory, or the numbers span too much) there is never a law. */

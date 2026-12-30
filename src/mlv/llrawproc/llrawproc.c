@@ -6545,11 +6545,11 @@ static void llrawproc_diso_phase_read(dualiso_full20bit_scratch_t * scratch, int
     llrawproc_diso_phase_recheck(video, scratch);
     if (!again || scratch->phase_held || shared->diso_phase_changes != scratch->phase_changes) scratch->phase_hint = 0;
     scratch->phase_changes = shared->diso_phase_changes;
+    scratch->phase_moves = !scratch->phase_held && dualiso_phase_clip_moves(shared->diso_phase_shown);
     const int full_later = llrawproc_diso_phase_saw_later(shared, DUALISO_PHASE_SOURCE_FULL);
-    const int reduced_later = full_later || llrawproc_diso_phase_saw_later(shared, DUALISO_PHASE_SOURCE_REDUCED);
     for (int reduced = scratch->phase_reduced; !again && !scratch->phase_held && !scratch->phase_hint && reduced >= 0; reduced--)
     {
-        if (!(reduced ? reduced_later : full_later)) continue;
+        if (!full_later && !(reduced && llrawproc_diso_phase_saw_later(shared, DUALISO_PHASE_SOURCE_REDUCED))) continue;
         scratch->phase_hint = dualiso_phase_model_ask(&shared->diso_phase, reduced ? DUALISO_PHASE_SOURCE_REDUCED : DUALISO_PHASE_SOURCE_FULL,
             scratch->phase_camera_frame, shared->diso_phase_shown, shared->diso_phase_measured, shared->diso_phase_measured_first,
             shared->diso_phase_measured_count);
@@ -6570,7 +6570,7 @@ static void llrawproc_diso_phase_begin_locked(mlvObject_t * video, llrawprocWork
     llrawprocObject_t * shared = video->llrawproc;
     const uint64_t frame_index = mlv_pipeline_capture_get_current_frame();
 
-    scratch->phase_hint = scratch->phase_answer = scratch->phase_seen = scratch->phase_has_camera_frame = scratch->phase_held = 0;
+    scratch->phase_hint = scratch->phase_answer = scratch->phase_seen = scratch->phase_moves = scratch->phase_held = scratch->phase_has_camera_frame = 0;
     scratch->phase_read = NULL;
     if (isolated_analysis || !video->video_index || frame_index >= video->frames) return;
     if (video->MLVI.videoClass & (MLV_VIDEO_CLASS_FLAG_MCRAW | MLV_VIDEO_CLASS_FLAG_DNGSEQ)) return;

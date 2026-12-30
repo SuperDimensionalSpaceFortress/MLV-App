@@ -63,9 +63,10 @@ struct Resolved { int isoPattern; int source; int answer; int seen; int hint; in
 
 typedef void (*ReadLaw)(dualiso_full20bit_scratch_t * scratch, int again);
 
-Resolved prepare(int cached, int hint, int bright, int dark, ReadLaw read = nullptr)
+Resolved prepare(int cached, int hint, int bright, int dark, ReadLaw read = nullptr, int moves = 0)
 {
     dualiso_full20bit_scratch_t scratch = {};
+    scratch.phase_moves = moves;
     scratch.phase_hint = hint;
     scratch.phase_read = read;
     scratch.phase_answer = 3;  // both left over from another frame
@@ -533,6 +534,21 @@ TEST(DualIsoPhaseModel, ResolverUsesTheHintOnlyWhereItMeasuredNothing)
     ASSERT_EQ(static_cast<int>(DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE), kept.source);
     ASSERT_EQ(0, kept.answer);
     ASSERT_EQ(0, kept.seen);
+
+    // The same dim frame on a clip that moves: the full detector reads it (pattern 0) also without a hint or with the cached pattern
+    // as the hint, and the cache is kept.
+    for (const int hint : {0, 2})
+    {
+        const Resolved read = prepare(-2, hint, 12, 2, nullptr, 1);
+        ASSERT_EQ(-2, read.isoPattern);
+        ASSERT_EQ(static_cast<int>(DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE), read.source);
+        ASSERT_EQ(0, read.answer);
+        ASSERT_EQ(1, read.seen);
+    }
+    const uint64_t none[4] = {0, 0, 0, 0}, one[4] = {0, 9, 0, 0}, two[4] = {0, 9, 0, 1};
+    ASSERT_EQ(0, dualiso_phase_clip_moves(none));
+    ASSERT_EQ(0, dualiso_phase_clip_moves(one));
+    ASSERT_EQ(1, dualiso_phase_clip_moves(two));
 
     // A dim frame that the cheap probe can not read and the full detector can (rows 0 and 1 bright): another hint than its
     // pattern leaves the cached one, the same hint draws it. Both report what the detector named.
