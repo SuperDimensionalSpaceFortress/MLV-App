@@ -32597,8 +32597,8 @@ bool MainWindow::cpuAutoScaleControllerOwnsScale( void ) const
         m_playbackQualityMode == static_cast<int>( PlaybackQualityMode::Auto )
         && playback_auto_fast_path_diag_mode()
                != PlaybackAutoFastPathDiagnosticMode::Normal;
-    /* The loss is read last. A fault sets it before the suppression, so a fault that a worker
-     * reports while the others are read is seen here, and not only at the next frame. */
+    /* The loss is read last: GpuDeviceLossBreaker::onFault sets it before the suppression. llrawproc.c
+     * suppresses before it reports the loss; such a fault between these reads counts from the next frame. */
     const bool backendUsable = cudaPlaybackReconBackendUsable();
     const bool reconRequested = playback_recon_requested_by_environment();
     const bool cudaSuppressed = llrpGpuCudaSuppressed() != 0;
