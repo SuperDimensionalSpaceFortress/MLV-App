@@ -568,7 +568,8 @@ TEST(ThumbnailStaleResult, KeptResultOfAnotherLookIsThrownAway)
 {
     const auto flavor = [](const char *name) { return [name](ReceiptSettings &receipt) { receipt.setLookAssistFlavor(QString::fromLatin1(name)); }; };
     const std::vector<std::function<void(ReceiptSettings &)>> changes = {
-        flavor("film"), flavor("cinematic"), [](ReceiptSettings &receipt) { receipt.setLookAssistDynamic(true); }};
+        flavor("film"), flavor("cinematic"),
+        [](ReceiptSettings &receipt) { receipt.setLookAssistDynamic(!receipt.lookAssistDynamic()); }};
     for (const auto &change : changes)
     {
         KeptSession kept;
@@ -576,6 +577,7 @@ TEST(ThumbnailStaleResult, KeptResultOfAnotherLookIsThrownAway)
         kept.deliverWhileOff(iconJob(kept.clip(), 1));
         ASSERT_EQ(1, kept.pool.keptCount());
         change(kept.clip().receipt);
+        ASSERT_FALSE(look_assist_lifecycle::sameThumbnailLook(original, kept.clip().receipt, kept.session.defaultFlavor));
         kept.switchOn();
         ASSERT_EQ(0, kept.clip().icon);
         ASSERT_EQ(0, kept.pool.keptCount());
