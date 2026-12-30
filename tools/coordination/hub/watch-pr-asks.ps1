@@ -308,10 +308,10 @@ function Wait-GhOrphans {
     while ($script:orphans.Count -gt 0 -or $script:killRetries.Count -gt 0) {
         Stop-GhOrphans
         if ($script:orphans.Count -eq 0 -and $script:killRetries.Count -eq 0) { break }
-        # the sleep is cut to what is left of the budget, so the last scan runs at the bound, never a sleep later
+        # the sleep is cut to the WHOLE milliseconds left of the budget, so the last scan runs at the bound, never a sleep later; less than one is no time left (r16, pass 13 A7)
         $leftMs = 1000.0 * $GhTimeoutSec - $drain.Elapsed.TotalMilliseconds
-        if ($leftMs -le 0) { break }
-        Start-Sleep -Milliseconds ([int][Math]::Ceiling([Math]::Min(15.0, $leftMs)))
+        if ($leftMs -lt 1) { break }
+        Start-Sleep -Milliseconds ([int][Math]::Floor([Math]::Min(15.0, $leftMs)))
     }
 }
 # Kill the process tree WITHOUT waiting (r6 B7), and off this thread (pass 7 A11): every overdue call is cut off on the loop turn that sees it overdue, so no call waits behind
@@ -1049,7 +1049,8 @@ function Save-State {
         if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
         # a replacement would split a hard-linked name off into a file of its own (pass 7 A13): such a state is not written
         if (Test-StateHardLinked) { return $false }
-        $tmp = "$stateFull.tmp-$PID"
+        # one name, owned by the holder of the lock: a save that fails half-way leaves one file, and the next save writes over it and moves it away (r16, pass 13 A8)
+        $tmp = "$stateFull.tmp"
         [IO.File]::WriteAllText($tmp, ($state | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
         [IO.File]::Move($tmp, $stateFull, $true)
         return $true
