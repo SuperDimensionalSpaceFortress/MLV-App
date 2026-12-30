@@ -408,11 +408,20 @@ TEST(DualIsoPhaseModel, AskRefusesALawThatAMeasurementNextToTheFrameContradicts)
     for (const int shift : {0, 4, 8, 12})  // a vote or a sight, at full resolution or reduced
     {
         measured[10] = static_cast<uint16_t>(1 << (((law(110) + 1) & 3) + shift));
-        for (const uint32_t n : {100u, 109u, 110u, 111u, 119u, 126u}) ASSERT_EQ(0, ask(n));
-        for (const uint32_t n : {127u, 136u, 163u}) ASSERT_EQ(law(n) + 1, ask(n));  // eight measured frames are nearer
+        for (const uint32_t n : {100u, 109u, 110u, 111u, 119u, 126u, 127u}) ASSERT_EQ(0, ask(n));
+        for (const uint32_t n : {128u, 136u, 163u}) ASSERT_EQ(law(n) + 1, ask(n));  // eight measured frames are nearer
         measured[10] = 0;
     }
     ASSERT_EQ(law(110) + 1, ask(110));
+    // The same on the other side: the frames 128 to 135 are eight, 129 to 135 are seven.
+    measured[45] = static_cast<uint16_t>(1 << ((law(145) + 1) & 3));
+    for (const uint32_t n : {128u, 136u, 145u, 163u}) ASSERT_EQ(0, ask(n));
+    for (const uint32_t n : {100u, 127u}) ASSERT_EQ(law(n) + 1, ask(n));
+    measured[45] = 0;
+    // Two patterns on one frame fit no law, also when one of them is the law's.
+    measured[45] = static_cast<uint16_t>((1 << law(145)) | (15 << 8));
+    ASSERT_EQ(0, ask(136));
+    measured[45] = 0;
 
     for (int i = 0; i < 4; ++i)
     {
@@ -422,6 +431,68 @@ TEST(DualIsoPhaseModel, AskRefusesALawThatAMeasurementNextToTheFrameContradicts)
         shown[i] = before;
     }
     ASSERT_EQ(law(140) + 1, ask(140));
+}
+
+// Even frames leave two steps open, 1 and 3; both give the same pattern on every even frame. What else is known about the clip has
+// to fit one and the same of them. A brute force over all steps and offsets is the oracle.
+TEST(DualIsoPhaseModel, OneStepHasToExplainAllThatWasMeasured)
+{
+    uint32_t state = 777u;
+    const auto next = [&state](uint32_t range) { state = state * 1664525u + 1013904223u; return (state >> 16) % range; };
+    int drawn = 0, split = 0;
+    for (int round = 0; round < 20000; ++round)
+    {
+        const uint32_t offset = next(4);
+        dualiso_phase_model_t model = {};
+        std::vector<uint16_t> measured(64, 0);
+        for (uint32_t n = 32; n < 64; n += 2)
+        {
+            voteNow(&model, kFull, n, lawPattern(offset, 1, n));
+            measured[n] = static_cast<uint16_t>(1 << lawPattern(offset, 1, n));
+        }
+        uint64_t shown[4] = {0, 0, 0, 0};
+        const uint32_t asked = 2 * next(16);
+        std::vector<std::pair<uint32_t, int>> seen;
+        for (uint32_t k = next(4); k > 0; --k)  // frames around the asked one, each from step 1 or 3, some from none
+        {
+            const uint32_t n = next(32);
+            const int pattern = next(8) ? lawPattern(offset, next(2) ? 1 : 3, n) : static_cast<int>(next(4));
+            seen.push_back({n, pattern});
+            if (next(2)) shown[pattern] = n + 1;
+            measured[n] = static_cast<uint16_t>(measured[n] | 1 << (pattern + 4 * next(4)));
+        }
+        bool one = false, each = true;
+        std::vector<bool> explained(seen.size(), false);
+        for (const uint32_t s : {1u, 3u})
+        {
+            bool all = true;
+            for (size_t k = 0; k < seen.size(); ++k)
+            {
+                const bool fits = lawPattern(offset, s, seen[k].first) == seen[k].second;
+                all = all && fits;
+                explained[k] = explained[k] || fits;
+            }
+            one = one || all;
+        }
+        for (const bool e : explained) each = each && e;
+        ASSERT_EQ(one ? lawPattern(offset, 1, asked) + 1 : 0,
+                  dualiso_phase_model_ask(&model, kFull, asked, shown, measured.data(), 0, measured.size()));
+        drawn += one;
+        split += each && !one;
+    }
+    ASSERT_TRUE(drawn > 1000);
+    ASSERT_TRUE(split > 500);
+}
+
+TEST(DualIsoPhaseModel, AVoteReportsWhetherTheVotesChanged)
+{
+    dualiso_phase_model_t model = {};
+    ASSERT_EQ(1, dualiso_phase_model_vote(&model, kFull, 5, 7, 2, 0));
+    ASSERT_EQ(0, dualiso_phase_model_vote(&model, kFull, 6, 7, 2, 1));  // measured again
+    ASSERT_EQ(1, dualiso_phase_model_vote(&model, kFull, 3, 7, 2, 1));  // an older run of it
+    ASSERT_EQ(0, dualiso_phase_model_vote(&model, kFull, 9, 8, 1, 1));  // it has left the votes before
+    ASSERT_EQ(0, dualiso_phase_model_vote(&model, kFull, 9, 8, 4, 0));
+    ASSERT_EQ(0, dualiso_phase_model_vote(nullptr, kFull, 9, 8, 1, 0));
 }
 
 TEST(DualIsoPhaseModel, OutOfRangeVotesAndNullModelsAreIgnored)
@@ -484,6 +555,24 @@ TEST(DualIsoPhaseModel, ResolverUsesTheHintOnlyWhereItMeasuredNothing)
     const Resolved changed = prepare(-1, 0, 0, 0, [](dualiso_full20bit_scratch_t * s, int again) { s->phase_hint = again ? 0 : 3; });
     ASSERT_EQ(-1, changed.isoPattern);
     ASSERT_EQ(static_cast<int>(DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE), changed.source);
+
+    // A detector without memory has not looked at the frame: the cache is kept, also where its answer would be "can not decide".
+    dualiso_debug_set_identify_storage_fails(1);
+    const Resolved noMemory = prepare(-1, 3, 0, 0);
+    dualiso_debug_set_identify_storage_fails(0);
+    ASSERT_EQ(-1, noMemory.isoPattern);
+    ASSERT_EQ(static_cast<int>(DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE), noMemory.source);
+
+    // Only a frame that would be drawn with the hint comes to place 1 of the test hook.
+    static int places[2];
+    places[0] = places[1] = 0;
+    dualiso_debug_set_phase_test_hook([](int place) { ++places[place]; });
+    (void)prepare(-2, 3, 12, 2);  // the detector names another pattern
+    ASSERT_EQ(1, places[0]);
+    ASSERT_EQ(0, places[1]);
+    (void)prepare(-1, 3, 0, 0);
+    dualiso_debug_set_phase_test_hook(nullptr);
+    ASSERT_EQ(1, places[1]);
 
     // Decided frame (rows 0 and 1 bright): the measurement wins over the hint, from a right and from a wrong cache.
     const Resolved confirmed = prepare(-1, 3, 150, 9);

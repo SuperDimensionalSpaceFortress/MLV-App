@@ -1193,13 +1193,20 @@ static uint16_t * ensure_preview_output_buffer(dualiso_preview_scratch_t * scrat
         : NULL;
 }
 
+static int g_dualiso_identify_storage_fails = 0;  /* test only, see the setter */
+
+void dualiso_debug_set_identify_storage_fails(int fails)
+{
+    __atomic_store_n(&g_dualiso_identify_storage_fails, fails, __ATOMIC_RELEASE);
+}
+
 static int * ensure_identify_histograms_scratch(dualiso_full20bit_scratch_t * scratch)
 {
     const size_t histogram_count = 4;
     const size_t histogram_bins = 16384;
     const size_t required_count = histogram_count * histogram_bins;
 
-    if (!scratch)
+    if (!scratch || __atomic_load_n(&g_dualiso_identify_storage_fails, __ATOMIC_ACQUIRE))
     {
         return NULL;
     }
@@ -7217,10 +7224,10 @@ static uint32_t dualiso_phase_vote_offset(const dualiso_phase_vote_t * vote, uin
     return ((uint32_t)vote->pattern_index - step * vote->camera_frame) & 3u;
 }
 
-void dualiso_phase_model_vote(dualiso_phase_model_t * model, int source, uint64_t serial, uint32_t camera_frame,
-                              int pattern_index, int known)
+int dualiso_phase_model_vote(dualiso_phase_model_t * model, int source, uint64_t serial, uint32_t camera_frame,
+                             int pattern_index, int known)
 {
-    if (!model || source < 0 || source > 1 || pattern_index < 0 || pattern_index > 3) return;
+    if (!model || source < 0 || source > 1 || pattern_index < 0 || pattern_index > 3) return 0;
     dualiso_phase_vote_t * votes = model->votes[source];
     int count = model->count[source];
 
@@ -7228,13 +7235,13 @@ void dualiso_phase_model_vote(dualiso_phase_model_t * model, int source, uint64_
     while (gone < count && (votes[gone].camera_frame != camera_frame || votes[gone].pattern_index != pattern_index)) gone++;
     if (gone < count)
     {
-        if (serial >= votes[gone].serial) return;  /* measured again: no new evidence */
+        if (serial >= votes[gone].serial) return 0;  /* measured again: no new evidence */
         /* an older run of the pair ended later: the vote moves to its place */
     }
     else
     {
-        if (known) return;  /* the pair is older than every vote here */
-        if (count == DUALISO_PHASE_VOTES_KEPT && serial < votes[0].serial) return;
+        if (known) return 0;  /* the pair is older than every vote here */
+        if (count == DUALISO_PHASE_VOTES_KEPT && serial < votes[0].serial) return 0;
         gone = count == DUALISO_PHASE_VOTES_KEPT ? 0 : count;  /* the oldest one goes */
     }
     if (gone < count)
@@ -7248,6 +7255,7 @@ void dualiso_phase_model_vote(dualiso_phase_model_t * model, int source, uint64_
     votes[place].camera_frame = camera_frame;
     votes[place].pattern_index = pattern_index;
     model->count[source] = count + 1;
+    return 1;
 }
 
 void dualiso_phase_model_sight(dualiso_phase_model_t * model, uint64_t serial, uint32_t camera_frame, int pattern_index)
@@ -7260,9 +7268,9 @@ void dualiso_phase_model_sight(dualiso_phase_model_t * model, uint64_t serial, u
     }
 }
 
-/* The patterns on that frame of every step that fits the votes of the source, bit 0..3. *trusted = 1 when the votes of the other
- * source and the sights leave at least one of those steps uncontradicted. */
-static int dualiso_phase_model_fitting(const dualiso_phase_model_t * model, int source, uint32_t camera_frame, int * trusted)
+/* The steps that fit the votes of the source, bit 0..3, and the offset of each one. *trusted = those of them that neither the
+ * votes of the other source nor the sights contradict. */
+static int dualiso_phase_model_steps(const dualiso_phase_model_t * model, int source, uint32_t offsets[4], int * trusted)
 {
     *trusted = 0;
     if (!model || source < 0 || source > 1 || model->count[source] < DUALISO_PHASE_VOTES_TRUSTED) return 0;
@@ -7283,7 +7291,8 @@ static int dualiso_phase_model_fitting(const dualiso_phase_model_t * model, int 
             if (dualiso_phase_vote_offset(&votes[i], s) != offset) fits = 0;
         if (!fits) continue;
 
-        fitting |= 1 << ((offset + s * camera_frame) & 3u);
+        fitting |= 1 << s;
+        offsets[s] = offset;
 
         /* The other source and the sights can only take trust away; they never pick between two steps. */
         int agrees = 1;
@@ -7292,16 +7301,28 @@ static int dualiso_phase_model_fitting(const dualiso_phase_model_t * model, int 
                 && dualiso_phase_vote_offset(&others[i], s) != offset) agrees = 0;
         for (uint32_t o = 0; o < 4; o++)
             if (o != offset && model->sights[s][o] > since) agrees = 0;
-        if (agrees) *trusted = 1;
+        if (agrees) *trusted |= 1 << s;
     }
     return fitting;
 }
 
+/* Those of the steps that explain all the patterns (bit 0..3) that were seen on that frame. */
+static int dualiso_phase_steps_left(int steps, const uint32_t offsets[4], uint32_t camera_frame, int patterns)
+{
+    for (uint32_t s = 0; s < 4; s++)
+        if ((steps & (1 << s)) && patterns != 1 << ((offsets[s] + s * camera_frame) & 3u)) steps &= ~(1 << s);
+    return steps;
+}
+
 int dualiso_phase_model_allowed(const dualiso_phase_model_t * model, int source, uint32_t camera_frame)
 {
+    uint32_t offsets[4] = {0, 0, 0, 0};
     int trusted;
-    const int fitting = dualiso_phase_model_fitting(model, source, camera_frame, &trusted);
-    return trusted ? fitting : 0;
+    const int fitting = dualiso_phase_model_steps(model, source, offsets, &trusted);
+    int patterns = 0;
+    for (uint32_t s = 0; trusted && s < 4; s++)
+        if (fitting & (1 << s)) patterns |= 1 << ((offsets[s] + s * camera_frame) & 3u);
+    return patterns;
 }
 
 int dualiso_phase_model_predict(const dualiso_phase_model_t * model, int source, uint32_t camera_frame)
@@ -7318,22 +7339,30 @@ int dualiso_phase_model_ask(const dualiso_phase_model_t * model, int source, uin
     const int hint = dualiso_phase_model_predict(model, source, camera_frame);
     const uint64_t place = (uint64_t)camera_frame - first;
     if (!hint || !measured || place >= count) return 0;
+
+    /* One step has to explain all of it: two steps that each explain a part are no law. */
+    uint32_t offsets[4] = {0, 0, 0, 0};
+    int left;
+    (void)dualiso_phase_model_steps(model, source, offsets, &left);
     for (int i = 0; i < 4; i++)
-        if (shown[i] && !(dualiso_phase_model_allowed(model, source, (uint32_t)(shown[i] - 1)) & (1 << i))) return 0;
-    for (int up = 0; up < 2; up++)
+        if (shown[i]) left = dualiso_phase_steps_left(left, offsets, (uint32_t)(shown[i] - 1), 1 << i);
+    for (int way = -1; way <= 1; way++)  /* the frames before it, the frame itself, the frames behind it */
     {
         /* One frame that fits can be chance: two laws agree on every second or every fourth frame. */
         int compared = 0;
-        for (uint64_t at = place; at < count && compared < DUALISO_PHASE_VOTES_TRUSTED; at += up ? 1 : UINT64_MAX)  /* one below 0 is past the end too */
+        for (uint64_t at = place + (uint64_t)(int64_t)way; at < count && compared < DUALISO_PHASE_VOTES_TRUSTED;
+             at += (uint64_t)(int64_t)way)  /* one below 0 is past the end too */
         {
-            if (!measured[at]) continue;
-            compared++;
-            const int pairs = measured[at] | (measured[at] >> 8);
-            const int patterns = (pairs | (pairs >> 4)) & 15;
-            if (patterns & ~dualiso_phase_model_allowed(model, source, first + (uint32_t)at)) return 0;
+            if (measured[at])
+            {
+                compared++;
+                const int pairs = measured[at] | (measured[at] >> 8);
+                left = dualiso_phase_steps_left(left, offsets, first + (uint32_t)at, (pairs | (pairs >> 4)) & 15);
+            }
+            if (!way) break;
         }
     }
-    return hint;
+    return left ? hint : 0;
 }
 
 /* What the probe looked at, for the MLVAPP_LOG_DISO_PHASE line only. */
@@ -7489,7 +7518,8 @@ static int dualiso_phase_probe(struct raw_info raw_info,
     return 1;
 }
 
-/* The pattern index the full detector names for this frame, -1 = it can not decide. */
+/* The pattern index the full detector names for this frame, -1 = it has looked and can not decide,
+ * -2 = it has not looked at the frame, because there is no memory for its histograms. */
 static int dualiso_phase_detect(struct raw_info raw_info,
                                 uint16_t * image_data,
                                 int rggb,
@@ -7497,6 +7527,7 @@ static int dualiso_phase_detect(struct raw_info raw_info,
                                 dualiso_full20bit_scratch_t * scratch)
 {
     int fresh[4];
+    if (!ensure_identify_histograms_scratch(scratch)) return -2;
     if (identify_bright_and_dark_fields(raw_info, image_data, rggb, fresh, scratch))
         for (int i = 0; i < 4; i++)
             if (memcmp(fresh, patterns[i], 4 * sizeof(int)) == 0) return i;
@@ -7656,8 +7687,9 @@ static int dualiso_resolve_iso_pattern_frame(struct raw_info raw_info,
             /* The cache would be kept here without a measurement of this frame. The clip's own law, if it
              * is known, outranks a cache that a moving clip makes wrong 3 frames in 4, but no reader:
              * the full detector looks at the frame first, and a pattern it or the probe names stands
-             * against a law that says otherwise. Then the law is asked again, because another run can
-             * have stopped it meanwhile. In every other case the frame keeps the cache. */
+             * against a law that says otherwise. A frame it could not look at (-2) keeps the cache. Then
+             * the law is asked again, because another run can have stopped it meanwhile. In every other
+             * case the frame keeps the cache. */
             if (implied != cached_idx)
             {
                 if (scratch->phase_read) scratch->phase_read(scratch, 0);
@@ -7666,9 +7698,10 @@ static int dualiso_resolve_iso_pattern_frame(struct raw_info raw_info,
                 {
                     if (!looked) named = dualiso_phase_detect(raw_info, image_data, rggb, iso_patterns, scratch);
                     if (named >= 0) scratch->phase_seen |= 1 << named;
-                    dualiso_phase_test_place(1);
-                    if (scratch->phase_read) scratch->phase_read(scratch, 1);
-                    if (scratch->phase_hint == hinted + 1 && (named < 0 || named == hinted))
+                    const int undisputed = named == -1 || named == hinted;
+                    if (undisputed) dualiso_phase_test_place(1);
+                    if (undisputed && scratch->phase_read) scratch->phase_read(scratch, 1);
+                    if (undisputed && scratch->phase_hint == hinted + 1)
                     {
                         const int predicted_pattern = -(hinted + 1);
                         memcpy(is_bright, iso_patterns[hinted], 4 * sizeof(int));

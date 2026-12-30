@@ -134,15 +134,17 @@ typedef struct
      * pattern has voted there at full resolution, bit 4..7 = on a reduced frame, bit 8..15 = the
      * same for a sight. A pair votes once in the life of the clip object, so playing it again
      * neither revives nor ends a law, and two places with one number are one frame. A law that
-     * contradicts what is written here next to a frame is not used for that frame. Made once, at the first measurement; when that
+     * contradicts what is written here next to a frame is not used for that frame. A held picture
+     * sets all of bit 8..11, which no law explains. Made once, at the first measurement; when that
      * fails (no memory, or the numbers span too much) there is never a law. */
     uint16_t * diso_phase_measured;
     int diso_phase_measured_tried;
     uint32_t diso_phase_measured_first;
     uint64_t diso_phase_measured_count;
     /* When diso_pattern was last measured by a detection without a certain camera number (a serial,
-     * 0 = never). The law has not seen that measurement:the full votes predict only when the newest of them
-     * is newer, the reduced ones when the newest of either source is. */
+     * 0 = never), a held picture included. The law has not seen that measurement: the full votes
+     * predict only when the newest of them is newer, the reduced ones when the newest of either
+     * source is. */
     uint64_t diso_phase_unseen_serial;
 
     int diso_averaging;   // dual iso interpolation method, 0 = amaze-edge, 1 = mean23

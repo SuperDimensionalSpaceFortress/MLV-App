@@ -474,20 +474,23 @@ void dualiso_debug_reset_phase_verify_env_cache(void);
  * NULL (the default) = none. */
 typedef void (*dualiso_phase_test_hook_t)(int place);
 void dualiso_debug_set_phase_test_hook(dualiso_phase_test_hook_t hook);
+/* Test-only: 1 = there is no memory for the histograms of the probe and the full detector, 0 (the default) = there is. */
+void dualiso_debug_set_identify_storage_fails(int fails);
 /* The row-pattern law (dualiso_phase_model_t), source = DUALISO_PHASE_SOURCE_*: vote with the
  * serial of the run and its measured pattern index 0..3, known = this source has voted for
- * that pair before (the model itself forgets old ones). sight: that pattern was seen on that frame,
+ * that pair before (the model itself forgets old ones); returns 1 when the votes have changed.
+ * sight: that pattern was seen on that frame,
  * and it is no vote. allowed returns the patterns that fit
  * the law on that frame (bit 0..3 = index), 0 = there is no trusted law. More than one bit is
  * set when the votes fit steps that differ on that frame. predict returns the pattern index + 1
  * when it is the only one, else 0. ask is predict for a frame that is to be drawn: whatever the
- * votes say, it returns 0 when the law contradicts the last frame that showed any of the four
- * patterns (shown[index] = camera frame + 1, 0 = none; the cached pattern is one of them), or what
- * was measured on that frame or on one of the nearest measured frames, that is up to
- * DUALISO_PHASE_VOTES_TRUSTED from that frame on in each direction.
+ * votes say, it returns 0 unless one single trusted step also explains the last frame that showed
+ * each of the four patterns (shown[index] = camera frame + 1, 0 = none; the cached pattern is one of
+ * them), what was measured on that frame, and what was measured on the nearest measured frames, that
+ * is up to DUALISO_PHASE_VOTES_TRUSTED of them on each side of it.
  * measured has one entry per camera frame from first on, bits as diso_phase_measured. */
-void dualiso_phase_model_vote(dualiso_phase_model_t * model, int source, uint64_t serial, uint32_t camera_frame,
-                              int pattern_index, int known);
+int dualiso_phase_model_vote(dualiso_phase_model_t * model, int source, uint64_t serial, uint32_t camera_frame,
+                             int pattern_index, int known);
 void dualiso_phase_model_sight(dualiso_phase_model_t * model, uint64_t serial, uint32_t camera_frame, int pattern_index);
 int dualiso_phase_model_allowed(const dualiso_phase_model_t * model, int source, uint32_t camera_frame);
 int dualiso_phase_model_predict(const dualiso_phase_model_t * model, int source, uint32_t camera_frame);

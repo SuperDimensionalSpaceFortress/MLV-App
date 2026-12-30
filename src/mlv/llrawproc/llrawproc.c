@@ -6529,6 +6529,12 @@ static void llrawproc_publish_worker_results(mlvObject_t * video,
     g_llrawproc_debug_runtime_publish_count++;
 }
 
+/* A numbered frame that was marked bad since its run started counts as a held picture from then on. */
+static void llrawproc_diso_phase_recheck(mlvObject_t * video, dualiso_full20bit_scratch_t * scratch)
+{
+    if (!g_llrawproc_dng_export_active && mlvFrameIsKnownBad(video, mlv_pipeline_capture_get_current_frame())) scratch->phase_held = 1;
+}
+
 /* DUALISO-DIM-STRETCH-FROZEN-ROW-PHASE-1. scratch->phase_read, called by the resolver with no lock held. A reduced frame reads
  * its own votes first; the shrink keeps the row pattern index, so the full ones are a valid fallback. */
 static void llrawproc_diso_phase_read(dualiso_full20bit_scratch_t * scratch, int again)
@@ -6536,11 +6542,12 @@ static void llrawproc_diso_phase_read(dualiso_full20bit_scratch_t * scratch, int
     mlvObject_t * video = scratch->phase_clip;
     const llrawprocObject_t * shared = video->llrawproc;
     pthread_mutex_lock(&video->llrawproc_mutex);
-    if (!again || shared->diso_phase_changes != scratch->phase_changes) scratch->phase_hint = 0;
+    llrawproc_diso_phase_recheck(video, scratch);
+    if (!again || scratch->phase_held || shared->diso_phase_changes != scratch->phase_changes) scratch->phase_hint = 0;
     scratch->phase_changes = shared->diso_phase_changes;
     const int full_later = llrawproc_diso_phase_saw_later(shared, DUALISO_PHASE_SOURCE_FULL);
     const int reduced_later = full_later || llrawproc_diso_phase_saw_later(shared, DUALISO_PHASE_SOURCE_REDUCED);
-    for (int reduced = scratch->phase_reduced; !again && !scratch->phase_hint && reduced >= 0; reduced--)
+    for (int reduced = scratch->phase_reduced; !again && !scratch->phase_held && !scratch->phase_hint && reduced >= 0; reduced--)
     {
         if (!(reduced ? reduced_later : full_later)) continue;
         scratch->phase_hint = dualiso_phase_model_ask(&shared->diso_phase, reduced ? DUALISO_PHASE_SOURCE_REDUCED : DUALISO_PHASE_SOURCE_FULL,
@@ -6556,23 +6563,19 @@ static void llrawproc_diso_phase_read(dualiso_full20bit_scratch_t * scratch, int
  * votes. The same holds for a known-bad frame: the clip names the good frame that is held in its place (lock-free lookup), but
  * when frames were marked bad after the decode, that is not the one whose pixels are here. A bad mark is final, so a frame that
  * is not bad now was decoded under its own number. A DNG export decodes the entry itself. */
-static void llrawproc_diso_phase_begin_locked(mlvObject_t * video,
-                                              llrawprocWorkerState_t * worker,
-                                              int reduced,
-                                              int isolated_analysis)
+static void llrawproc_diso_phase_begin_locked(mlvObject_t * video, llrawprocWorkerState_t * worker,
+                                              int reduced, int isolated_analysis)
 {
     dualiso_full20bit_scratch_t * scratch = &worker->diso_full20bit_scratch;
     llrawprocObject_t * shared = video->llrawproc;
     const uint64_t frame_index = mlv_pipeline_capture_get_current_frame();
 
-    scratch->phase_hint = scratch->phase_answer = scratch->phase_seen = scratch->phase_has_camera_frame = 0;
-    scratch->phase_camera_frame = 0;
+    scratch->phase_hint = scratch->phase_answer = scratch->phase_seen = scratch->phase_has_camera_frame = scratch->phase_held = 0;
     scratch->phase_read = NULL;
     if (isolated_analysis || !video->video_index || frame_index >= video->frames) return;
     if (video->MLVI.videoClass & (MLV_VIDEO_CLASS_FLAG_MCRAW | MLV_VIDEO_CLASS_FLAG_DNGSEQ)) return;
 
-    const int64_t source = g_llrawproc_dng_export_active ? (int64_t)frame_index
-                                                         : mlvResolveDisplayFrame(video, frame_index);
+    const int64_t source = g_llrawproc_dng_export_active ? (int64_t)frame_index : mlvResolveDisplayFrame(video, frame_index);
     if (source < 0) return;
 
     scratch->phase_has_camera_frame = 1;
@@ -6582,9 +6585,8 @@ static void llrawproc_diso_phase_begin_locked(mlvObject_t * video,
     scratch->phase_clip = video;
     scratch->phase_reduced = reduced;
     /* The one-time histogram match reads the row pattern and its result is kept for the clip: never from a prediction. */
-    if (!scratch->phase_held && !(shared->diso_auto_correction == -2
-                                  && (shared->diso_ev_correction == 1.0 || shared->diso_black_delta == -1)))
-        scratch->phase_read = llrawproc_diso_phase_read;
+    if (shared->diso_auto_correction == -2 && (shared->diso_ev_correction == 1.0 || shared->diso_black_delta == -1)) return;
+    if (!scratch->phase_held) scratch->phase_read = llrawproc_diso_phase_read;
 }
 
 /* The most camera numbers a clip may span. A clip that spans more has a damaged number in its index. */
@@ -6609,30 +6611,28 @@ static void llrawproc_diso_phase_measured_init(const mlvObject_t * video)
     shared->diso_phase_measured_count = shared->diso_phase_measured ? numbers : 0;
 }
 
-/* Called with llrawproc_mutex held: this run saw that pattern on its numbered frame. It is a vote, or else a sight, when this
- * source has not seen that pair before in the life of the clip object; a known vote can only become older. The first time that a
- * held picture shows a pair, the law is stopped too: the number can be the wrong one. */
+/* Called with llrawproc_mutex held: this run saw that pattern on its numbered frame. A pair that is new to this source is a vote or
+ * else a sight; a known vote can only become older, and what changes nothing is no news. A held picture can only end trust: near its
+ * number, which can be the wrong one, no law is used any more (all four patterns count as seen there). */
 static void llrawproc_diso_phase_saw_locked(llrawprocObject_t * shared, const dualiso_full20bit_scratch_t * scratch,
                                             int reduced, int pattern_index, int vote)
 {
     const uint64_t place = (uint64_t)scratch->phase_camera_frame - shared->diso_phase_measured_first;
     if (place >= shared->diso_phase_measured_count) return;
     uint16_t * const measured = &shared->diso_phase_measured[place];
-    const int pair = 1 << (pattern_index + (reduced ? 4 : 0));
-    const int known = (*measured & (vote ? pair : pair | (pair << 8))) != 0;
-    int news = vote;
-    for (int source = 0; source < 2; source++)
-    {
-        const int allowed = dualiso_phase_model_allowed(&shared->diso_phase, source, scratch->phase_camera_frame);
-        if (allowed && allowed != 1 << pattern_index) news = 1;  /* it takes trust away */
-    }
-    *measured |= (uint16_t)(vote ? pair : pair << 8);
-    shared->diso_phase_shown[pattern_index] = (uint64_t)scratch->phase_camera_frame + 1;
-    if (news) shared->diso_phase_changes++;
-    if (vote) dualiso_phase_model_vote(&shared->diso_phase, reduced ? DUALISO_PHASE_SOURCE_REDUCED : DUALISO_PHASE_SOURCE_FULL,
-                                       scratch->phase_serial, scratch->phase_camera_frame, pattern_index, known);
+    const uint64_t shown = (uint64_t)scratch->phase_camera_frame + 1;
+    const int pair = 1 << (pattern_index + (reduced ? 4 : 0)), bit = vote ? pair : pair << 8;
+    const int known = (*measured & (pair | bit)) != 0;
+    const int replay = (*measured & bit) && shared->diso_phase_shown[pattern_index] == shown;
+    int news = 0;
+    for (int source = 0; !replay && source < 2; source++)  /* does it take trust away? */
+        if (dualiso_phase_model_allowed(&shared->diso_phase, source, scratch->phase_camera_frame) & ~(1 << pattern_index)) news = 1;
+    *measured |= (uint16_t)(scratch->phase_held ? 15 << 8 : bit);
+    if (!scratch->phase_held) shared->diso_phase_shown[pattern_index] = shown;
+    if (vote) news |= dualiso_phase_model_vote(&shared->diso_phase, reduced ? DUALISO_PHASE_SOURCE_REDUCED : DUALISO_PHASE_SOURCE_FULL,
+                                               scratch->phase_serial, scratch->phase_camera_frame, pattern_index, known);
     else if (!known) dualiso_phase_model_sight(&shared->diso_phase, scratch->phase_serial, scratch->phase_camera_frame, pattern_index);
-    if (scratch->phase_held && !known) llrawproc_diso_phase_stop_locked(shared);
+    if (news) shared->diso_phase_changes++;
 }
 
 /* 1 when this run applied the recon on a numbered frame and saw a row pattern on it. */
@@ -6644,17 +6644,17 @@ static int llrawproc_diso_phase_saw(const llrawprocWorkerState_t * worker)
 }
 
 /* Called with llrawproc_mutex held, once at the end of a run, before its results are published. pattern_published: the run
- * puts a new pattern into the shared object. */
-static void llrawproc_diso_phase_end_locked(mlvObject_t * video, const llrawprocWorkerState_t * worker, int reduced,
-                                            int pattern_published)
+ * puts a new pattern into the shared object. A pattern on a held picture always stops the law. */
+static void llrawproc_diso_phase_end_locked(mlvObject_t * video, llrawprocWorkerState_t * worker, int reduced, int pattern_published)
 {
-    const dualiso_full20bit_scratch_t * scratch = &worker->diso_full20bit_scratch;
+    dualiso_full20bit_scratch_t * scratch = &worker->diso_full20bit_scratch;
     const int saw = llrawproc_diso_phase_saw(worker);
+    if (saw) llrawproc_diso_phase_recheck(video, scratch);
     if (saw && !video->llrawproc->diso_phase_measured_tried) llrawproc_diso_phase_measured_init(video);
     for (int i = 0; saw && i < 4; i++)
         if (scratch->phase_answer == i + 1) llrawproc_diso_phase_saw_locked(video->llrawproc, scratch, reduced, i, !scratch->phase_held);
         else if (scratch->phase_seen & (1 << i)) llrawproc_diso_phase_saw_locked(video->llrawproc, scratch, reduced, i, 0);
-    if (pattern_published && !(saw && scratch->phase_answer)) llrawproc_diso_phase_stop_locked(video->llrawproc);
+    if (saw ? scratch->phase_held || (pattern_published && !scratch->phase_answer) : pattern_published) llrawproc_diso_phase_stop_locked(video->llrawproc);
 }
 
 /* Points the worker at a private copy of the shared object: every scalar copied, the two pixel maps deep-copied into the

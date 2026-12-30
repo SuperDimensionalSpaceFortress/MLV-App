@@ -139,7 +139,8 @@ static int run_synthetic(int bright_signal, int dark_signal, int steps, const Di
         dualiso_debug_reset_full20bit_timing();
         scratch.phase_answer = 0;
         scratch.phase_hint = dim ? dualiso_phase_model_predict(&model, DUALISO_PHASE_SOURCE_FULL, (uint32_t)step) : 0;
-        const bool asks_detector = scratch.phase_hint > 0 && -scratch.phase_hint != iso_pattern;
+        /* without a cached pattern the full detector always looks */
+        const bool asks_detector = iso_pattern == 0 || (scratch.phase_hint > 0 && -scratch.phase_hint != iso_pattern);
         scratch.phase_has_camera_frame = 1;
         scratch.phase_camera_frame = (uint32_t)step;
         const int prepared =
