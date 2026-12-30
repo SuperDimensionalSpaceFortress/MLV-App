@@ -12,6 +12,7 @@ import random
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -2843,12 +2844,13 @@ function Stop-GhOrphans {
     $script:ms += $script:scanCost
 }
 function Start-Sleep { param([int]$Milliseconds = 0)
-    if ($Milliseconds -lt 1 -or $Milliseconds -gt [Math]::Ceiling($script:budgetMs - $script:ms)) { $script:overSleeps++ }
+    if ($Milliseconds -lt 1 -or $Milliseconds -gt $script:budgetMs - $script:ms) { $script:overSleeps++ }
     $script:ms += $Milliseconds + $script:overshoot }
 $bad = [Collections.Generic.List[string]]::new(); $points = 0
 $script:killRetries = [Collections.Generic.List[object]]::new()
 foreach ($GhTimeoutSec in 1, 2) {
-    foreach ($cost in 0, 1, 7) {
+    # fractional costs put the clock between two whole milliseconds, on both sides of the bound (r16, pass 13 A7)
+    foreach ($cost in 0, 0.25, 0.75, 1, 7) {
         foreach ($over in 0, 6) {
             $script:budgetMs = $GhTimeoutSec * 1000
             foreach ($ready in @(0, 1, 500) + @(($script:budgetMs - 40)..($script:budgetMs + 40)) + @(10000000)) {
@@ -3033,6 +3035,190 @@ class TestAdversaryR15(WatchCase):
         self.assertGreater(int(m.group(1)), 2000)
         self.assertGreater(int(m.group(3)), 200, 'the generator must build quotes that do not start their line')
         self.assertEqual(int(m.group(4)), 0, r.stdout)
+
+
+def quote_cases(seed=1072, n=260):
+    """Generated comment sets with an exact oracle: which asks stay open when a reply quotes lines that asks, chatter, review chatter, earlier replies or nobody carry?"""
+    rng = random.Random(seed)
+    lines = [f'Generated evidence line {w} about the nightly build.' for w in ('one', 'two', 'three', 'four')]
+    short = ['Looks fine now.', 'Rebased today.']
+    pick = lambda: [l for l in lines if rng.random() < 0.35]
+    cases = []
+    for k in range(n):
+        pr = 2000 + k
+        text = lambda head, own: '\n\n'.join([head, *own])
+        asks = {ID_A: pick()}
+        issues = [comment(ID_A, OWNER, text(ASK_A, asks[ID_A]), created=T0)]
+        pulls, others = [], []
+        if rng.random() < 0.4:
+            asks[ID_B] = pick()
+            (issues if rng.random() < 0.5 else pulls).append(comment(ID_B, OWNER, text(ASK_B, asks[ID_B]), created=T1))
+        for cid, kind in ((5000005, 'issue'), (5000006, 'review'), (5000007, 'answer')):
+            if rng.random() < 0.3:
+                own = pick()
+                others.append(own)
+                # the earlier answer names a comment that is no ask, so it closes nothing itself
+                head = 'ACK: comment 7777777' if kind == 'answer' else 'Status note.'
+                (pulls if kind == 'review' else issues).append(comment(cid, OWNER, text(head, own + short[:1]), created=T1))
+        quoted = rng.sample(lines + short, rng.choice([0, 1, 1, 1, 2]))
+        issues.append(comment(5000009, OWNER, '\n\n'.join(['ACK: noted.', *(f'> {q}' for q in quoted)]), created=T3))
+        closed = set()
+        if not quoted:
+            closed = set(asks) if len(asks) == 1 else set()
+        for q in quoted:
+            carriers = [a for a, own in asks.items() if q in own]
+            if q in lines and len(carriers) == 1 and not any(q in own for own in others):
+                closed.add(carriers[0])
+        cases.append({'pr': pr, 'issues': issues, 'pulls': pulls, 'quoted': quoted, 'open': sorted(str(a) for a in asks if a not in closed)})
+    return cases
+
+
+# A stand-in for gh, run as `python api -i ... <endpoint>` (cwd = the test's temp dir): it answers from files, and before one named answer it does what a watcher's save does.
+FAKE_GH_API = r'''
+import os, pathlib, sys
+fx = pathlib.Path(os.environ['FAKE_FX'])
+url = sys.argv[-1]
+name = 'open-prs' if '/pulls?' in url else 'issues' if '/issues/' in url else 'pulls'
+if name == os.environ['FAKE_WRITE_AT']:
+    state, new = pathlib.Path(os.environ['FAKE_STATE']), pathlib.Path(os.environ['FAKE_NEW'])
+    if new.exists():
+        state.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(new, state)
+    else:
+        state.unlink()
+sys.stdout.buffer.write((fx / f'{name}.resp.txt').read_bytes())
+'''
+
+
+class TestAdversaryR16(WatchCase):
+    """Adversary pass on b14656933 (A2, A4, A7, A8): a quote of a line that is not the ask's alone closes nothing; an assert whose state was replaced while it read is no
+    clean result; the drain keeps its budget at fractions of a millisecond; a failed save leaves at most one temporary file."""
+    woken = TestReplyTargeting.woken
+    unhandled = TestReplyTargeting.unhandled
+    both_modes = TestReplyTargeting.both_modes
+    LINE = 'The dashboard review is completed.'
+
+    def one_ask(self, pr, reply, chatter=(), review=(), ask=ASK_A, **kw):
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.pulls(pr, list(review), etag='"p1"')
+        self.issues(pr, [comment(ID_A, OWNER, ask, created=T0), *chatter, comment(5000009, OWNER, reply, created=T3)], **kw)
+
+    # A2: only a quoted line that the ask ALONE carries names it; any other quote was pointed at something else, so it never closes the ask by the bare rule either
+    def test_r16_a2_a_quote_of_a_line_that_is_not_the_asks_alone_closes_nothing(self):
+        line, both = self.LINE, f'{ASK_A}\n{self.LINE}'
+        quote = f'ACK: completed.\n\n> {line}'
+        chat = comment(5000003, OWNER, line, created=T1)
+        cases = {
+            'chatter': dict(reply=quote, chatter=[chat]),
+            'chatter-and-ask': dict(reply=quote, chatter=[chat], ask=both),
+            'review-chatter': dict(reply=quote, review=[chat]),
+            'review-chatter-and-ask': dict(reply=quote, review=[chat], ask=both),
+            'earlier-answer-and-ask': dict(reply=quote, chatter=[comment(5000003, OWNER, f'ACK: comment 7777777\n\n{line}', created=T1)], ask=both),
+            'long-chatter-and-ask': dict(reply=quote, chatter=[comment(5000003, OWNER, '\n'.join(f'Filler line number {i:04d} of the log' for i in range(401)) + f'\n{line}', created=T1)], ask=both),
+            'another-account': dict(reply=quote, chatter=[comment(5000003, 'someone-else', line, created=T1)]),
+            'nobody': dict(reply=quote),
+            'short-chatter': dict(reply='ACK: completed.\n\n> Looks fine now.', chatter=[comment(5000003, OWNER, 'Looks fine now.', created=T1)]),
+        }
+        for k, (name, kw) in enumerate(cases.items()):
+            with self.subTest(name=name):
+                self.one_ask(901 + k, **kw)
+                self.both_modes(901 + k, [ID_A])
+
+    def test_r16_a2_the_asks_own_line_and_a_bare_ack_still_close_beside_chatter(self):
+        chat = comment(5000003, OWNER, self.LINE, created=T1)
+        own = ASK_A.split('\n\n')[1]
+        for k, reply in enumerate([f'ACK: completed.\n\n> {own}', 'ACK: completed.', f'ACK: completed.\n\n> {own}\n> {self.LINE}']):
+            with self.subTest(reply=reply):
+                self.one_ask(911 + k, reply, chatter=[chat])
+                self.both_modes(911 + k, [])
+
+    def test_r16_a2_the_lines_of_chatter_survive_the_state_cache_on_a_304(self):
+        pr = 915
+        chat = comment(5000003, OWNER, self.LINE, created=T1)
+        self.one_ask(pr, 'ACK: comment 7777777', review=[chat], ask=f'{ASK_A}\n{self.LINE}')
+        self.watch()
+        self.one_ask(pr, f'ACK: completed.\n\n> {self.LINE}', ask=f'{ASK_A}\n{self.LINE}', etag='"e2"')
+        self.pulls(pr, None, status='304 Not Modified', etag='"p1"')
+        code, out, err = self.watch('-AssertNoUnhandled', str(pr))
+        self.assertEqual(self.unhandled(out), [str(ID_A)], out + err)
+        self.assertEqual(code, 10, out + err)
+
+    def test_r16_a2_generated_quotes_match_the_oracle(self):
+        cases = quote_cases()
+        self.open_list(*((c['pr'], f"product/CARD-T{c['pr']}") for c in cases))
+        for c in cases:
+            self.issues(c['pr'], c['issues'])
+            self.pulls(c['pr'], c['pulls'])
+        code, out, err = self.watch(timeout=540)
+        self.assertRegex(out, r'(?m)^WATCH_DONE new=\d+ unknown=0 ', out[-1500:] + err)
+        got = {}
+        for pr, cid in re.findall(r'(?m)^NEWASK pr=(\d+) .*?comment=(\d+)', out):
+            got.setdefault(int(pr), []).append(cid)
+        self.assertGreater(sum(1 for c in cases if c['quoted'] and not c['open']), 10, 'the generator must also build quotes that close every ask')
+        bad = [(c['pr'], c['quoted'], c['open'], sorted(got.get(c['pr'], []))) for c in cases if sorted(got.get(c['pr'], [])) != c['open']]
+        self.assertEqual(bad[:8], [], f'{len(bad)} of {len(cases)} generated replies disagree with the oracle')
+
+    # A4: the state is read before the comments; a watcher save in between holds a deleted rival this assert would never know about
+    def race(self, pr, write_at, seen_by_watcher, start_state=True):
+        """Assert on A plus a bare ACK, while a watcher save that saw <seen_by_watcher> lands just before the answer named <write_at>. None = the state file goes away."""
+        old, new, ack = self.tmp / 'old.json', self.tmp / 'new.json', comment(5000009, OWNER, 'ACK: on it', created=T3)
+        ask = comment(ID_A, OWNER, ASK_A, created=T0)
+        self.open_list((pr, f'product/CARD-T{pr}'))
+        self.pulls(pr, [])
+        for path, rows in ((old, [ask]), (new, seen_by_watcher)):
+            path.unlink(missing_ok=True)
+            self.state.unlink(missing_ok=True)
+            if rows is not None:
+                self.issues(pr, rows)
+                self.watch()
+                os.replace(self.state, path)
+        if start_state:
+            os.replace(old, self.state)
+        live = self.tmp / 'live'
+        live.mkdir(exist_ok=True)
+        for name, body in (('open-prs', [{'number': pr, 'head': {'ref': f'product/CARD-T{pr}'}}]), ('issues', [ask, ack]), ('pulls', [])):
+            (live / f'{name}.resp.txt').write_text(resp(body, etag=f'"live-{name}"'), encoding='utf-8', newline='')
+        (self.tmp / 'api').write_text(FAKE_GH_API, encoding='utf-8')
+        env = {'FAKE_FX': str(live), 'FAKE_WRITE_AT': write_at, 'FAKE_STATE': str(self.state), 'FAKE_NEW': str(new)}
+        return self.run_watch('-GhExe', sys.executable, '-AssertNoUnhandled', str(pr), extra_env=env)
+
+    def test_r16_a4_a_state_saved_between_the_reads_of_an_assert_is_never_a_clean_result(self):
+        both = [comment(ID_A, OWNER, ASK_A, created=T0), comment(ID_B, OWNER, ASK_B, created=T1), comment(5000009, OWNER, 'ACK: on it', created=T3)]
+        cases = [(at, both, True) for at in ('open-prs', 'issues', 'pulls')] + [('issues', both, False), ('issues', None, True)]
+        for k, (at, rows, start) in enumerate(cases):
+            with self.subTest(write_at=at, start_state=start, removed=rows is None):
+                code, out, err = self.race(920 + k, at, rows, start)
+                self.assertEqual(code, 20, out + err)
+                self.assertRegex(out, rf'(?m)^UNKNOWN pr={920 + k} reason=state-changed-during-assert ')
+                self.assertRegex(out.strip().splitlines()[-1], rf'^ASSERT pr={920 + k} unhandled=\d+ unknown=1$')
+
+    def test_r16_a4_an_assert_whose_state_stays_the_same_is_clean(self):
+        both = [comment(ID_A, OWNER, ASK_A, created=T0), comment(5000009, OWNER, 'ACK: on it', created=T3)]
+        code, out, err = self.race(930, 'never', both)
+        self.assertEqual(code, 0, out + err)
+        self.assertRegex(out, r'(?m)^ASSERT pr=930 unhandled=0 unknown=0$')
+
+    # A8: a reader that holds the state file makes the replacement fail; however many watchers try, one temporary file is left, and the next good save takes it away
+    def test_r16_a8_failed_saves_leave_one_temporary_file_and_the_next_save_removes_it(self):
+        self.open_list((940, 'product/CARD-T940'))
+        self.issues(940, [comment(ID_A, OWNER, ASK_A, created=T0)])
+        self.pulls(940, [])
+        self.watch()
+        holder = subprocess.Popen([*PWSH, '-Command', f"$f = [IO.File]::Open('{self.state}', 'Open', 'Read', 'Read'); Write-Output 'held'; [Console]::Out.Flush(); Start-Sleep -Seconds 240"],
+                                  stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.stdout.close)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline().strip(), 'held')
+        for _ in range(3):
+            code, out, err = self.watch()
+            self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=state-write-failed', out + err)
+        temps = lambda: [p.name for p in self.state.parent.iterdir() if '.tmp' in p.name]
+        self.assertLessEqual(len(temps()), 1, temps())
+        holder.kill()
+        holder.wait()
+        code, out, err = self.watch()
+        self.assertNotIn('state-write-failed', out)
+        self.assertEqual(temps(), [])
 
 
 if __name__ == '__main__':
