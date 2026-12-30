@@ -1923,8 +1923,9 @@ TEST(LookAssistSamplerProcess, AFileOfAReceiptHoldsTheKeysOfItsPendingCurve)
 }
 
 // The window waits while the curve of a file is measured, so the measurement ends at a limit. The clock here is the count of the questions
-// for the time, which come before each read and each frame: no result depends on how fast the machine is. The limit goes over the whole
-// measurement, from the first question to past the last one.
+// for the time, which come before each read and each frame: no result depends on how fast the machine is. The open on this thread and the
+// sampler on its own threads ask apart, so each has its own clock, and the limit goes over all of each, from the first question to past the
+// last one. With one clock for both, a sampler that never asks would stop that clock, and the open would seem to keep every limit.
 TEST(LookAssistSamplerProcess, AFileWaitsForItsCurveNoLongerThanTheLimit)
 {
     if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
@@ -1938,34 +1939,40 @@ TEST(LookAssistSamplerProcess, AFileWaitsForItsCurveNoLongerThanTheLimit)
     ReceiptSettings row = deferred.grade;
     row.setPendingLookCurve({std::make_shared<const LookAssistCurveInputs>(deferred.inputs()), {}});
 
-    std::atomic<qint64> asked{0};
-    const auto finish = [&](ReceiptSettings &file, qint64 limit) {
-        asked = 0;
-        return Sampler::finishForFile(file, path, [&asked, limit] { return ++asked > limit; });
-    };
-    ReceiptSettings whole = row;
-    ASSERT_TRUE(finish(whole, std::numeric_limits<qint64>::max()));
-    ASSERT_FALSE(whole.lookAssistKeyframes().isEmpty());
-    const qint64 all = asked;
-    const int steps = 16;
-    ASSERT_TRUE(all >= 2 * steps);
-    qint64 most = 0;
-    for (int i = 0; i < steps; ++i)
+    const std::thread::id here = std::this_thread::get_id();
+    for (const bool ofSampler : {true, false})
     {
-        const qint64 limit = all * i / steps;
-        ReceiptSettings late = row;
-        ASSERT_FALSE(finish(late, limit));
-        // Nothing of a curve goes into the file, and the rest of the receipt stays.
-        ASSERT_TRUE(late.lookAssistKeyframes().isEmpty() && late.pendingLookCurve().inputs != nullptr);
-        ASSERT_EQ(row.exposure(), late.exposure());
-        most = std::max(most, asked - limit);
+        std::atomic<qint64> asked{0};
+        const auto finish = [&](ReceiptSettings &file, qint64 limit) {
+            asked = 0;
+            return Sampler::finishForFile(file, path, [&asked, limit, here, ofSampler] {
+                return ofSampler == (std::this_thread::get_id() != here) && ++asked > limit;
+            });
+        };
+        ReceiptSettings whole = row;
+        ASSERT_TRUE(finish(whole, std::numeric_limits<qint64>::max()));
+        ASSERT_FALSE(whole.lookAssistKeyframes().isEmpty());
+        const qint64 all = asked;
+        const int steps = 8;
+        qint64 most = 0;
+        for (int i = 0; i < steps; ++i)
+        {
+            const qint64 limit = all * i / steps;
+            ReceiptSettings late = row;
+            ASSERT_FALSE(finish(late, limit));
+            // Nothing of a curve goes into the file, and the rest of the receipt stays.
+            ASSERT_TRUE(late.lookAssistKeyframes().isEmpty() && late.pendingLookCurve().inputs != nullptr);
+            ASSERT_EQ(row.exposure(), late.exposure());
+            most = std::max(most, asked - limit);
+        }
+        std::printf("sampler=%d asked=%lld after the limit at most=%lld\n", int(ofSampler), static_cast<long long>(all),
+                    static_cast<long long>(most));
+        // Each of them stops soon after the limit, however much work was left: at the first steps that is nearly all of it.
+        ASSERT_TRUE(all >= 2 * steps && most * 2 < all);
+        ReceiptSettings inTime = row;
+        ASSERT_TRUE(finish(inTime, 2 * all));
+        ASSERT_EQ(whole.lookAssistKeyframes().toStdString(), inTime.lookAssistKeyframes().toStdString());
     }
-    std::printf("asked=%lld after the limit at most=%lld\n", static_cast<long long>(all), static_cast<long long>(most));
-    // Each of them stops soon after the limit, however much work was left: at the first steps that is nearly all of it.
-    ASSERT_TRUE(most * 2 < all);
-    ReceiptSettings inTime = row;
-    ASSERT_TRUE(finish(inTime, 2 * all));
-    ASSERT_EQ(whole.lookAssistKeyframes().toStdString(), inTime.lookAssistKeyframes().toStdString());
 }
 
 // Adversary A3 on 4c5c87b9: the system gives no thread for the worker. The request is then answered as any other sample that failed, and
