@@ -38,8 +38,8 @@ GpuDeviceLossBreakerCore::CardRead readNvidiaCardInventory(int timeoutMs);
  *  Core Profile, never 3.3 Compatibility), reports unavailable cleanly at startup. */
 HardwareGpuProbe probeHardwareDisplayAdapter(int timeoutMs);
 
-/*! PLAYBACK-BACKEND-SETTING-UI-1 r15 (Grok G9): tests only. Runs between the read worker's start and its detach; a
- *  std::system_error it throws stands for a detach that failed (detachOrKeep keeps the worker). nullptr turns it off. */
+/*! Tests only. Runs on the starting thread right after the read worker was started; nullptr turns it off. The worker is created
+ *  detached, so there is no detach any more; the name is from the time when there was one. */
 void setBeforeDetachForTesting(void (*hook)(void));
 
 } // namespace GpuCardIdentity
