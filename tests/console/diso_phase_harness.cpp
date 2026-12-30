@@ -167,7 +167,23 @@ int main(int argc, char ** argv)
             return 2;
         }
         DimStretch dim = {};
-        if (argc == 9) dim = {atoi(argv[5]), atoi(argv[6]), atoi(argv[7]), atoi(argv[8])};
+        if (argc == 9)
+        {
+            int values[4] = {0, 0, 0, 0};
+            for (int i = 0; i < 4; i++)
+            {
+                char * end = nullptr;
+                const long value = strtol(argv[5 + i], &end, 10);
+                // Two signals above black, at most the 14 bit range; a first step and a length.
+                if (end == argv[5 + i] || *end || value < 0 || value > (i < 2 ? 16383L : 1000000L))
+                {
+                    fprintf(stderr, "bad dim stretch value: %s\n", argv[5 + i]);
+                    return 2;
+                }
+                values[i] = (int)value;
+            }
+            dim = {values[0], values[1], values[2], values[3]};
+        }
         return run_synthetic(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]), argc == 9 ? &dim : nullptr);
     }
     if (argc < 5)

@@ -2336,6 +2336,8 @@ void RenderFrameThread::decodeFrameForWorker( const DecodeQueueEntry &entry )
     slot.reconProvenance.acquisitionSucceeded = false;
     slot.reconProvenance.settingsAtDecode =
         m_pMlvObject ? getMlvLlrawprocSettingsFingerprint( m_pMlvObject ) : 0;
+    slot.reconProvenance.phaseWithdrawals =
+        m_pMlvObject ? llrpDualIsoPhaseWithdrawals( m_pMlvObject->llrawproc ) : 0;
     slot.rawDecodeTelemetry = FrameSlot::RawUint16DecodeTelemetry();
     if( rawPixelCount > 0 && m_pMlvObject )
     {
@@ -6096,6 +6098,7 @@ bad_frame_redraw:
         }
         else if( decodedRawFrame )
         {
+            llrpDualIsoPhaseNotePicture( m_pMlvObject->llrawproc, reconProvenance.phaseWithdrawals );
             if( decodedRawFrameAlreadyReconned && slot.reducedReconScale > 1 )
             {
                 /* rawImage16 is NOT a reconstruction here; only the reduced

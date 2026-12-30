@@ -204,6 +204,7 @@ typedef struct {
     /* Windowed cache start frame and generation used to invalidate in-flight work when it shifts */
     uint64_t cache_start_frame;
     uint32_t cache_generation;
+    uint32_t cache_phase_withdrawals; /* llrpDualIsoPhaseWithdrawals the cached RGB frames are good for (g_mutexFind) */
 
     uint8_t * cached_frames; /* Basically an array with as many elements as frames, cache states are defined above */
 

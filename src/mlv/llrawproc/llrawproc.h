@@ -64,6 +64,16 @@ int llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread(int enabled);
  * is on. dng.c turns it on around its applyLLRawProcObject call and puts the old value back; playback, preview and
  * rendered export never set it. Off by default. Returns the previous value. */
 int llrpSetDngExportForCurrentThread(int enabled);
+/* How often this clip's row pattern law was contradicted (0 = never). A frame cached under an older count may have been
+ * drawn with that law: every cache of rendered frames compares or hashes the count. */
+uint32_t llrpDualIsoPhaseWithdrawals(const llrawprocObject_t * llrawproc);
+/* Says under which count the picture this thread works on was made. A llrawproc run and the entries that make a processed
+ * frame say it for themselves; a reader that takes a frame from a cache or from another thread says it with the count of
+ * that frame. */
+void llrpDualIsoPhaseNotePicture(const llrawprocObject_t * llrawproc, uint32_t withdrawals);
+/* The count for the key of a cache of rendered frames. When it moved since the noted picture was made, the value is one
+ * no later lookup can find, so that picture is shown once and never served again. */
+uint32_t llrpDualIsoPhaseCacheKey(const llrawprocObject_t * llrawproc);
 /* The output levels (dng bit depth / black / white) of the last llrawproc run on the calling thread that completed for
  * `video`, live or isolated: the levels its frame is at, which a display render syncs the processing object to. Returns
  * 0 when no run completed for `video` since the last reset on this thread (e.g. the frame came from a cache). */

@@ -17,10 +17,13 @@
 #include <QDir>
 #include <QFile>
 #include <QTemporaryDir>
+#include <QtGlobal>
 
+#ifdef Q_OS_WIN
 #include <fcntl.h>
 #include <io.h>
 #include <sys/stat.h>
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -31,11 +34,14 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
+#ifdef Q_OS_WIN  // the fake GPU backend exists only there
 extern "C" int llrpInstallFakeGpuPlaybackReconBackendForTesting(int install);
 extern "C" int llrpResetGpuExportBackendForTesting(void);
 extern "C" void llrpFakeGpuBackendInjectRunFailureForTesting(int rc, int cuda_code, const char * name);
+#endif
 
 namespace {
 
@@ -121,6 +127,7 @@ uint64_t pictureHash(const std::vector<uint16_t> & picture)
     return hash;
 }
 
+#ifdef Q_OS_WIN
 // What the C stream stderr receives while body runs.
 QByteArray stderrOf(const std::function<void()> & body)
 {
@@ -147,6 +154,7 @@ QByteArray stderrOf(const std::function<void()> & body)
     QFile text(QString::fromLocal8Bit(name));
     return text.open(QIODevice::ReadOnly) ? text.readAll() : QByteArray("(cannot be read)");
 }
+#endif
 
 // One in-memory clip. An mlvObject takes half a second to make (it owns a processing object), so the rows share it; each row
 // starts from a fresh llrawproc object (as a newly opened clip does) and a fresh frame index.
@@ -161,8 +169,11 @@ struct Clip
     {
         static mlvObject_t * const shared = initMlvObject();  // kept until the process ends
         video = shared;
+        ASSERT_TRUE(video != nullptr);
+        llrawprocObject_t * const fresh = initLLRawProcObject();
+        ASSERT_TRUE(fresh != nullptr);
         freeLLRawProcObject(video);
-        video->llrawproc = initLLRawProcObject();
+        video->llrawproc = fresh;
         std::memset(&video->RAWI, 0, sizeof(video->RAWI));
         video->RAWI.xRes = kSize;
         video->RAWI.yRes = kSize;
@@ -258,6 +269,74 @@ std::string row(uint32_t cameraFrame, int pattern)
     return text.str();
 }
 
+// Some frames of the clip lie packed in a file, as in a real one, so the readers of the application can decode them.
+struct PackedFrames
+{
+    mlvObject_t * video;
+    QTemporaryDir dir;
+    FILE * handle = nullptr;
+
+    PackedFrames(mlvObject_t * v, const std::vector<std::pair<uint32_t, std::vector<uint16_t>>> & frames) : video(v)
+    {
+        ASSERT_TRUE(dir.isValid());
+        const QByteArray path = QDir(dir.path()).filePath(QStringLiteral("frames.raw")).toLocal8Bit();
+        FILE * out = std::fopen(path.constData(), "wb");
+        ASSERT_TRUE(out != nullptr);
+        uint64_t offset = 0;
+        for (const auto & entry : frames)
+        {
+            std::vector<uint16_t> frame = entry.second;
+            std::vector<uint16_t> packed(frame.size() * 14 / 16);
+            dng_pack_image_bits(packed.data(), frame.data(), kSize, kSize, 14, 0);
+            ASSERT_EQ(packed.size(), std::fwrite(packed.data(), sizeof(uint16_t), packed.size(), out));
+            video->video_index[entry.first].frame_offset = offset;
+            video->video_index[entry.first].frame_size = static_cast<uint32_t>(packed.size() * sizeof(uint16_t));
+            offset += packed.size() * sizeof(uint16_t);
+        }
+        std::fclose(out);
+        FILE ** const files = static_cast<FILE **>(calloc(1, sizeof(FILE *)));
+        char * const name = strdup(path.constData());  // the DNG header names its source
+        pthread_mutex_t * const mutex = static_cast<pthread_mutex_t *>(calloc(1, sizeof(pthread_mutex_t)));
+        ASSERT_TRUE(files != nullptr && name != nullptr && mutex != nullptr);
+        pthread_mutex_init(mutex, nullptr);
+        handle = std::fopen(path.constData(), "rb");
+        files[0] = handle;
+        video->file = files;
+        video->filenum = 1;
+        video->path = name;
+        video->main_file_mutex = mutex;
+        ASSERT_TRUE(handle != nullptr);
+    }
+    ~PackedFrames()
+    {
+        if (handle) std::fclose(handle);
+        free(video->path);
+        video->path = nullptr;
+        free(video->file);
+        video->file = nullptr;
+        video->filenum = 0;
+        if (video->main_file_mutex) pthread_mutex_destroy(video->main_file_mutex);
+        free(video->main_file_mutex);
+        video->main_file_mutex = nullptr;
+    }
+};
+
+// Exports a dim frame that has its own pattern as an uncompressed DNG; returns the pattern index the export settled on.
+int exportedPattern(Clip & clip, uint32_t exported)
+{
+    const PackedFrames source(clip.video, {{exported, makeFrame(movingPattern(clip.camera(exported)), Light::Undecided)}});
+    int32_t par[4] = {1, 1, 1, 1};
+    dngObject_t * dng = initDngObject(clip.video, UNCOMPRESSED_RAW, 24.0, par);
+    ASSERT_TRUE(dng != nullptr);
+    QByteArray dngPath = QDir(source.dir.path()).filePath(QStringLiteral("frame.dng")).toLocal8Bit();
+    mlv_pipeline_capture_set_current_frame(exported + 1);  // what an earlier render left on this thread
+    const int saved = saveDngFrame(clip.video, dng, exported, dngPath.data(), nullptr);
+    const int resolved = resolvedPattern();
+    freeDngObject(dng);
+    ASSERT_EQ(0, saved);
+    return resolved;
+}
+
 } // namespace
 
 TEST(DualIsoPhaseLaw, Red1CpuUndecidedFramesOfAMovingClipFollowItsOwnLaw)
@@ -274,6 +353,7 @@ TEST(DualIsoPhaseLaw, Red1CpuUndecidedFramesOfAMovingClipFollowItsOwnLaw)
     }
 }
 
+#ifdef Q_OS_WIN
 TEST(DualIsoPhaseLaw, Red2GpuPreparedStateOfUndecidedFramesFollowsTheLaw)
 {
     Clip clip;
@@ -315,6 +395,7 @@ TEST(DualIsoPhaseLaw, Red2GpuPreparedStateOfUndecidedFramesFollowsTheLaw)
         for (int y = 0; y < 4; ++y) ASSERT_EQ(kPatterns[expected][y], state.is_bright[y]);
     }
 }
+#endif
 
 TEST(DualIsoPhaseLaw, Red3JumpsBetweenUndecidedFramesKeepTheLaw)
 {
@@ -342,59 +423,8 @@ TEST(DualIsoPhaseLaw, Red5CdngExportNamesItsOwnFrameAndNotTheThreadsLastOne)
 {
     Clip clip;
     clip.learnMoving();
-
-    QTemporaryDir dir;
-    ASSERT_TRUE(dir.isValid());
-    // The exported frame lies packed in a file, as in a clip: an undecided frame whose pattern is not the cached one.
-    const uint32_t exported = 18;
-    const int expected = movingPattern(clip.camera(exported));
-    ASSERT_NE(-(expected + 1), clip.cached());
-    std::vector<uint16_t> frame = makeFrame(expected, Light::Undecided);
-    std::vector<uint16_t> packed(frame.size() * 14 / 16);
-    dng_pack_image_bits(packed.data(), frame.data(), kSize, kSize, 14, 0);
-    const QByteArray rawPath = QDir(dir.path()).filePath(QStringLiteral("frame.raw")).toLocal8Bit();
-    FILE * out = std::fopen(rawPath.constData(), "wb");
-    ASSERT_TRUE(out != nullptr);
-    ASSERT_EQ(packed.size(), std::fwrite(packed.data(), sizeof(uint16_t), packed.size(), out));
-    std::fclose(out);
-
-    struct SourceFile
-    {
-        mlvObject_t * video;
-        FILE * handle;
-        SourceFile(mlvObject_t * v, const char * path) : video(v), handle(std::fopen(path, "rb"))
-        {
-            FILE ** const files = static_cast<FILE **>(calloc(1, sizeof(FILE *)));
-            char * const name = strdup(path);
-            ASSERT_TRUE(files != nullptr && name != nullptr);
-            files[0] = handle;
-            video->file = files;
-            video->filenum = 1;
-            video->path = name;  // the DNG header names its source
-        }
-        ~SourceFile()
-        {
-            if (handle) std::fclose(handle);
-            free(video->path);
-            video->path = nullptr;
-            free(video->file);
-            video->file = nullptr;
-            video->filenum = 0;
-        }
-    } source(clip.video, rawPath.constData());
-    ASSERT_TRUE(source.handle != nullptr);
-    clip.video->video_index[exported].frame_size = static_cast<uint32_t>(packed.size() * sizeof(uint16_t));
-
-    int32_t par[4] = {1, 1, 1, 1};
-    dngObject_t * dng = initDngObject(clip.video, UNCOMPRESSED_RAW, 24.0, par);
-    ASSERT_TRUE(dng != nullptr);
-    QByteArray dngPath = QDir(dir.path()).filePath(QStringLiteral("frame.dng")).toLocal8Bit();
-    mlv_pipeline_capture_set_current_frame(exported + 1);  // what an earlier render left on this thread
-    const int saved = saveDngFrame(clip.video, dng, exported, dngPath.data(), nullptr);
-    const int resolved = resolvedPattern();
-    freeDngObject(dng);
-    ASSERT_EQ(0, saved);
-    ASSERT_EQ(row(clip.camera(exported), expected), row(clip.camera(exported), resolved));
+    ASSERT_NE(-(movingPattern(18) + 1), clip.cached());
+    ASSERT_EQ(row(18, movingPattern(18)), row(18, exportedPattern(clip, 18)));
 }
 
 TEST(DualIsoPhaseLaw, Red6FramesFinishedOutOfOrderByTwoWorkersTeachTheSameLaw)
@@ -548,6 +578,7 @@ TEST(DualIsoPhaseLaw, Red9AClipWithoutCameraNumbersBehavesAsBefore)
     }
 }
 
+#ifdef Q_OS_WIN
 // Rows 32 and 16 over black, no texture: the cheap probe names the pattern, the full detector refuses the frame.
 static std::vector<uint16_t> flatDimFrame(int pattern)
 {
@@ -612,6 +643,7 @@ TEST(DualIsoPhaseLaw, Red11AnExplicitPatternDoesNotReadTheLogSwitch)
     const QByteArray text = stderrOf([&] { (void)clip.run(1, 3, Light::Decided); });
     ASSERT_TRUE(text.contains("[DISO_PHASE] per-frame re-detect: cached=1"));
 }
+#endif
 
 // A Dynamic Look Assist sample names the calibration it was measured with and is refused when that has changed since. A dim
 // frame rendered meanwhile measures nothing, so it must not change it.
@@ -652,6 +684,90 @@ TEST(DualIsoPhaseLaw, Red14APendingHistogramMatchTakesNoPrediction)
     clip.video->llrawproc->diso_ev_correction = 1.0;
     clip.video->llrawproc->diso_black_delta = -1;
     ASSERT_EQ(cached, clip.runMoving(16, Light::Undecided));
+}
+
+// The viewer shows frame 18 in place of a frame marked bad; a DNG export reads the entry itself, whatever its mark.
+TEST(DualIsoPhaseLaw, Red15AnExportOfAFrameMarkedBadUsesItsOwnNumber)
+{
+    Clip clip;
+    ASSERT_EQ(0, mlvFrameHealthInit(clip.video));
+    struct Health { mlvObject_t * v; ~Health() { mlvFrameHealthFree(v); } } health{clip.video};
+    clip.learnMoving();
+    (void)clip.runMoving(14, Light::Decided);  // so the cached pattern is not the one expected below
+    ASSERT_NE(-(movingPattern(19) + 1), clip.cached());
+    ASSERT_EQ(1, mlvMarkFrameBad(clip.video, 19));
+    ASSERT_EQ(row(19, movingPattern(19)), row(19, exportedPattern(clip, 19)));
+}
+
+// Frame 16 is dim and is drawn with the law, which is wrong for it: the clip stopped moving there. Frame 17 is measured and
+// contradicts the law. Frame 16 must then be drawn anew by every cache of finished frames.
+TEST(DualIsoPhaseLaw, Red16AFrameDrawnWithAContradictedLawIsNotServedAgain)
+{
+    Clip clip;
+    clip.learnMoving();
+    ASSERT_NE(3, movingPattern(16));
+    const PackedFrames source(clip.video, {{16, makeFrame(3, Light::Undecided)}});
+    std::vector<uint8_t> states(kFrames, MLV_FRAME_NOT_CACHED);
+    struct CacheStates
+    {
+        mlvObject_t * v;
+        CacheStates(mlvObject_t * video, uint8_t * data) : v(video) { v->cached_frames = data; v->current_cached_frame_active = 0; }
+        ~CacheStates() { v->cached_frames = nullptr; v->current_cached_frame_active = 0; }
+    } cacheStates(clip.video, states.data());
+    const auto read16 = [&clip]
+    {
+        std::vector<uint16_t> rgb(static_cast<size_t>(kSize) * kSize * 3);
+        getMlvRawFrameDebayered(clip.video, 16, rgb.data());
+        return pictureHash(rgb);
+    };
+    const auto key16 = [&clip] { return mlvProcessedFrameSignatureWithScale(clip.video, 16, 1); };
+
+    const uint64_t drawnWithTheLaw = read16();
+    ASSERT_EQ(row(16, movingPattern(16)), row(16, resolvedPattern()));
+    ASSERT_EQ(LLRP_DUAL_ISO_OUTCOME_APPLIED, llrpGetLastDualIsoOutcome());
+    states[5] = MLV_FRAME_IS_CACHED;  // a frame the cache workers left
+    const uint32_t generation = clip.video->cache_generation;
+    const uint64_t key = key16();
+    const uint64_t settings = getMlvLlrawprocSettingsFingerprint(clip.video);
+    ASSERT_EQ(movingPattern(15), clip.runMoving(15, Light::Decided));  // an agreeing frame retires nothing
+    ASSERT_EQ(key, key16());
+    ASSERT_EQ(drawnWithTheLaw, read16());
+    ASSERT_EQ(static_cast<int>(MLV_FRAME_IS_CACHED), static_cast<int>(states[5]));
+    ASSERT_EQ(generation, clip.video->cache_generation);
+
+    std::thread([&clip] {
+        Worker worker;
+        (void)clip.run(17, 3, Light::Decided, &worker.state);
+    }).join();
+    ASSERT_NE(key, key16());
+    const uint64_t storedOnce = key16();  // this thread still holds the old picture: no key it stores it under
+    ASSERT_NE(storedOnce, key16());       // is found again
+    ASSERT_NE(settings, getMlvLlrawprocSettingsFingerprint(clip.video));  // a decoded slot of the renderer is refused
+
+    const uint64_t shownAgain = read16();
+    clip.video->current_cached_frame_active = 0;
+    const uint64_t drawnAnew = read16();
+    ASSERT_EQ(row(16, 3), row(16, resolvedPattern()));
+    ASSERT_NE(drawnWithTheLaw, drawnAnew);
+    ASSERT_EQ(drawnAnew, shownAgain);
+    ASSERT_EQ(static_cast<int>(MLV_FRAME_NOT_CACHED), static_cast<int>(states[5]));
+    ASSERT_EQ(generation + 1, clip.video->cache_generation);  // a frame in flight is refused
+    ASSERT_EQ(key16(), key16());
+    ASSERT_NE(key, key16());
+}
+
+// A seeded pattern is newer than the full-resolution votes. One reduced vote tells the full law nothing about it.
+TEST(DualIsoPhaseLaw, Red17AReducedVoteDoesNotReviveTheFullLawOverASeededPattern)
+{
+    Clip clip;
+    clip.learnMoving();
+    clip.video->llrawproc->diso_pattern = 0;
+    std::vector<uint16_t> seed = makeFrame(1, Light::Decided);
+    llrpEnsureDualIsoPatternSeeded(clip.video, seed.data(), kSize, kSize);
+    ASSERT_EQ(-2, clip.cached());
+    ASSERT_EQ(1, clip.runReduced(17, makeFrame(1, Light::Decided), kSize, kSize));
+    ASSERT_EQ(row(18, 1), row(18, clip.run(18, 1, Light::Undecided)));
+    ASSERT_EQ(row(18, 1), row(18, clip.runReduced(18, makeFrame(1, Light::Undecided), kSize, kSize)));
 }
 
 TEST(DualIsoPhaseLaw, OnlyEvenFramesSeenPredictNothingForAnOddFrame)

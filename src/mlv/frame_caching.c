@@ -21,6 +21,7 @@
 #include "../ca_correct/CA_correct_RT.h"
 #include "../debayer/wb_conversion.h"
 #include "pipeline_stage_capture.h"
+#include "llrawproc/llrawproc.h"
 
 #include "librtprocesswrapper.h"
 
@@ -486,9 +487,39 @@ static void mlv_cache_ensure_window_admitted(mlvObject_t * video,
     }
 }
 
+/* DUALISO-DIM-STRETCH-FROZEN-ROW-PHASE-1: the cached RGB frames carry no settings key. After a row pattern law was
+ * contradicted, any of them may be drawn with it, so all go; the new generation refuses the frames in flight. */
+static void mlv_cache_drop_withdrawn_admitted(mlvObject_t * video)
+{
+    int dropped = 0;
+    pthread_mutex_lock(&video->g_mutexFind);
+    const uint32_t withdrawals = llrpDualIsoPhaseWithdrawals(video->llrawproc);
+    if (withdrawals != video->cache_phase_withdrawals)
+    {
+        video->cache_phase_withdrawals = withdrawals;
+        video->cache_generation++;
+        video->cache_next = 0;
+        for (uint64_t i = 0; video->cached_frames && i < getMlvFrames(video); ++i)
+            video->cached_frames[i] = mlv_cache_reset_state(video, i);
+        video->current_cached_frame_active = 0;
+        dropped = 1;
+    }
+    pthread_mutex_unlock(&video->g_mutexFind);
+    llrpDualIsoPhaseNotePicture(video->llrawproc, withdrawals);
+
+    /* Workers leave when their window is full; a running cache starts filling again. */
+    if (dropped && isMlvActive(video) && getMlvRawCacheLimitFrames(video) != 0
+        && !mlvCacheShouldStop(video) && !mlvCacheWorkerCount(video))
+    {
+        for (int i = 0; i < video->cpu_cores; ++i)
+            add_mlv_cache_thread(video);
+    }
+}
+
 void mlv_cache_ensure_window(mlvObject_t * video, uint64_t frameIndex)
 {
     if (!video || !mlv_cache_lifecycle_enter(video)) return;
+    mlv_cache_drop_withdrawn_admitted(video);
     mlv_cache_ensure_window_admitted(video, frameIndex);
     mlv_cache_lifecycle_leave(video);
 }

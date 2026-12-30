@@ -124,9 +124,14 @@ typedef struct
      * reduced votes are a second opinion: exports and paused frames read the full ones only,
      * and a reduced vote can end their trust but never make it. */
     dualiso_phase_model_t diso_phase;
-    /* 1 = diso_pattern was measured after the last vote, by a detection that did not vote.
-     * No prediction then: the law has not seen that measurement. The next vote clears it. */
+    /* Bit 1 << DUALISO_PHASE_SOURCE_*: diso_pattern was measured by a detection that did not
+     * vote, and that source's votes are older. No prediction from them then: the law has not
+     * seen that measurement. A full vote clears both bits, a reduced vote its own only. */
     int diso_phase_cache_unseen;
+    /* How often a trusted law was contradicted. Part of the keys of the rendered-frame
+     * caches, so a frame drawn with that law is not shown again. Read without the lock:
+     * only through llrpDualIsoPhaseWithdrawals. */
+    uint32_t diso_phase_withdrawals;
 
     int diso_averaging;   // dual iso interpolation method, 0 = amaze-edge, 1 = mean23
     /* Playback-only override: when non-zero, applyLLRawProcObject forces
