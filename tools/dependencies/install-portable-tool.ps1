@@ -38,18 +38,21 @@ if ($Tool -eq 'python') {
 $folder = Join-Path $env:RUNNER_TEMP ("portable-$Tool-" + [guid]::NewGuid().ToString('N').Substring(0, 12))
 $null = New-Item -ItemType Directory -Path $folder
 $archive = Join-Path $folder 'archive'
-# Three attempts of at most 180 s with waits of 5 and 15 s are 560 s. No attempt runs past 590 s, also when a wait ends
-# late: that is less than a third of the shortest job that calls this script (30 minutes). curl does not retry: it would
-# wait as long as a Retry-After of the server says, and with --retry-max-time it gives up with exit code 0.
+# Three attempts of at most 180 s with waits of 5 and 15 s are 560 s. When a wait ends late, no further wait or attempt
+# is given time past 590 s: that is less than a third of the shortest job that calls this script (30 minutes). curl does
+# not retry: it would wait as long as a Retry-After of the server says, and with --retry-max-time it gives up with exit
+# code 0. Get-Uptime does not jump; it counts whole seconds, so one second of the 590 stays unused.
 $start = Get-Uptime
-foreach ($wait in 5, 15, 0) {
-    $left = 590 - [int]((Get-Uptime) - $start).TotalSeconds
+function Get-SecondsLeft { 589 - [int]((Get-Uptime) - $start).TotalSeconds }
+foreach ($wait in 0, 5, 15) {
+    if ((Get-SecondsLeft) -le $wait) { break }
+    Start-Sleep -Seconds $wait
+    $left = Get-SecondsLeft
     if ($left -lt 1) { break }
     # -q first: no curlrc of the account is read.
     & "$env:SystemRoot\System32\curl.exe" -q --fail --silent --show-error --location --proto '=https,file' --proto-redir '=https' `
         --connect-timeout 30 --max-time ([Math]::Min(180, $left)) --output $archive $pin.url
     if ($LASTEXITCODE -eq 0) { break }
-    Start-Sleep -Seconds $wait
 }
 if ($LASTEXITCODE -ne 0) { throw "PORTABLE_TOOL_DOWNLOAD: curl ended with code $LASTEXITCODE for $($pin.url)" }
 $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()

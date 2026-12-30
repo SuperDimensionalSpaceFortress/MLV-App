@@ -913,7 +913,7 @@ class PortableToolScriptTests(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         script = self.tools / "install-portable-tool.ps1"
         text = script.read_text(encoding="utf-8")
-        for old, new in (("'=https,file'", "'=http,file'"), ("[Math]::Min(180,", "[Math]::Min(2,"), ("in 5, 15, 0)", "in 1, 1, 0)")):
+        for old, new in (("'=https,file'", "'=http,file'"), ("[Math]::Min(180,", "[Math]::Min(2,"), ("in 0, 5, 15)", "in 0, 1, 1)")):
             text = text.replace(old, new)
         script.write_text(text, encoding="utf-8")
         archive = self.root / "archive.zip"
@@ -936,7 +936,7 @@ class PortableToolScriptTests(unittest.TestCase):
         durations = sorted({*range(0, 401, 40), 1, 179, 180, 181, 3600})
         retry_after = (0, 60, 3600)
         # How much longer than asked a wait lasts on a busy machine.
-        late = (0, 10, 30, 45, 200, 400, 600)
+        late = (0, 10, 45, 200, 403.5, 404.25, 582, 600)
         driver = self.root / "sweep.ps1"
         driver.write_text(textwrap.dedent(r"""
             param($Script, $Durations, $RetryAfter, $Late)
@@ -950,20 +950,24 @@ class PortableToolScriptTests(unittest.TestCase):
                 if ($most -le 0) { $most = [double]::PositiveInfinity }
                 for ($try = 0; $true; $try++) {
                     $global:clock += [Math]::Min($duration, $most)
-                    $global:ended = $global:clock
+                    $global:planned = [Math]::Max($global:planned, $global:clock)
                     $global:calls++
                     if ($duration -le $most -and $global:calls -gt $failures) { [IO.File]::WriteAllText($file, 'x'); $global:LASTEXITCODE = 0; return }
                     if ($try -ge $retries) { $global:LASTEXITCODE = 22; return }
                     $global:clock += [Math]::Max([Math]::Pow(2, $try), $after)
                 }
             }
-            function Start-Sleep { param([double]$Seconds) if ($Seconds) { $global:clock += $Seconds + $delay } }
-            function Get-Uptime { [timespan]::FromSeconds(1000 + $global:clock) }
+            function Start-Sleep {
+                param([double]$Seconds)
+                if ($Seconds) { $global:planned = [Math]::Max($global:planned, $global:clock + $Seconds); $global:clock += $Seconds + $delay }
+            }
+            # Like the real one it counts whole seconds, so it can be almost one behind.
+            function Get-Uptime { [timespan]::FromSeconds([Math]::Floor(1000 + $global:clock)) }
             Set-Alias -Name "$env:SystemRoot\System32\curl.exe" -Value Use-StandIn
             foreach ($duration in [double[]]($Durations -split ',')) { foreach ($after in [double[]]($RetryAfter -split ',')) { foreach ($failures in 0..3) { foreach ($delay in [double[]]($Late -split ',')) {
-                $global:clock = 0; $global:calls = 0
+                $global:clock = 0; $global:calls = 0; $global:planned = 0
                 try { & $Script -Tool mingw; $end = 'none' } catch { $end = "$_".Split(':')[0] }
-                "$duration $after $failures $delay $global:clock $global:ended $end"
+                "$duration $after $failures $delay $global:clock $global:planned $end"
             } } } }
         """), encoding="utf-8")
         pin = {"version": "13.1.0", "url": "https://example.invalid/a", "folder": "mingw64", "sha256": "0" * 64}
@@ -981,23 +985,25 @@ class PortableToolScriptTests(unittest.TestCase):
         jobs = [block for block in re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:$)", workflow) if "install-portable-tool.ps1" in block]
         self.assertEqual(len(jobs), len(WINDOWS_RUNNER_JOBS))
         shortest = 60 * min(int(re.search(r"(?m)^    timeout-minutes: (\d+)$", block)[1]) for block in jobs)
-        last_end = max(float(point[5]) for point in points)
-        self.assertLessEqual(last_end, shortest / 3)
-        self.assertEqual(last_end, 590)
+        # The latest moment to which an attempt ran or a wait was meant to run.
+        self.assertLess(590, shortest / 3)
+        self.assertEqual([point for point in points if float(point[5]) > 590][:5], [])
         self.assertEqual(max(float(point[4]) for point in points if point[3] == "0"), 560, "every wait on time")
         wrong = []
         for point in points:
             duration, _, failures, delay, took = map(float, point[:5])
             clock, works = 0.0, False
-            for attempt, wait in enumerate((5, 15, 0)):
-                most = min(180, 590 - clock)
+            for attempt, wait in enumerate((0, 5, 15)):
+                if 589 - int(clock) <= wait:
+                    break
+                clock += wait and wait + delay
+                most = min(180, 589 - int(clock))
                 if most < 1:
                     break
                 clock += min(duration, most)
                 works = duration <= most and attempt >= failures
                 if works:
                     break
-                clock += wait and wait + delay
             if (took, point[6]) != (clock, "PORTABLE_TOOL_HASH" if works else "PORTABLE_TOOL_DOWNLOAD"):
                 wrong.append(f"{point}, not {clock:g} s")
         self.assertEqual(wrong[:5], [], f"{len(wrong)} of {len(points)} points")
