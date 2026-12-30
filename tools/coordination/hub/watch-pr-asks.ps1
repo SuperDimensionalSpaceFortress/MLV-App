@@ -914,13 +914,24 @@ $ownerRowsParser = { param($b) ConvertTo-RowList $b }
 function New-State { return @{ schema = 'pr-ask-etag-state.v1'; list = $null; prs = @{} } }
 $stateWarn = ''
 $state = New-State
+# The state text on disk right now; $null = no file (a directory in its place is no state file: the pass runs from empty and its save then fails as state-write-failed).
+function Read-StateText {
+    if (-not (Test-Path -LiteralPath $stateFull -PathType Leaf)) { return $null }
+    return [IO.File]::ReadAllText($stateFull, [Text.Encoding]::UTF8)
+}
+# r16 (pass 13 A4): assert holds no lock, so a watcher may save between its read of the state and its last read of GitHub. That save may hold a comment that was deleted since and
+# is in neither thing assert read, so a state that is not the same text at the end is no history to decide from. (The watcher itself reads the state under its lock.)
+# LIMIT: a watcher pass that has read a comment but not saved it yet is not on disk; for this assert that comment was never seen.
+function Test-StateReplaced {
+    try { $now = Read-StateText } catch { return $true }
+    return [bool]((($null -eq $now) -ne ($null -eq $stateText)) -or -not [string]::Equals([string]$now, [string]$stateText, [StringComparison]::Ordinal))
+}
+$stateText = $null
 if (Test-Path -LiteralPath $stateFull -PathType Leaf) {
-    # (a directory in its place is no state file: the pass runs from empty and its save then fails as state-write-failed)
     # A state file that EXISTS but cannot be read right now (locked, permission, I/O) is not an empty state: starting from empty would stage every open ask again and then overwrite
     # the real state once it is readable. The watch stops UNKNOWN and leaves the file alone (A12). Assert stops too (pass 5 A2): the state holds the rows it would need to see a deleted
     # rival, and an assert that went on from an empty state could report a clean push.
-    $stateText = $null
-    try { $stateText = [IO.File]::ReadAllText($stateFull, [Text.Encoding]::UTF8) }
+    try { $stateText = Read-StateText }
     catch { Stop-Early "UNKNOWN pr=- reason=state-read-failed path=$stateFull ($($_.Exception.GetType().Name); the state is left as it is)" }
     if ($null -ne $stateText) {
         try {
@@ -1296,7 +1307,11 @@ function Invoke-Pass([int]$PassNo) {
             elseif ((ToUtc $pe['closed_at']) -lt $nowUtc.AddDays(-30)) { $state['prs'].Remove($k) }
         }
     }
-    if ($assertMode) { $out.Add("ASSERT pr=$AssertNoUnhandled unhandled=$unhandledTotal unknown=$unknown") }
+    if ($assertMode) {
+        # after the last read of GitHub and before the verdict (r16, pass 13 A4)
+        if (Test-StateReplaced) { $out.Add("UNKNOWN pr=$AssertNoUnhandled reason=state-changed-during-assert path=$stateFull (a watcher saved while this assert read: run it again)"); $unknown++ }
+        $out.Add("ASSERT pr=$AssertNoUnhandled unhandled=$unhandledTotal unknown=$unknown")
+    }
     else { $out.Add("WATCH_DONE new=$new unknown=$unknown unhandled=$unhandledTotal calls=$($script:calls) not_modified=$($script:notmod)") }
     return @{ lines = $out; new = $new; unknown = $unknown; unhandled = $unhandledTotal }
 }
