@@ -14727,18 +14727,20 @@ TEST(LookAssistScene, AnEditBeforeTheGradeLandedIsKeptInTheSession)
     ASSERT_TRUE( sessionClipXml( back ) == sessionClipXml( r ) );   // saved again, it says the same
     r.setLookAssistGradeLanded( true );
     ASSERT_TRUE( openedFromSession( sessionClipXml( r ) ).lookAssistGradeLanded() );
-    // Nor is there a look under an edit of a clip whose grade fell back to the baseline. The file tells the two apart, because the
-    // label names a fallback and a click on Dynamic does not sample one.
+    // The window counts a grade that fell back to the baseline as landed. The file says that it fell back, because the label names
+    // it and a click on Dynamic does not sample it. All else is as in the visit of the fallback: switching off, and an export.
     const QString mark = QStringLiteral("<lookAssistManualEdit>%1</lookAssistManualEdit>");
-    for( const bool landed : { false, true } )   // landed in the visit of the fallback, not after it was opened again
+    const QString fellBack = sessionClipXml( r, true, true );
+    ASSERT_TRUE( fellBack.contains( mark.arg( 3 ) ) );
+    back = openedFromSession( fellBack );
+    ASSERT_TRUE( look_assist_lifecycle::keepsEditedGrade( back ) );
+    ASSERT_TRUE( sessionClipXml( back, true, true ) == fellBack );
+    for( ReceiptSettings *visit : { &r, &back } )
     {
-        r.setLookAssistGradeLanded( landed );
-        const QString fellBack = sessionClipXml( r, true, true );
-        ASSERT_TRUE( fellBack.contains( mark.arg( 3 ) ) );
-        back = openedFromSession( fellBack );
-        ASSERT_TRUE( look_assist_lifecycle::keepsEditedGrade( back ) );
-        ASSERT_FALSE( back.lookAssistGradeLanded() );
-        ASSERT_TRUE( sessionClipXml( back, true, true ) == fellBack );
+        ASSERT_TRUE( look_assist_lifecycle::shouldRestoreBaselineOnToggleOff( visit->lookAssistBaselineValid(), visit->lookAssistGradeLanded() ) );
+        ASSERT_TRUE( export_receipt::shouldFreezeLookAssistWithDynamicReadiness(
+            export_receipt::shouldFreezeLookAssistForExport( visit->lookAssistEnabled(), visit->lookAssistGradeLanded(), false ),
+            visit->lookAssistEnabled(), visit->lookAssistDynamic(), visit->lookAssistKeyframes(), true ) );
     }
     r.setLookAssistGradeLanded( false );
     ASSERT_TRUE( sessionClipXml( r ).contains( mark.arg( 2 ) ) );
@@ -15054,6 +15056,17 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
         "const bool fellBack = look_assist_lifecycle::resolveSessionManualEdit( *SESSION_LAST_CLIP );",
         "if( fellBack ) m_lookAssistSafetyFallbackReceipts.insert( SESSION_LAST_CLIP ); else m_lookAssistSafetyFallbackReceipts.remove( SESSION_LAST_CLIP );",
         "setSliders( SESSION_LAST_CLIP, false );" } ) );
+    rule( "openSession draws the first icon of a kept grade with its RAW fixes", open.contains( QStringLiteral(
+        "if( plan.takeThumbnail ) previewPicture( SESSION_CLIP_COUNT - 1, 0, look_assist_lifecycle::keepsEditedGrade( *SESSION_LAST_CLIP ) );") ) );
+    const QString picture = body( "void MainWindow::previewPicture(", "void MainWindow::refreshActiveClipLookAssistThumbnail(" );
+    rule( "the icon of a kept Dynamic grade has the values of its frame", inOrder( picture, {
+        "keepRawFix && row >= 0 && row < SESSION_CLIP_COUNT && GET_RECEIPT( row ) && look_assist_lifecycle::keepsEditedGrade( *GET_RECEIPT( row ) ) ? GET_RECEIPT( row ) : nullptr;",
+        "if( kept ) m_preGradedThumbnailClips.insert( reinterpret_cast<quintptr>( GET_CLIP( row ) ) );",
+        "processingObject_t *thumbClone = processingCloneForAnalysis( m_pMlvObject->processing );",
+        "if( kept && kept->lookAssistDynamic() && !export_receipt::isLookAssistDisabledByEnv() && lookassist::LookAssistKeyframeCurve::parse( kept->lookAssistKeyframes(), &own ) && own.isDynamic() )",
+        "own.evaluate( safeFrame );", "processingSetExposureStops( thumbClone, receipt_grade::exposureStops( key.exposure ) );",
+        "processingSetWhiteBalance( thumbClone, key.temperature, receipt_grade::tint( key.tint ) );",
+        "get_area_average_downscale_thumnail_with_processing(" } ) );
     rule( "no other reader resolves", src.count( QStringLiteral("resolveSessionManualEdit(") ) == 1 );
     const QString save = body( "void MainWindow::saveSession(QString fileName)", "void MainWindow::resetReceiptWithDefault(" );
     rule( "saveSession writes the mark after the shared writer", save.contains( QStringLiteral(
@@ -15134,10 +15147,12 @@ TEST(LookAssistScene, TheWindowAsksWhetherAGradeWasEdited)
         && !keep.contains( QStringLiteral("setLookAssistGradeLanded(") ) );
     rule( "the frame that another clip was measured on is not used for a kept grade",
         keep.contains( QStringLiteral("m_lastLookAssistAnalysisFrame = -1;") ) );
-    rule( "a kept grade needs no measured curve, unless its own is of a longer clip", inOrder( look, {
-        "const bool keptComplete = m_keptEditedGradeReceipt == receipt && ( !lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &own ) "
-        "|| look_assist_lifecycle::savedCurveFitsClip( own, getMlvFrames( m_pMlvObject ) ) );",
-        "look.needsCurve = receipt->lookAssistDynamic() && getMlvFrames( m_pMlvObject ) > 1 && !keptComplete;",
+    rule( "a kept grade needs no measured curve, unless its own lies outside the clip or the cut", inOrder( look, {
+        "if( m_keptEditedGradeReceipt != receipt ) return false;",
+        "if( !lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &own ) ) return true;",
+        "playback_frame_range::engineCutRangeForPlay( ui->spinBoxCutIn->value(), ui->spinBoxCutOut->value(), frames, !f3CutRangeRepairDisabledByEnvironment() );",
+        "return look_assist_lifecycle::keptCurveServesCut( own, frames, cut.cutIn - 1, cut.cutOut - 1 );",
+        "look.needsCurve = receipt->lookAssistDynamic() && getMlvFrames( m_pMlvObject ) > 1 && !keptComplete();",
         "look.gradeChanged = !look.curveApplied && ( m_keptEditedGradeReceipt == receipt || ( m_activeDynamicLookReceipt == receipt && ",
         "look.setDynamicWork(" } ) );
     const QString click = body( "void MainWindow::on_checkBoxLookAssistDynamic_clicked(", "void MainWindow::on_checkBoxLutEnable_clicked(" );
