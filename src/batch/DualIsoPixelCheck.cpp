@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <exception>
 
 namespace dualisopixels
 {
@@ -88,7 +87,7 @@ Result checkFrames( const rawlevels::Input &input, const rawlevels::FrameReader 
             if( answer == LLRP_DISO_PIXELS_NO ) break;
         }
     }
-    catch( const std::exception & )
+    catch( ... )
     {
         return incomplete( "error" );   /* no memory for the frame, or the reader threw */
     }
@@ -146,9 +145,10 @@ Resolution resolveReceiptDualIso( ReceiptSettings *receipt, mlvObject_t *mlvObje
     return r;
 }
 
-int savedPatternToStartWith( int check, int receiptPattern )
+int savedPatternToStartWith( int check, int forced, int autoCorrected, int receiptPattern )
 {
-    return check == Found && receiptPattern == 5 ? 5 : 0;
+    const bool kept = check == Found || ( forced == DISO_FORCED && autoCorrected );
+    return kept && receiptPattern == 5 ? 5 : 0;
 }
 
 int checkAfterUserChoice( int check, int mode )

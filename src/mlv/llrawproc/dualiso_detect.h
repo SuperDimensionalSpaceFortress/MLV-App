@@ -8,8 +8,8 @@
  * Dual ISO frame both of these pairs differ by the gain, in an ordinary frame neither does.
  *
  * The central area is cut into four column bands, and every four rows of a band are one tile. The tile rows are cut into four
- * strips from top to bottom. A tile votes for a pattern (both pairs differ clearly), votes flat, or does not count (too dark to
- * tell, or clipped in both fields).
+ * strips from top to bottom. A tile votes for a pattern (both pairs differ clearly, in most of its columns), votes flat, or does
+ * not count (too dark to tell, clipped in both fields, or a difference that only some of its columns show).
  *
  * YES needs the same pattern in most of the picture: in a share of ALL tiles, the ones that did not count included, and spread
  * over the bands and the strips. A repeating texture in a part of the picture is ordinary footage, and so is one that is left
@@ -34,7 +34,7 @@ typedef enum
 
 /* Every level below is in 14-bit units above black; 10-bit and 12-bit samples are scaled up to them. */
 
-/* The central 60 %: no optical black, no black borders, little vignetting. */
+/* The central 60 %: no optical black, no black borders, little vignetting. A row or column that the margin covers in part is margin. */
 #define LLRP_DISO_DETECT_MARGIN_PERCENT 20
 /* One gain for the whole frame: the column bands and the strips of tile rows must agree. */
 #define LLRP_DISO_DETECT_PARTS 4
@@ -44,6 +44,11 @@ typedef enum
 #define LLRP_DISO_DETECT_MIN_DIFFERENCE 16.0
 /* Below 32 the brighter row is itself near the noise. Bright rows of 150 over dark rows of 9 must count. */
 #define LLRP_DISO_DETECT_MIN_SIGNAL 32.0
+/* The gain is in every column, but a few bright columns lift the mean of a whole row. So this share of a tile's columns must step the
+ * way the means do. A single sample is noisy, so a column needs only half of what the means need: a difference of 8, a ratio of 1.25. */
+#define LLRP_DISO_DETECT_COLUMN_SHARE 0.75
+#define LLRP_DISO_DETECT_COLUMN_RATIO 1.25
+#define LLRP_DISO_DETECT_COLUMN_DIFFERENCE 8.0
 /* A sample from 90 % of the range up is clipped: the clipped level lies a little under the white level on some cameras. */
 #define LLRP_DISO_DETECT_CLIPPED_SHARE_OF_RANGE 0.90
 /* A quarter of the samples of a pair clipped (half of one row) is enough to flatten the ratio of a real Dual ISO pair. */
@@ -75,6 +80,24 @@ static inline int llrpDualIsoPairState( double first, double second, double clip
         return first > second ? 1 : -1;
     if( clippedShare >= LLRP_DISO_DETECT_CLIPPED_SAMPLE_SHARE ) return 2;
     return 0;
+}
+
+/* One column, in 14-bit units above black: is the first sample clearly brighter than the second? */
+static inline int llrpDualIsoColumnSteps( double first, double second )
+{
+    return first - second >= LLRP_DISO_DETECT_COLUMN_DIFFERENCE && first >= LLRP_DISO_DETECT_COLUMN_RATIO * ( second > 0.0 ? second : 0.0 );
+}
+
+/* The state of a pair after a look at its columns: a difference that too few of them show does not count. */
+static inline int llrpDualIsoStateInColumns( int state, const uint16_t * first, const uint16_t * second, int columns, double black, double scale )
+{
+    const uint16_t * bright = state == 1 ? first : second;
+    const uint16_t * dark = state == 1 ? second : first;
+    int stepping = 0, x;
+    if( state != 1 && state != -1 ) return state;
+    for( x = 0; x < columns; ++x )
+        stepping += llrpDualIsoColumnSteps( ( (double)bright[x] - black ) * scale, ( (double)dark[x] - black ) * scale );
+    return (double)stepping >= LLRP_DISO_DETECT_COLUMN_SHARE * (double)columns ? state : 2;
 }
 
 /* The votes of one frame, or of one band or strip of it. */
@@ -122,8 +145,8 @@ static inline llrpDualIsoPixelAnswer_t llrpCountDualIsoRows( const uint16_t * ra
     if( range < LLRP_DISO_DETECT_MIN_RANGE ) return LLRP_DISO_PIXELS_UNKNOWN;
     const double clippedFrom = (double)black + LLRP_DISO_DETECT_CLIPPED_SHARE_OF_RANGE * ( (double)white - (double)black );
 
-    const int marginX = (int)( (int64_t)width * LLRP_DISO_DETECT_MARGIN_PERCENT / 100 );
-    const int marginY = (int)( (int64_t)height * LLRP_DISO_DETECT_MARGIN_PERCENT / 100 );
+    const int marginX = (int)( ( (int64_t)width * LLRP_DISO_DETECT_MARGIN_PERCENT + 99 ) / 100 );
+    const int marginY = (int)( ( (int64_t)height * LLRP_DISO_DETECT_MARGIN_PERCENT + 99 ) / 100 );
     /* Up to the next even column and the next fourth row, so nothing of the left and the upper border counts. The bands and
      * the rows are cut from what is left, so nothing of the right and the lower border counts either. */
     const int x0 = ( marginX + 1 ) & ~1;
@@ -155,8 +178,13 @@ static inline llrpDualIsoPixelAnswer_t llrpCountDualIsoRows( const uint16_t * ra
                 clipped[i] = over;
             }
             const double pairSamples = 2.0 * (double)bandWidth;
-            const int even = llrpDualIsoPairState( mean[0], mean[2], (double)( clipped[0] + clipped[2] ) / pairSamples );
-            const int odd = llrpDualIsoPairState( mean[1], mean[3], (double)( clipped[1] + clipped[3] ) / pairSamples );
+            const uint16_t * tile = raw + (size_t)y * (size_t)width + (size_t)( x0 + band * bandWidth );
+            const int even = llrpDualIsoStateInColumns(
+                llrpDualIsoPairState( mean[0], mean[2], (double)( clipped[0] + clipped[2] ) / pairSamples ),
+                tile, tile + 2 * (size_t)width, bandWidth, (double)black, scale );
+            const int odd = llrpDualIsoStateInColumns(
+                llrpDualIsoPairState( mean[1], mean[3], (double)( clipped[1] + clipped[3] ) / pairSamples ),
+                tile + (size_t)width, tile + 3 * (size_t)width, bandWidth, (double)black, scale );
             ++frame.tiles;
             ++bands[band].tiles;
             ++strip->tiles;

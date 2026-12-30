@@ -20659,7 +20659,8 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
 
     const int requestedDualIsoMode = receipt->dualIso();
     const int savedDualIsoPattern =
-        dualisopixels::savedPatternToStartWith( receipt->dualIsoPixelCheck(), receipt->dualIsoPattern() );
+        dualisopixels::savedPatternToStartWith( receipt->dualIsoPixelCheck(), receipt->dualIsoForced(),
+                                                receipt->dualIsoAutoCorrected(), receipt->dualIsoPattern() );
     if( !receipt->dualIsoAutoCorrected() )
     {
         if( requestedDualIsoMode != 2 && receipt->dualIsoForced() == DISO_VALID )
@@ -20733,8 +20734,8 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
         m_pMlvObject->llrawproc->diso_ev_correction = 1;
         m_pMlvObject->llrawproc->diso_black_delta = -1;
     }
-    // AUTO-DISO-PIXEL-RESCUE-1: every clip starts at automatic above. "Auto Detect Every Frame" saved on a found clip goes to the
-    // renderer and to the control, as in a batch export.
+    // AUTO-DISO-PIXEL-RESCUE-1: every clip starts at automatic above. "Auto Detect Every Frame" saved on a found clip, also after Off
+    // and On over the find, goes to the renderer and to the control, as in a batch export.
     if( savedDualIsoPattern != 0 )
     {
         const QSignalBlocker blocker( ui->DualIsoPatternComboBox );

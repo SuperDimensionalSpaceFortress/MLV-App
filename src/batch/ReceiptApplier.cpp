@@ -799,7 +799,8 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         if( receipt->dualIsoForced() == DISO_FORCED )
         {
             mlvObject->llrawproc->diso_pattern =
-                dualisopixels::savedPatternToStartWith( receipt->dualIsoPixelCheck(), receipt->dualIsoPattern() );
+                dualisopixels::savedPatternToStartWith( receipt->dualIsoPixelCheck(), receipt->dualIsoForced(),
+                                                        receipt->dualIsoAutoCorrected(), receipt->dualIsoPattern() );
             mlvObject->llrawproc->diso_auto_correction = -2;
             const int evSliderVal = receipt->dualIsoEvCorrection();
             const int bdSliderVal = receipt->dualIsoBlackDelta();
@@ -828,7 +829,8 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
          * Detect Every Frame", which only the user sets. LiveControls keeps what the controls show. */
         const bool savedFind = selection == DualIsoSelection::ImportedReceipt && receipt->dualIsoPixelCheck() == dualisopixels::Found;
         mlvObject->llrawproc->diso_pattern =
-            savedFind ? dualisopixels::savedPatternToStartWith( dualisopixels::Found, receipt->dualIsoPattern() )
+            savedFind ? dualisopixels::savedPatternToStartWith( dualisopixels::Found, receipt->dualIsoForced(),
+                                                                receipt->dualIsoAutoCorrected(), receipt->dualIsoPattern() )
                       : dualIsoCorePatternFromUiIndex( receipt->dualIsoPattern() );
 
         /* EV correction: receipt stores the slider int value.

@@ -93,8 +93,10 @@ Resolution resolveReceiptDualIso( ReceiptSettings *receipt, mlvObject_t *mlvObje
                                   const rawlevels::Clock &clock = rawlevels::Clock() );
 
 /* The pattern (llrawproc's diso_pattern, the same number as in the receipt) that a clip opens with, from its receipt: 5, "Auto
- * Detect Every Frame", when the user saved it on a found clip, because only the user ever sets it. Everything else is 0, automatic. */
-int savedPatternToStartWith( int check, int receiptPattern );
+ * Detect Every Frame", because only the user ever sets it. Everything else is 0, automatic. It is kept on a found clip, and on a clip
+ * without a Dual ISO header whose receipt is "auto corrected": Off and then On over a find leaves that state, and batch keeps the 5
+ * there too. The editor opens a clip with a Dual ISO header at automatic, as on master. */
+int savedPatternToStartWith( int check, int forced, int autoCorrected, int receiptPattern );
 
 /* The field after the user clicked a Dual ISO button or pasted the Dual ISO box. `check` and `mode` are the field and the mode
  * that the choice leaves in place: On over a find keeps it Found, because only a found receipt keeps mode 1 when the GUI
