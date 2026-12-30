@@ -1156,6 +1156,46 @@ TEST(DualIsoPhaseLaw, Red17AReducedVoteDoesNotReviveTheFullLawOverASeededPattern
     ASSERT_EQ(row(18, 1), row(18, clip.runReduced(18, makeFrame(1, Light::Undecided), kSize, kSize)));
 }
 
+// A seeded pattern stops the law until a frame says something new. Frame 13 was measured before, with the same pattern.
+TEST(DualIsoPhaseLaw, Red27AReplayDoesNotReviveALawStoppedByASeededPattern)
+{
+    for (const bool reduced : {false, true})
+    {
+        Clip clip;
+        clip.setCached(2);
+        const auto show = [&clip, reduced](uint64_t i, int pattern, Light light) {
+            return reduced ? clip.runReduced(i, makeFrame(pattern, light), kSize, kSize) : clip.run(i, pattern, light);
+        };
+        for (uint32_t i = 0; i < 16; ++i) ASSERT_EQ(movingPattern(i), show(i, movingPattern(i), Light::Decided));
+        clip.video->llrawproc->diso_pattern = 0;
+        std::vector<uint16_t> seed = makeFrame(1, Light::Decided);
+        llrpEnsureDualIsoPatternSeeded(clip.video, seed.data(), kSize, kSize);
+        ASSERT_EQ(row(18, 1), row(18, show(18, 1, Light::Undecided)));
+        ASSERT_EQ(1, movingPattern(13));
+        ASSERT_EQ(1, show(13, 1, Light::Decided));
+        ASSERT_EQ(row(18, 1), row(18, show(18, 1, Light::Undecided)));
+        ASSERT_EQ(movingPattern(19), show(19, movingPattern(19), Light::Decided));  // a new pair
+        ASSERT_EQ(row(20, movingPattern(20)), row(20, show(20, movingPattern(20), Light::Undecided)));
+    }
+}
+
+// Two places in the clip carry camera number 0. The second one shows a pair that was measured before, so it must not push
+// the contradiction of frame 17 out of the votes.
+TEST(DualIsoPhaseLaw, Red28ARepeatedCameraNumberInAnotherPlaceIsNoNewEvidence)
+{
+    Clip clip;
+    clip.video->video_index[33].frame_number = 0;
+    for (uint32_t i = 0; i < 33; ++i)
+    {
+        const int pattern = i == 17 ? 3 : movingPattern(i);
+        ASSERT_EQ(pattern, clip.run(i, pattern, Light::Decided));
+    }
+    ASSERT_EQ(movingPattern(0), clip.run(33, movingPattern(0), Light::Decided));
+    ASSERT_EQ(0, movingPattern(34));  // what the law without frame 17 says
+    ASSERT_EQ(row(34, 2), row(34, clip.run(34, 2, Light::Undecided)));
+    ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
+}
+
 TEST(DualIsoPhaseLaw, OnlyEvenFramesSeenPredictNothingForAnOddFrame)
 {
     Clip clip;
