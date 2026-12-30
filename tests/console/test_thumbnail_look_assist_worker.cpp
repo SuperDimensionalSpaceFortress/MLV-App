@@ -930,15 +930,129 @@ TEST(ThumbnailStaleResult, PastedGradeGetsNoIconOfTheGradeBeforeIt)
     ASSERT_EQ(2, clip.icon);
 }
 
-// This row reads source text, as the rows below: the icon that is owed to a safety fallback is asked for without a grade, and the job
-// leaves with the receipt as it is before it measures anything.
-TEST(ThumbnailStaleResult, FallbackIconIsRenderedWithoutAGrade)
+// Two jobs were made for one owed icon: the picture of the first could not be made at once and was kept, and the same default look was
+// chosen again. The kept one paints and pays. Then a paste of the exposure alone clears the landed flag and leaves the serial. The second
+// result is for the same grade: it neither paints over the icon nor waits for a switch.
+TEST(ThumbnailStaleResult, IconOfAGradeIsPaintedOnceEvenAfterAPasteClearedItsFlag)
 {
-    ASSERT_TRUE(codeBetween("platform/qt/MainWindow.cpp",
+    for (const bool offWhenItArrives : {false, true})
+    {
+        KeptSession kept;
+        IconClip &clip = kept.clip();
+        clip.receipt.setLookAssistGradeLanded(true);
+        kept.session.graded.notRendered(reinterpret_cast<quintptr>(&clip), 7);
+        const Pool::Job first = iconJob(clip, 1), second = iconJob(clip, 2);
+        kept.session.pixmapFails = true;
+        kept.session.deliver(iconResult(first));
+        kept.pool.cancelAll(true);
+        kept.session.pixmapFails = false;
+        kept.session.showKept();
+        ASSERT_EQ(1, clip.icon);
+
+        ReceiptSettings source;
+        source.setExposure(25);
+        export_receipt::LookAssistPasteMask exposureOnly;
+        exposureOnly.exposure = true;
+        pasteLook(clip.receipt, source, exposureOnly);
+        ASSERT_FALSE(clip.receipt.lookAssistGradeLanded());
+        clip.receipt.setLookAssistEnabled(!offWhenItArrives);
+        kept.session.deliver(iconResult(second));
+        ASSERT_EQ(0, kept.pool.keptCount());
+        kept.switchOn();
+        ASSERT_EQ(1, clip.icon);
+        ASSERT_EQ(1, kept.session.painted);
+        ASSERT_TRUE(kept.session.counts(clip));
+
+        // A job that starts from the cleared receipt is no job of that grade: it paints, as before.
+        kept.session.deliver(iconResult(iconJob(clip, 3)));
+        ASSERT_EQ(3, clip.icon);
+    }
+}
+
+// The render of a landed grade's icon fails, and `jobs` jobs are queued for it (a chosen default look queues one more). The first
+// `failures` runs end without a picture, every second one with an exception. Each round of the gate holds both threads at once, so every
+// job from before it has ended and whatever that job queued stands behind it.
+namespace
+{
+struct OwedTries { int runs = 0; int painted = 0; bool held = true; };
+OwedTries runOwedJobs(int jobs, int failures, int landings = 1)
+{
+    std::atomic<int> runs{0};
+    QSemaphore atGate, open;
+    KeptSession kept;
+    kept.pool.runJob = [&](const Pool::Job &task, const std::function<bool()> &)
+    {
+        if (task.clipPtrKey == 1)
+        {
+            atGate.release();
+            open.tryAcquire(1, 10000);
+            return Pool::Result{};
+        }
+        const int run = ++runs;
+        if (run > failures) return iconResult(task);
+        if (run % 2 == 0) throw std::bad_alloc();
+        return Pool::Result{};
+    };
+    OwedTries seen;
+    for (int landing = 0; landing < landings; ++landing)
+    {
+        kept.landWithFailedRender();
+        for (int i = 1; i < jobs; ++i) kept.queue();
+        for (int round = 0; round < 4; ++round)
+        {
+            for (int i = 0; i < 2; ++i) kept.pool.enqueue(job(1));
+            if (round) open.release(2);
+            seen.held = seen.held && atGate.tryAcquire(2, 10000);
+        }
+        open.release(2);
+    }
+    QCoreApplication::processEvents();
+    kept.pool.shutdown();
+    seen.runs = runs.load();
+    seen.painted = kept.session.painted;
+    return seen;
+}
+}
+
+// The private open of the job is refused once, by a file that another program holds, and the reason is gone right after it.
+TEST(ThumbnailStaleResult, FailedJobForAnOwedIconIsQueuedOnceMore)
+{
+    const OwedTries tries = runOwedJobs(1, 1);
+    ASSERT_TRUE(tries.held);
+    ASSERT_EQ(2, tries.runs);
+    ASSERT_EQ(1, tries.painted);
+}
+
+// The bound, on both sides of it: one second try for each grade, whatever the number of its jobs and failures, and one for the next grade.
+TEST(ThumbnailStaleResult, OwedIconGetsOneSecondTryForEachGrade)
+{
+    for (const int jobs : {1, 2, 4})
+        for (int failures = 0; failures <= 2 * jobs + 1; ++failures)
+        {
+            const OwedTries tries = runOwedJobs(jobs, failures);
+            const int allowed = jobs + (failures > 0 ? 1 : 0);
+            ASSERT_TRUE(tries.held);
+            ASSERT_EQ(allowed, tries.runs);
+            ASSERT_EQ(allowed > failures ? 1 : 0, tries.painted);
+        }
+    for (const int landings : {1, 2, 4})
+    {
+        const OwedTries tries = runOwedJobs(1, 1000, landings);
+        ASSERT_TRUE(tries.held);
+        ASSERT_EQ(2 * landings, tries.runs);
+        ASSERT_EQ(0, tries.painted);
+    }
+}
+
+// This row reads source text, as the rows below: the icon that is owed to a landed grade is asked for without a new grade, whatever kind
+// of landing it was, and the job leaves with the receipt as it is before it measures anything.
+TEST(ThumbnailStaleResult, OwedIconShowsTheLandedReceiptWithoutANewGrade)
+{
+    const QString enqueue = codeBetween("platform/qt/MainWindow.cpp",
         QStringLiteral("void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )"),
-        QStringLiteral("void MainWindow::showKeptSessionThumbnails( void )")).contains(QStringLiteral(
-        "job.plainLook = standsInForLanded && m_lookAssistSafetyFallbackReceipts.contains( clipReceipt ); "
-        "if( standsInForLanded && !job.plainLook ) ReceiptApplier::restoreLookAssistBaseline( &job.initialReceipt );")));
+        QStringLiteral("void MainWindow::showKeptSessionThumbnails( void )"));
+    ASSERT_TRUE(enqueue.contains(QStringLiteral("job.initialReceipt = *clipReceipt; job.plainLook = standsInForLanded; ")));
+    ASSERT_EQ(1, enqueue.count(QStringLiteral("job.initialReceipt")));
     const QString job = codeBetween("platform/qt/SessionThumbnailLookAssistWorker.h",
         QStringLiteral("static Result runJob("), QStringLiteral("#endif"));
     const int plain = job.indexOf(QStringLiteral(
