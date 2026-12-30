@@ -4509,9 +4509,10 @@ QString balanceAndLook(MlvPipelineFixture &fixture)
 }
 
 /* A solve asks its deadline between its steps and at every read. The time runs out here at the first question, at steps of a
- * third from there on, and at each of the last four, the last one being after the whole look was written. The clock is the
- * number of the question. Every such solve gives back what it was handed. A solve with time enough then starts from the user's
- * look, not from the look of the solve that failed. */
+ * third from there on, at each of the last four, and at the first question after the whole look was written. The clock is the
+ * number of the question. The sampler's threads ask too, so a later solve can ask fewer questions than the counted one: a point
+ * it does not reach is no deadline, and is left out. Every solve that ran out of time gives back what it was handed. A solve
+ * with time enough then starts from the user's look, not from the look of the solve that failed. */
 void assertADeadlineGivesBackTheEntry(const CameraBalance &camera, PlainPicture picture, int chromaSmooth, const char *keyframes)
 {
     QTemporaryDir dir;
@@ -4532,14 +4533,23 @@ void assertADeadlineGivesBackTheEntry(const CameraBalance &camera, PlainPicture 
     const QString entry = balanceAndLook(fixture);
 
     std::atomic<int> asked{ 0 };
+    std::atomic<bool> ranOut{ false };
+    QString wholeLook; /* what a complete solve leaves */
+    const int whenTheLookIsWritten = 0;
     const auto solve = [&](int deadline) {
         resetMlvCache(fixture.video());
         resetMlvCachedFrame(fixture.video());
         asked = 0;
+        ranOut = false;
+        const auto outOfTime = [&]() {
+            const int question = ++asked;
+            if( deadline == whenTheLookIsWritten ? balanceAndLook(fixture) == wholeLook : question >= deadline ) ranOut = true;
+            return ranOut.load();
+        };
         ReceiptApplier::AnalysisResult result;
         BatchLogger::init(QDir(dir.path()).filePath(QStringLiteral("deadline.log")));
         const bool applied = ReceiptApplier::applyHeadlessLookAssist(&receipt, fixture.video(), processing, 0, false, &result, QString(),
-                                                                     [&]() { return ++asked >= deadline; });
+                                                                     outOfTime);
         BatchLogger::shutdown();
         return applied;
     };
@@ -4553,23 +4563,35 @@ void assertADeadlineGivesBackTheEntry(const CameraBalance &camera, PlainPicture 
     /* twice: what the clip sets up only once is not counted */
     ASSERT_TRUE(solveFromTheEntry(INT_MAX));
     ASSERT_TRUE(solveFromTheEntry(INT_MAX));
-    ASSERT_TRUE(balanceAndLook(fixture) != entry);
+    wholeLook = balanceAndLook(fixture);
+    ASSERT_TRUE(wholeLook != entry);
     const int questions = asked;
     ASSERT_TRUE(questions > 8);
+    std::vector<int> deadlines;
+    for( int next = 1; next < questions - 3; next += 1 + next / 3 ) deadlines.push_back(next);
+    for( int next = questions - 3; next <= questions; ++next ) deadlines.push_back(next);
+    deadlines.push_back(whenTheLookIsWritten); /* the last point */
 
     int points = 0, finished = 0, kept = 0, firstKept = 0;
     QString firstLeft, lastLeft;
-    for( int deadline = 1; deadline <= questions; deadline = deadline < questions - 3 ? qMin(deadline + 1 + deadline / 3, questions - 3) : deadline + 1 )
+    for( const int deadline : deadlines )
     {
+        const bool applied = solveFromTheEntry(deadline);
+        if( !ranOut )
+        {
+            ASSERT_TRUE(applied && deadline != whenTheLookIsWritten);
+            continue;
+        }
         ++points;
-        if( solveFromTheEntry(deadline) ) ++finished;
+        if( applied ) ++finished;
         lastLeft = balanceAndLook(fixture);
         if( lastLeft == entry ) continue;
         if( ++kept == 1 ) { firstKept = deadline; firstLeft = lastLeft; }
     }
-    std::printf("[AS-SHOT] deadline camera=%d/%d questions=%d points=%d finished=%d kept=%d first=%d\n[AS-SHOT]   entry %s\n[AS-SHOT]   first %s\n"
-                "[AS-SHOT]   last  %s\n", camera.mode, camera.kelvin, questions, points, finished, kept, firstKept, entry.toUtf8().constData(),
-                firstLeft.toUtf8().constData(), lastLeft.toUtf8().constData());
+    std::printf("[AS-SHOT] deadline camera=%d/%d questions=%d points=%d of %d finished=%d kept=%d first=%d\n[AS-SHOT]   entry %s\n"
+                "[AS-SHOT]   first %s\n[AS-SHOT]   last  %s\n", camera.mode, camera.kelvin, questions, points, static_cast<int>(deadlines.size()),
+                finished, kept, firstKept, entry.toUtf8().constData(), firstLeft.toUtf8().constData(), lastLeft.toUtf8().constData());
+    ASSERT_TRUE(points > 8);
     ASSERT_EQ(0, finished);
     ASSERT_EQ(0, kept);
 
