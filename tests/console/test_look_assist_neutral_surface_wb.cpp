@@ -1189,6 +1189,28 @@ TEST( LookAssistNeutralSurfaceWb, BlueLightBehindSkinStaysRefused )
     ASSERT_TRUE( own.estimatedKelvin > NeutralWbConfig().maxEstimatedKelvin );
 }
 
+// Bright skin lifts whole tiles above the luma range, but their wall pixels are in it and show a second light: on the direct lock
+// first, then in a clip with too little wall.
+TEST( LookAssistNeutralSurfaceWb, WallBesideBrightSkinIsStillHeard )
+{
+    const Rgb brightSkin = { 1.0f, 0.86f, 0.75f }, warm = { 0.55f, 0.50f, 0.43f };
+    std::vector<float> buf = makeFrame( kOrangeCourt );
+    fillTiles( buf, 0, 15, warm );
+    fillSkinTiles( buf, 15, 1, 50, warm, kCandleSkin );
+    ASSERT_TRUE( solve( buf ).applied );
+    fillSkinTiles( buf, 16, 20, 49, { 0.66f, 0.76f, 0.93f }, brightSkin );
+    const NeutralWbResult own = solve( buf );
+    ASSERT_EQ( 15, own.qualifyingTiles );
+    ASSERT_EQ( std::string( "mixed-lighting" ), std::string( own.reason() ) );
+
+    std::vector<float> low = makeFrame( kOrangeCourt );
+    fillSkinTiles( low, 0, 10, 49, kPaleWall, kCandleSkin );
+    fillSkinTiles( low, 10, 10, 50, kPaleWall, kCandleSkin );
+    assertTakesAnchor( solve( low ), gymAnchor() );
+    fillSkinTiles( low, 20, 20, 49, { 0.61f, 0.76f, 0.95f }, brightSkin );
+    assertAnchorLeavesAlone( solve( low ), gymAnchor() );
+}
+
 // The class of the defect: one wall colour, every skin share from 0 to 50 pixels per tile, and a number of half-skin tiles.
 // Enough wall for a lock: the half-skin tiles change nothing. Too little: mixed light only when the tiles also disagree with the
 // skin in every one of them, which is the older rule and leaves the clip as it is.

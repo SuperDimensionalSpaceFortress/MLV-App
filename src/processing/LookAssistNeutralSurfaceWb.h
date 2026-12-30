@@ -316,9 +316,9 @@ inline LowCoverageCause judgeLight(const std::vector<NeutralWbTile>& tiles, cons
 struct LightTiles {
     std::vector<NeutralWbTile> visible;       // in the luma range or skin-like; half-skin tiles by their wall, the others whole
     std::vector<NeutralWbTile> visibleWhole;  // the same tiles, every one by all its pixels
-    std::vector<NeutralWbTile> visibleNoSkin; // the frame without its skin: their other pixels, when those are in the luma range
+    std::vector<NeutralWbTile> visibleNoSkin; // the frame without its skin: any tile whose other pixels are in the luma range
     std::vector<NeutralWbTile> wall;          // the qualifying tiles, by all their pixels
-    std::vector<NeutralWbTile> wallNoSkin;    // the wall of the frame without its skin: visibleNoSkin that looks like wall
+    std::vector<NeutralWbTile> wallNoSkin;    // the wall of the frame without its skin: any tile whose other pixels look like wall
     bool hasHalfSkinWall = false;             // at least one tile is exactly half skin and its other pixels look like wall
 };
 
@@ -501,9 +501,10 @@ inline NeutralWbResult solveNeutralSurfaceWbFloat(
             if (detail::isInLumaRange(tile, cfg) || tile.isSkinLike) {
                 tiles.visible.push_back(tile);
                 tiles.visibleWhole.push_back(whole);
-                if (notSkin.count > 0 && detail::isInLumaRange(noSkin, cfg)) tiles.visibleNoSkin.push_back(noSkin);
-                if (notSkin.count > 0 && detail::looksLikeWall(noSkin, cfg)) tiles.wallNoSkin.push_back(noSkin);
             }
+            // Not asked of the whole tile: bright skin can lift it out of the luma range while its wall pixels are in it.
+            if (notSkin.count > 0 && detail::isInLumaRange(noSkin, cfg)) tiles.visibleNoSkin.push_back(noSkin);
+            if (notSkin.count > 0 && detail::looksLikeWall(noSkin, cfg)) tiles.wallNoSkin.push_back(noSkin);
             if (detail::looksLikeWall(tile, cfg) && !tile.isSkinLike) {
                 tile.valid = true;
                 tiles.wall.push_back(tile);
