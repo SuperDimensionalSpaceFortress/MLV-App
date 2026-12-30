@@ -80,7 +80,9 @@ suite. The `perf_tests` workflow specifically is documented separately in
   with one trailing `*`, joined with `:`, then optionally `-` and a list to
   leave out. A comma does not separate names.
 - A filter that selects no test ends the run with exit 7 and the line
-  `[ERROR] filter selected no test: <filter>`.
+  `[ERROR] filter selected no test: <filter>`. So does `--gtest_filter` without
+  a filter behind it. Exit 6 belongs to `pipeline_tests` children that a test
+  started with a filter of its own: there the two filters share no test.
 - `--expect-selected <n>` ends the run with exit 8 when another number of tests
   is selected, or when `<n>` is not a whole number above 0. Use it for a RED run
   and for a narrow GREEN run.

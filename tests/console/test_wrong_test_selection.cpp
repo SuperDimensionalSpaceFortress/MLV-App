@@ -10,7 +10,7 @@
 // back (PlaybackSettingsSnapshot in test_main.cpp).
 TEST(WrongTestSelection, EndsTheRunWithItsOwnCode)
 {
-    if (qEnvironmentVariableIsSet(selection_rows::kChildVariable)) SKIP_TEST("this run was started by this test");
+    if (selection_rows::this_is_a_child()) SKIP_TEST("this run was started by this test");
     ASSERT_EQ(0, selection_rows::count_wrong(selection_rows::refused(
         QStringLiteral("PlaybackRgb16ToRgb8.AHelperModeIsOnlyTheFirstArgument"),
         QStringLiteral("PlaybackRgb16ToRgb8.TheHelperModeIsReadBeforeQtEditsTheArguments"))));
@@ -26,6 +26,11 @@ TEST(WrongTestSelection, IsRefusedBeforeThePlaybackSettingsSnapshot)
     const auto leave = source.indexOf(QStringLiteral("return selection_exit;"), check);
     const auto snapshot = source.indexOf(QStringLiteral("PlaybackSettingsSnapshot playback_settings_snapshot;"));
     ASSERT_TRUE(check > 0 && check < leave && leave < snapshot);
+    // Nor any other object of that class, one without a name included (adversary 9d8d9422 A6).
+    const auto start = source.indexOf(QStringLiteral("int main("));
+    ASSERT_TRUE(start > 0 && start < check);
+    const QString before = source.mid(start, leave - start).remove(QStringLiteral("PlaybackSettingsSnapshot::constructed()"));
+    ASSERT_FALSE(before.contains(QStringLiteral("PlaybackSettingsSnapshot")));
 }
 
 // The matcher both programs use.
@@ -42,6 +47,8 @@ TEST(WrongTestSelection, AFilterIsAListWithExclusions)
     ASSERT_TRUE(selects("A.*-A.Two", "A", "One"));
     ASSERT_TRUE(selects("-A.Two", "B", "Two"));
     ASSERT_FALSE(selects("A.One,B.Two", "A", "One") || selects("A.One,B.Two", "B", "Two"));
+    ASSERT_TRUE(selects("A.One:", "A", "One") && selects(":A.One", "A", "One"));
+    ASSERT_FALSE(selects("A.One:", "A", "Two") || selects(":", "A", "One"));
 }
 
 TEST(WrongTestSelection, AnExpectedNumberIsAWholeNumberAboveZero)
@@ -57,9 +64,13 @@ TEST(WrongTestSelection, AnExpectedNumberIsAWholeNumberAboveZero)
 // A missing filter makes the next option the filter; as a list with exclusions it would select every test.
 TEST(WrongTestSelection, AnOptionIsNoFilter)
 {
+    const char * const argv[] = { "program", "--gtest_filter", "--expect-selected", "--gtest_filter=*" };
+    minitest::SelectionOptions selection;
+    for (int index = 1; index < 4; ++index) ASSERT_TRUE(minitest::take_selection_option(4, argv, &index, &selection));
+    ASSERT_EQ(std::string("*"), selection.filter());
     std::ostringstream said; // not the real stderr: the line must not stand in the log of a green suite
     std::streambuf * const real = std::cerr.rdbuf(said.rdbuf());
-    const int exit_code = minitest::check_selection("--expect-selected", {});
+    const int exit_code = minitest::check_selection(selection);
     std::cerr.rdbuf(real);
     ASSERT_EQ(minitest::kSelectedNoTestExitCode, exit_code);
     ASSERT_EQ(std::string("[ERROR] filter selected no test: --expect-selected\n"), said.str());

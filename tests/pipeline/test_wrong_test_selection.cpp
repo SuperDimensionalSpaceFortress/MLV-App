@@ -6,7 +6,7 @@
 
 TEST(WrongTestSelection, EndsTheRunWithItsOwnCode)
 {
-    if (qEnvironmentVariableIsSet(selection_rows::kChildVariable)) SKIP_TEST("this run was started by this test");
+    if (selection_rows::this_is_a_child()) SKIP_TEST("this run was started by this test");
     const QString known = QStringLiteral("BatchRunnerCli.AnOutputNamedLikeAReservedPartialIsRefused");
     const QString other = QStringLiteral("BatchRunnerCli.AStandInMarkHasABoundedSize");
     const QString skipped = QStringLiteral("WrongTestSelection.EndsTheRunWithItsOwnCode"); // this test, in a child
@@ -19,5 +19,7 @@ TEST(WrongTestSelection, EndsTheRunWithItsOwnCode)
                                  QStringLiteral(" skipped=0 failed=0 selected=2 executed=2") };
     rows << selection_rows::Row{ { filter + known + QLatin1Char(':') + skipped }, 0,
                                  QStringLiteral(" skipped=1 failed=0 selected=2 executed=1") };
+    rows << selection_rows::Row{ { filter + known + QLatin1Char(':'), expect + QStringLiteral("=1") }, 0, // adversary 9d8d9422 A3
+                                 QStringLiteral(" skipped=0 failed=0 selected=1 executed=1") };
     ASSERT_EQ(0, selection_rows::count_wrong(rows));
 }

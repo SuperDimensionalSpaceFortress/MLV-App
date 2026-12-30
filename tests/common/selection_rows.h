@@ -24,9 +24,9 @@ struct Row
     QString says; // a refused run (exitCode not 0): the whole error line; else the end of the summary line
 };
 
-// Set in every child. The test that starts the rows skips itself when it is set, so a selection that by mistake runs everything
-// still ends.
+// 1 in every child. The test that starts the rows skips itself there, so a selection that by mistake runs everything still ends.
 const char kChildVariable[] = "MLVAPP_TEST_SELECTION_CHILD";
+inline bool this_is_a_child() { return qgetenv(kChildVariable) == "1"; }
 
 // Written out, not taken from minitest.h: callers outside these programs read the numbers.
 const int kSelectedNoTest = 7;
@@ -58,7 +58,19 @@ inline QList<Row> refused(const QString & known, const QString & other)
         rows << Row{ { filter + known, expect, QString::fromLatin1(value) }, kSelectedAnotherNumber, bad + QString::fromLatin1(value) };
     }
     rows << Row{ { filter + known, expect + QLatin1Char('=') }, kSelectedAnotherNumber, bad };
-    rows << Row{ { filter + known, expect }, kSelectedAnotherNumber, bad };
+    rows << Row{ { filter + known, expect }, kSelectedAnotherNumber, bad + expect };
+    // Adversary 9d8d9422 A1, A2: a filter option without its filter takes the next option; a later filter must not hide that.
+    const QString none = QStringLiteral("[ERROR] filter selected no test: ");
+    rows << Row{ { QStringLiteral("--gtest_filter"), expect + QStringLiteral("=2"), filter + known }, kSelectedNoTest,
+                 none + expect + QStringLiteral("=2") };
+    rows << Row{ { filter + known, QStringLiteral("--gtest_filter") }, kSelectedNoTest, none + QStringLiteral("--gtest_filter") };
+    // A3: an empty place in the list is no name. A list of no name selects nothing.
+    rows << Row{ { filter + known + QLatin1Char(':'), expect + QStringLiteral("=2") }, kSelectedAnotherNumber,
+                 QStringLiteral("[ERROR] --expect-selected 2, but 1 selected by the filter: ") + known + QLatin1Char(':') };
+    rows << Row{ { filter + QLatin1Char(':') }, kSelectedNoTest, none + QLatin1Char(':') };
+    // A4: a line break in the filter must not make a second line, here one that reads like a summary.
+    rows << Row{ { filter + QStringLiteral("NoSuchSuite.A\n[SUMMARY] tests=1") }, kSelectedNoTest,
+                 none + QStringLiteral("NoSuchSuite.A [SUMMARY] tests=1") };
     return rows;
 }
 
@@ -91,7 +103,7 @@ inline int count_wrong(const QList<Row> & rows)
         }
         const bool right = exit_code == row.exitCode && said && ran == (row.exitCode == 0);
         std::printf("[SELECTION-ROW] args=[%s]: exit=%d expected=%d said=%d ran=%d right=%d\n",
-                    row.arguments.join(QLatin1Char(' ')).toLocal8Bit().constData(), exit_code, row.exitCode, said ? 1 : 0, ran ? 1 : 0,
+                    row.arguments.join(QLatin1Char(' ')).replace(QLatin1Char('\n'), QLatin1Char(' ')).toLocal8Bit().constData(), exit_code, row.exitCode, said ? 1 : 0, ran ? 1 : 0,
                     right ? 1 : 0);
         std::fflush(stdout);
         if (!right) ++wrong;
