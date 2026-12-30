@@ -648,6 +648,10 @@ class PytestJobTests(unittest.TestCase):
                 # The tag and both fields in a folder name that ends where the state would begin.
                 slash = rng.choice("/\\")
                 text = f"[tmp] dll=C:{slash}[cache-routes] test=case{idx:03d} avx2={rng.randint(0, 1)} route{rng.randint(1, 12)}={slash}a.dll"
+            elif rng.random() < 0.3:
+                # All fields in a folder name behind a tag that is no route tag.
+                tag = rng.choice(("[archive]", "[routes]", "[cache-routes-old]"))
+                text = f"[tmp] dll=C:/{tag} test=case{idx:03d} avx2={rng.randint(0, 1)} {routes}/a.dll"
             else:
                 before = rng.choice(("[gpu-export-parity] dll=C:\\scratch\\", "args=[-i C:/scratch/archive ", "", "[tmp] test=", "avx2=1 "))
                 text = f"{before}case{idx:03d}{rng.choice((' ', '-', '/', '/[cache-routes] '))}{routes}{rng.choice((' baseline/input.bin', '-kept', ''))}"
@@ -697,6 +701,21 @@ class PytestJobTests(unittest.TestCase):
             for slash, line in zip("/\\", printed[:2], strict=True):
                 lines.append(line.format(f"[cache-routes] test=a {first}{slash}{second}"))
         self.assert_exact_report(lines, [])
+
+    def test_only_a_tag_that_ends_in_routes_makes_a_route_record(self) -> None:
+        # adversary r5 A3, its exact input first: a folder that holds both fields and a route state behind another tag.
+        states = ("avx2=1 route2=SKIPPED", "avx2=0 route2=SKIPPED", "avx2=0 route1=RUN route2=SKIPPED", "avx2=0 route1=RUN", "avx2=1 route1=RUN route2=RUN-OFF")
+        places = (
+            "[gpu-export-parity] dll=C:\\cuda\\{}\\igpu_recon_cuda.dll",
+            "[RENDER-FAILURE] own mark 8192x8192 args=[-hide_banner -i C:/scratch/{}/input.bin]: exit=1 ran=0",
+            "last words of stdout{}",
+            "{}",
+        )
+        others = [place.format(f"{tag} test=a {state}") for place in places for tag in ("[archive]", "[routes]", "[cache-routes-old]", "[cache_routes]") for state in states]
+        self.assert_exact_report(others, [])
+        # Control: the same places and states behind a route tag are all reported.
+        records = [place.format(f"{tag} test=a {state}") for place in places for tag in ("[mix-chroma-routes]", "[x-routes]") for state in states]
+        self.assert_exact_report(records, records)
 
     def assert_gate_rows(self, rows: tuple[tuple[str, int, str], ...]) -> None:
         """Rows of (suite text, exit code, text the report must carry), each one its own self-hosted run."""
