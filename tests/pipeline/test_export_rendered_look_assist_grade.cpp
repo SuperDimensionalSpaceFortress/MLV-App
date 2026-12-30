@@ -583,14 +583,19 @@ AnchorSolve solveAt( MlvPipelineFixture &fixture, uint32_t anchor, const std::fu
 
 } // namespace
 
-// T1, with the Dynamic look off and on.
+// T1, with the Dynamic look off and on. r12: the Dynamic look saves no curve when one of its samples cannot be read
+// (LOOK-ASSIST-DYNAMIC-1, MissingSampleCannotPublishAnAnchorOnlyCurve). So with the damaged frame inside the cut the clip
+// keeps the grade of the good frame and gets no curve, and with a cut that begins after it the curve is compared too.
 TEST(ExportRenderedLookAssistGrade, ADamagedCutInFrameGradesFromTheFrameThePlayerShows)
 {
-    for( int dynamic = 0; dynamic < 2; ++dynamic )
+    struct Look { bool dynamic; uint32_t cutIn; bool curve; };
+    const Look looks[] = { { false, 1, false }, { true, 1, false }, { true, 2, true } };
+    for( const Look &look : looks )
     {
         MlvPipelineFixture damaged;
         ASSERT_TRUE( openAnchorClip( damaged, { 0 }, true ) );
-        damaged.receipt().setLookAssistDynamic( dynamic != 0 );
+        damaged.receipt().setLookAssistDynamic( look.dynamic );
+        damaged.receipt().setCutIn( look.cutIn );
         const AnchorSolve stepped = solveAt( damaged, 0 );
         ASSERT_TRUE( stepped.applied );
         ASSERT_EQ( 1, mlvFrameIsKnownBad( damaged.video(), 0 ) );   // the solve itself found it
@@ -599,7 +604,8 @@ TEST(ExportRenderedLookAssistGrade, ADamagedCutInFrameGradesFromTheFrameThePlaye
 
         MlvPipelineFixture reference;
         ASSERT_TRUE( openAnchorClip( reference, { 0 }, true ) );
-        reference.receipt().setLookAssistDynamic( dynamic != 0 );
+        reference.receipt().setLookAssistDynamic( look.dynamic );
+        reference.receipt().setCutIn( look.cutIn );
         const AnchorSolve direct = solveAt( reference, 1 );
         ASSERT_TRUE( direct.applied );
         ASSERT_FALSE( direct.log.contains( QLatin1String( "anchor_frame" ) ) );
@@ -607,7 +613,7 @@ TEST(ExportRenderedLookAssistGrade, ADamagedCutInFrameGradesFromTheFrameThePlaye
         ASSERT_TRUE( stepped.sliders == direct.sliders );
         ASSERT_TRUE( stepped.curve == direct.curve );
         ASSERT_TRUE( stepped.keyframes == direct.keyframes );
-        ASSERT_EQ( dynamic != 0, !stepped.keyframes.isEmpty() );
+        ASSERT_EQ( look.curve, !stepped.keyframes.isEmpty() );
         ASSERT_EQ( direct.receiptBlack, stepped.receiptBlack );
         ASSERT_EQ( direct.receiptWhite, stepped.receiptWhite );
         ASSERT_EQ( direct.clipBlack, stepped.clipBlack );
