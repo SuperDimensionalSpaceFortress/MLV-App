@@ -1265,7 +1265,8 @@ struct Solve
 
     LookAssistCurveInputs inputs() const
     {
-        return {grade, decision.curveDownscale, decision.curveAnchor, decision.bounds, *open.clip->llrawproc, decision.curveRaw};
+        return {grade, decision.curveDownscale, decision.curveAnchor, decision.bounds, *open.clip->llrawproc, decision.curveRaw,
+                Sampler::sourceId(open.clip)};
     }
 
     // The job that the player hands to its sampler for this grade.
@@ -1785,6 +1786,16 @@ TEST(LookAssistSamplerProcess, AnExportFinishesThePendingCurveUnderTheGradeOfThe
     ASSERT_FALSE(Sampler::finishPendingCurve(lost, opened.clip, path + QStringLiteral(".gone")));
     ASSERT_TRUE(lost.lookAssistKeyframes().isEmpty());
     ASSERT_EQ(100, lost.contrast());
+    // Adversary A4 on 649990b4: the clip was replaced while the job waited. A readable clip of the same size, with another light.
+    const QTemporaryDir replacedDir;
+    const QString replaced = manualLensClip(replacedDir, largeClip(), [](int frame, int) { return frame <= duskLast ? 0.5 + 0.1 * frame : 1.0; });
+    ASSERT_FALSE(replaced.isEmpty());
+    const PlayerClip other(replaced);
+    ASSERT_TRUE(other.clip != nullptr);
+    ASSERT_EQ(getMlvFrames(opened.clip), getMlvFrames(other.clip));
+    ASSERT_TRUE(Sampler::sourceId(opened.clip) == deferred.inputs().source && !(Sampler::sourceId(other.clip) == deferred.inputs().source));
+    ASSERT_FALSE(Sampler::finishPendingCurve(lost, other.clip, replaced));
+    ASSERT_TRUE(lost.lookAssistKeyframes().isEmpty());
     ReceiptSettings settled = deferred.grade;   // nothing owed
     ASSERT_FALSE(Sampler::finishPendingCurve(settled, opened.clip, path));
 }

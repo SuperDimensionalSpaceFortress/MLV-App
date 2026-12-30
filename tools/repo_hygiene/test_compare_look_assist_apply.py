@@ -1524,6 +1524,52 @@ class DynamicCompletionTests(unittest.TestCase):
                 bad = self._keyed(**changed)
                 self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
 
+    def test_trims_that_stopped_at_the_end_of_a_slider_explain_the_keys(self):
+        # Adversary A1 on 649990b4 (LOOK-ASSIST-APPLY-79S-ON-MASTER-1): exposure 100 -> 400 -> 100 before the curve landed. The sum is 0,
+        # and the key of 200 stopped at 400 on its way.
+        stopped = {"measured_keys": "0:100:6000:0;90:200:5900:0", "keys": "0:100:6000:0;90:100:5900:0", "trim_exp": "0",
+                   "trim_ranges": "-400:100;2000:10000;-100:100"}
+        good = self._keyed(100, **stopped)
+        self.assertEqual("identical", compare.run(good, good, require_dynamic=True)["verdict"])
+        for ranges in (None, "", "-400:100", "-400:100;2000:10000", "-400:99;2000:10000;-100:100", "-401:100;2000:10000;-100:100",
+                       "100:-400;2000:10000;-100:100", "-400:100;1999:10000;-100:100", "-400:0100;2000:10000;-100:100",
+                       "-400:100;2000:10000;-100:100;"):
+            with self.subTest(ranges=ranges):
+                bad = self._keyed(100, **{**stopped, "trim_ranges": ranges})
+                self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+        # The player leaves the ranges out when the sums say it all.
+        for ranges in ("-400:400;2000:10000;-100:100", "-395:400;2000:10000;-100:100"):
+            with self.subTest(ranges=ranges):
+                bad = self._keyed(trim_ranges=ranges)
+                self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+
+        # Any history of slider positions, against a curve that takes the steps one by one.
+        numbers = random.Random(6499904)
+        limits = ((-400, 400), (2000, 10000), (-100, 100))
+        clamp = lambda value, limit: min(limit[1], max(limit[0], value))
+        seen = {True: 0, False: 0}
+        for number in range(300):
+            measured = [(0, 100, 6000, 0), (90, numbers.randint(-100, 300), numbers.randint(2000, 10000), numbers.randint(-100, 100))]
+            keys, sums, ranges = [list(key[1:]) for key in measured], [0, 0, 0], [list(limit) for limit in limits]
+            for _ in range(numbers.randint(1, 4)):
+                at = numbers.randrange(3)
+                step = numbers.randint(*limits[at]) - (100, 6000, 0)[at] - sums[at]     # the launch values of the three sliders
+                sums[at] += step
+                ranges[at] = [clamp(end + step, limits[at]) for end in ranges[at]]
+                for key in keys:
+                    key[at] = clamp(key[at] + step, limits[at])
+            whole = [[clamp(end + total, limit) for end in limit] for total, limit in zip(sums, limits)]
+            text = [";".join(":".join(map(str, key)) for key in rows)
+                    for rows in (measured, [(key[0], *moved) for key, moved in zip(measured, keys)])]
+            hidden = ranges != whole
+            trace = self._keyed(100, measured_keys=text[0], keys=text[1], trim_exp=str(sums[0]), trim_temp=str(sums[1]),
+                                trim_tint=str(sums[2]), curve_source="measured" if text[0] == text[1] else "live_trim",
+                                **({"trim_ranges": ";".join(f"{low}:{high}" for low, high in ranges)} if hidden else {}))
+            with self.subTest(number=number):
+                self.assertFalse(compare.run(trace, trace, require_dynamic=True)["failures"])
+            seen[hidden] += 1
+        self.assertGreater(min(seen.values()), 50)
+
     def test_keys_must_be_ordered_inside_the_cut_and_inside_the_sliders(self):
         for keys in ("90:5:6000:0;0:5:6000:0", "0:5:6000:0;0:5:6000:0", "0:5:6000:0;91:5:6000:0",
                      "-1:5:6000:0;90:5:6000:0", "0:401:6000:0;90:5:6000:0", "0:5:1999:0;90:5:6000:0",

@@ -1276,6 +1276,17 @@ TEST(LookAssistDynamic, EditsOfAPendingCurveEndAsOnACurveThatIsThere)
     lookassist::LookAssistManualEdits edits;
     edits.step(251, 0, 0);
     ASSERT_TRUE(edits.applied(one).keyframes == one.keyframes);
+
+    // Adversary A1 on 649990b4: the record of the landing has the three sums, and the range of the keys when a sum hides a stop. With the
+    // input of the finding, 100 -> 400 -> 100, the sum is 0 and the key of 200 ends at 100.
+    ASSERT_TRUE(edits.stops().isEmpty());
+    lookassist::LookAssistManualEdits hidden;
+    hidden.step(300, 0, 0);
+    hidden.step(-300, 0, 0);
+    ASSERT_EQ(0, hidden.exposure.add);
+    ASSERT_EQ(100, hidden.exposure.applied(100));
+    ASSERT_EQ(100, hidden.exposure.applied(200));
+    ASSERT_EQ(std::string("-400:100;2000:10000;-100:100"), hidden.stops().toStdString());
 }
 
 // Blocker 1 of the review of 93be90c7, with the contrast of the finding. The grade has landed, its curve has not, and the user sets the
@@ -1320,6 +1331,12 @@ TEST(LookAssistDynamic, AnExportQueuedWhileTheCurveIsPendingKeepsTheGradeOfTheUs
     export_receipt::storeDynamicKeyframes(&off, QString(), false);
     for (const ReceiptSettings &receipt : {landed, cleared, off}) ASSERT_TRUE(receipt.pendingLookCurve().inputs == nullptr);
     ASSERT_TRUE(row.pendingLookCurve().inputs == inputs);
+    // And the other way round: a receipt has its keys or a curve that is still to come (adversary A9 on 649990b4).
+    landed.setPendingLookCurve({inputs, {}});
+    ASSERT_TRUE(landed.lookAssistKeyframes().isEmpty() && landed.pendingLookCurve().inputs == inputs);
+    landed.setLookAssistKeyframes(QStringLiteral("0:10:5200:0;30:80:6000:2"));
+    landed.setPendingLookCurve({});
+    ASSERT_FALSE(landed.lookAssistKeyframes().isEmpty());
 }
 
 // Read only, because the window cannot be run here: it takes the steps above, on each way out of the time that the curve is pending.
@@ -1344,7 +1361,9 @@ TEST(LookAssistDynamic, TheWindowKeepsThePendingCurveOnItsReceipt)
         return true;
     };
     // The start puts the offered inputs on a receipt that has neither keys nor a pending curve, and an ordinary apply samples from them.
+    // First the source: the clip can have been opened again from another file under its name (adversary A4 on 649990b4).
     ASSERT_TRUE(inOrder(body("void MainWindow::startDynamicLookAssistSamplingForReceipt(", "void MainWindow::applyDynamicLookAssistManualOffset("), {
+        "owed && !DynamicLookAssistSampler::isOfSource( *owed, m_pMlvObject ) ) receipt->setPendingLookCurve( {} );",
         "if( offeredInputs && !receipt->pendingLookCurve().inputs && receipt->lookAssistEnabled() && receipt->lookAssistDynamic() "
         "&& lookassist::canonicalizeLookAssistKeyframes( receipt->lookAssistKeyframes() ).isEmpty() "
         "&& solversCut( *offeredInputs ).first < solversCut( *offeredInputs ).second ) "
@@ -1358,16 +1377,31 @@ TEST(LookAssistDynamic, TheWindowKeepsThePendingCurveOnItsReceipt)
         "const int dExp = owed.inputs ? 0 : ui->horizontalSliderExposure->value() - launchExp;",
         "const auto landedCurve = owed.edits.applied( delivered );",
         "ACTIVE_RECEIPT->setLookAssistKeyframes( deliveredKeys );",
+        // The credit is for the grade on screen, asked for without a wait for a render (adversary A5 on 649990b4).
+        "bool sameScreen = !solverEditing; if( DynamicLookAssistSampler::RawRead now; solverEditing && now.take( m_pMlvObject ) ) "
+        "{ const DynamicLookAssistSampler::RawRead::Use use( now ); "
+        "sameScreen = !launchGrade.isEmpty() && launchGrade == dynamicSamplingGrade(); }",
+        "const bool measured = result.allSamplesMeasured && ( !solverCurve || ( sameScreen &&",
         "launchGrade, landedCurve.keyframes.size(), owed.inputs ? launchExp : ui->horizontalSliderExposure->value(),"}));
     // Each step of a slider.
     ASSERT_TRUE(inOrder(body("void MainWindow::applyDynamicLookAssistManualOffset(", "void MainWindow::resumeOwedLookCurve("), {
         "if( ACTIVE_RECEIPT->pendingLookCurve().inputs && receiptOwnedByLoadedClip( \"look-assist-dynamic-offset\" ) ) "
         "{ ACTIVE_RECEIPT->stepPendingLookCurve( dExp, dTemp, dTint ); return; }",
         "m_activeDynamicLookCurve.applyManualOffset( dExp, dTemp, dTint );"}));
-    // A clip that comes back without a new solve.
-    ASSERT_EQ(3, src.count(QStringLiteral("resumeOwedLookCurve(); return;")));
-    ASSERT_TRUE(body("void MainWindow::resumeOwedLookCurve(", "GpuPreviewProcessingConfig MainWindow::").contains(QStringLiteral(
-        "startDynamicLookAssistSamplingForReceipt( ACTIVE_RECEIPT, inputs->anchor.frameIndex, inputs->wbBounds );")));
+    // Each place that has cancelled the sampler and then gets no new solve: a clip that comes back, a Stop, and a cut whose solve gave way
+    // to an edit (adversary A2 on 649990b4).
+    ASSERT_EQ(6, src.count(QStringLiteral("resumeOwedLookCurve(); return;")));
+    ASSERT_TRUE(body("void MainWindow::on_spinBoxCutIn_valueChanged(", "void MainWindow::on_spinBoxCutOut_valueChanged(").contains(QStringLiteral(
+        "finish(); if( !m_cutInLookPending ) resumeOwedLookCurve(); return;")));
+    ASSERT_TRUE(body("void MainWindow::resumePendingLookAssistAfterPlayStop(", "void MainWindow::executePendingLookAssistResume(").contains(
+        QStringLiteral("if( m_lookAssistResumeSuppressDepth == 0 ) resumeOwedLookCurve(); return;")));
+    ASSERT_TRUE(inOrder(body("void MainWindow::resumeOwedLookCurve(", "GpuPreviewProcessingConfig MainWindow::"), {
+        "if( !inputs || !receiptOwnedByLoadedClip( \"look-assist-owed-curve\" ) ) return;",
+        "startDynamicLookAssistSamplingForReceipt( ACTIVE_RECEIPT, inputs->anchor.frameIndex, inputs->wbBounds );"}));
+    // The record of the landing explains the keys, also after a stop at the end of a slider.
+    ASSERT_EQ(1, src.count(QStringLiteral("const QString trimStops = owedTrim.stops().isEmpty() ? QString() "
+                                          ": QStringLiteral(\" trim_ranges=\") + owedTrim.stops();")));
+    ASSERT_EQ(1, src.count(QStringLiteral(".arg( toolButtonChromaSmoothCurrentIndex() ) + trimStops );")));
     // The controls on their way into the receipt, a paste within one clip, and the queue of the export.
     ASSERT_TRUE(body("void MainWindow::setReceipt(", "void MainWindow::replaceReceipt(").contains(QStringLiteral(
         "export_receipt::storeDynamicKeyframes( receipt, export_receipt::serializedDynamicKeyframesForSetReceipt(")));

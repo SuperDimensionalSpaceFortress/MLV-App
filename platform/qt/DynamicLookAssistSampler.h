@@ -56,6 +56,7 @@ struct LookAssistCurveInputs
     LookAssistWhiteBalanceBounds wbBounds;
     llrawprocObject_t raw{};   // of the solver's clip, for its settings only: what it points to is freed with that clip
     ReceiptApplier::RawState rawState;   // of that clip when it samples: not always what the receipt gives on a fresh clip
+    QByteArray source;   // DynamicLookAssistSampler::sourceId() of that clip
 };
 
 } // namespace lookassist
@@ -777,6 +778,14 @@ public:
             add( frame.block_offset );
         }
         return hash.result().toHex();
+    }
+
+    // Names the files of an open clip and what it was read as. Another file under the same name gives another id, and so does another
+    // index of the same file. Empty when a file cannot be asked. For a clip that has its processing object.
+    static QByteArray sourceId( const mlvObject_t *clip )
+    {
+        const QByteArray stamp = visual_capture_source_difference::SourceWriteGuard::openStamp( clip->file, clip->filenum );
+        return stamp.isEmpty() ? QByteArray() : stamp + clipIndex( clip );
     }
 
     // The rest of openConfiguredClip() for a job with solverStart. The export's solver samples before the sliders and the

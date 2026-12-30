@@ -6,6 +6,8 @@
 
 #include "../../src/batch/LookAssistAnalysis.h"
 
+#include <QString>
+
 #include <memory>
 
 namespace lookassist {
@@ -24,6 +26,9 @@ template<int Min, int Max> struct LookAssistControlEdits
         high = qBound( Min, high + delta, Max );
     }
     int applied( int key ) const { return qBound( low, key + add, high ); }
+    // Whether the steps differ from one step that is their sum.
+    bool stopped() const { return low != qBound( Min, Min + add, Max ) || high != qBound( Min, Max + add, Max ); }
+    QString range() const { return QString::number( low ) + ':' + QString::number( high ); }
 };
 
 struct LookAssistManualEdits
@@ -37,6 +42,13 @@ struct LookAssistManualEdits
         exposure.step( dExp );
         temperature.step( dTemp );
         tint.step( dTint );
+    }
+
+    // For a record of the edits next to the three sums: the range left to a key of each control, or nothing when the sums say it all.
+    QString stops() const
+    {
+        if( !exposure.stopped() && !temperature.stopped() && !tint.stopped() ) return QString();
+        return exposure.range() + ';' + temperature.range() + ';' + tint.range();
     }
 
     // A curve of one key is no dynamic curve: the sliders alone hold the grade, and an edit of them leaves the key as it is.
