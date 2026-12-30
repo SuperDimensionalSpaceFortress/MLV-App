@@ -320,6 +320,21 @@ TEST(DualIsoDetect, TheShareAndTheSpreadArePinnedOnBothSides)
     ASSERT_ANSWER( YES, askTiles( share( 6 ) ) );
     ASSERT_ANSWER( UNKNOWN, askTiles( share( 5 ) ) );
     ASSERT_ANSWER( UNKNOWN, askTiles( share( 0 ) ) );
+    // The same limit to one tile in 400, because 160 tiles cannot tell 0.595 from 0.60. 670 lines have a margin of 134, the first row is
+    // 136 and ( 536 - 136 ) / 4 = 100 tile rows. Three bands hold 75 of them, and tiles of the last strip come on top: 240 of 400 is
+    // 0.600, 239 is 0.5975.
+    const auto tallShare = []( int extra ) -> Level
+    {
+        return [extra]( int x, int y ) -> double
+        {
+            if( x < 52 || x >= 52 + 3 * 38 || y < 136 || y >= 536 ) return 0.0;
+            const int row = ( y - 136 ) / 4;
+            if( row >= 75 && ( row - 75 ) * 3 + ( x - 52 ) / 38 >= extra ) return 0.0;
+            return ( y & 3 ) < 2 ? 1600.0 : 400.0;
+        };
+    };
+    ASSERT_ANSWER( YES, ask( tallShare( 15 ), 256, 670 ) );
+    ASSERT_ANSWER( UNKNOWN, ask( tallShare( 14 ), 256, 670 ) );
     // Three strips: two are full, the last holds 5 of 10 rows, and the third 6 of 10 (0.60) or 5.
     const auto strips = []( int third ) -> TileMap
     {
