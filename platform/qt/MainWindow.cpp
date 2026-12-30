@@ -26823,12 +26823,15 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                     qMax( 1, qRound( result.thumbnailImage.height() * vStretch ) ),
                     Qt::IgnoreAspectRatio,
                     Qt::SmoothTransformation ) );
+                if( pic.isNull() )
+                {
+                    // The icon that is there stays, with its mark, and the result waits for the next time that this clip is asked about.
+                    m_sessionThumbnailLookAssistWorker.keepForSwitch( result );
+                    return;
+                }
                 pic.setDevicePixelRatio( devicePixelRatio() );
                 m_pModel->setData( m_pModel->index( targetRow, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole );
-                if( pic.isNull() )
-                    m_preGradedThumbnailClips.notRendered( result.clipPtrKey );
-                else
-                    m_preGradedThumbnailClips.painted( result.clipPtrKey );
+                m_preGradedThumbnailClips.painted( result.clipPtrKey );
                 if( ui->listViewSession && ui->listViewSession->viewport() ) ui->listViewSession->viewport()->update();
                 if( ui->tableViewSession && ui->tableViewSession->viewport() ) ui->tableViewSession->viewport()->update();
             } );

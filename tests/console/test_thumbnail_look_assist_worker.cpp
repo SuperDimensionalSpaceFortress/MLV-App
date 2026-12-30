@@ -128,12 +128,12 @@ namespace
 {
 using look_assist_lifecycle::keepThumbnailResult;
 
-enum { PlainPreview = 0, EmptyIcon = -1 };
+enum { PlainPreview = 0 };
 
 struct IconClip
 {
     ReceiptSettings receipt;
-    int icon = PlainPreview;   // else the job whose result was painted last, or the empty icon
+    int icon = PlainPreview;   // else the job whose result was painted last
 };
 
 // The part of the window that a result meets: the clips by key, and the decision before anything is written.
@@ -173,8 +173,7 @@ struct IconSession
             }
             if (pixmapFails)
             {
-                clip->icon = EmptyIcon;
-                graded.notRendered(result.clipPtrKey);
+                if (keeper) keeper->keepForSwitch(result);
                 continue;
             }
             ++painted;
@@ -476,7 +475,7 @@ TEST(ThumbnailStaleResult, DroppedResultCountsTheClipOnlyWhenAGradedIconIsThere)
     ASSERT_TRUE(later.counts(third));
 }
 
-// An icon write whose picture could not be made leaves something else on the clip: no mark, also not the one from an older icon.
+// A landed grade whose icon could not be rendered leaves an older icon on the clip: no mark, also not the one from that icon.
 TEST(ThumbnailStaleResult, FailedRenderLeavesTheClipUnmarked)
 {
     look_assist_lifecycle::GradedThumbnailClips graded;
@@ -853,11 +852,22 @@ TEST(ThumbnailStaleResult, FailedPixmapKeepsThePreviewAndTheKeptResult)
     ASSERT_EQ(1, clip.icon);
     ASSERT_TRUE(kept.session.counts(clip));
     ASSERT_EQ(0, kept.pool.keptCount());
+
+    // The same for a result that comes straight from its job, over an icon that is graded already: icon and mark stay.
+    kept.session.pixmapFails = true;
+    kept.session.deliver(iconResult(iconJob(clip, 2)));
+    ASSERT_EQ(1, clip.icon);
+    ASSERT_TRUE(kept.session.counts(clip));
+    ASSERT_EQ(1, kept.pool.keptCount());
+    kept.session.pixmapFails = false;
+    kept.session.showKept();
+    ASSERT_EQ(2, clip.icon);
 }
 
 // The window cannot be built headless, so the other rows read source text. Each one catches a change of the text it quotes,
 // and nothing else: text that is there can still be skipped at run time (an `if( false )` in front of the icon write is not seen).
-// This row: the quoted decision, that it comes before the one icon write, and that the mark and its null check stand right behind it.
+// This row: the quoted decision, that it comes before the one icon write, that a picture which could not be made leaves right before
+// that write, and that the mark stands right behind it.
 TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
 {
     const QString code = codeBetween("platform/qt/MainWindow.cpp",
@@ -875,13 +885,14 @@ TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
         "m_sessionThumbnailLookAssistWorker.keepForSwitch( result ); return; } "
         "const double hStretch = "));
     const int paint = code.indexOf(QStringLiteral(
+        "if( pic.isNull() ) { m_sessionThumbnailLookAssistWorker.keepForSwitch( result ); return; } "
+        "pic.setDevicePixelRatio( devicePixelRatio() ); "
         "m_pModel->setData( m_pModel->index( targetRow, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole ); "
-        "if( pic.isNull() ) m_preGradedThumbnailClips.notRendered( result.clipPtrKey ); "
-        "else m_preGradedThumbnailClips.painted( result.clipPtrKey ); "));
+        "m_preGradedThumbnailClips.painted( result.clipPtrKey ); "));
     ASSERT_TRUE(paint >= 0);
     ASSERT_TRUE(decide >= 0);
     ASSERT_TRUE(decide < paint);
-    ASSERT_EQ(5, code.count(QStringLiteral("m_preGradedThumbnailClips")));
+    ASSERT_EQ(4, code.count(QStringLiteral("m_preGradedThumbnailClips")));
     ASSERT_EQ(1, code.count(QStringLiteral("setData(")));
     // Who gets a job, and what it starts from: a clip whose landed grade is owed its icon gets one from the baseline of that grade.
     ASSERT_TRUE(code.contains(QStringLiteral(

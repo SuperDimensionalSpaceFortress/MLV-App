@@ -125,13 +125,13 @@ public:
         if (!paused) m_cv.notify_all();
     }
 
-    // A delivered result that its clip could not take because Look Assist was off there. At most one per clip, the newest. Only the
-    // receiver's thread uses the kept results. cancelAll() and requestStop() free them all.
+    // A delivered result that its clip could not take: Look Assist was off there, or its picture could not be made. At most one per
+    // clip, the newest. Only the receiver's thread uses the kept results. cancelAll() and requestStop() free them all.
     void keepForSwitch(const Result &result) { m_kept.insert(result.clipPtrKey, result); }
     void forgetKept(quintptr clipPtrKey) { m_kept.remove(clipPtrKey); }
 
-    // The switch of that clip is on again: its kept result goes to the callback a second time if it shows the wanted look, and is
-    // freed in either case. No job is started.
+    // The switch of that clip is on again: its kept result goes to the callback once more if it shows the wanted look, and is freed
+    // if not. A callback that still cannot take it keeps it again. No job is started.
     void deliverKept(quintptr clipPtrKey, const std::function<bool(const ReceiptSettings &)> &showsWantedLook)
     {
         if (!m_kept.contains(clipPtrKey)) return;
