@@ -102,6 +102,7 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "- name: Run pipeline_tests --check-golden (bounded shards)",
     "if: needs.protected-check-route.outputs.product == 'true'",
     "run: |",
+    "Remove-Item Env:OMP_NUM_THREADS, Env:OMP_NUM_THREADS_ALL, Env:OMP_THREAD_LIMIT, Env:OMP_MAX_ACTIVE_LEVELS, Env:MLVAPP_DISABLE_AVX2 -ErrorAction SilentlyContinue",
     "$env:PATH = \"$env:QT_ROOT_DIR\\bin;$env:MINGW_ROOT\\bin;$env:PATH\"",
     "$env:MLVAPP_CRASH_FORENSICS_AUTOINSTALL = \"1\"",
     "$env:MLVAPP_CRASH_FORENSICS_LOG_DIR = Join-Path $env:RUNNER_TEMP \"pipeline-crash-forensics\"",
@@ -1252,7 +1253,7 @@ class PipelineStepBodyPinTests(unittest.TestCase):
             ("A1 second shard loop at the end of the step", _insert_before(self.part_job, "& tools\\testing\\check-expected-failures.ps1", second_loop)),
             ("A1 exit before the expected-failure check", _insert_before(self.part_job, "& tools\\testing\\check-expected-failures.ps1", "exit 0")),
             ("A2 if: limited to workflow_dispatch", self.part_job.replace(header, header + " && github.event_name == 'workflow_dispatch'", 1)),
-            ("A2 if: removed", self.part_job.replace("\n        if: needs.protected-check-route.outputs.product == 'true'\n        run: |\n          $env:PATH", "\n        run: |\n          $env:PATH", 1)),
+            ("A2 if: removed", self.part_job.replace("\n        if: needs.protected-check-route.outputs.product == 'true'\n        run: |\n          Remove-Item Env:OMP_NUM_THREADS, Env:OMP_NUM_THREADS_ALL, Env:OMP_THREAD_LIMIT, Env:OMP_MAX_ACTIVE_LEVELS, Env:MLVAPP_DISABLE_AVX2 -ErrorAction SilentlyContinue", "\n        run: |\n          Remove-Item Env:OMP_NUM_THREADS, Env:OMP_NUM_THREADS_ALL, Env:OMP_THREAD_LIMIT, Env:OMP_MAX_ACTIVE_LEVELS, Env:MLVAPP_DISABLE_AVX2 -ErrorAction SilentlyContinue", 1)),
             ("A2 continue-on-error added", self.part_job.replace(header, header + "\n        continue-on-error: true", 1)),
             ("golden producer count changed", self.part_job.replace("-ne 7", "-ne 8", 1)),
             ("stress batches changed", self.part_job.replace("$stressBatchCount = 4", "$stressBatchCount = 1", 1)),
@@ -1414,7 +1415,7 @@ PWSH = shutil.which("pwsh")
 # outside the pipeline step (pinned line by line in EXPECTED_STEP_BODY) is pinned by fingerprint:
 # non-blank lines with their indentation, line comments dropped. A change here is a decision to
 # re-measure the seeds when it adds work, then re-pin.
-PART_JOB_SHA256 = "3722904c4d8106ee620c3fdd0f6bb1eadf35bafac5c016f513cb0068554d3297"
+PART_JOB_SHA256 = "1865eb06980965886ff3d49a5c0298d551fb702af75c2c9cb136a638b8a942bf"
 
 
 def _part_job_fingerprint(part_job: str) -> str:
@@ -1772,6 +1773,8 @@ class PartJobStructureTests(unittest.TestCase):
         )
         env_anchor = "    env:\n      QT_VERSION: 6.10.2\n"
         self.assertIn(env_anchor, self.part_job)
+        runs_on = "    runs-on: ${{ github.event_name == 'merge_group' && vars.CI_MQ_SELF_HOSTED == 'on' && fromJSON('[\"self-hosted\",\"Windows\",\"X64\",\"mlv-win-fast\"]') || 'windows-latest' }}\n"
+        self.assertIn(runs_on, self.part_job)
         mutated = (
             self.part_job.replace(job_name, "    name: Windows Product Oracles part\n", 1)
             .replace(UPLOAD_NAME, "          name: windows-product-oracles-pipeline-crash-forensics-shared\n", 1)
@@ -1781,7 +1784,7 @@ class PartJobStructureTests(unittest.TestCase):
         for label, job in (
             ("job name only", self.part_job.replace(job_name, "    name: Windows Product Oracles part\n", 1).replace(env_anchor, env_anchor + hidden, 1)),
             ("artifact only", self.part_job.replace(UPLOAD_NAME, "          name: shared\n", 1).replace(env_anchor, env_anchor + hidden, 1)),
-            ("job name moved down", self.part_job.replace(job_name, "", 1).replace("    runs-on: windows-latest\n", "    runs-on: windows-latest\n" + job_name, 1)),
+            ("job name moved down", self.part_job.replace(job_name, "", 1).replace(runs_on, runs_on + job_name, 1)),
             ("artifact name under path", self.part_job.replace(UPLOAD_NAME, "          name: shared\n", 1).replace(
                 "          path: |\n", "          path: |\n            " + UPLOAD_NAME.strip() + "\n", 1)),
             ("guard line nested", self.part_job.replace(
