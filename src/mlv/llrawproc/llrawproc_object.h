@@ -134,11 +134,9 @@ typedef struct
     int diso_phase_measured_tried;
     uint32_t diso_phase_measured_first;
     uint64_t diso_phase_measured_count;
-    /* Bit 1 << DUALISO_PHASE_SOURCE_*: diso_pattern was measured by a detection that did not
-     * vote, and that source's votes are older. No prediction from them then: the law has not
-     * seen that measurement. A new pair of the full source clears both bits, one of the reduced
-     * source its own only, when its run began after that measurement (drew a higher serial). */
-    int diso_phase_cache_unseen;
+    /* When diso_pattern was last measured by a detection that did not vote (a serial, 0 = never).
+     * The law has not seen that measurement: the full votes predict only when the newest of them
+     * is newer, the reduced ones when the newest of either source is. */
     uint64_t diso_phase_unseen_serial;
 
     int diso_averaging;   // dual iso interpolation method, 0 = amaze-edge, 1 = mean23

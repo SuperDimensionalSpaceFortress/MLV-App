@@ -8,6 +8,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <algorithm>
+#include <cstddef>
+#include <set>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -19,7 +22,7 @@ constexpr int kReduced = DUALISO_PHASE_SOURCE_REDUCED;
 // The vote of a run that starts and ends now.
 void voteNow(dualiso_phase_model_t * model, int source, uint32_t frame, int pattern)
 {
-    dualiso_phase_model_vote(model, source, model ? ++model->last_serial : 1, frame, pattern);
+    dualiso_phase_model_vote(model, source, model ? ++model->last_serial : 1, frame, pattern, 0);
 }
 
 int lawPattern(uint32_t offset, uint32_t step, uint32_t n) { return static_cast<int>((offset + step * n) & 3u); }
@@ -100,7 +103,7 @@ TEST(DualIsoPhaseModel, EightAgreeingVotesAreNeededAndOneContradictionEndsTheTru
     voteNow(&model, kFull, 7, lawPattern(1, 3, 7));
     ASSERT_EQ(lawPattern(1, 3, 8) + 1, dualiso_phase_model_predict(&model, kFull, 8));
     for (uint32_t n = 8; n < 100; ++n) voteNow(&model, kFull, n, lawPattern(1, 3, n));
-    ASSERT_EQ(DUALISO_PHASE_VOTES, model.count[kFull]);
+    ASSERT_EQ(DUALISO_PHASE_VOTES_KEPT, model.count[kFull]);
 
     voteNow(&model, kFull, 100, lawPattern(2, 3, 100));  // one wrong vote
     for (uint32_t n = 101; n < 101 + DUALISO_PHASE_VOTES; ++n)
@@ -165,10 +168,10 @@ TEST(DualIsoPhaseModel, RedAVoteThatArrivesLateKeepsItsAge)
     for (uint32_t n = 0; n < 8; ++n) voteNow(&model, kFull, n, lawPattern(2, 3, n));
     const uint64_t early = ++model.last_serial;
     for (uint32_t n = 9; n < 25; ++n) voteNow(&model, kFull, n, lawPattern(2, 3, n));
-    dualiso_phase_model_vote(&model, kReduced, early, 8, 3);
+    dualiso_phase_model_vote(&model, kReduced, early, 8, 3, 0);
     ASSERT_NE(lawPattern(2, 3, 8), 3);
     ASSERT_EQ(lawPattern(2, 3, 26) + 1, dualiso_phase_model_predict(&model, kFull, 26));
-    dualiso_phase_model_vote(&model, kFull, early, 8, 3);  // older than the whole set of its own source too
+    dualiso_phase_model_vote(&model, kFull, early, 8, 3, 0);  // older than the sixteen votes of its own source too
     ASSERT_EQ(lawPattern(2, 3, 26) + 1, dualiso_phase_model_predict(&model, kFull, 26));
 }
 
@@ -183,39 +186,67 @@ TEST(DualIsoPhaseModel, RedAPairMeasuredByTwoRunsKeepsTheOlderStart)
     {
         if (olderEndsLast) std::swap(runs.front(), runs.back());
         dualiso_phase_model_t model = {};
-        for (const Run & r : runs) dualiso_phase_model_vote(&model, r.source, r.serial, r.frame, r.pattern);
+        for (const Run & r : runs) dualiso_phase_model_vote(&model, r.source, r.serial, r.frame, r.pattern, 0);
         ASSERT_EQ(8, model.count[kFull]);
         // The reduced frame contradicts the law and started after its oldest vote.
         ASSERT_EQ(0, dualiso_phase_model_predict(&model, kFull, 11));
     }
 }
 
-// The same runs, started in one order and ended in any other, leave the same votes and so the same answers.
+// The same runs, started in one order and ended in any other, leave the same votes and so the same answers, also when several
+// of them measure one pair. Up to 48 runs are open at a time; the caller remembers which pairs have voted.
 TEST(DualIsoPhaseModel, TheOrderInWhichRunsEndDoesNotMatter)
 {
+    struct Run { uint64_t serial; int source; uint32_t frame; int pattern; };
+    struct Voter
+    {
+        dualiso_phase_model_t model = {};
+        std::set<std::tuple<int, uint32_t, int>> voted;
+        void end(const Run & r)
+        {
+            const bool known = !voted.insert(std::make_tuple(r.source, r.frame, r.pattern)).second;
+            dualiso_phase_model_vote(&model, r.source, r.serial, r.frame, r.pattern, known);
+        }
+    };
     uint32_t state = 98765u;
     const auto next = [&state](uint32_t range) { state = state * 1664525u + 1013904223u; return (state >> 16) % range; };
-    int answered = 0;
+    int answered = 0, refused = 0;
     for (int round = 0; round < 5000; ++round)
     {
-        struct Run { uint64_t serial; int source; uint32_t frame; int pattern; };
         std::vector<Run> runs;
-        const uint32_t count = 1 + next(48), wrongOneIn = next(2) ? 1000 : 20;
+        const uint32_t count = 1 + next(200), open = 1 + next(48), wrongOneIn = next(2) ? 1000 : 20;
+        const uint32_t repeatOneIn = next(2) ? 3 : 1000, back = 1 + next(60);
         for (uint32_t k = 0; k < count; ++k)
-            runs.push_back({k + 1, next(4) ? kFull : kReduced, k, next(wrongOneIn) ? lawPattern(2, 3, k) : 0});
-        dualiso_phase_model_t inOrder = {}, anyOrder = {};
-        for (const Run & r : runs) dualiso_phase_model_vote(&inOrder, r.source, r.serial, r.frame, r.pattern);
-        for (size_t k = runs.size(); k > 1; --k) std::swap(runs[k - 1], runs[next(static_cast<uint32_t>(k))]);
-        for (const Run & r : runs) dualiso_phase_model_vote(&anyOrder, r.source, r.serial, r.frame, r.pattern);
-        for (const int source : {kFull, kReduced})
-            for (uint32_t n = 100; n < 104; ++n)
+        {
+            Run r = {k + 1, next(4) ? kFull : kReduced, k, next(wrongOneIn) ? lawPattern(2, 3, k) : 0};
+            if (k && !next(repeatOneIn))  // a frame some runs back is measured again, by either route
             {
-                const int answer = dualiso_phase_model_predict(&inOrder, source, n);
-                ASSERT_EQ(answer, dualiso_phase_model_predict(&anyOrder, source, n));
-                answered += answer != 0;
+                const Run & earlier = runs[k - 1 - next(std::min(k, back))];
+                r.frame = earlier.frame;
+                r.pattern = earlier.pattern;
+            }
+            runs.push_back(r);
+        }
+        Voter inOrder, anyOrder;
+        for (const Run & r : runs) inOrder.end(r);
+        std::vector<Run> running;
+        for (size_t k = 0; k < runs.size() || !running.empty();)
+        {
+            if (k < runs.size() && running.size() < open) { running.push_back(runs[k++]); continue; }
+            const size_t ending = next(static_cast<uint32_t>(running.size()));
+            anyOrder.end(running[ending]);
+            running.erase(running.begin() + static_cast<std::ptrdiff_t>(ending));
+        }
+        for (const int source : {kFull, kReduced})
+            for (uint32_t n = 300; n < 304; ++n)
+            {
+                const int answer = dualiso_phase_model_predict(&inOrder.model, source, n);
+                ASSERT_EQ(answer, dualiso_phase_model_predict(&anyOrder.model, source, n));
+                (answer ? answered : refused) += 1;
             }
     }
     ASSERT_TRUE(answered > 1000);
+    ASSERT_TRUE(refused > 1000);
 }
 
 TEST(DualIsoPhaseModel, TheOtherSourceTakesTrustAwayAndNeverGivesAny)
@@ -342,6 +373,71 @@ TEST(DualIsoPhaseModel, ResolverUsesTheHintOnlyWhereItMeasuredNothing)
     const Resolved explicitPattern = prepare(4, 3, 12, 2);
     ASSERT_EQ(4, explicitPattern.isoPattern);
     ASSERT_EQ(0, explicitPattern.answer);
+}
+
+// A dim-path decision (rows 32 and 16 over black, no texture) that names the cached pattern: the cheap probe reads it and the
+// full detector refuses it, so it is no answer, unless the frame needs no proof. The pattern used is the cached one in each case.
+TEST(DualIsoPhaseModel, ADimDecisionThatMatchesTheCacheNeedsTheFullDetector)
+{
+    std::vector<uint16_t> flat(128 * 128);
+    for (int y = 0; y < 128; ++y)
+        std::fill_n(flat.begin() + y * 128, 128, static_cast<uint16_t>(1024 + ((y & 3) < 2 ? 32 : 16)));
+    for (const int known : {0, 1, 14, 15})
+    {
+        dualiso_full20bit_scratch_t scratch = {};
+        scratch.phase_known = known;
+        std::vector<uint16_t> frame = flat;
+        int isoPattern = -1, autoCorrection = -1, blackDelta = -1;
+        double evCorrection = 1.0;
+        dualiso_gpu_recon_state_t state = {};
+        (void)diso_prepare_gpu_recon_state(rawInfo(), frame.data(), 0, 100, 1600, &isoPattern, &autoCorrection,
+                                           &evCorrection, &blackDelta, 1, 0, 1, 0, 0, 1, &scratch, &state);
+        dualiso_full20bit_timing_t timing;
+        dualiso_debug_get_full20bit_timing(&timing);
+        ASSERT_EQ(1, timing.phase_implied_pattern);
+        ASSERT_EQ(static_cast<int>(DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE), timing.pattern_source);
+        ASSERT_EQ((known & 1) ? 1 : 0, scratch.phase_answer);
+        free_dualiso_full20bit_scratch(&scratch);
+    }
+}
+
+// Prints what the proof of a dim-path decision costs on a 1920x1080 frame: the row-pattern stage with and without it.
+TEST(DualIsoPhaseModel, ReportsTheCostOfTheProof)
+{
+    struct raw_info raw = rawInfo();
+    raw.width = 1920;
+    raw.height = 1080;
+    raw.pitch = 3840;
+    raw.frame_size = raw.pitch * raw.height;
+    raw.active_area.x2 = raw.width;
+    raw.active_area.y2 = raw.height;
+    std::vector<uint16_t> frame(static_cast<size_t>(1920) * 1080);
+    for (int y = 0; y < 1080; ++y)
+        for (int x = 0; x < 1920; ++x)
+        {
+            const double scene = 0.1 + 1.8 * static_cast<double>((x / 16 + y / 16) % 64) / 63.0;
+            frame[static_cast<size_t>(y) * 1920 + x] =
+                static_cast<uint16_t>(1024 + static_cast<int>(((y & 3) < 2 ? 100 : 6) * scene) + ((x * 3 + y * 5) & 7) - 4);
+        }
+    double best[2] = {1e30, 1e30};
+    for (int again = 0; again < 5; ++again)
+        for (const int proof : {0, 1})
+        {
+            dualiso_full20bit_scratch_t scratch = {};
+            scratch.phase_known = proof ? 0 : 15;
+            int isoPattern = -1, autoCorrection = -1, blackDelta = -1;
+            double evCorrection = 1.0;
+            dualiso_gpu_recon_state_t state = {};
+            (void)diso_prepare_gpu_recon_state(raw, frame.data(), 0, 100, 1600, &isoPattern, &autoCorrection,
+                                               &evCorrection, &blackDelta, 1, 0, 1, 0, 0, 1, &scratch, &state);
+            dualiso_full20bit_timing_t timing;
+            dualiso_debug_get_full20bit_timing(&timing);
+            ASSERT_EQ(1, scratch.phase_answer);
+            best[proof] = std::min(best[proof], timing.pattern_ms);
+            free_dualiso_full20bit_scratch(&scratch);
+        }
+    std::printf("[phase-model] row-pattern stage of a dim 1920x1080 frame, best of 5: %.2f ms, with the proof %.2f ms\n",
+                best[0], best[1]);
 }
 
 // Prints the cost of one frame's model work (two predictions and one vote). No bound is asserted: a wall clock proves

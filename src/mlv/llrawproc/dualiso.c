@@ -7205,19 +7205,29 @@ static uint32_t dualiso_phase_vote_offset(const dualiso_phase_vote_t * vote, uin
 }
 
 void dualiso_phase_model_vote(dualiso_phase_model_t * model, int source, uint64_t serial, uint32_t camera_frame,
-                              int pattern_index)
+                              int pattern_index, int known)
 {
     if (!model || source < 0 || source > 1 || pattern_index < 0 || pattern_index > 3) return;
     dualiso_phase_vote_t * votes = model->votes[source];
     int count = model->count[source];
 
-    for (int i = 0; i < count; i++)
-        if (votes[i].camera_frame == camera_frame && votes[i].pattern_index == pattern_index) return;
-    if (count == DUALISO_PHASE_VOTES)
+    int gone = 0;
+    while (gone < count && (votes[gone].camera_frame != camera_frame || votes[gone].pattern_index != pattern_index)) gone++;
+    if (gone < count)
     {
-        if (serial < votes[0].serial) return;  /* a run that ends after sixteen newer ones */
+        if (serial >= votes[gone].serial) return;  /* measured again: no new evidence */
+        /* an older run of the pair ended later: the vote moves to its place */
+    }
+    else
+    {
+        if (known) return;  /* the pair is older than every vote here */
+        if (count == DUALISO_PHASE_VOTES_KEPT && serial < votes[0].serial) return;
+        gone = count == DUALISO_PHASE_VOTES_KEPT ? 0 : count;  /* the oldest one goes */
+    }
+    if (gone < count)
+    {
         count--;
-        memmove(votes, votes + 1, (size_t)count * sizeof(votes[0]));  /* the oldest one goes */
+        memmove(votes + gone, votes + gone + 1, (size_t)(count - gone) * sizeof(votes[0]));
     }
     int place = count;
     for (; place > 0 && votes[place - 1].serial > serial; place--) votes[place] = votes[place - 1];
@@ -7230,8 +7240,12 @@ void dualiso_phase_model_vote(dualiso_phase_model_t * model, int source, uint64_
 int dualiso_phase_model_predict(const dualiso_phase_model_t * model, int source, uint32_t camera_frame)
 {
     if (!model || source < 0 || source > 1 || model->count[source] < DUALISO_PHASE_VOTES_TRUSTED) return 0;
-    const dualiso_phase_vote_t * votes = model->votes[source];
-    const dualiso_phase_vote_t * others = model->votes[1 - source];
+    const int skip = MAX(model->count[source] - DUALISO_PHASE_VOTES, 0);
+    const int skip_others = MAX(model->count[1 - source] - DUALISO_PHASE_VOTES, 0);
+    const int count = model->count[source] - skip;
+    const int count_others = model->count[1 - source] - skip_others;
+    const dualiso_phase_vote_t * votes = model->votes[source] + skip;
+    const dualiso_phase_vote_t * others = model->votes[1 - source] + skip_others;
     int predicted = 0;
     int ambiguous = 0;
     int uncontradicted = 0;
@@ -7239,7 +7253,7 @@ int dualiso_phase_model_predict(const dualiso_phase_model_t * model, int source,
     {
         const uint32_t offset = dualiso_phase_vote_offset(&votes[0], s);
         int fits = 1;
-        for (int i = 1; i < model->count[source]; i++)
+        for (int i = 1; i < count; i++)
             if (dualiso_phase_vote_offset(&votes[i], s) != offset) fits = 0;
         if (!fits) continue;
 
@@ -7249,7 +7263,7 @@ int dualiso_phase_model_predict(const dualiso_phase_model_t * model, int source,
 
         /* The other source can only take trust away; it never picks between two steps. */
         int agrees = 1;
-        for (int i = 0; i < model->count[1 - source]; i++)
+        for (int i = 0; i < count_others; i++)
             if (others[i].serial > votes[0].serial
                 && dualiso_phase_vote_offset(&others[i], s) != offset) agrees = 0;
         if (agrees) uncontradicted = 1;
@@ -7519,7 +7533,14 @@ static int dualiso_resolve_iso_pattern_frame(struct raw_info raw_info,
                     g_dualiso_full20bit_timing.phase_implied_pattern = implied + 1;
                 if (implied == cached_idx)
                 {
-                    scratch->phase_answer = cached_idx + 1;
+                    /* The cache is kept either way. A dim-path decision is a measurement only when
+                     * the full detector agrees, here as below: else the votes of a clip would
+                     * depend on the pattern that happens to be cached. Asked once per pair. */
+                    int fresh[4];
+                    if (!dim_path || (scratch->phase_known & (1 << cached_idx))
+                        || (identify_bright_and_dark_fields(raw_info, image_data, rggb, fresh, scratch)
+                            && memcmp(fresh, iso_patterns[cached_idx], 4 * sizeof(int)) == 0))
+                        scratch->phase_answer = cached_idx + 1;
                 }
                 else
                 {

@@ -461,7 +461,7 @@ TEST(DualIsoPhaseLaw, FixedPatternClipKeepsItsPatternWithoutARedetect)
     {
         ASSERT_EQ(1, clip.run(i, 1, i < 16 ? Light::Decided : Light::Undecided));
         const dualiso_full20bit_timing_t timing = lastTiming();
-        ASSERT_EQ(0, timing.phase_probe_decisive);  // the full detector runs only behind this flag
+        ASSERT_EQ(0, timing.phase_probe_decisive);  // set when the probe names another pattern than the cached one
         ASSERT_EQ(0, timing.phase_probe_redetected);
         ASSERT_EQ(-2, clip.cached());
     }
@@ -820,7 +820,8 @@ TEST(DualIsoPhaseLaw, Red28ARepeatedCameraNumberInAnotherPlaceIsNoNewEvidence)
 }
 
 // Frame 18 is bad, so frame 17 was decoded in its place. Frame 17 is marked bad too before the raw processing asks which frame
-// it holds: the answer is 16 by then, but the pixels are those of 17. A held picture proves nothing about any number.
+// it holds: the answer is 16 by then, but the pixels are those of 17. So a run that announces another frame than the one the
+// clip names proves nothing about any number. (The viewer asks for the good frame itself, and that is a measurement of it.)
 TEST(DualIsoPhaseLaw, Red29AHeldFrameDoesNotVote)
 {
     Clip clip;
@@ -997,7 +998,10 @@ TEST(DualIsoPhaseLaw, AFreshPatternRequestKeepsTheLawOfTheClip)
     ASSERT_EQ(movingPattern(18), clip.runMoving(18, Light::Undecided));
 }
 
-TEST(DualIsoPhaseLaw, AHeldBadFrameTakesTheNumberOfThePictureShown)
+// Frames 18 and 19 are damaged. A reader that decodes the good frame 17 and announces the requested index gets no prediction:
+// the clip can not tell it from a frame marked bad after its decode (Red32). A reader that announces 17, as the viewer does,
+// gets the one of frame 17.
+TEST(DualIsoPhaseLaw, AHeldBadFrameIsPredictedOnlyUnderTheNumberOfThePictureShown)
 {
     Clip clip;
     ASSERT_EQ(0, mlvFrameHealthInit(clip.video));
@@ -1006,9 +1010,13 @@ TEST(DualIsoPhaseLaw, AHeldBadFrameTakesTheNumberOfThePictureShown)
     ASSERT_EQ(movingPattern(17), clip.runMoving(17, Light::Undecided));
     ASSERT_EQ(1, mlvMarkFrameBad(clip.video, 18));
     ASSERT_EQ(1, mlvMarkFrameBad(clip.video, 19));
-    // Frames 18 and 19 are damaged: the viewer decodes frame 17 for both and announces the requested index.
-    ASSERT_EQ(movingPattern(17), clip.run(18, movingPattern(17), Light::Undecided));
-    ASSERT_EQ(movingPattern(17), clip.run(19, movingPattern(17), Light::Undecided));
+    for (const uint64_t requested : {18u, 19u})
+    {
+        ASSERT_EQ(movingPattern(15), clip.run(requested, movingPattern(17), Light::Undecided));  // the last measured one
+        ASSERT_NE(kPredictedSource, lastTiming().pattern_source);
+        ASSERT_EQ(movingPattern(17), clip.runMoving(17, Light::Undecided));
+        ASSERT_EQ(kPredictedSource, lastTiming().pattern_source);
+    }
 }
 
 TEST(DualIsoPhaseLaw, NoFrameNumberMeansNoVoteAndNoPrediction)

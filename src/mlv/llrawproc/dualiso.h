@@ -60,16 +60,17 @@ enum
 /* DUALISO-DIM-STRETCH-FROZEN-ROW-PHASE-1: the law a clip shows for its row pattern, that
  * is one step s and one offset o with index p (0..3, iso_patterns order) of camera frame n
  * = (o + s*n) mod 4. A vote is a distinct pair of camera frame number and MEASURED pattern.
- * Each source (full resolution, reduced) keeps its last DUALISO_PHASE_VOTES votes in the
- * order of their first measurement; a pair measured again changes nothing. When a frame was
- * measured is said by the serial its run drew at its start, so it does not matter in which
- * order the runs end. The law is computed from that set alone. It is trusted only from
- * DUALISO_PHASE_VOTES_TRUSTED votes on, when every vote in the set fits and no vote the other
- * source measured since its oldest one contradicts it. So one contradiction ends the trust at
- * once, until newer votes have pushed it out. The model knows a repeated pair only while it is
- * in the set; the caller keeps older ones away (llrawprocObject_t diso_phase_measured). All
- * zero = nothing learned. */
+ * It is as old as the first run that measured it, and a run is as old as the serial it drew at
+ * its start, so it does not matter in which order runs end, also when two of them measure one
+ * pair. The law is computed from the newest DUALISO_PHASE_VOTES votes of each source (full
+ * resolution, reduced). It is trusted only from DUALISO_PHASE_VOTES_TRUSTED votes on, when
+ * every one of them fits and none the other source measured since the oldest one contradicts
+ * it. So one contradiction ends the trust at once, until newer votes have pushed it out.
+ * The model keeps more votes than it uses: a run that ends late can make a vote older, and
+ * then the next one in age counts again. That is exact for up to DUALISO_PHASE_VOTES_KEPT -
+ * DUALISO_PHASE_VOTES runs of a clip at the same time. All zero = nothing learned. */
 #define DUALISO_PHASE_VOTES 16
+#define DUALISO_PHASE_VOTES_KEPT 64
 #define DUALISO_PHASE_VOTES_TRUSTED 8
 enum
 {
@@ -78,13 +79,13 @@ enum
 };
 typedef struct
 {
-    uint64_t serial;       /* of the run that measured it first, counted over both sources */
+    uint64_t serial;       /* of the oldest run that measured it, counted over both sources */
     uint32_t camera_frame;
     int32_t pattern_index;
 } dualiso_phase_vote_t;
 typedef struct
 {
-    dualiso_phase_vote_t votes[2][DUALISO_PHASE_VOTES]; /* [source], oldest first */
+    dualiso_phase_vote_t votes[2][DUALISO_PHASE_VOTES_KEPT]; /* [source], oldest first */
     int count[2];
     uint64_t last_serial;  /* the caller draws ++last_serial at the start of a run */
 } dualiso_phase_model_t;
@@ -223,16 +224,18 @@ typedef struct
 
     /* DUALISO-DIM-STRETCH-FROZEN-ROW-PHASE-1, per frame. Caller in: the pattern the clip's
      * law predicts, used only where a cached pattern would be kept without a measurement,
-     * the camera frame number, 1 in phase_held when the viewer shows another frame than the one
-     * asked for, and the serial of this run. Resolver out: the pattern measured on this frame
-     * and used for it. A prediction is never written to the cached pattern (*iso_pattern), so no
-     * later run can take it for a measurement. Hint and answer: 0 = none, 1..4 = pattern
-     * index + 1. */
+     * the camera frame number, 1 in phase_held when the clip names another frame than the one
+     * asked for, the serial of this run, and in phase_known the patterns (bit 0..3 = index) that
+     * need no proof on this frame, because it voted for them before or can not vote. Resolver
+     * out: the pattern measured on this frame and used for it. A prediction is never written to
+     * the cached pattern (*iso_pattern), so no later run can take it for a measurement. Hint and
+     * answer: 0 = none, 1..4 = pattern index + 1. */
     int phase_hint;
     int phase_answer;
     int phase_has_camera_frame;
     uint32_t phase_camera_frame;
     int phase_held;
+    int phase_known;
     uint64_t phase_serial;
 } dualiso_full20bit_scratch_t;
 
@@ -450,10 +453,11 @@ void dualiso_debug_reset_last_gpu_recon_state(void);
 void dualiso_debug_set_gpu_recon_state_capture_enabled(int enabled);
 void dualiso_debug_reset_phase_verify_env_cache(void);
 /* The row-pattern law (dualiso_phase_model_t), source = DUALISO_PHASE_SOURCE_*: vote with the
- * serial of the run and its measured pattern index 0..3; predict returns 0 = none, 1..4 =
+ * serial of the run and its measured pattern index 0..3, known = this source has voted for
+ * that pair before (the model itself forgets old ones); predict returns 0 = none, 1..4 =
  * pattern index + 1. */
 void dualiso_phase_model_vote(dualiso_phase_model_t * model, int source, uint64_t serial, uint32_t camera_frame,
-                              int pattern_index);
+                              int pattern_index, int known);
 int dualiso_phase_model_predict(const dualiso_phase_model_t * model, int source, uint32_t camera_frame);
 
 /* Test-only: counts how many times the HQ recon entered AMaZE (which == 0)
