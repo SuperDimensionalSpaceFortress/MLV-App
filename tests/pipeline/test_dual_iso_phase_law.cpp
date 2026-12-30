@@ -26,6 +26,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -170,8 +171,11 @@ struct Clip
         static mlvObject_t * const shared = initMlvObject();  // kept until the process ends
         video = shared;
         ASSERT_TRUE(video != nullptr);
+        // Both new parts exist before one of the last row is replaced.
         llrawprocObject_t * const fresh = initLLRawProcObject();
         ASSERT_TRUE(fresh != nullptr);
+        frame_index_t * const index = static_cast<frame_index_t *>(calloc(kFrames, sizeof(frame_index_t)));
+        ASSERT_TRUE(index != nullptr);
         freeLLRawProcObject(video);
         video->llrawproc = fresh;
         std::memset(&video->RAWI, 0, sizeof(video->RAWI));
@@ -191,9 +195,6 @@ struct Clip
         video->MLVI.videoClass = MLV_VIDEO_CLASS_RAW;
         setMlvCpuCores(video, 1);
 
-        // The new index is checked and filled before it replaces the one of the last row.
-        frame_index_t * const index = static_cast<frame_index_t *>(calloc(kFrames, sizeof(frame_index_t)));
-        ASSERT_TRUE(index != nullptr);
         for (uint32_t i = 0; i < kFrames; ++i) index[i].frame_number = i;
         free(video->video_index);
         video->video_index = index;
@@ -297,15 +298,14 @@ struct PackedFrames
         FILE ** const files = static_cast<FILE **>(calloc(1, sizeof(FILE *)));
         char * const name = strdup(path.constData());  // the DNG header names its source
         pthread_mutex_t * const mutex = static_cast<pthread_mutex_t *>(calloc(1, sizeof(pthread_mutex_t)));
-        ASSERT_TRUE(files != nullptr && name != nullptr && mutex != nullptr);
-        pthread_mutex_init(mutex, nullptr);
         handle = std::fopen(path.constData(), "rb");
+        ASSERT_TRUE(files != nullptr && name != nullptr && mutex != nullptr && handle != nullptr);
+        pthread_mutex_init(mutex, nullptr);
         files[0] = handle;
         video->file = files;
         video->filenum = 1;
         video->path = name;
         video->main_file_mutex = mutex;
-        ASSERT_TRUE(handle != nullptr);
     }
     ~PackedFrames()
     {
@@ -319,6 +319,50 @@ struct PackedFrames
         free(video->main_file_mutex);
         video->main_file_mutex = nullptr;
     }
+};
+
+// A running cache of debayered frames whose window is one frame. Its workers are gone before the clip gets its fields back.
+struct OneFrameCache
+{
+    mlvObject_t * video;
+    std::vector<uint8_t> states;
+    std::vector<uint16_t> picture;
+    uint16_t * places[1];
+    uint16_t ** const oldSlots;
+    const uint64_t oldLimit, oldStart;
+
+    OneFrameCache(mlvObject_t * v, uint64_t frame)
+        : video(v), states(kFrames, MLV_FRAME_NOT_CACHED), picture(static_cast<size_t>(kSize) * kSize * 3),
+          places{picture.data()}, oldSlots(v->rgb_raw_frames), oldLimit(v->cache_limit_frames), oldStart(v->cache_start_frame)
+    {
+        video->cached_frames = states.data();
+        video->rgb_raw_frames = places;
+        video->cache_limit_frames = 1;
+        video->cache_start_frame = frame;
+        video->cache_next = 0;
+        video->current_cached_frame_active = 0;
+        video->is_active = 1;
+        mlvCacheSetStop(video, 0);
+    }
+    ~OneFrameCache()
+    {
+        mlvCacheSetWorkerBeforePublishPauseForTesting(0);
+        mlvCacheSetStop(video, 1);
+        (void)idle();
+        mlvCacheSetStop(video, 0);
+        video->is_active = 0;
+        video->cached_frames = nullptr;
+        video->rgb_raw_frames = oldSlots;
+        video->cache_limit_frames = oldLimit;
+        video->cache_start_frame = oldStart;
+        video->current_cached_frame_active = 0;
+    }
+    static bool within10s(const std::function<bool()> & done)
+    {
+        for (int i = 0; i < 10000 && !done(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return done();
+    }
+    bool idle() const { return within10s([this] { return mlvCacheWorkerCount(video) == 0; }); }
 };
 
 // Exports a dim frame that has its own pattern as an uncompressed DNG; returns the pattern index the export settled on.
@@ -773,6 +817,99 @@ TEST(DualIsoPhaseLaw, AContradictionWithoutADimFrameRetiresNoCachedFrame)
     ASSERT_EQ(key, mlvProcessedFrameSignatureWithScale(clip.video, 5, 1));
     ASSERT_EQ(3, clip.run(17, 3, Light::Decided));
     ASSERT_NE(key, mlvProcessedFrameSignatureWithScale(clip.video, 5, 1));
+}
+
+// Frame 1 is the only odd frame among the votes, so with it the law says pattern 0 for frame 33. Then frame 32 pushes it
+// out: even frames alone say nothing about an odd one. Frame 35 settles it, and frame 33 has pattern 2. The even frames
+// were predicted all the time, so "the clip still has a law" must not keep the picture of frame 33.
+TEST(DualIsoPhaseLaw, Red18AFrameWhosePredictionChangedIsNotServedAgain)
+{
+    Clip clip;
+    ASSERT_EQ(0, clip.run(1, 0, Light::Decided));
+    for (uint64_t i = 2; i <= 30; i += 2) ASSERT_EQ(0, clip.run(i, 0, Light::Decided));
+    ASSERT_EQ(row(33, 0), row(33, clip.run(33, 2, Light::Undecided)));
+    const uint64_t key = mlvProcessedFrameSignatureWithScale(clip.video, 33, 1);
+    ASSERT_EQ(0, clip.run(32, 0, Light::Decided));
+    ASSERT_EQ(0, clip.run(34, 0, Light::Undecided));
+    ASSERT_EQ(2, clip.run(35, 2, Light::Decided));
+    ASSERT_EQ(row(33, 2), row(33, clip.run(33, 2, Light::Undecided)));
+    ASSERT_NE(key, mlvProcessedFrameSignatureWithScale(clip.video, 33, 1));
+}
+
+// Frame 16 is drawn before the clip has shown its law, so with the cached pattern. The eighth vote names another pattern for
+// it. On a clip whose rows do not move, the law names the cached pattern, and nothing is drawn anew.
+TEST(DualIsoPhaseLaw, Red19AFrameDrawnBeforeTheLawWasKnownIsDrawnAnewWithIt)
+{
+    for (const bool moving : {true, false})
+    {
+        Clip clip;
+        const auto pattern = [moving](uint32_t frame) { return moving ? movingPattern(frame) : 1; };
+        for (uint64_t i = 0; i < 7; ++i) ASSERT_EQ(pattern(i), clip.run(i, pattern(i), Light::Decided));
+        ASSERT_EQ(pattern(6), clip.run(16, pattern(16), Light::Undecided));
+        const auto key16 = [&clip] { return mlvProcessedFrameSignatureWithScale(clip.video, 16, 1); };
+        const uint64_t key = key16();
+        ASSERT_EQ(pattern(5), clip.run(5, pattern(5), Light::Decided));  // a repeated pair teaches nothing
+        ASSERT_EQ(key, key16());
+        ASSERT_EQ(pattern(7), clip.run(7, pattern(7), Light::Decided));
+        const uint64_t learned = key16();
+        ASSERT_EQ(moving, key != learned);
+        ASSERT_EQ(pattern(16), clip.run(16, pattern(16), Light::Undecided));
+        ASSERT_EQ(pattern(8), clip.run(8, pattern(8), Light::Decided));
+        ASSERT_EQ(learned, key16());  // drawn with the law as it is: kept from here on
+    }
+}
+
+// A cache worker draws frame 16 with the law; before it publishes, frame 17 contradicts the law. No read has seen that yet,
+// and a reader may wait for exactly this frame.
+TEST(DualIsoPhaseLaw, Red20AFrameInFlightWhenTheLawFallsIsNotPublished)
+{
+    Clip clip;
+    clip.learnMoving();
+    const PackedFrames source(clip.video, {{16, makeFrame(3, Light::Undecided)}});
+    std::vector<uint16_t> published;
+    {
+        OneFrameCache cache(clip.video, 16);
+        mlvCacheSetWorkerBeforePublishPauseForTesting(1);
+        add_mlv_cache_thread(clip.video);
+        ASSERT_TRUE(OneFrameCache::within10s([] { return mlvCacheWorkerBeforePublishPausedForTesting() != 0; }));
+        ASSERT_EQ(3, clip.run(17, 3, Light::Decided));
+        mlvCacheSetWorkerBeforePublishPauseForTesting(0);
+        ASSERT_TRUE(cache.idle());
+        ASSERT_EQ(static_cast<int>(MLV_FRAME_IS_CACHED), static_cast<int>(cache.states[16]));
+        published = cache.picture;
+    }
+    std::vector<uint8_t> states(kFrames, MLV_FRAME_NOT_CACHED);
+    clip.video->cached_frames = states.data();
+    std::vector<uint16_t> anew(published.size());
+    getMlvRawFrameDebayered(clip.video, 16, anew.data());
+    clip.video->cached_frames = nullptr;
+    clip.video->current_cached_frame_active = 0;
+    ASSERT_EQ(row(16, 3), row(16, resolvedPattern()));
+    ASSERT_EQ(pictureHash(anew), pictureHash(published));
+}
+
+// The cached frames are dropped while the last worker, still counted, is leaving: it fills nothing. The next read must start
+// a new one, or the window stays empty.
+TEST(DualIsoPhaseLaw, Red21TheCacheFillsAgainWhenItsLastWorkerWasLeaving)
+{
+    Clip clip;
+    clip.learnMoving();
+    const PackedFrames source(clip.video, {{16, makeFrame(3, Light::Undecided)}});
+    OneFrameCache cache(clip.video, 16);
+    mlv_cache_ensure_window(clip.video, 16);
+    ASSERT_TRUE(cache.idle());
+    ASSERT_EQ(movingPattern(16), clip.run(16, 3, Light::Undecided));
+    cache.states[16] = MLV_FRAME_IS_CACHED;
+    ASSERT_EQ(3, clip.run(17, 3, Light::Decided));
+
+    clip.video->cache_thread_count = 1;
+    mlv_cache_ensure_window(clip.video, 16);
+    const int whileLeaving = cache.states[16];
+    clip.video->cache_thread_count = 0;
+    ASSERT_EQ(static_cast<int>(MLV_FRAME_NOT_CACHED), whileLeaving);
+    mlv_cache_ensure_window(clip.video, 16);
+    ASSERT_TRUE(cache.idle());
+    ASSERT_EQ(static_cast<int>(MLV_FRAME_IS_CACHED), static_cast<int>(cache.states[16]));
 }
 
 // A seeded pattern is newer than the full-resolution votes. One reduced vote tells the full law nothing about it.

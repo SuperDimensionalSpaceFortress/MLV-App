@@ -121,18 +121,21 @@ typedef struct
 
     /* DUALISO-DIM-STRETCH-FROZEN-ROW-PHASE-1: the clip's row-pattern law, guarded by
      * llrawproc_mutex. It belongs to the clip, so setting diso_pattern to 0 keeps it. The
-     * reduced votes are a second opinion: exports and paused frames read the full ones only,
-     * and a reduced vote can end their trust but never make it. */
+     * reduced votes are a second opinion: exports and paused frames take their prediction from
+     * the full ones only. A reduced vote that contradicts them ends their trust; it counts until
+     * 16 newer reduced frames that agree with them have pushed it out of its own set. */
     dualiso_phase_model_t diso_phase;
     /* Bit 1 << DUALISO_PHASE_SOURCE_*: diso_pattern was measured by a detection that did not
      * vote, and that source's votes are older. No prediction from them then: the law has not
      * seen that measurement. A full vote clears both bits, a reduced vote its own only. */
     int diso_phase_cache_unseen;
-    uint32_t diso_phase_contradictions; /* how often a trusted law was contradicted */
-    int diso_phase_drawn;               /* 1 = a frame was drawn with the law since then */
-    /* How often a law that frames were drawn with was contradicted. Part of the keys of the
-     * rendered-frame caches, so such a frame is not shown again. Read without the lock:
-     * only through llrpDualIsoPhaseWithdrawals. */
+    /* The patterns that frames without a measurement were drawn with since the last withdrawal
+     * (scratch phase_shown), by [reduced][camera frame number mod 4]: the law tells no other
+     * frames apart. */
+    uint8_t diso_phase_shown[2][4];
+    /* How often a vote changed the law so that it no longer gives such a frame the pattern it
+     * was drawn with. Part of the keys of the rendered-frame caches, so that frame is drawn
+     * anew. Read without the lock: only through llrpDualIsoPhaseWithdrawals. */
     uint32_t diso_phase_withdrawals;
 
     int diso_averaging;   // dual iso interpolation method, 0 = amaze-edge, 1 = mean23

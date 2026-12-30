@@ -7443,7 +7443,7 @@ static int dualiso_resolve_iso_pattern_frame(struct raw_info raw_info,
     g_dualiso_full20bit_timing.phase_cached_pattern = 0;
     g_dualiso_full20bit_timing.phase_implied_pattern = 0;
     scratch->phase_answer = 0;
-    scratch->phase_predicted = 0;
+    scratch->phase_shown = 0;
 
     if (!*iso_pattern)
     {
@@ -7562,7 +7562,7 @@ static int dualiso_resolve_iso_pattern_frame(struct raw_info raw_info,
                 && (implied < 0 || implied == scratch->phase_hint - 1))
             {
                 const int predicted_pattern = -scratch->phase_hint;
-                scratch->phase_predicted = 1;
+                scratch->phase_shown = DUALISO_PHASE_SHOWN_BY_LAW | (1 << (scratch->phase_hint - 1));
                 memcpy(is_bright, iso_patterns[scratch->phase_hint - 1], 4 * sizeof(int));
                 dualiso_debug_note_pattern_resolution(
                     DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE_PREDICTED,
@@ -7570,6 +7570,7 @@ static int dualiso_resolve_iso_pattern_frame(struct raw_info raw_info,
                     is_bright);
                 return 1;
             }
+            if (!scratch->phase_answer && !scratch->phase_hint) scratch->phase_shown = 1 << cached_idx;
         }
         memcpy(is_bright, iso_patterns[cached_idx], 4 * sizeof(int));
         dualiso_debug_note_pattern_resolution(
@@ -7628,7 +7629,7 @@ static int dualiso_resolve_iso_pattern(struct raw_info raw_info,
             raw_info.width, raw_info.height, report.stage,
             report.levels[0], report.levels[1], report.levels[2], report.levels[3],
             v[1] - v[2], v[1] / MAX(v[2], 1.0),
-            t->phase_implied_pattern - 1, t->phase_cached_pattern - 1, scratch->phase_hint - 1,
+            t->phase_implied_pattern - 1, t->phase_cached_pattern - 1, MAX(scratch->phase_hint, 0) - 1,
             resolved ? t->pattern_result - 1 : -1, t->pattern_source);
     return resolved;
 }
