@@ -23,6 +23,10 @@ public:
         return Launch::Due;
     }
 
+    // Old behaviour until the next commit: a run on the run-scoped store is always an automated one.
+    static void beforeOrdinaryWindow( bool, bool ) {}
+    static bool automatedRun( bool runScopedStore ) { return runScopedStore; }
+
     void schedule() { m_owed = true; }
     bool owed() const { return m_owed; }
     bool dialogOpen() const { return m_dialogOpen; }

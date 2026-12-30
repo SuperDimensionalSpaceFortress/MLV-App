@@ -1,4 +1,5 @@
 #include "../common/minitest.h"
+#include "../../platform/qt/HubHostPlaybackGuard.h"
 #include "../../platform/qt/ModalPromptHold.h"
 #include "../../platform/qt/PromptGates.h"
 #include "../../platform/qt/SyncDownloadWaiter.h"
@@ -29,6 +30,7 @@
 #include <algorithm>
 #include <functional>
 #include <iostream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -1798,6 +1800,64 @@ TEST(StartupUpdateCheck, AManualCheckInAnAutomatedRunWorksAndStartsNoStartupChec
         ASSERT_FALSE(outcome.startupCanStillRun);
         ASSERT_FALSE(outcome.runsOverTheDialog);
     }
+}
+
+// GUI-SMOKE-SKIPS-UPDATE-CHECK-1 r2 (adversary f70e2c4f A1, A2, A3): which words Qt takes as option values is Qt's to say,
+// so no list of its options decides. main() reads the parity word before the application is built. Which window the run then
+// reaches is Qt's doing, and only a real Qt start shows that. These rows give each command line to that first read.
+TEST(StartupUpdateCheck, TheFirstReadSeesTheParityWordWhateverStandsBeforeIt)
+{
+    const char *clip = "tests/fixtures/clips/tiny_dual_iso.mlv";
+    const char *receipt = "tests/fixtures/receipts/tiny_dual_iso_preview.marxml";
+    std::vector<std::vector<const char *>> starts = {
+        // A1, both directions: Qt takes -reverse out before it reads option values.
+        {"MLVApp.exe", "-stylesheet", "-reverse", "--receipt-parity"},
+        {"MLVApp.exe", "-stylesheet", "-reverse", "-stylesheet", "--receipt-parity", "--input", clip, "--receipt", receipt,
+         "--output", "C:/Temp/parity-r1-new.json"},
+        // A2: Qt options outside any list r1 had.
+        {"MLVApp.exe", "-qmljsdebugger", "--receipt-parity"},
+        {"MLVApp", "-name", "--receipt-parity"},
+        {"MLVApp", "-visual", "--receipt-parity"},
+    };
+    // A3: words that only the XCB plugin takes, on a start that uses another one.
+    for (const char *word : {"-title", "-display", "-geometry", "-icon"})
+        starts.push_back({"MLVApp", "--output", word, "--receipt-parity", "--input", clip, "--receipt", receipt});
+
+    std::string missed;
+    for (const auto &start : starts) {
+        if (!hub_host_playback_guard::receiptParityRequested(static_cast<int>(start.size()), start.data()))
+            missed += std::string(start[1]) + " " + start[2] + " " + start[3 < start.size() ? 3 : 2] + "; ";
+    }
+    ASSERT_EQ(std::string(), missed);
+}
+
+// The two ends such a start can have. The parity window: main() marked nothing, so the run-scoped store alone says
+// automated. The ordinary window: Qt had taken the word, so the check treats it as a user's start, unless a hook
+// (MLVAPP_AUTOPLAY_SECONDS, MLVAPP_AUTO_SESSION_SMOKE_DIR) asked for automation.
+TEST(StartupUpdateCheck, AParityWordThatQtTookLeavesANormalStart)
+{
+    const QDate today(2026, 12, 29);
+    const struct { bool word; bool hook; bool runScopedStore; bool automated; } rows[] = {
+        {true, false, true, false},   // Qt took the word
+        {true, true, true, true},     // and a hook asked too
+        {false, true, true, true},    // a hook alone
+        {false, false, true, true},   // a mode window: main() marked nothing
+        {false, false, false, false}, // a user's ordinary start
+    };
+    ASSERT_TRUE(StartupUpdateCheck::automatedRun(true)); // nothing is marked until main() marks it
+    std::string wrong;
+    for (const auto &row : rows) {
+        StartupUpdateCheck::beforeOrdinaryWindow(row.word, row.hook);
+        StartupUpdateCheck startup;
+        const StartupUpdateCheck::Launch launch =
+            startup.atLaunch(StartupUpdateCheck::automatedRun(row.runScopedStore), true, QString(), today);
+        const StartupUpdateCheck::Launch expected =
+            row.automated ? StartupUpdateCheck::Launch::AutomatedRun : StartupUpdateCheck::Launch::Due;
+        if (launch != expected || startup.owed() == row.automated)
+            wrong += std::to_string(row.word) + std::to_string(row.hook) + std::to_string(row.runScopedStore) + "; ";
+    }
+    StartupUpdateCheck::beforeOrdinaryWindow(false, false);
+    ASSERT_EQ(std::string(), wrong);
 }
 
 TEST(StartupUpdateCheck, WithNoStartupCheckArmedAFailedManualCheckStartsNone)

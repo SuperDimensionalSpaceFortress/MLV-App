@@ -769,11 +769,11 @@ TEST(ModalPromptHoldWiring, OnlyACheckThatSucceededRecordsTheDayAndAFailedOneLea
 }
 
 // GUI-SMOKE-SKIPS-UPDATE-CHECK-1: StartupUpdateCheck::atLaunch is driven in test_updater_async.cpp. Here: MainWindow
-// asks it, with the flag main() sets, and nothing else arms a check at a start.
+// asks it, with what main() set up, and nothing else arms a check at a start.
 TEST(ModalPromptHoldWiring, OnlyTheLaunchDecisionArmsTheStartupCheckAndAnAutomatedRunSaysSoInTheLog)
 {
     const QString source = sourceText( QStringLiteral( "platform/qt/MainWindow.cpp" ) );
-    ASSERT_EQ( static_cast<int>( source.count( QStringLiteral( "m_startupCheck.atLaunch( automation_settings::isolated()," ) ) ), 1 );
+    ASSERT_EQ( static_cast<int>( source.count( QStringLiteral( "m_startupCheck.atLaunch( StartupUpdateCheck::automatedRun( automation_settings::isolated() )," ) ) ), 1 );
     ASSERT_EQ( static_cast<int>( source.count( QStringLiteral( "m_startupCheck.schedule(" ) ) ), 0 );
     // The launch, and the dialog that superseded a check still owed.
     ASSERT_EQ( static_cast<int>( source.count( QStringLiteral( "armStartupUpdateCheck();" ) ) ), 2 );
@@ -801,6 +801,16 @@ TEST(ModalPromptHoldWiring, EveryRunThatAScriptStartsIsMarkedBeforeTheWindowIsBu
     const int marked = body.indexOf( QStringLiteral( "if (automationRun || autoSessionSmoke)" ) );
     const int isolated = body.indexOf( QStringLiteral( "automation_settings::isolate(" ) );
     ASSERT_TRUE( marked >= 0 && isolated > marked && body.indexOf( QStringLiteral( "MainWindow w(argc, argv);" ) ) > isolated );
+
+    // The parity word is read before the application takes its options, and handed over only on the way to the ordinary
+    // window: after every mode has returned, before that window is built.
+    const int firstRead = body.indexOf( QStringLiteral( "const bool parityWordBeforeQt = hasReceiptParityFlag(argc, argv);" ) );
+    const int application = body.indexOf( QStringLiteral( "MyApplication a(argc, argv);" ) );
+    const int parityRun = body.indexOf( QStringLiteral( "return runReceiptParity(a);" ) );
+    const int handedOver = body.indexOf( QStringLiteral( "StartupUpdateCheck::beforeOrdinaryWindow(parityWordBeforeQt," ) );
+    ASSERT_TRUE( firstRead >= 0 && application > firstRead );
+    ASSERT_TRUE( parityRun > application && handedOver > parityRun );
+    ASSERT_TRUE( body.indexOf( QStringLiteral( "MainWindow w(argc, argv);" ) ) > handedOver );
 }
 
 TEST(ModalPromptHoldWiring, TheStartupResultIsHandedToTheUpdateDialog)
