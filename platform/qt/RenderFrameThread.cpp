@@ -6286,6 +6286,10 @@ bad_frame_redraw:
         QStringLiteral("picture_rebuilt_by_cuda"),
         ( renderConsumedWorkerRecon && workerRebuiltByCuda )
             || llrpGetCudaRebuiltPictureCountForCurrentThread() != cudaRebuiltBeforeDraw );
+    if( !renderConsumedWorkerRecon )
+    {
+        slot.stageTimingTelemetry.remove( QStringLiteral("cpu_dualiso_recon_worker_ms") );
+    }
     {
         const size_t fullResPixelCount =
             static_cast<size_t>( qMax( 0, m_imageWidth ) )

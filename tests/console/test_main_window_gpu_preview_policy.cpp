@@ -680,6 +680,15 @@ TEST(MainWindowGpuPreviewPolicy, TheSlowerSideOfThePipelineIsTheWork)
     ASSERT_TRUE(told > worker.lastIndexOf(QStringLiteral("applyLLRawProcObjectWorker(")));
     ASSERT_TRUE(source.contains(QStringLiteral(
         "key.startsWith( QStringLiteral(\"cpu_dualiso_recon_\") )")));
+    // r7, adversary 2e221bba A1: a worker frame that the render refused is no work of the
+    // picture. The draw takes its time out where it answers who rebuilt the picture.
+    const QString draw = functionBodyToBrace(
+        source, QStringLiteral("void RenderFrameThread::drawFrame(")).simplified();
+    ASSERT_TRUE(draw.contains(QStringLiteral(
+        "( renderConsumedWorkerRecon && workerRebuiltByCuda ) || "
+        "llrpGetCudaRebuiltPictureCountForCurrentThread() != cudaRebuiltBeforeDraw ); "
+        "if( !renderConsumedWorkerRecon ) { slot.stageTimingTelemetry.remove( "
+        "QStringLiteral(\"cpu_dualiso_recon_worker_ms\") ); }")));
 }
 
 /* The other side: a Play that CUDA has no part in keeps its controller, whatever way its

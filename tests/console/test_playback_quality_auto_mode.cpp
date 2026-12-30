@@ -1460,8 +1460,10 @@ TEST(PlaybackQualityScaleOwner, FinishPresentedFrameAsksOnceAndGatesBothSides)
     ASSERT_TRUE( owns.contains(
         QStringLiteral( "{ if( !ui->actionPlay->isChecked() ) { return false; }" ) ) );
     ASSERT_TRUE( owns.contains( QStringLiteral(
+        /* r7, adversary 2e221bba A4: the backend is read before the loss and the suppression. */
+        "const bool backendUsable = cudaPlaybackReconBackendUsable(); "
         "return playbackCpuAutoScaleControllerOwnsScale( true, "
-        "playbackCudaReconUsableForScaleOwner( cudaPlaybackReconBackendUsable(), "
+        "playbackCudaReconUsableForScaleOwner( backendUsable, "
         "m_cudaReconSeenInThisPlay, llrpGpuCudaSuppressed() != 0, "
         "GpuDeviceLossBreaker::sessionLost() ), "
         "playback_recon_requested_by_environment(), m_cudaReconSeenInThisPlay, "
