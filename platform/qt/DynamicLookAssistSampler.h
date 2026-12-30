@@ -728,7 +728,16 @@ public:
         Result sampled;
         start( std::move( job ), nullptr, [&sampled]( const Result &result ) { sampled = result; } );
         while( !waitForIdle( 1000 ) ) {}
-        if( !sampled.success || !look_assist_lifecycle::savedCurveFitsClip( sampled.curve, totalFrames ) ) return false;
+        return landPendingCurve( receipt, open, stamp, sampled );
+    }
+
+    // Puts a sampled curve into the receipt that is owed it, with the edits made since. A write to the clip after the sampler's own last
+    // question shows here: the light that it measured is not that of the files any more. Nothing holds off a writer after this.
+    static bool landPendingCurve( ReceiptSettings &receipt, mlvObject_t *open, const QByteArray &stamp, const Result &sampled )
+    {
+        if( !sampled.success || !look_assist_lifecycle::savedCurveFitsClip( sampled.curve, int( getMlvFrames( open ) ) )
+            || openStamp( open ) != stamp ) return false;
+        const lookassist::PendingLookCurve owed = receipt.pendingLookCurve();
         receipt.setLookAssistKeyframes( owed.edits.applied( sampled.curve ).serialize() );
         return true;
     }

@@ -213,7 +213,7 @@ def parse_log(text, *, strict_inputs=False):
         seen = set()
         event, body = match.group("event"), match.group("body")
         pairs = _FIELD_RX.findall(body)
-        if event == "look_assist.dynamic.sample_start":
+        if event in ("look_assist.dynamic.sample_start", "look_assist.dynamic.sample_complete"):
             pairs += [(part, "") for part in _unread_parts(body)]       # dynamic_replay refuses each name that it does not know
         for key, value in pairs:
             # A duplicate, in whatever case it is spelled, cannot establish which RAW setting was applied.
@@ -390,6 +390,10 @@ def _runtime_matches_selection(selected, runtime):
 # Every name that the player writes in look_assist.dynamic.sample_start. Logs of older builds have the first group only.
 _SAMPLE_FIELDS = ("cut_in", "cut_out", "anchor", "exp", "temp", "tint", "raw_fixes_enabled", "inputs_sha256")
 _DUAL_ISO = ("dual_iso_mode", "dual_iso_interp", "dual_iso_alias_map", "dual_iso_fullres")
+# The same for look_assist.dynamic.sample_complete. Only the last one may be missing, and then no slider stopped a key on its way.
+_COMPLETE_FIELDS = ("keyframes", "dynamic", "curve_source", "measured_keyframes", "measured_dynamic", "trim_exp", "trim_temp", "trim_tint",
+                    "keys", "measured_keys", "curve_sha256", "measured", "binding_sha256", "open_generation", "inputs_sha256",
+                    "raw_black", "raw_white", "chroma_smooth", "trim_ranges")
 
 
 def _dual_iso(selection):
@@ -504,7 +508,9 @@ def dynamic_replay(rows, arm):
                 return events, f"{arm}: a sampler record without its own request at line {number}"
             sampler_digest = fields.get("curve_sha256")
             mode, fallback = fields.get("mode"), fields.get("fallback")
+            # A worker that got no thread has sampled nothing. After any other failure of the child, this process gives the curve.
             if (mode not in ("child", "inprocess") or not fallback or (mode == "child" and fallback != "none")
+                    or (fallback == "no_thread" and sampler_digest != "none")
                     or not re.fullmatch(r"0|[1-9][0-9]{0,18}", fields.get("elapsed_ms") or "")
                     or int(fields["elapsed_ms"]) >= 2**63
                     or not re.fullmatch(r"none|[a-f0-9]{64}", sampler_digest or "")):
@@ -516,6 +522,9 @@ def dynamic_replay(rows, arm):
             keys = ("keyframes", "dynamic", "measured_keyframes", "measured_dynamic", "trim_exp", "trim_temp", "trim_tint",
                     "curve_source", "keys", "measured_keys", "curve_sha256", "binding_sha256", "inputs_sha256",
                     ) + tuple(_PLAY_CONTROLS.values()) + (("trim_ranges",) if "trim_ranges" in fields else ())
+            unknown = [key for key in fields if key not in _COMPLETE_FIELDS]
+            if unknown:
+                return events, f"{arm}: {event} at line {number} has text that is none of its fields: {', '.join(unknown)}"
             landed = fields
             binding = fields.get("binding_sha256")
             generation = fields.get("open_generation")

@@ -2731,6 +2731,8 @@ mlv_processed_thumbnail_settings_t ReceiptApplier::dynamicLookAssistMeterSetting
 
 static std::atomic<int> s_dynamicCurveSamplingRuns{ 0 };
 int ReceiptApplier::dynamicCurveSamplingRuns() { return s_dynamicCurveSamplingRuns.load(); }
+static ReceiptApplier::WorkerThreadMaker s_workerThreadMaker;
+void ReceiptApplier::setWorkerThreadMakerForTests( WorkerThreadMaker maker ) { s_workerThreadMaker = std::move( maker ); }
 
 bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                   const processingObject_t *baseProcessing,
@@ -3015,43 +3017,60 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                []( const auto *p ) { return p != nullptr; } );
         std::atomic<size_t> nextIdx{ liveCount };
         std::vector<unsigned char> metered( workerMlvs.size(), 0 );
-        std::vector<std::thread> threads;
-        threads.reserve( workerMlvs.size() );
-        for( size_t w = 0; w < workerMlvs.size(); ++w )
+        const auto work = [&]( size_t w, size_t first )
         {
             mlvObject_t *wMlv = workerMlvs[w];
+            processingObject_t *wProc = extraClones[w];
+            const AnalysisIoScope workerIo( isCancelled );
+            const int wPrevRo = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
+            std::vector<unsigned char> wThumb( static_cast<size_t>( width ) * static_cast<size_t>( height ) * 3u, 0 );
+            size_t cursor = first;
+            while( cursor < order.size() && !cancelled.load( std::memory_order_acquire ) )
+            {
+                if( stopped() ) break;
+                const size_t idx = order[cursor];
+                orderedSamples[idx] = sampleSingleFrame( wMlv, wProc, wThumb, perWorkerCores, sampleFrames[idx] );
+                if( sampleFrames[idx] != anchorFrame && orderedSamples[idx].valid ) metered[w] = 1;
+                cursor = nextIdx.fetch_add( 1, std::memory_order_relaxed );
+                const int done = completedCount.fetch_add( 1, std::memory_order_relaxed ) + 1;
+                if( progressCallback )
+                {
+                    progressCallback( done, totalSamples );
+                }
+            }
+            llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( wPrevRo );
+        };
+        struct Team   // a started thread is joined on every way out
+        {
+            std::vector<std::thread> threads;
+            void join() { for( auto &t : threads ) if( t.joinable() ) t.join(); }
+            ~Team() { join(); }
+        } team;
+        team.threads.reserve( workerMlvs.size() );
+        std::vector<std::pair<size_t, size_t>> here;
+        here.reserve( workerMlvs.size() );
+        size_t workers = 0;
+        for( size_t w = 0; w < workerMlvs.size(); ++w )
+        {
             // Never let an allocation failure share mutable processing state.
             // The remaining workers drain the same atomic queue.
-            processingObject_t *wProc = extraClones[w];
-            if( !wProc ) continue;
-            const size_t first = threads.size();
-            threads.emplace_back( [&, wMlv, wProc, w, first]()
+            if( !extraClones[w] ) continue;
+            const size_t first = workers++;
+            const auto one = [&work, w, first]() { work( w, first ); };
+            try
             {
-                const AnalysisIoScope workerIo( isCancelled );
-                const int wPrevRo = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
-                std::vector<unsigned char> wThumb( static_cast<size_t>( width ) * static_cast<size_t>( height ) * 3u, 0 );
-                size_t cursor = first;
-                while( cursor < order.size() && !cancelled.load( std::memory_order_acquire ) )
-                {
-                    if( stopped() ) break;
-                    const size_t idx = order[cursor];
-                    orderedSamples[idx] = sampleSingleFrame( wMlv, wProc, wThumb, perWorkerCores, sampleFrames[idx] );
-                    if( sampleFrames[idx] != anchorFrame && orderedSamples[idx].valid ) metered[w] = 1;
-                    cursor = nextIdx.fetch_add( 1, std::memory_order_relaxed );
-                    const int done = completedCount.fetch_add( 1, std::memory_order_relaxed ) + 1;
-                    if( progressCallback )
-                    {
-                        progressCallback( done, totalSamples );
-                    }
-                }
-                llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( wPrevRo );
-            } );
+                team.threads.push_back( s_workerThreadMaker ? s_workerThreadMaker( one ) : std::thread( one ) );
+            }
+            catch( const std::exception & )
+            {
+                // The system has no thread for this worker. Its first frame is in nobody else's queue, so its work is done here, once
+                // the others are at theirs.
+                here.emplace_back( w, first );
+            }
         }
-        for( auto &t : threads )
-        {
-            if( t.joinable() ) t.join();
-        }
-        if( workersStarted ) *workersStarted = static_cast<int>( threads.size() );
+        for( const auto &[w, first] : here ) work( w, first );
+        team.join();
+        if( workersStarted ) *workersStarted = static_cast<int>( workers );
         if( workersSampled ) *workersSampled = static_cast<int>( std::count( metered.begin(), metered.end(), 1 ) );
         for( size_t w = 1; w < workerMlvs.size(); ++w )
         {

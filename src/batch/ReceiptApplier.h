@@ -7,6 +7,7 @@
 #include "LookAssistAnalysis.h"
 #include "../mlv/analysis_io.h"
 #include <functional>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -361,6 +362,11 @@ public:
                                              int *workersSampled = nullptr,
                                              bool *allSamplesMeasured = nullptr,
                                              ReceiptSettings *requestedReceipt = nullptr);
+
+    // Makes the threads of the sampling team in place of std::thread, which throws std::system_error when the system has none. The
+    // calling thread then does the work of that worker itself. Only while no sampler is at work; nullptr is std::thread again.
+    using WorkerThreadMaker = std::function<std::thread( std::function<void()> )>;
+    static void setWorkerThreadMakerForTests( WorkerThreadMaker maker );
 
     /* Evaluates curve at frameIndex and pushes exposure + white balance to processingObject only when
      * the quantized (exposure, temperature, tint) triple changed relative to *state. Returns true iff
