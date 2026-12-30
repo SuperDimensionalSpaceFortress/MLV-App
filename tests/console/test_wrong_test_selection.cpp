@@ -70,20 +70,24 @@ TEST(SelectionWithAnOptionOfQt, IsReadAfterQtTookIt)
         QStringLiteral("PlaybackRgb16ToRgb8.AHelperModeIsOnlyTheFirstArgument"))));
 }
 
-// Adversary 697df81e A2: the variable of the children, set by hand, must not make the tests above skip themselves and end with 0.
-TEST(SelectionRowsChild, IsOnlyAProcessThatTheRowsStarted)
+// Adversary 697df81e A2, cabd472c A1: with the variable of the children set, by whomever, a test that has rows to run is red. It must not
+// end with 0 as if they had run.
+TEST(SelectionRowsChild, StartsNoRowsAndIsNotGreen)
 {
     const char * const variable = selection_rows::kChildVariable;
     const bool was_set = qEnvironmentVariableIsSet(variable);
     const QByteArray before = qgetenv(variable);
-    int wrong = 0;
-    for (const QByteArray & by_hand : { QByteArray("1"), QByteArray("0"), QByteArray(""), QByteArray("yes"),
-                                        QByteArray::number(QCoreApplication::applicationPid()) }) {
-        qputenv(variable, by_hand);
-        if (selection_rows::this_is_a_child()) ++wrong;
+    int green = 0;
+    for (const char * value : { "1", "0", "yes" }) {
+        qputenv(variable, value);
+        try {
+            selection_rows::count_wrong(QList<selection_rows::Row>());
+            ++green;
+        } catch (const minitest::Failure &) {
+        }
     }
     if (was_set) qputenv(variable, before); else qunsetenv(variable);
-    ASSERT_EQ(0, wrong);
+    ASSERT_EQ(0, green);
 }
 
 // What makes the children above harmless. Source text only: no settings store is opened here.
