@@ -262,7 +262,7 @@ public:
         size_t rawImage16Words = 0;
         const uint8_t *playbackScaledImage8 = nullptr;
         bool renderFailed = false;   // set only with the hand-off switch on (PlaybackFrameHandoff.h)
-        bool textureDecodeFailed = false;   // the same for the no-readback recon texture, made from the worker's decode
+        bool textureDecodeFailed = false;   // the same for the recon texture and the saved Bayer picture, both made from the worker's decode
         int cpuDebayerObservation = 0;
         int64_t renderInputFrame = -1;
         uint32_t frameNumber = 0;

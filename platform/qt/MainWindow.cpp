@@ -7119,6 +7119,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
             QStringLiteral("gpu_amaze_texture_present_active"),
             false );
     }
+    const bool rawFloatsShown = framePresentedByViewport;   // the GPU routes below draw the decode worker's Bayer picture
     const bool gpuPlaybackReconTexturePresentEnvRequested =
         task.requestContext.gpuPreviewPolicy.gpuPlaybackReconTexturePresentationEnvironmentRequested;
     const bool gpuPlaybackReconTexturePresentRequested =
@@ -8281,9 +8282,8 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     // PLAYBACK-FRAME-HANDOFF-LAND-1 r26: every GPU route has had its turn. From here on the frame's RGB buffer is shown.
     if( m_playbackHandoffs.enabled() )
         readyFrame.renderFailed = playback_frame_handoff::pictureFailed(
-            readyFrame.renderFailed,
-            readyFrame.gpuAmazeTexturePresentCandidate || cpuAmazeSkippedForGpuTextureNoReadback,
-            framePresentedByViewport );
+            playback_frame_handoff::shownInput( rawFloatsShown, framePresentedByViewport ), readyFrame.renderFailed,
+            readyFrame.textureDecodeFailed, readyFrame.gpuAmazeTexturePresentCandidate || cpuAmazeSkippedForGpuTextureNoReadback );
     uint8_t underOver = result.underOver;
     // The viewport's RGB16 present runs the same display shader with this config;
     // with a refused stage active it must not (the prepared image, processed by the
@@ -38553,7 +38553,7 @@ void MainWindow::notePlaybackSmokePresentedFrame(
             readyFrame.cpuDebayerObservation,
             playback_frame_handoff::microseconds( m_lastPlaybackPresentEndStageTime ),   // this frame's own hand-over, stamped before its finish
             playback_frame_handoff::isSwapReturn( m_lastPlaybackPresentEndStageTime, m_lastPresentTailTiming.swap_return_stage_time ),
-            gpuPlaybackReconTexturePresentNoReadbackActive ? readyFrame.textureDecodeFailed : readyFrame.renderFailed   // of the picture shown
+            readyFrame.renderFailed   // of the picture shown: presentPlaybackPreparedFrame put it there
         } );
     }
     m_playbackSmokeGpuPreviewPaints.noteHandOff(

@@ -4991,7 +4991,7 @@ bad_frame_redraw:
      * this thread's last render only, so it is read directly after each render call below, for the hand-off record alone. */
     bool renderFailed = false;
     const auto renderFailedNow = []() { return playback_frame_handoff::requested() && mlvLastFrameRenderFailed() != 0; };
-    /* The no-readback recon texture is not made here but from the worker's decode, which is zeros when it failed. */
+    /* The recon texture and the saved Bayer picture are not made here but from the worker's decode, zeros when it failed. */
     const bool textureDecodeFailed = playback_frame_handoff::requested() && !reconProvenance.acquisitionSucceeded
         && !mlvFrameIsKnownBad( m_pMlvObject, frameNumber );
     /* r1 adversary A4: the worker's raw is consumed only when it decoded successfully AND from this very source
@@ -5000,6 +5000,7 @@ bad_frame_redraw:
     if( decodedRawFrame
         && ( !reconProvenance.acquisitionSucceeded || slot.rawImage16SourceFrame != frameNumber ) )
     {
+        if( slot.rawImage16SourceFrame != frameNumber ) BadFramePlaybackPolicy::dropTextureOfOtherSource( slot );
         decodedRawFrame = nullptr;
         decodedRawFrameAlreadyReconned = false;
     }
@@ -6215,6 +6216,7 @@ bad_frame_redraw:
             resolvedSourceFrame = static_cast<uint32_t>( redrawSource );
             decodedRawFrame = nullptr;
             decodedRawFrameAlreadyReconned = false;
+            BadFramePlaybackPolicy::dropTextureOfOtherSource( slot );   // the attempt just made may have left one
             goto bad_frame_redraw;
         }
         // Record the last source passed to the renderer, after all redraws.

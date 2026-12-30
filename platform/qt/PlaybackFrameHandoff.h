@@ -96,13 +96,6 @@ inline std::int64_t microseconds( double stageSeconds )
     return static_cast<std::int64_t>( std::llround( stageSeconds * 1e6 ) );
 }
 
-// Whether the picture the window is about to show is no picture. On the two routes that leave the debayer to the window, the
-// renderer never writes the frame's RGB buffer. Unless a GPU route made a picture there, that unwritten buffer is what is shown.
-inline bool pictureFailed( bool renderFailed, bool debayerLeftToWindow, bool shownByGpuRoute )
-{
-    return renderFailed || ( debayerLeftToWindow && !shownByGpuRoute );
-}
-
 // What the picture that the window handed off was made from. The raw floats are the GPU AMaZE texture route's and its offscreen
 // fallback's. Every other GPU route draws the Bayer picture that the decode worker made. The rest is the frame's RGB buffer.
 enum class Shown { RgbBuffer, RawFloats, WorkerBayer };
@@ -112,9 +105,13 @@ inline Shown shownInput( bool byRawFloats, bool byGpuRoute )
     return byRawFloats ? Shown::RawFloats : byGpuRoute ? Shown::WorkerBayer : Shown::RgbBuffer;
 }
 
-inline bool pictureFailed( Shown shown, bool renderFailed, bool, bool debayerLeftToWindow )
+// Whether the picture shown is no picture, by the status of its own input. The worker's Bayer has the status of the worker's
+// decode, whatever a CPU render of the same frame returned. On the two routes that leave the debayer to the window, the renderer
+// never writes the RGB buffer, so that buffer is no picture when it is shown after all.
+inline bool pictureFailed( Shown shown, bool renderFailed, bool textureDecodeFailed, bool debayerLeftToWindow )
 {
-    return pictureFailed( renderFailed, debayerLeftToWindow, shown != Shown::RgbBuffer );   // RED: the status before r30
+    if( shown == Shown::WorkerBayer ) return textureDecodeFailed;
+    return renderFailed || ( shown == Shown::RgbBuffer && debayerLeftToWindow );
 }
 
 // The frame whose finish is still running. That finish ticks Play on before it writes the frame's row, and the tick can
