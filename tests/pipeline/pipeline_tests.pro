@@ -126,6 +126,7 @@ SOURCES += \
     $$REPO_ROOT/src/batch/ReceiptApplier.cpp \
     $$REPO_ROOT/src/batch/RawLevelsValidator.cpp \
     $$REPO_ROOT/tests/pipeline/test_raw_levels_pipeline.cpp \
+    $$REPO_ROOT/tests/pipeline/test_bw_level_invariants_rows.cpp \
     $$REPO_ROOT/src/batch/ReceiptGradeApplier.cpp \
     $$REPO_ROOT/src/librtprocess/src/include/librtprocesswrapper.cpp \
     $$REPO_ROOT/src/librtprocess/src/demosaic/ahd.cc \
