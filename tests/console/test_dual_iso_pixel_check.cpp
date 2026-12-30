@@ -143,45 +143,213 @@ TEST(DualIsoDetect, EachLimitIsPinnedOnBothSides)
     ASSERT_EQ( 2, llrpDualIsoPairState( 9000.0, 9000.0, 0.25 ) );
     ASSERT_EQ( 0, llrpDualIsoPairState( 9000.0, 9000.0, 0.24 ) );
 
-    // The share of tiles, over the 39 tile rows of the central area of a 260-line frame: the margin is 260 * 20 / 100 = 52, a
+    // The share of flat tiles, over the 39 tile rows of the central area of a 260-line frame: the margin is 260 * 20 / 100 = 52, a
     // multiple of 4, so the first row is 52; the lower border starts at 260 - 52 = 208; ( 208 - 52 ) / 4 = 39. Flat above a line.
     const Level dual = rows( { 1600, 1600, 400, 400 } );
-    const auto flatRows = [&dual]( int tileRows, double flat ) -> Level
+    const auto flatRows = [&dual]( int tileRows ) -> Level
     {
-        return [dual, tileRows, flat]( int x, int y ) { return y < 52 + 4 * tileRows ? flat : dual( x, y ); };
+        return [dual, tileRows]( int x, int y ) { return y < 52 + 4 * tileRows ? 900.0 : dual( x, y ); };
     };
-    ASSERT_ANSWER( YES, ask( flatRows( 7, 900 ), 256, 260 ) );       // 32 of 39 = 0.821
-    ASSERT_ANSWER( UNKNOWN, ask( flatRows( 8, 900 ), 256, 260 ) );   // 31 of 39 = 0.795
-    ASSERT_ANSWER( UNKNOWN, ask( flatRows( 19, 900 ), 256, 260 ) );  // 0.487 flat
-    ASSERT_ANSWER( NO, ask( flatRows( 20, 900 ), 256, 260 ) );       // 0.513 flat
-    // enough counted tiles: at least 32 (8 tile rows x 4 bands); the rest is dark
-    ASSERT_ANSWER( YES, ask( flatRows( 39 - 8, 0 ), 256, 260 ) );
-    ASSERT_ANSWER( UNKNOWN, ask( flatRows( 39 - 7, 0 ), 256, 260 ) );
+    ASSERT_ANSWER( UNKNOWN, ask( flatRows( 19 ), 256, 260 ) );  // 0.487 flat
+    ASSERT_ANSWER( NO, ask( flatRows( 20 ), 256, 260 ) );       // 0.513 flat
+    // Enough counted tiles for a NO: at least 32 (8 tile rows x 4 bands); the rest is dark. A YES needs far more of the frame, so
+    // these limits are pinned on a flat surface.
+    const auto flatAbove = []( int line ) -> Level { return [line]( int, int y ) { return y < line ? 900.0 : 0.0; }; };
+    ASSERT_ANSWER( NO, ask( flatAbove( 52 + 4 * 8 ), 256, 260 ) );
+    ASSERT_ANSWER( UNKNOWN, ask( flatAbove( 52 + 4 * 7 ), 256, 260 ) );
     // The same 32 with two bands lit, so that no band is short of tiles: 2 x 15 and 2 x 16. The outer bands of 256 columns: the
     // margin is 51, the first column 52, and ( 256 - 51 - 52 ) / 4 = 38 wide.
-    const auto twoBands = [&dual]( int tileRows ) -> Level
+    const auto twoBands = []( int tileRows ) -> Level
     {
-        return [dual, tileRows]( int x, int y )
-        { return y < 52 + 4 * tileRows && ( x < 52 + 38 || x >= 52 + 3 * 38 ) ? dual( x, y ) : 0.0; };
+        return [tileRows]( int x, int y )
+        { return y < 52 + 4 * tileRows && ( x < 52 + 38 || x >= 52 + 3 * 38 ) ? 900.0 : 0.0; };
     };
     ASSERT_ANSWER( UNKNOWN, ask( twoBands( 15 ), 256, 260 ) );
-    ASSERT_ANSWER( YES, ask( twoBands( 16 ), 256, 260 ) );
+    ASSERT_ANSWER( NO, ask( twoBands( 16 ), 256, 260 ) );
     // and at least one in eight: 1024 lines have 154 tile rows (204 to 819), so 18 are too few and 20 enough
-    const auto lit = [&dual]( int tileRows ) -> Level
+    ASSERT_ANSWER( UNKNOWN, ask( flatAbove( 204 + 4 * 18 ), 256, 1024 ) );
+    ASSERT_ANSWER( NO, ask( flatAbove( 204 + 4 * 20 ), 256, 1024 ) );
+    // The 32 for a YES, in a small frame that is all pattern: 54 lines have the rows 12 to 43 (8 tile rows), 50 lines 12 to 39 (7).
+    ASSERT_ANSWER( YES, ask( dual, 256, 54 ) );
+    ASSERT_ANSWER( UNKNOWN, ask( dual, 256, 50 ) );
+}
+
+namespace
+{
+
+/* What a tile of the central area holds, by band (0 to 3) and tile row (0 to 39): 'd' Dual ISO rows, 'f' flat, 'k' black, 'c'
+ * clipped in every row. 270 lines have a margin of 54, so the first row is 56 and the lower border starts at 216: 40 tile rows, 10
+ * in each strip. 256 columns: four bands of 38 from column 52. 160 tiles in all. Outside of them the frame is black. */
+constexpr int kMapHeight = 270;
+using TileMap = std::function<char( int band, int row )>;
+
+Level tiles( const TileMap &map )
+{
+    return [map]( int x, int y ) -> double
     {
-        return [dual, tileRows]( int x, int y ) { return y < 204 + 4 * tileRows ? dual( x, y ) : 0.0; };
+        if( x < 52 || x >= 52 + 4 * 38 || y < 56 || y >= 216 ) return 0.0;
+        const char kind = map( ( x - 52 ) / 38, ( y - 56 ) / 4 );
+        return kind == 'd' ? ( ( y & 3 ) < 2 ? 1600.0 : 400.0 ) : kind == 'f' ? 900.0 : kind == 'c' ? kWhite - kBlack : 0.0;
     };
-    ASSERT_ANSWER( UNKNOWN, ask( lit( 18 ), 256, 1024 ) );
-    ASSERT_ANSWER( YES, ask( lit( 20 ), 256, 1024 ) );
+}
+
+llrpDualIsoPixelAnswer_t askTiles( const TileMap &map ) { return ask( tiles( map ), 256, kMapHeight ); }
+
+}
+
+/* The review's two ordinary frames, as literal inputs. Before this rule 76 agreeing tiles in two bands, and 40 in a frame that is
+ * mostly clipped, made the clip Dual ISO. */
+TEST(DualIsoDetect, APatternInAPartOfThePictureIsNotDualIso)
+{
+    const Level texture = rows( { 1600, 1600, 400, 400 } );
+    // A: the pattern in the columns 52 to 127, black elsewhere
+    ASSERT_ANSWER( UNKNOWN, ask( [&texture]( int x, int y ) { return x >= 52 && x <= 127 ? texture( x, y ) : 0.0; } ) );
+    // B: the pattern in the rows 164 to 203, white elsewhere
+    ASSERT_ANSWER( UNKNOWN, ask( [&texture]( int x, int y ) { return y >= 164 && y <= 203 ? texture( x, y ) : kWhite - kBlack; } ) );
+    // The class, not only the two literals: every rectangle of bands and strips holds the pattern and the rest is black or clipped.
+    // Found only where at least three bands and three strips hold it, which is also more than 60 % of the tiles except for 3 x 3.
+    int found = 0;
+    int points = 0;
+    for( const char rest : { 'k', 'c' } )
+        for( int band0 = 0; band0 < 4; ++band0 )
+            for( int band1 = band0; band1 < 4; ++band1 )
+                for( int strip0 = 0; strip0 < 4; ++strip0 )
+                    for( int strip1 = strip0; strip1 < 4; ++strip1 )
+                    {
+                        const int bands = band1 - band0 + 1;
+                        const int strips = strip1 - strip0 + 1;
+                        const bool want = bands >= 3 && strips >= 3 && bands * strips * 10 >= 0.60 * 160;
+                        const llrpDualIsoPixelAnswer_t got = askTiles( [&]( int band, int row )
+                        {
+                            return band >= band0 && band <= band1 && row / 10 >= strip0 && row / 10 <= strip1 ? 'd' : rest;
+                        } );
+                        if( got != ( want ? LLRP_DISO_PIXELS_YES : LLRP_DISO_PIXELS_UNKNOWN ) )
+                            std::printf( "    bands %d-%d strips %d-%d in '%c': %s\n", band0, band1, strip0, strip1, rest, name( got ) );
+                        ASSERT_TRUE( got == ( want ? LLRP_DISO_PIXELS_YES : LLRP_DISO_PIXELS_UNKNOWN ) );
+                        found += want;
+                        ++points;
+                    }
+    std::printf( "    pattern in a part: %d rectangles, %d found\n", points, found );
+    ASSERT_EQ( 200, points );
+    ASSERT_EQ( 10, found );   // 4 x 4 once, 3 x 4 and 4 x 3 twice each, for black and for clipped
+}
+
+TEST(DualIsoDetect, TheShareAndTheSpreadArePinnedOnBothSides)
+{
+    // 60 % of ALL tiles. The first three bands hold the first three strips (90 of 160, every part has its share), and tiles of the
+    // last strip come on top: 96 of 160 is 0.600, 95 is 0.594.
+    const auto share = []( int extra ) -> TileMap
+    {
+        return [extra]( int band, int row )
+        { return band < 3 && ( row < 30 || ( row - 30 ) * 3 + band < extra ) ? 'd' : 'k'; };
+    };
+    ASSERT_ANSWER( YES, askTiles( share( 6 ) ) );
+    ASSERT_ANSWER( UNKNOWN, askTiles( share( 5 ) ) );
+    ASSERT_ANSWER( UNKNOWN, askTiles( share( 0 ) ) );
+    // Three strips: two are full, the last holds 5 of 10 rows, and the third 6 of 10 (0.60) or 5.
+    const auto strips = []( int third ) -> TileMap
+    {
+        return [third]( int, int row ) { return row < 20 || row % 10 < ( row < 30 ? third : 5 ) ? 'd' : 'k'; };
+    };
+    ASSERT_ANSWER( YES, askTiles( strips( 6 ) ) );
+    ASSERT_ANSWER( UNKNOWN, askTiles( strips( 5 ) ) );        // 30 of 40 rows in every band, but only two strips
+    // Three bands: two are full, the last holds 5 of the 10 rows of each strip, and the third 24 of its 40 (0.60) or 23.
+    const auto bands = []( int third ) -> TileMap
+    {
+        return [third]( int band, int row )
+        { return band < 2 || ( band == 3 ? row % 10 < 5 : row % 10 < 6 && row / 10 * 6 + row % 10 < third ) ? 'd' : 'k'; };
+    };
+    ASSERT_ANSWER( YES, askTiles( bands( 24 ) ) );
+    ASSERT_ANSWER( UNKNOWN, askTiles( bands( 23 ) ) );
+    // 80 % of the counted tiles, with the flat ones spread over the strips: 32 of 160 flat pass (0.800), one more does not (0.794)
+    const auto spread = []( bool oneMore ) -> TileMap
+    { return [oneMore]( int band, int row ) { return row % 5 == 4 || ( oneMore && row == 0 && band == 0 ) ? 'f' : 'd'; }; };
+    ASSERT_ANSWER( YES, askTiles( spread( false ) ) );
+    ASSERT_ANSWER( UNKNOWN, askTiles( spread( true ) ) );
+    // A strip that mostly shows something else stops the YES, as a band does: 4 of its 10 rows flat pass, 5 do not
+    const auto flatTop = []( int flat ) -> TileMap { return [flat]( int, int row ) { return row < flat ? 'f' : 'd'; }; };
+    ASSERT_ANSWER( YES, askTiles( flatTop( 4 ) ) );
+    ASSERT_ANSWER( UNKNOWN, askTiles( flatTop( 5 ) ) );
+    // and it does so from 8 counted tiles on
+    const auto fewFlat = []( int flat ) -> TileMap
+    { return [flat]( int band, int row ) { return row >= 10 ? 'd' : row * 4 + band < flat ? 'f' : 'k'; }; };
+    ASSERT_ANSWER( YES, askTiles( fewFlat( 7 ) ) );
+    ASSERT_ANSWER( UNKNOWN, askTiles( fewFlat( 8 ) ) );
+}
+
+/* The rule against an exact oracle: 1000 made-up frames of tiles, each tile Dual ISO, flat or black, with shares around the limits.
+ * The oracle counts in whole numbers (60 % is 3 of 5, 80 % is 4 of 5), so no rounding of the detector can agree with itself. */
+TEST(DualIsoDetect, TheRuleAgreesWithAnExactCount)
+{
+    std::mt19937 rng( 23u );
+    std::uniform_int_distribution<int> percent( 0, 99 );
+    int yes = 0;
+    int no = 0;
+    int unknown = 0;
+    for( int i = 0; i < 1000; ++i )
+    {
+        std::array<char, 160> kind{};
+        const int dualPercent = 50 + percent( rng ) / 2;
+        const int flatPercent = i % 4 == 0 ? percent( rng ) : percent( rng ) / 8;
+        const int weakBand = percent( rng ) % 5;     // 4: none
+        const int weakStrip = percent( rng ) % 5;
+        for( int t = 0; t < 160; ++t )
+        {
+            const bool weak = t % 4 == weakBand || t / 40 == weakStrip;
+            kind[static_cast<size_t>( t )] = percent( rng ) < flatPercent ? 'f' : percent( rng ) < ( weak ? dualPercent / 2 : dualPercent ) ? 'd' : 'k';
+        }
+        std::array<int, 4> bandDual{}, bandFlat{}, stripDual{}, stripFlat{};
+        int dual = 0;
+        int flat = 0;
+        for( int t = 0; t < 160; ++t )
+        {
+            const char k = kind[static_cast<size_t>( t )];
+            const size_t band = static_cast<size_t>( t % 4 );
+            const size_t strip = static_cast<size_t>( t / 40 );
+            dual += k == 'd';
+            flat += k == 'f';
+            bandDual[band] += k == 'd';
+            bandFlat[band] += k == 'f';
+            stripDual[strip] += k == 'd';
+            stripFlat[strip] += k == 'f';
+        }
+        int bands = 0;
+        int strips = 0;
+        bool against = false;
+        for( size_t p = 0; p < 4; ++p )
+        {
+            bands += 5 * bandDual[p] >= 3 * 40;
+            strips += 5 * stripDual[p] >= 3 * 40;
+            against = against || ( bandDual[p] + bandFlat[p] >= 8 && 5 * bandDual[p] < 3 * ( bandDual[p] + bandFlat[p] ) )
+                              || ( stripDual[p] + stripFlat[p] >= 8 && 5 * stripDual[p] < 3 * ( stripDual[p] + stripFlat[p] ) );
+        }
+        const int counted = dual + flat;
+        const llrpDualIsoPixelAnswer_t want =
+            counted < 32 || 8 * counted < 160 ? LLRP_DISO_PIXELS_UNKNOWN
+            : 2 * flat > counted ? LLRP_DISO_PIXELS_NO
+            : 5 * dual >= 4 * counted && 5 * dual >= 3 * 160 && bands >= 3 && strips >= 3 && !against ? LLRP_DISO_PIXELS_YES
+                                                                                                     : LLRP_DISO_PIXELS_UNKNOWN;
+        const llrpDualIsoPixelAnswer_t got =
+            askTiles( [&kind]( int band, int row ) { return kind[static_cast<size_t>( row * 4 + band )]; } );
+        if( got != want )
+            std::printf( "    frame %d: %d dual, %d flat, %d bands, %d strips: %s, want %s\n", i, dual, flat, bands, strips, name( got ),
+                         name( want ) );
+        ASSERT_TRUE( got == want );
+        yes += want == LLRP_DISO_PIXELS_YES;
+        no += want == LLRP_DISO_PIXELS_NO;
+        unknown += want == LLRP_DISO_PIXELS_UNKNOWN;
+    }
+    std::printf( "    exact count: %d yes, %d no, %d unknown\n", yes, no, unknown );
+    ASSERT_TRUE( yes > 50 && no > 50 && unknown > 50 );
 }
 
 /* "One in eight" against the exact share, for every height from 400 to 1100 in steps of 7 and lit tiles on both sides of the
  * limit. 32 of 260 tiles is 0.123 and too few; a limit rounded down to whole tiles let it pass. The 260: 434 lines have a
- * margin of 86, so the first row is 88 and the lower border starts at 348; ( 348 - 88 ) / 4 = 65 tile rows of 4 bands. */
+ * margin of 86, so the first row is 88 and the lower border starts at 348; ( 348 - 88 ) / 4 = 65 tile rows of 4 bands. The lit
+ * tiles are a flat surface: so few tiles can say NO, but never YES. */
 TEST(DualIsoDetect, OneTileInEightIsNotRounded)
 {
-    const Level dual = rows( { 1600, 1600, 400, 400 } );
-    ASSERT_ANSWER( UNKNOWN, ask( [&dual]( int x, int y ) { return y >= 88 && y < 120 ? dual( x, y ) : 0.0; }, 256, 434 ) );
+    ASSERT_ANSWER( UNKNOWN, ask( []( int, int y ) { return y >= 88 && y < 120 ? 900.0 : 0.0; }, 256, 434 ) );
     int points = 0;
     int roundedWouldPass = 0;
     for( int h = 400; h <= 1100; h += 7 )
@@ -195,10 +363,10 @@ TEST(DualIsoDetect, OneTileInEightIsNotRounded)
             const int counted = 4 * litRows;
             const bool enough = counted >= 32 && 8 * counted >= tiles;
             const llrpDualIsoPixelAnswer_t got =
-                ask( [&dual, y0, litRows]( int x, int y ) { return y >= y0 && y < y0 + 4 * litRows ? dual( x, y ) : 0.0; }, 64, h );
-            if( ( got == LLRP_DISO_PIXELS_YES ) != enough )
+                ask( [y0, litRows]( int, int y ) { return y >= y0 && y < y0 + 4 * litRows ? 900.0 : 0.0; }, 64, h );
+            if( ( got == LLRP_DISO_PIXELS_NO ) != enough )
                 std::printf( "    %d lines: %d of %d tiles: %s\n", h, counted, tiles, name( got ) );
-            ASSERT_TRUE( got == ( enough ? LLRP_DISO_PIXELS_YES : LLRP_DISO_PIXELS_UNKNOWN ) );
+            ASSERT_TRUE( got == ( enough ? LLRP_DISO_PIXELS_NO : LLRP_DISO_PIXELS_UNKNOWN ) );
             ++points;
             roundedWouldPass += !enough && counted >= 32 && counted >= tiles / 8;
         }
@@ -224,8 +392,9 @@ TEST(DualIsoDetect, EveryBandWithEnoughTilesMustShowThePattern)
         };
     };
     ASSERT_ANSWER( YES, ask( bands( { 1, 1, 1, 1 } ), 500, 256 ) );
-    ASSERT_ANSWER( YES, ask( bands( { 1, 0, 0, 1 } ), 500, 256 ) );      // dark bands do not vote
-    ASSERT_ANSWER( UNKNOWN, ask( bands( { 1, 0, 0, 0 } ), 500, 256 ) );  // one lit band is not a frame
+    ASSERT_ANSWER( YES, ask( bands( { 1, 0, 1, 1 } ), 500, 256 ) );      // one dark band does not vote
+    ASSERT_ANSWER( UNKNOWN, ask( bands( { 1, 0, 0, 1 } ), 500, 256 ) );  // half of the picture is not enough
+    ASSERT_ANSWER( UNKNOWN, ask( bands( { 1, 0, 0, 0 } ), 500, 256 ) );
     ASSERT_ANSWER( UNKNOWN, ask( bands( { 1, 1, 1, 2 } ), 500, 256 ) );
     ASSERT_ANSWER( UNKNOWN, ask( bands( { 1, 1, 1, 3 } ), 500, 256 ) );  // the same rows in another phase
     ASSERT_ANSWER( NO, ask( bands( { 1, 2, 2, 2 } ), 500, 256 ) );
@@ -257,11 +426,11 @@ TEST(DualIsoDetect, EveryBandWithEnoughTilesMustShowThePattern)
 TEST(DualIsoDetect, TheOuterFifthNeverCounts)
 {
     const Level dual = rows( { 1600, 1600, 400, 400 } );
-    // 256 lines: margin 51, first row 52. Rows 48 to 79 hold the pattern, and 52 to 79 are 7 tile rows, 28 tiles: too few.
-    ASSERT_ANSWER( UNKNOWN, ask( [&dual]( int x, int y ) { return y >= 48 && y < 80 ? dual( x, y ) : 0.0; } ) );
-    ASSERT_ANSWER( UNKNOWN, ask( [&dual]( int x, int y ) { return y >= 51 && y < 80 ? dual( x, y ) : 0.0; } ) );
+    // 256 lines: margin 51, first row 52. Rows 48 to 79 are flat and lit, and 52 to 79 are 7 tile rows, 28 tiles: too few for a NO.
+    ASSERT_ANSWER( UNKNOWN, ask( []( int, int y ) { return y >= 48 && y < 80 ? 900.0 : 0.0; } ) );
+    ASSERT_ANSWER( UNKNOWN, ask( []( int, int y ) { return y >= 51 && y < 80 ? 900.0 : 0.0; } ) );
 
-    // Both borders hold the pattern and the central area `lit` tile rows of it. 7 rows are 28 tiles and 32 are needed, so
+    // Both borders are flat and lit, and so are `lit` tile rows of the central area. 7 rows are 28 tiles and 32 are needed, so
     // one row of tiles taken from a border turns the answer.
     int heights = 0;
     for( int h = 100; h <= 300; ++h )
@@ -271,18 +440,18 @@ TEST(DualIsoDetect, TheOuterFifthNeverCounts)
         ASSERT_TRUE( y0 >= margin && ( h - margin - y0 ) / 4 >= 9 );
         const auto lit = [&]( int tileRows ) -> Level
         {
-            return [dual, h, margin, y0, tileRows]( int x, int y )
+            return [h, margin, y0, tileRows]( int, int y )
             {
                 const bool border = y < margin || y >= h - margin;
-                return border || ( y >= y0 + 4 && y < y0 + 4 + 4 * tileRows ) ? dual( x, y ) : 0.0;
+                return border || ( y >= y0 + 4 && y < y0 + 4 + 4 * tileRows ) ? 900.0 : 0.0;
             };
         };
         const llrpDualIsoPixelAnswer_t few = ask( lit( 7 ), 64, h );
         const llrpDualIsoPixelAnswer_t enough = ask( lit( 8 ), 64, h );
-        if( few != LLRP_DISO_PIXELS_UNKNOWN || enough != LLRP_DISO_PIXELS_YES )
+        if( few != LLRP_DISO_PIXELS_UNKNOWN || enough != LLRP_DISO_PIXELS_NO )
             std::printf( "    %d lines: 7 tile rows %s, 8 tile rows %s\n", h, name( few ), name( enough ) );
         ASSERT_TRUE( few == LLRP_DISO_PIXELS_UNKNOWN );
-        ASSERT_TRUE( enough == LLRP_DISO_PIXELS_YES );
+        ASSERT_TRUE( enough == LLRP_DISO_PIXELS_NO );
         ++heights;
     }
     // The left and the right border are black in the bright rows and full in the dark ones: one column of it in a band makes the
@@ -342,6 +511,20 @@ TEST(DualIsoDetect, BadInputIsUnknown)
     const std::vector<uint16_t> dim = frame( 256, 256, rows( { 120, 120, 40, 40 } ) );
     ASSERT_ANSWER( YES, llrpDetectDualIsoRows( dim.data(), 256, 256, 14, kBlack, kBlack + 256 ) );
     ASSERT_ANSWER( UNKNOWN, llrpDetectDualIsoRows( dim.data(), 256, 256, 14, kBlack, kBlack + 255 ) );
+}
+
+TEST(DualIsoDetect, TheCountsAreOfAllTiles)
+{
+    // input A of the review: 38 tile rows, two of four bands
+    const std::vector<uint16_t> px = frame( 256, 256, []( int x, int y ) { return x >= 52 && x <= 127 ? ( ( y & 3 ) < 2 ? 1600.0 : 400.0 ) : 0.0; } );
+    llrpDualIsoTiles_t counts;
+    llrpCountDualIsoRows( px.data(), 256, 256, 14, kBlack, kWhite, &counts );
+    ASSERT_EQ( 152, counts.tiles );
+    ASSERT_EQ( 76, counts.votes[0] );
+    ASSERT_EQ( 76, llrpDualIsoCountedTiles( &counts ) );
+    // refused input leaves no old numbers behind
+    llrpCountDualIsoRows( px.data(), 256, 256, 16, kBlack, kWhite, &counts );
+    ASSERT_EQ( 0, counts.tiles + llrpDualIsoCountedTiles( &counts ) );
 }
 
 // ---- the clip decision -----------------------------------------------------------------------------------------------
@@ -411,7 +594,7 @@ struct FakeVideo
 
 dualisopixels::Resolution resolve( ReceiptSettings *receipt, FakeVideo &video, FakeClip &clip )
 {
-    return dualisopixels::resolveReceiptDualIso( receipt, &video.video, clip.reader(), clip.clock() );
+    return dualisopixels::resolveReceiptDualIso( receipt, &video.video, rawlevels::importPolicy( true ), clip.reader(), clip.clock() );
 }
 
 }
@@ -612,6 +795,62 @@ TEST(DualIsoPixelDecision, TheWaitForTheRendererStaysInTheBudget)
     ASSERT_FALSE( dualisopixels::waitForIdleRenderer( none, []() { return 2000.0; }, []() {} ) );
 }
 
+/* TIMING-BOUND-SWEEP: the wait and the check on one clock, composed as the editor does it. The renderer is busy until 1900 to
+ * 2100 ms in steps of 1, a pause takes 1 or 15 ms, the frame read 0, 1 or 50 ms, and the check reads the clock 0 to 20 ms after the
+ * editor started. An open that ran out of time says "budget", never "read". The last part is the control: with a clock of its own
+ * for the wait, started `lead` ms before the check's, the two disagree. */
+TEST(DualIsoPixelDecision, TheWaitAndTheCheckCountFromOneStart)
+{
+    using dualisopixels::Decision;
+    int points = 0;
+    int outOfTime = 0;
+    int twoClocksBlameTheRead = 0;
+    for( int busy = 1900; busy <= 2100; ++busy )
+        for( const double pauseMs : { 1.0, 15.0 } )
+            for( const double readMs : { 0.0, 1.0, 50.0 } )
+                for( const double lead : { 0.0, 5.0, 20.0 } )
+                    for( const bool oneClock : { true, false } )
+                    {
+                        FakeClip clip;
+                        clip.letters = "yy";
+                        clip.readMs = readMs;
+                        FakeRenderer renderer{ clip.now, 0.0, static_cast<double>( busy ) };
+                        clip.now = lead;                  // the editor started at 0; the first reading of the check comes now
+                        double start = -1.0;
+                        const rawlevels::Clock clock = [&clip, &start]()
+                        {
+                            if( start < 0.0 ) start = clip.now;
+                            return clip.now - start;
+                        };
+                        const rawlevels::Clock early = [&clip]() { return clip.now; };
+                        const rawlevels::FrameReader read = clip.reader();
+                        const rawlevels::FrameReader reader = [&]( uint32_t frame, uint16_t *buf )
+                        {
+                            return dualisopixels::waitForIdleRenderer( &renderer, oneClock ? clock : early,
+                                                                       [&clip, pauseMs]() { clip.now += pauseMs; } )
+                                && read( frame, buf );
+                        };
+                        const dualisopixels::Result r = dualisopixels::checkFrames( clip.input(), reader, clock );
+                        const bool inTime = clock() < 2000.0;
+                        if( !oneClock )
+                        {
+                            twoClocksBlameTheRead += r.reason == QStringLiteral( "read" );
+                            continue;
+                        }
+                        if( ( r.decision == Decision::Found ) != inTime || ( r.reason == QStringLiteral( "budget" ) ) == inTime )
+                            std::printf( "    busy %d pause %.0f read %.0f lead %.0f: decision=%d reason=%s at %.0f ms\n", busy, pauseMs,
+                                         readMs, lead, static_cast<int>( r.decision ), qPrintable( r.reason ), clock() );
+                        ASSERT_EQ( inTime, r.decision == Decision::Found );
+                        ASSERT_EQ( !inTime, r.reason == QStringLiteral( "budget" ) );
+                        ++points;
+                        outOfTime += !inTime;
+                    }
+    std::printf( "    one clock: %d points, %d out of time; with two clocks %d blame the read\n", points, outOfTime, twoClocksBlameTheRead );
+    ASSERT_EQ( 3618, points );
+    ASSERT_TRUE( outOfTime > 0 && outOfTime < points );
+    ASSERT_TRUE( twoClocksBlameTheRead > 0 );
+}
+
 TEST(DualIsoPixelDecision, TheSanitizerComesBeforeTheQuestion)
 {
     // A receipt that a marked clip left (HQ, "the header says so", never asked) on a clip that nothing marks.
@@ -742,15 +981,65 @@ TEST(DualIsoPixelDecision, TheLevelsTheRawStepMeasuredAreUsed)
         return true;
     };
     ReceiptSettings byHeader;
-    dualisopixels::resolveReceiptDualIso( &byHeader, &video.video, reader );
+    const rawlevels::Policy policy = rawlevels::importPolicy( true );
+    dualisopixels::resolveReceiptDualIso( &byHeader, &video.video, policy, reader );
     ASSERT_EQ( 1, reads );
     ReceiptSettings measured;
     measured.setRawLevelsSource( rawlevels::SourceAuto );
     measured.setRawBlack( kBlack * 10 );
     measured.setRawWhite( 6000 );
     reads = 0;
-    dualisopixels::resolveReceiptDualIso( &measured, &video.video, reader );
+    dualisopixels::resolveReceiptDualIso( &measured, &video.video, policy, reader );
     ASSERT_EQ( 5, reads );
+}
+
+/* With the RAW levels validation off no frame is read on open, whatever the clip holds: a read on a share that hangs would hold
+ * the window. The clip stays unasked, and the log says why. A receipt that was opened that way keeps its mark, so batch and a
+ * later open agree with it. */
+TEST(DualIsoPixelDecision, WithTheRawLevelsValidationOffNoFrameIsRead)
+{
+    for( int source = rawlevels::SourceLegacy; source <= rawlevels::SourceValidationOff; ++source )
+        for( const bool enabled : { true, false } )
+        {
+            FakeClip clip;
+            clip.letters = "yyyyy";
+            clip.readMs = 30000.0;   // the share of the review: one read takes 30 s
+            FakeVideo video( 5 );
+            ReceiptSettings receipt;
+            receipt.setRawLevelsSource( source );
+            const dualisopixels::Resolution r = dualisopixels::resolveReceiptDualIso(
+                &receipt, &video.video, rawlevels::importPolicy( enabled ), clip.reader(), clip.clock() );
+            const bool read = enabled && source != rawlevels::SourceValidationOff;
+            ASSERT_EQ( read ? 1 : 0, clip.reads );
+            ASSERT_EQ( read, r.asked );
+            ASSERT_EQ( !read, r.validationOff );
+            ASSERT_EQ( 0, receipt.dualIsoPixelCheck() );
+            ASSERT_EQ( 0, receipt.dualIso() );
+            if( !read )
+                ASSERT_TRUE( dualisopixels::formatFields( r )
+                             == QStringLiteral( "decision=skipped check=0->0 reason=raw_levels_validation_off" ) );
+        }
+    // only a clip that would have been asked is named in the log
+    const rawlevels::Policy off = rawlevels::importPolicy( false );
+    FakeClip clip;
+    clip.letters = "yyyyy";
+    FakeVideo video( 5 );
+    ReceiptSettings decided;
+    decided.setDualIsoPixelCheck( dualisopixels::Decided );
+    ASSERT_FALSE( dualisopixels::resolveReceiptDualIso( &decided, &video.video, off, clip.reader() ).validationOff );
+    FakeVideo marked( 5 );
+    marked.video.DISO.blockType[0] = 'D';
+    marked.video.DISO.dualMode = 1;
+    ReceiptSettings fresh;
+    ASSERT_FALSE( dualisopixels::resolveReceiptDualIso( &fresh, &marked.video, off, clip.reader() ).validationOff );
+    ASSERT_EQ( 0, clip.reads );
+}
+
+TEST(DualIsoPixelDecision, OnlyAutoDetectEveryFrameIsTakenFromAFoundReceipt)
+{
+    for( int check = 0; check <= 2; ++check )
+        for( int pattern = -1; pattern <= 6; ++pattern )
+            ASSERT_EQ( check == dualisopixels::Found && pattern == 5 ? 5 : 0, dualisopixels::savedPatternToStartWith( check, pattern ) );
 }
 
 TEST(DualIsoPixelDecision, ADefaultReceiptIsATemplate)
@@ -947,11 +1236,11 @@ TEST(DualIsoPixelGuiWiring, EveryCallerSanitizesThenValidatesTheLevelsThenAsks)
     const Order orders[] = {
         { "src/batch/ReceiptApplier.cpp", "void ReceiptApplier::applyToMlv(", "receiptSanitizeClipLocalDualIsoState( receipt, mlvObject );",
           "rawlevels::resolveReceiptRawLevels( receipt, mlvObject, *rawLevels, reader );",
-          "dualisopixels::resolveReceiptDualIso( receipt, mlvObject, reader );", "if( receipt->dualIsoForced() == -1 )" },
+          "dualisopixels::resolveReceiptDualIso( receipt, mlvObject, *rawLevels, reader );", "if( receipt->dualIsoForced() == -1 )" },
         { "platform/qt/SessionThumbnailLookAssistWorker.h", "static Result runJob(",
           "receiptSanitizeClipLocalDualIsoState(&result.gradedReceipt, mlv);",
           "rawlevels::resolveReceiptRawLevels(&result.gradedReceipt, mlv, job.rawPolicy);",
-          "dualisopixels::resolveReceiptDualIso(&result.gradedReceipt, mlv);", "ReceiptApplier::applyToMlv(&result.gradedReceipt, mlv," },
+          "dualisopixels::resolveReceiptDualIso(&result.gradedReceipt, mlv, job.rawPolicy);", "ReceiptApplier::applyToMlv(&result.gradedReceipt, mlv," },
     };
     for( const Order &o : orders )
     {
@@ -971,10 +1260,33 @@ TEST(DualIsoPixelGuiWiring, EveryCallerSanitizesThenValidatesTheLevelsThenAsks)
 TEST(DualIsoPixelGuiWiring, TheWaitForTheRendererDoesNotBlock)
 {
     const QString body = memberBody( mainWindowSource(), "void MainWindow::resolveDualIsoPixelsForReceipt( ReceiptSettings *receipt )" );
-    ASSERT_TRUE( body.contains( QStringLiteral( "return dualisopixels::waitForIdleRenderer( m_pRenderThread, "
-                                                "[&budget]() { return budget.elapsed(); }, []() { QThread::msleep( 1 ); } ) "
-                                                "&& uncached( frame, buf );" ) ) );
+    ASSERT_TRUE( body.contains( QStringLiteral( "return dualisopixels::waitForIdleRenderer( m_pRenderThread, clock, "
+                                                "[]() { QThread::msleep( 1 ); } ) && uncached( frame, buf );" ) ) );
     ASSERT_FALSE( body.contains( QStringLiteral( "isIdle()" ) ) );
+    // The check gets the same clock, with a first reading of 0, and the policy of the RAW levels step.
+    ASSERT_TRUE( body.contains( QStringLiteral( "const rawlevels::Clock clock = [&budget]() -> double "
+                                                "{ if( budget.isValid() ) return budget.nsecsElapsed() / 1000000.0; "
+                                                "budget.start(); return 0.0; };" ) ) );
+    ASSERT_EQ( 1, static_cast<int>( body.count( QStringLiteral( "budget.start();" ) ) ) );
+    ASSERT_TRUE( body.contains( QStringLiteral(
+        "dualisopixels::resolveReceiptDualIso( receipt, m_pMlvObject, rawLevelsImportPolicy( false ), reader, clock ); "
+        "if( resolution.asked || resolution.validationOff ) logInteractionEvent(" ) ) );
+}
+
+TEST(DualIsoPixelGuiWiring, ASavedAutoDetectEveryFrameReachesTheRenderer)
+{
+    // Read before the controls are touched, and put into the decoder and the control after both branches set them to automatic.
+    const QString body = memberBody( mainWindowSource(), "void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)" );
+    const qsizetype read = body.indexOf( QStringLiteral(
+        "const int savedDualIsoPattern = dualisopixels::savedPatternToStartWith( receipt->dualIsoPixelCheck(), receipt->dualIsoPattern() ); "
+        "if( !receipt->dualIsoAutoCorrected() )" ) );
+    const qsizetype asked = body.indexOf( QStringLiteral( "resolveDualIsoPixelsForReceipt( receipt );" ) );
+    const qsizetype automatic = body.lastIndexOf( QStringLiteral( "m_pMlvObject->llrawproc->diso_pattern = 0;" ) );
+    const qsizetype applied = body.indexOf( QStringLiteral(
+        "if( savedDualIsoPattern != 0 ) { const QSignalBlocker blocker( ui->DualIsoPatternComboBox ); "
+        "ui->DualIsoPatternComboBox->setCurrentIndex( savedDualIsoPattern ); "
+        "m_pMlvObject->llrawproc->diso_pattern = savedDualIsoPattern; } m_pendingDualIsoPattern = -1;" ) );
+    ASSERT_TRUE( asked >= 0 && asked < read && read < automatic && automatic < applied );
 }
 
 TEST(DualIsoPixelGuiWiring, AClickOnADualIsoButtonIsTheUsersDecision)

@@ -97,7 +97,8 @@ public:
     dualisopixels::Resolution open( ReceiptSettings &receipt, const rawlevels::FrameReader &read )
     {
         m_reads = 0;
-        const dualisopixels::Resolution r = dualisopixels::resolveReceiptDualIso( &receipt, video(), read );
+        const dualisopixels::Resolution r =
+            dualisopixels::resolveReceiptDualIso( &receipt, video(), rawlevels::importPolicy( true ), read );
         ReceiptApplier::applyToMlv( &receipt, video(), m_fixture.processing(), nullptr );
         std::printf( "    %s mode=%d validity=%d\n", qPrintable( dualisopixels::formatFields( r ) ), llrpGetDualIsoMode( video() ),
                      llrpGetDualIsoValidity( video() ) );
@@ -306,6 +307,16 @@ TEST(DualIsoPixelCheckPipeline, ASavedFindStillLooksForThePatternOfEveryFrame)
     everyFrame.setDualIsoPattern( 5 );
     clip.open( everyFrame );
     ASSERT_EQ( 5, clip.video()->llrawproc->diso_pattern );
+    // also when no merged frame was shown between the find and the save, so the receipt is not "auto corrected"
+    for( int pattern = 0; pattern <= 5; ++pattern )
+    {
+        ReceiptSettings unshown = saved;
+        unshown.setDualIsoAutoCorrected( 0 );
+        unshown.setDualIsoPattern( pattern );
+        clip.open( unshown );
+        ASSERT_EQ( 1, llrpGetDualIsoMode( clip.video() ) );
+        ASSERT_EQ( pattern == 5 ? 5 : 0, clip.video()->llrawproc->diso_pattern );
+    }
     ReceiptSettings live = saved;
     live.setDualIsoPattern( 3 );
     clip.applyLive( live );
@@ -383,8 +394,8 @@ TEST(DualIsoPixelCheckPipeline, AFailedReadOrTheBudgetLeavesTheClipToBeAskedAgai
     ASSERT_EQ( 0, receipt.dualIsoPixelCheck() );
     ASSERT_EQ( 0, llrpGetDualIsoMode( clip.video() ) );
     double now = 0.0;
-    const dualisopixels::Resolution late =
-        dualisopixels::resolveReceiptDualIso( &receipt, clip.video(), clip.reader(), [&now]() { return now += 700.0; } );
+    const dualisopixels::Resolution late = dualisopixels::resolveReceiptDualIso(
+        &receipt, clip.video(), rawlevels::importPolicy( true ), clip.reader(), [&now]() { return now += 700.0; } );
     ASSERT_TRUE( late.asked && late.result.reason == QStringLiteral( "budget" ) );
     ASSERT_EQ( 0, receipt.dualIsoPixelCheck() );
     // The clip can already be marked as forced by the open before; the next one finds it all the same.
@@ -392,16 +403,40 @@ TEST(DualIsoPixelCheckPipeline, AFailedReadOrTheBudgetLeavesTheClipToBeAskedAgai
     ASSERT_EQ( 1, llrpGetDualIsoMode( clip.video() ) );
 }
 
-// The rows below read the fixture's own frames, through applyToMlv with a policy, as batch does.
+// The rows below read the fixture's own frames. This one prints how much of a recorded Dual ISO picture shows the pattern: the
+// limit of 60 % (LLRP_DISO_DETECT_YES_SHARE_OF_ALL) has to leave room below it.
+TEST(DualIsoPixelCheckPipeline, TheRecordedDualIsoFramesHoldThePatternInMostOfThePicture)
+{
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+    const rawlevels::Input input = rawlevels::inputForClip( fixture.video() );
+    const rawlevels::FrameReader read = rawlevels::defaultReader( fixture.video() );
+    std::vector<uint16_t> px( static_cast<size_t>( input.width ) * static_cast<size_t>( input.height ) );
+    for( uint32_t f = 0; f < input.frameCount; ++f )
+    {
+        ASSERT_TRUE( read( f, px.data() ) );
+        llrpDualIsoTiles_t counts;
+        const llrpDualIsoPixelAnswer_t answer = llrpCountDualIsoRows( px.data(), input.width, input.height, input.bpp,
+                                                                      input.headerBlack, input.headerWhite, &counts );
+        const int votes = *std::max_element( counts.votes, counts.votes + 4 );
+        std::printf( "    SHARE frame %u of %u, %dx%d: %d of %d tiles hold the pattern (%.3f), %d counted, %d flat, answer %d\n", f,
+                     input.frameCount, input.width, input.height, votes, counts.tiles, static_cast<double>( votes ) / counts.tiles,
+                     llrpDualIsoCountedTiles( &counts ), counts.votes[4], static_cast<int>( answer ) );
+        ASSERT_TRUE( answer == LLRP_DISO_PIXELS_YES );
+    }
+}
+
+// Through applyToMlv with a policy, as batch does.
 TEST(DualIsoPixelCheckPipeline, BatchAsksOnceAndKeepsAUserOff)
 {
-    const auto open = []( ReceiptSettings &receipt, bool hideHeader )
+    const auto open = []( ReceiptSettings &receipt, bool hideHeader, bool validateLevels = true )
     {
         MlvPipelineFixture fixture;
         QString error;
         ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
         if( hideHeader ) hideDualIsoHeader( fixture.video() );
-        const rawlevels::Policy policy = rawlevels::importPolicy( true );
+        const rawlevels::Policy policy = rawlevels::importPolicy( validateLevels );
         ReceiptApplier::applyToMlv( &receipt, fixture.video(), fixture.processing(), &policy );
         return llrpGetDualIsoMode( fixture.video() );
     };
@@ -420,6 +455,15 @@ TEST(DualIsoPixelCheckPipeline, BatchAsksOnceAndKeepsAUserOff)
     ofAMarkedClip.setDualIsoForced( DISO_VALID );
     ASSERT_EQ( 1, open( ofAMarkedClip, true ) );
     ASSERT_EQ( 2, ofAMarkedClip.dualIsoPixelCheck() );
+
+    // without the RAW levels validation the clip opens as on master, and with this receipt also later, because it holds that choice
+    ReceiptSettings unvalidated;
+    for( const bool validateLevels : { false, true } )
+    {
+        ASSERT_EQ( 0, open( unvalidated, true, validateLevels ) );
+        ASSERT_EQ( 0, unvalidated.dualIsoPixelCheck() );
+        ASSERT_EQ( static_cast<int>( rawlevels::SourceValidationOff ), unvalidated.rawLevelsSource() );
+    }
 
     // a clip whose header names it is never asked
     ReceiptSettings marked;
