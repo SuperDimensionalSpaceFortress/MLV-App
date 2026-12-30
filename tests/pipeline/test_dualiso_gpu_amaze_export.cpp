@@ -1303,6 +1303,40 @@ TEST(DualIsoGpuAmazeExport, AHandedReconstructionLeavesItsMarkInTheCache)
     }
 }
 
+// n. r6: the same for a reconstruction that the worker handed over at the reduced size. No render
+// asks for the signature of that entry today, so this row reads the mark from the entry itself.
+TEST(DualIsoGpuAmazeExport, AReducedHandedReconstructionLeavesItsMarkInTheCache)
+{
+    const EnvValueScope no_prefetch("MLVAPP_EXPERIMENTAL_PROCESSED8_PREFETCH", "0");
+    for (const bool by_cuda : { false, true })
+    {
+        FakeScope fake_scope;
+        MlvPipelineFixture fixture;
+        openEligibleMean23(fixture);
+        mlvObject_t * video = fixture.video();
+        int out_w = 0, out_h = 0;
+        mlvFrameOutputDimensions(video, 4, &out_w, &out_h);
+        ASSERT_TRUE(out_w < fixture.width() && out_h < fixture.height());
+        const size_t pixels = static_cast<size_t>(out_w) * static_cast<size_t>(out_h);
+        const std::vector<uint16_t> reduced(pixels, 4096);
+        std::vector<uint8_t> out(pixels * 3u);
+        mlvSetHandedReconRebuiltByCudaForCurrentThread(by_cuda ? 1 : 0);
+        const int rendered = getMlvProcessedFrame8ScaledFromReducedReconnedRaw16(
+            video, 0, reduced.data(), out_w, out_h, 4, out.data(), 1, 4);
+        mlvSetHandedReconRebuiltByCudaForCurrentThread(0);
+        ASSERT_EQ(1, rendered);
+        int entries = 0;
+        for (int slot = 0; slot < MLV_PROCESSED_8BIT_CACHE_SLOTS; ++slot)
+        {
+            if (!video->processed_8bit_cache_active[slot]
+             || video->processed_8bit_cache_signature[slot] != video->current_processed_frame_8bit_signature) continue;
+            ++entries;
+            ASSERT_EQ(by_cuda ? 1 : 0, static_cast<int>(video->processed_8bit_cache_cuda_rebuilt[slot]));
+        }
+        ASSERT_EQ(1, entries);
+    }
+}
+
 // e (r2 C1, moved here in r3). DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1 (T3) pinned that a recon state
 // refused under an interpolation the GPU cannot run reports unsupported_interpolation
 // (DualIsoPipeline.GpuExportReconStateSkipCodeNamesUnsupportedInterpolation). AMaZE now runs on the
