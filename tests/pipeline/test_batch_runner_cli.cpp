@@ -4555,6 +4555,8 @@ void assertADeadlineGivesBackTheEntry(const CameraBalance &camera, PlainPicture 
     };
     const auto solveFromTheEntry = [&](int deadline) {
         receipt = entryReceipt;
+        /* a solve that is cut short leaves its corrected raw levels live, and the next one would end in another look */
+        ReceiptApplier::applyRawLevelsToRuntime(&receipt, fixture.video(), processing, true);
         llrpSetChromaSmoothMode(fixture.video(), chromaSmooth);
         processing->wb_tint = tint; /* the setter keeps the stored tint when it gets the same one */
         processingSetWhiteBalance(processing, kelvin, tint);
@@ -4573,27 +4575,33 @@ void assertADeadlineGivesBackTheEntry(const CameraBalance &camera, PlainPicture 
     deadlines.push_back(whenTheLookIsWritten); /* the last point */
 
     int points = 0, finished = 0, kept = 0, firstKept = 0;
+    int failedInTime = 0;
+    bool cutAtTheLook = false;
     QString firstLeft, lastLeft;
     for( const int deadline : deadlines )
     {
         const bool applied = solveFromTheEntry(deadline);
         if( !ranOut )
         {
-            ASSERT_TRUE(applied && deadline != whenTheLookIsWritten);
+            if( !applied ) ++failedInTime;
             continue;
         }
         ++points;
+        if( deadline == whenTheLookIsWritten ) cutAtTheLook = true;
         if( applied ) ++finished;
         lastLeft = balanceAndLook(fixture);
         if( lastLeft == entry ) continue;
         if( ++kept == 1 ) { firstKept = deadline; firstLeft = lastLeft; }
     }
-    std::printf("[AS-SHOT] deadline camera=%d/%d questions=%d points=%d of %d finished=%d kept=%d first=%d\n[AS-SHOT]   entry %s\n"
-                "[AS-SHOT]   first %s\n[AS-SHOT]   last  %s\n", camera.mode, camera.kelvin, questions, points, static_cast<int>(deadlines.size()),
-                finished, kept, firstKept, entry.toUtf8().constData(), firstLeft.toUtf8().constData(), lastLeft.toUtf8().constData());
+    std::printf("[AS-SHOT] deadline camera=%d/%d questions=%d points=%d of %d finished=%d kept=%d first=%d failed_in_time=%d at_the_look=%d\n"
+                "[AS-SHOT]   entry %s\n[AS-SHOT]   first %s\n[AS-SHOT]   last  %s\n", camera.mode, camera.kelvin, questions, points,
+                static_cast<int>(deadlines.size()), finished, kept, firstKept, failedInTime, cutAtTheLook ? 1 : 0,
+                entry.toUtf8().constData(), firstLeft.toUtf8().constData(), lastLeft.toUtf8().constData());
     ASSERT_TRUE(points > 8);
-    ASSERT_EQ(0, finished);
     ASSERT_EQ(0, kept);
+    ASSERT_EQ(0, finished);
+    ASSERT_EQ(0, failedInTime);
+    ASSERT_TRUE(cutAtTheLook);
 
     ASSERT_TRUE(solve(INT_MAX));
     ReceiptSettings user = entryReceipt;
