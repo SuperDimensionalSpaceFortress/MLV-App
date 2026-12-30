@@ -648,7 +648,7 @@ class PytestJobTests(unittest.TestCase):
         codes = ("\x1b[0m", "\x1b[33m", "\x1b[1;31m", "\x1b[38;5;208m", "\x1b[38:2::255:0:0m")
         lines, oracle = [], {}
         for idx in range(300):
-            states = [rng.choice(("RUN", "SKIPPED")) for _ in range(rng.randint(1, 3))]
+            states = [rng.choice(("RUN", "RUN", "SKIPPED", "RUN-OFF")) for _ in range(rng.randint(1, 3))]
             routes = " ".join(f"route{rng.randint(1, 12)}={state}" for state in states)
             record = rng.random() < 0.6
             if record:
@@ -656,8 +656,12 @@ class PytestJobTests(unittest.TestCase):
                 before = rng.choice(("", "", "", "", "last words of stdout"))
                 avx2 = rng.randint(0, 1)
                 text = f"{before}[mix-chroma-routes] test=case{idx:03d} avx2={avx2} {routes}"
-                if avx2 == 0 or "SKIPPED" in states:
+                if avx2 == 0 or set(states) != {"RUN"}:
                     oracle[idx] = text
+            elif rng.random() < 0.3:
+                # The tag and both fields in a folder name that ends where the state would begin.
+                slash = rng.choice("/\\")
+                text = f"[tmp] dll=C:{slash}[cache-routes] test=case{idx:03d} avx2={rng.randint(0, 1)} route{rng.randint(1, 12)}={slash}a.dll"
             else:
                 before = rng.choice(("[gpu-export-parity] dll=C:\\scratch\\", "args=[-i C:/scratch/archive ", "", "[tmp] test=", "avx2=1 "))
                 text = f"{before}case{idx:03d}{rng.choice((' ', '-', '/', '/[cache-routes] '))}{routes}{rng.choice((' baseline/input.bin', '-kept', ''))}"
@@ -691,15 +695,19 @@ class PytestJobTests(unittest.TestCase):
         # adversary r3 A1, both passes: every folder name that lacks one part of a record, in every line that prints a path.
         parts = ("[cache-routes]", "test=a", "avx2=0", "route2=SKIPPED")
         names = [" ".join(parts[:at] + parts[at + 1 :]) for at in range(len(parts))]
-        for part, others in (("test=a", ("test=", "test")), ("avx2=0", ("avx2=", "avx2=archive", "avx2")), ("route2=SKIPPED", ("route2-notes", "route=SKIPPED", "routes"))):
+        for part, others in (("test=a", ("test=", "test")), ("avx2=0", ("avx2=", "avx2=archive", "avx2")), ("route2=SKIPPED", ("route2", "route2 notes", "route2-notes", "route=SKIPPED", "routes"))):
             names += [" ".join(parts).replace(part, other) for other in others]
         names.append("[cache-routes] test=a avx2=1 route1=RUN route2=RUN")
         printed = (
             "[RENDER-FAILURE] own mark 8192x8192 args=[-hide_banner -i C:/scratch/{}/qt_temp-ABC123/input.bin]: exit=1 ran=0 files=0 right=1",
-            "[RENDER-FAILURE]   [BATCH] RENDER_DUAL_ISO_ABORTED clip={} frames=0/3 partial_removed=none",
             "[gpu-export-parity] dll=C:\\cuda\\{}\\igpu_recon_cuda.dll",
+            "[RENDER-FAILURE]   [BATCH] RENDER_DUAL_ISO_ABORTED clip={} frames=0/3 partial_removed=none",
         )
-        self.assert_exact_report([line.format(name) for name in names for line in printed], [])
+        lines = [line.format(name) for name in names for line in printed]
+        # adversary r3 A1, third pass: the folder name ends at the "=", so a slash stands where the state would be.
+        for name in ("avx2=0 route2=", "avx2=1 route2=", "avx2=1 route1=RUN route2="):
+            lines += [line.format(f"[cache-routes] test=a {name}") for line in printed[:2]]
+        self.assert_exact_report(lines, [])
 
     def assert_gate_rows(self, rows: tuple[tuple[str, int, str], ...]) -> None:
         """Rows of (suite text, exit code, text the report must carry), each one its own self-hosted run."""
@@ -746,6 +754,11 @@ class PytestJobTests(unittest.TestCase):
             (f"last words of stdout{skipped}\n".replace("avx2=0", "avx2=0 team=4"), 1, "team=4"),
             (f"last words of stdout{skipped}\n".replace("SKIPPED", "OFF"), 1, "route2=OFF"),
             (f"last words of stdout{skipped}\n".replace("avx2=0", "avx2=1"), 1, "route2=SKIPPED"),
+            # Only RUN itself is RUN (adversary r3 A2, third pass), and a state counts whatever stands behind it.
+            *(
+                (f"last words of stdout{skipped}\n".replace("avx2=0", "avx2=1").replace("SKIPPED", state), 1, f"route2={state}")
+                for state in ("RUN-OFF", "RUN.OFF", "RUNNING", "", "SKIPPED[PASS] A.B", '"SKIPPED"')
+            ),
             # A path with a whole record in its name cannot be told from that.
             (f"[gpu-export-parity] dll=C:\\cuda\\{skipped}\\a.dll\n", 1, skipped),
             # Another state, a field missing, a field in between.
@@ -790,6 +803,9 @@ class PytestJobTests(unittest.TestCase):
             'puts(u8"[new-rou" u8"tes] test=extra rou" u8"te2=SKI" u8"PPED");',
             # adversary r3 A4, second pass: a text carried over to the next line.
             'puts("[avx-proof] test=kernel avx2=0 team=4 rou\\\nte2=SKI\\\nPPED");',
+            # adversary r3 A3, third pass: the mark inside a number opens no character; right behind a word it does.
+            """puts(1'0 ? "'[other-routes] test=k avx2=0 route2=SKIPPED" : "idle");""",
+            """switch (c) { case'"': puts("route3=OFF"); }""",
         ):
             with self.subTest(source=source):
                 self.assertTrue(route_writers(source))
@@ -798,6 +814,23 @@ class PytestJobTests(unittest.TestCase):
         for source in ('// "route3=OFF"\n', '// "route" << n\n', '// docs \\\nputs("route2=SKIPPED");\n', r'puts("C:\\123KIPPED");','R"(say "route" << n)";', '/* "SKIPPED" */', 'printf("[x] case=%s route=%d avx2=%d", c, r, a);', "int route3 = SKIPPED;"):
             with self.subTest(source=source):
                 self.assertEqual(route_writers(source), [])
+
+    def test_the_writer_search_matches_an_exact_oracle_on_generated_sources(self) -> None:
+        # Tokens in any order: the search must return exactly the route texts, whatever quotes stand in front of them.
+        rng = random.Random(1247)
+        writers = ("route3=OFF", "'route2=SKIPPED", "[x-routes] it's", "a'b route1=")
+        others = ("1'0", "0xFF'FF", "1'000'000", "1.5'5e3", ".5'0", "7", "x1", "'\"'", "u8'\"'", "L'\"'", r"'\''", r"'\\'", "'1'", "case'\"'", '"idle"', '"it\'s"', r'"\""', "/* it's \" */")
+        for idx in range(400):
+            oracle, source = [], ""
+            for _ in range(rng.randint(2, 8)):
+                if rng.random() < 0.3:
+                    oracle.append(rng.choice(writers))
+                    source += f'"{oracle[-1]}"'
+                else:
+                    source += rng.choice(others)
+                source += rng.choice((",", " ? ", ":", ";\n"))
+            with self.subTest(case=idx, source=source):
+                self.assertEqual(route_writers(source), oracle)
 
 
 if __name__ == "__main__":
