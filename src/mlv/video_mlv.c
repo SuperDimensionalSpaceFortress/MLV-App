@@ -8052,6 +8052,13 @@ static int mlv_render_scaled_rgb16(mlvObject_t * video,
     return 1;
 }
 
+/* Called with g_mutexFind held. 0 = a row pattern law fell since mlv_cache_ensure_window looked, so a cached RGB frame may be
+ * drawn with it. */
+static int mlv_cached_rgb_is_current_locked(mlvObject_t * video)
+{
+    return video->cache_phase_withdrawals == llrpDualIsoPhaseWithdrawals(video->llrawproc);
+}
+
 static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int *out_decoded_fresh)
 {
     if (out_decoded_fresh) *out_decoded_fresh = 0;
@@ -8098,14 +8105,16 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
     pthread_mutex_lock(&video->g_mutexFind);
     int cache_window_active = mlv_frame_in_cache_window(video, frameIndex);
     cache_state = video->cached_frames[frameIndex];
-    if (cache_state == MLV_FRAME_NOT_CACHED
+    const int cache_current = mlv_cached_rgb_is_current_locked(video);
+    if (cache_current
+        && cache_state == MLV_FRAME_NOT_CACHED
         && video->current_cached_frame_active
         && video->current_cached_frame == frameIndex)
     {
         memcpy(outputFrame, video->rgb_raw_current_frame, frame_size);
         copied_from_cache = 1;
     }
-    else if (cache_state == MLV_FRAME_IS_CACHED && cache_window_active)
+    else if (cache_current && cache_state == MLV_FRAME_IS_CACHED && cache_window_active)
     {
         memcpy(outputFrame,
                video->rgb_raw_frames[mlv_cache_slot_for_frame(video, frameIndex)],
@@ -8133,9 +8142,10 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
         {
             if (mlvFrameIsKnownBad(video, frameIndex)) break;
             pthread_mutex_lock(&video->g_mutexFind);
+            const int still_current = mlv_cached_rgb_is_current_locked(video);
             cache_window_active = mlv_frame_in_cache_window(video, frameIndex);
             cache_state = video->cached_frames[frameIndex];
-            if (cache_state == MLV_FRAME_IS_CACHED && cache_window_active)
+            if (still_current && cache_state == MLV_FRAME_IS_CACHED && cache_window_active)
             {
                 memcpy(outputFrame,
                        video->rgb_raw_frames[mlv_cache_slot_for_frame(video, frameIndex)],
@@ -8144,6 +8154,7 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
             }
             pthread_mutex_unlock(&video->g_mutexFind);
             if (copied_from_cache) return 1;
+            if (!still_current) break; /* withdrawn while this reader waited: it draws the frame itself */
             usleep(100);
         }
     }

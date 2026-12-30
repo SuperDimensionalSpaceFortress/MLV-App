@@ -509,13 +509,11 @@ static void mlv_cache_drop_withdrawn_admitted(mlvObject_t * video)
     llrpDualIsoPhaseNotePicture(video->llrawproc, withdrawals);
 
     /* Workers leave when their window is full; a running cache starts filling again. A counted worker may be on its way
-     * out and see nothing of the drop, so the refill stays owed until a call finds no worker. */
+     * out and see nothing of the drop, and a new one may fail to start, so the refill stays owed until a worker has
+     * found the window full (find_mlv_frame_to_cache). */
     if (refill_owed && isMlvActive(video) && getMlvRawCacheLimitFrames(video) != 0
         && !mlvCacheShouldStop(video) && !mlvCacheWorkerCount(video))
     {
-        pthread_mutex_lock(&video->g_mutexFind);
-        video->cache_refill_owed = 0;
-        pthread_mutex_unlock(&video->g_mutexFind);
         for (int i = 0; i < video->cpu_cores; ++i)
             add_mlv_cache_thread(video);
     }
@@ -957,6 +955,7 @@ int find_mlv_frame_to_cache(mlvObject_t * video, uint64_t * index) /* Outputs to
             return 1;
         }
     }
+    video->cache_refill_owed = 0;
     pthread_mutex_unlock( &video->g_mutexFind );
     return 0;
 }

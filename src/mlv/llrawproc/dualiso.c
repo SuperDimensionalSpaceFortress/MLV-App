@@ -7210,17 +7210,11 @@ void dualiso_phase_model_vote(dualiso_phase_model_t * model, int source, uint32_
     dualiso_phase_vote_t * votes = model->votes[source];
     const int count = model->count[source];
 
-    /* The place that becomes free: the same pair, or the oldest vote of a full set. */
-    int gone = 0;
-    while (gone < count && !(votes[gone].camera_frame == camera_frame
-                             && votes[gone].pattern_index == pattern_index)) gone++;
-    if (gone == count)
-    {
-        if (count < DUALISO_PHASE_VOTES) model->count[source] = count + 1;
-        else gone = 0;
-    }
+    for (int i = 0; i < count; i++)
+        if (votes[i].camera_frame == camera_frame && votes[i].pattern_index == pattern_index) return;
+    if (count < DUALISO_PHASE_VOTES) model->count[source] = count + 1;
+    else memmove(votes, votes + 1, (DUALISO_PHASE_VOTES - 1) * sizeof(votes[0]));  /* the oldest one goes */
     const int last = model->count[source] - 1;
-    for (int i = gone; i < last; i++) votes[i] = votes[i + 1];
     votes[last].serial = ++model->last_serial;
     votes[last].camera_frame = camera_frame;
     votes[last].pattern_index = pattern_index;
@@ -7570,7 +7564,9 @@ static int dualiso_resolve_iso_pattern_frame(struct raw_info raw_info,
                     is_bright);
                 return 1;
             }
-            if (!scratch->phase_answer && !scratch->phase_hint) scratch->phase_shown = 1 << cached_idx;
+            /* Drawn with the cached pattern. It stays so as long as the law says nothing or the hint it refused here. */
+            if (!scratch->phase_answer && scratch->phase_hint >= 0)
+                scratch->phase_shown = 1 << (scratch->phase_hint ? scratch->phase_hint - 1 : cached_idx);
         }
         memcpy(is_bright, iso_patterns[cached_idx], 4 * sizeof(int));
         dualiso_debug_note_pattern_resolution(

@@ -123,19 +123,25 @@ typedef struct
      * llrawproc_mutex. It belongs to the clip, so setting diso_pattern to 0 keeps it. The
      * reduced votes are a second opinion: exports and paused frames take their prediction from
      * the full ones only. A reduced vote that contradicts them ends their trust; it counts until
-     * 16 newer reduced frames that agree with them have pushed it out of its own set. */
+     * new votes of either source have replaced it or all full votes that are older. */
     dualiso_phase_model_t diso_phase;
+    /* One byte per place in the clip's index: bit 0..3 = this pattern was measured there at full
+     * resolution, bit 4..7 = on a reduced frame. A pair votes once in the life of the clip
+     * object, so playing it again neither revives nor ends a law. NULL until the first vote. */
+    uint8_t * diso_phase_measured;
+    uint64_t diso_phase_measured_frames;
     /* Bit 1 << DUALISO_PHASE_SOURCE_*: diso_pattern was measured by a detection that did not
      * vote, and that source's votes are older. No prediction from them then: the law has not
-     * seen that measurement. A full vote clears both bits, a reduced vote its own only. */
+     * seen that measurement. A full measurement of a numbered frame clears both bits, a reduced
+     * one its own only. */
     int diso_phase_cache_unseen;
     /* The patterns that frames without a measurement were drawn with since the last withdrawal
      * (scratch phase_shown), by [reduced][camera frame number mod 4]: the law tells no other
      * frames apart. */
     uint8_t diso_phase_shown[2][4];
-    /* How often a vote changed the law so that it no longer gives such a frame the pattern it
-     * was drawn with. Part of the keys of the rendered-frame caches, so that frame is drawn
-     * anew. Read without the lock: only through llrpDualIsoPhaseWithdrawals. */
+    /* How often the answer of the law (llrawproc_diso_phase_ask) changed so that such a frame
+     * would now be drawn with another pattern. Part of the keys of the rendered-frame caches, so
+     * that frame is drawn anew. Read without the lock: only through llrpDualIsoPhaseWithdrawals. */
     uint32_t diso_phase_withdrawals;
 
     int diso_averaging;   // dual iso interpolation method, 0 = amaze-edge, 1 = mean23

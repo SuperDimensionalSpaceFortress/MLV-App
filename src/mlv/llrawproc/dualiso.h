@@ -60,12 +60,14 @@ enum
 /* DUALISO-DIM-STRETCH-FROZEN-ROW-PHASE-1: the law a clip shows for its row pattern, that
  * is one step s and one offset o with index p (0..3, iso_patterns order) of camera frame n
  * = (o + s*n) mod 4. A vote is a distinct pair of camera frame number and MEASURED pattern.
- * Each source (full resolution, reduced) keeps the votes it measured last; a pair measured
- * again moves to the end and adds nothing. The law is computed from that set alone, so the
- * order inside it does not matter. It is trusted only from DUALISO_PHASE_VOTES_TRUSTED votes
- * on, when every vote in the set fits and no vote the other source measured since its oldest
- * one contradicts it. So one contradiction ends the trust at once, until newer votes have
- * pushed it out. All zero = nothing learned. */
+ * Each source (full resolution, reduced) keeps its last DUALISO_PHASE_VOTES votes in the
+ * order of their first measurement; a pair measured again changes nothing. The law is
+ * computed from that set alone, so the order inside it does not matter. It is trusted only
+ * from DUALISO_PHASE_VOTES_TRUSTED votes on, when every vote in the set fits and no vote the
+ * other source measured since its oldest one contradicts it. So one contradiction ends the
+ * trust at once, until newer votes have pushed it out. The model knows a repeated pair only
+ * while it is in the set; the caller keeps older ones away (llrawprocObject_t
+ * diso_phase_measured). All zero = nothing learned. */
 #define DUALISO_PHASE_VOTES 16
 #define DUALISO_PHASE_VOTES_TRUSTED 8
 #define DUALISO_PHASE_SHOWN_BY_LAW 16
@@ -76,7 +78,7 @@ enum
 };
 typedef struct
 {
-    uint64_t serial;       /* when it was measured last, counted over both sources */
+    uint64_t serial;       /* when it was measured first, counted over both sources */
     uint32_t camera_frame;
     int32_t pattern_index;
 } dualiso_phase_vote_t;
@@ -221,17 +223,19 @@ typedef struct
 
     /* DUALISO-DIM-STRETCH-FROZEN-ROW-PHASE-1, per frame. Caller in: the pattern the clip's
      * law predicts, used only where a cached pattern would be kept without a measurement,
-     * and the camera frame number. Resolver out: the pattern measured on this frame and
-     * used for it. A prediction is never written to the cached pattern (*iso_pattern), so
-     * no later run can take it for a measurement. Hint and answer: 0 = none, 1..4 =
-     * pattern index + 1; a hint of -1 = the law was not asked. phase_shown is set for a
-     * frame that was not measured although the law was asked: bit 0..3 = the pattern index
-     * it is drawn with, plus DUALISO_PHASE_SHOWN_BY_LAW when the hint gave it. */
+     * the camera frame number and the place of the frame in the clip's index. Resolver out:
+     * the pattern measured on this frame and used for it. A prediction is never written to
+     * the cached pattern (*iso_pattern), so no later run can take it for a measurement. Hint
+     * and answer: 0 = none, 1..4 = pattern index + 1; a hint of -1 = no law can apply to this
+     * frame. phase_shown is set for a frame that was not measured: bit 0..3 = the pattern
+     * index the law may name without a change of this picture, plus
+     * DUALISO_PHASE_SHOWN_BY_LAW when the hint gave the pattern it is drawn with. */
     int phase_hint;
     int phase_answer;
     int phase_shown;
     int phase_has_camera_frame;
     uint32_t phase_camera_frame;
+    uint64_t phase_frame_index;
 } dualiso_full20bit_scratch_t;
 
 typedef struct
