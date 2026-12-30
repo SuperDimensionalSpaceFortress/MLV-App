@@ -934,12 +934,17 @@ TEST(LookAssistFixtureScene, MastersPassOfAFirstSolveStartsAtTheRecordedKelvinTo
 }
 
 // The daylight pass gives up, and then master's pass skips (the raw width is taken away as it begins). The skip gives back what
-// the caller handed in: the receipt's balance and the live one, whether the camera's Kelvin is inside the range or not.
+// the caller handed in: the receipt's balance and the live one, whether the camera's Kelvin is inside the range or not. The same
+// holds when the time runs out once a pass has put the camera's balance into the receipt, in master's pass and in the first one.
 TEST(LookAssistFixtureScene, ASkipInMastersPassGivesBackTheEntryBalance)
 {
     const ScopedEnv switchOff( "MLVAPP_LOOK_ASSIST_REFINE_DAYLIGHT", "0" );
-    for( const int recorded : { 4300, 12000 } )
+    struct Case { int recorded; bool inMastersPass, deadline; };
+    const Case cases[] = { { 4300, true, false }, { 12000, true, false }, { 12000, true, true }, { 4300, false, true } };
+    int kept = 0;
+    for( const Case &c : cases )
     {
+        const int recorded = c.recorded;
         MlvPipelineFixture fixture;
         QString error;
         ASSERT_TRUE( fixture.openClipFile( repo_file_path( QString::fromLatin1( kTrackedFixtureClips[0].file ) ), &error ) );
@@ -965,27 +970,31 @@ TEST(LookAssistFixtureScene, ASkipInMastersPassGivesBackTheEntryBalance)
         };
         const auto rawWidth = video->RAWI.xRes;
         // Asked at the start of each pass and between its steps; the log is written through, so it says which pass this is.
-        const std::function<bool()> takeTheWidthInMastersPass = [&]() {
-            if( video->RAWI.xRes != 0 && logText().contains( "LOOK_ASSIST daylight_fallback_state " ) ) video->RAWI.xRes = 0;
-            return false;
+        bool reached = false;
+        const std::function<bool()> stopThePass = [&]() {
+            if( !reached && ( !c.deadline || grade.temperature() != -1 ) )
+                reached = !c.inMastersPass || logText().contains( "LOOK_ASSIST daylight_fallback_state " );
+            if( reached && !c.deadline ) video->RAWI.xRes = 0;
+            return reached && c.deadline;
         };
         BatchLogger::init( path );
         const bool applied = ReceiptApplier::applyHeadlessLookAssist( &grade, video, processing, 0, false, nullptr, QString(),
-                                                                      takeTheWidthInMastersPass );
+                                                                      stopThePass );
         BatchLogger::shutdown();
-        const bool taken = video->RAWI.xRes == 0;
         video->RAWI.xRes = rawWidth;
-        std::fprintf( stderr, "AS-SHOT-PARITY masters skip: recorded=%d taken=%d receipt=%d/%d live=%.3f/%.9f\n", recorded, taken ? 1 : 0,
-                      grade.temperature(), grade.tint(), processing->kelvin, processing->wb_tint );
-        ASSERT_TRUE( taken );
+        const bool givenBack = grade.temperature() == -1 && grade.tint() == 42 && !grade.lookAssistBaselineValid()
+                            && processing->kelvin == kelvin && processing->wb_tint == tint;
+        std::fprintf( stderr, "AS-SHOT-PARITY failed solve: recorded=%d masters=%d deadline=%d reached=%d given_back=%d receipt=%d/%d "
+                              "baseline=%d live=%.3f/%.9f\n", recorded, c.inMastersPass ? 1 : 0, c.deadline ? 1 : 0, reached ? 1 : 0,
+                      givenBack ? 1 : 0, grade.temperature(), grade.tint(), grade.lookAssistBaselineValid() ? 1 : 0,
+                      processing->kelvin, processing->wb_tint );
+        ASSERT_TRUE( reached );
         ASSERT_FALSE( applied );
-        ASSERT_TRUE( logText().contains( "LOOK_ASSIST skipped: invalid raw size" ) );
-        ASSERT_EQ( -1, grade.temperature() );
-        ASSERT_EQ( 42, grade.tint() );
-        ASSERT_FALSE( grade.lookAssistBaselineValid() );
-        ASSERT_TRUE( processing->kelvin == kelvin );
-        ASSERT_TRUE( processing->wb_tint == tint );
+        ASSERT_TRUE( logText().contains( "LOOK_ASSIST daylight_fallback_state " ) == c.inMastersPass );
+        ASSERT_TRUE( logText().contains( "LOOK_ASSIST skipped: invalid raw size" ) == !c.deadline );
+        if( !givenBack ) ++kept;
     }
+    ASSERT_EQ( 0, kept );
 }
 
 TEST(LookAssistFixtureScene, FirstBatchSolveUsesTheSameBaselineAsTheViewer)
