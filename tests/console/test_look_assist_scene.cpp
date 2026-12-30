@@ -8104,14 +8104,27 @@ TEST(LookAssistScene, AClickToOnThatKeepsTheGradeNeverWaitsForTheRawStateAfterTh
     const QString submit = between( "DynamicLookAssistSampler::IsolatedSampler childSampler;", "this, [this, launchExp," );
     ASSERT_TRUE( submit.endsWith( QStringLiteral("m_dynamicLookAssistSampler.start( std::move( job ), ") ) );
     ASSERT_FALSE( submit.contains( QStringLiteral("DarkFrame") ) );
-    // The start reads the digest of the clip once, counted over fillDarkFrame() and all that calls it, up to the submission. A read has an
-    // argument: the darkFrameDigest() of a receipt or of a RawRead has none. The controls that the start copies read it once, too.
+    // Reads of the digest of the clip, counted by the names of its readers; the darkFrameDigest() of a receipt or of a RawRead, with no
+    // argument, is none. The start reads it once, in fillDarkFrame(). The function that calls that names a reader in one other place, where
+    // the completion callback compares, and the controls that the start copies name one once. Each function is counted as a whole, so a
+    // read before the call, at the submission or in a capture is seen. Not counted: what other functions that these call read.
     const int fillFrom = sampler.indexOf( QStringLiteral("static void fillDarkFrame(") );
     const int fillTo = sampler.indexOf( QStringLiteral("static bool usableCalibration("), fillFrom );
     ASSERT_TRUE( fillFrom > 0 && fillTo > fillFrom );
-    const QRegularExpression digestRead( QStringLiteral("\\b(darkFrameDigest|loadedDarkFrameDigest|lockedDarkFrameDigest)\\s*\\(\\s*[^\\s)]") );
-    ASSERT_EQ( 1, sampler.mid( fillFrom, fillTo - fillFrom ).count( digestRead ) + ( start + submit ).count( digestRead ) );
-    ASSERT_EQ( 1, controls.count( digestRead ) );
+    const QString window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const auto wholeFunction = [&]( const char *signature ) {
+        const int begin = window.indexOf( QString::fromLatin1( signature ) );
+        const int end = window.indexOf( QStringLiteral("\n}"), begin );
+        ASSERT_TRUE( begin > 0 && end > begin );
+        return window.mid( begin, end - begin ).simplified();
+    };
+    const QString launcher = wholeFunction( "void MainWindow::startDynamicLookAssistSamplingForReceipt(" );
+    const QRegularExpression digestRead(
+        QStringLiteral("\\b(darkFrameDigest|loadedDarkFrameDigest|lockedDarkFrameDigest)\\b(?!\\s*\\(\\s*\\))") );
+    ASSERT_EQ( 1, sampler.mid( fillFrom, fillTo - fillFrom ).count( digestRead ) );
+    ASSERT_EQ( 1, launcher.count( digestRead ) );
+    ASSERT_EQ( 1, launcher.count( QStringLiteral("sampledDarkFrame != ReceiptApplier::loadedDarkFrameDigest( m_pMlvObject )") ) );
+    ASSERT_EQ( 1, wholeFunction( "void MainWindow::captureReceiptControls(" ).count( digestRead ) );
     ASSERT_EQ( 1, sampler.count( QStringLiteral(
         "if( const RawRead *read = RawRead::inUse( clip ) ) return read->m_darkFrameDigest; return ReceiptApplier::loadedDarkFrameDigest( clip );") ) );
 }
