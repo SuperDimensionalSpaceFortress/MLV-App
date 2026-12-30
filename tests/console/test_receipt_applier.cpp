@@ -159,30 +159,6 @@ TEST(ReceiptApplier, RestoredLookResolvesAsShotBaselineBeforeFallback)
     ASSERT_EQ(-17, grade.lookAssistBaselineTint());
 }
 
-// What the icon job of a landed grade starts from (MainWindow::enqueueSessionThumbnailLookAssist).
-TEST(ReceiptApplier, GradedReceiptGoesBackToItsBaselineAndKeepsItsLook)
-{
-    ReceiptSettings grade;
-    grade.setLookAssistFlavor(QStringLiteral("cinematic"));
-    grade.setExposure(140);
-    grade.setTemperature(4100);
-    grade.setTint(21);
-    grade.setLookAssistBaselineExposure(-30);
-    grade.setLookAssistBaselineTemperature(5520);
-    grade.setLookAssistBaselineTint(-17);
-    grade.setLookAssistGradeLanded(true);
-    const quint64 serial = grade.lookThumbnailSerial();
-    ReceiptApplier::restoreLookAssistBaseline(&grade);
-    ASSERT_EQ(140, grade.exposure());   // there is no valid baseline yet
-    grade.setLookAssistBaselineValid(true);
-    ReceiptApplier::restoreLookAssistBaseline(&grade);
-    ASSERT_EQ(-30, grade.exposure());
-    ASSERT_EQ(5520, grade.temperature());
-    ASSERT_EQ(-17, grade.tint());
-    ASSERT_TRUE(grade.lookAssistFlavor() == QStringLiteral("cinematic"));
-    ASSERT_TRUE(serial == grade.lookThumbnailSerial());
-}
-
 TEST(ReceiptApplier, DeadlineStopsBeforePrivateReceiptAnalysis)
 {
     ReceiptSettings grade;

@@ -26845,10 +26845,7 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
     job.clipPath = clip->getPath();
     job.defaultFlavor = look_assist_lifecycle::normalizeDefaultLookAssistFlavor( m_defaultLookAssistFlavor );
     job.initialReceipt = *clipReceipt;
-    // The job makes the grade itself, so it starts from the baseline, as after a click on the switch. A safety fallback is no grade: its
-    // icon shows the receipt as it is.
-    job.plainLook = standsInForLanded && m_lookAssistSafetyFallbackReceipts.contains( clipReceipt );
-    if( standsInForLanded && !job.plainLook ) ReceiptApplier::restoreLookAssistBaseline( &job.initialReceipt );
+    job.plainLook = standsInForLanded;   // the grade is made already: its icon shows the receipt as it is
     if( standsInForLanded ) job.iconFrame = m_preGradedThumbnailClips.owedFrame( job.clipPtrKey );
     job.rawPolicy = rawLevelsImportPolicy( false );
     m_sessionThumbnailLookAssistWorker.enqueue( std::move( job ) );
