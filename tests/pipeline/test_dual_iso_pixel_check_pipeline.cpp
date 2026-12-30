@@ -357,10 +357,19 @@ TEST(DualIsoPixelCheckPipeline, TheUsersChoiceStays)
 
     // the user switches the found clip off (a click sets the mode and the field)
     receipt.setDualIso( 0 );
-    receipt.setDualIsoPixelCheck( dualisopixels::Decided );
+    receipt.setDualIsoPixelCheck( dualisopixels::checkAfterUserChoice( receipt.dualIsoPixelCheck() ) );
     clip.open( receipt );
     ASSERT_EQ( 0, clip.reads() );
     ASSERT_EQ( 0, llrpGetDualIsoMode( clip.video() ) );
+    // and on again, after a frame wrote its pattern into the receipt: batch looks for the pattern of every frame, as after the find
+    receipt.setDualIso( 1 );
+    receipt.setDualIsoPixelCheck( dualisopixels::checkAfterUserChoice( receipt.dualIsoPixelCheck() ) );
+    receipt.setDualIsoAutoCorrected( 1 );
+    receipt.setDualIsoPattern( 1 );
+    clip.open( receipt );
+    ASSERT_EQ( 0, clip.reads() );
+    ASSERT_EQ( 1, llrpGetDualIsoMode( clip.video() ) );
+    ASSERT_EQ( 0, clip.video()->llrawproc->diso_pattern );
 
     // the same after a save and a load, and for a receipt from before the tag
     for( const bool withTag : { true, false } )

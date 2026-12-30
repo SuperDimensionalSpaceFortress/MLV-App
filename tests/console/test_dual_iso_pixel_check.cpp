@@ -202,13 +202,39 @@ TEST(DualIsoDetect, AFewColumnsDoNotSpeakForATile)
         }
     }
     ASSERT_EQ( 32, found );
-    // One column, on both sides of its two limits: a difference of 8 and a ratio of 1.25. The dark one may lie below black.
+    // One column, on both sides of its three limits: a signal of 16, a difference of 8 and a ratio of 1.25. The dark one may lie below
+    // black.
     ASSERT_TRUE( llrpDualIsoColumnSteps( 30.5, 22.5 ) );
     ASSERT_FALSE( llrpDualIsoColumnSteps( 30.0, 22.5 ) );
     ASSERT_TRUE( llrpDualIsoColumnSteps( 1250.0, 1000.0 ) );
     ASSERT_FALSE( llrpDualIsoColumnSteps( 1249.0, 1000.0 ) );
-    ASSERT_TRUE( llrpDualIsoColumnSteps( 5.0, -4.0 ) );
+    ASSERT_TRUE( llrpDualIsoColumnSteps( 16.0, -4.0 ) );
+    ASSERT_FALSE( llrpDualIsoColumnSteps( 15.5, -4.0 ) );
     ASSERT_FALSE( llrpDualIsoColumnSteps( 32.0, 40.0 ) );
+    // The second pass's frames, in bands 60 wide. Half of the columns show both steps, a quarter only the even one and a quarter only the
+    // odd one: each step alone was in 45 of 60.
+    ASSERT_ANSWER( UNKNOWN, ask( []( int x, int y ) -> double
+    {
+        const int row = y & 3;
+        return row == 0 ? ( x % 4 != 3 ? 1600.0 : 400.0 ) : row == 1 ? ( x % 4 != 2 ? 1600.0 : 400.0 ) : 400.0;
+    }, 400, 400 ) );
+    // A quarter of the columns lit, the others at black in two rows and 8 below it in the other two: no light is no step.
+    ASSERT_ANSWER( UNKNOWN, ask( []( int x, int y )
+        { return x % 4 == 3 ? ( ( y & 3 ) < 2 ? 1600.0 : 400.0 ) : ( y & 3 ) < 2 ? 0.0 : -8.0; }, 400, 400 ) );
+    // `both` of 20 columns show both steps and the rest one of them in turn: 15 of 20 is the 0.75, for every phase.
+    for( const int phase : { 0, 1, 2, 3 } )
+        for( const int both : { 14, 15 } )
+        {
+            const llrpDualIsoPixelAnswer_t got = ask( [phase, both]( int x, int y ) -> double
+            {
+                const int row = ( y + phase ) & 3;
+                const int column = x % 20;
+                const bool shows = column < both || ( ( y & 1 ) == ( column & 1 ) );
+                return row < 2 && shows ? 1600.0 : 400.0;
+            }, 400, 400 );
+            if( ( got == LLRP_DISO_PIXELS_YES ) != ( both == 15 ) ) std::printf( "    phase %d both %d: %s\n", phase, both, name( got ) );
+            ASSERT_TRUE( got == ( both == 15 ? LLRP_DISO_PIXELS_YES : LLRP_DISO_PIXELS_UNKNOWN ) );
+        }
     // The columns must step the way the means do: `same` of 10 do, by 5600, and the others step back by 600. The bands are 150 wide.
     const auto mixed = []( int same ) -> Level
     {
@@ -1094,8 +1120,8 @@ TEST(DualIsoPixelDecision, WithTheRawLevelsValidationOffNoFrameIsRead)
     ASSERT_EQ( 0, clip.reads );
 }
 
-/* Off and then On over a find: Off makes the field Decided, On leaves it there, and the merged frame made the receipt "auto
- * corrected". The choice in it is still the user's. A clip with a Dual ISO header (DISO_VALID) opens as on master. */
+/* Kept on a found clip, and on a Force On clip that a merged frame made "auto corrected": the choice in it is the user's. A clip with a
+ * Dual ISO header (DISO_VALID) opens as on master. */
 TEST(DualIsoPixelDecision, OnlyAutoDetectEveryFrameIsTakenFromAReceipt)
 {
     for( int check = 0; check <= 2; ++check )
@@ -1106,11 +1132,32 @@ TEST(DualIsoPixelDecision, OnlyAutoDetectEveryFrameIsTakenFromAReceipt)
                     const bool kept = check == dualisopixels::Found || ( forced == DISO_FORCED && corrected == 1 );
                     ASSERT_EQ( kept && pattern == 5 ? 5 : 0, dualisopixels::savedPatternToStartWith( check, forced, corrected, pattern ) );
                 }
-    // the clicks one after the other, as literals: found, Off, On
-    const int off = dualisopixels::checkAfterUserChoice( dualisopixels::Found, DISO_OFF );
-    const int on = dualisopixels::checkAfterUserChoice( off, DISO_20BIT );
-    ASSERT_EQ( static_cast<int>( dualisopixels::Decided ), on );
-    ASSERT_EQ( 5, dualisopixels::savedPatternToStartWith( on, DISO_FORCED, 1, 5 ) );
+}
+
+/* The sliders end at 0, so a found clip that is saved before a merged frame moved them held EV 0 and black delta 0, and a rendered batch
+ * export refused it. The loop is every value that the controls can leave, at the ends and around them. */
+TEST(DualIsoPixelDecision, AFindSavedBeforeAMergedFrameKeepsTheAutomaticCalibration)
+{
+    FakeVideo video( 5 );
+    video.llrawproc.fix_raw = 1;
+    video.llrawproc.diso_validity = DISO_FORCED;
+    video.llrawproc.dual_iso = DISO_20BIT;
+    for( int check = 0; check <= 2; ++check )
+        for( const int ev : { -1200, -400, -100, 0, 1 } )
+            for( const int black : { -1, 0, 1, 100 } )
+            {
+                ReceiptSettings receipt;
+                receipt.setDualIsoPixelCheck( check );
+                receipt.setDualIsoEvCorrection( ev );
+                receipt.setDualIsoBlackDelta( black );
+                dualisopixels::keepAutomaticCalibration( &receipt );
+                const bool automatic = check == dualisopixels::Found && ev == 0;
+                ASSERT_EQ( automatic ? 1 : ev, receipt.dualIsoEvCorrection() );
+                ASSERT_EQ( automatic && black == 0 ? -1 : black, receipt.dualIsoBlackDelta() );
+                // what the rendered batch export asks: only the EV 0 of a clip that was not found is still refused, as on master
+                ASSERT_EQ( check == dualisopixels::Found || ev != 0, receiptPrepareForcedHqRender( &receipt, &video.video ) );
+            }
+    dualisopixels::keepAutomaticCalibration( nullptr );
 }
 
 /* The adversary's clip: 320 x 104, frame 0 flat and lit in the rows 20 to 51, the other four frames Dual ISO. Row 20 is border, so frame 0
@@ -1160,15 +1207,19 @@ TEST(DualIsoPixelDecision, ADefaultReceiptIsATemplate)
     dualisopixels::clearForDefaultReceipt( &chosen );
     ASSERT_EQ( 2, chosen.dualIso() );
     ASSERT_EQ( 0, chosen.dualIsoPixelCheck() );
+    // so does the user's Preview on a clip that was found
+    chosen.setDualIsoPixelCheck( 2 );
+    dualisopixels::clearForDefaultReceipt( &chosen );
+    ASSERT_EQ( 2, chosen.dualIso() );
+    ASSERT_EQ( 0, chosen.dualIsoPixelCheck() );
 }
 
 TEST(DualIsoPixelDecision, OnOverAFindKeepsTheFind)
 {
     // The GUI keeps mode 1 of a forced receipt without a merged frame only for Found. A click on On, or a paste of a found
-    // receipt, once made it Decided, and the next open switched Dual ISO off.
-    for( int check = 0; check <= 2; ++check )
-        for( int mode = 0; mode <= 2; ++mode )
-            ASSERT_EQ( check == 2 && mode == 1 ? 2 : 1, dualisopixels::checkAfterUserChoice( check, mode ) );
+    // receipt, once made it Decided, and the next open switched Dual ISO off. Off made it Decided until r11: after Off and On batch took
+    // the pattern of the shown frame for the user's and merged every frame with it. The mode itself says Off.
+    for( int check = 0; check <= 2; ++check ) ASSERT_EQ( check == 2 ? 2 : 1, dualisopixels::checkAfterUserChoice( check ) );
 
     ReceiptSettings receipt;
     FakeClip clip;
@@ -1178,14 +1229,14 @@ TEST(DualIsoPixelDecision, OnOverAFindKeepsTheFind)
     // copied and pasted: twice through the same rule
     ReceiptSettings pasted;
     pasted.setDualIso( receipt.dualIso() );
-    pasted.setDualIsoPixelCheck( dualisopixels::checkAfterUserChoice( receipt.dualIsoPixelCheck(), receipt.dualIso() ) );
-    pasted.setDualIsoPixelCheck( dualisopixels::checkAfterUserChoice( pasted.dualIsoPixelCheck(), pasted.dualIso() ) );
+    pasted.setDualIsoPixelCheck( dualisopixels::checkAfterUserChoice( receipt.dualIsoPixelCheck() ) );
+    pasted.setDualIsoPixelCheck( dualisopixels::checkAfterUserChoice( pasted.dualIsoPixelCheck() ) );
     ASSERT_EQ( 1, pasted.dualIso() );
     ASSERT_EQ( 2, pasted.dualIsoPixelCheck() );
-    // Off is the user's: it is Decided, and the clip is not asked again
+    // Off is the user's: the clip stays off and is not asked again, and the find is still known when it is switched on
     receipt.setDualIso( 0 );
-    receipt.setDualIsoPixelCheck( dualisopixels::checkAfterUserChoice( receipt.dualIsoPixelCheck(), 0 ) );
-    ASSERT_EQ( 1, receipt.dualIsoPixelCheck() );
+    receipt.setDualIsoPixelCheck( dualisopixels::checkAfterUserChoice( receipt.dualIsoPixelCheck() ) );
+    ASSERT_EQ( 2, receipt.dualIsoPixelCheck() );
     clip.reads = 0;
     ASSERT_FALSE( resolve( &receipt, video, clip ).asked );
     ASSERT_EQ( 0, clip.reads );
@@ -1392,7 +1443,7 @@ TEST(DualIsoPixelGuiWiring, AClickOnADualIsoButtonIsTheUsersDecision)
         "connect( button, &QAbstractButton::clicked, this, [this]() { markDualIsoDecidedByUser(); } );" ) ) );
     ASSERT_TRUE( memberBody( source, "void MainWindow::markDualIsoDecidedByUser()" ).contains(
         QStringLiteral( "ACTIVE_RECEIPT->setDualIsoPixelCheck( dualisopixels::checkAfterUserChoice( "
-                        "ACTIVE_RECEIPT->dualIsoPixelCheck(), toolButtonDualIsoCurrentIndex() ) );" ) ) );
+                        "ACTIVE_RECEIPT->dualIsoPixelCheck() ) );" ) ) );
 }
 
 TEST(DualIsoPixelGuiWiring, TheFieldFollowsTheReceipt)
@@ -1407,7 +1458,11 @@ TEST(DualIsoPixelGuiWiring, TheFieldFollowsTheReceipt)
         { "void MainWindow::resetSliders( void )", "sliders->setDualIsoPixelCheck( dualisopixels::Decided );" },
         { "void MainWindow::replaceReceipt(",
           "if( paste && cdui->checkBoxDualIso->isChecked() ) receiptTarget->setDualIsoPixelCheck( "
-          "dualisopixels::checkAfterUserChoice( receiptSource->dualIsoPixelCheck(), receiptSource->dualIso() ) );" },
+          "dualisopixels::checkAfterUserChoice( receiptSource->dualIsoPixelCheck() ) );" },
+        // Every save fills the receipt from the controls here. The shared capture itself must not do it: the private look compares its
+        // receipt with the sliders.
+        { "void MainWindow::setReceipt( ReceiptSettings *receipt )",
+          "captureReceiptControls( receipt ); dualisopixels::keepAutomaticCalibration( receipt );" },
         { "bool MainWindow::addClipToExportQueue(", "receipt->setDualIsoPixelCheck( GET_RECEIPT( row )->dualIsoPixelCheck() );" },
         { "void MainWindow::on_actionResetReceipt_triggered()",
           "ACTIVE_RECEIPT->setDualIsoPixelCheck( receipt->dualIsoPixelCheck() );" },
