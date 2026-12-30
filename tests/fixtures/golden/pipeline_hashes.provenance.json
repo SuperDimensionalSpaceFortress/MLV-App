@@ -61,7 +61,7 @@
   },
   "generator": {
     "executable": "pipeline_tests.exe",
-    "source_state_commit": "2c5483b0a13775b365ba4f6795df2acbab448ef7",
+    "source_state_commit": "3f6f7727d5f0982d9bbc4f2b92df275af54df188",
     "dependency_snapshot": {
       "complete": false,
       "scope": "listed_generator_sources_and_declared_fixture_receipt_inputs_only",
@@ -91,7 +91,7 @@
     "sources": [
       {
         "path": "tests/pipeline/test_main.cpp",
-        "sha256": "f0b91682c5a1b5a2f687ccb82816a2607e70df63005cf8c706d126b08202408c",
+        "sha256": "9b880d6441dec413bd851e4843e6be0c2056b60eb636685409c240b644c16038",
         "hash_mode": "lf_normalized_sha256"
       },
       {
