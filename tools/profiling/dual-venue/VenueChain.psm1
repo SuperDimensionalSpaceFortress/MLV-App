@@ -776,21 +776,29 @@ function Format-VenueLogText {
 }
 
 function Get-VenueClaimHolderKey {
-    # The holder a claim's text names, as one string to compare ordinally: the raw JSON of each -Field as the file spells it. Never the parsed values: ConvertFrom-Json makes one date of two spellings
-    # of an instant, and ConvertTo-Json warns about a deeply nested value and cuts it. It throws nothing and warns of nothing: a text JsonDocument reads no one object from is its own key, whole, its nonce included.
+    # The holder a claim's text names, as one string to compare ordinally: each -Field's value as JSON, read with the reader ConvertFrom-Json itself uses (Newtonsoft.Json) but with no text made a date.
+    # Not from the parsed claim: two spellings of an instant are one date there, and ConvertTo-Json warns about a deeply nested value and cuts it. It throws nothing and warns of nothing.
     param([AllowNull()][AllowEmptyString()][string]$Text, [Parameter(Mandatory)][string[]]$Field)
-    $doc = $null
     try {
-        $opt = [System.Text.Json.JsonDocumentOptions]::new()
-        $opt.MaxDepth = 4096; $opt.AllowTrailingCommas = $true; $opt.CommentHandling = [System.Text.Json.JsonCommentHandling]::Skip   # ConvertFrom-Json reads 1024 levels, trailing commas and comments
-        $doc = [System.Text.Json.JsonDocument]::Parse($Text, $opt)
-        $root = $doc.RootElement
-        while ($root.ValueKind -eq [System.Text.Json.JsonValueKind]::Array -and $root.GetArrayLength() -eq 1) { $root = $root[0] }   # ConvertFrom-Json takes a claim out of an array of one too
-        $raw = @{}   # names in any letter case, the last one of a name wins: as a caller reads them from the parsed claim
-        foreach ($p in $root.EnumerateObject()) { $raw[$p.Name] = $p.Value.GetRawText() }
-        return '[' + (@($Field | ForEach-Object { [string]$raw[$_] }) -join ',') + ']'
-    } catch { return $Text }
-    finally { if ($null -ne $doc) { $doc.Dispose() } }
+        $reader = [Newtonsoft.Json.JsonTextReader]::new([IO.StringReader]::new($Text))
+        $reader.DateParseHandling = [Newtonsoft.Json.DateParseHandling]::None
+        $reader.MaxDepth = 1024   # ConvertFrom-Json's own
+        $objects = [Collections.Generic.List[object]]::new()
+        $todo = [Collections.Generic.Queue[object]]::new()   # a caller reads a property of an array's elements too, so a claim inside an array is a claim
+        $todo.Enqueue([Newtonsoft.Json.Linq.JToken]::ReadFrom($reader, [Newtonsoft.Json.Linq.JsonLoadSettings]::new()))
+        while ($todo.Count) {
+            $token = $todo.Dequeue()
+            if ($token -is [Newtonsoft.Json.Linq.JObject]) { $objects.Add($token) }
+            elseif ($token -is [Newtonsoft.Json.Linq.JArray]) { foreach ($t in $token) { $todo.Enqueue($t) } }
+        }
+        $parts = foreach ($name in $Field) {
+            @(foreach ($o in $objects) {
+                $value = $o.GetValue($name, [StringComparison]::OrdinalIgnoreCase)
+                $(if ($null -eq $value) { '' } else { $value.ToString([Newtonsoft.Json.Formatting]::None) })
+            }) -join ','
+        }
+        return 'fields ' + ($parts -join ';')
+    } catch { return "text $Text" }   # no JSON: ConvertFrom-Json reads no claim from it either
 }
 
 function Format-VenueClaimStatus {

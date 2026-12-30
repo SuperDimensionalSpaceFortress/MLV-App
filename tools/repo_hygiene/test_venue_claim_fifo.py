@@ -541,8 +541,8 @@ $plain = Request-VenueClaim -Venue bachelor -RunDir 'run-L2' -ClaimDir $d
         # adversary cb2b6a62 A2: both spellings were parsed to one date before they were compared
         self.a_chain_logs_each_change(TWO_SPELLINGS)
 
-    def test_the_holder_key_is_equal_exactly_when_the_fields_are_spelled_alike(self) -> None:
-        # against an exact oracle, the raw JSON tokens each text was made of; under Stop for every warning and error
+    def test_the_holder_key_is_equal_exactly_when_the_fields_say_the_same(self) -> None:
+        # against an exact oracle, each field's value as Python reads it (no text is a date there); under Stop for every warning and error
         import itertools
         def deep(leaf: str) -> str:
             return '{"a":' * 300 + leaf + "}" * 300
@@ -554,20 +554,22 @@ $plain = Request-VenueClaim -Venue bachelor -RunDir 'run-L2' -ClaimDir $d
         for nonce, *fields in itertools.product(("n", "m"), pids, dirs, purposes, expiries):
             named = zip(("ownerPid", "runDir", "purpose", "expiresUtc"), fields)
             body = '{"schema":"s",' + "".join(f'"{name}":{raw},' for name, raw in named if raw is not None) + f'"nonce":"{nonce}"}}'
-            for text in (body + "\n", f"[{body}]", f"[ [{body}] ]\n"):   # adversary 8f1a2f9b A1: ConvertFrom-Json takes a claim out of an array of one, so such a claim is live, and its nonce counted
+            # adversary 8f1a2f9b A1, d58db3bd A1: PowerShell reads a live claim out of each of these forms too, and a new nonce in it is still no new holder
+            for text in (body + "\n", f"[{body}]", f"[null, [{body}] ]\n", "/* c */ " + body, body.replace('"nonce"', "'nonce'"), body.replace('"schema"', "schema")):
                 texts.append(text)
-                spelled.append(tuple(fields))
-        unread = ["", "{", "{'purpose':'p'}", "[]", '[{"purpose":"p"},{"purpose":"p"}]', '"x"']   # no one object that JsonDocument reads: the whole text is the key
+                spelled.append(tuple("absent" if raw is None else json.dumps(json.loads(raw)) for raw in fields))
+        unread = ["", "{", "no claim"]
+        no_fields = ['[9,"r","p","2026-12-30T15:00:00Z"]', "{}"]   # adversary d58db3bd A2: the first was the key of the claim that has these fields
         source = self.case / "texts.json"
-        source.write_text(json.dumps(texts + unread), encoding="utf-8")
+        source.write_text(json.dumps(texts + unread + no_fields), encoding="utf-8")
         got = self.ps("$WarningPreference = 'Stop'\n"
                       f"$v = Get-Content -LiteralPath '{source}' -Raw | ConvertFrom-Json\n"
                       "$f = @('ownerPid', 'runDir', 'purpose', 'expiresUtc')\n"
                       "[pscustomobject]@{ keys = @($v | ForEach-Object { Get-VenueClaimHolderKey -Text $_ -Field $f -WarningAction Stop -ErrorAction Stop }); none = (Get-VenueClaimHolderKey -Text $null -Field $f) } | ConvertTo-Json -Compress")
-        keys = got["keys"]
-        self.assertEqual((keys[len(texts):], got["none"]), (unread, ""))
-        pairs = set(zip(spelled, keys))
-        self.assertEqual((len(keys) - len(unread), len(pairs), len(set(keys[:len(texts)]))), (len(texts), len(set(spelled)), len(set(spelled))), "a key stands for two spellings, or a spelling has two keys")
+        keys, others = got["keys"][:len(texts)], got["keys"][len(texts):]
+        self.assertEqual((len(keys), len(others)), (len(texts), len(unread) + len(no_fields)))
+        self.assertEqual((len(set(zip(spelled, keys))), len(set(keys))), (len(set(spelled)), len(set(spelled))), "a key stands for two holders, or a holder has two keys")
+        self.assertEqual((len(set(others[:len(unread)])), got["none"], set(others) & set(keys)), (len(unread), others[0], set()))
 
     def test_a_gate_busy_under_claim_keeps_the_ticket_and_the_leg_still_runs(self) -> None:
         rd = self.case / "lane-K"
