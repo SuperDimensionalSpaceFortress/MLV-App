@@ -49,6 +49,7 @@ extern "C" {
 #include <future>
 #include <initializer_list>
 #include <memory>
+#include <new>
 #include <random>
 #include <string>
 #include <system_error>
@@ -2728,6 +2729,13 @@ void endTheHold(FakeRemoval &removal);
 FakeRemoval *s_scaleHold = nullptr;
 QString s_scaleOut;
 
+/* r11 (sol r10 1): the problem lines that cannot be made once the pool's start has failed. The logger's record sink stands for the
+ * failed allocation: it throws inside the same call that makes and writes the line, before the line reaches the log. */
+enum class LinesLost { None, StartLine, EveryLine };
+LinesLost s_scaleLinesLost = LinesLost::None;
+int s_scaleLostCount = 0;
+void loseTheLine(const QString &record);
+
 void scalePoolHook(mlvObject_t *mlvObject, int framesWritten)
 {
     if( framesWritten < 0 ) /* the encoder runs, the frame loop has not started */
@@ -2781,7 +2789,8 @@ struct ScalePoolRun
 /* One H.264 job of the two-frame fixture clip; width 0 is an unscaled export. The fixture's pixels are 3:1, so its export is
  * always stretched; the unscaled job reads a copy whose sensor block says square pixels (binning and skipping 1, 0, 1, 0).
  * hold: another program opens the partial right before the pool is made. */
-ScalePoolRun runWithScalePoolHook(int width, BeforeLoop beforeLoop, bool makeThrows, bool evidence = false, FakeRemoval *hold = nullptr)
+ScalePoolRun runWithScalePoolHook(int width, BeforeLoop beforeLoop, bool makeThrows, bool evidence = false, FakeRemoval *hold = nullptr,
+                                  LinesLost linesLost = LinesLost::None)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
@@ -2809,11 +2818,14 @@ ScalePoolRun runWithScalePoolHook(int width, BeforeLoop beforeLoop, bool makeThr
     s_scaleMakes = 0;
     s_scaleHold = hold;
     s_scaleOut = out;
+    s_scaleLinesLost = linesLost;
+    s_scaleLostCount = 0;
     ScalePoolRun run;
     {
         EvidenceModeScope evidenceMode(evidence);
         BatchCliScope scope(logPath);
         ExportLoopMutatorScope hook(&scalePoolHook);
+        if( linesLost != LinesLost::None ) BatchLogger::setProgressSink(nullptr, &loseTheLine); /* the scope takes it off */
         useRenderedH264(encoder);
         BatchContext::setReceiptPath(tinyReceipt());
         if( width > 0 )
@@ -2832,6 +2844,14 @@ ScalePoolRun runWithScalePoolHook(int width, BeforeLoop beforeLoop, bool makeThr
 }
 
 const QString kScalePoolError = QStringLiteral("[BATCH] ERROR: BatchRunner could not start the rendered-video scale pool. ");
+
+void loseTheLine(const QString &record)
+{
+    if( s_scaleMakes == 0 ) return; /* a line from before the failed start */
+    if( s_scaleLinesLost == LinesLost::StartLine && !record.startsWith(kScalePoolError) ) return;
+    ++s_scaleLostCount;
+    throw std::bad_alloc();
+}
 
 QString tinyClipName() { return QFileInfo(tinyClip()).completeBaseName(); }
 
@@ -2869,6 +2889,21 @@ TEST(BatchRunnerCli, ScalePoolStart_AFailedStartIsAFailedClipNotAnException)
     ASSERT_EQ(1, typed.size());
     ASSERT_TRUE(typed.first().startsWith(kScalePoolError + QStringLiteral("clip=") + tinyClipName() + QStringLiteral(" source=")));
     ASSERT_TRUE(typed.first().contains(QStringLiteral(" output=64x")));
+    ASSERT_EQ(1, linesStartingWith(run.log, QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video encode failed. clip=") + tinyClipName()
+                                            + QStringLiteral(" frames=0/2 write_failed=true ")).size());
+    ASSERT_EQ(1, linesStartingWith(run.log, QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")).size());
+    ASSERT_EQ(0, run.filesLeft);
+}
+
+/* r11 (sol r10 1): the handler made its line before it set the failure state, so a second failed allocation left the runner as an
+ * exception: no exit 4, the encoder not ended by the exit, the partial left. Only the line may be missing. */
+TEST(BatchRunnerCli, ScalePoolStart_AFailedStartWhoseLineCannotBeMadeIsStillAFailedClip)
+{
+    const ScalePoolRun run = runWithScalePoolHook(64, BeforeLoop::Nothing, true, false, nullptr, LinesLost::StartLine);
+    ASSERT_EQ(4, run.exitCode);
+    ASSERT_EQ(1, s_scaleMakes);
+    ASSERT_EQ(1, s_scaleLostCount);
+    ASSERT_EQ(0, linesStartingWith(run.log, kScalePoolError).size());
     ASSERT_EQ(1, linesStartingWith(run.log, QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video encode failed. clip=") + tinyClipName()
                                             + QStringLiteral(" frames=0/2 write_failed=true ")).size());
     ASSERT_EQ(1, linesStartingWith(run.log, QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")).size());
@@ -3701,6 +3736,28 @@ TEST(BatchRunnerCli, ScalePoolStart_AFailedStartNamesAPartialThatStaysHeld)
     removal.releaseAt = -1;
     ASSERT_EQ(1, failedScalePoolStartWith(removal).filesLeft); /* and named once, see there */
     ASSERT_EQ(2000, static_cast<int>(removal.now)); /* it tried up to the bound, and no longer */
+}
+
+/* r11 (sol r10 1, the same fault in the exit this card changed): not one problem line of the failed start can be made, neither its
+ * own, nor the kept-file warning, nor the exit's. The clip still ends with exit 4 and the partial is removed when it can be. */
+TEST(BatchRunnerCli, ScalePoolStart_AFailedStartWithNoLineAtAllIsStillAFailedClip)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    for( const bool held : { false, true } )
+    {
+        FakeRemoval removal;
+        removal.releaseAt = held ? -1 : 0;
+        ScalePoolRun run;
+        {
+            FakeRemovalScope clock(&removal);
+            run = runWithScalePoolHook(64, BeforeLoop::Nothing, true, false, &removal, LinesLost::EveryLine);
+        }
+        ASSERT_EQ(held, !removal.heldPath.isEmpty());
+        ASSERT_EQ(4, run.exitCode);
+        ASSERT_EQ(held ? 3 : 2, s_scaleLostCount); /* the start's, the warning when the file stays, the exit's */
+        ASSERT_EQ(1, linesStartingWith(run.log, QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")).size());
+        ASSERT_EQ(held ? 1 : 0, run.filesLeft);
+    }
 }
 
 /* TIMING_SWEEP of that exit, on both sides of the bound, with quick tries and with a slow one whose wait ends late. The third point
