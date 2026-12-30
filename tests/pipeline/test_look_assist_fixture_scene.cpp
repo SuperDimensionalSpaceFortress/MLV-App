@@ -933,6 +933,61 @@ TEST(LookAssistFixtureScene, MastersPassOfAFirstSolveStartsAtTheRecordedKelvinTo
     ASSERT_TRUE( grade.temperature() >= 2000 && grade.temperature() <= 10000 );
 }
 
+// The daylight pass gives up, and then master's pass skips (the raw width is taken away as it begins). The skip gives back what
+// the caller handed in: the receipt's balance and the live one, whether the camera's Kelvin is inside the range or not.
+TEST(LookAssistFixtureScene, ASkipInMastersPassGivesBackTheEntryBalance)
+{
+    const ScopedEnv switchOff( "MLVAPP_LOOK_ASSIST_REFINE_DAYLIGHT", "0" );
+    for( const int recorded : { 4300, 12000 } )
+    {
+        MlvPipelineFixture fixture;
+        QString error;
+        ASSERT_TRUE( fixture.openClipFile( repo_file_path( QString::fromLatin1( kTrackedFixtureClips[0].file ) ), &error ) );
+        ASSERT_TRUE( fixture.applyReceipt( &error ) );
+        mlvObject_t *video = fixture.video();
+        processingObject_t *processing = fixture.processing();
+        video->WBAL.wb_mode = 9;
+        video->WBAL.kelvin = static_cast<uint32_t>( recorded );
+        ASSERT_FALSE( ReceiptApplier::useManualDualIsoAnchor( video ) );
+        ReceiptSettings &grade = fixture.receipt();
+        grade.setLookAssistEnabled( true );
+        grade.setLookAssistBaselineValid( false );
+        grade.setTemperature( -1 );
+        grade.setTint( 42 );
+        processingSetWhiteBalance( processing, 5600, -3.0 );
+        const double kelvin = processing->kelvin, tint = processing->wb_tint;
+
+        QTemporaryDir dir;
+        const QString path = dir.filePath( QStringLiteral("solve.log") );
+        const auto logText = [&path]() {
+            QFile file( path );
+            return file.open( QIODevice::ReadOnly ) ? file.readAll() : QByteArray();
+        };
+        const auto rawWidth = video->RAWI.xRes;
+        // Asked at the start of each pass and between its steps; the log is written through, so it says which pass this is.
+        const std::function<bool()> takeTheWidthInMastersPass = [&]() {
+            if( video->RAWI.xRes != 0 && logText().contains( "LOOK_ASSIST daylight_fallback_state " ) ) video->RAWI.xRes = 0;
+            return false;
+        };
+        BatchLogger::init( path );
+        const bool applied = ReceiptApplier::applyHeadlessLookAssist( &grade, video, processing, 0, false, nullptr, QString(),
+                                                                      takeTheWidthInMastersPass );
+        BatchLogger::shutdown();
+        const bool taken = video->RAWI.xRes == 0;
+        video->RAWI.xRes = rawWidth;
+        std::fprintf( stderr, "AS-SHOT-PARITY masters skip: recorded=%d taken=%d receipt=%d/%d live=%.3f/%.9f\n", recorded, taken ? 1 : 0,
+                      grade.temperature(), grade.tint(), processing->kelvin, processing->wb_tint );
+        ASSERT_TRUE( taken );
+        ASSERT_FALSE( applied );
+        ASSERT_TRUE( logText().contains( "LOOK_ASSIST skipped: invalid raw size" ) );
+        ASSERT_EQ( -1, grade.temperature() );
+        ASSERT_EQ( 42, grade.tint() );
+        ASSERT_FALSE( grade.lookAssistBaselineValid() );
+        ASSERT_TRUE( processing->kelvin == kelvin );
+        ASSERT_TRUE( processing->wb_tint == tint );
+    }
+}
+
 TEST(LookAssistFixtureScene, FirstBatchSolveUsesTheSameBaselineAsTheViewer)
 {
     QString viewer, viewerMeter, viewerLine;
