@@ -15,8 +15,6 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
-#include <system_error>
-#include <thread>
 #include <utility>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -44,7 +42,7 @@ const GUID kIidDxgiDevice = {0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd
 constexpr UINT kNvidiaVendorId = 0x10DE;
 constexpr UINT kMaxAdapters = 32;
 
-// r15 (Grok G9 on 457da1a1): tests only, run between the read worker's start and its detach (a throw = a failed detach)
+// tests only, run on the starter right after the read worker was started (it is created detached: there is no detach any more)
 std::atomic<void (*)(void)> g_beforeDetachForTesting{nullptr};
 
 // PLAYBACK-BACKEND-SETTING-UI-1 r18 (adversary 383db220:A6 sibling): true once the read's shared deadline has come. No
@@ -181,20 +179,14 @@ BoundedDxgiRead runBoundedDxgiRead(int timeoutMs)
     // Detached and shared: a driver that never answers costs the wait, not the start.
     const std::shared_ptr<Read> read = std::make_shared<Read>();
     const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-    std::thread * worker = nullptr;
-    try
-    {
-        worker = new std::thread([read, deadline]() {
+    if (!startDetached([read, deadline]() {
             DxgiReadWorker dxgiWorker;
             dxgiWorker.run(read, deadline);
-        });
-    }
-    catch (const std::system_error &)
+        }))
     {
         return BoundedDxgiRead();   // no thread: unknown
     }
-    // r14 (adversary pass 25 A1 sibling on 471437e3): a detach that throws keeps the started read, never std::terminate
-    (void)detachOrKeep(worker, g_beforeDetachForTesting.load());
+    if (void (*hook)(void) = g_beforeDetachForTesting.load()) hook();
     // PLAYBACK-BACKEND-SETTING-UI-1 r16 (adversary pass 28 A1 sibling on 62bcf2f0): a steady poll, never a wait_until that
     // MinGW hands to the wall clock
     // r17 (adversary f117acbd:A1 sibling): the peek takes no lock, and a read with no answer by the deadline returns without

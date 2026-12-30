@@ -66,7 +66,7 @@ static int run_batch_sleeper()
     if (mode == "env_exit" || mode == "env_hold") {
         const QByteArray gpu = qgetenv("MLVAPP_GPU_EXPORT");
         const QByteArray trusted = qgetenv("MLVAPP_GPU_EXPORT_TRUSTED");
-        const QByteArray cvd = qgetenv("CUDA_VISIBLE_DEVICES");
+        const QByteArray cvd = QJsonDocument(QJsonArray{QString::fromLocal8Bit(qgetenv("CUDA_VISIBLE_DEVICES"))}).toJson(QJsonDocument::Compact).mid(2).chopped(2); /* escaped for JSON */
         std::cout << "{\"event\":\"test_env\",\"gpuExport\":\"" << gpu.toStdString()
                   << "\",\"gpuTrusted\":\"" << trusted.toStdString()
                   << "\",\"cudaVisible\":\"" << cvd.toStdString() << "\"}" << std::endl;
