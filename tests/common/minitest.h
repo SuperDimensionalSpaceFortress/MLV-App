@@ -203,13 +203,14 @@ inline void keep_in_registry(const ParsedTestFilter & filter)
 }
 
 // A list or an exclusion shrinks the registry; a single name or prefix does not, so that tests= stays the size of the program.
-// An empty value stands for a run without a filter; check_selection refuses one that the caller gave.
+// A filter that names nothing changes nothing here: an empty value stands for a run without a filter, and check_selection refuses
+// every such filter that the caller gave.
 inline void apply_filter(const std::string & value)
 {
-    if (value.empty()) {
+    const ParsedTestFilter filter = parse_test_filter(value);
+    if (filter.include.empty()) {
         return;
     }
-    const ParsedTestFilter filter = parse_test_filter(value);
     if (filter.exclude.empty() && filter.include.size() == 1) {
         set_filter(filter.include.front());
     } else {
