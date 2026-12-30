@@ -71,6 +71,16 @@ inline QList<Row> refused(const QString & known, const QString & other)
     // A4: a line break in the filter must not make a second line, here one that reads like a summary.
     rows << Row{ { filter + QStringLiteral("NoSuchSuite.A\n[SUMMARY] tests=1") }, kSelectedNoTest,
                  none + QStringLiteral("NoSuchSuite.A [SUMMARY] tests=1") };
+    // Adversary e962da8a A2, A3, A4: a filter that names nothing is refused also when a later one is good. The good one stands last, so
+    // that a runner that does not refuse runs one test and not the whole program.
+    for (const QString & bad_filter : QStringList{ QString(), QStringLiteral(":"), QStringLiteral("-"), QStringLiteral(":-NoSuchSuite.NoSuchTest"),
+                                                   QStringLiteral("NoSuchSuite.*"), QStringLiteral("NoSuchSuite.A:NoSuchSuite.B") }) {
+        rows << Row{ { filter + bad_filter, filter + known, expect + QStringLiteral("=1") }, kSelectedNoTest, none + bad_filter };
+    }
+    rows << Row{ { QStringLiteral("--gtest_filter"), QString(), filter + known }, kSelectedNoTest, none };
+    // Adversary 17daabaf A2: the Qt application removes its own options from argv, and then 1 stood behind --expect-selected.
+    const QString of_qt = QStringLiteral("-qmljsdebugger=port:3768");
+    rows << Row{ { expect, of_qt, QStringLiteral("1"), filter + known }, kSelectedAnotherNumber, bad + of_qt };
     return rows;
 }
 
