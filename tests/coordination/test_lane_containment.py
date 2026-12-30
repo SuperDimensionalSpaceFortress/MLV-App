@@ -5483,29 +5483,14 @@ def test_version_check_takes_only_an_answer_that_names_one_version(tmp_path, rea
 
 
 def _named_versions(text):
-    # Every version that stands behind the word codex-cli on the same line of an error text, read piece by piece.
-    found = []; start = lambda items, keep=bool: items[:next((i for i, x in enumerate(items) if not keep(x)), len(items))]
-    for line in re.split(r"[\r\n]", text):
-        at = line.lower().find("codex-cli")
-        while at >= 0:
-            rest = line[at + 9:]; word = rest.lstrip(); word = word[1:] if word[:1] in ("v", "V") else word
-            parts = start(start(word, lambda c: c in "0123456789.").split("."))
-            # A word of its own: not the end of a longer name. A colour code before it is no name.
-            before = line[:at]; colour = before.rpartition("\x1b[")[2] if "\x1b[" in before else ""
-            alone = not before or not (before[-1].isascii() and before[-1].isalnum() or before[-1] in "_-") or colour[-1:] == "m" and set(colour[:-1]) <= set("0123456789;")
-            if alone and rest[:1].isspace() and len(parts) >= 3:
-                version = ".".join(parts); tail = word[len(version):]
-                if tail[:1] == "-":
-                    more = start(tail[1:], lambda c: c == "." or c.isascii() and c.isalnum())
-                    if more: version += "-" + more
-                found.append(version)
-            at = line.lower().find("codex-cli", at + 9)
-    return found
+    # A line of the error text names a version when it would be an answer by itself. Of a long text only the whole lines in the first 65536 characters count.
+    if len(text) > 65536: text = text[:max(text.rfind("\n", 0, 65536), text.rfind("\r", 0, 65536)) + 1]
+    return [v for v in map(_version_answer, re.split(r"[\r\n]", text)) if v]
 
 
 def _two_stream_answer(out, err):
     # -> (the version that counts or "", what the reason says about the two texts). `out` names one version by the rule above.
-    version = _version_answer(out); named = _named_versions(err[:65536]); assert version
+    version = _version_answer(out); named = _named_versions(err); assert version
     if not named or named == [version]: return version, ""
     other = named[0] if named[0] != version else named[1]
     return "", "gave an ambiguous answer (exit code 0): %s in its output and %s in its error text" % (version, "more than once" if other == version else other)
@@ -5529,11 +5514,14 @@ ASKED = {"lane": "; a codex --version probe ", "workstation": "codex.cmd --versi
 def test_version_check_refuses_two_streams_that_name_two_versions(tmp_path, reader):
     # r35 (sol 1): exit code 0, codex-cli 0.168.0 on stdout and codex-cli 0.160.1 on stderr. Both readers took 0.168.0.
     new, old = "codex-cli 0.168.0\n", "codex-cli 0.160.1\n"
-    refused = [(new, old), (old, new), (new, "x" * 5000 + "\n" + old), (new, new + old), (new, new + new), (new, "npm warn " + old), (new, "codex-cli v0.160.1"), (new, "codex-cli 0.168.0-alpha.3\n"),
-               ("codex-cli 1.0.0-alpha\n", "codex-cli 1.0.0-alpha..2\n"), (new, "\x1b[33mcodex-cli 0.160.1\x1b[0m\n"), (new, "@openai/codex-cli 0.160.1\n")]
-    taken = [("codex-cli 1.0.0\n", "component libcodex-cli 2.0.0\n"), ("codex-cli 1.0.0-alpha\n", "codex-cli 1.0.0-alpha\n"), (new, ""), (new, "npm warn config\n"), (old, "npm warn config\n"), (new, new), (old, old), (new, "x" * 5000), (new, "x" * 5000 + "\n" + new), (new, "node 22.1.0\n"), (new, "codex-cli unknown\n")]
+    refused = [(new, old), (old, new), (new, "x" * 5000 + "\n" + old), (new, new + old), (new, new + new), (new, "npm warn config\r\n" + old), (new, "codex-cli 0.168.0-alpha.3\n"),
+               ("codex-cli 1.0.0-alpha\n", "codex-cli 1.0.0-alpha..2\n"), (new, old + "x" * 70000), (new, "x" * 65517 + "\n" + old + "x")]
+    # A warning that talks about a version is no answer: a lane must not lose its pin for "an update is available".
+    taken = [(new, "npm warn codex-cli 0.160.1 is old\n"), (new, "codex-cli 0.169.0 is available\n"), (new, "codex-cli 0.160.1.4\n"), (new, "codex-cli v0.160.1\n"),
+             ("codex-cli 0.168.10\n", "x" * 65518 + "\ncodex-cli 0.168.10"), (new, "x" * 65519 + "\n" + old), (new, "x" * 70000 + "\n" + old),
+             ("codex-cli 1.0.0\n", "component libcodex-cli 2.0.0\n"), ("codex-cli 1.0.0-alpha\n", "codex-cli 1.0.0-alpha\n"), (new, ""), (new, "npm warn config\n"), (old, "npm warn config\n"), (new, new), (old, old), (new, "x" * 5000), (new, "x" * 5000 + "\n" + new), (new, "node 22.1.0\n"), (new, "codex-cli unknown\n")]
     lines = ["codex-cli 0.168.0"] * 4 + ["codex-cli 0.160.1", "codex-cli 0.168.0-alpha.3", "codex-cli 0.168.0-alpha.3.", "codex-cli 0.168.0.1", "CODEX-CLI 0.160.1", "Codex-Cli v0.168.0", "npm warn codex-cli 0.160.1 is old",
-                                         "npm warn codex-cli 0.168.0, see codex-cli.", "codex-cli 0.168.0 and codex-cli 0.168.1", "codex-cli  \t0.168.0)", "codex-cli unknown", "codex-cli", "codex-cli0.160.1", "codex-cli 0.160", "libcodex-cli 0.160.1", "my-codex-cli 0.160.1", "(codex-cli 0.168.0-alpha..3)", "\x1b[1;31mcodex-cli 0.168.0", "[mcodex-cli 0.160.1"]
+                                         "npm warn codex-cli 0.168.0, see codex-cli.", "codex-cli 0.168.0 and codex-cli 0.168.1", "codex-cli  \t0.168.0)", "codex-cli unknown", "codex-cli", "codex-cli0.160.1", "codex-cli 0.160", "libcodex-cli 0.160.1", " codex-cli 0.160.1", "codex-cli 0.168.0-alpha..3", "\x1b[1;31mcodex-cli 0.168.0", "codex-cli 0.168.0 \t"]
     lines += ["node 22.1.0", "0.160.1", "", "", "warning: config", "warning: config", "warning: config"]
     rng = random.Random(35)
     made = [(rng.choice([new, old, "codex-cli 0.168.0-alpha.3\r\n", "note\r\ncodex-cli  0.168.0 \r\n"]),
@@ -5543,7 +5531,9 @@ def test_version_check_refuses_two_streams_that_name_two_versions(tmp_path, read
     assert not any(v for v, _ in wants[:len(refused)]) and all(v for v, _ in wants[len(refused):len(refused) + len(taken)])
     assert 300 < sum(bool(v) for v, _ in wants) < 1200, sum(bool(v) for v, _ in wants)
     for pair, (version, why), got in zip(pairs, wants, _run_fake_time(tmp_path, _two_stream_driver(reader, ""), [[30, *p] for p in pairs])):
-        assert got == [version, ASKED[reader] + why if why else "", 0], (pair, version, why, got)
+        cut = (ASKED[reader] + "named %s, but its error text was searched only up to character 65536" % version if reader == "lane"
+               else " [its error text was searched only up to character 65536]") if version and len(pair[1]) > 65536 else ""
+        assert got == [version, ASKED[reader] + why if why else cut, 0], (pair, version, why, got)
 
 
 @pytest.mark.parametrize("reader", ["lane", "workstation"])
@@ -6136,6 +6126,7 @@ RESOLVER_SAYS = {"normal": (RESOLVER_GOOD, "", 0), "no-spaces": (RESOLVER_GOOD.r
                  "odd-slug": (RESOLVER_GOOD.replace("gpt-6.2-", "gpt-6..2-"), "", 0), "repeated-key": (RESOLVER_GOOD.replace('"ok": true', '"ok": false, "ok": true'), "", 0),
                  "odd-stamp": (RESOLVER_GOOD.replace("28Z", "28+00:60"), "", 0), "in-a-list": ("[" + RESOLVER_GOOD + "]", "", 0), "text-before": ("note\n" + RESOLVER_GOOD, "", 0),
                  "not-json": ('"resolvedModel": "gpt-6.2-TIER"', "", 0), "nothing": ("", "", 0), "exit-1": (RESOLVER_GOOD, "", 1), "error-text": (RESOLVER_GOOD, "warning", 0),
+                 "vertical-tab": (RESOLVER_GOOD, "\x0b\n", 0),  # r35
                  "typed-failure": ('{"ok": false, "tier": "TIER", "error": "no-tier-match:TIER"}', "", 1),
                  "ok-and-error": (OK_AND_ERROR.replace('"sol"', '"TIER"').replace("-sol", "-TIER"), "", 0)}
 
@@ -6266,12 +6257,13 @@ def test_workstation_packages_and_the_named_pin_line_read_the_installed_version(
 
 
 @pytest.mark.parametrize("case,reason", [("exit-1-with-error-text", "gave no usable answer (exit code 1) Error: spawn codex.exe EACCES"), ("exit-0-without-a-version", "gave no usable answer (exit code 0) hello"),
-                                         ("check-throws", "could not be started or read: Access is denied"), ("not-there", None)])
+                                         ("check-throws", "could not be started or read: Access is denied"), ("a-folder", "could not be started or read: "), ("not-there", None)])
 def test_workstation_packages_installs_only_where_no_codex_is(tmp_path, case, reason):
     # r27 (sol 4): the wrapper started, its native program did not, and Packages went on to npm.
     text = {"exit-1-with-error-text": "@echo off\r\necho Error: spawn codex.exe EACCES 1>&2\r\nexit /b 1\r\n", "exit-0-without-a-version": "@echo hello\r\n", "check-throws": "@echo codex-cli 2.0.0\r\n"}.get(case)
     exe = tmp_path / "codex-pin" / "2.0.0" / "node_modules" / ".bin" / "codex.cmd"; exe.parent.mkdir(parents=True)
     if text: exe.write_text(text, encoding="ascii")
+    if case == "a-folder": exe.mkdir()  # r35
     denied = "function Test-Path { throw [UnauthorizedAccessException]::new('Access is denied') }\n" if case == "check-throws" else ""
     driver = tmp_path / "driver.ps1"; driver.write_text("$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest\n" + denied + _packages_pin_lines(), encoding="utf-8")
     r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(driver), str(tmp_path)], text=True, capture_output=True, timeout=60)
