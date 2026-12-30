@@ -768,6 +768,13 @@ function Get-VenueClaimStatus {
     [pscustomobject]@{ venue = $Venue; claim = (Get-VenueClaim -Venue $Venue -ClaimDir $ClaimDir -NowUtc $now); tickets = (Get-VenueTickets -Venue $Venue -ClaimDir $ClaimDir -NowUtc $now); nowUtc = $now.ToString('o') }
 }
 
+function Format-VenueLogText {
+    # A claim's or a ticket's own text (run dir, purpose, expiry, pid) as words of ONE line: it is another process's, unchecked, so every control character and line or paragraph
+    # separator in it is written as \uXXXX. A line break there would end the record and let the rest read as lines of the runner's own.
+    param([AllowNull()]$Value)
+    [regex]::Replace("$Value", '[\x00-\x1F\x7F-\x9F\u2028\u2029]', { param($m) '\u{0:x4}' -f [int]$m.Value[0] })
+}
+
 function Format-VenueClaimStatus {
     # One CLAIM_STATUS line, one TICKET_QUEUE line, then one TICKET / TICKET_STALE line per ticket with its owner run dir, pid and age.
     param([Parameter(Mandatory)]$Status)
@@ -776,14 +783,14 @@ function Format-VenueClaimStatus {
     if ($c.claim) {
         $claimed = ConvertTo-VenueUtc $c.claim.claimedUtc
         $age = $(if ($null -ne $claimed) { [int][Math]::Max(0.0, ((ConvertTo-VenueUtc $Status.nowUtc) - $claimed).TotalSeconds) } else { 'UNKNOWN' })
-        $held = " holderPid=$($c.claim.ownerPid) runDir=$($c.claim.runDir) purpose=$($c.claim.purpose) ageSec=$age expiresUtc=$((ConvertTo-VenueUtc $c.claim.expiresUtc).ToString('o'))"
+        $held = " holderPid=$(Format-VenueLogText $c.claim.ownerPid) runDir=$(Format-VenueLogText $c.claim.runDir) purpose=$(Format-VenueLogText $c.claim.purpose) ageSec=$age expiresUtc=$((ConvertTo-VenueUtc $c.claim.expiresUtc).ToString('o'))"
     }
     "CLAIM_STATUS venue=$($Status.venue) state=$($c.state)$(if ($c.reason) { " reason=$($c.reason)" })$held"
     $live = @($Status.tickets | Where-Object { $_.state -cne 'STALE' })
     "TICKET_QUEUE venue=$($Status.venue) live=$($live.Count) stale=$(@($Status.tickets).Count - $live.Count)"
     foreach ($r in $Status.tickets) {
         $t = $r.ticket
-        $who = $(if ($t) { "pid=$($t.ownerPid) runDir=$($t.runDir) purpose=$($t.purpose) ageSec=$($r.ageSec) heartbeatAgeSec=$($r.heartbeatAgeSec) phase=$($t.phase) staleAfterSec=$($t.staleAfterSec)" } else { "state=$($r.state) (unparsed)" })
+        $who = $(if ($t) { "pid=$(Format-VenueLogText $t.ownerPid) runDir=$(Format-VenueLogText $t.runDir) purpose=$(Format-VenueLogText $t.purpose) ageSec=$($r.ageSec) heartbeatAgeSec=$($r.heartbeatAgeSec) phase=$(Format-VenueLogText $t.phase) staleAfterSec=$(Format-VenueLogText $t.staleAfterSec)" } else { "state=$($r.state) (unparsed)" })
         if ($r.state -ceq 'STALE') { "TICKET_STALE reason=$($r.reason) $who name=$($r.name)" } else { "TICKET position=$($r.position) $who name=$($r.name)" }
     }
 }
@@ -792,7 +799,7 @@ function Format-VenueTicketQueue {
     # The line on one short string for a log line: "#1 pid=.. age=..s run=..; #2 ...".
     param([AllowEmptyCollection()][object[]]$Queue = @())
     if (@($Queue).Count -eq 0) { return 'empty' }
-    (@($Queue | ForEach-Object { "#$($_.position) pid=$($_.ticket.ownerPid) age=$($_.ageSec)s run=$($_.ticket.runDir)" })) -join '; '
+    (@($Queue | ForEach-Object { "#$($_.position) pid=$(Format-VenueLogText $_.ticket.ownerPid) age=$($_.ageSec)s run=$(Format-VenueLogText $_.ticket.runDir)" })) -join '; '
 }
 
 function Release-VenueClaim {
@@ -929,7 +936,7 @@ function Get-VenueSupplementaryIdle {
     $s = Get-VenueClaimStatus -Venue $Venue -ClaimDir $ClaimDir
     $live = @($s.tickets | Where-Object { $_.state -cne 'STALE' })
     $held = ($s.claim.state -cin @('LIVE', 'BUSY')) -and -not ($OwnNonce -and $s.claim.claim -and [string]$s.claim.claim.nonce -ceq $OwnNonce)
-    $holder = $(if ($s.claim.claim) { "pid=$($s.claim.claim.ownerPid) runDir=$($s.claim.claim.runDir)" } else { "claimState=$($s.claim.state)" })
+    $holder = $(if ($s.claim.claim) { "pid=$(Format-VenueLogText $s.claim.claim.ownerPid) runDir=$(Format-VenueLogText $s.claim.claim.runDir)" } else { "claimState=$($s.claim.state)" })
     [pscustomobject]@{ idle = (-not $held -and $live.Count -eq 0); claimState = [string]$s.claim.state; liveTickets = $live.Count; holder = $holder }
 }
 
@@ -3005,7 +3012,7 @@ function Get-VenueDriverScriptMissing {
 }
 
 Export-ModuleMember -Function New-VenueCapsProbeId, Get-VenueDriverScriptMissing, Get-VenueMainRoot, Get-VenueClaimPath, Get-VenueClaim, Get-VenueClaimStaleReason, Request-VenueClaim, Release-VenueClaim,
-    Get-VenueTicketDir, New-VenueTicket, Get-VenueTickets, Get-VenueTicketStaleReason, Get-VenueTicketProbeStaleSec, Update-VenueTicket, Remove-VenueTicket, Get-VenueClaimStatus, Format-VenueClaimStatus, Format-VenueTicketQueue,
+    Get-VenueTicketDir, New-VenueTicket, Get-VenueTickets, Get-VenueTicketStaleReason, Get-VenueTicketProbeStaleSec, Update-VenueTicket, Remove-VenueTicket, Get-VenueClaimStatus, Format-VenueClaimStatus, Format-VenueTicketQueue, Format-VenueLogText,
     ConvertFrom-VenueGateLog, Get-VenueQuietRateTable, Format-VenueQuietRateTable, Select-VenueQuietWindow,
     Get-VenueSupplementarySpecSkip, Get-VenueSupplementaryIdle, Get-VenueStagedBuildManifest, Get-VenueStagedArtifactNames, Get-VenueRemoteJobIds, Get-VenueRemoteJobState, Invoke-VenueBoundedProcess, Complete-VenueProcess,
     Get-VenueJobResult, Request-VenueJobCancel, Read-VenueLeaseBatchReceipt, Get-VenueInterleavedLegPlan, Get-VenueLegPreLoadSample, Get-VenueLegPreLoadMean, Test-VenueLegTerminalSampleCountable, ConvertFrom-VenueSmokeHostLoad, ConvertFrom-VenueSmokeResultText, Find-VenueJsonDuplicateMember, Get-VenuePlannedLegType, Get-VenueLegHostLoad, Limit-VenueHostLoadToDeadline, Test-VenueReceiptIsExportLeg,Get-VenueReferenceHostLoadRefusal, Get-VenueReferenceArmVerdict, Get-VenueLeaseLedgerPath, Read-VenueLeaseLedger, Add-VenueLeaseLedger, Get-VenueLeaseBudgetWait, Get-VenueRunStartCap, Get-VenueLegPlaySeconds, Get-VenuePlanPlaySeconds, ConvertTo-VenueStartCapTime,Get-VenueLeaseCaps, Resolve-VenueLeaseCaps,

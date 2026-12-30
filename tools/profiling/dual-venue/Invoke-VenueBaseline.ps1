@@ -340,7 +340,7 @@ Out-Line "BASELINE_BOUND maxTotalSec=$MaxTotalSec killGraceSec=$KillGraceSec pro
 $status = Get-VenueClaimStatus -Venue $Venue -ClaimDir $ClaimDir
 $liveTickets = @($status.tickets | Where-Object { $_.state -cne 'STALE' })
 if ($status.claim.state -cin @('LIVE', 'BUSY') -or $liveTickets.Count -gt 0) {
-    $holder = $(if ($status.claim.claim) { "pid=$($status.claim.claim.ownerPid) runDir=$($status.claim.claim.runDir)" } else { "claimState=$($status.claim.state)" })
+    $holder = $(if ($status.claim.claim) { "pid=$(Format-VenueLogText $status.claim.claim.ownerPid) runDir=$(Format-VenueLogText $status.claim.claim.runDir)" } else { "claimState=$($status.claim.state)" })
     Stop-Baseline 'AGENT_BUSY' "the $Venue agent is in use ($holder liveTickets=$($liveTickets.Count)); a baseline never queues behind another chain"
 }
 

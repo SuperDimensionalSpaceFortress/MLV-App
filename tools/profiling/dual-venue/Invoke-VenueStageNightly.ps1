@@ -549,7 +549,7 @@ function Assert-VenueFree([string]$Before) {
     $status = Get-VenueClaimStatus -Venue $Venue -ClaimDir $ClaimDir
     $liveTickets = @($status.tickets | Where-Object { $_.state -cne 'STALE' })
     if ($status.claim.state -cin @('LIVE', 'BUSY') -or $liveTickets.Count -gt 0) {
-        $holder = $(if ($status.claim.claim) { "pid=$($status.claim.claim.ownerPid) runDir=$($status.claim.claim.runDir)" } else { "claimState=$($status.claim.state)" })
+        $holder = $(if ($status.claim.claim) { "pid=$(Format-VenueLogText $status.claim.claim.ownerPid) runDir=$(Format-VenueLogText $status.claim.claim.runDir)" } else { "claimState=$($status.claim.state)" })
         Stop-Nightly 'AGENT_BUSY' "the $Venue agent is in use ($holder liveTickets=$($liveTickets.Count)) $Before; this driver never builds or submits over another lane's chain"
     }
 }
