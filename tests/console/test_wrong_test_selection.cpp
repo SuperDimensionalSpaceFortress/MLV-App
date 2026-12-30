@@ -10,7 +10,7 @@
 // back (PlaybackSettingsSnapshot in test_main.cpp).
 TEST(WrongTestSelection, EndsTheRunWithItsOwnCode)
 {
-    if (qEnvironmentVariableIsSet(selection_rows::kChildVariable)) SKIP_TEST("this run was started by this test");
+    if (selection_rows::this_is_a_child()) SKIP_TEST("this run was started by this test");
     ASSERT_EQ(0, selection_rows::count_wrong(selection_rows::refused(
         QStringLiteral("PlaybackRgb16ToRgb8.AHelperModeIsOnlyTheFirstArgument"),
         QStringLiteral("PlaybackRgb16ToRgb8.TheHelperModeIsReadBeforeQtEditsTheArguments"))));
@@ -26,6 +26,11 @@ TEST(WrongTestSelection, IsRefusedBeforeThePlaybackSettingsSnapshot)
     const auto leave = source.indexOf(QStringLiteral("return selection_exit;"), check);
     const auto snapshot = source.indexOf(QStringLiteral("PlaybackSettingsSnapshot playback_settings_snapshot;"));
     ASSERT_TRUE(check > 0 && check < leave && leave < snapshot);
+    // Nor any other object of that class, one without a name included (adversary 9d8d9422 A6).
+    const auto start = source.indexOf(QStringLiteral("int main("));
+    ASSERT_TRUE(start > 0 && start < check);
+    const QString before = source.mid(start, leave - start).remove(QStringLiteral("PlaybackSettingsSnapshot::constructed()"));
+    ASSERT_FALSE(before.contains(QStringLiteral("PlaybackSettingsSnapshot")));
 }
 
 // The matcher both programs use.
@@ -42,6 +47,8 @@ TEST(WrongTestSelection, AFilterIsAListWithExclusions)
     ASSERT_TRUE(selects("A.*-A.Two", "A", "One"));
     ASSERT_TRUE(selects("-A.Two", "B", "Two"));
     ASSERT_FALSE(selects("A.One,B.Two", "A", "One") || selects("A.One,B.Two", "B", "Two"));
+    ASSERT_TRUE(selects("A.One:", "A", "One") && selects(":A.One", "A", "One"));
+    ASSERT_FALSE(selects("A.One:", "A", "Two") || selects(":", "A", "One"));
 }
 
 TEST(WrongTestSelection, AnExpectedNumberIsAWholeNumberAboveZero)
