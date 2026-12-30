@@ -68,6 +68,8 @@ int llrpSetDngExportForCurrentThread(int enabled);
  * `video`, live or isolated: the levels its frame is at, which a display render syncs the processing object to. Returns
  * 0 when no run completed for `video` since the last reset on this thread (e.g. the frame came from a cache). */
 void llrpResetLastOutputLevelsForCurrentThread(void);
+/* Actual subtraction on this thread's latest decode. Reset together with output levels. */
+int llrpDarkFrameAppliedForCurrentThread(const mlvObject_t * video);
 int llrpLastOutputLevelsForCurrentThread(const mlvObject_t * video, int * bit_depth, int * black_level, int * white_level);
 void llrpSetGpuPlaybackReconAllowedForCurrentThread(int enabled);
 void llrpSetGpuPlaybackReconTexturePresentPreferredForCurrentThread(int enabled);

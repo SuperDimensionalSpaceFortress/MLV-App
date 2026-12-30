@@ -1426,7 +1426,8 @@ TEST(LookLabelWiring, A1r18bEveryOutcomeChangeIsFollowedByARelabel)
         }
     }
     printf("[A1r18bW] sites=%d\n", sites);
-    ASSERT_EQ(13, sites);
+    // 12, a manual Dual ISO trim, and a click on Dynamic that makes the grade again: the last two through the switch handler.
+    ASSERT_EQ(14, sites);
 
     // A manual Dual ISO trim discards the old outcome before re-entering the
     // same baseline restore and relabel path used by a flavor change.
