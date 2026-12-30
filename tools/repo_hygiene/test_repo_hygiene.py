@@ -786,13 +786,16 @@ class PortableToolScriptTests(unittest.TestCase):
 
     def test_python_and_pip_settings_of_the_machine_stop_at_this_step(self) -> None:
         archive = self.make_archive(pip=True)
-        for name, value in (("PIP_USER", "1"), ("PYTHONIOENCODING", "utf-16-le"), ("PYTHONHOME", sys.base_prefix), ("PIP_CONFIG_FILE", "machine.ini")):
+        for name, value in (("PIP_USER", "1"), ("PYTHONIOENCODING", "utf-16-le"), ("PYTHONHOME", sys.base_prefix), ("PIP_CONFIG_FILE", "machine.ini"), ("__PYVENV_LAUNCHER__", "C:\\absent\\Scripts\\python.exe")):
             with self.subTest(variable=name):
                 (self.root / "env").unlink(missing_ok=True)
                 done = self.run_script(archive, **{name: value})
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                 # Later steps get it empty, which Python and pip read as not set.
                 self.assertEqual((self.root / "env").read_text(encoding="utf-8"), f"{name}=\nPYTHONNOUSERSITE=1\nPIP_CONFIG_FILE=nul\n")
+        python = str(Path((self.root / "path").read_text(encoding="utf-8").splitlines()[-1]) / "python.exe")
+        ran = subprocess.run([python, "-c", "import sys; print(sys.executable)"], env={**os.environ, "__PYVENV_LAUNCHER__": ""}, capture_output=True, text=True, timeout=60)
+        self.assertEqual(ran.stdout.strip(), python, ran.stderr)
 
     def test_the_tool_is_published_whole_or_not_at_all(self) -> None:
         import msvcrt
@@ -910,7 +913,7 @@ class PortableToolScriptTests(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         script = self.tools / "install-portable-tool.ps1"
         text = script.read_text(encoding="utf-8")
-        for old, new in (("'=https,file'", "'=http,file'"), ("--max-time 180", "--max-time 2"), ("in 5, 15, 0)", "in 1, 1, 0)")):
+        for old, new in (("'=https,file'", "'=http,file'"), ("[Math]::Min(180,", "[Math]::Min(2,"), ("in 5, 15, 0)", "in 1, 1, 0)")):
             text = text.replace(old, new)
         script.write_text(text, encoding="utf-8")
         archive = self.root / "archive.zip"
@@ -929,12 +932,14 @@ class PortableToolScriptTests(unittest.TestCase):
                 self.assertLess(took, 20)
 
     def test_the_download_ends_inside_its_total_limit(self) -> None:
-        """Every timing input of the download, on a clock that nobody waits for: curl and Start-Sleep are stand-ins."""
-        durations = sorted({*range(0, 401, 20), 1, 179, 181, 3600})
-        retry_after = (0, 1, 60, 600, 3600)
+        """Every timing input of the download, on a clock that nobody waits for: curl, Start-Sleep and Get-Uptime are stand-ins."""
+        durations = sorted({*range(0, 401, 40), 1, 179, 180, 181, 3600})
+        retry_after = (0, 60, 3600)
+        # How much longer than asked a wait lasts on a busy machine.
+        late = (0, 10, 30, 45, 200, 400, 600)
         driver = self.root / "sweep.ps1"
         driver.write_text(textwrap.dedent(r"""
-            param($Script, $Durations, $RetryAfter)
+            param($Script, $Durations, $RetryAfter, $Late)
             # One call of curl as its manual has it: --max-time cuts one attempt, and a wait between two attempts of
             # --retry is at least the Retry-After of the server.
             function Use-StandIn {
@@ -942,48 +947,60 @@ class PortableToolScriptTests(unittest.TestCase):
                 for ($i = 0; $i -lt $args.Count; $i++) {
                     switch -CaseSensitive ($args[$i]) { '--max-time' { $most = $args[$i + 1] } '--retry' { $retries = $args[$i + 1] } '--output' { $file = $args[$i + 1] } }
                 }
+                if ($most -le 0) { $most = [double]::PositiveInfinity }
                 for ($try = 0; $true; $try++) {
                     $global:clock += [Math]::Min($duration, $most)
+                    $global:ended = $global:clock
                     $global:calls++
                     if ($duration -le $most -and $global:calls -gt $failures) { [IO.File]::WriteAllText($file, 'x'); $global:LASTEXITCODE = 0; return }
                     if ($try -ge $retries) { $global:LASTEXITCODE = 22; return }
                     $global:clock += [Math]::Max([Math]::Pow(2, $try), $after)
                 }
             }
-            function Start-Sleep { param([double]$Seconds) $global:clock += $Seconds }
+            function Start-Sleep { param([double]$Seconds) if ($Seconds) { $global:clock += $Seconds + $delay } }
+            function Get-Uptime { [timespan]::FromSeconds(1000 + $global:clock) }
             Set-Alias -Name "$env:SystemRoot\System32\curl.exe" -Value Use-StandIn
-            foreach ($duration in [double[]]($Durations -split ',')) { foreach ($after in [double[]]($RetryAfter -split ',')) { foreach ($failures in 0..4) {
+            foreach ($duration in [double[]]($Durations -split ',')) { foreach ($after in [double[]]($RetryAfter -split ',')) { foreach ($failures in 0..3) { foreach ($delay in [double[]]($Late -split ',')) {
                 $global:clock = 0; $global:calls = 0
                 try { & $Script -Tool mingw; $end = 'none' } catch { $end = "$_".Split(':')[0] }
-                "$duration $after $failures $global:clock $end"
-            } } }
+                "$duration $after $failures $delay $global:clock $global:ended $end"
+            } } } }
         """), encoding="utf-8")
         pin = {"version": "13.1.0", "url": "https://example.invalid/a", "folder": "mingw64", "sha256": "0" * 64}
         (self.tools / "portable-tools.json").write_text(json.dumps({"mingw": pin}), encoding="utf-8")
         done = subprocess.run(
             ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(driver), str(self.tools / "install-portable-tool.ps1"),
-             ",".join(map(str, durations)), ",".join(map(str, retry_after))],
+             ",".join(map(str, durations)), ",".join(map(str, retry_after)), ",".join(map(str, late))],
             env={**os.environ, "RUNNER_TEMP": str(self.runner_temp), "GITHUB_PATH": str(self.root / "path"), "GITHUB_ENV": str(self.root / "env")},
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
         )
         points = [line.split() for line in done.stdout.splitlines()]
-        self.assertEqual(len(points), len(durations) * len(retry_after) * 5, done.stdout[-2000:] + done.stderr)
+        self.assertEqual(len(points), len(durations) * len(retry_after) * 4 * len(late), done.stdout[-2000:] + done.stderr)
         # The shortest job that calls the script must have time left to say why it failed.
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
         jobs = [block for block in re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:$)", workflow) if "install-portable-tool.ps1" in block]
         self.assertEqual(len(jobs), len(WINDOWS_RUNNER_JOBS))
         shortest = 60 * min(int(re.search(r"(?m)^    timeout-minutes: (\d+)$", block)[1]) for block in jobs)
-        longest = max(float(point[3]) for point in points)
-        self.assertLessEqual(longest, shortest / 3)
+        last_end = max(float(point[5]) for point in points)
+        self.assertLessEqual(last_end, shortest / 3)
+        self.assertEqual(last_end, 590)
+        self.assertEqual(max(float(point[4]) for point in points if point[3] == "0"), 560, "every wait on time")
         wrong = []
-        for duration, after, failures, took, end in points:
-            works = float(duration) <= 180 and int(failures) < 3
-            attempts = int(failures) + 1 if works else 3
-            expected = attempts * min(float(duration), 180) + (0, 5, 20)[attempts - 1]
-            if (float(took), end) != (expected, "PORTABLE_TOOL_HASH" if works else "PORTABLE_TOOL_DOWNLOAD"):
-                wrong.append(f"attempt {duration} s, Retry-After {after} s, {failures} failures: {took} s and {end}, not {expected:g} s")
+        for point in points:
+            duration, _, failures, delay, took = map(float, point[:5])
+            clock, works = 0.0, False
+            for attempt, wait in enumerate((5, 15, 0)):
+                most = min(180, 590 - clock)
+                if most < 1:
+                    break
+                clock += min(duration, most)
+                works = duration <= most and attempt >= failures
+                if works:
+                    break
+                clock += wait and wait + delay
+            if (took, point[6]) != (clock, "PORTABLE_TOOL_HASH" if works else "PORTABLE_TOOL_DOWNLOAD"):
+                wrong.append(f"{point}, not {clock:g} s")
         self.assertEqual(wrong[:5], [], f"{len(wrong)} of {len(points)} points")
-        self.assertEqual(longest, 560)
 
 
 class PortableToolPinTests(unittest.TestCase):

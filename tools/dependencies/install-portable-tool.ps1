@@ -38,13 +38,16 @@ if ($Tool -eq 'python') {
 $folder = Join-Path $env:RUNNER_TEMP ("portable-$Tool-" + [guid]::NewGuid().ToString('N').Substring(0, 12))
 $null = New-Item -ItemType Directory -Path $folder
 $archive = Join-Path $folder 'archive'
-# Three attempts of at most 180 s with waits of 5 and 15 s: 560 s at most, less than a third of the shortest job that
-# calls this script (30 minutes). curl does not retry: it would wait as long as a Retry-After of the server says, and
-# with --retry-max-time it gives up with exit code 0.
+# Three attempts of at most 180 s with waits of 5 and 15 s are 560 s. No attempt runs past 590 s, also when a wait ends
+# late: that is less than a third of the shortest job that calls this script (30 minutes). curl does not retry: it would
+# wait as long as a Retry-After of the server says, and with --retry-max-time it gives up with exit code 0.
+$start = Get-Uptime
 foreach ($wait in 5, 15, 0) {
+    $left = 590 - [int]((Get-Uptime) - $start).TotalSeconds
+    if ($left -lt 1) { break }
     # -q first: no curlrc of the account is read.
     & "$env:SystemRoot\System32\curl.exe" -q --fail --silent --show-error --location --proto '=https,file' --proto-redir '=https' `
-        --connect-timeout 30 --max-time 180 --output $archive $pin.url
+        --connect-timeout 30 --max-time ([Math]::Min(180, $left)) --output $archive $pin.url
     if ($LASTEXITCODE -eq 0) { break }
     Start-Sleep -Seconds $wait
 }
@@ -66,7 +69,7 @@ if ($Tool -eq 'mingw') {
 } else {
     # Python and pip settings of the machine or the account (PYTHONHOME, PIP_USER, pip.ini) end here, for this step and
     # every later one: an empty variable counts as not set. The user site is off because it outlives a job.
-    $inherited = @(Get-ChildItem Env: | Where-Object { $_.Value -and $_.Name -match '^(PYTHON|PIP_)' } | ForEach-Object Name)
+    $inherited = @(Get-ChildItem Env: | Where-Object { $_.Value -and $_.Name -match '^(PYTHON|PIP_|__PYVENV_LAUNCHER__\z)' } | ForEach-Object Name)
     foreach ($name in $inherited) { Remove-Item -LiteralPath "Env:$name" }
     $env:PYTHONNOUSERSITE = '1'
     $env:PIP_CONFIG_FILE = 'nul'
