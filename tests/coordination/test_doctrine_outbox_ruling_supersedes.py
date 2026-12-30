@@ -1341,8 +1341,8 @@ def test_nlf_the_running_git_version_is_recorded_in_the_log(record_property):
 # The hosted step is a plain `python -m pytest ... -q`: default capture, no JUnit export. A passing test's print() is dropped
 # there, and record_property reaches nobody without a JUnit file, so the record has to travel as a warning (the warnings
 # summary prints under -q) and, on a hosted runner, as a line in the file GITHUB_STEP_SUMMARY names. The repo sets no
-# filterwarnings anywhere (no pytest.ini / pyproject.toml / setup.cfg / tox.ini; tests/coordination/conftest.py only installs
-# the fast-git shim), so a plain UserWarning is neither hidden nor turned into a failure.
+# filterwarnings anywhere (the root pytest.ini is empty on purpose, there is no pyproject.toml / setup.cfg / tox.ini, and
+# tests/coordination/conftest.py sets none), so a plain UserWarning is neither hidden nor turned into a failure.
 _PIN_GIT_PLUGIN = '''\
 import pytest
 

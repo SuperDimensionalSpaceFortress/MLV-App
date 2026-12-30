@@ -962,12 +962,14 @@ $r['p3A3'] = @{ firstOwned = [bool](Test-UtilSampleCpuOwned $utilSampleCpuStart 
 # ---- adversary 1697fe31 A2 (exact input, scaled to the job's own region 3): the UTC window is 2026-11-03T00:00:00Z..00:30:00Z; nvidia-smi stamped
 # 7200 rows at 250 ms in India Standard Time (utilization 0 for i<3600, 100 after; the rest 0,1200,P0,50); the CPU witness is steady and both stops
 # succeeded. The zone then changes before region 3. At 1697fe31 region 3 read the zone at summary time ([TimeZoneInfo]::Local), so the rows
-# shifted against the window (Nepal: status=ok mean=100 over half the rows); here the summary host zone is this machine's, which is not IST either
+# shifted against the window (Nepal: status=ok mean=100 over half the rows); here the summary host zone is this machine's, so on a machine whose
+# clock equals IST the capture is stamped in Central time instead: the two zones differ on every host
 $z2w0 = [DateTime]::new(2026, 11, 3, 0, 0, 0, 0, [DateTimeKind]::Utc)
-$z2ist = [TimeZoneInfo]::FindSystemTimeZoneById('India Standard Time'); $z2npt = [TimeZoneInfo]::FindSystemTimeZoneById('Nepal Standard Time')
+function Select-CaptureZone([TimeZoneInfo]$HostZone) { [TimeZoneInfo]::FindSystemTimeZoneById($(if ($HostZone.GetUtcOffset($z2w0) -eq [TimeSpan]::new(5, 30, 0)) { 'Central Standard Time' } else { 'India Standard Time' })) }
+$z2cap = Select-CaptureZone ([TimeZoneInfo]::Local); $z2npt = [TimeZoneInfo]::FindSystemTimeZoneById('Nepal Standard Time')
 $z2inv = [Globalization.CultureInfo]::InvariantCulture
 $z2gpu = [Text.StringBuilder]::new()
-for ($i = 0; $i -lt 7200; $i++) { [void]$z2gpu.Append([TimeZoneInfo]::ConvertTimeFromUtc($z2w0.AddMilliseconds(250 * $i), $z2ist).ToString('yyyy/MM/dd HH:mm:ss.fff', $z2inv)).Append(', ').Append($(if ($i -lt 3600) { '0' } else { '100' })).Append(", 0, 1200, P0, 50`n") }
+for ($i = 0; $i -lt 7200; $i++) { [void]$z2gpu.Append([TimeZoneInfo]::ConvertTimeFromUtc($z2w0.AddMilliseconds(250 * $i), $z2cap).ToString('yyyy/MM/dd HH:mm:ss.fff', $z2inv)).Append(', ').Append($(if ($i -lt 3600) { '0' } else { '100' })).Append(", 0, 1200, P0, 50`n") }
 $z2cpu = [Text.StringBuilder]::new($H); for ($i = 1; $i -le 1800; $i++) { [void]$z2cpu.Append((CpuRow $z2w0.AddSeconds($i) 50 1234 1 $z2w0.AddSeconds($i - 1) '0' 1000 1000)) }
 function Invoke-ZoneRegion3([string]$AtStart, [string]$AtStop) {
     $zdir = Join-Path $t ('z2-' + [guid]::NewGuid().ToString('N')); [void](New-Item -ItemType Directory -Path $zdir)
@@ -983,7 +985,7 @@ function Invoke-ZoneRegion3([string]$AtStart, [string]$AtStop) {
     . ([scriptblock]::Create($region3))
     @{ status = $utilSampleGpu.status; mean = $utilSampleGpu.mean; inWindow = $utilSampleGpu.rowsInWindow; total = $utilSampleGpu.rowsTotal; cpu = $utilSampleCpu.status }
 }
-$z2s = $z2ist.ToSerializedString()
+$z2s = $z2cap.ToSerializedString()
 # ---- adversary c979b531 A1 (exact case, in-memory): both CSVs owned and both stops clean; while region 3's first publication copies them a reader
 # holds each with FileShare.None (a sharing violation), and releases them before the outer finally calls Publish-UtilSampleFiles again. At
 # c979b531 each flag was set before its copy, so the finally skipped both now-readable files: one copy attempt per file, nothing published
@@ -1001,7 +1003,8 @@ Publish-UtilSampleFiles
 $q1second = @($script:y2pubs)
 Publish-UtilSampleFiles
 $r['q1A1'] = @{ first = $q1first; second = $q1second; third = @($script:y2pubs); files = @(Get-ChildItem -LiteralPath $q1pub -Name | Sort-Object) }
-$r['z2A2'] = @{ hostIsIst = ([TimeZoneInfo]::Local.Id -ceq 'India Standard Time'); captured = (Invoke-ZoneRegion3 $z2s $z2s); changedInCapture = (Invoke-ZoneRegion3 $z2s $z2npt.ToSerializedString()); unknown = (Invoke-ZoneRegion3 $z2s '') }
+$z2hosts = @([TimeZoneInfo]::Local) + @('India Standard Time', 'Sri Lanka Standard Time', 'UTC' | ForEach-Object { [TimeZoneInfo]::FindSystemTimeZoneById($_) })
+$r['z2A2'] = @{ apart = @($z2hosts | ForEach-Object { (Select-CaptureZone $_).GetUtcOffset($z2w0) -ne $_.GetUtcOffset($z2w0) }); captured = (Invoke-ZoneRegion3 $z2s $z2s); changedInCapture = (Invoke-ZoneRegion3 $z2s $z2npt.ToSerializedString()); unknown = (Invoke-ZoneRegion3 $z2s '') }
 # ---- sol r8 key B1 (= pass-17 A1 = Dot 0859466): a slew under the per-poll limit accumulates. The child's clock reads run through the real
 # Read-UtilSampleClock on a simulated clock: polls every 50 ms from Play-1000 ms to Play+21000 ms (the app exits after its summary), a CPU row at each
 # whole second, GPU rows every 250 ms from Play-300 ms, every stamp offset by $Offset(t). $HotGpu are the t of the 100 % GPU rows; the row closing at Play+20000 ms holds $HotCpu.
@@ -1684,8 +1687,7 @@ class UtilSamplePureHelperTests(unittest.TestCase):
     def test_adv_1697fe31_a2_gpu_rows_are_read_in_the_zone_they_were_stamped_in(self) -> None:
         # exact input: IST capture, a different zone at summary time; at 1697fe31 region 3 read [TimeZoneInfo]::Local and the rows shifted
         z = self.r["z2A2"]
-        if z["hostIsIst"]:
-            self.skipTest("this host's own zone is India Standard Time, so the summary-time zone cannot differ from the capture zone here")
+        self.assertEqual(z["apart"], [True] * 4, f"the capture zone equals the zone of this host, India, Sri Lanka or UTC: {z}")
         self.assertEqual(z["captured"], {"status": "ok", "mean": 50, "inWindow": 7200, "total": 7200, "cpu": "ok"},
                          f"the GPU rows were not mapped through the zone they were stamped in: {z}")
         self.assertEqual(z["changedInCapture"]["status"], "unavailable(host-zone-changed)", z)
