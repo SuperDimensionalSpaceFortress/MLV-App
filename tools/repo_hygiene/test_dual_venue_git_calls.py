@@ -39,8 +39,6 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
-from tools.repo_hygiene import hosted_windows_skips
-
 ROOT = Path(__file__).resolve().parents[2]
 MODULE = ROOT / "tools" / "profiling" / "dual-venue" / "DualVenueRunner.psm1"
 LEGS_REL = "tools/profiling/dual-venue/legs"
@@ -815,13 +813,11 @@ SLEEP = _find_sleep()
 
 def _sleep_program(test: unittest.TestCase) -> str:
     """The `sleep` that `test` starts. Without one the test is skipped, but in a GitHub Actions job on Windows it fails: a skip there would
-    leave the check green without the test. The rule is that of hosted_windows_skips.py, which the shard runner also applies."""
+    leave the check green without the test. The shard runner has the same rule (hosted_windows_skips.py); this file also runs without it."""
+    if SLEEP is None and sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS") == "true":
+        test.fail("needs a sleep binary on PATH and this CI runner has none: Git for Windows carries one in usr\\bin. A skip would hide the test.")
     if SLEEP is None:
-        reason = "needs a sleep binary on PATH"
-        refused = hosted_windows_skips.refusal(reason)
-        if refused is not None:
-            test.fail(refused)
-        test.skipTest(reason)
+        test.skipTest("needs a sleep binary on PATH")
     return SLEEP
 
 
