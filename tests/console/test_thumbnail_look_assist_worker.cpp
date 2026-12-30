@@ -979,6 +979,43 @@ TEST(ThumbnailStaleResult, IconOfAGradeIsPaintedOnceEvenAfterAPasteClearedItsFla
     }
 }
 
+// Classic lands and the render of its icon fails. Look Assist goes off, another look is chosen, and it goes on again, all before the
+// job for that icon delivers. No grade is landed now and the serial is the same, but the clip asks for another look: the icon stays, and
+// the debt stays too, so that the next landing pays it, also a fallback that renders only an owed icon.
+TEST(ThumbnailStaleResult, OwedIconOfAnotherLookIsNotPaintedAfterTheSwitch)
+{
+    for (const bool otherFlavor : {false, true})
+        for (const bool otherDynamic : {false, true})
+            for (const bool offWhenItArrives : {false, true})
+            {
+                KeptSession kept;
+                IconClip &clip = kept.clip();
+                const quintptr key = reinterpret_cast<quintptr>(&clip);
+                clip.receipt.setLookAssistFlavor(QStringLiteral("classic"));
+                clip.receipt.setLookAssistGradeLanded(true);
+                kept.session.graded.notRendered(key, 0);
+                const Pool::Job owed = iconJob(clip, 1);
+
+                clip.receipt.setLookAssistEnabled(false);
+                clip.receipt.setLookAssistGradeLanded(false);
+                if (otherFlavor) clip.receipt.setLookAssistFlavor(QStringLiteral("film"));
+                if (otherDynamic) clip.receipt.setLookAssistDynamic(!clip.receipt.lookAssistDynamic());
+                if (offWhenItArrives) kept.session.deliver(iconResult(owed));
+                kept.switchOn();
+                if (!offWhenItArrives) kept.session.deliver(iconResult(owed));
+
+                const bool wanted = !otherFlavor && !otherDynamic;
+                ASSERT_EQ(wanted ? 1 : int(PlainPreview), clip.icon);
+                ASSERT_EQ(!wanted, kept.session.graded.owed(key));
+                ASSERT_EQ(0, kept.pool.keptCount());
+
+                // A job that starts from the cleared receipt shows the look of now: it paints and pays.
+                kept.session.deliver(iconResult(iconJob(clip, 2)));
+                ASSERT_EQ(2, clip.icon);
+                ASSERT_FALSE(kept.session.graded.owed(key));
+            }
+}
+
 // The render of a landed grade's icon fails, and `jobs` jobs are queued for it (a chosen default look queues one more). The first
 // `failures` runs end without a picture, every second one with an exception. Each round of the gate holds both threads at once, so every
 // job from before it has ended and whatever that job queued stands behind it.
