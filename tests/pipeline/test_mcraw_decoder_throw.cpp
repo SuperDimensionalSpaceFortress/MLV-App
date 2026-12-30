@@ -74,6 +74,8 @@ thread_local int t_throws = 0;              // how many did
 std::atomic<int> g_frameWithoutMemory{ -1 };   // the cache-free render of this frame, on any thread, finds none; -1 = no frame
 std::atomic<bool> g_everyDecodeOfIt{ false };  // or its first decode only
 std::atomic<int> g_throwsOfIt{ 0 };
+constexpr int kEveryFrameButTheFirst = -2;     // as such a frame: all of them, without frame 0
+std::atomic<int> g_cachefreeRenders{ 0 };      // cache-free renders that were asked for
 
 std::atomic<int> g_liveClones{ 0 };         // copies made minus copies freed
 thread_local int t_rendersLeft = 0;         // the same for the renders of a thumbnail
@@ -314,7 +316,9 @@ extern "C" int __wrap_get_area_average_downscale_thumnail_with_processing_cachef
     const mlv_processed_thumbnail_settings_t *settings, unsigned char *out )
 {
     throwWhenItsTurnComes();
-    if( frame != g_frameWithoutMemory.load() )
+    ++g_cachefreeRenders;
+    const int lost = g_frameWithoutMemory.load();
+    if( frame != lost && !( lost == kEveryFrameButTheFirst && frame > 0 ) )
         return __real_get_area_average_downscale_thumnail_with_processing_cachefree( video, frame, scale, cores, processing, settings, out );
     const FailingAllocation fails( 1, nullptr, g_everyDecodeOfIt.load() );
     const int rendered = __real_get_area_average_downscale_thumnail_with_processing_cachefree(
@@ -501,7 +505,7 @@ TEST(McrawDecoderThrow, AMeterThatLosesASampleToTheDecoderFails)
         try { return ReceiptApplier::lookAssistDisplayMeter( clip.video, 0, 6, 1, &stats, samples ) ? int( Picture ) : int( NoPicture ); }
         catch( const std::exception & ) { return int( Escaped ); }
     };
-    // Control: the first decode throws, a later one of the same render does not, and the sample is there.
+    // Also when only the first decode throws, and a later one of the same render has the picture: the caller could not use the answer.
     for( const bool everyDecode : { true, false } )
     {
         McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 128, 64, 9 );
@@ -511,8 +515,8 @@ TEST(McrawDecoderThrow, AMeterThatLosesASampleToTheDecoderFails)
         int samples = 0;
         const int answer = meter( clip, &samples );
         ASSERT_TRUE( everyDecode ? lost.throws() > 1 : lost.throws() == 1 );
-        ASSERT_EQ( int( everyDecode ? Escaped : Picture ), answer );
-        ASSERT_EQ( everyDecode ? 0 : 3, samples );
+        ASSERT_EQ( int( Escaped ), answer );
+        ASSERT_EQ( 0, samples );
         ASSERT_EQ( int64_t( 0 ), mlvBadFrameCount( clip.video ) );
     }
     // Control: a sample that is a bad frame is missing, and the other two answer, as before.
@@ -547,20 +551,30 @@ TEST(McrawDecoderThrow, ABatchClipWhoseMeterLostASampleGetsNoGrade)
     }
 }
 
-// Not every render of an analysis says that it lost its frame, so one throw anywhere in it is enough: here the meter had its sample again
-// from the next decode, and the clip fails all the same.
+// Not every render of an analysis says that it lost its frame, so one throw anywhere in it is enough, also when the next decode has the
+// picture: in the meter (frame 4), or in the other renders (frame 0). Nothing of the analysis stays, in the receipt or in the answer.
 TEST(McrawDecoderThrow, ABatchClipInWhoseAnalysisTheDecoderThrewOnceGetsNoGrade)
 {
-    McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 128, 64, 9 );
-    ASSERT_EQ( size_t( 128 * 64 ), clip.pixels );
-    ReceiptSettings receipt;
-    receipt.setLookAssistEnabled( true );
-    const FrameWithoutMemory lost( 4, false );
-    int answer = Escaped;
-    try { answer = ReceiptApplier::applyHeadlessLookAssist( &receipt, clip.video, clip.processing, 0 ) ? Picture : NoPicture; }
-    catch( const std::exception & ) {}
-    ASSERT_EQ( 1, lost.throws() );
-    ASSERT_EQ( int( Escaped ), answer );
+    for( const int frame : { 4, 0 } )
+    {
+        McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 128, 64, 9 );
+        ASSERT_EQ( size_t( 128 * 64 ), clip.pixels );
+        ReceiptSettings receipt;
+        receipt.setLookAssistEnabled( true );
+        ReceiptSettings before = receipt;
+        ReceiptApplier::AnalysisResult decision;
+        const FrameWithoutMemory lost( frame, false );
+        int answer = Escaped;
+        try { answer = ReceiptApplier::applyHeadlessLookAssist( &receipt, clip.video, clip.processing, 0, false, &decision ) ? Picture : NoPicture; }
+        catch( const std::exception & ) {}
+        ASSERT_TRUE( lost.throws() > 0 );
+        ASSERT_EQ( int( Escaped ), answer );
+        ASSERT_TRUE( decision.scene.isEmpty() );
+        ASSERT_EQ( before.lookAssistBaselineValid(), receipt.lookAssistBaselineValid() );
+        ASSERT_EQ( before.exposure(), receipt.exposure() );
+        ASSERT_EQ( before.temperature(), receipt.temperature() );
+        ASSERT_EQ( before.rawWhite(), receipt.rawWhite() );
+    }
 }
 
 // The thumbnail of an imported clip, through its own queue and threads: no result comes back for a clip without a measurement.
@@ -624,7 +638,7 @@ TEST(McrawDecoderThrow, TheMovingLookStopsAtAFrameThatTheDecoderThrewOn)
         ASSERT_EQ( size_t( 128 * 64 ), clip.pixels );
         const FrameWithoutMemory lost( fails ? 4 : -1, true );
         lookassist::LookAssistDynamicConfig config;
-        config.sampleIntervalSeconds = 0.01;
+        config.sampleIntervalSeconds = 0.055;   // every frame at 25 a second; up to 0.05 is not taken
         lookassist::LookAssistKeyframeCurve curve;
         int readings = 0, wanted = 0;
         const bool sampled = ReceiptApplier::sampleDynamicLookAssistCurve( clip.video, clip.processing, 0, 8,
@@ -635,6 +649,38 @@ TEST(McrawDecoderThrow, TheMovingLookStopsAtAFrameThatTheDecoderThrewOn)
         ASSERT_TRUE( fails ? readings < wanted : readings == wanted );
         ASSERT_FALSE( fails && ( sampled || !curve.isEmpty() ) );
     }
+}
+
+// Two threads share the frames. The one that comes second to its render waits there until the first has lost its own frame, and then it
+// starts no decode: one render for the anchor and one for the first thread.
+TEST(McrawDecoderThrow, AnotherThreadOfTheMovingLookStartsNoDecodeAfterAThrow)
+{
+    McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 128, 64, 9 );
+    McrawClip second( MOTIONCAM_COMPRESSION_TYPE, 128, 64, 9 );
+    ASSERT_EQ( size_t( 128 * 64 ), clip.pixels );
+    ASSERT_EQ( size_t( 128 * 64 ), second.pixels );
+    const FrameWithoutMemory lost( kEveryFrameButTheFirst, true );
+    lookassist::LookAssistDynamicConfig config;
+    config.sampleIntervalSeconds = 0.055;
+    lookassist::LookAssistKeyframeCurve curve;
+    const std::thread::id caller = std::this_thread::get_id();
+    std::atomic<int> atTheRender{ 0 };
+    std::atomic<bool> oneIsLost{ false }, waited{ false };
+    const auto question = [&]()
+    {
+        // The second question of a sampler thread is the one directly before its first render.
+        thread_local int asked = 0;
+        if( std::this_thread::get_id() != caller && ++asked == 2 && atTheRender.fetch_add( 1 ) == 1 )
+            waited = waitUntil( oneIsLost );
+        return false;
+    };
+    const int before = g_cachefreeRenders.load();
+    const bool sampled = ReceiptApplier::sampleDynamicLookAssistCurve( clip.video, clip.processing, 0, 8,
+        lookassist::LookAssistKeyframe{ 0, 140, 5600, 0 }, lookassist::LookAssistWhiteBalanceBounds{}, 6, 2, config, &curve, question,
+        [&]( int, int ) { oneIsLost = true; }, { second.video } );
+    ASSERT_TRUE( waited.load() );
+    ASSERT_FALSE( sampled || !curve.isEmpty() );
+    ASSERT_EQ( 2, g_cachefreeRenders.load() - before );
 }
 
 // The export converted the buffer without a look at the answer of the read. The encoder of this program refuses every frame, so its
@@ -797,6 +843,7 @@ TEST(McrawDecoderThrow, ABatchClipInWhoseAnalysisTheDecoderThrewOnceGetsNoGrade)
 TEST(McrawDecoderThrow, AThumbnailWhoseMeterLostASampleIsNotDelivered) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, ACallOfTheWindowFailsWhenItsPictureIsBlackAfterAThrow) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, TheMovingLookStopsAtAFrameThatTheDecoderThrewOn) { SKIP_TEST("the seams are in the Windows build only"); }
+TEST(McrawDecoderThrow, AnotherThreadOfTheMovingLookStartsNoDecodeAfterAThrow) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, AJpeg2000ExportStopsAtAFrameThatWasNotRead) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(LookAssistThrowOwnership, AMeasurementInsideAReadOnlyOneLeavesTheMarkOn) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(LookAssistThrowOwnership, AMeasurementThatThrowsFreesItsCopyOfTheSettings) { SKIP_TEST("the seams are in the Windows build only"); }

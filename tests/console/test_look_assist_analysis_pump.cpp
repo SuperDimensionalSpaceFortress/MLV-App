@@ -1601,21 +1601,30 @@ TEST(LookAssistAnalysisPumpWiring, ASearchThatThrewWithdrawsTheDiagnosticsOfAQue
     const int threw = search.indexOf( QStringLiteral( "if( m_lookAssistPump.failedCalls() == failedCallsBefore ) return false;" ) );
     const int withdraw = search.indexOf( QStringLiteral( "m_lastLookAssistDiagnosticsValid = false;" ), threw );
     ASSERT_TRUE( threw > 0 && withdraw > threw );
-    ASSERT_TRUE( withdraw < search.indexOf( QStringLiteral( "return true; }" ), threw ) );
+    // The landing put the grade back but not the RAW levels, which the undo of an apply does. So the whole baseline goes back here.
+    const int restore = search.indexOf( QStringLiteral( "restoreLookAssistBaseline( receipt );" ), withdraw );
+    ASSERT_TRUE( restore > withdraw && restore < search.indexOf( QStringLiteral( "return true; }" ), threw ) );
 }
 
-// The opt-in analysis on its own thread does not run in the pump, so it asks for a throw of the decoder itself, after the last render.
-// It delivers nothing then, and its clip ends with no automatic retry.
+// The opt-in analysis on its own thread does not run in the pump, so it asks for a throw of the decoder itself, and does so before each
+// render and before it delivers. Then nothing lands, the baseline goes back, and there is no automatic retry. The end of the thread
+// must not throw either: it is a destructor, so that would end the app with the worker still counted.
 TEST(LookAssistAnalysisPumpWiring, AnAnalysisOutsideThePumpAsksWhetherTheDecoderThrew)
 {
     const QString apply = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::applyLookAssistToReceipt(" ) ).simplified();
     const int thread = apply.indexOf( QStringLiteral( "std::thread([this," ) );
     const int made = apply.indexOf( QStringLiteral( "const ReceiptApplier::DecoderThrow decoder;" ), thread );
     const int ends = apply.indexOf( QStringLiteral( "const bool threw = decoder.threw(); if( !threw && std::chrono::steady_clock::now() < workDeadline ) return;" ), made );
-    const int withdrawn = apply.indexOf( QStringLiteral( "if( isCancelled() || decoder.threw() ) { return; }" ), ends );
+    const int cancel = apply.indexOf( QStringLiteral( "auto isCancelled = [this, dispatchGeneration, workDeadline, decoder]() -> bool { return decoder.threw() || " ), ends );
     const int landing = apply.indexOf( QStringLiteral( "std::function<void()> landAsyncResult" ), ends );
-    ASSERT_TRUE( thread > 0 && made > thread && ends > made && withdrawn > ends && landing > withdrawn );
-    ASSERT_TRUE( apply.mid( ends, landing - ends ).contains( QStringLiteral( "if( !threw ) m_lookAssistApplied.clearIf( receipt );" ) ) );
+    ASSERT_TRUE( thread > 0 && made > thread && ends > made && cancel > ends && landing > cancel );
+    ASSERT_TRUE( apply.lastIndexOf( QStringLiteral( "if( isCancelled() ) { return; }" ), landing ) > landing - 400 );
+    ASSERT_TRUE( apply.mid( made, ends - made ).contains( QStringLiteral( "try { finish(); } catch( ... ) {}" ) ) );
+    const QString finish = apply.mid( ends, cancel - ends );
+    const int marker = finish.indexOf( QStringLiteral( "if( !threw ) m_lookAssistApplied.clearIf( receipt ); else if( " ) );
+    const int withdraw = finish.indexOf( QStringLiteral( "m_lastLookAssistDiagnosticsValid = false;" ), marker );
+    const int restore = finish.indexOf( QStringLiteral( "restoreLookAssistBaseline( receipt );" ), marker );
+    ASSERT_TRUE( marker > 0 && withdraw > marker && restore > withdraw );
 }
 
 // The export of a clip with a moving look measures a curve when its apply left none. An apply that threw is over, so nothing is measured.
@@ -1628,6 +1637,12 @@ TEST(LookAssistAnalysisPumpWiring, AnExportMeasuresNoCurveAfterAnApplyThatThrew)
         "const bool sampledOk = m_lookAssistPump.failedCalls() == failedCallsBefore && ReceiptApplier::sampleDynamicLookAssistCurve(" ) );
     ASSERT_TRUE( before > 0 && apply > before && sampled > apply );
     ASSERT_EQ( 1, static_cast<int>( handler.count( QStringLiteral( "sampleDynamicLookAssistCurve(" ) ) ) );
+    // The apply of an export can have measured a curve itself, after its grade landed and not in the pump. A throw in it counts as well.
+    const QString landed = functionBody( mainWindowSource(), QStringLiteral( "void MainWindow::applyLookAssistToReceipt(" ) ).simplified();
+    const int first = landed.indexOf( QStringLiteral(
+        "const ReceiptApplier::DecoderThrow decoder; const bool sampledOk = ReceiptApplier::sampleDynamicLookAssistCurve(" ) );
+    ASSERT_TRUE( first > 0 );
+    ASSERT_TRUE( landed.mid( first, 700 ).contains( QStringLiteral( "if( decoder.threw() ) m_lookAssistPump.noteFailedCall();" ) ) );
 }
 
 // Everything that the white balance still asks for after a throw is refused, so nothing renders for a grade that cannot land. That is
