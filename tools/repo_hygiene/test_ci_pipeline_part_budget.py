@@ -826,25 +826,31 @@ class PipelinePartBudgetTests(unittest.TestCase):
 
     def test_no_cut_of_the_windows_brings_the_thread_identity_group_near_the_bound(self) -> None:
         # A test added earlier in the alphabet moves every later window by one name, so the group is priced for each of the 12
-        # ways a window can fall on it, on the slowest job measured. On 7eac4017 the worst cut was over the bound.
+        # ways a window can fall on it, on the slowest job measured. On 7eac4017 the worst cut was over the bound. Near means less
+        # headroom than the job cap keeps (HEADROOM_FRACTION): 180 s of the 240 s.
         width = _tests_per_shard(self.part_job)
         classes = ("LookAssistAnalysisThreadIdentity.", "LookAssistDynamicPipeline.")
+        near = HEADROOM_FRACTION * SHARD_BOUND_SECONDS
 
-        def worst_seconds(pattern: str) -> float:
-            worst = 0
+        def worst_cut(pattern: str) -> tuple[float, tuple[str, ...]]:
+            worst, tests = 0, ()
             for shift in range(width):
                 names = [f"AAA.Pad{number:02d}" for number in range(shift)] + self.test_names
                 for shard in plan.build_shards(names, width, pattern):
-                    if any(name.startswith(classes) for name in shard.tests):
-                        worst = max(worst, plan.shard_millis(shard, self.weights))
-            return worst / 1000 * SLOWEST_MEASURED_JOB
+                    if any(name.startswith(classes) for name in shard.tests) and plan.shard_millis(shard, self.weights) > worst:
+                        worst, tests = plan.shard_millis(shard, self.weights), shard.tests
+            return worst / 1000 * SLOWEST_MEASURED_JOB, tests
 
         solo_pattern = _solo_pattern(self.part_job)
-        self.assertLess(worst_seconds(solo_pattern), SHARD_BOUND_SECONDS)
-        # The same weights with the two tests back in their window are over it, so the check above can fail.
+        self.assertLess(worst_cut(solo_pattern)[0], near)
+        # The same weights with the two tests back in their window are over it, so the check above can fail. The two alone are 219 s:
+        # the control must not need a heavy neighbour (ASYNC-SINGLEFRAME-1141-1 r29: three new names pushed a 12 s test out of the
+        # pair's window; the worst cut fell to 234.8 s, so a solo pattern without the two would have passed a check at 240 s).
         group = "|^LookAssistAnalysisThreadIdentity\\.(" + "|".join(name.split(".", 1)[1] for name in THREAD_IDENTITY_SOLOS) + ")$"
         self.assertIn(group, solo_pattern)
-        self.assertGreater(worst_seconds(solo_pattern.replace(group, "", 1)), SHARD_BOUND_SECONDS)
+        seconds, tests = worst_cut(solo_pattern.replace(group, "", 1))
+        self.assertGreater(seconds, near)
+        self.assertLessEqual(set(THREAD_IDENTITY_SOLOS), set(tests))
 
     def test_the_heavy_sampler_process_tests_each_run_alone(self) -> None:
         # CI-FLAKE-PIPELINE-SHARD-SAMPLER-BUDGET-1: job 159790962487 killed shard exact-82 (12 LookAssistSamplerProcess tests) at 240 s
