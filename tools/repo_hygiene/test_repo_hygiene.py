@@ -632,7 +632,12 @@ def python_setup_problems(workflow_text: str) -> list[str]:
             split = HOSTED_PYTHON_STEP + "\n" + SELF_HOSTED_PYTHON_STEP
             if (uses, portable, block.count(split)) != (1, 1, 1):
                 problems.append(f"{job}: can run on our own runner and does not carry the split Python setup once")
-            elif re.search(r"(?i)(?<![\w.-])py(?:thon)?3?(?:\.exe)?['\"]?(?:[ \t]+\S|\))", block[block.index("\n    steps:\n") : block.index(split)]):
+            # Python with an argument or inside brackets, or as all that a `run:` or a line of its block holds.
+            elif re.search(
+                r"(?im)(?<![\w.-])py(?:thon)?3?(?:\.exe)?['\"]?(?:[ \t]+\S|\))"
+                r"|^[ \t]*(?:-[ \t]+)?(?:run:)?[ \t'\"&]*py(?:thon)?3?(?:\.exe)?['\"]*[ \t]*$",
+                block[block.index("\n    steps:\n") : block.index(split)],
+            ):
                 problems.append(f"{job}: calls python before the setup")
         elif portable or uses != block.count("      - name: Set up Python\n" + SETUP_PYTHON_BODY):
             problems.append(f"{job}: a hosted job does not carry the plain Python setup")
@@ -664,6 +669,7 @@ class PythonSetupStepTests(unittest.TestCase):
                     for call in (
                         "python -V", "PYTHON.EXE -V", "py -3 -V", "python\t-V", "\"& 'python.exe' -V\"",
                         "'& (Get-Command python) -V'", "\"& (Get-Command 'py.exe').Source -V\"",
+                        "python", "python.exe", "py", "py.exe", "|\n          python",
                     )
                 ),
             ):
@@ -738,6 +744,7 @@ class PortableToolScriptTests(unittest.TestCase):
             ("no hash", "PORTABLE_TOOL_PIN", {"sha256": ""}),
             ("upper-case text that is no digest", "PORTABLE_TOOL_PIN", {"sha256": "X" * 64}),
             ("another version in the archive", "PORTABLE_PYTHON_VERSION", {"pin": "3.1.4"}),
+            ("another folder in the archive", "PORTABLE_TOOL_ERROR", {"folder": "elsewhere"}),
             (".python-version moved, pin did not", "PORTABLE_TOOL_PIN", {"wanted": "3.1.4"}),
             ("no pip", "PORTABLE_PYTHON_PIP", {}),
             ("no RUNNER_TEMP", "PORTABLE_TOOL_ENV", {"RUNNER_TEMP": ""}),
@@ -836,18 +843,49 @@ class PortableToolScriptTests(unittest.TestCase):
         self.assertIn("PORTABLE_PYTHON_FOLDER:", re.sub(r"\x1b\[[0-9;]*m", "", done.stderr))
         self.assertFalse((self.root / "path").exists())
 
-    def make_older_gcc(self) -> tuple[Path, Path]:
-        """The mingw64 folder of an earlier extraction, whose gcc.exe reports 13.1.0, and the file it writes when it runs."""
+    def make_gcc(self, code: str) -> bytes:
+        """A gcc.exe that runs ``code``: pip's launcher stub with a program behind it."""
         import pip as real_pip
 
-        folder, ran = self.runner_temp / "portable-mingw-000000000000" / "mingw64", self.root / "older-gcc-ran"
-        (folder / "bin").mkdir(parents=True)
         program = io.BytesIO()
         with zipfile.ZipFile(program, "w") as target:
-            target.writestr("__main__.py", f"open({str(ran)!r}, 'w').close()\nprint('13.1.0')\n")
+            target.writestr("__main__.py", code)
         stub = (Path(real_pip.__file__).parent / "_vendor" / "distlib" / "t64.exe").read_bytes()
-        (folder / "bin" / "gcc.exe").write_bytes(stub + f'#!"{sys.executable}" -I\n'.encode() + program.getvalue())
+        return stub + f'#!"{sys.executable}" -I\n'.encode() + program.getvalue()
+
+    def make_older_gcc(self) -> tuple[Path, Path]:
+        """The mingw64 folder of an earlier extraction, whose gcc.exe reports 13.1.0, and the file it writes when it runs."""
+        folder, ran = self.runner_temp / "portable-mingw-000000000000" / "mingw64", self.root / "older-gcc-ran"
+        (folder / "bin").mkdir(parents=True)
+        (folder / "bin" / "gcc.exe").write_bytes(self.make_gcc(f"open({str(ran)!r}, 'w').close()\nprint('13.1.0')\n"))
         return folder, ran
+
+    def test_a_compiler_package_must_hold_what_its_pin_says(self) -> None:
+        # The digest is right in every row, so only what the script measures after unpacking can refuse.
+        archive = self.root / "mingw.zip"
+        for label, reports, exit_code, folder, refusal in (
+            ("another version", "12.2.0", 0, "mingw64", "PORTABLE_MINGW_VERSION: gcc reports '12.2.0', not 13.1.0"),
+            ("the pinned version and an error", "13.1.0", 1, "mingw64", "PORTABLE_MINGW_VERSION: gcc reports '13.1.0', not 13.1.0"),
+            ("another folder", "13.1.0", 0, "elsewhere", "PORTABLE_TOOL_ERROR:"),
+            ("the pinned version", "13.1.0", 0, "mingw64", None),
+        ):
+            with self.subTest(package=label):
+                for name in ("path", "env"):
+                    (self.root / name).unlink(missing_ok=True)
+                with zipfile.ZipFile(archive, "w") as target:
+                    answer = f"print({reports!r} if sys.argv[1:] == ['-dumpfullversion'] else sys.argv)"
+                    target.writestr("mingw64/bin/gcc.exe", self.make_gcc(f"import sys\n{answer}\nsys.exit({exit_code})\n"))
+                done = self.run_script(archive, tool="mingw", folder=folder, pin="13.1.0")
+                if refusal:
+                    self.assertNotEqual(done.returncode, 0, done.stdout)
+                    self.assertIn(refusal, re.sub(r"\x1b\[[0-9;]*m", "", done.stderr))
+                    self.assertFalse((self.root / "path").exists() or (self.root / "env").exists())
+                else:
+                    self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                    bin_folder = Path((self.root / "path").read_text(encoding="utf-8").rstrip("\n"))
+                    self.assertEqual((bin_folder.parts[-2:], bin_folder.parents[2]), (("mingw64", "bin"), self.runner_temp))
+                    self.assertTrue((bin_folder / "gcc.exe").is_file())
+                    self.assertEqual((self.root / "env").read_text(encoding="utf-8"), "")
 
     def test_a_folder_outside_the_new_extraction_is_refused_before_any_probe(self) -> None:
         older_gcc, ran = self.make_older_gcc()
