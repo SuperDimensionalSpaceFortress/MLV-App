@@ -602,11 +602,12 @@ inline bool exportsFixedGrade( Receipt &r, bool hasCurve, bool curveStillComing 
 }
 
 // What the session file says: 0 not edited, 1 an edited grade, 2 an edit with no look under it, because no grade landed, 3 an edited
-// grade that is the baseline, because the safety fallback put it back. The window counts that one as landed.
+// grade that is the baseline, because the safety fallback put it back. The window counts that one as landed. Until the next grade
+// lands, the receipt still says that the last one fell back; an edit made then lies over no grade.
 template<class Receipt>
 inline const char *sessionManualEdit( Receipt &r )
 {
-    return r.lookAssistManualEdit() != 1 ? "0" : r.lookAssistFellBack() ? "3" : r.lookAssistGradeLanded() ? "1" : "2";
+    return r.lookAssistManualEdit() != 1 ? "0" : !r.lookAssistGradeLanded() ? "2" : r.lookAssistFellBack() ? "3" : "1";
 }
 
 // Any other text says nothing, like a file without the element.
