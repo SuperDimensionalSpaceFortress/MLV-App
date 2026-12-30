@@ -6,6 +6,9 @@
 //
 // The second half: a Look Assist measurement that throws frees its copy of the processing settings.
 //
+// r6: the answer alone reads like a bad frame. A measurement that lost a picture to a throw of the decoder fails, and the
+// JPEG 2000 export makes no frame of a buffer that was never written.
+//
 // The seams are in this program only: pipeline_tests.pro links with --wrap for operator new, for the two functions that make and free a
 // copy, and for the four that render a thumbnail. Without a row that arms them, each passes its call on.
 #include "../common/minitest.h"
@@ -14,6 +17,7 @@
 
 #ifdef Q_OS_WIN
 
+#include "../../platform/qt/SessionThumbnailLookAssistWorker.h"
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/ReceiptApplier.h"
 #include "../../src/mlv/mcraw/mcraw.h"
@@ -21,7 +25,9 @@
 #include "mlv_pipeline_fixture.h"
 
 #include <QByteArray>
+#include <QCoreApplication>
 #include <QFile>
+#include <QObject>
 #include <QString>
 #include <QTemporaryDir>
 
@@ -36,6 +42,7 @@
 #include <cstring>
 #include <functional>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -59,6 +66,12 @@ namespace
 std::atomic<int> g_armed{ 0 };              // threads with an allocation that has to fail; 0 = the wrap only passes on
 thread_local int t_allocationsLeft = 0;     // the allocation of this thread that fails, counted down; 0 = none
 thread_local const std::function<void()> *t_beforeTheThrow = nullptr;
+thread_local bool t_everyOneAfter = false;  // the ones after it fail too
+thread_local int t_throws = 0;              // how many did
+
+std::atomic<int> g_frameWithoutMemory{ -1 };   // the cache-free render of this frame, on any thread, finds none; -1 = no frame
+std::atomic<bool> g_everyDecodeOfIt{ false };  // or its first decode only
+std::atomic<int> g_throwsOfIt{ 0 };
 
 std::atomic<int> g_liveClones{ 0 };         // copies made minus copies freed
 thread_local int t_rendersLeft = 0;         // the same for the renders of a thumbnail
@@ -66,10 +79,12 @@ thread_local int t_rendersLeft = 0;         // the same for the renders of a thu
 // The n-th allocation that this thread makes through operator new throws, as it does without memory.
 struct FailingAllocation
 {
-    explicit FailingAllocation( int n, const std::function<void()> *beforeTheThrow = nullptr )
+    explicit FailingAllocation( int n, const std::function<void()> *beforeTheThrow = nullptr, bool everyOneAfter = false )
     {
         t_allocationsLeft = n;
         t_beforeTheThrow = beforeTheThrow;
+        t_everyOneAfter = everyOneAfter;
+        t_throws = 0;
         ++g_armed;
     }
     ~FailingAllocation()
@@ -77,8 +92,22 @@ struct FailingAllocation
         --g_armed;
         t_allocationsLeft = 0;
         t_beforeTheThrow = nullptr;
+        t_everyOneAfter = false;
     }
-    bool thrown() const { return t_allocationsLeft == 0; }
+    bool thrown() const { return t_throws > 0; }
+};
+
+// While it lives, the decoder throws on one frame each time a cache-free render asks for it, or the first time only.
+struct FrameWithoutMemory
+{
+    FrameWithoutMemory( int frame, bool everyDecode )
+    {
+        g_throwsOfIt = 0;
+        g_everyDecodeOfIt = everyDecode;
+        g_frameWithoutMemory = frame;
+    }
+    ~FrameWithoutMemory() { g_frameWithoutMemory = -1; }
+    int throws() const { return g_throwsOfIt.load(); }
 };
 
 void throwWhenItsTurnComes()
@@ -132,20 +161,21 @@ QByteArray flatFrame( int compression, int width, int height )
     return frame + bits + references + QByteArray( 16, '\0' );
 }
 
-// A MotionCam clip of two frames, each one flat, and the open object for it.
+// A MotionCam clip of flat frames, two or as many as asked for, and the open object for it.
 struct McrawClip
 {
     QTemporaryDir folder;
+    QString path;
     mlvObject_t *video = nullptr;
     processingObject_t *processing = nullptr;
     size_t pixels = 0;
 
-    McrawClip( int compression, int width, int height )
+    McrawClip( int compression, int width, int height, int frames = 2 )
     {
         mlvSetPlaybackAggressivePreviewMode( 0 );
         processingSetPlaybackPreviewMode( 0 );
-        const QString path = folder.filePath( QStringLiteral( "flat.mcraw" ) );
-        if( !folder.isValid() || !writeFile( path, compression, width, height ) ) return;
+        path = folder.filePath( QStringLiteral( "flat.mcraw" ) );
+        if( !folder.isValid() || !writeFile( path, compression, width, height, frames ) ) return;
         QByteArray name = path.toLocal8Bit();
         int error = MLV_ERR_NONE;
         char message[256] = {};
@@ -172,7 +202,7 @@ struct McrawClip
     }
 
 private:
-    static bool writeFile( const QString &path, int compression, int width, int height )
+    static bool writeFile( const QString &path, int compression, int width, int height, int frames )
     {
         QByteArray data( MCRAW_CONTAINER_ID, 7 );
         data.append( static_cast<char>( MCRAW_CONTAINER_VERSION ) );
@@ -180,7 +210,7 @@ private:
         const QByteArray about = "{\"width\":" + QByteArray::number( width ) + ",\"height\":" + QByteArray::number( height )
             + ",\"compressionType\":" + QByteArray::number( compression )
             + ",\"iso\":100,\"exposureTime\":10000000,\"recvdTimestampMs\":1700000000000}";
-        qint64 offsets[2] = {};
+        std::vector<qint64> offsets( static_cast<size_t>( frames ) );
         for( qint64 &offset : offsets )
         {
             offset = data.size();
@@ -188,15 +218,15 @@ private:
             appendItem( &data, METADATA, about );
         }
         const qint64 table = data.size();
-        for( int i = 0; i < 2; ++i )
+        for( int i = 0; i < frames; ++i )
         {
-            appendLe( &data, static_cast<quint64>( offsets[i] ), 8 );
+            appendLe( &data, static_cast<quint64>( offsets[static_cast<size_t>( i )] ), 8 );
             appendLe( &data, 1000000000ull + 40000000ull * i, 8 );
         }
         appendLe( &data, BUFFER_INDEX, 4 );
         appendLe( &data, 16, 4 );
         appendLe( &data, MCRAW_INDEX_MAGIC_NUMBER, 4 );
-        appendLe( &data, 2, 4 );
+        appendLe( &data, static_cast<quint64>( frames ), 4 );
         appendLe( &data, static_cast<quint64>( table ), 8 );
         QFile file( path );
         return file.open( QIODevice::WriteOnly ) && file.write( data ) == data.size();
@@ -249,6 +279,8 @@ extern "C" void *__wrap__Znwy( unsigned long long size )
     if( g_armed.load( std::memory_order_relaxed ) > 0 && t_allocationsLeft > 0 && --t_allocationsLeft == 0 )
     {
         if( t_beforeTheThrow ) ( *t_beforeTheThrow )();
+        if( t_everyOneAfter ) t_allocationsLeft = 1;
+        ++t_throws;
         throw std::bad_alloc();
     }
     return __real__Znwy( size );
@@ -280,7 +312,13 @@ extern "C" int __wrap_get_area_average_downscale_thumnail_with_processing_cachef
     const mlv_processed_thumbnail_settings_t *settings, unsigned char *out )
 {
     throwWhenItsTurnComes();
-    return __real_get_area_average_downscale_thumnail_with_processing_cachefree( video, frame, scale, cores, processing, settings, out );
+    if( frame != g_frameWithoutMemory.load() )
+        return __real_get_area_average_downscale_thumnail_with_processing_cachefree( video, frame, scale, cores, processing, settings, out );
+    const FailingAllocation fails( 1, nullptr, g_everyDecodeOfIt.load() );
+    const int rendered = __real_get_area_average_downscale_thumnail_with_processing_cachefree(
+        video, frame, scale, cores, processing, settings, out );
+    g_throwsOfIt += t_throws;
+    return rendered;
 }
 
 extern "C" int __wrap_prepare_area_average_downscale_thumnail_source_cachefree(
@@ -452,17 +490,136 @@ TEST(McrawDecoderThrow, AReaderThatWaitsForTheFrameDecodesItItself)
     ASSERT_EQ( int64_t( 0 ), mlvBadFrameCount( clip.video ) );
 }
 
+// The meter reads frames 1, 4 and 6 of nine. One of them that the decoder threw on each time is not a frame that the clip lacks.
+TEST(McrawDecoderThrow, AMeterThatLosesASampleToTheDecoderFails)
+{
+    const auto meter = []( McrawClip &clip, int *samples )
+    {
+        lookassist::LookAssistStats stats;
+        try { return ReceiptApplier::lookAssistDisplayMeter( clip.video, 0, 6, 1, &stats, samples ) ? int( Picture ) : int( NoPicture ); }
+        catch( const std::exception & ) { return int( Escaped ); }
+    };
+    // Control: the first decode throws, a later one of the same render does not, and the sample is there.
+    for( const bool everyDecode : { true, false } )
+    {
+        McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 128, 64, 9 );
+        ASSERT_EQ( size_t( 128 * 64 ), clip.pixels );
+        ASSERT_EQ( 9, int( getMlvFrames( clip.video ) ) );
+        const FrameWithoutMemory lost( 4, everyDecode );
+        int samples = 0;
+        const int answer = meter( clip, &samples );
+        ASSERT_TRUE( everyDecode ? lost.throws() > 1 : lost.throws() == 1 );
+        ASSERT_EQ( int( everyDecode ? Escaped : Picture ), answer );
+        ASSERT_EQ( everyDecode ? 0 : 3, samples );
+        ASSERT_EQ( int64_t( 0 ), mlvBadFrameCount( clip.video ) );
+    }
+    // Control: a sample that is a bad frame is missing, and the other two answer, as before.
+    McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 128, 64, 9 );
+    ASSERT_EQ( size_t( 128 * 64 ), clip.pixels );
+    ASSERT_EQ( 1, mlvMarkFrameBad( clip.video, 4 ) );
+    int samples = 0;
+    ASSERT_EQ( int( Picture ), meter( clip, &samples ) );
+    ASSERT_EQ( 2, samples );
+}
+
+// The batch path went on without the meter when it had no answer. The exception has to reach the catch of the batch instead.
+TEST(McrawDecoderThrow, ABatchClipWhoseMeterLostASampleGetsNoGrade)
+{
+    for( const bool fails : { false, true } )
+    {
+        McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 128, 64, 9 );
+        ASSERT_EQ( size_t( 128 * 64 ), clip.pixels );
+        ReceiptSettings receipt;
+        receipt.setLookAssistEnabled( true );
+        const int exposure = receipt.exposure();
+        int answer = Escaped, throws = 0;
+        {
+            const FrameWithoutMemory lost( fails ? 4 : -1, true );
+            try { answer = ReceiptApplier::applyHeadlessLookAssist( &receipt, clip.video, clip.processing, 0 ) ? Picture : NoPicture; }
+            catch( const std::exception & ) {}
+            throws = lost.throws();
+        }
+        ASSERT_EQ( fails, throws > 0 );
+        ASSERT_EQ( int( fails ? Escaped : Picture ), answer );
+        if( fails ) ASSERT_EQ( exposure, receipt.exposure() );
+    }
+}
+
+// The thumbnail of an imported clip, through its own queue and threads: no result comes back for a clip without a measurement.
+TEST(McrawDecoderThrow, AThumbnailWhoseMeterLostASampleIsNotDelivered)
+{
+    for( const bool fails : { false, true } )
+    {
+        McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 128, 64, 9 );
+        ASSERT_EQ( size_t( 128 * 64 ), clip.pixels );
+        const FrameWithoutMemory lost( fails ? 4 : -1, true );
+        QObject receiver;
+        int delivered = 0;
+        SessionThumbnailLookAssistWorker worker;
+        worker.setCallback( &receiver, [&delivered]( const SessionThumbnailLookAssistWorker::Result & ) { ++delivered; } );
+        SessionThumbnailLookAssistWorker::Job job;
+        job.clipPtrKey = 1;
+        job.clipPath = clip.path;
+        job.initialReceipt.setLookAssistEnabled( true );
+        worker.enqueue( job );
+        const auto late = after( std::chrono::seconds( fails ? 10 : 60 ) );
+        while( !delivered && !late() )
+        {
+            QCoreApplication::processEvents();
+            std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+        }
+        ASSERT_EQ( fails, lost.throws() > 0 );
+        ASSERT_EQ( fails ? 0 : 1, delivered );
+    }
+}
+
+// The export converted the buffer without a look at the answer of the read. The encoder of this program refuses every frame, so its
+// message is the proof that a frame came as far as the conversion.
+TEST(McrawDecoderThrow, AJpeg2000ExportStopsAtAFrameThatWasNotRead)
+{
+    McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 1024, 512 );
+    ASSERT_EQ( size_t( 1024 * 512 ), clip.pixels );
+    QFile file( clip.folder.filePath( QStringLiteral( "export.bin" ) ) );
+    FILE *const out = std::fopen( file.fileName().toLocal8Bit().constData(), "wb" );
+    ASSERT_TRUE( out != nullptr );
+    char read[256] = {}, unread[256] = {};
+    const auto save = [&]( char *message )
+    {
+        return saveMlvAVFrame( clip.video, out, 0, MLV_JP2K_HIGH, 0, 1, 0, nullptr, message );
+    };
+    const int control = save( read );
+    const qint64 before = committedBytes();
+    int refused = 0, thrown = 0;
+    for( int i = 0; i < 64; ++i )
+    {
+        const FailingAllocation fails( 1 );
+        refused += save( unread ) == 1;
+        thrown += fails.thrown();
+    }
+    const qint64 grown = committedBytes() - before;
+    std::fclose( out );
+    ASSERT_EQ( 1, control );
+    ASSERT_EQ( std::string( "JPEG2000 encoding failed" ), std::string( read ) );
+    ASSERT_EQ( 64, thrown );
+    ASSERT_EQ( 64, refused );
+    ASSERT_EQ( std::string( "Could not decompress frame #0" ), std::string( unread ) );
+    ASSERT_TRUE( grown < 16 * 1024 * 1024 );
+    ASSERT_EQ( qint64( 0 ), file.size() );
+}
+
 namespace
 {
 
 // What a measurement leaves behind on this thread when its n-th render throws, for n = 1, 2, ... up to the last render that it makes.
-void leavesNothingWhereverItThrows( const char *what, const std::function<void()> &measure, int atMost = 64 )
+// The read-only mark has to be as it was: a measurement inside another one finds it on, and must not take it off.
+void leavesNothingWhereverItThrows( const char *what, const std::function<void()> &measure, int readOnlyBefore = 0, int atMost = 64 )
 {
     int renders = 0;
     for( int n = 1; n <= atMost; ++n )
     {
         const int clones = g_liveClones.load();
         t_rendersLeft = n;
+        llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( readOnlyBefore );
         try { measure(); }
         catch( const std::runtime_error & ) {}
         const bool thrown = t_rendersLeft == 0;
@@ -470,10 +627,10 @@ void leavesNothingWhereverItThrows( const char *what, const std::function<void()
         const int left = g_liveClones.load() - clones;
         const int readOnly = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 0 );
         minitest::note_assertion();
-        if( left != 0 || readOnly != 0 )
+        if( left != 0 || readOnly != readOnlyBefore )
         {
             minitest::fail( __FILE__, __LINE__, what, "render " + std::to_string( n ) + " copies left=" + std::to_string( left )
-                + " read-only left on=" + std::to_string( readOnly ) );
+                + " read-only before=" + std::to_string( readOnlyBefore ) + " after=" + std::to_string( readOnly ) );
         }
         if( !thrown ) break;
         ++renders;
@@ -526,6 +683,28 @@ TEST(LookAssistThrowOwnership, AMeasurementThatThrowsFreesItsCopyOfTheSettings)
     } );
 }
 
+TEST(LookAssistThrowOwnership, AMeasurementInsideAReadOnlyOneLeavesTheMarkOn)
+{
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+    ASSERT_TRUE( fixture.applyReceipt( &error ) );
+    mlvObject_t *const video = fixture.video();
+    const int scale = 4, width = fixture.width() / scale, height = fixture.height() / scale;
+    ASSERT_TRUE( width > 0 && height > 0 );
+    std::vector<unsigned char> thumb( static_cast<size_t>( width ) * height * 3 );
+    leavesNothingWhereverItThrows( "the picture at a balance", [&]()
+    {
+        ReceiptApplier::processedThumbnailAtBalance( video, 0, scale, 1, 1.0, 5600, 0, true, thumb.data() );
+    }, 1 );
+    leavesNothingWhereverItThrows( "the renderer of the balance", [&]()
+    {
+        const auto render = ReceiptApplier::lookAssistBalanceRenderer( video, 0, scale, width, height, 1, true );
+        lookassist::LookAssistRenderedPicture picture;
+        render( 1.0, 5600, 0, &picture );
+    }, 1 );
+}
+
 TEST(LookAssistThrowOwnership, ABatchAnalysisThatThrowsFreesItsCopiesOfTheSettings)
 {
     MlvPipelineFixture fixture;
@@ -548,6 +727,11 @@ TEST(McrawDecoderThrow, ControlAFrameThatTheDecoderRefusesIsBad) { SKIP_TEST("th
 TEST(McrawDecoderThrow, AFailedReadKeepsNoPackedFrame) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, AFailedReadOfPlaybackLeavesNoClaimToWaitFor) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(McrawDecoderThrow, AReaderThatWaitsForTheFrameDecodesItItself) { SKIP_TEST("the seams are in the Windows build only"); }
+TEST(McrawDecoderThrow, AMeterThatLosesASampleToTheDecoderFails) { SKIP_TEST("the seams are in the Windows build only"); }
+TEST(McrawDecoderThrow, ABatchClipWhoseMeterLostASampleGetsNoGrade) { SKIP_TEST("the seams are in the Windows build only"); }
+TEST(McrawDecoderThrow, AThumbnailWhoseMeterLostASampleIsNotDelivered) { SKIP_TEST("the seams are in the Windows build only"); }
+TEST(McrawDecoderThrow, AJpeg2000ExportStopsAtAFrameThatWasNotRead) { SKIP_TEST("the seams are in the Windows build only"); }
+TEST(LookAssistThrowOwnership, AMeasurementInsideAReadOnlyOneLeavesTheMarkOn) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(LookAssistThrowOwnership, AMeasurementThatThrowsFreesItsCopyOfTheSettings) { SKIP_TEST("the seams are in the Windows build only"); }
 TEST(LookAssistThrowOwnership, ABatchAnalysisThatThrowsFreesItsCopiesOfTheSettings) { SKIP_TEST("the seams are in the Windows build only"); }
 

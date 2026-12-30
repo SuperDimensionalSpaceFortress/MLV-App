@@ -1484,13 +1484,16 @@ bool undoIsWired( const QString &source )
     if( source.count( undone ) != 3 ) return false;
 
     const QString undo = between( "void MainWindow::undoLookAssistAfterAnalysisException(", "void MainWindow::applyLookAssistToReceipt(" );
+    // Before the decision, which leaves the sliders alone while a worker still runs: nothing of the abandoned apply is a result.
+    const int withdraw = undo.indexOf( QStringLiteral(
+        "if( callFailed && !receipt->lookAssistGradeLanded() ) m_lastLookAssistDiagnosticsValid = false;" ) );
     const int decide = undo.indexOf( QStringLiteral( "look_assist_lifecycle::undoAfterAnalysisException( callFailed, "
         "receipt->lookAssistGradeLanded(), m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) ) ) return;" ) );
     const int restore = undo.indexOf( QStringLiteral( "restoreLookAssistBaseline( receipt );" ) );
     const int captured = undo.indexOf( QStringLiteral( "look_assist_lifecycle::baselineCaptured( *receipt );" ) );
     const int progress = undo.indexOf( QStringLiteral( "clearLookAssistProgress();" ) );
     const int log = undo.indexOf( QStringLiteral( "\"look_assist.apply.skip\"" ) );
-    return decide > 0 && restore > decide && captured > restore && progress > captured && log > progress
+    return withdraw > 0 && decide > withdraw && restore > decide && captured > restore && progress > captured && log > progress
         && undo.contains( QStringLiteral( "\"reason=analysis_exception\"" ) );
 }
 
@@ -1501,7 +1504,7 @@ TEST(LookAssistAnalysisPumpWiring, AnApplyWhoseMeasurementThrewIsUndoneAtItsThre
     const QString source = mainWindowSource().simplified();
     ASSERT_TRUE( undoIsWired( source ) );
     const int undoAt = source.indexOf( QStringLiteral( "void MainWindow::undoLookAssistAfterAnalysisException(" ) );
-    for( const char *step : { "restoreLookAssistBaseline( receipt );", "look_assist_lifecycle::baselineCaptured( *receipt );", "clearLookAssistProgress();" } )
+    for( const char *step : { "m_lastLookAssistDiagnosticsValid = false;", "restoreLookAssistBaseline( receipt );", "look_assist_lifecycle::baselineCaptured( *receipt );", "clearLookAssistProgress();" } )
     {
         QString without = source;
         without.remove( without.indexOf( QString::fromLatin1( step ), undoAt ), static_cast<int>( std::strlen( step ) ) );
@@ -1569,6 +1572,36 @@ TEST(LookAssistAnalysisPumpWiring, NoGradeLandsAfterAPostLookRenderThatThrew)
     const int second = apply.indexOf( QStringLiteral( "receipt->setLookAssistGradeLanded( true );" ), landed + 1 );
     ASSERT_FALSE( apply.mid( guard, second - guard ).contains( QStringLiteral( "analyzePostAppliedLook()" ) ) );
     ASSERT_FALSE( apply.mid( guard, second - guard ).contains( QStringLiteral( "measurePostLook(" ) ) );
+}
+
+// The queued landings publish their diagnostics before that search and do not come past the undo, so the search withdraws them.
+TEST(LookAssistAnalysisPumpWiring, ASearchThatThrewWithdrawsTheDiagnosticsOfAQueuedLanding)
+{
+    const QString search = functionBody( mainWindowSource(), QStringLiteral( "bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame(" ) ).simplified();
+    const int threw = search.indexOf( QStringLiteral( "if( m_lookAssistPump.failedCalls() == failedCallsBefore ) return false;" ) );
+    const int withdraw = search.indexOf( QStringLiteral( "m_lastLookAssistDiagnosticsValid = false;" ), threw );
+    ASSERT_TRUE( threw > 0 && withdraw > threw );
+    ASSERT_TRUE( withdraw < search.indexOf( QStringLiteral( "return true; }" ), threw ) );
+}
+
+// The C caller of the raw decoder catches what the decoder throws, so a render says only that it has no picture. The renders after the
+// look ask whether that was a throw, in the window and in the batch: with none of their statistics the safety check can keep the look.
+TEST(LookAssistAnalysisPumpWiring, APostLookRenderThatTheDecoderThrewOnIsAThrow)
+{
+    const auto passesOn = []( const QString &source, const char *begin, const char *call, const char *passOn )
+    {
+        const int from = source.indexOf( QString::fromLatin1( begin ) );
+        const int at = from < 0 ? -1 : source.indexOf( QString::fromLatin1( call ), from );
+        const int asked = at < 0 ? -1 : source.indexOf( QString::fromLatin1( passOn ), at );
+        const int made = asked < 0 ? -1 : source.lastIndexOf( QStringLiteral( "DecoderThrow decoder;" ), at );
+        return made > from && asked - at < 500;
+    };
+    ASSERT_TRUE( passesOn( mainWindowSource().simplified(), "auto measurePostLook = [&]",
+        "postRendered = get_area_average_downscale_thumnail_with_processing_cachefree(", "decoder.passOnUnless( postRendered );" ) );
+    QFile file( repo_file_path( QStringLiteral( "src/batch/ReceiptApplier.cpp" ) ) );
+    ASSERT_TRUE( file.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    ASSERT_TRUE( passesOn( QString::fromUtf8( file.readAll() ).simplified(), "auto renderHeadlessPost = [&]",
+        "get_area_average_downscale_thumnail_with_processing_cachefree(", "decoder.passOnUnless( rendered );" ) );
 }
 
 // Everything that the white balance still asks for after a throw is refused, so nothing renders for a grade that cannot land. That is
