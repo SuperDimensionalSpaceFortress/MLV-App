@@ -1075,6 +1075,12 @@ double groupSpread( const std::vector<Group> &groups )
     return n > 0 ? std::sqrt( std::max( 0.0, ( srr + sbb ) / n - ( sr * sr + sb * sb ) / ( n * n ) ) ) : 0.0;
 }
 
+float saturation( const Rgb &c )
+{
+    const float strongest = std::max( { c.r, c.g, c.b } );
+    return ( strongest - std::min( { c.r, c.g, c.b } ) ) / strongest;
+}
+
 bool qualifiesAsWall( const Rgb &skin, int skinPixels, const Rgb &rest )
 {
     std::vector<float> buf = makeFrame( rest );
@@ -1254,7 +1260,9 @@ TEST( LookAssistNeutralSurfaceWb, TwoWallsStayMixedLightAtEverySkinShare )
                         const int used = s.a + s.b + s.halfA + s.halfB;
                         const Group gray = { textured ? kTotalTiles - used : 0, kGray };
                         const bool enoughWall = wallA.tiles + wallB.tiles >= 15;
-                        const bool r6 = groupSpread( { wallA, wallB, halfA, halfB } ) > limit
+                        const Group heardA = { saturation( halfA.colour ) < 0.2999f ? s.halfA : 0, halfA.colour };
+                        const Group heardB = { saturation( halfB.colour ) < 0.2999f ? s.halfB : 0, halfB.colour };
+                        const bool r6 = groupSpread( { wallA, wallB, heardA, heardB } ) > limit
                                         || ( !enoughWall && groupSpread( { a, b, halfA, halfB, gray } ) > limit );
                         const bool r7 = groupSpread( { wallA, wallB } ) > limit
                                         || groupSpread( { wallA, wallB, besideA, besideB } ) > limit
