@@ -2121,19 +2121,15 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         // passed back unchanged, so the stored tint is set first; the multipliers and matrices rebuild from it.
         processingObject->wb_tint = entryRenderTint;
         processingSetWhiteBalance( processingObject, entryKelvin, entryRenderTint );
-        // A baseline cannot carry a start outside the slider's range. Master's pass then is a first solve again, which reads
-        // the recorded Kelvin itself and captures the same baseline.
-        if( cameraBalance && cameraKelvin != receipt->lookAssistBaselineTemperature() )
-        {
-            giveBackEntryBalance();
-            receipt->setLookAssistBaselineValid( false );
-        }
+        // From the camera's balance, master's pass is a first solve again: it sets that balance itself (a baseline cannot carry
+        // a Kelvin outside the slider's range), captures the same baseline, and gives the entry balance back when it skips.
+        if( cameraBalance ) { giveBackEntryBalance(); receipt->setLookAssistBaselineValid( false ); }
         // The daylight pass's solver and analysis renders leave the single cached debayered frame behind; master's pass
         // debayers its own.
         const int cachedFrameBefore = mlvObject->current_cached_frame_active;
         resetMlvCachedFrame( mlvObject );
         meterExr.restore();
-        // What master's pass starts from, read back from the object (the tests pin it against the entry state).
+        // What master's pass is handed, read back from the object (the tests pin it against the entry state).
         BatchLogger::out( QStringLiteral(
             "[BATCH] LOOK_ASSIST daylight_fallback_state kelvin=%1 renderTint=%2 cachedFrameBefore=%3 cachedFrameAfter=%4\n" )
             .arg( processingGetWhiteBalanceKelvin( processingObject ), 0, 'f', 3 )
