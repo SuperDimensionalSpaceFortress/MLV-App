@@ -172,6 +172,18 @@ QByteArray flatFrame( int compression, int width, int height, uint16_t pixel = k
     return frame + bits + references + QByteArray( 16, '\0' );
 }
 
+// How many decoders read ahead for playback. Their ring also answers the reader of the export and of the float renders, without a decode
+// for a frame that it holds. Opening a clip reads frames on threads of its own, and how far those came decides whether the ring keeps the
+// next frame that is read. So a row that needs a decode from that reader takes the ring out with 0. Made before the clip: the number is
+// fixed once the decoders of an object run.
+struct PrefetchDecoders
+{
+    explicit PrefetchDecoders( int k ) { mlvSetRawUint16PrefetchDecodersForTesting( k ); }
+    ~PrefetchDecoders() { mlvSetRawUint16PrefetchDecodersForTesting( -1 ); }
+    PrefetchDecoders( const PrefetchDecoders & ) = delete;
+    PrefetchDecoders &operator=( const PrefetchDecoders & ) = delete;
+};
+
 // A MotionCam clip of flat frames, two or as many as asked for, and the open object for it.
 struct McrawClip
 {
@@ -305,6 +317,8 @@ struct ThrowInRender
         g_decoderThrew = false;
     }
     bool thrown() const { return g_decoderThrew.load(); }
+    // The n-th render came and nothing threw in it: such a run proves nothing, and is no run with fewer renders than n either.
+    bool missed() const { return g_rendersToTheThrow.load() <= 0 && !thrown(); }
     int rendersAfterIt() const { return g_rendersAfterTheThrow.load(); }
 };
 
@@ -514,13 +528,9 @@ TEST(McrawDecoderThrow, AFailedReadKeepsNoPackedFrame)
 // The foreground reader of playback tells the prefetch threads which frame it decodes. A note that stays costs 250 ms for each read.
 TEST(McrawDecoderThrow, AFailedReadOfPlaybackLeavesNoClaimToWaitFor)
 {
+    const PrefetchDecoders one( 1 );
     McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 128, 64 );
     ASSERT_EQ( size_t( 128 * 64 ), clip.pixels );
-    struct OneDecoder
-    {
-        OneDecoder() { mlvSetRawUint16PrefetchDecodersForTesting( 1 ); }
-        ~OneDecoder() { mlvSetRawUint16PrefetchDecodersForTesting( -1 ); }
-    } const decoders;
     clip.video->playback_scale_factor_active = 1;
     ASSERT_EQ( 1, mlvRawUint16PrefetchAllowedForTesting( clip.video ) );
     std::vector<uint16_t> picture( clip.pixels );
@@ -694,6 +704,7 @@ BatchRun analyseWithAThrowIn( int n, Light light, const Look &look, McrawClip &o
         const ThrowInRender decoder( other, n );
         try { run.answer = ReceiptApplier::applyHeadlessLookAssist( &receipt, clip.video, clip.processing, 0 ) ? Picture : NoPicture; }
         catch( const std::exception & ) {}
+        ASSERT_FALSE( decoder.missed() );
         run.thrown = decoder.thrown();
         run.rendersAfterIt = decoder.rendersAfterIt();
     }
@@ -810,6 +821,7 @@ TEST(McrawDecoderThrow, AThumbnailJobStartsNoRenderAfterAThrow)
         }
         worker.shutdown();
         ASSERT_TRUE( over );
+        ASSERT_FALSE( decoder.missed() );
         if( !decoder.thrown() )
         {
             ASSERT_EQ( 1, delivered );   // control: more renders than there are, so nothing threw
@@ -855,6 +867,7 @@ TEST(McrawDecoderThrow, AThumbnailWhoseMeterLostASampleIsNotDelivered)
 // for it fails all the same.
 TEST(McrawDecoderThrow, ACallOfTheWindowFailsWhenItsPictureIsBlackAfterAThrow)
 {
+    const PrefetchDecoders none( 0 );
     McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 128, 64 );
     ASSERT_EQ( size_t( 128 * 64 ), clip.pixels );
     for( const bool lost : { false, true } )
@@ -897,8 +910,9 @@ TEST(McrawDecoderThrow, TheMovingLookStopsAtAFrameThatTheDecoderThrewOn)
     }
 }
 
-// Two threads share the frames. The one that comes second to its render waits there until the first has lost its own frame, and then it
-// starts no decode: one render for the anchor and one for the first thread.
+// Two threads share the frames. The one that comes first to its render waits for the other, or it could lose its frame before the other
+// has one. The second waits until the first has lost its own frame, and then it starts no decode: one render for the anchor and one for
+// the first thread.
 TEST(McrawDecoderThrow, AnotherThreadOfTheMovingLookStartsNoDecodeAfterAThrow)
 {
     McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 128, 64, 9 );
@@ -911,20 +925,26 @@ TEST(McrawDecoderThrow, AnotherThreadOfTheMovingLookStartsNoDecodeAfterAThrow)
     lookassist::LookAssistKeyframeCurve curve;
     const std::thread::id caller = std::this_thread::get_id();
     std::atomic<int> atTheRender{ 0 };
-    std::atomic<bool> oneIsLost{ false }, waited{ false };
+    std::atomic<bool> bothAreThere{ false }, met{ false }, oneIsLost{ false }, waited{ false };
     const auto question = [&]()
     {
         // The second question of a sampler thread is the one directly before its first render.
         thread_local int asked = 0;
-        if( std::this_thread::get_id() != caller && ++asked == 2 && atTheRender.fetch_add( 1 ) == 1 )
+        if( std::this_thread::get_id() == caller || ++asked != 2 ) return false;
+        if( atTheRender.fetch_add( 1 ) == 0 ) met = waitUntil( bothAreThere );
+        else
+        {
+            bothAreThere = true;
             waited = waitUntil( oneIsLost );
+        }
         return false;
     };
     const int before = g_cachefreeRenders.load();
     const bool sampled = ReceiptApplier::sampleDynamicLookAssistCurve( clip.video, clip.processing, 0, 8,
         lookassist::LookAssistKeyframe{ 0, 140, 5600, 0 }, lookassist::LookAssistWhiteBalanceBounds{}, 6, 2, config, &curve, question,
         [&]( int, int ) { oneIsLost = true; }, { second.video } );
-    ASSERT_TRUE( waited.load() );
+    ASSERT_TRUE( met.load() && waited.load() );
+    ASSERT_TRUE( lost.throws() > 0 );
     ASSERT_FALSE( sampled || !curve.isEmpty() );
     ASSERT_EQ( 2, g_cachefreeRenders.load() - before );
 }
@@ -933,6 +953,7 @@ TEST(McrawDecoderThrow, AnotherThreadOfTheMovingLookStartsNoDecodeAfterAThrow)
 // message is the proof that a frame came as far as the conversion.
 TEST(McrawDecoderThrow, AJpeg2000ExportStopsAtAFrameThatWasNotRead)
 {
+    const PrefetchDecoders none( 0 );
     McrawClip clip( MOTIONCAM_COMPRESSION_TYPE, 1024, 512 );
     ASSERT_EQ( size_t( 1024 * 512 ), clip.pixels );
     QFile file( clip.folder.filePath( QStringLiteral( "export.bin" ) ) );
@@ -961,6 +982,32 @@ TEST(McrawDecoderThrow, AJpeg2000ExportStopsAtAFrameThatWasNotRead)
     ASSERT_EQ( std::string( "Could not decompress frame #0" ), std::string( unread ) );
     ASSERT_TRUE( grown < 16 * 1024 * 1024 );
     ASSERT_EQ( qint64( 0 ), file.size() );
+
+    // A frame that the ring holds was read before, so an export without memory for a decode goes on with it. The ring keeps it from the
+    // second read on, whatever the threads of the opening did.
+    const PrefetchDecoders one( 1 );
+    McrawClip held( MOTIONCAM_COMPRESSION_TYPE, 128, 64 );
+    ASSERT_EQ( size_t( 128 * 64 ), held.pixels );
+    std::vector<uint16_t> picture( held.pixels );
+    for( int i = 0; i < 2; ++i ) ASSERT_EQ( int( Picture ), int( readFrame( getMlvRawFrameUint16, held, &picture ) ) );
+    std::fill( picture.begin(), picture.end(), uint16_t( 0 ) );
+    FILE *const again = std::fopen( file.fileName().toLocal8Bit().constData(), "wb" );
+    ASSERT_TRUE( again != nullptr );
+    char fromTheRing[256] = {};
+    int answer = 0, saved = 0;
+    bool decoded = true;
+    {
+        const FailingAllocation fails( 1 );
+        answer = readFrame( getMlvRawFrameUint16, held, &picture );
+        saved = saveMlvAVFrame( held.video, again, 0, MLV_JP2K_HIGH, 0, 1, 0, nullptr, fromTheRing );
+        decoded = fails.thrown();
+    }
+    std::fclose( again );
+    ASSERT_FALSE( decoded );
+    ASSERT_EQ( int( Picture ), answer );
+    ASSERT_TRUE( isFlat( picture ) );
+    ASSERT_EQ( 1, saved );
+    ASSERT_EQ( std::string( "JPEG2000 encoding failed" ), std::string( fromTheRing ) );
 }
 
 namespace
