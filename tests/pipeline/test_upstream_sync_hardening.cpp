@@ -162,6 +162,28 @@ bool writeSyntheticClip(const QString & path, const QByteArray & bytes)
     return written == static_cast<qint64>(bytes.size());
 }
 
+/* For the rows that open hundreds of clips. Nearly all the time of such a row is initProcessingObject(), which every new clip
+ * object calls to fill the tables of its render worker; no open reads them. While one of these lives, a new clip object gets the
+ * product's own copy of one such object instead. Everything else of initMlvObject() and openMlvClip() runs as always. The
+ * seam is the linker's (pipeline_tests.pro, Windows only); on the other systems the rows only take longer. */
+thread_local const processingObject_t * t_processingToCopy = nullptr;
+
+class CopiedProcessingObjects
+{
+public:
+    CopiedProcessingObjects() : m_first(initProcessingObject()) { t_processingToCopy = m_first; }
+    ~CopiedProcessingObjects()
+    {
+        t_processingToCopy = nullptr;
+        freeProcessingObject(m_first);
+    }
+    CopiedProcessingObjects(const CopiedProcessingObjects &) = delete;
+    CopiedProcessingObjects & operator=(const CopiedProcessingObjects &) = delete;
+
+private:
+    processingObject_t * m_first;
+};
+
 /* Owns an mlvObject_t opened from a synthetic clip through the real
  * openMlvClip(), and keeps the error code and message that open produced. */
 class SyntheticClip
@@ -225,6 +247,15 @@ std::string readSourceFile(const QString & relative_path)
 }
 
 } // namespace
+
+#ifdef _WIN32
+extern "C" processingObject_t * __real_initProcessingObject();
+extern "C" processingObject_t * __wrap_initProcessingObject()
+{
+    processingObject_t * copy = t_processingToCopy ? processingCloneForAnalysis(t_processingToCopy) : nullptr;
+    return copy ? copy : __real_initProcessingObject();
+}
+#endif
 
 /* Item 2(a): a CURV block the reader cannot honour must fail openMlvClip(),
  * not be truncated into a curve that silently mis-linearises every frame. */
@@ -989,10 +1020,11 @@ TEST(UpstreamSyncHardening, HoleWithNoHigherFrameAfterTheEmptyFileStaysUnfilled)
  * disk (also over a file boundary) and up to two empty companion files. */
 TEST(UpstreamSyncHardening, GeneratedRecordingsGetExactlyThePlaceholdersTheRuleNames)
 {
+    const CopiedProcessingObjects quick;
     std::mt19937 random(20261227u);
     int with_empty = 0;
     int with_placeholders = 0;
-    for (int round = 0; round < 40; ++round)   /* each open costs most of a second */
+    for (int round = 0; round < 40; ++round)
     {
         std::vector<TimedFrame> frames;
         const uint32_t count = 3u + random() % 12u;
@@ -1467,6 +1499,7 @@ TEST(UpstreamSyncHardening, SoundOnBothSidesOfAnEmptyFileFollowsTheRuleOfItsSide
  * there. The clip that ends there has no empty file, so it is read as on the merge base. */
 TEST(UpstreamSyncHardening, GeneratedRecordingsKeepTheSoundBeforeTheFirstEmptyFile)
 {
+    const CopiedProcessingObjects quick;
     std::mt19937 random(1206u);
     int compared = 0;
     for (int round = 0; round < 16; ++round)
@@ -1861,6 +1894,7 @@ TEST(UpstreamSyncHardening, SoundOfTwoFramesWithOneTimeStaysAsItWas)
  * rounds from 48 on have short clips with much disorder and mostly an empty last file, so that runs overlap. */
 TEST(UpstreamSyncHardening, GeneratedDamagedClipsMakeOnlyThePlaceholdersThatTheyKeep)
 {
+    const CopiedProcessingObjects quick;
     const uint64_t kLimit = 65536u;
     struct DiskFrame { uint32_t number; bool damaged; uint64_t time; };
     std::mt19937 random(65536u);
