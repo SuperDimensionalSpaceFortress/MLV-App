@@ -755,9 +755,10 @@ function Install-WingetPackage {
 
 # The version an installed codex.cmd reports itself; the folder name and the file prove none. Only for a file that is not there are both fields
 # ''. When it could not be checked, started or read, was too late, failed, or did not name one version, Unverified holds the reason, and nothing
-# may be installed over the file. The default -Pattern is the rule of Invoke-Lane.ps1: the word codex-cli once, at the start of a line. So is this one: an error text that puts another version behind that word, or the same one more than once, makes the
-# answer ambiguous. An answer whose error text could not be read in time, or only its first 65536 characters were searched, stands, and Note says so. -Arguments and -Pattern ask another program in the same way; with -NoStderr its answer counts only when the error
-# stream ended in time without text. Seconds: how long an answer that counts took.
+# may be installed over the file. The default -Pattern is the rule of Invoke-Lane.ps1: the word codex-cli once, at the start of a line. So is this one: a line of the error text that would be
+# an answer by itself, with another version, makes the answer ambiguous, and so does the same version more than once there. An answer stands when its error text could not be read in time, or was longer than the 65536 characters whose whole lines are
+# searched, and Note says so. -Arguments and -Pattern ask another program in the same way; with -NoStderr its answer counts only when the error
+# stream ended in time with nothing but the white space that JSON knows. Seconds: how long an answer that counts took.
 function Get-CodexCmdVersion {
     param([Parameter(Mandatory = $true)][string]$Exe, [int]$TimeoutSec = 30, [string[]]$Arguments = '--version', [switch]$NoStderr,
         [string]$Pattern = '\A(?=[\s\S]{0,4096}\z)(?!(?:[\s\S]*?codex-cli){2})(?:[\s\S]*[\r\n])?codex-cli[^\S\r\n]+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)[^\S\r\n]*(?:[\r\n][\s\S]*)?\z')
@@ -767,7 +768,7 @@ function Get-CodexCmdVersion {
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     $leftMs = { [int][Math]::Max(0, $TimeoutSec * 1000 - $clock.ElapsedMilliseconds) }
     try {
-        $there = Test-Path -LiteralPath $Exe -PathType Leaf
+        $there = Test-Path -LiteralPath $Exe   # a folder there is no missing install either: it cannot be started
         if ((& $leftMs) -eq 0) { $r.Unverified = "$asked was not started: the check for the file did not return within $TimeoutSec s"; return $r }
         if (-not $there) { return $r }
         $psi = [System.Diagnostics.ProcessStartInfo]::new($Exe); foreach ($a in $Arguments) { $psi.ArgumentList.Add($a) }
@@ -783,17 +784,20 @@ function Get-CodexCmdVersion {
         $said = if (-not $ended) { '' } else {
             try {
                 if (-not ($read = $err.Wait([Math]::Min(1000, (& $leftMs))))) { '[its error text was not read in time]' }
-                elseif (($t = & $start $err.Result) -or $err.Result.Length -le 4096) { $t }
-                else { '[its error text starts with 4096 blank characters]' }
+                elseif ($t = & $start $err.Result) { $t }
+                elseif ($err.Result.Length -gt 4096) { '[its error text starts with 4096 blank characters]' }
+                elseif ($NoStderr -and $err.Result -match '[^ \t\r\n]') { '[its error text is blank, but not empty]' } else { '' }
             } catch { "[its error text could not be read: $($_.Exception.GetBaseException().Message)]" } }
         $saw = if ($ended) { "(exit code $($child.ExitCode)) $(("$said $(& $start $text)".Trim() -replace '\s+', ' ') -replace '(?<=\A.{300}).+')".Trim() } else { '' }
-        $also = if ($named -and $read) { [regex]::Match($err.Result.Substring(0, [Math]::Min(65536, $err.Result.Length)), '(?i)codex-cli(?<=(?:\A|[^0-9A-Z_-]|\x1b\[[0-9;]{0,20}m)codex-cli)[^\S\r\n]+v?([0-9]+(?:\.[0-9]+){2,}(?:-[0-9A-Z.]+)?)') }
-        if ($also -and $also.Success -and ($also.Groups[1].Value -cne $version -or ($also = $also.NextMatch()).Success)) {
+        $lines = if ($named -and $read) { $err.Result } else { '' }; $cut = $lines.Length -gt 65536
+        if ($cut) { $lines = $lines.Substring(0, $lines.LastIndexOfAny([char[]]"`r`n", 65535) + 1) }
+        $also = [regex]::Match($lines, '(?i)(?:\A|[\r\n])codex-cli[^\S\r\n]+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)[^\S\r\n]*(?=[\r\n]|\z)')
+        if ($also.Success -and ($also.Groups[1].Value -cne $version -or ($also = $also.NextMatch()).Success)) {
             $other = if ($also.Groups[1].Value -ceq $version) { 'more than once' } else { $also.Groups[1].Value }
             $r.Unverified = "$asked gave an ambiguous answer (exit code 0): $version in its output and $other in its error text" -replace '(?<=\A.{300}).+'
         } elseif ($named) {
             $r.Version = $version; $r.Seconds = $took
-            $r.Note = if (-not $read) { " $said" } elseif ($err.Result.Length -gt 65536) { ' [its error text was searched only up to character 65536]' } else { '' }
+            $r.Note = if (-not $read) { " $said" } elseif ($cut) { ' [its error text was searched only up to character 65536]' } else { '' }
         }
         elseif (-not $done -or (& $leftMs) -eq 0) { $r.Unverified = "$asked gave no answer within $TimeoutSec s$(if ($ended) { " $saw" })" }
         elseif ($version -and -not $said) { $r.Version = $version; $r.Seconds = $took }

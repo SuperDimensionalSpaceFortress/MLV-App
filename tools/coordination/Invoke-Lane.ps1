@@ -603,16 +603,17 @@ function Get-CodexCliVersion {
         elseif ((& $vLeftMs) -gt 0) { $CODEX_VERSION_PROBE.Failed += @{ ExitCode = 0; ErrorText = $vOut } }
         else { $CODEX_VERSION_PROBE.Faults += $vLate }
         if (-not $vSaid) { return $null }
-        # An error text that puts another version behind the word codex-cli, or the same one more than once, makes the answer ambiguous. When something
-        # the child started still holds stderr open, the answer stands, and the receipt says that the error text was not read. That wait ends inside
-        # the time that is left, after at most 250 ms, and takes no answer back that was there in time. Only the first 65536 characters are searched, and
-        # the receipt says so when there are more. Setup-MlvWorkstation.ps1 has the same rule.
+        # A line of the error text that would be an answer by itself, with another version, makes the answer ambiguous, and so does the same version
+        # more than once there. A warning that only talks about a version does not. When something the child started still holds stderr open, the answer
+        # stands, and the receipt says that the error text was not read. That wait ends inside the time that is left, after at most 250 ms, and takes no
+        # answer back that was there in time. Of a longer text only the whole lines in the first 65536 characters are searched, and the receipt says so.
+        # Setup-MlvWorkstation.ps1 has the same rule.
         $vText = ''
         $vGap = try {
             if (-not $vErr.Wait([int][math]::Floor([math]::Min(250.0, (& $vLeftMs))))) { 'was not read in time' }
-            elseif (($vText = $vErr.Result).Length -gt 65536) { $vText = $vText.Substring(0, 65536); 'was searched only up to character 65536' }
+            elseif (($vText = $vErr.Result).Length -gt 65536) { $vText = $vText.Substring(0, $vText.LastIndexOfAny([char[]]"`r`n", 65535) + 1); 'was searched only up to character 65536' }
         } catch { "could not be read: $($_.Exception.GetBaseException().Message)" }
-        $vAlso = [regex]::Match($vText, '(?i)codex-cli(?<=(?:\A|[^0-9A-Z_-]|\x1b\[[0-9;]{0,20}m)codex-cli)[^\S\r\n]+v?([0-9]+(?:\.[0-9]+){2,}(?:-[0-9A-Z.]+)?)')
+        $vAlso = [regex]::Match($vText, '(?i)(?:\A|[\r\n])codex-cli[^\S\r\n]+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)[^\S\r\n]*(?=[\r\n]|\z)')
         if ($vAlso.Success -and ($vAlso.Groups[1].Value -cne $vSaid -or ($vAlso = $vAlso.NextMatch()).Success)) {
             $vOther = if ($vAlso.Groups[1].Value -ceq $vSaid) { 'more than once' } else { $vAlso.Groups[1].Value }
             $CODEX_VERSION_PROBE.Faults += "a codex --version probe gave an ambiguous answer (exit code 0): $vSaid in its output and $vOther in its error text" -replace '(?<=\A.{300}).+'
