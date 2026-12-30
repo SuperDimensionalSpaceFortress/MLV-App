@@ -5279,7 +5279,11 @@ def test_workstation_version_check_drops_an_answer_that_is_read_too_late(tmp_pat
             "[IO.File]::WriteAllText($args[1], (ConvertTo-Json -InputObject @($out) -Depth 4 -Compress))\n")
     for (sec, *row), got in zip(cases, _run_fake_time(tmp_path, body, cases)):
         in_time, took = _late_answer_want(sec * 1000, *row)
-        assert got == ["1.0.0" if in_time else "", "" if in_time else "codex.cmd --version gave no answer within %d s" % sec, took], (sec, row, got)
+        # r35 (sol 2): a child that has ended has an exit code, and the reason names it. What was read too late stands behind it.
+        start, answer, hold, _ = row; left = max(0, math.ceil(sec * 1000 - start)); ended = answer <= left
+        closed = ended and hold <= max(0, math.ceil(sec * 1000 - start - answer))
+        late = "codex.cmd --version gave no answer within %d s" % sec + (" (exit code 0)" if ended else "") + (" codex-cli 1.0.0" if closed else "")
+        assert got == ["1.0.0" if in_time else "", "" if in_time else late, took], (sec, row, got)
 
 
 NOT_READ = "error text was not read in time"
@@ -5301,12 +5305,15 @@ def test_workstation_check_counts_no_answer_whose_error_text_was_not_read(tmp_pa
             "[IO.File]::WriteAllText($args[1], (ConvertTo-Json -InputObject @($out) -Depth 4 -Compress))\n")
     for case, (version, why, took) in zip(cases, _run_fake_time(tmp_path, body, cases)):
         sec, answer, hold, code, said, clean = case; limit = sec * 1000
-        ended = answer <= limit; asks = ended and (clean or code != 0); wait = min(1000, max(0, limit - answer)) if asks else 0
-        read = asks and hold <= wait; want_took = min(answer, limit) + (min(hold, wait) if asks else 0)
-        good = ended and code == 0 and want_took < limit and (not clean or (read and not said))
+        # r35: the error text is asked for whenever the child has ended. Without -NoStderr an answer that was there in time stands, whatever
+        # that wait brings; with it the answer needs an error stream that ended in time without text.
+        ended = answer <= limit; wait = min(1000, max(0, limit - answer)) if ended else 0
+        read = ended and hold <= wait; want_took = min(answer, limit) + (min(hold, wait) if ended else 0)
+        good = ended and code == 0 and (want_took < limit and read and not said if clean else answer < limit)
         assert took == want_took and version == ("1.0.0" if good else "") and (why == "") is good, (case, version, why, took)
-        assert (NOT_READ in why) is (asks and not read), (case, why)
-        if asks and not good: assert "(exit code %d)" % code in why or (read and not said), (case, why)
+        if good: continue
+        assert (NOT_READ in why) is (ended and not read), (case, why)
+        assert ("(exit code %d)" % code in why) is ended, (case, why)
         if read and said: assert said in why, (case, why)
 
 
@@ -5318,6 +5325,7 @@ def test_workstation_check_names_the_unread_error_text_when_both_streams_stay_op
              for out in (0, 1, limit - 1, limit, limit + 1, 31000) for err in (0, 1, 999, 1000, 1001, limit - 1, limit, limit + 1, 31000)
              for code in (0, 1) for said in ("", "Error: spawn codex.exe EACCES")]
     assert [10, 0, 31000, 31000, 1, ""] in cases and [30, 0, 31000, 31000, 1, ""] in cases
+    cases.append([30, 0, 31000, 0, 0, ""])  # r35 (sol 2): the reason was "gave no answer within 30 s", without the exit code
     body = ("$script:bounded=$true\nfunction Invoke-GitTraceScrubbed {param($b) & $b}\n" + _fake_time(_ps_function(SETUP_SCRIPT, "Get-CodexCmdVersion"))
             + "$out=foreach($c in (Get-Content -LiteralPath $args[0] -Raw | ConvertFrom-Json)){\n"
             "  $script:now=0.0; $script:answerMs=$c[1]; $script:holdMs=$c[2]; $script:errHoldMs=$c[3]; $script:exitCode=$c[4]; $script:errText=$c[5]; $script:killed=$null\n"
@@ -5330,8 +5338,8 @@ def test_workstation_check_names_the_unread_error_text_when_both_streams_stay_op
         if closed: continue  # the output ended in time: the rows above
         none = "codex.cmd --version gave no answer within %d s" % sec
         read = err <= at - answer
-        # r33: an exit code that is not 0 is named also when the error text is empty.
-        text = "" if not ended or (read and not said and code == 0) else (" (exit code %d) %s" % (code, said if read else "[its %s]" % NOT_READ)).rstrip()
+        # r33, r35: the exit code of a child that has ended is named, also 0 and also when the error text is empty.
+        text = (" (exit code %d) %s" % (code, said if read else "[its %s]" % NOT_READ)).rstrip() if ended else ""
         assert [version, why, took] == ["", none + text, at], (case, why)
 
 
@@ -5375,6 +5383,22 @@ def test_workstation_reports_an_error_text_that_stays_open(tmp_path):
     assert model.startswith("MODEL [] ") and "(exit code 0)" in model and NOT_READ in model, r.stdout
     lines = [l for l in r.stdout.splitlines() if l.startswith("LOG ")]
     assert "NPM" not in r.stdout and len(lines) == 2 and all("NOT VERIFIED" in l and "(exit code 1)" in l and NOT_READ in l for l in lines), r.stdout
+
+
+def test_version_check_takes_the_answer_while_the_error_stream_stays_open(tmp_path):
+    # r35 (sol 1): the child has ended and named its version; a process that it started holds its error stream for 8 s.
+    says = _error_stays_open(tmp_path, "says.py", "codex-cli 2.0.0\n", "npm warn config\n", 0)
+    exe = tmp_path / "codex-pin" / "2.0.0" / "node_modules" / ".bin" / "codex.cmd"; exe.parent.mkdir(parents=True)
+    exe.write_text(f'@echo off\r\n"{PWSH}" -NoProfile -NonInteractive -File "{tmp_path / "says.ps1"}" %*\r\n', encoding="ascii")
+    (tmp_path / "says.ps1").write_text(f"& '{sys.executable}' '{says}'; exit $LASTEXITCODE\n", encoding="ascii")
+    (tmp_path / "pin.json").write_text(json.dumps(GOOD_PIN), encoding="utf-8")
+    state, runs, installed, line, detail = _lane_and_verify(tmp_path, [[str(tmp_path / "pin.json"), str(tmp_path / "codex-pin"), "", ""]] * 2)[0]
+    assert state == "PINNED" and runs and "named 2.0.0, but its " + NOT_READ in detail, (state, detail)
+    assert installed and "codex.cmd reported 2.0.0 in " in line and "[its %s]" % NOT_READ in line, line
+    driver = tmp_path / "packages.ps1"; driver.write_text("$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest\n" + _packages_pin_lines(), encoding="utf-8")
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(driver), str(tmp_path)], text=True, capture_output=True, timeout=60)
+    assert r.returncode == 0 and "NPM" not in r.stdout, (r.stdout, r.stderr)
+    assert "LOG present: codex pin 2.0.0 [its %s]" % NOT_READ in r.stdout and "LOG codex lane pin 2.0.0 : True [its %s]" % NOT_READ in r.stdout, r.stdout
 
 
 def test_codex_version_probe_names_the_exit_code_and_leaves_the_next_probe_its_time(tmp_path):
@@ -5456,6 +5480,102 @@ def test_version_check_takes_only_an_answer_that_names_one_version(tmp_path, rea
         assert [got[0], got[1].rstrip()] == [want, "" if want else why % (gap + said if said else "")], (text[:200], want, got)
 
 
+def _named_versions(text):
+    # Every version that stands behind the word codex-cli on the same line of an error text, read piece by piece.
+    found = []; start = lambda items, keep=bool: items[:next((i for i, x in enumerate(items) if not keep(x)), len(items))]
+    for line in re.split(r"[\r\n]", text):
+        at = line.lower().find("codex-cli")
+        while at >= 0:
+            rest = line[at + 9:]; word = rest.lstrip(); word = word[1:] if word[:1] in ("v", "V") else word
+            parts = start(start(word, lambda c: c in "0123456789.").split("."))
+            if rest[:1].isspace() and len(parts) >= 3:
+                version = ".".join(parts); tail = word[len(version):]
+                if tail[:1] == "-":
+                    names = start(start(tail[1:], lambda c: c == "." or c.isascii() and c.isalnum()).split("."))
+                    if names: version += "-" + ".".join(names)
+                found.append(version)
+            at = line.lower().find("codex-cli", at + 9)
+    return found
+
+
+def _two_stream_answer(out, err):
+    # -> (the version that counts or "", what the reason says about the two texts). `out` names one version by the rule above.
+    version = _version_answer(out); named = _named_versions(err); assert version
+    if not named or named == [version]: return version, ""
+    other = named[0] if named[0] != version else named[1]
+    return "", "gave an ambiguous answer (exit code 0): %s in its output and %s in its error text" % (version, "more than once" if other == version else other)
+
+
+def _two_stream_driver(reader, per_case):
+    # Each case is [seconds, stdout, stderr, ...]. -> [version, the whole reason or note, the time when the check ended]
+    texts = "  $script:outText=$c[1]; $script:errText=$c[2]; " + per_case + "\n"
+    if reader == "lane":
+        return _launcher_probe_driver(texts + "  $v=Get-CodexCliVersion -CodexExe 'x'; $at=$script:now; ,@([string]$v,(Get-CodexVersionProbeNote),$at)\n")
+    return ("$script:bounded=$true\nfunction Invoke-GitTraceScrubbed {param($b) & $b}\n" + _fake_time(_ps_function(SETUP_SCRIPT, "Get-CodexCmdVersion"))
+            + "$out=foreach($c in (Get-Content -LiteralPath $args[0] -Raw | ConvertFrom-Json)){\n  $script:now=0.0\n" + texts +
+            "  $r=Get-CodexCmdVersion -Exe 'codex.cmd' -TimeoutSec $c[0]; ,@($r.Version,\"$($r.Unverified)$(($r | Select-Object Note).Note)\",$script:now)\n}\n"
+            "[IO.File]::WriteAllText($args[1], (ConvertTo-Json -InputObject @($out) -Depth 4 -Compress))\n")
+
+
+ASKED = {"lane": "; a codex --version probe ", "workstation": "codex.cmd --version "}
+
+
+@pytest.mark.parametrize("reader", ["lane", "workstation"])
+def test_version_check_refuses_two_streams_that_name_two_versions(tmp_path, reader):
+    # r35 (sol 1): exit code 0, codex-cli 0.168.0 on stdout and codex-cli 0.160.1 on stderr. Both readers took 0.168.0.
+    new, old = "codex-cli 0.168.0\n", "codex-cli 0.160.1\n"
+    refused = [(new, old), (old, new), (new, "x" * 5000 + "\n" + old), (new, new + old), (new, new + new), (new, "npm warn " + old), (new, "codex-cli v0.160.1"), (new, "codex-cli 0.168.0-alpha.3\n")]
+    taken = [(new, ""), (new, "npm warn config\n"), (old, "npm warn config\n"), (new, new), (old, old), (new, "x" * 5000), (new, "x" * 5000 + "\n" + new), (new, "node 22.1.0\n"), (new, "codex-cli unknown\n")]
+    lines = ["codex-cli 0.168.0"] * 4 + ["codex-cli 0.160.1", "codex-cli 0.168.0-alpha.3", "codex-cli 0.168.0-alpha.3.", "codex-cli 0.168.0.1", "CODEX-CLI 0.160.1", "Codex-Cli v0.168.0", "npm warn codex-cli 0.160.1 is old",
+                                         "npm warn codex-cli 0.168.0, see codex-cli.", "codex-cli 0.168.0 and codex-cli 0.168.1", "codex-cli  \t0.168.0)", "codex-cli unknown", "codex-cli", "codex-cli0.160.1", "codex-cli 0.160"]
+    lines += ["node 22.1.0", "0.160.1", "", "", "warning: config", "warning: config", "warning: config"]
+    rng = random.Random(35)
+    made = [(rng.choice([new, old, "codex-cli 0.168.0-alpha.3\r\n", "note\r\ncodex-cli  0.168.0 \r\n"]),
+             rng.choice(["\n", "\r\n", "\r"]).join(rng.choice(lines) for _ in range(rng.choice([1, 1, 2, 3]))) + rng.choice(["", "\n", "\r\n"])) for _ in range(1500)]
+    pairs = refused + taken + made; wants = [_two_stream_answer(*p) for p in pairs]
+    assert not any(v for v, _ in wants[:len(refused)]) and all(v for v, _ in wants[len(refused):len(refused) + len(taken)])
+    assert 300 < sum(bool(v) for v, _ in wants) < 1200, sum(bool(v) for v, _ in wants)
+    for pair, (version, why), got in zip(pairs, wants, _run_fake_time(tmp_path, _two_stream_driver(reader, ""), [[30, *p] for p in pairs])):
+        assert got == [version, ASKED[reader] + why if why else "", 0], (pair, version, why, got)
+
+
+@pytest.mark.parametrize("reader", ["lane", "workstation"])
+def test_version_check_waits_for_the_error_text_only_inside_its_limit(tmp_path, reader):
+    # r35 (sol 1): something that the child started can hold stderr open. The answer on stdout stands then, the wait ends inside the limit
+    # (the launcher waits at most 250 ms), and the text says that the error text was not read. lane: what the lane itself has left, or null.
+    most = 250 if reader == "lane" else 1000; cases = []
+    for sec in (5, 40) if reader == "lane" else (1, 10, 30):
+        limit = min(10000, sec * 250) if reader == "lane" else sec * 1000
+        for lane in (None, 99, limit + 5) if reader == "lane" else (None,):
+            end = limit if lane is None else min(limit, lane)
+            for first in sorted({0, 1, end // 2, *(max(0, end - k) for k in (most + 1, most, most - 1, 1, 0)), end + 1}):
+                for hold in (0, 1, max(0, end - first - 1), max(0, end - first)):
+                    for err in sorted({0, 1, *(hold + k for k in (0, 1, most - 1, most, most + 1)), *(max(0, end - first + k) for k in (-1, 0, 1)), 31000}):
+                        cases += [[sec, "codex-cli 1.0.0\n", said, first, hold, err, lane] for said in ("", "codex-cli 1.0.0\n", "codex-cli 0.9.0\n")]
+    body = _two_stream_driver(reader, "$script:answerMs=$c[3]; $script:holdMs=$c[4]; $script:errHoldMs=$c[5]" +
+                              ("; if($null -ne $c[6]){$script:CodexShimDeadline=Get-CodexShimDeadline -Ms $c[6]}" if reader == "lane" else ""))
+    stood = 0
+    for case, (version, why, took) in zip(cases, _run_fake_time(tmp_path, body, cases)):
+        sec, _, said, first, hold, err, lane = case; limit = min(10000, sec * 250) if reader == "lane" else sec * 1000
+        end = limit if lane is None else min(limit, lane); at = first + hold
+        assert took <= end, (case, took)
+        if at >= end: assert version == "" and "ambiguous" not in why, (case, version, why); continue
+        wait = min(most, end - at); left = max(0, err - hold); read = left <= wait
+        assert took == at + min(left, wait), (case, took)
+        if read and "0.9.0" in said: want = ["", ASKED[reader] + "gave an ambiguous answer (exit code 0): 1.0.0 in its output and 0.9.0 in its error text"]
+        elif read: want = ["1.0.0", ""]
+        else: want = ["1.0.0", ASKED[reader] + "named 1.0.0, but its error text was not read in time" if reader == "lane" else " [its error text was not read in time]"]; stood += 1
+        assert [version, why] == want, (case, version, why)
+    assert stood > 100, stood
+
+
+@pytest.mark.parametrize("reader", ["lane", "workstation"])
+def test_version_check_keeps_an_answer_whose_error_text_cannot_be_read(tmp_path, reader):
+    got = _run_fake_time(tmp_path, _two_stream_driver(reader, "$script:fault='stderr'"), [[30, "codex-cli 1.0.0\n", said] for said in ("", "codex-cli 0.9.0\n")])
+    assert got == [["1.0.0", ASKED[reader] + "named 1.0.0, but its error text could not be read: error-text-was-lost" if reader == "lane"
+                    else " [its error text could not be read: error-text-was-lost]", 0]] * 2, got
+
+
 @pytest.mark.parametrize("stream", ["error", "output"])
 @pytest.mark.parametrize("reader", ["lane", "workstation"])
 def test_version_check_formats_only_the_start_of_a_long_text(tmp_path, reader, stream):
@@ -5508,7 +5628,7 @@ def test_workstation_check_keeps_the_exit_code_when_a_stream_cannot_be_read(tmp_
         lost = " (exit code %d) [its error text could not be read: error-text-was-lost]" % code + (" codex-cli 1.0.0" if closed else "")
         if answer > limit: want = ["", late]
         elif stream == "stdout": want = ["", "codex.cmd --version could not be started or read (exit code %d): output-was-lost" % code]
-        elif closed and code == 0 and not clean: want = ["1.0.0", ""] if answer + hold < limit else ["", late]
+        elif closed and code == 0 and not clean: want = ["1.0.0", ""] if answer + hold < limit else ["", late + lost]
         else: want = ["", ("codex.cmd --version gave no usable answer" if answer + hold < limit else late) + lost]
         assert [version, why] == want, (case, version, why)
 
@@ -5739,7 +5859,10 @@ SETUP_SCRIPT = ROOT / "tools" / "workstation" / "Setup-MlvWorkstation.ps1"
 CODEX_CMD_ANSWERS = {"installed": "@echo codex-cli 2.0.0\r\n", "older-version-in-the-folder": "@echo codex-cli 1.0.0\r\n",
                      "no-answer": "@echo off\r\n", "fails": "@echo codex-cli 2.0.0\r\n@exit /b 3\r\n",
                      # r33 (sol 1)
-                     "two-versions": "@echo codex-cli 2.0.0\r\n@echo codex-cli 1.0.0\r\n", "not-a-version": "@echo codex-cli unknown\r\n"}
+                     "two-versions": "@echo codex-cli 2.0.0\r\n@echo codex-cli 1.0.0\r\n", "not-a-version": "@echo codex-cli unknown\r\n",
+                     # r35 (sol 1): with the older version on stdout, Packages ran npm over the file.
+                     "two-streams": "@echo codex-cli 2.0.0\r\n@echo codex-cli 1.0.0 1>&2\r\n", "two-streams-older-first": "@echo codex-cli 1.0.0\r\n@echo codex-cli 2.0.0 1>&2\r\n",
+                     "installed-with-a-warning": "@echo codex-cli 2.0.0\r\n@echo npm warn config 1>&2\r\n"}
 # r26 (sol 3): a pin that lanes run: a codex.cmd they can start, and a list that holds the model of the lane.
 LANE_MODEL = "gpt-6.2-sol"
 GOOD_PIN = {"version": "2.0.0", "windowsSandbox": "elevated", "probedModels": [LANE_MODEL]}
@@ -5865,6 +5988,9 @@ def test_workstation_verify_and_the_launcher_agree_on_every_codex_cmd(tmp_path):
             "argument-after-the-script": good.replace(" %*", " -Extra %*"), "variable": good.replace("-NoProfile", "%NOTHING% -NoProfile"), "caret": good.replace("-NoProfile", "^-NoProfile"),
             "at-sign": "@" + line, "not-ascii": "@rem \u00e9\r\n" + good, "npm-no-script": _NPM_SHIM, "npm-extra-line": npm + "@rem\r\n",
             "two-versions": good.replace(child, str(two))}
+    for name, said in (("two-streams", "codex-cli 1.0.0"), ("same-version-on-both-streams", "codex-cli 2.0.0"), ("warning-on-the-error-stream", "npm warn config")):  # r35 (sol 1)
+        script = tmp_path / (name + ".ps1"); script.write_text("[Console]::Out.Write(\"codex-cli 2.0.0`n\"); [Console]::Error.Write(\"%s`n\"); exit 0\n" % said, encoding="ascii")
+        rows[name] = good.replace(child, str(script))
     cases = []
     (tmp_path / "pin.json").write_text(json.dumps(GOOD_PIN), encoding="utf-8")
     todo = [(name, text, "", "") for name, text in rows.items()] + [("npm-batch-node-first", npm, f"{batch};{path}", ""), ("npm-relative-entry", npm, f"rel;;{path}", ""),
@@ -5884,8 +6010,10 @@ def test_workstation_verify_and_the_launcher_agree_on_every_codex_cmd(tmp_path):
     state, _, _, line, detail = got["two-versions"]
     assert state == "PIN_VERSION_MISMATCH" and "ended with exit code 0 and no single version: codex-cli 2.0.0 codex-cli 1.0.0" in detail, got["two-versions"]
     assert "NOT VERIFIED" in line and "gave no usable answer (exit code 0) codex-cli 2.0.0 codex-cli 1.0.0" in line, line
+    state, _, _, line, detail = got["two-streams"]; ambiguous = "gave an ambiguous answer (exit code 0): 2.0.0 in its output and 1.0.0 in its error text"
+    assert state == "PIN_VERSION_MISMATCH" and ambiguous in detail and "NOT VERIFIED" in line and ambiguous in line, got["two-streams"]
     in_use = {name for name, row in got.items() if row[1]}
-    assert {"good", "no-echo-line", "upper-case", "blank-lines", "line-feeds", "bare-program", "full-path"} <= in_use, got
+    assert {"good", "no-echo-line", "upper-case", "blank-lines", "line-feeds", "bare-program", "full-path", "same-version-on-both-streams", "warning-on-the-error-stream"} <= in_use, got
     assert not shutil.which("node") or {"npm", "npm-line-feeds", "node-line", "npm-relative-entry"} <= in_use, got
     assert "sol" not in in_use and "is neither npm's shim nor one line" in got["sol"][3] and "does not end in exactly one unquoted '%*'" in got["sol"][4], got["sol"]
 
@@ -6095,12 +6223,14 @@ def test_workstation_packages_and_the_named_pin_line_read_the_installed_version(
     driver.write_text("$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest\n" + _packages_pin_lines(), encoding="utf-8")
     r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(driver), str(tmp_path)], text=True, capture_output=True, timeout=60)
     assert r.returncode == 0, (r.stdout, r.stderr)
-    good = case == "installed"
-    assert ("LOG present: codex pin 2.0.0" in r.stdout) is good, r.stdout
+    good = case.startswith("installed")
+    assert ("LOG present: codex pin 2.0.0\n" in r.stdout) is good, r.stdout
     # r27 (sol 4): a codex.cmd that fails or names no version is there, so nothing is installed over it.
     unverified = {"fails": "codex.cmd --version gave no usable answer (exit code 3) codex-cli 2.0.0", "no-answer": "codex.cmd --version gave no usable answer (exit code 0)",
                   "two-versions": "codex.cmd --version gave no usable answer (exit code 0) codex-cli 2.0.0 codex-cli 1.0.0",
-                  "not-a-version": "codex.cmd --version gave no usable answer (exit code 0) codex-cli unknown"}.get(case)
+                  "not-a-version": "codex.cmd --version gave no usable answer (exit code 0) codex-cli unknown",
+                  "two-streams": "codex.cmd --version gave an ambiguous answer (exit code 0): 2.0.0 in its output and 1.0.0 in its error text",
+                  "two-streams-older-first": "codex.cmd --version gave an ambiguous answer (exit code 0): 1.0.0 in its output and 2.0.0 in its error text"}.get(case)
     assert ("@openai/codex@2.0.0" in r.stdout) is (case == "older-version-in-the-folder"), r.stdout
     if unverified:
         assert "LOG codex pin 2.0.0 NOT VERIFIED, left as it is: %s\n" % unverified in r.stdout and "LOG codex lane pin 2.0.0 : NOT VERIFIED (%s)" % unverified in r.stdout, r.stdout
