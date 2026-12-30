@@ -29,7 +29,7 @@
 #   UNKNOWN pr=<n|-> reason=<why>                                                              (a failed or unreadable call is never "no asks")
 #   WATCH_DONE new=<n> unknown=<n> unhandled=<n> calls=<n> not_modified=<n>                       (last line of a watch pass; WARN state-delivered-mark-not-saved may follow it)
 #   -AssertNoUnhandled: UNHANDLED pr=<n> src=<issue|review> comment=<id> ask_utc=<utc> ... then ASSERT pr=<n> unhandled=<k> unknown=<u>
-# Exit: 0 clean | 10 new ask(s) (watch) or unhandled ask(s) (assert) | 20 anything UNKNOWN (wins over 10) | 2 refused start (state file inside the worktree, or the fixture log).
+# Exit: 0 clean | 10 new ask(s) (watch) or unhandled ask(s) (assert) | 20 anything UNKNOWN (wins over 10) | 2 refused start (state file inside the worktree, the fixture log, or a name that ends in .tmp or .lock).
 # Every gh call is bounded (-GhTimeoutSec 1..3600, process tree killed on overrun); -MaxPages 1..100, -Concurrency 1..64. ASCII only, PowerShell 7.5+ (refused by name below it).
 # -FixtureDir test seam: <key>.resp.txt holds the raw `gh api -i` text for key open-prs | issues-<n> | pulls-<n> (page N>1: <key>.p<N>); absent or FAIL = a failed call; requests are logged to requests.log.
 #   The k-th request (k >= 2, counted per pass) of one name reads <name>.r<k>.resp.txt when that file exists, so a fixture can change between two reads of the same page.
@@ -111,6 +111,11 @@ $stateFull = Resolve-RealPath $stateFull
 # The fixture seam logs every request to <FixtureDir>\requests.log: a state file there would be written by assert too (A21).
 if ($FixtureDir -and [string]::Equals($stateFull, (Resolve-RealPath (Join-Path $FixtureDir 'requests.log')), [StringComparison]::OrdinalIgnoreCase)) {
     Write-Output "ERROR state-file-is-the-fixture-request-log state=$stateFull"
+    exit 2
+}
+# The lock and the temporary file sit beside the state file under fixed names (<state>.lock, <state>.tmp): a state file with such a name could be another watcher's (r16, pass 14 A1).
+if ($stateFull -match '(?i)\.(?:tmp|lock)(?::[^\\/]*)?$') {
+    Write-Output "ERROR state-file-name-reserved state=$stateFull (a name that ends in .tmp or .lock belongs to the state file beside it)"
     exit 2
 }
 if ($script:LinkUnresolved) {
@@ -589,6 +594,9 @@ function Test-ForeignToken([string]$Tok, [long]$Pr) {
 # (it is cut, and an id inside it makes the reply targeted at something that is no comment here), a token with parentheses is judged whole (https://example.com/(notes)#issuecomment-1 is one
 # foreign URL), and a comment id that is glued to other text, or sits on a path that is not a PR/issue page or a comments API path of this repository, names nothing here.
 $script:CommentIdRx = '(?i)(?:issuecomment-|discussion_r|/comments/)\d'
+# the prose form ("comment 5000001", "comment: 5000001"); inside an address it names nothing, whatever follows the digits (r16, pass 14 A6)
+$script:ProseRefRx = '(?i)(?<![\w-])comment(?:\s+id)?(?:\s*[:#=]\s*|\s+)\d{6}'
+$script:ProseIdRx = '(?i)(?<![\w-])comment(?:\s+id)?(?:\s*[:#=]\s*|\s+)(\d{6,})(?![\w\-])'
 # r12 (pass 12 A4): the LOCAL host is the repository's own, the one gh reads (GH_HOST; unset = github.com), never github.com by default: on a GitHub Enterprise host a
 # github.com URL names another repository, and that host's own URLs (web pages, and its REST API under /api/v3) name comments here. Set from GH_HOST below.
 function Set-RefHost([string]$HostName) {
@@ -626,6 +634,7 @@ function Remove-ForeignRefs([string]$Body, [long]$Pr) {
         $dec = Get-DecodedToken $bare
         $blank = $false
         if (Test-ForeignToken $dec $Pr) { $blank = $true }
+        elseif ($dec.Contains('/') -and $dec -match $script:ProseRefRx) { $blank = $true }
         elseif ($dec -match $script:CommentIdRx) {
             $qm = [regex]::Match($dec, '\?[^#]*')
             $hi = $dec.IndexOf('#')
@@ -640,12 +649,12 @@ function Remove-ForeignRefs([string]$Body, [long]$Pr) {
                 if ($dec.Contains('/') -and $pathPart -cnotmatch $script:CanonWebPath -and $pathPart -cnotmatch $script:CanonApiPath) { $blank = $true }
                 # a fragment glued to other text ("(notes)#issuecomment-1") is no address
                 elseif (-not $dec.Contains('/') -and $dec -match '(?i)[^#\s]#(?:issuecomment-|discussion_r)\d') { $blank = $true }
-                # r12 (pass 12 A3): a fragment that holds a comment id IS the address, so nothing may follow the id ("#issuecomment-1/notes", "#issuecomment-1_2", "#issuecomment-1?x")
-                elseif ($hi -ge 0 -and $dec.Substring($hi + 1) -match '(?i)(?:issuecomment-|discussion_r)\d' -and $dec.Substring($hi + 1) -notmatch '(?i)^(?:issuecomment-|discussion_r)\d+$') { $blank = $true }
+                # r12 (pass 12 A3): a fragment that holds a comment id, in any form (r16: "#notes/comments/1"), IS the address, so nothing may follow the id ("#issuecomment-1/notes", "#issuecomment-1_2", "#issuecomment-1?x")
+                elseif ($hi -ge 0 -and $dec.Substring($hi + 1) -match $script:CommentIdRx -and $dec.Substring($hi + 1) -notmatch '(?i)^(?:issuecomment-|discussion_r)\d+$') { $blank = $true }
             }
         }
         if ($blank) {
-            if ($dec -match $script:CommentIdRx) { $script:ForeignHit = $true }
+            if ($dec -match $script:CommentIdRx -or $dec -match $script:ProseRefRx) { $script:ForeignHit = $true }
             [void]$sb.Append($lead).Append(' ')
         } else { [void]$sb.Append($lead).Append($dec).Append($trail) }
         $last = $m.Index + $m.Length
@@ -660,8 +669,8 @@ function Remove-ForeignRefs([string]$Body, [long]$Pr) {
 # r13: whether a line is lazy is asked of the CommonMark parser itself (Markdig, the one the scan uses), never of line patterns: only paragraph text left open takes a lazy
 # line, so a heading, a fence and its content, an HTML block or comment, indented code, a setext underline or a line that starts a block of its own all end the quote
 # (pass 7 A8, r10 sol r8 B5, r12 A6). A document the parser refuses (nested deeper than 128) reads the line as quoted: a doubt keeps the ask open.
-# The quote marks of a quoted line, with any list markers in front of them ("- > a", "1. - > a"), taken off before the line is compared or searched.
-$script:QuoteMarkRx = '^(?:(?:[-*+]|\d{1,9}[.)])\s+)*(?:>\s*)+'
+# The quote marks of a quoted line, with any list markers in front of them or between them ("- > a", "1. - > a", "> - > a"), taken off before the line is compared or searched.
+$script:QuoteMarkRx = '^(?:(?:(?:[-*+]|\d{1,9}[.)])\s+)*(?:>\s*)+)+'
 # The character spans of the outermost quotes, in text order: read once per body, so a long body costs one walk, never one per line.
 function Get-QuoteSpans($Document) {
     $spans = [Collections.Generic.List[object]]::new()
@@ -696,6 +705,20 @@ function Get-QuoteFlags([string[]]$Lines) {
     }
     return , $flags
 }
+# Which lines CommonMark renders inside a blockquote (r16, pass 14 A4). Get-QuoteFlags is the careful reading: it also flags a ">" line of a code block or a comment, so nothing in it
+# counts as authored. Such a line quotes nothing, though, so it must not name an ask either. A body the parser refuses quotes nothing for sure.
+function Get-BlockquoteFlags([string[]]$Lines) {
+    $count = @($Lines).Count; $flags = [bool[]]::new($count); $pos = 0; $next = 0
+    try { $spans = Get-QuoteSpans ([Markdig.Markdown]::Parse(($Lines -join "`n"))) } catch { return , $flags }
+    for ($i = 0; $i -lt $count; $i++) {
+        $line = [string]$Lines[$i]
+        $at = $pos + $line.Length - $line.TrimStart().Length
+        while ($next -lt $spans.Count -and $spans[$next].End -lt $at) { $next++ }
+        $flags[$i] = $next -lt $spans.Count -and $spans[$next].Start -lt $pos + $line.Length
+        $pos += $line.Length + 1
+    }
+    return , $flags
+}
 function Split-AuthoredQuoted([string]$Body) {
     $a = [Collections.Generic.List[string]]::new(); $q = [Collections.Generic.List[string]]::new()
     $lines = @($Body -split '\r?\n'); $flags = Get-QuoteFlags $lines
@@ -714,7 +737,7 @@ function Get-NamedCommentIds([string]$Body, [long]$Pr) {
     # (a bare /comments/ or prose); an untyped id that matches asks in both namespaces is ambiguous and resolves neither (Get-UnhandledAsks).
     foreach ($pt in @(@('i', '(?i)(?<![\w-])issuecomment-(\d+)(?![\w\-])'), @('r', '(?i)(?<![\w-])discussion_r(\d+)(?![\w\-])'),
             @('i', '(?i)(?<![\w-])issues/comments/(\d+)(?![\w\-])'), @('r', '(?i)(?<![\w-])pulls/comments/(\d+)(?![\w\-])'), @('c', '(?i)(?<!issues|pulls)/comments/(\d+)(?![\w\-])'),
-            @('c', '(?i)(?<![\w-])comment(?:\s+id)?(?:\s*[:#=]\s*|\s+)(\d{6,})(?![\w\-])'))) {
+            @('c', $script:ProseIdRx))) {
         foreach ($m in [regex]::Matches($Body, $pt[1])) { $v = "$($pt[0]):$($m.Groups[1].Value)"; if (-not $ids.Contains($v)) { $ids.Add($v) } }
     }
     return $ids.ToArray()
@@ -727,10 +750,11 @@ function Get-LineHashes([string]$Body, [bool]$Quoted) {
     $hs = [Collections.Generic.List[string]]::new()
     $over = $false
     $lines = @($Body -split '\r?\n'); $flags = Get-QuoteFlags $lines
+    $real = if ($Quoted -and $flags -contains $true) { Get-BlockquoteFlags $lines } else { $null }
     for ($i = 0; $i -lt $lines.Count; $i++) {
         $t = $lines[$i].TrimStart()
         $isQuote = $flags[$i]
-        if ($isQuote -ne $Quoted) { continue }
+        if ($isQuote -ne $Quoted -or ($isQuote -and -not $real[$i])) { continue }
         if ($isQuote) { $t = $t -replace $script:QuoteMarkRx, '' }
         $s = ($t.ToLowerInvariant() -replace '\s+', ' ').Trim()
         if ($s.Length -lt 20) { continue }
@@ -920,13 +944,15 @@ function Read-StateText {
     return [IO.File]::ReadAllText($stateFull, [Text.Encoding]::UTF8)
 }
 # r16 (pass 13 A4): assert holds no lock, so a watcher may save between its read of the state and its last read of GitHub. That save may hold a comment that was deleted since and
-# is in neither thing assert read, so a state that is not the same text at the end is no history to decide from. (The watcher itself reads the state under its lock.)
+# is in neither thing assert read, so a state that is not the same text, last written at the same moment, is no history to decide from (pass 14 A2: the old text put back is a second
+# replacement; a pass that changes nothing writes nothing, see Save-State). The watcher itself reads the state under its lock.
 # LIMIT: a watcher pass that has read a comment but not saved it yet is not on disk; for this assert that comment was never seen.
 function Test-StateReplaced {
-    try { $now = Read-StateText } catch { return $true }
+    try { $now = Read-StateText; if ([IO.File]::GetLastWriteTimeUtc($stateFull) -ne $stateStamp) { return $true } } catch { return $true }
     return [bool]((($null -eq $now) -ne ($null -eq $stateText)) -or -not [string]::Equals([string]$now, [string]$stateText, [StringComparison]::Ordinal))
 }
 $stateText = $null
+$stateStamp = [IO.File]::GetLastWriteTimeUtc($stateFull)   # taken before the text, so a save between the two reads as a change (no file has the fixed date of 1601)
 if (Test-Path -LiteralPath $stateFull -PathType Leaf) {
     # A state file that EXISTS but cannot be read right now (locked, permission, I/O) is not an empty state: starting from empty would stage every open ask again and then overwrite
     # the real state once it is readable. The watch stops UNKNOWN and leaves the file alone (A12). Assert stops too (pass 5 A2): the state holds the rows it would need to see a deleted
@@ -977,10 +1003,11 @@ function ConvertTo-HistoryEntry($Entry, [bool]$KeepSig = $true) {
         if ($r -isnot [hashtable] -or $r['id'] -isnot [string] -or $r['id'] -notmatch '^\d{1,20}$') { $lost = $true; continue }
         $c = ToUtc $r['created']; $u = ToUtc $r['updated']
         if ($null -eq $c -or $null -eq $u -or $u -lt $c) { $lost = $true; continue }
-        $h = @{ id = $r['id']; created = (Fmt $c); updated = (Fmt $u); kind = 'edited'; ids = @(); qh = @(); qx = $false; qr = $false; lh = @(); lx = $false; tomb =($r['tomb'] -is [bool] -and $r['tomb']) }
-        # an edit flag or a sig of the wrong type cannot say what it knew: that row's edit history is lost
-        if ($r.ContainsKey('ed') -and $r['ed'] -isnot [bool]) { $lost = $true } elseif ($r['ed']) { $h.ed = $true }
-        if ($r.ContainsKey('sig') -and $r['sig'] -isnot [string]) { $lost = $true } elseif ($KeepSig -and $r['sig'] -is [string] -and $r['sig'] -ne '') { $h.sig = $r['sig'] }
+        $h = @{ id = $r['id']; created = (Fmt $c); updated = (Fmt $u); kind = 'edited'; ids = @(); qh = @(); qx = $false; qr = $false; lh = @(); lx = $false; tomb = ($r['tomb'] -is [bool] -and $r['tomb']) }
+        # an edit flag or a sig that is missing or of the wrong type cannot say what it knew: that row's edit history is lost (r16, pass 14 A7: every row is written with both)
+        $h.ed = $false; $h.sig = ''
+        if ($r['ed'] -isnot [bool]) { $lost = $true } else { $h.ed = $r['ed'] }
+        if ($r['sig'] -isnot [string]) { $lost = $true } elseif ($KeepSig) { $h.sig = $r['sig'] }
         $rows.Add($h)
     }
     $e = @{ etag = ''; multipage = $false; rows = @($rows) }
@@ -1049,9 +1076,12 @@ function Save-State {
         if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
         # a replacement would split a hard-linked name off into a file of its own (pass 7 A13): such a state is not written
         if (Test-StateHardLinked) { return $false }
+        $text = [string]($state | ConvertTo-Json -Depth 10)
+        # the file already holds exactly this: a pass that changed nothing writes nothing, so it is no change to an assert either (r16, pass 14 A2)
+        if ([string]::Equals((Read-StateText), $text, [StringComparison]::Ordinal)) { return $true }
         # one name, owned by the holder of the lock: a save that fails half-way leaves one file, and the next save writes over it and moves it away (r16, pass 13 A8)
         $tmp = "$stateFull.tmp"
-        [IO.File]::WriteAllText($tmp, ($state | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText($tmp, $text, [Text.UTF8Encoding]::new($false))
         [IO.File]::Move($tmp, $stateFull, $true)
         return $true
     } catch { return $false }
@@ -1080,8 +1110,8 @@ function Test-CachedRow($R, [string]$Shape) {
     # qx and qr are written on every row of this binding: a row without them is not a row this watcher wrote (pass 5 A7)
     foreach ($k in 'qx', 'qr') { if (-not $R.ContainsKey($k) -or $R[$k] -isnot [bool]) { return $false } }
     if ($R.ContainsKey('tomb') -and $R['tomb'] -isnot [bool]) { return $false }
-    if ($R.ContainsKey('sig') -and $R['sig'] -isnot [string]) { return $false }
-    if ($R.ContainsKey('ed') -and $R['ed'] -isnot [bool]) { return $false }
+    # every row says whether it is known to be edited and what it was read as; only a history row may hold an empty sig (r16, pass 14 A7)
+    if ($R['ed'] -isnot [bool] -or $R['sig'] -isnot [string] -or ($R['sig'] -eq '' -and $R['kind'] -cne 'edited')) { return $false }
     # an ask carries its body digest (the wake key needs it); no other row has one
     if ($R['kind'] -ceq 'ask') { if ($R['bh'] -isnot [string] -or $R['bh'] -cnotmatch '^[0-9a-f]{16}$') { return $false } }
     elseif ($R.ContainsKey('bh')) { return $false }
@@ -1245,7 +1275,7 @@ function Invoke-Pass([int]$PassNo) {
                         # never earlier than the row's own last revision or its creation: the host clock may have stepped back (pass 5 A12)
                         $seenGone = $goneAt
                         foreach ($tv in @((ToUtc $old['created']), (ToUtc $old['updated']))) { if ($null -ne $tv -and $tv -gt $seenGone) { $seenGone = $tv } }
-                        $kept.Add(@{ id = [string]$old['id']; created = [string]$old['created']; updated = (Fmt $seenGone); kind = 'edited'; ids = @(); qh = @(); qx = $false; qr = $false; lh = @(); lx = $false; tomb = $true })
+                        $kept.Add(@{ id = [string]$old['id']; created = [string]$old['created']; updated = (Fmt $seenGone); kind = 'edited'; ids = @(); qh = @(); qx = $false; qr = $false; lh = @(); lx = $false; ed = $false; sig = ''; tomb = $true })
                     }
                 }
                 $pe[$ep] = @{ etag = $res.etag; multipage = [bool]$res.multipage; rows = @($kept) }
