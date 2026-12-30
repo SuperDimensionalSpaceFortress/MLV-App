@@ -5330,7 +5330,8 @@ def test_workstation_check_names_the_unread_error_text_when_both_streams_stay_op
         if closed: continue  # the output ended in time: the rows above
         none = "codex.cmd --version gave no answer within %d s" % sec
         read = err <= at - answer
-        text = "" if not ended or (read and not said) else " (exit code %d) %s" % (code, said if read else "[its %s]" % NOT_READ)
+        # r33: an exit code that is not 0 is named also when the error text is empty.
+        text = "" if not ended or (read and not said and code == 0) else (" (exit code %d) %s" % (code, said if read else "[its %s]" % NOT_READ)).rstrip()
         assert [version, why, took] == ["", none + text, at], (case, why)
 
 
@@ -5415,10 +5416,11 @@ def test_codex_version_probe_note_never_waits_past_the_deadline_of_the_lane(tmp_
 
 
 def _version_answer(text):
-    # The rule of a version answer, word by word: one line starts with the word codex-cli, nothing stands before it, and one version follows.
-    named = [l for l in text.split("\n") if l.split() and l.split()[0].lower() == "codex-cli"]
-    if len(text) > 4096 or len(named) != 1 or named[0][0].isspace() or len(named[0].split()) != 2: return ""
-    version = named[0].split()[1]; core, dash, rest = version.partition("-"); digits = set("0123456789")
+    # The rule of a version answer, word by word: codex-cli stands in the text once, as the first word of a line, and one version follows it there.
+    if len(text) > 4096 or text.lower().count("codex-cli") != 1: return ""
+    line = next(l for l in re.split(r"[\r\n]", text) if "codex-cli" in l.lower()); words = line.split()
+    if line[0].isspace() or len(words) != 2 or words[0].lower() != "codex-cli": return ""
+    version = words[1]; core, dash, rest = version.partition("-"); digits = set("0123456789")
     good = len(core.split(".")) == 3 and all(n and set(n) <= digits for n in core.split("."))
     return version if good and (not dash or rest and all(c == "." or c.isascii() and c.isalnum() for c in rest)) else ""
 
@@ -5426,18 +5428,20 @@ def _version_answer(text):
 def _version_answers():
     lines = ["codex-cli 1.0.0"] * 6 + ["codex-cli 0.160.1", "codex-cli 1.0.0-alpha.3", "codex-cli  1.0.0 \t", "codex-cli unknown", "codex-cli", "codex-cli v1.0.0", "codex-cli 1.0", "codex-cli 1.0.0.0",
                                        "codex-cli 1.0.0-", "codex-cli 1.0.0-a_b", "codex-cli 1.0.0 (abc)", "codex-cli 1.0.0 codex-cli 0.160.1", " codex-cli 0.160.1", "\tcodex-cli", "CODEX-CLI 0.160.1",
-                                       "npm warn old", "npm warn old", "", "", "codex-clip 2.0.0", "codex-cli: news", "see codex-cli 3.0.0", "1.0.0", "error"]
+                                       "npm warn old", "npm warn old", "", "", "codex-clip 2.0.0", "codex-cli: news", "see codex-cli 3.0.0", "\x1b[0mcodex-cli 0.160.1", "1.0.0", "error"]
     rng = random.Random(33)
-    made = [rng.choice(["\n", "\r\n"]).join(rng.choice(lines) for _ in range(rng.choice([1, 2, 2, 3, 4]))) + rng.choice(["", "\n", "\r\n", "\n\n"]) for _ in range(1500)]
+    made = [rng.choice(["\n", "\n", "\r\n", "\r\n", "\r", "\v"]).join(rng.choice(lines) for _ in range(rng.choice([1, 2, 2, 3, 4]))) + rng.choice(["", "\n", "\r\n", "\n\n"]) for _ in range(1500)]
     long = [("x" * n + "\ncodex-cli 1.0.0\n", "codex-cli 1.0.0\n" + "x\n" * (n // 2)) for n in (4078, 4079, 4080, 4081, 9000)]
-    return ["codex-cli 0.168.0\n", "codex-cli 0.168.0\ncodex-cli 0.160.1\n", "codex-cli unknown\n"] + [t for pair in long for t in pair] + made
+    # The fourth text is the adversary's input: the second version follows a bare carriage return.
+    return ["codex-cli 0.168.0\n", "codex-cli 0.168.0\ncodex-cli 0.160.1\n", "codex-cli unknown\n",
+            "codex-cli 0.168.0\nbanner\rcodex-cli 0.160.1\n"] + [t for pair in long for t in pair] + made
 
 
 @pytest.mark.parametrize("reader", ["lane", "workstation"])
 def test_version_check_takes_only_an_answer_that_names_one_version(tmp_path, reader):
     # r33 (sol 1): both readers took the first of two versions, and Verify's and Packages' reader took the word "unknown" for a version.
     texts = _version_answers(); wants = [_version_answer(t) for t in texts]
-    assert wants[:3] == ["0.168.0", "", ""] and 200 < sum(map(bool, wants)) < 1300, sum(map(bool, wants))
+    assert wants[:4] == ["0.168.0", "", "", ""] and 150 < sum(map(bool, wants)) < 1300, sum(map(bool, wants))
     if reader == "lane":
         body = _launcher_probe_driver("  $script:outText=$c[1]; $v=Get-CodexCliVersion -CodexExe 'x'; ,@([string]$v,(Get-CodexVersionProbeNote))\n")
         why = "; a codex --version probe ended with exit code 0 and no single version%s"; gap = ": "
@@ -5461,7 +5465,8 @@ def test_version_check_formats_only_the_start_of_a_long_text(tmp_path, reader, s
     cases = [[5, "ab ", sizes[0], True]] + [[5, unit, size, False] for unit in units.values() for size in sizes]
     # A failed check with a long error text, or one that ended well with a long output that names no version.
     code = 1 if stream == "error" else 0; after = {"error": "codex-cli 1.0.0", "output": ""}[stream]
-    each = ("  $long=[Text.StringBuilder]::new().Insert(0,$c[1],[int]($c[2]/$c[1].Length)).ToString()\n"
+    # The text ends with EACCES: a word that far behind the cut is not in the reason, also when only blanks stand before it.
+    each = ("  $long=[Text.StringBuilder]::new().Insert(0,$c[1],[int]($c[2]/$c[1].Length)).ToString()+'EACCES'\n"
             "  $script:exitCode=" + str(code) + ("; $script:errText=$long\n" if stream == "error" else "; $script:outText=$long\n") +
             "  $said=''; $took=foreach($k in 1,2,3){\n"
             "    if($c[3]){ $w=[Diagnostics.Stopwatch]::StartNew(); [void]($long -replace '\\s+',' ') }\n"
@@ -5480,7 +5485,9 @@ def test_version_check_formats_only_the_start_of_a_long_text(tmp_path, reader, s
         why = "codex.cmd --version gave no usable answer (exit code %d)" % code; gap = " "
     (one_pass, _), *got = _run_fake_time(tmp_path, body, cases)
     for (_, unit, size, _), (took, said) in zip(cases[1:], got):
-        start = (unit * 4096)[:4096]; text = " ".join((start + " " + after).split())[:300].rstrip()
+        start = (unit * 4096)[:4096]
+        if not start.strip() and reader == "workstation" and stream == "error": start = "[its error text starts with 4096 blank characters]"
+        text = " ".join((start + " " + after).split())[:300].rstrip()
         assert said.rstrip() == why + (gap + text if text else ""), (unit, size, said)
         assert took < one_pass / 2, (unit, size, took, one_pass)
 
