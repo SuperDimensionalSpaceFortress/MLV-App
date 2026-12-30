@@ -1119,6 +1119,19 @@ ReceiptSettings ungraded(int lastFrame)
     return receipt;
 }
 
+// A receipt whose baseline holds another chroma smoothing than itself: the solver samples with 3, and its grade lands with 1.
+ReceiptSettings restoredBaseline(int lastFrame)
+{
+    ReceiptSettings receipt = ungraded(lastFrame);
+    receipt.setChromaSmooth(3);
+    receipt.setLookAssistBaselineValid(true);
+    receipt.setLookAssistBaselineTemperature(-1);
+    receipt.setLookAssistBaselineRawBlack(-1);
+    receipt.setLookAssistBaselineRawWhite(-1);
+    receipt.setLookAssistBaselineChromaSmooth(1);
+    return receipt;
+}
+
 using CurveSampling = ReceiptApplier::CurveSampling;
 
 // The private solve of MainWindow::applyLookAssistToReceipt() and of a batch export.
@@ -1324,6 +1337,24 @@ TEST(LookAssistSamplerProcess, AWhiteOverTheRangeGivesNoCurveInTheExportOrTheBac
     const Arm made = runArm(cut, {});
     std::printf("white cut to the range: %s\n", made.result.curve.serialize().toStdString().c_str());
     ASSERT_TRUE(made.result.success);   // so a background clip that took its white from the receipt would show
+
+    // The rest of the next test, whose arms with that chroma smoothing are too long for one hosted shard: the child gives the curve
+    // that is compared with the export's there, and the receipt's own chroma smoothing would give another.
+    const QTemporaryDir dir;
+    const QString path = manualLensClip(dir, largeClip(), dusk);
+    ASSERT_FALSE(path.isEmpty());
+    Solve restored(path, restoredBaseline(last), CurveSampling::Deferred);
+    ASSERT_TRUE(restored.ok);
+    const std::string expected = runArm(restored.job(path, last, 4), {}).result.curve.serialize().toStdString();
+    ASSERT_FALSE(expected.empty());
+    const Arm child = runArm(restored.job(path, last, 4), childFor(path));
+    ASSERT_TRUE(child.result.sampledInChild);
+    ASSERT_EQ(expected, child.result.curve.serialize().toStdString());
+    const Sampler::Job own = fromTheReceipt(path, restored);
+    ASSERT_EQ(1, own.solverRaw.chromaSmooth);
+    const std::string ownCurve = runArm(own, {}).result.curve.serialize().toStdString();
+    std::printf("the solver's blur      : %s\nthe receipt's own blur : %s\n", expected.c_str(), ownCurve.c_str());
+    ASSERT_TRUE(!ownCurve.empty() && ownCurve != expected);
 }
 
 TEST(LookAssistSamplerProcess, TheBackgroundCurveStartsFromTheSolversRawState)
@@ -1333,29 +1364,16 @@ TEST(LookAssistSamplerProcess, TheBackgroundCurveStartsFromTheSolversRawState)
     const QTemporaryDir dir;
     const QString path = manualLensClip(dir, largeClip(), dusk);
     ASSERT_FALSE(path.isEmpty());
-    ReceiptSettings restored = ungraded(last);
-    restored.setChromaSmooth(3);
-    restored.setLookAssistBaselineValid(true);
-    restored.setLookAssistBaselineTemperature(-1);
-    restored.setLookAssistBaselineRawBlack(-1);
-    restored.setLookAssistBaselineRawWhite(-1);
-    restored.setLookAssistBaselineChromaSmooth(1);
-    Solve whole(path, restored, CurveSampling::Inline);
-    Solve deferred(path, restored, CurveSampling::Deferred);
+    Solve whole(path, restoredBaseline(last), CurveSampling::Inline);
+    Solve deferred(path, restoredBaseline(last), CurveSampling::Deferred);
     ASSERT_TRUE(whole.ok && !whole.decision.fallback && deferred.ok);
     ASSERT_EQ(3, deferred.decision.curveRaw.chromaSmooth);
     ASSERT_EQ(1, deferred.grade.chromaSmooth());
     const std::string expected = whole.grade.lookAssistKeyframes().toStdString();
     const Arm four = runArm(deferred.job(path, last, 4), {});
-    const Arm child = runArm(deferred.job(path, last, 4), childFor(path));
-    const Sampler::Job own = fromTheReceipt(path, deferred);
-    ASSERT_EQ(1, own.solverRaw.chromaSmooth);
-    std::printf("inline                : %s\nbackground            : %s\nthe receipt's own blur: %s\n", expected.c_str(),
-                four.result.curve.serialize().toStdString().c_str(), runArm(own, {}).result.curve.serialize().toStdString().c_str());
+    std::printf("inline    : %s\nbackground: %s\n", expected.c_str(), four.result.curve.serialize().toStdString().c_str());
     ASSERT_FALSE(expected.empty());
     ASSERT_EQ(expected, four.result.curve.serialize().toStdString());
-    ASSERT_TRUE(child.result.sampledInChild);
-    ASSERT_EQ(expected, child.result.curve.serialize().toStdString());
 }
 
 // Adversary A2 on 5426ff99: the pixel maps are part of the solver's state, in every mode of the bad pixels. Force keeps "none found"
@@ -1457,7 +1475,7 @@ TEST(LookAssistSamplerProcess, TheSolversCurveIsCreditedOnlyToTheMatchByIsoOnScr
     raw->diso_validity = DISO_VALID;
     ASSERT_EQ(1, raw->fix_raw);
     ASSERT_EQ(1, raw->dual_iso);
-    std::vector<uint16_t> pixels(size_t(getMlvWidth(screen.clip)) * size_t(getMlvHeight(screen.clip)));
+    std::vector<uint16_t> picture(size_t(getMlvWidth(screen.clip)) * size_t(getMlvHeight(screen.clip)) * 3);
     for (const auto &iso : std::vector<std::pair<int, int>>{{100, 1600}, {800, 100}, {200, 6400}, {100, 250}})
     {
         raw->diso1 = iso.first;
@@ -1470,7 +1488,8 @@ TEST(LookAssistSamplerProcess, TheSolversCurveIsCreditedOnlyToTheMatchByIsoOnScr
         landed.raw = *raw;   // the solver's clip never publishes its match, so its settings still ask for it
         landed.rawState = ReceiptApplier::rawState(screen.clip, screen.proc);
         ASSERT_FALSE(Sampler::curveInputsAreOnScreen(landed, *screen.clip));   // still to come
-        ASSERT_EQ(0, getMlvRawFrameProcessedUint16Direct(screen.clip, 0, pixels.data(), nullptr));
+        resetMlvCachedFrame(screen.clip);
+        getMlvProcessedFrame16(screen.clip, 0, picture.data(), 1);   // the player's render; an analysis read publishes no match
         std::printf("ISO %d/%d: %.3f EV, black %d\n", iso.first, iso.second, raw->diso_ev_correction, raw->diso_black_delta);
         ASSERT_TRUE(raw->diso_ev_correction < 0.0 && raw->diso_black_delta >= 0);   // the decoder has published it
         ASSERT_TRUE(Sampler::curveInputsAreOnScreen(landed, *screen.clip));
