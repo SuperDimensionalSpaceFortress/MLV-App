@@ -325,6 +325,46 @@ TEST(DualIsoPhaseModel, TheAnswerIsAFunctionOfTheSetAndNotOfItsOrder)
     ASSERT_TRUE(open > 100);
 }
 
+// A measured pattern is in doubt exactly when, as one more vote, it would change what the votes say on any frame. So a frame that
+// is not put to the full detector takes no contradiction with it, alone or together with others. At most 15 votes: none leaves.
+TEST(DualIsoPhaseModel, APatternIsInDoubtExactlyWhenItsVoteWouldChangeTheLaw)
+{
+    uint32_t state = 54321u;
+    const auto next = [&state](uint32_t range) { state = state * 1664525u + 1013904223u; return (state >> 16) % range; };
+    int implied = 0, contradicts = 0, decides = 0, noLaw = 0;
+    for (int round = 0; round < 20000; ++round)
+    {
+        const uint32_t step = next(4), offset = next(4), stride = 1 + next(4), wrongOneIn = next(3) ? 1000 : 30;
+        dualiso_phase_model_t model = {};
+        for (uint32_t k = 6 + next(10); k > 0; --k)
+        {
+            const uint32_t n = stride * next(24);
+            voteNow(&model, kFull, n, next(wrongOneIn) ? lawPattern(offset, step, n) : static_cast<int>(next(4)));
+        }
+        const uint32_t asked = 200 + next(8);
+        const int pattern = static_cast<int>(next(4));
+        const bool doubt = (dualiso_phase_model_doubt(&model, kFull, asked) >> pattern) & 1;
+        if (!dualiso_phase_model_allowed(&model, kFull, asked)) { ASSERT_TRUE(!doubt); ++noLaw; continue; }
+
+        dualiso_phase_model_t after = model;
+        voteNow(&after, kFull, asked, pattern);
+        bool changes = false;
+        for (uint32_t n = 0; n < 4; ++n)
+            changes = changes || dualiso_phase_model_allowed(&model, kFull, n) != dualiso_phase_model_allowed(&after, kFull, n);
+        ASSERT_EQ(changes, doubt);
+        (!changes ? implied : dualiso_phase_model_allowed(&after, kFull, asked) ? decides : contradicts) += 1;
+
+        // A veto of the other source changes nothing about it: the veto can end.
+        const int before = dualiso_phase_model_doubt(&model, kFull, asked);
+        voteNow(&model, kReduced, 300, lawPattern(offset + 1, step, 300));
+        ASSERT_EQ(before, dualiso_phase_model_doubt(&model, kFull, asked));
+    }
+    ASSERT_TRUE(implied > 1000);
+    ASSERT_TRUE(contradicts > 1000);
+    ASSERT_TRUE(decides > 100);
+    ASSERT_TRUE(noLaw > 1000);
+}
+
 TEST(DualIsoPhaseModel, OutOfRangeVotesAndNullModelsAreIgnored)
 {
     dualiso_phase_model_t model = {};

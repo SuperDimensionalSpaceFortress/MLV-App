@@ -61,8 +61,8 @@ enum
  * is one step s and one offset o with index p (0..3, iso_patterns order) of camera frame n
  * = (o + s*n) mod 4. A vote is a distinct pair of camera frame number and MEASURED pattern:
  * one the full detector named. It names every pattern that replaces the cached one; a frame that
- * shows the cached one is put to it only when that contradicts a law, so a clip that stands
- * still learns none and needs none.
+ * shows the cached one is put to it only when the votes fit a law that does not imply it, so a
+ * clip that stands still learns none and needs none.
  * It is as old as the first run that measured it, and a run is as old as the serial it drew at
  * its start, so it does not matter in which order runs end, also when two of them measure one
  * pair. The law is computed from the newest DUALISO_PHASE_VOTES votes of each source (full
@@ -229,7 +229,7 @@ typedef struct
      * law predicts, used only where a cached pattern would be kept without a measurement,
      * the camera frame number, 1 in phase_held when the clip names another frame than the one
      * asked for, the serial of this run, and in phase_doubt the patterns (bit 0..3 = index) that
-     * would contradict a law of the clip on this frame. Resolver out: the pattern measured on
+     * the votes do not imply on this frame (dualiso_phase_model_doubt). Resolver out: the pattern measured on
      * this frame and used for it, and 1 in phase_unproven when only the cheap probe says so,
      * which is enough to keep the cached pattern but not for a vote. A prediction is never
      * written to the cached pattern (*iso_pattern), so no later run can take it for a
@@ -461,12 +461,14 @@ void dualiso_debug_reset_phase_verify_env_cache(void);
  * serial of the run and its measured pattern index 0..3, known = this source has voted for
  * that pair before (the model itself forgets old ones). allowed returns the patterns that fit
  * the law on that frame (bit 0..3 = index), 0 = there is no trusted law. More than one bit is
- * set as long as the votes fit more than one step. predict returns the pattern index + 1 when
- * it is the only one, else 0. */
+ * set when the votes fit steps that differ on that frame. predict returns the pattern index + 1
+ * when it is the only one, else 0. doubt returns the patterns that would change which steps fit
+ * the votes of that source, 0 = none fits, or there are too few votes. */
 void dualiso_phase_model_vote(dualiso_phase_model_t * model, int source, uint64_t serial, uint32_t camera_frame,
                               int pattern_index, int known);
 int dualiso_phase_model_allowed(const dualiso_phase_model_t * model, int source, uint32_t camera_frame);
 int dualiso_phase_model_predict(const dualiso_phase_model_t * model, int source, uint32_t camera_frame);
+int dualiso_phase_model_doubt(const dualiso_phase_model_t * model, int source, uint32_t camera_frame);
 
 /* Test-only: counts how many times the HQ recon entered AMaZE (which == 0)
  * vs mean23 (which == 1) since the last reset. Used by pipeline tests to

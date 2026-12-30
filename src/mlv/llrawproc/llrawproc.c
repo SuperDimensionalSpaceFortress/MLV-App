@@ -6545,13 +6545,13 @@ static int llrawproc_diso_phase_ask(const llrawprocObject_t * shared, int reduce
     return hint;
 }
 
-/* The patterns that would contradict the law of the full or of the reduced votes on that camera number, bit 0..3. Called with
+/* The patterns that are news on that camera number, bit 0..3: the full or the reduced votes fit a law and do not imply them. One
+ * can contradict that law, or decide between two steps that still fit, so a later one would contradict it. Called with
  * llrawproc_mutex held. */
 static int llrawproc_diso_phase_doubt(const llrawprocObject_t * shared, uint32_t camera_frame)
 {
-    const int full = dualiso_phase_model_allowed(&shared->diso_phase, DUALISO_PHASE_SOURCE_FULL, camera_frame);
-    const int reduced = dualiso_phase_model_allowed(&shared->diso_phase, DUALISO_PHASE_SOURCE_REDUCED, camera_frame);
-    return (full ? 15 & ~full : 0) | (reduced ? 15 & ~reduced : 0);
+    return dualiso_phase_model_doubt(&shared->diso_phase, DUALISO_PHASE_SOURCE_FULL, camera_frame)
+         | dualiso_phase_model_doubt(&shared->diso_phase, DUALISO_PHASE_SOURCE_REDUCED, camera_frame);
 }
 
 /* Called with llrawproc_mutex held, on every frame: sets or clears the worker's hint, answer and camera frame number. The

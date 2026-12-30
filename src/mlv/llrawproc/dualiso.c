@@ -7237,8 +7237,11 @@ void dualiso_phase_model_vote(dualiso_phase_model_t * model, int source, uint64_
     model->count[source] = count + 1;
 }
 
-int dualiso_phase_model_allowed(const dualiso_phase_model_t * model, int source, uint32_t camera_frame)
+/* The patterns on that frame of every step that fits the votes of the source, bit 0..3. *trusted = 1 when the other source leaves
+ * at least one of those steps uncontradicted. */
+static int dualiso_phase_model_fitting(const dualiso_phase_model_t * model, int source, uint32_t camera_frame, int * trusted)
 {
+    *trusted = 0;
     if (!model || source < 0 || source > 1 || model->count[source] < DUALISO_PHASE_VOTES_TRUSTED) return 0;
     const int skip = MAX(model->count[source] - DUALISO_PHASE_VOTES, 0);
     const int skip_others = MAX(model->count[1 - source] - DUALISO_PHASE_VOTES, 0);
@@ -7246,8 +7249,7 @@ int dualiso_phase_model_allowed(const dualiso_phase_model_t * model, int source,
     const int count_others = model->count[1 - source] - skip_others;
     const dualiso_phase_vote_t * votes = model->votes[source] + skip;
     const dualiso_phase_vote_t * others = model->votes[1 - source] + skip_others;
-    int allowed = 0;
-    int uncontradicted = 0;
+    int fitting = 0;
     for (uint32_t s = 0; s < 4; s++)
     {
         const uint32_t offset = dualiso_phase_vote_offset(&votes[0], s);
@@ -7256,16 +7258,32 @@ int dualiso_phase_model_allowed(const dualiso_phase_model_t * model, int source,
             if (dualiso_phase_vote_offset(&votes[i], s) != offset) fits = 0;
         if (!fits) continue;
 
-        allowed |= 1 << ((offset + s * camera_frame) & 3u);
+        fitting |= 1 << ((offset + s * camera_frame) & 3u);
 
         /* The other source can only take trust away; it never picks between two steps. */
         int agrees = 1;
         for (int i = 0; i < count_others; i++)
             if (others[i].serial > votes[0].serial
                 && dualiso_phase_vote_offset(&others[i], s) != offset) agrees = 0;
-        if (agrees) uncontradicted = 1;
+        if (agrees) *trusted = 1;
     }
-    return uncontradicted ? allowed : 0;
+    return fitting;
+}
+
+int dualiso_phase_model_allowed(const dualiso_phase_model_t * model, int source, uint32_t camera_frame)
+{
+    int trusted;
+    const int fitting = dualiso_phase_model_fitting(model, source, camera_frame, &trusted);
+    return trusted ? fitting : 0;
+}
+
+int dualiso_phase_model_doubt(const dualiso_phase_model_t * model, int source, uint32_t camera_frame)
+{
+    /* Also while the other source stops the law: that can end, and the measurement would be missing then. */
+    int trusted;
+    const int fitting = dualiso_phase_model_fitting(model, source, camera_frame, &trusted);
+    if (!fitting) return 0;
+    return (fitting & (fitting - 1)) ? 15 : 15 & ~fitting;
 }
 
 int dualiso_phase_model_predict(const dualiso_phase_model_t * model, int source, uint32_t camera_frame)
@@ -7540,7 +7558,7 @@ static int dualiso_resolve_iso_pattern_frame(struct raw_info raw_info,
                 if (implied == cached_idx)
                 {
                     /* The cheap probe's word keeps the cache, but only the full detector's makes a
-                     * vote. It runs here only when this pattern would contradict a law of the clip. */
+                     * vote. It runs here only when the votes of a law do not imply this pattern already. */
                     int fresh[4];
                     scratch->phase_answer = cached_idx + 1;
                     scratch->phase_unproven =
