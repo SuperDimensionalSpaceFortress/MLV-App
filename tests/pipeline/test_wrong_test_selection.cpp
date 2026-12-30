@@ -30,7 +30,16 @@ TEST(WrongTestSelection, EndsTheRunWithItsOwnCode)
         narrowed << selection_rows::Row{ { filter + nothing }, selection_rows::kSelectedNoTest,
                                          QStringLiteral("[ERROR] filter selected no test: ") + nothing };
     }
-    narrowed << selection_rows::Row{ { filter + other }, 6, QStringLiteral("[ERROR] The narrowed run selected no test") };
+    // Adversary 17daabaf A1: so does one that names no test of this program, also when a later one is good, and a bad number ends with 8.
+    narrowed << selection_rows::Row{ { filter + QStringLiteral("NoSuchSuite.*") }, selection_rows::kSelectedNoTest,
+                                     QStringLiteral("[ERROR] filter selected no test: NoSuchSuite.*") };
+    narrowed << selection_rows::Row{ { filter + QLatin1Char(':'), filter + other }, selection_rows::kSelectedNoTest,
+                                     QStringLiteral("[ERROR] filter selected no test: :") };
+    narrowed << selection_rows::Row{ { filter + other, expect + QStringLiteral("=0") }, selection_rows::kSelectedAnotherNumber,
+                                     QStringLiteral("[ERROR] --expect-selected needs a whole number above 0, not: 0") };
+    for (const QStringList & apart : { QStringList{ filter + other }, QStringList{ filter + other, expect + QStringLiteral("=1") } }) {
+        narrowed << selection_rows::Row{ apart, 6, QStringLiteral("[ERROR] The narrowed run selected no test") };
+    }
     const QString mark = QStringLiteral("48x40@25:%1/%2").arg(QString::number(QCoreApplication::applicationPid()), known);
     qputenv("MLVAPP_TEST_ENCODER_STANDIN", mark.toLatin1());
     const int wrong = selection_rows::count_wrong(narrowed);

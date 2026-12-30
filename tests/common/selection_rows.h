@@ -78,6 +78,9 @@ inline QList<Row> refused(const QString & known, const QString & other)
         rows << Row{ { filter + bad_filter, filter + known, expect + QStringLiteral("=1") }, kSelectedNoTest, none + bad_filter };
     }
     rows << Row{ { QStringLiteral("--gtest_filter"), QString(), filter + known }, kSelectedNoTest, none };
+    // Adversary 17daabaf A2: the Qt application removes its own options from argv, and then 1 stood behind --expect-selected.
+    const QString of_qt = QStringLiteral("-qmljsdebugger=port:3768");
+    rows << Row{ { expect, of_qt, QStringLiteral("1"), filter + known }, kSelectedAnotherNumber, bad + of_qt };
     return rows;
 }
 
