@@ -37,7 +37,10 @@ NTFS by test_owner_footage_identity_delete.py.
 from __future__ import annotations
 
 import ast
+import json
 import re
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -85,7 +88,107 @@ HARD_LINK_ALLOWED = {
         "CreateHardLinkW for std::filesystem::create_hard_link), read as data to judge a DLL's imports. "
         "It calls nothing, creates no link and is never handed a footage path; "
         "test_the_cuda_package_validator_names_the_api_only_inside_its_symbol_table pins that.",
+    "tools/coordination/hub/watch-pr-asks.ps1":
+        "reads LinkType to refuse a hard-linked state file; creates no link and never touches owner footage. "
+        "The only hit is Test-StateHardLinked's `(Get-Item ...).LinkType -eq 'HardLink'` comparison on the "
+        "watcher's own JSON state file; "
+        "test_the_pr_ask_watcher_only_reads_link_type pins that.",
 }
+
+# watch-pr-asks.ps1 may only COMPARE its own state file's LinkType to 'HardLink'; any other hit in that file is a
+# creation, and a read of any other path is not what the allowance covers (adversary r8 A9).
+LINK_TYPE_READ_RE = re.compile(r"\(Get-Item\s+-LiteralPath\s+\$stateFull\s+-Force\)\.LinkType\s+-eq\s+'HardLink'\)")
+
+# Adversary r8 A10: the read must also MEAN the state file. The function holding it is pinned verbatim, and
+# $stateFull may be bound only by its two unindented script-scope assignments, so no function, loop or
+# -*Variable parameter rebinds it to another path before the read.
+WATCHER_LINK_TYPE_FUNCTION = (
+    "function Test-StateHardLinked {",
+    "try { return [bool]((Test-Path -LiteralPath $stateFull -PathType Leaf) -and (Get-Item -LiteralPath $stateFull "
+    "-Force).LinkType -eq 'HardLink') } catch { return $true }",
+    "}",
+)
+WATCHER_STATE_ASSIGNMENTS = (
+    "$stateFull = Get-PlainFullPath $StateFile",
+    "$stateFull = Resolve-RealPath $stateFull",
+)
+STATE_FULL_BINDING_RE = re.compile(
+    r"\$(?:script:|global:|local:|private:)?stateFull\b\s*(?:[-+*/%]|\?\?)?=(?!=)"
+    r"|\bforeach\s*\(\s*\$stateFull\b"
+    r"|\b(?:Set|New)-Variable\b[^\n]*\bstateFull\b"
+    r"|-(?:Out|Pipeline|Error|Warning|Information)Variable\s*:?\s*['\"]?stateFull\b"
+    r"|\[ref\]\s*\$stateFull\b"
+    # (parameter lists and tuple assignments span brackets and lines: _state_full_list_binding_lines reads those)
+    # sol r8 hardening (r11): a variable cmdlet or its alias can bind any name (computed, splatted), so the watcher
+    # may use none of them; a common -*Variable parameter (any abbreviation or alias) must name a literal other
+    # than stateFull; the braced, variable: provider and PSVariable API spellings are bindings too.
+    r"|(?<![\w$-])(?:Set-Variable|New-Variable|Clear-Variable|Remove-Variable|sv|nv|set|clv|rv)(?![\w-])"
+    r"|-(?:ov|pv|ev|wv|iv|(?:Out|Pipeline|Error|Warning|Information)V\w*)\b"
+    r"(?!\s*:?\s*(['\"]?)\+?(?!stateFull\b)[A-Za-z_]\w*\1(?=[\s;)}|]|$))"
+    r"|\$\{(?:\w+:)?stateFull\}"
+    r"|\bvariable:\\?stateFull\b"
+    r"|\bPSVariable\b",
+    re.IGNORECASE,
+)
+
+
+_PARAMETER_LIST_RE = re.compile(r"\bparam\s*\(|\b(?:function|filter)\s+[\w:.\\-]+\s*\(", re.IGNORECASE)
+_STATE_FULL_NAME_RE = re.compile(r"\$(?:\w+:)?stateFull\b", re.IGNORECASE)
+_TYPE = r"(?:\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*)*"
+# a statement that assigns a LIST of targets (or a parenthesized one) with $stateFull anywhere in it
+_STATE_FULL_TUPLE_RE = re.compile(
+    r"(?:^|[;{|])[ \t]*\(?\s*(?:" + _TYPE + r"\$[\w:]+\s*,\s*)*" + _TYPE + r"(\$(?:\w+:)?stateFull)\b"
+    r"(?:\s*,\s*" + _TYPE + r"\$[\w:]+)*\s*\)?\s*(?:[-+*/%]|\?\?)?=(?!=)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _state_full_list_binding_lines(code: list[str]) -> set[int]:
+    """The line numbers where $stateFull is bound by a parameter list (function, filter or param) or by a list assignment."""
+    text = "\n".join(line or "" for line in code)
+    offsets = [match.start(1) for match in _STATE_FULL_TUPLE_RE.finditer(text)]
+    for opening in _PARAMETER_LIST_RE.finditer(text):
+        depth, quote, position = 1, "", opening.end()
+        while position < len(text) and depth:
+            char = text[position]
+            if quote:
+                if char == "`" and quote == '"':
+                    position += 1
+                elif char == quote:
+                    quote = ""
+            elif char in "'\"":
+                quote = char
+            elif char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+            position += 1
+        offsets += [opening.end() + match.start() for match in _STATE_FULL_NAME_RE.finditer(text[opening.end():position])]
+    return {text.count("\n", 0, offset) + 1 for offset in offsets}
+
+
+def watcher_link_type_pin_violations(text: str) -> list[str]:
+    """Why the watcher's one hard-link hit is not the read of its own state file ([] when it is)."""
+    raw = text.splitlines()
+    code = _strip_hash_comments(text)
+    found = []
+    hits = [(number, line) for number, line in _join_backtick_continuations(code) if line and HARD_LINK_TEXT_RE.search(line)]
+    if len(hits) != 1:
+        found.append(f"expected exactly one hard-link hit, got {hits}")
+    for number, line in hits:
+        if not LINK_TYPE_READ_RE.search(line) or HARD_LINK_TEXT_RE.search(LINK_TYPE_READ_RE.sub(")", line)):
+            found.append(f"line {number} is not only the state file's LinkType read: {line}")
+        if tuple(code[number - 2: number + 1]) != WATCHER_LINK_TYPE_FUNCTION:
+            found.append(f"line {number} is not the verbatim body of Test-StateHardLinked")
+    listed = _state_full_list_binding_lines(code)
+    bindings = [(number, code[number - 1], raw[number - 1]) for number in range(1, len(code) + 1)
+                if code[number - 1] and (number in listed or STATE_FULL_BINDING_RE.search(code[number - 1]))]
+    for number, line, physical in bindings:
+        if line not in WATCHER_STATE_ASSIGNMENTS or physical != physical.lstrip():
+            found.append(f"line {number} binds $stateFull outside its two script-scope assignments: {physical}")
+    if sorted(line for _, line, _ in bindings) != sorted(WATCHER_STATE_ASSIGNMENTS):
+        found.append(f"expected the two script-scope $stateFull assignments, got {[line for _, line, _ in bindings]}")
+    return found
 
 
 def _strip_hash_comments(text: str) -> list[str]:
@@ -280,6 +383,132 @@ class NoHardLinkCreationTests(unittest.TestCase):
         # HARD_LINK_ALLOWED is keyed by file; a real call or extra string in that file must not ride the allowance.
         validator = ROOT / "tools" / "release" / "windows_cuda_dll_package.py"
         _check_cuda_validator_hardlink_pin(validator.read_text(encoding="utf-8"))
+
+    def test_the_pr_ask_watcher_only_reads_link_type(self) -> None:
+        # HARD_LINK_ALLOWED is keyed by file; a hard-link CREATION in the watcher must not ride its read-only allowance.
+        watcher = ROOT / "tools" / "coordination" / "hub" / "watch-pr-asks.ps1"
+        hits = hard_link_hits(watcher)
+        self.assertEqual(len(hits), 1, hits)
+        _, line = hits[0]
+        self.assertRegex(line, LINK_TYPE_READ_RE)
+        # with the one comparison removed, nothing hard-link shaped is left on the line
+        self.assertIsNone(HARD_LINK_TEXT_RE.search(LINK_TYPE_READ_RE.sub(")", line)), line)
+        # and it is the verbatim Test-StateHardLinked body, with $stateFull bound only at script scope (A10)
+        self.assertEqual(watcher_link_type_pin_violations(watcher.read_text(encoding="utf-8")), [])
+
+    def test_the_watcher_pin_matches_the_powershell_ast_on_generated_bindings(self) -> None:
+        # Fable key on 38e0c7c0: a parameter of a function, a parameter behind a bracketed attribute and a tuple assignment were missed.
+        # Oracle: PowerShell's own parser says whether a generated spelling binds stateFull; the pin must refuse every one that does.
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            self.skipTest("pwsh is not on PATH")
+        text = (ROOT / "tools" / "coordination" / "hub" / "watch-pr-asks.ps1").read_text(encoding="utf-8")
+        snippets = []
+        for lead in ("", "[string]", "[Parameter(Mandatory)]", "[ValidateSet(')', '(')]", "$first = (1), ", "[int]$first = 1,\n    "):
+            for name in ("$stateFull", "$STATEFULL"):
+                for tail in ("", " = 'x'", ", $last"):
+                    snippets.append(f"function Use-Other({lead}{name}{tail}) {{ Test-StateHardLinked }}")
+                    snippets.append(f"function Use-Other {{\n    param(\n        {lead}{name}{tail}\n    )\n}}")
+                    snippets.append(f"$sb = {{ param({lead}{name}{tail}) }}")
+        for start in ("", "if ($x) { ", "$y = 1; "):
+            close = " }" if start.startswith("if") else ""
+            for left in ("$stateFull, $rest", "$rest, $stateFull", "[string]$stateFull, $rest", "$a, [string]$stateFull, $b",
+                         "$script:stateFull, $rest", "($stateFull)", "($stateFull, $rest)", "[string]$stateFull"):
+                snippets.append(f"{start}{left} = $diagnosticFile, 0{close}")
+        script = (
+            "$in = [Console]::In.ReadToEnd() | ConvertFrom-Json\n"
+            "foreach ($s in $in) {\n"
+            "  $t = $null; $e = $null\n"
+            "  $ast = [Management.Automation.Language.Parser]::ParseInput([string]$s, [ref]$t, [ref]$e)\n"
+            "  if ($e.Count) { 'ERR'; continue }\n"
+            "  $bound = @($ast.FindAll({ param($n) ($n -is [Management.Automation.Language.ParameterAst] -and $n.Name.VariablePath.UserPath -match '^(\\w+:)?stateFull$') -or\n"
+            "      ($n -is [Management.Automation.Language.AssignmentStatementAst] -and @($n.Left.FindAll({ param($v) $v -is [Management.Automation.Language.VariableExpressionAst] -and\n"
+            "          $v.VariablePath.UserPath -match '^(\\w+:)?stateFull$' -and $v.Parent -isnot [Management.Automation.Language.MemberExpressionAst] }, $true)).Count -gt 0) }, $true))\n"
+            "  if ($bound.Count) { 'BOUND' } else { 'FREE' }\n"
+            "}\n"
+        )
+        r = subprocess.run([pwsh, "-NoProfile", "-NonInteractive", "-Command", script], input=json.dumps(snippets),
+                           text=True, capture_output=True, timeout=300)
+        verdicts = r.stdout.split()
+        self.assertEqual(len(verdicts), len(snippets), r.stdout[-500:] + r.stderr[-500:])
+        self.assertGreater(verdicts.count("BOUND"), 100)
+        missed = [s for s, v in zip(snippets, verdicts) if v == "BOUND" and not watcher_link_type_pin_violations(text + "\n" + s + "\n")]
+        self.assertEqual(missed[:8], [], f"{len(missed)} of {len(snippets)} bindings pass the pin")
+
+    def test_the_watcher_pin_refuses_a_rebound_state_path(self) -> None:
+        # adversary r8 A10: one hit and the right operand spelling are not enough if $stateFull is rebound first.
+        text = (ROOT / "tools" / "coordination" / "hub" / "watch-pr-asks.ps1").read_text(encoding="utf-8")
+        head = "function Test-StateHardLinked {\n"
+        self.assertIn(head, text)
+        variants = {
+            "rebound_inside": text.replace(head, head + "    $stateFull = \"$stateFull.bak\"\n", 1),
+            "param_shadow": text.replace(head, "function Test-StateHardLinked { param($stateFull)\n", 1),
+            "caller_rebinds": text + "\nfunction Use-Other {\n    $stateFull = $diagnosticFile\n    Test-StateHardLinked\n}\n",
+            "loop_rebinds": text + "\nforeach ($stateFull in $paths) { Test-StateHardLinked }\n",
+            "set_variable": text + "\nSet-Variable -Name stateFull -Value $diagnosticFile\n",
+            "script_scope": text + "\n$script:stateFull = $diagnosticFile\n",
+            "third_assignment": text + "\n$stateFull = Get-PlainFullPath $StateFile\n",
+            "out_variable": text + "\nGet-Item $diagnosticFile -OutVariable stateFull\n",
+            # sol r8 hardening (r11): the alias, computed-name, abbreviated-parameter and provider spellings of the same rebinding
+            "sv_alias": text + "\nsv -Name stateFull -Value $diagnosticFile\n",
+            "nv_alias": text + "\nnv stateFull $diagnosticFile -Force\n",
+            "set_alias": text + "\nset stateFull $diagnosticFile\n",
+            "set_variable_computed": text + "\nSet-Variable -Name ('state'+'Full') -Value $diagnosticFile\n",
+            "out_variable_computed": text + "\nGet-Item $diagnosticFile -OutVariable ('state'+'Full')\n",
+            "ov_alias": text + "\nGet-Item $diagnosticFile -ov stateFull\n",
+            "out_variable_abbreviated": text + "\nGet-Item $diagnosticFile -OutVar stateFull\n",
+            "out_variable_colon_quoted": text + "\nGet-Item $diagnosticFile -OutVariable:'stateFull'\n",
+            "braced_name": text + "\n${stateFull} = $diagnosticFile\n",
+            "variable_drive": text + "\nSet-Content -Path variable:stateFull -Value $diagnosticFile\n",
+            "psvariable_api": text + "\n$ExecutionContext.SessionState.PSVariable.Set('stateFull', $diagnosticFile)\n",
+            "remove_variable": text + "\nRemove-Variable stateFull\n",
+            "creation": text + "\nNew-Item -ItemType HardLink -Path $a -Value $b\n",
+            "read_of_other": text.replace("(Get-Item -LiteralPath $stateFull -Force).LinkType",
+                                          "(Get-Item -LiteralPath $diagnosticFile -Force).LinkType", 1),
+        }
+        for name, variant in variants.items():
+            with self.subTest(variant=name):
+                self.assertNotEqual(variant, text)
+                self.assertTrue(watcher_link_type_pin_violations(variant), f"the watcher pin accepted: {name}")
+        # control: a parameter list that does not name $stateFull is no rebinding, wherever its brackets and strings fall
+        for name, extra in {"other_param": "\nfunction Use-Other([Parameter(Mandatory)]$stateFullOther, $b = ')') { }\n",
+                            "tuple_other": "\n$a, $rest = $stateFullOther, 0\n"}.items():
+            with self.subTest(control=name):
+                self.assertEqual(watcher_link_type_pin_violations(text + extra), [], name)
+        # control: a common variable parameter bound to another literal name is not a rebinding of $stateFull
+        for name, extra in {"out_variable_other": "\nGet-Item $diagnosticFile -OutVariable other\n",
+                            "error_variable_append": "\nGet-Item $diagnosticFile -ErrorVariable +errs\n"}.items():
+            with self.subTest(control=name):
+                self.assertEqual(watcher_link_type_pin_violations(text + extra), [], name)
+
+    def test_the_watcher_link_type_pin_refuses_a_creation(self) -> None:
+        read = "try { return [bool]((Get-Item -LiteralPath $stateFull -Force).LinkType -eq 'HardLink') } catch { return $true }"
+        self.assertRegex(read, LINK_TYPE_READ_RE)
+        self.assertIsNone(HARD_LINK_TEXT_RE.search(LINK_TYPE_READ_RE.sub(")", read)))
+        for creation in (
+            "New-Item -ItemType 'HardLink' -Path $a -Value $b",
+            "New-Item -ItemType HardLink -Path $a -Value $b",
+            "$kind = 'HardLink'; New-Item -ItemType $kind -Path $a -Value $b",
+            "cmd /c mklink /H $a $b",
+            "fsutil hardlink create $a $b",
+            "[void][Kernel]::CreateHardLinkW($a, $b, [IntPtr]::Zero)",
+            read + "; New-Item -ItemType HardLink -Path $a -Value $b",
+            read + "; cmd /c mklink /H $a $b",
+        ):
+            with self.subTest(creation=creation):
+                self.assertTrue(HARD_LINK_TEXT_RE.search(creation), creation)
+                self.assertTrue(
+                    not LINK_TYPE_READ_RE.search(creation)
+                    or HARD_LINK_TEXT_RE.search(LINK_TYPE_READ_RE.sub(")", creation)),
+                    f"the watcher pin would let a creation ride: {creation}")
+        # adversary r8 A9: the allowance is for the read of the watcher's OWN state file, not of any other path
+        for other_target in (
+            read.replace("$stateFull", "$diagnosticFile"),
+            read.replace("$stateFull", "$stateFullOther"),
+            "try { return [bool]((Get-Item -LiteralPath \"$stateFull.bak\" -Force).LinkType -eq 'HardLink') } catch { return $true }",
+        ):
+            with self.subTest(other_target=other_target):
+                self.assertNotRegex(other_target, LINK_TYPE_READ_RE)
 
     def test_the_cuda_validator_pin_refuses_calls_and_extra_strings(self) -> None:
         base = 'SYSTEM_IMPORT_BASELINE = {"kernel32.dll": "CreateHardLinkW"}\n'
