@@ -1096,6 +1096,151 @@ TEST(ExportClipHold, ARedrawWaitsForWhateverHasTheClipAndComesOnce)
     ASSERT_TRUE( pump.releaseExternalHold().isEmpty() );
 }
 
+namespace
+{
+
+// A Dual ISO pattern picked while a frame draws. The steps are those of MainWindow's slot, applyPendingDualIsoPattern, the frame's
+// presentation, the playback tick and the end of a single-frame export, with the real hold. asksForTheExport false is the slot
+// before r30, which asked only whether a frame draws.
+struct PatternPick
+{
+    static constexpr int kDetected = 1;   // what the frame that was drawing puts on the control
+    const bool asksForTheExport;
+    AnalysisPump pump;
+    bool exportInProgress = false;
+    std::unique_ptr<export_clip_hold::DialogHold> dialog;
+    bool frameDrawing = true;
+    int pending = -1;
+    int shown = 0;
+    int decoder = 0;
+    int writes = 0;
+    int writesDuringExport = 0;
+
+    explicit PatternPick( bool asks ) : asksForTheExport( asks ) {}
+
+    void slot( int index )
+    {
+        const bool waits = asksForTheExport ? export_clip_hold::decoderEditWaits( pump, frameDrawing ) : frameDrawing;
+        pending = waits ? index : -1;
+        if( waits ) return;
+        decoder = index;
+        ++writes;
+        writesDuringExport += exportInProgress;
+    }
+    void pick( int index )
+    {
+        shown = index;
+        slot( index );
+    }
+    void applyPending()
+    {
+        if( pending < 0 || frameDrawing ) return;
+        shown = pending;
+        slot( pending );
+    }
+    void frameReady()
+    {
+        frameDrawing = false;
+        shown = kDetected;
+        applyPending();
+    }
+    void tick()
+    {
+        if( !pump.clipIsHeld() && !frameDrawing ) applyPending();
+    }
+    void openExport() { dialog = std::make_unique<export_clip_hold::DialogHold>( pump, exportInProgress ); }
+    void closeExport()
+    {
+        const auto held = dialog->release();
+        applyPending();
+        export_clip_hold::runHeld( held );
+    }
+};
+
+} // namespace
+
+// r30 (adversary 672e9db7 A1): wherever the end of the render falls, the pick reaches the decoder once and never while the export
+// has the clip, and the control shows it as soon as the render has ended. Work that waited for the export finds it applied.
+TEST(ExportClipHold, APatternPickedWhileAFrameDrawsReachesTheDecoderOnceAndNeverDuringTheExport)
+{
+    constexpr int kPicked = 3;
+    int orders = 0, writesTheOldRuleMadeDuringAnExport = 0;
+    for( const bool asks : { true, false } )
+        for( int opens = 0; opens <= 4; ++opens )
+            for( int closes = opens + 1; closes <= 6; ++closes )
+                for( int ready = 0; ready <= 7; ++ready )
+                {
+                    PatternPick model( asks );
+                    int seenByHeldWork = -1;
+                    model.pick( kPicked );
+                    for( int step = 0; step <= 8; ++step )
+                    {
+                        if( step == opens )
+                        {
+                            model.openExport();
+                            model.pump.hold( [&]() { seenByHeldWork = model.decoder; } );
+                        }
+                        if( step == ready ) model.frameReady();
+                        if( step == closes ) model.closeExport();
+                        model.tick();
+                        if( asks && step >= ready ) ASSERT_EQ( kPicked, model.shown );
+                    }
+                    ++orders;
+                    ASSERT_EQ( 1, model.writes );
+                    ASSERT_EQ( kPicked, model.decoder );
+                    ASSERT_EQ( -1, model.pending );
+                    ASSERT_EQ( ready <= closes ? kPicked : 0, seenByHeldWork );
+                    if( asks ) ASSERT_EQ( 0, model.writesDuringExport );
+                    else writesTheOldRuleMadeDuringAnExport += model.writesDuringExport;
+                }
+    std::printf( "[pattern-pick] orders=%d old_rule_writes_during_export=%d\n", orders, writesTheOldRuleMadeDuringAnExport );
+    ASSERT_TRUE( writesTheOldRuleMadeDuringAnExport > 0 );
+
+    // A batch does not hold it: the slot also sets the pattern of a job's own clip, which the job needs at once.
+    PatternPick batch( true );
+    batch.exportInProgress = true;
+    batch.frameReady();
+    batch.pick( kPicked );
+    ASSERT_EQ( kPicked, batch.decoder );
+}
+
+// r30 (adversary 672e9db7 A5): the start of the automation autoplay falls due while a batch runs. It plays once, after the batch, and
+// nothing but the pump keeps it until then. Before r30 it asked only the pump, which a batch does not hold.
+TEST(ExportClipHold, AnAutoplayStartThatFallsDueDuringABatchPlaysOnceAfterIt)
+{
+    for( const bool asksForTheBatch : { true, false } )
+    {
+        AnalysisPump pump;
+        QObject context;
+        bool fallenDue = false;
+        int plays = 0, playsDuringTheBatch = 0;
+        BatchModel batch{ pump, { ModelJob::Works, ModelJob::Works }, {} };
+        batch.duringJob = [&]() { pumpEventsUntil( [&]() { return fallenDue; }, kJobWaitMs ); };
+        {
+            const auto start = std::make_shared<std::function<void()>>();
+            const std::weak_ptr<std::function<void()>> pendingStart = start;
+            *start = [&, pendingStart, asksForTheBatch]()
+            {
+                fallenDue = true;
+                if( asksForTheBatch && batch.exportInProgress )
+                {
+                    if( const auto again = pendingStart.lock() ) pump.hold( [again]() { (*again)(); } );
+                    return;
+                }
+                if( pump.clipIsHeld() ) return;
+                ++plays;
+                playsDuringTheBatch += batch.exportInProgress;
+            };
+            QTimer::singleShot( 0, &context, [start]() { (*start)(); } );
+        }
+        batch.exportReady();
+        ASSERT_TRUE( fallenDue );
+        ASSERT_EQ( 2, batch.started );
+        ASSERT_EQ( 1, plays );
+        ASSERT_EQ( asksForTheBatch ? 0 : 1, playsDuringTheBatch );
+    }
+}
+
 // r20 (sol key, point 4): every receipt of a batch is destroyed once, whichever job the abort meets and however often it is
 // pressed, and never while its own job still runs. The loop has exportHandler's order of steps.
 TEST(ExportClipHold, AnAbortedBatchDestroysEveryReceiptOnceAndNoneUnderItsJob)
@@ -1691,6 +1836,35 @@ TEST(ExportClipHoldWiring, EveryPathToTheClipWaitsForTheExport)
     ASSERT_TRUE( autoplay > 0 && autoplayWait > autoplay );
     ASSERT_TRUE( source.indexOf( QStringLiteral( "if( !programmaticPlay( \"autoplay\", autoplaySeconds ) )" ) ) > autoplayWait );
     ASSERT_EQ( 0, static_cast<int>( source.count( QStringLiteral( "setExternalHold(" ) ) ) );
+}
+
+// r30 (adversary 672e9db7 A1): the slot is the only place that writes a picked pattern to the clip, and it asks first. What waited is
+// applied right after the export gives the clip back and before the work that waited with it.
+TEST(ExportClipHoldWiring, APickedPatternWaitsForTheExport)
+{
+    const QString source = readSource( "platform/qt/MainWindow.cpp" );
+    const QString slot = codeOnly( functionBody( source, "void MainWindow::on_DualIsoPatternComboBox_currentIndexChanged(" ) );
+    ASSERT_TRUE( slot.startsWith( QStringLiteral( "void MainWindow::on_DualIsoPatternComboBox_currentIndexChanged(int index) { "
+        "const bool waits = export_clip_hold::decoderEditWaits( m_lookAssistPump, m_frameStillDrawing ); "
+        "m_pendingDualIsoPattern = m_fileLoaded && waits ? index : -1; if( !m_fileLoaded || waits ) return; " ) ) );
+    const QString pending = codeOnly( functionBody( source, "void MainWindow::applyPendingDualIsoPattern(" ) );
+    ASSERT_TRUE( pending.endsWith( QStringLiteral( "on_DualIsoPatternComboBox_currentIndexChanged( index );" ) ) );
+    ASSERT_FALSE( pending.contains( QStringLiteral( "m_pMlvObject" ) ) );
+    ASSERT_TRUE( codeOnly( functionBody( source, "void MainWindow::on_actionExportCurrentFrame_triggered(" ) ).endsWith( QStringLiteral(
+        "const auto held = clipHold.release(); if( !m_exportInProgress && m_fileLoaded ) m_frameChanged = true; "
+        "applyPendingDualIsoPattern(); export_clip_hold::runHeld( held );" ) ) );
+}
+
+// r30 (adversary 672e9db7 A5): the autoplay start asks for any export before it asks or starts anything else.
+TEST(ExportClipHoldWiring, TheAutoplayStartWaitsForAnyExportFirst)
+{
+    const QString source = readSource( "platform/qt/MainWindow.cpp" );
+    const int start = source.indexOf( QStringLiteral( "*startAutoplay = [this, pendingStart," ) );
+    const int asks = source.indexOf( QStringLiteral( "QScopedValueRollback<QElapsedTimer> resumeBudget(" ), start );
+    ASSERT_TRUE( start > 0 && asks > start );
+    ASSERT_TRUE( codeOnly( source.mid( start, asks - start ) ).endsWith( QStringLiteral(
+        "]() { if( m_exportInProgress ) { if( const auto again = pendingStart.lock() ) "
+        "m_lookAssistPump.hold( [again]() { (*again)(); } ); return; }" ) ) );
 }
 
 // r23 (sol key on f0d1601d, points 1 and 2), source text only: what the open requests and the abort helper do needs neither Qt 6

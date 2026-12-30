@@ -95,6 +95,13 @@ inline void runWhenClipIsFree( look_assist_pump::AnalysisPump &pump, const bool 
     else pump.hold( [&pump, &exportInProgress, work]() { runWhenClipIsFree( pump, exportInProgress, work ); } );
 }
 
+// Whether an edit of the decoder's settings has to wait: a frame is drawing, or the worker of a single-frame export may read them.
+// Not for a batch: it decodes on the GUI thread, and its jobs set the settings of their own clips.
+inline bool decoderEditWaits( const look_assist_pump::AnalysisPump &pump, bool frameStillDrawing )
+{
+    return frameStillDrawing || pump.externalHold();
+}
+
 // The files that the system asks the app to open, one at a time and in the order they arrived. A request waits while an export or
 // an analysis has the clip, while an earlier one is still being handled (a session load shows dialogs, and their event loop
 // delivers the next request), and behind those that wait already. Only its file name is kept, and a new request made from the

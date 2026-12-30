@@ -8633,8 +8633,10 @@ TEST(LookAssistScene, APatternChosenDuringARenderReachesTheDecoderWhenThatRender
 {
     const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
     ASSERT_EQ( 1, src.count( QStringLiteral(
-        "m_pendingDualIsoPattern = m_fileLoaded && m_frameStillDrawing ? index : -1; "
-        "if( !m_fileLoaded || m_frameStillDrawing ) return; drainLookAssistWorkers( \"dual_iso_pattern_edit\" );") ) );
+        // ASYNC-SINGLEFRAME-1141-1 r30: decoderEditWaits is a frame that draws, or a single-frame export.
+        "const bool waits = export_clip_hold::decoderEditWaits( m_lookAssistPump, m_frameStillDrawing ); "
+        "m_pendingDualIsoPattern = m_fileLoaded && waits ? index : -1; "
+        "if( !m_fileLoaded || waits ) return; drainLookAssistWorkers( \"dual_iso_pattern_edit\" );") ) );
     ASSERT_EQ( 1, src.count( QStringLiteral(
         "void MainWindow::applyPendingDualIsoPattern() { "
         "if( m_pendingDualIsoPattern < 0 || !m_fileLoaded || m_frameStillDrawing ) return; "

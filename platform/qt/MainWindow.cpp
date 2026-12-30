@@ -3090,6 +3090,12 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                 *startAutoplay = [this, pendingStart, autoplaySeconds, autoplayExit, autoplayLoop,
                                   autoplayClock, autoplayTarget, timedLook, settleFits, expiredOnOpen]()
                 {
+                    // An export, single frame or batch, comes first. A batch has its own clips open, so nothing below is asked before its end.
+                    if( m_exportInProgress )
+                    {
+                        if( const auto again = pendingStart.lock() ) m_lookAssistPump.hold( [again]() { (*again)(); } );
+                        return;
+                    }
                     QScopedValueRollback<QElapsedTimer> resumeBudget( m_automatedLookWaitTimer, autoplayClock );
                     const auto endPreparation = [this]() {
                         m_startupLookWaitTimer.invalidate();
@@ -30982,6 +30988,7 @@ void MainWindow::on_actionExportCurrentFrame_triggered()
     dialogOwner.reset();   // waits for the worker
     const auto held = clipHold.release();
     if( !m_exportInProgress && m_fileLoaded ) m_frameChanged = true;
+    applyPendingDualIsoPattern();   // before the held work, which may analyse this clip or leave it
     export_clip_hold::runHeld( held );
 }
 
@@ -43352,8 +43359,10 @@ void MainWindow::toolButtonDualIsoChanged( void )
 void MainWindow::on_DualIsoPatternComboBox_currentIndexChanged(int index)
 {
     // An edit made while a frame is drawing waits for the end of that render: the decoder must not keep another pattern than shown.
-    m_pendingDualIsoPattern = m_fileLoaded && m_frameStillDrawing ? index : -1;
-    if( !m_fileLoaded || m_frameStillDrawing ) return;
+    // When that render ends under a single-frame export, the edit waits for the export too: its worker reads what is written here.
+    const bool waits = export_clip_hold::decoderEditWaits( m_lookAssistPump, m_frameStillDrawing );
+    m_pendingDualIsoPattern = m_fileLoaded && waits ? index : -1;
+    if( !m_fileLoaded || waits ) return;
 
     drainLookAssistWorkers( "dual_iso_pattern_edit" );
     m_pMlvObject->llrawproc->diso_pattern =
