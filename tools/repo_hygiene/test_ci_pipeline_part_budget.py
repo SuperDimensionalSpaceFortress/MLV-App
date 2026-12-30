@@ -1146,6 +1146,12 @@ SAMPLER_PROCESS_SOLOS = (
     "LookAssistSamplerProcess.ChildNeverWritesPlayerCaptureOrTimingOutputs",
     "LookAssistSamplerProcess.EachFailedChildFallsBackExactlyOnce",
     "LookAssistSamplerProcess.EveryWorkerCountGivesTheSameCurve",
+    "LookAssistSamplerProcess.ADeferredSolveGivesTheSameGradeWithoutSamplingACurve",
+    "LookAssistSamplerProcess.AWhiteOverTheRangeGivesNoCurveInTheExportOrTheBackground",
+    "LookAssistSamplerProcess.AnotherDownscaleOrAnEarlyGradationCurveGivesAnotherCurve",
+    "LookAssistSamplerProcess.TheBackgroundCurveIsTheSolversInlineCurve",
+    "LookAssistSamplerProcess.TheBackgroundCurveOfABentGradeIsTheSolversInlineCurve",
+    "LookAssistSamplerProcess.TheBackgroundCurveStartsFromTheSolversRawState",
 )
 # The slowest of 960 green part jobs (2026-12-22..25) against the median job.
 SLOWEST_SAMPLER_WEEK_JOB = 1.93
