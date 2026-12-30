@@ -6,6 +6,7 @@
 
 #include "../../src/processing/LookAssistNeutralSurfaceWb.h"
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -1035,4 +1036,246 @@ TEST( LookAssistNeutralSurfaceWb, HalfSkinTilesThatFailAWallGateAreNotHeard )
     const NeutralWbResult heard = solve( walls );
     assertAnchorLeavesAlone( heard, gymAnchor() );
     ASSERT_TRUE( heard.decision == NeutralWbDecision::PreservedCreativeIlluminant );
+}
+
+// ---- r9: tiles are compared by one measure, so skin in some of them is no second light ----
+
+namespace
+{
+
+const Rgb kCandleSkin = { 0.70f, 0.42f, 0.20f };
+
+struct Group
+{
+    int tiles;
+    Rgb colour;
+};
+
+// The mean colour of a tile with `skinPixels` pixels of skin.
+Rgb mixed( const Rgb &skin, int skinPixels, const Rgb &rest )
+{
+    const float s = skinPixels / 100.0f;
+    return { s * skin.r + ( 1 - s ) * rest.r, s * skin.g + ( 1 - s ) * rest.g, s * skin.b + ( 1 - s ) * rest.b };
+}
+
+// The spread of any number of groups, in double precision and without the solver.
+double groupSpread( const std::vector<Group> &groups )
+{
+    double n = 0, sr = 0, sb = 0, srr = 0, sbb = 0;
+    for( const Group &g : groups )
+    {
+        const double s = double( g.colour.r ) + g.colour.g + g.colour.b;
+        const double r = g.colour.r / s, b = g.colour.b / s;
+        n += g.tiles;
+        sr += g.tiles * r;
+        sb += g.tiles * b;
+        srr += g.tiles * r * r;
+        sbb += g.tiles * b * b;
+    }
+    return n > 0 ? std::sqrt( std::max( 0.0, ( srr + sbb ) / n - ( sr * sr + sb * sb ) / ( n * n ) ) ) : 0.0;
+}
+
+bool qualifiesAsWall( const Rgb &skin, int skinPixels, const Rgb &rest )
+{
+    std::vector<float> buf = makeFrame( rest );
+    fillSkinTiles( buf, 0, kTotalTiles, skinPixels, rest, skin );
+    return solve( buf ).qualifyingTiles == kTotalTiles;
+}
+
+} // namespace
+
+// Every wall pixel of these frames has the same colour. Some wall tiles hold a little less than half skin, others exactly half.
+TEST( LookAssistNeutralSurfaceWb, OneWallWithSkinInItsTilesIsOneLight )
+{
+    struct Lock
+    {
+        int skinPixels, walls, halfSkin;
+        float r, g, b;
+    };
+    for( const Lock &c : { Lock{ 49, 20, 20, 0.869002f, 1.044119f, 1.134083f }, Lock{ 48, 20, 14, 0.871578f, 1.045283f, 1.127700f } } )
+    {
+        std::vector<float> buf = makeFrame( kOrangeCourt );
+        fillSkinTiles( buf, 0, c.walls, c.skinPixels, kPaleWall, kOliveSkin );
+        fillSkinTiles( buf, c.walls, c.halfSkin, 50, kPaleWall, kOliveSkin );
+        const NeutralWbResult own = solve( buf );
+        ASSERT_EQ( c.walls, own.qualifyingTiles );
+        ASSERT_EQ( std::string( "neutral-surface-lock" ), std::string( own.reason() ) );
+        ASSERT_NEAR( c.r, own.gainR, 1e-5f );
+        ASSERT_NEAR( c.g, own.gainG, 1e-5f );
+        ASSERT_NEAR( c.b, own.gainB, 1e-5f );
+    }
+
+    std::vector<float> low = makeFrame( kOrangeCourt );
+    fillSkinTiles( low, 0, 12, 49, kPaleWall, kOliveSkin );
+    fillSkinTiles( low, 12, 12, 50, kPaleWall, kOliveSkin );
+    const NeutralWbResult few = solve( low );
+    ASSERT_EQ( 12, few.qualifyingTiles );
+    assertTakesAnchor( few, gymAnchor() );
+}
+
+// The low-coverage path compares all visible tiles, so the same has to hold for tiles that are no wall: just over half skin here.
+TEST( LookAssistNeutralSurfaceWb, TilesJustOverHalfSkinAreNoSecondLight )
+{
+    std::vector<float> buf = makeFrame( kOrangeCourt );
+    fillSkinTiles( buf, 0, 7, 50, kPaleWall, kOliveSkin );
+    fillSkinTiles( buf, 7, 7, 51, kPaleWall, kOliveSkin );
+    assertTakesAnchor( solve( buf ), gymAnchor() );
+}
+
+// Wall tiles in the shade: with the skin in them they qualify, but their wall pixels alone are too dark for the luma gate. Those
+// pixels are used all the same. The full mean in their place would be a second light again.
+TEST( LookAssistNeutralSurfaceWb, WallPixelsThatFailAGateStillGiveTheColourOfTheirTile )
+{
+    const Rgb shade = { 0.5f * kPaleWall.r, 0.5f * kPaleWall.g, 0.5f * kPaleWall.b };
+    const Rgb skinInShade = { 0.65f * kOliveSkin.r, 0.65f * kOliveSkin.g, 0.65f * kOliveSkin.b };
+    ASSERT_EQ( 0, solve( makeFrame( shade ) ).qualifyingTiles );
+
+    std::vector<float> buf = makeFrame( kOrangeCourt );
+    fillSkinTiles( buf, 0, 20, 44, shade, skinInShade );
+    const NeutralWbResult wallOnly = solve( buf );
+    ASSERT_EQ( 20, wallOnly.qualifyingTiles );
+    ASSERT_TRUE( wallOnly.applied );
+    ASSERT_TRUE( groupSpread( { { 20, mixed( skinInShade, 44, shade ) }, { 20, kPaleWall } } ) > NeutralWbConfig().maxSpread );
+    fillSkinTiles( buf, 20, 20, 50, kPaleWall, kOliveSkin );
+    assertSameOutcome( wallOnly, solve( buf ) );
+}
+
+// Three frames that keep the check of the whole clip honest. Leaving the skin out of every tile hides the first two lights:
+// candlelight on a wall reads as skin. The other two stay refused only because the tiles are compared without their skin.
+TEST( LookAssistNeutralSurfaceWb, TwoLightsInAClipWithSkinStayRefused )
+{
+    std::vector<float> candle = texturedGrayFrame();
+    fillSkinTiles( candle, 0, 41, 40, kConcrete, kCandlelight );
+    fillSkinTiles( candle, 41, 1, 50, kConcrete );
+
+    std::vector<float> limeAndLilac = texturedGrayFrame();
+    fillSkinTiles( limeAndLilac, 0, 20, 34, kLimeWall, kOliveSkin );
+    fillSkinTiles( limeAndLilac, 20, 14, 50, kLilacWall, kOliveSkin );
+
+    std::vector<float> lilacAndLime = texturedGrayFrame();
+    fillSkinTiles( lilacAndLime, 0, 20, 46, kLilacWall, kCandleSkin );
+    fillSkinTiles( lilacAndLime, 20, 14, 50, kLimeWall, kCandleSkin );
+
+    for( const std::vector<float> &clip : { candle, limeAndLilac, lilacAndLime } )
+    {
+        const NeutralWbResult own = solve( clip );
+        assertAnchorLeavesAlone( own, gymAnchor() );
+        ASSERT_EQ( std::string( "low-neutral-coverage-mixed-light" ), std::string( own.reason() ) );
+        ASSERT_TRUE( own.illuminantSpread > NeutralWbConfig().maxSpread );
+    }
+}
+
+// The class of the defect: one wall colour, every skin share from 0 to 50 pixels per tile, and a number of half-skin tiles.
+// Enough wall for a lock: the half-skin tiles change nothing. Too little: mixed light only when the tiles also disagree with the
+// skin in every one of them, which is the older rule and leaves the clip as it is.
+TEST( LookAssistNeutralSurfaceWb, EverySkinShareOnOneWallIsOneLight )
+{
+    const Rgb walls[] = { kPaleWall, kConcrete, kGray, { 0.47f, 0.50f, 0.54f }, { 0.58f, 0.50f, 0.50f }, { 0.54f, 0.50f, 0.38f } };
+    const double limit = NeutralWbConfig().maxSpread;
+    int locks = 0, anchors = 0, olderRule = 0;
+    for( const Rgb &wall : walls )
+    {
+        for( const Rgb &skin : { kSkin, kOliveSkin, kCandleSkin } )
+        {
+            ASSERT_TRUE( detail::isLikelySkinYCbCr( skin.r, skin.g, skin.b ) );
+            for( const bool textured : { false, true } )
+            {
+                const std::vector<float> rest = textured ? texturedGrayFrame() : makeFrame( kOrangeCourt );
+                for( int share = 0; share <= 50; ++share )
+                {
+                    for( const int count : { 20, 12 } )
+                    {
+                        std::vector<float> buf = rest;
+                        fillSkinTiles( buf, 0, count, share, wall, skin );
+                        const NeutralWbResult without = solve( buf );
+                        for( const int halfSkin : { 1, 7, 12, 14 } )
+                        {
+                            fillSkinTiles( buf, count, halfSkin, 50, wall, skin );
+                            const NeutralWbResult own = solve( buf );
+                            if( without.applied )
+                            {
+                                assertSameOutcome( without, own );
+                                ++locks;
+                            }
+                            else if( std::string( own.reason() ) == "low-neutral-coverage-mixed-light" )
+                            {
+                                const int grayTiles = textured ? kTotalTiles - count - halfSkin : 0;
+                                ASSERT_TRUE( groupSpread( { { count, mixed( skin, share, wall ) },
+                                                            { halfSkin, mixed( skin, 50, wall ) },
+                                                            { grayTiles, kGray } } ) > limit - 1e-5 );
+                                ++olderRule;
+                            }
+                            else
+                            {
+                                ASSERT_FALSE( own.decision == NeutralWbDecision::PreservedMixedLighting );
+                                anchors += applySessionAnchorFallback( own, gymAnchor() ).applied ? 1 : 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ASSERT_TRUE( locks > 1000 );
+    ASSERT_TRUE( anchors > 1000 );
+    ASSERT_TRUE( olderRule > 0 );
+}
+
+// The other side of it: two wall colours that are mixed light without any skin. At every skin share, a frame that r6 (skin in
+// every mean) or r7 (skin in the means of the wall tiles only) called mixed light is still left alone.
+TEST( LookAssistNeutralSurfaceWb, TwoWallsStayMixedLightAtEverySkinShare )
+{
+    struct Split
+    {
+        int a, b, halfA, halfB;
+    };
+    const Split splits[] = { { 10, 10, 7, 7 }, { 10, 10, 1, 0 }, { 10, 10, 0, 1 }, { 7, 7, 1, 1 }, { 6, 6, 3, 3 },
+                             { 6, 6, 0, 1 },   { 4, 10, 6, 1 },  { 20, 0, 0, 14 }, { 0, 20, 14, 0 } };
+    const Rgb pairs[][2] = { { kLimeWall, kLilacWall }, { kWarmWall, kCoolWall } };
+    const double limit = NeutralWbConfig().maxSpread + 1e-5;
+    const SessionNeutralAnchor anchor = gymAnchor();
+    int mixedBefore = 0;
+    for( const Rgb( &pair )[2] : pairs )
+    {
+        for( const Rgb &skin : { kSkin, kOliveSkin, kCandleSkin } )
+        {
+            for( int share = 0; share <= 50; ++share )
+            {
+                const bool isWall[2] = { share < 50 && qualifiesAsWall( skin, share, pair[0] ),
+                                         share < 50 && qualifiesAsWall( skin, share, pair[1] ) };
+                for( const Split &s : splits )
+                {
+                    const Group a = { s.a, mixed( skin, share, pair[0] ) }, b = { s.b, mixed( skin, share, pair[1] ) };
+                    const Group halfA = { s.halfA, mixed( skin, 50, pair[0] ) }, halfB = { s.halfB, mixed( skin, 50, pair[1] ) };
+                    const Group besideA = { s.halfA, pair[0] }, besideB = { s.halfB, pair[1] };
+                    const Group wallA = { isWall[0] ? s.a : 0, a.colour }, wallB = { isWall[1] ? s.b : 0, b.colour };
+                    for( const bool textured : { false, true } )
+                    {
+                        const int used = s.a + s.b + s.halfA + s.halfB;
+                        const Group gray = { textured ? kTotalTiles - used : 0, kGray };
+                        const bool enoughWall = wallA.tiles + wallB.tiles >= 15;
+                        const bool r6 = groupSpread( { wallA, wallB, halfA, halfB } ) > limit
+                                        || ( !enoughWall && groupSpread( { a, b, halfA, halfB, gray } ) > limit );
+                        const bool r7 = groupSpread( { wallA, wallB } ) > limit
+                                        || groupSpread( { wallA, wallB, besideA, besideB } ) > limit
+                                        || ( !enoughWall
+                                             && groupSpread( { share == 50 ? Group{ s.a, pair[0] } : a, share == 50 ? Group{ s.b, pair[1] } : b,
+                                                               besideA, besideB, gray } ) > limit );
+                        if( !r6 && !r7 )
+                        {
+                            continue;
+                        }
+                        std::vector<float> buf = textured ? texturedGrayFrame() : makeFrame( kOrangeCourt );
+                        fillSkinTiles( buf, 0, s.a, share, pair[0], skin );
+                        fillSkinTiles( buf, s.a, s.b, share, pair[1], skin );
+                        fillSkinTiles( buf, s.a + s.b, s.halfA, 50, pair[0], skin );
+                        fillSkinTiles( buf, s.a + s.b + s.halfA, s.halfB, 50, pair[1], skin );
+                        assertAnchorLeavesAlone( solve( buf ), anchor );
+                        ++mixedBefore;
+                    }
+                }
+            }
+        }
+    }
+    ASSERT_TRUE( mixedBefore > 1000 );
 }
