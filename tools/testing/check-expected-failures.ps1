@@ -49,21 +49,36 @@ if ($new.Count -gt 0) {
 # MLVAPP_DISABLE_AVX2_* switch can turn an AVX2 path off and print nothing. This script runs in
 # the step's own process, so it sees the environment the suite inherited. The plain
 # MLVAPP_DISABLE_AVX2 is not listed here: the workflow steps clear it.
+#
+# r3: only a route record counts, so a path that holds the same text does not. A record begins the line:
+#   [<tag>] test=<name> avx2=<n> route<N>=RUN|SKIPPED ...
+# test_hosted_windows_skips.py pins every writer of it (ROUTE_WRITERS). A line that may be a skipped route
+# but is not a whole record also fails and is printed: one that begins with a [<tag>-routes] tag, or one that
+# holds a record's opening further along and then a route that did not RUN (the workflow joins stdout and
+# stderr, so a record can follow text that has no line end).
 if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
+    $routeRecord = '^\s*\[[\w.-]+\]\s+test=\S+\s+avx2=\d+(?:\s+route\d+=(?:RUN|SKIPPED))+\s*$'
+    $unclearRoute = '^\s*\[[\w.-]+-routes\]|(?:\[[\w.-]+-routes\]|\[[\w.-]+\]\s+test=.*\savx2=).*\broute\d+=(?!RUN(?:\s|$))'
     $rawLines = Get-Content -LiteralPath $SuiteOutput
     $avxSkips = @()
     $routeSkips = @()
+    $unclearRoutes = @()
     foreach ($line in $rawLines) {
         $clean = $line -replace '\x1b\[[0-9;:]*m', ''
         if ($clean -match '\[SKIP\]\s+(\S+)\s+-.*AVX2') {
             $avxSkips += $Matches[1]
         }
-        if ($clean -match 'route\d+=SKIPPED') {
-            $routeSkips += $clean.Trim()
+        if ($clean -match $routeRecord) {
+            if ($clean -match '\sroute\d+=SKIPPED') {
+                $routeSkips += $clean.Trim()
+            }
+        } elseif ($clean -match $unclearRoute) {
+            $unclearRoutes += $clean.Trim()
         }
     }
     $avxSkips = @($avxSkips | Select-Object -Unique)
     $routeSkips = @($routeSkips | Select-Object -Unique)
+    $unclearRoutes = @($unclearRoutes | Select-Object -Unique)
     $avxSwitches = @(Get-ChildItem Env: |
         Where-Object { $_.Name -like 'MLVAPP_DISABLE_AVX2_*' -and -not [string]::IsNullOrEmpty($_.Value) } |
         ForEach-Object { $_.Name } | Sort-Object)
@@ -75,11 +90,15 @@ if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
         Write-Host "  FORBIDDEN SKIPPED ROUTES (a self-hosted runner must run every route):"
         $routeSkips | ForEach-Object { Write-Host "    ! $_" }
     }
+    if ($unclearRoutes.Count -gt 0) {
+        Write-Host "  FORBIDDEN UNCLEAR ROUTE LINES (each may be a skipped route; none is a whole route record):"
+        $unclearRoutes | ForEach-Object { Write-Host "    ! $_" }
+    }
     if ($avxSwitches.Count -gt 0) {
         Write-Host "  FORBIDDEN AVX2 KILL SWITCHES (set in this environment; unset them on the runner):"
         $avxSwitches | ForEach-Object { Write-Host "    ! $_" }
     }
-    if (($avxSkips.Count + $routeSkips.Count + $avxSwitches.Count) -gt 0) {
+    if (($avxSkips.Count + $routeSkips.Count + $unclearRoutes.Count + $avxSwitches.Count) -gt 0) {
         exit 1
     }
 }
