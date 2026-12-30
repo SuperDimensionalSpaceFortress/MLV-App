@@ -1054,34 +1054,33 @@ TEST(LookAssistScene, AnOrdinaryApplyKeepsTheSolversCurveWhateverMatchIsOnScreen
     const QString body = gui.mid( start, end - start );
     int last = 0;
     for( const char *step : {
-             "const bool solverCut = ReceiptApplier::dynamicCurveCut( uint32_t( ui->spinBoxCutIn->value() ), "
-             "uint32_t( ui->spinBoxCutOut->value() ), totalFrames ) == std::make_pair( cutIn0, cutOut0 );",
-             "bool solverCurve = curveInputs && curveInputs->anchor == launchAnchor && solverCut;",
-             "const bool solverEdit = solverCurve && !( currentLookTimer().isValid() || m_nextClipAdmission.pending() );",
+             "const bool solverEdit = curveOwed && !( currentLookTimer().isValid() || m_nextClipAdmission.pending() ); "
+             "if( solverEdit ) std::tie( cutIn0, cutOut0 ) = solversCut( *curveInputs );",
+             "bool solverCurve = solverEdit || ( curveInputs && curveInputs->anchor == launchAnchor "
+             "&& solversCut( *curveInputs ) == std::make_pair( cutIn0, cutOut0 ) );",
              "if( !solverEdit && !DynamicLookAssistSampler::captureCalibration( m_pMlvObject, job.receipt, liveCalibration ) )",
              "if( !solverEdit && !isCalibrationSettled( job.receipt, liveCalibration, &calibrationPending ) )",
-             "const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration ); "
-             "const QByteArray solverGrade = solverEdit ? dynamicSamplingGrade( nullptr, false ) : QByteArray();",
+             "const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration ); if( launchGrade.isEmpty() && !solverEdit )",
              "onScreen = onScreen && job.rawStateMatches && !launchGrade.isEmpty() "
              "&& isCalibrationSettled( job.receipt, launchCalibration, nullptr ) "
              "&& DynamicLookAssistSampler::pixelMapsAreOnScreen( *curveInputs, m_pMlvObject, m_pProcessingObject ); "
              "solverCurve = onScreen || solverEdit;",
-             "if( solverCurve && result.allSamplesMeasured "
-             "&& !DynamicLookAssistSampler::pixelMapsAreOnScreen( *curveInputs, m_pMlvObject, m_pProcessingObject ) ) "
-             "{ m_completedLookSample = {}; m_failedAutomatedLookGeneration = result.generation; }" } )
+             "const bool measured = result.allSamplesMeasured && ( !solverCurve "
+             "|| DynamicLookAssistSampler::pixelMapsAreOnScreen( *curveInputs, m_pMlvObject, m_pProcessingObject ) ); "
+             "if( !measured ) m_failedAutomatedLookGeneration = result.generation;",
+             "if( measured && sourceVerified ) m_completedLookSample = { sampledTarget,",
+             ".arg( bool01( measured ) )" } )
     {
         const int at = body.indexOf( QString::fromLatin1( step ) );
         ASSERT_TRUE( at > last );
         ASSERT_EQ( 1, body.count( QString::fromLatin1( step ) ) );
         last = at;
     }
-    ASSERT_TRUE( body.indexOf( QStringLiteral("m_completedLookSample = { sampledTarget,") ) < last );
-    // The grade without the match: its four controls are left out for HQ only, because Fast is sampled with the pattern control.
-    ASSERT_EQ( 1, gui.count( QStringLiteral(
-        "if( !withMatch && live.dualIso() == 1 ) { live.setDualIsoAutoCorrected( 0 ); live.setDualIsoPattern( 0 ); "
-        "live.setDualIsoEvCorrection( 0 ); live.setDualIsoBlackDelta( 0 ); }") ) );
-    ASSERT_EQ( 1, gui.count( QStringLiteral(
-        "if( withMatch && !DynamicLookAssistSampler::captureCalibration( m_pMlvObject, live, calibration ) ) return {};") ) );
+    // The dark frame on screen refuses the landing of an automated start only.
+    ASSERT_TRUE( body.contains( QStringLiteral(
+        "|| ( !solverEditing && requireDarkFrame != privateLookNeedsExternalDarkFrame( m_pMlvObject ) ) "
+        "|| ( !solverEditing && requireDarkFrame && ( sampledDarkFrame.isEmpty()") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("else if( darkFrameOnScreen != job.expectedDarkFrame ) job.rawStateMatches = false;") ) );
     // A pixel picked, or the map deleted, after the landing.
     ASSERT_EQ( 2, gui.count( QRegularExpression( QStringLiteral(
         "m_completedLookSample = \\{\\}; // [^;]*llrpResetBpmStatus\\(m_pMlvObject\\);") ) ) );
@@ -9519,7 +9518,7 @@ TEST(LookAssistScene, AutomatedPlaybackChecksReadinessBeforeTheMeasurement)
     ASSERT_TRUE( source.contains( QStringLiteral("look.curveApplied = m_activeDynamicLookReceipt == receipt") ) );
     ASSERT_TRUE( source.contains( QStringLiteral("&& hasMeasuredLookCurve( m_activeDynamicLookCurve )") ) );
     ASSERT_TRUE( source.contains( QStringLiteral("return hasMeasuredLookCurve( curve );") ) );
-    ASSERT_TRUE( source.contains( QStringLiteral("if( result.allSamplesMeasured && sourceVerified )\n                m_completedLookSample =") ) );
+    ASSERT_TRUE( source.contains( QStringLiteral("if( measured && sourceVerified )\n                m_completedLookSample =") ) );
     const int captureAnchor = source.indexOf( QStringLiteral("const int sampledAnchor = job.anchorKeyframe.frameIndex;") );
     const int validateCut = source.indexOf( QStringLiteral("curveMatchesPlaybackCut( result.curve, cutIn0, cutOut0,"), captureAnchor );
     const int requireMeasurement = source.indexOf( QStringLiteral("!result.allSamplesMeasured && ( preparing || !result.curve.isDynamic() )"), captureAnchor );
@@ -9527,7 +9526,8 @@ TEST(LookAssistScene, AutomatedPlaybackChecksReadinessBeforeTheMeasurement)
     ASSERT_TRUE( captureAnchor > 0 && captureAnchor < requireMeasurement && requireMeasurement < validateCut
                  && validateCut < rememberConstant );
     ASSERT_TRUE( source.contains( QStringLiteral("first != sampledFirst || last != sampledLast") ) );
-    ASSERT_TRUE( source.contains( QStringLiteral("if( !result.allSamplesMeasured ) m_failedAutomatedLookGeneration = result.generation;") ) );
+    ASSERT_TRUE( source.contains( QStringLiteral("const bool measured = result.allSamplesMeasured\n") ) );
+    ASSERT_TRUE( source.contains( QStringLiteral("if( !measured ) m_failedAutomatedLookGeneration = result.generation;") ) );
     const auto sampler = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
     ASSERT_TRUE( sampler.contains( QStringLiteral("sample.exposureFallback = !usableLookAssistExposure( sStats.median );") ) );
     const int verify = source.indexOf( QStringLiteral("if( !smokeTarget.matches( automatedLookTarget() )"), settle );
@@ -9770,7 +9770,7 @@ TEST(LookAssistLifecycle, R17SamplerBindsSourceIdentityAndRejectsReplacement)
     const QString body = src.mid( startAt, endAt - startAt );
     ASSERT_TRUE( body.contains( QStringLiteral("job.expectedSourceStamp =") ) );
     ASSERT_TRUE( body.contains( QStringLiteral("sourceIdentityAccepted(") ) && body.contains( QStringLiteral("!sourceVerified") ) );
-    ASSERT_TRUE( body.contains( QStringLiteral("if( result.allSamplesMeasured && sourceVerified )") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("if( measured && sourceVerified )") ) );
 }
 
 TEST(LookAssistLifecycle, R17ClipOpenClearsStaleAppliedMarkerForAutoNextRevisit)
@@ -10034,7 +10034,7 @@ TEST(LookAssistLifecycle, R18EmptyStampFormatsStayEligibleWhileMismatchRejects)
     ASSERT_TRUE( body.contains( QStringLiteral("sourceIdentityAccepted(") ) );
     ASSERT_TRUE( body.contains( QStringLiteral("sampledRequireSourceIdentity, sampledSourceStamp, result.sourceIdentityMatched") ) );
     ASSERT_FALSE( body.contains( QStringLiteral("|| ( preparing && !result.sourceIdentityMatched )") ) );
-    ASSERT_TRUE( body.contains( QStringLiteral("if( result.allSamplesMeasured && sourceVerified )") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("if( measured && sourceVerified )") ) );
 }
 
 TEST(LookAssistLifecycle, R18CompletedSampleProofRecordsMeasuredCurveNotSavedRamp)

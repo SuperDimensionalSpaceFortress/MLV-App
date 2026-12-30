@@ -1490,7 +1490,8 @@ private:
     void startDynamicLookAssistSamplingForReceipt( ReceiptSettings *receipt,
                                                    int anchorFrame,
                                                    const lookassist::LookAssistWhiteBalanceBounds &wbBounds,
-                                                   const std::shared_ptr<const lookassist::LookAssistCurveInputs> &curveInputs = {} );
+                                                   const std::shared_ptr<const lookassist::LookAssistCurveInputs> &offeredInputs = {} );
+    void resumeOwedLookCurve();
     void applyDynamicLookAssistManualOffset( int dExp, int dTemp, int dTint );
     RenderFrameThread::DynamicLookOverride dynamicLookOverrideForFrame( int frameIndex );
     GpuPreviewProcessingConfig gpuPreviewProcessingConfigForDynamicOverride(
@@ -2761,7 +2762,7 @@ private:
     void readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings *receipt , int version);
     static void writeXmlElementsToFile( QXmlStreamWriter *xmlWriter, ReceiptSettings *receipt );
     QString dynamicReplayBinding( const llrawproc_runtime_state_t *sampled = nullptr );
-    QByteArray dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot = nullptr, bool withMatch = true );
+    QByteArray dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot = nullptr );
     void deleteSession( void );
     bool isFileInSession( QString fileName );
     void pasteReceiptFromClipboardTo( int row );

@@ -327,22 +327,21 @@ static bool putPixelMap( const ReceiptApplier::PixelMap &from, pixel_map &map, i
 
 ReceiptApplier::RawState ReceiptApplier::rawState( mlvObject_t *mlvObject, processingObject_t *processingObject )
 {
-    ReceiptSettings unused;
-    const HeadlessRawLevels levels = captureHeadlessRawLevels( &unused, mlvObject, processingObject );
     RawState state;
     state.chromaSmooth = llrpGetChromaSmoothMode( mlvObject );
-    state.black = levels.mlvBlack;
-    state.white = levels.mlvWhite;
-    state.dngBlack = levels.dngBlack;
-    state.dngWhite = levels.dngWhite;
-    state.processingBlack = levels.processingBlack;
-    state.processingWhite = levels.processingWhite;
+    state.black = getMlvBlackLevel( mlvObject );
+    state.white = getMlvWhiteLevel( mlvObject );
+    state.processingBlack = processingObject->black_level;
+    state.processingWhite = processingObject->white_level;
     if( const llrawprocObject_t *raw = mlvObject->llrawproc )
     {
+        // A render writes the DNG levels under this lock, too.
         pthread_mutex_lock( &mlvObject->llrawproc_mutex );
+        const RawUnlock unlock{ &mlvObject->llrawproc_mutex };
+        state.dngBlack = raw->dng_black_level;
+        state.dngWhite = raw->dng_white_level;
         state.badPixels = takePixelMap( raw->bad_pixel_map, raw->bpm_status );
         state.focusPixels = takePixelMap( raw->focus_pixel_map, raw->fpm_status );
-        pthread_mutex_unlock( &mlvObject->llrawproc_mutex );
     }
     return state;
 }

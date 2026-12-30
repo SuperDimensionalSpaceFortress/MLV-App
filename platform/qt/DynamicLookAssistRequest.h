@@ -124,9 +124,8 @@ struct DynamicLookAssistRequest
                >> raw.chromaSmooth >> raw.black >> raw.white >> raw.dngBlack >> raw.dngWhite
                >> raw.processingWhite >> raw.processingBlack
                >> raw.badPixels.status >> badBytes >> raw.focusPixels.status >> focusBytes;
-        j.solverStart = solverStart == 1;
-        if (format != version || stream.status() != QDataStream::Ok || linKind > 2 || solverStart > 1
-            || !next.generation || (deadline != noDeadline && deadline < 1))
+        j.solverStart = solverStart == 1;   // any other number is no packet of encode(), so the comparison at the end refuses it
+        if (format != version || stream.status() != QDataStream::Ok || linKind > 2 || !next.generation || (deadline != noDeadline && deadline < 1))
             return false;
         j.deadline = deadlineAt(deadline);
         const qint64 linBytes = linKind == 2 ? 64 : 0;
@@ -172,17 +171,17 @@ struct DynamicLookAssistRequest
     {
         map.pixels.clear();
         if (bytes.isEmpty()) return true;
-        if (bytes.size() <= 4) return false;
-        const quint32 size = qFromBigEndian<quint32>(bytes.constData());   // qCompress() puts the length in front
+        quint32 size = 0;
+        QDataStream(bytes) >> size;   // qCompress() puts the length in front, big-endian. Fewer bytes than that leave 0.
         if (!size || size % pixelBytes || size > quint32(maxMapPixels) * pixelBytes) return false;
         const QByteArray steps = qUncompress(bytes);
         if (quint32(steps.size()) != size) return false;
         map.pixels.reserve(size / pixelBytes);
         quint32 x = 0, y = 0;
-        for (const char *at = steps.constData(), *end = at + steps.size(); at != end; at += pixelBytes)
+        for (qsizetype i = 0; i + pixelBytes <= steps.size(); i += pixelBytes)
         {
-            x += qFromLittleEndian<quint32>(at);
-            y += qFromLittleEndian<quint32>(at + 4);
+            x += qFromLittleEndian<quint32>(steps.constData() + i);
+            y += qFromLittleEndian<quint32>(steps.constData() + i + 4);
             map.pixels.emplace_back(int(x), int(y));
         }
         return true;

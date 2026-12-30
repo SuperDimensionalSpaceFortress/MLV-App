@@ -41,6 +41,8 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace lookassist {
@@ -117,9 +119,8 @@ public:
         if( !clip || !clip->llrawproc ) return {};
         if( const RawRead *read = RawRead::inUse( clip ) ) return read->m_darkFrame;
         pthread_mutex_lock( &clip->llrawproc_mutex );
-        const QByteArray id = lockedDarkFrameId( clip );
-        pthread_mutex_unlock( &clip->llrawproc_mutex );
-        return id;
+        const ReceiptApplier::RawUnlock unlock{ &clip->llrawproc_mutex };
+        return lockedDarkFrameId( clip );
     }
 
     static QByteArray lockedDarkFrameId( const mlvObject_t *clip )
@@ -148,11 +149,11 @@ public:
         {
             m_clip = nullptr;
             if( !clip || !clip->llrawproc || pthread_mutex_trylock( &clip->llrawproc_mutex ) != 0 ) return false;
+            const ReceiptApplier::RawUnlock unlock{ &clip->llrawproc_mutex };
             const auto *raw = clip->llrawproc;
             m_state = { raw->diso_pattern, raw->diso_auto_correction, raw->diso_ev_correction, raw->diso_black_delta, 0, 0, 0 };
             m_darkFrame = lockedDarkFrameId( clip );
             m_darkFrameDigest = ReceiptApplier::lockedDarkFrameDigest( clip );
-            pthread_mutex_unlock( &clip->llrawproc_mutex );
             m_clip = clip;
             return true;
         }
@@ -180,9 +181,9 @@ public:
         template<class Read> static bool whileStill( mlvObject_t *clip, Read read )
         {
             if( !clip || !clip->llrawproc || pthread_mutex_trylock( &clip->llrawproc_mutex ) != 0 ) return false;
+            const ReceiptApplier::RawUnlock unlock{ &clip->llrawproc_mutex };
             const auto *raw = clip->llrawproc;
             read( { raw->diso_pattern, raw->diso_auto_correction, raw->diso_ev_correction, raw->diso_black_delta, 0, 0, 0 } );
-            pthread_mutex_unlock( &clip->llrawproc_mutex );
             return true;
         }
         static const RawRead *inUse( const mlvObject_t *clip )
@@ -254,6 +255,21 @@ public:
         job.downscaleFactor = inputs.downscaleFactor;
         job.anchorKeyframe = inputs.anchor;
         job.wbBounds = inputs.wbBounds;
+    }
+
+    // After useCurveInputs(): the external dark frame is the one that solver had, whatever is on screen by now.
+    static void useSolversDarkFrame( Job &job )
+    {
+        job.checkDarkFrame = false;
+        job.requireDarkFrame = job.receipt.rawFixesEnabled() && job.receipt.darkFrameEnabled() == 1;
+        job.expectedDarkFrame = job.requireDarkFrame ? QByteArray::fromHex( job.receipt.darkFrameDigest().toLatin1() ) : QByteArray();
+    }
+
+    // The first and the last frame that the export's solver would sample its curve over.
+    static std::pair<int, int> solverCut( const lookassist::LookAssistCurveInputs &inputs, int totalFrames )
+    {
+        ReceiptSettings grade = inputs.receipt;
+        return ReceiptApplier::dynamicCurveCut( grade.cutIn(), grade.cutOut(), totalFrames );
     }
 
     // Positive methods bypass automatic matching, so neither component
@@ -356,14 +372,26 @@ public:
     }
 
     // Whether the clip on screen uses the pixel maps that the solver's clip had. Another frame or a picked pixel can change them while
-    // the clip stays open, so this is asked at the launch and again when the curve lands. It waits for the lock of the RAW state.
+    // the clip stays open, so this is asked at the launch and again when the curve lands. The window asks, and a render can have the lock
+    // of the RAW state for long, so this never waits for it. While another thread has it the maps are not known, and the answer is no.
     static bool pixelMapsAreOnScreen( const lookassist::LookAssistCurveInputs &inputs, mlvObject_t *live, processingObject_t *processing )
     {
-        if( !live || !live->llrawproc || !processing ) return false;
-        const ReceiptApplier::RawState screen = ReceiptApplier::rawState( live, processing );
-        const auto *raw = live->llrawproc;
-        return !raw->fix_raw || ( ( !raw->bad_pixels || screen.badPixels == inputs.rawState.badPixels )
-                                  && ( !raw->focus_pixels || screen.focusPixels == inputs.rawState.focusPixels ) );
+        if( !processing ) return false;
+        const auto sameMap = []( const pixel_map &screen, int status, const ReceiptApplier::PixelMap &solver ) {
+            const size_t count = screen.pixels ? screen.count : 0;
+            if( status != solver.status || count != solver.pixels.size() ) return false;
+            for( size_t i = 0; i < count; ++i )
+                if( screen.pixels[i].x != solver.pixels[i].first || screen.pixels[i].y != solver.pixels[i].second ) return false;
+            return true;
+        };
+        bool same = false;
+        RawRead::whileStill( live, [&]( const llrawproc_runtime_state_t & ) {
+            const auto *raw = live->llrawproc;
+            same = !raw->fix_raw || ( ( !raw->bad_pixels || sameMap( raw->bad_pixel_map, raw->bpm_status, inputs.rawState.badPixels ) )
+                                      && ( !raw->focus_pixels
+                                           || sameMap( raw->focus_pixel_map, raw->fpm_status, inputs.rawState.focusPixels ) ) );
+        } );
+        return same;
     }
 
     // Names the solver's state in the digest of the sampling inputs.
@@ -643,13 +671,32 @@ public:
         return gen;
     }
 
-    // Samples the curve that a receipt is still owed, here and now, and puts it into the receipt.
+    // Samples the curve that a receipt is still owed, here and now, and puts it into the receipt with the edits that it was given since.
+    // For an export, which needs the keys before its first frame. open is that clip. False: there is no such curve, and the receipt stays
+    // as it is.
     static bool finishPendingCurve( ReceiptSettings &receipt, mlvObject_t *open, const QString &clipPath )
     {
-        Q_UNUSED( receipt );
-        Q_UNUSED( open );
-        Q_UNUSED( clipPath );
-        return false;
+        const lookassist::PendingLookCurve owed = receipt.pendingLookCurve();
+        if( !owed.inputs || !open ) return false;
+        const int totalFrames = int( getMlvFrames( open ) );
+        Job job;
+        job.clipPath = clipPath;
+        job.liveLinearisation = linearisationId( open );
+        useCurveInputs( job, *owed.inputs );
+        useSolversDarkFrame( job );
+        std::tie( job.cutIn0, job.cutOut0 ) = solverCut( *owed.inputs, totalFrames );
+        if( job.cutIn0 >= job.cutOut0 ) return false;
+        using visual_capture_source_difference::SourceWriteGuard;
+        job.requireSourceIdentity = SourceWriteGuard::hasFileHandles( open->file, open->filenum );
+        if( job.requireSourceIdentity ) job.openClip = std::make_shared<const ClipCopy>( *open );
+        job.expectedSourceStamp = SourceWriteGuard::openStamp( open->file, open->filenum );
+        Result sampled;
+        DynamicLookAssistSampler sampler;
+        sampler.start( std::move( job ), nullptr, [&sampled]( const Result &result ) { sampled = result; } );
+        while( !sampler.waitForIdle( 1000 ) ) {}
+        if( !sampled.success || !look_assist_lifecycle::savedCurveFitsClip( sampled.curve, totalFrames ) ) return false;
+        receipt.setLookAssistKeyframes( owed.edits.applied( sampled.curve ).serialize() );
+        return true;
     }
 
     /* Opens a private full-frame-indexed clip handle with caching disabled beforehand

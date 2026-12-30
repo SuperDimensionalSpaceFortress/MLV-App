@@ -413,7 +413,7 @@ TEST(LookAssistDynamic, EveryRefusedSampleReachesTheAutomatedPlayGate)
     for (const char *refusal : {
              "if( job.liveLinearisation.isEmpty() ) { noteDynamicLookSampleRefused(); return; }",
              "captureCalibration( m_pMlvObject, job.receipt, liveCalibration ) ) { noteDynamicLookSampleRefused(); return; }",
-             "if( launchGrade.isEmpty() && solverGrade.isEmpty() ) { noteDynamicLookSampleRefused(); return; }",
+             "if( launchGrade.isEmpty() && !solverEdit ) { noteDynamicLookSampleRefused(); return; }",
              "noteDynamicLookSampleRefused(); clearLookAssistProgress(); maybeResumeAutoPlayNextAfterLookAssist( receipt ); } };",   // cancelled
              "noteDynamicLookSampleRefused(); clearLookAssistProgress(); maybeResumeAutoPlayNextAfterLookAssist( receipt ); } );",   // timed out
              "if( !m_dynamicLookAssistSampler.isSamplingInFlight() && !isDynamicAutoCalibrationWaitActive() ) "
@@ -430,7 +430,8 @@ TEST(LookAssistDynamic, EveryRefusedSampleReachesTheAutomatedPlayGate)
              "receiptOwnedByLoadedClip( \"look-assist-dynamic-apply\" )",
              "m_nextClipAdmission.current( sampledTicket )",
              // An automated start always takes the second branch: the whole grade, with the Dual ISO match.
-             "const bool sameGrade = !preparing && !solverGrade.isEmpty() ? solverGrade == dynamicSamplingGrade( nullptr, false ) "
+             "const bool solverEditing = solverEdit && !preparing;",
+             "const bool sameGrade = solverEditing ? ACTIVE_RECEIPT->pendingLookCurve().inputs == curveInputs "
              ": !launchGrade.isEmpty() && launchGrade == dynamicSamplingGrade(); "
              "if( !sameGrade || !look_assist_lifecycle::curveFitsSource( result.curve, totalFrames ) )",
              "QStringLiteral(\"reason=grade_changed\") ); noteDynamicLookSampleRefused(); "
@@ -443,7 +444,7 @@ TEST(LookAssistDynamic, ReplayChecksWorkerInputsBeforeLandingAndReadsTheAppliedP
     QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
     ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
     const QString src = QString::fromUtf8(file.readAll());
-    const int snapshot = src.indexOf(QStringLiteral("QByteArray MainWindow::dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot, bool withMatch )"));
+    const int snapshot = src.indexOf(QStringLiteral("QByteArray MainWindow::dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot )"));
     const int replay = src.indexOf(QStringLiteral("QString MainWindow::dynamicReplayBinding( const llrawproc_runtime_state_t *sampled )"), snapshot);
     const int start = src.indexOf(QStringLiteral("const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );"), replay);
     const int worker = src.indexOf(QStringLiteral("m_dynamicLookAssistSampler.start("), start);
@@ -482,7 +483,9 @@ TEST(LookAssistDynamic, ReplayChecksWorkerInputsBeforeLandingAndReadsTheAppliedP
     // The RAW match is part of the one measured fact, which the sampler computes and the gate and this log both read.
     ASSERT_TRUE(src.mid(start, worker - start).contains(QStringLiteral("job.rawStateMatches = rawMatches;")));
     ASSERT_FALSE(src.mid(worker, install - worker).contains(QStringLiteral("rawMatches")));
-    ASSERT_EQ(1, src.count(QStringLiteral(".arg( bool01( result.allSamplesMeasured ) )")));
+    // The log line has what the credit has, so it cannot say measured=1 for a curve that gets none.
+    ASSERT_EQ(1, src.count(QStringLiteral(".arg( bool01( measured ) )")));
+    ASSERT_EQ(0, src.count(QStringLiteral(".arg( bool01( result.allSamplesMeasured ) )")));
     QFile samplerFile(repo_file_path(QStringLiteral("platform/qt/DynamicLookAssistSampler.h")));
     ASSERT_TRUE(samplerFile.open(QIODevice::ReadOnly | QIODevice::Text));
     ASSERT_TRUE(QString::fromUtf8(samplerFile.readAll()).simplified().contains(QStringLiteral(
@@ -1317,6 +1320,64 @@ TEST(LookAssistDynamic, AnExportQueuedWhileTheCurveIsPendingKeepsTheGradeOfTheUs
     export_receipt::storeDynamicKeyframes(&off, QString(), false);
     for (const ReceiptSettings &receipt : {landed, cleared, off}) ASSERT_TRUE(receipt.pendingLookCurve().inputs == nullptr);
     ASSERT_TRUE(row.pendingLookCurve().inputs == inputs);
+}
+
+// Read only, because the window cannot be run here: it takes the steps above, on each way out of the time that the curve is pending.
+TEST(LookAssistDynamic, TheWindowKeepsThePendingCurveOnItsReceipt)
+{
+    QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString src = QString::fromUtf8(file.readAll()).simplified();
+    const auto body = [&](const char *from, const char *to) {
+        const int begin = src.indexOf(QString::fromLatin1(from));
+        const int end = src.indexOf(QString::fromLatin1(to), begin + 1);
+        return begin > 0 && end > begin ? src.mid(begin, end - begin) : QString();
+    };
+    const auto inOrder = [](const QString &text, std::initializer_list<const char *> steps) {
+        int last = -1;
+        for (const char *step : steps)
+        {
+            const int at = text.indexOf(QString::fromLatin1(step));
+            if (at <= last || text.count(QString::fromLatin1(step)) != 1) return false;
+            last = at;
+        }
+        return true;
+    };
+    // The start puts the offered inputs on a receipt that has neither keys nor a pending curve, and an ordinary apply samples from them.
+    ASSERT_TRUE(inOrder(body("void MainWindow::startDynamicLookAssistSamplingForReceipt(", "void MainWindow::applyDynamicLookAssistManualOffset("), {
+        "if( offeredInputs && !receipt->pendingLookCurve().inputs && receipt->lookAssistEnabled() && receipt->lookAssistDynamic() "
+        "&& lookassist::canonicalizeLookAssistKeyframes( receipt->lookAssistKeyframes() ).isEmpty() "
+        "&& solversCut( *offeredInputs ).first < solversCut( *offeredInputs ).second ) "
+        "receipt->setPendingLookCurve( { offeredInputs, {} } );",
+        "const auto curveInputs = curveOwed ? receipt->pendingLookCurve().inputs : offeredInputs;",
+        "const bool solverEdit = curveOwed && !( currentLookTimer().isValid() || m_nextClipAdmission.pending() );",
+        "if( solverEdit ) DynamicLookAssistSampler::useSolversDarkFrame( job ); else job.requireDarkFrame =",
+        // The landing: the edits of the receipt, one by one, and the sum of the sliders on every other route.
+        "const lookassist::PendingLookCurve owed = solverCurve && ACTIVE_RECEIPT->pendingLookCurve().inputs == curveInputs "
+        "? ACTIVE_RECEIPT->pendingLookCurve() : lookassist::PendingLookCurve();",
+        "const int dExp = owed.inputs ? 0 : ui->horizontalSliderExposure->value() - launchExp;",
+        "const auto landedCurve = owed.edits.applied( delivered );",
+        "ACTIVE_RECEIPT->setLookAssistKeyframes( deliveredKeys );",
+        "launchGrade, landedCurve.keyframes.size(), owed.inputs ? launchExp : ui->horizontalSliderExposure->value(),"}));
+    // Each step of a slider.
+    ASSERT_TRUE(inOrder(body("void MainWindow::applyDynamicLookAssistManualOffset(", "void MainWindow::resumeOwedLookCurve("), {
+        "if( ACTIVE_RECEIPT->pendingLookCurve().inputs && receiptOwnedByLoadedClip( \"look-assist-dynamic-offset\" ) ) "
+        "{ ACTIVE_RECEIPT->stepPendingLookCurve( dExp, dTemp, dTint ); return; }",
+        "m_activeDynamicLookCurve.applyManualOffset( dExp, dTemp, dTint );"}));
+    // A clip that comes back without a new solve.
+    ASSERT_EQ(3, src.count(QStringLiteral("resumeOwedLookCurve(); return;")));
+    ASSERT_TRUE(body("void MainWindow::resumeOwedLookCurve(", "GpuPreviewProcessingConfig MainWindow::").contains(QStringLiteral(
+        "startDynamicLookAssistSamplingForReceipt( ACTIVE_RECEIPT, inputs->anchor.frameIndex, inputs->wbBounds );")));
+    // The controls on their way into the receipt, a paste within one clip, and the queue of the export.
+    ASSERT_TRUE(body("void MainWindow::setReceipt(", "void MainWindow::replaceReceipt(").contains(QStringLiteral(
+        "export_receipt::storeDynamicKeyframes( receipt, export_receipt::serializedDynamicKeyframesForSetReceipt(")));
+    ASSERT_EQ(1, src.count(QStringLiteral("receiptTarget->setPendingLookCurve( receiptSource->pendingLookCurve() );")));
+    ASSERT_EQ(1, src.count(QStringLiteral("safetyFallbackLanded, rowReceipt->pendingLookCurve().inputs != nullptr );")));
+    // The export samples the curve on its clip before the sliders are set, and only for a job that is not solved again.
+    ASSERT_TRUE(inOrder(body("void MainWindow::exportHandler( void )", "//Fill label in StatusDialog"), {
+        "job->isExportSnapshot() && job->pendingLookCurve().inputs",
+        "DynamicLookAssistSampler::finishPendingCurve( *job, m_pMlvObject, job->fileName() );",
+        "setSliders( m_exportQueue.first(), false );"}));
 }
 
 TEST(LookAssistDynamic, R7SafetyFallbackToggleResetKeyframesAndBatchNoLookAssistParity)

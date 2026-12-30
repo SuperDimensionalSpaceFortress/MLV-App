@@ -126,6 +126,13 @@ public:
                                         uint32_t analysisFrame,
                                         bool masterScenePass = false);
 
+    // Frees the lock of the RAW state that its owner has just taken, also when a read under it throws.
+    struct RawUnlock
+    {
+        pthread_mutex_t *mutex;
+        ~RawUnlock() { pthread_mutex_unlock( mutex ); }
+    };
+
     // A pixel map as it is on a clip, with its status (pixelproc.c): a frame that finds none makes its own, or reads a file.
     struct PixelMap
     {

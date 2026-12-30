@@ -12,11 +12,17 @@ namespace lookassist {
 
 struct LookAssistCurveInputs;   // DynamicLookAssistSampler.h
 
-// The edits of one control, as one function of a key.
+// The edits of one control, as one function of a key. On a curve that is there, each step moves every key and stops it at the end of the
+// slider. The sum of the steps forgets such a stop, so the range that the steps leave to a key moves and stops with them.
 template<int Min, int Max> struct LookAssistControlEdits
 {
     int add = 0, low = Min, high = Max;
-    void step( int delta ) { add += delta; }
+    void step( int delta )
+    {
+        add += delta;
+        low = qBound( Min, low + delta, Max );
+        high = qBound( Min, high + delta, Max );
+    }
     int applied( int key ) const { return qBound( low, key + add, high ); }
 };
 
