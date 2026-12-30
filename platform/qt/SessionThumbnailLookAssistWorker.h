@@ -126,7 +126,7 @@ public:
     }
 
     // A delivered result that its clip could not take because Look Assist was off there. At most one per clip, the newest. Only the
-    // receiver's thread uses the kept results. cancelAll() and requestStop() free them, so none outlives its generation.
+    // receiver's thread uses the kept results. cancelAll() and requestStop() free them all.
     void keepForSwitch(const Result &result) { m_kept.insert(result.clipPtrKey, result); }
     void forgetKept(quintptr clipPtrKey) { m_kept.remove(clipPtrKey); }
 
@@ -142,9 +142,10 @@ public:
     int keptCount() const { return int(m_kept.size()); }
 #endif
 
-    void cancelAll()
+    // sameLook: the jobs are only started again for the look they had, so a kept result is as good as before and stays.
+    void cancelAll(bool sameLook = false)
     {
-        m_kept.clear();
+        if (!sameLook) m_kept.clear();
         std::lock_guard<std::mutex> lock(m_mutex);
         m_generation->fetch_add(1, std::memory_order_acq_rel);
         m_queue.clear();

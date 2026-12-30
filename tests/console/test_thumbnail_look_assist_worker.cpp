@@ -203,13 +203,14 @@ struct IconSession
     }
 };
 
-// The job as the window makes it: the clip's address, and a copy of its receipt.
-Pool::Job iconJob(const IconClip &clip, int number)
+// The job as the window makes it: the clip's address, a copy of its receipt, and the default flavor of that moment.
+Pool::Job iconJob(const IconClip &clip, int number, const char *defaultFlavor = "classic")
 {
     Pool::Job task;
     task.clipPtrKey = reinterpret_cast<quintptr>(&clip);
     task.clipPath = QString::number(number);
     task.initialReceipt = clip.receipt;
+    task.defaultFlavor = QString::fromLatin1(defaultFlavor);
     return task;
 }
 
@@ -220,7 +221,8 @@ Pool::Result iconResult(const Pool::Job &task)
     Pool::Result result;
     result.clipPtrKey = task.clipPtrKey;
     result.gradedReceipt = task.initialReceipt;
-    if (result.gradedReceipt.lookAssistFlavor().isEmpty()) result.gradedReceipt.setLookAssistFlavor(QStringLiteral("classic"));
+    if (result.gradedReceipt.lookAssistFlavor().trimmed().isEmpty() && !task.defaultFlavor.trimmed().isEmpty())
+        result.gradedReceipt.setLookAssistFlavor(task.defaultFlavor.trimmed());
     result.analysisFrame = task.clipPath.toInt();
     result.thumbnailImage = QImage(1, 1, QImage::Format_RGB888);
     result.success = true;
@@ -416,7 +418,8 @@ TEST(ThumbnailStaleResult, DroppedResultCountsTheClipOnlyWhenAGradedIconIsThere)
         ASSERT_EQ(landingPaints, session.counts(clip));
     }
 
-    // The default look changes: the clip counts again only after its new job, also when that job's result is dropped.
+    // The default look changes and no grade is landed: here the clip counts again when its new job ends, also when the result is
+    // dropped. A landed grade counts at once, and an active grade that is painted sets the mark again before the job ends.
     IconSession changed;
     IconClip &second = *changed.clips.front();
     changed.deliver(iconResult(iconJob(second, 1)));
@@ -427,6 +430,15 @@ TEST(ThumbnailStaleResult, DroppedResultCountsTheClipOnlyWhenAGradedIconIsThere)
     switchOff(second);
     changed.deliver(iconResult(newJob));
     ASSERT_EQ(1, second.icon);
+    ASSERT_TRUE(changed.counts(second));
+    // The two ways back that need no job: the landed flag, and the icon of a new active grade after its flag is gone.
+    changed.graded.countAgain();
+    changed.land(second, false);
+    ASSERT_TRUE(changed.counts(second));
+    second.receipt.setLookAssistGradeLanded(false);
+    ASSERT_FALSE(changed.counts(second));
+    changed.land(second, true);
+    second.receipt.setLookAssistGradeLanded(false);
     ASSERT_TRUE(changed.counts(second));
 
     // The result is dropped first and a grade paints the icon later: that counts by itself.
@@ -581,12 +593,15 @@ TEST(ThumbnailStaleResult, KeptResultOfAnotherLookIsThrownAway)
         kept.switchOn();
         ASSERT_EQ(1, kept.clip().icon);
     }
-    // A clip that names no flavor does not want the kept Classic when the default is Film.
-    KeptSession other;
-    other.deliverWhileOff(iconJob(other.clip(), 1));
-    other.session.defaultFlavor = QStringLiteral("film");
-    other.switchOn();
-    ASSERT_EQ(0, other.clip().icon);
+    // The default is Film, and the clip names no flavor: it wants the Film picture of its job, and not a Classic one.
+    for (const char *made : {"film", "classic"})
+    {
+        KeptSession kept;
+        kept.session.defaultFlavor = QStringLiteral("film");
+        kept.deliverWhileOff(iconJob(kept.clip(), 1, made));
+        kept.switchOn();
+        ASSERT_EQ(made == std::string("film") ? 1 : 0, kept.clip().icon);
+    }
 }
 
 TEST(ThumbnailStaleResult, KeptResultIsThrownAwayAfterAGrade)
@@ -634,6 +649,13 @@ TEST(ThumbnailStaleResult, KeptResultEndsWithItsGeneration)
         kept.switchOn();
         ASSERT_EQ(0, kept.clip().icon);
     }
+    // The look that is the default already is chosen as the default again: nothing is out of date.
+    KeptSession same;
+    same.deliverWhileOff(iconJob(same.clip(), 1));
+    same.pool.cancelAll(true);
+    ASSERT_EQ(1, same.pool.keptCount());
+    same.switchOn();
+    ASSERT_EQ(1, same.clip().icon);
 }
 
 TEST(ThumbnailStaleResult, KeptResultOfARemovedClipIsFreedAndTouchesNothing)
@@ -752,7 +774,9 @@ TEST(ThumbnailStaleResult, LandedGradeMarksTheIconAndTheSmokeAsksTheMarks)
     ASSERT_TRUE(codeBetween(window, QStringLiteral("auto countSessionProgress = "), QStringLiteral("auto emitClipReportFromSnap")).contains(
         QStringLiteral("if( l || m_preGradedThumbnailClips.counts( reinterpret_cast<quintptr>( ci ) ) ) ++graded;")));
     ASSERT_TRUE(codeBetween(window, QStringLiteral("void MainWindow::setDefaultLookAssistFlavor("), QStringLiteral("look_assist.default_flavor.set")).contains(
-        QStringLiteral("cancelAll(); m_preGradedThumbnailClips.countAgain(); for( ")));
+        QStringLiteral("cancelAll( m_defaultLookAssistFlavor == previousDefault ); m_preGradedThumbnailClips.countAgain(); for( ")));
+    ASSERT_TRUE(codeBetween(window, QStringLiteral("void MainWindow::setDefaultLookAssistFlavor("), QStringLiteral("auto setStore")).contains(
+        QStringLiteral("{ const QString previousDefault = m_defaultLookAssistFlavor; m_defaultLookAssistFlavor = ")));
 }
 
 // This row: that each of the three render calls behind an icon hands its result on, and that the last statement reports it.

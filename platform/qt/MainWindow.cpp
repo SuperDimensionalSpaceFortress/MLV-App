@@ -43637,6 +43637,7 @@ void MainWindow::setupDefaultLookAssistFlavorMenu( void )
 
 void MainWindow::setDefaultLookAssistFlavor( const QString &rawFlavor )
 {
+    const QString previousDefault = m_defaultLookAssistFlavor;
     m_defaultLookAssistFlavor = look_assist_lifecycle::normalizeDefaultLookAssistFlavor( rawFlavor );
     {
         auto setStore = automation_settings::openAppSettings();
@@ -43676,7 +43677,7 @@ void MainWindow::setDefaultLookAssistFlavor( const QString &rawFlavor )
     updateDefaultLookAssistFlavorUi();
     if( SESSION_CLIP_COUNT > 0 )
     {
-        m_sessionThumbnailLookAssistWorker.cancelAll();
+        m_sessionThumbnailLookAssistWorker.cancelAll( m_defaultLookAssistFlavor == previousDefault );
         m_preGradedThumbnailClips.countAgain();
         for( int i = 0; i < SESSION_CLIP_COUNT; ++i )
         {
