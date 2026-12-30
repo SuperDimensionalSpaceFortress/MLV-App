@@ -14834,6 +14834,22 @@ TEST(LookAssistScene, AKeptCurveOfALongerClipIsNoCompleteReading)
     ASSERT_TRUE( LookAssistKeyframeCurve::parse( QStringLiteral("2400:200:5500:0"), &curve ) );
     ASSERT_FALSE( look_assist_lifecycle::savedCurveFitsClip( curve, 2400 ) );
 
+    // The same for the cut: a curve that ends before it or starts after it shapes none of the frames that play.
+    const auto serves = []( const char *keys, qint64 frames, qint64 cutIn, qint64 cutOut ) {
+        LookAssistKeyframeCurve own;
+        ASSERT_TRUE( LookAssistKeyframeCurve::parse( QString::fromLatin1( keys ), &own ) );
+        return look_assist_lifecycle::keptCurveServesCut( own, frames, cutIn - 1, cutOut - 1 );
+    };
+    ASSERT_FALSE( serves( "0:200:5500:0;10:300:5500:0", 100, 41, 80 ) );
+    ASSERT_FALSE( serves( "0:200:5500:0;10:300:5500:0", 100, 11, 80 ) );   // the last key is the first frame of the cut
+    ASSERT_TRUE( serves( "0:200:5500:0;10:300:5500:0", 100, 10, 80 ) );
+    ASSERT_FALSE( serves( "90:200:5500:0;95:300:5500:0", 100, 41, 80 ) );
+    ASSERT_TRUE( serves( "0:200:5500:0;99:300:5500:0", 100, 41, 80 ) );    // no key inside, but a ramp over all of it
+    ASSERT_TRUE( serves( "0:200:5500:0;10:300:5500:0", 100, 1, 100 ) );
+    ASSERT_TRUE( serves( "0:200:5500:0;10:300:5500:0", 100, 41, 41 ) );
+    ASSERT_TRUE( serves( "0:200:5500:0", 100, 41, 80 ) );
+    ASSERT_FALSE( serves( "2600:200:5500:0;2700:300:5500:0", 2400, 1, 2400 ) );
+
     look_assist_lifecycle::AutomatedLook look;
     look.enabled = look.gradeLanded = look.needsCurve = look.gradeChanged = true;
     look.setDynamicWork( false, false, 0, 1 );

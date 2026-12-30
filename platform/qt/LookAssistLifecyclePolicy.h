@@ -277,6 +277,15 @@ inline bool curveSpansCut( const Curve &curve, qint64 frames, qint64 first, qint
         && curve.keyframes.front().frameIndex < last && curve.keyframes.back().frameIndex > first;
 }
 
+// An automated start takes the curve of a kept grade as it is only if it shapes the frames that play. Keys that all lie outside the
+// clip or the cut give every one of them the same value. One key, or a cut of one frame, has one value anyway.
+template<class Curve>
+inline bool keptCurveServesCut( const Curve &curve, qint64 frames, qint64 first, qint64 last )
+{
+    return savedCurveFitsClip( curve, frames )
+        && ( curve.keyframes.size() == 1 || first == last || curveSpansCut( curve, frames, first, last ) );
+}
+
 // A slider can hit a limit, then return to its starting point. The
 // edited keys already include every clamped step, even for zero net
 // movement. Only the same ticket and original key positions qualify.
@@ -592,8 +601,8 @@ inline bool exportsFixedGrade( Receipt &r, bool hasCurve, bool curveStillComing 
     return keepsEditedGrade( r ) && !hasCurve && !curveStillComing;
 }
 
-// What the session file says: 0 not edited, 1 an edited grade, 2 an edit with no look under it, because no grade landed, 3 an edit
-// with no look under it, because the safety fallback put the baseline back.
+// What the session file says: 0 not edited, 1 an edited grade, 2 an edit with no look under it, because no grade landed, 3 an edited
+// grade that is the baseline, because the safety fallback put it back. The window counts that one as landed.
 template<class Receipt>
 inline const char *sessionManualEdit( Receipt &r, bool fellBack )
 {
@@ -638,7 +647,7 @@ inline bool resolveSessionManualEdit( Receipt &r )
     if( said == -1 )
         r.setLookAssistManualEdit( r.lookAssistEnabled() && r.lookAssistBaselineValid() && differsFromBaseline( r ) ? 1 : 0 );
     else if( said > 1 ) r.setLookAssistManualEdit( 1 );
-    if( said > 1 || ( said == -1 && r.lookAssistManualEdit() == 1 && !holdsALook( r ) ) ) r.setLookAssistGradeLanded( false );
+    if( said == 2 || ( said == -1 && r.lookAssistManualEdit() == 1 && !holdsALook( r ) ) ) r.setLookAssistGradeLanded( false );
     return said == 3;
 }
 

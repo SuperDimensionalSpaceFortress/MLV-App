@@ -11977,13 +11977,20 @@ look_assist_lifecycle::AutomatedLook MainWindow::automatedLookState()
         || ( m_cutInLookPending && m_cutInLookPending == m_lookAssistDeferredGeneration )
         || m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0
         || m_lookAssistFallbackRetryInProgress;
-    // A kept grade is complete with the curve it was saved with, or with none. Keys past the end of this clip belong to a longer
-    // one and give every frame the same value: an automated start is refused at once, because no sample is coming.
-    lookassist::LookAssistKeyframeCurve own;
-    const bool keptComplete = m_keptEditedGradeReceipt == receipt
-        && ( !lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &own )
-             || look_assist_lifecycle::savedCurveFitsClip( own, getMlvFrames( m_pMlvObject ) ) );
-    look.needsCurve = receipt->lookAssistDynamic() && getMlvFrames( m_pMlvObject ) > 1 && !keptComplete;
+    // A kept grade is complete with the curve it was saved with, or with none. A curve that lies outside the clip or the cut is
+    // none of these frames': an automated start is refused at once, because no sample is coming.
+    const auto keptComplete = [&]()
+    {
+        if( m_keptEditedGradeReceipt != receipt ) return false;
+        lookassist::LookAssistKeyframeCurve own;
+        if( !lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &own ) ) return true;
+        const int frames = static_cast<int>( getMlvFrames( m_pMlvObject ) );
+        const auto cut = playback_frame_range::engineCutRangeForPlay(
+            ui->spinBoxCutIn->value(), ui->spinBoxCutOut->value(), frames,
+            !f3CutRangeRepairDisabledByEnvironment() );
+        return look_assist_lifecycle::keptCurveServesCut( own, frames, cut.cutIn - 1, cut.cutOut - 1 );
+    };
+    look.needsCurve = receipt->lookAssistDynamic() && getMlvFrames( m_pMlvObject ) > 1 && !keptComplete();
     look.safetyFallback = m_lookAssistSafetyFallbackReceipts.contains( receipt );
     look.curveApplied = m_activeDynamicLookReceipt == receipt
         && hasMeasuredLookCurve( m_activeDynamicLookCurve )
@@ -19232,7 +19239,8 @@ void MainWindow::openSession(QString fileNameSession)
                         // the clip that is still loaded.
                         const SessionClipOpenFailurePlan plan = sessionClipOpenPlan( openResult, lastOpenedRow );
                         if( plan.applySliders ) setSliders( SESSION_LAST_CLIP, false );
-                        if( plan.takeThumbnail ) previewPicture( SESSION_CLIP_COUNT - 1 );
+                        if( plan.takeThumbnail )
+                            previewPicture( SESSION_CLIP_COUNT - 1, 0, look_assist_lifecycle::keepsEditedGrade( *SESSION_LAST_CLIP ) );
                         if( plan.takeThumbnail ) enqueueSessionThumbnailLookAssist( GET_CLIP( SESSION_CLIP_COUNT - 1 ) );
                         setMarkColor( SESSION_CLIP_COUNT - 1, mark );
                         if( plan.activateClip )
@@ -26737,6 +26745,11 @@ bool MainWindow::addClipToExportQueue(int row, QString fileName)
 //Handles preview pictures - make sure that right clip for row is loaded before!
 void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
 {
+    // An edited grade gets no graded picture from anywhere else, so this one has all of it and counts as graded.
+    const ReceiptSettings *const kept = keepRawFix && row >= 0 && row < SESSION_CLIP_COUNT && GET_RECEIPT( row )
+        && look_assist_lifecycle::keepsEditedGrade( *GET_RECEIPT( row ) ) ? GET_RECEIPT( row ) : nullptr;
+    if( kept ) m_preGradedThumbnailClips.insert( reinterpret_cast<quintptr>( GET_CLIP( row ) ) );
+
     //disable low level raw fixes for preview
     if( !keepRawFix && m_pMlvObject->llrawproc->fix_raw != 0 )
     {
@@ -26777,6 +26790,15 @@ void MainWindow::previewPicture( int row, int frameIndex, bool keepRawFix )
         processingObject_t *thumbClone = processingCloneForAnalysis( m_pMlvObject->processing );
         if( thumbClone )
         {
+            // The sliders hold one value for all frames; the editor shows this frame with the value of the curve.
+            lookassist::LookAssistKeyframeCurve own;
+            if( kept && kept->lookAssistDynamic() && !export_receipt::isLookAssistDisabledByEnv()
+             && lookassist::LookAssistKeyframeCurve::parse( kept->lookAssistKeyframes(), &own ) && own.isDynamic() )
+            {
+                const lookassist::LookAssistKeyframe key = own.evaluate( safeFrame );
+                processingSetExposureStops( thumbClone, receipt_grade::exposureStops( key.exposure ) );
+                processingSetWhiteBalance( thumbClone, key.temperature, receipt_grade::tint( key.tint ) );
+            }
             mlv_processed_thumbnail_settings_t thumbSettings;
             memset( &thumbSettings, 0, sizeof( thumbSettings ) );
             thumbSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
