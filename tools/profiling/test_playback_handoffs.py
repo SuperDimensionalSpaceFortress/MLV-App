@@ -2,6 +2,7 @@
 import contextlib
 import hashlib
 import io
+import itertools
 import json
 from pathlib import Path
 import re
@@ -50,9 +51,9 @@ def dated(text, handed=None, stop=427, closed=427, start=86, kinds=None, failed=
     was handed over, in microseconds. log() counts frame i at 99 + 41 i ms; by default it was handed over 2 ms before that. kinds holds the
     handoff_at_swap of each frame, all 1 by default; False writes the log of an app that does not say it. failed holds the rows whose render
     failed, and False writes the log of an app that says the kind but not that."""
-    times = iter(handed or [97_000 + 41_000 * i for i in range(9)])
-    marks = iter([] if kinds is False else kinds or [1] * 9)
-    renders = iter([] if kinds is False or failed is False else [int(i in failed) for i in range(9)])
+    times = iter(handed or (97_000 + 41_000 * i for i in itertools.count()))
+    marks = iter([] if kinds is False else kinds or itertools.repeat(1))
+    renders = iter([] if kinds is False or failed is False else (int(i in failed) for i in itertools.count()))
     columns = TIMED_COLUMNS if kinds is False else KIND_COLUMNS if failed is False else RENDER_COLUMNS
     out = []
     text = text.replace(".start session=1 ", ".start session=1 position=0 ").replace(" total_frames=", " start_position=0 total_frames=")
@@ -1080,9 +1081,9 @@ class TravelIsSignedOrUnknown(unittest.TestCase):
     """PLAYBACK-FRAME-HANDOFF-LAND-1 r31, sol's blocker 2 and blocker B1 of the third key on ac106746. The app writes how far the slider was
     from the start of Play at the first count, but not on which side."""
 
-    BEFORE = "the slider or a shown frame was before the start position of Play"
+    BEFORE = "the slider or a display number was before the start position of Play"
     CLOSED = "the slider stood before the start position of Play at the close"
-    BACK = "the slider went back after the first count"
+    BACK = "the slider stood further on at the first count than at the close"
 
     def window(self, *play, **options):
         result = inspect(replay(*play, **options), pipeline="cpu", presenter="none", require_stop_clock=True)
@@ -1114,6 +1115,27 @@ class TravelIsSignedOrUnknown(unittest.TestCase):
         self.assertEqual(self.window(10, [10, 20], [30, 20], 20, [100, 139], 159), (None, self.BACK))
         self.assertEqual(self.window(10, [10, 20], [30, 30], 30, [100, 139], 159), (0, None))
 
+    def test_the_travel_is_the_net_one_between_the_two_moments(self):
+        # Review finding A1 of 9213c38e. The slider went 102, 101, 103: one frame net in 99 ms, whatever lay between.
+        for trace in (False, True):
+            with self.subTest(trace=trace):
+                self.assertEqual(self.window(100, [100, 101, 102], [102, 101, 103], 103, [100, 139, 180], 199, trace=trace), (10.101, None))
+                # A stop that puts the slider back on the last frame shown: from 2 to 480, not to 481.
+                self.assertEqual(self.window(0, list(range(1, 481)), list(range(2, 482)), 480, [100 + 42 * i for i in range(480)], 20230,
+                                             trace=trace), (round(478_000 / 20_130, 3), None))
+
+    def test_a_frame_that_stands_in_for_a_bad_one_moves_no_slider(self):
+        # Review finding A2 of 9213c38e. Source 99 is held for the damaged frame 100. That is an issue of its row; the slider went from
+        # 101 to 103 in 99 ms all the same.
+        for trace in (False, True):
+            text = replay(100, [100, 101, 102], [101, 102, 103], 103, [100, 139, 180], 199, trace=trace)
+            self.assertEqual(text.count("14,100,100,100,"), 1)
+            result = inspect(text.replace("14,100,100,100,", "14,100,100,99,"), pipeline="cpu", presenter="none", require_stop_clock=True)
+            with self.subTest(trace=trace):
+                self.assertEqual(result["issue_counts"], {"substituted": 1})
+                self.assertEqual(result["presentation_window"]["timeline_fps_after_first_present"], 20.202)
+                self.assertNotIn("unknown_timeline_travel", result["presentation_window"])
+
     def test_a_log_that_does_not_say_where_play_started_gives_no_travel(self):
         text = replay(100, [100, 101], [101, 102], 102, [100, 139], 159)
         options = dict(pipeline="cpu", presenter="none", require_stop_clock=True)
@@ -1125,7 +1147,7 @@ class TravelIsSignedOrUnknown(unittest.TestCase):
     def test_the_figure_is_the_signed_travel_or_unknown(self):
         # The oracle holds the slider at every count and at the stop, and knows its travel exactly. The slider is put anywhere at any
         # moment. Each frame after the first is drawn from where the slider stood. A figure is that travel, or it is null, and it is null
-        # only when the slider was before the start position or went back after the first count.
+        # only when the slider was before the start position, or further on at the first count than at the close.
         from fractions import Fraction
         import random
         rng = random.Random(1185)
@@ -1161,8 +1183,8 @@ class TravelIsSignedOrUnknown(unittest.TestCase):
     def test_the_help_names_every_such_case(self):
         from tools.profiling import playback_handoffs
         text = " ".join(playback_handoffs.__doc__.split())
-        for part in ("unknown_timeline_travel", "before the start position of Play", "went back after the first count",
-                     "does not say where Play started"):
+        for part in ("unknown_timeline_travel", self.BEFORE, self.BACK, "stood before it at the close", "does not say where Play started",
+                     "It is the net travel between the two moments", "render_input of a row is not a place of the slider"):
             self.assertIn(part, text)
 
 

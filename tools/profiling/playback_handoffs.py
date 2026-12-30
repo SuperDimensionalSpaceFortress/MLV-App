@@ -53,10 +53,13 @@ of this name and adds it to first_present_catchup_frames; slip_summary says how 
 read when the session closes, need not be the travel up to the stop: a frame was handed over after the stop, the slider stands before the last frame shown or on cut-in, where the toolbar
 Stop puts it, or cut-in moved during Play, also when it was put back. A log that does not say so, or does not say where
 cut-in stood at the close, gives null too, and so does one without that part of the slip_summary.
+It is the net travel between the two moments. A slider that was moved back in between and stands further on at the close counts as
+its net way, and a stop that puts the slider back on the last frame shown takes those frames off.
 The app writes how far the slider was from the start of Play at the first count, but not on which side. The figure is therefore
-also null, and unknown_timeline_travel gives the reason, when the slider or a shown frame was before the start position of Play,
-when the slider stood before it at the close, when the slider went back after the first count, and when the log does not say where
-Play started. The timing trace names the slider position of every count. Without that trace, a slider that was put back during the
+also null, and unknown_timeline_travel gives the reason, when the slider or a display number was before the start position of Play,
+when the slider stood before it at the close, when the slider stood further on at the first count than at the close, and when the
+log does not say where Play started. The render_input of a row is not a place of the slider: a frame that stands in for a damaged
+one is the issue substituted, and leaves this figure as it is. The timing trace names the slider position of every count. Without that trace, a slider that was put back during the
 first wait and moved on again before any frame there was shown is not noticed, and the figure is then too low. The app's
 own figure of this name ignores the direction. It is checked against the app's own arithmetic only, and never reported.
 Qt can repaint the frame of before Play until the first new one is painted. Its serial is below start_serial. Such swaps
@@ -248,16 +251,16 @@ def travel_fps(value, frames, span_us):
 
 
 def unknown_travel(start, delta, first, earliest):
-    """Why the log does not give the slider's travel since the first count, or None. start is its position at Play, delta its signed
+    """Why the log does not give the slider's net travel since the first count, or None. start is its position at Play, delta its signed
     travel up to the close, first the size of its travel up to the first count, and earliest the lowest place the log shows. A slider
-    that was never before the start had travelled forward by the first count, so first then has a direction."""
+    that was never before the start was past it at the first count, so first then has a direction."""
     if start is None:
         return "the log does not say where Play started"
     if delta < 0:
         return "the slider stood before the start position of Play at the close"
     if earliest < number(start):
-        return "the slider or a shown frame was before the start position of Play"
-    return "the slider went back after the first count" if first is not None and delta < first else None
+        return "the slider or a display number was before the start position of Play"
+    return "the slider stood further on at the first count than at the close" if first is not None and delta < first else None
 
 
 def presentation_window(summary, timing, n, clock, handed, kinds, failed, cut_in, repaid, earliest):
@@ -268,7 +271,7 @@ def presentation_window(summary, timing, n, clock, handed, kinds, failed, cut_in
     holds the hand-over times on the Play clock, and is empty for a log without them. kinds holds the handoff_at_swap of each, and is
     empty for a log that does not say it. failed says of each row whether its render failed, and is None for a log
     that does not say it. cut_in is the first source frame of the cut, from 0, or None when it moved or the log does not say. repaid is the part of the app's catch-up made after the first count,
-    or None when the log does not say. earliest is the lowest frame shown or slider position in the log. A figure the log cannot date
+    or None when the log does not say. earliest is the lowest display number or slider position in the log. A figure the log cannot date
     is None, never a guess."""
     elapsed = thousandths(summary.get("elapsed_ms", ""))
     first = thousandths(timing.get("first_present_ms", ""))
