@@ -976,6 +976,26 @@ TEST(DualIsoPhaseLaw, Red21TheCacheFillsAgainWhenItsLastWorkerWasLeaving)
     ASSERT_EQ(static_cast<int>(MLV_FRAME_IS_CACHED), static_cast<int>(cache.states[16]));
 }
 
+// A clip with dim frames and two frames that measure another pattern, played in a loop. The first pass may retire cached frames
+// at each contradiction; after it nothing new is measured, so the caches must come to rest.
+TEST(DualIsoPhaseLaw, Red22cAClipPlayedInALoopStopsRetiringItsCachedFrames)
+{
+    Clip clip;
+    uint64_t keys[4];
+    for (uint64_t & key : keys)
+    {
+        for (uint64_t i = 0; i < 64; ++i)
+        {
+            const bool odd = i == 20 || i == 45;
+            (void)clip.run(i, (movingPattern(clip.camera(i)) + (odd ? 1 : 0)) & 3, i % 5 == 4 ? Light::Undecided : Light::Decided);
+        }
+        key = mlvProcessedFrameSignatureWithScale(clip.video, 5, 1);
+    }
+    ASSERT_EQ(keys[0], keys[1]);
+    ASSERT_EQ(keys[0], keys[2]);
+    ASSERT_EQ(keys[0], keys[3]);
+}
+
 // The first worker after the drop cannot allocate its memory and leaves. The next read must try again.
 TEST(DualIsoPhaseLaw, Red23TheCacheFillsAgainAfterAWorkerThatCouldNotStart)
 {
