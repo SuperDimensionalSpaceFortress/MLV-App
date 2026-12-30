@@ -220,12 +220,12 @@
     },
     {
       "path": "platform/qt/MainWindow.cpp",
-      "anchor": "if ( ! automatedLookState ( ) . ready ( ) && m_nextClipAdmission . remainingMs ( ) > 0 )",
+      "anchor": "return ! look . ready ( ) && ! ( look . failed && keptGradeIsActive ( ) ) && m_nextClipAdmission . remainingMs ( ) > 0 ;",
       "class": "value_fallback_select",
       "clock": "other",
-      "justification": "Auto Play Next waits for a deferred grade only while the monotonic deadline has time left. automatedLookState().ready() checks the grade and sampler independently. Running out of time cannot establish readiness.",
+      "justification": "nextClipLookMayBecomeReady() only chooses whether Auto Play Next starts a wait for the next clip's look: not when the look is ready, not when a kept grade has failed, not when the steady-clock admission deadline has no whole millisecond left. A false answer is no proof of readiness: the request goes to maybeResumeAutoPlayNextAfterLookAssist, where NextClipAdmission::complete plays only if automatedLookState().ready() is among the true checks and the deadline has not passed, and refuses otherwise.",
       "lines": [
-        32624
+        34659
       ]
     },
     {
@@ -4854,6 +4854,16 @@
       "justification": "LOOK-ASSIST-DYNAMIC-1 r40 unit test: asserts that calibrationWaitBoundMs rounds 900 us of remaining preparation time down to 0 ms. The time points are literals; pure arithmetic check, no stage runs.",
       "lines": [
         6430
+      ]
+    },
+    {
+      "path": "tests/console/test_look_assist_scene.cpp",
+      "anchor": "\"const auto look = automatedLookState(); return !look.ready() && !( look.failed && keptGradeIsActive() ) && m_nextClipAdmission.remainingMs() > 0; }\" ,",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-REOPEN-KEEPS-MANUAL-EDIT-1 source pin: the text of nextClipLookMayBecomeReady() that the test requires in MainWindow.cpp. A string literal matched against the source; no duration is read or compared.",
+      "lines": [
+        15289
       ]
     },
     {
