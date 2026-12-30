@@ -32,6 +32,12 @@ inline bool this_is_a_child() { return qgetenv(kChildVariable) == "1"; }
 const int kSelectedNoTest = 7;
 const int kSelectedAnotherNumber = 8;
 
+// The line that refuses an --expect-selected with this value; one without = is its own value.
+inline QString wrong_number(const QString & value)
+{
+    return QStringLiteral("[ERROR] write --expect-selected=<number>, a whole number above 0, not: ") + value;
+}
+
 // Selections that have to be refused before any test runs. known and other: two tests of this program, quick ones, because a runner
 // that does not refuse runs them.
 inline QList<Row> refused(const QString & known, const QString & other)
@@ -47,18 +53,18 @@ inline QList<Row> refused(const QString & known, const QString & other)
     }
     rows << Row{ { QStringLiteral("--gtest_filter"), QStringLiteral("NoSuchSuite.NoSuchTest") }, kSelectedNoTest,
                  QStringLiteral("[ERROR] filter selected no test: NoSuchSuite.NoSuchTest") };
-    rows << Row{ { filter + known, expect, QStringLiteral("2") }, kSelectedAnotherNumber,
+    rows << Row{ { filter + known, expect + QStringLiteral("=2") }, kSelectedAnotherNumber,
                  QStringLiteral("[ERROR] --expect-selected 2, but 1 selected by the filter: ") + known };
     rows << Row{ { filter + both, expect + QStringLiteral("=3") }, kSelectedAnotherNumber,
                  QStringLiteral("[ERROR] --expect-selected 3, but 2 selected by the filter: ") + both };
-    rows << Row{ { filter + known, expect, QStringLiteral("1"), expect, QStringLiteral("2") }, kSelectedAnotherNumber,
+    rows << Row{ { filter + known, expect + QStringLiteral("=1"), expect + QStringLiteral("=2") }, kSelectedAnotherNumber,
                  QStringLiteral("[ERROR] --expect-selected 2, but 1 selected by the filter: ") + known };
-    const QString bad = QStringLiteral("[ERROR] --expect-selected needs a whole number above 0, not: ");
-    for (const char * value : { "0", "-1", "1.0", "one" }) {
-        rows << Row{ { filter + known, expect, QString::fromLatin1(value) }, kSelectedAnotherNumber, bad + QString::fromLatin1(value) };
+    for (const QString & value : QStringList{ QStringLiteral("0"), QStringLiteral("-1"), QStringLiteral("1.0"), QStringLiteral("one"), QString() }) {
+        rows << Row{ { filter + known, expect + QLatin1Char('=') + value }, kSelectedAnotherNumber, wrong_number(value) };
     }
-    rows << Row{ { filter + known, expect + QLatin1Char('=') }, kSelectedAnotherNumber, bad };
-    rows << Row{ { filter + known, expect }, kSelectedAnotherNumber, bad + expect };
+    // The number stands behind the = only, also when the next word is the right one.
+    rows << Row{ { filter + known, expect }, kSelectedAnotherNumber, wrong_number(expect) };
+    rows << Row{ { filter + known, expect, QStringLiteral("1") }, kSelectedAnotherNumber, wrong_number(expect) };
     // Adversary 9d8d9422 A1, A2: a filter option without its filter takes the next option; a later filter must not hide that.
     const QString none = QStringLiteral("[ERROR] filter selected no test: ");
     rows << Row{ { QStringLiteral("--gtest_filter"), expect + QStringLiteral("=2"), filter + known }, kSelectedNoTest,
@@ -78,10 +84,25 @@ inline QList<Row> refused(const QString & known, const QString & other)
         rows << Row{ { filter + bad_filter, filter + known, expect + QStringLiteral("=1") }, kSelectedNoTest, none + bad_filter };
     }
     rows << Row{ { QStringLiteral("--gtest_filter"), QString(), filter + known }, kSelectedNoTest, none };
-    // Adversary 17daabaf A2: the Qt application removes its own options from argv, and then 1 stood behind --expect-selected.
-    const QString of_qt = QStringLiteral("-qmljsdebugger=port:3768");
-    rows << Row{ { expect, of_qt, QStringLiteral("1"), filter + known }, kSelectedAnotherNumber, bad + of_qt };
+    // The value of another option is no selection.
+    rows << Row{ { QStringLiteral("--hash-output"), filter + QStringLiteral("NoSuchSuite.A"), filter + known, expect + QStringLiteral("=2") },
+                 kSelectedAnotherNumber, QStringLiteral("[ERROR] --expect-selected 2, but 1 selected by the filter: ") + known };
     return rows;
+}
+
+// Refused too. The Qt application takes its own options out of argv, some with the word behind them, before the selection is read.
+inline QList<Row> refused_with_an_option_of_qt(const QString & known)
+{
+    const QString filter = QStringLiteral("--gtest_filter=");
+    const QString expect = QStringLiteral("--expect-selected");
+    return {
+        // Adversary 2c67c72d A1: the second filter belongs to the option of Qt; exit 7 says that it was read as a filter.
+        Row{ { filter + known, QStringLiteral("-qmljsdebugger"), filter + QStringLiteral("NoSuchSuite.*"), expect + QStringLiteral("=2") },
+             kSelectedAnotherNumber, QStringLiteral("[ERROR] --expect-selected 2, but 1 selected by the filter: ") + known },
+        // Adversary 17daabaf A2: without the option of Qt, 1 stands behind --expect-selected.
+        Row{ { expect, QStringLiteral("-qmljsdebugger=port:3768"), QStringLiteral("1"), filter + known }, kSelectedAnotherNumber,
+             wrong_number(expect) },
+    };
 }
 
 // Runs every row and prints one line for each; returns how many ended in another way than the row says.
