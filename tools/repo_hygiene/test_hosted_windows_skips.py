@@ -84,11 +84,11 @@ def _env_without_avx2_kill_switches() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if not k.upper().startswith("MLVAPP_DISABLE_AVX2_")}
 
 
-# Every line under tests, src and platform that names a route state, as (file, line). The self-hosted gate in
-# tools/testing/check-expected-failures.ps1 reads exactly this record. A new writer, or a changed line, fails
-# test_every_writer_of_a_route_record_is_pinned, whose message says what to do.
+# The sorted list of (file, trimmed line) that route_writer_rows finds in the tracked and unignored files under tests,
+# src and platform. The self-hosted gate in tools/testing/check-expected-failures.ps1 reads the record that this line
+# prints. When the list changes, test_every_writer_of_a_route_record_is_pinned fails, and its message says what to do.
 # This is a plain text search, not a C++ reader: it is there for a writer that somebody adds without thinking of the
-# gate. A writer that is hidden on purpose, built by a macro, put together from pieces or spelled with escapes is not seen.
+# gate, and it can miss one that is put together from pieces or spelled with escapes.
 ROUTE_WRITERS = [
     (
         "tests/pipeline/test_dual_iso_pipeline.cpp",
@@ -101,7 +101,7 @@ NEW_WRITER = (
 )
 # A backslash at the end of a line carries the line over; GCC also takes white space behind the backslash.
 CARRIED_LINE = re.compile(r"\\[ \t]*\n")
-# A tag counts only behind a quote mark: the index in costs[count-routes] is none.
+# A tag counts only with a quote mark before it in its line, so `return costs[count-routes];` is not listed.
 ROUTE_STATE = re.compile(r"(?i)route(?:\d+|%[^=\n]*)\s*=|\".*-routes\]|route.*\bSKIPPED\b|\bSKIPPED\b.*route")
 
 
@@ -682,7 +682,7 @@ class PytestJobTests(unittest.TestCase):
         self.assert_exact_report(cuts, cuts)
 
     def test_a_path_with_a_part_of_a_record_is_not_reported(self) -> None:
-        # adversary r3 A1, both passes: every folder name that lacks one part of a record, in every line that prints a path.
+        # adversary r3 A1, both passes: folder names that each lack one part of a record, in three lines that print a path.
         parts = ("[cache-routes]", "test=a", "avx2=0", "route2=SKIPPED")
         names = [" ".join(parts[:at] + parts[at + 1 :]) for at in range(len(parts))]
         for part, others in (("test=a", ("test=", "test")), ("avx2=0", ("avx2=", "avx2=archive", "avx2")), ("route2=SKIPPED", ("route2", "route2 notes", "route2-notes", "route=SKIPPED", "routes"))):

@@ -51,15 +51,12 @@ if ($new.Count -gt 0) {
 # the step's own process, so it sees the environment the suite inherited. The plain
 # MLVAPP_DISABLE_AVX2 is not listed here: the workflow steps clear it.
 #
-# r3: only a route record counts, so a path that holds a part of one does not. A record is
-#   [<tag>-routes] test=<name> avx2=<n> route<N>=RUN|SKIPPED ...
-# and test_hosted_windows_skips.py pins every writer of it (ROUTE_WRITERS). Two rules, each prints the line:
-#   1. A line that begins with a [<tag>-routes] tag must be a whole record with AVX2 on and every route RUN.
-#   2. [<tag>-routes] test= avx2= anywhere, then a route field, with AVX2 off or a route that did not RUN. The workflow
-#      joins stdout and stderr, so a record can follow text that has no line end; it can also be cut off.
-#      Only RUN itself is RUN. A slash ends a folder name: it is no state, and no route field is looked for behind it.
-# A path that holds the tag, both fields and a route field cannot be told from rule 2, so it fails too, also when
-# the test= value runs over folders (the real records name a clip by its path) and when every route reads RUN.
+# This scan runs after the check for unexpected failures above, so an unexpected [FAIL] ends the script first.
+# A line that begins with a route tag must match the full grammar, $allRoutesRan: AVX2 on and every route exactly RUN.
+# A tag further inside a line is read by the looser $skippedRoute, because the workflow joins stdout and stderr and a
+# record can follow text without a line end. A printed path can fail either rule. That is on purpose: a false alarm is
+# loud, a missed skip is not. The report names each distinct line.
+# Known limit: a record that is cut off can pass, for example one with avx2=1 that ends after route1=RUN.
 if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
     $routeTag = '^\s*\[[\w.-]+-routes\]'
     $allRoutesRan = $routeTag + '\s+test=\S+\s+avx2=0*[1-9]\d*(?:\s+route\d+=(?-i:RUN))+\s*$'
