@@ -103,10 +103,18 @@ if ($Tool -eq 'mingw') {
     $paths = @($scripts, $root)
     Write-Output $pip
 }
-# Both files are open before either is written, and the path goes last: without it the settings publish no tool.
-$files = foreach ($file in $env:GITHUB_ENV, $env:GITHUB_PATH) { [IO.StreamWriter]::new([IO.File]::Open($file, 'Append', 'Write', 'Read')) }
-$files[0].Write((@($settings) + '') -join "`n")
-$files[0].Flush()
-$files[1].Write((@($paths) + '') -join "`n")
-$files.Dispose()
+# Both files are open before either is written, and the path goes last: without it the settings publish no tool. When a
+# write fails, both files get their old length back, so no later step sees settings without the tool. No buffer (1): a
+# failed write is then not tried again when the file is closed.
+$files = foreach ($file in $env:GITHUB_ENV, $env:GITHUB_PATH) { [IO.FileStream]::new($file, 'Append', 'Write', 'Read', 1) }
+$before = $files | ForEach-Object Length
+try {
+    foreach ($i in 0, 1) {
+        $bytes = [Text.Encoding]::UTF8.GetBytes((@(($settings, $paths)[$i]) + '') -join "`n")
+        $files[$i].Write($bytes, 0, $bytes.Length)
+    }
+} catch {
+    foreach ($i in 0, 1) { $files[$i].SetLength($before[$i]) }
+    throw
+} finally { $files.Dispose() }
 Write-Output "PORTABLE_TOOL_READY tool=$Tool version=$($pin.version) folder=$root"

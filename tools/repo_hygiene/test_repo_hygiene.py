@@ -229,12 +229,20 @@ WINDOWS_RUNS_ON = dict.fromkeys(WINDOWS_RUNNER_JOBS, "windows-latest") | {SELF_H
 
 
 def windows_matrix(workflow_text: str) -> list[tuple[str, dict[str, int]]]:
-    """Every Windows job of tests.yml with its matrix values, one entry per job that GitHub starts."""
+    """Every Windows job of tests.yml with its matrix values, one entry per job that GitHub starts.
+
+    A strategy that is more than one plain list (an ``include:``, a second axis) starts other jobs, so it is refused.
+    """
     started: list[tuple[str, dict[str, int]]] = []
     for job in sorted(WINDOWS_RUNNER_JOBS):
         block = re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:$)", workflow_text[workflow_text.index(f"\n  {job}:\n") + 1 :])[1]
-        axis = re.search(r"(?m)^      matrix:\n        (\w+): \[([0-9, ]+)\]$", block)
-        started += [(job, {axis[1]: int(n)}) for n in axis[2].split(",")] if axis else [(job, {})]
+        if not re.search(r"(?m)^    [\"']?strategy\b", block):
+            started.append((job, {}))
+            continue
+        axis = re.fullmatch(r"strategy:\nfail-fast: false\nmatrix:\n(\w+): \[([0-9, ]+)\]", "\n".join(_strategy_block(block)))
+        if not axis:
+            raise AssertionError(f"{job}: its strategy is not one plain list of numbers")
+        started += [(job, {axis[1]: int(n)}) for n in axis[2].split(",")]
     return started
 
 
@@ -599,6 +607,12 @@ class WindowsRunnerSelectorTests(unittest.TestCase):
                             moved.add((job, *matrix.values()))
                         self.assertEqual(got, want, "contract: `on` in any letter case moves the listed jobs of a merge_group run, and nothing else")
         self.assertEqual(moved, {(SELF_HOSTED_JOB, part) for part in SELF_HOSTED_PART_SECONDS})
+        # A ninth part that the list of parts does not show (review of 2c04ecf7, A4).
+        parts = "        part: [1, 2, 3, 4, 5, 6, 7, 8]\n"
+        self.assertEqual(self.workflow.count(parts), 1)
+        for extra in ("        include: [{part: 9}]\n", "        again: [1, 2]\n"):
+            with self.subTest(beside_the_parts=extra), self.assertRaisesRegex(AssertionError, SELF_HOSTED_JOB):
+                windows_matrix(self.workflow.replace(parts, parts + extra))
 
     def test_the_listed_jobs_fit_on_three_runners_in_45_minutes_in_any_order(self) -> None:
         seconds = SELF_HOSTED_PART_SECONDS.values()
@@ -881,16 +895,27 @@ class PortableToolScriptTests(unittest.TestCase):
                 self.assertIn("PORTABLE_TOOL_ERROR:", re.sub(r"\x1b\[[0-9;]*m", "", done.stderr))
                 left = self.root / other
                 self.assertEqual(left.read_bytes() if left.exists() else b"", b"")
-        # A file that opens and then cannot be written, like one on a full disk: the settings go first, so no path is left.
-        (self.root / "env").write_bytes(b"")
-        with open(self.root / "env", "rb") as held:
-            msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 4096)
+        # A file that opens and then cannot be written, like one on a full disk: both files keep what earlier steps wrote and
+        # get nothing of this one, whichever of the two fails (review of 2c04ecf7, A2: the settings stayed).
+        earlier = {"env": b"EARLIER=1\n", "path": b"C:\\earlier\n"}
+        for locked in earlier:
+            with self.subTest(opens_and_cannot_be_written=locked):
+                for name, content in earlier.items():
+                    (self.root / name).write_bytes(content)
+                with open(self.root / locked, "rb") as held:
+                    msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 4096)
+                    done = self.run_script(archive)
+                    held.seek(0)
+                    msvcrt.locking(held.fileno(), msvcrt.LK_UNLCK, 4096)
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertIn("PORTABLE_TOOL_ERROR:", re.sub(r"\x1b\[[0-9;]*m", "", done.stderr))
+                self.assertEqual({name: (self.root / name).read_bytes() for name in earlier}, earlier)
+        with self.subTest("a good run adds to what earlier steps wrote"):
             done = self.run_script(archive)
-            held.seek(0)
-            msvcrt.locking(held.fileno(), msvcrt.LK_UNLCK, 4096)
-        self.assertNotEqual(done.returncode, 0, done.stdout)
-        self.assertIn("PORTABLE_TOOL_ERROR:", re.sub(r"\x1b\[[0-9;]*m", "", done.stderr))
-        self.assertEqual((self.root / "path").read_bytes(), b"")
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            added = {name: (self.root / name).read_bytes().removeprefix(content) for name, content in earlier.items()}
+            self.assertEqual(added["env"], b"PYTHONNOUSERSITE=1\nPIP_CONFIG_FILE=nul\n")
+            self.assertRegex(added["path"], rb"\A[^\r\n]+\\tools\\Scripts\n[^\r\n]+\\tools\n\Z")
 
     def test_a_python_that_also_reads_another_folder_is_refused(self) -> None:
         # The registry of the machine can add folders to sys.path; a .pth file does the same without touching the registry.
