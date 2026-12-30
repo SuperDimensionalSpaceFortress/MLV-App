@@ -1657,6 +1657,12 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, masterScenePass, nullptr );
 }
 
+static bool noLookAssistInThisProcess()
+{
+    static const bool off = qEnvironmentVariableIntValue( "MLVAPP_NO_LOOK_ASSIST" ) != 0;
+    return off;
+}
+
 bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                                              mlvObject_t *mlvObject,
                                              processingObject_t *processingObject,
@@ -1667,8 +1673,11 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
 {
     // No answer of an analysis counts after a throw of the decoder in it, whatever its renders made of the lost frame. Neither the
     // receipt nor the result keeps anything of an analysis that threw. The two runtime objects belong to a clip that fails now.
+    // Without an analysis there is nothing to take back, so a clip that gets none needs no memory for the copy.
     const DecoderThrow decoder;
-    const std::unique_ptr<const ReceiptSettings> before( receipt ? new ReceiptSettings( *receipt ) : nullptr );
+    if( result ) *result = AnalysisResult{};
+    const bool analyses = !noLookAssistInThisProcess() && receipt && mlvObject && processingObject && receipt->lookAssistEnabled();
+    const std::unique_ptr<const ReceiptSettings> before( analyses ? new ReceiptSettings( *receipt ) : nullptr );
     try
     {
         const bool applied = runHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, masterScenePass,
@@ -1694,13 +1703,11 @@ bool ReceiptApplier::runHeadlessLookAssist(ReceiptSettings *receipt,
 {
     const AnalysisIoScope io( expired );
     const DecoderThrow decoder;
-    if( result ) *result = AnalysisResult{};
     // After a throw of the decoder the analysis has no result, so it stops as it does when its time is over.
     const auto timedOut = [&]() { return decoder.threw() || ( expired && expired() ); };
     if( timedOut() ) return false;
-    static const bool s_noLookAssist =
-        qEnvironmentVariableIntValue( "MLVAPP_NO_LOOK_ASSIST" ) != 0;
-    if( s_noLookAssist || !receipt || !mlvObject || !processingObject || !receipt->lookAssistEnabled() )
+    const bool noLookAssist = noLookAssistInThisProcess();
+    if( noLookAssist || !receipt || !mlvObject || !processingObject || !receipt->lookAssistEnabled() )
     {
         if( receipt )
             receipt->setLookAssistBaselineValid( false );
@@ -1709,7 +1716,7 @@ bool ReceiptApplier::runHeadlessLookAssist(ReceiptSettings *receipt,
             restoreHeadlessLookAssistGradationCurve( receipt );
         BatchLogger::out( QStringLiteral(
             "[BATCH] LOOK_ASSIST skip env_disabled=%1 receipt=%2 mlv=%3 enabled=%4\n" )
-            .arg( s_noLookAssist ? QStringLiteral("true") : QStringLiteral("false") )
+            .arg( noLookAssist ? QStringLiteral("true") : QStringLiteral("false") )
             .arg( receipt ? QStringLiteral("true") : QStringLiteral("false") )
             .arg( mlvObject ? QStringLiteral("true") : QStringLiteral("false") )
             .arg( receipt && receipt->lookAssistEnabled()
@@ -2835,11 +2842,12 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         }
 
         if( stopped() ) return sample;   // also when another thread of the run has stopped it
-        if( !get_area_average_downscale_thumnail_with_processing_cachefree(
-                workerMlv, frame, ds, workerCores, workerProc, &settings, workerThumb.data() ) )
-        {
-            return sample;
-        }
+        const DecoderThrow decoder;
+        const int rendered = get_area_average_downscale_thumnail_with_processing_cachefree(
+            workerMlv, frame, ds, workerCores, workerProc, &settings, workerThumb.data() );
+        // A throw ends the run here, also when a second decode has the picture: neither this sample nor another thread decodes for it.
+        if( decoder.threw() ) cancelled.store( true, std::memory_order_release );
+        if( !rendered || decoder.threw() ) return sample;
 
         if( !checkCorrections( workerMlv ) ) return sample;
         const LookAssistStats sStats = analyzeDynamicLookAssistThumbnail( workerThumb.data(), width, height );
