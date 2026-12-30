@@ -2717,7 +2717,7 @@ TEST(BatchRunnerCli, R19_LookAssistExportAndResumePreserveFrozenLevels)
  * (which leaves its input open, so it would read for ever). */
 namespace {
 
-enum class BeforeLoop { Nothing, Cancel, FirstFrameBad };
+enum class BeforeLoop { Nothing, Cancel, FirstFrameBad, CancelAtTheStart /* of the pool, not of the loop */ };
 BeforeLoop s_scaleBeforeLoop = BeforeLoop::Nothing;
 bool s_scaleMakeThrows = false;
 int s_scaleLoops = 0;
@@ -2731,7 +2731,7 @@ QString s_scaleOut;
 
 /* r11 (sol r10 1): the problem lines that cannot be made once the pool's start has failed. The logger's record sink stands for the
  * failed allocation: it throws inside the same call that makes and writes the line, before the line reaches the log. */
-enum class LinesLost { None, StartLine, EveryLine };
+enum class LinesLost { None, StartLine, LaterLines, EveryLine };
 LinesLost s_scaleLinesLost = LinesLost::None;
 int s_scaleLostCount = 0;
 void loseTheLine(const QString &record);
@@ -2746,6 +2746,7 @@ void scalePoolHook(mlvObject_t *mlvObject, int framesWritten)
         return;
     }
     ++s_scaleMakes;
+    if( s_scaleBeforeLoop == BeforeLoop::CancelAtTheStart ) std::raise(SIGINT);
     if( s_scaleHold ) holdThePartialIn(s_scaleOut, *s_scaleHold);
     if( s_scaleMakeThrows )
         throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again), "a scale worker thread cannot start");
@@ -2848,7 +2849,9 @@ const QString kScalePoolError = QStringLiteral("[BATCH] ERROR: BatchRunner could
 void loseTheLine(const QString &record)
 {
     if( s_scaleMakes == 0 ) return; /* a line from before the failed start */
-    if( s_scaleLinesLost == LinesLost::StartLine && !record.startsWith(kScalePoolError) ) return;
+    const bool startLine = record.startsWith(kScalePoolError);
+    if( s_scaleLinesLost == LinesLost::StartLine && !startLine ) return;
+    if( s_scaleLinesLost == LinesLost::LaterLines && startLine ) return;
     ++s_scaleLostCount;
     throw std::bad_alloc();
 }
@@ -3738,11 +3741,10 @@ TEST(BatchRunnerCli, ScalePoolStart_AFailedStartNamesAPartialThatStaysHeld)
     ASSERT_EQ(2000, static_cast<int>(removal.now)); /* it tried up to the bound, and no longer */
 }
 
-/* r11 (sol r10 1, the same fault in the exit this card changed): not one problem line of the failed start can be made, neither its
- * own, nor the kept-file warning, nor the exit's. The clip still ends with exit 4 and the partial is removed when it can be. */
-TEST(BatchRunnerCli, ScalePoolStart_AFailedStartWithNoLineAtAllIsStillAFailedClip)
+/* r11 (sol r10 1, the same fault in the exits a failed start can take): problem lines that cannot be made, without and with another
+ * program at the partial. The clip still ends with exit 4 and the partial is removed when it can be. lost, lostHeld: how many lines. */
+static void failedStartThatLosesLines(BeforeLoop cancel, LinesLost linesLost, int lost, int lostHeld)
 {
-    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
     for( const bool held : { false, true } )
     {
         FakeRemoval removal;
@@ -3750,14 +3752,35 @@ TEST(BatchRunnerCli, ScalePoolStart_AFailedStartWithNoLineAtAllIsStillAFailedCli
         ScalePoolRun run;
         {
             FakeRemovalScope clock(&removal);
-            run = runWithScalePoolHook(64, BeforeLoop::Nothing, true, false, &removal, LinesLost::EveryLine);
+            run = runWithScalePoolHook(64, cancel, true, false, &removal, linesLost);
         }
         ASSERT_EQ(held, !removal.heldPath.isEmpty());
         ASSERT_EQ(4, run.exitCode);
-        ASSERT_EQ(held ? 3 : 2, s_scaleLostCount); /* the start's, the warning when the file stays, the exit's */
-        ASSERT_EQ(1, linesStartingWith(run.log, QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")).size());
+        ASSERT_EQ(held ? lostHeld : lost, s_scaleLostCount);
+        ASSERT_EQ(linesLost == LinesLost::LaterLines ? 1 : 0, static_cast<int>(linesStartingWith(run.log, kScalePoolError).size()));
+        ASSERT_EQ(1, static_cast<int>(linesStartingWith(run.log, QStringLiteral("[BATCH] COMPLETE files=1 succeeded=0 failed=1 ")).size()));
         ASSERT_EQ(held ? 1 : 0, run.filesLeft);
     }
+}
+
+TEST(BatchRunnerCli, ScalePoolStart_AFailedStartWithNoLineAtAllIsStillAFailedClip)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    failedStartThatLosesLines(BeforeLoop::Nothing, LinesLost::EveryLine, 2, 3); /* the start's, the kept-file warning, the exit's */
+}
+
+TEST(BatchRunnerCli, ScalePoolStart_AFailedStartWhoseExitLineCannotBeMadeIsStillAFailedClip)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    failedStartThatLosesLines(BeforeLoop::Nothing, LinesLost::LaterLines, 1, 2);
+}
+
+/* A2 of the pass on 3f21c018: a cancel during the failed start takes the cancel exit. Its removal and its line are one step, so a
+ * kept-file warning that cannot be made takes the line with it. */
+TEST(BatchRunnerCli, ScalePoolStart_ACancelledFailedStartWhoseLineCannotBeMadeKeepsItsExit)
+{
+    if( !RemovalBlock::possible() ) SKIP_TEST("root removes the file whatever the folder's permissions are");
+    failedStartThatLosesLines(BeforeLoop::CancelAtTheStart, LinesLost::LaterLines, 1, 1);
 }
 
 /* TIMING_SWEEP of that exit, on both sides of the bound, with quick tries and with a slow one whose wait ends late. The third point

@@ -125,7 +125,8 @@ TEST(ExportRenderedLookAssistWiring, ForcedHqNeedsFreshReconstructionBeforeEachP
     const int pipe = body.indexOf(QStringLiteral("pipeline.writeAll("));
     const int writeCheck = body.indexOf(QStringLiteral("if(!written){writeFailed=true;break;}"));
     const int warnAfterWrite = body.indexOf(QStringLiteral("if(warnUnreadableFrame){BatchLogger::err(QStringLiteral(\"[BATCH]WARNING:RENDER_DUAL_ISO_UNREADABLE_FRAME"));
-    const int cancel = body.indexOf(QStringLiteral("if(cancelled||writeFailed||reconstructionFailed)pipeline.cancel();"));
+    // BATCH-SCALE-POOL-HOIST-1 r11: ending the encoder also collects its last output, which needs memory; that does not end the exit
+    const int cancel = body.indexOf(QStringLiteral("if(cancelled||writeFailed||reconstructionFailed)failedExitStep([&](){pipeline.cancel();});"));
     ASSERT_TRUE(request >= 0 && request < forceEqual && forceEqual < apply && apply < prepare && prepare < look);
     ASSERT_TRUE(look < loop && loop < reset && reset < render && render < check);
     ASSERT_TRUE(check < warnFlag && warnFlag < stopCheck && stopCheck < stop && stop < pipe);
