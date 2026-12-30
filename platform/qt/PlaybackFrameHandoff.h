@@ -103,6 +103,20 @@ inline bool pictureFailed( bool renderFailed, bool debayerLeftToWindow, bool sho
     return renderFailed || ( debayerLeftToWindow && !shownByGpuRoute );
 }
 
+// What the picture that the window handed off was made from. The raw floats are the GPU AMaZE texture route's and its offscreen
+// fallback's. Every other GPU route draws the Bayer picture that the decode worker made. The rest is the frame's RGB buffer.
+enum class Shown { RgbBuffer, RawFloats, WorkerBayer };
+
+inline Shown shownInput( bool byRawFloats, bool byGpuRoute )
+{
+    return byRawFloats ? Shown::RawFloats : byGpuRoute ? Shown::WorkerBayer : Shown::RgbBuffer;
+}
+
+inline bool pictureFailed( Shown shown, bool renderFailed, bool, bool debayerLeftToWindow )
+{
+    return pictureFailed( renderFailed, debayerLeftToWindow, shown != Shown::RgbBuffer );   // RED: the status before r30
+}
+
 // The frame whose finish is still running. That finish ticks Play on before it writes the frame's row, and the tick can
 // stop Play, which closes the session. The stop writes the row first, so the frame gets one row, in its own session.
 // Only addresses are held: drop() must follow the tick.

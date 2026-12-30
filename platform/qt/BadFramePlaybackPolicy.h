@@ -81,6 +81,8 @@ inline bool nextBadFrameRedraw( int64_t *redraws, uint64_t frames, int64_t rende
     return true;
 }
 
+template <typename Slot> inline void dropTextureOfOtherSource( Slot & ) {}   // RED: before r30 nothing was dropped
+
 // Status-bar text for the bad-frame count; empty when the clip has none.
 inline QString skippedStatusText( uint64_t badCount )
 {

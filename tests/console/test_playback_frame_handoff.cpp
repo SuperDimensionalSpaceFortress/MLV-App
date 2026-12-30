@@ -1,9 +1,13 @@
 #include "../common/minitest.h"
 #include "../../platform/qt/PlaybackAvSyncPolicy.h"
 #include "../../platform/qt/PlaybackFrameHandoff.h"
+#include "../../platform/qt/BadFramePlaybackPolicy.h"
 #include <algorithm>
+#include <array>
+#include <cstdio>
 #include "../common/repo_paths.h"
 #include <QFile>
+#include <QJsonObject>
 #include <QRegularExpression>
 #include <memory>
 #include <thread>
@@ -410,7 +414,8 @@ TEST(PlaybackFrameHandoff, EveryPublishedPictureBringsItsOwnRenderStatusToItsRow
         "const bool textureDecodeFailed = playback_frame_handoff::requested() && !reconProvenance.acquisitionSucceeded "
         "&& !mlvFrameIsKnownBad( m_pMlvObject, frameNumber );")));
     ASSERT_EQ(1, attempt.count(QStringLiteral("if( skipCpuDebayerForGpuTextureNoReadback ) { renderFailed = textureDecodeFailed;")));
-    // Both travel with the frame: slot, ready frame, row. A reused slot starts clean. The row takes the one of the picture shown.
+    // Both travel with the frame from the slot to the ready frame. A reused slot starts clean. The window puts the status of the
+    // picture it shows into renderFailed (TheWindowMarksEachPictureWithTheStatusOfItsInput), and the row takes that one alone.
     const QString metadata = source(QStringLiteral("RenderFrameThread.h"));
     const QString reset = metadata.mid(metadata.indexOf(QStringLiteral("void resetMetadata( void )")));
     for (const QString &name : { QStringLiteral("renderFailed"), QStringLiteral("textureDecodeFailed") })
@@ -423,24 +428,31 @@ TEST(PlaybackFrameHandoff, EveryPublishedPictureBringsItsOwnRenderStatusToItsRow
     const QString gui = source(QStringLiteral("MainWindow.cpp"));
     const QString note = gui.mid(gui.indexOf(QStringLiteral("m_playbackHandoffs.note("))).simplified();
     ASSERT_TRUE(note.left(note.indexOf(QStringLiteral("} );"))).contains(QStringLiteral(
-        ", gpuPlaybackReconTexturePresentNoReadbackActive ? readyFrame.textureDecodeFailed : readyFrame.renderFailed ")));
+        "m_lastPresentTailTiming.swap_return_stage_time ), readyFrame.renderFailed ")));
 }
 
 // r26: two routes leave the debayer to the window and the frame's RGB buffer unwritten. When no GPU route made a picture there, the
-// window shows that buffer, as RGB16 or as RGB8. Each row below is one frame of a Play, written through the recorder.
-TEST(PlaybackFrameHandoff, AnRgbBufferNoDebayerWroteIsAFailedPicture)
+// window shows that buffer, as RGB16 or as RGB8. r30 (sol r29): the status is that of the input shown. The worker's Bayer has its
+// own, and a render whose picture was not shown says nothing about it. Each case is one frame, written through the recorder.
+TEST(PlaybackFrameHandoff, EachRouteHasTheStatusOfTheInputItShows)
 {
-    struct Case { const char *name; bool renderFailed, leftToTheGpu, gpuPresented; const char *mark; };
+    struct Case { const char *name; bool renderFailed, decodeFailed, leftToTheWindow, floatsShown, gpuShown; const char *mark; };
     const std::vector<Case> cases = {
-        { "texture render good", false, true, true, "0" },
-        { "both GPU renders fail", false, true, false, "1" },
-        { "texture render bad, offscreen good", false, true, true, "0" },
-        { "bilinear or CPU route, RGB buffer shown", false, false, false, "0" },
-        { "recon texture good", false, true, true, "0" },
-        { "raw floats failed, texture render good", true, true, true, "1" },
-        { "raw floats failed, both GPU renders fail", true, true, false, "1" },
-        { "CPU render failed", true, false, false, "1" },
-        { "CPU picture shown by a GPU route", false, false, true, "0" } };
+        { "raw floats good, texture or offscreen render shown", false, false, true, true, true, "0" },
+        { "raw floats failed, texture or offscreen render shown", true, false, true, true, true, "1" },
+        { "raw floats good beside a failed worker decode", false, true, true, true, true, "0" },
+        { "raw floats good, no GPU route shows", false, false, true, false, false, "1" },
+        { "raw floats failed, no GPU route shows", true, false, true, false, false, "1" },
+        { "raw floats failed, the worker's Bayer shown", true, false, true, false, true, "0" },
+        { "recon texture the only picture, decode good", false, false, true, false, true, "0" },
+        { "recon texture the only picture, decode failed", true, true, true, false, true, "1" },
+        { "recon texture the only picture, no GPU route shows", false, false, true, false, false, "1" },
+        { "Bayer readback good after a failed CPU render", true, false, false, false, true, "0" },
+        { "Bayer readback of a failed decode after a good CPU render", false, true, false, false, true, "1" },
+        { "Bayer readback good after a good CPU render", false, false, false, false, true, "0" },
+        { "CPU render good, RGB buffer shown", false, false, false, false, false, "0" },
+        { "CPU render good after a failed worker decode", false, true, false, false, false, "0" },
+        { "CPU render failed, RGB buffer shown", true, false, false, false, false, "1" } };
     for( const bool on : { true, false } )
     {
         Recorder trace;
@@ -448,7 +460,9 @@ TEST(PlaybackFrameHandoff, AnRgbBufferNoDebayerWroteIsAFailedPicture)
         for( const Case &c : cases )
         {
             Row row = held;
-            row.renderFailed = playback_frame_handoff::pictureFailed( c.renderFailed, c.leftToTheGpu, c.gpuPresented );
+            row.renderFailed = playback_frame_handoff::pictureFailed(
+                playback_frame_handoff::shownInput( c.floatsShown, c.gpuShown ), c.renderFailed, c.decodeFailed, c.leftToTheWindow );
+            if( on && ( row.renderFailed ? "1" : "0" ) != std::string( c.mark ) ) std::fprintf( stderr, "wrong status: %s\n", c.name );
             trace.note( row );
         }
         ASSERT_EQ( on ? cases.size() : size_t( 0 ), trace.size() );
@@ -464,7 +478,8 @@ TEST(PlaybackFrameHandoff, AnRgbBufferNoDebayerWroteIsAFailedPicture)
 
 // The window is not linked here, so its source is read: the decision stands after the last GPU route and before every use of the RGB
 // buffer (RGB16 shader, prepared image, RGB8 fallback), changes this frame's own copy, and is asked only while rows are written.
-TEST(PlaybackFrameHandoff, TheWindowMarksAnUnwrittenBufferBeforeItShowsIt)
+// The two raw-float hand-offs stand before the line that notes them, and the five of the worker's Bayer between it and the mark.
+TEST(PlaybackFrameHandoff, TheWindowMarksEachPictureWithTheStatusOfItsInput)
 {
     auto source = [](const QString &name) {
         QFile file(repo_file_path(QStringLiteral("platform/qt/") + name));
@@ -477,9 +492,22 @@ TEST(PlaybackFrameHandoff, TheWindowMarksAnUnwrittenBufferBeforeItShowsIt)
     ASSERT_TRUE(begin >= 0 && end > begin);
     const QString present = gui.mid(begin, end - begin);
     const QString mark = QStringLiteral(
-        "if( m_playbackHandoffs.enabled() ) readyFrame.renderFailed = playback_frame_handoff::pictureFailed( readyFrame.renderFailed, "
-        "readyFrame.gpuAmazeTexturePresentCandidate || cpuAmazeSkippedForGpuTextureNoReadback, framePresentedByViewport );");
+        "if( m_playbackHandoffs.enabled() ) readyFrame.renderFailed = playback_frame_handoff::pictureFailed( "
+        "playback_frame_handoff::shownInput( rawFloatsShown, framePresentedByViewport ), readyFrame.renderFailed, "
+        "readyFrame.textureDecodeFailed, readyFrame.gpuAmazeTexturePresentCandidate || cpuAmazeSkippedForGpuTextureNoReadback );");
     ASSERT_EQ(1, present.count(mark));
+    const QString floats = QStringLiteral("const bool rawFloatsShown = framePresentedByViewport;");
+    ASSERT_EQ(1, present.count(floats));
+    const QString handOff = QStringLiteral("framePresentedByViewport = notePresentHandOff(");
+    const QString beforeFloats = present.left(present.indexOf(floats));
+    ASSERT_EQ(2, beforeFloats.count(handOff));
+    ASSERT_TRUE(beforeFloats.contains(QStringLiteral("presentAmazePostWbTexture(")));
+    ASSERT_TRUE(beforeFloats.contains(QStringLiteral("fallbackRgb16.data(),")));
+    ASSERT_FALSE(beforeFloats.contains(QStringLiteral("presentGpuPlaybackRecon")));
+    const QString workerRoutes = present.mid(beforeFloats.size(), present.indexOf(mark) - beforeFloats.size());
+    ASSERT_EQ(5, workerRoutes.count(handOff));
+    ASSERT_FALSE(workerRoutes.contains(QStringLiteral("gpuAmazeTextureRawFrame")));
+    ASSERT_FALSE(workerRoutes.contains(QStringLiteral("rgb16DisplaySource,")));
     ASSERT_EQ(1, gui.count(QStringLiteral("pictureFailed(")));
     ASSERT_EQ(1, present.count(QStringLiteral("RenderFrameThread::ReadyFrame readyFrame = task.readyFrame;")));
     const int at = present.indexOf(mark);
@@ -497,6 +525,138 @@ TEST(PlaybackFrameHandoff, TheWindowMarksAnUnwrittenBufferBeforeItShowsIt)
     const QString renderer = source(QStringLiteral("RenderFrameThread.cpp"));
     ASSERT_EQ(1, renderer.count(QStringLiteral("slot.gpuAmazeTexturePresentCandidate = true;")));
     ASSERT_EQ(1, renderer.count(QStringLiteral("QStringLiteral(\"render_thread_cpu_amaze_debayer_skipped_for_gpu_tex_nr\"), true );")));
+}
+
+namespace {
+struct TextureState { bool valid = false; int width = 0, height = 0; };
+// The fields of RenderFrameThread's slot that name a texture, with the slot's own names.
+struct TextureSlot
+{
+    bool usedGpuBilinearDebayer = false, usedGpuAmazeDebayer = false;
+    QString gpuBilinearFallbackReason, gpuBilinearRendererDescription, gpuAmazeFallbackReason, gpuAmazeRendererDescription;
+    bool gpuAmazeTexturePresentCandidate = false;
+    std::vector<float> gpuAmazeTextureRawFrame;
+    int gpuAmazeTextureWidth = 0, gpuAmazeTextureHeight = 0, gpuAmazeTextureBlackLevel = 0;
+    std::array<double, 3> gpuAmazeTextureWbMultipliers{{1.0, 1.0, 1.0}};
+    bool gpuPlaybackReconTexturePresentCandidate = false, gpuPlaybackReconTextureNoReadbackCandidate = false;
+    std::vector<uint16_t> gpuPlaybackReconTextureInputBayerFrame, gpuPlaybackReconTextureBayerFrame;
+    bool gpuPlaybackReconTextureInputBorrowedFromRawImage16 = false;
+    TextureState gpuPlaybackReconTextureState;
+    int gpuPlaybackReconTextureWidth = 0, gpuPlaybackReconTextureHeight = 0, gpuPlaybackReconTextureBlackLevel = 0;
+    std::array<double, 3> gpuPlaybackReconTextureWbMultipliers{{1.0, 1.0, 1.0}};
+    std::uint64_t gpuPlaybackReconTextureRetainedDeviceToken = 0;
+    int gpuPlaybackReconAmazeOffloadSlot = -1;
+    QJsonObject stageTimingTelemetry;
+};
+const QString skipKey = QStringLiteral("render_thread_cpu_amaze_debayer_skipped_for_gpu_tex_nr");
+
+// An attempt that leaves the picture to the window: the raw floats of a frame, or the worker's Bayer as the only picture.
+void leaveFloats( TextureSlot &slot )
+{
+    slot.gpuAmazeTexturePresentCandidate = slot.usedGpuAmazeDebayer = true;
+    slot.gpuAmazeTextureRawFrame = { 1.0f, 2.0f };
+    slot.gpuAmazeTextureWidth = 2;
+    slot.gpuAmazeTextureHeight = 1;
+    slot.stageTimingTelemetry.insert( QStringLiteral("gpu_amaze_texture_present_candidate"), true );
+}
+void leaveBayer( TextureSlot &slot )
+{
+    slot.gpuPlaybackReconTexturePresentCandidate = slot.gpuPlaybackReconTextureNoReadbackCandidate = slot.usedGpuAmazeDebayer = true;
+    slot.gpuPlaybackReconTextureInputBayerFrame = slot.gpuPlaybackReconTextureBayerFrame = { 3, 4 };
+    slot.gpuPlaybackReconTextureState = { true, 2, 1 };
+    slot.gpuPlaybackReconTextureRetainedDeviceToken = 9;
+    slot.gpuPlaybackReconAmazeOffloadSlot = 1;
+    slot.stageTimingTelemetry.insert( skipKey, true );
+}
+// The window's own choice over such a slot: the raw floats, then the worker's Bayer, then the RGB buffer.
+bool failedPictureOf( const TextureSlot &slot, bool renderFailed, bool decodeFailed, bool gpuDraws )
+{
+    const bool floats = gpuDraws && slot.gpuAmazeTexturePresentCandidate;
+    const bool bayer = gpuDraws && ( slot.gpuPlaybackReconTexturePresentCandidate || slot.gpuPlaybackReconTextureNoReadbackCandidate );
+    return playback_frame_handoff::pictureFailed(
+        playback_frame_handoff::shownInput( floats, floats || bayer ), renderFailed, decodeFailed,
+        slot.gpuAmazeTexturePresentCandidate || slot.stageTimingTelemetry.value( skipKey ).toBool() );
+}
+}
+
+// r30 (sol r29). A render that finds its source newly bad is repeated in the same slot with another source. The first attempt had left
+// a texture there. The second one's picture must be shown, with its own status, and what the slot still has to release must stay.
+TEST(PlaybackFrameHandoff, ASecondAttemptInASlotTakesNoTextureOfTheFirst)
+{
+    for( const auto leave : { leaveFloats, leaveBayer } )
+        for( const bool gpuDraws : { false, true } )
+        {
+            TextureSlot slot;
+            leave( slot );
+            slot.stageTimingTelemetry.insert( QStringLiteral("render_thread_worker_threads"), 8 );
+            const std::uint64_t token = slot.gpuPlaybackReconTextureRetainedDeviceToken;
+            const int offload = slot.gpuPlaybackReconAmazeOffloadSlot;
+            BadFramePlaybackPolicy::dropTextureOfOtherSource( slot );
+            // The second attempt writes the RGB buffer on the CPU, well or badly. The worker's decode of the first source had failed.
+            ASSERT_FALSE( failedPictureOf( slot, false, true, gpuDraws ) );
+            ASSERT_TRUE( failedPictureOf( slot, true, true, gpuDraws ) );
+            ASSERT_FALSE( slot.usedGpuAmazeDebayer );
+            ASSERT_TRUE( slot.gpuAmazeTextureRawFrame.empty() && slot.gpuPlaybackReconTextureInputBayerFrame.empty()
+                         && slot.gpuPlaybackReconTextureBayerFrame.empty() && !slot.gpuPlaybackReconTextureState.valid );
+            ASSERT_TRUE( slot.gpuPlaybackReconTextureRetainedDeviceToken == token );
+            ASSERT_EQ( offload, slot.gpuPlaybackReconAmazeOffloadSlot );
+            ASSERT_EQ( 8, slot.stageTimingTelemetry.value( QStringLiteral("render_thread_worker_threads") ).toInt() );
+            // A texture of its own counts again: good when a GPU route draws it, else the unwritten RGB buffer is shown.
+            leaveFloats( slot );
+            ASSERT_EQ( !gpuDraws, failedPictureOf( slot, false, true, gpuDraws ) );
+        }
+}
+
+// The renderer is not linked here, so its source is read. The slot's own reset lists its texture fields: each one is dropped, or is
+// one of the seven that the slot still has to release. A telemetry key that an attempt sets to a fixed true is dropped too.
+TEST(PlaybackFrameHandoff, TheRendererDropsTheWholeTextureWhereTheSourceChanges)
+{
+    auto source = [](const QString &name) {
+        QFile file(repo_file_path(QStringLiteral("platform/qt/") + name));
+        ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+        return QString::fromUtf8(file.readAll()).remove(QRegularExpression(
+            QStringLiteral("/\\*.*?\\*/|//[^\\n]*"), QRegularExpression::DotMatchesEverythingOption)).simplified();
+    };
+    const QString renderer = source(QStringLiteral("RenderFrameThread.cpp"));
+    const QString drop = QStringLiteral("BadFramePlaybackPolicy::dropTextureOfOtherSource( slot );");
+    ASSERT_EQ(2, renderer.count(drop));
+    ASSERT_EQ(1, renderer.count(drop + QStringLiteral(" goto bad_frame_redraw;")));
+    ASSERT_EQ(1, renderer.count(QStringLiteral("if( slot.rawImage16SourceFrame != frameNumber ) ") + drop));
+
+    const QString policy = source(QStringLiteral("BadFramePlaybackPolicy.h"));
+    const int at = policy.indexOf(QStringLiteral("void dropTextureOfOtherSource("));
+    ASSERT_TRUE(at >= 0);
+    const QString body = policy.mid(at, policy.indexOf(QStringLiteral("inline QString skippedStatusText("), at) - at);
+    const QStringList kept = { QStringLiteral("gpuPlaybackReconTextureRetainedDeviceBayer16"),
+        QStringLiteral("gpuPlaybackReconTextureRetainedDeviceWidth"), QStringLiteral("gpuPlaybackReconTextureRetainedDeviceHeight"),
+        QStringLiteral("gpuPlaybackReconTextureRetainedDeviceToken"), QStringLiteral("gpuPlaybackReconAmazeOffloadSlot"),
+        QStringLiteral("gpuPlaybackReconAmazeOffloadLaunchSeq"), QStringLiteral("gpuPlaybackReconAmazeInputUnverified") };
+    const QString metadata = source(QStringLiteral("RenderFrameThread.h"));
+    const int begin = metadata.indexOf(QStringLiteral("void resetMetadata( void )"));
+    const QString reset = metadata.mid(begin, metadata.indexOf(QStringLiteral("queuedRequest = RenderRequest();"), begin) - begin);
+    int dropped = 0, released = 0;
+    auto fields = QRegularExpression(QStringLiteral("(?:^|[;{] )((?:usedGpu|gpuAmaze|gpuBilinear|gpuPlaybackRecon)\\w+)(?= =|\\.clear)"))
+                      .globalMatch(reset);
+    while (fields.hasNext())
+    {
+        const QString name = fields.next().captured(1);
+        const bool isDropped = QRegularExpression(QStringLiteral("slot\\.%1( =|\\.clear)").arg(name)).match(body).hasMatch();
+        if (isDropped == kept.contains(name)) std::fprintf(stderr, "texture field: %s\n", name.toLocal8Bit().constData());
+        ASSERT_TRUE(isDropped != kept.contains(name));
+        ++( isDropped ? dropped : released );
+    }
+    ASSERT_EQ(22, dropped);
+    ASSERT_EQ(7, released);
+
+    const int label = renderer.indexOf(QStringLiteral(" bad_frame_redraw: "));
+    const QString attempt = renderer.mid(label, renderer.indexOf(QStringLiteral("goto bad_frame_redraw;")) - label);
+    ASSERT_TRUE(label >= 0 && !attempt.isEmpty());
+    QStringList keys = { QStringLiteral("render_thread_processed8_skipped_for_gpu_tex_nr") };
+    auto always = QRegularExpression(QStringLiteral("insert\\( QStringLiteral\\(\"(\\w+)\"\\), true \\);")).globalMatch(attempt);
+    while (always.hasNext()) keys << always.next().captured(1);
+    ASSERT_TRUE(keys.contains(skipKey));
+    for (const QString &key : keys)
+        ASSERT_TRUE(body.contains(QStringLiteral("QStringLiteral(\"%1\")").arg(key)));
 }
 
 // The tick of a frame's own finish can stop Play. The stop then writes the row, from the same frame, with the same mark.
