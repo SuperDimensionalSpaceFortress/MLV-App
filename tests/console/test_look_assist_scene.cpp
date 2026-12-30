@@ -14747,9 +14747,16 @@ TEST(LookAssistScene, AnEditBeforeTheGradeLandedIsKeptInTheSession)
     r.setLookAssistManualEdit( 0 );
     ASSERT_TRUE( sessionClipXml( r ).contains( mark.arg( 0 ) ) );   // a fallback that nobody edited is graded again
     ASSERT_FALSE( openedFromSession( sessionClipXml( r ) ).lookAssistFellBack() );
+    // The clip is visited again: the baseline is back and the next grade has not landed. An edit made now lies over no grade, also if
+    // the last one fell back, so switching off after a reopen must leave it alone.
     r.setLookAssistManualEdit( 1 );
-    r.setLookAssistFellBack( false );
     r.setLookAssistGradeLanded( false );
+    ASSERT_TRUE( r.lookAssistFellBack() );
+    ASSERT_TRUE( sessionClipXml( r ).contains( mark.arg( 2 ) ) );
+    back = openedFromSession( sessionClipXml( r ) );
+    ASSERT_EQ( 90, back.exposure() );
+    ASSERT_FALSE( look_assist_lifecycle::shouldRestoreBaselineOnToggleOff( back.lookAssistBaselineValid(), back.lookAssistGradeLanded() ) );
+    r.setLookAssistFellBack( false );
     ASSERT_TRUE( sessionClipXml( r ).contains( mark.arg( 2 ) ) );
 }
 

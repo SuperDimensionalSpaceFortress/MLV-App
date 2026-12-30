@@ -9821,11 +9821,18 @@ class LegSpecSchemaTests(unittest.TestCase):
 
     def test_the_applied_flavor_metric_the_cinematic_leg_gates_on_is_one_the_job_writes_and_the_app_withholds_on_a_fallback(self) -> None:
         """`lookFlavorReported` is the job summary's copy of the app's visual_state look_assist_flavor, and the app reports `none` (never the requested
-        flavor) when the analysis fell back or its diagnostics are not valid; Get-DvVerbatimMetrics copies summary scalars verbatim into the receipt metrics."""
+        flavor) when the analysis fell back or its diagnostics are not valid; Get-DvVerbatimMetrics copies summary scalars verbatim into the receipt metrics.
+        A grade that the user edited is taken over without an analysis, so its receipt answers: `none` before a grade landed and after a fallback."""
         job = (ROOT / "tools" / "profiling" / "bachelor" / "playback-attr-3-cuda-job.ps1").read_text(encoding="utf-8")
         self.assertIn("lookFlavorReported = $(if ($LookLeg) { $lfReported = try { [string]$resultJson.log.visualState.look_assist_flavor }", job)
         window = (ROOT / "platform" / "qt" / "MainWindow.cpp").read_text(encoding="utf-8")
-        self.assertRegex(window, r"m_lastLookAssistDiagnosticsValid && !m_lastLookAssistSafetyFallback\s*&& !m_lookAssistFlavorOutcome\.appliedName\(\)\.isEmpty\(\)\s*\?\s*m_lookAssistFlavorOutcome\.appliedName\(\)\s*:\s*QStringLiteral\(\"none\"\)")
+        self.assertRegex(window, r"QString MainWindow::lookFlavorForReport\(\) const\s*\{\s*const bool shown = keptGradeIsActive\(\)\s*"
+                                 r"\?\s*ACTIVE_RECEIPT->lookAssistGradeLanded\(\) && !ACTIVE_RECEIPT->lookAssistFellBack\(\)\s*"
+                                 r":\s*m_lastLookAssistDiagnosticsValid && !m_lastLookAssistSafetyFallback;\s*"
+                                 r"return shown && !m_lookAssistFlavorOutcome\.appliedName\(\)\.isEmpty\(\)\s*"
+                                 r"\?\s*m_lookAssistFlavorOutcome\.appliedName\(\)\s*:\s*QStringLiteral\(\"none\"\);\s*\}")
+        self.assertRegex(window, r"\.arg\( gpuPreviewProcessingRejectReason \)\s*\.arg\( lookFlavorForReport\(\) \)")
+        self.assertRegex(window, r"identity\.lookAssistFlavor = lookFlavorForReport\(\);")
 
     def test_the_scale2_look_leg_differs_from_the_classic_leg_only_where_it_must(self) -> None:
         load = lambda name: json.loads((DV / "legs" / f"{name}.json").read_text(encoding="utf-8"))
