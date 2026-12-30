@@ -38,6 +38,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -740,6 +741,28 @@ public:
         const lookassist::PendingLookCurve owed = receipt.pendingLookCurve();
         receipt.setLookAssistKeyframes( owed.edits.applied( sampled.curve ).serialize() );
         return true;
+    }
+
+    // finishPendingCurve() for a copy of a receipt that goes into a file, which holds keys only. The clip is opened privately: neither the
+    // one on screen nor the sampler of the window takes part. True: the copy is complete, also when no curve is owed. False: the owed curve
+    // cannot be measured, and the copy has the grade of its sliders only.
+    static bool finishForFile( ReceiptSettings &copy, const QString &clipPath )
+    {
+        if( !copy.pendingLookCurve().inputs || !copy.lookAssistEnabled() || !copy.lookAssistDynamic() ) return true;
+        mlvObject_t *open = openPrivateClipForSampling( clipPath );
+        if( !open ) return false;
+        processingObject_t *proc = initProcessingObject();
+        if( !proc )
+        {
+            freeMlvObject( open );
+            return false;
+        }
+        setMlvProcessing( open, proc );
+        bool finished = false;
+        try { finished = finishPendingCurve( copy, open, clipPath ); }
+        catch( const std::exception & ) {}   // no memory: the file is still written
+        closeConfiguredClip( open );
+        return finished;
     }
 
     /* Opens a private full-frame-indexed clip handle with caching disabled beforehand

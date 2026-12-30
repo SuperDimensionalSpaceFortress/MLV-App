@@ -19275,11 +19275,37 @@ void MainWindow::openSession(QString fileNameSession)
     m_pRecentFilesMenu->addRecentFile( QDir::toNativeSeparators( fileNameSession ) );
 }
 
+// A file holds the keys of a dynamic look, not a curve that is still to come. When one is owed, it is measured here for the copy that is
+// written, with the edits made since (adversary A1 on b718561c). The window waits for that. False: it cannot be measured.
+bool MainWindow::finishCurveForFile( ReceiptSettings &copy, const QString &clipPath )
+{
+    if( !copy.pendingLookCurve().inputs || export_receipt::isLookAssistDisabledByEnv() ) return true;
+    QApplication::setOverrideCursor( Qt::WaitCursor );
+    const bool finished = DynamicLookAssistSampler::finishForFile( copy, clipPath );
+    QApplication::restoreOverrideCursor();
+    return finished;
+}
+
+void MainWindow::warnOfCurvesNotInFile( const QStringList &clips )
+{
+    if( clips.isEmpty() ) return;
+    QMessageBox::warning( this, APPNAME, tr( "The dynamic Look Assist curve of these clips could not be measured. "
+                                             "The file has their sliders only:\n%1" ).arg( clips.join( QLatin1Char( '\n' ) ) ) );
+}
+
 //Save Session
 void MainWindow::saveSession(QString fileName)
 {
     //Save slider receipt
     setReceipt( ACTIVE_RECEIPT );
+
+    std::vector<ReceiptSettings> rows;
+    QStringList unmeasured;
+    for( int i = 0; i < SESSION_CLIP_COUNT; i++ )
+    {
+        rows.push_back( *GET_RECEIPT(i) );
+        if( !finishCurveForFile( rows.back(), GET_CLIP(i)->getPath() ) ) unmeasured << GET_CLIP(i)->getPath();
+    }
 
     QFile file(fileName);
     file.open(QIODevice::WriteOnly);
@@ -19297,7 +19323,7 @@ void MainWindow::saveSession(QString fileName)
         xmlWriter.writeAttribute( "file", GET_CLIP(i)->getPath() );
         xmlWriter.writeAttribute( "relative", QDir( QFileInfo( fileName ).path() ).relativeFilePath( GET_CLIP(i)->getPath() ) );
         xmlWriter.writeAttribute( "mark", QString( "%1" ).arg( GET_RECEIPT(i)->mark() ) );
-        ReceiptSettings saved = look_assist_lifecycle::sessionReceipt( *GET_RECEIPT(i), rawlevels::levelsOwnership( GET_RECEIPT(i) ) );
+        ReceiptSettings saved = look_assist_lifecycle::sessionReceipt( rows[size_t(i)], rawlevels::levelsOwnership( GET_RECEIPT(i) ) );
         writeXmlElementsToFile( &xmlWriter, &saved );
         xmlWriter.writeEndElement();
     }
@@ -19308,6 +19334,7 @@ void MainWindow::saveSession(QString fileName)
     file.close();
 
     m_pRecentFilesMenu->addRecentFile( QDir::toNativeSeparators( fileName ) );
+    warnOfCurvesNotInFile( unmeasured );
 }
 
 //Reset this receipt with settings from the default receipt
@@ -19442,6 +19469,8 @@ void MainWindow::on_actionExportReceipt_triggered()
 
     //Save slider receipt
     setReceipt( ACTIVE_RECEIPT );
+    ReceiptSettings saved = *GET_RECEIPT( clipToExport );
+    const bool measured = finishCurveForFile( saved, GET_CLIP( clipToExport )->getPath() );
 
     QFile file(fileName);
     file.open(QIODevice::WriteOnly);
@@ -19455,12 +19484,13 @@ void MainWindow::on_actionExportReceipt_triggered()
     xmlWriter.writeAttribute( "version", "4" );
     xmlWriter.writeAttribute( "mlvapp", VERSION );
 
-    writeXmlElementsToFile( &xmlWriter, GET_RECEIPT( clipToExport ) );
+    writeXmlElementsToFile( &xmlWriter, &saved );
 
     xmlWriter.writeEndElement();
     xmlWriter.writeEndDocument();
 
     file.close();
+    if( !measured ) warnOfCurvesNotInFile( { GET_CLIP( clipToExport )->getPath() } );
 }
 
 //Read all receipt elements from xml
@@ -49336,8 +49366,15 @@ void MainWindow::batchQueueAddClips( const QStringList &paths )
         if( row >= 0 )
         {
             ReceiptSettings *receipt = GET_RECEIPT( row );
+            // Without its keys the batch would solve the look again, which undoes the edits of the user: then there is no job.
+            ReceiptSettings queued = *receipt;
+            if( !finishCurveForFile( queued, path ) )
+            {
+                problems << tr( "%1: cannot measure its dynamic Look Assist curve" ).arg( job.name );
+                continue;
+            }
             clip.receiptPath = m_pBatchManager->store().receiptPathFor( job.id, 0 );
-            if( !writeReceiptFile( clip.receiptPath, receipt ) )
+            if( !writeReceiptFile( clip.receiptPath, &queued ) )
             {
                 problems << tr( "%1: cannot write its receipt" ).arg( job.name );
                 continue;
