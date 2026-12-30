@@ -5500,7 +5500,7 @@ def _named_versions(text):
 
 def _two_stream_answer(out, err):
     # -> (the version that counts or "", what the reason says about the two texts). `out` names one version by the rule above.
-    version = _version_answer(out); named = _named_versions(err); assert version
+    version = _version_answer(out); named = _named_versions(err[:65536]); assert version
     if not named or named == [version]: return version, ""
     other = named[0] if named[0] != version else named[1]
     return "", "gave an ambiguous answer (exit code 0): %s in its output and %s in its error text" % (version, "more than once" if other == version else other)
@@ -5532,6 +5532,7 @@ def test_version_check_refuses_two_streams_that_name_two_versions(tmp_path, read
     rng = random.Random(35)
     made = [(rng.choice([new, old, "codex-cli 0.168.0-alpha.3\r\n", "note\r\ncodex-cli  0.168.0 \r\n"]),
              rng.choice(["\n", "\r\n", "\r"]).join(rng.choice(lines) for _ in range(rng.choice([1, 1, 2, 3]))) + rng.choice(["", "\n", "\r\n"])) for _ in range(1500)]
+    refused.append((new, "x" * 65518 + "\n" + old[:-1])); assert len(refused[-1][1]) == 65536  # the last version that is searched
     pairs = refused + taken + made; wants = [_two_stream_answer(*p) for p in pairs]
     assert not any(v for v, _ in wants[:len(refused)]) and all(v for v, _ in wants[len(refused):len(refused) + len(taken)])
     assert 300 < sum(bool(v) for v, _ in wants) < 1200, sum(bool(v) for v, _ in wants)
@@ -5576,7 +5577,7 @@ def test_version_check_keeps_an_answer_whose_error_text_cannot_be_read(tmp_path,
                     else " [its error text could not be read: error-text-was-lost]", 0]] * 2, got
 
 
-@pytest.mark.parametrize("stream", ["error", "output"])
+@pytest.mark.parametrize("stream", ["error", "output", "error-behind-an-answer"])
 @pytest.mark.parametrize("reader", ["lane", "workstation"])
 def test_version_check_formats_only_the_start_of_a_long_text(tmp_path, reader, stream):
     # r33 (sol 3): a lane with 99 ms left had 15 MiB of error text ready, and the launcher formatted all of it before it cut it to 300 characters.
@@ -5584,10 +5585,11 @@ def test_version_check_formats_only_the_start_of_a_long_text(tmp_path, reader, s
     units = {"words": "ab ", "lines": "x\n", "solid": "x", "blank": " "}; sizes = [3932160, 7864320, 15728640]
     cases = [[5, "ab ", sizes[0], True]] + [[5, unit, size, False] for unit in units.values() for size in sizes]
     # A failed check with a long error text, or one that ended well with a long output that names no version.
-    code = 1 if stream == "error" else 0; after = {"error": "codex-cli 1.0.0", "output": ""}[stream]
+    # r35: or a good answer with a long error text. Searching all of 15728640 characters for another version took more than 1 s.
+    code = 1 if stream == "error" else 0; after = {"error": "codex-cli 1.0.0"}.get(stream, "")
     # The text ends with EACCES: a word that far behind the cut is not in the reason, also when only blanks stand before it.
     each = ("  $long=[Text.StringBuilder]::new().Insert(0,$c[1],[int]($c[2]/$c[1].Length)).ToString()+'EACCES'\n"
-            "  $script:exitCode=" + str(code) + ("; $script:errText=$long\n" if stream == "error" else "; $script:outText=$long\n") +
+            "  $script:exitCode=" + str(code) + ("; $script:outText=$long\n" if stream == "output" else "; $script:errText=$long\n") +
             "  $said=''; $took=foreach($k in 1,2,3){\n"
             "    if($c[3]){ $w=[Diagnostics.Stopwatch]::StartNew(); [void]($long -replace '\\s+',' ') }\n"
             "    else { %s }\n"
@@ -5600,7 +5602,7 @@ def test_version_check_formats_only_the_start_of_a_long_text(tmp_path, reader, s
     else:
         body = ("$script:bounded=$true\nfunction Invoke-GitTraceScrubbed {param($b) & $b}\n" + _fake_time(_ps_function(SETUP_SCRIPT, "Get-CodexCmdVersion"))
                 + "$out=foreach($c in (Get-Content -LiteralPath $args[0] -Raw | ConvertFrom-Json)){\n"
-                + each % "$w=[Diagnostics.Stopwatch]::StartNew(); $said=(Get-CodexCmdVersion -Exe 'codex.cmd' -TimeoutSec 5).Unverified"
+                + each % "$w=[Diagnostics.Stopwatch]::StartNew(); $r=Get-CodexCmdVersion -Exe 'codex.cmd' -TimeoutSec 5; $said=\"$($r.Unverified)$(($r | Select-Object Note).Note)\""
                 + "}\n[IO.File]::WriteAllText($args[1], (ConvertTo-Json -InputObject @($out) -Depth 4 -Compress))\n")
         why = "codex.cmd --version gave no usable answer (exit code %d)" % code; gap = " "
     (one_pass, _), *got = _run_fake_time(tmp_path, body, cases)
@@ -5608,7 +5610,10 @@ def test_version_check_formats_only_the_start_of_a_long_text(tmp_path, reader, s
         start = (unit * 4096)[:4096]
         if not start.strip() and reader == "workstation" and stream == "error": start = "[its error text starts with 4096 blank characters]"
         text = " ".join((start + " " + after).split())[:300].rstrip()
-        assert said.rstrip() == why + (gap + text if text else ""), (unit, size, said)
+        want = why + (gap + text if text else "")
+        if stream == "error-behind-an-answer":
+            want = ASKED[reader] + "named 1.0.0, but its error text was searched only up to character 65536" if reader == "lane" else " [its error text was searched only up to character 65536]"
+        assert said.rstrip() == want, (unit, size, said)
         assert took < one_pass / 2, (unit, size, took, one_pass)
 
 

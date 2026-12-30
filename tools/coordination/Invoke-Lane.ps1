@@ -565,7 +565,7 @@ function Get-CodexCliVersion {
         [int]$TimeoutMs = 15000
     )
     $outerShimDeadline = $script:CodexShimDeadline
-    $answer = $null; $vProc = $null; $vEnded = $false
+    $answer = $null; $vSaid = ''; $vProc = $null; $vEnded = $false
     # One deadline for everything below: the shim reads, the wait for the child and the read of its output. The earliest of
     # the caller's own limit, what is left for all probes, and the lane's deadline once that is set.
     $script:CodexShimDeadline = Get-CodexShimDeadline -Ms ([math]::Min([double]$TimeoutMs, $CODEX_VERSION_PROBE.LimitMs - $CODEX_VERSION_PROBE.Clock.Elapsed.TotalMilliseconds))
@@ -599,8 +599,26 @@ function Get-CodexCliVersion {
         # The start and the read take time too: an answer counts only if there is time left after it was read.
         # The word codex-cli stands in the text once, at the start of a line, and that line names one version and nothing else. Anything else is
         # no answer, and so is a text of more than 4096 characters. Setup-MlvWorkstation.ps1 has the same rule.
-        if ($vOut.Result -match '\A(?=[\s\S]{0,4096}\z)(?!(?:[\s\S]*?codex-cli){2})(?:[\s\S]*[\r\n])?codex-cli[^\S\r\n]+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)[^\S\r\n]*(?:[\r\n][\s\S]*)?\z' -and (& $vLeftMs) -gt 0) { $answer = $Matches[1] }
+        if ($vOut.Result -match '\A(?=[\s\S]{0,4096}\z)(?!(?:[\s\S]*?codex-cli){2})(?:[\s\S]*[\r\n])?codex-cli[^\S\r\n]+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)[^\S\r\n]*(?:[\r\n][\s\S]*)?\z' -and (& $vLeftMs) -gt 0) { $vSaid = $Matches[1] }
         elseif ((& $vLeftMs) -gt 0) { $CODEX_VERSION_PROBE.Failed += @{ ExitCode = 0; ErrorText = $vOut } }
+        if (-not $vSaid) { return $null }
+        # An error text that puts another version behind the word codex-cli, or the same one more than once, makes the answer ambiguous. When something
+        # the child started still holds stderr open, the answer stands, and the receipt says that the error text was not read. That wait ends inside
+        # the time that is left, after at most 250 ms, and takes no answer back that was there in time. Only the first 65536 characters are searched, and
+        # the receipt says so when there are more. Setup-MlvWorkstation.ps1 has the same rule.
+        $vText = ''
+        $vGap = try {
+            if (-not $vErr.Wait([int][math]::Floor([math]::Min(250.0, (& $vLeftMs))))) { 'was not read in time' }
+            elseif (($vText = $vErr.Result).Length -gt 65536) { $vText = $vText.Substring(0, 65536); 'was searched only up to character 65536' }
+        } catch { "could not be read: $($_.Exception.GetBaseException().Message)" }
+        $vAlso = [regex]::Match($vText, '(?i)codex-cli[^\S\r\n]+v?([0-9]+(?:\.[0-9]+){2,}(?:-[0-9A-Z]+(?:\.[0-9A-Z]+)*)?)')
+        if ($vAlso.Success -and ($vAlso.Groups[1].Value -cne $vSaid -or ($vAlso = $vAlso.NextMatch()).Success)) {
+            $vOther = if ($vAlso.Groups[1].Value -ceq $vSaid) { 'more than once' } else { $vAlso.Groups[1].Value }
+            $CODEX_VERSION_PROBE.Faults += "a codex --version probe gave an ambiguous answer (exit code 0): $vSaid in its output and $vOther in its error text" -replace '(?<=\A.{300}).+'
+            return $null
+        }
+        if ($vGap) { $CODEX_VERSION_PROBE.Faults += "a codex --version probe named $vSaid, but its error text $vGap" }
+        $answer = $vSaid
         return $answer
     } catch {
         $vFault = $_.Exception.GetBaseException()
@@ -611,7 +629,7 @@ function Get-CodexCliVersion {
             try { $vProc.Kill($true) } catch { $CODEX_VERSION_PROBE.Faults += "the processes of a codex --version probe could not be ended: $($_.Exception.GetBaseException().Message)" }
         }
         $CODEX_VERSION_PROBE.Clock.Stop()
-        if ($null -eq $answer -and (& $vLeftMs) -eq 0) { $CODEX_VERSION_PROBE.RanOut = $true }
+        if (-not $vSaid -and (& $vLeftMs) -eq 0) { $CODEX_VERSION_PROBE.RanOut = $true }
         # r14 (Dot B4): the narrowing lasts as long as this probe. Left in place, the lane's own deadline (Get-CodexShimDeadline keeps the earlier of the two) inherited this
         # probe's budget, and a later shim read inside a much longer lane budget ended in launch-budget-exhausted.
         $script:CodexShimDeadline = $outerShimDeadline

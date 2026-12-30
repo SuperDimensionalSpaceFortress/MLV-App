@@ -755,13 +755,14 @@ function Install-WingetPackage {
 
 # The version an installed codex.cmd reports itself; the folder name and the file prove none. Only for a file that is not there are both fields
 # ''. When it could not be checked, started or read, was too late, failed, or did not name one version, Unverified holds the reason, and nothing
-# may be installed over the file. The default -Pattern is the rule of Invoke-Lane.ps1: the word codex-cli once, at the start of a line. -Arguments and -Pattern ask another program in the same way; with -NoStderr its answer counts only when the error
+# may be installed over the file. The default -Pattern is the rule of Invoke-Lane.ps1: the word codex-cli once, at the start of a line. So is this one: an error text that puts another version behind that word, or the same one more than once, makes the
+# answer ambiguous. An answer whose error text could not be read in time, or only its first 65536 characters were searched, stands, and Note says so. -Arguments and -Pattern ask another program in the same way; with -NoStderr its answer counts only when the error
 # stream ended in time without text. Seconds: how long an answer that counts took.
 function Get-CodexCmdVersion {
     param([Parameter(Mandatory = $true)][string]$Exe, [int]$TimeoutSec = 30, [string[]]$Arguments = '--version', [switch]$NoStderr,
         [string]$Pattern = '\A(?=[\s\S]{0,4096}\z)(?!(?:[\s\S]*?codex-cli){2})(?:[\s\S]*[\r\n])?codex-cli[^\S\r\n]+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)[^\S\r\n]*(?:[\r\n][\s\S]*)?\z')
-    $r = [pscustomobject]@{ Version = ''; Unverified = ''; Seconds = 0.0 }
-    $child = $null; $ended = $false; $done = $false; $asked = "$(Split-Path -Leaf $Exe) $Arguments"
+    $r = [pscustomobject]@{ Version = ''; Unverified = ''; Seconds = 0.0; Note = '' }
+    $child = $null; $ended = $false; $done = $false; $read = $false; $asked = "$(Split-Path -Leaf $Exe) $Arguments"
     # One limit from before the start until after the read. A process the child started can hold the pipe open after the child has ended.
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     $leftMs = { [int][Math]::Max(0, $TimeoutSec * 1000 - $clock.ElapsedMilliseconds) }
@@ -777,15 +778,25 @@ function Get-CodexCmdVersion {
         $text = if ($done) { $out.Result } else { '' }
         $version = if ($done -and $child.ExitCode -eq 0 -and $text -match $Pattern) { $Matches[1] } else { '' }
         $start = { param($t) $t.Substring(0, [Math]::Min(4096, $t.Length)).Trim() }   # a text is cut before it is trimmed or formatted
-        $said = if (-not $ended -or ($version -and -not $NoStderr)) { '' } else {
+        # Without -NoStderr the time of an answer is read here. The wait for the error text ends inside the limit and takes no answer back.
+        $named = $version -and -not $NoStderr -and (& $leftMs) -gt 0; $took = [Math]::Round($clock.ElapsedMilliseconds / 1000.0, 1)
+        $said = if (-not $ended) { '' } else {
             try {
-                if (-not $err.Wait([Math]::Min(1000, (& $leftMs)))) { '[its error text was not read in time]' }
+                if (-not ($read = $err.Wait([Math]::Min(1000, (& $leftMs))))) { '[its error text was not read in time]' }
                 elseif (($t = & $start $err.Result) -or $err.Result.Length -le 4096) { $t }
                 else { '[its error text starts with 4096 blank characters]' }
             } catch { "[its error text could not be read: $($_.Exception.GetBaseException().Message)]" } }
         $saw = if ($ended) { "(exit code $($child.ExitCode)) $(("$said $(& $start $text)".Trim() -replace '\s+', ' ') -replace '(?<=\A.{300}).+')".Trim() } else { '' }
-        if (-not $done -or (& $leftMs) -eq 0) { $r.Unverified = "$asked gave no answer within $TimeoutSec s$(if ($said -or ($ended -and $child.ExitCode -ne 0)) { " $saw" })" }
-        elseif ($version -and -not $said) { $r.Version = $version; $r.Seconds = [Math]::Round($clock.ElapsedMilliseconds / 1000.0, 1) }
+        $also = if ($named -and $read) { [regex]::Match($err.Result.Substring(0, [Math]::Min(65536, $err.Result.Length)), '(?i)codex-cli[^\S\r\n]+v?([0-9]+(?:\.[0-9]+){2,}(?:-[0-9A-Z]+(?:\.[0-9A-Z]+)*)?)') }
+        if ($also -and $also.Success -and ($also.Groups[1].Value -cne $version -or ($also = $also.NextMatch()).Success)) {
+            $other = if ($also.Groups[1].Value -ceq $version) { 'more than once' } else { $also.Groups[1].Value }
+            $r.Unverified = "$asked gave an ambiguous answer (exit code 0): $version in its output and $other in its error text" -replace '(?<=\A.{300}).+'
+        } elseif ($named) {
+            $r.Version = $version; $r.Seconds = $took
+            $r.Note = if (-not $read) { " $said" } elseif ($err.Result.Length -gt 65536) { ' [its error text was searched only up to character 65536]' } else { '' }
+        }
+        elseif (-not $done -or (& $leftMs) -eq 0) { $r.Unverified = "$asked gave no answer within $TimeoutSec s$(if ($ended) { " $saw" })" }
+        elseif ($version -and -not $said) { $r.Version = $version; $r.Seconds = $took }
         else { $r.Unverified = "$asked gave no usable answer $saw" }
     } catch { $r.Unverified = "$asked could not be started or read$(if ($ended) { " (exit code $($child.ExitCode))" }): $($_.Exception.GetBaseException().Message)" }
     if ($child -and -not $done) { try { $child.Kill($true) } catch { $r.Unverified += "; its processes could not be ended: $($_.Exception.GetBaseException().Message)" } }
@@ -835,7 +846,7 @@ function Invoke-PhasePackages {
                 [void][IO.Directory]::CreateDirectory($pinDir)
                 [void](Invoke-Native -Exe 'npm' -Arguments @('install', '--prefix', $pinDir, "@openai/codex@$CodexPinVersion"))
             }
-        } else { Write-Log "present: codex pin $CodexPinVersion" 'OK' }
+        } else { Write-Log "present: codex pin $CodexPinVersion$($pinFound.Note)" 'OK' }
     } else { Write-Log 'npm not on PATH yet; open a new shell and re-run -Phase Packages' 'WARN' }
 
     if (Get-Command git -ErrorAction SilentlyContinue) {
@@ -4527,7 +4538,7 @@ function Get-CodexLanePinReport {
     $not = @($Models.Keys | Where-Object { $lists -cnotcontains $_ } | ForEach-Object {
         if ($Models[$_].Version) { "$_ ($($Models[$_].Version))" } else { "$_ (current model not resolved) $($Models[$_].Unverified)".Trim() } })
     $gap = if ($not) { "the pin lists the current model of [$($lists -join ', ')], not of [$($not -join ', ')]; " } else { '' }
-    return [pscustomobject]@{ Installed = $lists.Count -gt 0 -and $not.Count -eq 0; Line = "tracked codex lane pin $version : codex.cmd reported $($found.Version) in $($found.Seconds) s; ${gap}the launcher decides again for each lane  [$exe]" }
+    return [pscustomobject]@{ Installed = $lists.Count -gt 0 -and $not.Count -eq 0; Line = "tracked codex lane pin $version : codex.cmd reported $($found.Version) in $($found.Seconds) s$($found.Note); ${gap}the launcher decides again for each lane  [$exe]" }
 }
 
 function Invoke-PhaseVerify {
@@ -4543,7 +4554,7 @@ function Invoke-PhaseVerify {
     $hookPy = Join-Path $env:LOCALAPPDATA 'Python\bin\python.exe'
     Write-Log "hook python $hookPy : $(if (Test-Path -LiteralPath $hookPy) { 'present' } else { 'MISSING (user + project hooks call this exact path)' })" $(if (Test-Path -LiteralPath $hookPy) { 'OK' } else { 'WARN' })
     Write-Log "qmake  $(Test-Path (Join-Path $QtRoot "$QtVersion\mingw_64\bin\qmake.exe"))   mingw32-make $(Test-Path (Join-Path $MingwDir 'bin\mingw32-make.exe'))"
-    Write-Log "codex lane pin $CodexPinVersion : $(Get-CodexCmdVersion -Exe (Join-Path $MlvTmp "codex-pin\$CodexPinVersion\node_modules\.bin\codex.cmd") | ForEach-Object { if ($_.Unverified) { "NOT VERIFIED ($($_.Unverified))" } else { $_.Version -ceq $CodexPinVersion } })"
+    Write-Log "codex lane pin $CodexPinVersion : $(Get-CodexCmdVersion -Exe (Join-Path $MlvTmp "codex-pin\$CodexPinVersion\node_modules\.bin\codex.cmd") | ForEach-Object { if ($_.Unverified) { "NOT VERIFIED ($($_.Unverified))" } else { "$($_.Version -ceq $CodexPinVersion)$($_.Note)" } })"
     $laneModels = Get-CodexLaneModels -Python $hookPy -Resolver (Join-Path $Repo 'tools\coordination\resolve-codex-tier.py')
     $lanePin = Get-CodexLanePinReport -PinFile (Join-Path $Repo 'tools\coordination\codex-pin.json') -Models $laneModels
     Write-Log $lanePin.Line $(if ($lanePin.Installed) { 'OK' } else { 'WARN' })
