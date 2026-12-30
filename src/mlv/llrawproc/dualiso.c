@@ -7443,6 +7443,7 @@ static int dualiso_resolve_iso_pattern_frame(struct raw_info raw_info,
     g_dualiso_full20bit_timing.phase_cached_pattern = 0;
     g_dualiso_full20bit_timing.phase_implied_pattern = 0;
     scratch->phase_answer = 0;
+    scratch->phase_predicted = 0;
 
     if (!*iso_pattern)
     {
@@ -7561,6 +7562,7 @@ static int dualiso_resolve_iso_pattern_frame(struct raw_info raw_info,
                 && (implied < 0 || implied == scratch->phase_hint - 1))
             {
                 const int predicted_pattern = -scratch->phase_hint;
+                scratch->phase_predicted = 1;
                 memcpy(is_bright, iso_patterns[scratch->phase_hint - 1], 4 * sizeof(int));
                 dualiso_debug_note_pattern_resolution(
                     DUALISO_FULL20_PATTERN_SOURCE_CACHED_NEGATIVE_PREDICTED,

@@ -226,6 +226,8 @@ typedef struct
      * pattern index + 1. */
     int phase_hint;
     int phase_answer;
+    int phase_predicted;            /* resolver out: 1 = this frame is drawn with the hint */
+    uint32_t phase_contradictions;  /* the clip's count when the hint was given */
     int phase_has_camera_frame;
     uint32_t phase_camera_frame;
 } dualiso_full20bit_scratch_t;

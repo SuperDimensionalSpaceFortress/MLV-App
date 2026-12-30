@@ -128,8 +128,10 @@ typedef struct
      * vote, and that source's votes are older. No prediction from them then: the law has not
      * seen that measurement. A full vote clears both bits, a reduced vote its own only. */
     int diso_phase_cache_unseen;
-    /* How often a trusted law was contradicted. Part of the keys of the rendered-frame
-     * caches, so a frame drawn with that law is not shown again. Read without the lock:
+    uint32_t diso_phase_contradictions; /* how often a trusted law was contradicted */
+    int diso_phase_drawn;               /* 1 = a frame was drawn with the law since then */
+    /* How often a law that frames were drawn with was contradicted. Part of the keys of the
+     * rendered-frame caches, so such a frame is not shown again. Read without the lock:
      * only through llrpDualIsoPhaseWithdrawals. */
     uint32_t diso_phase_withdrawals;
 

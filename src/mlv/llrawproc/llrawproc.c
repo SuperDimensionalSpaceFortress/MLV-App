@@ -6565,6 +6565,8 @@ static void llrawproc_diso_phase_begin_locked(mlvObject_t * video,
     llrpDualIsoPhaseNotePicture(shared, shared->diso_phase_withdrawals);
     scratch->phase_hint = 0;
     scratch->phase_answer = 0;
+    scratch->phase_predicted = 0;
+    scratch->phase_contradictions = shared->diso_phase_contradictions;
     scratch->phase_has_camera_frame = 0;
     scratch->phase_camera_frame = 0;
     if (isolated_analysis || !video->video_index || frame_index >= video->frames) return;
@@ -6619,9 +6621,24 @@ static void llrawproc_diso_phase_vote_locked(mlvObject_t * video,
                              worker->diso_full20bit_scratch.phase_answer - 1);
     if ((full_trusted && !llrawproc_diso_phase_trusted(&shared->diso_phase, DUALISO_PHASE_SOURCE_FULL))
      || (reduced_trusted && !llrawproc_diso_phase_trusted(&shared->diso_phase, DUALISO_PHASE_SOURCE_REDUCED)))
-        __atomic_add_fetch(&shared->diso_phase_withdrawals, 1, __ATOMIC_RELAXED);
+    {
+        shared->diso_phase_contradictions++;
+        if (shared->diso_phase_drawn) __atomic_add_fetch(&shared->diso_phase_withdrawals, 1, __ATOMIC_RELAXED);
+        shared->diso_phase_drawn = 0;
+    }
     /* This picture was measured, so no withdrawal up to now concerns it. */
     llrpDualIsoPhaseNotePicture(shared, shared->diso_phase_withdrawals);
+}
+
+/* Called with llrawproc_mutex held, after a frame was drawn with the law. When the law was contradicted during that run,
+ * this very picture is the withdrawn one: the thread's note keeps the older count, so no cache serves it again. */
+static void llrawproc_diso_phase_drawn_locked(mlvObject_t * video, const llrawprocWorkerState_t * worker)
+{
+    llrawprocObject_t * shared = video->llrawproc;
+    if (worker->diso_full20bit_scratch.phase_contradictions == shared->diso_phase_contradictions)
+        shared->diso_phase_drawn = 1;
+    else
+        __atomic_add_fetch(&shared->diso_phase_withdrawals, 1, __ATOMIC_RELAXED);
 }
 
 /* Points the worker at a private copy of the shared object: every scalar copied, the two pixel maps deep-copied into the
@@ -8290,7 +8307,8 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                                            &worker->seeded_runtime_state,
                                            publish_auto_correction);
         const int phase_vote = llrawproc_diso_phase_vote_pending(worker);
-        if (!isolated_analysis && (runtime_state_changed || phase_vote))
+        const int phase_drawn = worker->diso_full20bit_scratch.phase_predicted;
+        if (!isolated_analysis && (runtime_state_changed || phase_vote || phase_drawn))
         {
             const double publish_lock_start = mlv_stage_timing_now();
             pthread_mutex_lock(&video->llrawproc_mutex);
@@ -8298,6 +8316,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                 llrawproc_publish_worker_results(video, &runtime_state, &worker->seeded_runtime_state,
                                                  phase_vote, publish_auto_correction);
             if (phase_vote) llrawproc_diso_phase_vote_locked(video, worker, 0);
+            if (phase_drawn) llrawproc_diso_phase_drawn_locked(video, worker);
             pthread_mutex_unlock(&video->llrawproc_mutex);
             g_llrawproc_last_publish_lock_ms += (mlv_stage_timing_now() - publish_lock_start) * 1000.0;
             g_llrawproc_last_shared_lock_ms += g_llrawproc_last_publish_lock_ms;
@@ -9138,7 +9157,8 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
                                            publish_auto_correction);
         const int publish = runtime_state_changed && !(flags & LLRP_WITH_DIMS_NO_PUBLISH);
         const int phase_vote = llrawproc_diso_phase_vote_pending(worker);
-        if (!isolated_analysis && (publish || phase_vote))
+        const int phase_drawn = worker->diso_full20bit_scratch.phase_predicted;
+        if (!isolated_analysis && (publish || phase_vote || phase_drawn))
         {
             const double publish_lock_start = mlv_stage_timing_now();
             pthread_mutex_lock(&video->llrawproc_mutex);
@@ -9146,6 +9166,7 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
                 llrawproc_publish_worker_results(video, &runtime_state, &worker->seeded_runtime_state,
                                                  phase_vote, publish_auto_correction);
             if (phase_vote) llrawproc_diso_phase_vote_locked(video, worker, 1);
+            if (phase_drawn) llrawproc_diso_phase_drawn_locked(video, worker);
             pthread_mutex_unlock(&video->llrawproc_mutex);
             g_llrawproc_last_publish_lock_ms += (mlv_stage_timing_now() - publish_lock_start) * 1000.0;
             g_llrawproc_last_shared_lock_ms += g_llrawproc_last_publish_lock_ms;

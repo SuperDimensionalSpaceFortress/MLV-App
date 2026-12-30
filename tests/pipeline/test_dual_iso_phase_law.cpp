@@ -756,6 +756,25 @@ TEST(DualIsoPhaseLaw, Red16AFrameDrawnWithAContradictedLawIsNotServedAgain)
     ASSERT_NE(key, key16());
 }
 
+// Without a frame drawn with the law, a contradiction concerns no picture: a clip without dim frames keeps its caches.
+TEST(DualIsoPhaseLaw, AContradictionWithoutADimFrameRetiresNoCachedFrame)
+{
+    Clip clip;
+    clip.learnMoving();
+    const uint64_t key = mlvProcessedFrameSignatureWithScale(clip.video, 5, 1);
+    for (int again = 0; again < 3; ++again)
+    {
+        ASSERT_EQ(3, clip.run(17, 3, Light::Decided));
+        ASSERT_EQ(key, mlvProcessedFrameSignatureWithScale(clip.video, 5, 1));
+        clip.learnMoving();
+    }
+    (void)clip.runMoving(16, Light::Undecided);
+    ASSERT_EQ(row(16, movingPattern(16)), row(16, resolvedPattern()));
+    ASSERT_EQ(key, mlvProcessedFrameSignatureWithScale(clip.video, 5, 1));
+    ASSERT_EQ(3, clip.run(17, 3, Light::Decided));
+    ASSERT_NE(key, mlvProcessedFrameSignatureWithScale(clip.video, 5, 1));
+}
+
 // A seeded pattern is newer than the full-resolution votes. One reduced vote tells the full law nothing about it.
 TEST(DualIsoPhaseLaw, Red17AReducedVoteDoesNotReviveTheFullLawOverASeededPattern)
 {
