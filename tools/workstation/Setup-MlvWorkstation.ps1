@@ -43,7 +43,8 @@ param(
     [string]$GitName = 'Layi',
     [string]$GitEmail = 'kidfob@gmail.com',
     [string]$QtVersion = '6.10.2',
-    [string]$CodexPinVersion = '0.168.0',
+    # A version as codex reports one: '' is equal to the '' read from a codex.cmd that is not there, and read as installed.
+    [ValidatePattern('\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?\z', Options = 'None')][string]$CodexPinVersion = '0.168.0',
     # Capped at 16 TB (the Windows per-file limit): the MB value (GB * 1024) must fit the uint32 the pagefile setting takes, or the step would
     # fail AFTER it had turned automatic pagefile management off (adversary A10).
     # 0 = leave as is; otherwise 8..16384. The initial size is 8192 MB, so a maximum below 8 GB is an invalid initial/maximum pair that would be rejected AFTER
@@ -785,8 +786,9 @@ function Get-CodexCmdVersion {
             try {
                 if (-not ($read = $err.Wait([Math]::Min(1000, (& $leftMs))))) { '[its error text was not read in time]' }
                 elseif ($t = & $start $err.Result) { $t }
+                elseif ($NoStderr -and $err.Result -notmatch '[^ \t\r\n]') { '' }   # JSON's white space is no error text, at any length
                 elseif ($err.Result.Length -gt 4096) { '[its error text starts with 4096 blank characters]' }
-                elseif ($NoStderr -and $err.Result -match '[^ \t\r\n]') { '[its error text is blank, but not empty]' } else { '' }
+                elseif ($NoStderr) { '[its error text is blank, but not empty]' } else { '' }
             } catch { "[its error text could not be read: $($_.Exception.GetBaseException().Message)]" } }
         $saw = if ($ended) { "(exit code $($child.ExitCode)) $(("$said $(& $start $text)".Trim() -replace '\s+', ' ') -replace '(?<=\A.{300}).+')".Trim() } else { '' }
         $lines = if ($named -and $read) { $err.Result } else { '' }; $cut = $lines.Length -gt 65536
