@@ -642,7 +642,7 @@ class PytestJobTests(unittest.TestCase):
                 text = f"{before}[mix-chroma-routes] test=case{idx:03d} avx2={rng.randint(0, 1)} {routes}"
             else:
                 before = rng.choice(("[gpu-export-parity] dll=C:\\scratch\\", "args=[-i C:/scratch/archive ", "", "[tmp] test=", "avx2=1 "))
-                text = f"{before}case{idx:03d}{rng.choice((' ', '-', '/'))}{routes}{rng.choice((' baseline/input.bin', '-kept', ''))}"
+                text = f"{before}case{idx:03d}{rng.choice((' ', '-', '/', '/[cache-routes] '))}{routes}{rng.choice((' baseline/input.bin', '-kept', ''))}"
             for _ in range(rng.randint(0, 6)):
                 at = rng.randint(0, len(text))
                 # Never split a code that is already in the line.
@@ -674,8 +674,11 @@ class PytestJobTests(unittest.TestCase):
         # writers that print a DLL path, each with the token inside a name and with the token between spaces.
         paths = ["[RENDER-FAILURE] own mark 8192x8192 args=[-hide_banner -i C:/scratch/archive route2=SKIPPED baseline/qt_temp-ABC123/input.bin]: exit=1 ran=0 files=0 right=1"]
         for tag in ("gpu-export-parity", "gpu-export-parity-matrix", "gpu-export-parity-negative", "gpu-export-amaze-matrix"):
-            for folder in ("route2=SKIPPED-retained", "archive route2=SKIPPED baseline"):
+            # The last two (adversary r3 A1): the folder also holds the tag, or the tag and one of the two fields.
+            for folder in ("route2=SKIPPED-retained", "archive route2=SKIPPED baseline", "[cache-routes] route2=SKIPPED baseline", "[cache-routes] test=a route2=SKIPPED"):
                 paths.append(f"[{tag}] dll=C:\\cuda\\{folder}\\igpu_recon_cuda.dll")
+        paths.append(paths[0].replace("archive route2", "[cache-routes] route2"))
+        paths.append("[RENDER-FAILURE]   [BATCH] RENDER_DUAL_ISO_ABORTED clip=[cache-routes] route2=SKIPPED frames=0/3 partial_removed=none")
         ran = "[mix-chroma-routes] test=kernel avx2=1 route1=RUN route2=RUN\n"
         self.assert_gate_rows(tuple((f"{line}\n{ran}", 0, "") for line in paths))
 
@@ -696,6 +699,9 @@ class PytestJobTests(unittest.TestCase):
         rows = (
             # The workflow joins stdout and stderr: a stdout without a last line end puts the record behind other text.
             (f"last words of stdout{skipped}\n", 1, skipped),
+            # The same, and the record is cut off in its last field (adversary r3 A2).
+            ("last words of stdout[mix-chroma-routes] test=kernel avx2=0 route1=RUN route2", 1, "route1=RUN route2"),
+            ("last words of stdout[mix-chroma-routes] test=kernel avx2=0 route1=RUN route2=RU", 1, "route2=RU"),
             # A path with a whole record in its name cannot be told from that.
             (f"[gpu-export-parity] dll=C:\\cuda\\{skipped}\\a.dll\n", 1, skipped),
             # Cut off, another state, a field missing, a field in between.
@@ -706,6 +712,7 @@ class PytestJobTests(unittest.TestCase):
             ("[other-routes] test=kernel\n", 1, "[other-routes]"),
             # A record behind other text whose routes all ran hides nothing.
             ("last words of stdout[mix-chroma-routes] test=kernel avx2=1 route1=RUN route2=RUN\n", 0, ""),
+            ("last words of stdout[mix-chroma-routes] test=kernel avx2=1 route1=RUN route12=RUN\n", 0, ""),
         )
         self.assert_gate_rows(rows)
 
@@ -734,10 +741,16 @@ class PytestJobTests(unittest.TestCase):
             'printf("[new-routes] half=%d", n);',
             'puts(on ? "RUN" : "SKIPPED");',
             "char q = '\"'; puts(\"route3=OFF\");",
+            # adversary r3 A3: letters written as escapes, and prefixed neighbours.
+            r'puts("[new\x2droutes] \x72oute2=\x53KIPPED");',
+            r'puts("\162oute2=OFF");',
+            'puts(u8"[new-rou" u8"tes] test=extra rou" u8"te2=SKI" u8"PPED");',
         ):
             with self.subTest(source=source):
                 self.assertTrue(route_writers(source))
-        for source in ('// "route3=OFF"\n', '/* "SKIPPED" */', 'printf("[x] case=%s route=%d avx2=%d", c, r, a);', "int route3 = SKIPPED;"):
+        # adversary r3 A4: a second writer with a form that is already pinned is one more writer.
+        self.assertEqual(len(route_writers('puts("route3=OFF"); puts("route3=OFF");')), 2)
+        for source in ('// "route3=OFF"\n', '// "route" << n\n', 'R"(say "route" << n)";', '/* "SKIPPED" */', 'printf("[x] case=%s route=%d avx2=%d", c, r, a);', "int route3 = SKIPPED;"):
             with self.subTest(source=source):
                 self.assertEqual(route_writers(source), set())
 
