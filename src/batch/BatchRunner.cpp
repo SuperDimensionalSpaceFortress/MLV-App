@@ -1319,15 +1319,12 @@ int BatchRunner::exportRenderedVideoFile(
             const double effW = static_cast<double>(rawWidthPx) * (stretchX > 0.0 ? stretchX : 1.0);
             const double effH = static_cast<double>(rawHeightPx) * (stretchY > 0.0 ? stretchY : 1.0);
             const double ratio = static_cast<double>(sy) / static_cast<double>(sx);
-            BatchLogger::err(QStringLiteral(
-                "[BATCH] RAWC_ASPECT_ANOMALY %1 raw=%2x%3 sampling=%4x%5 ratio=%6 stretch=%7x%8 eff=%9x%10\n")
-                .arg(baseName)
-                .arg(rawWidthPx).arg(rawHeightPx)
-                .arg(sx).arg(sy)
-                .arg(QString::number(ratio, 'f', 3))
-                .arg(QString::number(stretchX, 'f', 3))
-                .arg(QString::number(stretchY, 'f', 3))
-                .arg(qRound(effW)).arg(qRound(effH)));
+            BatchLogger::err(QStringLiteral("[BATCH] RAWC_ASPECT_ANOMALY %1 %2\n")
+                .arg(baseName,
+                     QString::asprintf(
+                         "raw=%dx%d sampling=%dx%d ratio=%.3f stretch=%.3fx%.3f eff=%dx%d",
+                         rawWidthPx, rawHeightPx, sx, sy, ratio, stretchX, stretchY,
+                         qRound(effW), qRound(effH))));
         }
     }
 
@@ -2810,15 +2807,12 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
             const double effW = static_cast<double>(rawWidthPx) * (stretchX > 0.0 ? stretchX : 1.0);
             const double effH = static_cast<double>(rawHeightPx) * (stretchY > 0.0 ? stretchY : 1.0);
             const double ratio = static_cast<double>(sy) / static_cast<double>(sx);
-            BatchLogger::err(QStringLiteral(
-                "[BATCH] RAWC_ASPECT_ANOMALY %1 raw=%2x%3 sampling=%4x%5 ratio=%6 stretch=%7x%8 eff=%9x%10\n")
-                .arg(baseName)
-                .arg(rawWidthPx).arg(rawHeightPx)
-                .arg(sx).arg(sy)
-                .arg(QString::number(ratio, 'f', 3))
-                .arg(QString::number(stretchX, 'f', 3))
-                .arg(QString::number(stretchY, 'f', 3))
-                .arg(qRound(effW)).arg(qRound(effH)));
+            BatchLogger::err(QStringLiteral("[BATCH] RAWC_ASPECT_ANOMALY %1 %2\n")
+                .arg(baseName,
+                     QString::asprintf(
+                         "raw=%dx%d sampling=%dx%d ratio=%.3f stretch=%.3fx%.3f eff=%dx%d",
+                         rawWidthPx, rawHeightPx, sx, sy, ratio, stretchX, stretchY,
+                         qRound(effW), qRound(effH))));
         }
     }
 
