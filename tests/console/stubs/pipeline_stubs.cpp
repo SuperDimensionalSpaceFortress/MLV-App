@@ -122,9 +122,6 @@ int llrpGetDarkFrameMode(mlvObject_t * video) { return video->llrawproc->dark_fr
 int llrpDarkFrameAppliedForCurrentThread(const mlvObject_t *) { return 0; }
 // The console stub does not reconstruct frames. Only the pipeline fixture can prove HQ was applied.
 int llrpGetLastDualIsoOutcome(void) { return LLRP_DUAL_ISO_OUTCOME_UNKNOWN; }
-// No frame is drawn here, so no row pattern law is ever withdrawn (frame_caching.c asks before it serves a cached frame).
-uint32_t llrpDualIsoPhaseWithdrawals(const llrawprocObject_t *) { return 0; }
-void llrpDualIsoPhaseNotePicture(const llrawprocObject_t *, uint32_t) {}
 void llrpSetDarkFrameMode(mlvObject_t * video, int value) { video->llrawproc->dark_frame = value; }
 int llrpGetDarkFrameExtStatus(mlvObject_t * video) { return video->llrawproc->dark_frame_filename ? 1 : 0; }
 int llrpGetDarkFrameIntStatus(mlvObject_t *) { return 0; }

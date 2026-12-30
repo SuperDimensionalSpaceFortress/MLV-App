@@ -70,7 +70,6 @@ enum
  * diso_phase_measured). All zero = nothing learned. */
 #define DUALISO_PHASE_VOTES 16
 #define DUALISO_PHASE_VOTES_TRUSTED 8
-#define DUALISO_PHASE_SHOWN_BY_LAW 16
 enum
 {
     DUALISO_PHASE_SOURCE_FULL = 0,
@@ -223,19 +222,13 @@ typedef struct
 
     /* DUALISO-DIM-STRETCH-FROZEN-ROW-PHASE-1, per frame. Caller in: the pattern the clip's
      * law predicts, used only where a cached pattern would be kept without a measurement,
-     * the camera frame number and the place of the frame in the clip's index. Resolver out:
-     * the pattern measured on this frame and used for it. A prediction is never written to
-     * the cached pattern (*iso_pattern), so no later run can take it for a measurement. Hint
-     * and answer: 0 = none, 1..4 = pattern index + 1; a hint of -1 = no law can apply to this
-     * frame. phase_shown is set for a frame that was not measured: bit 0..3 = the pattern
-     * index the law may name without a change of this picture, plus
-     * DUALISO_PHASE_SHOWN_BY_LAW when the hint gave the pattern it is drawn with. */
+     * and the camera frame number. Resolver out: the pattern measured on this frame and used
+     * for it. A prediction is never written to the cached pattern (*iso_pattern), so no later
+     * run can take it for a measurement. Hint and answer: 0 = none, 1..4 = pattern index + 1. */
     int phase_hint;
     int phase_answer;
-    int phase_shown;
     int phase_has_camera_frame;
     uint32_t phase_camera_frame;
-    uint64_t phase_frame_index;
 } dualiso_full20bit_scratch_t;
 
 typedef struct

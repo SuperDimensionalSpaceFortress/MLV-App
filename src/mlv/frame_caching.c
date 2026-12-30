@@ -21,7 +21,6 @@
 #include "../ca_correct/CA_correct_RT.h"
 #include "../debayer/wb_conversion.h"
 #include "pipeline_stage_capture.h"
-#include "llrawproc/llrawproc.h"
 
 #include "librtprocesswrapper.h"
 
@@ -487,42 +486,9 @@ static void mlv_cache_ensure_window_admitted(mlvObject_t * video,
     }
 }
 
-/* DUALISO-DIM-STRETCH-FROZEN-ROW-PHASE-1: the cached RGB frames carry no settings key. After a withdrawal
- * (llrpDualIsoPhaseWithdrawals) any of them may have the wrong row pattern, so all go; the new generation refuses the
- * frames in flight. */
-static void mlv_cache_drop_withdrawn_admitted(mlvObject_t * video)
-{
-    pthread_mutex_lock(&video->g_mutexFind);
-    const uint32_t withdrawals = llrpDualIsoPhaseWithdrawals(video->llrawproc);
-    if (withdrawals != video->cache_phase_withdrawals)
-    {
-        video->cache_phase_withdrawals = withdrawals;
-        video->cache_generation++;
-        video->cache_next = 0;
-        for (uint64_t i = 0; video->cached_frames && i < getMlvFrames(video); ++i)
-            video->cached_frames[i] = mlv_cache_reset_state(video, i);
-        video->current_cached_frame_active = 0;
-        video->cache_refill_owed = 1;
-    }
-    const int refill_owed = video->cache_refill_owed;
-    pthread_mutex_unlock(&video->g_mutexFind);
-    llrpDualIsoPhaseNotePicture(video->llrawproc, withdrawals);
-
-    /* Workers leave when their window is full; a running cache starts filling again. A counted worker may be on its way
-     * out and see nothing of the drop, and a new one may fail to start, so the refill stays owed until a worker has
-     * found the window full (find_mlv_frame_to_cache). */
-    if (refill_owed && isMlvActive(video) && getMlvRawCacheLimitFrames(video) != 0
-        && !mlvCacheShouldStop(video) && !mlvCacheWorkerCount(video))
-    {
-        for (int i = 0; i < video->cpu_cores; ++i)
-            add_mlv_cache_thread(video);
-    }
-}
-
 void mlv_cache_ensure_window(mlvObject_t * video, uint64_t frameIndex)
 {
     if (!video || !mlv_cache_lifecycle_enter(video)) return;
-    mlv_cache_drop_withdrawn_admitted(video);
     mlv_cache_ensure_window_admitted(video, frameIndex);
     mlv_cache_lifecycle_leave(video);
 }
@@ -955,7 +921,6 @@ int find_mlv_frame_to_cache(mlvObject_t * video, uint64_t * index) /* Outputs to
             return 1;
         }
     }
-    video->cache_refill_owed = 0;
     pthread_mutex_unlock( &video->g_mutexFind );
     return 0;
 }
@@ -1198,7 +1163,6 @@ static void run_mlv_cache_thread(mlvObject_t * video, int counter_already_claime
             continue;
         }
         cache_generation = video->cache_generation;
-        const uint32_t phase_withdrawals = llrpDualIsoPhaseWithdrawals(video->llrawproc);
         video->cached_frames[cache_frame] = MLV_FRAME_BEING_CACHED;
         pthread_mutex_unlock( &video->g_mutexFind );
 
@@ -1241,10 +1205,7 @@ static void run_mlv_cache_thread(mlvObject_t * video, int counter_already_claime
 
         pthread_mutex_lock( &video->g_mutexFind );
         const int stale_generation = cache_generation != video->cache_generation;
-        /* A withdrawal since the start raises the generation only at the next read, and a reader may wait for this very
-         * frame: it is not published, the finder picks it again. */
         if (!stale_generation
-            && phase_withdrawals == llrpDualIsoPhaseWithdrawals(video->llrawproc)
             && mlv_frame_in_cache_window(video, cache_frame)
             && video->cached_frames[cache_frame] == MLV_FRAME_BEING_CACHED)
         {

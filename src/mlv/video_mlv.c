@@ -998,9 +998,6 @@ static uint64_t mlv_hash_llrawproc_state(uint64_t hash, const llrawprocObject_t 
     }
 
     hash = mlv_hash_llrawproc_settings_scalars(hash, llrawproc);
-    /* 0 until a row pattern law is contradicted, and then not hashed: the value stays what it always was. */
-    const uint32_t phase_key = llrpDualIsoPhaseCacheKey(llrawproc);
-    if (phase_key) hash = mlv_hash_bytes(hash, &phase_key, sizeof(phase_key));
     /* Phase 2C: diso_pattern, diso_ev_correction, diso_black_delta and the
      * dng_* fields are auto-published per frame by Dual ISO recon (see
      * src/mlv/llrawproc/llrawproc.c:llrawproc_publish_worker_results) and
@@ -1069,9 +1066,6 @@ uint64_t getMlvLlrawprocSettingsFingerprint(mlvObject_t * video)
     hash = mlv_hash_bytes(hash, &llrawproc->focus_pixel_map.count, sizeof(llrawproc->focus_pixel_map.count));
     hash = mlv_hash_bytes(hash, &llrawproc->bad_pixel_map_version, sizeof(llrawproc->bad_pixel_map_version));
     hash = mlv_hash_bytes(hash, &llrawproc->bad_pixel_map.count, sizeof(llrawproc->bad_pixel_map.count));
-    /* A slot decoded with a row pattern law that was contradicted since is refused. */
-    const uint32_t phase_withdrawals = llrpDualIsoPhaseWithdrawals(llrawproc);
-    if (phase_withdrawals) hash = mlv_hash_bytes(hash, &phase_withdrawals, sizeof(phase_withdrawals));
     pthread_mutex_unlock(&video->llrawproc_mutex);
     return hash;
 }
@@ -8052,13 +8046,6 @@ static int mlv_render_scaled_rgb16(mlvObject_t * video,
     return 1;
 }
 
-/* Called with g_mutexFind held. 0 = a row pattern law fell since mlv_cache_ensure_window looked, so a cached RGB frame may be
- * drawn with it. */
-static int mlv_cached_rgb_is_current_locked(mlvObject_t * video)
-{
-    return video->cache_phase_withdrawals == llrpDualIsoPhaseWithdrawals(video->llrawproc);
-}
-
 static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int *out_decoded_fresh)
 {
     if (out_decoded_fresh) *out_decoded_fresh = 0;
@@ -8105,16 +8092,14 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
     pthread_mutex_lock(&video->g_mutexFind);
     int cache_window_active = mlv_frame_in_cache_window(video, frameIndex);
     cache_state = video->cached_frames[frameIndex];
-    const int cache_current = mlv_cached_rgb_is_current_locked(video);
-    if (cache_current
-        && cache_state == MLV_FRAME_NOT_CACHED
+    if (cache_state == MLV_FRAME_NOT_CACHED
         && video->current_cached_frame_active
         && video->current_cached_frame == frameIndex)
     {
         memcpy(outputFrame, video->rgb_raw_current_frame, frame_size);
         copied_from_cache = 1;
     }
-    else if (cache_current && cache_state == MLV_FRAME_IS_CACHED && cache_window_active)
+    else if (cache_state == MLV_FRAME_IS_CACHED && cache_window_active)
     {
         memcpy(outputFrame,
                video->rgb_raw_frames[mlv_cache_slot_for_frame(video, frameIndex)],
@@ -8142,10 +8127,9 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
         {
             if (mlvFrameIsKnownBad(video, frameIndex)) break;
             pthread_mutex_lock(&video->g_mutexFind);
-            const int still_current = mlv_cached_rgb_is_current_locked(video);
             cache_window_active = mlv_frame_in_cache_window(video, frameIndex);
             cache_state = video->cached_frames[frameIndex];
-            if (still_current && cache_state == MLV_FRAME_IS_CACHED && cache_window_active)
+            if (cache_state == MLV_FRAME_IS_CACHED && cache_window_active)
             {
                 memcpy(outputFrame,
                        video->rgb_raw_frames[mlv_cache_slot_for_frame(video, frameIndex)],
@@ -8154,7 +8138,6 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
             }
             pthread_mutex_unlock(&video->g_mutexFind);
             if (copied_from_cache) return 1;
-            if (!still_current) break; /* withdrawn while this reader waited: it draws the frame itself */
             usleep(100);
         }
     }
@@ -8176,7 +8159,6 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
 
     /* The debayered-frame total contains this call's own decode and llrawproc, as every sibling route's does
      * (RenderFrameThread subtracts the raw and llrawproc records to get debayer_exclusive_ms). */
-    const uint32_t phase_withdrawals = llrpDualIsoPhaseWithdrawals(video->llrawproc);
     const double debayer_start = mlv_stage_timing_now();
     const int decoded = get_mlv_raw_frame_debayered_with_status(
         video, frameIndex, raw_frame, current_frame, doesMlvAlwaysUseAmaze(video));
@@ -8192,8 +8174,7 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
     }
     pthread_mutex_lock(&video->g_mutexFind);
     memcpy(outputFrame, video->rgb_raw_current_frame, frame_size);
-    /* Not kept when a row pattern law was contradicted during the render: this frame may be drawn with it. */
-    video->current_cached_frame_active = phase_withdrawals == llrpDualIsoPhaseWithdrawals(video->llrawproc);
+    video->current_cached_frame_active = 1;
     video->current_cached_frame = frameIndex;
     pthread_mutex_unlock(&video->g_mutexFind);
     return 1;
@@ -9253,7 +9234,6 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
     if (video)
     {
         video->playback_scale_factor_active = normalizedScale;
-        llrpDualIsoPhaseNotePicture(video->llrawproc, llrpDualIsoPhaseWithdrawals(video->llrawproc)); /* made below */
     }
 
     /* Phase 4B: width/height are the OUTPUT (scaled) dimensions for the
@@ -9725,7 +9705,6 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
     if (video)
     {
         video->playback_scale_factor_active = normalizedScale;
-        llrpDualIsoPhaseNotePicture(video->llrawproc, llrpDualIsoPhaseWithdrawals(video->llrawproc)); /* made below */
     }
     processingSetPlaybackPreviewScaleFactor(normalizedScale);
 

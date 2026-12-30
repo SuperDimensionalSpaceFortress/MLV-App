@@ -343,15 +343,12 @@ struct Debayered16ReconDoneStamp
     bool hqDualIso = false;
 };
 
-/*! How a slot's recon was made. The decode stage sets the first three fields, the
+/*! How a slot's recon was made. The decode stage sets the first two fields, the
  *  recon-done signal the stamp; a slot nobody stamped is refused (fail closed). */
 struct Debayered16ReconProvenance
 {
     bool acquisitionSucceeded = false;
     uint64_t settingsAtDecode = 0;
-    /*! llrpDualIsoPhaseWithdrawals before the recon. The render notes it, so a frame drawn
-     *  with a row pattern law that was contradicted meanwhile is not cached as a good one. */
-    uint32_t phaseWithdrawals = 0;
     Debayered16ReconDoneStamp done;
 };
 
