@@ -64,9 +64,13 @@ TEST(WrongTestSelection, AnExpectedNumberIsAWholeNumberAboveZero)
 // A missing filter makes the next option the filter; as a list with exclusions it would select every test.
 TEST(WrongTestSelection, AnOptionIsNoFilter)
 {
+    const char * const argv[] = { "program", "--gtest_filter", "--expect-selected", "--gtest_filter=*" };
+    minitest::SelectionOptions selection;
+    for (int index = 1; index < 4; ++index) ASSERT_TRUE(minitest::take_selection_option(4, argv, &index, &selection));
+    ASSERT_EQ(std::string("*"), selection.filter());
     std::ostringstream said; // not the real stderr: the line must not stand in the log of a green suite
     std::streambuf * const real = std::cerr.rdbuf(said.rdbuf());
-    const int exit_code = minitest::check_selection("--expect-selected", {});
+    const int exit_code = minitest::check_selection(selection);
     std::cerr.rdbuf(real);
     ASSERT_EQ(minitest::kSelectedNoTestExitCode, exit_code);
     ASSERT_EQ(std::string("[ERROR] filter selected no test: --expect-selected\n"), said.str());

@@ -135,7 +135,7 @@ inline ParsedTestFilter parse_test_filter(const std::string & value)
         : value.substr(negative_separator + 1);
 
     filter.include = split_filter_patterns(include_part);
-    if (filter.include.empty()) {
+    if (filter.include.empty() && negative_separator != std::string::npos) {
         filter.include.push_back("*");
     }
     filter.exclude = split_filter_patterns(exclude_part);
@@ -196,16 +196,18 @@ inline void keep_in_registry(const ParsedTestFilter & filter)
     registry() = selected;
 }
 
-inline bool apply_complex_filter_to_registry(const std::string & value)
+// A list or an exclusion shrinks the registry; a single name or prefix does not, so that tests= stays the size of the program.
+inline void apply_filter(const std::string & value)
 {
-    const ParsedTestFilter filter = parse_test_filter(value);
-    const bool needs_registry_filter =
-        !filter.exclude.empty() || filter.include.size() > 1;
-    if (!needs_registry_filter) {
-        return false;
+    if (value.empty()) {
+        return;
     }
-    keep_in_registry(filter);
-    return true;
+    const ParsedTestFilter filter = parse_test_filter(value);
+    if (filter.exclude.empty() && filter.include.size() == 1) {
+        set_filter(filter.include.front());
+    } else {
+        keep_in_registry(filter);
+    }
 }
 
 // Whether the filter set with set_filter() selects this test; without one every test is selected.
@@ -231,26 +233,64 @@ inline int parse_expected_selected(const std::string & value)
 const int kSelectedNoTestExitCode = 7;
 const int kExpectSelectedExitCode = 8;
 
-// Call after the filter is applied and before any test runs. filter: the --gtest_filter text; expected: every --expect-selected value.
-// Returns 0 when the run may start, else the exit code, with one line on stderr that says why.
-inline int check_selection(const std::string & filter, const std::vector<std::string> & expected)
+// The selection options of a command line: every value given, because a later one must not hide a wrong one.
+struct SelectionOptions {
+    std::vector<std::string> filters;
+    std::vector<std::string> expected;
+    // The last filter counts.
+    std::string filter() const { return filters.empty() ? std::string() : filters.back(); }
+};
+
+// Takes argv[*index], and the value after it, when it is a selection option. The value of an option that ends the command line is
+// the option itself, which check_selection refuses.
+inline bool take_selection_option(int argc, const char * const * argv, int * index, SelectionOptions * options)
 {
-    for (const std::string & value : expected) {
+    const auto take = [&](const std::string & name, std::vector<std::string> & values) {
+        const std::string argument = argv[*index];
+        if (argument == name) {
+            values.push_back(*index + 1 < argc ? argv[++*index] : name);
+            return true;
+        }
+        if (argument.compare(0, name.size() + 1, name + "=") == 0) {
+            values.push_back(argument.substr(name.size() + 1));
+            return true;
+        }
+        return false;
+    };
+    return take("--gtest_filter", options->filters) || take("--expect-selected", options->expected);
+}
+
+inline std::string in_one_line(std::string text)
+{
+    std::replace(text.begin(), text.end(), '\r', ' ');
+    std::replace(text.begin(), text.end(), '\n', ' ');
+    return text;
+}
+
+// Call after the filter is applied and before any test runs. Returns 0 when the run may start, else the exit code, with one line on
+// stderr that says why.
+inline int check_selection(const SelectionOptions & options)
+{
+    for (const std::string & value : options.expected) {
         if (parse_expected_selected(value) == 0) {
-            std::cerr << "[ERROR] --expect-selected needs a whole number above 0, not: " << value << "\n";
+            std::cerr << "[ERROR] --expect-selected needs a whole number above 0, not: " << in_one_line(value) << "\n";
             return kExpectSelectedExitCode;
         }
     }
+    const std::string filter = options.filter();
     const int selected = selected_count();
     // A filter that starts with -- is the next option, taken as the filter because the filter is missing. It would select every test.
-    if (!filter.empty() && (selected == 0 || filter.compare(0, 2, "--") == 0)) {
-        std::cerr << "[ERROR] filter selected no test: " << filter << "\n";
+    const auto option = std::find_if(options.filters.begin(), options.filters.end(),
+                                     [](const std::string & value) { return value.compare(0, 2, "--") == 0; });
+    if (option != options.filters.end() || (selected == 0 && !filter.empty())) {
+        std::cerr << "[ERROR] filter selected no test: "
+                  << in_one_line(option != options.filters.end() ? *option : filter) << "\n";
         return kSelectedNoTestExitCode;
     }
-    for (const std::string & value : expected) {
+    for (const std::string & value : options.expected) {
         if (parse_expected_selected(value) != selected) {
             std::cerr << "[ERROR] --expect-selected " << value << ", but " << selected << " selected "
-                      << (filter.empty() ? "without a filter" : "by the filter: " + filter) << "\n";
+                      << (filter.empty() ? "without a filter" : "by the filter: " + in_one_line(filter)) << "\n";
             return kExpectSelectedExitCode;
         }
     }
