@@ -746,7 +746,6 @@ private:
         const auto sinceLaunch = [launchAt] { return msBetween(launchAt, Clock::now()); };
         bool stopped = false;
         if (!jobObject.start(child, cancelled, stopped)) return stopped ? Outcome() : fallback(QStringLiteral("launch_failed"));
-        const qint64 launchedMs = sinceLaunch();
         const qint64 pid = child.processId();
 
         if (child.write(packet) != packet.size()) return fallback(QStringLiteral("request_not_sent"));
@@ -771,7 +770,7 @@ private:
         if (cancelled()) return {};
         Sampler::ChildTimes times;
         const qint64 beforeLaunch = msBetween(calledAt, launchAt);
-        times.launchMs = beforeLaunch + launchedMs;
+        times.launchMs = beforeLaunch + msBetween(launchAt, jobObject.startedAt);
         if (frames.records())
         {
             times.firstSampleMs = beforeLaunch + silence.firstSeenMs();
@@ -849,6 +848,7 @@ private:
     struct JobObject
     {
         HANDLE handle = nullptr;
+        Clock::time_point startedAt;   // for the log: when the start of the child had returned. The limits have their own clock.
 
         JobObject() = default;
         JobObject(const JobObject &) = delete;
@@ -903,7 +903,8 @@ private:
 
         /* Asked directly before the launch: when the caller has cancelled, or its deadline has passed, nothing is started. The launch
          * takes time of its own, so it is asked again directly after it. Then the child is there, and the caller has to end it and
-         * may use nothing of it. Both set stopped, also when that late launch failed. */
+         * may use nothing of it. Both set stopped, also when that late launch failed. startedAt is read between the launch and that
+         * question: how long the caller takes to answer is not the launch. */
         bool start(QProcess &child, const std::function<bool()> &cancelled, bool &stopped)
         {
             handle = CreateJobObjectW(nullptr, nullptr);
@@ -934,6 +935,7 @@ private:
                 if (!stopped)
                 {
                     child.start();
+                    startedAt = Clock::now();
                     stopped = cancelled();
                 }
                 child.setCreateProcessArgumentsModifier({});

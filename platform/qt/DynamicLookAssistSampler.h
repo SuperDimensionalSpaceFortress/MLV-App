@@ -310,7 +310,7 @@ public:
     // is. -1: not known, which never fails the sampling.
     struct ChildTimes
     {
-        qint64 launchMs = -1;        // the child process had started
+        qint64 launchMs = -1;        // the start of the child process had returned
         qint64 firstSampleMs = -1;   // the player read the first progress record, and
         qint64 lastSampleMs = -1;    // the last one (it looks every 20 ms). These two do not tell the gaps between the others.
         qint64 samples = -1;         // progress records: one for each scheduled frame, not one for the render of the anchor

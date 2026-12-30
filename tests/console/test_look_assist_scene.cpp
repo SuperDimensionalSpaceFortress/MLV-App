@@ -8615,7 +8615,7 @@ TEST(LookAssistScene, EachPreparationStepAsksForItsTimeDirectlyBeforeItStarts)
     ASSERT_EQ( 1, process.count( QStringLiteral(
         "if (cancelled()) return {}; if (!TempFolder::createUnique(tempPath, settingsPath, settingsId, &settingsHandle))") ) );
     ASSERT_EQ( 1, process.count( QStringLiteral(
-        "stopped = cancelled(); if (!stopped) { child.start(); stopped = cancelled(); } child.setCreateProcess") ) );
+        "stopped = cancelled(); if (!stopped) { child.start(); startedAt = Clock::now(); stopped = cancelled(); } child.setCreateProcess") ) );
     // A3 of the same review, here because it reads the same file: one progress record for each frame of the schedule, no fewer.
     ASSERT_EQ( 1, process.count( QStringLiteral(
         "if (frames.records() != sampleFrames.size() || !Sampler::validMeasurementCounts(job, measurement.workersStarted,") ) );

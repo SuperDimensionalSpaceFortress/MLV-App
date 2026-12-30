@@ -706,6 +706,21 @@ QByteArray slowToReply(const QString &path)
     return Source::fingerprint(path);
 }
 
+// The child has read the whole request by now. It says so, and samples once the player waits for its end and reads nothing until then.
+const QString requestIsHere = QStringLiteral(".request");
+const QString playerWaits = QStringLiteral(".waits");
+QByteArray fingerprintOnceThePlayerWaits(const QString &path)
+{
+    static bool told = false;
+    const QString log = QString::fromLocal8Bit(qgetenv(childLogName));
+    if (!told)
+    {
+        told = writeFile(log + requestIsHere, "");
+        for (int look = 0; look < 3000 && !QFile::exists(log + playerWaits); ++look) Sleep(10);
+    }
+    return Source::fingerprint(path);
+}
+
 quint64 startTimeOf(HANDLE process)
 {
     FILETIME start, end, kernel, user;
@@ -2165,6 +2180,7 @@ TEST(LookAssistSamplerProcess, WhatThePlayerDoesWithARecordIsNotTheTimeOfTheNext
     ASSERT_TRUE(dir.isValid());
     const QString log = dir.filePath(QStringLiteral("children.txt"));
     const ScopedEnv logName(childLogName, log.toLocal8Bit());
+    const ScopedEnv childMode(childModeName, "handshake");
     int counted = 0;
     bool ended = false;
     qint64 told = -1;
@@ -2172,12 +2188,14 @@ TEST(LookAssistSamplerProcess, WhatThePlayerDoesWithARecordIsNotTheTimeOfTheNext
     clock.start();   // before the call, so no time of the call is later than this clock says
     const auto outcome = outcomeOf(child, clipJob(path, 2, 1),
                                    [&] {
-                                       if (ended) return false;
+                                       // Before the child has the whole request, a wait for its end would wait for nothing.
+                                       if (ended || !QFile::exists(log + requestIsHere)) return false;
                                        QFile file(log);
                                        bool gone = false;
                                        const HANDLE process = file.open(QIODevice::ReadOnly)
                                            ? ChildId::fromLine(file.readAll()).open(SYNCHRONIZE, &gone) : nullptr;
                                        if (!process) return false;
+                                       writeFile(log + playerWaits, "");
                                        ended = WaitForSingleObject(process, 60000) == WAIT_OBJECT_0;
                                        CloseHandle(process);
                                        return false;
@@ -2336,7 +2354,7 @@ TEST(LookAssistSamplerProcess, TheWaitForTheChildAllocatesNothingForTheLog)
         onASamplerThread([&] {
             try
             {
-                // The sixth query is the first one of the wait: the five before it precede the launch.
+                // The sixth query is the first one after the launch: the five before it precede it.
                 outcome = child(job,
                                 [&] {
                                     ++looks;
@@ -2982,6 +3000,42 @@ TEST(LookAssistSamplerProcess, AChildThatStartsTooLateIsNotTaken)
     }
 }
 
+// The launch itself takes two seconds here, inside QProcess::start(), and so does the answer to the question after it. The time that the
+// log takes for the end of the launch has the first two whole and nothing of the others.
+TEST(LookAssistSamplerProcess, ASlowStartOfAChildCountsWhole)
+{
+    using Clock = std::chrono::steady_clock;
+    const auto ms = [](Clock::duration time) { return std::chrono::duration_cast<std::chrono::milliseconds>(time).count(); };
+    LookAssistTempFolderTestAccess::JobObject job;
+    QProcess child;
+    child.setProgram(QStringLiteral("cmd.exe"));
+    child.setArguments({QStringLiteral("/c"), QStringLiteral("pause")});   // until its input is closed or it is ended
+    bool stopped = false;
+    int asked = 0;
+    Clock::time_point holdFrom, holdTo, askedAt;
+    QObject::connect(&child, &QProcess::stateChanged, [&](QProcess::ProcessState state) {
+        if (state != QProcess::Starting) return;
+        holdFrom = Clock::now();
+        QThread::msleep(2000);
+        holdTo = Clock::now();
+    });
+    const bool taken = job.start(child, [&] {
+        if (++asked == 2)
+        {
+            askedAt = Clock::now();
+            QThread::msleep(2000);
+        }
+        return false;
+    }, stopped);
+    job.close();
+    child.waitForFinished(30000);
+    ASSERT_TRUE(taken && !stopped);
+    ASSERT_EQ(2, asked);
+    ASSERT_TRUE(ms(holdTo - holdFrom) >= 1900);
+    ASSERT_TRUE(job.startedAt >= holdTo);
+    ASSERT_TRUE(job.startedAt <= askedAt);
+}
+
 TEST(LookAssistSamplerProcess, APixelMapJunctionOrReparseCwdFailsClosedWithoutTraversing)
 {
     const QString path = tinyClip();
@@ -3095,6 +3149,7 @@ int lookAssistSamplerTestChild(int argc, char **argv)
         : mode == "nomap" ? fingerprintWithNoMapInReach
         : mode == "noisy" ? noisyFingerprint
         : mode == "slow reply" ? slowToReply
+        : mode == "handshake" ? fingerprintOnceThePlayerWaits
         : mode == "no dialogs" ? fingerprintWithNoDialogs
         : mode == "fault" ? faultsWhileSampling
         : mode == "abort" ? abortsWhileSampling
