@@ -88,22 +88,25 @@ def _env_without_avx2_kill_switches() -> dict[str, str]:
 # tools/testing/check-expected-failures.ps1 reads exactly this record. A new writer, or a changed form, fails
 # test_every_writer_of_a_route_record_is_pinned: teach the gate the form first, then add the row here.
 ROUTE_WRITER_FILE = "tests/pipeline/test_dual_iso_pipeline.cpp"
-ROUTE_WRITERS = {
-    (ROUTE_WRITER_FILE, r"[mix-chroma-routes] test=%s avx2=%d route1=RUN route2=%s\n"),
+ROUTE_WRITERS = [
     (ROUTE_WRITER_FILE, "SKIPPED"),
-}
+    (ROUTE_WRITER_FILE, r"[mix-chroma-routes] test=%s avx2=%d route1=RUN route2=%s\n"),
+]
 C_TOKENS = re.compile(
-    r"""//[^\n]*|/\*.*?\*/|R"(?P<mark>[^()\\\s]*)\((?P<raw>.*?)\)(?P=mark)"|"(?P<text>(?:\\.|[^"\\\n])*)"|'(?:\\[^\n]|[^'\\\n])[^'\n]{0,8}'""",
+    r"""//[^\n]*|/\*.*?\*/|(?:\b(?:u8|[uUL]))?R"(?P<mark>[^()\\\s]*)\((?P<raw>.*?)\)(?P=mark)"|(?:\b(?:u8|[uUL]))?"(?P<text>(?:\\.|[^"\\\n])*)"|'(?:\\[^\n]|[^'\\\n])[^'\n]{0,8}'""",
     re.S,
 )
 ROUTE_LITERAL = re.compile(r"(?i:\broute(?:\d+|%\w*)\s*(?:[=:]|$)|-routes\])|\bSKIPPED\b")
-# A state built from pieces: "route" << n, "route" + n.
-ROUTE_PIECE = re.compile(r'(?i)\broute"\s*(?:<<|\+)')
+# A state built from pieces: a text that ends with "route", then << n or + n.
+ROUTE_PIECE = re.compile(r"(?i)\broute$")
+JOINS_MORE = re.compile(r"\s*(?:<<|\+)")
+C_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]+)|([0-7]{1,3}))")
 
 
-def c_string_literals(source: str) -> list[str]:
-    """The string literals of a C or C++ source without comments, neighbours joined as the compiler joins them."""
-    found: list[str] = []
+def c_string_literals(source: str) -> list[tuple[str, int]]:
+    """The string literals of a C or C++ source without comments, neighbours joined as the compiler joins them, each
+    with the place where it ends. A letter written as \\x72 or \\162 is that letter; other escapes stay as written."""
+    found: list[tuple[str, int]] = []
     end = None
     for token in C_TOKENS.finditer(source):
         text = token["raw"] if token["raw"] is not None else token["text"]
@@ -111,17 +114,20 @@ def c_string_literals(source: str) -> list[str]:
         if text is None:
             end = token.end() if joined else None
             continue
-        if joined:
-            found[-1] += text
-        else:
-            found.append(text)
+        if token["raw"] is None:
+            text = C_ESCAPE.sub(lambda code: chr((int(code[1], 16) if code[1] else int(code[2], 8)) & 0xFF), text)
         end = token.end()
+        found.append((found.pop()[0] + text if joined else text, end))
     return found
 
 
-def route_writers(source: str) -> set[str]:
-    """Each literal of ``source`` that writes a route state."""
-    return {text for text in c_string_literals(source) if ROUTE_LITERAL.search(text)} | set(ROUTE_PIECE.findall(source))
+def route_writers(source: str) -> list[str]:
+    """Each literal of ``source`` that writes a route state, once for each place it stands in."""
+    return [
+        text
+        for text, end in c_string_literals(source)
+        if ROUTE_LITERAL.search(text) or (ROUTE_PIECE.search(text) and JOINS_MORE.match(source, end))
+    ]
 
 
 class RefusalTests(unittest.TestCase):
@@ -717,7 +723,7 @@ class PytestJobTests(unittest.TestCase):
         self.assert_gate_rows(rows)
 
     def test_every_writer_of_a_route_record_is_pinned(self) -> None:
-        found = set()
+        found = []
         for tree in ("tests", "src", "platform"):
             for folder, names, files in os.walk(ROOT / tree):
                 names[:] = [name for name in names if not name.startswith("build")]
@@ -725,8 +731,8 @@ class PytestJobTests(unittest.TestCase):
                     if name.lower().endswith((".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp", ".inc", ".inl", ".m", ".mm")):
                         path = Path(folder) / name
                         source = path.read_text(encoding="utf-8", errors="replace")
-                        found |= {(path.relative_to(ROOT).as_posix(), text) for text in route_writers(source)}
-        self.assertEqual(found, ROUTE_WRITERS, "a route record has a new writer or a new form: see ROUTE_WRITERS")
+                        found += [(path.relative_to(ROOT).as_posix(), text) for text in route_writers(source)]
+        self.assertEqual(sorted(found), ROUTE_WRITERS, "a route record has a new writer or a new form: see ROUTE_WRITERS")
 
     def test_the_writer_search_sees_other_forms_and_no_comment(self) -> None:
         for source in (
@@ -752,7 +758,7 @@ class PytestJobTests(unittest.TestCase):
         self.assertEqual(len(route_writers('puts("route3=OFF"); puts("route3=OFF");')), 2)
         for source in ('// "route3=OFF"\n', '// "route" << n\n', 'R"(say "route" << n)";', '/* "SKIPPED" */', 'printf("[x] case=%s route=%d avx2=%d", c, r, a);', "int route3 = SKIPPED;"):
             with self.subTest(source=source):
-                self.assertEqual(route_writers(source), set())
+                self.assertEqual(route_writers(source), [])
 
 
 if __name__ == "__main__":

@@ -1,8 +1,9 @@
 # Machine-checked TESTS gate: compares a pipeline-suite output (the raw text
 # captured from run-windows-test.ps1) against tests/pipeline/expected-failures.txt.
 # Exit 0 = observed failures are a subset of the manifest (newly-passing names
-# are listed for pruning). Exit 1 = NEW failure names (regression). Exit 2 =
-# usage/input error.
+# are listed for pruning). Exit 1 = NEW failure names (regression), or, on a
+# self-hosted runner only, an AVX2 capability skip, a skipped or unclear route,
+# or a set MLVAPP_DISABLE_AVX2_* switch. Exit 2 = usage/input error.
 param(
     [Parameter(Mandatory = $true)][string]$SuiteOutput,
     [string]$Manifest = ""
@@ -54,11 +55,11 @@ if ($new.Count -gt 0) {
 #   [<tag>] test=<name> avx2=<n> route<N>=RUN|SKIPPED ...
 # test_hosted_windows_skips.py pins every writer of it (ROUTE_WRITERS). A line that may be a skipped route
 # but is not a whole record also fails and is printed: one that begins with a [<tag>-routes] tag, or one that
-# holds a record's opening further along and then a route that did not RUN (the workflow joins stdout and
-# stderr, so a record can follow text that has no line end).
+# holds [<tag>] test= avx2= further along and then a route that did not RUN (the workflow joins stdout and
+# stderr, so a record can follow text that has no line end). A path whose name holds all of that reads the same.
 if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
     $routeRecord = '^\s*\[[\w.-]+\]\s+test=\S+\s+avx2=\d+(?:\s+route\d+=(?:RUN|SKIPPED))+\s*$'
-    $unclearRoute = '^\s*\[[\w.-]+-routes\]|(?:\[[\w.-]+-routes\]|\[[\w.-]+\]\s+test=.*\savx2=).*\broute\d+=(?!RUN(?:\s|$))'
+    $unclearRoute = '^\s*\[[\w.-]+-routes\]|\[[\w.-]+\]\s+test=\S+\s+avx2=\S*(?:\s+route\d+=RUN\b)*\s+route\d+(?!\d|=RUN\b)'
     $rawLines = Get-Content -LiteralPath $SuiteOutput
     $avxSkips = @()
     $routeSkips = @()
