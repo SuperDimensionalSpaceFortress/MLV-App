@@ -143,7 +143,6 @@ struct IconSession
     look_assist_lifecycle::GradedThumbnailClips graded;
     Pool *keeper = nullptr;   // where a result waits for the switch; the rows without one only ask what is painted
     QString defaultFlavor = QStringLiteral("classic");
-    bool safetyFallback = false;   // the landed grade is the baseline of a safety fallback
     bool pixmapFails = false;   // the memory for the picture of an icon is not there
     int delivered = 0, found = 0, painted = 0;
     std::function<void()> onDelivered;
@@ -162,7 +161,7 @@ struct IconSession
             if (reinterpret_cast<quintptr>(clip.get()) != result.clipPtrKey) continue;
             ++found;
             const bool iconOwed = graded.owed(result.clipPtrKey);
-            const bool standsIn = iconOwed && !safetyFallback
+            const bool standsIn = iconOwed && !clip->receipt.lookAssistGradePasted()
                 && look_assist_lifecycle::sameThumbnailLook(result.gradedReceipt, clip->receipt, defaultFlavor);
             if (!keepThumbnailResult(result.gradedReceipt, clip->receipt, standsIn))
             {
@@ -179,6 +178,7 @@ struct IconSession
             ++painted;
             clip->icon = result.analysisFrame;
             graded.painted(result.clipPtrKey);
+            if (keeper) keeper->forgetKept(result.clipPtrKey);
         }
         if (onDelivered) onDelivered();
     }
@@ -195,7 +195,8 @@ struct IconSession
     // What the smoke asks about a clip.
     bool counts(IconClip &clip) const
     {
-        return clip.receipt.lookAssistGradeLanded() || graded.counts(reinterpret_cast<quintptr>(&clip));
+        const quintptr key = reinterpret_cast<quintptr>(&clip);
+        return (clip.receipt.lookAssistGradeLanded() && !graded.owed(key)) || graded.counts(key);
     }
     // A grade lands on the open clip. One fallback path of the window lands without painting the icon.
     void land(IconClip &clip, bool paintsTheIcon)
@@ -297,6 +298,7 @@ void pasteLook(ReceiptSettings &target, ReceiptSettings &source, const export_re
     }
     target.setLookAssistGradeLanded(export_receipt::lookAssistGradeLandedAfterPaste(
         target.lookAssistGradeLanded(), source.lookAssistGradeLanded(), false, true, mask), false);
+    if (mask.touchesAnyLookAssistField()) target.setLookAssistGradePasted();
 }
 
 // The code of a source file from one text up to another: no line comments, every run of white space one blank.
@@ -796,17 +798,6 @@ TEST(ThumbnailStaleResult, IconOwedToALandedGradeComesFromTheNewJobOnly)
     ASSERT_EQ(0, next.session.painted);
     ASSERT_EQ(0, next.pool.keptCount());
 
-    // The landed grade is a safety fallback: the result does not show that look. It waits, and shows when the flag is gone.
-    Owed fallback;
-    fallback.session.safetyFallback = true;
-    fallback.session.deliver(iconResult(fallback.newer));
-    fallback.session.showKept();
-    ASSERT_EQ(int(PlainPreview), fallback.clip().icon);
-    ASSERT_EQ(1, fallback.pool.keptCount());
-    fallback.session.safetyFallback = false;
-    fallback.clearTheFlag();
-    ASSERT_EQ(2, fallback.clip().icon);
-
     // The clip has another flavor by now, with its flag copied onto it.
     Owed other;
     other.clip().receipt.setLookAssistFlavor(QStringLiteral("film"));
@@ -967,7 +958,7 @@ TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
         "if( !targetClip || !targetClip->getReceipt() || targetRow < 0 ) return; "
         "ReceiptSettings *targetReceipt = targetClip->getReceipt(); "
         "const bool iconOwed = m_preGradedThumbnailClips.owed( result.clipPtrKey ); "
-        "const bool standsIn = iconOwed && !m_lookAssistSafetyFallbackReceipts.contains( targetReceipt ) "
+        "const bool standsIn = iconOwed && !targetReceipt->lookAssistGradePasted() "
         "&& look_assist_lifecycle::sameThumbnailLook( result.gradedReceipt, *targetReceipt, m_defaultLookAssistFlavor ); "
         "if( !look_assist_lifecycle::keepThumbnailResult( result.gradedReceipt, *targetReceipt, standsIn ) ) "
         "{ m_preGradedThumbnailClips.dropped( result.clipPtrKey ); "
@@ -978,18 +969,17 @@ TEST(ThumbnailStaleResult, WindowDecidesBeforeItMarksOrPaintsTheClip)
         "if( pic.isNull() ) { m_sessionThumbnailLookAssistWorker.keepForSwitch( result ); return; } "
         "pic.setDevicePixelRatio( devicePixelRatio() ); "
         "m_pModel->setData( m_pModel->index( targetRow, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole ); "
-        "m_preGradedThumbnailClips.painted( result.clipPtrKey ); "));
+        "m_preGradedThumbnailClips.painted( result.clipPtrKey ); m_sessionThumbnailLookAssistWorker.forgetKept( result.clipPtrKey ); "));
     ASSERT_TRUE(paint >= 0);
     ASSERT_TRUE(decide >= 0);
     ASSERT_TRUE(decide < paint);
     ASSERT_EQ(4, code.count(QStringLiteral("m_preGradedThumbnailClips")));
     ASSERT_EQ(1, code.count(QStringLiteral("setData(")));
-    // Who gets a job, and what it starts from: a clip whose landed grade is owed its icon gets one from the baseline of that grade.
+    // Who gets a job: a clip whose landed grade is owed its icon gets one. What it starts from is quoted in the row above.
     ASSERT_TRUE(code.contains(QStringLiteral(
         "const bool standsInForLanded = clipReceipt->lookAssistGradeLanded(); if( !clipReceipt->lookAssistEnabled() "
         "|| ( standsInForLanded && !m_preGradedThumbnailClips.owed( reinterpret_cast<quintptr>( clip ) ) ) ) { return; }")));
-    ASSERT_TRUE(code.contains(QStringLiteral("job.initialReceipt = *clipReceipt; "
-        "if( standsInForLanded ) ReceiptApplier::restoreLookAssistBaseline( &job.initialReceipt );")));
+    ASSERT_TRUE(code.contains(QStringLiteral("job.initialReceipt = *clipReceipt; job.plainLook = ")));
 }
 
 // This row: that a failed or empty result leaves the callback first, the whole function that asks again, the three places that call
@@ -1037,7 +1027,8 @@ TEST(ThumbnailStaleResult, LandedGradeMarksTheIconAndTheSmokeAsksTheMarks)
         "targetReceipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue( targetReceipt, targetReceipt->lookAssistFlavor() ) ); "
         "enqueueSessionThumbnailLookAssist( activeClip ); } }")));
     ASSERT_TRUE(codeBetween(window, QStringLiteral("auto countSessionProgress = "), QStringLiteral("auto emitClipReportFromSnap")).contains(
-        QStringLiteral("if( l || m_preGradedThumbnailClips.counts( reinterpret_cast<quintptr>( ci ) ) ) ++graded;")));
+        QStringLiteral("const quintptr key = reinterpret_cast<quintptr>( ci ); "
+        "if( ( l && !m_preGradedThumbnailClips.owed( key ) ) || m_preGradedThumbnailClips.counts( key ) ) ++graded;")));
     ASSERT_TRUE(codeBetween(window, QStringLiteral("void MainWindow::setDefaultLookAssistFlavor("), QStringLiteral("look_assist.default_flavor.set")).contains(
         QStringLiteral("cancelAll( m_defaultLookAssistFlavor == previousDefault ); m_preGradedThumbnailClips.countAgain(); for( ")));
     ASSERT_TRUE(codeBetween(window, QStringLiteral("void MainWindow::setDefaultLookAssistFlavor("), QStringLiteral("auto setStore")).contains(
@@ -1089,7 +1080,9 @@ TEST(ThumbnailStaleResult, PasteCopiesTheFlagAndIsNoLanding)
     ASSERT_TRUE(copy.contains(QStringLiteral(
         "receiptTarget->setLookAssistGradeLanded( export_receipt::lookAssistGradeLandedAfterPaste( "
         "receiptTarget->lookAssistGradeLanded(), receiptSource->lookAssistGradeLanded(), "
-        "receiptTarget == receiptSource, paste, lookAssistPasteMask ), false );")));
+        "receiptTarget == receiptSource, paste, lookAssistPasteMask ), false ); "
+        "if( paste && lookAssistPasteMask.touchesAnyLookAssistField() && receiptTarget != receiptSource ) "
+        "{ m_lookAssistSafetyFallbackReceipts.remove( receiptTarget ); receiptTarget->setLookAssistGradePasted(); ")));
 }
 
 // This row: the first statements of the job, that `result.gradedReceipt = ` is there once, and that the flag's setter is not named.

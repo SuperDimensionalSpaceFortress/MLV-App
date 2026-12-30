@@ -26353,6 +26353,7 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
         if( paste && lookAssistPasteMask.touchesAnyLookAssistField() && receiptTarget != receiptSource )
         {
             m_lookAssistSafetyFallbackReceipts.remove( receiptTarget );
+            receiptTarget->setLookAssistGradePasted();
             m_lookAssistAnalysisCache.invalidateReceipt( receiptTarget );
         }
     }
@@ -26804,9 +26805,8 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                 }
                 if( !targetClip || !targetClip->getReceipt() || targetRow < 0 ) return;
                 ReceiptSettings *targetReceipt = targetClip->getReceipt();
-                // The baseline that a safety fallback shows is no look that a job makes.
                 const bool iconOwed = m_preGradedThumbnailClips.owed( result.clipPtrKey );
-                const bool standsIn = iconOwed && !m_lookAssistSafetyFallbackReceipts.contains( targetReceipt )
+                const bool standsIn = iconOwed && !targetReceipt->lookAssistGradePasted()
                     && look_assist_lifecycle::sameThumbnailLook( result.gradedReceipt, *targetReceipt, m_defaultLookAssistFlavor );
                 if( !look_assist_lifecycle::keepThumbnailResult( result.gradedReceipt, *targetReceipt, standsIn ) )
                 {
@@ -26832,6 +26832,7 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
                 pic.setDevicePixelRatio( devicePixelRatio() );
                 m_pModel->setData( m_pModel->index( targetRow, 0, QModelIndex() ), QIcon( pic ), Qt::DecorationRole );
                 m_preGradedThumbnailClips.painted( result.clipPtrKey );
+                m_sessionThumbnailLookAssistWorker.forgetKept( result.clipPtrKey );   // an older result must not come back over this one
                 if( ui->listViewSession && ui->listViewSession->viewport() ) ui->listViewSession->viewport()->update();
                 if( ui->tableViewSession && ui->tableViewSession->viewport() ) ui->tableViewSession->viewport()->update();
             } );
@@ -26842,8 +26843,10 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
     job.clipPath = clip->getPath();
     job.defaultFlavor = look_assist_lifecycle::normalizeDefaultLookAssistFlavor( m_defaultLookAssistFlavor );
     job.initialReceipt = *clipReceipt;
-    // The job makes the grade itself, so it starts from the baseline, as after a click on the switch.
-    if( standsInForLanded ) ReceiptApplier::restoreLookAssistBaseline( &job.initialReceipt );
+    // The job makes the grade itself, so it starts from the baseline, as after a click on the switch. A safety fallback is no grade: its
+    // icon shows the receipt as it is.
+    job.plainLook = standsInForLanded && m_lookAssistSafetyFallbackReceipts.contains( clipReceipt );
+    if( standsInForLanded && !job.plainLook ) ReceiptApplier::restoreLookAssistBaseline( &job.initialReceipt );
     job.rawPolicy = rawLevelsImportPolicy( false );
     m_sessionThumbnailLookAssistWorker.enqueue( std::move( job ) );
 }
@@ -34288,7 +34291,8 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                     if( !ci || !ci->getReceipt() ) continue;
                     const bool l = ci->getReceipt()->lookAssistGradeLanded();
                     if( l ) ++landed;
-                    if( l || m_preGradedThumbnailClips.counts( reinterpret_cast<quintptr>( ci ) ) )
+                    const quintptr key = reinterpret_cast<quintptr>( ci );
+                    if( ( l && !m_preGradedThumbnailClips.owed( key ) ) || m_preGradedThumbnailClips.counts( key ) )
                         ++graded;
                 }
                 if( outLanded ) *outLanded = landed;

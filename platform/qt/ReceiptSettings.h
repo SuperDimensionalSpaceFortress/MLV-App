@@ -211,7 +211,11 @@ public:
         m_lookAssistGradeLanded = landed;
         if( landed ) m_lookAssistRegradePending = false;
         if( landed && gradedHere ) ++m_lookThumbnailSerial;
+        if( gradedHere ) m_lookAssistGradePasted = false;
     }
+    // A paste wrote look settings over this receipt: an icon job that was queued for its landed grade does not show the pasted one.
+    void setLookAssistGradePasted( void ) {m_lookAssistGradePasted = true;}
+    bool lookAssistGradePasted( void ) const {return m_lookAssistGradePasted;}
     void setLookAssistRegradePending( bool on ){m_lookAssistRegradePending = on;}
     quint64 lookThumbnailSerial( void ) const {return m_lookThumbnailSerial;}
 
@@ -497,6 +501,7 @@ private:
     bool m_isExportSnapshot;
     bool m_lookAssistGradeLanded;
     bool m_lookAssistRegradePending = false;   // a click asked for a grade that has not landed; never saved
+    bool m_lookAssistGradePasted = false;      // never saved
     quint64 m_lookThumbnailSerial = 0;         // a copy carries it, so a job's receipt tells whether its icon is still wanted; never saved
 };
 
