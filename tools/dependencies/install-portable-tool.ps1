@@ -31,7 +31,7 @@ if ("$($pin.sha256)" -cnotmatch '^[0-9a-f]{64}\z') { throw "PORTABLE_TOOL_PIN: p
 # One address: curl gives each address of a list, or of a pattern like {a,b}, its own time, and takes a leading - for an option.
 if ($pin.url -isnot [string] -or $pin.url -cnotmatch '^[a-z]+://[^\s{}\[\]]+\z') { throw "PORTABLE_TOOL_PIN: portable-tools.json holds no single address for $Tool" }
 # One plain name: the tool then lies directly in the new folder, and no value leads to one of an earlier job.
-if ("$($pin.folder)" -cnotmatch '^[0-9A-Za-z_-]+\z') { throw "PORTABLE_TOOL_FOLDER: portable-tools.json names the folder '$($pin.folder)' for $Tool, not one plain name" }
+if ($pin.folder -isnot [string] -or $pin.folder -cnotmatch '^[0-9A-Za-z_-]+\z') { throw "PORTABLE_TOOL_FOLDER: portable-tools.json names the folder '$($pin.folder)' for $Tool, not one plain name" }
 if ($Tool -eq 'python') {
     $wanted = (Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\..\.python-version') -Raw).Trim()
     if ("$($pin.version)" -cne $wanted) { throw "PORTABLE_TOOL_PIN: .python-version names $wanted, portable-tools.json pins $($pin.version)" }
@@ -40,22 +40,25 @@ if ($Tool -eq 'python') {
 $folder = Join-Path $env:RUNNER_TEMP ("portable-$Tool-" + [guid]::NewGuid().ToString('N').Substring(0, 12))
 $null = New-Item -ItemType Directory -Path $folder
 $archive = Join-Path $folder 'archive'
-# Three attempts of at most 180 s with waits of 5 and 15 s are 560 s. When a wait ends late, no further wait or attempt
-# is given time past 590 s: that is less than a third of the shortest job that calls this script (30 minutes). curl does
-# not retry: it would wait as long as a Retry-After of the server says, and with --retry-max-time it gives up with exit
-# code 0. Get-Uptime does not jump; it counts whole seconds, so one second of the 590 stays unused.
+# Three attempts of at most 180 s with pauses of 5 and 15 s are 560 s. The limit is 590 s, less than a third of the
+# shortest job that calls this script (30 minutes). The clock is read before each short wait of a pause, before each
+# transfer and after it; a transfer that ends past the limit does not count, whatever curl says. What is left is one stop
+# of the process between a look at the clock and the next command: the next look refuses. curl does not retry: it would
+# wait as long as a Retry-After of the server says, and with --retry-max-time it gives up with exit code 0. Get-Uptime
+# does not jump; it counts whole seconds, so one second of the 590 stays unused.
 $start = Get-Uptime
 $failure = 'the time limit passed before the first attempt'
 function Get-SecondsLeft { 589 - [int]((Get-Uptime) - $start).TotalSeconds }
 foreach ($wait in 0, 5, 15) {
     if ((Get-SecondsLeft) -le $wait) { break }
-    Start-Sleep -Seconds $wait
+    for ($piece = 0; $piece -lt 4 * $wait -and (Get-SecondsLeft) -ge 1; $piece++) { Start-Sleep -Milliseconds 250 }
     $left = Get-SecondsLeft
     if ($left -lt 1) { break }
     # -q first: no curlrc of the account is read.
     & "$env:SystemRoot\System32\curl.exe" -q --fail --silent --show-error --location --proto '=https,file' --proto-redir '=https' `
         --connect-timeout 30 --max-time ([Math]::Min(180, $left)) --output $archive $pin.url
-    $failure = if ($LASTEXITCODE -ne 0) { "curl ended with code $LASTEXITCODE" }
+    $code = $LASTEXITCODE
+    $failure = if ((Get-SecondsLeft) -lt 1) { "the time limit passed before curl ended with code $code" } elseif ($code -ne 0) { "curl ended with code $code" }
     if (-not $failure) { break }
 }
 if ($failure) { throw "PORTABLE_TOOL_DOWNLOAD: $failure for $($pin.url)" }

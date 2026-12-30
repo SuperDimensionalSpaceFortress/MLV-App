@@ -1,3 +1,4 @@
+import concurrent.futures
 import hashlib
 import http.server
 import io
@@ -718,7 +719,7 @@ class PortableToolScriptTests(unittest.TestCase):
                 target.writestr("tools/Lib/site-packages/pip/__main__.py", "import pip\nprint('pip 0 from', pip.__path__[0])\n")
         return archive
 
-    def run_script(self, archive: Path, *, sha256: str | None = None, pin: str | None = None, wanted: str | None = None, url: object = ..., tool: str = "python", folder: str = "tools", **environ: str):
+    def run_script(self, archive: Path, *, sha256: str | None = None, pin: str | None = None, wanted: str | None = None, url: object = ..., tool: str = "python", folder: object = "tools", **environ: str):
         pinned = {"version": pin or self.VERSION, "url": archive.as_uri() if url is ... else url, "folder": folder,
                   "sha256": hashlib.sha256(archive.read_bytes()).hexdigest() if sha256 is None else sha256}
         (self.tools / "portable-tools.json").write_text(json.dumps({tool: pinned}), encoding="utf-8")
@@ -863,6 +864,8 @@ class PortableToolScriptTests(unittest.TestCase):
             ("mingw", fresh, str(older_gcc)),
             ("mingw", fresh, ".."),
             ("mingw", fresh, ""),
+            ("mingw", fresh, ["mingw64"]),
+            ("python", python, ["tools"]),
             ("python", python, "..\\portable-python-000000000000\\tools"),
             ("python", python, str(self.runner_temp / "portable-python-000000000000" / "tools")),
         ):
@@ -940,14 +943,30 @@ class PortableToolScriptTests(unittest.TestCase):
     def test_the_download_ends_inside_its_total_limit(self) -> None:
         """Every timing input of the download, on a clock that nobody waits for: curl, Start-Sleep and Get-Uptime are stand-ins."""
         durations = sorted({*range(0, 401, 40), 1, 179, 180, 181, 3600})
-        retry_after = (0, 60, 3600)
-        # How much longer than asked a wait lasts on a busy machine.
-        late = (0, 10, 45, 200, 403.5, 404.25, 582, 600)
-        # How long the machine stands still between the start of the limit and the first attempt; from 589 s on there is none.
-        pauses = (1, 408, 409, 410, 573, 574, 587, 588, 588.5, 589, 590, 3600)
+        # A row: seconds the process stands still after the first look at the clock (the start of the limit), seconds it
+        # stands still after ONE later look (each look of the run in its turn; 0 is no second stop), length of an attempt,
+        # attempts that fail, Retry-After of the server, and how much longer than asked each wait lasts.
+        busy = [(after, 0) for after in (60, 3600)] + [(0, late) for late in (0.01, 0.5, 10, 45, 200, 403.5, 404.25, 582, 600)]
+        begins = (1, 408, 409, 410, 573, 574, 583, 584, 587, 588, 588.5, 588.75, 589, 590, 3600)
+        rows = [(0, 0, duration, failures, 0, 0) for duration in durations for failures in range(4)]
+        rows += [(0, 0, duration, failures, *slow) for duration in (0, 40, 180, 3600) for failures in range(4) for slow in busy]
+        rows += [(begin, 0, duration, failures, 0, 0) for duration in (0, 1, 40, 180, 3600) for failures in range(4) for begin in begins]
+        rows += [
+            (begin, stop, duration, failures, 0, 0) for begin in (0, 573.75, 583.75, 588, 588.75) for stop in (0.25, 1.5, 6.5, 600)
+            for duration, failures in ((0, 3), (0.5, 0), (0.5, 1), (180, 3))
+        ]
+        # The two inputs of the review of 497dd4ae.
+        late_transfer, late_wait = (588.75, 1.5, 0.5, 0, 0, 0), (583.75, 6.5, 0, 3, 0, 0)
         driver = self.root / "sweep.ps1"
         driver.write_text(textwrap.dedent(r"""
-            param($Script, $Durations, $RetryAfter, $Late, $Pauses)
+            param($Script, $Rows, [int]$Part)
+            # Each wait and each transfer needs a look at the clock of its own, right before it, that saw time left.
+            function Use-Look([string]$What, [double]$Given, [double]$Least, [double]$Most) {
+                if ($null -eq $global:look) { $global:bad += "$What-without-a-look" }
+                elseif ($global:look -ge 589) { $global:bad += "$What-past-the-limit" }
+                elseif ($Given -lt $Least -or $Given -gt $Most) { $global:bad += "$What-of-$Given-s" }
+                $global:look = $null
+            }
             # One call of curl as its manual has it: --max-time cuts one attempt, and a wait between two attempts of
             # --retry is at least the Retry-After of the server.
             function Use-StandIn {
@@ -955,10 +974,11 @@ class PortableToolScriptTests(unittest.TestCase):
                 for ($i = 0; $i -lt $args.Count; $i++) {
                     switch -CaseSensitive ($args[$i]) { '--max-time' { $most = $args[$i + 1] } '--retry' { $retries = $args[$i + 1] } '--output' { $file = $args[$i + 1] } }
                 }
+                $right = [Math]::Min(180, 589 - $global:seen)
+                Use-Look 'transfer' $most $right $right
                 if ($most -le 0) { $most = [double]::PositiveInfinity }
                 for ($try = 0; $true; $try++) {
                     $global:clock += [Math]::Min($duration, $most)
-                    $global:planned = [Math]::Max($global:planned, $global:clock)
                     $global:calls++
                     if ($duration -le $most -and $global:calls -gt $failures) { [IO.File]::WriteAllText($file, 'x'); $global:LASTEXITCODE = 0; return }
                     if ($try -ge $retries) { $global:LASTEXITCODE = 22; return }
@@ -966,63 +986,84 @@ class PortableToolScriptTests(unittest.TestCase):
                 }
             }
             function Start-Sleep {
-                param([double]$Seconds)
-                if ($Seconds) { $global:planned = [Math]::Max($global:planned, $global:clock + $Seconds); $global:clock += $Seconds + $delay }
+                param([double]$Seconds, [double]$Milliseconds)
+                $asked = $Seconds + $Milliseconds / 1000
+                if ($asked) { Use-Look 'wait' $asked 0 0.25; $global:clock += $asked + $late }
             }
-            # Like the real one it counts whole seconds, so it can be almost one behind.
-            function Get-Uptime { [timespan]::FromSeconds([Math]::Floor(1000 + $global:clock)); $global:clock += $global:pause; $global:pause = 0 }
+            # Like the real one it counts whole seconds, so it can be almost one behind. The process can stand still after it.
+            function Get-Uptime {
+                $global:looks++
+                $global:look = $global:seen = [Math]::Floor($global:clock)
+                if ($global:looks -eq 1) { $global:clock += $begin }
+                if ($global:looks -eq $at) { $global:clock += $stop }
+                [timespan]::FromSeconds(1000 + $global:seen)
+            }
             Set-Alias -Name "$env:SystemRoot\System32\curl.exe" -Value Use-StandIn
-            function Test-Point {
-                $global:clock = 0; $global:calls = 0; $global:planned = 0; $global:pause = $still
+            function Test-Point([int]$at) {
+                $global:clock = 0; $global:calls = 0; $global:looks = 0; $global:bad = @()
                 # A program that ran before the script ended well.
                 $global:LASTEXITCODE = 0
                 try { & $Script -Tool mingw; $end = 'none' } catch { $end = "$_".Split(':')[0] }
-                "$duration $after $failures $delay $global:clock $global:planned $end $still"
+                $worked = $global:LASTEXITCODE -eq 0
+                # It goes on to the hash only after a look that saw the transfer end in time, and it gives up only when all
+                # three attempts failed or when the time for the next wait is not left.
+                if ($end -ceq 'PORTABLE_TOOL_HASH') {
+                    if (-not $worked -or -not $global:calls -or $null -eq $global:look -or $global:look -ge 589) { $global:bad += 'accepted-late' }
+                } elseif ($end -cne 'PORTABLE_TOOL_DOWNLOAD') { $global:bad += 'wrong-end' }
+                elseif ($worked -or $global:calls -lt 3) {
+                    if ($global:seen -lt 589 - $(if ($worked) { 0 } else { (0, 5, 15)[$global:calls] })) { $global:bad += 'gave-up-early' }
+                }
+                "$row $at $global:looks $global:clock $end $($global:bad | Select-Object -Unique)"
             }
-            foreach ($duration in [double[]]($Durations -split ',')) { foreach ($failures in 0..3) {
-                $still = 0
-                foreach ($after in [double[]]($RetryAfter -split ',')) { foreach ($delay in [double[]]($Late -split ',')) { Test-Point } }
-                $after = $delay = 0
-                foreach ($still in [double[]]($Pauses -split ',')) { Test-Point }
-            } }
+            $row = 0
+            foreach ($values in Get-Content -LiteralPath $Rows -Raw | ConvertFrom-Json) {
+                $begin, $stop, $duration, $failures, $after, $late = $values
+                if ($row % 4 -eq $Part) {
+                    Test-Point 0
+                    if ($stop) { foreach ($number in 1..$global:looks) { Test-Point $number } }
+                }
+                $row++
+            }
         """), encoding="utf-8")
+        (self.root / "rows.json").write_text(json.dumps(rows), encoding="utf-8")
         pin = {"version": "13.1.0", "url": "https://example.invalid/a", "folder": "mingw64", "sha256": "0" * 64}
         (self.tools / "portable-tools.json").write_text(json.dumps({"mingw": pin}), encoding="utf-8")
-        done = subprocess.run(
-            ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(driver), str(self.tools / "install-portable-tool.ps1"),
-             *(",".join(map(str, values)) for values in (durations, retry_after, late, pauses))],
-            env={**os.environ, "RUNNER_TEMP": str(self.runner_temp), "GITHUB_PATH": str(self.root / "path"), "GITHUB_ENV": str(self.root / "env")},
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
-        )
-        points = [line.split() for line in done.stdout.splitlines()]
-        self.assertEqual(len(points), len(durations) * 4 * (len(retry_after) * len(late) + len(pauses)), done.stdout[-2000:] + done.stderr)
+
+        def sweep(part: int) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(driver),
+                 str(self.tools / "install-portable-tool.ps1"), str(self.root / "rows.json"), str(part)],
+                env={**os.environ, "RUNNER_TEMP": str(self.runner_temp), "GITHUB_PATH": str(self.root / "path"), "GITHUB_ENV": str(self.root / "env")},
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300,
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            parts = list(pool.map(sweep, range(4)))
+        runs: dict[tuple, list] = {row: [] for row in rows}
+        self.assertEqual(len(runs), len(rows), "a row stands there twice")
+        for line in "".join(part.stdout for part in parts).splitlines():
+            number, at, looks, clock, end, *bad = line.split()
+            runs[rows[int(number)]].append((int(at), int(looks), float(clock), end, bad))
+        for row, points in runs.items():
+            # The stop came after every look that the run without it makes.
+            last = points[0][1] if points and row[1] else 0
+            self.assertEqual([point[0] for point in points], list(range(last + 1)), f"{row}\n{[part.stderr[-2000:] for part in parts]}")
+        with self.subTest("a transfer that ends after the limit does not count, also when curl ended with 0"):
+            ends = {point[2:4] for point in runs[late_transfer]}
+            self.assertIn((590.75, "PORTABLE_TOOL_DOWNLOAD"), ends)
+            self.assertNotIn((590.75, "PORTABLE_TOOL_HASH"), ends)
+        with self.subTest("a stop between the failed transfer and the wait: no wait follows"):
+            self.assertEqual([point[2:4] for point in runs[late_wait][4:6]], [(590.25, "PORTABLE_TOOL_DOWNLOAD")] * 2)
+        wrong = [f"{row}, stop after look {at}: {end} at {clock:g} s, {' '.join(bad)}" for row, points in runs.items() for at, _, clock, end, bad in points if bad]
+        self.assertEqual(wrong[:5], [], f"{len(wrong)} of {sum(map(len, runs.values()))} points")
+        on_time = {row: points[0][2] for row, points in runs.items() if row[0] < 589 and not row[5]}
+        self.assertLessEqual(max(on_time.values()), 590)
+        self.assertEqual(max(clock for row, clock in on_time.items() if not row[0]), 560, "every wait on time")
         # The shortest job that calls the script must have time left to say why it failed.
         workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
         jobs = [block for block in re.split(r"(?m)^  (?=[A-Za-z0-9_-]+:$)", workflow) if "install-portable-tool.ps1" in block]
         self.assertEqual(len(jobs), len(WINDOWS_RUNNER_JOBS))
-        shortest = 60 * min(int(re.search(r"(?m)^    timeout-minutes: (\d+)$", block)[1]) for block in jobs)
-        # The latest moment to which an attempt ran or a wait was meant to run.
-        self.assertLess(590, shortest / 3)
-        self.assertEqual([point for point in points if float(point[5]) > 590][:5], [])
-        self.assertEqual(max(float(point[4]) for point in points if (point[3], point[7]) == ("0", "0")), 560, "every wait on time")
-        wrong = []
-        for point in points:
-            duration, _, failures, delay, took = map(float, point[:5])
-            clock, works = float(point[7]), False
-            for attempt, wait in enumerate((0, 5, 15)):
-                if 589 - int(clock) <= wait:
-                    break
-                clock += wait and wait + delay
-                most = min(180, 589 - int(clock))
-                if most < 1:
-                    break
-                clock += min(duration, most)
-                works = duration <= most and attempt >= failures
-                if works:
-                    break
-            if (took, point[6]) != (clock, "PORTABLE_TOOL_HASH" if works else "PORTABLE_TOOL_DOWNLOAD"):
-                wrong.append(f"{point}, not {clock:g} s")
-        self.assertEqual(wrong[:5], [], f"{len(wrong)} of {len(points)} points")
+        self.assertLess(590, 60 * min(int(re.search(r"(?m)^    timeout-minutes: (\d+)$", block)[1]) for block in jobs) / 3)
 
 
 class PortableToolPinTests(unittest.TestCase):
