@@ -80,9 +80,10 @@ def with_fields(line, **values):
 
 def run(rows=9, pipeline="cpu", observations=None, unpaced=True, handed=None, failed=()):
     """A whole measured session, in the order finishPlaybackSmokeTelemetry() and the swap summary write it. Frame i is counted
-    at 100 + 41 i ms on the Play clock and handed over then too, unless handed holds the hand-over times in microseconds. failed holds
+    at 100 + 41 i ms on the Play clock and handed over then too, or on the texture route half a millisecond earlier, when its swap
+    returned, so the last one is not in the microsecond of the stop. handed holds other hand-over times in microseconds. failed holds
     the rows whose render failed."""
-    handed = handed or [100_000 + 41_000 * i for i in range(rows)]
+    handed = handed or [(99_500 if pipeline == handoffs.PIPELINES[4] else 100_000) + 41_000 * i for i in range(rows)]
     tag = {p: 0 for p in handoffs.PIPELINES}
     tag[pipeline] = rows
     span = 41 * (rows - 1)
@@ -116,8 +117,8 @@ def run(rows=9, pipeline="cpu", observations=None, unpaced=True, handed=None, fa
         out += [smoke("present_trace", row=f"{i},{i},{i},{13 + 41 * i}.000" + ",0" * (header.count(",") - 3)) for i in range(rows)]
     if texture:
         out.append(smoke("swap_ring", seen=rows, rows=rows))
-        # The swap returns half a millisecond before the presenter does, so the last one is not in the microsecond of the stop.
-        swaps = [f"{i + 1},{99 + 41 * i}.500,{14 + i},1,1" for i in range(rows)]
+        # The app takes one time at the return of a swap and writes it in the row and here.
+        swaps = [f"{i + 1},{handed[i] // 1000}.{handed[i] % 1000:03d},{14 + i},1,1" for i in range(rows)]
         out += [smoke("swap_batch", first=i, data=";".join(swaps[i:i + 8])) for i in range(0, rows, 8)]
         out.append(smoke("gpu_window_swaps", window_active=1, telemetry_enabled=1, swaps=rows, frames_presented=rows,
                          new_frame_swaps=rows, max_gap_ms="41.000", max_gap_before_serial=1, max_gap_after_serial=2,
@@ -167,6 +168,10 @@ class HandoffLinesOfTheCurrentSource(unittest.TestCase):
         self.assertEqual(result["issue_counts"], {})
         self.assertEqual(result["window_swap_trace"]["swaps"], 9)
         self.assertEqual(result["window_swap_trace"]["playback_window"]["max_gap_ms"], 41)
+        # Both records date the first swap at its return, so both waits are the same.
+        self.assertEqual(result["presentation_window"]["first_present_time"], "swap_return")
+        self.assertEqual(result["presentation_window"]["play_to_first_present_ms"], 12.5)
+        self.assertEqual(result["window_swap_trace"]["playback_window"]["play_to_first_swap_ms"], 12.5)
 
     def test_no_other_smoke_line_disturbs_the_record(self):
         lines = run()

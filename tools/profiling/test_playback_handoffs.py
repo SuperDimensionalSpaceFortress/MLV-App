@@ -4,12 +4,13 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
 from unittest import mock
 
-from tools.profiling.playback_handoffs import COLUMNS, CPU_COLUMNS, KIND_COLUMNS, PIPELINES, TIMED_COLUMNS, audit
+from tools.profiling.playback_handoffs import COLUMNS, CPU_COLUMNS, KIND_COLUMNS, PIPELINES, TIMED_COLUMNS, TRACE_COLUMNS, audit
 
 
 NONCE = "abc3" * 8
@@ -45,8 +46,8 @@ def log(n=9, pipeline=TEXTURE):
 
 
 def dated(text, handed=None, stop=427, closed=427, start=86, kinds=None, failed=()):
-    """The log with what the app adds to it: the Play clock from 86 ms, cut-in at the close, and when each frame was handed
-    over, in microseconds. log() counts frame i at 99 + 41 i ms; by default it was handed over 2 ms before that. kinds holds the
+    """The log with what the app adds to it: the start position 0, the Play clock from 86 ms, cut-in at the close, and when each frame
+    was handed over, in microseconds. log() counts frame i at 99 + 41 i ms; by default it was handed over 2 ms before that. kinds holds the
     handoff_at_swap of each frame, all 1 by default; False writes the log of an app that does not say it. failed holds the rows whose render
     failed, and False writes the log of an app that says the kind but not that."""
     times = iter(handed or [97_000 + 41_000 * i for i in range(9)])
@@ -54,6 +55,7 @@ def dated(text, handed=None, stop=427, closed=427, start=86, kinds=None, failed=
     renders = iter([] if kinds is False or failed is False else [int(i in failed) for i in range(9)])
     columns = TIMED_COLUMNS if kinds is False else KIND_COLUMNS if failed is False else RENDER_COLUMNS
     out = []
+    text = text.replace(".start session=1 ", ".start session=1 position=0 ").replace(" total_frames=", " start_position=0 total_frames=")
     for line in text.replace(COLUMNS, columns).splitlines(keepends=True):
         if "handoff_batch" in line:
             head, data = line.rstrip("\r\n").split(" data=")
@@ -791,8 +793,10 @@ class LogsOfTheRealApp(unittest.TestCase):
 
     def test_the_whole_run_rates_and_the_signed_travel_agree(self):
         back = dated(log()).replace("timeline_delta=9 ", "timeline_delta=-9 ")
-        self.assertEqual(inspect(back)["presentation_window"], inspect(dated(log()))["presentation_window"])
-        self.assertEqual(inspect(back)["presentation_window"]["timeline_fps_after_first_present"], 24.390)
+        self.assertEqual(inspect(back)["presentation_window"], {
+            **inspect(dated(log()))["presentation_window"], "timeline_fps_after_first_present": None,
+            "unknown_timeline_travel": "the slider stood before the start position of Play at the close"})
+        self.assertEqual(inspect(back)["presentation_window"]["timeline_fps_after_first_present"], None)
         for old, new in (("timeline_delta=9 ", "timeline_delta=-123 "), ("timeline_delta=9 ", ""), ("timeline_delta=9 ", "timeline_delta=+9 "),
                          ("presented_fps=26.393", "presented_fps=999.000"), ("timeline_fps=26.393", "timeline_fps=24.390"),
                          ("timeline_fps=26.393", "timeline_fps=0.000"), ("unpresented_frames=0", "unpresented_frames=4")):
@@ -1036,6 +1040,163 @@ class AHandOverTimeSaysWhichMomentItIs(unittest.TestCase):
         header = (Path(__file__).resolve().parents[2] / "platform" / "qt" / "PlaybackFrameHandoff.h").read_text(encoding="utf-8")
         self.assertIn("when the swap returned if the app painted at the submission, else when the presenter returned",
                       " ".join(header.replace("//", " ").split()))
+
+
+def replay(start, shown, sliders, end, counted, stop, trace=False):
+    """A paced CPU Play from slider position `start`, with every total the app derives from it. Frame shown[i] is counted at counted[i] ms,
+    with the slider on sliders[i], and handed over 3 ms earlier. The slider is on `end` when Play stops, and the session closes 1 ms later.
+    The Play clock starts at 87 ms. With trace the log also holds the timing trace, which names the slider position of every count."""
+    def fields(text, tag, **values):
+        head, line, rest = re.split(rf"(playback_smoke\.{tag} [^\r]*)", text)
+        for name, value in values.items():
+            line, found = re.subn(rf"( {name})=\S*", rf"\g<1>={value}", line)
+            assert found == 1, (tag, name, found)
+        return head + line + rest
+
+    def rate(frames, ms):
+        return f"{1000 * frames / ms:.3f}"
+
+    n, elapsed, first, travel, catchup = len(shown), stop + 1 - 87, counted[0] - 87, end - start, abs(sliders[0] - start)
+    span = elapsed - first
+    text = dated(log(n, "cpu"), [1000 * t - 3000 for t in counted], stop, stop + 1, 87)
+    for i, frame in enumerate(shown):
+        text = text.replace(f"{14 + i},{i},{i},{i},1808", f"{14 + i},{frame},{frame},{frame},1808")
+    text = fields(text, "start", position=start)
+    text = fields(text, "summary", start_position=start, elapsed_ms=f"{elapsed}.000", first_present_ms=f"{first}.000",
+                  timeline_delta=travel, timeline_delta_abs=abs(travel), presented_fps=rate(n, elapsed), timeline_fps=rate(abs(travel), elapsed),
+                  skipped_or_unpresented_frames=max(0, abs(travel) - n), first_presented_frame=shown[0], last_presented_frame=shown[-1],
+                  current_position=end)
+    text = fields(text, "pace_summary", first_present_ms=f"{first}.000", paced_elapsed_ms=f"{span}.000", first_present_catchup_frames=catchup,
+                  timeline_fps_after_first_present=rate(max(0, abs(travel) - catchup), span),
+                  presented_fps_after_first_present=rate(n - 1, span))
+    if trace:
+        tags = [f"present_trace_header session=1 rows={n} cols={TRACE_COLUMNS}"]
+        tags += [f"present_trace session=1 row={i},{shown[i]},{sliders[i]},{counted[i] - 87}.000" + ",0" * 18 for i in range(n)]
+        text += "".join(text.split("playback_smoke.", 1)[0] + f"playback_smoke.{tag}\r\n" for tag in tags)
+    return text
+
+
+class TravelIsSignedOrUnknown(unittest.TestCase):
+    """PLAYBACK-FRAME-HANDOFF-LAND-1 r31, sol's blocker 2 and blocker B1 of the third key on ac106746. The app writes how far the slider was
+    from the start of Play at the first count, but not on which side."""
+
+    BEFORE = "the slider or a shown frame was before the start position of Play"
+    CLOSED = "the slider stood before the start position of Play at the close"
+    BACK = "the slider went back after the first count"
+
+    def window(self, *play, **options):
+        result = inspect(replay(*play, **options), pipeline="cpu", presenter="none", require_stop_clock=True)
+        self.assertEqual(result["issue_counts"], {})
+        app = result["presentation_window"]
+        return app["timeline_fps_after_first_present"], app.get("unknown_timeline_travel")
+
+    def test_the_inputs_of_the_reviews(self):
+        # Play starts on 100 and is put back to 50 during the first wait. The app itself prints 0.000 and 0.242 for these two.
+        first = (100, [50, 51], [51, 52], 52, [100, 139], 159)
+        second = (100, [50, 149], [51, 150], 150, [100, 4200], 4229)
+        self.assertIn("timeline_delta=-48 ", replay(*first))
+        self.assertIn("timeline_fps_after_first_present=0.000 ", replay(*first))
+        self.assertIn("timeline_fps_after_first_present=0.242 ", replay(*second))
+        for play in (first, second):
+            for trace in (False, True):
+                with self.subTest(play=play, trace=trace):
+                    travel, why = self.window(*play, trace=trace)
+                    self.assertIsNone(travel)
+                    self.assertIn(why, (self.BEFORE, self.CLOSED))
+
+    def test_a_first_frame_that_was_already_on_its_way(self):
+        # Frame 100 is shown after the slider went back to 51. The next frame shown says so, or else the timing trace does.
+        self.assertEqual(self.window(100, [100, 51, 150], [51, 52, 151], 151, [100, 139, 180], 199), (None, self.BEFORE))
+        self.assertEqual(self.window(100, [100, 150], [51, 151], 151, [100, 139], 159, trace=True), (None, self.BEFORE))
+
+    def test_travel_back_after_the_first_count_is_no_standstill(self):
+        # Start 10, slider 30 at the first count, then put back to 20: ten frames back were read as 0.0.
+        self.assertEqual(self.window(10, [10, 20], [30, 20], 20, [100, 139], 159), (None, self.BACK))
+        self.assertEqual(self.window(10, [10, 20], [30, 30], 30, [100, 139], 159), (0, None))
+
+    def test_a_log_that_does_not_say_where_play_started_gives_no_travel(self):
+        text = replay(100, [100, 101], [101, 102], 102, [100, 139], 159)
+        options = dict(pipeline="cpu", presenter="none", require_stop_clock=True)
+        self.assertEqual(inspect(text, **options)["presentation_window"]["timeline_fps_after_first_present"], 16.949)
+        app = inspect(text.replace(" position=100", "").replace(" start_position=100", ""), **options)["presentation_window"]
+        self.assertIsNone(app["timeline_fps_after_first_present"])
+        self.assertEqual(app["unknown_timeline_travel"], "the log does not say where Play started")
+
+    def test_the_figure_is_the_signed_travel_or_unknown(self):
+        # The oracle holds the slider at every count and at the stop, and knows its travel exactly. The slider is put anywhere at any
+        # moment. Each frame after the first is drawn from where the slider stood. A figure is that travel, or it is null, and it is null
+        # only when the slider was before the start position or went back after the first count.
+        from fractions import Fraction
+        import random
+        rng = random.Random(1185)
+        seen = {None: 0, self.BEFORE: 0, self.CLOSED: 0, self.BACK: 0}
+        for _ in range(1500):
+            start, n = rng.randint(1, 300), rng.randint(2, 9)
+            at, shown, sliders, counted, time = start, [start], [], [], rng.randint(90, 4000)
+            for i in range(n):
+                if rng.random() < (.4 if i == 0 else .1):
+                    at = rng.randint(1, 600)
+                if i:
+                    shown.append(sliders[-1])
+                elif rng.random() < .5:
+                    shown[0] = at
+                at += rng.randint(1, 30 if i == 0 else 3)
+                sliders.append(at)
+                counted.append(time)
+                time += rng.randint(20, 90)
+            end, stop, trace = at, counted[-1] + rng.randint(2, 40), rng.random() < .5
+            with self.subTest(start=start, shown=shown, sliders=sliders, counted=counted, stop=stop, trace=trace):
+                if end < shown[-1]:
+                    continue        # the slider stands before the last frame shown: another rule, tested elsewhere
+                travel, why = self.window(start, shown, sliders, end, counted, stop, trace=trace)
+                seen[why] += 1
+                true = end - sliders[0]
+                if min(shown + (sliders if trace else [])) < start or end < start or true < 0:
+                    self.assertIsNone(travel)
+                    self.assertIsNotNone(why)
+                else:
+                    self.assertEqual((travel, why), (round(float(Fraction(1000 * true, stop - counted[0])), 3), None))
+        self.assertTrue(all(count > 20 for count in seen.values()), seen)
+
+    def test_the_help_names_every_such_case(self):
+        from tools.profiling import playback_handoffs
+        text = " ".join(playback_handoffs.__doc__.split())
+        for part in ("unknown_timeline_travel", "before the start position of Play", "went back after the first count",
+                     "does not say where Play started"):
+            self.assertIn(part, text)
+
+
+class ANonceInAnotherLetterCaseIsAnotherRun(unittest.TestCase):
+    """PLAYBACK-FRAME-HANDOFF-LAND-1 r31, sol's blocker 1 on ac106746. The app keeps the letter case of MLVAPP_RUN_NONCE."""
+
+    LOWER = "0123456789abcdef" * 2
+
+    def unpaced(self):
+        start = replay(0, [0, 1], [1, 2], 2, [100, 141], 160, trace=True).replace(".start session=1 ", ".start session=1 drop_frame=0 ")
+        prefix = start.split("playback_smoke.", 1)[0]
+        return start.replace(prefix + "playback_smoke.pace_summary ", f"{prefix}playback_smoke.pace_unpaced session=1 active=1 drop_frame=0 "
+                             f"run_nonce={NONCE}\r\n{prefix}playback_smoke.pace_summary ").replace(NONCE, self.LOWER)
+
+    def read(self, text, pace, nonce):
+        return inspect(text, pace=pace, nonce=nonce, pipeline="cpu", presenter="none", require_stop_clock=True)
+
+    def test_the_summary_of_a_paced_and_of_an_unpaced_run(self):
+        paced = replay(0, [0, 1], [1, 2], 2, [100, 141], 160).replace(NONCE, self.LOWER)
+        for text, pace in ((paced, "paced"), (self.unpaced(), "unpaced")):
+            self.assertEqual(self.read(text, pace, self.LOWER)["rows"], 2)
+            self.assertEqual(self.read(text.replace(self.LOWER, self.LOWER.upper()), pace, self.LOWER.upper())["rows"], 2)
+            for asked in (self.LOWER.upper(), self.LOWER.replace("f", "F", 1)):
+                with self.subTest(pace=pace, asked=asked), self.assertRaisesRegex(ValueError, "wrong run|unpaced binding"):
+                    self.read(text, pace, asked)
+
+    def test_each_of_the_two_records_of_an_unpaced_run(self):
+        text = self.unpaced()
+        for record, why in (("summary", "wrong run"), ("pace_unpaced", "unpaced binding")):
+            other = "".join(line.replace(self.LOWER, self.LOWER.upper()) if f"playback_smoke.{record} " in line else line
+                            for line in text.splitlines(keepends=True))
+            self.assertNotEqual(other, text)
+            with self.subTest(record=record), self.assertRaisesRegex(ValueError, why):
+                self.read(other, "unpaced", self.LOWER)
 
 
 class ARenderThatFailedIsNoDelivery(unittest.TestCase):
